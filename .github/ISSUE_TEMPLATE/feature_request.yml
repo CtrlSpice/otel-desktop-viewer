@@ -54,7 +54,7 @@ body:
     id: dad-joke
     attributes:
       label: Drop a dad joke here
-      placeholder: "Why did the axolotl get into observability? It wanted to keep an eye on things. It has four."
+      placeholder: "Why did the seagull fly over the sea? If it flew over the bay it would be called a bagel."
 
   - type: checkboxes
     id: coc
