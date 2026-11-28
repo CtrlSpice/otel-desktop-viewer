@@ -18,7 +18,7 @@ import {
   resolveEvalReference,
   type indexEvalTraces,
 } from '../Telemetry/eval-traces'
-import type { TreeConnectorMeta } from '@/components/shared/TreeGutter.svelte'
+import type { TreeConnectorMeta } from '@/components/shared/Tree/TreeGutter.svelte'
 
 type Estimate = { total: number | null; incomplete: boolean }
 export type TimeWindow = { startTime: bigint; endTime: bigint }

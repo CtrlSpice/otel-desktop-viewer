@@ -1,10 +1,10 @@
 <script lang="ts">
   import type { MetricSummary } from '@/types/api-types'
   import { metricSummaryKey } from '@/types/api-types'
-  import SignalCard from '@/components/shared/SignalCard.svelte'
-  import SignalBadges from '@/components/shared/SignalBadges.svelte'
-  import SignalDate from '@/components/shared/SignalDate.svelte'
-  import ServiceDot from '@/components/shared/ServiceDot.svelte'
+  import SignalCard from '@/components/shared/Cards/SignalCard.svelte'
+  import SignalBadges from '@/components/shared/Cards/SignalBadges.svelte'
+  import SignalDate from '@/components/shared/Cards/SignalDate.svelte'
+  import ServiceDot from '@/components/shared/Visuals/ServiceDot.svelte'
   import { metricTypeSummary } from './metric-type'
 
   type Props = {

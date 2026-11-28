@@ -1,4 +1,4 @@
-import type { OutcomePart } from '@/components/shared/OutcomeBar.svelte'
+import type { OutcomePart } from '@/components/shared/Visuals/OutcomeBar.svelte'
 import {
   assessmentSummary,
   estimatedCost,

@@ -6,7 +6,7 @@
   import DateTimeFilter from './DateTimeFilter.svelte'
   import SearchBar from '../Search/SearchBar.svelte'
   import PaneHeader from '../Layout/PaneHeader.svelte'
-  import ThemeToggle from '../ThemeToggle.svelte'
+  import ThemeToggle from './ThemeToggle.svelte'
   import DatabaseSwitcher from './DatabaseSwitcher.svelte'
   import IconButton from '../IconButton.svelte'
   import { getNavigationCounts } from '@/contexts/navigation-counts.svelte'

@@ -13,7 +13,7 @@
   import type { LegendTimeseries as PanelTimeseries } from '@/features/metrics/metric-chart-types'
   import { MAX_VISIBLE_TIMESERIES } from '@/features/metrics/Series/metric-timeseries-visible'
   import { chartNeutral } from '@/utils/colours/chart-palette'
-  import GraphColorPicker from '@/components/shared/GraphColorPicker.svelte'
+  import GraphColorPicker from '@/components/shared/Visuals/GraphColorPicker.svelte'
   import Identifier from '@/components/shared/Identifier.svelte'
   import ResizableTable from '@/components/shared/Tables/ResizableTable.svelte'
   import TableSortButton from '@/components/shared/Tables/TableSortButton.svelte'

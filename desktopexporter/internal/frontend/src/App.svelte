@@ -6,9 +6,9 @@
   import LogsPage from '@/features/logs/LogsPage.svelte'
   import TracesPage from '@/features/traces/TracesPage.svelte'
   import EvalsPage from '@/features/evals/EvalsPage.svelte'
-  import FileDropOverlay from '@/components/shared/FileDropOverlay.svelte'
-  import ImportFiles from '@/components/shared/ImportFiles.svelte'
-  import { INGESTION_ISSUES_ID } from '@/components/shared/IngestionIssues.svelte'
+  import FileDropOverlay from '@/components/shared/Import/FileDropOverlay.svelte'
+  import ImportFiles from '@/components/shared/Import/ImportFiles.svelte'
+  import { INGESTION_ISSUES_ID } from '@/components/shared/Import/IngestionIssues.svelte'
   import type { ImportFailure } from '@/types/import-types'
   import { isPlainLeftClick, navigate, subscribeToRoute } from '@/route'
   import {

@@ -1,8 +1,8 @@
 <script lang="ts">
   import Identifier from '@/components/shared/Identifier.svelte'
-  import UnavailableTelemetryReference from '@/components/shared/UnavailableTelemetryReference.svelte'
+  import UnavailableTelemetryReference from '@/components/shared/Detail/UnavailableTelemetryReference.svelte'
   import type { LinkData } from '@/types/api-types'
-  import DisclosureSignalCard from '@/components/shared/DisclosureSignalCard.svelte'
+  import DisclosureSignalCard from '@/components/shared/Cards/DisclosureSignalCard.svelte'
   import SpanField from '@/components/shared/Detail/DetailProperty.svelte'
   import { isPlainLeftClick, itemHref, navigateToItem } from '@/route'
   import { SPAN_PARAM } from '@/route/query-params'

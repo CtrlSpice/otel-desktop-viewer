@@ -4,9 +4,9 @@
   import LoadingStatus from '@/components/shared/LoadingStatus.svelte'
   import DetailBubble from '@/components/shared/Detail/DetailBubble.svelte'
   import DetailProperty from '@/components/shared/Detail/DetailProperty.svelte'
-  import SignalCard from '@/components/shared/SignalCard.svelte'
-  import SignalDate from '@/components/shared/SignalDate.svelte'
-  import SignalFooter from '@/components/shared/SignalFooter.svelte'
+  import SignalCard from '@/components/shared/Cards/SignalCard.svelte'
+  import SignalDate from '@/components/shared/Cards/SignalDate.svelte'
+  import SignalFooter from '@/components/shared/Cards/SignalFooter.svelte'
   import { telemetryAPI } from '@/services/telemetry-service'
   import {
     serviceIdentity,

@@ -1,6 +1,6 @@
 <script lang="ts">
-  import TreeRowIdentity from '@/components/shared/TreeRowIdentity.svelte'
-  import SpanBar from '@/components/shared/SpanBar.svelte'
+  import TreeRowIdentity from '@/components/shared/Tree/TreeRowIdentity.svelte'
+  import SpanBar from '@/components/shared/Visuals/SpanBar.svelte'
   import WaterfallTimeGuides from './WaterfallTimeGuides.svelte'
   import type { WaterfallAxis } from './WaterfallTimeAxisHeader.svelte'
   import type { WaterfallRowData } from './waterfall-layout'

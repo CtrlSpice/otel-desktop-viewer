@@ -20,9 +20,9 @@
   import TableSortButton from '@/components/shared/Tables/TableSortButton.svelte'
   import TableColumnHeading from '@/components/shared/Tables/TableColumnHeading.svelte'
   import ResizableTable from '@/components/shared/Tables/ResizableTable.svelte'
-  import TreeRowIdentity from '@/components/shared/TreeRowIdentity.svelte'
-  import DurationBar from '@/components/shared/DurationBar.svelte'
-  import TimingCell from '@/components/shared/TimingCell.svelte'
+  import TreeRowIdentity from '@/components/shared/Tree/TreeRowIdentity.svelte'
+  import DurationBar from '@/components/shared/Visuals/DurationBar.svelte'
+  import TimingCell from '@/components/shared/Visuals/TimingCell.svelte'
   import EvalTimelineMarkers from '../Telemetry/EvalTimelineMarkers.svelte'
   import { evalTimelineRecords } from '../Telemetry/eval-timeline'
   import {

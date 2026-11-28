@@ -3,7 +3,7 @@
   import type { LogData } from '@/types/api-types'
   import PaneHeader from '@/components/shared/Layout/PaneHeader.svelte'
   import { LogIcon } from '@/icons'
-  import ExportButton from '@/components/shared/ExportButton.svelte'
+  import ExportButton from '@/components/shared/Detail/ExportButton.svelte'
   import ValueCopyButton from '@/components/shared/ValueCopyButton.svelte'
   import { readOTLPText } from '@/services/files/export-service'
   import DetailViews from '@/components/shared/Detail/DetailViews.svelte'

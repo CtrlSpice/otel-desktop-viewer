@@ -8,8 +8,8 @@
   import PaneHeader, {
     paneTabID,
   } from '@/components/shared/Layout/PaneHeader.svelte'
-  import SignalFooter from '@/components/shared/SignalFooter.svelte'
-  import PageSizeSelect from '@/components/shared/PageSizeSelect.svelte'
+  import SignalFooter from '@/components/shared/Cards/SignalFooter.svelte'
+  import PageSizeSelect from '@/components/shared/Tables/PageSizeSelect.svelte'
   import { loadPageSize, savePageSize, type PageSize } from '@/utils/page-size'
   import DetailNav from '@/components/shared/Detail/DetailNav.svelte'
   import DetailBubble from '@/components/shared/Detail/DetailBubble.svelte'

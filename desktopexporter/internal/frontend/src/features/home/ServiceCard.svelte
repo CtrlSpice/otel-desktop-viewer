@@ -1,7 +1,7 @@
 <script lang="ts">
-  import SignalCard from '@/components/shared/SignalCard.svelte'
-  import SignalDate from '@/components/shared/SignalDate.svelte'
-  import GraphColorPicker from '@/components/shared/GraphColorPicker.svelte'
+  import SignalCard from '@/components/shared/Cards/SignalCard.svelte'
+  import SignalDate from '@/components/shared/Cards/SignalDate.svelte'
+  import GraphColorPicker from '@/components/shared/Visuals/GraphColorPicker.svelte'
   import {
     serviceIdentity,
     type ServiceSummary,

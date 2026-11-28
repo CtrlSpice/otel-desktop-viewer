@@ -1,7 +1,7 @@
 <script lang="ts">
-  import SignalCard from '@/components/shared/SignalCard.svelte'
-  import SignalDate from '@/components/shared/SignalDate.svelte'
-  import OutcomeBar from '@/components/shared/OutcomeBar.svelte'
+  import SignalCard from '@/components/shared/Cards/SignalCard.svelte'
+  import SignalDate from '@/components/shared/Cards/SignalDate.svelte'
+  import OutcomeBar from '@/components/shared/Visuals/OutcomeBar.svelte'
   import ExperimentStatusBadge from './ExperimentStatusBadge.svelte'
   import type { EvalExperimentCardData } from './experiment-summary'
 

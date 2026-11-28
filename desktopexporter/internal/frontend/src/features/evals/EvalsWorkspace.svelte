@@ -11,7 +11,7 @@
   import EvalDetailPlaceholder from '@/features/evals/Detail/EvalDetailPlaceholder.svelte'
   import PaneHeader from '@/components/shared/Layout/WorkspaceHeader.svelte'
   import DrawerSortControl from '@/components/shared/Drawer/DrawerSortControl.svelte'
-  import ListHeaderControls from '@/components/shared/ListHeaderControls.svelte'
+  import ListHeaderControls from '@/components/shared/Search/ListHeaderControls.svelte'
   import {
     compareEvalExperiments,
     type EvalExperimentSort,
@@ -25,7 +25,7 @@
     experimentOutcomeOptions,
   } from '@/features/evals/experiment-outcome-filter'
   import EvalResults from '@/features/evals/Results/EvalResults.svelte'
-  import SignalFooter from '@/components/shared/SignalFooter.svelte'
+  import SignalFooter from '@/components/shared/Cards/SignalFooter.svelte'
   import DetailNav from '@/components/shared/Detail/DetailNav.svelte'
   import EvalDetail from '@/features/evals/Detail/EvalDetail.svelte'
   import EvalRowDetail from '@/features/evals/Detail/EvalRowDetail.svelte'
@@ -59,7 +59,7 @@
   import type { EvalExperimentCardData } from '@/features/evals/experiment-summary'
   import { getRouteContext } from '@/contexts/route-context.svelte'
   import { navigate, buildSearch, withQueryPatch } from '@/route'
-  import { INGESTION_ISSUES_ID } from '@/components/shared/IngestionIssues.svelte'
+  import { INGESTION_ISSUES_ID } from '@/components/shared/Import/IngestionIssues.svelte'
   import type { ImportFailure } from '@/types/import-types'
   import { detailPanel } from '@/state/detail-panel.svelte'
   import type { LogData, TraceData } from '@/types/api-types'
