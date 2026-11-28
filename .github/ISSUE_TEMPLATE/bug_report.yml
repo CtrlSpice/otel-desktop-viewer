@@ -1,7 +1,7 @@
 name: Bug Report
-description: For reporting the bug, you see
+description: Something broke or behaved unexpectedly.
 title: "[bug] "
-labels: ["bug"]
+labels: ["kind/bug"]
 body:
   - type: markdown
     attributes:
@@ -11,7 +11,8 @@ body:
     id: what-happened
     attributes:
       label: What happened?
-      placeholder: You see what has happened was...
+      description: Describe what went wrong and what you saw on screen or in the terminal.
+      placeholder: You see, what happened was...
     validations:
       required: true
 
@@ -19,6 +20,7 @@ body:
     id: expected
     attributes:
       label: What should have happened?
+      description: What did you expect the viewer to do instead?
     validations:
       required: true
 
@@ -26,7 +28,7 @@ body:
     id: steps
     attributes:
       label: How do I make it happen again?
-      description: Numbered steps are great. "I clicked something and then it broke everything" is a start too.
+      description: Numbered steps are great. Even a rough sequence like "I opened a trace and clicked X" helps.
       placeholder: |
         1. 
         2. 
@@ -35,20 +37,25 @@ body:
       required: true
 
   - type: checkboxes
-    id: signal
+    id: area
     attributes:
       label: Where did this show up?
       options:
+        - label: Home / service map
         - label: Traces
         - label: Metrics
         - label: Logs
-        - label: UI / frontend
-        - label: Not sure / general
+        - label: CLI
+        - label: Import / export
+        - label: Docker / install
+        - label: UI / general
+        - label: Not sure
 
   - type: input
     id: version
     attributes:
       label: otel-desktop-viewer version
+      description: Run `otel-desktop-viewer --version`, or paste the commit SHA if you built from source.
       placeholder: e.g. v0.5.0
     validations:
       required: true
@@ -56,8 +63,9 @@ body:
   - type: input
     id: os
     attributes:
-      label: Operating system
-      placeholder: e.g. macOS 15.4, Ubuntu 24.04
+      label: Operating system and browser
+      description: Include your browser if the bug shows up in the UI.
+      placeholder: e.g. macOS 15.4 (Firefox 136), Ubuntu 24.04 (Chrome 134)
     validations:
       required: true
 
@@ -65,21 +73,23 @@ body:
     id: instrumentation
     attributes:
       label: How are you sending telemetry?
-      description: Skip if this isn't about incoming data.
-      placeholder: e.g. OTel Go SDK, OpenTelemetry Collector, bargeboard, etc.
+      description: Skip if this is not about incoming data.
+      placeholder: e.g. OTel Go SDK, OpenTelemetry Collector, JSON file import, bargeboard
+    validations:
+      required: false
 
   - type: textarea
     id: logs
     attributes:
       label: Relevant log output
-      description: Paste whatever looks useful — terminal output, browser console, app logs. I'll format it.
+      description: Paste whatever looks useful, such as terminal output, browser console errors, or app logs. GitHub will format it automatically.
       render: shell
 
   - type: textarea
     id: anything-else
     attributes:
       label: Anything else?
-      description: Screenshots, config snippets, related issues.
+      description: Screenshots, sample OTLP JSON, config snippets, or related issues.
 
   - type: textarea
     id: dad-joke
@@ -93,5 +103,5 @@ body:
     attributes:
       label: Code of Conduct
       options:
-        - label: I agree to follow this project's [Code of Conduct](../blob/main/docs/CODE_OF_CONDUCT.md).
+        - label: I agree to follow this project's [Code of Conduct](https://github.com/CtrlSpice/otel-desktop-viewer/blob/main/docs/CODE_OF_CONDUCT.md).
           required: true
