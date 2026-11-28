@@ -31,10 +31,10 @@
   } from '@/components/shared/Import/IngestionIssues.svelte'
   import HomeSidebar from '@/features/home/HomeSidebar.svelte'
   import GettingStarted from '@/features/home/GettingStarted.svelte'
-  import ServiceTelemetry from '@/features/home/ServiceTelemetry.svelte'
-  import ServiceMap from '@/features/home/ServiceMap.svelte'
-  import ServiceConnectionDetails from '@/features/home/ServiceConnectionDetails.svelte'
-  import type { MapSelection } from '@/features/home/service-map'
+  import ServiceTelemetry from '@/features/home/Services/ServiceTelemetry.svelte'
+  import ServiceMap from '@/features/home/Map/ServiceMap.svelte'
+  import ServiceConnectionDetails from '@/features/home/Map/ServiceConnectionDetails.svelte'
+  import type { MapSelection } from '@/features/home/Map/service-map'
   import {
     homeFields,
     homeQueries,

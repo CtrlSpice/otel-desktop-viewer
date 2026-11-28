@@ -10,7 +10,7 @@ import type {
   SpanTiming,
 } from '@/types/api-types'
 import type { MetricViewContext } from '@/features/metrics/metric-view-context.svelte'
-import SeriesDatapointListHarness from '@/test/SeriesDatapointListHarness.svelte'
+import SeriesDatapointListHarness from '@/test/harnesses/SeriesDatapointListHarness.svelte'
 import { renderWithContexts, setTestUrl } from '@/test/render-helpers'
 
 const { getSpanTimings, getTraceSummary } = vi.hoisted(() => ({

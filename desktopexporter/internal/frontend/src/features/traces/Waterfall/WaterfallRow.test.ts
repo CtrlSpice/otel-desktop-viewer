@@ -4,7 +4,7 @@ import { fireEvent, render } from '@testing-library/svelte'
 import userEvent from '@testing-library/user-event'
 import type { WaterfallRowData } from './waterfall-layout'
 import type { SpanData, SpanNode } from '@/types/api-types'
-import WaterfallRowHarness from '@/test/WaterfallRowHarness.svelte'
+import WaterfallRowHarness from '@/test/harnesses/WaterfallRowHarness.svelte'
 import { waterfallTimeAxis } from './WaterfallTimeAxisHeader.svelte'
 
 // The cycle badge is the only UI that reads `salvaged` / `cyclePoint`

@@ -1,7 +1,7 @@
 import { routeTelemetry } from './telemetry-fixtures'
 import { expect, test } from './test-fixtures'
 import type { Page } from '@playwright/test'
-import type { TraceFixture } from '../src/test/telemetry-fixture-types'
+import type { TraceFixture } from '../src/test/fixtures/telemetry-fixture-types'
 import { THEMES, themeRgb } from './theme-colours'
 
 const traceIDs = ['a'.repeat(32), 'b'.repeat(32)]

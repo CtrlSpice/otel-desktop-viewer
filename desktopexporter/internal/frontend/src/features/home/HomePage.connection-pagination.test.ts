@@ -3,7 +3,12 @@ import { afterEach, expect, it, vi } from 'vitest'
 import { fireEvent, waitFor, within } from '@testing-library/svelte'
 import { tick } from 'svelte'
 import { navigate } from '@/route'
-import { api, edge, store, mountServiceMap } from '@/test/service-map-fixtures'
+import {
+  api,
+  edge,
+  store,
+  mountServiceMap,
+} from '@/test/fixtures/service-map-fixtures'
 
 afterEach(() => vi.restoreAllMocks())
 

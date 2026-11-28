@@ -28,8 +28,8 @@ import {
   variantField,
   variantStorageType,
   variantTable,
-} from '@/test/variant-fixtures'
-import type { AttributeFixture } from '@/test/telemetry-fixture-types'
+} from '@/test/fixtures/variant-fixtures'
+import type { AttributeFixture } from '@/test/fixtures/telemetry-fixture-types'
 
 function partsFrame(
   rows: ({ metadata: Uint8Array | null; value: Uint8Array | null } | null)[],

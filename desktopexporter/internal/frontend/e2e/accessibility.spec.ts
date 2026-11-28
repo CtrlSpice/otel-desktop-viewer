@@ -3,7 +3,7 @@ import AxeBuilder from '@axe-core/playwright'
 import { expect, test } from './test-fixtures'
 import type { Locator, Page } from '@playwright/test'
 import { THEMES, themeRgb } from './theme-colours'
-import type { TraceFixture } from '../src/test/telemetry-fixture-types'
+import type { TraceFixture } from '../src/test/fixtures/telemetry-fixture-types'
 import { SEASONS } from '../src/themes'
 
 type RpcRequest = {

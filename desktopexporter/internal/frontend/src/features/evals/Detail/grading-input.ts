@@ -1,4 +1,4 @@
-import { evalSourceFieldText } from '../eval-source-copy'
+import { evalSourceFieldText } from '../Source/eval-source-copy'
 
 export type GradingCriterion = {
   id?: string

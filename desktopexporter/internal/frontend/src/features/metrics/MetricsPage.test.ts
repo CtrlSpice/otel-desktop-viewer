@@ -27,7 +27,7 @@ import * as metricContexts from '@/features/metrics/metric-view-context.svelte'
 import * as timeContexts from '@/contexts/time-context.svelte'
 import { ArrowFrame } from '@/services/arrow/arrow-data'
 import { metricView } from '@/services/arrow/arrow-metrics'
-import { telemetryDataset } from '@/test/native-telemetry-fixtures'
+import { telemetryDataset } from '@/test/fixtures/native-telemetry-fixtures'
 import { tableToIPC } from 'apache-arrow'
 
 vi.mock('@/services/files/export-service', () => ({

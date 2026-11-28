@@ -3,7 +3,7 @@ import { describe, expect, it } from 'vitest'
 import { tick } from 'svelte'
 import { screen, waitFor } from '@testing-library/svelte'
 import { navigate } from '@/route'
-import RouteProbe from '@/test/RouteProbe.svelte'
+import RouteProbe from '@/test/harnesses/RouteProbe.svelte'
 import { renderWithContexts, setTestUrl } from '@/test/render-helpers'
 
 function reportedPath(): string {

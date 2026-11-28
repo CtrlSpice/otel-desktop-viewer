@@ -3,7 +3,7 @@ import type { SyntaxNode } from '@lezer/common'
 import {
   evalProjectionLimits,
   type EvalSourceDataset,
-} from '@/features/evals/promptfoo-adapter'
+} from '@/features/evals/Source/promptfoo-adapter'
 import type { EvalExperimentSourcePage } from './eval-experiment-types'
 import { evalAPI } from './eval-service'
 

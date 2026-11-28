@@ -1,7 +1,7 @@
 import { routeTelemetry } from './telemetry-fixtures'
 import { expect, test } from './test-fixtures'
 import type { Page } from '@playwright/test'
-import { projectPromptfooDataset } from '../src/features/evals/promptfoo-adapter'
+import { projectPromptfooDataset } from '../src/features/evals/Source/promptfoo-adapter'
 
 const datasetID = 'c'.repeat(64)
 

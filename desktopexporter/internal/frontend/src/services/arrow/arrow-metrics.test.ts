@@ -11,7 +11,7 @@ import {
 import { ArrowFrame } from './arrow-data'
 import { metricAggregateView, metricView } from './arrow-metrics'
 import { columnView, cachedColumnView } from './arrow-record'
-import { telemetryDataset } from '@/test/native-telemetry-fixtures'
+import { telemetryDataset } from '@/test/fixtures/native-telemetry-fixtures'
 
 describe('native metric accessors', () => {
   it('retains aggregate counts beyond uint64 and omits unavailable extents', () => {

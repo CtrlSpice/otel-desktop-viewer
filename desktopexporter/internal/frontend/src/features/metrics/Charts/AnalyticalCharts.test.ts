@@ -6,7 +6,7 @@ import HistogramChart from '../Histograms/HistogramChart.svelte'
 import { chartPadding } from './MetricChartPlot.svelte'
 import HistogramHeatmap from '../Histograms/HistogramHeatmap.svelte'
 import MetricTimeSeriesChart from './MetricTimeSeriesChart.svelte'
-import MetricChartHarness from '@/test/MetricChartHarness.svelte'
+import MetricChartHarness from '@/test/harnesses/MetricChartHarness.svelte'
 import type { HistogramSlicePoint } from '@/features/metrics/Histograms/histogram-aggregation'
 import { histogramDatapointToChartDatapoint } from '@/features/metrics/Histograms/histogram-aggregation'
 import type {

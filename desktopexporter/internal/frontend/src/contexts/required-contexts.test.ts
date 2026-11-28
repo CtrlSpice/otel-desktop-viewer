@@ -1,9 +1,9 @@
 // @vitest-environment jsdom
 import { describe, expect, it } from 'vitest'
 import { render } from '@testing-library/svelte'
-import RequiredContextConsumer from '@/test/RequiredContextConsumer.svelte'
-import RequiredMetricViewContextConsumer from '@/test/RequiredMetricViewContextConsumer.svelte'
-import RequiredRouteContextConsumer from '@/test/RequiredRouteContextConsumer.svelte'
+import RequiredContextConsumer from '@/test/harnesses/RequiredContextConsumer.svelte'
+import RequiredMetricViewContextConsumer from '@/test/harnesses/RequiredMetricViewContextConsumer.svelte'
+import RequiredRouteContextConsumer from '@/test/harnesses/RequiredRouteContextConsumer.svelte'
 
 describe('required app contexts', () => {
   it('throws when the time provider is absent', () => {

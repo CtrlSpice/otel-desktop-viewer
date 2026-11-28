@@ -15,15 +15,15 @@
   import {
     compareEvalExperiments,
     type EvalExperimentSort,
-  } from '@/features/evals/experiment-sort'
-  import EvalExperimentSummary from '@/features/evals/EvalExperimentSummary.svelte'
-  import EvalOutcomeFilter from '@/features/evals/EvalOutcomeFilter.svelte'
-  import { toExperimentCard } from '@/features/evals/experiment-summary'
+  } from '@/features/evals/Experiments/experiment-sort'
+  import EvalExperimentSummary from '@/features/evals/Experiments/EvalExperimentSummary.svelte'
+  import EvalOutcomeFilter from '@/features/evals/Experiments/EvalOutcomeFilter.svelte'
+  import { toExperimentCard } from '@/features/evals/Experiments/experiment-summary'
   import {
     outcomeKey,
     readExperimentOutcomeFilter,
     experimentOutcomeOptions,
-  } from '@/features/evals/experiment-outcome-filter'
+  } from '@/features/evals/Experiments/experiment-outcome-filter'
   import EvalResults from '@/features/evals/Results/EvalResults.svelte'
   import SignalFooter from '@/components/shared/Cards/SignalFooter.svelte'
   import DetailNav from '@/components/shared/Detail/DetailNav.svelte'
@@ -33,11 +33,11 @@
     projectPromptfooDataset,
     type EvalSourceDataset,
     type EvalSourceProjection,
-  } from '@/features/evals/promptfoo-adapter'
+  } from '@/features/evals/Source/promptfoo-adapter'
   import {
     evalSourceFieldCopy,
     evalSourceExperimentCopy,
-  } from '@/features/evals/eval-source-copy'
+  } from '@/features/evals/Source/eval-source-copy'
   import { telemetryAPI } from '@/services/telemetry-service'
   import {
     buildEvalOutline,
@@ -56,7 +56,7 @@
     EvalExperimentSearchPage,
     EvalStoredExperimentSummary,
   } from '@/features/evals/services/eval-experiment-types'
-  import type { EvalExperimentCardData } from '@/features/evals/experiment-summary'
+  import type { EvalExperimentCardData } from '@/features/evals/Experiments/experiment-summary'
   import { getRouteContext } from '@/contexts/route-context.svelte'
   import { navigate, buildSearch, withQueryPatch } from '@/route'
   import { INGESTION_ISSUES_ID } from '@/components/shared/Import/IngestionIssues.svelte'

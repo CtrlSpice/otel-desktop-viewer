@@ -5,9 +5,9 @@ import { traceData, traceWaterfallData } from './arrow-traces'
 import { logData, logTableRow, traceSummary } from './arrow-summaries'
 import { attributeKey, serviceConnection } from './arrow-discovery'
 import { attributeMatch } from './arrow-search'
-import { telemetryDataset } from '@/test/native-telemetry-fixtures'
-import { traceSummaryTable } from '@/test/arrow-fixtures'
-import type { TraceFixture } from '@/test/telemetry-fixture-types'
+import { telemetryDataset } from '@/test/fixtures/native-telemetry-fixtures'
+import { traceSummaryTable } from '@/test/fixtures/arrow-fixtures'
+import type { TraceFixture } from '@/test/fixtures/telemetry-fixture-types'
 
 afterEach(() => vi.restoreAllMocks())
 

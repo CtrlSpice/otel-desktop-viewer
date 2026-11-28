@@ -3,7 +3,7 @@ import { describe, expect, it, vi } from 'vitest'
 import { fireEvent, screen, waitFor } from '@testing-library/svelte'
 import { renderWithContexts } from '@/test/render-helpers'
 import type { MetricViewData } from '@/types/api-types'
-import TimeseriesPanelHarness from '@/test/TimeseriesPanelHarness.svelte'
+import TimeseriesPanelHarness from '@/test/harnesses/TimeseriesPanelHarness.svelte'
 
 const { getMetricSeries } = vi.hoisted(() => ({ getMetricSeries: vi.fn() }))
 const { copyText } = vi.hoisted(() => ({

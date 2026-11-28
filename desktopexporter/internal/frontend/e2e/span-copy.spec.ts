@@ -3,7 +3,7 @@ import AxeBuilder from '@axe-core/playwright'
 import type { Page } from '@playwright/test'
 import { expect, test } from './test-fixtures'
 import { THEMES, themeRgb } from './theme-colours'
-import type { TraceFixture } from '../src/test/telemetry-fixture-types'
+import type { TraceFixture } from '../src/test/fixtures/telemetry-fixture-types'
 
 const traceID = '12345678901234567890123456789012'
 const rootID = '1111111111111111'

@@ -7,7 +7,7 @@ import { navigate } from '@/route'
 import { evalAPI } from '@/features/evals/services/eval-service'
 import { telemetryAPI } from '@/services/telemetry-service'
 import { copyText } from '@/utils/clipboard'
-import { projectPromptfooDataset } from '@/features/evals/promptfoo-adapter'
+import { projectPromptfooDataset } from '@/features/evals/Source/promptfoo-adapter'
 import type {
   EvalExperimentSearchPage,
   EvalExperimentSourcePage,

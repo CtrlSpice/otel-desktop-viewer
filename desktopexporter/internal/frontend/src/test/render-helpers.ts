@@ -1,6 +1,6 @@
 import { render } from '@testing-library/svelte'
 import type { Component, ComponentProps } from 'svelte'
-import ContextHarness from './ContextHarness.svelte'
+import ContextHarness from './harnesses/ContextHarness.svelte'
 
 /**
  * Renders a component inside route + time contexts.

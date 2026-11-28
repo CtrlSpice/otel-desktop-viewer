@@ -14,7 +14,7 @@ import type {
   ScopeData,
   SumDataPoint,
 } from '@/types/api-types'
-import MetricViewProbe from '@/test/MetricViewProbe.svelte'
+import MetricViewProbe from '@/test/harnesses/MetricViewProbe.svelte'
 import { renderWithContexts, setTestUrl } from '@/test/render-helpers'
 import { metricViewStorageKey } from '@/features/metrics/Series/metric-timeseries-visible'
 import { detailPanel } from '@/state/detail-panel.svelte'

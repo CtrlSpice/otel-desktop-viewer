@@ -2,7 +2,7 @@
 import { describe, expect, it, vi } from 'vitest'
 import { tick } from 'svelte'
 import { render, screen } from '@testing-library/svelte'
-import ExpandableValueHarness from '@/test/ExpandableValueHarness.svelte'
+import ExpandableValueHarness from '@/test/harnesses/ExpandableValueHarness.svelte'
 
 /**
  * jsdom reports every layout measurement as 0, so "is this clipped" cannot be
