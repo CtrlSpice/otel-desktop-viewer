@@ -186,8 +186,9 @@ export default class PiProvider {
     const content = Array.isArray(message?.content) ? message.content.map(record) : []
     const output = content.filter(block => block.type === 'text').map(block => block.text).join('\n')
     const settled = events.findLast(event => event.type === 'agent_settled')
+    const runtimeVersion = String(JSON.parse(fs.readFileSync(path.join(modules, '@earendil-works/pi-coding-agent/package.json'), 'utf8')).version)
     const metadata = {
-      ...identity, runtime: 'pi', runtimeVersion: '1.5.2', model: `${provider}/${model}`,
+      ...identity, runtime: 'pi', runtimeVersion, model: `${provider}/${model}`,
       evidence, workspace, sessionID: events.find(event => event.type === 'session')?.id,
       elapsedSeconds: (performance.now() - started) / 1000, exit,
       toolCalls: events.filter(event => event.type === 'tool_execution_start').length,
