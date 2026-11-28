@@ -2,7 +2,7 @@ import type {
   WaterfallSpan as SpanData,
   WaterfallSpanNode as SpanNode,
 } from '@/types/api-types'
-import type { TreeConnectorMeta } from '@/components/shared/TreeGutter.svelte'
+import type { TreeConnectorMeta } from '@/components/shared/Tree/TreeGutter.svelte'
 
 type DepthList = readonly { depth: number }[]
 

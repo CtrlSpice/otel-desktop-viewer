@@ -14,7 +14,7 @@
     LogErrorTarget,
   } from '@/types/api-types'
   import PaneHeader from '@/components/shared/Layout/WorkspaceHeader.svelte'
-  import ErrorNavigationBadge from '@/components/shared/ErrorNavigationBadge.svelte'
+  import ErrorNavigationBadge from '@/components/shared/Cards/ErrorNavigationBadge.svelte'
   import TableColumnHeading from '@/components/shared/Tables/TableColumnHeading.svelte'
   import TableValueCell from '@/components/shared/Tables/TableValueCell.svelte'
   import Identifier from '@/components/shared/Identifier.svelte'

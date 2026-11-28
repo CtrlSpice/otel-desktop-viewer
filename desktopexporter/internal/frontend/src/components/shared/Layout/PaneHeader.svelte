@@ -158,7 +158,7 @@
 </script>
 
 <script lang="ts">
-  import ServiceDot from '../ServiceDot.svelte'
+  import ServiceDot from '../Visuals/ServiceDot.svelte'
   import { handleTablistKeydown } from '../utils/tablist-keyboard'
   let props: PaneHeaderProps = $props()
 

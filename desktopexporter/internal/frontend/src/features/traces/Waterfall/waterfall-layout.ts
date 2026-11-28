@@ -2,7 +2,7 @@ import type {
   WaterfallSpanNode as SpanNode,
   TraceLogSummary,
 } from '@/types/api-types'
-import type { TreeConnectorMeta } from '@/components/shared/TreeGutter.svelte'
+import type { TreeConnectorMeta } from '@/components/shared/Tree/TreeGutter.svelte'
 import { getServiceName } from '@/utils/resource'
 import {
   spanNameColor,

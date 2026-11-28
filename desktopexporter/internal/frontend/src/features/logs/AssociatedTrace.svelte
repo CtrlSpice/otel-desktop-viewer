@@ -2,7 +2,7 @@
   import type { SpanTiming, TraceSummary } from '@/types/api-types'
   import Identifier from '@/components/shared/Identifier.svelte'
   import LoadingStatus from '@/components/shared/LoadingStatus.svelte'
-  import UnavailableTelemetryReference from '@/components/shared/UnavailableTelemetryReference.svelte'
+  import UnavailableTelemetryReference from '@/components/shared/Detail/UnavailableTelemetryReference.svelte'
   import { telemetryAPI } from '@/services/telemetry-service'
   import { createRead } from '@/services/reads'
   import {

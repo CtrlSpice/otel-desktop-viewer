@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { afterEach, describe, expect, it } from 'vitest'
 import { fireEvent, render, screen } from '@testing-library/svelte'
-import ThemeToggle from '../components/shared/ThemeToggle.svelte'
+import ThemeToggle from '../components/shared/Toolbar/ThemeToggle.svelte'
 
 describe('Svelte transition fallback', () => {
   const animate = Element.prototype.animate

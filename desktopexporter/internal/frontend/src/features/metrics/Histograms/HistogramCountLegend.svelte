@@ -3,7 +3,7 @@
   import { computeHeatmapLegendEntries } from '@/features/metrics/Histograms/heatmap-legend'
   import { computeHistogramBarColorScale } from '@/features/metrics/Histograms/heatmap-color-scale'
   import { themeSignal } from '@/state/theme.svelte'
-  import LegendRows from '@/components/shared/LegendRows.svelte'
+  import LegendRows from '@/components/shared/Visuals/LegendRows.svelte'
 
   const ctx = getMetricViewContext()
 

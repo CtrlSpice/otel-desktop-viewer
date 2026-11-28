@@ -11,7 +11,7 @@
     RefreshIcon,
   } from '@hugeicons/core-free-icons'
   import WorkspaceHeader from '@/components/shared/Layout/WorkspaceHeader.svelte'
-  import SignalFooter from '@/components/shared/SignalFooter.svelte'
+  import SignalFooter from '@/components/shared/Cards/SignalFooter.svelte'
   import ServiceCard from './ServiceCard.svelte'
   import ServiceLabelsPopover from './ServiceLabelsPopover.svelte'
   import ServiceMapLayout from './ServiceMapLayout.svelte'

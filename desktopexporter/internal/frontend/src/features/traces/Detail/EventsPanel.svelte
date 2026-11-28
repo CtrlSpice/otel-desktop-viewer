@@ -3,8 +3,8 @@
   import type { EventData } from '@/types/api-types'
   import SpanField from '@/components/shared/Detail/DetailProperty.svelte'
   import AttributeRows from '@/components/shared/Detail/AttributeRows.svelte'
-  import DisclosureSignalCard from '@/components/shared/DisclosureSignalCard.svelte'
-  import SignalDate from '@/components/shared/SignalDate.svelte'
+  import DisclosureSignalCard from '@/components/shared/Cards/DisclosureSignalCard.svelte'
+  import SignalDate from '@/components/shared/Cards/SignalDate.svelte'
   import { formatTimestamp } from '@/utils/time'
   import {
     toolEventProvenance,

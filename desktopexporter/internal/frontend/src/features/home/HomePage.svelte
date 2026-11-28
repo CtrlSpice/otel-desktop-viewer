@@ -28,7 +28,7 @@
   import LoadingStatus from '@/components/shared/LoadingStatus.svelte'
   import IngestionIssues, {
     INGESTION_ISSUES_ID,
-  } from '@/components/shared/IngestionIssues.svelte'
+  } from '@/components/shared/Import/IngestionIssues.svelte'
   import HomeSidebar from '@/features/home/HomeSidebar.svelte'
   import GettingStarted from '@/features/home/GettingStarted.svelte'
   import ServiceTelemetry from '@/features/home/ServiceTelemetry.svelte'

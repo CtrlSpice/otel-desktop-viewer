@@ -69,9 +69,9 @@
   import { detailPanel } from '@/state/detail-panel.svelte'
   import LogDetailPanel from '@/features/logs/LogDetailView.svelte'
   import type { DetailViewMode } from '@/components/shared/Detail/DetailViewTabs.svelte'
-  import Pagination from '@/components/shared/Pagination.svelte'
-  import SignalFooter from '@/components/shared/SignalFooter.svelte'
-  import { INGESTION_ISSUES_ID } from '@/components/shared/IngestionIssues.svelte'
+  import Pagination from '@/components/shared/Tables/Pagination.svelte'
+  import SignalFooter from '@/components/shared/Cards/SignalFooter.svelte'
+  import { INGESTION_ISSUES_ID } from '@/components/shared/Import/IngestionIssues.svelte'
   import type { ImportFailure } from '@/types/import-types'
 
   let {
