@@ -2,7 +2,7 @@
 import { beforeEach, expect, it } from 'vitest'
 import { fireEvent, render } from '@testing-library/svelte'
 import userEvent from '@testing-library/user-event'
-import DetailStackHarness from '@/test/DetailStackHarness.svelte'
+import DetailStackHarness from '@/test/harnesses/DetailStackHarness.svelte'
 
 beforeEach(() => localStorage.clear())
 

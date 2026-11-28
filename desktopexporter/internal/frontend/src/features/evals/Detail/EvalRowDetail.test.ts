@@ -9,7 +9,7 @@ import { exampleExperiments } from '../examples'
 import { buildEvalOutline } from '../Results/eval-outline'
 import { groupResults } from '../Results/group-results'
 import { indexEvalTraces } from '../Telemetry/eval-traces'
-import type { EvalSourceFieldCopy } from '../eval-source-copy'
+import type { EvalSourceFieldCopy } from '../Source/eval-source-copy'
 
 vi.mock('@/utils/clipboard', () => ({ copyText: vi.fn() }))
 

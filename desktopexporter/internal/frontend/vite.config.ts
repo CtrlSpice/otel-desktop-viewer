@@ -14,7 +14,7 @@ const useTailwind = !process.env.VITEST || process.env.VITEST_BROWSER === '1'
 
 const JSDOM_ENV_RE = /@vitest-environment\s+jsdom\b/
 const ISOLATED_NODE_TEST_RE =
-  /\bvi\s*\.\s*(?:mock|doMock|unmock|hoisted|resetModules|stubGlobal|unstubAllGlobals|stubEnv|unstubAllEnvs|useFakeTimers|spyOn|restoreAllMocks|clearAllMocks|resetAllMocks)\b|\bprocess\.env\b|@\/test\/(?:telemetry-service-fixtures|service-map-fixtures)\b/
+  /\bvi\s*\.\s*(?:mock|doMock|unmock|hoisted|resetModules|stubGlobal|unstubAllGlobals|stubEnv|unstubAllEnvs|useFakeTimers|spyOn|restoreAllMocks|clearAllMocks|resetAllMocks)\b|\bprocess\.env\b|@\/test\/fixtures\/(?:telemetry-service-fixtures|service-map-fixtures)\b/
 
 interface TestFilePartition {
   domFiles: string[]

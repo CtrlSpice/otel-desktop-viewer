@@ -5,7 +5,7 @@ import type {
   LogFixture,
   TraceFixture,
   AttributeFixture,
-} from '../src/test/telemetry-fixture-types'
+} from '../src/test/fixtures/telemetry-fixture-types'
 import type { LogErrorNavigation, LogColumn } from '../src/types/api-types'
 
 const firstID = '00000000-0000-0000-0000-000000000001'

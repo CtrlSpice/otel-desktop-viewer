@@ -4,7 +4,7 @@ import { tick } from 'svelte'
 import { fireEvent, screen, waitFor } from '@testing-library/svelte'
 import WaterfallView from './WaterfallView.svelte'
 import type { SpanNode } from '@/types/api-types'
-import { spanNode } from '@/test/waterfall-fixtures'
+import { spanNode } from '@/test/fixtures/waterfall-fixtures'
 import { renderWithContexts } from '@/test/render-helpers'
 import { resetCollapseStoreForTests } from './waterfall-collapse-store'
 import { scrollMock } from '@/test/mock-virtual-list'
@@ -18,7 +18,7 @@ import {
 
 vi.mock('@humanspeak/svelte-virtual-list', async () => {
   const { default: MockVirtualList } =
-    await import('@/test/MockVirtualList.svelte')
+    await import('@/test/harnesses/MockVirtualList.svelte')
   return { default: MockVirtualList }
 })
 

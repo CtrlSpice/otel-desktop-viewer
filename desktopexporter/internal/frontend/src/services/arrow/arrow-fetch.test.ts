@@ -6,7 +6,7 @@ import {
   JsonRpcError,
   RequestAbortedError,
 } from '../telemetry-service'
-import { arrowResponse } from '@/test/arrow-fixtures'
+import { arrowResponse } from '@/test/fixtures/arrow-fixtures'
 
 afterEach(() => vi.unstubAllGlobals())
 

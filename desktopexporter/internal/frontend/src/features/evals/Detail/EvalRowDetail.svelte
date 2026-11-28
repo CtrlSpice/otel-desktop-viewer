@@ -24,8 +24,8 @@
     type EvalExperiment,
     type EvalView,
   } from '../model'
-  import { caseSummary } from '../case-summary'
-  import { experimentSummary } from '../experiment-summary'
+  import { caseSummary } from '../Experiments/case-summary'
+  import { experimentSummary } from '../Experiments/experiment-summary'
   import EvalTelemetrySection from '../Telemetry/EvalTelemetrySection.svelte'
   import { evalTelemetrySummaries } from '../Telemetry/eval-telemetry-summaries'
   import { referenceKey } from '../Telemetry/eval-traces'
@@ -39,7 +39,7 @@
   import { completionLabel, completionTone } from '../Results/group-results'
   import type { EvalOutlineRow } from '../Results/eval-outline'
   import { formatDuration } from '@/utils/time'
-  import type { EvalSourceFieldCopy } from '../eval-source-copy'
+  import type { EvalSourceFieldCopy } from '../Source/eval-source-copy'
 
   let {
     experiment,

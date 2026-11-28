@@ -2,7 +2,7 @@
 import { render } from '@testing-library/svelte'
 import { tick } from 'svelte'
 import { describe, expect, it } from 'vitest'
-import ChartKeyboardStateHarness from '@/test/ChartKeyboardStateHarness.svelte'
+import ChartKeyboardStateHarness from '@/test/harnesses/ChartKeyboardStateHarness.svelte'
 import {
   lineCursorAt,
   type KeyboardLine,

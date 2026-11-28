@@ -5,7 +5,7 @@ import {
   attributeMatch,
   attributeSampleText,
 } from './arrow-search'
-import { telemetryDataset } from '@/test/native-telemetry-fixtures'
+import { telemetryDataset } from '@/test/fixtures/native-telemetry-fixtures'
 
 it('retains typed nested path segments and metadata ownership', async () => {
   const frame = new ArrowFrame(

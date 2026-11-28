@@ -1,6 +1,6 @@
 import { afterEach, expect, it, vi } from 'vitest'
-import { arrowResponse } from '@/test/arrow-fixtures'
-import { variantTable } from '@/test/variant-fixtures'
+import { arrowResponse } from '@/test/fixtures/arrow-fixtures'
+import { variantTable } from '@/test/fixtures/variant-fixtures'
 import { telemetryAPI } from '../telemetry-service'
 
 afterEach(() => vi.unstubAllGlobals())

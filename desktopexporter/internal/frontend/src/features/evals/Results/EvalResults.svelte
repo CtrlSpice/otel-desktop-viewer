@@ -16,7 +16,7 @@
   import AssessmentBadge from '../AssessmentBadge.svelte'
   import ExperimentStatusBadge from '../ExperimentStatusBadge.svelte'
   import EvalStatus from '../EvalStatus.svelte'
-  import { caseSummary } from '../case-summary'
+  import { caseSummary } from '../Experiments/case-summary'
   import TableSortButton from '@/components/shared/Tables/TableSortButton.svelte'
   import TableColumnHeading from '@/components/shared/Tables/TableColumnHeading.svelte'
   import ResizableTable from '@/components/shared/Tables/ResizableTable.svelte'

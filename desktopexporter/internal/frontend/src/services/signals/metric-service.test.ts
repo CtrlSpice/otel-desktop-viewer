@@ -1,11 +1,11 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { telemetryAPI, JsonRpcError } from '../telemetry-service'
-import type { MetricFixture } from '@/test/telemetry-fixture-types'
+import type { MetricFixture } from '@/test/fixtures/telemetry-fixture-types'
 import type { ReceivedHistogramDataPoint } from '@/types/api-types'
 import {
   stubRpcResponse,
   stubRpcResult,
-} from '@/test/telemetry-service-fixtures'
+} from '@/test/fixtures/telemetry-service-fixtures'
 
 function metricResult(overrides: Partial<MetricFixture> = {}): MetricFixture {
   return {

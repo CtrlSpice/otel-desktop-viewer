@@ -1,5 +1,5 @@
 <script module lang="ts">
-  import type { EvalSourceTextLoader } from '../eval-source-copy'
+  import type { EvalSourceTextLoader } from '../Source/eval-source-copy'
 
   export type EvalGraderInput = {
     text: string

@@ -9,7 +9,7 @@ import {
   TIME_RANGE_PRESETS,
 } from '@/contexts/time-context.svelte'
 import { loadRecentTimeRanges, normalizeTimezone } from '@/utils/time'
-import TimeProbe from '@/test/TimeProbe.svelte'
+import TimeProbe from '@/test/harnesses/TimeProbe.svelte'
 import { renderWithContexts, setTestUrl } from '@/test/render-helpers'
 import { navigate, parseRoute } from '@/route'
 

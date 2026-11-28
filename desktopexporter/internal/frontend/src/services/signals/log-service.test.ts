@@ -1,8 +1,8 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { telemetryAPI } from '../telemetry-service'
 import type { TraceLogSummary } from '@/types/api-types'
-import { logSummaryTable, logDetailTable } from '@/test/arrow-fixtures'
-import { stubArrowResult } from '@/test/telemetry-service-fixtures'
+import { logSummaryTable, logDetailTable } from '@/test/fixtures/arrow-fixtures'
+import { stubArrowResult } from '@/test/fixtures/telemetry-service-fixtures'
 
 afterEach(() => {
   vi.unstubAllGlobals()

@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { describe, expect, it } from 'vitest'
 import { buildWaterfallRows, getTraceBounds } from './waterfall-layout'
-import { spanNode } from '@/test/waterfall-fixtures'
+import { spanNode } from '@/test/fixtures/waterfall-fixtures'
 import {
   spanNameColor,
   traceServiceColor,

@@ -15,7 +15,7 @@ import type {
   PointFixture,
   SeriesFixture,
   MetricFixture,
-} from '../src/test/telemetry-fixture-types'
+} from '../src/test/fixtures/telemetry-fixture-types'
 import type { MetricSummary } from '../src/types/api-types'
 
 // The test transport encodes these readable timestamp fixtures as native Arrow.
@@ -4714,7 +4714,7 @@ test('dense pinned legends scroll by wheel and keyboard at the 280px chart floor
   // Mount the real shared card with a dense readout at the supported chart floor.
   // Raw currently pins only one series; this isolates overflow from selection policy.
   await page.evaluate(async () => {
-    const path = '/src/test/DenseChartStickyHarness.svelte'
+    const path = '/src/test/harnesses/DenseChartStickyHarness.svelte'
     const { default: Harness, mount } = await import(path)
     mount(Harness, { target: document.body })
   })

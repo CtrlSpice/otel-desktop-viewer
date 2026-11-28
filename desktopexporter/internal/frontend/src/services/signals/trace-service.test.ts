@@ -1,14 +1,17 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { telemetryAPI } from '../telemetry-service'
 import { getOperatorsForFieldType, OPERATORS } from '@/search/model'
-import type { TraceFixture } from '@/test/telemetry-fixture-types'
-import { arrowResponse, traceSummaryTable } from '@/test/arrow-fixtures'
+import type { TraceFixture } from '@/test/fixtures/telemetry-fixture-types'
+import {
+  arrowResponse,
+  traceSummaryTable,
+} from '@/test/fixtures/arrow-fixtures'
 import { Table, Bool, vectorFromArray } from 'apache-arrow'
-import { telemetryDataset } from '@/test/native-telemetry-fixtures'
+import { telemetryDataset } from '@/test/fixtures/native-telemetry-fixtures'
 import {
   stubArrowResult,
   stubRpcResult,
-} from '@/test/telemetry-service-fixtures'
+} from '@/test/fixtures/telemetry-service-fixtures'
 
 function stubTraceResult(result: TraceFixture) {
   stubArrowResult(telemetryDataset('getTraceView', result))

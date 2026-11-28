@@ -7,7 +7,7 @@ import { telemetryAPI } from '@/services/telemetry-service'
 import * as navigationCounts from '@/contexts/navigation-counts.svelte'
 import { navigate } from '@/route'
 import { renderWithContexts, setTestUrl } from '@/test/render-helpers'
-import { mockHomeEnvironment } from '@/test/service-map-fixtures'
+import { mockHomeEnvironment } from '@/test/fixtures/service-map-fixtures'
 import {
   serviceIdentity,
   type ServiceSummary,

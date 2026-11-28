@@ -16,7 +16,7 @@ import { ArrowCell, ArrowFrame } from './arrow-data'
 import { attributeValue, rowViews } from './arrow-values'
 import { logSummary } from './arrow-summaries'
 import { attributeValueCopy } from '@/components/shared/Detail/detail-value'
-import { logSummaryTable } from '@/test/arrow-fixtures'
+import { logSummaryTable } from '@/test/fixtures/arrow-fixtures'
 import { tableValuePreview } from '@/components/shared/Tables/table-value-preview'
 
 describe('Arrow value presentation', () => {

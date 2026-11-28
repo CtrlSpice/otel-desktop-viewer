@@ -9,7 +9,7 @@ import {
   edge,
   evidence,
   mountServiceMap,
-} from '@/test/service-map-fixtures'
+} from '@/test/fixtures/service-map-fixtures'
 
 afterEach(() => vi.restoreAllMocks())
 

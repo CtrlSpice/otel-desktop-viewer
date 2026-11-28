@@ -2,7 +2,7 @@
 import { describe, expect, it, vi } from 'vitest'
 import { tick } from 'svelte'
 import { screen } from '@testing-library/svelte'
-import SignalListPageProbe from '@/test/SignalListPageProbe.svelte'
+import SignalListPageProbe from '@/test/harnesses/SignalListPageProbe.svelte'
 import { renderWithContexts, setTestUrl } from '@/test/render-helpers'
 
 type Item = { id: string; name: string }

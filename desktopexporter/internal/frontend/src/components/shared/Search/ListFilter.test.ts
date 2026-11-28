@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { cleanup, fireEvent, render, screen } from '@testing-library/svelte'
 import { afterEach, expect, it, vi } from 'vitest'
-import ListFilterHarness from '@/test/ListFilterHarness.svelte'
+import ListFilterHarness from '@/test/harnesses/ListFilterHarness.svelte'
 
 afterEach(cleanup)
 

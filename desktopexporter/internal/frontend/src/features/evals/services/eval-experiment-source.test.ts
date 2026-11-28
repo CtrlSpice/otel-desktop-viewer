@@ -4,7 +4,7 @@ import {
   loadEvalExperimentSource,
 } from './eval-experiment-source'
 import { evalAPI } from './eval-service'
-import { evalProjectionLimits } from '@/features/evals/promptfoo-adapter'
+import { evalProjectionLimits } from '@/features/evals/Source/promptfoo-adapter'
 import type { EvalExperimentSourcePage } from './eval-experiment-types'
 
 afterEach(() => vi.restoreAllMocks())

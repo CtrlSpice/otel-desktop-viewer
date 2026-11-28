@@ -11,7 +11,7 @@ import { parseQuery } from '@/components/shared/Search/queryParser'
 import {
   stubRpcResponse,
   stubRpcResult,
-} from '@/test/telemetry-service-fixtures'
+} from '@/test/fixtures/telemetry-service-fixtures'
 
 function captureRequest() {
   const fetchMock = vi

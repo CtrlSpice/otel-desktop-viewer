@@ -3,7 +3,7 @@ import { expect, test } from './test-fixtures'
 import type {
   LogFixture,
   TraceFixture,
-} from '../src/test/telemetry-fixture-types'
+} from '../src/test/fixtures/telemetry-fixture-types'
 
 const traceID = '12345678901234567890123456789012'
 const spanID = '1234567890123456'

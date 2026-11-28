@@ -4,7 +4,7 @@ import type { Page } from '@playwright/test'
 import type {
   AttributeFixture,
   LogFixture,
-} from '../src/test/telemetry-fixture-types'
+} from '../src/test/fixtures/telemetry-fixture-types'
 
 // Exercise the shared field card with retained telemetry, independently of
 // Evals' run/attempt navigation and its retired presentation-only examples.

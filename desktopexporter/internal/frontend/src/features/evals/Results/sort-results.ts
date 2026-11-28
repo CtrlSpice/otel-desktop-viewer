@@ -1,5 +1,5 @@
 import { evalToolCounts, type EvalResult } from '../model'
-import { startedTimestamp } from '../experiment-sort'
+import { startedTimestamp } from '../Experiments/experiment-sort'
 
 export type ResultSortKey =
   | 'name'
