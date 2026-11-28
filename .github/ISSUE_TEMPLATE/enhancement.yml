@@ -1,0 +1,66 @@
+name: Enhancement
+description: Improve something that already works (polish, ergonomics, clarity, or performance).
+title: "[enhancement] "
+labels: ["kind/enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: Something already works, but could feel smoother or clearer? Tell me about it.
+
+  - type: textarea
+    id: current-behaviour
+    attributes:
+      label: What feels awkward or limited right now?
+      description: Describe the existing feature and where friction shows up when you use it.
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposed-improvement
+    attributes:
+      label: What would feel better?
+      description: A rough idea is completely fine. Even "I am not sure of the exact fix, but this bit gets in my way" helps.
+    validations:
+      required: true
+
+  - type: checkboxes
+    id: area
+    attributes:
+      label: Where does this live?
+      options:
+        - label: Home / service map
+        - label: Traces
+        - label: Metrics
+        - label: Logs
+        - label: Cross-signal / search
+        - label: CLI
+        - label: Import / export
+        - label: Docs
+        - label: Not sure / general
+
+  - type: textarea
+    id: anything-else
+    attributes:
+      label: Anything else?
+      description: Screenshots, mockups, examples from other tools, or related issues.
+
+  - type: markdown
+    attributes:
+      value: |
+        ---
+        ### Bonus: Dad joke jar
+        Completely optional, genuinely appreciated, and shamelessly recycled on my kids. Good bad jokes have been known to inspire suspiciously fast triage.
+
+  - type: textarea
+    id: dad-joke
+    attributes:
+      label: Drop a dad joke here
+      placeholder: "Why did the seagull fly over the sea? If it flew over the bay it would be called a bagel."
+
+  - type: checkboxes
+    id: coc
+    attributes:
+      label: Code of Conduct
+      options:
+        - label: I agree to follow this project's [Code of Conduct](https://github.com/CtrlSpice/otel-desktop-viewer/blob/main/docs/CODE_OF_CONDUCT.md).
+          required: true

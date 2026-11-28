@@ -1,0 +1,5 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Documentation
+    url: https://github.com/CtrlSpice/otel-desktop-viewer/tree/main/docs
+    about: Browse setup guides, CLI options, Docker usage, and architecture notes.

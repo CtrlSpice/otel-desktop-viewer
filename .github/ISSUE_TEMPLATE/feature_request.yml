@@ -1,56 +1,65 @@
 name: Feature Request
-description: What's missing? What's awkward?
+description: Propose a new capability that does not exist yet.
 title: "[feature] "
-labels: ["enhancement"]
+labels: ["kind/feature"]
 body:
   - type: markdown
     attributes:
-      value: Got an idea? Tell me about it.
+      value: Got an idea for something new? Tell me about it.
 
   - type: textarea
     id: problem
     attributes:
-      label: What problem does this solve?
-      description: What are you trying to do? What's in the way?
+      label: What are you trying to do?
+      description: Describe the workflow or debugging task that is missing today.
     validations:
       required: true
 
   - type: textarea
-    id: solution
+    id: proposal
     attributes:
-      label: What would make this better for you?
-      description: Rough idea is fine. Even "I'm not sure but this bit feels weird" is helpful.
+      label: What would help?
+      description: Share how you imagine using it. A rough sketch or example is plenty.
     validations:
       required: true
 
   - type: checkboxes
-    id: signal
+    id: area
     attributes:
       label: Where would this live?
       options:
+        - label: Home / service map
         - label: Traces
         - label: Metrics
         - label: Logs
-        - label: Cross-signal
+        - label: Cross-signal / search
+        - label: CLI
+        - label: Import / export
         - label: Not sure / general
 
   - type: textarea
-    id: anything-else
+    id: alternatives
     attributes:
-      label: Anything else?
-      description: Prior art, related issues, mockups, or context that might help.
+      label: Workarounds or context
+      description: Anything you are doing today to work around this, plus prior art, mockups, or related issues.
+
+  - type: markdown
+    attributes:
+      value: |
+        ---
+        ### Bonus: Dad joke jar
+        Completely optional, genuinely appreciated, and shamelessly recycled on my kids. Good bad jokes have been known to inspire suspiciously fast triage.
 
   - type: textarea
     id: dad-joke
     attributes:
-      label: Tell me a dad joke
-      description: Optional at your own risk.
-      placeholder: "Why did the axolotl get into observability? It wanted to keep an eye on things. It has four."
+      label: Drop a dad joke here
+      placeholder: "Why did the seagull fly over the sea? If it flew over the bay it would be called a bagel."
 
   - type: checkboxes
     id: coc
     attributes:
       label: Code of Conduct
       options:
-        - label: I agree to follow this project's [Code of Conduct](../blob/main/docs/CODE_OF_CONDUCT.md).
+        - label: I agree to follow this project's [Code of Conduct](https://github.com/CtrlSpice/otel-desktop-viewer/blob/main/docs/CODE_OF_CONDUCT.md).
           required: true
