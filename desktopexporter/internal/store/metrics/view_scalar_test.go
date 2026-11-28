@@ -2079,6 +2079,8 @@ func TestScalarCounterArithmetic(t *testing.T) {
 	appendInt("mixed-hugeint-overflow", 200, math.MaxInt64)
 	appendInt("mixed-hugeint-reset", 100, math.MaxInt64)
 	appendDouble("mixed-hugeint-reset", 200, -math.Ldexp(1, 127))
+	appendInt("mixed-hugeint-overflow-reset", 100, math.MaxInt64)
+	appendDouble("mixed-hugeint-overflow-reset", 200, -math.Ldexp(1, 128))
 	appendDouble("double-overflow", 100, -math.MaxFloat64)
 	appendDouble("double-overflow", 200, math.MaxFloat64)
 
@@ -2186,7 +2188,8 @@ func TestScalarCounterArithmetic(t *testing.T) {
 	require.Equal(t, "2048", latestFor("mixed-below-min")["delta"])
 	require.Equal(t, "-9223372036854777856", latestFor("mixed-below-min-reset")["delta"])
 	require.Equal(t, math.Ldexp(1, 127), latestFor("mixed-hugeint-overflow")["delta"])
-	require.Equal(t, -math.Ldexp(1, 127), latestFor("mixed-hugeint-reset")["delta"])
+	require.Equal(t, "-170141183460469231731687303715884105728", latestFor("mixed-hugeint-reset")["delta"])
+	require.Equal(t, -math.Ldexp(1, 128), latestFor("mixed-hugeint-overflow-reset")["delta"])
 	require.Equal(t, "0x7ff0000000000000", latestFor("double-overflow")["delta"])
 	require.NotContains(t, latestFor("first"), "delta")
 	require.NotContains(t, latestFor("first"), "isReset")

@@ -16,8 +16,8 @@ import (
 )
 
 const (
-	source        = "d54cbbe3df17e8e5ce68312f483b4155836112aa"
-	archiveSHA256 = "93e3d1f9c84b6ec3493237d21565c01c2c19b9862e54e5552d3d7999ccc3bbb4"
+	source        = "8d78114e90a53823803660bf821f6073ac87da8c"
+	archiveSHA256 = "09b5c7757b41427da38f001d80fb51726deffe9367cff92ac92210d8bbeb7dbe"
 	bridgeDir     = "desktopexporter/internal/store/commitbridge"
 )
 
