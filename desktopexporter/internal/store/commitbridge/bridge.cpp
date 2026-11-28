@@ -36,8 +36,8 @@ void SetObserver(ClientContext &context, SetScope scope, Value &value) {
 void Load(ExtensionLoader &loader) {
     // This bridge uses C++ layouts. Refuse a different engine before accessing
     // them, even if its public version number is the same.
-    if (string(DuckDB::SourceID()) != "d54cbbe3df") {
-        throw InvalidInputException("otel_commits requires DuckDB source d54cbbe3df");
+    if (string(DuckDB::SourceID()) != "8d78114e90") {
+        throw InvalidInputException("otel_commits requires DuckDB source 8d78114e90");
     }
     auto &config = DBConfig::GetConfig(loader.GetDatabaseInstance());
     config.AddExtensionOption("otel_commit_observer", "Viewer commit observer", LogicalType::UBIGINT,
