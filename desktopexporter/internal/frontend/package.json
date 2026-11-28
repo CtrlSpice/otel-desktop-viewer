@@ -48,7 +48,7 @@
     "d3-scale": "^4.0.3",
     "d3-shape": "^3.2.1",
     "daisyui": "^5.8.2",
-    "layerchart": "^2.12.0",
+    "layerchart": "^2.13.0",
     "marked": "18.3.0",
     "moment-timezone": "^0.6.6",
     "style-mod": "4.1.5",
