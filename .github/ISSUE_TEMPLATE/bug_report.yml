@@ -91,11 +91,17 @@ body:
       label: Anything else?
       description: Screenshots, sample OTLP JSON, config snippets, or related issues.
 
+  - type: markdown
+    attributes:
+      value: |
+        ---
+        ### Bonus: Dad joke jar
+        Completely optional, genuinely appreciated, and shamelessly recycled on my kids. Good bad jokes have been known to inspire suspiciously fast triage.
+
   - type: textarea
     id: dad-joke
     attributes:
-      label: Tell me a dad joke
-      description: Optional at your own risk.
+      label: Drop a dad joke here
       placeholder: "Why did the axolotl get into observability? It wanted to keep an eye on things. It has four."
 
   - type: checkboxes
