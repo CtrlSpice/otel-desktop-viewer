@@ -17,7 +17,7 @@
     "verify:integration": "node verify-integration.ts"
   },
   "dependencies": {
-    "@earendil-works/pi-coding-agent": "1.6.0",
+    "@earendil-works/pi-coding-agent": "1.6.1",
     "@opentelemetry/api": "1.10.0",
     "@opentelemetry/exporter-logs-otlp-http": "0.301.2",
     "@opentelemetry/resources": "3.1.1",
