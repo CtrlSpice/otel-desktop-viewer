@@ -7,19 +7,15 @@ description: "Use when preparing or running evaluations with OTel Desktop Viewer
 
 This starter skill covers evaluation execution and telemetry setup.
 Use the viewer's inspection guide for telemetry queries: `otel-desktop-viewer skills`.
-The setup below was checked with Promptfoo 0.125.1, Pi 1.5.0, and Claude Code 2.1.307.
-Check capabilities again when runtime versions change.
-
-The default viewer-usability runner uses Pi for OpenAI investigations and grading,
-and Claude Code for Opus investigations. OpenCode V2 has a separate entry point,
-`evals/viewer-usability/opencode-v2-evaluate.mjs`; it is not the default runner.
+The examples below were checked with Promptfoo 0.125.1 and Claude Code 2.1.307.
+Check capabilities again when runner or runtime versions change.
 
 ## Establish the run
 
 1. Identify the evaluation runner, agent runtime, and their versions.
 2. Read the user's approved questions, rubrics, providers, and repetition count.
 3. Locate the viewer UI/API endpoint and the OTLP receiver endpoint separately.
-4. Identify the fixture store and the observer store when evaluating the viewer itself.
+4. Keep the observer store separate from the system under test.
 5. Create a fresh durable evidence directory.
 6. Record the required detail: result rows, outer spans, or internal model/tool spans.
 
@@ -47,10 +43,6 @@ export PROMPTFOO_OTEL_ENDPOINT=http://127.0.0.1:4318/v1/traces
 Set these variables before the tracing SDK initializes.
 `PROMPTFOO_DISABLE_TELEMETRY=1` disables product analytics, not this OTel exporter.
 
-In this repository's viewer-usability harness, use `OTEL_EVAL_OBSERVER_HTTP` with the receiver's base URL instead.
-The harness config enables Promptfoo tracing and constructs the trace-export URL.
-Start or locate the receiver separately.
-
 ## Check the runtime's instrumentation
 
 Promptfoo spans describe evaluation and provider execution.
@@ -74,9 +66,7 @@ Replace the example base URL with the actual receiver.
 Preserve runtime-native parent relationships and links.
 Record actual model IDs and session IDs when the runtime supplies them.
 
-Pi 1.5.0 in this harness retains streamed JSON events.
-The current harness does not convert Pi model/tool events into OTel spans.
-Report that limitation when a user requests internal execution detail.
+When a runtime does not emit OTel spans natively, retain its streamed event logs and report that limitation when internal execution detail is requested.
 
 ## Preserve identities
 
@@ -85,12 +75,6 @@ Record explicit repetition identity when the exported result omits it.
 Use the agreed Experiment → Test case → Result mapping for saved results and live updates.
 Create Attempt identity only for a producer-recorded retry.
 Do not infer identity from display labels, timestamps, or row positions.
-
-This harness records received Promptfoo context in the invocation's local `identity.json`.
-It includes repetition context and the active provider `traceparent` when available.
-Provider responses do not copy that diagnostic object into their metadata.
-Use `vars.task_id` as this suite's question key.
-Treat these fields as harness-specific evidence, not universal producer fields.
 
 ## Check a small run first
 
