@@ -4,12 +4,14 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"net/http"
 	"os"
 	"path/filepath"
 	"testing"
 	"time"
 
 	"github.com/CtrlSpice/otel-desktop-viewer/internal/collector"
+	"github.com/CtrlSpice/otel-desktop-viewer/internal/settings"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.opentelemetry.io/collector/otelcol"
@@ -111,7 +113,8 @@ func TestStartupFailureIsNotAnsweredWithUsage(t *testing.T) {
 
 	// RunE must enable usage silencing; its initial value alone proves nothing.
 	t.Run("reaching RunE arms the silencing", func(t *testing.T) {
-		cmd := newCommand(set)
+		settingsPath := filepath.Join(t.TempDir(), "settings", "settings.json")
+		cmd := newRootCommand(set, http.DefaultClient, time.Now, runCollector, openViewerURLNoop, settingsPath)
 		require.False(t, cmd.SilenceUsage,
 			"not on the command, or a mistyped flag would be silenced too")
 		require.True(t, cmd.SilenceErrors,
@@ -132,16 +135,40 @@ func TestStartupFailureIsNotAnsweredWithUsage(t *testing.T) {
 	})
 }
 
+func openViewerURLNoop(string) error { return nil }
+
 func TestViewerStartupUsesParsedFlagsAndBrowserContext(t *testing.T) {
+	boolVal := func(v bool) *bool { return &v }
+	settingsPath := filepath.Join(t.TempDir(), "settings", "settings.json")
+
 	var defaults otelcol.CollectorSettings
 	_, _, err := execCLI(t, cliOptions{
+		settingsPath: settingsPath,
 		runViewer: func(_ context.Context, set otelcol.CollectorSettings) error {
 			defaults = set
 			return nil
 		},
 	}, "--open-browser=false")
 	require.NoError(t, err)
-	assert.Equal(t, collector.URIs(collector.ConfigOptions{Host: "localhost", HTTPPort: 4318, GRPCPort: 4317, BrowserPort: 8000}), defaults.ConfigProviderSettings.ResolverSettings.URIs)
+	expectedDefaults := collector.ConfigOptions{
+		Host:         "localhost",
+		HTTPPort:     4318,
+		GRPCPort:     4317,
+		BrowserPort:  8000,
+		DBMaxSize:    settings.DefaultDBMaxSize,
+		OpenBrowser:  boolVal(false),
+		SettingsFile: settingsPath,
+		SettingSources: settings.Sources{
+			Host:                  settings.SourceDefault,
+			HTTPPort:              settings.SourceDefault,
+			GRPCPort:              settings.SourceDefault,
+			BrowserPort:           settings.SourceDefault,
+			OpenBrowser:           settings.SourceFlag,
+			DBMaxSize:             settings.SourceDefault,
+			SelfTelemetryEndpoint: settings.SourceDefault,
+		},
+	}
+	assert.Equal(t, collector.URIs(expectedDefaults), defaults.ConfigProviderSettings.ResolverSettings.URIs)
 
 	for _, badDB := range []string{"", "   ", ":memory:", ":MEMORY:"} {
 		t.Run("rejects invalid --db "+badDB, func(t *testing.T) {
@@ -162,6 +189,7 @@ func TestViewerStartupUsesParsedFlagsAndBrowserContext(t *testing.T) {
 	var received otelcol.CollectorSettings
 	opened := make(chan string, 1)
 	_, _, err = execCLI(t, cliOptions{
+		settingsPath: settingsPath,
 		runViewer: func(_ context.Context, set otelcol.CollectorSettings) error {
 			received = set
 			return nil
@@ -172,7 +200,26 @@ func TestViewerStartupUsesParsedFlagsAndBrowserContext(t *testing.T) {
 		},
 	}, "--host", "0.0.0.0", "--http", "14318", "--grpc", "14317", "--browser-port", "18000", "--db", "viewer.duckdb", "--db-max-size", "3GB", "--self-telemetry-endpoint", "http://localhost:4327")
 	require.NoError(t, err)
-	expected := collector.ConfigOptions{Host: "0.0.0.0", HTTPPort: 14318, GRPCPort: 14317, BrowserPort: 18000, DB: "viewer.duckdb", DBMaxSize: "3GB", SelfTelemetryEndpoint: "http://localhost:4327"}
+	expected := collector.ConfigOptions{
+		Host:                  "0.0.0.0",
+		HTTPPort:              14318,
+		GRPCPort:              14317,
+		BrowserPort:           18000,
+		DB:                    "viewer.duckdb",
+		DBMaxSize:             "3GB",
+		OpenBrowser:           boolVal(true),
+		SettingsFile:          settingsPath,
+		SelfTelemetryEndpoint: "http://localhost:4327",
+		SettingSources: settings.Sources{
+			Host:                  settings.SourceFlag,
+			HTTPPort:              settings.SourceFlag,
+			GRPCPort:              settings.SourceFlag,
+			BrowserPort:           settings.SourceFlag,
+			OpenBrowser:           settings.SourceDefault,
+			DBMaxSize:             settings.SourceFlag,
+			SelfTelemetryEndpoint: settings.SourceFlag,
+		},
+	}
 	assert.Equal(t, collector.URIs(expected), received.ConfigProviderSettings.ResolverSettings.URIs)
 	assert.Equal(t, "env", received.ConfigProviderSettings.ResolverSettings.DefaultScheme)
 	select {
@@ -188,6 +235,84 @@ func TestViewerStartupUsesParsedFlagsAndBrowserContext(t *testing.T) {
 		t.Fatal("cancelled browser launch opened a URL")
 		return nil
 	})
+
+	ipv6Opened := make(chan string, 1)
+	_, _, err = execCLI(t, cliOptions{
+		settingsPath: settingsPath,
+		runViewer: func(_ context.Context, _ otelcol.CollectorSettings) error {
+			return nil
+		},
+		openURL: func(url string) error {
+			ipv6Opened <- url
+			return nil
+		},
+	}, "--host", "::1")
+	require.NoError(t, err)
+	select {
+	case url := <-ipv6Opened:
+		assert.Equal(t, "http://[::1]:8000/", url)
+	case <-time.After(time.Second):
+		t.Fatal("IPv6 viewer browser URL was not opened")
+	}
+}
+
+func TestViewerStartupAppliesSavedSettingsAndRejectsCorruptFile(t *testing.T) {
+	strVal := func(v string) *string { return &v }
+	intVal := func(v int) *int { return &v }
+	boolVal := func(v bool) *bool { return &v }
+
+	settingsPath := filepath.Join(t.TempDir(), "settings", "settings.json")
+	require.NoError(t, settings.SaveFile(settingsPath, settings.FileValues{
+		Host:        strVal("127.0.0.1"),
+		BrowserPort: intVal(9001),
+		OpenBrowser: boolVal(false),
+		DBMaxSize:   strVal("512MB"),
+	}))
+
+	// Saved file overrides defaults and suppresses browser launch without flags, while CLI flags still win.
+	var received otelcol.CollectorSettings
+	_, _, err := execCLI(t, cliOptions{
+		settingsPath: settingsPath,
+		runViewer: func(_ context.Context, set otelcol.CollectorSettings) error {
+			received = set
+			return nil
+		},
+	}, "--browser-port", "9090")
+	require.NoError(t, err)
+	expected := collector.ConfigOptions{
+		Host:         "127.0.0.1",
+		HTTPPort:     4318,
+		GRPCPort:     4317,
+		BrowserPort:  9090,
+		DBMaxSize:    "512MB",
+		OpenBrowser:  boolVal(false),
+		SettingsFile: settingsPath,
+		SettingSources: settings.Sources{
+			Host:                  settings.SourceFile,
+			HTTPPort:              settings.SourceDefault,
+			GRPCPort:              settings.SourceDefault,
+			BrowserPort:           settings.SourceFlag,
+			OpenBrowser:           settings.SourceFile,
+			DBMaxSize:             settings.SourceFile,
+			SelfTelemetryEndpoint: settings.SourceDefault,
+		},
+	}
+	assert.Equal(t, collector.URIs(expected), received.ConfigProviderSettings.ResolverSettings.URIs)
+
+	// Corrupt settings.json fails startup without printing usage.
+	corruptPath := filepath.Join(t.TempDir(), "settings", "settings.json")
+	require.NoError(t, os.MkdirAll(filepath.Dir(corruptPath), 0o700))
+	require.NoError(t, os.WriteFile(corruptPath, []byte(`{corrupt`), 0o600))
+	out, _, err := execCLI(t, cliOptions{
+		settingsPath: corruptPath,
+		mergeErr:     true,
+		runViewer: func(context.Context, otelcol.CollectorSettings) error {
+			t.Fatal("viewer must not start with corrupt settings.json")
+			return nil
+		},
+	})
+	require.Error(t, err)
+	assert.Empty(t, out)
 }
 
 func TestRemovedTelemetryFlagIsRejected(t *testing.T) {

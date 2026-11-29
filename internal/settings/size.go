@@ -1,0 +1,58 @@
+package settings
+
+import (
+	"fmt"
+	"math"
+	"strconv"
+	"strings"
+)
+
+// DefaultDBMaxSize is the default telemetry store size cap as a human-readable string.
+const DefaultDBMaxSize = "2GB"
+
+// ParseByteSize converts a human-readable size string ("512MB", "2GB", "0")
+// into a byte count. Units are binary (KB = 1024 bytes) and case-insensitive,
+// and a bare number is taken as bytes. An empty string returns -1, meaning unset.
+func ParseByteSize(s string) (int64, error) {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return -1, nil
+	}
+
+	units := []struct {
+		suffix     string
+		multiplier int64
+	}{
+		{"TB", 1 << 40},
+		{"GB", 1 << 30},
+		{"MB", 1 << 20},
+		{"KB", 1 << 10},
+		{"B", 1},
+	}
+
+	upper := strings.ToUpper(s)
+	multiplier := int64(1)
+	digits := upper
+	for _, u := range units {
+		if strings.HasSuffix(upper, u.suffix) {
+			multiplier = u.multiplier
+			digits = strings.TrimSpace(strings.TrimSuffix(upper, u.suffix))
+			break
+		}
+	}
+
+	if strings.HasPrefix(digits, "+") {
+		return 0, fmt.Errorf("size must not include a '+' sign")
+	}
+	value, err := strconv.ParseInt(digits, 10, 64)
+	if err != nil {
+		return 0, fmt.Errorf("expected a size like 512MB or 2GB: %w", err)
+	}
+	if value < 0 {
+		return 0, fmt.Errorf("size must not be negative")
+	}
+	if multiplier > 1 && value > math.MaxInt64/multiplier {
+		return 0, fmt.Errorf("size %q overflows 64-bit byte count", s)
+	}
+	return value * multiplier, nil
+}

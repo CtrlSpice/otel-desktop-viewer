@@ -6,18 +6,22 @@ import (
 	"strings"
 
 	"github.com/CtrlSpice/otel-desktop-viewer/internal/redaction"
+	"github.com/CtrlSpice/otel-desktop-viewer/internal/settings"
 	"go.opentelemetry.io/collector/otelcol"
 )
 
 // ConfigOptions contains the viewer and receiver settings parsed by the CLI.
 type ConfigOptions struct {
-	Host        string
-	HTTPPort    int
-	GRPCPort    int
-	BrowserPort int
-	DB          string
-	ManagedDir  string
-	DBMaxSize   string
+	Host           string
+	HTTPPort       int
+	GRPCPort       int
+	BrowserPort    int
+	DB             string
+	ManagedDir     string
+	DBMaxSize      string
+	OpenBrowser    *bool
+	SettingsFile   string
+	SettingSources settings.Sources
 
 	// SelfTelemetryEndpoint turns on the viewer's own instrumentation and sends
 	// its traces and metrics to an external OTLP gRPC endpoint. An empty value
@@ -70,6 +74,28 @@ func URIs(o ConfigOptions) []string {
 		`yaml:service::pipelines::logs::processors: [redaction, batch]`,
 		`yaml:service::pipelines::logs::exporters: [desktop]`,
 	}
+	if o.SettingsFile != "" {
+		URIs = append(URIs, `yaml:extensions::duckdb::settings_file: `+quoteConfmapYAMLString(o.SettingsFile))
+	}
+	if o.OpenBrowser != nil {
+		URIs = append(URIs, `yaml:extensions::duckdb::open_browser: `+strconv.FormatBool(*o.OpenBrowser))
+	}
+	for _, entry := range []struct {
+		key   string
+		value settings.Source
+	}{
+		{"host", o.SettingSources.Host},
+		{"httpPort", o.SettingSources.HTTPPort},
+		{"grpcPort", o.SettingSources.GRPCPort},
+		{"browserPort", o.SettingSources.BrowserPort},
+		{"openBrowser", o.SettingSources.OpenBrowser},
+		{"dbMaxSize", o.SettingSources.DBMaxSize},
+		{"selfTelemetryEndpoint", o.SettingSources.SelfTelemetryEndpoint},
+	} {
+		if entry.value != "" {
+			URIs = append(URIs, `yaml:extensions::duckdb::setting_sources::`+entry.key+`: `+quoteConfmapYAMLString(string(entry.value)))
+		}
+	}
 	URIs = append(URIs, "yaml:"+redaction.Policy)
 	return append(URIs, telemetryURIs(o)...)
 }
@@ -92,6 +118,7 @@ func telemetryURIs(o ConfigOptions) []string {
 	return []string{
 		`yaml:exporters::desktop::telemetry: enabled`,
 		`yaml:extensions::duckdb::telemetry: enabled`,
+		`yaml:extensions::duckdb::self_telemetry_target: ` + target,
 		"yaml:" + `
 service:
   telemetry:

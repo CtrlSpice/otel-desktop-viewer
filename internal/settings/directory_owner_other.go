@@ -1,6 +1,6 @@
 //go:build windows
 
-package duckdbextension
+package settings
 
 import "io/fs"
 

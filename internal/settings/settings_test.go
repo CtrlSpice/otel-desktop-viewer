@@ -1,0 +1,248 @@
+package settings
+
+import (
+	"context"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+func strPtr(v string) *string { return &v }
+func intPtr(v int) *int       { return &v }
+func boolPtr(v bool) *bool    { return &v }
+
+func TestResolvePrecedenceAndSpecialValues(t *testing.T) {
+	resolved, err := Resolve(FileValues{}, Overrides{})
+	require.NoError(t, err)
+	assert.Equal(t, Defaults(), resolved.Effective)
+	assert.Equal(t, DefaultSources(), resolved.Sources)
+
+	saved := FileValues{
+		Host:                  strPtr(" 127.0.0.1 "),
+		BrowserPort:           intPtr(9000),
+		OpenBrowser:           boolPtr(false),
+		DBMaxSize:             strPtr("0"),
+		SelfTelemetryEndpoint: strPtr(" http://localhost:4327 "),
+	}
+	flags := Overrides{
+		BrowserPort: intPtr(9090),
+		DBMaxSize:   strPtr("512MB"),
+	}
+	resolved, err = Resolve(saved, flags)
+	require.NoError(t, err)
+	assert.Equal(t, Values{
+		Host:                  "127.0.0.1",
+		HTTPPort:              4318,
+		GRPCPort:              4317,
+		BrowserPort:           9090,
+		OpenBrowser:           false,
+		DBMaxSize:             "512MB",
+		SelfTelemetryEndpoint: "http://localhost:4327",
+	}, resolved.Effective)
+	assert.Equal(t, Sources{
+		Host:                  SourceFile,
+		HTTPPort:              SourceDefault,
+		GRPCPort:              SourceDefault,
+		BrowserPort:           SourceFlag,
+		OpenBrowser:           SourceFile,
+		DBMaxSize:             SourceFlag,
+		SelfTelemetryEndpoint: SourceFile,
+	}, resolved.Sources)
+
+	// Empty --db-max-size CLI flag resolves to the default 2GB cap.
+	emptyFlag := Overrides{DBMaxSize: strPtr("")}
+	resolved, err = Resolve(FileValues{DBMaxSize: strPtr("512MB")}, emptyFlag)
+	require.NoError(t, err)
+	assert.Equal(t, DefaultDBMaxSize, resolved.Effective.DBMaxSize)
+	assert.Equal(t, SourceFlag, resolved.Sources.DBMaxSize)
+
+	// Empty selfTelemetryEndpoint in file overrides default as SourceFile.
+	resolved, err = Resolve(FileValues{SelfTelemetryEndpoint: strPtr("")}, Overrides{})
+	require.NoError(t, err)
+	assert.Equal(t, "", resolved.Effective.SelfTelemetryEndpoint)
+	assert.Equal(t, SourceFile, resolved.Sources.SelfTelemetryEndpoint)
+
+	// Valid unbracketed IPv6 host and valid selfTelemetryEndpoint formats succeed.
+	for _, tc := range []struct {
+		host     string
+		endpoint string
+	}{
+		{host: "::1", endpoint: "http://localhost:4327"},
+		{host: "::", endpoint: "https://[::1]:4327"},
+		{host: "127.0.0.1", endpoint: "collector.example:4317"},
+	} {
+		r, err := Resolve(FileValues{Host: strPtr(tc.host), SelfTelemetryEndpoint: strPtr(tc.endpoint)}, Overrides{})
+		require.NoError(t, err, "%+v", tc)
+		assert.Equal(t, tc.host, r.Effective.Host)
+		assert.Equal(t, tc.endpoint, r.Effective.SelfTelemetryEndpoint)
+	}
+}
+
+func TestResolveValidationErrors(t *testing.T) {
+	cases := []struct {
+		name  string
+		saved FileValues
+		flags Overrides
+	}{
+		{name: "blank host", saved: FileValues{Host: strPtr("   ")}},
+		{name: "host with spaces", saved: FileValues{Host: strPtr("local host")}},
+		{name: "host with slash", saved: FileValues{Host: strPtr("localhost/path")}},
+		{name: "host with query char", saved: FileValues{Host: strPtr("localhost?a=1")}},
+		{name: "host with percent", saved: FileValues{Host: strPtr("100%host")}},
+		{name: "bracketed ipv6 host", saved: FileValues{Host: strPtr("[::1]")}},
+		{name: "bracketed wildcard host", saved: FileValues{Host: strPtr("[::]")}},
+		{name: "host with port", saved: FileValues{Host: strPtr("localhost:8000")}},
+		{name: "host with userinfo", saved: FileValues{Host: strPtr("user@localhost")}},
+		{name: "port zero", saved: FileValues{HTTPPort: intPtr(0)}},
+		{name: "port too high", saved: FileValues{BrowserPort: intPtr(65536)}},
+		{name: "saved port collides with default", saved: FileValues{BrowserPort: intPtr(4318)}},
+		{name: "flag port collides with saved port", saved: FileValues{HTTPPort: intPtr(9000)}, flags: Overrides{GRPCPort: intPtr(9000)}},
+		{name: "blank dbMaxSize in file", saved: FileValues{DBMaxSize: strPtr("")}},
+		{name: "invalid dbMaxSize", saved: FileValues{DBMaxSize: strPtr("huge")}},
+		{name: "plus sign dbMaxSize", saved: FileValues{DBMaxSize: strPtr("+2GB")}},
+		{name: "overflow dbMaxSize", saved: FileValues{DBMaxSize: strPtr("99999999TB")}},
+		{name: "endpoint with newline", saved: FileValues{SelfTelemetryEndpoint: strPtr("http://local\nhost:4327")}},
+		{name: "endpoint with space", saved: FileValues{SelfTelemetryEndpoint: strPtr("http://localhost:4327 /bad")}},
+		{name: "endpoint malformed url", saved: FileValues{SelfTelemetryEndpoint: strPtr("http://[::1")}},
+		{name: "endpoint unsupported scheme", saved: FileValues{SelfTelemetryEndpoint: strPtr("ftp://localhost:4327")}},
+		{name: "endpoint missing port", saved: FileValues{SelfTelemetryEndpoint: strPtr("not-an-endpoint")}},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := Resolve(tc.saved, tc.flags)
+			require.ErrorIs(t, err, ErrInvalidSettings)
+		})
+	}
+}
+
+func TestRestartRequiredFields(t *testing.T) {
+	defaults := Defaults()
+	noSources := DefaultSources()
+
+	assert.Empty(t, RestartRequiredFields(defaults, noSources, FileValues{}, FileValues{}))
+
+	// Equivalent byte size units do not require restart.
+	assert.Empty(t, RestartRequiredFields(defaults, noSources, FileValues{}, FileValues{DBMaxSize: strPtr("2048MB")}))
+
+	// Modifying saved settings marks changed fields, and reverting clears them.
+	edited := FileValues{Host: strPtr("0.0.0.0"), BrowserPort: intPtr(8080)}
+	assert.Equal(t, []string{"host", "browserPort"}, RestartRequiredFields(defaults, noSources, FileValues{}, edited))
+	assert.Empty(t, RestartRequiredFields(defaults, noSources, FileValues{}, FileValues{}))
+
+	// Launching with a one-off CLI flag does not mark restartRequired until the saved field changes.
+	resolved, err := Resolve(FileValues{}, Overrides{BrowserPort: intPtr(9090)})
+	require.NoError(t, err)
+	assert.Empty(t, RestartRequiredFields(resolved.Effective, resolved.Sources, FileValues{}, FileValues{}))
+	assert.Empty(t, RestartRequiredFields(resolved.Effective, resolved.Sources, FileValues{}, FileValues{BrowserPort: intPtr(8000)}))
+	assert.Empty(t, RestartRequiredFields(resolved.Effective, resolved.Sources, FileValues{BrowserPort: intPtr(8000)}, FileValues{}))
+	assert.Equal(t, []string{"browserPort"}, RestartRequiredFields(resolved.Effective, resolved.Sources, FileValues{}, FileValues{BrowserPort: intPtr(9091)}))
+	assert.Empty(t, RestartRequiredFields(resolved.Effective, resolved.Sources, FileValues{}, FileValues{BrowserPort: intPtr(9090)}))
+}
+
+func TestLoadAndSaveFile(t *testing.T) {
+	dir := t.TempDir()
+	path := FilePath(dir)
+
+	// Missing file returns empty overrides without creating directories.
+	loaded, err := LoadFile(path)
+	require.NoError(t, err)
+	assert.Equal(t, FileValues{}, loaded)
+
+	toSave := FileValues{
+		Host:        strPtr("127.0.0.1"),
+		BrowserPort: intPtr(8090),
+		OpenBrowser: boolPtr(false),
+		DBMaxSize:   strPtr("512MB"),
+	}
+	require.NoError(t, SaveFile(path, toSave))
+
+	if runtime.GOOS != "windows" {
+		dirInfo, err := os.Stat(filepath.Dir(path))
+		require.NoError(t, err)
+		assert.Equal(t, os.FileMode(0o700), dirInfo.Mode().Perm())
+
+		fileInfo, err := os.Stat(path)
+		require.NoError(t, err)
+		assert.Equal(t, os.FileMode(0o600), fileInfo.Mode().Perm())
+	}
+
+	reloaded, err := LoadFile(path)
+	require.NoError(t, err)
+	assert.Equal(t, toSave, reloaded)
+
+	// Corrupt, unknown-field, trailing, non-object, symlink, and oversized inputs fail.
+	badCases := []struct {
+		name string
+		body []byte
+	}{
+		{name: "invalid utf8", body: []byte{0xff, 0xfe}},
+		{name: "array json", body: []byte(`[]`)},
+		{name: "unknown field", body: []byte(`{"unknown":true}`)},
+		{name: "trailing token", body: []byte(`{} 1`)},
+		{name: "malformed json", body: []byte(`{`)},
+		{name: "oversized", body: []byte(`{"host":"` + strings.Repeat("a", MaxSettingsFileBytes) + `"}`)},
+	}
+	for _, tc := range badCases {
+		t.Run(tc.name, func(t *testing.T) {
+			badDir := t.TempDir()
+			badPath := FilePath(badDir)
+			require.NoError(t, os.MkdirAll(filepath.Dir(badPath), 0o700))
+			require.NoError(t, os.WriteFile(badPath, tc.body, 0o600))
+			_, err := LoadFile(badPath)
+			require.ErrorIs(t, err, ErrSettingsFile)
+			assert.NotErrorIs(t, err, ErrInvalidSettings)
+		})
+	}
+
+	_, err = LoadFile("")
+	require.ErrorIs(t, err, ErrSettingsFile)
+	require.ErrorIs(t, SaveFile("   ", FileValues{}), ErrSettingsFile)
+
+	symlinkDir := t.TempDir()
+	target := filepath.Join(symlinkDir, "real.json")
+	require.NoError(t, os.WriteFile(target, []byte(`{}`), 0o600))
+	link := filepath.Join(symlinkDir, SettingsFileName)
+	if symlinkErr := os.Symlink(target, link); symlinkErr == nil {
+		_, err := LoadFile(link)
+		require.ErrorIs(t, err, ErrSettingsFile)
+	}
+}
+
+func TestManagerLifecycle(t *testing.T) {
+	ctx := context.Background()
+	path := FilePath(t.TempDir())
+	running := Defaults()
+	mgr := NewManager(path, running, DefaultSources(), FileValues{})
+
+	snap, err := mgr.Get(ctx)
+	require.NoError(t, err)
+	assert.Equal(t, running, snap.Effective)
+	assert.Equal(t, Defaults(), snap.Defaults)
+	assert.False(t, snap.RestartRequired)
+	assert.Empty(t, snap.RestartRequiredFields)
+
+	snap, err = mgr.Update(ctx, FileValues{BrowserPort: intPtr(8085), DBMaxSize: strPtr("4GB")})
+	require.NoError(t, err)
+	assert.True(t, snap.RestartRequired)
+	assert.Equal(t, []string{"browserPort", "dbMaxSize"}, snap.RestartRequiredFields)
+	assert.Equal(t, running, snap.Effective)
+
+	// Resetting back via nil clears restartRequired.
+	snap, err = mgr.Update(ctx, FileValues{})
+	require.NoError(t, err)
+	assert.False(t, snap.RestartRequired)
+	assert.Empty(t, snap.RestartRequiredFields)
+
+	canceled, cancel := context.WithCancel(ctx)
+	cancel()
+	_, err = mgr.Get(canceled)
+	require.ErrorIs(t, err, context.Canceled)
+	_, err = mgr.Update(canceled, FileValues{})
+	require.ErrorIs(t, err, context.Canceled)
+}

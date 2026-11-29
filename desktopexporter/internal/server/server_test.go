@@ -374,11 +374,12 @@ func TestCORSHeaders(t *testing.T) {
 			defer res.Body.Close()
 			assert.Empty(t, res.Header.Get("Access-Control-Allow-Origin"))
 
-			// Even a simple text/plain POST without preflight must be blocked on /rpc and mutating /api/databases routes.
+			// Even a simple text/plain request without preflight must be blocked on /rpc and mutating /api routes.
 			for _, tc := range []struct{ method, path, body string }{
 				{http.MethodPost, "/rpc", `{"jsonrpc":"2.0","id":1,"method":"clearTraces","params":[]}`},
 				{http.MethodPost, "/api/databases", `{"name":"pwned"}`},
 				{http.MethodPut, "/api/databases/active", `{"name":"pwned"}`},
+				{http.MethodPut, "/api/settings", `{"browserPort":8001}`},
 			} {
 				postReq, err := http.NewRequest(tc.method, testServer.URL+tc.path, strings.NewReader(tc.body))
 				require.NoError(t, err)
@@ -397,6 +398,7 @@ func TestCORSHeaders(t *testing.T) {
 			{http.MethodPost, "/rpc", `{"jsonrpc":"2.0","id":1,"method":"getStats","params":[]}`},
 			{http.MethodPost, "/api/databases", `{"name":"pwned"}`},
 			{http.MethodPut, "/api/databases/active", `{"name":"pwned"}`},
+			{http.MethodPut, "/api/settings", `{"browserPort":8001}`},
 		} {
 			postReq, err := http.NewRequest(tc.method, testServer.URL+tc.path, strings.NewReader(tc.body))
 			require.NoError(t, err)

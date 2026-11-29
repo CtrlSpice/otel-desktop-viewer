@@ -137,6 +137,90 @@ func OpenAPIDocument() map[string]any {
 			"500": apiResponse("Database switch failed.", "text/plain", text),
 		},
 	}}
+	settingFields := []string{"host", "httpPort", "grpcPort", "browserPort", "openBrowser", "dbMaxSize", "selfTelemetryEndpoint"}
+	portSchema := map[string]any{"type": "integer", "minimum": 1, "maximum": 65535}
+	nullablePortSchema := map[string]any{"type": []string{"integer", "null"}, "minimum": 1, "maximum": 65535}
+	settingsValuesSchema := map[string]any{
+		"type":                 "object",
+		"required":             settingFields,
+		"additionalProperties": false,
+		"properties": map[string]any{
+			"host":                  text,
+			"httpPort":              portSchema,
+			"grpcPort":              portSchema,
+			"browserPort":           portSchema,
+			"openBrowser":           boolean,
+			"dbMaxSize":             text,
+			"selfTelemetryEndpoint": text,
+		},
+	}
+	savedSettingsSchema := map[string]any{
+		"type":                 "object",
+		"additionalProperties": false,
+		"properties": map[string]any{
+			"host":                  map[string]any{"type": []string{"string", "null"}, "minLength": 1},
+			"httpPort":              nullablePortSchema,
+			"grpcPort":              nullablePortSchema,
+			"browserPort":           nullablePortSchema,
+			"openBrowser":           map[string]any{"type": []string{"boolean", "null"}},
+			"dbMaxSize":             map[string]any{"type": []string{"string", "null"}, "minLength": 1},
+			"selfTelemetryEndpoint": map[string]any{"type": []string{"string", "null"}},
+		},
+	}
+	sourceSchema := map[string]any{"type": "string", "enum": []string{"default", "file", "flag"}}
+	settingSourcesSchema := map[string]any{
+		"type":                 "object",
+		"required":             settingFields,
+		"additionalProperties": false,
+		"properties": map[string]any{
+			"host":                  sourceSchema,
+			"httpPort":              sourceSchema,
+			"grpcPort":              sourceSchema,
+			"browserPort":           sourceSchema,
+			"openBrowser":           sourceSchema,
+			"dbMaxSize":             sourceSchema,
+			"selfTelemetryEndpoint": sourceSchema,
+		},
+	}
+	settingsSnapshotSchema := map[string]any{
+		"type":                 "object",
+		"required":             []string{"effective", "saved", "defaults", "sources", "restartRequired", "restartRequiredFields"},
+		"additionalProperties": false,
+		"properties": map[string]any{
+			"effective":             settingsValuesSchema,
+			"saved":                 savedSettingsSchema,
+			"defaults":              settingsValuesSchema,
+			"sources":               settingSourcesSchema,
+			"restartRequired":       boolean,
+			"restartRequiredFields": map[string]any{"type": "array", "items": map[string]any{"type": "string", "enum": settingFields}},
+		},
+	}
+	paths["/api/settings"] = map[string]any{
+		"get": map[string]any{
+			"operationId": "getSettings", "summary": "Read running, saved, and default viewer startup settings", "tags": []string{"Viewer UI"},
+			"description": "Reports effective startup settings, saved overrides in settings.json, defaults, per-field sources, and whether saved changes require a viewer restart.",
+			"responses": map[string]any{
+				"200": apiResponse("Current settings snapshot; Cache-Control: no-store.", "application/json", settingsSnapshotSchema),
+				"408": apiResponse("Request canceled.", "text/plain", text),
+				"500": apiResponse("Reading settings failed.", "text/plain", text),
+				"503": apiResponse("Settings management is unavailable.", "text/plain", text),
+			},
+		},
+		"put": map[string]any{
+			"operationId": "updateSettings", "summary": "Save persistent viewer startup overrides for future launches", "tags": []string{"Viewer UI"},
+			"description": "Replaces the saved overrides in settings.json. Omit a field or set it to null to reset it to its built-in default. Saved changes take effect after restarting the viewer.",
+			"requestBody": map[string]any{"required": true, "content": map[string]any{"application/json": map[string]any{"schema": savedSettingsSchema}}},
+			"responses": map[string]any{
+				"200": apiResponse("Updated settings snapshot; Cache-Control: no-store.", "application/json", settingsSnapshotSchema),
+				"400": apiResponse("Invalid settings value or JSON payload.", "text/plain", text),
+				"403": apiResponse("Cross-origin request blocked.", "text/plain", text),
+				"408": apiResponse("Request canceled.", "text/plain", text),
+				"413": apiResponse("Request body exceeds 1 MiB.", "text/plain", text),
+				"500": apiResponse("Saving settings failed.", "text/plain", text),
+				"503": apiResponse("Settings management is unavailable.", "text/plain", text),
+			},
+		},
+	}
 	paths["/api/changes"] = map[string]any{"get": map[string]any{
 		"operationId": "committedChanges", "summary": "Watch for database changes that require a refresh", "tags": []string{"Viewer UI"},
 		"description": "Each connection starts with the current process-local revision (decimal). Rerun queries after reconnecting. One event can cover several writes; it cannot identify an import or confirm completion.",

@@ -8,7 +8,6 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
-	"runtime"
 	"sort"
 	"strings"
 	"sync"
@@ -16,11 +15,12 @@ import (
 
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/server"
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store"
+	"github.com/CtrlSpice/otel-desktop-viewer/internal/settings"
 )
 
 const (
 	defaultSessionName = "current.duckdb"
-	settingsFolder     = "settings"
+	settingsFolder     = settings.SettingsDirName
 	activeFile         = "active-database"
 	maxSessionNameLen  = 200
 )
@@ -28,51 +28,11 @@ const (
 // DefaultAppDataDir returns the OS-specific private directory where the viewer
 // stores managed session databases when launched without --db.
 func DefaultAppDataDir() (string, error) {
-	var dir string
-	switch runtime.GOOS {
-	case "darwin":
-		root, err := os.UserConfigDir() // ~/Library/Application Support
-		if err != nil {
-			return "", err
-		}
-		dir = filepath.Join(root, "com.ctrlspice.otel-desktop-viewer")
-	case "windows":
-		root, err := os.UserCacheDir() // LocalAppData rather than roaming AppData
-		if err != nil {
-			return "", err
-		}
-		dir = filepath.Join(root, "OTel Desktop Viewer")
-	default:
-		root := os.Getenv("XDG_DATA_HOME")
-		if !filepath.IsAbs(root) {
-			home, err := os.UserHomeDir()
-			if err != nil {
-				return "", err
-			}
-			root = filepath.Join(home, ".local", "share")
-		}
-		dir = filepath.Join(root, "otel-desktop-viewer")
-	}
-	if !filepath.IsAbs(dir) || strings.ContainsAny(dir, "?%") {
-		return "", fmt.Errorf("invalid application data directory %q", dir)
-	}
-	return filepath.Clean(dir), nil
+	return settings.DefaultAppDataDir()
 }
 
 func ensurePrivateDirectory(dir string) error {
-	if err := os.MkdirAll(dir, 0700); err != nil {
-		return err
-	}
-	info, err := os.Lstat(dir)
-	if err != nil {
-		return err
-	}
-	// The database journal inherits its own file mode. Protect the whole
-	// directory on Unix; Windows files inherit the user's LocalAppData ACL.
-	if !info.IsDir() || (runtime.GOOS != "windows" && info.Mode().Perm()&0077 != 0) {
-		return fmt.Errorf("expected a private app data directory at %s", dir)
-	}
-	return checkDirectoryOwner(dir, info)
+	return settings.EnsurePrivateDir(dir)
 }
 
 func ensureManagedDirs(dir string) (string, error) {

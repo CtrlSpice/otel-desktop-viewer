@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/duckdbextension"
+	"github.com/CtrlSpice/otel-desktop-viewer/internal/settings"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -147,6 +148,43 @@ func TestCollectorURIsResolve(t *testing.T) {
 			ext := cfg.Extensions[component.NewID(duckdbextension.Type)].(*duckdbextension.Config)
 			assert.Equal(t, dir, ext.ManagedDir)
 		}
+	})
+
+	t.Run("resolves settings metadata onto duckdb extension", func(t *testing.T) {
+		openBrowser := false
+		o := testOptions()
+		o.OpenBrowser = &openBrowser
+		o.SettingsFile = "/tmp/${TEST}/settings$$1.json"
+		o.SelfTelemetryEndpoint = "http://localhost:4327"
+		o.SettingSources = settings.Sources{
+			Host:                  settings.SourceFile,
+			HTTPPort:              settings.SourceDefault,
+			GRPCPort:              settings.SourceDefault,
+			BrowserPort:           settings.SourceFlag,
+			OpenBrowser:           settings.SourceFile,
+			DBMaxSize:             settings.SourceDefault,
+			SelfTelemetryEndpoint: settings.SourceFlag,
+		}
+		cfg, err := resolveConfig(t, o)
+		require.NoError(t, err)
+		require.NoError(t, cfg.Validate())
+		ext := cfg.Extensions[component.NewID(duckdbextension.Type)].(*duckdbextension.Config)
+		assert.Equal(t, o.SettingsFile, ext.SettingsFile)
+		require.NotNil(t, ext.OpenBrowser)
+		assert.False(t, *ext.OpenBrowser)
+		assert.Equal(t, "http://localhost:4327", ext.SelfTelemetryEndpoint)
+		assert.Equal(t, o.SettingSources.ToMap(), ext.SettingSources)
+	})
+
+	t.Run("self telemetry endpoint preserves dollar signs", func(t *testing.T) {
+		t.Setenv("TEST_ENDPOINT_HOST", "expanded.example")
+		o := testOptions()
+		o.SelfTelemetryEndpoint = "http://${TEST_ENDPOINT_HOST}/$$1:4327"
+		cfg, err := resolveConfig(t, o)
+		require.NoError(t, err)
+		require.NoError(t, cfg.Validate())
+		ext := cfg.Extensions[component.NewID(duckdbextension.Type)].(*duckdbextension.Config)
+		assert.Equal(t, o.SelfTelemetryEndpoint, ext.SelfTelemetryEndpoint)
 	})
 }
 
