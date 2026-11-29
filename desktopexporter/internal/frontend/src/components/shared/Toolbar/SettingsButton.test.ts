@@ -115,6 +115,12 @@ describe('SettingsButton', () => {
     await user.click(trigger)
 
     expect(screen.getByRole('dialog', { name: 'Settings' })).toBeInTheDocument()
+    expect(
+      screen.getByText(
+        'Running with 9090 from a CLI flag. Edits apply when run without that flag.'
+      )
+    ).toBeInTheDocument()
+    expect(screen.getByLabelText('Collector endpoint')).toBeInTheDocument()
 
     const browserPortInput = screen.getByLabelText('Browser UI port')
     const applyButton = screen.getByRole('button', { name: 'Apply' })
@@ -131,7 +137,18 @@ describe('SettingsButton', () => {
     await user.click(screen.getByRole('tab', { name: 'Databases' }))
     const maxSizeInput = screen.getByLabelText('Max size')
     await user.clear(maxSizeInput)
-    await user.type(maxSizeInput, '512MB')
+    await user.type(maxSizeInput, 'bad')
+    await user.click(screen.getByRole('tab', { name: 'Viewer' }))
+    expect(
+      screen.getByText(
+        'Fix invalid fields on the Databases tab before applying.'
+      )
+    ).toBeInTheDocument()
+    expect(applyButton).toBeDisabled()
+
+    await user.click(screen.getByRole('tab', { name: 'Databases' }))
+    await user.clear(screen.getByLabelText('Max size'))
+    await user.type(screen.getByLabelText('Max size'), '512MB')
 
     expect(applyButton).toBeEnabled()
     await user.click(applyButton)
@@ -188,6 +205,51 @@ describe('SettingsButton', () => {
     expect(saveSignal?.aborted).toBe(false)
     unmount()
     expect(saveSignal?.aborted).toBe(true)
+  })
+
+  it('preserves early user edits when refresh finishes and aborts on close', async () => {
+    const user = userEvent.setup()
+    let resolveRefresh!: (snap: SettingsSnapshot) => void
+    let refreshSignal: AbortSignal | undefined
+
+    vi.spyOn(telemetryAPI, 'getSettings')
+      .mockResolvedValueOnce(initialSnapshot)
+      .mockImplementationOnce(signal => {
+        refreshSignal = signal
+        return new Promise(resolve => {
+          resolveRefresh = resolve
+        })
+      })
+    vi.spyOn(telemetryAPI, 'listDatabases').mockResolvedValue({
+      managed: false,
+      active: '',
+      databases: [],
+    })
+
+    renderWithContexts(SettingsButton)
+    const trigger = await screen.findByRole('button', { name: 'Settings' })
+    await user.click(trigger)
+
+    const hostInput = screen.getByLabelText('Host')
+    await user.clear(hostInput)
+    await user.type(hostInput, '127.0.0.1')
+
+    resolveRefresh({ ...initialSnapshot })
+    await waitFor(() => expect(hostInput).toHaveValue('127.0.0.1'))
+
+    // Reopen and close while refresh is still pending aborts its signal.
+    const dialog = screen.getByRole('dialog', {
+      name: 'Settings',
+    }) as HTMLDialogElement
+    dialog.close()
+    vi.spyOn(telemetryAPI, 'getSettings').mockImplementationOnce(signal => {
+      refreshSignal = signal
+      return new Promise(() => {})
+    })
+    await user.click(trigger)
+    expect(refreshSignal?.aborted).toBe(false)
+    dialog.close()
+    expect(refreshSignal?.aborted).toBe(true)
   })
 
   it('switches and creates managed sessions inside Settings and shows reopen errors', async () => {

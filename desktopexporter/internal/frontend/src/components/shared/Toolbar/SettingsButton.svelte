@@ -91,12 +91,23 @@
     void refreshSessions(false)
   })
 
+  function abortInFlight() {
+    loadController?.abort()
+    loadController = null
+    saveController?.abort()
+    saveController = null
+    sessionsListController?.abort()
+    sessionsListController = null
+    sessionsActionController?.abort()
+    sessionsActionController = null
+    loading = false
+    saving = false
+    sessionsBusy = false
+  }
+
   onDestroy(() => {
     destroyed = true
-    loadController?.abort()
-    saveController?.abort()
-    sessionsListController?.abort()
-    sessionsActionController?.abort()
+    abortInFlight()
   })
 
   async function openDialog() {
@@ -126,18 +137,19 @@
     dialogElement?.close()
   }
 
-  async function handleSelectSession(name: string) {
-    if (sessionsBusy || name === sessions?.active) {
-      dialogElement?.close()
-      return
-    }
+  async function runSessionAction(
+    action: (signal: AbortSignal) => Promise<DatabaseList>
+  ) {
+    if (sessionsBusy || saving) return
+    sessionsListController?.abort()
+    sessionsListController = null
     sessionsActionController?.abort()
     const controller = new AbortController()
     sessionsActionController = controller
     sessionsBusy = true
     sessionsError = ''
     try {
-      const next = await telemetryAPI.openDatabase(name, controller.signal)
+      const next = await action(controller.signal)
       if (destroyed || controller.signal.aborted) return
       afterSessionSwitch(next)
     } catch (err) {
@@ -149,32 +161,25 @@
         sessionsBusy = false
       }
     }
+  }
+
+  async function handleSelectSession(name: string) {
+    if (sessionsBusy || saving) return
+    if (name === sessions?.active) {
+      dialogElement?.close()
+      return
+    }
+    await runSessionAction(signal => telemetryAPI.openDatabase(name, signal))
   }
 
   async function handleCreateSession(name: string) {
     const trimmed = name.trim()
-    if (sessionsBusy || !trimmed) return
-    sessionsActionController?.abort()
-    const controller = new AbortController()
-    sessionsActionController = controller
-    sessionsBusy = true
-    sessionsError = ''
-    try {
-      const next = await telemetryAPI.newDatabase(trimmed, controller.signal)
-      if (destroyed || controller.signal.aborted) return
-      afterSessionSwitch(next)
-    } catch (err) {
-      if (destroyed || controller.signal.aborted || isAbortError(err)) return
-      sessionsError = err instanceof Error ? err.message : String(err)
-    } finally {
-      if (!destroyed && sessionsActionController === controller) {
-        sessionsActionController = null
-        sessionsBusy = false
-      }
-    }
+    if (!trimmed) return
+    await runSessionAction(signal => telemetryAPI.newDatabase(trimmed, signal))
   }
 
   async function handleSave(saved: SavedSettings) {
+    if (saving || sessionsBusy) return
     saveController?.abort()
     const controller = new AbortController()
     saveController = controller
@@ -200,6 +205,7 @@
   }
 
   function handleClose() {
+    abortInFlight()
     errorMessage = ''
     statusMessage = ''
     sessionsError = ''
@@ -207,6 +213,10 @@
 
   function clearSessionsError() {
     sessionsError = ''
+  }
+
+  function clearStatusMessage() {
+    statusMessage = ''
   }
 
   const buttonLabel = $derived(
@@ -219,6 +229,7 @@
     <IconButton
       label={buttonLabel}
       tooltip={buttonLabel}
+      tooltipPlacement="left"
       onclick={() => void openDialog()}
     >
       <HugeiconsIcon
@@ -250,6 +261,7 @@
     onSelectSession={handleSelectSession}
     onCreateSession={handleCreateSession}
     onClearSessionsError={clearSessionsError}
+    onClearStatus={clearStatusMessage}
     onClose={handleClose}
   />
 {/if}

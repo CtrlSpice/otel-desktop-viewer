@@ -34,7 +34,26 @@ export const SETTING_LABELS: Record<SettingField, string> = {
   browserPort: 'Browser UI port',
   openBrowser: 'Open browser on startup',
   dbMaxSize: 'Max size',
-  selfTelemetryEndpoint: 'Self-telemetry',
+  selfTelemetryEndpoint: 'Collector endpoint',
+}
+
+export function formatSettingValue(
+  field: SettingField,
+  values: SettingsValues
+): string {
+  if (field === 'openBrowser') return values.openBrowser ? 'On' : 'Off'
+  if (field === 'selfTelemetryEndpoint') {
+    return values.selfTelemetryEndpoint || 'Off'
+  }
+  return String(values[field])
+}
+
+export function flagOverrideHint(
+  field: SettingField,
+  snapshot: SettingsSnapshot
+): string {
+  if (snapshot.sources[field] !== 'flag') return ''
+  return `Running with ${formatSettingValue(field, snapshot.effective)} from a CLI flag. Edits apply when run without that flag.`
 }
 
 export function draftFromValues(values: SettingsValues): SettingsDraft {
@@ -143,7 +162,7 @@ function validateEndpoint(raw: string): string | undefined {
     try {
       parsed = new URL(trimmed)
     } catch {
-      return 'Enter a valid http(s) URL or host:port endpoint.'
+      return 'Enter a host:port (like localhost:4327) or http(s) URL.'
     }
     if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
       return 'Endpoint URL scheme must be http or https.'
@@ -169,20 +188,54 @@ function validateEndpoint(raw: string): string | undefined {
   if (trimmed.startsWith('[')) {
     const closing = trimmed.indexOf(']')
     if (closing <= 1 || trimmed[closing + 1] !== ':') {
-      return 'Enter a valid http(s) URL or host:port endpoint.'
+      return 'Enter a host:port (like localhost:4327) or http(s) URL.'
     }
     hostPart = trimmed.slice(1, closing)
     portPart = trimmed.slice(closing + 2)
   } else {
     const colon = trimmed.indexOf(':')
     if (colon <= 0 || trimmed.indexOf(':', colon + 1) !== -1) {
-      return 'Enter a valid http(s) URL or host:port endpoint.'
+      return 'Enter a host:port (like localhost:4327) or http(s) URL.'
     }
     hostPart = trimmed.slice(0, colon)
     portPart = trimmed.slice(colon + 1)
   }
   if (validateHost(hostPart) || parsePort(portPart) === null) {
     return 'Enter a valid host:port with a port between 1 and 65535.'
+  }
+  return undefined
+}
+
+const MAX_INT64 = (1n << 63n) - 1n
+
+function sizeMultiplier(unit: string): bigint {
+  switch (unit) {
+    case 'KB':
+      return 1n << 10n
+    case 'MB':
+      return 1n << 20n
+    case 'GB':
+      return 1n << 30n
+    case 'TB':
+      return 1n << 40n
+    default:
+      return 1n
+  }
+}
+
+function validateDBMaxSize(raw: string): string | undefined {
+  const size = raw.trim()
+  if (!size) {
+    return 'Enter a size like 512MB, 2GB, or 0 to disable pruning.'
+  }
+  const match = /^(\d+)\s*(B|KB|MB|GB|TB)?$/i.exec(size)
+  if (!match) {
+    return 'Use a whole size with B, KB, MB, GB, or TB, or 0.'
+  }
+  const amount = BigInt(match[1]!)
+  const unit = (match[2] ?? 'B').toUpperCase()
+  if (amount * sizeMultiplier(unit) > MAX_INT64) {
+    return 'Size exceeds maximum supported 64-bit byte limit.'
   }
   return undefined
 }
@@ -218,19 +271,15 @@ export function validateSettingsDraft(
     for (let j = i + 1; j < parsedPorts.length; j++) {
       if (parsedPorts[i]!.port === parsedPorts[j]!.port) {
         errors[parsedPorts[i]!.field] =
-          'Viewer, OTLP HTTP, and OTLP gRPC ports must be distinct.'
+          'Browser UI, OTLP HTTP, and OTLP gRPC ports must be distinct.'
         errors[parsedPorts[j]!.field] =
-          'Viewer, OTLP HTTP, and OTLP gRPC ports must be distinct.'
+          'Browser UI, OTLP HTTP, and OTLP gRPC ports must be distinct.'
       }
     }
   }
 
-  const size = draft.dbMaxSize.trim()
-  if (!size) {
-    errors.dbMaxSize = 'Enter a size like 512MB, 2GB, or 0 to disable pruning.'
-  } else if (!/^\d+\s*(?:B|KB|MB|GB|TB)?$/i.test(size)) {
-    errors.dbMaxSize = 'Use a whole size with B, KB, MB, GB, or TB, or 0.'
-  }
+  const sizeError = validateDBMaxSize(draft.dbMaxSize)
+  if (sizeError) errors.dbMaxSize = sizeError
 
   const endpointError = validateEndpoint(draft.selfTelemetryEndpoint)
   if (endpointError) errors.selfTelemetryEndpoint = endpointError

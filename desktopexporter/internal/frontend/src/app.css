@@ -724,6 +724,15 @@ html[data-theme] .cm-completionDetail::before {
   outline: none;
 }
 
+.input-surface:has(:where(input, textarea, [contenteditable='true']):disabled) {
+  opacity: 0.6;
+}
+
+.input-surface__input:disabled {
+  color: var(--color-muted);
+  cursor: default;
+}
+
 /* Query-entry controls. Use typed-field--pill for rounded ends. */
 .typed-field {
   @apply min-h-0 px-4 py-0 text-left text-sm font-sans shadow-none;

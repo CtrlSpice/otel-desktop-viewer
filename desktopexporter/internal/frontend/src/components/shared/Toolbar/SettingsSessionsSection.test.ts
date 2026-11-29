@@ -92,6 +92,17 @@ describe('SettingsSessionsSection', () => {
     expect(screen.getByRole('button', { name: 'New database' })).toHaveFocus()
 
     await user.click(screen.getByRole('button', { name: 'New database' }))
+    await user.type(
+      screen.getByRole('textbox', { name: 'New database name' }),
+      'x'
+    )
+    screen.getByRole('button', { name: 'Create database' }).focus()
+    await user.keyboard('{Escape}')
+    expect(
+      screen.queryByRole('textbox', { name: 'New database name' })
+    ).not.toBeInTheDocument()
+
+    await user.click(screen.getByRole('button', { name: 'New database' }))
     await user.click(
       screen.getByRole('button', { name: 'Cancel new database' })
     )
@@ -100,6 +111,19 @@ describe('SettingsSessionsSection', () => {
     ).not.toBeInTheDocument()
     expect(onCreate).not.toHaveBeenCalled()
     expect(onClearError).toHaveBeenCalled()
+  })
+
+  it('shows empty state when there are no saved databases', () => {
+    render(SettingsSessionsSection, {
+      sessions: { managed: true, active: '', databases: [] },
+      onSelect: vi.fn().mockResolvedValue(undefined),
+      onCreate: vi.fn().mockResolvedValue(undefined),
+    })
+
+    expect(screen.getByText('No saved databases yet.')).toBeInTheDocument()
+    expect(
+      screen.getByRole('button', { name: 'New database' })
+    ).toBeInTheDocument()
   })
 
   it('disables actions while busy and renders session errors', () => {

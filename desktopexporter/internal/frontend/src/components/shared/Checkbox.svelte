@@ -7,12 +7,14 @@
     checked,
     indeterminate = false,
     disabled = false,
+    describedBy,
     onchange,
   }: {
     label: string
     checked: boolean
     indeterminate?: boolean
     disabled?: boolean
+    describedBy?: string
     onchange: (checked: boolean) => void
   } = $props()
 </script>
@@ -21,6 +23,7 @@
   <input
     type="checkbox"
     aria-label={label}
+    aria-describedby={describedBy || undefined}
     {checked}
     {indeterminate}
     {disabled}
@@ -67,10 +70,7 @@
     outline: 2px solid var(--color-primary);
     outline-offset: 2px;
   }
-  .selection-checkbox:has(
-      input:checked:not(:disabled),
-      input:indeterminate:not(:disabled)
-    )
+  .selection-checkbox:has(input:checked, input:indeterminate)
     .selection-checkbox__circle {
     border-color: var(--color-primary);
     background: var(--color-primary);
@@ -78,5 +78,6 @@
   }
   .selection-checkbox--disabled {
     color: var(--color-muted);
+    opacity: 0.6;
   }
 </style>

@@ -61,6 +61,7 @@
   const baseID = $props.id()
   const headingID = `${baseID}-heading`
   const newInputID = `${baseID}-new`
+  const errorID = `${baseID}-err`
 
   let creating = $state(false)
   let newName = $state('')
@@ -110,27 +111,31 @@
   <div class="settings-sessions__group">
     <h3 id={headingID} class="settings-sessions__heading">Saved databases</h3>
 
-    <ul
-      class="filter-options settings-sessions__list"
-      aria-label="Saved databases"
-    >
-      {#each sessions.databases as entry (entry.name)}
-        <li>
-          <FilterOption
-            selected={entry.active}
-            disabled={busy}
-            onclick={() => void onSelect(entry.name)}
-          >
-            <span class="min-w-0 flex-1 truncate">
-              {displaySessionName(entry.name)}
-            </span>
-            <span class="shrink-0 font-sans text-sm text-subtle tabular-nums">
-              {formatBytes(entry.sizeBytes)}
-            </span>
-          </FilterOption>
-        </li>
-      {/each}
-    </ul>
+    {#if sessions.databases.length > 0}
+      <ul
+        class="filter-options settings-sessions__list"
+        aria-label="Saved databases"
+      >
+        {#each sessions.databases as entry (entry.name)}
+          <li>
+            <FilterOption
+              selected={entry.active}
+              disabled={busy}
+              onclick={() => void onSelect(entry.name)}
+            >
+              <span class="min-w-0 flex-1 truncate">
+                {displaySessionName(entry.name)}
+              </span>
+              <span class="shrink-0 font-sans text-sm text-subtle tabular-nums">
+                {formatBytes(entry.sizeBytes)}
+              </span>
+            </FilterOption>
+          </li>
+        {/each}
+      </ul>
+    {:else}
+      <p class="text-sm text-subtle">No saved databases yet.</p>
+    {/if}
 
     {#if creating}
       <form class="settings-sessions__create" onsubmit={handleSubmit}>
@@ -144,7 +149,12 @@
             placeholder="Database name"
             bind:value={newName}
             disabled={busy}
+            aria-invalid={errorMessage ? 'true' : undefined}
+            aria-describedby={errorMessage ? errorID : undefined}
             onkeydown={handleKeydown}
+            oninput={() => {
+              if (errorMessage) onClearError?.()
+            }}
           />
           <div class="settings-sessions__inline-actions">
             <button
@@ -153,6 +163,7 @@
               aria-label="Create database"
               title="Create database"
               disabled={busy || !trimmedNewName}
+              onkeydown={handleKeydown}
             >
               <HugeiconsIcon
                 icon={Tick02Icon}
@@ -167,6 +178,7 @@
               aria-label="Cancel new database"
               title="Cancel"
               disabled={busy}
+              onkeydown={handleKeydown}
               onclick={() => void cancelCreating()}
             >
               <HugeiconsIcon
@@ -200,7 +212,10 @@
   </div>
 
   {#if errorMessage}
-    <FieldErrorMessage message={errorMessage} />
+    <FieldErrorMessage
+      id={creating ? errorID : undefined}
+      message={errorMessage}
+    />
   {/if}
 </section>
 

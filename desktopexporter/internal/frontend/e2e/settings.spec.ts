@@ -99,6 +99,11 @@ test('edits, saves, resets, and passes accessibility checks on Settings dialog',
 
   const dialog = page.getByRole('dialog', { name: 'Settings' })
   await expect(dialog).toBeVisible()
+  await expect(
+    dialog.getByText(
+      'Running with 5318 from a CLI flag. Edits apply when run without that flag.'
+    )
+  ).toBeVisible()
   const surfaceBg = await dialog.evaluate(el => ({
     dialog: getComputedStyle(el).backgroundColor,
     header: getComputedStyle(el.querySelector('.pane-header')!).backgroundColor,
@@ -138,6 +143,9 @@ test('edits, saves, resets, and passes accessibility checks on Settings dialog',
   await expect(
     dialog.getByText('Settings saved. Restart the viewer to apply changes.')
   ).toHaveCount(0)
+  await expect(
+    dialog.getByText('Restart the viewer to apply saved changes.')
+  ).toBeVisible()
 
   const darkResults = await new AxeBuilder({ page })
     .include('.settings-dialog')
@@ -235,6 +243,13 @@ test('switches and creates managed sessions inside Settings', async ({
   await expect(
     dialog.getByRole('button', { name: /checkout/ })
   ).toHaveAttribute('aria-pressed', 'true')
+
+  await dialog.getByRole('button', { name: 'New database' }).click()
+  const newDbInput = dialog.getByLabel('New database name')
+  await newDbInput.fill('temp-draft')
+  await page.keyboard.press('Escape')
+  await expect(dialog).toBeVisible()
+  await expect(newDbInput).toHaveCount(0)
 
   await dialog.getByRole('button', { name: 'New database' }).click()
   await dialog.getByLabel('New database name').fill('after-dinner')

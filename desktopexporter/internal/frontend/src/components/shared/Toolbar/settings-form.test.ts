@@ -3,6 +3,8 @@ import {
   buildSavedPayload,
   draftFromSnapshot,
   draftFromValues,
+  flagOverrideHint,
+  formatSettingValue,
   hasNonDefaultValues,
   isDraftDirty,
   validateSettingsDraft,
@@ -135,8 +137,46 @@ describe('settings-form', () => {
     expect(
       validateSettingsDraft({
         ...base,
+        dbMaxSize: '9999999999TB',
+      }).dbMaxSize
+    ).toBeDefined()
+    expect(
+      validateSettingsDraft({
+        ...base,
         selfTelemetryEndpoint: 'not-an-endpoint',
       }).selfTelemetryEndpoint
     ).toBeDefined()
+  })
+
+  it('formats active values and builds CLI flag override hints', () => {
+    const snapshot = makeSnapshot({
+      effective: {
+        ...DEFAULTS,
+        browserPort: 9090,
+        openBrowser: false,
+        selfTelemetryEndpoint: '',
+      },
+      sources: {
+        host: 'default',
+        httpPort: 'default',
+        grpcPort: 'default',
+        browserPort: 'flag',
+        openBrowser: 'flag',
+        dbMaxSize: 'default',
+        selfTelemetryEndpoint: 'default',
+      },
+    })
+
+    expect(formatSettingValue('openBrowser', snapshot.effective)).toBe('Off')
+    expect(
+      formatSettingValue('selfTelemetryEndpoint', snapshot.effective)
+    ).toBe('Off')
+    expect(flagOverrideHint('host', snapshot)).toBe('')
+    expect(flagOverrideHint('browserPort', snapshot)).toBe(
+      'Running with 9090 from a CLI flag. Edits apply when run without that flag.'
+    )
+    expect(flagOverrideHint('openBrowser', snapshot)).toBe(
+      'Running with Off from a CLI flag. Edits apply when run without that flag.'
+    )
   })
 })
