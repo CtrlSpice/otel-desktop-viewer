@@ -41,6 +41,9 @@ func ParseByteSize(s string) (int64, error) {
 		}
 	}
 
+	if strings.HasPrefix(digits, "+") {
+		return 0, fmt.Errorf("size must not include a '+' sign")
+	}
 	value, err := strconv.ParseInt(digits, 10, 64)
 	if err != nil {
 		return 0, fmt.Errorf("expected a size like 512MB or 2GB: %w", err)

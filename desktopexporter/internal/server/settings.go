@@ -29,7 +29,7 @@ func (s *Server) getSettingsHandler(w http.ResponseWriter, r *http.Request) {
 	}
 	snapshot, err := s.settings.Get(r.Context())
 	if err != nil {
-		writeSettingsError(r.Context(), w, s.logger, err)
+		writeSettingsReadError(r.Context(), w, s.logger, err)
 		return
 	}
 	if snapshot.RestartRequiredFields == nil {
@@ -54,7 +54,7 @@ func (s *Server) putSettingsHandler(w http.ResponseWriter, r *http.Request) {
 	}
 	snapshot, err := s.settings.Update(r.Context(), payload)
 	if err != nil {
-		writeSettingsError(r.Context(), w, s.logger, err)
+		writeSettingsWriteError(r.Context(), w, s.logger, err)
 		return
 	}
 	if snapshot.RestartRequiredFields == nil {
@@ -97,7 +97,19 @@ func decodeStrictJSONObject(w http.ResponseWriter, r *http.Request, target any) 
 	return true
 }
 
-func writeSettingsError(ctx context.Context, w http.ResponseWriter, logger *zap.Logger, err error) {
+func writeSettingsReadError(ctx context.Context, w http.ResponseWriter, logger *zap.Logger, err error) {
+	err = ingest.InterruptedContextError(ctx, err)
+	if ctx.Err() != nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		http.Error(w, "Request canceled", http.StatusRequestTimeout)
+		return
+	}
+	if logger != nil {
+		logger.Error("settings read failed", zap.Error(err))
+	}
+	http.Error(w, "Internal server error", http.StatusInternalServerError)
+}
+
+func writeSettingsWriteError(ctx context.Context, w http.ResponseWriter, logger *zap.Logger, err error) {
 	err = ingest.InterruptedContextError(ctx, err)
 	switch {
 	case ctx.Err() != nil, errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
@@ -106,7 +118,7 @@ func writeSettingsError(ctx context.Context, w http.ResponseWriter, logger *zap.
 		http.Error(w, err.Error(), http.StatusBadRequest)
 	default:
 		if logger != nil {
-			logger.Error("settings request failed", zap.Error(err))
+			logger.Error("settings update failed", zap.Error(err))
 		}
 		http.Error(w, "Internal server error", http.StatusInternalServerError)
 	}

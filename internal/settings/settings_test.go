@@ -66,6 +66,21 @@ func TestResolvePrecedenceAndSpecialValues(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, "", resolved.Effective.SelfTelemetryEndpoint)
 	assert.Equal(t, SourceFile, resolved.Sources.SelfTelemetryEndpoint)
+
+	// Valid unbracketed IPv6 host and valid selfTelemetryEndpoint formats succeed.
+	for _, tc := range []struct {
+		host     string
+		endpoint string
+	}{
+		{host: "::1", endpoint: "http://localhost:4327"},
+		{host: "::", endpoint: "https://[::1]:4327"},
+		{host: "127.0.0.1", endpoint: "collector.example:4317"},
+	} {
+		r, err := Resolve(FileValues{Host: strPtr(tc.host), SelfTelemetryEndpoint: strPtr(tc.endpoint)}, Overrides{})
+		require.NoError(t, err, "%+v", tc)
+		assert.Equal(t, tc.host, r.Effective.Host)
+		assert.Equal(t, tc.endpoint, r.Effective.SelfTelemetryEndpoint)
+	}
 }
 
 func TestResolveValidationErrors(t *testing.T) {
@@ -79,15 +94,23 @@ func TestResolveValidationErrors(t *testing.T) {
 		{name: "host with slash", saved: FileValues{Host: strPtr("localhost/path")}},
 		{name: "host with query char", saved: FileValues{Host: strPtr("localhost?a=1")}},
 		{name: "host with percent", saved: FileValues{Host: strPtr("100%host")}},
+		{name: "bracketed ipv6 host", saved: FileValues{Host: strPtr("[::1]")}},
+		{name: "bracketed wildcard host", saved: FileValues{Host: strPtr("[::]")}},
+		{name: "host with port", saved: FileValues{Host: strPtr("localhost:8000")}},
+		{name: "host with userinfo", saved: FileValues{Host: strPtr("user@localhost")}},
 		{name: "port zero", saved: FileValues{HTTPPort: intPtr(0)}},
 		{name: "port too high", saved: FileValues{BrowserPort: intPtr(65536)}},
 		{name: "saved port collides with default", saved: FileValues{BrowserPort: intPtr(4318)}},
 		{name: "flag port collides with saved port", saved: FileValues{HTTPPort: intPtr(9000)}, flags: Overrides{GRPCPort: intPtr(9000)}},
 		{name: "blank dbMaxSize in file", saved: FileValues{DBMaxSize: strPtr("")}},
 		{name: "invalid dbMaxSize", saved: FileValues{DBMaxSize: strPtr("huge")}},
+		{name: "plus sign dbMaxSize", saved: FileValues{DBMaxSize: strPtr("+2GB")}},
 		{name: "overflow dbMaxSize", saved: FileValues{DBMaxSize: strPtr("99999999TB")}},
 		{name: "endpoint with newline", saved: FileValues{SelfTelemetryEndpoint: strPtr("http://local\nhost:4327")}},
 		{name: "endpoint with space", saved: FileValues{SelfTelemetryEndpoint: strPtr("http://localhost:4327 /bad")}},
+		{name: "endpoint malformed url", saved: FileValues{SelfTelemetryEndpoint: strPtr("http://[::1")}},
+		{name: "endpoint unsupported scheme", saved: FileValues{SelfTelemetryEndpoint: strPtr("ftp://localhost:4327")}},
+		{name: "endpoint missing port", saved: FileValues{SelfTelemetryEndpoint: strPtr("not-an-endpoint")}},
 	}
 
 	for _, tc := range cases {
@@ -116,6 +139,8 @@ func TestRestartRequiredFields(t *testing.T) {
 	resolved, err := Resolve(FileValues{}, Overrides{BrowserPort: intPtr(9090)})
 	require.NoError(t, err)
 	assert.Empty(t, RestartRequiredFields(resolved.Effective, resolved.Sources, FileValues{}, FileValues{}))
+	assert.Empty(t, RestartRequiredFields(resolved.Effective, resolved.Sources, FileValues{}, FileValues{BrowserPort: intPtr(8000)}))
+	assert.Empty(t, RestartRequiredFields(resolved.Effective, resolved.Sources, FileValues{BrowserPort: intPtr(8000)}, FileValues{}))
 	assert.Equal(t, []string{"browserPort"}, RestartRequiredFields(resolved.Effective, resolved.Sources, FileValues{}, FileValues{BrowserPort: intPtr(9091)}))
 	assert.Empty(t, RestartRequiredFields(resolved.Effective, resolved.Sources, FileValues{}, FileValues{BrowserPort: intPtr(9090)}))
 }
@@ -165,13 +190,19 @@ func TestLoadAndSaveFile(t *testing.T) {
 	}
 	for _, tc := range badCases {
 		t.Run(tc.name, func(t *testing.T) {
-			badPath := FilePath(t.TempDir())
+			badDir := t.TempDir()
+			badPath := FilePath(badDir)
 			require.NoError(t, os.MkdirAll(filepath.Dir(badPath), 0o700))
 			require.NoError(t, os.WriteFile(badPath, tc.body, 0o600))
 			_, err := LoadFile(badPath)
-			require.ErrorIs(t, err, ErrInvalidSettings)
+			require.ErrorIs(t, err, ErrSettingsFile)
+			assert.NotErrorIs(t, err, ErrInvalidSettings)
 		})
 	}
+
+	_, err = LoadFile("")
+	require.ErrorIs(t, err, ErrSettingsFile)
+	require.ErrorIs(t, SaveFile("   ", FileValues{}), ErrSettingsFile)
 
 	symlinkDir := t.TempDir()
 	target := filepath.Join(symlinkDir, "real.json")
@@ -179,7 +210,7 @@ func TestLoadAndSaveFile(t *testing.T) {
 	link := filepath.Join(symlinkDir, SettingsFileName)
 	if symlinkErr := os.Symlink(target, link); symlinkErr == nil {
 		_, err := LoadFile(link)
-		require.ErrorIs(t, err, ErrInvalidSettings)
+		require.ErrorIs(t, err, ErrSettingsFile)
 	}
 }
 

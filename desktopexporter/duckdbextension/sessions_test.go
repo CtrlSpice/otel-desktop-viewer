@@ -13,6 +13,7 @@ import (
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/server"
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store"
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/logs"
+	"github.com/CtrlSpice/otel-desktop-viewer/internal/settings"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.opentelemetry.io/collector/component/componenttest"
@@ -286,4 +287,30 @@ func TestConfigRejectsBothDbAndManagedDir(t *testing.T) {
 	err := cfg.Validate()
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "cannot both be configured")
+}
+
+func TestBuildSettingsManagerIsolation(t *testing.T) {
+	ctx := context.Background()
+	managedDir := filepath.Join(t.TempDir(), "app-data")
+	ext := startManagedExtension(t, managedDir)
+	defer func() { require.NoError(t, ext.Shutdown(ctx)) }()
+
+	mgr, err := buildSettingsManager(ext.cfg, managedDir)
+	require.NoError(t, err)
+	require.NotNil(t, mgr)
+	snap, err := mgr.Get(ctx)
+	require.NoError(t, err)
+	assert.Equal(t, "127.0.0.1", snap.Effective.Host)
+	assert.Equal(t, "0", snap.Effective.DBMaxSize)
+
+	port := 8081
+	snap, err = mgr.Update(ctx, settings.FileValues{BrowserPort: &port})
+	require.NoError(t, err)
+	assert.Contains(t, snap.RestartRequiredFields, "browserPort")
+
+	// External DB mode without an explicit settings_file does not touch host user settings.
+	externalCfg := &Config{Endpoint: "127.0.0.1:0", Db: filepath.Join(t.TempDir(), "external.duckdb")}
+	externalMgr, err := buildSettingsManager(externalCfg, "")
+	require.NoError(t, err)
+	assert.Nil(t, externalMgr)
 }

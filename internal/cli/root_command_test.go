@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"net/http"
 	"os"
 	"path/filepath"
 	"testing"
@@ -112,7 +113,8 @@ func TestStartupFailureIsNotAnsweredWithUsage(t *testing.T) {
 
 	// RunE must enable usage silencing; its initial value alone proves nothing.
 	t.Run("reaching RunE arms the silencing", func(t *testing.T) {
-		cmd := newCommand(set)
+		settingsPath := filepath.Join(t.TempDir(), "settings", "settings.json")
+		cmd := newRootCommand(set, http.DefaultClient, time.Now, runCollector, openViewerURLNoop, settingsPath)
 		require.False(t, cmd.SilenceUsage,
 			"not on the command, or a mistyped flag would be silenced too")
 		require.True(t, cmd.SilenceErrors,
@@ -132,6 +134,8 @@ func TestStartupFailureIsNotAnsweredWithUsage(t *testing.T) {
 			"a startup failure must not be answered with the flag listing")
 	})
 }
+
+func openViewerURLNoop(string) error { return nil }
 
 func TestViewerStartupUsesParsedFlagsAndBrowserContext(t *testing.T) {
 	boolVal := func(v bool) *bool { return &v }
@@ -231,6 +235,25 @@ func TestViewerStartupUsesParsedFlagsAndBrowserContext(t *testing.T) {
 		t.Fatal("cancelled browser launch opened a URL")
 		return nil
 	})
+
+	ipv6Opened := make(chan string, 1)
+	_, _, err = execCLI(t, cliOptions{
+		settingsPath: settingsPath,
+		runViewer: func(_ context.Context, _ otelcol.CollectorSettings) error {
+			return nil
+		},
+		openURL: func(url string) error {
+			ipv6Opened <- url
+			return nil
+		},
+	}, "--host", "::1")
+	require.NoError(t, err)
+	select {
+	case url := <-ipv6Opened:
+		assert.Equal(t, "http://[::1]:8000/", url)
+	case <-time.After(time.Second):
+		t.Fatal("IPv6 viewer browser URL was not opened")
+	}
 }
 
 func TestViewerStartupAppliesSavedSettingsAndRejectsCorruptFile(t *testing.T) {

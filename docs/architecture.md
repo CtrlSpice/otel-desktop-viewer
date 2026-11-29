@@ -163,7 +163,7 @@ frontend files and the client-side route fallback, and
 [`export.go`](../desktopexporter/internal/server/export.go) serves OTLP JSON
 downloads.
 
-The server delegates protocol work to three subpackages:
+The server delegates protocol and settings work across these packages:
 
 - [`server/rpc`](../desktopexporter/internal/server/rpc/) owns telemetry JSON-RPC
   dispatch ([`handler.go`](../desktopexporter/internal/server/rpc/handler.go)),

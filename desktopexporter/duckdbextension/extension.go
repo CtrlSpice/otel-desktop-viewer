@@ -144,15 +144,21 @@ func (e *DuckDBExtension) Start(ctx context.Context, _ component.Host) error {
 		return err
 	}
 
+	serverOpts := []server.Option{
+		server.WithOTLPGRPCPort(e.cfg.OTLPGRPCPort),
+		server.WithDatabaseManager(dbMgr),
+	}
+	if settingsMgr != nil {
+		serverOpts = append(serverOpts, server.WithSettingsManager(settingsMgr))
+	}
+
 	srv, err := server.NewServer(
 		e.cfg.Endpoint,
 		e.cfg.OTLPHTTPPort,
 		str,
 		e.logger,
 		e.tel,
-		server.WithOTLPGRPCPort(e.cfg.OTLPGRPCPort),
-		server.WithDatabaseManager(dbMgr),
-		server.WithSettingsManager(settingsMgr),
+		serverOpts...,
 	)
 	if err != nil {
 		str.Close()
@@ -294,15 +300,10 @@ func (e *DuckDBExtension) storeSizeBytes(ctx context.Context) int64 {
 func buildSettingsManager(cfg *Config, managedDir string) (*settings.Manager, error) {
 	settingsPath := strings.TrimSpace(cfg.SettingsFile)
 	if settingsPath == "" {
-		if managedDir != "" {
-			settingsPath = settings.FilePath(managedDir)
-		} else {
-			var err error
-			settingsPath, err = settings.DefaultFilePath()
-			if err != nil {
-				return nil, err
-			}
+		if managedDir == "" {
+			return nil, nil
 		}
+		settingsPath = settings.FilePath(managedDir)
 	}
 
 	running := settings.Defaults()

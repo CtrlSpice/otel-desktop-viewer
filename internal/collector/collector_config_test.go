@@ -175,6 +175,17 @@ func TestCollectorURIsResolve(t *testing.T) {
 		assert.Equal(t, "http://localhost:4327", ext.SelfTelemetryEndpoint)
 		assert.Equal(t, o.SettingSources.ToMap(), ext.SettingSources)
 	})
+
+	t.Run("self telemetry endpoint preserves dollar signs", func(t *testing.T) {
+		t.Setenv("TEST_ENDPOINT_HOST", "expanded.example")
+		o := testOptions()
+		o.SelfTelemetryEndpoint = "http://${TEST_ENDPOINT_HOST}/$$1:4327"
+		cfg, err := resolveConfig(t, o)
+		require.NoError(t, err)
+		require.NoError(t, cfg.Validate())
+		ext := cfg.Extensions[component.NewID(duckdbextension.Type)].(*duckdbextension.Config)
+		assert.Equal(t, o.SelfTelemetryEndpoint, ext.SelfTelemetryEndpoint)
+	})
 }
 
 // The exporter and service telemetry settings must enable or disable together.

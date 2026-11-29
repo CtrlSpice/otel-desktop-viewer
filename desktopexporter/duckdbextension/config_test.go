@@ -129,6 +129,16 @@ func TestExtensionConfigValidate(t *testing.T) {
 			cfg:     Config{Endpoint: "localhost:8000", Db: "/tmp/a.duckdb", ManagedDir: "/tmp/sessions"},
 			wantErr: "cannot both be configured",
 		},
+		{
+			name:    "blank settings_file rejected",
+			cfg:     Config{Endpoint: "localhost:8000", SettingsFile: "   "},
+			wantErr: "invalid settings_file",
+		},
+		{
+			name:    "invalid setting_sources rejected",
+			cfg:     Config{Endpoint: "localhost:8000", SettingSources: map[string]string{"host": "env"}},
+			wantErr: "invalid setting source",
+		},
 	}
 
 	for _, tc := range tests {

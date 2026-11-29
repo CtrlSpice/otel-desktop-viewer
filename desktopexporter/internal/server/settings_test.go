@@ -6,6 +6,8 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -113,11 +115,40 @@ func TestSettingsEndpointErrors(t *testing.T) {
 	oversized = append(oversized, []byte(`"}`)...)
 	assert.Equal(t, http.StatusRequestEntityTooLarge, doPut(oversized).Code)
 
-	// Cancelled requests return 408.
+	// Cancelled requests return 408 on both GET and PUT.
 	canceledCtx, cancel := context.WithCancel(context.Background())
 	cancel()
-	req := httptest.NewRequest(http.MethodGet, "/api/settings", nil).WithContext(canceledCtx)
+	for _, method := range []string{http.MethodGet, http.MethodPut} {
+		req := httptest.NewRequest(method, "/api/settings", strings.NewReader(`{}`)).WithContext(canceledCtx)
+		w := httptest.NewRecorder()
+		srv.server.Handler.ServeHTTP(w, req)
+		assert.Equal(t, http.StatusRequestTimeout, w.Code, method)
+	}
+
+	// Corrupt on-disk settings return 500 without leaking filesystem paths.
+	corruptRoot := t.TempDir()
+	corruptPath := settings.FilePath(corruptRoot)
+	require.NoError(t, os.MkdirAll(filepath.Dir(corruptPath), 0o700))
+	require.NoError(t, os.WriteFile(corruptPath, []byte(`{corrupt`), 0o600))
+	corruptMgr := settings.NewManager(corruptPath, settings.Defaults(), settings.DefaultSources(), settings.FileValues{})
+	corruptSrv, err := NewServer("127.0.0.1:0", 0, nil, zap.NewNop(), nil, WithSettingsManager(corruptMgr))
+	require.NoError(t, err)
+
 	w := httptest.NewRecorder()
-	srv.server.Handler.ServeHTTP(w, req)
-	assert.Equal(t, http.StatusRequestTimeout, w.Code)
+	corruptSrv.server.Handler.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/api/settings", nil))
+	require.Equal(t, http.StatusInternalServerError, w.Code)
+	assert.NotContains(t, w.Body.String(), corruptRoot)
+
+	// Unwritable or non-private parent directories return 500 on PUT without leaking filesystem paths.
+	fileAsParent := filepath.Join(t.TempDir(), "not-a-dir")
+	require.NoError(t, os.WriteFile(fileAsParent, []byte("x"), 0o600))
+	badDirPath := settings.FilePath(fileAsParent)
+	badDirMgr := settings.NewManager(badDirPath, settings.Defaults(), settings.DefaultSources(), settings.FileValues{})
+	badDirSrv, err := NewServer("127.0.0.1:0", 0, nil, zap.NewNop(), nil, WithSettingsManager(badDirMgr))
+	require.NoError(t, err)
+
+	w = httptest.NewRecorder()
+	badDirSrv.server.Handler.ServeHTTP(w, httptest.NewRequest(http.MethodPut, "/api/settings", strings.NewReader(`{"browserPort":8081}`)))
+	require.Equal(t, http.StatusInternalServerError, w.Code)
+	assert.NotContains(t, w.Body.String(), fileAsParent)
 }

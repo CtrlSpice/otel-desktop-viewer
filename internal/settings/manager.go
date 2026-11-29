@@ -32,6 +32,9 @@ func (m *Manager) Get(ctx context.Context) (Snapshot, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
+	if err := ctx.Err(); err != nil {
+		return Snapshot{}, err
+	}
 	saved, err := LoadFile(m.path)
 	if err != nil {
 		return Snapshot{}, err

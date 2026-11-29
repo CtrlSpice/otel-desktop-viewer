@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"strconv"
 	"strings"
@@ -201,13 +202,13 @@ func openViewerAfterDelay(ctx context.Context, host string, port int, openURL op
 	case <-ctx.Done():
 		return
 	case <-timer.C:
-		_ = openURL("http://" + browserHostFor(host) + ":" + strconv.Itoa(port) + "/")
+		_ = openURL("http://" + net.JoinHostPort(browserHostFor(host), strconv.Itoa(port)) + "/")
 	}
 }
 
 // browserHostFor replaces wildcard listener addresses with a connectable host.
 func browserHostFor(host string) string {
-	if host == "0.0.0.0" || host == "::" || host == "[::]" {
+	if host == "0.0.0.0" || host == "::" {
 		return "localhost"
 	}
 	return host

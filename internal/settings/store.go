@@ -8,68 +8,108 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"unicode/utf8"
 )
 
 // MaxSettingsFileBytes bounds the size of settings.json on disk.
 const MaxSettingsFileBytes = 64 * 1024
 
+// ErrSettingsFile indicates a failure reading, verifying, or writing the settings file on disk.
+var ErrSettingsFile = errors.New("settings file error")
+
 // LoadFile reads and validates persisted settings from path.
 // When the file does not exist yet, it returns empty FileValues with nil error.
 func LoadFile(path string) (FileValues, error) {
-	info, err := os.Lstat(path)
+	if strings.TrimSpace(path) == "" {
+		return FileValues{}, fmt.Errorf("%w: settings file path cannot be empty", ErrSettingsFile)
+	}
+	dir := filepath.Dir(path)
+	if _, err := os.Lstat(dir); errors.Is(err, os.ErrNotExist) {
+		return FileValues{}, nil
+	} else if err != nil {
+		return FileValues{}, fmt.Errorf("%w: stat settings directory %s: %v", ErrSettingsFile, dir, err)
+	}
+	if err := checkPrivateDir(dir); err != nil {
+		return FileValues{}, fmt.Errorf("%w: %v", ErrSettingsFile, err)
+	}
+
+	root, err := os.OpenRoot(dir)
 	if errors.Is(err, os.ErrNotExist) {
 		return FileValues{}, nil
 	}
 	if err != nil {
-		return FileValues{}, fmt.Errorf("stat settings file %s: %w", path, err)
+		return FileValues{}, fmt.Errorf("%w: open settings directory %s: %v", ErrSettingsFile, dir, err)
 	}
-	if !info.Mode().IsRegular() || info.Size() > MaxSettingsFileBytes {
-		return FileValues{}, fmt.Errorf("%w: settings file %s must be a regular file under %d bytes", ErrInvalidSettings, path, MaxSettingsFileBytes)
+	defer root.Close()
+
+	base := filepath.Base(path)
+	lstatInfo, err := root.Lstat(base)
+	if errors.Is(err, os.ErrNotExist) {
+		return FileValues{}, nil
+	}
+	if err != nil {
+		return FileValues{}, fmt.Errorf("%w: stat settings file %s: %v", ErrSettingsFile, path, err)
+	}
+	if !lstatInfo.Mode().IsRegular() || lstatInfo.Size() > MaxSettingsFileBytes {
+		return FileValues{}, fmt.Errorf("%w: settings file %s must be a regular file under %d bytes", ErrSettingsFile, path, MaxSettingsFileBytes)
 	}
 
-	dir := filepath.Dir(path)
-	f, err := os.OpenInRoot(dir, filepath.Base(path))
+	f, err := root.Open(base)
+	if errors.Is(err, os.ErrNotExist) {
+		return FileValues{}, nil
+	}
 	if err != nil {
-		return FileValues{}, fmt.Errorf("open settings file %s: %w", path, err)
+		return FileValues{}, fmt.Errorf("%w: open settings file %s: %v", ErrSettingsFile, path, err)
 	}
 	defer f.Close()
 
+	fstatInfo, err := f.Stat()
+	if err != nil {
+		return FileValues{}, fmt.Errorf("%w: inspect settings file %s: %v", ErrSettingsFile, path, err)
+	}
+	if !os.SameFile(lstatInfo, fstatInfo) || !fstatInfo.Mode().IsRegular() || fstatInfo.Size() > MaxSettingsFileBytes {
+		return FileValues{}, fmt.Errorf("%w: settings file %s must be a regular file under %d bytes", ErrSettingsFile, path, MaxSettingsFileBytes)
+	}
+
 	data, err := io.ReadAll(io.LimitReader(f, MaxSettingsFileBytes+1))
 	if err != nil {
-		return FileValues{}, fmt.Errorf("read settings file %s: %w", path, err)
+		return FileValues{}, fmt.Errorf("%w: read settings file %s: %v", ErrSettingsFile, path, err)
 	}
 	if len(data) > MaxSettingsFileBytes {
-		return FileValues{}, fmt.Errorf("%w: settings file %s exceeds %d bytes", ErrInvalidSettings, path, MaxSettingsFileBytes)
+		return FileValues{}, fmt.Errorf("%w: settings file %s exceeds %d bytes", ErrSettingsFile, path, MaxSettingsFileBytes)
 	}
 	if !utf8.Valid(data) {
-		return FileValues{}, fmt.Errorf("%w: settings file %s must be valid UTF-8", ErrInvalidSettings, path)
+		return FileValues{}, fmt.Errorf("%w: settings file %s must be valid UTF-8", ErrSettingsFile, path)
 	}
 	trimmed := bytes.TrimSpace(data)
 	if len(trimmed) == 0 || trimmed[0] != '{' {
-		return FileValues{}, fmt.Errorf("%w: settings file %s must contain a JSON object", ErrInvalidSettings, path)
+		return FileValues{}, fmt.Errorf("%w: settings file %s must contain a JSON object", ErrSettingsFile, path)
 	}
 
 	var raw FileValues
 	decoder := json.NewDecoder(bytes.NewReader(trimmed))
 	decoder.DisallowUnknownFields()
 	if err := decoder.Decode(&raw); err != nil {
-		return FileValues{}, fmt.Errorf("%w: decode settings file %s: %v", ErrInvalidSettings, path, err)
+		return FileValues{}, fmt.Errorf("%w: decode settings file %s: %v", ErrSettingsFile, path, err)
 	}
 	var trailing any
 	if err := decoder.Decode(&trailing); err != io.EOF {
-		return FileValues{}, fmt.Errorf("%w: unexpected trailing data in settings file %s", ErrInvalidSettings, path)
+		return FileValues{}, fmt.Errorf("%w: unexpected trailing data in settings file %s", ErrSettingsFile, path)
 	}
 
 	resolved, err := Resolve(raw, Overrides{})
 	if err != nil {
-		return FileValues{}, err
+		return FileValues{}, fmt.Errorf("%w: %v", ErrSettingsFile, err)
 	}
 	return resolved.Saved, nil
 }
 
 // SaveFile validates and atomically writes values to path with private file permissions.
 func SaveFile(path string, values FileValues) error {
+	if strings.TrimSpace(path) == "" {
+		return fmt.Errorf("%w: settings file path cannot be empty", ErrSettingsFile)
+	}
 	resolved, err := Resolve(values, Overrides{})
 	if err != nil {
 		return err
@@ -77,46 +117,46 @@ func SaveFile(path string, values FileValues) error {
 
 	dir := filepath.Dir(path)
 	if err := EnsurePrivateDir(dir); err != nil {
-		return err
+		return fmt.Errorf("%w: %v", ErrSettingsFile, err)
 	}
 
 	encoded, err := json.MarshalIndent(resolved.Saved, "", "  ")
 	if err != nil {
-		return fmt.Errorf("encode settings: %w", err)
+		return fmt.Errorf("%w: encode settings: %v", ErrSettingsFile, err)
 	}
 	encoded = append(encoded, '\n')
 
 	tmp, err := os.CreateTemp(dir, ".settings-*.tmp")
 	if err != nil {
-		return err
+		return fmt.Errorf("%w: %v", ErrSettingsFile, err)
 	}
 	tmpName := tmp.Name()
 	defer os.Remove(tmpName)
 
 	if err := tmp.Chmod(0o600); err != nil {
 		_ = tmp.Close()
-		return err
+		return fmt.Errorf("%w: %v", ErrSettingsFile, err)
 	}
 	if _, err := tmp.Write(encoded); err != nil {
 		_ = tmp.Close()
-		return err
+		return fmt.Errorf("%w: %v", ErrSettingsFile, err)
 	}
 	if err := tmp.Sync(); err != nil {
 		_ = tmp.Close()
-		return err
+		return fmt.Errorf("%w: %v", ErrSettingsFile, err)
 	}
 	if err := tmp.Close(); err != nil {
-		return err
+		return fmt.Errorf("%w: %v", ErrSettingsFile, err)
 	}
 
 	root, err := os.OpenRoot(dir)
 	if err != nil {
-		return err
+		return fmt.Errorf("%w: %v", ErrSettingsFile, err)
 	}
 	defer root.Close()
 
 	if err := root.Rename(filepath.Base(tmpName), filepath.Base(path)); err != nil {
-		return err
+		return fmt.Errorf("%w: %v", ErrSettingsFile, err)
 	}
 	syncDirBestEffort(dir)
 	return nil

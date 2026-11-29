@@ -93,7 +93,7 @@ func URIs(o ConfigOptions) []string {
 		{"selfTelemetryEndpoint", o.SettingSources.SelfTelemetryEndpoint},
 	} {
 		if entry.value != "" {
-			URIs = append(URIs, `yaml:extensions::duckdb::setting_sources::`+entry.key+`: `+string(entry.value))
+			URIs = append(URIs, `yaml:extensions::duckdb::setting_sources::`+entry.key+`: `+quoteConfmapYAMLString(string(entry.value)))
 		}
 	}
 	URIs = append(URIs, "yaml:"+redaction.Policy)

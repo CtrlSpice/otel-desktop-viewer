@@ -4,6 +4,9 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/netip"
+	"net/url"
+	"strconv"
 	"strings"
 	"unicode"
 )
@@ -253,8 +256,11 @@ func RestartRequiredFields(running Values, sources Sources, startupSaved, curren
 	next := defaults
 	nextSources := DefaultSources()
 	normCurrent := NormalizeFileValues(currentSaved)
-	normStartup := NormalizeFileValues(startupSaved)
 	applyFile(&next, &nextSources, normCurrent)
+
+	startupNext := defaults
+	startupSources := DefaultSources()
+	applyFile(&startupNext, &startupSources, NormalizeFileValues(startupSaved))
 
 	runningHost := strings.TrimSpace(running.Host)
 	runningSize := strings.TrimSpace(running.DBMaxSize)
@@ -274,25 +280,25 @@ func RestartRequiredFields(running Values, sources Sources, startupSaved, curren
 		changed = append(changed, name)
 	}
 
-	check("host", sources.Host, runningHost == next.Host, equalStringPtr(normStartup.Host, normCurrent.Host))
-	check("httpPort", sources.HTTPPort, running.HTTPPort == next.HTTPPort, equalIntPtr(normStartup.HTTPPort, normCurrent.HTTPPort))
-	check("grpcPort", sources.GRPCPort, running.GRPCPort == next.GRPCPort, equalIntPtr(normStartup.GRPCPort, normCurrent.GRPCPort))
-	check("browserPort", sources.BrowserPort, running.BrowserPort == next.BrowserPort, equalIntPtr(normStartup.BrowserPort, normCurrent.BrowserPort))
-	check("openBrowser", sources.OpenBrowser, running.OpenBrowser == next.OpenBrowser, equalBoolPtr(normStartup.OpenBrowser, normCurrent.OpenBrowser))
-	check("dbMaxSize", sources.DBMaxSize, equalDBMaxSize(runningSize, next.DBMaxSize), equalDBMaxSizePtr(normStartup.DBMaxSize, normCurrent.DBMaxSize))
-	check("selfTelemetryEndpoint", sources.SelfTelemetryEndpoint, runningEndpoint == next.SelfTelemetryEndpoint, equalStringPtr(normStartup.SelfTelemetryEndpoint, normCurrent.SelfTelemetryEndpoint))
+	check("host", sources.Host, runningHost == next.Host, startupNext.Host == next.Host)
+	check("httpPort", sources.HTTPPort, running.HTTPPort == next.HTTPPort, startupNext.HTTPPort == next.HTTPPort)
+	check("grpcPort", sources.GRPCPort, running.GRPCPort == next.GRPCPort, startupNext.GRPCPort == next.GRPCPort)
+	check("browserPort", sources.BrowserPort, running.BrowserPort == next.BrowserPort, startupNext.BrowserPort == next.BrowserPort)
+	check("openBrowser", sources.OpenBrowser, running.OpenBrowser == next.OpenBrowser, startupNext.OpenBrowser == next.OpenBrowser)
+	check("dbMaxSize", sources.DBMaxSize, equalDBMaxSize(runningSize, next.DBMaxSize), equalDBMaxSize(startupNext.DBMaxSize, next.DBMaxSize))
+	check("selfTelemetryEndpoint", sources.SelfTelemetryEndpoint, runningEndpoint == next.SelfTelemetryEndpoint, startupNext.SelfTelemetryEndpoint == next.SelfTelemetryEndpoint)
 
 	return changed
 }
 
-// Endpoint parses net.JoinHostPort safely for running extension configs.
+// SplitEndpoint parses net.JoinHostPort safely for running extension configs.
 func SplitEndpoint(endpoint, defaultHost string, defaultPort int) (string, int) {
 	host, portStr, err := net.SplitHostPort(endpoint)
 	if err != nil {
 		return defaultHost, defaultPort
 	}
-	var port int
-	if _, scanErr := fmt.Sscanf(portStr, "%d", &port); scanErr != nil || port < 1 || port > 65535 {
+	port, err := strconv.Atoi(portStr)
+	if err != nil || port < 1 || port > 65535 {
 		port = defaultPort
 	}
 	host = strings.TrimSpace(host)
@@ -374,12 +380,18 @@ func validateHost(raw string) error {
 	if host == "" {
 		return fmt.Errorf("%w: host cannot be empty", ErrInvalidSettings)
 	}
+	if addr, err := netip.ParseAddr(host); err == nil {
+		if addr.Zone() != "" {
+			return fmt.Errorf("%w: host %q cannot include an IPv6 zone", ErrInvalidSettings, raw)
+		}
+		return nil
+	}
 	for _, r := range host {
 		if unicode.IsSpace(r) || unicode.IsControl(r) || r <= 0x20 || r == 0x7f {
 			return fmt.Errorf("%w: host %q cannot contain whitespace or control characters", ErrInvalidSettings, raw)
 		}
 		switch r {
-		case '?', '%', '/':
+		case '?', '%', '/', ':', '[', ']', '@', '#', '\\':
 			return fmt.Errorf("%w: host %q contains invalid character %q", ErrInvalidSettings, raw, r)
 		}
 	}
@@ -414,10 +426,46 @@ func validateDBMaxSize(raw string) error {
 
 func validateEndpoint(raw string) error {
 	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return nil
+	}
 	for _, r := range trimmed {
 		if unicode.IsSpace(r) || unicode.IsControl(r) || r <= 0x20 || r == 0x7f {
 			return fmt.Errorf("%w: selfTelemetryEndpoint %q cannot contain whitespace or control characters", ErrInvalidSettings, raw)
 		}
+	}
+	if strings.Contains(trimmed, "://") {
+		u, err := url.Parse(trimmed)
+		if err != nil {
+			return fmt.Errorf("%w: invalid selfTelemetryEndpoint %q", ErrInvalidSettings, raw)
+		}
+		if !strings.EqualFold(u.Scheme, "http") && !strings.EqualFold(u.Scheme, "https") {
+			return fmt.Errorf("%w: selfTelemetryEndpoint scheme must be http or https", ErrInvalidSettings)
+		}
+		if u.User != nil || u.RawQuery != "" || u.Fragment != "" {
+			return fmt.Errorf("%w: selfTelemetryEndpoint %q cannot include credentials, query parameters, or fragments", ErrInvalidSettings, raw)
+		}
+		if err := validateHost(u.Hostname()); err != nil {
+			return fmt.Errorf("%w: invalid selfTelemetryEndpoint host", ErrInvalidSettings)
+		}
+		if portStr := u.Port(); portStr != "" {
+			port, err := strconv.Atoi(portStr)
+			if err != nil || port < 1 || port > 65535 {
+				return fmt.Errorf("%w: invalid selfTelemetryEndpoint port", ErrInvalidSettings)
+			}
+		}
+		return nil
+	}
+	host, portStr, err := net.SplitHostPort(trimmed)
+	if err != nil {
+		return fmt.Errorf("%w: invalid selfTelemetryEndpoint %q (expected host:port or http(s) URL)", ErrInvalidSettings, raw)
+	}
+	if err := validateHost(host); err != nil {
+		return fmt.Errorf("%w: invalid selfTelemetryEndpoint host", ErrInvalidSettings)
+	}
+	port, err := strconv.Atoi(portStr)
+	if err != nil || port < 1 || port > 65535 {
+		return fmt.Errorf("%w: invalid selfTelemetryEndpoint port", ErrInvalidSettings)
 	}
 	return nil
 }
@@ -429,34 +477,6 @@ func equalDBMaxSize(a, b string) bool {
 		return bytesA == bytesB
 	}
 	return strings.TrimSpace(a) == strings.TrimSpace(b)
-}
-
-func equalDBMaxSizePtr(a, b *string) bool {
-	if a == nil || b == nil {
-		return a == b
-	}
-	return equalDBMaxSize(*a, *b)
-}
-
-func equalStringPtr(a, b *string) bool {
-	if a == nil || b == nil {
-		return a == b
-	}
-	return *a == *b
-}
-
-func equalIntPtr(a, b *int) bool {
-	if a == nil || b == nil {
-		return a == b
-	}
-	return *a == *b
-}
-
-func equalBoolPtr(a, b *bool) bool {
-	if a == nil || b == nil {
-		return a == b
-	}
-	return *a == *b
 }
 
 func cloneTrimmedStringPtr(p *string) *string {
