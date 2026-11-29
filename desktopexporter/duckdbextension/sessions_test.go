@@ -477,3 +477,104 @@ func TestExtensionShutdownBoundsBlockingHTTPHandler(t *testing.T) {
 	require.ErrorIs(t, <-blocker.done, context.Canceled)
 	require.NoError(t, <-reqErrCh)
 }
+
+type storeReadHoldingDBManager struct {
+	store      *store.Store
+	readLocked chan struct{}
+	done       chan error
+}
+
+func (m *storeReadHoldingDBManager) ListDatabases(ctx context.Context) (server.DatabaseList, error) {
+	err := m.store.WithDBRead(func(_ *sql.DB) error {
+		close(m.readLocked)
+		<-ctx.Done()
+		return ctx.Err()
+	})
+	m.done <- err
+	return server.DatabaseList{}, err
+}
+
+func (m *storeReadHoldingDBManager) OpenDatabase(ctx context.Context, _ string) (server.DatabaseList, error) {
+	return server.DatabaseList{}, ctx.Err()
+}
+
+func (m *storeReadHoldingDBManager) NewDatabase(ctx context.Context, _ string) (server.DatabaseList, error) {
+	return server.DatabaseList{}, ctx.Err()
+}
+
+func TestExtensionShutdownUnblocksRetentionWaitingOnHTTPStoreReader(t *testing.T) {
+	ctx := context.Background()
+	factory := NewFactory()
+	cfg := factory.CreateDefaultConfig().(*Config)
+	cfg.Endpoint = "127.0.0.1:0"
+	cfg.ManagedDir = filepath.Join(t.TempDir(), "app-data")
+	cfg.DbMaxSize = "1B"
+
+	comp, err := factory.Create(ctx, extensiontest.NewNopSettings(Type), cfg)
+	require.NoError(t, err)
+	ext := comp.(*DuckDBExtension)
+	require.NoError(t, ext.Start(ctx, componenttest.NewNopHost()))
+
+	// Stop the idle 30s ticker goroutine first so we can drive an active
+	// retention pass deterministically through ext.retentionCancel / retentionDone.
+	require.NotNil(t, ext.retentionCancel)
+	ext.retentionCancel()
+	<-ext.retentionDone
+
+	reader := &storeReadHoldingDBManager{
+		store:      ext.store,
+		readLocked: make(chan struct{}),
+		done:       make(chan error, 1),
+	}
+	require.NoError(t, ext.server.Shutdown(ctx))
+	srv, err := server.NewServer("127.0.0.1:0", 0, ext.store, ext.logger, ext.tel, server.WithDatabaseManager(reader))
+	require.NoError(t, err)
+	require.NoError(t, srv.Start())
+	ext.server = srv
+
+	reqErrCh := make(chan error, 1)
+	go func() {
+		resp, reqErr := http.Get("http://" + srv.ListenAddr() + "/api/databases")
+		if reqErr == nil {
+			_ = resp.Body.Close()
+		}
+		reqErrCh <- reqErr
+	}()
+
+	select {
+	case <-reader.readLocked:
+	case reqErr := <-reqErrCh:
+		require.NoError(t, reqErr)
+		t.Fatal("request completed before holding store read lock")
+	}
+
+	retentionCtx, cancel := context.WithCancel(context.Background())
+	retentionDone := make(chan struct{})
+	retentionEntered := make(chan struct{})
+	ext.retentionCancel = cancel
+	ext.retentionDone = retentionDone
+	s := ext.store
+	go func() {
+		defer close(retentionDone)
+		close(retentionEntered)
+		ext.enforceRetention(retentionCtx, s)
+	}()
+	<-retentionEntered
+	// Give enforceRetention a brief moment to block on s.WithDBWrite behind the HTTP reader.
+	time.Sleep(25 * time.Millisecond)
+
+	shutdownDone := make(chan error, 1)
+	go func() {
+		shutdownDone <- ext.Shutdown(context.Background())
+	}()
+
+	select {
+	case err := <-shutdownDone:
+		require.NoError(t, err)
+	case <-time.After(3 * time.Second):
+		t.Fatal("extension Shutdown hung when HTTP reader held store read lock during retention")
+	}
+
+	require.ErrorIs(t, <-reader.done, context.Canceled)
+	require.NoError(t, <-reqErrCh)
+}

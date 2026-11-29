@@ -1,18 +1,27 @@
 <script lang="ts">
-  import type { Component } from 'svelte'
+  import { untrack, type Component } from 'svelte'
   import { createRouteContext } from '@/contexts/route-context.svelte'
-  import { createTimeContext } from '@/contexts/time-context.svelte'
+  import {
+    createTimeContext,
+    type TimeContext,
+  } from '@/contexts/time-context.svelte'
   import { createDataChanges } from '@/contexts/data-changes.svelte'
 
   // testing-library reserves the top-level `props` key during rerender.
   type Props = {
     component: Component<any>
     componentProps?: Record<string, unknown>
+    onTimeContext?: (context: TimeContext) => void
   }
-  let { component: TestComponent, componentProps = {} }: Props = $props()
+  let {
+    component: TestComponent,
+    componentProps = {},
+    onTimeContext,
+  }: Props = $props()
 
   createRouteContext()
-  createTimeContext()
+  const timeContext = createTimeContext()
+  untrack(() => onTimeContext?.(timeContext))
   createDataChanges()
 </script>
 

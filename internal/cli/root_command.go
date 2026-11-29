@@ -6,6 +6,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/netip"
 	"strconv"
 	"strings"
 	"time"
@@ -251,7 +252,7 @@ func resolveCommandEndpoint(cmd *cobra.Command, endpoint string) string {
 
 // browserHostFor replaces wildcard listener addresses with a connectable host.
 func browserHostFor(host string) string {
-	if host == "0.0.0.0" || host == "::" {
+	if addr, err := netip.ParseAddr(host); err == nil && addr.IsUnspecified() {
 		return "localhost"
 	}
 	return host

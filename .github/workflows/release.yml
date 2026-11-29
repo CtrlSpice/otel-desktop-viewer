@@ -71,6 +71,9 @@ jobs:
         with:
           name: embedded-frontend
           path: desktopexporter/internal/server/static/
+      - name: Verify embedded frontend matches committed static assets
+        shell: bash
+        run: test -z "$(git status --porcelain -- desktopexporter/internal/server/static)" || (echo "::error::Built frontend static assets differ from committed static/ directory" && git status --short -- desktopexporter/internal/server/static && exit 1)
       - name: Set up Go
         uses: actions/setup-go@v7
         with:

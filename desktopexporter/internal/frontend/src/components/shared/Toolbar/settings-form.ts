@@ -76,23 +76,15 @@ export function formatSettingValue(
   return String(values[field])
 }
 
-export function flagOverrideHint(
-  field: SettingField,
-  snapshot: SettingsSnapshot
-): string {
-  if (snapshot.sources[field] !== 'flag') return ''
-  return `Overridden by CLI flag (using ${formatSettingValue(field, snapshot.effective)}).`
-}
-
-export function settingStateHint(
+export function runningValueBadge(
   field: SettingField,
   snapshot: SettingsSnapshot
 ): string {
   if (snapshot.sources[field] === 'flag') {
-    return flagOverrideHint(field, snapshot)
+    return `currently: ${formatSettingValue(field, snapshot.effective)} (flag)`
   }
   if (snapshot.restartRequiredFields.includes(field)) {
-    return `Saved. Still using ${formatSettingValue(field, snapshot.effective)} until restart.`
+    return `currently: ${formatSettingValue(field, snapshot.effective)}`
   }
   return ''
 }
@@ -265,6 +257,9 @@ function validateEndpoint(raw: string): string | undefined {
   }
   if (hasWhitespaceOrControl(trimmed)) {
     return 'Endpoint cannot contain spaces or control characters.'
+  }
+  if (trimmed.includes('#') || trimmed.includes('%')) {
+    return 'Endpoint cannot include fragments or percent-encoding.'
   }
   if (trimmed.includes('://')) {
     let parsed: URL

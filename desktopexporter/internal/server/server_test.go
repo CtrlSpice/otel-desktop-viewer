@@ -650,3 +650,14 @@ func TestServerShutdownCancelsBaseContextForBlockingHandlers(t *testing.T) {
 	require.NoError(t, out.err)
 	assert.Equal(t, http.StatusRequestTimeout, out.status)
 }
+
+func TestServerStartAfterShutdownReturnsErrServerClosed(t *testing.T) {
+	db, err := store.NewStore(context.Background(), "", zap.NewNop())
+	require.NoError(t, err)
+	defer db.Close()
+
+	s, err := NewServer("127.0.0.1:0", 0, db, zap.NewNop(), telemetry.Disabled())
+	require.NoError(t, err)
+	require.NoError(t, s.Shutdown(context.Background()))
+	require.ErrorIs(t, s.Start(), http.ErrServerClosed)
+}

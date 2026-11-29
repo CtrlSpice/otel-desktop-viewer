@@ -156,4 +156,35 @@ describe('PaneHeader main pill', () => {
       screen.getByRole('navigation', { name: 'Breadcrumb' })
     )
   })
+
+  it('observes inner children when primary row mounts dynamically on subrow toggle', async () => {
+    const subrow = createRawSnippet(() => ({
+      render: () => '<nav aria-label="Breadcrumb">Root > Parent</nav>',
+    }))
+    const view = render(PaneHeader, {
+      mode: 'title',
+      title: 'Main header',
+    })
+    const region = screen.getByRole('region', { name: 'Main header' })
+    expect(region.querySelector('.pane-header__primary')).toBeNull()
+
+    await view.rerender({
+      mode: 'title',
+      title: 'Main header',
+      subrow,
+    })
+    const primary = region.querySelector('.pane-header__primary')!
+    expect(primary).toBeInTheDocument()
+
+    Object.defineProperty(region, 'getBoundingClientRect', {
+      value: () => ({ right: 100 }),
+    })
+    const extra = document.createElement('div')
+    Object.defineProperty(extra, 'getBoundingClientRect', {
+      value: () => ({ right: 200 }),
+    })
+    primary.appendChild(extra)
+    await Promise.resolve()
+    expect(region).toHaveClass('pane-header--overflow')
+  })
 })

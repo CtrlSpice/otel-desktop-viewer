@@ -188,20 +188,21 @@
       )
     }
     const resize = new ResizeObserver(measure)
-    const observe = () => {
+    const children = new MutationObserver(() => syncObservers())
+    function syncObservers() {
       resize.disconnect()
       resize.observe(element)
       for (const child of measuredChildren()) resize.observe(child)
+      children.disconnect()
+      children.observe(element, { childList: true })
+      for (const child of element.children) {
+        if (child.classList.contains('pane-header__primary')) {
+          children.observe(child, { childList: true })
+        }
+      }
       measure()
     }
-    const children = new MutationObserver(observe)
-    children.observe(element, { childList: true })
-    for (const child of element.children) {
-      if (child.classList.contains('pane-header__primary')) {
-        children.observe(child, { childList: true })
-      }
-    }
-    observe()
+    syncObservers()
     return {
       destroy() {
         resize.disconnect()

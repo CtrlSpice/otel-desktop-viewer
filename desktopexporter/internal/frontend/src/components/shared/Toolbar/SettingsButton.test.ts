@@ -151,25 +151,31 @@ describe('SettingsButton', () => {
       screen.queryByRole('tab', { name: 'Databases' })
     ).not.toBeInTheDocument()
 
-    // Help and state lines are hidden at rest until their ? button is opened.
-    const flagNoteText = 'Overridden by CLI flag (using 9090).'
-    expect(screen.getByText(flagNoteText)).not.toBeVisible()
+    // Live running value appears beneath the label while help text stays hidden until ? is opened.
+    expect(screen.getByText('currently: 9090 (flag)')).toBeVisible()
+    const helpNoteText = 'Serves the web UI and viewer API.'
+    expect(screen.getByText(helpNoteText)).not.toBeVisible()
+    expect(
+      screen.queryByRole('button', { name: 'About Open browser on startup' })
+    ).not.toBeInTheDocument()
+    expect(
+      screen.queryByRole('button', { name: 'About Viewer telemetry' })
+    ).not.toBeInTheDocument()
     expect(
       screen.queryByLabelText('Collector endpoint')
     ).not.toBeInTheDocument()
 
     const browserHelpBtn = screen.getByRole('button', {
-      name: 'About Browser UI port, running value differs',
+      name: 'About Browser UI port',
     })
     await user.click(browserHelpBtn)
     expect(browserHelpBtn).toHaveAttribute('aria-expanded', 'true')
-    expect(screen.getByText(flagNoteText)).toBeVisible()
-    expect(screen.getByText('Serves the web UI and viewer API.')).toBeVisible()
+    expect(screen.getByText(helpNoteText)).toBeVisible()
 
     // Escape closes the open note without closing the dialog.
     await user.keyboard('{Escape}')
     expect(browserHelpBtn).toHaveAttribute('aria-expanded', 'false')
-    expect(screen.getByText(flagNoteText)).not.toBeVisible()
+    expect(screen.getByText(helpNoteText)).not.toBeVisible()
     expect(screen.getByRole('dialog', { name: 'Settings' })).toBeInTheDocument()
 
     const browserPortInput = screen.getByLabelText('Browser UI port')
@@ -449,13 +455,37 @@ describe('SettingsButton', () => {
     ).toHaveAttribute('aria-pressed', 'true')
     expect(systemRadio).toHaveAttribute('aria-checked', 'true')
 
-    // Arrow keys navigate Mode radiogroup and update selection.
-    systemRadio.focus()
-    await user.keyboard('{ArrowRight}')
-    expect(dayRadio).toHaveFocus()
-    expect(dayRadio).toHaveAttribute('aria-checked', 'true')
-    expect(localStorage.getItem('theme-mode')).toBe('light')
-    expect(localStorage.getItem('theme')).toBe('madoromi-aki-hiru')
+    // Arrow keys navigate Mode radiogroup and update selection without starting an unnecessary view transition.
+    const transitionCallbacks: Array<() => void> = []
+    const originalStartViewTransition = document.startViewTransition
+    document.startViewTransition = vi.fn((cb?: () => void) => {
+      if (cb) transitionCallbacks.push(cb)
+      return {} as ViewTransition
+    }) as typeof document.startViewTransition
+    try {
+      systemRadio.focus()
+      await user.keyboard('{ArrowRight}')
+      expect(dayRadio).toHaveFocus()
+      expect(dayRadio).toHaveAttribute('aria-checked', 'true')
+      expect(dayRadio).toHaveAttribute('tabindex', '0')
+      expect(localStorage.getItem('theme-mode')).toBe('light')
+      expect(localStorage.getItem('theme')).toBe('madoromi-aki-hiru')
+      expect(transitionCallbacks).toHaveLength(0)
+
+      // When resolved theme changes under an async view transition, aria-checked updates immediately and callback reads latest state.
+      await user.keyboard('{ArrowRight}')
+      expect(nightRadio).toHaveFocus()
+      expect(nightRadio).toHaveAttribute('aria-checked', 'true')
+      expect(transitionCallbacks).toHaveLength(1)
+      transitionCallbacks.shift()?.()
+      expect(document.documentElement.getAttribute('data-theme')).toBe(
+        'madoromi-aki-yoru'
+      )
+      await user.click(dayRadio)
+      transitionCallbacks.shift()?.()
+    } finally {
+      document.startViewTransition = originalStartViewTransition
+    }
 
     // Switching Mode to Night keeps the dialog open and retains the season.
     await user.click(nightRadio)
@@ -607,10 +637,10 @@ describe('SettingsButton', () => {
 
     // Clicking text inside an open ? disclosure note keeps the note open.
     const helpBtn = screen.getByRole('button', {
-      name: 'About Browser UI port, running value differs',
+      name: 'About Browser UI port',
     })
     await user.click(helpBtn)
-    const noteText = screen.getByText('Overridden by CLI flag (using 9090).')
+    const noteText = screen.getByText('Serves the web UI and viewer API.')
     expect(noteText).toBeVisible()
     await user.click(noteText)
     expect(noteText).toBeVisible()
@@ -684,15 +714,18 @@ describe('SettingsButton', () => {
     await waitFor(() => expect(getSettingsSpy).toHaveBeenCalledTimes(2))
     expect(within(dialog).getByText('Restart to apply')).toBeInTheDocument()
     expect(
+      within(dialog).getByText('currently: 9090 (flag)')
+    ).toBeInTheDocument()
+    expect(
       within(dialog).getByRole('button', {
-        name: 'About Browser UI port, running value differs',
+        name: 'About Browser UI port',
       })
-    ).toHaveAttribute('data-restart', '')
+    ).toBeInTheDocument()
     expect(
       within(dialog).getByRole('button', {
         name: 'About OTLP HTTP port',
       })
-    ).not.toHaveAttribute('data-restart')
+    ).toBeInTheDocument()
 
     // Disconnecting then reconnecting SSE re-fetches and clears the restart dot.
     for (const source of TestEventSource.connections) {
@@ -712,5 +745,69 @@ describe('SettingsButton', () => {
     expect(
       within(dialog).queryByText('Restart to apply')
     ).not.toBeInTheDocument()
+  })
+
+  it('associates Apply as form submit and prevents in-flight or reconnect GETs from clobbering a save', async () => {
+    const user = userEvent.setup()
+    let reopenLoadSignal: AbortSignal | undefined
+    let resolveSave!: (next: SettingsSnapshot) => void
+    const getSettingsSpy = vi
+      .spyOn(telemetryAPI, 'getSettings')
+      .mockResolvedValueOnce(initialSnapshot)
+      .mockImplementationOnce(signal => {
+        reopenLoadSignal = signal
+        return new Promise(() => {})
+      })
+    vi.spyOn(telemetryAPI, 'listDatabases').mockResolvedValue({
+      managed: false,
+      active: '',
+      databases: [],
+    })
+    const updateSpy = vi
+      .spyOn(telemetryAPI, 'updateSettings')
+      .mockImplementationOnce(
+        () =>
+          new Promise(resolve => {
+            resolveSave = resolve
+          })
+      )
+
+    renderWithContexts(SettingsButton)
+    await user.click(await screen.findByRole('button', { name: 'Settings' }))
+    expect(reopenLoadSignal?.aborted).toBe(false)
+
+    const hostInput = screen.getByLabelText('Host')
+    const applyButton = screen.getByRole('button', { name: 'Apply' })
+    expect(applyButton).toHaveAttribute('type', 'submit')
+    expect(applyButton).toHaveAttribute('form', hostInput.closest('form')!.id)
+
+    await user.clear(hostInput)
+    await user.type(hostInput, '127.0.0.1')
+    await user.click(applyButton)
+
+    // Starting save aborts the in-flight GET and blocks SSE reconnect refreshes until save completes.
+    expect(reopenLoadSignal?.aborted).toBe(true)
+    expect(updateSpy).toHaveBeenCalledWith(
+      { host: '127.0.0.1' },
+      expect.any(AbortSignal)
+    )
+
+    await notifyDataChanged()
+    for (const source of TestEventSource.connections) {
+      source.onerror?.()
+    }
+    await tick()
+    await notifyDataChanged()
+    expect(getSettingsSpy).toHaveBeenCalledTimes(2)
+
+    resolveSave({
+      ...initialSnapshot,
+      saved: { host: '127.0.0.1' },
+      restartRequired: true,
+      restartRequiredFields: ['host'],
+    })
+    expect(
+      await screen.findByText('Saved · restart to apply')
+    ).toBeInTheDocument()
   })
 })

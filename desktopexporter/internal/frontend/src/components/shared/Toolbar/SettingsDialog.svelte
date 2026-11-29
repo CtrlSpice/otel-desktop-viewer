@@ -33,9 +33,9 @@
     hasNonDefaultValues,
     isDraftDirty,
     isStorageUnit,
+    runningValueBadge,
     SETTING_HELP,
     SETTING_LABELS,
-    settingStateHint,
     STORAGE_UNITS,
     validateSettingsDraft,
     type SettingsDraft,
@@ -60,7 +60,6 @@
     element = $bindable<HTMLDialogElement | null>(null),
     snapshot,
     sessions = null,
-    loading = false,
     saving = false,
     sessionsBusy = false,
     errorMessage = '',
@@ -76,7 +75,6 @@
     element?: HTMLDialogElement | null
     snapshot: SettingsSnapshot | null
     sessions?: DatabaseList | null
-    loading?: boolean
     saving?: boolean
     sessionsBusy?: boolean
     errorMessage?: string
@@ -92,11 +90,12 @@
 
   const baseID = $props.id()
   const panelID = `${baseID}-panel`
+  const formID = `${baseID}-startup-form`
 
   let activeTab = $state<SettingsTab>('appearance')
   let tabChosen = $state(false)
   let sessionResetKey = $state(0)
-  let openHelp = $state<SettingField | null>(null)
+  let openHelp = $state<Exclude<SettingField, 'openBrowser'> | null>(null)
   let endpointTouched = $state(false)
   let escapedHelp = false
   let hydratedSnapshot: SettingsSnapshot | null = null
@@ -289,8 +288,12 @@
     return `${baseID}-${field}-err`
   }
 
-  function noteID(field: SettingField): string {
+  function noteID(field: Exclude<SettingField, 'openBrowser'>): string {
     return `${baseID}-${field}-note`
+  }
+
+  function runningID(field: SettingField): string {
+    return `${baseID}-${field}-running`
   }
 
   function visibleError(field: SettingField): string | undefined {
@@ -304,14 +307,18 @@
     return errors[field]
   }
 
-  function describedBy(field: SettingField): string {
+  function describedBy(
+    field: Exclude<SettingField, 'openBrowser'>,
+    hasRunning: boolean
+  ): string {
     const ids: string[] = []
     if (visibleError(field)) ids.push(errorID(field))
+    if (hasRunning) ids.push(runningID(field))
     ids.push(noteID(field))
     return ids.join(' ')
   }
 
-  function toggleHelp(field: SettingField) {
+  function toggleHelp(field: Exclude<SettingField, 'openBrowser'>) {
     openHelp = openHelp === field ? null : field
   }
 
@@ -347,7 +354,7 @@
   }
 
   function resetToDefaults() {
-    if (!snapshot || busy || loading) return
+    if (!snapshot || busy) return
     draft = draftFromValues(snapshot.defaults)
     openHelp = null
     endpointTouched = false
@@ -355,7 +362,7 @@
   }
 
   async function submitDraft() {
-    if (!snapshot || busy || loading || hasErrors || !dirty) return
+    if (!snapshot || busy || hasErrors || !dirty) return
     const previous = snapshot
     await onSave(buildSavedPayload(draft, snapshot.defaults, snapshot.saved))
     if (snapshot && snapshot !== previous) {
@@ -402,22 +409,16 @@
 {/snippet}
 
 {#snippet helpButton(
-  field: SettingField,
-  label: string,
-  hasState: boolean,
-  isRestartPending = false
+  field: Exclude<SettingField, 'openBrowser'>,
+  label: string
 )}
   {@const isOpen = openHelp === field}
   <button
     type="button"
     class="settings-help btn btn-link btn-sm btn-circle no-underline"
-    aria-label={hasState
-      ? `About ${label}, running value differs`
-      : `About ${label}`}
+    aria-label={`About ${label}`}
     aria-expanded={isOpen}
     aria-controls={noteID(field)}
-    data-state={hasState ? '' : undefined}
-    data-restart={isRestartPending ? '' : undefined}
     onclick={() => toggleHelp(field)}
   >
     <QuestionMarkIcon class="h-[17px] w-[17px] shrink-0" aria-hidden="true" />
@@ -425,18 +426,12 @@
 {/snippet}
 
 {#snippet disclosureNote(
-  field: SettingField,
-  stateLine: string,
+  field: Exclude<SettingField, 'openBrowser'>,
   helpLine: string
 )}
   {@const isOpen = openHelp === field}
   <div id={noteID(field)} class="settings-note" hidden={!isOpen}>
-    {#if stateLine}
-      <p class="settings-hint text-primary">{stateLine}</p>
-    {/if}
-    {#if helpLine}
-      <p class="settings-hint text-base-content">{helpLine}</p>
-    {/if}
+    <p class="settings-hint text-base-content">{helpLine}</p>
   </div>
 {/snippet}
 
@@ -449,13 +444,17 @@
 )}
   {#if snapshot}
     {@const fieldError = visibleError(field)}
-    {@const stateLine = settingStateHint(field, snapshot)}
-    {@const isRestartPending = snapshot.restartRequiredFields.includes(field)}
+    {@const runningLine = runningValueBadge(field, snapshot)}
     {@const helpLine = SETTING_HELP[field]}
     <div class="settings-row" data-help-row={field}>
       <label class="settings-input-label" for={fieldID(field)}>
         {SETTING_LABELS[field]}
       </label>
+      {#if runningLine}
+        <span id={runningID(field)} class="settings-running-value">
+          {runningLine}
+        </span>
+      {/if}
       <div class="input-surface settings-field__input settings-row__control">
         <input
           id={fieldID(field)}
@@ -467,7 +466,7 @@
           class:tabular-nums={tabular}
           {value}
           aria-invalid={fieldError ? 'true' : undefined}
-          aria-describedby={describedBy(field)}
+          aria-describedby={describedBy(field, Boolean(runningLine))}
           oninput={event => {
             const next = event.currentTarget.value
             if (field === 'selfTelemetryEndpoint' && next.trim() !== '') {
@@ -480,14 +479,9 @@
           }}
         />
       </div>
-      {@render helpButton(
-        field,
-        SETTING_LABELS[field],
-        Boolean(stateLine),
-        isRestartPending
-      )}
+      {@render helpButton(field, SETTING_LABELS[field])}
     </div>
-    {@render disclosureNote(field, stateLine, helpLine)}
+    {@render disclosureNote(field, helpLine)}
     {#if fieldError}
       <div class="settings-error">
         <FieldErrorMessage id={errorID(field)} message={fieldError} />
@@ -550,13 +544,17 @@
       <SettingsAppearanceSection />
     {:else if showingStartup && snapshot}
       {@const dbSizeError = errors.dbMaxSize}
-      {@const dbSizeStateLine = settingStateHint('dbMaxSize', snapshot)}
-      {@const openBrowserStateLine = settingStateHint('openBrowser', snapshot)}
-      {@const telemetryStateLine = settingStateHint(
+      {@const dbSizeRunning = runningValueBadge('dbMaxSize', snapshot)}
+      {@const openBrowserRunning = runningValueBadge('openBrowser', snapshot)}
+      {@const telemetryRunning = runningValueBadge(
         'selfTelemetryEndpoint',
         snapshot
       )}
-      <form class="settings-form" onsubmit={event => void handleSubmit(event)}>
+      <form
+        id={formID}
+        class="settings-form"
+        onsubmit={event => void handleSubmit(event)}
+      >
         <fieldset class="settings-section" disabled={busy}>
           <legend class="sr-only">Startup</legend>
           <div class="settings-group">
@@ -596,6 +594,14 @@
               <label class="settings-input-label" for={fieldID('dbMaxSize')}>
                 {SETTING_LABELS.dbMaxSize}
               </label>
+              {#if dbSizeRunning}
+                <span
+                  id={runningID('dbMaxSize')}
+                  class="settings-running-value"
+                >
+                  {dbSizeRunning}
+                </span>
+              {/if}
               <div
                 class="input-surface settings-field__input settings-field__input--trailing settings-row__control"
               >
@@ -608,7 +614,10 @@
                   class:input-error={Boolean(dbSizeError)}
                   value={draft.dbMaxSize}
                   aria-invalid={dbSizeError ? 'true' : undefined}
-                  aria-describedby={describedBy('dbMaxSize')}
+                  aria-describedby={describedBy(
+                    'dbMaxSize',
+                    Boolean(dbSizeRunning)
+                  )}
                   oninput={event => {
                     const next = event.currentTarget.value
                     editDraft(() => {
@@ -646,18 +655,9 @@
                   </svg>
                 </span>
               </div>
-              {@render helpButton(
-                'dbMaxSize',
-                SETTING_LABELS.dbMaxSize,
-                Boolean(dbSizeStateLine),
-                snapshot.restartRequiredFields.includes('dbMaxSize')
-              )}
+              {@render helpButton('dbMaxSize', SETTING_LABELS.dbMaxSize)}
             </div>
-            {@render disclosureNote(
-              'dbMaxSize',
-              dbSizeStateLine,
-              SETTING_HELP.dbMaxSize
-            )}
+            {@render disclosureNote('dbMaxSize', SETTING_HELP.dbMaxSize)}
             {#if dbSizeError}
               <div class="settings-error">
                 <FieldErrorMessage
@@ -669,21 +669,26 @@
           </div>
 
           <div class="settings-group settings-group--compact">
-            <div
-              class="settings-row settings-row--check"
-              data-help-row="openBrowser"
-            >
+            <div class="settings-row settings-row--check">
               <label class="settings-input-label" for={fieldID('openBrowser')}>
                 {SETTING_LABELS.openBrowser}
               </label>
+              {#if openBrowserRunning}
+                <span
+                  id={runningID('openBrowser')}
+                  class="settings-running-value"
+                >
+                  {openBrowserRunning}
+                </span>
+              {/if}
               <span class="settings-row__control settings-row__check">
                 <Checkbox
                   id={fieldID('openBrowser')}
                   label={SETTING_LABELS.openBrowser}
                   checked={draft.openBrowser}
                   disabled={busy}
-                  describedBy={openBrowserStateLine
-                    ? noteID('openBrowser')
+                  describedBy={openBrowserRunning
+                    ? runningID('openBrowser')
                     : undefined}
                   onchange={checked => {
                     editDraft(() => {
@@ -692,39 +697,31 @@
                   }}
                 />
               </span>
-              {#if openBrowserStateLine}
-                {@render helpButton(
-                  'openBrowser',
-                  SETTING_LABELS.openBrowser,
-                  true,
-                  snapshot.restartRequiredFields.includes('openBrowser')
-                )}
-              {/if}
             </div>
-            {#if openBrowserStateLine}
-              {@render disclosureNote('openBrowser', openBrowserStateLine, '')}
-            {/if}
 
-            <div
-              class="settings-row settings-row--check"
-              data-help-row={draft.selfTelemetryEnabled
-                ? undefined
-                : 'selfTelemetryEndpoint'}
-            >
+            <div class="settings-row settings-row--check">
               <label
                 class="settings-input-label"
                 for={`${baseID}-selfTelemetryEnabled`}
               >
                 Viewer telemetry
               </label>
+              {#if !draft.selfTelemetryEnabled && telemetryRunning}
+                <span
+                  id={runningID('selfTelemetryEndpoint')}
+                  class="settings-running-value"
+                >
+                  {telemetryRunning}
+                </span>
+              {/if}
               <span class="settings-row__control settings-row__check">
                 <Checkbox
                   id={`${baseID}-selfTelemetryEnabled`}
                   label="Viewer telemetry"
                   checked={draft.selfTelemetryEnabled}
                   disabled={busy}
-                  describedBy={!draft.selfTelemetryEnabled && telemetryStateLine
-                    ? noteID('selfTelemetryEndpoint')
+                  describedBy={!draft.selfTelemetryEnabled && telemetryRunning
+                    ? runningID('selfTelemetryEndpoint')
                     : undefined}
                   onchange={checked => {
                     editDraft(() => {
@@ -737,24 +734,7 @@
                   }}
                 />
               </span>
-              {#if !draft.selfTelemetryEnabled && telemetryStateLine}
-                {@render helpButton(
-                  'selfTelemetryEndpoint',
-                  'Viewer telemetry',
-                  true,
-                  snapshot.restartRequiredFields.includes(
-                    'selfTelemetryEndpoint'
-                  )
-                )}
-              {/if}
             </div>
-            {#if !draft.selfTelemetryEnabled && telemetryStateLine}
-              {@render disclosureNote(
-                'selfTelemetryEndpoint',
-                telemetryStateLine,
-                ''
-              )}
-            {/if}
 
             {#if draft.selfTelemetryEnabled}
               {@render textFieldRow(
@@ -774,7 +754,9 @@
 
   {#if showingStartup && errorMessage}
     <div class="settings-dialog__status">
-      <FieldErrorMessage message={errorMessage} />
+      <div class="settings-error settings-error--status">
+        <FieldErrorMessage message={errorMessage} />
+      </div>
     </div>
   {/if}
 
@@ -790,16 +772,16 @@
           type="button"
           class="btn btn-sm btn-ghost text-subtle"
           title="Reset all settings to defaults"
-          disabled={!canReset || busy || loading}
+          disabled={!canReset || busy}
           onclick={resetToDefaults}
         >
           Reset
         </button>
         <button
-          type="button"
+          type="submit"
+          form={formID}
           class="btn btn-sm btn-ghost text-primary"
-          disabled={!snapshot || loading || busy || hasErrors || !dirty}
-          onclick={() => void submitDraft()}
+          disabled={!snapshot || busy || hasErrors || !dirty}
         >
           {saving ? 'Applying…' : 'Apply'}
         </button>
@@ -888,9 +870,21 @@
     cursor: default;
   }
 
+  .settings-running-value {
+    @apply text-xs leading-tight tabular-nums text-primary;
+    grid-column: 1 / 3;
+    grid-row: 2;
+    padding-left: 13px;
+  }
+
   .settings-row__control {
     grid-column: 3;
     grid-row: 1;
+  }
+
+  .settings-row:has(.settings-running-value) .settings-row__control {
+    grid-row: 1 / 3;
+    align-self: center;
   }
 
   .settings-field__input {
@@ -956,20 +950,15 @@
     color: var(--color-base-content);
   }
 
-  .settings-help[data-state] {
-    color: var(--color-primary);
-  }
-
-  .settings-help[data-restart] {
-    opacity: 1;
-    color: var(--color-primary);
+  .settings-note,
+  .settings-error {
+    @apply flex flex-col gap-1 rounded-xl;
+    padding: 0.5rem 13px;
+    margin-top: -0.25rem;
   }
 
   .settings-note {
-    @apply flex flex-col gap-1 rounded-xl;
     background-color: var(--color-highlight-low);
-    padding: 0.5rem 13px;
-    margin-top: -0.25rem;
   }
 
   .settings-note[hidden] {
@@ -977,8 +966,15 @@
   }
 
   .settings-error {
-    padding-inline: 13px;
-    margin-top: -0.375rem;
+    background-color: color-mix(in oklab, var(--color-error) 12%, transparent);
+  }
+
+  .settings-error--status {
+    margin-top: 0;
+  }
+
+  .settings-error :global(.field-error-message) {
+    @apply text-xs leading-relaxed;
   }
 
   .settings-hint {
@@ -1006,9 +1002,20 @@
       row-gap: 0.25rem;
     }
 
+    .settings-row:not(.settings-row--check) .settings-running-value {
+      grid-column: 1 / -1;
+      grid-row: 2;
+    }
+
     .settings-row:not(.settings-row--check) .settings-row__control {
       grid-column: 1 / -1;
       grid-row: 2;
+    }
+
+    .settings-row:not(.settings-row--check):has(.settings-running-value)
+      .settings-row__control {
+      grid-column: 1 / -1;
+      grid-row: 3;
     }
 
     .settings-row--check {
@@ -1018,6 +1025,12 @@
     .settings-row--check .settings-row__control {
       grid-column: 3;
       grid-row: 1;
+    }
+
+    .settings-row--check:has(.settings-running-value) .settings-row__control {
+      grid-column: 3;
+      grid-row: 1 / 3;
+      align-self: center;
     }
   }
 

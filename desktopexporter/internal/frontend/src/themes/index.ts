@@ -68,11 +68,3 @@ export function getTheme(name: string = ''): Theme {
 export function getSeriesPalette(_name: string = ''): readonly string[] {
   return GRAPH_COLORS
 }
-
-export function restoreTheme(
-  saved: string | null,
-  prefersDark: boolean
-): Theme {
-  if (saved && byName.has(saved)) return getTheme(saved)
-  return getTheme(themeName('aki', prefersDark ? 'dark' : 'light'))
-}

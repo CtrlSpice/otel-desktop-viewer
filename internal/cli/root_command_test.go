@@ -460,6 +460,8 @@ func TestSubcommandDefaultEndpointFromSavedSettings(t *testing.T) {
 		}{
 			{host: "0.0.0.0", port: 9010, want: "http://localhost:9010/rpc"},
 			{host: "::", port: 9011, want: "http://localhost:9011/rpc"},
+			{host: "::0", port: 9013, want: "http://localhost:9013/rpc"},
+			{host: "0:0:0:0:0:0:0:0", port: 9014, want: "http://localhost:9014/rpc"},
 			{host: "::1", port: 9012, want: "http://[::1]:9012/rpc"},
 		} {
 			settingsPath := filepath.Join(t.TempDir(), "settings", "settings.json")

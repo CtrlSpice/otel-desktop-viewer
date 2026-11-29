@@ -60,15 +60,16 @@
   import { wallClock } from '@/state/wall-clock.svelte'
   import type { DatabaseList } from '@/types/api-types'
 
-  function readTimezone(): Timezone {
+  function readTimeContext() {
     try {
-      return getTimeContext().tz
+      return getTimeContext()
     } catch {
-      return 'local'
+      return null
     }
   }
 
-  const sessionTimezone = readTimezone()
+  const timeContext = readTimeContext()
+  const sessionTimezone = $derived<Timezone>(timeContext?.tz ?? 'local')
 
   let {
     sessions,
@@ -284,7 +285,13 @@
   }
 
   .settings-sessions__error {
-    padding-inline: 13px;
-    margin-top: -0.375rem;
+    @apply flex flex-col gap-1 rounded-xl;
+    padding: 0.5rem 13px;
+    margin-top: -0.25rem;
+    background-color: color-mix(in oklab, var(--color-error) 12%, transparent);
+  }
+
+  .settings-sessions__error :global(.field-error-message) {
+    @apply text-xs leading-relaxed;
   }
 </style>

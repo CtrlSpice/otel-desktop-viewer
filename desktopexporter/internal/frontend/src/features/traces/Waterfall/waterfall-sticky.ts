@@ -6,7 +6,6 @@ export type StickyTreeRow = {
 }
 export type StickyAncestor = {
   index: number
-  offset: number
   showStem: boolean
 }
 
@@ -82,7 +81,6 @@ export function stickyAncestors(
       break
     pinned.push({
       index,
-      offset: 0,
       showStem: true,
     })
   }

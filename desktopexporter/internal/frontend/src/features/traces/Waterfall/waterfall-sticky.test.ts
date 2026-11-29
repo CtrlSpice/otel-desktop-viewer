@@ -19,18 +19,18 @@ it('pins the offscreen ancestry of the current branch, including consecutive par
 it('keeps pinned ancestors steady until the next branch reaches their slot', () => {
   const value = tree([0, 1, 2, 2, 1, 2, 0, 1])
   expect(stickyAncestors(value, 60, 40)).toEqual([
-    { index: 0, offset: 0, showStem: true },
-    { index: 1, offset: 0, showStem: true },
+    { index: 0, showStem: true },
+    { index: 1, showStem: true },
   ])
   expect(stickyAncestors(value, 61, 40)).toEqual([
-    { index: 0, offset: 0, showStem: true },
-    { index: 1, offset: 0, showStem: false },
+    { index: 0, showStem: true },
+    { index: 1, showStem: false },
   ])
   expect(stickyAncestors(value, 100, 40)).toEqual([
-    { index: 0, offset: 0, showStem: true },
+    { index: 0, showStem: true },
   ])
   expect(stickyAncestors(value, 180, 40)).toEqual([
-    { index: 0, offset: 0, showStem: false },
+    { index: 0, showStem: false },
   ])
   expect(stickyAncestors(value, 220, 40)).toEqual([])
 })

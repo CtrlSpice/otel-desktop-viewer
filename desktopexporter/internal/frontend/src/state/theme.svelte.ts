@@ -1,8 +1,8 @@
 // Reactive view and controller for the active theme. Appearance controls
-// call `setThemeMode`, `setThemeSeason`, `changeTheme`, or `applyTheme` to
-// update `data-theme` and `data-color-scheme` on <html>; consumers read
-// `themeSignal.value` inside `$derived` so Svelte re-evaluates on theme
-// changes (including live OS dark/light updates while in `system` mode).
+// call `setThemeMode` or `setThemeSeason` to update `data-theme` and
+// `data-color-scheme` on <html>, while consumers read `themeSignal.value`
+// inside `$derived` so Svelte re-evaluates on theme changes (including live
+// OS dark/light updates while in `system` mode).
 
 import { createSubscriber } from 'svelte/reactivity'
 import {
@@ -69,13 +69,21 @@ function notifyListeners() {
   }
 }
 
-function applyResolvedDOM(theme: ThemeName) {
-  if (typeof document === 'undefined') return
-  document.documentElement.setAttribute('data-theme', theme)
-  document.documentElement.setAttribute(
-    'data-color-scheme',
-    getTheme(theme).scheme
+function currentResolvedTheme(): ThemeName {
+  return themeName(
+    currentSeason,
+    resolveThemeMode(currentMode, prefersDarkScheme())
   )
+}
+
+function applyResolvedDOM(theme: ThemeName) {
+  if (typeof document !== 'undefined') {
+    document.documentElement.setAttribute('data-theme', theme)
+    document.documentElement.setAttribute(
+      'data-color-scheme',
+      getTheme(theme).scheme
+    )
+  }
   notifyListeners()
 }
 
@@ -134,17 +142,15 @@ const subscribe = createSubscriber(update => {
   }
 })
 
-function setPreference(mode: ThemeMode, season: Season, animate: boolean) {
+function setPreference(mode: ThemeMode, season: Season) {
   currentMode = mode
   currentSeason = season
-  const resolved = themeName(
-    season,
-    resolveThemeMode(mode, prefersDarkScheme())
-  )
+  const resolved = currentResolvedTheme()
   persistSelection(mode, season, resolved)
   ensureSystemThemeListener()
-  if (animate) {
-    runViewTransition(() => applyResolvedDOM(resolved))
+  notifyListeners()
+  if (readDataTheme() !== resolved) {
+    runViewTransition(() => applyResolvedDOM(currentResolvedTheme()))
   } else {
     applyResolvedDOM(resolved)
   }
@@ -152,24 +158,12 @@ function setPreference(mode: ThemeMode, season: Season, animate: boolean) {
 
 /** Update theme mode (`system`, `light`, or `dark`) while keeping the season. */
 export function setThemeMode(mode: ThemeMode) {
-  setPreference(mode, currentSeason, true)
+  setPreference(mode, currentSeason)
 }
 
 /** Update theme season while keeping the active mode (`system`, `light`, or `dark`). */
 export function setThemeSeason(season: Season) {
-  setPreference(currentMode, season, true)
-}
-
-/** Apply an explicit theme name, persisting both mode/season and legacy key. */
-export function applyTheme(theme: ThemeName) {
-  const resolved = getTheme(theme)
-  setPreference(resolved.scheme, resolved.season, false)
-}
-
-/** Switch to an explicit theme name using a view transition when supported. */
-export function changeTheme(next: ThemeName) {
-  const resolved = getTheme(next)
-  setPreference(resolved.scheme, resolved.season, true)
+  setPreference(currentMode, season)
 }
 
 /** Restore the saved preference (or legacy `theme` key), defaulting to System + Autumn. */
@@ -194,10 +188,7 @@ export function restoreSavedTheme(): ThemeName {
 
   currentMode = mode
   currentSeason = season
-  const resolved = themeName(
-    season,
-    resolveThemeMode(mode, prefersDarkScheme())
-  )
+  const resolved = currentResolvedTheme()
   ensureSystemThemeListener()
   applyResolvedDOM(resolved)
   return resolved

@@ -7,7 +7,11 @@ import SettingsSessionsSection, {
   formatBytes,
   formatSessionModified,
 } from './SettingsSessionsSection.svelte'
-import { formatTimestampParts } from '@/utils/time'
+import {
+  formatTimestampParts,
+  normalizeTimezone,
+  type Timezone,
+} from '@/utils/time'
 import { renderWithContexts } from '@/test/render-helpers'
 import type { DatabaseList } from '@/types/api-types'
 
@@ -143,5 +147,48 @@ describe('SettingsSessionsSection', () => {
     expect(screen.getByRole('alert')).toHaveTextContent('already exists')
     expect(screen.getByRole('button', { name: 'Create' })).toBeDisabled()
     expect(screen.getByRole('button', { name: /checkout/ })).toBeDisabled()
+  })
+
+  it('updates modified timestamp tooltip reactively when timezone changes', async () => {
+    vi.useFakeTimers()
+    vi.setSystemTime(new Date('2026-11-26T20:00:00Z'))
+    let setTz: ((tz: Timezone) => void) | undefined
+    const tokyo = normalizeTimezone('Asia/Tokyo')!
+
+    renderWithContexts(
+      SettingsSessionsSection,
+      {
+        sessions: sessionsFixture,
+        onSelect: vi.fn().mockResolvedValue(undefined),
+        onCreate: vi.fn().mockResolvedValue(undefined),
+      },
+      {
+        onTimeContext: ctx => {
+          setTz = ctx.setTz
+        },
+      }
+    )
+
+    setTz?.('UTC')
+    await vi.advanceTimersByTimeAsync(0)
+    const utcParts = formatTimestampParts(
+      BigInt(Date.parse('2026-11-26T18:00:00Z')) * 1_000_000n,
+      'UTC'
+    )
+    expect(screen.getByText('2 hours ago')).toHaveAttribute(
+      'title',
+      `${utcParts.value} ${utcParts.unit}`
+    )
+
+    setTz?.(tokyo)
+    await vi.advanceTimersByTimeAsync(0)
+    const tokyoParts = formatTimestampParts(
+      BigInt(Date.parse('2026-11-26T18:00:00Z')) * 1_000_000n,
+      tokyo
+    )
+    expect(screen.getByText('2 hours ago')).toHaveAttribute(
+      'title',
+      `${tokyoParts.value} ${tokyoParts.unit}`
+    )
   })
 })

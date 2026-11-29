@@ -39,6 +39,7 @@ type Server struct {
 
 	serveDone   chan struct{}
 	listenAddr  string
+	stopped     bool
 	startMu     sync.Mutex
 	cancelBase  context.CancelFunc
 	streamDone  chan struct{}
@@ -126,6 +127,9 @@ func (s *Server) Start() error {
 	s.startMu.Lock()
 	defer s.startMu.Unlock()
 
+	if s.stopped {
+		return http.ErrServerClosed
+	}
 	if s.serveDone != nil {
 		return errors.New("server already started")
 	}
@@ -162,6 +166,7 @@ func (s *Server) Shutdown(ctx context.Context) error {
 	defer s.cancelBase()
 	s.stopStreams.Do(func() { close(s.streamDone) })
 	s.startMu.Lock()
+	s.stopped = true
 	done := s.serveDone
 	s.startMu.Unlock()
 

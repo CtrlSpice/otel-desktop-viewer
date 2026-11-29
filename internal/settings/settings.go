@@ -452,6 +452,9 @@ func validateEndpoint(raw string) error {
 			return fmt.Errorf("%w: selfTelemetryEndpoint %q cannot contain whitespace or control characters", ErrInvalidSettings, raw)
 		}
 	}
+	if strings.ContainsAny(trimmed, "#%") {
+		return fmt.Errorf("%w: selfTelemetryEndpoint %q cannot include fragments or percent-encoding", ErrInvalidSettings, raw)
+	}
 	if strings.Contains(trimmed, "://") {
 		u, err := url.Parse(trimmed)
 		if err != nil {

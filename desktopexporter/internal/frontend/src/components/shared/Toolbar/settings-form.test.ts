@@ -3,14 +3,13 @@ import {
   buildSavedPayload,
   draftFromSnapshot,
   draftFromValues,
-  flagOverrideHint,
   formatDBMaxSize,
   formatSettingValue,
   hasNonDefaultValues,
   isDraftDirty,
   parseDBMaxSize,
+  runningValueBadge,
   SETTING_HELP,
-  settingStateHint,
   validateSettingsDraft,
 } from './settings-form'
 import type { SettingsSnapshot, SettingsValues } from '@/types/api-types'
@@ -254,6 +253,27 @@ describe('settings-form', () => {
       validateSettingsDraft({
         ...base,
         selfTelemetryEnabled: true,
+        selfTelemetryEndpoint: 'http://localhost:4327#',
+      }).selfTelemetryEndpoint
+    ).toBeDefined()
+    expect(
+      validateSettingsDraft({
+        ...base,
+        selfTelemetryEnabled: true,
+        selfTelemetryEndpoint: 'http://localhost%20:4327',
+      }).selfTelemetryEndpoint
+    ).toBeDefined()
+    expect(
+      validateSettingsDraft({
+        ...base,
+        selfTelemetryEnabled: true,
+        selfTelemetryEndpoint: 'http://localhost%0a:4327',
+      }).selfTelemetryEndpoint
+    ).toBeDefined()
+    expect(
+      validateSettingsDraft({
+        ...base,
+        selfTelemetryEnabled: true,
         selfTelemetryEndpoint: 'http://localhost:',
       }).selfTelemetryEndpoint
     ).toBeDefined()
@@ -266,7 +286,7 @@ describe('settings-form', () => {
     ).toEqual({})
   })
 
-  it('formats active values and builds flag and restart state hints', () => {
+  it('formats active values and builds live running value badges', () => {
     const snapshot = makeSnapshot({
       effective: {
         ...DEFAULTS,
@@ -292,19 +312,13 @@ describe('settings-form', () => {
     expect(
       formatSettingValue('selfTelemetryEndpoint', snapshot.effective)
     ).toBe('Off')
-    expect(flagOverrideHint('host', snapshot)).toBe('')
-    expect(flagOverrideHint('browserPort', snapshot)).toBe(
-      'Overridden by CLI flag (using 9090).'
+    expect(runningValueBadge('host', snapshot)).toBe('currently: localhost')
+    expect(runningValueBadge('browserPort', snapshot)).toBe(
+      'currently: 9090 (flag)'
     )
-    expect(flagOverrideHint('openBrowser', snapshot)).toBe(
-      'Overridden by CLI flag (using Off).'
+    expect(runningValueBadge('openBrowser', snapshot)).toBe(
+      'currently: Off (flag)'
     )
-    expect(settingStateHint('host', snapshot)).toBe(
-      'Saved. Still using localhost until restart.'
-    )
-    expect(settingStateHint('browserPort', snapshot)).toBe(
-      'Overridden by CLI flag (using 9090).'
-    )
-    expect(settingStateHint('httpPort', snapshot)).toBe('')
+    expect(runningValueBadge('httpPort', snapshot)).toBe('')
   })
 })

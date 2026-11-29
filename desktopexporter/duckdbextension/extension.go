@@ -195,13 +195,13 @@ func (e *DuckDBExtension) Start(ctx context.Context, _ component.Host) error {
 		e.logger.Warn("Evals: " + features.ExperimentalLabel)
 	}
 
-	if e.store.RetentionCap() > 0 {
+	if str.RetentionCap() > 0 {
 		// The loop gets its own context rather than the startup ctx, which
 		// the collector cancels once Start returns.
 		retentionCtx, cancel := context.WithCancel(context.Background())
 		e.retentionCancel = cancel
 		e.retentionDone = make(chan struct{})
-		go e.runRetentionLoop(retentionCtx, e.retentionDone)
+		go e.runRetentionLoop(retentionCtx, str, e.retentionDone)
 	}
 	return nil
 }
@@ -213,17 +213,16 @@ func (e *DuckDBExtension) Shutdown(ctx context.Context) error {
 		defer cancel()
 	}
 
-	// Stop the retention loop and wait for any in-flight enforcement pass,
-	// so the store is not closed out from under it.
+	// Signal the retention loop to stop before shutting down the HTTP server.
+	// Wait for retentionDone only after srv.Shutdown cancels any slow HTTP
+	// reader holding store.mu.RLock(), so an in-flight retention pass waiting
+	// on store.mu.Lock() can unblock instead of exhausting the deadline.
+	var retentionDone chan struct{}
 	if e.retentionCancel != nil {
 		e.retentionCancel()
-		select {
-		case <-e.retentionDone:
-		case <-ctx.Done():
-			e.logger.Warn("retention loop did not finish before shutdown deadline",
-				zap.Error(ctx.Err()))
-		}
 		e.retentionCancel = nil
+		retentionDone = e.retentionDone
+		e.retentionDone = nil
 	}
 
 	// Shut down the HTTP server and wait for the serve goroutine to exit.
@@ -234,10 +233,19 @@ func (e *DuckDBExtension) Shutdown(ctx context.Context) error {
 		serverErr = srv.Shutdown(ctx)
 	}
 
-	// Close the store after stopping the HTTP server. The collector shuts
-	// extensions down after every pipeline component, so exporter queues have
-	// already drained. Bound Close by ctx so a stalled lock holder cannot hang
-	// process exit indefinitely.
+	if retentionDone != nil {
+		select {
+		case <-retentionDone:
+		case <-ctx.Done():
+			e.logger.Warn("retention loop did not finish before shutdown deadline",
+				zap.Error(ctx.Err()))
+		}
+	}
+
+	// Close the store after stopping the HTTP server and retention loop. The
+	// collector shuts extensions down after every pipeline component, so
+	// exporter queues have already drained. Bound Close by ctx so a stalled
+	// lock holder cannot hang process exit indefinitely.
 	if e.store != nil {
 		store := e.store
 		e.store = nil
@@ -260,7 +268,7 @@ func (e *DuckDBExtension) Shutdown(ctx context.Context) error {
 // runRetentionLoop enforces the store size cap every retentionInterval until
 // ctx is cancelled. It closes done on exit so Shutdown can wait for the last
 // enforcement pass to finish before closing the store underneath it.
-func (e *DuckDBExtension) runRetentionLoop(ctx context.Context, done chan<- struct{}) {
+func (e *DuckDBExtension) runRetentionLoop(ctx context.Context, s *store.Store, done chan<- struct{}) {
 	defer close(done)
 
 	ticker := time.NewTicker(retentionInterval)
@@ -271,7 +279,7 @@ func (e *DuckDBExtension) runRetentionLoop(ctx context.Context, done chan<- stru
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			e.enforceRetention(ctx)
+			e.enforceRetention(ctx, s)
 		}
 	}
 }
@@ -283,12 +291,12 @@ func (e *DuckDBExtension) runRetentionLoop(ctx context.Context, done chan<- stru
 // and the pass runs (or is reported) anyway. Instrumentation must never break
 // the thing it measures, and a pass that pruned successfully is not a failure
 // just because we could not size the result.
-func (e *DuckDBExtension) enforceRetention(ctx context.Context) {
+func (e *DuckDBExtension) enforceRetention(ctx context.Context, s *store.Store) {
 	spanCtx, endRetention := e.tel.Retention(ctx)
 
-	before := e.storeSizeBytes(spanCtx)
-	err := e.store.EnforceRetention(spanCtx, e.store.RetentionCap())
-	after := e.storeSizeBytes(spanCtx)
+	before := e.storeSizeBytes(spanCtx, s)
+	err := s.EnforceRetention(spanCtx, s.RetentionCap())
+	after := e.storeSizeBytes(spanCtx, s)
 
 	endRetention(before, after, err)
 
@@ -299,8 +307,8 @@ func (e *DuckDBExtension) enforceRetention(ctx context.Context) {
 
 // storeSizeBytes measures the store for the retention span, reporting 0 when
 // the measurement itself fails.
-func (e *DuckDBExtension) storeSizeBytes(ctx context.Context) int64 {
-	size, err := e.store.SizeBytes(ctx)
+func (e *DuckDBExtension) storeSizeBytes(ctx context.Context, s *store.Store) int64 {
+	size, err := s.SizeBytes(ctx)
 	if err != nil {
 		e.logger.Debug("could not measure store size for retention span", zap.Error(err))
 		return 0

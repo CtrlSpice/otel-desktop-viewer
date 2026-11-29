@@ -122,6 +122,9 @@ func TestResolveValidationErrors(t *testing.T) {
 		{name: "endpoint url path metrics", saved: FileValues{SelfTelemetryEndpoint: strPtr("https://otel.example.com:4317/v1/metrics")}},
 		{name: "endpoint double trailing slash", saved: FileValues{SelfTelemetryEndpoint: strPtr("http://localhost:4327//")}},
 		{name: "endpoint empty query", saved: FileValues{SelfTelemetryEndpoint: strPtr("http://localhost:4327?")}},
+		{name: "endpoint empty fragment", saved: FileValues{SelfTelemetryEndpoint: strPtr("http://localhost:4327#")}},
+		{name: "endpoint percent encoded space", saved: FileValues{SelfTelemetryEndpoint: strPtr("http://localhost%20:4327")}},
+		{name: "endpoint percent encoded newline", saved: FileValues{SelfTelemetryEndpoint: strPtr("http://localhost%0a:4327")}},
 		{name: "endpoint empty port colon", saved: FileValues{SelfTelemetryEndpoint: strPtr("http://localhost:")}},
 	}
 

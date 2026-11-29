@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { tick } from 'svelte'
   import { HugeiconsIcon } from '@hugeicons/svelte'
   import {
     ComputerIcon,
@@ -43,7 +44,7 @@
   const mode = $derived(themeModeSignal.value)
   const season = $derived(themeSeasonSignal.value)
 
-  function handleModeKeydown(event: KeyboardEvent) {
+  async function handleModeKeydown(event: KeyboardEvent) {
     const currentIndex = MODES.findIndex(item => item.id === mode)
     let nextIndex = -1
     if (event.key === 'ArrowRight' || event.key === 'ArrowDown') {
@@ -61,6 +62,7 @@
     const nextMode = MODES[nextIndex]
     if (!nextMode) return
     setThemeMode(nextMode.id)
+    await tick()
     const buttons =
       modeGroup?.querySelectorAll<HTMLButtonElement>('[role="radio"]')
     buttons?.[nextIndex]?.focus()
@@ -75,21 +77,20 @@
       role="radiogroup"
       aria-labelledby={modeLabelID}
       tabindex="-1"
-      class="header-tabs settings-appearance__mode-tabs"
-      style:--header-tab-count={MODES.length}
-      onkeydown={handleModeKeydown}
+      class="input-surface settings-appearance__mode-group"
+      onkeydown={event => void handleModeKeydown(event)}
     >
       {#each MODES as option (option.id)}
         {@const checked = mode === option.id}
         <button
           type="button"
           role="radio"
-          class="btn btn-xs header-tab settings-appearance__mode-tab"
+          class="settings-appearance__mode-option"
           aria-checked={checked}
           tabindex={checked ? 0 : -1}
           onclick={() => setThemeMode(option.id)}
         >
-          <span class="header-tab__icon shrink-0">
+          <span class="settings-appearance__mode-icon">
             <HugeiconsIcon
               icon={option.icon}
               size={16}
@@ -144,8 +145,42 @@
     padding-left: 13px;
   }
 
-  .settings-appearance__mode-tabs {
-    min-width: 0;
+  .settings-appearance__mode-group {
+    @apply inline-grid min-w-0 grid-cols-3 items-center gap-0.5 rounded-full p-0.5;
+    min-height: calc(var(--control-target-size) + 2px);
+    border: 1px solid var(--color-border);
+    background-color: var(--color-input);
+  }
+
+  .settings-appearance__mode-option {
+    @apply inline-flex cursor-pointer items-center justify-center gap-1.5 rounded-full border-0 bg-transparent px-3 text-sm font-normal whitespace-nowrap text-subtle select-none;
+    height: calc(var(--control-target-size) - 4px);
+  }
+
+  .settings-appearance__mode-icon {
+    @apply flex shrink-0;
+  }
+
+  @media (hover: hover) {
+    .settings-appearance__mode-option:hover:not([aria-checked='true']) {
+      background: var(--item-hover-bg);
+      color: var(--color-base-content);
+    }
+  }
+
+  .settings-appearance__mode-option[aria-checked='true'] {
+    background: var(--item-selected-bg);
+    color: var(--color-base-content);
+  }
+
+  .settings-appearance__mode-option[aria-checked='true']
+    .settings-appearance__mode-icon {
+    color: var(--color-primary);
+  }
+
+  .settings-appearance__mode-option:focus-visible {
+    outline: var(--focus-ring-width) solid var(--focus-ring-color);
+    outline-offset: var(--focus-ring-offset);
   }
 
   .settings-appearance__group {
@@ -166,8 +201,12 @@
       @apply flex-col items-stretch gap-2;
     }
 
-    .settings-appearance__mode-tabs {
+    .settings-appearance__mode-group {
       width: 100%;
+    }
+
+    .settings-appearance__mode-option {
+      @apply px-2;
     }
   }
 </style>

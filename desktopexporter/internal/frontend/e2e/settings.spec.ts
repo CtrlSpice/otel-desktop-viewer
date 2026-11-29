@@ -105,8 +105,16 @@ test('edits, saves, resets, discloses help, and passes accessibility checks on S
     'true'
   )
 
-  const flagText = 'Overridden by CLI flag (using 5318).'
-  await expect(dialog.getByText(flagText)).toBeHidden()
+  const flagBadge = 'currently: 5318 (flag)'
+  const httpHelpText = 'Receives OTLP telemetry over HTTP.'
+  await expect(dialog.getByText(flagBadge)).toBeVisible()
+  await expect(dialog.getByText(httpHelpText)).toBeHidden()
+  await expect(
+    dialog.getByRole('button', { name: 'About Open browser on startup' })
+  ).toHaveCount(0)
+  await expect(
+    dialog.getByRole('button', { name: 'About Viewer telemetry' })
+  ).toHaveCount(0)
 
   const surfaceBg = await dialog.evaluate(el => ({
     dialog: getComputedStyle(el).backgroundColor,
@@ -114,24 +122,21 @@ test('edits, saves, resets, discloses help, and passes accessibility checks on S
   }))
   expect(surfaceBg.header).toBe(surfaceBg.dialog)
 
-  // Keyboard Tab moves from OTLP HTTP port input directly to its ? button.
+  // Keyboard Tab moves from OTLP HTTP port input directly to its pure ? button.
   const httpPortInput = dialog.getByRole('textbox', { name: 'OTLP HTTP port' })
   await httpPortInput.focus()
   await page.keyboard.press('Tab')
   const httpHelpBtn = dialog.getByRole('button', {
-    name: 'About OTLP HTTP port, running value differs',
+    name: 'About OTLP HTTP port',
   })
   await expect(httpHelpBtn).toBeFocused()
   await page.keyboard.press('Space')
   await expect(httpHelpBtn).toHaveAttribute('aria-expanded', 'true')
-  await expect(dialog.getByText(flagText)).toBeVisible()
-  await expect(
-    dialog.getByText('Receives OTLP telemetry over HTTP.')
-  ).toBeVisible()
-  await dialog.getByText(flagText).click()
-  await expect(dialog.getByText(flagText)).toBeVisible()
+  await expect(dialog.getByText(httpHelpText)).toBeVisible()
+  await dialog.getByText(httpHelpText).click()
+  await expect(dialog.getByText(httpHelpText)).toBeVisible()
 
-  // Accessibility scan in light mode with state-line disclosure card open.
+  // Accessibility scan in light mode with running value badge and help card visible.
   const lightResults = await new AxeBuilder({ page })
     .include('.settings-dialog')
     .analyze()
@@ -141,7 +146,20 @@ test('edits, saves, resets, discloses help, and passes accessibility checks on S
   await page.keyboard.press('Escape')
   await expect(dialog).toBeVisible()
   await expect(httpHelpBtn).toHaveAttribute('aria-expanded', 'false')
-  await expect(dialog.getByText(flagText)).toBeHidden()
+  await expect(dialog.getByText(httpHelpText)).toBeHidden()
+
+  // Port collision error callout card passes Axe in light mode too.
+  const browserPortInput = dialog.getByRole('textbox', {
+    name: 'Browser UI port',
+  })
+  await browserPortInput.fill('4318')
+  await expect(
+    dialog.getByText('Already used by Browser UI port.')
+  ).toBeVisible()
+  const lightErrorResults = await new AxeBuilder({ page })
+    .include('.settings-dialog')
+    .analyze()
+  expect(lightErrorResults.violations).toEqual([])
 
   await dialog.getByRole('button', { name: 'About Host' }).press('Space')
   await expect(
@@ -150,14 +168,15 @@ test('edits, saves, resets, discloses help, and passes accessibility checks on S
   await page.keyboard.press('Escape')
   await expect(dialog).toBeVisible()
 
-  const browserPortInput = dialog.getByRole('textbox', {
-    name: 'Browser UI port',
-  })
   await browserPortInput.fill('8085')
-  await dialog.getByRole('textbox', { name: 'Storage limit' }).fill('512')
+  const storageLimitInput = dialog.getByRole('textbox', {
+    name: 'Storage limit',
+  })
+  await storageLimitInput.fill('512')
   await dialog.getByLabel('Unit', { exact: true }).selectOption('MB')
 
-  await dialog.getByRole('button', { name: 'Apply' }).click()
+  // Pressing Enter in a Startup input submits cleanly via the associated Apply submit button.
+  await storageLimitInput.press('Enter')
   await expect(dialog.getByText('Saved · restart to apply')).toBeVisible()
   await expect(dialog.getByRole('button', { name: 'Cancel' })).toHaveCount(0)
 
@@ -182,22 +201,26 @@ test('edits, saves, resets, discloses help, and passes accessibility checks on S
   await expect(dialog).toBeVisible()
   await expect(dialog.getByText('Saved · restart to apply')).toHaveCount(0)
   await expect(dialog.getByText('Restart to apply')).toBeVisible()
+  await expect(dialog.getByText('currently: 8000')).toBeVisible()
+  await expect(dialog.getByText('currently: 2GB')).toBeVisible()
 
   const browserHelpBtn = dialog.getByRole('button', {
-    name: 'About Browser UI port, running value differs',
+    name: 'About Browser UI port',
   })
-  await expect(browserHelpBtn).toHaveAttribute('data-restart', '')
-  await expect(browserHelpBtn).toHaveCSS('opacity', '1')
+  await expect(browserHelpBtn).toHaveCSS('opacity', '0')
   await expect(httpHelpBtn).toHaveCSS('opacity', '0')
-  await browserHelpBtn.click()
+  await browserHelpBtn.press('Space')
   await expect(
-    dialog.getByText('Saved. Still using 8000 until restart.')
+    dialog.getByText('Serves the web UI and viewer API.')
   ).toBeVisible()
 
   const darkResults = await new AxeBuilder({ page })
     .include('.settings-dialog')
     .analyze()
   expect(darkResults.violations).toEqual([])
+
+  await page.keyboard.press('Escape')
+  await expect(browserHelpBtn).toHaveAttribute('aria-expanded', 'false')
 
   await dialog.getByRole('button', { name: 'Reset' }).click()
   await dialog.getByRole('button', { name: 'Apply' }).click()
@@ -206,7 +229,7 @@ test('edits, saves, resets, discloses help, and passes accessibility checks on S
   await expect(dialog).toBeHidden()
   await expect(page.getByRole('button', { name: 'Settings' })).toBeVisible()
 
-  // Checking Viewer telemetry keeps Collector endpoint clean until blurred empty.
+  // Checking Viewer telemetry keeps Collector endpoint clean until blurred empty, and error card passes Axe in dark mode.
   await page.getByRole('button', { name: 'Settings' }).click()
   await expect(dialog).toBeVisible()
   await dialog.getByRole('checkbox', { name: 'Viewer telemetry' }).check()
@@ -221,6 +244,10 @@ test('edits, saves, resets, discloses help, and passes accessibility checks on S
   await expect(dialog.getByRole('alert')).toHaveText(
     'Enter a host:port (like localhost:4327) or http(s) URL.'
   )
+  const darkErrorResults = await new AxeBuilder({ page })
+    .include('.settings-dialog')
+    .analyze()
+  expect(darkErrorResults.violations).toEqual([])
 })
 
 test('switches and creates managed sessions inside Settings', async ({

@@ -18,7 +18,6 @@
 
   let snapshot = $state<SettingsSnapshot | null>(null)
   let sessions = $state<DatabaseList | null>(null)
-  let loading = $state(false)
   let saving = $state(false)
   let sessionsBusy = $state(false)
   let errorMessage = $state('')
@@ -33,14 +32,15 @@
   let destroyed = false
 
   async function refreshSettings(surfaceErrors: boolean) {
+    if (saving) return
     loadController?.abort()
     const controller = new AbortController()
     loadController = controller
-    loading = true
     try {
       const next = await telemetryAPI.getSettings(controller.signal)
-      if (!destroyed && !controller.signal.aborted) {
+      if (!destroyed && !controller.signal.aborted && !saving) {
         snapshot = next
+        errorMessage = ''
         if (!next.restartRequired && statusMessage) {
           statusMessage = ''
         }
@@ -54,19 +54,20 @@
     } finally {
       if (!destroyed && loadController === controller) {
         loadController = null
-        loading = false
       }
     }
   }
 
   async function refreshSessions(surfaceErrors: boolean) {
+    if (sessionsBusy) return
     sessionsListController?.abort()
     const controller = new AbortController()
     sessionsListController = controller
     try {
       const next = await telemetryAPI.listDatabases(controller.signal)
-      if (!destroyed && !controller.signal.aborted) {
+      if (!destroyed && !controller.signal.aborted && !sessionsBusy) {
         sessions = next
+        sessionsError = ''
       }
     } catch (err) {
       if (destroyed || controller.signal.aborted || isAbortError(err)) return
@@ -110,10 +111,11 @@
     if (snapshot !== null) {
       loadController?.abort()
       loadController = null
-      loading = false
     }
-    sessionsListController?.abort()
-    sessionsListController = null
+    if (sessions !== null) {
+      sessionsListController?.abort()
+      sessionsListController = null
+    }
   }
 
   function abortAll() {
@@ -125,7 +127,6 @@
     sessionsListController = null
     sessionsActionController?.abort()
     sessionsActionController = null
-    loading = false
     saving = false
     sessionsBusy = false
   }
@@ -205,6 +206,8 @@
 
   async function handleSave(saved: SavedSettings) {
     if (saving || sessionsBusy) return
+    loadController?.abort()
+    loadController = null
     saveController?.abort()
     const controller = new AbortController()
     saveController = controller
@@ -253,7 +256,6 @@
   <IconButton
     label={buttonLabel}
     tooltip={buttonLabel}
-    tooltipPlacement="left"
     onclick={() => void openDialog()}
   >
     <HugeiconsIcon
@@ -275,7 +277,6 @@
   bind:element={dialogElement}
   {snapshot}
   {sessions}
-  {loading}
   {saving}
   {sessionsBusy}
   {errorMessage}
