@@ -20,11 +20,13 @@ test('service inspection scopes the counted Telemetry tabs with independent 25-c
     localStorage.setItem('signal-detail:open', 'true')
   })
 
+  await page.route('**/api/import-config', route =>
+    route.fulfill({ json: { otlpHttpPort: 4318 } })
+  )
   await routeTelemetry(page, async route => {
     const { id, method, params = {} } = route.request().postDataJSON()
     requests.push({ method, params })
     const result = (() => {
-      if (method === 'getImportConfig') return { otlpHttpPort: 4318 }
       if (method === 'getStats')
         return {
           traces: {

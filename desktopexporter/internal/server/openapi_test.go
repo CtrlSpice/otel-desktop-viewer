@@ -48,9 +48,16 @@ func TestOpenAPIDiscoveryAndAgentWorkflow(t *testing.T) {
 	}
 	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &doc))
 	require.Equal(t, "3.1.0", doc.OpenAPI)
-	for _, path := range []string{"/openapi.json", "/openrpc.json", "/openrpc/index.json", "/llms.txt", "/rpc", "/api/features", "/api/data/{method}", "/export/{signal}/{id}"} {
+	for _, path := range []string{
+		"/openapi.json", "/openrpc.json", "/openrpc/index.json", "/llms.txt", "/rpc",
+		"/api/features", "/api/import-config", "/api/databases", "/api/databases/active", "/api/data/{method}", "/export/{signal}/{id}",
+	} {
 		require.Contains(t, doc.Paths, path)
 	}
+	var rawDoc map[string]any
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &rawDoc))
+	dbGetSchema := rawDoc["paths"].(map[string]any)["/api/databases"].(map[string]any)["get"].(map[string]any)["responses"].(map[string]any)["200"].(map[string]any)["content"].(map[string]any)["application/json"].(map[string]any)["schema"].(map[string]any)
+	require.NotContains(t, dbGetSchema["properties"], "directory", "DatabaseList schema must not expose local filesystem paths")
 	for _, path := range []string{"/api/evals/ingest", "/api/evals/experiments", "/api/evals/experiments/{id}/rows"} {
 		_, exists := doc.Paths[path]
 		require.Equal(t, features.EvalsBuilt, exists, path)

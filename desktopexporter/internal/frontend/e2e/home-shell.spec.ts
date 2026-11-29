@@ -12,11 +12,12 @@ test('Home keeps Getting started in List, service cards in the map and Telemetry
     localStorage.setItem('signal-detail:open', 'true')
   })
 
+  await page.route('**/api/import-config', route =>
+    route.fulfill({ json: { otlpHttpPort: 54318, otlpGrpcPort: 54317 } })
+  )
   await routeTelemetry(page, async route => {
     const { id, method, params } = route.request().postDataJSON()
     const result = (() => {
-      if (method === 'getImportConfig')
-        return { otlpHttpPort: 54318, otlpGrpcPort: 54317 }
       if (method === 'getStats')
         return {
           storage: { sizeBytes: 4096, maxSizeBytes: 0 },

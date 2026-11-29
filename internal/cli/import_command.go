@@ -85,22 +85,16 @@ func importOTLPFile(ctx context.Context, client *http.Client, endpoint, path str
 	if len(plan.resources[0])+len(plan.resources[1])+len(plan.resources[2]) == 0 {
 		return 0, issues, nil
 	}
-	raw, err := requestViewerRPC(ctx, client, endpoint, "getImportConfig", nil)
+	port, err := fetchImportHTTPPort(ctx, client, endpoint)
 	if err != nil {
 		return 0, issues, err
-	}
-	var config struct {
-		Port int `json:"otlpHttpPort"`
-	}
-	if err := json.Unmarshal(raw, &config); err != nil || config.Port < 1 || config.Port > 65535 {
-		return 0, issues, errors.New("viewer returned an invalid OTLP HTTP port")
 	}
 	base, err := url.Parse(endpoint)
 	if err != nil {
 		return 0, issues, err
 	}
 	base.Scheme = "http"
-	base.Host = net.JoinHostPort(base.Hostname(), strconv.Itoa(config.Port))
+	base.Host = net.JoinHostPort(base.Hostname(), strconv.Itoa(port))
 	base.User, base.RawQuery, base.Fragment, base.RawPath = nil, "", "", ""
 	accepted := 0
 	for kind, resources := range plan.resources {
@@ -139,6 +133,38 @@ func importOTLPFile(ctx context.Context, client *http.Client, endpoint, path str
 		}
 	}
 	return accepted, issues, nil
+}
+
+func fetchImportHTTPPort(ctx context.Context, client *http.Client, endpoint string) (int, error) {
+	base, err := url.Parse(endpoint)
+	if err != nil || base.Scheme == "" || base.Host == "" {
+		return 0, fmt.Errorf("invalid viewer endpoint %q", endpoint)
+	}
+	base.Path = strings.TrimRight(base.Path, "/") + "/api/import-config"
+	request, err := http.NewRequestWithContext(ctx, http.MethodGet, base.String(), nil)
+	if err != nil {
+		return 0, fmt.Errorf("create viewer request: %w", err)
+	}
+	response, err := client.Do(request)
+	if err != nil {
+		return 0, fmt.Errorf("contact viewer at %s: %w", base.String(), err)
+	}
+	defer response.Body.Close()
+	if response.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(response.Body)
+		if message := strings.TrimSpace(string(body)); message != "" {
+			return 0, fmt.Errorf("viewer import-config error (%s): %s", response.Status, message)
+		}
+		return 0, fmt.Errorf("viewer returned HTTP %s", response.Status)
+	}
+	var config struct {
+		Port int `json:"otlpHttpPort"`
+	}
+	decoder := json.NewDecoder(response.Body)
+	if err := decoder.Decode(&config); err != nil || config.Port < 1 || config.Port > 65535 {
+		return 0, errors.New("viewer returned an invalid OTLP HTTP port")
+	}
+	return config.Port, nil
 }
 
 func importResponseIssue(response *http.Response) (string, error) {

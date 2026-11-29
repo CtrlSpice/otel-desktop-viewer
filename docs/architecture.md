@@ -165,10 +165,10 @@ downloads.
 
 The server delegates protocol work to three subpackages:
 
-- [`server/rpc`](../desktopexporter/internal/server/rpc/) owns JSON-RPC dispatch
-  ([`handler.go`](../desktopexporter/internal/server/rpc/handler.go)), Arrow IPC
-  reads ([`arrow.go`](../desktopexporter/internal/server/rpc/arrow.go)), shared
-  parameter normalization and validation
+- [`server/rpc`](../desktopexporter/internal/server/rpc/) owns telemetry JSON-RPC
+  dispatch ([`handler.go`](../desktopexporter/internal/server/rpc/handler.go)),
+  Arrow IPC reads ([`arrow.go`](../desktopexporter/internal/server/rpc/arrow.go)),
+  shared parameter normalization and validation
   ([`params.go`](../desktopexporter/internal/server/rpc/params.go)), and signal
   handlers
   ([`traces.go`](../desktopexporter/internal/server/rpc/traces.go),
@@ -177,8 +177,10 @@ The server delegates protocol work to three subpackages:
   [`discovery.go`](../desktopexporter/internal/server/rpc/discovery.go),
   [`home_discovery.go`](../desktopexporter/internal/server/rpc/home_discovery.go),
   [`attribute_search.go`](../desktopexporter/internal/server/rpc/attribute_search.go),
-  [`query.go`](../desktopexporter/internal/server/rpc/query.go), and
-  [`databases.go`](../desktopexporter/internal/server/rpc/databases.go)).
+  and [`query.go`](../desktopexporter/internal/server/rpc/query.go)).
+- [`server`](../desktopexporter/internal/server/) also handles viewer app
+  controls (`/api/features`, `/api/import-config`, `/api/databases`,
+  `/api/databases/active`, `/api/changes`, `/api/import-target/{signal}`).
 - [`server/apidoc`](../desktopexporter/internal/server/apidoc/) builds and
   serves `/openrpc.json`, `/openapi.json`, and `/llms.txt`.
 - [`server/evals`](../desktopexporter/internal/server/evals/) owns the HTTP
@@ -188,7 +190,10 @@ The server delegates protocol work to three subpackages:
 | Route | Purpose |
 | --- | --- |
 | `POST /api/data/{method}` | JSON parameters in, Arrow IPC datasets out. |
-| `POST /rpc` | JSON-RPC for the CLI and frontend. |
+| `POST /rpc` | Telemetry JSON-RPC for the CLI and frontend. |
+| `GET /api/import-config` | OTLP receiver port discovery for CLI and UI imports. |
+| `GET / POST /api/databases`, `PUT /api/databases/active` | Managed session database listing, creation, and switching. |
+| `GET /api/features`, `GET /api/changes`, `POST /api/import-target/{signal}` | Build features, live change SSE stream, and import destination lookup. |
 | `GET /export/{signal}/{id}` | OTLP JSON downloads. |
 | `GET /` | Frontend files, with fallback for client-side routes. |
 

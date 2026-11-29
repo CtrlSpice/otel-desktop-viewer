@@ -34,6 +34,9 @@ test('Home selection, map, telemetry and workspace links share the submitted que
     localStorage.setItem('signal-detail:open', 'true')
   })
 
+  await page.route('**/api/import-config', route =>
+    route.fulfill({ json: { otlpHttpPort: 4318 } })
+  )
   await routeTelemetry(page, async route => {
     const { id, method, params } = route.request().postDataJSON()
     if (method === 'searchMetricSummaries') metricQueries.push(params)
@@ -53,7 +56,6 @@ test('Home selection, map, telemetry and workspace links share the submitted que
           metrics: { metricCount: 5, dataPointCount: 20, lastReceived: null },
           rejections: [],
         }
-      if (method === 'getImportConfig') return { otlpHttpPort: 4318 }
       if (method === 'searchLogPage') return { total: 0, logs: [] }
       if (method === 'searchLogSummaries')
         return Array.from(

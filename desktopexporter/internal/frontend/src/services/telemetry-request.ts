@@ -131,6 +131,39 @@ export async function callRPC<T>(
   return data.result as T
 }
 
+export async function callAppAPI<T>(
+  path: string,
+  options: {
+    method?: 'GET' | 'POST' | 'PUT'
+    body?: string
+    signal?: AbortSignal
+  } = {}
+): Promise<T> {
+  let response: Response
+  try {
+    response = await fetch(path, {
+      method: options.method ?? 'GET',
+      headers:
+        options.body === undefined
+          ? undefined
+          : { 'Content-Type': 'application/json' },
+      body: options.body,
+      signal: options.signal,
+    })
+  } catch (err) {
+    if (isAbortError(err)) throw new RequestAbortedError()
+    throw err
+  }
+
+  if (!response.ok) {
+    const message = (await response.text()).trim()
+    throw new Error(message || `HTTP error! status: ${response.status}`)
+  }
+
+  const data: T = await response.json()
+  return data
+}
+
 export async function callArrow(
   method: string,
   params: JsonRpcNamedParams,

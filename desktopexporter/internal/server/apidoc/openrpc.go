@@ -217,14 +217,7 @@ func OpenRPCDocument() map[string]any {
 		}},
 		"StringList":   rpcArray(text),
 		"DeleteResult": rpcObject(map[string]any{"message": text, "count": integer}, "message", "count"),
-		"ImportConfig": rpcObject(map[string]any{"otlpHttpPort": integer, "otlpGrpcPort": integer}, "otlpHttpPort"),
-		"DatabaseEntry": rpcObject(map[string]any{
-			"name": text, "sizeBytes": integer, "modifiedAt": text, "active": boolean,
-		}, "name", "sizeBytes", "modifiedAt", "active"),
-		"DatabaseList": rpcObject(map[string]any{
-			"managed": boolean, "active": text, "databases": rpcArray(rpcSchemaRef("DatabaseEntry")),
-		}, "managed", "active", "databases"),
-		"Integer": integer, "String": text,
+		"Integer":      integer, "String": text,
 	}
 	count := map[string]any{"type": "integer", "minimum": 0}
 	schemas["DiscoveryService"] = rpcRecord(map[string]any{
@@ -239,7 +232,6 @@ func OpenRPCDocument() map[string]any {
 		required                           int
 	}{
 		{"rpc.discover", "", "Retrieve the full OpenRPC document over JSON-RPC.", "Equivalent to GET /openrpc.json. Does not require database access.", 0},
-		{"getImportConfig", "ImportConfig", "Find the OTLP HTTP port used for import.", "If HTTP import is not configured, the server returns -32603.", 0},
 		{"query", "QueryResult", "Run read-only DuckDB SQL against stored telemetry.", "Each row follows column order. SQL null becomes JSON null. truncated is true if another row exists. For exact integers, decimals and numbers inside JSON columns, use a parser that preserves precision or cast to varchar in SQL. Top-level float and double values use JSON numbers when finite and OTLP strings otherwise.", 1},
 
 		{"discoverTelemetry", "DiscoveryResult", "Find services, connections, spans and attribute values.", "services → connections: reuse serviceIdentity. connections → connection-spans: pass source.serviceIdentity and target.serviceIdentity.", 1},
@@ -274,9 +266,6 @@ func OpenRPCDocument() map[string]any {
 		{"getTraceSpanCount", "Integer", "Count stored spans in one trace.", "Returns 0 if the trace has no stored spans.", 1},
 		{"getServiceCount", "Integer", "Count distinct services across the database.", "Counts typed service identities across retained spans, logs and Metric datapoints. A missing namespace counts as an empty namespace. A missing service name stays distinct.", 0},
 		{"getServiceLabels", "ServiceLabels", "Resolve a service reference to its full name and namespace.", "Pass the serviceIdentity from a service summary as serviceRef to get unabridged labels.", 1},
-		{"listDatabases", "DatabaseList", "List managed session databases and report the active capture.", "In external --db mode, managed is false and databases is empty.", 0},
-		{"openDatabase", "DatabaseList", "Switch the viewer to an existing managed session database.", "Checkpoints and closes the active capture before opening the selected .duckdb file.", 1},
-		{"newDatabase", "DatabaseList", "Create a new managed session database and switch collection to it.", "Appends .duckdb when omitted and refuses to overwrite an existing file.", 1},
 	}
 	methods := make([]RPCMethodDescription, 0, len(specs))
 	for _, spec := range specs {
@@ -286,7 +275,7 @@ func OpenRPCDocument() map[string]any {
 		}
 		if spec.name == "rpc.discover" {
 			method.Result.Schema = map[string]any{"$ref": openRPCMetaSchema}
-		} else if spec.name != "getImportConfig" {
+		} else {
 			method.Errors = []map[string]any{{"code": rpc.ErrCodeRequestCanceled, "message": "Request canceled"}}
 		}
 		if spec.name == "discoverTelemetry" || spec.name == "getServiceLabels" {
@@ -403,13 +392,6 @@ func OpenRPCDocument() map[string]any {
 				description = "Allowed pairs: traces/name, logs/eventName, metrics/name or metrics/unit."
 			case "sql":
 				description = "One read-only select or supported inspection statement. Use show tables to list tables and describe <table> to list columns."
-			case "name":
-				schema = map[string]any{"type": "string", "minLength": 1}
-				if spec.name == "newDatabase" {
-					description = "Plain session filename ('.duckdb' is appended when omitted). Cannot contain path separators, '%', '?', control characters, or Windows-illegal characters."
-				} else {
-					description = "Existing managed session filename ending in '.duckdb'."
-				}
 			}
 			if i >= spec.required && spec.name != "query" && name != "query" && name != "sort" {
 				schema = map[string]any{"anyOf": []any{schema, map[string]any{"type": "null"}}}
@@ -430,17 +412,6 @@ func OpenRPCDocument() map[string]any {
 			method.Errors = append(method.Errors, map[string]any{"code": rpc.ErrCodeLogNotFound, "message": "Log not found"})
 		case "getMetric", "getMetricSeries", "getMetricView", "getMetricAggregateView":
 			method.Errors = append(method.Errors, map[string]any{"code": rpc.ErrCodeMetricNotFound, "message": "Metric not found"})
-		case "openDatabase":
-			method.Errors = append(method.Errors,
-				map[string]any{"code": rpc.ErrCodeDatabaseNotFound, "message": "Database not found"},
-				map[string]any{"code": rpc.ErrCodeDatabaseSwitchUnsupported, "message": rpc.ErrDatabaseSwitchUnsupported.Error()},
-				map[string]any{"code": rpc.ErrCodeDatabaseIncompatible, "message": rpc.ErrDatabaseIncompatible.Error()},
-			)
-		case "newDatabase":
-			method.Errors = append(method.Errors,
-				map[string]any{"code": rpc.ErrCodeDatabaseAlreadyExists, "message": "Database already exists"},
-				map[string]any{"code": rpc.ErrCodeDatabaseSwitchUnsupported, "message": rpc.ErrDatabaseSwitchUnsupported.Error()},
-			)
 		}
 		if spec.name == "query" || spec.name == "getTraceView" || spec.name == "searchTraceSummaries" || spec.name == "searchLogSummaries" || spec.name == "searchLogPage" || spec.name == "getLogErrorNavigation" || spec.name == "searchMetricSummaries" || spec.name == "getFieldValueCompletions" {
 			method.Errors = append(method.Errors, map[string]any{"code": rpc.ErrCodeInvalidQuery, "message": "Invalid query"})

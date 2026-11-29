@@ -9,6 +9,9 @@ export const test = base.extend({
     await page.route('**/api/changes', route =>
       route.fulfill({ status: 204, body: '' })
     )
+    await page.route('**/api/databases', route =>
+      route.fulfill({ json: { managed: false, active: '', databases: [] } })
+    )
     await use(page)
   },
 })

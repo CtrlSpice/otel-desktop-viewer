@@ -4,7 +4,6 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
-	"fmt"
 
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store"
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/ingest"
@@ -20,13 +19,10 @@ const MaxRequestBodyBytes = 1 << 20
 const ArrowStreamContentType = "application/vnd.apache.arrow.stream"
 
 type Handler struct {
-	store        *store.Store
-	databases    DatabaseManager
-	discover     func() map[string]any
-	logger       *zap.Logger
-	otlpHTTPPort int
-	otlpGRPCPort int
-	homeValues   homeValueReferences
+	store      *store.Store
+	discover   func() map[string]any
+	logger     *zap.Logger
+	homeValues homeValueReferences
 }
 
 func NewHandler(store *store.Store, logger *zap.Logger) *Handler {
@@ -35,18 +31,6 @@ func NewHandler(store *store.Store, logger *zap.Logger) *Handler {
 
 func (h *Handler) SetDiscoverDocument(fn func() map[string]any) {
 	h.discover = fn
-}
-
-func (h *Handler) SetOTLPHTTPPort(port int) {
-	h.otlpHTTPPort = port
-}
-
-func (h *Handler) SetOTLPGRPCPort(port int) {
-	h.otlpGRPCPort = port
-}
-
-func (h *Handler) SetDatabaseManager(manager DatabaseManager) {
-	h.databases = manager
 }
 
 // handleStoreError maps store errors to JSON-RPC codes and logs only unexpected
@@ -133,14 +117,6 @@ func (h *Handler) Handle(ctx context.Context, req *jsonrpc2.Request) (any, error
 			return nil, jsonrpc2.ErrMethodNotFound
 		}
 		return h.discover(), nil
-	case "getImportConfig":
-		if h.otlpHTTPPort <= 0 {
-			return nil, fmt.Errorf("%w: OTLP HTTP import is not configured", jsonrpc2.ErrInternal)
-		}
-		return struct {
-			OTLPHTTPPort int `json:"otlpHttpPort"`
-			OTLPGRPCPort int `json:"otlpGrpcPort,omitempty"`
-		}{OTLPHTTPPort: h.otlpHTTPPort, OTLPGRPCPort: h.otlpGRPCPort}, nil
 	case "searchTraceSummaries":
 		return h.searchTraceSummaries(ctx, req)
 	case "getTraceView":
@@ -209,12 +185,6 @@ func (h *Handler) Handle(ctx context.Context, req *jsonrpc2.Request) (any, error
 		return h.getTraceSpanCount(ctx, req)
 	case "query":
 		return h.query(ctx, req)
-	case "listDatabases":
-		return h.listDatabases(ctx, req)
-	case "openDatabase":
-		return h.openDatabase(ctx, req)
-	case "newDatabase":
-		return h.newDatabase(ctx, req)
 	default:
 		return nil, jsonrpc2.ErrMethodNotFound
 	}

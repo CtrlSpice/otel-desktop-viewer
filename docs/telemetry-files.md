@@ -30,7 +30,7 @@ otel-desktop-viewer import trace.json logs.json metrics.jsonl
 | Command | Behaviour |
 | --- | --- |
 | `import <file> [file...]` | Sends regular JSON or JSONL files sequentially; later files continue after an individual failure |
-| `--endpoint <url>` | Discovers `otlpHttpPort` through `getImportConfig`, then uses the viewer hostname and receiver HTTP port |
+| `--endpoint <url>` | Discovers `otlpHttpPort` through `GET /api/import-config`, then uses the viewer hostname and receiver HTTP port |
 | `import --help` | Shows usage, examples and aligned flag sections without contacting a viewer |
 
 The command follows the browser's wrapper classification, complete-file syntax

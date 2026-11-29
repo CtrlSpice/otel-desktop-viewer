@@ -52,6 +52,9 @@ for (const reducedMotion of ['no-preference', 'reduce'] as const) {
     const logsGate = new Promise<void>(resolve => {
       releaseLogs = resolve
     })
+    await page.route('**/api/import-config', route =>
+      route.fulfill({ json: { otlpHttpPort: 4318 } })
+    )
     await routeTelemetry(page, async route => {
       const { id, method } = route.request().postDataJSON()
       if (method === 'searchLogPage') {
@@ -85,9 +88,7 @@ for (const reducedMotion of ['no-preference', 'reduce'] as const) {
             }
           : method === 'discoverTelemetry'
             ? { rows: [], truncated: false }
-            : method === 'getImportConfig'
-              ? { otlpHttpPort: 4318 }
-              : []
+            : []
       await route.fulfill({ json: { jsonrpc: '2.0', id, result } })
     })
     await page.goto('/?time=all')
