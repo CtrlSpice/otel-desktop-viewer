@@ -205,13 +205,17 @@
     sessionsError = ''
   }
 
+  function clearSessionsError() {
+    sessionsError = ''
+  }
+
   const buttonLabel = $derived(
     snapshot?.restartRequired ? 'Settings (restart required)' : 'Settings'
   )
 </script>
 
 {#if available}
-  <div class="settings-trigger">
+  <div class="indicator indicator--circle shrink-0">
     <IconButton
       label={buttonLabel}
       tooltip={buttonLabel}
@@ -225,7 +229,10 @@
       />
     </IconButton>
     {#if snapshot?.restartRequired}
-      <span class="settings-trigger__badge" aria-hidden="true"></span>
+      <span
+        class="indicator-item indicator-bottom status status-primary pointer-events-none"
+        aria-hidden="true"
+      ></span>
     {/if}
   </div>
 
@@ -242,19 +249,7 @@
     onSave={handleSave}
     onSelectSession={handleSelectSession}
     onCreateSession={handleCreateSession}
+    onClearSessionsError={clearSessionsError}
     onClose={handleClose}
   />
 {/if}
-
-<style lang="postcss">
-  @reference "../../../app.css";
-
-  .settings-trigger {
-    @apply relative inline-flex shrink-0 items-center;
-  }
-
-  .settings-trigger__badge {
-    @apply pointer-events-none absolute top-1.5 right-1.5 size-2 rounded-full;
-    background-color: var(--color-primary);
-  }
-</style>

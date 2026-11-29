@@ -115,29 +115,26 @@ describe('SettingsButton', () => {
     await user.click(trigger)
 
     expect(screen.getByRole('dialog', { name: 'Settings' })).toBeInTheDocument()
-    expect(
-      screen.getByText(/Currently 9090 from a CLI flag/)
-    ).toBeInTheDocument()
 
     const browserPortInput = screen.getByLabelText('Browser UI port')
-    const saveButton = screen.getByRole('button', { name: 'Save' })
-    expect(saveButton).toBeDisabled()
+    const applyButton = screen.getByRole('button', { name: 'Apply' })
+    expect(applyButton).toBeDisabled()
 
-    // Colliding port triggers inline error and disables save without hitting backend.
+    // Colliding port triggers inline error and disables Apply without hitting backend.
     await user.clear(browserPortInput)
     await user.type(browserPortInput, '4318')
-    expect(saveButton).toBeDisabled()
+    expect(applyButton).toBeDisabled()
     expect(updateSpy).not.toHaveBeenCalled()
 
     await user.clear(browserPortInput)
     await user.type(browserPortInput, '8085')
-    await user.click(screen.getByRole('tab', { name: 'Viewer' }))
-    const maxSizeInput = screen.getByLabelText('Max capture size')
+    await user.click(screen.getByRole('tab', { name: 'Databases' }))
+    const maxSizeInput = screen.getByLabelText('Max size')
     await user.clear(maxSizeInput)
     await user.type(maxSizeInput, '512MB')
 
-    expect(saveButton).toBeEnabled()
-    await user.click(saveButton)
+    expect(applyButton).toBeEnabled()
+    await user.click(applyButton)
 
     await waitFor(() =>
       expect(updateSpy).toHaveBeenNthCalledWith(
@@ -147,17 +144,15 @@ describe('SettingsButton', () => {
       )
     )
     expect(
-      screen.getByText(
-        /Restart the viewer to apply saved changes \(Browser UI port, Max capture size\)/
-      )
+      screen.getByText('Settings saved. Restart the viewer to apply changes.')
     ).toBeInTheDocument()
     expect(
       screen.getByRole('button', { name: 'Settings (restart required)' })
     ).toBeInTheDocument()
 
-    // Resetting back to defaults and saving clears restartRequired.
-    await user.click(screen.getByRole('button', { name: 'Reset all defaults' }))
-    await user.click(screen.getByRole('button', { name: 'Save' }))
+    // Resetting back to defaults and applying clears restartRequired.
+    await user.click(screen.getByRole('button', { name: 'Reset' }))
+    await user.click(screen.getByRole('button', { name: 'Apply' }))
 
     await waitFor(() =>
       expect(updateSpy).toHaveBeenNthCalledWith(2, {}, expect.any(AbortSignal))
@@ -182,13 +177,13 @@ describe('SettingsButton', () => {
     const hostInput = screen.getByLabelText('Host')
     await user.clear(hostInput)
     await user.type(hostInput, '127.0.0.1')
-    await user.click(screen.getByRole('button', { name: 'Save' }))
+    await user.click(screen.getByRole('button', { name: 'Apply' }))
 
     expect(await screen.findByRole('alert')).toHaveTextContent(
       'Could not persist settings'
     )
 
-    await user.click(screen.getByRole('button', { name: 'Save' }))
+    await user.click(screen.getByRole('button', { name: 'Apply' }))
     expect(saveSignal).toBeDefined()
     expect(saveSignal?.aborted).toBe(false)
     unmount()
@@ -232,7 +227,10 @@ describe('SettingsButton', () => {
     await user.click(trigger)
 
     expect(
-      screen.queryByRole('button', { name: 'Save' })
+      screen.queryByRole('button', { name: 'Apply' })
+    ).not.toBeInTheDocument()
+    expect(
+      screen.queryByRole('button', { name: 'Reset' })
     ).not.toBeInTheDocument()
     await user.click(await screen.findByRole('button', { name: /checkout/ }))
     await waitFor(() =>
@@ -249,11 +247,12 @@ describe('SettingsButton', () => {
       'session dir unavailable'
     )
 
+    await user.click(screen.getByRole('button', { name: 'New database' }))
     await user.type(
-      screen.getByRole('textbox', { name: 'New capture name' }),
+      screen.getByRole('textbox', { name: 'New database name' }),
       'incident'
     )
-    await user.click(screen.getByRole('button', { name: 'Start capture' }))
+    await user.click(screen.getByRole('button', { name: 'Create database' }))
     await waitFor(() =>
       expect(createSpy).toHaveBeenCalledWith(
         'incident',

@@ -60,44 +60,58 @@
         >
           {#if controls}{@render controls()}{:else}<DateTimeFilter />{/if}
           {#if changes && onRefresh}
-            <IconButton
-              label="Live"
-              class="shrink-0"
-              aria-pressed={changes.live}
-              tooltip={changes.live
-                ? changes.connected
-                  ? 'Pause Live updates'
-                  : 'Live · reconnecting'
-                : 'Start Live updates'}
-              onclick={() => changes.setLive(!changes.live)}
-            >
-              <HugeiconsIcon
-                icon={LiveStreaming02Icon}
-                size={17}
-                strokeWidth={1.5}
-                aria-hidden="true"
-              />
-            </IconButton>
+            <div class="indicator indicator--circle shrink-0">
+              <IconButton
+                label="Live"
+                class="shrink-0"
+                aria-pressed={changes.live}
+                tooltip={changes.live
+                  ? changes.connected
+                    ? 'Pause Live updates'
+                    : 'Live · reconnecting'
+                  : 'Start Live updates'}
+                onclick={() => changes.setLive(!changes.live)}
+              >
+                <HugeiconsIcon
+                  icon={LiveStreaming02Icon}
+                  size={17}
+                  strokeWidth={1.5}
+                  aria-hidden="true"
+                />
+              </IconButton>
+              {#if changes.live}
+                <span
+                  class="indicator-item indicator-bottom status pointer-events-none"
+                  class:status-primary={changes.connected}
+                  aria-hidden="true"
+                ></span>
+              {/if}
+            </div>
           {/if}
           {#if onRefresh || search}
-            <IconButton
-              label={refreshLabel}
-              data-selected={refreshPulse || undefined}
-              disabled={!onRefresh}
-              onclick={onRefresh}
-            >
-              <HugeiconsIcon
-                icon={RefreshIcon}
-                size={17}
-                strokeWidth={1.5}
-                aria-hidden="true"
-              />
-            </IconButton>
-            {#if refreshPulse}
-              <span class="sr-only" role="status">
-                {refreshAsideTip || 'New data'}
-              </span>
-            {/if}
+            <div class="indicator indicator--circle shrink-0">
+              <IconButton
+                label={refreshLabel}
+                disabled={!onRefresh}
+                onclick={onRefresh}
+              >
+                <HugeiconsIcon
+                  icon={RefreshIcon}
+                  size={17}
+                  strokeWidth={1.5}
+                  aria-hidden="true"
+                />
+              </IconButton>
+              {#if refreshPulse}
+                <span
+                  class="indicator-item indicator-bottom status status-primary pointer-events-none"
+                  aria-hidden="true"
+                ></span>
+                <span class="sr-only" role="status">
+                  {refreshAsideTip || 'New data'}
+                </span>
+              {/if}
+            </div>
           {/if}
           <div class="workspace-toolbar__search">
             <SearchBar {search} />

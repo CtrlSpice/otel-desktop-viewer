@@ -1,15 +1,9 @@
 <script lang="ts">
   import { untrack } from 'svelte'
   import { HugeiconsIcon } from '@hugeicons/svelte'
-  import {
-    Cancel01Icon,
-    Globe02Icon,
-    Rocket01Icon,
-    RubberDuckIcon,
-  } from '@hugeicons/core-free-icons'
+  import { RubberDuckIcon, Telescope01Icon } from '@hugeicons/core-free-icons'
   import Checkbox from '../Checkbox.svelte'
   import FieldErrorMessage from '../Detail/FieldErrorMessage.svelte'
-  import IconButton from '../IconButton.svelte'
   import PaneHeader, {
     paneTabID,
     type PaneTab,
@@ -27,13 +21,12 @@
     draftFromValues,
     hasNonDefaultValues,
     isDraftDirty,
-    overrideNote,
     SETTING_LABELS,
     validateSettingsDraft,
     type SettingsDraft,
   } from './settings-form'
 
-  type SettingsTab = 'captures' | 'network' | 'viewer'
+  type SettingsTab = 'databases' | 'viewer'
 
   let {
     element = $bindable<HTMLDialogElement | null>(null),
@@ -48,6 +41,7 @@
     onSave,
     onSelectSession,
     onCreateSession,
+    onClearSessionsError,
     onClose,
   }: {
     element?: HTMLDialogElement | null
@@ -62,6 +56,7 @@
     onSave: (saved: SavedSettings) => Promise<void>
     onSelectSession?: (name: string) => Promise<void>
     onCreateSession?: (name: string) => Promise<void>
+    onClearSessionsError?: () => void
     onClose?: () => void
   } = $props()
 
@@ -69,8 +64,9 @@
   const panelID = `${baseID}-panel`
   const formID = `${baseID}-form`
 
-  let activeTab = $state<SettingsTab>('network')
+  let activeTab = $state<SettingsTab>('viewer')
   let tabChosen = $state(false)
+  let sessionResetKey = $state(0)
 
   let draft = $state<SettingsDraft>({
     host: 'localhost',
@@ -96,9 +92,9 @@
 
   $effect(() => {
     if (sessions?.managed && !tabChosen) {
-      activeTab = 'captures'
-    } else if (!sessions?.managed && activeTab === 'captures') {
-      activeTab = 'network'
+      activeTab = 'databases'
+    } else if (!sessions?.managed && !tabChosen) {
+      activeTab = 'viewer'
     }
   })
 
@@ -109,8 +105,9 @@
     const handleClose = () => {
       const current = snapshot
       if (current) draft = draftFromSnapshot(current)
+      sessionResetKey += 1
       tabChosen = false
-      activeTab = sessions?.managed ? 'captures' : 'network'
+      activeTab = sessions?.managed ? 'databases' : 'viewer'
       onClose?.()
     }
 
@@ -144,18 +141,9 @@
   const canReset = $derived(
     snapshot ? hasNonDefaultValues(draft, snapshot.defaults) : false
   )
-  const showConfigFooter = $derived(
-    Boolean(snapshot) && (activeTab !== 'captures' || dirty)
-  )
-
-  const restartLabels = $derived(
-    (snapshot?.restartRequiredFields ?? [])
-      .map(field => SETTING_LABELS[field])
-      .join(', ')
-  )
 
   function selectTab(id: string) {
-    if (id === 'captures' || id === 'network' || id === 'viewer') {
+    if (id === 'databases' || id === 'viewer') {
       tabChosen = true
       activeTab = id
     }
@@ -165,26 +153,12 @@
     return `${baseID}-${field}`
   }
 
-  function descriptionID(field: SettingField): string {
-    return `${baseID}-${field}-desc`
-  }
-
   function errorID(field: SettingField): string {
     return `${baseID}-${field}-err`
   }
 
-  function describedBy(
-    field: SettingField,
-    hasNote = false
-  ): string | undefined {
-    const ids: string[] = []
-    if (hasNote || (snapshot && overrideNote(field, draft, snapshot))) {
-      ids.push(descriptionID(field))
-    }
-    if (errors[field]) {
-      ids.push(errorID(field))
-    }
-    return ids.length > 0 ? ids.join(' ') : undefined
+  function describedBy(field: SettingField): string | undefined {
+    return errors[field] ? errorID(field) : undefined
   }
 
   function resetToDefaults() {
@@ -204,22 +178,7 @@
   }
 </script>
 
-{#snippet closeControl()}
-  <IconButton
-    label="Close settings"
-    tooltip="Close settings"
-    onclick={() => element?.close()}
-  >
-    <HugeiconsIcon
-      icon={Cancel01Icon}
-      size={16}
-      strokeWidth={1.5}
-      aria-hidden="true"
-    />
-  </IconButton>
-{/snippet}
-
-{#snippet capturesTabIcon()}
+{#snippet databasesTabIcon()}
   <HugeiconsIcon
     icon={RubberDuckIcon}
     size={16}
@@ -228,18 +187,9 @@
   />
 {/snippet}
 
-{#snippet networkTabIcon()}
-  <HugeiconsIcon
-    icon={Globe02Icon}
-    size={16}
-    strokeWidth={1.5}
-    aria-hidden="true"
-  />
-{/snippet}
-
 {#snippet viewerTabIcon()}
   <HugeiconsIcon
-    icon={Rocket01Icon}
+    icon={Telescope01Icon}
     size={16}
     strokeWidth={1.5}
     aria-hidden="true"
@@ -252,16 +202,15 @@
   onInput: (next: string) => void,
   numeric = false,
   placeholder = '',
-  note = ''
+  tabular = numeric
 )}
   {#if snapshot}
     {@const fieldError = errors[field]}
-    {@const override = overrideNote(field, draft, snapshot)}
     <div class="settings-field">
-      <div class="settings-input-row input-surface">
-        <label class="settings-input-label" for={fieldID(field)}>
-          {SETTING_LABELS[field]}:
-        </label>
+      <label class="settings-input-label" for={fieldID(field)}>
+        {SETTING_LABELS[field]}
+      </label>
+      <div class="input-surface settings-field__input">
         <input
           id={fieldID(field)}
           type="text"
@@ -270,24 +219,13 @@
           {placeholder}
           class="input-surface__input min-w-0 w-full"
           class:input-error={Boolean(fieldError)}
-          class:tabular-nums={numeric}
+          class:tabular-nums={tabular}
           {value}
           aria-invalid={fieldError ? 'true' : undefined}
-          aria-describedby={describedBy(field, Boolean(note))}
+          aria-describedby={describedBy(field)}
           oninput={event => onInput(event.currentTarget.value)}
         />
       </div>
-      {#if note || override}
-        <div
-          id={descriptionID(field)}
-          class="settings-field__notes text-subtle"
-        >
-          {#if note}<p class="settings-field__note">{note}</p>{/if}
-          {#if override}<p class="settings-field__note tabular-nums">
-              {override}
-            </p>{/if}
-        </div>
-      {/if}
       {#if fieldError}
         <div class="settings-field__error">
           <FieldErrorMessage id={errorID(field)} message={fieldError} />
@@ -306,10 +244,7 @@
 >
   {#if snapshot}
     {@const tabs: PaneTab[] = [
-      ...(sessions?.managed
-        ? [{ id: 'captures', label: 'Captures', icon: capturesTabIcon }]
-        : []),
-      { id: 'network', label: 'Network', icon: networkTabIcon },
+      { id: 'databases', label: 'Databases', icon: databasesTabIcon },
       { id: 'viewer', label: 'Viewer', icon: viewerTabIcon },
     ]}
     <PaneHeader
@@ -321,15 +256,9 @@
       tabPanelID={panelID}
       ariaLabel="Settings sections"
       rounded={false}
-      right={closeControl}
     />
   {:else}
-    <PaneHeader
-      mode="title"
-      title="Settings"
-      rounded={false}
-      right={closeControl}
-    />
+    <PaneHeader mode="title" title="Settings" rounded={false} />
   {/if}
 
   <div
@@ -338,23 +267,58 @@
     aria-labelledby={snapshot ? paneTabID(panelID, activeTab) : undefined}
     class="settings-dialog__body"
   >
-    {#if (!snapshot || activeTab === 'captures') && sessions?.managed && onSelectSession && onCreateSession}
+    {#if !snapshot && sessions?.managed && onSelectSession && onCreateSession}
       <SettingsSessionsSection
         {sessions}
         busy={sessionsBusy}
         errorMessage={sessionsError}
+        resetKey={sessionResetKey}
         onSelect={onSelectSession}
         onCreate={onCreateSession}
+        onClearError={onClearSessionsError}
       />
-    {:else if snapshot && activeTab !== 'captures'}
+    {:else if snapshot && activeTab === 'databases'}
+      {#if sessions?.managed && onSelectSession && onCreateSession}
+        <SettingsSessionsSection
+          {sessions}
+          busy={sessionsBusy}
+          errorMessage={sessionsError}
+          resetKey={sessionResetKey}
+          onSelect={onSelectSession}
+          onCreate={onCreateSession}
+          onClearError={onClearSessionsError}
+        />
+      {/if}
       <form
         id={formID}
         class="settings-form"
         onsubmit={event => void handleSubmit(event)}
       >
         <fieldset class="settings-section" disabled={saving}>
-          {#if activeTab === 'network'}
-            <legend class="sr-only">Network</legend>
+          <legend class="sr-only">Databases</legend>
+          {@render fieldRow(
+            'dbMaxSize',
+            draft.dbMaxSize,
+            next => {
+              draft.dbMaxSize = next
+            },
+            false,
+            '2GB',
+            true
+          )}
+        </fieldset>
+      </form>
+    {:else if snapshot && activeTab === 'viewer'}
+      {@const endpointError = errors.selfTelemetryEndpoint}
+      <form
+        id={formID}
+        class="settings-form"
+        onsubmit={event => void handleSubmit(event)}
+      >
+        <fieldset class="settings-section" disabled={saving}>
+          <legend class="sr-only">Viewer</legend>
+          <div class="settings-group">
+            <h3 class="settings-group__heading">Network</h3>
             {@render fieldRow(
               'host',
               draft.host,
@@ -391,57 +355,50 @@
               true,
               '4317'
             )}
-          {:else if activeTab === 'viewer'}
-            {@const openBrowserOverride = overrideNote(
-              'openBrowser',
-              draft,
-              snapshot
-            )}
-            <legend class="sr-only">Viewer</legend>
-            {@render fieldRow(
-              'dbMaxSize',
-              draft.dbMaxSize,
-              next => {
-                draft.dbMaxSize = next
-              },
-              false,
-              '2GB',
-              'Oldest data is pruned past this size. Use values like 512MB or 2GB, or 0 for no limit.'
-            )}
-            {@render fieldRow(
-              'selfTelemetryEndpoint',
-              draft.selfTelemetryEndpoint,
-              next => {
-                draft.selfTelemetryEndpoint = next
-              },
-              false,
-              'Off',
-              'Optional OTLP gRPC address for viewer telemetry, such as localhost:4327.'
-            )}
-            <div class="settings-field">
-              <label
-                class="settings-checkbox-row"
-                class:cursor-pointer={!saving}
-              >
-                <Checkbox
-                  label={SETTING_LABELS.openBrowser}
-                  checked={draft.openBrowser}
-                  disabled={saving}
-                  onchange={checked => {
-                    draft.openBrowser = checked
-                  }}
-                />
-                <span>{SETTING_LABELS.openBrowser}</span>
-              </label>
-              {#if openBrowserOverride}
-                <p
-                  class="settings-field__notes settings-field__note text-subtle tabular-nums"
-                >
-                  {openBrowserOverride}
-                </p>
-              {/if}
+          </div>
+
+          <div class="settings-group settings-group--tight">
+            <label
+              class="settings-group__heading cursor-pointer"
+              for={fieldID('selfTelemetryEndpoint')}
+            >
+              {SETTING_LABELS.selfTelemetryEndpoint}
+            </label>
+            <div class="input-surface settings-field__input w-full">
+              <input
+                id={fieldID('selfTelemetryEndpoint')}
+                type="text"
+                aria-label={SETTING_LABELS.selfTelemetryEndpoint}
+                placeholder="Off (e.g. localhost:4327)"
+                class="input-surface__input min-w-0 w-full"
+                class:input-error={Boolean(endpointError)}
+                value={draft.selfTelemetryEndpoint}
+                aria-invalid={endpointError ? 'true' : undefined}
+                aria-describedby={describedBy('selfTelemetryEndpoint')}
+                oninput={event => {
+                  draft.selfTelemetryEndpoint = event.currentTarget.value
+                }}
+              />
             </div>
-          {/if}
+            {#if endpointError}
+              <FieldErrorMessage
+                id={errorID('selfTelemetryEndpoint')}
+                message={endpointError}
+              />
+            {/if}
+          </div>
+
+          <label class="settings-checkbox-row" class:cursor-pointer={!saving}>
+            <span>{SETTING_LABELS.openBrowser}</span>
+            <Checkbox
+              label={SETTING_LABELS.openBrowser}
+              checked={draft.openBrowser}
+              disabled={saving}
+              onchange={checked => {
+                draft.openBrowser = checked
+              }}
+            />
+          </label>
         </fieldset>
       </form>
     {:else if loading && !sessions?.managed}
@@ -449,42 +406,26 @@
     {/if}
   </div>
 
-  {#if errorMessage || snapshot?.restartRequired || statusMessage || showConfigFooter}
+  {#if errorMessage || statusMessage}
     <div class="settings-dialog__status">
       {#if errorMessage}
         <FieldErrorMessage message={errorMessage} />
-      {:else if snapshot?.restartRequired}
-        <p class="text-subtle" role="status">
-          Restart the viewer to apply saved changes ({restartLabels}).
-        </p>
       {:else if statusMessage}
         <p class="text-subtle" role="status">{statusMessage}</p>
-      {:else if showConfigFooter}
-        <p class="text-subtle">
-          Saved settings take effect the next time you start the viewer.
-        </p>
       {/if}
     </div>
   {/if}
 
-  <footer class="settings-dialog__footer">
-    {#if showConfigFooter && snapshot}
-      <button
-        type="button"
-        class="btn btn-sm btn-ghost -ml-3 rounded-full font-normal text-subtle"
-        disabled={!canReset || saving}
-        onclick={resetToDefaults}
-      >
-        Reset all defaults
-      </button>
-      <div class="filter-actions settings-dialog__actions">
+  {#if snapshot}
+    <footer class="settings-dialog__footer">
+      <div class="filter-actions settings-dialog__actions ml-auto">
         <button
           type="button"
-          class="btn btn-sm btn-ghost"
-          disabled={saving}
-          onclick={() => element?.close()}
+          class="btn btn-sm btn-ghost text-subtle"
+          disabled={!canReset || saving}
+          onclick={resetToDefaults}
         >
-          Cancel
+          Reset
         </button>
         <button
           type="button"
@@ -492,21 +433,11 @@
           disabled={!snapshot || loading || saving || hasErrors || !dirty}
           onclick={() => void submitDraft()}
         >
-          {saving ? 'Saving…' : 'Save'}
+          {saving ? 'Applying…' : 'Apply'}
         </button>
       </div>
-    {:else}
-      <div class="filter-actions settings-dialog__actions ml-auto">
-        <button
-          type="button"
-          class="btn btn-sm btn-ghost"
-          onclick={() => element?.close()}
-        >
-          Close
-        </button>
-      </div>
-    {/if}
-  </footer>
+    </footer>
+  {/if}
 </dialog>
 
 <style lang="postcss">
@@ -517,7 +448,7 @@
     inset: 0;
     margin: auto;
     padding: 0;
-    width: min(38rem, calc(100vw - 2rem));
+    width: min(34rem, calc(100vw - 2rem));
     max-width: calc(100vw - 2rem);
     height: fit-content;
     max-height: min(44rem, calc(100dvh - 2rem));
@@ -536,69 +467,66 @@
   }
 
   .settings-dialog__body {
-    @apply flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto px-4 py-3;
-    min-height: 16rem;
+    @apply flex min-h-0 flex-1 flex-col gap-5 overflow-y-auto px-4 py-3;
+    min-height: 17rem;
     overscroll-behavior: contain;
   }
 
   .settings-dialog__status {
-    @apply shrink-0 px-4 pt-0 pb-1 text-sm;
+    @apply shrink-0 px-4 pt-0 pb-2 text-sm;
   }
 
   .settings-form {
-    @apply flex flex-col gap-3;
+    @apply flex flex-col gap-5;
   }
 
   .settings-section {
-    @apply m-0 flex flex-col gap-3 border-0 p-0;
+    @apply m-0 flex flex-col gap-5 border-0 p-0;
+  }
+
+  .settings-group {
+    @apply flex min-w-0 flex-col gap-3;
+  }
+
+  .settings-group--tight {
+    @apply gap-2;
+  }
+
+  .settings-group__heading {
+    @apply text-sm font-normal text-base-content;
   }
 
   .settings-field {
-    @apply flex min-w-0 flex-col gap-1;
-  }
-
-  .settings-input-row {
-    @apply grid grid-cols-[max-content_minmax(0,1fr)] items-center gap-x-2 pr-3;
+    @apply grid min-w-0 items-center;
+    grid-template-columns: 9.5rem minmax(0, 1fr);
+    column-gap: 0.75rem;
+    row-gap: 0.25rem;
   }
 
   .settings-input-label {
-    @apply cursor-pointer pl-3 text-sm font-normal whitespace-nowrap;
-    min-width: 10rem;
-    color: var(--color-subtle);
+    @apply cursor-pointer text-sm font-normal whitespace-nowrap text-base-content;
   }
 
-  .settings-field__notes {
-    @apply flex flex-col gap-0.5 pl-3 text-sm;
+  .settings-field__input {
+    @apply flex w-full items-center px-3;
   }
 
   .settings-field__error {
-    @apply pl-3;
-  }
-
-  .settings-field__note {
-    overflow-wrap: anywhere;
+    grid-column: 1 / -1;
   }
 
   .settings-checkbox-row {
-    @apply flex min-h-8 flex-wrap items-center gap-2 px-3;
+    @apply flex min-h-8 items-center justify-between gap-4;
   }
 
-  @container (width < 24rem) {
-    .settings-input-row {
+  @container (width < 26rem) {
+    .settings-field {
       grid-template-columns: minmax(0, 1fr);
-    }
-
-    .settings-input-label {
-      min-width: 0;
-    }
-
-    .settings-input-row :global(.input-surface__input) {
-      padding-inline: 0.75rem;
     }
   }
 
   .settings-dialog__footer {
-    @apply flex shrink-0 flex-wrap items-center justify-between gap-2 px-4 py-3;
+    @apply flex shrink-0 flex-wrap items-center justify-end gap-2 px-4 py-3;
   }
 
   .settings-dialog__actions {

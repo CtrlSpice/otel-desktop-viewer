@@ -104,8 +104,6 @@ test('edits, saves, resets, and passes accessibility checks on Settings dialog',
     header: getComputedStyle(el.querySelector('.pane-header')!).backgroundColor,
   }))
   expect(surfaceBg.header).toBe(surfaceBg.dialog)
-  await dialog.getByRole('tab', { name: 'Network' }).click()
-  await expect(dialog.getByText(/Currently 5318 from a CLI flag/)).toBeVisible()
 
   // Accessibility scan in light mode and dark mode with dialog open.
   const lightResults = await new AxeBuilder({ page })
@@ -115,18 +113,17 @@ test('edits, saves, resets, and passes accessibility checks on Settings dialog',
 
   const browserPortInput = dialog.getByLabel('Browser UI port')
   await browserPortInput.fill('8085')
-  await dialog.getByRole('tab', { name: 'Viewer' }).click()
-  const maxSizeInput = dialog.getByLabel('Max capture size')
+  await dialog.getByRole('tab', { name: 'Databases' }).click()
+  const maxSizeInput = dialog.getByLabel('Max size')
   await maxSizeInput.fill('512MB')
 
-  await dialog.getByRole('button', { name: 'Save' }).click()
+  await dialog.getByRole('button', { name: 'Apply' }).click()
   await expect(
-    dialog.getByText(
-      /Restart the viewer to apply saved changes \(Browser UI port, Max capture size\)/
-    )
+    dialog.getByText('Settings saved. Restart the viewer to apply changes.')
   ).toBeVisible()
+  await expect(dialog.getByRole('button', { name: 'Cancel' })).toHaveCount(0)
 
-  await dialog.getByRole('button', { name: 'Close settings' }).click()
+  await page.keyboard.press('Escape')
   await expect(dialog).toBeHidden()
   await expect(
     page.getByRole('button', { name: 'Settings (restart required)' })
@@ -138,14 +135,17 @@ test('edits, saves, resets, and passes accessibility checks on Settings dialog',
     .getByRole('button', { name: 'Settings (restart required)' })
     .click()
   await expect(dialog).toBeVisible()
+  await expect(
+    dialog.getByText('Settings saved. Restart the viewer to apply changes.')
+  ).toHaveCount(0)
 
   const darkResults = await new AxeBuilder({ page })
     .include('.settings-dialog')
     .analyze()
   expect(darkResults.violations).toEqual([])
 
-  await dialog.getByRole('button', { name: 'Reset all defaults' }).click()
-  await dialog.getByRole('button', { name: 'Save' }).click()
+  await dialog.getByRole('button', { name: 'Reset' }).click()
+  await dialog.getByRole('button', { name: 'Apply' }).click()
   await page.keyboard.press('Escape')
   await expect(dialog).toBeHidden()
   await expect(page.getByRole('button', { name: 'Settings' })).toBeVisible()
@@ -155,6 +155,12 @@ test('switches and creates managed sessions inside Settings', async ({
   page,
 }) => {
   await routeEmptyTelemetry(page)
+  await page.route('**/api/settings', route =>
+    route.fulfill({
+      status: 503,
+      body: 'Settings management is not available',
+    })
+  )
   let sessions = {
     managed: true,
     active: 'current.duckdb',
@@ -214,13 +220,13 @@ test('switches and creates managed sessions inside Settings', async ({
   const dialog = page.getByRole('dialog', { name: 'Settings' })
   await expect(dialog).toBeVisible()
   await expect(
+    dialog.getByRole('button', { name: 'Close settings' })
+  ).toHaveCount(0)
+  await expect(
     dialog.getByRole('button', { name: 'Close', exact: true })
-  ).toBeVisible()
-  await expect(dialog.getByRole('button', { name: 'Save' })).toHaveCount(0)
-
-  await dialog.getByRole('tab', { name: 'Network' }).click()
-  await expect(dialog.getByRole('button', { name: 'Save' })).toBeVisible()
-  await dialog.getByRole('tab', { name: 'Captures' }).click()
+  ).toHaveCount(0)
+  await expect(dialog.getByRole('button', { name: 'Apply' })).toHaveCount(0)
+  await expect(dialog.getByRole('button', { name: 'Reset' })).toHaveCount(0)
 
   await dialog.getByRole('button', { name: /checkout/ }).click()
   await expect(dialog).toBeHidden()
@@ -230,7 +236,8 @@ test('switches and creates managed sessions inside Settings', async ({
     dialog.getByRole('button', { name: /checkout/ })
   ).toHaveAttribute('aria-pressed', 'true')
 
-  await dialog.getByLabel('New capture name').fill('after-dinner')
-  await dialog.getByRole('button', { name: 'Start capture' }).click()
+  await dialog.getByRole('button', { name: 'New database' }).click()
+  await dialog.getByLabel('New database name').fill('after-dinner')
+  await dialog.getByRole('button', { name: 'Create database' }).click()
   await expect(dialog).toBeHidden()
 })

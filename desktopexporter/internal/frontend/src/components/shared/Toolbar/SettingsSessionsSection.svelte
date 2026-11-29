@@ -29,6 +29,13 @@
 </script>
 
 <script lang="ts">
+  import { tick } from 'svelte'
+  import { HugeiconsIcon } from '@hugeicons/svelte'
+  import {
+    Add01Icon,
+    Cancel01Icon,
+    Tick02Icon,
+  } from '@hugeicons/core-free-icons'
   import FieldErrorMessage from '@/components/shared/Detail/FieldErrorMessage.svelte'
   import FilterOption from './FilterOption.svelte'
   import type { DatabaseList } from '@/types/api-types'
@@ -37,92 +44,160 @@
     sessions,
     busy = false,
     errorMessage = '',
+    resetKey = 0,
     onSelect,
     onCreate,
+    onClearError,
   }: {
     sessions: DatabaseList
     busy?: boolean
     errorMessage?: string
+    resetKey?: number
     onSelect: (name: string) => Promise<void>
     onCreate: (name: string) => Promise<void>
+    onClearError?: () => void
   } = $props()
 
   const baseID = $props.id()
   const headingID = `${baseID}-heading`
   const newInputID = `${baseID}-new`
 
+  let creating = $state(false)
   let newName = $state('')
-  let activeName = $derived(sessions.active)
+  let inputElement = $state<HTMLInputElement | null>(null)
+  let triggerElement = $state<HTMLButtonElement | null>(null)
+
+  const trimmedNewName = $derived(newName.trim())
 
   $effect(() => {
-    if (activeName) {
-      newName = ''
-    }
+    void resetKey
+    creating = false
+    newName = ''
   })
 
-  async function submitNewSession() {
-    const trimmed = newName.trim()
-    if (busy || !trimmed) return
-    await onCreate(trimmed)
+  async function startCreating() {
+    if (busy) return
+    onClearError?.()
+    creating = true
+    await tick()
+    inputElement?.focus()
+  }
+
+  async function cancelCreating() {
+    if (busy) return
+    creating = false
+    newName = ''
+    onClearError?.()
+    await tick()
+    triggerElement?.focus()
+  }
+
+  function handleKeydown(event: KeyboardEvent) {
+    if (event.key !== 'Escape') return
+    event.preventDefault()
+    event.stopPropagation()
+    void cancelCreating()
   }
 
   async function handleSubmit(event: SubmitEvent) {
     event.preventDefault()
-    await submitNewSession()
+    if (busy || !trimmedNewName) return
+    await onCreate(trimmedNewName)
   }
 </script>
 
 <section class="settings-sessions" aria-labelledby={headingID}>
-  <h3 id={headingID} class="settings-sessions__heading">Capture files</h3>
-  <p class="settings-sessions__description">
-    Your active capture saves to disk automatically. Switch files or start a
-    fresh one.
-  </p>
+  <div class="settings-sessions__group">
+    <h3 id={headingID} class="settings-sessions__heading">Saved databases</h3>
 
-  <ul
-    class="filter-options settings-sessions__list"
-    aria-label="Saved captures"
-  >
-    {#each sessions.databases as entry (entry.name)}
-      <li>
-        <FilterOption
-          selected={entry.active}
-          disabled={busy}
-          onclick={() => void onSelect(entry.name)}
-        >
-          <span class="min-w-0 flex-1 truncate">
-            {displaySessionName(entry.name)}
-          </span>
-          <span class="shrink-0 font-sans text-sm text-subtle tabular-nums">
-            {formatBytes(entry.sizeBytes)}
-          </span>
-        </FilterOption>
-      </li>
-    {/each}
-  </ul>
-
-  <form class="settings-sessions__form input-surface" onsubmit={handleSubmit}>
-    <label for={newInputID} class="settings-sessions__label">
-      New capture:
-    </label>
-    <input
-      id={newInputID}
-      type="text"
-      class="input-surface__input min-w-0 w-full"
-      aria-label="New capture name"
-      placeholder="name"
-      bind:value={newName}
-      disabled={busy}
-    />
-    <button
-      type="submit"
-      class="btn btn-xs btn-ghost rounded-full px-3 font-normal text-primary"
-      aria-label="Start capture"
-      disabled={busy || !newName.trim()}
+    <ul
+      class="filter-options settings-sessions__list"
+      aria-label="Saved databases"
     >
-      Start
-    </button>
-  </form>
+      {#each sessions.databases as entry (entry.name)}
+        <li>
+          <FilterOption
+            selected={entry.active}
+            disabled={busy}
+            onclick={() => void onSelect(entry.name)}
+          >
+            <span class="min-w-0 flex-1 truncate">
+              {displaySessionName(entry.name)}
+            </span>
+            <span class="shrink-0 font-sans text-sm text-subtle tabular-nums">
+              {formatBytes(entry.sizeBytes)}
+            </span>
+          </FilterOption>
+        </li>
+      {/each}
+    </ul>
+
+    {#if creating}
+      <form class="settings-sessions__create" onsubmit={handleSubmit}>
+        <div class="settings-sessions__input input-surface">
+          <input
+            bind:this={inputElement}
+            id={newInputID}
+            type="text"
+            class="input-surface__input min-w-0 flex-1"
+            aria-label="New database name"
+            placeholder="Database name"
+            bind:value={newName}
+            disabled={busy}
+            onkeydown={handleKeydown}
+          />
+          <div class="settings-sessions__inline-actions">
+            <button
+              type="submit"
+              class="settings-sessions__inline-btn settings-sessions__inline-btn--confirm"
+              aria-label="Create database"
+              title="Create database"
+              disabled={busy || !trimmedNewName}
+            >
+              <HugeiconsIcon
+                icon={Tick02Icon}
+                size={16}
+                strokeWidth={1.75}
+                aria-hidden="true"
+              />
+            </button>
+            <button
+              type="button"
+              class="settings-sessions__inline-btn"
+              aria-label="Cancel new database"
+              title="Cancel"
+              disabled={busy}
+              onclick={() => void cancelCreating()}
+            >
+              <HugeiconsIcon
+                icon={Cancel01Icon}
+                size={16}
+                strokeWidth={1.5}
+                aria-hidden="true"
+              />
+            </button>
+          </div>
+        </div>
+      </form>
+    {:else}
+      <button
+        bind:this={triggerElement}
+        type="button"
+        class="filter-option item-state settings-sessions__add"
+        disabled={busy}
+        onclick={() => void startCreating()}
+      >
+        <HugeiconsIcon
+          icon={Add01Icon}
+          size={16}
+          strokeWidth={1.5}
+          class="shrink-0 text-subtle"
+          aria-hidden="true"
+        />
+        <span>New database</span>
+      </button>
+    {/if}
+  </div>
 
   {#if errorMessage}
     <FieldErrorMessage message={errorMessage} />
@@ -133,6 +208,10 @@
   @reference "../../../app.css";
 
   .settings-sessions {
+    @apply flex min-w-0 flex-col gap-3;
+  }
+
+  .settings-sessions__group {
     @apply flex min-w-0 flex-col gap-2;
   }
 
@@ -140,24 +219,54 @@
     @apply font-normal text-base-content;
   }
 
-  .settings-sessions__description {
-    @apply text-sm text-subtle;
-  }
-
   .settings-sessions__list {
     max-height: 14rem;
   }
 
-  .settings-sessions__form {
-    @apply grid grid-cols-[max-content_minmax(0,1fr)_auto] items-center gap-x-2 pr-1;
+  .settings-sessions__add {
+    @apply text-subtle;
   }
 
-  .settings-sessions__label {
-    @apply cursor-pointer pl-3 text-sm font-normal whitespace-nowrap;
-    color: var(--color-subtle);
+  .settings-sessions__add:hover:not(:disabled) {
+    @apply text-base-content;
   }
 
-  .settings-sessions__form :global(.btn:disabled) {
-    @apply bg-transparent text-muted;
+  .settings-sessions__create {
+    @apply flex min-w-0 items-center;
+  }
+
+  .settings-sessions__input {
+    @apply flex min-w-0 w-full items-center gap-1 pr-1.5 pl-3;
+  }
+
+  .settings-sessions__inline-actions {
+    @apply flex shrink-0 items-center gap-0.5;
+  }
+
+  .settings-sessions__inline-btn {
+    @apply inline-flex size-7 shrink-0 cursor-pointer items-center justify-center rounded-full border-0 bg-transparent text-subtle transition-colors;
+  }
+
+  .settings-sessions__inline-btn:hover:not(:disabled) {
+    background-color: var(--item-hover-bg);
+    color: var(--color-base-content);
+  }
+
+  .settings-sessions__inline-btn--confirm:not(:disabled) {
+    color: var(--color-primary);
+  }
+
+  .settings-sessions__inline-btn--confirm:hover:not(:disabled) {
+    background-color: color-mix(in srgb, var(--color-primary) 12%, transparent);
+    color: var(--color-primary);
+  }
+
+  .settings-sessions__inline-btn:disabled {
+    @apply cursor-default text-muted;
+  }
+
+  .settings-sessions__inline-btn:focus-visible {
+    outline: var(--focus-ring-width) solid var(--focus-ring-color);
+    outline-offset: var(--focus-ring-offset);
   }
 </style>

@@ -33,7 +33,7 @@ export const SETTING_LABELS: Record<SettingField, string> = {
   grpcPort: 'OTLP gRPC port',
   browserPort: 'Browser UI port',
   openBrowser: 'Open browser on startup',
-  dbMaxSize: 'Max capture size',
+  dbMaxSize: 'Max size',
   selfTelemetryEndpoint: 'Self-telemetry',
 }
 
@@ -276,59 +276,4 @@ export function buildSavedPayload(
   }
 
   return payload
-}
-
-export function formatRunningValue(
-  field: SettingField,
-  values: SettingsValues
-): string {
-  if (field === 'openBrowser') return values.openBrowser ? 'On' : 'Off'
-  if (field === 'selfTelemetryEndpoint') {
-    return values.selfTelemetryEndpoint || 'Off'
-  }
-  return String(values[field])
-}
-
-export function differsFromRunning(
-  field: SettingField,
-  draft: SettingsDraft,
-  snapshot: SettingsSnapshot
-): boolean {
-  const running = snapshot.effective
-  switch (field) {
-    case 'host':
-      return draft.host.trim() !== running.host
-    case 'httpPort':
-      return draft.httpPort.trim() !== String(running.httpPort)
-    case 'grpcPort':
-      return draft.grpcPort.trim() !== String(running.grpcPort)
-    case 'browserPort':
-      return draft.browserPort.trim() !== String(running.browserPort)
-    case 'openBrowser':
-      return draft.openBrowser !== running.openBrowser
-    case 'dbMaxSize':
-      return draft.dbMaxSize.trim() !== running.dbMaxSize
-    case 'selfTelemetryEndpoint':
-      return (
-        draft.selfTelemetryEndpoint.trim() !== running.selfTelemetryEndpoint
-      )
-  }
-}
-
-export function overrideNote(
-  field: SettingField,
-  draft: SettingsDraft,
-  snapshot: SettingsSnapshot
-): string {
-  const running = formatRunningValue(field, snapshot.effective)
-  const differs = differsFromRunning(field, draft, snapshot)
-  if (snapshot.sources[field] === 'flag') {
-    return differs
-      ? `Currently ${running} from a CLI flag. Saving updates the default when no flag is passed.`
-      : `Set to ${running} by a CLI flag for this run. Saving updates the default when no flag is passed.`
-  }
-  if (differs) {
-    return `Currently running: ${running}.`
-  }
-  return ''
 }

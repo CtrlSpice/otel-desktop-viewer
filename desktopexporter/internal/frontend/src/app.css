@@ -664,6 +664,12 @@ html[data-theme] .cm-completionDetail::before {
   background-color: var(--item-hover-bg);
 }
 
+/* Place bottom-right status indicators inward on circular buttons so they clearly belong to the icon. */
+.indicator--circle > .indicator-item.indicator-bottom {
+  --indicator-b: 22%;
+  --indicator-e: 22%;
+}
+
 .drawer-header-btn {
   @apply btn btn-circle btn-ghost btn-neutral btn-sm shrink-0 gap-0 border-transparent px-0 py-0 text-sm font-normal tracking-tight shadow-none;
   color: var(--color-subtle);
