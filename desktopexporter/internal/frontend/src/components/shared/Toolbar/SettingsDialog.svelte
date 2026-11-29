@@ -1,7 +1,8 @@
 <script lang="ts">
   import { untrack } from 'svelte'
   import { HugeiconsIcon } from '@hugeicons/svelte'
-  import { RubberDuckIcon, Telescope01Icon } from '@hugeicons/core-free-icons'
+  import { Rocket01Icon, RubberDuckIcon } from '@hugeicons/core-free-icons'
+  import { QuestionMarkIcon } from '@/icons'
   import Checkbox from '../Checkbox.svelte'
   import FieldErrorMessage from '../Detail/FieldErrorMessage.svelte'
   import PaneHeader, {
@@ -19,15 +20,18 @@
     buildSavedPayload,
     draftFromSnapshot,
     draftFromValues,
-    flagOverrideHint,
     hasNonDefaultValues,
     isDraftDirty,
+    isStorageUnit,
+    SETTING_HELP,
     SETTING_LABELS,
+    settingStateHint,
+    STORAGE_UNITS,
     validateSettingsDraft,
     type SettingsDraft,
   } from './settings-form'
 
-  type SettingsTab = 'databases' | 'viewer'
+  type SettingsTab = 'databases' | 'startup'
 
   let {
     element = $bindable<HTMLDialogElement | null>(null),
@@ -65,11 +69,12 @@
 
   const baseID = $props.id()
   const panelID = `${baseID}-panel`
-  const telemetryDescID = `${baseID}-telemetry-desc`
 
-  let activeTab = $state<SettingsTab>('viewer')
+  let activeTab = $state<SettingsTab>('startup')
   let tabChosen = $state(false)
   let sessionResetKey = $state(0)
+  let openHelp = $state<SettingField | null>(null)
+  let endpointTouched = $state(false)
   let hydratedSnapshot: SettingsSnapshot | null = null
 
   let draft = $state<SettingsDraft>({
@@ -78,7 +83,9 @@
     grpcPort: '4317',
     browserPort: '8000',
     openBrowser: true,
-    dbMaxSize: '2GB',
+    dbMaxSize: '2',
+    dbMaxSizeUnit: 'GB',
+    selfTelemetryEnabled: false,
     selfTelemetryEndpoint: '',
   })
 
@@ -95,9 +102,18 @@
       if (!userEdited) {
         draft = draftFromSnapshot(current)
         hydratedSnapshot = current
+        endpointTouched = false
       }
     })
   })
+
+  const hasTabs = $derived(Boolean(snapshot && sessions?.managed))
+  const showingDatabases = $derived(
+    Boolean(sessions?.managed && (!snapshot || activeTab === 'databases'))
+  )
+  const showingStartup = $derived(
+    Boolean(snapshot && (!sessions?.managed || activeTab === 'startup'))
+  )
 
   const errors = $derived(validateSettingsDraft(draft))
   const hasErrors = $derived(Object.keys(errors).length > 0)
@@ -106,29 +122,12 @@
   const canReset = $derived(
     snapshot ? hasNonDefaultValues(draft, snapshot.defaults) : false
   )
-  const databasesHasErrors = $derived(Boolean(errors.dbMaxSize))
-  const viewerHasErrors = $derived(
-    Boolean(
-      errors.host ||
-      errors.browserPort ||
-      errors.httpPort ||
-      errors.grpcPort ||
-      errors.selfTelemetryEndpoint
-    )
-  )
-  const otherTabErrorMessage = $derived(
-    activeTab === 'databases' && viewerHasErrors
-      ? 'Fix invalid fields on the Viewer tab before applying.'
-      : activeTab === 'viewer' && databasesHasErrors
-        ? 'Fix invalid fields on the Databases tab before applying.'
-        : ''
-  )
 
   $effect(() => {
     const managed = Boolean(sessions?.managed)
     untrack(() => {
       if (!tabChosen && !dirty) {
-        activeTab = managed ? 'databases' : 'viewer'
+        activeTab = managed ? 'databases' : 'startup'
       }
     })
   })
@@ -138,6 +137,7 @@
     if (!dialog) return
 
     let pointerDownOutside = false
+    let pointerPressed = false
 
     const isOutsideDialog = (event: MouseEvent) => {
       const rect = dialog.getBoundingClientRect()
@@ -149,52 +149,89 @@
       )
     }
 
+    const isInsideOpenHelp = (target: EventTarget | null) => {
+      if (!openHelp || !(target instanceof Node)) return false
+      const row = dialog.querySelector(`[data-help-row="${openHelp}"]`)
+      const note = document.getElementById(noteID(openHelp))
+      return Boolean(row?.contains(target) || note?.contains(target))
+    }
+
     const handleClose = () => {
       const current = snapshot
       if (current) {
         draft = draftFromSnapshot(current)
         hydratedSnapshot = current
       }
+      openHelp = null
+      endpointTouched = false
+      pointerPressed = false
       sessionResetKey += 1
       tabChosen = false
-      activeTab = sessions?.managed ? 'databases' : 'viewer'
+      activeTab = sessions?.managed ? 'databases' : 'startup'
       onClose?.()
     }
 
     const handlePointerDown = (event: MouseEvent) => {
+      pointerPressed = true
       pointerDownOutside =
         !supportsClosedBy && event.target === dialog && isOutsideDialog(event)
     }
 
-    const handleClickOutside = (event: MouseEvent) => {
-      const shouldClose =
-        !supportsClosedBy &&
-        pointerDownOutside &&
-        event.target === dialog &&
-        isOutsideDialog(event)
-      pointerDownOutside = false
-      if (shouldClose) dialog.close()
+    const handlePointerUp = () => {
+      if (!pointerPressed) return
+      queueMicrotask(() => {
+        if (!pointerPressed) return
+        pointerPressed = false
+        if (openHelp && !isInsideOpenHelp(document.activeElement)) {
+          openHelp = null
+        }
+      })
+    }
+
+    const handleFocusIn = (event: FocusEvent) => {
+      if (pointerPressed) return
+      if (openHelp && !isInsideOpenHelp(event.target)) {
+        openHelp = null
+      }
+    }
+
+    const handleClick = (event: MouseEvent) => {
+      pointerPressed = false
+      if (openHelp && !isInsideOpenHelp(event.target)) {
+        openHelp = null
+      }
+      if (!supportsClosedBy) {
+        const shouldClose =
+          pointerDownOutside &&
+          event.target === dialog &&
+          isOutsideDialog(event)
+        pointerDownOutside = false
+        if (shouldClose) dialog.close()
+      }
     }
 
     dialog.addEventListener('close', handleClose)
-    if (!supportsClosedBy) {
-      dialog.addEventListener('pointerdown', handlePointerDown)
-      dialog.addEventListener('click', handleClickOutside)
-    }
+    dialog.addEventListener('pointerdown', handlePointerDown)
+    window.addEventListener('pointerup', handlePointerUp)
+    window.addEventListener('pointercancel', handlePointerUp)
+    dialog.addEventListener('focusin', handleFocusIn)
+    dialog.addEventListener('click', handleClick)
 
     return () => {
       dialog.removeEventListener('close', handleClose)
-      if (!supportsClosedBy) {
-        dialog.removeEventListener('pointerdown', handlePointerDown)
-        dialog.removeEventListener('click', handleClickOutside)
-      }
+      dialog.removeEventListener('pointerdown', handlePointerDown)
+      window.removeEventListener('pointerup', handlePointerUp)
+      window.removeEventListener('pointercancel', handlePointerUp)
+      dialog.removeEventListener('focusin', handleFocusIn)
+      dialog.removeEventListener('click', handleClick)
     }
   })
 
   function selectTab(id: string) {
-    if ((id === 'databases' || id === 'viewer') && id !== activeTab) {
+    if ((id === 'databases' || id === 'startup') && id !== activeTab) {
       tabChosen = true
       activeTab = id
+      openHelp = null
       onClearSessionsError?.()
     }
   }
@@ -207,26 +244,43 @@
     return `${baseID}-${field}-err`
   }
 
-  function hintID(field: SettingField): string {
-    return `${baseID}-${field}-hint`
+  function noteID(field: SettingField): string {
+    return `${baseID}-${field}-note`
   }
 
-  function overrideID(field: SettingField): string {
-    return `${baseID}-${field}-override`
+  function visibleError(field: SettingField): string | undefined {
+    if (
+      field === 'selfTelemetryEndpoint' &&
+      draft.selfTelemetryEndpoint.trim() === '' &&
+      !endpointTouched
+    ) {
+      return undefined
+    }
+    return errors[field]
   }
 
-  function describedBy(
-    field: SettingField,
-    hasOverride: boolean,
-    hasHint: boolean,
-    extraID = ''
-  ): string | undefined {
+  function describedBy(field: SettingField): string {
     const ids: string[] = []
-    if (errors[field]) ids.push(errorID(field))
-    if (hasOverride) ids.push(overrideID(field))
-    if (hasHint) ids.push(hintID(field))
-    if (extraID) ids.push(extraID)
-    return ids.length > 0 ? ids.join(' ') : undefined
+    if (visibleError(field)) ids.push(errorID(field))
+    ids.push(noteID(field))
+    return ids.join(' ')
+  }
+
+  function toggleHelp(field: SettingField) {
+    openHelp = openHelp === field ? null : field
+  }
+
+  function handleDialogKeydown(event: KeyboardEvent) {
+    if (event.key !== 'Escape' || openHelp === null) return
+    event.preventDefault()
+    event.stopPropagation()
+    openHelp = null
+  }
+
+  function handleDialogCancel(event: Event) {
+    if (openHelp === null) return
+    event.preventDefault()
+    openHelp = null
   }
 
   function editDraft(mutate: () => void) {
@@ -237,6 +291,8 @@
   function resetToDefaults() {
     if (!snapshot || busy || loading) return
     draft = draftFromValues(snapshot.defaults)
+    openHelp = null
+    endpointTouched = false
     if (statusMessage) onClearStatus?.()
   }
 
@@ -247,11 +303,13 @@
     if (snapshot && snapshot !== previous) {
       draft = draftFromSnapshot(snapshot)
       hydratedSnapshot = snapshot
+      endpointTouched = false
     }
   }
 
   async function handleSubmit(event: SubmitEvent) {
     event.preventDefault()
+    if (draft.selfTelemetryEnabled) endpointTouched = true
     await submitDraft()
   }
 </script>
@@ -265,70 +323,95 @@
   />
 {/snippet}
 
-{#snippet viewerTabIcon()}
+{#snippet startupTabIcon()}
   <HugeiconsIcon
-    icon={Telescope01Icon}
+    icon={Rocket01Icon}
     size={16}
     strokeWidth={1.5}
     aria-hidden="true"
   />
 {/snippet}
 
-{#snippet fieldRow(
-  field: Exclude<SettingField, 'openBrowser'>,
+{#snippet helpButton(field: SettingField, label: string, hasState: boolean)}
+  {@const isOpen = openHelp === field}
+  <button
+    type="button"
+    class="settings-help btn btn-link btn-sm btn-circle no-underline"
+    aria-label={hasState
+      ? `About ${label}, running value differs`
+      : `About ${label}`}
+    aria-expanded={isOpen}
+    aria-controls={noteID(field)}
+    data-state={hasState ? '' : undefined}
+    onclick={() => toggleHelp(field)}
+  >
+    <QuestionMarkIcon class="h-[17px] w-[17px] shrink-0" aria-hidden="true" />
+  </button>
+{/snippet}
+
+{#snippet disclosureNote(
+  field: SettingField,
+  stateLine: string,
+  helpLine: string
+)}
+  {@const isOpen = openHelp === field}
+  <div id={noteID(field)} class="settings-note" hidden={!isOpen}>
+    {#if stateLine}
+      <p class="settings-hint text-primary">{stateLine}</p>
+    {/if}
+    {#if helpLine}
+      <p class="settings-hint text-base-content">{helpLine}</p>
+    {/if}
+  </div>
+{/snippet}
+
+{#snippet textFieldRow(
+  field: Exclude<SettingField, 'openBrowser' | 'dbMaxSize'>,
   value: string,
   onInput: (next: string) => void,
   numeric = false,
-  placeholder = '',
-  tabular = numeric,
-  hint = '',
-  extraDescribedBy = ''
+  tabular = numeric
 )}
   {#if snapshot}
-    {@const fieldError = errors[field]}
-    {@const overrideHint = flagOverrideHint(field, snapshot)}
-    <div class="settings-field">
+    {@const fieldError = visibleError(field)}
+    {@const stateLine = settingStateHint(field, snapshot)}
+    {@const helpLine = SETTING_HELP[field]}
+    <div class="settings-row" data-help-row={field}>
       <label class="settings-input-label" for={fieldID(field)}>
         {SETTING_LABELS[field]}
       </label>
-      <div class="input-surface settings-field__input">
+      <div class="input-surface settings-field__input settings-row__control">
         <input
           id={fieldID(field)}
           type="text"
           inputmode={numeric ? 'numeric' : undefined}
           aria-label={SETTING_LABELS[field]}
-          {placeholder}
           class="input-surface__input min-w-0 w-full"
           class:input-error={Boolean(fieldError)}
           class:tabular-nums={tabular}
           {value}
           aria-invalid={fieldError ? 'true' : undefined}
-          aria-describedby={describedBy(
-            field,
-            Boolean(overrideHint),
-            Boolean(hint),
-            extraDescribedBy
-          )}
+          aria-describedby={describedBy(field)}
           oninput={event => {
             const next = event.currentTarget.value
+            if (field === 'selfTelemetryEndpoint' && next.trim() !== '') {
+              endpointTouched = true
+            }
             editDraft(() => onInput(next))
+          }}
+          onblur={() => {
+            if (field === 'selfTelemetryEndpoint') endpointTouched = true
           }}
         />
       </div>
-      {#if fieldError || overrideHint || hint}
-        <div class="settings-field__meta">
-          {#if fieldError}
-            <FieldErrorMessage id={errorID(field)} message={fieldError} />
-          {/if}
-          {#if overrideHint}
-            <p id={overrideID(field)} class="settings-hint">{overrideHint}</p>
-          {/if}
-          {#if hint}
-            <p id={hintID(field)} class="settings-hint">{hint}</p>
-          {/if}
-        </div>
-      {/if}
+      {@render helpButton(field, SETTING_LABELS[field], Boolean(stateLine))}
     </div>
+    {@render disclosureNote(field, stateLine, helpLine)}
+    {#if fieldError}
+      <div class="settings-error">
+        <FieldErrorMessage id={errorID(field)} message={fieldError} />
+      </div>
+    {/if}
   {/if}
 {/snippet}
 
@@ -338,11 +421,13 @@
   aria-label="Settings"
   closedby="any"
   tabindex="-1"
+  onkeydown={handleDialogKeydown}
+  oncancel={handleDialogCancel}
 >
-  {#if snapshot}
+  {#if hasTabs}
     {@const tabs: PaneTab[] = [
       { id: 'databases', label: 'Databases', icon: databasesTabIcon },
-      { id: 'viewer', label: 'Viewer', icon: viewerTabIcon },
+      { id: 'startup', label: 'Startup', icon: startupTabIcon },
     ]}
     <PaneHeader
       mode="title-tabs"
@@ -360,11 +445,12 @@
 
   <div
     id={panelID}
-    role={snapshot ? 'tabpanel' : undefined}
-    aria-labelledby={snapshot ? paneTabID(panelID, activeTab) : undefined}
+    role={hasTabs ? 'tabpanel' : undefined}
+    aria-labelledby={hasTabs ? paneTabID(panelID, activeTab) : undefined}
     class="settings-dialog__body"
+    class:settings-dialog__body--databases={showingDatabases}
   >
-    {#if !snapshot && sessions?.managed && onSelectSession && onCreateSession}
+    {#if showingDatabases && sessions?.managed && onSelectSession && onCreateSession}
       <SettingsSessionsSection
         {sessions}
         {busy}
@@ -374,89 +460,141 @@
         onCreate={onCreateSession}
         onClearError={onClearSessionsError}
       />
-    {:else if snapshot && activeTab === 'databases'}
-      {#if sessions?.managed && onSelectSession && onCreateSession}
-        <SettingsSessionsSection
-          {sessions}
-          {busy}
-          errorMessage={sessionsError}
-          resetKey={sessionResetKey}
-          onSelect={onSelectSession}
-          onCreate={onCreateSession}
-          onClearError={onClearSessionsError}
-        />
-      {/if}
+    {:else if showingStartup && snapshot}
+      {@const dbSizeError = errors.dbMaxSize}
+      {@const dbSizeStateLine = settingStateHint('dbMaxSize', snapshot)}
+      {@const openBrowserStateLine = settingStateHint('openBrowser', snapshot)}
+      {@const telemetryStateLine = settingStateHint(
+        'selfTelemetryEndpoint',
+        snapshot
+      )}
       <form class="settings-form" onsubmit={event => void handleSubmit(event)}>
         <fieldset class="settings-section" disabled={busy}>
-          <legend class="sr-only">Databases</legend>
+          <legend class="sr-only">Startup</legend>
           <div class="settings-group">
-            <h3 class="settings-group__heading">Storage</h3>
-            {@render fieldRow(
-              'dbMaxSize',
-              draft.dbMaxSize,
-              next => {
-                draft.dbMaxSize = next
-              },
-              false,
-              '2GB',
-              true,
-              'Prunes oldest data above this limit on restart (e.g. 512MB, 2GB, or 0 for no limit).'
-            )}
-          </div>
-        </fieldset>
-      </form>
-    {:else if snapshot && activeTab === 'viewer'}
-      {@const openBrowserOverride = flagOverrideHint('openBrowser', snapshot)}
-      <form class="settings-form" onsubmit={event => void handleSubmit(event)}>
-        <fieldset class="settings-section" disabled={busy}>
-          <legend class="sr-only">Viewer</legend>
-          <div class="settings-group">
-            <h3 class="settings-group__heading">Network</h3>
-            {@render fieldRow(
+            {@render textFieldRow(
               'host',
               draft.host,
               next => {
                 draft.host = next
               },
-              false,
-              'localhost'
+              false
             )}
-            {@render fieldRow(
+            {@render textFieldRow(
               'browserPort',
               draft.browserPort,
               next => {
                 draft.browserPort = next
               },
-              true,
-              '8000'
+              true
             )}
-            {@render fieldRow(
+            {@render textFieldRow(
               'httpPort',
               draft.httpPort,
               next => {
                 draft.httpPort = next
               },
-              true,
-              '4318'
+              true
             )}
-            {@render fieldRow(
+            {@render textFieldRow(
               'grpcPort',
               draft.grpcPort,
               next => {
                 draft.grpcPort = next
               },
-              true,
-              '4317'
+              true
             )}
-            <div class="settings-checkbox-group">
-              <label class="settings-checkbox-row" class:cursor-pointer={!busy}>
-                <span>{SETTING_LABELS.openBrowser}</span>
+            <div class="settings-row" data-help-row="dbMaxSize">
+              <label class="settings-input-label" for={fieldID('dbMaxSize')}>
+                {SETTING_LABELS.dbMaxSize}
+              </label>
+              <div
+                class="input-surface settings-field__input settings-field__input--trailing settings-row__control"
+              >
+                <input
+                  id={fieldID('dbMaxSize')}
+                  type="text"
+                  inputmode="numeric"
+                  aria-label={SETTING_LABELS.dbMaxSize}
+                  class="input-surface__input min-w-0 w-full tabular-nums"
+                  class:input-error={Boolean(dbSizeError)}
+                  value={draft.dbMaxSize}
+                  aria-invalid={dbSizeError ? 'true' : undefined}
+                  aria-describedby={describedBy('dbMaxSize')}
+                  oninput={event => {
+                    const next = event.currentTarget.value
+                    editDraft(() => {
+                      draft.dbMaxSize = next
+                    })
+                  }}
+                />
+                <span class="relative inline-flex flex-none items-center">
+                  <select
+                    class="select page-size-select settings-unit"
+                    aria-label="Unit"
+                    value={draft.dbMaxSizeUnit}
+                    onchange={event => {
+                      const next = event.currentTarget.value
+                      if (isStorageUnit(next)) {
+                        editDraft(() => {
+                          draft.dbMaxSizeUnit = next
+                        })
+                      }
+                    }}
+                  >
+                    {#each STORAGE_UNITS as unit (unit)}
+                      <option value={unit}>{unit}</option>
+                    {/each}
+                  </select>
+                  <svg
+                    class="popover-indicator size-3 settings-unit__caret"
+                    viewBox="0 0 24 24"
+                    fill="none"
+                    stroke="currentColor"
+                    stroke-width="1.5"
+                    aria-hidden="true"
+                  >
+                    <path d="m6 9 6 6 6-6" />
+                  </svg>
+                </span>
+              </div>
+              {@render helpButton(
+                'dbMaxSize',
+                SETTING_LABELS.dbMaxSize,
+                Boolean(dbSizeStateLine)
+              )}
+            </div>
+            {@render disclosureNote(
+              'dbMaxSize',
+              dbSizeStateLine,
+              SETTING_HELP.dbMaxSize
+            )}
+            {#if dbSizeError}
+              <div class="settings-error">
+                <FieldErrorMessage
+                  id={errorID('dbMaxSize')}
+                  message={dbSizeError}
+                />
+              </div>
+            {/if}
+          </div>
+
+          <div class="settings-group settings-group--compact">
+            <div
+              class="settings-row settings-row--check"
+              data-help-row="openBrowser"
+            >
+              <label class="settings-input-label" for={fieldID('openBrowser')}>
+                {SETTING_LABELS.openBrowser}
+              </label>
+              <span class="settings-row__control settings-row__check">
                 <Checkbox
+                  id={fieldID('openBrowser')}
                   label={SETTING_LABELS.openBrowser}
                   checked={draft.openBrowser}
                   disabled={busy}
-                  describedBy={openBrowserOverride
-                    ? overrideID('openBrowser')
+                  describedBy={openBrowserStateLine
+                    ? noteID('openBrowser')
                     : undefined}
                   onchange={checked => {
                     editDraft(() => {
@@ -464,58 +602,94 @@
                     })
                   }}
                 />
-              </label>
-              {#if openBrowserOverride}
-                <p id={overrideID('openBrowser')} class="settings-hint">
-                  {openBrowserOverride}
-                </p>
+              </span>
+              {#if openBrowserStateLine}
+                {@render helpButton(
+                  'openBrowser',
+                  SETTING_LABELS.openBrowser,
+                  true
+                )}
               {/if}
             </div>
-          </div>
+            {#if openBrowserStateLine}
+              {@render disclosureNote('openBrowser', openBrowserStateLine, '')}
+            {/if}
 
-          <div class="settings-group">
-            <div class="settings-group__header">
-              <h3 class="settings-group__heading">Viewer telemetry</h3>
-              <p id={telemetryDescID} class="settings-hint">
-                Export the viewer's own traces and metrics to another OTLP/gRPC
-                collector.
-              </p>
+            <div
+              class="settings-row settings-row--check"
+              data-help-row={draft.selfTelemetryEnabled
+                ? undefined
+                : 'selfTelemetryEndpoint'}
+            >
+              <label
+                class="settings-input-label"
+                for={`${baseID}-selfTelemetryEnabled`}
+              >
+                Viewer telemetry
+              </label>
+              <span class="settings-row__control settings-row__check">
+                <Checkbox
+                  id={`${baseID}-selfTelemetryEnabled`}
+                  label="Viewer telemetry"
+                  checked={draft.selfTelemetryEnabled}
+                  disabled={busy}
+                  describedBy={!draft.selfTelemetryEnabled && telemetryStateLine
+                    ? noteID('selfTelemetryEndpoint')
+                    : undefined}
+                  onchange={checked => {
+                    editDraft(() => {
+                      draft.selfTelemetryEnabled = checked
+                    })
+                    endpointTouched = false
+                    if (openHelp === 'selfTelemetryEndpoint') {
+                      openHelp = null
+                    }
+                  }}
+                />
+              </span>
+              {#if !draft.selfTelemetryEnabled && telemetryStateLine}
+                {@render helpButton(
+                  'selfTelemetryEndpoint',
+                  'Viewer telemetry',
+                  true
+                )}
+              {/if}
             </div>
-            {@render fieldRow(
-              'selfTelemetryEndpoint',
-              draft.selfTelemetryEndpoint,
-              next => {
-                draft.selfTelemetryEndpoint = next
-              },
-              false,
-              'Off (e.g. localhost:4327)',
-              false,
-              '',
-              telemetryDescID
-            )}
+            {#if !draft.selfTelemetryEnabled && telemetryStateLine}
+              {@render disclosureNote(
+                'selfTelemetryEndpoint',
+                telemetryStateLine,
+                ''
+              )}
+            {/if}
+
+            {#if draft.selfTelemetryEnabled}
+              {@render textFieldRow(
+                'selfTelemetryEndpoint',
+                draft.selfTelemetryEndpoint,
+                next => {
+                  draft.selfTelemetryEndpoint = next
+                },
+                false
+              )}
+            {/if}
           </div>
         </fieldset>
       </form>
     {/if}
   </div>
 
-  {#if errorMessage || otherTabErrorMessage || statusMessage || snapshot?.restartRequired}
+  {#if showingStartup && (errorMessage || statusMessage)}
     <div class="settings-dialog__status">
       {#if errorMessage}
         <FieldErrorMessage message={errorMessage} />
-      {:else if otherTabErrorMessage}
-        <FieldErrorMessage message={otherTabErrorMessage} />
       {:else if statusMessage}
         <p class="text-subtle" role="status">{statusMessage}</p>
-      {:else if snapshot?.restartRequired}
-        <p class="text-subtle" role="status">
-          Restart the viewer to apply saved changes.
-        </p>
       {/if}
     </div>
   {/if}
 
-  {#if snapshot}
+  {#if showingStartup}
     <footer class="settings-dialog__footer">
       <div class="filter-actions settings-dialog__actions ml-auto">
         <button
@@ -548,7 +722,7 @@
     inset: 0;
     margin: auto;
     padding: 0;
-    width: min(34rem, calc(100vw - 2rem));
+    width: min(27.5rem, calc(100vw - 2rem));
     max-width: calc(100vw - 2rem);
     height: fit-content;
     max-height: min(44rem, calc(100dvh - 2rem));
@@ -571,14 +745,12 @@
   }
 
   .settings-dialog__body {
-    @apply flex min-h-0 flex-1 flex-col gap-5 overflow-y-auto px-4 py-3;
+    @apply flex min-h-0 flex-1 flex-col gap-4 overflow-y-auto px-4 py-3;
     overscroll-behavior: contain;
   }
 
-  @media (min-height: 32rem) {
-    .settings-dialog__body {
-      min-height: 17rem;
-    }
+  .settings-dialog__body--databases {
+    padding-bottom: 1rem;
   }
 
   .settings-dialog__status {
@@ -586,69 +758,172 @@
   }
 
   .settings-form {
-    @apply flex flex-col gap-5;
+    @apply flex flex-col gap-4;
   }
 
   .settings-section {
-    @apply m-0 flex flex-col gap-5 border-0 p-0;
+    @apply m-0 flex flex-col gap-4 border-0 p-0;
   }
 
   .settings-group {
     @apply flex min-w-0 flex-col gap-3;
   }
 
-  .settings-group__header {
-    @apply flex flex-col gap-1;
+  .settings-group--compact {
+    @apply gap-2;
   }
 
-  .settings-group__heading {
-    @apply text-sm font-normal text-base-content;
-  }
-
-  .settings-hint {
-    @apply text-xs leading-relaxed text-subtle;
-  }
-
-  .settings-field {
+  .settings-row {
     @apply grid min-w-0 items-center;
-    grid-template-columns: 9.5rem minmax(0, 1fr);
-    column-gap: 0.75rem;
-    row-gap: 0.25rem;
+    grid-template-columns: auto minmax(0, 1fr) calc(100% - 12.5rem - 0.75rem);
+  }
+
+  .settings-row--check {
+    min-height: 2.125rem;
   }
 
   .settings-input-label {
-    @apply cursor-pointer text-sm font-normal whitespace-nowrap text-base-content;
+    @apply cursor-pointer text-sm font-normal whitespace-nowrap text-subtle;
+    grid-column: 1;
+    grid-row: 1;
+    padding-left: 13px;
+    padding-right: 2px;
+  }
+
+  .settings-section:disabled .settings-input-label {
+    cursor: default;
+  }
+
+  .settings-row__control {
+    grid-column: 3;
+    grid-row: 1;
   }
 
   .settings-field__input {
-    @apply flex w-full items-center px-3;
+    @apply flex w-full items-center;
+    height: calc(var(--control-target-size) + 2px);
+    padding-left: 0.75rem;
+    padding-right: 0.75rem;
   }
 
-  .settings-field__meta {
+  .settings-field__input--trailing {
+    padding-right: 2px;
+    gap: 2px;
+  }
+
+  .settings-row__check {
+    display: flex;
+    justify-self: end;
+    align-items: center;
+    padding-right: 13px;
+  }
+
+  .settings-help {
     grid-column: 2;
-    @apply flex flex-col gap-1;
+    grid-row: 1;
+    justify-self: start;
+    margin: -6px 0 -6px -4px;
+    flex: none;
+    opacity: 0;
+    color: var(--color-muted);
+    background: transparent;
+    border: 0;
+    box-shadow: none;
+    text-decoration: none;
+    transition: none;
   }
 
-  .settings-checkbox-group {
-    @apply flex flex-col gap-1;
+  @media (hover: hover) {
+    .settings-row:hover .settings-help {
+      opacity: 1;
+    }
   }
 
-  .settings-checkbox-row {
-    @apply flex min-h-8 items-center justify-between gap-4;
+  @media (hover: none) {
+    .settings-help {
+      opacity: 1;
+    }
+  }
+
+  .settings-help:focus-visible,
+  .settings-help[aria-expanded='true'] {
+    opacity: 1;
+  }
+
+  .settings-help:hover,
+  .settings-help:focus-visible {
+    background: transparent;
+    border: 0;
+    text-decoration: none;
+  }
+
+  .settings-help:hover,
+  .settings-help[aria-expanded='true'] {
+    color: var(--color-base-content);
+  }
+
+  .settings-help[data-state] {
+    color: var(--color-primary);
+  }
+
+  .settings-note {
+    @apply flex flex-col gap-1 rounded-xl;
+    background-color: var(--color-highlight-low);
+    padding: 0.5rem 13px;
+    margin-top: -0.25rem;
+  }
+
+  .settings-note[hidden] {
+    display: none;
+  }
+
+  .settings-error {
+    padding-inline: 13px;
+    margin-top: -0.375rem;
+  }
+
+  .settings-hint {
+    @apply text-xs leading-relaxed;
+  }
+
+  .settings-unit {
+    appearance: none;
+    background-image: none;
+    border-radius: 9999px;
+    padding-left: 0.625rem;
+    padding-right: 1.625rem;
+    color: var(--color-base-content);
+  }
+
+  .settings-unit__caret {
+    position: absolute;
+    right: 0.625rem;
+    pointer-events: none;
   }
 
   @container (width < 26rem) {
-    .settings-field {
-      grid-template-columns: minmax(0, 1fr);
+    .settings-row:not(.settings-row--check) {
+      grid-template-columns: auto minmax(0, 1fr);
+      row-gap: 0.25rem;
     }
 
-    .settings-field__meta {
-      grid-column: 1;
+    .settings-row:not(.settings-row--check) .settings-row__control {
+      grid-column: 1 / -1;
+      grid-row: 2;
+    }
+
+    .settings-row--check {
+      grid-template-columns: auto minmax(0, 1fr) auto;
+    }
+
+    .settings-row--check .settings-row__control {
+      grid-column: 3;
+      grid-row: 1;
     }
   }
 
   .settings-dialog__footer {
-    @apply flex shrink-0 flex-wrap items-center justify-end gap-2 px-4 py-3;
+    @apply flex shrink-0 flex-wrap items-center justify-end gap-2 px-4 pt-1 pb-3;
   }
 
   .settings-dialog__actions {

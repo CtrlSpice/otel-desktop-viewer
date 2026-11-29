@@ -78,7 +78,7 @@ describe('SettingsButton', () => {
     ).not.toBeInTheDocument()
   })
 
-  it('opens settings modal, shows CLI flag override context, validates input, and saves updates', async () => {
+  it('opens startup settings without tabs when unmanaged, discloses help on demand, validates, and saves', async () => {
     const user = userEvent.setup()
     const savedSnapshot: SettingsSnapshot = {
       effective: { ...DEFAULTS, browserPort: 9090 },
@@ -115,12 +115,28 @@ describe('SettingsButton', () => {
     await user.click(trigger)
 
     expect(screen.getByRole('dialog', { name: 'Settings' })).toBeInTheDocument()
+    expect(screen.queryByRole('tab')).not.toBeInTheDocument()
+
+    // Help and state lines are hidden at rest until their ? button is opened.
+    const flagNoteText = 'Overridden by CLI flag (using 9090).'
+    expect(screen.getByText(flagNoteText)).not.toBeVisible()
     expect(
-      screen.getByText(
-        'Running with 9090 from a CLI flag. Edits apply when run without that flag.'
-      )
-    ).toBeInTheDocument()
-    expect(screen.getByLabelText('Collector endpoint')).toBeInTheDocument()
+      screen.queryByLabelText('Collector endpoint')
+    ).not.toBeInTheDocument()
+
+    const browserHelpBtn = screen.getByRole('button', {
+      name: 'About Browser UI port, running value differs',
+    })
+    await user.click(browserHelpBtn)
+    expect(browserHelpBtn).toHaveAttribute('aria-expanded', 'true')
+    expect(screen.getByText(flagNoteText)).toBeVisible()
+    expect(screen.getByText('Serves the web UI and viewer API.')).toBeVisible()
+
+    // Escape closes the open note without closing the dialog.
+    await user.keyboard('{Escape}')
+    expect(browserHelpBtn).toHaveAttribute('aria-expanded', 'false')
+    expect(screen.getByText(flagNoteText)).not.toBeVisible()
+    expect(screen.getByRole('dialog', { name: 'Settings' })).toBeInTheDocument()
 
     const browserPortInput = screen.getByLabelText('Browser UI port')
     const applyButton = screen.getByRole('button', { name: 'Apply' })
@@ -129,26 +145,20 @@ describe('SettingsButton', () => {
     // Colliding port triggers inline error and disables Apply without hitting backend.
     await user.clear(browserPortInput)
     await user.type(browserPortInput, '4318')
+    expect(
+      screen.getByText('Already used by Browser UI port.')
+    ).toBeInTheDocument()
     expect(applyButton).toBeDisabled()
     expect(updateSpy).not.toHaveBeenCalled()
 
     await user.clear(browserPortInput)
     await user.type(browserPortInput, '8085')
-    await user.click(screen.getByRole('tab', { name: 'Databases' }))
-    const maxSizeInput = screen.getByLabelText('Max size')
-    await user.clear(maxSizeInput)
-    await user.type(maxSizeInput, 'bad')
-    await user.click(screen.getByRole('tab', { name: 'Viewer' }))
-    expect(
-      screen.getByText(
-        'Fix invalid fields on the Databases tab before applying.'
-      )
-    ).toBeInTheDocument()
-    expect(applyButton).toBeDisabled()
 
-    await user.click(screen.getByRole('tab', { name: 'Databases' }))
-    await user.clear(screen.getByLabelText('Max size'))
-    await user.type(screen.getByLabelText('Max size'), '512MB')
+    const sizeInput = screen.getByLabelText('Storage limit')
+    const unitSelect = screen.getByLabelText('Unit')
+    await user.clear(sizeInput)
+    await user.type(sizeInput, '512')
+    await user.selectOptions(unitSelect, 'MB')
 
     expect(applyButton).toBeEnabled()
     await user.click(applyButton)
@@ -175,6 +185,50 @@ describe('SettingsButton', () => {
       expect(updateSpy).toHaveBeenNthCalledWith(2, {}, expect.any(AbortSignal))
     )
     expect(screen.getByRole('button', { name: 'Settings' })).toBeInTheDocument()
+  })
+
+  it('toggles Collector endpoint field from Viewer telemetry checkbox and preserves Tab order into ?', async () => {
+    const user = userEvent.setup()
+    vi.spyOn(telemetryAPI, 'getSettings').mockResolvedValue(initialSnapshot)
+    vi.spyOn(telemetryAPI, 'listDatabases').mockResolvedValue(managedInitial)
+
+    renderWithContexts(SettingsButton)
+    await user.click(await screen.findByRole('button', { name: 'Settings' }))
+
+    // Both Databases and Startup tabs exist when managed sessions and settings are available.
+    expect(screen.getByRole('tab', { name: 'Databases' })).toHaveAttribute(
+      'aria-selected',
+      'true'
+    )
+    expect(
+      screen.queryByRole('button', { name: 'Apply' })
+    ).not.toBeInTheDocument()
+
+    await user.click(screen.getByRole('tab', { name: 'Startup' }))
+    expect(screen.getByRole('button', { name: 'Apply' })).toBeInTheDocument()
+
+    const hostInput = screen.getByLabelText('Host')
+    hostInput.focus()
+    await user.tab()
+    expect(screen.getByRole('button', { name: 'About Host' })).toHaveFocus()
+
+    const telemetryCheckbox = screen.getByRole('checkbox', {
+      name: 'Viewer telemetry',
+    })
+    expect(telemetryCheckbox).not.toBeChecked()
+    await user.click(telemetryCheckbox)
+    expect(telemetryCheckbox).toBeChecked()
+    const endpointInput = screen.getByLabelText('Collector endpoint')
+    expect(endpointInput).toBeInTheDocument()
+    expect(endpointInput).not.toHaveAttribute('placeholder')
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Apply' })).toBeDisabled()
+
+    await user.click(endpointInput)
+    await user.tab()
+    expect(await screen.findByRole('alert')).toHaveTextContent(
+      'Enter a host:port (like localhost:4327) or http(s) URL.'
+    )
   })
 
   it('surfaces save errors cleanly and aborts in-flight requests on unmount', async () => {
@@ -309,12 +363,11 @@ describe('SettingsButton', () => {
       'session dir unavailable'
     )
 
-    await user.click(screen.getByRole('button', { name: 'New database' }))
     await user.type(
       screen.getByRole('textbox', { name: 'New database name' }),
       'incident'
     )
-    await user.click(screen.getByRole('button', { name: 'Create database' }))
+    await user.click(screen.getByRole('button', { name: 'Create' }))
     await waitFor(() =>
       expect(createSpy).toHaveBeenCalledWith(
         'incident',

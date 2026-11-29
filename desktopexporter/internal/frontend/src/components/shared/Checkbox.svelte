@@ -3,6 +3,7 @@
   import { Tick02Icon, MinusSignIcon } from '@hugeicons/core-free-icons'
 
   let {
+    id,
     label,
     checked,
     indeterminate = false,
@@ -10,6 +11,7 @@
     describedBy,
     onchange,
   }: {
+    id?: string
     label: string
     checked: boolean
     indeterminate?: boolean
@@ -21,6 +23,7 @@
 
 <span class="selection-checkbox" class:selection-checkbox--disabled={disabled}>
   <input
+    {id}
     type="checkbox"
     aria-label={label}
     aria-describedby={describedBy || undefined}

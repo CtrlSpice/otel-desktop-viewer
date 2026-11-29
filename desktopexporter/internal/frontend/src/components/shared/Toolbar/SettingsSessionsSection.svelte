@@ -29,13 +29,8 @@
 </script>
 
 <script lang="ts">
-  import { tick } from 'svelte'
   import { HugeiconsIcon } from '@hugeicons/svelte'
-  import {
-    Add01Icon,
-    Cancel01Icon,
-    Tick02Icon,
-  } from '@hugeicons/core-free-icons'
+  import { Add01Icon } from '@hugeicons/core-free-icons'
   import FieldErrorMessage from '@/components/shared/Detail/FieldErrorMessage.svelte'
   import FilterOption from './FilterOption.svelte'
   import type { DatabaseList } from '@/types/api-types'
@@ -59,46 +54,18 @@
   } = $props()
 
   const baseID = $props.id()
-  const headingID = `${baseID}-heading`
+  const savedHeadingID = `${baseID}-saved-heading`
+  const newHeadingID = `${baseID}-new-heading`
   const newInputID = `${baseID}-new`
   const errorID = `${baseID}-err`
 
-  let creating = $state(false)
   let newName = $state('')
-  let inputElement = $state<HTMLInputElement | null>(null)
-  let triggerElement = $state<HTMLButtonElement | null>(null)
-
   const trimmedNewName = $derived(newName.trim())
 
   $effect(() => {
     void resetKey
-    creating = false
     newName = ''
   })
-
-  async function startCreating() {
-    if (busy) return
-    onClearError?.()
-    creating = true
-    await tick()
-    inputElement?.focus()
-  }
-
-  async function cancelCreating() {
-    if (busy) return
-    creating = false
-    newName = ''
-    onClearError?.()
-    await tick()
-    triggerElement?.focus()
-  }
-
-  function handleKeydown(event: KeyboardEvent) {
-    if (event.key !== 'Escape') return
-    event.preventDefault()
-    event.stopPropagation()
-    void cancelCreating()
-  }
 
   async function handleSubmit(event: SubmitEvent) {
     event.preventDefault()
@@ -107,9 +74,11 @@
   }
 </script>
 
-<section class="settings-sessions" aria-labelledby={headingID}>
+<section class="settings-sessions" aria-labelledby={savedHeadingID}>
   <div class="settings-sessions__group">
-    <h3 id={headingID} class="settings-sessions__heading">Saved databases</h3>
+    <h3 id={savedHeadingID} class="settings-sessions__heading">
+      Saved databases
+    </h3>
 
     {#if sessions.databases.length > 0}
       <ul
@@ -119,6 +88,7 @@
         {#each sessions.databases as entry (entry.name)}
           <li>
             <FilterOption
+              class="settings-sessions__option"
               selected={entry.active}
               disabled={busy}
               onclick={() => void onSelect(entry.name)}
@@ -126,7 +96,11 @@
               <span class="min-w-0 flex-1 truncate">
                 {displaySessionName(entry.name)}
               </span>
-              <span class="shrink-0 font-sans text-sm text-subtle tabular-nums">
+              <span
+                class="shrink-0 font-sans text-sm tabular-nums"
+                class:text-base-content={entry.active}
+                class:text-subtle={!entry.active}
+              >
                 {formatBytes(entry.sizeBytes)}
               </span>
             </FilterOption>
@@ -134,154 +108,133 @@
         {/each}
       </ul>
     {:else}
-      <p class="text-sm text-subtle">No saved databases yet.</p>
+      <p class="settings-sessions__empty text-sm text-subtle">
+        No saved databases yet.
+      </p>
     {/if}
+  </div>
 
-    {#if creating}
-      <form class="settings-sessions__create" onsubmit={handleSubmit}>
-        <div class="settings-sessions__input input-surface">
+  <div
+    class="settings-sessions__group"
+    role="group"
+    aria-labelledby={newHeadingID}
+  >
+    <h3 id={newHeadingID} class="settings-sessions__heading">New database</h3>
+
+    <form class="settings-sessions__create" onsubmit={handleSubmit}>
+      <div class="settings-sessions__row">
+        <div class="input-surface settings-sessions__input">
           <input
-            bind:this={inputElement}
             id={newInputID}
             type="text"
-            class="input-surface__input min-w-0 flex-1"
+            class="input-surface__input min-w-0 w-full"
             aria-label="New database name"
-            placeholder="Database name"
             bind:value={newName}
             disabled={busy}
             aria-invalid={errorMessage ? 'true' : undefined}
             aria-describedby={errorMessage ? errorID : undefined}
-            onkeydown={handleKeydown}
             oninput={() => {
               if (errorMessage) onClearError?.()
             }}
           />
-          <div class="settings-sessions__inline-actions">
-            <button
-              type="submit"
-              class="settings-sessions__inline-btn settings-sessions__inline-btn--confirm"
-              aria-label="Create database"
-              title="Create database"
-              disabled={busy || !trimmedNewName}
-              onkeydown={handleKeydown}
-            >
-              <HugeiconsIcon
-                icon={Tick02Icon}
-                size={16}
-                strokeWidth={1.75}
-                aria-hidden="true"
-              />
-            </button>
-            <button
-              type="button"
-              class="settings-sessions__inline-btn"
-              aria-label="Cancel new database"
-              title="Cancel"
-              disabled={busy}
-              onkeydown={handleKeydown}
-              onclick={() => void cancelCreating()}
-            >
-              <HugeiconsIcon
-                icon={Cancel01Icon}
-                size={16}
-                strokeWidth={1.5}
-                aria-hidden="true"
-              />
-            </button>
-          </div>
         </div>
-      </form>
-    {:else}
-      <button
-        bind:this={triggerElement}
-        type="button"
-        class="filter-option item-state settings-sessions__add"
-        disabled={busy}
-        onclick={() => void startCreating()}
-      >
-        <HugeiconsIcon
-          icon={Add01Icon}
-          size={16}
-          strokeWidth={1.5}
-          class="shrink-0 text-subtle"
-          aria-hidden="true"
-        />
-        <span>New database</span>
-      </button>
-    {/if}
+        <span class="filter-actions p-0 settings-sessions__create-actions">
+          <button
+            type="submit"
+            class="btn btn-sm border-0 shadow-none rounded-full gap-1.5 px-3.5 settings-sessions__create-btn"
+            disabled={busy || !trimmedNewName}
+          >
+            <HugeiconsIcon
+              icon={Add01Icon}
+              size={16}
+              strokeWidth={1.5}
+              aria-hidden="true"
+            />
+            <span>Create</span>
+          </button>
+        </span>
+      </div>
+      {#if errorMessage}
+        <div class="settings-sessions__error">
+          <FieldErrorMessage id={errorID} message={errorMessage} />
+        </div>
+      {/if}
+    </form>
   </div>
-
-  {#if errorMessage}
-    <FieldErrorMessage
-      id={creating ? errorID : undefined}
-      message={errorMessage}
-    />
-  {/if}
 </section>
 
 <style lang="postcss">
   @reference "../../../app.css";
 
   .settings-sessions {
-    @apply flex min-w-0 flex-col gap-3;
+    @apply flex min-w-0 flex-col gap-4;
   }
 
   .settings-sessions__group {
-    @apply flex min-w-0 flex-col gap-2;
+    @apply flex min-w-0 flex-col gap-3;
   }
 
   .settings-sessions__heading {
-    @apply font-normal text-base-content;
+    @apply text-sm font-normal text-base-content;
+    padding-left: 13px;
+  }
+
+  .settings-sessions__empty {
+    padding-inline: 13px;
   }
 
   .settings-sessions__list {
     max-height: 14rem;
   }
 
-  .settings-sessions__add {
-    @apply text-subtle;
-  }
-
-  .settings-sessions__add:hover:not(:disabled) {
-    @apply text-base-content;
+  .settings-sessions__list :global(.settings-sessions__option) {
+    padding-inline: 13px;
   }
 
   .settings-sessions__create {
+    @apply flex min-w-0 flex-col gap-3;
+  }
+
+  .settings-sessions__row {
     @apply flex min-w-0 items-center;
+    gap: 0.5rem;
   }
 
   .settings-sessions__input {
-    @apply flex min-w-0 w-full items-center gap-1 pr-1.5 pl-3;
+    @apply flex min-w-0 flex-1 items-center;
+    height: calc(var(--control-target-size) + 2px);
+    padding-inline: 0.75rem;
   }
 
-  .settings-sessions__inline-actions {
-    @apply flex shrink-0 items-center gap-0.5;
+  .settings-sessions__create-actions {
+    @apply shrink-0;
+    padding: 0;
   }
 
-  .settings-sessions__inline-btn {
-    @apply inline-flex size-7 shrink-0 cursor-pointer items-center justify-center rounded-full border-0 bg-transparent text-subtle transition-colors;
-  }
-
-  .settings-sessions__inline-btn:hover:not(:disabled) {
-    background-color: var(--item-hover-bg);
-    color: var(--color-base-content);
-  }
-
-  .settings-sessions__inline-btn--confirm:not(:disabled) {
+  .settings-sessions__create-actions :global(.settings-sessions__create-btn) {
+    height: calc(var(--control-target-size) + 2px);
+    min-height: calc(var(--control-target-size) + 2px);
+    background-color: var(--color-highlight-low);
     color: var(--color-primary);
+    --btn-noise: none;
   }
 
-  .settings-sessions__inline-btn--confirm:hover:not(:disabled) {
-    background-color: color-mix(in srgb, var(--color-primary) 12%, transparent);
-    color: var(--color-primary);
+  @media (hover: hover) {
+    .settings-sessions__create-actions
+      :global(.settings-sessions__create-btn:hover:not(:disabled)) {
+      background-color: var(--color-highlight-med);
+    }
   }
 
-  .settings-sessions__inline-btn:disabled {
-    @apply cursor-default text-muted;
+  .settings-sessions__create-actions
+    :global(.settings-sessions__create-btn:disabled) {
+    background-color: var(--color-highlight-low);
+    color: var(--color-muted);
+    opacity: 1;
   }
 
-  .settings-sessions__inline-btn:focus-visible {
-    outline: var(--focus-ring-width) solid var(--focus-ring-color);
-    outline-offset: var(--focus-ring-offset);
+  .settings-sessions__error {
+    padding-inline: 13px;
+    margin-top: -0.375rem;
   }
 </style>

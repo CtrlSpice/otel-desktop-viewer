@@ -38,7 +38,7 @@ describe('SettingsSessionsSection', () => {
     expect(formatBytes(999999)).toBe('1.0 MB')
   })
 
-  it('lists saved sessions with active selection and creates a new database inline', async () => {
+  it('lists saved sessions with active selection and creates a new database directly', async () => {
     const user = userEvent.setup()
     const onSelect = vi.fn().mockResolvedValue(undefined)
     const onCreate = vi.fn().mockResolvedValue(undefined)
@@ -56,61 +56,35 @@ describe('SettingsSessionsSection', () => {
     await user.click(screen.getByRole('button', { name: /checkout/ }))
     expect(onSelect).toHaveBeenCalledWith('checkout.duckdb')
 
-    await user.click(screen.getByRole('button', { name: 'New database' }))
     const input = screen.getByRole('textbox', { name: 'New database name' })
-    expect(input).toHaveFocus()
-    expect(
-      screen.getByRole('button', { name: 'Create database' })
-    ).toBeDisabled()
+    expect(input).not.toHaveAttribute('placeholder')
+    const createButton = screen.getByRole('button', { name: 'Create' })
+    expect(createButton).toBeDisabled()
 
     await user.type(input, '  after-dinner  ')
-    const createButton = screen.getByRole('button', { name: 'Create database' })
     expect(createButton).toBeEnabled()
     await user.click(createButton)
     expect(onCreate).toHaveBeenCalledWith('after-dinner')
   })
 
-  it('cancels inline database creation on Escape or Cancel', async () => {
+  it('submits new database on Enter and clears errors on input', async () => {
     const user = userEvent.setup()
     const onCreate = vi.fn().mockResolvedValue(undefined)
     const onClearError = vi.fn()
 
     render(SettingsSessionsSection, {
       sessions: sessionsFixture,
+      errorMessage: 'already exists',
       onSelect: vi.fn().mockResolvedValue(undefined),
       onCreate,
       onClearError,
     })
 
-    await user.click(screen.getByRole('button', { name: 'New database' }))
     const input = screen.getByRole('textbox', { name: 'New database name' })
-    await user.type(input, 'scratch{Escape}')
-
-    expect(
-      screen.queryByRole('textbox', { name: 'New database name' })
-    ).not.toBeInTheDocument()
-    expect(screen.getByRole('button', { name: 'New database' })).toHaveFocus()
-
-    await user.click(screen.getByRole('button', { name: 'New database' }))
-    await user.type(
-      screen.getByRole('textbox', { name: 'New database name' }),
-      'x'
-    )
-    screen.getByRole('button', { name: 'Create database' }).focus()
-    await user.keyboard('{Escape}')
-    expect(
-      screen.queryByRole('textbox', { name: 'New database name' })
-    ).not.toBeInTheDocument()
-
-    await user.click(screen.getByRole('button', { name: 'New database' }))
-    await user.click(
-      screen.getByRole('button', { name: 'Cancel new database' })
-    )
-    expect(
-      screen.queryByRole('textbox', { name: 'New database name' })
-    ).not.toBeInTheDocument()
-    expect(onCreate).not.toHaveBeenCalled()
+    expect(input).toHaveAttribute('aria-invalid', 'true')
+    await user.type(input, 'scratch{Enter}')
     expect(onClearError).toHaveBeenCalled()
+    expect(onCreate).toHaveBeenCalledWith('scratch')
   })
 
   it('shows empty state when there are no saved databases', () => {
@@ -122,7 +96,7 @@ describe('SettingsSessionsSection', () => {
 
     expect(screen.getByText('No saved databases yet.')).toBeInTheDocument()
     expect(
-      screen.getByRole('button', { name: 'New database' })
+      screen.getByRole('textbox', { name: 'New database name' })
     ).toBeInTheDocument()
   })
 
@@ -136,7 +110,7 @@ describe('SettingsSessionsSection', () => {
     })
 
     expect(screen.getByRole('alert')).toHaveTextContent('already exists')
-    expect(screen.getByRole('button', { name: 'New database' })).toBeDisabled()
+    expect(screen.getByRole('button', { name: 'Create' })).toBeDisabled()
     expect(screen.getByRole('button', { name: /checkout/ })).toBeDisabled()
   })
 })

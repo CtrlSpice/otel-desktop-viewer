@@ -4,9 +4,13 @@ import {
   draftFromSnapshot,
   draftFromValues,
   flagOverrideHint,
+  formatDBMaxSize,
   formatSettingValue,
   hasNonDefaultValues,
   isDraftDirty,
+  parseDBMaxSize,
+  SETTING_HELP,
+  settingStateHint,
   validateSettingsDraft,
 } from './settings-form'
 import type { SettingsSnapshot, SettingsValues } from '@/types/api-types'
@@ -65,7 +69,9 @@ describe('settings-form', () => {
       grpcPort: '4317',
       browserPort: '8090',
       openBrowser: false,
-      dbMaxSize: '2GB',
+      dbMaxSize: '2',
+      dbMaxSizeUnit: 'GB',
+      selfTelemetryEnabled: false,
       selfTelemetryEndpoint: '',
     })
     expect(isDraftDirty(draft, snapshot)).toBe(false)
@@ -82,6 +88,58 @@ describe('settings-form', () => {
     const reset = draftFromValues(DEFAULTS)
     expect(hasNonDefaultValues(reset, DEFAULTS)).toBe(false)
     expect(buildSavedPayload(reset, DEFAULTS)).toEqual({})
+  })
+
+  it('parses legacy B and KB sizes up to whole MB while keeping 0 as no limit', () => {
+    expect(parseDBMaxSize('0')).toEqual({ value: '0', unit: 'GB' })
+    expect(parseDBMaxSize('0B')).toEqual({ value: '0', unit: 'GB' })
+    expect(parseDBMaxSize('500B')).toEqual({ value: '1', unit: 'MB' })
+    expect(parseDBMaxSize('1024KB')).toEqual({ value: '1', unit: 'MB' })
+    expect(parseDBMaxSize('1025KB')).toEqual({ value: '2', unit: 'MB' })
+    expect(parseDBMaxSize('512MB')).toEqual({ value: '512', unit: 'MB' })
+    expect(parseDBMaxSize('3TB')).toEqual({ value: '3', unit: 'TB' })
+
+    expect(formatDBMaxSize('0', 'MB')).toBe('0')
+    expect(formatDBMaxSize('512', 'MB')).toBe('512MB')
+
+    const legacySnapshot = makeSnapshot({ saved: { dbMaxSize: '500B' } })
+    const legacyDraft = draftFromSnapshot(legacySnapshot)
+    expect(legacyDraft.dbMaxSize).toBe('1')
+    expect(legacyDraft.dbMaxSizeUnit).toBe('MB')
+    expect(isDraftDirty(legacyDraft, legacySnapshot)).toBe(false)
+    expect(hasNonDefaultValues(legacyDraft, DEFAULTS)).toBe(true)
+
+    const zeroSnapshot = makeSnapshot({ saved: { dbMaxSize: '0' } })
+    const zeroDraft = draftFromSnapshot(zeroSnapshot)
+    expect(zeroDraft.dbMaxSize).toBe('0')
+    expect(
+      isDraftDirty({ ...zeroDraft, dbMaxSizeUnit: 'MB' }, zeroSnapshot)
+    ).toBe(false)
+    expect(buildSavedPayload(zeroDraft, DEFAULTS).dbMaxSize).toBe('0')
+  })
+
+  it('tracks selfTelemetryEnabled and compares effective endpoint strings', () => {
+    const withEndpoint = makeSnapshot({
+      saved: { selfTelemetryEndpoint: 'localhost:4327' },
+    })
+    const draft = draftFromSnapshot(withEndpoint)
+    expect(draft.selfTelemetryEnabled).toBe(true)
+    expect(draft.selfTelemetryEndpoint).toBe('localhost:4327')
+    expect(isDraftDirty(draft, withEndpoint)).toBe(false)
+
+    const disabled = { ...draft, selfTelemetryEnabled: false }
+    expect(isDraftDirty(disabled, withEndpoint)).toBe(true)
+    expect(hasNonDefaultValues(disabled, DEFAULTS)).toBe(false)
+    expect(buildSavedPayload(disabled, DEFAULTS)).toEqual({})
+
+    const enabledEmpty = {
+      ...draftFromValues(DEFAULTS),
+      selfTelemetryEnabled: true,
+      selfTelemetryEndpoint: '   ',
+    }
+    expect(validateSettingsDraft(enabledEmpty).selfTelemetryEndpoint).toBe(
+      'Enter a host:port (like localhost:4327) or http(s) URL.'
+    )
   })
 
   it('validates hosts, distinct ports, store sizes, and self-telemetry endpoints', () => {
@@ -106,49 +164,64 @@ describe('settings-form', () => {
     expect(portRange.browserPort).toBeDefined()
 
     const collision = validateSettingsDraft({ ...base, browserPort: '4318' })
-    expect(collision.browserPort).toBeDefined()
-    expect(collision.httpPort).toBeDefined()
+    expect(collision.browserPort).toBeUndefined()
+    expect(collision.httpPort).toBe('Already used by Browser UI port.')
     expect(collision.grpcPort).toBeUndefined()
 
-    expect(validateSettingsDraft({ ...base, dbMaxSize: '512MB' })).toEqual({})
+    const grpcCollision = validateSettingsDraft({ ...base, grpcPort: '4318' })
+    expect(grpcCollision.httpPort).toBeUndefined()
+    expect(grpcCollision.grpcPort).toBe('Already used by OTLP HTTP port.')
+
+    expect(SETTING_HELP.selfTelemetryEndpoint).toBe(
+      'Exports viewer traces and metrics (e.g. localhost:4327).'
+    )
+
+    expect(
+      validateSettingsDraft({ ...base, dbMaxSize: '512', dbMaxSizeUnit: 'MB' })
+    ).toEqual({})
     expect(validateSettingsDraft({ ...base, dbMaxSize: '0' })).toEqual({})
     expect(
       validateSettingsDraft({ ...base, dbMaxSize: 'lots' }).dbMaxSize
+    ).toBeDefined()
+    expect(
+      validateSettingsDraft({
+        ...base,
+        dbMaxSize: '9999999999',
+        dbMaxSizeUnit: 'TB',
+      }).dbMaxSize
     ).toBeDefined()
 
     expect(
       validateSettingsDraft({
         ...base,
+        selfTelemetryEnabled: true,
         selfTelemetryEndpoint: 'http://localhost:4327',
       })
     ).toEqual({})
     expect(
       validateSettingsDraft({
         ...base,
+        selfTelemetryEnabled: true,
         selfTelemetryEndpoint: '[::1]:4327',
       })
     ).toEqual({})
     expect(
       validateSettingsDraft({
         ...base,
+        selfTelemetryEnabled: true,
         selfTelemetryEndpoint: 'ftp://bad:4327',
       }).selfTelemetryEndpoint
     ).toBeDefined()
     expect(
       validateSettingsDraft({
         ...base,
-        dbMaxSize: '9999999999TB',
-      }).dbMaxSize
-    ).toBeDefined()
-    expect(
-      validateSettingsDraft({
-        ...base,
+        selfTelemetryEnabled: true,
         selfTelemetryEndpoint: 'not-an-endpoint',
       }).selfTelemetryEndpoint
     ).toBeDefined()
   })
 
-  it('formats active values and builds CLI flag override hints', () => {
+  it('formats active values and builds flag and restart state hints', () => {
     const snapshot = makeSnapshot({
       effective: {
         ...DEFAULTS,
@@ -156,8 +229,9 @@ describe('settings-form', () => {
         openBrowser: false,
         selfTelemetryEndpoint: '',
       },
+      saved: { host: '127.0.0.1' },
       sources: {
-        host: 'default',
+        host: 'file',
         httpPort: 'default',
         grpcPort: 'default',
         browserPort: 'flag',
@@ -165,6 +239,8 @@ describe('settings-form', () => {
         dbMaxSize: 'default',
         selfTelemetryEndpoint: 'default',
       },
+      restartRequired: true,
+      restartRequiredFields: ['host'],
     })
 
     expect(formatSettingValue('openBrowser', snapshot.effective)).toBe('Off')
@@ -173,10 +249,17 @@ describe('settings-form', () => {
     ).toBe('Off')
     expect(flagOverrideHint('host', snapshot)).toBe('')
     expect(flagOverrideHint('browserPort', snapshot)).toBe(
-      'Running with 9090 from a CLI flag. Edits apply when run without that flag.'
+      'Overridden by CLI flag (using 9090).'
     )
     expect(flagOverrideHint('openBrowser', snapshot)).toBe(
-      'Running with Off from a CLI flag. Edits apply when run without that flag.'
+      'Overridden by CLI flag (using Off).'
     )
+    expect(settingStateHint('host', snapshot)).toBe(
+      'Saved. Still using localhost until restart.'
+    )
+    expect(settingStateHint('browserPort', snapshot)).toBe(
+      'Overridden by CLI flag (using 9090).'
+    )
+    expect(settingStateHint('httpPort', snapshot)).toBe('')
   })
 })

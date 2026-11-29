@@ -52,6 +52,7 @@
 }
 
 .tooltip[data-tip]::before {
+  content: attr(data-tip) / '';
   color: var(--color-base-content);
   box-shadow: var(--popover-shadow);
   font-weight: 400;

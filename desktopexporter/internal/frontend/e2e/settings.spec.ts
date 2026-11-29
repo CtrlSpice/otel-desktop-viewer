@@ -45,7 +45,7 @@ async function routeEmptyTelemetry(page: Parameters<typeof routeTelemetry>[0]) {
   })
 }
 
-test('edits, saves, resets, and passes accessibility checks on Settings dialog', async ({
+test('edits, saves, resets, discloses help, and passes accessibility checks on Settings dialog', async ({
   page,
 }) => {
   let saved: SavedSettings = {}
@@ -99,28 +99,57 @@ test('edits, saves, resets, and passes accessibility checks on Settings dialog',
 
   const dialog = page.getByRole('dialog', { name: 'Settings' })
   await expect(dialog).toBeVisible()
-  await expect(
-    dialog.getByText(
-      'Running with 5318 from a CLI flag. Edits apply when run without that flag.'
-    )
-  ).toBeVisible()
+  await expect(dialog.getByRole('tab')).toHaveCount(0)
+
+  const flagText = 'Overridden by CLI flag (using 5318).'
+  await expect(dialog.getByText(flagText)).toBeHidden()
+
   const surfaceBg = await dialog.evaluate(el => ({
     dialog: getComputedStyle(el).backgroundColor,
     header: getComputedStyle(el.querySelector('.pane-header')!).backgroundColor,
   }))
   expect(surfaceBg.header).toBe(surfaceBg.dialog)
 
-  // Accessibility scan in light mode and dark mode with dialog open.
+  // Keyboard Tab moves from OTLP HTTP port input directly to its ? button.
+  const httpPortInput = dialog.getByRole('textbox', { name: 'OTLP HTTP port' })
+  await httpPortInput.focus()
+  await page.keyboard.press('Tab')
+  const httpHelpBtn = dialog.getByRole('button', {
+    name: 'About OTLP HTTP port, running value differs',
+  })
+  await expect(httpHelpBtn).toBeFocused()
+  await page.keyboard.press('Space')
+  await expect(httpHelpBtn).toHaveAttribute('aria-expanded', 'true')
+  await expect(dialog.getByText(flagText)).toBeVisible()
+  await expect(
+    dialog.getByText('Receives OTLP telemetry over HTTP.')
+  ).toBeVisible()
+
+  // Accessibility scan in light mode with state-line disclosure card open.
   const lightResults = await new AxeBuilder({ page })
     .include('.settings-dialog')
     .analyze()
   expect(lightResults.violations).toEqual([])
 
-  const browserPortInput = dialog.getByLabel('Browser UI port')
+  // Escape closes the disclosure row first without closing the dialog.
+  await page.keyboard.press('Escape')
+  await expect(dialog).toBeVisible()
+  await expect(httpHelpBtn).toHaveAttribute('aria-expanded', 'false')
+  await expect(dialog.getByText(flagText)).toBeHidden()
+
+  await dialog.getByRole('button', { name: 'About Host' }).press('Space')
+  await expect(
+    dialog.getByText('Bind address for the web UI and OTLP receivers.')
+  ).toBeVisible()
+  await page.keyboard.press('Escape')
+  await expect(dialog).toBeVisible()
+
+  const browserPortInput = dialog.getByRole('textbox', {
+    name: 'Browser UI port',
+  })
   await browserPortInput.fill('8085')
-  await dialog.getByRole('tab', { name: 'Databases' }).click()
-  const maxSizeInput = dialog.getByLabel('Max size')
-  await maxSizeInput.fill('512MB')
+  await dialog.getByRole('textbox', { name: 'Storage limit' }).fill('512')
+  await dialog.getByLabel('Unit', { exact: true }).selectOption('MB')
 
   await dialog.getByRole('button', { name: 'Apply' }).click()
   await expect(
@@ -134,7 +163,7 @@ test('edits, saves, resets, and passes accessibility checks on Settings dialog',
     page.getByRole('button', { name: 'Settings (restart required)' })
   ).toBeVisible()
 
-  // Switch theme to dark mode and verify Axe on reopened dialog too.
+  // Switch theme to dark mode and verify Axe + pending restart note on reopened dialog.
   await page.getByRole('button', { name: /theme active/i }).click()
   await page
     .getByRole('button', { name: 'Settings (restart required)' })
@@ -145,6 +174,14 @@ test('edits, saves, resets, and passes accessibility checks on Settings dialog',
   ).toHaveCount(0)
   await expect(
     dialog.getByText('Restart the viewer to apply saved changes.')
+  ).toHaveCount(0)
+
+  const browserHelpBtn = dialog.getByRole('button', {
+    name: 'About Browser UI port, running value differs',
+  })
+  await browserHelpBtn.click()
+  await expect(
+    dialog.getByText('Saved. Still using 8000 until restart.')
   ).toBeVisible()
 
   const darkResults = await new AxeBuilder({ page })
@@ -157,6 +194,22 @@ test('edits, saves, resets, and passes accessibility checks on Settings dialog',
   await page.keyboard.press('Escape')
   await expect(dialog).toBeHidden()
   await expect(page.getByRole('button', { name: 'Settings' })).toBeVisible()
+
+  // Checking Viewer telemetry keeps Collector endpoint clean until blurred empty.
+  await page.getByRole('button', { name: 'Settings' }).click()
+  await expect(dialog).toBeVisible()
+  await dialog.getByRole('checkbox', { name: 'Viewer telemetry' }).check()
+  const endpointInput = dialog.getByRole('textbox', {
+    name: 'Collector endpoint',
+  })
+  await expect(endpointInput).toBeVisible()
+  await expect(dialog.getByRole('alert')).toHaveCount(0)
+  await expect(dialog.getByRole('button', { name: 'Apply' })).toBeDisabled()
+  await endpointInput.focus()
+  await page.keyboard.press('Tab')
+  await expect(dialog.getByRole('alert')).toHaveText(
+    'Enter a host:port (like localhost:4327) or http(s) URL.'
+  )
 })
 
 test('switches and creates managed sessions inside Settings', async ({
@@ -227,12 +280,7 @@ test('switches and creates managed sessions inside Settings', async ({
   await page.getByRole('button', { name: 'Settings' }).click()
   const dialog = page.getByRole('dialog', { name: 'Settings' })
   await expect(dialog).toBeVisible()
-  await expect(
-    dialog.getByRole('button', { name: 'Close settings' })
-  ).toHaveCount(0)
-  await expect(
-    dialog.getByRole('button', { name: 'Close', exact: true })
-  ).toHaveCount(0)
+  await expect(dialog.getByRole('tab')).toHaveCount(0)
   await expect(dialog.getByRole('button', { name: 'Apply' })).toHaveCount(0)
   await expect(dialog.getByRole('button', { name: 'Reset' })).toHaveCount(0)
 
@@ -244,15 +292,11 @@ test('switches and creates managed sessions inside Settings', async ({
     dialog.getByRole('button', { name: /checkout/ })
   ).toHaveAttribute('aria-pressed', 'true')
 
-  await dialog.getByRole('button', { name: 'New database' }).click()
-  const newDbInput = dialog.getByLabel('New database name')
-  await newDbInput.fill('temp-draft')
-  await page.keyboard.press('Escape')
-  await expect(dialog).toBeVisible()
-  await expect(newDbInput).toHaveCount(0)
-
-  await dialog.getByRole('button', { name: 'New database' }).click()
   await dialog.getByLabel('New database name').fill('after-dinner')
-  await dialog.getByRole('button', { name: 'Create database' }).click()
+  const databasesAxe = await new AxeBuilder({ page })
+    .include('.settings-dialog')
+    .analyze()
+  expect(databasesAxe.violations).toEqual([])
+  await dialog.getByRole('button', { name: 'Create' }).click()
   await expect(dialog).toBeHidden()
 })

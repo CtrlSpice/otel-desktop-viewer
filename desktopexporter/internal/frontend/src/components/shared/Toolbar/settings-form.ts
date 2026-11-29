@@ -5,6 +5,19 @@ import type {
   SettingsValues,
 } from '@/types/api-types'
 
+export type StorageUnit = 'MB' | 'GB' | 'TB'
+
+export type ParsedStorageSize = {
+  value: string
+  unit: StorageUnit
+}
+
+export const STORAGE_UNITS: readonly StorageUnit[] = ['MB', 'GB', 'TB']
+
+export function isStorageUnit(value: string): value is StorageUnit {
+  return value === 'MB' || value === 'GB' || value === 'TB'
+}
+
 export type SettingsDraft = {
   host: string
   httpPort: string
@@ -12,6 +25,8 @@ export type SettingsDraft = {
   browserPort: string
   openBrowser: boolean
   dbMaxSize: string
+  dbMaxSizeUnit: StorageUnit
+  selfTelemetryEnabled: boolean
   selfTelemetryEndpoint: string
 }
 
@@ -33,8 +48,21 @@ export const SETTING_LABELS: Record<SettingField, string> = {
   grpcPort: 'OTLP gRPC port',
   browserPort: 'Browser UI port',
   openBrowser: 'Open browser on startup',
-  dbMaxSize: 'Max size',
+  dbMaxSize: 'Storage limit',
   selfTelemetryEndpoint: 'Collector endpoint',
+}
+
+export const SETTING_HELP: Record<
+  Exclude<SettingField, 'openBrowser'>,
+  string
+> = {
+  host: 'Bind address for the web UI and OTLP receivers.',
+  browserPort: 'Serves the web UI and viewer API.',
+  httpPort: 'Receives OTLP telemetry over HTTP.',
+  grpcPort: 'Receives OTLP telemetry over gRPC.',
+  dbMaxSize: 'Prunes oldest data above this size (0 = unlimited).',
+  selfTelemetryEndpoint:
+    'Exports viewer traces and metrics (e.g. localhost:4327).',
 }
 
 export function formatSettingValue(
@@ -53,17 +81,90 @@ export function flagOverrideHint(
   snapshot: SettingsSnapshot
 ): string {
   if (snapshot.sources[field] !== 'flag') return ''
-  return `Running with ${formatSettingValue(field, snapshot.effective)} from a CLI flag. Edits apply when run without that flag.`
+  return `Overridden by CLI flag (using ${formatSettingValue(field, snapshot.effective)}).`
+}
+
+export function settingStateHint(
+  field: SettingField,
+  snapshot: SettingsSnapshot
+): string {
+  if (snapshot.sources[field] === 'flag') {
+    return flagOverrideHint(field, snapshot)
+  }
+  if (snapshot.restartRequiredFields.includes(field)) {
+    return `Saved. Still using ${formatSettingValue(field, snapshot.effective)} until restart.`
+  }
+  return ''
+}
+
+const ONE_MB = 1n << 20n
+const MAX_INT64 = (1n << 63n) - 1n
+
+function sizeMultiplier(unit: string): bigint {
+  switch (unit) {
+    case 'KB':
+      return 1n << 10n
+    case 'MB':
+      return 1n << 20n
+    case 'GB':
+      return 1n << 30n
+    case 'TB':
+      return 1n << 40n
+    default:
+      return 1n
+  }
+}
+
+export function parseDBMaxSize(raw: string): ParsedStorageSize {
+  const trimmed = raw.trim()
+  const match = /^(\d+)\s*(B|KB|MB|GB|TB)?$/i.exec(trimmed)
+  if (!match) return { value: '2', unit: 'GB' }
+
+  const amount = BigInt(match[1]!)
+  const rawUnit = (match[2] ?? 'B').toUpperCase()
+  if (amount === 0n) {
+    return {
+      value: '0',
+      unit: isStorageUnit(rawUnit) ? rawUnit : 'GB',
+    }
+  }
+  if (isStorageUnit(rawUnit)) {
+    return { value: amount.toString(), unit: rawUnit }
+  }
+  const bytes = amount * sizeMultiplier(rawUnit)
+  const mb = (bytes + ONE_MB - 1n) / ONE_MB
+  return { value: mb.toString(), unit: 'MB' }
+}
+
+export function formatDBMaxSize(value: string, unit: StorageUnit): string {
+  const trimmed = value.trim()
+  if (!trimmed) return ''
+  if (!/^\d+$/.test(trimmed)) return trimmed
+  const amount = BigInt(trimmed)
+  if (amount === 0n) return '0'
+  return `${amount.toString()}${unit}`
+}
+
+function normalizedDefaultDBMaxSize(raw: string): string {
+  const parsed = parseDBMaxSize(raw)
+  return formatDBMaxSize(parsed.value, parsed.unit)
+}
+
+function effectiveEndpoint(draft: SettingsDraft): string {
+  return draft.selfTelemetryEnabled ? draft.selfTelemetryEndpoint.trim() : ''
 }
 
 export function draftFromValues(values: SettingsValues): SettingsDraft {
+  const parsedSize = parseDBMaxSize(values.dbMaxSize)
   return {
     host: values.host,
     httpPort: String(values.httpPort),
     grpcPort: String(values.grpcPort),
     browserPort: String(values.browserPort),
     openBrowser: values.openBrowser,
-    dbMaxSize: values.dbMaxSize,
+    dbMaxSize: parsedSize.value,
+    dbMaxSizeUnit: parsedSize.unit,
+    selfTelemetryEnabled: values.selfTelemetryEndpoint.trim() !== '',
     selfTelemetryEndpoint: values.selfTelemetryEndpoint,
   }
 }
@@ -71,15 +172,19 @@ export function draftFromValues(values: SettingsValues): SettingsDraft {
 export function draftFromSnapshot(snapshot: SettingsSnapshot): SettingsDraft {
   const saved = snapshot.saved
   const defaults = snapshot.defaults
+  const rawSize = saved.dbMaxSize ?? defaults.dbMaxSize
+  const parsedSize = parseDBMaxSize(rawSize)
+  const endpoint = saved.selfTelemetryEndpoint ?? defaults.selfTelemetryEndpoint
   return {
     host: saved.host ?? defaults.host,
     httpPort: String(saved.httpPort ?? defaults.httpPort),
     grpcPort: String(saved.grpcPort ?? defaults.grpcPort),
     browserPort: String(saved.browserPort ?? defaults.browserPort),
     openBrowser: saved.openBrowser ?? defaults.openBrowser,
-    dbMaxSize: saved.dbMaxSize ?? defaults.dbMaxSize,
-    selfTelemetryEndpoint:
-      saved.selfTelemetryEndpoint ?? defaults.selfTelemetryEndpoint,
+    dbMaxSize: parsedSize.value,
+    dbMaxSizeUnit: parsedSize.unit,
+    selfTelemetryEnabled: endpoint.trim() !== '',
+    selfTelemetryEndpoint: endpoint,
   }
 }
 
@@ -94,8 +199,9 @@ export function isDraftDirty(
     draft.grpcPort.trim() !== baseline.grpcPort.trim() ||
     draft.browserPort.trim() !== baseline.browserPort.trim() ||
     draft.openBrowser !== baseline.openBrowser ||
-    draft.dbMaxSize.trim() !== baseline.dbMaxSize.trim() ||
-    draft.selfTelemetryEndpoint.trim() !== baseline.selfTelemetryEndpoint.trim()
+    formatDBMaxSize(draft.dbMaxSize, draft.dbMaxSizeUnit) !==
+      formatDBMaxSize(baseline.dbMaxSize, baseline.dbMaxSizeUnit) ||
+    effectiveEndpoint(draft) !== effectiveEndpoint(baseline)
   )
 }
 
@@ -109,8 +215,9 @@ export function hasNonDefaultValues(
     draft.grpcPort.trim() !== String(defaults.grpcPort) ||
     draft.browserPort.trim() !== String(defaults.browserPort) ||
     draft.openBrowser !== defaults.openBrowser ||
-    draft.dbMaxSize.trim() !== defaults.dbMaxSize ||
-    draft.selfTelemetryEndpoint.trim() !== defaults.selfTelemetryEndpoint
+    formatDBMaxSize(draft.dbMaxSize, draft.dbMaxSizeUnit) !==
+      normalizedDefaultDBMaxSize(defaults.dbMaxSize) ||
+    effectiveEndpoint(draft) !== defaults.selfTelemetryEndpoint.trim()
   )
 }
 
@@ -153,7 +260,9 @@ function parsePort(raw: string): number | null {
 
 function validateEndpoint(raw: string): string | undefined {
   const trimmed = raw.trim()
-  if (!trimmed) return undefined
+  if (!trimmed) {
+    return 'Enter a host:port (like localhost:4327) or http(s) URL.'
+  }
   if (hasWhitespaceOrControl(trimmed)) {
     return 'Endpoint cannot contain spaces or control characters.'
   }
@@ -206,34 +315,15 @@ function validateEndpoint(raw: string): string | undefined {
   return undefined
 }
 
-const MAX_INT64 = (1n << 63n) - 1n
-
-function sizeMultiplier(unit: string): bigint {
-  switch (unit) {
-    case 'KB':
-      return 1n << 10n
-    case 'MB':
-      return 1n << 20n
-    case 'GB':
-      return 1n << 30n
-    case 'TB':
-      return 1n << 40n
-    default:
-      return 1n
-  }
-}
-
-function validateDBMaxSize(raw: string): string | undefined {
+function validateDBMaxSize(raw: string, unit: StorageUnit): string | undefined {
   const size = raw.trim()
   if (!size) {
-    return 'Enter a size like 512MB, 2GB, or 0 to disable pruning.'
+    return 'Enter a whole number (like 2), or 0 for no limit.'
   }
-  const match = /^(\d+)\s*(B|KB|MB|GB|TB)?$/i.exec(size)
-  if (!match) {
-    return 'Use a whole size with B, KB, MB, GB, or TB, or 0.'
+  if (!/^\d+$/.test(size)) {
+    return 'Use a whole number, or 0 for no limit.'
   }
-  const amount = BigInt(match[1]!)
-  const unit = (match[2] ?? 'B').toUpperCase()
+  const amount = BigInt(size)
   if (amount * sizeMultiplier(unit) > MAX_INT64) {
     return 'Size exceeds maximum supported 64-bit byte limit.'
   }
@@ -254,35 +344,28 @@ export function validateSettingsDraft(
     ['grpcPort', draft.grpcPort],
   ] as const
 
-  const parsedPorts: {
-    field: 'browserPort' | 'httpPort' | 'grpcPort'
-    port: number
-  }[] = []
+  const seenPorts = new Map<number, 'browserPort' | 'httpPort' | 'grpcPort'>()
   for (const [field, raw] of portFields) {
     const parsed = parsePort(raw)
     if (parsed === null) {
       errors[field] = 'Port must be a whole number from 1 to 65535.'
+      continue
+    }
+    const existing = seenPorts.get(parsed)
+    if (existing) {
+      errors[field] = `Already used by ${SETTING_LABELS[existing]}.`
     } else {
-      parsedPorts.push({ field, port: parsed })
+      seenPorts.set(parsed, field)
     }
   }
 
-  for (let i = 0; i < parsedPorts.length; i++) {
-    for (let j = i + 1; j < parsedPorts.length; j++) {
-      if (parsedPorts[i]!.port === parsedPorts[j]!.port) {
-        errors[parsedPorts[i]!.field] =
-          'Browser UI, OTLP HTTP, and OTLP gRPC ports must be distinct.'
-        errors[parsedPorts[j]!.field] =
-          'Browser UI, OTLP HTTP, and OTLP gRPC ports must be distinct.'
-      }
-    }
-  }
-
-  const sizeError = validateDBMaxSize(draft.dbMaxSize)
+  const sizeError = validateDBMaxSize(draft.dbMaxSize, draft.dbMaxSizeUnit)
   if (sizeError) errors.dbMaxSize = sizeError
 
-  const endpointError = validateEndpoint(draft.selfTelemetryEndpoint)
-  if (endpointError) errors.selfTelemetryEndpoint = endpointError
+  if (draft.selfTelemetryEnabled) {
+    const endpointError = validateEndpoint(draft.selfTelemetryEndpoint)
+    if (endpointError) errors.selfTelemetryEndpoint = endpointError
+  }
 
   return errors
 }
@@ -314,13 +397,13 @@ export function buildSavedPayload(
     payload.openBrowser = draft.openBrowser
   }
 
-  const dbMaxSize = draft.dbMaxSize.trim()
-  if (dbMaxSize !== defaults.dbMaxSize) {
+  const dbMaxSize = formatDBMaxSize(draft.dbMaxSize, draft.dbMaxSizeUnit)
+  if (dbMaxSize !== normalizedDefaultDBMaxSize(defaults.dbMaxSize)) {
     payload.dbMaxSize = dbMaxSize
   }
 
-  const endpoint = draft.selfTelemetryEndpoint.trim()
-  if (endpoint !== defaults.selfTelemetryEndpoint) {
+  const endpoint = effectiveEndpoint(draft)
+  if (endpoint !== defaults.selfTelemetryEndpoint.trim()) {
     payload.selfTelemetryEndpoint = endpoint
   }
 
