@@ -68,7 +68,7 @@ func newServicesCommand(client *http.Client, now func() time.Time) *cobra.Comman
 			if err != nil {
 				return err
 			}
-			_, result, err := requestQuery(cmd.Context(), client, options.Endpoint, servicesSQL(query), uint64(query.Limit))
+			_, result, err := requestQuery(cmd.Context(), client, resolveCommandEndpoint(cmd, options.Endpoint), servicesSQL(query), uint64(query.Limit))
 			if err != nil {
 				return err
 			}

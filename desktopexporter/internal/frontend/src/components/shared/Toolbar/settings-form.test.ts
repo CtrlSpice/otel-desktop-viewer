@@ -1,0 +1,372 @@
+import { describe, expect, it } from 'vitest'
+import {
+  buildSavedPayload,
+  draftFromSnapshot,
+  draftFromValues,
+  formatDBMaxSize,
+  formatSettingValue,
+  hasNonDefaultValues,
+  isDraftDirty,
+  parseDBMaxSize,
+  runningValueBadge,
+  SETTING_HELP,
+  validateSettingsDraft,
+} from './settings-form'
+import type { SettingsSnapshot, SettingsValues } from '@/types/api-types'
+
+const DEFAULTS: SettingsValues = {
+  host: 'localhost',
+  httpPort: 4318,
+  grpcPort: 4317,
+  browserPort: 8000,
+  openBrowser: true,
+  dbMaxSize: '2GB',
+  selfTelemetryEndpoint: '',
+}
+
+function makeSnapshot(
+  overrides: Partial<SettingsSnapshot> = {}
+): SettingsSnapshot {
+  return {
+    effective: { ...DEFAULTS },
+    saved: {},
+    defaults: { ...DEFAULTS },
+    sources: {
+      host: 'default',
+      httpPort: 'default',
+      grpcPort: 'default',
+      browserPort: 'default',
+      openBrowser: 'default',
+      dbMaxSize: 'default',
+      selfTelemetryEndpoint: 'default',
+    },
+    restartRequired: false,
+    restartRequiredFields: [],
+    ...overrides,
+  }
+}
+
+describe('settings-form', () => {
+  it('hydrates drafts from saved overrides over defaults and detects dirty state', () => {
+    const snapshot = makeSnapshot({
+      saved: { browserPort: 8090, openBrowser: false },
+      sources: {
+        host: 'default',
+        httpPort: 'default',
+        grpcPort: 'default',
+        browserPort: 'file',
+        openBrowser: 'file',
+        dbMaxSize: 'default',
+        selfTelemetryEndpoint: 'default',
+      },
+    })
+
+    const draft = draftFromSnapshot(snapshot)
+    expect(draft).toEqual({
+      host: 'localhost',
+      httpPort: '4318',
+      grpcPort: '4317',
+      browserPort: '8090',
+      openBrowser: false,
+      dbMaxSize: '2',
+      dbMaxSizeUnit: 'GB',
+      selfTelemetryEnabled: false,
+      selfTelemetryEndpoint: '',
+    })
+    expect(isDraftDirty(draft, snapshot)).toBe(false)
+    expect(hasNonDefaultValues(draft, DEFAULTS)).toBe(true)
+
+    const edited = { ...draft, host: ' 127.0.0.1 ' }
+    expect(isDraftDirty(edited, snapshot)).toBe(true)
+    expect(buildSavedPayload(edited, DEFAULTS)).toEqual({
+      host: '127.0.0.1',
+      browserPort: 8090,
+      openBrowser: false,
+    })
+
+    const reset = draftFromValues(DEFAULTS)
+    expect(hasNonDefaultValues(reset, DEFAULTS)).toBe(false)
+    expect(buildSavedPayload(reset, DEFAULTS)).toEqual({})
+  })
+
+  it('parses legacy B and KB sizes up to whole MB while keeping 0 as no limit', () => {
+    expect(parseDBMaxSize('0')).toEqual({ value: '0', unit: 'GB' })
+    expect(parseDBMaxSize('0B')).toEqual({ value: '0', unit: 'GB' })
+    expect(parseDBMaxSize('500B')).toEqual({ value: '1', unit: 'MB' })
+    expect(parseDBMaxSize('1024KB')).toEqual({ value: '1', unit: 'MB' })
+    expect(parseDBMaxSize('1025KB')).toEqual({ value: '2', unit: 'MB' })
+    expect(parseDBMaxSize('512MB')).toEqual({ value: '512', unit: 'MB' })
+    expect(parseDBMaxSize('3TB')).toEqual({ value: '3', unit: 'TB' })
+
+    expect(formatDBMaxSize('0', 'MB')).toBe('0')
+    expect(formatDBMaxSize('512', 'MB')).toBe('512MB')
+
+    const legacySnapshot = makeSnapshot({ saved: { dbMaxSize: '500B' } })
+    const legacyDraft = draftFromSnapshot(legacySnapshot)
+    expect(legacyDraft.dbMaxSize).toBe('1')
+    expect(legacyDraft.dbMaxSizeUnit).toBe('MB')
+    expect(isDraftDirty(legacyDraft, legacySnapshot)).toBe(false)
+    expect(hasNonDefaultValues(legacyDraft, DEFAULTS)).toBe(true)
+    expect(
+      buildSavedPayload(legacyDraft, DEFAULTS, legacySnapshot.saved).dbMaxSize
+    ).toBe('500B')
+    expect(
+      buildSavedPayload(
+        { ...legacyDraft, dbMaxSize: '512', dbMaxSizeUnit: 'MB' },
+        DEFAULTS,
+        legacySnapshot.saved
+      ).dbMaxSize
+    ).toBe('512MB')
+
+    const zeroSnapshot = makeSnapshot({ saved: { dbMaxSize: '0' } })
+    const zeroDraft = draftFromSnapshot(zeroSnapshot)
+    expect(zeroDraft.dbMaxSize).toBe('0')
+    expect(
+      isDraftDirty({ ...zeroDraft, dbMaxSizeUnit: 'MB' }, zeroSnapshot)
+    ).toBe(false)
+    expect(buildSavedPayload(zeroDraft, DEFAULTS).dbMaxSize).toBe('0')
+  })
+
+  it('tracks selfTelemetryEnabled and compares effective endpoint strings', () => {
+    const withEndpoint = makeSnapshot({
+      saved: { selfTelemetryEndpoint: 'localhost:4327' },
+    })
+    const draft = draftFromSnapshot(withEndpoint)
+    expect(draft.selfTelemetryEnabled).toBe(true)
+    expect(draft.selfTelemetryEndpoint).toBe('localhost:4327')
+    expect(isDraftDirty(draft, withEndpoint)).toBe(false)
+
+    const disabled = { ...draft, selfTelemetryEnabled: false }
+    expect(isDraftDirty(disabled, withEndpoint)).toBe(true)
+    expect(hasNonDefaultValues(disabled, DEFAULTS)).toBe(false)
+    expect(buildSavedPayload(disabled, DEFAULTS)).toEqual({})
+
+    const enabledEmpty = {
+      ...draftFromValues(DEFAULTS),
+      selfTelemetryEnabled: true,
+      selfTelemetryEndpoint: '   ',
+    }
+    expect(validateSettingsDraft(enabledEmpty).selfTelemetryEndpoint).toBe(
+      'Enter a host:port (like localhost:4327) or http(s) URL.'
+    )
+  })
+
+  it('validates hosts, distinct ports, store sizes, and self-telemetry endpoints', () => {
+    const base = draftFromValues(DEFAULTS)
+    expect(validateSettingsDraft(base)).toEqual({})
+
+    expect(validateSettingsDraft({ ...base, host: '::1' })).toEqual({})
+    expect(validateSettingsDraft({ ...base, host: '[::1]' }).host).toBeDefined()
+    expect(
+      validateSettingsDraft({ ...base, host: 'localhost:8000' }).host
+    ).toBeDefined()
+    expect(validateSettingsDraft({ ...base, host: '' }).host).toBeDefined()
+
+    const portRange = validateSettingsDraft({
+      ...base,
+      httpPort: '0',
+      grpcPort: '70000',
+      browserPort: 'abc',
+    })
+    expect(portRange.httpPort).toBeDefined()
+    expect(portRange.grpcPort).toBeDefined()
+    expect(portRange.browserPort).toBeDefined()
+
+    const collision = validateSettingsDraft({ ...base, browserPort: '4318' })
+    expect(collision.browserPort).toBeUndefined()
+    expect(collision.httpPort).toBe('Already used by Browser UI port.')
+    expect(collision.grpcPort).toBeUndefined()
+
+    const grpcCollision = validateSettingsDraft({ ...base, grpcPort: '4318' })
+    expect(grpcCollision.httpPort).toBeUndefined()
+    expect(grpcCollision.grpcPort).toBe('Already used by OTLP HTTP port.')
+
+    expect(SETTING_HELP.selfTelemetryEndpoint).toBe(
+      'Exports viewer traces and metrics (e.g. localhost:4327).'
+    )
+
+    expect(
+      validateSettingsDraft({ ...base, dbMaxSize: '512', dbMaxSizeUnit: 'MB' })
+    ).toEqual({})
+    expect(validateSettingsDraft({ ...base, dbMaxSize: '0' })).toEqual({})
+    expect(
+      validateSettingsDraft({ ...base, dbMaxSize: 'lots' }).dbMaxSize
+    ).toBeDefined()
+    expect(
+      validateSettingsDraft({
+        ...base,
+        dbMaxSize: '9999999999',
+        dbMaxSizeUnit: 'TB',
+      }).dbMaxSize
+    ).toBeDefined()
+
+    expect(
+      validateSettingsDraft({
+        ...base,
+        selfTelemetryEnabled: true,
+        selfTelemetryEndpoint: 'http://localhost:4327',
+      })
+    ).toEqual({})
+    expect(
+      validateSettingsDraft({
+        ...base,
+        selfTelemetryEnabled: true,
+        selfTelemetryEndpoint: '[::1]:4327',
+      })
+    ).toEqual({})
+    expect(
+      validateSettingsDraft({
+        ...base,
+        selfTelemetryEnabled: true,
+        selfTelemetryEndpoint: 'ftp://bad:4327',
+      }).selfTelemetryEndpoint
+    ).toBeDefined()
+    expect(
+      validateSettingsDraft({
+        ...base,
+        selfTelemetryEnabled: true,
+        selfTelemetryEndpoint: 'not-an-endpoint',
+      }).selfTelemetryEndpoint
+    ).toBeDefined()
+    expect(
+      validateSettingsDraft({
+        ...base,
+        selfTelemetryEnabled: true,
+        selfTelemetryEndpoint: 'http://@localhost:4327',
+      }).selfTelemetryEndpoint
+    ).toBeDefined()
+    expect(
+      validateSettingsDraft({
+        ...base,
+        selfTelemetryEnabled: true,
+        selfTelemetryEndpoint: 'http://localhost:4327/v1/traces',
+      }).selfTelemetryEndpoint
+    ).toBeDefined()
+    expect(
+      validateSettingsDraft({
+        ...base,
+        selfTelemetryEnabled: true,
+        selfTelemetryEndpoint: 'http://localhost:4327?',
+      }).selfTelemetryEndpoint
+    ).toBeDefined()
+    expect(
+      validateSettingsDraft({
+        ...base,
+        selfTelemetryEnabled: true,
+        selfTelemetryEndpoint: 'http://localhost:4327#',
+      }).selfTelemetryEndpoint
+    ).toBeDefined()
+    expect(
+      validateSettingsDraft({
+        ...base,
+        selfTelemetryEnabled: true,
+        selfTelemetryEndpoint: 'http://localhost%20:4327',
+      }).selfTelemetryEndpoint
+    ).toBeDefined()
+    expect(
+      validateSettingsDraft({
+        ...base,
+        selfTelemetryEnabled: true,
+        selfTelemetryEndpoint: 'http://localhost%0a:4327',
+      }).selfTelemetryEndpoint
+    ).toBeDefined()
+    expect(
+      validateSettingsDraft({
+        ...base,
+        selfTelemetryEnabled: true,
+        selfTelemetryEndpoint: 'http://localhost:',
+      }).selfTelemetryEndpoint
+    ).toBeDefined()
+    expect(
+      validateSettingsDraft({
+        ...base,
+        host: 'bad<host',
+      }).host
+    ).toBeDefined()
+    expect(
+      validateSettingsDraft({
+        ...base,
+        selfTelemetryEnabled: true,
+        selfTelemetryEndpoint: 'localhost:+4317',
+      }).selfTelemetryEndpoint
+    ).toBeDefined()
+    expect(
+      validateSettingsDraft({
+        ...base,
+        selfTelemetryEnabled: true,
+        selfTelemetryEndpoint: '[localhost]:4317',
+      }).selfTelemetryEndpoint
+    ).toBeDefined()
+    expect(
+      validateSettingsDraft({
+        ...base,
+        selfTelemetryEnabled: true,
+        selfTelemetryEndpoint: '[127.0.0.1]:4317',
+      }).selfTelemetryEndpoint
+    ).toBeDefined()
+    expect(
+      validateSettingsDraft({
+        ...base,
+        selfTelemetryEnabled: true,
+        selfTelemetryEndpoint: 'http://[localhost]:4317',
+      }).selfTelemetryEndpoint
+    ).toBeDefined()
+    expect(
+      validateSettingsDraft({
+        ...base,
+        selfTelemetryEnabled: true,
+        selfTelemetryEndpoint: 'bad<host:4317',
+      }).selfTelemetryEndpoint
+    ).toBeDefined()
+    expect(
+      validateSettingsDraft({
+        ...base,
+        selfTelemetryEnabled: true,
+        selfTelemetryEndpoint: 'http://localhost\\',
+      }).selfTelemetryEndpoint
+    ).toBeDefined()
+    expect(
+      validateSettingsDraft({
+        ...base,
+        selfTelemetryEnabled: true,
+        selfTelemetryEndpoint: 'http://localhost:4327/',
+      })
+    ).toEqual({})
+  })
+
+  it('formats active values and builds live running value badges', () => {
+    const snapshot = makeSnapshot({
+      effective: {
+        ...DEFAULTS,
+        browserPort: 9090,
+        openBrowser: false,
+        selfTelemetryEndpoint: '',
+      },
+      saved: { host: '127.0.0.1' },
+      sources: {
+        host: 'file',
+        httpPort: 'default',
+        grpcPort: 'default',
+        browserPort: 'flag',
+        openBrowser: 'flag',
+        dbMaxSize: 'default',
+        selfTelemetryEndpoint: 'default',
+      },
+      restartRequired: true,
+      restartRequiredFields: ['host'],
+    })
+
+    expect(formatSettingValue('openBrowser', snapshot.effective)).toBe('Off')
+    expect(
+      formatSettingValue('selfTelemetryEndpoint', snapshot.effective)
+    ).toBe('Off')
+    expect(runningValueBadge('host', snapshot)).toBe('currently: localhost')
+    expect(runningValueBadge('browserPort', snapshot)).toBe(
+      'currently: 9090 (flag)'
+    )
+    expect(runningValueBadge('openBrowser', snapshot)).toBe(
+      'currently: Off (flag)'
+    )
+    expect(runningValueBadge('httpPort', snapshot)).toBe('')
+  })
+})

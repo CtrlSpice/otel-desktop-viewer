@@ -6,6 +6,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/netip"
 	"strconv"
 	"strings"
 	"time"
@@ -15,6 +16,11 @@ import (
 	"github.com/pkg/browser"
 	"github.com/spf13/cobra"
 	"go.opentelemetry.io/collector/otelcol"
+)
+
+const (
+	defaultViewerEndpoint  = "http://localhost:8000"
+	settingsPathAnnotation = "otel-desktop-viewer/settings-path"
 )
 
 type runCollectorFunc func(context.Context, otelcol.CollectorSettings) error
@@ -113,6 +119,9 @@ func newRootCommand(
 		},
 	}
 	root.CompletionOptions.DisableDefaultCmd = true
+	if settingsPath != "" {
+		root.Annotations = map[string]string{settingsPathAnnotation: settingsPath}
+	}
 	root.SetHelpFunc(writeRootHelp)
 	root.SetUsageFunc(func(cmd *cobra.Command) error {
 		writeRootHelpTo(cmd, cmd.ErrOrStderr())
@@ -202,13 +211,48 @@ func openViewerAfterDelay(ctx context.Context, host string, port int, openURL op
 	case <-ctx.Done():
 		return
 	case <-timer.C:
-		_ = openURL("http://" + net.JoinHostPort(browserHostFor(host), strconv.Itoa(port)) + "/")
+		_ = openURL(viewerEndpointURL(host, port) + "/")
 	}
+}
+
+func viewerEndpointURL(host string, port int) string {
+	return "http://" + net.JoinHostPort(browserHostFor(strings.TrimSpace(host)), strconv.Itoa(port))
+}
+
+// resolveCommandEndpoint returns the explicit --endpoint flag value when set,
+// otherwise derives the viewer URL from settings.json and falls back to
+// http://localhost:8000 when settings.json is absent or unreadable.
+func resolveCommandEndpoint(cmd *cobra.Command, endpoint string) string {
+	if cmd != nil && cmd.Flags().Changed("endpoint") {
+		return endpoint
+	}
+	var path string
+	if cmd != nil {
+		if root := cmd.Root(); root != nil && root.Annotations != nil {
+			path = root.Annotations[settingsPathAnnotation]
+		}
+	}
+	if path == "" {
+		var err error
+		path, err = settings.DefaultFilePath()
+		if err != nil {
+			return defaultViewerEndpoint
+		}
+	}
+	saved, err := settings.LoadFile(path)
+	if err != nil {
+		return defaultViewerEndpoint
+	}
+	resolved, err := settings.Resolve(saved, settings.Overrides{})
+	if err != nil {
+		return defaultViewerEndpoint
+	}
+	return viewerEndpointURL(resolved.Effective.Host, resolved.Effective.BrowserPort)
 }
 
 // browserHostFor replaces wildcard listener addresses with a connectable host.
 func browserHostFor(host string) string {
-	if host == "0.0.0.0" || host == "::" {
+	if addr, err := netip.ParseAddr(host); err == nil && addr.IsUnspecified() {
 		return "localhost"
 	}
 	return host

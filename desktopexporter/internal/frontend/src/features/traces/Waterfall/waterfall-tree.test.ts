@@ -5,6 +5,7 @@ import {
   buildStructuralMaps,
   computeSearchCollapsedParents,
   isErrorSpan,
+  spanSubtree,
 } from './waterfall-tree'
 
 function spanNode(
@@ -164,5 +165,46 @@ describe('buildStructuralMaps', () => {
     const { parentBySpanID } = buildStructuralMaps(spans)
     expect(parentBySpanID.get('root-b')).toBeNull()
     expect(parentBySpanID.get('b-kid')).toBe('root-b')
+  })
+})
+
+describe('spanSubtree', () => {
+  it('returns null for level-0 spans including promoted orphans and cycle entries', () => {
+    const spans = [
+      spanNode('root', null, 0),
+      spanNode('child', 'root', 1),
+      spanNode('orphan', 'missing', 0),
+      spanNode('orphan-kid', 'orphan', 1),
+      spanNode('cycle-entry', 'cycle-child', 0),
+      spanNode('cycle-child', 'cycle-entry', 1),
+    ]
+    expect(spanSubtree(spans, 'root')).toBeNull()
+    expect(spanSubtree(spans, 'orphan')).toBeNull()
+    expect(spanSubtree(spans, 'cycle-entry')).toBeNull()
+    expect(spanSubtree(spans, 'missing')).toBeNull()
+  })
+
+  it('isolates a nested subtree, collects ordered ancestors, and rebases depths', () => {
+    const spans = [
+      spanNode('root', null, 0),
+      spanNode('branch', 'root', 1),
+      spanNode('leaf', 'branch', 2),
+      spanNode('sibling', 'root', 1),
+    ]
+    const subtree = spanSubtree(spans, 'branch')
+    expect(subtree).not.toBeNull()
+    expect(subtree?.root.spanData.spanID).toBe('branch')
+    expect(subtree?.ancestors.map(node => node.spanData.spanID)).toEqual([
+      'root',
+    ])
+    expect(
+      subtree?.spans.map(node => ({
+        id: node.spanData.spanID,
+        depth: node.depth,
+      }))
+    ).toEqual([
+      { id: 'branch', depth: 0 },
+      { id: 'leaf', depth: 1 },
+    ])
   })
 })

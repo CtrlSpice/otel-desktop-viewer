@@ -28,13 +28,14 @@ func newImportCommand(client *http.Client) *cobra.Command {
 			"  otel-desktop-viewer import traces.json logs.json metrics.jsonl",
 		Args: cobra.MinimumNArgs(1), SilenceUsage: true, SilenceErrors: true,
 		RunE: func(cmd *cobra.Command, files []string) error {
+			resolvedEndpoint := resolveCommandEndpoint(cmd, endpoint)
 			var rows [][]any
 			failed := false
 			for _, path := range files {
 				if err := cmd.Context().Err(); err != nil {
 					return err
 				}
-				accepted, issues, err := importOTLPFile(cmd.Context(), client, endpoint, path)
+				accepted, issues, err := importOTLPFile(cmd.Context(), client, resolvedEndpoint, path)
 				if err != nil {
 					if cmd.Context().Err() != nil {
 						return cmd.Context().Err()
@@ -60,7 +61,7 @@ func newImportCommand(client *http.Client) *cobra.Command {
 			return nil
 		},
 	}
-	cmd.Flags().StringVar(&endpoint, "endpoint", "http://localhost:8000", "Running viewer HTTP endpoint")
+	cmd.Flags().StringVar(&endpoint, "endpoint", defaultViewerEndpoint, "Running viewer HTTP endpoint")
 	return cmd
 }
 

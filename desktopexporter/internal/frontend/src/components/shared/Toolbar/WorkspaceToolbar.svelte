@@ -6,8 +6,7 @@
   import DateTimeFilter from './DateTimeFilter.svelte'
   import SearchBar from '../Search/SearchBar.svelte'
   import PaneHeader from '../Layout/PaneHeader.svelte'
-  import ThemeToggle from './ThemeToggle.svelte'
-  import DatabaseSwitcher from './DatabaseSwitcher.svelte'
+  import SettingsButton from './SettingsButton.svelte'
   import IconButton from '../IconButton.svelte'
   import { getNavigationCounts } from '@/contexts/navigation-counts.svelte'
   import { getDataChanges } from '@/contexts/data-changes.svelte'
@@ -39,8 +38,7 @@
 </script>
 
 <header
-  class="relative z-30 shrink-0 bg-base-100 text-sm"
-  style="--pane-header-bg: var(--color-base-100)"
+  class="workspace-toolbar-header relative z-30 shrink-0 bg-base-100 text-sm"
   aria-label="Workspace navigation and search"
 >
   <PaneHeader mode="toolbar" rounded={false} ariaLabel="Workspace controls">
@@ -61,54 +59,65 @@
         >
           {#if controls}{@render controls()}{:else}<DateTimeFilter />{/if}
           {#if changes && onRefresh}
-            <IconButton
-              label="Live"
-              class="shrink-0"
-              aria-pressed={changes.live}
-              tooltip={changes.live
-                ? changes.connected
-                  ? 'Pause Live updates'
-                  : 'Live · reconnecting'
-                : 'Start Live updates'}
-              onclick={() => changes.setLive(!changes.live)}
-            >
-              <HugeiconsIcon
-                icon={LiveStreaming02Icon}
-                size={17}
-                strokeWidth={1.5}
-                aria-hidden="true"
-              />
-            </IconButton>
+            <div class="indicator indicator--circle shrink-0">
+              <IconButton
+                label="Live"
+                class="shrink-0"
+                aria-pressed={changes.live}
+                tooltip={changes.live
+                  ? changes.connected
+                    ? 'Pause Live updates'
+                    : 'Live · reconnecting'
+                  : 'Start Live updates'}
+                onclick={() => changes.setLive(!changes.live)}
+              >
+                <HugeiconsIcon
+                  icon={LiveStreaming02Icon}
+                  size={17}
+                  strokeWidth={1.5}
+                  aria-hidden="true"
+                />
+              </IconButton>
+              {#if changes.live}
+                <span
+                  class="indicator-item indicator-bottom status pointer-events-none"
+                  class:status-primary={changes.connected}
+                  aria-hidden="true"
+                ></span>
+              {/if}
+            </div>
           {/if}
           {#if onRefresh || search}
-            <IconButton
-              label={refreshLabel}
-              data-selected={refreshPulse || undefined}
-              disabled={!onRefresh}
-              onclick={onRefresh}
-            >
-              <HugeiconsIcon
-                icon={RefreshIcon}
-                size={17}
-                strokeWidth={1.5}
-                aria-hidden="true"
-              />
-            </IconButton>
-            {#if refreshPulse}
-              <span class="sr-only" role="status">
-                {refreshAsideTip || 'New data'}
-              </span>
-            {/if}
+            <div class="indicator indicator--circle shrink-0">
+              <IconButton
+                label={refreshLabel}
+                disabled={!onRefresh}
+                onclick={onRefresh}
+              >
+                <HugeiconsIcon
+                  icon={RefreshIcon}
+                  size={17}
+                  strokeWidth={1.5}
+                  aria-hidden="true"
+                />
+              </IconButton>
+              {#if refreshPulse}
+                <span
+                  class="indicator-item indicator-bottom status status-primary pointer-events-none"
+                  aria-hidden="true"
+                ></span>
+                <span class="sr-only" role="status">
+                  {refreshAsideTip || 'New data'}
+                </span>
+              {/if}
+            </div>
           {/if}
           <div class="workspace-toolbar__search">
             <SearchBar {search} />
           </div>
         </div>
         <div class="workspace-toolbar__actions">
-          <DatabaseSwitcher />
-          <ThemeToggle
-            class="btn btn-circle btn-ghost btn-sm shrink-0 text-sm text-base-content tooltip tooltip-left"
-          />
+          <SettingsButton />
           {@render navigationTrailing?.()}
         </div>
       </div>
@@ -118,6 +127,10 @@
 
 <style lang="postcss">
   @reference "../../../app.css";
+
+  .workspace-toolbar-header > :global(.pane-header) {
+    --pane-header-bg: var(--color-base-100);
+  }
 
   .workspace-toolbar {
     @apply grid w-full min-w-0 items-center;

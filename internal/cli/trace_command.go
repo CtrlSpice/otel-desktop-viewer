@@ -64,7 +64,7 @@ func newTraceCommand(client *http.Client) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			raw, err := requestViewerRPC(cmd.Context(), client, endpoint, "getTraceOverview", map[string]any{"traceID": traceID})
+			raw, err := requestViewerRPC(cmd.Context(), client, resolveCommandEndpoint(cmd, endpoint), "getTraceOverview", map[string]any{"traceID": traceID})
 			if err != nil {
 				return err
 			}
@@ -83,7 +83,7 @@ func newTraceCommand(client *http.Client) *cobra.Command {
 			return err
 		},
 	}
-	cmd.Flags().StringVar(&endpoint, "endpoint", "http://localhost:8000", "Running viewer HTTP endpoint")
+	cmd.Flags().StringVar(&endpoint, "endpoint", defaultViewerEndpoint, "Running viewer HTTP endpoint")
 	cmd.Flags().BoolVar(&jsonOutput, "json", false, "Emit the compact trace overview as JSON instead of sections")
 	return cmd
 }

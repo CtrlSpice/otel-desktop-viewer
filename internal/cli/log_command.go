@@ -28,7 +28,7 @@ func newLogCommand(client *http.Client) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			raw, err := requestViewerRPC(cmd.Context(), client, endpoint, "getLog", map[string]any{"logRef": ref})
+			raw, err := requestViewerRPC(cmd.Context(), client, resolveCommandEndpoint(cmd, endpoint), "getLog", map[string]any{"logRef": ref})
 			if err != nil {
 				return err
 			}
@@ -44,7 +44,7 @@ func newLogCommand(client *http.Client) *cobra.Command {
 			return err
 		},
 	}
-	cmd.Flags().StringVar(&endpoint, "endpoint", "http://localhost:8000", "Running viewer HTTP endpoint")
+	cmd.Flags().StringVar(&endpoint, "endpoint", defaultViewerEndpoint, "Running viewer HTTP endpoint")
 	cmd.Flags().BoolVar(&jsonOutput, "json", false, "Emit the complete log response as JSON instead of sections")
 	return cmd
 }

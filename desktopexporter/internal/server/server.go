@@ -20,6 +20,11 @@ import (
 	"go.uber.org/zap"
 )
 
+const (
+	shutdownGracePeriod = 100 * time.Millisecond
+	defaultShutdownWait = 5 * time.Second
+)
+
 type Server struct {
 	evalServer
 	server         http.Server
@@ -33,7 +38,10 @@ type Server struct {
 	tel            *telemetry.Telemetry
 
 	serveDone   chan struct{}
+	listenAddr  string
+	stopped     bool
 	startMu     sync.Mutex
+	cancelBase  context.CancelFunc
 	streamDone  chan struct{}
 	stopStreams sync.Once
 }
@@ -59,9 +67,11 @@ func NewServer(endpoint string, otlpHTTPPort int, store *store.Store, logger *za
 	if tel == nil {
 		tel = telemetry.Disabled()
 	}
+	baseCtx, cancelBase := context.WithCancel(context.Background())
 	s := Server{
 		server: http.Server{
-			Addr: endpoint,
+			Addr:        endpoint,
+			BaseContext: func(net.Listener) context.Context { return baseCtx },
 
 			// ReadHeaderTimeout and IdleTimeout are pure hygiene: they bound a
 			// client that opens a connection and dribbles (or never sends)
@@ -85,6 +95,7 @@ func NewServer(endpoint string, otlpHTTPPort int, store *store.Store, logger *za
 		store:          store,
 		logger:         logger,
 		tel:            tel,
+		cancelBase:     cancelBase,
 		streamDone:     make(chan struct{}),
 	}
 	s.jsonrpcHandler.SetDiscoverDocument(apidoc.OpenRPCDocument)
@@ -116,6 +127,9 @@ func (s *Server) Start() error {
 	s.startMu.Lock()
 	defer s.startMu.Unlock()
 
+	if s.stopped {
+		return http.ErrServerClosed
+	}
 	if s.serveDone != nil {
 		return errors.New("server already started")
 	}
@@ -127,6 +141,7 @@ func (s *Server) Start() error {
 
 	done := make(chan struct{})
 	s.serveDone = done
+	s.listenAddr = ln.Addr().String()
 	go func() {
 		defer close(done)
 		err := s.server.Serve(ln)
@@ -137,11 +152,21 @@ func (s *Server) Start() error {
 	return nil
 }
 
-// Shutdown drains in-flight requests and waits for the serve goroutine to exit.
+// ListenAddr returns the bound TCP address after Start succeeds.
+func (s *Server) ListenAddr() string {
+	s.startMu.Lock()
+	defer s.startMu.Unlock()
+	return s.listenAddr
+}
+
+// Shutdown drains in-flight requests within a bounded window, cancels base
+// request contexts for long-running handlers, and waits for Serve to exit.
 func (s *Server) Shutdown(ctx context.Context) error {
 	defer s.closeEvals()
+	defer s.cancelBase()
 	s.stopStreams.Do(func() { close(s.streamDone) })
 	s.startMu.Lock()
+	s.stopped = true
 	done := s.serveDone
 	s.startMu.Unlock()
 
@@ -149,7 +174,20 @@ func (s *Server) Shutdown(ctx context.Context) error {
 		return nil
 	}
 
+	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, defaultShutdownWait)
+		defer cancel()
+	}
+
+	graceTimer := time.AfterFunc(shutdownGracePeriod, s.cancelBase)
+	defer graceTimer.Stop()
+
 	err := s.server.Shutdown(ctx)
+	if err != nil {
+		s.cancelBase()
+		_ = s.server.Close()
+	}
 	<-done
 	return err
 }

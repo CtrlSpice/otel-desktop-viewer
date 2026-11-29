@@ -79,7 +79,7 @@ func newAttributeKeysCommand(client *http.Client, now func() time.Time) *cobra.C
 			if err != nil {
 				return err
 			}
-			_, result, err := requestQuery(cmd.Context(), client, options.Endpoint, attributeKeysSQL(query), uint64(query.Limit))
+			_, result, err := requestQuery(cmd.Context(), client, resolveCommandEndpoint(cmd, options.Endpoint), attributeKeysSQL(query), uint64(query.Limit))
 			if err != nil {
 				return err
 			}
@@ -133,7 +133,7 @@ func newAttributeValuesCommand(client *http.Client, now func() time.Time) *cobra
 			if err != nil {
 				return err
 			}
-			_, result, err := requestQuery(cmd.Context(), client, options.Endpoint, attributeValuesSQL(query, args[0]), uint64(query.Limit))
+			_, result, err := requestQuery(cmd.Context(), client, resolveCommandEndpoint(cmd, options.Endpoint), attributeValuesSQL(query, args[0]), uint64(query.Limit))
 			if err != nil {
 				return err
 			}

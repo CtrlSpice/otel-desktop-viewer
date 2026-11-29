@@ -48,7 +48,7 @@ func newTracesCommand(client *http.Client, now func() time.Time) *cobra.Command 
 			if options.Service != "" {
 				fields = filteredTraceSummaryFields
 			}
-			result, err := requestTelemetrySearch(cmd.Context(), client, options.Endpoint, "searchTraceSummaries", query, fields)
+			result, err := requestTelemetrySearch(cmd.Context(), client, resolveCommandEndpoint(cmd, options.Endpoint), "searchTraceSummaries", query, fields)
 			if err != nil {
 				return err
 			}

@@ -739,3 +739,45 @@ export type DatabaseList = {
   active: string
   databases: DatabaseEntry[]
 }
+
+export type SettingSource = 'default' | 'file' | 'flag'
+
+export type SettingField =
+  | 'host'
+  | 'httpPort'
+  | 'grpcPort'
+  | 'browserPort'
+  | 'openBrowser'
+  | 'dbMaxSize'
+  | 'selfTelemetryEndpoint'
+
+export type SettingsValues = {
+  host: string
+  httpPort: number
+  grpcPort: number
+  browserPort: number
+  openBrowser: boolean
+  dbMaxSize: string
+  selfTelemetryEndpoint: string
+}
+
+export type SavedSettings = {
+  host?: string | null
+  httpPort?: number | null
+  grpcPort?: number | null
+  browserPort?: number | null
+  openBrowser?: boolean | null
+  dbMaxSize?: string | null
+  selfTelemetryEndpoint?: string | null
+}
+
+export type SettingsSources = Record<SettingField, SettingSource>
+
+export type SettingsSnapshot = {
+  effective: SettingsValues
+  saved: SavedSettings
+  defaults: SettingsValues
+  sources: SettingsSources
+  restartRequired: boolean
+  restartRequiredFields: SettingField[]
+}

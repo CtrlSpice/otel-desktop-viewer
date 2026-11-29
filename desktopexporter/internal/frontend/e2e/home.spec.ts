@@ -149,8 +149,10 @@ test('Home service nodes retain card controls and keep incoming imports out of t
   const automaticColour = await colourDot.evaluate(
     element => getComputedStyle(element).backgroundColor
   )
-  await page.getByRole('button', { name: /^Season:/ }).click()
-  await page.getByRole('radio', { name: 'Winter' }).click()
+  await page.getByRole('button', { name: 'Settings' }).click()
+  const settings = page.getByRole('dialog', { name: 'Settings' })
+  await settings.getByRole('tab', { name: 'Appearance' }).click()
+  await settings.getByRole('button', { name: 'Winter' }).click()
   await page.keyboard.press('Escape')
   await expect(card).toHaveAttribute('aria-pressed', 'true')
   await expect(colourDot).toHaveCSS('background-color', automaticColour)
@@ -241,16 +243,13 @@ test('Home service nodes retain card controls and keep incoming imports out of t
     .locator('section')
     .first()
     .boundingBox())!
-  expect(connectBox.y).toBeCloseTo(drop.y + drop.height + 32, 0)
+  expect(connectBox.y).toBeCloseTo(drop.y + drop.height + 16, 0)
   const terminal = guide.getByRole('tabpanel', { name: 'HTTP' }).locator('..')
   const terminalBox = (await terminal.boundingBox())!
   expect(drop.x).toBeCloseTo(terminalBox.x, 0)
   expect(drop.width).toBeCloseTo(terminalBox.width, 0)
-  await expect(left.getByRole('button', { name: /^Import files\./ })).toHaveCSS(
-    'border-color',
-    await terminal.evaluate(element => getComputedStyle(element).borderColor)
-  )
-  expect(drop.height).toBe(96)
+  await expect(terminal).toHaveCSS('border-width', '0px')
+  expect(drop.height).toBe(80)
   expect(drop.y + drop.height).toBeLessThanOrEqual(guideBox.y + guideBox.height)
   expect(guideBox.y + guideBox.height).toBeLessThanOrEqual(storage.y)
   expect(guideBox.x + guideBox.width).toBeLessThanOrEqual(detailsBox.x)

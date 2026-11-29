@@ -3,6 +3,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { downloadOTLP, readOTLPText } from './export-service'
 
 afterEach(() => {
+  vi.useRealTimers()
   vi.restoreAllMocks()
   vi.unstubAllGlobals()
 })
@@ -88,6 +89,7 @@ describe('OTLP downloads', () => {
       expect(this.isConnected).toBe(true)
     })
 
+    vi.useFakeTimers()
     const signal = new AbortController().signal
     await downloadOTLP('trace', '00000000000000000000000000000001', signal)
     expect(fetchMock).toHaveBeenCalledWith(
@@ -99,6 +101,8 @@ describe('OTLP downloads', () => {
       Array.from(body)
     )
     expect(filename).toBe('trace-00000000000000000000000000000001.json')
+    expect(revokeObjectURL).not.toHaveBeenCalled()
+    vi.advanceTimersByTime(1000)
     expect(revokeObjectURL).toHaveBeenCalledWith('blob:export-test')
     expect(document.querySelector('a[download]')).toBeNull()
   })

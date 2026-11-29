@@ -52,6 +52,7 @@
 }
 
 .tooltip[data-tip]::before {
+  content: attr(data-tip) / '';
   color: var(--color-base-content);
   box-shadow: var(--popover-shadow);
   font-weight: 400;
@@ -664,6 +665,12 @@ html[data-theme] .cm-completionDetail::before {
   background-color: var(--item-hover-bg);
 }
 
+/* Place bottom-right status indicators inward on circular buttons so they clearly belong to the icon. */
+.indicator--circle > .indicator-item.indicator-bottom {
+  --indicator-b: 22%;
+  --indicator-e: 22%;
+}
+
 .drawer-header-btn {
   @apply btn btn-circle btn-ghost btn-neutral btn-sm shrink-0 gap-0 border-transparent px-0 py-0 text-sm font-normal tracking-tight shadow-none;
   color: var(--color-subtle);
@@ -716,6 +723,15 @@ html[data-theme] .cm-completionDetail::before {
 
 .input-surface__input:focus-visible {
   outline: none;
+}
+
+.input-surface:has(:where(input, textarea, [contenteditable='true']):disabled) {
+  opacity: 0.6;
+}
+
+.input-surface__input:disabled {
+  color: var(--color-muted);
+  cursor: default;
 }
 
 /* Query-entry controls. Use typed-field--pill for rounded ends. */

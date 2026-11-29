@@ -16,6 +16,10 @@ import (
 	envprovider "go.opentelemetry.io/collector/confmap/provider/envprovider"
 	yamlprovider "go.opentelemetry.io/collector/confmap/provider/yamlprovider"
 	"go.opentelemetry.io/collector/otelcol"
+	"go.opentelemetry.io/collector/pdata/pcommon"
+	"go.opentelemetry.io/collector/service/telemetry"
+	"go.opentelemetry.io/collector/service/telemetry/otelconftelemetry"
+	"go.uber.org/zap"
 )
 
 func testOptions() ConfigOptions {
@@ -255,6 +259,130 @@ func TestSelfTelemetryEndpointConfiguresBothSignalsExactly(t *testing.T) {
 	assert.Contains(t, joined, `extensions::duckdb::otlp_grpc_port: 15317`)
 	assert.Equal(t, 2, strings.Count(joined, `endpoint: "http://collector.example:4327"`),
 		"traces and metrics must use the exact supplied endpoint")
+}
+
+func TestSelfTelemetryEndpointFormatsAndTLSConfig(t *testing.T) {
+	cases := []struct {
+		name         string
+		input        string
+		wantDisplay  string
+		wantExporter string
+		wantInsecure bool
+	}{
+		{
+			name:         "bare host:port uses plaintext gRPC",
+			input:        "localhost:4327",
+			wantDisplay:  "localhost:4327",
+			wantExporter: "http://localhost:4327",
+			wantInsecure: true,
+		},
+		{
+			name:         "http URL uses plaintext gRPC",
+			input:        "http://localhost:4327",
+			wantDisplay:  "http://localhost:4327",
+			wantExporter: "http://localhost:4327",
+			wantInsecure: true,
+		},
+		{
+			name:         "uppercase HTTP URL normalizes scheme and uses plaintext gRPC",
+			input:        "HTTP://localhost:4327",
+			wantDisplay:  "http://localhost:4327",
+			wantExporter: "http://localhost:4327",
+			wantInsecure: true,
+		},
+		{
+			name:         "bare bracketed IPv6 uses plaintext gRPC",
+			input:        "[::1]:4327",
+			wantDisplay:  "[::1]:4327",
+			wantExporter: "http://[::1]:4327",
+			wantInsecure: true,
+		},
+		{
+			name:         "https URL uses TLS gRPC",
+			input:        "https://otel.example.com:4317",
+			wantDisplay:  "https://otel.example.com:4317",
+			wantExporter: "https://otel.example.com:4317",
+			wantInsecure: false,
+		},
+		{
+			name:         "uppercase HTTPS URL with root slash normalizes and uses TLS gRPC",
+			input:        "HTTPS://otel.example.com:4317/",
+			wantDisplay:  "https://otel.example.com:4317",
+			wantExporter: "https://otel.example.com:4317",
+			wantInsecure: false,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			o := testOptions()
+			o.SelfTelemetryEndpoint = tc.input
+
+			cfg, err := resolveConfig(t, o)
+			require.NoError(t, err)
+			require.NoError(t, cfg.Validate())
+
+			ext := cfg.Extensions[component.NewID(duckdbextension.Type)].(*duckdbextension.Config)
+			assert.Equal(t, tc.wantDisplay, ext.SelfTelemetryEndpoint)
+
+			resolver, err := confmap.NewResolver(confmap.ResolverSettings{
+				URIs: URIs(o),
+				ProviderFactories: []confmap.ProviderFactory{
+					envprovider.NewFactory(),
+					yamlprovider.NewFactory(),
+				},
+				DefaultScheme: "env",
+			})
+			require.NoError(t, err)
+			conf, err := resolver.Resolve(context.Background())
+			require.NoError(t, err)
+			sub, err := conf.Sub("service::telemetry")
+			require.NoError(t, err)
+
+			factories, err := Components()
+			require.NoError(t, err)
+			telCfg := factories.Telemetry.CreateDefaultConfig().(*otelconftelemetry.Config)
+			require.NoError(t, sub.Unmarshal(telCfg))
+			require.NoError(t, confmap.Validate(telCfg))
+			assert.False(t, telCfg.Metrics.MigratedFromV02)
+			assert.False(t, telCfg.Traces.MigratedFromV02)
+
+			require.Len(t, telCfg.Metrics.Readers, 1)
+			metricOTLP := telCfg.Metrics.Readers[0].Periodic.Exporter.OTLP
+			require.NotNil(t, metricOTLP)
+			require.NotNil(t, metricOTLP.Endpoint)
+			require.NotNil(t, metricOTLP.Insecure)
+			assert.Equal(t, tc.wantExporter, *metricOTLP.Endpoint)
+			assert.Equal(t, tc.wantInsecure, *metricOTLP.Insecure)
+
+			require.Len(t, telCfg.Traces.Processors, 1)
+			traceOTLP := telCfg.Traces.Processors[0].Batch.Exporter.OTLP
+			require.NotNil(t, traceOTLP)
+			require.NotNil(t, traceOTLP.Endpoint)
+			require.NotNil(t, traceOTLP.Insecure)
+			assert.Equal(t, tc.wantExporter, *traceOTLP.Endpoint)
+			assert.Equal(t, tc.wantInsecure, *traceOTLP.Insecure)
+
+			ctx := context.Background()
+			res := pcommon.NewResource()
+			mp, err := factories.Telemetry.CreateMeterProvider(ctx, telemetry.MeterSettings{
+				Settings: telemetry.Settings{Resource: &res},
+				Logger:   zap.NewNop(),
+			}, telCfg)
+			require.NoError(t, err)
+
+			tp, err := factories.Telemetry.CreateTracerProvider(ctx, telemetry.TracerSettings{
+				Settings: telemetry.Settings{Resource: &res},
+				Logger:   zap.NewNop(),
+			}, telCfg)
+			require.NoError(t, err)
+
+			canceledCtx, cancel := context.WithCancel(ctx)
+			cancel()
+			_ = mp.Shutdown(canceledCtx)
+			_ = tp.Shutdown(canceledCtx)
+		})
+	}
 }
 
 // TestComponentModuleVersionsMatchGoMod checks reported component versions

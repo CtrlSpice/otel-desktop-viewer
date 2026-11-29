@@ -1316,13 +1316,18 @@ for (const { id: theme } of THEMES) {
     await second.check()
     await expect(lines).toHaveCount(2)
 
-    await page.getByRole('button', { name: /^Season:/ }).click()
-    await page.getByRole('radio', { name: 'Winter' }).click()
+    await page.getByRole('button', { name: 'Settings' }).click()
+    const settings = page.getByRole('dialog', { name: 'Settings' })
+    await settings.getByRole('tab', { name: 'Appearance' }).click()
+    await settings.getByRole('button', { name: 'Winter' }).click()
     await page.keyboard.press('Escape')
     await expect.poll(drawing).toEqual(original)
     await page.reload()
     await expect(lines).toHaveCount(2)
-    await page.locator('.theme-toggle').click()
+    await page.getByRole('button', { name: 'Settings' }).click()
+    await settings.getByRole('tab', { name: 'Appearance' }).click()
+    await settings.getByRole('radio', { name: 'Night', exact: true }).click()
+    await page.keyboard.press('Escape')
     await expect.poll(drawing).toEqual(original)
   })
 }
@@ -2074,7 +2079,12 @@ test.describe('independent histogram aggregate loading', () => {
     await expect(
       page.getByRole('button', { name: 'Histogram count palette', exact: true })
     ).toHaveCount(0)
-    await page.locator('.theme-toggle').click()
+    const settingsBtn = page.getByRole('button', { name: 'Settings' })
+    await settingsBtn.click()
+    const settings = page.getByRole('dialog', { name: 'Settings' })
+    await settings.getByRole('tab', { name: 'Appearance' }).click()
+    await settings.getByRole('radio', { name: 'Night', exact: true }).click()
+    await page.keyboard.press('Escape')
     await expect(page.locator('html')).toHaveAttribute(
       'data-theme',
       'madoromi-aki-yoru'
@@ -2088,20 +2098,19 @@ test.describe('independent histogram aggregate loading', () => {
           )
       )
       .toEqual(countRamp('madoromi-aki-yoru', 4).map(rgb))
-    await page.locator('.theme-toggle').click()
+    await settingsBtn.click()
+    await settings.getByRole('tab', { name: 'Appearance' }).click()
+    await settings.getByRole('radio', { name: 'Day', exact: true }).click()
     await expect(page.locator('html')).toHaveAttribute(
       'data-theme',
       'madoromi-aki-hiru'
     )
-    const themeTrigger = page.getByRole('button', { name: /^Season:/ })
-    await themeTrigger.click()
-    const themePicker = page.locator('.theme-picker-popover:popover-open')
-    await themePicker.getByRole('radio', { name: 'Winter' }).click()
+    await settings.getByRole('button', { name: 'Winter' }).click()
     await assertCountInk()
-    await expect(themePicker).toBeVisible()
+    await expect(settings).toBeVisible()
     await page.keyboard.press('Escape')
-    await expect(themeTrigger).toBeFocused()
-    await expect(themePicker).not.toBeVisible()
+    await expect(settingsBtn).toBeFocused()
+    await expect(settings).not.toBeVisible()
     await page.reload()
     await assertCountInk()
     await page.getByRole('tab', { name: 'Histogram', exact: true }).click()

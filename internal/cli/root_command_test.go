@@ -4,9 +4,11 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"io"
 	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -351,4 +353,159 @@ func TestViewerReceivesCommandCancellation(t *testing.T) {
 		openURL: func(string) error { return nil },
 	}, "--open-browser=false")
 	require.ErrorIs(t, err, context.Canceled)
+}
+
+func TestSubcommandDefaultEndpointFromSavedSettings(t *testing.T) {
+	strVal := func(v string) *string { return &v }
+	intVal := func(v int) *int { return &v }
+
+	importFile := filepath.Join(t.TempDir(), "traces.json")
+	require.NoError(t, os.WriteFile(importFile, []byte(`{"resourceSpans":[{"scopeSpans":[{"spans":[{"traceId":"0123456789abcdef0123456789abcdef","spanId":"0123456789abcdef","name":"op","startTimeUnixNano":"1","endTimeUnixNano":"2"}]}]}]}`), 0o600))
+
+	captureClient := func(seen *[]string) *http.Client {
+		return &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			*seen = append(*seen, r.URL.Scheme+"://"+r.URL.Host+r.URL.Path)
+			var body string
+			switch {
+			case strings.HasPrefix(r.URL.Path, "/export/"):
+				body = `{"resourceSpans":[]}`
+			case r.URL.Path == "/api/import-config":
+				body = `{"otlpHttpPort":4318}`
+			case strings.HasPrefix(r.URL.Path, "/v1/"):
+				body = `{}`
+			default:
+				var req queryRPCRequest
+				_ = decodeExactJSONFromReader(r.Body, &req)
+				switch req.Method {
+				case "query":
+					body = `{"jsonrpc":"2.0","id":1,"result":{"columns":[],"rows":[],"truncated":false}}`
+				case "discoverTelemetry":
+					body = `{"jsonrpc":"2.0","id":1,"result":{"rows":[],"truncated":false}}`
+				case "getTraceOverview":
+					body = `{"jsonrpc":"2.0","id":1,"result":{"trace":{"traceID":"0123456789abcdef0123456789abcdef","spanCount":0,"logCount":0,"startTime":"0","durationNs":"0"},"spans":[],"logs":[]}}`
+				case "getSpan":
+					body = `{"jsonrpc":"2.0","id":1,"result":{"status":"notFound","spanID":"000000000000002a"}}`
+				default:
+					body = `{"jsonrpc":"2.0","id":1,"result":[]}`
+				}
+			}
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Status:     "200 OK",
+				Header:     http.Header{"Content-Type": []string{"application/json"}},
+				Body:       io.NopCloser(strings.NewReader(body)),
+			}, nil
+		})}
+	}
+
+	subcommands := [][]string{
+		{"query", "select 1"},
+		{"traces"},
+		{"logs"},
+		{"metrics"},
+		{"services"},
+		{"services", "connections", strings.Repeat("0", 64)},
+		{"attributes", "keys"},
+		{"attributes", "values", "http.method"},
+		{"trace", "0123456789abcdef0123456789abcdef"},
+		{"span", "000000000000002a"},
+		{"log", "018f0000-0000-7000-8000-000000000001", "--json"},
+		{"metric", "018f0000-0000-7000-8000-000000000001", "--json"},
+		{"export", "trace", "0123456789abcdef0123456789abcdef"},
+		{"import", importFile},
+	}
+
+	t.Run("saved host and browserPort apply when --endpoint is omitted", func(t *testing.T) {
+		settingsPath := filepath.Join(t.TempDir(), "settings", "settings.json")
+		require.NoError(t, settings.SaveFile(settingsPath, settings.FileValues{
+			Host:        strVal("127.0.0.1"),
+			BrowserPort: intVal(9005),
+		}))
+		for _, args := range subcommands {
+			var seen []string
+			_, _, err := execCLI(t, cliOptions{
+				settingsPath: settingsPath,
+				client:       captureClient(&seen),
+			}, args...)
+			require.NoError(t, err, "args=%v", args)
+			require.NotEmpty(t, seen, "args=%v", args)
+			assert.True(t, strings.HasPrefix(seen[0], "http://127.0.0.1:9005/"), "args=%v got=%s", args, seen[0])
+		}
+	})
+
+	t.Run("explicit --endpoint overrides saved settings", func(t *testing.T) {
+		settingsPath := filepath.Join(t.TempDir(), "settings", "settings.json")
+		require.NoError(t, settings.SaveFile(settingsPath, settings.FileValues{
+			Host:        strVal("127.0.0.1"),
+			BrowserPort: intVal(9005),
+		}))
+		for _, baseArgs := range subcommands {
+			var seen []string
+			args := append(append([]string(nil), baseArgs...), "--endpoint", "http://127.0.0.1:9999")
+			_, _, err := execCLI(t, cliOptions{
+				settingsPath: settingsPath,
+				client:       captureClient(&seen),
+			}, args...)
+			require.NoError(t, err, "args=%v", args)
+			require.NotEmpty(t, seen, "args=%v", args)
+			assert.True(t, strings.HasPrefix(seen[0], "http://127.0.0.1:9999/"), "args=%v got=%s", args, seen[0])
+		}
+	})
+
+	t.Run("wildcard and IPv6 hosts map to connectable URLs", func(t *testing.T) {
+		for _, tc := range []struct {
+			host string
+			port int
+			want string
+		}{
+			{host: "0.0.0.0", port: 9010, want: "http://localhost:9010/rpc"},
+			{host: "::", port: 9011, want: "http://localhost:9011/rpc"},
+			{host: "::0", port: 9013, want: "http://localhost:9013/rpc"},
+			{host: "0:0:0:0:0:0:0:0", port: 9014, want: "http://localhost:9014/rpc"},
+			{host: "::1", port: 9012, want: "http://[::1]:9012/rpc"},
+		} {
+			settingsPath := filepath.Join(t.TempDir(), "settings", "settings.json")
+			require.NoError(t, settings.SaveFile(settingsPath, settings.FileValues{
+				Host:        strVal(tc.host),
+				BrowserPort: intVal(tc.port),
+			}))
+			var seen []string
+			_, _, err := execCLI(t, cliOptions{
+				settingsPath: settingsPath,
+				client:       captureClient(&seen),
+			}, "query", "select 1")
+			require.NoError(t, err)
+			require.Equal(t, []string{tc.want}, seen)
+		}
+	})
+
+	t.Run("missing or corrupt settings.json falls back to http://localhost:8000", func(t *testing.T) {
+		missingPath := filepath.Join(t.TempDir(), "settings", "settings.json")
+		var seenMissing []string
+		_, _, err := execCLI(t, cliOptions{
+			settingsPath: missingPath,
+			client:       captureClient(&seenMissing),
+		}, "query", "select 1")
+		require.NoError(t, err)
+		require.Equal(t, []string{"http://localhost:8000/rpc"}, seenMissing)
+
+		corruptPath := filepath.Join(t.TempDir(), "settings", "settings.json")
+		require.NoError(t, os.MkdirAll(filepath.Dir(corruptPath), 0o700))
+		require.NoError(t, os.WriteFile(corruptPath, []byte(`{corrupt`), 0o600))
+		var seenCorrupt []string
+		_, _, err = execCLI(t, cliOptions{
+			settingsPath: corruptPath,
+			client:       captureClient(&seenCorrupt),
+		}, "query", "select 1")
+		require.NoError(t, err)
+		require.Equal(t, []string{"http://localhost:8000/rpc"}, seenCorrupt)
+	})
+}
+
+func decodeExactJSONFromReader(r io.Reader, target any) error {
+	raw, err := io.ReadAll(r)
+	if err != nil {
+		return err
+	}
+	return decodeExactJSON(raw, target)
 }

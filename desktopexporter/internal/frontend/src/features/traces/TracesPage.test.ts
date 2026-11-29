@@ -750,7 +750,7 @@ describe('shareable subtree focus', () => {
     expect(query()).toMatchObject({ focus: 'branch', span: 'branch' })
     await fireEvent.click(row('child')!)
     expect(query()).toMatchObject({ focus: 'branch', span: 'child' })
-    await fireEvent.click(screen.getByRole('button', { name: 'Full trace' }))
+    await fireEvent.click(screen.getByRole('button', { name: 'root' }))
     expect(query()).toEqual({ span: 'child', start: '100', end: '200' })
     expect(row('root')).not.toBeNull()
     history.back()

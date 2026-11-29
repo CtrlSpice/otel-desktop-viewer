@@ -150,11 +150,7 @@ func writeSelection(dir, name string) error {
 	if err != nil {
 		return err
 	}
-	previous, err := readSelection(settings)
-	if err != nil {
-		return err
-	}
-	if previous == name {
+	if previous, err := readSelection(settings); err == nil && previous == name {
 		return nil
 	}
 	tmp, err := os.CreateTemp(settings, ".active-database-")
@@ -252,7 +248,19 @@ func newManagedSessionManager(dir string, s *store.Store) *managedSessionManager
 	return &managedSessionManager{dir: dir, store: s}
 }
 
-func (m *managedSessionManager) ListDatabases(_ context.Context) (server.DatabaseList, error) {
+func (m *managedSessionManager) ListDatabases(ctx context.Context) (server.DatabaseList, error) {
+	if err := ctx.Err(); err != nil {
+		return server.DatabaseList{}, err
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return server.DatabaseList{}, err
+	}
+	return m.listDatabasesLocked()
+}
+
+func (m *managedSessionManager) listDatabasesLocked() (server.DatabaseList, error) {
 	entries, err := os.ReadDir(m.dir)
 	if err != nil {
 		return server.DatabaseList{}, fmt.Errorf("list managed databases: %w", err)
@@ -312,12 +320,18 @@ func (m *managedSessionManager) ListDatabases(_ context.Context) (server.Databas
 }
 
 func (m *managedSessionManager) OpenDatabase(ctx context.Context, name string) (server.DatabaseList, error) {
+	if err := ctx.Err(); err != nil {
+		return server.DatabaseList{}, err
+	}
 	if !isSessionFilename(name) {
 		return server.DatabaseList{}, fmt.Errorf("%w: %q must be a .duckdb filename in the app data folder",
 			server.ErrInvalidDatabaseName, name)
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return server.DatabaseList{}, err
+	}
 
 	canonical, found, err := findSessionEntry(m.dir, name)
 	if err != nil {
@@ -332,16 +346,22 @@ func (m *managedSessionManager) OpenDatabase(ctx context.Context, name string) (
 	}); err != nil {
 		return server.DatabaseList{}, err
 	}
-	return m.ListDatabases(ctx)
+	return m.listDatabasesLocked()
 }
 
 func (m *managedSessionManager) NewDatabase(ctx context.Context, rawName string) (server.DatabaseList, error) {
+	if err := ctx.Err(); err != nil {
+		return server.DatabaseList{}, err
+	}
 	name, err := normalizeNewSessionName(rawName)
 	if err != nil {
 		return server.DatabaseList{}, err
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return server.DatabaseList{}, err
+	}
 
 	if existing, found, err := findSessionEntry(m.dir, name); err != nil {
 		return server.DatabaseList{}, fmt.Errorf("inspect managed databases: %w", err)
@@ -354,7 +374,7 @@ func (m *managedSessionManager) NewDatabase(ctx context.Context, rawName string)
 	}); err != nil {
 		return server.DatabaseList{}, err
 	}
-	return m.ListDatabases(ctx)
+	return m.listDatabasesLocked()
 }
 
 // staticDatabaseManager reports read-only session metadata for explicit --db
@@ -363,7 +383,10 @@ type staticDatabaseManager struct {
 	active string
 }
 
-func (m staticDatabaseManager) ListDatabases(_ context.Context) (server.DatabaseList, error) {
+func (m staticDatabaseManager) ListDatabases(ctx context.Context) (server.DatabaseList, error) {
+	if err := ctx.Err(); err != nil {
+		return server.DatabaseList{}, err
+	}
 	return server.DatabaseList{
 		Managed:   false,
 		Active:    m.active,

@@ -43,7 +43,7 @@ func newMetricsCommand(client *http.Client, now func() time.Time) *cobra.Command
 			if err != nil {
 				return err
 			}
-			result, err := requestTelemetrySearch(cmd.Context(), client, options.Endpoint, "searchMetricSummaries", query, metricSummaryFields)
+			result, err := requestTelemetrySearch(cmd.Context(), client, resolveCommandEndpoint(cmd, options.Endpoint), "searchMetricSummaries", query, metricSummaryFields)
 			if err != nil {
 				return err
 			}

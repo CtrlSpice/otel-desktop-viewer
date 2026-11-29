@@ -1,4 +1,13 @@
-import type { DatabaseList, Stats } from '@/types/api-types'
+import type {
+  DatabaseList,
+  SavedSettings,
+  SettingField,
+  SettingSource,
+  SettingsSnapshot,
+  SettingsSources,
+  SettingsValues,
+  Stats,
+} from '@/types/api-types'
 import type { JsonStats } from '@/types/wire-types'
 import { callAppAPI, callRPC } from './telemetry-request'
 import { traceAPI } from './signals/trace-service'
@@ -57,6 +66,134 @@ function statsFromJSON(json: JsonStats): Stats {
   }
 }
 
+const SETTING_FIELDS: SettingField[] = [
+  'host',
+  'httpPort',
+  'grpcPort',
+  'browserPort',
+  'openBrowser',
+  'dbMaxSize',
+  'selfTelemetryEndpoint',
+]
+
+function isPlainObject(
+  value:
+    | DatabaseList
+    | DatabaseList['databases'][number]
+    | SettingsSnapshot
+    | SettingsValues
+    | SavedSettings
+    | SettingsSources
+): boolean {
+  return Object.prototype.toString.call(value) === '[object Object]'
+}
+
+function isStringValue(value: string): boolean {
+  // oxlint-disable-next-line anti-slop/no-runtime-typeof -- Validates string wire fields at the /api/settings HTTP boundary.
+  return typeof value === 'string'
+}
+
+function isBooleanValue(value: boolean): boolean {
+  return value === true || value === false
+}
+
+function isPortValue(value: number): boolean {
+  return Number.isInteger(value) && value >= 1 && value <= 65535
+}
+
+function isSettingSource(value: SettingSource): boolean {
+  return value === 'default' || value === 'file' || value === 'flag'
+}
+
+function isSettingsValues(values: SettingsValues): boolean {
+  return (
+    isPlainObject(values) &&
+    isStringValue(values.host) &&
+    isPortValue(values.httpPort) &&
+    isPortValue(values.grpcPort) &&
+    isPortValue(values.browserPort) &&
+    isBooleanValue(values.openBrowser) &&
+    isStringValue(values.dbMaxSize) &&
+    isStringValue(values.selfTelemetryEndpoint)
+  )
+}
+
+function isOptionalString(value: string | null | undefined): boolean {
+  return value === undefined || value === null || isStringValue(value)
+}
+
+function isOptionalPort(value: number | null | undefined): boolean {
+  return value === undefined || value === null || isPortValue(value)
+}
+
+function isOptionalBoolean(value: boolean | null | undefined): boolean {
+  return value === undefined || value === null || isBooleanValue(value)
+}
+
+function isSavedSettings(saved: SavedSettings): boolean {
+  return (
+    isPlainObject(saved) &&
+    isOptionalString(saved.host) &&
+    isOptionalPort(saved.httpPort) &&
+    isOptionalPort(saved.grpcPort) &&
+    isOptionalPort(saved.browserPort) &&
+    isOptionalBoolean(saved.openBrowser) &&
+    isOptionalString(saved.dbMaxSize) &&
+    isOptionalString(saved.selfTelemetryEndpoint)
+  )
+}
+
+function validateSettingsSnapshot(
+  snapshot: SettingsSnapshot
+): SettingsSnapshot {
+  if (
+    !isPlainObject(snapshot) ||
+    !isSettingsValues(snapshot.effective) ||
+    !isSettingsValues(snapshot.defaults) ||
+    !isSavedSettings(snapshot.saved) ||
+    !isPlainObject(snapshot.sources) ||
+    !isBooleanValue(snapshot.restartRequired) ||
+    !Array.isArray(snapshot.restartRequiredFields)
+  ) {
+    throw new Error('The viewer returned an invalid settings payload')
+  }
+  for (const field of SETTING_FIELDS) {
+    if (!isSettingSource(snapshot.sources[field])) {
+      throw new Error('The viewer returned an invalid settings payload')
+    }
+  }
+  for (const field of snapshot.restartRequiredFields) {
+    if (!SETTING_FIELDS.includes(field)) {
+      throw new Error('The viewer returned an invalid settings payload')
+    }
+  }
+  return snapshot
+}
+
+function isDatabaseEntry(entry: DatabaseList['databases'][number]): boolean {
+  return (
+    isPlainObject(entry) &&
+    isStringValue(entry.name) &&
+    Number.isFinite(entry.sizeBytes) &&
+    entry.sizeBytes >= 0 &&
+    isStringValue(entry.modifiedAt) &&
+    isBooleanValue(entry.active)
+  )
+}
+
+function validateDatabaseList(list: DatabaseList): DatabaseList {
+  if (
+    !isPlainObject(list) ||
+    !isBooleanValue(list.managed) ||
+    !isStringValue(list.active) ||
+    !Array.isArray(list.databases) ||
+    !list.databases.every(isDatabaseEntry)
+  ) {
+    throw new Error('The viewer returned an invalid databases payload')
+  }
+  return list
+}
+
 export let telemetryAPI = {
   ...traceAPI,
   ...logAPI,
@@ -65,27 +202,51 @@ export let telemetryAPI = {
   ...attributeSearchAPI,
   // Managed database sessions
   listDatabases: async (signal?: AbortSignal): Promise<DatabaseList> =>
-    callAppAPI<DatabaseList>('/api/databases', { signal }),
+    validateDatabaseList(
+      await callAppAPI<DatabaseList>('/api/databases', { signal })
+    ),
 
   openDatabase: async (
     name: string,
     signal?: AbortSignal
   ): Promise<DatabaseList> =>
-    callAppAPI<DatabaseList>('/api/databases/active', {
-      method: 'PUT',
-      body: JSON.stringify({ name }),
-      signal,
-    }),
+    validateDatabaseList(
+      await callAppAPI<DatabaseList>('/api/databases/active', {
+        method: 'PUT',
+        body: JSON.stringify({ name }),
+        signal,
+      })
+    ),
 
   newDatabase: async (
     name: string,
     signal?: AbortSignal
   ): Promise<DatabaseList> =>
-    callAppAPI<DatabaseList>('/api/databases', {
-      method: 'POST',
-      body: JSON.stringify({ name }),
-      signal,
-    }),
+    validateDatabaseList(
+      await callAppAPI<DatabaseList>('/api/databases', {
+        method: 'POST',
+        body: JSON.stringify({ name }),
+        signal,
+      })
+    ),
+
+  // Startup settings
+  getSettings: async (signal?: AbortSignal): Promise<SettingsSnapshot> =>
+    validateSettingsSnapshot(
+      await callAppAPI<SettingsSnapshot>('/api/settings', { signal })
+    ),
+
+  updateSettings: async (
+    saved: SavedSettings,
+    signal?: AbortSignal
+  ): Promise<SettingsSnapshot> =>
+    validateSettingsSnapshot(
+      await callAppAPI<SettingsSnapshot>('/api/settings', {
+        method: 'PUT',
+        body: JSON.stringify(saved),
+        signal,
+      })
+    ),
 
   // App config and stats methods
   getImportConfig: async (

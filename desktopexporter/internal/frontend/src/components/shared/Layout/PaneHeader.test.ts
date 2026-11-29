@@ -1,5 +1,6 @@
 // @vitest-environment jsdom
 import { describe, expect, it, vi } from 'vitest'
+import { createRawSnippet } from 'svelte'
 import { render, screen } from '@testing-library/svelte'
 import userEvent from '@testing-library/user-event'
 import PaneHeader, { paneTabID, type PaneTab } from './PaneHeader.svelte'
@@ -128,5 +129,62 @@ describe('PaneHeader main pill', () => {
     expect(screen.getByRole('region', { name: 'Main header' })).not.toHaveClass(
       'pane-header--pill'
     )
+  })
+
+  it('renders subrow inside the header while keeping title and badges in the primary title row', () => {
+    const subrow = createRawSnippet(() => ({
+      render: () => '<nav aria-label="Breadcrumb">Root > Parent</nav>',
+    }))
+    const { container } = render(PaneHeader, {
+      mode: 'title',
+      title: 'Main header',
+      subrow,
+      badges: [{ label: '3 spans' }],
+    })
+    const region = screen.getByRole('region', { name: 'Main header' })
+    expect(region).toHaveClass('pane-header--stacked')
+    const titleRow = container.querySelector('.pane-header__title-row')!
+    expect(titleRow.querySelector('.pane-header__title')).toHaveTextContent(
+      'Main header'
+    )
+    expect(titleRow.querySelector('.pane-header__badges')).toHaveTextContent(
+      '3 spans'
+    )
+    const subrowEl = container.querySelector('.pane-header__subrow')!
+    expect(region).toContainElement(subrowEl as HTMLElement)
+    expect(subrowEl).toContainElement(
+      screen.getByRole('navigation', { name: 'Breadcrumb' })
+    )
+  })
+
+  it('observes inner children when primary row mounts dynamically on subrow toggle', async () => {
+    const subrow = createRawSnippet(() => ({
+      render: () => '<nav aria-label="Breadcrumb">Root > Parent</nav>',
+    }))
+    const view = render(PaneHeader, {
+      mode: 'title',
+      title: 'Main header',
+    })
+    const region = screen.getByRole('region', { name: 'Main header' })
+    expect(region.querySelector('.pane-header__primary')).toBeNull()
+
+    await view.rerender({
+      mode: 'title',
+      title: 'Main header',
+      subrow,
+    })
+    const primary = region.querySelector('.pane-header__primary')!
+    expect(primary).toBeInTheDocument()
+
+    Object.defineProperty(region, 'getBoundingClientRect', {
+      value: () => ({ right: 100 }),
+    })
+    const extra = document.createElement('div')
+    Object.defineProperty(extra, 'getBoundingClientRect', {
+      value: () => ({ right: 200 }),
+    })
+    primary.appendChild(extra)
+    await Promise.resolve()
+    expect(region).toHaveClass('pane-header--overflow')
   })
 })

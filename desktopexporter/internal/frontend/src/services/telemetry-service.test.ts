@@ -315,6 +315,19 @@ describe('request cancellation', () => {
       'POST',
       (signal: AbortSignal) => telemetryAPI.newDatabase('fresh', signal),
     ],
+    [
+      'GET /api/settings',
+      '/api/settings',
+      'GET',
+      (signal: AbortSignal) => telemetryAPI.getSettings(signal),
+    ],
+    [
+      'PUT /api/settings',
+      '/api/settings',
+      'PUT',
+      (signal: AbortSignal) =>
+        telemetryAPI.updateSettings({ browserPort: 8080 }, signal),
+    ],
   ] as const)(
     'forwards cancellation through %s',
     async (_label, url, method, invoke) => {
@@ -694,6 +707,18 @@ describe('request parameters', () => {
         body: JSON.stringify({ name: 'after-dinner' }),
       },
     })
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => ({
+        ok: true,
+        status: 200,
+        json: async () => ({ managed: 'yes', active: 42, databases: null }),
+      }))
+    )
+    await expect(telemetryAPI.listDatabases()).rejects.toThrow(
+      'The viewer returned an invalid databases payload'
+    )
   })
 
   it.each([
@@ -911,5 +936,141 @@ describe('request parameters', () => {
       startTime: '18446744073709551615',
       endTime: '0',
     })
+  })
+
+  it('reads and updates /api/settings payloads and surfaces server errors', async () => {
+    const snapshot = {
+      effective: {
+        host: 'localhost',
+        httpPort: 4318,
+        grpcPort: 4317,
+        browserPort: 8000,
+        openBrowser: true,
+        dbMaxSize: '2GB',
+        selfTelemetryEndpoint: '',
+      },
+      saved: { browserPort: 8080 },
+      defaults: {
+        host: 'localhost',
+        httpPort: 4318,
+        grpcPort: 4317,
+        browserPort: 8000,
+        openBrowser: true,
+        dbMaxSize: '2GB',
+        selfTelemetryEndpoint: '',
+      },
+      sources: {
+        host: 'default',
+        httpPort: 'default',
+        grpcPort: 'default',
+        browserPort: 'default',
+        openBrowser: 'default',
+        dbMaxSize: 'default',
+        selfTelemetryEndpoint: 'default',
+      },
+      restartRequired: true,
+      restartRequiredFields: ['browserPort'],
+    }
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify(snapshot), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        })
+      )
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify(snapshot), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        })
+      )
+      .mockResolvedValueOnce(
+        new Response('invalid settings: ports must be distinct', {
+          status: 400,
+        })
+      )
+    vi.stubGlobal('fetch', fetchMock)
+
+    const loaded = await telemetryAPI.getSettings()
+    expect(loaded).toEqual(snapshot)
+    expect(fetchMock).toHaveBeenNthCalledWith(
+      1,
+      '/api/settings',
+      expect.objectContaining({ method: 'GET' })
+    )
+
+    const updated = await telemetryAPI.updateSettings({ browserPort: 8080 })
+    expect(updated).toEqual(snapshot)
+    expect(fetchMock).toHaveBeenNthCalledWith(
+      2,
+      '/api/settings',
+      expect.objectContaining({
+        method: 'PUT',
+        body: JSON.stringify({ browserPort: 8080 }),
+        headers: { 'Content-Type': 'application/json' },
+      })
+    )
+
+    await expect(
+      telemetryAPI.updateSettings({ httpPort: 4317 })
+    ).rejects.toThrow('invalid settings: ports must be distinct')
+  })
+
+  it('rejects malformed /api/settings payloads at the boundary', async () => {
+    const malformedSaved = {
+      effective: {
+        host: 'localhost',
+        httpPort: 4318,
+        grpcPort: 4317,
+        browserPort: 8000,
+        openBrowser: true,
+        dbMaxSize: '2GB',
+        selfTelemetryEndpoint: '',
+      },
+      saved: { browserPort: '8080' },
+      defaults: {
+        host: 'localhost',
+        httpPort: 4318,
+        grpcPort: 4317,
+        browserPort: 8000,
+        openBrowser: true,
+        dbMaxSize: '2GB',
+        selfTelemetryEndpoint: '',
+      },
+      sources: {
+        host: 'default',
+        httpPort: 'default',
+        grpcPort: 'default',
+        browserPort: 'default',
+        openBrowser: 'default',
+        dbMaxSize: 'default',
+        selfTelemetryEndpoint: 'default',
+      },
+      restartRequired: false,
+      restartRequiredFields: [],
+    }
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ resourceSpans: [] }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        })
+      )
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify(malformedSaved), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        })
+      )
+    vi.stubGlobal('fetch', fetchMock)
+
+    await expect(telemetryAPI.getSettings()).rejects.toThrow(
+      'The viewer returned an invalid settings payload'
+    )
+    await expect(
+      telemetryAPI.updateSettings({ browserPort: 8080 })
+    ).rejects.toThrow('The viewer returned an invalid settings payload')
   })
 })

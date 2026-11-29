@@ -1,0 +1,549 @@
+import AxeBuilder from '@axe-core/playwright'
+import { routeTelemetry } from './telemetry-fixtures'
+import { expect, test } from './test-fixtures'
+import type { SavedSettings, SettingsSnapshot } from '../src/types/api-types'
+
+const DEFAULTS = {
+  host: 'localhost',
+  httpPort: 4318,
+  grpcPort: 4317,
+  browserPort: 8000,
+  openBrowser: true,
+  dbMaxSize: '2GB',
+  selfTelemetryEndpoint: '',
+}
+
+const EMPTY_STATS = {
+  storage: { sizeBytes: 0, maxSizeBytes: 0 },
+  traces: {
+    traceCount: 0,
+    spanCount: 0,
+    serviceCount: 0,
+    errorCount: 0,
+    lastReceived: null,
+  },
+  logs: { logCount: 0, errorCount: 0, lastReceived: null },
+  metrics: { metricCount: 0, dataPointCount: 0, lastReceived: null },
+  rejections: [],
+}
+
+async function routeEmptyTelemetry(page: Parameters<typeof routeTelemetry>[0]) {
+  await routeTelemetry(page, async route => {
+    const { id, method } = route.request().postDataJSON() as {
+      id: number
+      method: string
+    }
+    const result =
+      method === 'getStats'
+        ? EMPTY_STATS
+        : method === 'getServiceCount'
+          ? 0
+          : method === 'discoverTelemetry'
+            ? { rows: [], truncated: false }
+            : []
+    await route.fulfill({ json: { jsonrpc: '2.0', id, result } })
+  })
+}
+
+test('edits, saves, resets, discloses help, and passes accessibility checks on Settings dialog', async ({
+  page,
+}) => {
+  let saved: SavedSettings = {}
+  const makeSnapshot = (): SettingsSnapshot => {
+    const fields = [
+      'browserPort',
+      'dbMaxSize',
+      'host',
+      'httpPort',
+      'grpcPort',
+      'openBrowser',
+      'selfTelemetryEndpoint',
+    ] as const
+    const changed = fields.filter(field => {
+      const value = saved[field]
+      return value !== undefined && value !== null && value !== DEFAULTS[field]
+    })
+    return {
+      effective: { ...DEFAULTS, httpPort: 5318 },
+      saved,
+      defaults: { ...DEFAULTS },
+      sources: {
+        host: 'default',
+        httpPort: 'flag',
+        grpcPort: 'default',
+        browserPort: 'default',
+        openBrowser: 'default',
+        dbMaxSize: 'default',
+        selfTelemetryEndpoint: 'default',
+      },
+      restartRequired: changed.length > 0,
+      restartRequiredFields: changed,
+    }
+  }
+
+  await page.route('**/api/import-config', route =>
+    route.fulfill({ json: { otlpHttpPort: 5318 } })
+  )
+  await page.route('**/api/settings', async route => {
+    if (route.request().method() === 'PUT') {
+      saved = route.request().postDataJSON() as SavedSettings
+    }
+    await route.fulfill({ json: makeSnapshot() })
+  })
+  await routeEmptyTelemetry(page)
+
+  await page.goto('/?time=all')
+
+  const trigger = page.getByRole('button', { name: 'Settings' })
+  await trigger.click()
+
+  const dialog = page.getByRole('dialog', { name: 'Settings' })
+  await expect(dialog).toBeVisible()
+  await expect(dialog.getByRole('tab')).toHaveCount(2)
+  await expect(dialog.getByRole('tab', { name: 'Startup' })).toHaveAttribute(
+    'aria-selected',
+    'true'
+  )
+
+  const flagBadge = 'currently: 5318 (flag)'
+  const httpHelpText = 'Receives OTLP telemetry over HTTP.'
+  await expect(dialog.getByText(flagBadge)).toBeVisible()
+  await expect(dialog.getByText(httpHelpText)).toBeHidden()
+  await expect(
+    dialog.getByRole('button', { name: 'About Open browser on startup' })
+  ).toHaveCount(0)
+  await expect(
+    dialog.getByRole('button', { name: 'About Viewer telemetry' })
+  ).toHaveCount(0)
+
+  const surfaceBg = await dialog.evaluate(el => ({
+    dialog: getComputedStyle(el).backgroundColor,
+    header: getComputedStyle(el.querySelector('.pane-header')!).backgroundColor,
+  }))
+  expect(surfaceBg.header).toBe(surfaceBg.dialog)
+
+  // Keyboard Tab moves from OTLP HTTP port input directly to its pure ? button.
+  const httpPortInput = dialog.getByRole('textbox', { name: 'OTLP HTTP port' })
+  await httpPortInput.focus()
+  await page.keyboard.press('Tab')
+  const httpHelpBtn = dialog.getByRole('button', {
+    name: 'About OTLP HTTP port',
+  })
+  await expect(httpHelpBtn).toBeFocused()
+  await page.keyboard.press('Space')
+  await expect(httpHelpBtn).toHaveAttribute('aria-expanded', 'true')
+  await expect(dialog.getByText(httpHelpText)).toBeVisible()
+  await dialog.getByText(httpHelpText).click()
+  await expect(dialog.getByText(httpHelpText)).toBeVisible()
+
+  // Accessibility scan in light mode with running value badge and help card visible.
+  const lightResults = await new AxeBuilder({ page })
+    .include('.settings-dialog')
+    .analyze()
+  expect(lightResults.violations).toEqual([])
+
+  // Escape closes the disclosure row first without closing the dialog.
+  await page.keyboard.press('Escape')
+  await expect(dialog).toBeVisible()
+  await expect(httpHelpBtn).toHaveAttribute('aria-expanded', 'false')
+  await expect(dialog.getByText(httpHelpText)).toBeHidden()
+
+  // Port collision error callout card passes Axe in light mode too.
+  const browserPortInput = dialog.getByRole('textbox', {
+    name: 'Browser UI port',
+  })
+  await browserPortInput.fill('4318')
+  await expect(
+    dialog.getByText('Already used by Browser UI port.')
+  ).toBeVisible()
+  const lightErrorResults = await new AxeBuilder({ page })
+    .include('.settings-dialog')
+    .analyze()
+  expect(lightErrorResults.violations).toEqual([])
+
+  await dialog.getByRole('button', { name: 'About Host' }).press('Space')
+  await expect(
+    dialog.getByText('Bind address for the web UI and OTLP receivers.')
+  ).toBeVisible()
+  await page.keyboard.press('Escape')
+  await expect(dialog).toBeVisible()
+
+  await browserPortInput.fill('8085')
+  const storageLimitInput = dialog.getByRole('textbox', {
+    name: 'Storage limit',
+  })
+  await storageLimitInput.fill('512')
+  await dialog.getByLabel('Unit', { exact: true }).selectOption('MB')
+
+  // Pressing Enter in a Startup input submits cleanly via the associated Apply submit button.
+  await storageLimitInput.press('Enter')
+  await expect(dialog.getByText('Saved · restart to apply')).toBeVisible()
+  await expect(dialog.getByRole('button', { name: 'Cancel' })).toHaveCount(0)
+
+  await page.keyboard.press('Escape')
+  await expect(dialog).toBeHidden()
+  await expect(
+    page.getByRole('button', { name: 'Settings (restart required)' })
+  ).toBeVisible()
+
+  // Switch theme to dark mode via Appearance and verify Axe + pending restart note on reopened dialog.
+  await page
+    .getByRole('button', { name: 'Settings (restart required)' })
+    .click()
+  await expect(dialog).toBeVisible()
+  await dialog.getByRole('tab', { name: 'Appearance' }).click()
+  await dialog.getByRole('radio', { name: 'Night', exact: true }).click()
+  await page.keyboard.press('Escape')
+  await expect(dialog).toBeHidden()
+  await page
+    .getByRole('button', { name: 'Settings (restart required)' })
+    .click()
+  await expect(dialog).toBeVisible()
+  await expect(dialog.getByText('Saved · restart to apply')).toHaveCount(0)
+  await expect(dialog.getByText('Restart to apply')).toBeVisible()
+  await expect(dialog.getByText('currently: 8000')).toBeVisible()
+  await expect(dialog.getByText('currently: 2GB')).toBeVisible()
+
+  const browserHelpBtn = dialog.getByRole('button', {
+    name: 'About Browser UI port',
+  })
+  await expect(browserHelpBtn).toHaveCSS('opacity', '0')
+  await expect(httpHelpBtn).toHaveCSS('opacity', '0')
+  await browserHelpBtn.press('Space')
+  await expect(
+    dialog.getByText('Serves the web UI and viewer API.')
+  ).toBeVisible()
+
+  const darkResults = await new AxeBuilder({ page })
+    .include('.settings-dialog')
+    .analyze()
+  expect(darkResults.violations).toEqual([])
+
+  await page.keyboard.press('Escape')
+  await expect(browserHelpBtn).toHaveAttribute('aria-expanded', 'false')
+
+  await dialog.getByRole('button', { name: 'Reset' }).click()
+  await dialog.getByRole('button', { name: 'Apply' }).click()
+  await expect(dialog.getByText('Settings saved.')).toBeVisible()
+  await page.keyboard.press('Escape')
+  await expect(dialog).toBeHidden()
+  await expect(page.getByRole('button', { name: 'Settings' })).toBeVisible()
+
+  // Checking Viewer telemetry keeps Collector endpoint clean until blurred empty, and error card passes Axe in dark mode.
+  await page.getByRole('button', { name: 'Settings' }).click()
+  await expect(dialog).toBeVisible()
+  await dialog.getByRole('checkbox', { name: 'Viewer telemetry' }).check()
+  const endpointInput = dialog.getByRole('textbox', {
+    name: 'Collector endpoint',
+  })
+  await expect(endpointInput).toBeVisible()
+  await expect(dialog.getByRole('alert')).toHaveCount(0)
+  await expect(dialog.getByRole('button', { name: 'Apply' })).toBeDisabled()
+  await endpointInput.focus()
+  await page.keyboard.press('Tab')
+  await expect(dialog.getByRole('alert')).toHaveText(
+    'Enter a host:port (like localhost:4327) or http(s) URL.'
+  )
+  const darkErrorResults = await new AxeBuilder({ page })
+    .include('.settings-dialog')
+    .analyze()
+  expect(darkErrorResults.violations).toEqual([])
+})
+
+test('switches and creates managed sessions inside Settings', async ({
+  page,
+}) => {
+  await routeEmptyTelemetry(page)
+  await page.route('**/api/settings', route =>
+    route.fulfill({
+      status: 503,
+      body: 'Settings management is not available',
+    })
+  )
+  let sessions = {
+    managed: true,
+    active: 'current.duckdb',
+    databases: [
+      {
+        name: 'current.duckdb',
+        sizeBytes: 12000,
+        modifiedAt: '2026-11-26T18:00:00Z',
+        active: true,
+      },
+      {
+        name: 'checkout.duckdb',
+        sizeBytes: 24500,
+        modifiedAt: '2026-11-26T17:00:00Z',
+        active: false,
+      },
+    ],
+  }
+  await page.route('**/api/databases', async route => {
+    const req = route.request()
+    if (req.method() === 'POST') {
+      sessions = {
+        managed: true,
+        active: 'after-dinner.duckdb',
+        databases: [
+          {
+            name: 'after-dinner.duckdb',
+            sizeBytes: 4096,
+            modifiedAt: '2026-11-26T18:05:00Z',
+            active: true,
+          },
+          ...sessions.databases.map(entry => ({ ...entry, active: false })),
+        ],
+      }
+      await route.fulfill({ json: sessions, status: 201 })
+      return
+    }
+    await route.fulfill({ json: sessions })
+  })
+  await page.route('**/api/databases/active', async route => {
+    const body = JSON.parse(route.request().postData() ?? '{}') as {
+      name?: string
+    }
+    sessions = {
+      ...sessions,
+      active: body.name ?? sessions.active,
+      databases: sessions.databases.map(entry => ({
+        ...entry,
+        active: entry.name === body.name,
+      })),
+    }
+    await route.fulfill({ json: sessions })
+  })
+
+  await page.goto('/?time=all')
+  await page.getByRole('button', { name: 'Settings' }).click()
+  const dialog = page.getByRole('dialog', { name: 'Settings' })
+  await expect(dialog).toBeVisible()
+  await expect(dialog.getByRole('tab')).toHaveCount(2)
+  await expect(dialog.getByRole('tab', { name: 'Databases' })).toHaveAttribute(
+    'aria-selected',
+    'true'
+  )
+  await expect(dialog.getByRole('button', { name: 'Apply' })).toHaveCount(0)
+  await expect(dialog.getByRole('button', { name: 'Reset' })).toHaveCount(0)
+
+  await dialog.getByRole('button', { name: /checkout/ }).click()
+  await expect(dialog).toBeHidden()
+
+  await page.getByRole('button', { name: 'Settings' }).click()
+  await expect(
+    dialog.getByRole('button', { name: /checkout/ })
+  ).toHaveAttribute('aria-pressed', 'true')
+
+  await dialog.getByLabel('New database name').fill('after-dinner')
+  const databasesAxe = await new AxeBuilder({ page })
+    .include('.settings-dialog')
+    .analyze()
+  expect(databasesAxe.violations).toEqual([])
+  await dialog.getByRole('button', { name: 'Create' }).click()
+  await expect(dialog).toBeHidden()
+})
+
+test('shows all three tabs on desktop and falls back to Appearance-only when Settings and Databases are unavailable', async ({
+  page,
+}) => {
+  await routeEmptyTelemetry(page)
+  await page.route('**/api/databases', route =>
+    route.fulfill({
+      json: {
+        managed: true,
+        active: 'current.duckdb',
+        databases: [
+          {
+            name: 'current.duckdb',
+            sizeBytes: 12000,
+            modifiedAt: '2026-11-26T18:00:00Z',
+            active: true,
+          },
+        ],
+      },
+    })
+  )
+
+  await page.setViewportSize({ width: 1440, height: 900 })
+  await page.goto('/?time=all')
+  await page.getByRole('button', { name: 'Settings' }).click()
+
+  const dialog = page.getByRole('dialog', { name: 'Settings' })
+  await expect(dialog).toBeVisible()
+  const tabs = dialog.getByRole('tab')
+  await expect(tabs).toHaveCount(3)
+  await expect(tabs.nth(0)).toHaveAccessibleName('Databases')
+  await expect(tabs.nth(1)).toHaveAccessibleName('Startup')
+  await expect(tabs.nth(2)).toHaveAccessibleName('Appearance')
+
+  // All three tab labels must stay visibly rendered without container sr-only clipping.
+  const labelBoxes = await dialog
+    .locator('.header-tab__label')
+    .evaluateAll(labels =>
+      labels.map(label => {
+        const rect = label.getBoundingClientRect()
+        return {
+          text: label.textContent?.trim(),
+          width: rect.width,
+          height: rect.height,
+        }
+      })
+    )
+  expect(labelBoxes.map(item => item.text)).toEqual([
+    'Databases',
+    'Startup',
+    'Appearance',
+  ])
+  for (const box of labelBoxes) {
+    expect(box.width).toBeGreaterThan(20)
+    expect(box.height).toBeGreaterThan(8)
+  }
+
+  await tabs.nth(2).click()
+  await expect(dialog.getByRole('button', { name: 'Apply' })).toHaveCount(0)
+  await expect(dialog.getByRole('button', { name: 'Reset' })).toHaveCount(0)
+  await expect(
+    dialog.getByRole('radio', { name: 'System', exact: true })
+  ).toHaveAttribute('aria-checked', 'true')
+  await dialog.getByRole('button', { name: 'Winter' }).click()
+  await expect(dialog).toBeVisible()
+  await expect(page.locator('html')).toHaveAttribute(
+    'data-theme',
+    'madoromi-fuyu-hiru'
+  )
+
+  const lightAxe = await new AxeBuilder({ page })
+    .include('.settings-dialog')
+    .analyze()
+  expect(lightAxe.violations).toEqual([])
+
+  await dialog.getByRole('radio', { name: 'Night', exact: true }).click()
+  await expect(page.locator('html')).toHaveAttribute(
+    'data-theme',
+    'madoromi-fuyu-yoru'
+  )
+  const darkAxe = await new AxeBuilder({ page })
+    .include('.settings-dialog')
+    .analyze()
+  expect(darkAxe.violations).toEqual([])
+
+  await dialog.getByRole('radio', { name: 'System', exact: true }).click()
+  await expect(page.locator('html')).toHaveAttribute(
+    'data-theme',
+    'madoromi-fuyu-hiru'
+  )
+  await page.emulateMedia({ colorScheme: 'dark' })
+  await expect(page.locator('html')).toHaveAttribute(
+    'data-theme',
+    'madoromi-fuyu-yoru'
+  )
+
+  // Appearance-only fallback when neither /api/settings nor managed databases exist.
+  await page.route('**/api/settings', route =>
+    route.fulfill({ status: 503, body: 'Settings management is not available' })
+  )
+  await page.route('**/api/databases', route =>
+    route.fulfill({ json: { managed: false, active: '', databases: [] } })
+  )
+  await page.reload()
+  await page.getByRole('button', { name: 'Settings' }).click()
+  await expect(dialog).toBeVisible()
+  await expect(dialog.getByRole('tab')).toHaveCount(0)
+  await dialog.getByRole('button', { name: 'Spring' }).click()
+  await expect(page.locator('html')).toHaveAttribute(
+    'data-theme',
+    'madoromi-haru-yoru'
+  )
+  const fallbackAxe = await new AxeBuilder({ page })
+    .include('.settings-dialog')
+    .analyze()
+  expect(fallbackAxe.violations).toEqual([])
+})
+
+test('wraps long running values in Startup without horizontal overflow or control overlap', async ({
+  page,
+}) => {
+  await routeEmptyTelemetry(page)
+  const snapshot: SettingsSnapshot = {
+    effective: {
+      ...DEFAULTS,
+      host: '2001:0db8:85a3:0000:0000:8a2e:0370:7334',
+      selfTelemetryEndpoint:
+        'https://collector.very-long-internal-observability-hostname.example.com:4317',
+    },
+    saved: {
+      selfTelemetryEndpoint: 'localhost:4327',
+    },
+    defaults: { ...DEFAULTS },
+    sources: {
+      host: 'flag',
+      httpPort: 'default',
+      grpcPort: 'default',
+      browserPort: 'default',
+      openBrowser: 'default',
+      dbMaxSize: 'default',
+      selfTelemetryEndpoint: 'file',
+    },
+    restartRequired: true,
+    restartRequiredFields: ['selfTelemetryEndpoint'],
+  }
+
+  await page.route('**/api/settings', route =>
+    route.fulfill({ json: snapshot })
+  )
+  await page.route('**/api/databases', route =>
+    route.fulfill({ json: { managed: false, active: '', databases: [] } })
+  )
+
+  await page.goto('/?time=all')
+  await page
+    .getByRole('button', { name: 'Settings (restart required)' })
+    .click()
+
+  const dialog = page.getByRole('dialog', { name: 'Settings' })
+  await expect(dialog).toBeVisible()
+  await expect(
+    dialog.getByText(
+      'currently: 2001:0db8:85a3:0000:0000:8a2e:0370:7334 (flag)'
+    )
+  ).toBeVisible()
+  await expect(
+    dialog.getByText(
+      'currently: https://collector.very-long-internal-observability-hostname.example.com:4317'
+    )
+  ).toBeVisible()
+
+  const layout = await dialog.evaluate(el => {
+    const body = el.querySelector('.settings-dialog__body')
+    if (!body) throw new Error('missing .settings-dialog__body')
+    const rows = Array.from(el.querySelectorAll('.settings-row'))
+      .filter(row => row.querySelector('.settings-running-value'))
+      .map(row => {
+        const rowRect = row.getBoundingClientRect()
+        const badge = row
+          .querySelector('.settings-running-value')!
+          .getBoundingClientRect()
+        const control = row
+          .querySelector('.settings-row__control')!
+          .getBoundingClientRect()
+        return {
+          badgeRight: badge.right,
+          controlLeft: control.left,
+          controlRight: control.right,
+          rowRight: rowRect.right,
+        }
+      })
+    return {
+      bodyScrollWidth: body.scrollWidth,
+      bodyClientWidth: body.clientWidth,
+      rows,
+    }
+  })
+
+  expect(layout.bodyScrollWidth).toBeLessThanOrEqual(layout.bodyClientWidth)
+  expect(layout.rows).toHaveLength(2)
+  for (const row of layout.rows) {
+    expect(row.controlRight).toBeLessThanOrEqual(row.rowRight + 0.5)
+    expect(row.badgeRight).toBeLessThanOrEqual(row.controlLeft + 0.5)
+  }
+})

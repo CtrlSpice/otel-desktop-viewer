@@ -49,4 +49,4 @@ EXPOSE 8000
 EXPOSE 4317
 EXPOSE 4318
 
-CMD [ "/root/otel-desktop-viewer", "--host", "0.0.0.0", "--grpc", "4317", "--http", "4318",  "--browser-port", "8000" ]
+CMD [ "/root/otel-desktop-viewer", "--host", "0.0.0.0", "--grpc", "4317", "--http", "4318", "--browser-port", "8000", "--open-browser=false" ]

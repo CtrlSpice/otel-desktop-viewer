@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { afterEach, describe, expect, it } from 'vitest'
 import { fireEvent, render, screen } from '@testing-library/svelte'
-import ThemeToggle from '../components/shared/Toolbar/ThemeToggle.svelte'
+import FadeHarness from './harnesses/FadeHarness.svelte'
 
 describe('Svelte transition fallback', () => {
   const animate = Element.prototype.animate
@@ -38,13 +38,13 @@ describe('Svelte transition fallback', () => {
   it('keeps main durations finite when reversing a keyed fade', async () => {
     const calls: Array<{ options: KeyframeAnimationOptions }> = []
     Element.prototype.animate = function (_keyframes, options) {
-      // SAFETY: ThemeToggle's locked Svelte 5.57.0 fade runtime passes options objects at both animate call sites.
+      // SAFETY: Svelte 5.57.0's fade runtime passes options objects at both animate call sites.
       calls.push({ options: options as KeyframeAnimationOptions })
       return animate.call(this, _keyframes, options)
     }
 
-    render(ThemeToggle)
-    const button = screen.getByRole('button', { name: /theme active/ })
+    render(FadeHarness)
+    const button = screen.getByRole('button')
 
     await fireEvent.click(button)
     await Promise.resolve()

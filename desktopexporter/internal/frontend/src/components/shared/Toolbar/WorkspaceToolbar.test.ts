@@ -34,6 +34,13 @@ describe('WorkspaceToolbar', () => {
     expect(
       screen.queryByRole('button', { name: /Expand search|Collapse search/ })
     ).not.toBeInTheDocument()
+    expect(
+      screen.queryByRole('button', { name: /^Season:/ })
+    ).not.toBeInTheDocument()
+    expect(
+      screen.queryByRole('button', { name: /theme active$/ })
+    ).not.toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Settings' })).toBeInTheDocument()
     expect(field).toBeVisible()
   })
 
@@ -45,7 +52,7 @@ describe('WorkspaceToolbar', () => {
   })
 
   it('preserves the refresh status and its accessible name', () => {
-    renderWithContexts(WorkspaceToolbar, {
+    const { container } = renderWithContexts(WorkspaceToolbar, {
       search,
       refreshPulse: true,
       refreshAsideTip: 'New traces',
@@ -54,5 +61,24 @@ describe('WorkspaceToolbar', () => {
       screen.getByRole('button', { name: 'Refresh: New traces' })
     ).toBeInTheDocument()
     expect(screen.getByRole('status')).toHaveTextContent('New traces')
+    expect(container.querySelector('.indicator-item')).toBeInTheDocument()
+  })
+
+  it('shows a bottom indicator while Live is enabled', async () => {
+    const { container } = renderWithContexts(WorkspaceToolbar, {
+      search,
+      onRefresh: () => {},
+    })
+    const live = screen.getByRole('button', { name: 'Live' })
+    expect(live).toHaveAttribute('aria-pressed', 'false')
+    expect(container.querySelector('.indicator-item')).toBeNull()
+
+    await userEvent.click(live)
+    expect(live).toHaveAttribute('aria-pressed', 'true')
+    expect(container.querySelector('.indicator-item')).toBeInTheDocument()
+
+    await userEvent.click(live)
+    expect(live).toHaveAttribute('aria-pressed', 'false')
+    expect(container.querySelector('.indicator-item')).toBeNull()
   })
 })

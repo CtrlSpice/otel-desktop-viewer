@@ -645,7 +645,7 @@ describe('WaterfallView collapse ownership', () => {
         expect.objectContaining({
           index: expect.any(Number),
           align: 'nearest',
-          smoothScroll: true,
+          smoothScroll: false,
           shouldThrowOnBounds: false,
         })
       )
@@ -706,9 +706,23 @@ describe('WaterfallView error navigation, vim brackets', () => {
 
 describe('WaterfallView subtree focus', () => {
   beforeEach(() => resetCollapseStoreForTests())
-  it('isolates nested branches and restores the original tree and its collapsed rows', async () => {
+  it('omits focus on level-0 spans, shows Row 2 ancestor breadcrumb with ellipsis overflow at depth 4, and matches ServiceDot to Row 1', async () => {
+    const root = spanNode('a', null, 0)
+    root.spanData.resource.attributes = [
+      { key: 'service.name', value: { kind: 'string', value: 'frontend' } },
+    ]
+    const childB = spanNode('b', 'a', 1)
+    const childC = spanNode('c', 'b', 2)
+    childC.spanData.resource.attributes = [
+      { key: 'service.name', value: { kind: 'string', value: 'postgres' } },
+    ]
     const spans = [
-      ...deepTree(),
+      root,
+      childB,
+      childC,
+      spanNode('d', 'c', 3),
+      spanNode('e', 'd', 4),
+      spanNode('f', 'e', 5),
       spanNode('sibling', 'a', 1),
       spanNode('other', null, 0),
     ]
@@ -721,21 +735,66 @@ describe('WaterfallView subtree focus', () => {
       })
     }
     const view = renderTree({ spans, onSelectSpan })
+    expect(
+      screen.queryByRole('button', { name: 'Focus on a subtree' })
+    ).toBeNull()
+    expect(
+      screen.queryByRole('button', { name: 'Focus on other subtree' })
+    ).toBeNull()
+    expect(
+      screen.getByRole('button', { name: 'Focus on b subtree' })
+    ).toBeInTheDocument()
+
     await collapseRow('e')
     const original = rowIDs()
+
     await fireEvent.click(
       screen.getByRole('button', { name: 'Focus on c subtree' })
     )
     expect(rowIDs()).toEqual(['c', 'd', 'e', 'f'])
     expect(spanRow('c')).toHaveAttribute('aria-level', '1')
+    expect(
+      screen.queryByRole('button', { name: 'Focus on c subtree' })
+    ).toBeNull()
+    expect(screen.queryByRole('button', { name: 'Full trace' })).toBeNull()
+
+    const header = document.querySelector('.pane-header')!
+    expect(
+      header.querySelector('.pane-header__title-row [role="img"]')
+    ).toHaveAttribute('aria-label', 'postgres')
+    expect(header.querySelector('.pane-header__title')).toHaveTextContent('c')
+
+    const nav = screen.getByRole('navigation', {
+      name: 'Focused span ancestry',
+    })
+    expect(nav.closest('.pane-header__subrow')).not.toBeNull()
+    expect(header).toContainElement(nav)
+    expect(nav).not.toHaveTextContent('c')
+    expect(screen.getByRole('button', { name: 'a' })).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'b' })).toBeInTheDocument()
+
     await fireEvent.click(
       screen.getByRole('button', { name: 'Focus on e subtree' })
     )
     expect(rowIDs()).toEqual(['e', 'f'])
+    expect(screen.getByRole('button', { name: 'a' })).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'd' })).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: 'b' })).toBeNull()
+
+    const ellipsis = screen.getByRole('button', {
+      name: 'Show 2 hidden ancestors',
+    })
+    await fireEvent.click(ellipsis)
+    const menu = screen.getByRole('group', { name: 'Hidden ancestors' })
+    expect(menu).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'b' })).toBeInTheDocument()
+
     await fireEvent.click(screen.getByRole('button', { name: 'c' }))
     expect(rowIDs()).toEqual(['c', 'd', 'e', 'f'])
-    await fireEvent.click(screen.getByRole('button', { name: 'Full trace' }))
+
+    await fireEvent.click(screen.getByRole('button', { name: 'a' }))
     expect(rowIDs()).toEqual(original)
+
     await fireEvent.click(
       screen.getByRole('button', { name: 'Focus on c subtree' })
     )

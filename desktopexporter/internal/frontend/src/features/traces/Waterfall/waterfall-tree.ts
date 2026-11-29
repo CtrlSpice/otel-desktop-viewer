@@ -175,6 +175,7 @@ export function spanSubtree(nodes: SpanNode[], id: string) {
   const index = nodes.findIndex(node => node.spanData.spanID === id)
   if (index < 0) return null
   const root = nodes[index]
+  if (root.depth <= 0) return null
   const ancestors: SpanNode[] = []
   let depth = root.depth
   for (let i = index - 1; depth > 0 && i >= 0; i--) {

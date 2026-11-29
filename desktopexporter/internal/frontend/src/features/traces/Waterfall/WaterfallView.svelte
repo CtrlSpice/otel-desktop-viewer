@@ -23,6 +23,7 @@
   } from './WaterfallTimeAxisHeader.svelte'
   import WaterfallRow from './WaterfallRow.svelte'
   import StickyAncestorRow from './StickyAncestorRow.svelte'
+  import SubtreeBreadcrumb from './SubtreeBreadcrumb.svelte'
   import { buildStickyTree, stickyAncestors } from './waterfall-sticky'
   import WaterfallColumnsPicker from './WaterfallColumnsPicker.svelte'
   import {
@@ -553,9 +554,6 @@
   )
 
   async function toggleCollapse(spanID: string) {
-    cancelExpansionScroll()
-    const expanding = effectiveCollapsed.has(spanID)
-    const toggledTraceID = traceID
     if (searchCollapsedParents) {
       const next = new Map(searchOverrides)
       next.set(spanID, !effectiveCollapsed.has(spanID))
@@ -566,14 +564,6 @@
       setCollapsedForTrace(collapseKey, next)
     }
     await clampScroll()
-    if (
-      expanding &&
-      traceID === toggledTraceID &&
-      !effectiveCollapsed.has(spanID)
-    ) {
-      activeScroll = centerExpandedBranch(spanID)
-      await activeScroll
-    }
   }
 
   /** Every parent that has children, for collapse-all. */
@@ -588,7 +578,6 @@
 
   // Separate idempotent verbs support mixed collapse states.
   function setAll(collapsed: boolean) {
-    cancelExpansionScroll()
     if (searchCollapsedParents) {
       const next = new Map<string, boolean>()
       for (const id of collapsibleSpanIDs) next.set(id, collapsed)
@@ -626,54 +615,52 @@
   )
   let stickyFrame = 0
 
+  function syncSticky() {
+    const viewport = gridHostEl?.querySelector<HTMLElement>(
+      '.waterfall-vlist-viewport'
+    )
+    if (!viewport) return
+    const rowBounds = viewport
+      .querySelector('tr[data-span-id]')
+      ?.getBoundingClientRect()
+    const height = rowBounds?.height || WATERFALL_ROW_HEIGHT_PX
+    const maxHeight = Math.max(height, viewport.clientHeight - height)
+    const active =
+      document.activeElement?.closest<HTMLElement>('[data-sticky-span]')
+    if (
+      active &&
+      gridHostEl?.contains(active) &&
+      !stickyAncestors(stickyTree, viewport.scrollTop, height, maxHeight).some(
+        ancestor =>
+          visibleRows[ancestor.index]?.spanNode.spanData.spanID ===
+          active.dataset.stickySpan
+      )
+    ) {
+      const row = viewport.querySelector<HTMLElement>(
+        `tr[data-span-id="${escapeForSelector(active.dataset.stickySpan!)}"]`
+      )
+      const bounds = row?.getBoundingClientRect()
+      const view = viewport.getBoundingClientRect()
+      if (
+        row &&
+        bounds &&
+        bounds.top >= view.top &&
+        bounds.bottom <= view.bottom
+      )
+        row.focus({ preventScroll: true })
+      else viewport.focus({ preventScroll: true })
+    }
+    stickyRowHeight = height
+    stickyViewportWidth = rowBounds?.width || viewport.clientWidth || gridWidth
+    stickyMaxHeight = maxHeight
+    treeScrollTop = viewport.scrollTop
+  }
+
   function queueStickyUpdate() {
     if (stickyFrame) return
     stickyFrame = requestAnimationFrame(() => {
       stickyFrame = 0
-      const viewport = gridHostEl?.querySelector<HTMLElement>(
-        '.waterfall-vlist-viewport'
-      )
-      if (!viewport) return
-      const rowBounds = viewport
-        .querySelector('tr[data-span-id]')
-        ?.getBoundingClientRect()
-      const height = rowBounds?.height || WATERFALL_ROW_HEIGHT_PX
-      const maxHeight = Math.max(height, viewport.clientHeight - height)
-      const active =
-        document.activeElement?.closest<HTMLElement>('[data-sticky-span]')
-      if (
-        active &&
-        gridHostEl?.contains(active) &&
-        !stickyAncestors(
-          stickyTree,
-          viewport.scrollTop,
-          height,
-          maxHeight
-        ).some(
-          ancestor =>
-            visibleRows[ancestor.index]?.spanNode.spanData.spanID ===
-            active.dataset.stickySpan
-        )
-      ) {
-        const row = viewport.querySelector<HTMLElement>(
-          `tr[data-span-id="${escapeForSelector(active.dataset.stickySpan!)}"]`
-        )
-        const bounds = row?.getBoundingClientRect()
-        const view = viewport.getBoundingClientRect()
-        if (
-          row &&
-          bounds &&
-          bounds.top >= view.top &&
-          bounds.bottom <= view.bottom
-        )
-          row.focus({ preventScroll: true })
-        else viewport.focus({ preventScroll: true })
-      }
-      stickyRowHeight = height
-      stickyViewportWidth =
-        rowBounds?.width || viewport.clientWidth || gridWidth
-      stickyMaxHeight = maxHeight
-      treeScrollTop = viewport.scrollTop
+      syncSticky()
     })
   }
 
@@ -712,70 +699,10 @@
   let vlistRef = $state<VirtualListRef | null>(null)
   let lastScrolledSelection: string | null = null
   let activeScroll: Promise<void> = Promise.resolve()
-  let cancelExpansionScroll = () => {}
   onDestroy(() => {
-    cancelExpansionScroll()
     if (stickyFrame) cancelAnimationFrame(stickyFrame)
   })
   let treeScrolled = $state(false)
-
-  function centerExpandedBranch(spanID: string): Promise<void> {
-    const viewport = scrollContainerEl?.querySelector<HTMLElement>(
-      '.waterfall-vlist-viewport'
-    )
-    const row = viewport?.querySelector<HTMLTableRowElement>(
-      `tr[data-span-id="${escapeForSelector(spanID)}"]`
-    )
-    if (!viewport || !row) return Promise.resolve()
-
-    const rowBounds = row.getBoundingClientRect()
-    const viewportBounds = viewport.getBoundingClientRect()
-    const start = viewport.scrollTop
-    const target = Math.max(
-      0,
-      Math.min(
-        viewport.scrollHeight - viewport.clientHeight,
-        start +
-          rowBounds.top +
-          rowBounds.height / 2 -
-          viewportBounds.top -
-          viewport.clientHeight / 2
-      )
-    )
-    if (window.matchMedia('(prefers-reduced-motion: reduce)').matches) {
-      viewport.scrollTop = target
-      return Promise.resolve()
-    }
-
-    // Scroll the measured row directly: the virtual-list index API can snap
-    // to its estimated destination while a native smooth scroll is in flight.
-    return new Promise(resolve => {
-      const listeners = new AbortController()
-      let frame = 0
-      const finish = () => {
-        cancelAnimationFrame(frame)
-        listeners.abort()
-        cancelExpansionScroll = () => {}
-        resolve()
-      }
-      cancelExpansionScroll = finish
-      for (const event of ['wheel', 'touchstart', 'pointerdown', 'keydown']) {
-        viewport.addEventListener(event, finish, {
-          passive: true,
-          signal: listeners.signal,
-        })
-      }
-      const started = performance.now()
-      const step = (now: number) => {
-        const progress = Math.min(1, (now - started) / 180)
-        const eased = progress * progress * (3 - 2 * progress)
-        viewport.scrollTop = start + (target - start) * eased
-        if (progress < 1) frame = requestAnimationFrame(step)
-        else finish()
-      }
-      frame = requestAnimationFrame(step)
-    })
-  }
 
   function handleTreeScroll(event: Event) {
     const viewport = event.target
@@ -784,17 +711,15 @@
       viewport.classList.contains('waterfall-vlist-viewport')
     ) {
       treeScrolled = viewport.scrollTop > 1
-      queueStickyUpdate()
+      syncSticky()
     }
   }
 
   function scrollTreeToTop() {
-    cancelExpansionScroll()
     void vlistRef?.scroll({
       index: 0,
       align: 'top',
-      smoothScroll: !window.matchMedia('(prefers-reduced-motion: reduce)')
-        .matches,
+      smoothScroll: false,
       shouldThrowOnBounds: false,
     })
   }
@@ -806,9 +731,8 @@
   // Preserve collapsed branches; scroll hidden selections to a visible ancestor.
   async function revealAndScrollToSpan(
     spanID: string,
-    smoothScroll = true
+    smoothScroll = false
   ): Promise<void> {
-    cancelExpansionScroll()
     let idx = visibleRowIndex(spanID)
     if (idx < 0) {
       for (const aid of ancestorIdsOf(spanID, parentBySpanID)) {
@@ -1023,10 +947,20 @@
   data-unmatched-log-count={logPartition.unmatched.length}
   style:--tree-count-width={`max(var(--waterfall-gutter-col), calc(${countDigits + 2}ch + 0.5rem))`}
 >
+  {#snippet subtreeBreadcrumb()}
+    {#if subtree}
+      <SubtreeBreadcrumb
+        ancestors={subtree.ancestors}
+        onSelect={id => void focusSubtree(id)}
+      />
+    {/if}
+  {/snippet}
+
   <PaneHeader
     pill
     mode="title"
     title={headerName}
+    subrow={subtree ? subtreeBreadcrumb : undefined}
     subtitleService={headerService || undefined}
     ariaLabel="Trace waterfall"
   >
@@ -1094,32 +1028,6 @@
       {/key}
     {/snippet}
   </PaneHeader>
-  {#if subtree}
-    <nav
-      class="flex shrink-0 flex-wrap items-center gap-1 px-3 py-1 text-sm"
-      aria-label="Focused span ancestry"
-    >
-      <button
-        type="button"
-        class="btn btn-ghost btn-xs"
-        onclick={() => focusSubtree(null)}
-      >
-        Full trace
-      </button>
-      {#each subtree.ancestors as node (node.spanData.spanID)}
-        <span aria-hidden="true">›</span>
-        <button
-          type="button"
-          class="btn btn-ghost btn-xs"
-          onclick={() => focusSubtree(node.spanData.spanID)}
-        >
-          {node.spanData.name}
-        </button>
-      {/each}
-      <span aria-hidden="true">›</span>
-      <span aria-current="location">{subtree.root.spanData.name}</span>
-    </nav>
-  {/if}
   <div class="waterfall-view__tree">
     <div
       class="waterfall-view__scroll"
@@ -1191,8 +1099,13 @@
                       {spanColWidth}
                       {optionalColumns}
                       {timeAxis}
-                      offset={ancestor.offset}
+                      timelineWidth={timelinePlotPx}
+                      traceStart={bounds.start}
+                      traceEnd={bounds.end}
+                      showStem={ancestor.showStem}
                       onSelect={() => void goToAncestor(sid)}
+                      onSelectTimelineRecord={record =>
+                        onSelectTimelineRecord(sid, record)}
                     />
                   </li>
                 {/each}
@@ -1241,8 +1154,8 @@
                   onSelectSpan(sid)
                   void focusRowTr(sid)
                 }}
-                onFocusSubtree={row.tree.childrenCount > 0 &&
-                sid !== subtree?.root.spanData.spanID
+                onFocusSubtree={row.spanNode.depth > 0 &&
+                row.tree.childrenCount > 0
                   ? () => focusSubtree(sid)
                   : undefined}
                 onToggleExpand={() => toggleCollapse(sid)}
@@ -1318,6 +1231,8 @@
   .waterfall-view__sticky {
     @apply absolute top-0 left-0 z-20 overflow-x-hidden overflow-y-auto;
     pointer-events: none;
+    border-bottom: 1px solid var(--color-border);
+    box-shadow: 0 4px 12px -4px rgb(0 0 0 / 0.14);
   }
   .waterfall-view__sticky ol {
     @apply m-0 list-none p-0;
@@ -1332,7 +1247,7 @@
   }
 
   .waterfall-view__vlist-host :global(.waterfall-vlist) {
-    @apply relative h-full w-full overflow-hidden;
+    @apply relative isolate h-full w-full overflow-hidden;
   }
 
   .waterfall-view__vlist-host :global(.waterfall-vlist-viewport) {

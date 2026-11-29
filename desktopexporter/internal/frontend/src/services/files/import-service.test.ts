@@ -239,6 +239,36 @@ describe('OTLP file sender', () => {
     )
   })
 
+  it('cancels an active multi-file import without blocking later imports', async () => {
+    const send = receiver()
+    let abortCount = 0
+    send.mockImplementationOnce(
+      async (_input, init) =>
+        await new Promise((_resolve, reject) => {
+          init?.signal?.addEventListener('abort', () => {
+            abortCount += 1
+            reject(new DOMException('Aborted', 'AbortError'))
+          })
+        })
+    )
+    const report = vi.fn()
+    const importer = createFileImporter('http://localhost:8000', report)
+    const firstBatch = importer.enqueue([
+      new File(['{"resourceSpans":[{}]}'], 'first.json'),
+      new File(['{"resourceSpans":[{}]}'], 'second.json'),
+    ])
+    await vi.waitFor(() => expect(send).toHaveBeenCalledTimes(1))
+    importer.cancel()
+    await firstBatch
+
+    expect(abortCount).toBe(1)
+    expect(send).toHaveBeenCalledTimes(1)
+    expect(report).not.toHaveBeenCalled()
+
+    await importer.enqueue([new File(['{"resourceSpans":[{}]}'], 'next.json')])
+    expect(send).toHaveBeenCalledTimes(2)
+  })
+
   it.each([
     'null',
     '42',

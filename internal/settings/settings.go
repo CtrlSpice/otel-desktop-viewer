@@ -155,7 +155,7 @@ func SourcesFromMap(m map[string]string) Sources {
 	}
 }
 
-// NormalizeFileValues returns a deep copy of v with trimmed string pointers.
+// NormalizeFileValues returns a deep copy of v with trimmed string pointers and normalized endpoints.
 func NormalizeFileValues(v FileValues) FileValues {
 	return FileValues{
 		Host:                  cloneTrimmedStringPtr(v.Host),
@@ -164,7 +164,7 @@ func NormalizeFileValues(v FileValues) FileValues {
 		BrowserPort:           cloneIntPtr(v.BrowserPort),
 		OpenBrowser:           cloneBoolPtr(v.OpenBrowser),
 		DBMaxSize:             cloneTrimmedStringPtr(v.DBMaxSize),
-		SelfTelemetryEndpoint: cloneTrimmedStringPtr(v.SelfTelemetryEndpoint),
+		SelfTelemetryEndpoint: normalizeEndpointPtr(v.SelfTelemetryEndpoint),
 	}
 }
 
@@ -236,7 +236,7 @@ func Resolve(saved FileValues, flags Overrides) (Resolved, error) {
 
 	effective.Host = strings.TrimSpace(effective.Host)
 	effective.DBMaxSize = strings.TrimSpace(effective.DBMaxSize)
-	effective.SelfTelemetryEndpoint = strings.TrimSpace(effective.SelfTelemetryEndpoint)
+	effective.SelfTelemetryEndpoint = NormalizeEndpoint(effective.SelfTelemetryEndpoint)
 
 	if err := ValidateValues(effective); err != nil {
 		return Resolved{}, err
@@ -267,7 +267,7 @@ func RestartRequiredFields(running Values, sources Sources, startupSaved, curren
 	if runningSize == "" {
 		runningSize = defaults.DBMaxSize
 	}
-	runningEndpoint := strings.TrimSpace(running.SelfTelemetryEndpoint)
+	runningEndpoint := NormalizeEndpoint(running.SelfTelemetryEndpoint)
 
 	changed := make([]string, 0, 7)
 	check := func(name string, src Source, sameAsRunning, sameSavedAsStartup bool) {
@@ -391,7 +391,7 @@ func validateHost(raw string) error {
 			return fmt.Errorf("%w: host %q cannot contain whitespace or control characters", ErrInvalidSettings, raw)
 		}
 		switch r {
-		case '?', '%', '/', ':', '[', ']', '@', '#', '\\':
+		case '?', '%', '/', ':', '[', ']', '@', '#', '\\', '<', '>', '"', '{', '}', '|', '^', '`':
 			return fmt.Errorf("%w: host %q contains invalid character %q", ErrInvalidSettings, raw, r)
 		}
 	}
@@ -424,6 +424,51 @@ func validateDBMaxSize(raw string) error {
 	return nil
 }
 
+// NormalizeEndpoint trims whitespace, lowercases http and https schemes, and strips a bare root slash.
+func NormalizeEndpoint(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	if scheme, rest, ok := strings.Cut(trimmed, "://"); ok {
+		lower := strings.ToLower(scheme)
+		if lower == "http" || lower == "https" {
+			if strings.HasSuffix(rest, "/") && strings.Count(rest, "/") == 1 && !strings.ContainsAny(rest, "?#") {
+				rest = strings.TrimSuffix(rest, "/")
+			}
+			return lower + "://" + rest
+		}
+	}
+	return trimmed
+}
+
+func parseStrictPort(portStr string) (int, error) {
+	if portStr == "" {
+		return 0, fmt.Errorf("%w: invalid selfTelemetryEndpoint port", ErrInvalidSettings)
+	}
+	for i := 0; i < len(portStr); i++ {
+		if portStr[i] < '0' || portStr[i] > '9' {
+			return 0, fmt.Errorf("%w: invalid selfTelemetryEndpoint port", ErrInvalidSettings)
+		}
+	}
+	port, err := strconv.Atoi(portStr)
+	if err != nil || port < 1 || port > 65535 {
+		return 0, fmt.Errorf("%w: invalid selfTelemetryEndpoint port", ErrInvalidSettings)
+	}
+	return port, nil
+}
+
+func validateBracketedIPv6(hostPort, hostname string) error {
+	if !strings.HasPrefix(hostPort, "[") {
+		return nil
+	}
+	addr, err := netip.ParseAddr(hostname)
+	if err != nil || !addr.Is6() || addr.Zone() != "" {
+		return fmt.Errorf("%w: invalid selfTelemetryEndpoint host", ErrInvalidSettings)
+	}
+	return nil
+}
+
 func validateEndpoint(raw string) error {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
@@ -434,38 +479,55 @@ func validateEndpoint(raw string) error {
 			return fmt.Errorf("%w: selfTelemetryEndpoint %q cannot contain whitespace or control characters", ErrInvalidSettings, raw)
 		}
 	}
+	if strings.ContainsAny(trimmed, "#%") {
+		return fmt.Errorf("%w: selfTelemetryEndpoint %q cannot include fragments or percent-encoding", ErrInvalidSettings, raw)
+	}
 	if strings.Contains(trimmed, "://") {
-		u, err := url.Parse(trimmed)
+		u, err := url.ParseRequestURI(trimmed)
 		if err != nil {
 			return fmt.Errorf("%w: invalid selfTelemetryEndpoint %q", ErrInvalidSettings, raw)
 		}
 		if !strings.EqualFold(u.Scheme, "http") && !strings.EqualFold(u.Scheme, "https") {
 			return fmt.Errorf("%w: selfTelemetryEndpoint scheme must be http or https", ErrInvalidSettings)
 		}
-		if u.User != nil || u.RawQuery != "" || u.Fragment != "" {
+		if u.User != nil || u.RawQuery != "" || u.Fragment != "" || u.ForceQuery {
 			return fmt.Errorf("%w: selfTelemetryEndpoint %q cannot include credentials, query parameters, or fragments", ErrInvalidSettings, raw)
+		}
+		if (u.Path != "" && u.Path != "/") || (u.RawPath != "" && u.RawPath != "/") {
+			return fmt.Errorf("%w: selfTelemetryEndpoint %q cannot include a URL path", ErrInvalidSettings, raw)
+		}
+		if strings.HasSuffix(u.Host, ":") {
+			return fmt.Errorf("%w: invalid selfTelemetryEndpoint port", ErrInvalidSettings)
+		}
+		if err := validateBracketedIPv6(u.Host, u.Hostname()); err != nil {
+			return err
 		}
 		if err := validateHost(u.Hostname()); err != nil {
 			return fmt.Errorf("%w: invalid selfTelemetryEndpoint host", ErrInvalidSettings)
 		}
 		if portStr := u.Port(); portStr != "" {
-			port, err := strconv.Atoi(portStr)
-			if err != nil || port < 1 || port > 65535 {
-				return fmt.Errorf("%w: invalid selfTelemetryEndpoint port", ErrInvalidSettings)
+			if _, err := parseStrictPort(portStr); err != nil {
+				return err
 			}
 		}
 		return nil
+	}
+	u, err := url.ParseRequestURI("http://" + trimmed)
+	if err != nil || u.User != nil || u.RawQuery != "" || u.Fragment != "" || u.ForceQuery || u.Path != "" || u.RawPath != "" {
+		return fmt.Errorf("%w: invalid selfTelemetryEndpoint %q (expected host:port or http(s) URL)", ErrInvalidSettings, raw)
 	}
 	host, portStr, err := net.SplitHostPort(trimmed)
 	if err != nil {
 		return fmt.Errorf("%w: invalid selfTelemetryEndpoint %q (expected host:port or http(s) URL)", ErrInvalidSettings, raw)
 	}
+	if err := validateBracketedIPv6(trimmed, host); err != nil {
+		return err
+	}
 	if err := validateHost(host); err != nil {
 		return fmt.Errorf("%w: invalid selfTelemetryEndpoint host", ErrInvalidSettings)
 	}
-	port, err := strconv.Atoi(portStr)
-	if err != nil || port < 1 || port > 65535 {
-		return fmt.Errorf("%w: invalid selfTelemetryEndpoint port", ErrInvalidSettings)
+	if _, err := parseStrictPort(portStr); err != nil {
+		return err
 	}
 	return nil
 }
@@ -477,6 +539,14 @@ func equalDBMaxSize(a, b string) bool {
 		return bytesA == bytesB
 	}
 	return strings.TrimSpace(a) == strings.TrimSpace(b)
+}
+
+func normalizeEndpointPtr(p *string) *string {
+	if p == nil {
+		return nil
+	}
+	v := NormalizeEndpoint(*p)
+	return &v
 }
 
 func cloneTrimmedStringPtr(p *string) *string {

@@ -1,5 +1,6 @@
 import { render } from '@testing-library/svelte'
 import type { Component, ComponentProps } from 'svelte'
+import type { TimeContext } from '@/contexts/time-context.svelte'
 import ContextHarness from './harnesses/ContextHarness.svelte'
 
 /**
@@ -10,10 +11,15 @@ import ContextHarness from './harnesses/ContextHarness.svelte'
  */
 export function renderWithContexts<T extends Component<any>>(
   component: T,
-  props?: ComponentProps<T>
+  props?: ComponentProps<T>,
+  options?: { onTimeContext?: (context: TimeContext) => void }
 ) {
   return render(ContextHarness, {
-    props: { component, componentProps: props ?? {} },
+    props: {
+      component,
+      componentProps: props ?? {},
+      onTimeContext: options?.onTimeContext,
+    },
   })
 }
 

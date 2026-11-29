@@ -66,6 +66,6 @@ export async function downloadOTLP(
     anchor.click()
   } finally {
     anchor.remove()
-    URL.revokeObjectURL(objectURL)
+    setTimeout(() => URL.revokeObjectURL(objectURL), 1000)
   }
 }

@@ -55,7 +55,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
   }
 }
 
-// jsdom implements neither matchMedia (ThemeToggle's dark-scheme check) nor
+// jsdom implements neither matchMedia (theme restoration's dark-scheme check) nor
 // ResizeObserver (bits-ui, charts); both get inert stand-ins.
 if (typeof window !== 'undefined' && typeof window.matchMedia !== 'function') {
   Object.defineProperty(window, 'matchMedia', {
@@ -209,6 +209,21 @@ if (
     else if (action === 'hide') popover.hidePopover()
     else popover.togglePopover()
   })
+}
+
+// jsdom omits HTMLDialogElement modal/close methods used by dialog components.
+if (
+  typeof HTMLDialogElement !== 'undefined' &&
+  typeof HTMLDialogElement.prototype.showModal !== 'function'
+) {
+  HTMLDialogElement.prototype.showModal = function () {
+    this.open = true
+  }
+  HTMLDialogElement.prototype.close = function () {
+    if (!this.open) return
+    this.open = false
+    this.dispatchEvent(new Event('close'))
+  }
 }
 
 // time-context persists selections to localStorage; clear between tests so

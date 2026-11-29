@@ -147,7 +147,7 @@ func newSpanCommand(client *http.Client) *cobra.Command {
 			} else {
 				params["limit"] = limit
 			}
-			raw, err := requestViewerRPC(cmd.Context(), client, endpoint, "getSpan", params)
+			raw, err := requestViewerRPC(cmd.Context(), client, resolveCommandEndpoint(cmd, endpoint), "getSpan", params)
 			if err != nil {
 				return err
 			}
@@ -170,7 +170,7 @@ func newSpanCommand(client *http.Client) *cobra.Command {
 			return err
 		},
 	}
-	cmd.Flags().StringVar(&endpoint, "endpoint", "http://localhost:8000", "Running viewer HTTP endpoint")
+	cmd.Flags().StringVar(&endpoint, "endpoint", defaultViewerEndpoint, "Running viewer HTTP endpoint")
 	cmd.Flags().BoolVar(&jsonOutput, "json", false, "Emit the exact span result as JSON instead of sections")
 	cmd.Flags().Int64Var(&limit, "limit", telemetryDefaultLimit, "Maximum summaries to return when a span ID is ambiguous")
 	return cmd

@@ -40,6 +40,10 @@ type DatabaseManager interface {
 
 func (s *Server) listDatabasesHandler(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
+	if err := r.Context().Err(); err != nil {
+		writeDatabaseError(r.Context(), w, s.logger, err)
+		return
+	}
 	if s.databases == nil {
 		active := ""
 		if s.store != nil {

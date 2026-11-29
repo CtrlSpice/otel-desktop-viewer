@@ -520,9 +520,7 @@ describe('App real-page composition', () => {
       metrics: { ...EMPTY_STATS.metrics, metricCount: 0 },
     })
 
-    await user.click(
-      await screen.findByRole('button', { name: 'Session: current' })
-    )
+    await user.click(await screen.findByRole('button', { name: 'Settings' }))
     await user.click(await screen.findByRole('button', { name: /incident/ }))
 
     await waitFor(() =>
@@ -603,9 +601,7 @@ describe('App real-page composition', () => {
       },
     ])
 
-    await user.click(
-      await screen.findByRole('button', { name: 'Session: current' })
-    )
+    await user.click(await screen.findByRole('button', { name: 'Settings' }))
     await user.click(await screen.findByRole('button', { name: /empty/ }))
 
     await waitFor(() => expect(searchLogPage).toHaveBeenCalledTimes(2))
@@ -656,9 +652,7 @@ describe('App real-page composition', () => {
       .length
     const statsBefore = getStats.mock.calls.length
 
-    await user.click(
-      await screen.findByRole('button', { name: 'Session: current' })
-    )
+    await user.click(await screen.findByRole('button', { name: 'Settings' }))
     await user.click(await screen.findByRole('button', { name: /staging/ }))
 
     await waitFor(() =>
@@ -718,9 +712,7 @@ describe('App real-page composition', () => {
       )
     ).toBeInTheDocument()
 
-    await user.click(
-      await screen.findByRole('button', { name: 'Session: current' })
-    )
+    await user.click(await screen.findByRole('button', { name: 'Settings' }))
     await user.click(await screen.findByRole('button', { name: /clean/ }))
 
     await waitFor(() =>

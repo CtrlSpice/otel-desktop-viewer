@@ -147,7 +147,7 @@ export function createFileImporter(
   pageURL: string,
   onFailure: (failure: ImportFailure) => void
 ) {
-  const controller = new AbortController()
+  let controller = new AbortController()
   let pending = Promise.resolve()
   return {
     enqueue(
@@ -157,34 +157,38 @@ export function createFileImporter(
         submitted: () => void
       }
     ): Promise<void> {
+      const batchController = controller
       for (const file of files) {
         const navigation = file === files[0] ? first : undefined
         pending = pending.then(async () => {
-          if (controller.signal.aborted) return
+          if (batchController.signal.aborted) return
           let issues: string[]
           try {
             if (
               __EVALS_BUILT__ &&
-              (await detectImportFile(file, controller.signal)) === 'eval'
+              (await detectImportFile(file, batchController.signal)) === 'eval'
             ) {
               navigation?.record(undefined)
-              issues = await evalAPI.ingestEvalFile(file, controller.signal)
+              issues = await evalAPI.ingestEvalFile(
+                file,
+                batchController.signal
+              )
               notifyEvalExperimentsChanged()
             } else
               issues = await importOTLPFile(
                 file,
                 pageURL,
-                controller.signal,
+                batchController.signal,
                 navigation?.record
               )
           } catch (error) {
-            if (controller.signal.aborted) return
+            if (batchController.signal.aborted) return
             issues = [
               error instanceof Error ? error.message : 'Unable to read file',
             ]
           }
           navigation?.submitted()
-          if (!controller.signal.aborted && issues.length) {
+          if (!batchController.signal.aborted && issues.length) {
             onFailure({
               fileName: file.name,
               reason: issues.join('\n'),
@@ -197,6 +201,7 @@ export function createFileImporter(
     },
     cancel() {
       controller.abort()
+      controller = new AbortController()
     },
   }
 }

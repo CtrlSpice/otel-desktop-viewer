@@ -5,6 +5,7 @@
   let {
     label,
     tooltip = label,
+    tooltipPlacement = 'bottom',
     element = $bindable(null),
     class: className = '',
     children,
@@ -15,6 +16,7 @@
   > & {
     label: string
     tooltip?: string
+    tooltipPlacement?: 'top' | 'bottom' | 'left' | 'right'
     element?: HTMLButtonElement | null
     class?: string
     children: Snippet
@@ -25,7 +27,7 @@
   {...attributes}
   bind:this={element}
   type="button"
-  class="item-state btn btn-ghost btn-sm text-sm font-normal text-base-content tooltip tooltip-bottom header-icon-button btn-circle {className}"
+  class="item-state btn btn-ghost btn-sm text-sm font-normal text-base-content tooltip tooltip-{tooltipPlacement} header-icon-button btn-circle {className}"
   aria-label={label}
   data-tip={tooltip}
 >
