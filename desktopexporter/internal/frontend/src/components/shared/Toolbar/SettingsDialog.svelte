@@ -871,10 +871,12 @@
   }
 
   .settings-running-value {
-    @apply text-xs leading-tight tabular-nums text-primary;
+    @apply min-w-0 text-xs leading-tight tabular-nums text-primary;
     grid-column: 1 / 3;
     grid-row: 2;
     padding-left: 13px;
+    padding-right: 0.75rem;
+    overflow-wrap: anywhere;
   }
 
   .settings-row__control {
@@ -1005,6 +1007,7 @@
     .settings-row:not(.settings-row--check) .settings-running-value {
       grid-column: 1 / -1;
       grid-row: 2;
+      padding-right: 13px;
     }
 
     .settings-row:not(.settings-row--check) .settings-row__control {

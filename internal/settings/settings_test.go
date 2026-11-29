@@ -105,6 +105,7 @@ func TestResolveValidationErrors(t *testing.T) {
 		{name: "bracketed wildcard host", saved: FileValues{Host: strPtr("[::]")}},
 		{name: "host with port", saved: FileValues{Host: strPtr("localhost:8000")}},
 		{name: "host with userinfo", saved: FileValues{Host: strPtr("user@localhost")}},
+		{name: "host with angle bracket", saved: FileValues{Host: strPtr("bad<host")}},
 		{name: "port zero", saved: FileValues{HTTPPort: intPtr(0)}},
 		{name: "port too high", saved: FileValues{BrowserPort: intPtr(65536)}},
 		{name: "saved port collides with default", saved: FileValues{BrowserPort: intPtr(4318)}},
@@ -126,6 +127,14 @@ func TestResolveValidationErrors(t *testing.T) {
 		{name: "endpoint percent encoded space", saved: FileValues{SelfTelemetryEndpoint: strPtr("http://localhost%20:4327")}},
 		{name: "endpoint percent encoded newline", saved: FileValues{SelfTelemetryEndpoint: strPtr("http://localhost%0a:4327")}},
 		{name: "endpoint empty port colon", saved: FileValues{SelfTelemetryEndpoint: strPtr("http://localhost:")}},
+		{name: "endpoint bare plus port", saved: FileValues{SelfTelemetryEndpoint: strPtr("localhost:+4317")}},
+		{name: "endpoint url plus port", saved: FileValues{SelfTelemetryEndpoint: strPtr("http://localhost:+4317")}},
+		{name: "endpoint bare bracketed hostname", saved: FileValues{SelfTelemetryEndpoint: strPtr("[localhost]:4317")}},
+		{name: "endpoint bare bracketed ipv4", saved: FileValues{SelfTelemetryEndpoint: strPtr("[127.0.0.1]:4317")}},
+		{name: "endpoint url bracketed hostname", saved: FileValues{SelfTelemetryEndpoint: strPtr("http://[localhost]:4317")}},
+		{name: "endpoint url bracketed ipv4", saved: FileValues{SelfTelemetryEndpoint: strPtr("http://[127.0.0.1]:4317")}},
+		{name: "endpoint bare invalid host char", saved: FileValues{SelfTelemetryEndpoint: strPtr("bad<host:4317")}},
+		{name: "endpoint url trailing backslash", saved: FileValues{SelfTelemetryEndpoint: strPtr(`http://localhost\`)}},
 	}
 
 	for _, tc := range cases {

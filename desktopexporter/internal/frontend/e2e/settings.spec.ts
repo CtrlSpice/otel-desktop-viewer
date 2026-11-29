@@ -459,3 +459,91 @@ test('shows all three tabs on desktop and falls back to Appearance-only when Set
     .analyze()
   expect(fallbackAxe.violations).toEqual([])
 })
+
+test('wraps long running values in Startup without horizontal overflow or control overlap', async ({
+  page,
+}) => {
+  await routeEmptyTelemetry(page)
+  const snapshot: SettingsSnapshot = {
+    effective: {
+      ...DEFAULTS,
+      host: '2001:0db8:85a3:0000:0000:8a2e:0370:7334',
+      selfTelemetryEndpoint:
+        'https://collector.very-long-internal-observability-hostname.example.com:4317',
+    },
+    saved: {
+      selfTelemetryEndpoint: 'localhost:4327',
+    },
+    defaults: { ...DEFAULTS },
+    sources: {
+      host: 'flag',
+      httpPort: 'default',
+      grpcPort: 'default',
+      browserPort: 'default',
+      openBrowser: 'default',
+      dbMaxSize: 'default',
+      selfTelemetryEndpoint: 'file',
+    },
+    restartRequired: true,
+    restartRequiredFields: ['selfTelemetryEndpoint'],
+  }
+
+  await page.route('**/api/settings', route =>
+    route.fulfill({ json: snapshot })
+  )
+  await page.route('**/api/databases', route =>
+    route.fulfill({ json: { managed: false, active: '', databases: [] } })
+  )
+
+  await page.goto('/?time=all')
+  await page
+    .getByRole('button', { name: 'Settings (restart required)' })
+    .click()
+
+  const dialog = page.getByRole('dialog', { name: 'Settings' })
+  await expect(dialog).toBeVisible()
+  await expect(
+    dialog.getByText(
+      'currently: 2001:0db8:85a3:0000:0000:8a2e:0370:7334 (flag)'
+    )
+  ).toBeVisible()
+  await expect(
+    dialog.getByText(
+      'currently: https://collector.very-long-internal-observability-hostname.example.com:4317'
+    )
+  ).toBeVisible()
+
+  const layout = await dialog.evaluate(el => {
+    const body = el.querySelector('.settings-dialog__body')
+    if (!body) throw new Error('missing .settings-dialog__body')
+    const rows = Array.from(el.querySelectorAll('.settings-row'))
+      .filter(row => row.querySelector('.settings-running-value'))
+      .map(row => {
+        const rowRect = row.getBoundingClientRect()
+        const badge = row
+          .querySelector('.settings-running-value')!
+          .getBoundingClientRect()
+        const control = row
+          .querySelector('.settings-row__control')!
+          .getBoundingClientRect()
+        return {
+          badgeRight: badge.right,
+          controlLeft: control.left,
+          controlRight: control.right,
+          rowRight: rowRect.right,
+        }
+      })
+    return {
+      bodyScrollWidth: body.scrollWidth,
+      bodyClientWidth: body.clientWidth,
+      rows,
+    }
+  })
+
+  expect(layout.bodyScrollWidth).toBeLessThanOrEqual(layout.bodyClientWidth)
+  expect(layout.rows).toHaveLength(2)
+  for (const row of layout.rows) {
+    expect(row.controlRight).toBeLessThanOrEqual(row.rowRight + 0.5)
+    expect(row.badgeRight).toBeLessThanOrEqual(row.controlLeft + 0.5)
+  }
+})

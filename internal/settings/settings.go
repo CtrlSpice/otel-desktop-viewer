@@ -391,7 +391,7 @@ func validateHost(raw string) error {
 			return fmt.Errorf("%w: host %q cannot contain whitespace or control characters", ErrInvalidSettings, raw)
 		}
 		switch r {
-		case '?', '%', '/', ':', '[', ']', '@', '#', '\\':
+		case '?', '%', '/', ':', '[', ']', '@', '#', '\\', '<', '>', '"', '{', '}', '|', '^', '`':
 			return fmt.Errorf("%w: host %q contains invalid character %q", ErrInvalidSettings, raw, r)
 		}
 	}
@@ -442,6 +442,33 @@ func NormalizeEndpoint(raw string) string {
 	return trimmed
 }
 
+func parseStrictPort(portStr string) (int, error) {
+	if portStr == "" {
+		return 0, fmt.Errorf("%w: invalid selfTelemetryEndpoint port", ErrInvalidSettings)
+	}
+	for i := 0; i < len(portStr); i++ {
+		if portStr[i] < '0' || portStr[i] > '9' {
+			return 0, fmt.Errorf("%w: invalid selfTelemetryEndpoint port", ErrInvalidSettings)
+		}
+	}
+	port, err := strconv.Atoi(portStr)
+	if err != nil || port < 1 || port > 65535 {
+		return 0, fmt.Errorf("%w: invalid selfTelemetryEndpoint port", ErrInvalidSettings)
+	}
+	return port, nil
+}
+
+func validateBracketedIPv6(hostPort, hostname string) error {
+	if !strings.HasPrefix(hostPort, "[") {
+		return nil
+	}
+	addr, err := netip.ParseAddr(hostname)
+	if err != nil || !addr.Is6() || addr.Zone() != "" {
+		return fmt.Errorf("%w: invalid selfTelemetryEndpoint host", ErrInvalidSettings)
+	}
+	return nil
+}
+
 func validateEndpoint(raw string) error {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
@@ -456,7 +483,7 @@ func validateEndpoint(raw string) error {
 		return fmt.Errorf("%w: selfTelemetryEndpoint %q cannot include fragments or percent-encoding", ErrInvalidSettings, raw)
 	}
 	if strings.Contains(trimmed, "://") {
-		u, err := url.Parse(trimmed)
+		u, err := url.ParseRequestURI(trimmed)
 		if err != nil {
 			return fmt.Errorf("%w: invalid selfTelemetryEndpoint %q", ErrInvalidSettings, raw)
 		}
@@ -472,27 +499,35 @@ func validateEndpoint(raw string) error {
 		if strings.HasSuffix(u.Host, ":") {
 			return fmt.Errorf("%w: invalid selfTelemetryEndpoint port", ErrInvalidSettings)
 		}
+		if err := validateBracketedIPv6(u.Host, u.Hostname()); err != nil {
+			return err
+		}
 		if err := validateHost(u.Hostname()); err != nil {
 			return fmt.Errorf("%w: invalid selfTelemetryEndpoint host", ErrInvalidSettings)
 		}
 		if portStr := u.Port(); portStr != "" {
-			port, err := strconv.Atoi(portStr)
-			if err != nil || port < 1 || port > 65535 {
-				return fmt.Errorf("%w: invalid selfTelemetryEndpoint port", ErrInvalidSettings)
+			if _, err := parseStrictPort(portStr); err != nil {
+				return err
 			}
 		}
 		return nil
+	}
+	u, err := url.ParseRequestURI("http://" + trimmed)
+	if err != nil || u.User != nil || u.RawQuery != "" || u.Fragment != "" || u.ForceQuery || u.Path != "" || u.RawPath != "" {
+		return fmt.Errorf("%w: invalid selfTelemetryEndpoint %q (expected host:port or http(s) URL)", ErrInvalidSettings, raw)
 	}
 	host, portStr, err := net.SplitHostPort(trimmed)
 	if err != nil {
 		return fmt.Errorf("%w: invalid selfTelemetryEndpoint %q (expected host:port or http(s) URL)", ErrInvalidSettings, raw)
 	}
+	if err := validateBracketedIPv6(trimmed, host); err != nil {
+		return err
+	}
 	if err := validateHost(host); err != nil {
 		return fmt.Errorf("%w: invalid selfTelemetryEndpoint host", ErrInvalidSettings)
 	}
-	port, err := strconv.Atoi(portStr)
-	if err != nil || port < 1 || port > 65535 {
-		return fmt.Errorf("%w: invalid selfTelemetryEndpoint port", ErrInvalidSettings)
+	if _, err := parseStrictPort(portStr); err != nil {
+		return err
 	}
 	return nil
 }

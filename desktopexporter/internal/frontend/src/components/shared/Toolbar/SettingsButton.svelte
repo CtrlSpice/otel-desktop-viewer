@@ -32,7 +32,7 @@
   let destroyed = false
 
   async function refreshSettings(surfaceErrors: boolean) {
-    if (saving) return
+    if (destroyed || saving) return
     loadController?.abort()
     const controller = new AbortController()
     loadController = controller
@@ -59,7 +59,7 @@
   }
 
   async function refreshSessions(surfaceErrors: boolean) {
-    if (sessionsBusy) return
+    if (destroyed || sessionsBusy) return
     sessionsListController?.abort()
     const controller = new AbortController()
     sessionsListController = controller

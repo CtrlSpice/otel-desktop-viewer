@@ -106,7 +106,7 @@
 
   <div class="settings-appearance__group">
     <h3 id={seasonHeadingID} class="settings-appearance__heading">Season</h3>
-    <ul class="filter-options" aria-label="Season">
+    <ul class="filter-options" aria-labelledby={seasonHeadingID}>
       {#each SEASONS as item (item.id)}
         <li>
           <FilterOption

@@ -280,6 +280,54 @@ describe('settings-form', () => {
     expect(
       validateSettingsDraft({
         ...base,
+        host: 'bad<host',
+      }).host
+    ).toBeDefined()
+    expect(
+      validateSettingsDraft({
+        ...base,
+        selfTelemetryEnabled: true,
+        selfTelemetryEndpoint: 'localhost:+4317',
+      }).selfTelemetryEndpoint
+    ).toBeDefined()
+    expect(
+      validateSettingsDraft({
+        ...base,
+        selfTelemetryEnabled: true,
+        selfTelemetryEndpoint: '[localhost]:4317',
+      }).selfTelemetryEndpoint
+    ).toBeDefined()
+    expect(
+      validateSettingsDraft({
+        ...base,
+        selfTelemetryEnabled: true,
+        selfTelemetryEndpoint: '[127.0.0.1]:4317',
+      }).selfTelemetryEndpoint
+    ).toBeDefined()
+    expect(
+      validateSettingsDraft({
+        ...base,
+        selfTelemetryEnabled: true,
+        selfTelemetryEndpoint: 'http://[localhost]:4317',
+      }).selfTelemetryEndpoint
+    ).toBeDefined()
+    expect(
+      validateSettingsDraft({
+        ...base,
+        selfTelemetryEnabled: true,
+        selfTelemetryEndpoint: 'bad<host:4317',
+      }).selfTelemetryEndpoint
+    ).toBeDefined()
+    expect(
+      validateSettingsDraft({
+        ...base,
+        selfTelemetryEnabled: true,
+        selfTelemetryEndpoint: 'http://localhost\\',
+      }).selfTelemetryEndpoint
+    ).toBeDefined()
+    expect(
+      validateSettingsDraft({
+        ...base,
         selfTelemetryEnabled: true,
         selfTelemetryEndpoint: 'http://localhost:4327/',
       })

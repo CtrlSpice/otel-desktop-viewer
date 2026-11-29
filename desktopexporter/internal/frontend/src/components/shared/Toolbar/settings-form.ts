@@ -227,7 +227,7 @@ function validateHost(raw: string): string | undefined {
   if (hasWhitespaceOrControl(host)) {
     return 'Host cannot contain spaces or control characters.'
   }
-  if (/[?%/@#[\]\\]/.test(host)) {
+  if (/[?%/@#[\]\\<>"`{}|^]/.test(host)) {
     return 'Use a plain hostname or IP address without brackets, slashes, or ports.'
   }
   if (host.includes(':')) {
@@ -260,6 +260,9 @@ function validateEndpoint(raw: string): string | undefined {
   }
   if (trimmed.includes('#') || trimmed.includes('%')) {
     return 'Endpoint cannot include fragments or percent-encoding.'
+  }
+  if (trimmed.includes('\\')) {
+    return 'Enter a host:port (like localhost:4327) or http(s) URL.'
   }
   if (trimmed.includes('://')) {
     let parsed: URL
@@ -311,6 +314,9 @@ function validateEndpoint(raw: string): string | undefined {
     }
     hostPart = trimmed.slice(1, closing)
     portPart = trimmed.slice(closing + 2)
+    if (!hostPart.includes(':')) {
+      return 'Enter a valid host:port with a port between 1 and 65535.'
+    }
   } else {
     const colon = trimmed.indexOf(':')
     if (colon <= 0 || trimmed.indexOf(':', colon + 1) !== -1) {
@@ -320,6 +326,11 @@ function validateEndpoint(raw: string): string | undefined {
     portPart = trimmed.slice(colon + 1)
   }
   if (validateHost(hostPart) || parsePort(portPart) === null) {
+    return 'Enter a valid host:port with a port between 1 and 65535.'
+  }
+  try {
+    new URL(`http://${trimmed}`)
+  } catch {
     return 'Enter a valid host:port with a port between 1 and 65535.'
   }
   return undefined
