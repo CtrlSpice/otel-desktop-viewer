@@ -61,12 +61,14 @@ const managedInitial: DatabaseList = {
 }
 
 beforeEach(() => {
+  delete window.otelDesktop
   document.documentElement.removeAttribute('data-theme')
   document.documentElement.removeAttribute('data-color-scheme')
   localStorage.clear()
 })
 
 afterEach(() => {
+  delete window.otelDesktop
   vi.restoreAllMocks()
   document.documentElement.removeAttribute('data-theme')
   document.documentElement.removeAttribute('data-color-scheme')
@@ -809,5 +811,114 @@ describe('SettingsButton', () => {
     expect(
       await screen.findByText('Saved · restart to apply')
     ).toBeInTheDocument()
+    expect(
+      screen.queryByRole('button', { name: 'Restart now' })
+    ).not.toBeInTheDocument()
+  })
+
+  it('opens Settings from desktop menu action and restarts the viewer via DesktopBridge', async () => {
+    const user = userEvent.setup()
+    let menuListener:
+      ((action: 'open-settings' | 'import-otlp') => void) | null = null
+    const unsubscribe = vi.fn()
+    const restartServer = vi
+      .fn<() => Promise<void>>()
+      .mockRejectedValueOnce(new Error('Port 9005 is already in use'))
+      .mockResolvedValueOnce(undefined)
+
+    window.otelDesktop = {
+      restartServer,
+      onMenuAction: listener => {
+        menuListener = listener
+        return unsubscribe
+      },
+    }
+
+    const pendingSnapshot: SettingsSnapshot = {
+      ...initialSnapshot,
+      saved: { host: '127.0.0.1' },
+      restartRequired: true,
+      restartRequiredFields: ['host'],
+    }
+    const restartedSnapshot: SettingsSnapshot = {
+      ...initialSnapshot,
+      effective: { ...DEFAULTS, host: '127.0.0.1' },
+      saved: { host: '127.0.0.1' },
+      sources: {
+        ...initialSnapshot.sources,
+        host: 'file',
+        browserPort: 'default',
+      },
+      restartRequired: false,
+      restartRequiredFields: [],
+    }
+
+    vi.spyOn(telemetryAPI, 'getSettings')
+      .mockResolvedValueOnce(pendingSnapshot)
+      .mockResolvedValueOnce(pendingSnapshot)
+      .mockResolvedValueOnce(restartedSnapshot)
+    vi.spyOn(telemetryAPI, 'listDatabases').mockResolvedValue({
+      managed: false,
+      active: '',
+      databases: [],
+    })
+
+    const view = renderWithContexts(SettingsButton)
+    await screen.findByRole('button', { name: 'Settings (restart required)' })
+
+    expect(menuListener).not.toBeNull()
+    menuListener!('open-settings')
+
+    const dialog = await screen.findByRole('dialog', { name: 'Settings' })
+    expect(dialog).toBeInTheDocument()
+    const restartBtn = await within(dialog).findByRole('button', {
+      name: 'Restart now',
+    })
+    expect(restartBtn).toBeEnabled()
+    expect(
+      within(dialog).queryByRole('button', { name: 'Apply' })
+    ).not.toBeInTheDocument()
+
+    // Editing a field yields the primary action back to Apply until reverted.
+    const hostInput = within(dialog).getByLabelText('Host')
+    await user.clear(hostInput)
+    await user.type(hostInput, '0.0.0.0')
+    expect(within(dialog).getByRole('button', { name: 'Apply' })).toBeEnabled()
+    expect(
+      within(dialog).queryByRole('button', { name: 'Restart now' })
+    ).not.toBeInTheDocument()
+
+    await user.clear(hostInput)
+    await user.type(hostInput, '127.0.0.1')
+    expect(
+      within(dialog).getByRole('button', { name: 'Restart now' })
+    ).toBeEnabled()
+
+    // Failed restart surfaces error and re-enables Restart now.
+    await user.click(
+      within(dialog).getByRole('button', { name: 'Restart now' })
+    )
+    expect(await within(dialog).findByRole('alert')).toHaveTextContent(
+      'Port 9005 is already in use'
+    )
+    expect(
+      within(dialog).getByRole('button', { name: 'Restart now' })
+    ).toBeEnabled()
+
+    // Successful restart refreshes snapshot and clears restartRequired.
+    await user.click(
+      within(dialog).getByRole('button', { name: 'Restart now' })
+    )
+    expect(restartServer).toHaveBeenCalledTimes(2)
+    expect(
+      await within(dialog).findByText('Viewer restarted.')
+    ).toBeInTheDocument()
+    expect(
+      within(dialog).queryByRole('button', { name: 'Restart now' })
+    ).not.toBeInTheDocument()
+    expect(within(dialog).getByRole('button', { name: 'Apply' })).toBeDisabled()
+
+    view.unmount()
+    expect(unsubscribe).toHaveBeenCalledTimes(1)
   })
 })

@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"database/sql/driver"
 	"fmt"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -22,6 +23,8 @@ import (
 	"go.opentelemetry.io/collector/component/componenttest"
 	"go.opentelemetry.io/collector/extension/extensiontest"
 	"go.opentelemetry.io/collector/pdata/plog"
+	"go.uber.org/zap"
+	"go.uber.org/zap/zaptest/observer"
 )
 
 func startManagedExtension(t *testing.T, managedDir string) *DuckDBExtension {
@@ -577,4 +580,41 @@ func TestExtensionShutdownUnblocksRetentionWaitingOnHTTPStoreReader(t *testing.T
 
 	require.ErrorIs(t, <-reader.done, context.Canceled)
 	require.NoError(t, <-reqErrCh)
+}
+
+func TestExtensionReadyLogsBoundViewerURL(t *testing.T) {
+	ctx := context.Background()
+	factory := NewFactory()
+	cfg := factory.CreateDefaultConfig().(*Config)
+	cfg.Endpoint = "0.0.0.0:0"
+	cfg.OTLPHTTPPort = 14318
+	cfg.OTLPGRPCPort = 14317
+	cfg.ManagedDir = filepath.Join(t.TempDir(), "app-data")
+	cfg.DbMaxSize = "0"
+
+	core, observed := observer.New(zap.InfoLevel)
+	set := extensiontest.NewNopSettings(Type)
+	set.Logger = zap.New(core)
+
+	comp, err := factory.Create(ctx, set, cfg)
+	require.NoError(t, err)
+	ext := comp.(*DuckDBExtension)
+
+	require.NoError(t, ext.Ready())
+	assert.Empty(t, observed.FilterMessage("Viewer ready").All())
+
+	require.NoError(t, ext.Start(ctx, componenttest.NewNopHost()))
+	t.Cleanup(func() { require.NoError(t, ext.Shutdown(context.Background())) })
+
+	require.NoError(t, ext.Ready())
+	require.NoError(t, ext.NotReady())
+
+	entries := observed.FilterMessage("Viewer ready").All()
+	require.Len(t, entries, 1)
+	fields := entries[0].ContextMap()
+	_, boundPort, splitErr := net.SplitHostPort(ext.server.ListenAddr())
+	require.NoError(t, splitErr)
+	assert.Equal(t, "http://localhost:"+boundPort, fields["url"])
+	assert.EqualValues(t, 14318, fields["otlp_http_port"])
+	assert.EqualValues(t, 14317, fields["otlp_grpc_port"])
 }

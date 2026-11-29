@@ -6,6 +6,7 @@
   import SettingsDialog from './SettingsDialog.svelte'
   import { getDataChanges } from '@/contexts/data-changes.svelte'
   import { buildSearch, navigate, readRoute, sessionSwitchHref } from '@/route'
+  import { getDesktopBridge } from '@/services/desktop-bridge'
   import { isAbortError, telemetryAPI } from '@/services/telemetry-service'
   import { restoreSavedTheme } from '@/state/theme.svelte'
   import type {
@@ -15,10 +16,12 @@
   } from '@/types/api-types'
 
   const changes = getDataChanges()
+  const desktop = getDesktopBridge()
 
   let snapshot = $state<SettingsSnapshot | null>(null)
   let sessions = $state<DatabaseList | null>(null)
   let saving = $state(false)
+  let restarting = $state(false)
   let sessionsBusy = $state(false)
   let errorMessage = $state('')
   let statusMessage = $state('')
@@ -32,13 +35,13 @@
   let destroyed = false
 
   async function refreshSettings(surfaceErrors: boolean) {
-    if (destroyed || saving) return
+    if (destroyed || saving || restarting) return
     loadController?.abort()
     const controller = new AbortController()
     loadController = controller
     try {
       const next = await telemetryAPI.getSettings(controller.signal)
-      if (!destroyed && !controller.signal.aborted && !saving) {
+      if (!destroyed && !controller.signal.aborted && !saving && !restarting) {
         snapshot = next
         errorMessage = ''
         if (!next.restartRequired && statusMessage) {
@@ -59,13 +62,18 @@
   }
 
   async function refreshSessions(surfaceErrors: boolean) {
-    if (destroyed || sessionsBusy) return
+    if (destroyed || sessionsBusy || restarting) return
     sessionsListController?.abort()
     const controller = new AbortController()
     sessionsListController = controller
     try {
       const next = await telemetryAPI.listDatabases(controller.signal)
-      if (!destroyed && !controller.signal.aborted && !sessionsBusy) {
+      if (
+        !destroyed &&
+        !controller.signal.aborted &&
+        !sessionsBusy &&
+        !restarting
+      ) {
         sessions = next
         sessionsError = ''
       }
@@ -85,6 +93,12 @@
     restoreSavedTheme()
     void refreshSettings(false)
     void refreshSessions(false)
+    const unsubscribeMenu = desktop?.onMenuAction?.(action => {
+      if (action === 'open-settings') void openDialog()
+    })
+    return () => {
+      unsubscribeMenu?.()
+    }
   })
 
   let seenInitialConnect = false
@@ -128,6 +142,7 @@
     sessionsActionController?.abort()
     sessionsActionController = null
     saving = false
+    restarting = false
     sessionsBusy = false
   }
 
@@ -137,6 +152,7 @@
   })
 
   async function openDialog() {
+    if (restarting) return
     errorMessage = ''
     statusMessage = ''
     sessionsError = ''
@@ -144,6 +160,8 @@
       dialogElement?.showModal()
       await tick()
       dialogElement?.focus()
+    } else {
+      dialogElement.focus()
     }
     void refreshSettings(snapshot !== null)
     void refreshSessions(Boolean(sessions?.managed))
@@ -166,7 +184,7 @@
   async function runSessionAction(
     action: (signal: AbortSignal) => Promise<DatabaseList>
   ) {
-    if (sessionsBusy || saving) return
+    if (sessionsBusy || saving || restarting) return
     sessionsListController?.abort()
     sessionsListController = null
     sessionsActionController?.abort()
@@ -190,7 +208,7 @@
   }
 
   async function handleSelectSession(name: string) {
-    if (sessionsBusy || saving) return
+    if (sessionsBusy || saving || restarting) return
     if (name === sessions?.active) {
       dialogElement?.close()
       return
@@ -205,7 +223,7 @@
   }
 
   async function handleSave(saved: SavedSettings) {
-    if (saving || sessionsBusy) return
+    if (saving || sessionsBusy || restarting) return
     loadController?.abort()
     loadController = null
     saveController?.abort()
@@ -228,6 +246,33 @@
       if (!destroyed && saveController === controller) {
         saveController = null
         saving = false
+      }
+    }
+  }
+
+  async function handleRestart() {
+    if (!desktop || restarting || saving || sessionsBusy) return
+    abortReads()
+    restarting = true
+    errorMessage = ''
+    statusMessage = ''
+    try {
+      await desktop.restartServer()
+      if (destroyed) return
+      restarting = false
+      await Promise.all([
+        refreshSettings(true),
+        refreshSessions(Boolean(sessions?.managed)),
+      ])
+      if (!destroyed && !errorMessage) {
+        statusMessage = 'Viewer restarted.'
+      }
+    } catch (err) {
+      if (destroyed) return
+      errorMessage = err instanceof Error ? err.message : String(err)
+    } finally {
+      if (!destroyed) {
+        restarting = false
       }
     }
   }
@@ -278,11 +323,13 @@
   {snapshot}
   {sessions}
   {saving}
+  {restarting}
   {sessionsBusy}
   {errorMessage}
   {statusMessage}
   {sessionsError}
   onSave={handleSave}
+  onRestart={desktop ? handleRestart : undefined}
   onSelectSession={handleSelectSession}
   onCreateSession={handleCreateSession}
   onClearSessionsError={clearSessionsError}

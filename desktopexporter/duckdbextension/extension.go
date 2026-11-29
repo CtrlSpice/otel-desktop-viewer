@@ -14,11 +14,14 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
+	"net/netip"
 	"path/filepath"
 	"strings"
 	"time"
 
 	"go.opentelemetry.io/collector/component"
+	"go.opentelemetry.io/collector/extension/extensioncapabilities"
 	"go.uber.org/zap"
 
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/features"
@@ -57,6 +60,8 @@ type DuckDBExtension struct {
 	retentionCancel context.CancelFunc
 	retentionDone   chan struct{}
 }
+
+var _ extensioncapabilities.PipelineWatcher = (*DuckDBExtension)(nil)
 
 func newDuckDBExtension(cfg *Config, set component.TelemetrySettings) (*DuckDBExtension, error) {
 	tel, err := telemetry.New(set, cfg.SelfTelemetry(), false)
@@ -204,6 +209,48 @@ func (e *DuckDBExtension) Start(ctx context.Context, _ component.Host) error {
 		go e.runRetentionLoop(retentionCtx, str, e.retentionDone)
 	}
 	return nil
+}
+
+// Ready logs the connectable viewer URL once all collector pipelines and OTLP
+// receivers have started. Desktop shells and scripts watch for this log entry
+// before loading the UI.
+func (e *DuckDBExtension) Ready() error {
+	if e.server == nil {
+		return nil
+	}
+	e.logger.Info(
+		"Viewer ready",
+		zap.String("url", viewerReadyURL(e.cfg.Endpoint, e.server.ListenAddr())),
+		zap.Int("otlp_http_port", e.cfg.OTLPHTTPPort),
+		zap.Int("otlp_grpc_port", e.cfg.OTLPGRPCPort),
+	)
+	return nil
+}
+
+// NotReady satisfies extensioncapabilities.PipelineWatcher.
+func (e *DuckDBExtension) NotReady() error {
+	return nil
+}
+
+func viewerReadyURL(configuredEndpoint, boundAddr string) string {
+	cfgHost, cfgPort, cfgErr := net.SplitHostPort(strings.TrimSpace(configuredEndpoint))
+	boundHost, boundPort, boundErr := net.SplitHostPort(strings.TrimSpace(boundAddr))
+
+	host := strings.TrimSpace(cfgHost)
+	if cfgErr != nil || host == "" {
+		host = strings.TrimSpace(boundHost)
+	}
+	if host == "" {
+		host = "localhost"
+	} else if addr, err := netip.ParseAddr(host); err == nil && addr.IsUnspecified() {
+		host = "localhost"
+	}
+
+	port := strings.TrimSpace(boundPort)
+	if boundErr != nil || port == "" {
+		port = strings.TrimSpace(cfgPort)
+	}
+	return "http://" + net.JoinHostPort(host, port)
 }
 
 func (e *DuckDBExtension) Shutdown(ctx context.Context) error {

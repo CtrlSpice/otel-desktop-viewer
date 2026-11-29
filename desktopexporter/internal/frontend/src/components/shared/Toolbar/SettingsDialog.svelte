@@ -61,11 +61,13 @@
     snapshot,
     sessions = null,
     saving = false,
+    restarting = false,
     sessionsBusy = false,
     errorMessage = '',
     statusMessage = '',
     sessionsError = '',
     onSave,
+    onRestart,
     onSelectSession,
     onCreateSession,
     onClearSessionsError,
@@ -76,11 +78,13 @@
     snapshot: SettingsSnapshot | null
     sessions?: DatabaseList | null
     saving?: boolean
+    restarting?: boolean
     sessionsBusy?: boolean
     errorMessage?: string
     statusMessage?: string
     sessionsError?: string
     onSave: (saved: SavedSettings) => Promise<void>
+    onRestart?: () => Promise<void>
     onSelectSession?: (name: string) => Promise<void>
     onCreateSession?: (name: string) => Promise<void>
     onClearSessionsError?: () => void
@@ -141,9 +145,13 @@
   const errors = $derived(validateSettingsDraft(draft))
   const hasErrors = $derived(Object.keys(errors).length > 0)
   const dirty = $derived(snapshot ? isDraftDirty(draft, snapshot) : false)
-  const busy = $derived(saving || sessionsBusy)
+  const busy = $derived(saving || sessionsBusy || restarting)
   const canReset = $derived(
     snapshot ? hasNonDefaultValues(draft, snapshot.defaults) : false
+  )
+  const showRestartNow = $derived(
+    Boolean(onRestart) &&
+      (restarting || (Boolean(snapshot?.restartRequired) && !dirty))
   )
   const footerNote = $derived(
     statusMessage ||
@@ -777,14 +785,25 @@
         >
           Reset
         </button>
-        <button
-          type="submit"
-          form={formID}
-          class="btn btn-sm btn-ghost text-primary"
-          disabled={!snapshot || busy || hasErrors || !dirty}
-        >
-          {saving ? 'Applying…' : 'Apply'}
-        </button>
+        {#if showRestartNow}
+          <button
+            type="button"
+            class="btn btn-sm btn-ghost text-primary"
+            disabled={busy}
+            onclick={() => void onRestart?.()}
+          >
+            {restarting ? 'Restarting…' : 'Restart now'}
+          </button>
+        {:else}
+          <button
+            type="submit"
+            form={formID}
+            class="btn btn-sm btn-ghost text-primary"
+            disabled={!snapshot || busy || hasErrors || !dirty}
+          >
+            {saving ? 'Applying…' : 'Apply'}
+          </button>
+        {/if}
       </div>
     </footer>
   {/if}
@@ -1048,6 +1067,10 @@
 
   .settings-dialog__actions {
     @apply -mr-3 pt-0;
+  }
+
+  .settings-dialog__footer :global(.btn) {
+    transition: none;
   }
 
   .settings-dialog__footer :global(.btn:disabled) {

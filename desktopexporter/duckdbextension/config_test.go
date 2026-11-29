@@ -162,3 +162,55 @@ func TestExtensionSelfTelemetry(t *testing.T) {
 	assert.True(t, (&Config{Telemetry: TelemetryEnabled}).SelfTelemetry())
 	assert.True(t, (&Config{Telemetry: TelemetrySelf}).SelfTelemetry())
 }
+
+func TestViewerReadyURL(t *testing.T) {
+	tests := []struct {
+		name       string
+		configured string
+		bound      string
+		want       string
+	}{
+		{
+			name:       "preserves localhost hostname with bound port",
+			configured: "localhost:8000",
+			bound:      "127.0.0.1:8000",
+			want:       "http://localhost:8000",
+		},
+		{
+			name:       "replaces ipv4 wildcard with localhost",
+			configured: "0.0.0.0:8000",
+			bound:      "0.0.0.0:8000",
+			want:       "http://localhost:8000",
+		},
+		{
+			name:       "replaces ipv6 wildcard with localhost",
+			configured: "[::]:8000",
+			bound:      "[::]:8000",
+			want:       "http://localhost:8000",
+		},
+		{
+			name:       "replaces empty host with localhost",
+			configured: ":8000",
+			bound:      "[::]:8000",
+			want:       "http://localhost:8000",
+		},
+		{
+			name:       "brackets ipv6 loopback with ephemeral port",
+			configured: "[::1]:0",
+			bound:      "[::1]:54321",
+			want:       "http://[::1]:54321",
+		},
+		{
+			name:       "keeps ipv4 loopback with ephemeral port",
+			configured: "127.0.0.1:0",
+			bound:      "127.0.0.1:51234",
+			want:       "http://127.0.0.1:51234",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			assert.Equal(t, tc.want, viewerReadyURL(tc.configured, tc.bound))
+		})
+	}
+}
