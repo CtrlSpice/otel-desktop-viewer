@@ -1,0 +1,229 @@
+import AxeBuilder from '@axe-core/playwright'
+import { routeTelemetry } from './telemetry-fixtures'
+import { expect, test } from './test-fixtures'
+import type { SavedSettings, SettingsSnapshot } from '../src/types/api-types'
+
+const DEFAULTS = {
+  host: 'localhost',
+  httpPort: 4318,
+  grpcPort: 4317,
+  browserPort: 8000,
+  openBrowser: true,
+  dbMaxSize: '2GB',
+  selfTelemetryEndpoint: '',
+}
+
+const EMPTY_STATS = {
+  storage: { sizeBytes: 0, maxSizeBytes: 0 },
+  traces: {
+    traceCount: 0,
+    spanCount: 0,
+    serviceCount: 0,
+    errorCount: 0,
+    lastReceived: null,
+  },
+  logs: { logCount: 0, errorCount: 0, lastReceived: null },
+  metrics: { metricCount: 0, dataPointCount: 0, lastReceived: null },
+  rejections: [],
+}
+
+async function routeEmptyTelemetry(page: Parameters<typeof routeTelemetry>[0]) {
+  await routeTelemetry(page, async route => {
+    const { id, method } = route.request().postDataJSON() as {
+      id: number
+      method: string
+    }
+    const result =
+      method === 'getStats'
+        ? EMPTY_STATS
+        : method === 'getServiceCount'
+          ? 0
+          : method === 'discoverTelemetry'
+            ? { rows: [], truncated: false }
+            : []
+    await route.fulfill({ json: { jsonrpc: '2.0', id, result } })
+  })
+}
+
+test('edits, saves, resets, and passes accessibility checks on Settings dialog', async ({
+  page,
+}) => {
+  let saved: SavedSettings = {}
+  const makeSnapshot = (): SettingsSnapshot => {
+    const fields = [
+      'browserPort',
+      'dbMaxSize',
+      'host',
+      'httpPort',
+      'grpcPort',
+      'openBrowser',
+      'selfTelemetryEndpoint',
+    ] as const
+    const changed = fields.filter(field => {
+      const value = saved[field]
+      return value !== undefined && value !== null && value !== DEFAULTS[field]
+    })
+    return {
+      effective: { ...DEFAULTS, httpPort: 5318 },
+      saved,
+      defaults: { ...DEFAULTS },
+      sources: {
+        host: 'default',
+        httpPort: 'flag',
+        grpcPort: 'default',
+        browserPort: 'default',
+        openBrowser: 'default',
+        dbMaxSize: 'default',
+        selfTelemetryEndpoint: 'default',
+      },
+      restartRequired: changed.length > 0,
+      restartRequiredFields: changed,
+    }
+  }
+
+  await page.route('**/api/import-config', route =>
+    route.fulfill({ json: { otlpHttpPort: 5318 } })
+  )
+  await page.route('**/api/settings', async route => {
+    if (route.request().method() === 'PUT') {
+      saved = route.request().postDataJSON() as SavedSettings
+    }
+    await route.fulfill({ json: makeSnapshot() })
+  })
+  await routeEmptyTelemetry(page)
+
+  await page.goto('/?time=all')
+
+  const trigger = page.getByRole('button', { name: 'Settings' })
+  await trigger.click()
+
+  const dialog = page.getByRole('dialog', { name: 'Settings' })
+  await expect(dialog).toBeVisible()
+  const surfaceBg = await dialog.evaluate(el => ({
+    dialog: getComputedStyle(el).backgroundColor,
+    header: getComputedStyle(el.querySelector('.pane-header')!).backgroundColor,
+  }))
+  expect(surfaceBg.header).toBe(surfaceBg.dialog)
+  await dialog.getByRole('tab', { name: 'Network' }).click()
+  await expect(dialog.getByText('CLI flag')).toBeVisible()
+  await expect(dialog.getByText('Running: 5318')).toBeVisible()
+
+  // Accessibility scan in light mode and dark mode with dialog open.
+  const lightResults = await new AxeBuilder({ page })
+    .include('.settings-dialog')
+    .analyze()
+  expect(lightResults.violations).toEqual([])
+
+  const browserPortInput = dialog.getByLabel('Viewer HTTP port')
+  await browserPortInput.fill('8085')
+  await dialog.getByRole('tab', { name: 'Storage' }).click()
+  const maxSizeInput = dialog.getByLabel('Maximum store size')
+  await maxSizeInput.fill('512MB')
+
+  await dialog.getByRole('button', { name: 'Save' }).click()
+  await expect(
+    dialog.getByText(
+      /Restart the viewer to apply saved changes \(Viewer HTTP port, Maximum store size\)/
+    )
+  ).toBeVisible()
+
+  await dialog.getByRole('button', { name: 'Close settings' }).click()
+  await expect(dialog).toBeHidden()
+  await expect(
+    page.getByRole('button', { name: 'Settings (restart required)' })
+  ).toBeVisible()
+
+  // Switch theme to dark mode and verify Axe on reopened dialog too.
+  await page.getByRole('button', { name: /theme active/i }).click()
+  await page
+    .getByRole('button', { name: 'Settings (restart required)' })
+    .click()
+  await expect(dialog).toBeVisible()
+
+  const darkResults = await new AxeBuilder({ page })
+    .include('.settings-dialog')
+    .analyze()
+  expect(darkResults.violations).toEqual([])
+
+  await dialog.getByRole('button', { name: 'Reset to defaults' }).click()
+  await dialog.getByRole('button', { name: 'Save' }).click()
+  await page.keyboard.press('Escape')
+  await expect(dialog).toBeHidden()
+  await expect(page.getByRole('button', { name: 'Settings' })).toBeVisible()
+})
+
+test('switches and creates managed sessions inside Settings', async ({
+  page,
+}) => {
+  await routeEmptyTelemetry(page)
+  let sessions = {
+    managed: true,
+    active: 'current.duckdb',
+    databases: [
+      {
+        name: 'current.duckdb',
+        sizeBytes: 12000,
+        modifiedAt: '2026-11-26T18:00:00Z',
+        active: true,
+      },
+      {
+        name: 'checkout.duckdb',
+        sizeBytes: 24500,
+        modifiedAt: '2026-11-26T17:00:00Z',
+        active: false,
+      },
+    ],
+  }
+  await page.route('**/api/databases', async route => {
+    const req = route.request()
+    if (req.method() === 'POST') {
+      sessions = {
+        managed: true,
+        active: 'after-dinner.duckdb',
+        databases: [
+          {
+            name: 'after-dinner.duckdb',
+            sizeBytes: 4096,
+            modifiedAt: '2026-11-26T18:05:00Z',
+            active: true,
+          },
+          ...sessions.databases.map(entry => ({ ...entry, active: false })),
+        ],
+      }
+      await route.fulfill({ json: sessions, status: 201 })
+      return
+    }
+    await route.fulfill({ json: sessions })
+  })
+  await page.route('**/api/databases/active', async route => {
+    const body = JSON.parse(route.request().postData() ?? '{}') as {
+      name?: string
+    }
+    sessions = {
+      ...sessions,
+      active: body.name ?? sessions.active,
+      databases: sessions.databases.map(entry => ({
+        ...entry,
+        active: entry.name === body.name,
+      })),
+    }
+    await route.fulfill({ json: sessions })
+  })
+
+  await page.goto('/?time=all')
+  await page.getByRole('button', { name: 'Settings' }).click()
+  const dialog = page.getByRole('dialog', { name: 'Settings' })
+  await expect(dialog).toBeVisible()
+
+  await dialog.getByRole('button', { name: /checkout/ }).click()
+  await expect(dialog).toBeHidden()
+
+  await page.getByRole('button', { name: 'Settings' }).click()
+  await expect(
+    dialog.getByRole('button', { name: /checkout/ })
+  ).toHaveAttribute('aria-pressed', 'true')
+
+  await dialog.getByLabel('New session name').fill('after-dinner')
+  await dialog.getByRole('button', { name: 'Create session' }).click()
+  await expect(dialog).toBeHidden()
+})

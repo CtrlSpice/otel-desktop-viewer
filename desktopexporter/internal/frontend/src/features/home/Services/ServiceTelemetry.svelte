@@ -1,6 +1,12 @@
 <script lang="ts">
-  import LoadingStatus from '@/components/shared/LoadingStatus.svelte'
   import { untrack } from 'svelte'
+  import { HugeiconsIcon } from '@hugeicons/svelte'
+  import {
+    BarChartHorizontalIcon,
+    ChartHistogramIcon,
+  } from '@hugeicons/core-free-icons'
+  import { LogIcon } from '@/icons'
+  import LoadingStatus from '@/components/shared/LoadingStatus.svelte'
   import { createReadMap, type Read } from '@/services/reads'
   import TraceCard from '@/features/traces/TraceCard.svelte'
   import LogCard from '@/features/logs/LogCard.svelte'
@@ -195,13 +201,44 @@
   }
 </script>
 
+{#snippet tracesTabIcon()}
+  <HugeiconsIcon
+    icon={BarChartHorizontalIcon}
+    size={16}
+    strokeWidth={1.5}
+    aria-hidden="true"
+  />
+{/snippet}
+
+{#snippet metricsTabIcon()}
+  <HugeiconsIcon
+    icon={ChartHistogramIcon}
+    size={16}
+    strokeWidth={1.5}
+    aria-hidden="true"
+  />
+{/snippet}
+
+{#snippet logsTabIcon()}
+  <LogIcon class="size-4 shrink-0" aria-hidden="true" />
+{/snippet}
+
 {#snippet signalTabs()}
+  {@const iconBySignal = {
+    traces: tracesTabIcon,
+    metrics: metricsTabIcon,
+    logs: logsTabIcon,
+  }}
+  {@const tabsWithIcons = tabs.map(tab => ({
+    ...tab,
+    icon: iconBySignal[tab.id],
+  }))}
   <div class="service-telemetry__tabs">
     <PaneHeader
       mode="tabs"
       bare
       tabLayout="equal"
-      {tabs}
+      tabs={tabsWithIcons}
       activeID={active?.signal ?? ''}
       onSelect={selectSignal}
       tabPanelID={panelID}

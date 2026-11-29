@@ -2,8 +2,13 @@ export type StickyTreeRow = {
   parent: number
   end: number
   hasChildren: boolean
+  lastChild: number
 }
-export type StickyAncestor = { index: number; offset: number }
+export type StickyAncestor = {
+  index: number
+  offset: number
+  showStem: boolean
+}
 
 export function buildStickyTree(
   rows: readonly { depth: number }[]
@@ -20,8 +25,11 @@ export function buildStickyTree(
         ? candidate
         : -1
     if (parent < 0) while (open.length) result[open.pop()!].end = index
-    result.push({ parent, end: rows.length, hasChildren: false })
-    if (parent >= 0) result[parent].hasChildren = true
+    result.push({ parent, end: rows.length, hasChildren: false, lastChild: -1 })
+    if (parent >= 0) {
+      result[parent].hasChildren = true
+      result[parent].lastChild = index
+    }
     open.push(index)
   }
   return result
@@ -68,16 +76,23 @@ export function stickyAncestors(
     if (
       index === undefined ||
       (level > 0 && tree[index].parent !== pinned[level - 1].index) ||
-      index * rowHeight >= scrollTop + slot
+      index * rowHeight >= scrollTop + slot ||
+      scrollTop + slot >= (tree[index].end - 0.5) * rowHeight
     )
       break
     pinned.push({
       index,
-      offset: Math.min(
-        0,
-        tree[index].end * rowHeight - scrollTop - slot - rowHeight
-      ),
+      offset: 0,
+      showStem: true,
     })
+  }
+  if (pinned.length > 0) {
+    const lastIdx = pinned.length - 1
+    const last = pinned[lastIdx]
+    const lastSlot = Math.min(lastIdx * rowHeight, maxHeight)
+    const seam = scrollTop + lastSlot + rowHeight
+    const lastChild = tree[last.index].lastChild
+    last.showStem = lastChild >= 0 && seam <= (lastChild + 0.5) * rowHeight
   }
   return pinned
 }

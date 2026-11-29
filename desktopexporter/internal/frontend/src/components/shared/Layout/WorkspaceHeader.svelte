@@ -12,7 +12,7 @@
   const header = getWorkspaceHeader()
   const contexts = getAllContexts<Map<unknown, unknown>>()
   function snapshot(): PaneHeaderProps {
-    return {
+    const base: PaneHeaderProps = {
       ...props,
       leading: props.leading ? leading : undefined,
       right: props.right ? right : undefined,
@@ -21,6 +21,7 @@
       metaCenter: props.metaCenter ? metaCenter : undefined,
       metaRight: props.metaRight ? metaRight : undefined,
     }
+    return base.mode === 'title' && base.subrow ? { ...base, subrow } : base
   }
   // Read route props in their owner's update phase. The persistent host must
   // not pull through an outgoing conditional branch while it is being removed.
@@ -33,6 +34,9 @@
 
 {#snippet leading()}<WorkspaceContent {contexts}>
     {@render props.leading?.()}
+  </WorkspaceContent>{/snippet}
+{#snippet subrow()}<WorkspaceContent {contexts}>
+    {#if props.mode === 'title'}{@render props.subrow?.()}{/if}
   </WorkspaceContent>{/snippet}
 {#snippet right()}<WorkspaceContent {contexts}>
     {@render props.right?.()}

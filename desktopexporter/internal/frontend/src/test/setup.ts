@@ -211,6 +211,21 @@ if (
   })
 }
 
+// jsdom omits HTMLDialogElement modal/close methods used by dialog components.
+if (
+  typeof HTMLDialogElement !== 'undefined' &&
+  typeof HTMLDialogElement.prototype.showModal !== 'function'
+) {
+  HTMLDialogElement.prototype.showModal = function () {
+    this.open = true
+  }
+  HTMLDialogElement.prototype.close = function () {
+    if (!this.open) return
+    this.open = false
+    this.dispatchEvent(new Event('close'))
+  }
+}
+
 // time-context persists selections to localStorage; clear between tests so
 // component tests stay order-independent.
 afterEach(() => {

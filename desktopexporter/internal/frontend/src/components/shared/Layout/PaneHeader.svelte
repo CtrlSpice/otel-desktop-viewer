@@ -110,6 +110,8 @@
   type TitleProps = CommonProps & {
     mode: 'title'
     title: string
+    /** Optional full-width second row rendered inside the header pill. */
+    subrow?: Snippet
     /** Optional service name shown as "(service)" after the title. */
     subtitle?: string
     /** Service dot owner, independent of visible subtitle text. */
@@ -364,13 +366,8 @@
 
 {#if props.mode === 'title' || props.mode === 'title-tabs'}
   {@const service = props.subtitleService ?? props.subtitle}
-  <div
-    class="pane-header pane-header--{props.mode} {roundedClass}"
-    use:headerOverflow
-    inert={props.inert}
-    role="region"
-    aria-label={props.ariaLabel ?? props.title}
-  >
+  {@const stacked = props.mode === 'title' && Boolean(props.subrow)}
+  {#snippet titlePrimary()}
     <div class="pane-header__top">
       <div class="pane-header__title-row">
         {#if props.leading}
@@ -391,7 +388,9 @@
         </span>
         {#if props.subtitle?.trim()}
           <span class="pane-header__separator" aria-hidden="true">·</span>
-          <span class="pane-header__subtitle">({props.subtitle.trim()})</span>
+          <span class="pane-header__subtitle" title={props.subtitle.trim()}>
+            ({props.subtitle.trim()})
+          </span>
         {/if}
         {#if props.badge || props.badges?.length}
           <span class="pane-header__separator" aria-hidden="true">·</span>
@@ -418,6 +417,25 @@
       <div class="header-controls pane-header__right">
         {@render props.right()}
       </div>
+    {/if}
+  {/snippet}
+  <div
+    class="pane-header pane-header--{props.mode} {roundedClass}"
+    class:pane-header--stacked={stacked}
+    use:headerOverflow
+    inert={props.inert}
+    role="region"
+    aria-label={props.ariaLabel ?? props.title}
+  >
+    {#if props.mode === 'title' && props.subrow}
+      <div class="pane-header__primary">
+        {@render titlePrimary()}
+      </div>
+      <div class="pane-header__subrow">
+        {@render props.subrow()}
+      </div>
+    {:else}
+      {@render titlePrimary()}
     {/if}
   </div>
 {:else if props.mode === 'tabs' && props.bare}
@@ -493,6 +511,20 @@
     border-radius: 0;
   }
 
+  .pane-header--stacked {
+    @apply flex-col items-stretch;
+    gap: 0.25rem;
+  }
+
+  .pane-header__primary {
+    @apply flex min-w-0 w-full flex-nowrap items-center;
+    gap: var(--header-gap);
+  }
+
+  .pane-header__subrow {
+    @apply flex min-w-0 w-full items-center overflow-hidden;
+  }
+
   .pane-header__top {
     @apply flex min-w-24 flex-1 flex-nowrap items-center gap-2;
     min-height: var(--pane-header-row-h);
@@ -532,7 +564,8 @@
   }
 
   .pane-header__subtitle {
-    @apply truncate text-sm font-normal leading-normal;
+    @apply min-w-0 truncate text-sm font-normal leading-normal;
+    flex: 0 100 auto;
     color: var(--color-subtle);
   }
 

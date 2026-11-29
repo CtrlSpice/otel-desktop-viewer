@@ -12,6 +12,42 @@ export const test = base.extend({
     await page.route('**/api/databases', route =>
       route.fulfill({ json: { managed: false, active: '', databases: [] } })
     )
+    await page.route('**/api/settings', route =>
+      route.fulfill({
+        json: {
+          effective: {
+            host: 'localhost',
+            httpPort: 4318,
+            grpcPort: 4317,
+            browserPort: 8000,
+            openBrowser: true,
+            dbMaxSize: '2GB',
+            selfTelemetryEndpoint: '',
+          },
+          saved: {},
+          defaults: {
+            host: 'localhost',
+            httpPort: 4318,
+            grpcPort: 4317,
+            browserPort: 8000,
+            openBrowser: true,
+            dbMaxSize: '2GB',
+            selfTelemetryEndpoint: '',
+          },
+          sources: {
+            host: 'default',
+            httpPort: 'default',
+            grpcPort: 'default',
+            browserPort: 'default',
+            openBrowser: 'default',
+            dbMaxSize: 'default',
+            selfTelemetryEndpoint: 'default',
+          },
+          restartRequired: false,
+          restartRequiredFields: [],
+        },
+      })
+    )
     await use(page)
   },
 })

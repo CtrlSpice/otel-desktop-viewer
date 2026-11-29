@@ -10,6 +10,7 @@
     color,
     node,
     subtreeCollapsed = false,
+    showStem = true,
     toggleLabel,
     onToggle,
     children,
@@ -23,6 +24,7 @@
     color?: string
     node?: Snippet
     subtreeCollapsed?: boolean
+    showStem?: boolean
     toggleLabel?: string
     onToggle?: () => void
     children: Snippet
@@ -38,6 +40,7 @@
     {color}
     {node}
     {subtreeCollapsed}
+    {showStem}
   />{/snippet}
 
 <div class="tree-row-identity">

@@ -53,12 +53,8 @@
     <p class="text-subtle">
       Set these variables in the terminal where you start your instrumented app.
     </p>
-    <div
-      class="overflow-hidden rounded-xl border border-(--color-highlight-high) bg-base-100"
-    >
-      <div
-        class="flex items-center justify-between gap-2 bg-base-200 px-3 py-2"
-      >
+    <div class="guide-code-card">
+      <div class="flex items-center justify-between gap-2 px-3 pt-2">
         <PaneHeader
           mode="tabs"
           bare
@@ -79,7 +75,7 @@
         role="tabpanel"
         aria-labelledby={paneTabID(panelID, protocol)}
         tabindex="0"
-        class="p-3"
+        class="px-1 pb-1"
       >
         <ReadonlyCodePanel
           {code}
@@ -108,12 +104,8 @@
         otel-cli
       </a> installed.
     </p>
-    <div
-      class="overflow-hidden rounded-xl border border-(--color-highlight-high) bg-base-100"
-    >
-      <div
-        class="flex items-center justify-between gap-2 bg-base-200 px-3 py-2"
-      >
+    <div class="guide-code-card">
+      <div class="flex items-center justify-between gap-2 px-3 pt-2">
         <span class="text-subtle">Shell</span>
         <ValueCopyButton
           text={example}
@@ -121,7 +113,7 @@
           tooltip="Copy"
         />
       </div>
-      <div class="p-3">
+      <div class="px-1 pb-1">
         <ReadonlyCodePanel
           code={example}
           bare
@@ -136,11 +128,16 @@
 <style lang="postcss">
   @reference '../../app.css';
   .guide-scroll {
-    @apply flex min-h-0 flex-1 flex-col gap-8 overflow-y-auto py-3;
-    padding-block-start: 2rem;
+    @apply flex min-h-0 flex-1 flex-col gap-4 overflow-y-auto pt-3 pb-2;
   }
   .guide-import {
-    @apply flex h-24 shrink-0;
+    @apply flex h-20 shrink-0;
+  }
+  .guide-code-card {
+    @apply overflow-hidden rounded-xl bg-base-200;
+  }
+  .guide-code-card :global(.cm-editor) {
+    background-color: transparent;
   }
   .guide-lulu {
     width: 100%;

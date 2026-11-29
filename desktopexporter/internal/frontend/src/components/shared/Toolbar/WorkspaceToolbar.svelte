@@ -7,7 +7,7 @@
   import SearchBar from '../Search/SearchBar.svelte'
   import PaneHeader from '../Layout/PaneHeader.svelte'
   import ThemeToggle from './ThemeToggle.svelte'
-  import DatabaseSwitcher from './DatabaseSwitcher.svelte'
+  import SettingsButton from './SettingsButton.svelte'
   import IconButton from '../IconButton.svelte'
   import { getNavigationCounts } from '@/contexts/navigation-counts.svelte'
   import { getDataChanges } from '@/contexts/data-changes.svelte'
@@ -39,8 +39,7 @@
 </script>
 
 <header
-  class="relative z-30 shrink-0 bg-base-100 text-sm"
-  style="--pane-header-bg: var(--color-base-100)"
+  class="workspace-toolbar-header relative z-30 shrink-0 bg-base-100 text-sm"
   aria-label="Workspace navigation and search"
 >
   <PaneHeader mode="toolbar" rounded={false} ariaLabel="Workspace controls">
@@ -105,10 +104,10 @@
           </div>
         </div>
         <div class="workspace-toolbar__actions">
-          <DatabaseSwitcher />
           <ThemeToggle
             class="btn btn-circle btn-ghost btn-sm shrink-0 text-sm text-base-content tooltip tooltip-left"
           />
+          <SettingsButton />
           {@render navigationTrailing?.()}
         </div>
       </div>
@@ -118,6 +117,10 @@
 
 <style lang="postcss">
   @reference "../../../app.css";
+
+  .workspace-toolbar-header > :global(.pane-header) {
+    --pane-header-bg: var(--color-base-100);
+  }
 
   .workspace-toolbar {
     @apply grid w-full min-w-0 items-center;

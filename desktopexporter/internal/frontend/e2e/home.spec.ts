@@ -241,16 +241,13 @@ test('Home service nodes retain card controls and keep incoming imports out of t
     .locator('section')
     .first()
     .boundingBox())!
-  expect(connectBox.y).toBeCloseTo(drop.y + drop.height + 32, 0)
+  expect(connectBox.y).toBeCloseTo(drop.y + drop.height + 16, 0)
   const terminal = guide.getByRole('tabpanel', { name: 'HTTP' }).locator('..')
   const terminalBox = (await terminal.boundingBox())!
   expect(drop.x).toBeCloseTo(terminalBox.x, 0)
   expect(drop.width).toBeCloseTo(terminalBox.width, 0)
-  await expect(left.getByRole('button', { name: /^Import files\./ })).toHaveCSS(
-    'border-color',
-    await terminal.evaluate(element => getComputedStyle(element).borderColor)
-  )
-  expect(drop.height).toBe(96)
+  await expect(terminal).toHaveCSS('border-width', '0px')
+  expect(drop.height).toBe(80)
   expect(drop.y + drop.height).toBeLessThanOrEqual(guideBox.y + guideBox.height)
   expect(guideBox.y + guideBox.height).toBeLessThanOrEqual(storage.y)
   expect(guideBox.x + guideBox.width).toBeLessThanOrEqual(detailsBox.x)

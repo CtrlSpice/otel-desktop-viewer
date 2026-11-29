@@ -1,4 +1,6 @@
 <script lang="ts">
+  import { HugeiconsIcon } from '@hugeicons/svelte'
+  import { Tag01Icon } from '@hugeicons/core-free-icons'
   import { createLoadingNotice } from '@/components/shared/utils/loading-notice.svelte'
   import { createRead } from '@/services/reads'
   import DetailProperty from '@/components/shared/Detail/DetailProperty.svelte'
@@ -50,12 +52,19 @@
 
 <button
   type="button"
-  class="btn btn-ghost btn-sm font-normal"
+  class="header-icon-button tooltip tooltip-left"
+  aria-label="Service labels"
+  data-tip="Service labels"
   popovertarget={id}
   aria-expanded={open}
   bind:this={trigger}
 >
-  Service labels
+  <HugeiconsIcon
+    icon={Tag01Icon}
+    size={16}
+    strokeWidth={1.5}
+    aria-hidden="true"
+  />
 </button>
 <div
   {id}

@@ -31,7 +31,7 @@
 <style lang="postcss">
   @reference "../../../app.css";
   .tree-toggle {
-    @apply flex shrink-0 self-stretch cursor-pointer items-center gap-1 rounded-none border-0 bg-transparent p-0 text-sm font-normal focus-visible:outline-2 focus-visible:outline-primary;
+    @apply flex shrink-0 self-stretch cursor-pointer items-center gap-1 rounded-xl border-0 bg-transparent p-0 text-sm font-normal focus-visible:outline-2 focus-visible:outline-primary;
     min-height: var(--table-row-h);
   }
   .tree-toggle:hover {

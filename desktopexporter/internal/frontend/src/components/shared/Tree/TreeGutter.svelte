@@ -23,9 +23,17 @@
     color?: string
     node?: Snippet
     subtreeCollapsed: boolean
+    showStem?: boolean
   }
 
-  let { depth, tree, color, node, subtreeCollapsed }: Props = $props()
+  let {
+    depth,
+    tree,
+    color,
+    node,
+    subtreeCollapsed,
+    showStem = true,
+  }: Props = $props()
 
   let hasChildren = $derived(tree.childrenCount > 0)
 
@@ -88,7 +96,7 @@
       {#if depth === 0 && tree.brokenParent}
         <TreeConnector kind="incoming" broken />
       {/if}
-      {#if hasChildren && !subtreeCollapsed}
+      {#if hasChildren && !subtreeCollapsed && showStem}
         <TreeConnector kind="stem" />
       {/if}
       {#if node}{@render node()}{:else}<span

@@ -16,14 +16,23 @@ it('pins the offscreen ancestry of the current branch, including consecutive par
   expect(indices(depths, 240)).toEqual([])
   expect(indices(depths, 241)).toEqual([6])
 })
-it('pushes ancestors out as the next branch reaches their position', () => {
+it('keeps pinned ancestors steady until the next branch reaches their slot', () => {
   const value = tree([0, 1, 2, 2, 1, 2, 0, 1])
-  expect(stickyAncestors(value, 81, 40)).toEqual([
-    { index: 0, offset: 0 },
-    { index: 1, offset: -1 },
+  expect(stickyAncestors(value, 60, 40)).toEqual([
+    { index: 0, offset: 0, showStem: true },
+    { index: 1, offset: 0, showStem: true },
   ])
-  expect(stickyAncestors(value, 201, 40)).toEqual([{ index: 0, offset: -1 }])
-  expect(stickyAncestors(value, 239, 40)).toEqual([{ index: 0, offset: -39 }])
+  expect(stickyAncestors(value, 61, 40)).toEqual([
+    { index: 0, offset: 0, showStem: true },
+    { index: 1, offset: 0, showStem: false },
+  ])
+  expect(stickyAncestors(value, 100, 40)).toEqual([
+    { index: 0, offset: 0, showStem: true },
+  ])
+  expect(stickyAncestors(value, 180, 40)).toEqual([
+    { index: 0, offset: 0, showStem: false },
+  ])
+  expect(stickyAncestors(value, 220, 40)).toEqual([])
 })
 it('uses only the rendered hierarchy after collapse, filtering or subtree focus', () => {
   expect(indices([0, 1, 1, 1], 41)).toEqual([0])

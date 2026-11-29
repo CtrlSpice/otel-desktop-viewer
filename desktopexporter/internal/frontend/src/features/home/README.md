@@ -20,18 +20,19 @@ and is not covered by the pixel sprite's CC0 dedication.
 ## Discovery layout
 
 Home's left pane contains Getting started, the file-drop box, Storage and
-Ingestion issues. The dotted box matches the terminals' width and neutral border
-colour. It has a fixed 96px height, centred content and a 2px dotted outline.
-Pixel Lulu and the OTel Desktop Viewer wordmark form the sidebar header.
+Ingestion issues. The dotted box matches the terminals' width and uses a neutral
+border colour. It has a fixed 80px height, centred content and a 2px dotted
+outline. Pixel Lulu and the OTel Desktop Viewer wordmark form the sidebar header.
 The fixed subtitle “We have OpenTelemetry at home” appears beneath the wordmark,
 aligned with its left edge, in regular 12px Subtle text with a 16px line-height.
 It wraps naturally. The title and subtitle form one closely spaced
 block, with 56px-wide Lulu vertically centred beside both lines and a 12px gap.
-The import box sits 32px below the subtitle, followed by the exporter/test-trace
-instructions in the same scrollable guide. Major groups have 32px gaps; each
-instruction section groups its heading, description and code with 8px gaps.
-The scrollable guide has no horizontal padding, so the import box and setup
-instructions use the pane's full content width.
+The import box sits 12px below the subtitle, followed by the borderless
+panel-surface exporter and test-trace cards in the same scrollable guide. Major
+groups have 16px gaps, and each instruction section groups its heading,
+description and code with 8px gaps. The scrollable guide has no horizontal
+padding, so the import box and setup instructions use the pane's full content
+width.
 Shell snippets use explicit backslash continuations and native horizontal
 scrolling rather than soft wrapping. Copy retains the executable command text.
 The box opens the multi-file JSON/JSONL picker and says “Drop telemetry JSON
