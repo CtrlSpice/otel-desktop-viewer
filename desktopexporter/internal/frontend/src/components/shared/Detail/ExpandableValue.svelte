@@ -4,13 +4,15 @@
    * lines and a separate disclosure so text selection and copying still work.
    */
   import type { Snippet } from 'svelte'
+  import type { AttributeValue } from '@/types/api-types'
+  import { attributeValueCopy } from './detail-value'
 
   type Props = {
     /** The key, rendered by the caller so each signal keeps its own markup. */
     keyLabel?: Snippet
     value: string
-    /** Reset disclosure when rich content changes, without serializing it. */
-    identity?: unknown
+    /** Reset disclosure when rich content changes across refreshes. */
+    identity?: AttributeValue | string
     /** Rich field content. The value remains its identity for expansion reset. */
     children?: Snippet
     /** Extra classes for the value (tabular-nums, font-mono, ...). */
@@ -24,14 +26,15 @@
   let clipped = $state(false)
   let el = $state<HTMLElement | null>(null)
   let content = $state<HTMLElement | null>(null)
+
+  function isStringIdentity(source: AttributeValue | string): source is string {
+    return typeof source === 'string'
+  }
+
   const identityKey = $derived.by(() => {
     const source = identity ?? value
-    if (typeof source === 'string') return source
-    try {
-      return JSON.stringify(source)
-    } catch {
-      return String(source)
-    }
+    if (isStringIdentity(source)) return `text:${source}`
+    return `attr:${source.kind}:${attributeValueCopy(source)}`
   })
 
   // Clicking between spans should not leave a field open from the previous

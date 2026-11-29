@@ -204,6 +204,9 @@ func requireReadOnly(ctx context.Context, conn *sql.Conn, statement string) ([]s
 			return fmt.Errorf("unexpected prepared statement %T", prepared)
 		}
 		defer func() { returnErr = errors.Join(returnErr, duckStatement.Close()) }()
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		statementType, err := duckStatement.StatementType()
 		if err != nil {
 			return err

@@ -3,6 +3,7 @@ import { describe, expect, it, vi } from 'vitest'
 import { tick } from 'svelte'
 import { render, screen } from '@testing-library/svelte'
 import ExpandableValueHarness from '@/test/harnesses/ExpandableValueHarness.svelte'
+import type { AttributeValue } from '@/types/api-types'
 
 /**
  * jsdom reports every layout measurement as 0, so "is this clipped" cannot be
@@ -67,7 +68,7 @@ describe('ExpandableValue', () => {
   it('keeps expanded when a refresh supplies a new object with the same content', async () => {
     setClipped(true)
     const value = 'a'.repeat(500)
-    const identity = () => ({ kind: 'string', value })
+    const identity = (): AttributeValue => ({ kind: 'string', value })
     const { container, rerender } = render(ExpandableValueHarness, {
       value,
       identity: identity(),
@@ -87,6 +88,35 @@ describe('ExpandableValue', () => {
     await rerender({
       value,
       identity: { kind: 'string', value: 'b'.repeat(500) },
+    })
+    await tick()
+    expect(clamped()).toBe(true)
+
+    screen.getByRole('button', { name: 'Show more' }).click()
+    await tick()
+    expect(clamped()).toBe(false)
+
+    await rerender({
+      value,
+      identity: { kind: 'int64', value: 1n },
+    })
+    await tick()
+    expect(clamped()).toBe(true)
+
+    screen.getByRole('button', { name: 'Show more' }).click()
+    await tick()
+    expect(clamped()).toBe(false)
+
+    await rerender({
+      value,
+      identity: { kind: 'int64', value: 1n },
+    })
+    await tick()
+    expect(clamped()).toBe(false)
+
+    await rerender({
+      value,
+      identity: { kind: 'int64', value: 2n },
     })
     await tick()
     expect(clamped()).toBe(true)

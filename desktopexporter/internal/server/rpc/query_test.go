@@ -145,7 +145,9 @@ func TestQueryPublicCancellationLeavesStoreReusable(t *testing.T) {
 
 func TestQueryPreparationCancellationUsesRequestCanceled(t *testing.T) {
 	handler := setupHandler(t)
-	statement := "SELECT " + strings.Repeat("1,", 100_000) + "1"
+	// DuckDB's DESCRIBE wrapper binds columns quadratically, so 3,000 columns
+	// outlasts the 1ms deadline during describeQuery without stalling C++ prepare.
+	statement := "SELECT " + strings.Repeat("1,", 3_000) + "1"
 	ctx, cancel := context.WithTimeout(context.Background(), time.Millisecond)
 	defer cancel()
 
