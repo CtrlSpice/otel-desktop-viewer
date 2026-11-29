@@ -56,8 +56,8 @@ describe('SettingsSessionsSection', () => {
     await user.click(screen.getByRole('button', { name: /checkout/ }))
     expect(onSelect).toHaveBeenCalledWith('checkout.duckdb')
 
-    const input = screen.getByRole('textbox', { name: 'New session name' })
-    const submit = screen.getByRole('button', { name: 'Create session' })
+    const input = screen.getByRole('textbox', { name: 'New capture name' })
+    const submit = screen.getByRole('button', { name: 'Start capture' })
     expect(submit).toBeDisabled()
 
     await user.type(input, '  after-dinner  ')
@@ -77,7 +77,7 @@ describe('SettingsSessionsSection', () => {
 
     expect(screen.getByRole('alert')).toHaveTextContent('already exists')
     expect(
-      screen.getByRole('textbox', { name: 'New session name' })
+      screen.getByRole('textbox', { name: 'New capture name' })
     ).toBeDisabled()
     expect(screen.getByRole('button', { name: /checkout/ })).toBeDisabled()
   })

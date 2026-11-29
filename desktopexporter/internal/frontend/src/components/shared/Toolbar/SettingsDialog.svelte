@@ -23,19 +23,17 @@
   } from '@/types/api-types'
   import {
     buildSavedPayload,
-    differsFromRunning,
     draftFromSnapshot,
     draftFromValues,
-    formatRunningValue,
     hasNonDefaultValues,
     isDraftDirty,
+    overrideNote,
     SETTING_LABELS,
-    SOURCE_LABELS,
     validateSettingsDraft,
     type SettingsDraft,
   } from './settings-form'
 
-  type SettingsTab = 'storage' | 'network' | 'startup'
+  type SettingsTab = 'captures' | 'network' | 'viewer'
 
   let {
     element = $bindable<HTMLDialogElement | null>(null),
@@ -98,7 +96,9 @@
 
   $effect(() => {
     if (sessions?.managed && !tabChosen) {
-      activeTab = 'storage'
+      activeTab = 'captures'
+    } else if (!sessions?.managed && activeTab === 'captures') {
+      activeTab = 'network'
     }
   })
 
@@ -110,7 +110,7 @@
       const current = snapshot
       if (current) draft = draftFromSnapshot(current)
       tabChosen = false
-      activeTab = sessions?.managed ? 'storage' : 'network'
+      activeTab = sessions?.managed ? 'captures' : 'network'
       onClose?.()
     }
 
@@ -144,6 +144,9 @@
   const canReset = $derived(
     snapshot ? hasNonDefaultValues(draft, snapshot.defaults) : false
   )
+  const showConfigFooter = $derived(
+    Boolean(snapshot) && (activeTab !== 'captures' || dirty)
+  )
 
   const restartLabels = $derived(
     (snapshot?.restartRequiredFields ?? [])
@@ -152,7 +155,7 @@
   )
 
   function selectTab(id: string) {
-    if (id === 'storage' || id === 'network' || id === 'startup') {
+    if (id === 'captures' || id === 'network' || id === 'viewer') {
       tabChosen = true
       activeTab = id
     }
@@ -170,9 +173,12 @@
     return `${baseID}-${field}-err`
   }
 
-  function describedBy(field: SettingField): string | undefined {
+  function describedBy(
+    field: SettingField,
+    hasNote = false
+  ): string | undefined {
     const ids: string[] = []
-    if (snapshot && differsFromRunning(field, draft, snapshot)) {
+    if (hasNote || (snapshot && overrideNote(field, draft, snapshot))) {
       ids.push(descriptionID(field))
     }
     if (errors[field]) {
@@ -213,7 +219,7 @@
   </IconButton>
 {/snippet}
 
-{#snippet storageTabIcon()}
+{#snippet capturesTabIcon()}
   <HugeiconsIcon
     icon={RubberDuckIcon}
     size={16}
@@ -231,7 +237,7 @@
   />
 {/snippet}
 
-{#snippet startupTabIcon()}
+{#snippet viewerTabIcon()}
   <HugeiconsIcon
     icon={Rocket01Icon}
     size={16}
@@ -249,9 +255,8 @@
   note = ''
 )}
   {#if snapshot}
-    {@const source = snapshot.sources[field]}
     {@const fieldError = errors[field]}
-    {@const runningDiff = differsFromRunning(field, draft, snapshot)}
+    {@const override = overrideNote(field, draft, snapshot)}
     <div class="settings-field">
       <div class="settings-input-row input-surface">
         <label class="settings-input-label" for={fieldID(field)}>
@@ -268,23 +273,20 @@
           class:tabular-nums={numeric}
           {value}
           aria-invalid={fieldError ? 'true' : undefined}
-          aria-describedby={describedBy(field)}
+          aria-describedby={describedBy(field, Boolean(note))}
           oninput={event => onInput(event.currentTarget.value)}
         />
-        {#if source !== 'default'}
-          <span class="metadata-origin shrink-0">{SOURCE_LABELS[source]}</span>
-        {/if}
       </div>
-      {#if runningDiff || note}
-        <p id={descriptionID(field)} class="settings-field__note text-subtle">
-          {#if note}<span>{note}</span>{/if}
-          {#if note && runningDiff}<span> · </span>{/if}
-          {#if runningDiff}
-            <span class="tabular-nums">
-              Running: {formatRunningValue(field, snapshot.effective)}
-            </span>
-          {/if}
-        </p>
+      {#if note || override}
+        <div
+          id={descriptionID(field)}
+          class="settings-field__notes text-subtle"
+        >
+          {#if note}<p class="settings-field__note">{note}</p>{/if}
+          {#if override}<p class="settings-field__note tabular-nums">
+              {override}
+            </p>{/if}
+        </div>
       {/if}
       {#if fieldError}
         <div class="settings-field__error">
@@ -304,9 +306,11 @@
 >
   {#if snapshot}
     {@const tabs: PaneTab[] = [
-      { id: 'storage', label: 'Storage', icon: storageTabIcon },
+      ...(sessions?.managed
+        ? [{ id: 'captures', label: 'Captures', icon: capturesTabIcon }]
+        : []),
       { id: 'network', label: 'Network', icon: networkTabIcon },
-      { id: 'startup', label: 'Startup', icon: startupTabIcon },
+      { id: 'viewer', label: 'Viewer', icon: viewerTabIcon },
     ]}
     <PaneHeader
       mode="title-tabs"
@@ -334,7 +338,7 @@
     aria-labelledby={snapshot ? paneTabID(panelID, activeTab) : undefined}
     class="settings-dialog__body"
   >
-    {#if (!snapshot || activeTab === 'storage') && sessions?.managed && onSelectSession && onCreateSession}
+    {#if (!snapshot || activeTab === 'captures') && sessions?.managed && onSelectSession && onCreateSession}
       <SettingsSessionsSection
         {sessions}
         busy={sessionsBusy}
@@ -342,33 +346,15 @@
         onSelect={onSelectSession}
         onCreate={onCreateSession}
       />
-    {/if}
-
-    {#if snapshot && activeTab === 'storage' && sessions?.managed}
-      <hr class="separator" />
-    {/if}
-
-    {#if snapshot}
+    {:else if snapshot && activeTab !== 'captures'}
       <form
         id={formID}
         class="settings-form"
         onsubmit={event => void handleSubmit(event)}
       >
         <fieldset class="settings-section" disabled={saving}>
-          {#if activeTab === 'storage'}
-            <legend>Storage limits</legend>
-            {@render fieldRow(
-              'dbMaxSize',
-              draft.dbMaxSize,
-              next => {
-                draft.dbMaxSize = next
-              },
-              false,
-              '2GB',
-              'Use sizes like 512MB or 2GB, or 0 to disable pruning.'
-            )}
-          {:else if activeTab === 'network'}
-            <legend>Viewer and OTLP listeners</legend>
+          {#if activeTab === 'network'}
+            <legend class="sr-only">Network</legend>
             {@render fieldRow(
               'host',
               draft.host,
@@ -405,33 +391,23 @@
               true,
               '4317'
             )}
-          {:else if activeTab === 'startup'}
-            <legend>Startup behaviour</legend>
-            <label class="settings-checkbox-row" class:cursor-pointer={!saving}>
-              <Checkbox
-                label={SETTING_LABELS.openBrowser}
-                checked={draft.openBrowser}
-                disabled={saving}
-                onchange={checked => {
-                  draft.openBrowser = checked
-                }}
-              />
-              <span>{SETTING_LABELS.openBrowser}</span>
-              {#if snapshot.sources.openBrowser !== 'default'}
-                <span class="metadata-origin">
-                  {SOURCE_LABELS[snapshot.sources.openBrowser]}
-                </span>
-              {/if}
-              {#if differsFromRunning('openBrowser', draft, snapshot)}
-                <span class="text-subtle tabular-nums">
-                  · Running: {formatRunningValue(
-                    'openBrowser',
-                    snapshot.effective
-                  )}
-                </span>
-              {/if}
-            </label>
-
+          {:else if activeTab === 'viewer'}
+            {@const openBrowserOverride = overrideNote(
+              'openBrowser',
+              draft,
+              snapshot
+            )}
+            <legend class="sr-only">Viewer</legend>
+            {@render fieldRow(
+              'dbMaxSize',
+              draft.dbMaxSize,
+              next => {
+                draft.dbMaxSize = next
+              },
+              false,
+              '2GB',
+              'Oldest data is pruned past this size. Use values like 512MB or 2GB, or 0 for no limit.'
+            )}
             {@render fieldRow(
               'selfTelemetryEndpoint',
               draft.selfTelemetryEndpoint,
@@ -439,9 +415,32 @@
                 draft.selfTelemetryEndpoint = next
               },
               false,
-              'http://localhost:4327',
-              'OTLP gRPC endpoint for viewer traces and metrics. Leave blank to keep off.'
+              'Off',
+              'Optional OTLP gRPC address for viewer telemetry, such as localhost:4327.'
             )}
+            <div class="settings-field">
+              <label
+                class="settings-checkbox-row"
+                class:cursor-pointer={!saving}
+              >
+                <Checkbox
+                  label={SETTING_LABELS.openBrowser}
+                  checked={draft.openBrowser}
+                  disabled={saving}
+                  onchange={checked => {
+                    draft.openBrowser = checked
+                  }}
+                />
+                <span>{SETTING_LABELS.openBrowser}</span>
+              </label>
+              {#if openBrowserOverride}
+                <p
+                  class="settings-field__notes settings-field__note text-subtle tabular-nums"
+                >
+                  {openBrowserOverride}
+                </p>
+              {/if}
+            </div>
           {/if}
         </fieldset>
       </form>
@@ -450,7 +449,7 @@
     {/if}
   </div>
 
-  {#if errorMessage || snapshot?.restartRequired || statusMessage}
+  {#if errorMessage || snapshot?.restartRequired || statusMessage || showConfigFooter}
     <div class="settings-dialog__status">
       {#if errorMessage}
         <FieldErrorMessage message={errorMessage} />
@@ -460,19 +459,23 @@
         </p>
       {:else if statusMessage}
         <p class="text-subtle" role="status">{statusMessage}</p>
+      {:else if showConfigFooter}
+        <p class="text-subtle">
+          Saved settings take effect the next time you start the viewer.
+        </p>
       {/if}
     </div>
   {/if}
 
   <footer class="settings-dialog__footer">
-    {#if snapshot}
+    {#if showConfigFooter && snapshot}
       <button
         type="button"
         class="btn btn-sm btn-ghost -ml-3 rounded-full font-normal text-subtle"
         disabled={!canReset || saving}
         onclick={resetToDefaults}
       >
-        Reset to defaults
+        Reset all defaults
       </button>
       <div class="filter-actions settings-dialog__actions">
         <button
@@ -534,6 +537,7 @@
 
   .settings-dialog__body {
     @apply flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto px-4 py-3;
+    min-height: 16rem;
     overscroll-behavior: contain;
   }
 
@@ -549,24 +553,24 @@
     @apply m-0 flex flex-col gap-3 border-0 p-0;
   }
 
-  legend {
-    @apply pb-1 text-left font-normal text-subtle;
-  }
-
   .settings-field {
     @apply flex min-w-0 flex-col gap-1;
   }
 
   .settings-input-row {
-    @apply grid grid-cols-[max-content_minmax(0,1fr)_auto] items-center gap-x-2 pr-3;
+    @apply grid grid-cols-[max-content_minmax(0,1fr)] items-center gap-x-2 pr-3;
   }
 
   .settings-input-label {
     @apply cursor-pointer pl-3 text-sm font-normal whitespace-nowrap;
+    min-width: 10rem;
     color: var(--color-subtle);
   }
 
-  .settings-field__note,
+  .settings-field__notes {
+    @apply flex flex-col gap-0.5 pl-3 text-sm;
+  }
+
   .settings-field__error {
     @apply pl-3;
   }
@@ -581,20 +585,14 @@
 
   @container (width < 24rem) {
     .settings-input-row {
-      grid-template-columns: minmax(0, 1fr) auto;
+      grid-template-columns: minmax(0, 1fr);
     }
 
     .settings-input-label {
-      grid-area: 1 / 1;
-    }
-
-    .settings-input-row :global(.metadata-origin) {
-      grid-area: 1 / 2;
+      min-width: 0;
     }
 
     .settings-input-row :global(.input-surface__input) {
-      grid-column: 1 / -1;
-      grid-row: 2;
       padding-inline: 0.75rem;
     }
   }

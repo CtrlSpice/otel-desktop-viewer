@@ -105,8 +105,7 @@ test('edits, saves, resets, and passes accessibility checks on Settings dialog',
   }))
   expect(surfaceBg.header).toBe(surfaceBg.dialog)
   await dialog.getByRole('tab', { name: 'Network' }).click()
-  await expect(dialog.getByText('CLI flag')).toBeVisible()
-  await expect(dialog.getByText('Running: 5318')).toBeVisible()
+  await expect(dialog.getByText(/Currently 5318 from a CLI flag/)).toBeVisible()
 
   // Accessibility scan in light mode and dark mode with dialog open.
   const lightResults = await new AxeBuilder({ page })
@@ -114,16 +113,16 @@ test('edits, saves, resets, and passes accessibility checks on Settings dialog',
     .analyze()
   expect(lightResults.violations).toEqual([])
 
-  const browserPortInput = dialog.getByLabel('Viewer HTTP port')
+  const browserPortInput = dialog.getByLabel('Browser UI port')
   await browserPortInput.fill('8085')
-  await dialog.getByRole('tab', { name: 'Storage' }).click()
-  const maxSizeInput = dialog.getByLabel('Maximum store size')
+  await dialog.getByRole('tab', { name: 'Viewer' }).click()
+  const maxSizeInput = dialog.getByLabel('Max capture size')
   await maxSizeInput.fill('512MB')
 
   await dialog.getByRole('button', { name: 'Save' }).click()
   await expect(
     dialog.getByText(
-      /Restart the viewer to apply saved changes \(Viewer HTTP port, Maximum store size\)/
+      /Restart the viewer to apply saved changes \(Browser UI port, Max capture size\)/
     )
   ).toBeVisible()
 
@@ -145,7 +144,7 @@ test('edits, saves, resets, and passes accessibility checks on Settings dialog',
     .analyze()
   expect(darkResults.violations).toEqual([])
 
-  await dialog.getByRole('button', { name: 'Reset to defaults' }).click()
+  await dialog.getByRole('button', { name: 'Reset all defaults' }).click()
   await dialog.getByRole('button', { name: 'Save' }).click()
   await page.keyboard.press('Escape')
   await expect(dialog).toBeHidden()
@@ -214,6 +213,14 @@ test('switches and creates managed sessions inside Settings', async ({
   await page.getByRole('button', { name: 'Settings' }).click()
   const dialog = page.getByRole('dialog', { name: 'Settings' })
   await expect(dialog).toBeVisible()
+  await expect(
+    dialog.getByRole('button', { name: 'Close', exact: true })
+  ).toBeVisible()
+  await expect(dialog.getByRole('button', { name: 'Save' })).toHaveCount(0)
+
+  await dialog.getByRole('tab', { name: 'Network' }).click()
+  await expect(dialog.getByRole('button', { name: 'Save' })).toBeVisible()
+  await dialog.getByRole('tab', { name: 'Captures' }).click()
 
   await dialog.getByRole('button', { name: /checkout/ }).click()
   await expect(dialog).toBeHidden()
@@ -223,7 +230,7 @@ test('switches and creates managed sessions inside Settings', async ({
     dialog.getByRole('button', { name: /checkout/ })
   ).toHaveAttribute('aria-pressed', 'true')
 
-  await dialog.getByLabel('New session name').fill('after-dinner')
-  await dialog.getByRole('button', { name: 'Create session' }).click()
+  await dialog.getByLabel('New capture name').fill('after-dinner')
+  await dialog.getByRole('button', { name: 'Start capture' }).click()
   await expect(dialog).toBeHidden()
 })

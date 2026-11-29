@@ -7,6 +7,7 @@ import {
   formatRunningValue,
   hasNonDefaultValues,
   isDraftDirty,
+  overrideNote,
   validateSettingsDraft,
 } from './settings-form'
 import type { SettingsSnapshot, SettingsValues } from '@/types/api-types'
@@ -161,5 +162,18 @@ describe('settings-form', () => {
       formatRunningValue('selfTelemetryEndpoint', snapshot.effective)
     ).toBe('Off')
     expect(formatRunningValue('browserPort', snapshot.effective)).toBe('9090')
+
+    expect(overrideNote('browserPort', draft, snapshot)).toBe(
+      'Currently 9090 from a CLI flag. Saving updates the default when no flag is passed.'
+    )
+    expect(
+      overrideNote('browserPort', { ...draft, browserPort: '9090' }, snapshot)
+    ).toBe(
+      'Set to 9090 by a CLI flag for this run. Saving updates the default when no flag is passed.'
+    )
+    expect(
+      overrideNote('host', { ...draft, host: '127.0.0.1' }, snapshot)
+    ).toBe('Currently running: localhost.')
+    expect(overrideNote('host', draft, snapshot)).toBe('')
   })
 })

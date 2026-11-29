@@ -115,10 +115,11 @@ describe('SettingsButton', () => {
     await user.click(trigger)
 
     expect(screen.getByRole('dialog', { name: 'Settings' })).toBeInTheDocument()
-    expect(screen.getByText('CLI flag')).toBeInTheDocument()
-    expect(screen.getByText('Running: 9090')).toBeInTheDocument()
+    expect(
+      screen.getByText(/Currently 9090 from a CLI flag/)
+    ).toBeInTheDocument()
 
-    const browserPortInput = screen.getByLabelText('Viewer HTTP port')
+    const browserPortInput = screen.getByLabelText('Browser UI port')
     const saveButton = screen.getByRole('button', { name: 'Save' })
     expect(saveButton).toBeDisabled()
 
@@ -130,8 +131,8 @@ describe('SettingsButton', () => {
 
     await user.clear(browserPortInput)
     await user.type(browserPortInput, '8085')
-    await user.click(screen.getByRole('tab', { name: 'Storage' }))
-    const maxSizeInput = screen.getByLabelText('Maximum store size')
+    await user.click(screen.getByRole('tab', { name: 'Viewer' }))
+    const maxSizeInput = screen.getByLabelText('Max capture size')
     await user.clear(maxSizeInput)
     await user.type(maxSizeInput, '512MB')
 
@@ -147,7 +148,7 @@ describe('SettingsButton', () => {
     )
     expect(
       screen.getByText(
-        /Restart the viewer to apply saved changes \(Viewer HTTP port, Maximum store size\)/
+        /Restart the viewer to apply saved changes \(Browser UI port, Max capture size\)/
       )
     ).toBeInTheDocument()
     expect(
@@ -155,7 +156,7 @@ describe('SettingsButton', () => {
     ).toBeInTheDocument()
 
     // Resetting back to defaults and saving clears restartRequired.
-    await user.click(screen.getByRole('button', { name: 'Reset to defaults' }))
+    await user.click(screen.getByRole('button', { name: 'Reset all defaults' }))
     await user.click(screen.getByRole('button', { name: 'Save' }))
 
     await waitFor(() =>
@@ -249,10 +250,10 @@ describe('SettingsButton', () => {
     )
 
     await user.type(
-      screen.getByRole('textbox', { name: 'New session name' }),
+      screen.getByRole('textbox', { name: 'New capture name' }),
       'incident'
     )
-    await user.click(screen.getByRole('button', { name: 'Create session' }))
+    await user.click(screen.getByRole('button', { name: 'Start capture' }))
     await waitFor(() =>
       expect(createSpy).toHaveBeenCalledWith(
         'incident',

@@ -73,11 +73,15 @@
 </script>
 
 <section class="settings-sessions" aria-labelledby={headingID}>
-  <h3 id={headingID} class="settings-sessions__heading">Load</h3>
+  <h3 id={headingID} class="settings-sessions__heading">Capture files</h3>
+  <p class="settings-sessions__description">
+    Your active capture saves to disk automatically. Switch files or start a
+    fresh one.
+  </p>
 
   <ul
     class="filter-options settings-sessions__list"
-    aria-label="Saved sessions"
+    aria-label="Saved captures"
   >
     {#each sessions.databases as entry (entry.name)}
       <li>
@@ -98,23 +102,25 @@
   </ul>
 
   <form class="settings-sessions__form input-surface" onsubmit={handleSubmit}>
-    <label for={newInputID} class="settings-sessions__label">New:</label>
+    <label for={newInputID} class="settings-sessions__label">
+      New capture:
+    </label>
     <input
       id={newInputID}
       type="text"
       class="input-surface__input min-w-0 w-full"
-      aria-label="New session name"
-      placeholder="Session name"
+      aria-label="New capture name"
+      placeholder="name"
       bind:value={newName}
       disabled={busy}
     />
     <button
       type="submit"
       class="btn btn-xs btn-ghost rounded-full px-3 font-normal text-primary"
-      aria-label="Create session"
+      aria-label="Start capture"
       disabled={busy || !newName.trim()}
     >
-      Create
+      Start
     </button>
   </form>
 
@@ -131,7 +137,11 @@
   }
 
   .settings-sessions__heading {
-    @apply font-normal text-subtle;
+    @apply font-normal text-base-content;
+  }
+
+  .settings-sessions__description {
+    @apply text-sm text-subtle;
   }
 
   .settings-sessions__list {

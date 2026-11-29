@@ -1,7 +1,6 @@
 import type {
   SavedSettings,
   SettingField,
-  SettingSource,
   SettingsSnapshot,
   SettingsValues,
 } from '@/types/api-types'
@@ -32,16 +31,10 @@ export const SETTING_LABELS: Record<SettingField, string> = {
   host: 'Host',
   httpPort: 'OTLP HTTP port',
   grpcPort: 'OTLP gRPC port',
-  browserPort: 'Viewer HTTP port',
+  browserPort: 'Browser UI port',
   openBrowser: 'Open browser on startup',
-  dbMaxSize: 'Maximum store size',
-  selfTelemetryEndpoint: 'Self-telemetry endpoint',
-}
-
-export const SOURCE_LABELS: Record<SettingSource, string> = {
-  default: 'Default',
-  file: 'Saved',
-  flag: 'CLI flag',
+  dbMaxSize: 'Max capture size',
+  selfTelemetryEndpoint: 'Self-telemetry',
 }
 
 export function draftFromValues(values: SettingsValues): SettingsDraft {
@@ -320,4 +313,22 @@ export function differsFromRunning(
         draft.selfTelemetryEndpoint.trim() !== running.selfTelemetryEndpoint
       )
   }
+}
+
+export function overrideNote(
+  field: SettingField,
+  draft: SettingsDraft,
+  snapshot: SettingsSnapshot
+): string {
+  const running = formatRunningValue(field, snapshot.effective)
+  const differs = differsFromRunning(field, draft, snapshot)
+  if (snapshot.sources[field] === 'flag') {
+    return differs
+      ? `Currently ${running} from a CLI flag. Saving updates the default when no flag is passed.`
+      : `Set to ${running} by a CLI flag for this run. Saving updates the default when no flag is passed.`
+  }
+  if (differs) {
+    return `Currently running: ${running}.`
+  }
+  return ''
 }
