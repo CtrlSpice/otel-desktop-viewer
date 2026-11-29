@@ -29,6 +29,14 @@ jobs:
         working-directory: desktopexporter/internal/frontend
       - name: Build embedded frontend
         run: make build-ts EVALS=0
+      - name: Verify embedded frontend matches committed static assets
+        run: |
+          status="$(git status --porcelain -- desktopexporter/internal/server/static)"
+          if [ -n "$status" ]; then
+            echo "::error::Built frontend static assets differ from committed static/ directory"
+            printf '%s\n' "$status"
+            exit 1
+          fi
       - name: Upload embedded frontend
         uses: actions/upload-artifact@v7
         with:
@@ -73,7 +81,13 @@ jobs:
           path: desktopexporter/internal/server/static/
       - name: Verify embedded frontend matches committed static assets
         shell: bash
-        run: test -z "$(git status --porcelain -- desktopexporter/internal/server/static)" || (echo "::error::Built frontend static assets differ from committed static/ directory" && git status --short -- desktopexporter/internal/server/static && exit 1)
+        run: |
+          status="$(git status --porcelain -- desktopexporter/internal/server/static)"
+          if [ -n "$status" ]; then
+            echo "::error::Built frontend static assets differ from committed static/ directory"
+            printf '%s\n' "$status"
+            exit 1
+          fi
       - name: Set up Go
         uses: actions/setup-go@v7
         with:
