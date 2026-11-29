@@ -4,9 +4,12 @@ import (
 	"context"
 	"database/sql"
 	"database/sql/driver"
+	"fmt"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -313,4 +316,164 @@ func TestBuildSettingsManagerIsolation(t *testing.T) {
 	externalMgr, err := buildSettingsManager(externalCfg, "")
 	require.NoError(t, err)
 	assert.Nil(t, externalMgr)
+}
+
+func TestManagedSessionsHealCorruptedSelectionOnSwitchAndCreate(t *testing.T) {
+	ctx := context.Background()
+	managedDir := filepath.Join(t.TempDir(), "app-data")
+
+	ext := startManagedExtension(t, managedDir)
+	_, err := ext.Databases().NewDatabase(ctx, "incident")
+	require.NoError(t, err)
+
+	selectionPath := filepath.Join(managedDir, settingsFolder, activeFile)
+
+	// Empty 0-byte selection file while running heals on OpenDatabase.
+	require.NoError(t, os.WriteFile(selectionPath, nil, 0o600))
+	list, err := ext.Databases().OpenDatabase(ctx, "current.duckdb")
+	require.NoError(t, err)
+	assert.Equal(t, "current.duckdb", list.Active)
+
+	selected, err := readSelection(filepath.Join(managedDir, settingsFolder))
+	require.NoError(t, err)
+	assert.Equal(t, "current.duckdb", selected)
+
+	// Garbage selection file while running heals even when writeSelection writes the same active name or NewDatabase runs.
+	require.NoError(t, os.WriteFile(selectionPath, []byte("not-a-valid-session\n"), 0o600))
+	require.NoError(t, writeSelection(managedDir, "current.duckdb"))
+	selected, err = readSelection(filepath.Join(managedDir, settingsFolder))
+	require.NoError(t, err)
+	assert.Equal(t, "current.duckdb", selected)
+
+	require.NoError(t, os.WriteFile(selectionPath, []byte("corrupt"), 0o600))
+	list, err = ext.Databases().NewDatabase(ctx, "recovered")
+	require.NoError(t, err)
+	assert.Equal(t, "recovered.duckdb", list.Active)
+	require.NoError(t, ext.Shutdown(ctx))
+
+	// Restarting after healing succeeds cleanly on recovered.duckdb.
+	restarted := startManagedExtension(t, managedDir)
+	defer func() { require.NoError(t, restarted.Shutdown(ctx)) }()
+	list, err = restarted.Databases().ListDatabases(ctx)
+	require.NoError(t, err)
+	assert.Equal(t, "recovered.duckdb", list.Active)
+}
+
+func TestManagedSessionsConcurrentListAndSwitch(t *testing.T) {
+	ctx := context.Background()
+	managedDir := filepath.Join(t.TempDir(), "app-data")
+	ext := startManagedExtension(t, managedDir)
+	defer func() { require.NoError(t, ext.Shutdown(ctx)) }()
+
+	stop := make(chan struct{})
+	var readers sync.WaitGroup
+	for range 4 {
+		readers.Add(1)
+		go func() {
+			defer readers.Done()
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+				}
+				list, err := ext.Databases().ListDatabases(ctx)
+				if !assert.NoError(t, err) {
+					return
+				}
+				assert.True(t, list.Managed)
+				assert.NotEmpty(t, list.Active)
+				activeCount := 0
+				for _, entry := range list.Databases {
+					if entry.Active {
+						activeCount++
+						assert.Equal(t, list.Active, entry.Name)
+					}
+				}
+				assert.Equal(t, 1, activeCount)
+			}
+		}()
+	}
+
+	for i := range 6 {
+		name := fmt.Sprintf("session-%d", i)
+		_, err := ext.Databases().NewDatabase(ctx, name)
+		require.NoError(t, err)
+		_, err = ext.Databases().OpenDatabase(ctx, "current.duckdb")
+		require.NoError(t, err)
+	}
+	close(stop)
+	readers.Wait()
+
+	finalList, err := ext.Databases().ListDatabases(ctx)
+	require.NoError(t, err)
+	assert.Len(t, finalList.Databases, 7)
+}
+
+type blockingDBManager struct {
+	entered chan struct{}
+	done    chan error
+}
+
+func (b *blockingDBManager) ListDatabases(ctx context.Context) (server.DatabaseList, error) {
+	close(b.entered)
+	<-ctx.Done()
+	b.done <- ctx.Err()
+	return server.DatabaseList{}, ctx.Err()
+}
+
+func (b *blockingDBManager) OpenDatabase(ctx context.Context, _ string) (server.DatabaseList, error) {
+	return server.DatabaseList{}, ctx.Err()
+}
+
+func (b *blockingDBManager) NewDatabase(ctx context.Context, _ string) (server.DatabaseList, error) {
+	return server.DatabaseList{}, ctx.Err()
+}
+
+func TestExtensionShutdownBoundsBlockingHTTPHandler(t *testing.T) {
+	ctx := context.Background()
+	ext := startManagedExtension(t, filepath.Join(t.TempDir(), "app-data"))
+
+	blocker := &blockingDBManager{
+		entered: make(chan struct{}),
+		done:    make(chan error, 1),
+	}
+	// Attach a blocking manager via a fresh server bound to 127.0.0.1:0 on the extension.
+	require.NoError(t, ext.server.Shutdown(ctx))
+	srv, err := server.NewServer("127.0.0.1:0", 0, ext.store, ext.logger, ext.tel, server.WithDatabaseManager(blocker))
+	require.NoError(t, err)
+	require.NoError(t, srv.Start())
+	ext.server = srv
+
+	reqErrCh := make(chan error, 1)
+	go func() {
+		resp, reqErr := http.Get("http://" + srv.ListenAddr() + "/api/databases")
+		if reqErr == nil {
+			_ = resp.Body.Close()
+		}
+		reqErrCh <- reqErr
+	}()
+
+	select {
+	case <-blocker.entered:
+	case reqErr := <-reqErrCh:
+		require.NoError(t, reqErr)
+		t.Fatal("request completed without entering blocking handler")
+	}
+
+	shutdownDone := make(chan error, 1)
+	go func() {
+		// Unbounded context mirrors Collector SIGINT and SIGTERM shutdown.
+		shutdownDone <- ext.Shutdown(context.Background())
+	}()
+
+	select {
+	case err := <-shutdownDone:
+		require.NoError(t, err)
+	case <-time.After(3 * time.Second):
+		t.Fatal("extension Shutdown hung on blocking HTTP handler")
+	}
+
+	require.ErrorIs(t, <-blocker.done, context.Canceled)
+	require.NoError(t, <-reqErrCh)
 }

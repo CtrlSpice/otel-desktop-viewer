@@ -576,3 +576,77 @@ func TestRPCTraceContextAndFailureStatus(t *testing.T) {
 		})
 	}
 }
+
+type blockingRequestDatabaseManager struct {
+	entered chan struct{}
+	ctxErr  chan error
+}
+
+func (m *blockingRequestDatabaseManager) ListDatabases(ctx context.Context) (DatabaseList, error) {
+	close(m.entered)
+	<-ctx.Done()
+	m.ctxErr <- ctx.Err()
+	return DatabaseList{}, ctx.Err()
+}
+
+func (m *blockingRequestDatabaseManager) OpenDatabase(ctx context.Context, _ string) (DatabaseList, error) {
+	return DatabaseList{}, ctx.Err()
+}
+
+func (m *blockingRequestDatabaseManager) NewDatabase(ctx context.Context, _ string) (DatabaseList, error) {
+	return DatabaseList{}, ctx.Err()
+}
+
+func TestServerShutdownCancelsBaseContextForBlockingHandlers(t *testing.T) {
+	db, err := store.NewStore(context.Background(), "", zap.NewNop())
+	require.NoError(t, err)
+	defer db.Close()
+
+	mgr := &blockingRequestDatabaseManager{
+		entered: make(chan struct{}),
+		ctxErr:  make(chan error, 1),
+	}
+	s, err := NewServer("127.0.0.1:0", 0, db, zap.NewNop(), telemetry.Disabled(), WithDatabaseManager(mgr))
+	require.NoError(t, err)
+	require.NoError(t, s.Start())
+
+	type httpOutcome struct {
+		status int
+		err    error
+	}
+	outcomeCh := make(chan httpOutcome, 1)
+	go func() {
+		resp, getErr := http.Get("http://" + s.ListenAddr() + "/api/databases")
+		if getErr != nil {
+			outcomeCh <- httpOutcome{err: getErr}
+			return
+		}
+		defer resp.Body.Close()
+		outcomeCh <- httpOutcome{status: resp.StatusCode}
+	}()
+
+	select {
+	case <-mgr.entered:
+	case out := <-outcomeCh:
+		require.NoError(t, out.err)
+		t.Fatalf("unexpected early status %d before handler blocked", out.status)
+	}
+
+	shutdownErr := make(chan error, 1)
+	go func() {
+		// Unbounded context mirrors Collector shutdown on SIGINT and SIGTERM.
+		shutdownErr <- s.Shutdown(context.Background())
+	}()
+
+	select {
+	case err := <-shutdownErr:
+		require.NoError(t, err)
+	case <-time.After(3 * time.Second):
+		t.Fatal("Server.Shutdown hung on handler awaiting r.Context().Done()")
+	}
+
+	require.ErrorIs(t, <-mgr.ctxErr, context.Canceled)
+	out := <-outcomeCh
+	require.NoError(t, out.err)
+	assert.Equal(t, http.StatusRequestTimeout, out.status)
+}

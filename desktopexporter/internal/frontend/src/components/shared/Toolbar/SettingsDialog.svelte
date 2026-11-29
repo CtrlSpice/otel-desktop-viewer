@@ -1,7 +1,14 @@
 <script lang="ts">
   import { untrack } from 'svelte'
   import { HugeiconsIcon } from '@hugeicons/svelte'
-  import { Rocket01Icon, RubberDuckIcon } from '@hugeicons/core-free-icons'
+  import {
+    FlowerIcon,
+    Leaf02Icon,
+    Rocket01Icon,
+    RubberDuckIcon,
+    SnowflakeIcon,
+    Sun03Icon,
+  } from '@hugeicons/core-free-icons'
   import { QuestionMarkIcon } from '@/icons'
   import Checkbox from '../Checkbox.svelte'
   import FieldErrorMessage from '../Detail/FieldErrorMessage.svelte'
@@ -9,7 +16,10 @@
     paneTabID,
     type PaneTab,
   } from '../Layout/PaneHeader.svelte'
+  import SettingsAppearanceSection from './SettingsAppearanceSection.svelte'
   import SettingsSessionsSection from './SettingsSessionsSection.svelte'
+  import { themeSignal } from '@/state/theme.svelte'
+  import { getTheme, type Season } from '@/themes'
   import type {
     DatabaseList,
     SavedSettings,
@@ -31,7 +41,20 @@
     type SettingsDraft,
   } from './settings-form'
 
-  type SettingsTab = 'databases' | 'startup'
+  type SettingsTab = 'databases' | 'appearance' | 'startup'
+
+  const SEASON_ICONS: Record<Season, typeof FlowerIcon> = {
+    haru: FlowerIcon,
+    natsu: Sun03Icon,
+    aki: Leaf02Icon,
+    fuyu: SnowflakeIcon,
+  }
+
+  function defaultTab(managed: boolean, hasStartup: boolean): SettingsTab {
+    if (managed) return 'databases'
+    if (hasStartup) return 'startup'
+    return 'appearance'
+  }
 
   let {
     element = $bindable<HTMLDialogElement | null>(null),
@@ -70,11 +93,12 @@
   const baseID = $props.id()
   const panelID = `${baseID}-panel`
 
-  let activeTab = $state<SettingsTab>('startup')
+  let activeTab = $state<SettingsTab>('appearance')
   let tabChosen = $state(false)
   let sessionResetKey = $state(0)
   let openHelp = $state<SettingField | null>(null)
   let endpointTouched = $state(false)
+  let escapedHelp = false
   let hydratedSnapshot: SettingsSnapshot | null = null
 
   let draft = $state<SettingsDraft>({
@@ -107,13 +131,13 @@
     })
   })
 
-  const hasTabs = $derived(Boolean(snapshot && sessions?.managed))
+  const theme = $derived(getTheme(themeSignal.value || undefined))
+  const hasTabs = $derived(Boolean(sessions?.managed) || Boolean(snapshot))
   const showingDatabases = $derived(
-    Boolean(sessions?.managed && (!snapshot || activeTab === 'databases'))
+    Boolean(sessions?.managed) && activeTab === 'databases'
   )
-  const showingStartup = $derived(
-    Boolean(snapshot && (!sessions?.managed || activeTab === 'startup'))
-  )
+  const showingStartup = $derived(Boolean(snapshot) && activeTab === 'startup')
+  const showingAppearance = $derived(!showingDatabases && !showingStartup)
 
   const errors = $derived(validateSettingsDraft(draft))
   const hasErrors = $derived(Object.keys(errors).length > 0)
@@ -124,10 +148,13 @@
   )
 
   $effect(() => {
-    const managed = Boolean(sessions?.managed)
+    const nextDefault = defaultTab(
+      Boolean(sessions?.managed),
+      Boolean(snapshot)
+    )
     untrack(() => {
-      if (!tabChosen && !dirty) {
-        activeTab = managed ? 'databases' : 'startup'
+      if (!element?.open && !tabChosen && !dirty) {
+        activeTab = nextDefault
       }
     })
   })
@@ -137,6 +164,7 @@
     if (!dialog) return
 
     let pointerDownOutside = false
+    let pointerDownInsideHelp = false
     let pointerPressed = false
 
     const isOutsideDialog = (event: MouseEvent) => {
@@ -163,16 +191,19 @@
         hydratedSnapshot = current
       }
       openHelp = null
+      escapedHelp = false
       endpointTouched = false
       pointerPressed = false
+      pointerDownInsideHelp = false
       sessionResetKey += 1
       tabChosen = false
-      activeTab = sessions?.managed ? 'databases' : 'startup'
+      activeTab = defaultTab(Boolean(sessions?.managed), Boolean(snapshot))
       onClose?.()
     }
 
     const handlePointerDown = (event: MouseEvent) => {
       pointerPressed = true
+      pointerDownInsideHelp = isInsideOpenHelp(event.target)
       pointerDownOutside =
         !supportsClosedBy && event.target === dialog && isOutsideDialog(event)
     }
@@ -182,9 +213,14 @@
       queueMicrotask(() => {
         if (!pointerPressed) return
         pointerPressed = false
-        if (openHelp && !isInsideOpenHelp(document.activeElement)) {
+        if (
+          openHelp &&
+          !pointerDownInsideHelp &&
+          !isInsideOpenHelp(document.activeElement)
+        ) {
           openHelp = null
         }
+        pointerDownInsideHelp = false
       })
     }
 
@@ -197,7 +233,9 @@
 
     const handleClick = (event: MouseEvent) => {
       pointerPressed = false
-      if (openHelp && !isInsideOpenHelp(event.target)) {
+      const startedInsideHelp = pointerDownInsideHelp
+      pointerDownInsideHelp = false
+      if (openHelp && !startedInsideHelp && !isInsideOpenHelp(event.target)) {
         openHelp = null
       }
       if (!supportsClosedBy) {
@@ -206,7 +244,7 @@
           event.target === dialog &&
           isOutsideDialog(event)
         pointerDownOutside = false
-        if (shouldClose) dialog.close()
+        if (shouldClose && !busy) dialog.close()
       }
     }
 
@@ -228,7 +266,10 @@
   })
 
   function selectTab(id: string) {
-    if ((id === 'databases' || id === 'startup') && id !== activeTab) {
+    if (
+      (id === 'databases' || id === 'appearance' || id === 'startup') &&
+      id !== activeTab
+    ) {
       tabChosen = true
       activeTab = id
       openHelp = null
@@ -271,16 +312,29 @@
   }
 
   function handleDialogKeydown(event: KeyboardEvent) {
-    if (event.key !== 'Escape' || openHelp === null) return
-    event.preventDefault()
-    event.stopPropagation()
-    openHelp = null
+    if (event.key !== 'Escape') return
+    if (busy) {
+      event.preventDefault()
+      event.stopPropagation()
+      return
+    }
+    if (openHelp !== null) {
+      event.preventDefault()
+      event.stopPropagation()
+      openHelp = null
+      escapedHelp = true
+      queueMicrotask(() => {
+        escapedHelp = false
+      })
+    }
   }
 
   function handleDialogCancel(event: Event) {
-    if (openHelp === null) return
-    event.preventDefault()
-    openHelp = null
+    if (busy || escapedHelp || openHelp !== null) {
+      event.preventDefault()
+      openHelp = null
+      escapedHelp = false
+    }
   }
 
   function editDraft(mutate: () => void) {
@@ -299,7 +353,7 @@
   async function submitDraft() {
     if (!snapshot || busy || loading || hasErrors || !dirty) return
     const previous = snapshot
-    await onSave(buildSavedPayload(draft, snapshot.defaults))
+    await onSave(buildSavedPayload(draft, snapshot.defaults, snapshot.saved))
     if (snapshot && snapshot !== previous) {
       draft = draftFromSnapshot(snapshot)
       hydratedSnapshot = snapshot
@@ -321,6 +375,17 @@
     strokeWidth={1.5}
     aria-hidden="true"
   />
+{/snippet}
+
+{#snippet appearanceTabIcon()}
+  {#key theme.season}
+    <HugeiconsIcon
+      icon={SEASON_ICONS[theme.season]}
+      size={16}
+      strokeWidth={1.5}
+      aria-hidden="true"
+    />
+  {/key}
 {/snippet}
 
 {#snippet startupTabIcon()}
@@ -419,15 +484,20 @@
   bind:this={element}
   class="settings-dialog popover-surface"
   aria-label="Settings"
-  closedby="any"
+  closedby={busy ? 'none' : 'any'}
   tabindex="-1"
   onkeydown={handleDialogKeydown}
   oncancel={handleDialogCancel}
 >
   {#if hasTabs}
     {@const tabs: PaneTab[] = [
-      { id: 'databases', label: 'Databases', icon: databasesTabIcon },
-      { id: 'startup', label: 'Startup', icon: startupTabIcon },
+      ...(sessions?.managed
+        ? [{ id: 'databases', label: 'Databases', icon: databasesTabIcon }]
+        : []),
+      ...(snapshot
+        ? [{ id: 'startup', label: 'Startup', icon: startupTabIcon }]
+        : []),
+      { id: 'appearance', label: 'Appearance', icon: appearanceTabIcon },
     ]}
     <PaneHeader
       mode="title-tabs"
@@ -448,7 +518,7 @@
     role={hasTabs ? 'tabpanel' : undefined}
     aria-labelledby={hasTabs ? paneTabID(panelID, activeTab) : undefined}
     class="settings-dialog__body"
-    class:settings-dialog__body--databases={showingDatabases}
+    class:settings-dialog__body--no-footer={!showingStartup}
   >
     {#if showingDatabases && sessions?.managed && onSelectSession && onCreateSession}
       <SettingsSessionsSection
@@ -460,6 +530,8 @@
         onCreate={onCreateSession}
         onClearError={onClearSessionsError}
       />
+    {:else if showingAppearance}
+      <SettingsAppearanceSection />
     {:else if showingStartup && snapshot}
       {@const dbSizeError = errors.dbMaxSize}
       {@const dbSizeStateLine = settingStateHint('dbMaxSize', snapshot)}
@@ -722,7 +794,7 @@
     inset: 0;
     margin: auto;
     padding: 0;
-    width: min(27.5rem, calc(100vw - 2rem));
+    width: min(31rem, calc(100vw - 2rem));
     max-width: calc(100vw - 2rem);
     height: fit-content;
     max-height: min(44rem, calc(100dvh - 2rem));
@@ -741,7 +813,7 @@
   }
 
   .settings-dialog::backdrop {
-    background-color: rgb(0 0 0 / 20%);
+    background-color: rgb(0 0 0 / 40%);
   }
 
   .settings-dialog__body {
@@ -749,7 +821,7 @@
     overscroll-behavior: contain;
   }
 
-  .settings-dialog__body--databases {
+  .settings-dialog__body--no-footer {
     padding-bottom: 1rem;
   }
 

@@ -25,4 +25,4 @@ EXPOSE 4317
 EXPOSE 4318
 
 ENTRYPOINT ["/root/otel-desktop-viewer"]
-CMD ["--host", "0.0.0.0", "--grpc", "4317", "--http", "4318", "--browser-port", "8000"]
+CMD ["--host", "0.0.0.0", "--grpc", "4317", "--http", "4318", "--browser-port", "8000", "--open-browser=false"]

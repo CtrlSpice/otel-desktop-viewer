@@ -76,7 +76,7 @@ func newServiceConnectionsCommand(client *http.Client, now func() time.Time) *co
 			if offset > 1_000_000_000 {
 				return fmt.Errorf("--offset must be at most 1000000000")
 			}
-			raw, err := requestViewerRPC(cmd.Context(), client, options.Endpoint, "discoverTelemetry", map[string]any{"options": map[string]any{"kind": "connections", "serviceIdentity": ref, "startTime": q.StartTime, "endTime": q.EndTime, "limit": q.Limit, "offset": offset}})
+			raw, err := requestViewerRPC(cmd.Context(), client, resolveCommandEndpoint(cmd, options.Endpoint), "discoverTelemetry", map[string]any{"options": map[string]any{"kind": "connections", "serviceIdentity": ref, "startTime": q.StartTime, "endTime": q.EndTime, "limit": q.Limit, "offset": offset}})
 			if err != nil {
 				return err
 			}

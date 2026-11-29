@@ -373,7 +373,8 @@ for (const colorScheme of ['light', 'dark'] as const) {
       'data-theme',
       `madoromi-aki-${colorScheme === 'light' ? 'hiru' : 'yoru'}`
     )
-    await expect(page.getByRole('button', { name: /^Season:/ })).toBeVisible()
+    await expect(page.getByRole('button', { name: 'Settings' })).toBeVisible()
+    await expect(page.getByRole('button', { name: /^Season:/ })).toHaveCount(0)
     await expect(page.getByRole('link', { name: /Evals/ })).toHaveCount(0)
   })
 }
@@ -393,85 +394,40 @@ for (const { id: theme, scheme, name } of THEMES) {
     )
     await page.goto('/')
     await expect(page.locator('html')).toHaveAttribute('data-theme', theme)
-    const appearance = page.getByRole('group', {
-      name: 'Appearance',
+    const settingsButton = page.getByRole('button', {
+      name: 'Settings',
       exact: true,
     })
-    const ink = appearance.getByRole('button', { name: /^Season:/ })
-    await expect(appearance).toHaveCSS('border-width', '0px')
-    const mode = appearance.getByRole('button', {
-      name: `${name} theme active`,
-    })
-    await expect(ink).toHaveCSS('border-top-right-radius', '0px')
-    await expect(mode).toHaveCSS('border-top-left-radius', '0px')
-    for (const control of [ink, mode]) {
-      await expect(control).toHaveCSS('font-size', '14px')
-      await expect(control).toHaveCSS('font-weight', '400')
-    }
-    await expect(ink.locator('svg')).toHaveCount(1)
-    await expect(ink).toHaveText(name.split(' ')[0]!)
-    const geometry = await appearance.evaluate(element => {
-      const buttons = [...element.children].filter(
-        child => child.tagName === 'BUTTON'
-      )
-      return buttons.map(button => button.getBoundingClientRect().toJSON())
-    })
-    expect(geometry).toHaveLength(2)
-    expect(geometry[1].left).toBeCloseTo(geometry[0].right, 0)
-    await ink.hover()
-    await expect(ink).toHaveCSS(
-      'background-color',
-      themeRgb(theme, 'highlightLow')
-    )
-    const resting = await ink.boundingBox()
-    await page.mouse.down()
-    await expect(ink).toHaveCSS(
-      'background-color',
-      themeRgb(theme, 'highlightLow')
-    )
-    expect(await ink.boundingBox()).toEqual(resting)
-    // Release outside the button, then activate without pointer hover.
-    await page.mouse.move(0, 0)
-    await page.mouse.up()
-    await ink.focus()
-    await page.keyboard.down('Space')
-    await expect(ink).toHaveCSS(
-      'background-color',
-      themeRgb(theme, 'highlightMedium')
-    )
-    expect(await ink.boundingBox()).toEqual(resting)
-    await page.keyboard.up('Space')
-    const seasons = page.getByRole('radiogroup', {
+    await settingsButton.click()
+    const dialog = page.getByRole('dialog', { name: 'Settings' })
+    await expect(dialog).toBeVisible()
+    await dialog.getByRole('tab', { name: 'Appearance' }).click()
+    const seasons = dialog.getByRole('list', {
       name: 'Season',
       exact: true,
     })
-    await expect(seasons).toBeVisible()
+    const modes = dialog.getByRole('radiogroup', {
+      name: 'Mode',
+      exact: true,
+    })
     const selectedSeason = SEASONS.find(
-      season => season.name === name.split(' ')[0]
+      season => season.name === name.split(' ')[0]!
     )!
     await expect(
-      seasons.getByRole('radio', { checked: true })
+      seasons.getByRole('button', { pressed: true })
     ).toHaveAccessibleName(selectedSeason.name)
-    await expect(seasons.getByRole('radio')).toHaveCount(4)
-    for (const choice of await seasons.getByRole('radio').all()) {
-      await expect(choice.locator('svg')).toHaveCount(1)
+    await expect(seasons.getByRole('button')).toHaveCount(4)
+    for (const choice of await seasons.getByRole('button').all()) {
+      await expect(choice.locator('svg')).toHaveCount(2)
     }
-    const themePicker = page.locator('.theme-picker-popover:popover-open')
-    await expect(themePicker).toHaveCSS('border-width', '1px')
-    await expect(themePicker).toHaveRole('dialog')
-    await expect(themePicker.getByRole('searchbox')).toHaveCount(0)
-    await expect(themePicker.locator('[data-ink-choice]')).toHaveCount(0)
+    await expect(modes.getByRole('radio')).toHaveCount(3)
+    await expect(
+      modes.getByRole('radio', { checked: true })
+    ).toHaveAccessibleName(scheme === 'light' ? 'Day' : 'Night')
+    await expect(dialog.getByRole('searchbox')).toHaveCount(0)
     await page.keyboard.press('Escape')
-    await expect(ink).toBeFocused()
-    await expect(ink).toHaveAttribute('aria-expanded', 'false')
-    await expect(seasons).not.toBeVisible()
-    await ink.focus()
-    await page.keyboard.press('Enter')
-    const selectedInk = seasons.getByRole('radio', { checked: true })
-    await expect(selectedInk).toBeFocused()
-    await expect(selectedInk).toHaveAttribute('aria-checked', 'true')
-    await page.keyboard.press('Escape')
-    await expect(ink).toBeFocused()
+    await expect(settingsButton).toBeFocused()
+    await expect(dialog).not.toBeVisible()
     for (const pane of ['sidebar', 'details']) {
       const toggle = page.getByRole('button', {
         name: `Collapse ${pane}`,
@@ -526,7 +482,7 @@ for (const { id: theme, scheme, name } of THEMES) {
   })
 }
 
-test('season trigger updates its drawing while keeping the picker open and keyboard focus', async ({
+test('appearance tab icon updates its drawing while keeping the dialog open and focus', async ({
   page,
 }) => {
   await interceptRpc(page)
@@ -534,31 +490,27 @@ test('season trigger updates its drawing while keeping the picker open and keybo
     localStorage.setItem('theme', 'madoromi-aki-yoru')
   )
   await page.goto('/')
-  const trigger = page.getByRole('button', { name: /^Season:/ })
+  const trigger = page.getByRole('button', { name: 'Settings' })
   await trigger.click()
-  const seasons = page.getByRole('radiogroup', { name: 'Season', exact: true })
-  const originalButton = await trigger.elementHandle()
+  const dialog = page.getByRole('dialog', { name: 'Settings' })
+  const appearanceTab = dialog.getByRole('tab', { name: 'Appearance' })
+  await appearanceTab.click()
+  const seasons = dialog.getByRole('list', { name: 'Season', exact: true })
   for (const name of ['Winter', 'Spring', 'Summer', 'Autumn']) {
-    await page.keyboard.press('ArrowDown')
-    const chosen = seasons.getByRole('radio', { name, exact: true })
-    await expect(chosen).toBeFocused()
-    await expect(chosen).toHaveAttribute('aria-checked', 'true')
-    await expect(trigger).toHaveAccessibleName(`Season: ${name}`)
-    await expect(trigger).toHaveAttribute('aria-expanded', 'true')
-    const expected = await chosen.locator('svg').innerHTML()
-    await expect.poll(() => trigger.locator('svg').innerHTML()).toBe(expected)
-    expect(
-      await trigger.evaluate(
-        (element, original) => element === original,
-        originalButton
-      )
-    ).toBe(true)
+    const chosen = seasons.getByRole('button', { name, exact: true })
+    await chosen.click()
+    await expect(chosen).toHaveAttribute('aria-pressed', 'true')
+    const expected = await chosen.locator('svg').first().innerHTML()
+    await expect
+      .poll(() => appearanceTab.locator('svg').innerHTML())
+      .toBe(expected)
+    await expect(dialog).toBeVisible()
   }
   await page.keyboard.press('Escape')
   await expect(trigger).toBeFocused()
 })
 
-test('season picker stays compact and viewport-clamped without swatch controls', async ({
+test('appearance settings stay compact and viewport-clamped without swatch controls', async ({
   page,
 }) => {
   await interceptRpc(page)
@@ -578,38 +530,35 @@ test('season picker stays compact and viewport-clamped without swatch controls',
       height: viewport.height,
     })
     await page.goto('/')
-    const trigger = page.getByRole('button', { name: /^Season:/ })
-    await expect(trigger.locator('svg')).toHaveCount(1)
+    const trigger = page.getByRole('button', { name: 'Settings' })
     const savedAssignments = await page.evaluate(() =>
       Object.entries(localStorage).filter(([key]) =>
         key.startsWith('graph-colour-')
       )
     )
     await trigger.click()
-    const picker = page.locator('.theme-picker-popover:popover-open')
-    await expectDropdownSurface(picker, 'madoromi-aki-yoru')
+    const dialog = page.getByRole('dialog', { name: 'Settings' })
+    await dialog.getByRole('tab', { name: 'Appearance' }).click()
     await expect(
-      picker.getByRole('heading', { name: /^(Theme|Preview)$/ })
+      dialog.getByRole('heading', { name: /^(Theme|Preview)$/ })
     ).toHaveCount(0)
     await expect(
-      picker.getByText('Trace preview', { exact: true })
+      dialog.getByText('Trace preview', { exact: true })
     ).toHaveCount(0)
-    await expect(picker.getByRole('table')).toHaveCount(0)
-    await expect(
-      picker.getByRole('button', { name: 'Close theme picker' })
-    ).toHaveCount(0)
-    await expect(picker.getByRole('searchbox')).toHaveCount(0)
-    const seasons = picker.getByRole('radiogroup', {
+    await expect(dialog.getByRole('table')).toHaveCount(0)
+    await expect(dialog.getByRole('searchbox')).toHaveCount(0)
+    const seasons = dialog.getByRole('list', {
       name: 'Season',
       exact: true,
     })
-    await expect(seasons.getByRole('radio')).toHaveCount(4)
-    await expect(seasons.locator('svg')).toHaveCount(4)
-    await expect(picker.locator('[data-ink-choice]')).toHaveCount(0)
-    const selected = seasons.getByRole('radio', { name: 'Autumn' })
-    await expect(selected).toBeFocused()
-    const selectedBox = (await selected.boundingBox())!
-    await expect(seasons.locator('[tabindex="0"]')).toHaveCount(1)
+    await expect(seasons.getByRole('button')).toHaveCount(4)
+    const modes = dialog.getByRole('radiogroup', {
+      name: 'Mode',
+      exact: true,
+    })
+    await expect(modes.getByRole('radio')).toHaveCount(3)
+    await expect(dialog.locator('[data-ink-choice]')).toHaveCount(0)
+    const selected = seasons.getByRole('button', { name: 'Autumn' })
     expect(
       await page.evaluate(() =>
         Object.entries(localStorage).filter(([key]) =>
@@ -617,22 +566,16 @@ test('season picker stays compact and viewport-clamped without swatch controls',
         )
       )
     ).toEqual(savedAssignments)
-    const box = (await picker.boundingBox())!
-    const triggerBox = (await trigger.boundingBox())!
+    const box = (await dialog.boundingBox())!
+    const selectedBox = (await selected.boundingBox())!
     expect(box.x).toBeGreaterThanOrEqual(8)
     expect(box.x + box.width).toBeLessThanOrEqual(viewport.width - 8)
     expect(box.y + box.height).toBeLessThanOrEqual(viewport.height - 8)
-    await expect(picker).toHaveCSS('transform', 'none')
-    if (viewport.width >= 1024) {
-      expect(box.y).toBeCloseTo(triggerBox.y + triggerBox.height + 8, 0)
-      expect(box.x + box.width).toBeCloseTo(triggerBox.x + triggerBox.width, 0)
-    }
     expect(selectedBox.y).toBeGreaterThanOrEqual(box.y)
     expect(selectedBox.y + selectedBox.height).toBeLessThanOrEqual(
       box.y + box.height
     )
-    expect(box.width).toBeLessThanOrEqual(288)
-    await expect(selected).toHaveAttribute('aria-checked', 'true')
+    await expect(selected).toHaveAttribute('aria-pressed', 'true')
     await page.keyboard.press('Escape')
     await expect(trigger).toBeFocused()
   }
@@ -645,41 +588,36 @@ test('persists season and Day/Night with one fixed interface palette', async ({
   await page.setViewportSize({ width: 1280, height: 900 })
   await page.emulateMedia({ colorScheme: 'light', reducedMotion: 'reduce' })
   await page.goto('/')
-  const ink = page.getByRole('button', { name: /^Season:/ })
-  await ink.click()
-  await expect(page.getByRole('radio', { name: 'Autumn' })).toBeFocused()
-  await expect(ink).toHaveAttribute('aria-expanded', 'true')
-  const winter = page
-    .getByRole('radiogroup', { name: 'Season', exact: true })
-    .getByRole('radio', { name: 'Winter', exact: true })
+  await page.getByRole('button', { name: 'Settings' }).click()
+  const dialog = page.getByRole('dialog', { name: 'Settings' })
+  await dialog.getByRole('tab', { name: 'Appearance' }).click()
+  const seasons = dialog.getByRole('list', { name: 'Season', exact: true })
+  const winter = seasons.getByRole('button', { name: 'Winter', exact: true })
   await winter.focus()
   await page.keyboard.press('Enter')
   await expect(winter).toBeFocused()
-  await expect(ink).toHaveAttribute('aria-expanded', 'true')
   await expect(page.locator('html')).toHaveAttribute(
     'data-theme',
     'madoromi-fuyu-hiru'
   )
-  const picker = page.locator('.theme-picker-popover:popover-open')
-  await expect(picker).toHaveCSS(
+  await expect(dialog).toHaveCSS(
     'background-color',
     themeRgb('madoromi-fuyu-hiru', 'panel')
   )
-  const selectedInk = winter
-  await expect(selectedInk).toHaveAttribute('aria-checked', 'true')
-  await expect(selectedInk).toHaveCSS(
+  await expect(winter).toHaveAttribute('aria-pressed', 'true')
+  await expect(winter).toHaveCSS(
     'background-color',
     themeRgb('madoromi-fuyu-hiru', 'highlightMedium')
   )
-  await selectedInk.hover()
-  await expect(selectedInk).toHaveCSS(
+  await winter.hover()
+  await expect(winter).toHaveCSS(
     'background-color',
     themeRgb('madoromi-fuyu-hiru', 'highlightLow')
   )
-  await page.keyboard.press('Escape')
-  await expect(ink).toBeFocused()
-  const mode = page.getByRole('button', { name: 'Winter Day theme active' })
-  await mode.focus()
+  const night = dialog
+    .getByRole('radiogroup', { name: 'Mode', exact: true })
+    .getByRole('radio', { name: 'Night', exact: true })
+  await night.focus()
   await page.keyboard.press('Enter')
   await expect(page.locator('html')).toHaveAttribute(
     'data-theme',
@@ -699,15 +637,6 @@ test('persists season and Day/Night with one fixed interface palette', async ({
       theme: localStorage.getItem('theme'),
     }))
   ).toEqual({ theme: 'madoromi-fuyu-yoru' })
-  await ink.click()
-  await expect(winter).toBeFocused()
-  await ink.click()
-  await expect(ink).toBeFocused()
-  await expect(picker).not.toBeVisible()
-  await ink.click()
-  await expect(winter).toBeFocused()
-  await page.mouse.click(8, 8)
-  await expect(picker).not.toBeVisible()
 })
 
 test('oversized service tooltips remain scrollable and selectable on a narrow viewport', async ({
@@ -2106,18 +2035,14 @@ test.describe('home page accessibility', () => {
       const controls = [
         { name: /^(Open|Collapse) sidebar$/ },
         { name: /^(Open|Collapse) details$/ },
-        {
-          name: /^Season:/,
-          themeInk: true,
-        },
-        { name: /theme active$/ },
+        { name: /^Settings$/ },
         { name: /^Refresh$/ },
         { name: /^Live$/ },
         { name: /^Clear search$/ },
         { name: /^Search query help$/ },
         { name: /^Change time range/ },
       ]
-      for (const { name, themeInk } of controls) {
+      for (const { name } of controls) {
         const button = header.getByRole('button', { name })
         await expect(button).toHaveAttribute('data-tip', /\S/)
         await button.hover()
@@ -2202,9 +2127,6 @@ test.describe('home page accessibility', () => {
         expect(bounds.bubble.right).toBeLessThanOrEqual(width)
         expect(bounds.bubble.top).toBeGreaterThanOrEqual(0)
         expect(bounds.bubble.bottom).toBeLessThanOrEqual(900)
-        if (themeInk) {
-          await expect(button).toHaveAttribute('data-tip', 'Autumn')
-        }
         expect(bounds.bubble.top).toBeGreaterThan(bounds.trigger.bottom)
         if ((bounds.trigger.left + bounds.trigger.right) / 2 < width / 2)
           expect(bounds.bubble.left).toBeCloseTo(bounds.trigger.left, 0)
@@ -2278,7 +2200,7 @@ test.describe('home page accessibility', () => {
       )
       await expect(editor).toBeVisible()
       await expect(editor.locator('.cm-placeholder')).toBeVisible()
-      await page.getByRole('button', { name: /^Season:/ }).focus()
+      await page.getByRole('button', { name: 'Settings' }).focus()
       await expect(bar).toHaveCSS('outline-style', 'none')
     }
   })

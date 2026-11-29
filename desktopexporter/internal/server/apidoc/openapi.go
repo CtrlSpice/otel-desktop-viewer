@@ -104,6 +104,7 @@ func OpenAPIDocument() map[string]any {
 			"description": "In external --db mode, managed is false and databases is empty.",
 			"responses": map[string]any{
 				"200": apiResponse("Managed session status and file list; Cache-Control: no-store.", "application/json", databaseList),
+				"408": apiResponse("Request canceled.", "text/plain", text),
 				"500": apiResponse("Listing managed databases failed.", "text/plain", text),
 			},
 		},
@@ -115,6 +116,7 @@ func OpenAPIDocument() map[string]any {
 				"201": apiResponse("Updated session list after creating and activating the database; Cache-Control: no-store.", "application/json", databaseList),
 				"400": apiResponse("Invalid session name or JSON request.", "text/plain", text),
 				"403": apiResponse("Cross-origin request blocked.", "text/plain", text),
+				"408": apiResponse("Request canceled.", "text/plain", text),
 				"409": apiResponse("Database already exists, or session switching is unsupported.", "text/plain", text),
 				"413": apiResponse("Request body exceeds 1 MiB.", "text/plain", text),
 				"500": apiResponse("Database creation failed.", "text/plain", text),

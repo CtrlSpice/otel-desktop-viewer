@@ -7,6 +7,7 @@
   import { getDataChanges } from '@/contexts/data-changes.svelte'
   import { buildSearch, navigate, readRoute, sessionSwitchHref } from '@/route'
   import { isAbortError, telemetryAPI } from '@/services/telemetry-service'
+  import { restoreSavedTheme } from '@/state/theme.svelte'
   import type {
     DatabaseList,
     SavedSettings,
@@ -30,16 +31,6 @@
   let sessionsListController: AbortController | null = null
   let sessionsActionController: AbortController | null = null
   let destroyed = false
-
-  const available = $derived(snapshot !== null || Boolean(sessions?.managed))
-
-  function isDatabaseList(next: DatabaseList): boolean {
-    return (
-      Boolean(next) &&
-      (next.managed === true || next.managed === false) &&
-      Array.isArray(next.databases)
-    )
-  }
 
   async function refreshSettings(surfaceErrors: boolean) {
     loadController?.abort()
@@ -71,7 +62,7 @@
     sessionsListController = controller
     try {
       const next = await telemetryAPI.listDatabases(controller.signal)
-      if (!destroyed && !controller.signal.aborted && isDatabaseList(next)) {
+      if (!destroyed && !controller.signal.aborted) {
         sessions = next
       }
     } catch (err) {
@@ -87,11 +78,22 @@
   }
 
   onMount(() => {
+    restoreSavedTheme()
     void refreshSettings(false)
     void refreshSessions(false)
   })
 
-  function abortInFlight() {
+  function abortReads() {
+    if (snapshot !== null) {
+      loadController?.abort()
+      loadController = null
+      loading = false
+    }
+    sessionsListController?.abort()
+    sessionsListController = null
+  }
+
+  function abortAll() {
     loadController?.abort()
     loadController = null
     saveController?.abort()
@@ -107,7 +109,7 @@
 
   onDestroy(() => {
     destroyed = true
-    abortInFlight()
+    abortAll()
   })
 
   async function openDialog() {
@@ -119,7 +121,7 @@
       await tick()
       dialogElement?.focus()
     }
-    void refreshSettings(snapshot !== null || !sessions?.managed)
+    void refreshSettings(snapshot !== null)
     void refreshSessions(Boolean(sessions?.managed))
   }
 
@@ -205,7 +207,7 @@
   }
 
   function handleClose() {
-    abortInFlight()
+    abortReads()
     errorMessage = ''
     statusMessage = ''
     sessionsError = ''
@@ -224,44 +226,42 @@
   )
 </script>
 
-{#if available}
-  <div class="indicator indicator--circle shrink-0">
-    <IconButton
-      label={buttonLabel}
-      tooltip={buttonLabel}
-      tooltipPlacement="left"
-      onclick={() => void openDialog()}
-    >
-      <HugeiconsIcon
-        icon={Settings01Icon}
-        size={17}
-        strokeWidth={1.5}
-        aria-hidden="true"
-      />
-    </IconButton>
-    {#if snapshot?.restartRequired}
-      <span
-        class="indicator-item indicator-bottom status status-primary pointer-events-none"
-        aria-hidden="true"
-      ></span>
-    {/if}
-  </div>
+<div class="indicator indicator--circle shrink-0">
+  <IconButton
+    label={buttonLabel}
+    tooltip={buttonLabel}
+    tooltipPlacement="left"
+    onclick={() => void openDialog()}
+  >
+    <HugeiconsIcon
+      icon={Settings01Icon}
+      size={17}
+      strokeWidth={1.5}
+      aria-hidden="true"
+    />
+  </IconButton>
+  {#if snapshot?.restartRequired}
+    <span
+      class="indicator-item indicator-bottom status status-primary pointer-events-none"
+      aria-hidden="true"
+    ></span>
+  {/if}
+</div>
 
-  <SettingsDialog
-    bind:element={dialogElement}
-    {snapshot}
-    {sessions}
-    {loading}
-    {saving}
-    {sessionsBusy}
-    {errorMessage}
-    {statusMessage}
-    {sessionsError}
-    onSave={handleSave}
-    onSelectSession={handleSelectSession}
-    onCreateSession={handleCreateSession}
-    onClearSessionsError={clearSessionsError}
-    onClearStatus={clearStatusMessage}
-    onClose={handleClose}
-  />
-{/if}
+<SettingsDialog
+  bind:element={dialogElement}
+  {snapshot}
+  {sessions}
+  {loading}
+  {saving}
+  {sessionsBusy}
+  {errorMessage}
+  {statusMessage}
+  {sessionsError}
+  onSave={handleSave}
+  onSelectSession={handleSelectSession}
+  onCreateSession={handleCreateSession}
+  onClearSessionsError={clearSessionsError}
+  onClearStatus={clearStatusMessage}
+  onClose={handleClose}
+/>

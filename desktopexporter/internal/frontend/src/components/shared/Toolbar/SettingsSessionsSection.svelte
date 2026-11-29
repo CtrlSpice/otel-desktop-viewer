@@ -1,4 +1,10 @@
 <script module lang="ts">
+  import {
+    formatRelativeTime,
+    formatTimestampParts,
+    type Timezone,
+  } from '@/utils/time'
+
   export function displaySessionName(filename: string): string {
     return filename.replace(/\.duckdb$/i, '')
   }
@@ -26,6 +32,23 @@
         : rounded.toFixed(1)
     return `${formatted} ${units[index]}`
   }
+
+  export function formatSessionModified(
+    raw: string,
+    nowNs: bigint,
+    timezone: Timezone = 'local'
+  ): { relative: string; title: string } | null {
+    const trimmed = raw.trim()
+    if (!trimmed) return null
+    const ms = Date.parse(trimmed)
+    if (!Number.isFinite(ms)) return null
+    const modifiedNs = BigInt(ms) * 1_000_000n
+    const parts = formatTimestampParts(modifiedNs, timezone)
+    return {
+      relative: formatRelativeTime(modifiedNs, nowNs),
+      title: `${parts.value} ${parts.unit}`,
+    }
+  }
 </script>
 
 <script lang="ts">
@@ -33,7 +56,19 @@
   import { Add01Icon } from '@hugeicons/core-free-icons'
   import FieldErrorMessage from '@/components/shared/Detail/FieldErrorMessage.svelte'
   import FilterOption from './FilterOption.svelte'
+  import { getTimeContext } from '@/contexts/time-context.svelte'
+  import { wallClock } from '@/state/wall-clock.svelte'
   import type { DatabaseList } from '@/types/api-types'
+
+  function readTimezone(): Timezone {
+    try {
+      return getTimeContext().tz
+    } catch {
+      return 'local'
+    }
+  }
+
+  const sessionTimezone = readTimezone()
 
   let {
     sessions,
@@ -86,6 +121,11 @@
         aria-label="Saved databases"
       >
         {#each sessions.databases as entry (entry.name)}
+          {@const modified = formatSessionModified(
+            entry.modifiedAt,
+            wallClock.now,
+            sessionTimezone
+          )}
           <li>
             <FilterOption
               class="settings-sessions__option"
@@ -97,11 +137,15 @@
                 {displaySessionName(entry.name)}
               </span>
               <span
-                class="shrink-0 font-sans text-sm tabular-nums"
+                class="shrink-0 whitespace-nowrap font-sans text-sm tabular-nums"
                 class:text-base-content={entry.active}
                 class:text-subtle={!entry.active}
               >
-                {formatBytes(entry.sizeBytes)}
+                {#if modified}
+                  <span title={modified.title}>{modified.relative}</span>
+                  <span aria-hidden="true"> · </span>
+                {/if}
+                <span>{formatBytes(entry.sizeBytes)}</span>
               </span>
             </FilterOption>
           </li>
@@ -124,6 +168,12 @@
     <form class="settings-sessions__create" onsubmit={handleSubmit}>
       <div class="settings-sessions__row">
         <div class="input-surface settings-sessions__input">
+          <label
+            for={newInputID}
+            class="cursor-pointer select-none whitespace-nowrap text-sm font-normal text-subtle"
+          >
+            Name:
+          </label>
           <input
             id={newInputID}
             type="text"
@@ -201,7 +251,7 @@
   }
 
   .settings-sessions__input {
-    @apply flex min-w-0 flex-1 items-center;
+    @apply flex min-w-0 flex-1 items-center gap-2;
     height: calc(var(--control-target-size) + 2px);
     padding-inline: 0.75rem;
   }

@@ -6,7 +6,6 @@
   import DateTimeFilter from './DateTimeFilter.svelte'
   import SearchBar from '../Search/SearchBar.svelte'
   import PaneHeader from '../Layout/PaneHeader.svelte'
-  import ThemeToggle from './ThemeToggle.svelte'
   import SettingsButton from './SettingsButton.svelte'
   import IconButton from '../IconButton.svelte'
   import { getNavigationCounts } from '@/contexts/navigation-counts.svelte'
@@ -118,9 +117,6 @@
           </div>
         </div>
         <div class="workspace-toolbar__actions">
-          <ThemeToggle
-            class="btn btn-circle btn-ghost btn-sm shrink-0 text-sm text-base-content tooltip tooltip-left"
-          />
           <SettingsButton />
           {@render navigationTrailing?.()}
         </div>

@@ -11,6 +11,7 @@ export const SEASONS = [
 ] as const
 export type Season = (typeof SEASONS)[number]['id']
 export type ColorScheme = 'light' | 'dark'
+export type ThemeMode = 'system' | ColorScheme
 
 export const SERIES_PALETTE_VERSION = GRAPH_PALETTE_VERSION
 export const SERIES_COLOR_COUNT = GRAPH_COLORS.length
@@ -31,6 +32,33 @@ export const THEMES = SEASONS.flatMap(season =>
 export type Theme = (typeof THEMES)[number]
 
 const byName = new Map<string, Theme>(THEMES.map(theme => [theme.id, theme]))
+
+export function isSeason(value: string | null | undefined): value is Season {
+  return (
+    value === 'haru' || value === 'natsu' || value === 'aki' || value === 'fuyu'
+  )
+}
+
+export function isThemeMode(
+  value: string | null | undefined
+): value is ThemeMode {
+  return value === 'system' || value === 'light' || value === 'dark'
+}
+
+export function isThemeName(
+  value: string | null | undefined
+): value is ThemeName {
+  return Boolean(value && byName.has(value))
+}
+
+export function resolveThemeMode(
+  mode: ThemeMode,
+  prefersDark: boolean
+): ColorScheme {
+  if (mode === 'system') return prefersDark ? 'dark' : 'light'
+  return mode
+}
+
 /** Unknown names use Autumn Night. */
 export function getTheme(name: string = ''): Theme {
   return byName.get(name) ?? byName.get(DEFAULT_THEME)!

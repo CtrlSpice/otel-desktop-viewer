@@ -276,8 +276,23 @@ function validateEndpoint(raw: string): string | undefined {
     if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
       return 'Endpoint URL scheme must be http or https.'
     }
-    if (parsed.username || parsed.password || parsed.search || parsed.hash) {
+    const afterScheme = trimmed.slice(trimmed.indexOf('://') + 3)
+    const authority = afterScheme.split(/[/?#]/, 1)[0] ?? ''
+    if (
+      authority.includes('@') ||
+      parsed.username ||
+      parsed.password ||
+      parsed.search ||
+      parsed.hash ||
+      afterScheme.includes('?')
+    ) {
       return 'Endpoint cannot include credentials, query parameters, or fragments.'
+    }
+    if (parsed.pathname !== '' && parsed.pathname !== '/') {
+      return 'Endpoint URL cannot include a path.'
+    }
+    if (authority.endsWith(':')) {
+      return 'Endpoint port must be between 1 and 65535.'
     }
     const hostname =
       parsed.hostname.startsWith('[') && parsed.hostname.endsWith(']')
@@ -372,7 +387,8 @@ export function validateSettingsDraft(
 
 export function buildSavedPayload(
   draft: SettingsDraft,
-  defaults: SettingsValues
+  defaults: SettingsValues,
+  saved?: SavedSettings
 ): SavedSettings {
   const payload: SavedSettings = {}
   const host = draft.host.trim()
@@ -398,7 +414,19 @@ export function buildSavedPayload(
   }
 
   const dbMaxSize = formatDBMaxSize(draft.dbMaxSize, draft.dbMaxSizeUnit)
-  if (dbMaxSize !== normalizedDefaultDBMaxSize(defaults.dbMaxSize)) {
+  const savedRawSize = saved?.dbMaxSize
+  if (savedRawSize !== undefined && savedRawSize !== null) {
+    const parsedSavedSize = parseDBMaxSize(savedRawSize)
+    if (
+      dbMaxSize === formatDBMaxSize(parsedSavedSize.value, parsedSavedSize.unit)
+    ) {
+      if (savedRawSize !== defaults.dbMaxSize) {
+        payload.dbMaxSize = savedRawSize
+      }
+    } else if (dbMaxSize !== normalizedDefaultDBMaxSize(defaults.dbMaxSize)) {
+      payload.dbMaxSize = dbMaxSize
+    }
+  } else if (dbMaxSize !== normalizedDefaultDBMaxSize(defaults.dbMaxSize)) {
     payload.dbMaxSize = dbMaxSize
   }
 

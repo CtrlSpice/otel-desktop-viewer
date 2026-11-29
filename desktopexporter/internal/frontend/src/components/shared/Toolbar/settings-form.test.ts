@@ -108,6 +108,16 @@ describe('settings-form', () => {
     expect(legacyDraft.dbMaxSizeUnit).toBe('MB')
     expect(isDraftDirty(legacyDraft, legacySnapshot)).toBe(false)
     expect(hasNonDefaultValues(legacyDraft, DEFAULTS)).toBe(true)
+    expect(
+      buildSavedPayload(legacyDraft, DEFAULTS, legacySnapshot.saved).dbMaxSize
+    ).toBe('500B')
+    expect(
+      buildSavedPayload(
+        { ...legacyDraft, dbMaxSize: '512', dbMaxSizeUnit: 'MB' },
+        DEFAULTS,
+        legacySnapshot.saved
+      ).dbMaxSize
+    ).toBe('512MB')
 
     const zeroSnapshot = makeSnapshot({ saved: { dbMaxSize: '0' } })
     const zeroDraft = draftFromSnapshot(zeroSnapshot)
@@ -219,6 +229,41 @@ describe('settings-form', () => {
         selfTelemetryEndpoint: 'not-an-endpoint',
       }).selfTelemetryEndpoint
     ).toBeDefined()
+    expect(
+      validateSettingsDraft({
+        ...base,
+        selfTelemetryEnabled: true,
+        selfTelemetryEndpoint: 'http://@localhost:4327',
+      }).selfTelemetryEndpoint
+    ).toBeDefined()
+    expect(
+      validateSettingsDraft({
+        ...base,
+        selfTelemetryEnabled: true,
+        selfTelemetryEndpoint: 'http://localhost:4327/v1/traces',
+      }).selfTelemetryEndpoint
+    ).toBeDefined()
+    expect(
+      validateSettingsDraft({
+        ...base,
+        selfTelemetryEnabled: true,
+        selfTelemetryEndpoint: 'http://localhost:4327?',
+      }).selfTelemetryEndpoint
+    ).toBeDefined()
+    expect(
+      validateSettingsDraft({
+        ...base,
+        selfTelemetryEnabled: true,
+        selfTelemetryEndpoint: 'http://localhost:',
+      }).selfTelemetryEndpoint
+    ).toBeDefined()
+    expect(
+      validateSettingsDraft({
+        ...base,
+        selfTelemetryEnabled: true,
+        selfTelemetryEndpoint: 'http://localhost:4327/',
+      })
+    ).toEqual({})
   })
 
   it('formats active values and builds flag and restart state hints', () => {

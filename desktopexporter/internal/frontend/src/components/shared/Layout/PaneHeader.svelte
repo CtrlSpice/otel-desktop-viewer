@@ -167,6 +167,12 @@
   // Keep tooltips outside the header at normal widths. If the controls cannot
   // fit on one row, expose native scrolling instead of overlapping another pane.
   function headerOverflow(element: HTMLDivElement) {
+    const measuredChildren = () =>
+      [...element.children].flatMap(child =>
+        child.classList.contains('pane-header__primary')
+          ? [...child.children]
+          : [child]
+      )
     const measure = () => {
       const right =
         element.getBoundingClientRect().right -
@@ -175,7 +181,7 @@
       // header's layout boxes determine whether its controls need scrolling.
       element.classList.toggle(
         'pane-header--overflow',
-        [...element.children].some(
+        measuredChildren().some(
           child =>
             child.getBoundingClientRect().right + element.scrollLeft > right + 1
         )
@@ -185,11 +191,16 @@
     const observe = () => {
       resize.disconnect()
       resize.observe(element)
-      for (const child of element.children) resize.observe(child)
+      for (const child of measuredChildren()) resize.observe(child)
       measure()
     }
     const children = new MutationObserver(observe)
     children.observe(element, { childList: true })
+    for (const child of element.children) {
+      if (child.classList.contains('pane-header__primary')) {
+        children.observe(child, { childList: true })
+      }
+    }
     observe()
     return {
       destroy() {

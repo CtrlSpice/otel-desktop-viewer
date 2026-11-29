@@ -1,10 +1,11 @@
 // @vitest-environment jsdom
-import { afterEach, describe, expect, it, vi } from 'vitest'
-import { screen, waitFor } from '@testing-library/svelte'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { screen, waitFor, within } from '@testing-library/svelte'
 import userEvent from '@testing-library/user-event'
 import SettingsButton from './SettingsButton.svelte'
 import { telemetryAPI } from '@/services/telemetry-service'
 import { renderWithContexts } from '@/test/render-helpers'
+import { identityColorSlot, savedColorSlots } from '@/utils/colours/color-slots'
 import type {
   DatabaseList,
   SettingsSnapshot,
@@ -57,12 +58,21 @@ const managedInitial: DatabaseList = {
   ],
 }
 
+beforeEach(() => {
+  document.documentElement.removeAttribute('data-theme')
+  document.documentElement.removeAttribute('data-color-scheme')
+  localStorage.clear()
+})
+
 afterEach(() => {
   vi.restoreAllMocks()
+  document.documentElement.removeAttribute('data-theme')
+  document.documentElement.removeAttribute('data-color-scheme')
+  localStorage.clear()
 })
 
 describe('SettingsButton', () => {
-  it('stays hidden when both /api/settings and managed sessions are unavailable', async () => {
+  it('renders Appearance-only settings when both /api/settings and managed sessions are unavailable', async () => {
     vi.spyOn(telemetryAPI, 'getSettings').mockRejectedValue(
       new Error('Settings management is not available')
     )
@@ -71,14 +81,29 @@ describe('SettingsButton', () => {
       active: '',
       databases: [],
     })
+    const user = userEvent.setup()
     renderWithContexts(SettingsButton)
     await waitFor(() => expect(telemetryAPI.getSettings).toHaveBeenCalled())
+    const trigger = screen.getByRole('button', { name: 'Settings' })
+    await user.click(trigger)
+
+    const dialog = screen.getByRole('dialog', { name: 'Settings' })
+    expect(dialog).toBeInTheDocument()
+    expect(screen.queryByRole('tab')).not.toBeInTheDocument()
     expect(
-      screen.queryByRole('button', { name: /^Settings/ })
+      within(dialog).getByRole('list', { name: 'Season' })
+    ).toBeInTheDocument()
+    const modeGroup = within(dialog).getByRole('radiogroup', { name: 'Mode' })
+    expect(modeGroup).toBeInTheDocument()
+    expect(
+      within(modeGroup).getByRole('radio', { name: 'System' })
+    ).toHaveAttribute('aria-checked', 'true')
+    expect(
+      screen.queryByRole('button', { name: 'Apply' })
     ).not.toBeInTheDocument()
   })
 
-  it('opens startup settings without tabs when unmanaged, discloses help on demand, validates, and saves', async () => {
+  it('opens startup settings with Appearance tab when unmanaged, discloses help on demand, validates, and saves', async () => {
     const user = userEvent.setup()
     const savedSnapshot: SettingsSnapshot = {
       effective: { ...DEFAULTS, browserPort: 9090 },
@@ -115,7 +140,14 @@ describe('SettingsButton', () => {
     await user.click(trigger)
 
     expect(screen.getByRole('dialog', { name: 'Settings' })).toBeInTheDocument()
-    expect(screen.queryByRole('tab')).not.toBeInTheDocument()
+    expect(screen.getByRole('tab', { name: 'Startup' })).toHaveAttribute(
+      'aria-selected',
+      'true'
+    )
+    expect(screen.getByRole('tab', { name: 'Appearance' })).toBeInTheDocument()
+    expect(
+      screen.queryByRole('tab', { name: 'Databases' })
+    ).not.toBeInTheDocument()
 
     // Help and state lines are hidden at rest until their ? button is opened.
     const flagNoteText = 'Overridden by CLI flag (using 9090).'
@@ -195,11 +227,13 @@ describe('SettingsButton', () => {
     renderWithContexts(SettingsButton)
     await user.click(await screen.findByRole('button', { name: 'Settings' }))
 
-    // Both Databases and Startup tabs exist when managed sessions and settings are available.
+    // Databases, Appearance, and Startup tabs exist when managed sessions and settings are available.
     expect(screen.getByRole('tab', { name: 'Databases' })).toHaveAttribute(
       'aria-selected',
       'true'
     )
+    expect(screen.getByRole('tab', { name: 'Appearance' })).toBeInTheDocument()
+    expect(screen.getByRole('tab', { name: 'Startup' })).toBeInTheDocument()
     expect(
       screen.queryByRole('button', { name: 'Apply' })
     ).not.toBeInTheDocument()
@@ -375,5 +409,236 @@ describe('SettingsButton', () => {
       )
     )
     expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
+  })
+
+  it('restores theme on mount and switches Season and Mode immediately without changing graph assignments', async () => {
+    vi.spyOn(telemetryAPI, 'getSettings').mockRejectedValue(
+      new Error('Settings management is not available')
+    )
+    vi.spyOn(telemetryAPI, 'listDatabases').mockResolvedValue({
+      managed: false,
+      active: '',
+      databases: [],
+    })
+    identityColorSlot('real service', 'services')
+    const assignments = savedColorSlots('services')
+
+    const user = userEvent.setup()
+    const view = renderWithContexts(SettingsButton)
+    await waitFor(() => expect(telemetryAPI.getSettings).toHaveBeenCalled())
+
+    // Defaults to System + Autumn (Autumn Day when OS prefers light) without writing storage on mount.
+    expect(document.documentElement.getAttribute('data-theme')).toBe(
+      'madoromi-aki-hiru'
+    )
+    expect(localStorage.getItem('theme-mode')).toBeNull()
+    expect(localStorage.getItem('theme-season')).toBeNull()
+    expect(localStorage.getItem('theme')).toBeNull()
+
+    await user.click(screen.getByRole('button', { name: 'Settings' }))
+    const dialog = screen.getByRole('dialog', { name: 'Settings' })
+    const seasonList = within(dialog).getByRole('list', { name: 'Season' })
+    const modeGroup = within(dialog).getByRole('radiogroup', { name: 'Mode' })
+    const systemRadio = within(modeGroup).getByRole('radio', { name: 'System' })
+    const dayRadio = within(modeGroup).getByRole('radio', { name: 'Day' })
+    const nightRadio = within(modeGroup).getByRole('radio', { name: 'Night' })
+
+    expect(within(seasonList).getAllByRole('button')).toHaveLength(4)
+    expect(
+      within(seasonList).getByRole('button', { name: 'Autumn' })
+    ).toHaveAttribute('aria-pressed', 'true')
+    expect(systemRadio).toHaveAttribute('aria-checked', 'true')
+
+    // Arrow keys navigate Mode radiogroup and update selection.
+    systemRadio.focus()
+    await user.keyboard('{ArrowRight}')
+    expect(dayRadio).toHaveFocus()
+    expect(dayRadio).toHaveAttribute('aria-checked', 'true')
+    expect(localStorage.getItem('theme-mode')).toBe('light')
+    expect(localStorage.getItem('theme')).toBe('madoromi-aki-hiru')
+
+    // Switching Mode to Night keeps the dialog open and retains the season.
+    await user.click(nightRadio)
+    expect(dialog).toBeInTheDocument()
+    expect(document.documentElement.getAttribute('data-theme')).toBe(
+      'madoromi-aki-yoru'
+    )
+    expect(document.documentElement.getAttribute('data-color-scheme')).toBe(
+      'dark'
+    )
+    expect(localStorage.getItem('theme-mode')).toBe('dark')
+    expect(localStorage.getItem('theme')).toBe('madoromi-aki-yoru')
+    expect(nightRadio).toHaveAttribute('aria-checked', 'true')
+
+    // Switching Season keeps Night mode and leaves graph color slots intact.
+    await user.click(within(seasonList).getByRole('button', { name: 'Summer' }))
+    expect(dialog).toBeInTheDocument()
+    expect(document.documentElement.getAttribute('data-theme')).toBe(
+      'madoromi-natsu-yoru'
+    )
+    expect(localStorage.getItem('theme-season')).toBe('natsu')
+    expect(localStorage.getItem('theme')).toBe('madoromi-natsu-yoru')
+    expect(savedColorSlots('services')).toEqual(assignments)
+
+    // Remounting restores the persisted Summer Night preference.
+    view.unmount()
+    const secondView = renderWithContexts(SettingsButton)
+    await waitFor(() =>
+      expect(telemetryAPI.getSettings).toHaveBeenCalledTimes(3)
+    )
+    expect(document.documentElement.getAttribute('data-theme')).toBe(
+      'madoromi-natsu-yoru'
+    )
+    await user.click(screen.getByRole('button', { name: 'Settings' }))
+    const reopened = screen.getByRole('dialog', { name: 'Settings' })
+    expect(
+      within(reopened).getByRole('button', { name: 'Summer' })
+    ).toHaveAttribute('aria-pressed', 'true')
+    expect(
+      within(reopened).getByRole('radio', { name: 'Night' })
+    ).toHaveAttribute('aria-checked', 'true')
+
+    // Switching back to System clears legacy theme key and follows OS preference.
+    await user.click(within(reopened).getByRole('radio', { name: 'System' }))
+    expect(localStorage.getItem('theme-mode')).toBe('system')
+    expect(localStorage.getItem('theme')).toBeNull()
+    expect(document.documentElement.getAttribute('data-theme')).toBe(
+      'madoromi-natsu-hiru'
+    )
+
+    // Migrates legacy `theme` storage entry when `theme-mode` is absent, and clicking Season persists both.
+    secondView.unmount()
+    localStorage.clear()
+    localStorage.setItem('theme', 'madoromi-fuyu-yoru')
+    renderWithContexts(SettingsButton)
+    await waitFor(() =>
+      expect(telemetryAPI.getSettings).toHaveBeenCalledTimes(5)
+    )
+    expect(document.documentElement.getAttribute('data-theme')).toBe(
+      'madoromi-fuyu-yoru'
+    )
+    await user.click(screen.getByRole('button', { name: 'Settings' }))
+    expect(screen.getByRole('radio', { name: 'Night' })).toHaveAttribute(
+      'aria-checked',
+      'true'
+    )
+    await user.click(screen.getByRole('button', { name: 'Autumn' }))
+    expect(localStorage.getItem('theme-mode')).toBe('dark')
+    expect(localStorage.getItem('theme-season')).toBe('aki')
+  })
+
+  it('tracks live OS scheme changes while in System mode only', async () => {
+    vi.spyOn(telemetryAPI, 'getSettings').mockRejectedValue(
+      new Error('Settings management is not available')
+    )
+    vi.spyOn(telemetryAPI, 'listDatabases').mockResolvedValue({
+      managed: false,
+      active: '',
+      databases: [],
+    })
+    let changeListener: ((event: MediaQueryListEvent) => void) | undefined
+    vi.spyOn(window, 'matchMedia').mockImplementation(
+      (query: string) =>
+        ({
+          matches: false,
+          media: query,
+          onchange: null,
+          addEventListener: (
+            _type: string,
+            listener: EventListenerOrEventListenerObject
+          ) => {
+            changeListener = listener as (event: MediaQueryListEvent) => void
+          },
+          removeEventListener: () => {},
+          addListener: () => {},
+          removeListener: () => {},
+          dispatchEvent: () => false,
+        }) satisfies MediaQueryList
+    )
+
+    const user = userEvent.setup()
+    renderWithContexts(SettingsButton)
+    await waitFor(() => expect(telemetryAPI.getSettings).toHaveBeenCalled())
+    expect(document.documentElement.getAttribute('data-theme')).toBe(
+      'madoromi-aki-hiru'
+    )
+
+    changeListener?.({ matches: true } as MediaQueryListEvent)
+    expect(document.documentElement.getAttribute('data-theme')).toBe(
+      'madoromi-aki-yoru'
+    )
+
+    await user.click(screen.getByRole('button', { name: 'Settings' }))
+    await user.click(screen.getByRole('radio', { name: 'Day' }))
+    expect(document.documentElement.getAttribute('data-theme')).toBe(
+      'madoromi-aki-hiru'
+    )
+
+    changeListener?.({ matches: true } as MediaQueryListEvent)
+    expect(document.documentElement.getAttribute('data-theme')).toBe(
+      'madoromi-aki-hiru'
+    )
+  })
+
+  it('keeps saving when dialog stays busy, resists Escape mid-save, and keeps note open on click inside note', async () => {
+    const user = userEvent.setup()
+    let resolveSave!: (next: SettingsSnapshot) => void
+    let saveSignal: AbortSignal | undefined
+    vi.spyOn(telemetryAPI, 'getSettings').mockResolvedValue(initialSnapshot)
+    vi.spyOn(telemetryAPI, 'listDatabases').mockResolvedValue({
+      managed: false,
+      active: '',
+      databases: [],
+    })
+    vi.spyOn(telemetryAPI, 'updateSettings').mockImplementationOnce(
+      (_payload, signal) => {
+        saveSignal = signal
+        return new Promise(resolve => {
+          resolveSave = resolve
+        })
+      }
+    )
+
+    renderWithContexts(SettingsButton)
+    await user.click(await screen.findByRole('button', { name: 'Settings' }))
+    const dialog = screen.getByRole('dialog', {
+      name: 'Settings',
+    }) as HTMLDialogElement
+
+    // Clicking text inside an open ? disclosure note keeps the note open.
+    const helpBtn = screen.getByRole('button', {
+      name: 'About Browser UI port, running value differs',
+    })
+    await user.click(helpBtn)
+    const noteText = screen.getByText('Overridden by CLI flag (using 9090).')
+    expect(noteText).toBeVisible()
+    await user.click(noteText)
+    expect(noteText).toBeVisible()
+    await user.keyboard('{Escape}')
+    expect(noteText).not.toBeVisible()
+    expect(dialog).toBeVisible()
+
+    // While saving is in flight, cancel is prevented and write signal is not aborted.
+    const hostInput = screen.getByLabelText('Host')
+    await user.clear(hostInput)
+    await user.type(hostInput, '127.0.0.1')
+    await user.click(screen.getByRole('button', { name: 'Apply' }))
+    expect(saveSignal?.aborted).toBe(false)
+    await user.keyboard('{Escape}')
+    expect(dialog).toBeVisible()
+    expect(saveSignal?.aborted).toBe(false)
+
+    resolveSave({
+      ...initialSnapshot,
+      effective: { ...DEFAULTS, browserPort: 9090, host: '127.0.0.1' },
+      saved: { host: '127.0.0.1' },
+      restartRequired: true,
+      restartRequiredFields: ['host'],
+    })
+    expect(
+      await screen.findByText(
+        'Settings saved. Restart the viewer to apply changes.'
+      )
+    ).toBeInTheDocument()
   })
 })

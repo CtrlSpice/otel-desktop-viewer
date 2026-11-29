@@ -12,6 +12,7 @@ package duckdbextension
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"path/filepath"
 	"strings"
@@ -34,6 +35,10 @@ const (
 	// defaultMaxSizeOnDisk is the default store size cap applied when
 	// db_max_size is unset.
 	defaultMaxSizeOnDisk = 2 << 30 // 2 GB
+
+	// defaultShutdownTimeout bounds Shutdown when the caller passes a context
+	// without a deadline, such as Collector SIGINT and SIGTERM handling.
+	defaultShutdownTimeout = 10 * time.Second
 )
 
 // DuckDBExtension is the running component. The store and server exist only
@@ -202,30 +207,37 @@ func (e *DuckDBExtension) Start(ctx context.Context, _ component.Host) error {
 }
 
 func (e *DuckDBExtension) Shutdown(ctx context.Context) error {
+	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, defaultShutdownTimeout)
+		defer cancel()
+	}
+
 	// Stop the retention loop and wait for any in-flight enforcement pass,
-	// so the store isn't closed out from under it.
+	// so the store is not closed out from under it.
 	if e.retentionCancel != nil {
 		e.retentionCancel()
-		<-e.retentionDone
+		select {
+		case <-e.retentionDone:
+		case <-ctx.Done():
+			e.logger.Warn("retention loop did not finish before shutdown deadline",
+				zap.Error(ctx.Err()))
+		}
 		e.retentionCancel = nil
 	}
 
 	// Shut down the HTTP server and wait for the serve goroutine to exit.
+	var serverErr error
 	if e.server != nil {
-		if err := e.server.Shutdown(ctx); err != nil {
-			return err
-		}
+		srv := e.server
 		e.server = nil
+		serverErr = srv.Shutdown(ctx)
 	}
 
-	// Then close the store. The collector shuts extensions down after every
-	// pipeline component, so the exporters' queues have already drained.
-	//
-	// Close takes the store's write lock, which waits on every in-flight
-	// reader -- so a slow query would otherwise stall shutdown indefinitely,
-	// past whatever deadline the collector gave us. Bound it by ctx and report
-	// rather than hang: the process is going away, and a store left unclosed
-	// at exit loses at most the WAL, which DuckDB replays on next open.
+	// Close the store after stopping the HTTP server. The collector shuts
+	// extensions down after every pipeline component, so exporter queues have
+	// already drained. Bound Close by ctx so a stalled lock holder cannot hang
+	// process exit indefinitely.
 	if e.store != nil {
 		store := e.store
 		e.store = nil
@@ -235,15 +247,14 @@ func (e *DuckDBExtension) Shutdown(ctx context.Context) error {
 
 		select {
 		case err := <-closed:
-			return err
+			return errors.Join(serverErr, err)
 		case <-ctx.Done():
-			e.logger.Warn("store close did not finish before shutdown deadline; "+
-				"a long-running query is still holding the lock",
+			e.logger.Warn("store close did not finish before shutdown deadline because a long-running query is still holding the lock",
 				zap.Error(ctx.Err()))
-			return nil
+			return serverErr
 		}
 	}
-	return nil
+	return serverErr
 }
 
 // runRetentionLoop enforces the store size cap every retentionInterval until
@@ -320,7 +331,7 @@ func buildSettingsManager(cfg *Config, managedDir string) (*settings.Manager, er
 	if trimmedSize := strings.TrimSpace(cfg.DbMaxSize); trimmedSize != "" {
 		running.DBMaxSize = trimmedSize
 	}
-	running.SelfTelemetryEndpoint = strings.TrimSpace(cfg.SelfTelemetryEndpoint)
+	running.SelfTelemetryEndpoint = settings.NormalizeEndpoint(cfg.SelfTelemetryEndpoint)
 
 	startupSaved, err := settings.LoadFile(settingsPath)
 	if err != nil {

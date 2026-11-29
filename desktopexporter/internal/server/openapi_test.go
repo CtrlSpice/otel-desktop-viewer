@@ -56,7 +56,13 @@ func TestOpenAPIDiscoveryAndAgentWorkflow(t *testing.T) {
 	}
 	var rawDoc map[string]any
 	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &rawDoc))
-	dbGetSchema := rawDoc["paths"].(map[string]any)["/api/databases"].(map[string]any)["get"].(map[string]any)["responses"].(map[string]any)["200"].(map[string]any)["content"].(map[string]any)["application/json"].(map[string]any)["schema"].(map[string]any)
+	dbGetResponses := rawDoc["paths"].(map[string]any)["/api/databases"].(map[string]any)["get"].(map[string]any)["responses"].(map[string]any)
+	require.Contains(t, dbGetResponses, "408")
+	dbPostResponses := rawDoc["paths"].(map[string]any)["/api/databases"].(map[string]any)["post"].(map[string]any)["responses"].(map[string]any)
+	require.Contains(t, dbPostResponses, "408")
+	dbPutResponses := rawDoc["paths"].(map[string]any)["/api/databases/active"].(map[string]any)["put"].(map[string]any)["responses"].(map[string]any)
+	require.Contains(t, dbPutResponses, "408")
+	dbGetSchema := dbGetResponses["200"].(map[string]any)["content"].(map[string]any)["application/json"].(map[string]any)["schema"].(map[string]any)
 	require.NotContains(t, dbGetSchema["properties"], "directory", "DatabaseList schema must not expose local filesystem paths")
 	settingsGetSchema := rawDoc["paths"].(map[string]any)["/api/settings"].(map[string]any)["get"].(map[string]any)["responses"].(map[string]any)["200"].(map[string]any)["content"].(map[string]any)["application/json"].(map[string]any)["schema"].(map[string]any)
 	require.NotContains(t, settingsGetSchema["properties"], "path", "Settings snapshot schema must not expose local filesystem paths")

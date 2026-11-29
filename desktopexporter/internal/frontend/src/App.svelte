@@ -95,6 +95,7 @@
   onDestroy(
     changes.subscribeSession(() => {
       importNavigation.cancel()
+      importer.cancel()
       localImportFailures = []
       importFailure = null
       seenFailure = undefined

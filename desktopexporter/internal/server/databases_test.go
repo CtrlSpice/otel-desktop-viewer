@@ -144,10 +144,21 @@ func TestDatabaseEndpointErrors(t *testing.T) {
 	mgr.openErr = store.ErrSchemaIncompatible
 	require.Equal(t, http.StatusUnprocessableEntity, doReq(managedSrv, http.MethodPut, "/api/databases/active", `{"name":"old.duckdb"}`).Code)
 
-	// Cancelled open must map to 408 even when wrapped in store.ErrSchemaIncompatible by schema probing.
+	// Cancelled open, create, and list must map to 408 even when wrapped in store.ErrSchemaIncompatible by schema probing.
 	for _, cancelErr := range []error{context.Canceled, context.DeadlineExceeded} {
 		mgr.openErr = fmt.Errorf("%w: probe failed: %w", store.ErrSchemaIncompatible, cancelErr)
 		w := doReq(managedSrv, http.MethodPut, "/api/databases/active", `{"name":"other.duckdb"}`)
 		require.Equal(t, http.StatusRequestTimeout, w.Code)
+
+		mgr.newErr = cancelErr
+		w = doReq(managedSrv, http.MethodPost, "/api/databases", `{"name":"other.duckdb"}`)
+		require.Equal(t, http.StatusRequestTimeout, w.Code)
 	}
+
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	canceledGet := httptest.NewRequest(http.MethodGet, "/api/databases", nil).WithContext(canceledCtx)
+	w = httptest.NewRecorder()
+	s.server.Handler.ServeHTTP(w, canceledGet)
+	require.Equal(t, http.StatusRequestTimeout, w.Code)
 }

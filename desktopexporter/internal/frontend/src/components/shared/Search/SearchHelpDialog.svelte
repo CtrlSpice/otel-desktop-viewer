@@ -211,7 +211,7 @@
     @apply flex flex-col;
   }
   .help-dialog::backdrop {
-    background-color: rgb(0 0 0 / 20%);
+    background-color: rgb(0 0 0 / 40%);
   }
   .help-dialog__header {
     @apply flex shrink-0 items-center justify-between gap-2 px-4 py-2;

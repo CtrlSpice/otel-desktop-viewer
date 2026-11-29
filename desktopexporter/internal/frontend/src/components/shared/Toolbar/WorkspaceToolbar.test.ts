@@ -34,6 +34,13 @@ describe('WorkspaceToolbar', () => {
     expect(
       screen.queryByRole('button', { name: /Expand search|Collapse search/ })
     ).not.toBeInTheDocument()
+    expect(
+      screen.queryByRole('button', { name: /^Season:/ })
+    ).not.toBeInTheDocument()
+    expect(
+      screen.queryByRole('button', { name: /theme active$/ })
+    ).not.toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Settings' })).toBeInTheDocument()
     expect(field).toBeVisible()
   })
 

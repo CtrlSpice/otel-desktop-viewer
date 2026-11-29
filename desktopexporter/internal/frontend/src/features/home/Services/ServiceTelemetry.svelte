@@ -357,6 +357,21 @@
   .service-telemetry__tabs {
     @apply flex w-full min-w-0 overflow-x-auto;
   }
+  .service-telemetry__tabs
+    :global(.header-tab:has(> .header-tab__icon) > .header-tab__label) {
+    position: static;
+    width: auto;
+    height: auto;
+    padding: 0;
+    margin: 0;
+    overflow: visible;
+    clip-path: none;
+    white-space: nowrap;
+  }
+  .service-telemetry__tabs :global(.header-tab.tooltip::before),
+  .service-telemetry__tabs :global(.header-tab.tooltip::after) {
+    display: none;
+  }
   .service-telemetry__cards {
     @apply min-h-0 flex-1 overflow-auto px-3 pb-3;
   }

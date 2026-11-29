@@ -224,8 +224,10 @@ test('single-service waterfall dots and bars use span names while the singleton 
     'background-color',
     operationColour
   )
-  await page.getByRole('button', { name: /^Season:/ }).click()
-  await page.getByRole('radio', { name: 'Winter' }).click()
+  await page.getByRole('button', { name: 'Settings' }).click()
+  const settings = page.getByRole('dialog', { name: 'Settings' })
+  await settings.getByRole('tab', { name: 'Appearance' }).click()
+  await settings.getByRole('button', { name: 'Winter' }).click()
   await page.keyboard.press('Escape')
   await expect(root.locator('.span-bar')).toHaveCSS(
     'background-color',

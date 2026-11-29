@@ -707,6 +707,18 @@ describe('request parameters', () => {
         body: JSON.stringify({ name: 'after-dinner' }),
       },
     })
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => ({
+        ok: true,
+        status: 200,
+        json: async () => ({ managed: 'yes', active: 42, databases: null }),
+      }))
+    )
+    await expect(telemetryAPI.listDatabases()).rejects.toThrow(
+      'The viewer returned an invalid databases payload'
+    )
   })
 
   it.each([

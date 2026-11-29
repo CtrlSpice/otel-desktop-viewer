@@ -149,8 +149,10 @@ test('Home service nodes retain card controls and keep incoming imports out of t
   const automaticColour = await colourDot.evaluate(
     element => getComputedStyle(element).backgroundColor
   )
-  await page.getByRole('button', { name: /^Season:/ }).click()
-  await page.getByRole('radio', { name: 'Winter' }).click()
+  await page.getByRole('button', { name: 'Settings' }).click()
+  const settings = page.getByRole('dialog', { name: 'Settings' })
+  await settings.getByRole('tab', { name: 'Appearance' }).click()
+  await settings.getByRole('button', { name: 'Winter' }).click()
   await page.keyboard.press('Escape')
   await expect(card).toHaveAttribute('aria-pressed', 'true')
   await expect(colourDot).toHaveCSS('background-color', automaticColour)

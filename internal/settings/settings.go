@@ -155,7 +155,7 @@ func SourcesFromMap(m map[string]string) Sources {
 	}
 }
 
-// NormalizeFileValues returns a deep copy of v with trimmed string pointers.
+// NormalizeFileValues returns a deep copy of v with trimmed string pointers and normalized endpoints.
 func NormalizeFileValues(v FileValues) FileValues {
 	return FileValues{
 		Host:                  cloneTrimmedStringPtr(v.Host),
@@ -164,7 +164,7 @@ func NormalizeFileValues(v FileValues) FileValues {
 		BrowserPort:           cloneIntPtr(v.BrowserPort),
 		OpenBrowser:           cloneBoolPtr(v.OpenBrowser),
 		DBMaxSize:             cloneTrimmedStringPtr(v.DBMaxSize),
-		SelfTelemetryEndpoint: cloneTrimmedStringPtr(v.SelfTelemetryEndpoint),
+		SelfTelemetryEndpoint: normalizeEndpointPtr(v.SelfTelemetryEndpoint),
 	}
 }
 
@@ -236,7 +236,7 @@ func Resolve(saved FileValues, flags Overrides) (Resolved, error) {
 
 	effective.Host = strings.TrimSpace(effective.Host)
 	effective.DBMaxSize = strings.TrimSpace(effective.DBMaxSize)
-	effective.SelfTelemetryEndpoint = strings.TrimSpace(effective.SelfTelemetryEndpoint)
+	effective.SelfTelemetryEndpoint = NormalizeEndpoint(effective.SelfTelemetryEndpoint)
 
 	if err := ValidateValues(effective); err != nil {
 		return Resolved{}, err
@@ -267,7 +267,7 @@ func RestartRequiredFields(running Values, sources Sources, startupSaved, curren
 	if runningSize == "" {
 		runningSize = defaults.DBMaxSize
 	}
-	runningEndpoint := strings.TrimSpace(running.SelfTelemetryEndpoint)
+	runningEndpoint := NormalizeEndpoint(running.SelfTelemetryEndpoint)
 
 	changed := make([]string, 0, 7)
 	check := func(name string, src Source, sameAsRunning, sameSavedAsStartup bool) {
@@ -424,6 +424,24 @@ func validateDBMaxSize(raw string) error {
 	return nil
 }
 
+// NormalizeEndpoint trims whitespace, lowercases http and https schemes, and strips a bare root slash.
+func NormalizeEndpoint(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	if scheme, rest, ok := strings.Cut(trimmed, "://"); ok {
+		lower := strings.ToLower(scheme)
+		if lower == "http" || lower == "https" {
+			if strings.HasSuffix(rest, "/") && strings.Count(rest, "/") == 1 && !strings.ContainsAny(rest, "?#") {
+				rest = strings.TrimSuffix(rest, "/")
+			}
+			return lower + "://" + rest
+		}
+	}
+	return trimmed
+}
+
 func validateEndpoint(raw string) error {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
@@ -442,8 +460,14 @@ func validateEndpoint(raw string) error {
 		if !strings.EqualFold(u.Scheme, "http") && !strings.EqualFold(u.Scheme, "https") {
 			return fmt.Errorf("%w: selfTelemetryEndpoint scheme must be http or https", ErrInvalidSettings)
 		}
-		if u.User != nil || u.RawQuery != "" || u.Fragment != "" {
+		if u.User != nil || u.RawQuery != "" || u.Fragment != "" || u.ForceQuery {
 			return fmt.Errorf("%w: selfTelemetryEndpoint %q cannot include credentials, query parameters, or fragments", ErrInvalidSettings, raw)
+		}
+		if (u.Path != "" && u.Path != "/") || (u.RawPath != "" && u.RawPath != "/") {
+			return fmt.Errorf("%w: selfTelemetryEndpoint %q cannot include a URL path", ErrInvalidSettings, raw)
+		}
+		if strings.HasSuffix(u.Host, ":") {
+			return fmt.Errorf("%w: invalid selfTelemetryEndpoint port", ErrInvalidSettings)
 		}
 		if err := validateHost(u.Hostname()); err != nil {
 			return fmt.Errorf("%w: invalid selfTelemetryEndpoint host", ErrInvalidSettings)
@@ -477,6 +501,14 @@ func equalDBMaxSize(a, b string) bool {
 		return bytesA == bytesB
 	}
 	return strings.TrimSpace(a) == strings.TrimSpace(b)
+}
+
+func normalizeEndpointPtr(p *string) *string {
+	if p == nil {
+		return nil
+	}
+	v := NormalizeEndpoint(*p)
+	return &v
 }
 
 func cloneTrimmedStringPtr(p *string) *string {

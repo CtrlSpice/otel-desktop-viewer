@@ -1,12 +1,19 @@
 // @vitest-environment jsdom
-import { describe, expect, it, vi } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import { render, screen } from '@testing-library/svelte'
 import userEvent from '@testing-library/user-event'
 import SettingsSessionsSection, {
   displaySessionName,
   formatBytes,
+  formatSessionModified,
 } from './SettingsSessionsSection.svelte'
+import { formatTimestampParts } from '@/utils/time'
+import { renderWithContexts } from '@/test/render-helpers'
 import type { DatabaseList } from '@/types/api-types'
+
+afterEach(() => {
+  vi.useRealTimers()
+})
 
 const sessionsFixture: DatabaseList = {
   managed: true,
@@ -28,7 +35,7 @@ const sessionsFixture: DatabaseList = {
 }
 
 describe('SettingsSessionsSection', () => {
-  it('formats filenames and byte sizes cleanly', () => {
+  it('formats filenames, byte sizes, and relative modified timestamps cleanly', () => {
     expect(displaySessionName('current.duckdb')).toBe('current')
     expect(displaySessionName('CUSTOM.DUCKDB')).toBe('CUSTOM')
     expect(formatBytes(0)).toBe('0 B')
@@ -36,14 +43,31 @@ describe('SettingsSessionsSection', () => {
     expect(formatBytes(1000)).toBe('1.0 KB')
     expect(formatBytes(12000)).toBe('12 KB')
     expect(formatBytes(999999)).toBe('1.0 MB')
+
+    const nowNs = BigInt(Date.parse('2026-11-26T20:00:00Z')) * 1_000_000n
+    const modified = formatSessionModified('2026-11-26T18:00:00Z', nowNs, 'UTC')
+    const parts = formatTimestampParts(
+      BigInt(Date.parse('2026-11-26T18:00:00Z')) * 1_000_000n,
+      'UTC'
+    )
+    expect(modified).toEqual({
+      relative: '2 hours ago',
+      title: `${parts.value} ${parts.unit}`,
+    })
+    expect(formatSessionModified('', nowNs, 'UTC')).toBeNull()
+    expect(formatSessionModified('not-a-date', nowNs, 'UTC')).toBeNull()
   })
 
   it('lists saved sessions with active selection and creates a new database directly', async () => {
-    const user = userEvent.setup()
+    vi.useFakeTimers()
+    vi.setSystemTime(new Date('2026-11-26T20:00:00Z'))
+    const user = userEvent.setup({
+      advanceTimers: vi.advanceTimersByTime.bind(vi),
+    })
     const onSelect = vi.fn().mockResolvedValue(undefined)
     const onCreate = vi.fn().mockResolvedValue(undefined)
 
-    render(SettingsSessionsSection, {
+    renderWithContexts(SettingsSessionsSection, {
       sessions: sessionsFixture,
       onSelect,
       onCreate,
@@ -51,9 +75,16 @@ describe('SettingsSessionsSection', () => {
 
     const activeRow = screen.getByRole('button', { name: /current/ })
     expect(activeRow).toHaveAttribute('aria-pressed', 'true')
-    expect(activeRow).toHaveTextContent('12 KB')
+    expect(activeRow).toHaveTextContent('2 hours ago · 12 KB')
+    expect(screen.getByText('2 hours ago')).toHaveAttribute(
+      'title',
+      expect.stringMatching(/2026-11-26/)
+    )
 
-    await user.click(screen.getByRole('button', { name: /checkout/ }))
+    const secondRow = screen.getByRole('button', { name: /checkout/ })
+    expect(secondRow).toHaveTextContent('3 hours ago · 25 KB')
+
+    await user.click(secondRow)
     expect(onSelect).toHaveBeenCalledWith('checkout.duckdb')
 
     const input = screen.getByRole('textbox', { name: 'New database name' })

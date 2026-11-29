@@ -77,7 +77,13 @@ const SETTING_FIELDS: SettingField[] = [
 ]
 
 function isPlainObject(
-  value: SettingsSnapshot | SettingsValues | SavedSettings | SettingsSources
+  value:
+    | DatabaseList
+    | DatabaseList['databases'][number]
+    | SettingsSnapshot
+    | SettingsValues
+    | SavedSettings
+    | SettingsSources
 ): boolean {
   return Object.prototype.toString.call(value) === '[object Object]'
 }
@@ -164,6 +170,30 @@ function validateSettingsSnapshot(
   return snapshot
 }
 
+function isDatabaseEntry(entry: DatabaseList['databases'][number]): boolean {
+  return (
+    isPlainObject(entry) &&
+    isStringValue(entry.name) &&
+    Number.isFinite(entry.sizeBytes) &&
+    entry.sizeBytes >= 0 &&
+    isStringValue(entry.modifiedAt) &&
+    isBooleanValue(entry.active)
+  )
+}
+
+function validateDatabaseList(list: DatabaseList): DatabaseList {
+  if (
+    !isPlainObject(list) ||
+    !isBooleanValue(list.managed) ||
+    !isStringValue(list.active) ||
+    !Array.isArray(list.databases) ||
+    !list.databases.every(isDatabaseEntry)
+  ) {
+    throw new Error('The viewer returned an invalid databases payload')
+  }
+  return list
+}
+
 export let telemetryAPI = {
   ...traceAPI,
   ...logAPI,
@@ -172,27 +202,33 @@ export let telemetryAPI = {
   ...attributeSearchAPI,
   // Managed database sessions
   listDatabases: async (signal?: AbortSignal): Promise<DatabaseList> =>
-    callAppAPI<DatabaseList>('/api/databases', { signal }),
+    validateDatabaseList(
+      await callAppAPI<DatabaseList>('/api/databases', { signal })
+    ),
 
   openDatabase: async (
     name: string,
     signal?: AbortSignal
   ): Promise<DatabaseList> =>
-    callAppAPI<DatabaseList>('/api/databases/active', {
-      method: 'PUT',
-      body: JSON.stringify({ name }),
-      signal,
-    }),
+    validateDatabaseList(
+      await callAppAPI<DatabaseList>('/api/databases/active', {
+        method: 'PUT',
+        body: JSON.stringify({ name }),
+        signal,
+      })
+    ),
 
   newDatabase: async (
     name: string,
     signal?: AbortSignal
   ): Promise<DatabaseList> =>
-    callAppAPI<DatabaseList>('/api/databases', {
-      method: 'POST',
-      body: JSON.stringify({ name }),
-      signal,
-    }),
+    validateDatabaseList(
+      await callAppAPI<DatabaseList>('/api/databases', {
+        method: 'POST',
+        body: JSON.stringify({ name }),
+        signal,
+      })
+    ),
 
   // Startup settings
   getSettings: async (signal?: AbortSignal): Promise<SettingsSnapshot> =>

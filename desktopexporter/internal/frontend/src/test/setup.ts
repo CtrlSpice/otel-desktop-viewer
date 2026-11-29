@@ -55,7 +55,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
   }
 }
 
-// jsdom implements neither matchMedia (ThemeToggle's dark-scheme check) nor
+// jsdom implements neither matchMedia (theme restoration's dark-scheme check) nor
 // ResizeObserver (bits-ui, charts); both get inert stand-ins.
 if (typeof window !== 'undefined' && typeof window.matchMedia !== 'function') {
   Object.defineProperty(window, 'matchMedia', {

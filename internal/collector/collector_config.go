@@ -111,14 +111,17 @@ func URIs(o ConfigOptions) []string {
 // The explicit readers list replaces the default Prometheus reader so metrics
 // are sent to the configured OTLP endpoint.
 func telemetryURIs(o ConfigOptions) []string {
-	if o.SelfTelemetryEndpoint == "" {
+	displayTarget, exporterEndpoint, insecure := resolveOTLPGRPCTarget(o.SelfTelemetryEndpoint)
+	if displayTarget == "" {
 		return []string{`yaml:service::telemetry::metrics::level: none`}
 	}
-	target := quoteConfmapYAMLString(o.SelfTelemetryEndpoint)
+	quotedDisplay := quoteConfmapYAMLString(displayTarget)
+	quotedEndpoint := quoteConfmapYAMLString(exporterEndpoint)
+	insecureStr := strconv.FormatBool(insecure)
 	return []string{
 		`yaml:exporters::desktop::telemetry: enabled`,
 		`yaml:extensions::duckdb::telemetry: enabled`,
-		`yaml:extensions::duckdb::self_telemetry_target: ` + target,
+		`yaml:extensions::duckdb::self_telemetry_target: ` + quotedDisplay,
 		"yaml:" + `
 service:
   telemetry:
@@ -129,16 +132,38 @@ service:
             exporter:
               otlp:
                 protocol: grpc
-                endpoint: ` + target + `
+                endpoint: ` + quotedEndpoint + `
+                insecure: ` + insecureStr + `
     traces:
       processors:
         - batch:
             exporter:
               otlp:
                 protocol: grpc
-                endpoint: ` + target + `
+                endpoint: ` + quotedEndpoint + `
+                insecure: ` + insecureStr + `
 `,
 	}
+}
+
+// resolveOTLPGRPCTarget normalizes a self-telemetry endpoint for both settings
+// reporting and otelconftelemetry's OTLP gRPC exporter schema. Bare host:port
+// and http:// targets export plaintext gRPC with insecure=true, while https://
+// targets export TLS gRPC with insecure=false.
+func resolveOTLPGRPCTarget(raw string) (displayTarget string, exporterEndpoint string, insecure bool) {
+	normalized := settings.NormalizeEndpoint(raw)
+	if normalized == "" {
+		return "", "", false
+	}
+	if scheme, rest, ok := strings.Cut(normalized, "://"); ok {
+		if strings.EqualFold(scheme, "https") {
+			return "https://" + rest, "https://" + rest, false
+		}
+		if strings.EqualFold(scheme, "http") {
+			return "http://" + rest, "http://" + rest, true
+		}
+	}
+	return normalized, "http://" + normalized, true
 }
 
 // PrepareSettings installs the composed configuration in the supplied settings.

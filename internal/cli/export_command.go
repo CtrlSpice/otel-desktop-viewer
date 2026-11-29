@@ -43,9 +43,10 @@ func newExportCommand(client *http.Client) *cobra.Command {
 					}
 					id = parsed.String()
 				}
-				base, err := url.Parse(endpoint)
+				resolvedEndpoint := resolveCommandEndpoint(cmd, endpoint)
+				base, err := url.Parse(resolvedEndpoint)
 				if err != nil || base.Scheme == "" || base.Host == "" {
-					return fmt.Errorf("invalid viewer endpoint %q", endpoint)
+					return fmt.Errorf("invalid viewer endpoint %q", resolvedEndpoint)
 				}
 				base.Path = strings.TrimRight(base.Path, "/") + "/export/" + signal + "s/" + id
 				base.RawPath = ""
@@ -72,7 +73,7 @@ func newExportCommand(client *http.Client) *cobra.Command {
 				return err
 			},
 		}
-		child.Flags().StringVar(&endpoint, "endpoint", "http://localhost:8000", "Running viewer HTTP endpoint")
+		child.Flags().StringVar(&endpoint, "endpoint", defaultViewerEndpoint, "Running viewer HTTP endpoint")
 		cmd.AddCommand(child)
 	}
 	return cmd

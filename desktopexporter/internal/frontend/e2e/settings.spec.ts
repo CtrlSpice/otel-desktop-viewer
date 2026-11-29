@@ -99,7 +99,11 @@ test('edits, saves, resets, discloses help, and passes accessibility checks on S
 
   const dialog = page.getByRole('dialog', { name: 'Settings' })
   await expect(dialog).toBeVisible()
-  await expect(dialog.getByRole('tab')).toHaveCount(0)
+  await expect(dialog.getByRole('tab')).toHaveCount(2)
+  await expect(dialog.getByRole('tab', { name: 'Startup' })).toHaveAttribute(
+    'aria-selected',
+    'true'
+  )
 
   const flagText = 'Overridden by CLI flag (using 5318).'
   await expect(dialog.getByText(flagText)).toBeHidden()
@@ -124,6 +128,8 @@ test('edits, saves, resets, discloses help, and passes accessibility checks on S
   await expect(
     dialog.getByText('Receives OTLP telemetry over HTTP.')
   ).toBeVisible()
+  await dialog.getByText(flagText).click()
+  await expect(dialog.getByText(flagText)).toBeVisible()
 
   // Accessibility scan in light mode with state-line disclosure card open.
   const lightResults = await new AxeBuilder({ page })
@@ -163,8 +169,15 @@ test('edits, saves, resets, discloses help, and passes accessibility checks on S
     page.getByRole('button', { name: 'Settings (restart required)' })
   ).toBeVisible()
 
-  // Switch theme to dark mode and verify Axe + pending restart note on reopened dialog.
-  await page.getByRole('button', { name: /theme active/i }).click()
+  // Switch theme to dark mode via Appearance and verify Axe + pending restart note on reopened dialog.
+  await page
+    .getByRole('button', { name: 'Settings (restart required)' })
+    .click()
+  await expect(dialog).toBeVisible()
+  await dialog.getByRole('tab', { name: 'Appearance' }).click()
+  await dialog.getByRole('radio', { name: 'Night', exact: true }).click()
+  await page.keyboard.press('Escape')
+  await expect(dialog).toBeHidden()
   await page
     .getByRole('button', { name: 'Settings (restart required)' })
     .click()
@@ -191,6 +204,7 @@ test('edits, saves, resets, discloses help, and passes accessibility checks on S
 
   await dialog.getByRole('button', { name: 'Reset' }).click()
   await dialog.getByRole('button', { name: 'Apply' }).click()
+  await expect(dialog.getByText('Settings saved.')).toBeVisible()
   await page.keyboard.press('Escape')
   await expect(dialog).toBeHidden()
   await expect(page.getByRole('button', { name: 'Settings' })).toBeVisible()
@@ -280,7 +294,11 @@ test('switches and creates managed sessions inside Settings', async ({
   await page.getByRole('button', { name: 'Settings' }).click()
   const dialog = page.getByRole('dialog', { name: 'Settings' })
   await expect(dialog).toBeVisible()
-  await expect(dialog.getByRole('tab')).toHaveCount(0)
+  await expect(dialog.getByRole('tab')).toHaveCount(2)
+  await expect(dialog.getByRole('tab', { name: 'Databases' })).toHaveAttribute(
+    'aria-selected',
+    'true'
+  )
   await expect(dialog.getByRole('button', { name: 'Apply' })).toHaveCount(0)
   await expect(dialog.getByRole('button', { name: 'Reset' })).toHaveCount(0)
 
@@ -299,4 +317,121 @@ test('switches and creates managed sessions inside Settings', async ({
   expect(databasesAxe.violations).toEqual([])
   await dialog.getByRole('button', { name: 'Create' }).click()
   await expect(dialog).toBeHidden()
+})
+
+test('shows all three tabs on desktop and falls back to Appearance-only when Settings and Databases are unavailable', async ({
+  page,
+}) => {
+  await routeEmptyTelemetry(page)
+  await page.route('**/api/databases', route =>
+    route.fulfill({
+      json: {
+        managed: true,
+        active: 'current.duckdb',
+        databases: [
+          {
+            name: 'current.duckdb',
+            sizeBytes: 12000,
+            modifiedAt: '2026-11-26T18:00:00Z',
+            active: true,
+          },
+        ],
+      },
+    })
+  )
+
+  await page.setViewportSize({ width: 1440, height: 900 })
+  await page.goto('/?time=all')
+  await page.getByRole('button', { name: 'Settings' }).click()
+
+  const dialog = page.getByRole('dialog', { name: 'Settings' })
+  await expect(dialog).toBeVisible()
+  const tabs = dialog.getByRole('tab')
+  await expect(tabs).toHaveCount(3)
+  await expect(tabs.nth(0)).toHaveAccessibleName('Databases')
+  await expect(tabs.nth(1)).toHaveAccessibleName('Startup')
+  await expect(tabs.nth(2)).toHaveAccessibleName('Appearance')
+
+  // All three tab labels must stay visibly rendered without container sr-only clipping.
+  const labelBoxes = await dialog
+    .locator('.header-tab__label')
+    .evaluateAll(labels =>
+      labels.map(label => {
+        const rect = label.getBoundingClientRect()
+        return {
+          text: label.textContent?.trim(),
+          width: rect.width,
+          height: rect.height,
+        }
+      })
+    )
+  expect(labelBoxes.map(item => item.text)).toEqual([
+    'Databases',
+    'Startup',
+    'Appearance',
+  ])
+  for (const box of labelBoxes) {
+    expect(box.width).toBeGreaterThan(20)
+    expect(box.height).toBeGreaterThan(8)
+  }
+
+  await tabs.nth(2).click()
+  await expect(dialog.getByRole('button', { name: 'Apply' })).toHaveCount(0)
+  await expect(dialog.getByRole('button', { name: 'Reset' })).toHaveCount(0)
+  await expect(
+    dialog.getByRole('radio', { name: 'System', exact: true })
+  ).toHaveAttribute('aria-checked', 'true')
+  await dialog.getByRole('button', { name: 'Winter' }).click()
+  await expect(dialog).toBeVisible()
+  await expect(page.locator('html')).toHaveAttribute(
+    'data-theme',
+    'madoromi-fuyu-hiru'
+  )
+
+  const lightAxe = await new AxeBuilder({ page })
+    .include('.settings-dialog')
+    .analyze()
+  expect(lightAxe.violations).toEqual([])
+
+  await dialog.getByRole('radio', { name: 'Night', exact: true }).click()
+  await expect(page.locator('html')).toHaveAttribute(
+    'data-theme',
+    'madoromi-fuyu-yoru'
+  )
+  const darkAxe = await new AxeBuilder({ page })
+    .include('.settings-dialog')
+    .analyze()
+  expect(darkAxe.violations).toEqual([])
+
+  await dialog.getByRole('radio', { name: 'System', exact: true }).click()
+  await expect(page.locator('html')).toHaveAttribute(
+    'data-theme',
+    'madoromi-fuyu-hiru'
+  )
+  await page.emulateMedia({ colorScheme: 'dark' })
+  await expect(page.locator('html')).toHaveAttribute(
+    'data-theme',
+    'madoromi-fuyu-yoru'
+  )
+
+  // Appearance-only fallback when neither /api/settings nor managed databases exist.
+  await page.route('**/api/settings', route =>
+    route.fulfill({ status: 503, body: 'Settings management is not available' })
+  )
+  await page.route('**/api/databases', route =>
+    route.fulfill({ json: { managed: false, active: '', databases: [] } })
+  )
+  await page.reload()
+  await page.getByRole('button', { name: 'Settings' }).click()
+  await expect(dialog).toBeVisible()
+  await expect(dialog.getByRole('tab')).toHaveCount(0)
+  await dialog.getByRole('button', { name: 'Spring' }).click()
+  await expect(page.locator('html')).toHaveAttribute(
+    'data-theme',
+    'madoromi-haru-yoru'
+  )
+  const fallbackAxe = await new AxeBuilder({ page })
+    .include('.settings-dialog')
+    .analyze()
+  expect(fallbackAxe.violations).toEqual([])
 })

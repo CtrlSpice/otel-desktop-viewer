@@ -67,19 +67,26 @@ func TestResolvePrecedenceAndSpecialValues(t *testing.T) {
 	assert.Equal(t, "", resolved.Effective.SelfTelemetryEndpoint)
 	assert.Equal(t, SourceFile, resolved.Sources.SelfTelemetryEndpoint)
 
-	// Valid unbracketed IPv6 host and valid selfTelemetryEndpoint formats succeed.
+	// Valid unbracketed IPv6 host and valid selfTelemetryEndpoint formats succeed,
+	// normalizing uppercase schemes and bare root slashes while keeping bare host:port clean.
 	for _, tc := range []struct {
-		host     string
-		endpoint string
+		host         string
+		endpoint     string
+		wantEndpoint string
 	}{
-		{host: "::1", endpoint: "http://localhost:4327"},
-		{host: "::", endpoint: "https://[::1]:4327"},
-		{host: "127.0.0.1", endpoint: "collector.example:4317"},
+		{host: "::1", endpoint: "http://localhost:4327", wantEndpoint: "http://localhost:4327"},
+		{host: "localhost", endpoint: "HTTP://localhost:4327/", wantEndpoint: "http://localhost:4327"},
+		{host: "::", endpoint: "https://[::1]:4327", wantEndpoint: "https://[::1]:4327"},
+		{host: "localhost", endpoint: "HTTPS://otel.example.com:4317/", wantEndpoint: "https://otel.example.com:4317"},
+		{host: "127.0.0.1", endpoint: "collector.example:4317", wantEndpoint: "collector.example:4317"},
+		{host: "127.0.0.1", endpoint: "[::1]:4327", wantEndpoint: "[::1]:4327"},
 	} {
 		r, err := Resolve(FileValues{Host: strPtr(tc.host), SelfTelemetryEndpoint: strPtr(tc.endpoint)}, Overrides{})
 		require.NoError(t, err, "%+v", tc)
 		assert.Equal(t, tc.host, r.Effective.Host)
-		assert.Equal(t, tc.endpoint, r.Effective.SelfTelemetryEndpoint)
+		assert.Equal(t, tc.wantEndpoint, r.Effective.SelfTelemetryEndpoint)
+		require.NotNil(t, r.Saved.SelfTelemetryEndpoint)
+		assert.Equal(t, tc.wantEndpoint, *r.Saved.SelfTelemetryEndpoint)
 	}
 }
 
@@ -111,6 +118,11 @@ func TestResolveValidationErrors(t *testing.T) {
 		{name: "endpoint malformed url", saved: FileValues{SelfTelemetryEndpoint: strPtr("http://[::1")}},
 		{name: "endpoint unsupported scheme", saved: FileValues{SelfTelemetryEndpoint: strPtr("ftp://localhost:4327")}},
 		{name: "endpoint missing port", saved: FileValues{SelfTelemetryEndpoint: strPtr("not-an-endpoint")}},
+		{name: "endpoint url path traces", saved: FileValues{SelfTelemetryEndpoint: strPtr("http://localhost:4327/v1/traces")}},
+		{name: "endpoint url path metrics", saved: FileValues{SelfTelemetryEndpoint: strPtr("https://otel.example.com:4317/v1/metrics")}},
+		{name: "endpoint double trailing slash", saved: FileValues{SelfTelemetryEndpoint: strPtr("http://localhost:4327//")}},
+		{name: "endpoint empty query", saved: FileValues{SelfTelemetryEndpoint: strPtr("http://localhost:4327?")}},
+		{name: "endpoint empty port colon", saved: FileValues{SelfTelemetryEndpoint: strPtr("http://localhost:")}},
 	}
 
 	for _, tc := range cases {
@@ -175,6 +187,24 @@ func TestLoadAndSaveFile(t *testing.T) {
 	reloaded, err := LoadFile(path)
 	require.NoError(t, err)
 	assert.Equal(t, toSave, reloaded)
+
+	// Uppercase http(s) schemes are normalized on both SaveFile and LoadFile, while bare host:port stays bare.
+	require.NoError(t, SaveFile(path, FileValues{SelfTelemetryEndpoint: strPtr("HTTP://localhost:4327/")}))
+	rawSaved, err := os.ReadFile(path)
+	require.NoError(t, err)
+	assert.Contains(t, string(rawSaved), `"http://localhost:4327"`)
+
+	require.NoError(t, os.WriteFile(path, []byte(`{"selfTelemetryEndpoint":"HTTPS://otel.example.com:4317/"}`), 0o600))
+	reloaded, err = LoadFile(path)
+	require.NoError(t, err)
+	require.NotNil(t, reloaded.SelfTelemetryEndpoint)
+	assert.Equal(t, "https://otel.example.com:4317", *reloaded.SelfTelemetryEndpoint)
+
+	require.NoError(t, SaveFile(path, FileValues{SelfTelemetryEndpoint: strPtr("localhost:4327")}))
+	reloaded, err = LoadFile(path)
+	require.NoError(t, err)
+	require.NotNil(t, reloaded.SelfTelemetryEndpoint)
+	assert.Equal(t, "localhost:4327", *reloaded.SelfTelemetryEndpoint)
 
 	// Corrupt, unknown-field, trailing, non-object, symlink, and oversized inputs fail.
 	badCases := []struct {

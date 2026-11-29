@@ -63,6 +63,9 @@ jobs:
         uses: actions/checkout@v7
         with:
           fetch-depth: 0
+      - name: Clear tracked static assets
+        shell: bash
+        run: rm -rf desktopexporter/internal/server/static/*
       - name: Download embedded frontend
         uses: actions/download-artifact@v8
         with:

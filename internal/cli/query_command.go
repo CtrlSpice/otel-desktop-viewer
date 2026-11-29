@@ -154,7 +154,7 @@ func newQueryCommand(client *http.Client) *cobra.Command {
 			cmd.SilenceUsage = true
 			cmd.SilenceErrors = true
 
-			raw, result, err := requestQuery(cmd.Context(), client, endpoint, args[0], limit)
+			raw, result, err := requestQuery(cmd.Context(), client, resolveCommandEndpoint(cmd, endpoint), args[0], limit)
 			if err != nil {
 				return err
 			}
@@ -169,7 +169,7 @@ func newQueryCommand(client *http.Client) *cobra.Command {
 			return err
 		},
 	}
-	cmd.Flags().StringVar(&endpoint, "endpoint", "http://localhost:8000", "Running viewer HTTP endpoint")
+	cmd.Flags().StringVar(&endpoint, "endpoint", defaultViewerEndpoint, "Running viewer HTTP endpoint")
 	cmd.Flags().Uint64Var(&limit, "limit", queryDefaultLimit, "Maximum rows to return")
 	cmd.Flags().BoolVar(&jsonOutput, "json", false, "Emit the JSON result instead of columns")
 	return cmd
