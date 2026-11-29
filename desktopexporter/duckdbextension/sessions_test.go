@@ -158,7 +158,7 @@ func TestManagedSessionsRejectInvalidNamesAndMissingSelection(t *testing.T) {
 	require.ErrorIs(t, err, store.ErrDatabaseAlreadyExists)
 
 	// Opening with different casing resolves to the canonical on-disk filename
-	// and keeps Active synchronized across listDatabases and settings/active-database.
+	// and keeps Active synchronized across GET /api/databases and settings/active-database.
 	list, err := ext.Databases().OpenDatabase(ctx, "CURRENT.duckdb")
 	require.NoError(t, err)
 	assert.Equal(t, "current.duckdb", list.Active)

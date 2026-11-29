@@ -41,11 +41,10 @@ func importTestViewer(t *testing.T, receiver *httptest.Server) *httptest.Server 
 	_, port, err := net.SplitHostPort(strings.TrimPrefix(receiver.URL, "http://"))
 	require.NoError(t, err)
 	viewer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		require.Equal(t, "/rpc", r.URL.Path)
-		body, err := io.ReadAll(r.Body)
-		require.NoError(t, err)
-		require.Contains(t, string(body), `"method":"getImportConfig"`)
-		fmt.Fprintf(w, `{"jsonrpc":"2.0","id":1,"result":{"otlpHttpPort":%s}}`, port)
+		require.Equal(t, http.MethodGet, r.Method)
+		require.Equal(t, "/api/import-config", r.URL.Path)
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprintf(w, `{"otlpHttpPort":%s}`, port)
 	}))
 	t.Cleanup(viewer.Close)
 	return viewer

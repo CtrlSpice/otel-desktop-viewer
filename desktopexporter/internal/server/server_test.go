@@ -330,7 +330,19 @@ func TestCORSHeaders(t *testing.T) {
 			assert.Contains(t, res.Header.Get("Access-Control-Allow-Methods"), "POST")
 			assert.Contains(t, res.Header.Get("Access-Control-Allow-Headers"), "Content-Type")
 
-			postReq, err := http.NewRequest(http.MethodPost, fmt.Sprintf("%s/rpc", testServer.URL), strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"listDatabases","params":[]}`))
+			putPreflight, err := http.NewRequest("OPTIONS", fmt.Sprintf("%s/api/databases/active", testServer.URL), nil)
+			require.NoError(t, err)
+			putPreflight.Header.Set("Origin", allowed)
+			putPreflight.Header.Set("Access-Control-Request-Method", "PUT")
+			putPreflight.Header.Set("Access-Control-Request-Headers", "Content-Type")
+			putRes, err := client.Do(putPreflight)
+			require.NoError(t, err)
+			defer putRes.Body.Close()
+			assert.Equal(t, http.StatusNoContent, putRes.StatusCode)
+			assert.Equal(t, allowed, putRes.Header.Get("Access-Control-Allow-Origin"))
+			assert.Contains(t, putRes.Header.Get("Access-Control-Allow-Methods"), "PUT")
+
+			postReq, err := http.NewRequest(http.MethodPost, fmt.Sprintf("%s/rpc", testServer.URL), strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"getStats","params":[]}`))
 			require.NoError(t, err)
 			postReq.Header.Set("Content-Type", "application/json")
 			postReq.Header.Set("Origin", allowed)
@@ -362,27 +374,39 @@ func TestCORSHeaders(t *testing.T) {
 			defer res.Body.Close()
 			assert.Empty(t, res.Header.Get("Access-Control-Allow-Origin"))
 
-			// Even a simple text/plain POST without preflight must be blocked on /rpc.
-			postReq, err := http.NewRequest(http.MethodPost, fmt.Sprintf("%s/rpc", testServer.URL), strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"newDatabase","params":["pwned"]}`))
-			require.NoError(t, err)
-			postReq.Header.Set("Content-Type", "text/plain")
-			postReq.Header.Set("Origin", blocked)
-			postRes, err := client.Do(postReq)
-			require.NoError(t, err)
-			defer postRes.Body.Close()
-			assert.Equal(t, http.StatusForbidden, postRes.StatusCode)
+			// Even a simple text/plain POST without preflight must be blocked on /rpc and mutating /api/databases routes.
+			for _, tc := range []struct{ method, path, body string }{
+				{http.MethodPost, "/rpc", `{"jsonrpc":"2.0","id":1,"method":"clearTraces","params":[]}`},
+				{http.MethodPost, "/api/databases", `{"name":"pwned"}`},
+				{http.MethodPut, "/api/databases/active", `{"name":"pwned"}`},
+			} {
+				postReq, err := http.NewRequest(tc.method, testServer.URL+tc.path, strings.NewReader(tc.body))
+				require.NoError(t, err)
+				postReq.Header.Set("Content-Type", "text/plain")
+				postReq.Header.Set("Origin", blocked)
+				postRes, err := client.Do(postReq)
+				require.NoError(t, err)
+				postRes.Body.Close()
+				assert.Equal(t, http.StatusForbidden, postRes.StatusCode, "%s %s", tc.method, tc.path)
+			}
 		})
 	}
 
 	t.Run("blocks Sec-Fetch-Site cross-site without Origin", func(t *testing.T) {
-		postReq, err := http.NewRequest(http.MethodPost, fmt.Sprintf("%s/rpc", testServer.URL), strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"listDatabases","params":[]}`))
-		require.NoError(t, err)
-		postReq.Header.Set("Content-Type", "text/plain")
-		postReq.Header.Set("Sec-Fetch-Site", "cross-site")
-		postRes, err := client.Do(postReq)
-		require.NoError(t, err)
-		defer postRes.Body.Close()
-		assert.Equal(t, http.StatusForbidden, postRes.StatusCode)
+		for _, tc := range []struct{ method, path, body string }{
+			{http.MethodPost, "/rpc", `{"jsonrpc":"2.0","id":1,"method":"getStats","params":[]}`},
+			{http.MethodPost, "/api/databases", `{"name":"pwned"}`},
+			{http.MethodPut, "/api/databases/active", `{"name":"pwned"}`},
+		} {
+			postReq, err := http.NewRequest(tc.method, testServer.URL+tc.path, strings.NewReader(tc.body))
+			require.NoError(t, err)
+			postReq.Header.Set("Content-Type", "text/plain")
+			postReq.Header.Set("Sec-Fetch-Site", "cross-site")
+			postRes, err := client.Do(postReq)
+			require.NoError(t, err)
+			postRes.Body.Close()
+			assert.Equal(t, http.StatusForbidden, postRes.StatusCode, "%s %s", tc.method, tc.path)
+		}
 	})
 }
 

@@ -22,6 +22,9 @@ test.beforeEach(async ({ page }) => {
   await page.route('**/api/import-target/**', route =>
     route.fulfill({ json: null })
   )
+  await page.route('**/api/import-config', route =>
+    route.fulfill({ json: { otlpHttpPort: 54318 } })
+  )
   await routeTelemetry(page, async route => {
     const request = route.request().postDataJSON() as {
       id: number
@@ -30,13 +33,11 @@ test.beforeEach(async ({ page }) => {
     const result =
       request.method === 'getStats'
         ? stats
-        : request.method === 'getImportConfig'
-          ? { otlpHttpPort: 54318 }
-          : request.method === 'discoverTelemetry'
-            ? { rows: [], truncated: false }
-            : request.method === 'searchLogPage'
-              ? { total: 0, logs: [] }
-              : []
+        : request.method === 'discoverTelemetry'
+          ? { rows: [], truncated: false }
+          : request.method === 'searchLogPage'
+            ? { total: 0, logs: [] }
+            : []
     await route.fulfill({
       contentType: 'application/json',
       body: JSON.stringify({ jsonrpc: '2.0', id: request.id, result }),

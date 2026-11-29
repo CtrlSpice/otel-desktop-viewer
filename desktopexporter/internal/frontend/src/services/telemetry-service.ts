@@ -1,6 +1,6 @@
 import type { DatabaseList, Stats } from '@/types/api-types'
 import type { JsonStats } from '@/types/wire-types'
-import { callRPC, named } from './telemetry-request'
+import { callAppAPI, callRPC } from './telemetry-request'
 import { traceAPI } from './signals/trace-service'
 import { logAPI } from './signals/log-service'
 import { metricAPI } from './signals/metric-service'
@@ -65,28 +65,36 @@ export let telemetryAPI = {
   ...attributeSearchAPI,
   // Managed database sessions
   listDatabases: async (signal?: AbortSignal): Promise<DatabaseList> =>
-    callRPC<DatabaseList>('listDatabases', undefined, signal),
+    callAppAPI<DatabaseList>('/api/databases', { signal }),
 
   openDatabase: async (
     name: string,
     signal?: AbortSignal
   ): Promise<DatabaseList> =>
-    callRPC<DatabaseList>('openDatabase', named({ name }), signal),
+    callAppAPI<DatabaseList>('/api/databases/active', {
+      method: 'PUT',
+      body: JSON.stringify({ name }),
+      signal,
+    }),
 
   newDatabase: async (
     name: string,
     signal?: AbortSignal
   ): Promise<DatabaseList> =>
-    callRPC<DatabaseList>('newDatabase', named({ name }), signal),
+    callAppAPI<DatabaseList>('/api/databases', {
+      method: 'POST',
+      body: JSON.stringify({ name }),
+      signal,
+    }),
 
-  // Stats methods
+  // App config and stats methods
   getImportConfig: async (
     signal?: AbortSignal
   ): Promise<{ otlpHttpPort: number; otlpGrpcPort?: number }> => {
-    const config = await callRPC<{
+    const config = await callAppAPI<{
       otlpHttpPort: number
       otlpGrpcPort?: number
-    }>('getImportConfig', undefined, signal)
+    }>('/api/import-config', { signal })
     if (
       !Number.isInteger(config?.otlpHttpPort) ||
       config.otlpHttpPort < 1 ||

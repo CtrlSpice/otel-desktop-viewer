@@ -116,33 +116,6 @@ func dispatchedRPCMethods() []string {
 	return out
 }
 
-type stubDatabaseManager struct {
-	list DatabaseList
-}
-
-func (m *stubDatabaseManager) ListDatabases(context.Context) (DatabaseList, error) {
-	return m.list, nil
-}
-
-func (m *stubDatabaseManager) OpenDatabase(_ context.Context, name string) (DatabaseList, error) {
-	m.list.Active = name
-	for i := range m.list.Databases {
-		m.list.Databases[i].Active = m.list.Databases[i].Name == name
-	}
-	return m.list, nil
-}
-
-func (m *stubDatabaseManager) NewDatabase(_ context.Context, name string) (DatabaseList, error) {
-	m.list.Active = name
-	m.list.Databases = append(m.list.Databases, DatabaseEntry{
-		Name:       name,
-		SizeBytes:  4096,
-		ModifiedAt: "2026-11-26T18:00:00Z",
-		Active:     true,
-	})
-	return m.list, nil
-}
-
 func TestOpenRPCHTTPAndRPCDiscovery(t *testing.T) {
 	s, err := NewServer("localhost:0", 0, nil, zap.NewNop(), nil)
 	require.NoError(t, err)
@@ -304,56 +277,11 @@ func checkDiscoveryRows(t *testing.T, raw json.RawMessage, kind string) {
 	t.Fatalf("missing result schema for %s", kind)
 }
 
-func TestOpenRPCDatabaseAndDiscoveryWireSchemas(t *testing.T) {
+func TestOpenRPCDiscoveryWireSchemas(t *testing.T) {
 	h, _ := newRPCTestHandlerWithData(t)
-	h.SetDatabaseManager(&stubDatabaseManager{
-		list: DatabaseList{
-			Managed: true,
-			Active:  "current.duckdb",
-			Databases: []DatabaseEntry{
-				{Name: "current.duckdb", SizeBytes: 12288, ModifiedAt: "2026-11-26T17:00:00Z", Active: true},
-				{Name: "checkout.duckdb", SizeBytes: 24576, ModifiedAt: "2026-11-26T16:00:00Z", Active: false},
-			},
-		},
-	})
 
 	doc := apidoc.OpenRPCDocument()
 	schemas := doc["components"].(map[string]any)["schemas"].(map[string]any)
-	dbListProps := schemas["DatabaseList"].(map[string]any)["properties"].(map[string]any)
-	assert.NotContains(t, dbListProps, "directory", "DatabaseList schema must not expose local filesystem paths")
-
-	methodFor := func(name string) apidoc.RPCMethodDescription {
-		for _, m := range doc["methods"].([]apidoc.RPCMethodDescription) {
-			if m.Name == name {
-				return m
-			}
-		}
-		t.Fatalf("missing OpenRPC method %s", name)
-		return apidoc.RPCMethodDescription{}
-	}
-	for _, name := range []string{"openDatabase", "newDatabase"} {
-		m := methodFor(name)
-		require.Len(t, m.Params, 1)
-		assert.Equal(t, "name", m.Params[0].Name)
-		assert.NotEmpty(t, m.Params[0].Description)
-		assert.Equal(t, 1, m.Params[0].Schema["minLength"])
-	}
-	for _, tc := range []struct {
-		method string
-		params any
-	}{
-		{"listDatabases", []any{}},
-		{"openDatabase", map[string]any{"name": "checkout.duckdb"}},
-		{"newDatabase", []any{"incident.duckdb"}},
-	} {
-		got, err := h.Handle(t.Context(), createRPCRequest(tc.method, tc.params))
-		require.NoError(t, err)
-		encoded, err := json.Marshal(got)
-		require.NoError(t, err)
-		var decoded any
-		require.NoError(t, rpc.DecodeParams(encoded, &decoded))
-		require.NoError(t, checkRPCWireSchema(methodFor(tc.method).Result.Schema, decoded, schemas))
-	}
 
 	// Verify discovery row schemas across discovery kinds and home-values/home-value.
 	servicesRes, err := h.Handle(t.Context(), createRPCRequest("discoverTelemetry", map[string]any{
@@ -528,7 +456,6 @@ func TestOpenRPCExamplesExecuteExactly(t *testing.T) {
 
 func TestOpenRPCSchemasMatchPopulatedWireResults(t *testing.T) {
 	handler, _ := newRPCTestHandlerWithData(t)
-	handler.SetOTLPHTTPPort(4318)
 	result, err := handler.Handle(context.Background(), createRPCRequest("query", []any{`select m.id::varchar, s.id::varchar, l.id::varchar, (select ref from search_services limit 1)
 		from metrics m join metric_series s on s.metric_id = m.id cross join logs l limit 1`}))
 	require.NoError(t, err)
@@ -570,9 +497,7 @@ func TestOpenRPCSchemasMatchPopulatedWireResults(t *testing.T) {
 		{"searchAttributeMatches", []any{"pumpkin", "traces", "resource", []string{"attributes", "service.name"}, "string"}},
 		{"getServiceLabels", []any{refs.Rows[0][3]}},
 		{"getStats", []any{}},
-		{"listDatabases", []any{}},
 		{"getTraceSpanCount", []any{testOpenRPCTraceID}},
-		{"getImportConfig", []any{}},
 		// Mutations run last against this test-owned store only.
 		{"deleteMetric", []any{metricRef}},
 		{"deleteSpansByTraceID", []any{testOpenRPCTraceID}},

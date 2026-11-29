@@ -144,8 +144,6 @@ func TestEveryMethodHasParamNames(t *testing.T) {
 		"clearTraces":  true, "clearLogs": true, "clearMetrics": true,
 		"getStats":                      true,
 		"getServiceCount":               true,
-		"getImportConfig":               true,
-		"listDatabases":                 true,
 		"getTraceAttributeDefinitions":  true,
 		"getLogAttributeDefinitions":    true,
 		"getMetricAttributeDefinitions": true,

@@ -74,6 +74,69 @@ func OpenAPIDocument() map[string]any {
 			}},
 		})},
 	}}
+	boolean := map[string]any{"type": "boolean"}
+	integer := map[string]any{"type": "integer"}
+	databaseEntry := map[string]any{
+		"type": "object", "required": []string{"name", "sizeBytes", "modifiedAt", "active"},
+		"properties": map[string]any{"name": text, "sizeBytes": integer, "modifiedAt": text, "active": boolean},
+	}
+	databaseList := map[string]any{
+		"type": "object", "required": []string{"managed", "active", "databases"},
+		"properties": map[string]any{"managed": boolean, "active": text, "databases": map[string]any{"type": "array", "items": databaseEntry}},
+	}
+	databaseNameBody := map[string]any{"required": true, "content": map[string]any{"application/json": map[string]any{
+		"schema": map[string]any{"type": "object", "required": []string{"name"}, "additionalProperties": false,
+			"properties": map[string]any{"name": map[string]any{"type": "string", "minLength": 1}}},
+	}}}
+	paths["/api/import-config"] = map[string]any{"get": map[string]any{
+		"operationId": "importConfig", "summary": "Find OTLP receiver ports used for import", "tags": []string{"Viewer UI"},
+		"responses": map[string]any{
+			"200": apiResponse("Configured OTLP receiver ports; Cache-Control: no-store.", "application/json", map[string]any{
+				"type": "object", "required": []string{"otlpHttpPort"},
+				"properties": map[string]any{"otlpHttpPort": integer, "otlpGrpcPort": integer},
+			}),
+			"503": apiResponse("OTLP HTTP import is not configured.", "text/plain", text),
+		},
+	}}
+	paths["/api/databases"] = map[string]any{
+		"get": map[string]any{
+			"operationId": "listDatabases", "summary": "List managed session databases and report the active capture", "tags": []string{"Viewer UI"},
+			"description": "In external --db mode, managed is false and databases is empty.",
+			"responses": map[string]any{
+				"200": apiResponse("Managed session status and file list; Cache-Control: no-store.", "application/json", databaseList),
+				"500": apiResponse("Listing managed databases failed.", "text/plain", text),
+			},
+		},
+		"post": map[string]any{
+			"operationId": "newDatabase", "summary": "Create a new managed session database and switch collection to it", "tags": []string{"Viewer UI"},
+			"description": "Appends .duckdb when omitted and refuses to overwrite an existing file.",
+			"requestBody": databaseNameBody,
+			"responses": map[string]any{
+				"201": apiResponse("Updated session list after creating and activating the database; Cache-Control: no-store.", "application/json", databaseList),
+				"400": apiResponse("Invalid session name or JSON request.", "text/plain", text),
+				"403": apiResponse("Cross-origin request blocked.", "text/plain", text),
+				"409": apiResponse("Database already exists, or session switching is unsupported.", "text/plain", text),
+				"413": apiResponse("Request body exceeds 1 MiB.", "text/plain", text),
+				"500": apiResponse("Database creation failed.", "text/plain", text),
+			},
+		},
+	}
+	paths["/api/databases/active"] = map[string]any{"put": map[string]any{
+		"operationId": "openDatabase", "summary": "Switch the viewer to an existing managed session database", "tags": []string{"Viewer UI"},
+		"description": "Checkpoints and closes the active capture before opening the selected .duckdb file.",
+		"requestBody": databaseNameBody,
+		"responses": map[string]any{
+			"200": apiResponse("Updated session list after switching active database; Cache-Control: no-store.", "application/json", databaseList),
+			"400": apiResponse("Invalid session name or JSON request.", "text/plain", text),
+			"403": apiResponse("Cross-origin request blocked.", "text/plain", text),
+			"404": apiResponse("Database not found.", "text/plain", text),
+			"408": apiResponse("Request canceled.", "text/plain", text),
+			"409": apiResponse("Database switching is only available in managed session mode.", "text/plain", text),
+			"413": apiResponse("Request body exceeds 1 MiB.", "text/plain", text),
+			"422": apiResponse("Database schema is incompatible with this viewer.", "text/plain", text),
+			"500": apiResponse("Database switch failed.", "text/plain", text),
+		},
+	}}
 	paths["/api/changes"] = map[string]any{"get": map[string]any{
 		"operationId": "committedChanges", "summary": "Watch for database changes that require a refresh", "tags": []string{"Viewer UI"},
 		"description": "Each connection starts with the current process-local revision (decimal). Rerun queries after reconnecting. One event can cover several writes; it cannot identify an import or confirm completion.",

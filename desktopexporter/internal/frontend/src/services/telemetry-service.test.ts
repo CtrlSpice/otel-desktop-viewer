@@ -39,16 +39,30 @@ afterEach(() => {
   vi.restoreAllMocks()
 })
 
+function stubJsonResponse(payload: unknown, status = 200) {
+  vi.stubGlobal(
+    'fetch',
+    vi.fn(async () => ({
+      ok: status >= 200 && status < 300,
+      status,
+      json: async () => payload,
+      text: async () =>
+        typeof payload === 'string' ? payload : JSON.stringify(payload),
+    }))
+  )
+}
+
 describe('file-import endpoint discovery', () => {
-  it('reads the configured OTLP port through RPC', async () => {
-    stubRpcResult({ otlpHttpPort: 54318, otlpGrpcPort: 54317 })
+  it('reads the configured OTLP port through /api/import-config', async () => {
+    stubJsonResponse({ otlpHttpPort: 54318, otlpGrpcPort: 54317 })
     expect(await telemetryAPI.getImportConfig()).toEqual({
       otlpHttpPort: 54318,
       otlpGrpcPort: 54317,
     })
-    expect(
-      JSON.parse(vi.mocked(fetch).mock.calls[0][1]!.body as string).method
-    ).toBe('getImportConfig')
+    expect(fetch).toHaveBeenCalledWith(
+      '/api/import-config',
+      expect.objectContaining({ method: 'GET' })
+    )
   })
 
   it.each([
@@ -58,7 +72,7 @@ describe('file-import endpoint discovery', () => {
     { otlpHttpPort: '4318' },
     { otlpHttpPort: 65536 },
   ])('rejects unusable endpoint config %j', async config => {
-    stubRpcResult(config)
+    stubJsonResponse(config)
     await expect(telemetryAPI.getImportConfig()).rejects.toThrow(
       'invalid OTLP HTTP port'
     )
@@ -67,12 +81,19 @@ describe('file-import endpoint discovery', () => {
   it.each([0, '4317', 65536, null])(
     'rejects invalid gRPC port %j',
     async otlpGrpcPort => {
-      stubRpcResult({ otlpHttpPort: 4318, otlpGrpcPort })
+      stubJsonResponse({ otlpHttpPort: 4318, otlpGrpcPort })
       await expect(telemetryAPI.getImportConfig()).rejects.toThrow(
         'invalid OTLP gRPC port'
       )
     }
   )
+
+  it('surfaces plain-text HTTP errors from /api/* routes', async () => {
+    stubJsonResponse('OTLP HTTP import is not configured\n', 503)
+    await expect(telemetryAPI.getImportConfig()).rejects.toThrow(
+      'OTLP HTTP import is not configured'
+    )
+  })
 })
 
 describe('JSON-RPC response identity', () => {
@@ -277,20 +298,26 @@ describe('request cancellation', () => {
 
   it.each([
     [
-      'listDatabases',
+      'GET /api/databases',
+      '/api/databases',
+      'GET',
       (signal: AbortSignal) => telemetryAPI.listDatabases(signal),
     ],
     [
-      'openDatabase',
+      'PUT /api/databases/active',
+      '/api/databases/active',
+      'PUT',
       (signal: AbortSignal) => telemetryAPI.openDatabase('a.duckdb', signal),
     ],
     [
-      'newDatabase',
+      'POST /api/databases',
+      '/api/databases',
+      'POST',
       (signal: AbortSignal) => telemetryAPI.newDatabase('fresh', signal),
     ],
   ] as const)(
-    'forwards cancellation through %s over JSON-RPC',
-    async (_method, invoke) => {
+    'forwards cancellation through %s',
+    async (_label, url, method, invoke) => {
       const fetch = vi
         .fn()
         .mockRejectedValue(new DOMException('aborted', 'AbortError'))
@@ -300,8 +327,8 @@ describe('request cancellation', () => {
         RequestAbortedError
       )
       expect(fetch).toHaveBeenCalledWith(
-        '/rpc',
-        expect.objectContaining({ signal: controller.signal })
+        url,
+        expect.objectContaining({ method, signal: controller.signal })
       )
     }
   )
@@ -369,16 +396,6 @@ describe('request parameters', () => {
       'deleteMetric',
       () => telemetryAPI.deleteMetric('s1'),
       { metricRef: 's1' },
-    ],
-    [
-      'openDatabase',
-      () => telemetryAPI.openDatabase('incident.duckdb'),
-      { name: 'incident.duckdb' },
-    ],
-    [
-      'newDatabase',
-      () => telemetryAPI.newDatabase('after-dinner'),
-      { name: 'after-dinner' },
     ],
   ] as const
 
@@ -631,7 +648,6 @@ describe('request parameters', () => {
     ['clearTraces', () => telemetryAPI.clearTraces()],
     ['clearLogs', () => telemetryAPI.clearLogs()],
     ['clearMetrics', () => telemetryAPI.clearMetrics()],
-    ['listDatabases', () => telemetryAPI.listDatabases()],
   ])('%s sends no arguments', async (method, invoke) => {
     const sent = captureRequest()
     await invoke().catch(() => {})
@@ -640,6 +656,44 @@ describe('request parameters', () => {
     if (method.endsWith('AttributeDefinitions'))
       expect(request.params).toEqual({})
     else expect('params' in request).toBe(false)
+  })
+
+  it('sends managed database operations to /api/databases routes', async () => {
+    const calls: Array<{ url: string; init: RequestInit }> = []
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string, init: RequestInit = {}) => {
+        calls.push({ url, init })
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({ managed: true, active: 'a', databases: [] }),
+        }
+      })
+    )
+
+    await telemetryAPI.listDatabases()
+    await telemetryAPI.openDatabase('incident.duckdb')
+    await telemetryAPI.newDatabase('after-dinner')
+
+    expect(calls[0]).toMatchObject({
+      url: '/api/databases',
+      init: { method: 'GET' },
+    })
+    expect(calls[1]).toMatchObject({
+      url: '/api/databases/active',
+      init: {
+        method: 'PUT',
+        body: JSON.stringify({ name: 'incident.duckdb' }),
+      },
+    })
+    expect(calls[2]).toMatchObject({
+      url: '/api/databases',
+      init: {
+        method: 'POST',
+        body: JSON.stringify({ name: 'after-dinner' }),
+      },
+    })
   })
 
   it.each([

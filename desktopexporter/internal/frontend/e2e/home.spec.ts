@@ -31,6 +31,9 @@ test('Home service nodes retain card controls and keep incoming imports out of t
     lastSeen: '1792692000000000000',
   }))
 
+  await page.route('**/api/import-config', route =>
+    route.fulfill({ json: { otlpHttpPort: 54318 } })
+  )
   await routeTelemetry(page, async route => {
     const { id, method, params } = route.request().postDataJSON()
     const result = (() => {
@@ -39,7 +42,6 @@ test('Home service nodes retain card controls and keep incoming imports out of t
         return services.length
       }
       if (method === 'searchLogPage') return { total: 0, logs: [] }
-      if (method === 'getImportConfig') return { otlpHttpPort: 54318 }
       if (method === 'getStats')
         return {
           storage: { sizeBytes: 4096, maxSizeBytes: 0 },

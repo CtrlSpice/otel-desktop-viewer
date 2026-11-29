@@ -77,6 +77,9 @@ const NATIVE_NEUTRALS = {
 } as const
 
 async function interceptRpc(page: Page): Promise<void> {
+  await page.route('**/api/import-config', route =>
+    route.fulfill({ json: { otlpHttpPort: 4318 } })
+  )
   await routeTelemetry(page, async route => {
     // SAFETY: This page's /rpc requests come from callRPC, which supplies a
     // numeric request-correlation id and a string method.
@@ -92,22 +95,16 @@ async function interceptRpc(page: Page): Promise<void> {
                 id: request.id,
                 result: { rows: [], truncated: false },
               }
-            : request.method === 'getImportConfig'
-              ? {
+            : EMPTY_LIST_METHODS.has(request.method)
+              ? { jsonrpc: '2.0', id: request.id, result: [] }
+              : {
                   jsonrpc: '2.0',
                   id: request.id,
-                  result: { otlpHttpPort: 4318 },
+                  error: {
+                    code: -32601,
+                    message: `No accessibility-test fixture for ${request.method}`,
+                  },
                 }
-              : EMPTY_LIST_METHODS.has(request.method)
-                ? { jsonrpc: '2.0', id: request.id, result: [] }
-                : {
-                    jsonrpc: '2.0',
-                    id: request.id,
-                    error: {
-                      code: -32601,
-                      message: `No accessibility-test fixture for ${request.method}`,
-                    },
-                  }
 
     await route.fulfill({
       status: 200,
