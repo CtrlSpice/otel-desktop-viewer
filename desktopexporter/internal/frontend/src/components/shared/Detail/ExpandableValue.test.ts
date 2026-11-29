@@ -122,6 +122,91 @@ describe('ExpandableValue', () => {
     expect(clamped()).toBe(true)
   })
 
+  it('distinguishes plain strings, scalar kinds, double edges, and nested containers', async () => {
+    setClipped(true)
+    const value = 'a'.repeat(500)
+    const { container, rerender } = render(ExpandableValueHarness, {
+      value,
+      identity: value,
+    })
+    await tick()
+    const clamped = () =>
+      !!container.querySelector('.detail-pair__value--clamped')
+    const expand = async () => {
+      expect(clamped()).toBe(true)
+      screen.getByRole('button', { name: 'Show more' }).click()
+      await tick()
+      expect(clamped()).toBe(false)
+    }
+
+    const transitions: AttributeValue[] = [
+      { kind: 'string', value },
+      { kind: 'string', value: '1' },
+      { kind: 'int64', value: 1n },
+      { kind: 'double', value: 1 },
+      { kind: 'bytes', value: '1' },
+      { kind: 'double', value: Number.NaN },
+      { kind: 'double', value: -0 },
+      { kind: 'double', value: 0 },
+      { kind: 'double', value: Number.POSITIVE_INFINITY },
+      { kind: 'double', value: Number.NEGATIVE_INFINITY },
+      { kind: 'array', value: [{ kind: 'int64', value: 1n }] },
+      { kind: 'array', value: [{ kind: 'double', value: 1 }] },
+      { kind: 'array', value: [{ kind: 'string', value: 'NaN' }] },
+      { kind: 'array', value: [{ kind: 'double', value: Number.NaN }] },
+      {
+        kind: 'map',
+        value: [{ key: 'n', value: { kind: 'int64', value: 1n } }],
+      },
+      {
+        kind: 'map',
+        value: [{ key: 'n', value: { kind: 'double', value: 1 } }],
+      },
+    ]
+
+    for (const next of transitions) {
+      await expand()
+      await rerender({ value, identity: next })
+      await tick()
+      expect(clamped()).toBe(true)
+    }
+  })
+
+  it('tracks lazy containers by object identity without materialising value', async () => {
+    setClipped(true)
+    const value = 'a'.repeat(500)
+    const makeLazyArray = (): AttributeValue => ({
+      kind: 'array',
+      childCount: 1000,
+      childAt: () => ({ kind: 'int64', value: 1n }),
+      get value(): AttributeValue[] {
+        throw new Error('lazy array value must not be accessed')
+      },
+    })
+    const lazyOne = makeLazyArray()
+    const lazyTwo = makeLazyArray()
+
+    const { container, rerender } = render(ExpandableValueHarness, {
+      value,
+      identity: lazyOne,
+    })
+    await tick()
+    const clamped = () =>
+      !!container.querySelector('.detail-pair__value--clamped')
+
+    screen.getByRole('button', { name: 'Show more' }).click()
+    await tick()
+    expect(clamped()).toBe(false)
+
+    await rerender({ value, identity: lazyOne })
+    await tick()
+    expect(clamped()).toBe(false)
+
+    await rerender({ value, identity: lazyTwo })
+    await tick()
+    expect(clamped()).toBe(true)
+  })
+
   // Clicking between spans should not leave a field open from the previous one:
   // the same field on the next span is a different question.
   it('collapses again when the value changes', async () => {
