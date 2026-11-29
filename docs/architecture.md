@@ -180,7 +180,12 @@ The server delegates protocol work to three subpackages:
   and [`query.go`](../desktopexporter/internal/server/rpc/query.go)).
 - [`server`](../desktopexporter/internal/server/) also handles viewer app
   controls (`/api/features`, `/api/import-config`, `/api/databases`,
-  `/api/databases/active`, `/api/changes`, `/api/import-target/{signal}`).
+  `/api/databases/active`, `/api/settings`, `/api/changes`,
+  `/api/import-target/{signal}`).
+- [`internal/settings`](../internal/settings/) resolves startup settings with
+  `default -> file -> flag` precedence from `settings/settings.json` inside the
+  private app-data directory. Saved changes take effect after restarting the
+  viewer.
 - [`server/apidoc`](../desktopexporter/internal/server/apidoc/) builds and
   serves `/openrpc.json`, `/openapi.json`, and `/llms.txt`.
 - [`server/evals`](../desktopexporter/internal/server/evals/) owns the HTTP
@@ -193,6 +198,7 @@ The server delegates protocol work to three subpackages:
 | `POST /rpc` | Telemetry JSON-RPC for the CLI and frontend. |
 | `GET /api/import-config` | OTLP receiver port discovery for CLI and UI imports. |
 | `GET / POST /api/databases`, `PUT /api/databases/active` | Managed session database listing, creation, and switching. |
+| `GET / PUT /api/settings` | Running, saved, and default startup settings plus restart state. |
 | `GET /api/features`, `GET /api/changes`, `POST /api/import-target/{signal}` | Build features, live change SSE stream, and import destination lookup. |
 | `GET /export/{signal}/{id}` | OTLP JSON downloads. |
 | `GET /` | Frontend files, with fallback for client-side routes. |

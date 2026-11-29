@@ -2,8 +2,9 @@ package duckdbextension
 
 import (
 	"fmt"
-	"strconv"
 	"strings"
+
+	"github.com/CtrlSpice/otel-desktop-viewer/internal/settings"
 )
 
 // Config holds settings for the shared DuckDB store and viewer.
@@ -39,6 +40,18 @@ type Config struct {
 	// distinguishes "disabled"/"" from the rest -- the ingest-suppressing
 	// "self" mode is exporter behavior.
 	Telemetry string `mapstructure:"telemetry"`
+
+	// SettingsFile overrides the settings.json file path exposed via /api/settings.
+	SettingsFile string `mapstructure:"settings_file"`
+
+	// OpenBrowser records the startup open-browser value resolved by the CLI.
+	OpenBrowser *bool `mapstructure:"open_browser"`
+
+	// SelfTelemetryEndpoint records the resolved self-telemetry endpoint for /api/settings.
+	SelfTelemetryEndpoint string `mapstructure:"self_telemetry_target"`
+
+	// SettingSources records the per-field startup source ("default", "file", or "flag").
+	SettingSources map[string]string `mapstructure:"setting_sources"`
 }
 
 // Telemetry modes. Shared vocabulary with the desktop exporter's config.
@@ -100,48 +113,18 @@ func (cfg *Config) Validate() error {
 		return fmt.Errorf("invalid telemetry %q: expected %q, %q, or %q",
 			cfg.Telemetry, TelemetryDisabled, TelemetryEnabled, TelemetrySelf)
 	}
+	if cfg.SettingsFile != "" && strings.TrimSpace(cfg.SettingsFile) == "" {
+		return fmt.Errorf("invalid settings_file %q: path cannot be blank", cfg.SettingsFile)
+	}
+	for field, source := range cfg.SettingSources {
+		if !settings.ValidSource(settings.Source(source)) {
+			return fmt.Errorf("invalid setting source %q for %s", source, field)
+		}
+	}
 
 	return nil
 }
 
-// parseByteSize converts a human-readable size string ("512MB", "2GB", "0")
-// into a byte count. Units are binary (KB = 1024 bytes) and case-insensitive;
-// a bare number is taken as bytes. An empty string returns -1, meaning
-// "unset: apply the mode-dependent default".
 func parseByteSize(s string) (int64, error) {
-	s = strings.TrimSpace(s)
-	if s == "" {
-		return -1, nil
-	}
-
-	units := []struct {
-		suffix     string
-		multiplier int64
-	}{
-		{"TB", 1 << 40},
-		{"GB", 1 << 30},
-		{"MB", 1 << 20},
-		{"KB", 1 << 10},
-		{"B", 1},
-	}
-
-	upper := strings.ToUpper(s)
-	multiplier := int64(1)
-	digits := upper
-	for _, u := range units {
-		if strings.HasSuffix(upper, u.suffix) {
-			multiplier = u.multiplier
-			digits = strings.TrimSpace(strings.TrimSuffix(upper, u.suffix))
-			break
-		}
-	}
-
-	value, err := strconv.ParseInt(digits, 10, 64)
-	if err != nil {
-		return 0, fmt.Errorf("expected a size like 512MB or 2GB: %w", err)
-	}
-	if value < 0 {
-		return 0, fmt.Errorf("size must not be negative")
-	}
-	return value * multiplier, nil
+	return settings.ParseByteSize(s)
 }

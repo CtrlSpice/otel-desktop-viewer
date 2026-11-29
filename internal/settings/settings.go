@@ -1,0 +1,484 @@
+package settings
+
+import (
+	"errors"
+	"fmt"
+	"net"
+	"strings"
+	"unicode"
+)
+
+// ErrInvalidSettings indicates a caller or settings file supplied invalid startup settings.
+var ErrInvalidSettings = errors.New("invalid settings")
+
+// Source identifies where a running setting value came from.
+type Source string
+
+const (
+	SourceDefault Source = "default"
+	SourceFile    Source = "file"
+	SourceFlag    Source = "flag"
+)
+
+// ValidSource reports whether s is a recognized setting source value.
+func ValidSource(s Source) bool {
+	switch s {
+	case SourceDefault, SourceFile, SourceFlag:
+		return true
+	default:
+		return false
+	}
+}
+
+// Values holds the resolved startup settings used when launching the viewer.
+type Values struct {
+	Host                  string `json:"host"`
+	HTTPPort              int    `json:"httpPort"`
+	GRPCPort              int    `json:"grpcPort"`
+	BrowserPort           int    `json:"browserPort"`
+	OpenBrowser           bool   `json:"openBrowser"`
+	DBMaxSize             string `json:"dbMaxSize"`
+	SelfTelemetryEndpoint string `json:"selfTelemetryEndpoint"`
+}
+
+// FileValues holds optional saved overrides stored in settings.json.
+// Nil fields inherit the built-in default or active CLI flag.
+type FileValues struct {
+	Host                  *string `json:"host,omitempty"`
+	HTTPPort              *int    `json:"httpPort,omitempty"`
+	GRPCPort              *int    `json:"grpcPort,omitempty"`
+	BrowserPort           *int    `json:"browserPort,omitempty"`
+	OpenBrowser           *bool   `json:"openBrowser,omitempty"`
+	DBMaxSize             *string `json:"dbMaxSize,omitempty"`
+	SelfTelemetryEndpoint *string `json:"selfTelemetryEndpoint,omitempty"`
+}
+
+// Overrides holds optional CLI flag overrides passed on process launch.
+type Overrides struct {
+	Host                  *string
+	HTTPPort              *int
+	GRPCPort              *int
+	BrowserPort           *int
+	OpenBrowser           *bool
+	DBMaxSize             *string
+	SelfTelemetryEndpoint *string
+}
+
+// Sources records the active source ("default", "file", or "flag") for each setting.
+type Sources struct {
+	Host                  Source `json:"host"`
+	HTTPPort              Source `json:"httpPort"`
+	GRPCPort              Source `json:"grpcPort"`
+	BrowserPort           Source `json:"browserPort"`
+	OpenBrowser           Source `json:"openBrowser"`
+	DBMaxSize             Source `json:"dbMaxSize"`
+	SelfTelemetryEndpoint Source `json:"selfTelemetryEndpoint"`
+}
+
+// Resolved pairs effective startup values with saved overrides, defaults, and sources.
+type Resolved struct {
+	Effective Values
+	Saved     FileValues
+	Defaults  Values
+	Sources   Sources
+}
+
+// Snapshot is the HTTP API representation returned by GET and PUT /api/settings.
+type Snapshot struct {
+	Effective             Values     `json:"effective"`
+	Saved                 FileValues `json:"saved"`
+	Defaults              Values     `json:"defaults"`
+	Sources               Sources    `json:"sources"`
+	RestartRequired       bool       `json:"restartRequired"`
+	RestartRequiredFields []string   `json:"restartRequiredFields"`
+}
+
+// Defaults returns the built-in viewer startup defaults.
+func Defaults() Values {
+	return Values{
+		Host:                  "localhost",
+		HTTPPort:              4318,
+		GRPCPort:              4317,
+		BrowserPort:           8000,
+		OpenBrowser:           true,
+		DBMaxSize:             DefaultDBMaxSize,
+		SelfTelemetryEndpoint: "",
+	}
+}
+
+// DefaultSources returns Sources with every field set to SourceDefault.
+func DefaultSources() Sources {
+	return Sources{
+		Host:                  SourceDefault,
+		HTTPPort:              SourceDefault,
+		GRPCPort:              SourceDefault,
+		BrowserPort:           SourceDefault,
+		OpenBrowser:           SourceDefault,
+		DBMaxSize:             SourceDefault,
+		SelfTelemetryEndpoint: SourceDefault,
+	}
+}
+
+// ToMap returns Sources keyed by JSON field name for collector confmap serialization.
+func (s Sources) ToMap() map[string]string {
+	return map[string]string{
+		"host":                  string(s.Host),
+		"httpPort":              string(s.HTTPPort),
+		"grpcPort":              string(s.GRPCPort),
+		"browserPort":           string(s.BrowserPort),
+		"openBrowser":           string(s.OpenBrowser),
+		"dbMaxSize":             string(s.DBMaxSize),
+		"selfTelemetryEndpoint": string(s.SelfTelemetryEndpoint),
+	}
+}
+
+// SourcesFromMap reconstructs Sources from map entries, falling back to SourceDefault.
+func SourcesFromMap(m map[string]string) Sources {
+	pick := func(key string) Source {
+		s := Source(m[key])
+		if ValidSource(s) {
+			return s
+		}
+		return SourceDefault
+	}
+	return Sources{
+		Host:                  pick("host"),
+		HTTPPort:              pick("httpPort"),
+		GRPCPort:              pick("grpcPort"),
+		BrowserPort:           pick("browserPort"),
+		OpenBrowser:           pick("openBrowser"),
+		DBMaxSize:             pick("dbMaxSize"),
+		SelfTelemetryEndpoint: pick("selfTelemetryEndpoint"),
+	}
+}
+
+// NormalizeFileValues returns a deep copy of v with trimmed string pointers.
+func NormalizeFileValues(v FileValues) FileValues {
+	return FileValues{
+		Host:                  cloneTrimmedStringPtr(v.Host),
+		HTTPPort:              cloneIntPtr(v.HTTPPort),
+		GRPCPort:              cloneIntPtr(v.GRPCPort),
+		BrowserPort:           cloneIntPtr(v.BrowserPort),
+		OpenBrowser:           cloneBoolPtr(v.OpenBrowser),
+		DBMaxSize:             cloneTrimmedStringPtr(v.DBMaxSize),
+		SelfTelemetryEndpoint: cloneTrimmedStringPtr(v.SelfTelemetryEndpoint),
+	}
+}
+
+// ValidateFileValues checks any non-nil fields in v.
+func ValidateFileValues(v FileValues) error {
+	if v.Host != nil {
+		if err := validateHost(*v.Host); err != nil {
+			return err
+		}
+	}
+	if err := validateOptionalPort("httpPort", v.HTTPPort); err != nil {
+		return err
+	}
+	if err := validateOptionalPort("grpcPort", v.GRPCPort); err != nil {
+		return err
+	}
+	if err := validateOptionalPort("browserPort", v.BrowserPort); err != nil {
+		return err
+	}
+	if v.DBMaxSize != nil {
+		if err := validateDBMaxSize(*v.DBMaxSize); err != nil {
+			return err
+		}
+	}
+	if v.SelfTelemetryEndpoint != nil {
+		if err := validateEndpoint(*v.SelfTelemetryEndpoint); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// ValidateValues checks all resolved concrete startup settings.
+func ValidateValues(v Values) error {
+	if err := validateHost(v.Host); err != nil {
+		return err
+	}
+	if err := validatePort("httpPort", v.HTTPPort); err != nil {
+		return err
+	}
+	if err := validatePort("grpcPort", v.GRPCPort); err != nil {
+		return err
+	}
+	if err := validatePort("browserPort", v.BrowserPort); err != nil {
+		return err
+	}
+	if v.HTTPPort == v.GRPCPort || v.HTTPPort == v.BrowserPort || v.GRPCPort == v.BrowserPort {
+		return fmt.Errorf("%w: httpPort, grpcPort, and browserPort must be distinct", ErrInvalidSettings)
+	}
+	if err := validateDBMaxSize(v.DBMaxSize); err != nil {
+		return err
+	}
+	return validateEndpoint(v.SelfTelemetryEndpoint)
+}
+
+// Resolve computes effective settings with default -> file -> flag precedence and validates the result.
+func Resolve(saved FileValues, flags Overrides) (Resolved, error) {
+	normalized := NormalizeFileValues(saved)
+	if err := ValidateFileValues(normalized); err != nil {
+		return Resolved{}, err
+	}
+
+	defaults := Defaults()
+	effective := defaults
+	sources := DefaultSources()
+
+	applyFile(&effective, &sources, normalized)
+	applyFlags(&effective, &sources, flags, defaults)
+
+	effective.Host = strings.TrimSpace(effective.Host)
+	effective.DBMaxSize = strings.TrimSpace(effective.DBMaxSize)
+	effective.SelfTelemetryEndpoint = strings.TrimSpace(effective.SelfTelemetryEndpoint)
+
+	if err := ValidateValues(effective); err != nil {
+		return Resolved{}, err
+	}
+
+	return Resolved{
+		Effective: effective,
+		Saved:     normalized,
+		Defaults:  defaults,
+		Sources:   sources,
+	}, nil
+}
+
+// RestartRequiredFields reports which settings in currentSaved differ from the running process.
+func RestartRequiredFields(running Values, sources Sources, startupSaved, currentSaved FileValues) []string {
+	defaults := Defaults()
+	next := defaults
+	nextSources := DefaultSources()
+	normCurrent := NormalizeFileValues(currentSaved)
+	normStartup := NormalizeFileValues(startupSaved)
+	applyFile(&next, &nextSources, normCurrent)
+
+	runningHost := strings.TrimSpace(running.Host)
+	runningSize := strings.TrimSpace(running.DBMaxSize)
+	if runningSize == "" {
+		runningSize = defaults.DBMaxSize
+	}
+	runningEndpoint := strings.TrimSpace(running.SelfTelemetryEndpoint)
+
+	changed := make([]string, 0, 7)
+	check := func(name string, src Source, sameAsRunning, sameSavedAsStartup bool) {
+		if sameAsRunning {
+			return
+		}
+		if src == SourceFlag && sameSavedAsStartup {
+			return
+		}
+		changed = append(changed, name)
+	}
+
+	check("host", sources.Host, runningHost == next.Host, equalStringPtr(normStartup.Host, normCurrent.Host))
+	check("httpPort", sources.HTTPPort, running.HTTPPort == next.HTTPPort, equalIntPtr(normStartup.HTTPPort, normCurrent.HTTPPort))
+	check("grpcPort", sources.GRPCPort, running.GRPCPort == next.GRPCPort, equalIntPtr(normStartup.GRPCPort, normCurrent.GRPCPort))
+	check("browserPort", sources.BrowserPort, running.BrowserPort == next.BrowserPort, equalIntPtr(normStartup.BrowserPort, normCurrent.BrowserPort))
+	check("openBrowser", sources.OpenBrowser, running.OpenBrowser == next.OpenBrowser, equalBoolPtr(normStartup.OpenBrowser, normCurrent.OpenBrowser))
+	check("dbMaxSize", sources.DBMaxSize, equalDBMaxSize(runningSize, next.DBMaxSize), equalDBMaxSizePtr(normStartup.DBMaxSize, normCurrent.DBMaxSize))
+	check("selfTelemetryEndpoint", sources.SelfTelemetryEndpoint, runningEndpoint == next.SelfTelemetryEndpoint, equalStringPtr(normStartup.SelfTelemetryEndpoint, normCurrent.SelfTelemetryEndpoint))
+
+	return changed
+}
+
+// Endpoint parses net.JoinHostPort safely for running extension configs.
+func SplitEndpoint(endpoint, defaultHost string, defaultPort int) (string, int) {
+	host, portStr, err := net.SplitHostPort(endpoint)
+	if err != nil {
+		return defaultHost, defaultPort
+	}
+	var port int
+	if _, scanErr := fmt.Sscanf(portStr, "%d", &port); scanErr != nil || port < 1 || port > 65535 {
+		port = defaultPort
+	}
+	host = strings.TrimSpace(host)
+	if host == "" {
+		host = defaultHost
+	}
+	return host, port
+}
+
+func applyFile(effective *Values, sources *Sources, saved FileValues) {
+	if saved.Host != nil {
+		effective.Host = *saved.Host
+		sources.Host = SourceFile
+	}
+	if saved.HTTPPort != nil {
+		effective.HTTPPort = *saved.HTTPPort
+		sources.HTTPPort = SourceFile
+	}
+	if saved.GRPCPort != nil {
+		effective.GRPCPort = *saved.GRPCPort
+		sources.GRPCPort = SourceFile
+	}
+	if saved.BrowserPort != nil {
+		effective.BrowserPort = *saved.BrowserPort
+		sources.BrowserPort = SourceFile
+	}
+	if saved.OpenBrowser != nil {
+		effective.OpenBrowser = *saved.OpenBrowser
+		sources.OpenBrowser = SourceFile
+	}
+	if saved.DBMaxSize != nil {
+		effective.DBMaxSize = *saved.DBMaxSize
+		sources.DBMaxSize = SourceFile
+	}
+	if saved.SelfTelemetryEndpoint != nil {
+		effective.SelfTelemetryEndpoint = *saved.SelfTelemetryEndpoint
+		sources.SelfTelemetryEndpoint = SourceFile
+	}
+}
+
+func applyFlags(effective *Values, sources *Sources, flags Overrides, defaults Values) {
+	if flags.Host != nil {
+		effective.Host = *flags.Host
+		sources.Host = SourceFlag
+	}
+	if flags.HTTPPort != nil {
+		effective.HTTPPort = *flags.HTTPPort
+		sources.HTTPPort = SourceFlag
+	}
+	if flags.GRPCPort != nil {
+		effective.GRPCPort = *flags.GRPCPort
+		sources.GRPCPort = SourceFlag
+	}
+	if flags.BrowserPort != nil {
+		effective.BrowserPort = *flags.BrowserPort
+		sources.BrowserPort = SourceFlag
+	}
+	if flags.OpenBrowser != nil {
+		effective.OpenBrowser = *flags.OpenBrowser
+		sources.OpenBrowser = SourceFlag
+	}
+	if flags.DBMaxSize != nil {
+		trimmed := strings.TrimSpace(*flags.DBMaxSize)
+		if trimmed == "" {
+			effective.DBMaxSize = defaults.DBMaxSize
+		} else {
+			effective.DBMaxSize = trimmed
+		}
+		sources.DBMaxSize = SourceFlag
+	}
+	if flags.SelfTelemetryEndpoint != nil {
+		effective.SelfTelemetryEndpoint = *flags.SelfTelemetryEndpoint
+		sources.SelfTelemetryEndpoint = SourceFlag
+	}
+}
+
+func validateHost(raw string) error {
+	host := strings.TrimSpace(raw)
+	if host == "" {
+		return fmt.Errorf("%w: host cannot be empty", ErrInvalidSettings)
+	}
+	for _, r := range host {
+		if unicode.IsSpace(r) || unicode.IsControl(r) || r <= 0x20 || r == 0x7f {
+			return fmt.Errorf("%w: host %q cannot contain whitespace or control characters", ErrInvalidSettings, raw)
+		}
+		switch r {
+		case '?', '%', '/':
+			return fmt.Errorf("%w: host %q contains invalid character %q", ErrInvalidSettings, raw, r)
+		}
+	}
+	return nil
+}
+
+func validateOptionalPort(name string, port *int) error {
+	if port == nil {
+		return nil
+	}
+	return validatePort(name, *port)
+}
+
+func validatePort(name string, port int) error {
+	if port < 1 || port > 65535 {
+		return fmt.Errorf("%w: %s %d must be between 1 and 65535", ErrInvalidSettings, name, port)
+	}
+	return nil
+}
+
+func validateDBMaxSize(raw string) error {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return fmt.Errorf("%w: dbMaxSize cannot be empty (use \"0\" to disable pruning)", ErrInvalidSettings)
+	}
+	n, err := ParseByteSize(trimmed)
+	if err != nil || n < 0 {
+		return fmt.Errorf("%w: invalid dbMaxSize %q: %v", ErrInvalidSettings, raw, err)
+	}
+	return nil
+}
+
+func validateEndpoint(raw string) error {
+	trimmed := strings.TrimSpace(raw)
+	for _, r := range trimmed {
+		if unicode.IsSpace(r) || unicode.IsControl(r) || r <= 0x20 || r == 0x7f {
+			return fmt.Errorf("%w: selfTelemetryEndpoint %q cannot contain whitespace or control characters", ErrInvalidSettings, raw)
+		}
+	}
+	return nil
+}
+
+func equalDBMaxSize(a, b string) bool {
+	bytesA, errA := ParseByteSize(a)
+	bytesB, errB := ParseByteSize(b)
+	if errA == nil && errB == nil && bytesA >= 0 && bytesB >= 0 {
+		return bytesA == bytesB
+	}
+	return strings.TrimSpace(a) == strings.TrimSpace(b)
+}
+
+func equalDBMaxSizePtr(a, b *string) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	return equalDBMaxSize(*a, *b)
+}
+
+func equalStringPtr(a, b *string) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	return *a == *b
+}
+
+func equalIntPtr(a, b *int) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	return *a == *b
+}
+
+func equalBoolPtr(a, b *bool) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	return *a == *b
+}
+
+func cloneTrimmedStringPtr(p *string) *string {
+	if p == nil {
+		return nil
+	}
+	v := strings.TrimSpace(*p)
+	return &v
+}
+
+func cloneIntPtr(p *int) *int {
+	if p == nil {
+		return nil
+	}
+	v := *p
+	return &v
+}
+
+func cloneBoolPtr(p *bool) *bool {
+	if p == nil {
+		return nil
+	}
+	v := *p
+	return &v
+}

@@ -24,6 +24,7 @@ import (
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/server"
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store"
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/telemetry"
+	"github.com/CtrlSpice/otel-desktop-viewer/internal/settings"
 )
 
 const (
@@ -137,6 +138,12 @@ func (e *DuckDBExtension) Start(ctx context.Context, _ component.Host) error {
 		dbMgr = staticDatabaseManager{active: activeFilename}
 	}
 
+	settingsMgr, err := buildSettingsManager(e.cfg, managedDir)
+	if err != nil {
+		_ = str.Close()
+		return err
+	}
+
 	srv, err := server.NewServer(
 		e.cfg.Endpoint,
 		e.cfg.OTLPHTTPPort,
@@ -145,6 +152,7 @@ func (e *DuckDBExtension) Start(ctx context.Context, _ component.Host) error {
 		e.tel,
 		server.WithOTLPGRPCPort(e.cfg.OTLPGRPCPort),
 		server.WithDatabaseManager(dbMgr),
+		server.WithSettingsManager(settingsMgr),
 	)
 	if err != nil {
 		str.Close()
@@ -281,4 +289,42 @@ func (e *DuckDBExtension) storeSizeBytes(ctx context.Context) int64 {
 		return 0
 	}
 	return size
+}
+
+func buildSettingsManager(cfg *Config, managedDir string) (*settings.Manager, error) {
+	settingsPath := strings.TrimSpace(cfg.SettingsFile)
+	if settingsPath == "" {
+		if managedDir != "" {
+			settingsPath = settings.FilePath(managedDir)
+		} else {
+			var err error
+			settingsPath, err = settings.DefaultFilePath()
+			if err != nil {
+				return nil, err
+			}
+		}
+	}
+
+	running := settings.Defaults()
+	running.Host, running.BrowserPort = settings.SplitEndpoint(cfg.Endpoint, running.Host, running.BrowserPort)
+	if cfg.OTLPHTTPPort > 0 {
+		running.HTTPPort = cfg.OTLPHTTPPort
+	}
+	if cfg.OTLPGRPCPort > 0 {
+		running.GRPCPort = cfg.OTLPGRPCPort
+	}
+	if cfg.OpenBrowser != nil {
+		running.OpenBrowser = *cfg.OpenBrowser
+	}
+	if trimmedSize := strings.TrimSpace(cfg.DbMaxSize); trimmedSize != "" {
+		running.DBMaxSize = trimmedSize
+	}
+	running.SelfTelemetryEndpoint = strings.TrimSpace(cfg.SelfTelemetryEndpoint)
+
+	startupSaved, err := settings.LoadFile(settingsPath)
+	if err != nil {
+		return nil, err
+	}
+	sources := settings.SourcesFromMap(cfg.SettingSources)
+	return settings.NewManager(settingsPath, running, sources, startupSaved), nil
 }

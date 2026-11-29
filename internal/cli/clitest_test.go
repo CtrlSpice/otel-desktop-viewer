@@ -75,12 +75,13 @@ func testCollectorSettings() otelcol.CollectorSettings {
 }
 
 type cliOptions struct {
-	client    *http.Client
-	now       func() time.Time
-	ctx       context.Context
-	runViewer runCollectorFunc
-	openURL   openURLFunc
-	mergeErr  bool
+	client       *http.Client
+	now          func() time.Time
+	ctx          context.Context
+	runViewer    runCollectorFunc
+	openURL      openURLFunc
+	settingsPath string
+	mergeErr     bool
 }
 
 func execCLI(t *testing.T, opts cliOptions, args ...string) (string, string, error) {
@@ -107,7 +108,11 @@ func execCLI(t *testing.T, opts cliOptions, args ...string) (string, string, err
 			return nil
 		}
 	}
-	cmd := newRootCommand(testCollectorSettings(), client, now, runViewer, openURL)
+	settingsPath := opts.settingsPath
+	if settingsPath == "" {
+		settingsPath = filepath.Join(t.TempDir(), "settings", "settings.json")
+	}
+	cmd := newRootCommand(testCollectorSettings(), client, now, runViewer, openURL, settingsPath)
 	var out, errBuf bytes.Buffer
 	cmd.SetOut(&out)
 	if opts.mergeErr {

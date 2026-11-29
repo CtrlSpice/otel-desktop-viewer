@@ -25,6 +25,7 @@ type Server struct {
 	server         http.Server
 	store          *store.Store
 	databases      DatabaseManager
+	settings       SettingsManager
 	otlpHTTPPort   int
 	otlpGRPCPort   int
 	jsonrpcHandler *rpc.Handler
@@ -47,6 +48,11 @@ func WithOTLPGRPCPort(port int) Option {
 // WithDatabaseManager attaches a managed session controller to the server.
 func WithDatabaseManager(manager DatabaseManager) Option {
 	return func(s *Server) { s.databases = manager }
+}
+
+// WithSettingsManager attaches a persistent startup settings controller to the server.
+func WithSettingsManager(manager SettingsManager) Option {
+	return func(s *Server) { s.settings = manager }
 }
 
 func NewServer(endpoint string, otlpHTTPPort int, store *store.Store, logger *zap.Logger, tel *telemetry.Telemetry, options ...Option) (*Server, error) {
@@ -159,6 +165,8 @@ func (s *Server) initHandler() error {
 	mux.HandleFunc("GET /api/databases", s.listDatabasesHandler)
 	mux.HandleFunc("POST /api/databases", s.newDatabaseHandler)
 	mux.HandleFunc("PUT /api/databases/active", s.openDatabaseHandler)
+	mux.HandleFunc("GET /api/settings", s.getSettingsHandler)
+	mux.HandleFunc("PUT /api/settings", s.putSettingsHandler)
 	mux.HandleFunc("POST /api/import-target/{signal}", s.importTargetHandler)
 	if err := apidoc.RegisterOpenRPC(mux); err != nil {
 		return err

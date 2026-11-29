@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/CtrlSpice/otel-desktop-viewer/internal/collector"
+	"github.com/CtrlSpice/otel-desktop-viewer/internal/settings"
 	"github.com/pkg/browser"
 	"github.com/spf13/cobra"
 	"go.opentelemetry.io/collector/otelcol"
@@ -23,7 +24,7 @@ func runInteractive(set otelcol.CollectorSettings) error {
 }
 
 func newCommand(set otelcol.CollectorSettings) *cobra.Command {
-	return newRootCommand(set, http.DefaultClient, time.Now, runCollector, browser.OpenURL)
+	return newRootCommand(set, http.DefaultClient, time.Now, runCollector, browser.OpenURL, "")
 }
 
 func runCollector(ctx context.Context, set otelcol.CollectorSettings) error {
@@ -43,9 +44,16 @@ func newRootCommand(
 	now func() time.Time,
 	runViewer runCollectorFunc,
 	openURL openURLFunc,
+	settingsPath string,
 ) *cobra.Command {
-	options := collector.ConfigOptions{Host: "localhost", HTTPPort: 4318, GRPCPort: 4317, BrowserPort: 8000}
-	openBrowser := true
+	defaults := settings.Defaults()
+	options := collector.ConfigOptions{
+		Host:        defaults.Host,
+		HTTPPort:    defaults.HTTPPort,
+		GRPCPort:    defaults.GRPCPort,
+		BrowserPort: defaults.BrowserPort,
+	}
+	openBrowser := defaults.OpenBrowser
 
 	root := &cobra.Command{
 		Use:           set.BuildInfo.Command,
@@ -65,11 +73,42 @@ func newRootCommand(
 					return fmt.Errorf("in-memory mode (--db %s) is not supported; omit --db for managed sessions or pass a database file path", runOptions.DB)
 				}
 			}
-			settings := collector.PrepareSettings(set, runOptions)
-			if openBrowser {
-				go openViewerAfterDelay(cmd.Context(), runOptions.Host, runOptions.BrowserPort, openURL)
+
+			resolvedPath := settingsPath
+			if resolvedPath == "" {
+				var err error
+				resolvedPath, err = settings.DefaultFilePath()
+				if err != nil {
+					return err
+				}
 			}
-			return runViewer(cmd.Context(), settings)
+			saved, err := settings.LoadFile(resolvedPath)
+			if err != nil {
+				return err
+			}
+			overrides := flagOverrides(cmd, runOptions, openBrowser)
+			resolved, err := settings.Resolve(saved, overrides)
+			if err != nil {
+				return err
+			}
+
+			effectiveOpenBrowser := resolved.Effective.OpenBrowser
+			collectorSettings := collector.PrepareSettings(set, collector.ConfigOptions{
+				Host:                  resolved.Effective.Host,
+				HTTPPort:              resolved.Effective.HTTPPort,
+				GRPCPort:              resolved.Effective.GRPCPort,
+				BrowserPort:           resolved.Effective.BrowserPort,
+				DB:                    runOptions.DB,
+				DBMaxSize:             resolved.Effective.DBMaxSize,
+				OpenBrowser:           &effectiveOpenBrowser,
+				SettingsFile:          resolvedPath,
+				SettingSources:        resolved.Sources,
+				SelfTelemetryEndpoint: resolved.Effective.SelfTelemetryEndpoint,
+			})
+			if effectiveOpenBrowser {
+				go openViewerAfterDelay(cmd.Context(), resolved.Effective.Host, resolved.Effective.BrowserPort, openURL)
+			}
+			return runViewer(cmd.Context(), collectorSettings)
 		},
 	}
 	root.CompletionOptions.DisableDefaultCmd = true
@@ -119,6 +158,40 @@ func newRootCommand(
 		}
 	}
 	return root
+}
+
+func flagOverrides(cmd *cobra.Command, options collector.ConfigOptions, openBrowser bool) settings.Overrides {
+	flags := cmd.Flags()
+	var overrides settings.Overrides
+	if flags.Changed("host") {
+		v := options.Host
+		overrides.Host = &v
+	}
+	if flags.Changed("http") {
+		v := options.HTTPPort
+		overrides.HTTPPort = &v
+	}
+	if flags.Changed("grpc") {
+		v := options.GRPCPort
+		overrides.GRPCPort = &v
+	}
+	if flags.Changed("browser-port") {
+		v := options.BrowserPort
+		overrides.BrowserPort = &v
+	}
+	if flags.Changed("open-browser") {
+		v := openBrowser
+		overrides.OpenBrowser = &v
+	}
+	if flags.Changed("db-max-size") {
+		v := options.DBMaxSize
+		overrides.DBMaxSize = &v
+	}
+	if flags.Changed("self-telemetry-endpoint") {
+		v := options.SelfTelemetryEndpoint
+		overrides.SelfTelemetryEndpoint = &v
+	}
+	return overrides
 }
 
 func openViewerAfterDelay(ctx context.Context, host string, port int, openURL openURLFunc) {

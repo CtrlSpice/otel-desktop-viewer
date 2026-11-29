@@ -4,13 +4,10 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"io"
 	"net/http"
 	"path/filepath"
 	"strings"
-	"unicode/utf8"
 
-	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/server/rpc"
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store"
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/ingest"
 	"go.uber.org/zap"
@@ -115,32 +112,10 @@ func (s *Server) handleDatabaseAction(
 }
 
 func decodeDatabaseNameBody(w http.ResponseWriter, r *http.Request) (string, bool) {
-	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, int64(rpc.MaxRequestBodyBytes)))
-	if err != nil {
-		var tooLarge *http.MaxBytesError
-		if errors.As(err, &tooLarge) {
-			http.Error(w, "Request body exceeds 1 MiB", http.StatusRequestEntityTooLarge)
-		} else {
-			http.Error(w, "Could not read request body", http.StatusBadRequest)
-		}
-		return "", false
-	}
-	if !utf8.Valid(body) {
-		http.Error(w, "Request body must be valid UTF-8", http.StatusBadRequest)
-		return "", false
-	}
 	var payload struct {
 		Name string `json:"name"`
 	}
-	decoder := json.NewDecoder(strings.NewReader(string(body)))
-	decoder.DisallowUnknownFields()
-	if err := decoder.Decode(&payload); err != nil {
-		http.Error(w, "Invalid JSON payload", http.StatusBadRequest)
-		return "", false
-	}
-	var trailing any
-	if err := decoder.Decode(&trailing); err != io.EOF {
-		http.Error(w, "Unexpected trailing JSON value", http.StatusBadRequest)
+	if !decodeStrictJSONObject(w, r, &payload) {
 		return "", false
 	}
 	if strings.TrimSpace(payload.Name) == "" {
