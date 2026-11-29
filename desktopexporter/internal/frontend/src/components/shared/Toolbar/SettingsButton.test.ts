@@ -1,9 +1,11 @@
 // @vitest-environment jsdom
+import { tick } from 'svelte'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { screen, waitFor, within } from '@testing-library/svelte'
 import userEvent from '@testing-library/user-event'
 import SettingsButton from './SettingsButton.svelte'
 import { telemetryAPI } from '@/services/telemetry-service'
+import { notifyDataChanged, TestEventSource } from '@/test/event-source'
 import { renderWithContexts } from '@/test/render-helpers'
 import { identityColorSlot, savedColorSlots } from '@/utils/colours/color-slots'
 import type {
@@ -202,9 +204,7 @@ describe('SettingsButton', () => {
         expect.any(AbortSignal)
       )
     )
-    expect(
-      screen.getByText('Settings saved. Restart the viewer to apply changes.')
-    ).toBeInTheDocument()
+    expect(screen.getByText('Saved · restart to apply')).toBeInTheDocument()
     expect(
       screen.getByRole('button', { name: 'Settings (restart required)' })
     ).toBeInTheDocument()
@@ -636,9 +636,81 @@ describe('SettingsButton', () => {
       restartRequiredFields: ['host'],
     })
     expect(
-      await screen.findByText(
-        'Settings saved. Restart the viewer to apply changes.'
-      )
+      await screen.findByText('Saved · restart to apply')
     ).toBeInTheDocument()
+  })
+
+  it('re-fetches settings on SSE reconnect, clears restart dot and stale status, and marks restart fields', async () => {
+    const user = userEvent.setup()
+    const pendingSnapshot: SettingsSnapshot = {
+      ...initialSnapshot,
+      saved: { browserPort: 8085 },
+      restartRequired: true,
+      restartRequiredFields: ['browserPort'],
+    }
+    const restartedSnapshot: SettingsSnapshot = {
+      ...initialSnapshot,
+      effective: { ...DEFAULTS, browserPort: 8085 },
+      saved: { browserPort: 8085 },
+      restartRequired: false,
+      restartRequiredFields: [],
+    }
+    const getSettingsSpy = vi
+      .spyOn(telemetryAPI, 'getSettings')
+      .mockResolvedValueOnce(pendingSnapshot)
+      .mockResolvedValueOnce(pendingSnapshot)
+      .mockResolvedValueOnce(restartedSnapshot)
+    const listDatabasesSpy = vi
+      .spyOn(telemetryAPI, 'listDatabases')
+      .mockResolvedValue({
+        managed: false,
+        active: '',
+        databases: [],
+      })
+
+    const { container } = renderWithContexts(SettingsButton)
+    const pendingButton = await screen.findByRole('button', {
+      name: 'Settings (restart required)',
+    })
+    expect(container.querySelector('.indicator-item')).toBeInTheDocument()
+
+    // Initial SSE connect on mount does not trigger a duplicate settings fetch.
+    await notifyDataChanged()
+    expect(getSettingsSpy).toHaveBeenCalledTimes(1)
+    expect(listDatabasesSpy).toHaveBeenCalledTimes(1)
+
+    await user.click(pendingButton)
+    const dialog = screen.getByRole('dialog', { name: 'Settings' })
+    await waitFor(() => expect(getSettingsSpy).toHaveBeenCalledTimes(2))
+    expect(within(dialog).getByText('Restart to apply')).toBeInTheDocument()
+    expect(
+      within(dialog).getByRole('button', {
+        name: 'About Browser UI port, running value differs',
+      })
+    ).toHaveAttribute('data-restart', '')
+    expect(
+      within(dialog).getByRole('button', {
+        name: 'About OTLP HTTP port',
+      })
+    ).not.toHaveAttribute('data-restart')
+
+    // Disconnecting then reconnecting SSE re-fetches and clears the restart dot.
+    for (const source of TestEventSource.connections) {
+      source.onerror?.()
+    }
+    await tick()
+    await notifyDataChanged()
+
+    await waitFor(() => expect(getSettingsSpy).toHaveBeenCalledTimes(3))
+    expect(listDatabasesSpy).toHaveBeenCalledTimes(3)
+    await waitFor(() =>
+      expect(
+        screen.getByRole('button', { name: 'Settings' })
+      ).toBeInTheDocument()
+    )
+    expect(container.querySelector('.indicator-item')).not.toBeInTheDocument()
+    expect(
+      within(dialog).queryByText('Restart to apply')
+    ).not.toBeInTheDocument()
   })
 })

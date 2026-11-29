@@ -41,6 +41,9 @@
       const next = await telemetryAPI.getSettings(controller.signal)
       if (!destroyed && !controller.signal.aborted) {
         snapshot = next
+        if (!next.restartRequired && statusMessage) {
+          statusMessage = ''
+        }
       }
     } catch (err) {
       if (destroyed || controller.signal.aborted || isAbortError(err)) return
@@ -81,6 +84,26 @@
     restoreSavedTheme()
     void refreshSettings(false)
     void refreshSessions(false)
+  })
+
+  let seenInitialConnect = false
+  let prevConnected = false
+
+  $effect(() => {
+    const connected = Boolean(changes?.connected)
+    if (!connected) {
+      prevConnected = false
+      return
+    }
+    if (!prevConnected) {
+      prevConnected = true
+      if (!seenInitialConnect) {
+        seenInitialConnect = true
+        return
+      }
+      void refreshSettings(false)
+      void refreshSessions(false)
+    }
   })
 
   function abortReads() {
@@ -193,7 +216,7 @@
       if (destroyed || controller.signal.aborted) return
       snapshot = next
       statusMessage = next.restartRequired
-        ? 'Settings saved. Restart the viewer to apply changes.'
+        ? 'Saved · restart to apply'
         : 'Settings saved.'
     } catch (err) {
       if (destroyed || controller.signal.aborted || isAbortError(err)) return

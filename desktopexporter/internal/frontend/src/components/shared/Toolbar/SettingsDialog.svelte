@@ -146,6 +146,10 @@
   const canReset = $derived(
     snapshot ? hasNonDefaultValues(draft, snapshot.defaults) : false
   )
+  const footerNote = $derived(
+    statusMessage ||
+      (snapshot?.restartRequired && !dirty ? 'Restart to apply' : '')
+  )
 
   $effect(() => {
     const nextDefault = defaultTab(
@@ -397,7 +401,12 @@
   />
 {/snippet}
 
-{#snippet helpButton(field: SettingField, label: string, hasState: boolean)}
+{#snippet helpButton(
+  field: SettingField,
+  label: string,
+  hasState: boolean,
+  isRestartPending = false
+)}
   {@const isOpen = openHelp === field}
   <button
     type="button"
@@ -408,6 +417,7 @@
     aria-expanded={isOpen}
     aria-controls={noteID(field)}
     data-state={hasState ? '' : undefined}
+    data-restart={isRestartPending ? '' : undefined}
     onclick={() => toggleHelp(field)}
   >
     <QuestionMarkIcon class="h-[17px] w-[17px] shrink-0" aria-hidden="true" />
@@ -440,6 +450,7 @@
   {#if snapshot}
     {@const fieldError = visibleError(field)}
     {@const stateLine = settingStateHint(field, snapshot)}
+    {@const isRestartPending = snapshot.restartRequiredFields.includes(field)}
     {@const helpLine = SETTING_HELP[field]}
     <div class="settings-row" data-help-row={field}>
       <label class="settings-input-label" for={fieldID(field)}>
@@ -469,7 +480,12 @@
           }}
         />
       </div>
-      {@render helpButton(field, SETTING_LABELS[field], Boolean(stateLine))}
+      {@render helpButton(
+        field,
+        SETTING_LABELS[field],
+        Boolean(stateLine),
+        isRestartPending
+      )}
     </div>
     {@render disclosureNote(field, stateLine, helpLine)}
     {#if fieldError}
@@ -633,7 +649,8 @@
               {@render helpButton(
                 'dbMaxSize',
                 SETTING_LABELS.dbMaxSize,
-                Boolean(dbSizeStateLine)
+                Boolean(dbSizeStateLine),
+                snapshot.restartRequiredFields.includes('dbMaxSize')
               )}
             </div>
             {@render disclosureNote(
@@ -679,7 +696,8 @@
                 {@render helpButton(
                   'openBrowser',
                   SETTING_LABELS.openBrowser,
-                  true
+                  true,
+                  snapshot.restartRequiredFields.includes('openBrowser')
                 )}
               {/if}
             </div>
@@ -723,7 +741,10 @@
                 {@render helpButton(
                   'selfTelemetryEndpoint',
                   'Viewer telemetry',
-                  true
+                  true,
+                  snapshot.restartRequiredFields.includes(
+                    'selfTelemetryEndpoint'
+                  )
                 )}
               {/if}
             </div>
@@ -751,18 +772,19 @@
     {/if}
   </div>
 
-  {#if showingStartup && (errorMessage || statusMessage)}
+  {#if showingStartup && errorMessage}
     <div class="settings-dialog__status">
-      {#if errorMessage}
-        <FieldErrorMessage message={errorMessage} />
-      {:else if statusMessage}
-        <p class="text-subtle" role="status">{statusMessage}</p>
-      {/if}
+      <FieldErrorMessage message={errorMessage} />
     </div>
   {/if}
 
   {#if showingStartup}
     <footer class="settings-dialog__footer">
+      {#if footerNote}
+        <p class="settings-footer-note text-xs text-subtle" role="status">
+          {footerNote}
+        </p>
+      {/if}
       <div class="filter-actions settings-dialog__actions ml-auto">
         <button
           type="button"
@@ -938,6 +960,11 @@
     color: var(--color-primary);
   }
 
+  .settings-help[data-restart] {
+    opacity: 1;
+    color: var(--color-primary);
+  }
+
   .settings-note {
     @apply flex flex-col gap-1 rounded-xl;
     background-color: var(--color-highlight-low);
@@ -996,6 +1023,11 @@
 
   .settings-dialog__footer {
     @apply flex shrink-0 flex-wrap items-center justify-end gap-2 px-4 pt-1 pb-3;
+  }
+
+  .settings-footer-note {
+    padding-left: 13px;
+    margin-right: auto;
   }
 
   .settings-dialog__actions {

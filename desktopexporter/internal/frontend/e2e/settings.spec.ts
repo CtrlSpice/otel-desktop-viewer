@@ -158,9 +158,7 @@ test('edits, saves, resets, discloses help, and passes accessibility checks on S
   await dialog.getByLabel('Unit', { exact: true }).selectOption('MB')
 
   await dialog.getByRole('button', { name: 'Apply' }).click()
-  await expect(
-    dialog.getByText('Settings saved. Restart the viewer to apply changes.')
-  ).toBeVisible()
+  await expect(dialog.getByText('Saved · restart to apply')).toBeVisible()
   await expect(dialog.getByRole('button', { name: 'Cancel' })).toHaveCount(0)
 
   await page.keyboard.press('Escape')
@@ -182,16 +180,15 @@ test('edits, saves, resets, discloses help, and passes accessibility checks on S
     .getByRole('button', { name: 'Settings (restart required)' })
     .click()
   await expect(dialog).toBeVisible()
-  await expect(
-    dialog.getByText('Settings saved. Restart the viewer to apply changes.')
-  ).toHaveCount(0)
-  await expect(
-    dialog.getByText('Restart the viewer to apply saved changes.')
-  ).toHaveCount(0)
+  await expect(dialog.getByText('Saved · restart to apply')).toHaveCount(0)
+  await expect(dialog.getByText('Restart to apply')).toBeVisible()
 
   const browserHelpBtn = dialog.getByRole('button', {
     name: 'About Browser UI port, running value differs',
   })
+  await expect(browserHelpBtn).toHaveAttribute('data-restart', '')
+  await expect(browserHelpBtn).toHaveCSS('opacity', '1')
+  await expect(httpHelpBtn).toHaveCSS('opacity', '0')
   await browserHelpBtn.click()
   await expect(
     dialog.getByText('Saved. Still using 8000 until restart.')
