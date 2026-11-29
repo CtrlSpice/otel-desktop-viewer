@@ -1,3 +1,49 @@
+<script module lang="ts">
+  import type { AttributeValue } from '@/types/api-types'
+
+  const lazyContainerTokens = new WeakMap<AttributeValue, number>()
+  let nextLazyContainerToken = 0
+
+  function lazyContainerToken(source: AttributeValue): number {
+    const existing = lazyContainerTokens.get(source)
+    if (existing !== undefined) return existing
+    const token = ++nextLazyContainerToken
+    lazyContainerTokens.set(source, token)
+    return token
+  }
+
+  function isStringIdentity(source: AttributeValue | string): source is string {
+    return typeof source === 'string'
+  }
+
+  function attributeValueIdentity(source: AttributeValue): string {
+    switch (source.kind) {
+      case 'empty':
+        return 'attr:empty'
+      case 'string':
+        return `attr:string:${JSON.stringify(source.value)}`
+      case 'bool':
+        return `attr:bool:${source.value}`
+      case 'int64':
+        return `attr:int64:${source.value.toString()}`
+      case 'double':
+        return `attr:double:${Object.is(source.value, -0) ? '-0' : String(source.value)}`
+      case 'bytes':
+        return `attr:bytes:${source.value}`
+      case 'array':
+        if (source.childAt !== undefined || source.childCount !== undefined) {
+          return `attr:array:lazy:${lazyContainerToken(source)}`
+        }
+        return `attr:array:[${source.value.map(attributeValueIdentity).join(',')}]`
+      case 'map':
+        if (source.childAt !== undefined || source.childCount !== undefined) {
+          return `attr:map:lazy:${lazyContainerToken(source)}`
+        }
+        return `attr:map:[${source.value.map(entry => `${JSON.stringify(entry.key)}:${attributeValueIdentity(entry.value)}`).join(',')}]`
+    }
+  }
+</script>
+
 <script lang="ts">
   /*
    * Keep values up to three lines whole. Longer values use two native-clamped
@@ -9,8 +55,8 @@
     /** The key, rendered by the caller so each signal keeps its own markup. */
     keyLabel?: Snippet
     value: string
-    /** Reset disclosure when rich content changes, without serializing it. */
-    identity?: unknown
+    /** Reset disclosure when rich content changes across refreshes. */
+    identity?: AttributeValue | string
     /** Rich field content. The value remains its identity for expansion reset. */
     children?: Snippet
     /** Extra classes for the value (tabular-nums, font-mono, ...). */
@@ -24,14 +70,11 @@
   let clipped = $state(false)
   let el = $state<HTMLElement | null>(null)
   let content = $state<HTMLElement | null>(null)
+
   const identityKey = $derived.by(() => {
     const source = identity ?? value
-    if (typeof source === 'string') return source
-    try {
-      return JSON.stringify(source)
-    } catch {
-      return String(source)
-    }
+    if (isStringIdentity(source)) return `text:${source}`
+    return attributeValueIdentity(source)
   })
 
   // Clicking between spans should not leave a field open from the previous

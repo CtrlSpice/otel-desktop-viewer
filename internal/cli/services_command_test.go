@@ -283,9 +283,10 @@ func TestServicesThroughProductionServer(t *testing.T) {
 				for _, resource := range []pcommon.Resource{rs.Resource(), rl.Resource(), rm.Resource()} {
 					resource.Attributes().PutStr("service.name", "42")
 					resource.Attributes().PutStr("service.namespace", "42")
-					if i == 1 {
+					switch i {
+					case 1:
 						resource.Attributes().PutInt(key, 42)
-					} else if i == 2 {
+					case 2:
 						resource.Attributes().PutStr("service.name", "healthy")
 						resource.Attributes().PutStr("service.namespace", "shop")
 					}

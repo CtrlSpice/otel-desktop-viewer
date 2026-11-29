@@ -44,7 +44,9 @@ func Execute(ctx context.Context, conn *sql.Conn, statement string, limit uint64
 	transactionOpen := true
 	defer func() {
 		if transactionOpen {
-			err = errors.Join(err, rollback(conn, ctx))
+			if rbErr := rollback(conn, ctx); rbErr != nil {
+				err = errors.Join(err, rbErr, discard(conn))
+			}
 		}
 	}()
 
@@ -204,27 +206,51 @@ func requireReadOnly(ctx context.Context, conn *sql.Conn, statement string) ([]s
 			return fmt.Errorf("unexpected prepared statement %T", prepared)
 		}
 		defer func() { returnErr = errors.Join(returnErr, duckStatement.Close()) }()
-		statementType, err := duckStatement.StatementType()
+		extractedNames, err := readOnlyColumnNames(ctx, duckStatement)
 		if err != nil {
 			return err
 		}
-		if statementType != duckdb.STATEMENT_TYPE_SELECT {
-			return fmt.Errorf("DuckDB statement type %d is not read-only: %w", statementType, ErrReadOnly)
-		}
-		columnCount, err := duckStatement.ColumnCount()
-		if err != nil {
-			return err
-		}
-		names = make([]string, columnCount)
-		for i := range columnCount {
-			names[i], err = duckStatement.ColumnName(i)
-			if err != nil {
-				return err
-			}
-		}
+		names = extractedNames
 		return nil
 	})
 	return names, err
+}
+
+type preparedReadOnlyStatement interface {
+	StatementType() (duckdb.StmtType, error)
+	ColumnCount() (int, error)
+	ColumnName(int) (string, error)
+}
+
+func readOnlyColumnNames(ctx context.Context, stmt preparedReadOnlyStatement) ([]string, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	statementType, err := stmt.StatementType()
+	if err != nil {
+		return nil, err
+	}
+	if statementType != duckdb.STATEMENT_TYPE_SELECT {
+		return nil, fmt.Errorf("DuckDB statement type %d is not read-only: %w", statementType, ErrReadOnly)
+	}
+	columnCount, err := stmt.ColumnCount()
+	if err != nil {
+		return nil, err
+	}
+	names := make([]string, columnCount)
+	for i := range columnCount {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		names[i], err = stmt.ColumnName(i)
+		if err != nil {
+			return nil, err
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return names, nil
 }
 
 func rollback(conn *sql.Conn, requestCtx context.Context) error {
