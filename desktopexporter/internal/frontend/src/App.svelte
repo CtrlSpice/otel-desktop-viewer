@@ -71,8 +71,10 @@
       previous = window.location.href
       importNavigation.cancel()
     })
-    const unsubscribeMenu = getDesktopBridge()?.onMenuAction?.(action => {
-      if (action === 'import-otlp') menuFileInput?.click()
+    const unsubscribeMenu = getDesktopBridge()?.onMenuAction(action => {
+      if (action === 'import-otlp' && !document.querySelector('dialog[open]')) {
+        menuFileInput?.click()
+      }
     })
     return () => {
       unsubscribeRoute()

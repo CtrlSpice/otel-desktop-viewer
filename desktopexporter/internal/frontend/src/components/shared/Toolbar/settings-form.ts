@@ -199,14 +199,18 @@ export function isDraftDirty(
 
 export function hasNonDefaultValues(
   draft: SettingsDraft,
-  defaults: SettingsValues
+  defaults: SettingsValues,
+  options?: { ignoreOpenBrowser?: boolean }
 ): boolean {
+  const openBrowserChanged = options?.ignoreOpenBrowser
+    ? false
+    : draft.openBrowser !== defaults.openBrowser
   return (
     draft.host.trim() !== defaults.host ||
     draft.httpPort.trim() !== String(defaults.httpPort) ||
     draft.grpcPort.trim() !== String(defaults.grpcPort) ||
     draft.browserPort.trim() !== String(defaults.browserPort) ||
-    draft.openBrowser !== defaults.openBrowser ||
+    openBrowserChanged ||
     formatDBMaxSize(draft.dbMaxSize, draft.dbMaxSizeUnit) !==
       normalizedDefaultDBMaxSize(defaults.dbMaxSize) ||
     effectiveEndpoint(draft) !== defaults.selfTelemetryEndpoint.trim()

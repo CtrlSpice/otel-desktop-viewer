@@ -756,6 +756,14 @@ describe('App real-page composition', () => {
     for (const listener of listeners) listener('import-otlp')
     expect(clickSpy).toHaveBeenCalledTimes(1)
 
+    // Ignored when a modal dialog such as Settings is open.
+    for (const listener of listeners) listener('open-settings')
+    expect(
+      await screen.findByRole('dialog', { name: 'Settings' })
+    ).toBeInTheDocument()
+    for (const listener of listeners) listener('import-otlp')
+    expect(clickSpy).toHaveBeenCalledTimes(1)
+
     const hiddenInput = document.querySelector(
       'input[type="file"][hidden]'
     ) as HTMLInputElement | null

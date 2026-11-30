@@ -18,15 +18,19 @@
   const changes = getDataChanges()
   const desktop = getDesktopBridge()
 
+  type SettingsAction = 'idle' | 'saving' | 'restarting' | 'switching-session'
+
   let snapshot = $state<SettingsSnapshot | null>(null)
   let sessions = $state<DatabaseList | null>(null)
-  let saving = $state(false)
-  let restarting = $state(false)
-  let sessionsBusy = $state(false)
+  let action = $state<SettingsAction>('idle')
   let errorMessage = $state('')
   let statusMessage = $state('')
   let sessionsError = $state('')
   let dialogElement = $state<HTMLDialogElement | null>(null)
+
+  const saving = $derived(action === 'saving')
+  const restarting = $derived(action === 'restarting')
+  const sessionsBusy = $derived(action === 'switching-session')
 
   let loadController: AbortController | null = null
   let saveController: AbortController | null = null
@@ -34,17 +38,43 @@
   let sessionsActionController: AbortController | null = null
   let destroyed = false
 
-  async function refreshSettings(surfaceErrors: boolean) {
-    if (destroyed || saving || restarting) return
+  function isSettingsRefreshBlocked(allowWhileRestarting: boolean): boolean {
+    return (
+      action === 'saving' || (!allowWhileRestarting && action === 'restarting')
+    )
+  }
+
+  function isSessionsRefreshBlocked(allowWhileRestarting: boolean): boolean {
+    return (
+      action === 'switching-session' ||
+      (!allowWhileRestarting && action === 'restarting')
+    )
+  }
+
+  async function refreshSettings(
+    surfaceErrors: boolean,
+    allowWhileRestarting = false
+  ) {
+    if (destroyed || isSettingsRefreshBlocked(allowWhileRestarting)) {
+      return
+    }
     loadController?.abort()
     const controller = new AbortController()
     loadController = controller
     try {
       const next = await telemetryAPI.getSettings(controller.signal)
-      if (!destroyed && !controller.signal.aborted && !saving && !restarting) {
+      if (
+        !destroyed &&
+        !controller.signal.aborted &&
+        !isSettingsRefreshBlocked(allowWhileRestarting)
+      ) {
         snapshot = next
         errorMessage = ''
-        if (!next.restartRequired && statusMessage) {
+        if (
+          !next.restartRequired &&
+          statusMessage &&
+          statusMessage !== 'Viewer restarted.'
+        ) {
           statusMessage = ''
         }
       }
@@ -61,8 +91,13 @@
     }
   }
 
-  async function refreshSessions(surfaceErrors: boolean) {
-    if (destroyed || sessionsBusy || restarting) return
+  async function refreshSessions(
+    surfaceErrors: boolean,
+    allowWhileRestarting = false
+  ) {
+    if (destroyed || isSessionsRefreshBlocked(allowWhileRestarting)) {
+      return
+    }
     sessionsListController?.abort()
     const controller = new AbortController()
     sessionsListController = controller
@@ -71,8 +106,7 @@
       if (
         !destroyed &&
         !controller.signal.aborted &&
-        !sessionsBusy &&
-        !restarting
+        !isSessionsRefreshBlocked(allowWhileRestarting)
       ) {
         sessions = next
         sessionsError = ''
@@ -93,8 +127,8 @@
     restoreSavedTheme()
     void refreshSettings(false)
     void refreshSessions(false)
-    const unsubscribeMenu = desktop?.onMenuAction?.(action => {
-      if (action === 'open-settings') void openDialog()
+    const unsubscribeMenu = desktop?.onMenuAction(menuAction => {
+      if (menuAction === 'open-settings') void openDialog()
     })
     return () => {
       unsubscribeMenu?.()
@@ -141,9 +175,7 @@
     sessionsListController = null
     sessionsActionController?.abort()
     sessionsActionController = null
-    saving = false
-    restarting = false
-    sessionsBusy = false
+    action = 'idle'
   }
 
   onDestroy(() => {
@@ -152,17 +184,25 @@
   })
 
   async function openDialog() {
-    if (restarting) return
+    if (action !== 'idle') return
+    if (dialogElement?.open) {
+      dialogElement.focus()
+      return
+    }
+    for (const openModal of document.querySelectorAll('dialog[open]')) {
+      if (
+        openModal instanceof HTMLDialogElement &&
+        openModal !== dialogElement
+      ) {
+        openModal.close()
+      }
+    }
     errorMessage = ''
     statusMessage = ''
     sessionsError = ''
-    if (!dialogElement?.open) {
-      dialogElement?.showModal()
-      await tick()
-      dialogElement?.focus()
-    } else {
-      dialogElement.focus()
-    }
+    dialogElement?.showModal()
+    await tick()
+    dialogElement?.focus()
     void refreshSettings(snapshot !== null)
     void refreshSessions(Boolean(sessions?.managed))
   }
@@ -182,18 +222,18 @@
   }
 
   async function runSessionAction(
-    action: (signal: AbortSignal) => Promise<DatabaseList>
+    runRequest: (signal: AbortSignal) => Promise<DatabaseList>
   ) {
-    if (sessionsBusy || saving || restarting) return
+    if (action !== 'idle') return
     sessionsListController?.abort()
     sessionsListController = null
     sessionsActionController?.abort()
     const controller = new AbortController()
     sessionsActionController = controller
-    sessionsBusy = true
+    action = 'switching-session'
     sessionsError = ''
     try {
-      const next = await action(controller.signal)
+      const next = await runRequest(controller.signal)
       if (destroyed || controller.signal.aborted) return
       afterSessionSwitch(next)
     } catch (err) {
@@ -202,13 +242,13 @@
     } finally {
       if (!destroyed && sessionsActionController === controller) {
         sessionsActionController = null
-        sessionsBusy = false
+        action = 'idle'
       }
     }
   }
 
   async function handleSelectSession(name: string) {
-    if (sessionsBusy || saving || restarting) return
+    if (action !== 'idle') return
     if (name === sessions?.active) {
       dialogElement?.close()
       return
@@ -223,13 +263,13 @@
   }
 
   async function handleSave(saved: SavedSettings) {
-    if (saving || sessionsBusy || restarting) return
+    if (action !== 'idle') return
     loadController?.abort()
     loadController = null
     saveController?.abort()
     const controller = new AbortController()
     saveController = controller
-    saving = true
+    action = 'saving'
     errorMessage = ''
     statusMessage = ''
     try {
@@ -245,34 +285,34 @@
     } finally {
       if (!destroyed && saveController === controller) {
         saveController = null
-        saving = false
+        action = 'idle'
       }
     }
   }
 
   async function handleRestart() {
-    if (!desktop || restarting || saving || sessionsBusy) return
+    if (!desktop || action !== 'idle') return
     abortReads()
-    restarting = true
+    action = 'restarting'
     errorMessage = ''
     statusMessage = ''
     try {
       await desktop.restartServer()
       if (destroyed) return
-      restarting = false
       await Promise.all([
-        refreshSettings(true),
-        refreshSessions(Boolean(sessions?.managed)),
+        refreshSettings(true, true),
+        refreshSessions(Boolean(sessions?.managed), true),
       ])
       if (!destroyed && !errorMessage) {
         statusMessage = 'Viewer restarted.'
+        changes?.notifySessionChanged()
       }
     } catch (err) {
       if (destroyed) return
       errorMessage = err instanceof Error ? err.message : String(err)
     } finally {
       if (!destroyed) {
-        restarting = false
+        action = 'idle'
       }
     }
   }
@@ -322,6 +362,7 @@
   bind:element={dialogElement}
   {snapshot}
   {sessions}
+  hideOpenBrowser={desktop !== null}
   {saving}
   {restarting}
   {sessionsBusy}

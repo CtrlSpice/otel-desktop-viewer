@@ -60,6 +60,7 @@
     element = $bindable<HTMLDialogElement | null>(null),
     snapshot,
     sessions = null,
+    hideOpenBrowser = false,
     saving = false,
     restarting = false,
     sessionsBusy = false,
@@ -77,6 +78,7 @@
     element?: HTMLDialogElement | null
     snapshot: SettingsSnapshot | null
     sessions?: DatabaseList | null
+    hideOpenBrowser?: boolean
     saving?: boolean
     restarting?: boolean
     sessionsBusy?: boolean
@@ -147,15 +149,21 @@
   const dirty = $derived(snapshot ? isDraftDirty(draft, snapshot) : false)
   const busy = $derived(saving || sessionsBusy || restarting)
   const canReset = $derived(
-    snapshot ? hasNonDefaultValues(draft, snapshot.defaults) : false
+    snapshot
+      ? hasNonDefaultValues(draft, snapshot.defaults, {
+          ignoreOpenBrowser: hideOpenBrowser,
+        })
+      : false
   )
   const showRestartNow = $derived(
     Boolean(onRestart) &&
       (restarting || (Boolean(snapshot?.restartRequired) && !dirty))
   )
   const footerNote = $derived(
-    statusMessage ||
-      (snapshot?.restartRequired && !dirty ? 'Restart to apply' : '')
+    restarting
+      ? ''
+      : statusMessage ||
+          (snapshot?.restartRequired && !dirty ? 'Restart to apply' : '')
   )
 
   $effect(() => {
@@ -363,7 +371,12 @@
 
   function resetToDefaults() {
     if (!snapshot || busy) return
-    draft = draftFromValues(snapshot.defaults)
+    const nextDraft = draftFromValues(snapshot.defaults)
+    if (hideOpenBrowser) {
+      nextDraft.openBrowser =
+        snapshot.saved.openBrowser ?? snapshot.defaults.openBrowser
+    }
+    draft = nextDraft
     openHelp = null
     endpointTouched = false
     if (statusMessage) onClearStatus?.()
@@ -677,35 +690,40 @@
           </div>
 
           <div class="settings-group settings-group--compact">
-            <div class="settings-row settings-row--check">
-              <label class="settings-input-label" for={fieldID('openBrowser')}>
-                {SETTING_LABELS.openBrowser}
-              </label>
-              {#if openBrowserRunning}
-                <span
-                  id={runningID('openBrowser')}
-                  class="settings-running-value"
+            {#if !hideOpenBrowser}
+              <div class="settings-row settings-row--check">
+                <label
+                  class="settings-input-label"
+                  for={fieldID('openBrowser')}
                 >
-                  {openBrowserRunning}
+                  {SETTING_LABELS.openBrowser}
+                </label>
+                {#if openBrowserRunning}
+                  <span
+                    id={runningID('openBrowser')}
+                    class="settings-running-value"
+                  >
+                    {openBrowserRunning}
+                  </span>
+                {/if}
+                <span class="settings-row__control settings-row__check">
+                  <Checkbox
+                    id={fieldID('openBrowser')}
+                    label={SETTING_LABELS.openBrowser}
+                    checked={draft.openBrowser}
+                    disabled={busy}
+                    describedBy={openBrowserRunning
+                      ? runningID('openBrowser')
+                      : undefined}
+                    onchange={checked => {
+                      editDraft(() => {
+                        draft.openBrowser = checked
+                      })
+                    }}
+                  />
                 </span>
-              {/if}
-              <span class="settings-row__control settings-row__check">
-                <Checkbox
-                  id={fieldID('openBrowser')}
-                  label={SETTING_LABELS.openBrowser}
-                  checked={draft.openBrowser}
-                  disabled={busy}
-                  describedBy={openBrowserRunning
-                    ? runningID('openBrowser')
-                    : undefined}
-                  onchange={checked => {
-                    editDraft(() => {
-                      draft.openBrowser = checked
-                    })
-                  }}
-                />
-              </span>
-            </div>
+              </div>
+            {/if}
 
             <div class="settings-row settings-row--check">
               <label

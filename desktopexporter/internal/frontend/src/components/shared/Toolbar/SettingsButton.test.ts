@@ -853,10 +853,19 @@ describe('SettingsButton', () => {
       restartRequiredFields: [],
     }
 
-    vi.spyOn(telemetryAPI, 'getSettings')
+    let resolvePostRestartGet!: (snap: SettingsSnapshot) => void
+    let postRestartGetSignal: AbortSignal | undefined
+    const getSettingsSpy = vi
+      .spyOn(telemetryAPI, 'getSettings')
       .mockResolvedValueOnce(pendingSnapshot)
       .mockResolvedValueOnce(pendingSnapshot)
-      .mockResolvedValueOnce(restartedSnapshot)
+      .mockImplementationOnce(signal => {
+        postRestartGetSignal = signal
+        return new Promise(resolve => {
+          resolvePostRestartGet = resolve
+        })
+      })
+      .mockResolvedValue(restartedSnapshot)
     vi.spyOn(telemetryAPI, 'listDatabases').mockResolvedValue({
       managed: false,
       active: '',
@@ -871,6 +880,9 @@ describe('SettingsButton', () => {
 
     const dialog = await screen.findByRole('dialog', { name: 'Settings' })
     expect(dialog).toBeInTheDocument()
+    expect(
+      within(dialog).queryByLabelText('Open browser on startup')
+    ).not.toBeInTheDocument()
     const restartBtn = await within(dialog).findByRole('button', {
       name: 'Restart now',
     })
@@ -905,11 +917,34 @@ describe('SettingsButton', () => {
       within(dialog).getByRole('button', { name: 'Restart now' })
     ).toBeEnabled()
 
-    // Successful restart refreshes snapshot and clears restartRequired.
+    // Re-triggering open-settings while dialog is open keeps the visible error intact.
+    menuListener!('open-settings')
+    expect(within(dialog).getByRole('alert')).toHaveTextContent(
+      'Port 9005 is already in use'
+    )
+
+    // Restart keeps restarting state through post-restart GETs and resists SSE reconnect aborts.
     await user.click(
       within(dialog).getByRole('button', { name: 'Restart now' })
     )
     expect(restartServer).toHaveBeenCalledTimes(2)
+    await waitFor(() => expect(getSettingsSpy).toHaveBeenCalledTimes(3))
+    expect(
+      within(dialog).getByRole('button', { name: 'Restarting…' })
+    ).toBeDisabled()
+    expect(
+      within(dialog).queryByText('Restart to apply')
+    ).not.toBeInTheDocument()
+
+    for (const source of TestEventSource.connections) {
+      source.onerror?.()
+    }
+    await tick()
+    await notifyDataChanged()
+    expect(postRestartGetSignal?.aborted).toBe(false)
+    expect(getSettingsSpy).toHaveBeenCalledTimes(3)
+
+    resolvePostRestartGet(restartedSnapshot)
     expect(
       await within(dialog).findByText('Viewer restarted.')
     ).toBeInTheDocument()
@@ -917,6 +952,15 @@ describe('SettingsButton', () => {
       within(dialog).queryByRole('button', { name: 'Restart now' })
     ).not.toBeInTheDocument()
     expect(within(dialog).getByRole('button', { name: 'Apply' })).toBeDisabled()
+
+    // Subsequent SSE reconnect keeps 'Viewer restarted.' visible.
+    for (const source of TestEventSource.connections) {
+      source.onerror?.()
+    }
+    await tick()
+    await notifyDataChanged()
+    await waitFor(() => expect(getSettingsSpy).toHaveBeenCalledTimes(4))
+    expect(within(dialog).getByText('Viewer restarted.')).toBeInTheDocument()
 
     view.unmount()
     expect(unsubscribe).toHaveBeenCalledTimes(1)
