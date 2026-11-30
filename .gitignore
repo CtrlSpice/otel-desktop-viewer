@@ -4,6 +4,7 @@
 .clinerules/
 .opencode/
 otel-desktop-viewer
+otel-desktop-viewer.exe
 .vscode/
 *.db
 *.duckdb*
@@ -27,3 +28,9 @@ desktopexporter/internal/frontend/.vite/
 desktopexporter/internal/frontend/*.local
 desktopexporter/internal/frontend/playwright-report/
 desktopexporter/internal/frontend/test-results/
+
+# Electron desktop shell build artifacts
+desktop/dist/
+desktop/out/
+desktop/stage/
+desktop/electron-builder.json

@@ -14,3 +14,10 @@ desktopexporter/internal/server/static/** linguist-generated=true -text
 
 # Keep replayable OTLP fixtures byte-identical across platform checkouts.
 testdata/otlp/**/*.json text eol=lf
+
+# Keep generated desktop app icons binary across platform checkouts.
+desktop/build/** linguist-generated=true -text
+
+# Keep desktop TypeScript sources LF-terminated across Windows and POSIX checkouts.
+desktop/**/*.ts text eol=lf
+desktop/**/*.cts text eol=lf

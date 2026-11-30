@@ -24,6 +24,7 @@
     createImportNavigation,
     lookupImportTarget,
   } from '@/services/files/import-navigation'
+  import { getDesktopBridge } from '@/services/desktop-bridge'
 
   let {
     importFiles,
@@ -61,13 +62,24 @@
     },
     onFailure: reportImportFailure,
   })
+  let menuFileInput = $state<HTMLInputElement | null>(null)
+
   onMount(() => {
     let previous = window.location.href
-    return subscribeToRoute(() => {
+    const unsubscribeRoute = subscribeToRoute(() => {
       if (window.location.href === previous) return
       previous = window.location.href
       importNavigation.cancel()
     })
+    const unsubscribeMenu = getDesktopBridge()?.onMenuAction(action => {
+      if (action === 'import-otlp' && !document.querySelector('dialog[open]')) {
+        menuFileInput?.click()
+      }
+    })
+    return () => {
+      unsubscribeRoute()
+      unsubscribeMenu?.()
+    }
   })
 
   const importer = createFileImporter(window.location.href, reportImportFailure)
@@ -81,6 +93,13 @@
       importRequestKey++
       void importer.enqueue(files, importNavigation.select(files[0].name))
     }
+  }
+  function handleMenuFileChange(event: Event) {
+    const input = event.currentTarget
+    if (!(input instanceof HTMLInputElement)) return
+    const selected = input.files ? Array.from(input.files) : []
+    input.value = ''
+    if (selected.length) handleImportFiles(selected)
   }
   onDestroy(() => {
     importNavigation.cancel()
@@ -203,4 +222,14 @@
   />
 </main>
 
+<input
+  bind:this={menuFileInput}
+  type="file"
+  multiple
+  accept=".json,.jsonl,application/json,application/x-ndjson"
+  hidden
+  tabindex="-1"
+  aria-hidden="true"
+  onchange={handleMenuFileChange}
+/>
 <FileDropOverlay onFiles={handleImportFiles} />

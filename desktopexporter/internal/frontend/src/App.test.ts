@@ -99,6 +99,7 @@ const EMPTY_STATS: Stats = {
 }
 
 beforeEach(() => {
+  delete window.otelDesktop
   vi.clearAllMocks()
   getStats.mockResolvedValue(EMPTY_STATS)
   listDatabases.mockResolvedValue({ managed: false, active: '', databases: [] })
@@ -724,5 +725,60 @@ describe('App real-page composition', () => {
       name: 'Ingestion issues',
     })
     expect(within(panel).queryByText('broken.json')).toBeNull()
+  })
+
+  it('triggers OTLP file import from the desktop menu action on non-Home pages', async () => {
+    const listeners = new Set<
+      (action: 'open-settings' | 'import-otlp') => void
+    >()
+    const unsubscribes: Array<ReturnType<typeof vi.fn>> = []
+    window.otelDesktop = {
+      restartServer: vi.fn().mockResolvedValue(undefined),
+      onMenuAction: listener => {
+        listeners.add(listener)
+        const unsub = vi.fn(() => {
+          listeners.delete(listener)
+        })
+        unsubscribes.push(unsub)
+        return unsub
+      },
+    }
+    const importFiles = vi.fn()
+    const clickSpy = vi
+      .spyOn(HTMLInputElement.prototype, 'click')
+      .mockImplementation(() => {})
+
+    setTestUrl('/logs?time=all')
+    const view = render(App, { props: { importFiles } })
+    await screen.findByText('No logs match this search and time range.')
+
+    expect(listeners.size).toBe(2)
+    for (const listener of listeners) listener('import-otlp')
+    expect(clickSpy).toHaveBeenCalledTimes(1)
+
+    // Ignored when a modal dialog such as Settings is open.
+    for (const listener of listeners) listener('open-settings')
+    expect(
+      await screen.findByRole('dialog', { name: 'Settings' })
+    ).toBeInTheDocument()
+    for (const listener of listeners) listener('import-otlp')
+    expect(clickSpy).toHaveBeenCalledTimes(1)
+
+    const hiddenInput = document.querySelector(
+      'input[type="file"][hidden]'
+    ) as HTMLInputElement | null
+    expect(hiddenInput).not.toBeNull()
+    const sample = new File(['{}'], 'traces.json', {
+      type: 'application/json',
+    })
+    await fireEvent.change(hiddenInput!, { target: { files: [sample] } })
+    expect(importFiles).toHaveBeenCalledWith([sample])
+
+    clickSpy.mockRestore()
+    view.unmount()
+    expect(listeners.size).toBe(0)
+    for (const unsub of unsubscribes) {
+      expect(unsub).toHaveBeenCalledTimes(1)
+    }
   })
 })

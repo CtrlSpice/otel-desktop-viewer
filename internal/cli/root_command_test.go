@@ -355,6 +355,72 @@ func TestViewerReceivesCommandCancellation(t *testing.T) {
 	require.ErrorIs(t, err, context.Canceled)
 }
 
+func TestViewerCancelsOnStdinEOFWhenWatchEnvSet(t *testing.T) {
+	t.Run("cancels when OTEL_DESKTOP_WATCH_STDIN=1 and stdin closes", func(t *testing.T) {
+		t.Setenv("OTEL_DESKTOP_WATCH_STDIN", "1")
+		pr, pw := io.Pipe()
+		t.Cleanup(func() {
+			_ = pw.Close()
+			_ = pr.Close()
+		})
+
+		started := make(chan struct{})
+		done := make(chan error, 1)
+		go func() {
+			_, _, err := execCLI(t, cliOptions{
+				stdin: pr,
+				runViewer: func(runContext context.Context, _ otelcol.CollectorSettings) error {
+					close(started)
+					select {
+					case <-runContext.Done():
+						return runContext.Err()
+					case <-time.After(2 * time.Second):
+						return errors.New("timed out waiting for stdin EOF cancellation")
+					}
+				},
+				openURL: openViewerURLNoop,
+			}, "--open-browser=false")
+			done <- err
+		}()
+
+		<-started
+		require.NoError(t, pw.Close())
+		require.ErrorIs(t, <-done, context.Canceled)
+	})
+
+	t.Run("ignores stdin EOF when OTEL_DESKTOP_WATCH_STDIN is unset", func(t *testing.T) {
+		t.Setenv("OTEL_DESKTOP_WATCH_STDIN", "")
+		pr, pw := io.Pipe()
+		t.Cleanup(func() {
+			_ = pw.Close()
+			_ = pr.Close()
+		})
+
+		started := make(chan struct{})
+		done := make(chan error, 1)
+		go func() {
+			_, _, err := execCLI(t, cliOptions{
+				stdin: pr,
+				runViewer: func(runContext context.Context, _ otelcol.CollectorSettings) error {
+					close(started)
+					select {
+					case <-runContext.Done():
+						return runContext.Err()
+					case <-time.After(100 * time.Millisecond):
+						return nil
+					}
+				},
+				openURL: openViewerURLNoop,
+			}, "--open-browser=false")
+			done <- err
+		}()
+
+		<-started
+		require.NoError(t, pw.Close())
+		require.NoError(t, <-done)
+	})
+}
+
 func TestSubcommandDefaultEndpointFromSavedSettings(t *testing.T) {
 	strVal := func(v string) *string { return &v }
 	intVal := func(v int) *int { return &v }

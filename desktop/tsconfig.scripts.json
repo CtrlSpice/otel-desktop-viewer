@@ -1,0 +1,26 @@
+{
+  "compilerOptions": {
+    "target": "ES2024",
+    "module": "NodeNext",
+    "moduleResolution": "NodeNext",
+    "allowImportingTsExtensions": true,
+    "noEmit": true,
+    "strict": true,
+    "noUncheckedIndexedAccess": true,
+    "esModuleInterop": true,
+    "forceConsistentCasingInFileNames": true,
+    "skipLibCheck": true,
+    "paths": {
+      "@playwright/test": [
+        "../desktopexporter/internal/frontend/node_modules/@playwright/test/index.d.ts"
+      ]
+    }
+  },
+  "include": [
+    "scripts/**/*.ts",
+    "test/**/*.ts",
+    "src/cli-args.ts",
+    "src/ready-line.ts",
+    "src/runtime-policy.ts"
+  ]
+}

@@ -1,6 +1,7 @@
 import AxeBuilder from '@axe-core/playwright'
 import { routeTelemetry } from './telemetry-fixtures'
 import { expect, test } from './test-fixtures'
+import type { DesktopMenuAction } from '../src/services/desktop-bridge'
 import type { SavedSettings, SettingsSnapshot } from '../src/types/api-types'
 
 const DEFAULTS = {
@@ -546,4 +547,102 @@ test('wraps long running values in Startup without horizontal overflow or contro
     expect(row.controlRight).toBeLessThanOrEqual(row.rowRight + 0.5)
     expect(row.badgeRight).toBeLessThanOrEqual(row.controlLeft + 0.5)
   }
+})
+
+test('opens Settings from Electron menu bridge and runs Restart now cleanly', async ({
+  page,
+}) => {
+  await routeEmptyTelemetry(page)
+  let saved: SavedSettings = {}
+  let restarted = false
+
+  await page.addInitScript(() => {
+    const listeners = new Set<(action: DesktopMenuAction) => void>()
+    ;(
+      window as Window & {
+        __triggerMenu?: (action: DesktopMenuAction) => void
+      }
+    ).__triggerMenu = action => {
+      for (const fn of listeners) fn(action)
+    }
+    window.otelDesktop = {
+      onMenuAction: (listener: (action: DesktopMenuAction) => void) => {
+        listeners.add(listener)
+        return () => listeners.delete(listener)
+      },
+      restartServer: async () => {
+        await fetch('/api/test-electron-restart', { method: 'POST' })
+      },
+    }
+  })
+
+  await page.route('**/api/test-electron-restart', async route => {
+    restarted = true
+    await route.fulfill({ status: 204 })
+  })
+  await page.route('**/api/databases', route =>
+    route.fulfill({ json: { managed: false, active: '', databases: [] } })
+  )
+  await page.route('**/api/settings', async route => {
+    if (route.request().method() === 'PUT') {
+      saved = route.request().postDataJSON() as SavedSettings
+      restarted = false
+    }
+    const savedPort = saved.browserPort ?? undefined
+    const effectiveBrowserPort =
+      restarted && savedPort !== undefined ? savedPort : DEFAULTS.browserPort
+    const restartRequired =
+      !restarted &&
+      savedPort !== undefined &&
+      savedPort !== DEFAULTS.browserPort
+    const snapshot: SettingsSnapshot = {
+      effective: { ...DEFAULTS, browserPort: effectiveBrowserPort },
+      saved,
+      defaults: { ...DEFAULTS },
+      sources: {
+        host: 'default',
+        httpPort: 'default',
+        grpcPort: 'default',
+        browserPort: savedPort !== undefined ? 'file' : 'default',
+        openBrowser: 'default',
+        dbMaxSize: 'default',
+        selfTelemetryEndpoint: 'default',
+      },
+      restartRequired,
+      restartRequiredFields: restartRequired ? ['browserPort'] : [],
+    }
+    await route.fulfill({ json: snapshot })
+  })
+
+  await page.goto('/?time=all')
+  await page.evaluate(() => {
+    ;(
+      window as Window & {
+        __triggerMenu?: (action: DesktopMenuAction) => void
+      }
+    ).__triggerMenu?.('open-settings')
+  })
+
+  const dialog = page.getByRole('dialog', { name: 'Settings' })
+  await expect(dialog).toBeVisible()
+  await expect(
+    dialog.getByRole('checkbox', { name: 'Open browser on startup' })
+  ).toHaveCount(0)
+
+  await dialog.getByRole('textbox', { name: 'Browser UI port' }).fill('8095')
+  await dialog.getByRole('button', { name: 'Apply' }).click()
+  await expect(dialog.getByText('Saved · restart to apply')).toBeVisible()
+
+  const restartButton = dialog.getByRole('button', { name: 'Restart now' })
+  await expect(restartButton).toBeVisible()
+
+  const axeResults = await new AxeBuilder({ page })
+    .include('.settings-dialog')
+    .analyze()
+  expect(axeResults.violations).toEqual([])
+
+  await restartButton.click()
+  await expect(dialog.getByText('Viewer restarted.')).toBeVisible()
+  await expect(restartButton).toHaveCount(0)
+  await expect(dialog.getByRole('button', { name: 'Apply' })).toBeDisabled()
 })

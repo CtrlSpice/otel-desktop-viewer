@@ -9,6 +9,7 @@ endif
 export EVALS
 
 FRONTEND := desktopexporter/internal/frontend
+DESKTOP := desktop
 FRONTEND_DIST := $(FRONTEND)/dist
 STATIC := desktopexporter/internal/server/static
 GO_TAGS := -tags=
@@ -23,10 +24,11 @@ endif
 OTLP_DATASET ?= $(CURDIR)/testdata/otlp/small
 OTLP_ENDPOINT ?= http://localhost:4318
 
-.PHONY: install-clean build build-ts build-ts-check run-go dev-ts
+.PHONY: install-clean build build-ts build-ts-check package-desktop test-desktop run-go dev-ts
 install-clean:
 	cd $(FRONTEND) && npm ci
 	cd $(FRONTEND) && npx playwright install chromium
+	cd $(DESKTOP) && npm ci
 
 build: build-ts
 	go build $(GO_TAGS) -o otel-desktop-viewer
@@ -74,6 +76,7 @@ populate-traces populate-logs populate-metrics:
 format:
 	gofmt -w .
 	cd $(FRONTEND) && npm run format
+	cd $(FRONTEND) && ./node_modules/.bin/prettier --config .prettierrc --write ../../../desktop/src ../../../desktop/scripts ../../../desktop/test
 
 # Used by CI and `make lint`.
 format-go-check:
@@ -87,6 +90,10 @@ lint: format-go-check
 	cd $(FRONTEND) && npm run lint
 	cd $(FRONTEND) && npm run check
 	cd $(FRONTEND) && npx tsc --project config/tsconfig.playwright.json
+	cd $(FRONTEND) && ./node_modules/.bin/prettier --config .prettierrc --check ../../../desktop/src ../../../desktop/scripts ../../../desktop/test
+	./$(FRONTEND)/node_modules/.bin/oxlint --deny-warnings $(DESKTOP)/src $(DESKTOP)/scripts $(DESKTOP)/test
+	./$(FRONTEND)/node_modules/.bin/oxlint --config $(FRONTEND)/oxlint.anti-slop.config.ts $(DESKTOP)/src $(DESKTOP)/scripts
+	cd $(DESKTOP) && npm run check
 
 test-go:
 	go test $(GO_TAGS) ./...
@@ -94,6 +101,17 @@ test-go:
 test-ts:
 	cd $(FRONTEND) && npm test
 	cd $(FRONTEND) && npm run test:variant
+	cd $(DESKTOP) && npm test
+
+package-desktop: build-ts
+	@test "$(EVALS)" = "0" || { echo "Desktop packaging only supports EVALS=0"; exit 1; }
+	cd $(FRONTEND) && node scripts/check-lockfile.ts --require-desktop
+	cd $(DESKTOP) && npm run package
+
+test-desktop: build-ts
+	@test "$(EVALS)" = "0" || { echo "Desktop packaging only supports EVALS=0"; exit 1; }
+	cd $(FRONTEND) && node scripts/check-lockfile.ts --require-desktop
+	cd $(DESKTOP) && npm test && npm run package:dir && npm run test:packaged
 
 test-a11y:
 	cd $(FRONTEND) && npm run test:a11y
@@ -112,18 +130,20 @@ help:
 	@echo "Available targets (EVALS=0 default public build; EVALS=1 includes Evals):"
 	@echo ""
 	@echo "Develop:"
-	@echo "  install-clean  - Install locked frontend dependencies and Playwright Chromium"
+	@echo "  install-clean  - Install locked frontend/desktop dependencies and Playwright Chromium"
 	@echo "  build          - Build embedded frontend and Go binary"
 	@echo "  build-ts       - Check lockfile sync, build frontend, and copy embedded assets"
+	@echo "  package-desktop - Package the Electron desktop installer for the host OS"
 	@echo "  run-go         - Run server with managed sessions (port 8000)"
 	@echo "  dev-ts         - Start Vite frontend dev server (port 3001)"
 	@echo "  populate       - POST sample traces, logs, and metrics to OTLP HTTP"
 	@echo ""
 	@echo "Check & tools:"
 	@echo "  format         - Format Go and frontend code (gofmt + Prettier)"
-	@echo "  lint           - Run Go/TS format checks, Oxlint, svelte-check, and Playwright tsc"
+	@echo "  lint           - Run Go/TS format checks, Oxlint, svelte-check, and Playwright/desktop tsc"
 	@echo "  test-go        - Run Go tests"
-	@echo "  test-ts        - Run frontend unit tests and Arrow variant checks"
+	@echo "  test-ts        - Run frontend/desktop unit tests and Arrow variant checks"
 	@echo "  test-a11y      - Run Playwright browser and accessibility tests"
+	@echo "  test-desktop   - Package unpacked Electron app and run packaged desktop tests"
 	@echo "  test           - Run full local check, build, and test gate"
 	@echo "  refresh-macros - Reapply macro DDL to a DuckDB file (DB=path)"
