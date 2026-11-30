@@ -380,7 +380,7 @@ jobs:
           ls -lh desktop-installers
           test -n "$(find desktop-installers -maxdepth 1 -name '*-mac-arm64.dmg')"
           test -n "$(find desktop-installers -maxdepth 1 -name '*-windows-x64.exe')"
-          test -n "$(find desktop-installers -maxdepth 1 -name '*-linux-x64.AppImage')"
+          test -n "$(find desktop-installers -maxdepth 1 -name '*-linux-x86_64.AppImage')"
           test -n "$(find desktop-installers -maxdepth 1 -name '*-linux-arm64.AppImage')"
 
       - name: Merge desktop checksums and validate Homebrew cask rendering
