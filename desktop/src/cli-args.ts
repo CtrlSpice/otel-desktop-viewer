@@ -1,66 +1,80 @@
 const VALUE_FLAGS = new Set([
-  "--host",
-  "--http",
-  "--grpc",
-  "--browser-port",
-  "--db",
-  "--db-max-size",
-  "--self-telemetry-endpoint",
-]);
+  '--host',
+  '--http',
+  '--grpc',
+  '--browser-port',
+  '--db',
+  '--db-max-size',
+  '--self-telemetry-endpoint',
+])
 
-const PORT_FLAGS = new Set(["--http", "--grpc", "--browser-port"]);
+const PORT_FLAGS = new Set(['--http', '--grpc', '--browser-port'])
 
 const IGNORED_EXACT_ARGS = new Set([
-  "--allow-file-access-from-files",
-  "--no-sandbox",
-  "--disable-gpu",
-  "--disable-gpu-sandbox",
-  "--disable-dev-shm-usage",
-  "--enable-logging",
-  "--ozone-platform-hint",
-]);
+  '--allow-file-access-from-files',
+  '--no-sandbox',
+  '--in-process-gpu',
+  '--headless',
+  '--test-type',
+  '--updated',
+  '--variations-seed-version',
+])
 
 const IGNORED_PREFIXES = [
-  "-psn_",
-  "--inspect",
-  "--remote-debugging-",
-  "--user-data-dir=",
-  "--enable-",
-  "--disable-",
-  "--force-",
-  "--ozone-",
-  "--original-process-start-time=",
-  "--flag-switches-",
-  "--crashpad-",
-];
+  '-psn_',
+  '--inspect',
+  '--remote-debugging-',
+  '--remote-allow-origins=',
+  '--user-data-dir=',
+  '--enable-',
+  '--disable-',
+  '--force-',
+  '--ozone-',
+  '--original-process-start-time=',
+  '--flag-switches-',
+  '--crashpad-',
+  '--use-gl=',
+  '--gpu-',
+  '--v=',
+  '--log-level=',
+  '--lang=',
+  '--class=',
+  '--js-flags=',
+  '--field-trial-handle=',
+  '--squirrel-',
+]
 
 function isIgnoredElectronArg(arg: string): boolean {
   if (IGNORED_EXACT_ARGS.has(arg)) {
-    return true;
+    return true
   }
-  return IGNORED_PREFIXES.some((prefix) => arg.startsWith(prefix));
+  return IGNORED_PREFIXES.some(prefix => arg.startsWith(prefix))
+}
+
+function isMacOSLaunchPair(arg: string): boolean {
+  return arg.startsWith('-NS') || arg.startsWith('-Apple')
 }
 
 function validatePortFlag(flag: string, rawValue: string): void {
   if (!/^\d+$/.test(rawValue)) {
     throw new Error(
-      `Invalid port "${rawValue}" for ${flag}: expected an integer between 1 and 65535.`,
-    );
+      `Invalid port "${rawValue}" for ${flag}: expected an integer between 1 and 65535.`
+    )
   }
-  const port = Number(rawValue);
+  const port = Number(rawValue)
   if (!Number.isInteger(port) || port < 1 || port > 65535) {
     throw new Error(
-      `Invalid port "${rawValue}" for ${flag}: expected an integer between 1 and 65535.`,
-    );
+      `Invalid port "${rawValue}" for ${flag}: expected an integer between 1 and 65535.`
+    )
   }
 }
 
 function validateValueFlag(flag: string, value: string): void {
-  if (value.trim() === "") {
-    throw new Error(`Missing value for ${flag}.`);
+  if (value.trim() === '') {
+    throw new Error(`Missing value for ${flag}.`)
   }
   if (PORT_FLAGS.has(flag)) {
-    validatePortFlag(flag, value);
+    validatePortFlag(flag, value)
   }
 }
 
@@ -70,60 +84,73 @@ function validateValueFlag(flag: string, value: string): void {
  * leaving saved `settings.json` values in charge whenever flags are omitted.
  */
 export function buildCollectorArgs(rawArgs: ReadonlyArray<string>): string[] {
-  const forwarded: string[] = ["--open-browser=false"];
+  const forwarded: string[] = ['--open-browser=false']
 
   for (let i = 0; i < rawArgs.length; i++) {
-    const arg = rawArgs[i];
-    if (arg === undefined || arg === "" || arg === "--") {
-      continue;
+    const arg = rawArgs[i]
+    if (arg === undefined || arg === '' || arg === '--') {
+      continue
     }
 
-    if (arg === "--user-data-dir") {
-      i++;
-      continue;
+    if (arg === '--user-data-dir') {
+      const next = rawArgs[i + 1]
+      if (next !== undefined && !next.startsWith('-')) {
+        i++
+      }
+      continue
+    }
+
+    if (isMacOSLaunchPair(arg)) {
+      const next = rawArgs[i + 1]
+      if (next !== undefined && !next.startsWith('-')) {
+        i++
+      }
+      continue
     }
 
     if (isIgnoredElectronArg(arg)) {
-      continue;
+      continue
     }
 
-    if (arg.startsWith("--open-browser")) {
-      if (arg === "--open-browser") {
-        const next = rawArgs[i + 1];
-        if (next === "true" || next === "false") {
-          i++;
+    if (arg === '--open-browser' || arg.startsWith('--open-browser=')) {
+      if (arg === '--open-browser') {
+        const next = rawArgs[i + 1]
+        if (next === 'true' || next === 'false') {
+          i++
         }
       }
-      continue;
+      continue
     }
 
-    const eqIndex = arg.indexOf("=");
+    if (!arg.startsWith('-')) {
+      continue
+    }
+
+    const eqIndex = arg.indexOf('=')
     if (eqIndex > 0) {
-      const flag = arg.slice(0, eqIndex);
-      const value = arg.slice(eqIndex + 1);
+      const flag = arg.slice(0, eqIndex)
+      const value = arg.slice(eqIndex + 1)
       if (VALUE_FLAGS.has(flag)) {
-        validateValueFlag(flag, value);
-        forwarded.push(`${flag}=${value}`);
-        continue;
+        validateValueFlag(flag, value)
+        forwarded.push(`${flag}=${value}`)
+        continue
       }
-      throw new Error(`Unsupported desktop launch flag "${flag}".`);
+      throw new Error(`Unsupported desktop launch flag "${flag}".`)
     }
 
     if (VALUE_FLAGS.has(arg)) {
-      const value = rawArgs[i + 1];
-      if (value === undefined || value.startsWith("-")) {
-        throw new Error(`Missing value for ${arg}.`);
+      const value = rawArgs[i + 1]
+      if (value === undefined || value.startsWith('-')) {
+        throw new Error(`Missing value for ${arg}.`)
       }
-      validateValueFlag(arg, value);
-      forwarded.push(arg, value);
-      i++;
-      continue;
+      validateValueFlag(arg, value)
+      forwarded.push(arg, value)
+      i++
+      continue
     }
 
-    if (arg.startsWith("-")) {
-      throw new Error(`Unsupported desktop launch flag "${arg}".`);
-    }
+    throw new Error(`Unsupported desktop launch flag "${arg}".`)
   }
 
-  return forwarded;
+  return forwarded
 }

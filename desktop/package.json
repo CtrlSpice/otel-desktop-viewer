@@ -14,9 +14,9 @@
     "build:ts": "node scripts/build.ts --skip-go",
     "check": "tsc --noEmit -p tsconfig.json && tsc --noEmit -p tsconfig.scripts.json",
     "generate:icons": "node scripts/generate-icons.ts",
-    "package:dir": "npm run build && electron-builder --dir --publish never -c electron-builder.json",
+    "package:dir": "node scripts/build.ts --test-fuses && electron-builder --dir --publish never -c electron-builder.json",
     "package": "npm run build && electron-builder --publish never -c electron-builder.json",
-    "test": "node --test test/cli-args.test.ts test/ready-line.test.ts test/homebrew-cask.test.ts",
+    "test": "node --test test/cli-args.test.ts test/ready-line.test.ts test/runtime-policy.test.ts test/build.test.ts test/homebrew-cask.test.ts",
     "test:packaged": "node --test test/packaged.test.ts"
   },
   "devDependencies": {

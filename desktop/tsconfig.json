@@ -17,6 +17,7 @@
     "src/main.ts",
     "src/cli-args.ts",
     "src/ready-line.ts",
+    "src/runtime-policy.ts",
     "src/preload.cts"
   ]
 }

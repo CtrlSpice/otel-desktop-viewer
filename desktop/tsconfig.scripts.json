@@ -20,6 +20,7 @@
     "scripts/**/*.ts",
     "test/**/*.ts",
     "src/cli-args.ts",
-    "src/ready-line.ts"
+    "src/ready-line.ts",
+    "src/runtime-policy.ts"
   ]
 }

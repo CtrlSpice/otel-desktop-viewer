@@ -4,142 +4,212 @@ import {
   dialog,
   ipcMain,
   Menu,
+  session,
   shell,
   type IpcMainInvokeEvent,
   type MenuItemConstructorOptions,
-} from "electron";
-import { spawn, type ChildProcess } from "node:child_process";
-import { once } from "node:events";
-import path from "node:path";
-import { createInterface } from "node:readline";
-import { buildCollectorArgs } from "./cli-args.js";
+} from 'electron'
+import { spawn, type ChildProcess } from 'node:child_process'
+import { once } from 'node:events'
+import { mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises'
+import os from 'node:os'
+import path from 'node:path'
+import { createInterface } from 'node:readline'
+import { buildCollectorArgs } from './cli-args.js'
 import {
   parsePortInUseLine,
   parseViewerReadyLine,
   type ViewerReadyInfo,
-} from "./ready-line.js";
+} from './ready-line.js'
+import {
+  type DesktopMenuAction,
+  formatCollectorExitError,
+  isAuthorizedRestartSender,
+  isPublicBuildFeaturesJson,
+  isPublicFeaturesJson,
+  normalizeExternalHttpsUrl,
+  resolveBinaryPath,
+  resolveRestartTargetUrl,
+  resolveSettingsFilePath,
+  sameOrigin,
+} from './runtime-policy.js'
 
-const APP_NAME = "OTel Desktop Viewer";
-const STARTUP_TIMEOUT_MS = 30_000;
-const SHUTDOWN_TIMEOUT_MS = 5_000;
-const FEATURES_TIMEOUT_MS = 5_000;
-const HEADLESS_MODE = process.env["OTEL_DESKTOP_HEADLESS"] === "1";
+const APP_NAME = 'OTel Desktop Viewer'
+const STARTUP_TIMEOUT_MS = 30_000
+const SHUTDOWN_TIMEOUT_MS = 15_000
+const FEATURES_TIMEOUT_MS = 5_000
+const HEADLESS_MODE = process.env['OTEL_DESKTOP_HEADLESS'] === '1'
 
 type RunningCollector = {
-  child: ChildProcess;
-  ready: ViewerReadyInfo;
-  stopping: boolean;
-};
-
-let activeCollector: RunningCollector | null = null;
-let activeOrigin: string | null = null;
-let mainWindow: BrowserWindow | null = null;
-let quitting = false;
-let restartInFlight: Promise<void> | null = null;
-let resolvedBinaryPath = "";
-let resolvedCollectorArgs: string[] = [];
-
-type FeaturesPayload = {
-  evals?: {
-    enabled?: boolean;
-  };
-};
-
-function isFeaturesPayload(value: unknown): value is FeaturesPayload {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
+  child: ChildProcess
+  ready: ViewerReadyInfo
+  stopping: boolean
+  closed: boolean
 }
 
-function isExternalHttpUrl(
-  rawUrl: string,
-  allowedOrigin: string | null,
-): boolean {
-  try {
-    const parsed = new URL(rawUrl);
-    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
-      return false;
-    }
-    return parsed.origin !== allowedOrigin;
-  } catch {
-    return false;
-  }
-}
+type CollectorState =
+  | { status: 'idle' }
+  | { status: 'starting'; controller: AbortController }
+  | { status: 'running'; collector: RunningCollector }
+  | { status: 'restarting'; promise: Promise<void> }
+  | { status: 'quitting'; promise: Promise<void> }
 
-function sameOrigin(rawUrl: string, expectedOrigin: string | null): boolean {
-  if (!expectedOrigin) {
-    return false;
-  }
-  try {
-    return new URL(rawUrl).origin === expectedOrigin;
-  } catch {
-    return false;
-  }
-}
+type StartupPhase = 'waiting' | 'verifying' | 'settled'
 
-function resolveBinaryPath(): string {
-  const override = process.env["OTEL_DESKTOP_VIEWER_BIN"]?.trim();
-  if (override) {
-    return path.resolve(override);
-  }
-  const binaryName =
-    process.platform === "win32"
-      ? "otel-desktop-viewer.exe"
-      : "otel-desktop-viewer";
-  if (app.isPackaged) {
-    return path.join(process.resourcesPath, binaryName);
-  }
-  return path.resolve(import.meta.dirname, "..", "..", binaryName);
-}
+const liveCollectors = new Set<RunningCollector>()
+
+let collectorState: CollectorState = { status: 'idle' }
+let trustedWindowOrigin: string | null = null
+let mainWindow: BrowserWindow | null = null
+let resolvedBinaryPath = ''
+let resolvedCollectorArgs: string[] = []
+let resolvedSettingsFilePath = ''
+let lastGoodSettings: Uint8Array | null = null
+let quitCleanupDone = false
 
 function resolvePreloadPath(): string {
-  return path.join(import.meta.dirname, "preload.cjs");
+  return path.join(import.meta.dirname, 'preload.cjs')
 }
 
 function resolveLinuxWindowIcon(): string | undefined {
-  if (process.platform !== "linux") {
-    return undefined;
+  if (process.platform !== 'linux') {
+    return undefined
   }
-  return path.join(import.meta.dirname, "icon.png");
+  return path.join(import.meta.dirname, 'icon.png')
+}
+
+function activeRunningCollector(): RunningCollector | null {
+  return collectorState.status === 'running' ? collectorState.collector : null
+}
+
+function activeRunningOrigin(): string | null {
+  return collectorState.status === 'running'
+    ? collectorState.collector.ready.origin
+    : null
+}
+
+function isQuitting(): boolean {
+  return collectorState.status === 'quitting' || quitCleanupDone
+}
+
+async function readSettingsSnapshot(
+  filePath: string
+): Promise<Uint8Array | null> {
+  try {
+    return await readFile(filePath)
+  } catch (err) {
+    if (err instanceof Error && 'code' in err && err.code === 'ENOENT') {
+      return null
+    }
+    throw err
+  }
+}
+
+async function writeSettingsSnapshot(
+  filePath: string,
+  bytes: Uint8Array | null
+): Promise<void> {
+  if (bytes === null) {
+    await rm(filePath, { force: true })
+    return
+  }
+  const dir = path.dirname(filePath)
+  await mkdir(dir, { recursive: true, mode: 0o700 })
+  const tempPath = path.join(
+    dir,
+    `.settings.json.${process.pid}.${Date.now()}.tmp`
+  )
+  try {
+    await writeFile(tempPath, bytes, { mode: 0o600 })
+    await rename(tempPath, filePath)
+  } catch (err) {
+    await rm(tempPath, { force: true }).catch(() => {})
+    throw err
+  }
 }
 
 function failAndQuit(message: string): void {
-  if (quitting) {
-    return;
+  if (isQuitting()) {
+    return
   }
-  dialog.showErrorBox(APP_NAME, message);
-  app.quit();
+  collectorState = { status: 'quitting', promise: Promise.resolve() }
+  dialog.showErrorBox(APP_NAME, message)
+  app.quit()
 }
 
-async function verifyPublicFeatures(origin: string): Promise<void> {
-  const response = await fetch(`${origin}/api/features`, {
-    signal: AbortSignal.timeout(FEATURES_TIMEOUT_MS),
-    redirect: "error",
-  });
-  if (!response.ok) {
+async function verifyPublicFeatures(
+  origin: string,
+  signal: AbortSignal
+): Promise<void> {
+  const combined = AbortSignal.any([
+    signal,
+    AbortSignal.timeout(FEATURES_TIMEOUT_MS),
+  ])
+  const [featuresRes, buildFeaturesRes] = await Promise.all([
+    fetch(`${origin}/api/features`, { signal: combined, redirect: 'error' }),
+    fetch(`${origin}/build-features.json`, {
+      signal: combined,
+      redirect: 'error',
+    }),
+  ])
+
+  if (!featuresRes.ok) {
     throw new Error(
-      `Viewer features endpoint returned HTTP ${response.status}.`,
-    );
+      `Viewer features endpoint returned HTTP ${featuresRes.status}.`
+    )
   }
-  const body: unknown = await response.json();
-  if (!isFeaturesPayload(body) || body.evals?.enabled !== false) {
+  if (!buildFeaturesRes.ok) {
     throw new Error(
-      "The bundled viewer did not report the expected public Evals-off build.",
-    );
+      `Viewer build-features manifest returned HTTP ${buildFeaturesRes.status}.`
+    )
+  }
+
+  const [featuresBody, buildFeaturesBody] = await Promise.all([
+    featuresRes.text(),
+    buildFeaturesRes.text(),
+  ])
+  if (
+    !isPublicFeaturesJson(featuresBody) ||
+    !isPublicBuildFeaturesJson(buildFeaturesBody)
+  ) {
+    throw new Error(
+      'The bundled viewer did not report the expected public Evals-off build.'
+    )
+  }
+}
+
+function configureDefaultSession(): void {
+  const defaultSession = session.defaultSession
+  defaultSession.setPermissionRequestHandler((_wc, _permission, callback) => {
+    callback(false)
+  })
+  defaultSession.setPermissionCheckHandler(() => false)
+  void defaultSession.setProxy({ mode: 'direct' })
+}
+
+function openExternalIfHttps(url: string): void {
+  const normalized = normalizeExternalHttpsUrl(url, trustedWindowOrigin)
+  if (normalized) {
+    void shell.openExternal(normalized)
   }
 }
 
 function openOrFocusWindow(): BrowserWindow | null {
-  if (!activeOrigin || quitting) {
-    return null;
+  const initialOrigin = trustedWindowOrigin ?? activeRunningOrigin()
+  if (!initialOrigin || isQuitting()) {
+    return null
   }
+  trustedWindowOrigin = initialOrigin
+
   if (mainWindow && !mainWindow.isDestroyed()) {
     if (!HEADLESS_MODE) {
       if (mainWindow.isMinimized()) {
-        mainWindow.restore();
+        mainWindow.restore()
       }
-      mainWindow.show();
-      mainWindow.focus();
+      mainWindow.show()
+      mainWindow.focus()
     }
-    return mainWindow;
+    return mainWindow
   }
 
   const win = new BrowserWindow({
@@ -154,405 +224,576 @@ function openOrFocusWindow(): BrowserWindow | null {
       contextIsolation: true,
       nodeIntegration: false,
     },
-  });
-  mainWindow = win;
+  })
+  mainWindow = win
 
   win.webContents.setWindowOpenHandler(({ url }) => {
-    if (isExternalHttpUrl(url, activeOrigin)) {
-      void shell.openExternal(url);
-    }
-    return { action: "deny" };
-  });
+    openExternalIfHttps(url)
+    return { action: 'deny' }
+  })
 
-  win.webContents.on("will-navigate", (event, url) => {
-    if (!sameOrigin(url, activeOrigin)) {
-      event.preventDefault();
-      if (isExternalHttpUrl(url, activeOrigin)) {
-        void shell.openExternal(url);
-      }
+  win.webContents.on('will-navigate', (event, url) => {
+    if (!sameOrigin(url, trustedWindowOrigin)) {
+      event.preventDefault()
+      openExternalIfHttps(url)
     }
-  });
+  })
 
-  win.on("closed", () => {
+  win.webContents.on('will-redirect', (event, url) => {
+    if (!sameOrigin(url, trustedWindowOrigin)) {
+      event.preventDefault()
+    }
+  })
+
+  win.webContents.on('will-frame-navigate', details => {
+    if (!sameOrigin(details.url, trustedWindowOrigin)) {
+      details.preventDefault()
+    }
+  })
+
+  win.on('closed', () => {
     if (mainWindow === win) {
-      mainWindow = null;
+      mainWindow = null
     }
-  });
+  })
 
-  const targetUrl = activeCollector?.ready.url ?? activeOrigin;
+  const targetUrl = activeRunningCollector()?.ready.url ?? initialOrigin
   win.loadURL(targetUrl).catch(() => {
-    if (mainWindow === win && !quitting && !restartInFlight) {
-      failAndQuit("Could not open the local viewer window.");
+    if (
+      mainWindow === win &&
+      !isQuitting() &&
+      collectorState.status !== 'restarting'
+    ) {
+      failAndQuit('Could not open the local viewer window.')
     }
-  });
+  })
 
-  return win;
+  return win
 }
 
-async function sendMenuAction(
-  action: "open-settings" | "import-otlp",
-): Promise<void> {
-  const existing = mainWindow && !mainWindow.isDestroyed() ? mainWindow : null;
-  const win = openOrFocusWindow();
-  if (!win) {
-    return;
+async function waitForMainFrameLoad(win: BrowserWindow): Promise<void> {
+  if (win.isDestroyed() || !win.webContents.isLoadingMainFrame()) {
+    return
   }
-  if (!existing || win.webContents.isLoadingMainFrame()) {
-    await new Promise<void>((resolve) => {
-      win.webContents.once("did-finish-load", () => resolve());
-    });
+  await new Promise<void>(resolve => {
+    const settle = (): void => {
+      win.webContents.removeListener('did-finish-load', settle)
+      win.webContents.removeListener('did-fail-load', settle)
+      win.removeListener('closed', settle)
+      resolve()
+    }
+    win.webContents.once('did-finish-load', settle)
+    win.webContents.once('did-fail-load', settle)
+    win.once('closed', settle)
+  })
+}
+
+async function sendMenuAction(action: DesktopMenuAction): Promise<void> {
+  if (collectorState.status !== 'running') {
+    return
+  }
+  const win = openOrFocusWindow()
+  if (!win) {
+    return
+  }
+  await waitForMainFrameLoad(win)
+  if (win.isDestroyed()) {
+    return
+  }
+  const frameUrl = win.webContents.mainFrame.url
+  if (!sameOrigin(frameUrl, trustedWindowOrigin)) {
+    return
+  }
+  if (action === 'import-otlp') {
+    // Grant transient user activation so `<input type="file">.click()` succeeds outside Playwright.
+    await win.webContents.mainFrame.executeJavaScript('0', true)
   }
   if (
     !win.isDestroyed() &&
-    sameOrigin(win.webContents.getURL(), activeOrigin)
+    sameOrigin(win.webContents.mainFrame.url, trustedWindowOrigin)
   ) {
-    win.webContents.send("otel-desktop:menu-action", action);
+    win.webContents.send('otel-desktop:menu-action', action)
   }
 }
 
 async function stopCollector(instance: RunningCollector): Promise<void> {
-  instance.stopping = true;
-  const { child } = instance;
-  if (child.exitCode !== null || child.signalCode !== null) {
-    return;
+  instance.stopping = true
+  const { child } = instance
+  if (instance.closed || child.pid === undefined) {
+    return
   }
 
-  const exitPromise = once(child, "exit");
-  child.kill("SIGTERM");
+  const closePromise = once(child, 'close')
+  child.stdin?.end()
+  if (
+    process.platform !== 'win32' &&
+    child.exitCode === null &&
+    child.signalCode === null
+  ) {
+    child.kill('SIGTERM')
+  }
 
   const killTimer = setTimeout(() => {
-    if (child.exitCode === null && child.signalCode === null) {
-      child.kill("SIGKILL");
+    if (
+      !instance.closed &&
+      child.exitCode === null &&
+      child.signalCode === null
+    ) {
+      child.kill('SIGKILL')
     }
-  }, SHUTDOWN_TIMEOUT_MS);
+  }, SHUTDOWN_TIMEOUT_MS)
 
   try {
-    await exitPromise;
+    await closePromise
   } finally {
-    clearTimeout(killTimer);
+    clearTimeout(killTimer)
   }
 }
 
 async function startCollector(
   binaryPath: string,
   args: ReadonlyArray<string>,
+  signal: AbortSignal
 ): Promise<RunningCollector> {
+  if (signal.aborted) {
+    throw new Error('Viewer startup cancelled.')
+  }
+
   return await new Promise<RunningCollector>((resolve, reject) => {
     const child = spawn(binaryPath, [...args], {
-      stdio: ["ignore", "ignore", "pipe"],
+      stdio: ['pipe', 'ignore', 'pipe'],
       windowsHide: true,
-    });
+      env: { ...process.env, OTEL_DESKTOP_WATCH_STDIN: '1' },
+    })
+
+    child.stdin?.on('error', () => {})
 
     const instance: RunningCollector = {
       child,
-      ready: { url: "", origin: "" },
+      ready: { url: '', origin: '' },
       stopping: false,
-    };
+      closed: false,
+    }
+    liveCollectors.add(instance)
 
-    let settled = false;
-    let busyPort: number | null = null;
-    const recentLines: string[] = [];
+    let phase: StartupPhase = 'waiting'
+    let busyPort: number | null = null
+    const recentLines: string[] = []
 
-    const startupTimer = setTimeout(() => {
-      if (settled) {
-        return;
-      }
-      settled = true;
-      void stopCollector(instance);
-      reject(new Error("Timed out waiting for the bundled viewer to start."));
-    }, STARTUP_TIMEOUT_MS);
+    const rl = child.stderr ? createInterface({ input: child.stderr }) : null
 
-    const finishReject = (err: Error): void => {
-      if (settled) {
-        return;
-      }
-      settled = true;
-      clearTimeout(startupTimer);
-      void stopCollector(instance);
-      reject(err);
-    };
-
-    if (child.stderr) {
-      const rl = createInterface({ input: child.stderr });
-      rl.on("line", (line) => {
-        if (recentLines.length >= 15) {
-          recentLines.shift();
-        }
-        recentLines.push(line);
-
-        const conflict = parsePortInUseLine(line);
-        if (conflict !== null) {
-          busyPort = conflict;
-        }
-
-        if (settled || instance.stopping || quitting) {
-          return;
-        }
-
-        const readyInfo = parseViewerReadyLine(line);
-        if (!readyInfo) {
-          return;
-        }
-
-        void (async (): Promise<void> => {
-          try {
-            await verifyPublicFeatures(readyInfo.origin);
-            if (settled || instance.stopping || quitting) {
-              return;
-            }
-            settled = true;
-            clearTimeout(startupTimer);
-            instance.ready = readyInfo;
-            resolve(instance);
-          } catch (err: unknown) {
-            finishReject(err instanceof Error ? err : new Error(String(err)));
-          }
-        })();
-      });
+    const cleanupListeners = (): void => {
+      clearTimeout(startupTimer)
+      signal.removeEventListener('abort', onAbort)
+      rl?.close()
     }
 
-    child.once("error", () => {
+    const finishReject = (err: Error): void => {
+      if (phase === 'settled') {
+        return
+      }
+      phase = 'settled'
+      cleanupListeners()
+      void stopCollector(instance).finally(() => {
+        reject(err)
+      })
+    }
+
+    const onAbort = (): void => {
+      finishReject(new Error('Viewer startup cancelled.'))
+    }
+    signal.addEventListener('abort', onAbort, { once: true })
+
+    const startupTimer = setTimeout(() => {
       finishReject(
-        new Error(
-          "Could not start the bundled otel-desktop-viewer executable.",
-        ),
-      );
-    });
+        new Error('Timed out waiting for the bundled viewer to start.')
+      )
+    }, STARTUP_TIMEOUT_MS)
 
-    child.once("exit", (code, signal) => {
-      if (!settled) {
-        const detail =
-          busyPort !== null
-            ? `Port ${busyPort} is already in use.`
-            : recentLines.at(-1)?.trim() ||
-              `The bundled viewer exited before becoming ready (code ${code ?? "null"}, signal ${signal ?? "null"}).`;
-        finishReject(new Error(detail));
-        return;
+    if (rl) {
+      rl.on('line', line => {
+        if (recentLines.length >= 15) {
+          recentLines.shift()
+        }
+        recentLines.push(line)
+
+        const conflict = parsePortInUseLine(line)
+        if (conflict !== null) {
+          busyPort = conflict
+        }
+
+        if (phase !== 'waiting' || instance.stopping || isQuitting()) {
+          return
+        }
+
+        const readyInfo = parseViewerReadyLine(line)
+        if (!readyInfo) {
+          return
+        }
+
+        phase = 'verifying'
+        void verifyPublicFeatures(readyInfo.origin, signal)
+          .then(() => {
+            if (
+              phase !== 'verifying' ||
+              instance.stopping ||
+              isQuitting() ||
+              signal.aborted
+            ) {
+              return
+            }
+            phase = 'settled'
+            clearTimeout(startupTimer)
+            signal.removeEventListener('abort', onAbort)
+            instance.ready = readyInfo
+            resolve(instance)
+          })
+          .catch(err => {
+            finishReject(err instanceof Error ? err : new Error(String(err)))
+          })
+      })
+    }
+
+    child.once('error', () => {
+      finishReject(
+        new Error('Could not start the bundled otel-desktop-viewer executable.')
+      )
+    })
+
+    child.once('close', (code, signalName) => {
+      instance.closed = true
+      liveCollectors.delete(instance)
+
+      if (phase !== 'settled') {
+        finishReject(
+          new Error(
+            formatCollectorExitError({
+              busyPort,
+              recentLines,
+              code,
+              signal: signalName,
+              duringStartup: true,
+            })
+          )
+        )
+        return
       }
 
-      if (activeCollector === instance) {
-        activeCollector = null;
-        activeOrigin = null;
+      rl?.close()
+
+      if (
+        collectorState.status === 'running' &&
+        collectorState.collector === instance
+      ) {
+        collectorState = { status: 'idle' }
       }
 
-      if (!instance.stopping && !quitting) {
-        const detail =
-          busyPort !== null
-            ? `Port ${busyPort} is already in use.`
-            : "The bundled viewer stopped unexpectedly.";
-        failAndQuit(detail);
+      if (!instance.stopping && !isQuitting()) {
+        failAndQuit(
+          formatCollectorExitError({
+            busyPort,
+            recentLines,
+            code,
+            signal: signalName,
+            duringStartup: false,
+          })
+        )
       }
-    });
-  });
+    })
+  })
+}
+
+async function syncWindowAfterRestart(
+  previousOrigin: string | null,
+  started: RunningCollector
+): Promise<void> {
+  if (!mainWindow || mainWindow.isDestroyed()) {
+    return
+  }
+  const currentUrl = mainWindow.webContents.mainFrame.url
+  if (sameOrigin(currentUrl, started.ready.origin)) {
+    return
+  }
+  const nextUrl = resolveRestartTargetUrl(
+    currentUrl,
+    previousOrigin,
+    started.ready.url,
+    started.ready.origin
+  )
+  await mainWindow.loadURL(nextUrl)
+}
+
+async function recoverPreviousCollector(
+  previousOrigin: string | null,
+  attemptedSettings: Uint8Array | null
+): Promise<void> {
+  await writeSettingsSnapshot(resolvedSettingsFilePath, lastGoodSettings)
+  if (isQuitting()) {
+    return
+  }
+  const controller = new AbortController()
+  const recovered = await startCollector(
+    resolvedBinaryPath,
+    resolvedCollectorArgs,
+    controller.signal
+  )
+  await writeSettingsSnapshot(resolvedSettingsFilePath, attemptedSettings)
+  collectorState = { status: 'running', collector: recovered }
+  trustedWindowOrigin = recovered.ready.origin
+  await syncWindowAfterRestart(previousOrigin, recovered)
 }
 
 async function restartViewer(): Promise<void> {
-  if (quitting) {
-    return;
+  if (isQuitting()) {
+    return
   }
-  if (restartInFlight) {
-    return await restartInFlight;
+  if (collectorState.status === 'restarting') {
+    return await collectorState.promise
   }
 
   const run = (async (): Promise<void> => {
-    const previousOrigin = activeOrigin;
-    const current = activeCollector;
+    const previousOrigin = trustedWindowOrigin ?? activeRunningOrigin()
+    const current = activeRunningCollector()
     if (current) {
-      activeCollector = null;
-      activeOrigin = null;
-      await stopCollector(current);
+      await stopCollector(current)
+    }
+    if (isQuitting()) {
+      return
     }
 
-    const started = await startCollector(
-      resolvedBinaryPath,
-      resolvedCollectorArgs,
-    );
-    activeCollector = started;
-    activeOrigin = started.ready.origin;
-
-    if (
-      mainWindow &&
-      !mainWindow.isDestroyed() &&
-      previousOrigin !== started.ready.origin
-    ) {
-      let nextUrl = started.ready.url;
-      try {
-        const currentUrl = new URL(mainWindow.webContents.getURL());
-        nextUrl = new URL(
-          currentUrl.pathname + currentUrl.search + currentUrl.hash,
-          started.ready.origin,
-        ).toString();
-      } catch {
-        // Keep started.ready.url if the previous URL was blank or invalid.
+    const attemptedSettings = await readSettingsSnapshot(
+      resolvedSettingsFilePath
+    )
+    const controller = new AbortController()
+    try {
+      const started = await startCollector(
+        resolvedBinaryPath,
+        resolvedCollectorArgs,
+        controller.signal
+      )
+      lastGoodSettings = attemptedSettings
+      collectorState = { status: 'running', collector: started }
+      trustedWindowOrigin = started.ready.origin
+      await syncWindowAfterRestart(previousOrigin, started)
+    } catch (startErr) {
+      if (!isQuitting()) {
+        await recoverPreviousCollector(previousOrigin, attemptedSettings).catch(
+          () => {
+            collectorState = { status: 'idle' }
+          }
+        )
       }
-      await mainWindow.loadURL(nextUrl);
+      throw startErr
     }
-  })();
+  })()
 
-  restartInFlight = run;
+  collectorState = { status: 'restarting', promise: run }
   try {
-    await run;
+    await run
   } finally {
-    if (restartInFlight === run) {
-      restartInFlight = null;
+    if (
+      collectorState.status === 'restarting' &&
+      collectorState.promise === run
+    ) {
+      collectorState = { status: 'idle' }
     }
   }
 }
 
 function buildMenuTemplate(): MenuItemConstructorOptions[] {
-  const isMac = process.platform === "darwin";
+  const isMac = process.platform === 'darwin'
 
   const settingsItem: MenuItemConstructorOptions = {
-    id: "open-settings",
-    label: isMac ? "Settings…" : "Settings…",
-    accelerator: "CmdOrCtrl+,",
+    id: 'open-settings',
+    label: 'Settings…',
+    accelerator: 'CmdOrCtrl+,',
     click: () => {
-      void sendMenuAction("open-settings");
+      void sendMenuAction('open-settings')
     },
-  };
+  }
 
   const importItem: MenuItemConstructorOptions = {
-    id: "import-otlp",
-    label: "Import OTLP…",
-    accelerator: "CmdOrCtrl+O",
+    id: 'import-otlp',
+    label: 'Import OTLP…',
+    accelerator: 'CmdOrCtrl+O',
     click: () => {
-      void sendMenuAction("import-otlp");
+      void sendMenuAction('import-otlp')
     },
-  };
+  }
 
   const restartItem: MenuItemConstructorOptions = {
-    id: "restart-viewer",
-    label: "Restart Viewer",
+    id: 'restart-viewer',
+    label: 'Restart Viewer',
     click: () => {
-      restartViewer().catch((err) => {
-        const message = err instanceof Error ? err.message : String(err);
-        dialog.showErrorBox(APP_NAME, message);
-        if (!activeCollector) {
-          app.quit();
+      restartViewer().catch(err => {
+        const message = err instanceof Error ? err.message : String(err)
+        dialog.showErrorBox(APP_NAME, message)
+        if (!activeRunningCollector() && liveCollectors.size === 0) {
+          app.quit()
         }
-      });
+      })
     },
-  };
+  }
 
-  const template: MenuItemConstructorOptions[] = [];
+  const template: MenuItemConstructorOptions[] = []
 
   if (isMac) {
     template.push({
       label: APP_NAME,
       submenu: [
-        { role: "about" },
-        { type: "separator" },
+        { role: 'about' },
+        { type: 'separator' },
         settingsItem,
-        { type: "separator" },
-        { role: "services" },
-        { type: "separator" },
-        { role: "hide" },
-        { role: "hideOthers" },
-        { role: "unhide" },
-        { type: "separator" },
-        { role: "quit" },
+        { type: 'separator' },
+        { role: 'services' },
+        { type: 'separator' },
+        { role: 'hide' },
+        { role: 'hideOthers' },
+        { role: 'unhide' },
+        { type: 'separator' },
+        { role: 'quit' },
       ],
-    });
+    })
   }
 
   template.push({
-    label: "File",
+    label: 'File',
     submenu: isMac
-      ? [importItem, restartItem, { type: "separator" }, { role: "close" }]
+      ? [importItem, restartItem, { type: 'separator' }, { role: 'close' }]
       : [
           importItem,
           settingsItem,
           restartItem,
-          { type: "separator" },
-          { role: "quit" },
+          { type: 'separator' },
+          { role: 'quit' },
         ],
-  });
+  })
 
-  template.push({ role: "editMenu" });
+  template.push({ role: 'editMenu' })
   template.push({
-    label: "View",
+    label: 'View',
     submenu: [
-      { role: "resetZoom" },
-      { role: "zoomIn" },
-      { role: "zoomOut" },
-      { type: "separator" },
-      { role: "togglefullscreen" },
+      { role: 'resetZoom' },
+      { role: 'zoomIn' },
+      { role: 'zoomOut' },
+      { type: 'separator' },
+      { role: 'togglefullscreen' },
     ],
-  });
-  template.push({ role: "windowMenu" });
+  })
+  template.push({ role: 'windowMenu' })
 
-  return template;
+  return template
 }
 
-ipcMain.handle("otel-desktop:restart", async (event: IpcMainInvokeEvent) => {
-  const senderUrl = event.senderFrame?.url ?? "";
-  if (!sameOrigin(senderUrl, activeOrigin)) {
-    throw new Error("Unauthorized restart request.");
+ipcMain.handle('otel-desktop:restart', async (event: IpcMainInvokeEvent) => {
+  const hasWindow = Boolean(mainWindow && !mainWindow.isDestroyed())
+  if (
+    !isAuthorizedRestartSender({
+      hasWindow,
+      sameWebContents: event.sender === mainWindow?.webContents,
+      sameMainFrame: event.senderFrame === mainWindow?.webContents.mainFrame,
+      frameUrl: event.senderFrame?.url ?? '',
+      trustedOrigin: trustedWindowOrigin,
+    })
+  ) {
+    throw new Error('Unauthorized restart request.')
   }
-  await restartViewer();
-});
+  await restartViewer()
+})
 
-app.on("before-quit", (event) => {
-  const current = activeCollector;
-  if (!current) {
-    quitting = true;
-    return;
+async function performQuitCleanup(): Promise<void> {
+  if (collectorState.status === 'starting') {
+    collectorState.controller.abort()
+  } else if (collectorState.status === 'restarting') {
+    await Promise.allSettled([collectorState.promise])
   }
-  event.preventDefault();
-  if (quitting) {
-    return;
+  const active = Array.from(liveCollectors)
+  await Promise.allSettled(active.map(instance => stopCollector(instance)))
+  trustedWindowOrigin = null
+  collectorState = { status: 'idle' }
+}
+
+app.on('before-quit', event => {
+  if (quitCleanupDone && liveCollectors.size === 0) {
+    return
   }
-  quitting = true;
-  activeCollector = null;
-  activeOrigin = null;
-  void stopCollector(current).finally(() => {
-    app.quit();
-  });
-});
-
-app.on("window-all-closed", () => {
-  if (process.platform !== "darwin") {
-    app.quit();
+  event.preventDefault()
+  if (collectorState.status === 'quitting') {
+    return
   }
-});
+  const cleanupPromise = performQuitCleanup().finally(() => {
+    quitCleanupDone = true
+    app.quit()
+  })
+  collectorState = { status: 'quitting', promise: cleanupPromise }
+})
 
-app.on("activate", () => {
-  openOrFocusWindow();
-});
+app.on('window-all-closed', () => {
+  if (process.platform !== 'darwin') {
+    app.quit()
+  }
+})
 
-app.on("second-instance", () => {
-  openOrFocusWindow();
-});
+app.on('activate', () => {
+  openOrFocusWindow()
+})
+
+app.on('second-instance', () => {
+  openOrFocusWindow()
+})
 
 if (!app.requestSingleInstanceLock()) {
-  app.quit();
+  app.quit()
 } else {
   app
     .whenReady()
     .then(async () => {
-      app.setName(APP_NAME);
+      app.setName(APP_NAME)
       if (HEADLESS_MODE) {
-        app.dock?.hide();
+        app.dock?.hide()
       }
-      Menu.setApplicationMenu(Menu.buildFromTemplate(buildMenuTemplate()));
+      configureDefaultSession()
+      Menu.setApplicationMenu(Menu.buildFromTemplate(buildMenuTemplate()))
 
       const rawArgs = app.isPackaged
         ? process.argv.slice(1)
-        : process.argv.slice(2);
-      resolvedBinaryPath = resolveBinaryPath();
-      resolvedCollectorArgs = buildCollectorArgs(rawArgs);
+        : process.argv.slice(2)
+      resolvedBinaryPath = resolveBinaryPath({
+        isPackaged: app.isPackaged,
+        platform: process.platform,
+        resourcesPath: process.resourcesPath,
+        devModuleDir: import.meta.dirname,
+        envOverride: process.env['OTEL_DESKTOP_VIEWER_BIN'],
+      })
+      resolvedCollectorArgs = buildCollectorArgs(rawArgs)
+      resolvedSettingsFilePath = resolveSettingsFilePath(
+        process.platform,
+        {
+          LOCALAPPDATA: process.env['LOCALAPPDATA'],
+          XDG_DATA_HOME: process.env['XDG_DATA_HOME'],
+        },
+        os.homedir()
+      )
 
+      const controller = new AbortController()
+      collectorState = { status: 'starting', controller }
       const started = await startCollector(
         resolvedBinaryPath,
         resolvedCollectorArgs,
-      );
-      activeCollector = started;
-      activeOrigin = started.ready.origin;
-      openOrFocusWindow();
+        controller.signal
+      )
+      if (isQuitting()) {
+        await stopCollector(started)
+        return
+      }
+      lastGoodSettings = await readSettingsSnapshot(resolvedSettingsFilePath)
+      collectorState = { status: 'running', collector: started }
+      trustedWindowOrigin = started.ready.origin
+      openOrFocusWindow()
     })
-    .catch((err) => {
+    .catch(err => {
       const message =
-        err instanceof Error ? err.message : "Could not launch the viewer.";
-      failAndQuit(message);
-    });
+        err instanceof Error ? err.message : 'Could not launch the viewer.'
+      failAndQuit(message)
+    })
 }
