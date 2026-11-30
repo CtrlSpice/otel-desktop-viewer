@@ -329,10 +329,12 @@ jobs:
         run: node desktopexporter/internal/frontend/scripts/check-lockfile.ts --require-desktop
 
       - name: Format check (Prettier on desktop package)
+        if: matrix.os == 'ubuntu-latest'
         run: ./node_modules/.bin/prettier --config .prettierrc --check ../../../desktop/src ../../../desktop/scripts ../../../desktop/test
         working-directory: desktopexporter/internal/frontend
 
       - name: Lint desktop package (Oxlint and anti-slop)
+        if: matrix.os == 'ubuntu-latest'
         run: |
           ./desktopexporter/internal/frontend/node_modules/.bin/oxlint --deny-warnings desktop/src desktop/scripts desktop/test
           ./desktopexporter/internal/frontend/node_modules/.bin/oxlint --config desktopexporter/internal/frontend/oxlint.anti-slop.config.ts desktop/src desktop/scripts
@@ -350,7 +352,8 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          cask_file="${RUNNER_TEMP}/otel-desktop-viewer.rb"
+          mkdir -p "${RUNNER_TEMP}/Casks"
+          cask_file="${RUNNER_TEMP}/Casks/otel-desktop-viewer.rb"
           node desktop/scripts/render-homebrew-cask.ts \
             --version 0.9.0 \
             --mac-arm64-sha256 aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa \
