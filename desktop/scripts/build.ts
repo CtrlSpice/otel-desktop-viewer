@@ -10,10 +10,6 @@ import {
 import path from "node:path";
 import type { Configuration } from "electron-builder";
 
-type AzureSignOptions = NonNullable<
-  NonNullable<Configuration["win"]>["azureSignOptions"]
->;
-
 const desktopDir = path.resolve(import.meta.dirname, "..");
 const repoRoot = path.resolve(desktopDir, "..");
 const outDir = path.join(desktopDir, "out");
@@ -116,48 +112,9 @@ function compileTypeScript(): void {
   );
 }
 
-function resolveAzureSignOptions(): AzureSignOptions | undefined {
-  const publisherName = process.env["AZURE_SIGN_PUBLISHER_NAME"]?.trim();
-  const enabledByLogin = process.env["AZURE_SIGN_ENABLED"]?.trim() === "1";
-  const hasEnvCreds =
-    Boolean(process.env["AZURE_TENANT_ID"]?.trim()) &&
-    Boolean(process.env["AZURE_CLIENT_ID"]?.trim());
-  if (!publisherName || (!enabledByLogin && !hasEnvCreds)) {
-    return undefined;
-  }
-  return {
-    publisherName,
-    endpoint:
-      process.env["AZURE_SIGN_ENDPOINT"]?.trim() ||
-      "https://eus.codesigning.azure.net/",
-    codeSigningAccountName:
-      process.env["AZURE_SIGN_ACCOUNT_NAME"]?.trim() || "ctrlspice-signing",
-    certificateProfileName:
-      process.env["AZURE_SIGN_PROFILE_NAME"]?.trim() || "otel-desktop-viewer",
-  };
-}
-
 function writeBuilderConfig(version: string): void {
-  const azureSignOptions = resolveAzureSignOptions();
   const hasMacSigning = Boolean(process.env["CSC_LINK"]?.trim());
   const linuxArch = process.arch === "arm64" ? "arm64" : "x64";
-
-  const winConfig: NonNullable<Configuration["win"]> = azureSignOptions
-    ? {
-        icon: "build/icon.ico",
-        artifactName:
-          "OTel-Desktop-Viewer-Setup-${version}-windows-${arch}.${ext}",
-        target: [{ target: "nsis", arch: ["x64"] }],
-        verifyUpdateCodeSignature: true,
-        azureSignOptions,
-      }
-    : {
-        icon: "build/icon.ico",
-        artifactName:
-          "OTel-Desktop-Viewer-Setup-${version}-windows-${arch}.${ext}",
-        target: [{ target: "nsis", arch: ["x64"] }],
-        verifyUpdateCodeSignature: false,
-      };
 
   const config: Configuration = {
     appId: "com.ctrlspice.otel-desktop-viewer",
@@ -192,7 +149,13 @@ function writeBuilderConfig(version: string): void {
       artifactName: "OTel-Desktop-Viewer-${version}-mac-${arch}.${ext}",
       target: [{ target: "dmg", arch: ["arm64"] }],
     },
-    win: winConfig,
+    win: {
+      icon: "build/icon.ico",
+      artifactName:
+        "OTel-Desktop-Viewer-Setup-${version}-windows-${arch}.${ext}",
+      target: [{ target: "nsis", arch: ["x64"] }],
+      verifyUpdateCodeSignature: false,
+    },
     nsis: {
       oneClick: false,
       allowToChangeInstallationDirectory: true,

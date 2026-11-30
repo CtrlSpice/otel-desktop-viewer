@@ -46,7 +46,6 @@ jobs:
 
   prepare:
     needs: build-frontend
-    environment: ${{ startsWith(github.ref, 'refs/tags/v') && 'release' || '' }}
     strategy:
       matrix:
         include:
@@ -201,21 +200,6 @@ jobs:
           chmod 600 "$key_file"
           echo "APPLE_API_KEY=${key_file}" >> "$GITHUB_ENV"
 
-      - name: Log in to Azure via OIDC for Windows Artifact Signing
-        if: ${{ matrix.goos == 'windows' && secrets.AZURE_CLIENT_ID != '' && secrets.AZURE_TENANT_ID != '' && secrets.AZURE_SUBSCRIPTION_ID != '' && secrets.AZURE_SIGN_PUBLISHER_NAME != '' }}
-        shell: bash
-        env:
-          AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
-          AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
-          AZURE_SUBSCRIPTION_ID: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
-        run: |
-          set -euo pipefail
-          token_json="$(curl --fail --silent --show-error -H "Authorization: bearer ${ACTIONS_ID_TOKEN_REQUEST_TOKEN}" "${ACTIONS_ID_TOKEN_REQUEST_URL}&audience=api://AzureADTokenExchange")"
-          oidc_token="$(node -e 'process.stdout.write(JSON.parse(process.argv[1]).value)' "$token_json")"
-          az login --service-principal --username "$AZURE_CLIENT_ID" --tenant "$AZURE_TENANT_ID" --federated-token "$oidc_token" --output none
-          az account set --subscription "$AZURE_SUBSCRIPTION_ID"
-          echo "AZURE_SIGN_ENABLED=1" >> "$GITHUB_ENV"
-
       - name: Package desktop installer
         shell: bash
         env:
@@ -223,10 +207,6 @@ jobs:
           CSC_KEY_PASSWORD: ${{ matrix.goos == 'darwin' && secrets.MACOS_SIGN_PASSWORD || '' }}
           APPLE_API_KEY_ID: ${{ matrix.goos == 'darwin' && secrets.MACOS_NOTARY_KEY_ID || '' }}
           APPLE_API_ISSUER: ${{ matrix.goos == 'darwin' && secrets.MACOS_NOTARY_ISSUER_ID || '' }}
-          AZURE_SIGN_PUBLISHER_NAME: ${{ matrix.goos == 'windows' && secrets.AZURE_SIGN_PUBLISHER_NAME || '' }}
-          AZURE_SIGN_ENDPOINT: ${{ matrix.goos == 'windows' && vars.AZURE_SIGN_ENDPOINT || '' }}
-          AZURE_SIGN_ACCOUNT_NAME: ${{ matrix.goos == 'windows' && vars.AZURE_SIGN_ACCOUNT_NAME || '' }}
-          AZURE_SIGN_PROFILE_NAME: ${{ matrix.goos == 'windows' && vars.AZURE_SIGN_PROFILE_NAME || '' }}
         run: |
           set -euo pipefail
           prebuilt_bin="$(find "dist/${{ matrix.goos }}_${{ matrix.goarch }}" -type f \( -name 'otel-desktop-viewer' -o -name 'otel-desktop-viewer.exe' \) | head -n 1)"
