@@ -67,6 +67,7 @@ test('buildElectronBuilderConfig configures release fuses, ad-hoc unsigned macOS
     enableEmbeddedAsarIntegrityValidation: true,
     onlyLoadAppFromAsar: true,
     grantFileProtocolExtraPrivileges: false,
+    resetAdHocDarwinSignature: true,
   })
   assert.equal(unsignedLocal.mac?.identity, '-')
   assert.equal(unsignedLocal.mac?.hardenedRuntime, false)
@@ -86,6 +87,7 @@ test('buildElectronBuilderConfig configures release fuses, ad-hoc unsigned macOS
     signedRelease.electronFuses?.enableNodeCliInspectArguments,
     false
   )
+  assert.equal(signedRelease.electronFuses?.resetAdHocDarwinSignature, false)
   assert.equal(signedRelease.mac?.identity, undefined)
   assert.equal(signedRelease.mac?.hardenedRuntime, true)
   assert.equal(signedRelease.mac?.entitlements, 'build/entitlements.mac.plist')

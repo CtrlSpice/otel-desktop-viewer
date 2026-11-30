@@ -1,5 +1,4 @@
 import assert from 'node:assert/strict'
-import path from 'node:path'
 import test from 'node:test'
 import {
   formatCollectorExitError,
@@ -102,7 +101,7 @@ test('resolveBinaryPath locks packaged builds to resourcesPath and allows env ov
       devModuleDir: '/repo/desktop/out',
       envOverride: 'C:\\evil.exe',
     }),
-    path.join('C:\\App\\resources', 'otel-desktop-viewer.exe')
+    'C:\\App\\resources\\otel-desktop-viewer.exe'
   )
   assert.equal(
     resolveBinaryPath({
@@ -130,6 +129,18 @@ test('resolveSettingsFilePath matches OS app-data locations', () => {
   assert.equal(
     resolveSettingsFilePath('darwin', {}, '/Users/mila'),
     '/Users/mila/Library/Application Support/com.ctrlspice.otel-desktop-viewer/settings/settings.json'
+  )
+  assert.equal(
+    resolveSettingsFilePath(
+      'win32',
+      { LOCALAPPDATA: 'C:\\Users\\mila\\Local' },
+      'C:\\Users\\mila'
+    ),
+    'C:\\Users\\mila\\Local\\OTel Desktop Viewer\\settings\\settings.json'
+  )
+  assert.equal(
+    resolveSettingsFilePath('win32', {}, 'C:\\Users\\mila'),
+    'C:\\Users\\mila\\AppData\\Local\\OTel Desktop Viewer\\settings\\settings.json'
   )
   assert.equal(
     resolveSettingsFilePath(

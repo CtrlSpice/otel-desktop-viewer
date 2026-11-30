@@ -130,18 +130,19 @@ export function resolveRestartTargetUrl(
 }
 
 export function resolveBinaryPath(options: BinaryPathOptions): string {
+  const pathApi = options.platform === 'win32' ? path.win32 : path.posix
   const binaryName =
     options.platform === 'win32'
       ? 'otel-desktop-viewer.exe'
       : 'otel-desktop-viewer'
   if (options.isPackaged) {
-    return path.join(options.resourcesPath, binaryName)
+    return pathApi.join(options.resourcesPath, binaryName)
   }
   const override = options.envOverride?.trim()
   if (override) {
-    return path.resolve(override)
+    return pathApi.resolve(override)
   }
-  return path.resolve(options.devModuleDir, '..', '..', binaryName)
+  return pathApi.resolve(options.devModuleDir, '..', '..', binaryName)
 }
 
 export function resolveSettingsFilePath(
@@ -149,8 +150,9 @@ export function resolveSettingsFilePath(
   env: SettingsPathEnv,
   homeDir: string
 ): string {
+  const pathApi = platform === 'win32' ? path.win32 : path.posix
   if (platform === 'darwin') {
-    return path.join(
+    return pathApi.join(
       homeDir,
       'Library',
       'Application Support',
@@ -161,8 +163,8 @@ export function resolveSettingsFilePath(
   }
   if (platform === 'win32') {
     const localAppData =
-      env.LOCALAPPDATA?.trim() || path.join(homeDir, 'AppData', 'Local')
-    return path.join(
+      env.LOCALAPPDATA?.trim() || pathApi.join(homeDir, 'AppData', 'Local')
+    return pathApi.join(
       localAppData,
       'OTel Desktop Viewer',
       'settings',
@@ -171,10 +173,15 @@ export function resolveSettingsFilePath(
   }
   const xdgDataHome = env.XDG_DATA_HOME?.trim()
   const baseDir =
-    xdgDataHome && path.isAbsolute(xdgDataHome)
+    xdgDataHome && pathApi.isAbsolute(xdgDataHome)
       ? xdgDataHome
-      : path.join(homeDir, '.local', 'share')
-  return path.join(baseDir, 'otel-desktop-viewer', 'settings', 'settings.json')
+      : pathApi.join(homeDir, '.local', 'share')
+  return pathApi.join(
+    baseDir,
+    'otel-desktop-viewer',
+    'settings',
+    'settings.json'
+  )
 }
 
 export function isPublicFeaturesJson(rawJson: string): boolean {

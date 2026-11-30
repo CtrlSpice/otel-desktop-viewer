@@ -90,6 +90,7 @@ export function buildElectronBuilderConfig(
       enableEmbeddedAsarIntegrityValidation: true,
       onlyLoadAppFromAsar: true,
       grantFileProtocolExtraPrivileges: false,
+      resetAdHocDarwinSignature: !options.hasMacSigning,
     },
     files: ['out/**/*', 'package.json'],
     extraResources: [
