@@ -273,3 +273,76 @@ jobs:
             echo 'Public build includes an Evals dependency'
             exit 1
           fi
+
+  desktop:
+    needs: frontend
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    env:
+      CGO_ENABLED: 1
+      EVALS: '0'
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Set up Go
+        uses: actions/setup-go@v7
+        with:
+          go-version: '1.26'
+
+      - name: Set up Node
+        uses: actions/setup-node@v7
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+          cache-dependency-path: |
+            desktopexporter/internal/frontend/package-lock.json
+            desktop/package-lock.json
+
+      - name: Pin the C toolchain cgo uses (Windows)
+        if: matrix.os == 'windows-latest'
+        run: |
+          $bin = 'C:\mingw64\bin'
+          if (-not (Test-Path (Join-Path $bin 'gcc.exe'))) {
+            Write-Host "::error::No gcc at $bin. See #324."
+            exit 1
+          }
+          echo $bin >> $env:GITHUB_PATH
+
+      - name: Install frontend dependencies (Playwright Electron driver)
+        run: npm ci
+        working-directory: desktopexporter/internal/frontend
+
+      - name: Install Linux Electron runtime dependencies
+        if: matrix.os == 'ubuntu-latest'
+        run: npx playwright install-deps chromium
+        working-directory: desktopexporter/internal/frontend
+
+      - name: Install desktop dependencies
+        run: npm ci
+        working-directory: desktop
+
+      - name: Type check desktop package
+        run: npm run check
+        working-directory: desktop
+
+      - name: Run desktop unit tests
+        run: npm test
+        working-directory: desktop
+
+      - name: Package unpacked desktop app
+        run: npm run package:dir
+        working-directory: desktop
+
+      - name: Run packaged desktop tests (Linux Xvfb)
+        if: matrix.os == 'ubuntu-latest'
+        run: xvfb-run --auto-servernum npm run test:packaged
+        working-directory: desktop
+
+      - name: Run packaged desktop tests
+        if: matrix.os != 'ubuntu-latest'
+        run: npm run test:packaged
+        working-directory: desktop
