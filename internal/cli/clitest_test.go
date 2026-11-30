@@ -78,6 +78,7 @@ type cliOptions struct {
 	client       *http.Client
 	now          func() time.Time
 	ctx          context.Context
+	stdin        io.Reader
 	runViewer    runCollectorFunc
 	openURL      openURLFunc
 	settingsPath string
@@ -122,6 +123,9 @@ func execCLI(t *testing.T, opts cliOptions, args ...string) (string, string, err
 	}
 	if opts.ctx != nil {
 		cmd.SetContext(opts.ctx)
+	}
+	if opts.stdin != nil {
+		cmd.SetIn(opts.stdin)
 	}
 	cmd.SetArgs(args)
 	err := cmd.Execute()

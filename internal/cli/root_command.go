@@ -7,6 +7,7 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
+	"os"
 	"strconv"
 	"strings"
 	"time"
@@ -112,10 +113,16 @@ func newRootCommand(
 				SettingSources:        resolved.Sources,
 				SelfTelemetryEndpoint: resolved.Effective.SelfTelemetryEndpoint,
 			})
-			if effectiveOpenBrowser {
-				go openViewerAfterDelay(cmd.Context(), resolved.Effective.Host, resolved.Effective.BrowserPort, openURL)
+			runCtx := cmd.Context()
+			if os.Getenv("OTEL_DESKTOP_WATCH_STDIN") == "1" {
+				var cancel context.CancelFunc
+				runCtx, cancel = watchStdinEOF(runCtx, cmd.InOrStdin())
+				defer cancel()
 			}
-			return runViewer(cmd.Context(), collectorSettings)
+			if effectiveOpenBrowser {
+				go openViewerAfterDelay(runCtx, resolved.Effective.Host, resolved.Effective.BrowserPort, openURL)
+			}
+			return runViewer(runCtx, collectorSettings)
 		},
 	}
 	root.CompletionOptions.DisableDefaultCmd = true
@@ -213,6 +220,20 @@ func openViewerAfterDelay(ctx context.Context, host string, port int, openURL op
 	case <-timer.C:
 		_ = openURL(viewerEndpointURL(host, port) + "/")
 	}
+}
+
+// watchStdinEOF cancels the returned context when r hits EOF so desktop shells
+// on Windows can request graceful collector shutdown by closing stdin.
+func watchStdinEOF(parent context.Context, r io.Reader) (context.Context, context.CancelFunc) {
+	ctx, cancel := context.WithCancel(parent)
+	if r == nil {
+		return ctx, cancel
+	}
+	go func() {
+		_, _ = io.Copy(io.Discard, r)
+		cancel()
+	}()
+	return ctx, cancel
 }
 
 func viewerEndpointURL(host string, port int) string {

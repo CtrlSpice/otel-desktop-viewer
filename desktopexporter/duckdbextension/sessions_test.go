@@ -614,7 +614,7 @@ func TestExtensionReadyLogsBoundViewerURL(t *testing.T) {
 	fields := entries[0].ContextMap()
 	_, boundPort, splitErr := net.SplitHostPort(ext.server.ListenAddr())
 	require.NoError(t, splitErr)
-	assert.Equal(t, "http://localhost:"+boundPort, fields["url"])
+	assert.Equal(t, "http://127.0.0.1:"+boundPort, fields["url"])
 	assert.EqualValues(t, 14318, fields["otlp_http_port"])
 	assert.EqualValues(t, 14317, fields["otlp_grpc_port"])
 }

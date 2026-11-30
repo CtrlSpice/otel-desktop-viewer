@@ -218,9 +218,17 @@ func (e *DuckDBExtension) Ready() error {
 	if e.server == nil {
 		return nil
 	}
+	boundAddr := strings.TrimSpace(e.server.ListenAddr())
+	if boundAddr == "" {
+		return nil
+	}
+	readyURL := viewerReadyURL(e.cfg.Endpoint, boundAddr)
+	if readyURL == "" {
+		return nil
+	}
 	e.logger.Info(
 		"Viewer ready",
-		zap.String("url", viewerReadyURL(e.cfg.Endpoint, e.server.ListenAddr())),
+		zap.String("url", readyURL),
 		zap.Int("otlp_http_port", e.cfg.OTLPHTTPPort),
 		zap.Int("otlp_grpc_port", e.cfg.OTLPGRPCPort),
 	)
@@ -241,14 +249,21 @@ func viewerReadyURL(configuredEndpoint, boundAddr string) string {
 		host = strings.TrimSpace(boundHost)
 	}
 	if host == "" {
-		host = "localhost"
+		host = "127.0.0.1"
 	} else if addr, err := netip.ParseAddr(host); err == nil && addr.IsUnspecified() {
-		host = "localhost"
+		if addr.Is6() {
+			host = "::1"
+		} else {
+			host = "127.0.0.1"
+		}
 	}
 
 	port := strings.TrimSpace(boundPort)
 	if boundErr != nil || port == "" {
 		port = strings.TrimSpace(cfgPort)
+	}
+	if port == "" {
+		return ""
 	}
 	return "http://" + net.JoinHostPort(host, port)
 }
