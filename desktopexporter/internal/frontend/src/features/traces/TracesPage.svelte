@@ -143,6 +143,7 @@
     signal: 'traces',
     preserveMissingSelection: true,
     getItemID: trace => trace.traceID,
+    itemQueryFor: id => routeContext.traceSelections.get(id),
     initialSort: { column: 'startTime', direction: 'desc' },
     compare: compareTraceSummaries,
     fetchList: async signal => {
@@ -672,6 +673,7 @@
     actionError = null
     try {
       await telemetryAPI.clearTraces()
+      routeContext.traceSelections.clear()
       clearTraceDetail()
       navigateToItem('traces', null, 'replace')
       await page.runListFetch()
@@ -686,6 +688,7 @@
     actionError = null
     try {
       await telemetryAPI.deleteTraces([traceID])
+      routeContext.traceSelections.delete(traceID)
       if (page.selectedID === traceID) {
         clearTraceDetail()
         navigateToItem('traces', null, 'replace')

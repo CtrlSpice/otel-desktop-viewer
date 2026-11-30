@@ -726,6 +726,64 @@ function normalizedText(el: HTMLElement): string {
 }
 
 describe('shareable subtree focus', () => {
+  it('recalls the selected span and subtree when revisiting a trace from the drawer or footer', async () => {
+    const root = makeSpanNode('root')
+    const branch = makeSpanNode('branch')
+    branch.depth = 1
+    branch.spanData.parentSpanID = 'root'
+    const child = makeSpanNode('child')
+    child.depth = 2
+    child.spanData.parentSpanID = 'branch'
+    searchTraceSummaries.mockResolvedValue([
+      makeTraceSummary(),
+      makeTraceSummary({
+        traceID: 'trace-2',
+        rootSpan: { name: 'GET /cart', serviceName: 'cart-service' },
+      }),
+    ])
+    getStats.mockResolvedValue(makeStats())
+    getTraceView.mockImplementation(async (id: string) =>
+      id === 'trace-1'
+        ? { ...makeTraceData(0), spans: [root, branch, child] }
+        : makeTraceData(0, id, 'cart')
+    )
+    setTestUrl('/traces/trace-1?start=100&end=200')
+    renderWithContexts(TracesPage)
+    const row = (id: string) =>
+      document.querySelector<HTMLElement>(`tr[data-span-id="${id}"]`)
+    const query = () => Object.fromEntries(new URLSearchParams(location.search))
+
+    await fireEvent.click(
+      await screen.findByRole('button', { name: 'Focus on branch subtree' })
+    )
+    await fireEvent.click(row('child')!)
+    await fireEvent.click(await screen.findByText('GET /cart'))
+    await waitFor(() => expect(row('cart')).not.toBeNull())
+    expect(query()).toEqual({ span: 'cart', start: '100', end: '200' })
+    await fireEvent.click(
+      screen.getByRole('button', { name: 'Previous trace' })
+    )
+    await waitFor(() => expect(row('child')).not.toBeNull())
+    expect(row('root')).toBeNull()
+    expect(query()).toEqual({
+      span: 'child',
+      focus: 'branch',
+      start: '100',
+      end: '200',
+    })
+
+    navigate('/traces/trace-2')
+    await waitFor(() => expect(row('cart')).not.toBeNull())
+    navigate('/traces/trace-1?span=branch')
+    await waitFor(() => expect(row('root')).not.toBeNull())
+    expect(query()).toEqual({ span: 'branch' })
+    await fireEvent.click(screen.getByRole('button', { name: 'Next trace' }))
+    await waitFor(() => expect(row('cart')).not.toBeNull())
+    await fireEvent.click(screen.getByText('GET /orders'))
+    await waitFor(() => expect(row('root')).not.toBeNull())
+    expect(query()).toEqual({ span: 'branch' })
+  })
+
   it('opens a focus-only link, keeps focus on child selection, and restores the scope with Back', async () => {
     const root = makeSpanNode('root')
     const branch = makeSpanNode('branch')
