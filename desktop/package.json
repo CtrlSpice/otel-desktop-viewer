@@ -1,0 +1,28 @@
+{
+  "name": "otel-desktop-viewer-desktop",
+  "productName": "OTel Desktop Viewer",
+  "version": "0.0.0",
+  "description": "OpenTelemetry Desktop Viewer",
+  "author": "CtrlSpice <amelia.ardath@gmail.com>",
+  "license": "Apache-2.0",
+  "homepage": "https://github.com/CtrlSpice/otel-desktop-viewer",
+  "private": true,
+  "type": "module",
+  "main": "out/main.js",
+  "scripts": {
+    "build": "node scripts/build.ts",
+    "build:ts": "node scripts/build.ts --skip-go",
+    "check": "tsc --noEmit -p tsconfig.json && tsc --noEmit -p tsconfig.scripts.json",
+    "generate:icons": "node scripts/generate-icons.ts",
+    "package:dir": "npm run build && electron-builder --dir --publish never -c electron-builder.json",
+    "package": "npm run build && electron-builder --publish never -c electron-builder.json",
+    "test": "node --test test/cli-args.test.ts test/ready-line.test.ts test/homebrew-cask.test.ts",
+    "test:packaged": "node --test test/packaged.test.ts"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.10",
+    "electron": "45.2.3",
+    "electron-builder": "26.18.0",
+    "typescript": "^6.0.3"
+  }
+}

@@ -1,0 +1,325 @@
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { once } from "node:events";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { createRequire } from "node:module";
+import net from "node:net";
+import os from "node:os";
+import path from "node:path";
+import test from "node:test";
+
+const desktopDir = path.resolve(import.meta.dirname, "..");
+const repoRoot = path.resolve(desktopDir, "..");
+const requireFromFrontend = createRequire(
+  path.join(
+    repoRoot,
+    "desktopexporter",
+    "internal",
+    "frontend",
+    "package.json",
+  ),
+);
+const { _electron, expect } = requireFromFrontend(
+  "@playwright/test",
+) as typeof import("@playwright/test");
+
+type FixtureManifest = {
+  requests: Array<{ signal: string; file: string }>;
+  storedCounts: { spans: number; logs: number; datapoints: number };
+};
+
+type PackagedPaths = {
+  electronExecutable: string;
+  bundledCliExecutable: string;
+};
+
+function resolvePackagedPaths(): PackagedPaths {
+  const distDir = path.join(desktopDir, "dist");
+  if (process.platform === "darwin") {
+    const contents = path.join(
+      distDir,
+      "mac-arm64",
+      "OTel Desktop Viewer.app",
+      "Contents",
+    );
+    return {
+      electronExecutable: path.join(contents, "MacOS", "OTel Desktop Viewer"),
+      bundledCliExecutable: path.join(
+        contents,
+        "Resources",
+        "otel-desktop-viewer",
+      ),
+    };
+  }
+  if (process.platform === "win32") {
+    const unpacked = path.join(distDir, "win-unpacked");
+    return {
+      electronExecutable: path.join(unpacked, "OTel Desktop Viewer.exe"),
+      bundledCliExecutable: path.join(
+        unpacked,
+        "resources",
+        "otel-desktop-viewer.exe",
+      ),
+    };
+  }
+  const unpackedDir =
+    process.arch === "arm64" ? "linux-arm64-unpacked" : "linux-unpacked";
+  const unpacked = path.join(distDir, unpackedDir);
+  return {
+    electronExecutable: path.join(unpacked, "otel-desktop-viewer-app"),
+    bundledCliExecutable: path.join(
+      unpacked,
+      "resources",
+      "otel-desktop-viewer",
+    ),
+  };
+}
+
+function resolveIsolatedAppDataDir(sandboxRoot: string): string {
+  if (process.platform === "darwin") {
+    return path.join(
+      sandboxRoot,
+      "home",
+      "Library",
+      "Application Support",
+      "com.ctrlspice.otel-desktop-viewer",
+    );
+  }
+  if (process.platform === "win32") {
+    return path.join(sandboxRoot, "localappdata", "OTel Desktop Viewer");
+  }
+  return path.join(sandboxRoot, "xdg-data", "otel-desktop-viewer");
+}
+
+function buildIsolatedEnv(sandboxRoot: string): Record<string, string> {
+  const overriddenKeys =
+    /^(?:home|userprofile|xdg_data_home|xdg_config_home|localappdata|appdata)$/i;
+  const env: Record<string, string> = {};
+  for (const [key, val] of Object.entries(process.env)) {
+    if (val !== undefined && !overriddenKeys.test(key)) {
+      env[key] = val;
+    }
+  }
+  const fakeHome = path.join(sandboxRoot, "home");
+  env["HOME"] = fakeHome;
+  env["USERPROFILE"] = fakeHome;
+  env["XDG_DATA_HOME"] = path.join(sandboxRoot, "xdg-data");
+  env["XDG_CONFIG_HOME"] = path.join(sandboxRoot, "xdg-config");
+  env["LOCALAPPDATA"] = path.join(sandboxRoot, "localappdata");
+  env["APPDATA"] = path.join(sandboxRoot, "appdata");
+  env["OTEL_DESKTOP_HEADLESS"] = "1";
+  return env;
+}
+
+async function reservePorts(count: number): Promise<number[]> {
+  const servers: net.Server[] = [];
+  for (let i = 0; i < count; i++) {
+    const srv = net.createServer();
+    srv.listen(0, "127.0.0.1");
+    await once(srv, "listening");
+    servers.push(srv);
+  }
+  const ports = servers.map((srv) => {
+    const addr = srv.address();
+    assert.ok(addr && typeof addr === "object");
+    return addr.port;
+  });
+  await Promise.all(
+    servers.map(
+      (srv) =>
+        new Promise<void>((resolve) => {
+          srv.close(() => resolve());
+        }),
+    ),
+  );
+  return ports;
+}
+
+test("packaged desktop app honors settings.json, imports via menu, restarts onto a new port, intercepts external links, and releases ports on quit", async () => {
+  const { electronExecutable, bundledCliExecutable } = resolvePackagedPaths();
+  const [initialUiPort, nextUiPort, httpPort, grpcPort] = await reservePorts(4);
+  assert.ok(initialUiPort && nextUiPort && httpPort && grpcPort);
+
+  const sandboxRoot = await mkdtemp(
+    path.join(os.tmpdir(), "otel-desktop-e2e-"),
+  );
+  const env = buildIsolatedEnv(sandboxRoot);
+  const appDataDir = resolveIsolatedAppDataDir(sandboxRoot);
+  const settingsDir = path.join(appDataDir, "settings");
+  await mkdir(
+    path.join(sandboxRoot, "home", "Library", "Application Support"),
+    { recursive: true, mode: 0o700 },
+  );
+  await mkdir(appDataDir, { recursive: true, mode: 0o700 });
+  await mkdir(settingsDir, { recursive: true, mode: 0o700 });
+
+  // Seed settings.json so launching with zero port flags reads saved settings.
+  await writeFile(
+    path.join(settingsDir, "settings.json"),
+    JSON.stringify(
+      {
+        host: "127.0.0.1",
+        browserPort: initialUiPort,
+        httpPort,
+        grpcPort,
+      },
+      null,
+      2,
+    ),
+    { mode: 0o600 },
+  );
+
+  const electronUserData = path.join(sandboxRoot, "electron-user-data");
+  const initialOrigin = `http://127.0.0.1:${initialUiPort}`;
+  const nextOrigin = `http://127.0.0.1:${nextUiPort}`;
+
+  const launchArgs = [`--user-data-dir=${electronUserData}`];
+  if (process.platform === "linux" && process.env["CI"] === "true") {
+    launchArgs.push("--no-sandbox");
+  }
+
+  const electronApp = await _electron.launch({
+    executablePath: electronExecutable,
+    args: launchArgs,
+    env,
+  });
+
+  try {
+    const page = await electronApp.firstWindow({ timeout: 35_000 });
+    await page.locator("main").waitFor({ timeout: 15_000 });
+    assert.equal(new URL(page.url()).origin, initialOrigin);
+
+    const featuresRes = await fetch(`${initialOrigin}/api/features`);
+    const featuresJson = (await featuresRes.json()) as {
+      evals: { enabled: boolean };
+    };
+    assert.equal(featuresJson.evals.enabled, false);
+
+    // 1. Native File -> Import OTLP… menu item + bundled CLI parity (discovering endpoint from settings.json)
+    const fixtureDir = path.join(repoRoot, "testdata", "otlp", "small");
+    const manifest = JSON.parse(
+      await readFile(path.join(fixtureDir, "manifest.json"), "utf8"),
+    ) as FixtureManifest;
+    const [firstRequest, ...remainingRequests] = manifest.requests;
+    assert.ok(firstRequest);
+
+    const queryCounts = (): number[] => {
+      const raw = execFileSync(
+        bundledCliExecutable,
+        [
+          "query",
+          "--json",
+          "select (select count(*) from spans), (select count(*) from logs), (select count(*) from metric_datapoints)",
+        ],
+        { env, encoding: "utf8" },
+      );
+      const parsed = JSON.parse(raw) as { rows: Array<Array<number | string>> };
+      return (parsed.rows[0] ?? []).map(Number);
+    };
+
+    const chooserPromise = page.waitForEvent("filechooser");
+    await electronApp.evaluate(({ Menu }) => {
+      const item = Menu.getApplicationMenu()?.getMenuItemById("import-otlp");
+      item?.click(item, undefined, {});
+    });
+    const chooser = await chooserPromise;
+    await chooser.setFiles(path.join(fixtureDir, firstRequest.file));
+    await expect
+      .poll(queryCounts, { timeout: 15_000 })
+      .toEqual([manifest.storedCounts.spans, 0, 0]);
+
+    // 2. Native Settings… menu item + Save new Viewer port + one-click Restart now
+    await electronApp.evaluate(({ Menu }) => {
+      const item = Menu.getApplicationMenu()?.getMenuItemById("open-settings");
+      item?.click(item, undefined, {});
+    });
+    const dialogLoc = page.getByRole("dialog", { name: "Settings" });
+    await dialogLoc.waitFor({ state: "visible" });
+    await dialogLoc.getByRole("tab", { name: "Startup" }).click();
+
+    const viewerPortInput = dialogLoc.getByRole("textbox", {
+      name: "Browser UI port",
+    });
+    await viewerPortInput.fill(String(nextUiPort));
+    await dialogLoc.getByRole("button", { name: "Apply" }).click();
+
+    const restartNowBtn = dialogLoc.getByRole("button", {
+      name: "Restart now",
+    });
+    await restartNowBtn.waitFor({ state: "visible" });
+    await restartNowBtn.click();
+
+    await expect
+      .poll(() => new URL(page.url()).origin, { timeout: 25_000 })
+      .toBe(nextOrigin);
+    await page.locator("main").waitFor({ timeout: 15_000 });
+    await expect
+      .poll(queryCounts, { timeout: 15_000 })
+      .toEqual([manifest.storedCounts.spans, 0, 0]);
+
+    // 3. External links open in OS browser instead of navigating the Electron window
+    await electronApp.evaluate(({ shell }) => {
+      const opened: string[] = [];
+      (globalThis as Record<string, unknown>)["__openedExternal"] = opened;
+      shell.openExternal = async (target: string): Promise<void> => {
+        opened.push(target);
+      };
+    });
+    await page.evaluate(() => {
+      window.open("https://opentelemetry.io/docs/", "_blank");
+    });
+    const externalUrls = await electronApp.evaluate(
+      () =>
+        (globalThis as Record<string, unknown>)["__openedExternal"] as string[],
+    );
+    assert.deepEqual(externalUrls, ["https://opentelemetry.io/docs/"]);
+    assert.equal(new URL(page.url()).origin, nextOrigin);
+
+    // 4. On macOS, closing the window keeps the collector ingesting OTLP data until Quit
+    if (process.platform === "darwin") {
+      const closeEvent = page.waitForEvent("close");
+      await electronApp.evaluate(({ BrowserWindow }) => {
+        BrowserWindow.getAllWindows()[0]?.close();
+      });
+      await closeEvent;
+
+      for (const req of remainingRequests) {
+        const payload = await readFile(path.join(fixtureDir, req.file), "utf8");
+        const ingestRes: Response = await fetch(
+          `http://127.0.0.1:${httpPort}/v1/${req.signal}`,
+          {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: payload,
+          },
+        );
+        assert.equal(ingestRes.status, 200);
+      }
+
+      const reopenedPromise = electronApp.waitForEvent("window");
+      await electronApp.evaluate(({ app }) => {
+        app.emit("activate");
+      });
+      const reopenedPage = await reopenedPromise;
+      await reopenedPage.locator("main").waitFor({ timeout: 15_000 });
+      const { spans, logs, datapoints } = manifest.storedCounts;
+      await expect
+        .poll(queryCounts, { timeout: 15_000 })
+        .toEqual([spans, logs, datapoints]);
+    }
+  } finally {
+    await electronApp.close();
+  }
+
+  // 5. Verify all collector listeners exited and released their TCP ports
+  for (const port of [nextUiPort, httpPort, grpcPort]) {
+    const probe = net.createServer();
+    probe.listen(port, "127.0.0.1");
+    await once(probe, "listening");
+    await new Promise<void>((resolve) => {
+      probe.close(() => resolve());
+    });
+  }
+
+  await rm(sandboxRoot, { recursive: true, force: true });
+});
