@@ -239,6 +239,14 @@ Her name is **Lulu**. She is very pink, and I love her. She's been our [mascot](
 
 See the [Contributor guide](docs/CONTRIBUTING.md). Please read our [Code of Conduct](docs/CODE_OF_CONDUCT.md) before participating.
 
+## Code signing policy
+
+Free code signing provided by [SignPath.io](https://signpath.io), certificate by [SignPath Foundation](https://signpath.org).
+
+- **Committers and reviewers:** [CtrlSpice](https://github.com/CtrlSpice)
+- **Approvers:** [CtrlSpice](https://github.com/CtrlSpice)
+- **Privacy policy:** This program will not transfer any information to other networked systems unless specifically requested by the user or the person installing or operating it (such as when an external `--self-telemetry-endpoint` is explicitly configured).
+
 ## License
 
 Apache 2.0, see LICENSE
