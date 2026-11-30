@@ -4,6 +4,7 @@
 .clinerules/
 .opencode/
 otel-desktop-viewer
+otel-desktop-viewer.exe
 .vscode/
 *.db
 *.duckdb*

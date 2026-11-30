@@ -78,10 +78,9 @@ archives:
         formats: ['zip']
     name_template: "{{ .ProjectName }}_{{ .Os }}_{{ .Arch }}"
   
-  # Homebrew excludes Windows.
+  # Homebrew on macOS installs from the DMG; archive only Linux CLI tarballs here.
   - id: homebrew-archive
     ids:
-      - macos_arm64
       - linux_amd64
       - linux_arm64
     formats: 

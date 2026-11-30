@@ -1,5 +1,5 @@
-import { readFileSync } from 'node:fs'
-import { join } from 'node:path'
+import { existsSync, readFileSync } from 'node:fs'
+import { join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 interface RawLockPackage {
@@ -56,68 +56,93 @@ function parseLockfile(raw: string, path: string): Lockfile {
   }
 }
 
-const frontend = fileURLToPath(new URL('../', import.meta.url))
-const lockPath = join(frontend, 'package-lock.json')
-const installedPath = join(frontend, 'node_modules', '.package-lock.json')
+function verifyPackageLock(
+  label: string,
+  dir: string,
+  required: boolean
+): void {
+  const lockPath = join(dir, 'package-lock.json')
+  const installedPath = join(dir, 'node_modules', '.package-lock.json')
+  if (!existsSync(lockPath)) {
+    return
+  }
+  if (!required && !existsSync(join(dir, 'node_modules'))) {
+    return
+  }
 
-const expected = parseLockfile(readFileSync(lockPath, 'utf8'), lockPath)
+  const expected = parseLockfile(readFileSync(lockPath, 'utf8'), lockPath)
 
-let installed: Lockfile
-try {
-  installed = parseLockfile(readFileSync(installedPath, 'utf8'), installedPath)
-} catch (error) {
-  if (
-    error instanceof Error &&
-    isErrnoException(error) &&
-    error.code === 'ENOENT'
-  ) {
+  let installed: Lockfile
+  try {
+    installed = parseLockfile(
+      readFileSync(installedPath, 'utf8'),
+      installedPath
+    )
+  } catch (error) {
+    if (
+      error instanceof Error &&
+      isErrnoException(error) &&
+      error.code === 'ENOENT'
+    ) {
+      console.error(
+        `${label} node_modules is missing. Run 'make install-clean' first.`
+      )
+      process.exit(1)
+    }
+    throw error
+  }
+
+  const mismatches: string[] = []
+  if (expected.lockfileVersion !== installed.lockfileVersion) {
+    mismatches.push(
+      `lockfileVersion: lockfile ${expected.lockfileVersion}, installed ${installed.lockfileVersion}`
+    )
+  }
+
+  for (const [pkg, inst] of installed.packages) {
+    const exp = expected.packages.get(pkg)
+    if (!exp) {
+      mismatches.push(
+        `${pkg}: installed (${inst.version}), absent from lockfile`
+      )
+      continue
+    }
+    if (exp.version !== inst.version || exp.integrity !== inst.integrity) {
+      mismatches.push(
+        `${pkg}: lockfile ${exp.version}, installed ${inst.version}`
+      )
+    }
+  }
+
+  for (const [pkg, exp] of expected.packages) {
+    if (exp.optional) continue
+    if (!installed.packages.has(pkg)) {
+      mismatches.push(
+        `${pkg}: missing from node_modules (lockfile ${exp.version})`
+      )
+    }
+  }
+
+  if (mismatches.length > 0) {
     console.error(
-      "frontend node_modules is missing; run 'make install-clean' first."
+      `${label} node_modules is out of sync with package-lock.json:`
+    )
+    for (const line of mismatches.slice(0, 5)) {
+      console.error(`  - ${line}`)
+    }
+    if (mismatches.length > 5) {
+      console.error(`  ... and ${mismatches.length - 5} more`)
+    }
+    console.error(
+      "Run 'make install-clean' so embedded frontend builds match CI asset hashes."
     )
     process.exit(1)
   }
-  throw error
 }
 
-const mismatches: string[] = []
-if (expected.lockfileVersion !== installed.lockfileVersion) {
-  mismatches.push(
-    `lockfileVersion: lockfile ${expected.lockfileVersion}, installed ${installed.lockfileVersion}`
-  )
-}
+const frontend = fileURLToPath(new URL('../', import.meta.url))
+const desktop = resolve(frontend, '..', '..', '..', 'desktop')
+const requireDesktop = process.argv.includes('--require-desktop')
 
-for (const [pkg, inst] of installed.packages) {
-  const exp = expected.packages.get(pkg)
-  if (!exp) {
-    mismatches.push(`${pkg}: installed (${inst.version}), absent from lockfile`)
-    continue
-  }
-  if (exp.version !== inst.version || exp.integrity !== inst.integrity) {
-    mismatches.push(
-      `${pkg}: lockfile ${exp.version}, installed ${inst.version}`
-    )
-  }
-}
-
-for (const [pkg, exp] of expected.packages) {
-  if (exp.optional) continue
-  if (!installed.packages.has(pkg)) {
-    mismatches.push(
-      `${pkg}: missing from node_modules (lockfile ${exp.version})`
-    )
-  }
-}
-
-if (mismatches.length > 0) {
-  console.error('frontend node_modules is out of sync with package-lock.json:')
-  for (const line of mismatches.slice(0, 5)) {
-    console.error(`  - ${line}`)
-  }
-  if (mismatches.length > 5) {
-    console.error(`  ... and ${mismatches.length - 5} more`)
-  }
-  console.error(
-    "Run 'make install-clean' so embedded frontend builds match CI asset hashes."
-  )
-  process.exit(1)
-}
+verifyPackageLock('frontend', frontend, true)
+verifyPackageLock('desktop', desktop, requireDesktop)

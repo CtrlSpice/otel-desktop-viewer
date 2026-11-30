@@ -76,6 +76,7 @@ populate-traces populate-logs populate-metrics:
 format:
 	gofmt -w .
 	cd $(FRONTEND) && npm run format
+	cd $(FRONTEND) && ./node_modules/.bin/prettier --config .prettierrc --write ../../../desktop/src ../../../desktop/scripts ../../../desktop/test
 
 # Used by CI and `make lint`.
 format-go-check:
@@ -89,6 +90,9 @@ lint: format-go-check
 	cd $(FRONTEND) && npm run lint
 	cd $(FRONTEND) && npm run check
 	cd $(FRONTEND) && npx tsc --project config/tsconfig.playwright.json
+	cd $(FRONTEND) && ./node_modules/.bin/prettier --config .prettierrc --check ../../../desktop/src ../../../desktop/scripts ../../../desktop/test
+	./$(FRONTEND)/node_modules/.bin/oxlint --deny-warnings $(DESKTOP)/src $(DESKTOP)/scripts $(DESKTOP)/test
+	./$(FRONTEND)/node_modules/.bin/oxlint --config $(FRONTEND)/oxlint.anti-slop.config.ts $(DESKTOP)/src $(DESKTOP)/scripts
 	cd $(DESKTOP) && npm run check
 
 test-go:
@@ -99,10 +103,14 @@ test-ts:
 	cd $(FRONTEND) && npm run test:variant
 	cd $(DESKTOP) && npm test
 
-package-desktop:
+package-desktop: build-ts
+	@test "$(EVALS)" = "0" || { echo "Desktop packaging only supports EVALS=0"; exit 1; }
+	cd $(FRONTEND) && node scripts/check-lockfile.ts --require-desktop
 	cd $(DESKTOP) && npm run package
 
-test-desktop:
+test-desktop: build-ts
+	@test "$(EVALS)" = "0" || { echo "Desktop packaging only supports EVALS=0"; exit 1; }
+	cd $(FRONTEND) && node scripts/check-lockfile.ts --require-desktop
 	cd $(DESKTOP) && npm test && npm run package:dir && npm run test:packaged
 
 test-a11y:

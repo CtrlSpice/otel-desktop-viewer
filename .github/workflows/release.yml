@@ -173,6 +173,24 @@ jobs:
           overwrite: true
           retention-days: 7
 
+      - name: Verify macOS signing and notarization secrets on tag release
+        if: ${{ matrix.goos == 'darwin' && github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') }}
+        shell: bash
+        env:
+          CHECK_SIGN_P12: ${{ secrets.MACOS_SIGN_P12 }}
+          CHECK_SIGN_PASSWORD: ${{ secrets.MACOS_SIGN_PASSWORD }}
+          CHECK_NOTARY_KEY: ${{ secrets.MACOS_NOTARY_KEY }}
+          CHECK_NOTARY_KEY_ID: ${{ secrets.MACOS_NOTARY_KEY_ID }}
+          CHECK_NOTARY_ISSUER_ID: ${{ secrets.MACOS_NOTARY_ISSUER_ID }}
+        run: |
+          set -euo pipefail
+          for var_name in CHECK_SIGN_P12 CHECK_SIGN_PASSWORD CHECK_NOTARY_KEY CHECK_NOTARY_KEY_ID CHECK_NOTARY_ISSUER_ID; do
+            if [[ -z "${!var_name}" ]]; then
+              echo "::error::Missing required macOS signing or notarization secret for tag release (${var_name})."
+              exit 1
+            fi
+          done
+
       - name: Set up Node for desktop packaging
         uses: actions/setup-node@v7
         with:
@@ -185,7 +203,7 @@ jobs:
         working-directory: desktop
 
       - name: Stage macOS App Store Connect key for desktop notarization
-        if: ${{ matrix.goos == 'darwin' && secrets.MACOS_SIGN_P12 != '' && secrets.MACOS_NOTARY_KEY != '' }}
+        if: ${{ matrix.goos == 'darwin' && github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && secrets.MACOS_SIGN_P12 != '' && secrets.MACOS_NOTARY_KEY != '' }}
         shell: bash
         env:
           RAW_NOTARY_KEY: ${{ secrets.MACOS_NOTARY_KEY }}
@@ -205,18 +223,30 @@ jobs:
         env:
           CSC_LINK: ${{ matrix.goos == 'darwin' && secrets.MACOS_SIGN_P12 || '' }}
           CSC_KEY_PASSWORD: ${{ matrix.goos == 'darwin' && secrets.MACOS_SIGN_PASSWORD || '' }}
-          APPLE_API_KEY_ID: ${{ matrix.goos == 'darwin' && secrets.MACOS_NOTARY_KEY_ID || '' }}
-          APPLE_API_ISSUER: ${{ matrix.goos == 'darwin' && secrets.MACOS_NOTARY_ISSUER_ID || '' }}
+          APPLE_API_KEY_ID: ${{ matrix.goos == 'darwin' && github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && secrets.MACOS_NOTARY_KEY_ID || '' }}
+          APPLE_API_ISSUER: ${{ matrix.goos == 'darwin' && github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && secrets.MACOS_NOTARY_ISSUER_ID || '' }}
+          OTEL_DESKTOP_NOTARIZE: ${{ (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) && '1' || '0' }}
         run: |
           set -euo pipefail
-          prebuilt_bin="$(find "dist/${{ matrix.goos }}_${{ matrix.goarch }}" -type f \( -name 'otel-desktop-viewer' -o -name 'otel-desktop-viewer.exe' \) | head -n 1)"
-          if [[ -z "$prebuilt_bin" ]]; then
-            echo "::error::Could not find GoReleaser binary in dist/${{ matrix.goos }}_${{ matrix.goarch }}"
+          bins=()
+          while IFS= read -r -d '' candidate; do
+            bins+=("$candidate")
+          done < <(find "dist/${{ matrix.goos }}_${{ matrix.goarch }}" -type f \( -name 'otel-desktop-viewer' -o -name 'otel-desktop-viewer.exe' \) -print0)
+          if [[ ${#bins[@]} -ne 1 ]]; then
+            echo "::error::Expected 1 GoReleaser binary in dist/${{ matrix.goos }}_${{ matrix.goarch }}, found ${#bins[@]}"
             exit 1
           fi
-          export OTEL_DESKTOP_PREBUILT_BINARY="$prebuilt_bin"
+          export OTEL_DESKTOP_PREBUILT_BINARY="${bins[0]}"
           export OTEL_DESKTOP_VERSION="${GITHUB_REF_NAME#v}"
           npm run package --prefix desktop
+
+      - name: Verify signed and notarized macOS desktop app
+        if: ${{ matrix.goos == 'darwin' && github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          codesign --verify --deep --strict "desktop/dist/mac-arm64/OTel Desktop Viewer.app"
+          xcrun stapler validate "desktop/dist/mac-arm64/OTel Desktop Viewer.app"
 
       - name: Clean up staged macOS App Store Connect key
         if: ${{ always() && matrix.goos == 'darwin' }}
@@ -228,11 +258,10 @@ jobs:
         with:
           name: desktop-installer-${{ matrix.build_id }}
           path: |
-            desktop/dist/*.dmg
-            desktop/dist/*.exe
-            desktop/dist/*.AppImage
+            desktop/dist/OTel-Desktop-Viewer-*.dmg
+            desktop/dist/OTel-Desktop-Viewer-*.exe
+            desktop/dist/OTel-Desktop-Viewer-*.AppImage
             !desktop/dist/*.blockmap
-            !desktop/dist/*uninstaller*
           if-no-files-found: error
           overwrite: true
           retention-days: 7
@@ -242,6 +271,9 @@ jobs:
   release:
     needs: prepare
     runs-on: ubuntu-24.04
+    concurrency:
+      group: release-publish
+      cancel-in-progress: false
     steps:
       - name: Checkout
         uses: actions/checkout@v7
@@ -291,6 +323,7 @@ jobs:
           find dist -type f | head -50
       - name: Generate release app token
         id: release-app-token
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
         uses: actions/create-github-app-token@v3
         with:
           client-id: ${{ vars.RELEASE_APP_CLIENT_ID }}
@@ -316,7 +349,7 @@ jobs:
           version: v2.19.0
           args: continue --merge
         env:
-          GITHUB_TOKEN: ${{ steps.release-app-token.outputs.token }}
+          GITHUB_TOKEN: ${{ steps.release-app-token.outputs.token || secrets.GITHUB_TOKEN }}
           GORELEASER_KEY: ${{ secrets.GORELEASER_KEY }}
           # Set repo variable PRERELEASE_PUBLISH=true to push alpha/beta/rc to Homebrew, GHCR, and GemFury.
           PRERELEASE_PUBLISH: ${{ vars.PRERELEASE_PUBLISH }}
@@ -345,27 +378,20 @@ jobs:
           test -n "$(find desktop-installers -maxdepth 1 -name '*-linux-x64.AppImage')"
           test -n "$(find desktop-installers -maxdepth 1 -name '*-linux-arm64.AppImage')"
 
-      - name: Upload desktop installers and unified checksums to GitHub Release
-        if: startsWith(github.ref, 'refs/tags/v')
+      - name: Merge desktop checksums and validate Homebrew cask rendering
         shell: bash
-        env:
-          GH_TOKEN: ${{ steps.release-app-token.outputs.token }}
         run: |
           set -euo pipefail
           (
             cd desktop-installers
             sha256sum OTel-Desktop-Viewer-*
           ) >> dist/checksums.txt
-          gh release upload "${GITHUB_REF_NAME}" desktop-installers/OTel-Desktop-Viewer-* dist/checksums.txt --clobber
 
-      - name: Publish unified Homebrew cask
-        if: startsWith(github.ref, 'refs/tags/v') && (!contains(github.ref_name, '-') || vars.PRERELEASE_PUBLISH == 'true')
-        shell: bash
-        env:
-          GH_TOKEN: ${{ steps.release-app-token.outputs.token }}
-        run: |
-          set -euo pipefail
-          version="${GITHUB_REF_NAME#v}"
+          if [[ "${GITHUB_EVENT_NAME}" == "push" && "${GITHUB_REF}" == refs/tags/v* ]]; then
+            version="${GITHUB_REF_NAME#v}"
+          else
+            version="0.0.0"
+          fi
           mac_dmg="OTel-Desktop-Viewer-${version}-mac-arm64.dmg"
           linux_amd64="otel-desktop-viewer_homebrew_linux_amd64.tar.gz"
           linux_arm64="otel-desktop-viewer_homebrew_linux_arm64.tar.gz"
@@ -374,22 +400,41 @@ jobs:
           linux_amd64_sha="$(awk -v f="$linux_amd64" '$2 == f { print $1 }' dist/checksums.txt)"
           linux_arm64_sha="$(awk -v f="$linux_arm64" '$2 == f { print $1 }' dist/checksums.txt)"
 
-          tap_dir="${RUNNER_TEMP}/homebrew-otel-desktop-viewer"
-          rm -rf "$tap_dir"
-          git clone "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY_OWNER}/homebrew-otel-desktop-viewer.git" "$tap_dir"
-          mkdir -p "${tap_dir}/Casks"
-
           node desktop/scripts/render-homebrew-cask.ts \
             --version "$version" \
             --mac-arm64-sha256 "$mac_sha" \
             --linux-amd64-sha256 "$linux_amd64_sha" \
             --linux-arm64-sha256 "$linux_arm64_sha" \
-            --out "${tap_dir}/Casks/otel-desktop-viewer.rb"
+            --out "${RUNNER_TEMP}/otel-desktop-viewer.rb"
+
+      - name: Upload desktop installers and unified checksums to GitHub Release
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+        shell: bash
+        env:
+          GH_TOKEN: ${{ steps.release-app-token.outputs.token }}
+        run: gh release upload "${GITHUB_REF_NAME}" desktop-installers/OTel-Desktop-Viewer-* dist/checksums.txt --clobber
+
+      - name: Publish unified Homebrew cask
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && (!contains(github.ref_name, '-') || vars.PRERELEASE_PUBLISH == 'true')
+        shell: bash
+        env:
+          GH_TOKEN: ${{ steps.release-app-token.outputs.token }}
+        run: |
+          set -euo pipefail
+          auth_header="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GH_TOKEN" | base64 | tr -d '\n')"
+          tap_dir="${RUNNER_TEMP}/homebrew-otel-desktop-viewer"
+          rm -rf "$tap_dir"
+          git -c "http.https://github.com/.extraheader=${auth_header}" clone "https://github.com/${GITHUB_REPOSITORY_OWNER}/homebrew-otel-desktop-viewer.git" "$tap_dir"
+          mkdir -p "${tap_dir}/Casks"
+          cp "${RUNNER_TEMP}/otel-desktop-viewer.rb" "${tap_dir}/Casks/otel-desktop-viewer.rb"
 
           git -C "$tap_dir" config user.name "github-actions[bot]"
           git -C "$tap_dir" config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           if [[ -n "$(git -C "$tap_dir" status --porcelain)" ]]; then
             git -C "$tap_dir" add Casks/otel-desktop-viewer.rb
             git -C "$tap_dir" commit --no-gpg-sign -m "Update otel-desktop-viewer cask to ${GITHUB_REF_NAME}"
-            git -C "$tap_dir" push origin HEAD
+            if ! git -C "$tap_dir" -c "http.https://github.com/.extraheader=${auth_header}" push origin HEAD; then
+              git -C "$tap_dir" -c "http.https://github.com/.extraheader=${auth_header}" pull --rebase origin HEAD
+              git -C "$tap_dir" -c "http.https://github.com/.extraheader=${auth_header}" push origin HEAD
+            fi
           fi
