@@ -32,6 +32,10 @@ test('renderHomebrewCask renders Homebrew-compliant macOS and Linux stanzas with
   assert.match(cask, /uninstall quit: "com\.ctrlspice\.otel-desktop-viewer"/)
   assert.match(cask, /zap trash: \[/)
   assert.match(cask, /arch arm: "arm64", intel: "amd64"/)
+  assert.match(
+    cask,
+    /desc "Friendly OpenTelemetry desktop app for traces, metrics, and logs"/
+  )
   assert.match(cask, /otel-desktop-viewer_homebrew_linux_#\{arch\}\.tar\.gz/)
 })
 

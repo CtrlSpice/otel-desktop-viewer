@@ -2,7 +2,7 @@
   "name": "otel-desktop-viewer-desktop",
   "productName": "OTel Desktop Viewer",
   "version": "0.0.0",
-  "description": "OpenTelemetry Desktop Viewer",
+  "description": "A friendly OpenTelemetry desktop app for traces, metrics, and logs, built for humans and coding agents.",
   "author": "CtrlSpice <amelia.ardath@gmail.com>",
   "license": "Apache-2.0",
   "homepage": "https://github.com/CtrlSpice/otel-desktop-viewer",

@@ -39,7 +39,7 @@ COPY --from=golang /etc/ssl/certs /etc/ssl/certs
 COPY --from=golang /app/otel-desktop-viewer /root/otel-desktop-viewer
 
 LABEL org.opencontainers.image.title="OpenTelemetry Desktop Viewer"
-LABEL org.opencontainers.image.description="A desktop application for viewing and analyzing OpenTelemetry traces, metrics, and logs locally"
+LABEL org.opencontainers.image.description="A friendly OpenTelemetry desktop app for traces, metrics, and logs, built for humans and coding agents."
 LABEL org.opencontainers.image.vendor="CtrlSpice"
 LABEL org.opencontainers.image.source="https://github.com/CtrlSpice/otel-desktop-viewer"
 LABEL org.opencontainers.image.licenses="Apache-2.0"
