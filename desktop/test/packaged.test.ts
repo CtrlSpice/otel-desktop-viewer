@@ -129,11 +129,24 @@ async function reservePorts(count: number): Promise<number[]> {
   return ports
 }
 
-test('packaged desktop app honors settings.json, imports via menu, recovers failed restarts, intercepts links, and releases ports', async () => {
+test('packaged desktop app honors settings.json, imports via menu, restarts onto free and occupied ports via recovery, intercepts links, and releases ports', async () => {
   const { electronExecutable, bundledCliExecutable } = resolvePackagedPaths()
-  const [initialUiPort, busyPort, nextUiPort, httpPort, grpcPort] =
-    await reservePorts(5)
-  assert.ok(initialUiPort && busyPort && nextUiPort && httpPort && grpcPort)
+  const [
+    initialUiPort,
+    nextUiPort,
+    busyPort,
+    recoveredUiPort,
+    httpPort,
+    grpcPort,
+  ] = await reservePorts(6)
+  assert.ok(
+    initialUiPort &&
+      nextUiPort &&
+      busyPort &&
+      recoveredUiPort &&
+      httpPort &&
+      grpcPort
+  )
 
   const sandboxRoot = await mkdtemp(path.join(os.tmpdir(), 'otel-desktop-e2e-'))
 
@@ -167,6 +180,7 @@ test('packaged desktop app honors settings.json, imports via menu, recovers fail
     const electronUserData = path.join(sandboxRoot, 'electron-user-data')
     const initialOrigin = `http://127.0.0.1:${initialUiPort}`
     const nextOrigin = `http://127.0.0.1:${nextUiPort}`
+    const recoveredOrigin = `http://127.0.0.1:${recoveredUiPort}`
 
     const launchArgs = [`--user-data-dir=${electronUserData}`]
     if (process.platform === 'linux' && process.env['CI'] === 'true') {
@@ -180,7 +194,7 @@ test('packaged desktop app honors settings.json, imports via menu, recovers fail
     })
 
     try {
-      const page = await electronApp.firstWindow({ timeout: 35_000 })
+      let page = await electronApp.firstWindow({ timeout: 35_000 })
       await page.locator('main').waitFor({ timeout: 15_000 })
       assert.equal(new URL(page.url()).origin, initialOrigin)
 
@@ -225,49 +239,22 @@ test('packaged desktop app honors settings.json, imports via menu, recovers fail
         .poll(queryCounts, { timeout: 15_000 })
         .toEqual([manifest.storedCounts.spans, 0, 0])
 
-      // 2. Native Settings… menu item hides browser-launch toggle and recovers if Restart hits an occupied port
+      // 2. Native Settings menu item hides browser-launch toggle and restarts cleanly onto a free port
       await electronApp.evaluate(({ Menu }) => {
         const item = Menu.getApplicationMenu()?.getMenuItemById('open-settings')
         item?.click(item, undefined, {})
       })
-      const dialogLoc = page.getByRole('dialog', { name: 'Settings' })
+      let dialogLoc = page.getByRole('dialog', { name: 'Settings' })
       await dialogLoc.waitFor({ state: 'visible' })
       await dialogLoc.getByRole('tab', { name: 'Startup' }).click()
       await expect(
         dialogLoc.getByRole('checkbox', { name: 'Open browser on startup' })
       ).toHaveCount(0)
 
-      const viewerPortInput = dialogLoc.getByRole('textbox', {
-        name: 'Browser UI port',
-      })
-
-      const blocker = net.createServer()
-      blocker.listen(busyPort, '127.0.0.1')
-      await once(blocker, 'listening')
-      try {
-        await viewerPortInput.fill(String(busyPort))
-        await dialogLoc.getByRole('button', { name: 'Apply' }).click()
-        const failedRestartBtn = dialogLoc.getByRole('button', {
-          name: 'Restart now',
-        })
-        await failedRestartBtn.waitFor({ state: 'visible' })
-        await failedRestartBtn.click()
-
-        await expect(dialogLoc.getByRole('alert')).toContainText(
-          `Port ${busyPort} is already in use.`,
-          { timeout: 15_000 }
-        )
-        assert.equal(new URL(page.url()).origin, initialOrigin)
-      } finally {
-        await new Promise<void>(resolve => {
-          blocker.close(() => resolve())
-        })
-      }
-
-      // 3. Save nextUiPort and succeed on Restart now
-      await viewerPortInput.fill(String(nextUiPort))
+      await dialogLoc
+        .getByRole('textbox', { name: 'Browser UI port' })
+        .fill(String(nextUiPort))
       await dialogLoc.getByRole('button', { name: 'Apply' }).click()
-
       const restartNowBtn = dialogLoc.getByRole('button', {
         name: 'Restart now',
       })
@@ -282,7 +269,73 @@ test('packaged desktop app honors settings.json, imports via menu, recovers fail
         .poll(queryCounts, { timeout: 15_000 })
         .toEqual([manifest.storedCounts.spans, 0, 0])
 
-      // 4. Only external HTTPS links open in OS browser; HTTP links stay blocked
+      // 3. Restarting onto an occupied port opens the recovery window and recovers cleanly on Save and retry
+      await electronApp.evaluate(({ Menu }) => {
+        const item = Menu.getApplicationMenu()?.getMenuItemById('open-settings')
+        item?.click(item, undefined, {})
+      })
+      dialogLoc = page.getByRole('dialog', { name: 'Settings' })
+      await dialogLoc.waitFor({ state: 'visible' })
+      await dialogLoc.getByRole('tab', { name: 'Startup' }).click()
+
+      const blocker = net.createServer()
+      blocker.listen(busyPort, '127.0.0.1')
+      await once(blocker, 'listening')
+      try {
+        await dialogLoc
+          .getByRole('textbox', { name: 'Browser UI port' })
+          .fill(String(busyPort))
+        await dialogLoc.getByRole('button', { name: 'Apply' }).click()
+        const failedRestartBtn = dialogLoc.getByRole('button', {
+          name: 'Restart now',
+        })
+        await failedRestartBtn.waitFor({ state: 'visible' })
+
+        const recoveryWindowPromise = electronApp.waitForEvent('window', {
+          timeout: 35_000,
+        })
+        await failedRestartBtn.click()
+        const recoveryPage = await recoveryWindowPromise
+
+        await expect(
+          recoveryPage.getByRole('heading', {
+            name: 'Could not start OTel Desktop Viewer',
+          })
+        ).toBeVisible({ timeout: 15_000 })
+        await expect(recoveryPage.getByRole('alert')).toContainText(
+          `Port ${busyPort} is already in use.`,
+          { timeout: 15_000 }
+        )
+        await expect
+          .poll(() => electronApp.windows().length, { timeout: 15_000 })
+          .toBe(1)
+
+        const viewerWindowPromise = electronApp.waitForEvent('window', {
+          timeout: 35_000,
+        })
+        await recoveryPage
+          .getByLabel('Browser UI port')
+          .fill(String(recoveredUiPort))
+        await recoveryPage
+          .getByRole('button', { name: 'Save and retry' })
+          .click()
+
+        page = await viewerWindowPromise
+        await page.locator('main').waitFor({ timeout: 20_000 })
+        assert.equal(new URL(page.url()).origin, recoveredOrigin)
+        await expect
+          .poll(() => electronApp.windows().length, { timeout: 15_000 })
+          .toBe(1)
+        await expect
+          .poll(queryCounts, { timeout: 15_000 })
+          .toEqual([manifest.storedCounts.spans, 0, 0])
+      } finally {
+        await new Promise<void>(resolve => {
+          blocker.close(() => resolve())
+        })
+      }
+
+      // 4. Only external HTTPS links open in OS browser and HTTP links stay blocked
       await electronApp.evaluate(({ shell }) => {
         const opened: string[] = []
         ;(globalThis as Record<string, unknown>)['__openedExternal'] = opened
@@ -301,7 +354,7 @@ test('packaged desktop app honors settings.json, imports via menu, recovers fail
           ] as string[]
       )
       assert.deepEqual(externalUrls, ['https://opentelemetry.io/docs/'])
-      assert.equal(new URL(page.url()).origin, nextOrigin)
+      assert.equal(new URL(page.url()).origin, recoveredOrigin)
 
       // 5. On macOS, closing the window keeps the collector ingesting OTLP data until Quit
       if (process.platform === 'darwin') {
@@ -343,7 +396,7 @@ test('packaged desktop app honors settings.json, imports via menu, recovers fail
     }
 
     // 6. Verify all collector listeners exited and released their TCP ports
-    for (const port of [nextUiPort, httpPort, grpcPort]) {
+    for (const port of [nextUiPort, recoveredUiPort, httpPort, grpcPort]) {
       const probe = net.createServer()
       probe.listen(port, '127.0.0.1')
       await once(probe, 'listening')

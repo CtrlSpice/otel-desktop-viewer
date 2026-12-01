@@ -90,7 +90,6 @@ let recoveryWindow: BrowserWindow | null = null
 let resolvedBinaryPath = ''
 let resolvedCollectorArgs: string[] = []
 let resolvedSettingsFilePath = ''
-let lastGoodSettings: Uint8Array | null = null
 let quitCleanupDone = false
 
 function resolvePreloadPath(): string {
@@ -141,12 +140,8 @@ async function readSettingsSnapshot(
 
 async function writeSettingsSnapshot(
   filePath: string,
-  bytes: Uint8Array | null
+  bytes: Uint8Array
 ): Promise<void> {
-  if (bytes === null) {
-    await rm(filePath, { force: true })
-    return
-  }
   const dir = path.dirname(filePath)
   await mkdir(dir, { recursive: true, mode: 0o700 })
   const tempPath = path.join(
@@ -331,7 +326,8 @@ function openOrFocusWindow(): BrowserWindow | null {
     if (
       mainWindow === win &&
       !isQuitting() &&
-      collectorState.status !== 'restarting'
+      collectorState.status !== 'restarting' &&
+      collectorState.status !== 'failed'
     ) {
       failAndQuit('Could not open the local viewer window.')
     }
@@ -592,24 +588,12 @@ async function syncWindowAfterRestart(
   await mainWindow.loadURL(nextUrl)
 }
 
-async function recoverPreviousCollector(
-  previousOrigin: string | null,
-  attemptedSettings: Uint8Array | null
-): Promise<void> {
-  await writeSettingsSnapshot(resolvedSettingsFilePath, lastGoodSettings)
-  if (isQuitting()) {
-    return
+function closeMainWindow(): void {
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    const win = mainWindow
+    mainWindow = null
+    win.close()
   }
-  const controller = new AbortController()
-  const recovered = await startCollector(
-    resolvedBinaryPath,
-    resolvedCollectorArgs,
-    controller.signal
-  )
-  await writeSettingsSnapshot(resolvedSettingsFilePath, attemptedSettings)
-  collectorState = { status: 'running', collector: recovered }
-  trustedWindowOrigin = recovered.ready.origin
-  await syncWindowAfterRestart(previousOrigin, recovered)
 }
 
 async function restartViewer(): Promise<void> {
@@ -633,9 +617,6 @@ async function restartViewer(): Promise<void> {
       return
     }
 
-    const attemptedSettings = await readSettingsSnapshot(
-      resolvedSettingsFilePath
-    )
     const controller = new AbortController()
     try {
       const started = await startCollector(
@@ -643,17 +624,25 @@ async function restartViewer(): Promise<void> {
         resolvedCollectorArgs,
         controller.signal
       )
-      lastGoodSettings = attemptedSettings
+      if (isQuitting()) {
+        await stopCollector(started)
+        return
+      }
       collectorState = { status: 'running', collector: started }
       trustedWindowOrigin = started.ready.origin
       await syncWindowAfterRestart(previousOrigin, started)
     } catch (startErr) {
       if (!isQuitting()) {
-        await recoverPreviousCollector(previousOrigin, attemptedSettings).catch(
-          () => {
-            collectorState = { status: 'idle' }
-          }
-        )
+        const message =
+          startErr instanceof Error
+            ? startErr.message
+            : 'Could not launch the viewer.'
+        collectorState = { status: 'failed', error: message }
+        trustedWindowOrigin = null
+        await openOrFocusRecoveryWindow(message)
+        if (recoveryWindow && !recoveryWindow.isDestroyed()) {
+          closeMainWindow()
+        }
       }
       throw startErr
     }
@@ -708,6 +697,9 @@ function buildMenuTemplate(): MenuItemConstructorOptions[] {
         return
       }
       restartViewer().catch(err => {
+        if (collectorState.status === 'failed' || isQuitting()) {
+          return
+        }
         const message = err instanceof Error ? err.message : String(err)
         if (HEADLESS_MODE) {
           console.error(`[${APP_NAME}] ${message}`)
@@ -928,11 +920,6 @@ async function retryStartupFromRecovery(ports?: StartupPorts): Promise<void> {
       await stopCollector(started)
       return
     }
-    lastGoodSettings = await readSettingsSnapshot(resolvedSettingsFilePath)
-    if (isQuitting()) {
-      await stopCollector(started)
-      return
-    }
     collectorState = { status: 'running', collector: started }
     trustedWindowOrigin = started.ready.origin
     openOrFocusWindow()
@@ -1086,7 +1073,6 @@ if (!app.requestSingleInstanceLock()) {
           await stopCollector(started)
           return
         }
-        lastGoodSettings = await readSettingsSnapshot(resolvedSettingsFilePath)
         collectorState = { status: 'running', collector: started }
         trustedWindowOrigin = started.ready.origin
         openOrFocusWindow()
