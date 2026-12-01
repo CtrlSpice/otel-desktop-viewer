@@ -41,6 +41,8 @@ export const DEFAULT_STARTUP_PORTS: Readonly<StartupPorts> = {
 
 const PORT_MIN = 1
 const PORT_MAX = 65535
+const DB_MAX_SIZE_RE = /^(?:0|\d+(?:\.\d+)?\s*(?:[kmgtpe]i?b?|b))$/i
+const VALID_HOSTNAME_RE = /^[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?$/i
 
 function isPlainObject(value: unknown): value is object {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
@@ -63,6 +65,63 @@ function isValidPort(value: unknown): value is number {
   )
 }
 
+function isValidSavedHost(value: unknown): value is string {
+  if (!isStringValue(value)) {
+    return false
+  }
+  const trimmed = value.trim()
+  if (!trimmed || trimmed !== value || /\s/.test(trimmed)) {
+    return false
+  }
+  if (trimmed.includes('://') || trimmed.includes('/')) {
+    return false
+  }
+  if (trimmed.includes(':')) {
+    try {
+      const parsed = new URL(`http://[${trimmed}]`)
+      return parsed.hostname === `[${trimmed.toLowerCase()}]`
+    } catch {
+      return false
+    }
+  }
+  return VALID_HOSTNAME_RE.test(trimmed)
+}
+
+function isValidSavedDbMaxSize(value: unknown): value is string {
+  if (!isStringValue(value)) {
+    return false
+  }
+  const trimmed = value.trim()
+  return trimmed !== '' && DB_MAX_SIZE_RE.test(trimmed)
+}
+
+function isValidSavedSelfTelemetryEndpoint(value: unknown): value is string {
+  if (!isStringValue(value)) {
+    return false
+  }
+  const trimmed = value.trim()
+  if (trimmed === '') {
+    return true
+  }
+  if (trimmed.includes('://')) {
+    try {
+      const parsed = new URL(trimmed)
+      return (
+        (parsed.protocol === 'http:' || parsed.protocol === 'https:') &&
+        parsed.hostname !== ''
+      )
+    } catch {
+      return false
+    }
+  }
+  try {
+    const parsed = new URL(`http://${trimmed}`)
+    return parsed.hostname !== '' && parsed.port !== ''
+  } catch {
+    return false
+  }
+}
+
 function parseSavedSettingsFile(rawJson: string | null): SavedSettingsFile {
   if (!rawJson) {
     return {}
@@ -73,7 +132,7 @@ function parseSavedSettingsFile(rawJson: string | null): SavedSettingsFile {
       return {}
     }
     const result: SavedSettingsFile = {}
-    if ('host' in parsed && isStringValue(parsed.host)) {
+    if ('host' in parsed && isValidSavedHost(parsed.host)) {
       result.host = parsed.host
     }
     if ('browserPort' in parsed && isValidPort(parsed.browserPort)) {
@@ -88,12 +147,12 @@ function parseSavedSettingsFile(rawJson: string | null): SavedSettingsFile {
     if ('openBrowser' in parsed && isBooleanValue(parsed.openBrowser)) {
       result.openBrowser = parsed.openBrowser
     }
-    if ('dbMaxSize' in parsed && isStringValue(parsed.dbMaxSize)) {
+    if ('dbMaxSize' in parsed && isValidSavedDbMaxSize(parsed.dbMaxSize)) {
       result.dbMaxSize = parsed.dbMaxSize
     }
     if (
       'selfTelemetryEndpoint' in parsed &&
-      isStringValue(parsed.selfTelemetryEndpoint)
+      isValidSavedSelfTelemetryEndpoint(parsed.selfTelemetryEndpoint)
     ) {
       result.selfTelemetryEndpoint = parsed.selfTelemetryEndpoint
     }
@@ -132,16 +191,44 @@ export function validateStartupPorts(ports: StartupPorts): string | null {
   return null
 }
 
+function isStrictPortNumber(value: number | undefined): value is number {
+  return (
+    value !== undefined &&
+    Number.isInteger(value) &&
+    value >= PORT_MIN &&
+    value <= PORT_MAX
+  )
+}
+
 export function parseStartupPortsPayload(
   value: StartupPortsInput | null | undefined
 ): StartupPorts {
-  if (!value || Array.isArray(value)) {
+  if (
+    !value ||
+    Array.isArray(value) ||
+    Object.getPrototypeOf(value) !== Object.prototype
+  ) {
     throw new Error('Startup port settings must be an object.')
   }
+  if (!isStrictPortNumber(value.browserPort)) {
+    throw new Error(
+      'Browser UI port must be a whole number between 1 and 65535.'
+    )
+  }
+  if (!isStrictPortNumber(value.httpPort)) {
+    throw new Error(
+      'OTLP HTTP port must be a whole number between 1 and 65535.'
+    )
+  }
+  if (!isStrictPortNumber(value.grpcPort)) {
+    throw new Error(
+      'OTLP gRPC port must be a whole number between 1 and 65535.'
+    )
+  }
   const ports: StartupPorts = {
-    browserPort: Number(value.browserPort),
-    httpPort: Number(value.httpPort),
-    grpcPort: Number(value.grpcPort),
+    browserPort: value.browserPort,
+    httpPort: value.httpPort,
+    grpcPort: value.grpcPort,
   }
   const validationError = validateStartupPorts(ports)
   if (validationError) {
@@ -198,6 +285,9 @@ export function isAuthorizedRecoverySender(
     return (
       parsed.protocol === 'otel-recovery:' &&
       parsed.hostname === 'app' &&
+      parsed.port === '' &&
+      parsed.username === '' &&
+      parsed.password === '' &&
       parsed.pathname === '/recovery.html'
     )
   } catch {

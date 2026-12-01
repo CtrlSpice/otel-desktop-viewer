@@ -49,7 +49,7 @@ test('validateStartupPorts enforces valid range and distinct ports', () => {
   )
 })
 
-test('parseStartupPortsPayload validates unknown IPC payloads', () => {
+test('parseStartupPortsPayload validates strict integer payloads without coercion', () => {
   assert.deepEqual(
     parseStartupPortsPayload({
       browserPort: 8080,
@@ -68,14 +68,37 @@ test('parseStartupPortsPayload validates unknown IPC payloads', () => {
       }),
     /different/
   )
+  assert.throws(
+    () =>
+      parseStartupPortsPayload({
+        browserPort: 8000.5,
+        httpPort: 4318,
+        grpcPort: 4317,
+      }),
+    /Browser UI port/
+  )
+  assert.throws(
+    () =>
+      parseStartupPortsPayload({
+        browserPort: Number.NaN,
+        httpPort: 4318,
+        grpcPort: 4317,
+      }),
+    /Browser UI port/
+  )
+  const coercedInput = JSON.parse(
+    '{"browserPort": true, "httpPort": "4318", "grpcPort": [4317]}'
+  ) as { browserPort?: number; httpPort?: number; grpcPort?: number }
+  assert.throws(() => parseStartupPortsPayload(coercedInput), /Browser UI port/)
 })
 
-test('mergeStartupPortsIntoSettingsJson preserves unrelated settings fields', () => {
+test('mergeStartupPortsIntoSettingsJson preserves valid fields and drops invalid saved strings', () => {
   const existing = JSON.stringify({
     host: '127.0.0.1',
     browserPort: 8000,
     dbMaxSize: '500MB',
     openBrowser: false,
+    selfTelemetryEndpoint: 'http://127.0.0.1:4318',
   })
   const merged = JSON.parse(
     mergeStartupPortsIntoSettingsJson(existing, {
@@ -92,6 +115,27 @@ test('mergeStartupPortsIntoSettingsJson preserves unrelated settings fields', ()
     grpcPort: 14317,
     dbMaxSize: '500MB',
     openBrowser: false,
+    selfTelemetryEndpoint: 'http://127.0.0.1:4318',
+  })
+
+  const corrupted = JSON.stringify({
+    host: 'http://localhost',
+    dbMaxSize: 'not-a-size',
+    selfTelemetryEndpoint: 'ftp://invalid',
+    browserPort: 8000,
+  })
+  const repaired = JSON.parse(
+    mergeStartupPortsIntoSettingsJson(corrupted, {
+      browserPort: 8099,
+      httpPort: 14318,
+      grpcPort: 14317,
+    })
+  ) as Record<string, unknown>
+
+  assert.deepEqual(repaired, {
+    browserPort: 8099,
+    httpPort: 14318,
+    grpcPort: 14317,
   })
 })
 
@@ -114,6 +158,42 @@ test('isAuthorizedRecoverySender allows only the bundled recovery window main fr
       frameUrl: 'otel-recovery://app/recovery.html',
     }),
     true
+  )
+  assert.equal(
+    isAuthorizedRecoverySender({
+      hasWindow: false,
+      sameWebContents: true,
+      sameMainFrame: true,
+      frameUrl: 'otel-recovery://app/recovery.html',
+    }),
+    false
+  )
+  assert.equal(
+    isAuthorizedRecoverySender({
+      hasWindow: true,
+      sameWebContents: true,
+      sameMainFrame: false,
+      frameUrl: 'otel-recovery://app/recovery.html',
+    }),
+    false
+  )
+  assert.equal(
+    isAuthorizedRecoverySender({
+      hasWindow: true,
+      sameWebContents: true,
+      sameMainFrame: true,
+      frameUrl: 'otel-recovery://app:8080/recovery.html',
+    }),
+    false
+  )
+  assert.equal(
+    isAuthorizedRecoverySender({
+      hasWindow: true,
+      sameWebContents: true,
+      sameMainFrame: true,
+      frameUrl: 'otel-recovery://user@app/recovery.html',
+    }),
+    false
   )
   assert.equal(
     isAuthorizedRecoverySender({

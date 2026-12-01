@@ -422,6 +422,25 @@ test('packaged desktop app opens recovery view on startup port conflict and reco
         `Port ${busyUiPort} is already in use.`,
         { timeout: 15_000 }
       )
+      assert.equal(
+        await recoveryPage.evaluate(() => 'otelDesktop' in globalThis),
+        false
+      )
+
+      // Retry while the port is still busy keeps the recovery view open and Quit enabled
+      await recoveryPage
+        .getByRole('button', { name: 'Retry', exact: true })
+        .click()
+      await expect(
+        recoveryPage.getByRole('button', { name: 'Quit' })
+      ).toBeEnabled()
+      await expect(
+        recoveryPage.getByRole('button', { name: 'Retry', exact: true })
+      ).toBeEnabled({ timeout: 15_000 })
+      await expect(recoveryPage.getByRole('alert')).toContainText(
+        `Port ${busyUiPort} is already in use.`,
+        { timeout: 15_000 }
+      )
 
       const mainWindowPromise = electronApp.waitForEvent('window', {
         timeout: 35_000,
@@ -434,6 +453,10 @@ test('packaged desktop app opens recovery view on startup port conflict and reco
       assert.equal(
         new URL(viewerPage.url()).origin,
         `http://127.0.0.1:${freeUiPort}`
+      )
+      assert.equal(
+        await viewerPage.evaluate(() => 'otelRecovery' in globalThis),
+        false
       )
       await expect
         .poll(() => electronApp.windows().length, { timeout: 15_000 })

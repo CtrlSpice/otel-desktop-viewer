@@ -37,7 +37,9 @@ const quitBtn = quitEl instanceof HTMLButtonElement ? quitEl : null
 function setBusy(busy: boolean): void {
   if (retryBtn) retryBtn.disabled = busy
   if (saveRetryBtn) saveRetryBtn.disabled = busy
-  if (quitBtn) quitBtn.disabled = busy
+  if (browserPortInput) browserPortInput.disabled = busy
+  if (httpPortInput) httpPortInput.disabled = busy
+  if (grpcPortInput) grpcPortInput.disabled = busy
 }
 
 function setError(message: string): void {

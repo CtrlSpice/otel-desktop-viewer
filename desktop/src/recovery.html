@@ -4,7 +4,7 @@
     <meta charset="utf-8" />
     <meta
       http-equiv="Content-Security-Policy"
-      content="default-src 'none'; style-src 'unsafe-inline'; script-src otel-recovery://app"
+      content="default-src 'none'; base-uri 'none'; form-action 'none'; style-src 'unsafe-inline'; script-src otel-recovery://app"
     />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>OTel Desktop Viewer</title>
@@ -155,8 +155,8 @@
     <main>
       <h1>Could not start OTel Desktop Viewer</h1>
       <p>
-        Stop the other process using this port and retry, or pick different
-        ports below.
+        Fix the issue below and retry, or adjust the startup ports if a port is
+        already in use.
       </p>
       <div id="error-box" class="alert" role="alert"></div>
       <p id="cli-note" class="note hidden">

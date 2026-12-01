@@ -619,6 +619,9 @@ async function restartViewer(): Promise<void> {
   if (collectorState.status === 'restarting') {
     return await collectorState.promise
   }
+  if (collectorState.status !== 'running') {
+    throw new Error('The viewer is not running.')
+  }
 
   const run = (async (): Promise<void> => {
     const previousOrigin = trustedWindowOrigin ?? activeRunningOrigin()
@@ -694,9 +697,23 @@ function buildMenuTemplate(): MenuItemConstructorOptions[] {
     id: 'restart-viewer',
     label: 'Restart Viewer',
     click: () => {
+      if (collectorState.status === 'failed') {
+        retryStartupFromRecovery().catch(err => {
+          const message = err instanceof Error ? err.message : String(err)
+          void openOrFocusRecoveryWindow(message).catch(() => {})
+        })
+        return
+      }
+      if (collectorState.status !== 'running') {
+        return
+      }
       restartViewer().catch(err => {
         const message = err instanceof Error ? err.message : String(err)
-        dialog.showErrorBox(APP_NAME, message)
+        if (HEADLESS_MODE) {
+          console.error(`[${APP_NAME}] ${message}`)
+        } else {
+          dialog.showErrorBox(APP_NAME, message)
+        }
         if (!activeRunningCollector() && liveCollectors.size === 0) {
           app.quit()
         }
@@ -806,10 +823,13 @@ function closeRecoveryWindow(): void {
 }
 
 async function openOrFocusRecoveryWindow(error: string): Promise<void> {
-  if (isQuitting()) {
+  if (isQuitting() || collectorState.status !== 'failed') {
     return
   }
   const state = await buildRecoveryState(error)
+  if (isQuitting() || collectorState.status !== 'failed') {
+    return
+  }
   if (recoveryWindow && !recoveryWindow.isDestroyed()) {
     recoveryWindow.webContents.send('otel-recovery:state', state)
     focusAppAndWindow(recoveryWindow)
@@ -849,6 +869,12 @@ async function openOrFocusRecoveryWindow(error: string): Promise<void> {
   })
 
   await win.loadURL(RECOVERY_URL)
+  if (isQuitting() || collectorState.status !== 'failed') {
+    if (!win.isDestroyed()) {
+      win.close()
+    }
+    return
+  }
   if (!win.isDestroyed()) {
     win.webContents.send('otel-recovery:state', state)
     focusAppAndWindow(win)
@@ -857,6 +883,11 @@ async function openOrFocusRecoveryWindow(error: string): Promise<void> {
 
 async function retryStartupFromRecovery(ports?: StartupPorts): Promise<void> {
   if (isQuitting()) {
+    return
+  }
+  if (collectorState.status === 'running') {
+    openOrFocusWindow()
+    closeRecoveryWindow()
     return
   }
   if (
@@ -869,6 +900,9 @@ async function retryStartupFromRecovery(ports?: StartupPorts): Promise<void> {
     const existingBytes = await readSettingsSnapshot(
       resolvedSettingsFilePath
     ).catch(() => null)
+    if (isQuitting()) {
+      return
+    }
     const existingText = existingBytes
       ? Buffer.from(existingBytes).toString('utf8')
       : null
@@ -877,6 +911,9 @@ async function retryStartupFromRecovery(ports?: StartupPorts): Promise<void> {
       resolvedSettingsFilePath,
       Buffer.from(mergedJson, 'utf8')
     )
+    if (isQuitting()) {
+      return
+    }
   }
 
   const controller = new AbortController()
@@ -892,6 +929,10 @@ async function retryStartupFromRecovery(ports?: StartupPorts): Promise<void> {
       return
     }
     lastGoodSettings = await readSettingsSnapshot(resolvedSettingsFilePath)
+    if (isQuitting()) {
+      await stopCollector(started)
+      return
+    }
     collectorState = { status: 'running', collector: started }
     trustedWindowOrigin = started.ready.origin
     openOrFocusWindow()
@@ -943,7 +984,11 @@ function focusActiveSurface(): void {
     return
   }
   if (collectorState.status === 'failed') {
-    void openOrFocusRecoveryWindow(collectorState.error)
+    if (recoveryWindow && !recoveryWindow.isDestroyed()) {
+      focusAppAndWindow(recoveryWindow)
+    } else {
+      void openOrFocusRecoveryWindow(collectorState.error).catch(() => {})
+    }
     return
   }
   if (collectorState.status === 'running') {
@@ -965,7 +1010,6 @@ async function performQuitCleanup(): Promise<void> {
   const active = Array.from(liveCollectors)
   await Promise.allSettled(active.map(instance => stopCollector(instance)))
   trustedWindowOrigin = null
-  collectorState = { status: 'idle' }
 }
 
 app.on('before-quit', event => {
