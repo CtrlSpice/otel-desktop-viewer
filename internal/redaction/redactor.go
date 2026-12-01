@@ -18,6 +18,9 @@ type Config struct {
 
 // Validate checks that every configured key and value pattern compiles.
 func (c *Config) Validate() error {
+	if c == nil {
+		return fmt.Errorf("nil redaction config")
+	}
 	_, err := New(*c)
 	return err
 }
@@ -47,10 +50,7 @@ func New(cfg Config) (*Redactor, error) {
 		}
 		values[i] = re
 	}
-	return &Redactor{
-		keyPatterns:   keys,
-		valuePatterns: values,
-	}, nil
+	return &Redactor{keyPatterns: keys, valuePatterns: values}, nil
 }
 
 // IsBlockedKey reports whether key matches any blocked key pattern.
@@ -78,43 +78,6 @@ func (r *Redactor) String(s string) string {
 	return out
 }
 
-// Value returns a redacted copy of an arbitrary Go value (strings, slices, and
-// string-keyed maps) while leaving numbers, booleans, byte slices, and nil
-// untouched. Matched map keys mask their entire value to Mask regardless of type.
-func (r *Redactor) Value(v any) any {
-	if r == nil || v == nil {
-		return v
-	}
-	switch x := v.(type) {
-	case string:
-		return r.String(x)
-	case []any:
-		out := make([]any, len(x))
-		for i, elem := range x {
-			out[i] = r.Value(elem)
-		}
-		return out
-	case []string:
-		out := make([]string, len(x))
-		for i, elem := range x {
-			out[i] = r.String(elem)
-		}
-		return out
-	case map[string]any:
-		out := make(map[string]any, len(x))
-		for k, child := range x {
-			if r.IsBlockedKey(k) {
-				out[k] = Mask
-			} else {
-				out[k] = r.Value(child)
-			}
-		}
-		return out
-	default:
-		return v
-	}
-}
-
 // Traces redacts resource, scope, span, event, and link attributes plus span
 // status messages in place while preserving nested container types.
 func (r *Redactor) Traces(td ptrace.Traces) {
@@ -122,21 +85,21 @@ func (r *Redactor) Traces(td ptrace.Traces) {
 		return
 	}
 	for _, rs := range td.ResourceSpans().All() {
-		r.RedactPMap(rs.Resource().Attributes())
+		r.redactMap(rs.Resource().Attributes())
 		for _, ss := range rs.ScopeSpans().All() {
-			r.RedactPMap(ss.Scope().Attributes())
+			r.redactMap(ss.Scope().Attributes())
 			for _, span := range ss.Spans().All() {
-				r.RedactPMap(span.Attributes())
+				r.redactMap(span.Attributes())
 				if msg := span.Status().Message(); msg != "" {
 					if masked := r.String(msg); masked != msg {
 						span.Status().SetMessage(masked)
 					}
 				}
 				for _, event := range span.Events().All() {
-					r.RedactPMap(event.Attributes())
+					r.redactMap(event.Attributes())
 				}
 				for _, link := range span.Links().All() {
-					r.RedactPMap(link.Attributes())
+					r.redactMap(link.Attributes())
 				}
 			}
 		}
@@ -150,12 +113,12 @@ func (r *Redactor) Logs(ld plog.Logs) {
 		return
 	}
 	for _, rl := range ld.ResourceLogs().All() {
-		r.RedactPMap(rl.Resource().Attributes())
+		r.redactMap(rl.Resource().Attributes())
 		for _, sl := range rl.ScopeLogs().All() {
-			r.RedactPMap(sl.Scope().Attributes())
+			r.redactMap(sl.Scope().Attributes())
 			for _, lr := range sl.LogRecords().All() {
-				r.RedactPMap(lr.Attributes())
-				r.RedactPValue(lr.Body())
+				r.redactMap(lr.Attributes())
+				r.redactValue(lr.Body())
 			}
 		}
 	}
@@ -168,35 +131,35 @@ func (r *Redactor) Metrics(md pmetric.Metrics) {
 		return
 	}
 	for _, rm := range md.ResourceMetrics().All() {
-		r.RedactPMap(rm.Resource().Attributes())
+		r.redactMap(rm.Resource().Attributes())
 		for _, sm := range rm.ScopeMetrics().All() {
-			r.RedactPMap(sm.Scope().Attributes())
+			r.redactMap(sm.Scope().Attributes())
 			for _, m := range sm.Metrics().All() {
-				r.RedactPMap(m.Metadata())
+				r.redactMap(m.Metadata())
 				switch m.Type() {
 				case pmetric.MetricTypeGauge:
 					for _, dp := range m.Gauge().DataPoints().All() {
-						r.RedactPMap(dp.Attributes())
+						r.redactMap(dp.Attributes())
 						r.redactExemplars(dp.Exemplars())
 					}
 				case pmetric.MetricTypeSum:
 					for _, dp := range m.Sum().DataPoints().All() {
-						r.RedactPMap(dp.Attributes())
+						r.redactMap(dp.Attributes())
 						r.redactExemplars(dp.Exemplars())
 					}
 				case pmetric.MetricTypeHistogram:
 					for _, dp := range m.Histogram().DataPoints().All() {
-						r.RedactPMap(dp.Attributes())
+						r.redactMap(dp.Attributes())
 						r.redactExemplars(dp.Exemplars())
 					}
 				case pmetric.MetricTypeExponentialHistogram:
 					for _, dp := range m.ExponentialHistogram().DataPoints().All() {
-						r.RedactPMap(dp.Attributes())
+						r.redactMap(dp.Attributes())
 						r.redactExemplars(dp.Exemplars())
 					}
 				case pmetric.MetricTypeSummary:
 					for _, dp := range m.Summary().DataPoints().All() {
-						r.RedactPMap(dp.Attributes())
+						r.redactMap(dp.Attributes())
 					}
 				}
 			}
@@ -206,31 +169,21 @@ func (r *Redactor) Metrics(md pmetric.Metrics) {
 
 func (r *Redactor) redactExemplars(exemplars pmetric.ExemplarSlice) {
 	for _, ex := range exemplars.All() {
-		r.RedactPMap(ex.FilteredAttributes())
+		r.redactMap(ex.FilteredAttributes())
 	}
 }
 
-// RedactPMap masks values under blocked keys and recursively redacts child
-// strings, maps, and slices without flattening composite values.
-func (r *Redactor) RedactPMap(m pcommon.Map) {
-	if r == nil {
-		return
-	}
+func (r *Redactor) redactMap(m pcommon.Map) {
 	for k, v := range m.All() {
 		if r.IsBlockedKey(k) {
 			v.SetStr(Mask)
 			continue
 		}
-		r.RedactPValue(v)
+		r.redactValue(v)
 	}
 }
 
-// RedactPValue redacts a pcommon.Value recursively without altering numeric,
-// boolean, byte, or empty scalars.
-func (r *Redactor) RedactPValue(v pcommon.Value) {
-	if r == nil {
-		return
-	}
+func (r *Redactor) redactValue(v pcommon.Value) {
 	switch v.Type() {
 	case pcommon.ValueTypeStr:
 		s := v.Str()
@@ -238,10 +191,10 @@ func (r *Redactor) RedactPValue(v pcommon.Value) {
 			v.SetStr(masked)
 		}
 	case pcommon.ValueTypeMap:
-		r.RedactPMap(v.Map())
+		r.redactMap(v.Map())
 	case pcommon.ValueTypeSlice:
 		for _, elem := range v.Slice().All() {
-			r.RedactPValue(elem)
+			r.redactValue(elem)
 		}
 	}
 }

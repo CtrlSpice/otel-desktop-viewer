@@ -19,7 +19,7 @@ import (
 	"go.opentelemetry.io/collector/processor"
 )
 
-// Use the registered upstream factory and the resolved production YAML, rather
+// Use the registered redaction factory and the resolved production YAML, rather
 // than a second copy of the regexes or a test-only redaction implementation.
 func startRedaction(t *testing.T, traces consumer.Traces, logs consumer.Logs, metrics consumer.Metrics) (processor.Traces, processor.Logs, processor.Metrics) {
 	t.Helper()

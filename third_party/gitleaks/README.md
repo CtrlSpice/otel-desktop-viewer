@@ -12,7 +12,7 @@ Source rule IDs:
 - `anthropic-api-key`, `anthropic-admin-api-key`
 - `gcp-api-key`
 - `aws-access-token`
-- `huggingface-access-token`, `huggingface-organization-api-token`
+- `huggingface-access-token`, `huggingface-organization-api-token` (broadened to alphanumeric `[A-Za-z0-9]{34}` suffixes)
 - `github-pat`, `github-oauth`, `github-app-token`, `github-refresh-token`
 - `github-fine-grained-pat`
 - `slack-bot-token`, `slack-user-token`, `slack-app-token`

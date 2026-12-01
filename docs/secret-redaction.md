@@ -1,75 +1,46 @@
 # Secret redaction
 
-The viewer runs its built-in [`internal/redaction`](../internal/redaction/)
-processor before batching and storage in every OTLP pipeline. This covers HTTP,
-gRPC, and browser telemetry imports, and the same Go redactor is shared with
-local non-OTLP ingestion. Queries and downloads see the processed values.
+Every OTLP pipeline runs [`internal/redaction`](../internal/redaction/) before
+batching and storage. This covers gRPC, HTTP, and file imports, and
+`POST /api/import-target/{signal}` applies the same redactor during lookup.
+Matched secrets become `****` without dropping records or adding summary
+attributes.
 
 [`internal/redaction/policy.yaml`](../internal/redaction/policy.yaml) defines
-the built-in policy. It keeps ordinary attributes, masks matches with `****`,
-and adds no summary attributes. Discussing credentials or authentication does
-not itself cause a record to be dropped.
+the rules. Nonmatching values keep their structure, 64-bit integer precision,
+and IEEE double bits.
 
-Any value under a blocked key, including multiline text or a nested container,
-is replaced with one `****` mask.
+## Redaction targets
 
-## Covered data
-
-- Resource and instrumentation-scope attributes across all three signals.
+- Resource and scope attributes across traces, logs, and metrics.
 - Span, span-event, and span-link attributes, plus span status messages.
-- Log attributes and bodies, including nested body maps and arrays.
+- Log attributes and bodies, including nested maps and arrays.
 - Metric metadata, datapoint attributes, and exemplar filtered attributes.
-- Secret assignments in strings, including JSON-encoded text, shell assignments,
-  query strings, and credentialed database or HTTP connection URLs.
 
-Key rules cover authorization, API keys, access/refresh/session/ID/auth tokens,
-client secrets, passwords, private keys, cookies, `secret`, and `token`. Bare
-`access` and `refresh` keys are treated as OAuth secret fields. Matching
-ignores case and accepts common camel-case, underscore, and hyphen spellings.
+## Rules
 
-Value rules cover Bearer and Basic authorization, PEM private keys, JWT shapes,
-credentialed connection URLs (`postgres://user:pass@host`, `redis://:pass@host`,
-and related database, broker, and HTTP schemes), and selected OpenAI,
-Anthropic, Google Cloud / Gemini, AWS, Hugging Face, OpenRouter, Groq, GitHub,
-and Slack token shapes.
-
-Pinned token patterns come from a subset of Gitleaks v8.30.1 alongside viewer
-AI and URL rules. See [source rules and attribution](../third_party/gitleaks/README.md)
-for the exact provenance. Distinctive token shapes are masked even in
-low-entropy examples. Broad generic-key detectors are excluded to preserve
-identifiers.
-
-This log body stays unchanged:
-
-```json
-["credential created", "{\"credentialID\":\"keep-id\",\"integrationID\":\"keep-integration\",\"type\":\"oauth\",\"active\":true}"]
-```
-
-Adding `access` or `refresh` secrets inside the encoded object masks those
-assignments while keeping the event and nonmatching metadata. Credential IDs,
-trace and span IDs, timestamps, and usage counters such as
-`gen_ai.usage.input_tokens` and `gen_ai.usage.output_tokens` are not blocked
-keys.
-
-Composite maps and slices in attributes, metadata, and log bodies are redacted
-recursively in place. Matching one child masks only that child while keeping the
-container structure and sibling types intact, including 64-bit integers and
-exact IEEE double bits.
+- **Blocked keys** replace their entire value with `****`. Covered names include
+  authorization, API keys, OAuth `access` and `refresh`, tokens, client secrets,
+  passwords, private keys, cookies, and `secret`. Identifiers and usage counters
+  such as `credentialID` and `gen_ai.usage.input_tokens` stay untouched.
+- **Blocked values** replace matched text with `****`. Covered shapes include
+  Bearer and Basic headers, PEM private keys, JWTs, credentialed URLs
+  (`postgres://user:pass@host` becomes `****host`), secret `key=value`
+  assignments in strings, and OpenAI, Anthropic, Google Cloud and Gemini, AWS,
+  Hugging Face, OpenRouter, Groq, GitHub, and Slack tokens
+  ([rule provenance](../third_party/gitleaks/README.md)).
+- **Nested maps and arrays** are scanned in place, so masking one child leaves
+  the container and its nonmatching siblings intact.
 
 ## Limits
 
-Unknown token formats, encoded or escaped secrets, and values without matching
-keys or patterns can remain. False positives are possible, such as a benign
-value stored under a secret-key name.
+Unknown token formats, encoded secrets, and unlabelled values can remain, while
+benign values under secret-named keys are masked.
 
-Structural identifiers are not scanned, including span and event names, log
-event names and severity text, scope names and versions, schema URLs, and
-metric names, descriptions, and units.
+Structural fields are not scanned, including trace and span IDs, `tracestate`,
+span and event names, log event names and severity text, scope names and
+versions, schema URLs, and metric names, descriptions, and units.
 
-A structured secret assignment inside a raw string masks the containing string
-because regular expressions cannot delimit arbitrary nested JSON. Masked
-JSON-encoded strings may therefore be invalid JSON.
-
-Existing database contents and original source files are not rewritten. The
-viewer's optional self-telemetry uses a separate export path and does not pass
-through these ingestion pipelines.
+Masking a structured assignment inside a raw JSON string replaces the whole
+string and can leave invalid JSON inside an encoded object string. Existing
+databases, source files, and optional self-telemetry are not rewritten.
