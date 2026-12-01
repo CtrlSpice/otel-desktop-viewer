@@ -26,7 +26,7 @@ Download the latest desktop installer from [GitHub Releases](https://github.com/
 | Windows | x64 | `OTel-Desktop-Viewer-Setup-*-windows-x64.exe` |
 | Linux | x86_64, arm64 | `OTel-Desktop-Viewer-*-linux-*.AppImage` |
 
-On macOS Apple Silicon, **Homebrew Cask** installs both **OTel Desktop Viewer.app** and the `otel-desktop-viewer` CLI binary:
+On macOS Apple Silicon, **Homebrew Cask** installs both **OTel Desktop Viewer.app** and the `otel-desktop-viewer` CLI binary (on Linux it installs the CLI binary):
 
 ```bash
 brew tap ctrlspice/otel-desktop-viewer
@@ -53,16 +53,6 @@ Extract the downloaded archive, then open a terminal in the extracted directory.
 On macOS/Linux, run `./otel-desktop-viewer`, and in Windows PowerShell run
 `.\otel-desktop-viewer.exe`. Use that local path in place of
 `otel-desktop-viewer` in the examples below.
-
-</details>
-
-<details>
-<summary><img src="https://cdn.simpleicons.org/homebrew/FBB040" width="16" height="16" alt="" style="display: inline-block; vertical-align: middle; margin: 0;"> Homebrew Cask (macOS app + CLI, Linux CLI)</summary>
-
-```bash
-brew tap ctrlspice/otel-desktop-viewer
-brew install --cask otel-desktop-viewer
-```
 
 </details>
 
@@ -105,7 +95,7 @@ checkout. Prebuilt release binaries do not need a compiler.
 
 **On Linux/macOS**: the checks above are sufficient.
 
-`@latest` resolves to the newest **stable** tag on the Go module proxy, not an alpha or beta release. Pin a version such as `@v0.3.0`, or use a [GitHub Release](https://github.com/CtrlSpice/otel-desktop-viewer/releases) binary to avoid compiling locally.
+`@latest` resolves to the newest **stable** tag on the Go module proxy, not an alpha or beta release. Pin a version such as `@v0.9.0`, or use a [GitHub Release](https://github.com/CtrlSpice/otel-desktop-viewer/releases) binary to avoid compiling locally.
 
 ```bash
 # install the CLI tool
