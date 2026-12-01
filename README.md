@@ -3,7 +3,7 @@
   otel-desktop-viewer
 </h1>
 
-`otel-desktop-viewer` is a local OpenTelemetry viewer for traces, metrics and logs. It packages an OpenTelemetry Collector, DuckDB and a browser-based interface into a single executable.
+`otel-desktop-viewer` is a friendly OpenTelemetry desktop app for traces, metrics, and logs, built for humans and coding agents. It packages an OpenTelemetry Collector, DuckDB, a desktop interface, and a queryable CLI into one local install.
 
 <p align="center">
   <a href="docs/screenshots/home.png"><img src="docs/screenshots/home-preview.png" width="49%" style="display: inline-block; vertical-align: top; margin: 0;" alt="Home: service map and matching logs. Open the full-size screenshot."></a>
@@ -16,10 +16,29 @@
 
 ## 1. Install the viewer
 
-<details>
-<summary><img src="https://cdn.simpleicons.org/github/888888" width="16" height="16" alt="" style="display: inline-block; vertical-align: middle; margin: 0;"> GitHub Releases</summary>
+### Desktop app
 
-Download the latest release for your platform:
+Download the latest desktop installer from [GitHub Releases](https://github.com/CtrlSpice/otel-desktop-viewer/releases/latest):
+
+| Platform | Architecture | Installer |
+| --- | --- | --- |
+| macOS | Apple Silicon | `OTel-Desktop-Viewer-*-mac-arm64.dmg` (or Homebrew Cask below) |
+| Windows | x64 | `OTel-Desktop-Viewer-Setup-*-windows-x64.exe` |
+| Linux | x86_64, arm64 | `OTel-Desktop-Viewer-*-linux-*.AppImage` |
+
+On macOS Apple Silicon, **Homebrew Cask** installs both **OTel Desktop Viewer.app** and the `otel-desktop-viewer` CLI binary (on Linux it installs the CLI binary):
+
+```bash
+brew tap ctrlspice/otel-desktop-viewer
+brew install --cask otel-desktop-viewer
+```
+
+### CLI and container options
+
+<details>
+<summary><img src="https://cdn.simpleicons.org/github/888888" width="16" height="16" alt="" style="display: inline-block; vertical-align: middle; margin: 0;"> GitHub Releases (CLI binaries)</summary>
+
+Download the latest CLI archive for your platform:
 
 | Platform | Architecture | Download |
 | --- | --- | --- |
@@ -31,19 +50,9 @@ Download the latest release for your platform:
 See [Releases](https://github.com/CtrlSpice/otel-desktop-viewer/releases) for release notes and older versions. Linux binaries require glibc 2.39 or newer.
 
 Extract the downloaded archive, then open a terminal in the extracted directory.
-On macOS/Linux, run `./otel-desktop-viewer`; in Windows PowerShell, run
+On macOS/Linux, run `./otel-desktop-viewer`, and in Windows PowerShell run
 `.\otel-desktop-viewer.exe`. Use that local path in place of
 `otel-desktop-viewer` in the examples below.
-
-</details>
-
-<details>
-<summary><img src="https://cdn.simpleicons.org/homebrew/FBB040" width="16" height="16" alt="" style="display: inline-block; vertical-align: middle; margin: 0;"> Homebrew Cask</summary>
-
-```bash
-brew tap ctrlspice/otel-desktop-viewer
-brew install --cask otel-desktop-viewer
-```
 
 </details>
 
@@ -86,7 +95,7 @@ checkout. Prebuilt release binaries do not need a compiler.
 
 **On Linux/macOS**: the checks above are sufficient.
 
-`@latest` resolves to the newest **stable** tag on the Go module proxy, not an alpha or beta release. Pin a version such as `@v0.3.0`, or use a [GitHub Release](https://github.com/CtrlSpice/otel-desktop-viewer/releases) binary to avoid compiling locally.
+`@latest` resolves to the newest **stable** tag on the Go module proxy, not an alpha or beta release. Pin a version such as `@v0.9.0`, or use a [GitHub Release](https://github.com/CtrlSpice/otel-desktop-viewer/releases) binary to avoid compiling locally.
 
 ```bash
 # install the CLI tool
@@ -157,11 +166,13 @@ See [SDK configuration](docs/sdk-configuration.md) for more options and examples
 
 ## 3. Start the viewer
 
-By default, the viewer stores persistent managed sessions in your app-data directory (starting with `current.duckdb` and a `2GB` cap), opens your browser at `http://localhost:8000`, and receives OTLP on `localhost:4317` (gRPC) and `localhost:4318` (HTTP):
+Launch **OTel Desktop Viewer** from Applications (macOS), the Start menu (Windows), or your AppImage (Linux). You can also start the CLI directly from a terminal, which opens your browser at `http://localhost:8000`:
 
 ```sh
 otel-desktop-viewer
 ```
+
+By default, the viewer stores persistent managed sessions in your app-data directory (starting with `current.duckdb` and a `2GB` cap) and receives OTLP on `localhost:4317` (gRPC) and `localhost:4318` (HTTP).
 
 Use the session switcher in the toolbar to switch captures or start a new one. Pass `--db` to open a specific DuckDB file outside managed sessions:
 
@@ -173,7 +184,7 @@ otel-desktop-viewer --db ./telemetry.duckdb
 
 ### 🧑‍💻 For humans
 
-Open <http://localhost:8000> in your browser to view telemetry as it arrives from your application, or drag an OTLP JSON file onto the page to inspect saved telemetry.
+Open the desktop app (or <http://localhost:8000> when running the CLI) to view telemetry as it arrives from your application, or drag an OTLP JSON file onto the window to inspect saved telemetry.
 
 **Traces**
 
