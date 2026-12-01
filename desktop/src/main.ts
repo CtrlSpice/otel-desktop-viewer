@@ -4,6 +4,7 @@ import {
   dialog,
   ipcMain,
   Menu,
+  protocol,
   session,
   shell,
   type IpcMainInvokeEvent,
@@ -22,6 +23,16 @@ import {
   type ViewerReadyInfo,
 } from './ready-line.js'
 import {
+  hasPortCliFlag,
+  isAuthorizedRecoverySender,
+  mergeStartupPortsIntoSettingsJson,
+  parseSavedStartupPorts,
+  parseStartupPortsPayload,
+  type RecoveryState,
+  type StartupPorts,
+  type StartupPortsInput,
+} from './recovery-settings.js'
+import {
   type DesktopMenuAction,
   formatCollectorExitError,
   isAuthorizedRestartSender,
@@ -35,10 +46,23 @@ import {
 } from './runtime-policy.js'
 
 const APP_NAME = 'OTel Desktop Viewer'
+const RECOVERY_SCHEME = 'otel-recovery'
+const RECOVERY_ORIGIN = `${RECOVERY_SCHEME}://app`
+const RECOVERY_URL = `${RECOVERY_ORIGIN}/recovery.html`
 const STARTUP_TIMEOUT_MS = 30_000
 const SHUTDOWN_TIMEOUT_MS = 15_000
 const FEATURES_TIMEOUT_MS = 5_000
 const HEADLESS_MODE = process.env['OTEL_DESKTOP_HEADLESS'] === '1'
+
+protocol.registerSchemesAsPrivileged([
+  {
+    scheme: RECOVERY_SCHEME,
+    privileges: {
+      standard: true,
+      secure: true,
+    },
+  },
+])
 
 type RunningCollector = {
   child: ChildProcess
@@ -51,6 +75,7 @@ type CollectorState =
   | { status: 'idle' }
   | { status: 'starting'; controller: AbortController }
   | { status: 'running'; collector: RunningCollector }
+  | { status: 'failed'; error: string }
   | { status: 'restarting'; promise: Promise<void> }
   | { status: 'quitting'; promise: Promise<void> }
 
@@ -61,6 +86,7 @@ const liveCollectors = new Set<RunningCollector>()
 let collectorState: CollectorState = { status: 'idle' }
 let trustedWindowOrigin: string | null = null
 let mainWindow: BrowserWindow | null = null
+let recoveryWindow: BrowserWindow | null = null
 let resolvedBinaryPath = ''
 let resolvedCollectorArgs: string[] = []
 let resolvedSettingsFilePath = ''
@@ -69,6 +95,14 @@ let quitCleanupDone = false
 
 function resolvePreloadPath(): string {
   return path.join(import.meta.dirname, 'preload.cjs')
+}
+
+function resolveRecoveryPreloadPath(): string {
+  return path.join(import.meta.dirname, 'recovery-preload.cjs')
+}
+
+function resolveRecoveryHtmlPath(): string {
+  return path.join(import.meta.dirname, 'recovery.html')
 }
 
 function resolveLinuxWindowIcon(): string | undefined {
@@ -133,7 +167,11 @@ function failAndQuit(message: string): void {
     return
   }
   collectorState = { status: 'quitting', promise: Promise.resolve() }
-  dialog.showErrorBox(APP_NAME, message)
+  if (HEADLESS_MODE) {
+    console.error(`[${APP_NAME}] ${message}`)
+  } else {
+    dialog.showErrorBox(APP_NAME, message)
+  }
   app.quit()
 }
 
@@ -185,6 +223,27 @@ function configureDefaultSession(): void {
   })
   defaultSession.setPermissionCheckHandler(() => false)
   void defaultSession.setProxy({ mode: 'direct' })
+  defaultSession.protocol.handle(RECOVERY_SCHEME, async request => {
+    const url = new URL(request.url)
+    if (url.hostname !== 'app') {
+      return new Response('Not Found', { status: 404 })
+    }
+    if (url.pathname === '/recovery.html') {
+      const html = await readFile(resolveRecoveryHtmlPath())
+      return new Response(html, {
+        headers: { 'content-type': 'text/html; charset=utf-8' },
+      })
+    }
+    if (url.pathname === '/recovery-renderer.js') {
+      const js = await readFile(
+        path.join(import.meta.dirname, 'recovery-renderer.js')
+      )
+      return new Response(js, {
+        headers: { 'content-type': 'application/javascript; charset=utf-8' },
+      })
+    }
+    return new Response('Not Found', { status: 404 })
+  })
 }
 
 function openExternalIfHttps(url: string): void {
@@ -192,6 +251,21 @@ function openExternalIfHttps(url: string): void {
   if (normalized) {
     void shell.openExternal(normalized)
   }
+}
+
+function focusAppAndWindow(win: BrowserWindow): void {
+  if (HEADLESS_MODE || win.isDestroyed()) {
+    return
+  }
+  if (process.platform === 'darwin') {
+    app.show()
+    app.focus({ steal: true })
+  }
+  if (win.isMinimized()) {
+    win.restore()
+  }
+  win.show()
+  win.focus()
 }
 
 function openOrFocusWindow(): BrowserWindow | null {
@@ -202,13 +276,7 @@ function openOrFocusWindow(): BrowserWindow | null {
   trustedWindowOrigin = initialOrigin
 
   if (mainWindow && !mainWindow.isDestroyed()) {
-    if (!HEADLESS_MODE) {
-      if (mainWindow.isMinimized()) {
-        mainWindow.restore()
-      }
-      mainWindow.show()
-      mainWindow.focus()
-    }
+    focusAppAndWindow(mainWindow)
     return mainWindow
   }
 
@@ -258,6 +326,7 @@ function openOrFocusWindow(): BrowserWindow | null {
   })
 
   const targetUrl = activeRunningCollector()?.ready.url ?? initialOrigin
+  focusAppAndWindow(win)
   win.loadURL(targetUrl).catch(() => {
     if (
       mainWindow === win &&
@@ -701,6 +770,192 @@ ipcMain.handle('otel-desktop:restart', async (event: IpcMainInvokeEvent) => {
   await restartViewer()
 })
 
+function assertAuthorizedRecoverySender(event: IpcMainInvokeEvent): void {
+  const hasWindow = Boolean(recoveryWindow && !recoveryWindow.isDestroyed())
+  if (
+    !isAuthorizedRecoverySender({
+      hasWindow,
+      sameWebContents: event.sender === recoveryWindow?.webContents,
+      sameMainFrame:
+        event.senderFrame === recoveryWindow?.webContents.mainFrame,
+      frameUrl: event.senderFrame?.url ?? '',
+    })
+  ) {
+    throw new Error('Unauthorized recovery request.')
+  }
+}
+
+async function buildRecoveryState(error: string): Promise<RecoveryState> {
+  const rawBytes = await readSettingsSnapshot(resolvedSettingsFilePath).catch(
+    () => null
+  )
+  const rawText = rawBytes ? Buffer.from(rawBytes).toString('utf8') : null
+  return {
+    error,
+    ports: parseSavedStartupPorts(rawText),
+    hasCliPortFlags: hasPortCliFlag(resolvedCollectorArgs),
+  }
+}
+
+function closeRecoveryWindow(): void {
+  if (recoveryWindow && !recoveryWindow.isDestroyed()) {
+    const win = recoveryWindow
+    recoveryWindow = null
+    win.close()
+  }
+}
+
+async function openOrFocusRecoveryWindow(error: string): Promise<void> {
+  if (isQuitting()) {
+    return
+  }
+  const state = await buildRecoveryState(error)
+  if (recoveryWindow && !recoveryWindow.isDestroyed()) {
+    recoveryWindow.webContents.send('otel-recovery:state', state)
+    focusAppAndWindow(recoveryWindow)
+    return
+  }
+
+  const win = new BrowserWindow({
+    title: APP_NAME,
+    width: 540,
+    height: 520,
+    resizable: false,
+    show: !HEADLESS_MODE,
+    icon: resolveLinuxWindowIcon(),
+    webPreferences: {
+      preload: resolveRecoveryPreloadPath(),
+      sandbox: true,
+      contextIsolation: true,
+      nodeIntegration: false,
+    },
+  })
+  recoveryWindow = win
+
+  win.webContents.setWindowOpenHandler(() => ({ action: 'deny' }))
+  win.webContents.on('will-navigate', event => {
+    event.preventDefault()
+  })
+  win.webContents.on('will-redirect', event => {
+    event.preventDefault()
+  })
+  win.webContents.on('will-frame-navigate', details => {
+    details.preventDefault()
+  })
+  win.on('closed', () => {
+    if (recoveryWindow === win) {
+      recoveryWindow = null
+    }
+  })
+
+  await win.loadURL(RECOVERY_URL)
+  if (!win.isDestroyed()) {
+    win.webContents.send('otel-recovery:state', state)
+    focusAppAndWindow(win)
+  }
+}
+
+async function retryStartupFromRecovery(ports?: StartupPorts): Promise<void> {
+  if (isQuitting()) {
+    return
+  }
+  if (
+    collectorState.status === 'starting' ||
+    collectorState.status === 'restarting'
+  ) {
+    throw new Error('The viewer is already starting.')
+  }
+  if (ports) {
+    const existingBytes = await readSettingsSnapshot(
+      resolvedSettingsFilePath
+    ).catch(() => null)
+    const existingText = existingBytes
+      ? Buffer.from(existingBytes).toString('utf8')
+      : null
+    const mergedJson = mergeStartupPortsIntoSettingsJson(existingText, ports)
+    await writeSettingsSnapshot(
+      resolvedSettingsFilePath,
+      Buffer.from(mergedJson, 'utf8')
+    )
+  }
+
+  const controller = new AbortController()
+  collectorState = { status: 'starting', controller }
+  try {
+    const started = await startCollector(
+      resolvedBinaryPath,
+      resolvedCollectorArgs,
+      controller.signal
+    )
+    if (isQuitting()) {
+      await stopCollector(started)
+      return
+    }
+    lastGoodSettings = await readSettingsSnapshot(resolvedSettingsFilePath)
+    collectorState = { status: 'running', collector: started }
+    trustedWindowOrigin = started.ready.origin
+    openOrFocusWindow()
+    closeRecoveryWindow()
+  } catch (err) {
+    if (isQuitting()) {
+      return
+    }
+    const message =
+      err instanceof Error ? err.message : 'Could not launch the viewer.'
+    collectorState = { status: 'failed', error: message }
+    throw new Error(message)
+  }
+}
+
+ipcMain.handle('otel-recovery:get-state', async (event: IpcMainInvokeEvent) => {
+  assertAuthorizedRecoverySender(event)
+  const error =
+    collectorState.status === 'failed'
+      ? collectorState.error
+      : 'Could not launch the viewer.'
+  return buildRecoveryState(error)
+})
+
+ipcMain.handle('otel-recovery:retry', async (event: IpcMainInvokeEvent) => {
+  assertAuthorizedRecoverySender(event)
+  await retryStartupFromRecovery()
+})
+
+ipcMain.handle(
+  'otel-recovery:save-and-retry',
+  async (
+    event: IpcMainInvokeEvent,
+    rawPorts: StartupPortsInput | null | undefined
+  ) => {
+    assertAuthorizedRecoverySender(event)
+    const ports = parseStartupPortsPayload(rawPorts)
+    await retryStartupFromRecovery(ports)
+  }
+)
+
+ipcMain.handle('otel-recovery:quit', (event: IpcMainInvokeEvent) => {
+  assertAuthorizedRecoverySender(event)
+  app.quit()
+})
+
+function focusActiveSurface(): void {
+  if (isQuitting()) {
+    return
+  }
+  if (collectorState.status === 'failed') {
+    void openOrFocusRecoveryWindow(collectorState.error)
+    return
+  }
+  if (collectorState.status === 'running') {
+    openOrFocusWindow()
+    return
+  }
+  if (!HEADLESS_MODE && process.platform === 'darwin') {
+    app.show()
+    app.focus({ steal: true })
+  }
+}
+
 async function performQuitCleanup(): Promise<void> {
   if (collectorState.status === 'starting') {
     collectorState.controller.abort()
@@ -735,11 +990,11 @@ app.on('window-all-closed', () => {
 })
 
 app.on('activate', () => {
-  openOrFocusWindow()
+  focusActiveSurface()
 })
 
 app.on('second-instance', () => {
-  openOrFocusWindow()
+  focusActiveSurface()
 })
 
 if (!app.requestSingleInstanceLock()) {
@@ -777,19 +1032,29 @@ if (!app.requestSingleInstanceLock()) {
 
       const controller = new AbortController()
       collectorState = { status: 'starting', controller }
-      const started = await startCollector(
-        resolvedBinaryPath,
-        resolvedCollectorArgs,
-        controller.signal
-      )
-      if (isQuitting()) {
-        await stopCollector(started)
-        return
+      try {
+        const started = await startCollector(
+          resolvedBinaryPath,
+          resolvedCollectorArgs,
+          controller.signal
+        )
+        if (isQuitting()) {
+          await stopCollector(started)
+          return
+        }
+        lastGoodSettings = await readSettingsSnapshot(resolvedSettingsFilePath)
+        collectorState = { status: 'running', collector: started }
+        trustedWindowOrigin = started.ready.origin
+        openOrFocusWindow()
+      } catch (err) {
+        if (isQuitting()) {
+          return
+        }
+        const message =
+          err instanceof Error ? err.message : 'Could not launch the viewer.'
+        collectorState = { status: 'failed', error: message }
+        await openOrFocusRecoveryWindow(message)
       }
-      lastGoodSettings = await readSettingsSnapshot(resolvedSettingsFilePath)
-      collectorState = { status: 'running', collector: started }
-      trustedWindowOrigin = started.ready.origin
-      openOrFocusWindow()
     })
     .catch(err => {
       const message =

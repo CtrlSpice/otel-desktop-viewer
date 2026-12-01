@@ -18,6 +18,9 @@
     "src/cli-args.ts",
     "src/ready-line.ts",
     "src/runtime-policy.ts",
-    "src/preload.cts"
+    "src/recovery-settings.ts",
+    "src/preload.cts",
+    "src/recovery-preload.cts",
+    "src/recovery-renderer.ts"
   ]
 }

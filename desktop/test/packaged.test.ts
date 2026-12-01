@@ -360,3 +360,105 @@ test('packaged desktop app honors settings.json, imports via menu, recovers fail
     })
   }
 })
+
+test('packaged desktop app opens recovery view on startup port conflict and recovers after changing port', async () => {
+  const { electronExecutable } = resolvePackagedPaths()
+  const [busyUiPort, freeUiPort, httpPort, grpcPort] = await reservePorts(4)
+  assert.ok(busyUiPort && freeUiPort && httpPort && grpcPort)
+
+  const sandboxRoot = await mkdtemp(
+    path.join(os.tmpdir(), 'otel-desktop-recovery-')
+  )
+  const blocker = net.createServer()
+  blocker.listen(busyUiPort, '127.0.0.1')
+  await once(blocker, 'listening')
+
+  try {
+    const env = buildIsolatedEnv(sandboxRoot)
+    const appDataDir = resolveIsolatedAppDataDir(sandboxRoot)
+    const settingsDir = path.join(appDataDir, 'settings')
+    await mkdir(
+      path.join(sandboxRoot, 'home', 'Library', 'Application Support'),
+      { recursive: true, mode: 0o700 }
+    )
+    await mkdir(appDataDir, { recursive: true, mode: 0o700 })
+    await mkdir(settingsDir, { recursive: true, mode: 0o700 })
+
+    await writeFile(
+      path.join(settingsDir, 'settings.json'),
+      JSON.stringify(
+        {
+          host: '127.0.0.1',
+          browserPort: busyUiPort,
+          httpPort,
+          grpcPort,
+        },
+        null,
+        2
+      ),
+      { mode: 0o600 }
+    )
+
+    const electronUserData = path.join(sandboxRoot, 'electron-user-data')
+    const launchArgs = [`--user-data-dir=${electronUserData}`]
+    if (process.platform === 'linux' && process.env['CI'] === 'true') {
+      launchArgs.push('--no-sandbox')
+    }
+
+    const electronApp = await _electron.launch({
+      executablePath: electronExecutable,
+      args: launchArgs,
+      env,
+    })
+
+    try {
+      const recoveryPage = await electronApp.firstWindow({ timeout: 35_000 })
+      await expect(
+        recoveryPage.getByRole('heading', {
+          name: 'Could not start OTel Desktop Viewer',
+        })
+      ).toBeVisible({ timeout: 15_000 })
+      await expect(recoveryPage.getByRole('alert')).toContainText(
+        `Port ${busyUiPort} is already in use.`,
+        { timeout: 15_000 }
+      )
+
+      const mainWindowPromise = electronApp.waitForEvent('window', {
+        timeout: 35_000,
+      })
+      await recoveryPage.getByLabel('Browser UI port').fill(String(freeUiPort))
+      await recoveryPage.getByRole('button', { name: 'Save and retry' }).click()
+
+      const viewerPage = await mainWindowPromise
+      await viewerPage.locator('main').waitFor({ timeout: 20_000 })
+      assert.equal(
+        new URL(viewerPage.url()).origin,
+        `http://127.0.0.1:${freeUiPort}`
+      )
+      await expect
+        .poll(() => electronApp.windows().length, { timeout: 15_000 })
+        .toBe(1)
+    } finally {
+      await electronApp.close()
+    }
+
+    for (const port of [freeUiPort, httpPort, grpcPort]) {
+      const probe = net.createServer()
+      probe.listen(port, '127.0.0.1')
+      await once(probe, 'listening')
+      await new Promise<void>(resolve => {
+        probe.close(() => resolve())
+      })
+    }
+  } finally {
+    await new Promise<void>(resolve => {
+      blocker.close(() => resolve())
+    })
+    await rm(sandboxRoot, {
+      recursive: true,
+      force: true,
+      maxRetries: 5,
+      retryDelay: 200,
+    })
+  }
+})

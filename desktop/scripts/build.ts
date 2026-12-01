@@ -249,6 +249,10 @@ function compileTypeScript(): void {
     path.join(desktopDir, 'build', 'icons', '512x512.png'),
     path.join(outDir, 'icon.png')
   )
+  copyFileSync(
+    path.join(desktopDir, 'src', 'recovery.html'),
+    path.join(outDir, 'recovery.html')
+  )
 }
 
 function writeBuilderConfig(version: string, testFuses: boolean): void {
