@@ -48,7 +48,7 @@ const INVALID_HOST_CHARS_RE = /[?%/@#[\]\\<>"`{}|^]/
 function hasWhitespaceOrControl(value: string): boolean {
   for (const ch of value) {
     const code = ch.charCodeAt(0)
-    if (code <= 0x1f || code === 0x7f) {
+    if (code <= 0x1f || (code >= 0x7f && code <= 0x9f)) {
       return true
     }
   }

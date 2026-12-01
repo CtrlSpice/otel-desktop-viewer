@@ -121,7 +121,7 @@ test('mergeStartupPortsIntoSettingsJson preserves valid fields and drops invalid
   const corrupted = JSON.stringify({
     host: 'http://localhost',
     dbMaxSize: 'not-a-size',
-    selfTelemetryEndpoint: 'ftp://invalid',
+    selfTelemetryEndpoint: 'http://collector\u0085:4318',
     browserPort: 8000,
   })
   const repaired = JSON.parse(

@@ -73,7 +73,11 @@ type RunningCollector = {
 
 type CollectorState =
   | { status: 'idle' }
-  | { status: 'starting'; controller: AbortController }
+  | {
+      status: 'starting'
+      controller: AbortController
+      promise: Promise<void>
+    }
   | { status: 'running'; collector: RunningCollector }
   | { status: 'failed'; error: string }
   | {
@@ -94,7 +98,9 @@ let recoveryWindow: BrowserWindow | null = null
 let resolvedBinaryPath = ''
 let resolvedCollectorArgs: string[] = []
 let resolvedSettingsFilePath = ''
+let fatalQuitTriggered = false
 let quitCleanupDone = false
+let tempFileSeq = 0
 
 function resolvePreloadPath(): string {
   return path.join(import.meta.dirname, 'preload.cjs')
@@ -126,7 +132,15 @@ function activeRunningOrigin(): string | null {
 }
 
 function isQuitting(): boolean {
-  return collectorState.status === 'quitting' || quitCleanupDone
+  return (
+    fatalQuitTriggered ||
+    collectorState.status === 'quitting' ||
+    quitCleanupDone
+  )
+}
+
+function isAbortLoadError(err: Error): boolean {
+  return 'code' in err && err.code === 'ERR_ABORTED'
 }
 
 async function readSettingsSnapshot(
@@ -150,7 +164,7 @@ async function writeSettingsSnapshot(
   await mkdir(dir, { recursive: true, mode: 0o700 })
   const tempPath = path.join(
     dir,
-    `.settings.json.${process.pid}.${Date.now()}.tmp`
+    `.settings.json.${process.pid}.${Date.now()}.${++tempFileSeq}.tmp`
   )
   try {
     await writeFile(tempPath, bytes, { mode: 0o600 })
@@ -165,7 +179,7 @@ function failAndQuit(message: string): void {
   if (isQuitting()) {
     return
   }
-  collectorState = { status: 'quitting', promise: Promise.resolve() }
+  fatalQuitTriggered = true
   if (HEADLESS_MODE) {
     console.error(`[${APP_NAME}] ${message}`)
   } else {
@@ -267,14 +281,33 @@ function focusAppAndWindow(win: BrowserWindow): void {
   win.focus()
 }
 
+function loadViewerUrl(win: BrowserWindow, targetUrl: string): void {
+  win.loadURL(targetUrl).catch(err => {
+    if (
+      mainWindow === win &&
+      !win.isDestroyed() &&
+      !(err instanceof Error && isAbortLoadError(err)) &&
+      !isQuitting() &&
+      collectorState.status !== 'restarting' &&
+      collectorState.status !== 'failed'
+    ) {
+      failAndQuit('Could not open the local viewer window.')
+    }
+  })
+}
+
 function openOrFocusWindow(): BrowserWindow | null {
   const initialOrigin = trustedWindowOrigin ?? activeRunningOrigin()
   if (!initialOrigin || isQuitting()) {
     return null
   }
   trustedWindowOrigin = initialOrigin
+  const targetUrl = activeRunningCollector()?.ready.url ?? initialOrigin
 
   if (mainWindow && !mainWindow.isDestroyed()) {
+    if (!sameOrigin(mainWindow.webContents.mainFrame.url, initialOrigin)) {
+      loadViewerUrl(mainWindow, targetUrl)
+    }
     focusAppAndWindow(mainWindow)
     return mainWindow
   }
@@ -324,18 +357,8 @@ function openOrFocusWindow(): BrowserWindow | null {
     }
   })
 
-  const targetUrl = activeRunningCollector()?.ready.url ?? initialOrigin
   focusAppAndWindow(win)
-  win.loadURL(targetUrl).catch(() => {
-    if (
-      mainWindow === win &&
-      !isQuitting() &&
-      collectorState.status !== 'restarting' &&
-      collectorState.status !== 'failed'
-    ) {
-      failAndQuit('Could not open the local viewer window.')
-    }
-  })
+  loadViewerUrl(win, targetUrl)
 
   return win
 }
@@ -503,12 +526,11 @@ async function startCollector(
         phase = 'verifying'
         void verifyPublicFeatures(readyInfo.origin, signal)
           .then(() => {
-            if (
-              phase !== 'verifying' ||
-              instance.stopping ||
-              isQuitting() ||
-              signal.aborted
-            ) {
+            if (phase !== 'verifying') {
+              return
+            }
+            if (instance.stopping || isQuitting() || signal.aborted) {
+              finishReject(new Error('Viewer startup cancelled.'))
               return
             }
             phase = 'settled'
@@ -592,12 +614,14 @@ async function syncWindowAfterRestart(
   )
   try {
     await win.loadURL(nextUrl)
-  } catch {
+  } catch (err) {
     if (
       mainWindow === win &&
       !win.isDestroyed() &&
+      !(err instanceof Error && isAbortLoadError(err)) &&
       !isQuitting() &&
-      collectorState.status === 'running'
+      !started.stopping &&
+      !started.closed
     ) {
       failAndQuit('Could not open the local viewer window.')
     }
@@ -627,6 +651,7 @@ async function restartViewer(): Promise<void> {
   const run = (async (): Promise<void> => {
     const previousOrigin = trustedWindowOrigin ?? activeRunningOrigin()
     const current = activeRunningCollector()
+    trustedWindowOrigin = null
     if (current) {
       await stopCollector(current)
     }
@@ -655,7 +680,7 @@ async function restartViewer(): Promise<void> {
           failAndQuit(message)
           throw startErr
         }
-        if (!isQuitting() && collectorState.status === 'failed') {
+        if (!isQuitting() && activeRunningCollector() === null) {
           closeMainWindow()
         }
       }
@@ -666,9 +691,15 @@ async function restartViewer(): Promise<void> {
       await stopCollector(started)
       return
     }
-    collectorState = { status: 'running', collector: started }
     trustedWindowOrigin = started.ready.origin
     await syncWindowAfterRestart(previousOrigin, started)
+    if (isQuitting() || controller.signal.aborted) {
+      await stopCollector(started)
+      return
+    }
+    if (!started.closed) {
+      collectorState = { status: 'running', collector: started }
+    }
   })()
 
   collectorState = { status: 'restarting', controller, promise: run }
@@ -838,11 +869,11 @@ function closeRecoveryWindow(): void {
 }
 
 async function openOrFocusRecoveryWindow(error: string): Promise<void> {
-  if (isQuitting() || collectorState.status !== 'failed') {
+  if (isQuitting() || activeRunningCollector() !== null) {
     return
   }
   const state = await buildRecoveryState(error)
-  if (isQuitting() || collectorState.status !== 'failed') {
+  if (isQuitting() || activeRunningCollector() !== null) {
     return
   }
   if (recoveryWindow && !recoveryWindow.isDestroyed()) {
@@ -884,15 +915,25 @@ async function openOrFocusRecoveryWindow(error: string): Promise<void> {
   })
 
   await win.loadURL(RECOVERY_URL)
-  if (isQuitting() || collectorState.status !== 'failed') {
+  if (isQuitting() || activeRunningCollector() !== null) {
     if (!win.isDestroyed()) {
       win.close()
     }
     return
   }
   if (!win.isDestroyed()) {
-    win.webContents.send('otel-recovery:state', state)
-    focusAppAndWindow(win)
+    const latestState =
+      collectorState.status === 'failed' && collectorState.error !== error
+        ? await buildRecoveryState(collectorState.error)
+        : state
+    if (
+      !win.isDestroyed() &&
+      !isQuitting() &&
+      activeRunningCollector() === null
+    ) {
+      win.webContents.send('otel-recovery:state', latestState)
+      focusAppAndWindow(win)
+    }
   }
 }
 
@@ -911,50 +952,67 @@ async function retryStartupFromRecovery(ports?: StartupPorts): Promise<void> {
   ) {
     throw new Error('The viewer is already starting.')
   }
-  if (ports) {
-    const existingBytes = await readSettingsSnapshot(
-      resolvedSettingsFilePath
-    ).catch(() => null)
-    if (isQuitting()) {
-      return
-    }
-    const existingText = existingBytes
-      ? Buffer.from(existingBytes).toString('utf8')
-      : null
-    const mergedJson = mergeStartupPortsIntoSettingsJson(existingText, ports)
-    await writeSettingsSnapshot(
-      resolvedSettingsFilePath,
-      Buffer.from(mergedJson, 'utf8')
-    )
-    if (isQuitting()) {
-      return
-    }
-  }
 
   const controller = new AbortController()
-  collectorState = { status: 'starting', controller }
+  const run = (async (): Promise<void> => {
+    try {
+      if (ports) {
+        const existingBytes = await readSettingsSnapshot(
+          resolvedSettingsFilePath
+        ).catch(() => null)
+        if (isQuitting() || controller.signal.aborted) {
+          return
+        }
+        const existingText = existingBytes
+          ? Buffer.from(existingBytes).toString('utf8')
+          : null
+        const mergedJson = mergeStartupPortsIntoSettingsJson(
+          existingText,
+          ports
+        )
+        await writeSettingsSnapshot(
+          resolvedSettingsFilePath,
+          Buffer.from(mergedJson, 'utf8')
+        )
+        if (isQuitting() || controller.signal.aborted) {
+          return
+        }
+      }
+
+      const started = await startCollector(
+        resolvedBinaryPath,
+        resolvedCollectorArgs,
+        controller.signal
+      )
+      if (isQuitting() || controller.signal.aborted) {
+        await stopCollector(started)
+        return
+      }
+      collectorState = { status: 'running', collector: started }
+      trustedWindowOrigin = started.ready.origin
+      openOrFocusWindow()
+      closeRecoveryWindow()
+    } catch (err) {
+      if (isQuitting() || controller.signal.aborted) {
+        return
+      }
+      const message =
+        err instanceof Error ? err.message : 'Could not launch the viewer.'
+      collectorState = { status: 'failed', error: message }
+      throw new Error(message)
+    }
+  })()
+
+  collectorState = { status: 'starting', controller, promise: run }
   try {
-    const started = await startCollector(
-      resolvedBinaryPath,
-      resolvedCollectorArgs,
-      controller.signal
-    )
-    if (isQuitting()) {
-      await stopCollector(started)
-      return
+    await run
+  } finally {
+    if (
+      collectorState.status === 'starting' &&
+      collectorState.promise === run
+    ) {
+      collectorState = { status: 'idle' }
     }
-    collectorState = { status: 'running', collector: started }
-    trustedWindowOrigin = started.ready.origin
-    openOrFocusWindow()
-    closeRecoveryWindow()
-  } catch (err) {
-    if (isQuitting()) {
-      return
-    }
-    const message =
-      err instanceof Error ? err.message : 'Could not launch the viewer.'
-    collectorState = { status: 'failed', error: message }
-    throw new Error(message)
   }
 }
 
@@ -1012,9 +1070,10 @@ function focusActiveSurface(): void {
 }
 
 async function performQuitCleanup(): Promise<void> {
-  if (collectorState.status === 'starting') {
-    collectorState.controller.abort()
-  } else if (collectorState.status === 'restarting') {
+  if (
+    collectorState.status === 'starting' ||
+    collectorState.status === 'restarting'
+  ) {
     collectorState.controller.abort()
     await Promise.allSettled([collectorState.promise])
   }
@@ -1039,7 +1098,11 @@ app.on('before-quit', event => {
 })
 
 app.on('window-all-closed', () => {
-  if (process.platform !== 'darwin') {
+  if (
+    process.platform !== 'darwin' &&
+    collectorState.status !== 'starting' &&
+    collectorState.status !== 'restarting'
+  ) {
     app.quit()
   }
 })
@@ -1086,29 +1149,36 @@ if (!app.requestSingleInstanceLock()) {
       )
 
       const controller = new AbortController()
-      collectorState = { status: 'starting', controller }
-      try {
-        const started = await startCollector(
-          resolvedBinaryPath,
-          resolvedCollectorArgs,
-          controller.signal
-        )
-        if (isQuitting()) {
-          await stopCollector(started)
-          return
+      const startupPromise = (async (): Promise<void> => {
+        try {
+          const started = await startCollector(
+            resolvedBinaryPath,
+            resolvedCollectorArgs,
+            controller.signal
+          )
+          if (isQuitting() || controller.signal.aborted) {
+            await stopCollector(started)
+            return
+          }
+          collectorState = { status: 'running', collector: started }
+          trustedWindowOrigin = started.ready.origin
+          openOrFocusWindow()
+        } catch (err) {
+          if (isQuitting() || controller.signal.aborted) {
+            return
+          }
+          const message =
+            err instanceof Error ? err.message : 'Could not launch the viewer.'
+          collectorState = { status: 'failed', error: message }
+          await openOrFocusRecoveryWindow(message)
         }
-        collectorState = { status: 'running', collector: started }
-        trustedWindowOrigin = started.ready.origin
-        openOrFocusWindow()
-      } catch (err) {
-        if (isQuitting()) {
-          return
-        }
-        const message =
-          err instanceof Error ? err.message : 'Could not launch the viewer.'
-        collectorState = { status: 'failed', error: message }
-        await openOrFocusRecoveryWindow(message)
+      })()
+      collectorState = {
+        status: 'starting',
+        controller,
+        promise: startupPromise,
       }
+      await startupPromise
     })
     .catch(err => {
       const message =
