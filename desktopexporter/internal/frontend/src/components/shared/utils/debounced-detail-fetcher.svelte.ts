@@ -1,7 +1,7 @@
 import { createRead } from '@/services/reads'
 
 // Keep the displayed record while a replacement is pending or when refreshing
-// the same identity fails; clear it when switching to another identity fails.
+// the same identity fails. Clear it when switching to another identity fails.
 
 export type DebouncedDetailFetcher<K, D> = {
   select(key: K | null, debounce?: boolean): void

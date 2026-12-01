@@ -1992,17 +1992,31 @@ describe('MetricsPage aggregate fetching', () => {
         return Promise.reject(new Error('refresh metric failed'))
       return Promise.resolve(metric)
     })
+    const rawPayload = '{"name":"demo.metric"}'
     const fetch = vi.spyOn(globalThis, 'fetch').mockImplementation(
       async () =>
-        new Response('{"name":"demo.metric"}', {
-          headers: { 'Content-Type': 'application/json' },
+        new Response(rawPayload, {
+          headers: {
+            'Content-Type': 'application/json',
+            'Content-Length': String(rawPayload.length),
+          },
         })
+    )
+    vi.stubGlobal(
+      'Worker',
+      class {
+        onmessage?: (event: { data: string }) => void
+        terminate = vi.fn()
+        postMessage(text: string) {
+          this.onmessage?.({ data: JSON.stringify(JSON.parse(text), null, 2) })
+        }
+      }
     )
     try {
       renderWithContexts(MetricsPage)
       await screen.findByRole('list', { name: 'Heatmap count scale' })
       await fireEvent.click(screen.getByRole('tab', { name: 'JSON' }))
-      await waitFor(() => expect(fetch).toHaveBeenCalled())
+      await screen.findByLabelText('Raw OTLP JSON')
 
       await fireEvent.click(screen.getByRole('button', { name: 'Refresh' }))
       await screen.findByText('Could not load the selected metric.')
@@ -2033,6 +2047,7 @@ describe('MetricsPage aggregate fetching', () => {
       expect(screen.queryByRole('button', { name: 'Copy metric' })).toBeNull()
     } finally {
       fetch.mockRestore()
+      vi.unstubAllGlobals()
     }
   })
 
