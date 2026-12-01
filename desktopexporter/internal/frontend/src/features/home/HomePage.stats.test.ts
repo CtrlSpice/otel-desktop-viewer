@@ -5,6 +5,10 @@ import HomePage from './HomePage.svelte'
 import { telemetryAPI } from '@/services/telemetry-service'
 import { renderWithContexts, setTestUrl } from '@/test/render-helpers'
 import { notifyDataChanged } from '@/test/event-source'
+import {
+  mockHomeEnvironment,
+  service,
+} from '@/test/fixtures/service-map-fixtures'
 import type { Stats } from '@/types/api-types'
 
 const initial: Stats = {
@@ -107,4 +111,45 @@ it('coalesces commit and manual refresh requests and discards queued work on unm
   followUp.resolve(updated)
   await notifyDataChanged()
   expect(stats).toHaveBeenCalledTimes(3)
+})
+
+it('refreshes and clears the service map when stats drop to zero with Live off', async () => {
+  mockHomeEnvironment()
+  const populatedStats: Stats = {
+    ...initial,
+    traces: { ...initial.traces, traceCount: 2, spanCount: 4, serviceCount: 1 },
+  }
+  let currentStats = populatedStats
+  vi.spyOn(telemetryAPI, 'getStats').mockImplementation(
+    async () => currentStats
+  )
+  const discoverServices = vi
+    .spyOn(telemetryAPI, 'discoverServices')
+    .mockResolvedValueOnce({
+      items: [service('checkout')],
+      truncated: false,
+      totals: { home: 1, traces: 2, metrics: 0, logs: 0 },
+    })
+    .mockResolvedValueOnce({
+      items: [],
+      truncated: false,
+      totals: { home: 0, traces: 0, metrics: 0, logs: 0 },
+    })
+  vi.spyOn(telemetryAPI, 'discoverServiceConnections').mockResolvedValue({
+    items: [],
+    truncated: false,
+  })
+  setTestUrl('/?time=all')
+  renderWithContexts(HomePage)
+
+  await screen.findByRole('button', { name: /^checkout· test / })
+  currentStats = initial
+  await notifyDataChanged()
+
+  await waitFor(() => {
+    expect(discoverServices).toHaveBeenCalledTimes(2)
+    expect(
+      screen.queryByRole('button', { name: /^checkout· test / })
+    ).toBeNull()
+  })
 })

@@ -130,7 +130,25 @@
     statsRead.load(
       signal => telemetryAPI.getStats(signal),
       value => {
+        const previousStats = stats
         stats = value
+        const hadTelemetry =
+          previousStats !== null &&
+          (previousStats.traces.traceCount > 0 ||
+            previousStats.metrics.metricCount > 0 ||
+            previousStats.logs.logCount > 0)
+        const databaseEmpty =
+          value.traces.traceCount === 0 &&
+          value.metrics.metricCount === 0 &&
+          value.logs.logCount === 0
+        if (
+          hadTelemetry &&
+          databaseEmpty &&
+          services.length > 0 &&
+          !listRead.pending
+        ) {
+          void load(0, true)
+        }
       }
     )
   )

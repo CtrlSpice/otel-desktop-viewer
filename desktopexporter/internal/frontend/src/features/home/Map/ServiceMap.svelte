@@ -345,10 +345,37 @@
     const reading = revision
     const visible = services
     const selected = inspected
+    const emptyConfirmed =
+      servicesLoaded &&
+      !loadingServices &&
+      !servicesError &&
+      visible.length === 0
     untrack(() => {
       const sameScope = previousScope === scope && previousRevision === reading
       previousScope = scope
       previousRevision = reading
+      if (emptyConfirmed) {
+        if (
+          received.size > 0 ||
+          connectionReadings.size > 0 ||
+          Object.keys(pages).length > 0 ||
+          requests.size > 0 ||
+          readings.size > 0 ||
+          attempted.size > 0
+        ) {
+          requests.clear()
+          readings.clear()
+          attempted.clear()
+          received = new Map()
+          connectionReadings = new Map()
+          pages = {}
+          graphRevision++
+        }
+        if (selection) {
+          onUpdateSelection?.(null)
+        }
+        return
+      }
       if (!sameScope) {
         for (const [key, work] of requests) {
           work.clearError()
