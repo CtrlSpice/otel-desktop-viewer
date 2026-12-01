@@ -301,7 +301,14 @@ func slicePtr(v ...string) *[]string {
 func TestCustomRedactionPatternsAndLiveManagerUpdate(t *testing.T) {
 	ctx := context.Background()
 
-	// Resolve trims, deduplicates, and honors default -> file -> flag precedence.
+	// Empty pattern slice in FileValues normalizes to nil and SourceDefault.
+	emptySliceResolved, err := Resolve(FileValues{BlockedKeyPatterns: slicePtr()}, Overrides{})
+	require.NoError(t, err)
+	assert.Nil(t, emptySliceResolved.Saved.BlockedKeyPatterns)
+	assert.Equal(t, SourceDefault, emptySliceResolved.Sources.BlockedKeyPatterns)
+	assert.Equal(t, []string{}, emptySliceResolved.Effective.BlockedKeyPatterns)
+
+	// Resolve trims, deduplicates, and adds CLI flag patterns onto saved rules.
 	resolved, err := Resolve(
 		FileValues{
 			BlockedKeyPatterns: slicePtr("  (?i)^customer_id$  ", "(?i)^customer_id$"),
@@ -313,13 +320,14 @@ func TestCustomRedactionPatternsAndLiveManagerUpdate(t *testing.T) {
 	)
 	require.NoError(t, err)
 	assert.Equal(t, []string{"(?i)^customer_id$"}, resolved.Effective.BlockedKeyPatterns)
-	assert.Equal(t, []string{`\bacme_[0-9]+`}, resolved.Effective.BlockedValues)
+	assert.Equal(t, []string{"/Users/moya", `\bacme_[0-9]+`}, resolved.Effective.BlockedValues)
 	assert.Equal(t, SourceFile, resolved.Sources.BlockedKeyPatterns)
 	assert.Equal(t, SourceFlag, resolved.Sources.BlockedValues)
 
 	for _, bad := range []FileValues{
 		{BlockedKeyPatterns: slicePtr("")},
 		{BlockedKeyPatterns: slicePtr(".*")},
+		{BlockedKeyPatterns: slicePtr(`\b`)},
 		{BlockedValues: slicePtr("line1\nline2")},
 		{BlockedValues: slicePtr("(unclosed")},
 	} {
@@ -358,16 +366,17 @@ func TestCustomRedactionPatternsAndLiveManagerUpdate(t *testing.T) {
 	assert.Equal(t, []string{"(?i)^ssn$"}, appliedKeys)
 	assert.Equal(t, []string{"/Users/moya"}, appliedValues)
 
-	// When a CLI flag overrides blockedValues, the flag stays active until relaunch.
+	// When launched with CLI redaction flags, live updates merge saved rules with active CLI flags immediately.
 	flagRun := Defaults()
-	flagRun.BlockedValues = []string{"flag_secret_[0-9]+"}
+	flagRun.BlockedValues = []string{"initial_saved", "flag_secret_[0-9]+"}
 	flagSources := DefaultSources()
 	flagSources.BlockedValues = SourceFlag
 	flagMgr := NewManager(
 		FilePath(t.TempDir()),
 		flagRun,
 		flagSources,
-		FileValues{},
+		FileValues{BlockedValues: slicePtr("initial_saved")},
+		WithFlagRedactionPatterns(nil, []string{"flag_secret_[0-9]+"}),
 		WithRedactionApplier(func(keys, values []string) error {
 			appliedKeys = append([]string(nil), keys...)
 			appliedValues = append([]string(nil), values...)
@@ -380,8 +389,9 @@ func TestCustomRedactionPatternsAndLiveManagerUpdate(t *testing.T) {
 	})
 	require.NoError(t, err)
 	assert.Equal(t, []string{"(?i)^badge$"}, flagSnap.Effective.BlockedKeyPatterns)
-	assert.Equal(t, []string{"flag_secret_[0-9]+"}, flagSnap.Effective.BlockedValues)
-	assert.Equal(t, []string{"flag_secret_[0-9]+"}, appliedValues)
-	assert.True(t, flagSnap.RestartRequired)
-	assert.Equal(t, []string{"blockedValues"}, flagSnap.RestartRequiredFields)
+	assert.Equal(t, []string{"saved_secret_[0-9]+", "flag_secret_[0-9]+"}, flagSnap.Effective.BlockedValues)
+	assert.Equal(t, []string{"saved_secret_[0-9]+", "flag_secret_[0-9]+"}, appliedValues)
+	assert.Equal(t, SourceFlag, flagSnap.Sources.BlockedValues)
+	assert.False(t, flagSnap.RestartRequired)
+	assert.Empty(t, flagSnap.RestartRequiredFields)
 }

@@ -257,7 +257,8 @@ func ValidateValues(v Values) error {
 	return validatePatterns("blockedValues", v.BlockedValues)
 }
 
-// Resolve computes effective settings with default -> file -> flag precedence and validates the result.
+// Resolve computes effective settings with default -> file -> flag precedence and
+// merges CLI redaction patterns onto saved rules.
 func Resolve(saved FileValues, flags Overrides) (Resolved, error) {
 	if err := ValidateFileValues(saved); err != nil {
 		return Resolved{}, err
@@ -304,6 +305,18 @@ func Resolve(saved FileValues, flags Overrides) (Resolved, error) {
 
 // RestartRequiredFields reports which settings in currentSaved differ from the running process.
 func RestartRequiredFields(running Values, sources Sources, startupSaved, currentSaved FileValues) []string {
+	var flagKeys, flagValues []string
+	normStartup := NormalizeFileValues(startupSaved)
+	if sources.BlockedKeyPatterns == SourceFlag {
+		flagKeys = subtractPatterns(normalizePatternSlice(running.BlockedKeyPatterns), derefPatterns(normStartup.BlockedKeyPatterns))
+	}
+	if sources.BlockedValues == SourceFlag {
+		flagValues = subtractPatterns(normalizePatternSlice(running.BlockedValues), derefPatterns(normStartup.BlockedValues))
+	}
+	return restartRequiredFieldsWithFlags(running, sources, normStartup, currentSaved, flagKeys, flagValues)
+}
+
+func restartRequiredFieldsWithFlags(running Values, sources Sources, startupSaved, currentSaved FileValues, flagKeys, flagValues []string) []string {
 	defaults := Defaults()
 	next := defaults
 	nextSources := DefaultSources()
@@ -323,6 +336,9 @@ func RestartRequiredFields(running Values, sources Sources, startupSaved, curren
 	runningKeys := normalizePatternSlice(running.BlockedKeyPatterns)
 	runningValues := normalizePatternSlice(running.BlockedValues)
 
+	expectedKeys := mergePatternSlices(next.BlockedKeyPatterns, flagKeys)
+	expectedValues := mergePatternSlices(next.BlockedValues, flagValues)
+
 	changed := make([]string, 0, 9)
 	check := func(name string, src Source, sameAsRunning, sameSavedAsStartup bool) {
 		if sameAsRunning {
@@ -341,8 +357,12 @@ func RestartRequiredFields(running Values, sources Sources, startupSaved, curren
 	check("openBrowser", sources.OpenBrowser, running.OpenBrowser == next.OpenBrowser, startupNext.OpenBrowser == next.OpenBrowser)
 	check("dbMaxSize", sources.DBMaxSize, equalDBMaxSize(runningSize, next.DBMaxSize), equalDBMaxSize(startupNext.DBMaxSize, next.DBMaxSize))
 	check("selfTelemetryEndpoint", sources.SelfTelemetryEndpoint, runningEndpoint == next.SelfTelemetryEndpoint, startupNext.SelfTelemetryEndpoint == next.SelfTelemetryEndpoint)
-	check("blockedKeyPatterns", sources.BlockedKeyPatterns, slices.Equal(runningKeys, next.BlockedKeyPatterns), slices.Equal(startupNext.BlockedKeyPatterns, next.BlockedKeyPatterns))
-	check("blockedValues", sources.BlockedValues, slices.Equal(runningValues, next.BlockedValues), slices.Equal(startupNext.BlockedValues, next.BlockedValues))
+	if !slices.Equal(runningKeys, expectedKeys) {
+		changed = append(changed, "blockedKeyPatterns")
+	}
+	if !slices.Equal(runningValues, expectedValues) {
+		changed = append(changed, "blockedValues")
+	}
 
 	return changed
 }
@@ -438,11 +458,11 @@ func applyFlags(effective *Values, sources *Sources, flags Overrides, defaults V
 		sources.SelfTelemetryEndpoint = SourceFlag
 	}
 	if flags.BlockedKeyPatterns != nil {
-		effective.BlockedKeyPatterns = normalizePatternSlice(*flags.BlockedKeyPatterns)
+		effective.BlockedKeyPatterns = mergePatternSlices(effective.BlockedKeyPatterns, *flags.BlockedKeyPatterns)
 		sources.BlockedKeyPatterns = SourceFlag
 	}
 	if flags.BlockedValues != nil {
-		effective.BlockedValues = normalizePatternSlice(*flags.BlockedValues)
+		effective.BlockedValues = mergePatternSlices(effective.BlockedValues, *flags.BlockedValues)
 		sources.BlockedValues = SourceFlag
 	}
 }
@@ -673,10 +693,23 @@ func normalizePatternSlice(in []string) []string {
 	return out
 }
 
+func mergePatternSlices(base, extra []string) []string {
+	if len(base) == 0 && len(extra) == 0 {
+		return []string{}
+	}
+	combined := make([]string, 0, len(base)+len(extra))
+	combined = append(combined, base...)
+	combined = append(combined, extra...)
+	return normalizePatternSlice(combined)
+}
+
 func normalizePatternSlicePtr(p *[]string) *[]string {
 	if p == nil {
 		return nil
 	}
 	v := normalizePatternSlice(*p)
+	if len(v) == 0 {
+		return nil
+	}
 	return &v
 }

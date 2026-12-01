@@ -436,5 +436,10 @@ func buildSettingsManager(cfg *Config, managedDir string, opts ...settings.Manag
 		return nil, err
 	}
 	sources := settings.SourcesFromMap(cfg.SettingSources)
-	return settings.NewManager(settingsPath, running, sources, startupSaved, opts...), nil
+	allOpts := make([]settings.ManagerOption, 0, len(opts)+1)
+	if len(cfg.FlagBlockedKeyPatterns) > 0 || len(cfg.FlagBlockedValues) > 0 {
+		allOpts = append(allOpts, settings.WithFlagRedactionPatterns(cfg.FlagBlockedKeyPatterns, cfg.FlagBlockedValues))
+	}
+	allOpts = append(allOpts, opts...)
+	return settings.NewManager(settingsPath, running, sources, startupSaved, allOpts...), nil
 }

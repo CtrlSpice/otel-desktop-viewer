@@ -221,7 +221,7 @@ func OpenAPIDocument() map[string]any {
 			"description": "Replaces the saved overrides in settings.json. Omit a field or set it to null to reset it to its built-in default. Custom redaction rules apply immediately to newly received telemetry unless overridden by a CLI flag, while startup settings take effect after restarting the viewer.",
 			"requestBody": map[string]any{"required": true, "content": map[string]any{"application/json": map[string]any{"schema": savedSettingsSchema}}},
 			"responses": map[string]any{
-				"200": apiResponse("Updated settings snapshot; Cache-Control: no-store.", "application/json", settingsSnapshotSchema),
+				"200": apiResponse("Updated settings snapshot, with Cache-Control: no-store.", "application/json", settingsSnapshotSchema),
 				"400": apiResponse("Invalid settings value or JSON payload.", "text/plain", text),
 				"403": apiResponse("Cross-origin request blocked.", "text/plain", text),
 				"408": apiResponse("Request canceled.", "text/plain", text),

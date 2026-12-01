@@ -330,7 +330,7 @@ test('switches and creates managed sessions inside Settings', async ({
   await page.getByRole('button', { name: 'Settings' }).click()
   const dialog = page.getByRole('dialog', { name: 'Settings' })
   await expect(dialog).toBeVisible()
-  await expect(dialog.getByRole('tab')).toHaveCount(2)
+  await expect(dialog.getByRole('tab')).toHaveCount(4)
   await expect(dialog.getByRole('tab', { name: 'Databases' })).toHaveAttribute(
     'aria-selected',
     'true'
@@ -355,7 +355,7 @@ test('switches and creates managed sessions inside Settings', async ({
   await expect(dialog).toBeHidden()
 })
 
-test('shows all three tabs on desktop and falls back to Appearance-only when Settings and Databases are unavailable', async ({
+test('shows all four tabs on desktop and surfaces an error state when /api/settings is unavailable', async ({
   page,
 }) => {
   await routeEmptyTelemetry(page)
@@ -421,7 +421,9 @@ test('shows all three tabs on desktop and falls back to Appearance-only when Set
   await dialog
     .getByRole('button', { name: 'About Blocked key patterns' })
     .click()
-  await dialog.getByLabel('Blocked value patterns').fill('.*')
+  await dialog
+    .getByRole('textbox', { name: 'Blocked value patterns' })
+    .fill('.*')
   await expect(
     dialog.getByText(/Line 1: pattern matches empty text/)
   ).toBeVisible()
@@ -469,7 +471,7 @@ test('shows all three tabs on desktop and falls back to Appearance-only when Set
     'madoromi-fuyu-yoru'
   )
 
-  // Appearance-only fallback when neither /api/settings nor managed databases exist.
+  // Keeps Redaction, Startup, and Appearance tabs visible with an error state when /api/settings is unavailable.
   await page.route('**/api/settings', route =>
     route.fulfill({ status: 503, body: 'Settings management is not available' })
   )
@@ -479,7 +481,20 @@ test('shows all three tabs on desktop and falls back to Appearance-only when Set
   await page.reload()
   await page.getByRole('button', { name: 'Settings' }).click()
   await expect(dialog).toBeVisible()
-  await expect(dialog.getByRole('tab')).toHaveCount(0)
+  await expect(dialog.getByRole('tab')).toHaveCount(3)
+  await expect(dialog.getByRole('tab', { name: 'Startup' })).toHaveAttribute(
+    'aria-selected',
+    'true'
+  )
+  await expect(dialog.getByRole('alert')).toContainText(
+    'Settings management is not available'
+  )
+  const unavailableAxe = await new AxeBuilder({ page })
+    .include('.settings-dialog')
+    .analyze()
+  expect(unavailableAxe.violations).toEqual([])
+
+  await dialog.getByRole('tab', { name: 'Appearance' }).click()
   await dialog.getByRole('button', { name: 'Spring' }).click()
   await expect(page.locator('html')).toHaveAttribute(
     'data-theme',

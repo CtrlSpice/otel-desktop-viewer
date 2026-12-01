@@ -393,18 +393,37 @@ describe('settings-form', () => {
     const edited = {
       ...base,
       blockedKeyPatterns:
-        '  (?i)^customer_id$  \n\n(?i)^customer_id$\n(?i)^ssn$',
-      blockedValues: '/Users/moya\n\\bacme_live_[A-Za-z0-9]{16,}',
+        '  (?i)^customer_id$  \n\n(?i)^customer_id$\n(?P<id>secret_[0-9]+)',
+      blockedValues:
+        '/Users/moya\nBearer\\s+\\S+\n(?U:BEGIN.+END)\n\\x{41}+\n\\QC:\\Users\\moya\\E\n\\bacme_live_[A-Za-z0-9]{16,}',
     }
     expect(validateSettingsDraft(edited)).toEqual({})
     expect(buildSavedPayload(edited, DEFAULTS)).toEqual({
-      blockedKeyPatterns: ['(?i)^customer_id$', '(?i)^ssn$'],
-      blockedValues: ['/Users/moya', '\\bacme_live_[A-Za-z0-9]{16,}'],
+      blockedKeyPatterns: ['(?i)^customer_id$', '(?P<id>secret_[0-9]+)'],
+      blockedValues: [
+        '/Users/moya',
+        'Bearer\\s+\\S+',
+        '(?U:BEGIN.+END)',
+        '\\x{41}+',
+        '\\QC:\\Users\\moya\\E',
+        '\\bacme_live_[A-Za-z0-9]{16,}',
+      ],
     })
 
-    expect(
-      validateSettingsDraft({ ...base, blockedValues: 'foo\n.*' }).blockedValues
-    ).toContain('Line 2: pattern matches empty text')
+    for (const emptyMatch of [
+      'foo\n.*',
+      '\\b',
+      '^\\b$',
+      'secret|\\b',
+      '\\Q\\E',
+      '(?i)',
+      '\\z',
+    ]) {
+      expect(
+        validateSettingsDraft({ ...base, blockedValues: emptyMatch })
+          .blockedValues
+      ).toContain('pattern matches empty text')
+    }
     expect(
       validateSettingsDraft({ ...base, blockedValues: 'C:\\Users\\moya' })
         .blockedValues

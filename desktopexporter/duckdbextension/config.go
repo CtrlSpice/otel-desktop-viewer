@@ -57,6 +57,12 @@ type Config struct {
 	// BlockedValues records startup user value redaction regexes.
 	BlockedValues []string `mapstructure:"blocked_values"`
 
+	// FlagBlockedKeyPatterns records CLI --redact-key-pattern rules active for this launch.
+	FlagBlockedKeyPatterns []string `mapstructure:"flag_blocked_key_patterns"`
+
+	// FlagBlockedValues records CLI --redact-value-pattern rules active for this launch.
+	FlagBlockedValues []string `mapstructure:"flag_blocked_values"`
+
 	// SettingSources records the per-field startup source ("default", "file", or "flag").
 	SettingSources map[string]string `mapstructure:"setting_sources"`
 }
@@ -132,6 +138,12 @@ func (cfg *Config) Validate() error {
 		return err
 	}
 	if err := redaction.ValidateCustomPatterns("blocked_values", cfg.BlockedValues); err != nil {
+		return err
+	}
+	if err := redaction.ValidateCustomPatterns("flag_blocked_key_patterns", cfg.FlagBlockedKeyPatterns); err != nil {
+		return err
+	}
+	if err := redaction.ValidateCustomPatterns("flag_blocked_values", cfg.FlagBlockedValues); err != nil {
 		return err
 	}
 

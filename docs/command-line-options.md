@@ -77,8 +77,8 @@ stopping the monitoring viewer.
 
 | Option | Default | Behaviour |
 | --- | --- | --- |
-| `--redact-key-pattern <regex>` | Omitted | Mask the entire value of any matching attribute or JSON key. Repeat the option to add multiple Go regular expressions. |
-| `--redact-value-pattern <regex>` | Omitted | Mask matching substrings inside string values, log bodies and status messages. Repeat the option to add multiple Go regular expressions. |
+| `--redact-key-pattern <regex>` | Omitted | Mask the entire value of any matching attribute or map key. Repeat the option to add multiple Go regular expressions on top of built-in and saved rules. |
+| `--redact-value-pattern <regex>` | Omitted | Mask matching substrings inside string values, log bodies and status messages. Repeat the option to add multiple Go regular expressions on top of built-in and saved rules. |
 
 Custom patterns layer onto the built-in policy in [Secret redaction](secret-redaction.md)
 and reject expressions that match empty text (such as `.*`). Use

@@ -8,7 +8,8 @@ than dropped.
 The built-in rules in [`policy.yaml`](../internal/redaction/policy.yaml) are
 compiled into the binary and always run on ingestion. You can layer additional Go
 regular expressions onto them in **Settings > Redaction**, with `settings` on the
-CLI, or per launch with `--redact-key-pattern` and `--redact-value-pattern`.
+CLI, or per launch with `--redact-key-pattern` and `--redact-value-pattern`
+(which add to saved rules for that run without modifying `settings.json`).
 Saved custom rules apply right away to newly received telemetry without
 restarting the viewer.
 

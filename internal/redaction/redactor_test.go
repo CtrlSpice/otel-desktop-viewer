@@ -269,6 +269,20 @@ func TestWithCustomRulesValidationAndHotSwap(t *testing.T) {
 	assert.Equal(t, mask, attrs.AsRaw()["api_key"])
 	assert.Equal(t, "path=****/db id=****", attrs.AsRaw()["note"])
 
+	for _, good := range []string{
+		`Bearer\s+\S+`,
+		`(?P<id>secret_[0-9]+)`,
+		`(?<id>secret_[0-9]+)`,
+		`(?U:BEGIN.+END)`,
+		`(?i)(?m)secret`,
+		`prefix_(?i)secret`,
+		`\x{41}+`,
+		`\QC:\Users\moya\E`,
+		`token_end\z`,
+	} {
+		require.NoError(t, ValidateCustomPattern(good), "expected %q to be valid", good)
+	}
+
 	for _, bad := range []struct {
 		name string
 		expr string
@@ -281,6 +295,13 @@ func TestWithCustomRulesValidationAndHotSwap(t *testing.T) {
 		{name: "empty match wildcard", expr: ".*", want: "matches empty text"},
 		{name: "empty match anchor", expr: "^", want: "matches empty text"},
 		{name: "empty match optional", expr: "(foo)?", want: "matches empty text"},
+		{name: "empty match word boundary", expr: `\b`, want: "matches empty text"},
+		{name: "empty match anchored word boundary", expr: `^\b$`, want: "matches empty text"},
+		{name: "empty match alternate word boundary", expr: `secret|\b`, want: "matches empty text"},
+		{name: "empty match alternate optional", expr: `a|(b)?`, want: "matches empty text"},
+		{name: "empty match literal quote", expr: `\Q\E`, want: "matches empty text"},
+		{name: "empty match bare flags", expr: `(?i)`, want: "matches empty text"},
+		{name: "empty match end text", expr: `\z`, want: "matches empty text"},
 		{name: "windows backslash escape", expr: `C:\Users\moya`, want: `double backslashes`},
 		{name: "unclosed group", expr: "(abc", want: "invalid regular expression"},
 	} {

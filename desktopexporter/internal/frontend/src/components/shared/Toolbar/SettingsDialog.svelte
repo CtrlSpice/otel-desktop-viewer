@@ -28,18 +28,22 @@
     SettingsSnapshot,
   } from '@/types/api-types'
   import {
-    buildSavedPayload,
+    buildSavedRedactionPayload,
+    buildSavedStartupPayload,
     draftFromSnapshot,
     draftFromValues,
     hasNonDefaultRedactionValues,
     hasNonDefaultStartupValues,
     isDraftDirty,
+    isRedactionDraftDirty,
+    isStartupDraftDirty,
     isStorageUnit,
     runningValueBadge,
     SETTING_HELP,
     SETTING_LABELS,
     STORAGE_UNITS,
-    validateSettingsDraft,
+    validateRedactionDraft,
+    validateStartupDraft,
     type SettingsDraft,
   } from './settings-form'
 
@@ -52,10 +56,9 @@
     fuyu: SnowflakeIcon,
   }
 
-  function defaultTab(managed: boolean, hasStartup: boolean): SettingsTab {
+  function defaultTab(managed: boolean): SettingsTab {
     if (managed) return 'databases'
-    if (hasStartup) return 'startup'
-    return 'appearance'
+    return 'startup'
   }
 
   let {
@@ -100,11 +103,12 @@
   const panelID = `${baseID}-panel`
   const formID = `${baseID}-startup-form`
 
-  let activeTab = $state<SettingsTab>('appearance')
+  let activeTab = $state<SettingsTab>('startup')
   let tabChosen = $state(false)
   let sessionResetKey = $state(0)
   let openHelp = $state<Exclude<SettingField, 'openBrowser'> | null>(null)
   let endpointTouched = $state(false)
+  let lastSavedTab = $state<'redaction' | 'startup' | null>(null)
   let escapedHelp = false
   let hydratedSnapshot: SettingsSnapshot | null = null
 
@@ -141,20 +145,31 @@
   })
 
   const theme = $derived(getTheme(themeSignal.value || undefined))
-  const hasTabs = $derived(Boolean(sessions?.managed) || Boolean(snapshot))
   const showingDatabases = $derived(
     Boolean(sessions?.managed) && activeTab === 'databases'
   )
-  const showingRedaction = $derived(
-    Boolean(snapshot) && activeTab === 'redaction'
+  const showingRedaction = $derived(activeTab === 'redaction')
+  const showingStartup = $derived(
+    activeTab === 'startup' || (!sessions?.managed && activeTab === 'databases')
   )
-  const showingStartup = $derived(Boolean(snapshot) && activeTab === 'startup')
-  const showingForm = $derived(showingStartup || showingRedaction)
-  const showingAppearance = $derived(!showingDatabases && !showingForm)
+  const showingFormTab = $derived(showingStartup || showingRedaction)
+  const showingFormFooter = $derived(showingFormTab && Boolean(snapshot))
+  const showingAppearance = $derived(activeTab === 'appearance')
 
-  const errors = $derived(validateSettingsDraft(draft))
+  const errors = $derived(
+    showingRedaction
+      ? validateRedactionDraft(draft)
+      : validateStartupDraft(draft)
+  )
   const hasErrors = $derived(Object.keys(errors).length > 0)
-  const dirty = $derived(snapshot ? isDraftDirty(draft, snapshot) : false)
+  const anyDirty = $derived(snapshot ? isDraftDirty(draft, snapshot) : false)
+  const dirty = $derived(
+    snapshot
+      ? showingRedaction
+        ? isRedactionDraftDirty(draft, snapshot)
+        : isStartupDraftDirty(draft, snapshot)
+      : false
+  )
   const busy = $derived(saving || sessionsBusy || restarting)
   const canReset = $derived(
     snapshot
@@ -180,13 +195,31 @@
   const showRestartNow = $derived(
     Boolean(onRestart) && (restarting || (tabNeedsRestart && !dirty))
   )
-  const activeStatusMessage = $derived(
-    showingRedaction &&
-      !redactionNeedsRestart &&
-      statusMessage === 'Saved · restart to apply'
-      ? 'Settings saved.'
-      : statusMessage
-  )
+  const activeStatusMessage = $derived.by(() => {
+    if (showingRedaction) {
+      if (
+        lastSavedTab === 'startup' &&
+        statusMessage === 'Saved · restart to apply'
+      ) {
+        return ''
+      }
+      if (
+        !redactionNeedsRestart &&
+        statusMessage === 'Saved · restart to apply'
+      ) {
+        return 'Settings saved.'
+      }
+      return statusMessage
+    }
+    if (
+      showingStartup &&
+      lastSavedTab === 'redaction' &&
+      statusMessage === 'Settings saved.'
+    ) {
+      return ''
+    }
+    return statusMessage
+  })
   const footerNote = $derived(
     restarting
       ? ''
@@ -195,12 +228,9 @@
   )
 
   $effect(() => {
-    const nextDefault = defaultTab(
-      Boolean(sessions?.managed),
-      Boolean(snapshot)
-    )
+    const nextDefault = defaultTab(Boolean(sessions?.managed))
     untrack(() => {
-      if (!element?.open && !tabChosen && !dirty) {
+      if (!element?.open && !tabChosen && !anyDirty) {
         activeTab = nextDefault
       }
     })
@@ -240,11 +270,12 @@
       openHelp = null
       escapedHelp = false
       endpointTouched = false
+      lastSavedTab = null
       pointerPressed = false
       pointerDownInsideHelp = false
       sessionResetKey += 1
       tabChosen = false
-      activeTab = defaultTab(Boolean(sessions?.managed), Boolean(snapshot))
+      activeTab = defaultTab(Boolean(sessions?.managed))
       onClose?.()
     }
 
@@ -397,11 +428,13 @@
 
   function editDraft(mutate: () => void) {
     mutate()
+    lastSavedTab = null
     if (statusMessage) onClearStatus?.()
   }
 
   function resetToDefaults() {
     if (!snapshot || busy) return
+    lastSavedTab = null
     if (showingRedaction) {
       draft.blockedKeyPatterns = snapshot.defaults.blockedKeyPatterns.join('\n')
       draft.blockedValues = snapshot.defaults.blockedValues.join('\n')
@@ -425,11 +458,26 @@
   async function submitDraft() {
     if (!snapshot || busy || hasErrors || !dirty) return
     const previous = snapshot
-    await onSave(buildSavedPayload(draft, snapshot.defaults, snapshot.saved))
+    const savingRedaction = showingRedaction
+    const payload = savingRedaction
+      ? buildSavedRedactionPayload(draft, snapshot.defaults, snapshot.saved)
+      : buildSavedStartupPayload(draft, snapshot.defaults, snapshot.saved)
+    lastSavedTab = savingRedaction ? 'redaction' : 'startup'
+    await onSave(payload)
     if (snapshot && snapshot !== previous) {
-      draft = draftFromSnapshot(snapshot)
+      const refreshed = draftFromSnapshot(snapshot)
+      if (savingRedaction) {
+        draft.blockedKeyPatterns = refreshed.blockedKeyPatterns
+        draft.blockedValues = refreshed.blockedValues
+      } else {
+        draft = {
+          ...refreshed,
+          blockedKeyPatterns: draft.blockedKeyPatterns,
+          blockedValues: draft.blockedValues,
+        }
+        endpointTouched = false
+      }
       hydratedSnapshot = snapshot
-      endpointTouched = false
     }
   }
 
@@ -621,39 +669,34 @@
   onkeydown={handleDialogKeydown}
   oncancel={handleDialogCancel}
 >
-  {#if hasTabs}
+  {#snippet headerTabs()}
     {@const tabs: PaneTab[] = [
       ...(sessions?.managed
         ? [{ id: 'databases', label: 'Databases', icon: databasesTabIcon }]
         : []),
-      ...(snapshot
-        ? [
-            { id: 'redaction', label: 'Redaction', icon: redactionTabIcon },
-            { id: 'startup', label: 'Startup', icon: startupTabIcon },
-          ]
-        : []),
+      { id: 'redaction', label: 'Redaction', icon: redactionTabIcon },
+      { id: 'startup', label: 'Startup', icon: startupTabIcon },
       { id: 'appearance', label: 'Appearance', icon: appearanceTabIcon },
     ]}
     <PaneHeader
       mode="title-tabs"
       title="Settings"
       {tabs}
-      activeID={activeTab}
+      activeID={showingStartup ? 'startup' : activeTab}
       onSelect={selectTab}
       tabPanelID={panelID}
       ariaLabel="Settings sections"
       rounded={false}
     />
-  {:else}
-    <PaneHeader mode="title" title="Settings" rounded={false} />
-  {/if}
+  {/snippet}
+  {@render headerTabs()}
 
   <div
     id={panelID}
-    role={hasTabs ? 'tabpanel' : undefined}
-    aria-labelledby={hasTabs ? paneTabID(panelID, activeTab) : undefined}
+    role="tabpanel"
+    aria-labelledby={paneTabID(panelID, showingStartup ? 'startup' : activeTab)}
     class="settings-dialog__body"
-    class:settings-dialog__body--no-footer={!showingForm}
+    class:settings-dialog__body--no-footer={!showingFormFooter}
   >
     {#if showingDatabases && sessions?.managed && onSelectSession && onCreateSession}
       <SettingsSessionsSection
@@ -667,6 +710,14 @@
       />
     {:else if showingAppearance}
       <SettingsAppearanceSection />
+    {:else if showingFormTab && !snapshot}
+      {#if errorMessage}
+        <div class="settings-error">
+          <FieldErrorMessage message={errorMessage} />
+        </div>
+      {:else}
+        <p class="text-sm text-subtle" role="status">Loading settings…</p>
+      {/if}
     {:else if showingRedaction && snapshot}
       <form
         id={formID}
@@ -910,7 +961,7 @@
     {/if}
   </div>
 
-  {#if showingForm && errorMessage}
+  {#if showingFormFooter && errorMessage}
     <div class="settings-dialog__status">
       <div class="settings-error settings-error--status">
         <FieldErrorMessage message={errorMessage} />
@@ -918,7 +969,7 @@
     </div>
   {/if}
 
-  {#if showingForm}
+  {#if showingFormFooter}
     <footer class="settings-dialog__footer">
       {#if footerNote}
         <p class="settings-footer-note text-xs text-subtle" role="status">

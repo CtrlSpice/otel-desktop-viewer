@@ -30,8 +30,10 @@ type ConfigOptions struct {
 
 	// BlockedKeyPatterns and BlockedValues layer user redaction rules onto the
 	// built-in secret policy.
-	BlockedKeyPatterns []string
-	BlockedValues      []string
+	BlockedKeyPatterns     []string
+	BlockedValues          []string
+	FlagBlockedKeyPatterns []string
+	FlagBlockedValues      []string
 }
 
 // quoteConfmapYAMLString escapes '$' as '$$' before quoting so confmap's
@@ -98,6 +100,12 @@ func URIs(o ConfigOptions) []string {
 	}
 	if len(o.BlockedValues) > 0 {
 		URIs = append(URIs, `yaml:extensions::duckdb::blocked_values: `+quoteConfmapYAMLList(o.BlockedValues))
+	}
+	if len(o.FlagBlockedKeyPatterns) > 0 {
+		URIs = append(URIs, `yaml:extensions::duckdb::flag_blocked_key_patterns: `+quoteConfmapYAMLList(o.FlagBlockedKeyPatterns))
+	}
+	if len(o.FlagBlockedValues) > 0 {
+		URIs = append(URIs, `yaml:extensions::duckdb::flag_blocked_values: `+quoteConfmapYAMLList(o.FlagBlockedValues))
 	}
 	for _, entry := range []struct {
 		key   string

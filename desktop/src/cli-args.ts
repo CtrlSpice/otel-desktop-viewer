@@ -6,6 +6,13 @@ const VALUE_FLAGS = new Set([
   '--db',
   '--db-max-size',
   '--self-telemetry-endpoint',
+  '--redact-key-pattern',
+  '--redact-value-pattern',
+])
+
+const PATTERN_FLAGS = new Set([
+  '--redact-key-pattern',
+  '--redact-value-pattern',
 ])
 
 const PORT_FLAGS = new Set(['--http', '--grpc', '--browser-port'])
@@ -78,6 +85,30 @@ function validateValueFlag(flag: string, value: string): void {
   }
 }
 
+function isRecognizedFlagToken(token: string): boolean {
+  if (
+    token === '--' ||
+    token === '-h' ||
+    token === '--help' ||
+    token === '-v' ||
+    token === '--version'
+  ) {
+    return true
+  }
+  if (
+    token === '--open-browser' ||
+    token.startsWith('--open-browser=') ||
+    token === '--user-data-dir' ||
+    isMacOSLaunchPair(token) ||
+    isIgnoredElectronArg(token)
+  ) {
+    return true
+  }
+  const eq = token.indexOf('=')
+  const name = eq > 0 ? token.slice(0, eq) : token
+  return VALUE_FLAGS.has(name)
+}
+
 /**
  * Builds the argument array passed to the bundled `otel-desktop-viewer` binary.
  * Only user-supplied CLI flags are forwarded alongside `--open-browser=false`,
@@ -140,7 +171,19 @@ export function buildCollectorArgs(rawArgs: ReadonlyArray<string>): string[] {
 
     if (VALUE_FLAGS.has(arg)) {
       const value = rawArgs[i + 1]
-      if (value === undefined || value.startsWith('-')) {
+      if (value === undefined) {
+        throw new Error(`Missing value for ${arg}.`)
+      }
+      if (PATTERN_FLAGS.has(arg)) {
+        if (isRecognizedFlagToken(value)) {
+          throw new Error(`Missing value for ${arg}.`)
+        }
+        validateValueFlag(arg, value)
+        forwarded.push(`${arg}=${value}`)
+        i++
+        continue
+      }
+      if (value.startsWith('-')) {
         throw new Error(`Missing value for ${arg}.`)
       }
       validateValueFlag(arg, value)

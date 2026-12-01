@@ -3,6 +3,7 @@ package redaction
 import (
 	"fmt"
 	"regexp"
+	"regexp/syntax"
 	"strings"
 	"unicode/utf8"
 
@@ -51,17 +52,59 @@ func ValidateCustomPattern(expr string) error {
 	if len(trimmed) > MaxCustomPatternLength {
 		return fmt.Errorf("pattern exceeds %d characters", MaxCustomPatternLength)
 	}
-	re, err := regexp.Compile(trimmed)
+	parsed, err := syntax.Parse(trimmed, syntax.Perl)
 	if err != nil {
 		if strings.Contains(trimmed, `\`) && strings.Contains(err.Error(), "escape") {
 			return fmt.Errorf("invalid regular expression %q: %w (double backslashes as \\\\ for literal paths)", trimmed, err)
 		}
 		return fmt.Errorf("invalid regular expression %q: %w", trimmed, err)
 	}
-	if re.MatchString("") {
+	if canMatchZeroLength(parsed.Simplify()) {
 		return fmt.Errorf("pattern %q matches empty text and would mask every value", trimmed)
 	}
+	if _, err := regexp.Compile(trimmed); err != nil {
+		return fmt.Errorf("invalid regular expression %q: %w", trimmed, err)
+	}
 	return nil
+}
+
+func canMatchZeroLength(re *syntax.Regexp) bool {
+	switch re.Op {
+	case syntax.OpEmptyMatch,
+		syntax.OpBeginLine,
+		syntax.OpEndLine,
+		syntax.OpBeginText,
+		syntax.OpEndText,
+		syntax.OpWordBoundary,
+		syntax.OpNoWordBoundary,
+		syntax.OpStar,
+		syntax.OpQuest:
+		return true
+	case syntax.OpLiteral:
+		return len(re.Rune) == 0
+	case syntax.OpCharClass, syntax.OpAnyCharNotNL, syntax.OpAnyChar, syntax.OpNoMatch:
+		return false
+	case syntax.OpCapture, syntax.OpPlus:
+		return len(re.Sub) == 0 || canMatchZeroLength(re.Sub[0])
+	case syntax.OpRepeat:
+		return re.Min <= 0 || len(re.Sub) == 0 || canMatchZeroLength(re.Sub[0])
+	case syntax.OpConcat:
+		for _, sub := range re.Sub {
+			if !canMatchZeroLength(sub) {
+				return false
+			}
+		}
+		return true
+	case syntax.OpAlternate:
+		for _, sub := range re.Sub {
+			if canMatchZeroLength(sub) {
+				return true
+			}
+		}
+		return false
+	default:
+		return false
+	}
 }
 
 // Config defines key and value regular expressions for secret masking.

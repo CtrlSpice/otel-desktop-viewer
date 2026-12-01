@@ -100,20 +100,29 @@ func newRootCommand(
 				return err
 			}
 
+			var flagKeyPatterns, flagValues []string
+			if overrides.BlockedKeyPatterns != nil {
+				flagKeyPatterns = append([]string(nil), *overrides.BlockedKeyPatterns...)
+			}
+			if overrides.BlockedValues != nil {
+				flagValues = append([]string(nil), *overrides.BlockedValues...)
+			}
 			effectiveOpenBrowser := resolved.Effective.OpenBrowser
 			collectorSettings := collector.PrepareSettings(set, collector.ConfigOptions{
-				Host:                  resolved.Effective.Host,
-				HTTPPort:              resolved.Effective.HTTPPort,
-				GRPCPort:              resolved.Effective.GRPCPort,
-				BrowserPort:           resolved.Effective.BrowserPort,
-				DB:                    runOptions.DB,
-				DBMaxSize:             resolved.Effective.DBMaxSize,
-				OpenBrowser:           &effectiveOpenBrowser,
-				SettingsFile:          resolvedPath,
-				SettingSources:        resolved.Sources,
-				SelfTelemetryEndpoint: resolved.Effective.SelfTelemetryEndpoint,
-				BlockedKeyPatterns:    resolved.Effective.BlockedKeyPatterns,
-				BlockedValues:         resolved.Effective.BlockedValues,
+				Host:                   resolved.Effective.Host,
+				HTTPPort:               resolved.Effective.HTTPPort,
+				GRPCPort:               resolved.Effective.GRPCPort,
+				BrowserPort:            resolved.Effective.BrowserPort,
+				DB:                     runOptions.DB,
+				DBMaxSize:              resolved.Effective.DBMaxSize,
+				OpenBrowser:            &effectiveOpenBrowser,
+				SettingsFile:           resolvedPath,
+				SettingSources:         resolved.Sources,
+				SelfTelemetryEndpoint:  resolved.Effective.SelfTelemetryEndpoint,
+				BlockedKeyPatterns:     resolved.Effective.BlockedKeyPatterns,
+				BlockedValues:          resolved.Effective.BlockedValues,
+				FlagBlockedKeyPatterns: flagKeyPatterns,
+				FlagBlockedValues:      flagValues,
 			})
 			runCtx := cmd.Context()
 			if os.Getenv("OTEL_DESKTOP_WATCH_STDIN") == "1" {

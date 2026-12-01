@@ -4,6 +4,7 @@ import type {
   SettingsSnapshot,
   SettingsValues,
 } from '@/types/api-types'
+import { validateGoRe2Pattern } from './re2-pattern'
 
 export type StorageUnit = 'MB' | 'GB' | 'TB'
 
@@ -70,7 +71,7 @@ export const SETTING_HELP: Record<
   selfTelemetryEndpoint:
     'Exports viewer traces and metrics (e.g. localhost:4327).',
   blockedKeyPatterns:
-    'Masks the entire value of matching attribute or JSON keys (one Go regex per line, added to built-in rules).',
+    'Masks the entire value of matching attribute or map keys (one Go regex per line, added to built-in rules).',
   blockedValues:
     'Masks matching substrings inside strings, log bodies, and status messages (one Go regex per line).',
 }
@@ -227,7 +228,7 @@ export function draftFromSnapshot(snapshot: SettingsSnapshot): SettingsDraft {
   }
 }
 
-export function isDraftDirty(
+export function isStartupDraftDirty(
   draft: SettingsDraft,
   snapshot: SettingsSnapshot
 ): boolean {
@@ -240,7 +241,16 @@ export function isDraftDirty(
     draft.openBrowser !== baseline.openBrowser ||
     formatDBMaxSize(draft.dbMaxSize, draft.dbMaxSizeUnit) !==
       formatDBMaxSize(baseline.dbMaxSize, baseline.dbMaxSizeUnit) ||
-    effectiveEndpoint(draft) !== effectiveEndpoint(baseline) ||
+    effectiveEndpoint(draft) !== effectiveEndpoint(baseline)
+  )
+}
+
+export function isRedactionDraftDirty(
+  draft: SettingsDraft,
+  snapshot: SettingsSnapshot
+): boolean {
+  const baseline = draftFromSnapshot(snapshot)
+  return (
     !equalStringSlices(
       parsePatternLines(draft.blockedKeyPatterns),
       parsePatternLines(baseline.blockedKeyPatterns)
@@ -249,6 +259,16 @@ export function isDraftDirty(
       parsePatternLines(draft.blockedValues),
       parsePatternLines(baseline.blockedValues)
     )
+  )
+}
+
+export function isDraftDirty(
+  draft: SettingsDraft,
+  snapshot: SettingsSnapshot
+): boolean {
+  return (
+    isStartupDraftDirty(draft, snapshot) ||
+    isRedactionDraftDirty(draft, snapshot)
   )
 }
 
@@ -447,9 +467,6 @@ function hasControlChar(value: string): boolean {
   return false
 }
 
-const INVALID_RE2_ESCAPE_RE =
-  /(?:^|[^\\])(?:\\\\)*\\([A-CE-OQ-RT-VX-Zceg-mp-uwy]|[1-9])/
-
 function validateSinglePattern(
   expr: string,
   lineNumber: number
@@ -460,39 +477,25 @@ function validateSinglePattern(
   if (utf8Encoder.encode(expr).length > MAX_CUSTOM_PATTERN_LENGTH) {
     return `Line ${lineNumber}: pattern exceeds ${MAX_CUSTOM_PATTERN_LENGTH} characters.`
   }
-  if (/\(\?(?:=|!|<=|<!)/.test(expr)) {
-    return `Line ${lineNumber}: Go regular expressions do not support lookarounds.`
-  }
-  const badEscape = INVALID_RE2_ESCAPE_RE.exec(expr)
-  if (badEscape) {
-    return `Line ${lineNumber}: invalid escape \\${badEscape[1]} (double backslashes as \\\\ for literal paths).`
-  }
+  const result = validateGoRe2Pattern(expr)
+  if (result.ok) return undefined
 
-  let jsFlags = ''
-  let stripped = expr
-  const flagMatch = /^\(\?([imsU-]+)\)/.exec(expr)
-  if (flagMatch && flagMatch[1]) {
-    const rawFlags = flagMatch[1]
-    const beforeMinus = rawFlags.split('-', 1)[0] ?? ''
-    if (beforeMinus.includes('i')) jsFlags += 'i'
-    if (beforeMinus.includes('m')) jsFlags += 'm'
-    if (beforeMinus.includes('s')) jsFlags += 's'
-    stripped = expr.slice(flagMatch[0].length)
-  }
-  // Scoped inline flags like (?i:foo) -> (?:foo) for JS compilation check
-  const normalized = stripped.replace(/\(\?[imsU-]+:/g, '(?:')
-  try {
-    const re = new RegExp(normalized, jsFlags)
-    if (re.test('')) {
+  switch (result.kind) {
+    case 'lookaround':
+      return `Line ${lineNumber}: Go regular expressions do not support lookarounds.`
+    case 'empty-match':
       return `Line ${lineNumber}: pattern matches empty text (like .*) and would mask every value.`
-    }
-  } catch {
-    if (expr.includes('\\')) {
+    case 'escape':
+      if (result.escapeChar) {
+        return `Line ${lineNumber}: invalid escape \\${result.escapeChar} (double backslashes as \\\\ for literal paths).`
+      }
       return `Line ${lineNumber}: invalid regular expression (double backslashes as \\\\ for literal paths).`
-    }
-    return `Line ${lineNumber}: invalid regular expression.`
+    case 'syntax':
+      if (expr.includes('\\')) {
+        return `Line ${lineNumber}: invalid regular expression (double backslashes as \\\\ for literal paths).`
+      }
+      return `Line ${lineNumber}: invalid regular expression.`
   }
-  return undefined
 }
 
 function validatePatternLines(raw: string): string | undefined {
@@ -515,7 +518,7 @@ function validatePatternLines(raw: string): string | undefined {
   return undefined
 }
 
-export function validateSettingsDraft(
+export function validateStartupDraft(
   draft: SettingsDraft
 ): SettingValidationErrors {
   const errors: SettingValidationErrors = {}
@@ -552,6 +555,14 @@ export function validateSettingsDraft(
     if (endpointError) errors.selfTelemetryEndpoint = endpointError
   }
 
+  return errors
+}
+
+export function validateRedactionDraft(
+  draft: SettingsDraft
+): SettingValidationErrors {
+  const errors: SettingValidationErrors = {}
+
   const keyPatternsError = validatePatternLines(draft.blockedKeyPatterns)
   if (keyPatternsError) errors.blockedKeyPatterns = keyPatternsError
 
@@ -561,12 +572,21 @@ export function validateSettingsDraft(
   return errors
 }
 
-export function buildSavedPayload(
+export function validateSettingsDraft(
+  draft: SettingsDraft
+): SettingValidationErrors {
+  return {
+    ...validateStartupDraft(draft),
+    ...validateRedactionDraft(draft),
+  }
+}
+
+function applyStartupDraftToPayload(
+  payload: SavedSettings,
   draft: SettingsDraft,
   defaults: SettingsValues,
   saved?: SavedSettings
-): SavedSettings {
-  const payload: SavedSettings = {}
+): void {
   const host = draft.host.trim()
   if (host !== defaults.host) payload.host = host
 
@@ -610,7 +630,13 @@ export function buildSavedPayload(
   if (endpoint !== defaults.selfTelemetryEndpoint.trim()) {
     payload.selfTelemetryEndpoint = endpoint
   }
+}
 
+function applyRedactionDraftToPayload(
+  payload: SavedSettings,
+  draft: SettingsDraft,
+  defaults: SettingsValues
+): void {
   const keyPatterns = parsePatternLines(draft.blockedKeyPatterns)
   if (!equalStringSlices(keyPatterns, defaults.blockedKeyPatterns)) {
     payload.blockedKeyPatterns = keyPatterns
@@ -620,6 +646,65 @@ export function buildSavedPayload(
   if (!equalStringSlices(valuePatterns, defaults.blockedValues)) {
     payload.blockedValues = valuePatterns
   }
+}
 
+export function buildSavedStartupPayload(
+  draft: SettingsDraft,
+  defaults: SettingsValues,
+  saved?: SavedSettings
+): SavedSettings {
+  const payload: SavedSettings = {}
+  applyStartupDraftToPayload(payload, draft, defaults, saved)
+  if (saved?.blockedKeyPatterns && saved.blockedKeyPatterns.length > 0) {
+    payload.blockedKeyPatterns = [...saved.blockedKeyPatterns]
+  }
+  if (saved?.blockedValues && saved.blockedValues.length > 0) {
+    payload.blockedValues = [...saved.blockedValues]
+  }
+  return payload
+}
+
+export function buildSavedRedactionPayload(
+  draft: SettingsDraft,
+  defaults: SettingsValues,
+  saved?: SavedSettings
+): SavedSettings {
+  const payload: SavedSettings = {}
+  if (saved?.host !== undefined && saved.host !== null) {
+    payload.host = saved.host
+  }
+  if (saved?.httpPort !== undefined && saved.httpPort !== null) {
+    payload.httpPort = saved.httpPort
+  }
+  if (saved?.grpcPort !== undefined && saved.grpcPort !== null) {
+    payload.grpcPort = saved.grpcPort
+  }
+  if (saved?.browserPort !== undefined && saved.browserPort !== null) {
+    payload.browserPort = saved.browserPort
+  }
+  if (saved?.openBrowser !== undefined && saved.openBrowser !== null) {
+    payload.openBrowser = saved.openBrowser
+  }
+  if (saved?.dbMaxSize !== undefined && saved.dbMaxSize !== null) {
+    payload.dbMaxSize = saved.dbMaxSize
+  }
+  if (
+    saved?.selfTelemetryEndpoint !== undefined &&
+    saved.selfTelemetryEndpoint !== null
+  ) {
+    payload.selfTelemetryEndpoint = saved.selfTelemetryEndpoint
+  }
+  applyRedactionDraftToPayload(payload, draft, defaults)
+  return payload
+}
+
+export function buildSavedPayload(
+  draft: SettingsDraft,
+  defaults: SettingsValues,
+  saved?: SavedSettings
+): SavedSettings {
+  const payload: SavedSettings = {}
+  applyStartupDraftToPayload(payload, draft, defaults, saved)
+  applyRedactionDraftToPayload(payload, draft, defaults)
   return payload
 }

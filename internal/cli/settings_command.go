@@ -223,7 +223,7 @@ func fetchSettingsSnapshot(ctx context.Context, client *http.Client, endpoint st
 	}
 	resp, err := client.Do(req)
 	if err != nil {
-		return settings.Snapshot{}, err
+		return settings.Snapshot{}, fmt.Errorf("contact viewer at %s: %w", target, err)
 	}
 	defer resp.Body.Close()
 	return decodeSettingsResponse(resp)
@@ -245,7 +245,7 @@ func putSettingsSnapshot(ctx context.Context, client *http.Client, endpoint stri
 	req.Header.Set("Content-Type", "application/json")
 	resp, err := client.Do(req)
 	if err != nil {
-		return settings.Snapshot{}, err
+		return settings.Snapshot{}, fmt.Errorf("contact viewer at %s: %w", target, err)
 	}
 	defer resp.Body.Close()
 	return decodeSettingsResponse(resp)

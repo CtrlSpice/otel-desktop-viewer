@@ -80,7 +80,7 @@ afterEach(() => {
 })
 
 describe('SettingsButton', () => {
-  it('renders Appearance-only settings when both /api/settings and managed sessions are unavailable', async () => {
+  it('keeps Redaction, Startup, and Appearance tabs visible and shows an error state when /api/settings is unavailable', async () => {
     vi.spyOn(telemetryAPI, 'getSettings').mockRejectedValue(
       new Error('Settings management is not available')
     )
@@ -97,18 +97,33 @@ describe('SettingsButton', () => {
 
     const dialog = screen.getByRole('dialog', { name: 'Settings' })
     expect(dialog).toBeInTheDocument()
-    expect(screen.queryByRole('tab')).not.toBeInTheDocument()
+    expect(within(dialog).getByRole('tab', { name: 'Redaction' })).toBeVisible()
+    expect(
+      within(dialog).getByRole('tab', { name: 'Startup' })
+    ).toHaveAttribute('aria-selected', 'true')
+    expect(
+      within(dialog).getByRole('tab', { name: 'Appearance' })
+    ).toBeVisible()
+    expect(await within(dialog).findByRole('alert')).toHaveTextContent(
+      'Settings management is not available'
+    )
+    expect(
+      within(dialog).queryByRole('button', { name: 'Apply' })
+    ).not.toBeInTheDocument()
+
+    await user.click(within(dialog).getByRole('tab', { name: 'Redaction' }))
+    expect(within(dialog).getByRole('alert')).toHaveTextContent(
+      'Settings management is not available'
+    )
+
+    await user.click(within(dialog).getByRole('tab', { name: 'Appearance' }))
     expect(
       within(dialog).getByRole('list', { name: 'Season' })
     ).toBeInTheDocument()
     const modeGroup = within(dialog).getByRole('radiogroup', { name: 'Mode' })
-    expect(modeGroup).toBeInTheDocument()
     expect(
       within(modeGroup).getByRole('radio', { name: 'System' })
     ).toHaveAttribute('aria-checked', 'true')
-    expect(
-      screen.queryByRole('button', { name: 'Apply' })
-    ).not.toBeInTheDocument()
   })
 
   it('opens startup settings with Appearance tab when unmanaged, discloses help on demand, validates, and saves', async () => {
@@ -451,6 +466,7 @@ describe('SettingsButton', () => {
 
     await user.click(screen.getByRole('button', { name: 'Settings' }))
     const dialog = screen.getByRole('dialog', { name: 'Settings' })
+    await user.click(within(dialog).getByRole('tab', { name: 'Appearance' }))
     const seasonList = within(dialog).getByRole('list', { name: 'Season' })
     const modeGroup = within(dialog).getByRole('radiogroup', { name: 'Mode' })
     const systemRadio = within(modeGroup).getByRole('radio', { name: 'System' })
@@ -529,6 +545,7 @@ describe('SettingsButton', () => {
     )
     await user.click(screen.getByRole('button', { name: 'Settings' }))
     const reopened = screen.getByRole('dialog', { name: 'Settings' })
+    await user.click(within(reopened).getByRole('tab', { name: 'Appearance' }))
     expect(
       within(reopened).getByRole('button', { name: 'Summer' })
     ).toHaveAttribute('aria-pressed', 'true')
@@ -556,6 +573,7 @@ describe('SettingsButton', () => {
       'madoromi-fuyu-yoru'
     )
     await user.click(screen.getByRole('button', { name: 'Settings' }))
+    await user.click(screen.getByRole('tab', { name: 'Appearance' }))
     expect(screen.getByRole('radio', { name: 'Night' })).toHaveAttribute(
       'aria-checked',
       'true'
@@ -607,6 +625,7 @@ describe('SettingsButton', () => {
     )
 
     await user.click(screen.getByRole('button', { name: 'Settings' }))
+    await user.click(screen.getByRole('tab', { name: 'Appearance' }))
     await user.click(screen.getByRole('radio', { name: 'Day' }))
     expect(document.documentElement.getAttribute('data-theme')).toBe(
       'madoromi-aki-hiru'
@@ -1021,6 +1040,11 @@ describe('SettingsButton', () => {
     )
 
     const dialog = screen.getByRole('dialog', { name: 'Settings' })
+    // Unsubmitted invalid edit on Startup must not block or leak into Redaction Apply.
+    const hostInput = within(dialog).getByLabelText('Host')
+    await user.clear(hostInput)
+    expect(within(dialog).getByRole('button', { name: 'Apply' })).toBeDisabled()
+
     await user.click(within(dialog).getByRole('tab', { name: 'Redaction' }))
 
     const keysInput = within(dialog).getByLabelText('Blocked key patterns')
@@ -1028,8 +1052,8 @@ describe('SettingsButton', () => {
     expect(within(dialog).getByRole('button', { name: 'Reset' })).toBeDisabled()
     expect(within(dialog).getByRole('button', { name: 'Apply' })).toBeDisabled()
 
-    // Invalid empty-matching regex blocks Apply with line error.
-    await user.type(valuesInput, '.*')
+    // Invalid empty-matching regex (including word boundary) blocks Apply with line error.
+    await user.type(valuesInput, '\\b')
     expect(
       within(dialog).getByText(/Line 1: pattern matches empty text/)
     ).toBeVisible()

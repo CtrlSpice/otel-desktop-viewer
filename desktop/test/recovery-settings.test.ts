@@ -145,8 +145,19 @@ test('mergeStartupPortsIntoSettingsJson preserves valid fields and drops invalid
         host: ' 2001:0db8::1 ',
         dbMaxSize: '104857600',
         selfTelemetryEndpoint: 'otel_collector:4318',
-        blockedKeyPatterns: ['  (?i)^customer_id$  ', '(?i)^customer_id$'],
-        blockedValues: ['/Users/moya'],
+        blockedKeyPatterns: [
+          '  (?i)^customer_id$  ',
+          '(?i)^customer_id$',
+          '(?P<id>secret_[0-9]+)',
+          '.*',
+        ],
+        blockedValues: [
+          '/Users/moya',
+          '(?U:BEGIN.+END)',
+          '\\x{41}+',
+          '\\QC:\\Users\\moya\\E',
+          '\\b',
+        ],
       }),
       { browserPort: 8099, httpPort: 14318, grpcPort: 14317 }
     )
@@ -155,8 +166,13 @@ test('mergeStartupPortsIntoSettingsJson preserves valid fields and drops invalid
     host: '2001:0db8::1',
     dbMaxSize: '104857600',
     selfTelemetryEndpoint: 'otel_collector:4318',
-    blockedKeyPatterns: ['(?i)^customer_id$'],
-    blockedValues: ['/Users/moya'],
+    blockedKeyPatterns: ['(?i)^customer_id$', '(?P<id>secret_[0-9]+)'],
+    blockedValues: [
+      '/Users/moya',
+      '(?U:BEGIN.+END)',
+      '\\x{41}+',
+      '\\QC:\\Users\\moya\\E',
+    ],
     browserPort: 8099,
     httpPort: 14318,
     grpcPort: 14317,
