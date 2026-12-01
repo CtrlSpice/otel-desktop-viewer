@@ -3,40 +3,59 @@ import type { RecoveryState, StartupPorts } from './recovery-settings.js'
 
 const IPC_PREFIX_RE = /^Error invoking remote method '[^']+': (?:Error: )?/
 
+function isPlainObject(value: unknown): value is object {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
+function isStartupPorts(value: unknown): value is StartupPorts {
+  if (
+    !isPlainObject(value) ||
+    !('browserPort' in value) ||
+    !('httpPort' in value) ||
+    !('grpcPort' in value)
+  ) {
+    return false
+  }
+  return (
+    typeof value.browserPort === 'number' &&
+    typeof value.httpPort === 'number' &&
+    typeof value.grpcPort === 'number'
+  )
+}
+
+function isRecoveryState(value: unknown): value is RecoveryState {
+  if (
+    !isPlainObject(value) ||
+    !('error' in value) ||
+    !('ports' in value) ||
+    !('hasCliPortFlags' in value)
+  ) {
+    return false
+  }
+  return (
+    typeof value.error === 'string' &&
+    typeof value.hasCliPortFlags === 'boolean' &&
+    isStartupPorts(value.ports)
+  )
+}
+
 function cleanIpcError(err: Error): Error {
   return new Error(err.message.replace(IPC_PREFIX_RE, ''))
 }
 
-function isRecoveryState(value: unknown): value is RecoveryState {
-  if (typeof value !== 'object' || value === null || Array.isArray(value)) {
-    return false
+async function invokeVoid(
+  channel: string,
+  payload?: StartupPorts
+): Promise<void> {
+  try {
+    if (payload === undefined) {
+      await ipcRenderer.invoke(channel)
+    } else {
+      await ipcRenderer.invoke(channel, payload)
+    }
+  } catch (err) {
+    throw err instanceof Error ? cleanIpcError(err) : new Error(String(err))
   }
-  const error = Object.getOwnPropertyDescriptor(value, 'error')?.value
-  const ports = Object.getOwnPropertyDescriptor(value, 'ports')?.value
-  const hasCliPortFlags = Object.getOwnPropertyDescriptor(
-    value,
-    'hasCliPortFlags'
-  )?.value
-  if (
-    typeof error !== 'string' ||
-    typeof hasCliPortFlags !== 'boolean' ||
-    typeof ports !== 'object' ||
-    ports === null ||
-    Array.isArray(ports)
-  ) {
-    return false
-  }
-  const browserPort = Object.getOwnPropertyDescriptor(
-    ports,
-    'browserPort'
-  )?.value
-  const httpPort = Object.getOwnPropertyDescriptor(ports, 'httpPort')?.value
-  const grpcPort = Object.getOwnPropertyDescriptor(ports, 'grpcPort')?.value
-  return (
-    typeof browserPort === 'number' &&
-    typeof httpPort === 'number' &&
-    typeof grpcPort === 'number'
-  )
 }
 
 contextBridge.exposeInMainWorld('otelRecovery', {
@@ -53,28 +72,14 @@ contextBridge.exposeInMainWorld('otelRecovery', {
       throw err instanceof Error ? cleanIpcError(err) : new Error(String(err))
     }
   },
-  retry: async (): Promise<void> => {
-    try {
-      await ipcRenderer.invoke('otel-recovery:retry')
-    } catch (err) {
-      throw err instanceof Error ? cleanIpcError(err) : new Error(String(err))
-    }
-  },
-  saveAndRetry: async (ports: StartupPorts): Promise<void> => {
-    try {
-      await ipcRenderer.invoke('otel-recovery:save-and-retry', ports)
-    } catch (err) {
-      throw err instanceof Error ? cleanIpcError(err) : new Error(String(err))
-    }
-  },
-  quit: async (): Promise<void> => {
-    await ipcRenderer.invoke('otel-recovery:quit')
-  },
+  retry: (): Promise<void> => invokeVoid('otel-recovery:retry'),
+  saveAndRetry: (ports: StartupPorts): Promise<void> =>
+    invokeVoid('otel-recovery:save-and-retry', ports),
+  quit: (): Promise<void> => invokeVoid('otel-recovery:quit'),
   onStateUpdate: (listener: (state: RecoveryState) => void): (() => void) => {
     const handler = (_event: IpcRendererEvent, ...args: unknown[]): void => {
-      const first = args[0]
-      if (isRecoveryState(first)) {
-        listener(first)
+      if (isRecoveryState(args[0])) {
+        listener(args[0])
       }
     }
     ipcRenderer.on('otel-recovery:state', handler)

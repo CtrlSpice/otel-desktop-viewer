@@ -14,25 +14,24 @@ declare global {
   }
 }
 
+function getElement<T extends Element>(
+  id: string,
+  ctor: new () => T
+): T | null {
+  const el = document.getElementById(id)
+  return el instanceof ctor ? el : null
+}
+
 const api = window.otelRecovery
 const errorBox = document.getElementById('error-box')
 const cliNote = document.getElementById('cli-note')
-const formEl = document.getElementById('recovery-form')
-const form = formEl instanceof HTMLFormElement ? formEl : null
-const browserPortEl = document.getElementById('browser-port')
-const browserPortInput =
-  browserPortEl instanceof HTMLInputElement ? browserPortEl : null
-const httpPortEl = document.getElementById('http-port')
-const httpPortInput = httpPortEl instanceof HTMLInputElement ? httpPortEl : null
-const grpcPortEl = document.getElementById('grpc-port')
-const grpcPortInput = grpcPortEl instanceof HTMLInputElement ? grpcPortEl : null
-const retryEl = document.getElementById('retry-btn')
-const retryBtn = retryEl instanceof HTMLButtonElement ? retryEl : null
-const saveRetryEl = document.getElementById('save-retry-btn')
-const saveRetryBtn =
-  saveRetryEl instanceof HTMLButtonElement ? saveRetryEl : null
-const quitEl = document.getElementById('quit-btn')
-const quitBtn = quitEl instanceof HTMLButtonElement ? quitEl : null
+const form = getElement('recovery-form', HTMLFormElement)
+const browserPortInput = getElement('browser-port', HTMLInputElement)
+const httpPortInput = getElement('http-port', HTMLInputElement)
+const grpcPortInput = getElement('grpc-port', HTMLInputElement)
+const retryBtn = getElement('retry-btn', HTMLButtonElement)
+const saveRetryBtn = getElement('save-retry-btn', HTMLButtonElement)
+const quitBtn = getElement('quit-btn', HTMLButtonElement)
 
 function setBusy(busy: boolean): void {
   if (retryBtn) retryBtn.disabled = busy
@@ -64,6 +63,17 @@ function applyState(state: RecoveryState): void {
   }
 }
 
+function runAction(task: () => Promise<void>): void {
+  setBusy(true)
+  void task()
+    .catch(err => {
+      setError(err instanceof Error ? err.message : String(err))
+    })
+    .finally(() => {
+      setBusy(false)
+    })
+}
+
 if (!api) {
   setError('Recovery bridge unavailable.')
 } else {
@@ -81,32 +91,16 @@ if (!api) {
 
   form?.addEventListener('submit', event => {
     event.preventDefault()
-    setBusy(true)
     const ports: StartupPorts = {
       browserPort: Number(browserPortInput?.value ?? ''),
       httpPort: Number(httpPortInput?.value ?? ''),
       grpcPort: Number(grpcPortInput?.value ?? ''),
     }
-    void api
-      .saveAndRetry(ports)
-      .catch(err => {
-        setError(err instanceof Error ? err.message : String(err))
-      })
-      .finally(() => {
-        setBusy(false)
-      })
+    runAction(() => api.saveAndRetry(ports))
   })
 
   retryBtn?.addEventListener('click', () => {
-    setBusy(true)
-    void api
-      .retry()
-      .catch(err => {
-        setError(err instanceof Error ? err.message : String(err))
-      })
-      .finally(() => {
-        setBusy(false)
-      })
+    runAction(() => api.retry())
   })
 
   quitBtn?.addEventListener('click', () => {
