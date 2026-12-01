@@ -94,6 +94,7 @@ const liveCollectors = new Set<RunningCollector>()
 let collectorState: CollectorState = { status: 'idle' }
 let trustedWindowOrigin: string | null = null
 let mainWindow: BrowserWindow | null = null
+let mainWindowLoadingOrigin: string | null = null
 let recoveryWindow: BrowserWindow | null = null
 let resolvedBinaryPath = ''
 let resolvedCollectorArgs: string[] = []
@@ -281,19 +282,31 @@ function focusAppAndWindow(win: BrowserWindow): void {
   win.focus()
 }
 
-function loadViewerUrl(win: BrowserWindow, targetUrl: string): void {
-  win.loadURL(targetUrl).catch(err => {
-    if (
-      mainWindow === win &&
-      !win.isDestroyed() &&
-      !(err instanceof Error && isAbortLoadError(err)) &&
-      !isQuitting() &&
-      collectorState.status !== 'restarting' &&
-      collectorState.status !== 'failed'
-    ) {
-      failAndQuit('Could not open the local viewer window.')
-    }
-  })
+function loadViewerUrl(
+  win: BrowserWindow,
+  targetUrl: string,
+  targetOrigin: string
+): void {
+  mainWindowLoadingOrigin = targetOrigin
+  win
+    .loadURL(targetUrl)
+    .catch(err => {
+      if (
+        mainWindow === win &&
+        !win.isDestroyed() &&
+        !(err instanceof Error && isAbortLoadError(err)) &&
+        !isQuitting() &&
+        collectorState.status !== 'restarting' &&
+        collectorState.status !== 'failed'
+      ) {
+        failAndQuit('Could not open the local viewer window.')
+      }
+    })
+    .finally(() => {
+      if (mainWindow === win && mainWindowLoadingOrigin === targetOrigin) {
+        mainWindowLoadingOrigin = null
+      }
+    })
 }
 
 function openOrFocusWindow(): BrowserWindow | null {
@@ -305,8 +318,14 @@ function openOrFocusWindow(): BrowserWindow | null {
   const targetUrl = activeRunningCollector()?.ready.url ?? initialOrigin
 
   if (mainWindow && !mainWindow.isDestroyed()) {
-    if (!sameOrigin(mainWindow.webContents.mainFrame.url, initialOrigin)) {
-      loadViewerUrl(mainWindow, targetUrl)
+    const alreadyLoadingInitialOrigin =
+      mainWindow.webContents.isLoadingMainFrame() &&
+      mainWindowLoadingOrigin === initialOrigin
+    if (
+      !sameOrigin(mainWindow.webContents.mainFrame.url, initialOrigin) &&
+      !alreadyLoadingInitialOrigin
+    ) {
+      loadViewerUrl(mainWindow, targetUrl, initialOrigin)
     }
     focusAppAndWindow(mainWindow)
     return mainWindow
@@ -354,11 +373,12 @@ function openOrFocusWindow(): BrowserWindow | null {
   win.on('closed', () => {
     if (mainWindow === win) {
       mainWindow = null
+      mainWindowLoadingOrigin = null
     }
   })
 
   focusAppAndWindow(win)
-  loadViewerUrl(win, targetUrl)
+  loadViewerUrl(win, targetUrl, initialOrigin)
 
   return win
 }
@@ -1098,11 +1118,7 @@ app.on('before-quit', event => {
 })
 
 app.on('window-all-closed', () => {
-  if (
-    process.platform !== 'darwin' &&
-    collectorState.status !== 'starting' &&
-    collectorState.status !== 'restarting'
-  ) {
+  if (process.platform !== 'darwin') {
     app.quit()
   }
 })
