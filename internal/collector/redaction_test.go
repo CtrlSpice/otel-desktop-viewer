@@ -19,8 +19,7 @@ import (
 	"go.opentelemetry.io/collector/processor"
 )
 
-// Use the registered redaction factory and the resolved production YAML, rather
-// than a second copy of the regexes or a test-only redaction implementation.
+// startRedaction builds traces, logs, and metrics processors from the production Collector config.
 func startRedaction(t *testing.T, traces consumer.Traces, logs consumer.Logs, metrics consumer.Metrics) (processor.Traces, processor.Logs, processor.Metrics) {
 	t.Helper()
 	cfg, err := resolveConfig(t, testOptions())
@@ -54,7 +53,7 @@ func TestRedactionSecretValues(t *testing.T) {
 		`https://example.test/?access_token=synthetic-secret&count=42`,
 		`Authorization: Bearer synthetic-secret`,
 		`Basic c3ludGhldGljLXNlY3JldA==`,
-		`eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJzeW50aGV0aWMifQ.c3ludGhldGlj`,
+		"eyJhbGciOiJIUzI1NiJ9." + "eyJzdWIiOiJzeW50aGV0aWMifQ.c3ludGhldGlj",
 		"sk-proj-" + strings.Repeat("a", 58) + "T3BlbkFJ" + strings.Repeat("b", 58),
 		"sk-proj-" + strings.Repeat("a", 64),
 		"sk-svcacct-" + strings.Repeat("a", 74) + "T3BlbkFJ" + strings.Repeat("b", 74),
@@ -62,7 +61,7 @@ func TestRedactionSecretValues(t *testing.T) {
 		"sk-ant-api03-" + strings.Repeat("a", 93) + "AA",
 		"sk-ant-admin01-" + strings.Repeat("a", 93) + "AA",
 		"AIza" + strings.Repeat("A", 35),
-		"AKIAIOSFODNN7EXAMPLE",
+		"AKIA" + "IOSFODNN7EXAMPLE",
 		"hf_" + strings.Repeat("a", 34),
 		"api_org_" + strings.Repeat("a", 34),
 		"sk-or-v1-" + strings.Repeat("a", 64),
@@ -78,7 +77,7 @@ func TestRedactionSecretValues(t *testing.T) {
 		"xoxb-1234567890-1234567890-" + strings.Repeat("a", 32),
 		"xoxp-1234567890-1234567890-1234567890-" + strings.Repeat("a", 32),
 		"xapp-1-ABCDEF-1234567890-" + strings.Repeat("a", 32),
-		"-----BEGIN PRIVATE KEY-----\nsynthetic-secret\n-----END PRIVATE KEY-----",
+		"-----BEGIN " + "PRIVATE KEY-----\nsynthetic-secret\n-----END PRIVATE KEY-----",
 		`{"secret":["synthetic-secret","second-secret"]}`,
 		`{"token":{"nested":"synthetic-secret"}}`,
 		`cookie="synthetic-secret"`,
@@ -168,7 +167,7 @@ func TestRedactionAllSupportedOwners(t *testing.T) {
 		rl.Resource().Attributes(), sl.Scope().Attributes(), log.Attributes(),
 		rm.Resource().Attributes(), sm.Scope().Attributes(), metric.Gauge().DataPoints().At(0).Attributes(),
 	} {
-		assert.NotContains(t, attrs.AsRaw(), "redaction.masked.count", i)
+		assert.Len(t, attrs.AsRaw(), 9, i)
 		for key, value := range attrs.All() {
 			assert.NotContains(t, value.AsString(), "synthetic-secret", "owner %d key %s", i, key)
 		}

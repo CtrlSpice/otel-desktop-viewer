@@ -1,5 +1,4 @@
-// Package redaction implements the viewer's secret redaction processor and
-// lookup normalizer.
+// Package redaction masks secrets in telemetry strings and pdata records.
 package redaction
 
 import (
@@ -11,8 +10,7 @@ import (
 	"go.yaml.in/yaml/v3"
 )
 
-// Mask replaces matched secrets while keeping surrounding structure intact.
-const Mask = "****"
+const mask = "****"
 
 //go:embed policy.yaml
 var Policy string
@@ -39,7 +37,7 @@ func Default() (*Redactor, error) {
 			defaultErr = fmt.Errorf("decode embedded redaction policy: %w", err)
 			return
 		}
-		defaultRedactor, defaultErr = New(doc.Processors.Redaction)
+		defaultRedactor, defaultErr = newRedactor(doc.Processors.Redaction)
 	})
 	return defaultRedactor, defaultErr
 }

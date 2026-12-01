@@ -21,19 +21,17 @@ func (c *Config) Validate() error {
 	if c == nil {
 		return fmt.Errorf("nil redaction config")
 	}
-	_, err := New(*c)
+	_, err := newRedactor(*c)
 	return err
 }
 
-// Redactor applies compiled key and value masking rules without flattening
-// nested containers or altering numeric types and IEEE float bit patterns.
+// Redactor masks secrets matching configured key and value patterns.
 type Redactor struct {
 	keyPatterns   []*regexp.Regexp
 	valuePatterns []*regexp.Regexp
 }
 
-// New compiles a Redactor from the supplied key and value patterns.
-func New(cfg Config) (*Redactor, error) {
+func newRedactor(cfg Config) (*Redactor, error) {
 	keys := make([]*regexp.Regexp, len(cfg.BlockedKeyPatterns))
 	for i, expr := range cfg.BlockedKeyPatterns {
 		re, err := regexp.Compile(expr)
@@ -53,8 +51,7 @@ func New(cfg Config) (*Redactor, error) {
 	return &Redactor{keyPatterns: keys, valuePatterns: values}, nil
 }
 
-// IsBlockedKey reports whether key matches any blocked key pattern.
-func (r *Redactor) IsBlockedKey(key string) bool {
+func (r *Redactor) isBlockedKey(key string) bool {
 	if r == nil {
 		return false
 	}
@@ -66,20 +63,19 @@ func (r *Redactor) IsBlockedKey(key string) bool {
 	return false
 }
 
-// String masks all blocked value matches in s with Mask.
-func (r *Redactor) String(s string) string {
+func (r *Redactor) redactString(s string) string {
 	if r == nil || s == "" {
 		return s
 	}
 	out := s
 	for _, re := range r.valuePatterns {
-		out = re.ReplaceAllString(out, Mask)
+		out = re.ReplaceAllString(out, mask)
 	}
 	return out
 }
 
-// Traces redacts resource, scope, span, event, and link attributes plus span
-// status messages in place while preserving nested container types.
+// Traces redacts resource, scope, span, event, and link attributes and span
+// status messages in place.
 func (r *Redactor) Traces(td ptrace.Traces) {
 	if r == nil {
 		return
@@ -91,7 +87,7 @@ func (r *Redactor) Traces(td ptrace.Traces) {
 			for _, span := range ss.Spans().All() {
 				r.redactMap(span.Attributes())
 				if msg := span.Status().Message(); msg != "" {
-					if masked := r.String(msg); masked != msg {
+					if masked := r.redactString(msg); masked != msg {
 						span.Status().SetMessage(masked)
 					}
 				}
@@ -106,8 +102,7 @@ func (r *Redactor) Traces(td ptrace.Traces) {
 	}
 }
 
-// Logs redacts resource, scope, and log attributes plus log bodies in place
-// while preserving nested container types.
+// Logs redacts resource, scope, and log attributes and log bodies in place.
 func (r *Redactor) Logs(ld plog.Logs) {
 	if r == nil {
 		return
@@ -125,7 +120,7 @@ func (r *Redactor) Logs(ld plog.Logs) {
 }
 
 // Metrics redacts resource, scope, metric metadata, datapoint attributes, and
-// exemplar filtered attributes in place while preserving nested container types.
+// exemplar filtered attributes in place.
 func (r *Redactor) Metrics(md pmetric.Metrics) {
 	if r == nil {
 		return
@@ -175,8 +170,8 @@ func (r *Redactor) redactExemplars(exemplars pmetric.ExemplarSlice) {
 
 func (r *Redactor) redactMap(m pcommon.Map) {
 	for k, v := range m.All() {
-		if r.IsBlockedKey(k) {
-			v.SetStr(Mask)
+		if r.isBlockedKey(k) {
+			v.SetStr(mask)
 			continue
 		}
 		r.redactValue(v)
@@ -187,7 +182,7 @@ func (r *Redactor) redactValue(v pcommon.Value) {
 	switch v.Type() {
 	case pcommon.ValueTypeStr:
 		s := v.Str()
-		if masked := r.String(s); masked != s {
+		if masked := r.redactString(s); masked != s {
 			v.SetStr(masked)
 		}
 	case pcommon.ValueTypeMap:

@@ -13,13 +13,12 @@ import (
 	"go.opentelemetry.io/collector/processor/processorhelper"
 )
 
-// Type is the Collector component type for the viewer's redaction processor.
-var Type = component.MustNewType("redaction")
+var processorType = component.MustNewType("redaction")
 
 // NewFactory returns a Collector processor.Factory backed by Redactor.
 func NewFactory() processor.Factory {
 	return processor.NewFactory(
-		Type,
+		processorType,
 		createDefaultConfig,
 		processor.WithTraces(createTracesProcessor, component.StabilityLevelBeta),
 		processor.WithLogs(createLogsProcessor, component.StabilityLevelBeta),
@@ -36,7 +35,7 @@ func compileProcessorConfig(cfg component.Config) (*Redactor, error) {
 	if !ok || rc == nil {
 		return nil, fmt.Errorf("unexpected redaction config %T", cfg)
 	}
-	return New(*rc)
+	return newRedactor(*rc)
 }
 
 func createTracesProcessor(

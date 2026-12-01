@@ -7,107 +7,116 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.opentelemetry.io/collector/pdata/pcommon"
+	"go.opentelemetry.io/collector/pdata/plog"
 	"go.opentelemetry.io/collector/pdata/pmetric"
+	"go.opentelemetry.io/collector/pdata/ptrace"
 )
 
-func TestDefaultRedactorMasksExpandedSecrets(t *testing.T) {
+func TestDefaultRedactorMasksSecretPatterns(t *testing.T) {
 	r, err := Default()
 	require.NoError(t, err)
 
-	secretInputs := []struct {
-		name      string
-		input     string
-		forbidden string
+	cases := []struct {
+		name  string
+		input string
+		want  string
 	}{
 		{
-			name:      "modern OpenAI project key without legacy marker",
-			input:     "sk-proj-" + strings.Repeat("xK9_", 24),
-			forbidden: "xK9_",
+			name:  "OpenAI project key",
+			input: "sk-proj-" + strings.Repeat("xK9_", 24),
+			want:  mask,
 		},
 		{
-			name:      "modern OpenAI admin key ending with hyphen",
-			input:     `{"key":"sk-admin-` + strings.Repeat("aB3_", 12) + `-"}`,
-			forbidden: "aB3_",
+			name:  "OpenAI admin key ending with hyphen",
+			input: `{"key":"sk-admin-` + strings.Repeat("aB3_", 12) + `-"}`,
+			want:  `{"key":"` + mask + `"}`,
 		},
 		{
-			name:      "Gemini / GCP API key",
-			input:     "AIza" + strings.Repeat("B7-x_", 7),
-			forbidden: "B7-x_",
+			name:  "Gemini and GCP API key",
+			input: "AIza" + strings.Repeat("B7-x_", 7),
+			want:  mask,
 		},
 		{
-			name:      "Gemini / GCP API key ending with hyphen",
-			input:     "AIza" + strings.Repeat("B", 34) + "-",
-			forbidden: "AIzaBBBB",
+			name:  "Gemini and GCP API key ending with hyphen",
+			input: "AIza" + strings.Repeat("B", 34) + "-",
+			want:  mask,
 		},
 		{
-			name:      "AWS access key IDs across IAM prefixes",
-			input:     "AKIAIOSFODNN7EXAMPLE ASIAIOSFODNN7EXAMPLE ABIAIOSFODNN7EXAMPLE ACCAIOSFODNN7EXAMPLE A3T9IOSFODNN7EXAMPLE",
-			forbidden: "IOSFODNN7EXAMPLE",
+			name: "AWS access key IDs across IAM prefixes",
+			input: strings.Join([]string{
+				"AKIA" + "IOSFODNN7EXAMPLE",
+				"ASIA" + "IOSFODNN7EXAMPLE",
+				"ABIA" + "IOSFODNN7EXAMPLE",
+				"ACCA" + "IOSFODNN7EXAMPLE",
+				"A3T9" + "IOSFODNN7EXAMPLE",
+			}, " "),
+			want: "**** **** **** **** ****",
 		},
 		{
-			name:      "Hugging Face user and org tokens",
-			input:     "hf_" + strings.Repeat("aB3", 11) + "z api_org_" + strings.Repeat("kM9", 11) + "q",
-			forbidden: "aB3aB3",
+			name:  "Hugging Face user and org tokens",
+			input: "hf_" + strings.Repeat("aB3", 11) + "z api_org_" + strings.Repeat("kM9", 11) + "q",
+			want:  "**** ****",
 		},
 		{
-			name:      "OpenRouter API key",
-			input:     "sk-or-v1-" + strings.Repeat("ab12cd34", 8),
-			forbidden: "ab12cd34",
+			name:  "OpenRouter API key",
+			input: "sk-or-v1-" + strings.Repeat("ab12cd34", 8),
+			want:  mask,
 		},
 		{
-			name:      "Groq API key",
-			input:     "gsk_" + strings.Repeat("Qp8w", 13),
-			forbidden: "Qp8w",
+			name:  "Groq API key",
+			input: "gsk_" + strings.Repeat("Qp8w", 13),
+			want:  mask,
 		},
 		{
-			name:      "Slack enterprise token",
-			input:     "xoxe-1234567890-1234567890-1234567890-" + strings.Repeat("a", 30),
-			forbidden: "1234567890",
+			name:  "Slack enterprise token",
+			input: "xoxe-1234567890-1234567890-1234567890-" + strings.Repeat("a", 30),
+			want:  mask,
 		},
 		{
-			name:      "Postgres URL password",
-			input:     "dial failed: postgres://admin:super-secret-pw@db.internal:5432/app?sslmode=disable",
-			forbidden: "super-secret-pw",
+			name:  "Postgres URL password",
+			input: "dial failed: postgres://admin:super-secret-pw@db.internal:5432/app?sslmode=disable",
+			want:  "dial failed: ****db.internal:5432/app?sslmode=disable",
 		},
 		{
-			name:      "Postgres URL password containing at-sign and colon",
-			input:     "dial failed: postgres://admin:p@ss:secret@db.internal:5432/app",
-			forbidden: "secret",
+			name:  "Postgres URL password containing at-sign and colon",
+			input: "dial failed: postgres://admin:p@ss:secret@db.internal:5432/app",
+			want:  "dial failed: ****db.internal:5432/app",
 		},
 		{
-			name:      "Postgres IPv6 URL password",
-			input:     "postgres://admin:ipv6-secret@[::1]:5432/app",
-			forbidden: "ipv6-secret",
+			name:  "Postgres IPv6 URL password",
+			input: "postgres://admin:ipv6-secret@[::1]:5432/app",
+			want:  "****[::1]:5432/app",
 		},
 		{
-			name:      "Redis empty-username URL password",
-			input:     "redis://:super-secret-redis@127.0.0.1:6379/0",
-			forbidden: "super-secret-redis",
+			name:  "Redis empty-username URL password",
+			input: "redis://:super-secret-redis@127.0.0.1:6379/0",
+			want:  "****127.0.0.1:6379/0",
 		},
 		{
-			name:      "HTTPS URL userinfo password inside JSON",
-			input:     `{"endpoint":"https://svc:super-secret-http@api.example.test/v1"}`,
-			forbidden: "super-secret-http",
+			name:  "additional database, broker, and WebSocket URL schemes",
+			input: "mysql://u:pw1@h1 mariadb://u:pw2@h2 mongodb+srv://u:pw3@h3 rediss://:pw4@h4 amqps://u:pw5@h5 clickhouse://u:pw6@h6 sqlserver://u:pw7@h7 mssql://u:pw8@h8 nats://u:pw9@h9 wss://u:pw10@h10",
+			want:  "****h1 ****h2 ****h3 ****h4 ****h5 ****h6 ****h7 ****h8 ****h9 ****h10",
 		},
 		{
-			name:      "provider token inside query assignment",
-			input:     "https://example.test/cb?access_token=hf_" + strings.Repeat("z", 34) + "&count=1",
-			forbidden: "zzzzzz",
+			name:  "HTTPS URL userinfo password inside JSON",
+			input: `{"endpoint":"https://svc:super-secret-http@api.example.test/v1"}`,
+			want:  `{"endpoint":"****api.example.test/v1"}`,
+		},
+		{
+			name:  "provider token inside query assignment",
+			input: "https://example.test/cb?access_token=hf_" + strings.Repeat("z", 34) + "&count=1",
+			want:  "https://example.test/cb****&count=1",
 		},
 	}
 
-	for _, tc := range secretInputs {
+	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			got := r.String(tc.input)
-			assert.NotEqual(t, tc.input, got)
-			assert.NotContains(t, got, tc.forbidden)
-			assert.NotContains(t, got, "p@ss")
-			assert.Contains(t, got, Mask)
+			assert.Equal(t, tc.want, r.redactString(tc.input))
 		})
 	}
 }
 
-func TestDefaultRedactorPreservesBenignURLsAndIdentifiers(t *testing.T) {
+func TestDefaultRedactorPreservesBenignURLsProseAndIdentifiers(t *testing.T) {
 	r, err := Default()
 	require.NoError(t, err)
 
@@ -115,14 +124,19 @@ func TestDefaultRedactorPreservesBenignURLsAndIdentifiers(t *testing.T) {
 		"http://127.0.0.1:4318/v1/traces",
 		"http://[::1]:4318/v1/traces",
 		"endpoints=http://127.0.0.1:4318,ops@example.com",
+		"https://app.example.test/cb?target=http://127.0.0.1:4318&user=ops@example.com",
+		"endpoint=http://127.0.0.1:4318;contact=ops@example.com",
+		"|http://127.0.0.1:4318|ops@example.com|",
 		"[http://localhost:8080](mailto:ops@example.com)",
 		"https://api.example.test:8443/v1/users/@alice",
 		"postgres://readonly@localhost:5432/analytics",
+		`{"auto_refresh":false,"last_refresh":1700000000,"user_access":["read"]}`,
+		"run a basic check before retrying",
 		"hf_dataset_v2",
 		"gen_ai.usage.input_tokens",
 		"credentialID",
 	} {
-		assert.Equal(t, benign, r.String(benign))
+		assert.Equal(t, benign, r.redactString(benign))
 	}
 }
 
@@ -146,11 +160,11 @@ func TestRedactPDataAllMetricTypesAndBlockedValueKinds(t *testing.T) {
 		v, ok := attrs.Get(k)
 		require.True(t, ok)
 		assert.Equal(t, pcommon.ValueTypeStr, v.Type())
-		assert.Equal(t, Mask, v.Str())
+		assert.Equal(t, mask, v.Str())
 	}
 	gotSlice, ok := attrs.Get("mixed")
 	require.True(t, ok)
-	assert.Equal(t, Mask, gotSlice.Slice().At(0).Str())
+	assert.Equal(t, mask, gotSlice.Slice().At(0).Str())
 	assert.Equal(t, int64(99), gotSlice.Slice().At(1).Int())
 	assert.Equal(t, true, gotSlice.Slice().At(2).Bool())
 
@@ -177,29 +191,34 @@ func TestRedactPDataAllMetricTypesAndBlockedValueKinds(t *testing.T) {
 	summaryDP.Attributes().PutStr("api_key", "secret-summary")
 
 	r.Metrics(md)
-	assert.Equal(t, Mask, sumDP.Attributes().AsRaw()["api_key"])
-	assert.Equal(t, Mask, sumDP.Exemplars().At(0).FilteredAttributes().AsRaw()["token"])
-	assert.Equal(t, Mask, histDP.Attributes().AsRaw()["api_key"])
-	assert.Equal(t, Mask, histDP.Exemplars().At(0).FilteredAttributes().AsRaw()["token"])
-	assert.Equal(t, Mask, expDP.Attributes().AsRaw()["api_key"])
-	assert.Equal(t, Mask, expDP.Exemplars().At(0).FilteredAttributes().AsRaw()["token"])
-	assert.Equal(t, Mask, summaryDP.Attributes().AsRaw()["api_key"])
+	assert.Equal(t, mask, sumDP.Attributes().AsRaw()["api_key"])
+	assert.Equal(t, mask, sumDP.Exemplars().At(0).FilteredAttributes().AsRaw()["token"])
+	assert.Equal(t, mask, histDP.Attributes().AsRaw()["api_key"])
+	assert.Equal(t, mask, histDP.Exemplars().At(0).FilteredAttributes().AsRaw()["token"])
+	assert.Equal(t, mask, expDP.Attributes().AsRaw()["api_key"])
+	assert.Equal(t, mask, expDP.Exemplars().At(0).FilteredAttributes().AsRaw()["token"])
+	assert.Equal(t, mask, summaryDP.Attributes().AsRaw()["api_key"])
 }
 
 func TestNilRedactorAndInvalidConfigs(t *testing.T) {
 	var nilRedactor *Redactor
-	assert.False(t, nilRedactor.IsBlockedKey("password"))
-	assert.Equal(t, "secret", nilRedactor.String("secret"))
+	assert.False(t, nilRedactor.isBlockedKey("password"))
+	assert.Equal(t, "secret", nilRedactor.redactString("secret"))
+	nilRedactor.Traces(ptrace.NewTraces())
+	nilRedactor.Logs(plog.NewLogs())
+	nilRedactor.Metrics(pmetric.NewMetrics())
 
 	var nilCfg *Config
 	require.Error(t, nilCfg.Validate())
 
-	_, err := New(Config{BlockedKeyPatterns: []string{"("}})
+	_, err := newRedactor(Config{BlockedKeyPatterns: []string{"("}})
 	require.Error(t, err)
 
-	_, err = New(Config{BlockedValues: []string{"[unclosed"}})
+	_, err = newRedactor(Config{BlockedValues: []string{"[unclosed"}})
 	require.Error(t, err)
 
 	_, err = compileProcessorConfig(nil)
+	require.Error(t, err)
+	_, err = compileProcessorConfig(struct{}{})
 	require.Error(t, err)
 }

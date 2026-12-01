@@ -1,46 +1,52 @@
 # Secret redaction
 
-Every OTLP pipeline runs [`internal/redaction`](../internal/redaction/) before
-batching and storage. This covers gRPC, HTTP, and file imports, and
-`POST /api/import-target/{signal}` applies the same redactor during lookup.
-Matched secrets become `****` without dropping records or adding summary
-attributes.
+The viewer masks matching secrets with `****` before storing telemetry received
+over OTLP gRPC, OTLP HTTP or file import. Stored, displayed, queried and
+downloaded records use the masked values, and matching records are kept rather
+than dropped.
 
-[`internal/redaction/policy.yaml`](../internal/redaction/policy.yaml) defines
-the rules. Nonmatching values keep their structure, 64-bit integer precision,
-and IEEE double bits.
+The built-in rules in [`policy.yaml`](../internal/redaction/policy.yaml) are
+compiled into the binary and always run on ingestion.
 
-## Redaction targets
+## Coverage
 
-- Resource and scope attributes across traces, logs, and metrics.
-- Span, span-event, and span-link attributes, plus span status messages.
+- Resource and Scope attributes across traces, metrics and logs.
+- Span, event and link attributes, plus span status messages.
 - Log attributes and bodies, including nested maps and arrays.
-- Metric metadata, datapoint attributes, and exemplar filtered attributes.
+- Metric metadata, datapoint attributes and exemplar attributes.
+
+Inside unblocked maps and arrays, only matching entries are masked. Nonmatching
+fields keep their types and values.
 
 ## Rules
 
-- **Blocked keys** replace their entire value with `****`. Covered names include
-  authorization, API keys, OAuth `access` and `refresh`, tokens, client secrets,
-  passwords, private keys, cookies, and `secret`. Identifiers and usage counters
-  such as `credentialID` and `gen_ai.usage.input_tokens` stay untouched.
-- **Blocked values** replace matched text with `****`. Covered shapes include
-  Bearer and Basic headers, PEM private keys, JWTs, credentialed URLs
-  (`postgres://user:pass@host` becomes `****host`), secret `key=value`
-  assignments in strings, and OpenAI, Anthropic, Google Cloud and Gemini, AWS,
-  Hugging Face, OpenRouter, Groq, GitHub, and Slack tokens
-  ([rule provenance](../third_party/gitleaks/README.md)).
-- **Nested maps and arrays** are scanned in place, so masking one child leaves
-  the container and its nonmatching siblings intact.
+- **Blocked keys** replace their entire value, including numbers or nested
+  containers, with `****`. Matching ignores case on whole keys and trailing `.`,
+  `_` or `-` segments (such as `http.request.header.authorization` or
+  `clientSecret`), plus bare `access` and `refresh` keys. Covered names include
+  authorization, API keys, tokens, client secrets, passwords, private keys,
+  cookies and `secret`. Identifiers and counters such as `credentialID`,
+  `token_count` and `gen_ai.usage.input_tokens` stay untouched.
+- **Blocked values** replace each match in a string with `****`. Covered shapes
+  include Bearer and Basic credentials, PEM private keys, JWTs, credentialed
+  URLs (`postgres://user:pass@host` becomes `****host`), secret `key=value` or
+  `"key":"value"` assignments in strings, and OpenAI, Anthropic, Google Cloud,
+  Gemini, AWS, Hugging Face, OpenRouter, Groq, GitHub and Slack tokens
+  ([rule attribution](../third_party/gitleaks/README.md)).
 
 ## Limits
 
-Unknown token formats, encoded secrets, and unlabelled values can remain, while
-benign values under secret-named keys are masked.
+Unknown token formats, encoded or escaped secrets (such as raw base64 without
+`Basic ` or double-escaped JSON quotes) and unlabelled secret strings are not
+masked. Benign values under secret-named keys are still masked.
 
 Structural fields are not scanned, including trace and span IDs, `tracestate`,
-span and event names, log event names and severity text, scope names and
-versions, schema URLs, and metric names, descriptions, and units.
+span and event names, log event names and severity text, Scope names and
+versions, schema URLs, and Metric names, descriptions and units.
 
-Masking a structured assignment inside a raw JSON string replaces the whole
-string and can leave invalid JSON inside an encoded object string. Existing
-databases, source files, and optional self-telemetry are not rewritten.
+Masking a `"key":"value"` pair inside a JSON-encoded string leaves `{****,...}`,
+and a `"key":{...}` or `"key":[...]` assignment replaces the whole string with
+`****`. Either case leaves text that is no longer valid JSON.
+
+Existing databases and imported source files are not modified. Optional
+`--self-telemetry-endpoint` exports bypass ingestion redaction.
