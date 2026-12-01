@@ -236,10 +236,7 @@
   let displayError = $derived(page.error ?? pageError ?? actionError)
   let listLoading = $derived(page.loading || pageLoading)
   let selectedLog = $derived(
-    page.selectedID &&
-      !(detailFetcher.error && detailFetcher.data?.logRef !== page.selectedID)
-      ? (detailFetcher.data ?? undefined)
-      : undefined
+    page.selectedID ? (detailFetcher.data ?? undefined) : undefined
   )
   let keyboardDetailID: string | null = null
 
@@ -248,7 +245,7 @@
     services = [...new Set([...untrack(() => services), ...names])]
   })
 
-  $effect(() => {
+  $effect.pre(() => {
     const id = page.selectedID
     untrack(() => {
       detailFetcher.select(id, keyboardDetailID === id)

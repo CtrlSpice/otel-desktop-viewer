@@ -1952,33 +1952,89 @@ describe('MetricsPage aggregate fetching', () => {
     expect(getMetricView).toHaveBeenCalledTimes(2)
   })
 
-  it.each(['pending'] as const)(
-    'keeps retained chart controls local while a different metric is %s',
-    async _outcome => {
-      const metric = prepareHistogram()
-      searchMetricSummaries.mockResolvedValue([
-        makeSummary('Histogram'),
-        { ...makeSummary('Gauge'), metricRef: 'next', name: 'next.metric' },
-      ])
-      const next = deferred<MetricViewData | null>()
-      getMetricView.mockImplementation((id: string) =>
-        id === 'next' ? next.promise : Promise.resolve(metric)
-      )
+  it('keeps retained chart controls local while a different metric is pending', async () => {
+    const metric = prepareHistogram()
+    searchMetricSummaries.mockResolvedValue([
+      makeSummary('Histogram'),
+      { ...makeSummary('Gauge'), metricRef: 'next', name: 'next.metric' },
+    ])
+    const next = deferred<MetricViewData | null>()
+    getMetricView.mockImplementation((id: string) =>
+      id === 'next' ? next.promise : Promise.resolve(metric)
+    )
+    renderWithContexts(MetricsPage)
+    await screen.findByRole('list', { name: 'Heatmap count scale' })
+    navigateToItem('metrics', 'next')
+    await tick()
+    const requestedURL = window.location.href
+    await fireEvent.click(screen.getByRole('tab', { name: 'Histogram' }))
+    expect(window.location.href).toBe(requestedURL)
+    await fireEvent.click(
+      screen.getByRole('button', { name: 'Select route: /second' })
+    )
+    expect(window.location.href).toBe(requestedURL)
+    expect(rawSeriesCalls().at(-1)?.[0]).toBe('metric-1')
+    expect(rawSeriesCalls().at(-1)?.[4]).toEqual(['second'])
+  })
+
+  it('retains metric details across a failed refresh without flashing blank on pending switch, and clears Raw JSON Copy on failed switch', async () => {
+    const metric = prepareHistogram()
+    searchMetricSummaries.mockResolvedValue([
+      makeSummary('Histogram'),
+      { ...makeSummary('Histogram'), metricRef: 'next', name: 'next.metric' },
+    ])
+    const pendingNext = deferred<MetricViewData | null>()
+    let refreshAttempt = 0
+    getMetricView.mockImplementation((id: string) => {
+      if (id === 'next') return pendingNext.promise
+      refreshAttempt += 1
+      if (refreshAttempt === 2)
+        return Promise.reject(new Error('refresh metric failed'))
+      return Promise.resolve(metric)
+    })
+    const fetch = vi.spyOn(globalThis, 'fetch').mockImplementation(
+      async () =>
+        new Response('{"name":"demo.metric"}', {
+          headers: { 'Content-Type': 'application/json' },
+        })
+    )
+    try {
       renderWithContexts(MetricsPage)
       await screen.findByRole('list', { name: 'Heatmap count scale' })
+      await fireEvent.click(screen.getByRole('tab', { name: 'JSON' }))
+      await waitFor(() => expect(fetch).toHaveBeenCalled())
+
+      await fireEvent.click(screen.getByRole('button', { name: 'Refresh' }))
+      await screen.findByText('Could not load the selected metric.')
+      expect(
+        screen.getByRole('list', { name: 'Heatmap count scale' })
+      ).toBeInTheDocument()
+      expect(
+        screen.getByRole('button', { name: 'Copy metric' })
+      ).toBeInTheDocument()
+
       navigateToItem('metrics', 'next')
       await tick()
-      const requestedURL = window.location.href
-      await fireEvent.click(screen.getByRole('tab', { name: 'Histogram' }))
-      expect(window.location.href).toBe(requestedURL)
-      await fireEvent.click(
-        screen.getByRole('button', { name: 'Select route: /second' })
-      )
-      expect(window.location.href).toBe(requestedURL)
-      expect(rawSeriesCalls().at(-1)?.[0]).toBe('metric-1')
-      expect(rawSeriesCalls().at(-1)?.[4]).toEqual(['second'])
+      expect(
+        screen.queryByText('Could not load the selected metric.')
+      ).toBeNull()
+      expect(
+        screen.getByRole('list', { name: 'Heatmap count scale' })
+      ).toBeInTheDocument()
+      expect(
+        screen.getByRole('button', { name: 'Copy metric' })
+      ).toBeInTheDocument()
+
+      pendingNext.reject(new Error('next metric failed'))
+      await screen.findByText('Could not load the selected metric.')
+      expect(
+        screen.queryByRole('list', { name: 'Heatmap count scale' })
+      ).toBeNull()
+      expect(screen.queryByRole('button', { name: 'Copy metric' })).toBeNull()
+    } finally {
+      fetch.mockRestore()
     }
-  )
+  })
 
   it('uses an unbounded detail request and its effective window for aggregates', async () => {
     await renderSelected('Histogram')
@@ -2738,96 +2794,81 @@ describe('MetricsPage raw series fetching', () => {
     expect(screen.queryByText('Could not load datapoints.')).toBeNull()
   })
 
-  it.each(['success'] as const)(
-    'keeps retained rows inspectable without changing a different requested metric through %s',
-    async _outcome => {
-      userEvent.setup()
-      const copy = vi
-        .spyOn(navigator.clipboard, 'writeText')
-        .mockResolvedValue()
-      prepareRawSeriesTest()
-      searchMetricSummaries.mockResolvedValue([
-        makeSummary('Sum'),
-        { ...makeSummary('Sum'), metricRef: 'next', name: 'next.metric' },
-      ])
-      const detail = deferred<MetricViewData | null>()
-      const raw = deferred<MetricViewData | null>()
-      getMetricView.mockImplementation((...args: unknown[]) =>
-        args[0] === 'next'
-          ? args[3] === 0
-            ? raw.promise
-            : detail.promise
-          : Promise.resolve(makeMetric('Sum', [reduced]))
+  it('keeps retained rows inspectable without changing a different requested metric through success', async () => {
+    userEvent.setup()
+    const copy = vi.spyOn(navigator.clipboard, 'writeText').mockResolvedValue()
+    prepareRawSeriesTest()
+    searchMetricSummaries.mockResolvedValue([
+      makeSummary('Sum'),
+      { ...makeSummary('Sum'), metricRef: 'next', name: 'next.metric' },
+    ])
+    const detail = deferred<MetricViewData | null>()
+    const raw = deferred<MetricViewData | null>()
+    getMetricView.mockImplementation((...args: unknown[]) =>
+      args[0] === 'next'
+        ? args[3] === 0
+          ? raw.promise
+          : detail.promise
+        : Promise.resolve(makeMetric('Sum', [reduced]))
+    )
+    const error = vi.spyOn(console, 'error').mockImplementation(() => {})
+    setTestUrl('/metrics/metric-1?time=all&series=route%3D%2Fcheckout')
+    renderWithContexts(MetricsPage)
+    await waitFor(() =>
+      expect(document.querySelector('[data-dp-id="dp-reduced"]')).not.toBeNull()
+    )
+    const row = document.querySelector('[data-dp-id="dp-reduced"]')!
+    navigateToItem('metrics', 'next', 'push', { series: 'route=/checkout' })
+    await waitFor(() =>
+      expect(getMetricView.mock.calls.some(call => call[0] === 'next')).toBe(
+        true
       )
-      const error = vi.spyOn(console, 'error').mockImplementation(() => {})
-      setTestUrl('/metrics/metric-1?time=all&series=route%3D%2Fcheckout')
-      renderWithContexts(MetricsPage)
-      await waitFor(() =>
-        expect(
-          document.querySelector('[data-dp-id="dp-reduced"]')
-        ).not.toBeNull()
-      )
-      const row = document.querySelector('[data-dp-id="dp-reduced"]')!
-      navigateToItem('metrics', 'next', 'push', { series: 'route=/checkout' })
-      await waitFor(() =>
-        expect(getMetricView.mock.calls.some(call => call[0] === 'next')).toBe(
-          true
-        )
-      )
-      const requestedURL = window.location.href
-      await fireEvent.click(row)
-      expect(row).toHaveAttribute('aria-expanded', 'true')
-      expect(window.location.href).toBe(requestedURL)
-      await fireEvent.click(
-        screen.getByRole('button', { name: 'Copy asDouble' })
-      )
-      await waitFor(() => expect(copy).toHaveBeenLastCalledWith('1'))
+    )
+    const requestedURL = window.location.href
+    await fireEvent.click(row)
+    expect(row).toHaveAttribute('aria-expanded', 'true')
+    expect(window.location.href).toBe(requestedURL)
+    await fireEvent.click(screen.getByRole('button', { name: 'Copy asDouble' }))
+    await waitFor(() => expect(copy).toHaveBeenLastCalledWith('1'))
 
-      const next = {
-        ...makeMetric('Sum', [reduced]),
-        metricRef: 'next',
-        name: 'next.metric',
-      }
-      detail.resolve(next)
-      await waitFor(() => expect(rawSeriesCalls()).toHaveLength(2))
-      expect(document.querySelector('[data-dp-id="dp-reduced"]')).toBe(row)
-      const displayedURL = window.location.href
-      expect(readRoute().query).toEqual({
-        time: 'all',
-        series: 'route=/checkout',
-        visible: 'route=/checkout',
-      })
-      await fireEvent.keyDown(row, { key: 'Enter' })
-      expect(row).toHaveAttribute('aria-expanded', 'false')
-      await fireEvent.keyDown(row, { key: ' ' })
-      expect(row).toHaveAttribute('aria-expanded', 'true')
-      expect(window.location.href).toBe(displayedURL)
-      await fireEvent.click(
-        screen.getByRole('button', { name: 'Copy asDouble' })
-      )
-      await waitFor(() => expect(copy).toHaveBeenLastCalledWith('1'))
-
-      raw.resolve({
-        ...next,
-        timeseries: [
-          {
-            ...next.timeseries[0]!,
-            datapoints: [makeSumDatapoint('next-point', 1_700_000_000_000, 9)],
-          },
-        ],
-      })
-      await waitFor(() =>
-        expect(
-          document.querySelector('[data-dp-id="next-point"]')
-        ).not.toBeNull()
-      )
-      await fireEvent.click(
-        document.querySelector('[data-dp-id="next-point"]')!
-      )
-      expect(readRoute().query.dp).toBe('next-point')
-      error.mockRestore()
+    const next = {
+      ...makeMetric('Sum', [reduced]),
+      metricRef: 'next',
+      name: 'next.metric',
     }
-  )
+    detail.resolve(next)
+    await waitFor(() => expect(rawSeriesCalls()).toHaveLength(2))
+    expect(document.querySelector('[data-dp-id="dp-reduced"]')).toBe(row)
+    const displayedURL = window.location.href
+    expect(readRoute().query).toEqual({
+      time: 'all',
+      series: 'route=/checkout',
+      visible: 'route=/checkout',
+    })
+    await fireEvent.keyDown(row, { key: 'Enter' })
+    expect(row).toHaveAttribute('aria-expanded', 'false')
+    await fireEvent.keyDown(row, { key: ' ' })
+    expect(row).toHaveAttribute('aria-expanded', 'true')
+    expect(window.location.href).toBe(displayedURL)
+    await fireEvent.click(screen.getByRole('button', { name: 'Copy asDouble' }))
+    await waitFor(() => expect(copy).toHaveBeenLastCalledWith('1'))
+
+    raw.resolve({
+      ...next,
+      timeseries: [
+        {
+          ...next.timeseries[0]!,
+          datapoints: [makeSumDatapoint('next-point', 1_700_000_000_000, 9)],
+        },
+      ],
+    })
+    await waitFor(() =>
+      expect(document.querySelector('[data-dp-id="next-point"]')).not.toBeNull()
+    )
+    await fireEvent.click(document.querySelector('[data-dp-id="next-point"]')!)
+    expect(readRoute().query.dp).toBe('next-point')
+    error.mockRestore()
+  })
 
   it('anchors a preset window when the series request is triggered', async () => {
     const initialNow = 1_700_000_000_000

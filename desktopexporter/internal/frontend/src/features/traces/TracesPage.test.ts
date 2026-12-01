@@ -67,57 +67,48 @@ vi.mock('@/services/telemetry-service', async importOriginal => {
 })
 
 describe('TracesPage activity ownership and readiness', () => {
-  it.each(['pending'] as const)(
-    'keeps unfinished displayed activity running through a %s replacement',
-    async _outcome => {
-      const oldLogs = deferred<TraceLogSummary[]>()
-      const nextTree = deferred<TraceData>()
-      const nextSpan = deferred<SpanData>()
-      const nextLogs = deferred<TraceLogSummary[]>()
-      searchTraceSummaries.mockResolvedValue([makeTraceSummary()])
-      getStats.mockResolvedValue(makeStats())
-      getTraceView
-        .mockResolvedValueOnce(makeTraceData(0))
-        .mockReturnValueOnce(nextTree.promise)
-      getSpan
-        .mockResolvedValueOnce(makeSpanNode('root').spanData)
-        .mockReturnValueOnce(nextSpan.promise)
-      getTraceLogSummaries
-        .mockReturnValueOnce(oldLogs.promise)
-        .mockReturnValueOnce(nextLogs.promise)
-      const consoleError = vi
-        .spyOn(console, 'error')
-        .mockImplementation(() => {})
-      try {
-        setTestUrl('/traces/trace-1?span=root')
-        renderWithContexts(TracesPage)
-        const fields = await screen.findByRole('table', { name: 'Span fields' })
-        await screen.findByRole('row', { name: /^root —/ })
-        const oldSignal = getTraceLogSummaries.mock.calls[0]![1] as AbortSignal
-        navigate('/traces/trace-2?span=next')
-        await waitFor(() =>
-          expect(getTraceLogSummaries).toHaveBeenCalledTimes(2)
-        )
-        expect(oldSignal.aborted).toBe(false)
-        oldLogs.resolve([
-          makeTraceLog({ bodyPreview: 'late retained activity' }),
-        ])
-        await within(
-          screen.getByRole('region', { name: 'Span details' })
-        ).findByText('late retained activity')
-        expect(screen.getByRole('table', { name: 'Span fields' })).toBe(fields)
-        expect(
-          screen.getByRole('button', { name: 'Select 1 log' })
-        ).toBeInTheDocument()
-        expect(window.location.pathname).toBe('/traces/trace-2')
-        expect(
-          (getTraceLogSummaries.mock.calls[1]![1] as AbortSignal).aborted
-        ).toBe(false)
-      } finally {
-        consoleError.mockRestore()
-      }
+  it('keeps unfinished displayed activity running through a pending replacement', async () => {
+    const oldLogs = deferred<TraceLogSummary[]>()
+    const nextTree = deferred<TraceData>()
+    const nextSpan = deferred<SpanData>()
+    const nextLogs = deferred<TraceLogSummary[]>()
+    searchTraceSummaries.mockResolvedValue([makeTraceSummary()])
+    getStats.mockResolvedValue(makeStats())
+    getTraceView
+      .mockResolvedValueOnce(makeTraceData(0))
+      .mockReturnValueOnce(nextTree.promise)
+    getSpan
+      .mockResolvedValueOnce(makeSpanNode('root').spanData)
+      .mockReturnValueOnce(nextSpan.promise)
+    getTraceLogSummaries
+      .mockReturnValueOnce(oldLogs.promise)
+      .mockReturnValueOnce(nextLogs.promise)
+    const consoleError = vi.spyOn(console, 'error').mockImplementation(() => {})
+    try {
+      setTestUrl('/traces/trace-1?span=root')
+      renderWithContexts(TracesPage)
+      const fields = await screen.findByRole('table', { name: 'Span fields' })
+      await screen.findByRole('row', { name: /^root —/ })
+      const oldSignal = getTraceLogSummaries.mock.calls[0]![1] as AbortSignal
+      navigate('/traces/trace-2?span=next')
+      await waitFor(() => expect(getTraceLogSummaries).toHaveBeenCalledTimes(2))
+      expect(oldSignal.aborted).toBe(false)
+      oldLogs.resolve([makeTraceLog({ bodyPreview: 'late retained activity' })])
+      await within(
+        screen.getByRole('region', { name: 'Span details' })
+      ).findByText('late retained activity')
+      expect(screen.getByRole('table', { name: 'Span fields' })).toBe(fields)
+      expect(
+        screen.getByRole('button', { name: 'Select 1 log' })
+      ).toBeInTheDocument()
+      expect(window.location.pathname).toBe('/traces/trace-2')
+      expect(
+        (getTraceLogSummaries.mock.calls[1]![1] as AbortSignal).aborted
+      ).toBe(false)
+    } finally {
+      consoleError.mockRestore()
     }
-  )
+  })
 
   it('cancels unfinished activity once neither the displayed tree nor Details owns it', async () => {
     const oldLogs = deferred<TraceLogSummary[]>()
@@ -1176,59 +1167,54 @@ describe('TracesPage trace detail lifecycle', () => {
     expect(getSpan).toHaveBeenCalledTimes(3)
   })
 
-  it.each(['pending'] as const)(
-    'loads new columns for the displayed tree while a different trace is %s',
-    async _outcome => {
-      const next = deferred<TraceData>()
-      const preview = deferred<TraceColumnPreview[]>()
-      const root = makeSpanNode('root')
-      const old = {
-        traceID: 'trace-1',
-        unplacedSpanCount: 0,
-        availableColumns: [{ source: 'span', key: 'new-key', count: 1 }],
-        spans: [{ ...root, spanData: { ...root.spanData, columnValues: [] } }],
-      }
-      searchTraceSummaries.mockResolvedValue([makeTraceSummary()])
-      getStats.mockResolvedValue(makeStats())
-      getTraceView.mockResolvedValueOnce(old).mockReturnValueOnce(next.promise)
-      getSpan.mockResolvedValue(root.spanData)
-      getTraceColumnPreviews.mockReturnValue(preview.promise)
-      const consoleError = vi
-        .spyOn(console, 'error')
-        .mockImplementation(() => {})
-      try {
-        setTestUrl('/traces/trace-1?span=root')
-        renderWithContexts(TracesPage)
-        const row = await screen.findByRole('row', { name: /^root …/ })
-        navigate('/traces/missing-trace')
-        await waitFor(() => expect(getTraceView).toHaveBeenCalledTimes(2))
-        await fireEvent.click(
-          screen.getByRole('checkbox', { name: 'span: new-key', hidden: true })
-        )
-        await waitFor(() =>
-          expect(getTraceColumnPreviews).toHaveBeenCalledTimes(1)
-        )
-        expect(getTraceColumnPreviews).toHaveBeenCalledWith(
-          'trace-1',
-          expect.arrayContaining([{ source: 'span', key: 'new-key' }]),
-          expect.any(AbortSignal)
-        )
-        expect(within(row).queryByText('—')).toBeNull()
-        preview.resolve([
-          {
-            spanID: 'root',
-            source: 'span',
-            key: 'new-key',
-            values: [{ valueType: 'int64', preview: '9223372036854775807' }],
-          },
-        ])
-        await within(row).findByText('9223372036854775807')
-        expect(window.location.pathname).toBe('/traces/missing-trace')
-      } finally {
-        consoleError.mockRestore()
-      }
+  it('loads new columns for the displayed tree while a different trace is pending', async () => {
+    const next = deferred<TraceData>()
+    const preview = deferred<TraceColumnPreview[]>()
+    const root = makeSpanNode('root')
+    const old = {
+      traceID: 'trace-1',
+      unplacedSpanCount: 0,
+      availableColumns: [{ source: 'span', key: 'new-key', count: 1 }],
+      spans: [{ ...root, spanData: { ...root.spanData, columnValues: [] } }],
     }
-  )
+    searchTraceSummaries.mockResolvedValue([makeTraceSummary()])
+    getStats.mockResolvedValue(makeStats())
+    getTraceView.mockResolvedValueOnce(old).mockReturnValueOnce(next.promise)
+    getSpan.mockResolvedValue(root.spanData)
+    getTraceColumnPreviews.mockReturnValue(preview.promise)
+    const consoleError = vi.spyOn(console, 'error').mockImplementation(() => {})
+    try {
+      setTestUrl('/traces/trace-1?span=root')
+      renderWithContexts(TracesPage)
+      const row = await screen.findByRole('row', { name: /^root …/ })
+      navigate('/traces/missing-trace')
+      await waitFor(() => expect(getTraceView).toHaveBeenCalledTimes(2))
+      await fireEvent.click(
+        screen.getByRole('checkbox', { name: 'span: new-key', hidden: true })
+      )
+      await waitFor(() =>
+        expect(getTraceColumnPreviews).toHaveBeenCalledTimes(1)
+      )
+      expect(getTraceColumnPreviews).toHaveBeenCalledWith(
+        'trace-1',
+        expect.arrayContaining([{ source: 'span', key: 'new-key' }]),
+        expect.any(AbortSignal)
+      )
+      expect(within(row).queryByText('—')).toBeNull()
+      preview.resolve([
+        {
+          spanID: 'root',
+          source: 'span',
+          key: 'new-key',
+          values: [{ valueType: 'int64', preview: '9223372036854775807' }],
+        },
+      ])
+      await within(row).findByText('9223372036854775807')
+      expect(window.location.pathname).toBe('/traces/missing-trace')
+    } finally {
+      consoleError.mockRestore()
+    }
+  })
 
   it('clears the previous trace waterfall and details when switching to a different trace fails', async () => {
     const next = deferred<TraceData>()
@@ -1254,273 +1240,331 @@ describe('TracesPage trace detail lifecycle', () => {
     }
   })
 
-  it.each(['pending'] as const)(
-    'keeps retained Details metadata, activity, disclosures and exact on-demand actions coherent through a %s replacement',
-    async _outcome => {
-      const old = makeTraceData(0)
-      const root = old.spans[0]!
-      root.salvaged = true
-      root.cyclePoint = true
-      root.spanData.events = [
-        {
-          name: 'old event',
-          timestamp: 100_000n,
-          attributes: [],
-          droppedAttributesCount: 0,
-        },
-      ]
-      root.spanData.links = [
-        {
-          traceID: 'linked-trace',
-          spanID: 'linked-span',
-          traceState: '',
-          flags: 0,
-          attributes: [],
-          droppedAttributesCount: 0,
-          summary: { target: { name: 'old link', serviceName: 'worker' } },
-        },
-      ]
-      const nextTree = deferred<TraceData>()
-      const nextSpan = deferred<SpanData>()
-      const latest = makeTraceData(0, 'trace-3', 'latest-root')
-      latest.spans[0]!.spanData.events = [
-        {
-          name: 'latest event',
-          timestamp: 1n,
-          attributes: [],
-          droppedAttributesCount: 0,
-        },
-      ]
-      searchTraceSummaries.mockResolvedValue([makeTraceSummary()])
-      getStats.mockResolvedValue(makeStats())
-      getTraceView.mockImplementation((traceID: string) =>
-        traceID === 'trace-1'
-          ? Promise.resolve(old)
-          : traceID === 'trace-3'
-            ? Promise.resolve(latest)
-            : nextTree.promise
-      )
-      getSpan.mockImplementation((traceID: string) =>
-        traceID === 'trace-1'
-          ? Promise.resolve(root.spanData)
-          : traceID === 'trace-3'
-            ? Promise.resolve(latest.spans[0]!.spanData)
-            : nextSpan.promise
-      )
-      getTraceLogSummaries.mockImplementation(async (traceID: string) => [
-        makeTraceLog({
-          bodyPreview:
-            traceID === 'trace-1' ? 'old activity' : 'replacement activity',
-          spanID: traceID === 'trace-3' ? 'latest-root' : 'root',
-        }),
-      ])
-      const user = userEvent.setup()
-      const write = vi
-        .spyOn(navigator.clipboard, 'writeText')
-        .mockResolvedValue()
-      const bytes =
-        '{"resourceSpans":[{"resource":{"attributes":[{"key":"large","value":{"intValue":"9223372036854775807"}}]},"scopeSpans":[{"scope":{"name":"complete-scope"},"spans":[{"traceId":"trace-1","spanId":"root","attributes":[{"key":"precise","value":{"doubleValue":1.234567890123456789}},{"key":"zero","value":{"doubleValue":-0.0}},{"key":"nested","value":{"kvlistValue":{"values":[{"key":"large","value":{"intValue":"-9223372036854775808"}}]}}}],"events":[{"name":"complete event"}],"links":[{"traceId":"linked-trace","spanId":"linked-span"}]}]}]}]}\n'
-      const fetch = vi.spyOn(globalThis, 'fetch').mockImplementation(
-        async url =>
-          new Response(
-            url === '/api/features' ? '{"evals":{"enabled":true}}' : bytes,
-            {
-              headers: { 'Content-Type': 'application/json' },
-            }
-          )
-      )
-      const exports = () =>
-        fetch.mock.calls.filter(([url]) => String(url).startsWith('/export/'))
-      const createObjectURL = vi.fn((_blob: Blob) => 'blob:trace-retained')
-      const revokeObjectURL = vi.fn()
-      const NativeURL = URL
-      vi.stubGlobal(
-        'URL',
-        class extends NativeURL {
-          static createObjectURL = createObjectURL
-          static revokeObjectURL = revokeObjectURL
-        }
-      )
-      const downloads: string[] = []
-      const click = vi
-        .spyOn(HTMLAnchorElement.prototype, 'click')
-        .mockImplementation(function (this: HTMLAnchorElement) {
-          downloads.push(this.download)
+  it('retains trace details across a failed refresh without flashing blank on pending switch, and clears Raw JSON actions and sections on failed switch', async () => {
+    const old = makeTraceData(0)
+    const root = old.spans[0]!
+    root.spanData.events = [
+      {
+        name: 'retained-raw-event',
+        timestamp: 100_000n,
+        attributes: [],
+        droppedAttributesCount: 0,
+      },
+    ]
+    const pendingTree = deferred<TraceData>()
+    const pendingSpan = deferred<SpanData>()
+    searchTraceSummaries.mockResolvedValue([makeTraceSummary()])
+    getStats.mockResolvedValue(makeStats())
+    getTraceView
+      .mockResolvedValueOnce(old)
+      .mockRejectedValueOnce(new Error('refresh tree failed'))
+      .mockReturnValueOnce(pendingTree.promise)
+    getSpan
+      .mockResolvedValueOnce(root.spanData)
+      .mockRejectedValueOnce(new Error('refresh span failed'))
+      .mockReturnValueOnce(pendingSpan.promise)
+    getTraceLogSummaries.mockResolvedValue([])
+    const fetch = vi.spyOn(globalThis, 'fetch').mockImplementation(
+      async () =>
+        new Response('{"name":"root"}', {
+          headers: { 'Content-Type': 'application/json' },
         })
-      const consoleError = vi
-        .spyOn(console, 'error')
-        .mockImplementation(() => {})
-      try {
-        setTestUrl('/traces/trace-1?span=root&event=0')
+    )
+    const consoleError = vi.spyOn(console, 'error').mockImplementation(() => {})
+    try {
+      setTestUrl('/traces/trace-1?span=root')
+      renderWithContexts(TracesPage)
+      const detail = screen.getByRole('region', { name: 'Span details' })
+      await within(detail).findByText('retained-raw-event')
+      await fireEvent.click(within(detail).getByRole('tab', { name: 'JSON' }))
+      await waitFor(() => expect(fetch).toHaveBeenCalled())
+
+      await fireEvent.click(screen.getByRole('button', { name: 'Refresh' }))
+      await screen.findByText('Could not load the selected trace.')
+      expect(screen.getByRole('row', { name: /^root —/ })).toBeInTheDocument()
+      expect(
+        within(detail).getByRole('button', { name: 'Copy span' })
+      ).toBeInTheDocument()
+      expect(within(detail).getByText('retained-raw-event')).toBeInTheDocument()
+
+      navigate('/traces/trace-2?span=next')
+      await waitFor(() => expect(getTraceView).toHaveBeenCalledTimes(3))
+      expect(screen.getByRole('row', { name: /^root —/ })).toBeInTheDocument()
+      expect(
+        within(detail).getByRole('button', { name: 'Copy span' })
+      ).toBeInTheDocument()
+      expect(within(detail).getByText('retained-raw-event')).toBeInTheDocument()
+
+      pendingTree.reject(new Error('next tree failed'))
+      pendingSpan.reject(new Error('next span failed'))
+      await within(detail).findByText('next span failed')
+      expect(screen.queryByRole('row', { name: /^root —/ })).toBeNull()
+      expect(
+        within(detail).queryByRole('button', { name: 'Copy span' })
+      ).toBeNull()
+      expect(within(detail).queryByText('retained-raw-event')).toBeNull()
+    } finally {
+      fetch.mockRestore()
+      consoleError.mockRestore()
+    }
+  })
+
+  it('keeps retained Details metadata, activity, disclosures and exact on-demand actions coherent through a pending replacement', async () => {
+    const old = makeTraceData(0)
+    const root = old.spans[0]!
+    root.salvaged = true
+    root.cyclePoint = true
+    root.spanData.events = [
+      {
+        name: 'old event',
+        timestamp: 100_000n,
+        attributes: [],
+        droppedAttributesCount: 0,
+      },
+    ]
+    root.spanData.links = [
+      {
+        traceID: 'linked-trace',
+        spanID: 'linked-span',
+        traceState: '',
+        flags: 0,
+        attributes: [],
+        droppedAttributesCount: 0,
+        summary: { target: { name: 'old link', serviceName: 'worker' } },
+      },
+    ]
+    const nextTree = deferred<TraceData>()
+    const nextSpan = deferred<SpanData>()
+    const latest = makeTraceData(0, 'trace-3', 'latest-root')
+    latest.spans[0]!.spanData.events = [
+      {
+        name: 'latest event',
+        timestamp: 1n,
+        attributes: [],
+        droppedAttributesCount: 0,
+      },
+    ]
+    searchTraceSummaries.mockResolvedValue([makeTraceSummary()])
+    getStats.mockResolvedValue(makeStats())
+    getTraceView.mockImplementation((traceID: string) =>
+      traceID === 'trace-1'
+        ? Promise.resolve(old)
+        : traceID === 'trace-3'
+          ? Promise.resolve(latest)
+          : nextTree.promise
+    )
+    getSpan.mockImplementation((traceID: string) =>
+      traceID === 'trace-1'
+        ? Promise.resolve(root.spanData)
+        : traceID === 'trace-3'
+          ? Promise.resolve(latest.spans[0]!.spanData)
+          : nextSpan.promise
+    )
+    getTraceLogSummaries.mockImplementation(async (traceID: string) => [
+      makeTraceLog({
+        bodyPreview:
+          traceID === 'trace-1' ? 'old activity' : 'replacement activity',
+        spanID: traceID === 'trace-3' ? 'latest-root' : 'root',
+      }),
+    ])
+    const user = userEvent.setup()
+    const write = vi.spyOn(navigator.clipboard, 'writeText').mockResolvedValue()
+    const bytes =
+      '{"resourceSpans":[{"resource":{"attributes":[{"key":"large","value":{"intValue":"9223372036854775807"}}]},"scopeSpans":[{"scope":{"name":"complete-scope"},"spans":[{"traceId":"trace-1","spanId":"root","attributes":[{"key":"precise","value":{"doubleValue":1.234567890123456789}},{"key":"zero","value":{"doubleValue":-0.0}},{"key":"nested","value":{"kvlistValue":{"values":[{"key":"large","value":{"intValue":"-9223372036854775808"}}]}}}],"events":[{"name":"complete event"}],"links":[{"traceId":"linked-trace","spanId":"linked-span"}]}]}]}]}\n'
+    const fetch = vi.spyOn(globalThis, 'fetch').mockImplementation(
+      async url =>
+        new Response(
+          url === '/api/features' ? '{"evals":{"enabled":true}}' : bytes,
+          {
+            headers: { 'Content-Type': 'application/json' },
+          }
+        )
+    )
+    const exports = () =>
+      fetch.mock.calls.filter(([url]) => String(url).startsWith('/export/'))
+    const createObjectURL = vi.fn((_blob: Blob) => 'blob:trace-retained')
+    const revokeObjectURL = vi.fn()
+    const NativeURL = URL
+    vi.stubGlobal(
+      'URL',
+      class extends NativeURL {
+        static createObjectURL = createObjectURL
+        static revokeObjectURL = revokeObjectURL
+      }
+    )
+    const downloads: string[] = []
+    const click = vi
+      .spyOn(HTMLAnchorElement.prototype, 'click')
+      .mockImplementation(function (this: HTMLAnchorElement) {
+        downloads.push(this.download)
+      })
+    const consoleError = vi.spyOn(console, 'error').mockImplementation(() => {})
+    try {
+      setTestUrl('/traces/trace-1?span=root&event=0')
+      renderWithContexts(TracesPage)
+      const detail = screen.getByRole('region', { name: 'Span details' })
+      const fields = await within(detail).findByRole('table', {
+        name: 'Span fields',
+      })
+      const activity = await within(detail).findByText('old activity')
+      const linkHeader = within(detail).getByText('Links').closest('summary')!
+      const linkSection = linkHeader.closest('details')!
+      if (!linkSection.open) await fireEvent.click(linkHeader)
+      expect(linkSection.open).toBe(true)
+      const rootLink = within(detail).getByRole('link', {
+        name: 'Open root span in trace trace-1',
+      })
+      expect(exports()).toHaveLength(0)
+      navigate('/traces/missing-trace?span=root&log=log-1')
+      await waitFor(() => expect(getTraceView).toHaveBeenCalledTimes(2))
+      expect(within(detail).getByRole('table', { name: 'Span fields' })).toBe(
+        fields
+      )
+      expect(within(detail).getByText('old activity')).toBe(activity)
+      expect(within(detail).queryByText('replacement activity')).toBeNull()
+      expect(within(detail).getByText('· root')).toBeInTheDocument()
+      expect(within(detail).getByText(/Cycle detected:/)).toBeInTheDocument()
+      expect(rootLink).toHaveAttribute('href', '/traces/trace-1?span=root')
+      expect(linkSection.open).toBe(true)
+      expect(
+        within(linkSection).getByText('old link (worker)')
+      ).toBeInTheDocument()
+      expect(
+        within(detail).getByText('Events').closest('summary')
+      ).toHaveTextContent('[2]')
+      await user.click(
+        within(detail).getByRole('button', { name: 'Copy span' })
+      )
+      await waitFor(() => expect(write).toHaveBeenCalledWith(bytes))
+      expect(exports().at(-1)?.[0]).toBe('/export/traces/trace-1?spanId=root')
+      await user.click(screen.getByRole('button', { name: 'Download trace' }))
+      await waitFor(() => expect(createObjectURL).toHaveBeenCalledTimes(1))
+      expect(exports().at(-1)?.[0]).toBe('/export/traces/trace-1')
+      expect(await createObjectURL.mock.calls[0]![0].text()).toBe(bytes)
+      expect(downloads).toEqual(['trace-trace-1.json'])
+      expect(exports()).toHaveLength(2)
+      navigate('/traces/trace-3?span=latest-root')
+      await within(detail).findByText('latest event')
+      await within(detail).findByText('replacement activity')
+      expect(fields.querySelector('[data-field="traceId"]')).toHaveTextContent(
+        'trace-3'
+      )
+      expect(within(detail).queryByText('old activity')).toBeNull()
+      expect(within(detail).queryByText(/Cycle detected:/)).toBeNull()
+      expect(
+        within(detail).getByRole('link', {
+          name: 'Open root span in trace trace-3',
+        })
+      ).toHaveAttribute('href', '/traces/trace-3?span=latest-root')
+      expect(exports()).toHaveLength(2)
+    } finally {
+      fetch.mockRestore()
+      write.mockRestore()
+      click.mockRestore()
+      consoleError.mockRestore()
+      vi.unstubAllGlobals()
+    }
+  })
+
+  describe('retained waterfall with a pending replacement', () => {
+    it.each(['span', 'event', 'log', 'column'] as const)(
+      'selects the displayed trace through its retained %s handler',
+      async action => {
+        const next = deferred<TraceData>()
+        const old = makeTraceData(0)
+        const child = makeSpanNode('child')
+        child.depth = 1
+        child.spanData.parentSpanID = 'root'
+        child.spanData.events = [
+          {
+            name: 'retained event',
+            timestamp: 300_000n,
+            attributes: [],
+            droppedAttributesCount: 0,
+          },
+        ]
+        child.spanData.statusCodeValue = 2
+        child.spanData.statusCode = 'Error'
+        child.spanData.statusMessage = 'retained status'
+        old.spans.push(child)
+        saveColumns([{ source: 'span', key: 'status.message', field: true }])
+        searchTraceSummaries.mockResolvedValue([makeTraceSummary()])
+        getStats.mockResolvedValue(makeStats())
+        getTraceView.mockImplementation((traceID: string) =>
+          traceID === 'trace-1' ? Promise.resolve(old) : next.promise
+        )
+        getSpan.mockImplementation(async (traceID: string, spanID: string) =>
+          traceID === 'trace-1'
+            ? old.spans.find(node => node.spanData.spanID === spanID)!.spanData
+            : makeSpanNode(spanID, traceID).spanData
+        )
+        getTraceLogSummaries.mockImplementation(async (traceID: string) =>
+          traceID === 'trace-1'
+            ? [
+                makeTraceLog({
+                  spanID: 'child',
+                  timestamp: 800_000n,
+                  bodyPreview: 'retained log',
+                }),
+              ]
+            : []
+        )
+        const consoleError = vi
+          .spyOn(console, 'error')
+          .mockImplementation(() => {})
+        setTestUrl('/traces/trace-1?span=root')
         renderWithContexts(TracesPage)
+        const row = await screen.findByRole('row', {
+          name: /^child retained status/,
+        })
+        navigate('/traces/missing-trace?span=root')
+        await waitFor(() => expect(getTraceView).toHaveBeenCalledTimes(2))
+        if (action === 'span') await fireEvent.click(row)
+        else if (action === 'column')
+          await fireEvent.click(
+            within(row).getByRole('button', {
+              name: 'Show span field: status.message in details',
+            })
+          )
+        else
+          await fireEvent.click(
+            within(row).getByRole('button', {
+              name: action === 'event' ? /1 event/ : /1 log/,
+            })
+          )
+        await waitFor(() =>
+          expect(window.location.pathname).toBe('/traces/trace-1')
+        )
+        const query = new URLSearchParams(window.location.search)
+        expect(query.get('span')).toBe('child')
+        expect(query.get('event')).toBe(action === 'event' ? '0' : null)
+        expect(query.get('log')).toBe(action === 'log' ? 'log-1' : null)
         const detail = screen.getByRole('region', { name: 'Span details' })
         const fields = await within(detail).findByRole('table', {
           name: 'Span fields',
         })
-        const activity = await within(detail).findByText('old activity')
-        const linkHeader = within(detail).getByText('Links').closest('summary')!
-        const linkSection = linkHeader.closest('details')!
-        if (!linkSection.open) await fireEvent.click(linkHeader)
-        expect(linkSection.open).toBe(true)
-        const rootLink = within(detail).getByRole('link', {
-          name: 'Open root span in trace trace-1',
-        })
-        expect(exports()).toHaveLength(0)
-        navigate('/traces/missing-trace?span=root&log=log-1')
-        await waitFor(() => expect(getTraceView).toHaveBeenCalledTimes(2))
-        expect(within(detail).getByRole('table', { name: 'Span fields' })).toBe(
-          fields
+        await waitFor(() =>
+          expect(
+            fields.querySelector('[data-field="spanId"]')
+          ).toHaveTextContent('child')
         )
-        expect(within(detail).getByText('old activity')).toBe(activity)
-        expect(within(detail).queryByText('replacement activity')).toBeNull()
-        expect(within(detail).getByText('· root')).toBeInTheDocument()
-        expect(within(detail).getByText(/Cycle detected:/)).toBeInTheDocument()
-        expect(rootLink).toHaveAttribute('href', '/traces/trace-1?span=root')
-        expect(linkSection.open).toBe(true)
-        expect(
-          within(linkSection).getByText('old link (worker)')
-        ).toBeInTheDocument()
-        expect(
-          within(detail).getByText('Events').closest('summary')
-        ).toHaveTextContent('[2]')
-        await user.click(
-          within(detail).getByRole('button', { name: 'Copy span' })
-        )
-        await waitFor(() => expect(write).toHaveBeenCalledWith(bytes))
-        expect(exports().at(-1)?.[0]).toBe('/export/traces/trace-1?spanId=root')
-        await user.click(screen.getByRole('button', { name: 'Download trace' }))
-        await waitFor(() => expect(createObjectURL).toHaveBeenCalledTimes(1))
-        expect(exports().at(-1)?.[0]).toBe('/export/traces/trace-1')
-        expect(await createObjectURL.mock.calls[0]![0].text()).toBe(bytes)
-        expect(downloads).toEqual(['trace-trace-1.json'])
-        expect(exports()).toHaveLength(2)
-        navigate('/traces/trace-3?span=latest-root')
-        await within(detail).findByText('latest event')
-        await within(detail).findByText('replacement activity')
-        expect(
-          fields.querySelector('[data-field="traceId"]')
-        ).toHaveTextContent('trace-3')
-        expect(within(detail).queryByText('old activity')).toBeNull()
-        expect(within(detail).queryByText(/Cycle detected:/)).toBeNull()
-        expect(
-          within(detail).getByRole('link', {
-            name: 'Open root span in trace trace-3',
-          })
-        ).toHaveAttribute('href', '/traces/trace-3?span=latest-root')
-        expect(exports()).toHaveLength(2)
-      } finally {
-        fetch.mockRestore()
-        write.mockRestore()
-        click.mockRestore()
-        consoleError.mockRestore()
-        vi.unstubAllGlobals()
-      }
-    }
-  )
-
-  describe.each(['pending'] as const)(
-    'retained waterfall with a %s replacement',
-    _outcome => {
-      it.each(['span', 'event', 'log', 'column'] as const)(
-        'selects the displayed trace through its retained %s handler',
-        async action => {
-          const next = deferred<TraceData>()
-          const old = makeTraceData(0)
-          const child = makeSpanNode('child')
-          child.depth = 1
-          child.spanData.parentSpanID = 'root'
-          child.spanData.events = [
-            {
-              name: 'retained event',
-              timestamp: 300_000n,
-              attributes: [],
-              droppedAttributesCount: 0,
-            },
-          ]
-          child.spanData.statusCodeValue = 2
-          child.spanData.statusCode = 'Error'
-          child.spanData.statusMessage = 'retained status'
-          old.spans.push(child)
-          saveColumns([{ source: 'span', key: 'status.message', field: true }])
-          searchTraceSummaries.mockResolvedValue([makeTraceSummary()])
-          getStats.mockResolvedValue(makeStats())
-          getTraceView.mockImplementation((traceID: string) =>
-            traceID === 'trace-1' ? Promise.resolve(old) : next.promise
-          )
-          getSpan.mockImplementation(async (traceID: string, spanID: string) =>
-            traceID === 'trace-1'
-              ? old.spans.find(node => node.spanData.spanID === spanID)!
-                  .spanData
-              : makeSpanNode(spanID, traceID).spanData
-          )
-          getTraceLogSummaries.mockImplementation(async (traceID: string) =>
-            traceID === 'trace-1'
-              ? [
-                  makeTraceLog({
-                    spanID: 'child',
-                    timestamp: 800_000n,
-                    bodyPreview: 'retained log',
-                  }),
-                ]
-              : []
-          )
-          const consoleError = vi
-            .spyOn(console, 'error')
-            .mockImplementation(() => {})
-          setTestUrl('/traces/trace-1?span=root')
-          renderWithContexts(TracesPage)
-          const row = await screen.findByRole('row', {
-            name: /^child retained status/,
-          })
-          navigate('/traces/missing-trace?span=root')
-          await waitFor(() => expect(getTraceView).toHaveBeenCalledTimes(2))
-          if (action === 'span') await fireEvent.click(row)
-          else if (action === 'column')
-            await fireEvent.click(
-              within(row).getByRole('button', {
-                name: 'Show span field: status.message in details',
-              })
-            )
-          else
-            await fireEvent.click(
-              within(row).getByRole('button', {
-                name: action === 'event' ? /1 event/ : /1 log/,
-              })
-            )
-          await waitFor(() =>
-            expect(window.location.pathname).toBe('/traces/trace-1')
-          )
-          const query = new URLSearchParams(window.location.search)
-          expect(query.get('span')).toBe('child')
-          expect(query.get('event')).toBe(action === 'event' ? '0' : null)
-          expect(query.get('log')).toBe(action === 'log' ? 'log-1' : null)
-          const detail = screen.getByRole('region', { name: 'Span details' })
-          const fields = await within(detail).findByRole('table', {
-            name: 'Span fields',
-          })
+        if (action === 'column')
           await waitFor(() =>
             expect(
-              fields.querySelector('[data-field="spanId"]')
-            ).toHaveTextContent('child')
+              fields.querySelector('[data-field="status.message"]')
+            ).toHaveClass('detail-property--revealed')
           )
-          if (action === 'column')
-            await waitFor(() =>
-              expect(
-                fields.querySelector('[data-field="status.message"]')
-              ).toHaveClass('detail-property--revealed')
-            )
-          expect(
-            screen.queryByText('Could not load the selected trace.')
-          ).toBeNull()
-          expect(getSpan.mock.calls.at(-1)?.slice(0, 2)).toEqual([
-            'trace-1',
-            'child',
-          ])
-          consoleError.mockRestore()
-        }
-      )
-    }
-  )
+        expect(
+          screen.queryByText('Could not load the selected trace.')
+        ).toBeNull()
+        expect(getSpan.mock.calls.at(-1)?.slice(0, 2)).toEqual([
+          'trace-1',
+          'child',
+        ])
+        consoleError.mockRestore()
+      }
+    )
+  })
 
   it.each(['success', 'failure'] as const)(
     'ignores a late unmounted tree/log %s, including URL writes',

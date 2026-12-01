@@ -42,6 +42,9 @@
   }: Props = $props()
   const detailViewID = $props.id()
   let rawLog = $state.raw<LogData>()
+  $effect.pre(() => {
+    if (!log) rawLog = undefined
+  })
   const actionLog = $derived(detailView === 'raw' ? (rawLog ?? log) : log)
   const exportURL = $derived(
     log ? `/export/logs/${encodeURIComponent(log.logRef)}` : ''

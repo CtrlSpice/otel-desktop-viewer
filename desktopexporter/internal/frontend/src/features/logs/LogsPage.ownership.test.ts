@@ -368,6 +368,50 @@ it('clears the previous log details when switching to a different log fails', as
   expect(screen.queryByRole('button', { name: 'Copy log' })).toBeNull()
 })
 
+it('retains log details across a failed refresh without flashing blank when switching to a pending log, and clears Raw JSON actions on failed switch', async () => {
+  await mount()
+  const fetch = vi.fn<(url: string) => Promise<Response>>(
+    async () =>
+      new Response('{"body":"raw-A"}', {
+        headers: { 'Content-Type': 'application/json' },
+      })
+  )
+  vi.stubGlobal('fetch', fetch)
+  await fireEvent.click(screen.getByRole('tab', { name: 'JSON' }))
+  await waitFor(() =>
+    expect(fetch).toHaveBeenCalledWith(
+      '/export/logs/A',
+      expect.objectContaining({ signal: expect.any(AbortSignal) })
+    )
+  )
+
+  api.getLog.mockRejectedValueOnce(new Error('refresh-A-failed'))
+  await fireEvent.click(screen.getByRole('button', { name: 'Refresh' }))
+  await waitFor(() =>
+    expect(screen.getByText('Error: refresh-A-failed')).toBeInTheDocument()
+  )
+  expect(screen.getByRole('button', { name: 'Copy log' })).toBeInTheDocument()
+  expect(
+    screen.getByRole('button', { name: 'Download log' })
+  ).toBeInTheDocument()
+
+  const b = deferred()
+  api.getLog.mockReturnValueOnce(b.promise)
+  await act(() => navigateToItem('logs', 'B'))
+  expect(screen.queryByText('Error: refresh-A-failed')).toBeNull()
+  expect(screen.getByRole('button', { name: 'Copy log' })).toBeInTheDocument()
+  expect(
+    screen.getByRole('button', { name: 'Download log' })
+  ).toBeInTheDocument()
+
+  b.reject(new Error('B-raw-failed'))
+  await waitFor(() =>
+    expect(screen.getByText('Error: B-raw-failed')).toBeInTheDocument()
+  )
+  expect(screen.queryByRole('button', { name: 'Copy log' })).toBeNull()
+  expect(screen.queryByRole('button', { name: 'Download log' })).toBeNull()
+})
+
 it('failed time replacement keeps the displayed unbounded window for paging', async () => {
   await mount()
   const replacement = deferred()

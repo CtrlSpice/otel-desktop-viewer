@@ -241,7 +241,7 @@ test('log selection retains the inspector, delays loading feedback and rejects s
   await expect(page.getByText('Loading selected log…')).toHaveCount(0)
 })
 
-test('a failed log replacement keeps the displayed record and its Download target until refresh recovers', async ({
+test('a failed log replacement clears the previous record and its Download target until refresh recovers', async ({
   page,
 }) => {
   const detail = page.getByRole('table', { name: 'Log fields' })
@@ -266,17 +266,11 @@ test('a failed log replacement keeps the displayed record and its Download targe
   await expect(page.getByRole('alert')).toContainText(
     'Record temporarily unavailable'
   )
-  await expect(detail).toContainText('Full body 0: exact retained text')
+  await expect(detail).toHaveCount(0)
+  await expect(
+    page.getByRole('button', { name: 'Download log', exact: true })
+  ).toHaveCount(0)
   await expect(page.getByText('Loading selected log…')).toHaveCount(0)
-  const exported: string[] = []
-  await page.route('**/export/logs/**', async route => {
-    exported.push(new URL(route.request().url()).pathname)
-    await route.fulfill({ json: {} })
-  })
-  const download = page.waitForEvent('download')
-  await page.getByRole('button', { name: 'Download log', exact: true }).click()
-  await download
-  expect(exported).toEqual([`/export/logs/${firstID}`])
   fail = false
   await page.getByRole('button', { name: 'Refresh', exact: true }).click()
   await expect(detail).toContainText('Full body 1: exact retained text')

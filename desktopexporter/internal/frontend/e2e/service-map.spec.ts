@@ -199,11 +199,15 @@ test('Copy uses the displayed child and cancels old completion when new evidence
     const store = page.getByRole('button', { name: /^api → store:/ })
     await store.focus()
     await store.press('Enter')
+    await expect(copy).toHaveAttribute('aria-busy', 'true')
     await h.fail('connection-spans', 1)
     await expect(
       page.getByRole('region', { name: 'Home details' }).getByRole('alert')
     ).toBeVisible()
-    await expect(copy).toHaveAttribute('aria-busy', 'true')
+    await expect(copy).toHaveAttribute('aria-busy', 'false')
+    await expect(
+      page.getByRole('link', { name: /worker evidence/ })
+    ).toHaveCount(0)
     await page
       .getByRole('region', { name: 'Home details' })
       .getByRole('button', { name: 'Retry', exact: true })
