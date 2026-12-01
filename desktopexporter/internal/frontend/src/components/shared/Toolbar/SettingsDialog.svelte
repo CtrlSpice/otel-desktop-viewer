@@ -1020,7 +1020,7 @@
     inset: 0;
     margin: auto;
     padding: 0;
-    width: min(38rem, calc(100vw - 2rem));
+    width: min(41rem, calc(100vw - 2rem));
     max-width: calc(100vw - 2rem);
     height: fit-content;
     max-height: min(44rem, calc(100dvh - 2rem));
