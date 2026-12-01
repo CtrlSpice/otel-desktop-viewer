@@ -113,6 +113,7 @@
 
   onDestroy(
     changes.subscribeSession(() => {
+      routeContext.traceSelections.clear()
       importNavigation.cancel()
       importer.cancel()
       localImportFailures = []

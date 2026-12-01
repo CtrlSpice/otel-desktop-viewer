@@ -17,6 +17,7 @@ import {
   navigateToItem,
   signalIdFromPath,
   type HistoryMode,
+  type ItemQueryPatch,
   type SignalName,
 } from '@/route'
 import type { SearchEditorAPI } from '@/components/shared/Search/search-editor-api'
@@ -26,6 +27,7 @@ export type SortDirection = 'asc' | 'desc'
 export type SignalListPageOptions<TItem, TSortColumn extends string> = {
   signal: SignalName
   getItemID: (item: TItem) => string
+  itemQueryFor?: (id: string) => ItemQueryPatch | undefined
   fetchList: (signal: AbortSignal) => Promise<TItem[]>
   compare: (
     a: TItem,
@@ -166,7 +168,7 @@ export function createSignalListPage<TItem, TSortColumn extends string>(
       const fallback =
         sortedItems[resolveFallbackIndex(lastValidIndex, sortedItems.length)]
       if (fallback) {
-        navigateToItem(opts.signal, opts.getItemID(fallback), 'replace')
+        selectItem(opts.getItemID(fallback), 'replace')
       }
     } else if (id) {
       navigateToItem(opts.signal, null, 'replace')
@@ -218,24 +220,24 @@ export function createSignalListPage<TItem, TSortColumn extends string>(
   }
 
   function selectItem(id: string, mode: HistoryMode = 'push') {
-    navigateToItem(opts.signal, id, mode)
+    navigateToItem(opts.signal, id, mode, opts.itemQueryFor?.(id))
   }
 
   function selectByOffset(delta: number) {
     const target = clampNavTargetIndex(selectedIndex, delta, sortedItems.length)
     if (target < 0 || target === selectedIndex) return
     const next = sortedItems[target]
-    if (next) navigateToItem(opts.signal, opts.getItemID(next), 'replace')
+    if (next) selectItem(opts.getItemID(next), 'replace')
   }
 
   function selectFirst() {
     const first = sortedItems[0]
-    if (first) navigateToItem(opts.signal, opts.getItemID(first), 'replace')
+    if (first) selectItem(opts.getItemID(first), 'replace')
   }
 
   function selectLast() {
     const last = sortedItems[sortedItems.length - 1]
-    if (last) navigateToItem(opts.signal, opts.getItemID(last), 'replace')
+    if (last) selectItem(opts.getItemID(last), 'replace')
   }
 
   function handleRefresh() {
