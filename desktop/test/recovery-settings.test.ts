@@ -137,6 +137,50 @@ test('mergeStartupPortsIntoSettingsJson preserves valid fields and drops invalid
     httpPort: 14318,
     grpcPort: 14317,
   })
+
+  // Preserves valid non-canonical IPv6, underscore host, and bare byte integer sizes
+  const validEdgeCases = JSON.parse(
+    mergeStartupPortsIntoSettingsJson(
+      JSON.stringify({
+        host: ' 2001:0db8::1 ',
+        dbMaxSize: '104857600',
+        selfTelemetryEndpoint: 'otel_collector:4318',
+      }),
+      { browserPort: 8099, httpPort: 14318, grpcPort: 14317 }
+    )
+  ) as Record<string, unknown>
+  assert.deepEqual(validEdgeCases, {
+    host: '2001:0db8::1',
+    dbMaxSize: '104857600',
+    selfTelemetryEndpoint: 'otel_collector:4318',
+    browserPort: 8099,
+    httpPort: 14318,
+    grpcPort: 14317,
+  })
+
+  // Drops values Go's internal/settings rejects on startup
+  for (const invalidCase of [
+    { dbMaxSize: '1.5GB' },
+    { dbMaxSize: '512MiB' },
+    { dbMaxSize: '9999999999TB' },
+    { selfTelemetryEndpoint: 'http://localhost:4318/v1/traces' },
+    { selfTelemetryEndpoint: 'localhost:0' },
+    { selfTelemetryEndpoint: 'http://user:pass@localhost:4318' },
+    { selfTelemetryEndpoint: 'http://localhost:' },
+  ]) {
+    const cleaned = JSON.parse(
+      mergeStartupPortsIntoSettingsJson(JSON.stringify(invalidCase), {
+        browserPort: 8099,
+        httpPort: 14318,
+        grpcPort: 14317,
+      })
+    ) as Record<string, unknown>
+    assert.deepEqual(cleaned, {
+      browserPort: 8099,
+      httpPort: 14318,
+      grpcPort: 14317,
+    })
+  }
 })
 
 test('hasPortCliFlag detects explicit port flags', () => {

@@ -41,8 +41,46 @@ export const DEFAULT_STARTUP_PORTS: Readonly<StartupPorts> = {
 
 const PORT_MIN = 1
 const PORT_MAX = 65535
-const DB_MAX_SIZE_RE = /^(?:0|\d+(?:\.\d+)?\s*(?:[kmgtpe]i?b?|b))$/i
-const VALID_HOSTNAME_RE = /^[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?$/i
+const MAX_INT64 = (1n << 63n) - 1n
+const DB_MAX_SIZE_RE = /^(\d+)\s*(B|KB|MB|GB|TB)?$/i
+const INVALID_HOST_CHARS_RE = /[?%/@#[\]\\<>"`{}|^]/
+
+function hasWhitespaceOrControl(value: string): boolean {
+  for (const ch of value) {
+    const code = ch.charCodeAt(0)
+    if (code <= 0x1f || code === 0x7f) {
+      return true
+    }
+  }
+  return /\s/.test(value)
+}
+
+function sizeMultiplier(unit: string): bigint {
+  switch (unit) {
+    case 'KB':
+      return 1n << 10n
+    case 'MB':
+      return 1n << 20n
+    case 'GB':
+      return 1n << 30n
+    case 'TB':
+      return 1n << 40n
+    default:
+      return 1n
+  }
+}
+
+function parsePortString(raw: string): number | null {
+  const trimmed = raw.trim()
+  if (!/^\d+$/.test(trimmed)) {
+    return null
+  }
+  const value = Number(trimmed)
+  if (!Number.isInteger(value) || value < PORT_MIN || value > PORT_MAX) {
+    return null
+  }
+  return value
+}
 
 function isPlainObject(value: unknown): value is object {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
@@ -69,22 +107,23 @@ function isValidSavedHost(value: unknown): value is string {
   if (!isStringValue(value)) {
     return false
   }
-  const trimmed = value.trim()
-  if (!trimmed || trimmed !== value || /\s/.test(trimmed)) {
+  const host = value.trim()
+  if (
+    !host ||
+    hasWhitespaceOrControl(host) ||
+    INVALID_HOST_CHARS_RE.test(host)
+  ) {
     return false
   }
-  if (trimmed.includes('://') || trimmed.includes('/')) {
-    return false
-  }
-  if (trimmed.includes(':')) {
+  if (host.includes(':')) {
     try {
-      const parsed = new URL(`http://[${trimmed}]`)
-      return parsed.hostname === `[${trimmed.toLowerCase()}]`
+      const parsed = new URL(`http://[${host}]`)
+      return parsed.port === ''
     } catch {
       return false
     }
   }
-  return VALID_HOSTNAME_RE.test(trimmed)
+  return true
 }
 
 function isValidSavedDbMaxSize(value: unknown): value is string {
@@ -92,7 +131,13 @@ function isValidSavedDbMaxSize(value: unknown): value is string {
     return false
   }
   const trimmed = value.trim()
-  return trimmed !== '' && DB_MAX_SIZE_RE.test(trimmed)
+  const match = DB_MAX_SIZE_RE.exec(trimmed)
+  if (!match || !match[1]) {
+    return false
+  }
+  const amount = BigInt(match[1])
+  const unit = (match[2] ?? 'B').toUpperCase()
+  return amount * sizeMultiplier(unit) <= MAX_INT64
 }
 
 function isValidSavedSelfTelemetryEndpoint(value: unknown): value is string {
@@ -103,20 +148,77 @@ function isValidSavedSelfTelemetryEndpoint(value: unknown): value is string {
   if (trimmed === '') {
     return true
   }
+  if (
+    hasWhitespaceOrControl(trimmed) ||
+    trimmed.includes('#') ||
+    trimmed.includes('%') ||
+    trimmed.includes('\\')
+  ) {
+    return false
+  }
   if (trimmed.includes('://')) {
+    let parsed: URL
     try {
-      const parsed = new URL(trimmed)
-      return (
-        (parsed.protocol === 'http:' || parsed.protocol === 'https:') &&
-        parsed.hostname !== ''
-      )
+      parsed = new URL(trimmed)
     } catch {
       return false
     }
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      return false
+    }
+    const afterScheme = trimmed.slice(trimmed.indexOf('://') + 3)
+    const authority = afterScheme.split(/[/?#]/, 1)[0] ?? ''
+    if (
+      authority.includes('@') ||
+      parsed.username ||
+      parsed.password ||
+      parsed.search ||
+      parsed.hash ||
+      afterScheme.includes('?') ||
+      (parsed.pathname !== '' && parsed.pathname !== '/') ||
+      authority.endsWith(':')
+    ) {
+      return false
+    }
+    const hostname =
+      parsed.hostname.startsWith('[') && parsed.hostname.endsWith(']')
+        ? parsed.hostname.slice(1, -1)
+        : parsed.hostname
+    if (!hostname || !isValidSavedHost(hostname)) {
+      return false
+    }
+    if (parsed.port !== '' && parsePortString(parsed.port) === null) {
+      return false
+    }
+    return true
+  }
+
+  let hostPart = ''
+  let portPart = ''
+  if (trimmed.startsWith('[')) {
+    const closing = trimmed.indexOf(']')
+    if (closing <= 1 || trimmed[closing + 1] !== ':') {
+      return false
+    }
+    hostPart = trimmed.slice(1, closing)
+    portPart = trimmed.slice(closing + 2)
+    if (!hostPart.includes(':')) {
+      return false
+    }
+  } else {
+    const colon = trimmed.indexOf(':')
+    if (colon <= 0 || trimmed.indexOf(':', colon + 1) !== -1) {
+      return false
+    }
+    hostPart = trimmed.slice(0, colon)
+    portPart = trimmed.slice(colon + 1)
+  }
+  if (!isValidSavedHost(hostPart) || parsePortString(portPart) === null) {
+    return false
   }
   try {
-    const parsed = new URL(`http://${trimmed}`)
-    return parsed.hostname !== '' && parsed.port !== ''
+    new URL(`http://${trimmed}`)
+    return true
   } catch {
     return false
   }
@@ -133,7 +235,7 @@ function parseSavedSettingsFile(rawJson: string | null): SavedSettingsFile {
     }
     const result: SavedSettingsFile = {}
     if ('host' in parsed && isValidSavedHost(parsed.host)) {
-      result.host = parsed.host
+      result.host = parsed.host.trim()
     }
     if ('browserPort' in parsed && isValidPort(parsed.browserPort)) {
       result.browserPort = parsed.browserPort
@@ -148,13 +250,13 @@ function parseSavedSettingsFile(rawJson: string | null): SavedSettingsFile {
       result.openBrowser = parsed.openBrowser
     }
     if ('dbMaxSize' in parsed && isValidSavedDbMaxSize(parsed.dbMaxSize)) {
-      result.dbMaxSize = parsed.dbMaxSize
+      result.dbMaxSize = parsed.dbMaxSize.trim()
     }
     if (
       'selfTelemetryEndpoint' in parsed &&
       isValidSavedSelfTelemetryEndpoint(parsed.selfTelemetryEndpoint)
     ) {
-      result.selfTelemetryEndpoint = parsed.selfTelemetryEndpoint
+      result.selfTelemetryEndpoint = parsed.selfTelemetryEndpoint.trim()
     }
     return result
   } catch {
