@@ -236,3 +236,31 @@ it.each(['query', 'time range'])(
     expect(view.getByRole('link', { name: /original evidence/ })).toBe(link)
   }
 )
+
+it('clears the previous service map graph when the new scope returns zero services', async () => {
+  const { view, list, connections } = mountServiceMap()
+  list[0].resolve({
+    items: [api, worker],
+    truncated: false,
+    totals: { home: 2, traces: 3, metrics: 1, logs: 2 },
+  })
+  await waitFor(() => expect(connections).toHaveLength(2))
+  for (const request of connections) {
+    request.resolve({ items: [edge()], truncated: false })
+  }
+  await view.findByRole('button', { name: /api → worker: 1 / })
+
+  navigate('/?start=3000&end=4000')
+  await waitFor(() => expect(list).toHaveLength(2))
+  list[1].resolve({
+    items: [],
+    truncated: false,
+    totals: { home: 0, traces: 0, metrics: 0, logs: 0 },
+  })
+
+  await waitFor(() => {
+    expect(view.queryByRole('button', { name: /api → worker: 1 / })).toBeNull()
+    expect(view.queryByRole('button', { name: /^api· test / })).toBeNull()
+  })
+  expect(view.getByText(/0 services · 0 connections/)).toBeInTheDocument()
+})
