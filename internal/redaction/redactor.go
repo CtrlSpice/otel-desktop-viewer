@@ -3,12 +3,109 @@ package redaction
 import (
 	"fmt"
 	"regexp"
+	"regexp/syntax"
+	"strings"
+	"unicode/utf8"
 
 	"go.opentelemetry.io/collector/pdata/pcommon"
 	"go.opentelemetry.io/collector/pdata/plog"
 	"go.opentelemetry.io/collector/pdata/pmetric"
 	"go.opentelemetry.io/collector/pdata/ptrace"
 )
+
+const (
+	// MaxCustomPatterns bounds the number of user-supplied patterns per list.
+	MaxCustomPatterns = 64
+
+	// MaxCustomPatternLength bounds the UTF-8 byte length of a single pattern.
+	MaxCustomPatternLength = 256
+)
+
+// ValidateCustomPatterns checks a slice of user-configured redaction patterns.
+func ValidateCustomPatterns(field string, patterns []string) error {
+	if len(patterns) > MaxCustomPatterns {
+		return fmt.Errorf("%s cannot exceed %d patterns", field, MaxCustomPatterns)
+	}
+	for i, expr := range patterns {
+		if err := ValidateCustomPattern(expr); err != nil {
+			return fmt.Errorf("%s[%d]: %w", field, i, err)
+		}
+	}
+	return nil
+}
+
+// ValidateCustomPattern checks that a user-configured regular expression is
+// non-empty, single-line UTF-8, bounded, valid RE2, and does not match empty text.
+func ValidateCustomPattern(expr string) error {
+	if !utf8.ValidString(expr) {
+		return fmt.Errorf("pattern must be valid UTF-8")
+	}
+	for _, r := range expr {
+		if r < 0x20 || r == 0x7f {
+			return fmt.Errorf("pattern cannot contain newlines or control characters")
+		}
+	}
+	trimmed := strings.TrimSpace(expr)
+	if trimmed == "" {
+		return fmt.Errorf("pattern cannot be empty")
+	}
+	if len(trimmed) > MaxCustomPatternLength {
+		return fmt.Errorf("pattern exceeds %d characters", MaxCustomPatternLength)
+	}
+	parsed, err := syntax.Parse(trimmed, syntax.Perl)
+	if err != nil {
+		if strings.Contains(trimmed, `\`) && strings.Contains(err.Error(), "escape") {
+			return fmt.Errorf("invalid regular expression %q: %w (double backslashes as \\\\ for literal paths)", trimmed, err)
+		}
+		return fmt.Errorf("invalid regular expression %q: %w", trimmed, err)
+	}
+	if canMatchZeroLength(parsed.Simplify()) {
+		return fmt.Errorf("pattern %q matches empty text and would mask every value", trimmed)
+	}
+	if _, err := regexp.Compile(trimmed); err != nil {
+		return fmt.Errorf("invalid regular expression %q: %w", trimmed, err)
+	}
+	return nil
+}
+
+func canMatchZeroLength(re *syntax.Regexp) bool {
+	switch re.Op {
+	case syntax.OpEmptyMatch,
+		syntax.OpBeginLine,
+		syntax.OpEndLine,
+		syntax.OpBeginText,
+		syntax.OpEndText,
+		syntax.OpWordBoundary,
+		syntax.OpNoWordBoundary,
+		syntax.OpStar,
+		syntax.OpQuest:
+		return true
+	case syntax.OpLiteral:
+		return len(re.Rune) == 0
+	case syntax.OpCharClass, syntax.OpAnyCharNotNL, syntax.OpAnyChar, syntax.OpNoMatch:
+		return false
+	case syntax.OpCapture, syntax.OpPlus:
+		return len(re.Sub) == 0 || canMatchZeroLength(re.Sub[0])
+	case syntax.OpRepeat:
+		return re.Min <= 0 || len(re.Sub) == 0 || canMatchZeroLength(re.Sub[0])
+	case syntax.OpConcat:
+		for _, sub := range re.Sub {
+			if !canMatchZeroLength(sub) {
+				return false
+			}
+		}
+		return true
+	case syntax.OpAlternate:
+		for _, sub := range re.Sub {
+			if canMatchZeroLength(sub) {
+				return true
+			}
+		}
+		return false
+	default:
+		return false
+	}
+}
 
 // Config defines key and value regular expressions for secret masking.
 type Config struct {

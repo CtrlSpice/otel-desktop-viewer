@@ -168,7 +168,11 @@ func TestCollectorURIsResolve(t *testing.T) {
 			OpenBrowser:           settings.SourceFile,
 			DBMaxSize:             settings.SourceDefault,
 			SelfTelemetryEndpoint: settings.SourceFlag,
+			BlockedKeyPatterns:    settings.SourceFile,
+			BlockedValues:         settings.SourceFlag,
 		}
+		o.BlockedKeyPatterns = []string{`(?i)^customer_id$`, `^${NOT_ENV}$$`}
+		o.BlockedValues = []string{`/Users/moya`, `\bacme_[0-9]{1,4}$`}
 		cfg, err := resolveConfig(t, o)
 		require.NoError(t, err)
 		require.NoError(t, cfg.Validate())
@@ -177,6 +181,8 @@ func TestCollectorURIsResolve(t *testing.T) {
 		require.NotNil(t, ext.OpenBrowser)
 		assert.False(t, *ext.OpenBrowser)
 		assert.Equal(t, "http://localhost:4327", ext.SelfTelemetryEndpoint)
+		assert.Equal(t, o.BlockedKeyPatterns, ext.BlockedKeyPatterns)
+		assert.Equal(t, o.BlockedValues, ext.BlockedValues)
 		assert.Equal(t, o.SettingSources.ToMap(), ext.SettingSources)
 	})
 

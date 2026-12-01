@@ -45,6 +45,11 @@ test('buildCollectorArgs forwards explicit viewer flags in both = and space-sepa
     '--db',
     '/tmp/trace=1.duckdb',
     '--db-max-size=500MB',
+    '--redact-key-pattern',
+    '(?i)^customer_id$',
+    '--redact-value-pattern',
+    '-secret-token-',
+    '--redact-value-pattern=/Users/moya',
   ])
   assert.deepEqual(args, [
     '--open-browser=false',
@@ -57,6 +62,9 @@ test('buildCollectorArgs forwards explicit viewer flags in both = and space-sepa
     '--db',
     '/tmp/trace=1.duckdb',
     '--db-max-size=500MB',
+    '--redact-key-pattern=(?i)^customer_id$',
+    '--redact-value-pattern=-secret-token-',
+    '--redact-value-pattern=/Users/moya',
   ])
 })
 
@@ -65,6 +73,10 @@ test('buildCollectorArgs rejects out-of-range ports and unknown flags', () => {
   assert.throws(() => buildCollectorArgs(['--http', '70000']), /Invalid port/)
   assert.throws(() => buildCollectorArgs(['--grpc', 'abc']), /Invalid port/)
   assert.throws(() => buildCollectorArgs(['--db']), /Missing value/)
+  assert.throws(
+    () => buildCollectorArgs(['--redact-key-pattern', '--browser-port']),
+    /Missing value/
+  )
   assert.throws(
     () => buildCollectorArgs(['--unknown-flag=1']),
     /Unsupported desktop launch flag/

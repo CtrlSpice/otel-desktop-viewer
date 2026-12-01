@@ -1,15 +1,21 @@
 package redaction
 
 import (
+	"context"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.opentelemetry.io/collector/component"
+	"go.opentelemetry.io/collector/component/componenttest"
+	"go.opentelemetry.io/collector/consumer/consumertest"
 	"go.opentelemetry.io/collector/pdata/pcommon"
 	"go.opentelemetry.io/collector/pdata/plog"
 	"go.opentelemetry.io/collector/pdata/pmetric"
 	"go.opentelemetry.io/collector/pdata/ptrace"
+	"go.opentelemetry.io/collector/processor"
 )
 
 func TestDefaultRedactorMasksSecretPatterns(t *testing.T) {
@@ -221,4 +227,127 @@ func TestNilRedactorAndInvalidConfigs(t *testing.T) {
 	require.Error(t, err)
 	_, err = compileProcessorConfig(struct{}{})
 	require.Error(t, err)
+}
+
+type stubRedactorHost struct {
+	component.Host
+	ext map[component.ID]component.Component
+}
+
+func (h stubRedactorHost) GetExtensions() map[component.ID]component.Component {
+	return h.ext
+}
+
+type stubRedactorExtension struct {
+	component.Component
+	ptr *atomic.Pointer[Redactor]
+}
+
+func (e stubRedactorExtension) Redactor() *Redactor {
+	return e.ptr.Load()
+}
+
+func TestWithCustomRulesValidationAndHotSwap(t *testing.T) {
+	base, err := Default()
+	require.NoError(t, err)
+	same, err := WithCustomRules(nil, nil)
+	require.NoError(t, err)
+	assert.Same(t, base, same)
+
+	custom, err := WithCustomRules(
+		[]string{`(?i)^customer_id$`},
+		[]string{`/Users/moya`, `\bacme_live_[A-Za-z0-9]{8,}`},
+	)
+	require.NoError(t, err)
+
+	attrs := pcommon.NewMap()
+	attrs.PutStr("customer_id", "48219")
+	attrs.PutStr("api_key", "built-in-still-active")
+	attrs.PutStr("note", "path=/Users/moya/db id=acme_live_AbCd1234EfGh")
+	custom.redactMap(attrs)
+	assert.Equal(t, mask, attrs.AsRaw()["customer_id"])
+	assert.Equal(t, mask, attrs.AsRaw()["api_key"])
+	assert.Equal(t, "path=****/db id=****", attrs.AsRaw()["note"])
+
+	for _, good := range []string{
+		`Bearer\s+\S+`,
+		`(?P<id>secret_[0-9]+)`,
+		`(?<id>secret_[0-9]+)`,
+		`(?U:BEGIN.+END)`,
+		`(?i)(?m)secret`,
+		`prefix_(?i)secret`,
+		`\x{41}+`,
+		`\QC:\Users\moya\E`,
+		`token_end\z`,
+	} {
+		require.NoError(t, ValidateCustomPattern(good), "expected %q to be valid", good)
+	}
+
+	for _, bad := range []struct {
+		name string
+		expr string
+		want string
+	}{
+		{name: "empty", expr: "   ", want: "cannot be empty"},
+		{name: "newline", expr: "foo\nbar", want: "control characters"},
+		{name: "invalid utf8", expr: string([]byte{0xff}), want: "UTF-8"},
+		{name: "too long", expr: strings.Repeat("a", MaxCustomPatternLength+1), want: "exceeds"},
+		{name: "empty match wildcard", expr: ".*", want: "matches empty text"},
+		{name: "empty match anchor", expr: "^", want: "matches empty text"},
+		{name: "empty match optional", expr: "(foo)?", want: "matches empty text"},
+		{name: "empty match word boundary", expr: `\b`, want: "matches empty text"},
+		{name: "empty match anchored word boundary", expr: `^\b$`, want: "matches empty text"},
+		{name: "empty match alternate word boundary", expr: `secret|\b`, want: "matches empty text"},
+		{name: "empty match alternate optional", expr: `a|(b)?`, want: "matches empty text"},
+		{name: "empty match literal quote", expr: `\Q\E`, want: "matches empty text"},
+		{name: "empty match bare flags", expr: `(?i)`, want: "matches empty text"},
+		{name: "empty match end text", expr: `\z`, want: "matches empty text"},
+		{name: "windows backslash escape", expr: `C:\Users\moya`, want: `double backslashes`},
+		{name: "unclosed group", expr: "(abc", want: "invalid regular expression"},
+	} {
+		t.Run(bad.name, func(t *testing.T) {
+			err := ValidateCustomPattern(bad.expr)
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), bad.want)
+		})
+	}
+
+	tooMany := make([]string, MaxCustomPatterns+1)
+	for i := range tooMany {
+		tooMany[i] = "rule"
+	}
+	require.ErrorContains(t, ValidateCustomPatterns("blockedValues", tooMany), "cannot exceed")
+
+	// Processor swaps live when a Provider extension updates its atomic Redactor.
+	var live atomic.Pointer[Redactor]
+	live.Store(base)
+	host := stubRedactorHost{
+		Host: componenttest.NewNopHost(),
+		ext: map[component.ID]component.Component{
+			component.MustNewID("duckdb"): stubRedactorExtension{ptr: &live},
+		},
+	}
+	sink := &consumertest.LogsSink{}
+	factory := NewFactory()
+	lp, err := factory.CreateLogs(
+		context.Background(),
+		processor.Settings{ID: component.MustNewID("redaction"), TelemetrySettings: componenttest.NewNopTelemetrySettings()},
+		createDefaultConfig(),
+		sink,
+	)
+	require.NoError(t, err)
+	require.NoError(t, lp.Start(context.Background(), host))
+	t.Cleanup(func() { require.NoError(t, lp.Shutdown(context.Background())) })
+
+	sendLog := func(body string) string {
+		ld := plog.NewLogs()
+		ld.ResourceLogs().AppendEmpty().ScopeLogs().AppendEmpty().LogRecords().AppendEmpty().Body().SetStr(body)
+		require.NoError(t, lp.ConsumeLogs(context.Background(), ld))
+		all := sink.AllLogs()
+		return all[len(all)-1].ResourceLogs().At(0).ScopeLogs().At(0).LogRecords().At(0).Body().Str()
+	}
+
+	assert.Equal(t, "opened /Users/moya/secret", sendLog("opened /Users/moya/secret"))
+	live.Store(custom)
+	assert.Equal(t, "opened ****/secret", sendLog("opened /Users/moya/secret"))
 }

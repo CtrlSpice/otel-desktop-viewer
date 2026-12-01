@@ -4,6 +4,7 @@ import type {
   SettingsSnapshot,
   SettingsValues,
 } from '@/types/api-types'
+import { validateGoRe2Pattern } from './re2-pattern'
 
 export type StorageUnit = 'MB' | 'GB' | 'TB'
 
@@ -28,6 +29,8 @@ export type SettingsDraft = {
   dbMaxSizeUnit: StorageUnit
   selfTelemetryEnabled: boolean
   selfTelemetryEndpoint: string
+  blockedKeyPatterns: string
+  blockedValues: string
 }
 
 export type SettingValidationErrors = Partial<Record<SettingField, string>>
@@ -40,6 +43,8 @@ export const SETTING_FIELDS: readonly SettingField[] = [
   'openBrowser',
   'dbMaxSize',
   'selfTelemetryEndpoint',
+  'blockedKeyPatterns',
+  'blockedValues',
 ]
 
 export const SETTING_LABELS: Record<SettingField, string> = {
@@ -50,6 +55,8 @@ export const SETTING_LABELS: Record<SettingField, string> = {
   openBrowser: 'Open browser on startup',
   dbMaxSize: 'Storage limit',
   selfTelemetryEndpoint: 'Collector endpoint',
+  blockedKeyPatterns: 'Blocked key patterns',
+  blockedValues: 'Blocked value patterns',
 }
 
 export const SETTING_HELP: Record<
@@ -63,6 +70,10 @@ export const SETTING_HELP: Record<
   dbMaxSize: 'Prunes oldest data above this size (0 = unlimited).',
   selfTelemetryEndpoint:
     'Exports viewer traces and metrics (e.g. localhost:4327).',
+  blockedKeyPatterns:
+    'Masks the entire value of matching attribute or map keys (one Go regex per line, added to built-in rules).',
+  blockedValues:
+    'Masks matching substrings inside strings, log bodies, and status messages (one Go regex per line).',
 }
 
 export function formatSettingValue(
@@ -72,6 +83,11 @@ export function formatSettingValue(
   if (field === 'openBrowser') return values.openBrowser ? 'On' : 'Off'
   if (field === 'selfTelemetryEndpoint') {
     return values.selfTelemetryEndpoint || 'Off'
+  }
+  if (field === 'blockedKeyPatterns' || field === 'blockedValues') {
+    const count = values[field].length
+    if (count === 0) return 'None'
+    return count === 1 ? '1 pattern' : `${count} patterns`
   }
   return String(values[field])
 }
@@ -146,6 +162,32 @@ function effectiveEndpoint(draft: SettingsDraft): string {
   return draft.selfTelemetryEnabled ? draft.selfTelemetryEndpoint.trim() : ''
 }
 
+export const MAX_CUSTOM_PATTERNS = 64
+export const MAX_CUSTOM_PATTERN_LENGTH = 256
+
+export function parsePatternLines(raw: string): string[] {
+  const seen = new Set<string>()
+  const out: string[] = []
+  for (const line of raw.split(/\r?\n/)) {
+    const trimmed = line.trim()
+    if (!trimmed || seen.has(trimmed)) continue
+    seen.add(trimmed)
+    out.push(trimmed)
+  }
+  return out
+}
+
+function equalStringSlices(
+  left: readonly string[],
+  right: readonly string[]
+): boolean {
+  if (left.length !== right.length) return false
+  for (let i = 0; i < left.length; i++) {
+    if (left[i] !== right[i]) return false
+  }
+  return true
+}
+
 export function draftFromValues(values: SettingsValues): SettingsDraft {
   const parsedSize = parseDBMaxSize(values.dbMaxSize)
   return {
@@ -158,6 +200,8 @@ export function draftFromValues(values: SettingsValues): SettingsDraft {
     dbMaxSizeUnit: parsedSize.unit,
     selfTelemetryEnabled: values.selfTelemetryEndpoint.trim() !== '',
     selfTelemetryEndpoint: values.selfTelemetryEndpoint,
+    blockedKeyPatterns: values.blockedKeyPatterns.join('\n'),
+    blockedValues: values.blockedValues.join('\n'),
   }
 }
 
@@ -167,6 +211,8 @@ export function draftFromSnapshot(snapshot: SettingsSnapshot): SettingsDraft {
   const rawSize = saved.dbMaxSize ?? defaults.dbMaxSize
   const parsedSize = parseDBMaxSize(rawSize)
   const endpoint = saved.selfTelemetryEndpoint ?? defaults.selfTelemetryEndpoint
+  const keyPatterns = saved.blockedKeyPatterns ?? defaults.blockedKeyPatterns
+  const valuePatterns = saved.blockedValues ?? defaults.blockedValues
   return {
     host: saved.host ?? defaults.host,
     httpPort: String(saved.httpPort ?? defaults.httpPort),
@@ -177,10 +223,12 @@ export function draftFromSnapshot(snapshot: SettingsSnapshot): SettingsDraft {
     dbMaxSizeUnit: parsedSize.unit,
     selfTelemetryEnabled: endpoint.trim() !== '',
     selfTelemetryEndpoint: endpoint,
+    blockedKeyPatterns: keyPatterns.join('\n'),
+    blockedValues: valuePatterns.join('\n'),
   }
 }
 
-export function isDraftDirty(
+export function isStartupDraftDirty(
   draft: SettingsDraft,
   snapshot: SettingsSnapshot
 ): boolean {
@@ -197,7 +245,34 @@ export function isDraftDirty(
   )
 }
 
-export function hasNonDefaultValues(
+export function isRedactionDraftDirty(
+  draft: SettingsDraft,
+  snapshot: SettingsSnapshot
+): boolean {
+  const baseline = draftFromSnapshot(snapshot)
+  return (
+    !equalStringSlices(
+      parsePatternLines(draft.blockedKeyPatterns),
+      parsePatternLines(baseline.blockedKeyPatterns)
+    ) ||
+    !equalStringSlices(
+      parsePatternLines(draft.blockedValues),
+      parsePatternLines(baseline.blockedValues)
+    )
+  )
+}
+
+export function isDraftDirty(
+  draft: SettingsDraft,
+  snapshot: SettingsSnapshot
+): boolean {
+  return (
+    isStartupDraftDirty(draft, snapshot) ||
+    isRedactionDraftDirty(draft, snapshot)
+  )
+}
+
+export function hasNonDefaultStartupValues(
   draft: SettingsDraft,
   defaults: SettingsValues,
   options?: { ignoreOpenBrowser?: boolean }
@@ -214,6 +289,33 @@ export function hasNonDefaultValues(
     formatDBMaxSize(draft.dbMaxSize, draft.dbMaxSizeUnit) !==
       normalizedDefaultDBMaxSize(defaults.dbMaxSize) ||
     effectiveEndpoint(draft) !== defaults.selfTelemetryEndpoint.trim()
+  )
+}
+
+export function hasNonDefaultRedactionValues(
+  draft: SettingsDraft,
+  defaults: SettingsValues
+): boolean {
+  return (
+    !equalStringSlices(
+      parsePatternLines(draft.blockedKeyPatterns),
+      defaults.blockedKeyPatterns
+    ) ||
+    !equalStringSlices(
+      parsePatternLines(draft.blockedValues),
+      defaults.blockedValues
+    )
+  )
+}
+
+export function hasNonDefaultValues(
+  draft: SettingsDraft,
+  defaults: SettingsValues,
+  options?: { ignoreOpenBrowser?: boolean }
+): boolean {
+  return (
+    hasNonDefaultStartupValues(draft, defaults, options) ||
+    hasNonDefaultRedactionValues(draft, defaults)
   )
 }
 
@@ -355,7 +457,68 @@ function validateDBMaxSize(raw: string, unit: StorageUnit): string | undefined {
   return undefined
 }
 
-export function validateSettingsDraft(
+const utf8Encoder = new TextEncoder()
+
+function hasControlChar(value: string): boolean {
+  for (let i = 0; i < value.length; i++) {
+    const code = value.charCodeAt(i)
+    if (code < 0x20 || code === 0x7f) return true
+  }
+  return false
+}
+
+function validateSinglePattern(
+  expr: string,
+  lineNumber: number
+): string | undefined {
+  if (hasControlChar(expr)) {
+    return `Line ${lineNumber}: cannot contain control characters.`
+  }
+  if (utf8Encoder.encode(expr).length > MAX_CUSTOM_PATTERN_LENGTH) {
+    return `Line ${lineNumber}: pattern exceeds ${MAX_CUSTOM_PATTERN_LENGTH} characters.`
+  }
+  const result = validateGoRe2Pattern(expr)
+  if (result.ok) return undefined
+
+  switch (result.kind) {
+    case 'lookaround':
+      return `Line ${lineNumber}: Go regular expressions do not support lookarounds.`
+    case 'empty-match':
+      return `Line ${lineNumber}: pattern matches empty text (like .*) and would mask every value.`
+    case 'escape':
+      if (result.escapeChar) {
+        return `Line ${lineNumber}: invalid escape \\${result.escapeChar} (double backslashes as \\\\ for literal paths).`
+      }
+      return `Line ${lineNumber}: invalid regular expression (double backslashes as \\\\ for literal paths).`
+    case 'syntax':
+      if (expr.includes('\\')) {
+        return `Line ${lineNumber}: invalid regular expression (double backslashes as \\\\ for literal paths).`
+      }
+      return `Line ${lineNumber}: invalid regular expression.`
+  }
+}
+
+function validatePatternLines(raw: string): string | undefined {
+  const lines = raw.split(/\r?\n/)
+  let nonEmptyCount = 0
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i] ?? ''
+    if (hasControlChar(line)) {
+      return `Line ${i + 1}: cannot contain control characters.`
+    }
+    const trimmed = line.trim()
+    if (!trimmed) continue
+    nonEmptyCount += 1
+    if (nonEmptyCount > MAX_CUSTOM_PATTERNS) {
+      return `Use at most ${MAX_CUSTOM_PATTERNS} patterns.`
+    }
+    const err = validateSinglePattern(trimmed, i + 1)
+    if (err) return err
+  }
+  return undefined
+}
+
+export function validateStartupDraft(
   draft: SettingsDraft
 ): SettingValidationErrors {
   const errors: SettingValidationErrors = {}
@@ -395,12 +558,35 @@ export function validateSettingsDraft(
   return errors
 }
 
-export function buildSavedPayload(
+export function validateRedactionDraft(
+  draft: SettingsDraft
+): SettingValidationErrors {
+  const errors: SettingValidationErrors = {}
+
+  const keyPatternsError = validatePatternLines(draft.blockedKeyPatterns)
+  if (keyPatternsError) errors.blockedKeyPatterns = keyPatternsError
+
+  const valuePatternsError = validatePatternLines(draft.blockedValues)
+  if (valuePatternsError) errors.blockedValues = valuePatternsError
+
+  return errors
+}
+
+export function validateSettingsDraft(
+  draft: SettingsDraft
+): SettingValidationErrors {
+  return {
+    ...validateStartupDraft(draft),
+    ...validateRedactionDraft(draft),
+  }
+}
+
+function applyStartupDraftToPayload(
+  payload: SavedSettings,
   draft: SettingsDraft,
   defaults: SettingsValues,
   saved?: SavedSettings
-): SavedSettings {
-  const payload: SavedSettings = {}
+): void {
   const host = draft.host.trim()
   if (host !== defaults.host) payload.host = host
 
@@ -444,6 +630,81 @@ export function buildSavedPayload(
   if (endpoint !== defaults.selfTelemetryEndpoint.trim()) {
     payload.selfTelemetryEndpoint = endpoint
   }
+}
 
+function applyRedactionDraftToPayload(
+  payload: SavedSettings,
+  draft: SettingsDraft,
+  defaults: SettingsValues
+): void {
+  const keyPatterns = parsePatternLines(draft.blockedKeyPatterns)
+  if (!equalStringSlices(keyPatterns, defaults.blockedKeyPatterns)) {
+    payload.blockedKeyPatterns = keyPatterns
+  }
+
+  const valuePatterns = parsePatternLines(draft.blockedValues)
+  if (!equalStringSlices(valuePatterns, defaults.blockedValues)) {
+    payload.blockedValues = valuePatterns
+  }
+}
+
+export function buildSavedStartupPayload(
+  draft: SettingsDraft,
+  defaults: SettingsValues,
+  saved?: SavedSettings
+): SavedSettings {
+  const payload: SavedSettings = {}
+  applyStartupDraftToPayload(payload, draft, defaults, saved)
+  if (saved?.blockedKeyPatterns && saved.blockedKeyPatterns.length > 0) {
+    payload.blockedKeyPatterns = [...saved.blockedKeyPatterns]
+  }
+  if (saved?.blockedValues && saved.blockedValues.length > 0) {
+    payload.blockedValues = [...saved.blockedValues]
+  }
+  return payload
+}
+
+export function buildSavedRedactionPayload(
+  draft: SettingsDraft,
+  defaults: SettingsValues,
+  saved?: SavedSettings
+): SavedSettings {
+  const payload: SavedSettings = {}
+  if (saved?.host !== undefined && saved.host !== null) {
+    payload.host = saved.host
+  }
+  if (saved?.httpPort !== undefined && saved.httpPort !== null) {
+    payload.httpPort = saved.httpPort
+  }
+  if (saved?.grpcPort !== undefined && saved.grpcPort !== null) {
+    payload.grpcPort = saved.grpcPort
+  }
+  if (saved?.browserPort !== undefined && saved.browserPort !== null) {
+    payload.browserPort = saved.browserPort
+  }
+  if (saved?.openBrowser !== undefined && saved.openBrowser !== null) {
+    payload.openBrowser = saved.openBrowser
+  }
+  if (saved?.dbMaxSize !== undefined && saved.dbMaxSize !== null) {
+    payload.dbMaxSize = saved.dbMaxSize
+  }
+  if (
+    saved?.selfTelemetryEndpoint !== undefined &&
+    saved.selfTelemetryEndpoint !== null
+  ) {
+    payload.selfTelemetryEndpoint = saved.selfTelemetryEndpoint
+  }
+  applyRedactionDraftToPayload(payload, draft, defaults)
+  return payload
+}
+
+export function buildSavedPayload(
+  draft: SettingsDraft,
+  defaults: SettingsValues,
+  saved?: SavedSettings
+): SavedSettings {
+  const payload: SavedSettings = {}
+  applyStartupDraftToPayload(payload, draft, defaults, saved)
+  applyRedactionDraftToPayload(payload, draft, defaults)
   return payload
 }

@@ -948,6 +948,8 @@ describe('request parameters', () => {
         openBrowser: true,
         dbMaxSize: '2GB',
         selfTelemetryEndpoint: '',
+        blockedKeyPatterns: [],
+        blockedValues: [],
       },
       saved: { browserPort: 8080 },
       defaults: {
@@ -958,6 +960,8 @@ describe('request parameters', () => {
         openBrowser: true,
         dbMaxSize: '2GB',
         selfTelemetryEndpoint: '',
+        blockedKeyPatterns: [],
+        blockedValues: [],
       },
       sources: {
         host: 'default',
@@ -967,6 +971,8 @@ describe('request parameters', () => {
         openBrowser: 'default',
         dbMaxSize: 'default',
         selfTelemetryEndpoint: 'default',
+        blockedKeyPatterns: 'default',
+        blockedValues: 'default',
       },
       restartRequired: true,
       restartRequiredFields: ['browserPort'],
@@ -1027,6 +1033,8 @@ describe('request parameters', () => {
         openBrowser: true,
         dbMaxSize: '2GB',
         selfTelemetryEndpoint: '',
+        blockedKeyPatterns: [],
+        blockedValues: [],
       },
       saved: { browserPort: '8080' },
       defaults: {
@@ -1037,6 +1045,8 @@ describe('request parameters', () => {
         openBrowser: true,
         dbMaxSize: '2GB',
         selfTelemetryEndpoint: '',
+        blockedKeyPatterns: [],
+        blockedValues: [],
       },
       sources: {
         host: 'default',
@@ -1046,6 +1056,8 @@ describe('request parameters', () => {
         openBrowser: 'default',
         dbMaxSize: 'default',
         selfTelemetryEndpoint: 'default',
+        blockedKeyPatterns: 'default',
+        blockedValues: 'default',
       },
       restartRequired: false,
       restartRequiredFields: [],

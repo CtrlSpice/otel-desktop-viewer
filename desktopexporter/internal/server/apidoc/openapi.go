@@ -139,9 +139,11 @@ func OpenAPIDocument() map[string]any {
 			"500": apiResponse("Database switch failed.", "text/plain", text),
 		},
 	}}
-	settingFields := []string{"host", "httpPort", "grpcPort", "browserPort", "openBrowser", "dbMaxSize", "selfTelemetryEndpoint"}
+	settingFields := []string{"host", "httpPort", "grpcPort", "browserPort", "openBrowser", "dbMaxSize", "selfTelemetryEndpoint", "blockedKeyPatterns", "blockedValues"}
 	portSchema := map[string]any{"type": "integer", "minimum": 1, "maximum": 65535}
 	nullablePortSchema := map[string]any{"type": []string{"integer", "null"}, "minimum": 1, "maximum": 65535}
+	patternArraySchema := map[string]any{"type": "array", "maxItems": 64, "items": map[string]any{"type": "string", "minLength": 1, "maxLength": 256}}
+	nullablePatternArraySchema := map[string]any{"type": []string{"array", "null"}, "maxItems": 64, "items": map[string]any{"type": "string", "minLength": 1, "maxLength": 256}}
 	settingsValuesSchema := map[string]any{
 		"type":                 "object",
 		"required":             settingFields,
@@ -154,6 +156,8 @@ func OpenAPIDocument() map[string]any {
 			"openBrowser":           boolean,
 			"dbMaxSize":             text,
 			"selfTelemetryEndpoint": text,
+			"blockedKeyPatterns":    patternArraySchema,
+			"blockedValues":         patternArraySchema,
 		},
 	}
 	savedSettingsSchema := map[string]any{
@@ -167,6 +171,8 @@ func OpenAPIDocument() map[string]any {
 			"openBrowser":           map[string]any{"type": []string{"boolean", "null"}},
 			"dbMaxSize":             map[string]any{"type": []string{"string", "null"}, "minLength": 1},
 			"selfTelemetryEndpoint": map[string]any{"type": []string{"string", "null"}},
+			"blockedKeyPatterns":    nullablePatternArraySchema,
+			"blockedValues":         nullablePatternArraySchema,
 		},
 	}
 	sourceSchema := map[string]any{"type": "string", "enum": []string{"default", "file", "flag"}}
@@ -182,6 +188,8 @@ func OpenAPIDocument() map[string]any {
 			"openBrowser":           sourceSchema,
 			"dbMaxSize":             sourceSchema,
 			"selfTelemetryEndpoint": sourceSchema,
+			"blockedKeyPatterns":    sourceSchema,
+			"blockedValues":         sourceSchema,
 		},
 	}
 	settingsSnapshotSchema := map[string]any{
@@ -199,21 +207,21 @@ func OpenAPIDocument() map[string]any {
 	}
 	paths["/api/settings"] = map[string]any{
 		"get": map[string]any{
-			"operationId": "getSettings", "summary": "Read running, saved, and default viewer startup settings", "tags": []string{"Viewer UI"},
-			"description": "Reports effective startup settings, saved overrides in settings.json, defaults, per-field sources, and whether saved changes require a viewer restart.",
+			"operationId": "getSettings", "summary": "Read running, saved, and default viewer settings", "tags": []string{"Viewer UI"},
+			"description": "Reports effective startup and redaction settings, saved overrides in settings.json, defaults, per-field sources, and whether saved startup changes require a viewer restart.",
 			"responses": map[string]any{
-				"200": apiResponse("Current settings snapshot; Cache-Control: no-store.", "application/json", settingsSnapshotSchema),
+				"200": apiResponse("Current settings snapshot, with Cache-Control: no-store.", "application/json", settingsSnapshotSchema),
 				"408": apiResponse("Request canceled.", "text/plain", text),
 				"500": apiResponse("Reading settings failed.", "text/plain", text),
 				"503": apiResponse("Settings management is unavailable.", "text/plain", text),
 			},
 		},
 		"put": map[string]any{
-			"operationId": "updateSettings", "summary": "Save persistent viewer startup overrides for future launches", "tags": []string{"Viewer UI"},
-			"description": "Replaces the saved overrides in settings.json. Omit a field or set it to null to reset it to its built-in default. Saved changes take effect after restarting the viewer.",
+			"operationId": "updateSettings", "summary": "Save persistent viewer startup and redaction settings", "tags": []string{"Viewer UI"},
+			"description": "Replaces the saved overrides in settings.json. Omit a field or set it to null to reset it to its built-in default. Custom redaction rules apply immediately to newly received telemetry unless overridden by a CLI flag, while startup settings take effect after restarting the viewer.",
 			"requestBody": map[string]any{"required": true, "content": map[string]any{"application/json": map[string]any{"schema": savedSettingsSchema}}},
 			"responses": map[string]any{
-				"200": apiResponse("Updated settings snapshot; Cache-Control: no-store.", "application/json", settingsSnapshotSchema),
+				"200": apiResponse("Updated settings snapshot, with Cache-Control: no-store.", "application/json", settingsSnapshotSchema),
 				"400": apiResponse("Invalid settings value or JSON payload.", "text/plain", text),
 				"403": apiResponse("Cross-origin request blocked.", "text/plain", text),
 				"408": apiResponse("Request canceled.", "text/plain", text),

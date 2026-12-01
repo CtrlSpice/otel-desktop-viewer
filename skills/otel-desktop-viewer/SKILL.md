@@ -67,3 +67,7 @@ otel-desktop-viewer export metric <metric-ref> --endpoint <viewer-url> > metric.
 ```
 
 When asked to import, use `import <file> --endpoint <viewer-url>`. Receiver acceptance does not confirm storage. Retrying the whole file can duplicate records.
+
+## Settings and redaction
+
+Use `settings --endpoint <viewer-url>` (or `settings --json`) to inspect running and saved viewer settings, including custom `blockedKeyPatterns` and `blockedValues` redaction rules. Update saved custom redaction rules live with `--redact-key-pattern`, `--redact-value-pattern`, `--clear-redact-key-patterns`, or `--clear-redact-value-patterns`.

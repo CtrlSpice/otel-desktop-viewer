@@ -36,6 +36,7 @@ func TestCommandHelpSnapshotsGolden(t *testing.T) {
 		{name: "attributes_values", args: []string{"attributes", "values", "--help"}},
 		{name: "export_trace", args: []string{"export", "trace", "--help"}},
 		{name: "import", args: []string{"import", "--help"}},
+		{name: "settings", args: []string{"settings", "--help"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			started := false
@@ -153,13 +154,15 @@ func TestViewerStartupUsesParsedFlagsAndBrowserContext(t *testing.T) {
 	}, "--open-browser=false")
 	require.NoError(t, err)
 	expectedDefaults := collector.ConfigOptions{
-		Host:         "localhost",
-		HTTPPort:     4318,
-		GRPCPort:     4317,
-		BrowserPort:  8000,
-		DBMaxSize:    settings.DefaultDBMaxSize,
-		OpenBrowser:  boolVal(false),
-		SettingsFile: settingsPath,
+		Host:               "localhost",
+		HTTPPort:           4318,
+		GRPCPort:           4317,
+		BrowserPort:        8000,
+		DBMaxSize:          settings.DefaultDBMaxSize,
+		OpenBrowser:        boolVal(false),
+		SettingsFile:       settingsPath,
+		BlockedKeyPatterns: []string{},
+		BlockedValues:      []string{},
 		SettingSources: settings.Sources{
 			Host:                  settings.SourceDefault,
 			HTTPPort:              settings.SourceDefault,
@@ -168,6 +171,8 @@ func TestViewerStartupUsesParsedFlagsAndBrowserContext(t *testing.T) {
 			OpenBrowser:           settings.SourceFlag,
 			DBMaxSize:             settings.SourceDefault,
 			SelfTelemetryEndpoint: settings.SourceDefault,
+			BlockedKeyPatterns:    settings.SourceDefault,
+			BlockedValues:         settings.SourceDefault,
 		},
 	}
 	assert.Equal(t, collector.URIs(expectedDefaults), defaults.ConfigProviderSettings.ResolverSettings.URIs)
@@ -200,18 +205,22 @@ func TestViewerStartupUsesParsedFlagsAndBrowserContext(t *testing.T) {
 			opened <- url
 			return nil
 		},
-	}, "--host", "0.0.0.0", "--http", "14318", "--grpc", "14317", "--browser-port", "18000", "--db", "viewer.duckdb", "--db-max-size", "3GB", "--self-telemetry-endpoint", "http://localhost:4327")
+	}, "--host", "0.0.0.0", "--http", "14318", "--grpc", "14317", "--browser-port", "18000", "--db", "viewer.duckdb", "--db-max-size", "3GB", "--self-telemetry-endpoint", "http://localhost:4327", "--redact-key-pattern", "(?i)^customer_id$", "--redact-value-pattern", `\bacme_[0-9]{1,4}$`)
 	require.NoError(t, err)
 	expected := collector.ConfigOptions{
-		Host:                  "0.0.0.0",
-		HTTPPort:              14318,
-		GRPCPort:              14317,
-		BrowserPort:           18000,
-		DB:                    "viewer.duckdb",
-		DBMaxSize:             "3GB",
-		OpenBrowser:           boolVal(true),
-		SettingsFile:          settingsPath,
-		SelfTelemetryEndpoint: "http://localhost:4327",
+		Host:                   "0.0.0.0",
+		HTTPPort:               14318,
+		GRPCPort:               14317,
+		BrowserPort:            18000,
+		DB:                     "viewer.duckdb",
+		DBMaxSize:              "3GB",
+		OpenBrowser:            boolVal(true),
+		SettingsFile:           settingsPath,
+		SelfTelemetryEndpoint:  "http://localhost:4327",
+		BlockedKeyPatterns:     []string{"(?i)^customer_id$"},
+		BlockedValues:          []string{`\bacme_[0-9]{1,4}$`},
+		FlagBlockedKeyPatterns: []string{"(?i)^customer_id$"},
+		FlagBlockedValues:      []string{`\bacme_[0-9]{1,4}$`},
 		SettingSources: settings.Sources{
 			Host:                  settings.SourceFlag,
 			HTTPPort:              settings.SourceFlag,
@@ -220,6 +229,8 @@ func TestViewerStartupUsesParsedFlagsAndBrowserContext(t *testing.T) {
 			OpenBrowser:           settings.SourceDefault,
 			DBMaxSize:             settings.SourceFlag,
 			SelfTelemetryEndpoint: settings.SourceFlag,
+			BlockedKeyPatterns:    settings.SourceFlag,
+			BlockedValues:         settings.SourceFlag,
 		},
 	}
 	assert.Equal(t, collector.URIs(expected), received.ConfigProviderSettings.ResolverSettings.URIs)
@@ -282,13 +293,15 @@ func TestViewerStartupAppliesSavedSettingsAndRejectsCorruptFile(t *testing.T) {
 	}, "--browser-port", "9090")
 	require.NoError(t, err)
 	expected := collector.ConfigOptions{
-		Host:         "127.0.0.1",
-		HTTPPort:     4318,
-		GRPCPort:     4317,
-		BrowserPort:  9090,
-		DBMaxSize:    "512MB",
-		OpenBrowser:  boolVal(false),
-		SettingsFile: settingsPath,
+		Host:               "127.0.0.1",
+		HTTPPort:           4318,
+		GRPCPort:           4317,
+		BrowserPort:        9090,
+		DBMaxSize:          "512MB",
+		OpenBrowser:        boolVal(false),
+		SettingsFile:       settingsPath,
+		BlockedKeyPatterns: []string{},
+		BlockedValues:      []string{},
 		SettingSources: settings.Sources{
 			Host:                  settings.SourceFile,
 			HTTPPort:              settings.SourceDefault,
@@ -297,6 +310,8 @@ func TestViewerStartupAppliesSavedSettingsAndRejectsCorruptFile(t *testing.T) {
 			OpenBrowser:           settings.SourceFile,
 			DBMaxSize:             settings.SourceFile,
 			SelfTelemetryEndpoint: settings.SourceDefault,
+			BlockedKeyPatterns:    settings.SourceDefault,
+			BlockedValues:         settings.SourceDefault,
 		},
 	}
 	assert.Equal(t, collector.URIs(expected), received.ConfigProviderSettings.ResolverSettings.URIs)
@@ -331,7 +346,7 @@ func TestRootExposesOnlyViewerCommandsAndFlags(t *testing.T) {
 			names = append(names, child.Name())
 		}
 	}
-	assert.Equal(t, []string{"attributes", "export", "import", "log", "logs", "metric", "metrics", "query", "services", "skills", "span", "trace", "traces"}, names)
+	assert.Equal(t, []string{"attributes", "export", "import", "log", "logs", "metric", "metrics", "query", "services", "settings", "skills", "span", "trace", "traces"}, names)
 	for _, forbidden := range []string{"config", "set", "feature-gates"} {
 		assert.Nil(t, cmd.Flags().Lookup(forbidden))
 	}
@@ -437,6 +452,8 @@ func TestSubcommandDefaultEndpointFromSavedSettings(t *testing.T) {
 				body = `{"resourceSpans":[]}`
 			case r.URL.Path == "/api/import-config":
 				body = `{"otlpHttpPort":4318}`
+			case r.URL.Path == "/api/settings":
+				body = `{"effective":{"host":"localhost","httpPort":4318,"grpcPort":4317,"browserPort":8000,"openBrowser":true,"dbMaxSize":"2GB","selfTelemetryEndpoint":"","blockedKeyPatterns":[],"blockedValues":[]},"saved":{},"defaults":{"host":"localhost","httpPort":4318,"grpcPort":4317,"browserPort":8000,"openBrowser":true,"dbMaxSize":"2GB","selfTelemetryEndpoint":"","blockedKeyPatterns":[],"blockedValues":[]},"sources":{"host":"default","httpPort":"default","grpcPort":"default","browserPort":"default","openBrowser":"default","dbMaxSize":"default","selfTelemetryEndpoint":"default","blockedKeyPatterns":"default","blockedValues":"default"},"restartRequired":false,"restartRequiredFields":[]}`
 			case strings.HasPrefix(r.URL.Path, "/v1/"):
 				body = `{}`
 			default:
@@ -479,6 +496,7 @@ func TestSubcommandDefaultEndpointFromSavedSettings(t *testing.T) {
 		{"metric", "018f0000-0000-7000-8000-000000000001", "--json"},
 		{"export", "trace", "0123456789abcdef0123456789abcdef"},
 		{"import", importFile},
+		{"settings"},
 	}
 
 	t.Run("saved host and browserPort apply when --endpoint is omitted", func(t *testing.T) {

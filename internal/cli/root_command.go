@@ -100,18 +100,29 @@ func newRootCommand(
 				return err
 			}
 
+			var flagKeyPatterns, flagValues []string
+			if overrides.BlockedKeyPatterns != nil {
+				flagKeyPatterns = append([]string(nil), *overrides.BlockedKeyPatterns...)
+			}
+			if overrides.BlockedValues != nil {
+				flagValues = append([]string(nil), *overrides.BlockedValues...)
+			}
 			effectiveOpenBrowser := resolved.Effective.OpenBrowser
 			collectorSettings := collector.PrepareSettings(set, collector.ConfigOptions{
-				Host:                  resolved.Effective.Host,
-				HTTPPort:              resolved.Effective.HTTPPort,
-				GRPCPort:              resolved.Effective.GRPCPort,
-				BrowserPort:           resolved.Effective.BrowserPort,
-				DB:                    runOptions.DB,
-				DBMaxSize:             resolved.Effective.DBMaxSize,
-				OpenBrowser:           &effectiveOpenBrowser,
-				SettingsFile:          resolvedPath,
-				SettingSources:        resolved.Sources,
-				SelfTelemetryEndpoint: resolved.Effective.SelfTelemetryEndpoint,
+				Host:                   resolved.Effective.Host,
+				HTTPPort:               resolved.Effective.HTTPPort,
+				GRPCPort:               resolved.Effective.GRPCPort,
+				BrowserPort:            resolved.Effective.BrowserPort,
+				DB:                     runOptions.DB,
+				DBMaxSize:              resolved.Effective.DBMaxSize,
+				OpenBrowser:            &effectiveOpenBrowser,
+				SettingsFile:           resolvedPath,
+				SettingSources:         resolved.Sources,
+				SelfTelemetryEndpoint:  resolved.Effective.SelfTelemetryEndpoint,
+				BlockedKeyPatterns:     resolved.Effective.BlockedKeyPatterns,
+				BlockedValues:          resolved.Effective.BlockedValues,
+				FlagBlockedKeyPatterns: flagKeyPatterns,
+				FlagBlockedValues:      flagValues,
 			})
 			runCtx := cmd.Context()
 			if os.Getenv("OTEL_DESKTOP_WATCH_STDIN") == "1" {
@@ -144,6 +155,8 @@ func newRootCommand(
 	root.Flags().StringVar(&options.DB, "db", "", "DuckDB file path; omit for managed sessions")
 	root.Flags().StringVar(&options.DBMaxSize, "db-max-size", "", "Maximum telemetry-store size (defaults to 2GB; 0 disables pruning)")
 	root.Flags().StringVar(&options.SelfTelemetryEndpoint, "self-telemetry-endpoint", "", "Export the viewer's own traces and metrics to this OTLP/gRPC endpoint")
+	root.Flags().StringArrayVar(&options.BlockedKeyPatterns, "redact-key-pattern", nil, "Additional key regex whose value is masked (repeatable)")
+	root.Flags().StringArrayVar(&options.BlockedValues, "redact-value-pattern", nil, "Additional value regex masked in text (repeatable)")
 
 	commands := []*cobra.Command{
 		newServicesCommand(client, now),
@@ -158,6 +171,7 @@ func newRootCommand(
 		newLogCommand(client),
 		newMetricsCommand(client, now),
 		newMetricCommand(client),
+		newSettingsCommand(client),
 		newSkillsCommand(),
 	}
 	for _, command := range commands {
@@ -207,6 +221,14 @@ func flagOverrides(cmd *cobra.Command, options collector.ConfigOptions, openBrow
 	if flags.Changed("self-telemetry-endpoint") {
 		v := options.SelfTelemetryEndpoint
 		overrides.SelfTelemetryEndpoint = &v
+	}
+	if flags.Changed("redact-key-pattern") {
+		v := append([]string(nil), options.BlockedKeyPatterns...)
+		overrides.BlockedKeyPatterns = &v
+	}
+	if flags.Changed("redact-value-pattern") {
+		v := append([]string(nil), options.BlockedValues...)
+		overrides.BlockedValues = &v
 	}
 	return overrides
 }
@@ -304,16 +326,19 @@ COMMANDS
   query       🦆 Run SQL against a running viewer
   export      📤 Export stored telemetry as OTLP JSON
   import      📥 Import OTLP JSON files into a running viewer
+  settings    ⚙️ Inspect or update viewer settings
 
 VIEWER FLAGS
-      --host string                     Address used by viewer/OTLP receivers (default "localhost")
-      --http int                        OTLP HTTP port (default 4318)
-      --grpc int                        OTLP gRPC port (default 4317)
-      --browser-port int                Viewer HTTP port (default 8000)
-      --open-browser                    Open viewer after startup (default true)
-      --db string                       DuckDB file path; omit for managed sessions
-      --db-max-size string              Maximum telemetry-store size (defaults to 2GB; 0 disables pruning)
-      --self-telemetry-endpoint string  Export the viewer's own traces and metrics to this OTLP/gRPC endpoint
+      --host string                         Address used by viewer/OTLP receivers (default "localhost")
+      --http int                            OTLP HTTP port (default 4318)
+      --grpc int                            OTLP gRPC port (default 4317)
+      --browser-port int                    Viewer HTTP port (default 8000)
+      --open-browser                        Open viewer after startup (default true)
+      --db string                           DuckDB file path; omit for managed sessions
+      --db-max-size string                  Maximum telemetry-store size (defaults to 2GB; 0 disables pruning)
+      --self-telemetry-endpoint string      Export the viewer's own traces and metrics to this OTLP/gRPC endpoint
+      --redact-key-pattern stringArray      Additional key regex whose value is masked (repeatable)
+      --redact-value-pattern stringArray    Additional value regex masked in text (repeatable)
 
 GLOBAL FLAGS
   -h, --help      Help for this command

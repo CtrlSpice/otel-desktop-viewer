@@ -68,6 +68,27 @@ func TestSettingsEndpoints(t *testing.T) {
 	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &snap))
 	assert.False(t, snap.RestartRequired)
 	assert.Empty(t, snap.RestartRequiredFields)
+
+	// With a live redaction applier, custom redaction updates apply immediately without restartRequired.
+	liveMgr := settings.NewManager(
+		settings.FilePath(t.TempDir()),
+		settings.Defaults(),
+		settings.DefaultSources(),
+		settings.FileValues{},
+		settings.WithRedactionApplier(func(_, _ []string) error { return nil }),
+	)
+	liveSrv, err := NewServer("127.0.0.1:0", 0, nil, zap.NewNop(), nil, WithSettingsManager(liveMgr))
+	require.NoError(t, err)
+	liveReq := httptest.NewRequest(http.MethodPut, "/api/settings", strings.NewReader(`{"blockedKeyPatterns":["(?i)^customer_id$"],"blockedValues":["/Users/moya"]}`))
+	liveReq.Header.Set("Content-Type", "application/json")
+	liveW := httptest.NewRecorder()
+	liveSrv.server.Handler.ServeHTTP(liveW, liveReq)
+	require.Equal(t, http.StatusOK, liveW.Code)
+	require.NoError(t, json.Unmarshal(liveW.Body.Bytes(), &snap))
+	assert.False(t, snap.RestartRequired)
+	assert.Empty(t, snap.RestartRequiredFields)
+	assert.Equal(t, []string{"(?i)^customer_id$"}, snap.Effective.BlockedKeyPatterns)
+	assert.Equal(t, []string{"/Users/moya"}, snap.Effective.BlockedValues)
 }
 
 func TestSettingsEndpointErrors(t *testing.T) {
@@ -105,6 +126,9 @@ func TestSettingsEndpointErrors(t *testing.T) {
 		`{"httpPort":4317}`,
 		`{"dbMaxSize":"lots"}`,
 		`{"host":"bad host"}`,
+		`{"blockedKeyPatterns":[""]}`,
+		`{"blockedKeyPatterns":[".*"]}`,
+		`{"blockedValues":["(unclosed"]}`,
 	} {
 		assert.Equal(t, http.StatusBadRequest, doPut([]byte(bad)).Code, bad)
 	}

@@ -8,6 +8,7 @@
     RubberDuckIcon,
     SnowflakeIcon,
     Sun03Icon,
+    ViewOffSlashIcon,
   } from '@hugeicons/core-free-icons'
   import { QuestionMarkIcon } from '@/icons'
   import Checkbox from '../Checkbox.svelte'
@@ -27,21 +28,26 @@
     SettingsSnapshot,
   } from '@/types/api-types'
   import {
-    buildSavedPayload,
+    buildSavedRedactionPayload,
+    buildSavedStartupPayload,
     draftFromSnapshot,
     draftFromValues,
-    hasNonDefaultValues,
+    hasNonDefaultRedactionValues,
+    hasNonDefaultStartupValues,
     isDraftDirty,
+    isRedactionDraftDirty,
+    isStartupDraftDirty,
     isStorageUnit,
     runningValueBadge,
     SETTING_HELP,
     SETTING_LABELS,
     STORAGE_UNITS,
-    validateSettingsDraft,
+    validateRedactionDraft,
+    validateStartupDraft,
     type SettingsDraft,
   } from './settings-form'
 
-  type SettingsTab = 'databases' | 'appearance' | 'startup'
+  type SettingsTab = 'databases' | 'redaction' | 'startup' | 'appearance'
 
   const SEASON_ICONS: Record<Season, typeof FlowerIcon> = {
     haru: FlowerIcon,
@@ -50,10 +56,9 @@
     fuyu: SnowflakeIcon,
   }
 
-  function defaultTab(managed: boolean, hasStartup: boolean): SettingsTab {
+  function defaultTab(managed: boolean): SettingsTab {
     if (managed) return 'databases'
-    if (hasStartup) return 'startup'
-    return 'appearance'
+    return 'startup'
   }
 
   let {
@@ -98,11 +103,12 @@
   const panelID = `${baseID}-panel`
   const formID = `${baseID}-startup-form`
 
-  let activeTab = $state<SettingsTab>('appearance')
+  let activeTab = $state<SettingsTab>('startup')
   let tabChosen = $state(false)
   let sessionResetKey = $state(0)
   let openHelp = $state<Exclude<SettingField, 'openBrowser'> | null>(null)
   let endpointTouched = $state(false)
+  let lastSavedTab = $state<'redaction' | 'startup' | null>(null)
   let escapedHelp = false
   let hydratedSnapshot: SettingsSnapshot | null = null
 
@@ -116,6 +122,8 @@
     dbMaxSizeUnit: 'GB',
     selfTelemetryEnabled: false,
     selfTelemetryEndpoint: '',
+    blockedKeyPatterns: '',
+    blockedValues: '',
   })
 
   const supportsClosedBy =
@@ -137,42 +145,92 @@
   })
 
   const theme = $derived(getTheme(themeSignal.value || undefined))
-  const hasTabs = $derived(Boolean(sessions?.managed) || Boolean(snapshot))
   const showingDatabases = $derived(
     Boolean(sessions?.managed) && activeTab === 'databases'
   )
-  const showingStartup = $derived(Boolean(snapshot) && activeTab === 'startup')
-  const showingAppearance = $derived(!showingDatabases && !showingStartup)
+  const showingRedaction = $derived(activeTab === 'redaction')
+  const showingStartup = $derived(
+    activeTab === 'startup' || (!sessions?.managed && activeTab === 'databases')
+  )
+  const showingFormTab = $derived(showingStartup || showingRedaction)
+  const showingFormFooter = $derived(showingFormTab && Boolean(snapshot))
+  const showingAppearance = $derived(activeTab === 'appearance')
 
-  const errors = $derived(validateSettingsDraft(draft))
+  const errors = $derived(
+    showingRedaction
+      ? validateRedactionDraft(draft)
+      : validateStartupDraft(draft)
+  )
   const hasErrors = $derived(Object.keys(errors).length > 0)
-  const dirty = $derived(snapshot ? isDraftDirty(draft, snapshot) : false)
+  const anyDirty = $derived(snapshot ? isDraftDirty(draft, snapshot) : false)
+  const dirty = $derived(
+    snapshot
+      ? showingRedaction
+        ? isRedactionDraftDirty(draft, snapshot)
+        : isStartupDraftDirty(draft, snapshot)
+      : false
+  )
   const busy = $derived(saving || sessionsBusy || restarting)
   const canReset = $derived(
     snapshot
-      ? hasNonDefaultValues(draft, snapshot.defaults, {
-          ignoreOpenBrowser: hideOpenBrowser,
-        })
+      ? showingRedaction
+        ? hasNonDefaultRedactionValues(draft, snapshot.defaults)
+        : hasNonDefaultStartupValues(draft, snapshot.defaults, {
+            ignoreOpenBrowser: hideOpenBrowser,
+          })
       : false
   )
-  const showRestartNow = $derived(
-    Boolean(onRestart) &&
-      (restarting || (Boolean(snapshot?.restartRequired) && !dirty))
+  const redactionNeedsRestart = $derived(
+    Boolean(
+      snapshot?.restartRequiredFields.some(
+        field => field === 'blockedKeyPatterns' || field === 'blockedValues'
+      )
+    )
   )
+  const tabNeedsRestart = $derived(
+    showingRedaction
+      ? redactionNeedsRestart
+      : Boolean(snapshot?.restartRequired)
+  )
+  const showRestartNow = $derived(
+    Boolean(onRestart) && (restarting || (tabNeedsRestart && !dirty))
+  )
+  const activeStatusMessage = $derived.by(() => {
+    if (showingRedaction) {
+      if (
+        lastSavedTab === 'startup' &&
+        statusMessage === 'Saved · restart to apply'
+      ) {
+        return ''
+      }
+      if (
+        !redactionNeedsRestart &&
+        statusMessage === 'Saved · restart to apply'
+      ) {
+        return 'Settings saved.'
+      }
+      return statusMessage
+    }
+    if (
+      showingStartup &&
+      lastSavedTab === 'redaction' &&
+      statusMessage === 'Settings saved.'
+    ) {
+      return ''
+    }
+    return statusMessage
+  })
   const footerNote = $derived(
     restarting
       ? ''
-      : statusMessage ||
-          (snapshot?.restartRequired && !dirty ? 'Restart to apply' : '')
+      : activeStatusMessage ||
+          (tabNeedsRestart && !dirty ? 'Restart to apply' : '')
   )
 
   $effect(() => {
-    const nextDefault = defaultTab(
-      Boolean(sessions?.managed),
-      Boolean(snapshot)
-    )
+    const nextDefault = defaultTab(Boolean(sessions?.managed))
     untrack(() => {
-      if (!element?.open && !tabChosen && !dirty) {
+      if (!element?.open && !tabChosen && !anyDirty) {
         activeTab = nextDefault
       }
     })
@@ -212,11 +270,12 @@
       openHelp = null
       escapedHelp = false
       endpointTouched = false
+      lastSavedTab = null
       pointerPressed = false
       pointerDownInsideHelp = false
       sessionResetKey += 1
       tabChosen = false
-      activeTab = defaultTab(Boolean(sessions?.managed), Boolean(snapshot))
+      activeTab = defaultTab(Boolean(sessions?.managed))
       onClose?.()
     }
 
@@ -286,7 +345,10 @@
 
   function selectTab(id: string) {
     if (
-      (id === 'databases' || id === 'appearance' || id === 'startup') &&
+      (id === 'databases' ||
+        id === 'redaction' ||
+        id === 'appearance' ||
+        id === 'startup') &&
       id !== activeTab
     ) {
       tabChosen = true
@@ -366,12 +428,23 @@
 
   function editDraft(mutate: () => void) {
     mutate()
+    lastSavedTab = null
     if (statusMessage) onClearStatus?.()
   }
 
   function resetToDefaults() {
     if (!snapshot || busy) return
+    lastSavedTab = null
+    if (showingRedaction) {
+      draft.blockedKeyPatterns = snapshot.defaults.blockedKeyPatterns.join('\n')
+      draft.blockedValues = snapshot.defaults.blockedValues.join('\n')
+      openHelp = null
+      if (statusMessage) onClearStatus?.()
+      return
+    }
     const nextDraft = draftFromValues(snapshot.defaults)
+    nextDraft.blockedKeyPatterns = draft.blockedKeyPatterns
+    nextDraft.blockedValues = draft.blockedValues
     if (hideOpenBrowser) {
       nextDraft.openBrowser =
         snapshot.saved.openBrowser ?? snapshot.defaults.openBrowser
@@ -385,11 +458,26 @@
   async function submitDraft() {
     if (!snapshot || busy || hasErrors || !dirty) return
     const previous = snapshot
-    await onSave(buildSavedPayload(draft, snapshot.defaults, snapshot.saved))
+    const savingRedaction = showingRedaction
+    const payload = savingRedaction
+      ? buildSavedRedactionPayload(draft, snapshot.defaults, snapshot.saved)
+      : buildSavedStartupPayload(draft, snapshot.defaults, snapshot.saved)
+    lastSavedTab = savingRedaction ? 'redaction' : 'startup'
+    await onSave(payload)
     if (snapshot && snapshot !== previous) {
-      draft = draftFromSnapshot(snapshot)
+      const refreshed = draftFromSnapshot(snapshot)
+      if (savingRedaction) {
+        draft.blockedKeyPatterns = refreshed.blockedKeyPatterns
+        draft.blockedValues = refreshed.blockedValues
+      } else {
+        draft = {
+          ...refreshed,
+          blockedKeyPatterns: draft.blockedKeyPatterns,
+          blockedValues: draft.blockedValues,
+        }
+        endpointTouched = false
+      }
       hydratedSnapshot = snapshot
-      endpointTouched = false
     }
   }
 
@@ -418,6 +506,15 @@
       aria-hidden="true"
     />
   {/key}
+{/snippet}
+
+{#snippet redactionTabIcon()}
+  <HugeiconsIcon
+    icon={ViewOffSlashIcon}
+    size={16}
+    strokeWidth={1.5}
+    aria-hidden="true"
+  />
 {/snippet}
 
 {#snippet startupTabIcon()}
@@ -457,7 +554,10 @@
 {/snippet}
 
 {#snippet textFieldRow(
-  field: Exclude<SettingField, 'openBrowser' | 'dbMaxSize'>,
+  field: Exclude<
+    SettingField,
+    'openBrowser' | 'dbMaxSize' | 'blockedKeyPatterns' | 'blockedValues'
+  >,
   value: string,
   onInput: (next: string) => void,
   numeric = false,
@@ -511,6 +611,55 @@
   {/if}
 {/snippet}
 
+{#snippet patternFieldRow(
+  field: 'blockedKeyPatterns' | 'blockedValues',
+  value: string,
+  placeholder: string,
+  onInput: (next: string) => void
+)}
+  {#if snapshot}
+    {@const fieldError = visibleError(field)}
+    {@const runningLine = runningValueBadge(field, snapshot)}
+    {@const helpLine = SETTING_HELP[field]}
+    <div class="settings-pattern-row" data-help-row={field}>
+      <label class="settings-input-label" for={fieldID(field)}>
+        {SETTING_LABELS[field]}
+      </label>
+      {#if runningLine}
+        <span id={runningID(field)} class="settings-running-value">
+          {runningLine}
+        </span>
+      {/if}
+      <div
+        class="input-surface settings-textarea-surface settings-pattern-row__control"
+      >
+        <textarea
+          id={fieldID(field)}
+          rows="3"
+          spellcheck="false"
+          {placeholder}
+          aria-label={SETTING_LABELS[field]}
+          class="input-surface__input settings-textarea min-w-0 w-full font-mono text-xs leading-relaxed"
+          class:input-error={Boolean(fieldError)}
+          {value}
+          aria-invalid={fieldError ? 'true' : undefined}
+          aria-describedby={describedBy(field, Boolean(runningLine))}
+          oninput={event => {
+            const next = event.currentTarget.value
+            editDraft(() => onInput(next))
+          }}></textarea>
+      </div>
+      {@render helpButton(field, SETTING_LABELS[field])}
+    </div>
+    {@render disclosureNote(field, helpLine)}
+    {#if fieldError}
+      <div class="settings-error">
+        <FieldErrorMessage id={errorID(field)} message={fieldError} />
+      </div>
+    {/if}
+  {/if}
+{/snippet}
+
 <dialog
   bind:this={element}
   class="settings-dialog popover-surface"
@@ -520,36 +669,34 @@
   onkeydown={handleDialogKeydown}
   oncancel={handleDialogCancel}
 >
-  {#if hasTabs}
+  {#snippet headerTabs()}
     {@const tabs: PaneTab[] = [
       ...(sessions?.managed
         ? [{ id: 'databases', label: 'Databases', icon: databasesTabIcon }]
         : []),
-      ...(snapshot
-        ? [{ id: 'startup', label: 'Startup', icon: startupTabIcon }]
-        : []),
+      { id: 'redaction', label: 'Redaction', icon: redactionTabIcon },
+      { id: 'startup', label: 'Startup', icon: startupTabIcon },
       { id: 'appearance', label: 'Appearance', icon: appearanceTabIcon },
     ]}
     <PaneHeader
       mode="title-tabs"
       title="Settings"
       {tabs}
-      activeID={activeTab}
+      activeID={showingStartup ? 'startup' : activeTab}
       onSelect={selectTab}
       tabPanelID={panelID}
       ariaLabel="Settings sections"
       rounded={false}
     />
-  {:else}
-    <PaneHeader mode="title" title="Settings" rounded={false} />
-  {/if}
+  {/snippet}
+  {@render headerTabs()}
 
   <div
     id={panelID}
-    role={hasTabs ? 'tabpanel' : undefined}
-    aria-labelledby={hasTabs ? paneTabID(panelID, activeTab) : undefined}
+    role="tabpanel"
+    aria-labelledby={paneTabID(panelID, showingStartup ? 'startup' : activeTab)}
     class="settings-dialog__body"
-    class:settings-dialog__body--no-footer={!showingStartup}
+    class:settings-dialog__body--no-footer={!showingFormFooter}
   >
     {#if showingDatabases && sessions?.managed && onSelectSession && onCreateSession}
       <SettingsSessionsSection
@@ -563,6 +710,42 @@
       />
     {:else if showingAppearance}
       <SettingsAppearanceSection />
+    {:else if showingFormTab && !snapshot}
+      {#if errorMessage}
+        <div class="settings-error">
+          <FieldErrorMessage message={errorMessage} />
+        </div>
+      {:else}
+        <p class="text-sm text-subtle" role="status">Loading settings…</p>
+      {/if}
+    {:else if showingRedaction && snapshot}
+      <form
+        id={formID}
+        class="settings-form"
+        onsubmit={event => void handleSubmit(event)}
+      >
+        <fieldset class="settings-section" disabled={busy}>
+          <legend class="sr-only">Redaction</legend>
+          <div class="settings-group">
+            {@render patternFieldRow(
+              'blockedKeyPatterns',
+              draft.blockedKeyPatterns,
+              'One regex per line, e.g. (?i)^customer_id$',
+              next => {
+                draft.blockedKeyPatterns = next
+              }
+            )}
+            {@render patternFieldRow(
+              'blockedValues',
+              draft.blockedValues,
+              'One regex per line, e.g. acme_live_[A-Za-z0-9]+',
+              next => {
+                draft.blockedValues = next
+              }
+            )}
+          </div>
+        </fieldset>
+      </form>
     {:else if showingStartup && snapshot}
       {@const dbSizeError = errors.dbMaxSize}
       {@const dbSizeRunning = runningValueBadge('dbMaxSize', snapshot)}
@@ -778,7 +961,7 @@
     {/if}
   </div>
 
-  {#if showingStartup && errorMessage}
+  {#if showingFormFooter && errorMessage}
     <div class="settings-dialog__status">
       <div class="settings-error settings-error--status">
         <FieldErrorMessage message={errorMessage} />
@@ -786,7 +969,7 @@
     </div>
   {/if}
 
-  {#if showingStartup}
+  {#if showingFormFooter}
     <footer class="settings-dialog__footer">
       {#if footerNote}
         <p class="settings-footer-note text-xs text-subtle" role="status">
@@ -797,7 +980,9 @@
         <button
           type="button"
           class="btn btn-sm btn-ghost text-subtle"
-          title="Reset all settings to defaults"
+          title={showingRedaction
+            ? 'Reset redaction patterns to defaults'
+            : 'Reset startup settings to defaults'}
           disabled={!canReset || busy}
           onclick={resetToDefaults}
         >
@@ -835,7 +1020,7 @@
     inset: 0;
     margin: auto;
     padding: 0;
-    width: min(31rem, calc(100vw - 2rem));
+    width: min(41rem, calc(100vw - 2rem));
     max-width: calc(100vw - 2rem);
     height: fit-content;
     max-height: min(44rem, calc(100dvh - 2rem));
@@ -924,6 +1109,47 @@
   .settings-row:has(.settings-running-value) .settings-row__control {
     grid-row: 1 / 3;
     align-self: center;
+  }
+
+  .settings-pattern-row {
+    @apply grid min-w-0 items-center;
+    grid-template-columns: auto minmax(0, 1fr);
+    row-gap: 0.375rem;
+  }
+
+  .settings-pattern-row .settings-running-value {
+    grid-column: 1 / -1;
+    grid-row: 2;
+    padding-right: 13px;
+  }
+
+  .settings-pattern-row__control {
+    grid-column: 1 / -1;
+    grid-row: 2;
+  }
+
+  .settings-pattern-row:has(.settings-running-value)
+    .settings-pattern-row__control {
+    grid-row: 3;
+  }
+
+  .settings-textarea-surface {
+    @apply flex w-full;
+    border-radius: 0.75rem;
+    padding: 0.5rem 0.75rem;
+  }
+
+  .settings-textarea {
+    height: auto;
+    min-height: 4rem;
+    max-height: 10rem;
+    resize: vertical;
+  }
+
+  @media (hover: hover) {
+    .settings-pattern-row:hover .settings-help {
+      opacity: 1;
+    }
   }
 
   .settings-field__input {

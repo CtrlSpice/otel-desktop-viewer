@@ -203,7 +203,7 @@
     dialogElement?.showModal()
     await tick()
     dialogElement?.focus()
-    void refreshSettings(snapshot !== null)
+    void refreshSettings(true)
     void refreshSessions(Boolean(sessions?.managed))
   }
 

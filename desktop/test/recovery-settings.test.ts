@@ -138,13 +138,26 @@ test('mergeStartupPortsIntoSettingsJson preserves valid fields and drops invalid
     grpcPort: 14317,
   })
 
-  // Preserves valid non-canonical IPv6, underscore host, and bare byte integer sizes
+  // Preserves valid non-canonical IPv6, underscore host, bare byte integer sizes, and custom redaction rules
   const validEdgeCases = JSON.parse(
     mergeStartupPortsIntoSettingsJson(
       JSON.stringify({
         host: ' 2001:0db8::1 ',
         dbMaxSize: '104857600',
         selfTelemetryEndpoint: 'otel_collector:4318',
+        blockedKeyPatterns: [
+          '  (?i)^customer_id$  ',
+          '(?i)^customer_id$',
+          '(?P<id>secret_[0-9]+)',
+          '.*',
+        ],
+        blockedValues: [
+          '/Users/moya',
+          '(?U:BEGIN.+END)',
+          '\\x{41}+',
+          '\\QC:\\Users\\moya\\E',
+          '\\b',
+        ],
       }),
       { browserPort: 8099, httpPort: 14318, grpcPort: 14317 }
     )
@@ -153,6 +166,13 @@ test('mergeStartupPortsIntoSettingsJson preserves valid fields and drops invalid
     host: '2001:0db8::1',
     dbMaxSize: '104857600',
     selfTelemetryEndpoint: 'otel_collector:4318',
+    blockedKeyPatterns: ['(?i)^customer_id$', '(?P<id>secret_[0-9]+)'],
+    blockedValues: [
+      '/Users/moya',
+      '(?U:BEGIN.+END)',
+      '\\x{41}+',
+      '\\QC:\\Users\\moya\\E',
+    ],
     browserPort: 8099,
     httpPort: 14318,
     grpcPort: 14317,
@@ -167,6 +187,8 @@ test('mergeStartupPortsIntoSettingsJson preserves valid fields and drops invalid
     { selfTelemetryEndpoint: 'localhost:0' },
     { selfTelemetryEndpoint: 'http://user:pass@localhost:4318' },
     { selfTelemetryEndpoint: 'http://localhost:' },
+    { blockedKeyPatterns: ['.*'] },
+    { blockedValues: ['(unclosed'] },
   ]) {
     const cleaned = JSON.parse(
       mergeStartupPortsIntoSettingsJson(JSON.stringify(invalidCase), {

@@ -74,6 +74,8 @@ const SETTING_FIELDS: SettingField[] = [
   'openBrowser',
   'dbMaxSize',
   'selfTelemetryEndpoint',
+  'blockedKeyPatterns',
+  'blockedValues',
 ]
 
 function isPlainObject(
@@ -105,6 +107,14 @@ function isSettingSource(value: SettingSource): boolean {
   return value === 'default' || value === 'file' || value === 'flag'
 }
 
+function isStringArray(value: string[]): boolean {
+  return Array.isArray(value) && value.every(isStringValue)
+}
+
+function isOptionalStringArray(value: string[] | null | undefined): boolean {
+  return value === undefined || value === null || isStringArray(value)
+}
+
 function isSettingsValues(values: SettingsValues): boolean {
   return (
     isPlainObject(values) &&
@@ -114,7 +124,9 @@ function isSettingsValues(values: SettingsValues): boolean {
     isPortValue(values.browserPort) &&
     isBooleanValue(values.openBrowser) &&
     isStringValue(values.dbMaxSize) &&
-    isStringValue(values.selfTelemetryEndpoint)
+    isStringValue(values.selfTelemetryEndpoint) &&
+    isStringArray(values.blockedKeyPatterns) &&
+    isStringArray(values.blockedValues)
   )
 }
 
@@ -139,7 +151,9 @@ function isSavedSettings(saved: SavedSettings): boolean {
     isOptionalPort(saved.browserPort) &&
     isOptionalBoolean(saved.openBrowser) &&
     isOptionalString(saved.dbMaxSize) &&
-    isOptionalString(saved.selfTelemetryEndpoint)
+    isOptionalString(saved.selfTelemetryEndpoint) &&
+    isOptionalStringArray(saved.blockedKeyPatterns) &&
+    isOptionalStringArray(saved.blockedValues)
   )
 }
 

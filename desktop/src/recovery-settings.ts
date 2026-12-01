@@ -31,6 +31,8 @@ type SavedSettingsFile = {
   openBrowser?: boolean
   dbMaxSize?: string
   selfTelemetryEndpoint?: string
+  blockedKeyPatterns?: string[]
+  blockedValues?: string[]
 }
 
 export const DEFAULT_STARTUP_PORTS: Readonly<StartupPorts> = {
@@ -224,6 +226,512 @@ function isValidSavedSelfTelemetryEndpoint(value: unknown): value is string {
   }
 }
 
+const MAX_SAVED_PATTERNS = 64
+const MAX_SAVED_PATTERN_LENGTH = 256
+const utf8PatternEncoder = new TextEncoder()
+
+const POSIX_CLASS_NAMES = new Set([
+  'alnum',
+  'alpha',
+  'ascii',
+  'blank',
+  'cntrl',
+  'digit',
+  'graph',
+  'lower',
+  'print',
+  'punct',
+  'space',
+  'upper',
+  'word',
+  'xdigit',
+])
+
+const SINGLE_LETTER_UNICODE_CATS = new Set(['C', 'L', 'M', 'N', 'P', 'S', 'Z'])
+
+const GO_ONLY_UNICODE_PROPS = new Set(['Any', 'ASCII', 'Assigned'])
+
+function isHexDigit(ch: string): boolean {
+  return (
+    (ch >= '0' && ch <= '9') ||
+    (ch >= 'a' && ch <= 'f') ||
+    (ch >= 'A' && ch <= 'F')
+  )
+}
+
+function isOctalDigit(ch: string): boolean {
+  return ch >= '0' && ch <= '7'
+}
+
+function isAsciiAlnum(ch: string): boolean {
+  return (
+    (ch >= '0' && ch <= '9') ||
+    (ch >= 'a' && ch <= 'z') ||
+    (ch >= 'A' && ch <= 'Z')
+  )
+}
+
+function isValidGoUnicodeProperty(name: string): boolean {
+  if (!/^[A-Za-z_]+$/.test(name)) return false
+  if (GO_ONLY_UNICODE_PROPS.has(name)) return true
+  try {
+    new RegExp(`\\p{${name}}`, 'u')
+    return true
+  } catch {
+    return false
+  }
+}
+
+type RepeatQuantifierMatch = {
+  length: number
+  min: number
+}
+
+type Re2CharEscapeStep = {
+  ok: boolean
+  isClass: boolean
+  codePoint: number
+}
+
+type Re2AtomStep = {
+  ok: boolean
+  zeroLength: boolean
+  quantifiable: boolean
+}
+
+type Re2BranchStep = {
+  ok: boolean
+  zeroLength: boolean
+}
+
+function matchRepeatQuantifier(
+  expr: string,
+  pos: number
+): RepeatQuantifierMatch | 'invalid' | null {
+  if (expr[pos] !== '{') return null
+  const match = /^\{(\d+)(?:,(\d*))?\}/.exec(expr.slice(pos))
+  if (!match || !match[1]) return null
+  const min = Number(match[1])
+  if (!Number.isInteger(min) || min > 1000) return 'invalid'
+  const maxStr = match[2]
+  if (maxStr !== undefined && maxStr !== '') {
+    const max = Number(maxStr)
+    if (!Number.isInteger(max) || max > 1000 || max < min) return 'invalid'
+  }
+  return { length: match[0].length, min }
+}
+
+function isValidGoRe2Pattern(expr: string): boolean {
+  let pos = 0
+
+  function parseCharOrClassEscape(): Re2CharEscapeStep {
+    if (pos >= expr.length) return { ok: false, isClass: false, codePoint: 0 }
+    const esc = expr[pos]!
+    if (
+      esc === 'd' ||
+      esc === 'D' ||
+      esc === 's' ||
+      esc === 'S' ||
+      esc === 'w' ||
+      esc === 'W'
+    ) {
+      pos += 1
+      return { ok: true, isClass: true, codePoint: -1 }
+    }
+    switch (esc) {
+      case 'a':
+        pos += 1
+        return { ok: true, isClass: false, codePoint: 0x07 }
+      case 'f':
+        pos += 1
+        return { ok: true, isClass: false, codePoint: 0x0c }
+      case 'n':
+        pos += 1
+        return { ok: true, isClass: false, codePoint: 0x0a }
+      case 'r':
+        pos += 1
+        return { ok: true, isClass: false, codePoint: 0x0d }
+      case 't':
+        pos += 1
+        return { ok: true, isClass: false, codePoint: 0x09 }
+      case 'v':
+        pos += 1
+        return { ok: true, isClass: false, codePoint: 0x0b }
+    }
+    if (esc === 'x') {
+      pos += 1
+      if (pos < expr.length && expr[pos] === '{') {
+        pos += 1
+        const start = pos
+        while (pos < expr.length && isHexDigit(expr[pos]!)) pos += 1
+        if (pos === start || pos >= expr.length || expr[pos] !== '}') {
+          return { ok: false, isClass: false, codePoint: 0 }
+        }
+        const cp = Number.parseInt(expr.slice(start, pos), 16)
+        pos += 1
+        if (!Number.isFinite(cp) || cp > 0x10ffff) {
+          return { ok: false, isClass: false, codePoint: 0 }
+        }
+        return { ok: true, isClass: false, codePoint: cp }
+      }
+      if (
+        pos + 1 >= expr.length ||
+        !isHexDigit(expr[pos]!) ||
+        !isHexDigit(expr[pos + 1]!)
+      ) {
+        return { ok: false, isClass: false, codePoint: 0 }
+      }
+      const cp = Number.parseInt(expr.slice(pos, pos + 2), 16)
+      pos += 2
+      return { ok: true, isClass: false, codePoint: cp }
+    }
+    if (esc === 'p' || esc === 'P') {
+      pos += 1
+      if (pos >= expr.length) return { ok: false, isClass: false, codePoint: 0 }
+      if (expr[pos] === '{') {
+        pos += 1
+        if (pos < expr.length && expr[pos] === '^') pos += 1
+        const start = pos
+        while (pos < expr.length && expr[pos] !== '}') pos += 1
+        const name = expr.slice(start, pos)
+        if (
+          !name ||
+          pos >= expr.length ||
+          expr[pos] !== '}' ||
+          !isValidGoUnicodeProperty(name)
+        ) {
+          return { ok: false, isClass: false, codePoint: 0 }
+        }
+        pos += 1
+        return { ok: true, isClass: true, codePoint: -1 }
+      }
+      if (!SINGLE_LETTER_UNICODE_CATS.has(expr[pos]!)) {
+        return { ok: false, isClass: false, codePoint: 0 }
+      }
+      pos += 1
+      return { ok: true, isClass: true, codePoint: -1 }
+    }
+    if (isOctalDigit(esc)) {
+      const start = pos
+      let count = 0
+      while (pos < expr.length && count < 3 && isOctalDigit(expr[pos]!)) {
+        pos += 1
+        count += 1
+      }
+      const digits = expr.slice(start, pos)
+      if (esc !== '0' && digits.length < 3) {
+        return { ok: false, isClass: false, codePoint: 0 }
+      }
+      const cp = Number.parseInt(digits, 8)
+      if (cp > 0x10ffff) return { ok: false, isClass: false, codePoint: 0 }
+      return { ok: true, isClass: false, codePoint: cp }
+    }
+    if (!isAsciiAlnum(esc)) {
+      const cp = expr.codePointAt(pos)!
+      pos += cp > 0xffff ? 2 : 1
+      return { ok: true, isClass: false, codePoint: cp }
+    }
+    return { ok: false, isClass: false, codePoint: 0 }
+  }
+
+  function parseCharClass(): Re2AtomStep {
+    pos += 1
+    if (pos < expr.length && expr[pos] === '^') pos += 1
+    let first = true
+    while (pos < expr.length) {
+      if (!first && expr[pos] === ']') {
+        pos += 1
+        return { ok: true, zeroLength: false, quantifiable: true }
+      }
+      first = false
+      if (expr.startsWith('[:', pos)) {
+        const closeIdx = expr.indexOf(':]', pos + 2)
+        if (closeIdx !== -1) {
+          let name = expr.slice(pos + 2, closeIdx)
+          if (name.startsWith('^')) name = name.slice(1)
+          if (!POSIX_CLASS_NAMES.has(name)) {
+            return { ok: false, zeroLength: false, quantifiable: false }
+          }
+          pos = closeIdx + 2
+          continue
+        }
+      }
+      let loIsClass = false
+      let loCp = 0
+      if (expr[pos] === '\\') {
+        pos += 1
+        const esc = parseCharOrClassEscape()
+        if (!esc.ok) {
+          return { ok: false, zeroLength: false, quantifiable: false }
+        }
+        loIsClass = esc.isClass
+        loCp = esc.codePoint
+      } else {
+        loCp = expr.codePointAt(pos)!
+        pos += loCp > 0xffff ? 2 : 1
+      }
+      if (pos + 1 < expr.length && expr[pos] === '-' && expr[pos + 1] !== ']') {
+        if (loIsClass || expr.startsWith('[:', pos + 1)) {
+          return { ok: false, zeroLength: false, quantifiable: false }
+        }
+        pos += 1
+        let hiIsClass = false
+        let hiCp = 0
+        if (expr[pos] === '\\') {
+          pos += 1
+          const hiEsc = parseCharOrClassEscape()
+          if (!hiEsc.ok) {
+            return { ok: false, zeroLength: false, quantifiable: false }
+          }
+          hiIsClass = hiEsc.isClass
+          hiCp = hiEsc.codePoint
+        } else {
+          hiCp = expr.codePointAt(pos)!
+          pos += hiCp > 0xffff ? 2 : 1
+        }
+        if (hiIsClass || hiCp < loCp) {
+          return { ok: false, zeroLength: false, quantifiable: false }
+        }
+      }
+    }
+    return { ok: false, zeroLength: false, quantifiable: false }
+  }
+
+  function parseGroup(): Re2AtomStep {
+    pos += 1
+    if (pos >= expr.length) {
+      return { ok: false, zeroLength: false, quantifiable: false }
+    }
+    if (expr[pos] === '?') {
+      pos += 1
+      if (pos >= expr.length) {
+        return { ok: false, zeroLength: false, quantifiable: false }
+      }
+      if (
+        expr[pos] === '=' ||
+        expr[pos] === '!' ||
+        expr.startsWith('<=', pos) ||
+        expr.startsWith('<!', pos)
+      ) {
+        return { ok: false, zeroLength: false, quantifiable: false }
+      }
+      if (expr.startsWith('P<', pos) || expr[pos] === '<') {
+        pos += expr[pos] === 'P' ? 2 : 1
+        const closeAngle = expr.indexOf('>', pos)
+        if (
+          closeAngle <= pos ||
+          !/^[A-Za-z0-9_]+$/.test(expr.slice(pos, closeAngle))
+        ) {
+          return { ok: false, zeroLength: false, quantifiable: false }
+        }
+        pos = closeAngle + 1
+        const inner = parseAlternation(true)
+        if (!inner.ok || pos >= expr.length || expr[pos] !== ')') {
+          return { ok: false, zeroLength: false, quantifiable: false }
+        }
+        pos += 1
+        return { ok: true, zeroLength: inner.zeroLength, quantifiable: true }
+      }
+      let seenMinus = false
+      let before = 0
+      let after = 0
+      while (pos < expr.length && expr[pos] !== ':' && expr[pos] !== ')') {
+        const ch = expr[pos]!
+        if (ch === '-') {
+          if (seenMinus) {
+            return { ok: false, zeroLength: false, quantifiable: false }
+          }
+          seenMinus = true
+        } else if (ch === 'i' || ch === 'm' || ch === 's' || ch === 'U') {
+          if (seenMinus) after += 1
+          else before += 1
+        } else {
+          return { ok: false, zeroLength: false, quantifiable: false }
+        }
+        pos += 1
+      }
+      if (pos >= expr.length || (seenMinus && after === 0)) {
+        return { ok: false, zeroLength: false, quantifiable: false }
+      }
+      if (expr[pos] === ')') {
+        if (before === 0 && after === 0) {
+          return { ok: false, zeroLength: false, quantifiable: false }
+        }
+        pos += 1
+        return { ok: true, zeroLength: true, quantifiable: false }
+      }
+      pos += 1
+      const scoped = parseAlternation(true)
+      if (!scoped.ok || pos >= expr.length || expr[pos] !== ')') {
+        return { ok: false, zeroLength: false, quantifiable: false }
+      }
+      pos += 1
+      return { ok: true, zeroLength: scoped.zeroLength, quantifiable: true }
+    }
+    const inner = parseAlternation(true)
+    if (!inner.ok || pos >= expr.length || expr[pos] !== ')') {
+      return { ok: false, zeroLength: false, quantifiable: false }
+    }
+    pos += 1
+    return { ok: true, zeroLength: inner.zeroLength, quantifiable: true }
+  }
+
+  function parseAtom(): Re2AtomStep {
+    const ch = expr[pos]!
+    if (ch === '^' || ch === '$') {
+      pos += 1
+      return { ok: true, zeroLength: true, quantifiable: true }
+    }
+    if (ch === '.') {
+      pos += 1
+      return { ok: true, zeroLength: false, quantifiable: true }
+    }
+    if (ch === '(') return parseGroup()
+    if (ch === '[') return parseCharClass()
+    if (ch === '\\') {
+      pos += 1
+      if (pos >= expr.length) {
+        return { ok: false, zeroLength: false, quantifiable: false }
+      }
+      const esc = expr[pos]!
+      if (esc === 'Q') {
+        pos += 1
+        const endQuote = expr.indexOf('\\E', pos)
+        if (endQuote === -1) {
+          const hasText = pos < expr.length
+          pos = expr.length
+          return { ok: true, zeroLength: !hasText, quantifiable: true }
+        }
+        const hasText = endQuote > pos
+        pos = endQuote + 2
+        return { ok: true, zeroLength: !hasText, quantifiable: true }
+      }
+      if (esc === 'A' || esc === 'z' || esc === 'b' || esc === 'B') {
+        pos += 1
+        return { ok: true, zeroLength: true, quantifiable: true }
+      }
+      const step = parseCharOrClassEscape()
+      if (!step.ok) {
+        return { ok: false, zeroLength: false, quantifiable: false }
+      }
+      return { ok: true, zeroLength: false, quantifiable: true }
+    }
+    const cp = expr.codePointAt(pos)!
+    pos += cp > 0xffff ? 2 : 1
+    return { ok: true, zeroLength: false, quantifiable: true }
+  }
+
+  function hasTrailingQuantifier(): boolean {
+    if (pos >= expr.length) return false
+    const next = expr[pos]!
+    if (next === '*' || next === '+' || next === '?') return true
+    return matchRepeatQuantifier(expr, pos) !== null
+  }
+
+  function parseConcat(stopAtCloseParen: boolean): Re2BranchStep {
+    let zeroLength = true
+    while (pos < expr.length) {
+      const ch = expr[pos]!
+      if (ch === '|' || (stopAtCloseParen && ch === ')')) break
+      if (
+        ch === ')' ||
+        ch === '*' ||
+        ch === '+' ||
+        ch === '?' ||
+        matchRepeatQuantifier(expr, pos) !== null
+      ) {
+        return { ok: false, zeroLength: false }
+      }
+      const atom = parseAtom()
+      if (!atom.ok) return { ok: false, zeroLength: false }
+      let atomZero = atom.zeroLength
+      if (pos < expr.length) {
+        const q = expr[pos]!
+        if (q === '*' || q === '?' || q === '+') {
+          if (!atom.quantifiable) return { ok: false, zeroLength: false }
+          pos += 1
+          if (q === '*' || q === '?') atomZero = true
+          if (pos < expr.length && expr[pos] === '?') pos += 1
+          if (hasTrailingQuantifier()) return { ok: false, zeroLength: false }
+        } else if (q === '{') {
+          const rep = matchRepeatQuantifier(expr, pos)
+          if (rep === 'invalid') return { ok: false, zeroLength: false }
+          if (rep !== null) {
+            if (!atom.quantifiable) return { ok: false, zeroLength: false }
+            pos += rep.length
+            if (rep.min === 0) atomZero = true
+            if (pos < expr.length && expr[pos] === '?') pos += 1
+            if (hasTrailingQuantifier()) return { ok: false, zeroLength: false }
+          }
+        }
+      }
+      if (!atomZero) zeroLength = false
+    }
+    return { ok: true, zeroLength }
+  }
+
+  function parseAlternation(stopAtCloseParen: boolean): Re2BranchStep {
+    const first = parseConcat(stopAtCloseParen)
+    if (!first.ok) return first
+    let zeroLength = first.zeroLength
+    while (pos < expr.length && expr[pos] === '|') {
+      pos += 1
+      const branch = parseConcat(stopAtCloseParen)
+      if (!branch.ok) return branch
+      if (branch.zeroLength) zeroLength = true
+    }
+    return { ok: true, zeroLength }
+  }
+
+  const parsed = parseAlternation(false)
+  return parsed.ok && pos === expr.length && !parsed.zeroLength
+}
+
+function hasControlCharacter(value: string): boolean {
+  for (let i = 0; i < value.length; i++) {
+    const code = value.charCodeAt(i)
+    if (code < 0x20 || code === 0x7f) {
+      return true
+    }
+  }
+  return false
+}
+
+function isValidSavedPattern(entry: unknown): entry is string {
+  if (!isStringValue(entry) || hasControlCharacter(entry)) {
+    return false
+  }
+  const trimmed = entry.trim()
+  if (
+    !trimmed ||
+    utf8PatternEncoder.encode(trimmed).length > MAX_SAVED_PATTERN_LENGTH
+  ) {
+    return false
+  }
+  return isValidGoRe2Pattern(trimmed)
+}
+
+function isUnknownArray(value: unknown): value is readonly unknown[] {
+  return Array.isArray(value)
+}
+
+function deduplicateSavedPatterns(entries: readonly string[]): string[] {
+  const seen = new Set<string>()
+  const out: string[] = []
+  for (const entry of entries) {
+    const trimmed = entry.trim()
+    if (!trimmed || seen.has(trimmed)) {
+      continue
+    }
+    seen.add(trimmed)
+    out.push(trimmed)
+    if (out.length >= MAX_SAVED_PATTERNS) {
+      break
+    }
+  }
+  return out
+}
+
 function parseSavedSettingsFile(rawJson: string | null): SavedSettingsFile {
   if (!rawJson) {
     return {}
@@ -257,6 +765,25 @@ function parseSavedSettingsFile(rawJson: string | null): SavedSettingsFile {
       isValidSavedSelfTelemetryEndpoint(parsed.selfTelemetryEndpoint)
     ) {
       result.selfTelemetryEndpoint = parsed.selfTelemetryEndpoint.trim()
+    }
+    if (
+      'blockedKeyPatterns' in parsed &&
+      isUnknownArray(parsed.blockedKeyPatterns)
+    ) {
+      const keys = deduplicateSavedPatterns(
+        parsed.blockedKeyPatterns.filter(isValidSavedPattern)
+      )
+      if (keys.length > 0) {
+        result.blockedKeyPatterns = keys
+      }
+    }
+    if ('blockedValues' in parsed && isUnknownArray(parsed.blockedValues)) {
+      const values = deduplicateSavedPatterns(
+        parsed.blockedValues.filter(isValidSavedPattern)
+      )
+      if (values.length > 0) {
+        result.blockedValues = values
+      }
     }
     return result
   } catch {

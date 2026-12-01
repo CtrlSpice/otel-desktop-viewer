@@ -22,6 +22,8 @@ const DEFAULTS: SettingsValues = {
   openBrowser: true,
   dbMaxSize: '2GB',
   selfTelemetryEndpoint: '',
+  blockedKeyPatterns: [],
+  blockedValues: [],
 }
 
 function makeSnapshot(
@@ -39,6 +41,8 @@ function makeSnapshot(
       openBrowser: 'default',
       dbMaxSize: 'default',
       selfTelemetryEndpoint: 'default',
+      blockedKeyPatterns: 'default',
+      blockedValues: 'default',
     },
     restartRequired: false,
     restartRequiredFields: [],
@@ -58,6 +62,8 @@ describe('settings-form', () => {
         openBrowser: 'file',
         dbMaxSize: 'default',
         selfTelemetryEndpoint: 'default',
+        blockedKeyPatterns: 'default',
+        blockedValues: 'default',
       },
     })
 
@@ -72,6 +78,8 @@ describe('settings-form', () => {
       dbMaxSizeUnit: 'GB',
       selfTelemetryEnabled: false,
       selfTelemetryEndpoint: '',
+      blockedKeyPatterns: '',
+      blockedValues: '',
     })
     expect(isDraftDirty(draft, snapshot)).toBe(false)
     expect(hasNonDefaultValues(draft, DEFAULTS)).toBe(true)
@@ -341,6 +349,8 @@ describe('settings-form', () => {
         browserPort: 9090,
         openBrowser: false,
         selfTelemetryEndpoint: '',
+        blockedKeyPatterns: ['(?i)^ssn$'],
+        blockedValues: ['/Users/moya', 'acme_[0-9]+'],
       },
       saved: { host: '127.0.0.1' },
       sources: {
@@ -351,6 +361,8 @@ describe('settings-form', () => {
         openBrowser: 'flag',
         dbMaxSize: 'default',
         selfTelemetryEndpoint: 'default',
+        blockedKeyPatterns: 'flag',
+        blockedValues: 'flag',
       },
       restartRequired: true,
       restartRequiredFields: ['host'],
@@ -367,6 +379,62 @@ describe('settings-form', () => {
     expect(runningValueBadge('openBrowser', snapshot)).toBe(
       'currently: Off (flag)'
     )
+    expect(runningValueBadge('blockedKeyPatterns', snapshot)).toBe(
+      'currently: 1 pattern (flag)'
+    )
+    expect(runningValueBadge('blockedValues', snapshot)).toBe(
+      'currently: 2 patterns (flag)'
+    )
     expect(runningValueBadge('httpPort', snapshot)).toBe('')
+  })
+
+  it('parses, deduplicates, and validates multiline custom redaction patterns', () => {
+    const base = draftFromValues(DEFAULTS)
+    const edited = {
+      ...base,
+      blockedKeyPatterns:
+        '  (?i)^customer_id$  \n\n(?i)^customer_id$\n(?P<id>secret_[0-9]+)',
+      blockedValues:
+        '/Users/moya\nBearer\\s+\\S+\n(?U:BEGIN.+END)\n\\x{41}+\n\\QC:\\Users\\moya\\E\n\\bacme_live_[A-Za-z0-9]{16,}',
+    }
+    expect(validateSettingsDraft(edited)).toEqual({})
+    expect(buildSavedPayload(edited, DEFAULTS)).toEqual({
+      blockedKeyPatterns: ['(?i)^customer_id$', '(?P<id>secret_[0-9]+)'],
+      blockedValues: [
+        '/Users/moya',
+        'Bearer\\s+\\S+',
+        '(?U:BEGIN.+END)',
+        '\\x{41}+',
+        '\\QC:\\Users\\moya\\E',
+        '\\bacme_live_[A-Za-z0-9]{16,}',
+      ],
+    })
+
+    for (const emptyMatch of [
+      'foo\n.*',
+      '\\b',
+      '^\\b$',
+      'secret|\\b',
+      '\\Q\\E',
+      '(?i)',
+      '\\z',
+    ]) {
+      expect(
+        validateSettingsDraft({ ...base, blockedValues: emptyMatch })
+          .blockedValues
+      ).toContain('pattern matches empty text')
+    }
+    expect(
+      validateSettingsDraft({ ...base, blockedValues: 'C:\\Users\\moya' })
+        .blockedValues
+    ).toContain('double backslashes')
+    expect(
+      validateSettingsDraft({ ...base, blockedKeyPatterns: '(?=secret)' })
+        .blockedKeyPatterns
+    ).toContain('lookarounds')
+    expect(
+      validateSettingsDraft({ ...base, blockedKeyPatterns: '(unclosed' })
+        .blockedKeyPatterns
+    ).toContain('Line 1: invalid regular expression')
   })
 })
