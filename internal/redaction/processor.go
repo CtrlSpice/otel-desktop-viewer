@@ -2,6 +2,7 @@ package redaction
 
 import (
 	"context"
+	"fmt"
 
 	"go.opentelemetry.io/collector/component"
 	"go.opentelemetry.io/collector/consumer"
@@ -12,13 +13,12 @@ import (
 	"go.opentelemetry.io/collector/processor/processorhelper"
 )
 
-// Type is the Collector component type for the viewer's redaction processor.
-var Type = component.MustNewType("redaction")
+var processorType = component.MustNewType("redaction")
 
 // NewFactory returns a Collector processor.Factory backed by Redactor.
 func NewFactory() processor.Factory {
 	return processor.NewFactory(
-		Type,
+		processorType,
 		createDefaultConfig,
 		processor.WithTraces(createTracesProcessor, component.StabilityLevelBeta),
 		processor.WithLogs(createLogsProcessor, component.StabilityLevelBeta),
@@ -30,13 +30,21 @@ func createDefaultConfig() component.Config {
 	return &Config{}
 }
 
+func compileProcessorConfig(cfg component.Config) (*Redactor, error) {
+	rc, ok := cfg.(*Config)
+	if !ok || rc == nil {
+		return nil, fmt.Errorf("unexpected redaction config %T", cfg)
+	}
+	return newRedactor(*rc)
+}
+
 func createTracesProcessor(
 	ctx context.Context,
 	set processor.Settings,
 	cfg component.Config,
 	next consumer.Traces,
 ) (processor.Traces, error) {
-	r, err := New(*cfg.(*Config))
+	r, err := compileProcessorConfig(cfg)
 	if err != nil {
 		return nil, err
 	}
@@ -59,7 +67,7 @@ func createLogsProcessor(
 	cfg component.Config,
 	next consumer.Logs,
 ) (processor.Logs, error) {
-	r, err := New(*cfg.(*Config))
+	r, err := compileProcessorConfig(cfg)
 	if err != nil {
 		return nil, err
 	}
@@ -82,7 +90,7 @@ func createMetricsProcessor(
 	cfg component.Config,
 	next consumer.Metrics,
 ) (processor.Metrics, error) {
-	r, err := New(*cfg.(*Config))
+	r, err := compileProcessorConfig(cfg)
 	if err != nil {
 		return nil, err
 	}

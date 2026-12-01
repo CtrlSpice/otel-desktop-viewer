@@ -43,7 +43,7 @@ func redactionTestPorts(t *testing.T, count int) []int {
 	return ports
 }
 
-// Both wire protocols feed the real upstream processor and desktop exporter.
+// Both wire protocols feed the registered redaction processor and desktop exporter.
 // HTTP JSON is also the browser file-import path. Query the actual stored values
 // and download reconstructed OTLP, so UI-only masking cannot satisfy this test.
 func TestRedactionReceiveStoreExport(t *testing.T) {
