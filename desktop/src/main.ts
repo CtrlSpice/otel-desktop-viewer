@@ -76,7 +76,11 @@ type CollectorState =
   | { status: 'starting'; controller: AbortController }
   | { status: 'running'; collector: RunningCollector }
   | { status: 'failed'; error: string }
-  | { status: 'restarting'; promise: Promise<void> }
+  | {
+      status: 'restarting'
+      controller: AbortController
+      promise: Promise<void>
+    }
   | { status: 'quitting'; promise: Promise<void> }
 
 type StartupPhase = 'waiting' | 'verifying' | 'settled'
@@ -572,10 +576,11 @@ async function syncWindowAfterRestart(
   previousOrigin: string | null,
   started: RunningCollector
 ): Promise<void> {
-  if (!mainWindow || mainWindow.isDestroyed()) {
+  const win = mainWindow
+  if (!win || win.isDestroyed()) {
     return
   }
-  const currentUrl = mainWindow.webContents.mainFrame.url
+  const currentUrl = win.webContents.mainFrame.url
   if (sameOrigin(currentUrl, started.ready.origin)) {
     return
   }
@@ -585,7 +590,18 @@ async function syncWindowAfterRestart(
     started.ready.url,
     started.ready.origin
   )
-  await mainWindow.loadURL(nextUrl)
+  try {
+    await win.loadURL(nextUrl)
+  } catch {
+    if (
+      mainWindow === win &&
+      !win.isDestroyed() &&
+      !isQuitting() &&
+      collectorState.status === 'running'
+    ) {
+      failAndQuit('Could not open the local viewer window.')
+    }
+  }
 }
 
 function closeMainWindow(): void {
@@ -607,48 +623,55 @@ async function restartViewer(): Promise<void> {
     throw new Error('The viewer is not running.')
   }
 
+  const controller = new AbortController()
   const run = (async (): Promise<void> => {
     const previousOrigin = trustedWindowOrigin ?? activeRunningOrigin()
     const current = activeRunningCollector()
     if (current) {
       await stopCollector(current)
     }
-    if (isQuitting()) {
+    if (isQuitting() || controller.signal.aborted) {
       return
     }
 
-    const controller = new AbortController()
+    let started: RunningCollector
     try {
-      const started = await startCollector(
+      started = await startCollector(
         resolvedBinaryPath,
         resolvedCollectorArgs,
         controller.signal
       )
-      if (isQuitting()) {
-        await stopCollector(started)
-        return
-      }
-      collectorState = { status: 'running', collector: started }
-      trustedWindowOrigin = started.ready.origin
-      await syncWindowAfterRestart(previousOrigin, started)
     } catch (startErr) {
-      if (!isQuitting()) {
+      if (!isQuitting() && !controller.signal.aborted) {
         const message =
           startErr instanceof Error
             ? startErr.message
             : 'Could not launch the viewer.'
         collectorState = { status: 'failed', error: message }
         trustedWindowOrigin = null
-        await openOrFocusRecoveryWindow(message)
-        if (recoveryWindow && !recoveryWindow.isDestroyed()) {
+        try {
+          await openOrFocusRecoveryWindow(message)
+        } catch {
+          failAndQuit(message)
+          throw startErr
+        }
+        if (!isQuitting() && collectorState.status === 'failed') {
           closeMainWindow()
         }
       }
       throw startErr
     }
+
+    if (isQuitting() || controller.signal.aborted) {
+      await stopCollector(started)
+      return
+    }
+    collectorState = { status: 'running', collector: started }
+    trustedWindowOrigin = started.ready.origin
+    await syncWindowAfterRestart(previousOrigin, started)
   })()
 
-  collectorState = { status: 'restarting', promise: run }
+  collectorState = { status: 'restarting', controller, promise: run }
   try {
     await run
   } finally {
@@ -992,6 +1015,7 @@ async function performQuitCleanup(): Promise<void> {
   if (collectorState.status === 'starting') {
     collectorState.controller.abort()
   } else if (collectorState.status === 'restarting') {
+    collectorState.controller.abort()
     await Promise.allSettled([collectorState.promise])
   }
   const active = Array.from(liveCollectors)
