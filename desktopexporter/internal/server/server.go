@@ -16,6 +16,7 @@ import (
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/server/rpc"
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store"
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/telemetry"
+	"github.com/CtrlSpice/otel-desktop-viewer/internal/redaction"
 	"github.com/rs/cors"
 	"go.uber.org/zap"
 )
@@ -31,6 +32,7 @@ type Server struct {
 	store          *store.Store
 	databases      DatabaseManager
 	settings       SettingsManager
+	redactor       func() *redaction.Redactor
 	otlpHTTPPort   int
 	otlpGRPCPort   int
 	jsonrpcHandler *rpc.Handler
@@ -61,6 +63,20 @@ func WithDatabaseManager(manager DatabaseManager) Option {
 // WithSettingsManager attaches a persistent startup settings controller to the server.
 func WithSettingsManager(manager SettingsManager) Option {
 	return func(s *Server) { s.settings = manager }
+}
+
+// WithRedactorProvider supplies the active Redactor shared with OTLP ingestion.
+func WithRedactorProvider(fn func() *redaction.Redactor) Option {
+	return func(s *Server) { s.redactor = fn }
+}
+
+func (s *Server) activeRedactor() (*redaction.Redactor, error) {
+	if s.redactor != nil {
+		if r := s.redactor(); r != nil {
+			return r, nil
+		}
+	}
+	return redaction.Default()
 }
 
 func NewServer(endpoint string, otlpHTTPPort int, store *store.Store, logger *zap.Logger, tel *telemetry.Telemetry, options ...Option) (*Server, error) {

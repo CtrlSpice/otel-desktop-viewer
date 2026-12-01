@@ -6,7 +6,11 @@ downloaded records use the masked values, and matching records are kept rather
 than dropped.
 
 The built-in rules in [`policy.yaml`](../internal/redaction/policy.yaml) are
-compiled into the binary and always run on ingestion.
+compiled into the binary and always run on ingestion. You can layer additional Go
+regular expressions onto them in **Settings > Redaction**, with `settings` on the
+CLI, or per launch with `--redact-key-pattern` and `--redact-value-pattern`.
+Saved custom rules apply right away to newly received telemetry without
+restarting the viewer.
 
 ## Coverage
 

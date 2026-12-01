@@ -31,6 +31,8 @@ type SavedSettingsFile = {
   openBrowser?: boolean
   dbMaxSize?: string
   selfTelemetryEndpoint?: string
+  blockedKeyPatterns?: string[]
+  blockedValues?: string[]
 }
 
 export const DEFAULT_STARTUP_PORTS: Readonly<StartupPorts> = {
@@ -224,6 +226,57 @@ function isValidSavedSelfTelemetryEndpoint(value: unknown): value is string {
   }
 }
 
+const MAX_SAVED_PATTERNS = 64
+const MAX_SAVED_PATTERN_LENGTH = 256
+
+function hasControlCharacter(value: string): boolean {
+  for (let i = 0; i < value.length; i++) {
+    const code = value.charCodeAt(i)
+    if (code < 0x20 || code === 0x7f) {
+      return true
+    }
+  }
+  return false
+}
+
+function isValidSavedPattern(entry: unknown): entry is string {
+  if (!isStringValue(entry) || hasControlCharacter(entry)) {
+    return false
+  }
+  const trimmed = entry.trim()
+  if (!trimmed || trimmed.length > MAX_SAVED_PATTERN_LENGTH) {
+    return false
+  }
+  try {
+    const stripped = trimmed.replace(/^\(\?[imsU-]+\)/, '')
+    const re = new RegExp(stripped)
+    return !re.test('')
+  } catch {
+    return false
+  }
+}
+
+function isValidSavedPatternList(value: unknown): value is string[] {
+  if (!Array.isArray(value) || value.length > MAX_SAVED_PATTERNS) {
+    return false
+  }
+  return value.every(isValidSavedPattern)
+}
+
+function normalizeSavedPatternList(values: readonly string[]): string[] {
+  const seen = new Set<string>()
+  const out: string[] = []
+  for (const raw of values) {
+    const trimmed = raw.trim()
+    if (!trimmed || seen.has(trimmed)) {
+      continue
+    }
+    seen.add(trimmed)
+    out.push(trimmed)
+  }
+  return out
+}
+
 function parseSavedSettingsFile(rawJson: string | null): SavedSettingsFile {
   if (!rawJson) {
     return {}
@@ -257,6 +310,20 @@ function parseSavedSettingsFile(rawJson: string | null): SavedSettingsFile {
       isValidSavedSelfTelemetryEndpoint(parsed.selfTelemetryEndpoint)
     ) {
       result.selfTelemetryEndpoint = parsed.selfTelemetryEndpoint.trim()
+    }
+    if (
+      'blockedKeyPatterns' in parsed &&
+      isValidSavedPatternList(parsed.blockedKeyPatterns)
+    ) {
+      result.blockedKeyPatterns = normalizeSavedPatternList(
+        parsed.blockedKeyPatterns
+      )
+    }
+    if (
+      'blockedValues' in parsed &&
+      isValidSavedPatternList(parsed.blockedValues)
+    ) {
+      result.blockedValues = normalizeSavedPatternList(parsed.blockedValues)
     }
     return result
   } catch {

@@ -43,6 +43,8 @@ func TestResolvePrecedenceAndSpecialValues(t *testing.T) {
 		OpenBrowser:           false,
 		DBMaxSize:             "512MB",
 		SelfTelemetryEndpoint: "http://localhost:4327",
+		BlockedKeyPatterns:    []string{},
+		BlockedValues:         []string{},
 	}, resolved.Effective)
 	assert.Equal(t, Sources{
 		Host:                  SourceFile,
@@ -52,6 +54,8 @@ func TestResolvePrecedenceAndSpecialValues(t *testing.T) {
 		OpenBrowser:           SourceFile,
 		DBMaxSize:             SourceFlag,
 		SelfTelemetryEndpoint: SourceFile,
+		BlockedKeyPatterns:    SourceDefault,
+		BlockedValues:         SourceDefault,
 	}, resolved.Sources)
 
 	// Empty --db-max-size CLI flag resolves to the default 2GB cap.
@@ -287,4 +291,97 @@ func TestManagerLifecycle(t *testing.T) {
 	require.ErrorIs(t, err, context.Canceled)
 	_, err = mgr.Update(canceled, FileValues{})
 	require.ErrorIs(t, err, context.Canceled)
+}
+
+func slicePtr(v ...string) *[]string {
+	cp := append([]string(nil), v...)
+	return &cp
+}
+
+func TestCustomRedactionPatternsAndLiveManagerUpdate(t *testing.T) {
+	ctx := context.Background()
+
+	// Resolve trims, deduplicates, and honors default -> file -> flag precedence.
+	resolved, err := Resolve(
+		FileValues{
+			BlockedKeyPatterns: slicePtr("  (?i)^customer_id$  ", "(?i)^customer_id$"),
+			BlockedValues:      slicePtr("/Users/moya"),
+		},
+		Overrides{
+			BlockedValues: slicePtr(`\bacme_[0-9]+`),
+		},
+	)
+	require.NoError(t, err)
+	assert.Equal(t, []string{"(?i)^customer_id$"}, resolved.Effective.BlockedKeyPatterns)
+	assert.Equal(t, []string{`\bacme_[0-9]+`}, resolved.Effective.BlockedValues)
+	assert.Equal(t, SourceFile, resolved.Sources.BlockedKeyPatterns)
+	assert.Equal(t, SourceFlag, resolved.Sources.BlockedValues)
+
+	for _, bad := range []FileValues{
+		{BlockedKeyPatterns: slicePtr("")},
+		{BlockedKeyPatterns: slicePtr(".*")},
+		{BlockedValues: slicePtr("line1\nline2")},
+		{BlockedValues: slicePtr("(unclosed")},
+	} {
+		_, err := Resolve(bad, Overrides{})
+		require.ErrorIs(t, err, ErrInvalidSettings)
+	}
+	_, err = Resolve(FileValues{}, Overrides{BlockedKeyPatterns: slicePtr(".*")})
+	require.ErrorIs(t, err, ErrInvalidSettings)
+
+	// Live applier updates Effective immediately without marking restartRequired.
+	path := FilePath(t.TempDir())
+	var appliedKeys, appliedValues []string
+	mgr := NewManager(
+		path,
+		Defaults(),
+		DefaultSources(),
+		FileValues{},
+		WithRedactionApplier(func(keys, values []string) error {
+			appliedKeys = append([]string(nil), keys...)
+			appliedValues = append([]string(nil), values...)
+			return nil
+		}),
+	)
+
+	snap, err := mgr.Update(ctx, FileValues{
+		BlockedKeyPatterns: slicePtr("(?i)^ssn$"),
+		BlockedValues:      slicePtr("/Users/moya"),
+	})
+	require.NoError(t, err)
+	assert.False(t, snap.RestartRequired)
+	assert.Empty(t, snap.RestartRequiredFields)
+	assert.Equal(t, []string{"(?i)^ssn$"}, snap.Effective.BlockedKeyPatterns)
+	assert.Equal(t, []string{"/Users/moya"}, snap.Effective.BlockedValues)
+	assert.Equal(t, SourceFile, snap.Sources.BlockedKeyPatterns)
+	assert.Equal(t, SourceFile, snap.Sources.BlockedValues)
+	assert.Equal(t, []string{"(?i)^ssn$"}, appliedKeys)
+	assert.Equal(t, []string{"/Users/moya"}, appliedValues)
+
+	// When a CLI flag overrides blockedValues, the flag stays active until relaunch.
+	flagRun := Defaults()
+	flagRun.BlockedValues = []string{"flag_secret_[0-9]+"}
+	flagSources := DefaultSources()
+	flagSources.BlockedValues = SourceFlag
+	flagMgr := NewManager(
+		FilePath(t.TempDir()),
+		flagRun,
+		flagSources,
+		FileValues{},
+		WithRedactionApplier(func(keys, values []string) error {
+			appliedKeys = append([]string(nil), keys...)
+			appliedValues = append([]string(nil), values...)
+			return nil
+		}),
+	)
+	flagSnap, err := flagMgr.Update(ctx, FileValues{
+		BlockedKeyPatterns: slicePtr("(?i)^badge$"),
+		BlockedValues:      slicePtr("saved_secret_[0-9]+"),
+	})
+	require.NoError(t, err)
+	assert.Equal(t, []string{"(?i)^badge$"}, flagSnap.Effective.BlockedKeyPatterns)
+	assert.Equal(t, []string{"flag_secret_[0-9]+"}, flagSnap.Effective.BlockedValues)
+	assert.Equal(t, []string{"flag_secret_[0-9]+"}, appliedValues)
+	assert.True(t, flagSnap.RestartRequired)
+	assert.Equal(t, []string{"blockedValues"}, flagSnap.RestartRequiredFields)
 }

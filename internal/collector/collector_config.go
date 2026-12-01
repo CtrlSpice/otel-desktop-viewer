@@ -27,12 +27,25 @@ type ConfigOptions struct {
 	// its traces and metrics to an external OTLP gRPC endpoint. An empty value
 	// keeps viewer telemetry off.
 	SelfTelemetryEndpoint string
+
+	// BlockedKeyPatterns and BlockedValues layer user redaction rules onto the
+	// built-in secret policy.
+	BlockedKeyPatterns []string
+	BlockedValues      []string
 }
 
 // quoteConfmapYAMLString escapes '$' as '$$' before quoting so confmap's
 // DefaultScheme="env" resolver never expands ${...} or collapses literal '$$'.
 func quoteConfmapYAMLString(s string) string {
 	return strconv.Quote(strings.ReplaceAll(s, "$", "$$"))
+}
+
+func quoteConfmapYAMLList(items []string) string {
+	quoted := make([]string, len(items))
+	for i, item := range items {
+		quoted[i] = quoteConfmapYAMLString(item)
+	}
+	return "[" + strings.Join(quoted, ",") + "]"
 }
 
 // URIs builds the yaml config fragments that stand in for a config
@@ -80,6 +93,12 @@ func URIs(o ConfigOptions) []string {
 	if o.OpenBrowser != nil {
 		URIs = append(URIs, `yaml:extensions::duckdb::open_browser: `+strconv.FormatBool(*o.OpenBrowser))
 	}
+	if len(o.BlockedKeyPatterns) > 0 {
+		URIs = append(URIs, `yaml:extensions::duckdb::blocked_key_patterns: `+quoteConfmapYAMLList(o.BlockedKeyPatterns))
+	}
+	if len(o.BlockedValues) > 0 {
+		URIs = append(URIs, `yaml:extensions::duckdb::blocked_values: `+quoteConfmapYAMLList(o.BlockedValues))
+	}
 	for _, entry := range []struct {
 		key   string
 		value settings.Source
@@ -91,6 +110,8 @@ func URIs(o ConfigOptions) []string {
 		{"openBrowser", o.SettingSources.OpenBrowser},
 		{"dbMaxSize", o.SettingSources.DBMaxSize},
 		{"selfTelemetryEndpoint", o.SettingSources.SelfTelemetryEndpoint},
+		{"blockedKeyPatterns", o.SettingSources.BlockedKeyPatterns},
+		{"blockedValues", o.SettingSources.BlockedValues},
 	} {
 		if entry.value != "" {
 			URIs = append(URIs, `yaml:extensions::duckdb::setting_sources::`+entry.key+`: `+quoteConfmapYAMLString(string(entry.value)))

@@ -23,6 +23,8 @@ export const test = base.extend({
             openBrowser: true,
             dbMaxSize: '2GB',
             selfTelemetryEndpoint: '',
+            blockedKeyPatterns: [],
+            blockedValues: [],
           },
           saved: {},
           defaults: {
@@ -33,6 +35,8 @@ export const test = base.extend({
             openBrowser: true,
             dbMaxSize: '2GB',
             selfTelemetryEndpoint: '',
+            blockedKeyPatterns: [],
+            blockedValues: [],
           },
           sources: {
             host: 'default',
@@ -42,6 +46,8 @@ export const test = base.extend({
             openBrowser: 'default',
             dbMaxSize: 'default',
             selfTelemetryEndpoint: 'default',
+            blockedKeyPatterns: 'default',
+            blockedValues: 'default',
           },
           restartRequired: false,
           restartRequiredFields: [],

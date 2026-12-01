@@ -12,6 +12,8 @@ const DEFAULTS = {
   openBrowser: true,
   dbMaxSize: '2GB',
   selfTelemetryEndpoint: '',
+  blockedKeyPatterns: [] as string[],
+  blockedValues: [] as string[],
 }
 
 const EMPTY_STATS = {
@@ -65,7 +67,12 @@ test('edits, saves, resets, discloses help, and passes accessibility checks on S
       return value !== undefined && value !== null && value !== DEFAULTS[field]
     })
     return {
-      effective: { ...DEFAULTS, httpPort: 5318 },
+      effective: {
+        ...DEFAULTS,
+        httpPort: 5318,
+        blockedKeyPatterns: saved.blockedKeyPatterns ?? [],
+        blockedValues: saved.blockedValues ?? [],
+      },
       saved,
       defaults: { ...DEFAULTS },
       sources: {
@@ -76,6 +83,10 @@ test('edits, saves, resets, discloses help, and passes accessibility checks on S
         openBrowser: 'default',
         dbMaxSize: 'default',
         selfTelemetryEndpoint: 'default',
+        blockedKeyPatterns: saved.blockedKeyPatterns?.length
+          ? 'file'
+          : 'default',
+        blockedValues: saved.blockedValues?.length ? 'file' : 'default',
       },
       restartRequired: changed.length > 0,
       restartRequiredFields: changed,
@@ -100,7 +111,7 @@ test('edits, saves, resets, discloses help, and passes accessibility checks on S
 
   const dialog = page.getByRole('dialog', { name: 'Settings' })
   await expect(dialog).toBeVisible()
-  await expect(dialog.getByRole('tab')).toHaveCount(2)
+  await expect(dialog.getByRole('tab')).toHaveCount(3)
   await expect(dialog.getByRole('tab', { name: 'Startup' })).toHaveAttribute(
     'aria-selected',
     'true'
@@ -371,13 +382,17 @@ test('shows all three tabs on desktop and falls back to Appearance-only when Set
 
   const dialog = page.getByRole('dialog', { name: 'Settings' })
   await expect(dialog).toBeVisible()
+  await expect(dialog.locator('.pane-header')).not.toHaveClass(
+    /pane-header--overflow/
+  )
   const tabs = dialog.getByRole('tab')
-  await expect(tabs).toHaveCount(3)
+  await expect(tabs).toHaveCount(4)
   await expect(tabs.nth(0)).toHaveAccessibleName('Databases')
-  await expect(tabs.nth(1)).toHaveAccessibleName('Startup')
-  await expect(tabs.nth(2)).toHaveAccessibleName('Appearance')
+  await expect(tabs.nth(1)).toHaveAccessibleName('Redaction')
+  await expect(tabs.nth(2)).toHaveAccessibleName('Startup')
+  await expect(tabs.nth(3)).toHaveAccessibleName('Appearance')
 
-  // All three tab labels must stay visibly rendered without container sr-only clipping.
+  // All four tab labels must stay visibly rendered without container sr-only clipping.
   const labelBoxes = await dialog
     .locator('.header-tab__label')
     .evaluateAll(labels =>
@@ -392,6 +407,7 @@ test('shows all three tabs on desktop and falls back to Appearance-only when Set
     )
   expect(labelBoxes.map(item => item.text)).toEqual([
     'Databases',
+    'Redaction',
     'Startup',
     'Appearance',
   ])
@@ -400,7 +416,21 @@ test('shows all three tabs on desktop and falls back to Appearance-only when Set
     expect(box.height).toBeGreaterThan(8)
   }
 
-  await tabs.nth(2).click()
+  // Redaction tab passes Axe with disclosure note open and validation error visible.
+  await tabs.nth(1).click()
+  await dialog
+    .getByRole('button', { name: 'About Blocked key patterns' })
+    .click()
+  await dialog.getByLabel('Blocked value patterns').fill('.*')
+  await expect(
+    dialog.getByText(/Line 1: pattern matches empty text/)
+  ).toBeVisible()
+  const redactionAxe = await new AxeBuilder({ page })
+    .include('.settings-dialog')
+    .analyze()
+  expect(redactionAxe.violations).toEqual([])
+
+  await tabs.nth(3).click()
   await expect(dialog.getByRole('button', { name: 'Apply' })).toHaveCount(0)
   await expect(dialog.getByRole('button', { name: 'Reset' })).toHaveCount(0)
   await expect(
@@ -484,6 +514,8 @@ test('wraps long running values in Startup without horizontal overflow or contro
       openBrowser: 'default',
       dbMaxSize: 'default',
       selfTelemetryEndpoint: 'file',
+      blockedKeyPatterns: 'default',
+      blockedValues: 'default',
     },
     restartRequired: true,
     restartRequiredFields: ['selfTelemetryEndpoint'],
@@ -607,6 +639,8 @@ test('opens Settings from Electron menu bridge and runs Restart now cleanly', as
         openBrowser: 'default',
         dbMaxSize: 'default',
         selfTelemetryEndpoint: 'default',
+        blockedKeyPatterns: 'default',
+        blockedValues: 'default',
       },
       restartRequired,
       restartRequiredFields: restartRequired ? ['browserPort'] : [],

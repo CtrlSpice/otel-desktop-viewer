@@ -18,6 +18,7 @@ import (
 	"net/netip"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"go.opentelemetry.io/collector/component"
@@ -28,6 +29,7 @@ import (
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/server"
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store"
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/telemetry"
+	"github.com/CtrlSpice/otel-desktop-viewer/internal/redaction"
 	"github.com/CtrlSpice/otel-desktop-viewer/internal/settings"
 )
 
@@ -56,12 +58,16 @@ type DuckDBExtension struct {
 	store     *store.Store
 	server    *server.Server
 	databases server.DatabaseManager
+	redactor  atomic.Pointer[redaction.Redactor]
 
 	retentionCancel context.CancelFunc
 	retentionDone   chan struct{}
 }
 
-var _ extensioncapabilities.PipelineWatcher = (*DuckDBExtension)(nil)
+var (
+	_ extensioncapabilities.PipelineWatcher = (*DuckDBExtension)(nil)
+	_ redaction.Provider                    = (*DuckDBExtension)(nil)
+)
 
 func newDuckDBExtension(cfg *Config, set component.TelemetrySettings) (*DuckDBExtension, error) {
 	tel, err := telemetry.New(set, cfg.SelfTelemetry(), false)
@@ -86,6 +92,11 @@ func (e *DuckDBExtension) Store() *store.Store {
 // Databases exposes the active session manager while the extension is running.
 func (e *DuckDBExtension) Databases() server.DatabaseManager {
 	return e.databases
+}
+
+// Redactor exposes the active secret redactor to pipeline processors and file imports.
+func (e *DuckDBExtension) Redactor() *redaction.Redactor {
+	return e.redactor.Load()
 }
 
 func (e *DuckDBExtension) Start(ctx context.Context, _ component.Host) error {
@@ -148,7 +159,21 @@ func (e *DuckDBExtension) Start(ctx context.Context, _ component.Host) error {
 		dbMgr = staticDatabaseManager{active: activeFilename}
 	}
 
-	settingsMgr, err := buildSettingsManager(e.cfg, managedDir)
+	initialRedactor, err := redaction.WithCustomRules(e.cfg.BlockedKeyPatterns, e.cfg.BlockedValues)
+	if err != nil {
+		_ = str.Close()
+		return err
+	}
+	e.redactor.Store(initialRedactor)
+
+	settingsMgr, err := buildSettingsManager(e.cfg, managedDir, settings.WithRedactionApplier(func(keys, values []string) error {
+		next, err := redaction.WithCustomRules(keys, values)
+		if err != nil {
+			return err
+		}
+		e.redactor.Store(next)
+		return nil
+	}))
 	if err != nil {
 		_ = str.Close()
 		return err
@@ -157,6 +182,7 @@ func (e *DuckDBExtension) Start(ctx context.Context, _ component.Host) error {
 	serverOpts := []server.Option{
 		server.WithOTLPGRPCPort(e.cfg.OTLPGRPCPort),
 		server.WithDatabaseManager(dbMgr),
+		server.WithRedactorProvider(e.Redactor),
 	}
 	if settingsMgr != nil {
 		serverOpts = append(serverOpts, server.WithSettingsManager(settingsMgr))
@@ -378,7 +404,7 @@ func (e *DuckDBExtension) storeSizeBytes(ctx context.Context, s *store.Store) in
 	return size
 }
 
-func buildSettingsManager(cfg *Config, managedDir string) (*settings.Manager, error) {
+func buildSettingsManager(cfg *Config, managedDir string, opts ...settings.ManagerOption) (*settings.Manager, error) {
 	settingsPath := strings.TrimSpace(cfg.SettingsFile)
 	if settingsPath == "" {
 		if managedDir == "" {
@@ -402,11 +428,13 @@ func buildSettingsManager(cfg *Config, managedDir string) (*settings.Manager, er
 		running.DBMaxSize = trimmedSize
 	}
 	running.SelfTelemetryEndpoint = settings.NormalizeEndpoint(cfg.SelfTelemetryEndpoint)
+	running.BlockedKeyPatterns = append([]string(nil), cfg.BlockedKeyPatterns...)
+	running.BlockedValues = append([]string(nil), cfg.BlockedValues...)
 
 	startupSaved, err := settings.LoadFile(settingsPath)
 	if err != nil {
 		return nil, err
 	}
 	sources := settings.SourcesFromMap(cfg.SettingSources)
-	return settings.NewManager(settingsPath, running, sources, startupSaved), nil
+	return settings.NewManager(settingsPath, running, sources, startupSaved, opts...), nil
 }

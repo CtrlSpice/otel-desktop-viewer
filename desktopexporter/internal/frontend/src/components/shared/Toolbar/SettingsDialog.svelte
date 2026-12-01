@@ -8,6 +8,7 @@
     RubberDuckIcon,
     SnowflakeIcon,
     Sun03Icon,
+    ViewOffSlashIcon,
   } from '@hugeicons/core-free-icons'
   import { QuestionMarkIcon } from '@/icons'
   import Checkbox from '../Checkbox.svelte'
@@ -30,7 +31,8 @@
     buildSavedPayload,
     draftFromSnapshot,
     draftFromValues,
-    hasNonDefaultValues,
+    hasNonDefaultRedactionValues,
+    hasNonDefaultStartupValues,
     isDraftDirty,
     isStorageUnit,
     runningValueBadge,
@@ -41,7 +43,7 @@
     type SettingsDraft,
   } from './settings-form'
 
-  type SettingsTab = 'databases' | 'appearance' | 'startup'
+  type SettingsTab = 'databases' | 'redaction' | 'startup' | 'appearance'
 
   const SEASON_ICONS: Record<Season, typeof FlowerIcon> = {
     haru: FlowerIcon,
@@ -116,6 +118,8 @@
     dbMaxSizeUnit: 'GB',
     selfTelemetryEnabled: false,
     selfTelemetryEndpoint: '',
+    blockedKeyPatterns: '',
+    blockedValues: '',
   })
 
   const supportsClosedBy =
@@ -141,8 +145,12 @@
   const showingDatabases = $derived(
     Boolean(sessions?.managed) && activeTab === 'databases'
   )
+  const showingRedaction = $derived(
+    Boolean(snapshot) && activeTab === 'redaction'
+  )
   const showingStartup = $derived(Boolean(snapshot) && activeTab === 'startup')
-  const showingAppearance = $derived(!showingDatabases && !showingStartup)
+  const showingForm = $derived(showingStartup || showingRedaction)
+  const showingAppearance = $derived(!showingDatabases && !showingForm)
 
   const errors = $derived(validateSettingsDraft(draft))
   const hasErrors = $derived(Object.keys(errors).length > 0)
@@ -150,20 +158,40 @@
   const busy = $derived(saving || sessionsBusy || restarting)
   const canReset = $derived(
     snapshot
-      ? hasNonDefaultValues(draft, snapshot.defaults, {
-          ignoreOpenBrowser: hideOpenBrowser,
-        })
+      ? showingRedaction
+        ? hasNonDefaultRedactionValues(draft, snapshot.defaults)
+        : hasNonDefaultStartupValues(draft, snapshot.defaults, {
+            ignoreOpenBrowser: hideOpenBrowser,
+          })
       : false
   )
+  const redactionNeedsRestart = $derived(
+    Boolean(
+      snapshot?.restartRequiredFields.some(
+        field => field === 'blockedKeyPatterns' || field === 'blockedValues'
+      )
+    )
+  )
+  const tabNeedsRestart = $derived(
+    showingRedaction
+      ? redactionNeedsRestart
+      : Boolean(snapshot?.restartRequired)
+  )
   const showRestartNow = $derived(
-    Boolean(onRestart) &&
-      (restarting || (Boolean(snapshot?.restartRequired) && !dirty))
+    Boolean(onRestart) && (restarting || (tabNeedsRestart && !dirty))
+  )
+  const activeStatusMessage = $derived(
+    showingRedaction &&
+      !redactionNeedsRestart &&
+      statusMessage === 'Saved · restart to apply'
+      ? 'Settings saved.'
+      : statusMessage
   )
   const footerNote = $derived(
     restarting
       ? ''
-      : statusMessage ||
-          (snapshot?.restartRequired && !dirty ? 'Restart to apply' : '')
+      : activeStatusMessage ||
+          (tabNeedsRestart && !dirty ? 'Restart to apply' : '')
   )
 
   $effect(() => {
@@ -286,7 +314,10 @@
 
   function selectTab(id: string) {
     if (
-      (id === 'databases' || id === 'appearance' || id === 'startup') &&
+      (id === 'databases' ||
+        id === 'redaction' ||
+        id === 'appearance' ||
+        id === 'startup') &&
       id !== activeTab
     ) {
       tabChosen = true
@@ -371,7 +402,16 @@
 
   function resetToDefaults() {
     if (!snapshot || busy) return
+    if (showingRedaction) {
+      draft.blockedKeyPatterns = snapshot.defaults.blockedKeyPatterns.join('\n')
+      draft.blockedValues = snapshot.defaults.blockedValues.join('\n')
+      openHelp = null
+      if (statusMessage) onClearStatus?.()
+      return
+    }
     const nextDraft = draftFromValues(snapshot.defaults)
+    nextDraft.blockedKeyPatterns = draft.blockedKeyPatterns
+    nextDraft.blockedValues = draft.blockedValues
     if (hideOpenBrowser) {
       nextDraft.openBrowser =
         snapshot.saved.openBrowser ?? snapshot.defaults.openBrowser
@@ -420,6 +460,15 @@
   {/key}
 {/snippet}
 
+{#snippet redactionTabIcon()}
+  <HugeiconsIcon
+    icon={ViewOffSlashIcon}
+    size={16}
+    strokeWidth={1.5}
+    aria-hidden="true"
+  />
+{/snippet}
+
 {#snippet startupTabIcon()}
   <HugeiconsIcon
     icon={Rocket01Icon}
@@ -457,7 +506,10 @@
 {/snippet}
 
 {#snippet textFieldRow(
-  field: Exclude<SettingField, 'openBrowser' | 'dbMaxSize'>,
+  field: Exclude<
+    SettingField,
+    'openBrowser' | 'dbMaxSize' | 'blockedKeyPatterns' | 'blockedValues'
+  >,
   value: string,
   onInput: (next: string) => void,
   numeric = false,
@@ -511,6 +563,55 @@
   {/if}
 {/snippet}
 
+{#snippet patternFieldRow(
+  field: 'blockedKeyPatterns' | 'blockedValues',
+  value: string,
+  placeholder: string,
+  onInput: (next: string) => void
+)}
+  {#if snapshot}
+    {@const fieldError = visibleError(field)}
+    {@const runningLine = runningValueBadge(field, snapshot)}
+    {@const helpLine = SETTING_HELP[field]}
+    <div class="settings-pattern-row" data-help-row={field}>
+      <label class="settings-input-label" for={fieldID(field)}>
+        {SETTING_LABELS[field]}
+      </label>
+      {#if runningLine}
+        <span id={runningID(field)} class="settings-running-value">
+          {runningLine}
+        </span>
+      {/if}
+      <div
+        class="input-surface settings-textarea-surface settings-pattern-row__control"
+      >
+        <textarea
+          id={fieldID(field)}
+          rows="3"
+          spellcheck="false"
+          {placeholder}
+          aria-label={SETTING_LABELS[field]}
+          class="input-surface__input settings-textarea min-w-0 w-full font-mono text-xs leading-relaxed"
+          class:input-error={Boolean(fieldError)}
+          {value}
+          aria-invalid={fieldError ? 'true' : undefined}
+          aria-describedby={describedBy(field, Boolean(runningLine))}
+          oninput={event => {
+            const next = event.currentTarget.value
+            editDraft(() => onInput(next))
+          }}></textarea>
+      </div>
+      {@render helpButton(field, SETTING_LABELS[field])}
+    </div>
+    {@render disclosureNote(field, helpLine)}
+    {#if fieldError}
+      <div class="settings-error">
+        <FieldErrorMessage id={errorID(field)} message={fieldError} />
+      </div>
+    {/if}
+  {/if}
+{/snippet}
+
 <dialog
   bind:this={element}
   class="settings-dialog popover-surface"
@@ -526,7 +627,10 @@
         ? [{ id: 'databases', label: 'Databases', icon: databasesTabIcon }]
         : []),
       ...(snapshot
-        ? [{ id: 'startup', label: 'Startup', icon: startupTabIcon }]
+        ? [
+            { id: 'redaction', label: 'Redaction', icon: redactionTabIcon },
+            { id: 'startup', label: 'Startup', icon: startupTabIcon },
+          ]
         : []),
       { id: 'appearance', label: 'Appearance', icon: appearanceTabIcon },
     ]}
@@ -549,7 +653,7 @@
     role={hasTabs ? 'tabpanel' : undefined}
     aria-labelledby={hasTabs ? paneTabID(panelID, activeTab) : undefined}
     class="settings-dialog__body"
-    class:settings-dialog__body--no-footer={!showingStartup}
+    class:settings-dialog__body--no-footer={!showingForm}
   >
     {#if showingDatabases && sessions?.managed && onSelectSession && onCreateSession}
       <SettingsSessionsSection
@@ -563,6 +667,34 @@
       />
     {:else if showingAppearance}
       <SettingsAppearanceSection />
+    {:else if showingRedaction && snapshot}
+      <form
+        id={formID}
+        class="settings-form"
+        onsubmit={event => void handleSubmit(event)}
+      >
+        <fieldset class="settings-section" disabled={busy}>
+          <legend class="sr-only">Redaction</legend>
+          <div class="settings-group">
+            {@render patternFieldRow(
+              'blockedKeyPatterns',
+              draft.blockedKeyPatterns,
+              'One regex per line, e.g. (?i)^customer_id$',
+              next => {
+                draft.blockedKeyPatterns = next
+              }
+            )}
+            {@render patternFieldRow(
+              'blockedValues',
+              draft.blockedValues,
+              'One regex per line, e.g. acme_live_[A-Za-z0-9]+',
+              next => {
+                draft.blockedValues = next
+              }
+            )}
+          </div>
+        </fieldset>
+      </form>
     {:else if showingStartup && snapshot}
       {@const dbSizeError = errors.dbMaxSize}
       {@const dbSizeRunning = runningValueBadge('dbMaxSize', snapshot)}
@@ -778,7 +910,7 @@
     {/if}
   </div>
 
-  {#if showingStartup && errorMessage}
+  {#if showingForm && errorMessage}
     <div class="settings-dialog__status">
       <div class="settings-error settings-error--status">
         <FieldErrorMessage message={errorMessage} />
@@ -786,7 +918,7 @@
     </div>
   {/if}
 
-  {#if showingStartup}
+  {#if showingForm}
     <footer class="settings-dialog__footer">
       {#if footerNote}
         <p class="settings-footer-note text-xs text-subtle" role="status">
@@ -797,7 +929,9 @@
         <button
           type="button"
           class="btn btn-sm btn-ghost text-subtle"
-          title="Reset all settings to defaults"
+          title={showingRedaction
+            ? 'Reset redaction patterns to defaults'
+            : 'Reset startup settings to defaults'}
           disabled={!canReset || busy}
           onclick={resetToDefaults}
         >
@@ -835,7 +969,7 @@
     inset: 0;
     margin: auto;
     padding: 0;
-    width: min(31rem, calc(100vw - 2rem));
+    width: min(38rem, calc(100vw - 2rem));
     max-width: calc(100vw - 2rem);
     height: fit-content;
     max-height: min(44rem, calc(100dvh - 2rem));
@@ -924,6 +1058,47 @@
   .settings-row:has(.settings-running-value) .settings-row__control {
     grid-row: 1 / 3;
     align-self: center;
+  }
+
+  .settings-pattern-row {
+    @apply grid min-w-0 items-center;
+    grid-template-columns: auto minmax(0, 1fr);
+    row-gap: 0.375rem;
+  }
+
+  .settings-pattern-row .settings-running-value {
+    grid-column: 1 / -1;
+    grid-row: 2;
+    padding-right: 13px;
+  }
+
+  .settings-pattern-row__control {
+    grid-column: 1 / -1;
+    grid-row: 2;
+  }
+
+  .settings-pattern-row:has(.settings-running-value)
+    .settings-pattern-row__control {
+    grid-row: 3;
+  }
+
+  .settings-textarea-surface {
+    @apply flex w-full;
+    border-radius: 0.75rem;
+    padding: 0.5rem 0.75rem;
+  }
+
+  .settings-textarea {
+    height: auto;
+    min-height: 4rem;
+    max-height: 10rem;
+    resize: vertical;
+  }
+
+  @media (hover: hover) {
+    .settings-pattern-row:hover .settings-help {
+      opacity: 1;
+    }
   }
 
   .settings-field__input {

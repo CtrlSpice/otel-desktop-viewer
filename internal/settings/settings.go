@@ -6,9 +6,12 @@ import (
 	"net"
 	"net/netip"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"unicode"
+
+	"github.com/CtrlSpice/otel-desktop-viewer/internal/redaction"
 )
 
 // ErrInvalidSettings indicates a caller or settings file supplied invalid startup settings.
@@ -33,27 +36,31 @@ func ValidSource(s Source) bool {
 	}
 }
 
-// Values holds the resolved startup settings used when launching the viewer.
+// Values holds the resolved startup and redaction settings used by the viewer.
 type Values struct {
-	Host                  string `json:"host"`
-	HTTPPort              int    `json:"httpPort"`
-	GRPCPort              int    `json:"grpcPort"`
-	BrowserPort           int    `json:"browserPort"`
-	OpenBrowser           bool   `json:"openBrowser"`
-	DBMaxSize             string `json:"dbMaxSize"`
-	SelfTelemetryEndpoint string `json:"selfTelemetryEndpoint"`
+	Host                  string   `json:"host"`
+	HTTPPort              int      `json:"httpPort"`
+	GRPCPort              int      `json:"grpcPort"`
+	BrowserPort           int      `json:"browserPort"`
+	OpenBrowser           bool     `json:"openBrowser"`
+	DBMaxSize             string   `json:"dbMaxSize"`
+	SelfTelemetryEndpoint string   `json:"selfTelemetryEndpoint"`
+	BlockedKeyPatterns    []string `json:"blockedKeyPatterns"`
+	BlockedValues         []string `json:"blockedValues"`
 }
 
 // FileValues holds optional saved overrides stored in settings.json.
 // Nil fields inherit the built-in default or active CLI flag.
 type FileValues struct {
-	Host                  *string `json:"host,omitempty"`
-	HTTPPort              *int    `json:"httpPort,omitempty"`
-	GRPCPort              *int    `json:"grpcPort,omitempty"`
-	BrowserPort           *int    `json:"browserPort,omitempty"`
-	OpenBrowser           *bool   `json:"openBrowser,omitempty"`
-	DBMaxSize             *string `json:"dbMaxSize,omitempty"`
-	SelfTelemetryEndpoint *string `json:"selfTelemetryEndpoint,omitempty"`
+	Host                  *string   `json:"host,omitempty"`
+	HTTPPort              *int      `json:"httpPort,omitempty"`
+	GRPCPort              *int      `json:"grpcPort,omitempty"`
+	BrowserPort           *int      `json:"browserPort,omitempty"`
+	OpenBrowser           *bool     `json:"openBrowser,omitempty"`
+	DBMaxSize             *string   `json:"dbMaxSize,omitempty"`
+	SelfTelemetryEndpoint *string   `json:"selfTelemetryEndpoint,omitempty"`
+	BlockedKeyPatterns    *[]string `json:"blockedKeyPatterns,omitempty"`
+	BlockedValues         *[]string `json:"blockedValues,omitempty"`
 }
 
 // Overrides holds optional CLI flag overrides passed on process launch.
@@ -65,6 +72,8 @@ type Overrides struct {
 	OpenBrowser           *bool
 	DBMaxSize             *string
 	SelfTelemetryEndpoint *string
+	BlockedKeyPatterns    *[]string
+	BlockedValues         *[]string
 }
 
 // Sources records the active source ("default", "file", or "flag") for each setting.
@@ -76,6 +85,8 @@ type Sources struct {
 	OpenBrowser           Source `json:"openBrowser"`
 	DBMaxSize             Source `json:"dbMaxSize"`
 	SelfTelemetryEndpoint Source `json:"selfTelemetryEndpoint"`
+	BlockedKeyPatterns    Source `json:"blockedKeyPatterns"`
+	BlockedValues         Source `json:"blockedValues"`
 }
 
 // Resolved pairs effective startup values with saved overrides, defaults, and sources.
@@ -106,6 +117,8 @@ func Defaults() Values {
 		OpenBrowser:           true,
 		DBMaxSize:             DefaultDBMaxSize,
 		SelfTelemetryEndpoint: "",
+		BlockedKeyPatterns:    []string{},
+		BlockedValues:         []string{},
 	}
 }
 
@@ -119,6 +132,8 @@ func DefaultSources() Sources {
 		OpenBrowser:           SourceDefault,
 		DBMaxSize:             SourceDefault,
 		SelfTelemetryEndpoint: SourceDefault,
+		BlockedKeyPatterns:    SourceDefault,
+		BlockedValues:         SourceDefault,
 	}
 }
 
@@ -132,6 +147,8 @@ func (s Sources) ToMap() map[string]string {
 		"openBrowser":           string(s.OpenBrowser),
 		"dbMaxSize":             string(s.DBMaxSize),
 		"selfTelemetryEndpoint": string(s.SelfTelemetryEndpoint),
+		"blockedKeyPatterns":    string(s.BlockedKeyPatterns),
+		"blockedValues":         string(s.BlockedValues),
 	}
 }
 
@@ -152,6 +169,8 @@ func SourcesFromMap(m map[string]string) Sources {
 		OpenBrowser:           pick("openBrowser"),
 		DBMaxSize:             pick("dbMaxSize"),
 		SelfTelemetryEndpoint: pick("selfTelemetryEndpoint"),
+		BlockedKeyPatterns:    pick("blockedKeyPatterns"),
+		BlockedValues:         pick("blockedValues"),
 	}
 }
 
@@ -165,6 +184,8 @@ func NormalizeFileValues(v FileValues) FileValues {
 		OpenBrowser:           cloneBoolPtr(v.OpenBrowser),
 		DBMaxSize:             cloneTrimmedStringPtr(v.DBMaxSize),
 		SelfTelemetryEndpoint: normalizeEndpointPtr(v.SelfTelemetryEndpoint),
+		BlockedKeyPatterns:    normalizePatternSlicePtr(v.BlockedKeyPatterns),
+		BlockedValues:         normalizePatternSlicePtr(v.BlockedValues),
 	}
 }
 
@@ -194,6 +215,16 @@ func ValidateFileValues(v FileValues) error {
 			return err
 		}
 	}
+	if v.BlockedKeyPatterns != nil {
+		if err := validatePatterns("blockedKeyPatterns", *v.BlockedKeyPatterns); err != nil {
+			return err
+		}
+	}
+	if v.BlockedValues != nil {
+		if err := validatePatterns("blockedValues", *v.BlockedValues); err != nil {
+			return err
+		}
+	}
 	return nil
 }
 
@@ -217,14 +248,33 @@ func ValidateValues(v Values) error {
 	if err := validateDBMaxSize(v.DBMaxSize); err != nil {
 		return err
 	}
-	return validateEndpoint(v.SelfTelemetryEndpoint)
+	if err := validateEndpoint(v.SelfTelemetryEndpoint); err != nil {
+		return err
+	}
+	if err := validatePatterns("blockedKeyPatterns", v.BlockedKeyPatterns); err != nil {
+		return err
+	}
+	return validatePatterns("blockedValues", v.BlockedValues)
 }
 
 // Resolve computes effective settings with default -> file -> flag precedence and validates the result.
 func Resolve(saved FileValues, flags Overrides) (Resolved, error) {
+	if err := ValidateFileValues(saved); err != nil {
+		return Resolved{}, err
+	}
 	normalized := NormalizeFileValues(saved)
 	if err := ValidateFileValues(normalized); err != nil {
 		return Resolved{}, err
+	}
+	if flags.BlockedKeyPatterns != nil {
+		if err := validatePatterns("blockedKeyPatterns", *flags.BlockedKeyPatterns); err != nil {
+			return Resolved{}, err
+		}
+	}
+	if flags.BlockedValues != nil {
+		if err := validatePatterns("blockedValues", *flags.BlockedValues); err != nil {
+			return Resolved{}, err
+		}
 	}
 
 	defaults := Defaults()
@@ -237,6 +287,8 @@ func Resolve(saved FileValues, flags Overrides) (Resolved, error) {
 	effective.Host = strings.TrimSpace(effective.Host)
 	effective.DBMaxSize = strings.TrimSpace(effective.DBMaxSize)
 	effective.SelfTelemetryEndpoint = NormalizeEndpoint(effective.SelfTelemetryEndpoint)
+	effective.BlockedKeyPatterns = normalizePatternSlice(effective.BlockedKeyPatterns)
+	effective.BlockedValues = normalizePatternSlice(effective.BlockedValues)
 
 	if err := ValidateValues(effective); err != nil {
 		return Resolved{}, err
@@ -268,8 +320,10 @@ func RestartRequiredFields(running Values, sources Sources, startupSaved, curren
 		runningSize = defaults.DBMaxSize
 	}
 	runningEndpoint := NormalizeEndpoint(running.SelfTelemetryEndpoint)
+	runningKeys := normalizePatternSlice(running.BlockedKeyPatterns)
+	runningValues := normalizePatternSlice(running.BlockedValues)
 
-	changed := make([]string, 0, 7)
+	changed := make([]string, 0, 9)
 	check := func(name string, src Source, sameAsRunning, sameSavedAsStartup bool) {
 		if sameAsRunning {
 			return
@@ -287,6 +341,8 @@ func RestartRequiredFields(running Values, sources Sources, startupSaved, curren
 	check("openBrowser", sources.OpenBrowser, running.OpenBrowser == next.OpenBrowser, startupNext.OpenBrowser == next.OpenBrowser)
 	check("dbMaxSize", sources.DBMaxSize, equalDBMaxSize(runningSize, next.DBMaxSize), equalDBMaxSize(startupNext.DBMaxSize, next.DBMaxSize))
 	check("selfTelemetryEndpoint", sources.SelfTelemetryEndpoint, runningEndpoint == next.SelfTelemetryEndpoint, startupNext.SelfTelemetryEndpoint == next.SelfTelemetryEndpoint)
+	check("blockedKeyPatterns", sources.BlockedKeyPatterns, slices.Equal(runningKeys, next.BlockedKeyPatterns), slices.Equal(startupNext.BlockedKeyPatterns, next.BlockedKeyPatterns))
+	check("blockedValues", sources.BlockedValues, slices.Equal(runningValues, next.BlockedValues), slices.Equal(startupNext.BlockedValues, next.BlockedValues))
 
 	return changed
 }
@@ -337,6 +393,14 @@ func applyFile(effective *Values, sources *Sources, saved FileValues) {
 		effective.SelfTelemetryEndpoint = *saved.SelfTelemetryEndpoint
 		sources.SelfTelemetryEndpoint = SourceFile
 	}
+	if saved.BlockedKeyPatterns != nil {
+		effective.BlockedKeyPatterns = normalizePatternSlice(*saved.BlockedKeyPatterns)
+		sources.BlockedKeyPatterns = SourceFile
+	}
+	if saved.BlockedValues != nil {
+		effective.BlockedValues = normalizePatternSlice(*saved.BlockedValues)
+		sources.BlockedValues = SourceFile
+	}
 }
 
 func applyFlags(effective *Values, sources *Sources, flags Overrides, defaults Values) {
@@ -372,6 +436,14 @@ func applyFlags(effective *Values, sources *Sources, flags Overrides, defaults V
 	if flags.SelfTelemetryEndpoint != nil {
 		effective.SelfTelemetryEndpoint = *flags.SelfTelemetryEndpoint
 		sources.SelfTelemetryEndpoint = SourceFlag
+	}
+	if flags.BlockedKeyPatterns != nil {
+		effective.BlockedKeyPatterns = normalizePatternSlice(*flags.BlockedKeyPatterns)
+		sources.BlockedKeyPatterns = SourceFlag
+	}
+	if flags.BlockedValues != nil {
+		effective.BlockedValues = normalizePatternSlice(*flags.BlockedValues)
+		sources.BlockedValues = SourceFlag
 	}
 }
 
@@ -570,5 +642,41 @@ func cloneBoolPtr(p *bool) *bool {
 		return nil
 	}
 	v := *p
+	return &v
+}
+
+func validatePatterns(field string, patterns []string) error {
+	if err := redaction.ValidateCustomPatterns(field, patterns); err != nil {
+		return fmt.Errorf("%w: %v", ErrInvalidSettings, err)
+	}
+	return nil
+}
+
+func normalizePatternSlice(in []string) []string {
+	if len(in) == 0 {
+		return []string{}
+	}
+	seen := make(map[string]struct{}, len(in))
+	out := make([]string, 0, len(in))
+	for _, raw := range in {
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" {
+			out = append(out, "")
+			continue
+		}
+		if _, exists := seen[trimmed]; exists {
+			continue
+		}
+		seen[trimmed] = struct{}{}
+		out = append(out, trimmed)
+	}
+	return out
+}
+
+func normalizePatternSlicePtr(p *[]string) *[]string {
+	if p == nil {
+		return nil
+	}
+	v := normalizePatternSlice(*p)
 	return &v
 }

@@ -750,6 +750,8 @@ export type SettingField =
   | 'openBrowser'
   | 'dbMaxSize'
   | 'selfTelemetryEndpoint'
+  | 'blockedKeyPatterns'
+  | 'blockedValues'
 
 export type SettingsValues = {
   host: string
@@ -759,6 +761,8 @@ export type SettingsValues = {
   openBrowser: boolean
   dbMaxSize: string
   selfTelemetryEndpoint: string
+  blockedKeyPatterns: string[]
+  blockedValues: string[]
 }
 
 export type SavedSettings = {
@@ -769,6 +773,8 @@ export type SavedSettings = {
   openBrowser?: boolean | null
   dbMaxSize?: string | null
   selfTelemetryEndpoint?: string | null
+  blockedKeyPatterns?: string[] | null
+  blockedValues?: string[] | null
 }
 
 export type SettingsSources = Record<SettingField, SettingSource>

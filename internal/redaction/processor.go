@@ -3,6 +3,7 @@ package redaction
 import (
 	"context"
 	"fmt"
+	"sync/atomic"
 
 	"go.opentelemetry.io/collector/component"
 	"go.opentelemetry.io/collector/consumer"
@@ -14,6 +15,12 @@ import (
 )
 
 var processorType = component.MustNewType("redaction")
+
+// Provider exposes the active Redactor from a Collector host extension so
+// runtime settings updates apply to incoming telemetry without restarting.
+type Provider interface {
+	Redactor() *Redactor
+}
 
 // NewFactory returns a Collector processor.Factory backed by Redactor.
 func NewFactory() processor.Factory {
@@ -38,6 +45,37 @@ func compileProcessorConfig(cfg component.Config) (*Redactor, error) {
 	return newRedactor(*rc)
 }
 
+type activeSource struct {
+	fallback *Redactor
+	provider atomic.Pointer[Provider]
+}
+
+func newActiveSource(fallback *Redactor) *activeSource {
+	return &activeSource{fallback: fallback}
+}
+
+func (s *activeSource) start(_ context.Context, host component.Host) error {
+	if host == nil {
+		return nil
+	}
+	for _, ext := range host.GetExtensions() {
+		if p, ok := ext.(Provider); ok {
+			s.provider.Store(&p)
+			break
+		}
+	}
+	return nil
+}
+
+func (s *activeSource) current() *Redactor {
+	if pp := s.provider.Load(); pp != nil {
+		if r := (*pp).Redactor(); r != nil {
+			return r
+		}
+	}
+	return s.fallback
+}
+
 func createTracesProcessor(
 	ctx context.Context,
 	set processor.Settings,
@@ -48,15 +86,17 @@ func createTracesProcessor(
 	if err != nil {
 		return nil, err
 	}
+	src := newActiveSource(r)
 	return processorhelper.NewTraces(
 		ctx,
 		set,
 		cfg,
 		next,
 		func(_ context.Context, td ptrace.Traces) (ptrace.Traces, error) {
-			r.Traces(td)
+			src.current().Traces(td)
 			return td, nil
 		},
+		processorhelper.WithStart(src.start),
 		processorhelper.WithCapabilities(consumer.Capabilities{MutatesData: true}),
 	)
 }
@@ -71,15 +111,17 @@ func createLogsProcessor(
 	if err != nil {
 		return nil, err
 	}
+	src := newActiveSource(r)
 	return processorhelper.NewLogs(
 		ctx,
 		set,
 		cfg,
 		next,
 		func(_ context.Context, ld plog.Logs) (plog.Logs, error) {
-			r.Logs(ld)
+			src.current().Logs(ld)
 			return ld, nil
 		},
+		processorhelper.WithStart(src.start),
 		processorhelper.WithCapabilities(consumer.Capabilities{MutatesData: true}),
 	)
 }
@@ -94,15 +136,17 @@ func createMetricsProcessor(
 	if err != nil {
 		return nil, err
 	}
+	src := newActiveSource(r)
 	return processorhelper.NewMetrics(
 		ctx,
 		set,
 		cfg,
 		next,
 		func(_ context.Context, md pmetric.Metrics) (pmetric.Metrics, error) {
-			r.Metrics(md)
+			src.current().Metrics(md)
 			return md, nil
 		},
+		processorhelper.WithStart(src.start),
 		processorhelper.WithCapabilities(consumer.Capabilities{MutatesData: true}),
 	)
 }

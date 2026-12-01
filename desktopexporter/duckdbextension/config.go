@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/CtrlSpice/otel-desktop-viewer/internal/redaction"
 	"github.com/CtrlSpice/otel-desktop-viewer/internal/settings"
 )
 
@@ -49,6 +50,12 @@ type Config struct {
 
 	// SelfTelemetryEndpoint records the resolved self-telemetry endpoint for /api/settings.
 	SelfTelemetryEndpoint string `mapstructure:"self_telemetry_target"`
+
+	// BlockedKeyPatterns records startup user key redaction regexes.
+	BlockedKeyPatterns []string `mapstructure:"blocked_key_patterns"`
+
+	// BlockedValues records startup user value redaction regexes.
+	BlockedValues []string `mapstructure:"blocked_values"`
 
 	// SettingSources records the per-field startup source ("default", "file", or "flag").
 	SettingSources map[string]string `mapstructure:"setting_sources"`
@@ -120,6 +127,12 @@ func (cfg *Config) Validate() error {
 		if !settings.ValidSource(settings.Source(source)) {
 			return fmt.Errorf("invalid setting source %q for %s", source, field)
 		}
+	}
+	if err := redaction.ValidateCustomPatterns("blocked_key_patterns", cfg.BlockedKeyPatterns); err != nil {
+		return err
+	}
+	if err := redaction.ValidateCustomPatterns("blocked_values", cfg.BlockedValues); err != nil {
+		return err
 	}
 
 	return nil

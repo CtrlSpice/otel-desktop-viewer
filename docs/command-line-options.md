@@ -72,3 +72,15 @@ otel-desktop-viewer --self-telemetry-endpoint http://localhost:4327
 The monitoring UI is at `http://localhost:8001`; the observed viewer's UI is at
 `http://localhost:8000`. Stop the observed viewer and wait for it to exit before
 stopping the monitoring viewer.
+
+## Add custom redaction rules
+
+| Option | Default | Behaviour |
+| --- | --- | --- |
+| `--redact-key-pattern <regex>` | Omitted | Mask the entire value of any matching attribute or JSON key. Repeat the option to add multiple Go regular expressions. |
+| `--redact-value-pattern <regex>` | Omitted | Mask matching substrings inside string values, log bodies and status messages. Repeat the option to add multiple Go regular expressions. |
+
+Custom patterns layer onto the built-in policy in [Secret redaction](secret-redaction.md)
+and reject expressions that match empty text (such as `.*`). Use
+`otel-desktop-viewer settings` to inspect or update saved rules in a running
+viewer.

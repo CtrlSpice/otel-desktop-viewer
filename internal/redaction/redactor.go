@@ -3,12 +3,66 @@ package redaction
 import (
 	"fmt"
 	"regexp"
+	"strings"
+	"unicode/utf8"
 
 	"go.opentelemetry.io/collector/pdata/pcommon"
 	"go.opentelemetry.io/collector/pdata/plog"
 	"go.opentelemetry.io/collector/pdata/pmetric"
 	"go.opentelemetry.io/collector/pdata/ptrace"
 )
+
+const (
+	// MaxCustomPatterns bounds the number of user-supplied patterns per list.
+	MaxCustomPatterns = 64
+
+	// MaxCustomPatternLength bounds the UTF-8 byte length of a single pattern.
+	MaxCustomPatternLength = 256
+)
+
+// ValidateCustomPatterns checks a slice of user-configured redaction patterns.
+func ValidateCustomPatterns(field string, patterns []string) error {
+	if len(patterns) > MaxCustomPatterns {
+		return fmt.Errorf("%s cannot exceed %d patterns", field, MaxCustomPatterns)
+	}
+	for i, expr := range patterns {
+		if err := ValidateCustomPattern(expr); err != nil {
+			return fmt.Errorf("%s[%d]: %w", field, i, err)
+		}
+	}
+	return nil
+}
+
+// ValidateCustomPattern checks that a user-configured regular expression is
+// non-empty, single-line UTF-8, bounded, valid RE2, and does not match empty text.
+func ValidateCustomPattern(expr string) error {
+	if !utf8.ValidString(expr) {
+		return fmt.Errorf("pattern must be valid UTF-8")
+	}
+	for _, r := range expr {
+		if r < 0x20 || r == 0x7f {
+			return fmt.Errorf("pattern cannot contain newlines or control characters")
+		}
+	}
+	trimmed := strings.TrimSpace(expr)
+	if trimmed == "" {
+		return fmt.Errorf("pattern cannot be empty")
+	}
+	if len(trimmed) > MaxCustomPatternLength {
+		return fmt.Errorf("pattern exceeds %d characters", MaxCustomPatternLength)
+	}
+	re, err := regexp.Compile(trimmed)
+	if err != nil {
+		if strings.Contains(trimmed, `\`) && strings.Contains(err.Error(), "escape") {
+			return fmt.Errorf("invalid regular expression %q: %w (double backslashes as \\\\ for literal paths)", trimmed, err)
+		}
+		return fmt.Errorf("invalid regular expression %q: %w", trimmed, err)
+	}
+	if re.MatchString("") {
+		return fmt.Errorf("pattern %q matches empty text and would mask every value", trimmed)
+	}
+	return nil
+}
 
 // Config defines key and value regular expressions for secret masking.
 type Config struct {

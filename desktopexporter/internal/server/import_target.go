@@ -8,7 +8,6 @@ import (
 	"net/http"
 
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store"
-	"github.com/CtrlSpice/otel-desktop-viewer/internal/redaction"
 	"go.opentelemetry.io/collector/pdata/plog"
 	"go.opentelemetry.io/collector/pdata/pmetric"
 	"go.uber.org/zap"
@@ -26,7 +25,7 @@ func (s *Server) importTargetHandler(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
-	redactor, err := redaction.Default()
+	redactor, err := s.activeRedactor()
 	if err != nil {
 		http.Error(w, "Could not initialize import lookup", http.StatusInternalServerError)
 		return

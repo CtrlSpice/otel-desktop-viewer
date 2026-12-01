@@ -22,6 +22,8 @@ const DEFAULTS: SettingsValues = {
   openBrowser: true,
   dbMaxSize: '2GB',
   selfTelemetryEndpoint: '',
+  blockedKeyPatterns: [],
+  blockedValues: [],
 }
 
 const initialSnapshot: SettingsSnapshot = {
@@ -36,6 +38,8 @@ const initialSnapshot: SettingsSnapshot = {
     openBrowser: 'default',
     dbMaxSize: 'default',
     selfTelemetryEndpoint: 'default',
+    blockedKeyPatterns: 'default',
+    blockedValues: 'default',
   },
   restartRequired: false,
   restartRequiredFields: [],
@@ -148,6 +152,7 @@ describe('SettingsButton', () => {
       'aria-selected',
       'true'
     )
+    expect(screen.getByRole('tab', { name: 'Redaction' })).toBeInTheDocument()
     expect(screen.getByRole('tab', { name: 'Appearance' })).toBeInTheDocument()
     expect(
       screen.queryByRole('tab', { name: 'Databases' })
@@ -235,11 +240,12 @@ describe('SettingsButton', () => {
     renderWithContexts(SettingsButton)
     await user.click(await screen.findByRole('button', { name: 'Settings' }))
 
-    // Databases, Appearance, and Startup tabs exist when managed sessions and settings are available.
+    // Databases, Redaction, Startup, and Appearance tabs exist when managed sessions and settings are available.
     expect(screen.getByRole('tab', { name: 'Databases' })).toHaveAttribute(
       'aria-selected',
       'true'
     )
+    expect(screen.getByRole('tab', { name: 'Redaction' })).toBeInTheDocument()
     expect(screen.getByRole('tab', { name: 'Appearance' })).toBeInTheDocument()
     expect(screen.getByRole('tab', { name: 'Startup' })).toBeInTheDocument()
     expect(
@@ -964,5 +970,94 @@ describe('SettingsButton', () => {
 
     view.unmount()
     expect(unsubscribe).toHaveBeenCalledTimes(1)
+  })
+
+  it('edits, validates, saves live without restart, and resets custom Redaction rules independently of Startup', async () => {
+    const user = userEvent.setup()
+    const startupSaved: SettingsSnapshot = {
+      ...initialSnapshot,
+      saved: { browserPort: 8085 },
+      restartRequired: true,
+      restartRequiredFields: ['browserPort'],
+    }
+    const redactionSaved: SettingsSnapshot = {
+      ...startupSaved,
+      effective: {
+        ...startupSaved.effective,
+        blockedKeyPatterns: ['(?i)^customer_id$'],
+        blockedValues: ['/Users/moya'],
+      },
+      saved: {
+        browserPort: 8085,
+        blockedKeyPatterns: ['(?i)^customer_id$'],
+        blockedValues: ['/Users/moya'],
+      },
+      sources: {
+        ...startupSaved.sources,
+        blockedKeyPatterns: 'file',
+        blockedValues: 'file',
+      },
+    }
+    const redactionReset: SettingsSnapshot = {
+      ...startupSaved,
+    }
+
+    vi.spyOn(telemetryAPI, 'getSettings')
+      .mockResolvedValueOnce(startupSaved)
+      .mockResolvedValueOnce(startupSaved)
+    vi.spyOn(telemetryAPI, 'listDatabases').mockResolvedValue({
+      managed: false,
+      active: '',
+      databases: [],
+    })
+    const updateSpy = vi
+      .spyOn(telemetryAPI, 'updateSettings')
+      .mockResolvedValueOnce(redactionSaved)
+      .mockResolvedValueOnce(redactionReset)
+
+    renderWithContexts(SettingsButton)
+    await user.click(
+      await screen.findByRole('button', { name: 'Settings (restart required)' })
+    )
+
+    const dialog = screen.getByRole('dialog', { name: 'Settings' })
+    await user.click(within(dialog).getByRole('tab', { name: 'Redaction' }))
+
+    const keysInput = within(dialog).getByLabelText('Blocked key patterns')
+    const valuesInput = within(dialog).getByLabelText('Blocked value patterns')
+    expect(within(dialog).getByRole('button', { name: 'Reset' })).toBeDisabled()
+    expect(within(dialog).getByRole('button', { name: 'Apply' })).toBeDisabled()
+
+    // Invalid empty-matching regex blocks Apply with line error.
+    await user.type(valuesInput, '.*')
+    expect(
+      within(dialog).getByText(/Line 1: pattern matches empty text/)
+    ).toBeVisible()
+    expect(within(dialog).getByRole('button', { name: 'Apply' })).toBeDisabled()
+
+    await user.clear(valuesInput)
+    await user.type(keysInput, '(?i)^customer_id$')
+    await user.type(valuesInput, '/Users/moya')
+    await user.click(within(dialog).getByRole('button', { name: 'Apply' }))
+
+    expect(updateSpy).toHaveBeenLastCalledWith(
+      {
+        browserPort: 8085,
+        blockedKeyPatterns: ['(?i)^customer_id$'],
+        blockedValues: ['/Users/moya'],
+      },
+      expect.any(AbortSignal)
+    )
+    expect(
+      await within(dialog).findByText('Settings saved.')
+    ).toBeInTheDocument()
+
+    // Reset on Redaction clears only redaction patterns while preserving saved browserPort.
+    await user.click(within(dialog).getByRole('button', { name: 'Reset' }))
+    await user.click(within(dialog).getByRole('button', { name: 'Apply' }))
+    expect(updateSpy).toHaveBeenLastCalledWith(
+      { browserPort: 8085 },
+      expect.any(AbortSignal)
+    )
   })
 })
