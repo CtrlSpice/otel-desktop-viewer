@@ -47,6 +47,9 @@
   const detailViewID = $props.id()
   let detailView = $state<DetailViewMode>('fields')
   let rawMetric = $state.raw<typeof ctx.metric>()
+  $effect.pre(() => {
+    if (!ctx.metric) rawMetric = undefined
+  })
   const actionMetric = $derived(
     detailView === 'raw' ? (rawMetric ?? ctx.metric) : ctx.metric
   )

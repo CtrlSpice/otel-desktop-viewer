@@ -245,7 +245,7 @@
     services = [...new Set([...untrack(() => services), ...names])]
   })
 
-  $effect(() => {
+  $effect.pre(() => {
     const id = page.selectedID
     untrack(() => {
       detailFetcher.select(id, keyboardDetailID === id)

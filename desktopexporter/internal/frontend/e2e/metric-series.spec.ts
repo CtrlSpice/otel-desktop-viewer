@@ -1946,7 +1946,7 @@ test.describe('independent histogram aggregate loading', () => {
     })
   }
 
-  test('retains histogram aggregates through a pending and failed metric replacement', async ({
+  test('retains histogram aggregates while pending and clears them on a failed metric replacement', async ({
     page,
   }) => {
     await page.setViewportSize({ width: 1440, height: 1000 })
@@ -1987,12 +1987,10 @@ test.describe('independent histogram aggregate loading', () => {
     await expect(
       page.getByText('Could not load the selected metric.')
     ).toBeVisible()
-    await expect(bars).toHaveCount(3)
-    expect(
-      await bars.evaluateAll(elements =>
-        elements.map(element => getComputedStyle(element).fill)
-      )
-    ).toEqual(before)
+    await expect(bars).toHaveCount(0)
+    await expect(
+      page.getByRole('table', { name: 'Metric fields' })
+    ).toHaveCount(0)
   })
 
   test('histogram and heatmap gutters fit long counts and high-precision bucket labels', async ({

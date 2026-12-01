@@ -1,7 +1,7 @@
 import { createRead } from '@/services/reads'
 
-// Keep the displayed record until its replacement is ready. Only keyboard
-// traversal is debounced; the read rejects obsolete A → B → A responses.
+// Keep the displayed record while a replacement is pending or when refreshing
+// the same identity fails. Clear it when switching to another identity fails.
 
 export type DebouncedDetailFetcher<K, D> = {
   select(key: K | null, debounce?: boolean): void
@@ -16,6 +16,8 @@ export type DebouncedDetailFetcher<K, D> = {
 export type CreateDebouncedDetailFetcherOptions<K, D> = {
   fetch: (key: K, signal: AbortSignal) => Promise<D>
   keysEqual: (a: K, b: K) => boolean
+  sameIdentity?: (a: K, b: K) => boolean
+  onError?: (key: K, error: Error) => void
   /** Quiet period after a key change, in milliseconds. */
   delayMs?: number
   fallbackErrorMessage?: string
@@ -25,21 +27,36 @@ export function createDebouncedDetailFetcher<K, D>(
   opts: CreateDebouncedDetailFetcherOptions<K, D>
 ): DebouncedDetailFetcher<K, D> {
   const delayMs = opts.delayMs ?? 150
+  const sameIdentity = opts.sameIdentity ?? opts.keysEqual
   let key: K | null = null
+  let displayed = $state.raw<{ key: K; value: D } | null>(null)
   const read = createRead<D>({
     errorMessage: opts.fallbackErrorMessage ?? 'Failed to load details',
   })
 
   function schedule(forKey: K, debounce = false) {
-    void read.load(signal => opts.fetch(forKey, signal), undefined, {
-      delayMs: debounce ? delayMs : 0,
-    })
+    void read.load(
+      signal => opts.fetch(forKey, signal),
+      value => {
+        displayed = { key: forKey, value }
+      },
+      {
+        delayMs: debounce ? delayMs : 0,
+        onError: error => {
+          if (displayed !== null && !sameIdentity(displayed.key, forKey)) {
+            displayed = null
+          }
+          opts.onError?.(forKey, error)
+        },
+      }
+    )
   }
 
   return {
     select(next: K | null, debounce = false) {
       if (next === null) {
         key = null
+        displayed = null
         read.clear()
         return
       }
@@ -48,7 +65,7 @@ export function createDebouncedDetailFetcher<K, D>(
       schedule(next, debounce)
     },
     get data() {
-      return read.data ?? null
+      return displayed?.value ?? null
     },
     get loading() {
       return read.pending

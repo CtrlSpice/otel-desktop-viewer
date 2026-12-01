@@ -162,6 +162,11 @@
     return !!a && !!b && a.traceID === b.traceID && a.spanID === b.spanID
   }
   $effect.pre(() => {
+    if (!span) {
+      rawPresentation = undefined
+      rawActivity = undefined
+      return
+    }
     const raw = rawPresentation
     if (!raw) rawActivity = undefined
     else if (sameSpan(raw.span, span)) rawActivity = presentation

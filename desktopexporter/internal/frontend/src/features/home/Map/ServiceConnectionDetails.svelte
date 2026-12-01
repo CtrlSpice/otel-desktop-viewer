@@ -19,7 +19,7 @@
   import { formatDuration } from '@/utils/time'
   import { traceServiceColor } from '@/utils/colours/trace-service-color'
   import { themeSignal } from '@/state/theme.svelte'
-  import type { ConnectionReading } from './service-map'
+  import { connectionIdentity, type ConnectionReading } from './service-map'
 
   let {
     connection,
@@ -97,6 +97,21 @@
         spans = page.items
         more = page.truncated
         displayed = reading
+      },
+      {
+        onError: () => {
+          if (
+            kind === 'replacement' &&
+            displayed &&
+            connectionIdentity(displayed.connection) !==
+              connectionIdentity(reading.connection)
+          ) {
+            cancelPagination()
+            spans = []
+            more = false
+            displayed = undefined
+          }
+        },
       }
     )
   }

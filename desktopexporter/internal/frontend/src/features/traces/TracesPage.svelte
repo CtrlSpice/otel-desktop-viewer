@@ -286,6 +286,16 @@
   >({
     keysEqual: (a, b) =>
       a.traceID === b.traceID && a.spanID === b.spanID && a.epoch === b.epoch,
+    sameIdentity: (a, b) => a.traceID === b.traceID && a.spanID === b.spanID,
+    onError: key => {
+      if (
+        displayedDetail &&
+        (displayedDetail.span.traceID !== key.traceID ||
+          displayedDetail.span.spanID !== key.spanID)
+      ) {
+        displayedDetail = undefined
+      }
+    },
     fetch: async (key, signal) => {
       const id = `${key.traceID}/${key.spanID}`
       const cached = spanCache.get(id)
@@ -545,8 +555,8 @@
       logsRequestKey: logsReading?.requestKey ?? retained?.logsRequestKey,
     }
     // A trace-wide request also belongs to the retained span in that trace.
-    // Publish its settlement even when another exact span is pending/failed;
-    // keep every span-specific value, selection and action target unchanged.
+    // Publish its settlement while another exact span is pending and keep
+    // every span-specific value, selection and action target unchanged.
     if (!fullSpan) {
       if (previous) displayedDetail = { ...previous, ...activity }
       return
@@ -663,6 +673,24 @@
           desired = spanIDs[0] ?? null
         }
         if (desired !== urlSpan) setSpanInQuery(desired)
+      },
+      {
+        onError: () => {
+          if (traceData && traceData.traceID !== traceID) {
+            traceData = null
+            previewValues = []
+            previewTraceID = ''
+            loadedPreviewKey = ''
+            previews.clear()
+          }
+          if (
+            displayedDetail &&
+            displayedDetail.span.traceID !== traceID &&
+            detailIdentity?.traceID !== traceID
+          ) {
+            displayedDetail = undefined
+          }
+        },
       }
     )
   }

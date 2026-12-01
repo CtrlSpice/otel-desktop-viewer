@@ -315,6 +315,12 @@
       },
       summary => {
         retainedSummary = summary
+      },
+      {
+        onError: () => {
+          if (retainedSummary?.metricRef !== id) retainedSummary = undefined
+          clearRetainedMetricIfSwitchingTo(id)
+        },
       }
     )
     return () => summaryRead.cancel()
@@ -328,6 +334,17 @@
   let displayedSummary = $derived(
     selectedMetric ? displayedMetricSummary : selectedSummary
   )
+
+  function clearRetainedMetricIfSwitchingTo(metricRef: string) {
+    if (selectedMetric && selectedMetric.metricRef !== metricRef) {
+      selectedMetric = undefined
+      displayedMetricSummary = undefined
+      loadedDatapointSeries = new Set()
+      chartDatapoints = new SvelteMap()
+      chartSeriesRead.clear()
+      seriesReads.clear()
+    }
+  }
   // Requested series can legitimately return no reduced datapoints (for
   // example, a cumulative baseline). Keep that distinct from omitted payloads.
   let loadedDatapointSeries = $state<ReadonlySet<string>>(new Set())
@@ -952,59 +969,65 @@
       parseMetricVisibleSeries(readRoute().query) ??
       persistedVisibleKeys(summary.metricRef) ??
       undefined
-    await detailRead.load(async signal => {
-      const { startTime, endTime } = selectionToQueryRangeNs(
-        timeContext.selection,
-        Date.now()
-      )
-      const scope = {
-        startTime,
-        endTime,
-        selection: timeContext.selection,
-        timezone: timeContext.tz,
-        timezoneOffsetNs: tzOffsetNs(),
-        timezoneName: tzName(),
-        revision: detailRevision + 1,
-      }
-      // Scalar lines and histogram heatmaps use different display resolutions.
-      const isHistogramMetric =
-        summary.metricType === 'Histogram' ||
-        summary.metricType === 'ExponentialHistogram'
-      const bucketTarget = isHistogramMetric
-        ? HEATMAP_BUCKET_TARGET
-        : METRIC_BUCKET_TARGET
-      const result =
-        (await telemetryAPI.getMetricView(
-          summary.metricRef,
+    await detailRead.load(
+      async signal => {
+        const { startTime, endTime } = selectionToQueryRangeNs(
+          timeContext.selection,
+          Date.now()
+        )
+        const scope = {
           startTime,
           endTime,
-          bucketTarget,
-          // Keep every series row; narrow only datapoints below.
-          undefined,
-          // Quantiles apply only to histogram bucket vectors.
-          isHistogramMetric ? DEFAULT_HISTOGRAM_QUANTILES : undefined,
-          // Bucket boundaries follow the reader's calendar rather than the
-          // epoch. 0 is UTC, which is what the store assumes without this.
-          scope.timezoneOffsetNs,
-          SCALAR_VIEW_BUCKETS,
-          SPARKLINE_BUCKETS,
-          undefined,
-          scope.timezoneName,
-          // Include datapoints only for drawn series; keep all series metadata.
+          selection: timeContext.selection,
+          timezone: timeContext.tz,
+          timezoneOffsetNs: tzOffsetNs(),
+          timezoneName: tzName(),
+          revision: detailRevision + 1,
+        }
+        // Scalar lines and histogram heatmaps use different display resolutions.
+        const isHistogramMetric =
+          summary.metricType === 'Histogram' ||
+          summary.metricType === 'ExponentialHistogram'
+        const bucketTarget = isHistogramMetric
+          ? HEATMAP_BUCKET_TARGET
+          : METRIC_BUCKET_TARGET
+        const result =
+          (await telemetryAPI.getMetricView(
+            summary.metricRef,
+            startTime,
+            endTime,
+            bucketTarget,
+            // Keep every series row; narrow only datapoints below.
+            undefined,
+            // Quantiles apply only to histogram bucket vectors.
+            isHistogramMetric ? DEFAULT_HISTOGRAM_QUANTILES : undefined,
+            // Bucket boundaries follow the reader's calendar rather than the
+            // epoch. 0 is UTC, which is what the store assumes without this.
+            scope.timezoneOffsetNs,
+            SCALAR_VIEW_BUCKETS,
+            SPARKLINE_BUCKETS,
+            undefined,
+            scope.timezoneName,
+            // Include datapoints only for drawn series; keep all series metadata.
+            requestedDatapointSeries,
+            DEFAULT_VISIBLE_TIMESERIES,
+            signal
+          )) ?? undefined
+        if (!result) {
+          throw new Error('The selected metric was not found.')
+        }
+        return {
+          metric: result,
+          scope,
+          summary,
           requestedDatapointSeries,
-          DEFAULT_VISIBLE_TIMESERIES,
-          signal
-        )) ?? undefined
-      if (!result) {
-        throw new Error('The selected metric was not found.')
+        }
+      },
+      publishMetricDetail,
+      {
+        onError: () => clearRetainedMetricIfSwitchingTo(summary.metricRef),
       }
-      return {
-        metric: result,
-        scope,
-        summary,
-        requestedDatapointSeries,
-      }
-    }, publishMetricDetail)
+    )
   }
 
   function publishMetricDetail({
