@@ -25,7 +25,7 @@ import (
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/logs"
 	querysearch "github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/search"
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/storetest"
-	"github.com/open-telemetry/opentelemetry-collector-contrib/processor/redactionprocessor"
+	"github.com/CtrlSpice/otel-desktop-viewer/internal/redaction"
 	"github.com/stretchr/testify/require"
 	"go.opentelemetry.io/collector/component"
 	"go.opentelemetry.io/collector/component/componenttest"
@@ -57,7 +57,7 @@ func startEvalReceiver(t *testing.T, s *evalTestServer) {
 	require.NoError(t, err)
 	var raw map[string]any
 	require.NoError(t, yaml.Unmarshal(policy, &raw))
-	factory := redactionprocessor.NewFactory()
+	factory := redaction.NewFactory()
 	cfg := factory.CreateDefaultConfig()
 	require.NoError(t, confmap.NewFromStringMap(raw["processors"].(map[string]any)["redaction"].(map[string]any)).Unmarshal(cfg))
 	p, err := factory.CreateLogs(t.Context(), processor.Settings{ID: component.MustNewID("redaction"), TelemetrySettings: componenttest.NewNopTelemetrySettings()}, cfg, sink)

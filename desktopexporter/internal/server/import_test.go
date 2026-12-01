@@ -12,6 +12,7 @@ import (
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/logs"
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/nested"
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/spans"
+	"github.com/CtrlSpice/otel-desktop-viewer/internal/redaction"
 	"github.com/stretchr/testify/require"
 	"go.opentelemetry.io/collector/pdata/pcommon"
 	"go.opentelemetry.io/collector/pdata/plog"
@@ -47,7 +48,7 @@ func TestImportConfigEndpoint(t *testing.T) {
 func TestImportTargetUsesStoredIdentityAndRedaction(t *testing.T) {
 	server, db, teardown := setupServerWithStore(t)
 	defer teardown()
-	normalizer, err := importRedactors()
+	redactor, err := redaction.Default()
 	require.NoError(t, err)
 	lookup := func(signal string, body []byte) *store.ImportTarget {
 		t.Helper()
@@ -94,7 +95,7 @@ func TestImportTargetUsesStoredIdentityAndRedaction(t *testing.T) {
 		body, err := (&plog.JSONMarshaler{}).MarshalLogs(data)
 		require.NoError(t, err)
 		require.Nil(t, lookup("logs", body))
-		require.NoError(t, normalizer.logs.ConsumeLogs(t.Context(), data))
+		redactor.Logs(data)
 		require.NoError(t, db.WithConn(func(conn driver.Conn) error { return logs.Ingest(t.Context(), conn, data) }))
 		target := lookup("logs", body)
 		require.NotNil(t, target)
@@ -121,7 +122,7 @@ func TestImportTargetUsesStoredIdentityAndRedaction(t *testing.T) {
 		body, err := (&pmetric.JSONMarshaler{}).MarshalMetrics(data)
 		require.NoError(t, err)
 		require.Nil(t, lookup("metrics", body))
-		require.NoError(t, normalizer.metrics.ConsumeMetrics(t.Context(), data))
+		redactor.Metrics(data)
 		require.NoError(t, db.WithConn(func(conn driver.Conn) error {
 			_, err := nested.IngestMetrics(t.Context(), conn, data)
 			return err

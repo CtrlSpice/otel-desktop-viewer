@@ -56,10 +56,19 @@ func TestRedactionSecretValues(t *testing.T) {
 		`Basic c3ludGhldGljLXNlY3JldA==`,
 		`eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJzeW50aGV0aWMifQ.c3ludGhldGlj`,
 		"sk-proj-" + strings.Repeat("a", 58) + "T3BlbkFJ" + strings.Repeat("b", 58),
+		"sk-proj-" + strings.Repeat("a", 64),
 		"sk-svcacct-" + strings.Repeat("a", 74) + "T3BlbkFJ" + strings.Repeat("b", 74),
 		"sk-" + strings.Repeat("a", 20) + "T3BlbkFJ" + strings.Repeat("b", 20),
 		"sk-ant-api03-" + strings.Repeat("a", 93) + "AA",
 		"sk-ant-admin01-" + strings.Repeat("a", 93) + "AA",
+		"AIza" + strings.Repeat("A", 35),
+		"AKIAIOSFODNN7EXAMPLE",
+		"hf_" + strings.Repeat("a", 34),
+		"api_org_" + strings.Repeat("a", 34),
+		"sk-or-v1-" + strings.Repeat("a", 64),
+		"gsk_" + strings.Repeat("a", 52),
+		"postgres://admin:synthetic-secret@db.internal:5432/app",
+		"redis://:synthetic-secret@127.0.0.1:6379/0",
 		"ghp_" + strings.Repeat("a", 36),
 		"gho_" + strings.Repeat("a", 36),
 		"ghu_" + strings.Repeat("a", 36),
@@ -219,32 +228,41 @@ func TestRedactionPreservesNonmatchingValues(t *testing.T) {
 	assert.Equal(t, before, after)
 }
 
-func TestRedactionUpstreamCoverageBoundaries(t *testing.T) {
+func TestRedactionCoverageAndStructuralBoundaries(t *testing.T) {
 	ts, ms := &consumertest.TracesSink{}, &consumertest.MetricsSink{}
 	tp, _, mp := startRedaction(t, ts, consumertest.NewNop(), ms)
 	traces, _, metrics := redactionFixture()
 	span := traces.ResourceSpans().At(0).ScopeSpans().At(0).Spans().At(0)
-	const unprocessed = "Bearer synthetic-unprocessed"
-	span.SetName(unprocessed)
-	span.Status().SetMessage(unprocessed)
-	span.Events().At(0).SetName(unprocessed)
-	span.Links().AppendEmpty().Attributes().PutStr("password", unprocessed)
+	nestedIn, ok := span.Attributes().Get("nested")
+	require.True(t, ok)
+	nestedIn.Map().PutInt("exact", math.MaxInt64)
+	const secret = "Bearer synthetic-secret-token"
+	span.SetName(secret)
+	span.Status().SetMessage("connect failed: postgres://admin:synthetic-secret-db@localhost:5432/app (" + secret + ")")
+	span.Events().At(0).SetName(secret)
+	span.Links().AppendEmpty().Attributes().PutStr("password", secret)
 	metric := metrics.ResourceMetrics().At(0).ScopeMetrics().At(0).Metrics().At(0)
-	metric.Metadata().PutStr("password", unprocessed)
-	metric.Gauge().DataPoints().At(0).Exemplars().AppendEmpty().FilteredAttributes().PutStr("password", unprocessed)
+	metric.Metadata().PutStr("password", secret)
+	metric.Gauge().DataPoints().At(0).Exemplars().AppendEmpty().FilteredAttributes().PutStr("password", secret)
 	require.NoError(t, tp.ConsumeTraces(t.Context(), traces))
 	require.NoError(t, mp.ConsumeMetrics(t.Context(), metrics))
 	span = ts.AllTraces()[0].ResourceSpans().At(0).ScopeSpans().At(0).Spans().At(0)
-	assert.Equal(t, unprocessed, span.Name())
-	assert.Equal(t, unprocessed, span.Status().Message())
-	assert.Equal(t, unprocessed, span.Events().At(0).Name())
-	assert.Equal(t, unprocessed, span.Links().At(0).Attributes().AsRaw()["password"])
+	// Structural operation and event names stay untouched.
+	assert.Equal(t, secret, span.Name())
+	assert.Equal(t, secret, span.Events().At(0).Name())
+	// Span status messages, link attributes, metric metadata, and exemplars are redacted.
+	assert.NotContains(t, span.Status().Message(), "synthetic-secret")
+	assert.Contains(t, span.Status().Message(), "****")
+	assert.Equal(t, "****", span.Links().At(0).Attributes().AsRaw()["password"])
 	metric = ms.AllMetrics()[0].ResourceMetrics().At(0).ScopeMetrics().At(0).Metrics().At(0)
-	assert.Equal(t, unprocessed, metric.Metadata().AsRaw()["password"])
-	assert.Equal(t, unprocessed, metric.Gauge().DataPoints().At(0).Exemplars().At(0).FilteredAttributes().AsRaw()["password"])
-	// Matching composite attributes become strings; nonmatching ones retain type.
+	assert.Equal(t, "****", metric.Metadata().AsRaw()["password"])
+	assert.Equal(t, "****", metric.Gauge().DataPoints().At(0).Exemplars().At(0).FilteredAttributes().AsRaw()["password"])
+	// Matching composite attributes preserve their container type and sibling precision.
 	nested, ok := span.Attributes().Get("nested")
 	require.True(t, ok)
-	assert.Equal(t, pcommon.ValueTypeStr, nested.Type())
-	assert.True(t, strings.Contains(nested.Str(), "****"))
+	assert.Equal(t, pcommon.ValueTypeMap, nested.Type())
+	assert.Equal(t, "****", nested.Map().AsRaw()["password"])
+	exact, ok := nested.Map().Get("exact")
+	require.True(t, ok)
+	assert.Equal(t, int64(math.MaxInt64), exact.Int())
 }
