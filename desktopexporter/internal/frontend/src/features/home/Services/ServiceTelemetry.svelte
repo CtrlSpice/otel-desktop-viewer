@@ -184,6 +184,17 @@
             group.loadedSelection = requestedSelection
             group.pageIndex = 0
             group.scrollTop = 0
+          },
+          {
+            onError: () => {
+              if (group.loadedSelection !== requestedSelection) {
+                group.cards = []
+                group.loaded = false
+                group.loadedSelection = undefined
+                group.pageIndex = 0
+                group.scrollTop = 0
+              }
+            },
           }
         )
       }

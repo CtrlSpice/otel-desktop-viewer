@@ -236,7 +236,10 @@
   let displayError = $derived(page.error ?? pageError ?? actionError)
   let listLoading = $derived(page.loading || pageLoading)
   let selectedLog = $derived(
-    page.selectedID ? (detailFetcher.data ?? undefined) : undefined
+    page.selectedID &&
+      !(detailFetcher.error && detailFetcher.data?.logRef !== page.selectedID)
+      ? (detailFetcher.data ?? undefined)
+      : undefined
   )
   let keyboardDetailID: string | null = null
 

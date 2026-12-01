@@ -505,3 +505,21 @@ it('resets delayed feedback on request identity and ends it when the active sign
   await vi.advanceTimersByTimeAsync(200)
   expect(view.queryByRole('status')).toBeNull()
 })
+
+it('retains previous service cards while pending and clears them when switching services fails', async () => {
+  const nextTraces = deferred<TraceSummary[]>()
+  vi.spyOn(telemetryAPI, 'searchTraceSummaries')
+    .mockResolvedValueOnce(traces('A'))
+    .mockReturnValueOnce(nextTraces.promise)
+  vi.mocked(telemetryAPI.searchMetricSummaries).mockResolvedValue([])
+  vi.mocked(telemetryAPI.searchLogSummaries).mockResolvedValue([])
+  const view = renderWithContexts(ServiceTelemetry, props)
+  await view.findByRole('link', { name: /A trace 0/ })
+
+  await view.rerender({ componentProps: { ...props, service: service('B') } })
+  expect(view.getByRole('link', { name: /A trace 0/ })).toBeInTheDocument()
+
+  nextTraces.reject(new Error('Service B traces unavailable'))
+  await view.findByRole('alert')
+  expect(view.queryByRole('link', { name: /A trace 0/ })).toBeNull()
+})

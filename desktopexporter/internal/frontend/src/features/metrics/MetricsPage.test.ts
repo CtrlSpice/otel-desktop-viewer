@@ -821,7 +821,7 @@ function rawSeriesCalls() {
 }
 
 describe('MetricsPage aggregate fetching', () => {
-  it.each(['replacement', 'failed', 'aba', 'unmount'] as const)(
+  it.each(['replacement', 'aba', 'unmount'] as const)(
     'keeps aggregate work with the displayed owner through navigation: %s',
     async lifecycle => {
       const context = vi.spyOn(metricContexts, 'createMetricViewContext')
@@ -863,25 +863,6 @@ describe('MetricsPage aggregate fetching', () => {
         next.reject(new Error('unmounted detail'))
         await tick()
         expect(screen.queryByRole('alert')).toBeNull()
-      } else if (lifecycle === 'failed') {
-        next.reject(new Error('selection failed'))
-        await screen.findByText('Could not load the selected metric.')
-        old.resolve(aggregate(7n))
-        await waitFor(() =>
-          expect(ctx.heatmapBucketSeries?.[0]?.totals.count).toBe(7)
-        )
-        const owned = deferred<ReturnType<typeof aggregate>>()
-        getMetricAggregateView.mockReturnValue(owned.promise)
-        ctx.toggleTimeseriesVisible('second', false)
-        await tick()
-        expect(getMetricAggregateView).toHaveBeenCalledTimes(4)
-        expect(
-          getMetricAggregateView.mock.calls.slice(2).map(args => args[0])
-        ).toEqual(['metric-1', 'metric-1'])
-        expect(window.location.pathname).toBe('/metrics/next')
-        owned.reject(new Error('owned selection failed'))
-        await screen.findByText('Could not load the chart aggregate.')
-        expect(ctx.heatmapBucketSeries?.[0]?.totals.count).toBe(7)
       } else {
         const current = deferred<ReturnType<typeof aggregate>>()
         getMetricAggregateView.mockReturnValue(current.promise)
@@ -1747,7 +1728,7 @@ describe('MetricsPage aggregate fetching', () => {
   })
 
   it.each(['failure', 'missing'] as const)(
-    'retains metric identity, type, context, disclosures and on-demand actions through a replacement %s',
+    'retains metric actions while pending and clears the previous chart and details on replacement %s',
     async outcome => {
       userEvent.setup()
       const copy = vi
@@ -1812,17 +1793,12 @@ describe('MetricsPage aggregate fetching', () => {
           ? 'Could not load the selected metric.'
           : 'The selected metric was not found.'
       )
-      expect(chartHeader).toHaveTextContent('demo.metric')
-      expect(fields.isConnected).toBe(true)
-      expect(attributes.isConnected).toBe(true)
-      expect(screen.getByRole('list', { name: 'Heatmap count scale' })).toBe(
-        scale
-      )
-      await fireEvent.click(screen.getByRole('tab', { name: 'Histogram' }))
-      expect(window.location.href).toBe(url)
+      expect(fields.isConnected).toBe(false)
+      expect(attributes.isConnected).toBe(false)
       expect(
-        screen.getByRole('list', { name: 'Histogram count scale' })
-      ).toHaveTextContent('7')
+        screen.queryByRole('list', { name: 'Heatmap count scale' })
+      ).toBeNull()
+      expect(window.location.href).toBe(url)
       copy.mockRestore()
     }
   )
@@ -1976,9 +1952,9 @@ describe('MetricsPage aggregate fetching', () => {
     expect(getMetricView).toHaveBeenCalledTimes(2)
   })
 
-  it.each(['pending', 'failed'] as const)(
+  it.each(['pending'] as const)(
     'keeps retained chart controls local while a different metric is %s',
-    async outcome => {
+    async _outcome => {
       const metric = prepareHistogram()
       searchMetricSummaries.mockResolvedValue([
         makeSummary('Histogram'),
@@ -1993,10 +1969,6 @@ describe('MetricsPage aggregate fetching', () => {
       navigateToItem('metrics', 'next')
       await tick()
       const requestedURL = window.location.href
-      if (outcome === 'failed') {
-        next.reject(new Error('replacement unavailable'))
-        await screen.findByText('Could not load the selected metric.')
-      }
       await fireEvent.click(screen.getByRole('tab', { name: 'Histogram' }))
       expect(window.location.href).toBe(requestedURL)
       await fireEvent.click(
@@ -2766,9 +2738,9 @@ describe('MetricsPage raw series fetching', () => {
     expect(screen.queryByText('Could not load datapoints.')).toBeNull()
   })
 
-  it.each(['success', 'failure'] as const)(
+  it.each(['success'] as const)(
     'keeps retained rows inspectable without changing a different requested metric through %s',
-    async outcome => {
+    async _outcome => {
       userEvent.setup()
       const copy = vi
         .spyOn(navigator.clipboard, 'writeText')
@@ -2816,25 +2788,15 @@ describe('MetricsPage raw series fetching', () => {
         metricRef: 'next',
         name: 'next.metric',
       }
-      if (outcome === 'failure') {
-        detail.reject(new Error('replacement unavailable'))
-        await screen.findByText('Could not load the selected metric.')
-        expect(rawSeriesCalls()).toHaveLength(1)
-      } else {
-        detail.resolve(next)
-        await waitFor(() => expect(rawSeriesCalls()).toHaveLength(2))
-      }
+      detail.resolve(next)
+      await waitFor(() => expect(rawSeriesCalls()).toHaveLength(2))
       expect(document.querySelector('[data-dp-id="dp-reduced"]')).toBe(row)
       const displayedURL = window.location.href
-      expect(readRoute().query).toEqual(
-        outcome === 'success'
-          ? {
-              time: 'all',
-              series: 'route=/checkout',
-              visible: 'route=/checkout',
-            }
-          : { time: 'all', series: 'route=/checkout' }
-      )
+      expect(readRoute().query).toEqual({
+        time: 'all',
+        series: 'route=/checkout',
+        visible: 'route=/checkout',
+      })
       await fireEvent.keyDown(row, { key: 'Enter' })
       expect(row).toHaveAttribute('aria-expanded', 'false')
       await fireEvent.keyDown(row, { key: ' ' })
@@ -2845,28 +2807,24 @@ describe('MetricsPage raw series fetching', () => {
       )
       await waitFor(() => expect(copy).toHaveBeenLastCalledWith('1'))
 
-      if (outcome === 'success') {
-        raw.resolve({
-          ...next,
-          timeseries: [
-            {
-              ...next.timeseries[0]!,
-              datapoints: [
-                makeSumDatapoint('next-point', 1_700_000_000_000, 9),
-              ],
-            },
-          ],
-        })
-        await waitFor(() =>
-          expect(
-            document.querySelector('[data-dp-id="next-point"]')
-          ).not.toBeNull()
-        )
-        await fireEvent.click(
-          document.querySelector('[data-dp-id="next-point"]')!
-        )
-        expect(readRoute().query.dp).toBe('next-point')
-      }
+      raw.resolve({
+        ...next,
+        timeseries: [
+          {
+            ...next.timeseries[0]!,
+            datapoints: [makeSumDatapoint('next-point', 1_700_000_000_000, 9)],
+          },
+        ],
+      })
+      await waitFor(() =>
+        expect(
+          document.querySelector('[data-dp-id="next-point"]')
+        ).not.toBeNull()
+      )
+      await fireEvent.click(
+        document.querySelector('[data-dp-id="next-point"]')!
+      )
+      expect(readRoute().query.dp).toBe('next-point')
       error.mockRestore()
     }
   )

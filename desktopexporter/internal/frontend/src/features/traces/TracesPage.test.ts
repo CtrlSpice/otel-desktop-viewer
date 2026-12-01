@@ -67,9 +67,9 @@ vi.mock('@/services/telemetry-service', async importOriginal => {
 })
 
 describe('TracesPage activity ownership and readiness', () => {
-  it.each(['pending', 'failed'] as const)(
+  it.each(['pending'] as const)(
     'keeps unfinished displayed activity running through a %s replacement',
-    async outcome => {
+    async _outcome => {
       const oldLogs = deferred<TraceLogSummary[]>()
       const nextTree = deferred<TraceData>()
       const nextSpan = deferred<SpanData>()
@@ -99,11 +99,6 @@ describe('TracesPage activity ownership and readiness', () => {
           expect(getTraceLogSummaries).toHaveBeenCalledTimes(2)
         )
         expect(oldSignal.aborted).toBe(false)
-        if (outcome === 'failed') {
-          nextTree.reject(new Error('replacement tree failed'))
-          nextSpan.reject(new Error('replacement span failed'))
-          await screen.findByText('Could not load the selected trace.')
-        }
         oldLogs.resolve([
           makeTraceLog({ bodyPreview: 'late retained activity' }),
         ])
@@ -162,80 +157,65 @@ describe('TracesPage activity ownership and readiness', () => {
     )
   })
 
-  it.each(['pending', 'failed'] as const)(
-    'retries retained activity independently of a %s different trace',
-    async outcome => {
-      const tree = deferred<TraceData>()
-      const exact = deferred<SpanData>()
-      const logs = deferred<TraceLogSummary[]>()
-      const retry = deferred<TraceLogSummary[]>()
-      searchTraceSummaries.mockResolvedValue([makeTraceSummary()])
-      getStats.mockResolvedValue(makeStats())
-      getTraceView
-        .mockResolvedValueOnce(makeTraceData(0))
-        .mockReturnValueOnce(tree.promise)
-      getSpan
-        .mockResolvedValueOnce(makeSpanNode('root').spanData)
-        .mockReturnValueOnce(exact.promise)
-      getTraceLogSummaries
-        .mockRejectedValueOnce(new Error('old activity unavailable'))
-        .mockReturnValueOnce(logs.promise)
-        .mockReturnValueOnce(retry.promise)
-      const consoleError = vi
-        .spyOn(console, 'error')
-        .mockImplementation(() => {})
-      try {
-        setTestUrl('/traces/trace-1?span=root')
-        renderWithContexts(TracesPage)
-        const detail = screen.getByRole('region', { name: 'Span details' })
-        await within(detail).findByText('Could not load correlated logs.')
-        const retryButton = within(detail).getByRole('button', {
-          name: 'Retry correlated logs',
-        })
-        navigate('/traces/missing-trace?span=root&log=next-log')
-        await waitFor(() =>
-          expect(getTraceLogSummaries).toHaveBeenCalledTimes(2)
-        )
-        const nextSignal = getTraceLogSummaries.mock.calls[1]![1] as AbortSignal
-        if (outcome === 'failed') {
-          tree.reject(new Error('new tree unavailable'))
-          await screen.findByText('Could not load the selected trace.')
-        }
-        expect(
-          within(detail).getByRole('button', { name: 'Retry correlated logs' })
-        ).toBe(retryButton)
-        await fireEvent.click(retryButton)
-        await waitFor(() =>
-          expect(getTraceLogSummaries).toHaveBeenCalledTimes(3)
-        )
-        expect(getTraceLogSummaries.mock.calls[2]![0]).toBe('trace-1')
-        expect(nextSignal.aborted).toBe(false)
-        retry.resolve([
-          makeTraceLog({ bodyPreview: 'retried retained activity' }),
-        ])
-        await within(detail).findByText('retried retained activity')
-        expect(window.location.pathname).toBe('/traces/missing-trace')
-        expect(window.location.search).toBe('?span=root&log=next-log')
-        expect(getTraceView).toHaveBeenCalledTimes(2)
-        expect(getSpan).toHaveBeenCalledTimes(2)
-        logs.resolve([
-          makeTraceLog({
-            logRef: 'next-log',
-            bodyPreview: 'new trace activity',
-          }),
-        ])
-        await tick()
-        expect(within(detail).queryByText('new trace activity')).toBeNull()
-        exact.resolve(makeSpanNode('root', 'missing-trace').spanData)
-        await within(detail).findByText('new trace activity')
-        expect(
-          within(detail).queryByText('retried retained activity')
-        ).toBeNull()
-      } finally {
-        consoleError.mockRestore()
-      }
+  it('retries retained activity independently of a pending different trace', async () => {
+    const tree = deferred<TraceData>()
+    const exact = deferred<SpanData>()
+    const logs = deferred<TraceLogSummary[]>()
+    const retry = deferred<TraceLogSummary[]>()
+    searchTraceSummaries.mockResolvedValue([makeTraceSummary()])
+    getStats.mockResolvedValue(makeStats())
+    getTraceView
+      .mockResolvedValueOnce(makeTraceData(0))
+      .mockReturnValueOnce(tree.promise)
+    getSpan
+      .mockResolvedValueOnce(makeSpanNode('root').spanData)
+      .mockReturnValueOnce(exact.promise)
+    getTraceLogSummaries
+      .mockRejectedValueOnce(new Error('old activity unavailable'))
+      .mockReturnValueOnce(logs.promise)
+      .mockReturnValueOnce(retry.promise)
+    const consoleError = vi.spyOn(console, 'error').mockImplementation(() => {})
+    try {
+      setTestUrl('/traces/trace-1?span=root')
+      renderWithContexts(TracesPage)
+      const detail = screen.getByRole('region', { name: 'Span details' })
+      await within(detail).findByText('Could not load correlated logs.')
+      const retryButton = within(detail).getByRole('button', {
+        name: 'Retry correlated logs',
+      })
+      navigate('/traces/missing-trace?span=root&log=next-log')
+      await waitFor(() => expect(getTraceLogSummaries).toHaveBeenCalledTimes(2))
+      const nextSignal = getTraceLogSummaries.mock.calls[1]![1] as AbortSignal
+      expect(
+        within(detail).getByRole('button', { name: 'Retry correlated logs' })
+      ).toBe(retryButton)
+      await fireEvent.click(retryButton)
+      await waitFor(() => expect(getTraceLogSummaries).toHaveBeenCalledTimes(3))
+      expect(getTraceLogSummaries.mock.calls[2]![0]).toBe('trace-1')
+      expect(nextSignal.aborted).toBe(false)
+      retry.resolve([
+        makeTraceLog({ bodyPreview: 'retried retained activity' }),
+      ])
+      await within(detail).findByText('retried retained activity')
+      expect(window.location.pathname).toBe('/traces/missing-trace')
+      expect(window.location.search).toBe('?span=root&log=next-log')
+      expect(getTraceView).toHaveBeenCalledTimes(2)
+      expect(getSpan).toHaveBeenCalledTimes(2)
+      logs.resolve([
+        makeTraceLog({
+          logRef: 'next-log',
+          bodyPreview: 'new trace activity',
+        }),
+      ])
+      await tick()
+      expect(within(detail).queryByText('new trace activity')).toBeNull()
+      exact.resolve(makeSpanNode('root', 'missing-trace').spanData)
+      await within(detail).findByText('new trace activity')
+      expect(within(detail).queryByText('retried retained activity')).toBeNull()
+    } finally {
+      consoleError.mockRestore()
     }
-  )
+  })
 
   function prepareRetainedSpan() {
     const root = makeSpanNode('root')
@@ -396,85 +376,10 @@ describe('TracesPage activity ownership and readiness', () => {
     }
   )
 
-  it.each(['pending', 'failed'] as const)(
-    'settles trace-owned logs into retained A while same-trace B is %s',
-    async outcome => {
-      const { other, replacement } = prepareRetainedSpan()
-      const logs = deferred<TraceLogSummary[]>()
-      getTraceLogSummaries.mockReturnValue(logs.promise)
-      renderWithContexts(TracesPage)
-      const detail = screen.getByRole('region', { name: 'Span details' })
-      const fields = await within(detail).findByRole('table', {
-        name: 'Span fields',
-      })
-      await screen.findByText('Loading correlated logs…')
-      navigate('/traces/trace-1?span=other')
-      await waitFor(() => expect(getSpan).toHaveBeenCalledTimes(2))
-      if (outcome === 'failed') {
-        replacement.reject(new Error('B exact span unavailable'))
-        await screen.findByText('B exact span unavailable')
-      }
-      logs.resolve([
-        makeTraceLog({ bodyPreview: 'received A activity' }),
-        makeTraceLog({
-          logRef: 'B-log',
-          spanID: 'other',
-          bodyPreview: 'received B activity',
-        }),
-      ])
-      await within(detail).findByText('received A activity')
-      expect(within(detail).queryByText('received B activity')).toBeNull()
-      expect(screen.queryByText('Loading correlated logs…')).toBeNull()
-      expect(
-        within(detail).getByText('Events').closest('summary')
-      ).toHaveTextContent('[1]')
-      expect(within(detail).getByRole('table', { name: 'Span fields' })).toBe(
-        fields
-      )
-      expect(fields.querySelector('[data-field="name"]')).toHaveTextContent(
-        'root'
-      )
-      expect(within(detail).getByText('· root')).toBeInTheDocument()
-      const user = userEvent.setup()
-      const bytes = '{"name":"root","exact":-0.0}'
-      const write = vi
-        .spyOn(navigator.clipboard, 'writeText')
-        .mockResolvedValue()
-      const fetch = vi.spyOn(globalThis, 'fetch').mockImplementation(
-        async () =>
-          new Response(bytes, {
-            headers: { 'Content-Type': 'application/json' },
-          })
-      )
-      await user.click(
-        within(detail).getByRole('button', { name: 'Copy span' })
-      )
-      await waitFor(() => expect(write).toHaveBeenCalledWith(bytes))
-      expect(fetch.mock.calls.at(-1)?.[0]).toBe(
-        '/export/traces/trace-1?spanId=root'
-      )
-      fetch.mockRestore()
-      write.mockRestore()
-      if (outcome === 'pending') {
-        replacement.resolve(other.spanData)
-        await within(detail).findByText('received B activity')
-        expect(within(detail).queryByText('received A activity')).toBeNull()
-        expect(fields.querySelector('[data-field="name"]')).toHaveTextContent(
-          'other'
-        )
-      }
-    }
-  )
-
-  it('publishes log failure, retry and refresh into retained A independently of failed B', async () => {
-    const { replacement } = prepareRetainedSpan()
+  it('settles trace-owned logs into retained A while same-trace B is pending', async () => {
+    const { other, replacement } = prepareRetainedSpan()
     const logs = deferred<TraceLogSummary[]>()
-    const retry = deferred<TraceLogSummary[]>()
-    const refresh = deferred<TraceLogSummary[]>()
-    getTraceLogSummaries
-      .mockReturnValueOnce(logs.promise)
-      .mockReturnValueOnce(retry.promise)
-      .mockReturnValueOnce(refresh.promise)
+    getTraceLogSummaries.mockReturnValue(logs.promise)
     renderWithContexts(TracesPage)
     const detail = screen.getByRole('region', { name: 'Span details' })
     const fields = await within(detail).findByRole('table', {
@@ -483,7 +388,66 @@ describe('TracesPage activity ownership and readiness', () => {
     await screen.findByText('Loading correlated logs…')
     navigate('/traces/trace-1?span=other')
     await waitFor(() => expect(getSpan).toHaveBeenCalledTimes(2))
-    replacement.reject(new Error('B exact span unavailable'))
+    logs.resolve([
+      makeTraceLog({ bodyPreview: 'received A activity' }),
+      makeTraceLog({
+        logRef: 'B-log',
+        spanID: 'other',
+        bodyPreview: 'received B activity',
+      }),
+    ])
+    await within(detail).findByText('received A activity')
+    expect(within(detail).queryByText('received B activity')).toBeNull()
+    expect(screen.queryByText('Loading correlated logs…')).toBeNull()
+    expect(
+      within(detail).getByText('Events').closest('summary')
+    ).toHaveTextContent('[1]')
+    expect(within(detail).getByRole('table', { name: 'Span fields' })).toBe(
+      fields
+    )
+    expect(fields.querySelector('[data-field="name"]')).toHaveTextContent(
+      'root'
+    )
+    expect(within(detail).getByText('· root')).toBeInTheDocument()
+    const user = userEvent.setup()
+    const bytes = '{"name":"root","exact":-0.0}'
+    const write = vi.spyOn(navigator.clipboard, 'writeText').mockResolvedValue()
+    const fetch = vi.spyOn(globalThis, 'fetch').mockImplementation(
+      async () =>
+        new Response(bytes, {
+          headers: { 'Content-Type': 'application/json' },
+        })
+    )
+    await user.click(within(detail).getByRole('button', { name: 'Copy span' }))
+    await waitFor(() => expect(write).toHaveBeenCalledWith(bytes))
+    expect(fetch.mock.calls.at(-1)?.[0]).toBe(
+      '/export/traces/trace-1?spanId=root'
+    )
+    fetch.mockRestore()
+    write.mockRestore()
+    replacement.resolve(other.spanData)
+    await within(detail).findByText('received B activity')
+    expect(within(detail).queryByText('received A activity')).toBeNull()
+    expect(fields.querySelector('[data-field="name"]')).toHaveTextContent(
+      'other'
+    )
+  })
+
+  it('publishes log failure and retry into retained A while B is pending, and clears A when B fails', async () => {
+    const { replacement } = prepareRetainedSpan()
+    const logs = deferred<TraceLogSummary[]>()
+    const retry = deferred<TraceLogSummary[]>()
+    getTraceLogSummaries
+      .mockReturnValueOnce(logs.promise)
+      .mockReturnValueOnce(retry.promise)
+    renderWithContexts(TracesPage)
+    const detail = screen.getByRole('region', { name: 'Span details' })
+    const fields = await within(detail).findByRole('table', {
+      name: 'Span fields',
+    })
+    await screen.findByText('Loading correlated logs…')
+    navigate('/traces/trace-1?span=other')
+    await waitFor(() => expect(getSpan).toHaveBeenCalledTimes(2))
     logs.reject(new Error('trace logs unavailable'))
     await within(detail).findByText('Could not load correlated logs.')
     expect(screen.queryByText('Loading correlated logs…')).toBeNull()
@@ -508,21 +472,18 @@ describe('TracesPage activity ownership and readiness', () => {
       within(detail).queryByText('Could not load correlated logs.')
     ).toBeNull()
     expect(screen.queryByText('Loading correlated logs…')).toBeNull()
-    await fireEvent.click(screen.getByRole('button', { name: 'Refresh' }))
-    await waitFor(() => expect(getTraceLogSummaries).toHaveBeenCalledTimes(3))
-    expect(within(detail).getByText('retried A activity')).toBeInTheDocument()
-    expect(screen.queryByText('Loading correlated logs…')).toBeNull()
-    await screen.findByText('Loading correlated logs…')
-    refresh.resolve([makeTraceLog({ bodyPreview: 'refreshed A activity' })])
-    await within(detail).findByText('refreshed A activity')
-    expect(within(detail).queryByText('retried A activity')).toBeNull()
-    expect(screen.queryByText('Loading correlated logs…')).toBeNull()
     expect(within(detail).getByRole('table', { name: 'Span fields' })).toBe(
       fields
     )
     expect(fields.querySelector('[data-field="name"]')).toHaveTextContent(
       'root'
     )
+    replacement.reject(new Error('B exact span unavailable'))
+    await screen.findByText('B exact span unavailable')
+    expect(
+      within(detail).queryByRole('table', { name: 'Span fields' })
+    ).toBeNull()
+    expect(within(detail).queryByText('retried A activity')).toBeNull()
   })
 
   it('publishes retained activity only to its own trace when span IDs match', async () => {
@@ -1215,9 +1176,9 @@ describe('TracesPage trace detail lifecycle', () => {
     expect(getSpan).toHaveBeenCalledTimes(3)
   })
 
-  it.each(['pending', 'failed'] as const)(
+  it.each(['pending'] as const)(
     'loads new columns for the displayed tree while a different trace is %s',
-    async outcome => {
+    async _outcome => {
       const next = deferred<TraceData>()
       const preview = deferred<TraceColumnPreview[]>()
       const root = makeSpanNode('root')
@@ -1241,10 +1202,6 @@ describe('TracesPage trace detail lifecycle', () => {
         const row = await screen.findByRole('row', { name: /^root …/ })
         navigate('/traces/missing-trace')
         await waitFor(() => expect(getTraceView).toHaveBeenCalledTimes(2))
-        if (outcome === 'failed') {
-          next.reject(new Error('replacement unavailable'))
-          await screen.findByText('Could not load the selected trace.')
-        }
         await fireEvent.click(
           screen.getByRole('checkbox', { name: 'span: new-key', hidden: true })
         )
@@ -1273,9 +1230,33 @@ describe('TracesPage trace detail lifecycle', () => {
     }
   )
 
-  it.each(['pending', 'failed'] as const)(
+  it('clears the previous trace waterfall and details when switching to a different trace fails', async () => {
+    const next = deferred<TraceData>()
+    searchTraceSummaries.mockResolvedValue([makeTraceSummary()])
+    getStats.mockResolvedValue(makeStats())
+    getTraceView
+      .mockResolvedValueOnce(makeTraceData(0))
+      .mockReturnValueOnce(next.promise)
+    getSpan.mockResolvedValue(makeSpanNode('root').spanData)
+    const consoleError = vi.spyOn(console, 'error').mockImplementation(() => {})
+    try {
+      setTestUrl('/traces/trace-1?span=root')
+      renderWithContexts(TracesPage)
+      await screen.findByRole('row', { name: /^root —/ })
+      navigate('/traces/missing-trace')
+      await waitFor(() => expect(getTraceView).toHaveBeenCalledTimes(2))
+      next.reject(new Error('replacement unavailable'))
+      await screen.findByText('Could not load the selected trace.')
+      expect(screen.queryByRole('row', { name: /^root —/ })).toBeNull()
+      expect(screen.queryByRole('table', { name: 'Span fields' })).toBeNull()
+    } finally {
+      consoleError.mockRestore()
+    }
+  })
+
+  it.each(['pending'] as const)(
     'keeps retained Details metadata, activity, disclosures and exact on-demand actions coherent through a %s replacement',
-    async outcome => {
+    async _outcome => {
       const old = makeTraceData(0)
       const root = old.spans[0]!
       root.salvaged = true
@@ -1387,12 +1368,6 @@ describe('TracesPage trace detail lifecycle', () => {
         expect(exports()).toHaveLength(0)
         navigate('/traces/missing-trace?span=root&log=log-1')
         await waitFor(() => expect(getTraceView).toHaveBeenCalledTimes(2))
-        if (outcome === 'failed') {
-          nextTree.reject(new Error('tree replacement failed'))
-          nextSpan.reject(new Error('span replacement failed'))
-          await screen.findByText('Could not load the selected trace.')
-          await within(detail).findByText('span replacement failed')
-        }
         expect(within(detail).getByRole('table', { name: 'Span fields' })).toBe(
           fields
         )
@@ -1443,9 +1418,9 @@ describe('TracesPage trace detail lifecycle', () => {
     }
   )
 
-  describe.each(['pending', 'failed'] as const)(
+  describe.each(['pending'] as const)(
     'retained waterfall with a %s replacement',
-    outcome => {
+    _outcome => {
       it.each(['span', 'event', 'log', 'column'] as const)(
         'selects the displayed trace through its retained %s handler',
         async action => {
@@ -1499,10 +1474,6 @@ describe('TracesPage trace detail lifecycle', () => {
           })
           navigate('/traces/missing-trace?span=root')
           await waitFor(() => expect(getTraceView).toHaveBeenCalledTimes(2))
-          if (outcome === 'failed') {
-            next.reject(new Error('replacement unavailable'))
-            await screen.findByText('Could not load the selected trace.')
-          }
           if (action === 'span') await fireEvent.click(row)
           else if (action === 'column')
             await fireEvent.click(

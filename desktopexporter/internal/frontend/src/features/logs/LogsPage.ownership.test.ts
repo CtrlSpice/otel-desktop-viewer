@@ -343,29 +343,29 @@ for (const staleFailure of [false, true]) {
   })
 }
 
-it('failed detail replacement preserves mounted fields and full-action owner', async () => {
+it('clears the previous log details when switching to a different log fails', async () => {
   await mount()
   const b = deferred()
   api.getLog.mockReturnValueOnce(b.promise)
   await act(() => navigateToItem('logs', 'B'))
   await waitFor(() => expect(api.getLog).toHaveBeenCalledTimes(2))
+  // While B is pending, A remains visible and bound to A's export actions.
   const table = screen.getByRole('table', { name: 'Log fields' })
-  b.reject(new Error('B detail failed'))
-  await waitFor(() =>
-    expect(screen.getByText('Error: B detail failed')).toBeInTheDocument()
-  )
-  expect(screen.getByRole('table', { name: 'Log fields' })).toBe(table)
   expect(table).toHaveTextContent('detail-A')
   const fetch = vi.fn<(url: string) => Promise<Response>>(
     () => new Promise(() => {})
   )
   vi.stubGlobal('fetch', fetch)
   await fireEvent.click(screen.getByRole('button', { name: 'Copy log' }))
-  await fireEvent.click(screen.getByRole('button', { name: 'Download log' }))
-  expect(fetch.mock.calls.map(call => call[0])).toEqual([
-    '/export/logs/A',
-    '/export/logs/A',
-  ])
+  expect(fetch.mock.calls.map(call => call[0])).toEqual(['/export/logs/A'])
+
+  // Once switching to B fails, clear A instead of displaying A under B's error.
+  b.reject(new Error('B detail failed'))
+  await waitFor(() =>
+    expect(screen.getByText('Error: B detail failed')).toBeInTheDocument()
+  )
+  expect(screen.queryByRole('table', { name: 'Log fields' })).toBeNull()
+  expect(screen.queryByRole('button', { name: 'Copy log' })).toBeNull()
 })
 
 it('failed time replacement keeps the displayed unbounded window for paging', async () => {

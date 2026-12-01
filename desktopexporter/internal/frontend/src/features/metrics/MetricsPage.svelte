@@ -328,6 +328,21 @@
   let displayedSummary = $derived(
     selectedMetric ? displayedMetricSummary : selectedSummary
   )
+  $effect(() => {
+    const requestedID = page.selectedID
+    const failedSwitch =
+      Boolean(requestedID) &&
+      Boolean(detailError || summaryRead.error) &&
+      selectedMetric?.metricRef !== requestedID
+    if (failedSwitch) {
+      untrack(() => {
+        selectedMetric = undefined
+        displayedMetricSummary = undefined
+        loadedDatapointSeries = new Set()
+        chartDatapoints = new SvelteMap()
+      })
+    }
+  })
   // Requested series can legitimately return no reduced datapoints (for
   // example, a cumulative baseline). Keep that distinct from omitted payloads.
   let loadedDatapointSeries = $state<ReadonlySet<string>>(new Set())

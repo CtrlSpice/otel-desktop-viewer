@@ -89,7 +89,8 @@ it.each(['success', 'failure'])(
     expect(copies[0].signal?.aborted).toBe(false)
     requests[1].reject(new Error('Replacement unavailable'))
     await view.findByRole('alert')
-    expect(copies[0].signal?.aborted).toBe(false)
+    expect(copies[0].signal?.aborted).toBe(true)
+    expect(view.queryByRole('link', { name: /worker evidence/ })).toBeNull()
     await fireEvent.click(view.getByRole('button', { name: 'Retry' }))
     requests[2].resolve({
       items: [evidence('store evidence')],
@@ -179,14 +180,9 @@ it.each(['Next', 'Retry'])(
   }
 )
 
-it.each([
-  { order: 'page-first', outcome: 'pending' },
-  { order: 'page-first', outcome: 'failed' },
-  { order: 'replacement-first', outcome: 'pending' },
-  { order: 'replacement-first', outcome: 'failed' },
-])(
-  'pages retained evidence in its own scope: $order with $outcome replacement',
-  async ({ order, outcome }) => {
+it.each(['page-first', 'replacement-first'] as const)(
+  'pages retained evidence in its own scope: %s with pending replacement',
+  async order => {
     const { view, requests, props } = mountEvidence()
     requests[0].resolve({
       items: [evidence('worker evidence')],
@@ -213,10 +209,6 @@ it.each([
       targetIdentity: 'store',
       offset: 0,
     })
-    if (outcome === 'failed') {
-      pendingReplacement.reject(new Error('Store unavailable'))
-      await view.findByRole('alert')
-    }
     const next = view.getByRole('button', { name: 'Next' })
     if (order === 'replacement-first') {
       expect(next).toBeEnabled()
@@ -253,11 +245,7 @@ it.each([
         '[data-field="Child service"] .detail-property__body'
       )
     ).toHaveTextContent('worker')
-    if (outcome === 'failed')
-      await fireEvent.click(view.getByRole('button', { name: 'Retry' }))
-    const replacement = outcome === 'failed' ? requests[3] : pendingReplacement
-    expect(replacement.options).toEqual(pendingReplacement.options)
-    replacement.resolve({
+    pendingReplacement.resolve({
       items: [evidence('store evidence', '4')],
       truncated: false,
     })
@@ -287,6 +275,35 @@ it.each([
     expect(view.queryByRole('link', { name: /worker page two/ })).toBeNull()
   }
 )
+
+it('clears previous connection spans and cancels pagination when switching connections fails', async () => {
+  const { view, requests, props } = mountEvidence()
+  requests[0].resolve({
+    items: [evidence('worker evidence')],
+    truncated: true,
+  })
+  await view.findByRole('link', { name: /worker evidence/ })
+  await fireEvent.click(view.getByRole('button', { name: 'Next' }))
+  const retainedPage = requests[1]
+  await view.rerender({
+    componentProps: {
+      ...props,
+      connection: edge(9, store),
+      revision: 1,
+    },
+  })
+  const replacement = requests[2]
+  replacement.reject(new Error('Store unavailable'))
+  await view.findByRole('alert')
+  expect(retainedPage.signal?.aborted).toBe(true)
+  expect(view.queryByRole('link', { name: /worker evidence/ })).toBeNull()
+  expect(view.getByRole('button', { name: 'Next' })).toBeDisabled()
+  expect(
+    view.container.querySelector(
+      '[data-field="Child service"] .detail-property__body'
+    )
+  ).toHaveTextContent('store')
+})
 
 it.each([
   { order: 'page-first', outcome: 'success' },
