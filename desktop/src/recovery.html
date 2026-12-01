@@ -1,0 +1,213 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'none'; base-uri 'none'; form-action 'none'; style-src 'unsafe-inline'; script-src otel-recovery://app"
+    />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>OTel Desktop Viewer</title>
+    <style>
+      :root {
+        color-scheme: light dark;
+        --bg: #f7f7f8;
+        --surface: #ffffff;
+        --border: #d8dbe0;
+        --text: #15181e;
+        --muted: #5a6270;
+        --alert-bg: #fef2f2;
+        --alert-border: #f5b5b5;
+        --alert-text: #991b1b;
+        --accent: #2563eb;
+        --accent-hover: #1d4ed8;
+        --accent-text: #ffffff;
+      }
+
+      @media (prefers-color-scheme: dark) {
+        :root {
+          --bg: #111318;
+          --surface: #181b22;
+          --border: #2c3240;
+          --text: #f1f3f7;
+          --muted: #9aa3b2;
+          --alert-bg: #2c1518;
+          --alert-border: #7f2d34;
+          --alert-text: #fecaca;
+          --accent: #3b82f6;
+          --accent-hover: #2563eb;
+          --accent-text: #ffffff;
+        }
+      }
+
+      * {
+        box-sizing: border-box;
+      }
+
+      body {
+        margin: 0;
+        padding: 24px;
+        font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+        background: var(--bg);
+        color: var(--text);
+        line-height: 1.45;
+      }
+
+      main {
+        max-width: 480px;
+        margin: 0 auto;
+        background: var(--surface);
+        border: 1px solid var(--border);
+        border-radius: 12px;
+        padding: 20px 22px;
+      }
+
+      h1 {
+        margin: 0 0 8px;
+        font-size: 18px;
+        font-weight: 600;
+      }
+
+      p {
+        margin: 0 0 14px;
+        font-size: 13px;
+        color: var(--muted);
+      }
+
+      .alert {
+        margin: 0 0 16px;
+        padding: 10px 12px;
+        border-radius: 8px;
+        border: 1px solid var(--alert-border);
+        background: var(--alert-bg);
+        color: var(--alert-text);
+        font-size: 13px;
+        word-break: break-word;
+      }
+
+      .note {
+        margin: 0 0 14px;
+        font-size: 12px;
+        color: var(--muted);
+      }
+
+      .fields {
+        display: grid;
+        gap: 10px;
+        margin-bottom: 18px;
+      }
+
+      label {
+        display: grid;
+        gap: 4px;
+        font-size: 13px;
+        font-weight: 500;
+      }
+
+      input {
+        width: 100%;
+        padding: 8px 10px;
+        border-radius: 6px;
+        border: 1px solid var(--border);
+        background: var(--bg);
+        color: var(--text);
+        font-size: 13px;
+      }
+
+      .actions {
+        display: flex;
+        gap: 8px;
+        justify-content: flex-end;
+      }
+
+      button {
+        padding: 8px 14px;
+        border-radius: 6px;
+        border: 1px solid var(--border);
+        background: var(--bg);
+        color: var(--text);
+        font-size: 13px;
+        font-weight: 500;
+        cursor: pointer;
+      }
+
+      button.primary {
+        border-color: transparent;
+        background: var(--accent);
+        color: var(--accent-text);
+      }
+
+      button.primary:hover:not(:disabled) {
+        background: var(--accent-hover);
+      }
+
+      button:disabled {
+        opacity: 0.6;
+        cursor: wait;
+      }
+
+      .hidden {
+        display: none;
+      }
+    </style>
+  </head>
+  <body>
+    <main>
+      <h1>Could not start OTel Desktop Viewer</h1>
+      <p>
+        Fix the issue below and retry, or adjust the startup ports if a port is
+        already in use.
+      </p>
+      <div id="error-box" class="alert" role="alert"></div>
+      <p id="cli-note" class="note hidden">
+        Command-line port flags were passed on launch and take precedence over
+        saved settings.
+      </p>
+      <form id="recovery-form">
+        <div class="fields">
+          <label for="browser-port">
+            Browser UI port
+            <input
+              id="browser-port"
+              name="browserPort"
+              type="number"
+              min="1"
+              max="65535"
+              required
+            />
+          </label>
+          <label for="http-port">
+            OTLP HTTP port
+            <input
+              id="http-port"
+              name="httpPort"
+              type="number"
+              min="1"
+              max="65535"
+              required
+            />
+          </label>
+          <label for="grpc-port">
+            OTLP gRPC port
+            <input
+              id="grpc-port"
+              name="grpcPort"
+              type="number"
+              min="1"
+              max="65535"
+              required
+            />
+          </label>
+        </div>
+        <div class="actions">
+          <button id="quit-btn" type="button">Quit</button>
+          <button id="retry-btn" type="button">Retry</button>
+          <button id="save-retry-btn" class="primary" type="submit">
+            Save and retry
+          </button>
+        </div>
+      </form>
+    </main>
+    <script type="module" src="./recovery-renderer.js"></script>
+  </body>
+</html>
