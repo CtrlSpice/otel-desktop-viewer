@@ -483,8 +483,8 @@ func prepareBatch(batch ExperimentBatch, r *redaction.Redactor) (*preparedExperi
 		}
 	}
 
-	// Build one canonical Case definition per CaseID across batch.Cases and Result.Case
-	// so planned Cases and inline Result Cases never diverge between eval_cases and search_owners.
+	// Build one canonical Case definition per CaseID across batch.Cases and surviving
+	// valid Results so rejected or superseded Result rows never mutate shared Cases.
 	canonicalInputs := map[duckdb.UUID]CaseInput{}
 	plannedOrder := make([]duckdb.UUID, 0, len(batch.Cases))
 	seenPlanned := map[duckdb.UUID]bool{}
@@ -501,42 +501,22 @@ func prepareBatch(batch ExperimentBatch, r *redaction.Redactor) (*preparedExperi
 	}
 
 	rawResults := make([]preparedResult, len(batch.Results))
+	rawCases := make([]CaseInput, len(batch.Results))
 	rawSkip := map[int]error{}
-	resultCaseIDs := make([]duckdb.UUID, len(batch.Results))
 	for i, item := range batch.Results {
 		cid, redactedCase, cErr := redactAndIdentifyCase(r, item.Case)
 		if cErr != nil {
 			rawSkip[i] = cErr
 			continue
 		}
-		resultCaseIDs[i] = cid
-		canonicalInputs[cid] = mergeCaseInput(canonicalInputs[cid], redactedCase)
-	}
-
-	canonicalCases := make(map[duckdb.UUID]preparedCase, len(canonicalInputs))
-	for cid, merged := range canonicalInputs {
-		pc, cErr := buildPreparedCase(expID, expRef, cid, merged)
-		if cErr != nil {
-			return nil, nil, nil, fmt.Errorf("%w: %w", ErrInvalidContainer, cErr)
-		}
-		canonicalCases[cid] = pc
-	}
-
-	plannedCases := make([]preparedCase, 0, len(plannedOrder))
-	for _, cid := range plannedOrder {
-		plannedCases = append(plannedCases, canonicalCases[cid])
-	}
-
-	for i, item := range batch.Results {
-		if _, bad := rawSkip[i]; bad {
-			continue
-		}
-		pr, rErr := prepareResult(r, expID, observed, canonicalCases[resultCaseIDs[i]], item)
+		caseRef := "experiment:case:" + rootKey + ":" + ingest.FormatUUID(cid)
+		pr, rErr := prepareResult(r, expID, observed, cid, caseRef, item)
 		if rErr != nil {
 			rawSkip[i] = rErr
 			continue
 		}
 		rawResults[i] = pr
+		rawCases[i] = redactedCase
 	}
 
 	// Deduplicate valid Results by ResultID (last received wins) while keeping every skipped error.
@@ -559,7 +539,28 @@ func prepareBatch(batch ExperimentBatch, r *redaction.Redactor) (*preparedExperi
 		if lastValidIndex[pr.id] != i {
 			continue
 		}
+		canonicalInputs[pr.caseID] = mergeCaseInput(canonicalInputs[pr.caseID], rawCases[i])
 		results = append(results, pr)
+	}
+
+	canonicalCases := make(map[duckdb.UUID]preparedCase, len(canonicalInputs))
+	for cid, merged := range canonicalInputs {
+		pc, cErr := buildPreparedCase(expID, expRef, cid, merged)
+		if cErr != nil {
+			return nil, nil, nil, fmt.Errorf("%w: %w", ErrInvalidContainer, cErr)
+		}
+		canonicalCases[cid] = pc
+	}
+
+	plannedCases := make([]preparedCase, 0, len(plannedOrder))
+	for _, cid := range plannedOrder {
+		plannedCases = append(plannedCases, canonicalCases[cid])
+	}
+	for i := range results {
+		if _, bad := skip[i]; bad {
+			continue
+		}
+		results[i].caseItem = canonicalCases[results[i].caseID]
 	}
 
 	exp := &preparedExperiment{
@@ -600,6 +601,9 @@ func redactAndIdentifyCase(r *redaction.Redactor, c CaseInput) (duckdb.UUID, Cas
 		Input:        c.Input.Redact(r),
 		Target:       c.Target.Redact(r),
 		Metadata:     c.Metadata.Redact(r),
+	}
+	if err := redacted.Metadata.Validate(); err != nil {
+		return duckdb.UUID{}, CaseInput{}, fmt.Errorf("case metadata: %w", err)
 	}
 	id, err := CaseID(redacted.SourceCaseID, redacted.Input, redacted.Target)
 	if err != nil {
@@ -680,7 +684,7 @@ func buildPreparedCase(expID duckdb.UUID, expRef string, id duckdb.UUID, c CaseI
 	}, nil
 }
 
-func prepareResult(r *redaction.Redactor, expID duckdb.UUID, defaultObserved uint64, pc preparedCase, item ResultInput) (preparedResult, error) {
+func prepareResult(r *redaction.Redactor, expID duckdb.UUID, defaultObserved uint64, caseID duckdb.UUID, caseRef string, item ResultInput) (preparedResult, error) {
 	if err := validateOptFinite("result cost", item.Cost); err != nil {
 		return preparedResult{}, err
 	}
@@ -708,7 +712,7 @@ func prepareResult(r *redaction.Redactor, expID duckdb.UUID, defaultObserved uin
 		return preparedResult{}, fmt.Errorf("result extras: %w", err)
 	}
 
-	resID := ResultID(expID, sourceResultID, pc.id, item.RepeatIndex)
+	resID := ResultID(expID, sourceResultID, caseID, item.RepeatIndex)
 	rootKey := ingest.FormatUUID(expID)
 	resKey := ingest.FormatUUID(resID)
 	resRef := "experiment:result:" + resKey
@@ -746,9 +750,9 @@ func prepareResult(r *redaction.Redactor, expID duckdb.UUID, defaultObserved uin
 		Owner:     "result",
 		RootKey:   rootKey,
 		RecordKey: resKey,
-		ParentRef: pc.searchObj.Ref,
+		ParentRef: caseRef,
 	}
-	addStrEntry(&obj, "case_id", ingest.FormatUUID(pc.id))
+	addStrEntry(&obj, "case_id", ingest.FormatUUID(caseID))
 	addOptStrEntry(&obj, "source_result_id", sourceResultID)
 	addOptU64Entry(&obj, "repeat_index", item.RepeatIndex)
 	addOptU64Entry(&obj, "ordinal", item.Ordinal)
@@ -777,8 +781,7 @@ func prepareResult(r *redaction.Redactor, expID duckdb.UUID, defaultObserved uin
 
 	return preparedResult{
 		id:                resID,
-		caseItem:          pc,
-		caseID:            pc.id,
+		caseID:            caseID,
 		sourceResultID:    sourceResultID,
 		repeatIndex:       cloneOpt(item.RepeatIndex),
 		ordinal:           cloneOpt(item.Ordinal),

@@ -602,15 +602,24 @@ func TestBatchDeduplicationRevisionPruningChunkingAndThreeHopSearch(t *testing.T
 			},
 		},
 		Results: []evals.ResultInput{
-			// Invalid first Result must not drop unrun-planned Case!
+			// Invalid first Result (NaN cost + poisoned Case name) must neither abort batch nor overwrite task-1's Case name!
 			{
-				Case:   evals.CaseInput{SourceCaseID: ptr("bad-first"), Input: evals.StringValue("bad")},
+				Case:   evals.CaseInput{SourceCaseID: ptr("task-1"), Name: ptr("Poisoned Name"), Input: evals.StringValue("Fix parser bug")},
 				Cost:   ptr(math.NaN()),
 				Output: evals.StringValue("discarded"),
 			},
-			// Early in-progress line for res-dup.
+			// Invalid Result with NaN inside Case.Metadata must isolate to rawSkip rather than aborting batch!
 			{
-				Case:           evals.CaseInput{SourceCaseID: ptr("task-1"), Input: evals.StringValue("Fix parser bug")},
+				Case: evals.CaseInput{
+					SourceCaseID: ptr("bad-case-meta"),
+					Input:        evals.StringValue("meta check"),
+					Metadata:     evals.MapValue(map[string]evals.Value{"bad": evals.Float64Value(math.NaN())}),
+				},
+				Output: evals.StringValue("discarded"),
+			},
+			// Early in-progress line for res-dup (carrying stale Case name that final line overrides).
+			{
+				Case:           evals.CaseInput{SourceCaseID: ptr("task-1"), Name: ptr("Stale Early Name"), Input: evals.StringValue("Fix parser bug")},
 				SourceResultID: ptr("res-dup"),
 				Status:         ptr("running"),
 				Output:         evals.StringValue("draft answer"),
@@ -639,11 +648,11 @@ func TestBatchDeduplicationRevisionPruningChunkingAndThreeHopSearch(t *testing.T
 	out, err := evals.IngestExperiment(ctx, st, batch, nil)
 	require.NoError(t, err)
 	assert.Equal(t, 1, out.WrittenResults)
-	assert.Equal(t, 1, out.RejectedResults)
+	assert.Equal(t, 2, out.RejectedResults)
 
 	// Re-ingesting the same valid content must write 0 new records (no Case divergence ping-pong).
 	cleanBatch := batch
-	cleanBatch.Results = batch.Results[2:]
+	cleanBatch.Results = batch.Results[3:]
 	dup, err := evals.IngestExperiment(ctx, st, cleanBatch, nil)
 	require.NoError(t, err)
 	assert.Zero(t, dup.WrittenRecords)
