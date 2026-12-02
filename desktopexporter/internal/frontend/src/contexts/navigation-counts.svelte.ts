@@ -1,8 +1,5 @@
 import { getContext, onDestroy, onMount, setContext } from 'svelte'
-import { get } from 'svelte/store'
-import { evalsEnabled } from '@/state/features'
 import { telemetryAPI } from '@/services/telemetry-service'
-import { evalAPI } from '@/features/evals/services/eval-service'
 import { getDataChanges } from '@/contexts/data-changes.svelte'
 import { createRefreshCoordinator } from '@/services/refresh-coordinator'
 import { createRead } from '@/services/reads'
@@ -22,9 +19,6 @@ export function createNavigationCounts() {
     Awaited<ReturnType<typeof telemetryAPI.getStats>>
   >({ group: null })
   const homeRead = createRead<number>({ group: null })
-  const evalsRead = createRead<
-    Awaited<ReturnType<typeof evalAPI.searchEvalExperiments>>
-  >({ group: null })
   async function fetchCounts() {
     function publish(value: NavigationCounts) {
       counts = { ...counts, ...value }
@@ -43,12 +37,6 @@ export function createNavigationCounts() {
         signal => telemetryAPI.getServiceCount(signal),
         home => publish({ home })
       ),
-      __EVALS_BUILT__ && get(evalsEnabled)
-        ? evalsRead.load(
-            signal => evalAPI.searchEvalExperiments({ limit: 1 }, signal),
-            evals => publish({ evals: evals.total })
-          )
-        : publish({ evals: undefined }),
     ])
   }
   const coordinator = createRefreshCoordinator(fetchCounts)
@@ -60,7 +48,6 @@ export function createNavigationCounts() {
     homeSearchActive = false
     statsRead.clear()
     homeRead.clear()
-    evalsRead.clear()
   }
   const changes = getDataChanges()
   if (changes) {
@@ -91,11 +78,6 @@ export function createNavigationCounts() {
   setContext(key, state)
   onMount(() => {
     void refresh()
-    let enabledBefore = get(evalsEnabled)
-    return evalsEnabled.subscribe(enabled => {
-      if (enabled && !enabledBefore) void refresh()
-      enabledBefore = enabled
-    })
   })
   onDestroy(() => {
     coordinator.dispose()

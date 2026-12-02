@@ -50,7 +50,7 @@ func (b *Batch) addStream(o Object) {
 			key := e.KeyText
 			if len(e.Path) > 1 {
 				relative := e.Path[1:]
-				if e.Path[0] == "body" {
+				if isRootDocument(e.Path[0]) {
 					relative = e.Path
 				}
 				if len(relative) == 1 {

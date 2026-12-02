@@ -117,7 +117,7 @@ func TestDefaultRedactorMasksSecretPatterns(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			assert.Equal(t, tc.want, r.redactString(tc.input))
+			assert.Equal(t, tc.want, r.String(tc.input))
 		})
 	}
 }
@@ -142,7 +142,7 @@ func TestDefaultRedactorPreservesBenignURLsProseAndIdentifiers(t *testing.T) {
 		"gen_ai.usage.input_tokens",
 		"credentialID",
 	} {
-		assert.Equal(t, benign, r.redactString(benign))
+		assert.Equal(t, benign, r.String(benign))
 	}
 }
 
@@ -208,8 +208,8 @@ func TestRedactPDataAllMetricTypesAndBlockedValueKinds(t *testing.T) {
 
 func TestNilRedactorAndInvalidConfigs(t *testing.T) {
 	var nilRedactor *Redactor
-	assert.False(t, nilRedactor.isBlockedKey("password"))
-	assert.Equal(t, "secret", nilRedactor.redactString("secret"))
+	assert.False(t, nilRedactor.IsBlockedKey("password"))
+	assert.Equal(t, "secret", nilRedactor.String("secret"))
 	nilRedactor.Traces(ptrace.NewTraces())
 	nilRedactor.Logs(plog.NewLogs())
 	nilRedactor.Metrics(pmetric.NewMetrics())

@@ -1,0 +1,384 @@
+//go:build evals
+
+package evals
+
+import (
+	"context"
+	"database/sql/driver"
+	"strings"
+
+	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/arrowbridge"
+	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/ingest"
+	"github.com/apache/arrow-go/v18/arrow"
+	"github.com/apache/arrow-go/v18/arrow/array"
+	"github.com/duckdb/duckdb-go/v2"
+)
+
+func arrowField(name string, dt arrow.DataType) arrow.Field {
+	return arrow.Field{Name: name, Type: dt, Nullable: true}
+}
+
+var (
+	arrowText = arrow.BinaryTypes.String
+	arrowBlob = arrow.BinaryTypes.Binary
+	arrowBool = arrow.FixedWidthTypes.Boolean
+	arrowU64  = arrow.PrimitiveTypes.Uint64
+	arrowF64  = arrow.PrimitiveTypes.Float64
+
+	summaryGradeStruct = arrow.StructOf(
+		arrowField("id", arrowText),
+		arrowField("source_grade_id", arrowText),
+		arrowField("name", arrowText),
+		arrowField("grader", arrowText),
+		arrowField("passed", arrowBool),
+		arrowField("score", arrowF64),
+		arrowField("explanation", arrowText),
+		arrowField("trace_id", arrowText),
+		arrowField("span_id", arrowU64),
+		arrowField("observed_timestamp", arrowU64),
+		arrowField("extras", arrowBlob),
+	)
+
+	caseStruct = arrow.StructOf(
+		arrowField("id", arrowText),
+		arrowField("source_case_id", arrowText),
+		arrowField("ordinal", arrowU64),
+		arrowField("name", arrowText),
+		arrowField("input", arrowBlob),
+		arrowField("target", arrowBlob),
+		arrowField("metadata", arrowBlob),
+	)
+
+	resultStruct = arrow.StructOf(
+		arrowField("id", arrowText),
+		arrowField("case_id", arrowText),
+		arrowField("source_result_id", arrowText),
+		arrowField("repeat_index", arrowU64),
+		arrowField("ordinal", arrowU64),
+		arrowField("status", arrowText),
+		arrowField("error_message", arrowText),
+		arrowField("output", arrowBlob),
+		arrowField("observed_timestamp", arrowU64),
+		arrowField("start_time", arrowU64),
+		arrowField("end_time", arrowU64),
+		arrowField("duration", arrowU64),
+		arrowField("input_tokens", arrowU64),
+		arrowField("output_tokens", arrowU64),
+		arrowField("total_tokens", arrowU64),
+		arrowField("cost", arrowF64),
+		arrowField("cost_currency", arrowText),
+		arrowField("trace_id", arrowText),
+		arrowField("span_id", arrowU64),
+		arrowField("extras", arrowBlob),
+	)
+
+	gradeStruct = arrow.StructOf(
+		arrowField("id", arrowText),
+		arrowField("result_id", arrowText),
+		arrowField("case_id", arrowText),
+		arrowField("source_grade_id", arrowText),
+		arrowField("name", arrowText),
+		arrowField("grader", arrowText),
+		arrowField("passed", arrowBool),
+		arrowField("score", arrowF64),
+		arrowField("explanation", arrowText),
+		arrowField("trace_id", arrowText),
+		arrowField("span_id", arrowU64),
+		arrowField("observed_timestamp", arrowU64),
+		arrowField("extras", arrowBlob),
+	)
+
+	stepStruct = arrow.StructOf(
+		arrowField("id", arrowText),
+		arrowField("result_id", arrowText),
+		arrowField("case_id", arrowText),
+		arrowField("source_step_id", arrowText),
+		arrowField("ordinal", arrowU64),
+		arrowField("kind", arrowText),
+		arrowField("name", arrowText),
+		arrowField("status", arrowText),
+		arrowField("error_message", arrowText),
+		arrowField("input", arrowBlob),
+		arrowField("output", arrowBlob),
+		arrowField("observed_timestamp", arrowU64),
+		arrowField("start_time", arrowU64),
+		arrowField("end_time", arrowU64),
+		arrowField("duration", arrowU64),
+		arrowField("input_tokens", arrowU64),
+		arrowField("output_tokens", arrowU64),
+		arrowField("total_tokens", arrowU64),
+		arrowField("cost", arrowF64),
+		arrowField("cost_currency", arrowText),
+		arrowField("trace_id", arrowText),
+		arrowField("span_id", arrowU64),
+		arrowField("extras", arrowBlob),
+	)
+
+	evalRecordFields = []arrow.Field{
+		arrowField("id", arrowText),
+		arrowField("record_id", arrowText),
+		arrowField("evaluation", arrowText),
+		arrowField("name", arrowText),
+		arrowField("source", arrowText),
+		arrowField("source_eval_id", arrowText),
+		arrowField("source_path", arrowText),
+		arrowField("model", arrowText),
+		arrowField("agent", arrowText),
+		arrowField("prompt_variant", arrowText),
+		arrowField("config", arrowBlob),
+		arrowField("metadata", arrowBlob),
+		arrowField("observed_timestamp", arrowU64),
+		arrowField("start_time", arrowU64),
+		arrowField("end_time", arrowU64),
+		arrowField("duration", arrowU64),
+		arrowField("input_tokens", arrowU64),
+		arrowField("output_tokens", arrowU64),
+		arrowField("total_tokens", arrowU64),
+		arrowField("cost", arrowF64),
+		arrowField("cost_currency", arrowText),
+		arrowField("trace_id", arrowText),
+		arrowField("span_id", arrowU64),
+		arrowField("summary_grades", arrow.ListOf(summaryGradeStruct)),
+		arrowField("cases", arrow.ListOf(caseStruct)),
+		arrowField("results", arrow.ListOf(resultStruct)),
+		arrowField("grades", arrow.ListOf(gradeStruct)),
+		arrowField("steps", arrow.ListOf(stepStruct)),
+	}
+
+	evalRecordSchema = arrow.NewSchema(evalRecordFields, nil)
+	insertEvalSQL    = buildInsertEvalSQL()
+)
+
+func buildInsertEvalSQL() string {
+	cols := make([]string, len(evalRecordFields))
+	for i, f := range evalRecordFields {
+		cols[i] = f.Name
+	}
+	return `insert into eval_records(` + strings.Join(cols, ",") + `) select * replace(
+		id::uuid as id,
+		record_id::uuid as record_id,
+		variant_bytes_to_variant(config) as config,
+		variant_bytes_to_variant(metadata) as metadata,
+		trace_id::uuid as trace_id,
+		list_transform(summary_grades, lambda g: struct_update(g,
+			id := g.id::uuid,
+			trace_id := g.trace_id::uuid,
+			extras := variant_bytes_to_variant(g.extras))) as summary_grades,
+		list_transform(cases, lambda c: struct_update(c,
+			id := c.id::uuid,
+			input := variant_bytes_to_variant(c.input),
+			target := variant_bytes_to_variant(c.target),
+			metadata := variant_bytes_to_variant(c.metadata))) as cases,
+		list_transform(results, lambda r: struct_update(r,
+			id := r.id::uuid,
+			case_id := r.case_id::uuid,
+			output := variant_bytes_to_variant(r.output),
+			trace_id := r.trace_id::uuid,
+			extras := variant_bytes_to_variant(r.extras))) as results,
+		list_transform(grades, lambda g: struct_update(g,
+			id := g.id::uuid,
+			result_id := g.result_id::uuid,
+			case_id := g.case_id::uuid,
+			trace_id := g.trace_id::uuid,
+			extras := variant_bytes_to_variant(g.extras))) as grades,
+		list_transform(steps, lambda s: struct_update(s,
+			id := s.id::uuid,
+			result_id := s.result_id::uuid,
+			case_id := s.case_id::uuid,
+			input := variant_bytes_to_variant(s.input),
+			output := variant_bytes_to_variant(s.output),
+			trace_id := s.trace_id::uuid,
+			extras := variant_bytes_to_variant(s.extras))) as steps
+	) from appended_data`
+}
+
+func appendOptStr(b *array.StringBuilder, v *string) {
+	if v == nil {
+		b.AppendNull()
+		return
+	}
+	b.Append(*v)
+}
+
+func appendOptUUID(b *array.StringBuilder, v *duckdb.UUID) {
+	if v == nil {
+		b.AppendNull()
+		return
+	}
+	b.Append(ingest.FormatUUID(*v))
+}
+
+func appendOptU64(b *array.Uint64Builder, v *uint64) {
+	if v == nil {
+		b.AppendNull()
+		return
+	}
+	b.Append(*v)
+}
+
+func appendOptF64(b *array.Float64Builder, v *float64) {
+	if v == nil {
+		b.AppendNull()
+		return
+	}
+	b.Append(*v)
+}
+
+func appendOptBool(b *array.BooleanBuilder, v *bool) {
+	if v == nil {
+		b.AppendNull()
+		return
+	}
+	b.Append(*v)
+}
+
+func appendOptVariant(b *array.BinaryBuilder, raw []byte) {
+	if raw == nil {
+		b.AppendNull()
+		return
+	}
+	b.Append(raw)
+}
+
+func insertEvalRecord(ctx context.Context, conn driver.Conn, exp *preparedExperiment, recordID duckdb.UUID, cases []preparedCase, results []preparedResult) error {
+	b := array.NewRecordBuilder(arrowbridge.Allocator(), evalRecordSchema)
+	defer b.Release()
+
+	b.Field(0).(*array.StringBuilder).Append(ingest.FormatUUID(exp.id))
+	b.Field(1).(*array.StringBuilder).Append(ingest.FormatUUID(recordID))
+	b.Field(2).(*array.StringBuilder).Append(exp.evaluation)
+	b.Field(3).(*array.StringBuilder).Append(exp.name)
+	b.Field(4).(*array.StringBuilder).Append(exp.source)
+	appendOptStr(b.Field(5).(*array.StringBuilder), exp.sourceEvalID)
+	appendOptStr(b.Field(6).(*array.StringBuilder), exp.sourcePath)
+	appendOptStr(b.Field(7).(*array.StringBuilder), exp.model)
+	appendOptStr(b.Field(8).(*array.StringBuilder), exp.agent)
+	appendOptStr(b.Field(9).(*array.StringBuilder), exp.promptVariant)
+	appendOptVariant(b.Field(10).(*array.BinaryBuilder), exp.configBytes)
+	appendOptVariant(b.Field(11).(*array.BinaryBuilder), exp.metadataBytes)
+	b.Field(12).(*array.Uint64Builder).Append(exp.observedTimestamp)
+	appendOptU64(b.Field(13).(*array.Uint64Builder), exp.startTime)
+	appendOptU64(b.Field(14).(*array.Uint64Builder), exp.endTime)
+	appendOptU64(b.Field(15).(*array.Uint64Builder), exp.duration)
+	appendOptU64(b.Field(16).(*array.Uint64Builder), exp.inputTokens)
+	appendOptU64(b.Field(17).(*array.Uint64Builder), exp.outputTokens)
+	appendOptU64(b.Field(18).(*array.Uint64Builder), exp.totalTokens)
+	appendOptF64(b.Field(19).(*array.Float64Builder), exp.cost)
+	appendOptStr(b.Field(20).(*array.StringBuilder), exp.costCurrency)
+	appendOptUUID(b.Field(21).(*array.StringBuilder), exp.traceID)
+	appendOptU64(b.Field(22).(*array.Uint64Builder), exp.spanID)
+
+	summaryList := b.Field(23).(*array.ListBuilder)
+	summaryList.Append(true)
+	sg := summaryList.ValueBuilder().(*array.StructBuilder)
+	for _, g := range exp.summaryGrades {
+		sg.Append(true)
+		sg.FieldBuilder(0).(*array.StringBuilder).Append(ingest.FormatUUID(g.id))
+		appendOptStr(sg.FieldBuilder(1).(*array.StringBuilder), g.sourceGradeID)
+		appendOptStr(sg.FieldBuilder(2).(*array.StringBuilder), g.name)
+		appendOptStr(sg.FieldBuilder(3).(*array.StringBuilder), g.grader)
+		appendOptBool(sg.FieldBuilder(4).(*array.BooleanBuilder), g.passed)
+		appendOptF64(sg.FieldBuilder(5).(*array.Float64Builder), g.score)
+		appendOptStr(sg.FieldBuilder(6).(*array.StringBuilder), g.explanation)
+		appendOptUUID(sg.FieldBuilder(7).(*array.StringBuilder), g.traceID)
+		appendOptU64(sg.FieldBuilder(8).(*array.Uint64Builder), g.spanID)
+		appendOptU64(sg.FieldBuilder(9).(*array.Uint64Builder), g.observedTimestamp)
+		appendOptVariant(sg.FieldBuilder(10).(*array.BinaryBuilder), g.extrasBytes)
+	}
+
+	caseList := b.Field(24).(*array.ListBuilder)
+	caseList.Append(true)
+	cb := caseList.ValueBuilder().(*array.StructBuilder)
+	for _, c := range cases {
+		cb.Append(true)
+		cb.FieldBuilder(0).(*array.StringBuilder).Append(ingest.FormatUUID(c.id))
+		appendOptStr(cb.FieldBuilder(1).(*array.StringBuilder), c.sourceCaseID)
+		appendOptU64(cb.FieldBuilder(2).(*array.Uint64Builder), c.ordinal)
+		appendOptStr(cb.FieldBuilder(3).(*array.StringBuilder), c.name)
+		appendOptVariant(cb.FieldBuilder(4).(*array.BinaryBuilder), c.inputBytes)
+		appendOptVariant(cb.FieldBuilder(5).(*array.BinaryBuilder), c.targetBytes)
+		appendOptVariant(cb.FieldBuilder(6).(*array.BinaryBuilder), c.metadataBytes)
+	}
+
+	resultList := b.Field(25).(*array.ListBuilder)
+	resultList.Append(true)
+	rb := resultList.ValueBuilder().(*array.StructBuilder)
+	gradeList := b.Field(26).(*array.ListBuilder)
+	gradeList.Append(true)
+	gb := gradeList.ValueBuilder().(*array.StructBuilder)
+	stepList := b.Field(27).(*array.ListBuilder)
+	stepList.Append(true)
+	sb := stepList.ValueBuilder().(*array.StructBuilder)
+
+	for _, r := range results {
+		rb.Append(true)
+		rb.FieldBuilder(0).(*array.StringBuilder).Append(ingest.FormatUUID(r.id))
+		rb.FieldBuilder(1).(*array.StringBuilder).Append(ingest.FormatUUID(r.caseID))
+		appendOptStr(rb.FieldBuilder(2).(*array.StringBuilder), r.sourceResultID)
+		appendOptU64(rb.FieldBuilder(3).(*array.Uint64Builder), r.repeatIndex)
+		appendOptU64(rb.FieldBuilder(4).(*array.Uint64Builder), r.ordinal)
+		appendOptStr(rb.FieldBuilder(5).(*array.StringBuilder), r.status)
+		appendOptStr(rb.FieldBuilder(6).(*array.StringBuilder), r.errorMessage)
+		appendOptVariant(rb.FieldBuilder(7).(*array.BinaryBuilder), r.outputBytes)
+		appendOptU64(rb.FieldBuilder(8).(*array.Uint64Builder), r.observedTimestamp)
+		appendOptU64(rb.FieldBuilder(9).(*array.Uint64Builder), r.startTime)
+		appendOptU64(rb.FieldBuilder(10).(*array.Uint64Builder), r.endTime)
+		appendOptU64(rb.FieldBuilder(11).(*array.Uint64Builder), r.duration)
+		appendOptU64(rb.FieldBuilder(12).(*array.Uint64Builder), r.inputTokens)
+		appendOptU64(rb.FieldBuilder(13).(*array.Uint64Builder), r.outputTokens)
+		appendOptU64(rb.FieldBuilder(14).(*array.Uint64Builder), r.totalTokens)
+		appendOptF64(rb.FieldBuilder(15).(*array.Float64Builder), r.cost)
+		appendOptStr(rb.FieldBuilder(16).(*array.StringBuilder), r.costCurrency)
+		appendOptUUID(rb.FieldBuilder(17).(*array.StringBuilder), r.traceID)
+		appendOptU64(rb.FieldBuilder(18).(*array.Uint64Builder), r.spanID)
+		appendOptVariant(rb.FieldBuilder(19).(*array.BinaryBuilder), r.extrasBytes)
+
+		for _, g := range r.grades {
+			gb.Append(true)
+			gb.FieldBuilder(0).(*array.StringBuilder).Append(ingest.FormatUUID(g.id))
+			gb.FieldBuilder(1).(*array.StringBuilder).Append(ingest.FormatUUID(r.id))
+			gb.FieldBuilder(2).(*array.StringBuilder).Append(ingest.FormatUUID(r.caseID))
+			appendOptStr(gb.FieldBuilder(3).(*array.StringBuilder), g.sourceGradeID)
+			appendOptStr(gb.FieldBuilder(4).(*array.StringBuilder), g.name)
+			appendOptStr(gb.FieldBuilder(5).(*array.StringBuilder), g.grader)
+			appendOptBool(gb.FieldBuilder(6).(*array.BooleanBuilder), g.passed)
+			appendOptF64(gb.FieldBuilder(7).(*array.Float64Builder), g.score)
+			appendOptStr(gb.FieldBuilder(8).(*array.StringBuilder), g.explanation)
+			appendOptUUID(gb.FieldBuilder(9).(*array.StringBuilder), g.traceID)
+			appendOptU64(gb.FieldBuilder(10).(*array.Uint64Builder), g.spanID)
+			appendOptU64(gb.FieldBuilder(11).(*array.Uint64Builder), g.observedTimestamp)
+			appendOptVariant(gb.FieldBuilder(12).(*array.BinaryBuilder), g.extrasBytes)
+		}
+
+		for _, s := range r.steps {
+			sb.Append(true)
+			sb.FieldBuilder(0).(*array.StringBuilder).Append(ingest.FormatUUID(s.id))
+			sb.FieldBuilder(1).(*array.StringBuilder).Append(ingest.FormatUUID(r.id))
+			sb.FieldBuilder(2).(*array.StringBuilder).Append(ingest.FormatUUID(r.caseID))
+			appendOptStr(sb.FieldBuilder(3).(*array.StringBuilder), s.sourceStepID)
+			appendOptU64(sb.FieldBuilder(4).(*array.Uint64Builder), s.ordinal)
+			appendOptStr(sb.FieldBuilder(5).(*array.StringBuilder), s.kind)
+			appendOptStr(sb.FieldBuilder(6).(*array.StringBuilder), s.name)
+			appendOptStr(sb.FieldBuilder(7).(*array.StringBuilder), s.status)
+			appendOptStr(sb.FieldBuilder(8).(*array.StringBuilder), s.errorMessage)
+			appendOptVariant(sb.FieldBuilder(9).(*array.BinaryBuilder), s.inputBytes)
+			appendOptVariant(sb.FieldBuilder(10).(*array.BinaryBuilder), s.outputBytes)
+			appendOptU64(sb.FieldBuilder(11).(*array.Uint64Builder), s.observedTimestamp)
+			appendOptU64(sb.FieldBuilder(12).(*array.Uint64Builder), s.startTime)
+			appendOptU64(sb.FieldBuilder(13).(*array.Uint64Builder), s.endTime)
+			appendOptU64(sb.FieldBuilder(14).(*array.Uint64Builder), s.duration)
+			appendOptU64(sb.FieldBuilder(15).(*array.Uint64Builder), s.inputTokens)
+			appendOptU64(sb.FieldBuilder(16).(*array.Uint64Builder), s.outputTokens)
+			appendOptU64(sb.FieldBuilder(17).(*array.Uint64Builder), s.totalTokens)
+			appendOptF64(sb.FieldBuilder(18).(*array.Float64Builder), s.cost)
+			appendOptStr(sb.FieldBuilder(19).(*array.StringBuilder), s.costCurrency)
+			appendOptUUID(sb.FieldBuilder(20).(*array.StringBuilder), s.traceID)
+			appendOptU64(sb.FieldBuilder(21).(*array.Uint64Builder), s.spanID)
+			appendOptVariant(sb.FieldBuilder(22).(*array.BinaryBuilder), s.extrasBytes)
+		}
+	}
+
+	batch := b.NewRecordBatch()
+	defer batch.Release()
+	return arrowbridge.Insert(ctx, conn, insertEvalSQL, batch)
+}

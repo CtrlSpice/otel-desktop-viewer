@@ -148,7 +148,8 @@ func newRedactor(cfg Config) (*Redactor, error) {
 	return &Redactor{keyPatterns: keys, valuePatterns: values}, nil
 }
 
-func (r *Redactor) isBlockedKey(key string) bool {
+// IsBlockedKey reports whether key matches any configured blocked key pattern.
+func (r *Redactor) IsBlockedKey(key string) bool {
 	if r == nil {
 		return false
 	}
@@ -160,13 +161,14 @@ func (r *Redactor) isBlockedKey(key string) bool {
 	return false
 }
 
-func (r *Redactor) redactString(s string) string {
+// String masks any substrings in s matching configured blocked value patterns.
+func (r *Redactor) String(s string) string {
 	if r == nil || s == "" {
 		return s
 	}
 	out := s
 	for _, re := range r.valuePatterns {
-		out = re.ReplaceAllString(out, mask)
+		out = re.ReplaceAllString(out, Mask)
 	}
 	return out
 }
@@ -184,7 +186,7 @@ func (r *Redactor) Traces(td ptrace.Traces) {
 			for _, span := range ss.Spans().All() {
 				r.redactMap(span.Attributes())
 				if msg := span.Status().Message(); msg != "" {
-					if masked := r.redactString(msg); masked != msg {
+					if masked := r.String(msg); masked != msg {
 						span.Status().SetMessage(masked)
 					}
 				}
@@ -267,8 +269,8 @@ func (r *Redactor) redactExemplars(exemplars pmetric.ExemplarSlice) {
 
 func (r *Redactor) redactMap(m pcommon.Map) {
 	for k, v := range m.All() {
-		if r.isBlockedKey(k) {
-			v.SetStr(mask)
+		if r.IsBlockedKey(k) {
+			v.SetStr(Mask)
 			continue
 		}
 		r.redactValue(v)
@@ -279,7 +281,7 @@ func (r *Redactor) redactValue(v pcommon.Value) {
 	switch v.Type() {
 	case pcommon.ValueTypeStr:
 		s := v.Str()
-		if masked := r.redactString(s); masked != s {
+		if masked := r.String(s); masked != s {
 			v.SetStr(masked)
 		}
 	case pcommon.ValueTypeMap:

@@ -1,6 +1,6 @@
 # Schema migrations
 
-Schema 27 (release 0.7.0) is the baseline. There are no migration steps yet.
+Schema 27 (release 0.7.0) is the baseline. Schema 28 (`028_evals_store_reset.sql`) is the first migration step.
 
 For each persisted schema change, increment `schema.Version`, update the current
 DDL, and add `NNN_description.sql` here, starting with `028_`. Each file upgrades

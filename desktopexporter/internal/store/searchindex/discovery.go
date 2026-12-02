@@ -35,7 +35,7 @@ func discoveryOwners(signalParameter string) string {
 	return `with discovery_context_refs as materialized (
 	 select distinct unnest([resource_ref,scope_ref]) ref from search_owners where signal=` + signalParameter + `
 	), discovery_owners as materialized (
-	 select id,record_key from search_owners where ` + signalParameter + `='' or signal=` + signalParameter + `
+	 select id,record_key from search_owners where (` + signalParameter + `='' and signal<>'experiment') or signal=` + signalParameter + `
 	 union
 	 select o.id,o.record_key from search_owners o join discovery_context_refs r using(ref) where o.signal=''
 	) `
@@ -51,6 +51,8 @@ func NormalizeSignal(signal string) (string, error) {
 		return "log", nil
 	case "metrics":
 		return "metric", nil
+	case "evals":
+		return "experiment", nil
 	default:
 		return "", fmt.Errorf("unknown search signal %q", signal)
 	}
@@ -192,6 +194,38 @@ func nativeSampleSource(owner string, path []any, signal string) (string, string
 	case "exemplar":
 		from = "exemplars t"
 		document = "t.attributes"
+	case "experiment":
+		from = "eval_experiments t"
+		document = "t.metadata"
+		if path[0] == "config" {
+			document = "t.config"
+		}
+	case "case":
+		from = "eval_cases t"
+		identity = "t.experiment_id::varchar||':'||t.id::varchar"
+		document = "t.metadata"
+		if path[0] == "input" {
+			document = "t.input"
+		} else if path[0] == "target" {
+			document = "t.target"
+		}
+	case "result":
+		from = "eval_results t"
+		document = "t.extras"
+		if path[0] == "output" {
+			document = "t.output"
+		}
+	case "grade":
+		from = "eval_grades t"
+		document = "t.extras"
+	case "step":
+		from = "eval_steps t"
+		document = "t.extras"
+		if path[0] == "input" {
+			document = "t.input"
+		} else if path[0] == "output" {
+			document = "t.output"
+		}
 	case "resource", "scope":
 		var sources []string
 		switch signal {

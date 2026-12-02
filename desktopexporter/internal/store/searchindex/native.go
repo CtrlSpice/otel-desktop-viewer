@@ -11,6 +11,15 @@ import (
 	pv "github.com/apache/arrow-go/v18/parquet/variant"
 )
 
+func isRootDocument(segment any) bool {
+	switch segment {
+	case "body", "input", "target", "output":
+		return true
+	default:
+		return false
+	}
+}
+
 // Metadata dictionary offsets are not identities. Hash typed contents instead,
 // retaining non-NaN float bits and canonical object key order without payload JSON.
 func (o *Object) walkNative(v pv.Value, path []any, key string) (string, string, error) {
@@ -89,7 +98,7 @@ func (o *Object) walkNative(v pv.Value, path []any, key string) (string, string,
 	default:
 		return "", "", fmt.Errorf("unsupported catalogue native type %v", v.Type())
 	}
-	if len(path) > 1 || path[0] == "body" {
+	if len(path) > 1 || isRootDocument(path[0]) {
 		o.Entries = append(o.Entries, Entry{Path: path, Kind: kind, NativeText: &text, NativeIdentity: identity, Container: kind == "map" || kind == "array", Attribute: len(path) > 1, KeyText: key})
 	}
 	return text, identity, nil

@@ -31,23 +31,6 @@ for (const reducedMotion of ['no-preference', 'reduce'] as const) {
     await page.route('**/api/features', route =>
       route.fulfill({ json: { evals: { enabled: evalsEnabled } } })
     )
-    await page.route('**/api/evals/experiments**', route =>
-      route.fulfill({
-        json: {
-          experiments: [],
-          total: 0,
-          hasMore: false,
-          facets: [],
-          indexing: {
-            remaining: 0,
-            unsupported: 0,
-            empty: 0,
-            issues: [],
-            hasMoreIssues: false,
-          },
-        },
-      })
-    )
     let releaseLogs!: () => void
     const logsGate = new Promise<void>(resolve => {
       releaseLogs = resolve

@@ -39,6 +39,27 @@ func digest(parts ...string) string {
 }
 func jsonText(v any) string { b, _ := json.Marshal(v); return string(b) }
 
+// Fingerprint returns the deterministic SHA-256 digest stored in search_owners
+// for o and its entries.
+func (o Object) Fingerprint() string {
+	identities := make([]string, 0, len(o.Entries))
+	for _, e := range o.Entries {
+		path := jsonText(e.Path)
+		pkey := digest(o.Owner, path, e.Kind)
+		value := ""
+		if e.NativeText != nil {
+			value = *e.NativeText
+		}
+		vkey := digest(e.Kind, value)
+		if e.NativeIdentity != "" {
+			vkey = e.NativeIdentity
+		}
+		identities = append(identities, pkey+vkey)
+	}
+	sort.Strings(identities)
+	return digest(o.Signal, o.Owner, o.RootKey, o.RecordKey, o.ParentRef, o.ResourceRef, o.ScopeRef, strings.Join(identities, ""))
+}
+
 func (o *Object) AddStrings(raw any) error {
 	if raw == nil {
 		return nil
@@ -100,7 +121,7 @@ func Write(ctx context.Context, exec Executor, objects []Object) error {
 			key := e.KeyText
 			if len(e.Path) > 1 {
 				relative := e.Path[1:]
-				if e.Path[0] == "body" {
+				if isRootDocument(e.Path[0]) {
 					relative = e.Path
 				}
 				if len(relative) == 1 {
@@ -138,7 +159,6 @@ func Write(ctx context.Context, exec Executor, objects []Object) error {
 			linkValues = append(linkValues, vkey)
 			identities = append(identities, pkey+vkey)
 		}
-		sort.Strings(identities)
 		refs = append(refs, o.Ref)
 		signals = append(signals, o.Signal)
 		owners = append(owners, o.Owner)
@@ -147,7 +167,7 @@ func Write(ctx context.Context, exec Executor, objects []Object) error {
 		parents = append(parents, o.ParentRef)
 		resources = append(resources, o.ResourceRef)
 		scopes = append(scopes, o.ScopeRef)
-		fingerprints = append(fingerprints, digest(o.Signal, o.Owner, o.RootKey, o.RecordKey, o.ParentRef, o.ResourceRef, o.ScopeRef, strings.Join(identities, "")))
+		fingerprints = append(fingerprints, o.Fingerprint())
 	}
 	if appendOnly {
 		return writeNewOwners(ctx, exec, [][]string{refs, signals, owners, roots, records, parents, resources, scopes, fingerprints}, paths, values, linkRefs, linkPaths, linkValues)

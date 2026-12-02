@@ -4,11 +4,7 @@ const evals = process.env.EVALS ?? '0'
 if (evals !== '0' && evals !== '1') throw new Error('EVALS must be 0 or 1')
 const port = evals === '1' ? 3003 : 3002
 const baseURL = `http://127.0.0.1:${port}`
-const evalsOnlySpecs = [
-  '**/evals.spec.ts',
-  '**/eval-source-copy.spec.ts',
-  '**/eval-mounted-state.spec.ts',
-]
+const evalsOnlySpecs: string[] = []
 const evalsBuildSpecs = [
   ...evalsOnlySpecs,
   '**/build-features.spec.ts',

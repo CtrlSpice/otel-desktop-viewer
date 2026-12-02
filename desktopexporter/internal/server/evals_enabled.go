@@ -5,20 +5,18 @@ package server
 import (
 	"net/http"
 
-	serverevals "github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/server/evals"
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store"
 )
 
-type evalServer struct {
-	evals *serverevals.Handler
-}
+type evalServer struct{}
 
-func newEvalServer(st *store.Store, host string, port int) evalServer {
-	return evalServer{evals: serverevals.New(st, host, port)}
-}
+func newEvalServer(*store.Store, string, int) evalServer { return evalServer{} }
+func (*Server) closeEvals()                              {}
 
-func (s *Server) closeEvals() { s.evals.Close() }
-
-func (s *Server) registerEvals(mux *http.ServeMux, spa http.Handler) {
-	s.evals.Register(mux, spa)
+func (*Server) registerEvals(mux *http.ServeMux, spa http.Handler) {
+	mux.Handle("/evals", spa)
+	mux.Handle("/evals/", spa)
+	for _, path := range []string{"/api/evals", "/api/evals/"} {
+		mux.Handle(path, http.NotFoundHandler())
+	}
 }

@@ -105,11 +105,7 @@ export default defineConfig({
             if (output.type !== 'chunk') continue
             for (const [id, module] of Object.entries(output.modules)) {
               if (module.renderedLength === 0) continue
-              if (
-                /\/src\/(features\/evals\/|services\/files\/import-file\.ts)/.test(
-                  id.replaceAll('\\', '/')
-                )
-              )
+              if (/\/src\/features\/evals\//.test(id.replaceAll('\\', '/')))
                 this.error(`Public build contains an Evals module: ${id}`)
             }
           }

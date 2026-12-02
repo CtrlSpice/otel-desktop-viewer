@@ -37,10 +37,10 @@ export type BuilderConfigOptions = {
 }
 
 const FORBIDDEN_DEPENDENCY_RE =
-  /\/internal\/(?:evaldecode|store\/evals|server\/evals)$|^github\.com\/open-feature\//m
+  /\/internal\/(?:evaldecode|store\/evals|server\/evals)$|^(?:github\.com\/open-feature\/|modernc\.org\/sqlite\b)/m
 
 const FORBIDDEN_BUILD_INFO_RE =
-  /build\t-tags=.*evals|^\s*dep\tgithub\.com\/open-feature\//m
+  /build\t-tags=.*evals|^\s*dep\t(?:github\.com\/open-feature\/|modernc\.org\/sqlite\b)/m
 
 export function resolveVersion(env: VersionEnv): string {
   const fromEnv =

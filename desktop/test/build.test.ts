@@ -30,6 +30,10 @@ test('findForbiddenGoDependencies and findForbiddenBuildInfo flag Evals or OpenF
     '/internal/server/evals'
   )
   assert.equal(
+    findForbiddenGoDependencies('modernc.org/sqlite\n'),
+    'modernc.org/sqlite'
+  )
+  assert.equal(
     findForbiddenBuildInfo(
       '\tbuild\t-tags=evals\n\tdep\tgithub.com/open-feature/go-sdk\tv1.0.0\n'
     ),
@@ -40,6 +44,12 @@ test('findForbiddenGoDependencies and findForbiddenBuildInfo flag Evals or OpenF
       '\tbuild\t-tags=\n\tdep\tgithub.com/open-feature/go-sdk\tv1.0.0\n'
     ),
     '\tdep\tgithub.com/open-feature/'
+  )
+  assert.equal(
+    findForbiddenBuildInfo(
+      '\tbuild\t-tags=\n\tdep\tmodernc.org/sqlite\tv1.37.0\n'
+    ),
+    '\tdep\tmodernc.org/sqlite'
   )
   assert.equal(
     findForbiddenBuildInfo(

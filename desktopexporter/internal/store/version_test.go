@@ -62,9 +62,11 @@ func TestSchemaInitializationHonorsCancellation(t *testing.T) {
 	require.NoError(t, err)
 	defer db.Close()
 
+	migrations, err := schema.Migrations()
+	require.NoError(t, err)
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	_, err = initializeSchema(ctx, db, "", zap.NewNop(), schema.Version, nil)
+	_, err = initializeSchema(ctx, db, "", zap.NewNop(), schema.Version, migrations)
 	require.ErrorIs(t, err, context.Canceled)
 
 	var schemaMetaTables int

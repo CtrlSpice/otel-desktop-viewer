@@ -709,7 +709,7 @@ export type MetricStats = {
 
 /** Telemetry the store refused, one entry per signal and kind. */
 export type Rejection = {
-  signal: 'traces' | 'logs' | 'metrics'
+  signal: 'traces' | 'logs' | 'metrics' | 'evals'
   kind: string
   occurrences: number
   /** Most recently refused spans, newest first, wire form, bounded. Empty
