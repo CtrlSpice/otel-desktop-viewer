@@ -19,6 +19,16 @@ type Batch struct {
 }
 
 func (o *Object) AddNative(root string, raw []byte) error {
+	return o.addNative(root, raw, false)
+}
+
+// AddNativeDocument indexes a Variant column including its root scalar, null, or
+// empty-container identity so mutable Evals owners detect root-level updates.
+func (o *Object) AddNativeDocument(root string, raw []byte) error {
+	return o.addNative(root, raw, true)
+}
+
+func (o *Object) addNative(root string, raw []byte, includeRoot bool) error {
 	metadata, err := pv.NewMetadata(raw)
 	if err != nil {
 		return err
@@ -27,7 +37,7 @@ func (o *Object) AddNative(root string, raw []byte) error {
 	if err != nil {
 		return err
 	}
-	_, _, err = o.walkNative(value, []any{root}, "")
+	_, _, err = o.walkNativeRoot(value, []any{root}, "", includeRoot)
 	return err
 }
 

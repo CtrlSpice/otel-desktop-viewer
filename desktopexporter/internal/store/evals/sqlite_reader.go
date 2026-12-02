@@ -3,10 +3,12 @@
 package evals
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"errors"
 	"fmt"
+	"io"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -15,6 +17,8 @@ import (
 
 	_ "modernc.org/sqlite"
 )
+
+var sqliteHeaderMagic = []byte("SQLite format 3\x00")
 
 // ErrSQLiteInvalid reports an unreadable, non-regular, or corrupted SQLite file.
 var ErrSQLiteInvalid = errors.New("invalid SQLite database file")
@@ -29,6 +33,9 @@ func OpenSQLiteReadOnly(ctx context.Context, path string) (*sql.DB, error) {
 	}
 	if !info.Mode().IsRegular() {
 		return nil, fmt.Errorf("%w: %q is not a regular file", ErrSQLiteInvalid, cleaned)
+	}
+	if err := verifySQLiteHeader(cleaned); err != nil {
+		return nil, err
 	}
 	abs, err := filepath.Abs(cleaned)
 	if err != nil {
@@ -49,6 +56,22 @@ func OpenSQLiteReadOnly(ctx context.Context, path string) (*sql.DB, error) {
 		return nil, fmt.Errorf("%w: %w", ErrSQLiteInvalid, err)
 	}
 	return db, nil
+}
+
+func verifySQLiteHeader(path string) error {
+	f, err := os.Open(path)
+	if err != nil {
+		return fmt.Errorf("%w: %w", ErrSQLiteInvalid, err)
+	}
+	defer f.Close()
+	var header [16]byte
+	if _, err := io.ReadFull(f, header[:]); err != nil {
+		return fmt.Errorf("%w: missing 16-byte SQLite header: %w", ErrSQLiteInvalid, err)
+	}
+	if !bytes.Equal(header[:], sqliteHeaderMagic) {
+		return fmt.Errorf("%w: unrecognized file header", ErrSQLiteInvalid)
+	}
+	return nil
 }
 
 func sqliteReadOnlyURI(absPath string) string {

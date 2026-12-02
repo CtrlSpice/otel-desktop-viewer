@@ -145,19 +145,20 @@ func ResultGradeID(resultID duckdb.UUID, sourceGradeID, name, grader *string, or
 	)
 }
 
-// StepID hashes Result UUID and source step ID (or ordinal, kind, and name).
-func StepID(resultID duckdb.UUID, sourceStepID *string, ordinal *uint64, fallbackOrdinal uint64, kind, name *string) duckdb.UUID {
+// StepID hashes Result UUID and source step ID, or ordinal, slice index, kind, and name.
+func StepID(resultID duckdb.UUID, sourceStepID *string, ordinal *uint64, sliceIndex uint64, kind, name *string) duckdb.UUID {
 	if src := derefTrim(sourceStepID); src != "" {
 		return stableUUID("eval:step:source", ingest.FormatUUID(resultID), src)
 	}
-	ord := fallbackOrdinal
+	ordText := ""
 	if ordinal != nil {
-		ord = *ordinal
+		ordText = strconv.FormatUint(*ordinal, 10)
 	}
 	return stableUUID(
 		"eval:step:ordinal",
 		ingest.FormatUUID(resultID),
-		strconv.FormatUint(ord, 10),
+		ordText,
+		strconv.FormatUint(sliceIndex, 10),
 		derefTrim(kind),
 		derefTrim(name),
 	)

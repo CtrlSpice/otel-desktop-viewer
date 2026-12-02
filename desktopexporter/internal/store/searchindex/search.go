@@ -70,7 +70,7 @@ func BuildSearchSQL(node *search.QueryNode, mapper search.FieldMapper, timeCondi
 		return "", "", nil, err
 	}
 	graph := `search_scope_refs as materialized (
-	 select c.id candidate_id,unnest([c.ref,c.parent_ref,p.parent_ref,c.resource_ref,c.scope_ref,p.resource_ref,p.scope_ref,g.resource_ref,g.scope_ref]) ref
+	 select c.id candidate_id,unnest([c.ref,c.parent_ref,p.parent_ref,g.parent_ref,c.resource_ref,c.scope_ref,p.resource_ref,p.scope_ref,g.resource_ref,g.scope_ref]) ref
 	 from search_owners c left join search_owners p on p.ref=c.parent_ref left join search_owners g on g.ref=p.parent_ref where c.signal='` + signal + `'),
 	 search_scope as materialized(select distinct r.candidate_id,o.id owner_id from search_scope_refs r join search_owners o using(ref))`
 	cte = "with " + graph

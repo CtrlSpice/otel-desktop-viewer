@@ -114,7 +114,6 @@ func Write(ctx context.Context, exec Executor, objects []Object) error {
 		if !o.NewOwner && !immutableContext {
 			appendOnly = false
 		}
-		var identities []string
 		for _, e := range o.Entries {
 			path := jsonText(e.Path)
 			pkey := digest(o.Owner, path, e.Kind)
@@ -157,7 +156,6 @@ func Write(ctx context.Context, exec Executor, objects []Object) error {
 			linkRefs = append(linkRefs, o.Ref)
 			linkPaths = append(linkPaths, pkey)
 			linkValues = append(linkValues, vkey)
-			identities = append(identities, pkey+vkey)
 		}
 		refs = append(refs, o.Ref)
 		signals = append(signals, o.Signal)

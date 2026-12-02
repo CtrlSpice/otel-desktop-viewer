@@ -130,6 +130,37 @@ type preparedExperiment struct {
 	searchObj         searchindex.Object
 }
 
+const pruneSupersededRecordsSQL = `delete from eval_records
+where id = $1::uuid
+  and record_id not in (
+      select record_id from (
+          select record_id
+          from eval_records
+          where id = $1::uuid
+          qualify row_number() over(partition by id order by received_order desc) = 1
+      ) latest_exp
+      union
+      select record_id from (
+          select record_id
+          from (
+              select record_id, received_order, unnest(cases) as c
+              from eval_records
+              where id = $1::uuid
+          ) raw_cases
+          qualify row_number() over(partition by c.id order by received_order desc) = 1
+      ) latest_cases
+      union
+      select record_id from (
+          select record_id
+          from (
+              select record_id, received_order, unnest(results) as r
+              from eval_records
+              where id = $1::uuid
+          ) raw_results
+          qualify row_number() over(partition by r.id order by received_order desc) = 1
+      ) latest_results
+  )`
+
 // RecordContainerFailure tallies an upfront container or header failure into
 // ingest_rejections under signal "evals" with zero writes to eval_records.
 func RecordContainerFailure(ctx context.Context, st *store.Store, count int) error {
@@ -145,7 +176,7 @@ func RecordContainerFailure(ctx context.Context, st *store.Store, count int) err
 
 // IngestExperiment scrubs secrets, validates numeric/UUID invariants, encodes
 // Variant payloads outside the store lock, skips unchanged items, isolates
-// faulty Result rows via BisectingWrite, and indexes search_owners atomically.
+// faulty Result rows via BisectingWrite, prunes superseded batches, and indexes search_owners atomically.
 func IngestExperiment(ctx context.Context, st *store.Store, batch ExperimentBatch, redactor *redaction.Redactor) (IngestOutcome, error) {
 	if redactor == nil {
 		var err error
@@ -171,7 +202,12 @@ func IngestExperiment(ctx context.Context, st *store.Store, batch ExperimentBatc
 		}
 
 		headerChanged := isExperimentHeaderChanged(exp, existing)
-		plannedToWrite := filterChangedCases(exp.plannedCases, existing)
+		changedPlanned := make([]preparedCase, 0, len(exp.plannedCases))
+		for _, c := range exp.plannedCases {
+			if isCaseChanged(c, existing) {
+				changedPlanned = append(changedPlanned, c)
+			}
+		}
 
 		selectedResults := make([]preparedResult, 0, len(results))
 		selectedSkip := map[int]error{}
@@ -189,18 +225,124 @@ func IngestExperiment(ctx context.Context, st *store.Store, batch ExperimentBatc
 			selectedResults = append(selectedResults, r)
 		}
 
-		// Pure header or planned-case update (including summary-only runs with zero Results).
-		if len(selectedResults) == 0 {
-			if !headerChanged && len(plannedToWrite) == 0 {
-				return nil
+		committedCases := map[duckdb.UUID]bool{}
+		var rejected ingest.Rejected
+		if len(selectedResults) > 0 {
+			var writeErr error
+			rejected, writeErr = ingest.BisectingWrite(ctx, len(selectedResults), selectedSkip, func(lo, hi int) error {
+				slice := make([]preparedResult, 0, hi-lo)
+				for idx := lo; idx < hi; idx++ {
+					if _, bad := selectedSkip[idx]; bad {
+						continue
+					}
+					slice = append(slice, selectedResults[idx])
+				}
+				if len(slice) == 0 {
+					return nil
+				}
+
+				var intervalRecords int
+				intervalCases := make([]duckdb.UUID, 0, len(slice)+len(changedPlanned))
+				txErr := ingest.InTransaction(ctx, conn, func() error {
+					var allCases []preparedCase
+					seenIntervalCase := map[duckdb.UUID]bool{}
+					plannedIdx := 0
+					for start := 0; start < len(slice); start += MaxResultsPerRecord {
+						if err := ctx.Err(); err != nil {
+							return err
+						}
+						end := min(start+MaxResultsPerRecord, len(slice))
+						chunk := slice[start:end]
+						chunkCases := uniqueCasesForResults(chunk)
+						chunkCaseSet := make(map[duckdb.UUID]bool, len(chunkCases))
+						for _, c := range chunkCases {
+							chunkCaseSet[c.id] = true
+						}
+						for plannedIdx < len(changedPlanned) && len(chunkCases) < MaxResultsPerRecord {
+							pc := changedPlanned[plannedIdx]
+							plannedIdx++
+							if committedCases[pc.id] || seenIntervalCase[pc.id] || chunkCaseSet[pc.id] {
+								continue
+							}
+							chunkCases = append(chunkCases, pc)
+							chunkCaseSet[pc.id] = true
+						}
+						for _, c := range chunkCases {
+							if !seenIntervalCase[c.id] {
+								seenIntervalCase[c.id] = true
+								allCases = append(allCases, c)
+								intervalCases = append(intervalCases, c.id)
+							}
+						}
+						recordID := duckdb.UUID(uuid.New())
+						if err := insertEvalRecord(ctx, conn, exp, recordID, chunkCases, chunk); err != nil {
+							return err
+						}
+						intervalRecords++
+					}
+
+					exec := searchindex.ConnExecutor(conn)
+					if _, err := exec.ExecContext(ctx, pruneSupersededRecordsSQL, ingest.FormatUUID(exp.id)); err != nil {
+						return fmt.Errorf("%w: %w", ingest.ErrNotRowFault, err)
+					}
+					objs := collectCatalogueObjects(exp, allCases, slice)
+					if err := searchindex.Write(ctx, exec, objs); err != nil {
+						return fmt.Errorf("%w: %w", ingest.ErrNotRowFault, err)
+					}
+					if err := searchindex.CollectGarbage(ctx, exec); err != nil {
+						return fmt.Errorf("%w: %w", ingest.ErrNotRowFault, err)
+					}
+					return nil
+				})
+				if txErr == nil {
+					outcome.WrittenRecords += intervalRecords
+					outcome.WrittenResults += len(slice)
+					for _, cid := range intervalCases {
+						committedCases[cid] = true
+					}
+				}
+				return txErr
+			})
+			if writeErr != nil {
+				return writeErr
 			}
+		}
+
+		// Commit any changed planned Cases not covered by committed Result chunks,
+		// or a pure Experiment header update when zero Result chunks were written.
+		remainingCases := make([]preparedCase, 0, len(changedPlanned))
+		for _, c := range changedPlanned {
+			if !committedCases[c.id] {
+				remainingCases = append(remainingCases, c)
+			}
+		}
+		if len(remainingCases) > 0 || (outcome.WrittenRecords == 0 && headerChanged) {
+			var extraRecords int
 			if err := ingest.InTransaction(ctx, conn, func() error {
-				recordID := duckdb.UUID(uuid.New())
-				if err := insertEvalRecord(ctx, conn, exp, recordID, plannedToWrite, nil); err != nil {
+				if len(remainingCases) == 0 {
+					recordID := duckdb.UUID(uuid.New())
+					if err := insertEvalRecord(ctx, conn, exp, recordID, nil, nil); err != nil {
+						return err
+					}
+					extraRecords++
+				} else {
+					for start := 0; start < len(remainingCases); start += MaxResultsPerRecord {
+						if err := ctx.Err(); err != nil {
+							return err
+						}
+						end := min(start+MaxResultsPerRecord, len(remainingCases))
+						recordID := duckdb.UUID(uuid.New())
+						if err := insertEvalRecord(ctx, conn, exp, recordID, remainingCases[start:end], nil); err != nil {
+							return err
+						}
+						extraRecords++
+					}
+				}
+				exec := searchindex.ConnExecutor(conn)
+				if _, err := exec.ExecContext(ctx, pruneSupersededRecordsSQL, ingest.FormatUUID(exp.id)); err != nil {
 					return err
 				}
-				objs := collectCatalogueObjects(exp, plannedToWrite, nil)
-				exec := searchindex.ConnExecutor(conn)
+				objs := collectCatalogueObjects(exp, remainingCases, nil)
 				if err := searchindex.Write(ctx, exec, objs); err != nil {
 					return err
 				}
@@ -208,91 +350,9 @@ func IngestExperiment(ctx context.Context, st *store.Store, batch ExperimentBatc
 			}); err != nil {
 				return err
 			}
-			outcome.WrittenRecords = 1
-			return nil
+			outcome.WrittenRecords += extraRecords
 		}
 
-		rejected, writeErr := ingest.BisectingWrite(ctx, len(selectedResults), selectedSkip, func(lo, hi int) error {
-			var committedRecords, committedResults int
-			err := ingest.InTransaction(ctx, conn, func() error {
-				slice := make([]preparedResult, 0, hi-lo)
-				caseByID := map[duckdb.UUID]preparedCase{}
-				caseOrder := make([]duckdb.UUID, 0, len(plannedToWrite)+(hi-lo))
-				if lo == 0 {
-					for _, c := range plannedToWrite {
-						if _, ok := caseByID[c.id]; !ok {
-							caseByID[c.id] = c
-							caseOrder = append(caseOrder, c.id)
-						}
-					}
-				}
-				for idx := lo; idx < hi; idx++ {
-					if _, bad := selectedSkip[idx]; bad {
-						continue
-					}
-					r := selectedResults[idx]
-					slice = append(slice, r)
-					if isCaseChanged(r.caseItem, existing) {
-						if _, ok := caseByID[r.caseID]; !ok {
-							caseByID[r.caseID] = r.caseItem
-							caseOrder = append(caseOrder, r.caseID)
-						}
-					}
-				}
-				casesForBatch := make([]preparedCase, 0, len(caseOrder))
-				for _, cid := range caseOrder {
-					casesForBatch = append(casesForBatch, caseByID[cid])
-				}
-
-				recordsWritten := 0
-				if len(slice) == 0 {
-					if !headerChanged && len(casesForBatch) == 0 {
-						return nil
-					}
-					recordID := duckdb.UUID(uuid.New())
-					if err := insertEvalRecord(ctx, conn, exp, recordID, casesForBatch, nil); err != nil {
-						return err
-					}
-					recordsWritten++
-				} else {
-					for start := 0; start < len(slice); start += MaxResultsPerRecord {
-						if err := ctx.Err(); err != nil {
-							return err
-						}
-						end := min(start+MaxResultsPerRecord, len(slice))
-						chunkCases := []preparedCase(nil)
-						if start == 0 {
-							chunkCases = casesForBatch
-						}
-						recordID := duckdb.UUID(uuid.New())
-						if err := insertEvalRecord(ctx, conn, exp, recordID, chunkCases, slice[start:end]); err != nil {
-							return err
-						}
-						recordsWritten++
-					}
-				}
-
-				exec := searchindex.ConnExecutor(conn)
-				objs := collectCatalogueObjects(exp, casesForBatch, slice)
-				if err := searchindex.Write(ctx, exec, objs); err != nil {
-					return fmt.Errorf("%w: %w", ingest.ErrNotRowFault, err)
-				}
-				if err := searchindex.CollectGarbage(ctx, exec); err != nil {
-					return fmt.Errorf("%w: %w", ingest.ErrNotRowFault, err)
-				}
-				committedRecords = recordsWritten
-				committedResults = len(slice)
-				return nil
-			})
-			if err == nil {
-				outcome.WrittenRecords += committedRecords
-				outcome.WrittenResults += committedResults
-			}
-			return err
-		})
-		if writeErr != nil {
-			return writeErr
-		}
 		if len(rejected.Items) > 0 {
 			outcome.RejectedResults = len(rejected.Items)
 			records := ingest.Tally(
@@ -308,6 +368,18 @@ func IngestExperiment(ctx context.Context, st *store.Store, batch ExperimentBatc
 		return nil
 	})
 	return outcome, err
+}
+
+func uniqueCasesForResults(results []preparedResult) []preparedCase {
+	seen := make(map[duckdb.UUID]bool, len(results))
+	out := make([]preparedCase, 0, len(results))
+	for _, r := range results {
+		if !seen[r.caseID] {
+			seen[r.caseID] = true
+			out = append(out, r.caseItem)
+		}
+	}
+	return out
 }
 
 func prepareBatch(batch ExperimentBatch, r *redaction.Redactor) (*preparedExperiment, []preparedResult, map[int]error, error) {
@@ -363,7 +435,7 @@ func prepareBatch(batch ExperimentBatch, r *redaction.Redactor) (*preparedExperi
 	rootKey := ingest.FormatUUID(expID)
 	expRef := "experiment:experiment:" + rootKey
 
-	summaryGrades := make([]preparedGrade, 0, len(batch.SummaryGrades))
+	rawSummaryGrades := make([]preparedGrade, 0, len(batch.SummaryGrades))
 	for i, g := range batch.SummaryGrades {
 		pg, gErr := prepareGrade(r, rootKey, expRef, g, func(src, gName, grader *string) duckdb.UUID {
 			return SummaryGradeID(expID, src, gName, grader, uint64(i))
@@ -371,8 +443,9 @@ func prepareBatch(batch ExperimentBatch, r *redaction.Redactor) (*preparedExperi
 		if gErr != nil {
 			return nil, nil, nil, fmt.Errorf("%w: summary_grades[%d]: %w", ErrInvalidContainer, i, gErr)
 		}
-		summaryGrades = append(summaryGrades, pg)
+		rawSummaryGrades = append(rawSummaryGrades, pg)
 	}
+	summaryGrades := dedupGradesByID(rawSummaryGrades)
 
 	expObj := searchindex.Object{
 		Ref:       expRef,
@@ -400,38 +473,93 @@ func prepareBatch(batch ExperimentBatch, r *redaction.Redactor) (*preparedExperi
 	addOptUUIDEntry(&expObj, "trace_id", traceID)
 	addOptU64Entry(&expObj, "span_id", spanID)
 	if cfgBytes != nil {
-		if err := expObj.AddNative("config", cfgBytes); err != nil {
+		if err := expObj.AddNativeDocument("config", cfgBytes); err != nil {
 			return nil, nil, nil, fmt.Errorf("%w: index config: %w", ErrInvalidContainer, err)
 		}
 	}
 	if metaBytes != nil {
-		if err := expObj.AddNative("metadata", metaBytes); err != nil {
+		if err := expObj.AddNativeDocument("metadata", metaBytes); err != nil {
 			return nil, nil, nil, fmt.Errorf("%w: index metadata: %w", ErrInvalidContainer, err)
 		}
 	}
 
+	// Build one canonical Case definition per CaseID across batch.Cases and Result.Case
+	// so planned Cases and inline Result Cases never diverge between eval_cases and search_owners.
+	canonicalInputs := map[duckdb.UUID]CaseInput{}
+	plannedOrder := make([]duckdb.UUID, 0, len(batch.Cases))
 	seenPlanned := map[duckdb.UUID]bool{}
-	plannedCases := make([]preparedCase, 0, len(batch.Cases))
 	for i, c := range batch.Cases {
-		pc, cErr := prepareCase(r, expID, expRef, c)
+		cid, redacted, cErr := redactAndIdentifyCase(r, c)
 		if cErr != nil {
 			return nil, nil, nil, fmt.Errorf("%w: cases[%d]: %w", ErrInvalidContainer, i, cErr)
 		}
-		if !seenPlanned[pc.id] {
-			seenPlanned[pc.id] = true
-			plannedCases = append(plannedCases, pc)
+		canonicalInputs[cid] = mergeCaseInput(canonicalInputs[cid], redacted)
+		if !seenPlanned[cid] {
+			seenPlanned[cid] = true
+			plannedOrder = append(plannedOrder, cid)
 		}
 	}
 
-	results := make([]preparedResult, len(batch.Results))
-	skip := map[int]error{}
+	rawResults := make([]preparedResult, len(batch.Results))
+	rawSkip := map[int]error{}
+	resultCaseIDs := make([]duckdb.UUID, len(batch.Results))
 	for i, item := range batch.Results {
-		pr, rErr := prepareResult(r, expID, expRef, observed, item)
-		if rErr != nil {
-			skip[i] = rErr
+		cid, redactedCase, cErr := redactAndIdentifyCase(r, item.Case)
+		if cErr != nil {
+			rawSkip[i] = cErr
 			continue
 		}
-		results[i] = pr
+		resultCaseIDs[i] = cid
+		canonicalInputs[cid] = mergeCaseInput(canonicalInputs[cid], redactedCase)
+	}
+
+	canonicalCases := make(map[duckdb.UUID]preparedCase, len(canonicalInputs))
+	for cid, merged := range canonicalInputs {
+		pc, cErr := buildPreparedCase(expID, expRef, cid, merged)
+		if cErr != nil {
+			return nil, nil, nil, fmt.Errorf("%w: %w", ErrInvalidContainer, cErr)
+		}
+		canonicalCases[cid] = pc
+	}
+
+	plannedCases := make([]preparedCase, 0, len(plannedOrder))
+	for _, cid := range plannedOrder {
+		plannedCases = append(plannedCases, canonicalCases[cid])
+	}
+
+	for i, item := range batch.Results {
+		if _, bad := rawSkip[i]; bad {
+			continue
+		}
+		pr, rErr := prepareResult(r, expID, observed, canonicalCases[resultCaseIDs[i]], item)
+		if rErr != nil {
+			rawSkip[i] = rErr
+			continue
+		}
+		rawResults[i] = pr
+	}
+
+	// Deduplicate valid Results by ResultID (last received wins) while keeping every skipped error.
+	lastValidIndex := make(map[duckdb.UUID]int, len(rawResults))
+	for i, pr := range rawResults {
+		if _, bad := rawSkip[i]; bad {
+			continue
+		}
+		lastValidIndex[pr.id] = i
+	}
+	results := make([]preparedResult, 0, len(rawResults))
+	skip := map[int]error{}
+	for i, pr := range rawResults {
+		if reason, bad := rawSkip[i]; bad {
+			idx := len(results)
+			results = append(results, pr)
+			skip[idx] = reason
+			continue
+		}
+		if lastValidIndex[pr.id] != i {
+			continue
+		}
+		results = append(results, pr)
 	}
 
 	exp := &preparedExperiment{
@@ -464,26 +592,49 @@ func prepareBatch(batch ExperimentBatch, r *redaction.Redactor) (*preparedExperi
 	return exp, results, skip, nil
 }
 
-func prepareCase(r *redaction.Redactor, expID duckdb.UUID, expRef string, c CaseInput) (preparedCase, error) {
-	named := NamedCaseID(redactOptStr(r, c.SourceCaseID))
-	name := redactOptStr(r, c.Name)
-	inVal := c.Input.Redact(r)
-	targetVal := c.Target.Redact(r)
-	metaVal := c.Metadata.Redact(r)
-
-	id, err := CaseID(named, inVal, targetVal)
-	if err != nil {
-		return preparedCase{}, err
+func redactAndIdentifyCase(r *redaction.Redactor, c CaseInput) (duckdb.UUID, CaseInput, error) {
+	redacted := CaseInput{
+		SourceCaseID: NamedCaseID(redactOptStr(r, c.SourceCaseID)),
+		Ordinal:      cloneOpt(c.Ordinal),
+		Name:         redactOptStr(r, c.Name),
+		Input:        c.Input.Redact(r),
+		Target:       c.Target.Redact(r),
+		Metadata:     c.Metadata.Redact(r),
 	}
-	inBytes, err := inVal.EncodeVariant()
+	id, err := CaseID(redacted.SourceCaseID, redacted.Input, redacted.Target)
+	if err != nil {
+		return duckdb.UUID{}, CaseInput{}, err
+	}
+	return id, redacted, nil
+}
+
+func mergeCaseInput(base, incoming CaseInput) CaseInput {
+	out := incoming
+	if out.SourceCaseID == nil {
+		out.SourceCaseID = base.SourceCaseID
+	}
+	if out.Ordinal == nil {
+		out.Ordinal = base.Ordinal
+	}
+	if out.Name == nil {
+		out.Name = base.Name
+	}
+	if !out.Metadata.IsRecorded() && base.Metadata.IsRecorded() {
+		out.Metadata = base.Metadata
+	}
+	return out
+}
+
+func buildPreparedCase(expID duckdb.UUID, expRef string, id duckdb.UUID, c CaseInput) (preparedCase, error) {
+	inBytes, err := c.Input.EncodeVariant()
 	if err != nil {
 		return preparedCase{}, fmt.Errorf("case input: %w", err)
 	}
-	targetBytes, err := targetVal.EncodeVariant()
+	targetBytes, err := c.Target.EncodeVariant()
 	if err != nil {
 		return preparedCase{}, fmt.Errorf("case target: %w", err)
 	}
-	metaBytes, err := metaVal.EncodeVariant()
+	metaBytes, err := c.Metadata.EncodeVariant()
 	if err != nil {
 		return preparedCase{}, fmt.Errorf("case metadata: %w", err)
 	}
@@ -498,30 +649,30 @@ func prepareCase(r *redaction.Redactor, expID duckdb.UUID, expRef string, c Case
 		RecordKey: recKey,
 		ParentRef: expRef,
 	}
-	addOptStrEntry(&obj, "source_case_id", named)
+	addOptStrEntry(&obj, "source_case_id", c.SourceCaseID)
 	addOptU64Entry(&obj, "ordinal", c.Ordinal)
-	addOptStrEntry(&obj, "name", name)
+	addOptStrEntry(&obj, "name", c.Name)
 	if inBytes != nil {
-		if err := obj.AddNative("input", inBytes); err != nil {
+		if err := obj.AddNativeDocument("input", inBytes); err != nil {
 			return preparedCase{}, err
 		}
 	}
 	if targetBytes != nil {
-		if err := obj.AddNative("target", targetBytes); err != nil {
+		if err := obj.AddNativeDocument("target", targetBytes); err != nil {
 			return preparedCase{}, err
 		}
 	}
 	if metaBytes != nil {
-		if err := obj.AddNative("metadata", metaBytes); err != nil {
+		if err := obj.AddNativeDocument("metadata", metaBytes); err != nil {
 			return preparedCase{}, err
 		}
 	}
 
 	return preparedCase{
 		id:            id,
-		sourceCaseID:  named,
-		ordinal:       cloneOpt(c.Ordinal),
-		name:          name,
+		sourceCaseID:  c.SourceCaseID,
+		ordinal:       c.Ordinal,
+		name:          c.Name,
 		inputBytes:    inBytes,
 		targetBytes:   targetBytes,
 		metadataBytes: metaBytes,
@@ -529,11 +680,7 @@ func prepareCase(r *redaction.Redactor, expID duckdb.UUID, expRef string, c Case
 	}, nil
 }
 
-func prepareResult(r *redaction.Redactor, expID duckdb.UUID, expRef string, defaultObserved uint64, item ResultInput) (preparedResult, error) {
-	pc, err := prepareCase(r, expID, expRef, item.Case)
-	if err != nil {
-		return preparedResult{}, err
-	}
+func prepareResult(r *redaction.Redactor, expID duckdb.UUID, defaultObserved uint64, pc preparedCase, item ResultInput) (preparedResult, error) {
 	if err := validateOptFinite("result cost", item.Cost); err != nil {
 		return preparedResult{}, err
 	}
@@ -571,7 +718,7 @@ func prepareResult(r *redaction.Redactor, expID duckdb.UUID, expRef string, defa
 		obs = *item.ObservedTimestamp
 	}
 
-	grades := make([]preparedGrade, 0, len(item.Grades))
+	rawGrades := make([]preparedGrade, 0, len(item.Grades))
 	for i, g := range item.Grades {
 		pg, gErr := prepareGrade(r, rootKey, resRef, g, func(src, gName, grader *string) duckdb.UUID {
 			return ResultGradeID(resID, src, gName, grader, uint64(i))
@@ -579,17 +726,19 @@ func prepareResult(r *redaction.Redactor, expID duckdb.UUID, expRef string, defa
 		if gErr != nil {
 			return preparedResult{}, fmt.Errorf("grades[%d]: %w", i, gErr)
 		}
-		grades = append(grades, pg)
+		rawGrades = append(rawGrades, pg)
 	}
+	grades := dedupGradesByID(rawGrades)
 
-	steps := make([]preparedStep, 0, len(item.Steps))
+	rawSteps := make([]preparedStep, 0, len(item.Steps))
 	for i, s := range item.Steps {
 		ps, sErr := prepareStep(r, rootKey, resRef, resID, uint64(i), s)
 		if sErr != nil {
 			return preparedResult{}, fmt.Errorf("steps[%d]: %w", i, sErr)
 		}
-		steps = append(steps, ps)
+		rawSteps = append(rawSteps, ps)
 	}
+	steps := dedupStepsByID(rawSteps)
 
 	obj := searchindex.Object{
 		Ref:       resRef,
@@ -616,12 +765,12 @@ func prepareResult(r *redaction.Redactor, expID duckdb.UUID, expRef string, defa
 	addOptUUIDEntry(&obj, "trace_id", traceID)
 	addOptU64Entry(&obj, "span_id", spanID)
 	if outBytes != nil {
-		if err := obj.AddNative("output", outBytes); err != nil {
+		if err := obj.AddNativeDocument("output", outBytes); err != nil {
 			return preparedResult{}, err
 		}
 	}
 	if extrasBytes != nil {
-		if err := obj.AddNative("extras", extrasBytes); err != nil {
+		if err := obj.AddNativeDocument("extras", extrasBytes); err != nil {
 			return preparedResult{}, err
 		}
 	}
@@ -652,6 +801,46 @@ func prepareResult(r *redaction.Redactor, expID duckdb.UUID, expRef string, defa
 		steps:             steps,
 		searchObj:         obj,
 	}, nil
+}
+
+func dedupGradesByID(items []preparedGrade) []preparedGrade {
+	if len(items) <= 1 {
+		return items
+	}
+	last := make(map[duckdb.UUID]int, len(items))
+	for i, g := range items {
+		last[g.id] = i
+	}
+	if len(last) == len(items) {
+		return items
+	}
+	out := make([]preparedGrade, 0, len(last))
+	for i, g := range items {
+		if last[g.id] == i {
+			out = append(out, g)
+		}
+	}
+	return out
+}
+
+func dedupStepsByID(items []preparedStep) []preparedStep {
+	if len(items) <= 1 {
+		return items
+	}
+	last := make(map[duckdb.UUID]int, len(items))
+	for i, s := range items {
+		last[s.id] = i
+	}
+	if len(last) == len(items) {
+		return items
+	}
+	out := make([]preparedStep, 0, len(last))
+	for i, s := range items {
+		if last[s.id] == i {
+			out = append(out, s)
+		}
+	}
+	return out
 }
 
 func prepareGrade(
@@ -700,7 +889,7 @@ func prepareGrade(
 	addOptUUIDEntry(&obj, "trace_id", traceID)
 	addOptU64Entry(&obj, "span_id", spanID)
 	if extrasBytes != nil {
-		if err := obj.AddNative("extras", extrasBytes); err != nil {
+		if err := obj.AddNativeDocument("extras", extrasBytes); err != nil {
 			return preparedGrade{}, err
 		}
 	}
@@ -725,7 +914,7 @@ func prepareStep(
 	r *redaction.Redactor,
 	rootKey, parentRef string,
 	resID duckdb.UUID,
-	fallbackOrdinal uint64,
+	sliceIndex uint64,
 	s StepInput,
 ) (preparedStep, error) {
 	if err := validateOptFinite("step cost", s.Cost); err != nil {
@@ -759,7 +948,7 @@ func prepareStep(
 		return preparedStep{}, fmt.Errorf("step extras: %w", err)
 	}
 
-	id := StepID(resID, src, s.Ordinal, fallbackOrdinal, kind, name)
+	id := StepID(resID, src, s.Ordinal, sliceIndex, kind, name)
 	recKey := ingest.FormatUUID(id)
 	obj := searchindex.Object{
 		Ref:       "experiment:step:" + recKey,
@@ -786,17 +975,17 @@ func prepareStep(
 	addOptUUIDEntry(&obj, "trace_id", traceID)
 	addOptU64Entry(&obj, "span_id", spanID)
 	if inBytes != nil {
-		if err := obj.AddNative("input", inBytes); err != nil {
+		if err := obj.AddNativeDocument("input", inBytes); err != nil {
 			return preparedStep{}, err
 		}
 	}
 	if outBytes != nil {
-		if err := obj.AddNative("output", outBytes); err != nil {
+		if err := obj.AddNativeDocument("output", outBytes); err != nil {
 			return preparedStep{}, err
 		}
 	}
 	if extrasBytes != nil {
-		if err := obj.AddNative("extras", extrasBytes); err != nil {
+		if err := obj.AddNativeDocument("extras", extrasBytes); err != nil {
 			return preparedStep{}, err
 		}
 	}
@@ -882,16 +1071,6 @@ func isExperimentHeaderChanged(exp *preparedExperiment, existing existingCatalog
 
 func isCaseChanged(c preparedCase, existing existingCatalogue) bool {
 	return existing.fingerprints[c.searchObj.Ref] != c.searchObj.Fingerprint()
-}
-
-func filterChangedCases(cases []preparedCase, existing existingCatalogue) []preparedCase {
-	var out []preparedCase
-	for _, c := range cases {
-		if isCaseChanged(c, existing) {
-			out = append(out, c)
-		}
-	}
-	return out
 }
 
 func isResultChanged(r preparedResult, existing existingCatalogue) bool {

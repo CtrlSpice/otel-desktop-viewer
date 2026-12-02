@@ -566,4 +566,194 @@ func TestOpenSQLiteReadOnly(t *testing.T) {
 	require.NoError(t, os.WriteFile(corruptPath, []byte("not a sqlite header at all"), 0o600))
 	_, err = evals.OpenSQLiteReadOnly(ctx, corruptPath)
 	require.ErrorIs(t, err, evals.ErrSQLiteInvalid)
+
+	emptyPath := filepath.Join(dir, "empty.sqlite")
+	require.NoError(t, os.WriteFile(emptyPath, nil, 0o600))
+	_, err = evals.OpenSQLiteReadOnly(ctx, emptyPath)
+	require.ErrorIs(t, err, evals.ErrSQLiteInvalid)
+}
+
+func TestBatchDeduplicationRevisionPruningChunkingAndThreeHopSearch(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	st, err := store.NewStore(ctx, "", zap.NewNop())
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, st.Close()) })
+
+	// 1. Intra-batch duplicate ResultID (last received wins), parallel Steps at same ordinal,
+	// and planned Case metadata merged with inline Result Case without ping-ponging on re-ingest.
+	batch := evals.ExperimentBatch{
+		Evaluation:   "Agentic Coding Suite",
+		Name:         "FrontierModelRun",
+		Source:       "jsonl",
+		SourceEvalID: ptr("jsonl-stream-1"),
+		Config:       evals.Unrecorded(),
+		Cases: []evals.CaseInput{
+			{
+				SourceCaseID: ptr("task-1"),
+				Name:         ptr("Canonical Case Title"),
+				Input:        evals.StringValue("Fix parser bug"),
+				Metadata:     evals.MapValue(map[string]evals.Value{"difficulty": evals.StringValue("hard")}),
+			},
+			{
+				SourceCaseID: ptr("unrun-planned"),
+				Name:         ptr("Planned even when first result fails"),
+				Input:        evals.StringValue("Unrun prompt"),
+			},
+		},
+		Results: []evals.ResultInput{
+			// Invalid first Result must not drop unrun-planned Case!
+			{
+				Case:   evals.CaseInput{SourceCaseID: ptr("bad-first"), Input: evals.StringValue("bad")},
+				Cost:   ptr(math.NaN()),
+				Output: evals.StringValue("discarded"),
+			},
+			// Early in-progress line for res-dup.
+			{
+				Case:           evals.CaseInput{SourceCaseID: ptr("task-1"), Input: evals.StringValue("Fix parser bug")},
+				SourceResultID: ptr("res-dup"),
+				Status:         ptr("running"),
+				Output:         evals.StringValue("draft answer"),
+				Grades: []evals.GradeInput{
+					{SourceGradeID: ptr("g-1"), Score: ptr(0.1), Explanation: ptr("stalegrade")},
+				},
+			},
+			// Final completed line for res-dup (must win cleanly) with two parallel tool steps at ordinal 0.
+			{
+				Case:           evals.CaseInput{SourceCaseID: ptr("task-1"), Input: evals.StringValue("Fix parser bug")},
+				SourceResultID: ptr("res-dup"),
+				Status:         ptr("pass"),
+				Output:         evals.StringValue("verified patch"),
+				Grades: []evals.GradeInput{
+					{SourceGradeID: ptr("g-1"), Score: ptr(0.5), Explanation: ptr("overwritten")},
+					{SourceGradeID: ptr("g-1"), Score: ptr(1.0), Explanation: ptr("deepjudgehit")},
+				},
+				Steps: []evals.StepInput{
+					{Ordinal: ptr(uint64(0)), Kind: ptr("tool"), Name: ptr("bash"), Output: evals.StringValue("first tool output")},
+					{Ordinal: ptr(uint64(0)), Kind: ptr("tool"), Name: ptr("bash"), Output: evals.StringValue("secondparallelstep")},
+				},
+			},
+		},
+	}
+
+	out, err := evals.IngestExperiment(ctx, st, batch, nil)
+	require.NoError(t, err)
+	assert.Equal(t, 1, out.WrittenResults)
+	assert.Equal(t, 1, out.RejectedResults)
+
+	// Re-ingesting the same valid content must write 0 new records (no Case divergence ping-pong).
+	cleanBatch := batch
+	cleanBatch.Results = batch.Results[2:]
+	dup, err := evals.IngestExperiment(ctx, st, cleanBatch, nil)
+	require.NoError(t, err)
+	assert.Zero(t, dup.WrittenRecords)
+	assert.Equal(t, 1, dup.SkippedUnchanged)
+
+	// Updating Experiment Config from Unrecorded() to empty map {} and then to scalar must be detected.
+	cleanBatch.Config = evals.MapValue(nil)
+	cfgEmptyOut, err := evals.IngestExperiment(ctx, st, cleanBatch, nil)
+	require.NoError(t, err)
+	assert.Equal(t, 1, cfgEmptyOut.WrittenRecords)
+
+	cleanBatch.Config = evals.StringValue("profile-alpha")
+	cfgScalarOut, err := evals.IngestExperiment(ctx, st, cleanBatch, nil)
+	require.NoError(t, err)
+	assert.Equal(t, 1, cfgScalarOut.WrittenRecords)
+
+	require.NoError(t, st.WithDBRead(func(db *sql.DB) error {
+		var resStatus, caseName, cfgText string
+		var caseCount, gradeCount, stepCount int
+		require.NoError(t, db.QueryRow(`select status from eval_results where source_result_id = 'res-dup'`).Scan(&resStatus))
+		assert.Equal(t, "pass", resStatus)
+		require.NoError(t, db.QueryRow(`select name from eval_cases where source_case_id = 'task-1'`).Scan(&caseName))
+		assert.Equal(t, "Canonical Case Title", caseName)
+		require.NoError(t, db.QueryRow(`select count(*) from eval_cases where experiment_id = ?::uuid`,
+			ingest.FormatUUID(out.ExperimentID)).Scan(&caseCount))
+		assert.Equal(t, 2, caseCount)
+		require.NoError(t, db.QueryRow(`select count(*) from eval_grades where experiment_id = ?::uuid`,
+			ingest.FormatUUID(out.ExperimentID)).Scan(&gradeCount))
+		assert.Equal(t, 1, gradeCount)
+		require.NoError(t, db.QueryRow(`select count(*) from eval_steps where experiment_id = ?::uuid`,
+			ingest.FormatUUID(out.ExperimentID)).Scan(&stepCount))
+		assert.Equal(t, 2, stepCount)
+		require.NoError(t, db.QueryRow(`select config::varchar from eval_experiments where id = ?::uuid`,
+			ingest.FormatUUID(out.ExperimentID)).Scan(&cfgText))
+		assert.Equal(t, "profile-alpha", cfgText)
+
+		// 3-hop ancestor chains: (experiment + grade) and (experiment + step).
+		for _, leafToken := range []string{"deepjudgehit", "secondparallelstep"} {
+			node := &search.QueryNode{
+				Type: "group",
+				Group: &search.QueryGroup{
+					LogicalOperator: "AND",
+					Children: []search.QueryNode{
+						{Type: "text", Query: &search.Query{FieldOperator: "CONTAINS", Value: "FrontierModelRun"}},
+						{Type: "text", Query: &search.Query{FieldOperator: "CONTAINS", Value: leafToken}},
+					},
+				},
+			}
+			cte, where, args, err := searchindex.BuildSearchSQL(node, nil, "true", nil, "experiment", "search_record.root_key = e.id::varchar")
+			require.NoError(t, err)
+			var hits int
+			require.NoError(t, db.QueryRowContext(ctx, cte+` select count(*) from eval_experiments e where `+where, args...).Scan(&hits))
+			assert.Equal(t, 1, hits, "3-hop parent chain must connect %s up to experiment", leafToken)
+		}
+		return nil
+	}))
+
+	// 2. Large (>512) multi-chunk Experiment + full re-grade pruning superseded eval_records rows.
+	const totalRows = 600
+	largeResults := make([]evals.ResultInput, totalRows)
+	for i := range totalRows {
+		cid := "bulk-" + strings.Repeat("0", 4) + string(rune('a'+(i%26))) + "-" + jsonNumber(i)
+		largeResults[i] = evals.ResultInput{
+			Case:   evals.CaseInput{SourceCaseID: &cid, Input: evals.Int64Value(int64(i))},
+			Status: ptr("unscored"),
+			Output: evals.StringValue("initial output"),
+		}
+	}
+	largeBatch := evals.ExperimentBatch{
+		Evaluation:   "Bulk Chunk Suite",
+		Name:         "Chunked Run",
+		Source:       "parquet",
+		SourceEvalID: ptr("bulk-600"),
+		Results:      largeResults,
+	}
+	bulkOut, err := evals.IngestExperiment(ctx, st, largeBatch, nil)
+	require.NoError(t, err)
+	assert.Equal(t, 2, bulkOut.WrittenRecords)
+	assert.Equal(t, totalRows, bulkOut.WrittenResults)
+
+	// Re-grade all 600 Results. Superseded initial chunks must be pruned so physical record count stays 2 (not 4).
+	for i := range totalRows {
+		largeBatch.Results[i].Status = ptr("pass")
+		largeBatch.Results[i].Grades = []evals.GradeInput{{Name: ptr("auto"), Score: ptr(1.0), Passed: ptr(true)}}
+	}
+	regradeOut, err := evals.IngestExperiment(ctx, st, largeBatch, nil)
+	require.NoError(t, err)
+	assert.Equal(t, 2, regradeOut.WrittenRecords)
+	assert.Equal(t, totalRows, regradeOut.WrittenResults)
+
+	require.NoError(t, st.WithDBRead(func(db *sql.DB) error {
+		var physicalRecords, maxChunkCases, viewCases, viewResults, viewGrades int
+		require.NoError(t, db.QueryRow(`select count(*), max(len(cases)) from eval_records where id = ?::uuid`,
+			ingest.FormatUUID(bulkOut.ExperimentID)).Scan(&physicalRecords, &maxChunkCases))
+		assert.Equal(t, 2, physicalRecords, "superseded batches must be pruned on full re-grade")
+		assert.LessOrEqual(t, maxChunkCases, evals.MaxResultsPerRecord, "cases must stream per bounded chunk")
+		require.NoError(t, db.QueryRow(`select count(*) from eval_cases where experiment_id = ?::uuid`,
+			ingest.FormatUUID(bulkOut.ExperimentID)).Scan(&viewCases))
+		assert.Equal(t, totalRows, viewCases)
+		require.NoError(t, db.QueryRow(`select count(*) from eval_results where experiment_id = ?::uuid and status = 'pass'`,
+			ingest.FormatUUID(bulkOut.ExperimentID)).Scan(&viewResults))
+		assert.Equal(t, totalRows, viewResults)
+		require.NoError(t, db.QueryRow(`select count(*) from eval_grades where experiment_id = ?::uuid`,
+			ingest.FormatUUID(bulkOut.ExperimentID)).Scan(&viewGrades))
+		assert.Equal(t, totalRows, viewGrades)
+		return nil
+	}))
+}
+
+func jsonNumber(n int) string {
+	b, _ := json.Marshal(n)
+	return string(b)
 }
