@@ -24,5 +24,10 @@
     "electron": "45.2.3",
     "electron-builder": "26.18.0",
     "typescript": "^6.0.3"
+  },
+  "overrides": {
+    "minimatch@^9.0.0": "^11.0.8",
+    "minimatch@^10.0.0": "^11.0.8",
+    "tar@^7.5.0": "^8.0.0"
   }
 }
