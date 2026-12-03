@@ -74,6 +74,43 @@ func importSinglePath(ctx context.Context, client *http.Client, endpoint, rawPat
 	return importOTLPFile(ctx, client, endpoint, rawPath)
 }
 
+const (
+	maxCLIJSONLDetectionBytes      int64 = 128 << 20
+	maxCLISingleJSONDetectionBytes int64 = 256 << 20
+)
+
+var errCLIJSONDetectionLimit = errors.New("JSON detection scan limit exceeded")
+
+type cliBoundedScanReader struct {
+	r         io.Reader
+	remaining int64
+	exceeded  bool
+}
+
+func (b *cliBoundedScanReader) Read(p []byte) (int, error) {
+	if len(p) == 0 {
+		return 0, nil
+	}
+	if b.remaining <= 0 {
+		var probe [1]byte
+		n, err := b.r.Read(probe[:])
+		if n > 0 {
+			b.exceeded = true
+			return 0, errCLIJSONDetectionLimit
+		}
+		if err != nil {
+			return 0, err
+		}
+		return 0, io.EOF
+	}
+	if int64(len(p)) > b.remaining {
+		p = p[:b.remaining]
+	}
+	n, err := b.r.Read(p)
+	b.remaining -= int64(n)
+	return n, err
+}
+
 func classifyLocalFileForImport(ctx context.Context, cleanedPath string) (bool, error) {
 	ext := strings.ToLower(filepath.Ext(cleanedPath))
 	switch ext {
@@ -106,12 +143,35 @@ func classifyLocalFileForImport(ctx context.Context, cleanedPath string) (bool, 
 	if _, err := f.Seek(0, io.SeekStart); err != nil {
 		return false, err
 	}
-	return isEvalsJSONStream(ctx, f)
+	scanLimit := maxCLISingleJSONDetectionBytes
+	if ext == ".jsonl" || ext == ".ndjson" {
+		scanLimit = maxCLIJSONLDetectionBytes
+	}
+	return isEvalsJSONStreamBounded(ctx, f, scanLimit)
 }
 
 // isEvalsJSONStream inspects JSON tokens in streaming O(1) memory without decoding
 // whole documents or arrays into Go heap allocations.
 func isEvalsJSONStream(ctx context.Context, r io.Reader) (bool, error) {
+	return isEvalsJSONStreamBounded(ctx, r, maxCLIJSONLDetectionBytes)
+}
+
+func isEvalsJSONStreamBounded(ctx context.Context, r io.Reader, maxScanBytes int64) (bool, error) {
+	var bounded *cliBoundedScanReader
+	if maxScanBytes > 0 {
+		bounded = &cliBoundedScanReader{r: r, remaining: maxScanBytes}
+		r = bounded
+	}
+	checkBoundedErr := func() error {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if bounded != nil && bounded.exceeded {
+			return fmt.Errorf("JSON input exceeds %d bytes during format detection", maxScanBytes)
+		}
+		return nil
+	}
+
 	var bom [3]byte
 	n, readErr := io.ReadFull(r, bom[:])
 	if readErr != nil && !errors.Is(readErr, io.EOF) && !errors.Is(readErr, io.ErrUnexpectedEOF) {
@@ -126,7 +186,7 @@ func isEvalsJSONStream(ctx context.Context, r io.Reader) (bool, error) {
 
 	tok, err := dec.Token()
 	if err != nil {
-		return false, nil
+		return false, checkBoundedErr()
 	}
 	delim, ok := tok.(json.Delim)
 	if !ok {
@@ -135,11 +195,11 @@ func isEvalsJSONStream(ctx context.Context, r io.Reader) (bool, error) {
 
 	if delim == '[' {
 		if !dec.More() {
-			return false, nil
+			return false, checkBoundedErr()
 		}
 		elemTok, elemErr := dec.Token()
 		if elemErr != nil {
-			return false, nil
+			return false, checkBoundedErr()
 		}
 		elemDelim, isElemDelim := elemTok.(json.Delim)
 		if !isElemDelim || elemDelim != '{' {
@@ -147,23 +207,17 @@ func isEvalsJSONStream(ctx context.Context, r io.Reader) (bool, error) {
 		}
 		matchedEval, hasOTLP, objErr := inspectFirstCLIJSONObject(ctx, dec)
 		if objErr != nil {
-			if ctx.Err() != nil {
-				return false, ctx.Err()
-			}
-			return false, nil
+			return false, checkBoundedErr()
 		}
 		if hasOTLP || !matchedEval {
 			return false, nil
 		}
 		// Stream-skip remaining array tokens in O(1) memory so broken JSON arrays still fall through to scanImportFile.
 		if !skipRemainingCLIJSONContainer(ctx, dec) {
-			if ctx.Err() != nil {
-				return false, ctx.Err()
-			}
-			return false, nil
+			return false, checkBoundedErr()
 		}
 		if extraTok, extraErr := dec.Token(); extraErr != io.EOF || extraTok != nil {
-			return false, nil
+			return false, checkBoundedErr()
 		}
 		return true, nil
 	}
@@ -174,10 +228,7 @@ func isEvalsJSONStream(ctx context.Context, r io.Reader) (bool, error) {
 
 	matchedEval, hasOTLP, objErr := inspectFirstCLIJSONObject(ctx, dec)
 	if objErr != nil {
-		if ctx.Err() != nil {
-			return false, ctx.Err()
-		}
-		return false, nil
+		return false, checkBoundedErr()
 	}
 	if hasOTLP {
 		return false, nil

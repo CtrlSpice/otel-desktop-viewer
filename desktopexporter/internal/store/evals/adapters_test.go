@@ -1075,8 +1075,7 @@ func TestSecurityAndCorrectnessRegressions(t *testing.T) {
 		}`), 0o600))
 		require.NoError(t, os.WriteFile(filepath.Join(tGood, "verifier", "reward.txt"), []byte("1.0\n"), 0o600))
 
-		// Second trial has a symlinked reward.txt -> isolated as 1 rejected trial via RowDecodeError/openRegularFile, or let's make reward.json invalid!
-		//Wait: symlink in directory walk rejects whole directory; to test oversized reward.txt isolation without writing 65 MiB to disk, let's check!
+		// Second trial has an oversized reward.txt and is isolated via RowError.
 		require.NoError(t, os.WriteFile(filepath.Join(tHugeReward, "result.json"), []byte(`{"task_name":"django-2","trial_name":"smoke__002"}`), 0o600))
 		f, err := os.Create(filepath.Join(tHugeReward, "verifier", "reward.txt"))
 		require.NoError(t, err)

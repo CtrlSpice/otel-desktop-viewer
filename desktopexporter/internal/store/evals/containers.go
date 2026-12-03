@@ -12,16 +12,19 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"math"
 	"os"
 	"path"
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/apache/arrow-go/v18/arrow"
 	"github.com/apache/arrow-go/v18/arrow/array"
 	"github.com/apache/arrow-go/v18/arrow/memory"
+	"github.com/apache/arrow-go/v18/parquet"
 	pqfile "github.com/apache/arrow-go/v18/parquet/file"
 	"github.com/apache/arrow-go/v18/parquet/pqarrow"
 	pv "github.com/apache/arrow-go/v18/parquet/variant"
@@ -29,17 +32,20 @@ import (
 )
 
 const (
-	zipMethodZstd                uint16 = 93
-	maxArchiveEntries            int    = 100_000
-	maxArchiveEntryBytes         int64  = 128 << 20
-	maxArchiveTotalBytes         int64  = 512 << 20
-	maxHarborVisitedNodes        int    = 50_000
-	maxHarborArtifactBytes       int64  = 64 << 20
-	maxSingleJSONFileBytes       int64  = 256 << 20
-	maxJSONLLineBytes            int    = 64 << 20
-	maxParquetUncompressedBytes  int64  = 1 << 30
-	maxSampleAttachmentExpBytes  int64  = 32 << 20
-	maxArchiveAttachmentExpBytes int64  = 256 << 20
+	zipMethodZstd                  uint16 = 93
+	maxArchiveEntries              int    = 100_000
+	maxArchiveEntryBytes           int64  = 128 << 20
+	maxArchiveTotalBytes           int64  = 512 << 20
+	maxHarborVisitedNodes          int    = 50_000
+	maxHarborArtifactBytes         int64  = 64 << 20
+	maxSingleJSONFileBytes         int64  = 256 << 20
+	maxJSONLLineBytes              int    = 64 << 20
+	maxParquetUncompressedBytes    int64  = 1 << 30
+	maxParquetColumns              int    = 2_048
+	maxParquetCompressedPageBytes  int64  = 32 << 20
+	maxParquetUncompressedPageSize int64  = 64 << 20
+	maxSampleAttachmentExpBytes    int64  = 32 << 20
+	maxArchiveAttachmentExpBytes   int64  = 256 << 20
 )
 
 var (
@@ -648,6 +654,134 @@ func modTimeNanos(t time.Time) uint64 {
 	return uint64(t.UnixNano())
 }
 
+type parquetMemoryCapError struct {
+	msg string
+}
+
+type parquetTrackingAllocator struct {
+	base          memory.Allocator
+	maxLive       int64
+	maxCumulative int64
+	live          atomic.Int64
+	peak          atomic.Int64
+	cumulative    atomic.Int64
+	exceeded      atomic.Bool
+}
+
+func newParquetTrackingAllocator(base memory.Allocator, maxLive, maxCumulative int64) *parquetTrackingAllocator {
+	if base == nil {
+		base = memory.DefaultAllocator
+	}
+	return &parquetTrackingAllocator{
+		base:          base,
+		maxLive:       maxLive,
+		maxCumulative: maxCumulative,
+	}
+}
+
+func (a *parquetTrackingAllocator) updatePeak(cur int64) {
+	for {
+		prev := a.peak.Load()
+		if cur <= prev || a.peak.CompareAndSwap(prev, cur) {
+			return
+		}
+	}
+}
+
+func (a *parquetTrackingAllocator) Allocate(size int) []byte {
+	if size < 0 {
+		a.exceeded.Store(true)
+		panic(parquetMemoryCapError{msg: "Parquet buffer allocation cannot be negative"})
+	}
+	sz := int64(size)
+	nextLive := a.live.Add(sz)
+	nextCum := a.cumulative.Add(sz)
+	a.updatePeak(nextLive)
+	if a.maxLive > 0 && nextLive > a.maxLive {
+		a.live.Add(-sz)
+		a.exceeded.Store(true)
+		panic(parquetMemoryCapError{msg: fmt.Sprintf("Parquet live allocation exceeds %d bytes", a.maxLive)})
+	}
+	if a.maxCumulative > 0 && nextCum > a.maxCumulative {
+		a.live.Add(-sz)
+		a.exceeded.Store(true)
+		panic(parquetMemoryCapError{msg: fmt.Sprintf("Parquet cumulative allocation exceeds %d bytes", a.maxCumulative)})
+	}
+	return a.base.Allocate(size)
+}
+
+func (a *parquetTrackingAllocator) Reallocate(size int, b []byte) []byte {
+	if size < 0 {
+		a.exceeded.Store(true)
+		panic(parquetMemoryCapError{msg: "Parquet buffer reallocation cannot be negative"})
+	}
+	delta := int64(size) - int64(len(b))
+	nextLive := a.live.Add(delta)
+	var nextCum int64
+	if delta > 0 {
+		nextCum = a.cumulative.Add(delta)
+	} else {
+		nextCum = a.cumulative.Load()
+	}
+	a.updatePeak(nextLive)
+	if a.maxLive > 0 && nextLive > a.maxLive {
+		a.live.Add(-delta)
+		a.exceeded.Store(true)
+		panic(parquetMemoryCapError{msg: fmt.Sprintf("Parquet live allocation exceeds %d bytes", a.maxLive)})
+	}
+	if a.maxCumulative > 0 && nextCum > a.maxCumulative {
+		a.live.Add(-delta)
+		a.exceeded.Store(true)
+		panic(parquetMemoryCapError{msg: fmt.Sprintf("Parquet cumulative allocation exceeds %d bytes", a.maxCumulative)})
+	}
+	return a.base.Reallocate(size, b)
+}
+
+func (a *parquetTrackingAllocator) Free(b []byte) {
+	a.live.Add(-int64(len(b)))
+	a.base.Free(b)
+}
+
+func (a *parquetTrackingAllocator) checkBounds() error {
+	if a.exceeded.Load() {
+		return fmt.Errorf("%w: Parquet memory cap exceeded", ErrInvalidContainer)
+	}
+	if a.maxLive > 0 && (a.live.Load() > a.maxLive || a.peak.Load() > a.maxLive) {
+		return fmt.Errorf("%w: Parquet live allocation exceeds %d bytes", ErrInvalidContainer, a.maxLive)
+	}
+	if a.maxCumulative > 0 && a.cumulative.Load() > a.maxCumulative {
+		return fmt.Errorf("%w: Parquet cumulative allocation exceeds %d bytes", ErrInvalidContainer, a.maxCumulative)
+	}
+	return nil
+}
+
+func approxDecodedValueBytes(v Value) int64 {
+	switch v.kind {
+	case KindString:
+		return int64(len(v.str))
+	case KindBytes:
+		return int64(len(v.bytes))
+	case KindBool:
+		return 1
+	case KindInt64, KindUint64, KindFloat64:
+		return 8
+	case KindArray:
+		var sum int64
+		for _, item := range v.arr {
+			sum += approxDecodedValueBytes(item)
+		}
+		return sum
+	case KindMap:
+		var sum int64
+		for k, child := range v.obj {
+			sum += int64(len(k)) + approxDecodedValueBytes(child)
+		}
+		return sum
+	default:
+		return 0
+	}
+}
+
 // streamParquetFile reads a verified local Parquet file in bounded Arrow record batches
 // using pure-Go arrow-go/v18 Parquet readers and converts rows into map[string]Value.
 func streamParquetFile(
@@ -656,6 +790,34 @@ func streamParquetFile(
 	batchSize int,
 	onChunk func(rows []map[string]Value, modTimeNanos uint64) error,
 ) error {
+	return streamParquetFileWithLimits(
+		ctx,
+		rawPath,
+		batchSize,
+		maxParquetUncompressedBytes,
+		maxParquetColumns,
+		onChunk,
+	)
+}
+
+func streamParquetFileWithLimits(
+	ctx context.Context,
+	rawPath string,
+	batchSize int,
+	maxUncompressedBytes int64,
+	maxColumns int,
+	onChunk func(rows []map[string]Value, modTimeNanos uint64) error,
+) (retErr error) {
+	defer func() {
+		if rec := recover(); rec != nil {
+			if capErr, ok := rec.(parquetMemoryCapError); ok {
+				retErr = fmt.Errorf("%w: %s", ErrInvalidContainer, capErr.msg)
+				return
+			}
+			panic(rec)
+		}
+	}()
+
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -680,24 +842,70 @@ func streamParquetFile(
 		batchSize = MaxResultsPerRecord
 	}
 
-	pr, err := pqfile.NewParquetReader(f)
+	alloc := newParquetTrackingAllocator(memory.DefaultAllocator, maxUncompressedBytes, maxUncompressedBytes)
+	readProps := parquet.NewReaderProperties(alloc)
+	readProps.BufferedStreamEnabled = true
+	readProps.PageStreamingEnabled = true
+	readProps.MaxCompressedPageSize = maxParquetCompressedPageBytes
+	readProps.MaxUncompressedPageSize = maxParquetUncompressedPageSize
+
+	pr, err := pqfile.NewParquetReader(f, pqfile.WithReadProps(readProps))
 	if err != nil {
 		return fmt.Errorf("%w: open Parquet reader: %w", ErrInvalidContainer, err)
 	}
 	defer pr.Close()
+	if err := alloc.checkBounds(); err != nil {
+		return err
+	}
 
 	meta := pr.MetaData()
-	if meta != nil {
-		var totalUncompressed int64
-		for rg := 0; rg < meta.NumRowGroups(); rg++ {
-			rgSize := meta.RowGroup(rg).TotalByteSize()
-			if rgSize > 0 {
-				if rgSize > maxParquetUncompressedBytes-totalUncompressed {
-					return fmt.Errorf("%w: Parquet uncompressed size exceeds %d bytes", ErrInvalidContainer, maxParquetUncompressedBytes)
-				}
-				totalUncompressed += rgSize
-			}
+	if meta == nil || meta.Schema == nil {
+		return fmt.Errorf("%w: missing Parquet metadata", ErrInvalidContainer)
+	}
+	numLeafCols := meta.Schema.NumColumns()
+	if numLeafCols < 0 || (maxColumns > 0 && numLeafCols > maxColumns) {
+		return fmt.Errorf("%w: Parquet leaf column count %d exceeds limit %d", ErrInvalidContainer, numLeafCols, maxColumns)
+	}
+
+	var totalUncompressed int64
+	var totalRows int64
+	for rg := 0; rg < meta.NumRowGroups(); rg++ {
+		rgMeta := meta.RowGroup(rg)
+		rgRows := rgMeta.NumRows()
+		if rgRows < 0 || rgRows > math.MaxInt64-totalRows {
+			return fmt.Errorf("%w: invalid Parquet row count in row group %d", ErrInvalidContainer, rg)
 		}
+		totalRows += rgRows
+
+		rgSize := rgMeta.TotalByteSize()
+		if rgSize < 0 {
+			return fmt.Errorf("%w: negative Parquet row group byte size in row group %d", ErrInvalidContainer, rg)
+		}
+		rgCols := rgMeta.NumColumns()
+		if rgCols < 0 || (maxColumns > 0 && rgCols > maxColumns) {
+			return fmt.Errorf("%w: invalid Parquet column count %d in row group %d", ErrInvalidContainer, rgCols, rg)
+		}
+		var colUncompressedSum int64
+		for colIdx := 0; colIdx < rgCols; colIdx++ {
+			cc, ccErr := rgMeta.ColumnChunk(colIdx)
+			if ccErr != nil {
+				return fmt.Errorf("%w: Parquet row group %d column %d metadata: %w", ErrInvalidContainer, rg, colIdx, ccErr)
+			}
+			ccUncompressed := cc.TotalUncompressedSize()
+			if ccUncompressed < 0 || cc.TotalCompressedSize() < 0 || cc.NumValues() < 0 {
+				return fmt.Errorf("%w: negative Parquet column chunk metadata in row group %d column %d", ErrInvalidContainer, rg, colIdx)
+			}
+			if maxUncompressedBytes > 0 && ccUncompressed > maxUncompressedBytes-colUncompressedSum {
+				return fmt.Errorf("%w: Parquet uncompressed size exceeds %d bytes", ErrInvalidContainer, maxUncompressedBytes)
+			}
+			colUncompressedSum += ccUncompressed
+		}
+
+		effectiveRGBytes := max(rgSize, colUncompressedSum)
+		if maxUncompressedBytes > 0 && effectiveRGBytes > maxUncompressedBytes-totalUncompressed {
+			return fmt.Errorf("%w: Parquet uncompressed size exceeds %d bytes", ErrInvalidContainer, maxUncompressedBytes)
+		}
+		totalUncompressed += effectiveRGBytes
 	}
 
 	fr, err := pqarrow.NewFileReader(
@@ -706,10 +914,13 @@ func streamParquetFile(
 			Parallel:  false,
 			BatchSize: int64(batchSize),
 		},
-		memory.DefaultAllocator,
+		alloc,
 	)
 	if err != nil {
 		return fmt.Errorf("%w: open Parquet Arrow reader: %w", ErrInvalidContainer, err)
+	}
+	if err := alloc.checkBounds(); err != nil {
+		return err
 	}
 
 	recReader, err := fr.GetRecordReader(ctx, nil, nil)
@@ -720,13 +931,20 @@ func streamParquetFile(
 		return fmt.Errorf("%w: create Parquet record reader: %w", ErrInvalidContainer, err)
 	}
 	defer recReader.Release()
+	if err := alloc.checkBounds(); err != nil {
+		return err
+	}
 
 	obs := modTimeNanos(info.ModTime())
 	buffer := make([]map[string]Value, 0, batchSize)
 	emittedAny := false
+	var decodedBytes int64
 
 	for recReader.Next() {
 		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if err := alloc.checkBounds(); err != nil {
 			return err
 		}
 		rec := recReader.RecordBatch()
@@ -744,6 +962,11 @@ func streamParquetFile(
 				if cellErr != nil {
 					return fmt.Errorf("%w: column %q row %d: %w", ErrInvalidContainer, field.Name, rowIdx, cellErr)
 				}
+				valBytes := approxDecodedValueBytes(val)
+				if maxUncompressedBytes > 0 && valBytes > maxUncompressedBytes-decodedBytes {
+					return fmt.Errorf("%w: Parquet decoded data exceeds %d bytes", ErrInvalidContainer, maxUncompressedBytes)
+				}
+				decodedBytes += valBytes
 				rowMap[field.Name] = val
 			}
 			buffer = append(buffer, rowMap)
@@ -755,6 +978,10 @@ func streamParquetFile(
 				buffer = make([]map[string]Value, 0, batchSize)
 			}
 		}
+	}
+
+	if err := alloc.checkBounds(); err != nil {
+		return err
 	}
 
 	if rErr := recReader.Err(); rErr != nil {
@@ -1140,7 +1367,6 @@ func streamJSONLines(
 	br := bufio.NewReaderSize(r, 64*1024)
 	firstLine := true
 	seenValid := false
-	var firstFault error
 	buf := make([]jsonlRow, 0, batchSize)
 
 	for {
@@ -1183,15 +1409,15 @@ func streamJSONLines(
 				if rowErr == nil {
 					rowErr = errors.New("JSONL line must be a JSON object")
 				}
-				if !seenValid && firstFault == nil {
-					firstFault = rowErr
+				if !seenValid {
+					return fmt.Errorf("%w: %w", ErrInvalidContainer, rowErr)
 				}
 				buf = append(buf, jsonlRow{RowFault: rowErr})
 			} else {
 				seenValid = true
 				buf = append(buf, jsonlRow{Value: val})
 			}
-			if len(buf) >= batchSize && seenValid {
+			if len(buf) >= batchSize {
 				if cErr := onChunk(buf); cErr != nil {
 					return cErr
 				}
@@ -1203,9 +1429,6 @@ func streamJSONLines(
 		}
 	}
 	if !seenValid {
-		if firstFault != nil {
-			return fmt.Errorf("%w: %w", ErrInvalidContainer, firstFault)
-		}
 		return fmt.Errorf("%w: empty JSONL input", ErrInvalidContainer)
 	}
 	if len(buf) > 0 {

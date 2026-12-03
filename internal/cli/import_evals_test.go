@@ -130,3 +130,56 @@ func TestParseEvalImportHTTPResponseValidatesRequiredFields(t *testing.T) {
 		require.Error(t, err, "expected invalid response body %s to fail validation", rawBody)
 	}
 }
+
+type endlessTokenReader struct {
+	prefix []byte
+	fill   byte
+	read   int64
+}
+
+func (r *endlessTokenReader) Read(p []byte) (int, error) {
+	n := 0
+	for n < len(p) {
+		if r.read < int64(len(r.prefix)) {
+			p[n] = r.prefix[r.read]
+		} else {
+			p[n] = r.fill
+		}
+		r.read++
+		n++
+	}
+	return n, nil
+}
+
+func TestIsEvalsJSONStreamBoundedStopsOnOversizedFirstToken(t *testing.T) {
+	t.Parallel()
+	const capBytes int64 = 64 * 1024
+
+	src := &endlessTokenReader{
+		prefix: []byte(`{"input":"`),
+		fill:   'x',
+	}
+	isEvals, err := isEvalsJSONStreamBounded(t.Context(), src, capBytes)
+	require.Error(t, err)
+	assert.False(t, isEvals)
+	assert.Contains(t, err.Error(), "exceeds")
+	assert.LessOrEqual(t, src.read, capBytes+1)
+
+	// Valid OTLP JSONL exits on the first key even if trailing lines exceed capBytes.
+	otlpStream := io.MultiReader(
+		strings.NewReader(`{"resourceSpans":[]}`+"\n"),
+		&endlessTokenReader{prefix: []byte(`{"resourceSpans":"`), fill: 'y'},
+	)
+	isOTLPEvals, err := isEvalsJSONStreamBounded(t.Context(), otlpStream, capBytes)
+	require.NoError(t, err)
+	assert.False(t, isOTLPEvals)
+
+	// Valid Evals JSONL finishes on the first line even when the overall stream is larger than capBytes.
+	evalsStream := io.MultiReader(
+		strings.NewReader(`{"input":"hello","output":"world","score":1}`+"\n"),
+		&endlessTokenReader{prefix: []byte(`{"input":"`), fill: 'z'},
+	)
+	isValidEvals, err := isEvalsJSONStreamBounded(t.Context(), evalsStream, capBytes)
+	require.NoError(t, err)
+	assert.True(t, isValidEvals)
+}

@@ -246,7 +246,50 @@ func isOTLPWrapperKeyName(k string) bool {
 	}
 }
 
+const maxJSONLDetectionBytes int64 = int64(maxJSONLLineBytes) * 2
+
+var errJSONDetectionLimit = errors.New("JSON stream exceeds maximum detection scan size")
+
+type boundedScanReader struct {
+	r         io.Reader
+	remaining int64
+}
+
+func (b *boundedScanReader) Read(p []byte) (int, error) {
+	if len(p) == 0 {
+		return 0, nil
+	}
+	if b.remaining <= 0 {
+		var probe [1]byte
+		n, err := b.r.Read(probe[:])
+		if n > 0 {
+			return 0, errJSONDetectionLimit
+		}
+		if err != nil {
+			return 0, err
+		}
+		return 0, io.EOF
+	}
+	if int64(len(p)) > b.remaining {
+		p = p[:b.remaining]
+	}
+	n, err := b.r.Read(p)
+	b.remaining -= int64(n)
+	return n, err
+}
+
 func detectJSONStreamFormat(ctx context.Context, r io.Reader, ext string) (SourceFormat, error) {
+	scanLimit := maxSingleJSONFileBytes
+	if ext == ".jsonl" || ext == ".ndjson" {
+		scanLimit = maxJSONLDetectionBytes
+	}
+	return detectJSONStreamFormatBounded(ctx, r, ext, scanLimit)
+}
+
+func detectJSONStreamFormatBounded(ctx context.Context, r io.Reader, ext string, maxScanBytes int64) (SourceFormat, error) {
+	if maxScanBytes > 0 {
+		r = &boundedScanReader{r: r, remaining: maxScanBytes}
+	}
 	var bom [3]byte
 	n, readErr := io.ReadFull(r, bom[:])
 	if readErr != nil && !errors.Is(readErr, io.EOF) && !errors.Is(readErr, io.ErrUnexpectedEOF) {
