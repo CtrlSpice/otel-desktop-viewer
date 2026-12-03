@@ -27,6 +27,8 @@ export type SettingsDraft = {
   openBrowser: boolean
   dbMaxSize: string
   dbMaxSizeUnit: StorageUnit
+  dbMaxMemory: string
+  dbMaxMemoryUnit: StorageUnit
   selfTelemetryEnabled: boolean
   selfTelemetryEndpoint: string
   blockedKeyPatterns: string
@@ -42,6 +44,7 @@ export const SETTING_FIELDS: readonly SettingField[] = [
   'grpcPort',
   'openBrowser',
   'dbMaxSize',
+  'dbMaxMemory',
   'selfTelemetryEndpoint',
   'blockedKeyPatterns',
   'blockedValues',
@@ -54,6 +57,7 @@ export const SETTING_LABELS: Record<SettingField, string> = {
   browserPort: 'Browser UI port',
   openBrowser: 'Open browser on startup',
   dbMaxSize: 'Storage limit',
+  dbMaxMemory: 'Memory limit',
   selfTelemetryEndpoint: 'Collector endpoint',
   blockedKeyPatterns: 'Blocked key patterns',
   blockedValues: 'Blocked value patterns',
@@ -67,7 +71,9 @@ export const SETTING_HELP: Record<
   browserPort: 'Serves the web UI and viewer API.',
   httpPort: 'Receives OTLP telemetry over HTTP.',
   grpcPort: 'Receives OTLP telemetry over gRPC.',
-  dbMaxSize: 'Prunes oldest data above this size (0 = unlimited).',
+  dbMaxSize: 'Prunes oldest telemetry on disk above this size (0 = unlimited).',
+  dbMaxMemory:
+    'Caps DuckDB RAM for queries and ingestion, minimum 128MB (0 = DuckDB default).',
   selfTelemetryEndpoint:
     'Exports viewer traces and metrics (e.g. localhost:4327).',
   blockedKeyPatterns:
@@ -190,6 +196,7 @@ function equalStringSlices(
 
 export function draftFromValues(values: SettingsValues): SettingsDraft {
   const parsedSize = parseDBMaxSize(values.dbMaxSize)
+  const parsedMemory = parseDBMaxSize(values.dbMaxMemory)
   return {
     host: values.host,
     httpPort: String(values.httpPort),
@@ -198,6 +205,8 @@ export function draftFromValues(values: SettingsValues): SettingsDraft {
     openBrowser: values.openBrowser,
     dbMaxSize: parsedSize.value,
     dbMaxSizeUnit: parsedSize.unit,
+    dbMaxMemory: parsedMemory.value,
+    dbMaxMemoryUnit: parsedMemory.unit,
     selfTelemetryEnabled: values.selfTelemetryEndpoint.trim() !== '',
     selfTelemetryEndpoint: values.selfTelemetryEndpoint,
     blockedKeyPatterns: values.blockedKeyPatterns.join('\n'),
@@ -210,6 +219,8 @@ export function draftFromSnapshot(snapshot: SettingsSnapshot): SettingsDraft {
   const defaults = snapshot.defaults
   const rawSize = saved.dbMaxSize ?? defaults.dbMaxSize
   const parsedSize = parseDBMaxSize(rawSize)
+  const rawMemory = saved.dbMaxMemory ?? defaults.dbMaxMemory
+  const parsedMemory = parseDBMaxSize(rawMemory)
   const endpoint = saved.selfTelemetryEndpoint ?? defaults.selfTelemetryEndpoint
   const keyPatterns = saved.blockedKeyPatterns ?? defaults.blockedKeyPatterns
   const valuePatterns = saved.blockedValues ?? defaults.blockedValues
@@ -221,6 +232,8 @@ export function draftFromSnapshot(snapshot: SettingsSnapshot): SettingsDraft {
     openBrowser: saved.openBrowser ?? defaults.openBrowser,
     dbMaxSize: parsedSize.value,
     dbMaxSizeUnit: parsedSize.unit,
+    dbMaxMemory: parsedMemory.value,
+    dbMaxMemoryUnit: parsedMemory.unit,
     selfTelemetryEnabled: endpoint.trim() !== '',
     selfTelemetryEndpoint: endpoint,
     blockedKeyPatterns: keyPatterns.join('\n'),
@@ -241,6 +254,8 @@ export function isStartupDraftDirty(
     draft.openBrowser !== baseline.openBrowser ||
     formatDBMaxSize(draft.dbMaxSize, draft.dbMaxSizeUnit) !==
       formatDBMaxSize(baseline.dbMaxSize, baseline.dbMaxSizeUnit) ||
+    formatDBMaxSize(draft.dbMaxMemory, draft.dbMaxMemoryUnit) !==
+      formatDBMaxSize(baseline.dbMaxMemory, baseline.dbMaxMemoryUnit) ||
     effectiveEndpoint(draft) !== effectiveEndpoint(baseline)
   )
 }
@@ -288,6 +303,8 @@ export function hasNonDefaultStartupValues(
     openBrowserChanged ||
     formatDBMaxSize(draft.dbMaxSize, draft.dbMaxSizeUnit) !==
       normalizedDefaultDBMaxSize(defaults.dbMaxSize) ||
+    formatDBMaxSize(draft.dbMaxMemory, draft.dbMaxMemoryUnit) !==
+      normalizedDefaultDBMaxSize(defaults.dbMaxMemory) ||
     effectiveEndpoint(draft) !== defaults.selfTelemetryEndpoint.trim()
   )
 }
@@ -442,17 +459,49 @@ function validateEndpoint(raw: string): string | undefined {
   return undefined
 }
 
-function validateDBMaxSize(raw: string, unit: StorageUnit): string | undefined {
+const MIN_DB_MAX_MEMORY_BYTES = 128n * ONE_MB
+
+type StorageSizeValidation =
+  { ok: true; bytes: bigint } | { ok: false; error: string }
+
+function validateStorageSize(
+  raw: string,
+  unit: StorageUnit,
+  zeroHint: string
+): StorageSizeValidation {
   const size = raw.trim()
   if (!size) {
-    return 'Enter a whole number (like 2), or 0 for no limit.'
+    return {
+      ok: false,
+      error: `Enter a whole number (like 2), or ${zeroHint}.`,
+    }
   }
   if (!/^\d+$/.test(size)) {
-    return 'Use a whole number, or 0 for no limit.'
+    return { ok: false, error: `Use a whole number, or ${zeroHint}.` }
   }
-  const amount = BigInt(size)
-  if (amount * sizeMultiplier(unit) > MAX_INT64) {
-    return 'Size exceeds maximum supported 64-bit byte limit.'
+  const bytes = BigInt(size) * sizeMultiplier(unit)
+  if (bytes > MAX_INT64) {
+    return {
+      ok: false,
+      error: 'Size exceeds maximum supported 64-bit byte limit.',
+    }
+  }
+  return { ok: true, bytes }
+}
+
+function validateDBMaxSize(raw: string, unit: StorageUnit): string | undefined {
+  const result = validateStorageSize(raw, unit, '0 for no limit')
+  return result.ok ? undefined : result.error
+}
+
+function validateDBMaxMemory(
+  raw: string,
+  unit: StorageUnit
+): string | undefined {
+  const result = validateStorageSize(raw, unit, "0 for DuckDB's default")
+  if (!result.ok) return result.error
+  if (result.bytes > 0n && result.bytes < MIN_DB_MAX_MEMORY_BYTES) {
+    return "Minimum non-zero memory limit is 128MB (use 0 for DuckDB's default)."
   }
   return undefined
 }
@@ -550,6 +599,12 @@ export function validateStartupDraft(
   const sizeError = validateDBMaxSize(draft.dbMaxSize, draft.dbMaxSizeUnit)
   if (sizeError) errors.dbMaxSize = sizeError
 
+  const memoryError = validateDBMaxMemory(
+    draft.dbMaxMemory,
+    draft.dbMaxMemoryUnit
+  )
+  if (memoryError) errors.dbMaxMemory = memoryError
+
   if (draft.selfTelemetryEnabled) {
     const endpointError = validateEndpoint(draft.selfTelemetryEndpoint)
     if (endpointError) errors.selfTelemetryEndpoint = endpointError
@@ -581,6 +636,27 @@ export function validateSettingsDraft(
   }
 }
 
+function applyStorageSettingToPayload(
+  value: string,
+  unit: StorageUnit,
+  defaultRaw: string,
+  savedRaw: string | null | undefined
+): string | undefined {
+  const formatted = formatDBMaxSize(value, unit)
+  if (savedRaw !== undefined && savedRaw !== null) {
+    const parsedSaved = parseDBMaxSize(savedRaw)
+    if (formatted === formatDBMaxSize(parsedSaved.value, parsedSaved.unit)) {
+      return savedRaw !== defaultRaw ? savedRaw : undefined
+    }
+    return formatted !== normalizedDefaultDBMaxSize(defaultRaw)
+      ? formatted
+      : undefined
+  }
+  return formatted !== normalizedDefaultDBMaxSize(defaultRaw)
+    ? formatted
+    : undefined
+}
+
 function applyStartupDraftToPayload(
   payload: SavedSettings,
   draft: SettingsDraft,
@@ -609,22 +685,21 @@ function applyStartupDraftToPayload(
     payload.openBrowser = draft.openBrowser
   }
 
-  const dbMaxSize = formatDBMaxSize(draft.dbMaxSize, draft.dbMaxSizeUnit)
-  const savedRawSize = saved?.dbMaxSize
-  if (savedRawSize !== undefined && savedRawSize !== null) {
-    const parsedSavedSize = parseDBMaxSize(savedRawSize)
-    if (
-      dbMaxSize === formatDBMaxSize(parsedSavedSize.value, parsedSavedSize.unit)
-    ) {
-      if (savedRawSize !== defaults.dbMaxSize) {
-        payload.dbMaxSize = savedRawSize
-      }
-    } else if (dbMaxSize !== normalizedDefaultDBMaxSize(defaults.dbMaxSize)) {
-      payload.dbMaxSize = dbMaxSize
-    }
-  } else if (dbMaxSize !== normalizedDefaultDBMaxSize(defaults.dbMaxSize)) {
-    payload.dbMaxSize = dbMaxSize
-  }
+  const nextSize = applyStorageSettingToPayload(
+    draft.dbMaxSize,
+    draft.dbMaxSizeUnit,
+    defaults.dbMaxSize,
+    saved?.dbMaxSize
+  )
+  if (nextSize !== undefined) payload.dbMaxSize = nextSize
+
+  const nextMemory = applyStorageSettingToPayload(
+    draft.dbMaxMemory,
+    draft.dbMaxMemoryUnit,
+    defaults.dbMaxMemory,
+    saved?.dbMaxMemory
+  )
+  if (nextMemory !== undefined) payload.dbMaxMemory = nextMemory
 
   const endpoint = effectiveEndpoint(draft)
   if (endpoint !== defaults.selfTelemetryEndpoint.trim()) {
@@ -687,6 +762,9 @@ export function buildSavedRedactionPayload(
   }
   if (saved?.dbMaxSize !== undefined && saved.dbMaxSize !== null) {
     payload.dbMaxSize = saved.dbMaxSize
+  }
+  if (saved?.dbMaxMemory !== undefined && saved.dbMaxMemory !== null) {
+    payload.dbMaxMemory = saved.dbMaxMemory
   }
   if (
     saved?.selfTelemetryEndpoint !== undefined &&

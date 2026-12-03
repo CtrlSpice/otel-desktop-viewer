@@ -90,9 +90,31 @@ type Store struct {
 	// SetRetentionCap before the store is shared; read without locking.
 	retentionCapBytes int64
 
+	// memoryCapBytes caps DuckDB's working memory in bytes. 0 leaves DuckDB's
+	// built-in default limit active.
+	memoryCapBytes int64
+
 	// logger is never nil: NewStore substitutes a no-op when given one, so
 	// call sites need no guard.
 	logger *zap.Logger
+}
+
+// StoreOption configures optional Store behaviour at construction time.
+type StoreOption func(*storeConfig)
+
+type storeConfig struct {
+	memoryCapBytes int64
+}
+
+// WithMemoryCap sets DuckDB's memory_limit in bytes. Non-positive values leave
+// DuckDB's built-in default limit active.
+func WithMemoryCap(bytes int64) StoreOption {
+	return func(cfg *storeConfig) {
+		if bytes < 0 {
+			bytes = 0
+		}
+		cfg.memoryCapBytes = bytes
+	}
 }
 
 // SetRetentionCap sets the store size cap in bytes. Call before the store is
@@ -106,6 +128,12 @@ func (s *Store) RetentionCap() int64 {
 	return s.retentionCapBytes
 }
 
+// MemoryCap returns DuckDB's configured memory limit in bytes, or 0 when
+// DuckDB's built-in default is active.
+func (s *Store) MemoryCap() int64 {
+	return s.memoryCapBytes
+}
+
 // DBPath returns the active database file path, or "" in in-memory mode.
 func (s *Store) DBPath() string {
 	s.mu.RLock()
@@ -117,26 +145,34 @@ func (s *Store) DBPath() string {
 // An empty dbPath will create a temporary in-memory database.
 //
 // logger may be nil, in which case nothing is logged.
-func NewStore(ctx context.Context, dbPath string, logger *zap.Logger) (*Store, error) {
+func NewStore(ctx context.Context, dbPath string, logger *zap.Logger, opts ...StoreOption) (*Store, error) {
 	if logger == nil {
 		logger = zap.NewNop()
+	}
+
+	var cfg storeConfig
+	for _, opt := range opts {
+		if opt != nil {
+			opt(&cfg)
+		}
 	}
 
 	if dbPath != "" {
 		dbPath = filepath.Clean(dbPath)
 	}
-	handles, _, err := openDatabaseHandles(ctx, dbPath, logger)
+	handles, _, err := openDatabaseHandles(ctx, dbPath, cfg.memoryCapBytes, logger)
 	if err != nil {
 		return nil, err
 	}
 	return &Store{
 		databaseHandles: handles,
 		inMemory:        dbPath == "",
+		memoryCapBytes:  cfg.memoryCapBytes,
 		logger:          logger,
 	}, nil
 }
 
-func openDatabaseHandles(ctx context.Context, dbPath string, logger *zap.Logger) (databaseHandles, bool, error) {
+func openDatabaseHandles(ctx context.Context, dbPath string, memoryCapBytes int64, logger *zap.Logger) (databaseHandles, bool, error) {
 	commits := commitbridge.New()
 	initialized := false
 	defer func() {
@@ -144,7 +180,15 @@ func openDatabaseHandles(ctx context.Context, dbPath string, logger *zap.Logger)
 			commits.Close()
 		}
 	}()
-	connector, err := duckdb.NewConnector(dbPath, commits.Init)
+	initConn := func(execer driver.ExecerContext) error {
+		if memoryCapBytes > 0 {
+			if _, err := execer.ExecContext(context.Background(), fmt.Sprintf("set memory_limit = '%dB'", memoryCapBytes), nil); err != nil {
+				return err
+			}
+		}
+		return commits.Init(execer)
+	}
+	connector, err := duckdb.NewConnector(dbPath, initConn)
 	if err != nil {
 		return databaseHandles{}, false, fmt.Errorf("%w: %w", ErrStoreInitFailed, err)
 	}

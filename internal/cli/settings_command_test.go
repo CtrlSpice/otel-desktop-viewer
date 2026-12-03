@@ -98,13 +98,15 @@ func TestSettingsCommandReadUpdateClearAndReset(t *testing.T) {
 	assert.Equal(t, []string{"(?i)^customer_id$"}, snap.Effective.BlockedKeyPatterns)
 	assert.Equal(t, []string{"/Users/moya", `\bacme_[0-9]{1,4}$`}, snap.Effective.BlockedValues)
 
-	// Updating browser-port preserves saved redaction rules and marks browserPort restartRequired.
-	out, _, err = execCLI(t, cliOptions{client: client}, "settings", "--browser-port", "8090", "--json")
+	// Updating browser-port and db-max-memory preserves saved redaction rules and marks restartRequired.
+	out, _, err = execCLI(t, cliOptions{client: client}, "settings", "--browser-port", "8090", "--db-max-memory", "512MB", "--json")
 	require.NoError(t, err)
 	snap = decodeSnap(out)
 	assert.True(t, snap.RestartRequired)
-	assert.Equal(t, []string{"browserPort"}, snap.RestartRequiredFields)
+	assert.Equal(t, []string{"browserPort", "dbMaxMemory"}, snap.RestartRequiredFields)
 	assert.Equal(t, []string{"(?i)^customer_id$"}, snap.Effective.BlockedKeyPatterns)
+	require.NotNil(t, snap.Saved.DBMaxMemory)
+	assert.Equal(t, "512MB", *snap.Saved.DBMaxMemory)
 
 	// Clearing blocked value patterns keeps blocked key patterns intact.
 	out, _, err = execCLI(t, cliOptions{client: client}, "settings", "--clear-redact-value-patterns", "--json")

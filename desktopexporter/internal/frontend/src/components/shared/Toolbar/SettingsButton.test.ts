@@ -21,6 +21,7 @@ const DEFAULTS: SettingsValues = {
   browserPort: 8000,
   openBrowser: true,
   dbMaxSize: '2GB',
+  dbMaxMemory: '2GB',
   selfTelemetryEndpoint: '',
   blockedKeyPatterns: [],
   blockedValues: [],
@@ -37,6 +38,7 @@ const initialSnapshot: SettingsSnapshot = {
     browserPort: 'flag',
     openBrowser: 'default',
     dbMaxSize: 'default',
+    dbMaxMemory: 'default',
     selfTelemetryEndpoint: 'default',
     blockedKeyPatterns: 'default',
     blockedValues: 'default',
@@ -130,11 +132,11 @@ describe('SettingsButton', () => {
     const user = userEvent.setup()
     const savedSnapshot: SettingsSnapshot = {
       effective: { ...DEFAULTS, browserPort: 9090 },
-      saved: { browserPort: 8085, dbMaxSize: '512MB' },
+      saved: { browserPort: 8085, dbMaxSize: '512MB', dbMaxMemory: '768MB' },
       defaults: { ...DEFAULTS },
       sources: initialSnapshot.sources,
       restartRequired: true,
-      restartRequiredFields: ['browserPort', 'dbMaxSize'],
+      restartRequiredFields: ['browserPort', 'dbMaxSize', 'dbMaxMemory'],
     }
     const resetSnapshot: SettingsSnapshot = {
       effective: { ...DEFAULTS, browserPort: 9090 },
@@ -217,10 +219,16 @@ describe('SettingsButton', () => {
     await user.type(browserPortInput, '8085')
 
     const sizeInput = screen.getByLabelText('Storage limit')
-    const unitSelect = screen.getByLabelText('Unit')
+    const unitSelect = screen.getByLabelText('Storage limit unit')
     await user.clear(sizeInput)
     await user.type(sizeInput, '512')
     await user.selectOptions(unitSelect, 'MB')
+
+    const memoryInput = screen.getByLabelText('Memory limit')
+    const memoryUnitSelect = screen.getByLabelText('Memory limit unit')
+    await user.clear(memoryInput)
+    await user.type(memoryInput, '768')
+    await user.selectOptions(memoryUnitSelect, 'MB')
 
     expect(applyButton).toBeEnabled()
     await user.click(applyButton)
@@ -228,7 +236,7 @@ describe('SettingsButton', () => {
     await waitFor(() =>
       expect(updateSpy).toHaveBeenNthCalledWith(
         1,
-        { browserPort: 8085, dbMaxSize: '512MB' },
+        { browserPort: 8085, dbMaxSize: '512MB', dbMaxMemory: '768MB' },
         expect.any(AbortSignal)
       )
     )

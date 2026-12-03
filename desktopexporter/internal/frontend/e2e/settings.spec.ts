@@ -11,6 +11,7 @@ const DEFAULTS = {
   browserPort: 8000,
   openBrowser: true,
   dbMaxSize: '2GB',
+  dbMaxMemory: '2GB',
   selfTelemetryEndpoint: '',
   blockedKeyPatterns: [] as string[],
   blockedValues: [] as string[],
@@ -56,6 +57,7 @@ test('edits, saves, resets, discloses help, and passes accessibility checks on S
     const fields = [
       'browserPort',
       'dbMaxSize',
+      'dbMaxMemory',
       'host',
       'httpPort',
       'grpcPort',
@@ -82,6 +84,7 @@ test('edits, saves, resets, discloses help, and passes accessibility checks on S
         browserPort: 'default',
         openBrowser: 'default',
         dbMaxSize: 'default',
+        dbMaxMemory: 'default',
         selfTelemetryEndpoint: 'default',
         blockedKeyPatterns: saved.blockedKeyPatterns?.length
           ? 'file'
@@ -185,7 +188,9 @@ test('edits, saves, resets, discloses help, and passes accessibility checks on S
     name: 'Storage limit',
   })
   await storageLimitInput.fill('512')
-  await dialog.getByLabel('Unit', { exact: true }).selectOption('MB')
+  await dialog
+    .getByLabel('Storage limit unit', { exact: true })
+    .selectOption('MB')
 
   // Pressing Enter in a Startup input submits cleanly via the associated Apply submit button.
   await storageLimitInput.press('Enter')
@@ -528,6 +533,7 @@ test('wraps long running values in Startup without horizontal overflow or contro
       browserPort: 'default',
       openBrowser: 'default',
       dbMaxSize: 'default',
+      dbMaxMemory: 'default',
       selfTelemetryEndpoint: 'file',
       blockedKeyPatterns: 'default',
       blockedValues: 'default',
@@ -653,6 +659,7 @@ test('opens Settings from Electron menu bridge and runs Restart now cleanly', as
         browserPort: savedPort !== undefined ? 'file' : 'default',
         openBrowser: 'default',
         dbMaxSize: 'default',
+        dbMaxMemory: 'default',
         selfTelemetryEndpoint: 'default',
         blockedKeyPatterns: 'default',
         blockedValues: 'default',

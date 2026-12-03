@@ -33,6 +33,7 @@ Client commands use `--endpoint` with the viewer HTTP address.
 | --- | --- | --- |
 | `--db <path>` | Omitted | Open a specific DuckDB file outside managed sessions. Without this option, the viewer persists managed sessions in your OS app-data directory (starting with `current.duckdb`). |
 | `--db-max-size <size>` | `2GB` | Set the size threshold for automatic deletion of the oldest telemetry; `0` disables automatic deletion. |
+| `--db-max-memory <size>` | `2GB` | Cap DuckDB working memory for queries and ingestion, minimum `128MB` (`0` uses DuckDB's built-in 80% host RAM limit). |
 
 To save telemetry with a custom threshold:
 
@@ -48,8 +49,9 @@ Sizes accept non-negative whole numbers with optional, case-insensitive `B`,
 `KB`, `MB`, `GB` or `TB` suffixes. Units use powers of 1024; a bare number means bytes.
 
 With a nonzero threshold, the viewer checks store size every 30 seconds. Usage can
-exceed the threshold. The measurement covers telemetry storage, not total
-process memory.
+exceed the threshold. The `--db-max-size` measurement covers telemetry storage on
+disk, while `--db-max-memory` caps DuckDB working memory in RAM (configurable via
+the CLI flag, `otel-desktop-viewer settings --db-max-memory`, or `Settings > Startup`).
 
 ## Observe the viewer
 

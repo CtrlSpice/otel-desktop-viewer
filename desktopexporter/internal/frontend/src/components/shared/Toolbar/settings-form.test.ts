@@ -21,6 +21,7 @@ const DEFAULTS: SettingsValues = {
   browserPort: 8000,
   openBrowser: true,
   dbMaxSize: '2GB',
+  dbMaxMemory: '2GB',
   selfTelemetryEndpoint: '',
   blockedKeyPatterns: [],
   blockedValues: [],
@@ -40,6 +41,7 @@ function makeSnapshot(
       browserPort: 'default',
       openBrowser: 'default',
       dbMaxSize: 'default',
+      dbMaxMemory: 'default',
       selfTelemetryEndpoint: 'default',
       blockedKeyPatterns: 'default',
       blockedValues: 'default',
@@ -61,6 +63,7 @@ describe('settings-form', () => {
         browserPort: 'file',
         openBrowser: 'file',
         dbMaxSize: 'default',
+        dbMaxMemory: 'default',
         selfTelemetryEndpoint: 'default',
         blockedKeyPatterns: 'default',
         blockedValues: 'default',
@@ -76,6 +79,8 @@ describe('settings-form', () => {
       openBrowser: false,
       dbMaxSize: '2',
       dbMaxSizeUnit: 'GB',
+      dbMaxMemory: '2',
+      dbMaxMemoryUnit: 'GB',
       selfTelemetryEnabled: false,
       selfTelemetryEndpoint: '',
       blockedKeyPatterns: '',
@@ -206,6 +211,25 @@ describe('settings-form', () => {
         dbMaxSize: '9999999999',
         dbMaxSizeUnit: 'TB',
       }).dbMaxSize
+    ).toBeDefined()
+
+    expect(
+      validateSettingsDraft({
+        ...base,
+        dbMaxMemory: '128',
+        dbMaxMemoryUnit: 'MB',
+      })
+    ).toEqual({})
+    expect(validateSettingsDraft({ ...base, dbMaxMemory: '0' })).toEqual({})
+    expect(
+      validateSettingsDraft({
+        ...base,
+        dbMaxMemory: '64',
+        dbMaxMemoryUnit: 'MB',
+      }).dbMaxMemory
+    ).toContain('128MB')
+    expect(
+      validateSettingsDraft({ ...base, dbMaxMemory: 'lots' }).dbMaxMemory
     ).toBeDefined()
 
     expect(
@@ -360,6 +384,7 @@ describe('settings-form', () => {
         browserPort: 'flag',
         openBrowser: 'flag',
         dbMaxSize: 'default',
+        dbMaxMemory: 'default',
         selfTelemetryEndpoint: 'default',
         blockedKeyPatterns: 'flag',
         blockedValues: 'flag',

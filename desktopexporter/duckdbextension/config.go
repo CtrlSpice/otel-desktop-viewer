@@ -35,6 +35,11 @@ type Config struct {
 	// string defaults to 2GB.
 	DbMaxSize string `mapstructure:"db_max_size"`
 
+	// DbMaxMemory caps DuckDB's working memory as a human-readable byte size
+	// (e.g. "512MB", "2GB"). "0" leaves DuckDB's built-in default limit active.
+	// Non-zero values must be at least 128MB, and an empty string defaults to 2GB.
+	DbMaxMemory string `mapstructure:"db_max_memory"`
+
 	// Telemetry controls whether the extension instruments its own operation
 	// (RPC serving and retention). Any value the desktop exporter accepts is
 	// accepted here, so one flag can set both components; the extension only
@@ -119,6 +124,9 @@ func (cfg *Config) Validate() error {
 	if _, err := parseByteSize(cfg.DbMaxSize); err != nil {
 		return fmt.Errorf("invalid db_max_size %q: %w", cfg.DbMaxSize, err)
 	}
+	if _, err := parseDBMaxMemory(cfg.DbMaxMemory); err != nil {
+		return fmt.Errorf("invalid db_max_memory %q: %w", cfg.DbMaxMemory, err)
+	}
 
 	switch cfg.Telemetry {
 	case "", TelemetryDisabled, TelemetryEnabled, TelemetrySelf:
@@ -152,4 +160,8 @@ func (cfg *Config) Validate() error {
 
 func parseByteSize(s string) (int64, error) {
 	return settings.ParseByteSize(s)
+}
+
+func parseDBMaxMemory(s string) (int64, error) {
+	return settings.ParseDBMaxMemory(s)
 }

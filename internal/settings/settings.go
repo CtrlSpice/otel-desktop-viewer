@@ -44,6 +44,7 @@ type Values struct {
 	BrowserPort           int      `json:"browserPort"`
 	OpenBrowser           bool     `json:"openBrowser"`
 	DBMaxSize             string   `json:"dbMaxSize"`
+	DBMaxMemory           string   `json:"dbMaxMemory"`
 	SelfTelemetryEndpoint string   `json:"selfTelemetryEndpoint"`
 	BlockedKeyPatterns    []string `json:"blockedKeyPatterns"`
 	BlockedValues         []string `json:"blockedValues"`
@@ -58,6 +59,7 @@ type FileValues struct {
 	BrowserPort           *int      `json:"browserPort,omitempty"`
 	OpenBrowser           *bool     `json:"openBrowser,omitempty"`
 	DBMaxSize             *string   `json:"dbMaxSize,omitempty"`
+	DBMaxMemory           *string   `json:"dbMaxMemory,omitempty"`
 	SelfTelemetryEndpoint *string   `json:"selfTelemetryEndpoint,omitempty"`
 	BlockedKeyPatterns    *[]string `json:"blockedKeyPatterns,omitempty"`
 	BlockedValues         *[]string `json:"blockedValues,omitempty"`
@@ -71,6 +73,7 @@ type Overrides struct {
 	BrowserPort           *int
 	OpenBrowser           *bool
 	DBMaxSize             *string
+	DBMaxMemory           *string
 	SelfTelemetryEndpoint *string
 	BlockedKeyPatterns    *[]string
 	BlockedValues         *[]string
@@ -84,6 +87,7 @@ type Sources struct {
 	BrowserPort           Source `json:"browserPort"`
 	OpenBrowser           Source `json:"openBrowser"`
 	DBMaxSize             Source `json:"dbMaxSize"`
+	DBMaxMemory           Source `json:"dbMaxMemory"`
 	SelfTelemetryEndpoint Source `json:"selfTelemetryEndpoint"`
 	BlockedKeyPatterns    Source `json:"blockedKeyPatterns"`
 	BlockedValues         Source `json:"blockedValues"`
@@ -116,6 +120,7 @@ func Defaults() Values {
 		BrowserPort:           8000,
 		OpenBrowser:           true,
 		DBMaxSize:             DefaultDBMaxSize,
+		DBMaxMemory:           DefaultDBMaxMemory,
 		SelfTelemetryEndpoint: "",
 		BlockedKeyPatterns:    []string{},
 		BlockedValues:         []string{},
@@ -131,6 +136,7 @@ func DefaultSources() Sources {
 		BrowserPort:           SourceDefault,
 		OpenBrowser:           SourceDefault,
 		DBMaxSize:             SourceDefault,
+		DBMaxMemory:           SourceDefault,
 		SelfTelemetryEndpoint: SourceDefault,
 		BlockedKeyPatterns:    SourceDefault,
 		BlockedValues:         SourceDefault,
@@ -146,6 +152,7 @@ func (s Sources) ToMap() map[string]string {
 		"browserPort":           string(s.BrowserPort),
 		"openBrowser":           string(s.OpenBrowser),
 		"dbMaxSize":             string(s.DBMaxSize),
+		"dbMaxMemory":           string(s.DBMaxMemory),
 		"selfTelemetryEndpoint": string(s.SelfTelemetryEndpoint),
 		"blockedKeyPatterns":    string(s.BlockedKeyPatterns),
 		"blockedValues":         string(s.BlockedValues),
@@ -168,6 +175,7 @@ func SourcesFromMap(m map[string]string) Sources {
 		BrowserPort:           pick("browserPort"),
 		OpenBrowser:           pick("openBrowser"),
 		DBMaxSize:             pick("dbMaxSize"),
+		DBMaxMemory:           pick("dbMaxMemory"),
 		SelfTelemetryEndpoint: pick("selfTelemetryEndpoint"),
 		BlockedKeyPatterns:    pick("blockedKeyPatterns"),
 		BlockedValues:         pick("blockedValues"),
@@ -183,6 +191,7 @@ func NormalizeFileValues(v FileValues) FileValues {
 		BrowserPort:           cloneIntPtr(v.BrowserPort),
 		OpenBrowser:           cloneBoolPtr(v.OpenBrowser),
 		DBMaxSize:             cloneTrimmedStringPtr(v.DBMaxSize),
+		DBMaxMemory:           cloneTrimmedStringPtr(v.DBMaxMemory),
 		SelfTelemetryEndpoint: normalizeEndpointPtr(v.SelfTelemetryEndpoint),
 		BlockedKeyPatterns:    normalizePatternSlicePtr(v.BlockedKeyPatterns),
 		BlockedValues:         normalizePatternSlicePtr(v.BlockedValues),
@@ -207,6 +216,11 @@ func ValidateFileValues(v FileValues) error {
 	}
 	if v.DBMaxSize != nil {
 		if err := validateDBMaxSize(*v.DBMaxSize); err != nil {
+			return err
+		}
+	}
+	if v.DBMaxMemory != nil {
+		if err := validateDBMaxMemory(*v.DBMaxMemory); err != nil {
 			return err
 		}
 	}
@@ -248,6 +262,9 @@ func ValidateValues(v Values) error {
 	if err := validateDBMaxSize(v.DBMaxSize); err != nil {
 		return err
 	}
+	if err := validateDBMaxMemory(v.DBMaxMemory); err != nil {
+		return err
+	}
 	if err := validateEndpoint(v.SelfTelemetryEndpoint); err != nil {
 		return err
 	}
@@ -287,6 +304,7 @@ func Resolve(saved FileValues, flags Overrides) (Resolved, error) {
 
 	effective.Host = strings.TrimSpace(effective.Host)
 	effective.DBMaxSize = strings.TrimSpace(effective.DBMaxSize)
+	effective.DBMaxMemory = strings.TrimSpace(effective.DBMaxMemory)
 	effective.SelfTelemetryEndpoint = NormalizeEndpoint(effective.SelfTelemetryEndpoint)
 	effective.BlockedKeyPatterns = normalizePatternSlice(effective.BlockedKeyPatterns)
 	effective.BlockedValues = normalizePatternSlice(effective.BlockedValues)
@@ -332,6 +350,10 @@ func restartRequiredFieldsWithFlags(running Values, sources Sources, startupSave
 	if runningSize == "" {
 		runningSize = defaults.DBMaxSize
 	}
+	runningMemory := strings.TrimSpace(running.DBMaxMemory)
+	if runningMemory == "" {
+		runningMemory = defaults.DBMaxMemory
+	}
 	runningEndpoint := NormalizeEndpoint(running.SelfTelemetryEndpoint)
 	runningKeys := normalizePatternSlice(running.BlockedKeyPatterns)
 	runningValues := normalizePatternSlice(running.BlockedValues)
@@ -339,7 +361,7 @@ func restartRequiredFieldsWithFlags(running Values, sources Sources, startupSave
 	expectedKeys := mergePatternSlices(next.BlockedKeyPatterns, flagKeys)
 	expectedValues := mergePatternSlices(next.BlockedValues, flagValues)
 
-	changed := make([]string, 0, 9)
+	changed := make([]string, 0, 10)
 	check := func(name string, src Source, sameAsRunning, sameSavedAsStartup bool) {
 		if sameAsRunning {
 			return
@@ -355,7 +377,8 @@ func restartRequiredFieldsWithFlags(running Values, sources Sources, startupSave
 	check("grpcPort", sources.GRPCPort, running.GRPCPort == next.GRPCPort, startupNext.GRPCPort == next.GRPCPort)
 	check("browserPort", sources.BrowserPort, running.BrowserPort == next.BrowserPort, startupNext.BrowserPort == next.BrowserPort)
 	check("openBrowser", sources.OpenBrowser, running.OpenBrowser == next.OpenBrowser, startupNext.OpenBrowser == next.OpenBrowser)
-	check("dbMaxSize", sources.DBMaxSize, equalDBMaxSize(runningSize, next.DBMaxSize), equalDBMaxSize(startupNext.DBMaxSize, next.DBMaxSize))
+	check("dbMaxSize", sources.DBMaxSize, equalByteSize(runningSize, next.DBMaxSize), equalByteSize(startupNext.DBMaxSize, next.DBMaxSize))
+	check("dbMaxMemory", sources.DBMaxMemory, equalByteSize(runningMemory, next.DBMaxMemory), equalByteSize(startupNext.DBMaxMemory, next.DBMaxMemory))
 	check("selfTelemetryEndpoint", sources.SelfTelemetryEndpoint, runningEndpoint == next.SelfTelemetryEndpoint, startupNext.SelfTelemetryEndpoint == next.SelfTelemetryEndpoint)
 	if !slices.Equal(runningKeys, expectedKeys) {
 		changed = append(changed, "blockedKeyPatterns")
@@ -409,6 +432,10 @@ func applyFile(effective *Values, sources *Sources, saved FileValues) {
 		effective.DBMaxSize = *saved.DBMaxSize
 		sources.DBMaxSize = SourceFile
 	}
+	if saved.DBMaxMemory != nil {
+		effective.DBMaxMemory = *saved.DBMaxMemory
+		sources.DBMaxMemory = SourceFile
+	}
 	if saved.SelfTelemetryEndpoint != nil {
 		effective.SelfTelemetryEndpoint = *saved.SelfTelemetryEndpoint
 		sources.SelfTelemetryEndpoint = SourceFile
@@ -452,6 +479,15 @@ func applyFlags(effective *Values, sources *Sources, flags Overrides, defaults V
 			effective.DBMaxSize = trimmed
 		}
 		sources.DBMaxSize = SourceFlag
+	}
+	if flags.DBMaxMemory != nil {
+		trimmed := strings.TrimSpace(*flags.DBMaxMemory)
+		if trimmed == "" {
+			effective.DBMaxMemory = defaults.DBMaxMemory
+		} else {
+			effective.DBMaxMemory = trimmed
+		}
+		sources.DBMaxMemory = SourceFlag
 	}
 	if flags.SelfTelemetryEndpoint != nil {
 		effective.SelfTelemetryEndpoint = *flags.SelfTelemetryEndpoint
@@ -504,16 +540,24 @@ func validatePort(name string, port int) error {
 	return nil
 }
 
-func validateDBMaxSize(raw string) error {
+func validateByteLimit(field, emptyHint, raw string, parse func(string) (int64, error)) error {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
-		return fmt.Errorf("%w: dbMaxSize cannot be empty (use \"0\" to disable pruning)", ErrInvalidSettings)
+		return fmt.Errorf("%w: %s cannot be empty (%s)", ErrInvalidSettings, field, emptyHint)
 	}
-	n, err := ParseByteSize(trimmed)
+	n, err := parse(trimmed)
 	if err != nil || n < 0 {
-		return fmt.Errorf("%w: invalid dbMaxSize %q: %v", ErrInvalidSettings, raw, err)
+		return fmt.Errorf("%w: invalid %s %q: %v", ErrInvalidSettings, field, raw, err)
 	}
 	return nil
+}
+
+func validateDBMaxSize(raw string) error {
+	return validateByteLimit("dbMaxSize", `use "0" to disable pruning`, raw, ParseByteSize)
+}
+
+func validateDBMaxMemory(raw string) error {
+	return validateByteLimit("dbMaxMemory", `use "0" for DuckDB's default`, raw, ParseDBMaxMemory)
 }
 
 // NormalizeEndpoint trims whitespace, lowercases http and https schemes, and strips a bare root slash.
@@ -624,7 +668,7 @@ func validateEndpoint(raw string) error {
 	return nil
 }
 
-func equalDBMaxSize(a, b string) bool {
+func equalByteSize(a, b string) bool {
 	bytesA, errA := ParseByteSize(a)
 	bytesB, errB := ParseByteSize(b)
 	if errA == nil && errB == nil && bytesA >= 0 && bytesB >= 0 {

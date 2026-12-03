@@ -5,6 +5,7 @@ const VALUE_FLAGS = new Set([
   '--browser-port',
   '--db',
   '--db-max-size',
+  '--db-max-memory',
   '--self-telemetry-endpoint',
   '--redact-key-pattern',
   '--redact-value-pattern',

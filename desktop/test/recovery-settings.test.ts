@@ -97,6 +97,7 @@ test('mergeStartupPortsIntoSettingsJson preserves valid fields and drops invalid
     host: '127.0.0.1',
     browserPort: 8000,
     dbMaxSize: '500MB',
+    dbMaxMemory: '1GB',
     openBrowser: false,
     selfTelemetryEndpoint: 'http://127.0.0.1:4318',
   })
@@ -114,6 +115,7 @@ test('mergeStartupPortsIntoSettingsJson preserves valid fields and drops invalid
     httpPort: 14318,
     grpcPort: 14317,
     dbMaxSize: '500MB',
+    dbMaxMemory: '1GB',
     openBrowser: false,
     selfTelemetryEndpoint: 'http://127.0.0.1:4318',
   })
@@ -121,6 +123,7 @@ test('mergeStartupPortsIntoSettingsJson preserves valid fields and drops invalid
   const corrupted = JSON.stringify({
     host: 'http://localhost',
     dbMaxSize: 'not-a-size',
+    dbMaxMemory: '64MB',
     selfTelemetryEndpoint: 'http://collector\u0085:4318',
     browserPort: 8000,
   })
@@ -183,6 +186,10 @@ test('mergeStartupPortsIntoSettingsJson preserves valid fields and drops invalid
     { dbMaxSize: '1.5GB' },
     { dbMaxSize: '512MiB' },
     { dbMaxSize: '9999999999TB' },
+    { dbMaxMemory: '64MB' },
+    { dbMaxMemory: '134217727' },
+    { dbMaxMemory: '1.5GB' },
+    { dbMaxMemory: '9999999999TB' },
     { selfTelemetryEndpoint: 'http://localhost:4318/v1/traces' },
     { selfTelemetryEndpoint: 'localhost:0' },
     { selfTelemetryEndpoint: 'http://user:pass@localhost:4318' },

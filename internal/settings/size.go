@@ -10,6 +10,26 @@ import (
 // DefaultDBMaxSize is the default telemetry store size cap as a human-readable string.
 const DefaultDBMaxSize = "2GB"
 
+// DefaultDBMaxMemory is the default DuckDB memory limit as a human-readable string.
+const DefaultDBMaxMemory = "2GB"
+
+// MinDBMaxMemoryBytes is the minimum non-zero DuckDB memory limit (128MB).
+const MinDBMaxMemoryBytes = 128 << 20
+
+// ParseDBMaxMemory parses a DuckDB memory limit string ("2GB", "512MB", "0").
+// Non-zero values below 128MB are rejected, while "0" leaves DuckDB's built-in
+// default limit in place and an empty string returns -1 (unset).
+func ParseDBMaxMemory(s string) (int64, error) {
+	bytes, err := ParseByteSize(s)
+	if err != nil {
+		return 0, err
+	}
+	if bytes > 0 && bytes < MinDBMaxMemoryBytes {
+		return 0, fmt.Errorf("minimum non-zero DuckDB memory limit is 128MB (use 0 for DuckDB's default)")
+	}
+	return bytes, nil
+}
+
 // ParseByteSize converts a human-readable size string ("512MB", "2GB", "0")
 // into a byte count. Units are binary (KB = 1024 bytes) and case-insensitive,
 // and a bare number is taken as bytes. An empty string returns -1, meaning unset.

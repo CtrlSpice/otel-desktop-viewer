@@ -159,6 +159,7 @@ func TestViewerStartupUsesParsedFlagsAndBrowserContext(t *testing.T) {
 		GRPCPort:           4317,
 		BrowserPort:        8000,
 		DBMaxSize:          settings.DefaultDBMaxSize,
+		DBMaxMemory:        settings.DefaultDBMaxMemory,
 		OpenBrowser:        boolVal(false),
 		SettingsFile:       settingsPath,
 		BlockedKeyPatterns: []string{},
@@ -170,6 +171,7 @@ func TestViewerStartupUsesParsedFlagsAndBrowserContext(t *testing.T) {
 			BrowserPort:           settings.SourceDefault,
 			OpenBrowser:           settings.SourceFlag,
 			DBMaxSize:             settings.SourceDefault,
+			DBMaxMemory:           settings.SourceDefault,
 			SelfTelemetryEndpoint: settings.SourceDefault,
 			BlockedKeyPatterns:    settings.SourceDefault,
 			BlockedValues:         settings.SourceDefault,
@@ -205,7 +207,7 @@ func TestViewerStartupUsesParsedFlagsAndBrowserContext(t *testing.T) {
 			opened <- url
 			return nil
 		},
-	}, "--host", "0.0.0.0", "--http", "14318", "--grpc", "14317", "--browser-port", "18000", "--db", "viewer.duckdb", "--db-max-size", "3GB", "--self-telemetry-endpoint", "http://localhost:4327", "--redact-key-pattern", "(?i)^customer_id$", "--redact-value-pattern", `\bacme_[0-9]{1,4}$`)
+	}, "--host", "0.0.0.0", "--http", "14318", "--grpc", "14317", "--browser-port", "18000", "--db", "viewer.duckdb", "--db-max-size", "3GB", "--db-max-memory", "1GB", "--self-telemetry-endpoint", "http://localhost:4327", "--redact-key-pattern", "(?i)^customer_id$", "--redact-value-pattern", `\bacme_[0-9]{1,4}$`)
 	require.NoError(t, err)
 	expected := collector.ConfigOptions{
 		Host:                   "0.0.0.0",
@@ -214,6 +216,7 @@ func TestViewerStartupUsesParsedFlagsAndBrowserContext(t *testing.T) {
 		BrowserPort:            18000,
 		DB:                     "viewer.duckdb",
 		DBMaxSize:              "3GB",
+		DBMaxMemory:            "1GB",
 		OpenBrowser:            boolVal(true),
 		SettingsFile:           settingsPath,
 		SelfTelemetryEndpoint:  "http://localhost:4327",
@@ -228,6 +231,7 @@ func TestViewerStartupUsesParsedFlagsAndBrowserContext(t *testing.T) {
 			BrowserPort:           settings.SourceFlag,
 			OpenBrowser:           settings.SourceDefault,
 			DBMaxSize:             settings.SourceFlag,
+			DBMaxMemory:           settings.SourceFlag,
 			SelfTelemetryEndpoint: settings.SourceFlag,
 			BlockedKeyPatterns:    settings.SourceFlag,
 			BlockedValues:         settings.SourceFlag,
@@ -280,6 +284,7 @@ func TestViewerStartupAppliesSavedSettingsAndRejectsCorruptFile(t *testing.T) {
 		BrowserPort: intVal(9001),
 		OpenBrowser: boolVal(false),
 		DBMaxSize:   strVal("512MB"),
+		DBMaxMemory: strVal("768MB"),
 	}))
 
 	// Saved file overrides defaults and suppresses browser launch without flags, while CLI flags still win.
@@ -298,6 +303,7 @@ func TestViewerStartupAppliesSavedSettingsAndRejectsCorruptFile(t *testing.T) {
 		GRPCPort:           4317,
 		BrowserPort:        9090,
 		DBMaxSize:          "512MB",
+		DBMaxMemory:        "768MB",
 		OpenBrowser:        boolVal(false),
 		SettingsFile:       settingsPath,
 		BlockedKeyPatterns: []string{},
@@ -309,6 +315,7 @@ func TestViewerStartupAppliesSavedSettingsAndRejectsCorruptFile(t *testing.T) {
 			BrowserPort:           settings.SourceFlag,
 			OpenBrowser:           settings.SourceFile,
 			DBMaxSize:             settings.SourceFile,
+			DBMaxMemory:           settings.SourceFile,
 			SelfTelemetryEndpoint: settings.SourceDefault,
 			BlockedKeyPatterns:    settings.SourceDefault,
 			BlockedValues:         settings.SourceDefault,
@@ -453,7 +460,7 @@ func TestSubcommandDefaultEndpointFromSavedSettings(t *testing.T) {
 			case r.URL.Path == "/api/import-config":
 				body = `{"otlpHttpPort":4318}`
 			case r.URL.Path == "/api/settings":
-				body = `{"effective":{"host":"localhost","httpPort":4318,"grpcPort":4317,"browserPort":8000,"openBrowser":true,"dbMaxSize":"2GB","selfTelemetryEndpoint":"","blockedKeyPatterns":[],"blockedValues":[]},"saved":{},"defaults":{"host":"localhost","httpPort":4318,"grpcPort":4317,"browserPort":8000,"openBrowser":true,"dbMaxSize":"2GB","selfTelemetryEndpoint":"","blockedKeyPatterns":[],"blockedValues":[]},"sources":{"host":"default","httpPort":"default","grpcPort":"default","browserPort":"default","openBrowser":"default","dbMaxSize":"default","selfTelemetryEndpoint":"default","blockedKeyPatterns":"default","blockedValues":"default"},"restartRequired":false,"restartRequiredFields":[]}`
+				body = `{"effective":{"host":"localhost","httpPort":4318,"grpcPort":4317,"browserPort":8000,"openBrowser":true,"dbMaxSize":"2GB","dbMaxMemory":"2GB","selfTelemetryEndpoint":"","blockedKeyPatterns":[],"blockedValues":[]},"saved":{},"defaults":{"host":"localhost","httpPort":4318,"grpcPort":4317,"browserPort":8000,"openBrowser":true,"dbMaxSize":"2GB","dbMaxMemory":"2GB","selfTelemetryEndpoint":"","blockedKeyPatterns":[],"blockedValues":[]},"sources":{"host":"default","httpPort":"default","grpcPort":"default","browserPort":"default","openBrowser":"default","dbMaxSize":"default","dbMaxMemory":"default","selfTelemetryEndpoint":"default","blockedKeyPatterns":"default","blockedValues":"default"},"restartRequired":false,"restartRequiredFields":[]}`
 			case strings.HasPrefix(r.URL.Path, "/v1/"):
 				body = `{}`
 			default:
