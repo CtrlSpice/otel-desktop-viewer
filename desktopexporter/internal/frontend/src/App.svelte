@@ -1,6 +1,7 @@
 <script lang="ts">
   import { onDestroy, onMount, tick } from 'svelte'
   import { createFileImporter } from '@/services/files/import-service'
+  import type { DroppedFolder } from '@/services/files/evals-file-import'
   import HomePage from '@/features/home/HomePage.svelte'
   import MetricsPage from '@/features/metrics/MetricsPage.svelte'
   import LogsPage from '@/features/logs/LogsPage.svelte'
@@ -82,7 +83,18 @@
     }
   })
 
-  const importer = createFileImporter(window.location.href, reportImportFailure)
+  const importer = createFileImporter(
+    window.location.href,
+    reportImportFailure,
+    __EVALS_BUILT__
+      ? () => {
+          if (!under('/evals')) {
+            navigate('/evals')
+          }
+          void tick().then(() => changes.refreshViews())
+        }
+      : undefined
+  )
   const allImportFailures = $derived([
     ...importFailures,
     ...localImportFailures,
@@ -93,6 +105,11 @@
       importRequestKey++
       void importer.enqueue(files, importNavigation.select(files[0].name))
     }
+  }
+  function handleImportFolders(folders: DroppedFolder[]) {
+    if (!__EVALS_BUILT__ || !folders.length) return
+    importRequestKey++
+    void importer.enqueueFolders?.(folders)
   }
   function handleMenuFileChange(event: Event) {
     const input = event.currentTarget
@@ -227,10 +244,16 @@
   bind:this={menuFileInput}
   type="file"
   multiple
-  accept=".json,.jsonl,application/json,application/x-ndjson"
+  accept={__EVALS_BUILT__
+    ? '.json,.jsonl,.eval,.parquet,.db,.sqlite,.sqlite3,application/json,application/x-ndjson'
+    : '.json,.jsonl,application/json,application/x-ndjson'}
   hidden
   tabindex="-1"
   aria-hidden="true"
   onchange={handleMenuFileChange}
 />
-<FileDropOverlay onFiles={handleImportFiles} />
+<FileDropOverlay
+  onFiles={handleImportFiles}
+  onFolders={__EVALS_BUILT__ ? handleImportFolders : undefined}
+  onFailure={__EVALS_BUILT__ ? reportImportFailure : undefined}
+/>

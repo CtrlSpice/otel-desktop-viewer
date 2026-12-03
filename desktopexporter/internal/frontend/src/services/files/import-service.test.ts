@@ -23,22 +23,179 @@ function receiver(
 }
 
 describe('OTLP file sender', () => {
-  it('rejects non-OTLP eval files without making requests', async () => {
-    const send = receiver()
+  it('handles non-OTLP eval files according to the build mode', async () => {
+    const send = receiver(
+      async () =>
+        new Response(
+          JSON.stringify({
+            format: 'promptfoo_json',
+            experiments: 1,
+            writtenRecords: 1,
+            writtenResults: 0,
+            skippedUnchanged: 0,
+            rejectedResults: 0,
+          })
+        )
+    )
     const failure = vi.fn()
-    const importer = createFileImporter('http://viewer.example/', failure)
+    const evalsDone = vi.fn()
+    const importer = createFileImporter(
+      'http://viewer.example/',
+      failure,
+      evalsDone
+    )
     await importer.enqueue([
       new File(
         ['{"evalId":"run","config":{},"results":{"version":3,"results":[]}}'],
         'eval.json'
       ),
     ])
-    expect(send).not.toHaveBeenCalled()
     expect(telemetryAPI.getImportConfig).not.toHaveBeenCalled()
-    expect(failure).toHaveBeenCalledWith(
-      expect.objectContaining({ fileName: 'eval.json' })
-    )
+    if (!__EVALS_BUILT__) {
+      expect(importer.enqueueFolders).toBeUndefined()
+      expect(send).not.toHaveBeenCalled()
+      expect(evalsDone).not.toHaveBeenCalled()
+      expect(failure).toHaveBeenCalledWith(
+        expect.objectContaining({ fileName: 'eval.json' })
+      )
+    } else {
+      expect(send).toHaveBeenCalledOnce()
+      expect(String(send.mock.calls[0]?.[0])).toBe(
+        'http://viewer.example/api/evals/import?name=eval.json'
+      )
+      expect(failure).not.toHaveBeenCalled()
+      expect(evalsDone).toHaveBeenCalledOnce()
+    }
   })
+
+  it.runIf(__EVALS_BUILT__)(
+    'routes binary .eval, .parquet, JSON arrays, and Harbor folders to /api/evals/import',
+    async () => {
+      const send = receiver(
+        async () =>
+          new Response(
+            JSON.stringify({
+              format: 'inspect_archive',
+              experiments: 1,
+              writtenRecords: 1,
+              writtenResults: 2,
+              skippedUnchanged: 0,
+              rejectedResults: 0,
+            })
+          )
+      )
+      const failure = vi.fn()
+      const evalsDone = vi.fn()
+      const importer = createFileImporter(
+        'http://localhost:8000',
+        failure,
+        evalsDone
+      )
+
+      await importer.enqueue([
+        new File([new Uint8Array([0x50, 0x4b, 0x03, 0x04])], 'run.eval'),
+        new File([new Uint8Array([0x50, 0x41, 0x52, 0x31])], 'rows.parquet'),
+        new File(['[{"input":"2+2","output":"4","score":1}]'], 'tabular.json'),
+      ])
+      await importer.enqueueFolders?.([
+        {
+          name: 'harbor-job',
+          files: [
+            {
+              relativePath: 'harbor-job/trial-1/result.json',
+              file: new File(['{"task_name":"fix-bug"}'], 'result.json'),
+            },
+          ],
+        },
+      ])
+
+      expect(telemetryAPI.getImportConfig).not.toHaveBeenCalled()
+      expect(failure).not.toHaveBeenCalled()
+      expect(evalsDone).toHaveBeenCalledTimes(4)
+      expect(send.mock.calls.map(call => String(call[0]))).toEqual([
+        'http://localhost:8000/api/evals/import?name=run.eval',
+        'http://localhost:8000/api/evals/import?name=rows.parquet',
+        'http://localhost:8000/api/evals/import?name=tabular.json',
+        'http://localhost:8000/api/evals/import',
+      ])
+    }
+  )
+
+  it.runIf(__EVALS_BUILT__)(
+    'rejects scalar or non-eval JSON arrays and malformed /api/evals/import responses',
+    async () => {
+      const send = receiver(async () => new Response('{}'))
+      const failure = vi.fn()
+      const evalsDone = vi.fn()
+      const importer = createFileImporter(
+        'http://localhost:8000',
+        failure,
+        evalsDone
+      )
+
+      await importer.enqueue([
+        new File(['[1, 2, 3]'], 'numbers.json'),
+        new File(['[{"id": 1, "username": "alice"}]'], 'users.json'),
+        new File(['{"input":"2+2","output":"4"}'], 'valid-eval.json'),
+      ])
+
+      expect(send).toHaveBeenCalledOnce()
+      expect(String(send.mock.calls[0]?.[0])).toBe(
+        'http://localhost:8000/api/evals/import?name=valid-eval.json'
+      )
+      expect(evalsDone).not.toHaveBeenCalled()
+      expect(failure).toHaveBeenCalledTimes(3)
+      expect(failure.mock.calls[0]?.[0]).toEqual(
+        expect.objectContaining({
+          fileName: 'numbers.json',
+          reason: 'OTLP input must contain JSON objects.',
+        })
+      )
+      expect(failure.mock.calls[1]?.[0]).toEqual(
+        expect.objectContaining({
+          fileName: 'users.json',
+          reason: 'OTLP input must contain JSON objects.',
+        })
+      )
+      expect(failure.mock.calls[2]?.[0]).toEqual(
+        expect.objectContaining({
+          fileName: 'valid-eval.json',
+          reason: 'Invalid Evals import response',
+        })
+      )
+    }
+  )
+
+  it.runIf(__EVALS_BUILT__)(
+    'surfaces partial row rejection issues returned from /api/evals/import',
+    async () => {
+      receiver(
+        async () =>
+          new Response(
+            JSON.stringify({
+              format: 'generic_jsonl',
+              experiments: 1,
+              writtenRecords: 1,
+              writtenResults: 2,
+              skippedUnchanged: 0,
+              rejectedResults: 1,
+              issues: ['Rejected 1 evaluation result rows'],
+            })
+          )
+      )
+      const failure = vi.fn()
+      const importer = createFileImporter('http://localhost:8000', failure)
+      await importer.enqueue([
+        new File(['{"input":"q","output":"a"}\n'], 'stream.jsonl'),
+      ])
+      expect(failure).toHaveBeenCalledWith(
+        expect.objectContaining({
+          fileName: 'stream.jsonl',
+          reason: 'Rejected 1 evaluation result rows',
+        })
+      )
+    }
+  )
   it('uses the configured port, viewer hostname and standard signal paths with unchanged values', async () => {
     const send = receiver()
     const file = new File(

@@ -546,6 +546,10 @@ func prepareBatch(batch ExperimentBatch, r *redaction.Redactor, defaultNow uint6
 	rawCases := make([]CaseInput, len(batch.Results))
 	rawSkip := map[int]error{}
 	for i, item := range batch.Results {
+		if item.RowError != nil {
+			rawSkip[i] = item.RowError
+			continue
+		}
 		cid, redactedCase, cErr := redactAndIdentifyCase(r, item.Case)
 		if cErr != nil {
 			rawSkip[i] = cErr

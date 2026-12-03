@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"testing"
 
+	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/features"
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/server/apidoc"
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/server/rpc"
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/storetest"
@@ -52,6 +53,11 @@ func TestOpenAPIDiscoveryAndAgentWorkflow(t *testing.T) {
 		"/api/features", "/api/import-config", "/api/databases", "/api/databases/active", "/api/settings", "/api/data/{method}", "/export/{signal}/{id}",
 	} {
 		require.Contains(t, doc.Paths, path)
+	}
+	if features.EvalsBuilt {
+		require.Contains(t, doc.Paths, "/api/evals/import")
+	} else {
+		require.NotContains(t, doc.Paths, "/api/evals/import")
 	}
 	var rawDoc map[string]any
 	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &rawDoc))

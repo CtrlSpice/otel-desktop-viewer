@@ -1,0 +1,199 @@
+//go:build evals
+
+package server
+
+import (
+	"archive/zip"
+	"bytes"
+	"database/sql"
+	"encoding/json"
+	"io"
+	"mime/multipart"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+
+	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/storetest"
+	"github.com/klauspost/compress/zstd"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	"go.uber.org/zap"
+)
+
+func TestEvalsImportEndpointOriginsSingleFilesAndHarborFolders(t *testing.T) {
+	t.Parallel()
+	st, ctx := storetest.New(t)
+	srv, err := NewServer("localhost:0", 0, st, zap.NewNop(), nil)
+	require.NoError(t, err)
+
+	doPost := func(path string, body []byte, headers map[string]string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, path, bytes.NewReader(body))
+		req.Host = "localhost:8000"
+		for k, v := range headers {
+			req.Header.Set(k, v)
+		}
+		w := httptest.NewRecorder()
+		srv.server.Handler.ServeHTTP(w, req)
+		return w
+	}
+
+	// 1. Cross-origin browser requests are blocked with 403.
+	forbidden := doPost(
+		"/api/evals/import?name=eval.json",
+		[]byte(`{"evalId":"x","results":{"version":3,"results":[]}}`),
+		map[string]string{"Origin": "https://evil.example", "Content-Type": "application/json"},
+	)
+	require.Equal(t, http.StatusForbidden, forbidden.Code)
+
+	crossSite := doPost(
+		"/api/evals/import?name=eval.json",
+		[]byte(`{"evalId":"x","results":{"version":3,"results":[]}}`),
+		map[string]string{"Sec-Fetch-Site": "cross-site", "Content-Type": "application/json"},
+	)
+	require.Equal(t, http.StatusForbidden, crossSite.Code)
+
+	// 2. Single-file Zstd Inspect .eval archive import succeeds and stores rows.
+	var zbuf bytes.Buffer
+	zw := zip.NewWriter(&zbuf)
+	zw.RegisterCompressor(93, func(out io.Writer) (io.WriteCloser, error) {
+		return zstd.NewWriter(out)
+	})
+	hw, err := zw.CreateHeader(&zip.FileHeader{Name: "header.json", Method: 93})
+	require.NoError(t, err)
+	_, err = hw.Write([]byte(`{"version":2,"status":"success","eval":{"eval_id":"http-ins-1","task":"http-task","model":"openai/gpt-4.1"}}`))
+	require.NoError(t, err)
+	sw, err := zw.CreateHeader(&zip.FileHeader{Name: "samples/1_epoch_1.json", Method: 93})
+	require.NoError(t, err)
+	_, err = sw.Write([]byte(`{"id":1,"epoch":1,"input":"2+2","target":"4","output":{"completion":"4"},"scores":{"match":{"value":"C"}}}`))
+	require.NoError(t, err)
+	require.NoError(t, zw.Close())
+
+	okEval := doPost(
+		"/api/evals/import?name=http-task.eval",
+		zbuf.Bytes(),
+		map[string]string{"Origin": "http://localhost:3001", "Content-Type": "application/octet-stream"},
+	)
+	require.Equal(t, http.StatusOK, okEval.Code, okEval.Body.String())
+	var evalReply evalImportResponse
+	require.NoError(t, json.Unmarshal(okEval.Body.Bytes(), &evalReply))
+	assert.Equal(t, "inspect_archive", evalReply.Format)
+	assert.Equal(t, 1, evalReply.Experiments)
+	assert.Equal(t, 1, evalReply.WrittenResults)
+
+	// 3. Multipart Harbor folder upload succeeds while path traversal is rejected.
+	buildMultipart := func(relPath string, content string) ([]byte, string) {
+		var b bytes.Buffer
+		mw := multipart.NewWriter(&b)
+		require.NoError(t, mw.WriteField("mode", "directory"))
+		require.NoError(t, mw.WriteField("name", "harbor-http"))
+		require.NoError(t, mw.WriteField("path", relPath))
+		fw, cErr := mw.CreateFormFile("file", "result.json")
+		require.NoError(t, cErr)
+		_, cErr = fw.Write([]byte(content))
+		require.NoError(t, cErr)
+		require.NoError(t, mw.Close())
+		return b.Bytes(), mw.FormDataContentType()
+	}
+
+	travBody, travCT := buildMultipart("../escape/result.json", `{"task_name":"bad"}`)
+	travResp := doPost("/api/evals/import", travBody, map[string]string{"Content-Type": travCT})
+	require.Equal(t, http.StatusBadRequest, travResp.Code)
+
+	harborBody, harborCT := buildMultipart(
+		"harbor-http/trial-1/result.json",
+		`{"task_name":"fix-lint","trial_name":"fix-lint__1","verifier_result":{"rewards":{"reward":1.0}}}`,
+	)
+	harborResp := doPost("/api/evals/import", harborBody, map[string]string{"Content-Type": harborCT})
+	require.Equal(t, http.StatusOK, harborResp.Code, harborResp.Body.String())
+
+	// 4. Malformed Content-Type, invalid mode, oversized form field, unpaired/empty/dangling path fields, and scalar arrays return 400.
+	badCTResp := doPost(
+		"/api/evals/import?name=eval.json",
+		[]byte(`{"evalId":"x","results":{"version":3,"results":[]}}`),
+		map[string]string{"Content-Type": "multipart/form-data; boundary="},
+	)
+	require.Equal(t, http.StatusBadRequest, badCTResp.Code)
+
+	buildCustomMultipart := func(write func(mw *multipart.Writer)) ([]byte, string) {
+		var b bytes.Buffer
+		mw := multipart.NewWriter(&b)
+		write(mw)
+		require.NoError(t, mw.Close())
+		return b.Bytes(), mw.FormDataContentType()
+	}
+
+	badModeBody, badModeCT := buildCustomMultipart(func(mw *multipart.Writer) {
+		require.NoError(t, mw.WriteField("mode", "archive"))
+		fw, cErr := mw.CreateFormFile("file", "result.json")
+		require.NoError(t, cErr)
+		_, _ = fw.Write([]byte(`{"input":"q","output":"a"}`))
+	})
+	require.Equal(t, http.StatusBadRequest, doPost("/api/evals/import", badModeBody, map[string]string{"Content-Type": badModeCT}).Code)
+
+	emptyPathBody, emptyPathCT := buildCustomMultipart(func(mw *multipart.Writer) {
+		require.NoError(t, mw.WriteField("mode", "directory"))
+		require.NoError(t, mw.WriteField("path", ""))
+		fw, cErr := mw.CreateFormFile("file", "result.json")
+		require.NoError(t, cErr)
+		_, _ = fw.Write([]byte(`{"task_name":"a"}`))
+	})
+	require.Equal(t, http.StatusBadRequest, doPost("/api/evals/import", emptyPathBody, map[string]string{"Content-Type": emptyPathCT}).Code)
+
+	unpairedPathBody, unpairedPathCT := buildCustomMultipart(func(mw *multipart.Writer) {
+		require.NoError(t, mw.WriteField("mode", "directory"))
+		require.NoError(t, mw.WriteField("path", "job/t1/result.json"))
+		require.NoError(t, mw.WriteField("path", "job/t2/result.json"))
+		fw, cErr := mw.CreateFormFile("file", "result.json")
+		require.NoError(t, cErr)
+		_, _ = fw.Write([]byte(`{"task_name":"a"}`))
+	})
+	require.Equal(t, http.StatusBadRequest, doPost("/api/evals/import", unpairedPathBody, map[string]string{"Content-Type": unpairedPathCT}).Code)
+
+	danglingPathBody, danglingPathCT := buildCustomMultipart(func(mw *multipart.Writer) {
+		require.NoError(t, mw.WriteField("mode", "directory"))
+		require.NoError(t, mw.WriteField("path", "job/t1/result.json"))
+		fw, cErr := mw.CreateFormFile("file", "result.json")
+		require.NoError(t, cErr)
+		_, _ = fw.Write([]byte(`{"task_name":"a"}`))
+		require.NoError(t, mw.WriteField("path", "job/t2/result.json"))
+	})
+	require.Equal(t, http.StatusBadRequest, doPost("/api/evals/import", danglingPathBody, map[string]string{"Content-Type": danglingPathCT}).Code)
+
+	longFieldBody, longFieldCT := buildCustomMultipart(func(mw *multipart.Writer) {
+		require.NoError(t, mw.WriteField("name", strings.Repeat("x", 4100)))
+		fw, cErr := mw.CreateFormFile("file", "result.json")
+		require.NoError(t, cErr)
+		_, _ = fw.Write([]byte(`{"input":"q","output":"a"}`))
+	})
+	require.Equal(t, http.StatusBadRequest, doPost("/api/evals/import", longFieldBody, map[string]string{"Content-Type": longFieldCT}).Code)
+
+	scalarArrayResp := doPost(
+		"/api/evals/import?name=numbers.json",
+		[]byte(`[1, 2, 3]`),
+		map[string]string{"Content-Type": "application/json"},
+	)
+	require.Equal(t, http.StatusBadRequest, scalarArrayResp.Code)
+
+	// 5. Malformed .eval container returns 400 without exposing local temp paths and tallies ingest_rejections.
+	badResp := doPost(
+		"/api/evals/import?name=broken.eval",
+		[]byte("PK\x03\x04corrupt"),
+		map[string]string{"Content-Type": "application/octet-stream"},
+	)
+	require.Equal(t, http.StatusBadRequest, badResp.Code)
+	assert.NotContains(t, badResp.Body.String(), "otel-evals-import-")
+
+	var expCount int
+	var rejCount sql.NullInt64
+	require.NoError(t, st.WithDBRead(func(db *sql.DB) error {
+		if err := db.QueryRowContext(ctx, `select count(*) from eval_experiments`).Scan(&expCount); err != nil {
+			return err
+		}
+		return db.QueryRowContext(ctx, `
+			select sum(occurrences) from ingest_rejections where signal = 'evals' and kind = 'eval_container_invalid'
+		`).Scan(&rejCount)
+	}))
+	assert.Equal(t, 2, expCount)
+	assert.Equal(t, int64(2), rejCount.Int64)
+}

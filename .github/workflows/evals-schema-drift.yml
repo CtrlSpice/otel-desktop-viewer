@@ -1,0 +1,242 @@
+name: Evals Schema Drift
+
+on:
+  schedule:
+    - cron: '17 9 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  run-drift:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    env:
+      EVALS: '1'
+      CGO_ENABLED: '1'
+
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Set up Go
+        uses: actions/setup-go@v7
+        with:
+          go-version: '1.26'
+
+      - name: Set up Node
+        uses: actions/setup-node@v7
+        with:
+          node-version-file: desktopexporter/internal/frontend/.nvmrc
+
+      - name: Install uv for external evaluation CLIs
+        run: |
+          if ! command -v uv >/dev/null 2>&1
+          then
+            curl -LsSf https://astral.sh/uv/install.sh | sh
+            echo "${HOME}/.local/bin" >> "${GITHUB_PATH}"
+          fi
+
+      - name: Generate Promptfoo SQLite, JSON, and JSONL outputs
+        id: promptfoo
+        run: |
+          set -euo pipefail
+          WORK_DIR="${RUNNER_TEMP}/drift-work"
+          DRIFT_DIR="${RUNNER_TEMP}/drift-artifacts"
+          mkdir -p "${WORK_DIR}/promptfoo-home" "${DRIFT_DIR}"
+
+          cat > "${WORK_DIR}/promptfoo.yaml" <<'EOF'
+          description: Weekly Promptfoo Drift Check
+          prompts:
+            - "Answer concisely: {{question}}"
+          providers: [echo]
+          tests:
+            - vars:
+                question: "What is 6 * 7?"
+              assert:
+                - type: contains
+                  value: "What is 6 * 7?"
+          EOF
+
+          export PROMPTFOO_CONFIG_DIR="${WORK_DIR}/promptfoo-home"
+          export PROMPTFOO_DISABLE_TELEMETRY=1
+          npx --yes promptfoo@latest eval \
+            --no-cache \
+            -c "${WORK_DIR}/promptfoo.yaml" \
+            -o "${DRIFT_DIR}/promptfoo.json" \
+            -o "${DRIFT_DIR}/promptfoo.jsonl"
+
+          cp "${WORK_DIR}/promptfoo-home/promptfoo.db" "${DRIFT_DIR}/promptfoo.db"
+
+      - name: Generate Inspect AI .eval archive
+        id: inspect
+        run: |
+          set -euo pipefail
+          DRIFT_DIR="${RUNNER_TEMP}/drift-artifacts"
+          INSPECT_LOGS="${RUNNER_TEMP}/inspect-logs"
+          mkdir -p "${DRIFT_DIR}" "${INSPECT_LOGS}"
+
+          uv tool install --force inspect-ai --with inspect-evals
+          export PATH="${HOME}/.local/bin:${PATH}"
+
+          inspect eval inspect_evals/arc_easy \
+            --model mockllm/model \
+            --limit 2 \
+            --log-dir "${INSPECT_LOGS}"
+
+          cp "${INSPECT_LOGS}"/*.eval "${DRIFT_DIR}/"
+
+      - name: Generate Harbor trial and job outputs
+        id: harbor
+        run: |
+          set -euo pipefail
+          WORK_DIR="${RUNNER_TEMP}/drift-work"
+          DRIFT_DIR="${RUNNER_TEMP}/drift-artifacts"
+          TASK_DIR="${WORK_DIR}/harbor-tasks/smoke-check"
+          HARBOR_JOBS="${RUNNER_TEMP}/harbor-jobs"
+          mkdir -p "${TASK_DIR}/environment" "${TASK_DIR}/tests" "${TASK_DIR}/solution" "${HARBOR_JOBS}"
+
+          cat > "${TASK_DIR}/task.toml" <<'EOF'
+          version = "1.0"
+
+          [metadata]
+          author_name = "OTel Desktop Viewer"
+          difficulty = "easy"
+          category = "smoke"
+          tags = ["drift"]
+
+          [verifier]
+          timeout_sec = 60.0
+
+          [agent]
+          timeout_sec = 60.0
+          EOF
+
+          cat > "${TASK_DIR}/instruction.md" <<'EOF'
+          Confirm that the workspace exists and finish the task.
+          EOF
+
+          cat > "${TASK_DIR}/environment/Dockerfile" <<'EOF'
+          FROM ubuntu:24.04
+          WORKDIR /app
+          EOF
+
+          cat > "${TASK_DIR}/tests/test.sh" <<'EOF'
+          #!/usr/bin/env bash
+          set -euo pipefail
+          mkdir -p /logs/verifier
+          if [ -f /app/solved.txt ]
+          then
+            echo "1.0" > /logs/verifier/reward.txt
+          else
+            echo "0.0" > /logs/verifier/reward.txt
+          fi
+          EOF
+          chmod +x "${TASK_DIR}/tests/test.sh"
+
+          cat > "${TASK_DIR}/solution/solve.sh" <<'EOF'
+          #!/usr/bin/env bash
+          set -euo pipefail
+          echo "solved" > /app/solved.txt
+          EOF
+          chmod +x "${TASK_DIR}/solution/solve.sh"
+
+          uv tool install --force harbor
+          export PATH="${HOME}/.local/bin:${PATH}"
+
+          harbor run -p "${TASK_DIR}" --agent nop --jobs-dir "${HARBOR_JOBS}"
+
+          mkdir -p "${DRIFT_DIR}/harbor-job"
+          cp -R "${HARBOR_JOBS}"/. "${DRIFT_DIR}/harbor-job/"
+
+      - name: Verify Go Evals ingestion against live CLI outputs
+        id: ingest
+        run: |
+          export OTEL_EVALS_DRIFT_DIR="${RUNNER_TEMP}/drift-artifacts"
+          go test -v -tags=evals -run TestExternalDriftArtifactsImport ./desktopexporter/internal/store/evals
+
+      - name: Write drift run summary
+        if: always()
+        env:
+          PROMPTFOO_OUTCOME: ${{ steps.promptfoo.outcome }}
+          INSPECT_OUTCOME: ${{ steps.inspect.outcome }}
+          HARBOR_OUTCOME: ${{ steps.harbor.outcome }}
+          INGEST_OUTCOME: ${{ steps.ingest.outcome }}
+        run: |
+          set -euo pipefail
+          mkdir -p "${RUNNER_TEMP}/drift-summary"
+          cat > "${RUNNER_TEMP}/drift-summary/outcomes.txt" <<EOF
+          - Promptfoo step: ${PROMPTFOO_OUTCOME:-not_run}
+          - Inspect AI step: ${INSPECT_OUTCOME:-not_run}
+          - Harbor step: ${HARBOR_OUTCOME:-not_run}
+          - Go Evals ingestion step: ${INGEST_OUTCOME:-not_run}
+          EOF
+
+      - name: Upload drift summary artifact
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: evals-drift-summary
+          path: ${{ runner.temp }}/drift-summary/outcomes.txt
+          if-no-files-found: ignore
+          retention-days: 7
+
+  report-drift:
+    needs: run-drift
+    if: always() && needs.run-drift.result == 'failure' && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      issues: write
+
+    steps:
+      - name: Download drift summary artifact
+        uses: actions/download-artifact@v8
+        continue-on-error: true
+        with:
+          name: evals-drift-summary
+          path: ${{ runner.temp }}/drift-summary
+
+      - name: Open or update schema-drift issue
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          RUN_RESULT: ${{ needs.run-drift.result }}
+        run: |
+          set -euo pipefail
+          TITLE="[Evals Schema Drift] Upstream evaluation CLI output drift detected"
+          DETAILS="- Drift job result: ${RUN_RESULT}"
+          if [ -f "${RUNNER_TEMP}/drift-summary/outcomes.txt" ]
+          then
+            DETAILS=$(head -c 2048 "${RUNNER_TEMP}/drift-summary/outcomes.txt")
+          fi
+
+          BODY=$(cat <<EOF
+          Weekly Evals schema-drift verification failed against the latest upstream evaluation CLIs.
+
+          - Workflow run: ${RUN_URL}
+          ${DETAILS}
+          EOF
+          )
+
+          EXISTING_NUMBER=$(gh issue list \
+            --repo "${GITHUB_REPOSITORY}" \
+            --state open \
+            --search "\"${TITLE}\" in:title" \
+            --json number,title \
+            --jq "[.[] | select(.title == \"${TITLE}\") | .number][0] // empty")
+
+          if [ -n "${EXISTING_NUMBER}" ]
+          then
+            gh issue comment "${EXISTING_NUMBER}" --repo "${GITHUB_REPOSITORY}" --body "${BODY}"
+          else
+            gh issue create --repo "${GITHUB_REPOSITORY}" --title "${TITLE}" --body "${BODY}"
+          fi

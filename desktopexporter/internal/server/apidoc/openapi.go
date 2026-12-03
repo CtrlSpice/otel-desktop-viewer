@@ -3,6 +3,7 @@ package apidoc
 import (
 	"net/http"
 
+	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/features"
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/server/rpc"
 )
 
@@ -247,6 +248,67 @@ func OpenAPIDocument() map[string]any {
 			"500": apiResponse("Lookup failed.", "text/plain", text),
 		},
 	}}
+	if features.EvalsBuilt {
+		evalImportResultSchema := map[string]any{
+			"type":                 "object",
+			"required":             []string{"format", "experiments", "writtenRecords", "writtenResults", "skippedUnchanged", "rejectedResults"},
+			"additionalProperties": false,
+			"properties": map[string]any{
+				"format":           text,
+				"experiments":      integer,
+				"writtenRecords":   integer,
+				"writtenResults":   integer,
+				"skippedUnchanged": integer,
+				"rejectedResults":  integer,
+				"issues":           map[string]any{"type": "array", "items": text},
+			},
+		}
+		evalImportErrSchema := map[string]any{
+			"type":       "object",
+			"required":   []string{"message"},
+			"properties": map[string]any{"message": text},
+		}
+		paths["/api/evals/import"] = map[string]any{"post": map[string]any{
+			"operationId": "importEvals",
+			"summary":     "Import an evaluation file or Harbor folder bundle",
+			"tags":        []string{"Viewer UI"},
+			"description": "Accepts a single evaluation file (Promptfoo SQLite/JSON/JSONL, Inspect AI .eval/SQLite/JSON, Harbor JSON, or Parquet/JSON/JSONL) or a multipart Harbor directory upload up to 512 MiB.",
+			"parameters": []any{
+				parameter("name", "query", "Optional original filename for raw single-file uploads.", text),
+			},
+			"requestBody": map[string]any{
+				"required": true,
+				"content": map[string]any{
+					"multipart/form-data": map[string]any{
+						"schema": map[string]any{
+							"type": "object",
+							"properties": map[string]any{
+								"mode": map[string]any{"type": "string", "enum": []string{"file", "directory"}},
+								"name": text,
+								"path": map[string]any{"type": "array", "items": text},
+								"file": map[string]any{"type": "array", "items": map[string]any{"type": "string", "format": "binary"}},
+							},
+						},
+					},
+					"application/octet-stream": map[string]any{
+						"schema": map[string]any{"type": "string", "format": "binary"},
+					},
+					"application/json": map[string]any{
+						"schema": map[string]any{},
+					},
+				},
+			},
+			"responses": map[string]any{
+				"200": apiResponse("Imported evaluation counts and optional partial row rejection notes, with Cache-Control: no-store.", "application/json", evalImportResultSchema),
+				"400": apiResponse("Malformed or unsupported evaluation container.", "application/json", evalImportErrSchema),
+				"403": apiResponse("Cross-origin request blocked.", "application/json", evalImportErrSchema),
+				"408": apiResponse("Request canceled.", "application/json", evalImportErrSchema),
+				"413": apiResponse("Upload exceeds 512 MiB.", "application/json", evalImportErrSchema),
+				"500": apiResponse("Evaluation import failed.", "application/json", evalImportErrSchema),
+				"503": apiResponse("Evaluation store is unavailable.", "application/json", evalImportErrSchema),
+			},
+		}}
+	}
 	arrowSuccess := apiResponse("Arrow IPC stream; Cache-Control: no-store. Discard interrupted streams.", rpc.ArrowStreamContentType, map[string]any{"type": "string", "format": "binary"})
 	arrowSuccess["headers"] = map[string]any{"X-Arrow-Rows": map[string]any{"description": "Expected total row count; validate the complete stream.", "schema": map[string]any{"type": "integer", "minimum": 0}}}
 	paths["/api/data/{method}"] = map[string]any{"post": map[string]any{

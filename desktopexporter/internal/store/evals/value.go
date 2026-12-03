@@ -34,6 +34,7 @@ const (
 	KindBytes
 	KindArray
 	KindMap
+	KindUint64
 )
 
 // Value represents one typed Evals Variant payload. Zero Value is KindUnrecorded
@@ -44,6 +45,7 @@ type Value struct {
 	str   string
 	b     bool
 	i64   int64
+	u64   uint64
 	f64   float64
 	bytes []byte
 	arr   []Value
@@ -57,6 +59,12 @@ func BoolValue(b bool) Value       { return Value{kind: KindBool, b: b} }
 func Int64Value(n int64) Value     { return Value{kind: KindInt64, i64: n} }
 func Float64Value(f float64) Value { return Value{kind: KindFloat64, f64: f} }
 func BytesValue(raw []byte) Value  { return Value{kind: KindBytes, bytes: bytes.Clone(raw)} }
+func Uint64Value(u uint64) Value {
+	if u <= math.MaxInt64 {
+		return Value{kind: KindInt64, i64: int64(u)}
+	}
+	return Value{kind: KindUint64, u64: u}
+}
 func ArrayValue(items ...Value) Value {
 	out := make([]Value, len(items))
 	copy(out, items)
@@ -120,7 +128,7 @@ func (v Value) Redact(r *redaction.Redactor) Value {
 // Validate checks that v and all nested children contain only recorded items and finite numbers.
 func (v Value) Validate() error {
 	switch v.kind {
-	case KindUnrecorded, KindNull, KindString, KindBool, KindInt64, KindBytes:
+	case KindUnrecorded, KindNull, KindString, KindBool, KindInt64, KindUint64, KindBytes:
 		return nil
 	case KindFloat64:
 		if math.IsNaN(v.f64) || math.IsInf(v.f64, 0) {
@@ -169,6 +177,8 @@ func (v Value) CanonicalDigest() (string, error) {
 		return sha256Hex("bool", strconv.FormatBool(v.b)), nil
 	case KindInt64:
 		return sha256Hex("int64", strconv.FormatInt(v.i64, 10)), nil
+	case KindUint64:
+		return sha256Hex("uint64", strconv.FormatUint(v.u64, 10)), nil
 	case KindFloat64:
 		f := util.CanonicalDouble(v.f64)
 		if f == 0 {
@@ -242,6 +252,8 @@ func (v Value) appendVariant(b *pv.Builder) error {
 		return b.AppendBool(v.b)
 	case KindInt64:
 		return b.AppendInt(v.i64)
+	case KindUint64:
+		return b.AppendString(strconv.FormatUint(v.u64, 10))
 	case KindFloat64:
 		return b.AppendFloat64(v.f64)
 	case KindBytes:
