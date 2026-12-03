@@ -18,7 +18,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
-	"sync/atomic"
+	"sync"
 	"time"
 
 	"github.com/apache/arrow-go/v18/arrow"
@@ -654,6 +654,12 @@ func modTimeNanos(t time.Time) uint64 {
 	return uint64(t.UnixNano())
 }
 
+const (
+	parquetCumulativeAllocFactor int64 = 8
+	parquetMinRowDecodedBytes    int64 = 64
+	parquetMinCellDecodedBytes   int64 = 8
+)
+
 type parquetMemoryCapError struct {
 	msg string
 }
@@ -662,10 +668,21 @@ type parquetTrackingAllocator struct {
 	base          memory.Allocator
 	maxLive       int64
 	maxCumulative int64
-	live          atomic.Int64
-	peak          atomic.Int64
-	cumulative    atomic.Int64
-	exceeded      atomic.Bool
+	mu            sync.Mutex
+	live          int64
+	peak          int64
+	cumulative    int64
+	exceeded      bool
+}
+
+func parquetCumulativeAllocCap(maxUncompressedBytes int64) int64 {
+	if maxUncompressedBytes <= 0 {
+		return 0
+	}
+	if maxUncompressedBytes > math.MaxInt64/parquetCumulativeAllocFactor {
+		return math.MaxInt64
+	}
+	return maxUncompressedBytes * parquetCumulativeAllocFactor
 }
 
 func newParquetTrackingAllocator(base memory.Allocator, maxLive, maxCumulative int64) *parquetTrackingAllocator {
@@ -679,106 +696,124 @@ func newParquetTrackingAllocator(base memory.Allocator, maxLive, maxCumulative i
 	}
 }
 
-func (a *parquetTrackingAllocator) updatePeak(cur int64) {
-	for {
-		prev := a.peak.Load()
-		if cur <= prev || a.peak.CompareAndSwap(prev, cur) {
-			return
-		}
-	}
-}
-
 func (a *parquetTrackingAllocator) Allocate(size int) []byte {
+	a.mu.Lock()
+	defer a.mu.Unlock()
 	if size < 0 {
-		a.exceeded.Store(true)
+		a.exceeded = true
 		panic(parquetMemoryCapError{msg: "Parquet buffer allocation cannot be negative"})
 	}
 	sz := int64(size)
-	nextLive := a.live.Add(sz)
-	nextCum := a.cumulative.Add(sz)
-	a.updatePeak(nextLive)
-	if a.maxLive > 0 && nextLive > a.maxLive {
-		a.live.Add(-sz)
-		a.exceeded.Store(true)
+	if a.maxLive > 0 && sz > a.maxLive-a.live {
+		a.exceeded = true
 		panic(parquetMemoryCapError{msg: fmt.Sprintf("Parquet live allocation exceeds %d bytes", a.maxLive)})
 	}
-	if a.maxCumulative > 0 && nextCum > a.maxCumulative {
-		a.live.Add(-sz)
-		a.exceeded.Store(true)
+	if a.maxCumulative > 0 && sz > a.maxCumulative-a.cumulative {
+		a.exceeded = true
 		panic(parquetMemoryCapError{msg: fmt.Sprintf("Parquet cumulative allocation exceeds %d bytes", a.maxCumulative)})
 	}
-	return a.base.Allocate(size)
+	out := a.base.Allocate(size)
+	a.live += sz
+	if a.live > a.peak {
+		a.peak = a.live
+	}
+	a.cumulative += sz
+	return out
 }
 
 func (a *parquetTrackingAllocator) Reallocate(size int, b []byte) []byte {
+	a.mu.Lock()
+	defer a.mu.Unlock()
 	if size < 0 {
-		a.exceeded.Store(true)
+		a.exceeded = true
 		panic(parquetMemoryCapError{msg: "Parquet buffer reallocation cannot be negative"})
 	}
-	delta := int64(size) - int64(len(b))
-	nextLive := a.live.Add(delta)
-	var nextCum int64
-	if delta > 0 {
-		nextCum = a.cumulative.Add(delta)
+	oldSize := int64(len(b))
+	newSize := int64(size)
+	if newSize > oldSize {
+		delta := newSize - oldSize
+		if a.maxLive > 0 && delta > a.maxLive-a.live {
+			a.exceeded = true
+			panic(parquetMemoryCapError{msg: fmt.Sprintf("Parquet live allocation exceeds %d bytes", a.maxLive)})
+		}
+		if a.maxCumulative > 0 && delta > a.maxCumulative-a.cumulative {
+			a.exceeded = true
+			panic(parquetMemoryCapError{msg: fmt.Sprintf("Parquet cumulative allocation exceeds %d bytes", a.maxCumulative)})
+		}
+		out := a.base.Reallocate(size, b)
+		a.live += delta
+		if a.live > a.peak {
+			a.peak = a.live
+		}
+		a.cumulative += delta
+		return out
+	}
+
+	out := a.base.Reallocate(size, b)
+	shrink := oldSize - newSize
+	if shrink >= a.live {
+		a.live = 0
 	} else {
-		nextCum = a.cumulative.Load()
+		a.live -= shrink
 	}
-	a.updatePeak(nextLive)
-	if a.maxLive > 0 && nextLive > a.maxLive {
-		a.live.Add(-delta)
-		a.exceeded.Store(true)
-		panic(parquetMemoryCapError{msg: fmt.Sprintf("Parquet live allocation exceeds %d bytes", a.maxLive)})
-	}
-	if a.maxCumulative > 0 && nextCum > a.maxCumulative {
-		a.live.Add(-delta)
-		a.exceeded.Store(true)
-		panic(parquetMemoryCapError{msg: fmt.Sprintf("Parquet cumulative allocation exceeds %d bytes", a.maxCumulative)})
-	}
-	return a.base.Reallocate(size, b)
+	return out
 }
 
 func (a *parquetTrackingAllocator) Free(b []byte) {
-	a.live.Add(-int64(len(b)))
+	a.mu.Lock()
+	freed := int64(len(b))
+	if freed >= a.live {
+		a.live = 0
+	} else if freed > 0 {
+		a.live -= freed
+	}
+	a.mu.Unlock()
 	a.base.Free(b)
 }
 
 func (a *parquetTrackingAllocator) checkBounds() error {
-	if a.exceeded.Load() {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.exceeded {
 		return fmt.Errorf("%w: Parquet memory cap exceeded", ErrInvalidContainer)
 	}
-	if a.maxLive > 0 && (a.live.Load() > a.maxLive || a.peak.Load() > a.maxLive) {
+	if a.maxLive > 0 && (a.live > a.maxLive || a.peak > a.maxLive) {
 		return fmt.Errorf("%w: Parquet live allocation exceeds %d bytes", ErrInvalidContainer, a.maxLive)
 	}
-	if a.maxCumulative > 0 && a.cumulative.Load() > a.maxCumulative {
+	if a.maxCumulative > 0 && a.cumulative > a.maxCumulative {
 		return fmt.Errorf("%w: Parquet cumulative allocation exceeds %d bytes", ErrInvalidContainer, a.maxCumulative)
 	}
 	return nil
 }
 
+func saturatingAddInt64(a, b int64) int64 {
+	if b > 0 && a > math.MaxInt64-b {
+		return math.MaxInt64
+	}
+	return a + b
+}
+
 func approxDecodedValueBytes(v Value) int64 {
 	switch v.kind {
 	case KindString:
-		return int64(len(v.str))
+		return max(parquetMinCellDecodedBytes, int64(len(v.str)))
 	case KindBytes:
-		return int64(len(v.bytes))
-	case KindBool:
-		return 1
-	case KindInt64, KindUint64, KindFloat64:
-		return 8
+		return max(parquetMinCellDecodedBytes, int64(len(v.bytes)))
 	case KindArray:
-		var sum int64
+		sum := parquetMinCellDecodedBytes
 		for _, item := range v.arr {
-			sum += approxDecodedValueBytes(item)
+			sum = saturatingAddInt64(sum, approxDecodedValueBytes(item))
 		}
 		return sum
 	case KindMap:
-		var sum int64
+		sum := parquetMinCellDecodedBytes
 		for k, child := range v.obj {
-			sum += int64(len(k)) + approxDecodedValueBytes(child)
+			entryBytes := saturatingAddInt64(int64(len(k)), approxDecodedValueBytes(child))
+			sum = saturatingAddInt64(sum, entryBytes)
 		}
 		return sum
 	default:
-		return 0
+		return parquetMinCellDecodedBytes
 	}
 }
 
@@ -842,7 +877,11 @@ func streamParquetFileWithLimits(
 		batchSize = MaxResultsPerRecord
 	}
 
-	alloc := newParquetTrackingAllocator(memory.DefaultAllocator, maxUncompressedBytes, maxUncompressedBytes)
+	alloc := newParquetTrackingAllocator(
+		memory.DefaultAllocator,
+		maxUncompressedBytes,
+		parquetCumulativeAllocCap(maxUncompressedBytes),
+	)
 	readProps := parquet.NewReaderProperties(alloc)
 	readProps.BufferedStreamEnabled = true
 	readProps.PageStreamingEnabled = true
@@ -955,6 +994,10 @@ func streamParquetFileWithLimits(
 			if err := ctx.Err(); err != nil {
 				return err
 			}
+			if maxUncompressedBytes > 0 && parquetMinRowDecodedBytes > maxUncompressedBytes-decodedBytes {
+				return fmt.Errorf("%w: Parquet decoded data exceeds %d bytes", ErrInvalidContainer, maxUncompressedBytes)
+			}
+			decodedBytes += parquetMinRowDecodedBytes
 			rowMap := make(map[string]Value, nCols)
 			for colIdx := 0; colIdx < nCols; colIdx++ {
 				field := schema.Field(colIdx)

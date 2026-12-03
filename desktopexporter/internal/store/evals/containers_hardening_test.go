@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/binary"
 	"io"
+	"math"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -191,6 +192,182 @@ func TestParquetReaderHardeningBounds(t *testing.T) {
 			return nil
 		})
 		require.ErrorIs(t, err, ErrInvalidContainer)
+	})
+
+	t.Run("accepts valid multi-row-group multi-batch file at 65 percent of limit", func(t *testing.T) {
+		t.Parallel()
+		sc := arrow.NewSchema([]arrow.Field{
+			{Name: "input", Type: arrow.BinaryTypes.String, Nullable: false},
+			{Name: "output", Type: arrow.BinaryTypes.String, Nullable: false},
+		}, nil)
+
+		const rowGroups = 4
+		const rowsPerGroup = 80
+		const totalRows = rowGroups * rowsPerGroup
+		const limitBytes int64 = 1 << 20
+
+		p := filepath.Join(t.TempDir(), "valid-multi-rg.parquet")
+		f, err := os.Create(p)
+		require.NoError(t, err)
+		props := parquet.NewWriterProperties(
+			parquet.WithCompression(compress.Codecs.Zstd),
+			parquet.WithDictionaryDefault(false),
+			parquet.WithMaxRowGroupLength(rowsPerGroup),
+		)
+		fw, err := pqarrow.NewFileWriter(sc, f, props, pqarrow.DefaultWriterProps())
+		require.NoError(t, err)
+
+		for rg := 0; rg < rowGroups; rg++ {
+			bIn := array.NewStringBuilder(memory.DefaultAllocator)
+			bOut := array.NewStringBuilder(memory.DefaultAllocator)
+			for idx := 0; idx < rowsPerGroup; idx++ {
+				rowNum := rg*rowsPerGroup + idx
+				prefix := "row-" + strconv.Itoa(rowNum) + "-"
+				bIn.Append("q-" + strconv.Itoa(rowNum))
+				bOut.Append(prefix + strings.Repeat("m", 1980-len(prefix)))
+			}
+			aIn := bIn.NewArray()
+			aOut := bOut.NewArray()
+			bIn.Release()
+			bOut.Release()
+
+			rec := array.NewRecordBatch(sc, []arrow.Array{aIn, aOut}, rowsPerGroup)
+			require.NoError(t, fw.Write(rec))
+			rec.Release()
+			aIn.Release()
+			aOut.Release()
+		}
+		require.NoError(t, fw.Close())
+
+		gotRows := 0
+		chunks := 0
+		err = streamParquetFileWithLimits(ctx, p, 32, limitBytes, maxParquetColumns, func(rows []map[string]Value, modTimeNanos uint64) error {
+			gotRows += len(rows)
+			chunks++
+			return nil
+		})
+		require.NoError(t, err)
+		assert.Equal(t, totalRows, gotRows)
+		assert.GreaterOrEqual(t, chunks, 10)
+	})
+
+	t.Run("rejects string dictionary RLE bomb exceeding limit", func(t *testing.T) {
+		t.Parallel()
+		sc := arrow.NewSchema([]arrow.Field{
+			{Name: "input", Type: arrow.BinaryTypes.String, Nullable: false},
+			{Name: "output", Type: arrow.BinaryTypes.String, Nullable: false},
+		}, nil)
+
+		bIn := array.NewStringBuilder(memory.DefaultAllocator)
+		defer bIn.Release()
+		bOut := array.NewStringBuilder(memory.DefaultAllocator)
+		defer bOut.Release()
+
+		repeated := strings.Repeat("d", 8*1024)
+		for idx := 0; idx < 256; idx++ {
+			bIn.Append("same-q")
+			bOut.Append(repeated)
+		}
+		aIn := bIn.NewArray()
+		defer aIn.Release()
+		aOut := bOut.NewArray()
+		defer aOut.Release()
+
+		rec := array.NewRecordBatch(sc, []arrow.Array{aIn, aOut}, 256)
+		defer rec.Release()
+
+		p := filepath.Join(t.TempDir(), "dict-bomb.parquet")
+		f, err := os.Create(p)
+		require.NoError(t, err)
+		props := parquet.NewWriterProperties(
+			parquet.WithCompression(compress.Codecs.Zstd),
+			parquet.WithDictionaryDefault(true),
+		)
+		fw, err := pqarrow.NewFileWriter(sc, f, props, pqarrow.DefaultWriterProps())
+		require.NoError(t, err)
+		require.NoError(t, fw.Write(rec))
+		require.NoError(t, fw.Close())
+
+		err = streamParquetFileWithLimits(ctx, p, 64, 512*1024, maxParquetColumns, func(rows []map[string]Value, modTimeNanos uint64) error {
+			return nil
+		})
+		require.ErrorIs(t, err, ErrInvalidContainer)
+	})
+
+	t.Run("rejects null column RLE bomb exceeding limit", func(t *testing.T) {
+		t.Parallel()
+		sc := arrow.NewSchema([]arrow.Field{
+			{Name: "input", Type: arrow.BinaryTypes.String, Nullable: true},
+			{Name: "output", Type: arrow.BinaryTypes.String, Nullable: true},
+			{Name: "target", Type: arrow.BinaryTypes.String, Nullable: true},
+			{Name: "notes", Type: arrow.BinaryTypes.String, Nullable: true},
+		}, nil)
+
+		const nullRows = 20_000
+		cols := make([]arrow.Array, 4)
+		for c := 0; c < 4; c++ {
+			b := array.NewStringBuilder(memory.DefaultAllocator)
+			b.AppendNulls(nullRows)
+			cols[c] = b.NewArray()
+			b.Release()
+		}
+		defer func() {
+			for _, col := range cols {
+				col.Release()
+			}
+		}()
+
+		rec := array.NewRecordBatch(sc, cols, nullRows)
+		defer rec.Release()
+
+		p := filepath.Join(t.TempDir(), "null-bomb.parquet")
+		f, err := os.Create(p)
+		require.NoError(t, err)
+		props := parquet.NewWriterProperties(parquet.WithCompression(compress.Codecs.Zstd))
+		fw, err := pqarrow.NewFileWriter(sc, f, props, pqarrow.DefaultWriterProps())
+		require.NoError(t, err)
+		require.NoError(t, fw.Write(rec))
+		require.NoError(t, fw.Close())
+
+		err = streamParquetFileWithLimits(ctx, p, 256, 512*1024, maxParquetColumns, func(rows []map[string]Value, modTimeNanos uint64) error {
+			return nil
+		})
+		require.ErrorIs(t, err, ErrInvalidContainer)
+	})
+
+	t.Run("allocator guards negative size, overflow, rollback, and Free clamping", func(t *testing.T) {
+		t.Parallel()
+		assert.Equal(t, int64(math.MaxInt64), parquetCumulativeAllocCap(math.MaxInt64/4))
+
+		alloc := newParquetTrackingAllocator(memory.DefaultAllocator, 1024, 2048)
+		b := alloc.Allocate(512)
+		assert.Equal(t, int64(512), alloc.live)
+		assert.Equal(t, int64(512), alloc.peak)
+		assert.Equal(t, int64(512), alloc.cumulative)
+
+		// Rejected Allocate does not pollute live, peak, or cumulative.
+		assert.Panics(t, func() {
+			_ = alloc.Allocate(600)
+		})
+		assert.Equal(t, int64(512), alloc.live)
+		assert.Equal(t, int64(512), alloc.peak)
+		assert.Equal(t, int64(512), alloc.cumulative)
+
+		// Rejected Reallocate does not pollute live, peak, or cumulative.
+		assert.Panics(t, func() {
+			_ = alloc.Reallocate(1200, b)
+		})
+		assert.Equal(t, int64(512), alloc.live)
+		assert.Equal(t, int64(512), alloc.peak)
+		assert.Equal(t, int64(512), alloc.cumulative)
+
+		// Shrinking Reallocate and Free clamp live cleanly at 0.
+		b = alloc.Reallocate(128, b)
+		assert.Equal(t, int64(128), alloc.live)
+		alloc.Free(b)
+		assert.Zero(t, alloc.live)
+		alloc.Free(make([]byte, 64))
+		assert.Zero(t, alloc.live)
 	})
 }
 
