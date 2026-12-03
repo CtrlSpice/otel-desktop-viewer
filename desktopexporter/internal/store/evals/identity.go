@@ -3,7 +3,9 @@
 package evals
 
 import (
+	"encoding/binary"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"strconv"
 	"strings"
@@ -52,40 +54,22 @@ func ExperimentID(source string, sourceEvalID *string, evaluation, name string, 
 	)
 }
 
-// NamedCaseID returns a trimmed named task identifier, or nil when raw is nil,
-// empty, or purely a numeric row index (such as "0", "42", or "-1").
-func NamedCaseID(raw *string) *string {
+// CleanOptionalID returns a trimmed identifier, or nil when raw is nil or whitespace.
+// Numeric string identifiers (such as "1001" or "0042") are preserved verbatim,
+// while unnamed array positions belong on CaseInput.Ordinal rather than SourceCaseID.
+func CleanOptionalID(raw *string) *string {
 	if raw == nil {
 		return nil
 	}
 	trimmed := strings.TrimSpace(*raw)
-	if trimmed == "" || isNumericRowIndex(trimmed) {
+	if trimmed == "" {
 		return nil
 	}
 	return &trimmed
 }
 
-func isNumericRowIndex(s string) bool {
-	if s == "" {
-		return false
-	}
-	start := 0
-	if s[0] == '+' || s[0] == '-' {
-		if len(s) == 1 {
-			return false
-		}
-		start = 1
-	}
-	for i := start; i < len(s); i++ {
-		if s[i] < '0' || s[i] > '9' {
-			return false
-		}
-	}
-	return true
-}
-
-// CaseID hashes a named string task ID (ignoring numeric row positions) together
-// with the canonical input and expected target digests so shared Cases match across Experiments.
+// CaseID hashes an optional source task ID together with the canonical input
+// and expected target digests so shared Cases match across Experiments regardless of Ordinal.
 func CaseID(sourceCaseID *string, input, target Value) (duckdb.UUID, error) {
 	inDigest, err := input.CanonicalDigest()
 	if err != nil {
@@ -95,7 +79,7 @@ func CaseID(sourceCaseID *string, input, target Value) (duckdb.UUID, error) {
 	if err != nil {
 		return duckdb.UUID{}, fmt.Errorf("case target: %w", err)
 	}
-	named := derefTrim(NamedCaseID(sourceCaseID))
+	named := derefTrim(CleanOptionalID(sourceCaseID))
 	return stableUUID("eval:case", named, inDigest, targetDigest), nil
 }
 
@@ -166,6 +150,7 @@ func StepID(resultID duckdb.UUID, sourceStepID *string, ordinal *uint64, sliceIn
 
 // NormalizeTraceID parses a 32-hex-char OTLP trace ID or 36-char UUID string.
 // Empty strings and all-zero trace IDs normalize to nil so trace_id is never all-zeros in DuckDB.
+// Raw invalid strings are never echoed in returned errors so misaligned secret inputs cannot leak.
 func NormalizeTraceID(raw *string) (*duckdb.UUID, error) {
 	if raw == nil {
 		return nil, nil
@@ -177,15 +162,15 @@ func NormalizeTraceID(raw *string) (*duckdb.UUID, error) {
 	var parsed uuid.UUID
 	if len(s) == 32 {
 		decoded, err := hex.DecodeString(s)
-		if err != nil || len(decoded) != 16 {
-			return nil, fmt.Errorf("invalid trace_id %q", s)
+		if err != nil {
+			return nil, errors.New("invalid trace_id: expected 32 hex digits")
 		}
 		copy(parsed[:], decoded)
 	} else {
 		var err error
 		parsed, err = uuid.Parse(s)
 		if err != nil {
-			return nil, fmt.Errorf("invalid trace_id %q: %w", s, err)
+			return nil, errors.New("invalid trace_id: expected 32-hex or UUID format")
 		}
 	}
 	if parsed == uuid.Nil {
@@ -198,10 +183,7 @@ func NormalizeTraceID(raw *string) (*duckdb.UUID, error) {
 // NormalizeSpanID parses an optional 16-hex-char OTLP span ID or uint64 span ID.
 // Zero span IDs normalize to nil so unrecorded span links stay SQL NULL.
 func NormalizeSpanID(hexID *string, numericID *uint64) (*uint64, error) {
-	if numericID != nil {
-		if *numericID == 0 {
-			return nil, nil
-		}
+	if numericID != nil && *numericID != 0 {
 		v := *numericID
 		return &v, nil
 	}
@@ -213,16 +195,13 @@ func NormalizeSpanID(hexID *string, numericID *uint64) (*uint64, error) {
 		return nil, nil
 	}
 	if len(s) != 16 {
-		return nil, fmt.Errorf("invalid span_id %q: expected 16 hex digits", s)
+		return nil, errors.New("invalid span_id: expected 16 hex digits")
 	}
 	decoded, err := hex.DecodeString(s)
-	if err != nil || len(decoded) != 8 {
-		return nil, fmt.Errorf("invalid span_id %q: %w", s, err)
+	if err != nil {
+		return nil, errors.New("invalid span_id: invalid hex digits")
 	}
-	var v uint64
-	for _, b := range decoded {
-		v = v<<8 | uint64(b)
-	}
+	v := binary.BigEndian.Uint64(decoded)
 	if v == 0 {
 		return nil, nil
 	}

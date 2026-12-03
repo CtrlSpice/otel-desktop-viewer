@@ -53,6 +53,11 @@ func parseAttributeMatchParams(raw json.RawMessage) (*searchindex.DiscoveryOptio
 		}
 		options.Path = path
 	}
+	switch options.Signal {
+	case "", "traces", "logs", "metrics":
+	default:
+		return nil, jsonrpc2.ErrInvalidParams
+	}
 	if _, err := searchindex.NormalizeSignal(options.Signal); err != nil {
 		return nil, jsonrpc2.ErrInvalidParams
 	}

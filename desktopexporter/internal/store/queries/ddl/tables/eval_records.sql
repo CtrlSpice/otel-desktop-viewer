@@ -149,8 +149,8 @@ latest_result_records as (
 )
 select experiment_id,
        'experiment' as target_kind,
-       cast(null as uuid) as result_id,
-       cast(null as uuid) as case_id,
+       null::uuid as result_id,
+       null::uuid as case_id,
        g.id,
        g.source_grade_id,
        g.name,

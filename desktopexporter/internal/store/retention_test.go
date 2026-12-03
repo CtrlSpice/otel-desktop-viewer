@@ -62,9 +62,15 @@ func TestPruneOldestSignalsMakeProgressWithSmallTables(t *testing.T) {
 	const metricID = "11111111-1111-1111-1111-111111111111"
 	seedDatapoints(t, s, metricID, 2, 0)
 
-	require.NoError(t, s.pruneOldestSpans(ctx, s.db))
-	require.NoError(t, s.pruneOldestLogs(ctx, s.db))
-	require.NoError(t, s.pruneOldestDatapoints(ctx, s.db))
+	prunedSpans, err := s.pruneOldestSpans(ctx, s.db)
+	require.NoError(t, err)
+	assert.True(t, prunedSpans)
+	prunedLogs, err := s.pruneOldestLogs(ctx, s.db)
+	require.NoError(t, err)
+	assert.True(t, prunedLogs)
+	prunedPoints, err := s.pruneOldestDatapoints(ctx, s.db)
+	require.NoError(t, err)
+	assert.True(t, prunedPoints)
 
 	for _, table := range []string{"spans", "logs", "metric_datapoints"} {
 		var count int
@@ -256,6 +262,31 @@ func TestEnforceRetentionUnderCap(t *testing.T) {
 
 	require.NoError(t, s.EnforceRetention(ctx, 1<<40 /* 1 TB */))
 	assert.Equal(t, int64(1000), count(t, s, "spans"), "store under the cap must not be pruned")
+}
+
+func TestEnforceRetentionStopsEarlyWhenNoOTLPRowsExist(t *testing.T) {
+	ctx := context.Background()
+	s, err := NewStore(ctx, "", zap.NewNop())
+	require.NoError(t, err)
+	defer s.Close()
+
+	_, err = s.db.Exec(`insert into eval_records (id, record_id, evaluation, name, source, observed_timestamp)
+		values (uuid(), uuid(), 'Eval Suite', 'Run 1', 'json', 100)`)
+	require.NoError(t, err)
+
+	before, changed, _ := s.CommitSnapshot()
+	fits, err := s.enforceRound(ctx, 1)
+	require.NoError(t, err)
+	assert.True(t, fits, "empty OTLP tables must report fits without checkpointing")
+
+	after, _, _ := s.CommitSnapshot()
+	assert.Equal(t, before, after, "no checkpoint or write should run when zero OTLP rows were pruned")
+	select {
+	case <-changed:
+		t.Fatal("retention woke subscribers without pruning anything")
+	default:
+	}
+	assert.Equal(t, int64(1), count(t, s, "eval_records"))
 }
 
 // Pruning an old span must preserve children of a newer span in another trace

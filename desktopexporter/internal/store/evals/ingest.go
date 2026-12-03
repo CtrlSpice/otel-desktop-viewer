@@ -7,6 +7,7 @@ import (
 	"database/sql/driver"
 	"errors"
 	"fmt"
+	"io"
 	"math"
 	"strconv"
 	"strings"
@@ -86,6 +87,7 @@ type preparedResult struct {
 	errorMessage      *string
 	outputBytes       []byte
 	observedTimestamp *uint64
+	explicitObserved  bool
 	startTime         *uint64
 	endTime           *uint64
 	duration          *uint64
@@ -129,6 +131,56 @@ type preparedExperiment struct {
 	plannedCases      []preparedCase
 	searchObj         searchindex.Object
 }
+
+const stripSupersededElementsSQL = `with latest_exp as (
+    select max(received_order) as max_order
+    from eval_records
+    where id = $1::uuid
+),
+winning_cases as (
+    select record_id, list(case_id) as case_ids
+    from (
+        select record_id, case_id
+        from (
+            select record_id, received_order, (unnest(cases)).id as case_id
+            from eval_records
+            where id = $1::uuid
+        ) raw_cases
+        qualify row_number() over(partition by case_id order by received_order desc) = 1
+    ) latest_cases
+    group by record_id
+),
+winning_results as (
+    select record_id, list(result_id) as result_ids
+    from (
+        select record_id, result_id
+        from (
+            select record_id, received_order, (unnest(results)).id as result_id
+            from eval_records
+            where id = $1::uuid
+        ) raw_results
+        qualify row_number() over(partition by result_id order by received_order desc) = 1
+    ) latest_results
+    group by record_id
+),
+stale_rows as (
+    select old_er.record_id,
+           coalesce(wc.case_ids, []::uuid[]) as keep_case_ids,
+           coalesce(wr.result_ids, []::uuid[]) as keep_result_ids
+    from eval_records old_er
+    join latest_exp le on old_er.received_order < le.max_order
+    left join winning_cases wc on wc.record_id = old_er.record_id
+    left join winning_results wr on wr.record_id = old_er.record_id
+    where old_er.id = $1::uuid
+)
+update eval_records as er
+set summary_grades = list_filter(er.summary_grades, lambda _: false),
+    cases = list_filter(er.cases, lambda c: list_contains(sr.keep_case_ids, c.id)),
+    results = list_filter(er.results, lambda r: list_contains(sr.keep_result_ids, r.id)),
+    grades = list_filter(er.grades, lambda g: list_contains(sr.keep_result_ids, g.result_id)),
+    steps = list_filter(er.steps, lambda s: list_contains(sr.keep_result_ids, s.result_id))
+from stale_rows sr
+where er.record_id = sr.record_id`
 
 const pruneSupersededRecordsSQL = `delete from eval_records
 where id = $1::uuid
@@ -186,10 +238,10 @@ func IngestExperiment(ctx context.Context, st *store.Store, batch ExperimentBatc
 		}
 	}
 
-	exp, results, skip, err := prepareBatch(batch, redactor)
+	defaultNow := uint64(time.Now().UnixNano())
+	exp, results, skip, err := prepareBatch(batch, redactor, defaultNow)
 	if err != nil {
-		_ = RecordContainerFailure(ctx, st, 1)
-		return IngestOutcome{}, err
+		return IngestOutcome{}, errors.Join(err, RecordContainerFailure(ctx, st, 1))
 	}
 
 	var outcome IngestOutcome
@@ -199,6 +251,17 @@ func IngestExperiment(ctx context.Context, st *store.Store, batch ExperimentBatc
 		existing, err := loadExistingCatalogue(ctx, conn, exp.id)
 		if err != nil {
 			return err
+		}
+		if _, hasExp := existing.fingerprints[exp.searchObj.Ref]; hasExp {
+			storedState, err := loadStoredExperimentState(ctx, conn, exp.id)
+			if err != nil {
+				return err
+			}
+			if storedState != nil {
+				if err := inheritStoredState(exp, results, skip, batch, storedState); err != nil {
+					return err
+				}
+			}
 		}
 
 		headerChanged := isExperimentHeaderChanged(exp, existing)
@@ -282,7 +345,11 @@ func IngestExperiment(ctx context.Context, st *store.Store, batch ExperimentBatc
 					}
 
 					exec := searchindex.ConnExecutor(conn)
-					if _, err := exec.ExecContext(ctx, pruneSupersededRecordsSQL, ingest.FormatUUID(exp.id)); err != nil {
+					expUUID := ingest.FormatUUID(exp.id)
+					if _, err := exec.ExecContext(ctx, stripSupersededElementsSQL, expUUID); err != nil {
+						return fmt.Errorf("%w: %w", ingest.ErrNotRowFault, err)
+					}
+					if _, err := exec.ExecContext(ctx, pruneSupersededRecordsSQL, expUUID); err != nil {
 						return fmt.Errorf("%w: %w", ingest.ErrNotRowFault, err)
 					}
 					objs := collectCatalogueObjects(exp, allCases, slice)
@@ -339,7 +406,11 @@ func IngestExperiment(ctx context.Context, st *store.Store, batch ExperimentBatc
 					}
 				}
 				exec := searchindex.ConnExecutor(conn)
-				if _, err := exec.ExecContext(ctx, pruneSupersededRecordsSQL, ingest.FormatUUID(exp.id)); err != nil {
+				expUUID := ingest.FormatUUID(exp.id)
+				if _, err := exec.ExecContext(ctx, stripSupersededElementsSQL, expUUID); err != nil {
+					return err
+				}
+				if _, err := exec.ExecContext(ctx, pruneSupersededRecordsSQL, expUUID); err != nil {
 					return err
 				}
 				objs := collectCatalogueObjects(exp, remainingCases, nil)
@@ -382,7 +453,7 @@ func uniqueCasesForResults(results []preparedResult) []preparedCase {
 	return out
 }
 
-func prepareBatch(batch ExperimentBatch, r *redaction.Redactor) (*preparedExperiment, []preparedResult, map[int]error, error) {
+func prepareBatch(batch ExperimentBatch, r *redaction.Redactor, defaultNow uint64) (*preparedExperiment, []preparedResult, map[int]error, error) {
 	evaluation := strings.TrimSpace(r.String(batch.Evaluation))
 	source := strings.TrimSpace(r.String(batch.Source))
 	if evaluation == "" {
@@ -394,6 +465,13 @@ func prepareBatch(batch ExperimentBatch, r *redaction.Redactor) (*preparedExperi
 	name := strings.TrimSpace(r.String(batch.Name))
 	if name == "" {
 		name = evaluation
+	}
+
+	rawEvaluation := strings.TrimSpace(batch.Evaluation)
+	rawSource := strings.TrimSpace(batch.Source)
+	rawName := strings.TrimSpace(batch.Name)
+	if rawName == "" {
+		rawName = rawEvaluation
 	}
 
 	sourceEvalID := redactOptStr(r, batch.SourceEvalID)
@@ -428,10 +506,10 @@ func prepareBatch(batch ExperimentBatch, r *redaction.Redactor) (*preparedExperi
 
 	observed := batch.ObservedTimestamp
 	if observed == 0 {
-		observed = uint64(time.Now().UnixNano())
+		observed = defaultNow
 	}
 
-	expID := ExperimentID(source, sourceEvalID, evaluation, name, model, agent, promptVariant)
+	expID := ExperimentID(rawSource, batch.SourceEvalID, rawEvaluation, rawName, batch.Model, batch.Agent, batch.PromptVariant)
 	rootKey := ingest.FormatUUID(expID)
 	expRef := "experiment:experiment:" + rootKey
 
@@ -445,43 +523,7 @@ func prepareBatch(batch ExperimentBatch, r *redaction.Redactor) (*preparedExperi
 		}
 		rawSummaryGrades = append(rawSummaryGrades, pg)
 	}
-	summaryGrades := dedupGradesByID(rawSummaryGrades)
-
-	expObj := searchindex.Object{
-		Ref:       expRef,
-		Signal:    "experiment",
-		Owner:     "experiment",
-		RootKey:   rootKey,
-		RecordKey: rootKey,
-	}
-	addStrEntry(&expObj, "evaluation", evaluation)
-	addStrEntry(&expObj, "name", name)
-	addStrEntry(&expObj, "source", source)
-	addOptStrEntry(&expObj, "source_eval_id", sourceEvalID)
-	addOptStrEntry(&expObj, "source_path", sourcePath)
-	addOptStrEntry(&expObj, "model", model)
-	addOptStrEntry(&expObj, "agent", agent)
-	addOptStrEntry(&expObj, "prompt_variant", promptVariant)
-	addOptU64Entry(&expObj, "start_time", batch.StartTime)
-	addOptU64Entry(&expObj, "end_time", batch.EndTime)
-	addOptU64Entry(&expObj, "duration", batch.Duration)
-	addOptU64Entry(&expObj, "input_tokens", batch.InputTokens)
-	addOptU64Entry(&expObj, "output_tokens", batch.OutputTokens)
-	addOptU64Entry(&expObj, "total_tokens", batch.TotalTokens)
-	addOptF64Entry(&expObj, "cost", batch.Cost)
-	addOptStrEntry(&expObj, "cost_currency", costCurrency)
-	addOptUUIDEntry(&expObj, "trace_id", traceID)
-	addOptU64Entry(&expObj, "span_id", spanID)
-	if cfgBytes != nil {
-		if err := expObj.AddNativeDocument("config", cfgBytes); err != nil {
-			return nil, nil, nil, fmt.Errorf("%w: index config: %w", ErrInvalidContainer, err)
-		}
-	}
-	if metaBytes != nil {
-		if err := expObj.AddNativeDocument("metadata", metaBytes); err != nil {
-			return nil, nil, nil, fmt.Errorf("%w: index metadata: %w", ErrInvalidContainer, err)
-		}
-	}
+	summaryGrades := dedupByID(rawSummaryGrades, func(g preparedGrade) duckdb.UUID { return g.id })
 
 	// Build one canonical Case definition per CaseID across batch.Cases and surviving
 	// valid Results so rejected or superseded Result rows never mutate shared Cases.
@@ -588,26 +630,71 @@ func prepareBatch(batch ExperimentBatch, r *redaction.Redactor) (*preparedExperi
 		spanID:            spanID,
 		summaryGrades:     summaryGrades,
 		plannedCases:      plannedCases,
-		searchObj:         expObj,
 	}
+	expObj, err := buildExperimentSearchObj(exp)
+	if err != nil {
+		return nil, nil, nil, fmt.Errorf("%w: %w", ErrInvalidContainer, err)
+	}
+	exp.searchObj = expObj
 	return exp, results, skip, nil
 }
 
+func buildExperimentSearchObj(exp *preparedExperiment) (searchindex.Object, error) {
+	rootKey := ingest.FormatUUID(exp.id)
+	expObj := searchindex.Object{
+		Ref:       "experiment:experiment:" + rootKey,
+		Signal:    "experiment",
+		Owner:     "experiment",
+		RootKey:   rootKey,
+		RecordKey: rootKey,
+	}
+	addStrEntry(&expObj, "evaluation", exp.evaluation)
+	addStrEntry(&expObj, "name", exp.name)
+	addStrEntry(&expObj, "source", exp.source)
+	addOptStrEntry(&expObj, "source_eval_id", exp.sourceEvalID)
+	addOptStrEntry(&expObj, "source_path", exp.sourcePath)
+	addOptStrEntry(&expObj, "model", exp.model)
+	addOptStrEntry(&expObj, "agent", exp.agent)
+	addOptStrEntry(&expObj, "prompt_variant", exp.promptVariant)
+	addOptU64Entry(&expObj, "observed_timestamp", &exp.observedTimestamp)
+	addOptU64Entry(&expObj, "start_time", exp.startTime)
+	addOptU64Entry(&expObj, "end_time", exp.endTime)
+	addOptU64Entry(&expObj, "duration", exp.duration)
+	addOptU64Entry(&expObj, "input_tokens", exp.inputTokens)
+	addOptU64Entry(&expObj, "output_tokens", exp.outputTokens)
+	addOptU64Entry(&expObj, "total_tokens", exp.totalTokens)
+	addOptF64Entry(&expObj, "cost", exp.cost)
+	addOptStrEntry(&expObj, "cost_currency", exp.costCurrency)
+	addOptUUIDEntry(&expObj, "trace_id", exp.traceID)
+	addOptU64Entry(&expObj, "span_id", exp.spanID)
+	if exp.configBytes != nil {
+		if err := expObj.AddNativeDocument("config", exp.configBytes); err != nil {
+			return searchindex.Object{}, fmt.Errorf("index config: %w", err)
+		}
+	}
+	if exp.metadataBytes != nil {
+		if err := expObj.AddNativeDocument("metadata", exp.metadataBytes); err != nil {
+			return searchindex.Object{}, fmt.Errorf("index metadata: %w", err)
+		}
+	}
+	return expObj, nil
+}
+
 func redactAndIdentifyCase(r *redaction.Redactor, c CaseInput) (duckdb.UUID, CaseInput, error) {
+	if err := c.Metadata.Validate(); err != nil {
+		return duckdb.UUID{}, CaseInput{}, fmt.Errorf("case metadata: %w", err)
+	}
+	id, err := CaseID(c.SourceCaseID, c.Input, c.Target)
+	if err != nil {
+		return duckdb.UUID{}, CaseInput{}, err
+	}
 	redacted := CaseInput{
-		SourceCaseID: NamedCaseID(redactOptStr(r, c.SourceCaseID)),
+		SourceCaseID: CleanOptionalID(redactOptStr(r, c.SourceCaseID)),
 		Ordinal:      cloneOpt(c.Ordinal),
 		Name:         redactOptStr(r, c.Name),
 		Input:        c.Input.Redact(r),
 		Target:       c.Target.Redact(r),
 		Metadata:     c.Metadata.Redact(r),
-	}
-	if err := redacted.Metadata.Validate(); err != nil {
-		return duckdb.UUID{}, CaseInput{}, fmt.Errorf("case metadata: %w", err)
-	}
-	id, err := CaseID(redacted.SourceCaseID, redacted.Input, redacted.Target)
-	if err != nil {
-		return duckdb.UUID{}, CaseInput{}, err
 	}
 	return id, redacted, nil
 }
@@ -642,9 +729,26 @@ func buildPreparedCase(expID duckdb.UUID, expRef string, id duckdb.UUID, c CaseI
 	if err != nil {
 		return preparedCase{}, fmt.Errorf("case metadata: %w", err)
 	}
+	pc := preparedCase{
+		id:            id,
+		sourceCaseID:  c.SourceCaseID,
+		ordinal:       c.Ordinal,
+		name:          c.Name,
+		inputBytes:    inBytes,
+		targetBytes:   targetBytes,
+		metadataBytes: metaBytes,
+	}
+	obj, err := buildCaseSearchObj(expID, expRef, pc)
+	if err != nil {
+		return preparedCase{}, err
+	}
+	pc.searchObj = obj
+	return pc, nil
+}
 
+func buildCaseSearchObj(expID duckdb.UUID, expRef string, c preparedCase) (searchindex.Object, error) {
 	rootKey := ingest.FormatUUID(expID)
-	recKey := rootKey + ":" + ingest.FormatUUID(id)
+	recKey := rootKey + ":" + ingest.FormatUUID(c.id)
 	obj := searchindex.Object{
 		Ref:       "experiment:case:" + recKey,
 		Signal:    "experiment",
@@ -653,35 +757,25 @@ func buildPreparedCase(expID duckdb.UUID, expRef string, id duckdb.UUID, c CaseI
 		RecordKey: recKey,
 		ParentRef: expRef,
 	}
-	addOptStrEntry(&obj, "source_case_id", c.SourceCaseID)
-	addOptU64Entry(&obj, "ordinal", c.Ordinal)
-	addOptStrEntry(&obj, "name", c.Name)
-	if inBytes != nil {
-		if err := obj.AddNativeDocument("input", inBytes); err != nil {
-			return preparedCase{}, err
+	addOptStrEntry(&obj, "source_case_id", c.sourceCaseID)
+	addOptU64Entry(&obj, "ordinal", c.ordinal)
+	addOptStrEntry(&obj, "name", c.name)
+	if c.inputBytes != nil {
+		if err := obj.AddNativeDocument("input", c.inputBytes); err != nil {
+			return searchindex.Object{}, err
 		}
 	}
-	if targetBytes != nil {
-		if err := obj.AddNativeDocument("target", targetBytes); err != nil {
-			return preparedCase{}, err
+	if c.targetBytes != nil {
+		if err := obj.AddNativeDocument("target", c.targetBytes); err != nil {
+			return searchindex.Object{}, err
 		}
 	}
-	if metaBytes != nil {
-		if err := obj.AddNativeDocument("metadata", metaBytes); err != nil {
-			return preparedCase{}, err
+	if c.metadataBytes != nil {
+		if err := obj.AddNativeDocument("metadata", c.metadataBytes); err != nil {
+			return searchindex.Object{}, err
 		}
 	}
-
-	return preparedCase{
-		id:            id,
-		sourceCaseID:  c.SourceCaseID,
-		ordinal:       c.Ordinal,
-		name:          c.Name,
-		inputBytes:    inBytes,
-		targetBytes:   targetBytes,
-		metadataBytes: metaBytes,
-		searchObj:     obj,
-	}, nil
+	return obj, nil
 }
 
 func prepareResult(r *redaction.Redactor, expID duckdb.UUID, defaultObserved uint64, caseID duckdb.UUID, caseRef string, item ResultInput) (preparedResult, error) {
@@ -697,6 +791,7 @@ func prepareResult(r *redaction.Redactor, expID duckdb.UUID, defaultObserved uin
 		return preparedResult{}, err
 	}
 
+	resID := ResultID(expID, item.SourceResultID, caseID, item.RepeatIndex)
 	sourceResultID := redactOptStr(r, item.SourceResultID)
 	status := redactOptStr(r, item.Status)
 	errMsg := redactOptStr(r, item.ErrorMessage)
@@ -712,14 +807,15 @@ func prepareResult(r *redaction.Redactor, expID duckdb.UUID, defaultObserved uin
 		return preparedResult{}, fmt.Errorf("result extras: %w", err)
 	}
 
-	resID := ResultID(expID, sourceResultID, caseID, item.RepeatIndex)
 	rootKey := ingest.FormatUUID(expID)
 	resKey := ingest.FormatUUID(resID)
 	resRef := "experiment:result:" + resKey
 
 	obs := defaultObserved
+	explicitObserved := false
 	if item.ObservedTimestamp != nil && *item.ObservedTimestamp != 0 {
 		obs = *item.ObservedTimestamp
+		explicitObserved = true
 	}
 
 	rawGrades := make([]preparedGrade, 0, len(item.Grades))
@@ -732,7 +828,7 @@ func prepareResult(r *redaction.Redactor, expID duckdb.UUID, defaultObserved uin
 		}
 		rawGrades = append(rawGrades, pg)
 	}
-	grades := dedupGradesByID(rawGrades)
+	grades := dedupByID(rawGrades, func(g preparedGrade) duckdb.UUID { return g.id })
 
 	rawSteps := make([]preparedStep, 0, len(item.Steps))
 	for i, s := range item.Steps {
@@ -742,44 +838,9 @@ func prepareResult(r *redaction.Redactor, expID duckdb.UUID, defaultObserved uin
 		}
 		rawSteps = append(rawSteps, ps)
 	}
-	steps := dedupStepsByID(rawSteps)
+	steps := dedupByID(rawSteps, func(s preparedStep) duckdb.UUID { return s.id })
 
-	obj := searchindex.Object{
-		Ref:       resRef,
-		Signal:    "experiment",
-		Owner:     "result",
-		RootKey:   rootKey,
-		RecordKey: resKey,
-		ParentRef: caseRef,
-	}
-	addStrEntry(&obj, "case_id", ingest.FormatUUID(caseID))
-	addOptStrEntry(&obj, "source_result_id", sourceResultID)
-	addOptU64Entry(&obj, "repeat_index", item.RepeatIndex)
-	addOptU64Entry(&obj, "ordinal", item.Ordinal)
-	addOptStrEntry(&obj, "status", status)
-	addOptStrEntry(&obj, "error_message", errMsg)
-	addOptU64Entry(&obj, "start_time", item.StartTime)
-	addOptU64Entry(&obj, "end_time", item.EndTime)
-	addOptU64Entry(&obj, "duration", item.Duration)
-	addOptU64Entry(&obj, "input_tokens", item.InputTokens)
-	addOptU64Entry(&obj, "output_tokens", item.OutputTokens)
-	addOptU64Entry(&obj, "total_tokens", item.TotalTokens)
-	addOptF64Entry(&obj, "cost", item.Cost)
-	addOptStrEntry(&obj, "cost_currency", costCurrency)
-	addOptUUIDEntry(&obj, "trace_id", traceID)
-	addOptU64Entry(&obj, "span_id", spanID)
-	if outBytes != nil {
-		if err := obj.AddNativeDocument("output", outBytes); err != nil {
-			return preparedResult{}, err
-		}
-	}
-	if extrasBytes != nil {
-		if err := obj.AddNativeDocument("extras", extrasBytes); err != nil {
-			return preparedResult{}, err
-		}
-	}
-
-	return preparedResult{
+	pr := preparedResult{
 		id:                resID,
 		caseID:            caseID,
 		sourceResultID:    sourceResultID,
@@ -789,6 +850,7 @@ func prepareResult(r *redaction.Redactor, expID duckdb.UUID, defaultObserved uin
 		errorMessage:      errMsg,
 		outputBytes:       outBytes,
 		observedTimestamp: &obs,
+		explicitObserved:  explicitObserved,
 		startTime:         cloneOpt(item.StartTime),
 		endTime:           cloneOpt(item.EndTime),
 		duration:          cloneOpt(item.Duration),
@@ -802,45 +864,70 @@ func prepareResult(r *redaction.Redactor, expID duckdb.UUID, defaultObserved uin
 		extrasBytes:       extrasBytes,
 		grades:            grades,
 		steps:             steps,
-		searchObj:         obj,
-	}, nil
+	}
+	obj, err := buildResultSearchObj(rootKey, caseRef, pr)
+	if err != nil {
+		return preparedResult{}, err
+	}
+	pr.searchObj = obj
+	return pr, nil
 }
 
-func dedupGradesByID(items []preparedGrade) []preparedGrade {
-	if len(items) <= 1 {
-		return items
+func buildResultSearchObj(rootKey, caseRef string, r preparedResult) (searchindex.Object, error) {
+	resKey := ingest.FormatUUID(r.id)
+	obj := searchindex.Object{
+		Ref:       "experiment:result:" + resKey,
+		Signal:    "experiment",
+		Owner:     "result",
+		RootKey:   rootKey,
+		RecordKey: resKey,
+		ParentRef: caseRef,
 	}
-	last := make(map[duckdb.UUID]int, len(items))
-	for i, g := range items {
-		last[g.id] = i
-	}
-	if len(last) == len(items) {
-		return items
-	}
-	out := make([]preparedGrade, 0, len(last))
-	for i, g := range items {
-		if last[g.id] == i {
-			out = append(out, g)
+	addStrEntry(&obj, "case_id", ingest.FormatUUID(r.caseID))
+	addOptStrEntry(&obj, "source_result_id", r.sourceResultID)
+	addOptU64Entry(&obj, "repeat_index", r.repeatIndex)
+	addOptU64Entry(&obj, "ordinal", r.ordinal)
+	addOptStrEntry(&obj, "status", r.status)
+	addOptStrEntry(&obj, "error_message", r.errorMessage)
+	addOptU64Entry(&obj, "observed_timestamp", r.observedTimestamp)
+	addOptU64Entry(&obj, "start_time", r.startTime)
+	addOptU64Entry(&obj, "end_time", r.endTime)
+	addOptU64Entry(&obj, "duration", r.duration)
+	addOptU64Entry(&obj, "input_tokens", r.inputTokens)
+	addOptU64Entry(&obj, "output_tokens", r.outputTokens)
+	addOptU64Entry(&obj, "total_tokens", r.totalTokens)
+	addOptF64Entry(&obj, "cost", r.cost)
+	addOptStrEntry(&obj, "cost_currency", r.costCurrency)
+	addOptUUIDEntry(&obj, "trace_id", r.traceID)
+	addOptU64Entry(&obj, "span_id", r.spanID)
+	if r.outputBytes != nil {
+		if err := obj.AddNativeDocument("output", r.outputBytes); err != nil {
+			return searchindex.Object{}, err
 		}
 	}
-	return out
+	if r.extrasBytes != nil {
+		if err := obj.AddNativeDocument("extras", r.extrasBytes); err != nil {
+			return searchindex.Object{}, err
+		}
+	}
+	return obj, nil
 }
 
-func dedupStepsByID(items []preparedStep) []preparedStep {
+func dedupByID[T any](items []T, idOf func(T) duckdb.UUID) []T {
 	if len(items) <= 1 {
 		return items
 	}
 	last := make(map[duckdb.UUID]int, len(items))
-	for i, s := range items {
-		last[s.id] = i
+	for i, item := range items {
+		last[idOf(item)] = i
 	}
 	if len(last) == len(items) {
 		return items
 	}
-	out := make([]preparedStep, 0, len(last))
-	for i, s := range items {
-		if last[s.id] == i {
-			out = append(out, s)
+	out := make([]T, 0, len(last))
+	for i, item := range items {
+		if last[idOf(item)] == i {
+			out = append(out, item)
 		}
 	}
 	return out
@@ -863,6 +950,7 @@ func prepareGrade(
 	if err != nil {
 		return preparedGrade{}, err
 	}
+	id := idFn(g.SourceGradeID, g.Name, g.Grader)
 	src := redactOptStr(r, g.SourceGradeID)
 	name := redactOptStr(r, g.Name)
 	grader := redactOptStr(r, g.Grader)
@@ -873,31 +961,7 @@ func prepareGrade(
 		return preparedGrade{}, fmt.Errorf("grade extras: %w", err)
 	}
 
-	id := idFn(src, name, grader)
-	recKey := ingest.FormatUUID(id)
-	obj := searchindex.Object{
-		Ref:       "experiment:grade:" + recKey,
-		Signal:    "experiment",
-		Owner:     "grade",
-		RootKey:   rootKey,
-		RecordKey: recKey,
-		ParentRef: parentRef,
-	}
-	addOptStrEntry(&obj, "source_grade_id", src)
-	addOptStrEntry(&obj, "name", name)
-	addOptStrEntry(&obj, "grader", grader)
-	addOptBoolEntry(&obj, "passed", g.Passed)
-	addOptF64Entry(&obj, "score", g.Score)
-	addOptStrEntry(&obj, "explanation", explanation)
-	addOptUUIDEntry(&obj, "trace_id", traceID)
-	addOptU64Entry(&obj, "span_id", spanID)
-	if extrasBytes != nil {
-		if err := obj.AddNativeDocument("extras", extrasBytes); err != nil {
-			return preparedGrade{}, err
-		}
-	}
-
-	return preparedGrade{
+	pg := preparedGrade{
 		id:                id,
 		sourceGradeID:     src,
 		name:              name,
@@ -909,8 +973,40 @@ func prepareGrade(
 		spanID:            spanID,
 		observedTimestamp: cloneOpt(g.ObservedTimestamp),
 		extrasBytes:       extrasBytes,
-		searchObj:         obj,
-	}, nil
+	}
+	obj, err := buildGradeSearchObj(rootKey, parentRef, pg)
+	if err != nil {
+		return preparedGrade{}, err
+	}
+	pg.searchObj = obj
+	return pg, nil
+}
+
+func buildGradeSearchObj(rootKey, parentRef string, g preparedGrade) (searchindex.Object, error) {
+	recKey := ingest.FormatUUID(g.id)
+	obj := searchindex.Object{
+		Ref:       "experiment:grade:" + recKey,
+		Signal:    "experiment",
+		Owner:     "grade",
+		RootKey:   rootKey,
+		RecordKey: recKey,
+		ParentRef: parentRef,
+	}
+	addOptStrEntry(&obj, "source_grade_id", g.sourceGradeID)
+	addOptStrEntry(&obj, "name", g.name)
+	addOptStrEntry(&obj, "grader", g.grader)
+	addOptBoolEntry(&obj, "passed", g.passed)
+	addOptF64Entry(&obj, "score", g.score)
+	addOptStrEntry(&obj, "explanation", g.explanation)
+	addOptUUIDEntry(&obj, "trace_id", g.traceID)
+	addOptU64Entry(&obj, "span_id", g.spanID)
+	addOptU64Entry(&obj, "observed_timestamp", g.observedTimestamp)
+	if g.extrasBytes != nil {
+		if err := obj.AddNativeDocument("extras", g.extrasBytes); err != nil {
+			return searchindex.Object{}, err
+		}
+	}
+	return obj, nil
 }
 
 func prepareStep(
@@ -932,6 +1028,7 @@ func prepareStep(
 		return preparedStep{}, err
 	}
 
+	id := StepID(resID, s.SourceStepID, s.Ordinal, sliceIndex, s.Kind, s.Name)
 	src := redactOptStr(r, s.SourceStepID)
 	kind := redactOptStr(r, s.Kind)
 	name := redactOptStr(r, s.Name)
@@ -951,7 +1048,6 @@ func prepareStep(
 		return preparedStep{}, fmt.Errorf("step extras: %w", err)
 	}
 
-	id := StepID(resID, src, s.Ordinal, sliceIndex, kind, name)
 	recKey := ingest.FormatUUID(id)
 	obj := searchindex.Object{
 		Ref:       "experiment:step:" + recKey,
@@ -967,6 +1063,7 @@ func prepareStep(
 	addOptStrEntry(&obj, "name", name)
 	addOptStrEntry(&obj, "status", status)
 	addOptStrEntry(&obj, "error_message", errMsg)
+	addOptU64Entry(&obj, "observed_timestamp", s.ObservedTimestamp)
 	addOptU64Entry(&obj, "start_time", s.StartTime)
 	addOptU64Entry(&obj, "end_time", s.EndTime)
 	addOptU64Entry(&obj, "duration", s.Duration)
@@ -1019,6 +1116,392 @@ func prepareStep(
 	}, nil
 }
 
+type storedCaseState struct {
+	sourceCaseID  *string
+	ordinal       *uint64
+	name          *string
+	metadataBytes []byte
+}
+
+type storedExperimentState struct {
+	sourcePath        *string
+	configBytes       []byte
+	metadataBytes     []byte
+	observedTimestamp uint64
+	startTime         *uint64
+	endTime           *uint64
+	duration          *uint64
+	inputTokens       *uint64
+	outputTokens      *uint64
+	totalTokens       *uint64
+	cost              *float64
+	costCurrency      *string
+	traceID           *duckdb.UUID
+	spanID            *uint64
+	summaryGrades     []preparedGrade
+	cases             map[duckdb.UUID]storedCaseState
+}
+
+func variantBytesExpr(col string) string {
+	parts := "variant_to_parquet_variant(variant_normalize(" + col + "))::struct(metadata blob, value blob)"
+	return "case when " + col + " is null then null else (" + parts + ").metadata || (" + parts + ").value end"
+}
+
+func loadStoredExperimentState(ctx context.Context, conn driver.Conn, expID duckdb.UUID) (*storedExperimentState, error) {
+	dconn, ok := conn.(*duckdb.Conn)
+	if !ok {
+		return nil, fmt.Errorf("connection is not a *duckdb.Conn")
+	}
+	expUUID := ingest.FormatUUID(expID)
+	rootKey := expUUID
+	expRef := "experiment:experiment:" + rootKey
+
+	rows, err := dconn.QueryContext(ctx, `select
+		source_path,
+		`+variantBytesExpr("config")+`,
+		`+variantBytesExpr("metadata")+`,
+		observed_timestamp,
+		start_time,
+		end_time,
+		duration,
+		input_tokens,
+		output_tokens,
+		total_tokens,
+		cost,
+		cost_currency,
+		trace_id::varchar,
+		span_id
+		from eval_experiments where id = ?::uuid`,
+		[]driver.NamedValue{{Ordinal: 1, Value: expUUID}})
+	if err != nil {
+		return nil, err
+	}
+	dest := make([]driver.Value, 14)
+	err = rows.Next(dest)
+	if errors.Is(err, io.EOF) {
+		_ = rows.Close()
+		return nil, nil
+	}
+	if err != nil {
+		_ = rows.Close()
+		return nil, err
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+
+	obs, ok := dest[3].(uint64)
+	if !ok {
+		return nil, fmt.Errorf("unexpected stored observed_timestamp type %T", dest[3])
+	}
+	traceID, err := scanOptUUID(dest[12])
+	if err != nil {
+		return nil, err
+	}
+
+	state := &storedExperimentState{
+		sourcePath:        scanOptStr(dest[0]),
+		configBytes:       scanOptBytes(dest[1]),
+		metadataBytes:     scanOptBytes(dest[2]),
+		observedTimestamp: obs,
+		startTime:         scanOptU64(dest[4]),
+		endTime:           scanOptU64(dest[5]),
+		duration:          scanOptU64(dest[6]),
+		inputTokens:       scanOptU64(dest[7]),
+		outputTokens:      scanOptU64(dest[8]),
+		totalTokens:       scanOptU64(dest[9]),
+		cost:              scanOptF64(dest[10]),
+		costCurrency:      scanOptStr(dest[11]),
+		traceID:           traceID,
+		spanID:            scanOptU64(dest[13]),
+		cases:             map[duckdb.UUID]storedCaseState{},
+	}
+
+	gRows, err := dconn.QueryContext(ctx, `select
+		g.id::varchar,
+		g.source_grade_id,
+		g.name,
+		g.grader,
+		g.passed,
+		g.score,
+		g.explanation,
+		g.trace_id::varchar,
+		g.span_id,
+		g.observed_timestamp,
+		`+variantBytesExpr("g.extras")+`
+		from (select unnest(summary_grades) as g from eval_experiments where id = ?::uuid) summary`,
+		[]driver.NamedValue{{Ordinal: 1, Value: expUUID}})
+	if err != nil {
+		return nil, err
+	}
+	gDest := make([]driver.Value, 11)
+	for {
+		if err := gRows.Next(gDest); err != nil {
+			if errors.Is(err, io.EOF) {
+				break
+			}
+			_ = gRows.Close()
+			return nil, err
+		}
+		gid, err := parseRequiredUUID(gDest[0])
+		if err != nil {
+			_ = gRows.Close()
+			return nil, err
+		}
+		gTrace, err := scanOptUUID(gDest[7])
+		if err != nil {
+			_ = gRows.Close()
+			return nil, err
+		}
+		pg := preparedGrade{
+			id:                gid,
+			sourceGradeID:     scanOptStr(gDest[1]),
+			name:              scanOptStr(gDest[2]),
+			grader:            scanOptStr(gDest[3]),
+			passed:            scanOptBool(gDest[4]),
+			score:             scanOptF64(gDest[5]),
+			explanation:       scanOptStr(gDest[6]),
+			traceID:           gTrace,
+			spanID:            scanOptU64(gDest[8]),
+			observedTimestamp: scanOptU64(gDest[9]),
+			extrasBytes:       scanOptBytes(gDest[10]),
+		}
+		obj, err := buildGradeSearchObj(rootKey, expRef, pg)
+		if err != nil {
+			_ = gRows.Close()
+			return nil, err
+		}
+		pg.searchObj = obj
+		state.summaryGrades = append(state.summaryGrades, pg)
+	}
+	if err := gRows.Close(); err != nil {
+		return nil, err
+	}
+
+	cRows, err := dconn.QueryContext(ctx, `select
+		id::varchar,
+		source_case_id,
+		ordinal,
+		name,
+		`+variantBytesExpr("metadata")+`
+		from eval_cases where experiment_id = ?::uuid`,
+		[]driver.NamedValue{{Ordinal: 1, Value: expUUID}})
+	if err != nil {
+		return nil, err
+	}
+	cDest := make([]driver.Value, 5)
+	for {
+		if err := cRows.Next(cDest); err != nil {
+			if errors.Is(err, io.EOF) {
+				break
+			}
+			_ = cRows.Close()
+			return nil, err
+		}
+		cid, err := parseRequiredUUID(cDest[0])
+		if err != nil {
+			_ = cRows.Close()
+			return nil, err
+		}
+		state.cases[cid] = storedCaseState{
+			sourceCaseID:  scanOptStr(cDest[1]),
+			ordinal:       scanOptU64(cDest[2]),
+			name:          scanOptStr(cDest[3]),
+			metadataBytes: scanOptBytes(cDest[4]),
+		}
+	}
+	if err := cRows.Close(); err != nil {
+		return nil, err
+	}
+	return state, nil
+}
+
+func inheritStoredState(
+	exp *preparedExperiment,
+	results []preparedResult,
+	skip map[int]error,
+	batch ExperimentBatch,
+	stored *storedExperimentState,
+) error {
+	if batch.ObservedTimestamp == 0 {
+		exp.observedTimestamp = stored.observedTimestamp
+	}
+	if batch.SourcePath == nil {
+		exp.sourcePath = stored.sourcePath
+	}
+	if !batch.Config.IsRecorded() {
+		exp.configBytes = stored.configBytes
+	}
+	if !batch.Metadata.IsRecorded() {
+		exp.metadataBytes = stored.metadataBytes
+	}
+	if batch.StartTime == nil {
+		exp.startTime = stored.startTime
+	}
+	if batch.EndTime == nil {
+		exp.endTime = stored.endTime
+	}
+	if batch.Duration == nil {
+		exp.duration = stored.duration
+	}
+	if batch.InputTokens == nil {
+		exp.inputTokens = stored.inputTokens
+	}
+	if batch.OutputTokens == nil {
+		exp.outputTokens = stored.outputTokens
+	}
+	if batch.TotalTokens == nil {
+		exp.totalTokens = stored.totalTokens
+	}
+	if batch.Cost == nil {
+		exp.cost = stored.cost
+	}
+	if batch.CostCurrency == nil {
+		exp.costCurrency = stored.costCurrency
+	}
+	if batch.TraceID == nil {
+		exp.traceID = stored.traceID
+	}
+	if batch.SpanID == nil && batch.SpanIDHex == nil {
+		exp.spanID = stored.spanID
+	}
+	if batch.SummaryGrades == nil {
+		exp.summaryGrades = stored.summaryGrades
+	}
+	expObj, err := buildExperimentSearchObj(exp)
+	if err != nil {
+		return err
+	}
+	exp.searchObj = expObj
+
+	rootKey := ingest.FormatUUID(exp.id)
+	expRef := "experiment:experiment:" + rootKey
+	inheritCase := func(c preparedCase) (preparedCase, error) {
+		prev, ok := stored.cases[c.id]
+		if !ok {
+			return c, nil
+		}
+		changed := false
+		if c.sourceCaseID == nil && prev.sourceCaseID != nil {
+			c.sourceCaseID = prev.sourceCaseID
+			changed = true
+		}
+		if c.ordinal == nil && prev.ordinal != nil {
+			c.ordinal = prev.ordinal
+			changed = true
+		}
+		if c.name == nil && prev.name != nil {
+			c.name = prev.name
+			changed = true
+		}
+		if c.metadataBytes == nil && prev.metadataBytes != nil {
+			c.metadataBytes = prev.metadataBytes
+			changed = true
+		}
+		if !changed {
+			return c, nil
+		}
+		obj, err := buildCaseSearchObj(exp.id, expRef, c)
+		if err != nil {
+			return preparedCase{}, err
+		}
+		c.searchObj = obj
+		return c, nil
+	}
+
+	for i, pc := range exp.plannedCases {
+		updated, err := inheritCase(pc)
+		if err != nil {
+			return err
+		}
+		exp.plannedCases[i] = updated
+	}
+
+	for i := range results {
+		if _, bad := skip[i]; bad {
+			continue
+		}
+		updatedCase, err := inheritCase(results[i].caseItem)
+		if err != nil {
+			return err
+		}
+		results[i].caseItem = updatedCase
+		if !results[i].explicitObserved && *results[i].observedTimestamp != exp.observedTimestamp {
+			obs := exp.observedTimestamp
+			results[i].observedTimestamp = &obs
+			caseRef := "experiment:case:" + rootKey + ":" + ingest.FormatUUID(results[i].caseID)
+			resObj, err := buildResultSearchObj(rootKey, caseRef, results[i])
+			if err != nil {
+				return err
+			}
+			results[i].searchObj = resObj
+		}
+	}
+	return nil
+}
+
+func scanOptStr(v driver.Value) *string {
+	if s, ok := v.(string); ok {
+		return &s
+	}
+	return nil
+}
+
+func scanOptBytes(v driver.Value) []byte {
+	if b, ok := v.([]byte); ok && len(b) > 0 {
+		out := make([]byte, len(b))
+		copy(out, b)
+		return out
+	}
+	return nil
+}
+
+func scanOptU64(v driver.Value) *uint64 {
+	if n, ok := v.(uint64); ok {
+		return &n
+	}
+	return nil
+}
+
+func scanOptF64(v driver.Value) *float64 {
+	if f, ok := v.(float64); ok {
+		return &f
+	}
+	return nil
+}
+
+func scanOptBool(v driver.Value) *bool {
+	if b, ok := v.(bool); ok {
+		return &b
+	}
+	return nil
+}
+
+func scanOptUUID(v driver.Value) (*duckdb.UUID, error) {
+	s, ok := v.(string)
+	if !ok || s == "" {
+		return nil, nil
+	}
+	parsed, err := uuid.Parse(s)
+	if err != nil {
+		return nil, err
+	}
+	out := duckdb.UUID(parsed)
+	return &out, nil
+}
+
+func parseRequiredUUID(v driver.Value) (duckdb.UUID, error) {
+	s, ok := v.(string)
+	if !ok {
+		return duckdb.UUID{}, fmt.Errorf("expected UUID string, got %T", v)
+	}
+	parsed, err := uuid.Parse(s)
+	if err != nil {
+		return duckdb.UUID{}, err
+	}
+	return duckdb.UUID(parsed), nil
+}
+
 type existingCatalogue struct {
 	fingerprints map[string]string
 	childCounts  map[string]int
@@ -1043,12 +1526,27 @@ func loadExistingCatalogue(ctx context.Context, conn driver.Conn, expID duckdb.U
 	dest := make([]driver.Value, 4)
 	for {
 		if err := rows.Next(dest); err != nil {
-			break
+			if errors.Is(err, io.EOF) {
+				break
+			}
+			return out, err
 		}
-		ref, _ := dest[0].(string)
-		owner, _ := dest[1].(string)
-		parent, _ := dest[2].(string)
-		fp, _ := dest[3].(string)
+		ref, ok := dest[0].(string)
+		if !ok {
+			return out, fmt.Errorf("unexpected search_owners.ref type %T", dest[0])
+		}
+		owner, ok := dest[1].(string)
+		if !ok {
+			return out, fmt.Errorf("unexpected search_owners.owner type %T", dest[1])
+		}
+		parent, ok := dest[2].(string)
+		if !ok {
+			return out, fmt.Errorf("unexpected search_owners.parent_ref type %T", dest[2])
+		}
+		fp, ok := dest[3].(string)
+		if !ok {
+			return out, fmt.Errorf("unexpected search_owners.fingerprint type %T", dest[3])
+		}
 		out.fingerprints[ref] = fp
 		if (owner == "grade" || owner == "step") && parent != "" {
 			out.childCounts[parent]++

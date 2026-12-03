@@ -10,6 +10,8 @@ drop table if exists eval_experiments;
 drop table if exists eval_experiment_indexes;
 drop table if exists eval_parts;
 drop table if exists eval_transfers;
+delete from search_owners where signal = 'log' and root_key in (select log_id::varchar from eval_evidence);
+delete from logs where id in (select log_id from eval_evidence);
 drop table if exists eval_evidence;
 drop table if exists eval_records;
 drop table if exists eval_datasets;
@@ -173,8 +175,8 @@ latest_result_records as (
 )
 select experiment_id,
        'experiment' as target_kind,
-       cast(null as uuid) as result_id,
-       cast(null as uuid) as case_id,
+       null::uuid as result_id,
+       null::uuid as case_id,
        g.id,
        g.source_grade_id,
        g.name,

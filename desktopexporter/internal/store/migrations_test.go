@@ -71,11 +71,45 @@ func telemetrySnapshot(t *testing.T, db *sql.DB) []string {
 func TestMigration028UpgradesBaselineStore(t *testing.T) {
 	path := populatedMigrationDatabase(t)
 	db := openMigrationDB(t, path)
+
+	// Seed a real user OTLP log row with owned resource/scope search catalogue and service entries.
+	_, err := db.Exec(`
+		insert into logs (id, timestamp, observed_timestamp, body, resource, scope, attributes, service_name)
+		values (
+			'77777777-7777-7777-7777-777777777777'::uuid,
+			1000, 1000, 'user otlp log'::variant,
+			{'id': '66666666-6666-6666-6666-666666666666'::uuid, 'payload_id': '66666666-6666-6666-6666-666666666667'::uuid,
+			 'schema_url': '', 'attributes': {'service.name': 'checkout-api'}::variant, 'dropped_attributes_count': 0}::otel_resource,
+			{'id': '55555555-5555-5555-5555-555555555555'::uuid, 'name': 'app.logger', 'version': 'v1', 'schema_url': '',
+			 'attributes': '{}'::json::variant, 'dropped_attributes_count': 0}::otel_scope,
+			'{}'::json::variant,
+			'checkout-api'
+		);
+		insert into search_owners (ref, signal, owner, root_key, record_key, resource_ref, scope_ref, fingerprint) values
+			('resource:66666666-6666-6666-6666-666666666666', '', 'resource', '', '66666666-6666-6666-6666-666666666666', null, null, 'fp-user-res'),
+			('scope:55555555-5555-5555-5555-555555555555', '', 'scope', '', '55555555-5555-5555-5555-555555555555', null, null, 'fp-user-scope'),
+			('log:log:77777777-7777-7777-7777-777777777777', 'log', 'log', '77777777-7777-7777-7777-777777777777', '77777777-7777-7777-7777-777777777777',
+			 'resource:66666666-6666-6666-6666-666666666666', 'scope:55555555-5555-5555-5555-555555555555', 'fp-user-log');
+		insert into search_services values ('svc-user-otlp', 'checkout-api', '', 'string', 'string', 'checkout-api', '');
+		insert into search_service_resources values ('66666666-6666-6666-6666-666666666666'::uuid, 'svc-user-otlp');
+		insert into search_paths (identity, owner, path, kind, key, key_text, attribute_scope, is_attribute)
+			values ('user-log-path', 'log', '["body"]'::json, 'string', 'body', '', 'log', false);
+		insert into search_values (identity, kind, value)
+			values ('user-log-val', 'string', 'user-otlp-token');
+		insert into search_postings (owner_id, path_id, value_id)
+			select o.id, p.id, v.id
+			from search_owners o, search_paths p, search_values v
+			where o.ref = 'log:log:77777777-7777-7777-7777-777777777777'
+			  and p.identity = 'user-log-path'
+			  and v.identity = 'user-log-val';
+	`)
+	require.NoError(t, err)
 	before := telemetrySnapshot(t, db)
 
 	// Rewind the populated database to the schema 27 baseline shape, including
-	// all ten legacy Evals cache tables, both legacy indexes, and experiment search postings.
-	_, err := db.Exec(`
+	// all ten legacy Evals cache tables, both legacy indexes, a synthetic
+	// viewer.eval.import.v1 wrapper log referenced by eval_evidence, and experiment search postings.
+	_, err = db.Exec(`
 		drop view if exists eval_steps;
 		drop view if exists eval_grades;
 		drop view if exists eval_results;
@@ -124,9 +158,21 @@ func TestMigration028UpgradesBaselineStore(t *testing.T) {
 		create index idx_eval_experiments_dataset on eval_experiments(dataset_id);
 		create index idx_eval_experiment_search_experiment on eval_experiment_search(experiment_id);
 
+		insert into logs (id, timestamp, observed_timestamp, body, resource, scope, attributes, service_name)
+		values (
+			'99999999-9999-9999-9999-999999999999'::uuid,
+			2000, 2000, '{"legacy_wrapper":true}'::json::variant,
+			{'id': '88888888-8888-8888-8888-888888888888'::uuid, 'payload_id': '88888888-8888-8888-8888-888888888887'::uuid,
+			 'schema_url': '', 'attributes': {'service.name': 'viewer.eval.import.v1'}::variant, 'dropped_attributes_count': 0}::otel_resource,
+			{'id': '88888888-8888-8888-8888-888888888889'::uuid, 'name': 'viewer.eval.import.v1', 'version': 'v1', 'schema_url': '',
+			 'attributes': '{}'::json::variant, 'dropped_attributes_count': 0}::otel_scope,
+			'{}'::json::variant,
+			'viewer.eval.import.v1'
+		);
 		insert into eval_imports values ('imp-1', true);
 		insert into eval_datasets values ('ds-1', 'imp-1', 0, 'promptfoo', 'json', 'Legacy run', current_timestamp, 128, 1, false, '{}'::json::variant);
 		insert into eval_records values ('imp-1', 0, 0, 64, '{"legacy":true}'::json::variant);
+		insert into eval_evidence values ('99999999-9999-9999-9999-999999999999'::uuid, 'imp-1');
 		insert into eval_transfers values ('imp-1', false, '');
 		insert into eval_parts values ('imp-1', 0, 0, 'abc');
 		insert into eval_experiment_indexes values ('ds-1', 'promptfoo', 'ready', '', '{}'::json::variant);
@@ -134,18 +180,25 @@ func TestMigration028UpgradesBaselineStore(t *testing.T) {
 		insert into eval_experiment_rows values ('ds-1', 0, 'exp-legacy');
 		insert into eval_experiment_search values ('ds-1', 0, 'exp-legacy', 'legacy searchable text');
 
-		insert into search_owners (ref, signal, owner, root_key, record_key, fingerprint)
-			values ('experiment:experiment:exp-legacy', 'experiment', 'experiment', 'exp-legacy', 'exp-legacy', 'fp-legacy');
-		insert into search_paths (identity, owner, path, kind, key, key_text, attribute_scope, is_attribute)
-			values ('legacy-path-id', 'experiment', '["name"]'::json, 'string', 'name', '', 'experiment', false);
-		insert into search_values (identity, kind, value)
-			values ('legacy-val-id', 'string', 'legacy-only-token');
+		insert into search_owners (ref, signal, owner, root_key, record_key, resource_ref, scope_ref, fingerprint) values
+			('resource:88888888-8888-8888-8888-888888888888', '', 'resource', '', '88888888-8888-8888-8888-888888888888', null, null, 'fp-wrap-res'),
+			('scope:88888888-8888-8888-8888-888888888889', '', 'scope', '', '88888888-8888-8888-8888-888888888889', null, null, 'fp-wrap-scope'),
+			('log:log:99999999-9999-9999-9999-999999999999', 'log', 'log', '99999999-9999-9999-9999-999999999999', '99999999-9999-9999-9999-999999999999',
+			 'resource:88888888-8888-8888-8888-888888888888', 'scope:88888888-8888-8888-8888-888888888889', 'fp-wrap-log'),
+			('experiment:experiment:exp-legacy', 'experiment', 'experiment', 'exp-legacy', 'exp-legacy', null, null, 'fp-legacy');
+		insert into search_services values ('svc-eval-wrapper', 'viewer.eval.import.v1', '', 'string', 'string', 'viewer.eval.import.v1', '');
+		insert into search_service_resources values ('88888888-8888-8888-8888-888888888888'::uuid, 'svc-eval-wrapper');
+		insert into search_paths (identity, owner, path, kind, key, key_text, attribute_scope, is_attribute) values
+			('legacy-path-id', 'experiment', '["name"]'::json, 'string', 'name', '', 'experiment', false),
+			('wrapper-log-path', 'log', '["body","legacy_wrapper"]'::json, 'bool', 'legacy_wrapper', '', 'log', true);
+		insert into search_values (identity, kind, value) values
+			('legacy-val-id', 'string', 'legacy-only-token'),
+			('wrapper-log-val', 'bool', 'true');
 		insert into search_postings (owner_id, path_id, value_id)
 			select o.id, p.id, v.id
 			from search_owners o, search_paths p, search_values v
-			where o.ref = 'experiment:experiment:exp-legacy'
-			  and p.identity = 'legacy-path-id'
-			  and v.identity = 'legacy-val-id';
+			where (o.ref = 'experiment:experiment:exp-legacy' and p.identity = 'legacy-path-id' and v.identity = 'legacy-val-id')
+			   or (o.ref = 'log:log:99999999-9999-9999-9999-999999999999' and p.identity = 'wrapper-log-path' and v.identity = 'wrapper-log-val');
 
 		update schema_meta set version = 27;
 	`)
@@ -160,6 +213,8 @@ func TestMigration028UpgradesBaselineStore(t *testing.T) {
 	require.Equal(t, before, telemetrySnapshot(t, reopened))
 
 	var version, retiredTables, legacyIndexes, legacyOwners, legacyValues int
+	var wrapperLogs, wrapperOwners, wrapperServices, wrapperValues int
+	var userLogs, userOwners, userServices, userValues int
 	require.NoError(t, reopened.QueryRow(schema.ReadVersionQuery).Scan(&version))
 	require.Equal(t, schema.Version, version)
 	require.NoError(t, reopened.QueryRow(`select count(*) from duckdb_tables()
@@ -175,6 +230,24 @@ func TestMigration028UpgradesBaselineStore(t *testing.T) {
 	require.Zero(t, legacyOwners)
 	require.NoError(t, reopened.QueryRow(`select count(*) from search_values where identity = 'legacy-val-id'`).Scan(&legacyValues))
 	require.Zero(t, legacyValues)
+
+	require.NoError(t, reopened.QueryRow(`select count(*) from logs where id = '99999999-9999-9999-9999-999999999999'::uuid`).Scan(&wrapperLogs))
+	require.Zero(t, wrapperLogs)
+	require.NoError(t, reopened.QueryRow(`select count(*) from search_owners where root_key = '99999999-9999-9999-9999-999999999999' or record_key like '88888888-8888-8888-8888-%'`).Scan(&wrapperOwners))
+	require.Zero(t, wrapperOwners)
+	require.NoError(t, reopened.QueryRow(`select count(*) from search_services where ref = 'svc-eval-wrapper'`).Scan(&wrapperServices))
+	require.Zero(t, wrapperServices)
+	require.NoError(t, reopened.QueryRow(`select count(*) from search_values where identity = 'wrapper-log-val'`).Scan(&wrapperValues))
+	require.Zero(t, wrapperValues)
+
+	require.NoError(t, reopened.QueryRow(`select count(*) from logs where id = '77777777-7777-7777-7777-777777777777'::uuid`).Scan(&userLogs))
+	require.Equal(t, 1, userLogs)
+	require.NoError(t, reopened.QueryRow(`select count(*) from search_owners where root_key = '77777777-7777-7777-7777-777777777777'`).Scan(&userOwners))
+	require.Equal(t, 1, userOwners)
+	require.NoError(t, reopened.QueryRow(`select count(*) from search_services where ref = 'svc-user-otlp'`).Scan(&userServices))
+	require.Equal(t, 1, userServices)
+	require.NoError(t, reopened.QueryRow(`select count(*) from search_values where identity = 'user-log-val'`).Scan(&userValues))
+	require.Equal(t, 1, userValues)
 
 	// Reopening an already-upgraded store must not replay migrations or fail.
 	secondOpen := newFileStore(t, path)

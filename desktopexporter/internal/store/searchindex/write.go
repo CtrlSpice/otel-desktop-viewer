@@ -39,6 +39,11 @@ func digest(parts ...string) string {
 }
 func jsonText(v any) string { b, _ := json.Marshal(v); return string(b) }
 
+func ownerFingerprint(o Object, identities []string) string {
+	sort.Strings(identities)
+	return digest(o.Signal, o.Owner, o.RootKey, o.RecordKey, o.ParentRef, o.ResourceRef, o.ScopeRef, strings.Join(identities, ""))
+}
+
 // Fingerprint returns the deterministic SHA-256 digest stored in search_owners
 // for o and its entries.
 func (o Object) Fingerprint() string {
@@ -56,8 +61,7 @@ func (o Object) Fingerprint() string {
 		}
 		identities = append(identities, pkey+vkey)
 	}
-	sort.Strings(identities)
-	return digest(o.Signal, o.Owner, o.RootKey, o.RecordKey, o.ParentRef, o.ResourceRef, o.ScopeRef, strings.Join(identities, ""))
+	return ownerFingerprint(o, identities)
 }
 
 func (o *Object) AddStrings(raw any) error {
@@ -114,6 +118,7 @@ func Write(ctx context.Context, exec Executor, objects []Object) error {
 		if !o.NewOwner && !immutableContext {
 			appendOnly = false
 		}
+		identities := make([]string, 0, len(o.Entries))
 		for _, e := range o.Entries {
 			path := jsonText(e.Path)
 			pkey := digest(o.Owner, path, e.Kind)
@@ -136,7 +141,7 @@ func Write(ctx context.Context, exec Executor, objects []Object) error {
 				key = fmt.Sprint(e.Path[0])
 			}
 			scope := o.Owner
-			if len(e.Path) > 0 && e.Path[0] == "metadata" {
+			if o.Owner == "metric" && len(e.Path) > 0 && e.Path[0] == "metadata" {
 				scope = "metadata"
 			}
 			paths[pkey] = []string{o.Owner, path, e.Kind, key, e.KeyText, scope, fmt.Sprint(e.Attribute)}
@@ -156,6 +161,7 @@ func Write(ctx context.Context, exec Executor, objects []Object) error {
 			linkRefs = append(linkRefs, o.Ref)
 			linkPaths = append(linkPaths, pkey)
 			linkValues = append(linkValues, vkey)
+			identities = append(identities, pkey+vkey)
 		}
 		refs = append(refs, o.Ref)
 		signals = append(signals, o.Signal)
@@ -165,7 +171,7 @@ func Write(ctx context.Context, exec Executor, objects []Object) error {
 		parents = append(parents, o.ParentRef)
 		resources = append(resources, o.ResourceRef)
 		scopes = append(scopes, o.ScopeRef)
-		fingerprints = append(fingerprints, o.Fingerprint())
+		fingerprints = append(fingerprints, ownerFingerprint(o, identities))
 	}
 	if appendOnly {
 		return writeNewOwners(ctx, exec, [][]string{refs, signals, owners, roots, records, parents, resources, scopes, fingerprints}, paths, values, linkRefs, linkPaths, linkValues)

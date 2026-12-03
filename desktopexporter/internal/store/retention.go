@@ -119,18 +119,25 @@ func (s *Store) enforceRound(ctx context.Context, maxBytes int64) (bool, error) 
 			return nil
 		}
 
-		if err := s.pruneOldestSpans(ctx, db); err != nil {
+		prunedSpans, err := s.pruneOldestSpans(ctx, db)
+		if err != nil {
 			return err
 		}
-		if err := s.pruneOldestLogs(ctx, db); err != nil {
+		prunedLogs, err := s.pruneOldestLogs(ctx, db)
+		if err != nil {
 			return err
 		}
-		if err := s.pruneOldestDatapoints(ctx, db); err != nil {
+		prunedPoints, err := s.pruneOldestDatapoints(ctx, db)
+		if err != nil {
 			return err
+		}
+		if !prunedSpans && !prunedLogs && !prunedPoints {
+			fits = true
+			return nil
 		}
 
-		// Checkpoint flushes the WAL and lets DuckDB reuse the freed blocks;
-		// without it the file/memory measurement would not move.
+		// Checkpoint flushes the WAL and lets DuckDB reuse the freed blocks.
+		// Without it the file/memory measurement would not move.
 		if _, err := db.ExecContext(ctx, `checkpoint`); err != nil {
 			return fmt.Errorf("EnforceRetention: %w: %w", ErrRetentionInternal, err)
 		}
@@ -154,40 +161,46 @@ func (s *Store) pruneCutoff(ctx context.Context, db *sql.DB, query string) (uint
 // owned events and links in the same transaction.
 //
 // Owned attributes and context are removed with their rows.
-func (s *Store) pruneOldestSpans(ctx context.Context, db *sql.DB) error {
+func (s *Store) pruneOldestSpans(ctx context.Context, db *sql.DB) (bool, error) {
 	cutoff, ok, err := s.pruneCutoff(ctx, db, `select quantile_disc(start_time, ?) from spans`)
 	if err != nil || !ok {
-		return err
+		return false, err
 	}
-	return nested.Mutate(ctx, db, `delete from spans where start_time <= ?::ubigint`, fmt.Sprint(cutoff))
+	if err := nested.Mutate(ctx, db, `delete from spans where start_time <= ?::ubigint`, fmt.Sprint(cutoff)); err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 // pruneOldestLogs deletes the oldest fraction of logs. Attributes are swept
 // separately, for the reason given on pruneOldestSpans.
-// Logs may arrive with timestamp = 0 (unset); observed_timestamp is the
-// fallback, mirroring how GetStats computes lastReceived.
-func (s *Store) pruneOldestLogs(ctx context.Context, db *sql.DB) error {
+// Logs may arrive with timestamp = 0 (unset), using observed_timestamp as the
+// fallback to mirror how GetStats computes lastReceived.
+func (s *Store) pruneOldestLogs(ctx context.Context, db *sql.DB) (bool, error) {
 	const logTime = `coalesce(nullif(timestamp, 0), observed_timestamp)`
 
 	cutoff, ok, err := s.pruneCutoff(ctx, db,
 		`select quantile_disc(`+logTime+`, ?) from logs`)
 	if err != nil || !ok {
-		return err
+		return false, err
 	}
 
 	if err := ingest.DeleteLogs(ctx, db, `delete from logs where `+logTime+` <= (select unnest(?::ubigint[]))`, []uint64{cutoff}); err != nil {
-		return fmt.Errorf("pruneOldestLogs: %w: %w", ErrRetentionInternal, err)
+		return false, fmt.Errorf("pruneOldestLogs: %w: %w", ErrRetentionInternal, err)
 	}
-	return nil
+	return true, nil
 }
 
 // pruneOldestDatapoints deletes the oldest fraction of datapoints with their
 // exemplars. Generated Metric and series identity rows remain so reingestion
 // resolves the same database-local IDs.
-func (s *Store) pruneOldestDatapoints(ctx context.Context, db *sql.DB) error {
+func (s *Store) pruneOldestDatapoints(ctx context.Context, db *sql.DB) (bool, error) {
 	cutoff, ok, err := s.pruneCutoff(ctx, db, `select quantile_disc(timestamp, ?) from metric_datapoints`)
 	if err != nil || !ok {
-		return err
+		return false, err
 	}
-	return nested.PrunePoints(ctx, db, cutoff)
+	if err := nested.PrunePoints(ctx, db, cutoff); err != nil {
+		return false, err
+	}
+	return true, nil
 }

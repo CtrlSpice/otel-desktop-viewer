@@ -134,15 +134,15 @@ release:
     run in one transaction. Unsupported versions or invalid schema metadata stop
     startup without resetting the database.
 
-    **This release uses schema 27, the automatic-upgrade baseline.** It includes no
-    production migration steps. Pre-27 databases and databases newer than schema 27
-    cannot open. To keep viewing an older database, use its original binary.
-    Start this release with a new `--db` path to keep an older file intact.
-    Without `--db`, the viewer stores managed sessions in your app-data directory
-    (starting with `current.duckdb` and a `2GB` default size cap).
+    **This release uses schema 28.** Automatic forward upgrades run from baseline
+    schema 27. Pre-27 databases and databases newer than schema 28 cannot open. To
+    keep viewing an older database, use its original binary. Start this release with
+    a new `--db` path to keep an older file intact. Without `--db`, the viewer stores
+    managed sessions in your app-data directory (starting with `current.duckdb` and a
+    `2GB` default size cap).
 
     Public releases exclude Evals. Source builds can include it with
-    `make build EVALS=1`; both variants use the same schema.
+    `make build EVALS=1`, and both variants use the same schema.
 
   footer: >-
     ---

@@ -148,6 +148,8 @@ func TestCatalogueProductionBoundariesRollbackRetryAndReopen(t *testing.T) {
 		return nil
 	}))
 	require.Equal(t, 1, ftsSummaryCount(t, s, "span", ftsAnd("alpha")))
+	notAlpha := &search.QueryNode{Type: "text", Query: &search.Query{FieldOperator: "NOT CONTAINS", Value: "alpha"}}
+	require.Equal(t, 1, ftsSummaryCount(t, s, "span", notAlpha), "NOT CONTAINS excludes a span when any child event matches")
 	require.Zero(t, ftsSummaryCount(t, s, "span", ftsAnd("alpha", "beta")), "two different events cannot satisfy free-text AND")
 	require.Equal(t, 1, ftsSummaryCount(t, s, "span", ftsAnd("rootword", "alpha")))
 	require.Zero(t, ftsSummaryCount(t, s, "span", ftsAnd("alph")), "untargeted text is token search, not substring search")

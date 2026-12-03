@@ -32,9 +32,26 @@ func DeleteExperiments(ctx context.Context, db *sql.DB, experimentIDs []string) 
 	return mutateEvals(ctx, db, `delete from eval_records where id in (select id from uuid_list(?))`, cleaned)
 }
 
-// Clear deletes all stored Experiments and their search catalogue entries.
+// Clear deletes all stored Experiments, their search catalogue entries, and Evals ingestion rejections.
 func Clear(ctx context.Context, db *sql.DB) error {
-	return mutateEvals(ctx, db, `truncate table eval_records`)
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("%w: %w", ErrEvalsDeleteInternal, err)
+	}
+	defer tx.Rollback()
+	if _, err := tx.ExecContext(ctx, `truncate table eval_records`); err != nil {
+		return fmt.Errorf("%w: %w", ErrEvalsDeleteInternal, err)
+	}
+	if _, err := tx.ExecContext(ctx, `delete from ingest_rejections where signal = ?`, RejectionSignal); err != nil {
+		return fmt.Errorf("%w: %w", ErrEvalsDeleteInternal, err)
+	}
+	if err := searchindex.CollectGarbage(ctx, tx); err != nil {
+		return fmt.Errorf("%w: %w", ErrEvalsDeleteInternal, err)
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("%w: %w", ErrEvalsDeleteInternal, err)
+	}
+	return nil
 }
 
 func mutateEvals(ctx context.Context, db *sql.DB, query string, args ...any) error {

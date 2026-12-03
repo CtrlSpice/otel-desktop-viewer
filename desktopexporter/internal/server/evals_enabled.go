@@ -2,16 +2,7 @@
 
 package server
 
-import (
-	"net/http"
-
-	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store"
-)
-
-type evalServer struct{}
-
-func newEvalServer(*store.Store, string, int) evalServer { return evalServer{} }
-func (*Server) closeEvals()                              {}
+import "net/http"
 
 func (*Server) registerEvals(mux *http.ServeMux, spa http.Handler) {
 	mux.Handle("/evals", spa)

@@ -57,7 +57,7 @@ func (field *FieldDefinition) Reference(defaultOwner string) (FieldReference, er
 	owner, name := defaultOwner, field.Name
 	if prefix, suffix, found := strings.Cut(name, "."); found {
 		switch prefix {
-		case "resource", "scope", "event", "link", "result":
+		case "resource", "scope", "event", "link", "case", "result", "grade", "step":
 			owner, name = prefix, suffix
 		}
 	}

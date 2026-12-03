@@ -30,8 +30,18 @@ test('findForbiddenGoDependencies and findForbiddenBuildInfo flag Evals or OpenF
     '/internal/server/evals'
   )
   assert.equal(
+    findForbiddenGoDependencies(
+      'github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/evals/subpkg\n'
+    ),
+    '/internal/store/evals/'
+  )
+  assert.equal(
     findForbiddenGoDependencies('modernc.org/sqlite\n'),
-    'modernc.org/sqlite'
+    'modernc.org/'
+  )
+  assert.equal(
+    findForbiddenGoDependencies('modernc.org/libc\n'),
+    'modernc.org/'
   )
   assert.equal(
     findForbiddenBuildInfo(
@@ -49,7 +59,13 @@ test('findForbiddenGoDependencies and findForbiddenBuildInfo flag Evals or OpenF
     findForbiddenBuildInfo(
       '\tbuild\t-tags=\n\tdep\tmodernc.org/sqlite\tv1.37.0\n'
     ),
-    '\tdep\tmodernc.org/sqlite'
+    '\tdep\tmodernc.org/'
+  )
+  assert.equal(
+    findForbiddenBuildInfo(
+      '\tbuild\t-tags=\n\tdep\tmodernc.org/libc\tv1.75.7\n'
+    ),
+    '\tdep\tmodernc.org/'
   )
   assert.equal(
     findForbiddenBuildInfo(

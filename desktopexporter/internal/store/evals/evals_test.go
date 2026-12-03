@@ -3,13 +3,17 @@
 package evals_test
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"database/sql/driver"
 	"encoding/json"
+	"io/fs"
 	"math"
 	"os"
 	"path/filepath"
+	"runtime"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -26,6 +30,7 @@ import (
 	"go.opentelemetry.io/collector/pdata/pcommon"
 	"go.opentelemetry.io/collector/pdata/ptrace"
 	"go.uber.org/zap"
+	"modernc.org/sqlite"
 )
 
 func ptr[T any](v T) *T { return &v }
@@ -40,20 +45,27 @@ func TestDeterministicIdentitiesAndTraceNormalization(t *testing.T) {
 	assert.Equal(t, idA, idB)
 	assert.NotEqual(t, idA, idC)
 
-	// Case ID skips numeric row positions so shared Cases match across runners.
+	// Case ID ignores CaseInput.Ordinal, normalizes whitespace-only source IDs to nil,
+	// and preserves distinct numeric task IDs ("1001" vs "1002") even when Input matches.
 	inVal := evals.StringValue("What is 6 * 7?")
 	targetVal := evals.Int64Value(42)
-	caseRow0, err := evals.CaseID(ptr("0"), inVal, targetVal)
-	require.NoError(t, err)
-	caseRow99, err := evals.CaseID(ptr("99"), inVal, targetVal)
-	require.NoError(t, err)
 	caseAbsent, err := evals.CaseID(nil, inVal, targetVal)
+	require.NoError(t, err)
+	caseBlank, err := evals.CaseID(ptr("   "), inVal, targetVal)
+	require.NoError(t, err)
+	case1001, err := evals.CaseID(ptr("1001"), inVal, targetVal)
+	require.NoError(t, err)
+	case1002, err := evals.CaseID(ptr("1002"), inVal, targetVal)
 	require.NoError(t, err)
 	caseNamed, err := evals.CaseID(ptr("math/6x7"), inVal, targetVal)
 	require.NoError(t, err)
-	assert.Equal(t, caseAbsent, caseRow0)
-	assert.Equal(t, caseRow0, caseRow99)
+	assert.Equal(t, caseAbsent, caseBlank)
+	assert.NotEqual(t, caseAbsent, case1001)
+	assert.NotEqual(t, case1001, case1002)
 	assert.NotEqual(t, caseAbsent, caseNamed)
+	assert.Nil(t, evals.CleanOptionalID(nil))
+	assert.Nil(t, evals.CleanOptionalID(ptr(" \t ")))
+	assert.Equal(t, "1001", *evals.CleanOptionalID(ptr(" 1001 ")))
 
 	// Unrecorded vs explicit null vs JSON-looking string vs object stay distinct.
 	cUnrecorded, err := evals.CaseID(nil, evals.Unrecorded(), evals.Unrecorded())
@@ -113,7 +125,8 @@ func TestIngestViewsTypesNullSemanticsAndRedaction(t *testing.T) {
 	redactor, err := redaction.WithCustomRules([]string{`^internal_token$`}, []string{`CORP-[0-9]{4}`})
 	require.NoError(t, err)
 
-	openAIKey := "sk-proj-" + strings.Repeat("xK9_", 24)
+	openAIKeyA := "sk-proj-" + strings.Repeat("aA1_", 24)
+	openAIKeyB := "sk-proj-" + strings.Repeat("bB2_", 24)
 	batch := evals.ExperimentBatch{
 		Evaluation:        "Checkout Agent Suite",
 		Name:              "GPT-5 Baseline",
@@ -129,27 +142,35 @@ func TestIngestViewsTypesNullSemanticsAndRedaction(t *testing.T) {
 		Config: evals.MapValue(map[string]evals.Value{
 			"api_key":        evals.StringValue("should-mask-key"),
 			"internal_token": evals.StringValue("custom-key-secret"),
+			openAIKeyA:       evals.StringValue("first-secret-key-entry"),
+			openAIKeyB:       evals.StringValue("second-secret-key-entry"),
+			"secret_bytes":   evals.BytesValue([]byte("raw " + openAIKeyA + " end")),
+			"binary_bytes":   evals.BytesValue([]byte{0x00, 0xff}),
 			"nested": evals.MapValue(map[string]evals.Value{
 				"badge": evals.StringValue("ticket CORP-4242"),
 			}),
 		}),
-		// Planned unrun Case (must be retained alongside executed Case).
+		Metadata: evals.MapValue(map[string]evals.Value{
+			"suite_env": evals.StringValue("staging"),
+		}),
+		// Planned unrun Case (must be retained alongside executed Cases).
 		Cases: []evals.CaseInput{
 			{
 				SourceCaseID: ptr("planned-unrun"),
-				Ordinal:      ptr(uint64(1)),
+				Ordinal:      ptr(uint64(2)),
 				Name:         ptr("Unrun refund edge case"),
 				Input:        evals.StringValue(`{"json_looking":"stay_string"}`),
 				Target:       evals.Unrecorded(),
+				Metadata:     evals.MapValue(map[string]evals.Value{"case_tier": evals.StringValue("smoke")}),
 			},
 		},
 		Results: []evals.ResultInput{
 			{
 				Case: evals.CaseInput{
-					SourceCaseID: ptr("0"),
+					SourceCaseID: ptr("   "),
 					Ordinal:      ptr(uint64(0)),
-					Name:         ptr("Lookup order total"),
-					Input:        evals.StringValue("Find order with " + openAIKey),
+					Name:         ptr("Lookup order total A"),
+					Input:        evals.StringValue("Find order with " + openAIKeyA),
 					Target:       evals.NullValue(),
 				},
 				Ordinal:      ptr(uint64(0)),
@@ -168,7 +189,7 @@ func TestIngestViewsTypesNullSemanticsAndRedaction(t *testing.T) {
 						Grader:      ptr("exact_match"),
 						Passed:      ptr(true),
 						Score:       ptr(1.0),
-						Explanation: ptr("Matched target without leaking " + openAIKey),
+						Explanation: ptr("Matched target without leaking " + openAIKeyA),
 					},
 				},
 				Steps: []evals.StepInput{
@@ -184,51 +205,69 @@ func TestIngestViewsTypesNullSemanticsAndRedaction(t *testing.T) {
 					},
 				},
 			},
+			// Distinct secret prompt with no SourceCaseID must not collide with the first Case.
+			{
+				Case: evals.CaseInput{
+					Ordinal: ptr(uint64(1)),
+					Name:    ptr("Lookup order total B"),
+					Input:   evals.StringValue("Find order with " + openAIKeyB),
+					Target:  evals.NullValue(),
+				},
+				Ordinal: ptr(uint64(1)),
+				Status:  ptr("pass"),
+				Output:  evals.StringValue("second output"),
+			},
 		},
 	}
 
 	out, err := evals.IngestExperiment(ctx, st, batch, redactor)
 	require.NoError(t, err)
 	assert.Equal(t, 1, out.WrittenRecords)
-	assert.Equal(t, 1, out.WrittenResults)
+	assert.Equal(t, 2, out.WrittenResults)
 	assert.Zero(t, out.RejectedResults)
 
 	require.NoError(t, st.WithDBRead(func(db *sql.DB) error {
-		// Experiment view: all-zero trace_id/span_id normalized to NULL, explicit 0.0 cost preserved,
-		// secrets masked while nested map structure stays a map.
-		var sourcePath, apiKeyMask, internalMask, nestedKind, badgeText string
-		var traceNull, spanNull, metaNull bool
+		var sourcePath, apiKeyMask, internalMask, keyMask1, keyMask2, nestedKind, badgeText string
+		var secretBlob, binaryBlob []byte
+		var traceNull, spanNull bool
 		var expCost float64
 		err := db.QueryRow(`select
 			source_path,
 			config['api_key']::varchar,
 			config['internal_token']::varchar,
+			config['**** (1)']::varchar,
+			config['**** (2)']::varchar,
+			config['secret_bytes']::blob,
+			config['binary_bytes']::blob,
 			otel_value_kind(config['nested']),
 			config['nested']['badge']::varchar,
 			trace_id is null,
 			span_id is null,
-			metadata is null,
 			cost
 		from eval_experiments`).Scan(
-			&sourcePath, &apiKeyMask, &internalMask, &nestedKind, &badgeText,
-			&traceNull, &spanNull, &metaNull, &expCost,
+			&sourcePath, &apiKeyMask, &internalMask, &keyMask1, &keyMask2,
+			&secretBlob, &binaryBlob, &nestedKind, &badgeText,
+			&traceNull, &spanNull, &expCost,
 		)
 		require.NoError(t, err)
 		assert.Equal(t, "****localhost:5432/evals", sourcePath)
 		assert.Equal(t, "****", apiKeyMask)
 		assert.Equal(t, "****", internalMask)
+		assert.Equal(t, "first-secret-key-entry", keyMask1)
+		assert.Equal(t, "second-secret-key-entry", keyMask2)
+		assert.Equal(t, []byte("raw **** end"), secretBlob)
+		assert.True(t, bytes.Equal([]byte{0x00, 0xff}, binaryBlob))
 		assert.Equal(t, "map", nestedKind)
 		assert.Equal(t, "ticket ****", badgeText)
 		assert.True(t, traceNull)
 		assert.True(t, spanNull)
-		assert.True(t, metaNull)
 		assert.Equal(t, 0.0, expCost)
 
-		// Cases view: both planned unrun Case and executed Case exist, JSON-looking string stays VARCHAR,
-		// unrecorded target is SQL NULL while recorded NullValue is non-null empty Variant, numeric "0" ID was skipped.
-		var caseCount int
-		require.NoError(t, db.QueryRow(`select count(*) from eval_cases`).Scan(&caseCount))
-		assert.Equal(t, 2, caseCount)
+		// Planned Case plus both distinct secret Cases survive without colliding (3 total).
+		var caseCount, unnamedCount int
+		require.NoError(t, db.QueryRow(`select count(*), count(*) filter (where source_case_id is null) from eval_cases`).Scan(&caseCount, &unnamedCount))
+		assert.Equal(t, 3, caseCount)
+		assert.Equal(t, 2, unnamedCount)
 
 		var plannedInputType string
 		var plannedTargetNull bool
@@ -238,18 +277,23 @@ func TestIngestViewsTypesNullSemanticsAndRedaction(t *testing.T) {
 		assert.True(t, plannedTargetNull)
 
 		var execInputText, execTargetKind string
-		var execSourceCaseNull bool
-		require.NoError(t, db.QueryRow(`select source_case_id is null, input::varchar, otel_value_kind(target)
-			from eval_cases where source_case_id is null`).Scan(&execSourceCaseNull, &execInputText, &execTargetKind))
-		assert.True(t, execSourceCaseNull)
+		require.NoError(t, db.QueryRow(`select input::varchar, otel_value_kind(target)
+			from eval_cases where source_case_id is null order by ordinal limit 1`).Scan(&execInputText, &execTargetKind))
 		assert.Equal(t, "Find order with ****", execInputText)
 		assert.Equal(t, "empty", execTargetKind)
+
+		// Experiment and Case metadata keep their own attribute_scope instead of OTLP metric 'metadata'.
+		var expMetaScope, caseMetaScope string
+		require.NoError(t, db.QueryRow(`select attribute_scope from search_paths where owner = 'experiment' and key = 'suite_env'`).Scan(&expMetaScope))
+		require.NoError(t, db.QueryRow(`select attribute_scope from search_paths where owner = 'case' and key = 'case_tier'`).Scan(&caseMetaScope))
+		assert.Equal(t, "experiment", expMetaScope)
+		assert.Equal(t, "case", caseMetaScope)
 
 		// Results view: empty array preserved as array, trace_id and span_id preserved.
 		var outKind, traceStr string
 		var spanVal uint64
 		require.NoError(t, db.QueryRow(`select otel_value_kind(output), trace_id::varchar, span_id
-			from eval_results`).Scan(&outKind, &traceStr, &spanVal))
+			from eval_results where ordinal = 0`).Scan(&outKind, &traceStr, &spanVal))
 		assert.Equal(t, "array", outKind)
 		assert.Equal(t, "11111111-2222-3333-4444-555566667777", traceStr)
 		assert.Equal(t, uint64(255), spanVal)
@@ -265,10 +309,11 @@ func TestIngestViewsTypesNullSemanticsAndRedaction(t *testing.T) {
 		assert.Equal(t, "9007199254740993", exactOrderID)
 		assert.Equal(t, "ok ****", stepOutput)
 
-		// Search values table must contain zero unredacted secret substrings.
+		// Search paths and values must contain zero unredacted secret substrings.
 		var leaked int
-		require.NoError(t, db.QueryRow(`select count(*) from search_values
-			where value like '%sk-proj-%' or value like '%topsecret%' or value like '%CORP-%'`).Scan(&leaked))
+		require.NoError(t, db.QueryRow(`select
+			(select count(*) from search_values where value like '%sk-proj-%' or value like '%topsecret%' or value like '%CORP-%') +
+			(select count(*) from search_paths where key like '%sk-proj-%' or key_text like '%sk-proj-%')`).Scan(&leaked))
 		assert.Zero(t, leaked)
 		return nil
 	}))
@@ -338,7 +383,7 @@ func TestSummaryOnlyExperimentDeduplicationAndGradedRevisions(t *testing.T) {
 	assert.Zero(t, dupOut.WrittenRecords)
 	assert.Equal(t, 2, dupOut.SkippedUnchanged)
 
-	// Update only case-b with final grade, replacing g-b-old with g-b-final.
+	// Update only case-b with final grade, replacing g-b-old with g-b-final while chunk 1 survives for case-a.
 	gradedBatch.Results[1].Status = ptr("fail")
 	gradedBatch.Results[1].Grades = []evals.GradeInput{
 		{SourceGradeID: ptr("g-b-final"), Name: ptr("llm_judge"), Score: ptr(0.0), Passed: ptr(false), Explanation: ptr("finalverdict")},
@@ -350,7 +395,7 @@ func TestSummaryOnlyExperimentDeduplicationAndGradedRevisions(t *testing.T) {
 	assert.Equal(t, 1, revOut.SkippedUnchanged)
 
 	require.NoError(t, st.WithDBRead(func(db *sql.DB) error {
-		var resultCount, summaryGrades, resultGrades, obsoleteGrades, obsoleteValues int
+		var resultCount, summaryGrades, resultGrades, obsoleteGrades, physicalObsoleteGrades, obsoleteValues int
 		require.NoError(t, db.QueryRow(`select count(*) from eval_results where experiment_id = ?::uuid`,
 			ingest.FormatUUID(revOut.ExperimentID)).Scan(&resultCount))
 		assert.Equal(t, 2, resultCount)
@@ -361,8 +406,182 @@ func TestSummaryOnlyExperimentDeduplicationAndGradedRevisions(t *testing.T) {
 		assert.Equal(t, 2, resultGrades)
 		require.NoError(t, db.QueryRow(`select count(*) from eval_grades where source_grade_id = 'g-b-old'`).Scan(&obsoleteGrades))
 		assert.Zero(t, obsoleteGrades)
+		require.NoError(t, db.QueryRow(`select count(*) from (select unnest(grades) as g from eval_records where id = ?::uuid)
+			where g.source_grade_id = 'g-b-old' or g.explanation = 'obsoletetoken'`,
+			ingest.FormatUUID(revOut.ExperimentID)).Scan(&physicalObsoleteGrades))
+		assert.Zero(t, physicalObsoleteGrades, "superseded grade payloads must be stripped from surviving older eval_records chunks")
 		require.NoError(t, db.QueryRow(`select count(*) from search_values where value = 'obsoletetoken'`).Scan(&obsoleteValues))
 		assert.Zero(t, obsoleteValues, "superseded grade postings and values must be garbage-collected")
+		return nil
+	}))
+}
+
+func TestIncrementalBatchInheritanceAndObservedTimestampUpdates(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	st, err := store.NewStore(ctx, "", zap.NewNop())
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, st.Close()) })
+
+	initial := evals.ExperimentBatch{
+		Evaluation:        "Incremental Suite",
+		Name:              "Run Alpha",
+		Source:            "jsonl",
+		SourceEvalID:      ptr("inc-alpha"),
+		SourcePath:        ptr("/runs/alpha.jsonl"),
+		Config:            evals.MapValue(map[string]evals.Value{"temperature": evals.Float64Value(0.2)}),
+		Metadata:          evals.MapValue(map[string]evals.Value{"commit": evals.StringValue("abc1234")}),
+		ObservedTimestamp: 1_000,
+		StartTime:         ptr(uint64(100)),
+		EndTime:           ptr(uint64(500)),
+		Duration:          ptr(uint64(400)),
+		InputTokens:       ptr(uint64(10)),
+		OutputTokens:      ptr(uint64(20)),
+		TotalTokens:       ptr(uint64(30)),
+		Cost:              ptr(0.05),
+		CostCurrency:      ptr("USD"),
+		TraceID:           ptr("11111111222233334444555566667777"),
+		SpanID:            ptr(uint64(77)),
+		SummaryGrades: []evals.GradeInput{
+			{SourceGradeID: ptr("sg-1"), Name: ptr("overall"), Score: ptr(0.9), ObservedTimestamp: ptr(uint64(1_100))},
+		},
+		Results: []evals.ResultInput{
+			{
+				Case: evals.CaseInput{
+					SourceCaseID: ptr("1001"),
+					Ordinal:      ptr(uint64(0)),
+					Name:         ptr("Rich Case One"),
+					Input:        evals.StringValue("shared prompt"),
+					Metadata:     evals.MapValue(map[string]evals.Value{"tier": evals.StringValue("gold")}),
+				},
+				SourceResultID:    ptr("res-1"),
+				Status:            ptr("running"),
+				Output:            evals.StringValue("draft"),
+				ObservedTimestamp: ptr(uint64(1_200)),
+				Grades: []evals.GradeInput{
+					{SourceGradeID: ptr("rg-1"), Name: ptr("judge"), Score: ptr(0.5), ObservedTimestamp: ptr(uint64(1_300))},
+				},
+				Steps: []evals.StepInput{
+					{SourceStepID: ptr("st-1"), Kind: ptr("tool"), Name: ptr("search"), ObservedTimestamp: ptr(uint64(1_400))},
+				},
+			},
+		},
+	}
+
+	out1, err := evals.IngestExperiment(ctx, st, initial, nil)
+	require.NoError(t, err)
+	assert.Equal(t, 1, out1.WrittenRecords)
+
+	// Re-importing with ObservedTimestamp: 0 inherits stored observed_timestamp and writes 0 rows.
+	zeroObsDup := initial
+	zeroObsDup.ObservedTimestamp = 0
+	dupOut, err := evals.IngestExperiment(ctx, st, zeroObsDup, nil)
+	require.NoError(t, err)
+	assert.Zero(t, dupOut.WrittenRecords)
+	assert.Equal(t, 1, dupOut.SkippedUnchanged)
+
+	// Incremental Result batch omits Experiment header fields, SummaryGrades, and Case enrichment fields,
+	// and adds numeric SourceCaseID "1002" sharing the same Input text.
+	incremental := evals.ExperimentBatch{
+		Evaluation:   "Incremental Suite",
+		Name:         "Run Alpha",
+		Source:       "jsonl",
+		SourceEvalID: ptr("inc-alpha"),
+		Results: []evals.ResultInput{
+			{
+				Case: evals.CaseInput{
+					SourceCaseID: ptr("1001"),
+					Input:        evals.StringValue("shared prompt"),
+				},
+				SourceResultID:    ptr("res-1"),
+				Status:            ptr("pass"),
+				Output:            evals.StringValue("final"),
+				ObservedTimestamp: ptr(uint64(2_200)),
+				Grades: []evals.GradeInput{
+					{SourceGradeID: ptr("rg-1"), Name: ptr("judge"), Score: ptr(0.5), ObservedTimestamp: ptr(uint64(2_300))},
+				},
+				Steps: []evals.StepInput{
+					{SourceStepID: ptr("st-1"), Kind: ptr("tool"), Name: ptr("search"), ObservedTimestamp: ptr(uint64(2_400))},
+				},
+			},
+			{
+				Case: evals.CaseInput{
+					SourceCaseID: ptr("1002"),
+					Ordinal:      ptr(uint64(1)),
+					Name:         ptr("Rich Case Two"),
+					Input:        evals.StringValue("shared prompt"),
+				},
+				SourceResultID: ptr("res-2"),
+				Status:         ptr("pass"),
+				Output:         evals.StringValue("second result"),
+			},
+		},
+	}
+	incOut, err := evals.IngestExperiment(ctx, st, incremental, nil)
+	require.NoError(t, err)
+	assert.Equal(t, 1, incOut.WrittenRecords)
+	assert.Equal(t, 2, incOut.WrittenResults)
+
+	// Explicit Experiment ObservedTimestamp update writes a new header revision.
+	obsUpdate := evals.ExperimentBatch{
+		Evaluation:        "Incremental Suite",
+		Name:              "Run Alpha",
+		Source:            "jsonl",
+		SourceEvalID:      ptr("inc-alpha"),
+		ObservedTimestamp: 9_999,
+	}
+	obsOut, err := evals.IngestExperiment(ctx, st, obsUpdate, nil)
+	require.NoError(t, err)
+	assert.Equal(t, 1, obsOut.WrittenRecords)
+
+	require.NoError(t, st.WithDBRead(func(db *sql.DB) error {
+		var srcPath, commitTag, currency, traceStr string
+		var temp, cost float64
+		var expObs, startT, endT, dur, inTok, outTok, totTok, spanVal uint64
+		require.NoError(t, db.QueryRow(`select
+			source_path, config['temperature']::double, metadata['commit']::varchar,
+			observed_timestamp, start_time, end_time, duration,
+			input_tokens, output_tokens, total_tokens, cost, cost_currency, trace_id::varchar, span_id
+			from eval_experiments where id = ?::uuid`, ingest.FormatUUID(out1.ExperimentID)).Scan(
+			&srcPath, &temp, &commitTag, &expObs, &startT, &endT, &dur,
+			&inTok, &outTok, &totTok, &cost, &currency, &traceStr, &spanVal,
+		))
+		assert.Equal(t, "/runs/alpha.jsonl", srcPath)
+		assert.Equal(t, 0.2, temp)
+		assert.Equal(t, "abc1234", commitTag)
+		assert.Equal(t, uint64(9_999), expObs)
+		assert.Equal(t, uint64(100), startT)
+		assert.Equal(t, uint64(500), endT)
+		assert.Equal(t, uint64(400), dur)
+		assert.Equal(t, uint64(10), inTok)
+		assert.Equal(t, uint64(20), outTok)
+		assert.Equal(t, uint64(30), totTok)
+		assert.Equal(t, 0.05, cost)
+		assert.Equal(t, "USD", currency)
+		assert.Equal(t, "11111111-2222-3333-4444-555566667777", traceStr)
+		assert.Equal(t, uint64(77), spanVal)
+
+		var summaryCount, caseCount int
+		require.NoError(t, db.QueryRow(`select count(*) from eval_grades where target_kind = 'experiment'`).Scan(&summaryCount))
+		assert.Equal(t, 1, summaryCount, "omitted SummaryGrades must inherit stored summary grades")
+		require.NoError(t, db.QueryRow(`select count(*) from eval_cases`).Scan(&caseCount))
+		assert.Equal(t, 2, caseCount, "numeric task IDs 1001 and 1002 must stay distinct")
+
+		var c1Name, c1Tier string
+		var c1Ord uint64
+		require.NoError(t, db.QueryRow(`select ordinal, name, metadata['tier']::varchar
+			from eval_cases where source_case_id = '1001'`).Scan(&c1Ord, &c1Name, &c1Tier))
+		assert.Equal(t, uint64(0), c1Ord)
+		assert.Equal(t, "Rich Case One", c1Name)
+		assert.Equal(t, "gold", c1Tier)
+
+		var resObs, gradeObs, stepObs uint64
+		require.NoError(t, db.QueryRow(`select observed_timestamp from eval_results where source_result_id = 'res-1'`).Scan(&resObs))
+		require.NoError(t, db.QueryRow(`select observed_timestamp from eval_grades where source_grade_id = 'rg-1'`).Scan(&gradeObs))
+		require.NoError(t, db.QueryRow(`select observed_timestamp from eval_steps where source_step_id = 'st-1'`).Scan(&stepObs))
+		assert.Equal(t, uint64(2_200), resObs)
+		assert.Equal(t, uint64(2_300), gradeObs)
+		assert.Equal(t, uint64(2_400), stepObs)
 		return nil
 	}))
 }
@@ -411,6 +630,13 @@ func TestContainerFailureAndRowBisectionIntoIngestRejections(t *testing.T) {
 	assert.Equal(t, 2, out.WrittenResults)
 	assert.Equal(t, 1, out.RejectedResults)
 
+	// Record one OTLP traces rejection so evals.Clear can verify signal isolation.
+	require.NoError(t, st.WithConn(func(conn driver.Conn) error {
+		return ingest.RecordRejections(ctx, conn, []ingest.RejectionRecord{
+			{Signal: "traces", Kind: "span_refused", Count: 1},
+		})
+	}))
+
 	require.NoError(t, st.WithDBRead(func(db *sql.DB) error {
 		var storedResults int
 		require.NoError(t, db.QueryRow(`select count(*) from eval_results`).Scan(&storedResults))
@@ -427,15 +653,29 @@ func TestContainerFailureAndRowBisectionIntoIngestRejections(t *testing.T) {
 			} `json:"rejections"`
 		}
 		require.NoError(t, json.Unmarshal(raw, &parsed))
-		require.Len(t, parsed.Rejections, 2)
+		require.Len(t, parsed.Rejections, 3)
 		byKind := map[string]uint64{}
 		for _, r := range parsed.Rejections {
-			assert.Equal(t, "evals", r.Signal)
-			assert.Empty(t, r.Samples)
 			byKind[r.Kind] = r.Occurrences
 		}
 		assert.Equal(t, uint64(1), byKind[evals.KindContainerInvalid])
 		assert.Equal(t, uint64(1), byKind[evals.KindEvalRefused])
+		assert.Equal(t, uint64(1), byKind["span_refused"])
+		return nil
+	}))
+
+	// evals.Clear wipes stored Experiments, catalogue entries, and evals rejections while keeping OTLP rejections.
+	require.NoError(t, st.WithDBWrite(func(db *sql.DB) error {
+		return evals.Clear(ctx, db)
+	}))
+	require.NoError(t, st.WithDBRead(func(db *sql.DB) error {
+		var evalRows, evalRej, traceRej int
+		require.NoError(t, db.QueryRow(`select count(*) from eval_records`).Scan(&evalRows))
+		require.NoError(t, db.QueryRow(`select count(*) from ingest_rejections where signal = 'evals'`).Scan(&evalRej))
+		require.NoError(t, db.QueryRow(`select count(*) from ingest_rejections where signal = 'traces'`).Scan(&traceRej))
+		assert.Zero(t, evalRows)
+		assert.Zero(t, evalRej)
+		assert.Equal(t, 1, traceRej)
 		return nil
 	}))
 }
@@ -447,7 +687,7 @@ func TestSearchIsolationRetentionPreservationAndManualDeletion(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, st.Close()) })
 
-	// Ingest one OTLP span and one Eval Experiment.
+	// Ingest one OTLP span and one Eval Experiment with two sibling Results.
 	td := ptrace.NewTraces()
 	sp := td.ResourceSpans().AppendEmpty().ScopeSpans().AppendEmpty().Spans().AppendEmpty()
 	sp.SetTraceID(pcommon.TraceID{15: 7})
@@ -469,16 +709,59 @@ func TestSearchIsolationRetentionPreservationAndManualDeletion(t *testing.T) {
 		Metadata: evals.MapValue(map[string]evals.Value{
 			"eval_only_attr": evals.StringValue("uniqueword"),
 		}),
+		SummaryGrades: []evals.GradeInput{
+			{Name: ptr("suite_gate"), Passed: ptr(true), Explanation: ptr("summaryverdict")},
+		},
 		Results: []evals.ResultInput{
 			{
 				Case:   evals.CaseInput{SourceCaseID: ptr("c1"), Input: evals.StringValue("prompttext")},
 				Output: evals.StringValue("needleoutput"),
+				Grades: []evals.GradeInput{
+					{Name: ptr("rubric"), Passed: ptr(true), Explanation: ptr("gradealpha")},
+				},
+				Steps: []evals.StepInput{
+					{Kind: ptr("tool"), Name: ptr("lookup"), Output: evals.StringValue("stepalpha")},
+				},
+			},
+			{
+				Case:   evals.CaseInput{SourceCaseID: ptr("c2"), Input: evals.StringValue("otherprompt")},
+				Output: evals.StringValue("otheroutput"),
+				Grades: []evals.GradeInput{
+					{Name: ptr("rubric"), Passed: ptr(false), Explanation: ptr("gradebeta")},
+				},
+				Steps: []evals.StepInput{
+					{Kind: ptr("llm"), Name: ptr("draft"), Output: evals.StringValue("stepbeta")},
+				},
 			},
 		},
 	}, nil)
 	require.NoError(t, err)
 
-	// Unscoped OTLP discovery excludes Evals attributes, while Signal="evals" discovers them.
+	evalMapper := search.Resolver("experiment", map[string]search.ValueOwner{
+		"experiment": {},
+		"case":       {Correlation: "eval_cases c where c.experiment_id = e.id"},
+		"result":     {Correlation: "eval_results r where r.experiment_id = e.id"},
+		"grade":      {Correlation: "eval_grades g where g.experiment_id = e.id"},
+		"step":       {Correlation: "eval_steps st where st.experiment_id = e.id"},
+	}, func(f *search.FieldDefinition) (search.ResolvedExpression, error) {
+		switch f.Name {
+		case "step.kind":
+			return search.Text("st.kind"), nil
+		case "grade.explanation":
+			return search.Text("g.explanation"), nil
+		default:
+			return search.Text("e.name"), nil
+		}
+	}, search.RejectUnindexedText)
+
+	countExpSearch := func(db *sql.DB, node *search.QueryNode) int {
+		cte, where, args, err := searchindex.BuildSearchSQL(node, evalMapper, "true", nil, "experiment", "search_record.root_key = e.id::varchar")
+		require.NoError(t, err)
+		var hits int
+		require.NoError(t, db.QueryRowContext(ctx, cte+` select count(*) from eval_experiments e where `+where, args...).Scan(&hits))
+		return hits
+	}
+
 	require.NoError(t, st.WithDBRead(func(db *sql.DB) error {
 		otlpKeys, err := searchindex.Discover(ctx, db, searchindex.DiscoveryOptions{Term: "eval_only_attr"})
 		require.NoError(t, err)
@@ -488,13 +771,77 @@ func TestSearchIsolationRetentionPreservationAndManualDeletion(t *testing.T) {
 		require.NoError(t, err)
 		assert.Contains(t, string(evalKeys), `"eval_only_attr"`)
 
-		// Full-text search over signal="experiment" finds scalar Variant text in Result output.
-		node := &search.QueryNode{Type: "text", Query: &search.Query{FieldOperator: "CONTAINS", Value: "needleoutput"}}
-		cte, where, args, err := searchindex.BuildSearchSQL(node, nil, "true", nil, "experiment", "search_record.root_key = e.id::varchar")
-		require.NoError(t, err)
-		var hits int
-		require.NoError(t, db.QueryRowContext(ctx, cte+` select count(*) from eval_experiments e where `+where, args...).Scan(&hits))
-		assert.Equal(t, 1, hits)
+		// Positive text match on Result output.
+		assert.Equal(t, 1, countExpSearch(db, &search.QueryNode{
+			Type:  "text",
+			Query: &search.Query{FieldOperator: "CONTAINS", Value: "needleoutput"},
+		}))
+
+		// NOT CONTAINS excludes the Experiment when a child Step or Grade contains the token.
+		assert.Zero(t, countExpSearch(db, &search.QueryNode{
+			Type:  "text",
+			Query: &search.Query{FieldOperator: "NOT CONTAINS", Value: "stepalpha"},
+		}))
+		assert.Equal(t, 1, countExpSearch(db, &search.QueryNode{
+			Type:  "text",
+			Query: &search.Query{FieldOperator: "NOT CONTAINS", Value: "absenttoken"},
+		}))
+
+		// Step + Grade on the same Result (c1) matches, while Step (c1) + Grade (c2) does not pool across sibling Results.
+		assert.Equal(t, 1, countExpSearch(db, &search.QueryNode{
+			Type: "group",
+			Group: &search.QueryGroup{
+				LogicalOperator: "AND",
+				Children: []search.QueryNode{
+					{Type: "text", Query: &search.Query{FieldOperator: "CONTAINS", Value: "stepalpha"}},
+					{Type: "text", Query: &search.Query{FieldOperator: "CONTAINS", Value: "gradealpha"}},
+				},
+			},
+		}))
+		assert.Zero(t, countExpSearch(db, &search.QueryNode{
+			Type: "group",
+			Group: &search.QueryGroup{
+				LogicalOperator: "AND",
+				Children: []search.QueryNode{
+					{Type: "text", Query: &search.Query{FieldOperator: "CONTAINS", Value: "stepalpha"}},
+					{Type: "text", Query: &search.Query{FieldOperator: "CONTAINS", Value: "gradebeta"}},
+				},
+			},
+		}))
+
+		// SummaryGrade + Result on the same Experiment matches.
+		assert.Equal(t, 1, countExpSearch(db, &search.QueryNode{
+			Type: "group",
+			Group: &search.QueryGroup{
+				LogicalOperator: "AND",
+				Children: []search.QueryNode{
+					{Type: "text", Query: &search.Query{FieldOperator: "CONTAINS", Value: "summaryverdict"}},
+					{Type: "text", Query: &search.Query{FieldOperator: "CONTAINS", Value: "otheroutput"}},
+				},
+			},
+		}))
+
+		// Native child field predicates (step.kind + grade.explanation) respect Result boundaries.
+		assert.Equal(t, 1, countExpSearch(db, &search.QueryNode{
+			Type: "group",
+			Group: &search.QueryGroup{
+				LogicalOperator: "AND",
+				Children: []search.QueryNode{
+					{Type: "condition", Query: &search.Query{Field: &search.FieldDefinition{SearchScope: "field", Name: "step.kind"}, FieldOperator: "=", Value: "tool"}},
+					{Type: "condition", Query: &search.Query{Field: &search.FieldDefinition{SearchScope: "field", Name: "grade.explanation"}, FieldOperator: "=", Value: "gradealpha"}},
+				},
+			},
+		}))
+		assert.Zero(t, countExpSearch(db, &search.QueryNode{
+			Type: "group",
+			Group: &search.QueryGroup{
+				LogicalOperator: "AND",
+				Children: []search.QueryNode{
+					{Type: "condition", Query: &search.Query{Field: &search.FieldDefinition{SearchScope: "field", Name: "step.kind"}, FieldOperator: "=", Value: "tool"}},
+					{Type: "condition", Query: &search.Query{Field: &search.FieldDefinition{SearchScope: "field", Name: "grade.explanation"}, FieldOperator: "=", Value: "gradebeta"}},
+				},
+			},
+		}))
 		return nil
 	}))
 
@@ -521,6 +868,32 @@ func TestSearchIsolationRetentionPreservationAndManualDeletion(t *testing.T) {
 		assert.Zero(t, leakedValues)
 		return nil
 	}))
+
+	// Summary-only Experiment with two SummaryGrades matches CONTAINS across both grades.
+	_, err = evals.IngestExperiment(ctx, st, evals.ExperimentBatch{
+		Evaluation:   "Summary Only Search Suite",
+		Name:         "Summary Gate Run",
+		Source:       "harbor",
+		SourceEvalID: ptr("summary-only-two-grades"),
+		SummaryGrades: []evals.GradeInput{
+			{Name: ptr("pass_gate"), Passed: ptr(true), Explanation: ptr("sumgradeone")},
+			{Name: ptr("latency_gate"), Passed: ptr(true), Explanation: ptr("sumgradetwo")},
+		},
+	}, nil)
+	require.NoError(t, err)
+	require.NoError(t, st.WithDBRead(func(db *sql.DB) error {
+		assert.Equal(t, 1, countExpSearch(db, &search.QueryNode{
+			Type: "group",
+			Group: &search.QueryGroup{
+				LogicalOperator: "AND",
+				Children: []search.QueryNode{
+					{Type: "text", Query: &search.Query{FieldOperator: "CONTAINS", Value: "sumgradeone"}},
+					{Type: "text", Query: &search.Query{FieldOperator: "CONTAINS", Value: "sumgradetwo"}},
+				},
+			},
+		}))
+		return nil
+	}))
 }
 
 func TestOpenSQLiteReadOnly(t *testing.T) {
@@ -529,17 +902,26 @@ func TestOpenSQLiteReadOnly(t *testing.T) {
 	dir := t.TempDir()
 	dbPath := filepath.Join(dir, "promptfoo state #1.sqlite")
 
-	// Seed a WAL-mode external SQLite database using the pure-Go driver.
+	// Register one non-innocuous scalar function so we can verify trusted_schema(0) blocks it inside views.
+	const nonInnocuousFn = "evals_test_untrusted_udf"
+	_ = sqlite.RegisterScalarFunction(nonInnocuousFn, 0, func(*sqlite.FunctionContext, []driver.Value) (driver.Value, error) {
+		return "executed", nil
+	})
+
+	// Seed a SQLite database with a clean table, a double-quoted literal view, and a UDF view.
 	seedDB, err := sql.Open("sqlite", dbPath)
 	require.NoError(t, err)
 	_, err = seedDB.ExecContext(ctx, `
 		pragma journal_mode = wal;
 		create table evals (id text primary key, description text, results_json text);
 		insert into evals values ('eval-1', 'Customer support eval', '{"score":0.95}');
+		create view dqs_quirk_view as select "unquoted_string_literal";
+		create view udf_view as select `+nonInnocuousFn+`();
 	`)
 	require.NoError(t, err)
 	require.NoError(t, seedDB.Close())
 
+	// After clean close, -wal is absent, so OpenSQLiteReadOnly uses immutable=1 and creates no -shm sidecar.
 	ro, err := evals.OpenSQLiteReadOnly(ctx, dbPath)
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, ro.Close()) })
@@ -550,17 +932,66 @@ func TestOpenSQLiteReadOnly(t *testing.T) {
 	assert.Equal(t, "Customer support eval", desc)
 	assert.Equal(t, `{"score":0.95}`, rawJSON)
 
-	// Any write attempt on the read-only handle must fail.
+	_, shmErr := os.Lstat(dbPath + "-shm")
+	assert.ErrorIs(t, shmErr, fs.ErrNotExist, "immutable open without -wal must not create a -shm sidecar")
+
+	// Verify connection hardening pragmas and untrusted view defenses.
+	var trustedSchema, queryOnly, cellCheck int
+	require.NoError(t, ro.QueryRowContext(ctx, `pragma trusted_schema`).Scan(&trustedSchema))
+	require.NoError(t, ro.QueryRowContext(ctx, `pragma query_only`).Scan(&queryOnly))
+	require.NoError(t, ro.QueryRowContext(ctx, `pragma cell_size_check`).Scan(&cellCheck))
+	assert.Zero(t, trustedSchema)
+	assert.Equal(t, 1, queryOnly)
+	assert.Equal(t, 1, cellCheck)
+
+	var ignored string
+	err = ro.QueryRowContext(ctx, `select * from dqs_quirk_view`).Scan(&ignored)
+	require.Error(t, err, "_dqs=0 must reject double-quoted string literals")
+	err = ro.QueryRowContext(ctx, `select * from udf_view`).Scan(&ignored)
+	require.Error(t, err, "trusted_schema(0) must block non-innocuous functions in views")
+
+	// Any write attempt or writable_schema escape on the read-only handle must fail.
+	_, _ = ro.ExecContext(ctx, `pragma writable_schema = on`)
 	_, err = ro.ExecContext(ctx, `insert into evals values ('eval-2', 'mutate', '{}')`)
 	require.Error(t, err)
 	_, err = ro.ExecContext(ctx, `create table injected (x int)`)
 	require.Error(t, err)
 
-	// Missing files, directories, and corrupt non-SQLite files fail with ErrSQLiteInvalid.
-	_, err = evals.OpenSQLiteReadOnly(ctx, filepath.Join(dir, "missing.sqlite"))
-	require.ErrorIs(t, err, evals.ErrSQLiteInvalid)
-	_, err = evals.OpenSQLiteReadOnly(ctx, dir)
-	require.ErrorIs(t, err, evals.ErrSQLiteInvalid)
+	// Symlinks, UNC paths, device paths, missing files, directories, and corrupt files fail with ErrSQLiteInvalid.
+	symlinkPath := filepath.Join(dir, "symlink.sqlite")
+	if symErr := os.Symlink(dbPath, symlinkPath); symErr == nil {
+		_, err = evals.OpenSQLiteReadOnly(ctx, symlinkPath)
+		require.ErrorIs(t, err, evals.ErrSQLiteInvalid)
+
+		sidecarDB := filepath.Join(dir, "sidecar-check.sqlite")
+		seedBytes, readErr := os.ReadFile(dbPath)
+		require.NoError(t, readErr)
+		require.NoError(t, os.WriteFile(sidecarDB, seedBytes, 0o600))
+		for _, suffix := range []string{"-wal", "-shm", "-journal"} {
+			sidecarLink := sidecarDB + suffix
+			require.NoError(t, os.Symlink(dbPath, sidecarLink))
+			_, err = evals.OpenSQLiteReadOnly(ctx, sidecarDB)
+			require.ErrorIs(t, err, evals.ErrSQLiteInvalid, "symlink sidecar %s", suffix)
+			require.NoError(t, os.Remove(sidecarLink))
+		}
+	}
+	for _, badPath := range []string{
+		`\\server\share\evals.sqlite`,
+		`\\?\UNC\server\share\evals.sqlite`,
+		`\\.\NUL`,
+		filepath.Join(dir, "missing.sqlite"),
+		dir,
+	} {
+		_, err = evals.OpenSQLiteReadOnly(ctx, badPath)
+		require.ErrorIs(t, err, evals.ErrSQLiteInvalid, "path %q", badPath)
+	}
+
+	// Context cancellation must not be wrapped in ErrSQLiteInvalid.
+	canceledCtx, cancel := context.WithCancel(ctx)
+	cancel()
+	_, err = evals.OpenSQLiteReadOnly(canceledCtx, dbPath)
+	require.ErrorIs(t, err, context.Canceled)
+	assert.NotErrorIs(t, err, evals.ErrSQLiteInvalid)
 
 	corruptPath := filepath.Join(dir, "corrupt.sqlite")
 	require.NoError(t, os.WriteFile(corruptPath, []byte("not a sqlite header at all"), 0o600))
@@ -571,6 +1002,56 @@ func TestOpenSQLiteReadOnly(t *testing.T) {
 	require.NoError(t, os.WriteFile(emptyPath, nil, 0o600))
 	_, err = evals.OpenSQLiteReadOnly(ctx, emptyPath)
 	require.ErrorIs(t, err, evals.ErrSQLiteInvalid)
+
+	// Live WAL frames are visible via mode=ro in a writable directory, and a WAL database
+	// in a read-only 0555 directory falls back to immutable=1 cleanly.
+	walDir := filepath.Join(dir, "readonly_wal_dir")
+	require.NoError(t, os.MkdirAll(walDir, 0o755))
+	walDBPath := filepath.Join(walDir, "live.sqlite")
+	writer, err := sql.Open("sqlite", walDBPath)
+	require.NoError(t, err)
+	writer.SetMaxOpenConns(1)
+	_, err = writer.ExecContext(ctx, `
+		pragma journal_mode = wal;
+		pragma wal_autocheckpoint = 0;
+		create table runs (id text primary key);
+		insert into runs values ('committed-base');
+		pragma wal_checkpoint(truncate);
+		insert into runs values ('uncheckpointed-wal-row');
+	`)
+	require.NoError(t, err)
+
+	liveRO, err := evals.OpenSQLiteReadOnly(ctx, walDBPath)
+	require.NoError(t, err)
+	var liveCount int
+	require.NoError(t, liveRO.QueryRowContext(ctx, `select count(*) from runs`).Scan(&liveCount))
+	assert.Equal(t, 2, liveCount, "mode=ro must observe live WAL frames when directory is writable")
+	require.NoError(t, liveRO.Close())
+
+	// Copy the main file and non-empty -wal (without -shm) into a 0555 directory.
+	roSnapDir := filepath.Join(dir, "locked_snap")
+	require.NoError(t, os.MkdirAll(roSnapDir, 0o755))
+	snapDB := filepath.Join(roSnapDir, "snap.sqlite")
+	mainBytes, err := os.ReadFile(walDBPath)
+	require.NoError(t, err)
+	walBytes, err := os.ReadFile(walDBPath + "-wal")
+	require.NoError(t, err)
+	require.NotEmpty(t, walBytes)
+	require.NoError(t, writer.Close())
+
+	require.NoError(t, os.WriteFile(snapDB, mainBytes, 0o444))
+	require.NoError(t, os.WriteFile(snapDB+"-wal", walBytes, 0o444))
+	if runtime.GOOS != "windows" {
+		require.NoError(t, os.Chmod(roSnapDir, 0o555))
+		t.Cleanup(func() { _ = os.Chmod(roSnapDir, 0o755) })
+	}
+
+	snapRO, err := evals.OpenSQLiteReadOnly(ctx, snapDB)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, snapRO.Close()) })
+	var baseID string
+	require.NoError(t, snapRO.QueryRowContext(ctx, `select id from runs limit 1`).Scan(&baseID))
+	assert.Equal(t, "committed-base", baseID)
 }
 
 func TestBatchDeduplicationRevisionPruningChunkingAndThreeHopSearch(t *testing.T) {
@@ -602,13 +1083,13 @@ func TestBatchDeduplicationRevisionPruningChunkingAndThreeHopSearch(t *testing.T
 			},
 		},
 		Results: []evals.ResultInput{
-			// Invalid first Result (NaN cost + poisoned Case name) must neither abort batch nor overwrite task-1's Case name!
+			// Invalid first Result (NaN cost + poisoned Case name) must neither abort batch nor overwrite task-1's Case name.
 			{
 				Case:   evals.CaseInput{SourceCaseID: ptr("task-1"), Name: ptr("Poisoned Name"), Input: evals.StringValue("Fix parser bug")},
 				Cost:   ptr(math.NaN()),
 				Output: evals.StringValue("discarded"),
 			},
-			// Invalid Result with NaN inside Case.Metadata must isolate to rawSkip rather than aborting batch!
+			// Invalid Result with NaN inside Case.Metadata must isolate to rawSkip rather than aborting batch.
 			{
 				Case: evals.CaseInput{
 					SourceCaseID: ptr("bad-case-meta"),
@@ -650,7 +1131,7 @@ func TestBatchDeduplicationRevisionPruningChunkingAndThreeHopSearch(t *testing.T
 	assert.Equal(t, 1, out.WrittenResults)
 	assert.Equal(t, 2, out.RejectedResults)
 
-	// Re-ingesting the same valid content must write 0 new records (no Case divergence ping-pong).
+	// Re-ingesting the same valid content with ObservedTimestamp: 0 must write 0 new records.
 	cleanBatch := batch
 	cleanBatch.Results = batch.Results[3:]
 	dup, err := evals.IngestExperiment(ctx, st, cleanBatch, nil)
@@ -714,7 +1195,7 @@ func TestBatchDeduplicationRevisionPruningChunkingAndThreeHopSearch(t *testing.T
 	const totalRows = 600
 	largeResults := make([]evals.ResultInput, totalRows)
 	for i := range totalRows {
-		cid := "bulk-" + strings.Repeat("0", 4) + string(rune('a'+(i%26))) + "-" + jsonNumber(i)
+		cid := "bulk-" + strings.Repeat("0", 4) + string(rune('a'+(i%26))) + "-" + strconv.Itoa(i)
 		largeResults[i] = evals.ResultInput{
 			Case:   evals.CaseInput{SourceCaseID: &cid, Input: evals.Int64Value(int64(i))},
 			Status: ptr("unscored"),
@@ -760,9 +1241,4 @@ func TestBatchDeduplicationRevisionPruningChunkingAndThreeHopSearch(t *testing.T
 		assert.Equal(t, totalRows, viewGrades)
 		return nil
 	}))
-}
-
-func jsonNumber(n int) string {
-	b, _ := json.Marshal(n)
-	return string(b)
 }

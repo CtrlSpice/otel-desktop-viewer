@@ -74,8 +74,11 @@ func MapValue(entries map[string]Value) Value {
 func (v Value) Kind() ValueKind  { return v.kind }
 func (v Value) IsRecorded() bool { return v.kind != KindUnrecorded }
 
-// Redact returns a copy of v with secret strings and blocked map keys masked.
-// Composite map and array types are preserved when value patterns match inside them.
+// ErrUnrecordedContainerItem reports an unrecorded Value nested inside a Variant array or map.
+var ErrUnrecordedContainerItem = errors.New("nested Variant array or map item cannot be unrecorded")
+
+// Redact returns a copy of v with secret strings, secret map keys, secret bytes,
+// and blocked map keys masked while preserving composite map and array types.
 func (v Value) Redact(r *redaction.Redactor) Value {
 	if r == nil {
 		return v
@@ -90,23 +93,31 @@ func (v Value) Redact(r *redaction.Redactor) Value {
 		}
 		return Value{kind: KindArray, arr: out}
 	case KindMap:
+		keys := make([]string, 0, len(v.obj))
+		for k := range v.obj {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		keyMap := r.RedactMapKeys(keys)
 		out := make(map[string]Value, len(v.obj))
-		for k, child := range v.obj {
+		for _, k := range keys {
+			child := v.obj[k]
+			rk := keyMap[k]
 			if r.IsBlockedKey(k) {
-				out[k] = StringValue(redaction.Mask)
+				out[rk] = StringValue(redaction.Mask)
 				continue
 			}
-			out[k] = child.Redact(r)
+			out[rk] = child.Redact(r)
 		}
 		return Value{kind: KindMap, obj: out}
 	case KindBytes:
-		return BytesValue(v.bytes)
+		return BytesValue(r.Bytes(v.bytes))
 	default:
 		return v
 	}
 }
 
-// Validate checks that v and all nested children contain only finite numbers.
+// Validate checks that v and all nested children contain only recorded items and finite numbers.
 func (v Value) Validate() error {
 	switch v.kind {
 	case KindUnrecorded, KindNull, KindString, KindBool, KindInt64, KindBytes:
@@ -118,15 +129,21 @@ func (v Value) Validate() error {
 		return nil
 	case KindArray:
 		for i, child := range v.arr {
+			if !child.IsRecorded() {
+				return fmt.Errorf("[%d]: %w", i, ErrUnrecordedContainerItem)
+			}
 			if err := child.Validate(); err != nil {
 				return fmt.Errorf("[%d]: %w", i, err)
 			}
 		}
 		return nil
 	case KindMap:
-		for k, child := range v.obj {
+		for _, child := range v.obj {
+			if !child.IsRecorded() {
+				return fmt.Errorf("map entry: %w", ErrUnrecordedContainerItem)
+			}
 			if err := child.Validate(); err != nil {
-				return fmt.Errorf(".%s: %w", k, err)
+				return fmt.Errorf("map entry: %w", err)
 			}
 		}
 		return nil
@@ -153,7 +170,11 @@ func (v Value) CanonicalDigest() (string, error) {
 	case KindInt64:
 		return sha256Hex("int64", strconv.FormatInt(v.i64, 10)), nil
 	case KindFloat64:
-		bits := strconv.FormatUint(math.Float64bits(util.CanonicalDouble(v.f64)), 16)
+		f := util.CanonicalDouble(v.f64)
+		if f == 0 {
+			f = 0
+		}
+		bits := strconv.FormatUint(math.Float64bits(f), 16)
 		return sha256Hex("float64", bits), nil
 	case KindBytes:
 		return sha256Hex("bytes", string(v.bytes)), nil
@@ -245,9 +266,6 @@ func (v Value) appendVariant(b *pv.Builder) error {
 		fields := make([]pv.FieldEntry, 0, len(keys))
 		for _, k := range keys {
 			child := v.obj[k]
-			if !child.IsRecorded() {
-				child = NullValue()
-			}
 			fields = append(fields, b.NextField(start, k))
 			if err := child.appendVariant(b); err != nil {
 				return err

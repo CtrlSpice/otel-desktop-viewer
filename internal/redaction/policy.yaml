@@ -4,6 +4,7 @@ processors:
     blocked_key_patterns:
       # Anchored key segments avoid matching gen_ai.usage.input_tokens and IDs.
       - '(?i)(^|[._-])(authorization|proxy[_-]?authorization|api[_-]?key|access[_-]?token|refresh[_-]?token|id[_-]?token|session[_-]?token|auth[_-]?token|client[_-]?secret|secret[_-]?access[_-]?key|password|passwd|secret|private[_-]?key|cookie|set[_-]?cookie|token)$'
+      - '[a-z0-9](?:Authorization|ApiKey|APIKey|AccessToken|RefreshToken|IdToken|IDToken|SessionToken|AuthToken|BearerToken|ClientSecret|SecretAccessKey|Password|Passwd|Secret|PrivateKey|Cookie|SetCookie|Token)$'
       - '(?i)^(access|refresh)$'
     blocked_values:
       # PEM private keys, including multiline values.

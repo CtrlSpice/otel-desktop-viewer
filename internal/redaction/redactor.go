@@ -1,9 +1,11 @@
 package redaction
 
 import (
+	"bytes"
 	"fmt"
 	"regexp"
 	"regexp/syntax"
+	"sort"
 	"strings"
 	"unicode/utf8"
 
@@ -173,6 +175,23 @@ func (r *Redactor) String(s string) string {
 	return out
 }
 
+// Bytes masks any byte slices matching configured blocked value patterns while
+// preserving arbitrary binary bytes when no secret pattern matches.
+func (r *Redactor) Bytes(b []byte) []byte {
+	if len(b) == 0 {
+		return bytes.Clone(b)
+	}
+	out := bytes.Clone(b)
+	if r == nil {
+		return out
+	}
+	maskBytes := []byte(Mask)
+	for _, re := range r.valuePatterns {
+		out = re.ReplaceAll(out, maskBytes)
+	}
+	return out
+}
+
 // Traces redacts resource, scope, span, event, and link attributes and span
 // status messages in place.
 func (r *Redactor) Traces(td ptrace.Traces) {
@@ -267,13 +286,110 @@ func (r *Redactor) redactExemplars(exemplars pmetric.ExemplarSlice) {
 	}
 }
 
+// RedactMapKeys maps raw map keys to unique, deterministic masked keys.
+// Non-colliding keys keep r.String(k) verbatim, while colliding masked keys
+// receive numbered suffixes like "**** (1)" and "**** (2)" so entries never drop.
+func (r *Redactor) RedactMapKeys(rawKeys []string) map[string]string {
+	sorted := make([]string, len(rawKeys))
+	copy(sorted, rawKeys)
+	sort.Strings(sorted)
+
+	out := make(map[string]string, len(sorted))
+	if r == nil {
+		for _, k := range sorted {
+			out[k] = k
+		}
+		return out
+	}
+
+	masked := make([]string, len(sorted))
+	counts := make(map[string]int, len(sorted))
+	used := make(map[string]bool, len(sorted))
+	hasChange := false
+	for i, k := range sorted {
+		rk := r.String(k)
+		masked[i] = rk
+		counts[rk]++
+		if rk == k {
+			used[k] = true
+		} else {
+			hasChange = true
+		}
+	}
+	if !hasChange {
+		for _, k := range sorted {
+			out[k] = k
+		}
+		return out
+	}
+
+	seq := make(map[string]int)
+	for i, k := range sorted {
+		rk := masked[i]
+		if rk == k {
+			out[k] = k
+			continue
+		}
+		if counts[rk] == 1 && !used[rk] {
+			used[rk] = true
+			out[k] = rk
+			continue
+		}
+		n := seq[rk] + 1
+		for {
+			candidate := fmt.Sprintf("%s (%d)", rk, n)
+			if !used[candidate] {
+				seq[rk] = n
+				used[candidate] = true
+				out[k] = candidate
+				break
+			}
+			n++
+		}
+	}
+	return out
+}
+
 func (r *Redactor) redactMap(m pcommon.Map) {
+	rawKeys := make([]string, 0, m.Len())
 	for k, v := range m.All() {
 		if r.IsBlockedKey(k) {
 			v.SetStr(Mask)
+		} else {
+			r.redactValue(v)
+		}
+		rawKeys = append(rawKeys, k)
+	}
+	keyMap := r.RedactMapKeys(rawKeys)
+	var renamed []string
+	for _, k := range rawKeys {
+		if keyMap[k] != k {
+			renamed = append(renamed, k)
+		}
+	}
+	if len(renamed) == 0 {
+		return
+	}
+	sort.Strings(renamed)
+	staged := make([]struct {
+		newKey string
+		val    pcommon.Value
+	}, 0, len(renamed))
+	for _, k := range renamed {
+		v, ok := m.Get(k)
+		if !ok {
 			continue
 		}
-		r.redactValue(v)
+		cp := pcommon.NewValueEmpty()
+		v.CopyTo(cp)
+		m.Remove(k)
+		staged = append(staged, struct {
+			newKey string
+			val    pcommon.Value
+		}{newKey: keyMap[k], val: cp})
+	}
+	for _, item := range staged {
+		item.val.CopyTo(m.PutEmpty(item.newKey))
 	}
 }
 
@@ -283,6 +399,11 @@ func (r *Redactor) redactValue(v pcommon.Value) {
 		s := v.Str()
 		if masked := r.String(s); masked != s {
 			v.SetStr(masked)
+		}
+	case pcommon.ValueTypeBytes:
+		raw := v.Bytes().AsRaw()
+		if masked := r.Bytes(raw); !bytes.Equal(masked, raw) {
+			v.Bytes().FromRaw(masked)
 		}
 	case pcommon.ValueTypeMap:
 		r.redactMap(v.Map())
