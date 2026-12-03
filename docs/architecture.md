@@ -61,8 +61,9 @@ Each record keeps its received Resource (telemetry source) and Scope
 | `spans` | Span fields, attributes, events and links. |
 | `logs` | Log fields, attributes and body. |
 | `metric_records` | Received Metric descriptors, metadata, datapoints and exemplars. |
+| `eval_records` | Received Evaluation Experiment batches with nested Cases, Results, Grades and Steps. |
 
-Views expose children as `events`, `links`, `metric_datapoints` and `exemplars`.
+Views expose children and latest revisions as `events`, `links`, `metric_datapoints`, `exemplars`, `eval_experiments`, `eval_cases`, `eval_results`, `eval_grades` and `eval_steps`.
 Definitions are in [`queries/ddl`](../desktopexporter/internal/store/queries/ddl/).
 
 Span lookup needs received `traceID` and `spanID`. References can point to spans
@@ -114,7 +115,8 @@ Each method runs a callback under its lock. Database work must finish before
 the callback returns.
 
 [`retention.go`](../desktopexporter/internal/store/retention.go) enforces the
-size cap by pruning old spans, logs and datapoints with their children.
+size cap by pruning old OTLP spans, logs and datapoints with their children.
+Stored Evaluation Experiments are deleted manually and are never pruned by the size cap.
 Defaults and limits: [Command-line options](command-line-options.md).
 
 ## Queries
@@ -188,8 +190,9 @@ The server delegates protocol and settings work across these packages:
   viewer.
 - [`server/apidoc`](../desktopexporter/internal/server/apidoc/) builds and
   serves `/openrpc.json`, `/openapi.json`, and `/llms.txt`.
-- [`server/evals`](../desktopexporter/internal/server/evals/) owns the HTTP
-  handlers for evaluation ingestion and experiments, wired in only when built
+- [`evals_enabled.go`](../desktopexporter/internal/server/evals_enabled.go) and
+  [`store/evals`](../desktopexporter/internal/store/evals/) own the experimental
+  `/evals` route, `eval_records` ingestion and read-only SQLite access when built
   with `-tags=evals`.
 
 | Route | Purpose |

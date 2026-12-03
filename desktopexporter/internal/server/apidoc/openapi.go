@@ -3,7 +3,6 @@ package apidoc
 import (
 	"net/http"
 
-	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/features"
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/server/rpc"
 )
 
@@ -301,12 +300,12 @@ func OpenAPIDocument() map[string]any {
 		"get":  map[string]any{"operationId": "exportOTLP", "summary": "Download retained telemetry as OTLP JSON", "tags": []string{"Export"}, "description": "Rebuilds the payload from stored telemetry and its context. Search and time filters do not apply. Export trace-linked logs separately. Unknown or inapplicable parameters return 400.", "responses": exportResponses},
 		"head": map[string]any{"operationId": "exportOTLPHeaders", "summary": "Check the export size without downloading the payload", "tags": []string{"Export"}, "responses": exportHeaders},
 	}
-	addEvalsOpenAPI(paths)
-	tags := []map[string]string{{"name": "Discovery"}, {"name": "JSON-RPC"}, {"name": "Export"}}
-	if features.EvalsBuilt {
-		tags = append(tags, map[string]string{"name": "Evaluations", "description": "Available in Evals builds."})
+	tags := []map[string]string{
+		{"name": "Discovery"},
+		{"name": "JSON-RPC"},
+		{"name": "Export"},
+		{"name": "Viewer UI", "description": "These routes serve viewer screens. Use /rpc to inspect records."},
 	}
-	tags = append(tags, map[string]string{"name": "Viewer UI", "description": "These routes serve viewer screens. Use /rpc to inspect records."})
 	return map[string]any{
 		"openapi":      "3.1.0",
 		"info":         map[string]any{"title": "OTel Desktop Viewer HTTP API", "version": "1.0.0", "description": "HTTP routes for querying and exporting stored telemetry and loading data for viewer screens."},

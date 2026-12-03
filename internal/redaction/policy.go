@@ -11,7 +11,8 @@ import (
 	"go.yaml.in/yaml/v3"
 )
 
-const mask = "****"
+// Mask replaces redacted secret substrings and blocked key values.
+const Mask = "****"
 
 //go:embed policy.yaml
 var Policy string

@@ -109,7 +109,13 @@ func assertFTSIntegrity(t *testing.T, s *store.Store) {
 		or (d.signal='log' and d.root_key not in(select id::varchar from logs))
 		or (d.signal='metric' and d.root_key not in(select id::varchar from metrics))
 		or (d.signal='metric' and d.owner='datapoint' and d.record_key not in(select id::varchar from metric_datapoints))
-		or (d.signal='metric' and d.owner='exemplar' and d.record_key not in(select id::varchar from exemplars))`).Scan(&orphans))
+		or (d.signal='metric' and d.owner='exemplar' and d.record_key not in(select id::varchar from exemplars))
+		or (d.signal='experiment' and d.root_key not in(select id::varchar from eval_experiments))
+		or (d.signal='experiment' and d.owner='experiment' and d.record_key not in(select id::varchar from eval_experiments))
+		or (d.signal='experiment' and d.owner='case' and d.record_key not in(select experiment_id::varchar||':'||id::varchar from eval_cases))
+		or (d.signal='experiment' and d.owner='result' and d.record_key not in(select id::varchar from eval_results))
+		or (d.signal='experiment' and d.owner='grade' and d.record_key not in(select id::varchar from eval_grades))
+		or (d.signal='experiment' and d.owner='step' and d.record_key not in(select id::varchar from eval_steps))`).Scan(&orphans))
 		require.Zero(t, orphans)
 		require.NoError(t, db.QueryRow(`select count(*) from search_postings l where not exists(select 1 from search_owners o where o.id=l.owner_id) or not exists(select 1 from search_paths p where p.id=l.path_id) or not exists(select 1 from search_values v where v.id=l.value_id)`).Scan(&orphans))
 		require.Zero(t, orphans)
@@ -142,6 +148,8 @@ func TestCatalogueProductionBoundariesRollbackRetryAndReopen(t *testing.T) {
 		return nil
 	}))
 	require.Equal(t, 1, ftsSummaryCount(t, s, "span", ftsAnd("alpha")))
+	notAlpha := &search.QueryNode{Type: "text", Query: &search.Query{FieldOperator: "NOT CONTAINS", Value: "alpha"}}
+	require.Equal(t, 1, ftsSummaryCount(t, s, "span", notAlpha), "NOT CONTAINS excludes a span when any child event matches")
 	require.Zero(t, ftsSummaryCount(t, s, "span", ftsAnd("alpha", "beta")), "two different events cannot satisfy free-text AND")
 	require.Equal(t, 1, ftsSummaryCount(t, s, "span", ftsAnd("rootword", "alpha")))
 	require.Zero(t, ftsSummaryCount(t, s, "span", ftsAnd("alph")), "untargeted text is token search, not substring search")

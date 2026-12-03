@@ -1,7 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { createFileImporter, importOTLPFile } from './import-service'
 import { telemetryAPI } from '../telemetry-service'
-import { evalAPI } from '../../features/evals/services/eval-service'
 import { OTLP_REQUEST_BYTES } from './otlp-file'
 
 afterEach(() => {
@@ -24,97 +23,22 @@ function receiver(
 }
 
 describe('OTLP file sender', () => {
-  it('requires an explicit eval completion reply and retains the original Blob', async () => {
-    const file = new File(
-      ['{"evalId":"run","config":{},"results":{"version":3,"results":[]}}'],
-      'eval.json'
-    )
-    const send = receiver(
-      async () =>
-        new Response(
-          JSON.stringify({
-            ids: ['a'.repeat(64)],
-            complete: true,
-            created: true,
-          })
-        )
-    )
-    expect(await evalAPI.ingestEvalFile(file)).toEqual([])
-    expect(send.mock.calls[0][1]?.body).toBe(file)
-    send.mockResolvedValueOnce(new Response('{}'))
-    await expect(evalAPI.ingestEvalFile(file)).rejects.toThrow(
-      'did not confirm'
-    )
-  })
-  it.skipIf(!__EVALS_BUILT__)(
-    'reports a missing Evals endpoint without receiver discovery',
-    async () => {
-      const send = receiver(async () => new Response(null, { status: 404 }))
-      const failure = vi.fn()
-      const importer = createFileImporter(
-        'https://viewer.example/evals',
-        failure
-      )
-      const file = new File(
+  it('rejects non-OTLP eval files without making requests', async () => {
+    const send = receiver()
+    const failure = vi.fn()
+    const importer = createFileImporter('http://viewer.example/', failure)
+    await importer.enqueue([
+      new File(
         ['{"evalId":"run","config":{},"results":{"version":3,"results":[]}}'],
-        'data.bin'
-      )
-      await importer.enqueue([file])
-      expect(telemetryAPI.getImportConfig).not.toHaveBeenCalled()
-      expect(send).toHaveBeenCalledWith(
-        '/api/evals/ingest?name=data.bin',
-        expect.objectContaining({ body: file, method: 'POST' })
-      )
-      expect(failure).toHaveBeenCalledWith(
-        expect.objectContaining({
-          reason: expect.stringContaining('EVALS=1'),
-        })
-      )
-    }
-  )
-  it.each([
-    'null',
-    '[]',
-    '42',
-    '{"complete":false,"ids":[]}',
-    '{"complete":true,"ids":null}',
-    '{"complete":true,"ids":[42]}',
-    JSON.stringify({ complete: true, ids: ['A'.repeat(64)] }),
-    JSON.stringify({ complete: true, ids: ['a'.repeat(63)] }),
-  ])('rejects malformed eval completion replies: %s', async body => {
-    receiver(async () => new Response(body))
-    await expect(
-      evalAPI.ingestEvalFile(new File(['{}'], 'eval.json'))
-    ).rejects.toThrow('did not confirm')
-  })
-
-  it('accepts an explicitly complete eval import with no IDs', async () => {
-    receiver(
-      async () => new Response('{"complete":true,"ids":[],"created":false}')
-    )
-    expect(await evalAPI.ingestEvalFile(new File(['{}'], 'eval.json'))).toEqual(
-      []
+        'eval.json'
+      ),
+    ])
+    expect(send).not.toHaveBeenCalled()
+    expect(telemetryAPI.getImportConfig).not.toHaveBeenCalled()
+    expect(failure).toHaveBeenCalledWith(
+      expect.objectContaining({ fileName: 'eval.json' })
     )
   })
-  it.skipIf(__EVALS_BUILT__)(
-    'rejects eval files without making requests in a public build',
-    async () => {
-      const send = receiver()
-      const failure = vi.fn()
-      const importer = createFileImporter('http://viewer.example/', failure)
-      await importer.enqueue([
-        new File(
-          ['{"evalId":"run","config":{},"results":{"version":3,"results":[]}}'],
-          'eval.json'
-        ),
-      ])
-      expect(send).not.toHaveBeenCalled()
-      expect(telemetryAPI.getImportConfig).not.toHaveBeenCalled()
-      expect(failure).toHaveBeenCalledWith(
-        expect.objectContaining({ fileName: 'eval.json' })
-      )
-    }
-  )
   it('uses the configured port, viewer hostname and standard signal paths with unchanged values', async () => {
     const send = receiver()
     const file = new File(

@@ -11,7 +11,9 @@ import (
 	"database/sql"
 	"database/sql/driver"
 
+	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/features"
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store"
+	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/ingest"
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/logs"
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/metrics"
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/spans"
@@ -428,4 +430,34 @@ func TestGetStats_CarriesRejections(t *testing.T) {
 	}
 	assert.NotEmpty(t, r.FirstSeen)
 	assert.NotEmpty(t, r.LastSeen)
+}
+
+func TestGetStats_EvalsRejectionsRespectBuildFlag(t *testing.T) {
+	t.Parallel()
+	s, ctx := storetest.New(t)
+
+	require.NoError(t, s.WithConn(func(conn driver.Conn) error {
+		return ingest.RecordRejections(ctx, conn, []ingest.RejectionRecord{
+			{Signal: "traces", Kind: "span_refused", Count: 2},
+			{Signal: "evals", Kind: "eval_container_invalid", Count: 1},
+		})
+	}))
+
+	var got struct {
+		Rejections []struct {
+			Signal string `json:"signal"`
+			Kind   string `json:"kind"`
+		} `json:"rejections"`
+	}
+	require.NoError(t, json.Unmarshal(rawStats(t, s, ctx), &got))
+
+	signals := make([]string, 0, len(got.Rejections))
+	for _, r := range got.Rejections {
+		signals = append(signals, r.Signal)
+	}
+	if features.EvalsBuilt {
+		assert.ElementsMatch(t, []string{"traces", "evals"}, signals)
+	} else {
+		assert.Equal(t, []string{"traces"}, signals)
+	}
 }

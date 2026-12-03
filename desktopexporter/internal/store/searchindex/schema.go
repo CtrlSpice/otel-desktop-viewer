@@ -16,7 +16,13 @@ type Executor interface {
 // cache. Context objects survive only while a live record references them.
 func CollectGarbage(ctx context.Context, exec Executor) error {
 	for _, q := range []string{
-		`delete from search_owners where signal='experiment' and owner='experiment' and root_key not in(select id from eval_experiments)`,
+		`delete from search_owners where signal='experiment' and (
+			root_key not in(select id::varchar from eval_experiments) or
+			(owner='experiment' and record_key not in(select id::varchar from eval_experiments)) or
+			(owner='case' and record_key not in(select experiment_id::varchar||':'||id::varchar from eval_cases)) or
+			(owner='result' and record_key not in(select id::varchar from eval_results)) or
+			(owner='grade' and record_key not in(select id::varchar from eval_grades)) or
+			(owner='step' and record_key not in(select id::varchar from eval_steps)))`,
 		`delete from search_owners c where signal='' and not exists(select 1 from search_owners r where c.ref=r.resource_ref or c.ref=r.scope_ref)`,
 		`delete from search_service_resources r where not exists(select 1 from search_owners o where o.owner='resource' and o.record_key=r.resource_id::varchar)`,
 		`delete from search_services s where not exists(select 1 from search_service_resources r where r.service_ref=s.ref)`,

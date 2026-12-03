@@ -30,22 +30,22 @@ func TestDefaultRedactorMasksSecretPatterns(t *testing.T) {
 		{
 			name:  "OpenAI project key",
 			input: "sk-proj-" + strings.Repeat("xK9_", 24),
-			want:  mask,
+			want:  Mask,
 		},
 		{
 			name:  "OpenAI admin key ending with hyphen",
 			input: `{"key":"sk-admin-` + strings.Repeat("aB3_", 12) + `-"}`,
-			want:  `{"key":"` + mask + `"}`,
+			want:  `{"key":"` + Mask + `"}`,
 		},
 		{
 			name:  "Gemini and GCP API key",
 			input: "AIza" + strings.Repeat("B7-x_", 7),
-			want:  mask,
+			want:  Mask,
 		},
 		{
 			name:  "Gemini and GCP API key ending with hyphen",
 			input: "AIza" + strings.Repeat("B", 34) + "-",
-			want:  mask,
+			want:  Mask,
 		},
 		{
 			name: "AWS access key IDs across IAM prefixes",
@@ -66,17 +66,17 @@ func TestDefaultRedactorMasksSecretPatterns(t *testing.T) {
 		{
 			name:  "OpenRouter API key",
 			input: "sk-or-v1-" + strings.Repeat("ab12cd34", 8),
-			want:  mask,
+			want:  Mask,
 		},
 		{
 			name:  "Groq API key",
 			input: "gsk_" + strings.Repeat("Qp8w", 13),
-			want:  mask,
+			want:  Mask,
 		},
 		{
 			name:  "Slack enterprise token",
 			input: "xoxe-1234567890-1234567890-1234567890-" + strings.Repeat("a", 30),
-			want:  mask,
+			want:  Mask,
 		},
 		{
 			name:  "Postgres URL password",
@@ -117,7 +117,7 @@ func TestDefaultRedactorMasksSecretPatterns(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			assert.Equal(t, tc.want, r.redactString(tc.input))
+			assert.Equal(t, tc.want, r.String(tc.input))
 		})
 	}
 }
@@ -142,7 +142,7 @@ func TestDefaultRedactorPreservesBenignURLsProseAndIdentifiers(t *testing.T) {
 		"gen_ai.usage.input_tokens",
 		"credentialID",
 	} {
-		assert.Equal(t, benign, r.redactString(benign))
+		assert.Equal(t, benign, r.String(benign))
 	}
 }
 
@@ -156,21 +156,51 @@ func TestRedactPDataAllMetricTypesAndBlockedValueKinds(t *testing.T) {
 	attrs.PutEmptyBytes("token").FromRaw([]byte{1, 2, 3})
 	attrs.PutEmpty("api_key")
 	attrs.PutStr("private_key", "line1\nline2")
+	attrs.PutStr("openaiApiKey", "camel-secret-1")
+	attrs.PutStr("dbPassword", "camel-secret-2")
+	attrs.PutStr("jwtSecret", "camel-secret-3")
+	attrs.PutStr("githubToken", "camel-secret-4")
+	attrs.PutInt("inputTokens", 512)
+	attrs.PutStr("postgres://admin:secret@localhost:5432/db", "ok")
+	attrs.PutInt("sk-proj-"+strings.Repeat("aB1_", 24), 10)
+	attrs.PutInt("sk-proj-"+strings.Repeat("zY9_", 24), 20)
+	attrs.PutEmptyBytes("payload_bytes").FromRaw([]byte("Authorization: Bearer topsecret"))
+	attrs.PutEmptyBytes("binary_bytes").FromRaw([]byte{0x00, 0xff, 0xfe, 0x42})
 	mixed := attrs.PutEmptySlice("mixed")
 	mixed.AppendEmpty().SetStr("Bearer secret-in-slice")
 	mixed.AppendEmpty().SetInt(99)
 	mixed.AppendEmpty().SetBool(true)
 
 	r.redactMap(attrs)
-	for _, k := range []string{"secret", "password", "token", "api_key", "private_key"} {
+	for _, k := range []string{"secret", "password", "token", "api_key", "private_key", "openaiApiKey", "dbPassword", "jwtSecret", "githubToken"} {
 		v, ok := attrs.Get(k)
 		require.True(t, ok)
 		assert.Equal(t, pcommon.ValueTypeStr, v.Type())
-		assert.Equal(t, mask, v.Str())
+		assert.Equal(t, Mask, v.Str())
 	}
+	inTok, ok := attrs.Get("inputTokens")
+	require.True(t, ok)
+	assert.Equal(t, int64(512), inTok.Int())
+	_, rawDSNKeyExists := attrs.Get("postgres://admin:secret@localhost:5432/db")
+	assert.False(t, rawDSNKeyExists)
+	maskedDSNKeyVal, ok := attrs.Get("****localhost:5432/db")
+	require.True(t, ok)
+	assert.Equal(t, "ok", maskedDSNKeyVal.Str())
+	collided1, ok := attrs.Get("**** (1)")
+	require.True(t, ok)
+	assert.Equal(t, int64(10), collided1.Int())
+	collided2, ok := attrs.Get("**** (2)")
+	require.True(t, ok)
+	assert.Equal(t, int64(20), collided2.Int())
+	payloadBytes, ok := attrs.Get("payload_bytes")
+	require.True(t, ok)
+	assert.Equal(t, []byte(Mask), payloadBytes.Bytes().AsRaw())
+	binaryBytes, ok := attrs.Get("binary_bytes")
+	require.True(t, ok)
+	assert.Equal(t, []byte{0x00, 0xff, 0xfe, 0x42}, binaryBytes.Bytes().AsRaw())
 	gotSlice, ok := attrs.Get("mixed")
 	require.True(t, ok)
-	assert.Equal(t, mask, gotSlice.Slice().At(0).Str())
+	assert.Equal(t, Mask, gotSlice.Slice().At(0).Str())
 	assert.Equal(t, int64(99), gotSlice.Slice().At(1).Int())
 	assert.Equal(t, true, gotSlice.Slice().At(2).Bool())
 
@@ -197,19 +227,19 @@ func TestRedactPDataAllMetricTypesAndBlockedValueKinds(t *testing.T) {
 	summaryDP.Attributes().PutStr("api_key", "secret-summary")
 
 	r.Metrics(md)
-	assert.Equal(t, mask, sumDP.Attributes().AsRaw()["api_key"])
-	assert.Equal(t, mask, sumDP.Exemplars().At(0).FilteredAttributes().AsRaw()["token"])
-	assert.Equal(t, mask, histDP.Attributes().AsRaw()["api_key"])
-	assert.Equal(t, mask, histDP.Exemplars().At(0).FilteredAttributes().AsRaw()["token"])
-	assert.Equal(t, mask, expDP.Attributes().AsRaw()["api_key"])
-	assert.Equal(t, mask, expDP.Exemplars().At(0).FilteredAttributes().AsRaw()["token"])
-	assert.Equal(t, mask, summaryDP.Attributes().AsRaw()["api_key"])
+	assert.Equal(t, Mask, sumDP.Attributes().AsRaw()["api_key"])
+	assert.Equal(t, Mask, sumDP.Exemplars().At(0).FilteredAttributes().AsRaw()["token"])
+	assert.Equal(t, Mask, histDP.Attributes().AsRaw()["api_key"])
+	assert.Equal(t, Mask, histDP.Exemplars().At(0).FilteredAttributes().AsRaw()["token"])
+	assert.Equal(t, Mask, expDP.Attributes().AsRaw()["api_key"])
+	assert.Equal(t, Mask, expDP.Exemplars().At(0).FilteredAttributes().AsRaw()["token"])
+	assert.Equal(t, Mask, summaryDP.Attributes().AsRaw()["api_key"])
 }
 
 func TestNilRedactorAndInvalidConfigs(t *testing.T) {
 	var nilRedactor *Redactor
-	assert.False(t, nilRedactor.isBlockedKey("password"))
-	assert.Equal(t, "secret", nilRedactor.redactString("secret"))
+	assert.False(t, nilRedactor.IsBlockedKey("password"))
+	assert.Equal(t, "secret", nilRedactor.String("secret"))
 	nilRedactor.Traces(ptrace.NewTraces())
 	nilRedactor.Logs(plog.NewLogs())
 	nilRedactor.Metrics(pmetric.NewMetrics())
@@ -265,8 +295,8 @@ func TestWithCustomRulesValidationAndHotSwap(t *testing.T) {
 	attrs.PutStr("api_key", "built-in-still-active")
 	attrs.PutStr("note", "path=/Users/moya/db id=acme_live_AbCd1234EfGh")
 	custom.redactMap(attrs)
-	assert.Equal(t, mask, attrs.AsRaw()["customer_id"])
-	assert.Equal(t, mask, attrs.AsRaw()["api_key"])
+	assert.Equal(t, Mask, attrs.AsRaw()["customer_id"])
+	assert.Equal(t, Mask, attrs.AsRaw()["api_key"])
 	assert.Equal(t, "path=****/db id=****", attrs.AsRaw()["note"])
 
 	for _, good := range []string{

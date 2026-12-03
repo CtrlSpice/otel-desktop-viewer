@@ -31,7 +31,7 @@ func HasChildField(node *QueryNode) bool {
 			owner, _, _ = strings.Cut(f.Name, ".")
 		}
 		switch owner {
-		case "event", "link", "datapoint", "exemplar", "result":
+		case "event", "link", "datapoint", "exemplar", "case", "result", "grade", "step":
 			return true
 		}
 	}

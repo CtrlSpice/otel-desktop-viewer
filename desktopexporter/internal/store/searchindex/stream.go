@@ -7,7 +7,6 @@ import (
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/arrowbridge"
 	"github.com/apache/arrow-go/v18/arrow"
 	"github.com/apache/arrow-go/v18/arrow/array"
-	"sort"
 	"strings"
 )
 
@@ -50,7 +49,7 @@ func (b *Batch) addStream(o Object) {
 			key := e.KeyText
 			if len(e.Path) > 1 {
 				relative := e.Path[1:]
-				if e.Path[0] == "body" {
+				if isRootDocument(e.Path[0]) {
 					relative = e.Path
 				}
 				if len(relative) == 1 {
@@ -66,7 +65,7 @@ func (b *Batch) addStream(o Object) {
 				key = fmt.Sprint(e.Path[0])
 			}
 			scope := o.Owner
-			if len(e.Path) > 0 && e.Path[0] == "metadata" {
+			if o.Owner == "metric" && len(e.Path) > 0 && e.Path[0] == "metadata" {
 				scope = "metadata"
 			}
 			return []string{pkey, o.Owner, path, e.Kind, key, e.KeyText, scope, fmt.Sprint(e.Attribute)}
@@ -92,8 +91,7 @@ func (b *Batch) addStream(o Object) {
 		}
 		identities = append(identities, pkey+vkey)
 	}
-	sort.Strings(identities)
-	fingerprint := digest(o.Signal, o.Owner, o.RootKey, o.RecordKey, o.ParentRef, o.ResourceRef, o.ScopeRef, strings.Join(identities, ""))
+	fingerprint := ownerFingerprint(o, identities)
 	c.owners = append(c.owners, []string{o.Ref, o.Signal, o.Owner, o.RootKey, o.RecordKey, o.ParentRef, o.ResourceRef, o.ScopeRef, fingerprint})
 }
 

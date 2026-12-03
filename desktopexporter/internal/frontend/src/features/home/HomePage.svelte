@@ -5,6 +5,10 @@
         return 'duplicate span id'
       case 'span_refused':
         return 'rejected by the store'
+      case 'eval_refused':
+        return 'rejected eval record'
+      case 'eval_container_invalid':
+        return 'invalid eval file or archive'
       case 'receiver_recursion_depth':
         return 'receiver protobuf nesting limit'
       default:

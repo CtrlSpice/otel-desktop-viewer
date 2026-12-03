@@ -7,20 +7,8 @@ import {
 } from './otlp-file'
 import { telemetryAPI } from '../telemetry-service'
 import type { ImportFailure } from '@/types/import-types'
-import { detectImportFile } from './import-file'
-import { evalAPI } from '../../features/evals/services/eval-service'
 
 const signals: readonly ImportSignal[] = ['traces', 'logs', 'metrics']
-const evalRunListeners = new Set<() => void>()
-
-export function onEvalExperimentsChanged(listener: () => void): () => void {
-  evalRunListeners.add(listener)
-  return () => evalRunListeners.delete(listener)
-}
-
-function notifyEvalExperimentsChanged() {
-  for (const listener of evalRunListeners) listener()
-}
 
 function isReply(value: unknown): value is object {
   return value !== null && typeof value === 'object' && !Array.isArray(value)
@@ -164,23 +152,12 @@ export function createFileImporter(
           if (batchController.signal.aborted) return
           let issues: string[]
           try {
-            if (
-              __EVALS_BUILT__ &&
-              (await detectImportFile(file, batchController.signal)) === 'eval'
-            ) {
-              navigation?.record(undefined)
-              issues = await evalAPI.ingestEvalFile(
-                file,
-                batchController.signal
-              )
-              notifyEvalExperimentsChanged()
-            } else
-              issues = await importOTLPFile(
-                file,
-                pageURL,
-                batchController.signal,
-                navigation?.record
-              )
+            issues = await importOTLPFile(
+              file,
+              pageURL,
+              batchController.signal,
+              navigation?.record
+            )
           } catch (error) {
             if (batchController.signal.aborted) return
             issues = [

@@ -10,6 +10,9 @@ import (
 
 type connection struct{ driver.Conn }
 
+// ConnExecutor wraps a driver.Conn as a catalogue Executor.
+func ConnExecutor(conn driver.Conn) Executor { return connection{conn} }
+
 func (c connection) ExecContext(ctx context.Context, q string, values ...any) (sql.Result, error) {
 	args, err := arguments(c.Conn, values)
 	if err != nil {

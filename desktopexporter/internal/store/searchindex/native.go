@@ -11,9 +11,22 @@ import (
 	pv "github.com/apache/arrow-go/v18/parquet/variant"
 )
 
+func isRootDocument(segment any) bool {
+	switch segment {
+	case "body", "input", "target", "output":
+		return true
+	default:
+		return false
+	}
+}
+
 // Metadata dictionary offsets are not identities. Hash typed contents instead,
 // retaining non-NaN float bits and canonical object key order without payload JSON.
 func (o *Object) walkNative(v pv.Value, path []any, key string) (string, string, error) {
+	return o.walkNativeRoot(v, path, key, false)
+}
+
+func (o *Object) walkNativeRoot(v pv.Value, path []any, key string, includeRoot bool) (string, string, error) {
 	var text, identity, kind string
 	childPath := func(part any) []any { return append(append([]any(nil), path...), part) }
 	switch x := v.Value().(type) {
@@ -61,7 +74,7 @@ func (o *Object) walkNative(v pv.Value, path []any, key string) (string, string,
 			if err != nil {
 				return "", "", err
 			}
-			_, id, err := o.walkNative(child, childPath(i), "")
+			_, id, err := o.walkNativeRoot(child, childPath(i), "", false)
 			if err != nil {
 				return "", "", err
 			}
@@ -79,7 +92,7 @@ func (o *Object) walkNative(v pv.Value, path []any, key string) (string, string,
 		sort.Strings(keys)
 		children := []string{"map"}
 		for _, key := range keys {
-			_, id, err := o.walkNative(fields[key], childPath(key), key)
+			_, id, err := o.walkNativeRoot(fields[key], childPath(key), key, false)
 			if err != nil {
 				return "", "", err
 			}
@@ -89,7 +102,7 @@ func (o *Object) walkNative(v pv.Value, path []any, key string) (string, string,
 	default:
 		return "", "", fmt.Errorf("unsupported catalogue native type %v", v.Type())
 	}
-	if len(path) > 1 || path[0] == "body" {
+	if len(path) > 1 || includeRoot || isRootDocument(path[0]) {
 		o.Entries = append(o.Entries, Entry{Path: path, Kind: kind, NativeText: &text, NativeIdentity: identity, Container: kind == "map" || kind == "array", Attribute: len(path) > 1, KeyText: key})
 	}
 	return text, identity, nil

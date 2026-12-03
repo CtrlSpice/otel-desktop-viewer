@@ -7,7 +7,6 @@ import (
 	"net/http/httptest"
 	"testing"
 
-	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/features"
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/server/apidoc"
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/server/rpc"
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/storetest"
@@ -67,10 +66,6 @@ func TestOpenAPIDiscoveryAndAgentWorkflow(t *testing.T) {
 	settingsGetSchema := rawDoc["paths"].(map[string]any)["/api/settings"].(map[string]any)["get"].(map[string]any)["responses"].(map[string]any)["200"].(map[string]any)["content"].(map[string]any)["application/json"].(map[string]any)["schema"].(map[string]any)
 	require.NotContains(t, settingsGetSchema["properties"], "path", "Settings snapshot schema must not expose local filesystem paths")
 	require.NotContains(t, settingsGetSchema["properties"], "filePath", "Settings snapshot schema must not expose local filesystem paths")
-	for _, path := range []string{"/api/evals/ingest", "/api/evals/experiments", "/api/evals/experiments/{id}/rows"} {
-		_, exists := doc.Paths[path]
-		require.Equal(t, features.EvalsBuilt, exists, path)
-	}
 	require.Contains(t, doc.Paths["/api/data/{method}"].Post.Responses["200"].Content, rpc.ArrowStreamContentType)
 	require.Equal(t, []string{"Viewer UI"}, doc.Paths["/api/data/{method}"].Post.Tags)
 	require.Equal(t, []string{"JSON-RPC"}, doc.Paths["/rpc"].Post.Tags)

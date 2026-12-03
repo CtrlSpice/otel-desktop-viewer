@@ -46,14 +46,16 @@ func BuildSearchSQL(node *search.QueryNode, mapper search.FieldMapper, timeCondi
 			 or p.path_id in(select id from search_paths where is_attribute and regexp_matches(lower(key_text),`+pattern+`)))`)
 			conditions = append(conditions, "search_record.id in(select candidate_id from "+hit+")")
 		}
-		predicate := "false"
+		positivePredicate := "false"
 		if len(conditions) > 0 {
-			predicate = "(" + strings.Join(conditions, " and ") + ")"
+			positivePredicate = "(" + strings.Join(conditions, " and ") + ")"
 		}
 		if q.FieldOperator == "NOT CONTAINS" {
-			predicate = "not (" + predicate + ")"
+			negScope := strings.ReplaceAll(scope, "search_record.", "search_neg.")
+			negPredicate := strings.ReplaceAll(positivePredicate, "search_record.", "search_neg.")
+			return "not exists(select 1 from search_owners search_neg where search_neg.signal='" + signal + "' and (" + negScope + ") and (" + negPredicate + "))", nil
 		}
-		return predicate, nil
+		return positivePredicate, nil
 	}
 	// A selected native child must belong to this candidate's context chain.
 	// Otherwise a text hit in one event/datapoint could combine with a typed
@@ -69,9 +71,18 @@ func BuildSearchSQL(node *search.QueryNode, mapper search.FieldMapper, timeCondi
 	if err != nil {
 		return "", "", nil, err
 	}
-	graph := `search_scope_refs as materialized (
-	 select c.id candidate_id,unnest([c.ref,c.parent_ref,p.parent_ref,c.resource_ref,c.scope_ref,p.resource_ref,p.scope_ref,g.resource_ref,g.scope_ref]) ref
-	 from search_owners c left join search_owners p on p.ref=c.parent_ref left join search_owners g on g.ref=p.parent_ref where c.signal='` + signal + `'),
+	scopeRefs := `select c.id candidate_id,unnest([c.ref,c.parent_ref,p.parent_ref,g.parent_ref,c.resource_ref,c.scope_ref,p.resource_ref,p.scope_ref,g.resource_ref,g.scope_ref]) ref
+	 from search_owners c left join search_owners p on p.ref=c.parent_ref left join search_owners g on g.ref=p.parent_ref where c.signal='` + signal + `'`
+	if signal == "experiment" {
+		scopeRefs += ` union all
+	 select c.id candidate_id,rg.ref
+	 from search_owners c
+	 left join search_owners p on p.ref=c.parent_ref
+	 left join search_owners g on g.ref=p.parent_ref
+	 join search_owners rg on rg.signal='experiment' and rg.owner='grade' and rg.parent_ref in (c.ref,c.parent_ref,p.parent_ref,g.parent_ref)
+	 where c.signal='experiment'`
+	}
+	graph := `search_scope_refs as materialized (` + scopeRefs + `),
 	 search_scope as materialized(select distinct r.candidate_id,o.id owner_id from search_scope_refs r join search_owners o using(ref))`
 	cte = "with " + graph
 	if len(hits) > 0 {

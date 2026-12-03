@@ -27,7 +27,6 @@ const (
 )
 
 type Server struct {
-	evalServer
 	server         http.Server
 	store          *store.Store
 	databases      DatabaseManager
@@ -115,17 +114,9 @@ func NewServer(endpoint string, otlpHTTPPort int, store *store.Store, logger *za
 		streamDone:     make(chan struct{}),
 	}
 	s.jsonrpcHandler.SetDiscoverDocument(apidoc.OpenRPCDocument)
-	host, _, err := net.SplitHostPort(endpoint)
-	if err != nil {
+	if _, _, err := net.SplitHostPort(endpoint); err != nil {
 		return nil, fmt.Errorf("invalid viewer endpoint: %w", err)
 	}
-	if host == "" || host == "0.0.0.0" {
-		host = "127.0.0.1"
-	}
-	if host == "::" {
-		host = "::1"
-	}
-	s.evalServer = newEvalServer(store, host, otlpHTTPPort)
 
 	for _, option := range options {
 		option(&s)
@@ -178,7 +169,6 @@ func (s *Server) ListenAddr() string {
 // Shutdown drains in-flight requests within a bounded window, cancels base
 // request contexts for long-running handlers, and waits for Serve to exit.
 func (s *Server) Shutdown(ctx context.Context) error {
-	defer s.closeEvals()
 	defer s.cancelBase()
 	s.stopStreams.Do(func() { close(s.streamDone) })
 	s.startMu.Lock()

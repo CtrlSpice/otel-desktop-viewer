@@ -64,7 +64,12 @@
     {/if}
     {#each rejectionGroups as group (group.kind)}
       {@const requests = group.kind === 'receiver_recursion_depth'}
-      {@const unit = requests ? 'request' : 'record'}
+      {@const unit =
+        group.kind === 'eval_container_invalid'
+          ? 'file'
+          : requests
+            ? 'request'
+            : 'record'}
       <DisclosureSignalCard title={rejectionLabel(group.kind)} wrapTitle>
         {#snippet badge()}
           <span class="issues-count">

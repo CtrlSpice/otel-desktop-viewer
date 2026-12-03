@@ -11,6 +11,10 @@ describe('rejectionLabel', () => {
   it('labels known rejection kinds', () => {
     expect(rejectionLabel('span_already_stored')).toBe('duplicate span id')
     expect(rejectionLabel('span_refused')).toBe('rejected by the store')
+    expect(rejectionLabel('eval_refused')).toBe('rejected eval record')
+    expect(rejectionLabel('eval_container_invalid')).toBe(
+      'invalid eval file or archive'
+    )
   })
 
   it('falls back to unknown and prototype-named kinds', () => {

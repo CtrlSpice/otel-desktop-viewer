@@ -4,22 +4,11 @@ const evals = process.env.EVALS ?? '0'
 if (evals !== '0' && evals !== '1') throw new Error('EVALS must be 0 or 1')
 const port = evals === '1' ? 3003 : 3002
 const baseURL = `http://127.0.0.1:${port}`
-const evalsOnlySpecs = [
-  '**/evals.spec.ts',
-  '**/eval-source-copy.spec.ts',
-  '**/eval-mounted-state.spec.ts',
-]
-const evalsBuildSpecs = [
-  ...evalsOnlySpecs,
-  '**/build-features.spec.ts',
-  '**/workspace-shell.spec.ts',
-]
+const evalsBuildSpecs = ['**/workspace-shell.spec.ts']
 
 export default defineConfig({
   testDir: '../e2e',
-  ...(evals === '1'
-    ? { testMatch: evalsBuildSpecs, testIgnore: [] }
-    : { testIgnore: evalsOnlySpecs }),
+  testMatch: evals === '1' ? evalsBuildSpecs : undefined,
   outputDir: '../test-results',
   fullyParallel: true,
   forbidOnly: Boolean(process.env.CI),

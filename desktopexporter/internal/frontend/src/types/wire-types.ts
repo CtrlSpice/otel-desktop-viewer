@@ -16,7 +16,7 @@ export type JsonStats = {
     lastReceived: string | null
   }
   rejections: {
-    signal: 'traces' | 'logs' | 'metrics'
+    signal: 'traces' | 'logs' | 'metrics' | 'evals'
     kind: string
     occurrences: number
     samples: { traceID: string; spanID: string }[]

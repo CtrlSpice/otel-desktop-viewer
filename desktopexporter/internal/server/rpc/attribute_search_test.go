@@ -57,9 +57,16 @@ func TestSearchAttributeMatches(t *testing.T) {
 	})
 
 	t.Run("rejects malformed params", func(t *testing.T) {
-		for _, params := range []any{[]string{}, []string{"a", "b"}, []int{1}} {
+		for _, params := range []any{
+			[]string{},
+			[]string{"a", "b"},
+			[]int{1},
+			map[string]any{"term": "a", "signal": "evals"},
+			map[string]any{"term": "a", "signal": "experiment"},
+			map[string]any{"term": "a", "signal": "span"},
+		} {
 			_, err := handler.Handle(context.Background(), createRequest("searchAttributeMatches", params))
-			assert.Error(t, err, "params %v", params)
+			assert.ErrorIs(t, err, jsonrpc2.ErrInvalidParams, "params %v", params)
 		}
 	})
 }
