@@ -115,10 +115,14 @@ func TestSettingsCommandReadUpdateClearAndReset(t *testing.T) {
 	assert.Equal(t, []string{"(?i)^customer_id$"}, snap.Effective.BlockedKeyPatterns)
 	assert.Empty(t, snap.Effective.BlockedValues)
 
-	// Invalid regex pattern surfaces server validation error.
+	// Invalid regex pattern and zero db-max-memory surface server validation errors.
 	_, _, err = execCLI(t, cliOptions{client: client}, "settings", "--redact-value-pattern", ".*")
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "matches empty text")
+
+	_, _, err = execCLI(t, cliOptions{client: client}, "settings", "--db-max-memory", "0")
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "128MB")
 
 	// Conflicting CLI flags fail cleanly.
 	_, _, err = execCLI(t, cliOptions{client: client}, "settings", "--redact-key-pattern", "foo", "--clear-redact-key-patterns")

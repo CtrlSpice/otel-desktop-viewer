@@ -27,7 +27,7 @@ func TestResolvePrecedenceAndSpecialValues(t *testing.T) {
 		BrowserPort:           intPtr(9000),
 		OpenBrowser:           boolPtr(false),
 		DBMaxSize:             strPtr("0"),
-		DBMaxMemory:           strPtr("0"),
+		DBMaxMemory:           strPtr("512MB"),
 		SelfTelemetryEndpoint: strPtr(" http://localhost:4327 "),
 	}
 	flags := Overrides{
@@ -76,8 +76,8 @@ func TestResolvePrecedenceAndSpecialValues(t *testing.T) {
 	assert.Equal(t, DefaultDBMaxMemory, resolved.Effective.DBMaxMemory)
 	assert.Equal(t, SourceFlag, resolved.Sources.DBMaxMemory)
 
-	// Minimum non-zero dbMaxMemory (128MB) and 0 (DuckDB default) succeed.
-	for _, mem := range []string{"0", "128MB", "4GB"} {
+	// Minimum dbMaxMemory (128MB) and larger values succeed.
+	for _, mem := range []string{"128MB", "4GB"} {
 		r, err := Resolve(FileValues{DBMaxMemory: strPtr(mem)}, Overrides{})
 		require.NoError(t, err, mem)
 		assert.Equal(t, mem, r.Effective.DBMaxMemory)
@@ -138,6 +138,8 @@ func TestResolveValidationErrors(t *testing.T) {
 		{name: "plus sign dbMaxSize", saved: FileValues{DBMaxSize: strPtr("+2GB")}},
 		{name: "overflow dbMaxSize", saved: FileValues{DBMaxSize: strPtr("99999999TB")}},
 		{name: "blank dbMaxMemory in file", saved: FileValues{DBMaxMemory: strPtr("")}},
+		{name: "zero dbMaxMemory in file", saved: FileValues{DBMaxMemory: strPtr("0")}},
+		{name: "zero dbMaxMemory flag", flags: Overrides{DBMaxMemory: strPtr("0MB")}},
 		{name: "invalid dbMaxMemory", saved: FileValues{DBMaxMemory: strPtr("huge")}},
 		{name: "plus sign dbMaxMemory", saved: FileValues{DBMaxMemory: strPtr("+2GB")}},
 		{name: "overflow dbMaxMemory", saved: FileValues{DBMaxMemory: strPtr("99999999TB")}},
@@ -431,8 +433,10 @@ func TestParseDBMaxMemory(t *testing.T) {
 	}{
 		{input: "", want: -1},
 		{input: "  ", want: -1},
-		{input: "0", want: 0},
-		{input: "0B", want: 0},
+		{input: "0", wantErr: true},
+		{input: "0B", wantErr: true},
+		{input: "0MB", wantErr: true},
+		{input: "0GB", wantErr: true},
 		{input: "128MB", want: MinDBMaxMemoryBytes},
 		{input: "2GB", want: 2 << 30},
 		{input: "1B", wantErr: true},

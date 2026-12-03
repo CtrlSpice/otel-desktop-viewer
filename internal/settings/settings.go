@@ -557,7 +557,7 @@ func validateDBMaxSize(raw string) error {
 }
 
 func validateDBMaxMemory(raw string) error {
-	return validateByteLimit("dbMaxMemory", `use "0" for DuckDB's default`, raw, ParseDBMaxMemory)
+	return validateByteLimit("dbMaxMemory", `minimum 128MB`, raw, ParseDBMaxMemory)
 }
 
 // NormalizeEndpoint trims whitespace, lowercases http and https schemes, and strips a bare root slash.

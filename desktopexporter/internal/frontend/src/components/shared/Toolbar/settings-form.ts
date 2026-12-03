@@ -72,8 +72,7 @@ export const SETTING_HELP: Record<
   httpPort: 'Receives OTLP telemetry over HTTP.',
   grpcPort: 'Receives OTLP telemetry over gRPC.',
   dbMaxSize: 'Prunes oldest telemetry on disk above this size (0 = unlimited).',
-  dbMaxMemory:
-    'Caps DuckDB RAM for queries and ingestion, minimum 128MB (0 = DuckDB default).',
+  dbMaxMemory: 'Caps memory used for queries and ingestion, minimum 128MB.',
   selfTelemetryEndpoint:
     'Exports viewer traces and metrics (e.g. localhost:4327).',
   blockedKeyPatterns:
@@ -469,17 +468,17 @@ type StorageSizeValidation =
 function validateStorageSize(
   raw: string,
   unit: StorageUnit,
-  zeroHint: string
+  hint: string
 ): StorageSizeValidation {
   const size = raw.trim()
   if (!size) {
     return {
       ok: false,
-      error: `Enter a whole number (like 2), or ${zeroHint}.`,
+      error: `Enter a whole number (like 2), ${hint}.`,
     }
   }
   if (!/^\d+$/.test(size)) {
-    return { ok: false, error: `Use a whole number, or ${zeroHint}.` }
+    return { ok: false, error: `Use a whole number, ${hint}.` }
   }
   const bytes = BigInt(size) * sizeMultiplier(unit)
   if (bytes > MAX_INT64) {
@@ -492,7 +491,7 @@ function validateStorageSize(
 }
 
 function validateDBMaxSize(raw: string, unit: StorageUnit): string | undefined {
-  const result = validateStorageSize(raw, unit, '0 for no limit')
+  const result = validateStorageSize(raw, unit, 'or 0 for no limit')
   return result.ok ? undefined : result.error
 }
 
@@ -500,10 +499,10 @@ function validateDBMaxMemory(
   raw: string,
   unit: StorageUnit
 ): string | undefined {
-  const result = validateStorageSize(raw, unit, "0 for DuckDB's default")
+  const result = validateStorageSize(raw, unit, 'minimum 128MB')
   if (!result.ok) return result.error
-  if (result.bytes > 0n && result.bytes < MIN_DB_MAX_MEMORY_BYTES) {
-    return "Minimum non-zero memory limit is 128MB (use 0 for DuckDB's default)."
+  if (result.bytes < MIN_DB_MAX_MEMORY_BYTES) {
+    return 'Minimum memory limit is 128MB.'
   }
   return undefined
 }

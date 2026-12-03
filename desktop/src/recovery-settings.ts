@@ -151,7 +151,7 @@ function isValidSavedDbMaxMemory(value: unknown): value is string {
     return false
   }
   const bytes = parseSavedByteSize(value)
-  return bytes !== null && (bytes === 0n || bytes >= MIN_DB_MAX_MEMORY_BYTES)
+  return bytes !== null && bytes >= MIN_DB_MAX_MEMORY_BYTES
 }
 
 function isValidSavedSelfTelemetryEndpoint(value: unknown): value is string {

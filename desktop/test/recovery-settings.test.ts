@@ -186,6 +186,8 @@ test('mergeStartupPortsIntoSettingsJson preserves valid fields and drops invalid
     { dbMaxSize: '1.5GB' },
     { dbMaxSize: '512MiB' },
     { dbMaxSize: '9999999999TB' },
+    { dbMaxMemory: '0' },
+    { dbMaxMemory: '0MB' },
     { dbMaxMemory: '64MB' },
     { dbMaxMemory: '134217727' },
     { dbMaxMemory: '1.5GB' },

@@ -274,7 +274,7 @@ func TestStoreMemoryCapAndSwitchPreservation(t *testing.T) {
 	assert.Equal(t, firstPath, s.DBPath())
 	assert.Equal(t, "256.0 MiB", readMemoryLimitSetting(t, s))
 
-	// Zero leaves DuckDB's built-in default limit active.
+	// Omitting a positive cap leaves memory_limit unset for internal test stores.
 	defaultStore, err := NewStore(ctx, "", zap.NewNop(), WithMemoryCap(0))
 	require.NoError(t, err)
 	defer defaultStore.Close()

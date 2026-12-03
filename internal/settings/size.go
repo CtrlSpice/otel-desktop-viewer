@@ -13,19 +13,19 @@ const DefaultDBMaxSize = "2GB"
 // DefaultDBMaxMemory is the default DuckDB memory limit as a human-readable string.
 const DefaultDBMaxMemory = "2GB"
 
-// MinDBMaxMemoryBytes is the minimum non-zero DuckDB memory limit (128MB).
+// MinDBMaxMemoryBytes is the minimum DuckDB memory limit (128MB).
 const MinDBMaxMemoryBytes = 128 << 20
 
-// ParseDBMaxMemory parses a DuckDB memory limit string ("2GB", "512MB", "0").
-// Non-zero values below 128MB are rejected, while "0" leaves DuckDB's built-in
-// default limit in place and an empty string returns -1 (unset).
+// ParseDBMaxMemory parses a DuckDB memory limit string ("2GB", "512MB").
+// Values below 128MB (including "0") are rejected, and an empty string
+// returns -1 (unset).
 func ParseDBMaxMemory(s string) (int64, error) {
 	bytes, err := ParseByteSize(s)
 	if err != nil {
 		return 0, err
 	}
-	if bytes > 0 && bytes < MinDBMaxMemoryBytes {
-		return 0, fmt.Errorf("minimum non-zero DuckDB memory limit is 128MB (use 0 for DuckDB's default)")
+	if bytes >= 0 && bytes < MinDBMaxMemoryBytes {
+		return 0, fmt.Errorf("minimum memory limit is 128MB")
 	}
 	return bytes, nil
 }

@@ -14,7 +14,7 @@ FLAGS
       --browser-port int                   Set saved viewer HTTP port
       --clear-redact-key-patterns          Clear saved blocked key regexes
       --clear-redact-value-patterns        Clear saved blocked value regexes
-      --db-max-memory string               Set saved maximum DuckDB working memory
+      --db-max-memory string               Set saved memory limit for queries and ingestion (minimum 128MB)
       --db-max-size string                 Set saved maximum telemetry-store size
       --endpoint string                    Running viewer HTTP endpoint (default "http://localhost:8000")
       --grpc int                           Set saved OTLP gRPC port

@@ -33,7 +33,7 @@ Client commands use `--endpoint` with the viewer HTTP address.
 | --- | --- | --- |
 | `--db <path>` | Omitted | Open a specific DuckDB file outside managed sessions. Without this option, the viewer persists managed sessions in your OS app-data directory (starting with `current.duckdb`). |
 | `--db-max-size <size>` | `2GB` | Set the size threshold for automatic deletion of the oldest telemetry; `0` disables automatic deletion. |
-| `--db-max-memory <size>` | `2GB` | Cap DuckDB working memory for queries and ingestion, minimum `128MB` (`0` uses DuckDB's built-in 80% host RAM limit). |
+| `--db-max-memory <size>` | `2GB` | Cap DuckDB working memory for queries and ingestion, minimum `128MB`. |
 
 To save telemetry with a custom threshold:
 

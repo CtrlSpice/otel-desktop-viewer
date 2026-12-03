@@ -36,8 +36,8 @@ type Config struct {
 	DbMaxSize string `mapstructure:"db_max_size"`
 
 	// DbMaxMemory caps DuckDB's working memory as a human-readable byte size
-	// (e.g. "512MB", "2GB"). "0" leaves DuckDB's built-in default limit active.
-	// Non-zero values must be at least 128MB, and an empty string defaults to 2GB.
+	// (e.g. "512MB", "2GB"). Configured values must be at least 128MB, and an
+	// empty string defaults to 2GB.
 	DbMaxMemory string `mapstructure:"db_max_memory"`
 
 	// Telemetry controls whether the extension instruments its own operation

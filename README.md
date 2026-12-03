@@ -172,7 +172,7 @@ Launch **OTel Desktop Viewer** from Applications (macOS), the Start menu (Window
 otel-desktop-viewer
 ```
 
-By default, the viewer stores persistent managed sessions in your app-data directory (starting with `current.duckdb`, a `2GB` disk retention cap, and a `2GB` DuckDB working memory limit) and receives OTLP on `localhost:4317` (gRPC) and `localhost:4318` (HTTP). Pass `--db-max-memory` (minimum non-zero `128MB`, or `0` for DuckDB's built-in 80% host RAM limit), run `otel-desktop-viewer settings --db-max-memory`, or open `Settings > Startup` to adjust the memory limit.
+By default, the viewer stores persistent managed sessions in your app-data directory (starting with `current.duckdb`, a `2GB` disk retention cap, and a `2GB` DuckDB working memory limit) and receives OTLP on `localhost:4317` (gRPC) and `localhost:4318` (HTTP). Pass `--db-max-memory` (minimum `128MB`), run `otel-desktop-viewer settings --db-max-memory`, or open `Settings > Startup` to adjust the memory limit.
 
 Use the session switcher in the toolbar to switch captures or start a new one. Pass `--db` to open a specific DuckDB file outside managed sessions:
 

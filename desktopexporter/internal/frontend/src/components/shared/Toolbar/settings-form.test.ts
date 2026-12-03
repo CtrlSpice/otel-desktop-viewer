@@ -211,6 +211,9 @@ describe('settings-form', () => {
     expect(SETTING_HELP.selfTelemetryEndpoint).toBe(
       'Exports viewer traces and metrics (e.g. localhost:4327).'
     )
+    expect(SETTING_HELP.dbMaxMemory).toBe(
+      'Caps memory used for queries and ingestion, minimum 128MB.'
+    )
 
     expect(
       validateSettingsDraft({ ...base, dbMaxSize: '512', dbMaxSizeUnit: 'MB' })
@@ -234,17 +237,29 @@ describe('settings-form', () => {
         dbMaxMemoryUnit: 'MB',
       })
     ).toEqual({})
-    expect(validateSettingsDraft({ ...base, dbMaxMemory: '0' })).toEqual({})
+    expect(
+      validateSettingsDraft({ ...base, dbMaxMemory: '0' }).dbMaxMemory
+    ).toBe('Minimum memory limit is 128MB.')
+    expect(
+      validateSettingsDraft({
+        ...base,
+        dbMaxMemory: '0',
+        dbMaxMemoryUnit: 'MB',
+      }).dbMaxMemory
+    ).toBe('Minimum memory limit is 128MB.')
     expect(
       validateSettingsDraft({
         ...base,
         dbMaxMemory: '64',
         dbMaxMemoryUnit: 'MB',
       }).dbMaxMemory
-    ).toContain('128MB')
+    ).toBe('Minimum memory limit is 128MB.')
+    expect(
+      validateSettingsDraft({ ...base, dbMaxMemory: '' }).dbMaxMemory
+    ).toBe('Enter a whole number (like 2), minimum 128MB.')
     expect(
       validateSettingsDraft({ ...base, dbMaxMemory: 'lots' }).dbMaxMemory
-    ).toBeDefined()
+    ).toBe('Use a whole number, minimum 128MB.')
 
     expect(
       validateSettingsDraft({

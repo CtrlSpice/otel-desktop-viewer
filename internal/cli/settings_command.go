@@ -208,7 +208,7 @@ func newSettingsCommand(client *http.Client) *cobra.Command {
 	cmd.Flags().IntVar(&opts.browserPort, "browser-port", 0, "Set saved viewer HTTP port")
 	cmd.Flags().BoolVar(&opts.openBrowser, "open-browser", false, "Set saved open-browser preference")
 	cmd.Flags().StringVar(&opts.dbMaxSize, "db-max-size", "", "Set saved maximum telemetry-store size")
-	cmd.Flags().StringVar(&opts.dbMaxMemory, "db-max-memory", "", "Set saved maximum DuckDB working memory")
+	cmd.Flags().StringVar(&opts.dbMaxMemory, "db-max-memory", "", "Set saved memory limit for queries and ingestion (minimum 128MB)")
 	cmd.Flags().StringVar(&opts.selfTelemetryEndpoint, "self-telemetry-endpoint", "", "Set saved viewer OTLP/gRPC telemetry endpoint (empty disables)")
 	cmd.Flags().BoolVar(&opts.reset, "reset", false, "Reset all saved settings to built-in defaults")
 	return cmd

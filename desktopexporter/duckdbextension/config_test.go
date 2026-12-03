@@ -75,8 +75,9 @@ func TestExtensionConfigValidate(t *testing.T) {
 			cfg:  Config{Endpoint: "localhost:8000", DbMaxMemory: "2GB"},
 		},
 		{
-			name: "zero uses DuckDB default memory limit",
-			cfg:  Config{Endpoint: "localhost:8000", DbMaxMemory: "0"},
+			name:    "zero max memory rejected",
+			cfg:     Config{Endpoint: "localhost:8000", DbMaxMemory: "0"},
+			wantErr: "invalid db_max_memory",
 		},
 		{
 			name:    "invalid max memory",

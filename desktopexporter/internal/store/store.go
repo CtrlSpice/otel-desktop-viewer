@@ -91,8 +91,8 @@ type Store struct {
 	// SetRetentionCap before the store is shared; read without locking.
 	retentionCapBytes int64
 
-	// memoryCapBytes caps DuckDB's working memory in bytes. 0 leaves DuckDB's
-	// built-in default limit active.
+	// memoryCapBytes caps DuckDB's working memory in bytes. Non-positive values
+	// leave the memory cap unset on internal unit-test stores.
 	memoryCapBytes int64
 
 	// logger is never nil: NewStore substitutes a no-op when given one, so
@@ -108,7 +108,7 @@ type storeConfig struct {
 }
 
 // WithMemoryCap sets DuckDB's memory_limit in bytes. Non-positive values leave
-// DuckDB's built-in default limit active.
+// the memory limit unset on the underlying DuckDB connection.
 func WithMemoryCap(bytes int64) StoreOption {
 	return func(cfg *storeConfig) {
 		if bytes < 0 {
@@ -130,7 +130,7 @@ func (s *Store) RetentionCap() int64 {
 }
 
 // MemoryCap returns DuckDB's configured memory limit in bytes, or 0 when
-// DuckDB's built-in default is active.
+// WithMemoryCap was omitted or non-positive.
 func (s *Store) MemoryCap() int64 {
 	return s.memoryCapBytes
 }

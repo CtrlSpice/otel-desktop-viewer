@@ -187,6 +187,19 @@ test('edits, saves, resets, discloses help, and passes accessibility checks on S
   const storageLimitInput = dialog.getByRole('textbox', {
     name: 'Storage limit',
   })
+  const memoryLimitInput = dialog.getByRole('textbox', {
+    name: 'Memory limit',
+  })
+
+  // Storage limit allows 0 (unlimited), while Memory limit rejects 0 below 128MB.
+  await storageLimitInput.fill('0')
+  await memoryLimitInput.fill('0')
+  await expect(dialog.getByText('Minimum memory limit is 128MB.')).toBeVisible()
+  await expect(
+    dialog.getByText('Enter a whole number (like 2), or 0 for no limit.')
+  ).toHaveCount(0)
+  await memoryLimitInput.fill('2')
+
   await storageLimitInput.fill('512')
   await dialog
     .getByLabel('Storage limit unit', { exact: true })

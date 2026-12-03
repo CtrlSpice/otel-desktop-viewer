@@ -337,6 +337,18 @@ func TestViewerStartupAppliesSavedSettingsAndRejectsCorruptFile(t *testing.T) {
 	})
 	require.Error(t, err)
 	assert.Empty(t, out)
+
+	// --db-max-memory 0 fails startup because memory limit requires at least 128MB.
+	_, _, err = execCLI(t, cliOptions{
+		settingsPath: filepath.Join(t.TempDir(), "settings", "settings.json"),
+		mergeErr:     true,
+		runViewer: func(context.Context, otelcol.CollectorSettings) error {
+			t.Fatal("viewer must not start with zero db-max-memory")
+			return nil
+		},
+	}, "--db-max-memory", "0")
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "128MB")
 }
 
 func TestRemovedTelemetryFlagIsRejected(t *testing.T) {
