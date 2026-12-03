@@ -282,4 +282,18 @@ func TestStoreMemoryCapAndSwitchPreservation(t *testing.T) {
 	defaultLimit := readMemoryLimitSetting(t, defaultStore)
 	assert.NotEmpty(t, defaultLimit)
 	assert.NotEqual(t, "256.0 MiB", defaultLimit)
+
+	// Paths containing '#' fall back to initConn without DSN query parsing and still apply memory_limit.
+	hashPath := filepath.Join(dir, "session#1.duckdb")
+	hashStore, err := NewStore(ctx, hashPath, zap.NewNop(), WithMemoryCap(capBytes))
+	require.NoError(t, err)
+	assert.Equal(t, "256.0 MiB", readMemoryLimitSetting(t, hashStore))
+	insertNamedLog(t, hashStore, "hash-path-log")
+	require.NoError(t, hashStore.Close())
+
+	reopenedHashStore, err := NewStore(ctx, hashPath, zap.NewNop(), WithMemoryCap(capBytes))
+	require.NoError(t, err)
+	defer reopenedHashStore.Close()
+	assert.Equal(t, "256.0 MiB", readMemoryLimitSetting(t, reopenedHashStore))
+	assert.Equal(t, []string{"hash-path-log"}, logBodies(t, reopenedHashStore))
 }

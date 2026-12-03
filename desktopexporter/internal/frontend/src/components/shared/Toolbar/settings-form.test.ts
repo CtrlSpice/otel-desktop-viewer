@@ -138,6 +138,20 @@ describe('settings-form', () => {
       isDraftDirty({ ...zeroDraft, dbMaxSizeUnit: 'MB' }, zeroSnapshot)
     ).toBe(false)
     expect(buildSavedPayload(zeroDraft, DEFAULTS).dbMaxSize).toBe('0')
+
+    // Valid byte sizes near MAX_INT64 clamp at MAX_INT64 / ONE_MB instead of overflowing validation.
+    const maxInt64 = '9223372036854775807'
+    expect(parseDBMaxSize(maxInt64)).toEqual({
+      value: '8796093022207',
+      unit: 'MB',
+    })
+    const maxSnapshot = makeSnapshot({ saved: { dbMaxSize: maxInt64 } })
+    const maxDraft = draftFromSnapshot(maxSnapshot)
+    expect(validateSettingsDraft(maxDraft)).toEqual({})
+    expect(isDraftDirty(maxDraft, maxSnapshot)).toBe(false)
+    expect(
+      buildSavedPayload(maxDraft, DEFAULTS, maxSnapshot.saved).dbMaxSize
+    ).toBe(maxInt64)
   })
 
   it('tracks selfTelemetryEnabled and compares effective endpoint strings', () => {

@@ -113,6 +113,7 @@ export function runningValueBadge(
 
 const ONE_MB = 1n << 20n
 const MAX_INT64 = (1n << 63n) - 1n
+const MAX_MB = MAX_INT64 / ONE_MB
 
 function sizeMultiplier(unit: string): bigint {
   switch (unit) {
@@ -147,7 +148,8 @@ export function parseDBMaxSize(raw: string): ParsedStorageSize {
   }
   const bytes = amount * sizeMultiplier(rawUnit)
   const mb = (bytes + ONE_MB - 1n) / ONE_MB
-  return { value: mb.toString(), unit: 'MB' }
+  const clamped = mb > MAX_MB ? MAX_MB : mb
+  return { value: clamped.toString(), unit: 'MB' }
 }
 
 export function formatDBMaxSize(value: string, unit: StorageUnit): string {

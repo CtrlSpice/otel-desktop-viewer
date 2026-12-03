@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 
@@ -188,7 +189,11 @@ func openDatabaseHandles(ctx context.Context, dbPath string, memoryCapBytes int6
 		}
 		return commits.Init(execer)
 	}
-	connector, err := duckdb.NewConnector(dbPath, initConn)
+	dsn := dbPath
+	if memoryCapBytes > 0 && dbPath != "" && !strings.ContainsAny(dbPath, "?#%") {
+		dsn = fmt.Sprintf("%s?memory_limit=%dB", dbPath, memoryCapBytes)
+	}
+	connector, err := duckdb.NewConnector(dsn, initConn)
 	if err != nil {
 		return databaseHandles{}, false, fmt.Errorf("%w: %w", ErrStoreInitFailed, err)
 	}
