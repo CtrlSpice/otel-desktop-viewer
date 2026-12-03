@@ -2052,6 +2052,7 @@ describe('MetricsPage aggregate fetching', () => {
   })
 
   it('uses an unbounded detail request and its effective window for aggregates', async () => {
+    localStorage.setItem('time-selection', JSON.stringify({ type: 'all' }))
     await renderSelected('Histogram')
     const detail = getMetricView.mock.calls.find(args => args[3] !== 0)
     expect(detail?.slice(1, 3)).toEqual([null, null])

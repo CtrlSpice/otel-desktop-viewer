@@ -411,4 +411,25 @@ describe('CustomTimeRange', () => {
     expect(saved.start).toBe(new Date('2026-11-01T05:30:00Z').getTime())
     expect(saved.end).toBe(new Date('2026-11-01T07:30:00Z').getTime())
   })
+
+  it('prefills End with latestDataMs when presetAnchor is latest', async () => {
+    vi.useFakeTimers()
+    vi.setSystemTime(new Date('2026-12-03T12:00:00.000Z'))
+    localStorage.setItem('time-tz', 'UTC')
+    setTestUrl('/traces')
+    let context:
+      import('@/contexts/time-context.svelte').TimeContext | undefined
+    renderWithContexts(CustomTimeRange, undefined, {
+      onTimeContext: ctx => {
+        context = ctx
+      },
+    })
+
+    const latestMs = Date.parse('2026-04-24T19:25:41.367Z')
+    context?.setLatestDataNs(BigInt(latestMs) * 1_000_000n)
+    await vi.runOnlyPendingTimersAsync()
+
+    expect(screen.getByLabelText('End')).toHaveValue('2026-04-24')
+    expect(screen.getByLabelText('End time')).toHaveValue('19:25:41.367')
+  })
 })

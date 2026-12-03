@@ -26,10 +26,22 @@ export const TIME_RANGE_PRESETS = [
 
 const [getTimeContext, setTimeContext] = createContext<TimeContext>()
 
-type PresetDurationMs = Exclude<
+export type PresetAnchor = 'now' | 'latest'
+
+export type PresetAnchorOptions = {
+  presetAnchor?: PresetAnchor
+  latestDataMs?: number | null
+}
+
+export type PresetDurationMs = Exclude<
   (typeof TIME_RANGE_PRESETS)[number]['durationMs'],
   undefined
 >
+
+const DEFAULT_TIME_SELECTION: TimeSelection = {
+  type: 'preset',
+  durationMs: 3_600_000,
+}
 
 type TimeSelection =
   | { type: 'all' }
@@ -48,18 +60,23 @@ export type QueryTimeRangeNs = {
 
 /**
  * Unix ms range for picker persistence, URL state and display adapters.
- * Presets store their duration and are anchored so the window ends at `nowMs`.
+ * Presets store their duration and are anchored at `nowMs` or `latestDataMs`.
  * Custom and recent use the stored bounds as-is.
  */
 export function selectionToQueryRangeMs(
   selection: TimeSelection,
-  nowMs: number
+  nowMs: number,
+  options?: PresetAnchorOptions
 ): QueryTimeRangeMs {
   if (selection.type === 'all') {
     return { startTime: null, endTime: null }
   }
   if (selection.type === 'preset') {
-    return { startTime: nowMs - selection.durationMs, endTime: nowMs }
+    const endMs =
+      options?.presetAnchor === 'latest' && options.latestDataMs != null
+        ? options.latestDataMs
+        : nowMs
+    return { startTime: endMs - selection.durationMs, endTime: endMs }
   }
   return { startTime: selection.start, endTime: selection.end }
 }
@@ -67,9 +84,14 @@ export function selectionToQueryRangeMs(
 /** Convert a picker selection to the absolute Unix nanoseconds query APIs use. */
 export function selectionToQueryRangeNs(
   selection: TimeSelection,
-  nowMs: number
+  nowMs: number,
+  options?: PresetAnchorOptions
 ): QueryTimeRangeNs {
-  const { startTime, endTime } = selectionToQueryRangeMs(selection, nowMs)
+  const { startTime, endTime } = selectionToQueryRangeMs(
+    selection,
+    nowMs,
+    options
+  )
   return {
     startTime: startTime === null ? null : BigInt(startTime) * 1_000_000n,
     endTime: endTime === null ? null : BigInt(endTime) * 1_000_000n,
@@ -79,7 +101,14 @@ export function selectionToQueryRangeNs(
 interface TimeContext {
   selection: TimeSelection
   tz: Timezone
+  presetAnchor: PresetAnchor
+  latestDataMs: number | null
+  lastPresetDurationMs: PresetDurationMs
   setSelection: (selection: TimeSelection) => void
+  setPresetAnchor: (anchor: PresetAnchor) => void
+  snapToLiveWindow: () => void
+  setLatestDataNs: (latestNs: bigint | null) => void
+  resetSessionLatestData: () => void
   adoptUrlWindow: (query: RouteQuery) => void
   setTz: (tz: Timezone) => void
 }
@@ -128,8 +157,9 @@ function isTimeSelection(value: unknown): value is TimeSelection {
   )
 }
 
-/** Restore a current persisted shape, otherwise use the unbounded default. */
+/** Restore a valid persisted selection, default fresh sessions to 1 hr, or fall back to All on invalid data. */
 function loadTimeSelection(raw: string | null): TimeSelection {
+  if (raw === null) return DEFAULT_TIME_SELECTION
   if (!raw) return { type: 'all' }
 
   try {
@@ -142,6 +172,10 @@ function loadTimeSelection(raw: string | null): TimeSelection {
 
 function parseTimezone(value: string | null): Timezone | null {
   return value ? normalizeTimezone(value) : null
+}
+
+function parsePresetAnchor(value: string | null): PresetAnchor | null {
+  return value === 'now' || value === 'latest' ? value : null
 }
 
 type RouteTimeSnapshot =
@@ -192,6 +226,12 @@ function createTimeContext(): TimeContext {
     localStorage.setItem('time-tz', restoredTz)
   }
 
+  const savedAnchor = localStorage.getItem('time-preset-anchor')
+  const restoredAnchor = parsePresetAnchor(savedAnchor)
+  if (savedAnchor && !restoredAnchor) {
+    localStorage.removeItem('time-preset-anchor')
+  }
+
   const urlTime = parseTimeQuery(readRoute().query)
 
   let selection = $state<TimeSelection>(
@@ -202,16 +242,23 @@ function createTimeContext(): TimeContext {
         : loadTimeSelection(savedSelection)
   )
   let tz = $state<Timezone>(restoredTz ?? 'local')
+  let presetAnchor = $state<PresetAnchor>(restoredAnchor ?? 'now')
+  let latestDataMs = $state<number | null>(null)
+  let lastPresetDurationMs = $state<PresetDurationMs>(
+    selection.type === 'preset' ? selection.durationMs : 3_600_000
+  )
 
   // The absolute window currently frozen in the URL. Presets stay live in
-  // memory (duration anchored to now) while the URL holds this fixed
-  // start/end snapshot, so the two legitimately disagree — the router
-  // subscription compares against this, not the live selection, to tell
-  // external changes (back/forward, shared links) from our own writes.
+  // memory while the URL holds this fixed start/end snapshot, so the two
+  // legitimately disagree. The router subscription compares against this, not
+  // the live selection, to tell external changes from our own writes.
   let urlWindowSnapshot: RouteTimeSnapshot | null = urlTime
 
   function syncUrl() {
-    const range = selectionToQueryRangeMs(selection, Date.now())
+    const range = selectionToQueryRangeMs(selection, Date.now(), {
+      presetAnchor,
+      latestDataMs,
+    })
     urlWindowSnapshot =
       range.startTime === null || range.endTime === null
         ? { type: 'all' }
@@ -229,8 +276,14 @@ function createTimeContext(): TimeContext {
   function setSelection(next: TimeSelection) {
     const now = Date.now()
     selection = next
+    if (next.type === 'preset') {
+      lastPresetDurationMs = next.durationMs
+    }
     localStorage.setItem('time-selection', JSON.stringify(selection))
-    const range = selectionToQueryRangeMs(selection, now)
+    const range = selectionToQueryRangeMs(selection, now, {
+      presetAnchor,
+      latestDataMs,
+    })
     if (
       (selection.type === 'custom' || selection.type === 'recent') &&
       range.startTime !== null &&
@@ -239,6 +292,53 @@ function createTimeContext(): TimeContext {
       recordRecentTimeRange(range.startTime, range.endTime, now)
     }
     syncUrl()
+  }
+
+  function setPresetAnchor(anchor: PresetAnchor) {
+    presetAnchor = anchor
+    localStorage.setItem('time-preset-anchor', anchor)
+    if (selection.type === 'preset') {
+      syncUrl()
+    }
+  }
+
+  function snapToLiveWindow() {
+    presetAnchor = 'now'
+    if (localStorage.getItem('time-preset-anchor')) {
+      localStorage.setItem('time-preset-anchor', 'now')
+    }
+    if (selection.type === 'custom' || selection.type === 'recent') {
+      setSelection({ type: 'preset', durationMs: lastPresetDurationMs })
+    } else if (selection.type === 'preset') {
+      syncUrl()
+    }
+  }
+
+  function setLatestDataNs(latestNs: bigint | null) {
+    const nextMs =
+      latestNs === null || latestNs <= 0n
+        ? null
+        : Number((latestNs + 999_999n) / 1_000_000n)
+    if (latestDataMs !== nextMs) {
+      latestDataMs = nextMs
+    }
+    if (
+      nextMs !== null &&
+      !parsePresetAnchor(localStorage.getItem('time-preset-anchor')) &&
+      !urlTime &&
+      selection.type === 'preset' &&
+      Date.now() - nextMs > selection.durationMs &&
+      presetAnchor !== 'latest'
+    ) {
+      presetAnchor = 'latest'
+    }
+  }
+
+  function resetSessionLatestData() {
+    latestDataMs = null
+    if (!parsePresetAnchor(localStorage.getItem('time-preset-anchor'))) {
+      presetAnchor = 'now'
+    }
   }
 
   function setTz(newTz: Timezone) {
@@ -278,7 +378,20 @@ function createTimeContext(): TimeContext {
     get tz() {
       return tz
     },
+    get presetAnchor() {
+      return presetAnchor
+    },
+    get latestDataMs() {
+      return latestDataMs
+    },
+    get lastPresetDurationMs() {
+      return lastPresetDurationMs
+    },
     setSelection,
+    setPresetAnchor,
+    snapToLiveWindow,
+    setLatestDataNs,
+    resetSessionLatestData,
     adoptUrlWindow,
     setTz,
   }
@@ -287,5 +400,13 @@ function createTimeContext(): TimeContext {
   return timeContext
 }
 
-export { createTimeContext, getTimeContext }
+function getTimeContextOptional(): TimeContext | undefined {
+  try {
+    return getTimeContext()
+  } catch {
+    return undefined
+  }
+}
+
+export { createTimeContext, getTimeContext, getTimeContextOptional }
 export type { TimeContext, TimeSelection }

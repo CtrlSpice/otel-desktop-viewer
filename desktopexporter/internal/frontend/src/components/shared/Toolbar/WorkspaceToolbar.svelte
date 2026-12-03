@@ -10,9 +10,23 @@
   import IconButton from '../IconButton.svelte'
   import { getNavigationCounts } from '@/contexts/navigation-counts.svelte'
   import { getDataChanges } from '@/contexts/data-changes.svelte'
+  import { getTimeContextOptional } from '@/contexts/time-context.svelte'
 
   const totals = getNavigationCounts()
   const changes = getDataChanges()
+  const time = getTimeContextOptional()
+
+  $effect(() => {
+    if (
+      changes?.live &&
+      time &&
+      (time.selection.type === 'custom' ||
+        time.selection.type === 'recent' ||
+        time.presetAnchor === 'latest')
+    ) {
+      changes.setLive(false)
+    }
+  })
 
   let {
     search,
@@ -69,7 +83,14 @@
                     ? 'Pause Live updates'
                     : 'Live · reconnecting'
                   : 'Start Live updates'}
-                onclick={() => changes.setLive(!changes.live)}
+                onclick={() => {
+                  if (!changes.live) {
+                    time?.snapToLiveWindow()
+                    changes.setLive(true)
+                  } else {
+                    changes.setLive(false)
+                  }
+                }}
               >
                 <HugeiconsIcon
                   icon={LiveStreaming02Icon}

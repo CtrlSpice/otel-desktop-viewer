@@ -1741,7 +1741,7 @@ test.describe('home page accessibility', () => {
     await expect(trigger).toHaveText('')
     await expect(trigger).toHaveAttribute(
       'data-tip',
-      'Change time range, All time'
+      'Change time range, Last 1 hr'
     )
     await expect(trigger).toHaveCSS('width', '32px')
     await expect(trigger).toHaveCSS('height', '32px')
@@ -1911,7 +1911,7 @@ test.describe('home page accessibility', () => {
         ).toHaveCount(0)
         await expect(
           page.getByRole('button', { name: /^Change time range/ })
-        ).toHaveAccessibleName('Change time range, All time')
+        ).toHaveAccessibleName('Change time range, Last 1 hr')
         await expect(
           page.getByRole('button', { name: 'Refresh', exact: true })
         ).toBeVisible()

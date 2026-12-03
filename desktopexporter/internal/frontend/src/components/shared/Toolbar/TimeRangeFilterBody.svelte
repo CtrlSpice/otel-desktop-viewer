@@ -1,8 +1,8 @@
 <script lang="ts">
-  import { tick } from 'svelte'
+  import { tick, untrack } from 'svelte'
   import { HugeiconsIcon } from '@hugeicons/svelte'
   import { Globe02Icon } from '@hugeicons/core-free-icons'
-  import ListFilter from '@/components/shared/Search/ListFilter.svelte'
+  import FilterInput from '@/components/shared/Search/FilterInput.svelte'
   import {
     getTimeContext,
     selectionToQueryRangeMs,
@@ -38,8 +38,10 @@
       .filter(timezone => timezone !== localTimezone)
       .map(name => ({ name, zone: name, label: name })),
   ].sort((a, b) => a.label.localeCompare(b.label))
+  let openCalendar = $state<'start' | 'end' | null>('start')
   let timezoneOpen = $state(false)
   let timezoneSearch = $state('')
+  let timezoneFilterInput = $state<HTMLInputElement>()
   let timezoneList: HTMLDivElement | undefined = $state()
   let timezoneReferenceDate = $state(new Date())
   let historicalAbbreviationSearch = $state(new Map<string, string>())
@@ -96,13 +98,25 @@
   }
 
   $effect(() => {
+    if (openCalendar !== null) {
+      timezoneOpen = false
+    }
+  })
+
+  $effect(() => {
     if (!timezoneOpen) return
     void loadHistoricalAbbreviations()
     timezoneSearch = ''
     const now = Date.now()
-    const { endTime } = selectionToQueryRangeMs(ctx.selection, now)
+    const { endTime } = untrack(() =>
+      selectionToQueryRangeMs(ctx.selection, now, {
+        presetAnchor: ctx.presetAnchor,
+        latestDataMs: ctx.latestDataMs,
+      })
+    )
     timezoneReferenceDate = new Date(endTime ?? now)
     tick().then(() => {
+      timezoneFilterInput?.focus({ preventScroll: true })
       timezoneList
         ?.querySelector<HTMLElement>('[aria-pressed="true"]')
         ?.scrollIntoView?.({ block: 'center', inline: 'nearest' })
@@ -111,75 +125,96 @@
 </script>
 
 <!-- Shared body: always-visible custom range and timezone group. -->
-<CustomTimeRange>
+<CustomTimeRange bind:openCalendar>
   {#snippet beforeApply()}
-    <ListFilter
-      label="Filter timezones"
-      bind:value={timezoneSearch}
-      onkeydown={event => {
-        if (event.key === 'Enter') event.preventDefault()
+    <details
+      class="timezone-group"
+      open={timezoneOpen}
+      ontoggle={event => {
+        const nextOpen = event.currentTarget.open
+        timezoneOpen = nextOpen
+        if (nextOpen) {
+          openCalendar = null
+        }
       }}
     >
-      {#snippet children(filterToggle, filterField)}
-        <details
-          class="timezone-group"
-          open={timezoneOpen}
-          ontoggle={event => (timezoneOpen = event.currentTarget.open)}
+      <summary class="range-editor-row input-surface timezone-heading">
+        <span class="endpoint-label timezone-label">Timezone:</span>
+        <span
+          class="timezone-summary"
+          title={selectedTimezoneLabel}
+          aria-live="polite"
         >
-          <summary class="timezone-heading">
-            <span>Timezone:</span>
-            <span
-              class="timezone-summary"
-              title={selectedTimezoneLabel}
-              aria-live="polite"
-            >
-              {selectedTimezoneLabel}
-            </span>
-            <HugeiconsIcon
-              icon={Globe02Icon}
-              size={14}
-              strokeWidth={1.5}
-              class="timezone-icon"
-              aria-hidden="true"
-            />
-            {#if timezoneOpen}{@render filterToggle()}{/if}
-          </summary>
-          <div class="timezone-content">
-            {#if timezoneOpen}
-              {@render filterField()}
-              <div
-                class="timezone-list"
-                aria-label="Timezone options"
-                bind:this={timezoneList}
+          {selectedTimezoneLabel}
+        </span>
+        <span class="header-icon-button timezone-icon" aria-hidden="true">
+          <HugeiconsIcon
+            icon={Globe02Icon}
+            size={17}
+            strokeWidth={1.5}
+            aria-hidden="true"
+          />
+        </span>
+      </summary>
+      {#if timezoneOpen}
+        <div class="timezone-content">
+          <FilterInput
+            label="Filter timezones"
+            placeholder="Filter timezones"
+            bind:value={timezoneSearch}
+            bind:input={timezoneFilterInput}
+            onkeydown={event => {
+              if (event.key === 'Enter') {
+                event.preventDefault()
+              } else if (event.key === 'Escape') {
+                event.preventDefault()
+                event.stopPropagation()
+                if (timezoneSearch) {
+                  timezoneSearch = ''
+                } else {
+                  timezoneOpen = false
+                }
+              }
+            }}
+          />
+          <div
+            class="timezone-list"
+            aria-label="Timezone options"
+            bind:this={timezoneList}
+          >
+            {#each filteredTimezones as timezone (timezone.name)}
+              <FilterOption
+                class="tz-option"
+                selected={ctx.tz === timezone.name}
+                onclick={() => ctx.setTz(timezone.name)}
               >
-                {#each filteredTimezones as timezone (timezone.name)}
-                  <FilterOption
-                    class="tz-option"
-                    selected={ctx.tz === timezone.name}
-                    onclick={() => ctx.setTz(timezone.name)}
-                  >
-                    <span class="tz-name">{timezone.label}</span>
-                    <span class="tz-badge">{timezone.shortLabel}</span>
-                  </FilterOption>
-                {/each}
-                {#if filteredTimezones.length === 0}
-                  <p class="timezone-list__empty">No matching timezones</p>
-                {/if}
-              </div>
+                <span class="tz-name">{timezone.label}</span>
+                <span class="tz-badge">{timezone.shortLabel}</span>
+              </FilterOption>
+            {/each}
+            {#if filteredTimezones.length === 0}
+              <p class="timezone-list__empty">No matching timezones</p>
             {/if}
           </div>
-        </details>
-      {/snippet}
-    </ListFilter>
+        </div>
+      {/if}
+    </details>
   {/snippet}
 </CustomTimeRange>
 
 <style lang="postcss">
   @reference "../../../app.css";
 
+  .timezone-group {
+    @apply min-w-0;
+  }
+
   .timezone-heading {
-    @apply flex cursor-pointer select-none list-none items-center gap-2 py-1.5 text-sm font-normal;
-    color: var(--color-subtle);
+    @apply m-0 grid cursor-pointer select-none list-none grid-cols-[max-content_minmax(0,1fr)_auto] items-center gap-x-2 p-0 text-sm font-normal;
+  }
+
+  .timezone-heading:focus-visible {
+    border-radius: 9999px;
   }
 
   .timezone-heading::marker,
@@ -187,17 +222,26 @@
     display: none;
   }
 
-  .timezone-heading :global(.timezone-icon) {
-    @apply mr-1 h-7 w-7 shrink-0 p-[7px];
+  .timezone-label {
+    @apply pl-3;
     color: var(--color-subtle);
   }
 
-  .timezone-group[open] :global(.timezone-icon) {
+  .timezone-summary {
+    @apply min-w-0 truncate text-left font-sans text-sm text-base-content;
+  }
+
+  .timezone-heading:hover .timezone-icon {
+    background-color: var(--item-hover-bg);
+  }
+
+  .timezone-group[open] .timezone-icon {
+    background-color: var(--item-selected-bg);
     color: var(--color-primary);
   }
 
   .timezone-content {
-    @apply pb-2;
+    @apply mt-2 flex flex-col gap-2;
   }
 
   .tz-name {
@@ -209,12 +253,9 @@
   }
 
   .timezone-list {
-    @apply mt-2 max-h-72 overflow-y-auto;
+    @apply grid gap-0.5 overflow-y-auto;
+    max-height: 13.5rem;
     scrollbar-width: thin;
-  }
-
-  .timezone-summary {
-    @apply ml-auto min-w-0 truncate text-right font-sans text-sm text-base-content;
   }
 
   .timezone-list__empty {

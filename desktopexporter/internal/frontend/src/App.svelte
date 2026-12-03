@@ -36,10 +36,21 @@
   } = $props()
 
   createRouteContext()
-  createTimeContext()
+  const time = createTimeContext()
   const changes = createDataChanges()
   createNavigationCounts()
   const workspace = createWorkspaceContext()
+
+  $effect(() => {
+    if (
+      changes.live &&
+      (time.selection.type === 'custom' ||
+        time.selection.type === 'recent' ||
+        time.presetAnchor === 'latest')
+    ) {
+      changes.setLive(false)
+    }
+  })
 
   let importMessage = $state('')
   let importRequestKey = $state(0)

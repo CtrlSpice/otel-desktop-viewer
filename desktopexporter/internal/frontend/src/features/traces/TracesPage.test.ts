@@ -840,16 +840,18 @@ describe('TracesPage unplaced spans banner', () => {
     )
   })
 
-  it('queries the list with null bounds for the default All selection', async () => {
+  it('queries the list with 1 hr bounds for the default selection', async () => {
     await renderSelectedTrace(0)
     expect(searchTraceSummaries).toHaveBeenCalledWith(
-      null,
-      null,
+      expect.any(BigInt),
+      expect.any(BigInt),
       undefined,
       undefined,
       { field: 'startTime', direction: 'desc' },
       expect.any(AbortSignal)
     )
+    const [startTime, endTime] = searchTraceSummaries.mock.calls[0]!
+    expect(endTime - startTime).toBe(3_600_000_000_000n)
     expect(getTraceLogSummaries).toHaveBeenCalledWith(
       'trace-1',
       expect.any(AbortSignal)

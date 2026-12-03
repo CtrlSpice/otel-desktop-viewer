@@ -158,7 +158,11 @@
       const stats = statsRead.load(signal => telemetryAPI.getStats(signal))
       const { startTime, endTime } = selectionToQueryRangeNs(
         timeContext.selection,
-        Date.now()
+        Date.now(),
+        {
+          presetAnchor: timeContext.presetAnchor,
+          latestDataMs: timeContext.latestDataMs,
+        }
       )
       try {
         const results = await telemetryAPI.searchTraceSummaries(

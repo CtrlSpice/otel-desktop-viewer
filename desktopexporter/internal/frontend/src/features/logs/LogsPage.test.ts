@@ -207,11 +207,11 @@ describe('LogsPage refresh', () => {
     expect(signals[1].aborted).toBe(true)
   })
 
-  it('queries all logs with numeric severity descending by default', async () => {
+  it('queries the default 1 hr range with numeric severity descending by default', async () => {
     await renderSelectedLog()
     expect(searchLogPage).toHaveBeenCalledWith(
-      null,
-      null,
+      expect.any(BigInt),
+      expect.any(BigInt),
       100,
       0,
       undefined,
@@ -220,6 +220,8 @@ describe('LogsPage refresh', () => {
       [],
       expect.any(AbortSignal)
     )
+    const [startTime, endTime] = searchLogPage.mock.calls[0]!
+    expect(endTime - startTime).toBe(3_600_000_000_000n)
   })
 
   it('refetches the open record, not just the list', async () => {

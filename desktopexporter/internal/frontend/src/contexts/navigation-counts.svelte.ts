@@ -1,6 +1,7 @@
 import { getContext, onDestroy, onMount, setContext } from 'svelte'
 import { telemetryAPI } from '@/services/telemetry-service'
 import { getDataChanges } from '@/contexts/data-changes.svelte'
+import { getTimeContextOptional } from '@/contexts/time-context.svelte'
 import { createRefreshCoordinator } from '@/services/refresh-coordinator'
 import { createRead } from '@/services/reads'
 
@@ -9,8 +10,19 @@ export type NavigationCounts = Partial<
 >
 const key = Symbol('navigation-counts')
 
+function maxTimestampNs(timestamps: readonly (bigint | null)[]): bigint | null {
+  let max: bigint | null = null
+  for (const timestamp of timestamps) {
+    if (timestamp !== null && (max === null || timestamp > max)) {
+      max = timestamp
+    }
+  }
+  return max
+}
+
 /** A database-wide reading, independent of route filters and incoming telemetry. */
 export function createNavigationCounts() {
+  const time = getTimeContextOptional()
   let counts = $state<NavigationCounts>({})
   let homeCounts = $state<NavigationCounts | null>(null)
   let homeSearchActive = $state(false)
@@ -26,12 +38,20 @@ export function createNavigationCounts() {
     await Promise.allSettled([
       statsRead.load(
         signal => telemetryAPI.getStats(signal),
-        stats =>
+        stats => {
           publish({
             traces: stats.traces.traceCount,
             metrics: stats.metrics.metricCount,
             logs: stats.logs.logCount,
           })
+          time?.setLatestDataNs(
+            maxTimestampNs([
+              stats.traces.lastReceived,
+              stats.logs.lastReceived,
+              stats.metrics.lastReceived,
+            ])
+          )
+        }
       ),
       homeRead.load(
         signal => telemetryAPI.getServiceCount(signal),
@@ -48,6 +68,7 @@ export function createNavigationCounts() {
     homeSearchActive = false
     statsRead.clear()
     homeRead.clear()
+    time?.resetSessionLatestData()
   }
   const changes = getDataChanges()
   if (changes) {

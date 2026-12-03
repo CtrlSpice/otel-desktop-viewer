@@ -24,7 +24,7 @@ describe('DrawerSearchPanel toolbar segment', () => {
     renderPanel({ segment: 'toolbar' })
     expect(
       screen.getByRole('button', { name: /^Change time range/ })
-    ).toHaveAccessibleName('Change time range, All time')
+    ).toHaveAccessibleName('Change time range, Last 1 hr')
     expect(
       screen.queryByText('Time range', { exact: true })
     ).not.toBeInTheDocument()

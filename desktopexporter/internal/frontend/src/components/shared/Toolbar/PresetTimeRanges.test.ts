@@ -38,14 +38,31 @@ describe('PresetTimeRanges', () => {
     }
   })
 
-  it('selects the All preset by default', () => {
+  it('selects the 1 hr preset by default', () => {
     renderComponent()
-    expect(getPresetButton('All')).toHaveAttribute('aria-pressed', 'true')
-    expect(getPresetButton('All')).toHaveClass('header-tab')
-    for (const label of PRESET_LABELS.slice(1)) {
+    expect(getPresetButton('1 hr')).toHaveAttribute('aria-pressed', 'true')
+    expect(getPresetButton('1 hr')).toHaveClass('header-tab')
+    for (const label of PRESET_LABELS) {
+      if (label === '1 hr') continue
       expect(getPresetButton(label)).toHaveAttribute('aria-pressed', 'false')
       expect(getPresetButton(label)).toHaveClass('header-tab')
     }
+  })
+
+  it('renders and toggles the preset anchor radiogroup', async () => {
+    vi.useFakeTimers()
+    vi.setSystemTime(new Date('2026-01-15T12:00:00.000Z'))
+    const { getByRole } = renderComponent()
+    const nowRadio = getByRole('radio', { name: 'Relative to now' })
+    const latestRadio = getByRole('radio', { name: 'Relative to latest data' })
+
+    expect(nowRadio).toHaveAttribute('aria-checked', 'true')
+    expect(latestRadio).toHaveAttribute('aria-checked', 'false')
+
+    await fireEvent.click(latestRadio)
+    expect(nowRadio).toHaveAttribute('aria-checked', 'false')
+    expect(latestRadio).toHaveAttribute('aria-checked', 'true')
+    expect(localStorage.getItem('time-preset-anchor')).toBe('latest')
   })
 
   it('applies a duration preset and updates the time context', async () => {
