@@ -1,0 +1,237 @@
+name: Evals Schema Drift
+
+on:
+  schedule:
+    - cron: '17 9 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  schema-drift:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      issues: write
+    env:
+      EVALS: '1'
+      CGO_ENABLED: '1'
+      OPENAI_API_KEY: 'mock-drift-key'
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Set up Go
+        uses: actions/setup-go@v7
+        with:
+          go-version: '1.26'
+
+      - name: Set up Node
+        uses: actions/setup-node@v7
+        with:
+          node-version-file: desktopexporter/internal/frontend/.nvmrc
+          cache: npm
+          cache-dependency-path: desktopexporter/internal/frontend/package-lock.json
+
+      - name: Install frontend dependencies and build Evals assets
+        run: |
+          cd desktopexporter/internal/frontend
+          npm ci
+          cd "${GITHUB_WORKSPACE}"
+          make build-ts EVALS=1
+
+      - name: Install uv for external evaluation CLIs
+        run: |
+          if ! command -v uv >/dev/null 2>&1
+          then
+            curl -LsSf https://astral.sh/uv/install.sh | sh
+            echo "${HOME}/.local/bin" >> "${GITHUB_PATH}"
+          fi
+
+      - name: Start local TypeScript OpenAI mock server
+        run: |
+          nohup node .github/scripts/evals-mock-openai.ts --port 18080 > "${RUNNER_TEMP}/mock-openai.log" 2>&1 &
+          echo $! > "${RUNNER_TEMP}/mock-openai.pid"
+          for attempt in $(seq 1 30)
+          do
+            if curl -fsS http://127.0.0.1:18080/healthz >/dev/null
+            then
+              exit 0
+            fi
+            sleep 1
+          done
+          cat "${RUNNER_TEMP}/mock-openai.log"
+          exit 1
+
+      - name: Generate Promptfoo SQLite, JSON, and JSONL outputs
+        id: promptfoo
+        run: |
+          set -euo pipefail
+          WORK_DIR="${RUNNER_TEMP}/drift-work"
+          DRIFT_DIR="${RUNNER_TEMP}/drift-artifacts"
+          mkdir -p "${WORK_DIR}/promptfoo-home" "${DRIFT_DIR}"
+
+          cat > "${WORK_DIR}/promptfoo.yaml" <<'EOF'
+          description: Weekly Promptfoo Drift Check
+          prompts:
+            - "Answer concisely: {{question}}"
+          providers:
+            - id: openai:chat:gpt-4o-mini
+              config:
+                apiBaseUrl: http://127.0.0.1:18080/v1
+                apiKey: mock-drift-key
+          tests:
+            - vars:
+                question: "What is 6 * 7?"
+              assert:
+                - type: contains
+                  value: "42"
+          EOF
+
+          export PROMPTFOO_CONFIG_DIR="${WORK_DIR}/promptfoo-home"
+          export PROMPTFOO_DISABLE_TELEMETRY=1
+          npx --yes promptfoo@latest eval \
+            --no-cache \
+            -c "${WORK_DIR}/promptfoo.yaml" \
+            -o "${DRIFT_DIR}/promptfoo.json" \
+            -o "${DRIFT_DIR}/promptfoo.jsonl"
+
+          cp "${WORK_DIR}/promptfoo-home/promptfoo.db" "${DRIFT_DIR}/promptfoo.db"
+
+      - name: Generate Inspect AI .eval archive
+        id: inspect
+        run: |
+          set -euo pipefail
+          DRIFT_DIR="${RUNNER_TEMP}/drift-artifacts"
+          INSPECT_LOGS="${RUNNER_TEMP}/inspect-logs"
+          mkdir -p "${DRIFT_DIR}" "${INSPECT_LOGS}"
+
+          uv tool install --force inspect-ai --with inspect-evals --with openai
+          export PATH="${HOME}/.local/bin:${PATH}"
+          export OPENAI_BASE_URL="http://127.0.0.1:18080/v1"
+
+          inspect eval inspect_evals/arc_easy \
+            --model openai/gpt-4o-mini \
+            --limit 2 \
+            --log-dir "${INSPECT_LOGS}"
+
+          cp "${INSPECT_LOGS}"/*.eval "${DRIFT_DIR}/"
+
+      - name: Generate Harbor trial and job outputs
+        id: harbor
+        run: |
+          set -euo pipefail
+          WORK_DIR="${RUNNER_TEMP}/drift-work"
+          DRIFT_DIR="${RUNNER_TEMP}/drift-artifacts"
+          TASK_DIR="${WORK_DIR}/harbor-tasks/smoke-check"
+          HARBOR_JOBS="${RUNNER_TEMP}/harbor-jobs"
+          mkdir -p "${TASK_DIR}/environment" "${TASK_DIR}/tests" "${TASK_DIR}/solution" "${HARBOR_JOBS}"
+
+          cat > "${TASK_DIR}/task.toml" <<'EOF'
+          version = "1.0"
+
+          [metadata]
+          author_name = "OTel Desktop Viewer"
+          difficulty = "easy"
+          category = "smoke"
+          tags = ["drift"]
+
+          [verifier]
+          timeout_sec = 60.0
+
+          [agent]
+          timeout_sec = 60.0
+          EOF
+
+          cat > "${TASK_DIR}/instruction.md" <<'EOF'
+          Confirm that the workspace exists and finish the task.
+          EOF
+
+          cat > "${TASK_DIR}/environment/Dockerfile" <<'EOF'
+          FROM ubuntu:24.04
+          WORKDIR /app
+          EOF
+
+          cat > "${TASK_DIR}/tests/test.sh" <<'EOF'
+          #!/usr/bin/env bash
+          set -euo pipefail
+          mkdir -p /logs/verifier
+          echo "1.0" > /logs/verifier/reward.txt
+          EOF
+          chmod +x "${TASK_DIR}/tests/test.sh"
+
+          cat > "${TASK_DIR}/solution/solve.sh" <<'EOF'
+          #!/usr/bin/env bash
+          set -euo pipefail
+          exit 0
+          EOF
+          chmod +x "${TASK_DIR}/solution/solve.sh"
+
+          uv tool install --force harbor
+          export PATH="${HOME}/.local/bin:${PATH}"
+
+          DOCKER_HOST_IP=$(docker network inspect bridge --format '{{(index .IPAM.Config 0).Gateway}}')
+          export OPENAI_BASE_URL="http://${DOCKER_HOST_IP}:18080/v1"
+
+          if ! harbor run -p "${TASK_DIR}" --agent terminus-2 --model openai/gpt-4o-mini --jobs-dir "${HARBOR_JOBS}"
+          then
+            rm -rf "${HARBOR_JOBS:?}"/*
+            harbor run -p "${TASK_DIR}" --agent oracle --jobs-dir "${HARBOR_JOBS}"
+          fi
+
+          mkdir -p "${DRIFT_DIR}/harbor-job"
+          cp -R "${HARBOR_JOBS}"/. "${DRIFT_DIR}/harbor-job/"
+
+      - name: Verify Go Evals ingestion against live CLI outputs
+        id: ingest
+        run: |
+          export OTEL_EVALS_DRIFT_DIR="${RUNNER_TEMP}/drift-artifacts"
+          go test -v -tags=evals -run TestExternalDriftArtifactsImport ./desktopexporter/internal/store/evals
+
+      - name: Stop mock OpenAI server
+        if: always()
+        run: |
+          if [ -f "${RUNNER_TEMP}/mock-openai.pid" ]
+          then
+            kill "$(cat "${RUNNER_TEMP}/mock-openai.pid")" 2>/dev/null || true
+          fi
+
+      - name: Open or update schema-drift issue on failure
+        if: failure() && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          TITLE="[Evals Schema Drift] Upstream evaluation CLI output drift detected"
+          BODY=$(cat <<EOF
+          Weekly Evals schema-drift verification failed against the latest upstream evaluation CLIs.
+
+          - Workflow run: ${RUN_URL}
+          - Promptfoo step: ${{ steps.promptfoo.outcome }}
+          - Inspect AI step: ${{ steps.inspect.outcome }}
+          - Harbor step: ${{ steps.harbor.outcome }}
+          - Go Evals ingestion step: ${{ steps.ingest.outcome }}
+          EOF
+          )
+
+          EXISTING_NUMBER=$(gh issue list \
+            --repo "${GITHUB_REPOSITORY}" \
+            --state open \
+            --search "\"${TITLE}\" in:title" \
+            --json number,title \
+            --jq ".[] | select(.title == \"${TITLE}\") | .number" \
+            | head -n 1)
+
+          if [ -n "${EXISTING_NUMBER}" ]
+          then
+            gh issue comment "${EXISTING_NUMBER}" --repo "${GITHUB_REPOSITORY}" --body "${BODY}"
+          else
+            gh issue create --repo "${GITHUB_REPOSITORY}" --title "${TITLE}" --body "${BODY}"
+          fi
