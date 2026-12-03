@@ -21,7 +21,6 @@ jobs:
     env:
       EVALS: '1'
       CGO_ENABLED: '1'
-      OPENAI_API_KEY: 'mock-drift-key'
 
     steps:
       - uses: actions/checkout@v7
@@ -46,21 +45,6 @@ jobs:
             echo "${HOME}/.local/bin" >> "${GITHUB_PATH}"
           fi
 
-      - name: Start local TypeScript OpenAI mock server
-        run: |
-          nohup node .github/scripts/evals-mock-openai.ts --host 0.0.0.0 --port 18080 > "${RUNNER_TEMP}/mock-openai.log" 2>&1 &
-          echo $! > "${RUNNER_TEMP}/mock-openai.pid"
-          for attempt in $(seq 1 30)
-          do
-            if curl -fsS http://127.0.0.1:18080/healthz >/dev/null
-            then
-              exit 0
-            fi
-            sleep 1
-          done
-          cat "${RUNNER_TEMP}/mock-openai.log"
-          exit 1
-
       - name: Generate Promptfoo SQLite, JSON, and JSONL outputs
         id: promptfoo
         run: |
@@ -73,17 +57,13 @@ jobs:
           description: Weekly Promptfoo Drift Check
           prompts:
             - "Answer concisely: {{question}}"
-          providers:
-            - id: openai:chat:gpt-4o-mini
-              config:
-                apiBaseUrl: http://127.0.0.1:18080/v1
-                apiKey: mock-drift-key
+          providers: [echo]
           tests:
             - vars:
                 question: "What is 6 * 7?"
               assert:
                 - type: contains
-                  value: "42"
+                  value: "What is 6 * 7?"
           EOF
 
           export PROMPTFOO_CONFIG_DIR="${WORK_DIR}/promptfoo-home"
@@ -104,12 +84,11 @@ jobs:
           INSPECT_LOGS="${RUNNER_TEMP}/inspect-logs"
           mkdir -p "${DRIFT_DIR}" "${INSPECT_LOGS}"
 
-          uv tool install --force inspect-ai --with inspect-evals --with openai
+          uv tool install --force inspect-ai --with inspect-evals
           export PATH="${HOME}/.local/bin:${PATH}"
-          export OPENAI_BASE_URL="http://127.0.0.1:18080/v1"
 
           inspect eval inspect_evals/arc_easy \
-            --model openai/gpt-4o-mini \
+            --model mockllm/model \
             --limit 2 \
             --log-dir "${INSPECT_LOGS}"
 
@@ -154,24 +133,26 @@ jobs:
           #!/usr/bin/env bash
           set -euo pipefail
           mkdir -p /logs/verifier
-          echo "1.0" > /logs/verifier/reward.txt
+          if [ -f /app/solved.txt ]
+          then
+            echo "1.0" > /logs/verifier/reward.txt
+          else
+            echo "0.0" > /logs/verifier/reward.txt
+          fi
           EOF
           chmod +x "${TASK_DIR}/tests/test.sh"
 
           cat > "${TASK_DIR}/solution/solve.sh" <<'EOF'
           #!/usr/bin/env bash
           set -euo pipefail
-          exit 0
+          echo "solved" > /app/solved.txt
           EOF
           chmod +x "${TASK_DIR}/solution/solve.sh"
 
           uv tool install --force harbor
           export PATH="${HOME}/.local/bin:${PATH}"
 
-          DOCKER_HOST_IP=$(docker network inspect bridge --format '{{(index .IPAM.Config 0).Gateway}}')
-          export OPENAI_BASE_URL="http://${DOCKER_HOST_IP}:18080/v1"
-
-          harbor run -p "${TASK_DIR}" --agent terminus-2 --model openai/gpt-4o-mini --jobs-dir "${HARBOR_JOBS}"
+          harbor run -p "${TASK_DIR}" --agent nop --jobs-dir "${HARBOR_JOBS}"
 
           mkdir -p "${DRIFT_DIR}/harbor-job"
           cp -R "${HARBOR_JOBS}"/. "${DRIFT_DIR}/harbor-job/"
@@ -181,14 +162,6 @@ jobs:
         run: |
           export OTEL_EVALS_DRIFT_DIR="${RUNNER_TEMP}/drift-artifacts"
           go test -v -tags=evals -run TestExternalDriftArtifactsImport ./desktopexporter/internal/store/evals
-
-      - name: Stop mock OpenAI server
-        if: always()
-        run: |
-          if [ -f "${RUNNER_TEMP}/mock-openai.pid" ]
-          then
-            kill "$(cat "${RUNNER_TEMP}/mock-openai.pid")" 2>/dev/null || true
-          fi
 
       - name: Write drift run summary
         if: always()

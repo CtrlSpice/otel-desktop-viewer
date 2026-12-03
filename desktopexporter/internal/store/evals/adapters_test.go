@@ -648,12 +648,8 @@ func TestGenericParquetJSONJSONLAndContainerRejection(t *testing.T) {
 	`))
 }
 
-func TestExternalDriftArtifactsImport(t *testing.T) {
-	driftDir := os.Getenv("OTEL_EVALS_DRIFT_DIR")
-	if driftDir == "" {
-		t.Skip("OTEL_EVALS_DRIFT_DIR is not set")
-	}
-
+func importAndVerifyOfflineDriftDir(t *testing.T, driftDir string) {
+	t.Helper()
 	ctx := context.Background()
 	entries, err := os.ReadDir(driftDir)
 	require.NoError(t, err)
@@ -661,6 +657,7 @@ func TestExternalDriftArtifactsImport(t *testing.T) {
 
 	st := newEvalTestStore(t)
 	importedTargets := 0
+	seenFormats := map[evals.SourceFormat]int{}
 	for _, entry := range entries {
 		name := entry.Name()
 		if name == "" || name[0] == '.' {
@@ -673,25 +670,96 @@ func TestExternalDriftArtifactsImport(t *testing.T) {
 			assert.GreaterOrEqual(t, summary.Experiments, 1, "expected at least 1 Experiment in %s", name)
 			assert.GreaterOrEqual(t, summary.WrittenResults+summary.SkippedUnchanged, 1, "expected at least 1 Result in %s", name)
 			assert.Zero(t, summary.RejectedResults, "unexpected rejected Result rows in %s", name)
+			seenFormats[summary.Format]++
 			importedTargets++
 		})
 	}
 	require.Greater(t, importedTargets, 0)
 
-	// Confirm the stored DuckDB views read cleanly across all imported drift artifacts.
-	var expCount, caseCount, resCount int
-	require.NoError(t, st.WithDBRead(func(db *sql.DB) error {
-		if err := db.QueryRowContext(ctx, `select count(*) from eval_experiments`).Scan(&expCount); err != nil {
-			return err
-		}
-		if err := db.QueryRowContext(ctx, `select count(*) from eval_cases`).Scan(&caseCount); err != nil {
-			return err
-		}
-		return db.QueryRowContext(ctx, `select count(*) from eval_results`).Scan(&resCount)
-	}))
-	assert.GreaterOrEqual(t, expCount, 1)
-	assert.GreaterOrEqual(t, caseCount, 1)
-	assert.GreaterOrEqual(t, resCount, 1)
+	// Confirm every offline drift format imported cleanly.
+	assert.GreaterOrEqual(t, seenFormats[evals.FormatPromptfooSQLite], 1, "missing Promptfoo SQLite artifact")
+	assert.GreaterOrEqual(t, seenFormats[evals.FormatPromptfooJSON], 1, "missing Promptfoo JSON artifact")
+	assert.GreaterOrEqual(t, seenFormats[evals.FormatPromptfooJSONL], 1, "missing Promptfoo JSONL artifact")
+	assert.GreaterOrEqual(t, seenFormats[evals.FormatInspectArchive], 1, "missing Inspect AI .eval archive")
+	assert.GreaterOrEqual(t, seenFormats[evals.FormatHarborDir], 1, "missing Harbor job directory")
+
+	// Validate Experiment, Case, Result, Grade, and Step rows produced by offline echo, mockllm/model, and nop runs
+	// without requiring HTTP OpenAI token or cost fields on echo or nop.
+	assert.GreaterOrEqual(t, queryCount(t, st, `
+		select count(*) from eval_experiments
+		where source = 'promptfoo' and lower(coalesce(model, '')) like '%echo%'
+	`), 1, "expected Promptfoo echo Experiment")
+	assert.GreaterOrEqual(t, queryCount(t, st, `
+		select count(*) from eval_cases c
+		join eval_experiments e on e.id = c.experiment_id
+		where e.source = 'promptfoo' and c.input is not null
+	`), 1, "expected Promptfoo Case with recorded input")
+	assert.GreaterOrEqual(t, queryCount(t, st, `
+		select count(*) from eval_results r
+		join eval_experiments e on e.id = r.experiment_id
+		where e.source = 'promptfoo' and r.output is not null and r.status is not null
+	`), 1, "expected Promptfoo echo Result with recorded output and status")
+	assert.GreaterOrEqual(t, queryCount(t, st, `
+		select count(*) from eval_grades g
+		join eval_experiments e on e.id = g.experiment_id
+		where e.source = 'promptfoo' and g.target_kind = 'result'
+	`), 1, "expected Promptfoo Result Grade")
+
+	assert.GreaterOrEqual(t, queryCount(t, st, `
+		select count(*) from eval_experiments
+		where source = 'inspect_ai' and lower(coalesce(model, '')) like '%mockllm%'
+	`), 1, "expected Inspect AI mockllm Experiment")
+	assert.GreaterOrEqual(t, queryCount(t, st, `
+		select count(*) from eval_cases c
+		join eval_experiments e on e.id = c.experiment_id
+		where e.source = 'inspect_ai' and c.input is not null
+	`), 2, "expected Inspect AI Cases")
+	assert.GreaterOrEqual(t, queryCount(t, st, `
+		select count(*) from eval_results r
+		join eval_experiments e on e.id = r.experiment_id
+		where e.source = 'inspect_ai' and r.output is not null and r.status is not null
+	`), 2, "expected Inspect AI mockllm Results")
+	assert.GreaterOrEqual(t, queryCount(t, st, `
+		select count(*) from eval_grades g
+		join eval_experiments e on e.id = g.experiment_id
+		where e.source = 'inspect_ai' and g.target_kind = 'result'
+	`), 2, "expected Inspect AI Result Grades")
+	assert.GreaterOrEqual(t, queryCount(t, st, `
+		select count(*) from eval_steps s
+		join eval_experiments e on e.id = s.experiment_id
+		where e.source = 'inspect_ai' and s.kind = 'model'
+	`), 2, "expected Inspect AI mockllm Steps")
+
+	assert.GreaterOrEqual(t, queryCount(t, st, `
+		select count(*) from eval_experiments
+		where source = 'harbor' and lower(coalesce(agent, '')) = 'nop'
+	`), 1, "expected Harbor nop Experiment")
+	assert.GreaterOrEqual(t, queryCount(t, st, `
+		select count(*) from eval_cases c
+		join eval_experiments e on e.id = c.experiment_id
+		where e.source = 'harbor'
+	`), 1, "expected Harbor Case")
+	assert.GreaterOrEqual(t, queryCount(t, st, `
+		select count(*) from eval_results r
+		join eval_experiments e on e.id = r.experiment_id
+		where e.source = 'harbor' and r.status is not null
+	`), 1, "expected Harbor nop Result with recorded status")
+	assert.GreaterOrEqual(t, queryCount(t, st, `
+		select count(*) from eval_grades g
+		join eval_experiments e on e.id = g.experiment_id
+		where e.source = 'harbor' and g.target_kind = 'result'
+	`), 1, "expected Harbor verifier Result Grade")
+
+	expCount := queryCount(t, st, `select count(*) from eval_experiments`)
+	caseCount := queryCount(t, st, `select count(*) from eval_cases`)
+	resCount := queryCount(t, st, `select count(*) from eval_results`)
+	gradeCount := queryCount(t, st, `select count(*) from eval_grades`)
+	stepCount := queryCount(t, st, `select count(*) from eval_steps`)
+	assert.GreaterOrEqual(t, expCount, 3)
+	assert.GreaterOrEqual(t, caseCount, 4)
+	assert.GreaterOrEqual(t, resCount, 4)
+	assert.GreaterOrEqual(t, gradeCount, 4)
+	assert.GreaterOrEqual(t, stepCount, 2)
 
 	// Dump a concise JSON summary for workflow logs.
 	summaryBytes, err := json.Marshal(map[string]int{
@@ -699,9 +767,187 @@ func TestExternalDriftArtifactsImport(t *testing.T) {
 		"experiments": expCount,
 		"cases":       caseCount,
 		"results":     resCount,
+		"grades":      gradeCount,
+		"steps":       stepCount,
 	})
 	require.NoError(t, err)
 	t.Logf("drift-summary: %s", string(summaryBytes))
+}
+
+func TestExternalDriftArtifactsImport(t *testing.T) {
+	driftDir := os.Getenv("OTEL_EVALS_DRIFT_DIR")
+	if driftDir == "" {
+		t.Skip("OTEL_EVALS_DRIFT_DIR is not set")
+	}
+	importAndVerifyOfflineDriftDir(t, driftDir)
+}
+
+func TestOfflineDriftProvidersImport(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	driftDir := t.TempDir()
+
+	// 1. Promptfoo SQLite, JSON, and JSONL from built-in echo provider (no HTTP tokens or cost).
+	dbPath := filepath.Join(driftDir, "promptfoo.db")
+	rawDB, err := sql.Open("sqlite", dbPath)
+	require.NoError(t, err)
+	_, err = rawDB.ExecContext(ctx, `
+		create table evals (
+			id text primary key,
+			created_at integer,
+			description text,
+			config text,
+			prompts text,
+			results text
+		);
+		create table eval_results (
+			id text primary key,
+			eval_id text,
+			prompt_idx integer,
+			test_idx integer,
+			test_case text,
+			prompt text,
+			provider text,
+			latency_ms integer,
+			cost real,
+			response text,
+			success boolean,
+			score real,
+			grading_result text
+		);
+		insert into evals (id, created_at, description, config, prompts, results) values (
+			'eval-echo-drift',
+			1746000000000,
+			'Weekly Promptfoo Drift Check',
+			'{"description":"Weekly Promptfoo Drift Check","providers":["echo"]}',
+			'[{"raw":"Answer concisely: {{question}}","label":"Answer concisely: {{question}}","provider":"echo"}]',
+			'{}'
+		);
+		insert into eval_results (
+			id, eval_id, prompt_idx, test_idx, test_case, prompt, provider, latency_ms, cost, response, success, score, grading_result
+		) values (
+			'echo-r1', 'eval-echo-drift', 0, 0,
+			'{"vars":{"question":"What is 6 * 7?"},"assert":[{"type":"contains","value":"What is 6 * 7?"}]}',
+			'{"raw":"Answer concisely: What is 6 * 7?","label":"Answer concisely: {{question}}"}',
+			'{"id":"echo","label":""}',
+			1, null,
+			'{"output":"Answer concisely: What is 6 * 7?"}',
+			1, 1.0,
+			'{"pass":true,"score":1.0,"reason":"All assertions passed","componentResults":[{"pass":true,"score":1.0,"reason":"Assertion passed","assertion":{"type":"contains","value":"What is 6 * 7?"}}]}'
+		);
+	`)
+	require.NoError(t, err)
+	require.NoError(t, rawDB.Close())
+
+	require.NoError(t, os.WriteFile(filepath.Join(driftDir, "promptfoo.json"), []byte(`{
+		"evalId": "eval-echo-drift",
+		"config": {"description": "Weekly Promptfoo Drift Check", "providers": ["echo"]},
+		"results": {
+			"version": 3,
+			"timestamp": "2026-05-01T00:00:00Z",
+			"prompts": [{"raw": "Answer concisely: {{question}}", "label": "Answer concisely: {{question}}", "provider": "echo"}],
+			"results": [{
+				"id": "echo-r1",
+				"promptIdx": 0,
+				"testIdx": 0,
+				"provider": {"id": "echo", "label": ""},
+				"vars": {"question": "What is 6 * 7?"},
+				"testCase": {"assert": [{"type": "contains", "value": "What is 6 * 7?"}]},
+				"response": {"output": "Answer concisely: What is 6 * 7?"},
+				"success": true,
+				"score": 1
+			}]
+		}
+	}`), 0o600))
+
+	require.NoError(t, os.WriteFile(filepath.Join(driftDir, "promptfoo.jsonl"), []byte(
+		`{"id":"echo-jl-1","promptIdx":0,"testIdx":0,"provider":{"id":"echo","label":""},"prompt":{"raw":"Answer concisely: What is 6 * 7?"},"vars":{"question":"What is 6 * 7?"},"response":{"output":"Answer concisely: What is 6 * 7?"},"gradingResult":{"pass":true,"score":1},"success":true,"score":1}`+"\n",
+	), 0o600))
+
+	// 2. Inspect AI .eval archive from mockllm/model (--limit 2).
+	var archiveBuf bytes.Buffer
+	zw := zip.NewWriter(&archiveBuf)
+	zw.RegisterCompressor(93, func(out io.Writer) (io.WriteCloser, error) {
+		return zstd.NewWriter(out)
+	})
+	writeZipEntry(t, zw, "header.json", zip.Deflate, []byte(`{
+		"version": 2,
+		"status": "success",
+		"eval": {
+			"eval_id": "inspect-mockllm-drift",
+			"task": "inspect_evals/arc_easy",
+			"model": "mockllm/model",
+			"created": "2026-05-03T08:00:00Z"
+		},
+		"results": {
+			"scores": [{"name": "choice", "scorer": "choice", "metrics": {"accuracy": {"name": "accuracy", "value": 0.0}}}]
+		},
+		"stats": {
+			"started_at": "2026-05-03T08:00:01Z",
+			"completed_at": "2026-05-03T08:00:02Z"
+		}
+	}`))
+	writeZipEntry(t, zw, "samples/1_epoch_1.json", 93, []byte(`{
+		"id": "Mercury_7175875",
+		"epoch": 1,
+		"uuid": "mockllm-samp-1",
+		"input": "Which factor will most likely cause a person to develop a fever?",
+		"target": "B",
+		"output": {"model": "mockllm/model", "completion": "Default output from mockllm/model"},
+		"scores": {"choice": {"value": "I", "answer": "", "explanation": "Answer not matched"}},
+		"events": [
+			{"event": "model", "model": "mockllm/model", "timestamp": "2026-05-03T08:00:01Z", "output": {"completion": "Default output from mockllm/model"}}
+		]
+	}`))
+	writeZipEntry(t, zw, "samples/2_epoch_1.json", 93, []byte(`{
+		"id": "Mercury_7081678",
+		"epoch": 1,
+		"uuid": "mockllm-samp-2",
+		"input": "Which material conducts electricity best?",
+		"target": "A",
+		"output": {"model": "mockllm/model", "completion": "Default output from mockllm/model"},
+		"scores": {"choice": {"value": "I", "answer": "", "explanation": "Answer not matched"}},
+		"events": [
+			{"event": "model", "model": "mockllm/model", "timestamp": "2026-05-03T08:00:02Z", "output": {"completion": "Default output from mockllm/model"}}
+		]
+	}`))
+	require.NoError(t, zw.Close())
+	require.NoError(t, os.WriteFile(filepath.Join(driftDir, "2026-05-03T08-00-00_arc-easy_mockllm.eval"), archiveBuf.Bytes(), 0o600))
+
+	// 3. Harbor --jobs-dir layout from --agent nop (no model, no LLM tokens or cost, verifier reward 0.0).
+	harborTrialDir := filepath.Join(driftDir, "harbor-job", "2026-05-03__08-00-00", "smoke-check__nop01")
+	require.NoError(t, os.MkdirAll(filepath.Join(harborTrialDir, "verifier"), 0o755))
+	require.NoError(t, os.MkdirAll(filepath.Join(harborTrialDir, "agent"), 0o755))
+	harborRunDir := filepath.Dir(harborTrialDir)
+	require.NoError(t, os.WriteFile(filepath.Join(harborRunDir, "config.json"), []byte(`{
+		"job_name": "2026-05-03__08-00-00",
+		"agents": [{"name": "nop", "model_name": null}]
+	}`), 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(harborRunDir, "result.json"), []byte(`{
+		"id": "harbor-nop-job-1",
+		"started_at": "2026-05-03T08:00:00Z",
+		"finished_at": "2026-05-03T08:00:05Z",
+		"n_total_trials": 1,
+		"stats": {"evals": {"smoke-check": {"n_trials": 1, "metrics": [{"mean": 0.0}]}}}
+	}`), 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(harborTrialDir, "config.json"), []byte(`{
+		"task": {"path": "smoke-check"},
+		"agent": {"name": "nop", "model_name": null}
+	}`), 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(harborTrialDir, "result.json"), []byte(`{
+		"id": "harbor-nop-trial-1",
+		"task_name": "smoke-check",
+		"trial_name": "smoke-check__nop01",
+		"started_at": "2026-05-03T08:00:00Z",
+		"finished_at": "2026-05-03T08:00:04Z",
+		"agent_info": {"name": "nop", "version": "1.0.0", "model_info": null},
+		"agent_result": null,
+		"verifier_result": {"rewards": {"reward": 0.0}},
+		"exception_info": null
+	}`), 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(harborTrialDir, "verifier", "reward.txt"), []byte("0.0\n"), 0o600))
+
+	importAndVerifyOfflineDriftDir(t, driftDir)
 }
 
 func TestSecurityAndCorrectnessRegressions(t *testing.T) {
