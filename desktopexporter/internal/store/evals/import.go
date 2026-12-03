@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -54,6 +55,13 @@ func ImportPath(
 		}
 	}
 
+	if preErr := checkPreDetectFileBounds(rawPath); preErr != nil {
+		if !errors.Is(preErr, context.Canceled) && !errors.Is(preErr, context.DeadlineExceeded) {
+			preErr = errors.Join(preErr, RecordContainerFailure(ctx, st, 1))
+		}
+		return ImportSummary{}, preErr
+	}
+
 	format, err := DetectPathFormat(ctx, rawPath)
 	if err != nil {
 		if !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
@@ -85,14 +93,11 @@ func ImportPath(
 		})
 	}
 
-	runErr := dispatchFormatImport(ctx, format, rawPath, stem, opts.RecordedSourcePath, emitChunked)
+	runErr := dispatchFormatImport(ctx, format, rawPath, stem, strings.TrimSpace(opts.DisplayName), opts.RecordedSourcePath, emitChunked)
 	summary.Experiments = len(summary.ExperimentIDs)
 	if runErr != nil {
-		// Record upfront container failure only when IngestExperiment has not already tallied it
-		// and context cancellation is not the cause.
 		if !ingestedAny && !errors.Is(runErr, context.Canceled) && !errors.Is(runErr, context.DeadlineExceeded) &&
 			errors.Is(runErr, ErrInvalidContainer) {
-			// Avoid double-tallying if IngestExperiment already recorded a container failure on prepareBatch.
 			if !errors.Is(runErr, errAlreadyRecordedContainerFailure) {
 				runErr = errors.Join(runErr, RecordContainerFailure(ctx, st, 1))
 			}
@@ -162,25 +167,30 @@ func dispatchFormatImport(
 	format SourceFormat,
 	rawPath string,
 	stem string,
+	explicitDisplay string,
 	sourcePath *string,
 	emit func(ExperimentBatch) error,
 ) error {
 	switch format {
 	case FormatHarborDir:
-		bundle, err := readHarborDirectory(ctx, rawPath)
+		bundles, err := readHarborBundles(ctx, rawPath)
 		if err != nil {
 			return err
 		}
-		if strings.TrimSpace(stem) != "" {
-			bundle.RootName = stem
+		if len(bundles) == 1 && explicitDisplay != "" {
+			bundles[0].RootName = stem
+		} else if len(bundles) == 1 && strings.TrimSpace(bundles[0].RootName) == "" {
+			bundles[0].RootName = stem
 		}
-		batches, err := MapHarborBundle(bundle, sourcePath)
-		if err != nil {
-			return err
-		}
-		for _, b := range batches {
-			if err := emit(b); err != nil {
-				return err
+		for _, bundle := range bundles {
+			batches, mapErr := MapHarborBundle(bundle, sourcePath)
+			if mapErr != nil {
+				return mapErr
+			}
+			for _, b := range batches {
+				if err := emit(b); err != nil {
+					return err
+				}
 			}
 		}
 		return nil
@@ -277,8 +287,11 @@ func dispatchFormatImport(
 			return err
 		}
 		var prefix [64]byte
-		n, _ := f.Read(prefix[:])
+		n, readErr := io.ReadFull(f, prefix[:])
 		_ = f.Close()
+		if readErr != nil && !errors.Is(readErr, io.EOF) && !errors.Is(readErr, io.ErrUnexpectedEOF) {
+			return fmt.Errorf("%w: %w", ErrInvalidContainer, readErr)
+		}
 		trimmed := stripUTF8BOM(prefix[:n])
 		for len(trimmed) > 0 && (trimmed[0] == ' ' || trimmed[0] == '\t' || trimmed[0] == '\r' || trimmed[0] == '\n') {
 			trimmed = trimmed[1:]

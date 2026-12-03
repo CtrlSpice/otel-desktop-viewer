@@ -21,6 +21,7 @@
     "test/**/*.ts",
     "src/cli-args.ts",
     "src/ready-line.ts",
-    "src/runtime-policy.ts"
+    "src/runtime-policy.ts",
+    "../.github/scripts/**/*.ts"
   ]
 }

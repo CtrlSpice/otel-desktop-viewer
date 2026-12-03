@@ -3,9 +3,8 @@
 package evals
 
 import (
-	"context"
+	"errors"
 	"fmt"
-	"math"
 	"strings"
 )
 
@@ -126,14 +125,16 @@ func MapGenericJSONDocument(doc Value, fileStem string, sourcePath *string, obse
 			promptVariant: derefTrim(variant),
 		}
 		batches := mapTabularValuesToBatches(items, 0, defaults, sourcePath, obs)
-		if len(batches) > 0 {
-			batches[0].Config = config
-			batches[0].Metadata = meta
-			batches[0].StartTime = start
-			batches[0].EndTime = end
-			batches[0].Duration = dur
+		for i := range batches {
+			batches[i].Config = config
+			batches[i].Metadata = meta
+			batches[i].StartTime = start
+			batches[i].EndTime = end
+			batches[i].Duration = dur
+			batches[i].Cases = plannedCases
+		}
+		if len(batches) == 1 {
 			batches[0].SummaryGrades = summaryGrades
-			batches[0].Cases = plannedCases
 			batches[0].InputTokens = OptUint64(doc.Field("input_tokens", "prompt_tokens"))
 			batches[0].OutputTokens = OptUint64(doc.Field("output_tokens", "completion_tokens"))
 			batches[0].TotalTokens = OptUint64(doc.Field("total_tokens"))
@@ -187,173 +188,6 @@ func MapGenericJSONDocument(doc Value, fileStem string, sourcePath *string, obse
 	return mapTabularValuesToBatches([]Value{doc}, 0, defaults, sourcePath, obs), nil
 }
 
-func streamGenericParquet(
-	ctx context.Context,
-	rawPath string,
-	fileStem string,
-	sourcePath *string,
-	emit func(ExperimentBatch) error,
-) error {
-	evalName := strings.TrimSpace(fileStem)
-	if evalName == "" {
-		evalName = "parquet"
-	}
-	defaults := tabularExpGroupKey{
-		evaluation: evalName,
-		name:       evalName,
-		source:     "parquet",
-	}
-	var baseOrd uint64
-	return streamParquetFile(ctx, rawPath, MaxResultsPerRecord, func(rows []map[string]Value, modTimeNanos uint64) error {
-		if len(rows) == 0 {
-			return emit(ExperimentBatch{
-				Evaluation:        defaults.evaluation,
-				Name:              defaults.name,
-				Source:            defaults.source,
-				SourcePath:        sourcePath,
-				ObservedTimestamp: modTimeNanos,
-			})
-		}
-		vals := make([]Value, len(rows))
-		for i, r := range rows {
-			vals[i] = MapValue(r)
-		}
-		batches := mapTabularValuesToBatches(vals, baseOrd, defaults, sourcePath, modTimeNanos)
-		baseOrd += uint64(len(vals))
-		for _, b := range batches {
-			if err := emit(b); err != nil {
-				return err
-			}
-		}
-		return nil
-	})
-}
-
-func streamGenericJSONArray(
-	ctx context.Context,
-	rawPath string,
-	fileStem string,
-	sourcePath *string,
-	emit func(ExperimentBatch) error,
-) error {
-	f, info, _, err := openRegularFile(rawPath)
-	if err != nil {
-		return err
-	}
-	defer f.Close()
-
-	var bom [3]byte
-	n, _ := f.Read(bom[:])
-	if !(n == 3 && bom[0] == 0xef && bom[1] == 0xbb && bom[2] == 0xbf) {
-		if _, sErr := f.Seek(0, 0); sErr != nil {
-			return fmt.Errorf("%w: %w", ErrInvalidContainer, sErr)
-		}
-	}
-
-	evalName := strings.TrimSpace(fileStem)
-	if evalName == "" {
-		evalName = "json"
-	}
-	defaults := tabularExpGroupKey{
-		evaluation: evalName,
-		name:       evalName,
-		source:     "json",
-	}
-	obs := modTimeNanos(info.ModTime())
-	var baseOrd uint64
-	return streamJSONArrayElements(ctx, f, MaxResultsPerRecord, func(items []Value) error {
-		if len(items) == 0 {
-			return emit(ExperimentBatch{
-				Evaluation:        defaults.evaluation,
-				Name:              defaults.name,
-				Source:            defaults.source,
-				SourcePath:        sourcePath,
-				ObservedTimestamp: obs,
-			})
-		}
-		batches := mapTabularValuesToBatches(items, baseOrd, defaults, sourcePath, obs)
-		baseOrd += uint64(len(items))
-		for _, b := range batches {
-			if err := emit(b); err != nil {
-				return err
-			}
-		}
-		return nil
-	})
-}
-
-func streamGenericJSONL(
-	ctx context.Context,
-	rawPath string,
-	fileStem string,
-	sourcePath *string,
-	emit func(ExperimentBatch) error,
-) error {
-	f, info, _, err := openRegularFile(rawPath)
-	if err != nil {
-		return err
-	}
-	defer f.Close()
-
-	evalName := strings.TrimSpace(fileStem)
-	if evalName == "" {
-		evalName = "jsonl"
-	}
-	defaults := tabularExpGroupKey{
-		evaluation: evalName,
-		name:       evalName,
-		source:     "jsonl",
-	}
-	obs := modTimeNanos(info.ModTime())
-	var baseOrd uint64
-
-	return streamJSONLines(ctx, f, MaxResultsPerRecord, func(rows []jsonlRow) error {
-		var order []tabularExpGroupKey
-		grouped := map[tabularExpGroupKey][]ResultInput{}
-		for _, item := range rows {
-			ord := baseOrd
-			baseOrd++
-			if item.RowFault != nil {
-				key := defaults
-				if len(order) > 0 {
-					key = order[0]
-				} else {
-					order = append(order, key)
-				}
-				nan := math.NaN()
-				grouped[key] = append(grouped[key], ResultInput{
-					Ordinal: &ord,
-					Cost:    &nan,
-				})
-				continue
-			}
-			key, res := mapTabularRow(item.Value, ord, defaults, obs)
-			if _, exists := grouped[key]; !exists {
-				order = append(order, key)
-			}
-			grouped[key] = append(grouped[key], res)
-		}
-		for _, key := range order {
-			batch := ExperimentBatch{
-				Evaluation:        key.evaluation,
-				Name:              key.name,
-				Source:            key.source,
-				SourceEvalID:      optNonEmpty(key.sourceEvalID),
-				SourcePath:        sourcePath,
-				Model:             optNonEmpty(key.model),
-				Agent:             optNonEmpty(key.agent),
-				PromptVariant:     optNonEmpty(key.promptVariant),
-				ObservedTimestamp: obs,
-				Results:           grouped[key],
-			}
-			if err := emit(batch); err != nil {
-				return err
-			}
-		}
-		return nil
-	})
-}
-
 func mapTabularValuesToBatches(
 	items []Value,
 	baseOrd uint64,
@@ -391,8 +225,10 @@ func mapTabularValuesToBatches(
 
 func mapTabularRow(row Value, defaultOrd uint64, defaults tabularExpGroupKey, defaultObs uint64) (tabularExpGroupKey, ResultInput) {
 	if row.Kind() != KindMap {
-		nan := math.NaN()
-		return defaults, ResultInput{Ordinal: &defaultOrd, Cost: &nan}
+		return defaults, ResultInput{
+			Ordinal:  &defaultOrd,
+			RowError: errors.New("tabular evaluation row must be an object"),
+		}
 	}
 
 	key := defaults
@@ -434,7 +270,7 @@ func mapTabularRow(row Value, defaultOrd uint64, defaults tabularExpGroupKey, de
 	switch idVal.Kind() {
 	case KindString:
 		sourceCaseID = CleanOptionalID(OptString(idVal))
-	case KindInt64, KindFloat64:
+	case KindInt64, KindUint64, KindFloat64:
 		caseOrd = OptUint64(idVal)
 	}
 
@@ -637,7 +473,7 @@ func parseTabularCasesField(v Value) []CaseInput {
 		switch idVal.Kind() {
 		case KindString:
 			srcID = CleanOptionalID(OptString(idVal))
-		case KindInt64, KindFloat64:
+		case KindInt64, KindUint64, KindFloat64:
 			ord = OptUint64(idVal)
 		}
 		if ord == nil {

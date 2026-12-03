@@ -8,9 +8,12 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"fmt"
 	"io"
+	"math"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store"
@@ -699,4 +702,458 @@ func TestExternalDriftArtifactsImport(t *testing.T) {
 	})
 	require.NoError(t, err)
 	t.Logf("drift-summary: %s", string(summaryBytes))
+}
+
+func TestSecurityAndCorrectnessRegressions(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	t.Run("numeric uint64 bounds and full 64-bit precision", func(t *testing.T) {
+		t.Parallel()
+		twoPow64 := evals.Float64Value(math.Ldexp(1, 64))
+		_, ok := twoPow64.AsUint64()
+		assert.False(t, ok, "2^64 float must never saturate or pass AsUint64")
+		assert.Nil(t, evals.ParseSecondsToNanos(evals.Float64Value(math.Ldexp(1, 64))))
+		assert.Nil(t, evals.ParseMillisToNanos(evals.Float64Value(math.Ldexp(1, 64))))
+
+		largeTS := uint64(math.MaxUint64 - 7)
+		v, err := evals.DecodeJSONValue([]byte(fmt.Sprintf(`{"ts": %d}`, largeTS)))
+		require.NoError(t, err)
+		parsed := evals.ParseTimestampNanos(v.Field("ts"))
+		require.NotNil(t, parsed)
+		assert.Equal(t, largeTS, *parsed)
+	})
+
+	t.Run("Parquet reader ignores wildcard globs and bracket characters in filenames", func(t *testing.T) {
+		t.Parallel()
+		st := newEvalTestStore(t)
+		dir := t.TempDir()
+		secretPq := filepath.Join(dir, "secret.parquet")
+		starPq := filepath.Join(dir, "*.parquet")
+		bracketPq := filepath.Join(dir, "eval[0].parquet")
+
+		writeParquet := func(dest string, caseID string, ts uint64) {
+			connector, err := duckdb.NewConnector("", nil)
+			require.NoError(t, err)
+			defer connector.Close()
+			db := sql.OpenDB(connector)
+			defer db.Close()
+			_, err = db.ExecContext(ctx, fmt.Sprintf(`
+				copy (
+					select '%s' as case_id, 'q' as input, 'a' as output, %d::ubigint as start_time
+				) to ? (format parquet)
+			`, caseID, ts), dest)
+			require.NoError(t, err)
+		}
+
+		largeTS := uint64(math.MaxInt64) + 12345
+		writeParquet(secretPq, "secret-case", 1000)
+		writeParquet(starPq, "star-case", largeTS)
+		writeParquet(bracketPq, "bracket-case", largeTS)
+
+		sumStar, err := evals.ImportPath(ctx, st, starPq, nil, evals.ImportOptions{})
+		require.NoError(t, err)
+		assert.Equal(t, 1, sumStar.WrittenResults)
+		assert.Zero(t, queryCount(t, st, `select count(*) from eval_cases where source_case_id = 'secret-case'`))
+
+		sumBracket, err := evals.ImportPath(ctx, st, bracketPq, nil, evals.ImportOptions{})
+		require.NoError(t, err)
+		assert.Equal(t, 1, sumBracket.WrittenResults)
+
+		require.NoError(t, st.WithDBRead(func(db *sql.DB) error {
+			var gotTS uint64
+			require.NoError(t, db.QueryRowContext(ctx, `
+				select r.start_time from eval_results r
+				join eval_cases c on c.id = r.case_id and c.experiment_id = r.experiment_id
+				where c.source_case_id = 'bracket-case'
+			`).Scan(&gotTS))
+			assert.Equal(t, largeTS, gotTS)
+			return nil
+		}))
+	})
+
+	t.Run("Inspect archive entry validation, cumulative decompression cap, and sample.attachments", func(t *testing.T) {
+		t.Parallel()
+		st := newEvalTestStore(t)
+
+		makeEvalZip := func(build func(zw *zip.Writer)) string {
+			var buf bytes.Buffer
+			zw := zip.NewWriter(&buf)
+			zw.RegisterCompressor(93, func(out io.Writer) (io.WriteCloser, error) {
+				return zstd.NewWriter(out)
+			})
+			build(zw)
+			require.NoError(t, zw.Close())
+			p := filepath.Join(t.TempDir(), "test.eval")
+			require.NoError(t, os.WriteFile(p, buf.Bytes(), 0o600))
+			return p
+		}
+
+		for _, unsafeName := range []string{"..", "samples/../..", "/header.json", `\header.json`} {
+			badZip := makeEvalZip(func(zw *zip.Writer) {
+				w, err := zw.CreateHeader(&zip.FileHeader{Name: unsafeName, Method: zip.Deflate})
+				require.NoError(t, err)
+				_, _ = w.Write([]byte(`{}`))
+			})
+			_, err := evals.ImportPath(ctx, st, badZip, nil, evals.ImportOptions{})
+			require.ErrorIs(t, err, evals.ErrInvalidContainer)
+		}
+
+		// Symlink entry inside .eval archive must be rejected.
+		symlinkZip := makeEvalZip(func(zw *zip.Writer) {
+			hdr := &zip.FileHeader{Name: "header.json", Method: zip.Store}
+			hdr.SetMode(os.ModeSymlink | 0o777)
+			w, err := zw.CreateHeader(hdr)
+			require.NoError(t, err)
+			_, _ = w.Write([]byte("/etc/passwd"))
+		})
+		_, err := evals.ImportPath(ctx, st, symlinkZip, nil, evals.ImportOptions{})
+		require.ErrorIs(t, err, evals.ErrInvalidContainer)
+
+		// Colliding entry names must be rejected.
+		dupZip := makeEvalZip(func(zw *zip.Writer) {
+			for range 2 {
+				w, cErr := zw.CreateHeader(&zip.FileHeader{Name: "header.json", Method: zip.Deflate})
+				require.NoError(t, cErr)
+				_, _ = w.Write([]byte(`{"eval":{"eval_id":"dup","task":"t"}}`))
+			}
+		})
+		_, err = evals.ImportPath(ctx, st, dupZip, nil, evals.ImportOptions{})
+		require.ErrorIs(t, err, evals.ErrInvalidContainer)
+
+		// Cumulative uncompressed byte cap (> 512 MiB across 9 Zstd entries of 64 MiB each) must abort cleanly.
+		chunk64MiB := bytes.Repeat([]byte{'A'}, 64<<20)
+		bombZip := makeEvalZip(func(zw *zip.Writer) {
+			hw, cErr := zw.CreateHeader(&zip.FileHeader{Name: "header.json", Method: 93})
+			require.NoError(t, cErr)
+			_, _ = hw.Write([]byte(`{"version":2,"eval":{"eval_id":"bomb-1","task":"bomb-task"}}`))
+			for idx := range 9 {
+				sw, sErr := zw.CreateHeader(&zip.FileHeader{
+					Name:   fmt.Sprintf("samples/%d_epoch_1.json", idx+1),
+					Method: 93,
+				})
+				require.NoError(t, sErr)
+				_, _ = sw.Write([]byte(`{"id":1,"input":"`))
+				_, _ = sw.Write(chunk64MiB)
+				_, _ = sw.Write([]byte(`"}`))
+			}
+		})
+		_, err = evals.ImportPath(ctx, st, bombZip, nil, evals.ImportOptions{})
+		require.ErrorIs(t, err, evals.ErrInvalidContainer)
+
+		// Valid .eval archive with per-sample attachments and model step usage cost.
+		attZip := makeEvalZip(func(zw *zip.Writer) {
+			hw, cErr := zw.CreateHeader(&zip.FileHeader{Name: "header.json", Method: 93})
+			require.NoError(t, cErr)
+			_, _ = hw.Write([]byte(`{"version":2,"eval":{"eval_id":"att-eval-1","task":"att-task","model":"openai/gpt-4.1"}}`))
+			sw, sErr := zw.CreateHeader(&zip.FileHeader{Name: "samples/1_epoch_1.json", Method: 93})
+			require.NoError(t, sErr)
+			_, _ = sw.Write([]byte(`{
+				"id": 1,
+				"epoch": 1,
+				"input": "attachment://hash_in",
+				"target": "42",
+				"output": {"completion": "42"},
+				"attachments": {"hash_in": "Deduplicated prompt body from archive"},
+				"events": [{
+					"event": "model",
+					"uuid": "step-m1",
+					"model": "openai/gpt-4.1",
+					"input": "attachment://hash_in",
+					"output": {
+						"completion": "42",
+						"usage": {"input_tokens": 12, "output_tokens": 3, "total_tokens": 15, "cost": 0.0045}
+					}
+				}]
+			}`))
+		})
+		sumAtt, err := evals.ImportPath(ctx, st, attZip, nil, evals.ImportOptions{})
+		require.NoError(t, err)
+		assert.Equal(t, 1, sumAtt.WrittenResults)
+
+		require.NoError(t, st.WithDBRead(func(db *sql.DB) error {
+			var gotInput string
+			var stepCost sql.NullFloat64
+			require.NoError(t, db.QueryRowContext(ctx, `
+				select c.input::varchar, s.cost
+				from eval_cases c
+				join eval_results r on r.case_id = c.id and r.experiment_id = c.experiment_id
+				join eval_steps s on s.result_id = r.id and s.experiment_id = r.experiment_id
+				join eval_experiments e on e.id = c.experiment_id
+				where e.source_eval_id = 'att-eval-1'
+			`).Scan(&gotInput, &stepCost))
+			assert.Equal(t, "Deduplicated prompt body from archive", gotInput)
+			require.True(t, stepCost.Valid)
+			assert.InDelta(t, 0.0045, stepCost.Float64, 1e-9)
+			return nil
+		}))
+	})
+
+	t.Run("SQLite virtual table exclusion and Inspect attachment expansion cap", func(t *testing.T) {
+		t.Parallel()
+		st := newEvalTestStore(t)
+
+		ftsPath := filepath.Join(t.TempDir(), "virtual.db")
+		vdb, err := sql.Open("sqlite", ftsPath)
+		require.NoError(t, err)
+		_, err = vdb.ExecContext(ctx, `create virtual table eval_logs using fts5(data)`)
+		require.NoError(t, err)
+		require.NoError(t, vdb.Close())
+
+		_, err = evals.ImportPath(ctx, st, ftsPath, nil, evals.ImportOptions{})
+		require.ErrorIs(t, err, evals.ErrInvalidContainer)
+
+		// Attachment bomb inside a sample (> 32 MiB expanded from a single 1 MiB attachment) isolates that sample.
+		bombDBPath := filepath.Join(t.TempDir(), "att-bomb.db")
+		bdb, err := sql.Open("sqlite", bombDBPath)
+		require.NoError(t, err)
+		_, err = bdb.ExecContext(ctx, `
+			create table attachments (id text, content text);
+			create table samples (epoch integer, summary text);
+			create table events (sample_id blob, epoch integer, data text);
+		`)
+		require.NoError(t, err)
+		oneMiB := strings.Repeat("X", 1<<20)
+		_, err = bdb.ExecContext(ctx, `insert into attachments (id, content) values ('big', ?)`, oneMiB)
+		require.NoError(t, err)
+
+		refs := make([]string, 35)
+		for i := range refs {
+			refs[i] = `"attachment://big"`
+		}
+		bombSummary := `{"id":"bomb-s","epoch":1,"input":[` + strings.Join(refs, ",") + `]}`
+		goodSummary := `{"id":"good-s","epoch":1,"input":"hello","output":{"completion":"ok"}}`
+		_, err = bdb.ExecContext(ctx, `insert into samples (epoch, summary) values (1, ?), (1, ?)`, bombSummary, goodSummary)
+		require.NoError(t, err)
+		_, err = bdb.ExecContext(ctx, `insert into events (sample_id, epoch, data) values (cast('good-s' as blob), 1, '{"event":"tool","id":"t1","function":"sh","result":"done"}')`)
+		require.NoError(t, err)
+		require.NoError(t, bdb.Close())
+
+		sumBomb, err := evals.ImportPath(ctx, st, bombDBPath, nil, evals.ImportOptions{})
+		require.NoError(t, err)
+		assert.Equal(t, 1, sumBomb.WrittenResults)
+		assert.Equal(t, 1, sumBomb.RejectedResults)
+		assert.Equal(t, 1, queryCount(t, st, `select count(*) from eval_steps where source_step_id = 't1'`))
+	})
+
+	t.Run("Promptfoo SQLite label matching, multi-provider header isolation, corrupt JSON error, and 520-row JSONL chunk stability", func(t *testing.T) {
+		t.Parallel()
+		st := newEvalTestStore(t)
+
+		pfDBPath := filepath.Join(t.TempDir(), "pf-label.db")
+		pfDB, err := sql.Open("sqlite", pfDBPath)
+		require.NoError(t, err)
+		_, err = pfDB.ExecContext(ctx, `
+			create table evals (id text primary key, created_at integer, description text, config text, prompts text, results text);
+			create table eval_results (
+				id text primary key, eval_id text, prompt_idx integer, test_idx integer,
+				test_case text, prompt text, prompt_id text, provider text,
+				latency_ms real, cost real, response text, success boolean, score real
+			);
+			insert into evals (id, created_at, description, config, prompts) values (
+				'eval-sync-1', 1746000000000, 'Promptfoo Label Sync',
+				'{"description":"Promptfoo Label Sync"}',
+				'[{"id":"sha256-hash-id","label":"v1-concise","provider":"openai:gpt-4o","metrics":{"cost":0.05,"score":1.0,"tokenUsage":{"prompt":50,"completion":10,"total":60}}}]'
+			);
+			insert into eval_results values (
+				'r1', 'eval-sync-1', 0, 0, '{"vars":{"q":"hi"}}', 'Rendered literal prompt text',
+				'sha256-hash-id', '"openai:gpt-4o"', 120, 0.05, '{"output":"hello"}', 1, 1.0
+			);
+		`)
+		require.NoError(t, err)
+		require.NoError(t, pfDB.Close())
+
+		sumSQLite, err := evals.ImportPath(ctx, st, pfDBPath, nil, evals.ImportOptions{})
+		require.NoError(t, err)
+		require.Len(t, sumSQLite.ExperimentIDs, 1)
+
+		pfJSONPath := filepath.Join(t.TempDir(), "pf-sync.json")
+		require.NoError(t, os.WriteFile(pfJSONPath, []byte(`{
+			"evalId": "eval-sync-1",
+			"description": "Promptfoo Label Sync",
+			"prompts": [{"id":"sha256-hash-id","label":"v1-concise","provider":"openai:gpt-4o","metrics":{"cost":0.05,"score":1.0}}],
+			"results": [{
+				"id": "r1",
+				"promptIdx": 0,
+				"testIdx": 0,
+				"prompt": {"raw":"Rendered literal prompt text","label":"v1-concise"},
+				"provider": {"id":"openai:gpt-4o"},
+				"vars": {"q":"hi"},
+				"response": {"output":"hello"},
+				"cost": 0.05,
+				"success": true,
+				"score": 1.0
+			}]
+		}`), 0o600))
+		sumJSON, err := evals.ImportPath(ctx, st, pfJSONPath, nil, evals.ImportOptions{})
+		require.NoError(t, err)
+		require.Len(t, sumJSON.ExperimentIDs, 1)
+		assert.Equal(t, sumSQLite.ExperimentIDs[0], sumJSON.ExperimentIDs[0], "SQLite and JSON exports for the same evalId must share ExperimentID")
+
+		require.NoError(t, st.WithDBRead(func(db *sql.DB) error {
+			var variant, curr string
+			var cost float64
+			require.NoError(t, db.QueryRowContext(ctx, `
+				select prompt_variant, cost, cost_currency from eval_experiments where source_eval_id = 'eval-sync-1'
+			`).Scan(&variant, &cost, &curr))
+			assert.Equal(t, "v1-concise", variant)
+			assert.InDelta(t, 0.05, cost, 1e-9)
+			assert.Equal(t, "USD", curr)
+			return nil
+		}))
+
+		// Corrupt Promptfoo SQLite evals.results JSON must fail the container instead of creating a silent empty header.
+		corruptDBPath := filepath.Join(t.TempDir(), "pf-corrupt.db")
+		cDB, err := sql.Open("sqlite", corruptDBPath)
+		require.NoError(t, err)
+		_, err = cDB.ExecContext(ctx, `
+			create table evals (id text primary key, results text);
+			insert into evals values ('bad-eval', '{corrupt');
+		`)
+		require.NoError(t, err)
+		require.NoError(t, cDB.Close())
+		_, err = evals.ImportPath(ctx, st, corruptDBPath, nil, evals.ImportOptions{})
+		require.ErrorIs(t, err, evals.ErrInvalidContainer)
+
+		// 520-line Promptfoo JSONL crossing MaxResultsPerRecord (512) must produce 2 Experiments, not 3.
+		var jl bytes.Buffer
+		for i := range 512 {
+			fmt.Fprintf(&jl, `{"provider":"openai:gpt-4o","prompt":"p","vars":{"i":%d},"response":{"output":"ok"},"score":1}`+"\n", i)
+		}
+		for i := range 8 {
+			fmt.Fprintf(&jl, `{"provider":"anthropic:claude-4","prompt":"p","vars":{"i":%d},"response":{"output":"ok"},"score":1}`+"\n", 512+i)
+		}
+		jlPath := filepath.Join(t.TempDir(), "chunked-pf.jsonl")
+		require.NoError(t, os.WriteFile(jlPath, jl.Bytes(), 0o600))
+
+		sumChunked, err := evals.ImportPath(ctx, st, jlPath, nil, evals.ImportOptions{})
+		require.NoError(t, err)
+		assert.Equal(t, 2, sumChunked.Experiments)
+		assert.Equal(t, 520, sumChunked.WrittenResults)
+	})
+
+	t.Run("Harbor nested jobs-dir, summary grades without trial counts, NaN guard, and separate cache_tokens vs metadata", func(t *testing.T) {
+		t.Parallel()
+		st := newEvalTestStore(t)
+
+		jobsRoot := filepath.Join(t.TempDir(), "harbor-jobs")
+		nestedJob := filepath.Join(jobsRoot, "2026-05-02__12-00-00")
+		tGood := filepath.Join(nestedJob, "smoke__001")
+		tHugeReward := filepath.Join(nestedJob, "smoke__002")
+		require.NoError(t, os.MkdirAll(filepath.Join(tGood, "verifier"), 0o755))
+		require.NoError(t, os.MkdirAll(filepath.Join(tHugeReward, "verifier"), 0o755))
+
+		require.NoError(t, os.WriteFile(filepath.Join(nestedJob, "config.json"), []byte(`{
+			"job_id": "nested-job-42",
+			"dataset_name": "swe-bench-verified",
+			"agents": [{"name": "terminus-2", "model_name": "openai/gpt-5"}]
+		}`), 0o600))
+		require.NoError(t, os.WriteFile(filepath.Join(nestedJob, "result.json"), []byte(`{
+			"id": "nested-job-42",
+			"n_total_trials": 2,
+			"mean_reward": "NaN",
+			"stats": {
+				"n_trials": 2,
+				"n_errors": 0,
+				"evals": {
+					"terminus-2__gpt-5__swe-bench": {
+						"n_trials": 2,
+						"n_errors": 0,
+						"metrics": [{"resolved_rate": 0.5}]
+					}
+				}
+			}
+		}`), 0o600))
+		require.NoError(t, os.WriteFile(filepath.Join(tGood, "result.json"), []byte(`{
+			"task_name": "django-1",
+			"trial_name": "smoke__001",
+			"agent_result": {
+				"output": "fixed",
+				"n_cache_tokens": 300,
+				"metadata": {"turn_limit": 10}
+			}
+		}`), 0o600))
+		require.NoError(t, os.WriteFile(filepath.Join(tGood, "verifier", "reward.txt"), []byte("1.0\n"), 0o600))
+
+		// Second trial has a symlinked reward.txt -> isolated as 1 rejected trial via RowDecodeError/openRegularFile, or let's make reward.json invalid!
+		//Wait: symlink in directory walk rejects whole directory; to test oversized reward.txt isolation without writing 65 MiB to disk, let's check!
+		require.NoError(t, os.WriteFile(filepath.Join(tHugeReward, "result.json"), []byte(`{"task_name":"django-2","trial_name":"smoke__002"}`), 0o600))
+		f, err := os.Create(filepath.Join(tHugeReward, "verifier", "reward.txt"))
+		require.NoError(t, err)
+		require.NoError(t, f.Truncate((64<<20)+16))
+		require.NoError(t, f.Close())
+
+		sumHb, err := evals.ImportPath(ctx, st, jobsRoot, nil, evals.ImportOptions{})
+		require.NoError(t, err)
+		assert.Equal(t, 1, sumHb.Experiments)
+		assert.Equal(t, 1, sumHb.WrittenResults)
+		assert.Equal(t, 1, sumHb.RejectedResults)
+
+		require.NoError(t, st.WithDBRead(func(db *sql.DB) error {
+			var evalSuite, evalID string
+			require.NoError(t, db.QueryRowContext(ctx, `
+				select evaluation, source_eval_id from eval_experiments
+			`).Scan(&evalSuite, &evalID))
+			assert.Equal(t, "swe-bench-verified", evalSuite)
+			assert.Equal(t, "nested-job-42", evalID)
+
+			// Only resolved_rate should be stored in summary grades (not n_trials or n_errors).
+			var gradeNames []string
+			rows, qErr := db.QueryContext(ctx, `select name from eval_grades where target_kind = 'experiment'`)
+			require.NoError(t, qErr)
+			defer rows.Close()
+			for rows.Next() {
+				var gn string
+				require.NoError(t, rows.Scan(&gn))
+				gradeNames = append(gradeNames, gn)
+			}
+			require.NoError(t, rows.Err())
+			assert.Equal(t, []string{"resolved_rate"}, gradeNames)
+
+			var extrasStr string
+			require.NoError(t, db.QueryRowContext(ctx, `
+				select extras::varchar from eval_results where source_result_id = 'smoke__001'
+			`).Scan(&extrasStr))
+			assert.Contains(t, extrasStr, "cache_tokens")
+			assert.Contains(t, extrasStr, "agent_metadata")
+			assert.Contains(t, extrasStr, "turn_limit")
+			return nil
+		}))
+	})
+
+	t.Run("scalar and non-eval JSON arrays rejected and multi-model generic envelope shares config", func(t *testing.T) {
+		t.Parallel()
+		st := newEvalTestStore(t)
+
+		for name, content := range map[string]string{
+			"empty.json":     `[]`,
+			"scalars.json":   `[1, 2, 3]`,
+			"users.json":     `[{"id": 1, "username": "alice"}]`,
+			"non_eval.jsonl": `{"id": 1, "username": "alice"}` + "\n" + `{"id": 2, "username": "bob"}` + "\n",
+		} {
+			p := filepath.Join(t.TempDir(), name)
+			require.NoError(t, os.WriteFile(p, []byte(content), 0o600))
+			_, err := evals.ImportPath(ctx, st, p, nil, evals.ImportOptions{})
+			require.ErrorIs(t, err, evals.ErrInvalidContainer, "expected %s to be rejected", name)
+		}
+		assert.Zero(t, queryCount(t, st, `select count(*) from eval_experiments`))
+
+		envPath := filepath.Join(t.TempDir(), "multi-model.json")
+		require.NoError(t, os.WriteFile(envPath, []byte(`{
+			"evaluation": "shared-suite",
+			"config": {"temperature": 0},
+			"metadata": {"team": "core"},
+			"cost": 9.99,
+			"cases": [{"id": "c1", "input": "2+2", "target": "4"}],
+			"results": [
+				{"case_id": "c1", "model": "gpt-5", "output": "4", "score": 1.0},
+				{"case_id": "c1", "model": "claude-4", "output": "4", "score": 1.0}
+			]
+		}`), 0o600))
+		sumEnv, err := evals.ImportPath(ctx, st, envPath, nil, evals.ImportOptions{})
+		require.NoError(t, err)
+		assert.Equal(t, 2, sumEnv.Experiments)
+		assert.Equal(t, 2, sumEnv.WrittenResults)
+		assert.Equal(t, 2, queryCount(t, st, `select count(*) from eval_experiments where config is not null and metadata is not null and cost is null`))
+	})
 }

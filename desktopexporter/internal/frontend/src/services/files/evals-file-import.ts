@@ -1,5 +1,6 @@
 import { TokenType } from '@streamparser/json'
-import { scanJSONFile } from './json-file'
+import { isErrorReply, isReply, scanJSONFile } from './json-file'
+import type { ImportPlan } from './otlp-file'
 
 export type DroppedFolderFile = {
   readonly relativePath: string
@@ -9,11 +10,6 @@ export type DroppedFolderFile = {
 export type DroppedFolder = {
   readonly name: string
   readonly files: readonly DroppedFolderFile[]
-}
-
-export interface PartitionedSelection {
-  readonly plainFiles: File[]
-  readonly folders: DroppedFolder[]
 }
 
 export interface DroppedEntrySnapshot {
@@ -33,6 +29,13 @@ const EVAL_BINARY_EXTENSIONS = [
   '.sqlite',
   '.sqlite3',
 ] as const
+
+const OTLP_WRAPPER_KEYS = new Set([
+  'resourceSpans',
+  'resourceLogs',
+  'resourceMetrics',
+  'resourceProfiles',
+])
 
 const EVAL_JSON_KEYS = new Set([
   'evalId',
@@ -70,42 +73,59 @@ const EVAL_JSON_KEYS = new Set([
 ])
 
 const SQLITE_MAGIC = 'SQLite format 3\0'
+const INVALID_OTLP_WRAPPER_PREFIX = 'Invalid OTLP wrapper: '
 
 interface EvalImportReply {
+  readonly format: string
+  readonly experiments: number
+  readonly writtenRecords: number
+  readonly writtenResults: number
+  readonly skippedUnchanged: number
+  readonly rejectedResults: number
   readonly issues?: readonly string[]
 }
 
-interface EvalErrorReply {
-  readonly message: string
+function isString(value: unknown): value is string {
+  return typeof value === 'string'
 }
 
-function isPlainRecord(value: unknown): value is object {
-  // oxlint-disable-next-line anti-slop/no-runtime-typeof -- Validate parsed JSON replies before property checks.
-  return value !== null && typeof value === 'object' && !Array.isArray(value)
+function isNonEmptyString(value: unknown): value is string {
+  return typeof value === 'string' && value.trim().length > 0
+}
+
+function isSafeNonNegativeInteger(value: unknown): value is number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0
 }
 
 function isStringArray(value: unknown): value is readonly string[] {
-  return (
-    Array.isArray(value) &&
-    value.every(
-      item =>
-        // oxlint-disable-next-line anti-slop/no-runtime-typeof -- Guard array items returned from JSON.parse.
-        typeof item === 'string'
-    )
-  )
-}
-
-function isEvalErrorReply(value: unknown): value is EvalErrorReply {
-  return (
-    isPlainRecord(value) &&
-    'message' in value &&
-    // oxlint-disable-next-line anti-slop/no-runtime-typeof -- Guard optional JSON error message field.
-    typeof value.message === 'string'
-  )
+  return Array.isArray(value) && value.every(isString)
 }
 
 function isEvalImportReply(value: unknown): value is EvalImportReply {
-  if (!isPlainRecord(value)) return false
+  if (!isReply(value)) return false
+  if (!('format' in value) || !isNonEmptyString(value.format)) return false
+  if (!('experiments' in value) || !isSafeNonNegativeInteger(value.experiments))
+    return false
+  if (
+    !('writtenRecords' in value) ||
+    !isSafeNonNegativeInteger(value.writtenRecords)
+  )
+    return false
+  if (
+    !('writtenResults' in value) ||
+    !isSafeNonNegativeInteger(value.writtenResults)
+  )
+    return false
+  if (
+    !('skippedUnchanged' in value) ||
+    !isSafeNonNegativeInteger(value.skippedUnchanged)
+  )
+    return false
+  if (
+    !('rejectedResults' in value) ||
+    !isSafeNonNegativeInteger(value.rejectedResults)
+  )
+    return false
   if (!('issues' in value) || value.issues === undefined) return true
   return isStringArray(value.issues)
 }
@@ -173,54 +193,101 @@ export async function startsWithJSONArray(file: Blob): Promise<boolean> {
   return false
 }
 
-/** Validates JSON syntax and inspects top-level keys of the first root object or array. */
-export async function inspectEvalJSONCandidate(
+/** Checks top-level keys already collected during scanOTLPFile without re-reading the file. */
+export function planHasEvalRootKeys(plan: ImportPlan): boolean {
+  for (const issue of plan.invalid) {
+    if (
+      issue.reason.startsWith(INVALID_OTLP_WRAPPER_PREFIX) &&
+      issue.reason.endsWith('.')
+    ) {
+      const key = issue.reason.slice(
+        INVALID_OTLP_WRAPPER_PREFIX.length,
+        issue.reason.length - 1
+      )
+      if (EVAL_JSON_KEYS.has(key)) {
+        return true
+      }
+    }
+  }
+  return false
+}
+
+/** Validates JSON array syntax and requires the first element to be an evaluation object. */
+export async function inspectEvalJSONArrayCandidate(
   file: File,
   signal: AbortSignal
 ): Promise<'evals' | 'not_evals'> {
-  let rootKind: 'array' | 'object' | undefined
+  let rootOpened = false
+  let rootCount = 0
   let depth = 0
-  let expectingKey = false
-  let rootObjectCount = 0
+  let firstElementChecked = false
+  let firstElementIsObject = false
+  let insideFirstElement = false
+  let expectingFirstElemKey = false
   let matchedEvalKey = false
+  let hasOTLPKey = false
 
   await scanJSONFile(
     file,
     ({ token, value }) => {
       if (token === TokenType.SEPARATOR) return
       if (depth === 0) {
-        if (token === TokenType.LEFT_BRACKET) {
-          rootKind ??= 'array'
+        rootCount++
+        if (token === TokenType.LEFT_BRACKET && !rootOpened) {
+          rootOpened = true
           depth = 1
           return
         }
+        if (
+          token === TokenType.LEFT_BRACE ||
+          token === TokenType.LEFT_BRACKET
+        ) {
+          depth = 1
+        }
+        return
+      }
+
+      if (depth === 1 && !firstElementChecked) {
+        if (token === TokenType.RIGHT_BRACKET) {
+          firstElementChecked = true
+          depth = 0
+          return
+        }
+        firstElementChecked = true
         if (token === TokenType.LEFT_BRACE) {
-          rootKind ??= 'object'
-          rootObjectCount++
-          depth = 1
-          expectingKey = true
+          firstElementIsObject = true
+          insideFirstElement = true
+          expectingFirstElemKey = true
+          depth = 2
           return
+        }
+        if (token === TokenType.LEFT_BRACKET) {
+          depth = 2
         }
         return
       }
-      if (
-        depth === 1 &&
-        rootKind === 'object' &&
-        rootObjectCount === 1 &&
-        expectingKey &&
-        token === TokenType.STRING
-      ) {
-        if (EVAL_JSON_KEYS.has(value)) matchedEvalKey = true
-        return
+
+      if (insideFirstElement && depth === 2) {
+        if (expectingFirstElemKey && token === TokenType.STRING) {
+          if (OTLP_WRAPPER_KEYS.has(value)) hasOTLPKey = true
+          if (EVAL_JSON_KEYS.has(value)) matchedEvalKey = true
+          return
+        }
+        if (token === TokenType.COLON) {
+          expectingFirstElemKey = false
+          return
+        }
+        if (token === TokenType.COMMA) {
+          expectingFirstElemKey = true
+          return
+        }
+        if (token === TokenType.RIGHT_BRACE) {
+          insideFirstElement = false
+          depth = 1
+          return
+        }
       }
-      if (depth === 1 && token === TokenType.COLON) {
-        expectingKey = false
-        return
-      }
-      if (depth === 1 && token === TokenType.COMMA && rootKind === 'object') {
-        expectingKey = true
-        return
-      }
+
       if (token === TokenType.LEFT_BRACE || token === TokenType.LEFT_BRACKET) {
         depth++
         return
@@ -235,12 +302,12 @@ export async function inspectEvalJSONCandidate(
     signal
   )
 
-  if (rootKind === 'array') return 'evals'
-  if (matchedEvalKey) return 'evals'
-  const lower = file.name.toLowerCase()
   if (
-    rootObjectCount > 1 &&
-    (lower.endsWith('.jsonl') || lower.endsWith('.ndjson'))
+    rootOpened &&
+    rootCount === 1 &&
+    firstElementIsObject &&
+    matchedEvalKey &&
+    !hasOTLPKey
   ) {
     return 'evals'
   }
@@ -252,7 +319,7 @@ async function parseEvalImportResponse(response: Response): Promise<string[]> {
   if (!response.ok) {
     try {
       const parsed: unknown = JSON.parse(text)
-      if (isEvalErrorReply(parsed)) {
+      if (isErrorReply(parsed)) {
         return [parsed.message.trim() || `HTTP ${response.status}`]
       }
     } catch {
@@ -315,45 +382,6 @@ export async function uploadEvalFolder(
     signal.throwIfAborted()
     return [error instanceof Error ? error.message : 'Request failed']
   }
-}
-
-/** Group files chosen via a directory input (`webkitRelativePath`) into DroppedFolders. */
-export function partitionFilesAndRelativeFolders(
-  files: readonly File[]
-): PartitionedSelection {
-  const plainFiles: File[] = []
-  const folderOrder: string[] = []
-  const folderItems = new Map<string, DroppedFolderFile[]>()
-
-  for (const file of files) {
-    const rel = file.webkitRelativePath
-      ? file.webkitRelativePath.replaceAll('\\', '/').replace(/^\/+/, '')
-      : ''
-    const slashIdx = rel.indexOf('/')
-    if (slashIdx <= 0) {
-      plainFiles.push(file)
-      continue
-    }
-    const rootName = rel.slice(0, slashIdx)
-    const segName = rel.split('/').at(-1) ?? ''
-    if (segName.startsWith('.')) continue
-    let existing = folderItems.get(rootName)
-    if (!existing) {
-      existing = []
-      folderItems.set(rootName, existing)
-      folderOrder.push(rootName)
-    }
-    existing.push({ relativePath: rel, file })
-  }
-
-  const folders: DroppedFolder[] = []
-  for (const name of folderOrder) {
-    const items = folderItems.get(name)
-    if (items && items.length > 0) {
-      folders.push({ name, files: items })
-    }
-  }
-  return { plainFiles, folders }
 }
 
 /** Snapshot DataTransfer items synchronously before any await clears DataTransfer. */

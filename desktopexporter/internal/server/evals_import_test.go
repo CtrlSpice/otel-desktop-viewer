@@ -11,6 +11,7 @@ import (
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/storetest"
@@ -106,7 +107,75 @@ func TestEvalsImportEndpointOriginsSingleFilesAndHarborFolders(t *testing.T) {
 	harborResp := doPost("/api/evals/import", harborBody, map[string]string{"Content-Type": harborCT})
 	require.Equal(t, http.StatusOK, harborResp.Code, harborResp.Body.String())
 
-	// 4. Malformed .eval container returns 400 without exposing local temp paths and tallies ingest_rejections.
+	// 4. Malformed Content-Type, invalid mode, oversized form field, unpaired/empty/dangling path fields, and scalar arrays return 400.
+	badCTResp := doPost(
+		"/api/evals/import?name=eval.json",
+		[]byte(`{"evalId":"x","results":{"version":3,"results":[]}}`),
+		map[string]string{"Content-Type": "multipart/form-data; boundary="},
+	)
+	require.Equal(t, http.StatusBadRequest, badCTResp.Code)
+
+	buildCustomMultipart := func(write func(mw *multipart.Writer)) ([]byte, string) {
+		var b bytes.Buffer
+		mw := multipart.NewWriter(&b)
+		write(mw)
+		require.NoError(t, mw.Close())
+		return b.Bytes(), mw.FormDataContentType()
+	}
+
+	badModeBody, badModeCT := buildCustomMultipart(func(mw *multipart.Writer) {
+		require.NoError(t, mw.WriteField("mode", "archive"))
+		fw, cErr := mw.CreateFormFile("file", "result.json")
+		require.NoError(t, cErr)
+		_, _ = fw.Write([]byte(`{"input":"q","output":"a"}`))
+	})
+	require.Equal(t, http.StatusBadRequest, doPost("/api/evals/import", badModeBody, map[string]string{"Content-Type": badModeCT}).Code)
+
+	emptyPathBody, emptyPathCT := buildCustomMultipart(func(mw *multipart.Writer) {
+		require.NoError(t, mw.WriteField("mode", "directory"))
+		require.NoError(t, mw.WriteField("path", ""))
+		fw, cErr := mw.CreateFormFile("file", "result.json")
+		require.NoError(t, cErr)
+		_, _ = fw.Write([]byte(`{"task_name":"a"}`))
+	})
+	require.Equal(t, http.StatusBadRequest, doPost("/api/evals/import", emptyPathBody, map[string]string{"Content-Type": emptyPathCT}).Code)
+
+	unpairedPathBody, unpairedPathCT := buildCustomMultipart(func(mw *multipart.Writer) {
+		require.NoError(t, mw.WriteField("mode", "directory"))
+		require.NoError(t, mw.WriteField("path", "job/t1/result.json"))
+		require.NoError(t, mw.WriteField("path", "job/t2/result.json"))
+		fw, cErr := mw.CreateFormFile("file", "result.json")
+		require.NoError(t, cErr)
+		_, _ = fw.Write([]byte(`{"task_name":"a"}`))
+	})
+	require.Equal(t, http.StatusBadRequest, doPost("/api/evals/import", unpairedPathBody, map[string]string{"Content-Type": unpairedPathCT}).Code)
+
+	danglingPathBody, danglingPathCT := buildCustomMultipart(func(mw *multipart.Writer) {
+		require.NoError(t, mw.WriteField("mode", "directory"))
+		require.NoError(t, mw.WriteField("path", "job/t1/result.json"))
+		fw, cErr := mw.CreateFormFile("file", "result.json")
+		require.NoError(t, cErr)
+		_, _ = fw.Write([]byte(`{"task_name":"a"}`))
+		require.NoError(t, mw.WriteField("path", "job/t2/result.json"))
+	})
+	require.Equal(t, http.StatusBadRequest, doPost("/api/evals/import", danglingPathBody, map[string]string{"Content-Type": danglingPathCT}).Code)
+
+	longFieldBody, longFieldCT := buildCustomMultipart(func(mw *multipart.Writer) {
+		require.NoError(t, mw.WriteField("name", strings.Repeat("x", 4100)))
+		fw, cErr := mw.CreateFormFile("file", "result.json")
+		require.NoError(t, cErr)
+		_, _ = fw.Write([]byte(`{"input":"q","output":"a"}`))
+	})
+	require.Equal(t, http.StatusBadRequest, doPost("/api/evals/import", longFieldBody, map[string]string{"Content-Type": longFieldCT}).Code)
+
+	scalarArrayResp := doPost(
+		"/api/evals/import?name=numbers.json",
+		[]byte(`[1, 2, 3]`),
+		map[string]string{"Content-Type": "application/json"},
+	)
+	require.Equal(t, http.StatusBadRequest, scalarArrayResp.Code)
+
+	// 5. Malformed .eval container returns 400 without exposing local temp paths and tallies ingest_rejections.
 	badResp := doPost(
 		"/api/evals/import?name=broken.eval",
 		[]byte("PK\x03\x04corrupt"),
@@ -126,5 +195,5 @@ func TestEvalsImportEndpointOriginsSingleFilesAndHarborFolders(t *testing.T) {
 		`).Scan(&rejCount)
 	}))
 	assert.Equal(t, 2, expCount)
-	assert.Equal(t, int64(1), rejCount.Int64)
+	assert.Equal(t, int64(2), rejCount.Int64)
 }

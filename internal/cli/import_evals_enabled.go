@@ -25,6 +25,25 @@ var (
 	cliZipSpanned   = []byte{'P', 'K', 0x07, 0x08}
 )
 
+var cliEvalJSONKeySet = map[string]bool{
+	"evalId": true, "eval": true, "gradingResult": true, "namedScores": true,
+	"task_name": true, "trajectory_id": true, "schema_version": true, "verifier_result": true, "agent_result": true,
+	"evaluation": true, "experiment": true, "cases": true, "results": true, "rows": true, "data": true, "summary_grades": true,
+	"input": true, "prompt": true, "question": true, "messages": true, "query": true,
+	"output": true, "completion": true, "answer": true, "prediction": true,
+	"target": true, "expected": true, "ground_truth": true,
+	"score": true, "scores": true, "grades": true, "passed": true,
+}
+
+func isCLIOTLPWrapperKey(k string) bool {
+	switch k {
+	case "resourceSpans", "resourceLogs", "resourceMetrics", "resourceProfiles":
+		return true
+	default:
+		return false
+	}
+}
+
 func importSinglePath(ctx context.Context, client *http.Client, endpoint, rawPath string) (int, []string, error) {
 	if err := ctx.Err(); err != nil {
 		return 0, nil, err
@@ -87,12 +106,17 @@ func classifyLocalFileForImport(ctx context.Context, cleanedPath string) (bool, 
 	if _, err := f.Seek(0, io.SeekStart); err != nil {
 		return false, err
 	}
-	return isEvalsJSONStream(ctx, f, ext), nil
+	return isEvalsJSONStream(ctx, f)
 }
 
-func isEvalsJSONStream(ctx context.Context, r io.Reader, ext string) bool {
+// isEvalsJSONStream inspects JSON tokens in streaming O(1) memory without decoding
+// whole documents or arrays into Go heap allocations.
+func isEvalsJSONStream(ctx context.Context, r io.Reader) (bool, error) {
 	var bom [3]byte
-	n, _ := io.ReadFull(r, bom[:])
+	n, readErr := io.ReadFull(r, bom[:])
+	if readErr != nil && !errors.Is(readErr, io.EOF) && !errors.Is(readErr, io.ErrUnexpectedEOF) {
+		return false, readErr
+	}
 	prefix := bom[:n]
 	if n == 3 && bytes.Equal(prefix, []byte{0xef, 0xbb, 0xbf}) {
 		prefix = nil
@@ -102,78 +126,140 @@ func isEvalsJSONStream(ctx context.Context, r io.Reader, ext string) bool {
 
 	tok, err := dec.Token()
 	if err != nil {
-		return false
+		return false, nil
 	}
 	delim, ok := tok.(json.Delim)
 	if !ok {
-		return false
-	}
-	if delim == '[' {
-		// OTLP JSON files must have root JSON objects, whereas Evals tabular JSON uses arrays.
-		var arr []any
-		tailDec := json.NewDecoder(io.MultiReader(bytes.NewReader([]byte{'['}), dec.Buffered(), r))
-		if tailDec.Decode(&arr) != nil {
-			return false
-		}
-		var trailing any
-		if tailDec.Decode(&trailing) != io.EOF {
-			return false
-		}
-		return true
-	}
-	if delim != '{' {
-		return false
+		return false, nil
 	}
 
-	keys := map[string]bool{}
-	for dec.More() {
+	if delim == '[' {
+		if !dec.More() {
+			return false, nil
+		}
+		elemTok, elemErr := dec.Token()
+		if elemErr != nil {
+			return false, nil
+		}
+		elemDelim, isElemDelim := elemTok.(json.Delim)
+		if !isElemDelim || elemDelim != '{' {
+			return false, nil
+		}
+		matchedEval, hasOTLP, objErr := inspectFirstCLIJSONObject(ctx, dec)
+		if objErr != nil {
+			if ctx.Err() != nil {
+				return false, ctx.Err()
+			}
+			return false, nil
+		}
+		if hasOTLP || !matchedEval {
+			return false, nil
+		}
+		// Stream-skip remaining array tokens in O(1) memory so broken JSON arrays still fall through to scanImportFile.
+		if !skipRemainingCLIJSONContainer(ctx, dec) {
+			if ctx.Err() != nil {
+				return false, ctx.Err()
+			}
+			return false, nil
+		}
+		if extraTok, extraErr := dec.Token(); extraErr != io.EOF || extraTok != nil {
+			return false, nil
+		}
+		return true, nil
+	}
+
+	if delim != '{' {
+		return false, nil
+	}
+
+	matchedEval, hasOTLP, objErr := inspectFirstCLIJSONObject(ctx, dec)
+	if objErr != nil {
 		if ctx.Err() != nil {
-			return false
+			return false, ctx.Err()
+		}
+		return false, nil
+	}
+	if hasOTLP {
+		return false, nil
+	}
+	return matchedEval, nil
+}
+
+func inspectFirstCLIJSONObject(ctx context.Context, dec *json.Decoder) (bool, bool, error) {
+	matchedEval := false
+	for dec.More() {
+		if err := ctx.Err(); err != nil {
+			return false, false, err
 		}
 		kTok, kErr := dec.Token()
 		if kErr != nil {
-			return false
+			return false, false, kErr
 		}
 		key, isStr := kTok.(string)
 		if !isStr {
+			return false, false, errors.New("non-string key")
+		}
+		if isCLIOTLPWrapperKey(key) {
+			return false, true, nil
+		}
+		if cliEvalJSONKeySet[key] {
+			matchedEval = true
+		}
+		if err := skipCLIJSONValue(ctx, dec); err != nil {
+			return false, false, err
+		}
+	}
+	endTok, endErr := dec.Token()
+	if endErr != nil || endTok != json.Delim('}') {
+		if endErr != nil {
+			return false, false, endErr
+		}
+		return false, false, errors.New("unclosed object")
+	}
+	return matchedEval, false, nil
+}
+
+func skipCLIJSONValue(ctx context.Context, dec *json.Decoder) error {
+	tok, err := dec.Token()
+	if err != nil {
+		return err
+	}
+	delim, isDelim := tok.(json.Delim)
+	if !isDelim {
+		return nil
+	}
+	if delim != '{' && delim != '[' {
+		return errors.New("unexpected closing delimiter")
+	}
+	if !skipRemainingCLIJSONContainer(ctx, dec) {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		return errors.New("unclosed container")
+	}
+	return nil
+}
+
+func skipRemainingCLIJSONContainer(ctx context.Context, dec *json.Decoder) bool {
+	depth := 1
+	for depth > 0 {
+		if ctx.Err() != nil {
 			return false
 		}
-		var skipped json.RawMessage
-		if dec.Decode(&skipped) != nil {
+		tok, err := dec.Token()
+		if err != nil {
 			return false
 		}
-		keys[key] = true
-	}
-	if endTok, endErr := dec.Token(); endErr != nil || endTok != json.Delim('}') {
-		return false
-	}
-
-	// OTLP wrappers always stay on the OTLP HTTP receiver path.
-	for _, otlpKey := range []string{"resourceSpans", "resourceLogs", "resourceMetrics", "resourceProfiles"} {
-		if keys[otlpKey] {
-			return false
+		if d, ok := tok.(json.Delim); ok {
+			switch d {
+			case '{', '[':
+				depth++
+			case '}', ']':
+				depth--
+			}
 		}
 	}
-
-	for _, evalKey := range []string{
-		"evalId", "eval", "gradingResult", "namedScores",
-		"task_name", "trajectory_id", "schema_version", "verifier_result", "agent_result",
-		"evaluation", "experiment", "cases", "results", "rows", "data", "summary_grades",
-		"input", "prompt", "question", "messages", "query",
-		"output", "completion", "answer", "prediction",
-		"target", "expected", "ground_truth",
-		"score", "scores", "grades", "passed",
-	} {
-		if keys[evalKey] {
-			return true
-		}
-	}
-
-	nextTok, nextErr := dec.Token()
-	if nextErr == nil && nextTok != nil && (ext == ".jsonl" || ext == ".ndjson") {
-		return true
-	}
-	return false
+	return true
 }
 
 func buildEvalImportURL(endpoint, fileNameQuery string) (string, error) {
@@ -378,9 +464,23 @@ func parseEvalImportHTTPResponse(resp *http.Response) (int, []string, error) {
 	}
 
 	var parsed struct {
-		Issues []string `json:"issues"`
+		Format           *string  `json:"format"`
+		Experiments      *int     `json:"experiments"`
+		WrittenRecords   *int     `json:"writtenRecords"`
+		WrittenResults   *int     `json:"writtenResults"`
+		SkippedUnchanged *int     `json:"skippedUnchanged"`
+		RejectedResults  *int     `json:"rejectedResults"`
+		Issues           []string `json:"issues"`
 	}
 	if err := json.Unmarshal(body, &parsed); err != nil {
+		return 0, nil, errors.New("invalid Evals import response from viewer")
+	}
+	if parsed.Format == nil || strings.TrimSpace(*parsed.Format) == "" ||
+		parsed.Experiments == nil || *parsed.Experiments < 0 ||
+		parsed.WrittenRecords == nil || *parsed.WrittenRecords < 0 ||
+		parsed.WrittenResults == nil || *parsed.WrittenResults < 0 ||
+		parsed.SkippedUnchanged == nil || *parsed.SkippedUnchanged < 0 ||
+		parsed.RejectedResults == nil || *parsed.RejectedResults < 0 {
 		return 0, nil, errors.New("invalid Evals import response from viewer")
 	}
 	if len(parsed.Issues) > 0 {

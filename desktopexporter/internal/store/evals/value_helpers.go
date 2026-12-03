@@ -38,17 +38,21 @@ func (v Value) AsInt64() (int64, bool) {
 	return 0, false
 }
 
-// AsFloat64 returns a floating-point number when v has KindFloat64 or KindInt64.
+// AsFloat64 returns a floating-point number when v has KindFloat64, KindInt64, or KindUint64.
 func (v Value) AsFloat64() (float64, bool) {
 	switch v.kind {
 	case KindFloat64:
 		return v.f64, true
 	case KindInt64:
 		return float64(v.i64), true
+	case KindUint64:
+		return float64(v.u64), true
 	default:
 		return 0, false
 	}
 }
+
+var floatTwoPow64 = math.Ldexp(1, 64)
 
 // AsUint64 returns a non-negative integer when v holds a non-negative integer value.
 func (v Value) AsUint64() (uint64, bool) {
@@ -58,8 +62,10 @@ func (v Value) AsUint64() (uint64, bool) {
 			return 0, false
 		}
 		return uint64(v.i64), true
+	case KindUint64:
+		return v.u64, true
 	case KindFloat64:
-		if math.IsNaN(v.f64) || math.IsInf(v.f64, 0) || v.f64 < 0 || v.f64 > float64(math.MaxUint64) {
+		if math.IsNaN(v.f64) || math.IsInf(v.f64, 0) || v.f64 < 0 || v.f64 >= floatTwoPow64 {
 			return 0, false
 		}
 		u := uint64(v.f64)
@@ -214,10 +220,7 @@ func ValueFromJSONAny(raw any) (Value, error) {
 	case int:
 		return Int64Value(int64(x)), nil
 	case uint64:
-		if x <= math.MaxInt64 {
-			return Int64Value(int64(x)), nil
-		}
-		return Float64Value(float64(x)), nil
+		return Uint64Value(x), nil
 	case float64:
 		return Float64Value(x), nil
 	case []byte:
@@ -251,6 +254,9 @@ func parseJSONNumber(s string) (Value, error) {
 	if !strings.ContainsAny(s, ".eE") {
 		if i, err := strconv.ParseInt(s, 10, 64); err == nil {
 			return Int64Value(i), nil
+		}
+		if u, err := strconv.ParseUint(s, 10, 64); err == nil {
+			return Uint64Value(u), nil
 		}
 	}
 	f, err := strconv.ParseFloat(s, 64)
@@ -296,10 +302,19 @@ func ParseTimestampNanos(v Value) *uint64 {
 				return &ns
 			}
 		}
+		if u, err := strconv.ParseUint(trimmed, 10, 64); err == nil && u > 0 {
+			return epochIntToNanos(u)
+		}
 		if num, err := strconv.ParseFloat(trimmed, 64); err == nil {
 			return epochFloatToNanos(num)
 		}
 		return nil
+	}
+	if v.kind == KindUint64 {
+		if v.u64 == 0 {
+			return nil
+		}
+		return epochIntToNanos(v.u64)
 	}
 	if i, ok := v.AsInt64(); ok {
 		if i <= 0 {
@@ -343,10 +358,11 @@ func epochFloatToNanos(f float64) *uint64 {
 	default:
 		ns = f
 	}
-	if ns <= 0 || ns > float64(math.MaxUint64) {
+	rounded := math.Round(ns)
+	if math.IsNaN(rounded) || math.IsInf(rounded, 0) || rounded <= 0 || rounded >= floatTwoPow64 {
 		return nil
 	}
-	u := uint64(math.Round(ns))
+	u := uint64(rounded)
 	return &u
 }
 
@@ -356,11 +372,11 @@ func ParseSecondsToNanos(v Value) *uint64 {
 	if !ok || math.IsNaN(f) || math.IsInf(f, 0) || f < 0 {
 		return nil
 	}
-	ns := f * 1e9
-	if ns > float64(math.MaxUint64) {
+	rounded := math.Round(f * 1e9)
+	if math.IsNaN(rounded) || math.IsInf(rounded, 0) || rounded < 0 || rounded >= floatTwoPow64 {
 		return nil
 	}
-	u := uint64(math.Round(ns))
+	u := uint64(rounded)
 	return &u
 }
 
@@ -370,11 +386,11 @@ func ParseMillisToNanos(v Value) *uint64 {
 	if !ok || math.IsNaN(f) || math.IsInf(f, 0) || f < 0 {
 		return nil
 	}
-	ns := f * 1e6
-	if ns > float64(math.MaxUint64) {
+	rounded := math.Round(f * 1e6)
+	if math.IsNaN(rounded) || math.IsInf(rounded, 0) || rounded < 0 || rounded >= floatTwoPow64 {
 		return nil
 	}
-	u := uint64(math.Round(ns))
+	u := uint64(rounded)
 	return &u
 }
 

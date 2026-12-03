@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/klauspost/compress/zstd"
@@ -100,4 +101,32 @@ func TestCLIUnifiedImportAutoDetectsOTLPFilesEvalsFilesAndHarborFolders(t *testi
 	_, evalRes, err := requestQuery(t.Context(), http.DefaultClient, viewer, "select count(*)::varchar from eval_experiments", 1)
 	require.NoError(t, err)
 	assert.Equal(t, "3", evalRes.Rows[0][0])
+
+	// 5. Scalar or non-eval JSON arrays do not create phantom Evals Experiments.
+	scalarPath := filepath.Join(tmp, "numbers.json")
+	require.NoError(t, os.WriteFile(scalarPath, []byte(`[1, 2, 3]`), 0o600))
+	_, _, err = importSinglePath(t.Context(), http.DefaultClient, viewer, scalarPath)
+	require.ErrorContains(t, err, "OTLP input must contain JSON objects")
+
+	_, evalResAfter, err := requestQuery(t.Context(), http.DefaultClient, viewer, "select count(*)::varchar from eval_experiments", 1)
+	require.NoError(t, err)
+	assert.Equal(t, "3", evalResAfter.Rows[0][0])
+}
+
+func TestParseEvalImportHTTPResponseValidatesRequiredFields(t *testing.T) {
+	t.Parallel()
+	for _, rawBody := range []string{
+		`{}`,
+		`{"format":"promptfoo_json"}`,
+		`{"format":"","experiments":1,"writtenRecords":1,"writtenResults":1,"skippedUnchanged":0,"rejectedResults":0}`,
+		`{"format":"promptfoo_json","experiments":-1,"writtenRecords":1,"writtenResults":1,"skippedUnchanged":0,"rejectedResults":0}`,
+	} {
+		resp := &http.Response{
+			StatusCode: http.StatusOK,
+			Status:     "200 OK",
+			Body:       io.NopCloser(strings.NewReader(rawBody)),
+		}
+		_, _, err := parseEvalImportHTTPResponse(resp)
+		require.Error(t, err, "expected invalid response body %s to fail validation", rawBody)
+	}
 }

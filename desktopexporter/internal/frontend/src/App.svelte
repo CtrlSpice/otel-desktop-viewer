@@ -86,12 +86,14 @@
   const importer = createFileImporter(
     window.location.href,
     reportImportFailure,
-    () => {
-      if (__EVALS_BUILT__ && !under('/evals')) {
-        navigate('/evals')
-      }
-      void tick().then(() => changes.refreshViews())
-    }
+    __EVALS_BUILT__
+      ? () => {
+          if (!under('/evals')) {
+            navigate('/evals')
+          }
+          void tick().then(() => changes.refreshViews())
+        }
+      : undefined
   )
   const allImportFailures = $derived([
     ...importFailures,
@@ -107,7 +109,7 @@
   function handleImportFolders(folders: DroppedFolder[]) {
     if (!__EVALS_BUILT__ || !folders.length) return
     importRequestKey++
-    void importer.enqueueFolders(folders)
+    void importer.enqueueFolders?.(folders)
   }
   function handleMenuFileChange(event: Event) {
     const input = event.currentTarget
@@ -253,4 +255,5 @@
 <FileDropOverlay
   onFiles={handleImportFiles}
   onFolders={__EVALS_BUILT__ ? handleImportFolders : undefined}
+  onFailure={__EVALS_BUILT__ ? reportImportFailure : undefined}
 />

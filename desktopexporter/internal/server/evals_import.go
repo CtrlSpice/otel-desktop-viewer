@@ -22,6 +22,7 @@ const (
 	maxEvalImportUploadBytes int64 = 512 << 20
 	maxEvalImportPartCount   int   = 10_000
 	maxEvalRelativeDepth     int   = 32
+	maxEvalSmallFieldBytes   int64 = 4096
 )
 
 type evalImportResponse struct {
@@ -121,13 +122,19 @@ func (s *Server) evalsImportHandler(w http.ResponseWriter, r *http.Request) {
 }
 
 func spoolEvalImportRequest(r *http.Request, tmpDir string) (string, string, error) {
-	mediaType, params, _ := mime.ParseMediaType(r.Header.Get("Content-Type"))
-	if strings.EqualFold(mediaType, "multipart/form-data") {
-		boundary := params["boundary"]
-		if boundary == "" {
-			return "", "", errors.New("missing multipart boundary")
+	rawCT := strings.TrimSpace(r.Header.Get("Content-Type"))
+	if rawCT != "" {
+		mediaType, params, err := mime.ParseMediaType(rawCT)
+		if err != nil {
+			return "", "", errors.New("invalid Content-Type header")
 		}
-		return spoolMultipartEvalImport(multipart.NewReader(r.Body, boundary), tmpDir)
+		if strings.EqualFold(mediaType, "multipart/form-data") {
+			boundary := params["boundary"]
+			if boundary == "" {
+				return "", "", errors.New("missing multipart boundary")
+			}
+			return spoolMultipartEvalImport(multipart.NewReader(r.Body, boundary), tmpDir)
+		}
 	}
 	return spoolSingleEvalBody(r, tmpDir)
 }
@@ -167,16 +174,19 @@ func spoolMultipartEvalImport(mr *multipart.Reader, tmpDir string) (string, stri
 	var (
 		mode         string
 		explicitName string
-		pendingPaths []string
+		pendingPath  *string
 		writtenPaths []string
 		partCount    int
 		totalBytes   int64
 	)
 
 	readSmallField := func(p *multipart.Part) (string, error) {
-		b, err := io.ReadAll(io.LimitReader(p, 4096))
+		b, err := io.ReadAll(io.LimitReader(p, maxEvalSmallFieldBytes+1))
 		if err != nil {
 			return "", err
+		}
+		if int64(len(b)) > maxEvalSmallFieldBytes {
+			return "", fmt.Errorf("multipart form field exceeds %d bytes", maxEvalSmallFieldBytes)
 		}
 		return strings.TrimSpace(string(b)), nil
 	}
@@ -206,21 +216,32 @@ func spoolMultipartEvalImport(mr *multipart.Reader, tmpDir string) (string, stri
 			}
 			switch formName {
 			case "mode":
-				mode = strings.ToLower(val)
+				lowerMode := strings.ToLower(val)
+				if lowerMode != "" && lowerMode != "file" && lowerMode != "directory" {
+					return "", "", fmt.Errorf("unsupported upload mode %q", val)
+				}
+				mode = lowerMode
 			case "name":
 				explicitName = val
 			case "path":
-				if val != "" {
-					pendingPaths = append(pendingPaths, val)
+				if val == "" {
+					return "", "", errors.New("empty relative path in upload")
 				}
+				if pendingPath != nil {
+					return "", "", errors.New("unpaired relative path field in upload")
+				}
+				vCopy := val
+				pendingPath = &vCopy
+			default:
+				return "", "", fmt.Errorf("unsupported multipart form field %q", formName)
 			}
 			continue
 		}
 
 		rawRel := ""
-		if len(pendingPaths) > 0 {
-			rawRel = pendingPaths[0]
-			pendingPaths = pendingPaths[1:]
+		if pendingPath != nil {
+			rawRel = *pendingPath
+			pendingPath = nil
 		} else if hdrRel := strings.TrimSpace(part.Header.Get("X-Relative-Path")); hdrRel != "" {
 			rawRel = hdrRel
 		} else {
@@ -263,36 +284,53 @@ func spoolMultipartEvalImport(mr *multipart.Reader, tmpDir string) (string, stri
 		writtenPaths = append(writtenPaths, cleanRel)
 	}
 
+	if pendingPath != nil {
+		return "", "", errors.New("dangling relative path field without file part in upload")
+	}
 	if len(writtenPaths) == 0 {
 		return "", "", errors.New("multipart upload contained no files")
+	}
+	if mode == "file" && len(writtenPaths) > 1 {
+		return "", "", errors.New("single-file upload mode received multiple files")
 	}
 
 	isFolderUpload := mode == "directory" || len(writtenPaths) > 1 || strings.Contains(writtenPaths[0], "/")
 	if !isFolderUpload {
 		singleRel := writtenPaths[0]
-		display := explicitName
+		display := sanitizeDisplayOverride(explicitName)
 		if display == "" {
 			display = path.Base(singleRel)
 		}
 		return filepath.Join(bundleDir, filepath.FromSlash(singleRel)), display, nil
 	}
 
-	// If every uploaded relative path shares one top-level folder (e.g. "my-job/trial-1/result.json"),
-	// point ImportPath at that top-level folder so Harbor sees the exact root directory structure.
 	sharedTop := sharedTopDirectory(writtenPaths)
 	if sharedTop != "" {
-		display := explicitName
+		display := sanitizeDisplayOverride(explicitName)
 		if display == "" {
 			display = sharedTop
 		}
 		return filepath.Join(bundleDir, filepath.FromSlash(sharedTop)), display, nil
 	}
 
-	display := explicitName
+	display := sanitizeDisplayOverride(explicitName)
 	if display == "" {
 		display = "harbor-import"
 	}
 	return bundleDir, display, nil
+}
+
+func sanitizeDisplayOverride(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	cleaned := strings.ReplaceAll(trimmed, `\`, "/")
+	base := path.Base(cleaned)
+	if base == "" || base == "." || base == "/" || base == ".." || strings.ContainsAny(base, "\x00:") {
+		return ""
+	}
+	return base
 }
 
 func sharedTopDirectory(relPaths []string) string {
@@ -359,9 +397,21 @@ func isSubpathOf(root, candidate string) bool {
 
 func cleanEvalImportError(err error, tmpDir string) string {
 	msg := err.Error()
+	stripDirForms := func(dir string) {
+		if dir == "" {
+			return
+		}
+		slashed := filepath.ToSlash(dir)
+		msg = strings.ReplaceAll(msg, dir+string(filepath.Separator), "")
+		msg = strings.ReplaceAll(msg, dir, "")
+		msg = strings.ReplaceAll(msg, slashed+"/", "")
+		msg = strings.ReplaceAll(msg, slashed, "")
+	}
 	if tmpDir != "" {
-		msg = strings.ReplaceAll(msg, tmpDir+string(filepath.Separator), "")
-		msg = strings.ReplaceAll(msg, tmpDir, "")
+		if resolved, rErr := filepath.EvalSymlinks(tmpDir); rErr == nil && resolved != tmpDir {
+			stripDirForms(resolved)
+		}
+		stripDirForms(tmpDir)
 	}
 	if idx := strings.IndexByte(msg, '\n'); idx >= 0 {
 		msg = msg[:idx]

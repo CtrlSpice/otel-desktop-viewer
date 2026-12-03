@@ -6,13 +6,16 @@
     readDroppedEntries,
     type DroppedFolder,
   } from '@/services/files/evals-file-import'
+  import type { ImportFailure } from '@/types/import-types'
 
   let {
     onFiles,
     onFolders,
+    onFailure,
   }: {
     onFiles: (files: File[]) => void
     onFolders?: (folders: DroppedFolder[]) => void
+    onFailure?: (failure: ImportFailure) => void
   } = $props()
   let dragging = $state(false)
   let dragDepth = 0
@@ -52,13 +55,22 @@
     if (__EVALS_BUILT__ && onFolders) {
       const snapshot = extractDroppedEntries(event.dataTransfer)
       if (snapshot) {
+        const fallbackName =
+          snapshot.directoryEntries[0]?.name ?? 'dropped-folder'
         void readDroppedEntries(snapshot).then(
           resolved => {
             if (resolved.files.length > 0) onFiles(resolved.files)
             if (resolved.folders.length > 0) onFolders(resolved.folders)
           },
-          () => {
-            if (files.length > 0) onFiles(files)
+          (cause: unknown) => {
+            onFailure?.({
+              fileName: fallbackName,
+              reason:
+                cause instanceof Error
+                  ? cause.message
+                  : 'Unable to read dropped folder',
+              occurredAt: BigInt(Date.now()) * 1_000_000n,
+            })
           }
         )
         return
@@ -95,7 +107,9 @@
           />
         </div>
         <p class="grow-0 text-base font-normal text-base-content">
-          Drop telemetry or evaluation JSON / JSONL files to import
+          {__EVALS_BUILT__
+            ? 'Drop telemetry or evaluation files or Harbor folders to import'
+            : 'Drop telemetry JSON / JSONL files to import'}
         </p>
       </div>
     </div>

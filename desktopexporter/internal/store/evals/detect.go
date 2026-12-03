@@ -38,8 +38,60 @@ func (f SourceFormat) IsEvalsFormat() bool {
 	return f != "" && f != FormatOTLP && f != FormatUnknownJSON
 }
 
-// DetectPathFormat inspects magic bytes, SQLite tables, directory structure, or JSON keys
-// to classify path without mutating any state.
+// checkPreDetectFileBounds rejects oversized single-document JSON files upfront before
+// format detection or full-document decoding runs. Streaming formats (.jsonl, .ndjson,
+// Parquet, SQLite, and .eval archives) enforce their own container and stream limits.
+func checkPreDetectFileBounds(rawPath string) error {
+	normalized, err := normalizeSQLitePath(rawPath)
+	if err != nil {
+		return fmt.Errorf("%w: %w", ErrInvalidContainer, err)
+	}
+	cleaned := filepath.Clean(normalized)
+	info, err := os.Lstat(cleaned)
+	if err != nil {
+		return fmt.Errorf("%w: %w", ErrInvalidContainer, err)
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return fmt.Errorf("%w: symlink %q is not supported", ErrInvalidContainer, cleaned)
+	}
+	if info.IsDir() {
+		return nil
+	}
+	if !info.Mode().IsRegular() {
+		return fmt.Errorf("%w: %q is not a regular file or directory", ErrInvalidContainer, cleaned)
+	}
+	if info.Size() <= maxSingleJSONFileBytes {
+		return nil
+	}
+
+	ext := strings.ToLower(filepath.Ext(cleaned))
+	switch ext {
+	case ".eval", ".parquet", ".db", ".sqlite", ".sqlite3", ".jsonl", ".ndjson":
+		return nil
+	}
+
+	f, _, _, err := openRegularFile(cleaned)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+
+	var prefix [32]byte
+	n, readErr := io.ReadFull(f, prefix[:])
+	if readErr != nil && !errors.Is(readErr, io.EOF) && !errors.Is(readErr, io.ErrUnexpectedEOF) {
+		return fmt.Errorf("%w: %w", ErrInvalidContainer, readErr)
+	}
+	head := prefix[:n]
+	if (len(head) >= 16 && bytes.Equal(head[:16], sqliteHeaderMagic)) ||
+		(len(head) >= 4 && bytes.Equal(head[:4], parquetMagic)) ||
+		hasZipMagic(head) {
+		return nil
+	}
+	return fmt.Errorf("%w: %q exceeds %d bytes", ErrInvalidContainer, rawPath, maxSingleJSONFileBytes)
+}
+
+// DetectPathFormat inspects magic bytes, SQLite tables, directory structure, or streaming JSON tokens
+// to classify path without materializing full JSON documents in memory.
 func DetectPathFormat(ctx context.Context, rawPath string) (SourceFormat, error) {
 	if err := ctx.Err(); err != nil {
 		return "", err
@@ -64,7 +116,7 @@ func DetectPathFormat(ctx context.Context, rawPath string) (SourceFormat, error)
 	}
 
 	ext := strings.ToLower(filepath.Ext(cleaned))
-	f, _, absPath, err := openRegularFile(cleaned)
+	f, finfo, absPath, err := openRegularFile(cleaned)
 	if err != nil {
 		return "", err
 	}
@@ -98,12 +150,22 @@ func DetectPathFormat(ctx context.Context, rawPath string) (SourceFormat, error)
 		return FormatInspectArchive, nil
 	}
 
-	// 4. JSON / JSONL inspection.
+	// 4. Streaming JSON / JSONL token inspection.
 	defer f.Close()
+	if ext != ".jsonl" && ext != ".ndjson" && finfo.Size() > maxSingleJSONFileBytes {
+		return "", fmt.Errorf("%w: %q exceeds %d bytes", ErrInvalidContainer, rawPath, maxSingleJSONFileBytes)
+	}
 	if _, err := f.Seek(0, io.SeekStart); err != nil {
 		return "", fmt.Errorf("%w: %w", ErrInvalidContainer, err)
 	}
-	return detectJSONStreamFormat(ctx, f, ext)
+	format, err := detectJSONStreamFormat(ctx, f, ext)
+	if err != nil {
+		return "", err
+	}
+	if (format == FormatPromptfooJSON || format == FormatInspectJSON || format == FormatHarborFile) && finfo.Size() > maxSingleJSONFileBytes {
+		return "", fmt.Errorf("%w: %q exceeds %d bytes", ErrInvalidContainer, rawPath, maxSingleJSONFileBytes)
+	}
+	return format, nil
 }
 
 func hasZipMagic(head []byte) bool {
@@ -153,9 +215,43 @@ func detectSQLiteFormat(ctx context.Context, absPath string) (SourceFormat, erro
 	return "", fmt.Errorf("%w: unrecognized SQLite evaluation schema", ErrInvalidContainer)
 }
 
+type jsonFieldShape uint8
+
+const (
+	jsonFieldAbsent jsonFieldShape = iota
+	jsonFieldNull
+	jsonFieldBool
+	jsonFieldNumber
+	jsonFieldString
+	jsonFieldArray
+	jsonFieldObject
+)
+
+type jsonObjectSummary struct {
+	hasOTLPWrapper      bool
+	fields              map[string]jsonFieldShape
+	resultsChildFields  map[string]jsonFieldShape
+	evalNonNullChildren map[string]bool
+	versionInt          int64
+	hasVersionInt       bool
+	schemaVersionUpper  string
+}
+
+func isOTLPWrapperKeyName(k string) bool {
+	switch k {
+	case "resourceSpans", "resourceLogs", "resourceMetrics", "resourceProfiles":
+		return true
+	default:
+		return false
+	}
+}
+
 func detectJSONStreamFormat(ctx context.Context, r io.Reader, ext string) (SourceFormat, error) {
 	var bom [3]byte
-	n, _ := io.ReadFull(r, bom[:])
+	n, readErr := io.ReadFull(r, bom[:])
+	if readErr != nil && !errors.Is(readErr, io.EOF) && !errors.Is(readErr, io.ErrUnexpectedEOF) {
+		return "", fmt.Errorf("%w: %w", ErrInvalidContainer, readErr)
+	}
 	prefix := bom[:n]
 	if n == 3 && bytes.Equal(prefix, []byte{0xef, 0xbb, 0xbf}) {
 		prefix = nil
@@ -172,132 +268,386 @@ func detectJSONStreamFormat(ctx context.Context, r io.Reader, ext string) (Sourc
 	if !isDelim {
 		return "", fmt.Errorf("%w: JSON root must be an object or array", ErrInvalidContainer)
 	}
+
 	if delim == '[' {
-		return FormatGenericJSON, nil
+		if !dec.More() {
+			endTok, endErr := dec.Token()
+			if endErr != nil || endTok != json.Delim(']') {
+				return "", fmt.Errorf("%w: unclosed JSON array", ErrInvalidContainer)
+			}
+			if extraTok, extraErr := dec.Token(); extraErr != io.EOF || extraTok != nil {
+				return "", fmt.Errorf("%w: unexpected trailing data after JSON array", ErrInvalidContainer)
+			}
+			return FormatUnknownJSON, nil
+		}
+		elemTok, elemErr := dec.Token()
+		if elemErr != nil {
+			return "", fmt.Errorf("%w: invalid JSON array element: %w", ErrInvalidContainer, elemErr)
+		}
+		elemDelim, elemIsDelim := elemTok.(json.Delim)
+		if !elemIsDelim || elemDelim != '{' {
+			// Skip the first scalar/array element and verify the array syntax is valid before classifying as unknown JSON.
+			if elemIsDelim {
+				if err := skipOpenContainer(ctx, dec, elemDelim); err != nil {
+					return "", err
+				}
+			}
+			if err := skipOpenContainer(ctx, dec, '['); err != nil {
+				return "", err
+			}
+			if extraTok, extraErr := dec.Token(); extraErr != io.EOF || extraTok != nil {
+				return "", fmt.Errorf("%w: unexpected trailing data after JSON array", ErrInvalidContainer)
+			}
+			return FormatUnknownJSON, nil
+		}
+
+		elemSummary, sumErr := scanJSONObjectSummary(ctx, dec, false)
+		if sumErr != nil {
+			return "", sumErr
+		}
+		if !elemSummary.hasOTLPWrapper &&
+			(looksLikeGenericEvalSummary(elemSummary) || looksLikePromptfooRowSummary(elemSummary) || looksLikeHarborSummary(elemSummary)) {
+			return FormatGenericJSON, nil
+		}
+		if err := skipOpenContainer(ctx, dec, '['); err != nil {
+			return "", err
+		}
+		if extraTok, extraErr := dec.Token(); extraErr != io.EOF || extraTok != nil {
+			return "", fmt.Errorf("%w: unexpected trailing data after JSON array", ErrInvalidContainer)
+		}
+		return FormatUnknownJSON, nil
 	}
+
 	if delim != '{' {
 		return "", fmt.Errorf("%w: unexpected JSON delimiter", ErrInvalidContainer)
 	}
 
-	// Parse the first top-level JSON object's keys and top-level values.
-	firstMap := map[string]Value{}
-	for dec.More() {
-		if err := ctx.Err(); err != nil {
-			return "", err
-		}
-		kTok, kErr := dec.Token()
-		if kErr != nil {
-			return "", fmt.Errorf("%w: invalid JSON object key: %w", ErrInvalidContainer, kErr)
-		}
-		key, ok := kTok.(string)
-		if !ok {
-			return "", fmt.Errorf("%w: expected string key in JSON object", ErrInvalidContainer)
-		}
-		var rawVal any
-		if vErr := dec.Decode(&rawVal); vErr != nil {
-			return "", fmt.Errorf("%w: invalid JSON value for %q: %w", ErrInvalidContainer, key, vErr)
-		}
-		val, convErr := ValueFromJSONAny(rawVal)
-		if convErr != nil {
-			return "", fmt.Errorf("%w: %w", ErrInvalidContainer, convErr)
-		}
-		firstMap[key] = val
+	summary, err := scanJSONObjectSummary(ctx, dec, true)
+	if err != nil {
+		return "", err
 	}
-	if endTok, endErr := dec.Token(); endErr != nil || endTok != json.Delim('}') {
-		return "", fmt.Errorf("%w: unclosed JSON root object", ErrInvalidContainer)
-	}
-
-	if hasOTLPWrapperKey(firstMap) {
+	if summary.hasOTLPWrapper {
 		return FormatOTLP, nil
 	}
 
-	// Peek whether another root value follows (making this JSONL).
 	nextTok, nextErr := dec.Token()
+	if nextErr != nil && !errors.Is(nextErr, io.EOF) {
+		return "", fmt.Errorf("%w: invalid trailing JSON token: %w", ErrInvalidContainer, nextErr)
+	}
 	hasSecondRoot := nextErr == nil && nextTok != nil
 	isJSONL := hasSecondRoot || ext == ".jsonl" || ext == ".ndjson"
 
-	firstVal := MapValue(firstMap)
 	if isJSONL {
-		if looksLikePromptfooRow(firstVal) {
+		if looksLikePromptfooRowSummary(summary) || looksLikePromptfooDocSummary(summary) {
 			return FormatPromptfooJSONL, nil
 		}
-		if hasSecondRoot || looksLikeGenericEvalObject(firstVal) {
+		if looksLikeGenericEvalSummary(summary) || looksLikeHarborSummary(summary) || looksLikeInspectDocSummary(summary) {
 			return FormatGenericJSONL, nil
 		}
 		return FormatUnknownJSON, nil
 	}
 
-	if looksLikePromptfooDocument(firstVal) {
+	if looksLikePromptfooDocSummary(summary) {
 		return FormatPromptfooJSON, nil
 	}
-	if looksLikeInspectDocument(firstVal) {
+	if looksLikeInspectDocSummary(summary) {
 		return FormatInspectJSON, nil
 	}
-	if looksLikeHarborDocument(firstVal) {
+	if looksLikeHarborSummary(summary) {
 		return FormatHarborFile, nil
 	}
-	if looksLikeGenericEvalObject(firstVal) {
+	if looksLikeGenericEvalSummary(summary) {
 		return FormatGenericJSON, nil
 	}
 	return FormatUnknownJSON, nil
 }
 
-func hasOTLPWrapperKey(m map[string]Value) bool {
-	for _, k := range []string{"resourceSpans", "resourceLogs", "resourceMetrics", "resourceProfiles"} {
-		if _, ok := m[k]; ok {
+func scanJSONObjectSummary(ctx context.Context, dec *json.Decoder, stopOnOTLP bool) (jsonObjectSummary, error) {
+	s := jsonObjectSummary{
+		fields:              map[string]jsonFieldShape{},
+		resultsChildFields:  map[string]jsonFieldShape{},
+		evalNonNullChildren: map[string]bool{},
+	}
+	for dec.More() {
+		if err := ctx.Err(); err != nil {
+			return s, err
+		}
+		kTok, kErr := dec.Token()
+		if kErr != nil {
+			return s, fmt.Errorf("%w: invalid JSON object key: %w", ErrInvalidContainer, kErr)
+		}
+		key, ok := kTok.(string)
+		if !ok {
+			return s, fmt.Errorf("%w: expected string key in JSON object", ErrInvalidContainer)
+		}
+		if isOTLPWrapperKeyName(key) {
+			s.hasOTLPWrapper = true
+			if stopOnOTLP {
+				return s, nil
+			}
+		}
+
+		switch key {
+		case "version":
+			shape, num, _, vErr := readJSONValueScalarOrSkip(ctx, dec)
+			if vErr != nil {
+				return s, vErr
+			}
+			s.fields[key] = shape
+			if shape == jsonFieldNumber {
+				if iv, pErr := num.Int64(); pErr == nil {
+					s.versionInt = iv
+					s.hasVersionInt = true
+				}
+			}
+		case "schema_version":
+			shape, _, strVal, vErr := readJSONValueScalarOrSkip(ctx, dec)
+			if vErr != nil {
+				return s, vErr
+			}
+			s.fields[key] = shape
+			if shape == jsonFieldString {
+				trimmed := strings.TrimSpace(strVal)
+				if len(trimmed) > 16 {
+					trimmed = trimmed[:16]
+				}
+				s.schemaVersionUpper = strings.ToUpper(trimmed)
+			}
+		case "results":
+			tok, tErr := dec.Token()
+			if tErr != nil {
+				return s, fmt.Errorf("%w: invalid JSON value for %q: %w", ErrInvalidContainer, key, tErr)
+			}
+			if d, isD := tok.(json.Delim); isD && d == '{' {
+				s.fields[key] = jsonFieldObject
+				if err := scanShallowChildFieldShapes(ctx, dec, s.resultsChildFields); err != nil {
+					return s, err
+				}
+			} else {
+				shape, sErr := finishJSONTokenShape(ctx, dec, tok)
+				if sErr != nil {
+					return s, sErr
+				}
+				s.fields[key] = shape
+			}
+		case "eval":
+			tok, tErr := dec.Token()
+			if tErr != nil {
+				return s, fmt.Errorf("%w: invalid JSON value for %q: %w", ErrInvalidContainer, key, tErr)
+			}
+			if d, isD := tok.(json.Delim); isD && d == '{' {
+				s.fields[key] = jsonFieldObject
+				childShapes := map[string]jsonFieldShape{}
+				if err := scanShallowChildFieldShapes(ctx, dec, childShapes); err != nil {
+					return s, err
+				}
+				for ck, cShape := range childShapes {
+					if cShape != jsonFieldAbsent && cShape != jsonFieldNull {
+						s.evalNonNullChildren[ck] = true
+					}
+				}
+			} else {
+				shape, sErr := finishJSONTokenShape(ctx, dec, tok)
+				if sErr != nil {
+					return s, sErr
+				}
+				s.fields[key] = shape
+			}
+		default:
+			shape, _, _, vErr := readJSONValueScalarOrSkip(ctx, dec)
+			if vErr != nil {
+				return s, vErr
+			}
+			s.fields[key] = shape
+		}
+	}
+	endTok, endErr := dec.Token()
+	if endErr != nil || endTok != json.Delim('}') {
+		return s, fmt.Errorf("%w: unclosed JSON object", ErrInvalidContainer)
+	}
+	return s, nil
+}
+
+func scanShallowChildFieldShapes(ctx context.Context, dec *json.Decoder, dst map[string]jsonFieldShape) error {
+	for dec.More() {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		kTok, kErr := dec.Token()
+		if kErr != nil {
+			return fmt.Errorf("%w: invalid nested JSON key: %w", ErrInvalidContainer, kErr)
+		}
+		key, ok := kTok.(string)
+		if !ok {
+			return fmt.Errorf("%w: expected nested string key", ErrInvalidContainer)
+		}
+		shape, _, _, vErr := readJSONValueScalarOrSkip(ctx, dec)
+		if vErr != nil {
+			return vErr
+		}
+		dst[key] = shape
+	}
+	endTok, endErr := dec.Token()
+	if endErr != nil || endTok != json.Delim('}') {
+		return fmt.Errorf("%w: unclosed nested JSON object", ErrInvalidContainer)
+	}
+	return nil
+}
+
+func readJSONValueScalarOrSkip(ctx context.Context, dec *json.Decoder) (jsonFieldShape, json.Number, string, error) {
+	tok, err := dec.Token()
+	if err != nil {
+		return jsonFieldAbsent, "", "", fmt.Errorf("%w: invalid JSON value: %w", ErrInvalidContainer, err)
+	}
+	switch v := tok.(type) {
+	case nil:
+		return jsonFieldNull, "", "", nil
+	case bool:
+		return jsonFieldBool, "", "", nil
+	case json.Number:
+		return jsonFieldNumber, v, "", nil
+	case float64:
+		return jsonFieldNumber, "", "", nil
+	case string:
+		return jsonFieldString, "", v, nil
+	case json.Delim:
+		shape, sErr := finishJSONTokenShape(ctx, dec, v)
+		return shape, "", "", sErr
+	default:
+		return jsonFieldAbsent, "", "", fmt.Errorf("%w: unexpected JSON token %T", ErrInvalidContainer, tok)
+	}
+}
+
+func finishJSONTokenShape(ctx context.Context, dec *json.Decoder, tok json.Token) (jsonFieldShape, error) {
+	switch d := tok.(type) {
+	case nil:
+		return jsonFieldNull, nil
+	case bool:
+		return jsonFieldBool, nil
+	case json.Number, float64:
+		return jsonFieldNumber, nil
+	case string:
+		return jsonFieldString, nil
+	case json.Delim:
+		if d == '{' {
+			if err := skipOpenContainer(ctx, dec, '{'); err != nil {
+				return jsonFieldAbsent, err
+			}
+			return jsonFieldObject, nil
+		}
+		if d == '[' {
+			if err := skipOpenContainer(ctx, dec, '['); err != nil {
+				return jsonFieldAbsent, err
+			}
+			return jsonFieldArray, nil
+		}
+		return jsonFieldAbsent, fmt.Errorf("%w: unexpected closing delimiter %v", ErrInvalidContainer, d)
+	default:
+		return jsonFieldAbsent, fmt.Errorf("%w: unexpected JSON token %T", ErrInvalidContainer, tok)
+	}
+}
+
+func skipOpenContainer(ctx context.Context, dec *json.Decoder, open json.Delim) error {
+	depth := 1
+	_ = open
+	for depth > 0 {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		tok, err := dec.Token()
+		if err != nil {
+			return fmt.Errorf("%w: malformed JSON container: %w", ErrInvalidContainer, err)
+		}
+		if d, ok := tok.(json.Delim); ok {
+			switch d {
+			case '{', '[':
+				depth++
+			case '}', ']':
+				depth--
+			}
+		}
+	}
+	return nil
+}
+
+func (s jsonObjectSummary) hasRecorded(keys ...string) bool {
+	for _, k := range keys {
+		if s.fields[k] != jsonFieldAbsent {
 			return true
 		}
 	}
 	return false
 }
 
-func looksLikePromptfooDocument(doc Value) bool {
-	if doc.NonNullField("evalId").IsRecorded() && doc.Field("results").IsRecorded() {
-		return true
-	}
-	res := doc.Field("results")
-	if res.Kind() == KindMap {
-		if res.Field("results").Kind() == KindArray && (res.Field("prompts").IsRecorded() || res.Field("version").IsRecorded() || res.Field("stats").IsRecorded()) {
-			return true
-		}
-		if res.Field("table").Kind() == KindMap && (res.Field("version").IsRecorded() || res.Field("stats").IsRecorded()) {
-			return true
-		}
-	}
-	if res.Kind() == KindArray && (doc.Field("prompts").Kind() == KindArray || doc.Field("table").Kind() == KindMap) {
-		if v, ok := doc.Field("version").AsInt64(); ok && (v == 2 || v == 3) {
-			return true
-		}
-		if doc.Field("stats").Kind() == KindMap && doc.Field("prompts").Kind() == KindArray {
+func (s jsonObjectSummary) hasNonNull(keys ...string) bool {
+	for _, k := range keys {
+		sh := s.fields[k]
+		if sh != jsonFieldAbsent && sh != jsonFieldNull {
 			return true
 		}
 	}
 	return false
 }
 
-func looksLikePromptfooRow(row Value) bool {
-	if row.Kind() != KindMap {
-		return false
-	}
-	if row.Field("gradingResult").Kind() == KindMap {
+func looksLikePromptfooDocSummary(s jsonObjectSummary) bool {
+	if s.hasNonNull("evalId") && s.hasRecorded("results") {
 		return true
 	}
-	if row.Field("provider").IsRecorded() && row.Field("prompt").IsRecorded() &&
-		(row.Field("vars", "testCase", "namedScores", "latencyMs").IsRecorded()) {
+	if s.fields["results"] == jsonFieldObject {
+		rc := s.resultsChildFields
+		if rc["results"] == jsonFieldArray && (rc["prompts"] != jsonFieldAbsent || rc["version"] != jsonFieldAbsent || rc["stats"] != jsonFieldAbsent) {
+			return true
+		}
+		if rc["table"] == jsonFieldObject && (rc["version"] != jsonFieldAbsent || rc["stats"] != jsonFieldAbsent) {
+			return true
+		}
+	}
+	if s.fields["results"] == jsonFieldArray && (s.fields["prompts"] == jsonFieldArray || s.fields["table"] == jsonFieldObject) {
+		if s.hasVersionInt && (s.versionInt == 2 || s.versionInt == 3) {
+			return true
+		}
+		if s.fields["stats"] == jsonFieldObject && s.fields["prompts"] == jsonFieldArray {
+			return true
+		}
+	}
+	return false
+}
+
+func looksLikePromptfooRowSummary(s jsonObjectSummary) bool {
+	if s.fields["gradingResult"] == jsonFieldObject {
+		return true
+	}
+	if s.hasRecorded("provider") && s.hasRecorded("prompt") &&
+		s.hasRecorded("vars", "testCase", "namedScores", "latencyMs") {
 		return true
 	}
 	return false
 }
 
-func looksLikeInspectDocument(doc Value) bool {
-	evalObj := doc.Field("eval")
-	if evalObj.Kind() != KindMap {
+func looksLikeInspectDocSummary(s jsonObjectSummary) bool {
+	if s.fields["eval"] != jsonFieldObject {
 		return false
 	}
-	if !evalObj.NonNullField("eval_id", "task", "task_id").IsRecorded() {
+	if !s.evalNonNullChildren["eval_id"] && !s.evalNonNullChildren["task"] && !s.evalNonNullChildren["task_id"] {
 		return false
 	}
-	return doc.Field("samples", "results", "stats", "plan", "reductions").IsRecorded()
+	return s.hasRecorded("samples", "results", "stats", "plan", "reductions")
+}
+
+func looksLikeHarborSummary(s jsonObjectSummary) bool {
+	if strings.HasPrefix(s.schemaVersionUpper, "ATIF") {
+		return true
+	}
+	if s.hasNonNull("trajectory_id") && s.fields["steps"] == jsonFieldArray {
+		return true
+	}
+	if s.hasNonNull("session_id") && s.fields["steps"] == jsonFieldArray && s.hasRecorded("agent") {
+		return true
+	}
+	if s.hasNonNull("task_name") && s.hasRecorded("verifier_result", "agent_result", "trial_name", "exception_info") {
+		return true
+	}
+	return false
 }
 
 func looksLikeHarborDocument(doc Value) bool {
@@ -334,14 +684,44 @@ func looksLikeHarborTrial(trial HarborTrialFiles) bool {
 	return false
 }
 
+func looksLikePromptfooDocument(doc Value) bool {
+	if doc.NonNullField("evalId").IsRecorded() && doc.Field("results").IsRecorded() {
+		return true
+	}
+	res := doc.Field("results")
+	if res.Kind() == KindMap {
+		if res.Field("results").Kind() == KindArray && (res.Field("prompts").IsRecorded() || res.Field("version").IsRecorded() || res.Field("stats").IsRecorded()) {
+			return true
+		}
+		if res.Field("table").Kind() == KindMap && (res.Field("version").IsRecorded() || res.Field("stats").IsRecorded()) {
+			return true
+		}
+	}
+	if res.Kind() == KindArray && (doc.Field("prompts").Kind() == KindArray || doc.Field("table").Kind() == KindMap) {
+		if v, ok := doc.Field("version").AsInt64(); ok && (v == 2 || v == 3) {
+			return true
+		}
+		if doc.Field("stats").Kind() == KindMap && doc.Field("prompts").Kind() == KindArray {
+			return true
+		}
+	}
+	return false
+}
+
+var genericEvalKeys = []string{
+	"evaluation", "experiment", "cases", "results", "rows", "data", "summary_grades",
+	"input", "prompt", "question", "messages", "query",
+	"output", "completion", "answer", "prediction",
+	"target", "expected", "ground_truth",
+	"score", "scores", "grades", "passed",
+}
+
+func looksLikeGenericEvalSummary(s jsonObjectSummary) bool {
+	return s.hasRecorded(genericEvalKeys...)
+}
+
 func looksLikeGenericEvalObject(doc Value) bool {
-	for _, k := range []string{
-		"evaluation", "experiment", "cases", "results", "rows", "data", "summary_grades",
-		"input", "prompt", "question", "messages", "query",
-		"output", "completion", "answer", "prediction",
-		"target", "expected", "ground_truth",
-		"score", "scores", "grades", "passed",
-	} {
+	for _, k := range genericEvalKeys {
 		if doc.Field(k).IsRecorded() {
 			return true
 		}

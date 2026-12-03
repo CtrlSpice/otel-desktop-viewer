@@ -24,7 +24,19 @@ function receiver(
 
 describe('OTLP file sender', () => {
   it('handles non-OTLP eval files according to the build mode', async () => {
-    const send = receiver()
+    const send = receiver(
+      async () =>
+        new Response(
+          JSON.stringify({
+            format: 'promptfoo_json',
+            experiments: 1,
+            writtenRecords: 1,
+            writtenResults: 0,
+            skippedUnchanged: 0,
+            rejectedResults: 0,
+          })
+        )
+    )
     const failure = vi.fn()
     const evalsDone = vi.fn()
     const importer = createFileImporter(
@@ -40,6 +52,7 @@ describe('OTLP file sender', () => {
     ])
     expect(telemetryAPI.getImportConfig).not.toHaveBeenCalled()
     if (!__EVALS_BUILT__) {
+      expect(importer.enqueueFolders).toBeUndefined()
       expect(send).not.toHaveBeenCalled()
       expect(evalsDone).not.toHaveBeenCalled()
       expect(failure).toHaveBeenCalledWith(
@@ -84,7 +97,7 @@ describe('OTLP file sender', () => {
         new File([new Uint8Array([0x50, 0x41, 0x52, 0x31])], 'rows.parquet'),
         new File(['[{"input":"2+2","output":"4","score":1}]'], 'tabular.json'),
       ])
-      await importer.enqueueFolders([
+      await importer.enqueueFolders?.([
         {
           name: 'harbor-job',
           files: [
@@ -105,6 +118,51 @@ describe('OTLP file sender', () => {
         'http://localhost:8000/api/evals/import?name=tabular.json',
         'http://localhost:8000/api/evals/import',
       ])
+    }
+  )
+
+  it.runIf(__EVALS_BUILT__)(
+    'rejects scalar or non-eval JSON arrays and malformed /api/evals/import responses',
+    async () => {
+      const send = receiver(async () => new Response('{}'))
+      const failure = vi.fn()
+      const evalsDone = vi.fn()
+      const importer = createFileImporter(
+        'http://localhost:8000',
+        failure,
+        evalsDone
+      )
+
+      await importer.enqueue([
+        new File(['[1, 2, 3]'], 'numbers.json'),
+        new File(['[{"id": 1, "username": "alice"}]'], 'users.json'),
+        new File(['{"input":"2+2","output":"4"}'], 'valid-eval.json'),
+      ])
+
+      expect(send).toHaveBeenCalledOnce()
+      expect(String(send.mock.calls[0]?.[0])).toBe(
+        'http://localhost:8000/api/evals/import?name=valid-eval.json'
+      )
+      expect(evalsDone).not.toHaveBeenCalled()
+      expect(failure).toHaveBeenCalledTimes(3)
+      expect(failure.mock.calls[0]?.[0]).toEqual(
+        expect.objectContaining({
+          fileName: 'numbers.json',
+          reason: 'OTLP input must contain JSON objects.',
+        })
+      )
+      expect(failure.mock.calls[1]?.[0]).toEqual(
+        expect.objectContaining({
+          fileName: 'users.json',
+          reason: 'OTLP input must contain JSON objects.',
+        })
+      )
+      expect(failure.mock.calls[2]?.[0]).toEqual(
+        expect.objectContaining({
+          fileName: 'valid-eval.json',
+          reason: 'Invalid Evals import response',
+        })
+      )
     }
   )
 

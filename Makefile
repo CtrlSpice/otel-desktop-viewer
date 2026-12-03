@@ -76,7 +76,7 @@ populate-traces populate-logs populate-metrics:
 format:
 	gofmt -w .
 	cd $(FRONTEND) && npm run format
-	cd $(FRONTEND) && ./node_modules/.bin/prettier --config .prettierrc --write ../../../desktop/src ../../../desktop/scripts ../../../desktop/test
+	cd $(FRONTEND) && ./node_modules/.bin/prettier --config .prettierrc --write ../../../desktop/src ../../../desktop/scripts ../../../desktop/test ../../../.github/scripts/*.ts
 
 # Used by CI and `make lint`.
 format-go-check:
@@ -90,9 +90,9 @@ lint: format-go-check
 	cd $(FRONTEND) && npm run lint
 	cd $(FRONTEND) && npm run check
 	cd $(FRONTEND) && npx tsc --project config/tsconfig.playwright.json
-	cd $(FRONTEND) && ./node_modules/.bin/prettier --config .prettierrc --check ../../../desktop/src ../../../desktop/scripts ../../../desktop/test
-	./$(FRONTEND)/node_modules/.bin/oxlint --deny-warnings $(DESKTOP)/src $(DESKTOP)/scripts $(DESKTOP)/test
-	./$(FRONTEND)/node_modules/.bin/oxlint --config $(FRONTEND)/oxlint.anti-slop.config.ts $(DESKTOP)/src $(DESKTOP)/scripts
+	cd $(FRONTEND) && ./node_modules/.bin/prettier --config .prettierrc --check ../../../desktop/src ../../../desktop/scripts ../../../desktop/test ../../../.github/scripts/*.ts
+	./$(FRONTEND)/node_modules/.bin/oxlint --deny-warnings $(DESKTOP)/src $(DESKTOP)/scripts $(DESKTOP)/test .github/scripts
+	./$(FRONTEND)/node_modules/.bin/oxlint --config $(FRONTEND)/oxlint.anti-slop.config.ts $(DESKTOP)/src $(DESKTOP)/scripts .github/scripts
 	cd $(DESKTOP) && npm run check
 
 test-go:

@@ -6,11 +6,12 @@ import {
   type ImportPlan,
   type ImportSignal,
 } from './otlp-file'
+import { isErrorReply, isReply } from './json-file'
 import {
   hasBinaryEvalExtension,
   hasBinaryEvalMagic,
-  inspectEvalJSONCandidate,
-  partitionFilesAndRelativeFolders,
+  inspectEvalJSONArrayCandidate,
+  planHasEvalRootKeys,
   startsWithJSONArray,
   uploadEvalFolder,
   uploadSingleEvalFile,
@@ -20,16 +21,6 @@ import { telemetryAPI } from '../telemetry-service'
 import type { ImportFailure } from '@/types/import-types'
 
 const signals: readonly ImportSignal[] = ['traces', 'logs', 'metrics']
-
-function isReply(value: unknown): value is object {
-  return value !== null && typeof value === 'object' && !Array.isArray(value)
-}
-
-function isErrorReply(value: unknown): value is { message: string } {
-  return (
-    isReply(value) && 'message' in value && typeof value.message === 'string'
-  )
-}
 
 async function responseIssue(response: Response): Promise<string | undefined> {
   const text = await response.text()
@@ -156,19 +147,23 @@ interface UnifiedFileImportOutcome {
   readonly importedEvals: boolean
 }
 
+export interface FirstImportSelection {
+  readonly record: (record: FirstOTLPRecord | undefined) => void
+  readonly submitted: () => void
+}
+
+export interface FileImporter {
+  enqueue(files: readonly File[], first?: FirstImportSelection): Promise<void>
+  enqueueFolders?(folders: readonly DroppedFolder[]): Promise<void>
+  cancel(): void
+}
+
 async function importUnifiedFile(
   file: File,
   pageURL: string,
   signal: AbortSignal,
   onFirstRecord?: (record: FirstOTLPRecord | undefined) => void
 ): Promise<UnifiedFileImportOutcome> {
-  if (!__EVALS_BUILT__) {
-    return {
-      issues: await importOTLPFile(file, pageURL, signal, onFirstRecord),
-      importedEvals: false,
-    }
-  }
-
   if (hasBinaryEvalExtension(file.name) || (await hasBinaryEvalMagic(file))) {
     onFirstRecord?.(undefined)
     const issues = await uploadSingleEvalFile(file, pageURL, signal)
@@ -176,8 +171,14 @@ async function importUnifiedFile(
   }
 
   if (await startsWithJSONArray(file)) {
-    await inspectEvalJSONCandidate(file, signal)
+    const arrayKind = await inspectEvalJSONArrayCandidate(file, signal)
     onFirstRecord?.(undefined)
+    if (arrayKind !== 'evals') {
+      return {
+        issues: ['OTLP input must contain JSON objects.'],
+        importedEvals: false,
+      }
+    }
     const issues = await uploadSingleEvalFile(file, pageURL, signal)
     return { issues, importedEvals: issues.length === 0 }
   }
@@ -188,13 +189,10 @@ async function importUnifiedFile(
     plan.logs.length > 0 ||
     plan.metrics.length > 0 ||
     plan.profiles.length > 0
-  if (!hasOTLPWrappers) {
-    const classification = await inspectEvalJSONCandidate(file, signal)
-    if (classification === 'evals') {
-      onFirstRecord?.(undefined)
-      const issues = await uploadSingleEvalFile(file, pageURL, signal)
-      return { issues, importedEvals: issues.length === 0 }
-    }
+  if (!hasOTLPWrappers && planHasEvalRootKeys(plan)) {
+    onFirstRecord?.(undefined)
+    const issues = await uploadSingleEvalFile(file, pageURL, signal)
+    return { issues, importedEvals: issues.length === 0 }
   }
 
   return {
@@ -208,68 +206,62 @@ export function createFileImporter(
   pageURL: string,
   onFailure: (failure: ImportFailure) => void,
   onEvalsImported?: () => void
-) {
+): FileImporter {
   let controller = new AbortController()
   let pending = Promise.resolve()
 
-  function enqueueFolderList(
-    folders: readonly DroppedFolder[],
-    batchController: AbortController
-  ) {
-    for (const folder of folders) {
-      pending = pending.then(async () => {
-        if (batchController.signal.aborted) return
-        let issues: string[]
-        try {
-          issues = await uploadEvalFolder(
-            folder,
-            pageURL,
-            batchController.signal
-          )
-        } catch (error) {
-          if (batchController.signal.aborted) return
-          issues = [
-            error instanceof Error ? error.message : 'Unable to read folder',
-          ]
-        }
-        if (batchController.signal.aborted) return
-        if (issues.length) {
-          onFailure({
-            fileName: folder.name,
-            reason: issues.join('\n'),
-            occurredAt: BigInt(Date.now()) * 1_000_000n,
+  if (!__EVALS_BUILT__) {
+    return {
+      enqueue(
+        files: readonly File[],
+        first?: FirstImportSelection
+      ): Promise<void> {
+        const batchController = controller
+        for (const file of files) {
+          const navigation = file === files[0] ? first : undefined
+          pending = pending.then(async () => {
+            if (batchController.signal.aborted) return
+            let issues: string[]
+            try {
+              issues = await importOTLPFile(
+                file,
+                pageURL,
+                batchController.signal,
+                navigation?.record
+              )
+            } catch (error) {
+              if (batchController.signal.aborted) return
+              issues = [
+                error instanceof Error ? error.message : 'Unable to read file',
+              ]
+            }
+            navigation?.submitted()
+            if (!batchController.signal.aborted && issues.length) {
+              onFailure({
+                fileName: file.name,
+                reason: issues.join('\n'),
+                occurredAt: BigInt(Date.now()) * 1_000_000n,
+              })
+            }
           })
-        } else {
-          onEvalsImported?.()
         }
-      })
+        return pending
+      },
+      cancel() {
+        controller.abort()
+        controller = new AbortController()
+      },
     }
   }
 
   return {
     enqueue(
       files: readonly File[],
-      first?: {
-        record: (record: FirstOTLPRecord | undefined) => void
-        submitted: () => void
-      }
+      first?: FirstImportSelection
     ): Promise<void> {
       const batchController = controller
-      let plainFiles: readonly File[] = files
-      let relativeFolders: readonly DroppedFolder[] = []
-      if (__EVALS_BUILT__) {
-        const partitioned = partitionFilesAndRelativeFolders(files)
-        plainFiles = partitioned.plainFiles
-        relativeFolders = partitioned.folders
-      }
-
-      if (plainFiles.length === 0 && relativeFolders.length > 0 && first) {
-        first.record(undefined)
-        first.submitted()
-      }
-
-      for (const file of plainFiles) {
-        const navigation = file === plainFiles[0] ? first : undefined
+      for (const file of files) {
+        const navigation = file === files[0] ? first : undefined
         pending = pending.then(async () => {
           if (batchController.signal.aborted) return
           let issues: string[]
@@ -303,15 +295,39 @@ export function createFileImporter(
           }
         })
       }
-
-      if (__EVALS_BUILT__ && relativeFolders.length > 0) {
-        enqueueFolderList(relativeFolders, batchController)
-      }
       return pending
     },
     enqueueFolders(folders: readonly DroppedFolder[]): Promise<void> {
-      if (!__EVALS_BUILT__ || folders.length === 0) return pending
-      enqueueFolderList(folders, controller)
+      if (folders.length === 0) return pending
+      const batchController = controller
+      for (const folder of folders) {
+        pending = pending.then(async () => {
+          if (batchController.signal.aborted) return
+          let issues: string[]
+          try {
+            issues = await uploadEvalFolder(
+              folder,
+              pageURL,
+              batchController.signal
+            )
+          } catch (error) {
+            if (batchController.signal.aborted) return
+            issues = [
+              error instanceof Error ? error.message : 'Unable to read folder',
+            ]
+          }
+          if (batchController.signal.aborted) return
+          if (issues.length) {
+            onFailure({
+              fileName: folder.name,
+              reason: issues.join('\n'),
+              occurredAt: BigInt(Date.now()) * 1_000_000n,
+            })
+          } else {
+            onEvalsImported?.()
+          }
+        })
+      }
       return pending
     },
     cancel() {

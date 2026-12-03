@@ -3,11 +3,9 @@
 package evals
 
 import (
-	"context"
-	"database/sql"
+	"errors"
 	"fmt"
 	"math"
-	"strconv"
 	"strings"
 )
 
@@ -104,556 +102,44 @@ func MapPromptfooDocument(doc Value, fileStem string, sourcePath *string, observ
 	), nil
 }
 
-func streamPromptfooJSONL(
-	ctx context.Context,
-	rawPath string,
-	fileStem string,
-	sourcePath *string,
-	emit func(ExperimentBatch) error,
-) error {
-	f, info, _, err := openRegularFile(rawPath)
-	if err != nil {
-		return err
+func matchPromptfooMeta(row Value, promptIdx *uint64, promptMetas []promptfooPromptMeta) *promptfooPromptMeta {
+	if promptIdx != nil && int(*promptIdx) < len(promptMetas) {
+		return &promptMetas[int(*promptIdx)]
 	}
-	defer f.Close()
-	obs := modTimeNanos(info.ModTime())
-
-	var globalOrdinal uint64
-	return streamJSONLines(ctx, f, MaxResultsPerRecord, func(rows []jsonlRow) error {
-		var order []promptfooGroupKey
-		grouped := map[promptfooGroupKey][]ResultInput{}
-		for _, item := range rows {
-			ord := globalOrdinal
-			globalOrdinal++
-			if item.RowFault != nil {
-				nan := math.NaN()
-				defKey := promptfooGroupKey{}
-				if len(order) > 0 {
-					defKey = order[0]
-				} else {
-					order = append(order, defKey)
-				}
-				grouped[defKey] = append(grouped[defKey], ResultInput{
-					Ordinal: &ord,
-					Cost:    &nan,
-				})
-				continue
-			}
-			// A JSONL line might be a full Promptfoo export envelope or a single result row.
-			if looksLikePromptfooDocument(item.Value) {
-				batches, mapErr := MapPromptfooDocument(item.Value, fileStem, sourcePath, obs)
-				if mapErr != nil {
-					return mapErr
-				}
-				for _, b := range batches {
-					if err := emit(b); err != nil {
-						return err
-					}
-				}
-				continue
-			}
-			key, resInput := mapPromptfooResultRow(item.Value, ord, nil, obs)
-			if _, exists := grouped[key]; !exists {
-				order = append(order, key)
-			}
-			grouped[key] = append(grouped[key], resInput)
-		}
-
-		for _, key := range order {
-			expName := fileStem
-			if suffix := formatPromptfooGroupSuffix(key, len(order) > 1); suffix != "" {
-				expName = fileStem + " (" + suffix + ")"
-			}
-			batch := ExperimentBatch{
-				Evaluation:        fileStem,
-				Name:              expName,
-				Source:            "promptfoo",
-				SourcePath:        sourcePath,
-				Model:             optNonEmpty(key.model),
-				PromptVariant:     optNonEmpty(key.promptVariant),
-				ObservedTimestamp: obs,
-				Results:           grouped[key],
-			}
-			if err := emit(batch); err != nil {
-				return err
-			}
-		}
-		return nil
-	})
-}
-
-func streamPromptfooSQLite(
-	ctx context.Context,
-	absPath string,
-	fileStem string,
-	sourcePath *string,
-	observedNanos uint64,
-	emit func(ExperimentBatch) error,
-) error {
-	db, err := OpenSQLiteReadOnly(ctx, absPath)
-	if err != nil {
-		return fmt.Errorf("%w: %w", ErrInvalidContainer, err)
-	}
-	defer db.Close()
-
-	tables, err := sqliteTableNames(ctx, db)
-	if err != nil {
-		return err
-	}
-	if !tables["evals"] {
-		return fmt.Errorf("%w: missing Promptfoo evals table", ErrInvalidContainer)
-	}
-
-	evalCols, err := sqliteTableColumns(ctx, db, "evals")
-	if err != nil {
-		return err
-	}
-	if !evalCols["id"] {
-		return fmt.Errorf("%w: Promptfoo evals table missing id column", ErrInvalidContainer)
-	}
-
-	hasEvalResultsTable := tables["eval_results"]
-	var resCols map[string]bool
-	if hasEvalResultsTable {
-		resCols, err = sqliteTableColumns(ctx, db, "eval_results")
-		if err != nil {
-			return err
-		}
-	}
-
-	type evalHeaderRow struct {
-		id          string
-		createdAt   any
-		author      sql.NullString
-		description sql.NullString
-		configRaw   sql.NullString
-		promptsRaw  sql.NullString
-		resultsRaw  sql.NullString
-	}
-
-	selectParts := []string{"id"}
-	for _, col := range []string{"created_at", "author", "description", "config", "prompts", "results"} {
-		if evalCols[col] {
-			selectParts = append(selectParts, col)
-		} else {
-			selectParts = append(selectParts, "null")
-		}
-	}
-	orderClause := "order by rowid asc"
-	if evalCols["created_at"] {
-		orderClause = "order by created_at asc, rowid asc"
-	}
-	query := "select " + strings.Join(selectParts, ", ") + " from evals " + orderClause
-
-	rows, err := db.QueryContext(ctx, query)
-	if err != nil {
-		return fmt.Errorf("%w: query Promptfoo evals: %w", ErrInvalidContainer, err)
-	}
-	var headers []evalHeaderRow
-	for rows.Next() {
-		var h evalHeaderRow
-		if scanErr := rows.Scan(&h.id, &h.createdAt, &h.author, &h.description, &h.configRaw, &h.promptsRaw, &h.resultsRaw); scanErr != nil {
-			_ = rows.Close()
-			return fmt.Errorf("%w: scan Promptfoo evals: %w", ErrInvalidContainer, scanErr)
-		}
-		headers = append(headers, h)
-	}
-	if err := rows.Err(); err != nil {
-		_ = rows.Close()
-		return fmt.Errorf("%w: iterate Promptfoo evals: %w", ErrInvalidContainer, err)
-	}
-	_ = rows.Close()
-
-	for _, h := range headers {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		var configVal, promptsVal, legacyResultsVal Value
-		if h.configRaw.Valid && strings.TrimSpace(h.configRaw.String) != "" {
-			if v, decErr := DecodeJSONValue([]byte(h.configRaw.String)); decErr == nil {
-				configVal = v
-			}
-		}
-		if h.promptsRaw.Valid && strings.TrimSpace(h.promptsRaw.String) != "" {
-			if v, decErr := DecodeJSONValue([]byte(h.promptsRaw.String)); decErr == nil {
-				promptsVal = v
-			}
-		}
-		if h.resultsRaw.Valid && strings.TrimSpace(h.resultsRaw.String) != "" {
-			if v, decErr := DecodeJSONValue([]byte(h.resultsRaw.String)); decErr == nil {
-				legacyResultsVal = v
-			}
-		}
-
-		evalID := CleanOptionalID(&h.id)
-		evaluation := ""
-		if h.description.Valid && strings.TrimSpace(h.description.String) != "" {
-			evaluation = strings.TrimSpace(h.description.String)
-		}
-		if evaluation == "" {
-			evaluation = extractPromptfooEvaluation(Unrecorded(), configVal, legacyResultsVal, fileStem, evalID)
-		}
-
-		createdNanos := parseSQLiteAnyTimestamp(h.createdAt)
-		obs := observedNanos
-		if createdNanos != nil && *createdNanos > 0 {
-			obs = *createdNanos
-		}
-
-		if !promptsVal.IsRecorded() && legacyResultsVal.Kind() == KindMap {
-			promptsVal = legacyResultsVal.Field("prompts")
-		}
-		promptMetas := parsePromptfooPrompts(promptsVal)
-		plannedCases := extractPromptfooPlannedCases(configVal)
-
-		metaEntries := map[string]Value{}
-		if h.author.Valid && strings.TrimSpace(h.author.String) != "" {
-			metaEntries["author"] = StringValue(strings.TrimSpace(h.author.String))
-		}
-		if legacyResultsVal.Kind() == KindMap {
-			if st := legacyResultsVal.NonNullField("stats"); st.IsRecorded() {
-				metaEntries["stats"] = st
-			}
-		}
-		var metaVal Value
-		if len(metaEntries) > 0 {
-			metaVal = MapValue(metaEntries)
-		}
-
-		streamedNormalized := false
-		if hasEvalResultsTable && resCols["eval_id"] {
-			count, streamErr := streamPromptfooNormalizedResults(
-				ctx, db, resCols, h.id, evaluation, evalID, sourcePath, configVal, metaVal, obs, createdNanos, promptMetas, plannedCases, emit,
-			)
-			if streamErr != nil {
-				return streamErr
-			}
-			streamedNormalized = count > 0
-		}
-
-		if streamedNormalized {
-			continue
-		}
-
-		// Fall back to legacy evals.results JSON column or emit header-only Experiment.
-		if legacyResultsVal.IsRecorded() && legacyResultsVal.Kind() != KindNull {
-			docMap := map[string]Value{
-				"evalId":  StringValue(h.id),
-				"results": legacyResultsVal,
-			}
-			if configVal.IsRecorded() {
-				docMap["config"] = configVal
-			}
-			if promptsVal.IsRecorded() {
-				docMap["prompts"] = promptsVal
-			}
-			if evaluation != "" {
-				docMap["description"] = StringValue(evaluation)
-			}
-			if metaVal.IsRecorded() {
-				docMap["metadata"] = metaVal
-			}
-			batches, mapErr := MapPromptfooDocument(MapValue(docMap), fileStem, sourcePath, obs)
-			if mapErr == nil && len(batches) > 0 {
-				for i := range batches {
-					if createdNanos != nil && batches[i].StartTime == nil {
-						batches[i].StartTime = createdNanos
-					}
-					if emitErr := emit(batches[i]); emitErr != nil {
-						return emitErr
-					}
-				}
-				continue
-			}
-		}
-
-		for _, b := range buildPromptfooHeaderOnlyBatches(
-			evaluation, evalID, sourcePath, configVal, metaVal, obs, createdNanos, promptMetas, plannedCases,
-		) {
-			if emitErr := emit(b); emitErr != nil {
-				return emitErr
+	if pID := OptString(row.Field("promptId", "prompt_id")); pID != nil {
+		for i := range promptMetas {
+			if promptMetas[i].id == *pID || promptMetas[i].label == *pID {
+				return &promptMetas[i]
 			}
 		}
 	}
 	return nil
 }
 
-func streamPromptfooNormalizedResults(
-	ctx context.Context,
-	db *sql.DB,
-	resCols map[string]bool,
-	rawEvalID string,
-	evaluation string,
-	evalID *string,
-	sourcePath *string,
-	configVal Value,
-	metaVal Value,
-	obs uint64,
-	createdNanos *uint64,
-	promptMetas []promptfooPromptMeta,
-	plannedCases []CaseInput,
-	emit func(ExperimentBatch) error,
-) (int, error) {
-	colExpr := func(name string) string {
-		if resCols[name] {
-			return name
-		}
-		return "null"
+func extractPromptfooRowGroupKey(row Value, promptMetas []promptfooPromptMeta) promptfooGroupKey {
+	if row.Kind() != KindMap {
+		return promptfooGroupKey{}
 	}
-	cols := []string{
-		colExpr("id"),
-		colExpr("prompt_idx"),
-		colExpr("test_idx"),
-		colExpr("test_case"),
-		colExpr("prompt"),
-		colExpr("prompt_id"),
-		colExpr("provider"),
-		colExpr("latency_ms"),
-		colExpr("cost"),
-		colExpr("response"),
-		colExpr("error"),
-		colExpr("failure_reason"),
-		colExpr("success"),
-		colExpr("score"),
-		colExpr("grading_result"),
-		colExpr("named_scores"),
-		colExpr("metadata"),
-		colExpr("created_at"),
+	promptIdx := OptUint64(row.Field("promptIdx", "prompt_idx"))
+	matchedMeta := matchPromptfooMeta(row, promptIdx, promptMetas)
+	model := extractPromptfooProviderLabel(row.Field("provider"))
+	if model == "" && matchedMeta != nil {
+		model = matchedMeta.provider
 	}
-	orderParts := []string{}
-	if resCols["test_idx"] {
-		orderParts = append(orderParts, "test_idx asc")
-	}
-	if resCols["prompt_idx"] {
-		orderParts = append(orderParts, "prompt_idx asc")
-	}
-	orderParts = append(orderParts, "rowid asc")
-
-	q := "select " + strings.Join(cols, ", ") + " from eval_results where eval_id = ? order by " + strings.Join(orderParts, ", ")
-	rows, err := db.QueryContext(ctx, q, rawEvalID)
-	if err != nil {
-		return 0, fmt.Errorf("%w: query Promptfoo eval_results: %w", ErrInvalidContainer, err)
-	}
-	defer rows.Close()
-
-	totalRows := 0
-	sentHeader := map[promptfooGroupKey]bool{}
-	var activeOrder []promptfooGroupKey
-	buffers := map[promptfooGroupKey][]ResultInput{}
-
-	flushGroup := func(key promptfooGroupKey, multiGroup bool) error {
-		chunk := buffers[key]
-		if len(chunk) == 0 {
-			return nil
-		}
-		buffers[key] = nil
-		firstForGroup := !sentHeader[key]
-		sentHeader[key] = true
-
-		expName := evaluation
-		if suffix := formatPromptfooGroupSuffix(key, multiGroup); suffix != "" {
-			expName = evaluation + " (" + suffix + ")"
-		}
-
-		batch := ExperimentBatch{
-			Evaluation:        evaluation,
-			Name:              expName,
-			Source:            "promptfoo",
-			SourceEvalID:      evalID,
-			SourcePath:        sourcePath,
-			Model:             optNonEmpty(key.model),
-			PromptVariant:     optNonEmpty(key.promptVariant),
-			ObservedTimestamp: obs,
-			StartTime:         createdNanos,
-			Results:           chunk,
-		}
-		if firstForGroup {
-			batch.Config = configVal
-			batch.Metadata = metaVal
-			batch.Cases = plannedCases
-			applyPromptfooMetaToHeader(&batch, key, promptMetas)
-		}
-		return emit(batch)
-	}
-
-	for rows.Next() {
-		if err := ctx.Err(); err != nil {
-			return totalRows, err
-		}
-		var (
-			id            sql.NullString
-			promptIdx     sql.NullInt64
-			testIdx       sql.NullInt64
-			testCaseRaw   sql.NullString
-			promptRaw     sql.NullString
-			promptID      sql.NullString
-			providerRaw   sql.NullString
-			latencyMs     sql.NullFloat64
-			cost          sql.NullFloat64
-			responseRaw   sql.NullString
-			errStr        sql.NullString
-			failureReason any
-			success       any
-			score         sql.NullFloat64
-			gradingRaw    sql.NullString
-			namedRaw      sql.NullString
-			metadataRaw   sql.NullString
-			rowCreatedAt  any
-		)
-		if scanErr := rows.Scan(
-			&id, &promptIdx, &testIdx, &testCaseRaw, &promptRaw, &promptID,
-			&providerRaw, &latencyMs, &cost, &responseRaw, &errStr, &failureReason,
-			&success, &score, &gradingRaw, &namedRaw, &metadataRaw, &rowCreatedAt,
-		); scanErr != nil {
-			return totalRows, fmt.Errorf("%w: scan Promptfoo eval_results: %w", ErrInvalidContainer, scanErr)
-		}
-
-		ord := uint64(totalRows)
-		if testIdx.Valid && testIdx.Int64 >= 0 {
-			ord = uint64(testIdx.Int64)
-		}
-		totalRows++
-
-		rowObj, rowFault := buildPromptfooRowValueFromSQLite(
-			id, promptIdx, testIdx, testCaseRaw, promptRaw, promptID,
-			providerRaw, latencyMs, cost, responseRaw, errStr, failureReason,
-			success, score, gradingRaw, namedRaw, metadataRaw, rowCreatedAt,
-		)
-		var key promptfooGroupKey
-		var resInput ResultInput
-		if rowFault != nil {
-			if len(activeOrder) > 0 {
-				key = activeOrder[0]
-			}
-			nan := math.NaN()
-			resInput = ResultInput{
-				Ordinal: &ord,
-				Cost:    &nan,
-			}
-		} else {
-			key, resInput = mapPromptfooResultRow(rowObj, ord, promptMetas, obs)
-		}
-
-		if _, exists := buffers[key]; !exists {
-			activeOrder = append(activeOrder, key)
-		}
-		buffers[key] = append(buffers[key], resInput)
-		if len(buffers[key]) >= MaxResultsPerRecord {
-			if fErr := flushGroup(key, len(activeOrder) > 1 || len(promptMetas) > 1); fErr != nil {
-				return totalRows, fErr
-			}
-		}
-	}
-	if err := rows.Err(); err != nil {
-		return totalRows, fmt.Errorf("%w: iterate Promptfoo eval_results: %w", ErrInvalidContainer, err)
-	}
-
-	multiGroup := len(activeOrder) > 1
-	for _, key := range activeOrder {
-		if fErr := flushGroup(key, multiGroup); fErr != nil {
-			return totalRows, fErr
-		}
-	}
-	return totalRows, nil
-}
-
-func buildPromptfooRowValueFromSQLite(
-	id sql.NullString,
-	promptIdx, testIdx sql.NullInt64,
-	testCaseRaw, promptRaw, promptID, providerRaw sql.NullString,
-	latencyMs, cost sql.NullFloat64,
-	responseRaw, errStr sql.NullString,
-	failureReason, success any,
-	score sql.NullFloat64,
-	gradingRaw, namedRaw, metadataRaw sql.NullString,
-	rowCreatedAt any,
-) (Value, error) {
-	m := map[string]Value{}
-	if id.Valid && strings.TrimSpace(id.String) != "" {
-		m["id"] = StringValue(id.String)
-	}
-	if promptIdx.Valid {
-		m["promptIdx"] = Int64Value(promptIdx.Int64)
-	}
-	if testIdx.Valid {
-		m["testIdx"] = Int64Value(testIdx.Int64)
-	}
-	if promptID.Valid && strings.TrimSpace(promptID.String) != "" {
-		m["promptId"] = StringValue(promptID.String)
-	}
-	if latencyMs.Valid {
-		m["latencyMs"] = Float64Value(latencyMs.Float64)
-	}
-	if cost.Valid {
-		m["cost"] = Float64Value(cost.Float64)
-	}
-	if errStr.Valid && strings.TrimSpace(errStr.String) != "" {
-		m["error"] = StringValue(errStr.String)
-	}
-	if score.Valid {
-		m["score"] = Float64Value(score.Float64)
-	}
-	if b, ok := parseSQLiteBool(success); ok {
-		m["success"] = BoolValue(b)
-	}
-	if fr, ok := parseSQLiteInt(failureReason); ok {
-		m["failureReason"] = Int64Value(fr)
-	}
-	if ts := parseSQLiteAnyTimestamp(rowCreatedAt); ts != nil {
-		m["createdAt"] = Int64Value(int64(*ts))
-	}
-
-	parseJSONCol := func(key string, raw sql.NullString, allowPlainText bool) error {
-		if !raw.Valid || strings.TrimSpace(raw.String) == "" {
-			return nil
-		}
-		v, err := DecodeJSONValue([]byte(raw.String))
-		if err != nil {
-			if allowPlainText {
-				m[key] = StringValue(raw.String)
-				return nil
-			}
-			return fmt.Errorf("%s: %w", key, err)
-		}
-		m[key] = v
-		return nil
-	}
-
-	if err := parseJSONCol("testCase", testCaseRaw, false); err != nil {
-		return Unrecorded(), err
-	}
-	if err := parseJSONCol("prompt", promptRaw, true); err != nil {
-		return Unrecorded(), err
-	}
-	if err := parseJSONCol("provider", providerRaw, true); err != nil {
-		return Unrecorded(), err
-	}
-	if err := parseJSONCol("response", responseRaw, true); err != nil {
-		return Unrecorded(), err
-	}
-	if err := parseJSONCol("gradingResult", gradingRaw, false); err != nil {
-		return Unrecorded(), err
-	}
-	if err := parseJSONCol("namedScores", namedRaw, false); err != nil {
-		return Unrecorded(), err
-	}
-	if err := parseJSONCol("metadata", metadataRaw, false); err != nil {
-		return Unrecorded(), err
-	}
-	return MapValue(m), nil
+	promptVariant := extractPromptfooVariantLabel(row.Field("prompt"), row.Field("promptId", "prompt_id"), promptIdx, matchedMeta)
+	return promptfooGroupKey{model: model, promptVariant: promptVariant}
 }
 
 func mapPromptfooResultRow(row Value, defaultOrdinal uint64, promptMetas []promptfooPromptMeta, defaultObs uint64) (promptfooGroupKey, ResultInput) {
 	if row.Kind() != KindMap {
-		nan := math.NaN()
-		return promptfooGroupKey{}, ResultInput{Ordinal: &defaultOrdinal, Cost: &nan}
+		return promptfooGroupKey{}, ResultInput{
+			Ordinal:  &defaultOrdinal,
+			RowError: errors.New("Promptfoo result row must be an object"),
+		}
 	}
 
 	promptIdx := OptUint64(row.Field("promptIdx", "prompt_idx"))
-	var matchedMeta *promptfooPromptMeta
-	if promptIdx != nil && int(*promptIdx) < len(promptMetas) {
-		matchedMeta = &promptMetas[int(*promptIdx)]
-	}
+	matchedMeta := matchPromptfooMeta(row, promptIdx, promptMetas)
 
 	model := extractPromptfooProviderLabel(row.Field("provider"))
 	if model == "" && matchedMeta != nil {
@@ -964,16 +450,14 @@ func extractPromptfooVariantLabel(promptVal, promptIDVal Value, promptIdx *uint6
 			return *s
 		}
 	}
+	if meta != nil && meta.label != "" {
+		return meta.label
+	}
 	if s := OptString(promptIDVal); s != nil {
 		return *s
 	}
-	if meta != nil {
-		if meta.label != "" {
-			return meta.label
-		}
-		if meta.id != "" {
-			return meta.id
-		}
+	if meta != nil && meta.id != "" {
+		return meta.id
 	}
 	if promptIdx != nil && *promptIdx > 0 {
 		return fmt.Sprintf("prompt_%d", *promptIdx)
@@ -1021,13 +505,13 @@ func parsePromptfooPrompts(promptsVal Value) []promptfooPromptMeta {
 			pm.totalTokens = OptUint64(tok.Field("total"))
 			pm.cost = OptFloat64(metrics.Field("cost", "totalCost"))
 
-			if score := OptFloat64(metrics.Field("score")); score != nil {
+			if score := OptFloat64(metrics.Field("score")); score != nil && !math.IsNaN(*score) && !math.IsInf(*score, 0) {
 				name := "score"
 				pm.summaryGrades = append(pm.summaryGrades, GradeInput{Name: &name, Score: score})
 			}
 			if named, ok := metrics.Field("namedScores").AsMap(); ok {
 				for _, k := range sortedMapKeys(named) {
-					if s := OptFloat64(named[k]); s != nil {
+					if s := OptFloat64(named[k]); s != nil && !math.IsNaN(*s) && !math.IsInf(*s, 0) {
 						name := k
 						pm.summaryGrades = append(pm.summaryGrades, GradeInput{Name: &name, Score: s})
 					}
@@ -1229,6 +713,14 @@ func buildPromptfooGroupedBatches(
 	order []promptfooGroupKey,
 	grouped map[promptfooGroupKey][]ResultInput,
 ) []ExperimentBatch {
+	providers := map[string]bool{}
+	for _, key := range order {
+		if key.model != "" {
+			providers[key.model] = true
+		}
+	}
+	distinctProviders := len(providers)
+
 	multi := len(order) > 1
 	batches := make([]ExperimentBatch, 0, len(order))
 	for _, key := range order {
@@ -1251,30 +743,51 @@ func buildPromptfooGroupedBatches(
 			Cases:             plannedCases,
 			Results:           grouped[key],
 		}
-		applyPromptfooMetaToHeader(&batch, key, promptMetas)
+		applyPromptfooMetaToHeader(&batch, key, promptMetas, distinctProviders)
 		batches = append(batches, batch)
 	}
 	return batches
 }
 
-func applyPromptfooMetaToHeader(batch *ExperimentBatch, key promptfooGroupKey, promptMetas []promptfooPromptMeta) {
+func promptfooVariantMatches(pm promptfooPromptMeta, variant string) bool {
+	if pm.label != "" && pm.label == variant {
+		return true
+	}
+	if pm.id != "" && pm.id == variant {
+		return true
+	}
+	return pm.label == "" && pm.id == "" && variant == ""
+}
+
+func applyMatchedPromptfooMeta(batch *ExperimentBatch, pm promptfooPromptMeta) {
+	if len(pm.summaryGrades) > 0 {
+		batch.SummaryGrades = pm.summaryGrades
+	}
+	batch.InputTokens = pm.inputTokens
+	batch.OutputTokens = pm.outputTokens
+	batch.TotalTokens = pm.totalTokens
+	if pm.cost != nil && !math.IsNaN(*pm.cost) && !math.IsInf(*pm.cost, 0) {
+		usd := "USD"
+		batch.Cost = pm.cost
+		batch.CostCurrency = &usd
+	}
+}
+
+func applyPromptfooMetaToHeader(batch *ExperimentBatch, key promptfooGroupKey, promptMetas []promptfooPromptMeta, distinctProviders int) {
+	// First prefer an explicit provider match.
 	for _, pm := range promptMetas {
-		variant := pm.label
-		if variant == "" {
-			variant = pm.id
+		if pm.provider != "" && pm.provider == key.model && promptfooVariantMatches(pm, key.promptVariant) {
+			applyMatchedPromptfooMeta(batch, pm)
+			return
 		}
-		if (pm.provider == "" || pm.provider == key.model) && (variant == "" || variant == key.promptVariant) {
-			if len(pm.summaryGrades) > 0 {
-				batch.SummaryGrades = pm.summaryGrades
-			}
-			batch.InputTokens = pm.inputTokens
-			batch.OutputTokens = pm.outputTokens
-			batch.TotalTokens = pm.totalTokens
-			if pm.cost != nil {
-				usd := "USD"
-				batch.Cost = pm.cost
-				batch.CostCurrency = &usd
-			}
+	}
+	// Only attach provider-agnostic prompt totals when the run does not span multiple providers.
+	if distinctProviders > 1 {
+		return
+	}
+	for _, pm := range promptMetas {
+		if pm.provider == "" && promptfooVariantMatches(pm, key.promptVariant) {
+			applyMatchedPromptfooMeta(batch, pm)
 			return
 		}
 	}
@@ -1301,56 +814,4 @@ func parseW3CTraceparent(raw string) (*string, *string) {
 	tid := parts[1]
 	sid := parts[2]
 	return &tid, &sid
-}
-
-func parseSQLiteAnyTimestamp(raw any) *uint64 {
-	switch v := raw.(type) {
-	case nil:
-		return nil
-	case int64:
-		if v <= 0 {
-			return nil
-		}
-		return epochIntToNanos(uint64(v))
-	case float64:
-		return epochFloatToNanos(v)
-	case string:
-		return ParseTimestampNanos(StringValue(v))
-	case []byte:
-		return ParseTimestampNanos(StringValue(string(v)))
-	default:
-		return nil
-	}
-}
-
-func parseSQLiteBool(raw any) (bool, bool) {
-	switch v := raw.(type) {
-	case bool:
-		return v, true
-	case int64:
-		return v != 0, true
-	case float64:
-		return v != 0, true
-	case string:
-		b, err := strconv.ParseBool(strings.TrimSpace(v))
-		if err == nil {
-			return b, true
-		}
-	}
-	return false, false
-}
-
-func parseSQLiteInt(raw any) (int64, bool) {
-	switch v := raw.(type) {
-	case int64:
-		return v, true
-	case float64:
-		return int64(v), true
-	case string:
-		i, err := strconv.ParseInt(strings.TrimSpace(v), 10, 64)
-		if err == nil {
-			return i, true
-		}
-	}
-	return 0, false
 }

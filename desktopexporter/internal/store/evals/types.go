@@ -92,6 +92,7 @@ type ResultInput struct {
 	Extras            Value
 	Grades            []GradeInput
 	Steps             []StepInput
+	RowError          error
 }
 
 // ExperimentBatch describes one Experiment header, planned/unrun Cases, and Result rows to ingest.

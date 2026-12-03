@@ -13,12 +13,11 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  schema-drift:
+  run-drift:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
       contents: read
-      issues: write
     env:
       EVALS: '1'
       CGO_ENABLED: '1'
@@ -26,6 +25,8 @@ jobs:
 
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
 
       - name: Set up Go
         uses: actions/setup-go@v7
@@ -36,15 +37,6 @@ jobs:
         uses: actions/setup-node@v7
         with:
           node-version-file: desktopexporter/internal/frontend/.nvmrc
-          cache: npm
-          cache-dependency-path: desktopexporter/internal/frontend/package-lock.json
-
-      - name: Install frontend dependencies and build Evals assets
-        run: |
-          cd desktopexporter/internal/frontend
-          npm ci
-          cd "${GITHUB_WORKSPACE}"
-          make build-ts EVALS=1
 
       - name: Install uv for external evaluation CLIs
         run: |
@@ -56,7 +48,7 @@ jobs:
 
       - name: Start local TypeScript OpenAI mock server
         run: |
-          nohup node .github/scripts/evals-mock-openai.ts --port 18080 > "${RUNNER_TEMP}/mock-openai.log" 2>&1 &
+          nohup node .github/scripts/evals-mock-openai.ts --host 0.0.0.0 --port 18080 > "${RUNNER_TEMP}/mock-openai.log" 2>&1 &
           echo $! > "${RUNNER_TEMP}/mock-openai.pid"
           for attempt in $(seq 1 30)
           do
@@ -179,11 +171,7 @@ jobs:
           DOCKER_HOST_IP=$(docker network inspect bridge --format '{{(index .IPAM.Config 0).Gateway}}')
           export OPENAI_BASE_URL="http://${DOCKER_HOST_IP}:18080/v1"
 
-          if ! harbor run -p "${TASK_DIR}" --agent terminus-2 --model openai/gpt-4o-mini --jobs-dir "${HARBOR_JOBS}"
-          then
-            rm -rf "${HARBOR_JOBS:?}"/*
-            harbor run -p "${TASK_DIR}" --agent oracle --jobs-dir "${HARBOR_JOBS}"
-          fi
+          harbor run -p "${TASK_DIR}" --agent terminus-2 --model openai/gpt-4o-mini --jobs-dir "${HARBOR_JOBS}"
 
           mkdir -p "${DRIFT_DIR}/harbor-job"
           cp -R "${HARBOR_JOBS}"/. "${DRIFT_DIR}/harbor-job/"
@@ -202,22 +190,67 @@ jobs:
             kill "$(cat "${RUNNER_TEMP}/mock-openai.pid")" 2>/dev/null || true
           fi
 
-      - name: Open or update schema-drift issue on failure
-        if: failure() && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
+      - name: Write drift run summary
+        if: always()
+        env:
+          PROMPTFOO_OUTCOME: ${{ steps.promptfoo.outcome }}
+          INSPECT_OUTCOME: ${{ steps.inspect.outcome }}
+          HARBOR_OUTCOME: ${{ steps.harbor.outcome }}
+          INGEST_OUTCOME: ${{ steps.ingest.outcome }}
+        run: |
+          set -euo pipefail
+          mkdir -p "${RUNNER_TEMP}/drift-summary"
+          cat > "${RUNNER_TEMP}/drift-summary/outcomes.txt" <<EOF
+          - Promptfoo step: ${PROMPTFOO_OUTCOME:-not_run}
+          - Inspect AI step: ${INSPECT_OUTCOME:-not_run}
+          - Harbor step: ${HARBOR_OUTCOME:-not_run}
+          - Go Evals ingestion step: ${INGEST_OUTCOME:-not_run}
+          EOF
+
+      - name: Upload drift summary artifact
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: evals-drift-summary
+          path: ${{ runner.temp }}/drift-summary/outcomes.txt
+          if-no-files-found: ignore
+          retention-days: 7
+
+  report-drift:
+    needs: run-drift
+    if: always() && needs.run-drift.result == 'failure' && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      issues: write
+
+    steps:
+      - name: Download drift summary artifact
+        uses: actions/download-artifact@v8
+        continue-on-error: true
+        with:
+          name: evals-drift-summary
+          path: ${{ runner.temp }}/drift-summary
+
+      - name: Open or update schema-drift issue
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          RUN_RESULT: ${{ needs.run-drift.result }}
         run: |
           set -euo pipefail
           TITLE="[Evals Schema Drift] Upstream evaluation CLI output drift detected"
+          DETAILS="- Drift job result: ${RUN_RESULT}"
+          if [ -f "${RUNNER_TEMP}/drift-summary/outcomes.txt" ]
+          then
+            DETAILS=$(head -c 2048 "${RUNNER_TEMP}/drift-summary/outcomes.txt")
+          fi
+
           BODY=$(cat <<EOF
           Weekly Evals schema-drift verification failed against the latest upstream evaluation CLIs.
 
           - Workflow run: ${RUN_URL}
-          - Promptfoo step: ${{ steps.promptfoo.outcome }}
-          - Inspect AI step: ${{ steps.inspect.outcome }}
-          - Harbor step: ${{ steps.harbor.outcome }}
-          - Go Evals ingestion step: ${{ steps.ingest.outcome }}
+          ${DETAILS}
           EOF
           )
 
@@ -226,8 +259,7 @@ jobs:
             --state open \
             --search "\"${TITLE}\" in:title" \
             --json number,title \
-            --jq ".[] | select(.title == \"${TITLE}\") | .number" \
-            | head -n 1)
+            --jq "[.[] | select(.title == \"${TITLE}\") | .number][0] // empty")
 
           if [ -n "${EXISTING_NUMBER}" ]
           then

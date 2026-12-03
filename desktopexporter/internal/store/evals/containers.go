@@ -7,13 +7,11 @@ import (
 	"bufio"
 	"bytes"
 	"context"
-	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"io/fs"
-	"math"
 	"os"
 	"path"
 	"path/filepath"
@@ -21,21 +19,27 @@ import (
 	"strings"
 	"time"
 
-	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/arrowbridge"
 	"github.com/apache/arrow-go/v18/arrow"
 	"github.com/apache/arrow-go/v18/arrow/array"
+	"github.com/apache/arrow-go/v18/arrow/memory"
+	pqfile "github.com/apache/arrow-go/v18/parquet/file"
+	"github.com/apache/arrow-go/v18/parquet/pqarrow"
 	pv "github.com/apache/arrow-go/v18/parquet/variant"
-	"github.com/duckdb/duckdb-go/v2"
 	"github.com/klauspost/compress/zstd"
 )
 
 const (
-	zipMethodZstd          uint16 = 93
-	maxArchiveEntries      int    = 100_000
-	maxArchiveEntryBytes   int64  = 128 << 20
-	maxHarborVisitedNodes  int    = 50_000
-	maxHarborArtifactBytes int64  = 64 << 20
-	maxSingleJSONFileBytes int64  = 256 << 20
+	zipMethodZstd                uint16 = 93
+	maxArchiveEntries            int    = 100_000
+	maxArchiveEntryBytes         int64  = 128 << 20
+	maxArchiveTotalBytes         int64  = 512 << 20
+	maxHarborVisitedNodes        int    = 50_000
+	maxHarborArtifactBytes       int64  = 64 << 20
+	maxSingleJSONFileBytes       int64  = 256 << 20
+	maxJSONLLineBytes            int    = 64 << 20
+	maxParquetUncompressedBytes  int64  = 1 << 30
+	maxSampleAttachmentExpBytes  int64  = 32 << 20
+	maxArchiveAttachmentExpBytes int64  = 256 << 20
 )
 
 var (
@@ -97,48 +101,6 @@ func readRegularFileBounded(rawPath string, maxBytes int64) ([]byte, os.FileInfo
 	return data, info, nil
 }
 
-// sqliteTableNames returns all table names in sqlite_schema with type = 'table'.
-func sqliteTableNames(ctx context.Context, db *sql.DB) (map[string]bool, error) {
-	rows, err := db.QueryContext(ctx, `select name from sqlite_schema where type = 'table'`)
-	if err != nil {
-		return nil, fmt.Errorf("%w: query sqlite_schema: %w", ErrInvalidContainer, err)
-	}
-	defer rows.Close()
-	tables := map[string]bool{}
-	for rows.Next() {
-		var name string
-		if err := rows.Scan(&name); err != nil {
-			return nil, fmt.Errorf("%w: scan sqlite_schema: %w", ErrInvalidContainer, err)
-		}
-		tables[name] = true
-	}
-	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("%w: iterate sqlite_schema: %w", ErrInvalidContainer, err)
-	}
-	return tables, nil
-}
-
-// sqliteTableColumns returns the existing column set for a verified table name.
-func sqliteTableColumns(ctx context.Context, db *sql.DB, tableName string) (map[string]bool, error) {
-	rows, err := db.QueryContext(ctx, `select name from pragma_table_info(?)`, tableName)
-	if err != nil {
-		return nil, fmt.Errorf("%w: inspect columns of %s: %w", ErrInvalidContainer, tableName, err)
-	}
-	defer rows.Close()
-	cols := map[string]bool{}
-	for rows.Next() {
-		var name string
-		if err := rows.Scan(&name); err != nil {
-			return nil, fmt.Errorf("%w: scan column of %s: %w", ErrInvalidContainer, tableName, err)
-		}
-		cols[name] = true
-	}
-	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("%w: iterate columns of %s: %w", ErrInvalidContainer, tableName, err)
-	}
-	return cols, nil
-}
-
 type zstdReadCloser struct {
 	dec *zstd.Decoder
 }
@@ -153,11 +115,36 @@ func (z *zstdReadCloser) Close() error {
 }
 
 type evalZipArchive struct {
-	file    *os.File
-	info    os.FileInfo
-	absPath string
-	reader  *zip.Reader
-	entries map[string]*zip.File
+	file           *os.File
+	info           os.FileInfo
+	absPath        string
+	reader         *zip.Reader
+	entries        map[string]*zip.File
+	totalReadBytes int64
+}
+
+func sanitizeArchiveEntryPath(rawName string, isDir bool) (string, error) {
+	if rawName == "" || strings.HasPrefix(rawName, "/") || strings.HasPrefix(rawName, `\`) || strings.ContainsRune(rawName, 0) {
+		return "", fmt.Errorf("%w: unsafe archive entry path %q", ErrInvalidContainer, rawName)
+	}
+	slashed := strings.ReplaceAll(rawName, `\`, "/")
+	if isDir {
+		slashed = strings.TrimSuffix(slashed, "/")
+		if slashed == "" {
+			return "", fmt.Errorf("%w: unsafe archive directory path %q", ErrInvalidContainer, rawName)
+		}
+	}
+	segments := strings.Split(slashed, "/")
+	for _, seg := range segments {
+		if seg == "" || seg == "." || seg == ".." {
+			return "", fmt.Errorf("%w: unsafe archive entry path %q", ErrInvalidContainer, rawName)
+		}
+	}
+	clean := path.Clean(slashed)
+	if clean == "" || clean == "." || clean == ".." || strings.HasPrefix(clean, "../") || strings.HasPrefix(clean, "/") {
+		return "", fmt.Errorf("%w: unsafe archive entry path %q", ErrInvalidContainer, rawName)
+	}
+	return clean, nil
 }
 
 func openEvalZipArchive(rawPath string) (*evalZipArchive, error) {
@@ -188,13 +175,31 @@ func openEvalZipArchive(rawPath string) (*evalZipArchive, error) {
 
 	entries := make(map[string]*zip.File, len(zr.File))
 	for _, zf := range zr.File {
-		if zf.FileInfo().IsDir() {
+		mode := zf.Mode()
+		isDir := zf.FileInfo().IsDir() || strings.HasSuffix(zf.Name, "/")
+		if isDir {
+			if mode&os.ModeSymlink != 0 {
+				_ = f.Close()
+				return nil, fmt.Errorf("%w: symlink archive entry %q is not allowed", ErrInvalidContainer, zf.Name)
+			}
+			if _, pathErr := sanitizeArchiveEntryPath(zf.Name, true); pathErr != nil {
+				_ = f.Close()
+				return nil, pathErr
+			}
 			continue
 		}
-		clean := path.Clean(strings.TrimPrefix(strings.ReplaceAll(zf.Name, `\`, "/"), "/"))
-		if clean == "." || clean == "" || strings.HasPrefix(clean, "../") {
+		if !mode.IsRegular() {
 			_ = f.Close()
-			return nil, fmt.Errorf("%w: unsafe archive entry path %q", ErrInvalidContainer, zf.Name)
+			return nil, fmt.Errorf("%w: non-regular archive entry %q is not allowed", ErrInvalidContainer, zf.Name)
+		}
+		clean, pathErr := sanitizeArchiveEntryPath(zf.Name, false)
+		if pathErr != nil {
+			_ = f.Close()
+			return nil, pathErr
+		}
+		if _, exists := entries[clean]; exists {
+			_ = f.Close()
+			return nil, fmt.Errorf("%w: duplicate archive entry path %q", ErrInvalidContainer, zf.Name)
 		}
 		entries[clean] = zf
 	}
@@ -235,20 +240,32 @@ func (a *evalZipArchive) readEntry(name string) ([]byte, error) {
 	if !ok {
 		return nil, fs.ErrNotExist
 	}
+	remaining := maxArchiveTotalBytes - a.totalReadBytes
+	if remaining <= 0 {
+		return nil, fmt.Errorf("%w: archive exceeds %d cumulative uncompressed bytes", ErrInvalidContainer, maxArchiveTotalBytes)
+	}
+	entryCap := min(maxArchiveEntryBytes, remaining)
 	if zf.UncompressedSize64 > uint64(maxArchiveEntryBytes) {
 		return nil, fmt.Errorf("%w: archive entry %q exceeds size limit", ErrInvalidContainer, name)
+	}
+	if zf.UncompressedSize64 > uint64(remaining) {
+		return nil, fmt.Errorf("%w: archive exceeds %d cumulative uncompressed bytes", ErrInvalidContainer, maxArchiveTotalBytes)
 	}
 	rc, err := zf.Open()
 	if err != nil {
 		return nil, fmt.Errorf("%w: open entry %q: %w", ErrInvalidContainer, name, err)
 	}
 	defer rc.Close()
-	data, err := io.ReadAll(io.LimitReader(rc, maxArchiveEntryBytes+1))
+	data, err := io.ReadAll(io.LimitReader(rc, entryCap+1))
 	if err != nil {
 		return nil, fmt.Errorf("%w: read entry %q: %w", ErrInvalidContainer, name, err)
 	}
+	a.totalReadBytes += int64(len(data))
 	if int64(len(data)) > maxArchiveEntryBytes {
 		return nil, fmt.Errorf("%w: archive entry %q exceeds size limit", ErrInvalidContainer, name)
+	}
+	if int64(len(data)) > remaining {
+		return nil, fmt.Errorf("%w: archive exceeds %d cumulative uncompressed bytes", ErrInvalidContainer, maxArchiveTotalBytes)
 	}
 	return data, nil
 }
@@ -290,26 +307,27 @@ func isHarborTrialDir(entries map[string]bool) bool {
 	return false
 }
 
-// readHarborDirectory walks a local Harbor trial or multi-trial job folder without following symlinks.
-func readHarborDirectory(ctx context.Context, rawRoot string) (HarborJobBundle, error) {
+// readHarborBundles walks a local Harbor single-trial folder, job folder, or parent --jobs-dir
+// without following symlinks and returns one HarborJobBundle per discovered job (or trial).
+func readHarborBundles(ctx context.Context, rawRoot string) ([]HarborJobBundle, error) {
 	if err := ctx.Err(); err != nil {
-		return HarborJobBundle{}, err
+		return nil, err
 	}
 	normalized, err := normalizeSQLitePath(rawRoot)
 	if err != nil {
-		return HarborJobBundle{}, fmt.Errorf("%w: %w", ErrInvalidContainer, err)
+		return nil, fmt.Errorf("%w: %w", ErrInvalidContainer, err)
 	}
 	cleaned := filepath.Clean(normalized)
 	rootInfo, err := os.Lstat(cleaned)
 	if err != nil {
-		return HarborJobBundle{}, fmt.Errorf("%w: %w", ErrInvalidContainer, err)
+		return nil, fmt.Errorf("%w: %w", ErrInvalidContainer, err)
 	}
 	if rootInfo.Mode()&os.ModeSymlink != 0 || !rootInfo.IsDir() {
-		return HarborJobBundle{}, fmt.Errorf("%w: %q is not a directory", ErrInvalidContainer, cleaned)
+		return nil, fmt.Errorf("%w: %q is not a directory", ErrInvalidContainer, cleaned)
 	}
 	absRoot, err := filepath.Abs(cleaned)
 	if err != nil {
-		return HarborJobBundle{}, fmt.Errorf("%w: %w", ErrInvalidContainer, err)
+		return nil, fmt.Errorf("%w: %w", ErrInvalidContainer, err)
 	}
 
 	dirFiles := map[string]map[string]bool{}
@@ -384,7 +402,7 @@ func readHarborDirectory(ctx context.Context, rawRoot string) (HarborJobBundle, 
 	}
 
 	if err := walk("."); err != nil {
-		return HarborJobBundle{}, err
+		return nil, err
 	}
 
 	// Identify candidate trial directories.
@@ -393,7 +411,6 @@ func readHarborDirectory(ctx context.Context, rawRoot string) (HarborJobBundle, 
 		if relDir == "." {
 			continue
 		}
-		// Skip helper subdirectories ("agent", "verifier", "trajectories") inside a trial dir.
 		base := path.Base(relDir)
 		if base == "agent" || base == "verifier" || base == "trajectories" || base == "logs" {
 			continue
@@ -402,7 +419,7 @@ func readHarborDirectory(ctx context.Context, rawRoot string) (HarborJobBundle, 
 			trialDirs = append(trialDirs, relDir)
 		}
 	}
-	// Filter out ancestor directories that also happen to have a job-level result.json when child trials exist.
+	// Filter out ancestor job directories that also carry a job-level result.json above child trial directories.
 	sort.Strings(trialDirs)
 	filteredTrials := make([]string, 0, len(trialDirs))
 	for _, candidate := range trialDirs {
@@ -419,64 +436,134 @@ func readHarborDirectory(ctx context.Context, rawRoot string) (HarborJobBundle, 
 		}
 	}
 
-	bundle := HarborJobBundle{
-		RootName:      filepath.Base(absRoot),
-		RootPath:      absRoot,
-		ObservedNanos: modTimeNanos(rootInfo.ModTime()),
-	}
-
 	if len(filteredTrials) == 0 {
-		// Check whether root itself is a single-trial Harbor directory.
 		rootEntries := dirFiles["."]
 		if !rootEntries["result.json"] && !isHarborTrialDir(rootEntries) {
-			return HarborJobBundle{}, fmt.Errorf("%w: directory %q contains no Harbor trial or job files", ErrInvalidContainer, rawRoot)
+			return nil, fmt.Errorf("%w: directory %q contains no Harbor trial or job files", ErrInvalidContainer, rawRoot)
 		}
-		trial, err := loadHarborTrialFiles(absRoot, ".", filepath.Base(absRoot), rootEntries, dirModTimes["."])
+		trial, err := loadHarborTrialFiles(ctx, absRoot, ".", filepath.Base(absRoot), rootEntries, dirModTimes["."])
 		if err != nil {
-			return HarborJobBundle{}, err
+			return nil, err
 		}
 		if trial.RowDecodeError != nil {
-			return HarborJobBundle{}, fmt.Errorf("%w: %w", ErrInvalidContainer, trial.RowDecodeError)
+			return nil, fmt.Errorf("%w: %w", ErrInvalidContainer, trial.RowDecodeError)
 		}
-		// Confirm single-directory result.json or trajectory.json actually has Harbor/ATIF fields.
 		if !looksLikeHarborTrial(trial) {
-			return HarborJobBundle{}, fmt.Errorf("%w: directory %q does not match Harbor trial structure", ErrInvalidContainer, rawRoot)
+			return nil, fmt.Errorf("%w: directory %q does not match Harbor trial structure", ErrInvalidContainer, rawRoot)
 		}
-		bundle.Trials = []HarborTrialFiles{trial}
-		return bundle, nil
+		return []HarborJobBundle{{
+			RootName:      filepath.Base(absRoot),
+			RootPath:      absRoot,
+			ObservedNanos: modTimeNanos(rootInfo.ModTime()),
+			Trials:        []HarborTrialFiles{trial},
+		}}, nil
 	}
 
-	// Multi-trial job folder: read optional root config.json and result.json.
+	loadJobBundleAt := func(jobRelDir string, jobTrials []string) (HarborJobBundle, error) {
+		jobAbs := absRoot
+		rootName := filepath.Base(absRoot)
+		if jobRelDir != "." {
+			jobAbs = filepath.Join(absRoot, filepath.FromSlash(jobRelDir))
+			rootName = path.Base(jobRelDir)
+		}
+		b := HarborJobBundle{
+			RootName:      rootName,
+			RootPath:      jobAbs,
+			ObservedNanos: modTimeNanos(dirModTimes[jobRelDir]),
+		}
+		if b.ObservedNanos == 0 {
+			b.ObservedNanos = modTimeNanos(rootInfo.ModTime())
+		}
+		entries := dirFiles[jobRelDir]
+		if entries["config.json"] {
+			val, _, cErr := readJSONFileValue(filepath.Join(jobAbs, "config.json"))
+			if cErr != nil {
+				return HarborJobBundle{}, fmt.Errorf("%w: job config.json: %w", ErrInvalidContainer, cErr)
+			}
+			b.JobConfig = val
+		}
+		if entries["result.json"] {
+			val, info, rErr := readJSONFileValue(filepath.Join(jobAbs, "result.json"))
+			if rErr != nil {
+				return HarborJobBundle{}, fmt.Errorf("%w: job result.json: %w", ErrInvalidContainer, rErr)
+			}
+			b.JobResult = val
+			b.ObservedNanos = modTimeNanos(info.ModTime())
+		}
+		b.Trials = make([]HarborTrialFiles, 0, len(jobTrials))
+		for _, relDir := range jobTrials {
+			fullDir := filepath.Join(absRoot, filepath.FromSlash(relDir))
+			relWithinJob := relDir
+			if jobRelDir != "." && strings.HasPrefix(relDir, jobRelDir+"/") {
+				relWithinJob = strings.TrimPrefix(relDir, jobRelDir+"/")
+			}
+			trial, tErr := loadHarborTrialFiles(ctx, fullDir, relWithinJob, path.Base(relDir), dirFiles[relDir], dirModTimes[relDir])
+			if tErr != nil {
+				return HarborJobBundle{}, tErr
+			}
+			b.Trials = append(b.Trials, trial)
+		}
+		return b, nil
+	}
+
 	rootEntries := dirFiles["."]
-	if rootEntries["config.json"] {
-		val, _, err := readJSONFileValue(filepath.Join(absRoot, "config.json"))
+	if rootEntries["config.json"] || rootEntries["result.json"] {
+		b, err := loadJobBundleAt(".", filteredTrials)
 		if err != nil {
-			return HarborJobBundle{}, fmt.Errorf("%w: job config.json: %w", ErrInvalidContainer, err)
+			return nil, err
 		}
-		bundle.JobConfig = val
-	}
-	if rootEntries["result.json"] {
-		val, info, err := readJSONFileValue(filepath.Join(absRoot, "result.json"))
-		if err != nil {
-			return HarborJobBundle{}, fmt.Errorf("%w: job result.json: %w", ErrInvalidContainer, err)
-		}
-		bundle.JobResult = val
-		bundle.ObservedNanos = modTimeNanos(info.ModTime())
+		return []HarborJobBundle{b}, nil
 	}
 
-	bundle.Trials = make([]HarborTrialFiles, 0, len(filteredTrials))
+	// Support nested --jobs-dir layouts (<root>/<job-dir>/{config.json,result.json,<trial>/...}).
+	var jobOrder []string
+	trialsByJob := map[string][]string{}
+	allHaveNestedJobDir := true
 	for _, relDir := range filteredTrials {
-		fullDir := filepath.Join(absRoot, filepath.FromSlash(relDir))
-		trial, err := loadHarborTrialFiles(fullDir, relDir, path.Base(relDir), dirFiles[relDir], dirModTimes[relDir])
-		if err != nil {
-			return HarborJobBundle{}, err
+		parent := path.Dir(relDir)
+		if parent == "." {
+			allHaveNestedJobDir = false
+			break
 		}
-		bundle.Trials = append(bundle.Trials, trial)
+		if _, exists := trialsByJob[parent]; !exists {
+			jobOrder = append(jobOrder, parent)
+		}
+		trialsByJob[parent] = append(trialsByJob[parent], relDir)
 	}
-	return bundle, nil
+
+	anyParentHasJobMeta := false
+	if allHaveNestedJobDir {
+		for _, jobRel := range jobOrder {
+			if dirFiles[jobRel]["config.json"] || dirFiles[jobRel]["result.json"] {
+				anyParentHasJobMeta = true
+				break
+			}
+		}
+	}
+
+	if allHaveNestedJobDir && anyParentHasJobMeta {
+		bundles := make([]HarborJobBundle, 0, len(jobOrder))
+		for _, jobRel := range jobOrder {
+			b, err := loadJobBundleAt(jobRel, trialsByJob[jobRel])
+			if err != nil {
+				return nil, err
+			}
+			bundles = append(bundles, b)
+		}
+		return bundles, nil
+	}
+
+	b, err := loadJobBundleAt(".", filteredTrials)
+	if err != nil {
+		return nil, err
+	}
+	return []HarborJobBundle{b}, nil
 }
 
-func loadHarborTrialFiles(fullDir, relDir, dirName string, entries map[string]bool, dirMod time.Time) (HarborTrialFiles, error) {
+func loadHarborTrialFiles(ctx context.Context, fullDir, relDir, dirName string, entries map[string]bool, dirMod time.Time) (HarborTrialFiles, error) {
+	if err := ctx.Err(); err != nil {
+		return HarborTrialFiles{}, err
+	}
 	trial := HarborTrialFiles{
 		DirName:       dirName,
 		RelPath:       relDir,
@@ -528,7 +615,8 @@ func loadHarborTrialFiles(fullDir, relDir, dirName string, entries map[string]bo
 		if entries[rewTxt] {
 			raw, info, readErr := readRegularFileBounded(filepath.Join(fullDir, filepath.FromSlash(rewTxt)), maxHarborArtifactBytes)
 			if readErr != nil {
-				return HarborTrialFiles{}, readErr
+				trial.RowDecodeError = fmt.Errorf("%s/%s: %w", relDir, rewTxt, readErr)
+				return trial, nil
 			}
 			if ts := modTimeNanos(info.ModTime()); ts > trial.ObservedNanos {
 				trial.ObservedNanos = ts
@@ -541,8 +629,8 @@ func loadHarborTrialFiles(fullDir, relDir, dirName string, entries map[string]bo
 	return trial, nil
 }
 
-func readJSONFileValue(path string) (Value, os.FileInfo, error) {
-	raw, info, err := readRegularFileBounded(path, maxHarborArtifactBytes)
+func readJSONFileValue(filePath string) (Value, os.FileInfo, error) {
+	raw, info, err := readRegularFileBounded(filePath, maxHarborArtifactBytes)
 	if err != nil {
 		return Unrecorded(), nil, err
 	}
@@ -560,8 +648,8 @@ func modTimeNanos(t time.Time) uint64 {
 	return uint64(t.UnixNano())
 }
 
-// streamParquetFile reads a verified local Parquet file in bounded Arrow record chunks
-// through an isolated ephemeral in-memory DuckDB handle and converts rows to map[string]Value.
+// streamParquetFile reads a verified local Parquet file in bounded Arrow record batches
+// using pure-Go arrow-go/v18 Parquet readers and converts rows into map[string]Value.
 func streamParquetFile(
 	ctx context.Context,
 	rawPath string,
@@ -571,99 +659,114 @@ func streamParquetFile(
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	f, info, absPath, err := openRegularFile(rawPath)
+	f, info, _, err := openRegularFile(rawPath)
 	if err != nil {
 		return err
 	}
+	defer f.Close()
+
 	if info.Size() < 8 {
-		_ = f.Close()
 		return fmt.Errorf("%w: file too small to be Parquet", ErrInvalidContainer)
 	}
 	var head, tail [4]byte
 	if _, err := f.ReadAt(head[:], 0); err != nil || !bytes.Equal(head[:], parquetMagic) {
-		_ = f.Close()
 		return fmt.Errorf("%w: missing leading PAR1 magic", ErrInvalidContainer)
 	}
 	if _, err := f.ReadAt(tail[:], info.Size()-4); err != nil || !bytes.Equal(tail[:], parquetMagic) {
-		_ = f.Close()
 		return fmt.Errorf("%w: missing trailing PAR1 magic", ErrInvalidContainer)
 	}
-	_ = f.Close()
 
 	if batchSize <= 0 {
 		batchSize = MaxResultsPerRecord
 	}
 
-	connector, err := duckdb.NewConnector("", nil)
+	pr, err := pqfile.NewParquetReader(f)
 	if err != nil {
-		return fmt.Errorf("open ephemeral Parquet reader: %w", err)
+		return fmt.Errorf("%w: open Parquet reader: %w", ErrInvalidContainer, err)
 	}
-	defer connector.Close()
+	defer pr.Close()
 
-	rawConn, err := connector.Connect(ctx)
+	meta := pr.MetaData()
+	if meta != nil {
+		var totalUncompressed int64
+		for rg := 0; rg < meta.NumRowGroups(); rg++ {
+			rgSize := meta.RowGroup(rg).TotalByteSize()
+			if rgSize > 0 {
+				if rgSize > maxParquetUncompressedBytes-totalUncompressed {
+					return fmt.Errorf("%w: Parquet uncompressed size exceeds %d bytes", ErrInvalidContainer, maxParquetUncompressedBytes)
+				}
+				totalUncompressed += rgSize
+			}
+		}
+	}
+
+	fr, err := pqarrow.NewFileReader(
+		pr,
+		pqarrow.ArrowReadProperties{
+			Parallel:  false,
+			BatchSize: int64(batchSize),
+		},
+		memory.DefaultAllocator,
+	)
 	if err != nil {
-		return fmt.Errorf("connect ephemeral Parquet reader: %w", err)
-	}
-	defer rawConn.Close()
-	if err := arrowbridge.Load(ctx, rawConn); err != nil {
-		return fmt.Errorf("load Arrow output bridge for Parquet reader: %w", err)
+		return fmt.Errorf("%w: open Parquet Arrow reader: %w", ErrInvalidContainer, err)
 	}
 
-	ephemeralDB := sql.OpenDB(connector)
-	ephemeralDB.SetMaxOpenConns(1)
-	ephemeralDB.SetMaxIdleConns(1)
-	defer ephemeralDB.Close()
+	recReader, err := fr.GetRecordReader(ctx, nil, nil)
+	if err != nil {
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			return err
+		}
+		return fmt.Errorf("%w: create Parquet record reader: %w", ErrInvalidContainer, err)
+	}
+	defer recReader.Release()
 
 	obs := modTimeNanos(info.ModTime())
 	buffer := make([]map[string]Value, 0, batchSize)
 	emittedAny := false
-	var callbackErr error
 
-	queryErr := arrowbridge.Query(
-		ctx,
-		ephemeralDB,
-		"select * from read_parquet($1)",
-		[]any{absPath},
-		func(*arrow.Schema) error { return nil },
-		func(rec arrow.RecordBatch) error {
-			schema := rec.Schema()
-			nRows := int(rec.NumRows())
-			nCols := int(rec.NumCols())
-			for rowIdx := 0; rowIdx < nRows; rowIdx++ {
-				if err := ctx.Err(); err != nil {
-					return err
-				}
-				rowMap := make(map[string]Value, nCols)
-				for colIdx := 0; colIdx < nCols; colIdx++ {
-					field := schema.Field(colIdx)
-					val, cellErr := arrowFieldValueAt(field, rec.Column(colIdx), rowIdx)
-					if cellErr != nil {
-						return fmt.Errorf("%w: column %q row %d: %w", ErrInvalidContainer, field.Name, rowIdx, cellErr)
-					}
-					rowMap[field.Name] = val
-				}
-				buffer = append(buffer, rowMap)
-				if len(buffer) >= batchSize {
-					emittedAny = true
-					if cErr := onChunk(buffer, obs); cErr != nil {
-						callbackErr = cErr
-						return cErr
-					}
-					buffer = make([]map[string]Value, 0, batchSize)
-				}
-			}
-			return nil
-		},
-	)
-	if callbackErr != nil {
-		return callbackErr
-	}
-	if queryErr != nil {
-		if errors.Is(queryErr, context.Canceled) || errors.Is(queryErr, context.DeadlineExceeded) {
-			return queryErr
+	for recReader.Next() {
+		if err := ctx.Err(); err != nil {
+			return err
 		}
-		return fmt.Errorf("%w: read Parquet file: %w", ErrInvalidContainer, queryErr)
+		rec := recReader.RecordBatch()
+		schema := rec.Schema()
+		nRows := int(rec.NumRows())
+		nCols := int(rec.NumCols())
+		for rowIdx := 0; rowIdx < nRows; rowIdx++ {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			rowMap := make(map[string]Value, nCols)
+			for colIdx := 0; colIdx < nCols; colIdx++ {
+				field := schema.Field(colIdx)
+				val, cellErr := arrowFieldValueAt(field, rec.Column(colIdx), rowIdx)
+				if cellErr != nil {
+					return fmt.Errorf("%w: column %q row %d: %w", ErrInvalidContainer, field.Name, rowIdx, cellErr)
+				}
+				rowMap[field.Name] = val
+			}
+			buffer = append(buffer, rowMap)
+			if len(buffer) >= batchSize {
+				emittedAny = true
+				if cErr := onChunk(buffer, obs); cErr != nil {
+					return cErr
+				}
+				buffer = make([]map[string]Value, 0, batchSize)
+			}
+		}
 	}
+
+	if rErr := recReader.Err(); rErr != nil {
+		if errors.Is(rErr, context.Canceled) || errors.Is(rErr, context.DeadlineExceeded) || ctx.Err() != nil {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			return rErr
+		}
+		return fmt.Errorf("%w: read Parquet file: %w", ErrInvalidContainer, rErr)
+	}
+
 	if len(buffer) > 0 || !emittedAny {
 		if err := onChunk(buffer, obs); err != nil {
 			return err
@@ -796,11 +899,7 @@ func arrowValueAt(col arrow.Array, idx int) (Value, error) {
 	case *array.Uint32:
 		return Int64Value(int64(arr.Value(idx))), nil
 	case *array.Uint64:
-		v := arr.Value(idx)
-		if v <= math.MaxInt64 {
-			return Int64Value(int64(v)), nil
-		}
-		return Float64Value(float64(v)), nil
+		return Uint64Value(arr.Value(idx)), nil
 	case *array.Float16:
 		return Float64Value(float64(arr.Value(idx).Float32())), nil
 	case *array.Float32:
@@ -963,10 +1062,72 @@ type jsonlRow struct {
 	RowFault error
 }
 
-// streamJSONLines reads newline-delimited JSON objects in bounded chunks.
-// If the very first non-empty line is malformed JSON, it fails the container upfront.
-// If a later line is malformed JSON while sibling lines are valid, RowFault marks that
-// single line so BisectingWrite isolates it without discarding valid lines.
+// readBoundedJSONLLine reads up to maxBytes of a single newline-delimited line.
+// When abortOnOverflow is true, it stops reading immediately as soon as maxBytes is exceeded.
+// When abortOnOverflow is false, it discards the remainder of the oversized line without allocating.
+func readBoundedJSONLLine(ctx context.Context, br *bufio.Reader, maxBytes int, abortOnOverflow bool) ([]byte, bool, error) {
+	slice, err := br.ReadSlice('\n')
+	if err == nil {
+		if len(slice) > maxBytes {
+			return nil, true, nil
+		}
+		return bytes.Clone(slice), false, nil
+	}
+	if !errors.Is(err, bufio.ErrBufferFull) {
+		if len(slice) > 0 && errors.Is(err, io.EOF) {
+			if len(slice) > maxBytes {
+				return nil, true, io.EOF
+			}
+			return bytes.Clone(slice), false, io.EOF
+		}
+		return nil, false, err
+	}
+
+	var buf bytes.Buffer
+	exceeded := false
+	if len(slice) > maxBytes {
+		exceeded = true
+		if abortOnOverflow {
+			return nil, true, nil
+		}
+	} else {
+		buf.Write(slice)
+	}
+
+	for {
+		if cErr := ctx.Err(); cErr != nil {
+			return nil, false, cErr
+		}
+		part, rErr := br.ReadSlice('\n')
+		if !exceeded {
+			if buf.Len()+len(part) > maxBytes {
+				exceeded = true
+				buf.Reset()
+				if abortOnOverflow {
+					return nil, true, nil
+				}
+			} else {
+				buf.Write(part)
+			}
+		}
+		if rErr == nil {
+			if exceeded {
+				return nil, true, nil
+			}
+			return buf.Bytes(), false, nil
+		}
+		if !errors.Is(rErr, bufio.ErrBufferFull) {
+			if exceeded {
+				return nil, true, rErr
+			}
+			return buf.Bytes(), false, rErr
+		}
+	}
+}
+
+// streamJSONLines reads newline-delimited JSON objects in bounded chunks with a per-line byte cap.
+// If the first non-empty line is malformed or exceeds maxJSONLLineBytes, it fails the container upfront.
+// If a later line fails while sibling lines are valid, RowFault marks that single line for BisectingWrite.
 func streamJSONLines(
 	ctx context.Context,
 	r io.Reader,
@@ -986,9 +1147,29 @@ func streamJSONLines(
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		line, err := br.ReadBytes('\n')
+		line, overflowed, err := readBoundedJSONLLine(ctx, br, maxJSONLLineBytes, !seenValid)
 		if err != nil && !errors.Is(err, io.EOF) {
+			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+				return err
+			}
 			return fmt.Errorf("%w: %w", ErrInvalidContainer, err)
+		}
+		if overflowed {
+			lineErr := fmt.Errorf("JSONL line exceeds %d bytes", maxJSONLLineBytes)
+			if !seenValid {
+				return fmt.Errorf("%w: %w", ErrInvalidContainer, lineErr)
+			}
+			buf = append(buf, jsonlRow{RowFault: lineErr})
+			if len(buf) >= batchSize {
+				if cErr := onChunk(buf); cErr != nil {
+					return cErr
+				}
+				buf = make([]jsonlRow, 0, batchSize)
+			}
+			if errors.Is(err, io.EOF) {
+				break
+			}
+			continue
 		}
 		if firstLine {
 			line = stripUTF8BOM(line)

@@ -3,11 +3,8 @@
 package evals
 
 import (
-	"context"
-	"database/sql"
 	"errors"
 	"fmt"
-	"io/fs"
 	"math"
 	"strconv"
 	"strings"
@@ -25,446 +22,29 @@ func MapInspectDocument(doc Value, fileStem string, sourcePath *string, observed
 	}
 	if samples, ok := doc.Field("samples").AsArray(); ok {
 		results := make([]ResultInput, 0, len(samples))
+		runBudget := maxArchiveAttachmentExpBytes
 		for idx, s := range samples {
-			results = append(results, mapInspectSample(s, nil, uint64(idx), header.ObservedTimestamp))
+			ord := uint64(idx)
+			if s.Kind() != KindMap {
+				results = append(results, ResultInput{
+					Ordinal:  &ord,
+					RowError: errors.New("Inspect sample must be a JSON object"),
+				})
+				continue
+			}
+			resolvedSample, _, attErr := resolveInspectSampleAttachments(s, nil, nil, &runBudget)
+			if attErr != nil {
+				if runBudget < 0 {
+					return ExperimentBatch{}, fmt.Errorf("%w: %w", ErrInvalidContainer, attErr)
+				}
+				results = append(results, ResultInput{Ordinal: &ord, RowError: attErr})
+				continue
+			}
+			results = append(results, mapInspectSample(resolvedSample, nil, ord, header.ObservedTimestamp))
 		}
 		header.Results = results
 	}
 	return header, nil
-}
-
-func streamInspectArchive(
-	ctx context.Context,
-	rawPath string,
-	fileStem string,
-	sourcePath *string,
-	emit func(ExperimentBatch) error,
-) error {
-	archive, err := openEvalZipArchive(rawPath)
-	if err != nil {
-		return err
-	}
-	defer archive.Close()
-
-	obs := modTimeNanos(archive.info.ModTime())
-
-	var headerBytes []byte
-	if archive.hasEntry("header.json") {
-		headerBytes, err = archive.readEntry("header.json")
-	} else if archive.hasEntry("_journal/start.json") {
-		headerBytes, err = archive.readEntry("_journal/start.json")
-	} else {
-		return fmt.Errorf("%w: Inspect archive missing header.json and _journal/start.json", ErrInvalidContainer)
-	}
-	if err != nil {
-		return err
-	}
-	headerVal, err := DecodeJSONValue(headerBytes)
-	if err != nil {
-		return fmt.Errorf("%w: invalid Inspect header JSON: %w", ErrInvalidContainer, err)
-	}
-
-	baseHeader, err := parseInspectHeader(headerVal, fileStem, sourcePath, obs)
-	if err != nil {
-		return err
-	}
-
-	if archive.hasEntry("reductions.json") {
-		redBytes, redErr := archive.readEntry("reductions.json")
-		if redErr != nil {
-			return redErr
-		}
-		redVal, decErr := DecodeJSONValue(redBytes)
-		if decErr != nil {
-			return fmt.Errorf("%w: invalid Inspect reductions.json: %w", ErrInvalidContainer, decErr)
-		}
-		mergeInspectReductionsMetadata(&baseHeader, redVal)
-	}
-
-	sampleEntries := archive.listPrefix("samples/")
-	seenSampleKeys := map[string]bool{}
-	sentHeader := false
-	buf := make([]ResultInput, 0, MaxResultsPerRecord)
-	var nextOrdinal uint64
-
-	flush := func(forceHeader bool) error {
-		if len(buf) == 0 && (!forceHeader || sentHeader) {
-			return nil
-		}
-		var batch ExperimentBatch
-		if !sentHeader {
-			batch = baseHeader
-			sentHeader = true
-		} else {
-			batch = ExperimentBatch{
-				Evaluation:        baseHeader.Evaluation,
-				Name:              baseHeader.Name,
-				Source:            baseHeader.Source,
-				SourceEvalID:      baseHeader.SourceEvalID,
-				Model:             baseHeader.Model,
-				Agent:             baseHeader.Agent,
-				PromptVariant:     baseHeader.PromptVariant,
-				ObservedTimestamp: baseHeader.ObservedTimestamp,
-			}
-		}
-		batch.Results = buf
-		buf = make([]ResultInput, 0, MaxResultsPerRecord)
-		return emit(batch)
-	}
-
-	for _, entryName := range sampleEntries {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		if !strings.HasSuffix(strings.ToLower(entryName), ".json") {
-			continue
-		}
-		ord := nextOrdinal
-		nextOrdinal++
-		rawSample, readErr := archive.readEntry(entryName)
-		if readErr != nil {
-			return readErr
-		}
-		sampleVal, decErr := DecodeJSONValue(rawSample)
-		if decErr != nil || sampleVal.Kind() != KindMap {
-			nan := math.NaN()
-			buf = append(buf, ResultInput{Ordinal: &ord, Cost: &nan})
-		} else {
-			if key := inspectSampleDedupKey(sampleVal); key != "" {
-				seenSampleKeys[key] = true
-			}
-			buf = append(buf, mapInspectSample(sampleVal, nil, ord, baseHeader.ObservedTimestamp))
-		}
-		if len(buf) >= MaxResultsPerRecord {
-			if err := flush(false); err != nil {
-				return err
-			}
-		}
-	}
-
-	// Include any sample summaries not already covered by full samples/*.json entries.
-	appendSummaryItems := func(raw []byte, label string) error {
-		val, decErr := DecodeJSONValue(raw)
-		if decErr != nil {
-			return fmt.Errorf("%w: invalid Inspect %s: %w", ErrInvalidContainer, label, decErr)
-		}
-		items, ok := val.AsArray()
-		if !ok {
-			return nil
-		}
-		for _, item := range items {
-			if item.Kind() != KindMap {
-				continue
-			}
-			if key := inspectSampleDedupKey(item); key != "" && seenSampleKeys[key] {
-				continue
-			}
-			if key := inspectSampleDedupKey(item); key != "" {
-				seenSampleKeys[key] = true
-			}
-			ord := nextOrdinal
-			nextOrdinal++
-			buf = append(buf, mapInspectSample(item, nil, ord, baseHeader.ObservedTimestamp))
-			if len(buf) >= MaxResultsPerRecord {
-				if err := flush(false); err != nil {
-					return err
-				}
-			}
-		}
-		return nil
-	}
-
-	if archive.hasEntry("summaries.json") {
-		sumBytes, sumErr := archive.readEntry("summaries.json")
-		if sumErr != nil && !errors.Is(sumErr, fs.ErrNotExist) {
-			return sumErr
-		}
-		if len(sumBytes) > 0 {
-			if err := appendSummaryItems(sumBytes, "summaries.json"); err != nil {
-				return err
-			}
-		}
-	} else {
-		for _, jEntry := range archive.listPrefix("_journal/summaries/") {
-			if !strings.HasSuffix(strings.ToLower(jEntry), ".json") {
-				continue
-			}
-			sumBytes, sumErr := archive.readEntry(jEntry)
-			if sumErr != nil {
-				return sumErr
-			}
-			if err := appendSummaryItems(sumBytes, jEntry); err != nil {
-				return err
-			}
-		}
-	}
-
-	return flush(true)
-}
-
-func streamInspectSQLite(
-	ctx context.Context,
-	absPath string,
-	fileStem string,
-	sourcePath *string,
-	observedNanos uint64,
-	emit func(ExperimentBatch) error,
-) error {
-	db, err := OpenSQLiteReadOnly(ctx, absPath)
-	if err != nil {
-		return fmt.Errorf("%w: %w", ErrInvalidContainer, err)
-	}
-	defer db.Close()
-
-	tables, err := sqliteTableNames(ctx, db)
-	if err != nil {
-		return err
-	}
-
-	// Case 1: eval_logs table storing full Inspect EvalLog JSON documents.
-	if tables["eval_logs"] {
-		cols, colErr := sqliteTableColumns(ctx, db, "eval_logs")
-		if colErr != nil {
-			return colErr
-		}
-		jsonCol := firstPresentColumn(cols, "data", "log", "json", "payload", "header")
-		if jsonCol == "" {
-			return fmt.Errorf("%w: Inspect eval_logs table has no JSON column", ErrInvalidContainer)
-		}
-		rows, qErr := db.QueryContext(ctx, "select "+jsonCol+" from eval_logs order by rowid asc")
-		if qErr != nil {
-			return fmt.Errorf("%w: query eval_logs: %w", ErrInvalidContainer, qErr)
-		}
-		defer rows.Close()
-		for rows.Next() {
-			var raw sql.NullString
-			if sErr := rows.Scan(&raw); sErr != nil {
-				return fmt.Errorf("%w: scan eval_logs: %w", ErrInvalidContainer, sErr)
-			}
-			if !raw.Valid || strings.TrimSpace(raw.String) == "" {
-				continue
-			}
-			docVal, decErr := DecodeJSONValue([]byte(raw.String))
-			if decErr != nil {
-				return fmt.Errorf("%w: decode eval_logs row: %w", ErrInvalidContainer, decErr)
-			}
-			batch, mapErr := MapInspectDocument(docVal, fileStem, sourcePath, observedNanos)
-			if mapErr != nil {
-				return mapErr
-			}
-			if emitErr := emit(batch); emitErr != nil {
-				return emitErr
-			}
-		}
-		return rows.Err()
-	}
-
-	if !tables["samples"] {
-		return fmt.Errorf("%w: Inspect SQLite database missing samples table", ErrInvalidContainer)
-	}
-
-	baseHeader, err := readInspectSQLiteHeader(ctx, db, tables, fileStem, sourcePath, observedNanos)
-	if err != nil {
-		return err
-	}
-
-	// Preload attachments if small, so attachment://<id> references inside sample buffers resolve cleanly.
-	attachments := map[string]string{}
-	if tables["attachments"] {
-		attCols, aErr := sqliteTableColumns(ctx, db, "attachments")
-		if aErr == nil && attCols["id"] && attCols["content"] {
-			aRows, qErr := db.QueryContext(ctx, "select id, content from attachments limit 10000")
-			if qErr == nil {
-				for aRows.Next() {
-					var id, content sql.NullString
-					if aRows.Scan(&id, &content) == nil && id.Valid && content.Valid && len(content.String) <= 1<<20 {
-						attachments[id.String] = content.String
-					}
-				}
-				_ = aRows.Close()
-			}
-		}
-	}
-
-	// Pre-index events by (sampleKey, epoch) when an events table exists.
-	eventsBySample := map[string][]Value{}
-	if tables["events"] {
-		evCols, eErr := sqliteTableColumns(ctx, db, "events")
-		if eErr == nil {
-			sampleRefCol := firstPresentColumn(evCols, "sample_id", "id")
-			dataCol := firstPresentColumn(evCols, "data", "event", "json", "payload")
-			epochExpr := "1"
-			if evCols["epoch"] {
-				epochExpr = "coalesce(epoch, 1)"
-			}
-			if sampleRefCol != "" && dataCol != "" {
-				evRows, qErr := db.QueryContext(ctx, "select "+sampleRefCol+", "+epochExpr+", "+dataCol+" from events order by rowid asc")
-				if qErr == nil {
-					for evRows.Next() {
-						var sid any
-						var epoch int64
-						var rawData sql.NullString
-						if evRows.Scan(&sid, &epoch, &rawData) == nil && rawData.Valid {
-							if evVal, decErr := DecodeJSONValue([]byte(rawData.String)); decErr == nil {
-								k := fmt.Sprintf("%v#%d", sid, epoch)
-								eventsBySample[k] = append(eventsBySample[k], resolveInspectAttachments(evVal, attachments))
-							}
-						}
-					}
-					_ = evRows.Close()
-				}
-			}
-		}
-	}
-
-	sCols, err := sqliteTableColumns(ctx, db, "samples")
-	if err != nil {
-		return err
-	}
-	colOrNull := func(names ...string) string {
-		for _, n := range names {
-			if sCols[n] {
-				return n
-			}
-		}
-		return "null"
-	}
-
-	query := "select " + strings.Join([]string{
-		colOrNull("id", "sample_id"),
-		colOrNull("epoch"),
-		colOrNull("data", "sample", "json"),
-		colOrNull("summary"),
-		colOrNull("input"),
-		colOrNull("target"),
-		colOrNull("output"),
-		colOrNull("scores", "score"),
-		colOrNull("metadata"),
-		colOrNull("error"),
-	}, ", ") + " from samples order by rowid asc"
-
-	rows, err := db.QueryContext(ctx, query)
-	if err != nil {
-		return fmt.Errorf("%w: query Inspect samples: %w", ErrInvalidContainer, err)
-	}
-	defer rows.Close()
-
-	sentHeader := false
-	buf := make([]ResultInput, 0, MaxResultsPerRecord)
-	var nextOrdinal uint64
-
-	flush := func(forceHeader bool) error {
-		if len(buf) == 0 && (!forceHeader || sentHeader) {
-			return nil
-		}
-		var batch ExperimentBatch
-		if !sentHeader {
-			batch = baseHeader
-			sentHeader = true
-		} else {
-			batch = ExperimentBatch{
-				Evaluation:        baseHeader.Evaluation,
-				Name:              baseHeader.Name,
-				Source:            baseHeader.Source,
-				SourceEvalID:      baseHeader.SourceEvalID,
-				Model:             baseHeader.Model,
-				Agent:             baseHeader.Agent,
-				PromptVariant:     baseHeader.PromptVariant,
-				ObservedTimestamp: baseHeader.ObservedTimestamp,
-			}
-		}
-		batch.Results = buf
-		buf = make([]ResultInput, 0, MaxResultsPerRecord)
-		return emit(batch)
-	}
-
-	for rows.Next() {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		var (
-			rawID      any
-			rawEpoch   sql.NullInt64
-			dataCol    sql.NullString
-			summaryCol sql.NullString
-			inputCol   sql.NullString
-			targetCol  sql.NullString
-			outputCol  sql.NullString
-			scoresCol  sql.NullString
-			metaCol    sql.NullString
-			errCol     sql.NullString
-		)
-		if scanErr := rows.Scan(
-			&rawID, &rawEpoch, &dataCol, &summaryCol, &inputCol, &targetCol, &outputCol, &scoresCol, &metaCol, &errCol,
-		); scanErr != nil {
-			return fmt.Errorf("%w: scan Inspect sample row: %w", ErrInvalidContainer, scanErr)
-		}
-
-		ord := nextOrdinal
-		nextOrdinal++
-
-		sampleVal, externalEvents, rowErr := buildInspectSampleFromSQLiteRow(
-			rawID, rawEpoch, dataCol, summaryCol, inputCol, targetCol, outputCol, scoresCol, metaCol, errCol, eventsBySample, attachments,
-		)
-		if rowErr != nil {
-			nan := math.NaN()
-			buf = append(buf, ResultInput{Ordinal: &ord, Cost: &nan})
-		} else {
-			buf = append(buf, mapInspectSample(sampleVal, externalEvents, ord, baseHeader.ObservedTimestamp))
-		}
-		if len(buf) >= MaxResultsPerRecord {
-			if fErr := flush(false); fErr != nil {
-				return fErr
-			}
-		}
-	}
-	if err := rows.Err(); err != nil {
-		return fmt.Errorf("%w: iterate Inspect samples: %w", ErrInvalidContainer, err)
-	}
-	return flush(true)
-}
-
-func readInspectSQLiteHeader(
-	ctx context.Context,
-	db *sql.DB,
-	tables map[string]bool,
-	fileStem string,
-	sourcePath *string,
-	observedNanos uint64,
-) (ExperimentBatch, error) {
-	for _, tbl := range []string{"header", "eval", "start", "meta", "metadata"} {
-		if !tables[tbl] {
-			continue
-		}
-		cols, err := sqliteTableColumns(ctx, db, tbl)
-		if err != nil {
-			continue
-		}
-		jsonCol := firstPresentColumn(cols, "data", "header", "json", "value", "eval")
-		if jsonCol != "" {
-			var raw sql.NullString
-			if db.QueryRowContext(ctx, "select "+jsonCol+" from "+tbl+" limit 1").Scan(&raw) == nil && raw.Valid {
-				if val, decErr := DecodeJSONValue([]byte(raw.String)); decErr == nil && val.Kind() == KindMap {
-					if !val.Field("eval").IsRecorded() && val.Field("eval_id", "task").IsRecorded() {
-						val = MapValue(map[string]Value{"eval": val})
-					}
-					if parsed, pErr := parseInspectHeader(val, fileStem, sourcePath, observedNanos); pErr == nil {
-						return parsed, nil
-					}
-				}
-			}
-		}
-	}
-
-	evaluation, evalID := deriveInspectStemIdentity(fileStem)
-	return ExperimentBatch{
-		Evaluation:        evaluation,
-		Name:              fileStem,
-		Source:            "inspect_ai",
-		SourceEvalID:      evalID,
-		SourcePath:        sourcePath,
-		ObservedTimestamp: observedNanos,
-	}, nil
 }
 
 func deriveInspectStemIdentity(fileStem string) (string, *string) {
@@ -472,7 +52,6 @@ func deriveInspectStemIdentity(fileStem string) (string, *string) {
 	if trimmed == "" {
 		return "inspect_ai", nil
 	}
-	// Inspect log/buffer names follow <timestamp>_<task>_<id>.
 	parts := strings.Split(trimmed, "_")
 	if len(parts) >= 3 && strings.Contains(parts[0], "T") {
 		id := parts[len(parts)-1]
@@ -484,102 +63,68 @@ func deriveInspectStemIdentity(fileStem string) (string, *string) {
 	return trimmed, nil
 }
 
-func buildInspectSampleFromSQLiteRow(
-	rawID any,
-	rawEpoch sql.NullInt64,
-	dataCol, summaryCol, inputCol, targetCol, outputCol, scoresCol, metaCol, errCol sql.NullString,
-	eventsBySample map[string][]Value,
-	attachments map[string]string,
+// resolveInspectSampleAttachments merges optional external attachments with sample.attachments,
+// strips the raw attachments dictionary from the sample, and expands "attachment://<id>" references
+// within strict per-sample and per-run byte budgets.
+func resolveInspectSampleAttachments(
+	sample Value,
+	externalAttachments map[string]string,
+	externalEvents []Value,
+	remainingRunBudget *int64,
 ) (Value, []Value, error) {
-	m := map[string]Value{}
-	if dataCol.Valid && strings.TrimSpace(dataCol.String) != "" {
-		v, err := DecodeJSONValue([]byte(dataCol.String))
-		if err != nil || v.Kind() != KindMap {
-			if err == nil {
-				err = errors.New("sample data column is not a JSON object")
+	if sample.Kind() != KindMap {
+		return sample, externalEvents, nil
+	}
+	combined := map[string]string{}
+	for k, v := range externalAttachments {
+		combined[k] = v
+	}
+	sampleMap, _ := sample.AsMap()
+	if attMap, hasAtt := sampleMap["attachments"].AsMap(); hasAtt {
+		var dictBytes int64
+		for k, v := range attMap {
+			if s, isStr := v.AsString(); isStr {
+				dictBytes += int64(len(k)) + int64(len(s))
+				if dictBytes > maxSampleAttachmentExpBytes {
+					return Unrecorded(), nil, fmt.Errorf("sample attachments exceed %d bytes", maxSampleAttachmentExpBytes)
+				}
+				combined[k] = s
 			}
-			return Unrecorded(), nil, err
 		}
-		m = mustAsMap(resolveInspectAttachments(v, attachments))
-	} else if summaryCol.Valid && strings.TrimSpace(summaryCol.String) != "" {
-		v, err := DecodeJSONValue([]byte(summaryCol.String))
-		if err != nil || v.Kind() != KindMap {
-			if err == nil {
-				err = errors.New("sample summary column is not a JSON object")
-			}
-			return Unrecorded(), nil, err
-		}
-		m = mustAsMap(resolveInspectAttachments(v, attachments))
+	}
+	delete(sampleMap, "attachments")
+	cleanedSample := MapValue(sampleMap)
+	if len(combined) == 0 {
+		return cleanedSample, externalEvents, nil
 	}
 
-	if _, hasID := m["id"]; !hasID {
-		switch idVal := rawID.(type) {
-		case int64:
-			m["id"] = Int64Value(idVal)
-		case float64:
-			m["id"] = Int64Value(int64(idVal))
-		case string:
-			m["id"] = StringValue(idVal)
-		case []byte:
-			m["id"] = StringValue(string(idVal))
+	sampleBudget := maxSampleAttachmentExpBytes
+	resolvedSample, err := resolveInspectAttachmentsBounded(cleanedSample, combined, &sampleBudget, remainingRunBudget)
+	if err != nil {
+		return Unrecorded(), nil, err
+	}
+	if len(externalEvents) == 0 {
+		return resolvedSample, nil, nil
+	}
+	resolvedEvents := make([]Value, len(externalEvents))
+	for i, ev := range externalEvents {
+		rev, evErr := resolveInspectAttachmentsBounded(ev, combined, &sampleBudget, remainingRunBudget)
+		if evErr != nil {
+			return Unrecorded(), nil, evErr
 		}
+		resolvedEvents[i] = rev
 	}
-	epoch := int64(1)
-	if rawEpoch.Valid {
-		epoch = rawEpoch.Int64
-		if _, hasEpoch := m["epoch"]; !hasEpoch {
-			m["epoch"] = Int64Value(epoch)
-		}
-	} else if ep, ok := m["epoch"].AsInt64(); ok {
-		epoch = ep
-	}
-
-	decodeOptCol := func(field string, col sql.NullString, allowPlainString bool) error {
-		if _, exists := m[field]; exists || !col.Valid || strings.TrimSpace(col.String) == "" {
-			return nil
-		}
-		v, err := DecodeJSONValue([]byte(col.String))
-		if err != nil {
-			if allowPlainString {
-				m[field] = StringValue(col.String)
-				return nil
-			}
-			return fmt.Errorf("%s: %w", field, err)
-		}
-		m[field] = resolveInspectAttachments(v, attachments)
-		return nil
-	}
-
-	if err := decodeOptCol("input", inputCol, true); err != nil {
-		return Unrecorded(), nil, err
-	}
-	if err := decodeOptCol("target", targetCol, true); err != nil {
-		return Unrecorded(), nil, err
-	}
-	if err := decodeOptCol("output", outputCol, true); err != nil {
-		return Unrecorded(), nil, err
-	}
-	if err := decodeOptCol("scores", scoresCol, false); err != nil {
-		return Unrecorded(), nil, err
-	}
-	if err := decodeOptCol("metadata", metaCol, false); err != nil {
-		return Unrecorded(), nil, err
-	}
-	if err := decodeOptCol("error", errCol, true); err != nil {
-		return Unrecorded(), nil, err
-	}
-
-	var extEvents []Value
-	if rawID != nil {
-		k := fmt.Sprintf("%v#%d", rawID, epoch)
-		extEvents = eventsBySample[k]
-	}
-	return MapValue(m), extEvents, nil
+	return resolvedSample, resolvedEvents, nil
 }
 
-func resolveInspectAttachments(v Value, attachments map[string]string) Value {
+func resolveInspectAttachmentsBounded(
+	v Value,
+	attachments map[string]string,
+	sampleBudget *int64,
+	runBudget *int64,
+) (Value, error) {
 	if len(attachments) == 0 {
-		return v
+		return v, nil
 	}
 	switch v.Kind() {
 	case KindString:
@@ -587,24 +132,45 @@ func resolveInspectAttachments(v Value, attachments map[string]string) Value {
 		if strings.HasPrefix(s, "attachment://") {
 			attID := strings.TrimPrefix(s, "attachment://")
 			if resolved, ok := attachments[attID]; ok {
-				return StringValue(resolved)
+				sz := int64(len(resolved))
+				if sampleBudget != nil {
+					*sampleBudget -= sz
+					if *sampleBudget < 0 {
+						return Unrecorded(), fmt.Errorf("expanded Inspect sample attachments exceed %d bytes", maxSampleAttachmentExpBytes)
+					}
+				}
+				if runBudget != nil {
+					*runBudget -= sz
+					if *runBudget < 0 {
+						return Unrecorded(), fmt.Errorf("expanded Inspect archive attachments exceed %d bytes", maxArchiveAttachmentExpBytes)
+					}
+				}
+				return StringValue(resolved), nil
 			}
 		}
-		return v
+		return v, nil
 	case KindArray:
 		items, _ := v.AsArray()
 		for i, child := range items {
-			items[i] = resolveInspectAttachments(child, attachments)
+			rc, err := resolveInspectAttachmentsBounded(child, attachments, sampleBudget, runBudget)
+			if err != nil {
+				return Unrecorded(), err
+			}
+			items[i] = rc
 		}
-		return ArrayValue(items...)
+		return ArrayValue(items...), nil
 	case KindMap:
 		entries, _ := v.AsMap()
 		for k, child := range entries {
-			entries[k] = resolveInspectAttachments(child, attachments)
+			rc, err := resolveInspectAttachmentsBounded(child, attachments, sampleBudget, runBudget)
+			if err != nil {
+				return Unrecorded(), err
+			}
+			entries[k] = rc
 		}
-		return MapValue(entries)
+		return MapValue(entries), nil
 	default:
-		return v
+		return v, nil
 	}
 }
 
@@ -651,7 +217,7 @@ func parseInspectHeader(doc Value, fileStem string, sourcePath *string, defaultO
 		obs = *start
 	}
 
-	inTok, outTok, totTok, cost, costCurr := sumInspectModelUsage(stats.Field("model_usage"), model)
+	inTok, outTok, totTok, cost, costCurr := sumInspectModelUsage(stats.Field("model_usage"))
 	if costCurr == nil {
 		costCurr = OptString(stats.Field("cost_currency", "currency"))
 	}
@@ -723,7 +289,7 @@ func mergeInspectReductionsMetadata(header *ExperimentBatch, reductions Value) {
 	header.Metadata = MapValue(meta)
 }
 
-func sumInspectModelUsage(usageVal Value, preferredModel *string) (*uint64, *uint64, *uint64, *float64, *string) {
+func sumInspectModelUsage(usageVal Value) (*uint64, *uint64, *uint64, *float64, *string) {
 	m, ok := usageVal.AsMap()
 	if !ok || len(m) == 0 {
 		return nil, nil, nil, nil, nil
@@ -760,7 +326,6 @@ func sumInspectModelUsage(usageVal Value, preferredModel *string) (*uint64, *uin
 			curr = OptString(entry.Field("cost_currency", "currency"))
 		}
 	}
-	_ = preferredModel
 	var inPtr, outPtr, totPtr *uint64
 	var costPtr *float64
 	if hasIn {
@@ -816,8 +381,10 @@ func extractInspectSummaryGrades(resultsVal Value) []GradeInput {
 // String sample.id maps to CaseInput.SourceCaseID.
 func mapInspectSample(sample Value, externalEvents []Value, fallbackOrdinal uint64, defaultObs uint64) ResultInput {
 	if sample.Kind() != KindMap {
-		nan := math.NaN()
-		return ResultInput{Ordinal: &fallbackOrdinal, Cost: &nan}
+		return ResultInput{
+			Ordinal:  &fallbackOrdinal,
+			RowError: errors.New("Inspect sample must be a JSON object"),
+		}
 	}
 
 	var sourceCaseID *string
@@ -826,7 +393,7 @@ func mapInspectSample(sample Value, externalEvents []Value, fallbackOrdinal uint
 	switch idVal.Kind() {
 	case KindString:
 		sourceCaseID = CleanOptionalID(OptString(idVal))
-	case KindInt64, KindFloat64:
+	case KindInt64, KindUint64, KindFloat64:
 		caseOrdinal = OptUint64(idVal)
 	}
 
@@ -896,7 +463,7 @@ func mapInspectSample(sample Value, externalEvents []Value, fallbackOrdinal uint
 	}
 
 	dur := ParseSecondsToNanos(firstRecorded(sample.NonNullField("total_time"), sample.NonNullField("working_time")))
-	inTok, outTok, totTok, cost, costCurr := sumInspectModelUsage(sample.Field("model_usage"), nil)
+	inTok, outTok, totTok, cost, costCurr := sumInspectModelUsage(sample.Field("model_usage"))
 	if inTok == nil && outTok == nil && outObj.Kind() == KindMap {
 		usage := outObj.Field("usage")
 		inTok = OptUint64(usage.Field("input_tokens"))
@@ -1136,6 +703,7 @@ func extractInspectSteps(events []Value, messagesVal Value) ([]StepInput, *uint6
 					InputTokens:       OptUint64(usage.Field("input_tokens")),
 					OutputTokens:      OptUint64(usage.Field("output_tokens")),
 					TotalTokens:       OptUint64(usage.Field("total_tokens")),
+					Cost:              OptFloat64(usage.Field("cost", "total_cost")),
 					CostCurrency:      OptString(usage.Field("cost_currency", "currency")),
 				})
 			case "tool":
@@ -1249,6 +817,8 @@ func inspectSampleDedupKey(sample Value) string {
 	var idPart string
 	if s, ok := idVal.AsString(); ok {
 		idPart = "s:" + s
+	} else if u, ok := idVal.AsUint64(); ok {
+		idPart = "u:" + strconv.FormatUint(u, 10)
 	} else if i, ok := idVal.AsInt64(); ok {
 		idPart = fmt.Sprintf("i:%d", i)
 	} else {
@@ -1259,13 +829,4 @@ func inspectSampleDedupKey(sample Value) string {
 		epoch = ep
 	}
 	return fmt.Sprintf("%s#%d", idPart, epoch)
-}
-
-func firstPresentColumn(cols map[string]bool, candidates ...string) string {
-	for _, c := range candidates {
-		if cols[c] {
-			return c
-		}
-	}
-	return ""
 }

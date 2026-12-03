@@ -110,11 +110,10 @@ func MapHarborBundle(bundle HarborJobBundle, sourcePath *string) ([]ExperimentBa
 				obs = trial.ObservedNanos
 			}
 			if trial.RowDecodeError != nil {
-				nan := math.NaN()
 				ord := uint64(idx)
 				results = append(results, ResultInput{
-					Ordinal: &ord,
-					Cost:    &nan,
+					Ordinal:  &ord,
+					RowError: trial.RowDecodeError,
 				})
 				continue
 			}
@@ -368,31 +367,84 @@ func extractHarborJobMetadata(jobResult Value) Value {
 	return MapValue(meta)
 }
 
+func isHarborCountKey(k string) bool {
+	lower := strings.ToLower(strings.TrimSpace(k))
+	if strings.HasPrefix(lower, "n_") {
+		return true
+	}
+	switch lower {
+	case "trials", "total_trials", "completed_trials", "errors", "count", "total":
+		return true
+	default:
+		return false
+	}
+}
+
 func extractHarborSummaryGrades(jobResult Value) []GradeInput {
 	if jobResult.Kind() != KindMap {
 		return nil
 	}
 	var grades []GradeInput
+	seen := map[string]bool{}
+	appendFiniteGrade := func(rawName string, val Value) {
+		trimmed := strings.TrimSpace(rawName)
+		if trimmed == "" || isHarborCountKey(trimmed) || seen[trimmed] {
+			return
+		}
+		score := OptFloat64(val)
+		if score == nil || math.IsNaN(*score) || math.IsInf(*score, 0) {
+			return
+		}
+		seen[trimmed] = true
+		grades = append(grades, GradeInput{
+			Name:  &trimmed,
+			Score: score,
+		})
+	}
+
 	stats := jobResult.Field("stats", "metrics")
 	if m, ok := stats.AsMap(); ok {
-		keys := sortedMapKeys(m)
-		for _, k := range keys {
-			val := m[k]
-			if score := OptFloat64(val); score != nil && !math.IsNaN(*score) && !math.IsInf(*score, 0) {
-				name := k
-				grades = append(grades, GradeInput{
-					Name:  &name,
-					Score: score,
-				})
+		for _, k := range sortedMapKeys(m) {
+			if k == "evals" {
+				continue
+			}
+			appendFiniteGrade(k, m[k])
+		}
+		if evalsMap, hasEvals := m["evals"].AsMap(); hasEvals {
+			evalKeys := sortedMapKeys(evalsMap)
+			multiEval := len(evalKeys) > 1
+			for _, evalKey := range evalKeys {
+				metricsVal := evalsMap[evalKey].Field("metrics")
+				prefix := ""
+				if multiEval {
+					prefix = evalKey + "/"
+				}
+				if mm, isMap := metricsVal.AsMap(); isMap {
+					for _, mk := range sortedMapKeys(mm) {
+						appendFiniteGrade(prefix+mk, mm[mk])
+					}
+				} else if marr, isArr := metricsVal.AsArray(); isArr {
+					for _, item := range marr {
+						im, itemIsMap := item.AsMap()
+						if !itemIsMap {
+							continue
+						}
+						if explicitName := OptString(item.Field("name", "metric")); explicitName != nil {
+							appendFiniteGrade(prefix+*explicitName, item.Field("value", "score"))
+							continue
+						}
+						for _, mk := range sortedMapKeys(im) {
+							appendFiniteGrade(prefix+mk, im[mk])
+						}
+					}
+				}
 			}
 		}
 	}
-	if meanReward := OptFloat64(jobResult.Field("mean_reward", "pass_rate", "accuracy")); meanReward != nil {
-		name := "mean_reward"
-		grades = append(grades, GradeInput{
-			Name:  &name,
-			Score: meanReward,
-		})
+
+	if meanReward := OptFloat64(jobResult.Field("mean_reward", "pass_rate", "accuracy")); meanReward != nil &&
+		!math.IsNaN(*meanReward) && !math.IsInf(*meanReward, 0) {
+		appendFiniteGrade("mean_reward", Float64Value(*meanReward))
 	}
 	return grades
 }
@@ -578,7 +630,10 @@ func mapHarborTrial(trial HarborTrialFiles, ordinal uint64) ResultInput {
 			extrasMap[k] = v
 		}
 	}
-	if v := agentRes.NonNullField("n_cache_tokens", "cache_tokens", "metadata"); v.IsRecorded() {
+	if v := agentRes.NonNullField("n_cache_tokens", "cache_tokens"); v.IsRecorded() {
+		extrasMap["cache_tokens"] = v
+	}
+	if v := agentRes.NonNullField("metadata"); v.IsRecorded() {
 		extrasMap["agent_metadata"] = v
 	}
 	var extras Value

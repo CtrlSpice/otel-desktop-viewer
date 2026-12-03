@@ -10,6 +10,20 @@ export type JSONFileToken = Omit<ParserToken, 'token' | 'value'> &
       }
   )
 
+export interface ErrorReply {
+  readonly message: string
+}
+
+export function isReply(value: unknown): value is object {
+  return value !== null && typeof value === 'object' && !Array.isArray(value)
+}
+
+export function isErrorReply(value: unknown): value is ErrorReply {
+  return (
+    isReply(value) && 'message' in value && typeof value.message === 'string'
+  )
+}
+
 /** Shared syntax scan. Offsets address the Blob; numeric token values are not storage values. */
 export async function scanJSONFile(
   file: Blob,
