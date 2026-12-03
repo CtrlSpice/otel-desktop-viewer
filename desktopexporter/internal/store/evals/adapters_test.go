@@ -1,0 +1,702 @@
+//go:build evals
+
+package evals_test
+
+import (
+	"archive/zip"
+	"bytes"
+	"context"
+	"database/sql"
+	"encoding/json"
+	"io"
+	"os"
+	"path/filepath"
+	"testing"
+
+	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store"
+	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/evals"
+	"github.com/CtrlSpice/otel-desktop-viewer/internal/redaction"
+	"github.com/duckdb/duckdb-go/v2"
+	"github.com/klauspost/compress/zstd"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	"go.uber.org/zap"
+)
+
+func newEvalTestStore(t *testing.T) *store.Store {
+	t.Helper()
+	st, err := store.NewStore(context.Background(), "", zap.NewNop())
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = st.Close() })
+	return st
+}
+
+func queryCount(t *testing.T, st *store.Store, sqlQuery string, args ...any) int {
+	t.Helper()
+	var n int
+	require.NoError(t, st.WithDBRead(func(db *sql.DB) error {
+		return db.QueryRowContext(context.Background(), sqlQuery, args...).Scan(&n)
+	}))
+	return n
+}
+
+func TestHarborSingleTrialAndMultiTrialOrcaBenchAdapters(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	st := newEvalTestStore(t)
+	red, err := redaction.Default()
+	require.NoError(t, err)
+
+	// 1. Single-trial Harbor directory with ATIF trajectory.json and verifier/reward.txt.
+	singleDir := filepath.Join(t.TempDir(), "fix-git__trial01")
+	require.NoError(t, os.MkdirAll(filepath.Join(singleDir, "agent"), 0o755))
+	require.NoError(t, os.MkdirAll(filepath.Join(singleDir, "verifier"), 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(singleDir, "config.json"), []byte(`{
+		"dataset_name": "terminal-bench@2.0",
+		"agent": {"name": "claude-code", "model_name": "anthropic/claude-sonnet-4"}
+	}`), 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(singleDir, "result.json"), []byte(`{
+		"id": "trial-01",
+		"task_name": "fix-git",
+		"trial_name": "fix-git__trial01",
+		"started_at": "2026-05-01T10:00:00Z",
+		"finished_at": "2026-05-01T10:00:12Z",
+		"agent_info": {"name": "claude-code", "model_info": {"name": "anthropic/claude-sonnet-4"}},
+		"agent_result": {
+			"n_input_tokens": 1200,
+			"n_output_tokens": 350,
+			"cost_usd": 0.042,
+			"output": "Resolved detached HEAD with token sk-proj-xK9_xK9_xK9_xK9_xK9_xK9_xK9_xK9_xK9_xK9_xK9_xK9_xK9_xK9_xK9_xK9_xK9_xK9_xK9_xK9_xK9_xK9_xK9_xK9_"
+		}
+	}`), 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(singleDir, "verifier", "reward.txt"), []byte("1.0\n"), 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(singleDir, "agent", "trajectory.json"), []byte(`{
+		"schema_version": "ATIF-v1.6",
+		"trajectory_id": "traj-01",
+		"agent": {"name": "claude-code", "model_name": "anthropic/claude-sonnet-4"},
+		"steps": [
+			{"step_id": 1, "source": "user", "message": "Fix the broken git branch in /repo"},
+			{
+				"step_id": 2,
+				"timestamp": "2026-05-01T10:00:02Z",
+				"source": "agent",
+				"message": "Inspecting repository status",
+				"reasoning_content": "Run git status first",
+				"metrics": {"prompt_tokens": 600, "completion_tokens": 150, "cost_usd": 0.02},
+				"tool_calls": [
+					{"tool_call_id": "call_1", "function_name": "bash", "arguments": {"cmd": "git status"}}
+				],
+				"observation": {
+					"results": [
+						{"source_call_id": "call_1", "content": "HEAD detached at abc123", "exit_code": 0}
+					]
+				}
+			}
+		]
+	}`), 0o600))
+
+	sum1, err := evals.ImportPath(ctx, st, singleDir, red, evals.ImportOptions{})
+	require.NoError(t, err)
+	assert.Equal(t, evals.FormatHarborDir, sum1.Format)
+	assert.Equal(t, 1, sum1.Experiments)
+	assert.Equal(t, 1, sum1.WrittenResults)
+	assert.Zero(t, sum1.RejectedResults)
+
+	// 2. Multi-trial ORCA-bench job directory with multi-dimensional rewards + 1 corrupt trial isolated by BisectingWrite.
+	jobDir := filepath.Join(t.TempDir(), "orca-job-01")
+	tGood := filepath.Join(jobDir, "orca-nav__001")
+	tBad := filepath.Join(jobDir, "orca-broken__002")
+	require.NoError(t, os.MkdirAll(filepath.Join(tGood, "verifier"), 0o755))
+	require.NoError(t, os.MkdirAll(tBad, 0o755))
+
+	require.NoError(t, os.WriteFile(filepath.Join(jobDir, "config.json"), []byte(`{
+		"job_id": "orca-run-99",
+		"dataset_name": "orca-bench",
+		"agent": {"name": "openhands", "model_name": "openai/gpt-5"}
+	}`), 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(tGood, "result.json"), []byte(`{
+		"task_name": "orca-nav",
+		"trial_name": "orca-nav__001",
+		"instruction": "Navigate to settings panel",
+		"orca_category": "web-navigation",
+		"verifier_result": {
+			"rewards": {"reward": 1.0, "safety": 0.95},
+			"explanation": "Completed safely"
+		},
+		"agent_result": {"n_input_tokens": 500, "n_output_tokens": 100}
+	}`), 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(tBad, "result.json"), []byte(`{"task_name": broken`), 0o600))
+
+	sum2, err := evals.ImportPath(ctx, st, jobDir, red, evals.ImportOptions{})
+	require.NoError(t, err)
+	assert.Equal(t, 1, sum2.Experiments)
+	assert.Equal(t, 1, sum2.WrittenResults)
+	assert.Equal(t, 1, sum2.RejectedResults)
+
+	assert.Equal(t, 2, queryCount(t, st, `select count(*) from eval_experiments where source = 'harbor'`))
+	assert.Equal(t, 2, queryCount(t, st, `select count(*) from eval_steps`))
+	assert.Equal(t, 3, queryCount(t, st, `select count(*) from eval_grades where target_kind = 'result'`))
+
+	// Verify USD cost currency on cost_usd, NULL currency when unrecorded, and secret redaction on output.
+	require.NoError(t, st.WithDBRead(func(db *sql.DB) error {
+		var curr sql.NullString
+		var outText string
+		err := db.QueryRowContext(ctx, `
+			select cost_currency, output::varchar
+			from eval_results
+			where source_result_id = 'fix-git__trial01'
+		`).Scan(&curr, &outText)
+		require.NoError(t, err)
+		assert.Equal(t, "USD", curr.String)
+		assert.NotContains(t, outText, "sk-proj-")
+		assert.Contains(t, outText, redaction.Mask)
+
+		var orcaCurr sql.NullString
+		err = db.QueryRowContext(ctx, `
+			select cost_currency from eval_results where source_result_id = 'orca-nav__001'
+		`).Scan(&orcaCurr)
+		require.NoError(t, err)
+		assert.False(t, orcaCurr.Valid)
+		return nil
+	}))
+}
+
+func TestPromptfooSQLiteJSONAndJSONLAdapters(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	st := newEvalTestStore(t)
+
+	// 1. Promptfoo SQLite with one normalized eval (eval_results) and one legacy eval (evals.results JSON blob).
+	dbPath := filepath.Join(t.TempDir(), "promptfoo.db")
+	rawDB, err := sql.Open("sqlite", dbPath)
+	require.NoError(t, err)
+	_, err = rawDB.ExecContext(ctx, `
+		create table evals (
+			id text primary key,
+			created_at integer,
+			author text,
+			description text,
+			config text,
+			prompts text,
+			results text
+		);
+		create table eval_results (
+			id text primary key,
+			eval_id text,
+			prompt_idx integer,
+			test_idx integer,
+			test_case text,
+			prompt text,
+			prompt_id text,
+			provider text,
+			latency_ms integer,
+			cost real,
+			response text,
+			error text,
+			failure_reason integer,
+			success boolean,
+			score real,
+			grading_result text,
+			named_scores text,
+			metadata text,
+			created_at integer
+		);
+	`)
+	require.NoError(t, err)
+
+	_, err = rawDB.ExecContext(ctx, `
+		insert into evals (id, created_at, description, config, prompts, results) values
+		(
+			'eval-norm-1',
+			1746000000000,
+			'Support Suite',
+			'{"description":"Support Suite"}',
+			'[{"raw":"Answer {{q}}","label":"v1","provider":"openai:gpt-4o"}]',
+			'{}'
+		),
+		(
+			'eval-legacy-2',
+			1746000100000,
+			'Legacy Suite',
+			'{"description":"Legacy Suite"}',
+			'[{"raw":"Translate {{text}}","label":"v2","provider":"openai:gpt-4o-mini"}]',
+			'{"version":2,"results":[{"id":"leg-r1","testIdx":0,"promptIdx":0,"provider":{"id":"openai:gpt-4o-mini"},"vars":{"text":"bonjour"},"response":{"output":"hello","tokenUsage":{"prompt":10,"completion":5,"total":15}},"success":true,"score":1.0,"latencyMs":120}]}'
+		)
+	`)
+	require.NoError(t, err)
+
+	_, err = rawDB.ExecContext(ctx, `
+		insert into eval_results (
+			id, eval_id, prompt_idx, test_idx, test_case, prompt, provider,
+			latency_ms, cost, response, success, score, grading_result, named_scores, metadata
+		) values
+		(
+			'norm-r1', 'eval-norm-1', 0, 0,
+			'{"vars":{"q":"refund"},"assert":[{"type":"icontains","value":"30 days"}]}',
+			'{"raw":"Answer refund","label":"v1"}',
+			'"openai:gpt-4o"',
+			250, 0.0035,
+			'{"output":"Refunds apply within 30 days.","tokenUsage":{"prompt":20,"completion":12,"total":32}}',
+			1, 1.0,
+			'{"pass":true,"score":1.0,"reason":"Matched policy","componentResults":[{"pass":true,"score":1.0,"reason":"Contains 30 days","assertion":{"type":"icontains","value":"30 days"}}]}',
+			'{"helpfulness":0.9}',
+			'{"traceparent":"00-0102030405060708090a0b0c0d0e0f10-000000000000002a-01"}'
+		),
+		(
+			'norm-bad', 'eval-norm-1', 0, 1,
+			'{corrupt-json',
+			'plain',
+			'"openai:gpt-4o"',
+			10, null,
+			'{"output":"bad"}',
+			0, 0.0,
+			null, null, null
+		)
+	`)
+	require.NoError(t, err)
+	require.NoError(t, rawDB.Close())
+
+	sumDB, err := evals.ImportPath(ctx, st, dbPath, nil, evals.ImportOptions{})
+	require.NoError(t, err)
+	assert.Equal(t, evals.FormatPromptfooSQLite, sumDB.Format)
+	assert.Equal(t, 2, sumDB.Experiments)
+	assert.Equal(t, 2, sumDB.WrittenResults)
+	assert.Equal(t, 1, sumDB.RejectedResults)
+
+	// 2. Promptfoo v3 JSON export with two providers sharing identical Case UUIDs.
+	v3Path := filepath.Join(t.TempDir(), "promptfoo-v3.json")
+	require.NoError(t, os.WriteFile(v3Path, []byte(`{
+		"evalId": "eval-v3-matrix",
+		"config": {"description": "Matrix Suite"},
+		"results": {
+			"version": 3,
+			"timestamp": "2026-05-02T12:00:00Z",
+			"prompts": [
+				{"raw": "Solve {{x}}", "label": "base", "provider": "openai:gpt-4o"},
+				{"raw": "Solve {{x}}", "label": "base", "provider": "anthropic:claude-4"}
+			],
+			"results": [
+				{
+					"id": "m-r1",
+					"promptIdx": 0,
+					"testIdx": 0,
+					"provider": {"id": "openai:gpt-4o"},
+					"vars": {"x": "6*7"},
+					"testCase": {"assert": [{"type": "equals", "value": "42"}]},
+					"response": {"output": "42"},
+					"cost": 0.001,
+					"success": true,
+					"score": 1
+				},
+				{
+					"id": "m-r2",
+					"promptIdx": 1,
+					"testIdx": 0,
+					"provider": {"id": "anthropic:claude-4"},
+					"vars": {"x": "6*7"},
+					"testCase": {"assert": [{"type": "equals", "value": "42"}]},
+					"response": {"output": "42"},
+					"success": true,
+					"score": 1
+				}
+			]
+		}
+	}`), 0o600))
+
+	sumV3, err := evals.ImportPath(ctx, st, v3Path, nil, evals.ImportOptions{})
+	require.NoError(t, err)
+	assert.Equal(t, evals.FormatPromptfooJSON, sumV3.Format)
+	assert.Equal(t, 2, sumV3.Experiments)
+	assert.Equal(t, 2, sumV3.WrittenResults)
+
+	// Both matrix Experiments must share the exact same deterministic Case UUID!
+	assert.Equal(t, 1, queryCount(t, st, `
+		select count(distinct c.id)
+		from eval_cases c
+		join eval_experiments e on e.id = c.experiment_id
+		where e.source_eval_id = 'eval-v3-matrix'
+	`))
+
+	// Verify Promptfoo CostCurrency == "USD" ONLY when cost is present, and W3C traceparent parsed.
+	require.NoError(t, st.WithDBRead(func(db *sql.DB) error {
+		var currWithCost, currWithoutCost sql.NullString
+		var traceID sql.NullString
+		var spanID sql.NullInt64
+		require.NoError(t, db.QueryRowContext(ctx, `
+			select cost_currency, trace_id::varchar, span_id
+			from eval_results where source_result_id = 'norm-r1'
+		`).Scan(&currWithCost, &traceID, &spanID))
+		assert.Equal(t, "USD", currWithCost.String)
+		assert.Equal(t, "01020304-0506-0708-090a-0b0c0d0e0f10", traceID.String)
+		assert.Equal(t, int64(42), spanID.Int64)
+
+		require.NoError(t, db.QueryRowContext(ctx, `
+			select cost_currency from eval_results where source_result_id = 'm-r2'
+		`).Scan(&currWithoutCost))
+		assert.False(t, currWithoutCost.Valid)
+		return nil
+	}))
+
+	// 3. Promptfoo JSONL export.
+	jsonlPath := filepath.Join(t.TempDir(), "promptfoo-stream.jsonl")
+	require.NoError(t, os.WriteFile(jsonlPath, []byte(
+		`{"id":"jl-1","provider":"openai:gpt-4o","prompt":"Hello","vars":{"name":"Ada"},"response":{"output":"Hi Ada"},"gradingResult":{"pass":true,"score":1},"cost":0.002}`+"\n"+
+			`{"id":"jl-2","provider":"openai:gpt-4o","prompt":"Bye","vars":{"name":"Bob"},"response":{"output":"Bye Bob"},"gradingResult":{"pass":false,"score":0}}`+"\n",
+	), 0o600))
+
+	sumJSONL, err := evals.ImportPath(ctx, st, jsonlPath, nil, evals.ImportOptions{})
+	require.NoError(t, err)
+	assert.Equal(t, evals.FormatPromptfooJSONL, sumJSONL.Format)
+	assert.Equal(t, 2, sumJSONL.WrittenResults)
+}
+
+func writeZipEntry(t *testing.T, zw *zip.Writer, name string, method uint16, payload []byte) {
+	t.Helper()
+	w, err := zw.CreateHeader(&zip.FileHeader{
+		Name:   name,
+		Method: method,
+	})
+	require.NoError(t, err)
+	_, err = w.Write(payload)
+	require.NoError(t, err)
+}
+
+func TestInspectEvalArchiveDeflateAndZstdPlusSQLiteBuffer(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	st := newEvalTestStore(t)
+
+	// 1. Build an Inspect .eval ZIP archive mixing Deflate (method 8) and Zstandard (method 93).
+	evalArchivePath := filepath.Join(t.TempDir(), "2026-05-03_math-eval_run77.eval")
+	var archiveBuf bytes.Buffer
+	zw := zip.NewWriter(&archiveBuf)
+	zw.RegisterCompressor(93, func(out io.Writer) (io.WriteCloser, error) {
+		return zstd.NewWriter(out)
+	})
+
+	writeZipEntry(t, zw, "header.json", zip.Deflate, []byte(`{
+		"version": 2,
+		"status": "success",
+		"eval": {
+			"eval_id": "inspect-eval-77",
+			"task": "math-eval",
+			"model": "openai/gpt-4.1",
+			"created": "2026-05-03T08:00:00Z"
+		},
+		"plan": {"name": "tool_solver"},
+		"results": {
+			"scores": [
+				{
+					"name": "match",
+					"scorer": "match",
+					"metrics": {
+						"accuracy": {"name": "accuracy", "value": 0.5}
+					}
+				}
+			]
+		},
+		"stats": {
+			"started_at": "2026-05-03T08:00:01Z",
+			"completed_at": "2026-05-03T08:00:09Z",
+			"model_usage": {
+				"openai/gpt-4.1": {"input_tokens": 120, "output_tokens": 40, "total_tokens": 160}
+			}
+		}
+	}`))
+
+	// Sample 1 (Zstd method 93): integer sample.id -> CaseInput.Ordinal (SourceCaseID == nil).
+	writeZipEntry(t, zw, "samples/1_epoch_1.json", 93, []byte(`{
+		"id": 1,
+		"epoch": 1,
+		"uuid": "samp-uuid-1",
+		"input": "What is 9 + 10?",
+		"target": "19",
+		"output": {"completion": "19"},
+		"scores": {"match": {"value": "C", "answer": "19", "explanation": "Exact match"}},
+		"model_usage": {"openai/gpt-4.1": {"input_tokens": 60, "output_tokens": 20, "total_tokens": 80}},
+		"total_time": 1.5,
+		"events": [
+			{"event": "model", "model": "openai/gpt-4.1", "timestamp": "2026-05-03T08:00:02Z", "working_time": 0.5, "output": {"completion": "19", "usage": {"input_tokens": 60, "output_tokens": 20, "total_tokens": 80}}},
+			{"event": "tool", "id": "tc-99", "function": "calculator", "arguments": {"expr": "9+10"}, "result": "19", "timestamp": "2026-05-03T08:00:03Z", "working_time": 0.1}
+		]
+	}`))
+
+	// Sample 2 (Zstd method 93): string sample.id -> CaseInput.SourceCaseID.
+	writeZipEntry(t, zw, "samples/algebra_alpha_epoch_1.json", 93, []byte(`{
+		"id": "algebra_alpha",
+		"epoch": 1,
+		"uuid": "samp-uuid-2",
+		"input": "Solve 2x = 14",
+		"target": "7",
+		"output": {"completion": "8"},
+		"scores": {"match": {"value": "I", "answer": "8", "explanation": "Wrong"}},
+		"cost": 0.015
+	}`))
+
+	// Summary-only sample 3 in summaries.json (Zstd) + reductions.json (Deflate).
+	writeZipEntry(t, zw, "summaries.json", 93, []byte(`[
+		{"id": 1, "epoch": 1, "input": "What is 9 + 10?", "target": "19"},
+		{"id": "summary_only_case", "epoch": 1, "input": "2^5", "target": "32", "scores": {"match": {"value": 1.0}}}
+	]`))
+	writeZipEntry(t, zw, "reductions.json", zip.Deflate, []byte(`[{"scorer": "match", "samples": []}]`))
+	require.NoError(t, zw.Close())
+	require.NoError(t, os.WriteFile(evalArchivePath, archiveBuf.Bytes(), 0o600))
+
+	sumZip, err := evals.ImportPath(ctx, st, evalArchivePath, nil, evals.ImportOptions{})
+	require.NoError(t, err)
+	assert.Equal(t, evals.FormatInspectArchive, sumZip.Format)
+	assert.Equal(t, 1, sumZip.Experiments)
+	assert.Equal(t, 3, sumZip.WrittenResults)
+
+	// Verify integer sample.id vs string sample.id and CostCurrency nil invariant!
+	require.NoError(t, st.WithDBRead(func(db *sql.DB) error {
+		var intCaseSrc sql.NullString
+		var intCaseOrd sql.NullInt64
+		require.NoError(t, db.QueryRowContext(ctx, `
+			select source_case_id, ordinal
+			from eval_cases
+			where input::varchar = 'What is 9 + 10?'
+		`).Scan(&intCaseSrc, &intCaseOrd))
+		assert.False(t, intCaseSrc.Valid, "integer sample.id must leave source_case_id NULL")
+		assert.True(t, intCaseOrd.Valid)
+		assert.Equal(t, int64(1), intCaseOrd.Int64)
+
+		var strCaseSrc sql.NullString
+		require.NoError(t, db.QueryRowContext(ctx, `
+			select source_case_id
+			from eval_cases
+			where input::varchar = 'Solve 2x = 14'
+		`).Scan(&strCaseSrc))
+		assert.True(t, strCaseSrc.Valid)
+		assert.Equal(t, "algebra_alpha", strCaseSrc.String)
+
+		var cost sql.NullFloat64
+		var costCurr sql.NullString
+		require.NoError(t, db.QueryRowContext(ctx, `
+			select cost, cost_currency from eval_results where source_result_id = 'samp-uuid-2'
+		`).Scan(&cost, &costCurr))
+		assert.InDelta(t, 0.015, cost.Float64, 1e-9)
+		assert.False(t, costCurr.Valid, "Inspect adapter must leave cost_currency NULL when unrecorded")
+		return nil
+	}))
+
+	// 2. Inspect SQLite sample-buffer database with attachments and events.
+	bufDBPath := filepath.Join(t.TempDir(), "2026-05-03T09-00-00_coding-task_buf99.db")
+	bufDB, err := sql.Open("sqlite", bufDBPath)
+	require.NoError(t, err)
+	_, err = bufDB.ExecContext(ctx, `
+		create table samples (
+			id integer,
+			epoch integer,
+			summary text
+		);
+		create table events (
+			sample_id integer,
+			epoch integer,
+			data text
+		);
+		create table attachments (
+			id text primary key,
+			content text
+		);
+		insert into attachments (id, content) values ('att-1', 'Full resolved prompt text');
+		insert into samples (id, epoch, summary) values (
+			7, 1, '{"id":7,"epoch":1,"input":"attachment://att-1","target":"ok","scores":{"accuracy":{"value":1.0}}}'
+		);
+		insert into events (sample_id, epoch, data) values (
+			7, 1, '{"event":"tool","id":"ev-1","function":"python","arguments":{"code":"print(1)"},"result":"1"}'
+		);
+	`)
+	require.NoError(t, err)
+	require.NoError(t, bufDB.Close())
+
+	sumBuf, err := evals.ImportPath(ctx, st, bufDBPath, nil, evals.ImportOptions{})
+	require.NoError(t, err)
+	assert.Equal(t, evals.FormatInspectSQLite, sumBuf.Format)
+	assert.Equal(t, 1, sumBuf.Experiments)
+	assert.Equal(t, 1, sumBuf.WrittenResults)
+
+	require.NoError(t, st.WithDBRead(func(db *sql.DB) error {
+		var inputStr string
+		var srcCase sql.NullString
+		var ord sql.NullInt64
+		require.NoError(t, db.QueryRowContext(ctx, `
+			select c.input::varchar, c.source_case_id, c.ordinal
+			from eval_cases c
+			join eval_experiments e on e.id = c.experiment_id
+			where e.source_eval_id = 'buf99'
+		`).Scan(&inputStr, &srcCase, &ord))
+		assert.Equal(t, "Full resolved prompt text", inputStr)
+		assert.False(t, srcCase.Valid)
+		assert.Equal(t, int64(7), ord.Int64)
+		return nil
+	}))
+}
+
+func TestGenericParquetJSONJSONLAndContainerRejection(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	st := newEvalTestStore(t)
+
+	// 1. Create a real Parquet file via an isolated DuckDB connector.
+	parquetPath := filepath.Join(t.TempDir(), "custom-bench.parquet")
+	func() {
+		connector, err := duckdb.NewConnector("", nil)
+		require.NoError(t, err)
+		defer connector.Close()
+		db := sql.OpenDB(connector)
+		defer db.Close()
+		_, err = db.ExecContext(ctx, `
+			copy (
+				select
+					'case-a' as case_id,
+					'{"jsonLooking":true}' as input,
+					'yes' as target,
+					'yes' as output,
+					1.0::double as score,
+					true as passed,
+					0.05::double as cost,
+					null::varchar as cost_currency,
+					'custom_tag_value' as custom_col
+				union all
+				select
+					'case-b' as case_id,
+					'plain input' as input,
+					'no' as target,
+					'no' as output,
+					0.8::double as score,
+					true as passed,
+					0.12::double as cost,
+					'CAD' as cost_currency,
+					'second_tag' as custom_col
+			) to ? (format parquet)
+		`, parquetPath)
+		require.NoError(t, err)
+	}()
+
+	sumPq, err := evals.ImportPath(ctx, st, parquetPath, nil, evals.ImportOptions{})
+	require.NoError(t, err)
+	assert.Equal(t, evals.FormatParquet, sumPq.Format)
+	assert.Equal(t, 1, sumPq.Experiments)
+	assert.Equal(t, 2, sumPq.WrittenResults)
+	assert.Zero(t, sumPq.RejectedResults)
+
+	require.NoError(t, st.WithDBRead(func(db *sql.DB) error {
+		var nullCurr sql.NullString
+		var inputType string
+		require.NoError(t, db.QueryRowContext(ctx, `
+			select r.cost_currency, typeof(c.input)
+			from eval_results r
+			join eval_cases c on c.id = r.case_id and c.experiment_id = r.experiment_id
+			where c.source_case_id = 'case-a'
+		`).Scan(&nullCurr, &inputType))
+		assert.False(t, nullCurr.Valid, "generic Parquet adapter must never invent USD")
+
+		// Verify JSON-looking string remained a Variant VARCHAR rather than becoming an OBJECT.
+		var variantType string
+		require.NoError(t, db.QueryRowContext(ctx, `
+			select variant_typeof(input) from eval_cases where source_case_id = 'case-a'
+		`).Scan(&variantType))
+		assert.Equal(t, "VARCHAR", variantType)
+
+		var cadCurr sql.NullString
+		require.NoError(t, db.QueryRowContext(ctx, `
+			select r.cost_currency
+			from eval_results r
+			join eval_cases c on c.id = r.case_id and c.experiment_id = r.experiment_id
+			where c.source_case_id = 'case-b'
+		`).Scan(&cadCurr))
+		assert.Equal(t, "CAD", cadCurr.String)
+		return nil
+	}))
+
+	// 2. Generic JSONL with 2 valid rows and 1 bad row (invalid trace_id + malformed line) isolated via BisectingWrite.
+	jsonlPath := filepath.Join(t.TempDir(), "generic.jsonl")
+	require.NoError(t, os.WriteFile(jsonlPath, []byte(
+		`{"case_id":"g1","input":"hello","output":"world","score":1.0,"cost":0.02}`+"\n"+
+			`{malformed_second_line`+"\n"+
+			`{"case_id":"g3","input":"bad trace","output":"x","trace_id":"not-a-valid-uuid"}`+"\n"+
+			`{"case_id":"g4","input":"good","output":"ok","score":0.5}`+"\n",
+	), 0o600))
+
+	sumJL, err := evals.ImportPath(ctx, st, jsonlPath, nil, evals.ImportOptions{})
+	require.NoError(t, err)
+	assert.Equal(t, evals.FormatGenericJSONL, sumJL.Format)
+	assert.Equal(t, 2, sumJL.WrittenResults)
+	assert.Equal(t, 2, sumJL.RejectedResults)
+
+	// 3. Broken containers fail upfront into ingest_rejections with zero extra writes to eval_records.
+	recordsBefore := queryCount(t, st, `select count(*) from eval_records`)
+	badEvalZip := filepath.Join(t.TempDir(), "corrupt.eval")
+	require.NoError(t, os.WriteFile(badEvalZip, []byte("PK\x03\x04truncated"), 0o600))
+	_, err = evals.ImportPath(ctx, st, badEvalZip, nil, evals.ImportOptions{})
+	require.ErrorIs(t, err, evals.ErrInvalidContainer)
+
+	badParquet := filepath.Join(t.TempDir(), "corrupt.parquet")
+	require.NoError(t, os.WriteFile(badParquet, []byte("PAR1notparquet"), 0o600))
+	_, err = evals.ImportPath(ctx, st, badParquet, nil, evals.ImportOptions{})
+	require.ErrorIs(t, err, evals.ErrInvalidContainer)
+
+	assert.Equal(t, recordsBefore, queryCount(t, st, `select count(*) from eval_records`))
+	assert.Equal(t, 2, queryCount(t, st, `
+		select coalesce(sum(occurrences), 0)::integer
+		from ingest_rejections
+		where signal = 'evals' and kind = 'eval_container_invalid'
+	`))
+}
+
+func TestExternalDriftArtifactsImport(t *testing.T) {
+	driftDir := os.Getenv("OTEL_EVALS_DRIFT_DIR")
+	if driftDir == "" {
+		t.Skip("OTEL_EVALS_DRIFT_DIR is not set")
+	}
+
+	ctx := context.Background()
+	entries, err := os.ReadDir(driftDir)
+	require.NoError(t, err)
+	require.NotEmpty(t, entries, "OTEL_EVALS_DRIFT_DIR %q contained no artifacts", driftDir)
+
+	st := newEvalTestStore(t)
+	importedTargets := 0
+	for _, entry := range entries {
+		name := entry.Name()
+		if name == "" || name[0] == '.' {
+			continue
+		}
+		target := filepath.Join(driftDir, name)
+		t.Run(name, func(t *testing.T) {
+			summary, importErr := evals.ImportPath(ctx, st, target, nil, evals.ImportOptions{})
+			require.NoError(t, importErr, "schema drift importing %s", name)
+			assert.GreaterOrEqual(t, summary.Experiments, 1, "expected at least 1 Experiment in %s", name)
+			assert.GreaterOrEqual(t, summary.WrittenResults+summary.SkippedUnchanged, 1, "expected at least 1 Result in %s", name)
+			assert.Zero(t, summary.RejectedResults, "unexpected rejected Result rows in %s", name)
+			importedTargets++
+		})
+	}
+	require.Greater(t, importedTargets, 0)
+
+	// Confirm the stored DuckDB views read cleanly across all imported drift artifacts.
+	var expCount, caseCount, resCount int
+	require.NoError(t, st.WithDBRead(func(db *sql.DB) error {
+		if err := db.QueryRowContext(ctx, `select count(*) from eval_experiments`).Scan(&expCount); err != nil {
+			return err
+		}
+		if err := db.QueryRowContext(ctx, `select count(*) from eval_cases`).Scan(&caseCount); err != nil {
+			return err
+		}
+		return db.QueryRowContext(ctx, `select count(*) from eval_results`).Scan(&resCount)
+	}))
+	assert.GreaterOrEqual(t, expCount, 1)
+	assert.GreaterOrEqual(t, caseCount, 1)
+	assert.GreaterOrEqual(t, resCount, 1)
+
+	// Dump a concise JSON summary for workflow logs.
+	summaryBytes, err := json.Marshal(map[string]int{
+		"targets":     importedTargets,
+		"experiments": expCount,
+		"cases":       caseCount,
+		"results":     resCount,
+	})
+	require.NoError(t, err)
+	t.Logf("drift-summary: %s", string(summaryBytes))
+}

@@ -1,0 +1,1265 @@
+//go:build evals
+
+package evals
+
+import (
+	"fmt"
+	"math"
+	"sort"
+	"strconv"
+	"strings"
+)
+
+type harborGroupKey struct {
+	agent string
+	model string
+}
+
+// MapHarborBundle maps a read Harbor single-trial or multi-trial job directory into one or more ExperimentBatches.
+func MapHarborBundle(bundle HarborJobBundle, sourcePath *string) ([]ExperimentBatch, error) {
+	if len(bundle.Trials) == 0 && !bundle.JobResult.IsRecorded() && !bundle.JobConfig.IsRecorded() {
+		return nil, fmt.Errorf("%w: empty Harbor bundle", ErrInvalidContainer)
+	}
+
+	evaluation := extractHarborEvaluation(bundle)
+	baseName := extractHarborJobName(bundle, evaluation)
+	jobEvalID := extractHarborJobID(bundle)
+	jobConfig := bundle.JobConfig
+	jobMeta := extractHarborJobMetadata(bundle.JobResult)
+	jobStart, jobEnd, jobDur := extractHarborTiming(bundle.JobResult)
+	jobSummaryGrades := extractHarborSummaryGrades(bundle.JobResult)
+
+	if len(bundle.Trials) == 0 {
+		agent, model := extractHarborAgentModel(bundle.JobResult, bundle.JobConfig, Unrecorded())
+		exp := ExperimentBatch{
+			Evaluation:        evaluation,
+			Name:              baseName,
+			Source:            "harbor",
+			SourceEvalID:      jobEvalID,
+			SourcePath:        sourcePath,
+			Model:             optNonEmpty(model),
+			Agent:             optNonEmpty(agent),
+			Config:            jobConfig,
+			Metadata:          jobMeta,
+			ObservedTimestamp: bundle.ObservedNanos,
+			StartTime:         jobStart,
+			EndTime:           jobEnd,
+			Duration:          jobDur,
+			SummaryGrades:     jobSummaryGrades,
+		}
+		applyHarborHeaderTotals(&exp, bundle.JobResult)
+		return []ExperimentBatch{exp}, nil
+	}
+
+	jobDefaultAgent, jobDefaultModel := extractHarborAgentModel(bundle.JobResult, bundle.JobConfig, Unrecorded())
+
+	var groupOrder []harborGroupKey
+	grouped := map[harborGroupKey][]HarborTrialFiles{}
+	for _, trial := range bundle.Trials {
+		if trial.RowDecodeError != nil {
+			key := harborGroupKey{agent: jobDefaultAgent, model: jobDefaultModel}
+			if len(groupOrder) > 0 {
+				key = groupOrder[0]
+			}
+			if _, exists := grouped[key]; !exists {
+				groupOrder = append(groupOrder, key)
+			}
+			grouped[key] = append(grouped[key], trial)
+			continue
+		}
+		agent, model := extractHarborAgentModel(trial.Result, trial.Config, trial.Trajectory)
+		if agent == "" {
+			agent = jobDefaultAgent
+		}
+		if model == "" {
+			model = jobDefaultModel
+		}
+		key := harborGroupKey{agent: agent, model: model}
+		if _, exists := grouped[key]; !exists {
+			groupOrder = append(groupOrder, key)
+		}
+		grouped[key] = append(grouped[key], trial)
+	}
+
+	multiGroup := len(groupOrder) > 1
+	batches := make([]ExperimentBatch, 0, len(groupOrder))
+	for _, key := range groupOrder {
+		trials := grouped[key]
+		expName := baseName
+		if multiGroup {
+			suffix := strings.TrimSpace(strings.Trim(key.agent+"/"+key.model, "/"))
+			if suffix != "" {
+				expName = baseName + " (" + suffix + ")"
+			}
+		}
+
+		expEvalID := jobEvalID
+		expConfig := jobConfig
+		if len(bundle.Trials) == 1 && !expConfig.IsRecorded() {
+			expConfig = trials[0].Config
+		}
+		if expEvalID == nil && len(bundle.Trials) == 1 {
+			expEvalID = extractSingleHarborTrialEvalID(trials[0])
+		}
+
+		obs := bundle.ObservedNanos
+		results := make([]ResultInput, 0, len(trials))
+		var minStart, maxEnd *uint64
+		for idx, trial := range trials {
+			if trial.ObservedNanos > obs {
+				obs = trial.ObservedNanos
+			}
+			if trial.RowDecodeError != nil {
+				nan := math.NaN()
+				ord := uint64(idx)
+				results = append(results, ResultInput{
+					Ordinal: &ord,
+					Cost:    &nan,
+				})
+				continue
+			}
+			res := mapHarborTrial(trial, uint64(idx))
+			if res.StartTime != nil && (minStart == nil || *res.StartTime < *minStart) {
+				v := *res.StartTime
+				minStart = &v
+			}
+			if res.EndTime != nil && (maxEnd == nil || *res.EndTime > *maxEnd) {
+				v := *res.EndTime
+				maxEnd = &v
+			}
+			results = append(results, res)
+		}
+
+		start := jobStart
+		if start == nil {
+			start = minStart
+		}
+		end := jobEnd
+		if end == nil {
+			end = maxEnd
+		}
+		dur := jobDur
+		if dur == nil {
+			dur = ComputeDuration(start, end)
+		}
+
+		var summaryGrades []GradeInput
+		if !multiGroup {
+			summaryGrades = jobSummaryGrades
+		}
+
+		exp := ExperimentBatch{
+			Evaluation:        evaluation,
+			Name:              expName,
+			Source:            "harbor",
+			SourceEvalID:      expEvalID,
+			SourcePath:        sourcePath,
+			Model:             optNonEmpty(key.model),
+			Agent:             optNonEmpty(key.agent),
+			Config:            expConfig,
+			Metadata:          jobMeta,
+			ObservedTimestamp: obs,
+			StartTime:         start,
+			EndTime:           end,
+			Duration:          dur,
+			SummaryGrades:     summaryGrades,
+			Results:           results,
+		}
+		if !multiGroup {
+			applyHarborHeaderTotals(&exp, bundle.JobResult)
+		}
+		batches = append(batches, exp)
+	}
+	return batches, nil
+}
+
+// MapHarborSingleDocument maps a standalone Harbor result.json or ATIF trajectory.json file.
+func MapHarborSingleDocument(doc Value, fileStem string, sourcePath *string, observedNanos uint64) ([]ExperimentBatch, error) {
+	if doc.Kind() != KindMap {
+		return nil, fmt.Errorf("%w: Harbor JSON document must be an object", ErrInvalidContainer)
+	}
+	trial := HarborTrialFiles{
+		DirName:       fileStem,
+		RelPath:       ".",
+		ObservedNanos: observedNanos,
+	}
+	if doc.Field("steps").Kind() == KindArray {
+		trial.Trajectory = doc
+	} else {
+		trial.Result = doc
+	}
+	bundle := HarborJobBundle{
+		RootName:      fileStem,
+		ObservedNanos: observedNanos,
+		Trials:        []HarborTrialFiles{trial},
+	}
+	return MapHarborBundle(bundle, sourcePath)
+}
+
+func extractHarborEvaluation(bundle HarborJobBundle) string {
+	for _, src := range []Value{bundle.JobConfig, bundle.JobResult} {
+		if !src.IsRecorded() {
+			continue
+		}
+		if ds := extractDatasetName(src); ds != "" {
+			return ds
+		}
+	}
+	for _, t := range bundle.Trials {
+		for _, src := range []Value{t.Config, t.Result, t.Trajectory.Field("extra", "metadata")} {
+			if ds := extractDatasetName(src); ds != "" {
+				return ds
+			}
+		}
+	}
+	if len(bundle.Trials) == 1 {
+		if tn := OptString(bundle.Trials[0].Result.Field("task_name", "benchmark", "suite")); tn != nil {
+			return *tn
+		}
+	}
+	if strings.TrimSpace(bundle.RootName) != "" {
+		return strings.TrimSpace(bundle.RootName)
+	}
+	return "harbor"
+}
+
+func extractDatasetName(v Value) string {
+	if v.Kind() != KindMap {
+		return ""
+	}
+	if s := OptString(v.Field("dataset_name", "benchmark", "suite", "evaluation")); s != nil {
+		return *s
+	}
+	ds := v.Field("dataset")
+	if s := OptString(ds); s != nil {
+		return *s
+	}
+	if ds.Kind() == KindMap {
+		if s := OptString(ds.Field("name", "id", "dataset_name")); s != nil {
+			return *s
+		}
+	}
+	if datasets, ok := v.Field("datasets").AsArray(); ok && len(datasets) > 0 {
+		if s := OptString(datasets[0]); s != nil {
+			return *s
+		}
+		if s := OptString(datasets[0].Field("name", "id", "path")); s != nil {
+			return *s
+		}
+	}
+	return ""
+}
+
+func extractHarborJobName(bundle HarborJobBundle, fallback string) string {
+	for _, src := range []Value{bundle.JobResult, bundle.JobConfig} {
+		if s := OptString(src.Field("job_name", "name")); s != nil {
+			return *s
+		}
+	}
+	if strings.TrimSpace(bundle.RootName) != "" {
+		return strings.TrimSpace(bundle.RootName)
+	}
+	return fallback
+}
+
+func extractHarborJobID(bundle HarborJobBundle) *string {
+	for _, src := range []Value{bundle.JobResult, bundle.JobConfig} {
+		if id := CleanOptionalID(OptString(src.Field("id", "job_id", "run_id"))); id != nil {
+			return id
+		}
+	}
+	return nil
+}
+
+func extractSingleHarborTrialEvalID(t HarborTrialFiles) *string {
+	if id := CleanOptionalID(OptString(t.Result.Field("id", "trial_id", "trial_name", "run_id"))); id != nil {
+		return id
+	}
+	if id := CleanOptionalID(OptString(t.Trajectory.Field("trajectory_id", "session_id"))); id != nil {
+		return id
+	}
+	return nil
+}
+
+func extractHarborAgentModel(result, config, trajectory Value) (string, string) {
+	var agent, model string
+
+	agentInfo := result.Field("agent_info")
+	if s := OptString(agentInfo.Field("name", "agent_name")); s != nil {
+		agent = *s
+	}
+	if s := OptString(agentInfo.Field("model_info").Field("name", "id")); s != nil {
+		model = *s
+	}
+	if model == "" {
+		if s := OptString(agentInfo.Field("model_name", "model")); s != nil {
+			model = *s
+		}
+	}
+
+	if agent == "" {
+		if s := OptString(result.Field("agent_name")); s != nil {
+			agent = *s
+		} else if s := OptString(result.Field("agent")); s != nil {
+			agent = *s
+		}
+	}
+	if model == "" {
+		if s := OptString(result.Field("model_name", "model")); s != nil {
+			model = *s
+		}
+	}
+
+	cfgAgent := config.Field("agent")
+	if agent == "" {
+		if s := OptString(cfgAgent); s != nil {
+			agent = *s
+		} else if s := OptString(cfgAgent.Field("name", "import_path")); s != nil {
+			agent = *s
+		} else if agents, ok := config.Field("agents").AsArray(); ok && len(agents) > 0 {
+			if s := OptString(agents[0].Field("name")); s != nil {
+				agent = *s
+			}
+		}
+	}
+	if model == "" {
+		if s := OptString(cfgAgent.Field("model_name", "model")); s != nil {
+			model = *s
+		} else if s := OptString(config.Field("model_name", "model")); s != nil {
+			model = *s
+		} else if agents, ok := config.Field("agents").AsArray(); ok && len(agents) > 0 {
+			if s := OptString(agents[0].Field("model_name", "model")); s != nil {
+				model = *s
+			}
+		}
+	}
+
+	trajAgent := trajectory.Field("agent")
+	if agent == "" {
+		if s := OptString(trajAgent); s != nil {
+			agent = *s
+		} else if s := OptString(trajAgent.Field("name")); s != nil {
+			agent = *s
+		}
+	}
+	if model == "" {
+		if s := OptString(trajAgent.Field("model_name", "model")); s != nil {
+			model = *s
+		} else if s := OptString(trajectory.Field("model_name", "model")); s != nil {
+			model = *s
+		}
+	}
+	return agent, model
+}
+
+func extractHarborJobMetadata(jobResult Value) Value {
+	if jobResult.Kind() != KindMap {
+		return Unrecorded()
+	}
+	meta := map[string]Value{}
+	for _, k := range []string{"stats", "metrics", "n_total_trials", "n_completed_trials", "n_errors", "metadata"} {
+		if v := jobResult.NonNullField(k); v.IsRecorded() {
+			meta[k] = v
+		}
+	}
+	if len(meta) == 0 {
+		return Unrecorded()
+	}
+	return MapValue(meta)
+}
+
+func extractHarborSummaryGrades(jobResult Value) []GradeInput {
+	if jobResult.Kind() != KindMap {
+		return nil
+	}
+	var grades []GradeInput
+	stats := jobResult.Field("stats", "metrics")
+	if m, ok := stats.AsMap(); ok {
+		keys := sortedMapKeys(m)
+		for _, k := range keys {
+			val := m[k]
+			if score := OptFloat64(val); score != nil && !math.IsNaN(*score) && !math.IsInf(*score, 0) {
+				name := k
+				grades = append(grades, GradeInput{
+					Name:  &name,
+					Score: score,
+				})
+			}
+		}
+	}
+	if meanReward := OptFloat64(jobResult.Field("mean_reward", "pass_rate", "accuracy")); meanReward != nil {
+		name := "mean_reward"
+		grades = append(grades, GradeInput{
+			Name:  &name,
+			Score: meanReward,
+		})
+	}
+	return grades
+}
+
+func applyHarborHeaderTotals(exp *ExperimentBatch, jobResult Value) {
+	if jobResult.Kind() != KindMap {
+		return
+	}
+	exp.InputTokens = OptUint64(jobResult.Field("n_input_tokens", "input_tokens", "total_input_tokens"))
+	exp.OutputTokens = OptUint64(jobResult.Field("n_output_tokens", "output_tokens", "total_output_tokens"))
+	exp.TotalTokens = OptUint64(jobResult.Field("n_total_tokens", "total_tokens"))
+	cost, currency := extractHarborCost(jobResult)
+	exp.Cost = cost
+	exp.CostCurrency = currency
+	exp.TraceID = OptString(jobResult.Field("trace_id", "otel_trace_id"))
+	exp.SpanIDHex, exp.SpanID = extractSpanLink(jobResult.Field("span_id", "otel_span_id"))
+}
+
+func extractHarborTiming(v Value) (*uint64, *uint64, *uint64) {
+	if v.Kind() != KindMap {
+		return nil, nil, nil
+	}
+	start := ParseTimestampNanos(v.Field("started_at", "start_time", "created_at"))
+	end := ParseTimestampNanos(v.Field("finished_at", "completed_at", "end_time"))
+	dur := OptUint64(v.Field("duration_ns"))
+	if dur == nil {
+		dur = ParseMillisToNanos(v.Field("duration_ms", "latency_ms"))
+	}
+	if dur == nil {
+		dur = ParseSecondsToNanos(v.Field("duration_sec", "duration_s", "duration"))
+	}
+	if dur == nil {
+		dur = ComputeDuration(start, end)
+	}
+	return start, end, dur
+}
+
+func extractHarborCost(v Value) (*float64, *string) {
+	if v.Kind() != KindMap {
+		return nil, nil
+	}
+	if usd := v.NonNullField("cost_usd", "total_cost_usd"); usd.IsRecorded() {
+		if c := OptFloat64(usd); c != nil {
+			curr := "USD"
+			return c, &curr
+		}
+	}
+	if raw := v.NonNullField("cost", "total_cost"); raw.IsRecorded() {
+		if c := OptFloat64(raw); c != nil {
+			curr := OptString(v.Field("cost_currency", "currency"))
+			return c, curr
+		}
+	}
+	return nil, nil
+}
+
+func mapHarborTrial(trial HarborTrialFiles, ordinal uint64) ResultInput {
+	res := trial.Result
+	cfg := trial.Config
+	traj := trial.Trajectory
+
+	taskName := OptString(res.Field("task_name", "task_id", "problem_id"))
+	if taskName == nil {
+		taskName = OptString(cfg.Field("task_name", "task_id", "problem_id"))
+	}
+	if taskName == nil {
+		taskName = OptString(traj.Field("extra", "metadata").Field("task_name", "task_id", "problem_id"))
+	}
+	if taskName == nil && strings.TrimSpace(trial.DirName) != "" {
+		stripped := stripHarborTrialSuffix(trial.DirName)
+		if stripped != "" {
+			taskName = &stripped
+		}
+	}
+
+	inputVal := firstRecorded(
+		res.NonNullField("instruction", "prompt", "input", "task_instruction"),
+		cfg.NonNullField("instruction", "prompt", "input", "task_instruction"),
+		extractFirstATIFUserPrompt(traj),
+	)
+	targetVal := firstRecorded(
+		res.NonNullField("target", "expected", "ground_truth"),
+		cfg.NonNullField("target", "expected", "ground_truth"),
+	)
+	caseMeta := extractHarborCaseMetadata(res, cfg, traj)
+
+	caseInput := CaseInput{
+		SourceCaseID: CleanOptionalID(taskName),
+		Name:         taskName,
+		Input:        inputVal,
+		Target:       targetVal,
+		Metadata:     caseMeta,
+	}
+
+	sourceResultID := CleanOptionalID(OptString(res.Field("trial_name", "trial_id", "id")))
+	if sourceResultID == nil {
+		sourceResultID = CleanOptionalID(OptString(traj.Field("trajectory_id", "session_id")))
+	}
+	if sourceResultID == nil && trial.RelPath != "." && trial.RelPath != "" {
+		rel := trial.RelPath
+		sourceResultID = &rel
+	}
+
+	repeatIdx := OptUint64(res.Field("trial_index", "repeat_index", "attempt", "n_attempt"))
+	if repeatIdx == nil {
+		if epoch := OptUint64(res.Field("epoch")); epoch != nil && *epoch >= 1 {
+			r := *epoch - 1
+			repeatIdx = &r
+		}
+	}
+
+	agentRes := res.Field("agent_result")
+	finalMetrics := traj.Field("final_metrics", "metrics")
+
+	inTokens := firstUint64(
+		agentRes.Field("n_input_tokens", "input_tokens", "prompt_tokens"),
+		res.Field("n_input_tokens", "input_tokens", "prompt_tokens"),
+		finalMetrics.Field("total_prompt_tokens", "prompt_tokens", "input_tokens"),
+	)
+	outTokens := firstUint64(
+		agentRes.Field("n_output_tokens", "output_tokens", "completion_tokens"),
+		res.Field("n_output_tokens", "output_tokens", "completion_tokens"),
+		finalMetrics.Field("total_completion_tokens", "completion_tokens", "output_tokens"),
+	)
+	totalTokens := firstUint64(
+		agentRes.Field("n_total_tokens", "total_tokens"),
+		res.Field("n_total_tokens", "total_tokens"),
+		finalMetrics.Field("total_tokens"),
+	)
+
+	cost, costCurrency := extractHarborCost(agentRes)
+	if cost == nil {
+		cost, costCurrency = extractHarborCost(res)
+	}
+	if cost == nil {
+		cost, costCurrency = extractHarborCost(finalMetrics)
+	}
+
+	steps, trajFirstTS, trajLastTS, lastAgentMsg := mapATIFTrajectorySteps(traj)
+
+	start, end, dur := extractHarborTiming(res)
+	if start == nil {
+		start, _, _ = extractHarborTiming(agentRes)
+	}
+	if start == nil {
+		start = trajFirstTS
+	}
+	if end == nil {
+		_, end, _ = extractHarborTiming(agentRes)
+	}
+	if end == nil {
+		end = trajLastTS
+	}
+	if dur == nil {
+		dur = ComputeDuration(start, end)
+	}
+
+	outputVal := firstRecorded(
+		agentRes.NonNullField("output", "final_output", "response", "answer"),
+		res.NonNullField("output", "final_output", "response", "answer"),
+		lastAgentMsg,
+	)
+
+	grades := extractHarborTrialGrades(res, trial.RewardJSON, trial.RewardText)
+	status, errMsg := extractHarborStatusAndError(res, agentRes, grades)
+
+	traceID := firstString(
+		res.Field("trace_id", "otel_trace_id"),
+		agentRes.Field("trace_id", "otel_trace_id"),
+		traj.Field("trace_id", "otel_trace_id"),
+		traj.Field("extra", "metadata").Field("trace_id", "otel_trace_id"),
+	)
+	spanHex, spanNum := extractSpanLink(firstRecorded(
+		res.NonNullField("span_id", "otel_span_id"),
+		agentRes.NonNullField("span_id", "otel_span_id"),
+		traj.NonNullField("span_id", "otel_span_id"),
+		traj.Field("extra", "metadata").NonNullField("span_id", "otel_span_id"),
+	))
+
+	extrasMap := map[string]Value{}
+	for _, k := range []string{"agent_execution", "verifier_execution", "environment_setup", "exception_info"} {
+		if v := res.NonNullField(k); v.IsRecorded() {
+			extrasMap[k] = v
+		}
+	}
+	if v := agentRes.NonNullField("n_cache_tokens", "cache_tokens", "metadata"); v.IsRecorded() {
+		extrasMap["agent_metadata"] = v
+	}
+	var extras Value
+	if len(extrasMap) > 0 {
+		extras = MapValue(extrasMap)
+	}
+
+	var obsPtr *uint64
+	if end != nil {
+		obsPtr = end
+	} else if trial.ObservedNanos > 0 {
+		obs := trial.ObservedNanos
+		obsPtr = &obs
+	}
+
+	ord := ordinal
+	return ResultInput{
+		Case:              caseInput,
+		SourceResultID:    sourceResultID,
+		RepeatIndex:       repeatIdx,
+		Ordinal:           &ord,
+		Status:            status,
+		ErrorMessage:      errMsg,
+		Output:            outputVal,
+		ObservedTimestamp: obsPtr,
+		StartTime:         start,
+		EndTime:           end,
+		Duration:          dur,
+		InputTokens:       inTokens,
+		OutputTokens:      outTokens,
+		TotalTokens:       totalTokens,
+		Cost:              cost,
+		CostCurrency:      costCurrency,
+		TraceID:           traceID,
+		SpanIDHex:         spanHex,
+		SpanID:            spanNum,
+		Extras:            extras,
+		Grades:            grades,
+		Steps:             steps,
+	}
+}
+
+func stripHarborTrialSuffix(dirName string) string {
+	trimmed := strings.TrimSpace(dirName)
+	if idx := strings.LastIndex(trimmed, "__"); idx > 0 {
+		return trimmed[:idx]
+	}
+	return trimmed
+}
+
+func extractHarborCaseMetadata(res, cfg, traj Value) Value {
+	meta := map[string]Value{}
+	for _, src := range []Value{cfg, res, traj.Field("extra", "metadata")} {
+		if src.Kind() != KindMap {
+			continue
+		}
+		for _, k := range []string{"difficulty", "category", "domain", "tags", "environment", "task_metadata", "orca_category"} {
+			if v := src.NonNullField(k); v.IsRecorded() {
+				if _, exists := meta[k]; !exists {
+					meta[k] = v
+				}
+			}
+		}
+	}
+	if len(meta) == 0 {
+		return Unrecorded()
+	}
+	return MapValue(meta)
+}
+
+func extractHarborStatusAndError(res, agentRes Value, grades []GradeInput) (*string, *string) {
+	var errMsg *string
+	exc := res.NonNullField("exception_info")
+	if exc.Kind() == KindMap {
+		errMsg = firstString(
+			exc.Field("exception_message", "message", "error"),
+			exc.Field("exception_type", "type"),
+		)
+	} else if s := OptString(exc); s != nil {
+		errMsg = s
+	}
+	if errMsg == nil {
+		errMsg = firstString(
+			res.Field("error", "error_message"),
+			agentRes.Field("error", "error_message"),
+		)
+	}
+
+	explicitStatus := OptString(res.Field("status"))
+	if errMsg != nil {
+		if explicitStatus != nil {
+			return explicitStatus, errMsg
+		}
+		st := "error"
+		return &st, errMsg
+	}
+	if explicitStatus != nil {
+		return explicitStatus, nil
+	}
+	for _, g := range grades {
+		if g.Passed != nil {
+			if *g.Passed {
+				st := "passed"
+				return &st, nil
+			}
+			st := "failed"
+			return &st, nil
+		}
+	}
+	st := "completed"
+	return &st, nil
+}
+
+func extractHarborTrialGrades(res, rewardJSON Value, rewardText *string) []GradeInput {
+	var grades []GradeInput
+	seen := map[string]bool{}
+	grader := "verifier"
+
+	verifier := res.Field("verifier_result")
+	explanation := OptString(verifier.Field("explanation", "reason", "output"))
+
+	appendMetricMap := func(m map[string]Value) {
+		for _, k := range sortedMapKeys(m) {
+			if seen[k] {
+				continue
+			}
+			g, ok := harborValueToGrade(k, grader, m[k], explanation)
+			if ok {
+				seen[k] = true
+				grades = append(grades, g)
+			}
+		}
+	}
+
+	if rewardsMap, ok := verifier.Field("rewards").AsMap(); ok {
+		appendMetricMap(rewardsMap)
+	}
+	if !seen["reward"] {
+		if g, ok := harborValueToGrade("reward", grader, verifier.NonNullField("reward", "score"), explanation); ok {
+			seen["reward"] = true
+			grades = append(grades, g)
+		}
+	}
+	if rewardsMap, ok := res.Field("rewards").AsMap(); ok {
+		appendMetricMap(rewardsMap)
+	}
+	if !seen["reward"] {
+		if g, ok := harborValueToGrade("reward", grader, res.NonNullField("reward", "score"), explanation); ok {
+			seen["reward"] = true
+			grades = append(grades, g)
+		}
+	}
+
+	if rewardJSON.IsRecorded() && rewardJSON.Kind() != KindNull {
+		if m, ok := rewardJSON.AsMap(); ok {
+			// Check if reward.json is itself a single grade object {"reward": 1.0, "explanation": "..."} or metric dictionary.
+			rewExp := OptString(m["explanation"])
+			if rewExp == nil {
+				rewExp = explanation
+			}
+			for _, k := range sortedMapKeys(m) {
+				if k == "explanation" || k == "reason" || k == "metadata" || seen[k] {
+					continue
+				}
+				if g, ok := harborValueToGrade(k, grader, m[k], rewExp); ok {
+					seen[k] = true
+					grades = append(grades, g)
+				}
+			}
+		} else if !seen["reward"] {
+			if g, ok := harborValueToGrade("reward", grader, rewardJSON, explanation); ok {
+				seen["reward"] = true
+				grades = append(grades, g)
+			}
+		}
+	}
+
+	if rewardText != nil && *rewardText != "" && !seen["reward"] {
+		if parsed, err := strconv.ParseFloat(strings.TrimSpace(*rewardText), 64); err == nil {
+			name := "reward"
+			var passed *bool
+			if parsed == 1.0 {
+				p := true
+				passed = &p
+			} else if parsed == 0.0 {
+				p := false
+				passed = &p
+			}
+			grades = append(grades, GradeInput{
+				Name:        &name,
+				Grader:      &grader,
+				Score:       &parsed,
+				Passed:      passed,
+				Explanation: explanation,
+			})
+		}
+	}
+	return grades
+}
+
+func harborValueToGrade(metricName, defaultGrader string, v Value, fallbackExp *string) (GradeInput, bool) {
+	if !v.IsRecorded() || v.Kind() == KindNull {
+		return GradeInput{}, false
+	}
+	name := metricName
+	grader := defaultGrader
+	if m, ok := v.AsMap(); ok {
+		score := OptFloat64(v.Field("score", "value", "reward"))
+		passed := OptBool(v.Field("passed", "pass", "success"))
+		exp := firstString(v.Field("explanation", "reason"), Value{})
+		if exp == nil {
+			exp = fallbackExp
+		}
+		if g := OptString(v.Field("grader")); g != nil {
+			grader = *g
+		}
+		if score == nil && passed == nil {
+			return GradeInput{}, false
+		}
+		extras := copyWithoutKeys(m, "score", "value", "reward", "passed", "pass", "success", "explanation", "reason", "grader")
+		return GradeInput{
+			Name:        &name,
+			Grader:      &grader,
+			Passed:      passed,
+			Score:       score,
+			Explanation: exp,
+			Extras:      extras,
+		}, true
+	}
+	if b, ok := v.AsBool(); ok {
+		return GradeInput{
+			Name:        &name,
+			Grader:      &grader,
+			Passed:      &b,
+			Explanation: fallbackExp,
+		}, true
+	}
+	if f := OptFloat64(v); f != nil {
+		var passed *bool
+		if name == "reward" && (*f == 1.0 || *f == 0.0) {
+			p := *f == 1.0
+			passed = &p
+		}
+		return GradeInput{
+			Name:        &name,
+			Grader:      &grader,
+			Passed:      passed,
+			Score:       f,
+			Explanation: fallbackExp,
+		}, true
+	}
+	return GradeInput{}, false
+}
+
+func extractFirstATIFUserPrompt(traj Value) Value {
+	steps, ok := traj.Field("steps").AsArray()
+	if !ok {
+		return Unrecorded()
+	}
+	for _, step := range steps {
+		src := strings.ToLower(derefTrim(OptString(step.Field("source", "role"))))
+		if src == "user" {
+			if msg := step.NonNullField("message", "content"); msg.IsRecorded() {
+				return msg
+			}
+		}
+	}
+	for _, step := range steps {
+		src := strings.ToLower(derefTrim(OptString(step.Field("source", "role"))))
+		if src == "system" {
+			if msg := step.NonNullField("message", "content"); msg.IsRecorded() {
+				return msg
+			}
+		}
+	}
+	return Unrecorded()
+}
+
+type atifObservationResult struct {
+	output   Value
+	status   *string
+	errMsg   *string
+	extras   Value
+	consumed bool
+}
+
+// mapATIFTrajectorySteps converts ATIF trajectory.json steps (agent turns, tool calls, and observations) into StepInputs.
+func mapATIFTrajectorySteps(traj Value) ([]StepInput, *uint64, *uint64, Value) {
+	rawSteps, ok := traj.Field("steps").AsArray()
+	if !ok || len(rawSteps) == 0 {
+		return nil, nil, nil, Unrecorded()
+	}
+
+	// Pre-index observations keyed by tool_call_id / source_call_id across all steps so
+	// separate environment/tool turns still pair cleanly with their originating tool_call.
+	obsByCallID := map[string]*atifObservationResult{}
+	for _, rawStep := range rawSteps {
+		collectATIFObservationByID(rawStep.Field("observation"), obsByCallID)
+		src := strings.ToLower(derefTrim(OptString(rawStep.Field("source", "role"))))
+		if src == "tool" || src == "environment" {
+			if callID := OptString(rawStep.Field("tool_call_id", "source_call_id")); callID != nil {
+				res := parseATIFSingleObservation(rawStep)
+				obsByCallID[*callID] = &res
+			}
+		}
+	}
+
+	var out []StepInput
+	var firstTS, lastTS *uint64
+	lastAgentMsg := Unrecorded()
+	var nextOrdinal uint64
+
+	for idx, rawStep := range rawSteps {
+		if rawStep.Kind() != KindMap {
+			continue
+		}
+		ts := ParseTimestampNanos(rawStep.Field("timestamp", "started_at", "start_time"))
+		endTS := ParseTimestampNanos(rawStep.Field("finished_at", "end_time"))
+		if ts != nil && (firstTS == nil || *ts < *firstTS) {
+			v := *ts
+			firstTS = &v
+		}
+		stepEnd := endTS
+		if stepEnd == nil {
+			stepEnd = ts
+		}
+		if stepEnd != nil && (lastTS == nil || *stepEnd > *lastTS) {
+			v := *stepEnd
+			lastTS = &v
+		}
+
+		src := strings.ToLower(derefTrim(OptString(rawStep.Field("source", "role"))))
+		if src == "user" || src == "system" {
+			continue
+		}
+
+		stepIDVal := rawStep.Field("step_id", "id")
+		var stepIDStr *string
+		if s := OptString(stepIDVal); s != nil {
+			stepIDStr = s
+		} else if i, isInt := stepIDVal.AsInt64(); isInt {
+			formatted := fmt.Sprintf("step_%d", i)
+			stepIDStr = &formatted
+		}
+
+		msg := rawStep.NonNullField("message", "content")
+		reasoning := rawStep.NonNullField("reasoning_content", "thought", "reasoning")
+		metrics := rawStep.Field("metrics", "usage")
+		toolCalls, hasToolCalls := rawStep.Field("tool_calls").AsArray()
+		localObs := parseATIFLocalObservations(rawStep.Field("observation"))
+
+		isAgentTurn := src == "agent" || src == "assistant" || src == "model" ||
+			(src == "" && (msg.IsRecorded() || reasoning.IsRecorded() || metrics.IsRecorded()))
+
+		if isAgentTurn && msg.IsRecorded() {
+			lastAgentMsg = msg
+		}
+
+		if isAgentTurn && (msg.IsRecorded() || reasoning.IsRecorded() || metrics.IsRecorded() || !hasToolCalls) {
+			ord := nextOrdinal
+			nextOrdinal++
+			kind := "model"
+			name := OptString(rawStep.Field("model_name", "model"))
+			if name == nil {
+				n := "agent_turn"
+				name = &n
+			}
+			inTok := OptUint64(metrics.Field("prompt_tokens", "input_tokens", "n_input_tokens"))
+			outTok := OptUint64(metrics.Field("completion_tokens", "output_tokens", "n_output_tokens"))
+			totTok := OptUint64(metrics.Field("total_tokens", "n_total_tokens"))
+			cost, curr := extractHarborCost(metrics)
+			dur := ParseMillisToNanos(metrics.Field("latency_ms", "duration_ms"))
+			if dur == nil {
+				dur = ParseSecondsToNanos(metrics.Field("duration_sec", "duration_s"))
+			}
+			if dur == nil {
+				dur = ComputeDuration(ts, endTS)
+			}
+
+			extrasMap := map[string]Value{}
+			if reasoning.IsRecorded() {
+				extrasMap["reasoning_content"] = reasoning
+			}
+			if cached := metrics.NonNullField("cached_tokens", "cache_read_tokens"); cached.IsRecorded() {
+				extrasMap["cached_tokens"] = cached
+			}
+			if extra := rawStep.NonNullField("extra"); extra.IsRecorded() {
+				extrasMap["extra"] = extra
+			}
+			var stepExtras Value
+			if len(extrasMap) > 0 {
+				stepExtras = MapValue(extrasMap)
+			}
+
+			traceID := OptString(rawStep.Field("trace_id"))
+			spanHex, spanNum := extractSpanLink(rawStep.Field("span_id"))
+
+			out = append(out, StepInput{
+				SourceStepID:      stepIDStr,
+				Ordinal:           &ord,
+				Kind:              &kind,
+				Name:              name,
+				Output:            msg,
+				ObservedTimestamp: ts,
+				StartTime:         ts,
+				EndTime:           endTS,
+				Duration:          dur,
+				InputTokens:       inTok,
+				OutputTokens:      outTok,
+				TotalTokens:       totTok,
+				Cost:              cost,
+				CostCurrency:      curr,
+				TraceID:           traceID,
+				SpanIDHex:         spanHex,
+				SpanID:            spanNum,
+				Extras:            stepExtras,
+			})
+		}
+
+		if hasToolCalls && len(toolCalls) > 0 {
+			for tcIdx, tc := range toolCalls {
+				ord := nextOrdinal
+				nextOrdinal++
+				kind := "tool"
+				callID := CleanOptionalID(OptString(tc.Field("tool_call_id", "id")))
+				fnObj := tc.Field("function")
+				toolName := firstString(
+					tc.Field("function_name", "name", "tool"),
+					fnObj.Field("name"),
+				)
+				args := firstRecorded(
+					tc.NonNullField("arguments", "input", "args"),
+					fnObj.NonNullField("arguments", "input"),
+				)
+
+				var matched *atifObservationResult
+				if callID != nil {
+					if byID, found := obsByCallID[*callID]; found {
+						byID.consumed = true
+						matched = byID
+					}
+				}
+				if matched == nil && tcIdx < len(localObs) && !localObs[tcIdx].consumed {
+					localObs[tcIdx].consumed = true
+					matched = &localObs[tcIdx]
+				}
+
+				step := StepInput{
+					SourceStepID:      callID,
+					Ordinal:           &ord,
+					Kind:              &kind,
+					Name:              toolName,
+					Input:             args,
+					ObservedTimestamp: ts,
+					StartTime:         ts,
+				}
+				if matched != nil {
+					step.Output = matched.output
+					step.Status = matched.status
+					step.ErrorMessage = matched.errMsg
+					step.Extras = matched.extras
+				}
+				out = append(out, step)
+			}
+			continue
+		}
+
+		// Standalone observation or environment feedback turn not already consumed by tool_call_id.
+		if src == "environment" || src == "tool" || rawStep.Field("observation").IsRecorded() {
+			if callID := OptString(rawStep.Field("tool_call_id", "source_call_id")); callID != nil {
+				if byID, found := obsByCallID[*callID]; found && byID.consumed {
+					continue
+				}
+			}
+			allConsumed := len(localObs) > 0
+			for _, lo := range localObs {
+				if !lo.consumed {
+					allConsumed = false
+					break
+				}
+			}
+			if allConsumed {
+				continue
+			}
+			obs := parseATIFSingleObservation(rawStep)
+			if obs.output.IsRecorded() || obs.errMsg != nil {
+				ord := nextOrdinal
+				nextOrdinal++
+				kind := "observation"
+				name := OptString(rawStep.Field("name", "tool_name"))
+				if name == nil {
+					n := fmt.Sprintf("observation_%d", idx+1)
+					name = &n
+				}
+				out = append(out, StepInput{
+					SourceStepID:      stepIDStr,
+					Ordinal:           &ord,
+					Kind:              &kind,
+					Name:              name,
+					Status:            obs.status,
+					ErrorMessage:      obs.errMsg,
+					Output:            obs.output,
+					ObservedTimestamp: ts,
+					StartTime:         ts,
+					Extras:            obs.extras,
+				})
+			}
+		}
+	}
+	return out, firstTS, lastTS, lastAgentMsg
+}
+
+func collectATIFObservationByID(obsVal Value, dest map[string]*atifObservationResult) {
+	if obsVal.Kind() != KindMap {
+		return
+	}
+	if results, ok := obsVal.Field("results").AsArray(); ok {
+		for _, item := range results {
+			if id := OptString(item.Field("source_call_id", "tool_call_id", "id")); id != nil {
+				parsed := parseATIFSingleObservation(item)
+				dest[*id] = &parsed
+			}
+		}
+	} else if id := OptString(obsVal.Field("source_call_id", "tool_call_id", "id")); id != nil {
+		parsed := parseATIFSingleObservation(obsVal)
+		dest[*id] = &parsed
+	}
+}
+
+func parseATIFLocalObservations(obsVal Value) []atifObservationResult {
+	if !obsVal.IsRecorded() || obsVal.Kind() == KindNull {
+		return nil
+	}
+	if results, ok := obsVal.Field("results").AsArray(); ok {
+		out := make([]atifObservationResult, 0, len(results))
+		for _, item := range results {
+			out = append(out, parseATIFSingleObservation(item))
+		}
+		return out
+	}
+	return []atifObservationResult{parseATIFSingleObservation(obsVal)}
+}
+
+func parseATIFSingleObservation(v Value) atifObservationResult {
+	if v.Kind() != KindMap {
+		return atifObservationResult{output: v}
+	}
+	if nested := v.NonNullField("observation"); nested.IsRecorded() && !v.Field("content", "output", "stdout").IsRecorded() {
+		local := parseATIFLocalObservations(nested)
+		if len(local) > 0 {
+			return local[0]
+		}
+	}
+	output := firstRecorded(
+		v.NonNullField("content", "output", "result", "message", "stdout"),
+	)
+	var status, errMsg *string
+	if isErr := OptBool(v.Field("is_error")); isErr != nil {
+		if *isErr {
+			st := "error"
+			status = &st
+			errMsg = firstString(v.Field("error", "stderr", "content", "output"))
+		} else {
+			st := "ok"
+			status = &st
+		}
+	}
+	if exitCode, hasExit := v.Field("exit_code", "returncode").AsInt64(); hasExit {
+		if exitCode != 0 {
+			st := "error"
+			status = &st
+			if errMsg == nil {
+				errMsg = OptString(v.Field("stderr", "error"))
+			}
+		} else if status == nil {
+			st := "ok"
+			status = &st
+		}
+	}
+	if errMsg == nil {
+		if e := OptString(v.Field("error", "error_message")); e != nil {
+			errMsg = e
+			if status == nil {
+				st := "error"
+				status = &st
+			}
+		}
+	}
+	extras := copyWithoutKeys(
+		mustAsMap(v),
+		"source_call_id", "tool_call_id", "id", "content", "output", "result", "message", "is_error", "error", "error_message",
+	)
+	return atifObservationResult{
+		output: output,
+		status: status,
+		errMsg: errMsg,
+		extras: extras,
+	}
+}
+
+func optNonEmpty(s string) *string {
+	t := strings.TrimSpace(s)
+	if t == "" {
+		return nil
+	}
+	return &t
+}
+
+func firstRecorded(vals ...Value) Value {
+	for _, v := range vals {
+		if v.IsRecorded() && v.Kind() != KindNull {
+			return v
+		}
+	}
+	return Unrecorded()
+}
+
+func firstString(vals ...Value) *string {
+	for _, v := range vals {
+		if s := OptString(v); s != nil {
+			return s
+		}
+	}
+	return nil
+}
+
+func firstUint64(vals ...Value) *uint64 {
+	for _, v := range vals {
+		if u := OptUint64(v); u != nil {
+			return u
+		}
+	}
+	return nil
+}
+
+func extractSpanLink(v Value) (*string, *uint64) {
+	if !v.IsRecorded() || v.Kind() == KindNull {
+		return nil, nil
+	}
+	if s := OptString(v); s != nil {
+		return s, nil
+	}
+	if u := OptUint64(v); u != nil {
+		return nil, u
+	}
+	return nil, nil
+}
+
+func sortedMapKeys(m map[string]Value) []string {
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	return keys
+}
+
+func mustAsMap(v Value) map[string]Value {
+	if m, ok := v.AsMap(); ok {
+		return m
+	}
+	return nil
+}
+
+func copyWithoutKeys(m map[string]Value, excluded ...string) Value {
+	if len(m) == 0 {
+		return Unrecorded()
+	}
+	skip := make(map[string]bool, len(excluded))
+	for _, k := range excluded {
+		skip[k] = true
+	}
+	out := map[string]Value{}
+	for k, v := range m {
+		if skip[k] || !v.IsRecorded() {
+			continue
+		}
+		out[k] = v
+	}
+	if len(out) == 0 {
+		return Unrecorded()
+	}
+	return MapValue(out)
+}
