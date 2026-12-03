@@ -35,7 +35,7 @@ func newImportCommand(client *http.Client) *cobra.Command {
 				if err := cmd.Context().Err(); err != nil {
 					return err
 				}
-				accepted, issues, err := importOTLPFile(cmd.Context(), client, resolvedEndpoint, path)
+				accepted, issues, err := importSinglePath(cmd.Context(), client, resolvedEndpoint, path)
 				if err != nil {
 					if cmd.Context().Err() != nil {
 						return cmd.Context().Err()

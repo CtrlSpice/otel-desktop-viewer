@@ -1,0 +1,103 @@
+//go:build evals
+
+package cli
+
+import (
+	"archive/zip"
+	"bytes"
+	"io"
+	"net/http"
+	"os"
+	"path/filepath"
+	"testing"
+
+	"github.com/klauspost/compress/zstd"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+func TestCLIUnifiedImportAutoDetectsOTLPFilesEvalsFilesAndHarborFolders(t *testing.T) {
+	t.Parallel()
+	viewer, _ := startCLIImportIntegration(t)
+	tmp := t.TempDir()
+
+	// 1. OTLP trace JSON file -> routed to OTLP HTTP /v1/traces.
+	otlpPath := filepath.Join(tmp, "traces.json")
+	require.NoError(t, os.WriteFile(otlpPath, []byte(`{
+		"resourceSpans": [{
+			"scopeSpans": [{
+				"spans": [{
+					"traceId": "0102030405060708090a0b0c0d0e0f10",
+					"spanId": "0000000000000001",
+					"name": "unified-cli-span",
+					"startTimeUnixNano": "1000",
+					"endTimeUnixNano": "2000"
+				}]
+			}]
+		}]
+	}`), 0o600))
+
+	// 2. Promptfoo JSON file -> routed to POST /api/evals/import.
+	promptfooPath := filepath.Join(tmp, "promptfoo.json")
+	require.NoError(t, os.WriteFile(promptfooPath, []byte(`{
+		"evalId": "cli-pf-1",
+		"config": {"description": "CLI Promptfoo Suite"},
+		"results": {
+			"version": 3,
+			"results": [{
+				"id": "pf-row-1",
+				"provider": {"id": "openai:gpt-4o"},
+				"vars": {"q": "2+2"},
+				"response": {"output": "4"},
+				"cost": 0.001,
+				"success": true,
+				"score": 1
+			}]
+		}
+	}`), 0o600))
+
+	// 3. Inspect .eval Zstd archive -> routed to POST /api/evals/import.
+	inspectPath := filepath.Join(tmp, "inspect-cli.eval")
+	var zbuf bytes.Buffer
+	zw := zip.NewWriter(&zbuf)
+	zw.RegisterCompressor(93, func(out io.Writer) (io.WriteCloser, error) {
+		return zstd.NewWriter(out)
+	})
+	hw, err := zw.CreateHeader(&zip.FileHeader{Name: "header.json", Method: 93})
+	require.NoError(t, err)
+	_, err = hw.Write([]byte(`{"version":2,"status":"success","eval":{"eval_id":"cli-ins-1","task":"cli-inspect-task","model":"openai/gpt-4.1"}}`))
+	require.NoError(t, err)
+	sw, err := zw.CreateHeader(&zip.FileHeader{Name: "samples/1_epoch_1.json", Method: 93})
+	require.NoError(t, err)
+	_, err = sw.Write([]byte(`{"id":1,"epoch":1,"input":"hello","target":"world","output":{"completion":"world"},"scores":{"match":{"value":"C"}}}`))
+	require.NoError(t, err)
+	require.NoError(t, zw.Close())
+	require.NoError(t, os.WriteFile(inspectPath, zbuf.Bytes(), 0o600))
+
+	// 4. Harbor multi-trial folder -> routed to POST /api/evals/import multipart directory upload.
+	harborDir := filepath.Join(tmp, "harbor-cli-job")
+	trialDir := filepath.Join(harborDir, "fix-cli__t1")
+	require.NoError(t, os.MkdirAll(filepath.Join(trialDir, "verifier"), 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(harborDir, "config.json"), []byte(`{
+		"job_id": "cli-hb-1",
+		"dataset_name": "terminal-bench",
+		"agent": {"name": "codex", "model_name": "openai/gpt-5"}
+	}`), 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(trialDir, "result.json"), []byte(`{
+		"task_name": "fix-cli",
+		"trial_name": "fix-cli__t1",
+		"agent_result": {"output": "patched"}
+	}`), 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(trialDir, "verifier", "reward.txt"), []byte("1.0\n"), 0o600))
+
+	output := runImportIntegrationCLI(t, viewer, otlpPath, promptfooPath, inspectPath, harborDir)
+	assert.Contains(t, output, "Received")
+
+	_, spanRes, err := requestQuery(t.Context(), http.DefaultClient, viewer, "select count(*)::varchar from spans where name = 'unified-cli-span'", 1)
+	require.NoError(t, err)
+	assert.Equal(t, "1", spanRes.Rows[0][0])
+
+	_, evalRes, err := requestQuery(t.Context(), http.DefaultClient, viewer, "select count(*)::varchar from eval_experiments", 1)
+	require.NoError(t, err)
+	assert.Equal(t, "3", evalRes.Rows[0][0])
+}

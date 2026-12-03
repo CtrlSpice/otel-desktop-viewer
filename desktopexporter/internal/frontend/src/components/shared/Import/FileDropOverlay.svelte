@@ -1,8 +1,19 @@
 <script lang="ts">
   import { FileImportIcon } from '@hugeicons/core-free-icons'
   import { HugeiconsIcon } from '@hugeicons/svelte'
+  import {
+    extractDroppedEntries,
+    readDroppedEntries,
+    type DroppedFolder,
+  } from '@/services/files/evals-file-import'
 
-  let { onFiles }: { onFiles: (files: File[]) => void } = $props()
+  let {
+    onFiles,
+    onFolders,
+  }: {
+    onFiles: (files: File[]) => void
+    onFolders?: (folders: DroppedFolder[]) => void
+  } = $props()
   let dragging = $state(false)
   let dragDepth = 0
 
@@ -38,6 +49,21 @@
     event.preventDefault()
     reset()
     const files = Array.from(event.dataTransfer?.files ?? [])
+    if (__EVALS_BUILT__ && onFolders) {
+      const snapshot = extractDroppedEntries(event.dataTransfer)
+      if (snapshot) {
+        void readDroppedEntries(snapshot).then(
+          resolved => {
+            if (resolved.files.length > 0) onFiles(resolved.files)
+            if (resolved.folders.length > 0) onFolders(resolved.folders)
+          },
+          () => {
+            if (files.length > 0) onFiles(files)
+          }
+        )
+        return
+      }
+    }
     if (files.length > 0) onFiles(files)
   }
 </script>

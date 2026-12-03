@@ -65,4 +65,97 @@ describe('FileDropOverlay', () => {
     })
     expect(onFiles).not.toHaveBeenCalled()
   })
+
+  it.runIf(__EVALS_BUILT__)(
+    'traverses dropped Harbor folders via webkitGetAsEntry when Evals is built',
+    async () => {
+      const onFiles = vi.fn()
+      const onFolders = vi.fn()
+      render(FileDropOverlay, { onFiles, onFolders })
+
+      const rewardFile = new File(['1.0\n'], 'reward.txt')
+      const resultFile = new File(['{"task_name":"orca-1"}'], 'result.json')
+
+      const verifierDir = {
+        isFile: false,
+        isDirectory: true,
+        name: 'verifier',
+        createReader() {
+          let read = false
+          return {
+            readEntries(cb: (entries: unknown[]) => void) {
+              if (read) {
+                cb([])
+                return
+              }
+              read = true
+              cb([
+                {
+                  isFile: true,
+                  isDirectory: false,
+                  name: 'reward.txt',
+                  file: (resolve: (f: File) => void) => resolve(rewardFile),
+                },
+              ])
+            },
+          }
+        },
+      }
+
+      const rootDir = {
+        isFile: false,
+        isDirectory: true,
+        name: 'trial-orca-1',
+        createReader() {
+          let step = 0
+          return {
+            readEntries(cb: (entries: unknown[]) => void) {
+              step++
+              if (step === 1) {
+                cb([
+                  {
+                    isFile: true,
+                    isDirectory: false,
+                    name: 'result.json',
+                    file: (resolve: (f: File) => void) => resolve(resultFile),
+                  },
+                  verifierDir,
+                ])
+              } else {
+                cb([])
+              }
+            },
+          }
+        },
+      }
+
+      const drop = new Event('drop', { cancelable: true })
+      Object.defineProperty(drop, 'dataTransfer', {
+        value: {
+          types: ['Files'],
+          files: [],
+          items: [
+            {
+              kind: 'file',
+              webkitGetAsEntry: () => rootDir,
+            },
+          ],
+        },
+      })
+      await fireEvent(window, drop)
+      await vi.waitFor(() => expect(onFolders).toHaveBeenCalledOnce())
+      expect(onFolders.mock.calls[0]?.[0]).toEqual([
+        {
+          name: 'trial-orca-1',
+          files: [
+            { relativePath: 'trial-orca-1/result.json', file: resultFile },
+            {
+              relativePath: 'trial-orca-1/verifier/reward.txt',
+              file: rewardFile,
+            },
+          ],
+        },
+      ])
+    }
+  )
 })
