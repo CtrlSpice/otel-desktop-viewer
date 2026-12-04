@@ -167,18 +167,22 @@ func discoveryPlanFor(raw json.RawMessage, native bool) (*discoveryPlan, error) 
 		search = "concat(json_extract_string(entry, '$.serviceNamespace'), ' ', json_extract_string(entry, '$.serviceName'))"
 		order = "json_extract_string(entry, '$.serviceNamespace'), json_extract_string(entry, '$.serviceName'), json_extract_string(entry, '$.serviceIdentity')"
 	case "keys", "values":
-		records, err := builder.RecordsFrom(options.Signal, options.OwnerType, query)
-		if err != nil {
-			return nil, fmt.Errorf("%v: %w", err, jsonrpc2.ErrInvalidParams)
-		}
 		location := discovery.Location{Signal: options.Signal, OwnerType: options.OwnerType}
 		if options.Kind == "keys" {
+			records, err := builder.KeyRecordsFrom(options.Signal, options.OwnerType, query)
+			if err != nil {
+				return nil, fmt.Errorf("%v: %w", err, jsonrpc2.ErrInvalidParams)
+			}
 			statement = builder.Keys(query, location, records)
 			search = "json_extract_string(entry, '$.key')"
 			order = "json_extract_string(entry, '$.key'), json_extract_string(entry, '$.kind')"
 		} else {
 			if options.Key == nil {
 				return nil, jsonrpc2.ErrInvalidParams
+			}
+			records, err := builder.ValueRecordsFrom(options.Signal, options.OwnerType, query)
+			if err != nil {
+				return nil, fmt.Errorf("%v: %w", err, jsonrpc2.ErrInvalidParams)
 			}
 			statement = builder.Values(query, location, records, *options.Key)
 			search = "json_extract(entry, '$.value')::varchar"

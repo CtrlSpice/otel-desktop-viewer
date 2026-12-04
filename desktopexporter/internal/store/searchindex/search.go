@@ -27,6 +27,7 @@ func BuildSearchSQL(node *search.QueryNode, mapper search.FieldMapper, timeCondi
 		return cte, where, args, nil
 	}
 	var hits []rawHit
+	allLeavesIndexed := true
 	textMapper := func(q *search.Query, params *[]search.NamedParam) (string, error) {
 		if q.FieldOperator != "CONTAINS" && q.FieldOperator != "NOT CONTAINS" {
 			return "", fmt.Errorf("untargeted text supports CONTAINS and NOT CONTAINS: %w", search.ErrInvalidQuery)
@@ -52,6 +53,7 @@ func BuildSearchSQL(node *search.QueryNode, mapper search.FieldMapper, timeCondi
 			positivePredicate = "(" + strings.Join(conditions, " and ") + ")"
 		}
 		if q.FieldOperator == "NOT CONTAINS" {
+			allLeavesIndexed = false
 			negScope := strings.ReplaceAll(scope, "search_record.", "search_neg.")
 			negPredicate := strings.ReplaceAll(positivePredicate, "search_record.", "search_neg.")
 			return "not exists(select 1 from search_candidates search_neg where (" + negScope + ") and (" + negPredicate + "))", nil
@@ -66,13 +68,22 @@ func BuildSearchSQL(node *search.QueryNode, mapper search.FieldMapper, timeCondi
 		if err != nil {
 			return nil, err
 		}
-		return nativeOwnerHits(signal, expressions, q, params, &hits)
+		resolved, err := nativeOwnerHits(signal, expressions, q, params, &hits)
+		if err != nil {
+			return nil, err
+		}
+		for _, e := range resolved {
+			if !strings.HasPrefix(e.ConditionSQL, "search_record.id in(") {
+				allLeavesIndexed = false
+			}
+		}
+		return resolved, nil
 	}
 	_, innerWhere, args, err := search.BuildSearchSQLWithText(node, nativeMapper, textMapper, "", timeParams)
 	if err != nil {
 		return "", "", nil, err
 	}
-	cte := "with " + buildCandidateCTEs(signal, hits)
+	cte := "with " + buildCandidateCTEs(signal, hits, allLeavesIndexed)
 	candidateWhere := "exists(select 1 from search_candidates search_record where (" + scope + ") and (" + innerWhere + "))"
 	if timeCondition != "" {
 		return cte, "(" + candidateWhere + ") and " + timeCondition, args, nil
@@ -80,11 +91,75 @@ func BuildSearchSQL(node *search.QueryNode, mapper search.FieldMapper, timeCondi
 	return cte, candidateWhere, args, nil
 }
 
-// canUseNativeSearch reports whether signal can evaluate a single-condition
-// query directly against flat native tables without sibling pooling or nested
-// view expansion.
+// canUseNativeSearch reports whether signal can evaluate a query directly
+// against flat native tables without sibling pooling or nested view expansion.
+// Metric identity fixes id, name, unit, metric_type, resource attributes, and
+// scope across all received records of a logical metric, so any combination of
+// identity fields with at most one per-record or child condition cannot pool
+// hits across different sibling records, datapoints, or exemplars.
 func canUseNativeSearch(signal string, node *search.QueryNode) bool {
-	return signal == "metric" && search.ConditionCount(node) <= 1
+	if signal != "metric" {
+		return false
+	}
+	if search.ConditionCount(node) <= 1 {
+		return true
+	}
+	return !search.HasUnscopedField(node) && mutableMetricConditionCount(node) <= 1
+}
+
+func mutableMetricConditionCount(node *search.QueryNode) int {
+	if node == nil {
+		return 0
+	}
+	if node.Type == "group" {
+		if node.Group == nil {
+			return 0
+		}
+		total := 0
+		for i := range node.Group.Children {
+			total += mutableMetricConditionCount(&node.Group.Children[i])
+		}
+		return total
+	}
+	if node.Query == nil || node.Query.Field == nil {
+		return 1
+	}
+	if isMetricIdentityField(node.Query.Field) {
+		return 0
+	}
+	return 1
+}
+
+func isMetricIdentityField(field *search.FieldDefinition) bool {
+	ref, err := field.Reference("metric")
+	if err != nil || len(ref.Path) == 0 {
+		return false
+	}
+	root, ok := ref.Path[0].(string)
+	if !ok {
+		return false
+	}
+	switch ref.Owner {
+	case "resource":
+		if len(ref.Path) > 1 {
+			return root == "attributes"
+		}
+		return root == "serviceIdentity" || root == "droppedAttributesCount"
+	case "scope":
+		if len(ref.Path) > 1 {
+			return root == "attributes"
+		}
+		return root == "name" || root == "version" || root == "droppedAttributesCount"
+	case "metric":
+		if len(ref.Path) != 1 {
+			return false
+		}
+		switch root {
+		case "id", "name", "unit", "type", "metric_type", "serviceIdentity":
+			return true
+		}
+	}
+	return false
 }
 
 func splitWords(value string) []string {
@@ -175,7 +250,7 @@ func singleTokenSearchSQL(node *search.QueryNode, timeCondition string, timePara
 	return cte, predicate, search.Arguments(params), true
 }
 
-func buildCandidateCTEs(signal string, hits []rawHit) string {
+func buildCandidateCTEs(signal string, hits []rawHit, allLeavesIndexed bool) string {
 	if len(hits) == 0 {
 		return "search_candidates as (select id, root_key from search_owners where signal='" + signal + "' and parent_ref is null)"
 	}
@@ -187,7 +262,7 @@ func buildCandidateCTEs(signal string, hits []rawHit) string {
 	case "span":
 		return buildSpanCTEs(hits)
 	default:
-		return buildMetricCTEs(hits)
+		return buildMetricCTEs(hits, allLeavesIndexed)
 	}
 }
 
@@ -270,7 +345,7 @@ func buildSpanCTEs(hits []rawHit) string {
 	return strings.Join(ctes, ", ")
 }
 
-func buildMetricCTEs(hits []rawHit) string {
+func buildMetricCTEs(hits []rawHit, allLeavesIndexed bool) string {
 	var ctes, dpUnions, exUnions []string
 	for _, h := range hits {
 		ctes = append(ctes, h.rawName+" as materialized ("+h.sql+")")
@@ -292,7 +367,9 @@ func buildMetricCTEs(hits []rawHit) string {
 			"search_exemplar_chains as materialized (select ae.id, ae.root_key, d.id as dp_id, d.parent_ref as rec_ref from search_active_exemplars ae join search_owners d on d.signal='metric' and d.owner='datapoint' and d.ref=ae.parent_ref)",
 		)
 	}
+	hitUnions := make([]string, 0, len(hits))
 	for i, h := range hits {
+		hitUnions = append(hitUnions, "select candidate_id from "+h.hitName)
 		switch h.owner {
 		case "exemplar":
 			ctes = append(ctes, h.hitName+" as (select id as candidate_id from "+h.rawName+")")
@@ -322,7 +399,7 @@ func buildMetricCTEs(hits []rawHit) string {
 			rootName := fmt.Sprintf("search_roots_%d", i)
 			ctes = append(ctes,
 				ctxName+" as materialized (select ref from search_owners where signal='' and id in(select id from "+h.rawName+"))",
-				rootName+" as materialized (select o.id, o.ref from search_owners o where o.signal='metric' and o.parent_ref is null and (o.id in(select id from "+h.rawName+") or o.resource_ref in(select ref from "+ctxName+") or o.scope_ref in(select ref from "+ctxName+")))",
+				rootName+" as materialized (select o.id, o.ref from search_owners o where o.signal='metric' and o.owner='metric' and o.parent_ref is null and (o.id in(select id from "+h.rawName+") or o.resource_ref in(select ref from "+ctxName+") or o.scope_ref in(select ref from "+ctxName+")))",
 				h.hitName+" as materialized ("+
 					"select id as candidate_id from "+rootName+
 					" union select d.id as candidate_id from search_owners d where d.signal='metric' and d.owner='datapoint' and d.id in(select id from search_direct_datapoints) and (d.id in(select id from "+h.rawName+") or d.parent_ref in(select ref from "+rootName+"))"+
@@ -330,7 +407,11 @@ func buildMetricCTEs(hits []rawHit) string {
 			)
 		}
 	}
-	candidates := []string{"select id, root_key from search_owners where signal='metric' and parent_ref is null"}
+	if allLeavesIndexed {
+		ctes = append(ctes, "search_candidates as (select id, root_key from search_owners where signal='metric' and id in("+strings.Join(hitUnions, " union ")+"))")
+		return strings.Join(ctes, ", ")
+	}
+	candidates := []string{"select id, root_key from search_owners where signal='metric' and owner='metric' and parent_ref is null"}
 	if needDatapoints {
 		candidates = append(candidates, "select id, root_key from search_owners where signal='metric' and owner='datapoint' and id in(select id from search_direct_datapoints)")
 	}

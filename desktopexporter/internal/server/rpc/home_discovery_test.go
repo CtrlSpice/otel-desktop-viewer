@@ -19,6 +19,7 @@ import (
 	parquetvariant "github.com/apache/arrow-go/v18/parquet/variant"
 	"github.com/stretchr/testify/require"
 	"go.opentelemetry.io/collector/pdata/pcommon"
+	"go.opentelemetry.io/collector/pdata/pmetric"
 	"go.opentelemetry.io/collector/pdata/ptrace"
 	"go.uber.org/zap/zaptest"
 )
@@ -452,4 +453,101 @@ func TestDiscoveryMetadataStillUsesLatestLogicalDescriptor(t *testing.T) {
 	encoded, err := json.Marshal(page)
 	require.NoError(t, err)
 	require.NotEmpty(t, encoded)
+}
+
+func TestMetricSeriesPreAggregationPreservesCountsNaNsAndMultiOwnerDeduplication(t *testing.T) {
+	h := setupHandler(t)
+	md := buildTestMetrics()
+	rm := md.ResourceMetrics().At(0)
+	rm.Resource().Attributes().PutStr("service.name", "cart")
+	rm.Resource().Attributes().PutStr("service.namespace", "shop")
+	rm.Resource().Attributes().PutStr("shared", "same")
+	sm := rm.ScopeMetrics().At(0)
+	sm.Scope().Attributes().PutStr("shared", "same")
+	metric := sm.Metrics().At(0)
+	metric.Metadata().PutStr("shared", "same")
+	pts := metric.Gauge().DataPoints()
+	pts.RemoveIf(func(_ pmetric.NumberDataPoint) bool { return true })
+	for i := range 6 {
+		dp := pts.AppendEmpty()
+		dp.SetTimestamp(pcommon.Timestamp(100 + i))
+		dp.SetDoubleValue(float64(i))
+		dp.Attributes().PutStr("shared", "same")
+		if i < 4 {
+			nanBits := uint64(0x7ff8000000000001)
+			if i%2 == 1 {
+				nanBits = 0x7ff8000000000002
+			}
+			dp.Attributes().PutDouble("nan_series", math.Float64frombits(nanBits))
+		} else {
+			dp.Attributes().PutDouble("nan_series", 42.5)
+		}
+	}
+	require.NoError(t, h.store.WithConn(func(conn driver.Conn) error { return metrics.Ingest(t.Context(), conn, md) }))
+
+	// Single-owner Home and RPC discovery across datapoint, resource, scope, and metadata.
+	for _, owner := range []string{"datapoint", "resource", "scope", "metadata"} {
+		page := homePage(t, h, map[string]any{
+			"ownerType": owner, "key": "shared", "serviceName": "cart", "namespace": "shop",
+		})
+		require.Len(t, page.Values, 1)
+		require.EqualValues(t, 6, page.Values[0].Count)
+		require.EqualValues(t, 6, page.Denominator)
+
+		raw, err := h.Handle(t.Context(), createRequest("discoverTelemetry", map[string]any{
+			"options": map[string]any{
+				"kind": "values", "signal": "metrics", "ownerType": owner, "key": "shared",
+				"serviceName": "cart", "namespace": "shop",
+			},
+		}))
+		require.NoError(t, err, owner)
+		require.Contains(t, string(raw.(json.RawMessage)), `"count":6`)
+		require.Contains(t, string(raw.(json.RawMessage)), `"denominator":6`)
+
+		keysRaw, err := h.Handle(t.Context(), createRequest("discoverTelemetry", map[string]any{
+			"options": map[string]any{
+				"kind": "keys", "signal": "metrics", "ownerType": owner,
+				"serviceName": "cart", "namespace": "shop",
+			},
+		}))
+		require.NoError(t, err, owner)
+		require.Contains(t, string(keysRaw.(json.RawMessage)), `"shared"`)
+	}
+
+	// NaN series representative retains deterministic min(d.id) native bits and exact datapoint count (4 of 6).
+	nanPage := homePage(t, h, map[string]any{"ownerType": "datapoint", "key": "nan_series", "sortBy": "frequency", "sortDirection": "desc"})
+	require.Len(t, nanPage.Values, 2)
+	require.EqualValues(t, 4, nanPage.Values[0].Count)
+	require.EqualValues(t, 6, nanPage.Denominator)
+
+	// Multi-owner AttributeValues across datapoint + resource + scope + metadata must deduplicate the 6 datapoints, not sum to 24.
+	require.NoError(t, h.store.WithDBRead(func(db *sql.DB) error {
+		var expectedMinBits uint64
+		var rawMeta, rawVal []byte
+		require.NoError(t, db.QueryRowContext(t.Context(), `
+			select p.parts.metadata, p.parts.value from (
+				select d.id, variant_to_parquet_variant(d.attributes['nan_series'])::struct(metadata blob, value blob) as parts
+				from metric_points d where isnan(try_cast(d.attributes['nan_series'] as double))
+				order by d.id limit 1
+			) p`).Scan(&rawMeta, &rawVal))
+		expectedVariant, err := parquetvariant.New(rawMeta, rawVal)
+		require.NoError(t, err)
+		expectedMinBits = math.Float64bits(expectedVariant.Value().(float64))
+
+		entry, err := h.homeValues.resolve(db, nanPage.Values[0].ValueRef)
+		require.NoError(t, err)
+		gotVariant, err := parquetvariant.New(entry.metadata, entry.value)
+		require.NoError(t, err)
+		require.Equal(t, expectedMinBits, math.Float64bits(gotVariant.Value().(float64)))
+
+		var multi discovery.Builder
+		records, err := multi.AttributeRecords(discovery.Query{}, "metrics", "")
+		require.NoError(t, err)
+		sqlText := multi.AttributeValues(discovery.Query{}, records, "shared")
+		var entryJSON string
+		require.NoError(t, db.QueryRowContext(t.Context(), "select entry::varchar from ("+sqlText+")", multi.Args()...).Scan(&entryJSON))
+		require.Contains(t, entryJSON, `"count":6`)
+		require.Contains(t, entryJSON, `"denominator":6`)
+		return nil
+	}))
 }

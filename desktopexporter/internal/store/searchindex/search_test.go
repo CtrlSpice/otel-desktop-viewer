@@ -137,7 +137,7 @@ func TestSingleTokenUntargetedTextResolvesDistinctRootKeys(t *testing.T) {
 
 func TestMultiConditionSearchAvoidsFullTableScopeUnnest(t *testing.T) {
 	t.Parallel()
-	t.Run("metric descriptor pair skips datapoint and exemplar scans", func(t *testing.T) {
+	t.Run("metric identity pair bypasses search_owners completely", func(t *testing.T) {
 		node := &search.QueryNode{
 			Type: "group",
 			Group: &search.QueryGroup{
@@ -158,9 +158,68 @@ func TestMultiConditionSearchAvoidsFullTableScopeUnnest(t *testing.T) {
 		}
 		cte, where, _, err := BuildSearchSQL(node, testMapper("metric"), "time_ok", nil, "metric", "try_cast(search_record.root_key as uuid)=s.id")
 		require.NoError(t, err)
+		require.Empty(t, cte)
+		require.NotContains(t, where, "search_owners")
+		require.Contains(t, where, "and time_ok")
+	})
+
+	t.Run("metric identity fields plus one child condition bypass search_owners", func(t *testing.T) {
+		node := &search.QueryNode{
+			Type: "group",
+			Group: &search.QueryGroup{
+				LogicalOperator: "AND",
+				Children: []search.QueryNode{
+					{Type: "condition", Query: &search.Query{
+						Field:         &search.FieldDefinition{Name: "service.name", SearchScope: "attribute", AttributeScope: "resource", Type: "string"},
+						FieldOperator: "=",
+						Value:         "checkout",
+					}},
+					{Type: "condition", Query: &search.Query{
+						Field:         &search.FieldDefinition{Name: "scope.name", SearchScope: "field"},
+						FieldOperator: "=",
+						Value:         "otelhttp",
+					}},
+					{Type: "condition", Query: &search.Query{
+						Field:         &search.FieldDefinition{Name: "http.method", SearchScope: "attribute", AttributeScope: "datapoint", Type: "string"},
+						FieldOperator: "=",
+						Value:         "GET",
+					}},
+				},
+			},
+		}
+		cte, where, _, err := BuildSearchSQL(node, testMapper("metric"), "time_ok", nil, "metric", "try_cast(search_record.root_key as uuid)=s.id")
+		require.NoError(t, err)
+		require.Empty(t, cte)
+		require.NotContains(t, where, "search_owners")
+		require.Contains(t, where, "and time_ok")
+	})
+
+	t.Run("mutable metric descriptor pair uses indexed ref join and bounded candidates", func(t *testing.T) {
+		node := &search.QueryNode{
+			Type: "group",
+			Group: &search.QueryGroup{
+				LogicalOperator: "AND",
+				Children: []search.QueryNode{
+					{Type: "condition", Query: &search.Query{
+						Field:         &search.FieldDefinition{Name: "description", SearchScope: "field"},
+						FieldOperator: "=",
+						Value:         "request latency",
+					}},
+					{Type: "condition", Query: &search.Query{
+						Field:         &search.FieldDefinition{Name: "revision", SearchScope: "attribute", AttributeScope: "metadata", Type: "string"},
+						FieldOperator: "=",
+						Value:         "v2",
+					}},
+				},
+			},
+		}
+		cte, where, _, err := BuildSearchSQL(node, testMapper("metric"), "time_ok", nil, "metric", "try_cast(search_record.root_key as uuid)=s.id")
+		require.NoError(t, err)
 		require.NotContains(t, cte, "search_scope_refs")
 		require.NotContains(t, cte, "owner='datapoint'")
 		require.NotContains(t, cte, "owner='exemplar'")
+		require.Contains(t, cte, "matched.ref='metric:record:'||mr.record_id::varchar")
+		require.Contains(t, cte, "search_candidates as (select id, root_key from search_owners where signal='metric' and id in(")
 		require.Contains(t, where, "and time_ok")
 	})
 

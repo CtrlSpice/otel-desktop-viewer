@@ -261,7 +261,7 @@ func homeValuesPlan(options discoveryOptions) (*discoveryPlan, error) {
 	supported := false
 	for _, signal := range []string{"logs", "metrics", "traces"} {
 		candidate := builder
-		records, err := candidate.RecordsFrom(signal, options.OwnerType, query)
+		records, err := candidate.ValueRecordsFrom(signal, options.OwnerType, query)
 		if err != nil {
 			continue
 		} // Owners are signal-specific.
@@ -283,7 +283,7 @@ func homeValuesPlan(options discoveryOptions) (*discoveryPlan, error) {
 		if signal == "traces" {
 			recordID = "struct_pack(trace_id := s.record_id.trace_id, span_id := s.record_id.span_id, id := null::uuid)"
 		}
-		sources = append(sources, `select `+builder.Bind(signal)+` as signal, `+recordID+` as record_id,
+		sources = append(sources, `select `+builder.Bind(signal)+` as signal, `+recordID+` as record_id, s.record_weight,
             variant_to_parquet_variant(s.attributes[`+builder.Bind(*options.Key)+`])::struct(metadata blob, value blob) as parts
             from (`+records+`) s where `+builder.Predicate(query)+` and variant_exists(s.attributes, `+builder.Bind(*options.Key)+`)`)
 	}
@@ -328,17 +328,27 @@ func homeValuesPlan(options discoveryOptions) (*discoveryPlan, error) {
     identified as materialized (
         select parts, otel_value_json(variant_bytes_to_variant(parts.metadata || parts.value))::varchar as identity,
             otel_value_kind(variant_bytes_to_variant(parts.metadata || parts.value)) as kind from native_values
-    ), owned as (
+    ), owned as materialized (
         select r.*, i.identity, i.kind from received r join identified i on r.parts is not distinct from i.parts
     ), denominators as (
-        select signal, count(distinct record_id) as n from received group by signal
+        select signal, sum(record_weight)::bigint as n
+        from (select signal, record_id, max(record_weight) as record_weight from received group by signal, record_id)
+        group by signal
     ), kind_records as (
-        select kind, signal, count(distinct record_id) as n from owned group by kind, signal
+        select kind, signal, sum(record_weight)::bigint as n
+        from (select kind, signal, record_id, max(record_weight) as record_weight from owned group by kind, signal, record_id)
+        group by kind, signal
     ), kinds as (
         select kind, sum(n)::ubigint as count, ` + counts + ` as counts from kind_records group by kind
+    ), signal_weights as (
+        select identity, kind, signal, sum(record_weight)::bigint as n
+        from (select identity, kind, signal, record_id, max(record_weight) as record_weight from owned group by identity, kind, signal, record_id)
+        group by identity, kind, signal
     ), signal_values as (
-        select identity, kind, signal, count(distinct record_id) as n,
-            first(parts order by record_id, parts) as parts from owned group by identity, kind, signal
+        select o.identity, o.kind, o.signal, w.n,
+            first(o.parts order by o.record_id, o.parts) as parts
+        from owned o join signal_weights w using (identity, kind, signal)
+        group by o.identity, o.kind, o.signal, w.n
     ), value_counts as (
         select identity, kind, sum(n)::ubigint as count, ` + counts + ` as counts,
             first(parts order by case signal when 'logs' then 0 when 'metrics' then 1 else 2 end) as parts,

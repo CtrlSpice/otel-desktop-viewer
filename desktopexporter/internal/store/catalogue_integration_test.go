@@ -14,8 +14,10 @@ import (
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/logs"
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/metrics"
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/search"
+	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/searchindex"
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/spans"
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/util"
+	"github.com/CtrlSpice/otel-desktop-viewer/internal/discovery"
 	"github.com/stretchr/testify/require"
 	"go.opentelemetry.io/collector/pdata/pcommon"
 	"go.opentelemetry.io/collector/pdata/plog"
@@ -660,9 +662,127 @@ func TestScopedSearchStaysWithinMemoryCapOnHighCardinalityDatapoints(t *testing.
 		Value:         checkoutRef,
 	}}
 	require.Equal(t, 1, ftsSummaryCount(t, s, "metric", svcFilter))
+	svcAndName := &search.QueryNode{
+		Type: "group",
+		Group: &search.QueryGroup{
+			LogicalOperator: "AND",
+			Children: []search.QueryNode{
+				*svcFilter,
+				{Type: "condition", Query: &search.Query{
+					Field:         &search.FieldDefinition{Name: "name", SearchScope: "field"},
+					FieldOperator: "CONTAINS",
+					Value:         "duration",
+				}},
+			},
+		},
+	}
+	require.Equal(t, 1, ftsSummaryCount(t, s, "metric", svcAndName))
+
+	svcAndDatapoint := &search.QueryNode{
+		Type: "group",
+		Group: &search.QueryGroup{
+			LogicalOperator: "AND",
+			Children: []search.QueryNode{
+				*svcFilter,
+				{Type: "condition", Query: &search.Query{
+					Field:         &search.FieldDefinition{Name: "http.method", SearchScope: "attribute", AttributeScope: "datapoint", Type: "string"},
+					FieldOperator: "=",
+					Value:         "GET",
+				}},
+			},
+		},
+	}
+	require.Equal(t, 1, ftsSummaryCount(t, s, "metric", svcAndDatapoint))
+
+	mutablePair := &search.QueryNode{
+		Type: "group",
+		Group: &search.QueryGroup{
+			LogicalOperator: "AND",
+			Children: []search.QueryNode{
+				{Type: "condition", Query: &search.Query{
+					Field:         &search.FieldDefinition{Name: "description", SearchScope: "field"},
+					FieldOperator: "=",
+					Value:         "request latency",
+				}},
+				{Type: "condition", Query: &search.Query{
+					Field:         &search.FieldDefinition{Name: "rare.tag", SearchScope: "attribute", AttributeScope: "datapoint", Type: "string"},
+					FieldOperator: "=",
+					Value:         "needlepoint",
+				}},
+			},
+		},
+	}
+	require.Equal(t, 1, ftsSummaryCount(t, s, "metric", mutablePair))
+
 	require.Equal(t, 1, ftsSummaryCount(t, s, "metric", ftsAnd("checkout")))
 	require.Equal(t, 1, ftsSummaryCount(t, s, "metric", ftsAnd("GET")), "single-token text matching all 150k datapoints must stay bounded")
 	require.Equal(t, 1, ftsSummaryCount(t, s, "metric", ftsAnd("checkout", "needlepoint")))
 	require.Equal(t, 1, ftsSummaryCount(t, s, "span", ftsAnd("alpha")))
 	require.Equal(t, 1, ftsSummaryCount(t, s, "log", ftsAnd("checkout")))
+
+	// Verify catalogue definitions, search autocomplete, and metric series
+	// discovery stay fast and bounded under the 128 MiB cap without temp spill.
+	require.NoError(t, s.WithDBRead(func(db *sql.DB) error {
+		defsRaw, err := metrics.GetMetricAttributeDefinitions(t.Context(), db)
+		require.NoError(t, err)
+		var defs []struct {
+			Name  string `json:"name"`
+			Owner string `json:"owner"`
+		}
+		require.NoError(t, json.Unmarshal(defsRaw, &defs))
+		require.GreaterOrEqual(t, len(defs), 3)
+
+		defsArrowSQL, defsArgs, err := searchindex.DefinitionsArrowSQL("metric", "")
+		require.NoError(t, err)
+		var explainKey, defsPlan string
+		require.NoError(t, db.QueryRowContext(t.Context(), "explain analyze "+defsArrowSQL, defsArgs...).Scan(&explainKey, &defsPlan))
+		require.NotContains(t, defsPlan, "record_key")
+
+		keyRaw, err := attributes.SearchScoped(t.Context(), db, attributes.SearchOptions{Signal: "metrics", Term: "http"})
+		require.NoError(t, err)
+		var keyMatches []struct {
+			Name       string `json:"name"`
+			MatchCount int    `json:"matchCount"`
+		}
+		require.NoError(t, json.Unmarshal(keyRaw, &keyMatches))
+		require.Len(t, keyMatches, 1)
+		require.Equal(t, "http.method", keyMatches[0].Name)
+		require.Equal(t, 1, keyMatches[0].MatchCount)
+
+		valRaw, err := attributes.SearchScoped(t.Context(), db, attributes.SearchOptions{
+			Signal: "metrics",
+			Owner:  "datapoint",
+			Path:   []any{"attributes", "http.method"},
+			Kind:   "string",
+			Term:   "G",
+		})
+		require.NoError(t, err)
+		var valMatches []struct {
+			MatchCount   int               `json:"matchCount"`
+			SampleValues []json.RawMessage `json:"sampleValues"`
+		}
+		require.NoError(t, json.Unmarshal(valRaw, &valMatches))
+		require.Len(t, valMatches, 1)
+		require.Equal(t, 1, valMatches[0].MatchCount)
+		require.Len(t, valMatches[0].SampleValues, 1)
+		require.JSONEq(t, `{"kind":"string","value":"GET"}`, string(valMatches[0].SampleValues[0]))
+
+		var b discovery.Builder
+		dpKeysRecords, err := b.KeyRecordsFrom("metrics", "datapoint", discovery.Query{})
+		require.NoError(t, err)
+		dpKeysSQL := b.Keys(discovery.Query{}, discovery.Location{Signal: "metrics", OwnerType: "datapoint"}, dpKeysRecords)
+		var dpKeysPlan string
+		require.NoError(t, db.QueryRowContext(t.Context(), "explain analyze "+dpKeysSQL, b.Args()...).Scan(&explainKey, &dpKeysPlan))
+		require.Contains(t, dpKeysPlan, "2 rows", "only the 2 distinct series should enter Variant key decoding")
+
+		var vb discovery.Builder
+		dpValRecords, err := vb.ValueRecordsFrom("metrics", "datapoint", discovery.Query{})
+		require.NoError(t, err)
+		dpValsSQL := vb.Values(discovery.Query{}, discovery.Location{Signal: "metrics", OwnerType: "datapoint"}, dpValRecords, "http.method")
+		var entryText string
+		require.NoError(t, db.QueryRowContext(t.Context(), "select entry::varchar from ("+dpValsSQL+")", vb.Args()...).Scan(&entryText))
+		require.Contains(t, entryText, `"count":150000`)
+		require.Contains(t, entryText, `"denominator":150000`)
+		return nil
+	}))
 }

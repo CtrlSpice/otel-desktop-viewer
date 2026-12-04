@@ -63,6 +63,26 @@ func NormalizeServiceRef(ref string) (string, error) {
 	return "", fmt.Errorf("expected a 64-digit hexadecimal serviceIdentity from services")
 }
 
+func (b *Builder) hasServiceFilter(query Query) bool {
+	return query.ServiceName != nil || query.Service != "" || query.Namespace != nil || query.ServiceIdentity != nil
+}
+
+func (b *Builder) metricRecordPredicate(alias string, query Query) string {
+	p := []string{"true"}
+	if query.ServiceName != nil {
+		p = append(p, alias+".service_name = "+b.Bind(*query.ServiceName))
+	} else if query.Service != "" {
+		p = append(p, alias+".service_name = "+b.Bind(query.Service))
+	}
+	if query.Namespace != nil {
+		p = append(p, `coalesce(otel_value_text(`+alias+`.resource.attributes['service.namespace']), '') = `+b.Bind(*query.Namespace))
+	}
+	if query.ServiceIdentity != nil {
+		p = append(p, ServiceIdentity(alias+".resource")+" = "+b.Bind(*query.ServiceIdentity))
+	}
+	return strings.Join(p, " and ")
+}
+
 func (b *Builder) Predicate(query Query) string {
 	p := []string{"true"}
 	if query.StartTime != nil {
@@ -88,6 +108,113 @@ func (b *Builder) Predicate(query Query) string {
 // Records keeps counted record identity distinct from the attribute owner.
 func (b *Builder) Records(signal, ownerType string) (string, error) {
 	return b.RecordsFrom(signal, ownerType, Query{})
+}
+
+// KeyRecordsFrom collapses identical metric attribute owners (by series_id,
+// resource_id, scope_id, or metric_id) before Variant decoding when no
+// per-record count is needed.
+func (b *Builder) KeyRecordsFrom(signal, ownerType string, query Query) (string, error) {
+	if signal == "metrics" && ownerType != "exemplar" {
+		return b.metricOwnerRecords(ownerType, query, false)
+	}
+	return b.RecordsFrom(signal, ownerType, query)
+}
+
+// ValueRecordsFrom pre-aggregates single-owner metric datapoint counts and
+// min(d.id) representatives per series_id, resource_id, scope_id, or metric_id
+// so Variant decoding runs per distinct owner rather than per datapoint row.
+func (b *Builder) ValueRecordsFrom(signal, ownerType string, query Query) (string, error) {
+	if signal == "metrics" && ownerType != "exemplar" {
+		return b.metricOwnerRecords(ownerType, query, true)
+	}
+	return b.RecordsFrom(signal, ownerType, query)
+}
+
+func (b *Builder) metricOwnerRecords(ownerType string, query Query, weighted bool) (string, error) {
+	const allowed = "datapoint, exemplar, metadata, resource or scope"
+	switch ownerType {
+	case "datapoint", "metadata", "resource", "scope":
+	default:
+		return "", fmt.Errorf("--signal metrics supports --owner-type %s; got %q", allowed, ownerType)
+	}
+	window := func(field string) string {
+		p := []string{"true"}
+		if query.StartTime != nil {
+			p = append(p, field+" >= "+b.Bind(*query.StartTime)+"::ubigint")
+		}
+		if query.EndTime != nil {
+			p = append(p, field+" <= "+b.Bind(*query.EndTime)+"::ubigint")
+		}
+		return strings.Join(p, " and ")
+	}
+	selected := source(query.Sources.Metrics, "metrics")
+	pointPreds := []string{window("d.timestamp")}
+	if query.Sources.Metrics != "" {
+		pointPreds = append(pointPreds, "exists (select 1 from "+selected+" m where m.id = d.metric_id)")
+	}
+	hasService := b.hasServiceFilter(query)
+	cte := ""
+	if hasService {
+		cte = "with eligible_metric_records as materialized (select r.record_id, r.resource_id, r.scope_id, r.service_name, r.resource, r.scope from metric_records r where " + b.metricRecordPredicate("r", query) + ") "
+		pointPreds = append(pointPreds, "d.record_id in (select record_id from eligible_metric_records)")
+	}
+	pointWhere := strings.Join(pointPreds, " and ")
+
+	switch ownerType {
+	case "datapoint":
+		serviceCols := "'' as service_name, null::otel_resource as resource"
+		serviceJoin := ""
+		sampleRecord := ""
+		if hasService {
+			sampleRecord = ", any_value(d.record_id) as sample_envelope_id"
+			serviceCols = "r.service_name as service_name, r.resource as resource"
+			serviceJoin = " join eligible_metric_records r on r.record_id = g.sample_envelope_id"
+		}
+		if !weighted {
+			return cte + "select null::uuid as record_id, 1::bigint as record_weight, g.time_ns, " + serviceCols + ", p.attributes as attributes " +
+				"from (select min(d.rowid) as sample_rowid, min(d.timestamp) as time_ns" + sampleRecord + " from metric_points d where " + pointWhere + " group by d.series_id) g " +
+				"join metric_points p on p.rowid = g.sample_rowid" + serviceJoin, nil
+		}
+		return cte + "select g.record_id, g.record_weight, g.time_ns, " + serviceCols + ", p.attributes as attributes " +
+			"from (select min(d.id) as record_id, count(*)::bigint as record_weight, min(d.timestamp) as time_ns, arg_min(d.rowid, d.id) as sample_rowid" + sampleRecord + " from metric_points d where " + pointWhere + " group by d.series_id) g " +
+			"join metric_points p on p.rowid = g.sample_rowid" + serviceJoin, nil
+
+	case "metadata":
+		serviceCols := "'' as service_name, null::otel_resource as resource"
+		serviceJoin := ""
+		sampleRecord := ""
+		if hasService {
+			sampleRecord = ", any_value(d.record_id) as sample_envelope_id"
+			serviceCols = "r.service_name as service_name, r.resource as resource"
+			serviceJoin = " join eligible_metric_records r on r.record_id = g.sample_envelope_id"
+		}
+		if !weighted {
+			return cte + "select null::uuid as record_id, 1::bigint as record_weight, g.time_ns, " + serviceCols + ", m.metadata as attributes " +
+				"from (select d.metric_id, min(d.timestamp) as time_ns" + sampleRecord + " from metric_points d where " + pointWhere + " group by d.metric_id) g" +
+				serviceJoin + " left join " + selected + " m on m.id = g.metric_id", nil
+		}
+		return cte + "select g.record_id, g.record_weight, g.time_ns, " + serviceCols + ", m.metadata as attributes " +
+			"from (select d.metric_id, min(d.id) as record_id, count(*)::bigint as record_weight, min(d.timestamp) as time_ns" + sampleRecord + " from metric_points d where " + pointWhere + " group by d.metric_id) g" +
+			serviceJoin + " left join " + selected + " m on m.id = g.metric_id", nil
+
+	default:
+		recordTable := "metric_records"
+		if hasService {
+			recordTable = "eligible_metric_records"
+		}
+		ownerIDCol, attrExpr := "r.resource_id", "r.resource.attributes"
+		if ownerType == "scope" {
+			ownerIDCol, attrExpr = "r.scope_id", "r.scope.attributes"
+		}
+		if !weighted {
+			return cte + "select null::uuid as record_id, 1::bigint as record_weight, min(g.time_ns) as time_ns, any_value(r.service_name) as service_name, any_value(r.resource) as resource, any_value(" + attrExpr + ") as attributes " +
+				"from (select d.record_id as envelope_id, min(d.timestamp) as time_ns from metric_points d where " + pointWhere + " group by d.record_id) g " +
+				"join " + recordTable + " r on r.record_id = g.envelope_id group by " + ownerIDCol, nil
+		}
+		return cte + "select min(g.record_id) as record_id, sum(g.record_weight)::bigint as record_weight, min(g.time_ns) as time_ns, arg_min(r.service_name, g.record_id) as service_name, arg_min(r.resource, g.record_id) as resource, arg_min(" + attrExpr + ", g.record_id) as attributes " +
+			"from (select d.record_id as envelope_id, min(d.id) as record_id, count(*)::bigint as record_weight, min(d.timestamp) as time_ns from metric_points d where " + pointWhere + " group by d.record_id) g " +
+			"join " + recordTable + " r on r.record_id = g.envelope_id group by " + ownerIDCol, nil
+	}
 }
 
 func (b *Builder) RecordsFrom(signal, ownerType string, query Query) (string, error) {
@@ -175,7 +302,7 @@ func (b *Builder) RecordsFrom(signal, ownerType string, query Query) (string, er
 	default:
 		return "", fmt.Errorf("--signal %s supports --owner-type %s; got %q", signal, allowed, ownerType)
 	}
-	result := "select " + identity + " as record_id, " + timestamp + " as time_ns, " + service + " as service_name, " + resource + " as resource, " + attributes + " as attributes from " + from
+	result := "select " + identity + " as record_id, 1::bigint as record_weight, " + timestamp + " as time_ns, " + service + " as service_name, " + resource + " as resource, " + attributes + " as attributes from " + from
 	if where != "" {
 		result += " where " + where
 	}
@@ -186,9 +313,19 @@ func (b *Builder) locationSQL(location Location) string {
 	return "struct_pack(signal := " + b.Bind(location.Signal) + ", ownerType := " + b.Bind(location.OwnerType) + ")"
 }
 
+// AttributeKeyRecords selects every supported location matching both optional
+// filters while collapsing identical metric owners before Variant decoding.
+func (b *Builder) AttributeKeyRecords(query Query, signal, ownerType string) (string, error) {
+	return b.attributeLocationRecords(query, signal, ownerType, true)
+}
+
 // AttributeRecords selects every supported location matching both optional filters.
 // The signal is part of record identity; several owners may refer to the same record.
 func (b *Builder) AttributeRecords(query Query, signal, ownerType string) (string, error) {
+	return b.attributeLocationRecords(query, signal, ownerType, false)
+}
+
+func (b *Builder) attributeLocationRecords(query Query, signal, ownerType string, keysOnly bool) (string, error) {
 	var branches []string
 	for _, group := range []struct {
 		signal string
@@ -205,7 +342,18 @@ func (b *Builder) AttributeRecords(query Query, signal, ownerType string) (strin
 			if ownerType != "" && ownerType != owner {
 				continue
 			}
-			records, err := b.RecordsFrom(group.signal, owner, query)
+			var (
+				records string
+				err     error
+			)
+			switch {
+			case keysOnly:
+				records, err = b.KeyRecordsFrom(group.signal, owner, query)
+			case ownerType != "":
+				records, err = b.ValueRecordsFrom(group.signal, owner, query)
+			default:
+				records, err = b.RecordsFrom(group.signal, owner, query)
+			}
 			if err != nil {
 				return "", err
 			}
@@ -213,8 +361,8 @@ func (b *Builder) AttributeRecords(query Query, signal, ownerType string) (strin
 			if group.signal == "traces" {
 				id, spanID = "r.record_id.trace_id", "r.record_id.span_id"
 			}
-			branches = append(branches, "select struct_pack(signal := "+b.Bind(group.signal)+", id := "+id+", span_id := "+spanID+") as record_id, "+
-				b.locationSQL(Location{group.signal, owner})+" as location, r.attributes, r.time_ns, r.service_name from ("+records+") r")
+			branches = append(branches, "select struct_pack(signal := "+b.Bind(group.signal)+", id := "+id+", span_id := "+spanID+") as record_id, r.record_weight, "+
+				b.locationSQL(Location{group.signal, owner})+" as location, r.attributes, r.time_ns, r.service_name, r.resource from ("+records+") r")
 		}
 	}
 	if len(branches) == 0 {
@@ -286,7 +434,7 @@ func (b *Builder) attributeValues(query Query, records, key, location string) st
 	// owner. Both transports retain the same grouping and record denominators.
 	// Native output also preserves a deterministic representative's received bits.
 	return `with records as (` + records + `), received_values as materialized (
-    select s.record_id, ` + location + ` as loc,
+    select s.record_id, s.record_weight, ` + location + ` as loc,
         variant_to_parquet_variant(s.attributes[` + b.Bind(key) + `])::struct(metadata blob, value blob) as parts
     from records s where ` + b.Predicate(query) + ` and variant_exists(s.attributes, ` + b.Bind(key) + `)
 ), distinct_values as materialized (
@@ -294,15 +442,26 @@ func (b *Builder) attributeValues(query Query, records, key, location string) st
 ), identified_values as materialized (
     select parts, variant_bytes_to_variant(parts.metadata || parts.value) as value,
         otel_value_json(value)::varchar as identity from distinct_values
-), owned_values as (
-    select r.record_id, r.loc, i.parts, i.value, i.identity
+), owned_values as materialized (
+    select r.record_id, r.record_weight, r.loc, i.parts, i.value, i.identity
     from received_values r join identified_values i on r.parts is not distinct from i.parts
+), value_weights as (
+    select identity, sum(record_weight)::bigint as count
+    from (select identity, record_id, max(record_weight) as record_weight from owned_values group by identity, record_id)
+    group by identity
 ), value_counts as (
-    select identity, first(value order by record_id, parts) as value, list(distinct loc order by loc) as found_on,
-        count(distinct record_id) as count from owned_values group by identity
+    select o.identity, first(o.value order by o.record_id, o.parts) as value,
+        list(distinct o.loc order by o.loc) as found_on, w.count
+    from owned_values o join value_weights w using (identity)
+    group by o.identity, w.count
 ), kind_counts as (
-    select otel_value_kind(value) as kind, count(distinct record_id) as count from owned_values group by otel_value_kind(value)
-), denominator as (select count(distinct record_id) as count from owned_values)
+    select kind, sum(record_weight)::bigint as count
+    from (select otel_value_kind(value) as kind, record_id, max(record_weight) as record_weight from owned_values group by kind, record_id)
+    group by kind
+), denominator as (
+    select coalesce(sum(record_weight), 0)::bigint as count
+    from (select record_id, max(record_weight) as record_weight from owned_values group by record_id)
+)
 select ` + object(query, fields...) + ` as entry
 from value_counts v join kind_counts k on k.kind=otel_value_kind(v.value) cross join denominator d
 order by v.count desc, otel_value_kind(v.value), v.identity`
