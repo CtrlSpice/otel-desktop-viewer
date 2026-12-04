@@ -461,15 +461,15 @@ func (b *Builder) services(query Query, resourceFilter, serviceFilter string) st
 	predicate := b.timeWindowCondition("s.time_ns", query)
 	logPredicate := b.logTimeCondition("s", query)
 	metricPredicate := b.timeWindowCondition("d.timestamp", query)
-	resourceParts := `s.resource.id as resource_id`
+	resourceParts := `s.resource_id`
 	metricSelection := "true"
 	if query.Sources.Metrics != "" {
 		metricSelection = "exists (select 1 from " + query.Sources.Metrics + " m where m.id=d.metric_id)"
 	}
 	spanResourceFilter, logResourceFilter, metricResourceFilter, serviceRefFilter := "true", "true", "true", "true"
 	if resourceFilter != "" {
-		spanResourceFilter = "s.resource.id in (select resource_id from " + resourceFilter + ")"
-		logResourceFilter = "s.resource.id in (select resource_id from " + resourceFilter + ")"
+		spanResourceFilter = "s.resource_id in (select resource_id from " + resourceFilter + ")"
+		logResourceFilter = "s.resource_id in (select resource_id from " + resourceFilter + ")"
 		metricResourceFilter = "d.resource_id in (select resource_id from " + resourceFilter + ")"
 	}
 	if serviceFilter != "" {
@@ -499,7 +499,7 @@ func (b *Builder) services(query Query, resourceFilter, serviceFilter string) st
     select ` + resourceParts + `, list(distinct trace_id) as trace_ids, count(*) as span_count,
         count(*) filter (where status_code = 2) as error_span_count,
         max(time_ns) as last_seen
-    from (select resource, trace_id, start_time as time_ns, status_code from ` + source(query.Sources.Spans, "spans") + `) s
+    from (select resource.id as resource_id, trace_id, start_time as time_ns, status_code from ` + source(query.Sources.Spans, "spans") + `) s
     where ` + joinConditions(predicate, spanResourceFilter) + ` group by all
     union all by name
     select ` + resourceParts + `, count(*) as log_count,
@@ -512,7 +512,7 @@ func (b *Builder) services(query Query, resourceFilter, serviceFilter string) st
         count(*) filter (where severity_number between 21 and 24) as fatal_log_count,
         count(*) filter (where severity_number is null or severity_number not between 1 and 24) as other_log_count,
         max(time_ns) as last_seen
-    from (select resource, timestamp, observed_timestamp,
+    from (select resource.id as resource_id, timestamp, observed_timestamp,
         coalesce(nullif(timestamp, 0), observed_timestamp) as time_ns, severity_number from ` + source(query.Sources.Logs, "logs") + `) s
     where ` + joinConditions(logPredicate, logResourceFilter) + ` group by all
     union all by name

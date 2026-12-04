@@ -222,7 +222,13 @@ func buildTraceSQL(queryNode *search.QueryNode, timeRange timerange.TimeRange) (
 // MatchingRowsSQL shares the trace search predicate with cross-signal discovery.
 // It returns matching spans, rather than expanding them to their complete traces.
 func MatchingRowsSQL(queryNode *search.QueryNode, timeRange timerange.TimeRange) (string, []any, error) {
-	cte, where, _, args, err := buildTraceSQL(queryNode, timeRange)
+	return MatchingRowsSQLWithScope(queryNode, timeRange, nil)
+}
+
+// MatchingRowsSQLWithScope shares hoisted token lookups across signals when shared is non-nil.
+func MatchingRowsSQLWithScope(queryNode *search.QueryNode, timeRange timerange.TimeRange, shared *searchindex.SharedScope) (string, []any, error) {
+	timeCondition, timeParams := search.TimePredicate("s.start_time", timeRange.Start, timeRange.End)
+	cte, where, args, err := searchindex.BuildSearchSQLWithScope(queryNode, traceFieldMapper(), timeCondition, timeParams, "span", spanDocumentScope, shared)
 	return cte + " select s.* " + spanSearchFrom + " where " + where, args, err
 }
 

@@ -223,7 +223,7 @@ func TestMultiConditionSearchAvoidsFullTableScopeUnnest(t *testing.T) {
 		require.NotContains(t, cte, "owner='datapoint'")
 		require.NotContains(t, cte, "owner='exemplar'")
 		require.Contains(t, cte, "matched.ref='metric:record:'||mr.record_id::varchar")
-		require.Contains(t, cte, "search_candidates as (select id, root_key from search_owners where signal='metric' and id in(")
+		require.Contains(t, cte, "search_candidates as materialized (select distinct try_cast(root_key as uuid) as root_uuid from search_owners o where o.signal='metric' and o.id in(select id from search_matched_ids))")
 		require.Contains(t, where, "and time_ok")
 	})
 
@@ -283,13 +283,13 @@ func TestSpanChildSearchModes(t *testing.T) {
 		wantUnnest   string
 		wantGlobal   bool
 	}{
-		{name: "single event field", node: &eventName, wantUnnest: "unnest(s.events) as u(e)"},
-		{name: "single event attribute", node: &eventAttr, wantUnnest: "unnest(s.events) as u(e)"},
-		{name: "single link field", node: &linkTrace, wantUnnest: "unnest(s.links) as u(l)"},
+		{name: "single event field", node: &eventName, wantUnnest: "list_filter(s.events, lambda e:"},
+		{name: "single event attribute", node: &eventAttr, wantUnnest: "list_filter(s.events, lambda e:"},
+		{name: "single link field", node: &linkTrace, wantUnnest: "list_filter(s.links, lambda l:"},
 		{
 			name:       "span field plus single event condition",
 			node:       &search.QueryNode{Type: "group", Group: &search.QueryGroup{LogicalOperator: "AND", Children: []search.QueryNode{spanName, eventName}}},
-			wantUnnest: "unnest(s.events) as u(e)",
+			wantUnnest: "list_filter(s.events, lambda e:",
 		},
 		{
 			name:       "two event conditions keep search_owners correlation",
@@ -318,4 +318,73 @@ func TestSpanChildSearchModes(t *testing.T) {
 			require.Contains(t, where, "and time_ok")
 		})
 	}
+}
+
+func TestFreeTextUsesSubstringPrefilterSignalPathsAndEqualityUnions(t *testing.T) {
+	t.Parallel()
+	single := &search.QueryNode{Type: "text", Query: &search.Query{FieldOperator: "CONTAINS", Value: "checkout"}}
+	cte, where, args, err := BuildSearchSQL(single, testMapper("span"), "time_ok", nil, "span", stdSpanScope)
+	require.NoError(t, err)
+	require.Contains(t, cte, "contains(lower(value),lower($1))")
+	require.Contains(t, cte, "where owner in ('resource','scope','span','event','link')")
+	require.NotContains(t, cte, " or ")
+	require.Equal(t, "((s.trace_id, s.span_id) in(select root_trace_id, root_span_id from search_matched_roots)) and time_ok", where)
+	require.Equal(t, []any{"checkout"}, args)
+
+	multi := &search.QueryNode{Type: "text", Query: &search.Query{FieldOperator: "CONTAINS", Value: "checkout GET"}}
+	mCTE, mWhere, mArgs, err := BuildSearchSQL(multi, testMapper("metric"), "time_ok", nil, "metric", stdMetricScope)
+	require.NoError(t, err)
+	require.Contains(t, mCTE, "contains(lower(value),lower($1))")
+	require.Contains(t, mCTE, "contains(lower(value),lower($2))")
+	require.Contains(t, mCTE, "where owner in ('resource','scope','metric','datapoint','exemplar')")
+	require.Contains(t, mCTE, "search_matched_ids as materialized")
+	require.NotContains(t, mCTE, " or ")
+	require.Equal(t, "(s.id in(select root_uuid from search_candidates)) and time_ok", mWhere)
+	require.Equal(t, []any{"checkout", "GET"}, mArgs)
+}
+
+func TestUnscopedLogConditionsBypassCatalogue(t *testing.T) {
+	t.Parallel()
+	unscopedA := search.QueryNode{Type: "condition", Query: &search.Query{
+		Field:         &search.FieldDefinition{Path: []any{"attributes", "http.method"}, Type: "string"},
+		FieldOperator: "=",
+		Value:         "GET",
+	}}
+	unscopedB := search.QueryNode{Type: "condition", Query: &search.Query{
+		Field:         &search.FieldDefinition{Path: []any{"attributes", "service.name"}, Type: "string"},
+		FieldOperator: "=",
+		Value:         "checkout",
+	}}
+
+	logGroup := &search.QueryNode{Type: "group", Group: &search.QueryGroup{
+		LogicalOperator: "AND",
+		Children:        []search.QueryNode{unscopedA, unscopedB},
+	}}
+	logCTE, logWhere, _, err := BuildSearchSQL(logGroup, testMapper("log"), "time_ok", nil, "log", stdLogScope)
+	require.NoError(t, err)
+	require.Empty(t, logCTE)
+	require.NotContains(t, logWhere, "search_owners")
+}
+
+func TestSharedScopeDeduplicatesCrossSignalTokens(t *testing.T) {
+	t.Parallel()
+	tree := &search.QueryNode{Type: "text", Query: &search.Query{FieldOperator: "CONTAINS", Value: "checkout GET"}}
+	shared := NewSharedScope([]SharedSignalQuery{
+		{Signal: "span", Node: tree},
+		{Signal: "log", Node: tree},
+		{Signal: "metric", Node: tree},
+	})
+	require.NotNil(t, shared)
+	require.Equal(t, []any{"checkout", "GET"}, shared.Args())
+	require.Contains(t, shared.CTEs(), "search_shared_vals_0")
+	require.Contains(t, shared.CTEs(), "search_shared_vals_1")
+	require.Equal(t, 2, strings.Count(shared.CTEs(), "from search_values"))
+
+	spanCTE, _, spanArgs, err := BuildSearchSQLWithScope(tree, testMapper("span"), "s.start_time >= $1", []search.NamedParam{{Name: "t0", Value: "10"}}, "span", stdSpanScope, shared)
+	require.NoError(t, err)
+	require.NotContains(t, spanCTE, "from search_values")
+	require.NotContains(t, spanCTE, "from search_postings")
+	require.Contains(t, spanCTE, "search_shared_raw_0")
+	require.Contains(t, spanCTE, "search_shared_raw_1")
+	require.Equal(t, []any{"10"}, spanArgs)
 }

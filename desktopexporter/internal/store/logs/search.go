@@ -217,7 +217,13 @@ func buildLogSQL(queryNode *search.QueryNode, timeRange timerange.TimeRange) (ct
 
 // MatchingRowsSQL shares log search's exact predicate and timestamp fallback.
 func MatchingRowsSQL(queryNode *search.QueryNode, timeRange timerange.TimeRange) (string, []any, error) {
-	cte, where, args, err := buildLogSQL(queryNode, timeRange)
+	return MatchingRowsSQLWithScope(queryNode, timeRange, nil)
+}
+
+// MatchingRowsSQLWithScope shares hoisted token lookups across signals when shared is non-nil.
+func MatchingRowsSQLWithScope(queryNode *search.QueryNode, timeRange timerange.TimeRange, shared *searchindex.SharedScope) (string, []any, error) {
+	timeCondition, timeParams := logTimePredicate(timeRange.Start, timeRange.End)
+	cte, where, args, err := searchindex.BuildSearchSQLWithScope(queryNode, logFieldMapper(), timeCondition, timeParams, "log", "try_cast(search_record.root_key as uuid)=l.id", shared)
 	return cte + " select l.* " + logSearchFrom + " where " + where, args, err
 }
 

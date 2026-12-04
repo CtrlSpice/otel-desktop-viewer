@@ -183,7 +183,7 @@ func TestSearchTraceSummariesSingleEventSQLUsesDirectUnnestAndPostLimitMatches(t
 	require.NoError(t, err)
 	require.NotContains(t, query, "search_owners")
 	require.NotContains(t, query, "events e where")
-	require.Contains(t, query, "unnest(s.events) as u(e)")
+	require.Contains(t, query, "list_filter(s.events, lambda e:")
 	require.Contains(t, query, "join selected_summaries selected on selected.trace_id = s.trace_id")
 	require.Less(t, strings.Index(query, "selected_summaries as ("), strings.Index(query, "query_matches as materialized ("))
 }
