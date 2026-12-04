@@ -18,6 +18,7 @@
     /** Tooltip label on the collapsed open-drawer button. */
     drawerLabel: string
     itemKey?: (item: T) => string
+    sortKey?: string
     /** How each row in the list renders. Optional only because
      * empty-list pages (Home) never call it. */
     itemSnippet?: Snippet<[item: T, selected: boolean]>
@@ -83,6 +84,7 @@
     drawerID,
     drawerLabel,
     itemKey,
+    sortKey,
     itemSnippet,
     onRefresh,
     refreshPulse,
@@ -171,6 +173,7 @@
     label={drawerLabel}
     itemSnippet={noopItem}
     {itemKey}
+    {sortKey}
     {onRefresh}
     {refreshPulse}
     {refreshAsideTip}

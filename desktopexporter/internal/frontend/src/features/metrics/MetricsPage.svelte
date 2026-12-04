@@ -1144,6 +1144,7 @@
       ? 'Loading metrics…'
       : undefined}
   itemKey={metricSummaryKey}
+  sortKey={`${page.sortColumn}:${page.sortDirection}`}
 >
   {#snippet drawerSearch()}
     <DrawerSearchPanel

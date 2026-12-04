@@ -1,6 +1,6 @@
 <script lang="ts" generics="T">
   import type { Snippet } from 'svelte'
-  import { onDestroy, tick } from 'svelte'
+  import { onDestroy, tick, untrack } from 'svelte'
   import VirtualList from '@humanspeak/svelte-virtual-list'
   import { HugeiconsIcon } from '@hugeicons/svelte'
   import { ArrowUp02Icon } from '@hugeicons/core-free-icons'
@@ -31,6 +31,7 @@
     label: string
     itemSnippet: Snippet<[item: T, selected: boolean]>
     itemKey?: (item: T) => string
+    sortKey?: string
     onRefresh?: () => void
     refreshPulse?: boolean
     /** Plain text for DaisyUI tooltip + screen reader when new data is pending */
@@ -63,6 +64,7 @@
     // SAFETY: Callers using the default itemKey contract provide items with an id;
     // trace callers supply their traceID-specific itemKey instead.
     itemKey = (item: T) => (item as { id: string }).id,
+    sortKey,
     onRefresh,
     refreshPulse = false,
     refreshAsideTip = '',
@@ -465,6 +467,37 @@
     )
   }
 
+  let lastSortState: { scope: string; key: string } | undefined
+
+  $effect.pre(() => {
+    const currentKey = sortKey
+    const currentScope = label
+    if (currentKey === undefined) {
+      lastSortState = undefined
+      return
+    }
+    if (!lastSortState || lastSortState.scope !== currentScope) {
+      lastSortState = { scope: currentScope, key: currentKey }
+      return
+    }
+    if (lastSortState.key === currentKey) return
+    lastSortState = { scope: currentScope, key: currentKey }
+    untrack(() => {
+      preferredItemKey = null
+      listScrolled = false
+      const viewport = drawerBodyEl?.querySelector<HTMLElement>(
+        '.signal-drawer__vlist-viewport'
+      )
+      if (viewport) viewport.scrollTop = 0
+      void vlistRef?.scroll({
+        index: 0,
+        align: 'top',
+        smoothScroll: false,
+        shouldThrowOnBounds: false,
+      })
+    })
+  })
+
   $effect(() => {
     const id = selectedID
     if (!drawerOpen || !vlistRef || !id) return
@@ -595,7 +628,7 @@
                       bind:this={vlistRef}
                       {items}
                       {itemKey}
-                      defaultEstimatedItemHeight={72}
+                      defaultEstimatedItemHeight={100}
                       bufferSize={10}
                       containerClass="signal-drawer__vlist"
                       viewportClass="signal-drawer__vlist-viewport"

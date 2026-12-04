@@ -774,6 +774,7 @@
         ? 'Loading traces…'
         : undefined}
   itemKey={t => t.traceID}
+  sortKey={`${page.sortColumn}:${page.sortDirection}`}
 >
   {#snippet drawerSearch()}
     <DrawerSearchPanel
