@@ -144,12 +144,16 @@ func discoveryPlanFor(raw json.RawMessage, native bool) (*discoveryPlan, error) 
 		if err != nil {
 			return nil, fmt.Errorf("%v: %w", err, jsonrpc2.ErrInvalidParams)
 		}
-		query.Sources = discovery.Sources{Spans: "home_spans", Logs: "home_logs", Metrics: "home_metrics"}
-		if (options.Kind == "services" || options.Kind == "connections") && (len(bytes.TrimSpace(options.Queries.Metrics)) == 0 || bytes.Equal(bytes.TrimSpace(options.Queries.Metrics), []byte("null"))) {
-			// Service counts already select the owning points by time. Without
-			// a metric search expression there is no additional identity-level
-			// eligibility to reconstruct through the latest-descriptor view.
-			query.Sources.Metrics = ""
+		if options.Kind == "services" {
+			query.Sources = discovery.Sources{Spans: "home_spans", Logs: "home_logs", MetricResources: "home_metric_resources"}
+		} else {
+			query.Sources = discovery.Sources{Spans: "home_spans", Logs: "home_logs", Metrics: "home_metrics"}
+			if options.Kind == "connections" && (len(bytes.TrimSpace(options.Queries.Metrics)) == 0 || bytes.Equal(bytes.TrimSpace(options.Queries.Metrics), []byte("null"))) {
+				// Service counts already select the owning points by time. Without
+				// a metric search expression there is no additional identity-level
+				// eligibility to reconstruct through the latest-descriptor view.
+				query.Sources.Metrics = ""
+			}
 		}
 	}
 	var statement, search, order string
@@ -252,15 +256,16 @@ func discoveryPlanFor(raw json.RawMessage, native bool) (*discoveryPlan, error) 
 	}
 	statement = prefix + "discovered as (" + statement + "), filtered as (" + filtered + "), ordered as (select entry, row_number() over(order by " + order + ") as ordinal from filtered order by " + order + " offset " + strconv.FormatUint(options.Offset, 10) + " limit " + strconv.FormatUint(limit+1, 10) + "), page as (select * from ordered order by ordinal limit " + strconv.FormatUint(limit, 10) + ") "
 	totals := options.Queries != nil && options.Kind == "services"
+	metricsTotal := "(select coalesce(len(list_distinct(flatten(list(metric_ids)))), 0) from home_metric_resources)"
 	if native {
 		statement += "select coalesce((select list(entry order by ordinal) from page), []) as items, (select count(*) from ordered)>" + strconv.FormatUint(limit, 10) + " as truncated"
 		if totals {
-			statement += ", struct_pack(home := (select count(*) from filtered), traces := (select count(distinct trace_id) from home_spans), logs := (select count(*) from home_logs), metrics := (select count(*) from home_metrics)) as totals"
+			statement += ", struct_pack(home := (select count(*) from filtered), traces := (select count(distinct trace_id) from home_spans), logs := (select count(*) from home_logs), metrics := " + metricsTotal + ") as totals"
 		}
 	} else {
 		statement += "select json_object('rows', coalesce((select list(json_array(entry) order by ordinal) from page), []), 'truncated', (select count(*) from ordered)>" + strconv.FormatUint(limit, 10)
 		if totals {
-			statement += ", 'totals', json_object('home', (select count(*) from filtered), 'traces', (select count(distinct trace_id) from home_spans), 'logs', (select count(*) from home_logs), 'metrics', (select count(*) from home_metrics))"
+			statement += ", 'totals', json_object('home', (select count(*) from filtered), 'traces', (select count(distinct trace_id) from home_spans), 'logs', (select count(*) from home_logs), 'metrics', " + metricsTotal + ")"
 		}
 		statement += ", 'columns', json_array(json_object('name', 'entry', 'type', 'JSON')))::varchar"
 	}
@@ -283,18 +288,53 @@ func discoverySearchSources(options discoveryOptions) (string, []any, error) {
 			window.End = &value
 		}
 	}
-	signals := []struct {
-		name   string
-		signal string
-		table  string
-		query  json.RawMessage
-		build  func(*search.QueryNode, timerange.TimeRange, *searchindex.SharedScope) (string, []any, error)
-		tree   *search.QueryNode
-		skip   bool
-	}{
-		{name: "home_spans", signal: "span", table: "spans", query: options.Queries.Traces, build: spans.MatchingRowsSQLWithScope},
-		{name: "home_logs", signal: "log", table: "logs", query: options.Queries.Logs, build: logs.MatchingRowsSQLWithScope},
-		{name: "home_metrics", signal: "metric", table: "metrics", query: options.Queries.Metrics, build: metrics.MatchingRowsSQLWithScope},
+	type signalSpec struct {
+		name    string
+		signal  string
+		table   string
+		columns string
+		query   json.RawMessage
+		build   func(*search.QueryNode, timerange.TimeRange, *searchindex.SharedScope) (string, []any, error)
+		tree    *search.QueryNode
+		skip    bool
+	}
+	serviceColumns := options.Kind == "services"
+	signals := []signalSpec{
+		{
+			name:   "home_spans",
+			signal: "span",
+			table:  "spans",
+			query:  options.Queries.Traces,
+			build: func(node *search.QueryNode, tr timerange.TimeRange, shared *searchindex.SharedScope) (string, []any, error) {
+				if serviceColumns {
+					return spans.MatchingColumnsSQLWithScope(node, tr, shared, "s.trace_id, s.start_time, s.status_code, s.resource")
+				}
+				return spans.MatchingRowsSQLWithScope(node, tr, shared)
+			},
+		},
+		{
+			name:   "home_logs",
+			signal: "log",
+			table:  "logs",
+			query:  options.Queries.Logs,
+			build: func(node *search.QueryNode, tr timerange.TimeRange, shared *searchindex.SharedScope) (string, []any, error) {
+				if serviceColumns {
+					return logs.MatchingColumnsSQLWithScope(node, tr, shared, "l.timestamp, l.observed_timestamp, l.severity_number, l.resource")
+				}
+				return logs.MatchingRowsSQLWithScope(node, tr, shared)
+			},
+		},
+		{
+			name:   "home_metrics",
+			signal: "metric",
+			table:  "metrics",
+			query:  options.Queries.Metrics,
+			build:  metrics.MatchingRowsSQLWithScope,
+		},
+	}
+	if serviceColumns {
+		signals[0].columns = "trace_id, start_time, status_code, resource"
+		signals[1].columns = "timestamp, observed_timestamp, severity_number, resource"
 	}
 	sharedQueries := make([]searchindex.SharedSignalQuery, 0, len(signals))
 	for i := range signals {
@@ -313,15 +353,28 @@ func discoverySearchSources(options discoveryOptions) (string, []any, error) {
 		})
 	}
 	shared := searchindex.NewSharedScope(sharedQueries)
-	ctes := make([]string, 0, len(signals)+1)
+	ctes := make([]string, 0, len(signals)+2)
 	var args []any
 	if shared != nil {
 		ctes = append(ctes, shared.CTEs())
 		args = append(args, shared.Args()...)
 	}
 	for _, signal := range signals {
+		if serviceColumns && signal.signal == "metric" {
+			metricCTEs, metricArgs, err := serviceMetricSourceCTEs(signal.tree, signal.skip, window, shared, len(args))
+			if err != nil {
+				return "", nil, err
+			}
+			ctes = append(ctes, metricCTEs...)
+			args = append(args, metricArgs...)
+			continue
+		}
 		if signal.skip {
-			ctes = append(ctes, signal.name+" as (select * from "+signal.table+" where false)")
+			cols := "*"
+			if signal.columns != "" {
+				cols = signal.columns
+			}
+			ctes = append(ctes, signal.name+" as (select "+cols+" from "+signal.table+" where false)")
 			continue
 		}
 		statement, params, err := signal.build(signal.tree, window, shared)
@@ -332,4 +385,34 @@ func discoverySearchSources(options discoveryOptions) (string, []any, error) {
 		args = append(args, params...)
 	}
 	return "with " + strings.Join(ctes, ", "), args, nil
+}
+
+func serviceMetricSourceCTEs(tree *search.QueryNode, skip bool, window timerange.TimeRange, shared *searchindex.SharedScope, argOffset int) ([]string, []any, error) {
+	const aggSelect = "select d.resource_id, list(distinct d.metric_id) as metric_ids, count(*) as data_point_count, coalesce(sum(d.exemplar_count), 0) as exemplar_count, max(d.timestamp) as last_seen from metric_points d"
+	if skip {
+		return []string{"home_metric_resources as materialized (" + aggSelect + " where false group by d.resource_id)"}, nil, nil
+	}
+	var ctes []string
+	var args []any
+	var filters []string
+	if tree != nil {
+		candSQL, candParams, err := metrics.CandidateIDsSQLWithScope(tree, shared)
+		if err != nil {
+			return nil, nil, err
+		}
+		ctes = append(ctes, "home_metric_candidates as materialized ("+search.RebaseParameters(candSQL, argOffset)+")")
+		args = append(args, candParams...)
+		filters = append(filters, "d.metric_id in (select id from home_metric_candidates)")
+	}
+	dpCond, dpParams := search.TimePredicate("d.timestamp", window.Start, window.End)
+	if dpCond != "" {
+		filters = append([]string{search.RebaseParameters(dpCond, argOffset+len(args))}, filters...)
+		args = append(args, search.Arguments(dpParams)...)
+	}
+	whereClause := ""
+	if len(filters) > 0 {
+		whereClause = " where " + strings.Join(filters, " and ")
+	}
+	ctes = append(ctes, "home_metric_resources as materialized ("+aggSelect+whereClause+" group by d.resource_id)")
+	return ctes, args, nil
 }

@@ -24,9 +24,10 @@ type Query struct {
 // Sources names server-owned relations that have already applied a signal query.
 // Empty names use the stored signal tables.
 type Sources struct {
-	Spans   string
-	Logs    string
-	Metrics string
+	Spans           string
+	Logs            string
+	Metrics         string
+	MetricResources string
 }
 
 func source(name, fallback string) string {
@@ -102,7 +103,7 @@ func (b *Builder) logTimeCondition(alias string, query Query) string {
 		bound := b.Bind(*query.StartTime) + "::ubigint"
 		tsConds = append(tsConds, alias+".timestamp >= "+bound)
 		obsConds = append(obsConds, alias+".observed_timestamp >= "+bound)
-		prefix = "greatest(coalesce(" + alias + ".timestamp, 0), coalesce(" + alias + ".observed_timestamp, 0)) >= " + bound + " and "
+		prefix = "greatest(" + alias + ".timestamp, " + alias + ".observed_timestamp) >= " + bound + " and "
 	}
 	if query.EndTime != nil {
 		bound := b.Bind(*query.EndTime) + "::ubigint"
@@ -460,12 +461,7 @@ func (b *Builder) services(query Query, resourceFilter, serviceFilter string) st
 	// the ingestion-time service catalogue so reads do not decode resource attributes.
 	predicate := b.timeWindowCondition("s.time_ns", query)
 	logPredicate := b.logTimeCondition("s", query)
-	metricPredicate := b.timeWindowCondition("d.timestamp", query)
 	resourceParts := `s.resource_id`
-	metricSelection := "true"
-	if query.Sources.Metrics != "" {
-		metricSelection = "exists (select 1 from " + query.Sources.Metrics + " m where m.id=d.metric_id)"
-	}
 	spanResourceFilter, logResourceFilter, metricResourceFilter, serviceRefFilter := "true", "true", "true", "true"
 	if resourceFilter != "" {
 		spanResourceFilter = "s.resource_id in (select resource_id from " + resourceFilter + ")"
@@ -474,6 +470,22 @@ func (b *Builder) services(query Query, resourceFilter, serviceFilter string) st
 	}
 	if serviceFilter != "" {
 		serviceRefFilter = "s.ref in (select ref from " + serviceFilter + ")"
+	}
+	metricBranch := ""
+	if query.Sources.MetricResources != "" {
+		metricBranch = `select d.resource_id, d.metric_ids, d.data_point_count, d.exemplar_count, d.last_seen
+    from ` + query.Sources.MetricResources + ` d
+    where ` + metricResourceFilter
+	} else {
+		metricPredicate := b.timeWindowCondition("d.timestamp", query)
+		metricSelection := "true"
+		if query.Sources.Metrics != "" {
+			metricSelection = "exists (select 1 from " + query.Sources.Metrics + " m where m.id=d.metric_id)"
+		}
+		metricBranch = `select d.resource_id, list(distinct d.metric_id) as metric_ids,
+        count(*) as data_point_count, coalesce(sum(d.exemplar_count), 0) as exemplar_count, max(d.timestamp) as last_seen
+    from metric_points d
+    where ` + joinConditions(metricPredicate, metricSelection, metricResourceFilter) + ` group by d.resource_id`
 	}
 	lastSeen := "max(c.last_seen)::varchar"
 	if query.Native {
@@ -516,10 +528,7 @@ func (b *Builder) services(query Query, resourceFilter, serviceFilter string) st
         coalesce(nullif(timestamp, 0), observed_timestamp) as time_ns, severity_number from ` + source(query.Sources.Logs, "logs") + `) s
     where ` + joinConditions(logPredicate, logResourceFilter) + ` group by all
     union all by name
-    select d.resource_id, list(distinct d.metric_id) as metric_ids,
-        count(*) as data_point_count, coalesce(sum(d.exemplar_count), 0) as exemplar_count, max(d.timestamp) as last_seen
-    from metric_points d
-    where ` + joinConditions(metricPredicate, metricSelection, metricResourceFilter) + ` group by d.resource_id
+    ` + metricBranch + `
 ), service_counts as (
     select c.* exclude(resource_id), s.ref as service_identity, s.name as service_name, s.namespace as service_namespace,
         s.name_kind, s.namespace_kind, s.name_preview, s.namespace_preview

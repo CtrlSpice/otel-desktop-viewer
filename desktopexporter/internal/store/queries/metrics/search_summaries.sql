@@ -15,7 +15,7 @@ with {{if .CTEs}}{{.CTEs}},
 		candidate_metrics as materialized (
 			select fm.*
 			from filtered_metrics fm
-			left join metric_latest_dp mldp on mldp.metric_id = fm.id
+			inner join metric_latest_dp mldp on mldp.metric_id = fm.id
 			{{if .CandidateOrder}}order by {{.CandidateOrder}}{{.CandidateLimit}}{{end}}
 		),
 {{else}}		candidate_metrics as materialized (
@@ -37,15 +37,7 @@ with {{if .CTEs}}{{.CTEs}},
 			{{.DatapointWhere}}
 			group by d.metric_id
 		),
-{{if .DatapointWhere}}		-- series_count is window-scoped while series_cardinality covers all retained
-		-- datapoints when a time window narrows the active set.
-		metric_series_cardinality as (
-			select metric_id, count(distinct series_id) as series_cardinality
-			from metric_points
-			where metric_id in (select id from candidate_metrics)
-			group by metric_id
-		),
-{{end}}		summary_rows as (
+		summary_rows as (
 			select
 				fm.id,
 				fm.name,
@@ -55,28 +47,35 @@ with {{if .CTEs}}{{.CTEs}},
 				fm.is_monotonic,
 				fm.service_name,
 				mws.series_count,
-				{{if .DatapointWhere}}coalesce(msc_all.series_cardinality, 0){{else}}coalesce(mws.series_count, 0){{end}} as series_cardinality,
 				mws.datapoint_count,
 				mws.last_value,
 				mws.last_dp_ts
 			from candidate_metrics fm
-			left join metric_window_stats mws on mws.metric_id = fm.id
-			{{if .DatapointWhere}}left join metric_series_cardinality msc_all on msc_all.metric_id = fm.id{{end}}
+			inner join metric_window_stats mws on mws.metric_id = fm.id
 		),
-		selected_summaries as (
+		selected_summaries as {{if .SummaryLimit}}materialized {{end}}(
 			select *
 			from summary_rows
 			order by {{.SummaryOrder}}{{.SummaryLimit}}
-		)
+		){{if .DatapointWhere}},
+		-- series_count is window-scoped while series_cardinality covers all retained
+		-- datapoints when a time window narrows the active set.
+		metric_series_cardinality as (
+			select metric_id, count(distinct series_id) as series_cardinality
+			from metric_points
+			where metric_id in ({{if .SummaryLimit}}select cm.id from candidate_metrics cm where cm.id in (select id from selected_summaries){{else}}select id from candidate_metrics{{end}})
+			group by metric_id
+		){{end}}
 		{{if arrow}}select sub.id::varchar as metricRef,
 			sub.name, sub.unit, sub.metric_type as metricType,
 			case when sub.metric_type in ('Sum', 'Histogram', 'ExponentialHistogram')
 				then sub.aggregation_temporality end as aggregationTemporalityCode,
 			case when sub.metric_type = 'Sum' then sub.is_monotonic end as isMonotonic,
 			sub.service_name as serviceName, sub.series_count as seriesCount,
-			sub.series_cardinality as seriesCardinality, sub.datapoint_count as dataPointCount,
+			{{if .DatapointWhere}}coalesce(msc_all.series_cardinality, 0){{else}}coalesce(sub.series_count, 0){{end}} as seriesCardinality, sub.datapoint_count as dataPointCount,
 			sub.last_value as lastValue, sub.last_dp_ts as lastSeen
-		from selected_summaries sub order by {{.SummaryOrder}}{{else}}
+		from selected_summaries sub{{if .DatapointWhere}}
+		left join metric_series_cardinality msc_all on msc_all.metric_id = sub.id{{end}} order by {{.SummaryOrder}}{{else}}
 		select cast(coalesce(to_json(list(json_object(
 			'metricRef', cast(sub.id as varchar),
 			'name', sub.name,
@@ -99,9 +98,10 @@ with {{if .CTEs}}{{.CTEs}},
 			end,
 			'serviceName', sub.service_name,
 			'seriesCount', sub.series_count,
-			'seriesCardinality', sub.series_cardinality,
+			'seriesCardinality', {{if .DatapointWhere}}coalesce(msc_all.series_cardinality, 0){{else}}coalesce(sub.series_count, 0){{end}},
 			'dataPointCount', sub.datapoint_count,
 			'lastValue', double_wire_json(sub.last_value),
 			'lastSeen', sub.last_dp_ts::varchar
 		) order by {{.SummaryOrder}})), '[]') as varchar) as summaries
-		from selected_summaries sub{{end}}
+		from selected_summaries sub{{if .DatapointWhere}}
+		left join metric_series_cardinality msc_all on msc_all.metric_id = sub.id{{end}}{{end}}

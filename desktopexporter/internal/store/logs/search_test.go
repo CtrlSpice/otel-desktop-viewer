@@ -653,3 +653,65 @@ func TestNativeBodyPreviewMatchesJSON(t *testing.T) {
 		})
 	}
 }
+
+func TestLogTimePredicateNullHandling(t *testing.T) {
+	t.Parallel()
+	s, ctx := storetest.New(t)
+	ld := plog.NewLogs()
+	rl := ld.ResourceLogs().AppendEmpty()
+	rl.Resource().Attributes().PutStr("service.name", "svc")
+	sl := rl.ScopeLogs().AppendEmpty()
+
+	for _, tc := range []struct {
+		body string
+		ts   uint64
+		obs  uint64
+	}{
+		{"null-ts-in-window", 999, 250},
+		{"zero-ts-in-window", 0, 250},
+		{"in-window-null-obs", 250, 999},
+		{"both-null", 999, 999},
+	} {
+		lr := sl.LogRecords().AppendEmpty()
+		lr.Body().SetStr(tc.body)
+		lr.SetEventName(tc.body)
+		lr.SetTimestamp(pcommon.Timestamp(tc.ts))
+		lr.SetObservedTimestamp(pcommon.Timestamp(tc.obs))
+	}
+	require.NoError(t, s.WithConn(func(conn driver.Conn) error {
+		if err := logs.Ingest(ctx, conn, ld); err != nil {
+			return err
+		}
+		execer := conn.(driver.ExecerContext)
+		for _, stmt := range []string{
+			`update logs set timestamp = null where event_name = 'null-ts-in-window'`,
+			`update logs set observed_timestamp = null where event_name = 'in-window-null-obs'`,
+			`update logs set timestamp = null, observed_timestamp = null where event_name = 'both-null'`,
+		} {
+			res, err := execer.ExecContext(ctx, stmt, nil)
+			if err != nil {
+				return err
+			}
+			affected, err := res.RowsAffected()
+			if err != nil {
+				return err
+			}
+			require.EqualValues(t, 1, affected)
+		}
+		return nil
+	}))
+
+	raw, err := storetest.Read(s, func(db *sql.DB) (json.RawMessage, error) {
+		return logs.Search(ctx, db, store.BoundedTimeRange(200, 300), nil)
+	})
+	require.NoError(t, err)
+	var rows []struct {
+		BodyPreview string `json:"bodyPreview"`
+	}
+	require.NoError(t, json.Unmarshal(raw, &rows))
+	bodies := make([]string, len(rows))
+	for i, row := range rows {
+		bodies[i] = row.BodyPreview
+	}
+	assert.ElementsMatch(t, []string{"null-ts-in-window", "zero-ts-in-window", "in-window-null-obs"}, bodies)
+}

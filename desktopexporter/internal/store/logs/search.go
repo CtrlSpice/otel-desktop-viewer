@@ -205,7 +205,7 @@ func logTimePredicate(startTime, endTime *uint64) (string, []search.NamedParam) 
 	if startTime != nil {
 		// Conjoin a monotonic lower bound so DuckDB Zone Maps prune row groups
 		// whose max(timestamp) and max(observed_timestamp) both precede startTime.
-		return "greatest(coalesce(l.timestamp, 0), coalesce(l.observed_timestamp, 0)) >= " + search.Parameter(0, params[0].Value) + " and " + exact, params
+		return "greatest(l.timestamp, l.observed_timestamp) >= " + search.Parameter(0, params[0].Value) + " and " + exact, params
 	}
 	return exact, params
 }
@@ -222,9 +222,14 @@ func MatchingRowsSQL(queryNode *search.QueryNode, timeRange timerange.TimeRange)
 
 // MatchingRowsSQLWithScope shares hoisted token lookups across signals when shared is non-nil.
 func MatchingRowsSQLWithScope(queryNode *search.QueryNode, timeRange timerange.TimeRange, shared *searchindex.SharedScope) (string, []any, error) {
+	return MatchingColumnsSQLWithScope(queryNode, timeRange, shared, "l.*")
+}
+
+// MatchingColumnsSQLWithScope projects explicit columns instead of l.* when callers need only summary fields.
+func MatchingColumnsSQLWithScope(queryNode *search.QueryNode, timeRange timerange.TimeRange, shared *searchindex.SharedScope, columns string) (string, []any, error) {
 	timeCondition, timeParams := logTimePredicate(timeRange.Start, timeRange.End)
 	cte, where, args, err := searchindex.BuildSearchSQLWithScope(queryNode, logFieldMapper(), timeCondition, timeParams, "log", "try_cast(search_record.root_key as uuid)=l.id", shared)
-	return cte + " select l.* " + logSearchFrom + " where " + where, args, err
+	return cte + " select " + columns + " " + logSearchFrom + " where " + where, args, err
 }
 
 // logSearchFrom is the FROM clause log search predicates are written against.

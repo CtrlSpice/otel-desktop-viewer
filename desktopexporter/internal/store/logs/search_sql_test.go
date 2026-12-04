@@ -67,8 +67,8 @@ func TestLogTimePredicateShapes(t *testing.T) {
 	}{
 		{"unbounded", timerange.TimeRange{}, "true", []any{}},
 		{"end only", timerange.TimeRange{End: &end}, "((l.timestamp > 0 and l.timestamp <= $1::ubigint) or ((l.timestamp is null or l.timestamp = 0) and l.observed_timestamp <= $1::ubigint))", []any{"20"}},
-		{"start only", timerange.TimeRange{Start: &start}, "greatest(coalesce(l.timestamp, 0), coalesce(l.observed_timestamp, 0)) >= $1::ubigint and ((l.timestamp > 0 and l.timestamp >= $1::ubigint) or ((l.timestamp is null or l.timestamp = 0) and l.observed_timestamp >= $1::ubigint))", []any{"10"}},
-		{"bounded", timerange.TimeRange{Start: &start, End: &end}, "greatest(coalesce(l.timestamp, 0), coalesce(l.observed_timestamp, 0)) >= $1::ubigint and ((l.timestamp > 0 and l.timestamp >= $1::ubigint and l.timestamp <= $2::ubigint) or ((l.timestamp is null or l.timestamp = 0) and l.observed_timestamp >= $1::ubigint and l.observed_timestamp <= $2::ubigint))", []any{"10", "20"}},
+		{"start only", timerange.TimeRange{Start: &start}, "greatest(l.timestamp, l.observed_timestamp) >= $1::ubigint and ((l.timestamp > 0 and l.timestamp >= $1::ubigint) or ((l.timestamp is null or l.timestamp = 0) and l.observed_timestamp >= $1::ubigint))", []any{"10"}},
+		{"bounded", timerange.TimeRange{Start: &start, End: &end}, "greatest(l.timestamp, l.observed_timestamp) >= $1::ubigint and ((l.timestamp > 0 and l.timestamp >= $1::ubigint and l.timestamp <= $2::ubigint) or ((l.timestamp is null or l.timestamp = 0) and l.observed_timestamp >= $1::ubigint and l.observed_timestamp <= $2::ubigint))", []any{"10", "20"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			_, where, args, err := buildLogSQL(nil, tc.timeRange)

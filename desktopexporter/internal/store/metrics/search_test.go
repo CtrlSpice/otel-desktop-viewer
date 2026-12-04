@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store"
+	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/arrowread"
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/metrics"
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/search"
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/storetest"
@@ -141,6 +142,74 @@ func TestSearchMetricSummariesSortBeforeLimit(t *testing.T) {
 			require.NoError(t, json.Unmarshal(raw, &summaries))
 			require.Len(t, summaries, 1)
 			require.Equal(t, "dense", summaries[0]["name"], "aggregate sort must run before LIMIT")
+		})
+	}
+}
+
+func TestSearchMetricSummariesExcludesOutOfWindowBeforeLimitAndComputesCardinality(t *testing.T) {
+	t.Parallel()
+	s, ctx := storetest.New(t)
+	data := pmetric.NewMetrics()
+	rm := data.ResourceMetrics().AppendEmpty()
+	rm.Resource().Attributes().PutStr("service.name", "cart")
+	sm := rm.ScopeMetrics().AppendEmpty()
+
+	// Metric "a_out_of_window" sorts before "b_in_window" by name asc, but has zero datapoints in [200, 300].
+	mOut := sm.Metrics().AppendEmpty()
+	mOut.SetName("a_out_of_window")
+	dpOut := mOut.SetEmptyGauge().DataPoints().AppendEmpty()
+	dpOut.SetTimestamp(100)
+	dpOut.SetDoubleValue(1)
+
+	// Metric "b_in_window" has 1 series in [200, 300] and 2 series total across all retained points.
+	mIn := sm.Metrics().AppendEmpty()
+	mIn.SetName("b_in_window")
+	gIn := mIn.SetEmptyGauge()
+	dp1 := gIn.DataPoints().AppendEmpty()
+	dp1.SetTimestamp(100)
+	dp1.SetDoubleValue(1)
+	dp1.Attributes().PutStr("series", "early")
+	dp2 := gIn.DataPoints().AppendEmpty()
+	dp2.SetTimestamp(250)
+	dp2.SetDoubleValue(2)
+	dp2.Attributes().PutStr("series", "active")
+
+	require.NoError(t, s.WithConn(func(conn driver.Conn) error {
+		return metrics.Ingest(ctx, conn, data)
+	}))
+
+	criteria := map[string]any{
+		"type": "condition",
+		"query": map[string]any{
+			"field":         map[string]any{"name": "name", "searchScope": "field"},
+			"fieldOperator": "CONTAINS",
+			"value":         "window",
+		},
+	}
+	limit := int64(1)
+	for _, field := range []string{"name", "lastSeen", "dataPointCount"} {
+		t.Run(field, func(t *testing.T) {
+			opts := search.ResultOptions{
+				Limit: &limit,
+				Sort:  &search.Sort{Field: field, Direction: "asc"},
+			}
+			raw, err := storetest.Read(s, func(db *sql.DB) (json.RawMessage, error) {
+				return metrics.SearchSummariesWithOptions(ctx, db, store.BoundedTimeRange(200, 300), criteria, opts)
+			})
+			require.NoError(t, err)
+			var summaries []map[string]any
+			require.NoError(t, json.Unmarshal(raw, &summaries))
+			require.Len(t, summaries, 1)
+			require.Equal(t, "b_in_window", summaries[0]["name"])
+			require.Equal(t, float64(1), summaries[0]["seriesCount"])
+			require.Equal(t, float64(2), summaries[0]["seriesCardinality"])
+
+			arrowRes, err := storetest.Read(s, func(db *sql.DB) (*arrowread.Result, error) {
+				return metrics.SearchArrow(ctx, db, store.BoundedTimeRange(200, 300), criteria, opts)
+			})
+			require.NoError(t, err)
+			defer arrowRes.Close()
+			require.Equal(t, int64(1), arrowRes.NumRows())
 		})
 	}
 }

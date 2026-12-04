@@ -80,12 +80,13 @@ func summariesSQL(timeRange timerange.TimeRange, criteria any, options search.Re
 		if *options.Limit < 1 {
 			return "", nil, fmt.Errorf("SearchSummaries: limit must be positive: %w", ErrInvalidMetricLimit)
 		}
-		if earlyLimit {
-			candidateLimit = "\n\t\t\tlimit ?"
-		} else {
-			summaryLimit = "\n\t\t\tlimit ?"
-		}
 		args = append(args, *options.Limit)
+		limitClause := fmt.Sprintf("\n\t\t\tlimit $%d", len(args))
+		if earlyLimit {
+			candidateLimit = limitClause
+		} else {
+			summaryLimit = limitClause
+		}
 	}
 	render := queries.Render
 	if native {
@@ -169,15 +170,21 @@ func GetMetricAttributeDefinitions(ctx context.Context, db *sql.DB) (json.RawMes
 	return raw, nil
 }
 
-// buildMetricSQL builds the WHERE clause for the metric Search query.
+// buildMetricSQL builds the candidate metric WHERE clause for SearchSummaries.
+// DatapointWhere applies timeRange on metric_points; timeParams stay in args so
+// search criteria bindings match DatapointWhere positions.
 func buildMetricSQL(queryNode *search.QueryNode, timeRange timerange.TimeRange) (cteSQL string, whereSQL string, args []any, err error) {
-	dpCondition, timeParams := search.TimePredicate("d.timestamp", timeRange.Start, timeRange.End)
-	timeCondition := "exists (select 1 from metric_points d where d.metric_id = s.id"
-	if dpCondition != "" {
-		timeCondition += " and " + dpCondition
+	_, timeParams := search.TimePredicate("d.timestamp", timeRange.Start, timeRange.End)
+	return searchindex.BuildSearchSQL(queryNode, metricFieldMapper(), "", timeParams, "metric", "try_cast(search_record.root_key as uuid)=s.id")
+}
+
+// CandidateIDsSQLWithScope selects matching logical metric IDs without scanning metric_points.
+func CandidateIDsSQLWithScope(queryNode *search.QueryNode, shared *searchindex.SharedScope) (string, []any, error) {
+	cte, where, args, err := searchindex.BuildSearchSQLWithScope(queryNode, metricFieldMapper(), "", nil, "metric", "try_cast(search_record.root_key as uuid)=s.id", shared)
+	if err != nil {
+		return "", nil, err
 	}
-	timeCondition += ")"
-	return searchindex.BuildSearchSQL(queryNode, metricFieldMapper(), timeCondition, timeParams, "metric", "try_cast(search_record.root_key as uuid)=s.id")
+	return cte + " select s.id " + metricSearchFrom + " where " + where, args, nil
 }
 
 // MatchingRowsSQL uses the same metric identity and datapoint eligibility as search.
@@ -188,13 +195,21 @@ func MatchingRowsSQL(queryNode *search.QueryNode, timeRange timerange.TimeRange)
 // MatchingRowsSQLWithScope shares hoisted token lookups across signals when shared is non-nil.
 func MatchingRowsSQLWithScope(queryNode *search.QueryNode, timeRange timerange.TimeRange, shared *searchindex.SharedScope) (string, []any, error) {
 	dpCondition, timeParams := search.TimePredicate("d.timestamp", timeRange.Start, timeRange.End)
-	timeCondition := "exists (select 1 from metric_points d where d.metric_id = s.id"
-	if dpCondition != "" {
-		timeCondition += " and " + dpCondition
+	cte, where, args, err := searchindex.BuildSearchSQLWithScope(queryNode, metricFieldMapper(), "", timeParams, "metric", "try_cast(search_record.root_key as uuid)=s.id", shared)
+	if err != nil {
+		return "", nil, err
 	}
-	timeCondition += ")"
-	cte, where, args, err := searchindex.BuildSearchSQLWithScope(queryNode, metricFieldMapper(), timeCondition, timeParams, "metric", "try_cast(search_record.root_key as uuid)=s.id", shared)
-	return cte + " select s.* " + metricSearchFrom + " where " + where, args, err
+	if cte == "" {
+		cte = "with "
+	} else {
+		cte += ", "
+	}
+	cte += "search_metric_candidates as materialized (select s.* " + metricSearchFrom + " where " + where + ")"
+	dpWhere := "d.metric_id in (select id from search_metric_candidates)"
+	if dpCondition != "" {
+		dpWhere += " and " + dpCondition
+	}
+	return cte + " select s.* from search_metric_candidates s where s.id in (select d.metric_id from metric_points d where " + dpWhere + ")", args, nil
 }
 
 // metricColumns lists field names the search expression syntax can
