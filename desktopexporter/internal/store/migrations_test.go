@@ -340,11 +340,14 @@ func TestMigration028UpgradesBaselineStore(t *testing.T) {
 	require.Equal(t, 1, userValues)
 
 	// Reopening an already-upgraded store must not replay migrations or fail.
+	require.NoError(t, reopened.Close())
 	secondOpen := newFileStore(t, path)
 	require.NoError(t, secondOpen.Close())
 
-	fresh := newFileStore(t, filepath.Join(t.TempDir(), "fresh.db"))
-	t.Cleanup(func() { require.NoError(t, fresh.Close()) })
+	freshPath := filepath.Join(t.TempDir(), "fresh.db")
+	fresh := newFileStore(t, freshPath)
+	require.NoError(t, fresh.Close())
+	freshOpen := openMigrationDB(t, freshPath)
 	afterOpen := openMigrationDB(t, path)
 	for _, query := range []string{
 		`select to_json(list(struct_pack(t:=table_name, c:=column_name, ty:=data_type, n:=is_nullable, d:=column_default)
@@ -356,7 +359,7 @@ func TestMigration028UpgradesBaselineStore(t *testing.T) {
 			from duckdb_types() where schema_name = 'main' and not internal`,
 	} {
 		var expected, actual string
-		require.NoError(t, fresh.db.QueryRow(query).Scan(&expected))
+		require.NoError(t, freshOpen.QueryRow(query).Scan(&expected))
 		require.NoError(t, afterOpen.QueryRow(query).Scan(&actual))
 		require.JSONEq(t, expected, actual)
 	}
@@ -656,8 +659,10 @@ func TestMigration029FlattensMetricPointsAndPreservesOTLP(t *testing.T) {
 	require.NoError(t, upgraded.Close())
 
 	// Fresh schema equivalence check.
-	fresh := newFileStore(t, filepath.Join(t.TempDir(), "fresh.db"))
-	t.Cleanup(func() { require.NoError(t, fresh.Close()) })
+	freshPath := filepath.Join(t.TempDir(), "fresh.db")
+	fresh := newFileStore(t, freshPath)
+	require.NoError(t, fresh.Close())
+	freshOpen := openMigrationDB(t, freshPath)
 	afterOpen := openMigrationDB(t, path)
 	for _, query := range []string{
 		`select to_json(list(struct_pack(t:=table_name, c:=column_name, ty:=data_type, n:=is_nullable, d:=column_default)
@@ -669,7 +674,7 @@ func TestMigration029FlattensMetricPointsAndPreservesOTLP(t *testing.T) {
 			from duckdb_types() where schema_name = 'main' and not internal`,
 	} {
 		var expected, actual string
-		require.NoError(t, fresh.db.QueryRow(query).Scan(&expected))
+		require.NoError(t, freshOpen.QueryRow(query).Scan(&expected))
 		require.NoError(t, afterOpen.QueryRow(query).Scan(&actual))
 		require.JSONEq(t, expected, actual)
 	}

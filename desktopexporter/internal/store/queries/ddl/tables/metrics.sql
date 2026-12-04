@@ -28,6 +28,8 @@ create table if not exists metric_records (
 );
 
 create or replace view metrics as
-select * exclude(record_id, received_order)
+select id, resource_id, resource_payload_id, scope_id, name, description,
+       unit, metadata, metric_type, aggregation_temporality, is_monotonic,
+       service_name, resource, scope
 from metric_records
 qualify row_number() over(partition by id order by received_order desc)=1;
