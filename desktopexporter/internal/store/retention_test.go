@@ -362,3 +362,61 @@ func TestEnforceRetentionPrunesChildrenByTraceAndSpan(t *testing.T) {
 			where sp.trace_id = e.trace_id and sp.span_id = e.span_id)`).Scan(&orphanEvents))
 	assert.Zero(t, orphanEvents, "pruning left events whose span is gone")
 }
+
+func TestPruneCutoffForTableSamplesLargeTablesAcrossSignals(t *testing.T) {
+	ctx := context.Background()
+	s, err := NewStore(ctx, "", zap.NewNop())
+	require.NoError(t, err)
+	t.Cleanup(func() { s.Close() })
+	seedOwners(t, s)
+
+	cutoff, ok, err := s.pruneCutoffForTable(ctx, s.db, "metric_points", "timestamp")
+	require.NoError(t, err)
+	require.False(t, ok)
+	require.Zero(t, cutoff)
+
+	const n = pruneSampleMinRows + 50_000
+	const step = uint64(1_000_000)
+	maxTS := uint64(n-1) * step
+
+	_, err = s.db.Exec(`
+		insert into spans (trace_id, span_id, name, start_time, end_time, resource, scope, attributes)
+		select uuid(), (range + 1)::ubigint, 's', range::ubigint * 1000000, range::ubigint * 1000000 + 1,
+			seed_resource(), seed_scope(), '{}'::json::variant
+		from range(?)`, n)
+	require.NoError(t, err)
+
+	_, err = s.db.Exec(`
+		insert into logs (id, timestamp, observed_timestamp, body, resource, scope, attributes)
+		select uuid(),
+			case when range % 2 = 0 then range::ubigint * 1000000 else 0 end,
+			range::ubigint * 1000000,
+			'b'::variant, seed_resource(), seed_scope(), '{}'::json::variant
+		from range(?)`, n)
+	require.NoError(t, err)
+
+	const metricID = "22222222-2222-2222-2222-222222222222"
+	seedDatapoints(t, s, metricID, n, 0)
+
+	for _, tc := range []struct {
+		table    string
+		timeExpr string
+	}{
+		{table: "spans", timeExpr: "start_time"},
+		{table: "logs", timeExpr: "coalesce(nullif(timestamp, 0), observed_timestamp)"},
+		{table: "metric_points", timeExpr: "timestamp"},
+	} {
+		sampledCutoff, sampledOK, sampledErr := s.pruneCutoffForTable(ctx, s.db, tc.table, tc.timeExpr)
+		require.NoError(t, sampledErr, tc.table)
+		require.True(t, sampledOK, tc.table)
+		assert.Greater(t, sampledCutoff, uint64(0), "%s cutoff should advance past the first row", tc.table)
+		assert.Less(t, sampledCutoff, maxTS/2, "%s cutoff should remain in the oldest half", tc.table)
+	}
+
+	prunedPoints, err := s.pruneOldestDatapoints(ctx, s.db)
+	require.NoError(t, err)
+	require.True(t, prunedPoints)
+	remainingPoints := count(t, s, "metric_points")
+	assert.Less(t, remainingPoints, int64(n))
+	assert.Greater(t, remainingPoints, int64(n/2))
+}
