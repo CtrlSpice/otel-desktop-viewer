@@ -13,25 +13,25 @@
     {{template "scope" "l.scope"}} as scope{{end}}
 {{define "traceNative"}}
 event_data as (
-    select e.trace_id, e.span_id, list(struct_pack(name := e.name, timestamp := e.timestamp,
+    select trace_id, span_id, list(struct_pack(name := e.name, timestamp := e.timestamp,
         droppedAttributesCount := e.dropped_attributes_count, {{if .Lightweight}}summaryAttributes := variant_normalize(struct_pack(
             "gen_ai.tool.name" := case when variant_type(e.attributes['gen_ai.tool.name']) = 'VARCHAR' then e.attributes['gen_ai.tool.name'] end,
             "tool.is_error" := case when starts_with(variant_type(e.attributes['tool.is_error']), 'BOOL') then e.attributes['tool.is_error'] end,
             "pi.event.timestamp.source" := case when variant_type(e.attributes['pi.event.timestamp.source']) = 'VARCHAR' then e.attributes['pi.event.timestamp.source'] end,
             "opencode.event.timestamp.source" := case when variant_type(e.attributes['opencode.event.timestamp.source']) = 'VARCHAR' then e.attributes['opencode.event.timestamp.source'] end)::variant){{else}}attributes := e.attributes{{end}})
         order by e.timestamp, e.ordinal) as events
-    from events e where exists (select 1 from tree t where t.trace_id = e.trace_id and t.span_id = e.span_id)
-    group by e.trace_id, e.span_id
+    from (select t.trace_id, t.span_id, unnest(t.events) as e from tree t)
+    group by trace_id, span_id
 ), link_data as (
-    select l.trace_id, l.span_id, list(struct_pack(
-        traceID := trace_id_wire(l.linked_trace_id), spanID := span_id_wire(l.linked_span_id),
-        traceState := l.trace_state, flags := l.flags, attributes := l.attributes,
-        droppedAttributesCount := l.dropped_attributes_count,
+    select u.trace_id, u.span_id, list(struct_pack(
+        traceID := trace_id_wire(u.l.linked_trace_id), spanID := span_id_wire(u.l.linked_span_id),
+        traceState := u.l.trace_state, flags := u.l.flags, attributes := u.l.attributes,
+        droppedAttributesCount := u.l.dropped_attributes_count,
         summary := struct_pack(target := case when target.span_id is not null then struct_pack(
-            name := coalesce(target.name, ''), serviceName := target.service_name) end)) order by l.ordinal) as links
-    from links l left join spans target on target.trace_id = l.linked_trace_id and target.span_id = l.linked_span_id
-    where exists (select 1 from tree t where t.trace_id = l.trace_id and t.span_id = l.span_id)
-    group by l.trace_id, l.span_id
+            name := coalesce(target.name, ''), serviceName := target.service_name) end)) order by u.l.ordinal) as links
+    from (select t.trace_id, t.span_id, unnest(t.links) as l from tree t) u
+    left join spans target on target.trace_id = u.l.linked_trace_id and target.span_id = u.l.linked_span_id
+    group by u.trace_id, u.span_id
 ), resource_data as (
     select resource.id as id, row_number() over (order by resource.id) as seq,
         {{if .Lightweight}}struct_pack(serviceName := case when variant_type(resource.attributes['service.name']) = 'VARCHAR' then resource.attributes['service.name']::varchar else '' end, droppedAttributesCount := resource.dropped_attributes_count){{else}}{{template "resource" "resource"}}{{end}} as obj

@@ -75,7 +75,7 @@ func newAttributeKeysCommand(client *http.Client, now func() time.Time) *cobra.C
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			cmd.SilenceUsage, cmd.SilenceErrors = true, true
-			query, err := resolveAttributeSearch(cmd, options, signal, ownerType, now())
+			query, err := resolveAttributeSearch(cmd, options, signal, ownerType, true, now())
 			if err != nil {
 				return err
 			}
@@ -129,7 +129,7 @@ func newAttributeValuesCommand(client *http.Client, now func() time.Time) *cobra
 		Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			cmd.SilenceUsage, cmd.SilenceErrors = true, true
-			query, err := resolveAttributeSearch(cmd, options, signal, ownerType, now())
+			query, err := resolveAttributeSearch(cmd, options, signal, ownerType, false, now())
 			if err != nil {
 				return err
 			}
@@ -179,7 +179,7 @@ func addAttributeFlags(cmd *cobra.Command, options *telemetrySearchOptions, sign
 	cmd.Flags().StringVar(ownerType, "owner-type", "", "Limit to one owner: span/event/link (traces), log (logs), datapoint/exemplar/metadata (metrics), resource or scope")
 }
 
-func resolveAttributeSearch(cmd *cobra.Command, options telemetrySearchOptions, signal, ownerType string, now time.Time) (attributeSearchQuery, error) {
+func resolveAttributeSearch(cmd *cobra.Command, options telemetrySearchOptions, signal, ownerType string, keysOnly bool, now time.Time) (attributeSearchQuery, error) {
 	if signal == "" && cmd.Flags().Changed("signal") {
 		return attributeSearchQuery{}, fmt.Errorf("--signal cannot be empty")
 	}
@@ -191,7 +191,12 @@ func resolveAttributeSearch(cmd *cobra.Command, options telemetrySearchOptions, 
 		return attributeSearchQuery{}, err
 	}
 	var b discovery.Builder
-	records, err := b.AttributeRecords(discoveryQuery(query), signal, ownerType)
+	var records string
+	if keysOnly {
+		records, err = b.AttributeKeyRecords(discoveryQuery(query), signal, ownerType)
+	} else {
+		records, err = b.AttributeRecords(discoveryQuery(query), signal, ownerType)
+	}
 	return attributeSearchQuery{telemetrySearchQuery: query, builder: b, records: records}, err
 }
 

@@ -139,7 +139,7 @@ func OpenAPIDocument() map[string]any {
 			"500": apiResponse("Database switch failed.", "text/plain", text),
 		},
 	}}
-	settingFields := []string{"host", "httpPort", "grpcPort", "browserPort", "openBrowser", "dbMaxSize", "selfTelemetryEndpoint", "blockedKeyPatterns", "blockedValues"}
+	settingFields := []string{"host", "httpPort", "grpcPort", "browserPort", "openBrowser", "dbMaxSize", "dbMaxMemory", "selfTelemetryEndpoint", "blockedKeyPatterns", "blockedValues"}
 	portSchema := map[string]any{"type": "integer", "minimum": 1, "maximum": 65535}
 	nullablePortSchema := map[string]any{"type": []string{"integer", "null"}, "minimum": 1, "maximum": 65535}
 	patternArraySchema := map[string]any{"type": "array", "maxItems": 64, "items": map[string]any{"type": "string", "minLength": 1, "maxLength": 256}}
@@ -155,6 +155,7 @@ func OpenAPIDocument() map[string]any {
 			"browserPort":           portSchema,
 			"openBrowser":           boolean,
 			"dbMaxSize":             text,
+			"dbMaxMemory":           text,
 			"selfTelemetryEndpoint": text,
 			"blockedKeyPatterns":    patternArraySchema,
 			"blockedValues":         patternArraySchema,
@@ -170,6 +171,7 @@ func OpenAPIDocument() map[string]any {
 			"browserPort":           nullablePortSchema,
 			"openBrowser":           map[string]any{"type": []string{"boolean", "null"}},
 			"dbMaxSize":             map[string]any{"type": []string{"string", "null"}, "minLength": 1},
+			"dbMaxMemory":           map[string]any{"type": []string{"string", "null"}, "minLength": 1},
 			"selfTelemetryEndpoint": map[string]any{"type": []string{"string", "null"}},
 			"blockedKeyPatterns":    nullablePatternArraySchema,
 			"blockedValues":         nullablePatternArraySchema,
@@ -187,6 +189,7 @@ func OpenAPIDocument() map[string]any {
 			"browserPort":           sourceSchema,
 			"openBrowser":           sourceSchema,
 			"dbMaxSize":             sourceSchema,
+			"dbMaxMemory":           sourceSchema,
 			"selfTelemetryEndpoint": sourceSchema,
 			"blockedKeyPatterns":    sourceSchema,
 			"blockedValues":         sourceSchema,

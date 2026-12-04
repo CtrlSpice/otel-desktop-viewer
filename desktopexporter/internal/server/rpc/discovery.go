@@ -12,6 +12,7 @@ import (
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/logs"
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/metrics"
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/search"
+	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/searchindex"
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/spans"
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/timerange"
 	"github.com/CtrlSpice/otel-desktop-viewer/internal/discovery"
@@ -144,7 +145,7 @@ func discoveryPlanFor(raw json.RawMessage, native bool) (*discoveryPlan, error) 
 			return nil, fmt.Errorf("%v: %w", err, jsonrpc2.ErrInvalidParams)
 		}
 		query.Sources = discovery.Sources{Spans: "home_spans", Logs: "home_logs", Metrics: "home_metrics"}
-		if options.Kind == "services" && (len(bytes.TrimSpace(options.Queries.Metrics)) == 0 || bytes.Equal(bytes.TrimSpace(options.Queries.Metrics), []byte("null"))) {
+		if (options.Kind == "services" || options.Kind == "connections") && (len(bytes.TrimSpace(options.Queries.Metrics)) == 0 || bytes.Equal(bytes.TrimSpace(options.Queries.Metrics), []byte("null"))) {
 			// Service counts already select the owning points by time. Without
 			// a metric search expression there is no additional identity-level
 			// eligibility to reconstruct through the latest-descriptor view.
@@ -167,18 +168,22 @@ func discoveryPlanFor(raw json.RawMessage, native bool) (*discoveryPlan, error) 
 		search = "concat(json_extract_string(entry, '$.serviceNamespace'), ' ', json_extract_string(entry, '$.serviceName'))"
 		order = "json_extract_string(entry, '$.serviceNamespace'), json_extract_string(entry, '$.serviceName'), json_extract_string(entry, '$.serviceIdentity')"
 	case "keys", "values":
-		records, err := builder.RecordsFrom(options.Signal, options.OwnerType, query)
-		if err != nil {
-			return nil, fmt.Errorf("%v: %w", err, jsonrpc2.ErrInvalidParams)
-		}
 		location := discovery.Location{Signal: options.Signal, OwnerType: options.OwnerType}
 		if options.Kind == "keys" {
+			records, err := builder.KeyRecordsFrom(options.Signal, options.OwnerType, query)
+			if err != nil {
+				return nil, fmt.Errorf("%v: %w", err, jsonrpc2.ErrInvalidParams)
+			}
 			statement = builder.Keys(query, location, records)
 			search = "json_extract_string(entry, '$.key')"
 			order = "json_extract_string(entry, '$.key'), json_extract_string(entry, '$.kind')"
 		} else {
 			if options.Key == nil {
 				return nil, jsonrpc2.ErrInvalidParams
+			}
+			records, err := builder.ValueRecordsFrom(options.Signal, options.OwnerType, query)
+			if err != nil {
+				return nil, fmt.Errorf("%v: %w", err, jsonrpc2.ErrInvalidParams)
 			}
 			statement = builder.Values(query, location, records, *options.Key)
 			search = "json_extract(entry, '$.value')::varchar"
@@ -279,29 +284,47 @@ func discoverySearchSources(options discoveryOptions) (string, []any, error) {
 		}
 	}
 	signals := []struct {
-		name  string
-		table string
-		query json.RawMessage
-		build func(*search.QueryNode, timerange.TimeRange) (string, []any, error)
+		name   string
+		signal string
+		table  string
+		query  json.RawMessage
+		build  func(*search.QueryNode, timerange.TimeRange, *searchindex.SharedScope) (string, []any, error)
+		tree   *search.QueryNode
+		skip   bool
 	}{
-		{"home_spans", "spans", options.Queries.Traces, spans.MatchingRowsSQL},
-		{"home_logs", "logs", options.Queries.Logs, logs.MatchingRowsSQL},
-		{"home_metrics", "metrics", options.Queries.Metrics, metrics.MatchingRowsSQL},
+		{name: "home_spans", signal: "span", table: "spans", query: options.Queries.Traces, build: spans.MatchingRowsSQLWithScope},
+		{name: "home_logs", signal: "log", table: "logs", query: options.Queries.Logs, build: logs.MatchingRowsSQLWithScope},
+		{name: "home_metrics", signal: "metric", table: "metrics", query: options.Queries.Metrics, build: metrics.MatchingRowsSQLWithScope},
 	}
-	ctes := make([]string, 0, len(signals))
-	var args []any
-	for _, signal := range signals {
-		if bytes.Equal(bytes.TrimSpace(signal.query), []byte("false")) {
-			ctes = append(ctes, signal.name+" as (select * from "+signal.table+" where false)")
+	sharedQueries := make([]searchindex.SharedSignalQuery, 0, len(signals))
+	for i := range signals {
+		if bytes.Equal(bytes.TrimSpace(signals[i].query), []byte("false")) {
+			signals[i].skip = true
 			continue
 		}
-		var tree *search.QueryNode
-		if len(signal.query) > 0 && !bytes.Equal(bytes.TrimSpace(signal.query), []byte("null")) {
-			if err := json.Unmarshal(signal.query, &tree); err != nil {
+		if len(signals[i].query) > 0 && !bytes.Equal(bytes.TrimSpace(signals[i].query), []byte("null")) {
+			if err := json.Unmarshal(signals[i].query, &signals[i].tree); err != nil {
 				return "", nil, err
 			}
 		}
-		statement, params, err := signal.build(tree, window)
+		sharedQueries = append(sharedQueries, searchindex.SharedSignalQuery{
+			Signal: signals[i].signal,
+			Node:   signals[i].tree,
+		})
+	}
+	shared := searchindex.NewSharedScope(sharedQueries)
+	ctes := make([]string, 0, len(signals)+1)
+	var args []any
+	if shared != nil {
+		ctes = append(ctes, shared.CTEs())
+		args = append(args, shared.Args()...)
+	}
+	for _, signal := range signals {
+		if signal.skip {
+			ctes = append(ctes, signal.name+" as (select * from "+signal.table+" where false)")
+			continue
+		}
+		statement, params, err := signal.build(signal.tree, window, shared)
 		if err != nil {
 			return "", nil, err
 		}

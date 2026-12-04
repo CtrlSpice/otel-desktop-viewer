@@ -17,6 +17,7 @@ type DiscoveryOptions struct {
 	Path   []any
 	Kind   string
 }
+
 type discoveryMatch struct {
 	Name    string            `json:"name"`
 	Scope   string            `json:"attributeScope"`
@@ -28,17 +29,26 @@ type discoveryMatch struct {
 	pathID  int64
 }
 
-// Resolve shared contexts once. A correlated resource_ref OR scope_ref join can
-// become a nested-loop scan for every matching owner, even when its signal is
-// already known. Distinct references permit a single equality hash join.
-func discoveryOwners(signalParameter string) string {
-	return `with discovery_context_refs as materialized (
-	 select distinct unnest([resource_ref,scope_ref]) ref from search_owners where signal=` + signalParameter + `
-	), discovery_owners as materialized (
-	 select id,record_key from search_owners where (` + signalParameter + `='' and signal<>'experiment') or signal=` + signalParameter + `
-	 union
-	 select o.id,o.record_key from search_owners o join discovery_context_refs r using(ref) where o.signal=''
-	) `
+const signalPathOwners = `(case $1
+ when '' then p.owner not in ('experiment','case','result','grade','step')
+ when 'span' then p.owner in ('span','event','link','resource','scope')
+ when 'log' then p.owner in ('log','resource','scope')
+ when 'metric' then p.owner in ('metric','datapoint','exemplar','resource','scope')
+ when 'experiment' then p.owner in ('experiment','case','result','grade','step')
+ else false end)`
+
+// Resolve shared resource/scope contexts from root telemetry owners only.
+// Child rows (datapoints, exemplars, events, links) never introduce a context
+// absent from their enclosing root owner, avoiding 46M+ datapoint owner scans.
+func discoveryContextCTEs(signalParameter string) string {
+	rootFilter := `((` + signalParameter + `='' and owner in ('span','log','metric')) or (` + signalParameter + ` in ('span','log','metric') and owner=` + signalParameter + `)) and signal<>'' and parent_ref is null`
+	return `discovery_context_refs as materialized (
+ select resource_ref as ref from search_owners where ` + rootFilter + ` and resource_ref is not null
+ union
+ select scope_ref as ref from search_owners where ` + rootFilter + ` and scope_ref is not null
+), discovery_context_owners as materialized (
+ select o.id from search_owners o join discovery_context_refs r using(ref) where o.signal=''
+)`
 }
 
 func NormalizeSignal(signal string) (string, error) {
@@ -58,29 +68,75 @@ func NormalizeSignal(signal string) (string, error) {
 	}
 }
 
+func discoveryArgs(options DiscoveryOptions) (string, []any, error) {
+	signal, err := NormalizeSignal(options.Signal)
+	if err != nil {
+		return "", nil, err
+	}
+	pattern := "%" + strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`).Replace(options.Term) + "%"
+	pathText := "null"
+	if len(options.Path) > 0 {
+		pathText = jsonText(options.Path)
+	}
+	return signal, []any{signal, options.Owner, pathText, options.Kind, pattern}, nil
+}
+
 // Discover searches names/owners first. An exact path requests values across all
 // applicable owners unless Owner narrows it. Omitted Signal includes all signals.
 // Compact catalogue rows are scanned, never all native attribute maps.
 func Discover(ctx context.Context, db *sql.DB, options DiscoveryOptions) (json.RawMessage, error) {
-	return discover(ctx, db, options, false)
-}
-func discover(ctx context.Context, db *sql.DB, options DiscoveryOptions, allKeys bool) (json.RawMessage, error) {
-	q, args, err := discoverySQL(options, allKeys, discoveryOwners("$1"))
+	signal, args, err := discoveryArgs(options)
 	if err != nil {
 		return nil, err
 	}
-	signal, _ := NormalizeSignal(options.Signal)
-	pattern := args[4].(string)
-	selected := len(options.Path) > 0
+	if len(options.Path) == 0 {
+		if strings.TrimSpace(options.Term) == "" {
+			return json.Marshal([]discoveryMatch{})
+		}
+		q, _, err := unselectedDiscoverySQL(options, false)
+		if err != nil {
+			return nil, err
+		}
+		rows, err := db.QueryContext(ctx, q, args...)
+		if err != nil {
+			return nil, err
+		}
+		defer rows.Close()
+		out := []discoveryMatch{}
+		for rows.Next() {
+			m := discoveryMatch{Samples: []json.RawMessage{}}
+			var path string
+			if err := rows.Scan(&m.pathID, &m.Name, &m.Scope, &m.Owner, &path, &m.Kind, &m.Count); err != nil {
+				return nil, err
+			}
+			if err := json.Unmarshal([]byte(path), &m.Path); err != nil {
+				return nil, err
+			}
+			out = append(out, m)
+		}
+		if err := rows.Err(); err != nil {
+			return nil, err
+		}
+		return json.Marshal(out)
+	}
+
+	q := selectedDiscoveryCTEs() + `
+ select m.id,m.key,m.attribute_scope,m.owner,m.path,m.kind,m.match_count,
+  coalesce((select to_json(list(r.record order by r.ordinal))::varchar from representatives r where r.path_id=m.id),'[]')
+ from matches m order by ` + discoveryOrder
 	rows, err := db.QueryContext(ctx, q, args...)
 	if err != nil {
 		return nil, err
 	}
+	type pendingSamples struct {
+		records []string
+	}
 	out := []discoveryMatch{}
+	var sampleLists []pendingSamples
 	for rows.Next() {
 		m := discoveryMatch{Samples: []json.RawMessage{}}
-		var path string
-		if err := rows.Scan(&m.pathID, &m.Name, &m.Scope, &m.Owner, &path, &m.Kind, &m.Count); err != nil {
+		var path, recordsJSON string
+		if err := rows.Scan(&m.pathID, &m.Name, &m.Scope, &m.Owner, &path, &m.Kind, &m.Count, &recordsJSON); err != nil {
 			rows.Close()
 			return nil, err
 		}
@@ -88,7 +144,13 @@ func discover(ctx context.Context, db *sql.DB, options DiscoveryOptions, allKeys
 			rows.Close()
 			return nil, err
 		}
+		var records []string
+		if err := json.Unmarshal([]byte(recordsJSON), &records); err != nil {
+			rows.Close()
+			return nil, err
+		}
 		out = append(out, m)
+		sampleLists = append(sampleLists, pendingSamples{records: records})
 	}
 	if err := rows.Err(); err != nil {
 		rows.Close()
@@ -97,63 +159,79 @@ func discover(ctx context.Context, db *sql.DB, options DiscoveryOptions, allKeys
 	if err := rows.Close(); err != nil {
 		return nil, err
 	}
-	if selected {
-		for i := range out {
-			m := &out[i]
-			r, err := db.QueryContext(ctx, discoveryOwners("$3")+`select min(o.record_key) from search_postings l join discovery_owners o on o.id=l.owner_id join search_values v on v.id=l.value_id
-			 where l.path_id=$1 and (v.value ilike $2 escape '\' or ($2='%%' and v.kind in('map','array','empty')))
-			group by v.identity,v.value order by v.value,v.identity limit 3`, m.pathID, pattern, signal)
-			if err != nil {
-				return nil, err
-			}
-			var samples []string
-			for r.Next() {
-				var record string
-				if err := r.Scan(&record); err != nil {
-					r.Close()
-					return nil, err
-				}
-				samples = append(samples, record)
-			}
-			if err := r.Err(); err != nil {
-				r.Close()
-				return nil, err
-			}
-			r.Close()
-			raw, err := nativeSamples(ctx, db, m.Owner, m.Path, samples, signal)
-			if err != nil {
-				return nil, err
-			}
-			m.Samples = raw
+	for i := range out {
+		raw, err := nativeSamples(ctx, db, out[i].Owner, out[i].Path, sampleLists[i].records, signal)
+		if err != nil {
+			return nil, err
 		}
+		out[i].Samples = raw
 	}
 	return json.Marshal(out)
 }
 
-func discoverySQL(options DiscoveryOptions, allKeys bool, owners string) (string, []any, error) {
-	signal, err := NormalizeSignal(options.Signal)
+func unselectedDiscoverySQL(options DiscoveryOptions, allKeys bool) (string, []any, error) {
+	_, args, err := discoveryArgs(options)
 	if err != nil {
 		return "", nil, err
 	}
-	selected := len(options.Path) > 0
-	pattern := "%" + strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`).Replace(options.Term) + "%"
-	pathText := "null"
-	if len(options.Path) > 0 {
-		pathText = jsonText(options.Path)
+	if strings.TrimSpace(options.Term) == "" && !allKeys {
+		return `select 0::bigint as id,''::varchar as key,''::varchar as attribute_scope,''::varchar as owner,'[]'::varchar as path,''::varchar as kind,0::bigint as match_count where false`, args[:0], nil
 	}
-	args := []any{signal, options.Owner, pathText, options.Kind, pattern}
-	filter := `p.key ilike $5 escape '\'`
-	if selected {
-		filter = `(v.value ilike $5 escape '\' or ($5='%%' and v.kind in('map','array','empty')))`
-	} else if strings.TrimSpace(options.Term) == "" && !allKeys {
-		filter = "($5 is null and false)"
-	}
-	q := owners + `select p.id,p.key,p.attribute_scope,p.owner,p.path::varchar as path,p.kind,count(distinct v.id) as match_count
-	 from search_paths p join search_postings l on l.path_id=p.id join discovery_owners o on o.id=l.owner_id join search_values v on v.id=l.value_id
-	 where p.is_attribute
-	 and ($2='' or p.owner=$2) and ($3='null' or p.path=$3::json) and ($4='' or p.kind=$4) and (` + filter + `)
-	 group by p.id,p.key,p.attribute_scope,p.owner,p.path,p.kind order by count(distinct v.id) desc,p.key,p.attribute_scope,p.kind,p.path::varchar`
+	q := `with ` + discoveryContextCTEs("$1") + `, matched_paths as materialized (
+ select p.id,p.key,p.attribute_scope,p.owner,p.path::varchar as path,p.kind
+ from search_paths p
+ where p.is_attribute and ` + signalPathOwners + `
+   and ($2='' or p.owner=$2) and ($3='null' or p.path=$3::json) and ($4='' or p.kind=$4)
+   and p.key ilike $5 escape '\'
+), path_counts as (
+ select p.id,p.key,p.attribute_scope,p.owner,p.path,p.kind,count(distinct l.value_id) as match_count
+ from matched_paths p join search_postings l on l.path_id=p.id
+ where p.owner not in ('resource','scope')
+ group by p.id,p.key,p.attribute_scope,p.owner,p.path,p.kind
+ union all
+ select p.id,p.key,p.attribute_scope,p.owner,p.path,p.kind,count(distinct l.value_id) as match_count
+ from matched_paths p join search_postings l on l.path_id=p.id join discovery_context_owners c on c.id=l.owner_id
+ where p.owner in ('resource','scope')
+ group by p.id,p.key,p.attribute_scope,p.owner,p.path,p.kind
+)
+select id,key,attribute_scope,owner,path,kind,match_count from path_counts
+order by ` + discoveryOrder
 	return q, args, nil
+}
+
+func selectedDiscoveryCTEs() string {
+	return `with ` + discoveryContextCTEs("$1") + `, matched_paths as materialized (
+ select p.id,p.key,p.attribute_scope,p.owner,p.path::varchar as path,p.kind
+ from search_paths p
+ where p.is_attribute and ` + signalPathOwners + `
+   and ($2='' or p.owner=$2) and ($3='null' or p.path=$3::json) and ($4='' or p.kind=$4)
+), matched_values as materialized (
+ select v.id,v.identity,v.value
+ from search_values v
+ where v.value ilike $5 escape '\' or ($5='%%' and v.kind in ('map','array','empty'))
+), matched_postings as materialized (
+ select l.path_id,l.value_id,min(l.owner_id) as sample_owner_id
+ from search_postings l join matched_paths p on p.id=l.path_id join matched_values v on v.id=l.value_id
+ where p.owner not in ('resource','scope')
+ group by l.path_id,l.value_id
+ union all
+ select l.path_id,l.value_id,min(l.owner_id) as sample_owner_id
+ from search_postings l join matched_paths p on p.id=l.path_id join discovery_context_owners c on c.id=l.owner_id join matched_values v on v.id=l.value_id
+ where p.owner in ('resource','scope')
+ group by l.path_id,l.value_id
+), matches as materialized (
+ select p.id,p.key,p.attribute_scope,p.owner,p.path,p.kind,count(*) as match_count
+ from matched_paths p join matched_postings mp on mp.path_id=p.id
+ group by p.id,p.key,p.attribute_scope,p.owner,p.path,p.kind
+), top_samples as materialized (
+ select mp.path_id,mp.sample_owner_id,
+  row_number() over(partition by mp.path_id order by v.value,v.identity) as ordinal
+ from matched_postings mp join matched_values v on v.id=mp.value_id
+ qualify ordinal<=3
+), representatives as materialized (
+ select ts.path_id,ts.ordinal,o.record_key as record
+ from top_samples ts join search_owners o on o.id=ts.sample_owner_id
+)`
 }
 
 func Definitions(ctx context.Context, db *sql.DB, signal string) (json.RawMessage, error) {
@@ -162,15 +240,16 @@ func Definitions(ctx context.Context, db *sql.DB, signal string) (json.RawMessag
 
 // Fetch the selected representatives together. Child views can expand nested
 // records, so a query per representative repeats the same native payload scan.
-func nativeSampleSource(owner string, path []any, signal string) (string, string, string, error) {
+func nativeSampleSource(owner string, path []any, signal, recordExpr string) (string, string, string, error) {
 	if len(path) == 0 {
 		return "", "", "", fmt.Errorf("missing selected path")
 	}
-	document, from, identity := "", "", "t.id::varchar"
+	document, from := "", ""
+	joinCond := "t.id=try_cast(" + recordExpr + " as uuid)"
 	switch owner {
 	case "span":
 		from = "spans t"
-		identity = "replace(t.trace_id::varchar,'-','')||':'||span_id_wire(t.span_id)"
+		joinCond = "t.trace_id=try_cast(split_part(" + recordExpr + ",':',1) as uuid) and span_id_wire(t.span_id)=split_part(" + recordExpr + ",':',2)"
 		document = "t.attributes"
 	case "event":
 		from = "events t"
@@ -186,10 +265,10 @@ func nativeSampleSource(owner string, path []any, signal string) (string, string
 		}
 	case "metric":
 		from = "metric_records t"
-		identity = "t.record_id::varchar"
+		joinCond = "t.record_id=try_cast(" + recordExpr + " as uuid)"
 		document = "t.metadata"
 	case "datapoint":
-		from = "metric_datapoints t"
+		from = "metric_points t"
 		document = "t.attributes"
 	case "exemplar":
 		from = "exemplars t"
@@ -202,7 +281,7 @@ func nativeSampleSource(owner string, path []any, signal string) (string, string
 		}
 	case "case":
 		from = "eval_cases t"
-		identity = "t.experiment_id::varchar||':'||t.id::varchar"
+		joinCond = "t.experiment_id=try_cast(split_part(" + recordExpr + ",':',1) as uuid) and t.id=try_cast(split_part(" + recordExpr + ",':',2) as uuid)"
 		document = "t.metadata"
 		if path[0] == "input" {
 			document = "t.input"
@@ -246,18 +325,18 @@ func nativeSampleSource(owner string, path []any, signal string) (string, string
 		}
 		from = "(" + from + ") t"
 		document = "t.context.attributes"
-		identity = "t.context.id::varchar"
+		joinCond = "t.context.id=try_cast(" + recordExpr + " as uuid)"
 	default:
 		return "", "", "", fmt.Errorf("unsupported discovery owner %q", owner)
 	}
-	return document, from, identity, nil
+	return document, from, joinCond, nil
 }
 
 func nativeSamples(ctx context.Context, db *sql.DB, owner string, path []any, records []string, signal string) ([]json.RawMessage, error) {
 	if len(records) == 0 {
 		return []json.RawMessage{}, nil
 	}
-	document, from, identity, err := nativeSampleSource(owner, path, signal)
+	document, from, joinCond, err := nativeSampleSource(owner, path, signal, "wanted.record")
 	if err != nil {
 		return nil, err
 	}
@@ -277,7 +356,7 @@ func nativeSamples(ctx context.Context, db *sql.DB, owner string, path []any, re
 	}
 	rows, err := db.QueryContext(ctx, `with representatives as (
 	 select wanted.ordinal, `+value.ValueSQL+` as value from `+from+`
-	 join (values `+strings.Join(wanted, ",")+`) wanted(ordinal,record) on `+identity+`=wanted.record
+	 join (values `+strings.Join(wanted, ",")+`) wanted(ordinal,record) on `+joinCond+`
 	 qualify row_number() over(partition by wanted.ordinal)=1
 	) select otel_value_json(value)::varchar from representatives order by ordinal`, args...)
 	if err != nil {

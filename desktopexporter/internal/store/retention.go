@@ -24,6 +24,14 @@ const (
 	// maxPruneRounds bounds the prune-measure loop within one enforcement
 	// pass because deleted bytes do not map linearly to rows.
 	maxPruneRounds = 3
+
+	// pruneSampleMinRows is the row-count threshold above which cutoff
+	// estimation switches from an exact sort to deterministic block sampling.
+	pruneSampleMinRows = 100_000
+
+	// pruneSamplePercent is the deterministic system block sample percentage
+	// used when estimating a retention cutoff on large tables.
+	pruneSamplePercent = 5
 )
 
 // SizeBytes reports the current size of the telemetry store.
@@ -146,9 +154,35 @@ func (s *Store) enforceRound(ctx context.Context, maxBytes int64) (bool, error) 
 	return fits, err
 }
 
+// pruneCutoffForTable returns the timestamp at or below which rows in table
+// should be deleted. Small tables run an exact discrete quantile so boundary
+// rows behave deterministically, while large tables use a deterministic system
+// block sample with an exact fallback if the sample yields no rows.
+func (s *Store) pruneCutoffForTable(ctx context.Context, db *sql.DB, table, timeExpr string) (uint64, bool, error) {
+	var rowCount int64
+	if err := db.QueryRowContext(ctx, `select count(*) from `+table).Scan(&rowCount); err != nil {
+		return 0, false, fmt.Errorf("pruneCutoff: %w: %w", ErrRetentionInternal, err)
+	}
+	if rowCount == 0 {
+		return 0, false, nil
+	}
+	exactQuery := fmt.Sprintf("select quantile_disc(%s, ?) from %s", timeExpr, table)
+	if rowCount >= pruneSampleMinRows {
+		sampledQuery := fmt.Sprintf("select quantile_disc(%s, ?) from %s using sample %d percent (system, 1)", timeExpr, table, pruneSamplePercent)
+		cutoff, ok, err := s.pruneCutoff(ctx, db, sampledQuery)
+		if err != nil {
+			return 0, false, err
+		}
+		if ok {
+			return cutoff, true, nil
+		}
+	}
+	return s.pruneCutoff(ctx, db, exactQuery)
+}
+
 // pruneCutoff returns the timestamp at or below which rows should be deleted,
 // i.e. the pruneFraction percentile of the given time expression. Returns
-// (0, false) when the table is empty.
+// (0, false) when the query yields null.
 func (s *Store) pruneCutoff(ctx context.Context, db *sql.DB, query string) (uint64, bool, error) {
 	var cutoff sql.Null[uint64]
 	if err := db.QueryRowContext(ctx, query, pruneFraction).Scan(&cutoff); err != nil {
@@ -162,7 +196,7 @@ func (s *Store) pruneCutoff(ctx context.Context, db *sql.DB, query string) (uint
 //
 // Owned attributes and context are removed with their rows.
 func (s *Store) pruneOldestSpans(ctx context.Context, db *sql.DB) (bool, error) {
-	cutoff, ok, err := s.pruneCutoff(ctx, db, `select quantile_disc(start_time, ?) from spans`)
+	cutoff, ok, err := s.pruneCutoffForTable(ctx, db, "spans", "start_time")
 	if err != nil || !ok {
 		return false, err
 	}
@@ -179,8 +213,7 @@ func (s *Store) pruneOldestSpans(ctx context.Context, db *sql.DB) (bool, error) 
 func (s *Store) pruneOldestLogs(ctx context.Context, db *sql.DB) (bool, error) {
 	const logTime = `coalesce(nullif(timestamp, 0), observed_timestamp)`
 
-	cutoff, ok, err := s.pruneCutoff(ctx, db,
-		`select quantile_disc(`+logTime+`, ?) from logs`)
+	cutoff, ok, err := s.pruneCutoffForTable(ctx, db, "logs", logTime)
 	if err != nil || !ok {
 		return false, err
 	}
@@ -191,11 +224,11 @@ func (s *Store) pruneOldestLogs(ctx context.Context, db *sql.DB) (bool, error) {
 	return true, nil
 }
 
-// pruneOldestDatapoints deletes the oldest fraction of datapoints with their
-// exemplars. Generated Metric and series identity rows remain so reingestion
-// resolves the same database-local IDs.
+// pruneOldestDatapoints deletes the oldest fraction of metric_points rows with
+// their exemplars. Generated Metric and series identity rows remain so
+// reingestion resolves the same database-local IDs.
 func (s *Store) pruneOldestDatapoints(ctx context.Context, db *sql.DB) (bool, error) {
-	cutoff, ok, err := s.pruneCutoff(ctx, db, `select quantile_disc(timestamp, ?) from metric_datapoints`)
+	cutoff, ok, err := s.pruneCutoffForTable(ctx, db, "metric_points", "timestamp")
 	if err != nil || !ok {
 		return false, err
 	}

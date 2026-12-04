@@ -18,29 +18,40 @@ func RejectUnindexedText() ([]ResolvedExpression, error) {
 // HasChildField selects one child/context candidate for the entire expression,
 // including queries that contain only explicitly scoped field comparisons.
 func HasChildField(node *QueryNode) bool {
+	return ChildFieldCount(node) > 0
+}
+
+// ChildFieldCount returns the number of leaf conditions targeting child owners.
+func ChildFieldCount(node *QueryNode) int {
 	if node == nil {
-		return false
+		return 0
 	}
-	if node.Query != nil && node.Query.Field != nil {
-		f := node.Query.Field
-		owner := f.Owner
-		if owner == "" {
-			owner = f.AttributeScope
-		}
-		if owner == "" && f.SearchScope == "field" {
-			owner, _, _ = strings.Cut(f.Name, ".")
-		}
-		switch owner {
-		case "event", "link", "datapoint", "exemplar", "case", "result", "grade", "step":
-			return true
-		}
+	count := 0
+	if node.Query != nil && isChildField(node.Query.Field) {
+		count = 1
 	}
 	if node.Group != nil {
 		for i := range node.Group.Children {
-			if HasChildField(&node.Group.Children[i]) {
-				return true
-			}
+			count += ChildFieldCount(&node.Group.Children[i])
 		}
+	}
+	return count
+}
+
+func isChildField(field *FieldDefinition) bool {
+	if field == nil {
+		return false
+	}
+	owner := field.Owner
+	if owner == "" {
+		owner = field.AttributeScope
+	}
+	if owner == "" && field.SearchScope == "field" {
+		owner, _, _ = strings.Cut(field.Name, ".")
+	}
+	switch owner {
+	case "event", "link", "datapoint", "exemplar", "case", "result", "grade", "step":
+		return true
 	}
 	return false
 }
@@ -85,6 +96,25 @@ func HasUnscopedField(node *QueryNode) bool {
 		}
 	}
 	return false
+}
+
+// ConditionCount returns the number of leaf conditions in node. A query with at
+// most one leaf condition cannot combine hits across different sibling owners.
+func ConditionCount(node *QueryNode) int {
+	if node == nil {
+		return 0
+	}
+	if node.Type == "group" {
+		if node.Group == nil {
+			return 0
+		}
+		total := 0
+		for i := range node.Group.Children {
+			total += ConditionCount(&node.Group.Children[i])
+		}
+		return total
+	}
+	return 1
 }
 
 // BuildSearchSQLWithText preserves the native tree walker for selected fields

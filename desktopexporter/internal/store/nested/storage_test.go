@@ -60,7 +60,7 @@ func TestNestedAttributesShredAndReopen(t *testing.T) {
 			require.NoError(t, db.QueryRow("select count(*) from "+table+" where attributes.exact::bigint=?", exact).Scan(&count))
 			require.Equal(t, 256, count, table)
 		}
-		for _, location := range [][2]string{{"spans", "events"}, {"spans", "links"}, {"metric_records", "datapoints"}} {
+		for _, location := range [][2]string{{"spans", "events"}, {"spans", "links"}, {"metric_points", "attributes"}, {"exemplars", "attributes"}} {
 			var count int
 			require.NoError(t, db.QueryRow(`select count(*) from pragma_storage_info(?)
 				where column_name=? and segment_type='BIGINT' and stats like '%9007199254740993%'`, location[0], location[1]).Scan(&count))

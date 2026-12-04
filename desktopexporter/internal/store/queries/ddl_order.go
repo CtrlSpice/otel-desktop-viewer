@@ -14,7 +14,7 @@ import (
 // Owning tables must precede their child views:
 //
 //	events, links      -> spans
-//	metrics, metric_series, metric_datapoints, exemplars -> metric_records
+//	metric_series, metric_datapoints -> metric_points, metric_records
 //
 // Each signal is created before its children.
 //

@@ -11,16 +11,19 @@ const nativePath = `list_transform(from_json(path, '["JSON"]'), lambda segment: 
 const discoveryOrder = `match_count desc,key,attribute_scope,kind,path`
 
 func DiscoverArrowSQL(options DiscoveryOptions) (string, []any, error) {
-	q, args, err := discoverySQL(options, false, discoveryOwners("$1"))
+	projection := `select key as name,attribute_scope as attributeScope,owner,` + nativePath + ` as path,kind as type,match_count as matchCount,`
+	if len(options.Path) == 0 {
+		q, args, err := unselectedDiscoverySQL(options, false)
+		if err != nil {
+			return "", nil, err
+		}
+		return `with matches as (` + q + `) ` + projection + `[]::variant[] as sampleValues from matches order by ` + discoveryOrder, args, nil
+	}
+	signal, args, err := discoveryArgs(options)
 	if err != nil {
 		return "", nil, err
 	}
-	projection := `select key as name,attribute_scope as attributeScope,owner,` + nativePath + ` as path,kind as type,match_count as matchCount,`
-	if len(options.Path) == 0 {
-		return `with matches as (` + q + `) ` + projection + `[]::variant[] as sampleValues from matches order by ` + discoveryOrder, args, nil
-	}
-	signal, _ := NormalizeSignal(options.Signal)
-	document, from, identity, err := nativeSampleSource(options.Owner, options.Path, signal)
+	document, from, joinCond, err := nativeSampleSource(options.Owner, options.Path, signal, "r.record")
 	if err != nil {
 		return "", nil, err
 	}
@@ -37,16 +40,9 @@ func DiscoverArrowSQL(options DiscoveryOptions) (string, []any, error) {
 	}
 	// At most three representatives per matched typed path, fetched together
 	// from native owners. Ranking and content identity are shared with RPC.
-	query := discoveryOwners("$1") + `, matches as (` + q + `), representatives as (
- select l.path_id,min(o.record_key) as record,
- row_number() over(partition by l.path_id order by v.value,v.identity) as ordinal
- from search_postings l join matches m on m.id=l.path_id
- join discovery_owners o on o.id=l.owner_id join search_values v on v.id=l.value_id
- where v.value ilike $5 escape '\' or ($5='%%' and v.kind in('map','array','empty'))
- group by l.path_id,v.identity,v.value qualify ordinal<=3
-), native_samples as (
+	query := selectedDiscoveryCTEs() + `, native_samples as (
  select r.path_id,r.ordinal,` + value.ValueSQL + ` as value from ` + from + `
- join representatives r on ` + identity + `=r.record
+ join representatives r on ` + joinCond + `
  qualify row_number() over(partition by r.path_id,r.ordinal)=1
 ), samples as (
  select path_id,list(value order by ordinal) as sampleValues from native_samples group by path_id

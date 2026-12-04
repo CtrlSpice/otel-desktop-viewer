@@ -27,11 +27,13 @@ func TestResolvePrecedenceAndSpecialValues(t *testing.T) {
 		BrowserPort:           intPtr(9000),
 		OpenBrowser:           boolPtr(false),
 		DBMaxSize:             strPtr("0"),
+		DBMaxMemory:           strPtr("512MB"),
 		SelfTelemetryEndpoint: strPtr(" http://localhost:4327 "),
 	}
 	flags := Overrides{
 		BrowserPort: intPtr(9090),
 		DBMaxSize:   strPtr("512MB"),
+		DBMaxMemory: strPtr("1GB"),
 	}
 	resolved, err = Resolve(saved, flags)
 	require.NoError(t, err)
@@ -42,6 +44,7 @@ func TestResolvePrecedenceAndSpecialValues(t *testing.T) {
 		BrowserPort:           9090,
 		OpenBrowser:           false,
 		DBMaxSize:             "512MB",
+		DBMaxMemory:           "1GB",
 		SelfTelemetryEndpoint: "http://localhost:4327",
 		BlockedKeyPatterns:    []string{},
 		BlockedValues:         []string{},
@@ -53,6 +56,7 @@ func TestResolvePrecedenceAndSpecialValues(t *testing.T) {
 		BrowserPort:           SourceFlag,
 		OpenBrowser:           SourceFile,
 		DBMaxSize:             SourceFlag,
+		DBMaxMemory:           SourceFlag,
 		SelfTelemetryEndpoint: SourceFile,
 		BlockedKeyPatterns:    SourceDefault,
 		BlockedValues:         SourceDefault,
@@ -64,6 +68,21 @@ func TestResolvePrecedenceAndSpecialValues(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, DefaultDBMaxSize, resolved.Effective.DBMaxSize)
 	assert.Equal(t, SourceFlag, resolved.Sources.DBMaxSize)
+
+	// Empty --db-max-memory CLI flag resolves to the default 2GB limit.
+	emptyMemFlag := Overrides{DBMaxMemory: strPtr("")}
+	resolved, err = Resolve(FileValues{DBMaxMemory: strPtr("512MB")}, emptyMemFlag)
+	require.NoError(t, err)
+	assert.Equal(t, DefaultDBMaxMemory, resolved.Effective.DBMaxMemory)
+	assert.Equal(t, SourceFlag, resolved.Sources.DBMaxMemory)
+
+	// Minimum dbMaxMemory (128MB) and larger values succeed.
+	for _, mem := range []string{"128MB", "4GB"} {
+		r, err := Resolve(FileValues{DBMaxMemory: strPtr(mem)}, Overrides{})
+		require.NoError(t, err, mem)
+		assert.Equal(t, mem, r.Effective.DBMaxMemory)
+		assert.Equal(t, SourceFile, r.Sources.DBMaxMemory)
+	}
 
 	// Empty selfTelemetryEndpoint in file overrides default as SourceFile.
 	resolved, err = Resolve(FileValues{SelfTelemetryEndpoint: strPtr("")}, Overrides{})
@@ -118,6 +137,15 @@ func TestResolveValidationErrors(t *testing.T) {
 		{name: "invalid dbMaxSize", saved: FileValues{DBMaxSize: strPtr("huge")}},
 		{name: "plus sign dbMaxSize", saved: FileValues{DBMaxSize: strPtr("+2GB")}},
 		{name: "overflow dbMaxSize", saved: FileValues{DBMaxSize: strPtr("99999999TB")}},
+		{name: "blank dbMaxMemory in file", saved: FileValues{DBMaxMemory: strPtr("")}},
+		{name: "zero dbMaxMemory in file", saved: FileValues{DBMaxMemory: strPtr("0")}},
+		{name: "zero dbMaxMemory flag", flags: Overrides{DBMaxMemory: strPtr("0MB")}},
+		{name: "invalid dbMaxMemory", saved: FileValues{DBMaxMemory: strPtr("huge")}},
+		{name: "plus sign dbMaxMemory", saved: FileValues{DBMaxMemory: strPtr("+2GB")}},
+		{name: "overflow dbMaxMemory", saved: FileValues{DBMaxMemory: strPtr("99999999TB")}},
+		{name: "below minimum dbMaxMemory 64MB", saved: FileValues{DBMaxMemory: strPtr("64MB")}},
+		{name: "below minimum dbMaxMemory 1B", saved: FileValues{DBMaxMemory: strPtr("1B")}},
+		{name: "below minimum dbMaxMemory flag", flags: Overrides{DBMaxMemory: strPtr("127MB")}},
 		{name: "endpoint with newline", saved: FileValues{SelfTelemetryEndpoint: strPtr("http://local\nhost:4327")}},
 		{name: "endpoint with space", saved: FileValues{SelfTelemetryEndpoint: strPtr("http://localhost:4327 /bad")}},
 		{name: "endpoint malformed url", saved: FileValues{SelfTelemetryEndpoint: strPtr("http://[::1")}},
@@ -156,7 +184,7 @@ func TestRestartRequiredFields(t *testing.T) {
 	assert.Empty(t, RestartRequiredFields(defaults, noSources, FileValues{}, FileValues{}))
 
 	// Equivalent byte size units do not require restart.
-	assert.Empty(t, RestartRequiredFields(defaults, noSources, FileValues{}, FileValues{DBMaxSize: strPtr("2048MB")}))
+	assert.Empty(t, RestartRequiredFields(defaults, noSources, FileValues{}, FileValues{DBMaxSize: strPtr("2048MB"), DBMaxMemory: strPtr("2048MB")}))
 
 	// Modifying saved settings marks changed fields, and reverting clears them.
 	edited := FileValues{Host: strPtr("0.0.0.0"), BrowserPort: intPtr(8080)}
@@ -187,6 +215,7 @@ func TestLoadAndSaveFile(t *testing.T) {
 		BrowserPort: intPtr(8090),
 		OpenBrowser: boolPtr(false),
 		DBMaxSize:   strPtr("512MB"),
+		DBMaxMemory: strPtr("1GB"),
 	}
 	require.NoError(t, SaveFile(path, toSave))
 
@@ -273,10 +302,10 @@ func TestManagerLifecycle(t *testing.T) {
 	assert.False(t, snap.RestartRequired)
 	assert.Empty(t, snap.RestartRequiredFields)
 
-	snap, err = mgr.Update(ctx, FileValues{BrowserPort: intPtr(8085), DBMaxSize: strPtr("4GB")})
+	snap, err = mgr.Update(ctx, FileValues{BrowserPort: intPtr(8085), DBMaxSize: strPtr("4GB"), DBMaxMemory: strPtr("4GB")})
 	require.NoError(t, err)
 	assert.True(t, snap.RestartRequired)
-	assert.Equal(t, []string{"browserPort", "dbMaxSize"}, snap.RestartRequiredFields)
+	assert.Equal(t, []string{"browserPort", "dbMaxSize", "dbMaxMemory"}, snap.RestartRequiredFields)
 	assert.Equal(t, running, snap.Effective)
 
 	// Resetting back via nil clears restartRequired.
@@ -394,4 +423,38 @@ func TestCustomRedactionPatternsAndLiveManagerUpdate(t *testing.T) {
 	assert.Equal(t, SourceFlag, flagSnap.Sources.BlockedValues)
 	assert.False(t, flagSnap.RestartRequired)
 	assert.Empty(t, flagSnap.RestartRequiredFields)
+}
+
+func TestParseDBMaxMemory(t *testing.T) {
+	cases := []struct {
+		input   string
+		want    int64
+		wantErr bool
+	}{
+		{input: "", want: -1},
+		{input: "  ", want: -1},
+		{input: "0", wantErr: true},
+		{input: "0B", wantErr: true},
+		{input: "0MB", wantErr: true},
+		{input: "0GB", wantErr: true},
+		{input: "128MB", want: MinDBMaxMemoryBytes},
+		{input: "2GB", want: 2 << 30},
+		{input: "1B", wantErr: true},
+		{input: "64MB", wantErr: true},
+		{input: "134217727", wantErr: true},
+		{input: "134217728", want: MinDBMaxMemoryBytes},
+		{input: "bad", wantErr: true},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.input, func(t *testing.T) {
+			got, err := ParseDBMaxMemory(tc.input)
+			if tc.wantErr {
+				require.Error(t, err)
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, tc.want, got)
+		})
+	}
 }

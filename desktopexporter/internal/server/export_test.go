@@ -173,7 +173,7 @@ func TestExportReconstructionFailuresAreNotAttachments(t *testing.T) {
 		status    int
 	}{
 		{"unsupported", "update metric_records set metric_type = 'Summary'", http.StatusUnprocessableEntity},
-		{"malformed", "update metric_records set metric_type = 'Gauge', datapoints=list_transform(datapoints,lambda d:struct_update(d,value_type:='Double',double_value:=null,int_value:=null))", http.StatusInternalServerError},
+		{"malformed", "update metric_records set metric_type = 'Gauge'; update metric_points set value_type = 'Double', double_value = null, int_value = null", http.StatusInternalServerError},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			require.NoError(t, s.WithDBWrite(func(db *sql.DB) error {

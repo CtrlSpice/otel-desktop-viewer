@@ -238,3 +238,62 @@ func TestStoreSwitchUnsupportedInMemory(t *testing.T) {
 	err = s.CreateDatabase(ctx, filepath.Join(t.TempDir(), "x.duckdb"), nil)
 	require.ErrorIs(t, err, ErrDatabaseSwitchUnsupported)
 }
+
+func readMemoryLimitSetting(t *testing.T, s *Store) string {
+	t.Helper()
+	var limit string
+	require.NoError(t, s.WithDBRead(func(db *sql.DB) error {
+		return db.QueryRowContext(context.Background(), "select current_setting('memory_limit')::varchar").Scan(&limit)
+	}))
+	return limit
+}
+
+func TestStoreMemoryCapAndSwitchPreservation(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	firstPath := filepath.Join(dir, "first.duckdb")
+	secondPath := filepath.Join(dir, "second.duckdb")
+
+	const capBytes = 256 << 20 // 256 MiB
+	s, err := NewStore(ctx, firstPath, zap.NewNop(), WithMemoryCap(capBytes))
+	require.NoError(t, err)
+	defer s.Close()
+
+	assert.Equal(t, int64(capBytes), s.MemoryCap())
+	assert.Equal(t, "256.0 MiB", readMemoryLimitSetting(t, s))
+
+	require.NoError(t, s.CreateDatabase(ctx, secondPath, nil))
+	assert.Equal(t, "256.0 MiB", readMemoryLimitSetting(t, s))
+
+	require.NoError(t, s.OpenDatabase(ctx, firstPath, nil))
+	assert.Equal(t, "256.0 MiB", readMemoryLimitSetting(t, s))
+
+	corruptPath := filepath.Join(dir, "corrupt.duckdb")
+	require.NoError(t, os.WriteFile(corruptPath, []byte("not-a-duckdb"), 0o600))
+	require.Error(t, s.OpenDatabase(ctx, corruptPath, nil))
+	assert.Equal(t, firstPath, s.DBPath())
+	assert.Equal(t, "256.0 MiB", readMemoryLimitSetting(t, s))
+
+	// Omitting a positive cap leaves memory_limit unset for internal test stores.
+	defaultStore, err := NewStore(ctx, "", zap.NewNop(), WithMemoryCap(0))
+	require.NoError(t, err)
+	defer defaultStore.Close()
+	assert.Equal(t, int64(0), defaultStore.MemoryCap())
+	defaultLimit := readMemoryLimitSetting(t, defaultStore)
+	assert.NotEmpty(t, defaultLimit)
+	assert.NotEqual(t, "256.0 MiB", defaultLimit)
+
+	// Paths containing '#' fall back to initConn without DSN query parsing and still apply memory_limit.
+	hashPath := filepath.Join(dir, "session#1.duckdb")
+	hashStore, err := NewStore(ctx, hashPath, zap.NewNop(), WithMemoryCap(capBytes))
+	require.NoError(t, err)
+	assert.Equal(t, "256.0 MiB", readMemoryLimitSetting(t, hashStore))
+	insertNamedLog(t, hashStore, "hash-path-log")
+	require.NoError(t, hashStore.Close())
+
+	reopenedHashStore, err := NewStore(ctx, hashPath, zap.NewNop(), WithMemoryCap(capBytes))
+	require.NoError(t, err)
+	defer reopenedHashStore.Close()
+	assert.Equal(t, "256.0 MiB", readMemoryLimitSetting(t, reopenedHashStore))
+	assert.Equal(t, []string{"hash-path-log"}, logBodies(t, reopenedHashStore))
+}

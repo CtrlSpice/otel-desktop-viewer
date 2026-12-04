@@ -64,10 +64,10 @@ func TestMetricSummaryTimePredicateShapes(t *testing.T) {
 		wantDPWhere string
 		wantArgs    []any
 	}{
-		{"unbounded", timerange.TimeRange{}, "exists (select 1 from metric_datapoints d where d.metric_id = s.id)", "", []any{}},
-		{"end only", timerange.TimeRange{End: &end}, "exists (select 1 from metric_datapoints d where d.metric_id = s.id and d.timestamp <= $1::ubigint)", "where d.timestamp <= $1::ubigint", []any{"20"}},
-		{"start only", timerange.TimeRange{Start: &start}, "exists (select 1 from metric_datapoints d where d.metric_id = s.id and d.timestamp >= $1::ubigint)", "where d.timestamp >= $1::ubigint", []any{"10"}},
-		{"bounded", timerange.TimeRange{Start: &start, End: &end}, "exists (select 1 from metric_datapoints d where d.metric_id = s.id and d.timestamp >= $1::ubigint and d.timestamp <= $2::ubigint)", "where d.timestamp >= $1::ubigint and d.timestamp <= $2::ubigint", []any{"10", "20"}},
+		{"unbounded", timerange.TimeRange{}, "exists (select 1 from metric_points d where d.metric_id = s.id)", "", []any{}},
+		{"end only", timerange.TimeRange{End: &end}, "exists (select 1 from metric_points d where d.metric_id = s.id and d.timestamp <= $1::ubigint)", "where d.timestamp <= $1::ubigint", []any{"20"}},
+		{"start only", timerange.TimeRange{Start: &start}, "exists (select 1 from metric_points d where d.metric_id = s.id and d.timestamp >= $1::ubigint)", "where d.timestamp >= $1::ubigint", []any{"10"}},
+		{"bounded", timerange.TimeRange{Start: &start, End: &end}, "exists (select 1 from metric_points d where d.metric_id = s.id and d.timestamp >= $1::ubigint and d.timestamp <= $2::ubigint)", "where d.timestamp >= $1::ubigint and d.timestamp <= $2::ubigint", []any{"10", "20"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			_, where, args, err := buildMetricSQL(nil, tc.timeRange)
@@ -77,4 +77,31 @@ func TestMetricSummaryTimePredicateShapes(t *testing.T) {
 			require.Equal(t, tc.wantArgs, args)
 		})
 	}
+}
+
+func TestSearchSummariesSQLSingleServiceIdentitySkipsSearchOwners(t *testing.T) {
+	t.Parallel()
+	start, end := uint64(100), uint64(200)
+	criteria := map[string]any{
+		"type": "group",
+		"group": map[string]any{
+			"logicalOperator": "AND",
+			"children": []any{
+				map[string]any{
+					"type": "condition",
+					"query": map[string]any{
+						"field":         map[string]any{"name": "serviceIdentity", "searchScope": "field"},
+						"fieldOperator": "=",
+						"value":         "checkout",
+					},
+				},
+			},
+		},
+	}
+	query, args, err := searchSummariesSQL(timerange.TimeRange{Start: &start, End: &end}, criteria, search.ResultOptions{})
+	require.NoError(t, err)
+	require.NotContains(t, query, "search_owners")
+	require.NotContains(t, query, "search_scope")
+	require.Contains(t, query, "exists(select 1 from metric_records mr where mr.id=s.id")
+	require.Equal(t, []any{"100", "200", "checkout"}, args)
 }

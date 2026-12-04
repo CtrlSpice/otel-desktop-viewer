@@ -1262,6 +1262,7 @@ func TestClearMetrics(t *testing.T) {
 	assert.Equal(t, 0, storetest.CountRows(t, s, ctx, "select count(*) from exemplars"))
 
 	assert.Zero(t, storetest.CountRows(t, s, ctx, "select count(*) from metric_records"), "owned bounds disappear with records")
+	assert.Zero(t, storetest.CountRows(t, s, ctx, "select count(*) from metric_points"), "flat points disappear on clear")
 }
 
 func TestExpHistogramZeroThresholdRoundTrip(t *testing.T) {

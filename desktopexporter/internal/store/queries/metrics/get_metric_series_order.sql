@@ -1,21 +1,18 @@
--- Prune owning records by metric and timestamp bounds before expanding points.
--- Filter exact timestamps before cohort grouping, label preparation or sorting.
-with scoped_points as materialized (
-    select r.id as metric_id, r.received_order,
-        unnest(list_filter(r.datapoints, lambda p:
-            (list_extract($2::ubigint[], 1) is null or p.timestamp >= list_extract($2::ubigint[], 1)) and
-            (list_extract($3::ubigint[], 1) is null or p.timestamp <= list_extract($3::ubigint[], 1)))) as d
-    from metric_records r
-    where r.id = $1::uuid
-      and (list_extract($2::ubigint[], 1) is null or r.point_time_max >= list_extract($2::ubigint[], 1))
-      and (list_extract($3::ubigint[], 1) is null or r.point_time_min <= list_extract($3::ubigint[], 1))
-), requested as (
-    select distinct unnest($4::varchar[]) as id
+-- Filter metric_points directly by metric, timestamp bounds, and requested series.
+with requested as materialized (
+    select distinct try_cast(id as uuid) as id
+    from (select unnest($4::varchar[]) as id)
+    where try_cast(id as uuid) is not null
 ), selected_series as materialized (
-    select q.id, first(p.d.attributes order by p.received_order, p.d.id) as attributes
-    from scoped_points p join requested q
-      on q.id = md5(p.metric_id::varchar || ':' || p.d.attribute_key)::uuid::varchar
-    group by q.id
+    select d.series_id::varchar as id,
+        first(d.attributes order by r.received_order, d.id) as attributes
+    from metric_points d
+    join metric_records r on r.record_id = d.record_id
+    join requested q on q.id = d.series_id
+    where d.metric_id = $1::uuid
+      and (list_extract($2::ubigint[], 1) is null or d.timestamp >= list_extract($2::ubigint[], 1))
+      and (list_extract($3::ubigint[], 1) is null or d.timestamp <= list_extract($3::ubigint[], 1))
+    group by d.series_id
 ), column_parts as materialized (
     select s.id, variant_to_parquet_variant(attribute_native_field(
         variant_to_parquet_variant(variant_normalize(s.attributes))::struct(metadata blob, value blob),

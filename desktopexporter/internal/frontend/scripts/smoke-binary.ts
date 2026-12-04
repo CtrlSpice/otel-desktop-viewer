@@ -468,7 +468,7 @@ try {
       variant_typeof(attributes['smoke.text']) FROM spans`,
   })
   assert.deepEqual(stored.rows, [
-    [28, 'VARIANT', 'INT64', exactInteger, 'VARCHAR'],
+    [29, 'VARIANT', 'INT64', exactInteger, 'VARCHAR'],
   ])
   assert.equal(stored.truncated, false)
 
@@ -1084,7 +1084,7 @@ try {
   assert.deepEqual(errors, [])
   assertRunning()
   console.log(
-    `Embedded smoke passed (EVALS=${mode}): UI, feature flag, all-signal ingestion, schema 28, native Variant, 200-level display/Find/Copy, bounded children, exact Arrow values, service identity, trace export, Live off/on selection, redacted browser import and actual CLI imports retaining all three inspected signals`
+    `Embedded smoke passed (EVALS=${mode}): UI, feature flag, all-signal ingestion, schema 29, native Variant, 200-level display/Find/Copy, bounded children, exact Arrow values, service identity, trace export, Live off/on selection, redacted browser import and actual CLI imports retaining all three inspected signals`
   )
 } catch (error) {
   console.error(output)

@@ -60,10 +60,12 @@ Each record keeps its received Resource (telemetry source) and Scope
 | --- | --- |
 | `spans` | Span fields, attributes, events and links. |
 | `logs` | Log fields, attributes and body. |
-| `metric_records` | Received Metric descriptors, metadata, datapoints and exemplars. |
+| `metric_records` | Received Metric descriptors, metadata, Resource and Scope. |
+| `metric_points` | Flat Metric datapoints linked to their received record and logical Metric. |
+| `exemplars` | Flat Metric exemplars linked to their datapoint and logical Metric. |
 | `eval_records` | Received Evaluation Experiment batches with nested Cases, Results, Grades and Steps. |
 
-Views expose children and latest revisions as `events`, `links`, `metric_datapoints`, `exemplars`, `eval_experiments`, `eval_cases`, `eval_results`, `eval_grades` and `eval_steps`.
+Views expose children, series and latest revisions as `events`, `links`, `metrics`, `metric_series`, `metric_datapoints`, `eval_experiments`, `eval_cases`, `eval_results`, `eval_grades` and `eval_steps`.
 Definitions are in [`queries/ddl`](../desktopexporter/internal/store/queries/ddl/).
 
 Span lookup needs received `traceID` and `spanID`. References can point to spans
@@ -117,6 +119,7 @@ the callback returns.
 [`retention.go`](../desktopexporter/internal/store/retention.go) enforces the
 size cap by pruning old OTLP spans, logs and datapoints with their children.
 Stored Evaluation Experiments are deleted manually and are never pruned by the size cap.
+DuckDB's working memory limit (`--db-max-memory`, defaulting to `2GB` with a `128MB` minimum) is applied when opening and switching database connections in [`store.go`](../desktopexporter/internal/store/store.go).
 Defaults and limits: [Command-line options](command-line-options.md).
 
 ## Queries

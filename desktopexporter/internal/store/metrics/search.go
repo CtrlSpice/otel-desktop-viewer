@@ -172,7 +172,7 @@ func GetMetricAttributeDefinitions(ctx context.Context, db *sql.DB) (json.RawMes
 // buildMetricSQL builds the WHERE clause for the metric Search query.
 func buildMetricSQL(queryNode *search.QueryNode, timeRange timerange.TimeRange) (cteSQL string, whereSQL string, args []any, err error) {
 	dpCondition, timeParams := search.TimePredicate("d.timestamp", timeRange.Start, timeRange.End)
-	timeCondition := "exists (select 1 from metric_datapoints d where d.metric_id = s.id"
+	timeCondition := "exists (select 1 from metric_points d where d.metric_id = s.id"
 	if dpCondition != "" {
 		timeCondition += " and " + dpCondition
 	}
@@ -182,7 +182,18 @@ func buildMetricSQL(queryNode *search.QueryNode, timeRange timerange.TimeRange) 
 
 // MatchingRowsSQL uses the same metric identity and datapoint eligibility as search.
 func MatchingRowsSQL(queryNode *search.QueryNode, timeRange timerange.TimeRange) (string, []any, error) {
-	cte, where, args, err := buildMetricSQL(queryNode, timeRange)
+	return MatchingRowsSQLWithScope(queryNode, timeRange, nil)
+}
+
+// MatchingRowsSQLWithScope shares hoisted token lookups across signals when shared is non-nil.
+func MatchingRowsSQLWithScope(queryNode *search.QueryNode, timeRange timerange.TimeRange, shared *searchindex.SharedScope) (string, []any, error) {
+	dpCondition, timeParams := search.TimePredicate("d.timestamp", timeRange.Start, timeRange.End)
+	timeCondition := "exists (select 1 from metric_points d where d.metric_id = s.id"
+	if dpCondition != "" {
+		timeCondition += " and " + dpCondition
+	}
+	timeCondition += ")"
+	cte, where, args, err := searchindex.BuildSearchSQLWithScope(queryNode, metricFieldMapper(), timeCondition, timeParams, "metric", "try_cast(search_record.root_key as uuid)=s.id", shared)
 	return cte + " select s.* " + metricSearchFrom + " where " + where, args, err
 }
 
@@ -198,8 +209,8 @@ func metricFieldMapper() search.FieldMapper {
 		"metric":    {Documents: map[string]string{"metadata": "mr.metadata"}, Correlation: "metric_records mr where mr.id=s.id"},
 		"resource":  {Documents: map[string]string{"attributes": "mr.resource.attributes"}, Correlation: "metric_records mr where mr.id=s.id"},
 		"scope":     {Documents: map[string]string{"attributes": "mr.scope.attributes"}, Correlation: "metric_records mr where mr.id=s.id"},
-		"datapoint": {Documents: map[string]string{"attributes": "d.attributes"}, Correlation: "metric_datapoints d where d.metric_id = s.id"},
-		"exemplar":  {Documents: map[string]string{"attributes": "e.attributes"}, Correlation: "exemplars e join metric_datapoints d on d.id = e.metric_datapoint_id where d.metric_id = s.id"},
+		"datapoint": {Documents: map[string]string{"attributes": "d.attributes"}, Correlation: "metric_points d where d.metric_id = s.id"},
+		"exemplar":  {Documents: map[string]string{"attributes": "e.attributes"}, Correlation: "exemplars e where e.metric_id = s.id"},
 	}, func(f *search.FieldDefinition) (search.ResolvedExpression, error) {
 		e, err := mapMetricFieldExpression(f)
 		e.SQL = strings.ReplaceAll(e.SQL, "s.", "mr.")

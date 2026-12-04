@@ -749,6 +749,7 @@ export type SettingField =
   | 'browserPort'
   | 'openBrowser'
   | 'dbMaxSize'
+  | 'dbMaxMemory'
   | 'selfTelemetryEndpoint'
   | 'blockedKeyPatterns'
   | 'blockedValues'
@@ -760,6 +761,7 @@ export type SettingsValues = {
   browserPort: number
   openBrowser: boolean
   dbMaxSize: string
+  dbMaxMemory: string
   selfTelemetryEndpoint: string
   blockedKeyPatterns: string[]
   blockedValues: string[]
@@ -772,6 +774,7 @@ export type SavedSettings = {
   browserPort?: number | null
   openBrowser?: boolean | null
   dbMaxSize?: string | null
+  dbMaxMemory?: string | null
   selfTelemetryEndpoint?: string | null
   blockedKeyPatterns?: string[] | null
   blockedValues?: string[] | null

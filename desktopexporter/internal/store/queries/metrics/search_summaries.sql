@@ -1,53 +1,51 @@
--- Share the flattened point projection across native search hits, window counts,
--- last values and all-time series cardinality. Re-expanding the owning lists for
--- each consumer repeatedly decodes the same nested VARIANT payloads.
-with metric_datapoints as materialized (select * from main.metric_datapoints),
-{{if .CTEs}}{{.CTEs}},{{end}}
-		filtered_metrics as (
+-- Query flat metric_points directly without reading attributes or joining metric_records.
+with {{if .CTEs}}{{.CTEs}},
+{{end}}{{if .CandidateLimit}}		filtered_metrics as materialized (
 			select s.*
 			{{.From}}
 			where {{.Where}}
 		),
 		metric_latest_dp as (
 			select d.metric_id, max(d.timestamp) as last_dp_ts
-			from metric_datapoints d
+			from metric_points d
 			inner join filtered_metrics fm on d.metric_id = fm.id
 			{{.DatapointWhere}}
 			group by d.metric_id
 		),
-		candidate_metrics as (
+		candidate_metrics as materialized (
 			select fm.*
 			from filtered_metrics fm
 			left join metric_latest_dp mldp on mldp.metric_id = fm.id
 			{{if .CandidateOrder}}order by {{.CandidateOrder}}{{.CandidateLimit}}{{end}}
 		),
-		filtered_dps as (
-			select d.*, fm.metric_type from metric_datapoints d
+{{else}}		candidate_metrics as materialized (
+			select s.*
+			{{.From}}
+			where {{.Where}}
+		),
+{{end}}		-- Single-pass window stats over selected candidate_metrics so DuckDB pushes
+		-- metric_id IN (...) dynamic filters into metric_points once instead of three times.
+		metric_window_stats as (
+			select
+				d.metric_id,
+				max(d.timestamp) as last_dp_ts,
+				count(distinct d.series_id) as series_count,
+				count(*) as datapoint_count,
+				arg_max(coalesce(d.double_value, d.int_value), d.timestamp) filter (where fm.metric_type in ('Gauge', 'Sum')) as last_value
+			from metric_points d
 			inner join candidate_metrics fm on d.metric_id = fm.id
 			{{.DatapointWhere}}
+			group by d.metric_id
 		),
-		-- series_count is window-scoped; series_cardinality covers all retained
-		-- datapoints. Identity-only series rows do not count as active.
-		metric_counts as (
-			select metric_id, count(distinct series_id) as series_count, count(*) as datapoint_count
-			from filtered_dps
-			group by metric_id
-		),
+{{if .DatapointWhere}}		-- series_count is window-scoped while series_cardinality covers all retained
+		-- datapoints when a time window narrows the active set.
 		metric_series_cardinality as (
 			select metric_id, count(distinct series_id) as series_cardinality
-			from metric_datapoints
+			from metric_points
 			where metric_id in (select id from candidate_metrics)
 			group by metric_id
 		),
-		metric_last_value as (
-			select
-				d.metric_id,
-				arg_max(coalesce(d.double_value, d.int_value), d.timestamp) as last_value
-			from filtered_dps d
-			where d.metric_type in ('Gauge', 'Sum')
-			group by d.metric_id
-		),
-		summary_rows as (
+{{end}}		summary_rows as (
 			select
 				fm.id,
 				fm.name,
@@ -56,16 +54,14 @@ with metric_datapoints as materialized (select * from main.metric_datapoints),
 				fm.aggregation_temporality,
 				fm.is_monotonic,
 				fm.service_name,
-				mc.series_count,
-				coalesce(msc_all.series_cardinality, 0) as series_cardinality,
-				mc.datapoint_count,
-				mlv.last_value,
-				mldp.last_dp_ts
+				mws.series_count,
+				{{if .DatapointWhere}}coalesce(msc_all.series_cardinality, 0){{else}}coalesce(mws.series_count, 0){{end}} as series_cardinality,
+				mws.datapoint_count,
+				mws.last_value,
+				mws.last_dp_ts
 			from candidate_metrics fm
-			left join metric_latest_dp mldp on mldp.metric_id = fm.id
-			left join metric_counts mc on mc.metric_id = fm.id
-			left join metric_series_cardinality msc_all on msc_all.metric_id = fm.id
-			left join metric_last_value mlv on mlv.metric_id = fm.id
+			left join metric_window_stats mws on mws.metric_id = fm.id
+			{{if .DatapointWhere}}left join metric_series_cardinality msc_all on msc_all.metric_id = fm.id{{end}}
 		),
 		selected_summaries as (
 			select *

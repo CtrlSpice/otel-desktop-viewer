@@ -1791,7 +1791,7 @@ func TestGetMetricView_IntegerExemplarSelectionRemainsExactAbove2Pow53(t *testin
 	require.NoError(t, s.WithDBWrite(func(db *sql.DB) error {
 		for i := range n {
 			id := fmt.Sprintf("00000000-0000-0000-0000-%012d", i+1)
-			if _, err := db.Exec(`update metric_records set datapoints=list_transform(datapoints,lambda d:struct_update(d,exemplars:=list_transform(d.exemplars,lambda e:case when e.int_value=$2 then struct_update(e,id:=$1::uuid) else e end)))`,
+			if _, err := db.Exec(`update exemplars set id=$1::uuid where int_value=$2`,
 				id, baseValue+int64(i)); err != nil {
 				return err
 			}
@@ -1846,7 +1846,7 @@ func TestGetMetricView_MixedExemplarSelectionUsesExactIntegerTieBreak(t *testing
 	require.NoError(t, s.WithDBWrite(func(db *sql.DB) error {
 		for i := range n {
 			id := fmt.Sprintf("00000000-0000-0000-0000-%012d", i+1)
-			if _, err := db.Exec(`update metric_records set datapoints=list_transform(datapoints,lambda d:struct_update(d,exemplars:=list_transform(d.exemplars,lambda e:case when e.timestamp=$2 then struct_update(e,id:=$1::uuid) else e end)))`, id, i+1); err != nil {
+			if _, err := db.Exec(`update exemplars set id=$1::uuid where timestamp=$2`, id, i+1); err != nil {
 				return err
 			}
 		}

@@ -21,6 +21,7 @@ const DEFAULTS: SettingsValues = {
   browserPort: 8000,
   openBrowser: true,
   dbMaxSize: '2GB',
+  dbMaxMemory: '2GB',
   selfTelemetryEndpoint: '',
   blockedKeyPatterns: [],
   blockedValues: [],
@@ -40,6 +41,7 @@ function makeSnapshot(
       browserPort: 'default',
       openBrowser: 'default',
       dbMaxSize: 'default',
+      dbMaxMemory: 'default',
       selfTelemetryEndpoint: 'default',
       blockedKeyPatterns: 'default',
       blockedValues: 'default',
@@ -61,6 +63,7 @@ describe('settings-form', () => {
         browserPort: 'file',
         openBrowser: 'file',
         dbMaxSize: 'default',
+        dbMaxMemory: 'default',
         selfTelemetryEndpoint: 'default',
         blockedKeyPatterns: 'default',
         blockedValues: 'default',
@@ -76,6 +79,8 @@ describe('settings-form', () => {
       openBrowser: false,
       dbMaxSize: '2',
       dbMaxSizeUnit: 'GB',
+      dbMaxMemory: '2',
+      dbMaxMemoryUnit: 'GB',
       selfTelemetryEnabled: false,
       selfTelemetryEndpoint: '',
       blockedKeyPatterns: '',
@@ -133,6 +138,20 @@ describe('settings-form', () => {
       isDraftDirty({ ...zeroDraft, dbMaxSizeUnit: 'MB' }, zeroSnapshot)
     ).toBe(false)
     expect(buildSavedPayload(zeroDraft, DEFAULTS).dbMaxSize).toBe('0')
+
+    // Valid byte sizes near MAX_INT64 clamp at MAX_INT64 / ONE_MB instead of overflowing validation.
+    const maxInt64 = '9223372036854775807'
+    expect(parseDBMaxSize(maxInt64)).toEqual({
+      value: '8796093022207',
+      unit: 'MB',
+    })
+    const maxSnapshot = makeSnapshot({ saved: { dbMaxSize: maxInt64 } })
+    const maxDraft = draftFromSnapshot(maxSnapshot)
+    expect(validateSettingsDraft(maxDraft)).toEqual({})
+    expect(isDraftDirty(maxDraft, maxSnapshot)).toBe(false)
+    expect(
+      buildSavedPayload(maxDraft, DEFAULTS, maxSnapshot.saved).dbMaxSize
+    ).toBe(maxInt64)
   })
 
   it('tracks selfTelemetryEnabled and compares effective endpoint strings', () => {
@@ -192,6 +211,9 @@ describe('settings-form', () => {
     expect(SETTING_HELP.selfTelemetryEndpoint).toBe(
       'Exports viewer traces and metrics (e.g. localhost:4327).'
     )
+    expect(SETTING_HELP.dbMaxMemory).toBe(
+      'Caps memory used for queries and ingestion, minimum 128MB.'
+    )
 
     expect(
       validateSettingsDraft({ ...base, dbMaxSize: '512', dbMaxSizeUnit: 'MB' })
@@ -207,6 +229,37 @@ describe('settings-form', () => {
         dbMaxSizeUnit: 'TB',
       }).dbMaxSize
     ).toBeDefined()
+
+    expect(
+      validateSettingsDraft({
+        ...base,
+        dbMaxMemory: '128',
+        dbMaxMemoryUnit: 'MB',
+      })
+    ).toEqual({})
+    expect(
+      validateSettingsDraft({ ...base, dbMaxMemory: '0' }).dbMaxMemory
+    ).toBe('Minimum memory limit is 128MB.')
+    expect(
+      validateSettingsDraft({
+        ...base,
+        dbMaxMemory: '0',
+        dbMaxMemoryUnit: 'MB',
+      }).dbMaxMemory
+    ).toBe('Minimum memory limit is 128MB.')
+    expect(
+      validateSettingsDraft({
+        ...base,
+        dbMaxMemory: '64',
+        dbMaxMemoryUnit: 'MB',
+      }).dbMaxMemory
+    ).toBe('Minimum memory limit is 128MB.')
+    expect(
+      validateSettingsDraft({ ...base, dbMaxMemory: '' }).dbMaxMemory
+    ).toBe('Enter a whole number (like 2), minimum 128MB.')
+    expect(
+      validateSettingsDraft({ ...base, dbMaxMemory: 'lots' }).dbMaxMemory
+    ).toBe('Use a whole number, minimum 128MB.')
 
     expect(
       validateSettingsDraft({
@@ -360,6 +413,7 @@ describe('settings-form', () => {
         browserPort: 'flag',
         openBrowser: 'flag',
         dbMaxSize: 'default',
+        dbMaxMemory: 'default',
         selfTelemetryEndpoint: 'default',
         blockedKeyPatterns: 'flag',
         blockedValues: 'flag',

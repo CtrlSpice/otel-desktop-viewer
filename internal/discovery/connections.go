@@ -27,12 +27,18 @@ func (b *Builder) ServiceConnections(query Query) string {
 	if query.Native {
 		sourceID, targetID = "s.entry.serviceIdentity", "t.entry.serviceIdentity"
 	}
-	return b.connectionRecords(query) + `, summaries as (` + b.Services(unscoped) + `), grouped as (
+	return b.connectionRecords(query) + `, grouped as materialized (
     select source, target, count(*) as span_count, count(distinct trace_id) as trace_count,
         count(*) filter (where status_code = 2) as error_count
     from connections where source = ` + identity + ` or target = ` + identity + `
     group by source, target
-)
+), connected_services as materialized (
+    select source as ref from grouped
+    union
+    select target as ref from grouped
+), connected_resources as materialized (
+    select resource_id from search_service_resources where service_ref in (select ref from connected_services)
+), summaries as (` + b.services(unscoped, "connected_resources", "connected_services") + `)
 select ` + entry + ` as entry
 from grouped g
 join summaries s on ` + sourceID + ` = g.source

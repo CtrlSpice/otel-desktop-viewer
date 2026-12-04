@@ -73,6 +73,7 @@ const SETTING_FIELDS: SettingField[] = [
   'browserPort',
   'openBrowser',
   'dbMaxSize',
+  'dbMaxMemory',
   'selfTelemetryEndpoint',
   'blockedKeyPatterns',
   'blockedValues',
@@ -124,6 +125,7 @@ function isSettingsValues(values: SettingsValues): boolean {
     isPortValue(values.browserPort) &&
     isBooleanValue(values.openBrowser) &&
     isStringValue(values.dbMaxSize) &&
+    isStringValue(values.dbMaxMemory) &&
     isStringValue(values.selfTelemetryEndpoint) &&
     isStringArray(values.blockedKeyPatterns) &&
     isStringArray(values.blockedValues)
@@ -151,6 +153,7 @@ function isSavedSettings(saved: SavedSettings): boolean {
     isOptionalPort(saved.browserPort) &&
     isOptionalBoolean(saved.openBrowser) &&
     isOptionalString(saved.dbMaxSize) &&
+    isOptionalString(saved.dbMaxMemory) &&
     isOptionalString(saved.selfTelemetryEndpoint) &&
     isOptionalStringArray(saved.blockedKeyPatterns) &&
     isOptionalStringArray(saved.blockedValues)

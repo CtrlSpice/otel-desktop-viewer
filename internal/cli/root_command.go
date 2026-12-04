@@ -115,6 +115,7 @@ func newRootCommand(
 				BrowserPort:            resolved.Effective.BrowserPort,
 				DB:                     runOptions.DB,
 				DBMaxSize:              resolved.Effective.DBMaxSize,
+				DBMaxMemory:            resolved.Effective.DBMaxMemory,
 				OpenBrowser:            &effectiveOpenBrowser,
 				SettingsFile:           resolvedPath,
 				SettingSources:         resolved.Sources,
@@ -154,6 +155,7 @@ func newRootCommand(
 	root.Flags().BoolVar(&openBrowser, "open-browser", openBrowser, "Open viewer after startup")
 	root.Flags().StringVar(&options.DB, "db", "", "DuckDB file path; omit for managed sessions")
 	root.Flags().StringVar(&options.DBMaxSize, "db-max-size", "", "Maximum telemetry-store size (defaults to 2GB; 0 disables pruning)")
+	root.Flags().StringVar(&options.DBMaxMemory, "db-max-memory", "", "Maximum memory for queries and ingestion, minimum 128MB (defaults to 2GB)")
 	root.Flags().StringVar(&options.SelfTelemetryEndpoint, "self-telemetry-endpoint", "", "Export the viewer's own traces and metrics to this OTLP/gRPC endpoint")
 	root.Flags().StringArrayVar(&options.BlockedKeyPatterns, "redact-key-pattern", nil, "Additional key regex whose value is masked (repeatable)")
 	root.Flags().StringArrayVar(&options.BlockedValues, "redact-value-pattern", nil, "Additional value regex masked in text (repeatable)")
@@ -217,6 +219,10 @@ func flagOverrides(cmd *cobra.Command, options collector.ConfigOptions, openBrow
 	if flags.Changed("db-max-size") {
 		v := options.DBMaxSize
 		overrides.DBMaxSize = &v
+	}
+	if flags.Changed("db-max-memory") {
+		v := options.DBMaxMemory
+		overrides.DBMaxMemory = &v
 	}
 	if flags.Changed("self-telemetry-endpoint") {
 		v := options.SelfTelemetryEndpoint
@@ -336,6 +342,7 @@ VIEWER FLAGS
       --open-browser                        Open viewer after startup (default true)
       --db string                           DuckDB file path; omit for managed sessions
       --db-max-size string                  Maximum telemetry-store size (defaults to 2GB; 0 disables pruning)
+      --db-max-memory string                Maximum memory for queries and ingestion, minimum 128MB (defaults to 2GB)
       --self-telemetry-endpoint string      Export the viewer's own traces and metrics to this OTLP/gRPC endpoint
       --redact-key-pattern stringArray      Additional key regex whose value is masked (repeatable)
       --redact-value-pattern stringArray    Additional value regex masked in text (repeatable)

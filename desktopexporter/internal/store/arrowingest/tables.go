@@ -32,8 +32,8 @@ var shapes = map[string]tableShape{
 		field("id", text), field("trace_id", text), field("span_id", u64), field("linked_trace_id", text), field("linked_span_id", u64), field("trace_state", text), field("attributes", blob), field("dropped_attributes_count", u32), field("flags", u32), field("ordinal", u32),
 	}, []string{"attributes"}, []string{"id", "trace_id", "linked_trace_id"}},
 	"exemplars": {[]arrow.Field{
-		field("id", text), field("metric_datapoint_id", text), field("timestamp", u64), field("double_value", f64), field("int_value", i64), field("trace_id", text), field("span_id", u64), field("attributes", blob),
-	}, []string{"attributes"}, []string{"id", "metric_datapoint_id", "trace_id"}},
+		field("id", text), field("metric_datapoint_id", text), field("metric_id", text), field("exemplar_ordinal", u32), field("timestamp", u64), field("double_value", f64), field("int_value", i64), field("trace_id", text), field("span_id", u64), field("attributes", blob),
+	}, []string{"attributes"}, []string{"id", "metric_datapoint_id", "metric_id", "trace_id"}},
 	"metrics": {[]arrow.Field{
 		field("id", text), field("resource_id", text), field("resource_payload_id", text), field("scope_id", text), field("name", text), field("description", text), field("unit", text), field("metadata", blob), field("metric_type", text), field("aggregation_temporality", i32), field("is_monotonic", arrow.FixedWidthTypes.Boolean), field("service_name", text), field("resource", resource), field("scope", scope),
 	}, []string{"metadata", "resource.attributes", "scope.attributes"}, []string{"id", "resource_id", "resource_payload_id", "scope_id"}},
@@ -85,3 +85,5 @@ func TableFields(table string) []arrow.Field {
 }
 func (a *Appender) Builder() *array.RecordBuilder { return a.b }
 func (a *Appender) FinishParent()                 { a.appendContext(); a.n++ }
+func (a *Appender) FinishRow()                    { a.n++ }
+func (a *Appender) Len() int                      { return a.n }
