@@ -78,3 +78,30 @@ func TestMetricSummaryTimePredicateShapes(t *testing.T) {
 		})
 	}
 }
+
+func TestSearchSummariesSQLSingleServiceIdentitySkipsSearchOwners(t *testing.T) {
+	t.Parallel()
+	start, end := uint64(100), uint64(200)
+	criteria := map[string]any{
+		"type": "group",
+		"group": map[string]any{
+			"logicalOperator": "AND",
+			"children": []any{
+				map[string]any{
+					"type": "condition",
+					"query": map[string]any{
+						"field":         map[string]any{"name": "serviceIdentity", "searchScope": "field"},
+						"fieldOperator": "=",
+						"value":         "checkout",
+					},
+				},
+			},
+		},
+	}
+	query, args, err := searchSummariesSQL(timerange.TimeRange{Start: &start, End: &end}, criteria, search.ResultOptions{})
+	require.NoError(t, err)
+	require.NotContains(t, query, "search_owners")
+	require.NotContains(t, query, "search_scope")
+	require.Contains(t, query, "exists(select 1 from metric_records mr where mr.id=s.id")
+	require.Equal(t, []any{"100", "200", "checkout"}, args)
+}

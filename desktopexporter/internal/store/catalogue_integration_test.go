@@ -498,3 +498,171 @@ func TestUnscopedDiscoveryAndFiltersKeepOwnerBoundaries(t *testing.T) {
 		return nil
 	}))
 }
+
+func TestMetricMultiRecordAndNegatedSearchBoundaries(t *testing.T) {
+	s, err := store.NewStore(t.Context(), "", nil)
+	require.NoError(t, err)
+	defer s.Close()
+
+	ingestMetric := func(svc, desc, metaRev, dpLabel, exLabel, tag string, ts uint64) {
+		m := pmetric.NewMetrics()
+		rm := m.ResourceMetrics().AppendEmpty()
+		rm.Resource().Attributes().PutStr("service.name", svc)
+		tags := rm.Resource().Attributes().PutEmptySlice("tags")
+		tags.AppendEmpty().SetStr(tag)
+		sm := rm.ScopeMetrics().AppendEmpty()
+		sm.Scope().SetName("scope.metrics")
+		metric := sm.Metrics().AppendEmpty()
+		metric.SetName("rpc.latency")
+		metric.SetDescription(desc)
+		metric.SetUnit("ms")
+		metric.Metadata().PutStr("revision", metaRev)
+		dp := metric.SetEmptyGauge().DataPoints().AppendEmpty()
+		dp.SetTimestamp(pcommon.Timestamp(ts))
+		dp.SetDoubleValue(12.5)
+		dp.Attributes().PutStr("route", dpLabel)
+		ex := dp.Exemplars().AppendEmpty()
+		ex.SetTimestamp(pcommon.Timestamp(ts))
+		ex.SetDoubleValue(12.5)
+		ex.FilteredAttributes().PutStr("sample", exLabel)
+		require.NoError(t, s.WithConn(func(c driver.Conn) error { return metrics.Ingest(t.Context(), c, m) }))
+	}
+
+	// Two received records share logical identity (same resource, scope, name, unit, type).
+	ingestMetric("checkout", "first_desc", "rev_one", "route_one", "ex_one", "canary", 100)
+	ingestMetric("checkout", "second_desc", "rev_two", "route_two", "ex_two", "canary", 200)
+	// A second distinct metric for negation and service filtering checks.
+	ingestMetric("payments", "third_desc", "rev_three", "route_three", "ex_three", "stable", 300)
+
+	fieldCond := func(name, op, val string) search.QueryNode {
+		return search.QueryNode{Type: "condition", Query: &search.Query{
+			Field:         &search.FieldDefinition{Name: name, SearchScope: "field"},
+			FieldOperator: op,
+			Value:         val,
+		}}
+	}
+	attrCond := func(scope, name, typ, op, val string) search.QueryNode {
+		return search.QueryNode{Type: "condition", Query: &search.Query{
+			Field:         &search.FieldDefinition{Name: name, SearchScope: "attribute", AttributeScope: scope, Type: typ},
+			FieldOperator: op,
+			Value:         val,
+		}}
+	}
+	andGroup := func(children ...search.QueryNode) *search.QueryNode {
+		return &search.QueryNode{Type: "group", Group: &search.QueryGroup{LogicalOperator: "AND", Children: children}}
+	}
+	orGroup := func(children ...search.QueryNode) *search.QueryNode {
+		return &search.QueryNode{Type: "group", Group: &search.QueryGroup{LogicalOperator: "OR", Children: children}}
+	}
+
+	var checkoutRef string
+	require.NoError(t, s.WithDBRead(func(db *sql.DB) error {
+		return db.QueryRow(`select ref from search_services where name = 'checkout'`).Scan(&checkoutRef)
+	}))
+
+	// Single-condition queries find both current and superseded received descriptors.
+	svcCheckout := fieldCond("serviceIdentity", "=", checkoutRef)
+	require.Equal(t, 1, ftsSummaryCount(t, s, "metric", &svcCheckout))
+	oldDesc := fieldCond("description", "=", "first_desc")
+	require.Equal(t, 1, ftsSummaryCount(t, s, "metric", &oldDesc))
+	oldMeta := attrCond("metadata", "revision", "string", "=", "rev_one")
+	require.Equal(t, 1, ftsSummaryCount(t, s, "metric", &oldMeta))
+	arrContains := attrCond("resource", "tags", "string[]", "CONTAINS", "canary")
+	require.Equal(t, 1, ftsSummaryCount(t, s, "metric", &arrContains))
+
+	// Same-record combinations match while cross-record combinations do not pool siblings.
+	require.Equal(t, 1, ftsSummaryCount(t, s, "metric", andGroup(oldDesc, oldMeta)))
+	require.Zero(t, ftsSummaryCount(t, s, "metric", andGroup(oldDesc, attrCond("metadata", "revision", "string", "=", "rev_two"))))
+	require.Equal(t, 1, ftsSummaryCount(t, s, "metric", andGroup(oldMeta, attrCond("datapoint", "route", "string", "=", "route_one"))))
+	require.Zero(t, ftsSummaryCount(t, s, "metric", andGroup(oldMeta, attrCond("datapoint", "route", "string", "=", "route_two"))))
+	require.Equal(t, 1, ftsSummaryCount(t, s, "metric", andGroup(oldMeta, attrCond("exemplar", "sample", "string", "=", "ex_one"))))
+	require.Zero(t, ftsSummaryCount(t, s, "metric", andGroup(oldMeta, attrCond("exemplar", "sample", "string", "=", "ex_two"))))
+
+	// Disjunction and single/multi-token NOT CONTAINS preserve candidate eligibility.
+	require.Equal(t, 2, ftsSummaryCount(t, s, "metric", orGroup(svcCheckout, ftsText("payments"))))
+	notRouteOne := &search.QueryNode{Type: "text", Query: &search.Query{FieldOperator: "NOT CONTAINS", Value: "route_one"}}
+	require.Equal(t, 1, ftsSummaryCount(t, s, "metric", notRouteOne))
+	notCrossRecord := &search.QueryNode{Type: "text", Query: &search.Query{FieldOperator: "NOT CONTAINS", Value: "first_desc route_two"}}
+	require.Equal(t, 2, ftsSummaryCount(t, s, "metric", notCrossRecord), "cross-record pair never matches so NOT CONTAINS excludes neither metric")
+	notSameRecord := &search.QueryNode{Type: "text", Query: &search.Query{FieldOperator: "NOT CONTAINS", Value: "first_desc route_one"}}
+	require.Equal(t, 1, ftsSummaryCount(t, s, "metric", notSameRecord))
+	blankText := &search.QueryNode{Type: "text", Query: &search.Query{FieldOperator: "CONTAINS", Value: "   "}}
+	require.Zero(t, ftsSummaryCount(t, s, "metric", blankText))
+}
+
+func TestScopedSearchStaysWithinMemoryCapOnHighCardinalityDatapoints(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "capped.duckdb")
+	s, err := store.NewStore(t.Context(), dbPath, nil)
+	require.NoError(t, err)
+
+	const totalPoints = 150_000
+	const batchPoints = 25_000
+	for offset := 0; offset < totalPoints; offset += batchPoints {
+		m := pmetric.NewMetrics()
+		rm := m.ResourceMetrics().AppendEmpty()
+		rm.Resource().Attributes().PutStr("service.name", "checkout")
+		sm := rm.ScopeMetrics().AppendEmpty()
+		sm.Scope().SetName("bench.scope")
+		metric := sm.Metrics().AppendEmpty()
+		metric.SetName("http.server.duration")
+		metric.SetDescription("request latency")
+		pts := metric.SetEmptyGauge().DataPoints()
+		for i := 0; i < batchPoints; i++ {
+			idx := offset + i
+			dp := pts.AppendEmpty()
+			dp.SetTimestamp(pcommon.Timestamp(1_000 + idx))
+			dp.SetDoubleValue(float64(idx))
+			dp.Attributes().PutStr("http.method", "GET")
+			if idx == totalPoints-1 {
+				dp.Attributes().PutStr("rare.tag", "needlepoint")
+			}
+		}
+		require.NoError(t, s.WithConn(func(c driver.Conn) error { return metrics.Ingest(t.Context(), c, m) }))
+	}
+
+	require.NoError(t, s.WithConn(func(c driver.Conn) error { return spans.Ingest(t.Context(), c, ftsTraces()) }))
+	l := plog.NewLogs()
+	lr := l.ResourceLogs().AppendEmpty()
+	lr.Resource().Attributes().PutStr("service.name", "checkout")
+	lr.ScopeLogs().AppendEmpty().LogRecords().AppendEmpty().Body().SetStr("checkout started")
+	require.NoError(t, s.WithConn(func(c driver.Conn) error { return logs.Ingest(t.Context(), c, l) }))
+	require.NoError(t, s.Close())
+
+	// Reopen with a tight 128 MiB cap and no temp spill so full-table
+	// search_scope_refs unnesting would blow the ceiling, while scoped search passes.
+	s, err = store.NewStore(t.Context(), dbPath, nil, store.WithMemoryCap(128<<20))
+	require.NoError(t, err)
+	defer s.Close()
+
+	var checkoutRef string
+	require.NoError(t, s.WithDBWrite(func(db *sql.DB) error {
+		if _, err := db.Exec(`set max_temp_directory_size = '0B'`); err != nil {
+			return err
+		}
+		return db.QueryRow(`select ref from search_services where name = 'checkout'`).Scan(&checkoutRef)
+	}))
+
+	// Verify the legacy full-table search_scope_refs materialization hits the memory ceiling here.
+	require.NoError(t, s.WithDBRead(func(db *sql.DB) error {
+		var n int
+		legacyErr := db.QueryRowContext(t.Context(), `with search_scope_refs as materialized (
+			select c.id candidate_id, unnest([c.ref,c.parent_ref,p.parent_ref,g.parent_ref,c.resource_ref,c.scope_ref,p.resource_ref,p.scope_ref,g.resource_ref,g.scope_ref]) ref
+			from search_owners c left join search_owners p on p.ref=c.parent_ref left join search_owners g on g.ref=p.parent_ref where c.signal='metric'),
+			search_scope as materialized (select distinct r.candidate_id, o.id owner_id from search_scope_refs r join search_owners o using(ref))
+			select count(*) from search_scope`).Scan(&n)
+		require.ErrorContains(t, legacyErr, "Out of Memory", "fixture must reproduce legacy full-table search_scope OOM")
+		return nil
+	}))
+
+	svcFilter := &search.QueryNode{Type: "condition", Query: &search.Query{
+		Field:         &search.FieldDefinition{Name: "serviceIdentity", SearchScope: "field"},
+		FieldOperator: "=",
+		Value:         checkoutRef,
+	}}
+	require.Equal(t, 1, ftsSummaryCount(t, s, "metric", svcFilter))
+	require.Equal(t, 1, ftsSummaryCount(t, s, "metric", ftsAnd("checkout")))
+	require.Equal(t, 1, ftsSummaryCount(t, s, "metric", ftsAnd("GET")), "single-token text matching all 150k datapoints must stay bounded")
+	require.Equal(t, 1, ftsSummaryCount(t, s, "metric", ftsAnd("checkout", "needlepoint")))
+	require.Equal(t, 1, ftsSummaryCount(t, s, "span", ftsAnd("alpha")))
+	require.Equal(t, 1, ftsSummaryCount(t, s, "log", ftsAnd("checkout")))
+}

@@ -60,10 +60,12 @@ Each record keeps its received Resource (telemetry source) and Scope
 | --- | --- |
 | `spans` | Span fields, attributes, events and links. |
 | `logs` | Log fields, attributes and body. |
-| `metric_records` | Received Metric descriptors, metadata, datapoints and exemplars. |
+| `metric_records` | Received Metric descriptors, metadata, Resource and Scope. |
+| `metric_points` | Flat Metric datapoints linked to their received record and logical Metric. |
+| `exemplars` | Flat Metric exemplars linked to their datapoint and logical Metric. |
 | `eval_records` | Received Evaluation Experiment batches with nested Cases, Results, Grades and Steps. |
 
-Views expose children and latest revisions as `events`, `links`, `metric_datapoints`, `exemplars`, `eval_experiments`, `eval_cases`, `eval_results`, `eval_grades` and `eval_steps`.
+Views expose children, series and latest revisions as `events`, `links`, `metrics`, `metric_series`, `metric_datapoints`, `eval_experiments`, `eval_cases`, `eval_results`, `eval_grades` and `eval_steps`.
 Definitions are in [`queries/ddl`](../desktopexporter/internal/store/queries/ddl/).
 
 Span lookup needs received `traceID` and `spanID`. References can point to spans

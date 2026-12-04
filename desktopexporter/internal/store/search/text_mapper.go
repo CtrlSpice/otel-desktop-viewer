@@ -87,6 +87,25 @@ func HasUnscopedField(node *QueryNode) bool {
 	return false
 }
 
+// ConditionCount returns the number of leaf conditions in node. A query with at
+// most one leaf condition cannot combine hits across different sibling owners.
+func ConditionCount(node *QueryNode) int {
+	if node == nil {
+		return 0
+	}
+	if node.Type == "group" {
+		if node.Group == nil {
+			return 0
+		}
+		total := 0
+		for i := range node.Group.Children {
+			total += ConditionCount(&node.Group.Children[i])
+		}
+		return total
+	}
+	return 1
+}
+
 // BuildSearchSQLWithText preserves the native tree walker for selected fields
 // and permits a server-owned text resolver for indexed eligibility. It uses the
 // same positional binding and time-range serializer as BuildSearchSQL.

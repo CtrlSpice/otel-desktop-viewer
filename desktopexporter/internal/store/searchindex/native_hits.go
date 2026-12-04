@@ -7,10 +7,17 @@ import (
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/search"
 )
 
+type rawHit struct {
+	rawName string
+	hitName string
+	owner   string
+	sql     string
+}
+
 // Compile selected child comparisons once over their native rows. Joining the
-// resulting owner IDs to search_scope preserves the whole-expression boundary
-// without a correlated nested-list expansion for every outer record/candidate.
-func nativeOwnerHits(expressions []search.ResolvedExpression, q *search.Query, params *[]search.NamedParam, hits *[]string) ([]search.ResolvedExpression, error) {
+// resulting owner IDs to active candidate scopes preserves the whole-expression
+// boundary without a correlated nested-list expansion or full-table scope build.
+func nativeOwnerHits(signal string, expressions []search.ResolvedExpression, q *search.Query, params *[]search.NamedParam, hits *[]rawHit) ([]search.ResolvedExpression, error) {
 	for i, e := range expressions {
 		owner, source, identity := "", "", ""
 		switch {
@@ -42,12 +49,17 @@ func nativeOwnerHits(expressions []search.ResolvedExpression, q *search.Query, p
 		if err != nil {
 			return nil, err
 		}
-		name := fmt.Sprintf("search_native_hits_%d", len(*hits))
-		*hits = append(*hits, name+` as materialized(
-   select distinct sc.candidate_id from search_scope sc join search_owners matched on matched.id=sc.owner_id
-   join `+source+` on matched.record_key=`+identity+`
-   where matched.owner='`+owner+`' and (`+predicate+`))`)
-		expressions[i] = search.ResolvedExpression{ConditionSQL: "search_record.id in(select candidate_id from " + name + ")"}
+		idx := len(*hits)
+		rawName := fmt.Sprintf("search_raw_%d", idx)
+		hitName := fmt.Sprintf("search_native_hits_%d", idx)
+		*hits = append(*hits, rawHit{
+			rawName: rawName,
+			hitName: hitName,
+			owner:   owner,
+			sql: `select matched.id from search_owners matched join ` + source + ` on matched.record_key=` + identity +
+				` where matched.signal='` + signal + `' and matched.owner='` + owner + `' and (` + predicate + `)`,
+		})
+		expressions[i] = search.ResolvedExpression{ConditionSQL: "search_record.id in(select candidate_id from " + hitName + ")"}
 	}
 	return expressions, nil
 }
