@@ -1,9 +1,11 @@
 package discovery
 
 import (
+	"database/sql"
 	"strings"
 	"testing"
 
+	_ "github.com/duckdb/duckdb-go/v2"
 	"github.com/stretchr/testify/require"
 )
 
@@ -92,4 +94,44 @@ func TestScopedAttributeDiscoveryAvoidsRedundantOuterPredicates(t *testing.T) {
 	var sb Builder
 	servicesSQL := sb.Services(query)
 	require.NotContains(t, servicesSQL, "select resource, service_name")
+}
+
+func TestLogTimeConditionNullHandling(t *testing.T) {
+	t.Parallel()
+	db, err := sql.Open("duckdb", "")
+	require.NoError(t, err)
+	defer db.Close()
+
+	_, err = db.Exec(`
+		create table test_logs (
+			name varchar,
+			timestamp ubigint,
+			observed_timestamp ubigint
+		);
+		insert into test_logs values
+			('null-ts-in-window', null, 250),
+			('zero-ts-in-window', 0, 250),
+			('in-window-null-obs', 250, null),
+			('both-null', null, null);
+	`)
+	require.NoError(t, err)
+
+	start, end := "200", "300"
+	var b Builder
+	pred := b.logTimeCondition("l", Query{StartTime: &start, EndTime: &end})
+	require.Contains(t, pred, "greatest(l.timestamp, l.observed_timestamp) >= ")
+	require.NotContains(t, pred, "coalesce(")
+
+	rows, err := db.Query("select l.name from test_logs l where "+pred+" order by l.name", b.Args()...)
+	require.NoError(t, err)
+	defer rows.Close()
+
+	var got []string
+	for rows.Next() {
+		var name string
+		require.NoError(t, rows.Scan(&name))
+		got = append(got, name)
+	}
+	require.NoError(t, rows.Err())
+	require.Equal(t, []string{"in-window-null-obs", "null-ts-in-window", "zero-ts-in-window"}, got)
 }

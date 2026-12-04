@@ -23,6 +23,7 @@ import (
 	pv "github.com/apache/arrow-go/v18/parquet/variant"
 	"github.com/stretchr/testify/require"
 	"go.opentelemetry.io/collector/pdata/pcommon"
+	"go.opentelemetry.io/collector/pdata/pmetric"
 	"go.opentelemetry.io/collector/pdata/ptrace"
 	"go.uber.org/zap/zaptest"
 )
@@ -299,6 +300,60 @@ func TestHomeSearchCountsBeforePaginationAndFiltersAttributes(t *testing.T) {
 	require.Contains(t, string(page["rows"]), `"denominator":2`)
 	queries["traces"] = false
 	require.JSONEq(t, `[]`, string(read()["rows"]))
+}
+
+func TestHomeServicesMetricResourcesTotals(t *testing.T) {
+	h := setupHandler(t)
+	h.logger = zaptest.NewLogger(t)
+	ctx := context.Background()
+
+	md := pmetric.NewMetrics()
+	for _, spec := range []struct {
+		service string
+		name    string
+		ts      pcommon.Timestamp
+	}{
+		{"checkout", "checkout.latency", 100},
+		{"checkout", "checkout.errors", 100},
+		{"cart", "cart.items", 100},
+		{"cart", "checkout.out_of_window", 50},
+	} {
+		rm := md.ResourceMetrics().AppendEmpty()
+		rm.Resource().Attributes().PutStr("service.name", spec.service)
+		m := rm.ScopeMetrics().AppendEmpty().Metrics().AppendEmpty()
+		m.SetName(spec.name)
+		dp := m.SetEmptyGauge().DataPoints().AppendEmpty()
+		dp.SetTimestamp(spec.ts)
+		dp.SetIntValue(1)
+	}
+	require.NoError(t, h.store.WithConn(func(conn driver.Conn) error { return metrics.Ingest(ctx, conn, md) }))
+
+	readTotals := func(queries map[string]any) map[string]uint64 {
+		t.Helper()
+		options := map[string]any{"kind": "services", "queries": queries, "startTime": "100", "endTime": "100"}
+		result, err := h.Handle(ctx, createRequest("discoverTelemetry", map[string]any{"options": options}))
+		require.NoError(t, err)
+		var page struct {
+			Totals map[string]uint64 `json:"totals"`
+		}
+		require.NoError(t, json.Unmarshal(result.(json.RawMessage), &page))
+
+		wire, err := json.Marshal(map[string]any{"options": options})
+		require.NoError(t, err)
+		native := readArrowDataset(t, h, "discoverTelemetry", string(wire))
+		indices := native.Schema().FieldIndices("totals")
+		require.Len(t, indices, 1)
+		totalsStruct := native.Column(indices[0]).(*array.Struct)
+		metricsIdx, ok := totalsStruct.DataType().(*arrow.StructType).FieldIdx("metrics")
+		require.True(t, ok)
+		require.Equal(t, page.Totals["metrics"], uint64(totalsStruct.Field(metricsIdx).(*array.Int64).Value(0)))
+		return page.Totals
+	}
+
+	require.Equal(t, uint64(0), readTotals(map[string]any{"traces": false, "logs": false, "metrics": false})["metrics"])
+	require.Equal(t, uint64(3), readTotals(map[string]any{"traces": nil, "logs": nil, "metrics": nil})["metrics"])
+	pred := map[string]any{"type": "condition", "query": map[string]any{"field": map[string]any{"searchScope": "global"}, "fieldOperator": "CONTAINS", "value": "checkout latency"}}
+	require.Equal(t, uint64(1), readTotals(map[string]any{"traces": pred, "logs": pred, "metrics": pred})["metrics"])
 }
 
 func TestDiscoveryNamespaceValuesAndPagination(t *testing.T) {
