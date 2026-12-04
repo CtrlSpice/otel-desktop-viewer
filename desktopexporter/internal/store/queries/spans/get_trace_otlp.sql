@@ -3,22 +3,22 @@ with selected as materialized (
     select * from spans s where s.trace_id = try_cast(? as uuid)
         and (? = '' or s.span_id = try_cast(? as ubigint))
 ), event_documents as (
-    select e.trace_id, e.span_id, list(json_object(
+    select trace_id, span_id, list(json_object(
         'timeUnixNano', e.timestamp::varchar, 'name', e.name,
         'attributes', otlp_attributes(e.attributes),
         'droppedAttributesCount', e.dropped_attributes_count) order by e.timestamp, e.ordinal) as documents
-    from events e join selected using(trace_id, span_id)
-    group by e.trace_id, e.span_id
+    from (select trace_id, span_id, unnest(events) as e from selected)
+    group by trace_id, span_id
 ), link_documents as (
-    select l.trace_id, l.span_id, list(json_merge_patch(json_object(
+    select trace_id, span_id, list(json_merge_patch(json_object(
         'traceState', l.trace_state,
         'attributes', otlp_attributes(l.attributes),
         'droppedAttributesCount', l.dropped_attributes_count, 'flags', l.flags),
         case when l.linked_trace_id is null then '{}'::json else json_object('traceId', trace_id_wire(l.linked_trace_id)) end,
         case when l.linked_span_id is null then '{}'::json else json_object('spanId', span_id_wire(l.linked_span_id)) end
     ) order by l.ordinal) as documents
-    from links l join selected using(trace_id, span_id)
-    group by l.trace_id, l.span_id
+    from (select trace_id, span_id, unnest(links) as l from selected)
+    group by trace_id, span_id
 ), span_documents as (
     select s.resource.id as resource_id, s.resource.schema_url as resource_schema_url,
         s.scope.id as scope_id, s.scope.schema_url as scope_schema_url,

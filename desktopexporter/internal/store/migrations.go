@@ -48,7 +48,31 @@ func initializeSchema(ctx context.Context, db *sql.DB, dbPath string, logger *za
 // applySchema commits all upgrades, current DDL, and the final stamp together.
 // Fresh stores follow the same transaction boundary without replaying history.
 func applySchema(ctx context.Context, db *sql.DB, current, target int, pending []schema.Migration, ddl []queries.Statement) error {
-	tx, err := db.BeginTx(ctx, nil)
+	conn, err := db.Conn(ctx)
+	if err != nil {
+		return fmt.Errorf("acquire schema connection: %w", err)
+	}
+	defer conn.Close()
+
+	if len(pending) > 0 {
+		// Bound worker parallelism and insertion-order buffering during
+		// schema upgrades so wide streaming unnest migrations fit within
+		// low memory caps.
+		if _, err := conn.ExecContext(ctx, `set threads = 1`); err != nil {
+			return fmt.Errorf("bound migration threads: %w", err)
+		}
+		defer func() {
+			_, _ = conn.ExecContext(context.Background(), `reset threads`)
+		}()
+		if _, err := conn.ExecContext(ctx, `set preserve_insertion_order = false`); err != nil {
+			return fmt.Errorf("disable migration insertion order: %w", err)
+		}
+		defer func() {
+			_, _ = conn.ExecContext(context.Background(), `reset preserve_insertion_order`)
+		}()
+	}
+
+	tx, err := conn.BeginTx(ctx, nil)
 	if err != nil {
 		return fmt.Errorf("begin schema transaction: %w", err)
 	}

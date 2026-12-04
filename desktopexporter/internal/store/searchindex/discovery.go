@@ -189,7 +189,7 @@ func nativeSampleSource(owner string, path []any, signal string) (string, string
 		identity = "t.record_id::varchar"
 		document = "t.metadata"
 	case "datapoint":
-		from = "metric_datapoints t"
+		from = "metric_points t"
 		document = "t.attributes"
 	case "exemplar":
 		from = "exemplars t"

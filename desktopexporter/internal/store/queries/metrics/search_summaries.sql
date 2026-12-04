@@ -1,16 +1,13 @@
--- Share the flattened point projection across native search hits, window counts,
--- last values and all-time series cardinality. Re-expanding the owning lists for
--- each consumer repeatedly decodes the same nested VARIANT payloads.
-with metric_datapoints as materialized (select * from main.metric_datapoints),
-{{if .CTEs}}{{.CTEs}},{{end}}
-		filtered_metrics as (
+-- Query flat metric_points directly without reading attributes or joining metric_records.
+with {{if .CTEs}}{{.CTEs}},
+{{end}}		filtered_metrics as (
 			select s.*
 			{{.From}}
 			where {{.Where}}
 		),
 		metric_latest_dp as (
 			select d.metric_id, max(d.timestamp) as last_dp_ts
-			from metric_datapoints d
+			from metric_points d
 			inner join filtered_metrics fm on d.metric_id = fm.id
 			{{.DatapointWhere}}
 			group by d.metric_id
@@ -22,7 +19,8 @@ with metric_datapoints as materialized (select * from main.metric_datapoints),
 			{{if .CandidateOrder}}order by {{.CandidateOrder}}{{.CandidateLimit}}{{end}}
 		),
 		filtered_dps as (
-			select d.*, fm.metric_type from metric_datapoints d
+			select d.metric_id, d.series_id, d.timestamp, d.double_value, d.int_value, fm.metric_type
+			from metric_points d
 			inner join candidate_metrics fm on d.metric_id = fm.id
 			{{.DatapointWhere}}
 		),
@@ -35,7 +33,7 @@ with metric_datapoints as materialized (select * from main.metric_datapoints),
 		),
 		metric_series_cardinality as (
 			select metric_id, count(distinct series_id) as series_cardinality
-			from metric_datapoints
+			from metric_points
 			where metric_id in (select id from candidate_metrics)
 			group by metric_id
 		),

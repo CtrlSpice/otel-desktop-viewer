@@ -3,13 +3,22 @@ package store
 import (
 	"context"
 	"database/sql"
+	"database/sql/driver"
+	"encoding/json"
+	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"testing"
 
+	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/metrics"
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/queries"
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/schema"
+	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/stats"
+	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/timerange"
 	"github.com/stretchr/testify/require"
+	"go.opentelemetry.io/collector/pdata/pcommon"
+	"go.opentelemetry.io/collector/pdata/pmetric"
 	"go.uber.org/zap"
 )
 
@@ -23,9 +32,9 @@ func fixtureMigrations(t *testing.T) ([]schema.Migration, int) {
 	v2 := schema.Version + 2
 	chain := append([]schema.Migration{}, shipped...)
 	chain = append(chain,
-		schema.Migration{Version: v1, Name: "029_copy.sql", SQL: `create table migration_samples as
+		schema.Migration{Version: v1, Name: "030_copy.sql", SQL: `create table migration_samples as
 			select span_id, name, attributes from spans`},
-		schema.Migration{Version: v2, Name: "030_label.sql", SQL: `alter table migration_samples rename name to label;
+		schema.Migration{Version: v2, Name: "031_label.sql", SQL: `alter table migration_samples rename name to label;
 			update migration_samples set label = upper(label);
 			create index migration_samples_label on migration_samples(label)`},
 	)
@@ -59,13 +68,93 @@ func openMigrationDB(t *testing.T, path string) *sql.DB {
 func telemetrySnapshot(t *testing.T, db *sql.DB) []string {
 	t.Helper()
 	var snapshots []string
-	for _, table := range []string{"spans", "logs", "metric_records"} {
+	for _, table := range []string{"spans", "logs", "metric_records", "metric_points", "exemplars"} {
 		var snapshot string
-		require.NoError(t, db.QueryRow(`select to_json(list(row_json order by row_json))::varchar from
+		require.NoError(t, db.QueryRow(`select coalesce(to_json(list(row_json order by row_json))::varchar, '[]') from
 			(select to_json(t)::varchar row_json from `+table+` t)`).Scan(&snapshot))
 		snapshots = append(snapshots, snapshot)
 	}
 	return snapshots
+}
+
+func rewindMetricsToV28(t *testing.T, db *sql.DB) {
+	t.Helper()
+	_, err := db.Exec(`
+		drop view if exists metric_datapoints;
+		drop macro if exists metric_points_for;
+		drop view if exists metric_series;
+		drop view if exists metrics;
+
+		alter table metric_records add column datapoints struct(
+			id uuid, timestamp ubigint, start_time ubigint, flags uinteger,
+			double_value double, int_value bigint, value_type varchar, count ubigint,
+			sum double, min double, max double, bucket_counts ubigint[], explicit_bounds double[],
+			scale integer, zero_count ubigint, zero_threshold double,
+			positive_bucket_offset integer, positive_bucket_counts ubigint[],
+			negative_bucket_offset integer, negative_bucket_counts ubigint[],
+			attributes variant, attribute_key varchar,
+			exemplars struct(id uuid, timestamp ubigint, double_value double, int_value bigint,
+				trace_id uuid, span_id ubigint, attributes variant)[]
+		)[];
+		alter table metric_records add column point_time_min ubigint;
+		alter table metric_records add column point_time_max ubigint;
+
+		update metric_records r set
+			datapoints = coalesce((
+				select list(struct_pack(
+					id := p.id, timestamp := p.timestamp, start_time := p.start_time, flags := p.flags,
+					double_value := p.double_value, int_value := p.int_value, value_type := p.value_type,
+					count := p.count, sum := p.sum, min := p.min, max := p.max,
+					bucket_counts := p.bucket_counts, explicit_bounds := p.explicit_bounds,
+					scale := p.scale, zero_count := p.zero_count, zero_threshold := p.zero_threshold,
+					positive_bucket_offset := p.positive_bucket_offset, positive_bucket_counts := p.positive_bucket_counts,
+					negative_bucket_offset := p.negative_bucket_offset, negative_bucket_counts := p.negative_bucket_counts,
+					attributes := p.attributes, attribute_key := p.attribute_key,
+					exemplars := coalesce((
+						select list(struct_pack(
+							id := e.id, timestamp := e.timestamp, double_value := e.double_value,
+							int_value := e.int_value, trace_id := e.trace_id, span_id := e.span_id,
+							attributes := e.attributes
+						) order by e.exemplar_ordinal)
+						from exemplars e where e.metric_datapoint_id = p.id
+					), [])
+				) order by p.point_ordinal)
+				from metric_points p where p.record_id = r.record_id
+			), []),
+			point_time_min = (select min(p.timestamp) from metric_points p where p.record_id = r.record_id),
+			point_time_max = (select max(p.timestamp) from metric_points p where p.record_id = r.record_id);
+
+		drop table exemplars;
+		drop table metric_points;
+
+		create or replace view metrics as
+		select * exclude(record_id, received_order, datapoints, point_time_min, point_time_max)
+		from metric_records
+		qualify row_number() over(partition by id order by received_order desc)=1;
+
+		create or replace view metric_series as
+		select md5(r.id::varchar||':'||d.attribute_key)::uuid as id, r.id as metric_id, d.attribute_key,
+		       first(d.attributes order by r.received_order, d.id) as attributes
+		from (select id, received_order, unnest(datapoints) as d from metric_records) r
+		group by r.id, d.attribute_key;
+
+		create or replace view metric_datapoints as
+		select d.id, r.id as metric_id, md5(r.id::varchar||':'||d.attribute_key)::uuid as series_id,
+		       d.timestamp, d.start_time, d.flags, d.double_value, d.int_value, d.value_type,
+		       d.count, d.sum, d.min, d.max, d.bucket_counts, d.explicit_bounds,
+		       d.scale, d.zero_count, d.zero_threshold, d.positive_bucket_offset, d.positive_bucket_counts,
+		       d.negative_bucket_offset, d.negative_bucket_counts, d.attributes, r.resource, r.scope
+		from (select id, resource, scope, unnest(datapoints) as d from metric_records) r;
+
+		create or replace view exemplars as
+		select e.id, point_id as metric_datapoint_id, e.timestamp, e.double_value, e.int_value,
+		       e.trace_id, e.span_id, e.attributes
+		from (
+		    select d.id as point_id, unnest(d.exemplars) as e
+		    from (select unnest(datapoints) as d from metric_records) points
+		) examples;
+	`)
+	require.NoError(t, err)
 }
 
 func TestMigration028UpgradesBaselineStore(t *testing.T) {
@@ -107,8 +196,9 @@ func TestMigration028UpgradesBaselineStore(t *testing.T) {
 	before := telemetrySnapshot(t, db)
 
 	// Rewind the populated database to the schema 27 baseline shape, including
-	// all ten legacy Evals cache tables, both legacy indexes, a synthetic
+	// all ten legacy Evals cache tables, both legacy indexes, nested metric_records, a synthetic
 	// viewer.eval.import.v1 wrapper log referenced by eval_evidence, and experiment search postings.
+	rewindMetricsToV28(t, db)
 	_, err = db.Exec(`
 		drop view if exists eval_steps;
 		drop view if exists eval_grades;
@@ -260,7 +350,7 @@ func TestMigration028UpgradesBaselineStore(t *testing.T) {
 		`select to_json(list(struct_pack(t:=table_name, c:=column_name, ty:=data_type, n:=is_nullable, d:=column_default)
 			order by table_name, column_index))::varchar from duckdb_columns() where schema_name = 'main'`,
 		`select to_json(list(struct_pack(v:=view_name, s:=sql) order by view_name))::varchar
-			from duckdb_views() where schema_name = 'main' and not internal`,
+			from duckdb_views() where schema_name = 'main' and not internal and view_name not like 'eval_%'`,
 		`select to_json(list(sql order by index_name))::varchar from duckdb_indexes() where schema_name = 'main'`,
 		`select to_json(list(struct_pack(n:=type_name, l:=logical_type) order by type_name))::varchar
 			from duckdb_types() where schema_name = 'main' and not internal`,
@@ -326,7 +416,7 @@ func TestMigrationFailuresRollBackWholeChain(t *testing.T) {
 				chain[len(chain)-1].SQL = `update spans set name = 'lost'; create table partial_result(id int);
 					select * from missing_migration_input`
 				_, err = initializeSchema(context.Background(), db, "fixture.db", zap.NewNop(), target, chain)
-				require.ErrorContains(t, err, "030_label.sql")
+				require.ErrorContains(t, err, "031_label.sql")
 				require.ErrorIs(t, err, ErrStoreInitFailed)
 			} else if failure == "current DDL" {
 				pending, planErr := schema.Plan(schema.Version, target, chain)
@@ -335,9 +425,9 @@ func TestMigrationFailuresRollBackWholeChain(t *testing.T) {
 					[]queries.Statement{{Name: "broken.sql", SQL: "select * from missing_ddl_input"}})
 				require.ErrorContains(t, err, "broken.sql")
 			} else {
-				_, err = db.Exec(`drop table schema_meta;
-					create table schema_meta(version integer check(version = 28));
-					insert into schema_meta values (28)`)
+				_, err = db.Exec(fmt.Sprintf(`drop table schema_meta;
+					create table schema_meta(version integer check(version = %d));
+					insert into schema_meta values (%d)`, schema.Version, schema.Version))
 				require.NoError(t, err)
 				_, err = initializeSchema(context.Background(), db, "fixture.db", zap.NewNop(), target, chain)
 				require.ErrorContains(t, err, "update schema version")
@@ -350,8 +440,8 @@ func TestMigrationFailuresRollBackWholeChain(t *testing.T) {
 				where table_name in ('migration_samples', 'partial_result')`).Scan(&partialTables))
 			require.Zero(t, partialTables)
 			if failure == "version stamp" {
-				_, err = db.Exec(`drop table schema_meta; create table schema_meta(version integer);
-					insert into schema_meta values (28)`)
+				_, err = db.Exec(fmt.Sprintf(`drop table schema_meta; create table schema_meta(version integer);
+					insert into schema_meta values (%d)`, schema.Version))
 				require.NoError(t, err)
 			}
 			cleanChain, _ := fixtureMigrations(t)
@@ -407,4 +497,180 @@ func TestMissingMigrationRejectsBeforeMutation(t *testing.T) {
 	after, err := os.ReadFile(path)
 	require.NoError(t, err)
 	require.Equal(t, before, after)
+}
+
+func TestMigration029FlattensMetricPointsAndPreservesOTLP(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "v28.db")
+	s := newFileStore(t, path)
+
+	// Ingest Gauge (with signed zero, MinInt64, Empty, exemplars), Sum,
+	// Histogram, ExponentialHistogram, an empty-datapoint Metric, and a
+	// second arrival for the same logical Gauge identity.
+	batch := pmetric.NewMetrics()
+	for arrival := range 2 {
+		rm := batch.ResourceMetrics().AppendEmpty()
+		rm.SetSchemaUrl("https://example.test/res")
+		rm.Resource().Attributes().PutStr("service.name", "migration-svc")
+		sm := rm.ScopeMetrics().AppendEmpty()
+		sm.SetSchemaUrl("https://example.test/scope")
+		sm.Scope().SetName("migration-scope")
+
+		g := sm.Metrics().AppendEmpty()
+		g.SetName("mig.gauge")
+		g.SetDescription(fmt.Sprintf("arrival-%d", arrival))
+		g.Metadata().PutDouble("zero", math.Copysign(0, -1))
+		gdps := g.SetEmptyGauge().DataPoints()
+		dp0 := gdps.AppendEmpty()
+		dp0.SetTimestamp(1000 + pcommon.Timestamp(arrival))
+		dp0.SetDoubleValue(math.Copysign(0, -1))
+		dp0.Attributes().PutStr("series", "a")
+		ex := dp0.Exemplars().AppendEmpty()
+		ex.SetTimestamp(1000)
+		ex.SetIntValue(42)
+		ex.FilteredAttributes().PutStr("ex", "yes")
+		if arrival == 0 {
+			dp1 := gdps.AppendEmpty()
+			dp1.SetTimestamp(1002)
+			dp1.SetIntValue(math.MinInt64)
+			dp1.Attributes().PutStr("series", "b")
+			dp2 := gdps.AppendEmpty()
+			dp2.SetTimestamp(1003)
+			dp2.Attributes().PutStr("series", "a")
+		}
+	}
+	sm := batch.ResourceMetrics().At(0).ScopeMetrics().At(0)
+
+	sumM := sm.Metrics().AppendEmpty()
+	sumM.SetName("mig.sum")
+	sum := sumM.SetEmptySum()
+	sum.SetAggregationTemporality(pmetric.AggregationTemporalityCumulative)
+	sum.SetIsMonotonic(true)
+	sp := sum.DataPoints().AppendEmpty()
+	sp.SetTimestamp(2000)
+	sp.SetDoubleValue(99.5)
+
+	histM := sm.Metrics().AppendEmpty()
+	histM.SetName("mig.hist")
+	hist := histM.SetEmptyHistogram()
+	hist.SetAggregationTemporality(pmetric.AggregationTemporalityDelta)
+	hp := hist.DataPoints().AppendEmpty()
+	hp.SetTimestamp(3000)
+	hp.SetCount(3)
+	hp.SetSum(6.0)
+	hp.SetMin(1.0)
+	hp.SetMax(3.0)
+	hp.BucketCounts().FromRaw([]uint64{1, 2})
+	hp.ExplicitBounds().FromRaw([]float64{2.0})
+
+	expM := sm.Metrics().AppendEmpty()
+	expM.SetName("mig.exp")
+	exp := expM.SetEmptyExponentialHistogram()
+	exp.SetAggregationTemporality(pmetric.AggregationTemporalityCumulative)
+	ep := exp.DataPoints().AppendEmpty()
+	ep.SetTimestamp(4000)
+	ep.SetCount(5)
+	ep.SetZeroCount(1)
+	ep.SetZeroThreshold(math.Copysign(0, -1))
+	ep.SetScale(1)
+	ep.Positive().SetOffset(0)
+	ep.Positive().BucketCounts().FromRaw([]uint64{2, 2})
+
+	emptyM := sm.Metrics().AppendEmpty()
+	emptyM.SetName("mig.empty")
+	emptyM.SetEmptyGauge()
+
+	require.NoError(t, s.WithConn(func(conn driver.Conn) error {
+		return metrics.Ingest(context.Background(), conn, batch)
+	}))
+
+	var metricIDs []string
+	beforeOTLP := map[string]string{}
+	var beforeStats, beforeSummaries json.RawMessage
+	require.NoError(t, s.WithDBRead(func(db *sql.DB) error {
+		rows, err := db.Query(`select id::varchar from metrics order by name`)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var id string
+			if err := rows.Scan(&id); err != nil {
+				return err
+			}
+			metricIDs = append(metricIDs, id)
+		}
+		if err := rows.Err(); err != nil {
+			return err
+		}
+		for _, id := range metricIDs {
+			raw, err := metrics.GetMetricOTLP(context.Background(), db, id)
+			if err != nil {
+				return err
+			}
+			beforeOTLP[id] = string(raw)
+		}
+		beforeStats, err = stats.GetStats(context.Background(), db, 0, 0)
+		if err != nil {
+			return err
+		}
+		beforeSummaries, err = metrics.SearchSummaries(context.Background(), db, timerange.TimeRange{}, nil)
+		return err
+	}))
+	require.Len(t, metricIDs, 5)
+	require.NoError(t, s.Close())
+
+	// Rewind to schema 28 (nested metric_records.datapoints, exemplars view, no metric_points).
+	db := openMigrationDB(t, path)
+	beforeSnapshot := telemetrySnapshot(t, db)
+	rewindMetricsToV28(t, db)
+	_, err := db.Exec(`update schema_meta set version = 28`)
+	require.NoError(t, err)
+	require.NoError(t, db.Close())
+
+	// Open with v29 store to trigger automatic 029_flat_metric_points.sql migration.
+	upgraded := newFileStore(t, path)
+	require.Equal(t, SchemaOK, upgraded.SchemaCompatibility())
+
+	require.NoError(t, upgraded.WithDBRead(func(db *sql.DB) error {
+		var version int
+		require.NoError(t, db.QueryRow(schema.ReadVersionQuery).Scan(&version))
+		require.Equal(t, schema.Version, version)
+		require.Equal(t, beforeSnapshot, telemetrySnapshot(t, db))
+
+		for _, id := range metricIDs {
+			raw, err := metrics.GetMetricOTLP(context.Background(), db, id)
+			require.NoError(t, err)
+			require.Equal(t, beforeOTLP[id], string(raw), "OTLP export for %s must remain byte-for-byte identical", id)
+			view, err := metrics.GetMetricView(context.Background(), db, id, timerange.TimeRange{}, 0, nil, nil, 0, 0, 0, nil, "", nil, 0)
+			require.NoError(t, err)
+			require.NotEmpty(t, view)
+		}
+		afterStats, err := stats.GetStats(context.Background(), db, 0, 0)
+		require.NoError(t, err)
+		require.JSONEq(t, string(beforeStats), string(afterStats))
+		afterSummaries, err := metrics.SearchSummaries(context.Background(), db, timerange.TimeRange{}, nil)
+		require.NoError(t, err)
+		require.JSONEq(t, string(beforeSummaries), string(afterSummaries))
+		return nil
+	}))
+	require.NoError(t, upgraded.Close())
+
+	// Fresh schema equivalence check.
+	fresh := newFileStore(t, filepath.Join(t.TempDir(), "fresh.db"))
+	t.Cleanup(func() { require.NoError(t, fresh.Close()) })
+	afterOpen := openMigrationDB(t, path)
+	for _, query := range []string{
+		`select to_json(list(struct_pack(t:=table_name, c:=column_name, ty:=data_type, n:=is_nullable, d:=column_default)
+			order by table_name, column_index))::varchar from duckdb_columns() where schema_name = 'main'`,
+		`select to_json(list(struct_pack(v:=view_name, s:=sql) order by view_name))::varchar
+			from duckdb_views() where schema_name = 'main' and not internal and view_name not like 'eval_%'`,
+		`select to_json(list(sql order by index_name))::varchar from duckdb_indexes() where schema_name = 'main'`,
+		`select to_json(list(struct_pack(n:=type_name, l:=logical_type) order by type_name))::varchar
+			from duckdb_types() where schema_name = 'main' and not internal`,
+	} {
+		var expected, actual string
+		require.NoError(t, fresh.db.QueryRow(query).Scan(&expected))
+		require.NoError(t, afterOpen.QueryRow(query).Scan(&actual))
+		require.JSONEq(t, expected, actual)
+	}
 }

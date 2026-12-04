@@ -1,13 +1,17 @@
 -- Exact Metric identity and its retained series catalogue.
 with selected_metric as materialized (
-    select * from metrics where id = ?::uuid
+    select * from metrics where id = $1::uuid
 ), series_catalogue as (
-    select ms.id, ms.attributes, count(d.id){{if not arrow}}::varchar{{end}} as datapoint_count,
+    select d.series_id as id,
+        first(d.attributes order by r.received_order, d.id) as attributes,
+        count(*){{if not arrow}}::varchar{{end}} as datapoint_count,
         min(d.timestamp){{if not arrow}}::varchar{{end}} as first_datapoint_timestamp,
         max(d.timestamp){{if not arrow}}::varchar{{end}} as last_datapoint_timestamp
-    from metric_series ms join selected_metric m on m.id = ms.metric_id
-    left join metric_datapoints d on d.series_id = ms.id
-    group by ms.id, ms.attributes
+    from metric_points d
+    join metric_records r on r.record_id = d.record_id
+    where d.metric_id = $1::uuid
+      and exists (select 1 from selected_metric)
+    group by d.series_id
 ){{if arrow}}
 select {{template "metricColumns"}},
     (select coalesce(list(struct_pack(seriesRef := id::varchar, attributes := attributes,

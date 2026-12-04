@@ -11,8 +11,7 @@
 		and span_id = (select unnest(?::ubigint[]))
 ), event_data as (
 	select to_json(list(event_json(e, attribute_document(e.attributes)) order by e.timestamp, e.ordinal)) as events
-	from events e
-	where exists (select 1 from target t where t.trace_id = e.trace_id and t.span_id = e.span_id)
+	from (select unnest(events) as e from target)
 ), link_data as (
 	select to_json(list(link_json(l, attribute_document(l.attributes)) order by l.ordinal)) as links
 	from span_link_summaries((select trace_id from target), (select span_id from target)) l

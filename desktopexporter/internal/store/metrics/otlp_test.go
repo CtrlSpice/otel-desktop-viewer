@@ -177,7 +177,7 @@ func TestGetMetricOTLPWithoutDatapoints(t *testing.T) {
 	}
 	// Metadata must not reconstruct datapoints, including invalid stored oneofs.
 	require.NoError(t, s.WithDBRead(func(db *sql.DB) error {
-		_, err := db.Exec("update metric_records set datapoints=list_transform(datapoints,lambda d:struct_update(d,value_type:='Double',double_value:=null,int_value:=null))")
+		_, err := db.Exec("update metric_points set value_type='Double', double_value=null, int_value=null")
 		return err
 	}))
 	require.NoError(t, s.WithDBRead(func(db *sql.DB) error {
@@ -343,9 +343,9 @@ func TestGetMetricOTLPRejectsUnsupportedMetricTypes(t *testing.T) {
 
 func TestGetMetricOTLPRejectsStoredNullAndInvalidOneof(t *testing.T) {
 	for name, mutation := range map[string]string{
-		"SQL null":      `update metric_records set datapoints=list_transform(datapoints,lambda d:struct_update(d,timestamp:=null))`,
-		"invalid oneof": `update metric_records set datapoints=list_transform(datapoints,lambda d:struct_update(d,value_type:='Int',int_value:=null))`,
-		"unknown oneof": `update metric_records set datapoints=list_transform(datapoints,lambda d:struct_update(d,value_type:='FutureValue'))`,
+		"SQL null":      `update metric_points set timestamp=null`,
+		"invalid oneof": `update metric_points set value_type='Int', int_value=null`,
+		"unknown oneof": `update metric_points set value_type='FutureValue'`,
 	} {
 		t.Run(name, func(t *testing.T) {
 			s, ctx := storetest.New(t)

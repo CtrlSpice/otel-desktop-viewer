@@ -674,8 +674,8 @@ func numericMetricDB(t *testing.T, kind string, seriesCount int) (*sql.DB, []str
 	db := freshDB(t)
 	db.SetMaxOpenConns(1)
 	for _, stmt := range []string{
-		`insert into metric_records(record_id,id,resource_id,resource_payload_id,scope_id,name,metric_type,aggregation_temporality,datapoints,resource,scope)
-		 values ('` + numericID(4) + `','` + numericID(3) + `','` + numericID(1) + `','` + numericID(1) + `','` + numericID(2) + `','numerics','` + kind + `',1,[],
+		`insert into metric_records(record_id,id,resource_id,resource_payload_id,scope_id,name,metric_type,aggregation_temporality,resource,scope)
+		 values ('` + numericID(4) + `','` + numericID(3) + `','` + numericID(1) + `','` + numericID(1) + `','` + numericID(2) + `','numerics','` + kind + `',1,
 		 {'id': '` + numericID(1) + `'::uuid, 'payload_id': '` + numericID(1) + `'::uuid, 'schema_url': '', 'attributes': '{}'::json::variant, 'dropped_attributes_count': 0},
 		 {'id': '` + numericID(2) + `'::uuid, 'name': '', 'version': '', 'schema_url': '', 'attributes': '{}'::json::variant, 'dropped_attributes_count': 0})`,
 	} {
@@ -709,15 +709,21 @@ func numericPoint(t *testing.T, db *sql.DB, id, series int, timestamp uint64, va
 	}
 	var key string
 	require.NoError(t, db.QueryRow(`select key from numeric_series where ordinal=?`, series).Scan(&key))
-	_, err := db.Exec(`update metric_records set datapoints=list_append(datapoints,
-		struct_pack(id:=$1::uuid,timestamp:=$2::ubigint,attributes:={'series': $3::varchar}::variant,
-		attribute_key:=$3::varchar,double_value:=$4::double,int_value:=$5::bigint,value_type:=$6::varchar,
-		count:=1::ubigint,sum:=$7::double,explicit_bounds:=[0,1]::double[],bucket_counts:=[0,1,0]::ubigint[],
-		scale:=0,zero_count:=0::ubigint,zero_threshold:=0::double,positive_bucket_offset:=0,
-		positive_bucket_counts:=[1]::ubigint[],negative_bucket_offset:=0,negative_bucket_counts:=[]::ubigint[])),
-		point_time_min=least(point_time_min,$2::ubigint),point_time_max=greatest(point_time_max,$2::ubigint)`,
+	_, err := db.Exec(`insert into metric_points(
+		id, record_id, point_ordinal, metric_id, resource_id, series_id, timestamp,
+		attributes, attribute_key, double_value, int_value, value_type,
+		count, sum, explicit_bounds, bucket_counts,
+		scale, zero_count, zero_threshold, positive_bucket_offset, positive_bucket_counts,
+		negative_bucket_offset, negative_bucket_counts
+	) values (
+		$1::uuid, $8::uuid, $9::uinteger, $10::uuid, $11::uuid, md5($10::varchar || ':' || $3::varchar)::uuid, $2::ubigint,
+		{'series': $3::varchar}::variant, $3::varchar, $4::double, $5::bigint, $6::varchar,
+		1::ubigint, $7::double, [0,1]::double[], [0,1,0]::ubigint[],
+		0, 0::ubigint, 0::double, 0, [1]::ubigint[], 0, []::ubigint[]
+	)`,
 		numericID(1000+id), timestamp, key,
-		double, integer, map[bool]string{true: "Int", false: "Double"}[integer != nil], value)
+		double, integer, map[bool]string{true: "Int", false: "Double"}[integer != nil], value,
+		numericID(4), uint32(id), numericID(3), numericID(1))
 	require.NoError(t, err)
 }
 
@@ -745,12 +751,14 @@ func numericView(t *testing.T, db *sql.DB, selected []string, end uint64, views 
 // order. Changing ingest UUIDs instead would change the timestamp-tie contract.
 func reorderNumericPoints(t *testing.T, db *sql.DB, reverse bool) {
 	t.Helper()
-	order := "d.id"
+	order := "id"
 	if reverse {
-		order = "d.id desc"
+		order = "id desc"
 	}
-	_, err := db.Exec(`update metric_records set datapoints=(select list(d order by ` + order + `)
-		from (select unnest(datapoints) as d))`)
+	_, err := db.Exec(`create or replace temp table reordered_points as select * from metric_points order by ` + order + `;
+		delete from metric_points;
+		insert into metric_points select * from reordered_points;
+		drop table reordered_points`)
 	require.NoError(t, err)
 }
 
@@ -875,7 +883,7 @@ func TestMetricNumericsOrderedHistogramSums(t *testing.T) {
 				numericPoint(t, db, 10+i, i+1, 100, value, nil)
 			}
 			// Histogram rows have no scalar arms.
-			_, err := db.Exec("update metric_records set datapoints=list_transform(datapoints,lambda d:struct_update(d,double_value:=null,value_type:=null))")
+			_, err := db.Exec("update metric_points set double_value=null, value_type=null")
 			require.NoError(t, err)
 			var baseline map[string]any
 			for _, reverse := range []bool{false, true} {
@@ -930,9 +938,9 @@ func TestMetricNumericsHistogramVectorMerges(t *testing.T) {
 					column := "bucket_counts"
 					bounds := ""
 					if kind == "ExponentialHistogram" {
-						column, bounds = "positive_bucket_counts", ", explicit_bounds:=null"
+						column, bounds = "positive_bucket_counts", ", explicit_bounds=null"
 					}
-					_, err := db.Exec("update metric_records set datapoints=list_transform(datapoints,lambda d:case when d.id=?::uuid then struct_update(d,double_value:=null,value_type:=null,"+column+":="+vector+"::ubigint[]"+bounds+") else d end)", numericID(1000+i))
+					_, err := db.Exec("update metric_points set double_value=null, value_type=null, "+column+"="+vector+"::ubigint[]"+bounds+" where id=?::uuid", numericID(1000+i))
 					require.NoError(t, err)
 				}
 				raw, err := metrics.GetMetricView(t.Context(), db, numericID(3), store.BoundedTimeRange(0, 1000), 1, nil, nil, 0, 0, 0, nil, "", nil, 0)

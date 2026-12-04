@@ -117,14 +117,18 @@ func seedLogs(t *testing.T, s *Store, n int) {
 func seedDatapoints(t *testing.T, s *Store, metricID string, n int, startTime int64) {
 	t.Helper()
 	seedOwners(t, s)
-	_, err := s.db.Exec(`insert into metric_records
-		(record_id, id, resource_id, resource_payload_id, scope_id, name, metric_type,
-		 resource, scope, datapoints, point_time_min, point_time_max)
-		select uuid(), $1::uuid, $2::uuid, $3::uuid, $4::uuid, 'metric-' || $1, 'Gauge', seed_resource(), seed_scope(),
-		 list(struct_pack(id:=uuid(), timestamp:=$5::ubigint+range*1000000,
-		 double_value:=range::double, value_type:='Double', attribute_key:='', attributes:='{}'::json::variant)),
-		 $5::ubigint, $5::ubigint+($6::ubigint-1)*1000000
-		 from range($6)`, metricID, seedResourceID, seedPayloadID, seedScopeID, startTime, n)
+	var recordID string
+	err := s.db.QueryRow(`insert into metric_records
+		(record_id, id, resource_id, resource_payload_id, scope_id, name, metric_type, resource, scope)
+		values (uuid(), $1::uuid, $2::uuid, $3::uuid, $4::uuid, 'metric-' || $1, 'Gauge', seed_resource(), seed_scope())
+		returning record_id::varchar`, metricID, seedResourceID, seedPayloadID, seedScopeID).Scan(&recordID)
+	require.NoError(t, err)
+	_, err = s.db.Exec(`insert into metric_points
+		(id, record_id, point_ordinal, metric_id, resource_id, series_id,
+		 timestamp, double_value, value_type, attribute_key, attributes)
+		select uuid(), $1::uuid, range::uinteger, $2::uuid, $3::uuid, md5($2 || ':')::uuid,
+		       $4::ubigint + range * 1000000, range::double, 'Double', '', '{}'::json::variant
+		from range($5)`, recordID, metricID, seedResourceID, startTime, n)
 	require.NoError(t, err)
 }
 

@@ -195,7 +195,7 @@ func (s *Store) pruneOldestLogs(ctx context.Context, db *sql.DB) (bool, error) {
 // exemplars. Generated Metric and series identity rows remain so reingestion
 // resolves the same database-local IDs.
 func (s *Store) pruneOldestDatapoints(ctx context.Context, db *sql.DB) (bool, error) {
-	cutoff, ok, err := s.pruneCutoff(ctx, db, `select quantile_disc(timestamp, ?) from metric_datapoints`)
+	cutoff, ok, err := s.pruneCutoff(ctx, db, `select quantile_disc(timestamp, ?) from metric_points`)
 	if err != nil || !ok {
 		return false, err
 	}

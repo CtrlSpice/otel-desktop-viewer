@@ -12,6 +12,7 @@ import (
 
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/logs"
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/metrics"
+	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/nested"
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/queries"
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/spans"
 	"github.com/stretchr/testify/assert"
@@ -232,22 +233,36 @@ func TestStoreMetricChildrenFollowTheirOwner(t *testing.T) {
 
 	seedOwners(t, s)
 	_, err = s.db.ExecContext(ctx, `
-		insert into metric_records (record_id, id, resource_id, resource_payload_id, scope_id, name, metric_type, resource, scope, datapoints)
-		values (uuid(), uuid(),
+		insert into metric_records (record_id, id, resource_id, resource_payload_id, scope_id, name, metric_type, resource, scope)
+		values (
+			'11111111-1111-1111-1111-111111111111'::uuid,
+			'22222222-2222-2222-2222-222222222222'::uuid,
 			'eeeeeeee-eeee-eeee-eeee-eeeeeeeeeeee'::uuid,
 			'dddddddd-dddd-dddd-dddd-dddddddddddd'::uuid,
-			'ffffffff-ffff-ffff-ffff-ffffffffffff'::uuid, 'test', 'Gauge', seed_resource(), seed_scope(),
-			[struct_pack(id:=uuid(),timestamp:=0::ubigint,attribute_key:='',attributes:='{}'::json::variant,
-			 exemplars:=[struct_pack(id:=uuid(),timestamp:=0::ubigint,attributes:='{}'::json::variant)])])`)
+			'ffffffff-ffff-ffff-ffff-ffffffffffff'::uuid, 'test', 'Gauge', seed_resource(), seed_scope());
+		insert into metric_points (id, record_id, point_ordinal, metric_id, resource_id, series_id, timestamp, attribute_key, attributes, exemplar_count)
+		values (
+			'33333333-3333-3333-3333-333333333333'::uuid,
+			'11111111-1111-1111-1111-111111111111'::uuid,
+			0,
+			'22222222-2222-2222-2222-222222222222'::uuid,
+			'eeeeeeee-eeee-eeee-eeee-eeeeeeeeeeee'::uuid,
+			md5('22222222-2222-2222-2222-222222222222:')::uuid,
+			0::ubigint, '', '{}'::json::variant, 1);
+		insert into exemplars (id, metric_datapoint_id, metric_id, exemplar_ordinal, timestamp, attributes)
+		values (
+			uuid(),
+			'33333333-3333-3333-3333-333333333333'::uuid,
+			'22222222-2222-2222-2222-222222222222'::uuid,
+			0, 0::ubigint, '{}'::json::variant)`)
 	require.NoError(t, err)
 
 	for _, table := range []string{"metrics", "metric_series", "metric_datapoints", "exemplars"} {
 		assert.Equal(t, 1, countIn(t, s, "select count(*) from "+table))
 	}
-	_, err = s.db.ExecContext(ctx, "delete from metric_records")
-	require.NoError(t, err)
+	require.NoError(t, nested.Mutate(ctx, s.db, "delete from metric_records"))
 	for _, table := range []string{"metrics", "metric_series", "metric_datapoints", "exemplars"} {
-		assert.Zero(t, countIn(t, s, "select count(*) from "+table), "nested children cannot outlive their owner")
+		assert.Zero(t, countIn(t, s, "select count(*) from "+table), "metric children cannot outlive their owner")
 	}
 }
 

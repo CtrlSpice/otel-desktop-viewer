@@ -45,6 +45,10 @@ void Load(ExtensionLoader &loader) {
 }
 
 int32_t Describe(duckdb_extension_descriptor *descriptor) {
+    if (descriptor->version < 1) {
+        return 1;
+    }
+    descriptor->version = 1;
     descriptor->name = "otel_commits";
     descriptor->extension_version = "1";
     descriptor->api_version = "v2.0.0";

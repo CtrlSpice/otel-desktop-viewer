@@ -144,7 +144,7 @@ func discoveryPlanFor(raw json.RawMessage, native bool) (*discoveryPlan, error) 
 			return nil, fmt.Errorf("%v: %w", err, jsonrpc2.ErrInvalidParams)
 		}
 		query.Sources = discovery.Sources{Spans: "home_spans", Logs: "home_logs", Metrics: "home_metrics"}
-		if options.Kind == "services" && (len(bytes.TrimSpace(options.Queries.Metrics)) == 0 || bytes.Equal(bytes.TrimSpace(options.Queries.Metrics), []byte("null"))) {
+		if (options.Kind == "services" || options.Kind == "connections") && (len(bytes.TrimSpace(options.Queries.Metrics)) == 0 || bytes.Equal(bytes.TrimSpace(options.Queries.Metrics), []byte("null"))) {
 			// Service counts already select the owning points by time. Without
 			// a metric search expression there is no additional identity-level
 			// eligibility to reconstruct through the latest-descriptor view.
