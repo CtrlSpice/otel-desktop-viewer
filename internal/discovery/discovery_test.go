@@ -1,6 +1,7 @@
 package discovery
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -62,4 +63,33 @@ func TestAttributeLocationRecordsPreserveMultiOwnerDeduplication(t *testing.T) {
 	singleSQL, err := singleOwnerValues.AttributeRecords(Query{}, "metrics", "datapoint")
 	require.NoError(t, err)
 	require.Contains(t, singleSQL, "group by d.series_id")
+}
+
+func TestScopedAttributeDiscoveryAvoidsRedundantOuterPredicates(t *testing.T) {
+	t.Parallel()
+	start, end, service := "100", "200", "checkout"
+	query := Query{StartTime: &start, EndTime: &end, ServiceName: &service}
+	loc := Location{Signal: "metrics", OwnerType: "datapoint"}
+
+	var kb Builder
+	keyRecords, err := kb.KeyRecordsFrom("metrics", "datapoint", query)
+	require.NoError(t, err)
+	require.NotContains(t, keyRecords, "min(d.timestamp)")
+	require.Equal(t, 1, strings.Count(keyRecords, "metric_records"))
+	keySQL := kb.Keys(query, loc, keyRecords)
+	require.Len(t, kb.Args(), 5, "start, end, serviceName, signal, and ownerType should each bind once")
+	require.NotContains(t, keySQL, "s.time_ns")
+
+	var vb Builder
+	valRecords, err := vb.ValueRecordsFrom("metrics", "metadata", query)
+	require.NoError(t, err)
+	require.NotContains(t, valRecords, "min(d.timestamp)")
+	require.Equal(t, 1, strings.Count(valRecords, "metric_records"))
+	valSQL := vb.Values(query, Location{Signal: "metrics", OwnerType: "metadata"}, valRecords, "rev")
+	require.Len(t, vb.Args(), 6, "start, end, serviceName, signal, ownerType, and key should each bind once")
+	require.NotContains(t, valSQL, "s.time_ns")
+
+	var sb Builder
+	servicesSQL := sb.Services(query)
+	require.NotContains(t, servicesSQL, "select resource, service_name")
 }

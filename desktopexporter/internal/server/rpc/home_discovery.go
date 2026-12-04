@@ -283,9 +283,10 @@ func homeValuesPlan(options discoveryOptions) (*discoveryPlan, error) {
 		if signal == "traces" {
 			recordID = "struct_pack(trace_id := s.record_id.trace_id, span_id := s.record_id.span_id, id := null::uuid)"
 		}
+		keyParam := builder.Bind(*options.Key)
 		sources = append(sources, `select `+builder.Bind(signal)+` as signal, `+recordID+` as record_id, s.record_weight,
-            variant_to_parquet_variant(s.attributes[`+builder.Bind(*options.Key)+`])::struct(metadata blob, value blob) as parts
-            from (`+records+`) s where `+builder.Predicate(query)+` and variant_exists(s.attributes, `+builder.Bind(*options.Key)+`)`)
+            variant_to_parquet_variant(s.attributes[`+keyParam+`])::struct(metadata blob, value blob) as parts
+            from (`+records+`) s where variant_exists(s.attributes, `+keyParam+`)`)
 	}
 	if len(sources) == 0 {
 		if !supported {

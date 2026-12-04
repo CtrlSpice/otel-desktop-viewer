@@ -541,13 +541,23 @@ func TestMetricSeriesPreAggregationPreservesCountsNaNsAndMultiOwnerDeduplication
 		require.Equal(t, expectedMinBits, math.Float64bits(gotVariant.Value().(float64)))
 
 		var multi discovery.Builder
-		records, err := multi.AttributeRecords(discovery.Query{}, "metrics", "")
+		start, end := "100", "105"
+		scopedQuery := discovery.Query{StartTime: &start, EndTime: &end, Service: "cart"}
+		records, err := multi.AttributeRecords(scopedQuery, "", "")
 		require.NoError(t, err)
-		sqlText := multi.AttributeValues(discovery.Query{}, records, "shared")
+		sqlText := multi.Inline(multi.AttributeValues(scopedQuery, records, "shared"))
 		var entryJSON string
-		require.NoError(t, db.QueryRowContext(t.Context(), "select entry::varchar from ("+sqlText+")", multi.Args()...).Scan(&entryJSON))
+		require.NoError(t, db.QueryRowContext(t.Context(), "select entry::varchar from ("+sqlText+")").Scan(&entryJSON))
 		require.Contains(t, entryJSON, `"count":6`)
 		require.Contains(t, entryJSON, `"denominator":6`)
+
+		var multiKeys discovery.Builder
+		keyRecords, err := multiKeys.AttributeKeyRecords(scopedQuery, "", "")
+		require.NoError(t, err)
+		keysSQL := multiKeys.Inline(multiKeys.AttributeKeys(scopedQuery, keyRecords))
+		var keysJSON string
+		require.NoError(t, db.QueryRowContext(t.Context(), "select coalesce(to_json(list(entry)), '[]')::varchar from ("+keysSQL+")").Scan(&keysJSON))
+		require.Contains(t, keysJSON, `"shared"`)
 		return nil
 	}))
 }
