@@ -41,6 +41,7 @@
   let openCalendar = $state<'start' | 'end' | null>('start')
   let timezoneOpen = $state(false)
   let timezoneSearch = $state('')
+  let timezoneSummaryEl = $state<HTMLElement>()
   let timezoneFilterInput = $state<HTMLInputElement>()
   let timezoneList: HTMLDivElement | undefined = $state()
   let timezoneReferenceDate = $state(new Date())
@@ -138,8 +139,11 @@
         }
       }}
     >
-      <summary class="range-editor-row input-surface timezone-heading">
-        <span class="endpoint-label timezone-label">Timezone:</span>
+      <summary
+        bind:this={timezoneSummaryEl}
+        class="input-surface timezone-heading"
+      >
+        <span class="timezone-label">Timezone:</span>
         <span
           class="timezone-summary"
           title={selectedTimezoneLabel}
@@ -173,6 +177,7 @@
                   timezoneSearch = ''
                 } else {
                   timezoneOpen = false
+                  timezoneSummaryEl?.focus({ preventScroll: true })
                 }
               }
             }}

@@ -23,15 +23,19 @@ function maxTimestampNs(timestamps: readonly (bigint | null)[]): bigint | null {
 /** A database-wide reading, independent of route filters and incoming telemetry. */
 export function createNavigationCounts() {
   const time = getTimeContextOptional()
+  const changes = getDataChanges()
   let counts = $state<NavigationCounts>({})
   let homeCounts = $state<NavigationCounts | null>(null)
   let homeSearchActive = $state(false)
   let homeLinks = $state<Partial<Record<keyof NavigationCounts, string>>>({})
+  let pendingSyncLatestData = false
   const statsRead = createRead<
     Awaited<ReturnType<typeof telemetryAPI.getStats>>
   >({ group: null })
   const homeRead = createRead<number>({ group: null })
   async function fetchCounts() {
+    const shouldSyncLatestData = pendingSyncLatestData || Boolean(changes?.live)
+    pendingSyncLatestData = false
     function publish(value: NavigationCounts) {
       counts = { ...counts, ...value }
     }
@@ -44,13 +48,18 @@ export function createNavigationCounts() {
             metrics: stats.metrics.metricCount,
             logs: stats.logs.logCount,
           })
-          time?.setLatestDataNs(
-            maxTimestampNs([
-              stats.traces.lastReceived,
-              stats.logs.lastReceived,
-              stats.metrics.lastReceived,
-            ])
-          )
+          const latestNs = maxTimestampNs([
+            stats.traces.lastReceived,
+            stats.logs.lastReceived,
+            stats.metrics.lastReceived,
+          ])
+          if (
+            shouldSyncLatestData ||
+            latestNs === null ||
+            time?.latestDataMs === null
+          ) {
+            time?.setLatestDataNs(latestNs)
+          }
         }
       ),
       homeRead.load(
@@ -60,20 +69,24 @@ export function createNavigationCounts() {
     ])
   }
   const coordinator = createRefreshCoordinator(fetchCounts)
-  const refresh = coordinator.request
+  function requestRefresh(syncLatestData = true) {
+    if (syncLatestData) pendingSyncLatestData = true
+    return coordinator.request()
+  }
+  const refresh = () => requestRefresh(true)
   function resetForSession() {
     counts = {}
     homeCounts = null
     homeLinks = {}
     homeSearchActive = false
+    pendingSyncLatestData = false
     statsRead.clear()
     homeRead.clear()
     time?.resetSessionLatestData()
   }
-  const changes = getDataChanges()
   if (changes) {
     onDestroy(changes.subscribeSession(resetForSession))
-    onDestroy(changes.subscribe(() => void refresh()))
+    onDestroy(changes.subscribe(() => void requestRefresh(false)))
   }
   const state = {
     get counts() {

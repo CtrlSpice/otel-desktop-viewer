@@ -691,7 +691,7 @@ describe('time context presetAnchor and latestDataMs', () => {
 
     expect(context.lastPresetDurationMs).toBe(300_000)
 
-    context.snapToLiveWindow()
+    expect(context.snapToLiveWindow()).toBe(true)
     await tick()
 
     expect(context.presetAnchor).toBe('now')
@@ -700,13 +700,77 @@ describe('time context presetAnchor and latestDataMs', () => {
     const params = new URLSearchParams(window.location.search)
     expect(params.get('start')).toBe(String(now - 300_000))
     expect(params.get('end')).toBe(String(now))
+    expect(context.snapToLiveWindow()).toBe(false)
 
     context.setSelection({ type: 'all' })
     context.setPresetAnchor('latest')
-    context.snapToLiveWindow()
+    expect(context.snapToLiveWindow()).toBe(true)
     await tick()
 
     expect(context.presetAnchor).toBe('now')
     expect(context.selection).toEqual({ type: 'all' })
+  })
+
+  it('auto-anchors presets even after booting on a URL window and syncs active preset URLs without looping', async () => {
+    vi.useFakeTimers()
+    const now = new Date('2026-12-03T12:00:00Z').getTime()
+    vi.setSystemTime(now)
+    setTestUrl('/traces?time=all')
+    const context = renderProbe()
+
+    expect(context.selection).toEqual({ type: 'all' })
+    context.setSelection({ type: 'preset', durationMs: 300_000 })
+    await tick()
+
+    // Initial URL write mirrors [now - 5m, now].
+    let params = new URLSearchParams(window.location.search)
+    expect(params.get('end')).toBe(String(now))
+
+    // Switching to a historical session resets and then auto-anchors to latest,
+    // updating the mirrored URL without flipping selection to custom.
+    context.resetSessionLatestData()
+    const historicalMs = now - 3 * 86_400_000
+    context.setLatestDataNs(BigInt(historicalMs) * 1_000_000n)
+    await tick()
+
+    expect(context.selection).toEqual({ type: 'preset', durationMs: 300_000 })
+    expect(context.presetAnchor).toBe('latest')
+    expect(context.latestDataMs).toBe(historicalMs)
+    params = new URLSearchParams(window.location.search)
+    expect(params.get('start')).toBe(String(historicalMs - 300_000))
+    expect(params.get('end')).toBe(String(historicalMs))
+
+    // Clearing all data resets an auto-anchored session back to now and updates the URL.
+    context.setLatestDataNs(null)
+    await tick()
+    expect(context.latestDataMs).toBeNull()
+    expect(context.presetAnchor).toBe('now')
+    params = new URLSearchParams(window.location.search)
+    expect(params.get('start')).toBe(String(now - 300_000))
+    expect(params.get('end')).toBe(String(now))
+  })
+
+  it('rejects out-of-domain latestDataNs values and preserves saved preset duration across bounded URL boot', () => {
+    localStorage.setItem(
+      'time-selection',
+      JSON.stringify({ type: 'preset', durationMs: 300_000 })
+    )
+    setTestUrl('/traces?start=1000&end=2000')
+    const context = renderProbe()
+
+    expect(context.selection).toEqual({
+      type: 'custom',
+      start: 1000,
+      end: 2000,
+    })
+    expect(context.lastPresetDurationMs).toBe(300_000)
+
+    const beyondDateDomainNs = 8_640_000_000_000_001n * 1_000_000n
+    context.setLatestDataNs(beyondDateDomainNs)
+    expect(context.latestDataMs).toBeNull()
+    expect(context.presetAnchor).toBe('now')
+
+    expect(context.snapToLiveWindow()).toBe(true)
+    expect(context.selection).toEqual({ type: 'preset', durationMs: 300_000 })
   })
 })

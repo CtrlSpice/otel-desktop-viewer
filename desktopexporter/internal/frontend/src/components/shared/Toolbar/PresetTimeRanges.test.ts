@@ -57,12 +57,40 @@ describe('PresetTimeRanges', () => {
     const latestRadio = getByRole('radio', { name: 'Relative to latest data' })
 
     expect(nowRadio).toHaveAttribute('aria-checked', 'true')
+    expect(nowRadio).toHaveAttribute('tabindex', '0')
     expect(latestRadio).toHaveAttribute('aria-checked', 'false')
+    expect(latestRadio).toHaveAttribute('tabindex', '-1')
 
     await fireEvent.click(latestRadio)
     expect(nowRadio).toHaveAttribute('aria-checked', 'false')
+    expect(nowRadio).toHaveAttribute('tabindex', '-1')
     expect(latestRadio).toHaveAttribute('aria-checked', 'true')
+    expect(latestRadio).toHaveAttribute('tabindex', '0')
     expect(localStorage.getItem('time-preset-anchor')).toBe('latest')
+  })
+
+  it('supports arrow, Home, and End keyboard navigation in the preset anchor radiogroup', async () => {
+    const { getByRole } = renderComponent()
+    const group = getByRole('radiogroup', { name: 'Preset reference point' })
+    const nowRadio = getByRole('radio', { name: 'Relative to now' })
+    const latestRadio = getByRole('radio', { name: 'Relative to latest data' })
+
+    nowRadio.focus()
+    await fireEvent.keyDown(group, { key: 'ArrowRight' })
+    expect(latestRadio).toHaveAttribute('aria-checked', 'true')
+    expect(latestRadio).toHaveFocus()
+
+    await fireEvent.keyDown(group, { key: 'ArrowLeft' })
+    expect(nowRadio).toHaveAttribute('aria-checked', 'true')
+    expect(nowRadio).toHaveFocus()
+
+    await fireEvent.keyDown(group, { key: 'End' })
+    expect(latestRadio).toHaveAttribute('aria-checked', 'true')
+    expect(latestRadio).toHaveFocus()
+
+    await fireEvent.keyDown(group, { key: 'Home' })
+    expect(nowRadio).toHaveAttribute('aria-checked', 'true')
+    expect(nowRadio).toHaveFocus()
   })
 
   it('applies a duration preset and updates the time context', async () => {

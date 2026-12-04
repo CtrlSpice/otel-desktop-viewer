@@ -432,4 +432,44 @@ describe('CustomTimeRange', () => {
     expect(screen.getByLabelText('End')).toHaveValue('2026-04-24')
     expect(screen.getByLabelText('End time')).toHaveValue('19:25:41.367')
   })
+
+  it('preselects the DST occurrence when latestDataMs falls in a repeated hour and tolerates 5-digit years', async () => {
+    vi.useFakeTimers()
+    vi.setSystemTime(new Date('2026-12-03T12:00:00.000Z'))
+    localStorage.setItem('time-tz', 'America/New_York')
+    setTestUrl('/traces')
+    let context:
+      import('@/contexts/time-context.svelte').TimeContext | undefined
+    renderWithContexts(CustomTimeRange, undefined, {
+      onTimeContext: ctx => {
+        context = ctx
+      },
+    })
+
+    const repeatedHourEarlierMs = Date.parse('2026-11-01T05:30:00.000Z')
+    context?.setLatestDataNs(BigInt(repeatedHourEarlierMs) * 1_000_000n)
+    await vi.runOnlyPendingTimersAsync()
+
+    expect(
+      screen.getByRole('button', { name: 'Earlier · EDT · -04:00' })
+    ).toHaveAttribute('aria-pressed', 'true')
+
+    await fireEvent.input(screen.getByLabelText('Start'), {
+      target: { value: '2026-11-01' },
+    })
+    await fireEvent.input(screen.getByLabelText('Start time'), {
+      target: { value: '00:30:00.000' },
+    })
+    await fireEvent.click(screen.getByRole('button', { name: 'Apply range' }))
+
+    const saved = JSON.parse(localStorage.getItem('time-selection')!)
+    expect(saved.end).toBe(repeatedHourEarlierMs)
+
+    // A 5-digit year at the Date timestamp boundary must not crash calendar derivation.
+    const fiveDigitYearMs = Date.parse('+010000-01-02T03:04:05.678Z')
+    expect(() =>
+      context?.setLatestDataNs(BigInt(fiveDigitYearMs) * 1_000_000n)
+    ).not.toThrow()
+    await vi.runOnlyPendingTimersAsync()
+  })
 })

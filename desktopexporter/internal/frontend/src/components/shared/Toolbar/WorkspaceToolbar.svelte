@@ -85,8 +85,9 @@
                   : 'Start Live updates'}
                 onclick={() => {
                   if (!changes.live) {
-                    time?.snapToLiveWindow()
-                    changes.setLive(true)
+                    const snapped = time?.snapToLiveWindow() ?? false
+                    changes.setLive(true, { refresh: !snapped })
+                    if (snapped) void totals?.refresh()
                   } else {
                     changes.setLive(false)
                   }

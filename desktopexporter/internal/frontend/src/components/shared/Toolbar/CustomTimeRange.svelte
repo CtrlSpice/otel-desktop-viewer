@@ -77,16 +77,23 @@
         invalidFields: Endpoint[]
       }
 
+  const FALLBACK_CALENDAR_DATE = new CalendarDate(1970, 1, 1)
+
   let today = $state(calendarDateForTimestamp(initialNow))
   let fallbackCalendarDate = $derived(
     ctx.presetAnchor === 'latest' && ctx.latestDataMs !== null
-      ? calendarDateForTimestamp(ctx.latestDataMs)
+      ? calendarDateForTimestamp(ctx.latestDataMs, today)
       : today
   )
 
   function editableParts(timestamp: number): EditableParts {
     const formatted = formatEditableDateTime(timestamp, ctx.tz)
-    return { date: formatted.slice(0, 10), time: formatted.slice(11, 23) }
+    const separator = formatted.indexOf('T')
+    if (separator === -1) return { date: '', time: '00:00:00.000' }
+    return {
+      date: formatted.slice(0, separator),
+      time: formatted.slice(separator + 1, separator + 13),
+    }
   }
 
   function calendarDate(text: string): CalendarDate | undefined {
@@ -98,8 +105,11 @@
     }
   }
 
-  function calendarDateForTimestamp(timestamp: number): CalendarDate {
-    return parseDate(editableParts(timestamp).date)
+  function calendarDateForTimestamp(
+    timestamp: number,
+    fallback: CalendarDate = FALLBACK_CALENDAR_DATE
+  ): CalendarDate {
+    return calendarDate(editableParts(timestamp).date) ?? fallback
   }
 
   function refreshCurrentDay(timestamp: number = Date.now()) {
@@ -274,15 +284,20 @@
       endTracksNow = false
     } else if (ctx.presetAnchor === 'latest' && ctx.latestDataMs !== null) {
       const latestParts = editableParts(ctx.latestDataMs)
+      const initializedEnd = initializeChoice(
+        latestParts.date,
+        latestParts.time,
+        ctx.latestDataMs
+      )
       startDateText = ''
       startTimeText = '00:00:00.000'
       endDateText = latestParts.date
       endTimeText = latestParts.time
       endTracksNow = false
       startChoice = null
-      endChoice = null
+      endChoice = initializedEnd.choice
       startAmbiguity = null
-      endAmbiguity = null
+      endAmbiguity = initializedEnd.ambiguity
     } else {
       startDateText = ''
       startTimeText = '00:00:00.000'

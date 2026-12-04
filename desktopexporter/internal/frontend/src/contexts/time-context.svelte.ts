@@ -106,7 +106,7 @@ interface TimeContext {
   lastPresetDurationMs: PresetDurationMs
   setSelection: (selection: TimeSelection) => void
   setPresetAnchor: (anchor: PresetAnchor) => void
-  snapToLiveWindow: () => void
+  snapToLiveWindow: () => boolean
   setLatestDataNs: (latestNs: bigint | null) => void
   resetSessionLatestData: () => void
   adoptUrlWindow: (query: RouteQuery) => void
@@ -232,21 +232,27 @@ function createTimeContext(): TimeContext {
     localStorage.removeItem('time-preset-anchor')
   }
 
+  const persistedSelection = loadTimeSelection(savedSelection)
   const urlTime = parseTimeQuery(readRoute().query)
-
-  let selection = $state<TimeSelection>(
+  const initialSelection: TimeSelection =
     urlTime?.type === 'all'
       ? { type: 'all' }
       : urlTime?.type === 'bounded'
         ? { type: 'custom', start: urlTime.start, end: urlTime.end }
-        : loadTimeSelection(savedSelection)
-  )
+        : persistedSelection
+
+  let selection = $state<TimeSelection>(initialSelection)
   let tz = $state<Timezone>(restoredTz ?? 'local')
   let presetAnchor = $state<PresetAnchor>(restoredAnchor ?? 'now')
   let latestDataMs = $state<number | null>(null)
   let lastPresetDurationMs = $state<PresetDurationMs>(
-    selection.type === 'preset' ? selection.durationMs : 3_600_000
+    initialSelection.type === 'preset'
+      ? initialSelection.durationMs
+      : persistedSelection.type === 'preset'
+        ? persistedSelection.durationMs
+        : 3_600_000
   )
+  let autoAnchorEligible = restoredAnchor === null
 
   // The absolute window currently frozen in the URL. Presets stay live in
   // memory while the URL holds this fixed start/end snapshot, so the two
@@ -296,48 +302,80 @@ function createTimeContext(): TimeContext {
 
   function setPresetAnchor(anchor: PresetAnchor) {
     presetAnchor = anchor
+    autoAnchorEligible = false
     localStorage.setItem('time-preset-anchor', anchor)
     if (selection.type === 'preset') {
       syncUrl()
     }
   }
 
-  function snapToLiveWindow() {
+  function snapToLiveWindow(): boolean {
+    const prevPresetAnchor = presetAnchor
     presetAnchor = 'now'
+    autoAnchorEligible = false
     if (localStorage.getItem('time-preset-anchor')) {
       localStorage.setItem('time-preset-anchor', 'now')
     }
     if (selection.type === 'custom' || selection.type === 'recent') {
       setSelection({ type: 'preset', durationMs: lastPresetDurationMs })
-    } else if (selection.type === 'preset') {
+      return true
+    }
+    if (selection.type === 'preset') {
+      syncUrl()
+    }
+    return prevPresetAnchor !== 'now'
+  }
+
+  function setLatestDataNs(latestNs: bigint | null) {
+    const prevLatestDataMs = latestDataMs
+    const prevPresetAnchor = presetAnchor
+    const candidateMs =
+      latestNs === null || latestNs <= 0n
+        ? null
+        : Number((latestNs + 999_999n) / 1_000_000n)
+    const nextMs = isDateTimestamp(candidateMs) ? candidateMs : null
+    if (latestDataMs !== nextMs) {
+      latestDataMs = nextMs
+    }
+    if (nextMs === null) {
+      if (!parsePresetAnchor(localStorage.getItem('time-preset-anchor'))) {
+        presetAnchor = 'now'
+        autoAnchorEligible = true
+      }
+    } else if (
+      autoAnchorEligible &&
+      !parsePresetAnchor(localStorage.getItem('time-preset-anchor')) &&
+      selection.type === 'preset' &&
+      Date.now() - nextMs > selection.durationMs
+    ) {
+      presetAnchor = 'latest'
+      autoAnchorEligible = false
+    }
+    if (
+      urlWindowSnapshot !== null &&
+      selection.type === 'preset' &&
+      (presetAnchor !== prevPresetAnchor ||
+        (presetAnchor === 'latest' && latestDataMs !== prevLatestDataMs))
+    ) {
       syncUrl()
     }
   }
 
-  function setLatestDataNs(latestNs: bigint | null) {
-    const nextMs =
-      latestNs === null || latestNs <= 0n
-        ? null
-        : Number((latestNs + 999_999n) / 1_000_000n)
-    if (latestDataMs !== nextMs) {
-      latestDataMs = nextMs
-    }
-    if (
-      nextMs !== null &&
-      !parsePresetAnchor(localStorage.getItem('time-preset-anchor')) &&
-      !urlTime &&
-      selection.type === 'preset' &&
-      Date.now() - nextMs > selection.durationMs &&
-      presetAnchor !== 'latest'
-    ) {
-      presetAnchor = 'latest'
-    }
-  }
-
   function resetSessionLatestData() {
+    const prevLatestDataMs = latestDataMs
+    const prevPresetAnchor = presetAnchor
     latestDataMs = null
     if (!parsePresetAnchor(localStorage.getItem('time-preset-anchor'))) {
       presetAnchor = 'now'
+      autoAnchorEligible = true
+    }
+    if (
+      urlWindowSnapshot !== null &&
+      selection.type === 'preset' &&
+      (presetAnchor !== prevPresetAnchor ||
+        (presetAnchor === 'latest' && latestDataMs !== prevLatestDataMs))
+    ) {
+      syncUrl()
     }
   }
 

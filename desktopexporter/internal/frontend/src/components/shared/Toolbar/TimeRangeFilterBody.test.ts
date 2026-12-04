@@ -402,4 +402,25 @@ describe('TimeRangeFilterBody', () => {
       screen.getByText('Timezone:').closest('details')
     ).not.toHaveAttribute('open')
   })
+
+  it('clears search on first Escape and returns focus to summary on second Escape', async () => {
+    renderComponent()
+    const heading = screen.getByText('Timezone:').closest('summary')!
+    expect(heading).not.toHaveClass('range-editor-row')
+
+    await openTimezoneOptions()
+    const filter = screen.getByRole('searchbox', { name: 'Filter timezones' })
+    filter.focus()
+    await fireEvent.input(filter, { target: { value: 'utc' } })
+
+    await fireEvent.keyDown(filter, { key: 'Escape' })
+    await tick()
+    expect(filter).toHaveValue('')
+    expect(heading.closest('details')).toHaveAttribute('open')
+
+    await fireEvent.keyDown(filter, { key: 'Escape' })
+    await tick()
+    expect(heading.closest('details')).not.toHaveAttribute('open')
+    expect(heading).toHaveFocus()
+  })
 })
