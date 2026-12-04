@@ -5,7 +5,6 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
-	"strings"
 
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/queries"
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/search"
@@ -116,8 +115,6 @@ func logResultsSQL(timeRange timerange.TimeRange, criteria any, options search.R
 		return nil, fmt.Errorf("Search: %w: %w", ErrInvalidLogQuery, err)
 	}
 
-	logTimeExpr := `(case when l.timestamp is null or l.timestamp = 0 then l.observed_timestamp else l.timestamp end)`
-	whereWithTime := strings.ReplaceAll(whereClause, "l.log_time", logTimeExpr)
 	orderBy, err := logSummaryOrderBy(options.Sort)
 	if err != nil {
 		return nil, err
@@ -153,7 +150,7 @@ func logResultsSQL(timeRange timerange.TimeRange, criteria any, options search.R
 	finalQuery, err := render(queryName, searchLogSummariesParams{
 		CTEs:          cteSQL,
 		From:          logSearchFrom,
-		Where:         whereWithTime,
+		Where:         whereClause,
 		Order:         orderBy,
 		Limit:         limitClause,
 		Columns:       page != nil && len(page.Columns) > 0,
@@ -198,15 +195,35 @@ func GetLogAttributeDefinitions(ctx context.Context, db *sql.DB) (json.RawMessag
 	return raw, nil
 }
 
+func logTimePredicate(startTime, endTime *uint64) (string, []search.NamedParam) {
+	tsPred, params := search.TimePredicate("l.timestamp", startTime, endTime)
+	if tsPred == "" {
+		return "", nil
+	}
+	obsPred, _ := search.TimePredicate("l.observed_timestamp", startTime, endTime)
+	exact := "((l.timestamp > 0 and " + tsPred + ") or ((l.timestamp is null or l.timestamp = 0) and " + obsPred + "))"
+	if startTime != nil {
+		// Conjoin a monotonic lower bound so DuckDB Zone Maps prune row groups
+		// whose max(timestamp) and max(observed_timestamp) both precede startTime.
+		return "greatest(coalesce(l.timestamp, 0), coalesce(l.observed_timestamp, 0)) >= " + search.Parameter(0, params[0].Value) + " and " + exact, params
+	}
+	return exact, params
+}
+
 func buildLogSQL(queryNode *search.QueryNode, timeRange timerange.TimeRange) (cteSQL string, whereSQL string, args []any, err error) {
-	timeCondition, timeParams := search.TimePredicate("l.log_time", timeRange.Start, timeRange.End)
+	timeCondition, timeParams := logTimePredicate(timeRange.Start, timeRange.End)
 	return searchindex.BuildSearchSQL(queryNode, logFieldMapper(), timeCondition, timeParams, "log", "try_cast(search_record.root_key as uuid)=l.id")
 }
 
 // MatchingRowsSQL shares log search's exact predicate and timestamp fallback.
 func MatchingRowsSQL(queryNode *search.QueryNode, timeRange timerange.TimeRange) (string, []any, error) {
-	cte, where, args, err := buildLogSQL(queryNode, timeRange)
-	where = strings.ReplaceAll(where, "l.log_time", "coalesce(nullif(l.timestamp, 0), l.observed_timestamp)")
+	return MatchingRowsSQLWithScope(queryNode, timeRange, nil)
+}
+
+// MatchingRowsSQLWithScope shares hoisted token lookups across signals when shared is non-nil.
+func MatchingRowsSQLWithScope(queryNode *search.QueryNode, timeRange timerange.TimeRange, shared *searchindex.SharedScope) (string, []any, error) {
+	timeCondition, timeParams := logTimePredicate(timeRange.Start, timeRange.End)
+	cte, where, args, err := searchindex.BuildSearchSQLWithScope(queryNode, logFieldMapper(), timeCondition, timeParams, "log", "try_cast(search_record.root_key as uuid)=l.id", shared)
 	return cte + " select l.* " + logSearchFrom + " where " + where, args, err
 }
 

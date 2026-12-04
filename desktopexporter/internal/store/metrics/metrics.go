@@ -172,21 +172,14 @@ func GetMetricSelectionOTLP(ctx context.Context, db *sql.DB, metricID, seriesID,
 // Clear removes every Metric, series, datapoint, and exemplar. DuckDB does not
 // cascade foreign keys, so rows are deleted explicitly from child to parent.
 func Clear(ctx context.Context, db *sql.DB) error {
-	return nested.Mutate(ctx, db, `delete from metric_records`)
+	return nested.ClearMetrics(ctx, db)
 }
 
 // DeleteMetric removes a Metric, its series, datapoints, and exemplars.
-// ingest.SweepOrphans collects unreferenced histogram bounds separately.
-//
-// We still can't wrap this in a transaction: DuckDB issue #13819 still
-// fires "phantom" FK violations for in-tx cascades. The pinned-conn
-// auto-commit pattern works around it. A retry of DeleteMetric
-// completes any remaining Metric-table cascade; orphaned bounds
-// are collected by a later SweepOrphans call after Clear or during retention.
 //
 // Returns nil if the Metric does not exist (idempotent delete).
 func DeleteMetric(ctx context.Context, db *sql.DB, metricID string) error {
-	return nested.Mutate(ctx, db, `delete from metric_records where id=?::uuid`, metricID)
+	return nested.DeleteMetric(ctx, db, metricID)
 }
 
 func metricDatapointWhere(timeRange timerange.TimeRange) string {

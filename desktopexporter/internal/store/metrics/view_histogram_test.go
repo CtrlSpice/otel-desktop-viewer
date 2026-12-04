@@ -1324,8 +1324,8 @@ func TestGetMetricView_EmptyExplicitBoundsAggregate(t *testing.T) {
 	// Poison the inactive exponential columns. Presence of explicit_bounds,
 	// including an empty list, must keep aggregate classification explicit.
 	require.NoError(t, s.WithDBWrite(func(db *sql.DB) error {
-		_, err := db.ExecContext(ctx, `update metric_records set datapoints=list_transform(datapoints,lambda d:struct_update(d,
- scale:=0,zero_count:=0,zero_threshold:=0,positive_bucket_offset:=0,positive_bucket_counts:=[d.count],negative_bucket_offset:=0,negative_bucket_counts:=[])) where id=?::uuid`, metricID)
+		_, err := db.ExecContext(ctx, `update metric_points set
+ scale=0,zero_count=0,zero_threshold=0,positive_bucket_offset=0,positive_bucket_counts=[count],negative_bucket_offset=0,negative_bucket_counts=[] where metric_id=?::uuid`, metricID)
 		return err
 	}))
 

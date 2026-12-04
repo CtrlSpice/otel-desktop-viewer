@@ -1,7 +1,7 @@
 with
 filtered as (
     select l.* from logs l
-    where ((variant_exists(l.attributes, $3) and otel_value_kind(l.attributes[$3]) = $4 and try_cast(l.attributes[$3] as varchar) = $5)) and (case when l.timestamp is null or l.timestamp = 0 then l.observed_timestamp else l.timestamp end) >= $1::ubigint and (case when l.timestamp is null or l.timestamp = 0 then l.observed_timestamp else l.timestamp end) <= $2::ubigint
+    where ((variant_exists(l.attributes, $3) and otel_value_kind(l.attributes[$3]) = $4 and try_cast(l.attributes[$3] as varchar) = $5)) and greatest(coalesce(l.timestamp, 0), coalesce(l.observed_timestamp, 0)) >= $1::ubigint and ((l.timestamp > 0 and l.timestamp >= $1::ubigint and l.timestamp <= $2::ubigint) or ((l.timestamp is null or l.timestamp = 0) and l.observed_timestamp >= $1::ubigint and l.observed_timestamp <= $2::ubigint))
     order by coalesce(nullif(l.timestamp, 0), l.observed_timestamp) desc, l.id asc
 ),
 page as (

@@ -30,6 +30,7 @@ type SavedSettingsFile = {
   grpcPort?: number
   openBrowser?: boolean
   dbMaxSize?: string
+  dbMaxMemory?: string
   selfTelemetryEndpoint?: string
   blockedKeyPatterns?: string[]
   blockedValues?: string[]
@@ -44,6 +45,7 @@ export const DEFAULT_STARTUP_PORTS: Readonly<StartupPorts> = {
 const PORT_MIN = 1
 const PORT_MAX = 65535
 const MAX_INT64 = (1n << 63n) - 1n
+const MIN_DB_MAX_MEMORY_BYTES = 128n << 20n
 const DB_MAX_SIZE_RE = /^(\d+)\s*(B|KB|MB|GB|TB)?$/i
 const INVALID_HOST_CHARS_RE = /[?%/@#[\]\\<>"`{}|^]/
 
@@ -128,18 +130,28 @@ function isValidSavedHost(value: unknown): value is string {
   return true
 }
 
-function isValidSavedDbMaxSize(value: unknown): value is string {
-  if (!isStringValue(value)) {
-    return false
-  }
+function parseSavedByteSize(value: string): bigint | null {
   const trimmed = value.trim()
   const match = DB_MAX_SIZE_RE.exec(trimmed)
   if (!match || !match[1]) {
-    return false
+    return null
   }
   const amount = BigInt(match[1])
   const unit = (match[2] ?? 'B').toUpperCase()
-  return amount * sizeMultiplier(unit) <= MAX_INT64
+  const bytes = amount * sizeMultiplier(unit)
+  return bytes <= MAX_INT64 ? bytes : null
+}
+
+function isValidSavedDbMaxSize(value: unknown): value is string {
+  return isStringValue(value) && parseSavedByteSize(value) !== null
+}
+
+function isValidSavedDbMaxMemory(value: unknown): value is string {
+  if (!isStringValue(value)) {
+    return false
+  }
+  const bytes = parseSavedByteSize(value)
+  return bytes !== null && bytes >= MIN_DB_MAX_MEMORY_BYTES
 }
 
 function isValidSavedSelfTelemetryEndpoint(value: unknown): value is string {
@@ -759,6 +771,12 @@ function parseSavedSettingsFile(rawJson: string | null): SavedSettingsFile {
     }
     if ('dbMaxSize' in parsed && isValidSavedDbMaxSize(parsed.dbMaxSize)) {
       result.dbMaxSize = parsed.dbMaxSize.trim()
+    }
+    if (
+      'dbMaxMemory' in parsed &&
+      isValidSavedDbMaxMemory(parsed.dbMaxMemory)
+    ) {
+      result.dbMaxMemory = parsed.dbMaxMemory.trim()
     }
     if (
       'selfTelemetryEndpoint' in parsed &&

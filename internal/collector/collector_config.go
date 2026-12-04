@@ -19,6 +19,7 @@ type ConfigOptions struct {
 	DB             string
 	ManagedDir     string
 	DBMaxSize      string
+	DBMaxMemory    string
 	OpenBrowser    *bool
 	SettingsFile   string
 	SettingSources settings.Sources
@@ -69,6 +70,7 @@ func URIs(o ConfigOptions) []string {
 		`yaml:extensions::duckdb::db: ` + quoteConfmapYAMLString(o.DB),
 		`yaml:extensions::duckdb::managed_dir: ` + quoteConfmapYAMLString(o.ManagedDir),
 		`yaml:extensions::duckdb::db_max_size: ` + quoteConfmapYAMLString(o.DBMaxSize),
+		`yaml:extensions::duckdb::db_max_memory: ` + quoteConfmapYAMLString(o.DBMaxMemory),
 		`yaml:service::extensions: [duckdb]`,
 		// Batching happens here rather than in the exporter's sending queue.
 		// send_batch_max_size bounds each write; timeout limits display latency
@@ -117,6 +119,7 @@ func URIs(o ConfigOptions) []string {
 		{"browserPort", o.SettingSources.BrowserPort},
 		{"openBrowser", o.SettingSources.OpenBrowser},
 		{"dbMaxSize", o.SettingSources.DBMaxSize},
+		{"dbMaxMemory", o.SettingSources.DBMaxMemory},
 		{"selfTelemetryEndpoint", o.SettingSources.SelfTelemetryEndpoint},
 		{"blockedKeyPatterns", o.SettingSources.BlockedKeyPatterns},
 		{"blockedValues", o.SettingSources.BlockedValues},

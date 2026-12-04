@@ -10,8 +10,8 @@ events.sql
 links.sql
 logs.sql
 metrics.sql
-metric_series.sql
 metric_datapoints.sql
+metric_series.sql
 exemplars.sql
 ingest_rejections.sql
 eval_records.sql

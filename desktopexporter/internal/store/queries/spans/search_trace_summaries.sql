@@ -6,7 +6,7 @@
 		),
 		selected_trace_ids as materialized (
 			select trace_id from eligible_spans
-		),{{.MatchCTEs}}
+		),
 		trace_summaries as (
 			select distinct on (s.trace_id)
 				s.trace_id,
@@ -27,7 +27,7 @@
 			select *
 			from trace_summaries
 			order by {{.Order}}{{.Limit}}
-		),
+		),{{.MatchCTEs}}
 		service_counts as (
 			select s.trace_id, coalesce(s.service_name, '') as service_name, count(*) as span_count
 			from spans s

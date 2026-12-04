@@ -45,7 +45,7 @@ func TestSettingsEndpoints(t *testing.T) {
 	assert.Equal(t, false, obj["restartRequired"])
 
 	// Update settings, verify persisted state and restartRequired fields.
-	w = doReq(http.MethodPut, `{"host":"127.0.0.1","browserPort":8090,"openBrowser":false,"dbMaxSize":"512MB"}`)
+	w = doReq(http.MethodPut, `{"host":"127.0.0.1","browserPort":8090,"openBrowser":false,"dbMaxSize":"512MB","dbMaxMemory":"1GB"}`)
 	require.Equal(t, http.StatusOK, w.Code)
 	require.Equal(t, "no-store", w.Header().Get("Cache-Control"))
 
@@ -53,7 +53,7 @@ func TestSettingsEndpoints(t *testing.T) {
 	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &snap))
 	assert.Equal(t, running, snap.Effective)
 	assert.True(t, snap.RestartRequired)
-	assert.Equal(t, []string{"host", "browserPort", "openBrowser", "dbMaxSize"}, snap.RestartRequiredFields)
+	assert.Equal(t, []string{"host", "browserPort", "openBrowser", "dbMaxSize", "dbMaxMemory"}, snap.RestartRequiredFields)
 
 	// Re-reading via GET reflects saved settings on disk.
 	w = doReq(http.MethodGet, "")
@@ -125,6 +125,9 @@ func TestSettingsEndpointErrors(t *testing.T) {
 		`{"httpPort":0}`,
 		`{"httpPort":4317}`,
 		`{"dbMaxSize":"lots"}`,
+		`{"dbMaxMemory":"lots"}`,
+		`{"dbMaxMemory":"0"}`,
+		`{"dbMaxMemory":"64MB"}`,
 		`{"host":"bad host"}`,
 		`{"blockedKeyPatterns":[""]}`,
 		`{"blockedKeyPatterns":[".*"]}`,

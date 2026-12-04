@@ -4,7 +4,7 @@ package schema
 //
 // Bump it for each persisted schema change, update current DDL, and add the
 // corresponding immutable SQL migration. See migrations/README.md.
-const Version = 28
+const Version = 29
 
 // VersionTableQuery creates the version table.
 //

@@ -158,6 +158,7 @@ func TestCollectorURIsResolve(t *testing.T) {
 		openBrowser := false
 		o := testOptions()
 		o.OpenBrowser = &openBrowser
+		o.DBMaxMemory = "1GB"
 		o.SettingsFile = "/tmp/${TEST}/settings$$1.json"
 		o.SelfTelemetryEndpoint = "http://localhost:4327"
 		o.SettingSources = settings.Sources{
@@ -167,6 +168,7 @@ func TestCollectorURIsResolve(t *testing.T) {
 			BrowserPort:           settings.SourceFlag,
 			OpenBrowser:           settings.SourceFile,
 			DBMaxSize:             settings.SourceDefault,
+			DBMaxMemory:           settings.SourceFlag,
 			SelfTelemetryEndpoint: settings.SourceFlag,
 			BlockedKeyPatterns:    settings.SourceFile,
 			BlockedValues:         settings.SourceFlag,
@@ -180,6 +182,7 @@ func TestCollectorURIsResolve(t *testing.T) {
 		assert.Equal(t, o.SettingsFile, ext.SettingsFile)
 		require.NotNil(t, ext.OpenBrowser)
 		assert.False(t, *ext.OpenBrowser)
+		assert.Equal(t, "1GB", ext.DbMaxMemory)
 		assert.Equal(t, "http://localhost:4327", ext.SelfTelemetryEndpoint)
 		assert.Equal(t, o.BlockedKeyPatterns, ext.BlockedKeyPatterns)
 		assert.Equal(t, o.BlockedValues, ext.BlockedValues)

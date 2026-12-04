@@ -117,14 +117,18 @@ func seedLogs(t *testing.T, s *Store, n int) {
 func seedDatapoints(t *testing.T, s *Store, metricID string, n int, startTime int64) {
 	t.Helper()
 	seedOwners(t, s)
-	_, err := s.db.Exec(`insert into metric_records
-		(record_id, id, resource_id, resource_payload_id, scope_id, name, metric_type,
-		 resource, scope, datapoints, point_time_min, point_time_max)
-		select uuid(), $1::uuid, $2::uuid, $3::uuid, $4::uuid, 'metric-' || $1, 'Gauge', seed_resource(), seed_scope(),
-		 list(struct_pack(id:=uuid(), timestamp:=$5::ubigint+range*1000000,
-		 double_value:=range::double, value_type:='Double', attribute_key:='', attributes:='{}'::json::variant)),
-		 $5::ubigint, $5::ubigint+($6::ubigint-1)*1000000
-		 from range($6)`, metricID, seedResourceID, seedPayloadID, seedScopeID, startTime, n)
+	var recordID string
+	err := s.db.QueryRow(`insert into metric_records
+		(record_id, id, resource_id, resource_payload_id, scope_id, name, metric_type, resource, scope)
+		values (uuid(), $1::uuid, $2::uuid, $3::uuid, $4::uuid, 'metric-' || $1, 'Gauge', seed_resource(), seed_scope())
+		returning record_id::varchar`, metricID, seedResourceID, seedPayloadID, seedScopeID).Scan(&recordID)
+	require.NoError(t, err)
+	_, err = s.db.Exec(`insert into metric_points
+		(id, record_id, point_ordinal, metric_id, resource_id, series_id,
+		 timestamp, double_value, value_type, attribute_key, attributes)
+		select uuid(), $1::uuid, range::uinteger, $2::uuid, $3::uuid, md5($2 || ':')::uuid,
+		       $4::ubigint + range * 1000000, range::double, 'Double', '', '{}'::json::variant
+		from range($5)`, recordID, metricID, seedResourceID, startTime, n)
 	require.NoError(t, err)
 }
 
@@ -357,4 +361,62 @@ func TestEnforceRetentionPrunesChildrenByTraceAndSpan(t *testing.T) {
 		where not exists (select 1 from spans sp
 			where sp.trace_id = e.trace_id and sp.span_id = e.span_id)`).Scan(&orphanEvents))
 	assert.Zero(t, orphanEvents, "pruning left events whose span is gone")
+}
+
+func TestPruneCutoffForTableSamplesLargeTablesAcrossSignals(t *testing.T) {
+	ctx := context.Background()
+	s, err := NewStore(ctx, "", zap.NewNop())
+	require.NoError(t, err)
+	t.Cleanup(func() { s.Close() })
+	seedOwners(t, s)
+
+	cutoff, ok, err := s.pruneCutoffForTable(ctx, s.db, "metric_points", "timestamp")
+	require.NoError(t, err)
+	require.False(t, ok)
+	require.Zero(t, cutoff)
+
+	const n = pruneSampleMinRows + 50_000
+	const step = uint64(1_000_000)
+	maxTS := uint64(n-1) * step
+
+	_, err = s.db.Exec(`
+		insert into spans (trace_id, span_id, name, start_time, end_time, resource, scope, attributes)
+		select uuid(), (range + 1)::ubigint, 's', range::ubigint * 1000000, range::ubigint * 1000000 + 1,
+			seed_resource(), seed_scope(), '{}'::json::variant
+		from range(?)`, n)
+	require.NoError(t, err)
+
+	_, err = s.db.Exec(`
+		insert into logs (id, timestamp, observed_timestamp, body, resource, scope, attributes)
+		select uuid(),
+			case when range % 2 = 0 then range::ubigint * 1000000 else 0 end,
+			range::ubigint * 1000000,
+			'b'::variant, seed_resource(), seed_scope(), '{}'::json::variant
+		from range(?)`, n)
+	require.NoError(t, err)
+
+	const metricID = "22222222-2222-2222-2222-222222222222"
+	seedDatapoints(t, s, metricID, n, 0)
+
+	for _, tc := range []struct {
+		table    string
+		timeExpr string
+	}{
+		{table: "spans", timeExpr: "start_time"},
+		{table: "logs", timeExpr: "coalesce(nullif(timestamp, 0), observed_timestamp)"},
+		{table: "metric_points", timeExpr: "timestamp"},
+	} {
+		sampledCutoff, sampledOK, sampledErr := s.pruneCutoffForTable(ctx, s.db, tc.table, tc.timeExpr)
+		require.NoError(t, sampledErr, tc.table)
+		require.True(t, sampledOK, tc.table)
+		assert.Greater(t, sampledCutoff, uint64(0), "%s cutoff should advance past the first row", tc.table)
+		assert.Less(t, sampledCutoff, maxTS/2, "%s cutoff should remain in the oldest half", tc.table)
+	}
+
+	prunedPoints, err := s.pruneOldestDatapoints(ctx, s.db)
+	require.NoError(t, err)
+	require.True(t, prunedPoints)
+	remainingPoints := count(t, s, "metric_points")
+	assert.Less(t, remainingPoints, int64(n))
+	assert.Greater(t, remainingPoints, int64(n/2))
 }

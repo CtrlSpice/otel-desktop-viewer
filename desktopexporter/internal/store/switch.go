@@ -109,7 +109,7 @@ func (s *Store) switchDatabase(ctx context.Context, targetPath string, create bo
 		}
 	}
 
-	next, opened, err := openDatabaseHandles(ctx, targetPath, s.logger)
+	next, opened, err := openDatabaseHandles(ctx, targetPath, s.memoryCapBytes, s.logger)
 	if err != nil {
 		// Only remove artifacts when we verified the destination was absent
 		// right before open AND DuckDB actually acquired/created it. If
@@ -165,7 +165,7 @@ func checkCreateTargetAbsent(targetPath string) error {
 }
 
 func (s *Store) restorePrevious(oldPath string, oldCommits *commitbridge.Observer, oldRev uint64) error {
-	restored, _, err := openDatabaseHandles(context.Background(), oldPath, s.logger)
+	restored, _, err := openDatabaseHandles(context.Background(), oldPath, s.memoryCapBytes, s.logger)
 	if err != nil {
 		s.closed = true
 		if oldCommits != nil {

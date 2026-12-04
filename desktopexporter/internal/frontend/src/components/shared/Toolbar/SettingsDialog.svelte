@@ -42,6 +42,7 @@
     SETTING_HELP,
     SETTING_LABELS,
     STORAGE_UNITS,
+    type StorageUnit,
     validateRedactionDraft,
     validateStartupDraft,
     type SettingsDraft,
@@ -120,6 +121,8 @@
     openBrowser: true,
     dbMaxSize: '2',
     dbMaxSizeUnit: 'GB',
+    dbMaxMemory: '2',
+    dbMaxMemoryUnit: 'GB',
     selfTelemetryEnabled: false,
     selfTelemetryEndpoint: '',
     blockedKeyPatterns: '',
@@ -556,7 +559,11 @@
 {#snippet textFieldRow(
   field: Exclude<
     SettingField,
-    'openBrowser' | 'dbMaxSize' | 'blockedKeyPatterns' | 'blockedValues'
+    | 'openBrowser'
+    | 'dbMaxSize'
+    | 'dbMaxMemory'
+    | 'blockedKeyPatterns'
+    | 'blockedValues'
   >,
   value: string,
   onInput: (next: string) => void,
@@ -603,6 +610,82 @@
       {@render helpButton(field, SETTING_LABELS[field])}
     </div>
     {@render disclosureNote(field, helpLine)}
+    {#if fieldError}
+      <div class="settings-error">
+        <FieldErrorMessage id={errorID(field)} message={fieldError} />
+      </div>
+    {/if}
+  {/if}
+{/snippet}
+
+{#snippet sizeUnitFieldRow(
+  field: 'dbMaxSize' | 'dbMaxMemory',
+  value: string,
+  unit: StorageUnit,
+  onValueInput: (next: string) => void,
+  onUnitChange: (next: StorageUnit) => void
+)}
+  {#if snapshot}
+    {@const fieldError = errors[field]}
+    {@const runningLine = runningValueBadge(field, snapshot)}
+    <div class="settings-row" data-help-row={field}>
+      <label class="settings-input-label" for={fieldID(field)}>
+        {SETTING_LABELS[field]}
+      </label>
+      {#if runningLine}
+        <span id={runningID(field)} class="settings-running-value">
+          {runningLine}
+        </span>
+      {/if}
+      <div
+        class="input-surface settings-field__input settings-field__input--trailing settings-row__control"
+      >
+        <input
+          id={fieldID(field)}
+          type="text"
+          inputmode="numeric"
+          aria-label={SETTING_LABELS[field]}
+          class="input-surface__input min-w-0 w-full tabular-nums"
+          class:input-error={Boolean(fieldError)}
+          {value}
+          aria-invalid={fieldError ? 'true' : undefined}
+          aria-describedby={describedBy(field, Boolean(runningLine))}
+          oninput={event => {
+            const next = event.currentTarget.value
+            editDraft(() => onValueInput(next))
+          }}
+        />
+        <span class="relative inline-flex flex-none items-center">
+          <select
+            class="select page-size-select settings-unit"
+            aria-label={`${SETTING_LABELS[field]} unit`}
+            value={unit}
+            onchange={event => {
+              const next = event.currentTarget.value
+              if (isStorageUnit(next)) {
+                editDraft(() => onUnitChange(next))
+              }
+            }}
+          >
+            {#each STORAGE_UNITS as unitOption (unitOption)}
+              <option value={unitOption}>{unitOption}</option>
+            {/each}
+          </select>
+          <svg
+            class="popover-indicator size-3 settings-unit__caret"
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="1.5"
+            aria-hidden="true"
+          >
+            <path d="m6 9 6 6 6-6" />
+          </svg>
+        </span>
+      </div>
+      {@render helpButton(field, SETTING_LABELS[field])}
+    </div>
+    {@render disclosureNote(field, SETTING_HELP[field])}
     {#if fieldError}
       <div class="settings-error">
         <FieldErrorMessage id={errorID(field)} message={fieldError} />
@@ -747,8 +830,6 @@
         </fieldset>
       </form>
     {:else if showingStartup && snapshot}
-      {@const dbSizeError = errors.dbMaxSize}
-      {@const dbSizeRunning = runningValueBadge('dbMaxSize', snapshot)}
       {@const openBrowserRunning = runningValueBadge('openBrowser', snapshot)}
       {@const telemetryRunning = runningValueBadge(
         'selfTelemetryEndpoint',
@@ -794,82 +875,28 @@
               },
               true
             )}
-            <div class="settings-row" data-help-row="dbMaxSize">
-              <label class="settings-input-label" for={fieldID('dbMaxSize')}>
-                {SETTING_LABELS.dbMaxSize}
-              </label>
-              {#if dbSizeRunning}
-                <span
-                  id={runningID('dbMaxSize')}
-                  class="settings-running-value"
-                >
-                  {dbSizeRunning}
-                </span>
-              {/if}
-              <div
-                class="input-surface settings-field__input settings-field__input--trailing settings-row__control"
-              >
-                <input
-                  id={fieldID('dbMaxSize')}
-                  type="text"
-                  inputmode="numeric"
-                  aria-label={SETTING_LABELS.dbMaxSize}
-                  class="input-surface__input min-w-0 w-full tabular-nums"
-                  class:input-error={Boolean(dbSizeError)}
-                  value={draft.dbMaxSize}
-                  aria-invalid={dbSizeError ? 'true' : undefined}
-                  aria-describedby={describedBy(
-                    'dbMaxSize',
-                    Boolean(dbSizeRunning)
-                  )}
-                  oninput={event => {
-                    const next = event.currentTarget.value
-                    editDraft(() => {
-                      draft.dbMaxSize = next
-                    })
-                  }}
-                />
-                <span class="relative inline-flex flex-none items-center">
-                  <select
-                    class="select page-size-select settings-unit"
-                    aria-label="Unit"
-                    value={draft.dbMaxSizeUnit}
-                    onchange={event => {
-                      const next = event.currentTarget.value
-                      if (isStorageUnit(next)) {
-                        editDraft(() => {
-                          draft.dbMaxSizeUnit = next
-                        })
-                      }
-                    }}
-                  >
-                    {#each STORAGE_UNITS as unit (unit)}
-                      <option value={unit}>{unit}</option>
-                    {/each}
-                  </select>
-                  <svg
-                    class="popover-indicator size-3 settings-unit__caret"
-                    viewBox="0 0 24 24"
-                    fill="none"
-                    stroke="currentColor"
-                    stroke-width="1.5"
-                    aria-hidden="true"
-                  >
-                    <path d="m6 9 6 6 6-6" />
-                  </svg>
-                </span>
-              </div>
-              {@render helpButton('dbMaxSize', SETTING_LABELS.dbMaxSize)}
-            </div>
-            {@render disclosureNote('dbMaxSize', SETTING_HELP.dbMaxSize)}
-            {#if dbSizeError}
-              <div class="settings-error">
-                <FieldErrorMessage
-                  id={errorID('dbMaxSize')}
-                  message={dbSizeError}
-                />
-              </div>
-            {/if}
+            {@render sizeUnitFieldRow(
+              'dbMaxSize',
+              draft.dbMaxSize,
+              draft.dbMaxSizeUnit,
+              next => {
+                draft.dbMaxSize = next
+              },
+              next => {
+                draft.dbMaxSizeUnit = next
+              }
+            )}
+            {@render sizeUnitFieldRow(
+              'dbMaxMemory',
+              draft.dbMaxMemory,
+              draft.dbMaxMemoryUnit,
+              next => {
+                draft.dbMaxMemory = next
+              },
+              next => {
+                draft.dbMaxMemoryUnit = next
+              }
+            )}
           </div>
 
           <div class="settings-group settings-group--compact">

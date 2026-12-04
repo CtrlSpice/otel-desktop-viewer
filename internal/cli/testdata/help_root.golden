@@ -28,6 +28,7 @@ VIEWER FLAGS
       --open-browser                        Open viewer after startup (default true)
       --db string                           DuckDB file path; omit for managed sessions
       --db-max-size string                  Maximum telemetry-store size (defaults to 2GB; 0 disables pruning)
+      --db-max-memory string                Maximum memory for queries and ingestion, minimum 128MB (defaults to 2GB)
       --self-telemetry-endpoint string      Export the viewer's own traces and metrics to this OTLP/gRPC endpoint
       --redact-key-pattern stringArray      Additional key regex whose value is masked (repeatable)
       --redact-value-pattern stringArray    Additional value regex masked in text (repeatable)

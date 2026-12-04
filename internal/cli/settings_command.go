@@ -27,6 +27,7 @@ type settingsCommandOptions struct {
 	browserPort              int
 	openBrowser              bool
 	dbMaxSize                string
+	dbMaxMemory              string
 	selfTelemetryEndpoint    string
 	redactKeyPatterns        []string
 	clearRedactKeyPatterns   bool
@@ -66,6 +67,7 @@ func newSettingsCommand(client *http.Client) *cobra.Command {
 				flags.Changed("browser-port") ||
 				flags.Changed("open-browser") ||
 				flags.Changed("db-max-size") ||
+				flags.Changed("db-max-memory") ||
 				flags.Changed("self-telemetry-endpoint") ||
 				flags.Changed("redact-key-pattern") ||
 				opts.clearRedactKeyPatterns ||
@@ -78,6 +80,7 @@ func newSettingsCommand(client *http.Client) *cobra.Command {
 				flags.Changed("browser-port") ||
 				flags.Changed("open-browser") ||
 				flags.Changed("db-max-size") ||
+				flags.Changed("db-max-memory") ||
 				flags.Changed("self-telemetry-endpoint") ||
 				flags.Changed("redact-key-pattern") ||
 				opts.clearRedactKeyPatterns ||
@@ -154,6 +157,14 @@ func newSettingsCommand(client *http.Client) *cobra.Command {
 						next.DBMaxSize = &v
 					}
 				}
+				if flags.Changed("db-max-memory") {
+					v := strings.TrimSpace(opts.dbMaxMemory)
+					if v == defaults.DBMaxMemory {
+						next.DBMaxMemory = nil
+					} else {
+						next.DBMaxMemory = &v
+					}
+				}
 				if flags.Changed("self-telemetry-endpoint") {
 					v := settings.NormalizeEndpoint(opts.selfTelemetryEndpoint)
 					if v == defaults.SelfTelemetryEndpoint {
@@ -197,6 +208,7 @@ func newSettingsCommand(client *http.Client) *cobra.Command {
 	cmd.Flags().IntVar(&opts.browserPort, "browser-port", 0, "Set saved viewer HTTP port")
 	cmd.Flags().BoolVar(&opts.openBrowser, "open-browser", false, "Set saved open-browser preference")
 	cmd.Flags().StringVar(&opts.dbMaxSize, "db-max-size", "", "Set saved maximum telemetry-store size")
+	cmd.Flags().StringVar(&opts.dbMaxMemory, "db-max-memory", "", "Set saved memory limit for queries and ingestion (minimum 128MB)")
 	cmd.Flags().StringVar(&opts.selfTelemetryEndpoint, "self-telemetry-endpoint", "", "Set saved viewer OTLP/gRPC telemetry endpoint (empty disables)")
 	cmd.Flags().BoolVar(&opts.reset, "reset", false, "Reset all saved settings to built-in defaults")
 	return cmd
@@ -325,6 +337,7 @@ func writeSettingsSnapshot(writer io.Writer, snap settings.Snapshot, jsonOutput 
 		{"grpcPort", snap.Effective.GRPCPort, formatOptInt(snap.Saved.GRPCPort), string(snap.Sources.GRPCPort), status("grpcPort")},
 		{"openBrowser", snap.Effective.OpenBrowser, formatOptBool(snap.Saved.OpenBrowser), string(snap.Sources.OpenBrowser), status("openBrowser")},
 		{"dbMaxSize", snap.Effective.DBMaxSize, formatOptStr(snap.Saved.DBMaxSize), string(snap.Sources.DBMaxSize), status("dbMaxSize")},
+		{"dbMaxMemory", snap.Effective.DBMaxMemory, formatOptStr(snap.Saved.DBMaxMemory), string(snap.Sources.DBMaxMemory), status("dbMaxMemory")},
 		{"selfTelemetryEndpoint", effEndpoint, formatOptStr(snap.Saved.SelfTelemetryEndpoint), string(snap.Sources.SelfTelemetryEndpoint), status("selfTelemetryEndpoint")},
 		{"blockedKeyPatterns", formatList(snap.Effective.BlockedKeyPatterns), formatOptList(snap.Saved.BlockedKeyPatterns), string(snap.Sources.BlockedKeyPatterns), status("blockedKeyPatterns")},
 		{"blockedValues", formatList(snap.Effective.BlockedValues), formatOptList(snap.Saved.BlockedValues), string(snap.Sources.BlockedValues), status("blockedValues")},

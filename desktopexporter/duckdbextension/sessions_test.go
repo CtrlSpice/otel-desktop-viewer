@@ -308,6 +308,7 @@ func TestBuildSettingsManagerIsolation(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, "127.0.0.1", snap.Effective.Host)
 	assert.Equal(t, "0", snap.Effective.DBMaxSize)
+	assert.Equal(t, settings.DefaultDBMaxMemory, snap.Effective.DBMaxMemory)
 
 	port := 8081
 	snap, err = mgr.Update(ctx, settings.FileValues{BrowserPort: &port})
@@ -319,6 +320,39 @@ func TestBuildSettingsManagerIsolation(t *testing.T) {
 	externalMgr, err := buildSettingsManager(externalCfg, "")
 	require.NoError(t, err)
 	assert.Nil(t, externalMgr)
+}
+
+func TestExtensionAppliesAndPreservesDbMaxMemory(t *testing.T) {
+	ctx := context.Background()
+	managedDir := filepath.Join(t.TempDir(), "app-data")
+
+	factory := NewFactory()
+	cfg := factory.CreateDefaultConfig().(*Config)
+	cfg.Endpoint = "127.0.0.1:0"
+	cfg.ManagedDir = managedDir
+	cfg.DbMaxSize = "0"
+	cfg.DbMaxMemory = "256MB"
+
+	comp, err := factory.Create(ctx, extensiontest.NewNopSettings(Type), cfg)
+	require.NoError(t, err)
+	ext := comp.(*DuckDBExtension)
+	require.NoError(t, ext.Start(ctx, componenttest.NewNopHost()))
+	defer func() { require.NoError(t, ext.Shutdown(ctx)) }()
+
+	readLimit := func() string {
+		var limit string
+		require.NoError(t, ext.Store().WithDBRead(func(db *sql.DB) error {
+			return db.QueryRowContext(ctx, "select current_setting('memory_limit')::varchar").Scan(&limit)
+		}))
+		return limit
+	}
+
+	assert.Equal(t, int64(256<<20), ext.Store().MemoryCap())
+	assert.Equal(t, "256.0 MiB", readLimit())
+
+	_, err = ext.Databases().NewDatabase(ctx, "incident")
+	require.NoError(t, err)
+	assert.Equal(t, "256.0 MiB", readLimit())
 }
 
 func TestManagedSessionsHealCorruptedSelectionOnSwitchAndCreate(t *testing.T) {

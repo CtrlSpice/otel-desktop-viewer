@@ -126,7 +126,7 @@ func TestReceivedMetricCatalogueOwnershipAndLifecycle(t *testing.T) {
 		require.NoError(t, nested.PrunePoints(t.Context(), db, 15))
 		require.Equal(t, 3, scalar(t, db, `select count(*) from metric_datapoints`))
 		require.Equal(t, 3, scalar(t, db, `select count(*) from search_owners where owner='exemplar'`))
-		require.Equal(t, 30, scalar(t, db, `select point_time_min from metric_records where description='old'`))
+		require.Equal(t, 30, scalar(t, db, `select min(p.timestamp) from metric_points p join metric_records r on r.record_id=p.record_id where r.description='old'`))
 		require.NoError(t, nested.Mutate(t.Context(), db, `delete from metric_records where description='old'`))
 		require.Zero(t, matches(t, db, condition("metric", "metadata", "revision", "old")))
 		require.Equal(t, 1, scalar(t, db, `select count(*) from search_owners where owner='resource'`))

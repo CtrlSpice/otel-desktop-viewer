@@ -5,19 +5,26 @@ with selected_metric as materialized (
 	where m.id = $1::uuid
 ),
 selected_series as materialized (
-	select s.* from metric_series s
-	where s.id = $2::uuid and s.metric_id = $1::uuid
+	select d.series_id as id, d.metric_id,
+		first(d.attributes order by r.received_order, d.id) as attributes
+	from metric_points d
+	join metric_records r on r.record_id = d.record_id
+	where d.metric_id = $1::uuid and d.series_id = $2::uuid
+	group by d.series_id, d.metric_id
 ),
 selected_datapoints as materialized (
-	select d.*
-	from metric_datapoints d
-	join selected_series s on s.id = d.series_id
-	where {{if .ContextOnly}}false and {{end}}(list_extract($3::ubigint[], 1) is null or d.timestamp >= list_extract($3::ubigint[], 1))
+	select d.*, r.resource, r.scope
+	from metric_points d
+	join metric_records r on r.record_id = d.record_id
+	where {{if .ContextOnly}}false and {{end}}d.metric_id = $1::uuid
+	  and d.series_id = $2::uuid
+	  and (list_extract($3::ubigint[], 1) is null or d.timestamp >= list_extract($3::ubigint[], 1))
 	  and (list_extract($4::ubigint[], 1) is null or d.timestamp <= list_extract($4::ubigint[], 1))
 ),
 selected_exemplars as materialized (
 	select e.* from exemplars e
-	join selected_datapoints d on d.id = e.metric_datapoint_id
+	where e.metric_id = $1::uuid
+	  and e.metric_datapoint_id in (select id from selected_datapoints)
 ){{if arrow}}, exemplar_documents as (
     select e.metric_datapoint_id, list({{template "exemplar"}} order by e.timestamp, e.id) as documents
     from selected_exemplars e group by e.metric_datapoint_id

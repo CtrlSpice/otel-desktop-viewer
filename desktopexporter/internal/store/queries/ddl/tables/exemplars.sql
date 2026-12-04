@@ -1,7 +1,12 @@
-create or replace view exemplars as
-select e.id, point_id as metric_datapoint_id, e.timestamp, e.double_value, e.int_value,
-       e.trace_id, e.span_id, e.attributes
-from (
-    select d.id as point_id, unnest(d.exemplars) as e
-    from (select unnest(datapoints) as d from metric_records) points
-) examples;
+create table if not exists exemplars (
+	id uuid not null,
+	metric_datapoint_id uuid not null,
+	metric_id uuid not null,
+	exemplar_ordinal uinteger not null,
+	timestamp ubigint,
+	double_value double,
+	int_value bigint,
+	trace_id uuid,
+	span_id ubigint,
+	attributes variant
+);

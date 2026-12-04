@@ -53,7 +53,10 @@ If your existing volume contains `/data/telemetry.duckdb`, keep `--host 0.0.0.0 
 For Compose, keep `command: ["--host", "0.0.0.0", "--db", "/data/telemetry.duckdb"]` under the viewer service.
 
 With file storage, periodic checks delete the oldest telemetry above a `2GB`
-default threshold. See [Command-line options](command-line-options.md#choose-storage-and-retention)
+default threshold (`--db-max-size`), and DuckDB caps working memory at `2GB`
+by default (`--db-max-memory`, minimum `128MB`). Both limits can also be changed via
+`otel-desktop-viewer settings` or `Settings > Startup`. See
+[Command-line options](command-line-options.md#choose-storage-and-retention)
 for size syntax and retention behaviour.
 
 ## Use Docker Compose

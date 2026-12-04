@@ -71,6 +71,25 @@ func TestExtensionConfigValidate(t *testing.T) {
 			wantErr: "invalid otlp_grpc_port",
 		},
 		{
+			name: "valid max memory",
+			cfg:  Config{Endpoint: "localhost:8000", DbMaxMemory: "2GB"},
+		},
+		{
+			name:    "zero max memory rejected",
+			cfg:     Config{Endpoint: "localhost:8000", DbMaxMemory: "0"},
+			wantErr: "invalid db_max_memory",
+		},
+		{
+			name:    "invalid max memory",
+			cfg:     Config{Endpoint: "localhost:8000", DbMaxMemory: "lots"},
+			wantErr: "invalid db_max_memory",
+		},
+		{
+			name:    "below minimum max memory",
+			cfg:     Config{Endpoint: "localhost:8000", DbMaxMemory: "64MB"},
+			wantErr: "invalid db_max_memory",
+		},
+		{
 			name:    "invalid max size",
 			cfg:     Config{Endpoint: "localhost:8000", DbMaxSize: "lots"},
 			wantErr: "invalid db_max_size",

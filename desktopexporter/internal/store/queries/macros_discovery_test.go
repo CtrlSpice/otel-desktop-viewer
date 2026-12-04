@@ -73,12 +73,17 @@ func TestHomeAttributeMatchesSQL(t *testing.T) {
 	}
 	execSQL(fmt.Sprintf(`insert into logs(id, timestamp, observed_timestamp, attributes, resource, scope)
 		values ('%s', 0, 100, %s, %s, %s)`, logID, attrs("log"), resource("resource"), scope("scope")))
-	execSQL(fmt.Sprintf(`insert into metric_records(record_id,id,resource_id,resource_payload_id,scope_id,name,metric_type,metadata,resource,scope,datapoints,point_time_min,point_time_max)
-		values (uuid(),'%s',uuid(),uuid(),uuid(),'test','Gauge',%s,%s,%s,
-		[struct_pack(id:='%s'::uuid,timestamp:=100::ubigint,attribute_key:='test',attributes:=%s,
-		exemplars:=[struct_pack(id:=uuid(),timestamp:=110::ubigint,attributes:=%s),
-		struct_pack(id:=uuid(),timestamp:=110::ubigint,attributes:=%s)])],100,100)`,
-		metric, attrs("metadata"), resource("resource"), scope("scope"), point, attrs("datapoint"), attrs("exemplar"), attrs("exemplar")))
+	execSQL(fmt.Sprintf(`insert into metric_records(record_id,id,resource_id,resource_payload_id,scope_id,name,metric_type,metadata,resource,scope)
+		values ('00000000-0000-0000-0000-000000000006'::uuid,'%s'::uuid,'00000000-0000-0000-0000-000000000007'::uuid,uuid(),uuid(),'test','Gauge',%s,%s,%s);
+		insert into metric_points(id,record_id,point_ordinal,metric_id,resource_id,series_id,timestamp,attribute_key,attributes,exemplar_count)
+		values ('%s'::uuid,'00000000-0000-0000-0000-000000000006'::uuid,0,'%s'::uuid,'00000000-0000-0000-0000-000000000007'::uuid,md5('%s:test')::uuid,100::ubigint,'test',%s,2);
+		insert into exemplars(id,metric_datapoint_id,metric_id,exemplar_ordinal,timestamp,attributes)
+		values (uuid(),'%s'::uuid,'%s'::uuid,0,110::ubigint,%s),
+		       (uuid(),'%s'::uuid,'%s'::uuid,1,110::ubigint,%s)`,
+		metric, attrs("metadata"), resource("resource"), scope("scope"),
+		point, metric, metric, attrs("datapoint"),
+		point, metric, attrs("exemplar"),
+		point, metric, attrs("exemplar")))
 
 	type matchCase struct {
 		name    string

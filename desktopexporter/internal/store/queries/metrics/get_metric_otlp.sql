@@ -6,9 +6,11 @@ with selected_metric as materialized (
 	from metric_records where id = try_cast($4 as uuid)
 ),
 matching_datapoints as not materialized (
-	select d.*, r.record_id, r.resource, r.scope
-	from (select id, record_id, resource, scope, unnest(datapoints) as d from selected_metric) r
-	where (try_cast($1 as uuid) is null or md5(r.id::varchar||':'||d.attribute_key)::uuid = try_cast($1 as uuid))
+	select d.*, r.resource, r.scope
+	from metric_points d
+	join selected_metric r on r.record_id = d.record_id
+	where d.metric_id = try_cast($4 as uuid)
+	  and (try_cast($1 as uuid) is null or d.series_id = try_cast($1 as uuid))
 	  and (try_cast($2 as uuid) is null or d.id = try_cast($2 as uuid))
 ),
 selected_datapoints as materialized (
@@ -31,6 +33,7 @@ exemplar_documents_unaggregated as materialized (
 		) as document
 	from exemplars e
 	join selected_datapoints d on d.id = e.metric_datapoint_id
+	where e.metric_id = try_cast($4 as uuid)
 ),
 exemplar_documents as materialized (
 	select metric_datapoint_id, list(document order by timestamp, id) as documents

@@ -40,12 +40,9 @@
 						exact_int := try_cast(e.double_value as hugeint)
 					)
 				end as value_order
-			from (
-				select e.id, point_id as metric_datapoint_id, e.timestamp, e.double_value,
-				       e.int_value, e.trace_id, e.span_id, e.attributes
-				from (select id as point_id, unnest(exemplars) as e from filtered_dps) points
-			) e
-			where e.metric_datapoint_id in (select id from filtered_dps)
+			from exemplars e
+			where e.metric_id = {{bind "metric_id"}}::uuid
+			  and e.metric_datapoint_id in (select id from filtered_dps where exemplar_count > 0)
 		),
 		exemplars_ranked as (
 			select e.*,

@@ -54,18 +54,16 @@
 				s.flags,
 				s.start_time, s.end_time, s.resource, s.scope, s.attributes,
 				s.dropped_attributes_count, s.dropped_events_count, s.dropped_links_count,
-				s.status_code, s.status_message
+				s.status_code, s.status_message, s.events, s.links
 			from spans_tree st
 			join spans s on s.trace_id = st.trace_id and s.span_id = st.span_id
 		),
 
 		event_data as (
-			select e.trace_id, e.span_id,
+			select trace_id, span_id,
 				to_json(list(event_json(e, attribute_document(e.attributes)) order by e.timestamp, e.ordinal)) as events
-			from events e
-			where exists (select 1 from tree t
-					where t.trace_id = e.trace_id and t.span_id = e.span_id)
-			group by e.trace_id, e.span_id
+			from (select t.trace_id, t.span_id, unnest(t.events) as e from tree t)
+			group by trace_id, span_id
 		),
 
 		link_data as (

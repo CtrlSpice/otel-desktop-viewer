@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/arrowingest"
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/ingest"
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/searchindex"
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/util"
@@ -19,6 +20,8 @@ import (
 	"go.opentelemetry.io/collector/pdata/pcommon"
 	"go.opentelemetry.io/collector/pdata/pmetric"
 )
+
+const pointFlushBatchSize = 16384
 
 var ErrUnsupportedMetricType = errors.New("unsupported metric type")
 
@@ -70,6 +73,10 @@ func IngestMetrics(ctx context.Context, conn driver.Conn, m pmetric.Metrics) (in
 		return ingest.InTransaction(ctx, conn, func() (err error) {
 			a := metricAppender(ctx, conn)
 			defer a.Discard()
+			p := pointAppender(ctx, conn)
+			defer p.Discard()
+			ex := exemplarAppender(ctx, conn)
+			defer ex.Discard()
 			var catalogue searchindex.Batch
 			ordinal := 0
 			for _, rm := range m.ResourceMetrics().All() {
@@ -77,6 +84,7 @@ func IngestMetrics(ctx context.Context, conn driver.Conn, m pmetric.Metrics) (in
 				if err != nil {
 					return err
 				}
+				resourceID := resource["id"].(duckdb.UUID)
 				service := ""
 				if v, ok := util.LastValue(rm.Resource().Attributes(), "service.name"); ok {
 					service = v.AsString()
@@ -103,7 +111,7 @@ func IngestMetrics(ctx context.Context, conn driver.Conn, m pmetric.Metrics) (in
 						}
 						b := a.Builder()
 						b.Field(0).(*array.StringBuilder).Append(ingest.FormatUUID(id))
-						b.Field(1).(*array.StringBuilder).Append(ingest.FormatUUID(resource["id"].(duckdb.UUID)))
+						b.Field(1).(*array.StringBuilder).Append(ingest.FormatUUID(resourceID))
 						b.Field(2).(*array.StringBuilder).Append(ingest.FormatUUID(resource["payload_id"].(duckdb.UUID)))
 						b.Field(3).(*array.StringBuilder).Append(ingest.FormatUUID(scope["id"].(duckdb.UUID)))
 						for i, v := range []string{metric.Name(), metric.Description(), metric.Unit()} {
@@ -116,10 +124,23 @@ func IngestMetrics(ctx context.Context, conn driver.Conn, m pmetric.Metrics) (in
 						b.Field(11).(*array.StringBuilder).Append(service)
 						recordID := duckdb.UUID(uuid.New())
 						b.Field(14).(*array.StringBuilder).Append(ingest.FormatUUID(recordID))
-						points := b.Field(15).(*array.ListBuilder)
-						points.Append(true)
-						times := pointTimes{}
-						writer := pointWriter{b: points.ValueBuilder().(*array.StructBuilder), metric: id, record: recordID, resource: resource, scope: scope, catalogue: &catalogue, times: &times}
+						a.FinishParent()
+						if a.Len() >= pointFlushBatchSize {
+							if err := a.Flush(); err != nil {
+								return err
+							}
+						}
+
+						writer := &pointWriter{
+							record:     recordID,
+							metric:     id,
+							resourceID: resourceID,
+							points:     p,
+							exemplars:  ex,
+							resource:   resource,
+							scope:      scope,
+							catalogue:  &catalogue,
+						}
 						switch metric.Type() {
 						case pmetric.MetricTypeGauge:
 							for _, dp := range metric.Gauge().DataPoints().All() {
@@ -146,22 +167,19 @@ func IngestMetrics(ctx context.Context, conn driver.Conn, m pmetric.Metrics) (in
 								}
 							}
 						}
-						if times.count == 0 {
-							b.Field(16).AppendNull()
-							b.Field(17).AppendNull()
-						} else {
-							b.Field(16).(*array.Uint64Builder).Append(times.min)
-							b.Field(17).(*array.Uint64Builder).Append(times.max)
-						}
-						a.FinishParent()
 						if err := catalogueMetric(&catalogue, id, recordID, metadata, resource, scope, metric.Name(), metric.Description(), metric.Unit()); err != nil {
 							return err
 						}
 					}
 				}
 			}
-			err = a.Close()
-			if err != nil {
+			if err := a.Close(); err != nil {
+				return err
+			}
+			if err := p.Close(); err != nil {
+				return err
+			}
+			if err := ex.Close(); err != nil {
 				return err
 			}
 			if err := catalogue.Write(ctx, conn); err != nil {
@@ -173,161 +191,176 @@ func IngestMetrics(ctx context.Context, conn driver.Conn, m pmetric.Metrics) (in
 }
 
 type pointWriter struct {
-	record          duckdb.UUID
-	times           *pointTimes
-	b               *array.StructBuilder
-	metric          duckdb.UUID
-	resource, scope map[string]any
-	catalogue       *searchindex.Batch
+	record, metric, resourceID duckdb.UUID
+	points, exemplars          *arrowingest.Appender
+	resource, scope            map[string]any
+	catalogue                  *searchindex.Batch
+	ordinal                    uint32
 }
 
-type pointTimes struct {
-	min, max uint64
-	count    int
-}
-
-func (w pointWriter) null(i int)           { w.b.FieldBuilder(i).AppendNull() }
-func (w pointWriter) u64(i int, v uint64)  { w.b.FieldBuilder(i).(*array.Uint64Builder).Append(v) }
-func (w pointWriter) i32(i int, v int32)   { w.b.FieldBuilder(i).(*array.Int32Builder).Append(v) }
-func (w pointWriter) f64(i int, v float64) { w.b.FieldBuilder(i).(*array.Float64Builder).Append(v) }
-func (w pointWriter) optional(i int, has bool, v float64) {
+func (w *pointWriter) pb() *array.RecordBuilder { return w.points.Builder() }
+func (w *pointWriter) null(i int)               { w.pb().Field(i).AppendNull() }
+func (w *pointWriter) u32(i int, v uint32)      { w.pb().Field(i).(*array.Uint32Builder).Append(v) }
+func (w *pointWriter) u64(i int, v uint64)      { w.pb().Field(i).(*array.Uint64Builder).Append(v) }
+func (w *pointWriter) i32(i int, v int32)       { w.pb().Field(i).(*array.Int32Builder).Append(v) }
+func (w *pointWriter) f64(i int, v float64)     { w.pb().Field(i).(*array.Float64Builder).Append(v) }
+func (w *pointWriter) optional(i int, has bool, v float64) {
 	if has {
 		w.f64(i, v)
 	} else {
 		w.null(i)
 	}
 }
-func (w pointWriter) list(i int, v []uint64) {
-	b := w.b.FieldBuilder(i).(*array.ListBuilder)
+func (w *pointWriter) listU64(i int, v []uint64) {
+	b := w.pb().Field(i).(*array.ListBuilder)
 	b.Append(true)
 	b.ValueBuilder().(*array.Uint64Builder).AppendValues(v, nil)
 }
-func (w pointWriter) prefix(t, start pcommon.Timestamp, flags pmetric.DataPointFlags) duckdb.UUID {
-	v := uint64(t)
-	if w.times.count == 0 || v < w.times.min {
-		w.times.min = v
-	}
-	if w.times.count == 0 || v > w.times.max {
-		w.times.max = v
-	}
-	w.times.count++
+
+func (w *pointWriter) prefix(t, start pcommon.Timestamp, flags pmetric.DataPointFlags) duckdb.UUID {
 	id := duckdb.UUID(uuid.New())
-	w.b.Append(true)
-	w.b.FieldBuilder(0).(*array.StringBuilder).Append(ingest.FormatUUID(id))
-	w.u64(1, uint64(t))
-	w.u64(2, uint64(start))
-	w.b.FieldBuilder(3).(*array.Uint32Builder).Append(uint32(flags))
+	b := w.pb()
+	b.Field(0).(*array.StringBuilder).Append(ingest.FormatUUID(id))
+	b.Field(1).(*array.StringBuilder).Append(ingest.FormatUUID(w.record))
+	w.u32(2, w.ordinal)
+	w.ordinal++
+	b.Field(3).(*array.StringBuilder).Append(ingest.FormatUUID(w.metric))
+	b.Field(4).(*array.StringBuilder).Append(ingest.FormatUUID(w.resourceID))
+	w.u64(5, uint64(t))
+	w.u64(6, uint64(start))
+	w.u32(7, uint32(flags))
 	return id
 }
-func (w pointWriter) suffix(id duckdb.UUID, attrs pcommon.Map, exemplars pmetric.ExemplarSlice) error {
+
+func (w *pointWriter) suffix(id duckdb.UUID, attrs pcommon.Map, exemplars pmetric.ExemplarSlice) error {
 	raw, err := ingest.AttributeBytes(attrs)
 	if err != nil {
 		return err
 	}
-	w.b.FieldBuilder(20).(*array.BinaryBuilder).Append(raw)
+	b := w.pb()
+	b.Field(24).(*array.BinaryBuilder).Append(raw)
 	ids, err := ingest.AttributeIdentities(attrs)
 	if err != nil {
 		return err
 	}
 	parts := make([]string, len(ids))
-	for i, id := range ids {
-		parts[i] = ingest.FormatUUID(id)
+	for i, aid := range ids {
+		parts[i] = ingest.FormatUUID(aid)
 	}
-	w.b.FieldBuilder(21).(*array.StringBuilder).Append(strings.Join(parts, ","))
-	list := w.b.FieldBuilder(22).(*array.ListBuilder)
-	list.Append(true)
-	e := list.ValueBuilder().(*array.StructBuilder)
+	b.Field(25).(*array.StringBuilder).Append(strings.Join(parts, ","))
+	w.u32(26, uint32(exemplars.Len()))
+	w.points.FinishRow()
+	if w.points.Len() >= pointFlushBatchSize {
+		if err := w.points.Flush(); err != nil {
+			return err
+		}
+	}
+
+	eb := w.exemplars.Builder()
+	var exOrdinal uint32
 	for _, ex := range exemplars.All() {
 		eid := duckdb.UUID(uuid.New())
-		e.Append(true)
-		e.FieldBuilder(0).(*array.StringBuilder).Append(ingest.FormatUUID(eid))
-		e.FieldBuilder(1).(*array.Uint64Builder).Append(uint64(ex.Timestamp()))
+		eb.Field(0).(*array.StringBuilder).Append(ingest.FormatUUID(eid))
+		eb.Field(1).(*array.StringBuilder).Append(ingest.FormatUUID(id))
+		eb.Field(2).(*array.StringBuilder).Append(ingest.FormatUUID(w.metric))
+		eb.Field(3).(*array.Uint32Builder).Append(exOrdinal)
+		exOrdinal++
+		eb.Field(4).(*array.Uint64Builder).Append(uint64(ex.Timestamp()))
 		switch ex.ValueType() {
 		case pmetric.ExemplarValueTypeDouble:
-			e.FieldBuilder(2).(*array.Float64Builder).Append(ex.DoubleValue())
-			e.FieldBuilder(3).AppendNull()
+			eb.Field(5).(*array.Float64Builder).Append(ex.DoubleValue())
+			eb.Field(6).AppendNull()
 		case pmetric.ExemplarValueTypeInt:
-			e.FieldBuilder(2).AppendNull()
-			e.FieldBuilder(3).(*array.Int64Builder).Append(ex.IntValue())
+			eb.Field(5).AppendNull()
+			eb.Field(6).(*array.Int64Builder).Append(ex.IntValue())
 		default:
-			e.FieldBuilder(2).AppendNull()
-			e.FieldBuilder(3).AppendNull()
+			eb.Field(5).AppendNull()
+			eb.Field(6).AppendNull()
 		}
 		if tid := ex.TraceID(); tid.IsEmpty() {
-			e.FieldBuilder(4).AppendNull()
+			eb.Field(7).AppendNull()
 		} else {
-			e.FieldBuilder(4).(*array.StringBuilder).Append(uuid.UUID(tid).String())
+			eb.Field(7).(*array.StringBuilder).Append(uuid.UUID(tid).String())
 		}
 		if sid := ex.SpanID(); sid.IsEmpty() {
-			e.FieldBuilder(5).AppendNull()
+			eb.Field(8).AppendNull()
 		} else {
-			e.FieldBuilder(5).(*array.Uint64Builder).Append(binary.BigEndian.Uint64(sid[:]))
+			eb.Field(8).(*array.Uint64Builder).Append(binary.BigEndian.Uint64(sid[:]))
 		}
 		filtered, err := ingest.AttributeBytes(ex.FilteredAttributes())
 		if err != nil {
 			return err
 		}
-		e.FieldBuilder(6).(*array.BinaryBuilder).Append(filtered)
+		eb.Field(9).(*array.BinaryBuilder).Append(filtered)
+		w.exemplars.FinishRow()
+		if w.exemplars.Len() >= pointFlushBatchSize {
+			if err := w.exemplars.Flush(); err != nil {
+				return err
+			}
+		}
 		if err := w.catalogue.Exemplar(w.metric, id, eid, filtered); err != nil {
 			return err
 		}
 	}
 	return cataloguePoint(w.catalogue, w.metric, w.record, id, raw, w.resource, w.scope)
 }
-func (w pointWriter) number(dp pmetric.NumberDataPoint) error {
+
+func (w *pointWriter) number(dp pmetric.NumberDataPoint) error {
 	id := w.prefix(dp.Timestamp(), dp.StartTimestamp(), dp.Flags())
 	switch dp.ValueType() {
 	case pmetric.NumberDataPointValueTypeDouble:
-		w.f64(4, dp.DoubleValue())
-		w.null(5)
+		w.f64(8, dp.DoubleValue())
+		w.null(9)
 	case pmetric.NumberDataPointValueTypeInt:
-		w.null(4)
-		w.b.FieldBuilder(5).(*array.Int64Builder).Append(dp.IntValue())
+		w.null(8)
+		w.pb().Field(9).(*array.Int64Builder).Append(dp.IntValue())
 	default:
-		w.null(4)
-		w.null(5)
+		w.null(8)
+		w.null(9)
 	}
-	w.b.FieldBuilder(6).(*array.StringBuilder).Append(dp.ValueType().String())
-	for i := 7; i < 20; i++ {
+	w.pb().Field(10).(*array.StringBuilder).Append(dp.ValueType().String())
+	for i := 11; i < 24; i++ {
 		w.null(i)
 	}
 	return w.suffix(id, dp.Attributes(), dp.Exemplars())
 }
-func (w pointWriter) histogram(dp pmetric.HistogramDataPoint) error {
+
+func (w *pointWriter) histogram(dp pmetric.HistogramDataPoint) error {
 	id := w.prefix(dp.Timestamp(), dp.StartTimestamp(), dp.Flags())
-	for i := 4; i < 7; i++ {
+	for i := 8; i < 11; i++ {
 		w.null(i)
 	}
-	w.u64(7, dp.Count())
-	w.optional(8, dp.HasSum(), dp.Sum())
-	w.optional(9, dp.HasMin(), dp.Min())
-	w.optional(10, dp.HasMax(), dp.Max())
-	w.list(11, dp.BucketCounts().AsRaw())
-	bounds := w.b.FieldBuilder(12).(*array.ListBuilder)
+	w.u64(11, dp.Count())
+	w.optional(12, dp.HasSum(), dp.Sum())
+	w.optional(13, dp.HasMin(), dp.Min())
+	w.optional(14, dp.HasMax(), dp.Max())
+	w.listU64(15, dp.BucketCounts().AsRaw())
+	bounds := w.pb().Field(16).(*array.ListBuilder)
 	bounds.Append(true)
 	bounds.ValueBuilder().(*array.Float64Builder).AppendValues(dp.ExplicitBounds().AsRaw(), nil)
-	for i := 13; i < 20; i++ {
+	for i := 17; i < 24; i++ {
 		w.null(i)
 	}
 	return w.suffix(id, dp.Attributes(), dp.Exemplars())
 }
-func (w pointWriter) exponential(dp pmetric.ExponentialHistogramDataPoint) error {
+
+func (w *pointWriter) exponential(dp pmetric.ExponentialHistogramDataPoint) error {
 	id := w.prefix(dp.Timestamp(), dp.StartTimestamp(), dp.Flags())
-	for i := 4; i < 7; i++ {
+	for i := 8; i < 11; i++ {
 		w.null(i)
 	}
-	w.u64(7, dp.Count())
-	w.optional(8, dp.HasSum(), dp.Sum())
-	w.optional(9, dp.HasMin(), dp.Min())
-	w.optional(10, dp.HasMax(), dp.Max())
-	w.null(11)
-	w.null(12)
-	w.i32(13, dp.Scale())
-	w.u64(14, dp.ZeroCount())
-	w.f64(15, dp.ZeroThreshold())
-	w.i32(16, dp.Positive().Offset())
-	w.list(17, dp.Positive().BucketCounts().AsRaw())
-	w.i32(18, dp.Negative().Offset())
-	w.list(19, dp.Negative().BucketCounts().AsRaw())
+	w.u64(11, dp.Count())
+	w.optional(12, dp.HasSum(), dp.Sum())
+	w.optional(13, dp.HasMin(), dp.Min())
+	w.optional(14, dp.HasMax(), dp.Max())
+	w.null(15)
+	w.null(16)
+	w.i32(17, dp.Scale())
+	w.u64(18, dp.ZeroCount())
+	w.f64(19, dp.ZeroThreshold())
+	w.i32(20, dp.Positive().Offset())
+	w.listU64(21, dp.Positive().BucketCounts().AsRaw())
+	w.i32(22, dp.Negative().Offset())
+	w.listU64(23, dp.Negative().BucketCounts().AsRaw())
 	return w.suffix(id, dp.Attributes(), dp.Exemplars())
 }
