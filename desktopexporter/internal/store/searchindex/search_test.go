@@ -278,10 +278,10 @@ func TestSpanChildSearchModes(t *testing.T) {
 	}}
 
 	for _, tc := range []struct {
-		name         string
-		node         *search.QueryNode
-		wantUnnest   string
-		wantGlobal   bool
+		name       string
+		node       *search.QueryNode
+		wantUnnest string
+		wantGlobal bool
 	}{
 		{name: "single event field", node: &eventName, wantUnnest: "list_filter(s.events, lambda e:"},
 		{name: "single event attribute", node: &eventAttr, wantUnnest: "list_filter(s.events, lambda e:"},
@@ -387,4 +387,24 @@ func TestSharedScopeDeduplicatesCrossSignalTokens(t *testing.T) {
 	require.Contains(t, spanCTE, "search_shared_raw_0")
 	require.Contains(t, spanCTE, "search_shared_raw_1")
 	require.Equal(t, []any{"10"}, spanArgs)
+}
+
+func TestOrWithBlankTextDoesNotDropIndexedBranch(t *testing.T) {
+	t.Parallel()
+	node := &search.QueryNode{
+		Type: "group",
+		Group: &search.QueryGroup{
+			LogicalOperator: "OR",
+			Children: []search.QueryNode{
+				{Type: "text", Query: &search.Query{FieldOperator: "CONTAINS", Value: "   "}},
+				{Type: "text", Query: &search.Query{FieldOperator: "CONTAINS", Value: "checkout GET"}},
+			},
+		},
+	}
+	cte, _, args, err := BuildSearchSQL(node, testMapper("span"), "time_ok", nil, "span", stdSpanScope)
+	require.NoError(t, err)
+	require.NotContains(t, cte, "select 0::bigint as id where false")
+	require.Contains(t, cte, "search_hits_0")
+	require.Contains(t, cte, "search_hits_1")
+	require.Equal(t, []any{"checkout", "GET"}, args)
 }

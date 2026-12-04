@@ -610,9 +610,9 @@ func buildCandidatePlan(signal, scope, fastScope string, hits []rawHit, allLeave
 	if allLeavesIndexed {
 		var matchedIDsSQL string
 		switch {
-		case innerWhere == "false" || strings.Contains(innerWhere, "false"):
+		case innerWhere == "false":
 			matchedIDsSQL = "select 0::bigint as id where false"
-		case !strings.Contains(innerWhere, " or "):
+		case !strings.Contains(innerWhere, " or ") && !strings.Contains(innerWhere, "false"):
 			matchedIDsSQL = "select candidate_id as id from " + hits[0].hitName
 			if len(hits) > 1 {
 				filters := make([]string, 0, len(hits)-1)

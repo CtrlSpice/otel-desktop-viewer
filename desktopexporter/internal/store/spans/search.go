@@ -296,7 +296,6 @@ var scopeColumns = map[string]struct{}{
 
 var eventColumns = map[string]struct{}{
 	"id":                       {},
-	"span_id":                  {},
 	"name":                     {},
 	"timestamp":                {},
 	"dropped_attributes_count": {},

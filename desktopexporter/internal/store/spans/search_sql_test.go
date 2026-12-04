@@ -230,3 +230,21 @@ func TestSearchTraceSummariesSingleEventPlanPrunesBeforeUnnest(t *testing.T) {
 		return nil
 	}))
 }
+
+func TestEventSpanIDIsRejectedInsteadOfFailingListFilter(t *testing.T) {
+	t.Parallel()
+	criteria := map[string]any{
+		"id":   "n1",
+		"type": "condition",
+		"query": map[string]any{
+			"field": map[string]any{
+				"name":        "event.spanID",
+				"searchScope": "field",
+			},
+			"fieldOperator": "=",
+			"value":         "0000000000000001",
+		},
+	}
+	_, _, err := searchTraceSummariesSQL(store.TimeRange{}, criteria, search.ResultOptions{})
+	require.ErrorIs(t, err, ErrInvalidTraceQuery)
+}
