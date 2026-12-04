@@ -19,9 +19,6 @@
     type WallClockDisambiguation,
   } from '@/utils/time'
 
-  let { beforeApply }: { beforeApply?: Snippet } = $props()
-
-  const ctx = getTimeContext()
   type Endpoint = 'start' | 'end'
   type Choice = Exclude<WallClockDisambiguation, 'reject'>
   type Ambiguity = { earlier: number; later: number }
@@ -30,6 +27,13 @@
     ambiguity: Ambiguity | null
     choice: Choice | null
   }
+
+  let {
+    beforeApply,
+    openCalendar = $bindable<Endpoint | null>('start'),
+  }: { beforeApply?: Snippet; openCalendar?: Endpoint | null } = $props()
+
+  const ctx = getTimeContext()
 
   const DATE_PATTERN = /^\d{4}-\d{2}-\d{2}$/
   const TIME_PATTERN = /^(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d\.\d{3}$/
@@ -41,7 +45,6 @@
   let endDateText = $state('')
   let endTimeText = $state('')
   let endTracksNow = $state(true)
-  let openCalendar = $state<Endpoint | null>('start')
   let nowTimestamp = $state(initialNow)
   let startChoice = $state<Choice | null>(null)
   let endChoice = $state<Choice | null>(null)
@@ -74,11 +77,23 @@
         invalidFields: Endpoint[]
       }
 
+  const FALLBACK_CALENDAR_DATE = new CalendarDate(1970, 1, 1)
+
   let today = $state(calendarDateForTimestamp(initialNow))
+  let fallbackCalendarDate = $derived(
+    ctx.presetAnchor === 'latest' && ctx.latestDataMs !== null
+      ? calendarDateForTimestamp(ctx.latestDataMs, today)
+      : today
+  )
 
   function editableParts(timestamp: number): EditableParts {
     const formatted = formatEditableDateTime(timestamp, ctx.tz)
-    return { date: formatted.slice(0, 10), time: formatted.slice(11, 23) }
+    const separator = formatted.indexOf('T')
+    if (separator === -1) return { date: '', time: '00:00:00.000' }
+    return {
+      date: formatted.slice(0, separator),
+      time: formatted.slice(separator + 1, separator + 13),
+    }
   }
 
   function calendarDate(text: string): CalendarDate | undefined {
@@ -90,8 +105,11 @@
     }
   }
 
-  function calendarDateForTimestamp(timestamp: number): CalendarDate {
-    return parseDate(editableParts(timestamp).date)
+  function calendarDateForTimestamp(
+    timestamp: number,
+    fallback: CalendarDate = FALLBACK_CALENDAR_DATE
+  ): CalendarDate {
+    return calendarDate(editableParts(timestamp).date) ?? fallback
   }
 
   function refreshCurrentDay(timestamp: number = Date.now()) {
@@ -264,6 +282,22 @@
       startAmbiguity = initializedStart.ambiguity
       endAmbiguity = initializedEnd.ambiguity
       endTracksNow = false
+    } else if (ctx.presetAnchor === 'latest' && ctx.latestDataMs !== null) {
+      const latestParts = editableParts(ctx.latestDataMs)
+      const initializedEnd = initializeChoice(
+        latestParts.date,
+        latestParts.time,
+        ctx.latestDataMs
+      )
+      startDateText = ''
+      startTimeText = '00:00:00.000'
+      endDateText = latestParts.date
+      endTimeText = latestParts.time
+      endTracksNow = false
+      startChoice = null
+      endChoice = initializedEnd.choice
+      startAmbiguity = null
+      endAmbiguity = initializedEnd.ambiguity
     } else {
       startDateText = ''
       startTimeText = '00:00:00.000'
@@ -391,7 +425,7 @@
         onValueChange={value => selectCalendarDate(endpoint, value)}
         placeholder={calendarDate(
           endpoint === 'start' ? startDateText : endDateText
-        ) ?? today}
+        ) ?? fallbackCalendarDate}
         maxValue={today}
       />
     {/snippet}
@@ -599,12 +633,11 @@
   @reference "../../../app.css";
 
   .custom-range-layout {
-    @apply m-0 flex min-w-0 w-full flex-col border-0 p-0;
+    @apply m-0 flex min-w-0 w-full flex-col gap-2 border-0 p-0;
   }
 
   .range-editor-row {
-    @apply grid grid-cols-[max-content_minmax(0,1fr)_auto] items-center gap-x-2 pr-1;
-    margin-block: 0.25rem;
+    @apply m-0 grid grid-cols-[max-content_minmax(0,1fr)_auto] items-center gap-x-2 p-0;
   }
 
   .endpoint-label {

@@ -46,10 +46,13 @@ function reportedTz(): string {
 }
 
 describe('time context default load', () => {
-  it('loads All with no saved selection or URL params', () => {
+  it('defaults to the 1 hr preset and now anchor with no saved selection or URL params', () => {
     setTestUrl('/traces')
-    renderProbe()
-    expect(selectionType()).toBe('all')
+    const context = renderProbe()
+    expect(selectionType()).toBe('preset')
+    expect(selectionDuration()).toBe(3_600_000)
+    expect(context.presetAnchor).toBe('now')
+    expect(context.latestDataMs).toBeNull()
   })
 })
 
@@ -591,5 +594,183 @@ describe('selectionToQueryRangeNs', () => {
     expect(() =>
       selectionToQueryRangeNs({ type: 'custom', start: 1.5, end: 2 }, 9999)
     ).toThrow(RangeError)
+  })
+
+  it('anchors presets to latestDataMs when presetAnchor is latest', () => {
+    expect(
+      selectionToQueryRangeNs(
+        { type: 'preset', durationMs: 300_000 },
+        9_000_000,
+        { presetAnchor: 'latest', latestDataMs: 1_000_000 }
+      )
+    ).toEqual({
+      startTime: 700_000_000_000n,
+      endTime: 1_000_000_000_000n,
+    })
+  })
+})
+
+describe('time context presetAnchor and latestDataMs', () => {
+  afterEach(() => {
+    vi.useRealTimers()
+  })
+
+  it('restores a valid time-preset-anchor and discards invalid values', () => {
+    localStorage.setItem('time-preset-anchor', 'latest')
+    setTestUrl('/traces')
+    expect(renderProbe().presetAnchor).toBe('latest')
+
+    localStorage.setItem('time-preset-anchor', 'invalid')
+    expect(renderProbe().presetAnchor).toBe('now')
+    expect(localStorage.getItem('time-preset-anchor')).toBeNull()
+  })
+
+  it('auto-anchors historical databases to latest without locking localStorage', async () => {
+    vi.useFakeTimers()
+    const now = new Date('2026-12-03T12:00:00Z').getTime()
+    vi.setSystemTime(now)
+    setTestUrl('/traces')
+    const context = renderProbe()
+
+    const historicalNs = BigInt(now - 6 * 86_400_000) * 1_000_000n + 1n
+    context.setLatestDataNs(historicalNs)
+    await tick()
+
+    expect(context.latestDataMs).toBe(now - 6 * 86_400_000 + 1)
+    expect(context.presetAnchor).toBe('latest')
+    expect(localStorage.getItem('time-preset-anchor')).toBeNull()
+
+    context.resetSessionLatestData()
+    await tick()
+    expect(context.latestDataMs).toBeNull()
+    expect(context.presetAnchor).toBe('now')
+  })
+
+  it('keeps an explicit user anchor across session resets and syncs preset URLs', async () => {
+    vi.useFakeTimers()
+    const now = new Date('2026-12-03T12:00:00Z').getTime()
+    vi.setSystemTime(now)
+    setTestUrl('/traces')
+    const context = renderProbe()
+
+    const latestMs = now - 86_400_000
+    context.setLatestDataNs(BigInt(latestMs) * 1_000_000n)
+    context.setPresetAnchor('now')
+    await tick()
+
+    expect(context.presetAnchor).toBe('now')
+    expect(localStorage.getItem('time-preset-anchor')).toBe('now')
+
+    context.setLatestDataNs(BigInt(latestMs - 1_000) * 1_000_000n)
+    await tick()
+    expect(context.presetAnchor).toBe('now')
+
+    context.setPresetAnchor('latest')
+    await tick()
+    const params = new URLSearchParams(window.location.search)
+    expect(params.get('end')).toBe(String(latestMs - 1_000))
+    expect(params.get('start')).toBe(String(latestMs - 1_000 - 3_600_000))
+
+    context.resetSessionLatestData()
+    await tick()
+    expect(context.presetAnchor).toBe('latest')
+  })
+
+  it('tracks lastPresetDurationMs and snaps custom or latest windows back to live', async () => {
+    vi.useFakeTimers()
+    const now = new Date('2026-12-03T12:00:00Z').getTime()
+    vi.setSystemTime(now)
+    setTestUrl('/traces')
+    const context = renderProbe()
+
+    expect(context.lastPresetDurationMs).toBe(3_600_000)
+    context.setSelection({ type: 'preset', durationMs: 300_000 })
+    context.setPresetAnchor('latest')
+    context.setSelection({ type: 'custom', start: now - 10_000, end: now })
+    await tick()
+
+    expect(context.lastPresetDurationMs).toBe(300_000)
+
+    expect(context.snapToLiveWindow()).toBe(true)
+    await tick()
+
+    expect(context.presetAnchor).toBe('now')
+    expect(localStorage.getItem('time-preset-anchor')).toBe('now')
+    expect(context.selection).toEqual({ type: 'preset', durationMs: 300_000 })
+    const params = new URLSearchParams(window.location.search)
+    expect(params.get('start')).toBe(String(now - 300_000))
+    expect(params.get('end')).toBe(String(now))
+    expect(context.snapToLiveWindow()).toBe(false)
+
+    context.setSelection({ type: 'all' })
+    context.setPresetAnchor('latest')
+    expect(context.snapToLiveWindow()).toBe(true)
+    await tick()
+
+    expect(context.presetAnchor).toBe('now')
+    expect(context.selection).toEqual({ type: 'all' })
+  })
+
+  it('auto-anchors presets even after booting on a URL window and syncs active preset URLs without looping', async () => {
+    vi.useFakeTimers()
+    const now = new Date('2026-12-03T12:00:00Z').getTime()
+    vi.setSystemTime(now)
+    setTestUrl('/traces?time=all')
+    const context = renderProbe()
+
+    expect(context.selection).toEqual({ type: 'all' })
+    context.setSelection({ type: 'preset', durationMs: 300_000 })
+    await tick()
+
+    // Initial URL write mirrors [now - 5m, now].
+    let params = new URLSearchParams(window.location.search)
+    expect(params.get('end')).toBe(String(now))
+
+    // Switching to a historical session resets and then auto-anchors to latest,
+    // updating the mirrored URL without flipping selection to custom.
+    context.resetSessionLatestData()
+    const historicalMs = now - 3 * 86_400_000
+    context.setLatestDataNs(BigInt(historicalMs) * 1_000_000n)
+    await tick()
+
+    expect(context.selection).toEqual({ type: 'preset', durationMs: 300_000 })
+    expect(context.presetAnchor).toBe('latest')
+    expect(context.latestDataMs).toBe(historicalMs)
+    params = new URLSearchParams(window.location.search)
+    expect(params.get('start')).toBe(String(historicalMs - 300_000))
+    expect(params.get('end')).toBe(String(historicalMs))
+
+    // Clearing all data resets an auto-anchored session back to now and updates the URL.
+    context.setLatestDataNs(null)
+    await tick()
+    expect(context.latestDataMs).toBeNull()
+    expect(context.presetAnchor).toBe('now')
+    params = new URLSearchParams(window.location.search)
+    expect(params.get('start')).toBe(String(now - 300_000))
+    expect(params.get('end')).toBe(String(now))
+  })
+
+  it('rejects out-of-domain latestDataNs values and preserves saved preset duration across bounded URL boot', () => {
+    localStorage.setItem(
+      'time-selection',
+      JSON.stringify({ type: 'preset', durationMs: 300_000 })
+    )
+    setTestUrl('/traces?start=1000&end=2000')
+    const context = renderProbe()
+
+    expect(context.selection).toEqual({
+      type: 'custom',
+      start: 1000,
+      end: 2000,
+    })
+    expect(context.lastPresetDurationMs).toBe(300_000)
+
+    const beyondDateDomainNs = 8_640_000_000_000_001n * 1_000_000n
+    context.setLatestDataNs(beyondDateDomainNs)
+    expect(context.latestDataMs).toBeNull()
+    expect(context.presetAnchor).toBe('now')
+
+    expect(context.snapToLiveWindow()).toBe(true)
+    expect(context.selection).toEqual({ type: 'preset', durationMs: 300_000 })
   })
 })

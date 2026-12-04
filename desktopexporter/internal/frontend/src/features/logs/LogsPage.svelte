@@ -118,6 +118,13 @@
   const pageRequestKey = $derived(pagination.requestKey)
   const pageError = $derived(pagination.error)
   let lastTimeSelection = untrack(() => timeContext.selection)
+  let lastPresetAnchor = untrack(() => timeContext.presetAnchor)
+  let lastPresetLatestDataMs = untrack(() =>
+    timeContext.selection.type === 'preset' &&
+    timeContext.presetAnchor === 'latest'
+      ? timeContext.latestDataMs
+      : null
+  )
   let queryWindow: ReturnType<typeof selectionToQueryRangeNs> | null = null
   let services = $state<string[]>([])
   type Reading = {
@@ -142,14 +149,29 @@
     fetchList: async (signal): Promise<LogTableRow[]> => {
       statsRead.cancel()
       const request = untrack(() => {
-        if (lastTimeSelection !== timeContext.selection) {
+        const presetLatestDataMs =
+          timeContext.selection.type === 'preset' &&
+          timeContext.presetAnchor === 'latest'
+            ? timeContext.latestDataMs
+            : null
+        if (
+          lastTimeSelection !== timeContext.selection ||
+          lastPresetAnchor !== timeContext.presetAnchor ||
+          lastPresetLatestDataMs !== presetLatestDataMs
+        ) {
           requestedPage = 1
           queryWindow = null
           lastTimeSelection = timeContext.selection
+          lastPresetAnchor = timeContext.presetAnchor
+          lastPresetLatestDataMs = presetLatestDataMs
         }
         queryWindow ??= selectionToQueryRangeNs(
           timeContext.selection,
-          Date.now()
+          Date.now(),
+          {
+            presetAnchor: timeContext.presetAnchor,
+            latestDataMs: timeContext.latestDataMs,
+          }
         )
         return {
           ...queryWindow,

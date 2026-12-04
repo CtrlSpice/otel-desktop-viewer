@@ -21,9 +21,7 @@ async function openTimezoneOptions() {
 }
 
 async function openTimezoneFilter() {
-  await fireEvent.click(
-    screen.getByRole('button', { name: 'Filter timezones' })
-  )
+  screen.getByRole('searchbox', { name: 'Filter timezones' })
 }
 
 describe('TimeRangeFilterBody', () => {
@@ -382,5 +380,47 @@ describe('TimeRangeFilterBody', () => {
       start: new Date('2026-01-15T23:00:00.123Z').getTime(),
       end: new Date('2026-01-16T00:30:00.000Z').getTime(),
     })
+  })
+
+  it('closes the active calendar when timezone options open and vice versa', async () => {
+    renderComponent()
+    const startCalBtn = screen.getByRole('button', {
+      name: 'Choose start date',
+    })
+    expect(startCalBtn).toHaveAttribute('aria-expanded', 'true')
+
+    await openTimezoneOptions()
+    expect(startCalBtn).toHaveAttribute('aria-expanded', 'false')
+    expect(
+      screen.getByRole('searchbox', { name: 'Filter timezones' })
+    ).toBeVisible()
+
+    await fireEvent.click(startCalBtn)
+    await tick()
+    expect(startCalBtn).toHaveAttribute('aria-expanded', 'true')
+    expect(
+      screen.getByText('Timezone:').closest('details')
+    ).not.toHaveAttribute('open')
+  })
+
+  it('clears search on first Escape and returns focus to summary on second Escape', async () => {
+    renderComponent()
+    const heading = screen.getByText('Timezone:').closest('summary')!
+    expect(heading).not.toHaveClass('range-editor-row')
+
+    await openTimezoneOptions()
+    const filter = screen.getByRole('searchbox', { name: 'Filter timezones' })
+    filter.focus()
+    await fireEvent.input(filter, { target: { value: 'utc' } })
+
+    await fireEvent.keyDown(filter, { key: 'Escape' })
+    await tick()
+    expect(filter).toHaveValue('')
+    expect(heading.closest('details')).toHaveAttribute('open')
+
+    await fireEvent.keyDown(filter, { key: 'Escape' })
+    await tick()
+    expect(heading.closest('details')).not.toHaveAttribute('open')
+    expect(heading).toHaveFocus()
   })
 })

@@ -350,6 +350,66 @@ describe('SignalListDrawer list keyboard navigation', () => {
     })
     expect(external).toHaveFocus()
   })
+
+  it('scrolls the list back to top when sortKey changes without snapping back to the selected row', async () => {
+    const scrollToSpy = vi
+      .spyOn(Element.prototype, 'scrollTo')
+      .mockImplementation(function (
+        this: Element,
+        optionsOrX?: ScrollToOptions | number,
+        y?: number
+      ) {
+        if (typeof optionsOrX === 'number') {
+          this.scrollTop = y ?? 0
+        } else if (optionsOrX?.top !== undefined) {
+          this.scrollTop = optionsOrX.top
+        }
+      })
+
+    try {
+      const longItems = Array.from({ length: 50 }, (_, index) => ({
+        id: `item-${index}`,
+        name: `Item ${index}`,
+      }))
+      setTestUrl('/traces/item-25')
+      const view = renderDrawer({
+        items: longItems,
+        selectedID: 'item-25',
+        sortKey: 'startTime:desc',
+        itemSnippet: keyboardItemSnippet,
+      })
+
+      const viewport = await screen.findByRole('region', {
+        name: 'Traces list',
+      })
+      viewport.scrollTop = 2400
+      viewport.dispatchEvent(new Event('scroll'))
+      await new Promise(resolve => requestAnimationFrame(resolve))
+      scrollToSpy.mockClear()
+
+      const reversed = [...longItems].reverse()
+      await view.rerender({
+        component: TypedDrawer,
+        componentProps: drawerProps({
+          items: reversed,
+          selectedID: 'item-25',
+          sortKey: 'rootSpanName:asc',
+          itemSnippet: keyboardItemSnippet,
+        }),
+      })
+
+      await waitFor(() => expect(viewport.scrollTop).toBe(0))
+      expect(scrollToSpy).toHaveBeenCalledWith({
+        top: 0,
+        behavior: 'instant',
+      })
+      expect(
+        await screen.findByRole('button', { name: 'Item 49' })
+      ).toBeInTheDocument()
+    } finally {
+      scrollToSpy.mockRestore()
+    }
+  })
 })
 
 describe('SignalListDrawer refresh control', () => {

@@ -108,7 +108,8 @@ describe('DateTimeFilter', () => {
   })
 
   it('closes when All is clicked while All is already selected', async () => {
-    renderComponent()
+    setTestUrl('/traces?time=all')
+    renderWithContexts(DateTimeFilter)
     await tick()
     const trigger = screen.getByRole('button', { name: /All time/i })
     const popover = getPopover()
@@ -122,5 +123,28 @@ describe('DateTimeFilter', () => {
     await waitFor(() =>
       expect(trigger).toHaveAttribute('aria-expanded', 'false')
     )
+  })
+
+  it('displays the current range readout next to the trigger button', async () => {
+    vi.useFakeTimers()
+    vi.setSystemTime(new Date('2026-12-03T12:00:00.000Z'))
+    localStorage.setItem('time-tz', 'UTC')
+    let context:
+      import('@/contexts/time-context.svelte').TimeContext | undefined
+    setTestUrl('/traces')
+    renderWithContexts(DateTimeFilter, undefined, {
+      onTimeContext: ctx => {
+        context = ctx
+      },
+    })
+    await tick()
+
+    expect(screen.getByText('Last 1 hr')).toBeInTheDocument()
+
+    const latestMs = Date.parse('2026-04-24T19:25:41.367Z')
+    context?.setLatestDataNs(BigInt(latestMs) * 1_000_000n)
+    await tick()
+
+    expect(screen.getByText(/Apr 24, 18:25/)).toBeInTheDocument()
   })
 })

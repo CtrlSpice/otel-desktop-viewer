@@ -840,16 +840,18 @@ describe('TracesPage unplaced spans banner', () => {
     )
   })
 
-  it('queries the list with null bounds for the default All selection', async () => {
+  it('queries the list with 1 hr bounds for the default selection', async () => {
     await renderSelectedTrace(0)
     expect(searchTraceSummaries).toHaveBeenCalledWith(
-      null,
-      null,
+      expect.any(BigInt),
+      expect.any(BigInt),
       undefined,
       undefined,
       { field: 'startTime', direction: 'desc' },
       expect.any(AbortSignal)
     )
+    const [startTime, endTime] = searchTraceSummaries.mock.calls[0]!
+    expect(endTime - startTime).toBe(3_600_000_000_000n)
     expect(getTraceLogSummaries).toHaveBeenCalledWith(
       'trace-1',
       expect.any(AbortSignal)
@@ -2464,5 +2466,80 @@ describe('TracesPage trace detail lifecycle', () => {
       'Could not load the selected trace.'
     )
     consoleError.mockRestore()
+  })
+
+  it('scrolls the trace list back to the top when sort column or direction changes', async () => {
+    const scrollToSpy = vi
+      .spyOn(Element.prototype, 'scrollTo')
+      .mockImplementation(function (
+        this: Element,
+        optionsOrX?: ScrollToOptions | number,
+        y?: number
+      ) {
+        if (typeof optionsOrX === 'number') {
+          this.scrollTop = y ?? 0
+        } else if (optionsOrX?.top !== undefined) {
+          this.scrollTop = optionsOrX.top
+        }
+      })
+
+    try {
+      const summaries = Array.from({ length: 30 }, (_, index) => ({
+        ...makeTraceSummary(),
+        traceID: `trace-${index + 1}`,
+        startTime: BigInt(1_700_000_000 + index) * 1_000_000_000n,
+        rootSpan: {
+          name: `op-${String(30 - index).padStart(2, '0')}`,
+          serviceName: 'checkout',
+        },
+      }))
+      searchTraceSummaries.mockResolvedValue(summaries)
+      getStats.mockResolvedValue(makeStats())
+      getTraceView.mockImplementation(async (traceID: string) => ({
+        ...makeTraceData(0),
+        traceID,
+      }))
+      getTraceLogSummaries.mockResolvedValue([])
+
+      setTestUrl('/traces/trace-15')
+      renderWithContexts(TracesPage)
+      const viewport = await screen.findByRole('region', {
+        name: 'Traces list',
+      })
+
+      viewport.scrollTop = 1800
+      viewport.dispatchEvent(new Event('scroll'))
+      await new Promise(resolve => requestAnimationFrame(resolve))
+      scrollToSpy.mockClear()
+
+      await userEvent.click(
+        screen.getByRole('button', { name: 'Sort by: Start Time' })
+      )
+      await userEvent.click(
+        screen.getByRole('button', { name: 'Root Span Name' })
+      )
+
+      await waitFor(() => expect(viewport.scrollTop).toBe(0))
+      expect(scrollToSpy).toHaveBeenCalledWith({
+        top: 0,
+        behavior: 'instant',
+      })
+
+      viewport.scrollTop = 1200
+      viewport.dispatchEvent(new Event('scroll'))
+      await new Promise(resolve => requestAnimationFrame(resolve))
+      scrollToSpy.mockClear()
+
+      await userEvent.click(
+        screen.getByRole('button', { name: 'Sort ascending' })
+      )
+      await waitFor(() => expect(viewport.scrollTop).toBe(0))
+      expect(scrollToSpy).toHaveBeenCalledWith({
+        top: 0,
+        behavior: 'instant',
+      })
+    } finally {
+      scrollToSpy.mockRestore()
+    }
   })
 })

@@ -26,9 +26,9 @@ export function createDataChanges() {
     get sessionKey() {
       return sessionKey
     },
-    setLive(enabled: boolean) {
+    setLive(enabled: boolean, options?: { refresh?: boolean }) {
       live = enabled
-      if (enabled) refreshLive()
+      if (enabled && (options?.refresh ?? true)) refreshLive()
     },
     subscribe(listener: () => void) {
       listeners.add(listener)

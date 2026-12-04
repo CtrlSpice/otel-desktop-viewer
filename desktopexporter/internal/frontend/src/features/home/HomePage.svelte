@@ -116,7 +116,16 @@
   })
   const discoveryScope = $derived({ ...range, queries })
   // A relative time window moves on every Live refresh; the selection doesn't.
-  const telemetrySelection = $derived(JSON.stringify([time.selection, term]))
+  const telemetrySelection = $derived(
+    JSON.stringify([
+      time.selection,
+      time.presetAnchor,
+      time.selection.type === 'preset' && time.presetAnchor === 'latest'
+        ? time.latestDataMs
+        : null,
+      term,
+    ])
+  )
   let displayedListRequest:
     | { range: typeof range; queries: typeof queries; searchActive: boolean }
     | undefined
@@ -168,7 +177,10 @@
     if (!refresh && (pageRead.pending || !more || !displayedListRequest)) return
     let nextRange = range
     if (refresh) {
-      const bounds = selectionToQueryRangeNs(time.selection, Date.now())
+      const bounds = selectionToQueryRangeNs(time.selection, Date.now(), {
+        presetAnchor: time.presetAnchor,
+        latestDataMs: time.latestDataMs,
+      })
       nextRange = {
         startTime: bounds.startTime?.toString() ?? null,
         endTime: bounds.endTime?.toString() ?? null,
@@ -299,6 +311,10 @@
   }
   $effect(() => {
     void time.selection
+    void time.presetAnchor
+    if (time.selection.type === 'preset' && time.presetAnchor === 'latest') {
+      void time.latestDataMs
+    }
     untrack(() => {
       if (!initialized) {
         void submit()

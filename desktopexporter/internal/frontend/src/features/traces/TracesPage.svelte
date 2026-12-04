@@ -158,7 +158,11 @@
       const stats = statsRead.load(signal => telemetryAPI.getStats(signal))
       const { startTime, endTime } = selectionToQueryRangeNs(
         timeContext.selection,
-        Date.now()
+        Date.now(),
+        {
+          presetAnchor: timeContext.presetAnchor,
+          latestDataMs: timeContext.latestDataMs,
+        }
       )
       try {
         const results = await telemetryAPI.searchTraceSummaries(
@@ -770,6 +774,7 @@
         ? 'Loading traces…'
         : undefined}
   itemKey={t => t.traceID}
+  sortKey={`${page.sortColumn}:${page.sortDirection}`}
 >
   {#snippet drawerSearch()}
     <DrawerSearchPanel

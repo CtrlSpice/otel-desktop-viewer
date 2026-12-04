@@ -38,14 +38,59 @@ describe('PresetTimeRanges', () => {
     }
   })
 
-  it('selects the All preset by default', () => {
+  it('selects the 1 hr preset by default', () => {
     renderComponent()
-    expect(getPresetButton('All')).toHaveAttribute('aria-pressed', 'true')
-    expect(getPresetButton('All')).toHaveClass('header-tab')
-    for (const label of PRESET_LABELS.slice(1)) {
+    expect(getPresetButton('1 hr')).toHaveAttribute('aria-pressed', 'true')
+    expect(getPresetButton('1 hr')).toHaveClass('header-tab')
+    for (const label of PRESET_LABELS) {
+      if (label === '1 hr') continue
       expect(getPresetButton(label)).toHaveAttribute('aria-pressed', 'false')
       expect(getPresetButton(label)).toHaveClass('header-tab')
     }
+  })
+
+  it('renders and toggles the preset anchor radiogroup', async () => {
+    vi.useFakeTimers()
+    vi.setSystemTime(new Date('2026-01-15T12:00:00.000Z'))
+    const { getByRole } = renderComponent()
+    const nowRadio = getByRole('radio', { name: 'Relative to now' })
+    const latestRadio = getByRole('radio', { name: 'Relative to latest data' })
+
+    expect(nowRadio).toHaveAttribute('aria-checked', 'true')
+    expect(nowRadio).toHaveAttribute('tabindex', '0')
+    expect(latestRadio).toHaveAttribute('aria-checked', 'false')
+    expect(latestRadio).toHaveAttribute('tabindex', '-1')
+
+    await fireEvent.click(latestRadio)
+    expect(nowRadio).toHaveAttribute('aria-checked', 'false')
+    expect(nowRadio).toHaveAttribute('tabindex', '-1')
+    expect(latestRadio).toHaveAttribute('aria-checked', 'true')
+    expect(latestRadio).toHaveAttribute('tabindex', '0')
+    expect(localStorage.getItem('time-preset-anchor')).toBe('latest')
+  })
+
+  it('supports arrow, Home, and End keyboard navigation in the preset anchor radiogroup', async () => {
+    const { getByRole } = renderComponent()
+    const group = getByRole('radiogroup', { name: 'Preset reference point' })
+    const nowRadio = getByRole('radio', { name: 'Relative to now' })
+    const latestRadio = getByRole('radio', { name: 'Relative to latest data' })
+
+    nowRadio.focus()
+    await fireEvent.keyDown(group, { key: 'ArrowRight' })
+    expect(latestRadio).toHaveAttribute('aria-checked', 'true')
+    expect(latestRadio).toHaveFocus()
+
+    await fireEvent.keyDown(group, { key: 'ArrowLeft' })
+    expect(nowRadio).toHaveAttribute('aria-checked', 'true')
+    expect(nowRadio).toHaveFocus()
+
+    await fireEvent.keyDown(group, { key: 'End' })
+    expect(latestRadio).toHaveAttribute('aria-checked', 'true')
+    expect(latestRadio).toHaveFocus()
+
+    await fireEvent.keyDown(group, { key: 'Home' })
+    expect(nowRadio).toHaveAttribute('aria-checked', 'true')
+    expect(nowRadio).toHaveFocus()
   })
 
   it('applies a duration preset and updates the time context', async () => {

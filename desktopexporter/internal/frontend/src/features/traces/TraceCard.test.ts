@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
-import { describe, expect, it, vi } from 'vitest'
-import { screen, within } from '@testing-library/svelte'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import { fireEvent, screen, within } from '@testing-library/svelte'
 import userEvent from '@testing-library/user-event'
 import type { ComponentProps } from 'svelte'
 import TraceCard from './TraceCard.svelte'
@@ -56,11 +56,18 @@ describe('TraceCard', () => {
     expect(screen.queryByText('(4 spans)')).not.toBeInTheDocument()
   })
 
-  it('falls back to a placeholder title when the trace has no root span', () => {
+  it('falls back to a placeholder title and retains the breakdown row container when the trace has no root span', () => {
     renderCard({
-      trace: makeTrace({ hasRootSpan: false, rootSpan: undefined }),
+      trace: makeTrace({
+        hasRootSpan: false,
+        rootSpan: undefined,
+        serviceBreakdown: [],
+      }),
     })
     expect(screen.getByText('No root span')).toBeInTheDocument()
+    const breakdown = screen.getByRole('group', { name: 'Spans by service' })
+    expect(breakdown).toHaveClass('breakdown-root')
+    expect(document.querySelector('.ball-pit')).toBeNull()
   })
 
   it('keeps trace IDs out of the segment tooltip and preserves exact selection', async () => {
@@ -249,5 +256,50 @@ describe('TraceCard', () => {
     await user.tab()
     expect(cardButton()).not.toHaveFocus()
     expect(group).not.toContainElement(document.activeElement as HTMLElement)
+  })
+
+  describe('service breakdown tooltip scroll safety', () => {
+    afterEach(() => {
+      vi.useRealTimers()
+    })
+
+    it('delays tooltip open on pointer transit and dismisses on external scroll without blocking internal tooltip scroll', async () => {
+      vi.useFakeTimers()
+      renderCard({
+        trace: makeTrace({
+          serviceBreakdown: [
+            {
+              key: 'service:orders-service',
+              label: 'orders-service',
+              count: 4,
+            },
+          ],
+        }),
+      })
+      const bar = screen.getByRole('img', { name: 'orders-service: 4 spans' })
+      const tooltip = document.querySelector<HTMLElement>('[role="tooltip"]')!
+
+      // Rapid pointer transit during list scrolling does not open the popover immediately.
+      await fireEvent.pointerEnter(bar)
+      expect(tooltip.style.display).toBe('')
+
+      // Scrolling an external container cancels the pending open timer.
+      window.dispatchEvent(new Event('scroll'))
+      await vi.advanceTimersByTimeAsync(200)
+      expect(tooltip.style.display).toBe('')
+
+      // Intentional hover opens the tooltip after the hover delay.
+      await fireEvent.pointerEnter(bar)
+      await vi.advanceTimersByTimeAsync(150)
+      expect(tooltip.style.display).toBe('block')
+
+      // Scrolling inside the tooltip itself keeps it open.
+      tooltip.dispatchEvent(new Event('scroll'))
+      expect(tooltip.style.display).toBe('block')
+
+      // Scrolling the outer list dismisses the open tooltip immediately.
+      window.dispatchEvent(new Event('scroll'))
+      expect(tooltip.style.display).toBe('')
+    })
   })
 })

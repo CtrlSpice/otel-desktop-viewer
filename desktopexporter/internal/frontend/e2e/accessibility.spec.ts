@@ -1741,7 +1741,7 @@ test.describe('home page accessibility', () => {
     await expect(trigger).toHaveText('')
     await expect(trigger).toHaveAttribute(
       'data-tip',
-      'Change time range, All time'
+      'Change time range, Last 1 hr'
     )
     await expect(trigger).toHaveCSS('width', '32px')
     await expect(trigger).toHaveCSS('height', '32px')
@@ -1911,7 +1911,7 @@ test.describe('home page accessibility', () => {
         ).toHaveCount(0)
         await expect(
           page.getByRole('button', { name: /^Change time range/ })
-        ).toHaveAccessibleName('Change time range, All time')
+        ).toHaveAccessibleName('Change time range, Last 1 hr')
         await expect(
           page.getByRole('button', { name: 'Refresh', exact: true })
         ).toBeVisible()
@@ -2327,7 +2327,20 @@ test.describe('home page accessibility', () => {
     await page.getByRole('button', { name: /Change time range/i }).click()
 
     const popup = page.locator('[popover]:popover-open')
+    const anchorGroup = popup.getByRole('radiogroup', {
+      name: 'Preset reference point',
+    })
+    await expect(anchorGroup).toBeVisible()
+    await expect(anchorGroup.getByRole('radio')).toHaveCount(2)
+    await expect(
+      anchorGroup.getByRole('radio', { name: 'Relative to now' })
+    ).toHaveAttribute('aria-checked', 'true')
+    await expect(
+      anchorGroup.getByRole('radio', { name: 'Relative to latest data' })
+    ).toHaveAttribute('aria-checked', 'false')
+
     const alignment = await popup.evaluate(element => {
+      const headerRow = element.querySelector('.presets-header-row')!
       const presets = element.querySelectorAll(
         '.preset-time-ranges .header-tab'
       )
@@ -2342,30 +2355,53 @@ test.describe('home page accessibility', () => {
           width: bounds.width,
           center: (bounds.left + bounds.right) / 2,
           textCenter: (text.left + text.right) / 2,
-          textLeft: text.left,
-          textRight: text.right,
+        }
+      })
+      const radios = [
+        ...element.querySelectorAll(
+          '[role="radiogroup"][aria-label="Preset reference point"] [role="radio"]'
+        ),
+      ].map(radio => {
+        const styles = getComputedStyle(radio)
+        const bounds = radio.getBoundingClientRect()
+        return {
+          right: bounds.right,
+          width: bounds.width,
+          height: bounds.height,
+          radius: Number.parseFloat(styles.borderTopLeftRadius),
         }
       })
       const popupBounds = element.getBoundingClientRect()
       const popupStyle = getComputedStyle(element)
       const row = element.querySelector('.range-editor-row')!
+      const calendarButton = row.querySelector('.endpoint-calendar-button')!
+      const headerRowBounds = headerRow.getBoundingClientRect()
       const border = Number.parseFloat(popupStyle.borderLeftWidth)
       return {
         tabs,
+        radios,
         leftInset: tabs[0].left - popupBounds.left - border,
-        rightInset: popupBounds.right - border - tabs[tabs.length - 1].right,
+        rightInset: popupBounds.right - border - headerRowBounds.right,
+        lastRadioRight: radios[radios.length - 1].right,
+        calendarRight: calendarButton.getBoundingClientRect().right,
         rowInset: row.getBoundingClientRect().left - popupBounds.left - border,
         contentInset: Number.parseFloat(popupStyle.paddingLeft),
       }
     })
     expect(alignment.leftInset).toBeCloseTo(alignment.contentInset, 0)
     expect(alignment.rightInset).toBeCloseTo(alignment.contentInset, 0)
+    expect(alignment.lastRadioRight).toBeCloseTo(alignment.calendarRight, 0)
     expect(alignment.rowInset).toBeCloseTo(alignment.contentInset, 0)
     for (const tab of alignment.tabs) {
       expect(tab.textCenter).toBeCloseTo(tab.center, 0)
       expect(tab.width).toBeCloseTo(alignment.tabs[0].width, 0)
     }
     expect(alignment.tabs).toHaveLength(8)
+    for (const radio of alignment.radios) {
+      expect(radio.width).toBe(radio.height)
+      expect(radio.radius).toBeGreaterThanOrEqual(radio.width / 2)
+    }
+    expect(alignment.radios).toHaveLength(2)
   })
 
   for (const width of [1920, 900, 390, 320]) {
@@ -2382,22 +2418,29 @@ test.describe('home page accessibility', () => {
       expect(box.x).toBeGreaterThanOrEqual(8)
       expect(box.x + box.width).toBeLessThanOrEqual(width - 8)
       if (width >= 900) expect(box.width).toBe(512)
-      await popup.getByText('Timezone:', { exact: true }).click()
-      const toggle = popup.getByRole('button', {
-        name: /^Filter timezones/,
-      })
+      const timezoneDetails = popup.locator('details.timezone-group')
+      const timezoneSummary = timezoneDetails.locator(
+        'summary.timezone-heading'
+      )
       const filter = popup.getByRole('searchbox', { name: 'Filter timezones' })
+      await expect(timezoneDetails).not.toHaveAttribute('open')
       await expect(filter).toBeHidden()
-      await toggle.click()
+      await timezoneSummary.click()
+      await expect(timezoneDetails).toHaveAttribute('open')
       await expect(filter).toBeFocused()
       await filter.fill('los angeles')
       await filter.press('Escape')
       await expect(popup).toBeVisible()
+      await expect(filter).toBeFocused()
+      await expect(filter).toHaveValue('')
+      await filter.press('Escape')
+      await expect(popup).toBeVisible()
+      await expect(timezoneDetails).not.toHaveAttribute('open')
       await expect(filter).toBeHidden()
-      await expect(toggle).toBeFocused()
-      await expect(toggle).toHaveAccessibleName('Filter timezones (active)')
-      await toggle.click()
-      await expect(filter).toHaveValue('los angeles')
+      await expect(timezoneSummary).toBeFocused()
+      await timezoneSummary.click()
+      await expect(filter).toBeFocused()
+      await expect(popup).toHaveCSS('font-family', /Atkinson Hyperlegible Next/)
       const layout = await popup.evaluate(element => ({
         mono: [...element.querySelectorAll('*')].flatMap(child =>
           getComputedStyle(child).fontFamily.includes(
@@ -2406,7 +2449,9 @@ test.describe('home page accessibility', () => {
             ? [child.className]
             : []
         ),
-        rows: [...element.querySelectorAll('.range-editor-row')].map(row => ({
+        rows: [
+          ...element.querySelectorAll('.range-editor-row, .timezone-heading'),
+        ].map(row => ({
           width: row.clientWidth,
           scroll: row.scrollWidth,
         })),
@@ -2609,61 +2654,98 @@ test.describe('home page accessibility', () => {
   }) => {
     await page.goto('/traces')
     await page.getByRole('button', { name: /Change time range/i }).click()
-    const timezoneSummary = page.getByText('Timezone:', { exact: true })
-    const timezoneSection = timezoneSummary.locator('xpath=ancestor::details')
+    const popup = page.locator('.datetime-popover:popover-open')
+    const timezoneSection = popup.locator('details.timezone-group')
+    const timezoneSummary = timezoneSection.locator('summary.timezone-heading')
     await timezoneSummary.click()
-    await page
-      .getByRole('button', { name: 'Filter timezones', exact: true })
-      .click()
 
     const timezoneList = timezoneSection.locator('.timezone-list')
     const timezoneOption = timezoneList.locator('.tz-option').first()
-    const timezoneFilter = page.getByRole('searchbox', {
+    const timezoneFilter = popup.getByRole('searchbox', {
       name: 'Filter timezones',
     })
-    const bounds = await Promise.all([
-      timezoneSection.boundingBox(),
-      timezoneList.boundingBox(),
-      timezoneOption.boundingBox(),
-      timezoneFilter.boundingBox(),
-      timezoneOption.locator('.tz-name').boundingBox(),
-      timezoneOption.locator('.tz-badge').boundingBox(),
-    ])
-    expect(bounds.every(Boolean)).toBe(true)
-    const [
-      timezoneSectionBounds,
-      timezoneListBounds,
-      timezoneOptionBounds,
-      timezoneFilterBounds,
-      timezoneNameBounds,
-      timezoneBadgeBounds,
-    ] = bounds
-    expect(timezoneListBounds!.x).toBeCloseTo(timezoneSectionBounds!.x, 0)
-    expect(timezoneListBounds!.x + timezoneListBounds!.width).toBeCloseTo(
-      timezoneSectionBounds!.x + timezoneSectionBounds!.width,
+    await expect(timezoneFilter).toBeFocused()
+    await popup.evaluate(async element => {
+      await Promise.all(
+        element
+          .getAnimations({ subtree: true })
+          .map(animation => animation.finished)
+      )
+    })
+
+    const geometry = await timezoneSection.evaluate(element => {
+      const box = (target: Element) => {
+        const bounds = target.getBoundingClientRect()
+        return {
+          x: bounds.x,
+          y: bounds.y,
+          width: bounds.width,
+          height: bounds.height,
+        }
+      }
+      const summary = element.querySelector('summary.timezone-heading')!
+      const summaryStyles = getComputedStyle(summary)
+      const icon = summary.querySelector('.timezone-icon')!
+      const iconStyles = getComputedStyle(icon)
+      const list = element.querySelector('.timezone-list')!
+      const option = list.querySelector('.tz-option')!
+      const filter = element.querySelector('input[type="search"]')!
+      const name = option.querySelector('.tz-name')!
+      const badge = option.querySelector('.tz-badge')!
+      return {
+        section: box(element),
+        summary: box(summary),
+        summaryRadius: Number.parseFloat(summaryStyles.borderTopLeftRadius),
+        summaryBorder: Number.parseFloat(summaryStyles.borderRightWidth),
+        icon: box(icon),
+        iconRadius: Number.parseFloat(iconStyles.borderTopLeftRadius),
+        list: box(list),
+        option: box(option),
+        filter: box(filter),
+        name: box(name),
+        badge: box(badge),
+      }
+    })
+    expect(geometry.summary.x).toBeCloseTo(geometry.section.x, 0)
+    expect(geometry.summary.width).toBeCloseTo(geometry.section.width, 0)
+    expect(geometry.summaryRadius).toBeGreaterThanOrEqual(
+      geometry.summary.height / 2
+    )
+    expect(geometry.icon.width).toBe(geometry.icon.height)
+    expect(geometry.iconRadius).toBeGreaterThanOrEqual(geometry.icon.width / 2)
+    expect(geometry.icon.x + geometry.icon.width).toBeCloseTo(
+      geometry.summary.x + geometry.summary.width - geometry.summaryBorder,
       0
     )
-    expect(timezoneOptionBounds!.x).toBeCloseTo(timezoneListBounds!.x, 0)
-    expect(timezoneOptionBounds!.width).toBeCloseTo(
-      timezoneListBounds!.width,
+    expect(geometry.icon.y).toBeCloseTo(
+      geometry.summary.y + geometry.summaryBorder,
       0
     )
-    expect(timezoneFilterBounds!.x).toBeCloseTo(
-      timezoneSectionBounds!.x + 12,
+    expect(geometry.icon.height).toBeCloseTo(
+      geometry.summary.height - geometry.summaryBorder * 2,
       0
     )
-    expect(timezoneFilterBounds!.x + timezoneFilterBounds!.width).toBeCloseTo(
-      timezoneSectionBounds!.x + timezoneSectionBounds!.width - 12,
+    expect(geometry.list.x).toBeCloseTo(geometry.section.x, 0)
+    expect(geometry.list.x + geometry.list.width).toBeCloseTo(
+      geometry.section.x + geometry.section.width,
       0
     )
-    const timezoneLeftInset = timezoneNameBounds!.x - timezoneListBounds!.x
+    expect(geometry.option.x).toBeCloseTo(geometry.list.x, 0)
+    expect(geometry.option.width).toBeCloseTo(geometry.list.width, 0)
+    expect(geometry.filter.x).toBeCloseTo(geometry.section.x, 0)
+    expect(geometry.filter.x + geometry.filter.width).toBeCloseTo(
+      geometry.section.x + geometry.section.width,
+      0
+    )
+    const timezoneLeftInset = geometry.name.x - geometry.list.x
     const timezoneRightInset =
-      timezoneListBounds!.x +
-      timezoneListBounds!.width -
-      timezoneBadgeBounds!.x -
-      timezoneBadgeBounds!.width
+      geometry.list.x +
+      geometry.list.width -
+      geometry.badge.x -
+      geometry.badge.width
     expect(timezoneLeftInset).toBeCloseTo(8, 0)
     // The shared choice row reserves a 16px selection mark and an 8px gap.
     expect(timezoneRightInset).toBeCloseTo(timezoneLeftInset + 24, 0)
+    await expect(timezoneOption).toBeAttached()
   })
 })

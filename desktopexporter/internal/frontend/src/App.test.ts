@@ -783,4 +783,151 @@ describe('App real-page composition', () => {
       expect(unsub).toHaveBeenCalledTimes(1)
     }
   })
+
+  it('keeps a paused latest-data window stable across background change events until Refresh or clear', async () => {
+    const user = userEvent.setup()
+    const historicalEnd1Ms = Date.now() - 6 * 86_400_000
+    const historicalEnd2Ms = historicalEnd1Ms + 30_000
+    getStats.mockResolvedValue({
+      ...EMPTY_STATS,
+      logs: {
+        logCount: 150,
+        errorCount: 0,
+        lastReceived: BigInt(historicalEnd1Ms) * 1_000_000n,
+      },
+    })
+    const pageRows = Array.from({ length: 100 }, (_, index) => ({
+      logRef: `log-${index}`,
+      timestamp: BigInt(historicalEnd1Ms - index * 1000) * 1_000_000n,
+      observedTimestamp: BigInt(historicalEnd1Ms - index * 1000) * 1_000_000n,
+      severityText: 'INFO',
+      severityNumber: 9,
+      bodyPreview: `entry ${index}`,
+      bodyLength: 7,
+      traceID: '',
+      spanID: '',
+      serviceName: 'checkout',
+      scopeName: 'app',
+      scopeVersion: '1.0.0',
+      eventName: null,
+      columnValues: [],
+    }))
+    searchLogPage.mockResolvedValue({ total: 150, logs: pageRows })
+
+    setTestUrl('/logs')
+    render(App)
+
+    await waitFor(() =>
+      expect(searchLogPage).toHaveBeenCalledWith(
+        BigInt(historicalEnd1Ms - 3_600_000) * 1_000_000n,
+        BigInt(historicalEnd1Ms) * 1_000_000n,
+        100,
+        0,
+        undefined,
+        undefined,
+        { field: 'severity', direction: 'desc' },
+        [],
+        expect.any(AbortSignal)
+      )
+    )
+
+    await user.click(await screen.findByRole('button', { name: 'Next page' }))
+    await waitFor(() =>
+      expect(searchLogPage).toHaveBeenLastCalledWith(
+        BigInt(historicalEnd1Ms - 3_600_000) * 1_000_000n,
+        BigInt(historicalEnd1Ms) * 1_000_000n,
+        100,
+        100,
+        undefined,
+        undefined,
+        { field: 'severity', direction: 'desc' },
+        [],
+        expect.any(AbortSignal)
+      )
+    )
+    const callsBeforeChange = searchLogPage.mock.calls.length
+
+    // Incoming OTLP commits while Live is paused update sidebar counts without
+    // advancing latestDataMs or resetting Logs pagination back to page 1.
+    getStats.mockResolvedValue({
+      ...EMPTY_STATS,
+      logs: {
+        logCount: 151,
+        errorCount: 0,
+        lastReceived: BigInt(historicalEnd2Ms) * 1_000_000n,
+      },
+    })
+    notifyDataChanged()
+    await waitFor(() =>
+      expect(
+        screen.getByRole('link', { name: 'Logs [151]' })
+      ).toBeInTheDocument()
+    )
+    expect(searchLogPage).toHaveBeenCalledTimes(callsBeforeChange)
+
+    // Manual Refresh explicitly advances the latest-data window.
+    await user.click(screen.getByRole('button', { name: /^Refresh/ }))
+    await waitFor(() =>
+      expect(searchLogPage).toHaveBeenCalledWith(
+        BigInt(historicalEnd2Ms - 3_600_000) * 1_000_000n,
+        BigInt(historicalEnd2Ms) * 1_000_000n,
+        100,
+        expect.any(Number),
+        undefined,
+        undefined,
+        { field: 'severity', direction: 'desc' },
+        [],
+        expect.any(AbortSignal)
+      )
+    )
+
+    // Clearing all data resets the auto-anchored session back to Last 1 hr.
+    getStats.mockResolvedValue(EMPTY_STATS)
+    notifyDataChanged()
+    await waitFor(() =>
+      expect(
+        screen.getByRole('button', { name: /^Change time range/ })
+      ).toHaveAccessibleName('Change time range, Last 1 hr')
+    )
+  })
+
+  it('fetches the list once and keeps Live active when resuming Live from an auto-anchored historical window', async () => {
+    const user = userEvent.setup()
+    const historicalEndMs = Date.now() - 6 * 86_400_000
+    getStats.mockResolvedValue({
+      ...EMPTY_STATS,
+      traces: {
+        traceCount: 3,
+        spanCount: 9,
+        serviceCount: 1,
+        errorCount: 0,
+        lastReceived: BigInt(historicalEndMs) * 1_000_000n,
+      },
+    })
+
+    setTestUrl('/traces')
+    render(App)
+
+    await waitFor(() =>
+      expect(searchTraceSummaries).toHaveBeenCalledWith(
+        BigInt(historicalEndMs - 3_600_000) * 1_000_000n,
+        BigInt(historicalEndMs) * 1_000_000n,
+        undefined,
+        undefined,
+        { field: 'startTime', direction: 'desc' },
+        expect.any(AbortSignal)
+      )
+    )
+
+    searchTraceSummaries.mockClear()
+    const statsCallsBeforeLive = getStats.mock.calls.length
+    const live = screen.getByRole('button', { name: 'Live' })
+    await user.click(live)
+
+    await waitFor(() =>
+      expect(getStats.mock.calls.length).toBeGreaterThan(statsCallsBeforeLive)
+    )
+    await waitFor(() => expect(searchTraceSummaries).toHaveBeenCalledTimes(1))
+    expect(live).toHaveAttribute('aria-pressed', 'true')
+  })
 })

@@ -3,6 +3,8 @@ import { describe, expect, it, vi } from 'vitest'
 import { createRawSnippet } from 'svelte'
 import { screen, within } from '@testing-library/svelte'
 import userEvent from '@testing-library/user-event'
+import { tick } from 'svelte'
+import type { TimeContext } from '@/contexts/time-context.svelte'
 import WorkspaceToolbar from './WorkspaceToolbar.svelte'
 import { renderWithContexts } from '@/test/render-helpers'
 
@@ -27,7 +29,7 @@ describe('WorkspaceToolbar', () => {
     expect(
       screen.queryByRole('combobox', { name: 'Result limit' })
     ).not.toBeInTheDocument()
-    expect(time).toHaveAccessibleName('Change time range, All time')
+    expect(time).toHaveAccessibleName('Change time range, Last 1 hr')
     expect(refresh).toHaveClass('text-base-content')
     expect(time).toHaveClass('text-base-content')
     expect(within(bar).queryAllByRole('button')).toHaveLength(0)
@@ -80,5 +82,52 @@ describe('WorkspaceToolbar', () => {
     await userEvent.click(live)
     expect(live).toHaveAttribute('aria-pressed', 'false')
     expect(container.querySelector('.indicator-item')).toBeNull()
+  })
+
+  it('pauses Live on custom or latest windows and snaps back to now when Live resumes', async () => {
+    let timeContext: TimeContext | undefined
+    renderWithContexts(
+      WorkspaceToolbar,
+      { search, onRefresh: () => {} },
+      {
+        onTimeContext: context => {
+          timeContext = context
+        },
+      }
+    )
+    if (!timeContext) throw new Error('Expected TimeContext')
+
+    const live = screen.getByRole('button', { name: 'Live' })
+    timeContext.setSelection({ type: 'preset', durationMs: 300_000 })
+    await userEvent.click(live)
+    expect(live).toHaveAttribute('aria-pressed', 'true')
+
+    // Entering a custom range (e.g. chart zoom or custom apply) pauses Live.
+    timeContext.setSelection({ type: 'custom', start: 1_000, end: 2_000 })
+    await tick()
+    expect(live).toHaveAttribute('aria-pressed', 'false')
+
+    // Resuming Live from a custom range snaps back to the last preset window.
+    await userEvent.click(live)
+    expect(live).toHaveAttribute('aria-pressed', 'true')
+    expect(timeContext.selection).toEqual({
+      type: 'preset',
+      durationMs: 300_000,
+    })
+    expect(timeContext.presetAnchor).toBe('now')
+
+    // Switching to Relative to latest data pauses Live.
+    timeContext.setPresetAnchor('latest')
+    await tick()
+    expect(live).toHaveAttribute('aria-pressed', 'false')
+
+    // Resuming Live from Relative to latest data snaps anchor back to now.
+    await userEvent.click(live)
+    expect(live).toHaveAttribute('aria-pressed', 'true')
+    expect(timeContext.presetAnchor).toBe('now')
+    expect(timeContext.selection).toEqual({
+      type: 'preset',
+      durationMs: 300_000,
+    })
   })
 })

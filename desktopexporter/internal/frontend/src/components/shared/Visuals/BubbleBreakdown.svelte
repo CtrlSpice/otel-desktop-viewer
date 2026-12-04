@@ -90,7 +90,7 @@
 </script>
 
 <div
-  class="flow-root min-w-0"
+  class="breakdown-root flow-root min-w-0"
   class:breakdown--subtle-labels={subtleLabels}
   role="group"
   aria-label={tooltipOnly && colouredParts.length
@@ -120,6 +120,11 @@
       {#each colouredParts as part (part.key)}
         <BreakdownSegment {part} {unit} />
       {/each}
+    </div>
+  {:else if tooltipOnly && (emptyLabel || right)}
+    <div class="breakdown-empty">
+      {#if emptyLabel}<span class="text-sm text-subtle">{emptyLabel}</span>{/if}
+      {#if right}<div class="ml-auto shrink-0">{@render right()}</div>{/if}
     </div>
   {:else if colouredParts.length}
     <div
@@ -217,6 +222,15 @@
 
 <style lang="postcss">
   @reference "../../../app.css";
+
+  .breakdown-root {
+    min-height: var(--signal-card-row-h);
+  }
+
+  .breakdown-empty {
+    @apply flex min-w-0 items-center gap-3;
+    min-height: var(--signal-card-row-h);
+  }
 
   .breakdown-bar {
     @apply flex w-full gap-1;

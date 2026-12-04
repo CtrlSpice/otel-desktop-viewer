@@ -1,6 +1,7 @@
 import { getContext, onDestroy, onMount, setContext } from 'svelte'
 import { telemetryAPI } from '@/services/telemetry-service'
 import { getDataChanges } from '@/contexts/data-changes.svelte'
+import { getTimeContextOptional } from '@/contexts/time-context.svelte'
 import { createRefreshCoordinator } from '@/services/refresh-coordinator'
 import { createRead } from '@/services/reads'
 
@@ -9,29 +10,57 @@ export type NavigationCounts = Partial<
 >
 const key = Symbol('navigation-counts')
 
+function maxTimestampNs(timestamps: readonly (bigint | null)[]): bigint | null {
+  let max: bigint | null = null
+  for (const timestamp of timestamps) {
+    if (timestamp !== null && (max === null || timestamp > max)) {
+      max = timestamp
+    }
+  }
+  return max
+}
+
 /** A database-wide reading, independent of route filters and incoming telemetry. */
 export function createNavigationCounts() {
+  const time = getTimeContextOptional()
+  const changes = getDataChanges()
   let counts = $state<NavigationCounts>({})
   let homeCounts = $state<NavigationCounts | null>(null)
   let homeSearchActive = $state(false)
   let homeLinks = $state<Partial<Record<keyof NavigationCounts, string>>>({})
+  let pendingSyncLatestData = false
   const statsRead = createRead<
     Awaited<ReturnType<typeof telemetryAPI.getStats>>
   >({ group: null })
   const homeRead = createRead<number>({ group: null })
   async function fetchCounts() {
+    const shouldSyncLatestData = pendingSyncLatestData || Boolean(changes?.live)
+    pendingSyncLatestData = false
     function publish(value: NavigationCounts) {
       counts = { ...counts, ...value }
     }
     await Promise.allSettled([
       statsRead.load(
         signal => telemetryAPI.getStats(signal),
-        stats =>
+        stats => {
           publish({
             traces: stats.traces.traceCount,
             metrics: stats.metrics.metricCount,
             logs: stats.logs.logCount,
           })
+          const latestNs = maxTimestampNs([
+            stats.traces.lastReceived,
+            stats.logs.lastReceived,
+            stats.metrics.lastReceived,
+          ])
+          if (
+            shouldSyncLatestData ||
+            latestNs === null ||
+            time?.latestDataMs === null
+          ) {
+            time?.setLatestDataNs(latestNs)
+          }
+        }
       ),
       homeRead.load(
         signal => telemetryAPI.getServiceCount(signal),
@@ -40,19 +69,24 @@ export function createNavigationCounts() {
     ])
   }
   const coordinator = createRefreshCoordinator(fetchCounts)
-  const refresh = coordinator.request
+  function requestRefresh(syncLatestData = true) {
+    if (syncLatestData) pendingSyncLatestData = true
+    return coordinator.request()
+  }
+  const refresh = () => requestRefresh(true)
   function resetForSession() {
     counts = {}
     homeCounts = null
     homeLinks = {}
     homeSearchActive = false
+    pendingSyncLatestData = false
     statsRead.clear()
     homeRead.clear()
+    time?.resetSessionLatestData()
   }
-  const changes = getDataChanges()
   if (changes) {
     onDestroy(changes.subscribeSession(resetForSession))
-    onDestroy(changes.subscribe(() => void refresh()))
+    onDestroy(changes.subscribe(() => void requestRefresh(false)))
   }
   const state = {
     get counts() {

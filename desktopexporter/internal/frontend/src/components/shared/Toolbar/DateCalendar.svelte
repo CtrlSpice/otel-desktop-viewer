@@ -80,7 +80,7 @@
   @reference "../../../app.css";
 
   :global(.date-calendar) {
-    @apply rounded-none border-0 bg-transparent px-0 py-4;
+    @apply rounded-none border-0 bg-transparent px-0 py-1;
   }
 
   :global(.date-calendar .calendar-header) {

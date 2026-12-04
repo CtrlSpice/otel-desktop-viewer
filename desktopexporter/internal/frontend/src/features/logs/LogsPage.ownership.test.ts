@@ -564,9 +564,14 @@ for (const replacementFirst of [false, true]) {
             await query('body = "B"')
           }
           expect(api.searchLogPage).toHaveBeenCalledTimes(3)
+          const [initialStart, initialEnd] =
+            api.searchLogPage.mock.calls[0].slice(0, 2)
+          expect(initialStart).toEqual(expect.any(BigInt))
+          expect(initialEnd).toEqual(expect.any(BigInt))
+          expect(initialEnd - initialStart).toBe(3_600_000_000_000n)
           expect(api.searchLogPage.mock.calls[pageIndex].slice(0, 8)).toEqual([
-            null,
-            null,
+            initialStart,
+            initialEnd,
             100,
             100,
             undefined,

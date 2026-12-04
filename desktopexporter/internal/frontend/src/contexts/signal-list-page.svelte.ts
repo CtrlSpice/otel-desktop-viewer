@@ -177,6 +177,13 @@ export function createSignalListPage<TItem, TSortColumn extends string>(
 
   $effect(() => {
     void timeContext.selection
+    void timeContext.presetAnchor
+    if (
+      timeContext.selection.type === 'preset' &&
+      timeContext.presetAnchor === 'latest'
+    ) {
+      void timeContext.latestDataMs
+    }
     if (mounted) {
       untrack(() => void runListFetch())
     }

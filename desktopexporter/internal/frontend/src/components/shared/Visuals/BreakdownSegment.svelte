@@ -9,18 +9,58 @@
     part: BubbleBreakdownPart
     unit: string
   } = $props()
+  const OPEN_DELAY_MS = 150
   const tooltipID = $props.id()
   let trigger = $state<HTMLSpanElement>()
   let tooltip = $state<HTMLDivElement>()
   let open = $state(false)
+  let openTimer: ReturnType<typeof setTimeout> | undefined
   let closeTimer: ReturnType<typeof setTimeout> | undefined
+  let stopScrollDismiss: (() => void) | undefined
+
+  function detachScrollDismiss() {
+    stopScrollDismiss?.()
+    stopScrollDismiss = undefined
+  }
+
+  function attachScrollDismiss() {
+    if (stopScrollDismiss) return
+    const handleScroll = (event: Event) => {
+      if (event.target instanceof Node && tooltip?.contains(event.target)) {
+        return
+      }
+      clearTimeout(openTimer)
+      openTimer = undefined
+      if (open) {
+        tooltip?.hidePopover()
+      }
+      detachScrollDismiss()
+    }
+    window.addEventListener('scroll', handleScroll, true)
+    stopScrollDismiss = () =>
+      window.removeEventListener('scroll', handleScroll, true)
+  }
 
   function show() {
     clearTimeout(closeTimer)
-    if (!tooltip?.matches(':popover-open')) tooltip?.showPopover()
+    if (open) return
+    clearTimeout(openTimer)
+    attachScrollDismiss()
+    openTimer = setTimeout(() => {
+      openTimer = undefined
+      if (!open) tooltip?.showPopover()
+    }, OPEN_DELAY_MS)
+  }
+
+  function keepOpen() {
+    clearTimeout(closeTimer)
+    if (!open) tooltip?.showPopover()
   }
 
   function scheduleClose() {
+    clearTimeout(openTimer)
+    openTimer = undefined
+    if (!open) detachScrollDismiss()
     clearTimeout(closeTimer)
     closeTimer = setTimeout(() => {
       if (
@@ -40,10 +80,17 @@
       anchor: 'below-end',
       onOpenChange: value => {
         open = value
+        if (!value && openTimer === undefined) {
+          detachScrollDismiss()
+        }
       },
     })
   })
-  $effect(() => () => clearTimeout(closeTimer))
+  $effect(() => () => {
+    clearTimeout(openTimer)
+    clearTimeout(closeTimer)
+    detachScrollDismiss()
+  })
 </script>
 
 <span
@@ -65,7 +112,7 @@
   popover="auto"
   role="tooltip"
   class="anchor-popover anchor-popover--anchored breakdown-tooltip"
-  onpointerenter={show}
+  onpointerenter={keepOpen}
   onpointerleave={scheduleClose}
   onfocusout={scheduleClose}
 >

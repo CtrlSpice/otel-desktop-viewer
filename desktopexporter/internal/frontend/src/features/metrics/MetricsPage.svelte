@@ -182,7 +182,11 @@
       const stats = statsRead.load(signal => telemetryAPI.getStats(signal))
       const { startTime, endTime } = selectionToQueryRangeNs(
         timeContext.selection,
-        Date.now()
+        Date.now(),
+        {
+          presetAnchor: timeContext.presetAnchor,
+          latestDataMs: timeContext.latestDataMs,
+        }
       )
       try {
         const results = await telemetryAPI.searchMetricSummaries(
@@ -405,6 +409,8 @@
     startTime: QueryTimeBound
     endTime: QueryTimeBound
     selection: typeof timeContext.selection
+    presetAnchor: typeof timeContext.presetAnchor
+    latestDataMs: typeof timeContext.latestDataMs
     timezone: typeof timeContext.tz
     timezoneOffsetNs: number
     timezoneName: string | undefined
@@ -420,6 +426,11 @@
     JSON.stringify([
       seriesDatapointsMetricID,
       inspectedDatapointScope?.selection,
+      inspectedDatapointScope?.presetAnchor,
+      inspectedDatapointScope?.selection.type === 'preset' &&
+      inspectedDatapointScope?.presetAnchor === 'latest'
+        ? inspectedDatapointScope?.latestDataMs
+        : null,
       inspectedDatapointScope?.timezone,
       inspectedDatapointScope?.revision,
     ])
@@ -513,6 +524,13 @@
   }
   $effect(() => {
     void timeContext.selection
+    void timeContext.presetAnchor
+    if (
+      timeContext.selection.type === 'preset' &&
+      timeContext.presetAnchor === 'latest'
+    ) {
+      void timeContext.latestDataMs
+    }
     void timeContext.tz
     void detailRefresh
     const requestedID = page.selectedID
@@ -666,7 +684,10 @@
     // keeps anchoring relative windows when the reader requests received rows.
     const { startTime, endTime } = retainedChart
       ? scope
-      : selectionToQueryRangeNs(scope.selection, now)
+      : selectionToQueryRangeNs(scope.selection, now, {
+          presetAnchor: scope.presetAnchor,
+          latestDataMs: scope.latestDataMs,
+        })
     const { timezone, timezoneName } = scope
     const timezoneOffsetNs = retainedChart
       ? scope.timezoneOffsetNs
@@ -973,12 +994,18 @@
       async signal => {
         const { startTime, endTime } = selectionToQueryRangeNs(
           timeContext.selection,
-          Date.now()
+          Date.now(),
+          {
+            presetAnchor: timeContext.presetAnchor,
+            latestDataMs: timeContext.latestDataMs,
+          }
         )
         const scope = {
           startTime,
           endTime,
           selection: timeContext.selection,
+          presetAnchor: timeContext.presetAnchor,
+          latestDataMs: timeContext.latestDataMs,
           timezone: timeContext.tz,
           timezoneOffsetNs: tzOffsetNs(),
           timezoneName: tzName(),
@@ -1117,6 +1144,7 @@
       ? 'Loading metrics…'
       : undefined}
   itemKey={metricSummaryKey}
+  sortKey={`${page.sortColumn}:${page.sortDirection}`}
 >
   {#snippet drawerSearch()}
     <DrawerSearchPanel
