@@ -24,10 +24,14 @@ func testMapper(signal string) search.FieldMapper {
 	case "span":
 		return search.Resolver("span", map[string]search.ValueOwner{
 			"span":  {Documents: map[string]string{"attributes": "s.attributes"}},
-			"event": {Documents: map[string]string{"attributes": "e.attributes"}, Correlation: "events e where e.trace_id = s.trace_id and e.span_id = s.span_id"},
+			"event": {Documents: map[string]string{"attributes": "e.attributes"}, Correlation: "unnest(s.events) as u(e)"},
+			"link":  {Documents: map[string]string{"attributes": "l.attributes"}, Correlation: "unnest(s.links) as u(l)"},
 		}, func(f *search.FieldDefinition) (search.ResolvedExpression, error) {
 			if strings.HasPrefix(f.Name, "event.") {
 				return search.Text("e." + strings.TrimPrefix(f.Name, "event.")), nil
+			}
+			if strings.HasPrefix(f.Name, "link.") {
+				return search.Text("l." + strings.TrimPrefix(f.Name, "link.")), nil
 			}
 			return search.Text("s." + f.Name), nil
 		}, search.RejectUnindexedText)
@@ -248,4 +252,70 @@ func TestMultiConditionSearchAvoidsFullTableScopeUnnest(t *testing.T) {
 		require.Contains(t, cte, "g.signal='experiment'")
 		require.Contains(t, cte, "o.signal='experiment'")
 	})
+}
+
+func TestSpanChildSearchModes(t *testing.T) {
+	t.Parallel()
+	eventName := search.QueryNode{Type: "condition", Query: &search.Query{
+		Field:         &search.FieldDefinition{Name: "event.name", SearchScope: "field"},
+		FieldOperator: "=",
+		Value:         "exception",
+	}}
+	eventAttr := search.QueryNode{Type: "condition", Query: &search.Query{
+		Field:         &search.FieldDefinition{Name: "exception.type", SearchScope: "attribute", AttributeScope: "event", Type: "string"},
+		FieldOperator: "=",
+		Value:         "boom",
+	}}
+	linkTrace := search.QueryNode{Type: "condition", Query: &search.Query{
+		Field:         &search.FieldDefinition{Name: "link.traceID", SearchScope: "field"},
+		FieldOperator: "=",
+		Value:         "00000000000000000000000000000001",
+	}}
+	spanName := search.QueryNode{Type: "condition", Query: &search.Query{
+		Field:         &search.FieldDefinition{Name: "name", SearchScope: "field"},
+		FieldOperator: "=",
+		Value:         "GET",
+	}}
+
+	for _, tc := range []struct {
+		name         string
+		node         *search.QueryNode
+		wantUnnest   string
+		wantGlobal   bool
+	}{
+		{name: "single event field", node: &eventName, wantUnnest: "unnest(s.events) as u(e)"},
+		{name: "single event attribute", node: &eventAttr, wantUnnest: "unnest(s.events) as u(e)"},
+		{name: "single link field", node: &linkTrace, wantUnnest: "unnest(s.links) as u(l)"},
+		{
+			name:       "span field plus single event condition",
+			node:       &search.QueryNode{Type: "group", Group: &search.QueryGroup{LogicalOperator: "AND", Children: []search.QueryNode{spanName, eventName}}},
+			wantUnnest: "unnest(s.events) as u(e)",
+		},
+		{
+			name:       "two event conditions keep search_owners correlation",
+			node:       &search.QueryNode{Type: "group", Group: &search.QueryGroup{LogicalOperator: "AND", Children: []search.QueryNode{eventName, eventAttr}}},
+			wantGlobal: true,
+		},
+		{
+			name:       "event and link conditions keep search_owners correlation",
+			node:       &search.QueryNode{Type: "group", Group: &search.QueryGroup{LogicalOperator: "AND", Children: []search.QueryNode{eventName, linkTrace}}},
+			wantGlobal: true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cte, where, _, err := BuildSearchSQL(tc.node, testMapper("span"), "time_ok", nil, "span", "span_scope")
+			require.NoError(t, err)
+			if tc.wantGlobal {
+				require.Contains(t, cte, "search_owners")
+				require.Contains(t, where, "and time_ok")
+				return
+			}
+			require.Empty(t, cte)
+			require.NotContains(t, where, "search_owners")
+			require.NotContains(t, where, "events e where")
+			require.NotContains(t, where, "links l where")
+			require.Contains(t, where, tc.wantUnnest)
+			require.Contains(t, where, "and time_ok")
+		})
+	}
 }

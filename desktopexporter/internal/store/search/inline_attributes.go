@@ -2,6 +2,7 @@ package search
 
 import (
 	"fmt"
+	"strings"
 )
 
 // ResolveValue extracts a native value with bind-time constant path components.
@@ -84,5 +85,9 @@ func correlateValue(correlation, predicate string) string {
 	if correlation == "" {
 		return predicate
 	}
-	return "exists(select 1 from " + correlation + " and " + predicate + ")"
+	joiner := " where "
+	if strings.Contains(correlation, " where ") {
+		joiner = " and "
+	}
+	return "exists(select 1 from " + correlation + joiner + predicate + ")"
 }

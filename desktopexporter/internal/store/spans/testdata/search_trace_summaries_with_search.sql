@@ -7,20 +7,6 @@ with
 		selected_trace_ids as materialized (
 			select trace_id from eligible_spans
 		),
-		query_matches as materialized (
-			select distinct s.trace_id, s.span_id, s.start_time
-			from spans s
-			join selected_trace_ids selected on selected.trace_id = s.trace_id
-			where ((variant_exists(s.attributes, $3) and otel_value_kind(s.attributes[$3]) = $4 and try_cast(s.attributes[$3] as varchar) = $5))
-		),
-		matched_span_lists as (
-			select trace_id as matched_trace_id, list(json_object(
-				'traceID', replace(trace_id::varchar, '-', ''),
-				'spanID', span_id_wire(span_id)
-			) order by start_time, span_id) as matched_spans
-			from query_matches
-			group by trace_id
-		),
 		trace_summaries as (
 			select distinct on (s.trace_id)
 				s.trace_id,
@@ -41,6 +27,20 @@ with
 			select *
 			from trace_summaries
 			order by trace_start_time desc, trace_id asc
+		),
+		query_matches as materialized (
+			select distinct s.trace_id, s.span_id, s.start_time
+			from spans s
+			join selected_summaries selected on selected.trace_id = s.trace_id
+			where ((variant_exists(s.attributes, $3) and otel_value_kind(s.attributes[$3]) = $4 and try_cast(s.attributes[$3] as varchar) = $5))
+		),
+		matched_span_lists as (
+			select trace_id as matched_trace_id, list(json_object(
+				'traceID', replace(trace_id::varchar, '-', ''),
+				'spanID', span_id_wire(span_id)
+			) order by start_time, span_id) as matched_spans
+			from query_matches
+			group by trace_id
 		),
 		service_counts as (
 			select s.trace_id, coalesce(s.service_name, '') as service_name, count(*) as span_count

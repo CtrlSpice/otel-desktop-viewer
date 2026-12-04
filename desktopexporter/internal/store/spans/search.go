@@ -107,7 +107,7 @@ func traceSummariesSQL(timeRange timerange.TimeRange, criteria any, options sear
 		query_matches as materialized (
 			select distinct s.trace_id, s.span_id, s.start_time
 			%s
-			join selected_trace_ids selected on selected.trace_id = s.trace_id
+			join selected_summaries selected on selected.trace_id = s.trace_id
 			where %s
 		),
 		matched_span_lists as (
@@ -296,14 +296,6 @@ var eventColumns = map[string]struct{}{
 	"dropped_attributes_count": {},
 }
 
-// A child reaches its owning span by the pair that identifies one. Matching on
-// span_id alone would pull in another trace's events wherever two traces happen
-// to share a span id, which OTLP permits because it is unique only within a trace.
-const (
-	eventOwner = "e.trace_id = s.trace_id and e.span_id = s.span_id"
-	linkOwner  = "l.trace_id = s.trace_id and l.span_id = s.span_id"
-)
-
 var linkColumns = map[string]struct{}{
 	"flags":                    {},
 	"id":                       {},
@@ -319,8 +311,8 @@ func traceFieldMapper() search.FieldMapper {
 		"span":     {Documents: map[string]string{"attributes": "s.attributes"}},
 		"resource": {Documents: map[string]string{"attributes": "s.resource.attributes"}},
 		"scope":    {Documents: map[string]string{"attributes": "s.scope.attributes"}},
-		"event":    {Documents: map[string]string{"attributes": "e.attributes"}, Correlation: "events e where " + eventOwner},
-		"link":     {Documents: map[string]string{"attributes": "l.attributes"}, Correlation: "links l where " + linkOwner},
+		"event":    {Documents: map[string]string{"attributes": "e.attributes"}, Correlation: "unnest(s.events) as u(e)"},
+		"link":     {Documents: map[string]string{"attributes": "l.attributes"}, Correlation: "unnest(s.links) as u(l)"},
 	}, mapTraceFieldExpression, search.RejectUnindexedText)
 }
 

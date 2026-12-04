@@ -21,9 +21,9 @@ func nativeOwnerHits(signal string, expressions []search.ResolvedExpression, q *
 	for i, e := range expressions {
 		owner, source, refExpr := "", "", ""
 		switch {
-		case strings.HasPrefix(e.Correlation, "events e where "):
+		case strings.HasPrefix(e.Correlation, "unnest(s.events)"), strings.HasPrefix(e.Correlation, "events e where "):
 			owner, source, refExpr = "event", "events e", "'span:event:'||e.id::varchar"
-		case strings.HasPrefix(e.Correlation, "links l where "):
+		case strings.HasPrefix(e.Correlation, "unnest(s.links)"), strings.HasPrefix(e.Correlation, "links l where "):
 			owner, source, refExpr = "link", "links l", "'span:link:'||l.id::varchar"
 		case strings.HasPrefix(e.Correlation, "metric_points d where "):
 			owner, source, refExpr = "datapoint", "metric_points d", "'metric:datapoint:'||d.id::varchar"

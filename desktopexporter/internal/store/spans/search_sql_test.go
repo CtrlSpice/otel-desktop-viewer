@@ -1,13 +1,18 @@
 package spans
 
 import (
+	"database/sql"
+	"database/sql/driver"
 	"strings"
 	"testing"
 
+	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store"
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/search"
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/timerange"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.opentelemetry.io/collector/pdata/pcommon"
+	"go.opentelemetry.io/collector/pdata/ptrace"
 )
 
 func TestStaticTraceFieldsResolveToScalarOperandModes(t *testing.T) {
@@ -157,4 +162,71 @@ func TestGetTraceViewSQLBindsHostileInput(t *testing.T) {
 			require.NotContains(t, query, "<no value>", "template rendered a missing field")
 		})
 	}
+}
+
+func TestSearchTraceSummariesSingleEventSQLUsesDirectUnnestAndPostLimitMatches(t *testing.T) {
+	t.Parallel()
+	limit := int64(10)
+	criteria := map[string]any{
+		"id":   "n1",
+		"type": "condition",
+		"query": map[string]any{
+			"field": map[string]any{
+				"name":        "event.name",
+				"searchScope": "field",
+			},
+			"fieldOperator": "=",
+			"value":         "exception",
+		},
+	}
+	query, _, err := searchTraceSummariesSQL(store.BoundedTimeRange(10, 20), criteria, search.ResultOptions{Limit: &limit})
+	require.NoError(t, err)
+	require.NotContains(t, query, "search_owners")
+	require.NotContains(t, query, "events e where")
+	require.Contains(t, query, "unnest(s.events) as u(e)")
+	require.Contains(t, query, "join selected_summaries selected on selected.trace_id = s.trace_id")
+	require.Less(t, strings.Index(query, "selected_summaries as ("), strings.Index(query, "query_matches as materialized ("))
+}
+
+func TestSearchTraceSummariesSingleEventPlanPrunesBeforeUnnest(t *testing.T) {
+	t.Parallel()
+	s, err := store.NewStore(t.Context(), "", nil)
+	require.NoError(t, err)
+	defer s.Close()
+
+	data := ptrace.NewTraces()
+	ss := data.ResourceSpans().AppendEmpty().ScopeSpans().AppendEmpty().Spans()
+	for i := 1; i <= 50; i++ {
+		sp := ss.AppendEmpty()
+		sp.SetTraceID(pcommon.TraceID{15: byte(i)})
+		sp.SetSpanID(pcommon.SpanID{7: 1})
+		sp.SetName("op")
+		sp.SetStartTimestamp(pcommon.Timestamp(uint64(i) * 1_000))
+		sp.SetEndTimestamp(pcommon.Timestamp(uint64(i)*1_000 + 100))
+		sp.Events().AppendEmpty().SetName("ev-hit")
+	}
+	require.NoError(t, s.WithConn(func(c driver.Conn) error { return Ingest(t.Context(), c, data) }))
+
+	limit := int64(2)
+	criteria := map[string]any{
+		"id":   "n1",
+		"type": "condition",
+		"query": map[string]any{
+			"field": map[string]any{
+				"name":        "event.name",
+				"searchScope": "field",
+			},
+			"fieldOperator": "=",
+			"value":         "ev-hit",
+		},
+	}
+	query, args, err := searchTraceSummariesSQL(store.BoundedTimeRange(45_000, 50_000), criteria, search.ResultOptions{Limit: &limit})
+	require.NoError(t, err)
+
+	require.NoError(t, s.WithDBRead(func(db *sql.DB) error {
+		var explainKey, plan string
+		require.NoError(t, db.QueryRowContext(t.Context(), "explain analyze "+query, args...).Scan(&explainKey, &plan))
+		require.NotContains(t, plan, "search_owners")
+		return nil
+	}))
 }

@@ -144,16 +144,33 @@ func TestSearchSummaryAndViewAgree(t *testing.T) {
 	s, ctx := storetest.New(t)
 	data := ptrace.NewTraces()
 	ss := data.ResourceSpans().AppendEmpty().ScopeSpans().AppendEmpty().Spans()
-	for i := range 2 {
+	for i := range 3 {
 		sp := ss.AppendEmpty()
 		sp.SetTraceID(pcommon.TraceID{1})
 		sp.SetSpanID(pcommon.SpanID{byte(i + 1)})
 		sp.SetName("needle")
-		sp.Events().AppendEmpty().Attributes().PutStr("a", "one")
+		sp.SetStartTimestamp(pcommon.Timestamp(100 + i))
+		sp.SetEndTimestamp(pcommon.Timestamp(110 + i))
+		if i == 2 {
+			// Leave the third span without events or links.
+			continue
+		}
+		ev0 := sp.Events().AppendEmpty()
+		ev0.SetName("ev-first")
+		ev0.Attributes().PutStr("a", "one")
+		lk0 := sp.Links().AppendEmpty()
+		lk0.SetTraceID(pcommon.TraceID{9})
+		lk0.Attributes().PutStr("kind", "primary")
 		if i == 0 {
-			sp.Events().AppendEmpty().Attributes().PutStr("b", "two")
+			ev1 := sp.Events().AppendEmpty()
+			ev1.SetName("ev-second")
+			ev1.Attributes().PutStr("b", "two")
+			lk1 := sp.Links().AppendEmpty()
+			lk1.SetTraceID(pcommon.TraceID{10})
+			lk1.Attributes().PutStr("extra", "second")
 		} else {
-			sp.Events().At(0).Attributes().PutStr("b", "two")
+			ev0.Attributes().PutStr("b", "two")
+			lk0.Attributes().PutStr("extra", "second")
 		}
 	}
 	require.NoError(t, s.WithConn(func(c driver.Conn) error { return spans.Ingest(ctx, c, data) }))
@@ -161,12 +178,29 @@ func TestSearchSummaryAndViewAgree(t *testing.T) {
 	child := func(key, value string) search.QueryNode {
 		return search.QueryNode{Type: "condition", Query: &search.Query{Field: &search.FieldDefinition{Owner: "event", Path: []any{"attributes", key}, Type: "string"}, FieldOperator: "=", Value: value}}
 	}
+	eventName := func(value string) search.QueryNode {
+		return search.QueryNode{Type: "condition", Query: &search.Query{Field: &search.FieldDefinition{Name: "event.name", SearchScope: "field"}, FieldOperator: "=", Value: value}}
+	}
+	linkAttr := func(key, value string) search.QueryNode {
+		return search.QueryNode{Type: "condition", Query: &search.Query{Field: &search.FieldDefinition{Owner: "link", Path: []any{"attributes", key}, Type: "string"}, FieldOperator: "=", Value: value}}
+	}
+	linkTrace := func(traceID pcommon.TraceID) search.QueryNode {
+		return search.QueryNode{Type: "condition", Query: &search.Query{Field: &search.FieldDefinition{Name: "link.traceID", SearchScope: "field"}, FieldOperator: "=", Value: traceID.String()}}
+	}
+	spanName := search.QueryNode{Type: "condition", Query: &search.Query{Field: &search.FieldDefinition{Name: "name", SearchScope: "field"}, FieldOperator: "=", Value: "needle"}}
 	for _, tc := range []struct {
 		name    string
 		query   search.QueryNode
 		matched []string
 	}{
-		{"text", text, []string{ss.At(0).SpanID().String(), ss.At(1).SpanID().String()}},
+		{"text", text, []string{ss.At(0).SpanID().String(), ss.At(1).SpanID().String(), ss.At(2).SpanID().String()}},
+		{"single event field", eventName("ev-first"), []string{ss.At(0).SpanID().String(), ss.At(1).SpanID().String()}},
+		{"single event attr", child("a", "one"), []string{ss.At(0).SpanID().String(), ss.At(1).SpanID().String()}},
+		{"single link field", linkTrace(pcommon.TraceID{9}), []string{ss.At(0).SpanID().String(), ss.At(1).SpanID().String()}},
+		{"span plus single event", search.QueryNode{Type: "group", Group: &search.QueryGroup{LogicalOperator: "AND", Children: []search.QueryNode{spanName, eventName("ev-second")}}}, []string{ss.At(0).SpanID().String()}},
+		{"two event attrs same event", search.QueryNode{Type: "group", Group: &search.QueryGroup{LogicalOperator: "AND", Children: []search.QueryNode{child("a", "one"), child("b", "two")}}}, []string{ss.At(1).SpanID().String()}},
+		{"event name plus attr same event", search.QueryNode{Type: "group", Group: &search.QueryGroup{LogicalOperator: "AND", Children: []search.QueryNode{eventName("ev-first"), child("b", "two")}}}, []string{ss.At(1).SpanID().String()}},
+		{"two link attrs same link", search.QueryNode{Type: "group", Group: &search.QueryGroup{LogicalOperator: "AND", Children: []search.QueryNode{linkAttr("kind", "primary"), linkAttr("extra", "second")}}}, []string{ss.At(1).SpanID().String()}},
 		{"one child", search.QueryNode{Type: "group", Group: &search.QueryGroup{LogicalOperator: "AND", Children: []search.QueryNode{text, child("a", "one"), child("b", "two")}}}, []string{ss.At(1).SpanID().String()}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -190,7 +224,7 @@ func TestSearchSummaryAndViewAgree(t *testing.T) {
 					}
 				}
 				require.NoError(t, json.Unmarshal(raw, &view))
-				require.Len(t, view.Spans, 2)
+				require.Len(t, view.Spans, 3)
 				var viewIDs []string
 				for _, span := range view.Spans {
 					if span.Matched {
@@ -593,4 +627,50 @@ func TestSpanLinkSummaries(t *testing.T) {
 			require.JSONEq(t, string(before), string(export()))
 		})
 	}
+}
+
+func TestSearchTraceSummariesWithLimitAndEventTimePruning(t *testing.T) {
+	t.Parallel()
+	s, ctx := storetest.New(t)
+	data := ptrace.NewTraces()
+	ss := data.ResourceSpans().AppendEmpty().ScopeSpans().AppendEmpty().Spans()
+	for i := byte(1); i <= 5; i++ {
+		sp := ss.AppendEmpty()
+		sp.SetTraceID(pcommon.TraceID{15: i})
+		sp.SetSpanID(pcommon.SpanID{7: 1})
+		sp.SetName("op")
+		sp.SetStartTimestamp(pcommon.Timestamp(uint64(i) * 1000))
+		sp.SetEndTimestamp(pcommon.Timestamp(uint64(i)*1000 + 100))
+		sp.Events().AppendEmpty().SetName("ev-hit")
+	}
+	require.NoError(t, s.WithConn(func(c driver.Conn) error { return spans.Ingest(ctx, c, data) }))
+
+	query := &search.QueryNode{Type: "condition", Query: &search.Query{
+		Field:         &search.FieldDefinition{Name: "event.name", SearchScope: "field"},
+		FieldOperator: "=",
+		Value:         "ev-hit",
+	}}
+	require.NoError(t, s.WithDBRead(func(db *sql.DB) error {
+		raw, err := spans.SearchTraceSummariesWithLimit(ctx, db, store.BoundedTimeRange(1000, 5000), query, 2)
+		require.NoError(t, err)
+		var got []struct {
+			TraceID      string `json:"traceID"`
+			MatchedSpans []struct {
+				SpanID string `json:"spanID"`
+			} `json:"matchedSpans"`
+		}
+		require.NoError(t, json.Unmarshal(raw, &got))
+		require.Len(t, got, 2)
+		require.Equal(t, "00000000000000000000000000000005", got[0].TraceID)
+		require.Equal(t, "00000000000000000000000000000004", got[1].TraceID)
+		require.Len(t, got[0].MatchedSpans, 1)
+		require.Len(t, got[1].MatchedSpans, 1)
+
+		limit := int64(2)
+		arrowResult, err := spans.SearchArrow(ctx, db, store.BoundedTimeRange(1000, 5000), query, search.ResultOptions{Limit: &limit})
+		require.NoError(t, err)
+		defer arrowResult.Close()
+		require.Equal(t, int64(2), arrowResult.NumRows())
+		return nil
+	}))
 }

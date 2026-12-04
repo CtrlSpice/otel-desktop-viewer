@@ -96,15 +96,21 @@ func BuildSearchSQL(node *search.QueryNode, mapper search.FieldMapper, timeCondi
 // Metric identity fixes id, name, unit, metric_type, resource attributes, and
 // scope across all received records of a logical metric, so any combination of
 // identity fields with at most one per-record or child condition cannot pool
-// hits across different sibling records, datapoints, or exemplars.
+// hits across different sibling records, datapoints, or exemplars. Spans store
+// span, resource, and scope on each row, so any combination with at most one
+// event or link child condition cannot pool hits across different child rows.
 func canUseNativeSearch(signal string, node *search.QueryNode) bool {
-	if signal != "metric" {
+	switch signal {
+	case "metric":
+		if search.ConditionCount(node) <= 1 {
+			return true
+		}
+		return !search.HasUnscopedField(node) && mutableMetricConditionCount(node) <= 1
+	case "span":
+		return !search.HasUnscopedField(node) && search.ChildFieldCount(node) <= 1
+	default:
 		return false
 	}
-	if search.ConditionCount(node) <= 1 {
-		return true
-	}
-	return !search.HasUnscopedField(node) && mutableMetricConditionCount(node) <= 1
 }
 
 func mutableMetricConditionCount(node *search.QueryNode) int {
