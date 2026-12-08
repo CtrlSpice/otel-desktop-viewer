@@ -119,7 +119,7 @@ the callback returns.
 [`retention.go`](../desktopexporter/internal/store/retention.go) enforces the
 size cap by pruning old OTLP spans, logs and datapoints with their children.
 Stored Evaluation Experiments are deleted manually and are never pruned by the size cap.
-DuckDB's working memory limit (`--db-max-memory`, defaulting to `2GB` with a `128MB` minimum) is applied when opening and switching database connections in [`store.go`](../desktopexporter/internal/store/store.go).
+DuckDB's working memory limit (`--db-max-memory`, defaulting to 25% of host RAM clamped between `1GB` and `8GB` with a `2GB` fallback and a `128MB` minimum) is applied when opening and switching database connections in [`store.go`](../desktopexporter/internal/store/store.go).
 Defaults and limits: [Command-line options](command-line-options.md).
 
 ## Queries

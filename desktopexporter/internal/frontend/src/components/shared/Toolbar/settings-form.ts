@@ -72,7 +72,8 @@ export const SETTING_HELP: Record<
   httpPort: 'Receives OTLP telemetry over HTTP.',
   grpcPort: 'Receives OTLP telemetry over gRPC.',
   dbMaxSize: 'Prunes oldest telemetry on disk above this size (0 = unlimited).',
-  dbMaxMemory: 'Caps memory used for queries and ingestion, minimum 128MB.',
+  dbMaxMemory:
+    'Caps memory used for queries and ingestion, minimum 128MB. Defaults to 25% of host RAM (1GB to 8GB).',
   selfTelemetryEndpoint:
     'Exports viewer traces and metrics (e.g. localhost:4327).',
   blockedKeyPatterns:
