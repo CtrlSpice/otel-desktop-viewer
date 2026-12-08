@@ -153,6 +153,7 @@ func logResultsSQL(timeRange timerange.TimeRange, criteria any, options search.R
 		Where:         whereClause,
 		Order:         orderBy,
 		Limit:         limitClause,
+		BodySort:      options.Sort != nil && options.Sort.Field == "body",
 		Columns:       page != nil && len(page.Columns) > 0,
 		NativeColumns: nativeColumns,
 	})
@@ -260,7 +261,8 @@ func logFieldMapper() search.FieldMapper {
 
 func mapLogFieldExpression(field *search.FieldDefinition) (search.ResolvedExpression, error) {
 	if field.Name == "serviceIdentity" || field.Name == "resource.serviceIdentity" {
-		return search.Text(discovery.ServiceIdentity("l.resource")), nil
+		expr, nullExpr, notNullExpr := discovery.ServiceIdentityExpr("l.resource.id")
+		return search.ResolvedExpression{SQL: expr, NullSQL: nullExpr, NotNullSQL: notNullExpr, OperandMode: search.TextOperand}, nil
 	}
 	name := field.Name
 	if name == "" {
@@ -322,6 +324,7 @@ type searchLogSummariesParams struct {
 	Where         string
 	Order         string
 	Limit         string
+	BodySort      bool
 	Columns       bool
 	NativeColumns string
 }

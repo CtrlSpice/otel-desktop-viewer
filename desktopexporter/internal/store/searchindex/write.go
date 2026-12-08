@@ -156,12 +156,11 @@ func Write(ctx context.Context, exec Executor, objects []Object) error {
 	paths := map[string][]string{}
 	values := map[string][]string{}
 	tokens := newTokenStage()
-	for idx, o := range objects {
+	for _, o := range objects {
 		immutableContext := o.Signal == "" && (o.Owner == "resource" || o.Owner == "scope")
 		if !o.NewOwner && !immutableContext {
 			appendOnly = false
 		}
-		ownerLocalID := uint32(idx)
 		identities := make([]string, 0, len(o.Entries))
 		for _, e := range o.Entries {
 			path := jsonText(e.Path)
@@ -177,7 +176,9 @@ func Write(ctx context.Context, exec Executor, objects []Object) error {
 			linkPaths = append(linkPaths, pkey)
 			linkValues = append(linkValues, vkey)
 		}
-		tokens.addOwnerTokens(ownerLocalID, o.Signal, o.Owner, o.Entries)
+		if err := tokens.addObjectTokens(o); err != nil {
+			return err
+		}
 		refs = append(refs, o.Ref)
 		signals = append(signals, o.Signal)
 		owners = append(owners, o.Owner)
@@ -195,7 +196,6 @@ func Write(ctx context.Context, exec Executor, objects []Object) error {
 
 	dropAll := func() {
 		for _, tbl := range []string{
-			"search_write_cand_tokens",
 			"search_write_cand_pairs",
 			"search_write_added_owners",
 			"search_incoming_owners",
@@ -212,13 +212,7 @@ func Write(ctx context.Context, exec Executor, objects []Object) error {
 	}
 	run := func(q string, args ...any) error { _, err := exec.ExecContext(ctx, q, args...); return err }
 	if err := run(`create or replace temp table search_incoming_owners as
-	 select i.*, old.id as old_owner_id,
-	 (case old.signal
-	  when '' then 0::utinyint
-	  when 'span' then 1::utinyint
-	  when 'log' then 2::utinyint
-	  when 'metric' then 3::utinyint
-	  else 4::utinyint end) as old_signal_code
+	 select i.*, old.id as old_owner_id
 	 from search_write_incoming_raw i
 	 left join search_owners old using(ref)
 	 where old.ref is null or old.fingerprint<>i.fingerprint`); err != nil {
@@ -239,32 +233,13 @@ func Write(ctx context.Context, exec Executor, objects []Object) error {
 	if err != nil {
 		return err
 	}
-	if err := run(`create or replace temp table search_write_cand_tokens as
-	 select distinct tp.token_id as id
-	 from search_token_postings tp
-	 join search_incoming_owners i on i.old_owner_id = tp.owner_id and tp.signal = i.old_signal_code
-	 where i.old_owner_id is not null`); err != nil {
-		return err
-	}
-	deletedTokens, err := exec.ExecContext(ctx, `delete from search_token_postings tp
-	 where exists (
-	     select 1 from search_incoming_owners i
-	     where i.old_owner_id is not null and tp.signal = i.old_signal_code and tp.owner_id = i.old_owner_id
-	 )`)
-	if err != nil {
-		return err
-	}
-	oldTokenCount, err := deletedTokens.RowsAffected()
-	if err != nil {
-		return err
-	}
 	if err := run(`insert into search_owners(ref,signal,owner,root_key,record_key,parent_ref,resource_ref,scope_ref,fingerprint)
 	 select ref,signal,owner,root_key,record_key,nullif(parent_ref,''),nullif(resource_ref,''),nullif(scope_ref,''),fingerprint from search_incoming_owners
 	 on conflict(ref) do update set signal=excluded.signal,owner=excluded.owner,root_key=excluded.root_key,record_key=excluded.record_key,parent_ref=excluded.parent_ref,resource_ref=excluded.resource_ref,scope_ref=excluded.scope_ref,fingerprint=excluded.fingerprint`); err != nil {
 		return err
 	}
 	if err := run(`create or replace temp table search_write_added_owners as
-	 select o.id, o.ref, i.local_id
+	 select o.id, o.ref, o.signal, o.owner, o.record_key, i.local_id
 	 from search_owners o
 	 join search_incoming_owners i using(ref)`); err != nil {
 		return err
@@ -272,16 +247,11 @@ func Write(ctx context.Context, exec Executor, objects []Object) error {
 	if err := writeAttributePostings(ctx, exec, "search_write_added_owners", paths, values, linkRefs, linkPaths, linkValues); err != nil {
 		return err
 	}
-	if err := tokens.write(ctx, exec, "search_write_added_owners"); err != nil {
+	if err := tokens.write(ctx, exec, "search_write_added_owners", false); err != nil {
 		return err
 	}
 	if oldCount > 0 {
 		if err := pruneCandidatePathsAndValues(ctx, exec, "search_write_cand_pairs"); err != nil {
-			return err
-		}
-	}
-	if oldTokenCount > 0 {
-		if err := pruneCandidateTokens(ctx, exec, "search_write_cand_tokens"); err != nil {
 			return err
 		}
 	}

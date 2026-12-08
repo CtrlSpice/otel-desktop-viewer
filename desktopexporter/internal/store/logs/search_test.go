@@ -715,3 +715,97 @@ func TestLogTimePredicateNullHandling(t *testing.T) {
 	}
 	assert.ElementsMatch(t, []string{"null-ts-in-window", "zero-ts-in-window", "in-window-null-obs"}, bodies)
 }
+
+func TestLogCatalogueAttributeAndServiceIdentityOperators(t *testing.T) {
+	t.Parallel()
+	s, ctx := storetest.New(t)
+	ld := plog.NewLogs()
+
+	addLog := func(svc, ns, eventName string, setup func(rl plog.ResourceLogs, lr plog.LogRecord)) {
+		rl := ld.ResourceLogs().AppendEmpty()
+		rl.Resource().Attributes().PutStr("service.name", svc)
+		if ns != "" {
+			rl.Resource().Attributes().PutStr("service.namespace", ns)
+		}
+		lr := rl.ScopeLogs().AppendEmpty().LogRecords().AppendEmpty()
+		lr.SetTimestamp(1000)
+		lr.SetEventName(eventName)
+		setup(rl, lr)
+	}
+
+	addLog("api", "prod", "log-a", func(rl plog.ResourceLogs, lr plog.LogRecord) {
+		rl.Resource().Attributes().PutStr("env", "prod")
+		lr.Attributes().PutStr("method", "GET")
+		lr.Attributes().PutDouble("score", -0.0)
+		lr.Attributes().PutBool("flag", true)
+		lr.Attributes().PutEmpty("nilval")
+		tags := lr.Attributes().PutEmptySlice("tags")
+		tags.AppendEmpty().SetStr("fast")
+		body := lr.Body().SetEmptyMap()
+		body.PutEmptySlice("items").AppendEmpty().SetEmptyMap().PutStr("code", "ok")
+	})
+	addLog("api", "staging", "log-b", func(rl plog.ResourceLogs, lr plog.LogRecord) {
+		lr.Attributes().PutStr("method", "POST")
+		lr.Attributes().PutDouble("score", 2.5)
+		lr.Attributes().PutBool("flag", false)
+		lr.Attributes().PutEmptySlice("tags").AppendEmpty().SetStr("slow")
+	})
+	addLog("worker", "", "log-c", func(rl plog.ResourceLogs, lr plog.LogRecord) {
+		rl.Resource().Attributes().PutStr("env", "dev")
+	})
+
+	require.NoError(t, s.WithConn(func(conn driver.Conn) error { return logs.Ingest(ctx, conn, ld) }))
+
+	var apiProdRef, apiStagingRef string
+	require.NoError(t, s.WithDBRead(func(db *sql.DB) error {
+		if err := db.QueryRowContext(ctx, `select ref from search_services where name='api' and namespace='prod'`).Scan(&apiProdRef); err != nil {
+			return err
+		}
+		return db.QueryRowContext(ctx, `select ref from search_services where name='api' and namespace='staging'`).Scan(&apiStagingRef)
+	}))
+
+	evalNames := func(q *search.QueryNode) []string {
+		t.Helper()
+		raw, err := storetest.Read(s, func(db *sql.DB) (json.RawMessage, error) {
+			return logs.Search(ctx, db, store.BoundedTimeRange(0, 5000), q)
+		})
+		require.NoError(t, err)
+		var out []struct {
+			EventName string `json:"eventName"`
+		}
+		require.NoError(t, json.Unmarshal(raw, &out))
+		names := make([]string, len(out))
+		for i, r := range out {
+			names[i] = r.EventName
+		}
+		return names
+	}
+
+	for _, tc := range []struct {
+		name string
+		q    search.QueryNode
+		want []string
+	}{
+		{"log attr =", search.QueryNode{Type: "condition", Query: &search.Query{Field: &search.FieldDefinition{Name: "method", SearchScope: "attribute", AttributeScope: "log", Type: "string"}, FieldOperator: "=", Value: "GET"}}, []string{"log-a"}},
+		{"log attr !=", search.QueryNode{Type: "condition", Query: &search.Query{Field: &search.FieldDefinition{Name: "method", SearchScope: "attribute", AttributeScope: "log", Type: "string"}, FieldOperator: "!=", Value: "GET"}}, []string{"log-b"}},
+		{"log attr NOT CONTAINS", search.QueryNode{Type: "condition", Query: &search.Query{Field: &search.FieldDefinition{Name: "method", SearchScope: "attribute", AttributeScope: "log", Type: "string"}, FieldOperator: "NOT CONTAINS", Value: "OS"}}, []string{"log-a"}},
+		{"log attr NOT IN", search.QueryNode{Type: "condition", Query: &search.Query{Field: &search.FieldDefinition{Name: "method", SearchScope: "attribute", AttributeScope: "log", Type: "string"}, FieldOperator: "NOT IN", Value: `["GET"]`}}, []string{"log-b"}},
+		{"log attr IS NULL false", search.QueryNode{Type: "condition", Query: &search.Query{Field: &search.FieldDefinition{Name: "method", SearchScope: "attribute", AttributeScope: "log", Type: "string"}, FieldOperator: "IS NULL", Value: ""}}, []string{}},
+		{"log attr IS NOT NULL", search.QueryNode{Type: "condition", Query: &search.Query{Field: &search.FieldDefinition{Name: "method", SearchScope: "attribute", AttributeScope: "log", Type: "string"}, FieldOperator: "IS NOT NULL", Value: ""}}, []string{"log-a", "log-b"}},
+		{"resource attr IS NULL", search.QueryNode{Type: "condition", Query: &search.Query{Field: &search.FieldDefinition{Name: "env", SearchScope: "attribute", AttributeScope: "resource", Type: "string"}, FieldOperator: "IS NULL", Value: ""}}, []string{"log-b"}},
+		{"double -0 equals 0", search.QueryNode{Type: "condition", Query: &search.Query{Field: &search.FieldDefinition{Name: "score", SearchScope: "attribute", AttributeScope: "log", Type: "float64"}, FieldOperator: "=", Value: "0"}}, []string{"log-a"}},
+		{"double < 1", search.QueryNode{Type: "condition", Query: &search.Query{Field: &search.FieldDefinition{Name: "score", SearchScope: "attribute", AttributeScope: "log", Type: "float64"}, FieldOperator: "<", Value: "1"}}, []string{"log-a"}},
+		{"empty attr =", search.QueryNode{Type: "condition", Query: &search.Query{Field: &search.FieldDefinition{Name: "nilval", SearchScope: "attribute", AttributeScope: "log", Type: "empty"}, FieldOperator: "=", Value: "null"}}, []string{"log-a"}},
+		{"array CONTAINS", search.QueryNode{Type: "condition", Query: &search.Query{Field: &search.FieldDefinition{Owner: "log", Path: []any{"attributes", "tags"}, Type: "string[]"}, FieldOperator: "CONTAINS", Value: "fast"}}, []string{"log-a"}},
+		{"nested log body path", search.QueryNode{Type: "condition", Query: &search.Query{Field: &search.FieldDefinition{Owner: "log", Path: []any{"body", "items", 0, "code"}, Type: "string"}, FieldOperator: "=", Value: "ok"}}, []string{"log-a"}},
+		{"untyped scalar =", search.QueryNode{Type: "condition", Query: &search.Query{Field: &search.FieldDefinition{Owner: "log", Path: []any{"attributes", "flag"}, Type: ""}, FieldOperator: "=", Value: "true"}}, []string{"log-a"}},
+		{"serviceIdentity =", search.QueryNode{Type: "condition", Query: &search.Query{Field: &search.FieldDefinition{Name: "serviceIdentity", SearchScope: "field"}, FieldOperator: "=", Value: apiProdRef}}, []string{"log-a"}},
+		{"serviceIdentity !=", search.QueryNode{Type: "condition", Query: &search.Query{Field: &search.FieldDefinition{Name: "serviceIdentity", SearchScope: "field"}, FieldOperator: "!=", Value: apiStagingRef}}, []string{"log-a", "log-c"}},
+		{"serviceIdentity IS NULL", search.QueryNode{Type: "condition", Query: &search.Query{Field: &search.FieldDefinition{Name: "serviceIdentity", SearchScope: "field"}, FieldOperator: "IS NULL", Value: ""}}, []string{}},
+		{"serviceIdentity IS NOT NULL", search.QueryNode{Type: "condition", Query: &search.Query{Field: &search.FieldDefinition{Name: "serviceIdentity", SearchScope: "field"}, FieldOperator: "IS NOT NULL", Value: ""}}, []string{"log-a", "log-b", "log-c"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			require.ElementsMatch(t, tc.want, evalNames(&tc.q))
+		})
+	}
+}

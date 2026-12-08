@@ -1,13 +1,16 @@
-with
-filtered as (
-    select l.* from logs l
-    where ((variant_exists(l.attributes, $3) and otel_value_kind(l.attributes[$3]) = $4 and try_cast(l.attributes[$3] as varchar) = $5)) and greatest(l.timestamp, l.observed_timestamp) >= $1::ubigint and ((l.timestamp > 0 and l.timestamp >= $1::ubigint and l.timestamp <= $2::ubigint) or ((l.timestamp is null or l.timestamp = 0) and l.observed_timestamp >= $1::ubigint and l.observed_timestamp <= $2::ubigint))
-    order by coalesce(nullif(l.timestamp, 0), l.observed_timestamp) desc, l.id asc
+with search_attr_paths_0 as materialized (select id, owner, kind from search_paths where owner = $3 and is_attribute and path = $4::json and kind = $5), search_attr_vals_0 as materialized (select v.id from search_values v where v.kind = $7 and (v.value = $6)), search_raw_0 as materialized (select sp.owner_id as id from search_postings sp where sp.path_id in(select id from search_attr_paths_0) and sp.value_id in(select id from search_attr_vals_0)), search_hits_0 as (select id as candidate_id from search_raw_0), search_matched_ids as materialized (select candidate_id as id from search_hits_0), search_candidates as materialized (select distinct try_cast(root_key as uuid) as root_uuid from search_owners o where o.signal='log' and o.id in(select id from search_matched_ids)),
+filtered as materialized (
+    select l.id, l.timestamp, l.observed_timestamp, l.severity_number, l.service_name, l.event_name from logs l
+    where (l.id in(select root_uuid from search_candidates)) and greatest(l.timestamp, l.observed_timestamp) >= $1::ubigint and ((l.timestamp > 0 and l.timestamp >= $1::ubigint and l.timestamp <= $2::ubigint) or ((l.timestamp is null or l.timestamp = 0) and l.observed_timestamp >= $1::ubigint and l.observed_timestamp <= $2::ubigint))
 ),
-page as (
-    select l.* from filtered l
+page_ids as (
+    select l.id from filtered l
     order by coalesce(nullif(l.timestamp, 0), l.observed_timestamp) desc, l.id asc
     limit ? offset ?
+),
+page as (
+    select l.* from page_ids p
+    join logs l on l.id = p.id
 )
 select cast(json_object(
     'total', (select count(*) from filtered),

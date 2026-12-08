@@ -56,6 +56,14 @@ func ServiceIdentity(resource string) string {
 	return "(select sr.service_ref from search_service_resources sr where sr.resource_id=" + resource + ".id)"
 }
 
+// ServiceIdentityExpr builds non-correlated semi-join predicates against
+// search_service_resources so filters avoid correlated delim joins over wide resources.
+func ServiceIdentityExpr(resourceIDExpr string) (exprSQL, nullSQL, notNullSQL string) {
+	return resourceIDExpr + " in (select sr.resource_id from search_service_resources sr where sr.service_ref {COND})",
+		"(" + resourceIDExpr + " is null or " + resourceIDExpr + " not in (select sr.resource_id from search_service_resources sr where sr.resource_id is not null))",
+		resourceIDExpr + " in (select sr.resource_id from search_service_resources sr where sr.service_ref is not null)"
+}
+
 func NormalizeServiceRef(ref string) (string, error) {
 	if len(ref) == 64 {
 		if _, err := hex.DecodeString(ref); err == nil {
@@ -124,7 +132,7 @@ func (b *Builder) serviceCondition(alias string, query Query) string {
 		conds = append(conds, `coalesce(otel_value_text(`+alias+`.resource.attributes['service.namespace']), '') = `+b.Bind(*query.Namespace))
 	}
 	if query.ServiceIdentity != nil {
-		conds = append(conds, ServiceIdentity(alias+".resource")+" = "+b.Bind(*query.ServiceIdentity))
+		conds = append(conds, alias+".resource.id in (select sr.resource_id from search_service_resources sr where sr.service_ref = "+b.Bind(*query.ServiceIdentity)+")")
 	}
 	return joinConditions(conds...)
 }

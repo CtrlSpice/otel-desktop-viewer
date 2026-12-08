@@ -67,7 +67,13 @@ func (b *Batch) addStream(o Object) {
 			seen[pair] = true
 		}
 	}
-	c.tokens.addOwnerTokens(ownerID, o.Signal, o.Owner, o.Entries)
+	if b.streamErr != nil {
+		return
+	}
+	if err := c.tokens.addObjectTokens(o); err != nil {
+		b.streamErr = err
+		return
+	}
 	fingerprint := ownerFingerprint(o, identities)
 	c.owners = append(c.owners, []string{o.Ref, o.Signal, o.Owner, o.RootKey, o.RecordKey, o.ParentRef, o.ResourceRef, o.ScopeRef, fingerprint})
 }
@@ -113,6 +119,13 @@ func streamRegister(ctx context.Context, conn driver.Conn, name string, b *array
 }
 
 func (b *Batch) writeStream(ctx context.Context, conn driver.Conn) error {
+	if b.streamErr != nil {
+		err := b.streamErr
+		b.stream = nil
+		b.contexts = nil
+		b.streamErr = nil
+		return err
+	}
 	c := b.stream
 	if c == nil {
 		return nil
@@ -147,7 +160,7 @@ func (b *Batch) writeStream(ctx context.Context, conn driver.Conn) error {
 		 join stream_new_refs nr using(ref)
 		 on conflict(ref) do nothing`,
 		`create or replace temp table stream_added_owners as
-		 select o.id, nr.local_id
+		 select o.id, o.signal, o.owner, o.record_key, nr.local_id
 		 from search_owners o
 		 join stream_new_refs nr using(ref)`,
 	} {
@@ -189,5 +202,5 @@ func (b *Batch) writeStream(ctx context.Context, conn driver.Conn) error {
 		}
 	}
 
-	return c.tokens.write(ctx, exec, "stream_added_owners")
+	return c.tokens.write(ctx, exec, "stream_added_owners", true)
 }

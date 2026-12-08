@@ -102,6 +102,8 @@ type ResolvedExpression struct {
 	// operands. Catalogue mappers use it to reference precomputed owner hits.
 	ConditionSQL  string
 	SQL           string
+	NullSQL       string
+	NotNullSQL    string
 	OperandMode   OperandMode
 	AttributeKind string
 	ValueSQL      string
@@ -339,6 +341,12 @@ func BuildOperatorCondition(resolved ResolvedExpression, query *Query, params *[
 	// Null checks are explicit operators; the literal string "NULL" remains a
 	// searchable value.
 	if operator == "IS NULL" || operator == "IS NOT NULL" {
+		if operator == "IS NULL" && resolved.NullSQL != "" {
+			return resolved.NullSQL, nil
+		}
+		if operator == "IS NOT NULL" && resolved.NotNullSQL != "" {
+			return resolved.NotNullSQL, nil
+		}
 		if hasPlaceholder {
 			return strings.ReplaceAll(expression, condToken, strings.ToLower(operator)), nil
 		}

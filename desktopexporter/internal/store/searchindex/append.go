@@ -29,7 +29,7 @@ func writeNewOwners(ctx context.Context, exec Executor, owners [][]string, paths
 		 join search_append_new_refs nr using(ref)
 		 on conflict(ref) do nothing`,
 		`create or replace temp table search_append_added_owners as
-		 select o.id, o.ref, nr.local_id
+		 select o.id, o.ref, o.signal, o.owner, o.record_key, nr.local_id
 		 from search_owners o
 		 join search_append_new_refs nr using(ref)`,
 	} {
@@ -40,5 +40,5 @@ func writeNewOwners(ctx context.Context, exec Executor, owners [][]string, paths
 	if err := writeAttributePostings(ctx, exec, "search_append_added_owners", paths, values, refs, pathRefs, valueRefs); err != nil {
 		return err
 	}
-	return tokens.write(ctx, exec, "search_append_added_owners")
+	return tokens.write(ctx, exec, "search_append_added_owners", true)
 }

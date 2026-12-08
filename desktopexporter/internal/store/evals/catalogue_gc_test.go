@@ -43,7 +43,14 @@ func assertZeroCatalogueOrphans(t *testing.T, db *sql.DB, when string) {
 	require.NoError(t, db.QueryRow(`select count(*) from search_values where id not in (select value_id from search_postings)`).Scan(&orphanValues), when)
 	assert.Zero(t, orphanValues, "%s: orphan values", when)
 
-	require.NoError(t, db.QueryRow(`select count(*) from search_token_postings where owner_id not in (select id from search_owners) or token_id not in (select id from search_tokens)`).Scan(&orphanTokenPostings), when)
+	require.NoError(t, db.QueryRow(`select count(*) from search_token_postings where token_id not in (select id from search_tokens) or not (
+		(signal = 0::utinyint and root_id in (select try_cast(record_key as uuid) from search_owners where signal='' and owner='resource'))
+		or (signal = 1::utinyint and root_id in (select try_cast(record_key as uuid) from search_owners where signal='' and owner='scope'))
+		or (signal = 2::utinyint and root_id in (select distinct trace_id from spans))
+		or (signal = 3::utinyint and root_id in (select id from logs))
+		or (signal = 4::utinyint and root_id in (select distinct id from metric_records))
+		or (signal = 5::utinyint and root_id in (select distinct id from eval_experiments))
+	)`).Scan(&orphanTokenPostings), when)
 	assert.Zero(t, orphanTokenPostings, "%s: orphan token postings", when)
 
 	require.NoError(t, db.QueryRow(`select count(*) from search_tokens where id not in (select token_id from search_token_postings)`).Scan(&orphanTokens), when)

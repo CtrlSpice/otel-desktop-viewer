@@ -34,11 +34,10 @@ create table if not exists search_tokens (
     sig3 ubigint not null,
     token varchar not null
 );
--- signal: 0 = shared context (resource/scope), 1 = span, 2 = log, 3 = metric, 4 = experiment
+-- signal: 0 = resource, 1 = scope, 2 = span, 3 = log, 4 = metric, 5 = experiment
 create table if not exists search_token_postings (
     signal utinyint not null,
-    owner_kind utinyint not null,
-    owner_id bigint not null,
+    root_id uuid not null,
     token_id bigint not null
 );
 create table if not exists search_services (

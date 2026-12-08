@@ -903,8 +903,62 @@ func TestSearchIsolationRetentionPreservationAndManualDeletion(t *testing.T) {
 			Type: "text", Query: &search.Query{FieldOperator: "CONTAINS", Value: `"sumgradeone sumgradetwo"`},
 		}), "quoted multi-word phrase requires same owner")
 		assert.Equal(t, 1, countExpSearch(db, &search.QueryNode{
+			Type: "text", Query: &search.Query{FieldOperator: "NOT CONTAINS", Value: `"sumgradeone sumgradetwo"`},
+		}), "negated quoted phrase must not exclude when words sit on separate owners")
+		assert.Equal(t, 1, countExpSearch(db, &search.QueryNode{
 			Type: "text", Query: &search.Query{FieldOperator: "CONTAINS", Value: "sumgrade"},
 		}), "3+ byte prefix matches via trigram token search")
+		assert.Equal(t, 1, countExpSearch(db, &search.QueryNode{
+			Type: "group",
+			Group: &search.QueryGroup{
+				LogicalOperator: "OR",
+				Children: []search.QueryNode{
+					{Type: "condition", Query: &search.Query{Field: &search.FieldDefinition{SearchScope: "field", Name: "grade.explanation"}, FieldOperator: "=", Value: "sumgradeone payment"}},
+					{Type: "text", Query: &search.Query{FieldOperator: "CONTAINS", Value: `"absent token phrase"`}},
+				},
+			},
+		}), "OR of grade predicate and quoted phrase compiles without result alias")
+		assert.Equal(t, 1, countExpSearch(db, &search.QueryNode{
+			Type: "group",
+			Group: &search.QueryGroup{
+				LogicalOperator: "AND",
+				Children: []search.QueryNode{
+					{Type: "condition", Query: &search.Query{Field: &search.FieldDefinition{SearchScope: "field", Name: "grade.explanation"}, FieldOperator: "=", Value: "sumgradeone payment"}},
+					{Type: "text", Query: &search.Query{FieldOperator: "CONTAINS", Value: `"sumgradeone payment"`}},
+				},
+			},
+		}), "AND of summary grade predicate and quoted phrase matches summary-only experiment")
+		return nil
+	}))
+
+	// Verify SearchRunSummariesJSON and ListRuns execute per-candidate verification cleanly
+	// and surface ErrInvalidEvalQuery on unknown fields.
+	listed, err := evals.ListRuns(ctx, st, evals.ListRunsOptions{Search: `"sumgradeone payment"`})
+	require.NoError(t, err)
+	require.Len(t, listed, 1)
+	require.NoError(t, st.WithDBRead(func(db *sql.DB) error {
+		raw, qErr := evals.SearchRunSummariesJSON(ctx, db, evals.SearchRunSummariesOptions{
+			Criteria: map[string]any{
+				"type":  "text",
+				"query": map[string]any{"fieldOperator": "CONTAINS", "value": `"sumgradeone payment"`},
+			},
+		})
+		require.NoError(t, qErr)
+		var rows []map[string]any
+		require.NoError(t, json.Unmarshal(raw, &rows))
+		require.Len(t, rows, 1)
+
+		_, badErr := evals.SearchRunSummariesJSON(ctx, db, evals.SearchRunSummariesOptions{
+			Criteria: map[string]any{
+				"type": "condition",
+				"query": map[string]any{
+					"field":         map[string]any{"searchScope": "field", "name": "nonexistent_eval_field"},
+					"fieldOperator": "=",
+					"value":         "x",
+				},
+			},
+		})
+		require.ErrorIs(t, badErr, evals.ErrInvalidEvalQuery)
 		return nil
 	}))
 }

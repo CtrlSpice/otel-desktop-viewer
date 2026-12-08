@@ -109,5 +109,22 @@ func Register(ctx context.Context, db *sql.DB) error {
 			})
 		}
 	}
+	if err == nil {
+		var ubig, vParts duckdb.TypeInfo
+		ubig, err = duckdb.NewTypeInfo(duckdb.TYPE_UBIGINT)
+		if err == nil {
+			vParts, err = variantPartsType(blob)
+		}
+		if err == nil {
+			err = duckdb.RegisterScalarUDF(conn, "otel_token_mask", &tokenMaskUDF{
+				config: duckdb.ScalarFuncConfig{
+					InputTypeInfos:      []duckdb.TypeInfo{text, text},
+					VariadicTypeInfo:    vParts,
+					ResultTypeInfo:      ubig,
+					SpecialNullHandling: true,
+				},
+			})
+		}
+	}
 	return errors.Join(err, conn.Close())
 }

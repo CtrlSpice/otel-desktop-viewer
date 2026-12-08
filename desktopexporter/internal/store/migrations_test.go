@@ -405,9 +405,8 @@ func TestMigration028UpgradesBaselineStore(t *testing.T) {
 	require.NoError(t, reopened.QueryRow(`select count(*) from search_tokens where token in ('user-otlp-token', 'prod-env-token')`).Scan(&userTokens))
 	require.Equal(t, 2, userTokens)
 	require.NoError(t, reopened.QueryRow(`select count(*) from search_token_postings tp
-		join search_owners o on o.id = tp.owner_id
-		where o.root_key = '77777777-7777-7777-7777-777777777777'
-		  and tp.signal = 2::utinyint and tp.owner_kind = 4::utinyint`).Scan(&userTokenPostings))
+		where tp.root_id = '77777777-7777-7777-7777-777777777777'::uuid
+		  and tp.signal = 3::utinyint`).Scan(&userTokenPostings))
 	require.GreaterOrEqual(t, userTokenPostings, 2)
 
 	// Reopening an already-upgraded store must not replay migrations or fail.
@@ -931,7 +930,7 @@ func TestMigration030SplitsEvalStepsAndBuildsTokenSearch(t *testing.T) {
 
 		// Verify zero duplicate postings in search_token_postings.
 		var dupTokenPostings int
-		require.NoError(t, db.QueryRow(`select count(*) from (select signal, owner_kind, owner_id, token_id from search_token_postings group by all having count(*) > 1)`).Scan(&dupTokenPostings))
+		require.NoError(t, db.QueryRow(`select count(*) from (select signal, root_id, token_id from search_token_postings group by all having count(*) > 1)`).Scan(&dupTokenPostings))
 		require.Zero(t, dupTokenPostings)
 
 		// Verify untargeted trigram, short exact, and UTF-8 search on all migrated signals.

@@ -138,6 +138,9 @@ func DeleteRun(ctx context.Context, st *store.Store, runID string) (bool, error)
 				return fmt.Errorf("%w: %w", ErrEvalsDeleteInternal, gcErr)
 			}
 		}
+		if gcErr := searchindex.DeleteRootTokenPostings(ctx, tx, searchindex.SignalCodeExperiment, []string{canonical}); gcErr != nil {
+			return fmt.Errorf("%w: %w", ErrEvalsDeleteInternal, gcErr)
+		}
 		if commitErr := tx.Commit(); commitErr != nil {
 			return fmt.Errorf("%w: %w", ErrEvalsDeleteInternal, commitErr)
 		}
@@ -183,6 +186,9 @@ func DeleteExperiments(ctx context.Context, db *sql.DB, experimentIDs []string) 
 			return fmt.Errorf("%w: %w", ErrEvalsDeleteInternal, err)
 		}
 	}
+	if err := searchindex.DeleteSignalTokenPostings(ctx, tx, searchindex.SignalCodeExperiment); err != nil {
+		return fmt.Errorf("%w: %w", ErrEvalsDeleteInternal, err)
+	}
 	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("%w: %w", ErrEvalsDeleteInternal, err)
 	}
@@ -216,6 +222,9 @@ func Clear(ctx context.Context, db *sql.DB) error {
 		if err := searchindex.DeleteOwnersByIDs(ctx, tx, ownerIDs); err != nil {
 			return fmt.Errorf("%w: %w", ErrEvalsDeleteInternal, err)
 		}
+	}
+	if err := searchindex.DeleteSignalTokenPostings(ctx, tx, searchindex.SignalCodeExperiment); err != nil {
+		return fmt.Errorf("%w: %w", ErrEvalsDeleteInternal, err)
 	}
 	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("%w: %w", ErrEvalsDeleteInternal, err)

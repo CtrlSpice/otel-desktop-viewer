@@ -387,8 +387,11 @@ func IngestExperiment(ctx context.Context, st *store.Store, batch ExperimentBatc
 							return fmt.Errorf("%w: %w", ingest.ErrNotRowFault, err)
 						}
 					}
+					var staleIDs []int64
 					if hadPriorState && len(existing.ownerIDs) > 0 {
-						staleIDs, staleRefs, staleErr := findStaleExperimentOwnerIDs(ctx, conn, exp.id, existing.ownerIDs)
+						var staleRefs []string
+						var staleErr error
+						staleIDs, staleRefs, staleErr = findStaleExperimentOwnerIDs(ctx, conn, exp.id, existing.ownerIDs)
 						if staleErr != nil {
 							return fmt.Errorf("%w: %w", ingest.ErrNotRowFault, staleErr)
 						}
@@ -397,6 +400,11 @@ func IngestExperiment(ctx context.Context, st *store.Store, batch ExperimentBatc
 							if err := searchindex.DeleteOwnersByIDs(ctx, exec, staleIDs); err != nil {
 								return fmt.Errorf("%w: %w", ingest.ErrNotRowFault, err)
 							}
+						}
+					}
+					if hadPriorState && (hasUpdatedCatalogueObject(objs) || len(staleIDs) > 0) {
+						if err := rebuildExperimentRootTokens(ctx, conn, exp.id); err != nil {
+							return fmt.Errorf("%w: %w", ingest.ErrNotRowFault, err)
 						}
 					}
 					return nil
@@ -469,8 +477,11 @@ func IngestExperiment(ctx context.Context, st *store.Store, batch ExperimentBatc
 						return err
 					}
 				}
+				var staleIDs []int64
 				if hadPriorState && len(existing.ownerIDs) > 0 {
-					staleIDs, staleRefs, staleErr := findStaleExperimentOwnerIDs(ctx, conn, exp.id, existing.ownerIDs)
+					var staleRefs []string
+					var staleErr error
+					staleIDs, staleRefs, staleErr = findStaleExperimentOwnerIDs(ctx, conn, exp.id, existing.ownerIDs)
 					if staleErr != nil {
 						return staleErr
 					}
@@ -479,6 +490,11 @@ func IngestExperiment(ctx context.Context, st *store.Store, batch ExperimentBatc
 						if err := searchindex.DeleteOwnersByIDs(ctx, exec, staleIDs); err != nil {
 							return err
 						}
+					}
+				}
+				if hadPriorState && (hasUpdatedCatalogueObject(objs) || len(staleIDs) > 0) {
+					if err := rebuildExperimentRootTokens(ctx, conn, exp.id); err != nil {
+						return err
 					}
 				}
 				return nil
@@ -986,6 +1002,172 @@ func buildResultSearchObj(rootKey, caseRef string, r preparedResult) (searchinde
 		}
 	}
 	return obj, nil
+}
+
+func hasUpdatedCatalogueObject(objs []searchindex.Object) bool {
+	for _, o := range objs {
+		if !o.NewOwner {
+			return true
+		}
+	}
+	return false
+}
+
+func nonEmptyVariantPartsExpr(col string) string {
+	emptyCheck := col + " is null or (variant_type(" + col + ") = 'OBJECT' and len(variant_keys(" + col + ")) = 0)"
+	parts := "variant_to_parquet_variant(variant_normalize(" + col + "))::struct(metadata blob, value blob)"
+	return "case when " + emptyCheck + " then null::blob else (" + parts + ").metadata end, " +
+		"case when " + emptyCheck + " then null::blob else (" + parts + ").value end"
+}
+
+func rebuildExperimentRootTokens(ctx context.Context, conn driver.Conn, expID duckdb.UUID) error {
+	dconn, ok := conn.(*duckdb.Conn)
+	if !ok {
+		return fmt.Errorf("connection is not a *duckdb.Conn")
+	}
+	expUUID := ingest.FormatUUID(expID)
+	w := searchindex.NewRootTokenWriter()
+	addStrVal := func(v driver.Value) {
+		if s, ok := v.(string); ok && s != "" {
+			w.AddText(searchindex.SignalCodeExperiment, expUUID, s)
+		}
+	}
+	addFloatVal := func(v driver.Value) {
+		if f, ok := v.(float64); ok {
+			w.AddText(searchindex.SignalCodeExperiment, expUUID, strconv.FormatFloat(f, 'g', -1, 64))
+		}
+	}
+	addDocVal := func(metaV, valV driver.Value) error {
+		meta := scanOptBytes(metaV)
+		val := scanOptBytes(valV)
+		if len(meta) == 0 && len(val) == 0 {
+			return nil
+		}
+		return w.AddVariant(searchindex.SignalCodeExperiment, expUUID, meta, val, true)
+	}
+	runQuery := func(q string, ncols int, fn func([]driver.Value) error) error {
+		rows, err := dconn.QueryContext(ctx, q, []driver.NamedValue{{Ordinal: 1, Value: expUUID}})
+		if err != nil {
+			return err
+		}
+		dest := make([]driver.Value, ncols)
+		for {
+			if err := rows.Next(dest); err != nil {
+				if errors.Is(err, io.EOF) {
+					break
+				}
+				_ = rows.Close()
+				return err
+			}
+			if err := fn(dest); err != nil {
+				_ = rows.Close()
+				return err
+			}
+		}
+		return rows.Close()
+	}
+
+	if err := runQuery(`select
+		evaluation, name, source, source_eval_id, source_path, model, agent, prompt_variant,
+		observed_timestamp::varchar, start_time::varchar, end_time::varchar, duration::varchar,
+		input_tokens::varchar, output_tokens::varchar, total_tokens::varchar, cost, cost_currency,
+		trace_id::varchar, span_id::varchar,
+		`+nonEmptyVariantPartsExpr("config")+`,
+		`+nonEmptyVariantPartsExpr("metadata")+`
+		from eval_experiments where id = ?::uuid`, 23, func(d []driver.Value) error {
+		for _, idx := range []int{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 16, 17, 18} {
+			addStrVal(d[idx])
+		}
+		addFloatVal(d[15])
+		if err := addDocVal(d[19], d[20]); err != nil {
+			return err
+		}
+		return addDocVal(d[21], d[22])
+	}); err != nil {
+		return err
+	}
+
+	if err := runQuery(`select
+		source_case_id, ordinal::varchar, name,
+		`+nonEmptyVariantPartsExpr("input")+`,
+		`+nonEmptyVariantPartsExpr("target")+`,
+		`+nonEmptyVariantPartsExpr("metadata")+`
+		from eval_cases where experiment_id = ?::uuid`, 9, func(d []driver.Value) error {
+		for _, idx := range []int{0, 1, 2} {
+			addStrVal(d[idx])
+		}
+		if err := addDocVal(d[3], d[4]); err != nil {
+			return err
+		}
+		if err := addDocVal(d[5], d[6]); err != nil {
+			return err
+		}
+		return addDocVal(d[7], d[8])
+	}); err != nil {
+		return err
+	}
+
+	if err := runQuery(`select
+		case_id::varchar, source_result_id, repeat_index::varchar, ordinal::varchar, status, error_message,
+		observed_timestamp::varchar, start_time::varchar, end_time::varchar, duration::varchar,
+		input_tokens::varchar, output_tokens::varchar, total_tokens::varchar, cost, cost_currency,
+		trace_id::varchar, span_id::varchar,
+		`+nonEmptyVariantPartsExpr("output")+`,
+		`+nonEmptyVariantPartsExpr("extras")+`
+		from eval_results where experiment_id = ?::uuid`, 21, func(d []driver.Value) error {
+		for _, idx := range []int{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 14, 15, 16} {
+			addStrVal(d[idx])
+		}
+		addFloatVal(d[13])
+		if err := addDocVal(d[17], d[18]); err != nil {
+			return err
+		}
+		return addDocVal(d[19], d[20])
+	}); err != nil {
+		return err
+	}
+
+	if err := runQuery(`select
+		source_grade_id, name, grader, passed::varchar, score, explanation,
+		trace_id::varchar, span_id::varchar, observed_timestamp::varchar,
+		`+nonEmptyVariantPartsExpr("extras")+`
+		from eval_grades where experiment_id = ?::uuid`, 11, func(d []driver.Value) error {
+		for _, idx := range []int{0, 1, 2, 3, 5, 6, 7, 8} {
+			addStrVal(d[idx])
+		}
+		addFloatVal(d[4])
+		return addDocVal(d[9], d[10])
+	}); err != nil {
+		return err
+	}
+
+	if err := runQuery(`select
+		s.source_step_id, s.ordinal::varchar, s.kind, s.name, s.status, s.error_message,
+		s.observed_timestamp::varchar, s.start_time::varchar, s.end_time::varchar, s.duration::varchar,
+		s.input_tokens::varchar, s.output_tokens::varchar, s.total_tokens::varchar, s.cost, s.cost_currency,
+		s.trace_id::varchar, s.span_id::varchar,
+		`+nonEmptyVariantPartsExpr("p.input")+`,
+		`+nonEmptyVariantPartsExpr("p.output")+`,
+		`+nonEmptyVariantPartsExpr("p.extras")+`
+		from eval_step_rows s
+		left join eval_step_payloads p on p.experiment_id = s.experiment_id and p.step_id = s.id
+		where s.experiment_id = ?::uuid`, 23, func(d []driver.Value) error {
+		for _, idx := range []int{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 14, 15, 16} {
+			addStrVal(d[idx])
+		}
+		addFloatVal(d[13])
+		if err := addDocVal(d[17], d[18]); err != nil {
+			return err
+		}
+		if err := addDocVal(d[19], d[20]); err != nil {
+			return err
+		}
+		return addDocVal(d[21], d[22])
+	}); err != nil {
+		return err
+	}
+
+	return w.ReplaceRoots(ctx, searchindex.ConnExecutor(conn), searchindex.SignalCodeExperiment, []string{expUUID})
 }
 
 func dedupByID[T any](items []T, idOf func(T) duckdb.UUID) []T {

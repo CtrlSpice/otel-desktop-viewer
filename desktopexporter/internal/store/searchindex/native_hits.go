@@ -14,6 +14,7 @@ type rawHit struct {
 	owner      string
 	words      []string
 	parameters []string
+	extraCTEs  []string
 	shared     bool
 	sql        string
 }

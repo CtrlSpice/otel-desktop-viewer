@@ -11,11 +11,7 @@ import (
 )
 
 func SearchArrow(ctx context.Context, db *sql.DB, timeRange timerange.TimeRange, criteria any, options search.ResultOptions) (*arrowread.Result, error) {
-	query, args, err := traceSummariesSQL(timeRange, criteria, options, true)
-	if err != nil {
-		return nil, err
-	}
-	return arrowread.Read(ctx, db, query, args...)
+	return searchTraceSummariesArrow(ctx, db, timeRange, criteria, options)
 }
 
 func ViewArrow(ctx context.Context, db *sql.DB, traceID string, criteria any, spanIDs ...uint64) (*arrowread.Result, error) {

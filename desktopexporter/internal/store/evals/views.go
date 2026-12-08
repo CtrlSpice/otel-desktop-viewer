@@ -13,7 +13,6 @@ import (
 
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/arrowread"
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/search"
-	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/searchindex"
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/timerange"
 	"github.com/google/uuid"
 )
@@ -123,35 +122,13 @@ func buildSearchRunSummariesPlan(ctx context.Context, db *sql.DB, opts SearchRun
 
 	var matchedIDs []string
 	if searchTree != nil {
-		cte, where, searchArgs, buildErr := searchindex.BuildSearchSQL(
-			searchTree,
-			evalSearchResolver(),
-			"true",
-			nil,
-			"experiment",
-			"search_record.root_key = e.id::varchar",
-		)
-		if buildErr != nil {
-			return "", nil, false, fmt.Errorf("%w: %w", ErrInvalidEvalQuery, buildErr)
-		}
-		rows, qErr := db.QueryContext(ctx, cte+` select e.id::varchar from eval_experiments e where `+where, searchArgs...)
-		if qErr != nil {
-			return "", nil, false, qErr
-		}
-		for rows.Next() {
-			var id string
-			if sErr := rows.Scan(&id); sErr != nil {
-				_ = rows.Close()
-				return "", nil, false, sErr
+		var findErr error
+		matchedIDs, findErr = findMatchingExperimentIDs(ctx, db, searchTree)
+		if findErr != nil {
+			if errors.Is(findErr, errEvalQueryBuild) || errors.Is(findErr, search.ErrInvalidQuery) {
+				return "", nil, false, fmt.Errorf("%w: %w", ErrInvalidEvalQuery, findErr)
 			}
-			matchedIDs = append(matchedIDs, id)
-		}
-		if rErr := rows.Err(); rErr != nil {
-			_ = rows.Close()
-			return "", nil, false, rErr
-		}
-		if cErr := rows.Close(); cErr != nil {
-			return "", nil, false, cErr
+			return "", nil, false, findErr
 		}
 		if len(matchedIDs) == 0 {
 			return "", nil, true, nil

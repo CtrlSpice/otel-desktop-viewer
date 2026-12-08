@@ -587,6 +587,90 @@ order by coalesce(te.start_time, rt.min_start_time, te.observed_timestamp) desc,
          te.observed_timestamp desc,
          te.id::varchar asc`
 
+func queryExperimentIDs(ctx context.Context, db *sql.DB, query string, args []any) ([]string, error) {
+	idRows, qErr := db.QueryContext(ctx, query, args...)
+	if qErr != nil {
+		return nil, qErr
+	}
+	var ids []string
+	for idRows.Next() {
+		var id string
+		if sErr := idRows.Scan(&id); sErr != nil {
+			_ = idRows.Close()
+			return nil, sErr
+		}
+		ids = append(ids, id)
+	}
+	if rErr := idRows.Err(); rErr != nil {
+		_ = idRows.Close()
+		return nil, rErr
+	}
+	if cErr := idRows.Close(); cErr != nil {
+		return nil, cErr
+	}
+	return ids, nil
+}
+
+var errEvalQueryBuild = errors.New("eval search query build")
+
+func findMatchingExperimentIDs(ctx context.Context, db *sql.DB, queryNode *search.QueryNode) ([]string, error) {
+	if !searchindex.NeedsExperimentVerify(queryNode) {
+		cte, where, searchArgs, buildErr := searchindex.BuildSearchSQL(
+			queryNode,
+			evalSearchResolver(),
+			"true",
+			nil,
+			"experiment",
+			"search_record.root_key = e.id::varchar",
+		)
+		if buildErr != nil {
+			return nil, fmt.Errorf("%w: %w", errEvalQueryBuild, buildErr)
+		}
+		return queryExperimentIDs(ctx, db, cte+` select e.id::varchar from eval_experiments e where `+where, searchArgs)
+	}
+
+	pfCTE, pfWhere, pfArgs, pfErr := searchindex.BuildSearchSQLWithOptions(
+		queryNode,
+		evalSearchResolver(),
+		"true",
+		nil,
+		"experiment",
+		"search_record.root_key = e.id::varchar",
+		nil,
+		searchindex.SearchOptions{RootPrefilterOnly: true},
+	)
+	if pfErr != nil {
+		return nil, fmt.Errorf("%w: %w", errEvalQueryBuild, pfErr)
+	}
+	cands, err := queryExperimentIDs(ctx, db, pfCTE+` select e.id::varchar from eval_experiments e where `+pfWhere, pfArgs)
+	if err != nil || len(cands) == 0 {
+		return cands, err
+	}
+
+	var matched []string
+	for _, eid := range cands {
+		cte, where, searchArgs, buildErr := searchindex.BuildSearchSQLWithOptions(
+			queryNode,
+			evalSearchResolver(),
+			"e.id = try_cast($1 as uuid)",
+			[]search.NamedParam{{Name: "exp_id", Value: eid}},
+			"experiment",
+			"search_record.root_key = e.id::varchar",
+			nil,
+			searchindex.SearchOptions{TargetExperimentExpr: "try_cast($1 as uuid)"},
+		)
+		if buildErr != nil {
+			return nil, fmt.Errorf("%w: %w", errEvalQueryBuild, buildErr)
+		}
+		hit, err := queryExperimentIDs(ctx, db, cte+` select e.id::varchar from eval_experiments e where `+where, searchArgs)
+		if err != nil {
+			return nil, err
+		}
+		matched = append(matched, hit...)
+	}
+	return matched, nil
+}
+
 // SearchRuns is an alias for ListRuns supporting structured and text search.
 func SearchRuns(ctx context.Context, st *store.Store, opts ListRunsOptions) ([]RunSummary, error) {
 	return ListRuns(ctx, st, opts)
@@ -608,35 +692,10 @@ func ListRuns(ctx context.Context, st *store.Store, opts ListRunsOptions) ([]Run
 		var matchedIDs []string
 		if queryNode != nil {
 			noIDFilter = false
-			cte, where, searchArgs, buildErr := searchindex.BuildSearchSQL(
-				queryNode,
-				evalSearchResolver(),
-				"true",
-				nil,
-				"experiment",
-				"search_record.root_key = e.id::varchar",
-			)
-			if buildErr != nil {
-				return buildErr
-			}
-			idRows, qErr := db.QueryContext(ctx, cte+` select e.id::varchar from eval_experiments e where `+where, searchArgs...)
-			if qErr != nil {
-				return qErr
-			}
-			for idRows.Next() {
-				var id string
-				if sErr := idRows.Scan(&id); sErr != nil {
-					_ = idRows.Close()
-					return sErr
-				}
-				matchedIDs = append(matchedIDs, id)
-			}
-			if rErr := idRows.Err(); rErr != nil {
-				_ = idRows.Close()
-				return rErr
-			}
-			if cErr := idRows.Close(); cErr != nil {
-				return cErr
+			var findErr error
+			matchedIDs, findErr = findMatchingExperimentIDs(ctx, db, queryNode)
+			if findErr != nil {
+				return findErr
 			}
 			if len(matchedIDs) == 0 {
 				runs = []RunSummary{}

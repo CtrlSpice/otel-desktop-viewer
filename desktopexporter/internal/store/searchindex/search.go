@@ -2,26 +2,17 @@ package searchindex
 
 import (
 	"fmt"
-	"regexp"
 	"strings"
 
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/search"
+	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/texttokens"
 )
 
-// splitText preserves the token boundary contract used across token ingestion
-// and free-text search parsing.
-var splitText = regexp.MustCompile(`[^\p{L}\p{N}_.:/?=&%#@+~-]+`)
-
 const (
-	ownerKindResource   = 0
-	ownerKindScope      = 1
-	ownerKindSpan       = 2
-	ownerKindSpanChild  = 3
-	ownerKindLog        = 4
-	ownerKindMetric     = 5
-	ownerKindDatapoint  = 6
-	ownerKindExemplar   = 7
-	ownerKindExperiment = 8
+	ownerKindSpan      = 2
+	ownerKindSpanChild = 3
+	ownerKindDatapoint = 6
+	ownerKindExemplar  = 7
 
 	stdSpanScope   = "try_cast(split_part(search_record.root_key,':',1) as uuid)=s.trace_id and try_cast('0x'||split_part(search_record.root_key,':',2) as ubigint)=s.span_id"
 	stdLogScope    = "try_cast(search_record.root_key as uuid)=l.id"
@@ -36,8 +27,8 @@ type SharedSignalQuery struct {
 	Node   *search.QueryNode
 }
 
-// SharedScope holds pre-hoisted token lookup CTEs shared across multiple
-// signals in one outer WITH statement.
+// SharedScope holds pre-hoisted token lookup and root-grain postings CTEs
+// shared across multiple signals in one outer WITH statement.
 type SharedScope struct {
 	ctes      []string
 	args      []any
@@ -45,8 +36,8 @@ type SharedScope struct {
 	phraseIdx map[string]int
 }
 
-// NewSharedScope builds hoisted search_tokens, search_token_postings,
-// and context-owner CTEs when at least two signals evaluate untargeted text.
+// NewSharedScope builds hoisted search_tokens and root-grain search_token_postings
+// CTEs when at least two signals evaluate untargeted text.
 func NewSharedScope(queries []SharedSignalQuery) *SharedScope {
 	var activeSignals []string
 	seenSignal := map[string]bool{}
@@ -69,8 +60,7 @@ func NewSharedScope(queries []SharedSignalQuery) *SharedScope {
 	}
 
 	sigFilter := SignalFilterSQL(activeSignals)
-	needCtx := signalNeedsContext(activeSignals)
-	ctes := make([]string, 0, len(words)+len(singleWords)*2+len(phrases)*2)
+	ctes := make([]string, 0, len(words)+len(singleWords)+len(phrases))
 	args := make([]any, len(words))
 	for i, word := range words {
 		args[i] = word
@@ -83,10 +73,6 @@ func NewSharedScope(queries []SharedSignalQuery) *SharedScope {
 		toksName := fmt.Sprintf("search_shared_toks_%d", tokIdx[word])
 		rawName := fmt.Sprintf("search_shared_raw_%d", i)
 		ctes = append(ctes, rawName+` as materialized (`+intersectedTokenPostingsSQL([]string{toksName}, sigFilter)+`)`)
-		if needCtx {
-			ctxName := fmt.Sprintf("search_shared_ctx_%d", i)
-			ctes = append(ctes, ctxName+` as materialized (select o.owner, o.ref from search_owners o where o.signal='' and o.id in(select id from `+rawName+` where kind in(0,1)))`)
-		}
 	}
 	for i, phrase := range phrases {
 		tokNames := make([]string, len(phrase))
@@ -95,10 +81,6 @@ func NewSharedScope(queries []SharedSignalQuery) *SharedScope {
 		}
 		rawName := fmt.Sprintf("search_shared_praw_%d", i)
 		ctes = append(ctes, rawName+` as materialized (`+intersectedTokenPostingsSQL(tokNames, sigFilter)+`)`)
-		if needCtx {
-			ctxName := fmt.Sprintf("search_shared_pctx_%d", i)
-			ctes = append(ctes, ctxName+` as materialized (select o.owner, o.ref from search_owners o where o.signal='' and o.id in(select id from `+rawName+` where kind in(0,1)))`)
-		}
 	}
 	return &SharedScope{
 		ctes:      ctes,
@@ -173,15 +155,6 @@ func collectUntargetedTerms(
 	}
 }
 
-func signalNeedsContext(signals []string) bool {
-	for _, sig := range signals {
-		if sig == "span" || sig == "log" || sig == "metric" {
-			return true
-		}
-	}
-	return false
-}
-
 // CTEs returns the comma-joined CTE definitions without a leading WITH keyword.
 func (s *SharedScope) CTEs() string {
 	if s == nil {
@@ -203,8 +176,16 @@ func BuildSearchSQL(node *search.QueryNode, mapper search.FieldMapper, timeCondi
 }
 
 func BuildSearchSQLWithScope(node *search.QueryNode, mapper search.FieldMapper, timeCondition string, timeParams []search.NamedParam, signal, scope string, shared *SharedScope) (string, string, []any, error) {
-	if !search.HasUntargetedText(node) && (canUseNativeSearch(signal, node) ||
-		(signal != "metric" && !search.HasUnscopedField(node) && !search.HasChildField(node))) {
+	return BuildSearchSQLWithOptions(node, mapper, timeCondition, timeParams, signal, scope, shared, SearchOptions{})
+}
+
+func buildSearchSQLInternal(node *search.QueryNode, mapper search.FieldMapper, timeCondition string, timeParams []search.NamedParam, signal, scope string, shared *SharedScope, opts SearchOptions) (string, string, []any, error) {
+	hasText := search.HasUntargetedText(node)
+	useNative := !hasText &&
+		(opts.SkipAttributeCatalogue || !hasCatalogueAttribute(signal, node)) &&
+		(canUseNativeSearch(signal, node) ||
+			(signal != "metric" && !search.HasUnscopedField(node) && !search.HasChildField(node)))
+	if useNative {
 		return search.BuildSearchSQL(node, mapper, timeCondition, timeParams)
 	}
 	switch signal {
@@ -212,123 +193,47 @@ func BuildSearchSQLWithScope(node *search.QueryNode, mapper search.FieldMapper, 
 	default:
 		return "", "", nil, fmt.Errorf("invalid search signal: %w", search.ErrInvalidQuery)
 	}
-	if cte, where, args, ok := singleTextSearchSQL(node, timeCondition, timeParams, signal, scope, shared); ok {
-		return cte, where, args, nil
+
+	if hasText {
+		if cte, where, args, ok := singleTextSearchSQL(node, timeCondition, timeParams, signal, shared, opts); ok {
+			return cte, where, args, nil
+		}
+		return compileTextAndVerifySearch(node, mapper, timeCondition, timeParams, signal, shared, opts)
 	}
 
 	fastScope := rewriteCandidateScope(signal, scope)
+	params := append([]search.NamedParam(nil), timeParams...)
 	var hits []rawHit
-	allLeavesIndexed := true
-	hasNegatedText := false
 
-	textMapper := func(q *search.Query, params *[]search.NamedParam) (string, error) {
-		if q.FieldOperator != "CONTAINS" && q.FieldOperator != "NOT CONTAINS" {
-			return "", fmt.Errorf("untargeted text supports CONTAINS and NOT CONTAINS: %w", search.ErrInvalidQuery)
-		}
-		words := splitWords(q.Value)
-		var conditions []string
-		addHit := func(hitWords []string) {
-			idx := len(hits)
-			hitName := fmt.Sprintf("search_hits_%d", idx)
-			if shared != nil {
-				if len(hitWords) == 1 {
-					if sharedIdx, ok := shared.wordIdx[hitWords[0]]; ok {
-						hits = append(hits, rawHit{
-							rawName: fmt.Sprintf("search_shared_raw_%d", sharedIdx),
-							ctxName: fmt.Sprintf("search_shared_ctx_%d", sharedIdx),
-							hitName: hitName,
-							words:   hitWords,
-							shared:  true,
-						})
-						conditions = append(conditions, "search_record.id in(select candidate_id from "+hitName+")")
-						return
-					}
-				} else if sharedIdx, ok := shared.phraseIdx[strings.Join(hitWords, "\x00")]; ok {
-					hits = append(hits, rawHit{
-						rawName: fmt.Sprintf("search_shared_praw_%d", sharedIdx),
-						ctxName: fmt.Sprintf("search_shared_pctx_%d", sharedIdx),
-						hitName: hitName,
-						words:   hitWords,
-						shared:  true,
-					})
-					conditions = append(conditions, "search_record.id in(select candidate_id from "+hitName+")")
-					return
-				}
-			}
-			wordParams := make([]string, len(hitWords))
-			for i, w := range hitWords {
-				*params = append(*params, search.NamedParam{Name: fmt.Sprintf("text_%d", len(*params)), Value: w})
-				wordParams[i] = fmt.Sprintf("$%d", len(*params))
-			}
-			hits = append(hits, rawHit{
-				rawName:    fmt.Sprintf("search_raw_%d", idx),
-				ctxName:    fmt.Sprintf("search_ctx_%d", idx),
-				hitName:    hitName,
-				words:      hitWords,
-				parameters: wordParams,
-			})
-			conditions = append(conditions, "search_record.id in(select candidate_id from "+hitName+")")
-		}
-		if len(words) > 1 && IsQuotedTextQuery(q.Value) {
-			addHit(words)
-		} else {
-			for _, word := range words {
-				addHit([]string{word})
-			}
-		}
-		positivePredicate := "false"
-		if len(conditions) > 0 {
-			positivePredicate = "(" + strings.Join(conditions, " and ") + ")"
-		}
-		if q.FieldOperator == "NOT CONTAINS" {
-			allLeavesIndexed = false
-			hasNegatedText = true
-			negScope := strings.ReplaceAll(fastScope, "search_record.", "search_neg.")
-			negPredicate := strings.ReplaceAll(positivePredicate, "search_record.", "search_neg.")
-			return "not exists(select 1 from search_candidates search_neg where (" + negScope + ") and (" + negPredicate + "))", nil
-		}
-		return positivePredicate, nil
-	}
-	// A selected native child must belong to this candidate's context chain.
-	// Otherwise a text hit in one event/datapoint could combine with a typed
-	// predicate satisfied only by a different sibling.
-	nativeMapper := func(field *search.FieldDefinition, q *search.Query, params *[]search.NamedParam) ([]search.ResolvedExpression, error) {
-		expressions, err := mapper(field, q, params)
-		if err != nil {
-			return nil, err
-		}
-		resolved, err := nativeOwnerHits(signal, expressions, q, params, &hits)
-		if err != nil {
-			return nil, err
-		}
-		for _, e := range resolved {
-			if !strings.HasPrefix(e.ConditionSQL, "search_record.id in(") {
-				allLeavesIndexed = false
-			}
-		}
-		return resolved, nil
-	}
-	_, innerWhere, args, err := search.BuildSearchSQLWithText(node, nativeMapper, textMapper, "", timeParams)
+	plan, ok, err := compileSearchPlan(node, mapper, signal, &hits, &params, opts)
 	if err != nil {
 		return "", "", nil, err
 	}
-	cteBody, candidateWhere := buildCandidatePlan(signal, scope, fastScope, hits, allLeavesIndexed, hasNegatedText, innerWhere)
-	cte := "with " + cteBody
-	if timeCondition != "" {
-		return cte, "(" + candidateWhere + ") and " + timeCondition, args, nil
+	if !ok {
+		cteBody := ""
+		where := "true"
+		if timeCondition != "" {
+			where = timeCondition
+		}
+		return cteBody, where, search.Arguments(params), nil
 	}
-	return cte, candidateWhere, args, nil
+
+	cteBody, candidateWhere := materializeSearchPlan(signal, scope, fastScope, hits, plan)
+	cte := ""
+	if cteBody != "" {
+		cte = "with " + cteBody
+	}
+	if timeCondition != "" {
+		if cte == "" {
+			return "", "(" + candidateWhere + ") and " + timeCondition, search.Arguments(params), nil
+		}
+		return cte, "(" + candidateWhere + ") and " + timeCondition, search.Arguments(params), nil
+	}
+	return cte, candidateWhere, search.Arguments(params), nil
 }
 
 // canUseNativeSearch reports whether signal can evaluate a query directly
 // against flat native tables without sibling pooling or nested view expansion.
-// Logs have no child owners. Metric identity fixes id, name, unit, metric_type,
-// resource attributes, and scope across all received records of a logical
-// metric, so any combination of identity fields with at most one per-record or
-// child condition cannot pool hits across different sibling records,
-// datapoints, or exemplars. Spans store span, resource, and scope on each row,
-// so any combination with at most one event or link child condition cannot pool
-// hits across different child rows.
 func canUseNativeSearch(signal string, node *search.QueryNode) bool {
 	switch signal {
 	case "log":
@@ -401,28 +306,21 @@ func isMetricIdentityField(field *search.FieldDefinition) bool {
 }
 
 func splitWords(value string) []string {
-	parts := splitText.Split(value, -1)
-	words := parts[:0]
-	for _, word := range parts {
-		if word != "" {
-			words = append(words, word)
-		}
-	}
-	return words
+	return texttokens.SplitWords(value)
 }
 
 func intersectedTokenPostingsSQL(tokNames []string, sigFilterSQL string) string {
 	if len(tokNames) == 1 {
-		return `select distinct tp.owner_id as id, tp.owner_kind as kind from search_token_postings tp` +
+		return `select distinct tp.signal, tp.root_id from search_token_postings tp` +
 			` where tp.signal in (` + sigFilterSQL + `) and tp.token_id in (select id from ` + tokNames[0] + `)`
 	}
 	var b strings.Builder
-	b.WriteString(`select distinct tp0.owner_id as id, tp0.owner_kind as kind from search_token_postings tp0`)
+	b.WriteString(`select distinct tp0.signal, tp0.root_id from search_token_postings tp0`)
 	b.WriteString(` where tp0.signal in (` + sigFilterSQL + `) and tp0.token_id in (select id from ` + tokNames[0] + `)`)
 	for i := 1; i < len(tokNames); i++ {
 		alias := fmt.Sprintf("tp%d", i)
-		fmt.Fprintf(&b, ` and tp0.owner_id in (select %s.owner_id from search_token_postings %s where %s.signal in (%s) and %s.token_id in (select id from %s))`,
-			alias, alias, alias, sigFilterSQL, alias, tokNames[i])
+		fmt.Fprintf(&b, ` and exists(select 1 from search_token_postings %s where %s.signal = tp0.signal and %s.root_id = tp0.root_id and %s.token_id in (select id from %s))`,
+			alias, alias, alias, alias, tokNames[i])
 	}
 	return b.String()
 }
@@ -474,65 +372,29 @@ func candidateExtraCols(signal, scope string) string {
 	}
 }
 
-func rootSetMembershipSQL(signal, scope, cteName string, negated bool) (string, string) {
+func rootSetMembershipSQL(signal, scope, cteName string) (string, string) {
 	switch {
 	case signal == "span" && scope == stdSpanScope:
 		proj := "try_cast(split_part(root_key,':',1) as uuid) as root_trace_id, try_cast('0x'||split_part(root_key,':',2) as ubigint) as root_span_id"
-		if negated {
-			return proj, "exists(select 1 from search_owners search_record where search_record.signal='span' and search_record.parent_ref is null and (" + scope + ")) and not exists(select 1 from " + cteName + " search_neg where search_neg.root_trace_id=s.trace_id and search_neg.root_span_id=s.span_id)"
-		}
 		return proj, "(s.trace_id, s.span_id) in(select root_trace_id, root_span_id from " + cteName + ")"
 	case signal == "log" && scope == stdLogScope:
 		proj := "try_cast(root_key as uuid) as root_uuid"
-		if negated {
-			return proj, "exists(select 1 from search_owners search_record where search_record.signal='log' and search_record.parent_ref is null and (" + scope + ")) and not exists(select 1 from " + cteName + " search_neg where search_neg.root_uuid=l.id)"
-		}
 		return proj, "l.id in(select root_uuid from " + cteName + ")"
 	case signal == "metric" && scope == stdMetricScope:
 		proj := "try_cast(root_key as uuid) as root_uuid"
-		if negated {
-			return proj, "exists(select 1 from search_owners search_record where search_record.signal='metric' and search_record.parent_ref is null and (" + scope + ")) and not exists(select 1 from " + cteName + " search_neg where search_neg.root_uuid=s.id)"
-		}
 		return proj, "s.id in(select root_uuid from " + cteName + ")"
 	default:
-		if negated {
-			negScope := strings.ReplaceAll(scope, "search_record.", "search_neg.")
-			return "root_key", "exists(select 1 from search_owners search_record where search_record.signal='" + signal + "' and search_record.parent_ref is null and (" + scope + ")) and not exists(select 1 from " + cteName + " search_neg where " + negScope + ")"
-		}
 		return "root_key", "exists(select 1 from " + cteName + " search_record where " + scope + ")"
 	}
 }
 
-func signalDirectKindFilter(signal string) string {
-	switch signal {
-	case "span":
-		return "kind in(2,3)"
-	case "log":
-		return "kind=4"
-	case "metric":
-		return "kind in(5,6,7)"
-	default:
-		return "kind=8"
+// singleTextSearchSQL resolves a single untargeted text word (or quoted
+// same-owner phrase on owner-exact signals) directly against root-grain
+// search_token_postings without UDF calls or search_owners scans.
+func singleTextSearchSQL(node *search.QueryNode, timeCondition string, timeParams []search.NamedParam, signal string, shared *SharedScope, opts SearchOptions) (string, string, []any, bool) {
+	if opts.SkipAttributeCatalogue {
+		return "", "", nil, false
 	}
-}
-
-func signalRootOwnerFilter(signal string) string {
-	switch signal {
-	case "log":
-		return "o.signal='log'"
-	case "span":
-		return "o.signal='span' and o.parent_ref is null"
-	case "metric":
-		return "o.signal='metric' and o.owner='metric' and o.parent_ref is null"
-	default:
-		return "o.signal='" + signal + "' and o.parent_ref is null"
-	}
-}
-
-// singleTextSearchSQL resolves a single untargeted text word or quoted
-// same-owner phrase directly to distinct matching root keys without
-// materializing per-child candidate IDs.
-func singleTextSearchSQL(node *search.QueryNode, timeCondition string, timeParams []search.NamedParam, signal, scope string, shared *SharedScope) (string, string, []any, bool) {
 	q := singleTextQuery(node)
 	if q == nil || (q.FieldOperator != "CONTAINS" && q.FieldOperator != "NOT CONTAINS") {
 		return "", "", nil, false
@@ -542,30 +404,46 @@ func singleTextSearchSQL(node *search.QueryNode, timeCondition string, timeParam
 	if len(words) == 0 || (len(words) > 1 && !isQuoted) {
 		return "", "", nil, false
 	}
-	params := append([]search.NamedParam(nil), timeParams...)
 
+	switch signal {
+	case "log":
+		// Logs have no child owners, so single words and same-owner quoted phrases
+		// are 100% exact at root+context grain.
+	case "metric", "experiment":
+		// Metrics and experiments are root-exact for single words (CONTAINS / NOT CONTAINS).
+		// Multi-word quoted phrases fall through to filter-then-verify.
+		if len(words) > 1 {
+			return "", "", nil, false
+		}
+	case "span":
+		// Trace-level eligibility is 100% exact at root+context grain for single
+		// positive words. All other span queries fall through to filter-then-verify.
+		if !(opts.TraceLevelEligibility || opts.RootPrefilterOnly) || q.FieldOperator != "CONTAINS" || len(words) > 1 {
+			return "", "", nil, false
+		}
+	default:
+		return "", "", nil, false
+	}
+
+	params := append([]search.NamedParam(nil), timeParams...)
 	rawName := "search_postings_hits"
-	ctxName := "search_matched_ctx"
 	var prefixCTEs []string
 
 	if shared != nil {
 		if len(words) == 1 {
 			if sharedIdx, ok := shared.wordIdx[words[0]]; ok {
 				rawName = fmt.Sprintf("search_shared_raw_%d", sharedIdx)
-				ctxName = fmt.Sprintf("search_shared_ctx_%d", sharedIdx)
 			} else {
 				shared = nil
 			}
 		} else if sharedIdx, ok := shared.phraseIdx[strings.Join(words, "\x00")]; ok {
 			rawName = fmt.Sprintf("search_shared_praw_%d", sharedIdx)
-			ctxName = fmt.Sprintf("search_shared_pctx_%d", sharedIdx)
 		} else {
 			shared = nil
 		}
 	}
 	if shared == nil {
 		sigFilter := SignalFilterSQL([]string{signal})
-		needCtx := signalNeedsContext([]string{signal})
 		tokNames := make([]string, len(words))
 		for i, w := range words {
 			params = append(params, search.NamedParam{Name: fmt.Sprintf("text_%d", len(params)), Value: w})
@@ -575,124 +453,535 @@ func singleTextSearchSQL(node *search.QueryNode, timeCondition string, timeParam
 			prefixCTEs = append(prefixCTEs, tokName+` as materialized (select id from search_tokens where `+TokenPredicateSQL(w, param)+`)`)
 		}
 		prefixCTEs = append(prefixCTEs, `search_postings_hits as materialized (`+intersectedTokenPostingsSQL(tokNames, sigFilter)+`)`)
-		if needCtx {
-			prefixCTEs = append(prefixCTEs,
-				`search_matched_ctx as materialized (select o.owner, o.ref from search_owners o where o.signal='' and o.id in(select id from search_postings_hits where kind in(0,1)))`,
-			)
-		}
 	}
 
-	rootProj, predicate := rootSetMembershipSQL(signal, scope, "search_matched_roots", q.FieldOperator == "NOT CONTAINS")
-	directFilter := signalDirectKindFilter(signal)
-	var rootsUnion string
-	if signal == "experiment" {
-		rootsUnion = `select distinct o.root_key from search_owners o where o.signal='experiment' and o.id in(select id from ` + rawName + ` where ` + directFilter + `)`
-	} else {
-		rootFilter := signalRootOwnerFilter(signal)
-		rootsUnion = `select o.root_key from search_owners o where o.signal='` + signal + `' and o.id in(select id from ` + rawName + ` where ` + directFilter + `)` +
-			` union select o.root_key from search_owners o where ` + rootFilter + ` and o.resource_ref in(select ref from ` + ctxName + ` where owner='resource')` +
-			` union select o.root_key from search_owners o where ` + rootFilter + ` and o.scope_ref in(select ref from ` + ctxName + ` where owner='scope')`
+	predicate := rootContextMatchSQL(signal, rawName)
+	if q.FieldOperator == "NOT CONTAINS" {
+		predicate = "not " + predicate
 	}
-	prefixCTEs = append(prefixCTEs, `search_matched_roots as materialized (select `+rootProj+` from (`+rootsUnion+`) search_root_keys(root_key))`)
 
-	cte := "with " + strings.Join(prefixCTEs, ", ")
+	cte := ""
+	if len(prefixCTEs) > 0 {
+		cte = "with " + strings.Join(prefixCTEs, ", ")
+	}
 	if timeCondition != "" {
 		predicate = "(" + predicate + ") and " + timeCondition
 	}
 	return cte, predicate, search.Arguments(params), true
 }
 
-func appendLocalTokenCTEs(ctes *[]string, signal string, hits []rawHit) {
-	sigFilter := SignalFilterSQL([]string{signal})
-	needCtx := signalNeedsContext([]string{signal})
-	for i, h := range hits {
-		if h.owner != "" {
-			*ctes = append(*ctes, h.rawName+" as materialized ("+h.sql+")")
-			continue
-		}
-		if h.shared {
-			continue
-		}
-		tokNames := make([]string, len(h.words))
-		for j, w := range h.words {
-			tokName := fmt.Sprintf("search_toks_%d_%d", i, j)
-			tokNames[j] = tokName
-			*ctes = append(*ctes, tokName+` as materialized (select id from search_tokens where `+TokenPredicateSQL(w, h.parameters[j])+`)`)
-		}
-		*ctes = append(*ctes,
-			h.rawName+` as materialized (`+intersectedTokenPostingsSQL(tokNames, sigFilter)+`)`,
-		)
-		if needCtx {
-			*ctes = append(*ctes,
-				h.ctxName+` as materialized (select o.owner, o.ref from search_owners o where o.signal='' and o.id in(select id from `+h.rawName+` where kind in(0,1)))`,
-			)
-		}
+func appendAttributeCTEs(ctes *[]string, hits []rawHit) {
+	for _, h := range hits {
+		*ctes = append(*ctes, h.extraCTEs...)
+		*ctes = append(*ctes, h.rawName+" as materialized ("+h.sql+")")
 	}
 }
 
-func buildCandidatePlan(signal, scope, fastScope string, hits []rawHit, allLeavesIndexed, hasNegatedText bool, innerWhere string) (string, string) {
-	extraCols := candidateExtraCols(signal, scope)
+type planKind uint8
+
+const (
+	planConstFalse planKind = iota
+	planConstTrue
+	planRoot
+	planCand
+	planAnd
+	planOr
+)
+
+type planNode struct {
+	kind     planKind
+	sql      string
+	hitName  string
+	children []planNode
+	hasRoot  bool
+	hasCand  bool
+}
+
+func makePlanConst(v bool) planNode {
+	if v {
+		return planNode{kind: planConstTrue}
+	}
+	return planNode{kind: planConstFalse}
+}
+
+func makePlanRoot(sql string) planNode {
+	return planNode{kind: planRoot, sql: sql, hasRoot: true}
+}
+
+func makePlanCand(hitName string) planNode {
+	return planNode{
+		kind:    planCand,
+		hitName: hitName,
+		sql:     "search_record.id in(select candidate_id from " + hitName + ")",
+		hasCand: true,
+	}
+}
+
+func makePlanAnd(children []planNode) planNode {
+	var flat []planNode
+	var hasRoot, hasCand bool
+	for _, c := range children {
+		switch c.kind {
+		case planConstFalse:
+			return makePlanConst(false)
+		case planConstTrue:
+			continue
+		case planAnd:
+			flat = append(flat, c.children...)
+		default:
+			flat = append(flat, c)
+		}
+		hasRoot = hasRoot || c.hasRoot
+		hasCand = hasCand || c.hasCand
+	}
+	if len(flat) == 0 {
+		return makePlanConst(true)
+	}
+	if len(flat) == 1 {
+		return flat[0]
+	}
+	return planNode{kind: planAnd, children: flat, hasRoot: hasRoot, hasCand: hasCand}
+}
+
+func makePlanOr(children []planNode) planNode {
+	var flat []planNode
+	var hasRoot, hasCand bool
+	for _, c := range children {
+		switch c.kind {
+		case planConstTrue:
+			return makePlanConst(true)
+		case planConstFalse:
+			continue
+		case planOr:
+			flat = append(flat, c.children...)
+		default:
+			flat = append(flat, c)
+		}
+		hasRoot = hasRoot || c.hasRoot
+		hasCand = hasCand || c.hasCand
+	}
+	if len(flat) == 0 {
+		return makePlanConst(false)
+	}
+	if len(flat) == 1 {
+		return flat[0]
+	}
+	return planNode{kind: planOr, children: flat, hasRoot: hasRoot, hasCand: hasCand}
+}
+
+func compileSearchPlan(node *search.QueryNode, mapper search.FieldMapper, signal string, hits *[]rawHit, params *[]search.NamedParam, opts SearchOptions) (planNode, bool, error) {
+	if node == nil {
+		return planNode{}, false, nil
+	}
+	switch node.Type {
+	case "condition":
+		if node.Query == nil || node.Query.Field == nil {
+			return planNode{}, false, fmt.Errorf("invalid condition: missing field: %w", search.ErrInvalidQuery)
+		}
+		if node.Query.FieldOperator == "" {
+			return planNode{}, false, fmt.Errorf("invalid condition: missing field or operator: %w", search.ErrInvalidQuery)
+		}
+		if !opts.SkipAttributeCatalogue {
+			catPlan, handled, err := tryCompileCatalogueAttr(signal, node.Query.Field, node.Query, mapper, hits, params)
+			if err != nil {
+				return planNode{}, false, fmt.Errorf("resolve search value: %w", err)
+			}
+			if handled {
+				return catPlan, true, nil
+			}
+		}
+		expressions, err := mapper(node.Query.Field, node.Query, params)
+		if err != nil {
+			return planNode{}, false, fmt.Errorf("resolve search value: %w", err)
+		}
+		resolved, err := nativeOwnerHits(signal, expressions, node.Query, params, hits)
+		if err != nil {
+			return planNode{}, false, fmt.Errorf("resolve search value: %w", err)
+		}
+		var rootParts, candParts []planNode
+		for _, e := range resolved {
+			cond, err := search.BuildOperatorCondition(e, node.Query, params)
+			if err != nil {
+				return planNode{}, false, fmt.Errorf("build operator condition: %w", err)
+			}
+			if strings.HasPrefix(e.ConditionSQL, "search_record.id in(") {
+				hitIdx := len(*hits) - 1
+				if start := strings.Index(e.ConditionSQL, "from "); start >= 0 {
+					hitName := strings.TrimSuffix(e.ConditionSQL[start+5:], ")")
+					candParts = append(candParts, makePlanCand(hitName))
+				} else {
+					candParts = append(candParts, makePlanCand((*hits)[hitIdx].hitName))
+				}
+			} else {
+				rootParts = append(rootParts, makePlanRoot(cond))
+			}
+		}
+		if len(node.Query.Field.UnscopedPath()) > 0 {
+			var all []planNode
+			if len(rootParts) > 0 {
+				all = append(all, makePlanOr(rootParts))
+			}
+			if len(candParts) > 0 {
+				all = append(all, makePlanOr(candParts))
+			}
+			return makePlanOr(all), true, nil
+		}
+		return makePlanAnd(append(rootParts, candParts...)), true, nil
+	case "group":
+		if node.Group == nil {
+			return planNode{}, false, fmt.Errorf("BuildConditions: invalid group: missing group data: %w", search.ErrInvalidQuery)
+		}
+		op := strings.ToUpper(node.Group.LogicalOperator)
+		if op != "AND" && op != "OR" {
+			return planNode{}, false, fmt.Errorf("invalid logical operator %s: %w", node.Group.LogicalOperator, search.ErrInvalidQuery)
+		}
+		var children []planNode
+		for i := range node.Group.Children {
+			child, ok, err := compileSearchPlan(&node.Group.Children[i], mapper, signal, hits, params, opts)
+			if err != nil {
+				return planNode{}, false, fmt.Errorf("BuildConditions: %w", err)
+			}
+			if ok {
+				children = append(children, child)
+			}
+		}
+		if len(children) == 0 {
+			return planNode{}, false, nil
+		}
+		if op == "AND" {
+			return makePlanAnd(children), true, nil
+		}
+		return makePlanOr(children), true, nil
+	default:
+		return planNode{}, false, fmt.Errorf("unknown node type %s: %w", node.Type, search.ErrInvalidQuery)
+	}
+}
+
+func distributeMixedPlan(p planNode) planNode {
+	if !p.hasRoot || !p.hasCand {
+		return p
+	}
+	switch p.kind {
+	case planOr:
+		children := make([]planNode, len(p.children))
+		for i, c := range p.children {
+			children[i] = distributeMixedPlan(c)
+		}
+		return makePlanOr(children)
+	case planAnd:
+		var roots, cands, mixed []planNode
+		for _, c := range p.children {
+			dc := distributeMixedPlan(c)
+			switch {
+			case !dc.hasCand:
+				roots = append(roots, dc)
+			case !dc.hasRoot:
+				cands = append(cands, dc)
+			default:
+				mixed = append(mixed, dc)
+			}
+		}
+		if len(mixed) == 0 {
+			return makePlanAnd(append(roots, cands...))
+		}
+		combos := 1
+		for _, m := range mixed {
+			if m.kind != planOr || combos > 8 {
+				combos = 9
+				break
+			}
+			combos *= len(m.children)
+		}
+		if combos > 8 {
+			return makePlanAnd(append(append(roots, cands...), mixed...))
+		}
+		base := makePlanAnd(cands)
+		expanded := []planNode{base}
+		for _, m := range mixed {
+			next := make([]planNode, 0, len(expanded)*len(m.children))
+			for _, branch := range expanded {
+				for _, opt := range m.children {
+					next = append(next, makePlanAnd([]planNode{branch, opt}))
+				}
+			}
+			expanded = next
+		}
+		distributed := makePlanOr(expanded)
+		if len(roots) == 0 {
+			return distributed
+		}
+		return makePlanAnd(append(roots, distributed))
+	default:
+		return p
+	}
+}
+
+func planNeedsChildScoping(p planNode) bool {
+	var walk func(planNode) bool
+	walk = func(n planNode) bool {
+		switch {
+		case !n.hasCand:
+			return false
+		case !n.hasRoot:
+			return countPlanCandLeaves(n) > 1
+		case n.kind == planOr:
+			for _, c := range n.children {
+				if walk(c) {
+					return true
+				}
+			}
+			return false
+		case n.kind == planAnd:
+			candLeaves := 0
+			for _, c := range n.children {
+				if c.hasRoot && c.hasCand {
+					return true
+				}
+				if !c.hasRoot && c.hasCand {
+					candLeaves += countPlanCandLeaves(c)
+				}
+			}
+			return candLeaves > 1
+		default:
+			return true
+		}
+	}
+	return walk(p)
+}
+
+func countPlanCandLeaves(n planNode) int {
+	if n.kind == planCand {
+		return 1
+	}
+	total := 0
+	for _, c := range n.children {
+		total += countPlanCandLeaves(c)
+	}
+	return total
+}
+
+func collectPlanHitNames(n planNode, dst *[]string, seen map[string]bool) {
+	if n.kind == planCand && n.hitName != "" {
+		if !seen[n.hitName] {
+			seen[n.hitName] = true
+			*dst = append(*dst, n.hitName)
+		}
+		return
+	}
+	for _, c := range n.children {
+		collectPlanHitNames(c, dst, seen)
+	}
+}
+
+func candExprSQL(n planNode) string {
+	switch n.kind {
+	case planConstFalse:
+		return "false"
+	case planConstTrue:
+		return "true"
+	case planRoot, planCand:
+		return n.sql
+	case planAnd, planOr:
+		joiner := " and "
+		if n.kind == planOr {
+			joiner = " or "
+		}
+		parts := make([]string, len(n.children))
+		for i, c := range n.children {
+			parts[i] = candExprSQL(c)
+		}
+		return "(" + strings.Join(parts, joiner) + ")"
+	default:
+		return "false"
+	}
+}
+
+func evalPlanWithCandsFalse(n planNode) planNode {
+	switch n.kind {
+	case planConstFalse, planConstTrue, planRoot:
+		return n
+	case planCand:
+		return makePlanConst(false)
+	case planAnd:
+		children := make([]planNode, len(n.children))
+		for i, c := range n.children {
+			children[i] = evalPlanWithCandsFalse(c)
+		}
+		return makePlanAnd(children)
+	case planOr:
+		children := make([]planNode, len(n.children))
+		for i, c := range n.children {
+			children[i] = evalPlanWithCandsFalse(c)
+		}
+		return makePlanOr(children)
+	default:
+		return makePlanConst(false)
+	}
+}
+
+func materializeSearchPlan(signal, scope, fastScope string, hits []rawHit, rawPlan planNode) (string, string) {
+	plan := distributeMixedPlan(rawPlan)
 	if len(hits) == 0 {
-		cte := "search_candidates as (select id, root_key" + extraCols + " from search_owners where signal='" + signal + "' and parent_ref is null)"
-		return cte, "exists(select 1 from search_candidates search_record where (" + fastScope + ") and (" + innerWhere + "))"
+		return "", renderRootOnly(plan)
 	}
 
+	needChildScoping := planNeedsChildScoping(plan)
 	var ctes []string
-	var fallbackCandidates string
 	switch signal {
 	case "experiment":
-		ctes, fallbackCandidates = buildExperimentCTEs(hits, extraCols)
+		ctes = buildExperimentCTEs(hits)
 	case "log":
-		ctes, fallbackCandidates = buildLogCTEs(hits, extraCols)
+		ctes = buildLogCTEs(hits)
 	case "span":
-		ctes, fallbackCandidates = buildSpanCTEs(hits, extraCols)
+		ctes = buildSpanCTEs(hits, needChildScoping)
 	default:
-		ctes, fallbackCandidates = buildMetricCTEs(hits, extraCols)
+		ctes = buildMetricCTEs(hits)
 	}
 
-	if allLeavesIndexed {
+	candSeq := 0
+	emitPureCand := func(cn planNode) string {
+		matchedName, candName := "search_matched_ids", "search_candidates"
+		if candSeq > 0 {
+			matchedName = fmt.Sprintf("search_matched_ids_%d", candSeq)
+			candName = fmt.Sprintf("search_candidates_%d", candSeq)
+		}
+		candSeq++
+
+		var hitNames []string
+		collectPlanHitNames(cn, &hitNames, map[string]bool{})
+		innerWhere := candExprSQL(cn)
 		var matchedIDsSQL string
 		switch {
-		case innerWhere == "false":
+		case len(hitNames) == 0 || innerWhere == "false":
 			matchedIDsSQL = "select 0::bigint as id where false"
 		case !strings.Contains(innerWhere, " or ") && !strings.Contains(innerWhere, "false"):
-			matchedIDsSQL = "select candidate_id as id from " + hits[0].hitName
-			if len(hits) > 1 {
-				filters := make([]string, 0, len(hits)-1)
-				for _, h := range hits[1:] {
-					filters = append(filters, "candidate_id in(select candidate_id from "+h.hitName+")")
+			matchedIDsSQL = "select candidate_id as id from " + hitNames[0]
+			if len(hitNames) > 1 {
+				filters := make([]string, 0, len(hitNames)-1)
+				for _, h := range hitNames[1:] {
+					filters = append(filters, "candidate_id in(select candidate_id from "+h+")")
 				}
 				matchedIDsSQL += " where " + strings.Join(filters, " and ")
 			}
 		default:
-			hitUnions := make([]string, len(hits))
-			for i, h := range hits {
-				hitUnions[i] = "select candidate_id as id from " + h.hitName
+			hitUnions := make([]string, len(hitNames))
+			for i, h := range hitNames {
+				hitUnions[i] = "select candidate_id as id from " + h
 			}
 			matchedIDsSQL = "select search_record.id from (" + strings.Join(hitUnions, " union ") + ") search_record(id) where " + innerWhere
 		}
-		ctes = append(ctes, "search_matched_ids as materialized ("+matchedIDsSQL+")")
-		rootProj, predicate := rootSetMembershipSQL(signal, scope, "search_candidates", false)
-		ctes = append(ctes, "search_candidates as materialized (select distinct "+rootProj+" from search_owners o where o.signal='"+signal+"' and o.id in(select id from search_matched_ids))")
-		return strings.Join(ctes, ", "), predicate
+		ctes = append(ctes, matchedName+" as materialized ("+matchedIDsSQL+")")
+		rootProj, predicate := rootSetMembershipSQL(signal, scope, candName)
+		ctes = append(ctes, candName+" as materialized (select distinct "+rootProj+" from search_owners o where o.signal='"+signal+"' and o.id in(select id from "+matchedName+"))")
+		return predicate
 	}
 
-	_ = hasNegatedText
-	ctes = append(ctes, "search_candidates as ("+fallbackCandidates+")")
-	return strings.Join(ctes, ", "), "exists(select 1 from search_candidates search_record where (" + fastScope + ") and (" + innerWhere + "))"
+	activeSeq := 0
+	var emitNode func(planNode) string
+	emitNode = func(n planNode) string {
+		switch {
+		case n.kind == planConstFalse:
+			return "false"
+		case n.kind == planConstTrue:
+			return "true"
+		case !n.hasCand:
+			return renderRootOnly(n)
+		case !n.hasRoot:
+			return emitPureCand(n)
+		case n.kind == planOr:
+			var pureCands []planNode
+			var parts []string
+			for _, c := range n.children {
+				if !c.hasRoot && c.hasCand {
+					pureCands = append(pureCands, c)
+					continue
+				}
+				parts = append(parts, emitNode(c))
+			}
+			if len(pureCands) > 0 {
+				parts = append(parts, emitPureCand(makePlanOr(pureCands)))
+			}
+			return "(" + strings.Join(parts, " or ") + ")"
+		case n.kind == planAnd:
+			var roots, cands, mixed []planNode
+			for _, c := range n.children {
+				switch {
+				case !c.hasCand:
+					roots = append(roots, c)
+				case !c.hasRoot:
+					cands = append(cands, c)
+				default:
+					mixed = append(mixed, c)
+				}
+			}
+			var parts []string
+			for _, r := range roots {
+				parts = append(parts, emitNode(r))
+			}
+			if len(mixed) == 0 {
+				if len(cands) > 0 {
+					parts = append(parts, emitPureCand(makePlanAnd(cands)))
+				}
+				return "(" + strings.Join(parts, " and ") + ")"
+			}
+			rest := makePlanAnd(append(cands, mixed...))
+			var hitNames []string
+			collectPlanHitNames(rest, &hitNames, map[string]bool{})
+			hitUnions := make([]string, len(hitNames))
+			for i, h := range hitNames {
+				hitUnions[i] = "select candidate_id from " + h
+			}
+			activeName := fmt.Sprintf("search_active_cands_%d", activeSeq)
+			activeSeq++
+			extraCols := candidateExtraCols(signal, scope)
+			ctes = append(ctes, activeName+" as materialized (select id, root_key"+extraCols+" from search_owners where signal='"+signal+"' and id in("+strings.Join(hitUnions, " union ")+"))")
+			mixedExpr := candExprSQL(rest)
+			activePred := "exists(select 1 from " + activeName + " search_record where (" + fastScope + ") and (" + mixedExpr + "))"
+			zeroRoot := evalPlanWithCandsFalse(rest)
+			if zeroRoot.kind != planConstFalse {
+				activePred = "(" + renderRootOnly(zeroRoot) + " or " + activePred + ")"
+			}
+			parts = append(parts, activePred)
+			return "(" + strings.Join(parts, " and ") + ")"
+		default:
+			return "false"
+		}
+	}
+
+	predicate := emitNode(plan)
+	return strings.Join(ctes, ", "), predicate
 }
 
-func buildExperimentCTEs(hits []rawHit, extraCols string) ([]string, string) {
+func renderRootOnly(n planNode) string {
+	switch n.kind {
+	case planConstFalse:
+		return "false"
+	case planConstTrue:
+		return "true"
+	case planRoot:
+		return n.sql
+	case planAnd, planOr:
+		joiner := " and "
+		if n.kind == planOr {
+			joiner = " or "
+		}
+		parts := make([]string, len(n.children))
+		for i, c := range n.children {
+			parts[i] = renderRootOnly(c)
+		}
+		return "(" + strings.Join(parts, joiner) + ")"
+	default:
+		return "false"
+	}
+}
+
+func buildExperimentCTEs(hits []rawHit) []string {
 	var ctes []string
-	appendLocalTokenCTEs(&ctes, "experiment", hits)
+	appendAttributeCTEs(&ctes, hits)
 
 	rawUnions := make([]string, len(hits))
 	for i, h := range hits {
-		if h.owner == "" {
-			rawUnions[i] = fmt.Sprintf("select id from %s where kind=%d", h.rawName, ownerKindExperiment)
-		} else {
-			rawUnions[i] = "select id from " + h.rawName
-		}
+		rawUnions[i] = "select id from " + h.rawName
 	}
 
 	ctes = append(ctes,
@@ -722,47 +1011,34 @@ func buildExperimentCTEs(hits []rawHit, extraCols string) ([]string, string) {
 		)`,
 	)
 	for _, h := range hits {
-		rawSelect := h.rawName
-		if h.owner == "" {
-			rawSelect = fmt.Sprintf("(select id from %s where kind=%d)", h.rawName, ownerKindExperiment)
-		}
-		ctes = append(ctes, h.hitName+" as (select distinct s.candidate_id from search_scope s join "+rawSelect+" m on m.id=s.owner_id)")
+		ctes = append(ctes, h.hitName+" as (select distinct s.candidate_id from search_scope s join "+h.rawName+" m on m.id=s.owner_id)")
 	}
-	fallback := "select id, root_key" + extraCols + " from search_active_owners" +
-		" union select id, root_key" + extraCols + " from search_owners where signal='experiment' and parent_ref is null"
-	return ctes, fallback
+	return ctes
 }
 
-func buildLogCTEs(hits []rawHit, extraCols string) ([]string, string) {
+func buildLogCTEs(hits []rawHit) []string {
 	var ctes []string
-	appendLocalTokenCTEs(&ctes, "log", hits)
+	appendAttributeCTEs(&ctes, hits)
 	for _, h := range hits {
-		if h.owner == "" {
-			ctes = append(ctes,
-				h.hitName+" as ("+
-					"select id as candidate_id from "+h.rawName+" where kind=4"+
-					" union select o.id as candidate_id from search_owners o where o.signal='log' and o.resource_ref in(select ref from "+h.ctxName+" where owner='resource')"+
-					" union select o.id as candidate_id from search_owners o where o.signal='log' and o.scope_ref in(select ref from "+h.ctxName+" where owner='scope'))",
-			)
-		} else {
-			ctes = append(ctes, h.hitName+" as (select id as candidate_id from "+h.rawName+")")
-		}
+		ctes = append(ctes, h.hitName+" as (select id as candidate_id from "+h.rawName+")")
 	}
-	return ctes, "select id, root_key" + extraCols + " from search_owners where signal='log'"
+	return ctes
 }
 
-func buildSpanCTEs(hits []rawHit, extraCols string) ([]string, string) {
+func buildSpanCTEs(hits []rawHit, needChildScoping bool) []string {
 	var ctes, childUnions []string
-	appendLocalTokenCTEs(&ctes, "span", hits)
-	for _, h := range hits {
-		switch h.owner {
-		case "":
-			childUnions = append(childUnions, fmt.Sprintf("select id from %s where kind=%d", h.rawName, ownerKindSpanChild))
-		case "event", "link":
-			childUnions = append(childUnions, "select id from "+h.rawName)
+	appendAttributeCTEs(&ctes, hits)
+	if needChildScoping {
+		for _, h := range hits {
+			switch h.owner {
+			case "span_any":
+				childUnions = append(childUnions, fmt.Sprintf("select id from %s where kind=%d", h.rawName, ownerKindSpanChild))
+			case "event", "link":
+				childUnions = append(childUnions, "select id from "+h.rawName)
+			}
 		}
 	}
-	needChildren := len(childUnions) > 0
+	needChildren := needChildScoping && len(childUnions) > 0
 	if needChildren {
 		ctes = append(ctes,
 			"search_active_children as materialized (select c.id, c.root_key, c.parent_ref from search_owners c where c.signal='span' and c.parent_ref is not null and c.id in("+strings.Join(childUnions, " union ")+"))",
@@ -770,59 +1046,55 @@ func buildSpanCTEs(hits []rawHit, extraCols string) ([]string, string) {
 		)
 	}
 	for i, h := range hits {
-		if h.owner != "" {
-			ctes = append(ctes, h.hitName+" as (select id as candidate_id from "+h.rawName+")")
+		if h.owner == "span_any" {
+			if !needChildScoping {
+				ctes = append(ctes, h.hitName+" as (select id as candidate_id from "+h.rawName+")")
+				continue
+			}
+			if !needChildren {
+				ctes = append(ctes, h.hitName+" as (select id as candidate_id from "+h.rawName+fmt.Sprintf(" where kind=%d", ownerKindSpan)+")")
+				continue
+			}
+			rootName := fmt.Sprintf("search_roots_%d", i)
+			ctes = append(ctes, rootName+" as materialized ("+fmt.Sprintf("select id from %s where kind=%d", h.rawName, ownerKindSpan)+")")
+			ctes = append(ctes,
+				h.hitName+" as ("+
+					"select id as candidate_id from "+rootName+
+					" union all select candidate_id from ("+
+					fmt.Sprintf("select cc.id as candidate_id from search_child_chains cc where cc.id in(select id from %s where kind=%d)", h.rawName, ownerKindSpanChild)+
+					" union select cc.id as candidate_id from search_child_chains cc where cc.span_owner_id in(select id from "+rootName+")))",
+			)
 			continue
 		}
-		rootName := fmt.Sprintf("search_roots_%d", i)
-		ctes = append(ctes,
-			rootName+" as materialized ("+
-				fmt.Sprintf("select id from %s where kind=%d", h.rawName, ownerKindSpan)+
-				" union select o.id from search_owners o where o.signal='span' and o.parent_ref is null and o.resource_ref in(select ref from "+h.ctxName+" where owner='resource')"+
-				" union select o.id from search_owners o where o.signal='span' and o.parent_ref is null and o.scope_ref in(select ref from "+h.ctxName+" where owner='scope'))",
-		)
-		if !needChildren {
-			ctes = append(ctes, h.hitName+" as (select id as candidate_id from "+rootName+")")
-			continue
-		}
-		ctes = append(ctes,
-			h.hitName+" as ("+
-				"select id as candidate_id from "+rootName+
-				" union all select candidate_id from ("+
-				fmt.Sprintf("select cc.id as candidate_id from search_child_chains cc where cc.id in(select id from %s where kind=%d)", h.rawName, ownerKindSpanChild)+
-				" union select cc.id as candidate_id from search_child_chains cc where cc.span_owner_id in(select id from "+rootName+")))",
-		)
+		ctes = append(ctes, h.hitName+" as (select id as candidate_id from "+h.rawName+")")
 	}
-	candidates := "select id, root_key" + extraCols + " from search_owners where signal='span' and parent_ref is null"
-	if needChildren {
-		candidates += " union all select id, root_key" + extraCols + " from search_active_children"
-	}
-	return ctes, candidates
+	return ctes
 }
 
-func buildMetricCTEs(hits []rawHit, extraCols string) ([]string, string) {
+func buildMetricCTEs(hits []rawHit) []string {
 	var ctes []string
-	appendLocalTokenCTEs(&ctes, "metric", hits)
+	appendAttributeCTEs(&ctes, hits)
 
 	dpSourceAt := make([]string, len(hits))
-	exSourceAt := make([]string, len(hits))
-	var allDPUnions, allExUnions []string
+	var allExUnions []string
 	for i, h := range hits {
 		switch h.owner {
-		case "":
+		case "metric_any":
 			dpSourceAt[i] = fmt.Sprintf("select id from %s where kind=%d", h.rawName, ownerKindDatapoint)
-			exSourceAt[i] = fmt.Sprintf("select id from %s where kind=%d", h.rawName, ownerKindExemplar)
-			allDPUnions = append(allDPUnions, dpSourceAt[i])
-			allExUnions = append(allExUnions, exSourceAt[i])
+			allExUnions = append(allExUnions, fmt.Sprintf("select id from %s where kind=%d", h.rawName, ownerKindExemplar))
 		case "datapoint":
 			dpSourceAt[i] = "select id from " + h.rawName
-			allDPUnions = append(allDPUnions, dpSourceAt[i])
 		case "exemplar":
-			exSourceAt[i] = "select id from " + h.rawName
-			allExUnions = append(allExUnions, exSourceAt[i])
+			allExUnions = append(allExUnions, "select id from "+h.rawName)
 		}
 	}
-	needDatapoints := len(allDPUnions) > 0
+	needDatapoints := false
+	for _, src := range dpSourceAt {
+		if src != "" {
+			needDatapoints = true
+			break
+		}
+	}
 	needExemplars := len(allExUnions) > 0
 	if needExemplars {
 		ctes = append(ctes,
@@ -845,6 +1117,12 @@ func buildMetricCTEs(hits []rawHit, extraCols string) ([]string, string) {
 		switch h.owner {
 		case "exemplar":
 			ctes = append(ctes, h.hitName+" as (select id as candidate_id from "+h.rawName+")")
+		case "metric_any":
+			if !needExemplars {
+				ctes = append(ctes, h.hitName+" as (select id as candidate_id from "+h.rawName+")")
+			} else {
+				ctes = append(ctes, h.hitName+" as (select id as candidate_id from "+h.rawName+" union all select ec.id as candidate_id from search_exemplar_chains ec where ec.dp_id in("+dpSourceAt[i]+"))")
+			}
 		case "datapoint":
 			if !needExemplars {
 				ctes = append(ctes, h.hitName+" as (select id as candidate_id from "+h.rawName+")")
@@ -867,36 +1145,8 @@ func buildMetricCTEs(hits []rawHit, extraCols string) ([]string, string) {
 			}
 			ctes = append(ctes, h.hitName+" as ("+strings.Join(parts, " union all ")+")")
 		default:
-			rootName := fmt.Sprintf("search_roots_%d", i)
-			ctes = append(ctes,
-				rootName+" as materialized ("+
-					fmt.Sprintf("select o.id, o.ref from search_owners o where o.signal='metric' and o.owner='metric' and o.parent_ref is null and o.id in(select id from %s where kind=%d)", h.rawName, ownerKindMetric)+
-					" union select o.id, o.ref from search_owners o where o.signal='metric' and o.owner='metric' and o.parent_ref is null and o.resource_ref in(select ref from "+h.ctxName+" where owner='resource')"+
-					" union select o.id, o.ref from search_owners o where o.signal='metric' and o.owner='metric' and o.parent_ref is null and o.scope_ref in(select ref from "+h.ctxName+" where owner='scope'))",
-			)
-			parts := []string{"select id as candidate_id from " + rootName}
-			otherDPs := otherDPUnion(i)
-			if otherDPs == "" {
-				parts = append(parts, "select id as candidate_id from ("+dpSourceAt[i]+")")
-			} else {
-				parts = append(parts, "select candidate_id from ("+dpSourceAt[i]+" union select d.id from search_owners d where d.signal='metric' and d.owner='datapoint' and d.id in("+otherDPs+") and d.parent_ref in(select ref from "+rootName+")) search_dp(candidate_id)")
-			}
-			if needExemplars {
-				parts = append(parts, "select candidate_id from ("+
-					"select ec.id as candidate_id from search_exemplar_chains ec where ec.id in("+exSourceAt[i]+")"+
-					" union select ec.id as candidate_id from search_exemplar_chains ec where ec.dp_id in("+dpSourceAt[i]+")"+
-					" union select ec.id as candidate_id from search_exemplar_chains ec where ec.rec_ref in(select ref from "+rootName+"))")
-			}
-			ctes = append(ctes, h.hitName+" as ("+strings.Join(parts, " union all ")+")")
+			ctes = append(ctes, h.hitName+" as (select id as candidate_id from "+h.rawName+")")
 		}
 	}
-
-	candidates := []string{"select id, root_key" + extraCols + " from search_owners where signal='metric' and owner='metric' and parent_ref is null"}
-	if needDatapoints {
-		candidates = append(candidates, "select id, root_key"+extraCols+" from search_owners where signal='metric' and owner='datapoint' and id in("+strings.Join(allDPUnions, " union ")+")")
-	}
-	if needExemplars {
-		candidates = append(candidates, "select id, root_key"+extraCols+" from search_exemplar_chains")
-	}
-	return ctes, strings.Join(candidates, " union all ")
+	return ctes
 }
