@@ -41,10 +41,6 @@ const (
 	// db_max_size is unset.
 	defaultMaxSizeOnDisk = 2 << 30 // 2 GB
 
-	// defaultMaxMemoryBytes is the default DuckDB working memory limit applied
-	// when db_max_memory is unset.
-	defaultMaxMemoryBytes = 2 << 30 // 2 GB
-
 	// defaultShutdownTimeout bounds Shutdown when the caller passes a context
 	// without a deadline, such as Collector SIGINT and SIGTERM handling.
 	defaultShutdownTimeout = 10 * time.Second
@@ -147,7 +143,7 @@ func (e *DuckDBExtension) Start(ctx context.Context, _ component.Host) error {
 		return err
 	}
 	if memBytes < 0 {
-		memBytes = defaultMaxMemoryBytes
+		memBytes = settings.DefaultDBMaxMemoryBytes()
 	}
 
 	str, err := store.NewStore(ctx, dbPath, e.logger, store.WithMemoryCap(memBytes))

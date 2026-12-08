@@ -212,7 +212,7 @@ describe('settings-form', () => {
       'Exports viewer traces and metrics (e.g. localhost:4327).'
     )
     expect(SETTING_HELP.dbMaxMemory).toBe(
-      'Caps memory used for queries and ingestion, minimum 128MB.'
+      'Caps memory used for queries and ingestion, minimum 128MB. Defaults to 25% of host RAM (1GB to 8GB).'
     )
 
     expect(
@@ -490,5 +490,38 @@ describe('settings-form', () => {
       validateSettingsDraft({ ...base, blockedKeyPatterns: '(unclosed' })
         .blockedKeyPatterns
     ).toContain('Line 1: invalid regular expression')
+  })
+
+  it('hydrates and resets dynamic host-derived dbMaxMemory defaults cleanly', () => {
+    for (const hostDefault of [
+      { raw: '1GB', value: '1', unit: 'GB' as const },
+      { raw: '1536MB', value: '1536', unit: 'MB' as const },
+      { raw: '4GB', value: '4', unit: 'GB' as const },
+      { raw: '8GB', value: '8', unit: 'GB' as const },
+    ]) {
+      const dynamicDefaults: SettingsValues = {
+        ...DEFAULTS,
+        dbMaxMemory: hostDefault.raw,
+      }
+      const snapshot = makeSnapshot({
+        effective: dynamicDefaults,
+        defaults: dynamicDefaults,
+      })
+      const draft = draftFromSnapshot(snapshot)
+      expect(draft.dbMaxMemory).toBe(hostDefault.value)
+      expect(draft.dbMaxMemoryUnit).toBe(hostDefault.unit)
+      expect(hasNonDefaultValues(draft, dynamicDefaults)).toBe(false)
+      expect(buildSavedPayload(draft, dynamicDefaults)).toEqual({})
+
+      const edited = {
+        ...draft,
+        dbMaxMemory: '2',
+        dbMaxMemoryUnit: 'GB' as const,
+      }
+      expect(hasNonDefaultValues(edited, dynamicDefaults)).toBe(true)
+      expect(buildSavedPayload(edited, dynamicDefaults)).toEqual({
+        dbMaxMemory: '2GB',
+      })
+    }
   })
 })

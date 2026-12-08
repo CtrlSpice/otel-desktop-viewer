@@ -37,7 +37,8 @@ type Config struct {
 
 	// DbMaxMemory caps DuckDB's working memory as a human-readable byte size
 	// (e.g. "512MB", "2GB"). Configured values must be at least 128MB, and an
-	// empty string defaults to 2GB.
+	// empty string defaults to 25% of host RAM clamped between 1GB and 8GB
+	// (2GB fallback if host RAM cannot be queried).
 	DbMaxMemory string `mapstructure:"db_max_memory"`
 
 	// Telemetry controls whether the extension instruments its own operation
