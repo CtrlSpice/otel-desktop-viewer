@@ -2,6 +2,8 @@ package settings
 
 import (
 	"context"
+	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -69,11 +71,11 @@ func TestResolvePrecedenceAndSpecialValues(t *testing.T) {
 	assert.Equal(t, DefaultDBMaxSize, resolved.Effective.DBMaxSize)
 	assert.Equal(t, SourceFlag, resolved.Sources.DBMaxSize)
 
-	// Empty --db-max-memory CLI flag resolves to the default 2GB limit.
+	// Empty --db-max-memory CLI flag resolves to the default limit.
 	emptyMemFlag := Overrides{DBMaxMemory: strPtr("")}
 	resolved, err = Resolve(FileValues{DBMaxMemory: strPtr("512MB")}, emptyMemFlag)
 	require.NoError(t, err)
-	assert.Equal(t, DefaultDBMaxMemory, resolved.Effective.DBMaxMemory)
+	assert.Equal(t, DefaultDBMaxMemory(), resolved.Effective.DBMaxMemory)
 	assert.Equal(t, SourceFlag, resolved.Sources.DBMaxMemory)
 
 	// Minimum dbMaxMemory (128MB) and larger values succeed.
@@ -184,7 +186,8 @@ func TestRestartRequiredFields(t *testing.T) {
 	assert.Empty(t, RestartRequiredFields(defaults, noSources, FileValues{}, FileValues{}))
 
 	// Equivalent byte size units do not require restart.
-	assert.Empty(t, RestartRequiredFields(defaults, noSources, FileValues{}, FileValues{DBMaxSize: strPtr("2048MB"), DBMaxMemory: strPtr("2048MB")}))
+	equivMemory := fmt.Sprintf("%dMB", DefaultDBMaxMemoryBytes()>>20)
+	assert.Empty(t, RestartRequiredFields(defaults, noSources, FileValues{}, FileValues{DBMaxSize: strPtr("2048MB"), DBMaxMemory: strPtr(equivMemory)}))
 
 	// Modifying saved settings marks changed fields, and reverting clears them.
 	edited := FileValues{Host: strPtr("0.0.0.0"), BrowserPort: intPtr(8080)}
@@ -457,4 +460,71 @@ func TestParseDBMaxMemory(t *testing.T) {
 			assert.Equal(t, tc.want, got)
 		})
 	}
+}
+
+func TestDefaultDBMaxMemoryForRAM(t *testing.T) {
+	const (
+		mib = int64(1 << 20)
+		gib = int64(1 << 30)
+	)
+	cases := []struct {
+		name      string
+		totalRAM  uint64
+		wantBytes int64
+		wantText  string
+	}{
+		{name: "unknown zero", totalRAM: 0, wantBytes: 2 * gib, wantText: "2GB"},
+		{name: "tiny 1 byte", totalRAM: 1, wantBytes: 1 * gib, wantText: "1GB"},
+		{name: "tiny 512 MiB", totalRAM: 512 << 20, wantBytes: 1 * gib, wantText: "1GB"},
+		{name: "tiny 2 GiB host", totalRAM: 2 << 30, wantBytes: 1 * gib, wantText: "1GB"},
+		{name: "4 GiB host", totalRAM: 4 << 30, wantBytes: 1 * gib, wantText: "1GB"},
+		{name: "just above 4 GiB rounds to 1 GiB", totalRAM: (4 << 30) + 1, wantBytes: 1 * gib, wantText: "1GB"},
+		{name: "half MiB boundary rounds up", totalRAM: (4 << 30) + (2 << 20), wantBytes: 1025 * mib, wantText: "1025MB"},
+		{name: "6 GiB host", totalRAM: 6 << 30, wantBytes: 1536 * mib, wantText: "1536MB"},
+		{name: "8 GiB host", totalRAM: 8 << 30, wantBytes: 2 * gib, wantText: "2GB"},
+		{name: "12 GiB host", totalRAM: 12 << 30, wantBytes: 3 * gib, wantText: "3GB"},
+		{name: "16 GiB host", totalRAM: 16 << 30, wantBytes: 4 * gib, wantText: "4GB"},
+		{name: "16 GiB Linux MemTotal", totalRAM: (16 << 30) - (128 << 20), wantBytes: 4064 * mib, wantText: "4064MB"},
+		{name: "18 GiB host", totalRAM: 18 << 30, wantBytes: 4608 * mib, wantText: "4608MB"},
+		{name: "24 GiB host", totalRAM: 24 << 30, wantBytes: 6 * gib, wantText: "6GB"},
+		{name: "just below 32 GiB", totalRAM: (32 << 30) - 1, wantBytes: 8 * gib, wantText: "8GB"},
+		{name: "32 GiB host", totalRAM: 32 << 30, wantBytes: 8 * gib, wantText: "8GB"},
+		{name: "64 GiB host", totalRAM: 64 << 30, wantBytes: 8 * gib, wantText: "8GB"},
+		{name: "max uint64", totalRAM: math.MaxUint64, wantBytes: 8 * gib, wantText: "8GB"},
+		{name: "non-binary 10GB", totalRAM: 10_000_000_000, wantBytes: 2384 * mib, wantText: "2384MB"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			assert.Equal(t, tc.wantBytes, DefaultDBMaxMemoryBytesForRAM(tc.totalRAM))
+			assert.Equal(t, tc.wantText, DefaultDBMaxMemoryForRAM(tc.totalRAM))
+			parsed, err := ParseDBMaxMemory(tc.wantText)
+			require.NoError(t, err)
+			assert.Equal(t, tc.wantBytes, parsed)
+		})
+	}
+}
+
+func TestDefaultDBMaxMemoryLiveHost(t *testing.T) {
+	if runtime.GOOS == "darwin" || runtime.GOOS == "linux" || runtime.GOOS == "windows" {
+		total, ok := queryHostMemoryBytes()
+		require.True(t, ok)
+		require.Positive(t, total)
+	}
+
+	gotBytes := DefaultDBMaxMemoryBytes()
+	assert.GreaterOrEqual(t, gotBytes, int64(MinDefaultDBMaxMemoryBytes))
+	assert.LessOrEqual(t, gotBytes, int64(MaxDefaultDBMaxMemoryBytes))
+
+	parsed, err := ParseDBMaxMemory(DefaultDBMaxMemory())
+	require.NoError(t, err)
+	assert.Equal(t, gotBytes, parsed)
+}
+
+func TestFormatByteLimit(t *testing.T) {
+	assert.Equal(t, "0", FormatByteLimit(0))
+	assert.Equal(t, "1MB", FormatByteLimit(1))
+	assert.Equal(t, "1GB", FormatByteLimit(1<<30))
+	assert.Equal(t, "1536MB", FormatByteLimit(1536<<20))
+	assert.Equal(t, "8GB", FormatByteLimit(8<<30))
 }

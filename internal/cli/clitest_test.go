@@ -17,6 +17,8 @@ import (
 
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter"
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/duckdbextension"
+	"github.com/CtrlSpice/otel-desktop-viewer/internal/settings"
+	"github.com/spf13/cobra"
 	"github.com/stretchr/testify/require"
 	"go.opentelemetry.io/collector/component"
 	"go.opentelemetry.io/collector/component/componenttest"
@@ -75,14 +77,15 @@ func testCollectorSettings() otelcol.CollectorSettings {
 }
 
 type cliOptions struct {
-	client       *http.Client
-	now          func() time.Time
-	ctx          context.Context
-	stdin        io.Reader
-	runViewer    runCollectorFunc
-	openURL      openURLFunc
-	settingsPath string
-	mergeErr     bool
+	client             *http.Client
+	now                func() time.Time
+	ctx                context.Context
+	stdin              io.Reader
+	runViewer          runCollectorFunc
+	openURL            openURLFunc
+	settingsPath       string
+	defaultDBMaxMemory string
+	mergeErr           bool
 }
 
 func execCLI(t *testing.T, opts cliOptions, args ...string) (string, string, error) {
@@ -113,7 +116,14 @@ func execCLI(t *testing.T, opts cliOptions, args ...string) (string, string, err
 	if settingsPath == "" {
 		settingsPath = filepath.Join(t.TempDir(), "settings", "settings.json")
 	}
-	cmd := newRootCommand(testCollectorSettings(), client, now, runViewer, openURL, settingsPath)
+	var cmd *cobra.Command
+	if opts.defaultDBMaxMemory != "" {
+		defaults := settings.Defaults()
+		defaults.DBMaxMemory = opts.defaultDBMaxMemory
+		cmd = newRootCommandWithDefaults(testCollectorSettings(), client, now, runViewer, openURL, settingsPath, defaults)
+	} else {
+		cmd = newRootCommand(testCollectorSettings(), client, now, runViewer, openURL, settingsPath)
+	}
 	var out, errBuf bytes.Buffer
 	cmd.SetOut(&out)
 	if opts.mergeErr {
