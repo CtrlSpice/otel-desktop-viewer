@@ -120,7 +120,7 @@ func Defaults() Values {
 		BrowserPort:           8000,
 		OpenBrowser:           true,
 		DBMaxSize:             DefaultDBMaxSize,
-		DBMaxMemory:           DefaultDBMaxMemory,
+		DBMaxMemory:           DefaultDBMaxMemory(),
 		SelfTelemetryEndpoint: "",
 		BlockedKeyPatterns:    []string{},
 		BlockedValues:         []string{},

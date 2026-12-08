@@ -5,16 +5,89 @@ import (
 	"math"
 	"strconv"
 	"strings"
+	"sync"
 )
 
 // DefaultDBMaxSize is the default telemetry store size cap as a human-readable string.
 const DefaultDBMaxSize = "2GB"
 
-// DefaultDBMaxMemory is the default DuckDB memory limit as a human-readable string.
-const DefaultDBMaxMemory = "2GB"
+// FallbackDBMaxMemory is used when host RAM cannot be queried.
+const FallbackDBMaxMemory = "2GB"
+
+// FallbackDBMaxMemoryBytes is the fallback DuckDB memory limit in bytes (2 GiB).
+const FallbackDBMaxMemoryBytes = 2 << 30
+
+// MinDefaultDBMaxMemoryBytes is the minimum auto-sized default DuckDB memory limit (1 GiB).
+const MinDefaultDBMaxMemoryBytes = 1 << 30
+
+// MaxDefaultDBMaxMemoryBytes is the maximum auto-sized default DuckDB memory limit (8 GiB).
+const MaxDefaultDBMaxMemoryBytes = 8 << 30
 
 // MinDBMaxMemoryBytes is the minimum DuckDB memory limit (128MB).
 const MinDBMaxMemoryBytes = 128 << 20
+
+var detectedHostMemoryBytes = sync.OnceValue(func() uint64 {
+	total, ok := queryHostMemoryBytes()
+	if !ok {
+		return 0
+	}
+	return total
+})
+
+// DefaultDBMaxMemoryBytesForRAM returns 25% of totalRAMBytes rounded to the
+// nearest MiB and clamped between 1 GiB and 8 GiB, or 2 GiB when totalRAMBytes is 0.
+func DefaultDBMaxMemoryBytesForRAM(totalRAMBytes uint64) int64 {
+	const (
+		mib           = uint64(1 << 20)
+		minDefaultRAM = 4 * uint64(MinDefaultDBMaxMemoryBytes)
+		maxDefaultRAM = 4 * uint64(MaxDefaultDBMaxMemoryBytes)
+	)
+	if totalRAMBytes == 0 {
+		return FallbackDBMaxMemoryBytes
+	}
+	if totalRAMBytes <= minDefaultRAM {
+		return MinDefaultDBMaxMemoryBytes
+	}
+	if totalRAMBytes >= maxDefaultRAM {
+		return MaxDefaultDBMaxMemoryBytes
+	}
+	quarterMiB := (totalRAMBytes + 2*mib) / (4 * mib)
+	return int64(quarterMiB * mib)
+}
+
+// FormatByteLimit formats a byte count using whole GB or MB units accepted by ParseByteSize.
+func FormatByteLimit(bytes int64) string {
+	const (
+		gib = 1 << 30
+		mib = 1 << 20
+	)
+	if bytes <= 0 {
+		return "0"
+	}
+	if bytes%gib == 0 {
+		return fmt.Sprintf("%dGB", bytes/gib)
+	}
+	mb := (bytes + mib/2) / mib
+	if mb < 1 {
+		mb = 1
+	}
+	return fmt.Sprintf("%dMB", mb)
+}
+
+// DefaultDBMaxMemoryForRAM formats DefaultDBMaxMemoryBytesForRAM as a human-readable string.
+func DefaultDBMaxMemoryForRAM(totalRAMBytes uint64) string {
+	return FormatByteLimit(DefaultDBMaxMemoryBytesForRAM(totalRAMBytes))
+}
+
+// DefaultDBMaxMemoryBytes returns the host-derived default DuckDB memory limit in bytes.
+func DefaultDBMaxMemoryBytes() int64 {
+	return DefaultDBMaxMemoryBytesForRAM(detectedHostMemoryBytes())
+}
+
+// DefaultDBMaxMemory returns the host-derived default DuckDB memory limit as a human-readable string.
+func DefaultDBMaxMemory() string {
+	return DefaultDBMaxMemoryForRAM(detectedHostMemoryBytes())
+}
 
 // ParseDBMaxMemory parses a DuckDB memory limit string ("2GB", "512MB").
 // Values below 128MB (including "0") are rejected, and an empty string

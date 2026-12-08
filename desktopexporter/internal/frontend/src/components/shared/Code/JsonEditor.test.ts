@@ -92,7 +92,7 @@ describe('JsonEditor', () => {
   })
 
   it('keeps raw JSON string escapes and quotes visible', () => {
-    const source = '{"pattern":"curl -d \\\"payload\\\""}'
+    const source = '{"pattern":"curl -d \\"payload\\""}'
     const { container } = render(JsonEditor, { text: source, raw: true })
     expect(container.querySelector('.cm-content')!.textContent).toBe(source)
     expect(container.querySelector('.json-decoded-escape')).toBeNull()

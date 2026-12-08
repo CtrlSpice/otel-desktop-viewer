@@ -24,7 +24,7 @@ describe('query-backed log filters', () => {
   })
 
   it('preserves mixed OR expressions, exact literals and the final limit', () => {
-    const expression = '(body CONTAINS "a\\\"b" OR severityText = "WARN")'
+    const expression = '(body CONTAINS "a\\"b" OR severityText = "WARN")'
     const next = setLogFilter(`${expression} LIMIT 17`, fields, 'service', [
       'worker',
     ])!

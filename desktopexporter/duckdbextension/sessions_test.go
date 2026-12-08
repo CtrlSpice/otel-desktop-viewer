@@ -308,7 +308,8 @@ func TestBuildSettingsManagerIsolation(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, "127.0.0.1", snap.Effective.Host)
 	assert.Equal(t, "0", snap.Effective.DBMaxSize)
-	assert.Equal(t, settings.DefaultDBMaxMemory, snap.Effective.DBMaxMemory)
+	assert.Equal(t, settings.DefaultDBMaxMemory(), snap.Effective.DBMaxMemory)
+	assert.Equal(t, settings.DefaultDBMaxMemoryBytes(), ext.Store().MemoryCap())
 
 	port := 8081
 	snap, err = mgr.Update(ctx, settings.FileValues{BrowserPort: &port})

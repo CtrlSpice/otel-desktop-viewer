@@ -17,6 +17,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/CtrlSpice/otel-desktop-viewer/internal/settings"
 	"github.com/stretchr/testify/require"
 	"go.opentelemetry.io/collector/component"
 	"go.opentelemetry.io/collector/component/componenttest"
@@ -206,7 +207,11 @@ func TestImportCommandPortDiscoveryTablesAndFilePreservation(t *testing.T) {
 		{[]string{"--help"}, "help_root"},
 		{[]string{"import", "--help"}, "help_import"},
 	} {
-		help, _, err := execCLI(t, cliOptions{client: offlineHTTPClient(t)}, tc.args...)
+		opts := cliOptions{client: offlineHTTPClient(t)}
+		if tc.golden == "help_root" {
+			opts.defaultDBMaxMemory = settings.FallbackDBMaxMemory
+		}
+		help, _, err := execCLI(t, opts, tc.args...)
 		require.NoError(t, err)
 		if tc.golden == "help_root" && cliEvalsBuilt {
 			require.Contains(t, help, "COMMANDS")

@@ -40,14 +40,18 @@ func TestCommandHelpSnapshotsGolden(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			started := false
-			out, _, err := execCLI(t, cliOptions{
+			opts := cliOptions{
 				client:   offlineHTTPClient(t),
 				mergeErr: true,
 				runViewer: func(context.Context, otelcol.CollectorSettings) error {
 					started = true
 					return nil
 				},
-			}, tc.args...)
+			}
+			if tc.name == "root" {
+				opts.defaultDBMaxMemory = settings.FallbackDBMaxMemory
+			}
+			out, _, err := execCLI(t, opts, tc.args...)
 			require.NoError(t, err)
 			if tc.name == "root" && cliEvalsBuilt {
 				assert.Contains(t, out, "evals")
@@ -59,6 +63,16 @@ func TestCommandHelpSnapshotsGolden(t *testing.T) {
 			assert.False(t, started)
 		})
 	}
+}
+
+func TestRootHelpDisplaysHostMemoryDefault(t *testing.T) {
+	cmd := newCommand(testCollectorSettings())
+	var out bytes.Buffer
+	cmd.SetOut(&out)
+	cmd.SetErr(&out)
+	cmd.SetArgs([]string{"--help"})
+	require.NoError(t, cmd.Execute())
+	assert.Contains(t, out.String(), "defaults to "+settings.DefaultDBMaxMemory()+", 25% of host RAM from 1GB to 8GB")
 }
 
 func TestSkillsCommandPrintsBundledGuide(t *testing.T) {
@@ -165,7 +179,7 @@ func TestViewerStartupUsesParsedFlagsAndBrowserContext(t *testing.T) {
 		GRPCPort:           4317,
 		BrowserPort:        8000,
 		DBMaxSize:          settings.DefaultDBMaxSize,
-		DBMaxMemory:        settings.DefaultDBMaxMemory,
+		DBMaxMemory:        settings.DefaultDBMaxMemory(),
 		OpenBrowser:        boolVal(false),
 		SettingsFile:       settingsPath,
 		BlockedKeyPatterns: []string{},

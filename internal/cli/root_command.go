@@ -54,7 +54,18 @@ func newRootCommand(
 	openURL openURLFunc,
 	settingsPath string,
 ) *cobra.Command {
-	defaults := settings.Defaults()
+	return newRootCommandWithDefaults(set, client, now, runViewer, openURL, settingsPath, settings.Defaults())
+}
+
+func newRootCommandWithDefaults(
+	set otelcol.CollectorSettings,
+	client *http.Client,
+	now func() time.Time,
+	runViewer runCollectorFunc,
+	openURL openURLFunc,
+	settingsPath string,
+	defaults settings.Values,
+) *cobra.Command {
 	options := collector.ConfigOptions{
 		Host:        defaults.Host,
 		HTTPPort:    defaults.HTTPPort,
@@ -155,7 +166,12 @@ func newRootCommand(
 	root.Flags().BoolVar(&openBrowser, "open-browser", openBrowser, "Open viewer after startup")
 	root.Flags().StringVar(&options.DB, "db", "", "DuckDB file path; omit for managed sessions")
 	root.Flags().StringVar(&options.DBMaxSize, "db-max-size", "", "Maximum telemetry-store size (defaults to 2GB; 0 disables pruning)")
-	root.Flags().StringVar(&options.DBMaxMemory, "db-max-memory", "", "Maximum memory for queries and ingestion, minimum 128MB (defaults to 2GB)")
+	root.Flags().StringVar(
+		&options.DBMaxMemory,
+		"db-max-memory",
+		"",
+		fmt.Sprintf("Maximum memory for queries and ingestion, minimum 128MB (defaults to %s, 25%% of host RAM from 1GB to 8GB)", defaults.DBMaxMemory),
+	)
 	root.Flags().StringVar(&options.SelfTelemetryEndpoint, "self-telemetry-endpoint", "", "Export the viewer's own traces and metrics to this OTLP/gRPC endpoint")
 	root.Flags().StringArrayVar(&options.BlockedKeyPatterns, "redact-key-pattern", nil, "Additional key regex whose value is masked (repeatable)")
 	root.Flags().StringArrayVar(&options.BlockedValues, "redact-value-pattern", nil, "Additional value regex masked in text (repeatable)")
@@ -313,6 +329,10 @@ func writeRootHelp(cmd *cobra.Command, _ []string) {
 }
 
 func writeRootHelpTo(cmd *cobra.Command, writer io.Writer) {
+	dbMaxMemoryHelp := "Maximum memory for queries and ingestion, minimum 128MB (defaults to 25% of host RAM from 1GB to 8GB)"
+	if f := cmd.Flags().Lookup("db-max-memory"); f != nil && f.Usage != "" {
+		dbMaxMemoryHelp = f.Usage
+	}
 	_, _ = fmt.Fprintf(writer, `%s
 
 USAGE
@@ -345,7 +365,7 @@ VIEWER FLAGS
       --open-browser                        Open viewer after startup (default true)
       --db string                           DuckDB file path; omit for managed sessions
       --db-max-size string                  Maximum telemetry-store size (defaults to 2GB; 0 disables pruning)
-      --db-max-memory string                Maximum memory for queries and ingestion, minimum 128MB (defaults to 2GB)
+      --db-max-memory string                %s
       --self-telemetry-endpoint string      Export the viewer's own traces and metrics to this OTLP/gRPC endpoint
       --redact-key-pattern stringArray      Additional key regex whose value is masked (repeatable)
       --redact-value-pattern stringArray    Additional value regex masked in text (repeatable)
@@ -353,7 +373,7 @@ VIEWER FLAGS
 GLOBAL FLAGS
   -h, --help      Help for this command
   -v, --version   Version for %s
-`, cmd.CommandPath())
+`, dbMaxMemoryHelp, cmd.CommandPath())
 }
 
 func writeCommandHelp(cmd *cobra.Command, _ []string) {
