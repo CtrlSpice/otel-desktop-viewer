@@ -22,8 +22,13 @@ func (b unreadEvalBody) Read([]byte) (int, error) {
 func TestPublicBuildHasNoEvalsRoutes(t *testing.T) {
 	s, err := NewServer("localhost:0", 0, nil, zap.NewNop(), nil)
 	require.NoError(t, err)
-	for _, method := range []string{http.MethodGet, http.MethodPost, http.MethodHead} {
-		for _, path := range []string{"/evals", "/evals/example", "/api/evals", "/api/evals/import", "/api/evals/ingest", "/api/evals/experiments", "/api/evals/experiments/example/rows"} {
+	for _, method := range []string{http.MethodGet, http.MethodPost, http.MethodDelete, http.MethodHead} {
+		for _, path := range []string{
+			"/evals", "/evals/example",
+			"/api/evals", "/api/evals/import", "/api/evals/ingest",
+			"/api/evals/runs", "/api/evals/runs/example",
+			"/api/evals/experiments", "/api/evals/experiments/example/rows",
+		} {
 			response := httptest.NewRecorder()
 			s.server.Handler.ServeHTTP(response, httptest.NewRequest(method, path, unreadEvalBody{t}))
 			require.Equal(t, http.StatusNotFound, response.Code, "%s %s", method, path)

@@ -1,0 +1,796 @@
+// @vitest-environment jsdom
+import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { fireEvent, screen, within } from '@testing-library/svelte'
+import EvalCompareTree from './EvalCompareTree.svelte'
+import { renderWithContexts } from '@/test/render-helpers'
+import type {
+  EvalCase,
+  EvalGrade,
+  EvalResult,
+  EvalRunDetail,
+  EvalStep,
+} from '@/types/eval-types'
+
+function makeGrade(overrides: Partial<EvalGrade> = {}): EvalGrade {
+  return {
+    id: 'g-1',
+    sourceGradeID: null,
+    name: 'reward',
+    rawName: 'reward',
+    grader: 'verifier',
+    passed: true,
+    score: 1,
+    explanation: 'Matched expected root cause.',
+    traceID: null,
+    spanID: null,
+    observedTimestamp: null,
+    extras: null,
+    ...overrides,
+  }
+}
+
+function makeStep(overrides: Partial<EvalStep> = {}): EvalStep {
+  return {
+    id: 's-1',
+    sourceStepID: null,
+    ordinal: 0,
+    kind: 'tool',
+    name: 'lookup_order',
+    status: 'ok',
+    errorMessage: null,
+    hasError: false,
+    input: null,
+    output: null,
+    observedTimestamp: null,
+    startTime: null,
+    endTime: null,
+    duration: null,
+    inputTokens: null,
+    outputTokens: null,
+    totalTokens: null,
+    cost: null,
+    costCurrency: null,
+    traceID: null,
+    spanID: null,
+    extras: null,
+    ...overrides,
+  }
+}
+
+function makeResult(overrides: Partial<EvalResult> = {}): EvalResult {
+  return {
+    id: 'res-1',
+    caseID: 'c-1',
+    sourceResultID: null,
+    repeatIndex: null,
+    ordinal: 0,
+    status: 'ok',
+    errorMessage: null,
+    hasError: false,
+    output: { kind: 'string', value: 'fixed pool exhaustion' },
+    observedTimestamp: null,
+    startTime: null,
+    endTime: null,
+    duration: 1_200_000_000n,
+    inputTokens: 800n,
+    outputTokens: 200n,
+    totalTokens: 1_000n,
+    cost: 0.02,
+    costCurrency: 'USD',
+    traceID: '0123456789abcdef0123456789abcdef',
+    spanID: '0123456789abcdef',
+    extras: null,
+    toolCallCount: 1,
+    hasToolError: false,
+    steps: [makeStep()],
+    grades: [makeGrade()],
+    ...overrides,
+  }
+}
+
+function makeCase(overrides: Partial<EvalCase> = {}): EvalCase {
+  return {
+    id: 'c-1',
+    sourceCaseID: null,
+    ordinal: 0,
+    name: 'checkout-500',
+    input: { kind: 'string', value: 'Debug 500 error' },
+    target: { kind: 'string', value: 'pool exhaustion' },
+    metadata: null,
+    hasError: false,
+    toolCallCount: 1,
+    hasToolError: false,
+    results: [makeResult()],
+    ...overrides,
+  }
+}
+
+function makeRun(
+  id: string,
+  name: string,
+  cases: EvalCase[],
+  overrides: Partial<EvalRunDetail> = {}
+): EvalRunDetail {
+  return {
+    id,
+    dataset: 'orca-bench',
+    name,
+    source: 'harbor',
+    sourceEvalID: null,
+    model: 'gpt-5',
+    agent: 'codex-cli',
+    promptVariant: null,
+    observedTimestamp: 1_700_000_000_000_000_000n,
+    startTime: 1_700_000_000_000_000_000n,
+    endTime: 1_700_000_005_000_000_000n,
+    duration: 5_000_000_000n,
+    inputTokens: 1_000n,
+    outputTokens: 500n,
+    totalTokens: 1_500n,
+    cost: 0.05,
+    costCurrency: 'USD',
+    summaryGrades: [],
+    caseCount: cases.length,
+    resultCount: cases.length,
+    repeatCount: null,
+    passedCount: cases.length,
+    failedCount: 0,
+    hasPassRule: true,
+    hasError: false,
+    toolCallCount: 1,
+    hasToolError: false,
+    primaryMetric: { name: 'reward', meanScore: 0.9 },
+    traceID: null,
+    spanID: null,
+    config: null,
+    metadata: null,
+    graders: ['reward', 'accuracy'],
+    comparableRunIDs: [],
+    cases,
+    ...overrides,
+  }
+}
+
+describe('EvalCompareTree', () => {
+  beforeEach(() => {
+    window.localStorage.clear()
+  })
+
+  it('shows the calm prompt when only base is checked', () => {
+    const baseRun = makeRun('run-base', 'gpt-5', [makeCase()])
+    const colors = new Map([['run-base', '#68a5d5']])
+
+    renderWithContexts(EvalCompareTree, {
+      baseRun,
+      targetRuns: [],
+      runColors: colors,
+    })
+
+    expect(
+      screen.getByText(
+        'Select another run on the left to compare against gpt-5'
+      )
+    ).toBeVisible()
+    expect(screen.queryByRole('table')).not.toBeInTheDocument()
+  })
+
+  it('renders 6-column comparison outline tree with 3 levels, live run colours, real picker counts, and visible-case totals', async () => {
+    const baseRun = makeRun('run-base', 'claude-sonnet-4.5', [
+      makeCase({
+        id: 'c-1',
+        name: 'checkout-500-spike',
+        ordinal: 0,
+        metadata: {
+          kind: 'map',
+          value: [
+            {
+              key: 'service',
+              value: { kind: 'string', value: 'checkout-api' },
+            },
+          ],
+        },
+        toolCallCount: 2,
+        results: [
+          makeResult({
+            id: 'r-b-1',
+            caseID: 'c-1',
+            duration: 1_000_000_000n,
+            totalTokens: 1_000n,
+            cost: 0.02,
+            toolCallCount: 2,
+            grades: [
+              makeGrade({ name: 'reward', score: 1, passed: true }),
+              makeGrade({
+                id: 'g-b2',
+                name: 'accuracy',
+                score: 0.9,
+                passed: true,
+              }),
+            ],
+            steps: [],
+          }),
+        ],
+      }),
+      makeCase({
+        id: 'c-2',
+        name: 'cart-timeout',
+        ordinal: 1,
+        metadata: null,
+        toolCallCount: 1,
+        results: [
+          makeResult({
+            id: 'r-b-2',
+            caseID: 'c-2',
+            duration: 2_000_000_000n,
+            totalTokens: 2_000n,
+            cost: 0.04,
+            toolCallCount: 1,
+            grades: [
+              makeGrade({ id: 'g-b3', name: 'reward', score: 1, passed: true }),
+            ],
+            steps: [],
+          }),
+        ],
+      }),
+    ])
+
+    const targetRun = makeRun('run-target', 'gpt-5 + desktop-viewer', [
+      makeCase({
+        id: 'c-1',
+        name: 'checkout-500-spike',
+        ordinal: 0,
+        toolCallCount: 2,
+        hasToolError: true,
+        results: [
+          makeResult({
+            id: 'r-t-1',
+            caseID: 'c-1',
+            duration: 1_500_000_000n,
+            totalTokens: 1_400n,
+            cost: 0.03,
+            toolCallCount: 2,
+            hasToolError: true,
+            grades: [
+              makeGrade({
+                id: 'g-t1',
+                name: 'reward',
+                score: 0,
+                passed: false,
+              }),
+              makeGrade({
+                id: 'g-t2',
+                name: 'accuracy',
+                score: 0.4,
+                passed: false,
+              }),
+            ],
+            steps: [
+              makeStep({
+                id: 's-m1',
+                ordinal: 0,
+                kind: 'model',
+                name: 'gpt-5',
+                duration: 400_000_000n,
+                totalTokens: 900n,
+                cost: 0.02,
+                costCurrency: 'USD',
+              }),
+              makeStep({
+                id: 's-t1',
+                ordinal: 1,
+                kind: 'tool',
+                name: 'search_traces',
+                hasError: true,
+                errorMessage: 'timeout',
+                duration: null,
+              }),
+            ],
+          }),
+        ],
+      }),
+      makeCase({
+        id: 'c-2',
+        name: 'cart-timeout',
+        ordinal: 1,
+        toolCallCount: 1,
+        results: [
+          makeResult({
+            id: 'r-t-2',
+            caseID: 'c-2',
+            duration: 1_800_000_000n,
+            totalTokens: 1_900n,
+            cost: 0.04,
+            toolCallCount: 1,
+            grades: [
+              makeGrade({ id: 'g-t3', name: 'reward', score: 1, passed: true }),
+            ],
+            steps: [],
+          }),
+        ],
+      }),
+    ])
+
+    const colors = new Map([
+      ['run-base', '#68a5d5'],
+      ['run-target', '#caace5'],
+    ])
+
+    renderWithContexts(EvalCompareTree, {
+      baseRun,
+      targetRuns: [targetRun],
+      runColors: colors,
+    })
+
+    const header = screen.getByRole('region', { name: 'Evaluation comparison' })
+    expect(within(header).getByText('orca-bench')).toBeVisible()
+    expect(
+      within(header).getByRole('group', { name: 'Regression navigation' })
+    ).toHaveTextContent('[1/1 regressed]')
+    expect(within(header).queryByText('[2 runs]')).not.toBeInTheDocument()
+    expect(
+      within(header).queryByRole('group', { name: 'Comparison filter' })
+    ).not.toBeInTheDocument()
+    expect(
+      within(header).queryByRole('button', { name: /All/ })
+    ).not.toBeInTheDocument()
+    expect(
+      within(header).queryByRole('button', { name: /Changed/ })
+    ).not.toBeInTheDocument()
+    expect(within(header).queryByText('Swap base')).not.toBeInTheDocument()
+    expect(within(header).queryByText('Compare')).not.toBeInTheDocument()
+    expect(
+      within(header).getByRole('button', { name: 'Collapse all' })
+    ).toBeVisible()
+    expect(
+      within(header).getByRole('button', { name: 'Expand all' })
+    ).toBeVisible()
+
+    // Columns picker button does NOT show [5] count.
+    const colsBtn = within(header).getByRole('button', { name: 'Columns' })
+    expect(colsBtn.textContent?.trim()).toBe('')
+
+    const grid = screen.getByRole('grid', {
+      name: 'Evaluation run comparison',
+    })
+    const columnHeaders = within(grid)
+      .getAllByRole('columnheader')
+      .map(el => el.textContent?.replace(/[↑↓]/g, '').trim())
+    expect(columnHeaders).toEqual([
+      'Test case',
+      'reward',
+      'Duration',
+      'Tool calls',
+      'Tokens',
+      'Cost · USD',
+    ])
+
+    // Depth 0 rows show delta + verdict and signed deltas.
+    const regressedRow = grid.querySelector(
+      'tr[data-eval-compare-row-id="case:c-1"]'
+    )!
+    expect(regressedRow).not.toBeNull()
+    expect(regressedRow.textContent).toContain('-1.00 (Regressed)')
+    expect(regressedRow.textContent).toContain('+500.000 ms')
+    expect(regressedRow.textContent).toContain('+$0.01')
+
+    const unchangedRow = grid.querySelector(
+      'tr[data-eval-compare-row-id="case:c-2"]'
+    )!
+    expect(unchangedRow.textContent).toContain('0.00 (Both pass)')
+
+    // Depth 1 Run child rows show trailing · base and live GraphColorPicker color.
+    const baseChildRow = grid.querySelector(
+      'tr[data-eval-compare-row-id="run:c-1:run-base"]'
+    )!
+    expect(baseChildRow).not.toBeNull()
+    expect(within(baseChildRow as HTMLElement).getByText('· base')).toHaveClass(
+      'text-secondary'
+    )
+    expect(baseChildRow.textContent).not.toContain('base · ')
+    expect(
+      baseChildRow.querySelector('.gutter')?.getAttribute('style')
+    ).toContain('#68a5d5')
+
+    // Expand Depth 2 steps on target run child row.
+    const targetChildRow = grid.querySelector(
+      'tr[data-eval-compare-row-id="run:c-1:run-target"]'
+    )!
+    const stepToggle = within(targetChildRow as HTMLElement).getByRole(
+      'button',
+      { name: 'Expand gpt-5 + desktop-viewer, 2 steps' }
+    )
+    await fireEvent.click(stepToggle)
+
+    const modelStepRow = grid.querySelector(
+      'tr[data-eval-compare-row-id="run:c-1:run-target:res:r-t-1:step:s-m1"]'
+    )!
+    const toolStepRow = grid.querySelector(
+      'tr[data-eval-compare-row-id="run:c-1:run-target:res:r-t-1:step:s-t1"]'
+    )!
+    expect(modelStepRow).not.toBeNull()
+    expect(toolStepRow).not.toBeNull()
+    expect(modelStepRow.querySelectorAll('td')[3]?.textContent?.trim()).toBe('')
+    expect(toolStepRow.querySelectorAll('td')[3]?.textContent?.trim()).toBe('1')
+    expect(
+      toolStepRow.querySelector('.gutter')?.getAttribute('style')
+    ).toContain('var(--color-error)')
+
+    // Totals footer row shows [2 to 1 pass] and summed visible deltas.
+    const totalsRow = within(grid).getByRole('row', {
+      name: 'Totals for shown test cases',
+    })
+    expect(totalsRow.textContent).toContain('[2]')
+    expect(totalsRow.textContent).toContain('-0.50 [2 to 1 pass]')
+
+    // Verify real populated counts in TableColumnsPicker.
+    await fireEvent.click(colsBtn)
+    const picker = screen.getByRole('group', { name: 'Tree columns' })
+    const serviceLabel = within(picker)
+      .getByRole('checkbox', { name: 'test case metadata: service' })
+      .closest('label')!
+    expect(serviceLabel.textContent).toContain('1')
+    const accuracyLabel = within(picker)
+      .getByRole('checkbox', { name: 'graders: accuracy' })
+      .closest('label')!
+    expect(accuracyLabel.textContent).toContain('1')
+  })
+
+  it('renders 3+ runs with [P/N pass], ASCII min to max ranges, and blank Depth 0 metric deltas', () => {
+    const baseRun = makeRun('run-a', 'sonnet', [
+      makeCase({
+        id: 'c-1',
+        name: 'scored-only',
+        results: [
+          makeResult({
+            id: 'r-a',
+            grades: [makeGrade({ name: 'reward', score: 0.2, passed: null })],
+          }),
+        ],
+      }),
+      makeCase({
+        id: 'c-2',
+        name: 'all-pass-case',
+        results: [
+          makeResult({
+            id: 'r-a2',
+            grades: [makeGrade({ name: 'reward', score: 1, passed: true })],
+          }),
+        ],
+      }),
+    ])
+    const runB = makeRun('run-b', 'gpt-5', [
+      makeCase({
+        id: 'c-1',
+        name: 'scored-only',
+        results: [
+          makeResult({
+            id: 'r-b',
+            grades: [makeGrade({ name: 'reward', score: 0.8, passed: null })],
+          }),
+        ],
+      }),
+      makeCase({
+        id: 'c-2',
+        name: 'all-pass-case',
+        results: [
+          makeResult({
+            id: 'r-b2',
+            grades: [makeGrade({ name: 'reward', score: 1, passed: true })],
+          }),
+        ],
+      }),
+    ])
+    const runC = makeRun('run-c', 'flash', [
+      makeCase({
+        id: 'c-1',
+        name: 'scored-only',
+        results: [
+          makeResult({
+            id: 'r-c',
+            grades: [makeGrade({ name: 'reward', score: 0.9, passed: null })],
+          }),
+        ],
+      }),
+      makeCase({
+        id: 'c-2',
+        name: 'all-pass-case',
+        results: [
+          makeResult({
+            id: 'r-c2',
+            grades: [makeGrade({ name: 'reward', score: 1, passed: true })],
+          }),
+        ],
+      }),
+    ])
+
+    const colors = new Map([
+      ['run-a', '#68a5d5'],
+      ['run-b', '#caace5'],
+      ['run-c', '#7bc6c4'],
+    ])
+
+    renderWithContexts(EvalCompareTree, {
+      baseRun,
+      targetRuns: [runB, runC],
+      runColors: colors,
+    })
+
+    const grid = screen.getByRole('grid', {
+      name: 'Evaluation run comparison',
+    })
+    const c1Row = grid.querySelector('tr[data-eval-compare-row-id="case:c-1"]')!
+    const c2Row = grid.querySelector('tr[data-eval-compare-row-id="case:c-2"]')!
+
+    expect(c1Row.textContent).toContain('0.20 to 0.90')
+    expect(c1Row.textContent).not.toContain('–')
+    expect(c2Row.textContent).toContain('1.00 (All pass)')
+
+    // Duration, Tool calls, Tokens, Cost cells on Depth 0 are blank for 3+ runs.
+    const c1Cells = c1Row.querySelectorAll('td')
+    expect(c1Cells[2]?.textContent?.trim()).toBe('')
+    expect(c1Cells[3]?.textContent?.trim()).toBe('')
+    expect(c1Cells[4]?.textContent?.trim()).toBe('')
+    expect(c1Cells[5]?.textContent?.trim()).toBe('')
+
+    const totalsRow = within(grid).getByRole('row', {
+      name: 'Totals for shown test cases',
+    })
+    expect(totalsRow.textContent).toContain('0.60 to 0.95')
+    expect(totalsRow.textContent).not.toContain('–')
+  })
+
+  it('keeps stored run names verbatim with subtle trailing model qualifiers and aligns sourceCaseID without [0 to 0 pass]', () => {
+    const baseRun = makeRun(
+      'run-a',
+      '2026-05-05__04-10-26',
+      [
+        makeCase({
+          id: 'uuid-a-1',
+          sourceCaseID: 'orca-bench/task-1',
+          name: 'task-1',
+          results: [
+            makeResult({
+              id: 'r-a',
+              caseID: 'uuid-a-1',
+              grades: [
+                makeGrade({
+                  id: 'ga-1',
+                  name: 'rca_accuracy',
+                  score: 1,
+                  passed: null,
+                }),
+                makeGrade({
+                  id: 'ga-2',
+                  name: 'reward',
+                  score: 1,
+                  passed: true,
+                }),
+              ],
+              steps: [],
+            }),
+          ],
+        }),
+      ],
+      {
+        model: 'anthropic-claude-4.6-sonnet',
+        graders: ['rca_accuracy', 'reward'],
+      }
+    )
+
+    const emptyView = renderWithContexts(EvalCompareTree, {
+      baseRun,
+      targetRuns: [],
+      runColors: new Map([['run-a', '#68a5d5']]),
+    })
+    expect(
+      screen.getByText(
+        'Select another run on the left to compare against 2026-05-05__04-10-26'
+      )
+    ).toBeVisible()
+    emptyView.unmount()
+
+    const dupRun = makeRun(
+      'run-b',
+      '2026-05-06__05-20-30',
+      [
+        makeCase({
+          id: 'uuid-b-1',
+          sourceCaseID: 'orca-bench/task-1',
+          name: 'task-1',
+          results: [
+            makeResult({
+              id: 'r-b',
+              caseID: 'uuid-b-1',
+              grades: [
+                makeGrade({
+                  id: 'gb-1',
+                  name: 'rca_accuracy',
+                  score: 0,
+                  passed: null,
+                }),
+                makeGrade({
+                  id: 'gb-2',
+                  name: 'reward',
+                  score: 0,
+                  passed: false,
+                }),
+              ],
+              steps: [],
+            }),
+          ],
+        }),
+      ],
+      {
+        model: 'anthropic-claude-4.6-sonnet',
+        graders: ['rca_accuracy', 'reward'],
+      }
+    )
+
+    const sameNameRun = makeRun(
+      'run-c',
+      'gpt-5',
+      [
+        makeCase({
+          id: 'uuid-c-1',
+          sourceCaseID: 'orca-bench/task-1',
+          name: 'task-1',
+          results: [
+            makeResult({
+              id: 'r-c',
+              caseID: 'uuid-c-1',
+              grades: [
+                makeGrade({
+                  id: 'gc-1',
+                  name: 'rca_accuracy',
+                  score: 0.5,
+                  passed: null,
+                }),
+                makeGrade({
+                  id: 'gc-2',
+                  name: 'reward',
+                  score: 1,
+                  passed: true,
+                }),
+              ],
+              steps: [],
+            }),
+          ],
+        }),
+      ],
+      {
+        model: 'gpt-5',
+        graders: ['rca_accuracy', 'reward'],
+      }
+    )
+
+    renderWithContexts(EvalCompareTree, {
+      baseRun,
+      targetRuns: [dupRun, sameNameRun],
+      runColors: new Map([
+        ['run-a', '#68a5d5'],
+        ['run-b', '#caace5'],
+        ['run-c', '#7bc6c4'],
+      ]),
+    })
+
+    const grid = screen.getByRole('grid', {
+      name: 'Evaluation run comparison',
+    })
+    const rows = grid.querySelectorAll('tr[data-eval-compare-row-id^="case:"]')
+    expect(rows).toHaveLength(1)
+
+    const baseRow = grid.querySelector(
+      'tr[data-eval-compare-row-id="run:uuid-a-1:run-a"]'
+    ) as HTMLElement
+    const baseName = within(baseRow).getByText('2026-05-05__04-10-26')
+    const baseModel = within(baseRow).getByText('· anthropic-claude-4.6-sonnet')
+    const baseMarker = within(baseRow).getByText('· base')
+    expect(baseName).toHaveClass('min-w-0', 'truncate')
+    expect(baseModel).toHaveClass('shrink-0', 'eval-compare-tree__model')
+    expect(baseMarker).toHaveClass('shrink-0', 'text-secondary')
+    expect(
+      Boolean(
+        baseName.compareDocumentPosition(baseModel) &
+        Node.DOCUMENT_POSITION_FOLLOWING
+      )
+    ).toBe(true)
+    expect(
+      Boolean(
+        baseModel.compareDocumentPosition(baseMarker) &
+        Node.DOCUMENT_POSITION_FOLLOWING
+      )
+    ).toBe(true)
+
+    const dupRow = grid.querySelector(
+      'tr[data-eval-compare-row-id="run:uuid-a-1:run-b"]'
+    ) as HTMLElement
+    expect(within(dupRow).getByText('2026-05-06__05-20-30')).toBeVisible()
+    expect(
+      within(dupRow).getByText('· anthropic-claude-4.6-sonnet')
+    ).toBeVisible()
+    expect(within(dupRow).queryByText('· base')).toBeNull()
+
+    const sameRow = grid.querySelector(
+      'tr[data-eval-compare-row-id="run:uuid-a-1:run-c"]'
+    ) as HTMLElement
+    expect(within(sameRow).getByText('gpt-5')).toBeVisible()
+    expect(within(sameRow).queryByText('· gpt-5')).toBeNull()
+
+    const totalsRow = within(grid).getByRole('row', {
+      name: 'Totals for shown test cases',
+    })
+    expect(totalsRow.textContent).not.toContain('pass]')
+  })
+
+  it('shows unhydrated stepCount chevrons on Depth-1 runs and requests lazy step hydration with that run case ID', async () => {
+    const baseRun = makeRun('run-base', 'sonnet', [
+      makeCase({
+        id: 'uuid-base-1',
+        sourceCaseID: 'orca-bench/task-1',
+        name: 'task-1',
+        results: [
+          makeResult({
+            id: 'r-b',
+            caseID: 'uuid-base-1',
+            stepCount: 4,
+            steps: [],
+          }),
+        ],
+      }),
+    ])
+    const targetRun = makeRun('run-target', 'deepseek', [
+      makeCase({
+        id: 'uuid-target-1',
+        sourceCaseID: 'orca-bench/task-1',
+        name: 'task-1',
+        results: [
+          makeResult({
+            id: 'r-t',
+            caseID: 'uuid-target-1',
+            stepCount: 7,
+            steps: [],
+          }),
+        ],
+      }),
+    ])
+    const onRequestCaseSteps = vi.fn()
+    const onExpandAllSteps = vi.fn()
+    const onCollapseAllSteps = vi.fn()
+
+    renderWithContexts(EvalCompareTree, {
+      baseRun,
+      targetRuns: [targetRun],
+      runColors: new Map([
+        ['run-base', '#68a5d5'],
+        ['run-target', '#caace5'],
+      ]),
+      onRequestCaseSteps,
+      onExpandAllSteps,
+      onCollapseAllSteps,
+    })
+
+    const grid = screen.getByRole('grid', {
+      name: 'Evaluation run comparison',
+    })
+    const targetRow = grid.querySelector(
+      'tr[data-eval-compare-row-id="run:uuid-base-1:run-target"]'
+    )!
+    const stepToggle = within(targetRow as HTMLElement).getByRole('button', {
+      name: 'Expand deepseek, 7 steps',
+    })
+    await fireEvent.click(stepToggle)
+    expect(onRequestCaseSteps).toHaveBeenCalledWith(
+      'run-target',
+      'uuid-target-1'
+    )
+
+    await fireEvent.click(screen.getByRole('button', { name: 'Expand all' }))
+    expect(onExpandAllSteps).toHaveBeenCalledWith([
+      { runID: 'run-base', caseID: 'uuid-base-1' },
+      { runID: 'run-target', caseID: 'uuid-target-1' },
+    ])
+
+    await fireEvent.click(screen.getByRole('button', { name: 'Collapse all' }))
+    expect(onCollapseAllSteps).toHaveBeenCalled()
+  })
+})

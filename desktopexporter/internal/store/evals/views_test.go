@@ -1,0 +1,555 @@
+//go:build evals
+
+package evals_test
+
+import (
+	"bytes"
+	"context"
+	"database/sql"
+	"encoding/json"
+	"math"
+	"testing"
+
+	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store"
+	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/arrowread"
+	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/evals"
+	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/ingest"
+	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/search"
+	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/timerange"
+	"github.com/apache/arrow-go/v18/arrow"
+	"github.com/apache/arrow-go/v18/arrow/array"
+	"github.com/apache/arrow-go/v18/arrow/ipc"
+	pv "github.com/apache/arrow-go/v18/parquet/variant"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	"go.uber.org/zap"
+)
+
+func readArrowSingleBatch(t *testing.T, res *arrowread.Result) arrow.RecordBatch {
+	t.Helper()
+	var buf bytes.Buffer
+	require.NoError(t, res.Write(t.Context(), &buf))
+	data := buf.Bytes()
+	require.True(t, bytes.HasSuffix(data, []byte{255, 255, 255, 255, 0, 0, 0, 0}))
+	reader, err := ipc.NewReader(bytes.NewReader(data))
+	require.NoError(t, err)
+	defer reader.Release()
+	if res.NumRows() == 0 {
+		require.False(t, reader.Next())
+		require.NoError(t, reader.Err())
+		return nil
+	}
+	require.True(t, reader.Next())
+	rec := reader.RecordBatch()
+	rec.Retain()
+	t.Cleanup(rec.Release)
+	return rec
+}
+
+func decodeArrowVariant(t *testing.T, col arrow.Array, row int) (pv.Value, bool) {
+	t.Helper()
+	if col.IsNull(row) {
+		return pv.NullValue, false
+	}
+	if ext, ok := col.(array.ExtensionArray); ok {
+		col = ext.Storage()
+	}
+	st := col.(*array.Struct)
+	val, err := pv.New(st.Field(0).(*array.Binary).Value(row), st.Field(1).(*array.Binary).Value(row))
+	require.NoError(t, err)
+	return val, true
+}
+
+func TestSearchRunSummariesRunViewCaseAndStepArrowAndJSON(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	st, err := store.NewStore(ctx, "", zap.NewNop())
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, st.Close()) })
+
+	negZero := math.Copysign(0, -1)
+
+	run1Batch := evals.ExperimentBatch{
+		Evaluation:        "orca-bench-rca",
+		Name:              "gpt-5 + viewer",
+		Source:            "harbor",
+		SourceEvalID:      ptr("job-1"),
+		SourcePath:        ptr("/runs/job-1"),
+		Model:             ptr("gpt-5"),
+		Agent:             ptr("codex-cli"),
+		Config:            evals.MapValue(map[string]evals.Value{"temperature": evals.Float64Value(0)}),
+		Metadata:          evals.MapValue(map[string]evals.Value{"env": evals.StringValue("ci")}),
+		ObservedTimestamp: 1_700_000_200_000_000_000,
+		StartTime:         ptr(uint64(1_700_000_100_000_000_000)),
+		EndTime:           ptr(uint64(1_700_000_200_000_000_000)),
+		CostCurrency:      ptr("USD"),
+		SummaryGrades: []evals.GradeInput{
+			{Name: ptr("mean_reward"), Score: ptr(0.5), Passed: ptr(false), Extras: evals.MapValue(map[string]evals.Value{"neg_zero": evals.Float64Value(negZero)})},
+		},
+		Results: []evals.ResultInput{
+			{
+				Case: evals.CaseInput{
+					SourceCaseID: ptr("checkout-500"),
+					Ordinal:      ptr(uint64(0)),
+					Name:         ptr("checkout-500-spike"),
+					Input:        evals.StringValue("Investigate checkout 500s with long payload"),
+					Target:       evals.StringValue("pool exhaustion"),
+					Metadata:     evals.MapValue(map[string]evals.Value{"service": evals.StringValue("checkout-api")}),
+				},
+				SourceResultID: ptr("res-1"),
+				RepeatIndex:    ptr(uint64(0)),
+				Ordinal:        ptr(uint64(0)),
+				Status:         ptr("passed"),
+				Output:         evals.MapValue(map[string]evals.Value{"answer": evals.StringValue("pool leaked"), "confidence": evals.Float64Value(0.875)}),
+				Extras:         evals.MapValue(map[string]evals.Value{"cache_tokens": evals.Int64Value(300), "reasoning_tokens": evals.Int64Value(45)}),
+				Duration:       ptr(uint64(5_000_000_000)),
+				InputTokens:    ptr(uint64(1000)),
+				OutputTokens:   ptr(uint64(250)),
+				Cost:           ptr(0.05),
+				CostCurrency:   ptr("USD"),
+				Grades: []evals.GradeInput{
+					{Name: ptr("reward"), Score: ptr(1.0), Passed: ptr(true), Explanation: ptr("Exact match.")},
+				},
+				Steps: []evals.StepInput{
+					{
+						SourceStepID: ptr("step-model-1"),
+						Ordinal:      ptr(uint64(0)),
+						Kind:         ptr("model"),
+						Name:         ptr("gpt-5"),
+						Status:       ptr("ok"),
+						Input:        evals.NullValue(),
+						Output:       evals.StringValue("checking logs"),
+						Duration:     ptr(uint64(2_000_000_000)),
+						InputTokens:  ptr(uint64(500)),
+						OutputTokens: ptr(uint64(100)),
+						Extras:       evals.MapValue(map[string]evals.Value{"cached_tokens": evals.Int64Value(120), "reasoning_tokens": evals.Int64Value(45)}),
+					},
+					{
+						SourceStepID: ptr("step-tool-1"),
+						Ordinal:      ptr(uint64(1)),
+						Kind:         ptr("tool"),
+						Name:         ptr("search_traces"),
+						Status:       ptr("ok"),
+						Input:        evals.MapValue(map[string]evals.Value{"service": evals.StringValue("checkout-api")}),
+						Output:       evals.StringValue("2 traces"),
+						Duration:     ptr(uint64(1_000_000_000)),
+					},
+				},
+			},
+			{
+				Case: evals.CaseInput{
+					SourceCaseID: ptr("dns-timeout"),
+					Ordinal:      ptr(uint64(1)),
+					Name:         ptr("coredns-drop"),
+					Input:        evals.StringValue("Diagnose CoreDNS drop"),
+				},
+				SourceResultID: ptr("res-2"),
+				RepeatIndex:    ptr(uint64(0)),
+				Ordinal:        ptr(uint64(1)),
+				Status:         ptr("error"),
+				ErrorMessage:   ptr("timed out"),
+				Duration:       ptr(uint64(8_000_000_000)),
+				Grades: []evals.GradeInput{
+					{Name: ptr("reward"), Score: ptr(0.0), Passed: ptr(false)},
+				},
+			},
+		},
+	}
+	run1Out, err := evals.IngestExperiment(ctx, st, run1Batch, nil)
+	require.NoError(t, err)
+	run1ID := ingest.FormatUUID(run1Out.ExperimentID)
+
+	// Second comparable run sharing checkout-500 + third 0-case summary-only run with empty summaryGrades/cases.
+	run2Batch := evals.ExperimentBatch{
+		Evaluation:        "orca-bench-rca",
+		Name:              "claude-sonnet-4",
+		Source:            "harbor",
+		SourceEvalID:      ptr("job-2"),
+		Model:             ptr("claude-sonnet-4"),
+		Agent:             ptr("claude-code"),
+		ObservedTimestamp: 1_700_000_300_000_000_000,
+		StartTime:         ptr(uint64(1_700_000_250_000_000_000)),
+		Results: []evals.ResultInput{
+			{
+				Case: evals.CaseInput{
+					SourceCaseID: ptr("checkout-500"),
+					Ordinal:      ptr(uint64(0)),
+					Name:         ptr("checkout-500-spike"),
+					Input:        evals.StringValue("Investigate checkout 500s with long payload"),
+					Target:       evals.StringValue("pool exhaustion"),
+				},
+				SourceResultID: ptr("res-1"),
+				Status:         ptr("failed"),
+				ErrorMessage:   ptr("wrong hypothesis"),
+				Output:         evals.StringValue("bad root cause"),
+				Grades: []evals.GradeInput{
+					{Name: ptr("reward"), Score: ptr(0.0), Passed: ptr(false), Explanation: ptr("Missed pool leak.")},
+				},
+			},
+		},
+	}
+	run2Out, err := evals.IngestExperiment(ctx, st, run2Batch, nil)
+	require.NoError(t, err)
+	run2ID := ingest.FormatUUID(run2Out.ExperimentID)
+
+	emptyBatch := evals.ExperimentBatch{
+		Evaluation:        "empty-bench",
+		Name:              "summary-no-cases",
+		Source:            "parquet",
+		SourceEvalID:      ptr("empty-1"),
+		Model:             ptr("o3-mini"),
+		ObservedTimestamp: 1_700_000_050_000_000_000,
+	}
+	emptyOut, err := evals.IngestExperiment(ctx, st, emptyBatch, nil)
+	require.NoError(t, err)
+	emptyID := ingest.FormatUUID(emptyOut.ExperimentID)
+
+	require.NoError(t, st.WithDBRead(func(db *sql.DB) error {
+		// 1. SearchRunSummaries JSON + Arrow.
+		opts := evals.SearchRunSummariesOptions{}
+		jsonRaw, jErr := evals.SearchRunSummariesJSON(ctx, db, opts)
+		require.NoError(t, jErr)
+		var jsonSummaries []map[string]any
+		require.NoError(t, json.Unmarshal(jsonRaw, &jsonSummaries))
+		require.Len(t, jsonSummaries, 3)
+		assert.Equal(t, run2ID, jsonSummaries[0]["id"])
+		assert.Equal(t, run1ID, jsonSummaries[1]["id"])
+		assert.Equal(t, emptyID, jsonSummaries[2]["id"])
+		assert.Equal(t, "/runs/job-1", jsonSummaries[1]["sourcePath"])
+		assert.EqualValues(t, 1, jsonSummaries[1]["errorCount"])
+		assert.InDelta(t, 0.5, jsonSummaries[1]["passRate"], 1e-6)
+		assert.Nil(t, jsonSummaries[2]["passRate"])
+
+		arrowRes, aErr := evals.SearchRunSummariesArrow(ctx, db, opts)
+		require.NoError(t, aErr)
+		defer arrowRes.Close()
+		assert.Equal(t, int64(3), arrowRes.NumRows())
+		rec := readArrowSingleBatch(t, arrowRes)
+		idCol := rec.Column(rec.Schema().FieldIndices("id")[0]).(*array.String)
+		assert.Equal(t, run2ID, idCol.Value(0))
+		assert.Equal(t, run1ID, idCol.Value(1))
+		assert.Equal(t, emptyID, idCol.Value(2))
+
+		// Verify Arrow search with time bounds, dataset, limit, and text query matching 0 rows still yields valid typed schema.
+		emptyRes, eErr := evals.SearchRunSummariesArrow(ctx, db, evals.SearchRunSummariesOptions{
+			Criteria: map[string]any{
+				"type":  "text",
+				"query": map[string]any{"fieldOperator": "CONTAINS", "value": "no_such_token_xyz"},
+			},
+		})
+		require.NoError(t, eErr)
+		defer emptyRes.Close()
+		assert.Zero(t, emptyRes.NumRows())
+		_ = readArrowSingleBatch(t, emptyRes)
+
+		// Time bound + sort + dataset filter.
+		startBound := uint64(1_700_000_090_000_000_000)
+		endBound := uint64(1_700_000_210_000_000_000)
+		filteredRaw, fErr := evals.SearchRunSummariesJSON(ctx, db, evals.SearchRunSummariesOptions{
+			TimeRange: timerange.TimeRange{Start: &startBound, End: &endBound},
+			Datasets:  []string{"orca-bench-rca"},
+			Options:   search.ResultOptions{Sort: &search.Sort{Field: "duration", Direction: "desc"}},
+		})
+		require.NoError(t, fErr)
+		var filtered []map[string]any
+		require.NoError(t, json.Unmarshal(filteredRaw, &filtered))
+		require.Len(t, filtered, 1)
+		assert.Equal(t, run1ID, filtered[0]["id"])
+
+		// 2. GetRunView Arrow + JSON (both populated run and 0-case empty run).
+		viewArrow, vErr := evals.GetRunViewArrow(ctx, db, run1ID)
+		require.NoError(t, vErr)
+		defer viewArrow.Close()
+		require.Equal(t, int64(1), viewArrow.NumRows())
+		viewRec := readArrowSingleBatch(t, viewArrow)
+		compList := viewRec.Column(viewRec.Schema().FieldIndices("comparableRunIDs")[0]).(*array.List)
+		compStr := compList.ListValues().(*array.String)
+		require.Equal(t, 1, compStr.Len())
+		assert.Equal(t, run2ID, compStr.Value(0))
+
+		// Empty 0-case run preserves full nested Arrow list types cleanly.
+		emptyViewArrow, evErr := evals.GetRunViewArrow(ctx, db, emptyID)
+		require.NoError(t, evErr)
+		defer emptyViewArrow.Close()
+		require.Equal(t, int64(1), emptyViewArrow.NumRows())
+		_ = readArrowSingleBatch(t, emptyViewArrow)
+
+		viewJSON, vjErr := evals.GetRunViewJSON(ctx, db, run1ID)
+		require.NoError(t, vjErr)
+		var viewDoc struct {
+			Run struct {
+				ID         string `json:"id"`
+				SourcePath string `json:"sourcePath"`
+			} `json:"run"`
+			Cases []struct {
+				ID           string          `json:"id"`
+				HasInput     bool            `json:"hasInput"`
+				InputPreview *string         `json:"inputPreview"`
+				Metadata     json.RawMessage `json:"metadata"`
+			} `json:"cases"`
+			Results []struct {
+				ID              string  `json:"id"`
+				CacheTokens     *string `json:"cacheTokens"`
+				ReasoningTokens *string `json:"reasoningTokens"`
+				StepCount       int64   `json:"stepCount"`
+			} `json:"results"`
+			Grades []map[string]any `json:"grades"`
+			Steps  []struct {
+				ID            string `json:"id"`
+				ToolCallCount int    `json:"toolCallCount"`
+			} `json:"steps"`
+		}
+		require.NoError(t, json.Unmarshal(viewJSON, &viewDoc))
+		assert.Equal(t, run1ID, viewDoc.Run.ID)
+		assert.Equal(t, "/runs/job-1", viewDoc.Run.SourcePath)
+		require.Len(t, viewDoc.Cases, 2)
+		assert.True(t, viewDoc.Cases[0].HasInput)
+		require.NotNil(t, viewDoc.Cases[0].InputPreview)
+		assert.Contains(t, *viewDoc.Cases[0].InputPreview, "Investigate checkout 500s")
+		require.Len(t, viewDoc.Results, 2)
+		assert.Equal(t, int64(2), viewDoc.Results[0].StepCount)
+		assert.Zero(t, viewDoc.Results[1].StepCount)
+		assert.Empty(t, viewDoc.Steps)
+		require.NotNil(t, viewDoc.Results[0].CacheTokens)
+		assert.Equal(t, "300", *viewDoc.Results[0].CacheTokens)
+		require.NotNil(t, viewDoc.Results[0].ReasoningTokens)
+		assert.Equal(t, "45", *viewDoc.Results[0].ReasoningTokens)
+		// Ensure heavy explanation is omitted from compact grades in runView.
+		assert.NotContains(t, viewDoc.Grades[0], "explanation")
+
+		// 3. GetCase Arrow + JSON across multiple runs (one present, one tested, plus Variant null vs SQL null).
+		caseID := viewDoc.Cases[0].ID
+		dnsCaseID := viewDoc.Cases[1].ID
+
+		caseArrow, cErr := evals.GetCaseArrow(ctx, db, []string{run1ID, run2ID}, "checkout-500")
+		require.NoError(t, cErr)
+		defer caseArrow.Close()
+		require.Equal(t, int64(1), caseArrow.NumRows())
+		caseRec := readArrowSingleBatch(t, caseArrow)
+		runsCol := caseRec.Column(caseRec.Schema().FieldIndices("runs")[0]).(*array.List).ListValues().(*array.Struct)
+		require.Equal(t, 2, runsCol.Len())
+
+		caseJSON, cjErr := evals.GetCaseJSON(ctx, db, []string{run1ID, run2ID}, caseID)
+		require.NoError(t, cjErr)
+		var caseDoc struct {
+			Case struct {
+				ID     string          `json:"id"`
+				Input  json.RawMessage `json:"input"`
+				Target json.RawMessage `json:"target"`
+			} `json:"case"`
+			Runs []struct {
+				RunID     string `json:"runID"`
+				CaseFound bool   `json:"caseFound"`
+			} `json:"runs"`
+			Results []struct {
+				RunID  string          `json:"runID"`
+				Output json.RawMessage `json:"output"`
+			} `json:"results"`
+			Grades []struct {
+				Explanation *string `json:"explanation"`
+			} `json:"grades"`
+			Steps []struct {
+				ID            string `json:"id"`
+				ToolCallCount int    `json:"toolCallCount"`
+			} `json:"steps"`
+		}
+		require.NoError(t, json.Unmarshal(caseJSON, &caseDoc))
+		assert.Equal(t, caseID, caseDoc.Case.ID)
+		require.Len(t, caseDoc.Runs, 2)
+		assert.True(t, caseDoc.Runs[0].CaseFound)
+		assert.True(t, caseDoc.Runs[1].CaseFound)
+		require.Len(t, caseDoc.Results, 2)
+		require.Len(t, caseDoc.Grades, 2)
+		require.Len(t, caseDoc.Steps, 2)
+		require.NotNil(t, caseDoc.Grades[0].Explanation)
+		assert.Equal(t, "Exact match.", *caseDoc.Grades[0].Explanation)
+
+		// Compare dns-timeout present in run1 only: run2 reports caseFound=false.
+		partialJSON, pErr := evals.GetCaseJSON(ctx, db, []string{run1ID, run2ID}, dnsCaseID)
+		require.NoError(t, pErr)
+		var partialDoc struct {
+			Runs []struct {
+				CaseFound bool `json:"caseFound"`
+			} `json:"runs"`
+		}
+		require.NoError(t, json.Unmarshal(partialJSON, &partialDoc))
+		require.Len(t, partialDoc.Runs, 2)
+		assert.True(t, partialDoc.Runs[0].CaseFound)
+		assert.False(t, partialDoc.Runs[1].CaseFound)
+
+		// 4. GetStep Arrow (explicit NullValue exports as Arrow NULL variant while non-empty Variant decodes via pv.Value).
+		modelStepID := caseDoc.Steps[0].ID
+		stepArrow, sErr := evals.GetStepArrow(ctx, db, modelStepID, &run1ID)
+		require.NoError(t, sErr)
+		defer stepArrow.Close()
+		require.Equal(t, int64(1), stepArrow.NumRows())
+		stepRec := readArrowSingleBatch(t, stepArrow)
+		outVal, outRecorded := decodeArrowVariant(t, stepRec.Column(stepRec.Schema().FieldIndices("output")[0]), 0)
+		require.True(t, outRecorded)
+		assert.Equal(t, pv.String, outVal.Type())
+		assert.Equal(t, "checking logs", outVal.Value())
+		cacheCol := stepRec.Column(stepRec.Schema().FieldIndices("cacheTokens")[0])
+		require.False(t, cacheCol.IsNull(0))
+
+		// GetStep without runID succeeds when unique.
+		stepArrowNoRun, sErr := evals.GetStepArrow(ctx, db, modelStepID, nil)
+		require.NoError(t, sErr)
+		stepArrowNoRun.Close()
+
+		// GetStepSummaries finds exactly 1 match.
+		sumRaw, matchCount, sumErr := evals.GetStepSummaries(ctx, db, modelStepID, 25)
+		require.NoError(t, sumErr)
+		assert.Equal(t, int64(1), matchCount)
+		assert.Contains(t, string(sumRaw), modelStepID)
+
+		stepRaw, stjErr := evals.GetStepJSON(ctx, db, run1ID, modelStepID)
+		require.NoError(t, stjErr)
+		require.NotNil(t, stepRaw)
+		var stepDoc map[string]any
+		require.NoError(t, json.Unmarshal(stepRaw, &stepDoc))
+		assert.Equal(t, modelStepID, stepDoc["id"])
+		assert.Equal(t, "120", stepDoc["cacheTokens"])
+		assert.Equal(t, map[string]any{"kind": "empty", "value": nil}, stepDoc["input"])
+
+		// Validation and not-found sentinel errors.
+		_, badRunErr := evals.GetRunViewJSON(ctx, db, "not-a-uuid")
+		require.ErrorIs(t, badRunErr, evals.ErrInvalidRunID)
+		_, missingRunErr := evals.GetRunViewJSON(ctx, db, "00000000-0000-0000-0000-000000000099")
+		require.ErrorIs(t, missingRunErr, evals.ErrRunNotFound)
+		_, missingCaseErr := evals.GetCaseJSON(ctx, db, []string{run1ID}, "missing-case")
+		require.ErrorIs(t, missingCaseErr, evals.ErrCaseNotFound)
+		_, badStepErr := evals.GetStepArrow(ctx, db, "bad-step-id", nil)
+		require.ErrorIs(t, badStepErr, evals.ErrInvalidStepID)
+		_, missingStepErr := evals.GetStepArrow(ctx, db, "00000000-0000-0000-0000-000000000099", &run1ID)
+		require.ErrorIs(t, missingStepErr, evals.ErrStepNotFound)
+		return nil
+	}))
+}
+
+func TestGetRunViewAndGetCaseMatchBySourceCaseIDAcrossDistinctCaseUUIDs(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	st, err := store.NewStore(ctx, "", zap.NewNop())
+	require.NoError(t, err)
+	defer st.Close()
+
+	baseOut, err := evals.IngestExperiment(ctx, st, evals.ExperimentBatch{
+		Evaluation:        "orca-bench/orca-bench",
+		Name:              "2026-05-05__04-10-26",
+		Source:            "harbor",
+		SourceEvalID:      ptr("job-a"),
+		Model:             ptr("anthropic-claude-4.6-sonnet"),
+		ObservedTimestamp: 1_700_000_100_000_000_000,
+		Results: []evals.ResultInput{
+			{
+				Case: evals.CaseInput{
+					SourceCaseID: ptr("orca-bench/003c01ccc301d321"),
+					Name:         ptr("003c01ccc301d321"),
+					Input:        evals.StringValue("agent@54bffaf294cc:/app$"),
+				},
+				SourceResultID: ptr("res-a"),
+				Status:         ptr("completed"),
+				Output:         evals.StringValue("sonnet output"),
+				Grades: []evals.GradeInput{
+					{Name: ptr("rca_accuracy"), Score: ptr(1.0)},
+				},
+			},
+		},
+	}, nil)
+	require.NoError(t, err)
+	baseRunID := ingest.FormatUUID(baseOut.ExperimentID)
+
+	targetOut, err := evals.IngestExperiment(ctx, st, evals.ExperimentBatch{
+		Evaluation:        "orca-bench/orca-bench",
+		Name:              "2026-05-05__05-47-59",
+		Source:            "harbor",
+		SourceEvalID:      ptr("job-b"),
+		Model:             ptr("deepseek-v4-pro"),
+		ObservedTimestamp: 1_700_000_200_000_000_000,
+		Results: []evals.ResultInput{
+			{
+				Case: evals.CaseInput{
+					SourceCaseID: ptr("orca-bench/003c01ccc301d321"),
+					Name:         ptr("003c01ccc301d321"),
+					Input:        evals.StringValue("agent@2bbd39251bb5:/app$"),
+				},
+				SourceResultID: ptr("res-b"),
+				Status:         ptr("failed"),
+				Output:         evals.StringValue("deepseek output"),
+				Grades: []evals.GradeInput{
+					{Name: ptr("rca_accuracy"), Score: ptr(0.0)},
+				},
+			},
+		},
+	}, nil)
+	require.NoError(t, err)
+	targetRunID := ingest.FormatUUID(targetOut.ExperimentID)
+
+	require.NoError(t, st.WithDBRead(func(db *sql.DB) error {
+		viewRaw, vErr := evals.GetRunViewJSON(ctx, db, baseRunID)
+		require.NoError(t, vErr)
+		var viewDoc struct {
+			ComparableRunIDs []string `json:"comparableRunIDs"`
+			Cases            []struct {
+				ID           string `json:"id"`
+				SourceCaseID string `json:"sourceCaseID"`
+			} `json:"cases"`
+		}
+		require.NoError(t, json.Unmarshal(viewRaw, &viewDoc))
+		assert.Equal(t, []string{targetRunID}, viewDoc.ComparableRunIDs)
+		require.Len(t, viewDoc.Cases, 1)
+		baseCaseUUID := viewDoc.Cases[0].ID
+
+		targetViewRaw, tvErr := evals.GetRunViewJSON(ctx, db, targetRunID)
+		require.NoError(t, tvErr)
+		var targetViewDoc struct {
+			Cases []struct {
+				ID string `json:"id"`
+			} `json:"cases"`
+		}
+		require.NoError(t, json.Unmarshal(targetViewRaw, &targetViewDoc))
+		require.Len(t, targetViewDoc.Cases, 1)
+		targetCaseUUID := targetViewDoc.Cases[0].ID
+		require.NotEqual(t, baseCaseUUID, targetCaseUUID)
+
+		for _, selector := range []string{baseCaseUUID, "orca-bench/003c01ccc301d321"} {
+			caseJSON, cErr := evals.GetCaseJSON(ctx, db, []string{baseRunID, targetRunID}, selector)
+			require.NoError(t, cErr)
+			var doc struct {
+				Runs []struct {
+					RunID     string  `json:"runID"`
+					CaseFound bool    `json:"caseFound"`
+					CaseID    *string `json:"caseID"`
+				} `json:"runs"`
+				Results []struct {
+					RunID  string `json:"runID"`
+					CaseID string `json:"caseID"`
+				} `json:"results"`
+			}
+			require.NoError(t, json.Unmarshal(caseJSON, &doc))
+			require.Len(t, doc.Runs, 2)
+			assert.True(t, doc.Runs[0].CaseFound)
+			assert.True(t, doc.Runs[1].CaseFound)
+			require.NotNil(t, doc.Runs[0].CaseID)
+			require.NotNil(t, doc.Runs[1].CaseID)
+			assert.Equal(t, baseCaseUUID, *doc.Runs[0].CaseID)
+			assert.Equal(t, targetCaseUUID, *doc.Runs[1].CaseID)
+			require.Len(t, doc.Results, 2)
+			assert.Equal(t, baseCaseUUID, doc.Results[0].CaseID)
+			assert.Equal(t, targetCaseUUID, doc.Results[1].CaseID)
+
+			caseArrow, aErr := evals.GetCaseArrow(ctx, db, []string{baseRunID, targetRunID}, selector)
+			require.NoError(t, aErr)
+			require.Equal(t, int64(1), caseArrow.NumRows())
+			rec := readArrowSingleBatch(t, caseArrow)
+			runsCol := rec.Column(rec.Schema().FieldIndices("runs")[0]).(*array.List).ListValues().(*array.Struct)
+			require.Equal(t, 2, runsCol.Len())
+			caseFoundIdx := runsCol.DataType().(*arrow.StructType).FieldIndices("caseFound")[0]
+			caseFoundCol := runsCol.Field(caseFoundIdx).(*array.Boolean)
+			assert.True(t, caseFoundCol.Value(0))
+			assert.True(t, caseFoundCol.Value(1))
+			caseArrow.Close()
+		}
+		return nil
+	}))
+}

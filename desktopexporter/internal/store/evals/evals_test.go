@@ -309,11 +309,12 @@ func TestIngestViewsTypesNullSemanticsAndRedaction(t *testing.T) {
 		assert.Equal(t, "9007199254740993", exactOrderID)
 		assert.Equal(t, "ok ****", stepOutput)
 
-		// Search paths and values must contain zero unredacted secret substrings.
+		// Search paths, values, and tokens must contain zero unredacted secret substrings.
 		var leaked int
 		require.NoError(t, db.QueryRow(`select
 			(select count(*) from search_values where value like '%sk-proj-%' or value like '%topsecret%' or value like '%CORP-%') +
-			(select count(*) from search_paths where key like '%sk-proj-%' or key_text like '%sk-proj-%')`).Scan(&leaked))
+			(select count(*) from search_paths where key like '%sk-proj-%' or key_text like '%sk-proj-%') +
+			(select count(*) from search_tokens where token like '%sk-proj-%' or token like '%topsecret%' or token like '%corp-%')`).Scan(&leaked))
 		assert.Zero(t, leaked)
 		return nil
 	}))
@@ -395,7 +396,7 @@ func TestSummaryOnlyExperimentDeduplicationAndGradedRevisions(t *testing.T) {
 	assert.Equal(t, 1, revOut.SkippedUnchanged)
 
 	require.NoError(t, st.WithDBRead(func(db *sql.DB) error {
-		var resultCount, summaryGrades, resultGrades, obsoleteGrades, physicalObsoleteGrades, obsoleteValues int
+		var resultCount, summaryGrades, resultGrades, obsoleteGrades, physicalObsoleteGrades, obsoleteTokens, finalTokens int
 		require.NoError(t, db.QueryRow(`select count(*) from eval_results where experiment_id = ?::uuid`,
 			ingest.FormatUUID(revOut.ExperimentID)).Scan(&resultCount))
 		assert.Equal(t, 2, resultCount)
@@ -410,8 +411,10 @@ func TestSummaryOnlyExperimentDeduplicationAndGradedRevisions(t *testing.T) {
 			where g.source_grade_id = 'g-b-old' or g.explanation = 'obsoletetoken'`,
 			ingest.FormatUUID(revOut.ExperimentID)).Scan(&physicalObsoleteGrades))
 		assert.Zero(t, physicalObsoleteGrades, "superseded grade payloads must be stripped from surviving older eval_records chunks")
-		require.NoError(t, db.QueryRow(`select count(*) from search_values where value = 'obsoletetoken'`).Scan(&obsoleteValues))
-		assert.Zero(t, obsoleteValues, "superseded grade postings and values must be garbage-collected")
+		require.NoError(t, db.QueryRow(`select count(*) from search_tokens where token = 'obsoletetoken'`).Scan(&obsoleteTokens))
+		assert.Zero(t, obsoleteTokens, "superseded grade postings and tokens must be garbage-collected")
+		require.NoError(t, db.QueryRow(`select count(*) from search_tokens where token = 'finalverdict'`).Scan(&finalTokens))
+		assert.Equal(t, 1, finalTokens)
 		return nil
 	}))
 }
@@ -859,25 +862,26 @@ func TestSearchIsolationRetentionPreservationAndManualDeletion(t *testing.T) {
 		return evals.DeleteExperiments(ctx, db, []string{ingest.FormatUUID(out.ExperimentID)})
 	}))
 	require.NoError(t, st.WithDBRead(func(db *sql.DB) error {
-		var records, owners, leakedValues int
+		var records, owners, leakedTokens int
 		require.NoError(t, db.QueryRow(`select count(*) from eval_records`).Scan(&records))
 		assert.Zero(t, records)
 		require.NoError(t, db.QueryRow(`select count(*) from search_owners where signal = 'experiment'`).Scan(&owners))
 		assert.Zero(t, owners)
-		require.NoError(t, db.QueryRow(`select count(*) from search_values where value = 'needleoutput'`).Scan(&leakedValues))
-		assert.Zero(t, leakedValues)
+		require.NoError(t, db.QueryRow(`select count(*) from search_tokens where token = 'needleoutput'`).Scan(&leakedTokens))
+		assert.Zero(t, leakedTokens)
 		return nil
 	}))
 
-	// Summary-only Experiment with two SummaryGrades matches CONTAINS across both grades.
+	// Summary-only Experiment with two SummaryGrades matches CONTAINS across both grades,
+	// whereas a quoted multi-word phrase matches only within a single owner.
 	_, err = evals.IngestExperiment(ctx, st, evals.ExperimentBatch{
 		Evaluation:   "Summary Only Search Suite",
 		Name:         "Summary Gate Run",
 		Source:       "harbor",
 		SourceEvalID: ptr("summary-only-two-grades"),
 		SummaryGrades: []evals.GradeInput{
-			{Name: ptr("pass_gate"), Passed: ptr(true), Explanation: ptr("sumgradeone")},
-			{Name: ptr("latency_gate"), Passed: ptr(true), Explanation: ptr("sumgradetwo")},
+			{Name: ptr("pass_gate"), Passed: ptr(true), Explanation: ptr("sumgradeone payment")},
+			{Name: ptr("latency_gate"), Passed: ptr(true), Explanation: ptr("sumgradetwo retry")},
 		},
 	}, nil)
 	require.NoError(t, err)
@@ -892,6 +896,15 @@ func TestSearchIsolationRetentionPreservationAndManualDeletion(t *testing.T) {
 				},
 			},
 		}))
+		assert.Equal(t, 1, countExpSearch(db, &search.QueryNode{
+			Type: "text", Query: &search.Query{FieldOperator: "CONTAINS", Value: `"sumgradeone payment"`},
+		}), "quoted phrase matches tokens on the same owner")
+		assert.Zero(t, countExpSearch(db, &search.QueryNode{
+			Type: "text", Query: &search.Query{FieldOperator: "CONTAINS", Value: `"sumgradeone sumgradetwo"`},
+		}), "quoted multi-word phrase requires same owner")
+		assert.Equal(t, 1, countExpSearch(db, &search.QueryNode{
+			Type: "text", Query: &search.Query{FieldOperator: "CONTAINS", Value: "sumgrade"},
+		}), "3+ byte prefix matches via trigram token search")
 		return nil
 	}))
 }

@@ -8,6 +8,10 @@ import (
 	"fmt"
 	"sort"
 	"strings"
+
+	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/arrowbridge"
+	"github.com/apache/arrow-go/v18/arrow"
+	"github.com/apache/arrow-go/v18/arrow/array"
 )
 
 type Entry struct {
@@ -44,6 +48,52 @@ func ownerFingerprint(o Object, identities []string) string {
 	return digest(o.Signal, o.Owner, o.RootKey, o.RecordKey, o.ParentRef, o.ResourceRef, o.ScopeRef, strings.Join(identities, ""))
 }
 
+func entryValueIdentity(e Entry) string {
+	if e.NativeIdentity != "" {
+		return e.NativeIdentity
+	}
+	value := ""
+	if e.NativeText != nil {
+		value = *e.NativeText
+	}
+	return digest(e.Kind, value)
+}
+
+func entryValueColumns(e Entry) []string {
+	value := ""
+	if e.NativeText != nil && !e.Container {
+		value = *e.NativeText
+	}
+	return []string{entryValueIdentity(e), e.Kind, value}
+}
+
+func entryPathColumns(owner, path string, e Entry) []string {
+	key := e.KeyText
+	if len(e.Path) > 1 {
+		relative := e.Path[1:]
+		if isRootDocument(e.Path[0]) {
+			relative = e.Path
+		}
+		if len(relative) == 1 {
+			if s, ok := relative[0].(string); ok {
+				key = s
+			} else {
+				key = jsonText(relative)
+			}
+		} else {
+			key = jsonText(relative)
+		}
+	} else if len(e.Path) > 0 {
+		key = fmt.Sprint(e.Path[0])
+	}
+	scope := owner
+	if owner == "metric" && len(e.Path) > 0 && e.Path[0] == "metadata" {
+		scope = "metadata"
+	}
+	pkey := digest(owner, path, e.Kind)
+	return []string{pkey, owner, path, e.Kind, key, e.KeyText, scope, fmt.Sprint(e.Attribute)}
+}
+
 // Fingerprint returns the deterministic SHA-256 digest stored in search_owners
 // for o and its entries.
 func (o Object) Fingerprint() string {
@@ -51,15 +101,7 @@ func (o Object) Fingerprint() string {
 	for _, e := range o.Entries {
 		path := jsonText(e.Path)
 		pkey := digest(o.Owner, path, e.Kind)
-		value := ""
-		if e.NativeText != nil {
-			value = *e.NativeText
-		}
-		vkey := digest(e.Kind, value)
-		if e.NativeIdentity != "" {
-			vkey = e.NativeIdentity
-		}
-		identities = append(identities, pkey+vkey)
+		identities = append(identities, pkey+entryValueIdentity(e))
 	}
 	return ownerFingerprint(o, identities)
 }
@@ -94,8 +136,8 @@ func (o *Object) AddStrings(raw any) error {
 }
 
 // Write is called in the native mutation transaction. New telemetry owners use
-// one modifying-CTE statement. Mutable owners use per-operation temporary
-// staging, not retained cached results. Neither path uses triggers.
+// the append-only fast path without scanning existing owners. Mutable owners use
+// per-operation temporary staging, not retained cached results.
 func Write(ctx context.Context, exec Executor, objects []Object) error {
 	if len(objects) == 0 {
 		return nil
@@ -113,56 +155,29 @@ func Write(ctx context.Context, exec Executor, objects []Object) error {
 	appendOnly := true
 	paths := map[string][]string{}
 	values := map[string][]string{}
-	for _, o := range objects {
+	tokens := newTokenStage()
+	for idx, o := range objects {
 		immutableContext := o.Signal == "" && (o.Owner == "resource" || o.Owner == "scope")
 		if !o.NewOwner && !immutableContext {
 			appendOnly = false
 		}
+		ownerLocalID := uint32(idx)
 		identities := make([]string, 0, len(o.Entries))
 		for _, e := range o.Entries {
 			path := jsonText(e.Path)
 			pkey := digest(o.Owner, path, e.Kind)
-			key := e.KeyText
-			if len(e.Path) > 1 {
-				relative := e.Path[1:]
-				if isRootDocument(e.Path[0]) {
-					relative = e.Path
-				}
-				if len(relative) == 1 {
-					if s, ok := relative[0].(string); ok {
-						key = s
-					} else {
-						key = jsonText(relative)
-					}
-				} else {
-					key = jsonText(relative)
-				}
-			} else if len(e.Path) > 0 {
-				key = fmt.Sprint(e.Path[0])
+			vkey := entryValueIdentity(e)
+			identities = append(identities, pkey+vkey)
+			if !e.Attribute {
+				continue
 			}
-			scope := o.Owner
-			if o.Owner == "metric" && len(e.Path) > 0 && e.Path[0] == "metadata" {
-				scope = "metadata"
-			}
-			paths[pkey] = []string{o.Owner, path, e.Kind, key, e.KeyText, scope, fmt.Sprint(e.Attribute)}
-			value := ""
-			if e.NativeText != nil {
-				value = *e.NativeText
-			}
-			vkey := digest(e.Kind, value)
-			if e.NativeIdentity != "" {
-				vkey = e.NativeIdentity
-			}
-			stored := value
-			if e.Container {
-				stored = ""
-			}
-			values[vkey] = []string{e.Kind, stored}
+			paths[pkey] = entryPathColumns(o.Owner, path, e)
+			values[vkey] = entryValueColumns(e)
 			linkRefs = append(linkRefs, o.Ref)
 			linkPaths = append(linkPaths, pkey)
 			linkValues = append(linkValues, vkey)
-			identities = append(identities, pkey+vkey)
 		}
+		tokens.addOwnerTokens(ownerLocalID, o.Signal, o.Owner, o.Entries)
 		refs = append(refs, o.Ref)
 		signals = append(signals, o.Signal)
 		owners = append(owners, o.Owner)
@@ -173,22 +188,73 @@ func Write(ctx context.Context, exec Executor, objects []Object) error {
 		scopes = append(scopes, o.ScopeRef)
 		fingerprints = append(fingerprints, ownerFingerprint(o, identities))
 	}
+	ownerCols := [][]string{refs, signals, owners, roots, records, parents, resources, scopes, fingerprints}
 	if appendOnly {
-		return writeNewOwners(ctx, exec, [][]string{refs, signals, owners, roots, records, parents, resources, scopes, fingerprints}, paths, values, linkRefs, linkPaths, linkValues)
+		return writeNewOwners(ctx, exec, ownerCols, paths, values, linkRefs, linkPaths, linkValues, tokens)
+	}
+
+	dropAll := func() {
+		for _, tbl := range []string{
+			"search_write_cand_tokens",
+			"search_write_cand_pairs",
+			"search_write_added_owners",
+			"search_incoming_owners",
+			"search_write_incoming_raw",
+		} {
+			_, _ = exec.ExecContext(ctx, "drop table if exists "+tbl)
+		}
+	}
+	dropAll()
+	defer dropAll()
+
+	if err := stageOwnersTable(ctx, exec, "search_write_incoming_raw", ownerCols); err != nil {
+		return err
 	}
 	run := func(q string, args ...any) error { _, err := exec.ExecContext(ctx, q, args...); return err }
 	if err := run(`create or replace temp table search_incoming_owners as
-	 select i.* from (select unnest(?::varchar[]) ref,unnest(?::varchar[]) signal,unnest(?::varchar[]) owner,
-	 unnest(?::varchar[]) root_key,unnest(?::varchar[]) record_key,unnest(?::varchar[]) parent_ref,
-	 unnest(?::varchar[]) resource_ref,unnest(?::varchar[]) scope_ref,unnest(?::varchar[]) fingerprint) i
-	 left join search_owners old using(ref) where old.ref is null or old.fingerprint<>i.fingerprint`, refs, signals, owners, roots, records, parents, resources, scopes, fingerprints); err != nil {
+	 select i.*, old.id as old_owner_id,
+	 (case old.signal
+	  when '' then 0::utinyint
+	  when 'span' then 1::utinyint
+	  when 'log' then 2::utinyint
+	  when 'metric' then 3::utinyint
+	  else 4::utinyint end) as old_signal_code
+	 from search_write_incoming_raw i
+	 left join search_owners old using(ref)
+	 where old.ref is null or old.fingerprint<>i.fingerprint`); err != nil {
 		return err
 	}
-	deleted, err := exec.ExecContext(ctx, `delete from search_postings where owner_id in(select o.id from search_owners o join search_incoming_owners i using(ref))`)
+	if err := run(`create or replace temp table search_write_cand_pairs as
+	 select distinct p.path_id, p.value_id
+	 from search_postings p
+	 join search_incoming_owners i on i.old_owner_id = p.owner_id
+	 where i.old_owner_id is not null`); err != nil {
+		return err
+	}
+	deletedPostings, err := exec.ExecContext(ctx, `delete from search_postings where owner_id in(select old_owner_id from search_incoming_owners where old_owner_id is not null)`)
 	if err != nil {
 		return err
 	}
-	oldCount, err := deleted.RowsAffected()
+	oldCount, err := deletedPostings.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if err := run(`create or replace temp table search_write_cand_tokens as
+	 select distinct tp.token_id as id
+	 from search_token_postings tp
+	 join search_incoming_owners i on i.old_owner_id = tp.owner_id and tp.signal = i.old_signal_code
+	 where i.old_owner_id is not null`); err != nil {
+		return err
+	}
+	deletedTokens, err := exec.ExecContext(ctx, `delete from search_token_postings tp
+	 where exists (
+	     select 1 from search_incoming_owners i
+	     where i.old_owner_id is not null and tp.signal = i.old_signal_code and tp.owner_id = i.old_owner_id
+	 )`)
+	if err != nil {
+		return err
+	}
+	oldTokenCount, err := deletedTokens.RowsAffected()
 	if err != nil {
 		return err
 	}
@@ -197,48 +263,153 @@ func Write(ctx context.Context, exec Executor, objects []Object) error {
 	 on conflict(ref) do update set signal=excluded.signal,owner=excluded.owner,root_key=excluded.root_key,record_key=excluded.record_key,parent_ref=excluded.parent_ref,resource_ref=excluded.resource_ref,scope_ref=excluded.scope_ref,fingerprint=excluded.fingerprint`); err != nil {
 		return err
 	}
-	var pi, po, pp, pk, pkey, pt, ps, pa []string
-	for id, p := range paths {
-		pi = append(pi, id)
-		po = append(po, p[0])
-		pp = append(pp, p[1])
-		pk = append(pk, p[2])
-		pkey = append(pkey, p[3])
-		pt = append(pt, p[4])
-		ps = append(ps, p[5])
-		pa = append(pa, p[6])
+	if err := run(`create or replace temp table search_write_added_owners as
+	 select o.id, o.ref, i.local_id
+	 from search_owners o
+	 join search_incoming_owners i using(ref)`); err != nil {
+		return err
 	}
-	if len(pi) > 0 {
-		if err := run(`insert into search_paths(identity,owner,path,kind,key,key_text,attribute_scope,is_attribute)
-	 select i.* from (select unnest(?::varchar[]) identity,unnest(?::varchar[]) owner,unnest(?::varchar[])::json path,
-	 unnest(?::varchar[]) kind,unnest(?::varchar[]) key,unnest(?::varchar[]) key_text,unnest(?::varchar[]) attribute_scope,unnest(?::varchar[])::boolean is_attribute) i
-	 where not exists(select 1 from search_paths old where old.identity=i.identity)`, pi, po, pp, pk, pkey, pt, ps, pa); err != nil {
+	if err := writeAttributePostings(ctx, exec, "search_write_added_owners", paths, values, linkRefs, linkPaths, linkValues); err != nil {
+		return err
+	}
+	if err := tokens.write(ctx, exec, "search_write_added_owners"); err != nil {
+		return err
+	}
+	if oldCount > 0 {
+		if err := pruneCandidatePathsAndValues(ctx, exec, "search_write_cand_pairs"); err != nil {
+			return err
+		}
+	}
+	if oldTokenCount > 0 {
+		if err := pruneCandidateTokens(ctx, exec, "search_write_cand_tokens"); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func stageOwnersTable(ctx context.Context, exec Executor, tableName string, ownerCols [][]string) error {
+	if _, err := exec.ExecContext(ctx, `create or replace temp table `+tableName+`(
+		ref varchar not null,
+		signal varchar not null,
+		owner varchar not null,
+		root_key varchar not null,
+		record_key varchar not null,
+		parent_ref varchar not null,
+		resource_ref varchar not null,
+		scope_ref varchar not null,
+		fingerprint varchar not null,
+		local_id uinteger not null
+	)`); err != nil {
+		return err
+	}
+	total := len(ownerCols[0])
+	if total == 0 {
+		return nil
+	}
+	names := []string{"ref", "signal", "owner", "root_key", "record_key", "parent_ref", "resource_ref", "scope_ref", "fingerprint"}
+	if c, ok := exec.(connection); ok {
+		fields := make([]arrow.Field, len(names)+1)
+		for i, name := range names {
+			fields[i] = arrow.Field{Name: name, Type: arrow.BinaryTypes.String}
+		}
+		fields[len(names)] = arrow.Field{Name: "local_id", Type: arrow.PrimitiveTypes.Uint32}
+		schema := arrow.NewSchema(fields, nil)
+		for start := 0; start < total; start += tokenChunkSize {
+			end := min(start+tokenChunkSize, total)
+			b := array.NewRecordBuilder(arrowbridge.Allocator(), schema)
+			b.Reserve(end - start)
+			for colIdx := range names {
+				sb := b.Field(colIdx).(*array.StringBuilder)
+				for row := start; row < end; row++ {
+					sb.Append(ownerCols[colIdx][row])
+				}
+			}
+			lb := b.Field(len(names)).(*array.Uint32Builder)
+			for row := start; row < end; row++ {
+				lb.Append(uint32(row))
+			}
+			rec := b.NewRecordBatch()
+			err := arrowbridge.Insert(ctx, c.Conn, "insert into "+tableName+" select * from appended_data", rec)
+			rec.Release()
+			b.Release()
+			if err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	for start := 0; start < total; start += tokenChunkSize {
+		end := min(start+tokenChunkSize, total)
+		localIDs := make([]uint32, end-start)
+		for row := start; row < end; row++ {
+			localIDs[row-start] = uint32(row)
+		}
+		args := make([]any, 0, len(ownerCols)+1)
+		for colIdx := range ownerCols {
+			args = append(args, ownerCols[colIdx][start:end])
+		}
+		args = append(args, localIDs)
+		if _, err := exec.ExecContext(ctx, `insert into `+tableName+`
+			select unnest(?::varchar[]), unnest(?::varchar[]), unnest(?::varchar[]),
+			       unnest(?::varchar[]), unnest(?::varchar[]), unnest(?::varchar[]),
+			       unnest(?::varchar[]), unnest(?::varchar[]), unnest(?::varchar[]), unnest(?::uinteger[])`,
+			args...); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func writeAttributePostings(ctx context.Context, exec Executor, ownerTable string, paths, values map[string][]string, linkRefs, linkPaths, linkValues []string) error {
+	if len(linkRefs) == 0 {
+		return nil
+	}
+	var pi, po, pp, pk, pkey, pt, ps, pa []string
+	for _, p := range paths {
+		pi = append(pi, p[0])
+		po = append(po, p[1])
+		pp = append(pp, p[2])
+		pk = append(pk, p[3])
+		pkey = append(pkey, p[4])
+		pt = append(pt, p[5])
+		ps = append(ps, p[6])
+		pa = append(pa, p[7])
+	}
+	for start := 0; start < len(pi); start += tokenChunkSize {
+		end := min(start+tokenChunkSize, len(pi))
+		if _, err := exec.ExecContext(ctx, `insert into search_paths(identity,owner,path,kind,key,key_text,attribute_scope,is_attribute)
+			select i.* from (select unnest(?::varchar[]) identity,unnest(?::varchar[]) owner,unnest(?::varchar[])::json path,
+			unnest(?::varchar[]) kind,unnest(?::varchar[]) key,unnest(?::varchar[]) key_text,unnest(?::varchar[]) attribute_scope,unnest(?::varchar[])::boolean is_attribute) i
+			where not exists(select 1 from search_paths old where old.identity=i.identity)`,
+			pi[start:end], po[start:end], pp[start:end], pk[start:end], pkey[start:end], pt[start:end], ps[start:end], pa[start:end]); err != nil {
 			return err
 		}
 	}
 	var vi, vk, vv []string
-	for id, v := range values {
-		vi = append(vi, id)
-		vk = append(vk, v[0])
-		vv = append(vv, v[1])
+	for _, v := range values {
+		vi = append(vi, v[0])
+		vk = append(vk, v[1])
+		vv = append(vv, v[2])
 	}
-	if len(vi) > 0 {
-		if err := run(`insert into search_values(identity,kind,value)
-	 select i.* from(select unnest(?::varchar[]) identity,unnest(?::varchar[]) kind,unnest(?::varchar[]) value) i
-	 where not exists(select 1 from search_values old where old.identity=i.identity)`, vi, vk, vv); err != nil {
+	for start := 0; start < len(vi); start += tokenChunkSize {
+		end := min(start+tokenChunkSize, len(vi))
+		if _, err := exec.ExecContext(ctx, `insert into search_values(identity,kind,value)
+			select i.* from(select unnest(?::varchar[]) identity,unnest(?::varchar[]) kind,unnest(?::varchar[]) value) i
+			where not exists(select 1 from search_values old where old.identity=i.identity)`,
+			vi[start:end], vk[start:end], vv[start:end]); err != nil {
 			return err
 		}
 	}
-	if len(linkRefs) > 0 {
-		if err := run(`insert into search_postings
-	 select distinct o.id,p.id,v.id from(select unnest(?::varchar[]) ref,unnest(?::varchar[]) path,unnest(?::varchar[]) value) i
-	 join search_incoming_owners changed using(ref) join search_owners o using(ref)
-	 join search_paths p on p.identity=i.path join search_values v on v.identity=i.value`, linkRefs, linkPaths, linkValues); err != nil {
+	for start := 0; start < len(linkRefs); start += tokenChunkSize {
+		end := min(start+tokenChunkSize, len(linkRefs))
+		if _, err := exec.ExecContext(ctx, `insert into search_postings
+			select distinct o.id,p.id,v.id from(select unnest(?::varchar[]) ref,unnest(?::varchar[]) path,unnest(?::varchar[]) value) i
+			join `+ownerTable+` o using(ref)
+			join search_paths p on p.identity=i.path join search_values v on v.identity=i.value`,
+			linkRefs[start:end], linkPaths[start:end], linkValues[start:end]); err != nil {
 			return err
 		}
-	}
-	if oldCount > 0 {
-		return CollectGarbage(ctx, exec)
 	}
 	return nil
 }

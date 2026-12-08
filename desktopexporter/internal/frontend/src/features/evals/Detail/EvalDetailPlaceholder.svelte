@@ -4,7 +4,7 @@
 </script>
 
 {#snippet details()}<DetailBubble label="Details">
-    <p class="p-3 text-subtle">Select an experiment to view details</p>
+    <p class="p-3 text-subtle">Select a run or test case to view details</p>
   </DetailBubble>{/snippet}
 {#snippet telemetry()}<DetailBubble label="Telemetry" disabled>
     <span></span>

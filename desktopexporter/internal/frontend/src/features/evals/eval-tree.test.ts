@@ -1,0 +1,987 @@
+import { describe, expect, it, vi } from 'vitest'
+import type {
+  EvalCase,
+  EvalGrade,
+  EvalResult,
+  EvalRunDetail,
+  EvalRunSummary,
+  EvalStep,
+} from '@/types/eval-types'
+import { telemetryAPI } from '@/services/telemetry-service'
+import { arrowResponse } from '@/test/fixtures/arrow-fixtures'
+import {
+  evalRunSummariesTable,
+  evalRunViewTable,
+  type EvalSummarySeed,
+} from '@/test/fixtures/eval-arrow-fixtures'
+import {
+  compareEvalRuns,
+  costColumnHeaderLabel,
+  evalCardBadgeText,
+  evalCardDatasetLine,
+  evalCardDot,
+  evalHeaderSubmeta,
+  evalRunDisplayName,
+  evalRunDisplayNames,
+  evalRunModelQualifier,
+  formatCompareRunTitle,
+  formatEvalCost,
+  formatEvalTokens,
+  resolveRunCurrencyMode,
+} from './eval-format'
+import {
+  buildEvalColumnCatalog,
+  buildEvalTreeRows,
+  columnOptionsForPicker,
+  computeCaseGraderCell,
+  computeEvalRunFooterTotals,
+  computeResultGraderCell,
+  defaultEvalTreeSort,
+  expandableTreeKeys,
+  graderHasPassRule,
+  isFailedTestCase,
+  sortEvalCases,
+} from './eval-tree'
+
+function makeGrade(overrides: Partial<EvalGrade> = {}): EvalGrade {
+  return {
+    id: 'g-1',
+    sourceGradeID: null,
+    name: 'reward',
+    rawName: 'reward',
+    grader: 'verifier',
+    passed: true,
+    score: 1,
+    explanation: null,
+    traceID: null,
+    spanID: null,
+    observedTimestamp: null,
+    extras: null,
+    ...overrides,
+  }
+}
+
+function makeStep(overrides: Partial<EvalStep> = {}): EvalStep {
+  return {
+    id: 's-1',
+    sourceStepID: null,
+    ordinal: 0,
+    kind: 'model',
+    name: 'gpt-5',
+    status: 'ok',
+    errorMessage: null,
+    hasError: false,
+    input: null,
+    output: null,
+    observedTimestamp: null,
+    startTime: null,
+    endTime: null,
+    duration: null,
+    inputTokens: null,
+    outputTokens: null,
+    totalTokens: null,
+    cost: null,
+    costCurrency: null,
+    traceID: null,
+    spanID: null,
+    extras: null,
+    ...overrides,
+  }
+}
+
+function makeResult(overrides: Partial<EvalResult> = {}): EvalResult {
+  return {
+    id: 'r-1',
+    caseID: 'c-1',
+    sourceResultID: null,
+    repeatIndex: 0,
+    ordinal: 0,
+    status: 'passed',
+    errorMessage: null,
+    hasError: false,
+    output: null,
+    observedTimestamp: 1_700_000_000_000_000_000n,
+    startTime: null,
+    endTime: null,
+    duration: 48_000_000_000n,
+    inputTokens: 15_000n,
+    outputTokens: 6_400n,
+    totalTokens: 21_400n,
+    cost: 0.12,
+    costCurrency: 'USD',
+    traceID: null,
+    spanID: null,
+    extras: null,
+    toolCallCount: 0,
+    hasToolError: false,
+    grades: [makeGrade()],
+    steps: [],
+    ...overrides,
+  }
+}
+
+function makeCase(overrides: Partial<EvalCase> = {}): EvalCase {
+  return {
+    id: 'c-1',
+    sourceCaseID: 'checkout-500',
+    ordinal: 0,
+    name: 'checkout-500-spike',
+    input: { kind: 'string', value: 'Investigate 500s' },
+    target: null,
+    metadata: {
+      kind: 'map',
+      value: [
+        { key: 'service', value: { kind: 'string', value: 'checkout-api' } },
+        { key: 'severity', value: { kind: 'string', value: 'sev-1' } },
+      ],
+    },
+    hasError: false,
+    toolCallCount: 0,
+    hasToolError: false,
+    results: [makeResult()],
+    ...overrides,
+  }
+}
+
+function makeSummary(overrides: Partial<EvalRunSummary> = {}): EvalRunSummary {
+  return {
+    id: 'run-1',
+    dataset: 'orca-bench-rca',
+    name: 'gpt-5 + desktop-viewer',
+    source: 'harbor',
+    sourceEvalID: 'hb-1',
+    model: 'gpt-5',
+    agent: 'codex-cli',
+    promptVariant: null,
+    observedTimestamp: 1_700_000_000_000_000_000n,
+    startTime: 1_700_000_000_000_000_000n,
+    endTime: 1_700_000_198_000_000_000n,
+    duration: 198_000_000_000n,
+    inputTokens: 80_000n,
+    outputTokens: 27_900n,
+    totalTokens: 107_900n,
+    cost: 0.58,
+    costCurrency: 'USD',
+    summaryGrades: [],
+    caseCount: 5,
+    resultCount: 5,
+    repeatCount: null,
+    passedCount: 4,
+    failedCount: 1,
+    hasPassRule: true,
+    hasError: false,
+    toolCallCount: 45,
+    hasToolError: true,
+    primaryMetric: { name: 'reward', meanScore: 0.71 },
+    ...overrides,
+  }
+}
+
+describe('eval-format pure presentation helpers', () => {
+  it('computes Run card dots and badges across pass, mixed, crashed, repeated, and unscored runs', () => {
+    const allPass = makeSummary({
+      caseCount: 20,
+      passedCount: 20,
+      failedCount: 0,
+      hasPassRule: true,
+    })
+    expect(evalCardDot(allPass)).toBe('pass')
+    expect(evalCardBadgeText(allPass)).toBe('[20/20 pass]')
+
+    const mixedRepeats = makeSummary({
+      caseCount: 5,
+      passedCount: 2,
+      failedCount: 1,
+      repeatCount: 3,
+      hasPassRule: true,
+    })
+    expect(evalCardDot(mixedRepeats)).toBe('warn')
+    expect(evalCardBadgeText(mixedRepeats)).toBe('[2/5 pass · ×3]')
+
+    const zeroPass = makeSummary({
+      caseCount: 5,
+      passedCount: 0,
+      failedCount: 5,
+      hasPassRule: true,
+    })
+    expect(evalCardDot(zeroPass)).toBe('fail')
+    expect(evalCardBadgeText(zeroPass)).toBe('[0/5 pass]')
+
+    const crashedUnscored = makeSummary({
+      caseCount: 5,
+      passedCount: 0,
+      failedCount: 5,
+      hasPassRule: false,
+      hasError: true,
+      primaryMetric: null,
+    })
+    expect(evalCardDot(crashedUnscored)).toBe('fail')
+    expect(evalCardBadgeText(crashedUnscored)).toBe('[5 cases]')
+
+    const numericLeaderboard = makeSummary({
+      caseCount: 50,
+      passedCount: 0,
+      failedCount: 0,
+      hasPassRule: false,
+      hasError: false,
+      primaryMetric: { name: 'acc', meanScore: 0.74 },
+    })
+    expect(evalCardDot(numericLeaderboard)).toBe('none')
+    expect(evalCardBadgeText(numericLeaderboard)).toBe('[0.74 acc | 50 cases]')
+
+    const plannedRepeated = makeSummary({
+      caseCount: 5,
+      passedCount: 0,
+      failedCount: 0,
+      repeatCount: 3,
+      hasPassRule: false,
+      hasError: false,
+      primaryMetric: null,
+    })
+    expect(evalCardDot(plannedRepeated)).toBe('none')
+    expect(evalCardBadgeText(plannedRepeated)).toBe('[5 cases ×3]')
+  })
+
+  it('formats Dataset lines, header submeta, tokens, and currencies without inventing fields', () => {
+    expect(
+      evalCardDatasetLine(
+        makeSummary({
+          dataset: 'checkout-triage',
+          model: null,
+          agent: null,
+          promptVariant: 'v2-prompt',
+        })
+      )
+    ).toBe('checkout-triage · v2-prompt')
+    expect(
+      evalCardDatasetLine(
+        makeSummary({
+          dataset: 'checkout-triage',
+          model: 'gpt-5',
+          agent: null,
+          promptVariant: 'v2-prompt',
+        })
+      )
+    ).toBe('checkout-triage · gpt-5 · v2-prompt')
+    expect(
+      evalCardDatasetLine(
+        makeSummary({
+          name: 'gpt-5',
+          dataset: 'cybench',
+          model: 'gpt-5',
+          agent: null,
+          promptVariant: null,
+        })
+      )
+    ).toBe('cybench')
+    expect(
+      evalCardDatasetLine(
+        makeSummary({
+          name: '  gpt-5  ',
+          dataset: 'orca-bench-rca',
+          model: 'gpt-5',
+          agent: 'codex-cli',
+        })
+      )
+    ).toBe('orca-bench-rca · codex-cli')
+    expect(
+      evalHeaderSubmeta(
+        makeSummary({
+          dataset: 'orca-bench-rca',
+          model: 'gpt-5',
+          agent: null,
+          promptVariant: null,
+        })
+      )
+    ).toBe('orca-bench-rca · gpt-5')
+
+    expect(formatEvalTokens(null)).toBe('')
+    expect(formatEvalTokens(420n)).toBe('420')
+    expect(formatEvalTokens(21_400n)).toBe('21.4k')
+    expect(formatEvalTokens(1_500_000n)).toBe('1.50M')
+
+    expect(costColumnHeaderLabel({ kind: 'single', currency: 'USD' })).toBe(
+      'Cost · USD'
+    )
+    expect(costColumnHeaderLabel({ kind: 'mixed' })).toBe('Cost')
+    expect(
+      formatEvalCost(0.12, 'USD', { kind: 'single', currency: 'USD' })
+    ).toBe('$0.12')
+    expect(
+      formatEvalCost(0.12, 'EUR', { kind: 'single', currency: 'EUR' })
+    ).toBe('0.12')
+    expect(formatEvalCost(0.12, 'EUR', { kind: 'mixed' })).toBe('0.12 EUR')
+    expect(formatEvalCost(0.12, null, { kind: 'none' })).toBe('0.12')
+  })
+
+  it('sorts Runs by started, dataset, duration, and pass rate with missing values last', () => {
+    const older = makeSummary({
+      id: 'a',
+      dataset: 'zeta',
+      startTime: 100n,
+      duration: 50n,
+      passedCount: 1,
+      caseCount: 5,
+    })
+    const newer = makeSummary({
+      id: 'b',
+      dataset: 'alpha',
+      startTime: 200n,
+      duration: 10n,
+      passedCount: 4,
+      caseCount: 5,
+    })
+    const noDur = makeSummary({
+      id: 'c',
+      dataset: 'beta',
+      startTime: 300n,
+      duration: null,
+      hasPassRule: false,
+      primaryMetric: null,
+    })
+
+    const byStartedDesc = [older, newer, noDur].sort((l, r) =>
+      compareEvalRuns(l, r, 'started', 'desc')
+    )
+    expect(byStartedDesc.map(r => r.id)).toEqual(['c', 'b', 'a'])
+
+    const byDurationAsc = [noDur, older, newer].sort((l, r) =>
+      compareEvalRuns(l, r, 'duration', 'asc')
+    )
+    expect(byDurationAsc.map(r => r.id)).toEqual(['b', 'a', 'c'])
+
+    const byPassRateDesc = [noDur, older, newer].sort((l, r) =>
+      compareEvalRuns(l, r, 'passRate', 'desc')
+    )
+    expect(byPassRateDesc.map(r => r.id)).toEqual(['b', 'a', 'c'])
+  })
+
+  it('keeps stored run names verbatim and formats model qualifiers without timestamp swapping', () => {
+    const harborSonnet = makeSummary({
+      id: 'run-sonnet',
+      dataset: 'orca-bench/orca-bench',
+      name: '2026-05-05__04-10-26',
+      model: 'anthropic-claude-4.6-sonnet',
+      agent: 'terminus-2',
+    })
+    const harborIso = makeSummary({
+      id: 'run-iso',
+      dataset: 'orca-bench/orca-bench',
+      name: '2026-05-06T01:02:03.456Z',
+      model: 'anthropic-claude-4.6-sonnet',
+      agent: 'terminus-2',
+    })
+    const harborSpaceNoModel = makeSummary({
+      id: 'run-nomodel',
+      name: '2026-05-07 08:09:10',
+      model: '   ',
+    })
+    const humanNamed = makeSummary({
+      id: 'run-custom',
+      dataset: 'orca-bench/orca-bench',
+      name: 'sonnet baseline',
+      model: 'anthropic-claude-4.6-sonnet',
+      agent: 'terminus-2',
+    })
+    const nameMatchesModel = makeSummary({
+      id: 'run-same',
+      dataset: 'orca-bench/orca-bench',
+      name: '  gpt-5  ',
+      model: 'gpt-5',
+      agent: null,
+    })
+
+    expect(evalRunDisplayName(harborSonnet)).toBe('2026-05-05__04-10-26')
+    expect(evalRunDisplayName(harborIso)).toBe('2026-05-06T01:02:03.456Z')
+    expect(evalRunDisplayName(harborSpaceNoModel)).toBe('2026-05-07 08:09:10')
+    expect(evalRunDisplayName(humanNamed)).toBe('sonnet baseline')
+
+    expect(evalCardDatasetLine(harborSonnet)).toBe(
+      'orca-bench/orca-bench · anthropic-claude-4.6-sonnet · terminus-2'
+    )
+    expect(evalHeaderSubmeta(harborSonnet)).toBe(
+      'orca-bench/orca-bench · anthropic-claude-4.6-sonnet · terminus-2'
+    )
+    expect(evalHeaderSubmeta(humanNamed)).toBe(
+      'orca-bench/orca-bench · anthropic-claude-4.6-sonnet · terminus-2'
+    )
+
+    expect(evalRunModelQualifier(harborSonnet)).toBe(
+      'anthropic-claude-4.6-sonnet'
+    )
+    expect(evalRunModelQualifier(harborSpaceNoModel)).toBeNull()
+    expect(evalRunModelQualifier(nameMatchesModel)).toBeNull()
+    expect(
+      formatCompareRunTitle(
+        '2026-05-05__04-10-26',
+        'anthropic-claude-4.6-sonnet',
+        true
+      )
+    ).toBe('2026-05-05__04-10-26 · anthropic-claude-4.6-sonnet · base')
+    expect(formatCompareRunTitle('gpt-5', null, false)).toBe('gpt-5')
+
+    const verbatim = evalRunDisplayNames([harborSonnet, harborIso, humanNamed])
+    expect(verbatim.get('run-sonnet')).toBe('2026-05-05__04-10-26')
+    expect(verbatim.get('run-iso')).toBe('2026-05-06T01:02:03.456Z')
+    expect(verbatim.get('run-custom')).toBe('sonnet baseline')
+  })
+})
+
+describe('eval-tree unified outline tree calculations', () => {
+  const passCase = makeCase({
+    id: 'c-pass',
+    ordinal: 0,
+    name: 'checkout-500-spike',
+    toolCallCount: 2,
+    hasToolError: false,
+    results: [
+      makeResult({
+        id: 'r-pass',
+        caseID: 'c-pass',
+        toolCallCount: 2,
+        grades: [makeGrade({ name: 'reward', score: 1, passed: true })],
+        steps: [
+          makeStep({
+            id: 's-1',
+            ordinal: 0,
+            kind: 'model',
+            name: 'gpt-5',
+            duration: 14_000_000_000n,
+            totalTokens: 6_800n,
+            cost: 0.04,
+            costCurrency: 'USD',
+          }),
+          makeStep({
+            id: 's-2',
+            ordinal: 1,
+            kind: 'tool',
+            name: 'search_traces',
+            duration: null,
+            hasError: false,
+          }),
+          makeStep({
+            id: 's-3',
+            ordinal: 2,
+            kind: 'tool',
+            name: 'get_span_logs',
+            duration: null,
+            hasError: true,
+          }),
+          makeStep({
+            id: 's-4',
+            ordinal: 3,
+            kind: 'observation',
+            name: 'env_feedback',
+            duration: null,
+          }),
+        ],
+      }),
+    ],
+  })
+
+  const fractionalCase = makeCase({
+    id: 'c-frac',
+    ordinal: 1,
+    name: 'rubric-half-credit',
+    results: [
+      makeResult({
+        id: 'r-frac',
+        caseID: 'c-frac',
+        status: 'completed',
+        grades: [makeGrade({ name: 'reward', score: 0.5, passed: null })],
+      }),
+    ],
+  })
+
+  const repeatedCase = makeCase({
+    id: 'c-rep',
+    ordinal: 2,
+    name: 'payment-retry-storm',
+    toolCallCount: 1,
+    results: [
+      makeResult({
+        id: 'r-rep-1',
+        caseID: 'c-rep',
+        repeatIndex: 0,
+        toolCallCount: 1,
+        grades: [makeGrade({ name: 'reward', score: 1, passed: true })],
+        steps: [
+          makeStep({
+            id: 's-rep-tool',
+            ordinal: 0,
+            kind: 'tool',
+            name: 'retry_probe',
+          }),
+        ],
+      }),
+      makeResult({
+        id: 'r-rep-2',
+        caseID: 'c-rep',
+        repeatIndex: 1,
+        status: 'completed',
+        grades: [makeGrade({ name: 'reward', score: 0.5, passed: null })],
+      }),
+      makeResult({
+        id: 'r-rep-3',
+        caseID: 'c-rep',
+        repeatIndex: 2,
+        grades: [makeGrade({ name: 'reward', score: 1, passed: true })],
+      }),
+    ],
+  })
+
+  const failCase = makeCase({
+    id: 'c-fail',
+    ordinal: 3,
+    name: 'coredns-upstream-drop',
+    hasError: true,
+    toolCallCount: 1,
+    hasToolError: true,
+    results: [
+      makeResult({
+        id: 'r-fail',
+        caseID: 'c-fail',
+        status: 'error',
+        hasError: true,
+        toolCallCount: 1,
+        hasToolError: true,
+        grades: [makeGrade({ name: 'reward', score: 0, passed: false })],
+      }),
+    ],
+  })
+
+  const unscoredCase = makeCase({
+    id: 'c-unrun',
+    ordinal: 4,
+    name: 'planned-unrun',
+    results: [],
+  })
+
+  const runDetail: EvalRunDetail = {
+    ...makeSummary({
+      caseCount: 5,
+      passedCount: 1,
+      failedCount: 1,
+      toolCallCount: 4,
+      hasToolError: true,
+    }),
+    traceID: null,
+    spanID: null,
+    config: null,
+    metadata: null,
+    graders: ['reward'],
+    comparableRunIDs: [],
+    cases: [passCase, fractionalCase, repeatedCase, failCase, unscoredCase],
+  }
+
+  it('formats grader cells cleanly without Partial and keeps repeat child rows dotless', () => {
+    const passCell = computeCaseGraderCell(passCase, 'reward', true)
+    expect(passCell.dot).toBe('pass')
+    expect(`${passCell.valueText} ${passCell.qualifier}`).toBe('1.00 (Pass)')
+
+    const failCell = computeCaseGraderCell(failCase, 'reward', true)
+    expect(failCell.dot).toBe('fail')
+    expect(`${failCell.valueText} ${failCell.qualifier}`).toBe('0.00 (Fail)')
+
+    const fracCell = computeCaseGraderCell(fractionalCase, 'reward', true)
+    expect(fracCell.dot).toBe('none')
+    expect(fracCell.valueText).toBe('0.50')
+    expect(fracCell.qualifier).toBe('')
+    expect(JSON.stringify(fracCell)).not.toContain('Partial')
+
+    const repOuter = computeCaseGraderCell(repeatedCase, 'reward', true)
+    expect(repOuter.dot).toBe('warn')
+    expect(repOuter.valueText).toBe('0.83')
+    expect(repOuter.qualifier).toBe('[2/3 pass]')
+
+    const repChild1 = computeResultGraderCell(
+      repeatedCase.results[0],
+      'reward',
+      true
+    )
+    expect(repChild1.dot).toBe('none')
+    expect(`${repChild1.valueText} ${repChild1.qualifier}`).toBe('1.00 (Pass)')
+
+    const repChild2 = computeResultGraderCell(
+      repeatedCase.results[1],
+      'reward',
+      true
+    )
+    expect(repChild2.dot).toBe('none')
+    expect(repChild2.valueText).toBe('0.50')
+    expect(repChild2.qualifier).toBe('')
+  })
+
+  it('orders Test cases by primary grader ascending (Fail -> fractional/mixed -> Pass -> unscored last)', () => {
+    const sorted = sortEvalCases(
+      runDetail.cases,
+      defaultEvalTreeSort(runDetail),
+      'reward'
+    )
+    expect(sorted.map(c => c.id)).toEqual([
+      'c-fail',
+      'c-frac',
+      'c-rep',
+      'c-pass',
+      'c-unrun',
+    ])
+    expect(
+      sorted.filter(c => isFailedTestCase(c, 'reward')).map(c => c.id)
+    ).toEqual(['c-fail'])
+  })
+
+  it('flattens steps and repeats with exact TreeConnector flags and 1 tool call per tool step', () => {
+    const rows = buildEvalTreeRows(
+      runDetail,
+      [passCase, repeatedCase],
+      new Set()
+    )
+    const byId = new Map(rows.map(r => [r.id, r]))
+
+    // Single-result case expands its 4 chronological steps at depth 1.
+    const passRow = byId.get('case:c-pass')!
+    expect(passRow.depth).toBe(0)
+    expect(passRow.tree.childrenCount).toBe(4)
+    expect(passRow.toolsCell).toEqual({
+      text: '2',
+      hasError: false,
+      subtle: false,
+    })
+
+    const modelStep = byId.get('case:c-pass:step:s-1')!
+    expect(modelStep.depth).toBe(1)
+    expect(modelStep.toolsCell.text).toBe('')
+    expect(modelStep.nodeColor).toBe('var(--color-primary)')
+    expect(modelStep.tree.isLastChild).toBe(false)
+
+    const okToolStep = byId.get('case:c-pass:step:s-2')!
+    expect(okToolStep.toolsCell).toEqual({
+      text: '1',
+      hasError: false,
+      subtle: true,
+    })
+
+    const errToolStep = byId.get('case:c-pass:step:s-3')!
+    expect(errToolStep.toolsCell).toEqual({
+      text: '1',
+      hasError: true,
+      subtle: true,
+    })
+    expect(errToolStep.nodeColor).toBe('var(--color-error)')
+
+    const obsStep = byId.get('case:c-pass:step:s-4')!
+    expect(obsStep.toolsCell.text).toBe('')
+    expect(obsStep.durationCell.text).toBe('')
+    expect(obsStep.tree.isLastChild).toBe(true)
+
+    // Repeated case expands #1, #2, #3 at depth 1 and #1's tool step at depth 2.
+    const repCaseRow = byId.get('case:c-rep')!
+    expect(repCaseRow.qualifier).toBe('×3')
+    expect(repCaseRow.tree.childrenCount).toBe(3)
+
+    const rep1Row = byId.get('case:c-rep:rep:r-rep-1')!
+    expect(rep1Row.depth).toBe(1)
+    expect(rep1Row.label).toBe('#1')
+    expect(rep1Row.nodeColor).toBe('var(--color-accent)')
+    expect(rep1Row.tree.childrenCount).toBe(1)
+
+    const rep2Row = byId.get('case:c-rep:rep:r-rep-2')!
+    expect(rep2Row.label).toBe('#2')
+    expect(rep2Row.nodeColor).toBe('var(--color-warning)')
+
+    const nestedStep = byId.get('case:c-rep:rep:r-rep-1:step:s-rep-tool')!
+    expect(nestedStep.depth).toBe(2)
+    expect(nestedStep.toolsCell.text).toBe('1')
+    expect(nestedStep.tree.isLastChild).toBe(true)
+    expect(nestedStep.tree.ancestorHasNextSibling).toEqual([true, false])
+
+    expect(expandableTreeKeys(runDetail)).toEqual([
+      'case:c-pass',
+      'case:c-rep',
+      'case:c-rep:rep:r-rep-1',
+    ])
+  })
+
+  it('builds column catalog in locked order and computes footer totals', () => {
+    const mode = resolveRunCurrencyMode(runDetail)
+    const catalog = buildEvalColumnCatalog(runDetail, mode)
+    expect(catalog.map(c => c.id)).toEqual([
+      'meta:service',
+      'meta:severity',
+      'grader:reward',
+      'duration',
+      'tools',
+      'tokens',
+      'cost',
+    ])
+
+    const pickerOpts = columnOptionsForPicker(catalog)
+    expect([...new Set(pickerOpts.map(o => o.group))]).toEqual([
+      'graders',
+      'run fields',
+      'test case metadata',
+    ])
+
+    const totals = computeEvalRunFooterTotals(runDetail, mode)
+    expect(totals.caseCount).toBe(5)
+    expect(totals.graderCells['grader:reward'].qualifier).toBe('[1/5 pass]')
+    expect(totals.toolsCell).toEqual({
+      text: '4',
+      hasError: true,
+      subtle: false,
+    })
+    expect(totals.costText).toBe('$0.72')
+
+    // Stored repeatIndex drives #N repeat labels even when sparse.
+    const sparseRepCase = makeCase({
+      id: 'c-sparse',
+      results: [
+        makeResult({ id: 'r-s1', repeatIndex: 1 }),
+        makeResult({ id: 'r-s2', repeatIndex: 3 }),
+      ],
+    })
+    const sparseRows = buildEvalTreeRows(
+      { ...runDetail, cases: [sparseRepCase] },
+      [sparseRepCase],
+      new Set()
+    )
+    expect(
+      sparseRows.filter(r => r.kind === 'repeat').map(r => r.label)
+    ).toEqual(['#2', '#4'])
+
+    // Summary-only Pass/Fail drops parentheses when score is null.
+    const summaryOnlyFail = computeEvalRunFooterTotals(
+      {
+        ...runDetail,
+        cases: [],
+        summaryGrades: [
+          makeGrade({ name: 'reward', score: null, passed: false }),
+        ],
+      },
+      mode
+    )
+    expect(summaryOnlyFail.graderCells['grader:reward'].valueText).toBe('')
+    expect(summaryOnlyFail.graderCells['grader:reward'].qualifier).toBe('Fail')
+  })
+
+  it('scopes pass-rule checks per grader and avoids (Fail) or [0/N pass] on score-only graders even when trials error', () => {
+    const cleanCase = makeCase({
+      id: 'c-orca-ok',
+      ordinal: 0,
+      hasError: false,
+      results: [
+        makeResult({
+          id: 'r-orca-ok',
+          caseID: 'c-orca-ok',
+          status: 'ok',
+          hasError: false,
+          grades: [
+            makeGrade({
+              id: 'g-o-1',
+              name: 'rca_accuracy',
+              score: 1,
+              passed: null,
+            }),
+            makeGrade({
+              id: 'g-o-2',
+              name: 'reward',
+              score: 1,
+              passed: true,
+            }),
+          ],
+        }),
+      ],
+    })
+    const timedOutScoredCase = makeCase({
+      id: 'c-orca-timeout',
+      ordinal: 1,
+      hasError: true,
+      results: [
+        makeResult({
+          id: 'r-orca-timeout',
+          caseID: 'c-orca-timeout',
+          status: 'error',
+          errorMessage: 'AgentTimeoutError',
+          hasError: true,
+          grades: [
+            makeGrade({
+              id: 'g-o-3',
+              name: 'rca_accuracy',
+              score: 1,
+              passed: null,
+            }),
+            makeGrade({
+              id: 'g-o-4',
+              name: 'reward',
+              score: 0,
+              passed: false,
+            }),
+          ],
+        }),
+      ],
+    })
+
+    const orcaCases = [cleanCase, timedOutScoredCase]
+    expect(graderHasPassRule(orcaCases, 'rca_accuracy', true)).toBe(false)
+    expect(graderHasPassRule(orcaCases, 'reward', false)).toBe(true)
+
+    const scoreOnlyCell = computeCaseGraderCell(
+      timedOutScoredCase,
+      'rca_accuracy',
+      true,
+      false
+    )
+    expect(scoreOnlyCell.dot).toBe('none')
+    expect(scoreOnlyCell.valueText).toBe('1.00')
+    expect(scoreOnlyCell.qualifier).toBe('')
+
+    const resultCell = computeResultGraderCell(
+      timedOutScoredCase.results[0],
+      'rca_accuracy',
+      true,
+      false
+    )
+    expect(resultCell.valueText).toBe('1.00')
+    expect(resultCell.qualifier).toBe('')
+
+    // Case-level error still triggers failure navigation even when primary grader is score-only.
+    expect(isFailedTestCase(timedOutScoredCase, 'rca_accuracy')).toBe(true)
+
+    const orcaRun: EvalRunDetail = {
+      ...runDetail,
+      caseCount: 2,
+      passedCount: 1,
+      failedCount: 1,
+      hasPassRule: true,
+      graders: ['rca_accuracy', 'reward'],
+      primaryMetric: { name: 'rca_accuracy', meanScore: 1 },
+      cases: orcaCases,
+    }
+    const totals = computeEvalRunFooterTotals(orcaRun, {
+      kind: 'single',
+      currency: 'USD',
+    })
+    expect(totals.graderCells['grader:rca_accuracy']).toMatchObject({
+      dot: 'none',
+      valueText: '1.00',
+      qualifier: '',
+    })
+    expect(totals.graderCells['grader:reward']).toMatchObject({
+      dot: 'warn',
+      valueText: '0.50',
+      qualifier: '[1/2 pass]',
+    })
+  })
+})
+
+describe('eval-service runtime wire validation', () => {
+  it('validates and decodes listEvalRuns, getEvalRun, and deleteEvalRun payloads', async () => {
+    const runSeed: EvalSummarySeed = {
+      id: '11111111-2222-3333-4444-555566667777',
+      evaluation: 'orca-bench-rca',
+      name: 'gpt-5',
+      source: 'harbor',
+      sourceEvalID: 'hb-1',
+      model: 'gpt-5',
+      agent: 'codex-cli',
+      promptVariant: null,
+      observedTimestamp: 1_700_000_000_000_000_000n,
+      startTime: 1_700_000_000_000_000_000n,
+      endTime: null,
+      duration: 48_000_000_000n,
+      inputTokens: 1_000n,
+      outputTokens: 500n,
+      totalTokens: 1_500n,
+      totalCost: 0.12,
+      costCurrency: 'USD',
+      summaryGrades: [],
+      caseCount: 1,
+      resultCount: 1,
+      repeatCount: null,
+      passedCount: 1,
+      failedCount: 0,
+      hasPassRule: true,
+      hasError: false,
+      toolCallCount: 1,
+      hasToolError: false,
+      primaryMetricName: 'reward',
+      primaryMetricMean: 1,
+    }
+
+    const fetchSpy = vi
+      .spyOn(globalThis, 'fetch')
+      .mockResolvedValueOnce(arrowResponse(evalRunSummariesTable([runSeed])))
+      .mockResolvedValueOnce(
+        arrowResponse(
+          evalRunViewTable({
+            run: runSeed,
+            comparableRunIDs: ['22222222-3333-4444-5555-666677778888'],
+            graders: ['reward'],
+            cases: [
+              {
+                id: 'c-1',
+                sourceCaseID: 'task-1',
+                ordinal: 0,
+                name: 'Task 1',
+                metadata: {
+                  kind: 'map',
+                  value: [
+                    {
+                      key: 'order_id',
+                      value: { kind: 'int64', value: '9007199254740993' },
+                    },
+                  ],
+                },
+                hasError: false,
+                toolCallCount: 1,
+                hasToolError: false,
+              },
+            ],
+            results: [],
+            grades: [],
+            steps: [],
+          })
+        )
+      )
+      .mockImplementationOnce(async (_url, init) => {
+        const request = JSON.parse(String(init?.body)) as { id: number }
+        return new Response(
+          JSON.stringify({
+            jsonrpc: '2.0',
+            id: request.id,
+            result: { deleted: true },
+          }),
+          { status: 200 }
+        )
+      })
+
+    try {
+      const list = await telemetryAPI.listEvalRuns({
+        datasets: ['orca-bench-rca'],
+      })
+      expect(list).toHaveLength(1)
+      expect(list[0].observedTimestamp).toBe(1_700_000_000_000_000_000n)
+      expect(list[0].duration).toBe(48_000_000_000n)
+
+      const detail = await telemetryAPI.getEvalRun(runSeed.id)
+      expect(detail.comparableRunIDs).toEqual([
+        '22222222-3333-4444-5555-666677778888',
+      ])
+      expect(detail.cases[0].metadata?.kind).toBe('map')
+      expect(detail.cases[0].metadata?.value).toEqual([
+        expect.objectContaining({
+          key: 'order_id',
+          value: expect.objectContaining({
+            kind: 'int64',
+            value: 9007199254740993n,
+          }),
+        }),
+      ])
+
+      const deleted = await telemetryAPI.deleteEvalRun(runSeed.id)
+      expect(deleted).toBe(true)
+    } finally {
+      fetchSpy.mockRestore()
+    }
+  })
+})

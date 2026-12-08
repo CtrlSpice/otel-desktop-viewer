@@ -58,14 +58,21 @@ func (h *Handler) ServeArrow(w http.ResponseWriter, r *http.Request) {
 
 func writeArrowError(w http.ResponseWriter, err error) {
 	mapped, status := jsonrpc2.ErrInternal, http.StatusInternalServerError
-	for _, candidate := range []error{jsonrpc2.ErrParse, jsonrpc2.ErrInvalidParams,
-		ErrInvalidTraceID, ErrInvalidLogRef, ErrInvalidMetricRef, ErrInvalidQuery, ErrRequestCanceled} {
+	badRequest := []error{
+		jsonrpc2.ErrParse, jsonrpc2.ErrInvalidParams,
+		ErrInvalidTraceID, ErrInvalidLogRef, ErrInvalidMetricRef, ErrInvalidQuery, ErrRequestCanceled,
+	}
+	notFound := []error{
+		jsonrpc2.ErrMethodNotFound, ErrTraceNotFound, ErrLogsNotFound, ErrMetricNotFound, ErrHomeValueUnavailable,
+	}
+	badRequest, notFound = appendEvalArrowErrors(badRequest, notFound)
+	for _, candidate := range badRequest {
 		if errors.Is(err, candidate) {
 			mapped, status = candidate, http.StatusBadRequest
 			break
 		}
 	}
-	for _, candidate := range []error{jsonrpc2.ErrMethodNotFound, ErrTraceNotFound, ErrLogsNotFound, ErrMetricNotFound, ErrHomeValueUnavailable} {
+	for _, candidate := range notFound {
 		if errors.Is(err, candidate) {
 			mapped, status = candidate, http.StatusNotFound
 			break
@@ -283,6 +290,9 @@ func (h *Handler) readArrow(ctx context.Context, method string, raw json.RawMess
 		})
 		return result, h.handleStoreError(ctx, err)
 	default:
+		if result, handled, err := h.readArrowEvals(ctx, method, params); handled {
+			return result, err
+		}
 		return nil, jsonrpc2.ErrMethodNotFound
 	}
 }

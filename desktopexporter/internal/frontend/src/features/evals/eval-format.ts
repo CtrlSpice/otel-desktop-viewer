@@ -1,0 +1,273 @@
+import type { EvalRunDetail, EvalRunSummary } from '@/types/eval-types'
+
+export type EvalSemanticDot = 'pass' | 'warn' | 'fail' | 'none'
+
+export type EvalRunSortColumn = 'started' | 'dataset' | 'duration' | 'passRate'
+export type EvalSortDirection = 'asc' | 'desc'
+
+export type EvalCurrencyMode =
+  | { readonly kind: 'single'; readonly currency: string }
+  | { readonly kind: 'none' }
+  | { readonly kind: 'mixed' }
+
+export function formatEvalScore(score: number): string {
+  return score.toFixed(2)
+}
+
+export function evalCardDot(run: EvalRunSummary): EvalSemanticDot {
+  if (run.hasPassRule) {
+    if (run.caseCount > 0) {
+      if (run.passedCount === run.caseCount && !run.hasError) return 'pass'
+      if (run.passedCount === 0) return 'fail'
+      return 'warn'
+    }
+    if (run.passedCount > 0 && !run.hasError) return 'pass'
+    if (run.failedCount > 0 || run.hasError) return 'fail'
+    return 'warn'
+  }
+  if (run.hasError) return 'fail'
+  return 'none'
+}
+
+export function evalCardBadgeText(run: EvalRunSummary): string {
+  const repeatSuffix =
+    run.repeatCount !== null && run.repeatCount > 1
+      ? ` · ×${run.repeatCount}`
+      : ''
+  const countRepeats =
+    run.repeatCount !== null && run.repeatCount > 1
+      ? ` ×${run.repeatCount}`
+      : ''
+
+  if (run.hasPassRule) {
+    if (run.caseCount > 0) {
+      return `[${run.passedCount}/${run.caseCount} pass${repeatSuffix}]`
+    }
+    if (
+      run.primaryMetric?.meanScore !== null &&
+      run.primaryMetric?.meanScore !== undefined
+    ) {
+      const verdict = run.passedCount > 0 ? 'Pass' : 'Fail'
+      return `[${formatEvalScore(run.primaryMetric.meanScore)} (${verdict})]`
+    }
+    return `[${run.passedCount > 0 ? 'Pass' : 'Fail'}]`
+  }
+
+  const noun = run.caseCount === 1 ? 'case' : 'cases'
+  if (run.primaryMetric !== null && run.primaryMetric.meanScore !== null) {
+    const score = formatEvalScore(run.primaryMetric.meanScore)
+    if (run.caseCount > 0) {
+      return `[${score} ${run.primaryMetric.name} | ${run.caseCount} ${noun}${countRepeats}]`
+    }
+    return `[${score} ${run.primaryMetric.name}]`
+  }
+
+  return `[${run.caseCount} ${noun}${countRepeats}]`
+}
+
+function runSubmetaLine(
+  run: Pick<
+    EvalRunSummary,
+    'name' | 'dataset' | 'model' | 'agent' | 'promptVariant'
+  >
+): string {
+  const parts: string[] = []
+  const dataset = run.dataset.trim()
+  if (dataset) parts.push(dataset)
+  const model = run.model?.trim() ?? ''
+  if (model && model !== run.name.trim()) parts.push(model)
+  const agentOrVariant = run.agent?.trim() || run.promptVariant?.trim() || ''
+  if (agentOrVariant) parts.push(agentOrVariant)
+  return parts.join(' · ')
+}
+
+export function evalCardDatasetLine(run: EvalRunSummary): string {
+  return runSubmetaLine(run)
+}
+
+export function evalRunDisplayName(run: Pick<EvalRunSummary, 'name'>): string {
+  return run.name
+}
+
+export function evalRunDisplayNames(
+  runs: readonly Pick<EvalRunSummary, 'id' | 'name'>[]
+): Map<string, string> {
+  const out = new Map<string, string>()
+  for (const run of runs) {
+    out.set(run.id, run.name)
+  }
+  return out
+}
+
+export function evalRunModelQualifier(
+  run: Pick<EvalRunSummary, 'name' | 'model'>
+): string | null {
+  const model = run.model?.trim() ?? ''
+  if (!model || model === run.name.trim()) return null
+  return model
+}
+
+export function formatCompareRunTitle(
+  name: string,
+  modelLabel: string | null,
+  isBase: boolean,
+  prefix: string | null = null
+): string {
+  const parts: string[] = []
+  if (prefix) parts.push(prefix)
+  parts.push(name)
+  if (modelLabel) parts.push(modelLabel)
+  if (isBase) parts.push('base')
+  return parts.join(' · ')
+}
+
+export function evalHeaderSubmeta(run: EvalRunSummary): string {
+  return runSubmetaLine(run)
+}
+
+function runEffectiveTime(run: EvalRunSummary): bigint {
+  return run.startTime ?? run.observedTimestamp
+}
+
+function runPassRatio(run: EvalRunSummary): number | null {
+  if (run.hasPassRule) {
+    if (run.caseCount > 0) return run.passedCount / run.caseCount
+    return run.passedCount > 0 ? 1 : 0
+  }
+  if (
+    run.primaryMetric?.meanScore !== null &&
+    run.primaryMetric?.meanScore !== undefined
+  ) {
+    return run.primaryMetric.meanScore
+  }
+  return null
+}
+
+function compareBigInt(left: bigint, right: bigint): number {
+  return left < right ? -1 : left > right ? 1 : 0
+}
+
+export function compareEvalRuns(
+  left: EvalRunSummary,
+  right: EvalRunSummary,
+  column: EvalRunSortColumn,
+  direction: EvalSortDirection
+): number {
+  const mult = direction === 'desc' ? -1 : 1
+
+  if (column === 'duration') {
+    if (left.duration === null && right.duration === null) {
+      return (
+        compareBigInt(runEffectiveTime(right), runEffectiveTime(left)) ||
+        left.id.localeCompare(right.id)
+      )
+    }
+    if (left.duration === null) return 1
+    if (right.duration === null) return -1
+    const cmp = compareBigInt(left.duration, right.duration) * mult
+    return (
+      cmp ||
+      compareBigInt(runEffectiveTime(right), runEffectiveTime(left)) ||
+      left.id.localeCompare(right.id)
+    )
+  }
+
+  if (column === 'passRate') {
+    const leftRatio = runPassRatio(left)
+    const rightRatio = runPassRatio(right)
+    if (leftRatio === null && rightRatio === null) {
+      return (
+        compareBigInt(runEffectiveTime(right), runEffectiveTime(left)) ||
+        left.id.localeCompare(right.id)
+      )
+    }
+    if (leftRatio === null) return 1
+    if (rightRatio === null) return -1
+    const cmp = (leftRatio - rightRatio) * mult
+    return (
+      cmp ||
+      compareBigInt(runEffectiveTime(right), runEffectiveTime(left)) ||
+      left.id.localeCompare(right.id)
+    )
+  }
+
+  if (column === 'dataset') {
+    const cmp =
+      left.dataset.localeCompare(right.dataset, undefined, { numeric: true }) *
+      mult
+    return (
+      cmp ||
+      compareBigInt(runEffectiveTime(right), runEffectiveTime(left)) ||
+      left.id.localeCompare(right.id)
+    )
+  }
+
+  const cmp =
+    compareBigInt(runEffectiveTime(left), runEffectiveTime(right)) * mult
+  return (
+    cmp ||
+    compareBigInt(left.observedTimestamp, right.observedTimestamp) * mult ||
+    left.id.localeCompare(right.id)
+  )
+}
+
+export function formatEvalTokens(tokens: bigint | null): string {
+  if (tokens === null) return ''
+  if (tokens < 1_000n) return tokens.toString()
+  if (tokens < 1_000_000n) {
+    return `${(Number(tokens) / 1_000).toFixed(1)}k`
+  }
+  return `${(Number(tokens) / 1_000_000).toFixed(2)}M`
+}
+
+export function resolveRunCurrencyMode(run: EvalRunDetail): EvalCurrencyMode {
+  const seen = new Set<string>()
+  const add = (raw: string | null) => {
+    const trimmed = raw?.trim()
+    if (trimmed) seen.add(trimmed)
+  }
+  add(run.costCurrency)
+  for (const tc of run.cases) {
+    for (const res of tc.results) {
+      add(res.costCurrency)
+      for (const st of res.steps) {
+        add(st.costCurrency)
+      }
+    }
+  }
+  if (seen.size === 0) return { kind: 'none' }
+  if (seen.size === 1) {
+    const [currency] = seen
+    return { kind: 'single', currency }
+  }
+  return { kind: 'mixed' }
+}
+
+export function costColumnHeaderLabel(mode: EvalCurrencyMode): string {
+  return mode.kind === 'single' ? `Cost · ${mode.currency}` : 'Cost'
+}
+
+function formatCostAmount(amount: number): string {
+  const abs = Math.abs(amount)
+  if (abs > 0 && abs < 0.01) {
+    return amount.toFixed(4).replace(/0+$/, '').replace(/\.$/, '.00')
+  }
+  return amount.toFixed(2)
+}
+
+export function formatEvalCost(
+  cost: number | null,
+  rowCurrency: string | null,
+  mode: EvalCurrencyMode
+): string {
+  if (cost === null) return ''
+  const num = formatCostAmount(cost)
+  if (mode.kind === 'single') {
+    return mode.currency.toUpperCase() === 'USD' ? `$${num}` : num
+  }
+  if (mode.kind === 'mixed') {
+    const curr = rowCurrency?.trim()
+    return curr ? `${num} ${curr}` : num
+  }
+  return num
+}

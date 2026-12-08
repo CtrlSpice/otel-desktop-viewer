@@ -176,6 +176,7 @@ func newRootCommand(
 		newSettingsCommand(client),
 		newSkillsCommand(),
 	}
+	commands = append(commands, evalsCommands(client, now)...)
 	for _, command := range commands {
 		command.SetHelpFunc(writeCommandHelp)
 		command.SetUsageFunc(func(cmd *cobra.Command) error {
@@ -324,7 +325,9 @@ COMMANDS
   log         🪵 Inspect one complete log
   metrics     📈 Search metrics in a running viewer
   metric      📈 Inspect one Metric or its series datapoints
-  traces      🧵 Search traces in a running viewer
+`, cmd.CommandPath(), cmd.CommandPath(), cmd.CommandPath())
+	writeEvalsRootHelpLines(writer)
+	_, _ = fmt.Fprintf(writer, `  traces      🧵 Search traces in a running viewer
   trace       🧵 Inspect one complete trace
   span        🧵 Inspect one span
   attributes  🏷️ Discover attribute keys and values
@@ -350,7 +353,7 @@ VIEWER FLAGS
 GLOBAL FLAGS
   -h, --help      Help for this command
   -v, --version   Version for %s
-`, cmd.CommandPath(), cmd.CommandPath(), cmd.CommandPath(), cmd.CommandPath())
+`, cmd.CommandPath())
 }
 
 func writeCommandHelp(cmd *cobra.Command, _ []string) {

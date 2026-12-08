@@ -11,6 +11,8 @@
     onPrevious,
     onNext,
     busy = false,
+    unit = 'err',
+    noun = 'error',
   }: {
     count: number
     /** One-based position when the selection is an error. */
@@ -20,7 +22,12 @@
     onPrevious: () => void
     onNext: () => void
     busy?: boolean
+    unit?: string
+    noun?: string
   } = $props()
+  const groupLabel = $derived(
+    `${noun.slice(0, 1).toUpperCase()}${noun.slice(1)} navigation`
+  )
   let controls = $state<HTMLElement>()
   $effect.pre(() => {
     if (!busy) return
@@ -52,15 +59,15 @@
     bind:this={controls}
     class="error-nav"
     role="group"
-    aria-label="Error navigation"
+    aria-label={groupLabel}
   >
     <button
       type="button"
       class="error-nav__button"
       disabled={busy || !previous}
       onclick={onPrevious}
-      aria-label="Previous error"
-      title="Previous error"
+      aria-label="Previous {noun}"
+      title="Previous {noun}"
     >
       <HugeiconsIcon
         icon={ChevronLeftIcon}
@@ -71,15 +78,16 @@
     </button>
     <span class="error-nav__dot" aria-hidden="true"></span>
     <span aria-live="polite" class="error-nav__position">
-      [{index === null ? count : `${index}/${count}`} err]
+      [{index === null ? count : `${index}/${count}`}
+      {unit}]
     </span>
     <button
       type="button"
       class="error-nav__button"
       disabled={busy || !next}
       onclick={onNext}
-      aria-label="Next error"
-      title="Next error"
+      aria-label="Next {noun}"
+      title="Next {noun}"
     >
       <HugeiconsIcon
         icon={ChevronRightIcon}

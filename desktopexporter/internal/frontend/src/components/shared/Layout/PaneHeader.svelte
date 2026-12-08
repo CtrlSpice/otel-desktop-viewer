@@ -110,6 +110,8 @@
   type TitleProps = CommonProps & {
     mode: 'title'
     title: string
+    /** Optional content rendered directly after the title without a forced separator dot. */
+    titleTrailing?: Snippet
     /** Optional full-width second row rendered inside the header pill. */
     subrow?: Snippet
     /** Optional service name shown as "(service)" after the title. */
@@ -398,6 +400,9 @@
         <span class="pane-header__title" title={props.title}>
           {props.title}
         </span>
+        {#if props.mode === 'title' && props.titleTrailing}
+          {@render props.titleTrailing()}
+        {/if}
         {#if props.subtitle?.trim()}
           <span class="pane-header__separator" aria-hidden="true">·</span>
           <span class="pane-header__subtitle" title={props.subtitle.trim()}>

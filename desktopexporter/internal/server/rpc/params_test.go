@@ -8,6 +8,7 @@ import (
 	"regexp"
 	"testing"
 
+	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/features"
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/search"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -149,6 +150,8 @@ func TestEveryMethodHasParamNames(t *testing.T) {
 		"getMetricAttributeDefinitions": true,
 		"deleteSpansByTraceID":          true,
 		"deleteLogsByRefs":              true,
+		"getEvalAttributeDefinitions":   true,
+		"clearEvals":                    true,
 	}
 	for _, m := range dispatchedMethods() {
 		if unnamed[m] {
@@ -163,13 +166,20 @@ func TestEveryMethodHasParamNames(t *testing.T) {
 // source, so the coverage test above cannot be satisfied by a hand-copied
 // list that quietly falls behind the dispatcher.
 func dispatchedMethods() []string {
-	src, err := os.ReadFile("handler.go")
-	if err != nil {
-		panic(err)
+	files := []string{"handler.go"}
+	if features.EvalsBuilt {
+		files = append(files, "evals_enabled.go")
 	}
 	var out []string
-	for _, m := range regexp.MustCompile(`case "([a-zA-Z.]+)":`).FindAllSubmatch(src, -1) {
-		out = append(out, string(m[1]))
+	re := regexp.MustCompile(`case "([a-zA-Z.]+)":`)
+	for _, file := range files {
+		src, err := os.ReadFile(file)
+		if err != nil {
+			panic(err)
+		}
+		for _, m := range re.FindAllSubmatch(src, -1) {
+			out = append(out, string(m[1]))
+		}
 	}
 	return out
 }

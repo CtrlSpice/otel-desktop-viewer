@@ -78,6 +78,9 @@ func mapStoreError(err error) error {
 	case errors.Is(err, store.ErrStoreConnectionClosed):
 		return jsonrpc2.ErrInternal
 	default:
+		if mapped := mapEvalStoreError(err); mapped != nil {
+			return mapped
+		}
 		return jsonrpc2.ErrInternal
 	}
 }

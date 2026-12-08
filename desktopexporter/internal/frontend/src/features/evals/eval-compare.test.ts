@@ -1,0 +1,838 @@
+import { describe, expect, it } from 'vitest'
+import { getSeriesPalette } from '@/themes'
+import type {
+  EvalCase,
+  EvalGrade,
+  EvalResult,
+  EvalRunDetail,
+  EvalStep,
+} from '@/types/eval-types'
+import {
+  assignEvalRunColors,
+  buildEvalCompareColumnCatalog,
+  buildEvalCompareTreeRows,
+  buildEvalComparison,
+  compareCaseKey,
+  computeCompareCaseGraderCell,
+  computeCompareFooterTotals,
+  defaultCompareSort,
+  defaultEvalRunColor,
+  evalComparisonDownloadFilename,
+  formatCostDelta,
+  formatCountDelta,
+  formatDurationDelta,
+  formatScoreDelta,
+  formatTokenDelta,
+  resolveCompareSelection,
+  serializeEvalComparisonJSON,
+  sortCompareRows,
+} from './eval-compare'
+
+function makeGrade(overrides: Partial<EvalGrade> = {}): EvalGrade {
+  return {
+    id: 'g-1',
+    sourceGradeID: null,
+    name: 'reward',
+    rawName: 'reward',
+    grader: 'verifier',
+    passed: true,
+    score: 1,
+    explanation: 'Matched expected root cause.',
+    traceID: null,
+    spanID: null,
+    observedTimestamp: null,
+    extras: null,
+    ...overrides,
+  }
+}
+
+function makeStep(overrides: Partial<EvalStep> = {}): EvalStep {
+  return {
+    id: 's-1',
+    sourceStepID: null,
+    ordinal: 0,
+    kind: 'tool',
+    name: 'lookup_order',
+    status: 'ok',
+    errorMessage: null,
+    hasError: false,
+    input: null,
+    output: null,
+    observedTimestamp: null,
+    startTime: null,
+    endTime: null,
+    duration: 180_000_000n,
+    inputTokens: null,
+    outputTokens: null,
+    totalTokens: null,
+    cost: null,
+    costCurrency: null,
+    traceID: null,
+    spanID: null,
+    extras: null,
+    ...overrides,
+  }
+}
+
+function makeResult(overrides: Partial<EvalResult> = {}): EvalResult {
+  return {
+    id: 'r-1',
+    caseID: 'case-refund',
+    sourceResultID: null,
+    repeatIndex: null,
+    ordinal: 0,
+    status: 'passed',
+    errorMessage: null,
+    hasError: false,
+    output: { kind: 'string', value: 'Refund denied under Section 4.2.' },
+    observedTimestamp: 1_700_000_000_000_000_000n,
+    startTime: null,
+    endTime: null,
+    duration: 1_120_000_000n,
+    inputTokens: 900n,
+    outputTokens: 500n,
+    totalTokens: 1_400n,
+    cost: 0.0042,
+    costCurrency: 'USD',
+    traceID: '231d601694b04e819a2f44b1c08a0943',
+    spanID: null,
+    extras: null,
+    toolCallCount: 2,
+    hasToolError: false,
+    grades: [makeGrade()],
+    steps: [makeStep()],
+    ...overrides,
+  }
+}
+
+function makeCase(overrides: Partial<EvalCase> = {}): EvalCase {
+  return {
+    id: 'case-refund',
+    sourceCaseID: 'refund-042',
+    ordinal: 0,
+    name: 'Refund eligibility',
+    input: { kind: 'string', value: 'Can I still return these headphones?' },
+    target: { kind: 'string', value: 'Deny refund under Section 4.2.' },
+    metadata: null,
+    hasError: false,
+    toolCallCount: 2,
+    hasToolError: false,
+    results: [makeResult()],
+    ...overrides,
+  }
+}
+
+function makeRun(overrides: Partial<EvalRunDetail> = {}): EvalRunDetail {
+  return {
+    id: 'run-base',
+    dataset: 'support-policy',
+    name: 'gpt-5 + policy-v1',
+    source: 'harbor',
+    sourceEvalID: null,
+    model: 'gpt-5',
+    agent: null,
+    promptVariant: 'policy-v1',
+    observedTimestamp: 1_700_000_000_000_000_000n,
+    startTime: 1_700_000_000_000_000_000n,
+    endTime: null,
+    duration: 1_120_000_000n,
+    inputTokens: 900n,
+    outputTokens: 500n,
+    totalTokens: 1_400n,
+    cost: 0.0042,
+    costCurrency: 'USD',
+    summaryGrades: [],
+    caseCount: 2,
+    resultCount: 2,
+    repeatCount: null,
+    passedCount: 2,
+    failedCount: 0,
+    hasPassRule: true,
+    hasError: false,
+    toolCallCount: 3,
+    hasToolError: false,
+    primaryMetric: { name: 'reward', meanScore: 1 },
+    traceID: null,
+    spanID: null,
+    config: null,
+    metadata: null,
+    graders: ['reward', 'policy_citation'],
+    comparableRunIDs: ['run-target'],
+    cases: [
+      makeCase({
+        id: 'case-refund',
+        ordinal: 0,
+        name: 'Refund eligibility',
+        results: [
+          makeResult({
+            grades: [
+              makeGrade({ name: 'reward', score: 1, passed: true }),
+              makeGrade({
+                id: 'g-2',
+                name: 'policy_citation',
+                score: 1,
+                passed: true,
+              }),
+            ],
+          }),
+        ],
+      }),
+      makeCase({
+        id: 'case-ship',
+        sourceCaseID: 'ship-010',
+        ordinal: 1,
+        name: 'Shipping delay',
+        results: [
+          makeResult({
+            id: 'r-2',
+            caseID: 'case-ship',
+            duration: 900_000_000n,
+            totalTokens: 1_000n,
+            cost: 0.002,
+            toolCallCount: 1,
+            grades: [
+              makeGrade({ name: 'reward', score: 1, passed: true }),
+              makeGrade({
+                id: 'g-4',
+                name: 'policy_citation',
+                score: 1,
+                passed: true,
+              }),
+            ],
+          }),
+        ],
+      }),
+    ],
+    ...overrides,
+  }
+}
+
+describe('eval-compare pure comparison helpers', () => {
+  it('assigns contrasting theme-aware run colours from getSeriesPalette across Autumn Night and Autumn Day', () => {
+    const ids = [
+      '11111111-1111-1111-1111-111111111111',
+      '22222222-2222-2222-2222-222222222222',
+      '33333333-3333-3333-3333-333333333333',
+      '44444444-4444-4444-4444-444444444444',
+    ]
+    const hueDeg = (hex: string): number => {
+      const r = Number.parseInt(hex.slice(1, 3), 16) / 255
+      const g = Number.parseInt(hex.slice(3, 5), 16) / 255
+      const b = Number.parseInt(hex.slice(5, 7), 16) / 255
+      const max = Math.max(r, g, b)
+      const min = Math.min(r, g, b)
+      const delta = max - min
+      if (delta === 0) return 0
+      const raw =
+        max === r
+          ? ((g - b) / delta) % 6
+          : max === g
+            ? (b - r) / delta + 2
+            : (r - g) / delta + 4
+      return (raw * 60 + 360) % 360
+    }
+    const minHueGap = (colors: readonly string[]): number => {
+      const hues = colors.map(hueDeg)
+      let minGap = 360
+      for (let i = 0; i < hues.length; i++) {
+        for (let j = i + 1; j < hues.length; j++) {
+          const diff = Math.abs(hues[i]! - hues[j]!) % 360
+          minGap = Math.min(minGap, diff > 180 ? 360 - diff : diff)
+        }
+      }
+      return minGap
+    }
+
+    for (const theme of ['madoromi-aki-yoru', 'madoromi-aki-hiru'] as const) {
+      const palette = new Set(getSeriesPalette(theme))
+      for (const count of [2, 3, 4]) {
+        const assigned = assignEvalRunColors(ids.slice(0, count), theme)
+        expect(assigned.size).toBe(count)
+        expect(new Set(assigned.values()).size).toBe(count)
+        for (const hex of assigned.values()) {
+          expect(palette.has(hex)).toBe(true)
+        }
+        expect(minHueGap([...assigned.values()])).toBeGreaterThanOrEqual(55)
+      }
+      const def = defaultEvalRunColor('run-a', theme)
+      expect(defaultEvalRunColor('run-a', theme)).toBe(def)
+      expect(palette.has(def)).toBe(true)
+    }
+
+    const withOverride = assignEvalRunColors(
+      ids.slice(0, 3),
+      'madoromi-aki-yoru',
+      new Map([[ids[1]!, '#e13870']])
+    )
+    expect(withOverride.get(ids[1]!)).toBe('#e13870')
+    expect(new Set(withOverride.values()).size).toBe(3)
+  })
+
+  it('formats score, duration, tool count, token, and cost deltas cleanly', () => {
+    expect(formatScoreDelta(1, 0.25)).toEqual({ text: '-0.75', tone: 'neg' })
+    expect(formatScoreDelta(0.5, 1)).toEqual({ text: '+0.50', tone: 'pos' })
+    expect(formatScoreDelta(1, 1)).toEqual({ text: '0.00', tone: 'flat' })
+    expect(formatScoreDelta(null, 1)).toBeNull()
+
+    expect(formatDurationDelta(1_120_000_000n, 1_840_000_000n)).toEqual({
+      text: '+720.000 ms',
+      tone: 'neg',
+    })
+    expect(formatDurationDelta(1_120_000_000n, 940_000_000n)).toEqual({
+      text: '-180.000 ms',
+      tone: 'pos',
+    })
+
+    expect(formatCountDelta(2, 4)).toEqual({ text: '+2', tone: 'neg' })
+    expect(formatCountDelta(2, 2)).toEqual({ text: '0', tone: 'flat' })
+
+    expect(formatTokenDelta(1_400n, 2_100n)).toEqual({
+      text: '+700',
+      tone: 'neg',
+    })
+    expect(formatTokenDelta(1_400n, 1_300n)).toEqual({
+      text: '-100',
+      tone: 'pos',
+    })
+
+    expect(
+      formatCostDelta(0.0042, 'USD', 0.0089, 'USD', {
+        kind: 'single',
+        currency: 'USD',
+      })
+    ).toEqual({
+      text: '+$0.0047',
+      tone: 'neg',
+    })
+    expect(
+      formatCostDelta(0.0042, 'USD', 0.0031, 'USD', {
+        kind: 'single',
+        currency: 'USD',
+      })
+    ).toEqual({
+      text: '-$0.0011',
+      tone: 'pos',
+    })
+  })
+
+  it('aligns Test cases by case_id, detects regressions, sorts regressed first, and serializes lossless JSON', () => {
+    const baseRun = makeRun()
+    const targetRun = makeRun({
+      id: 'run-target',
+      name: 'claude-4.5 + policy-v1',
+      model: 'claude-4.5',
+      duration: 2_640_000_000n,
+      totalTokens: 3_100n,
+      cost: 0.0109,
+      passedCount: 1,
+      failedCount: 1,
+      primaryMetric: { name: 'reward', meanScore: 0.63 },
+      cases: [
+        makeCase({
+          id: 'case-refund',
+          ordinal: 0,
+          name: 'Refund eligibility',
+          toolCallCount: 4,
+          results: [
+            makeResult({
+              id: 'r-t-1',
+              errorMessage: 'Agent exceeded max_turns limit',
+              duration: 1_840_000_000n,
+              totalTokens: 2_100n,
+              cost: 0.0089,
+              traceID: '8f4a19b2e0714c339b85021a7d1e4012',
+              toolCallCount: 4,
+              grades: [
+                makeGrade({
+                  id: 'g-t-1',
+                  name: 'reward',
+                  score: 0.25,
+                  passed: false,
+                  explanation: 'Issued partial credit without escalation.',
+                }),
+                makeGrade({
+                  id: 'g-t-2',
+                  name: 'policy_citation',
+                  score: 1,
+                  passed: true,
+                  explanation: 'Cited Section 4.2 accurately.',
+                }),
+              ],
+              steps: [
+                makeStep({
+                  id: 'st-err',
+                  kind: 'tool',
+                  name: 'lookup_order',
+                  hasError: true,
+                  errorMessage: '504 Gateway Timeout',
+                  duration: 820_000_000n,
+                }),
+              ],
+            }),
+          ],
+        }),
+        makeCase({
+          id: 'case-ship',
+          sourceCaseID: 'ship-010',
+          ordinal: 1,
+          name: 'Shipping delay',
+          results: [
+            makeResult({
+              id: 'r-t-2',
+              caseID: 'case-ship',
+              duration: 800_000_000n,
+              totalTokens: 1_000n,
+              cost: 0.002,
+              toolCallCount: 1,
+              grades: [
+                makeGrade({ name: 'reward', score: 1, passed: true }),
+                makeGrade({
+                  id: 'g-t-4',
+                  name: 'policy_citation',
+                  score: 1,
+                  passed: true,
+                }),
+              ],
+            }),
+          ],
+        }),
+      ],
+    })
+
+    const model = buildEvalComparison(baseRun, [targetRun])
+    expect(model.totalCases).toBe(2)
+    expect(model.regressedCaseIDs).toEqual(['case-refund'])
+    expect(model.graders).toEqual(['reward', 'policy_citation'])
+
+    const refundRow = model.rows.find(r => r.caseID === 'case-refund')!
+    expect(refundRow.hasRegression).toBe(true)
+    const targetEntry = refundRow.entriesByRunID.get('run-target')!
+    expect(targetEntry.primaryDelta).toEqual({ text: '-0.75', tone: 'neg' })
+    expect(targetEntry.stepErrorCount).toBe(1)
+    expect(targetEntry.errorMessages).toEqual([
+      'Agent exceeded max_turns limit',
+    ])
+    expect(targetEntry.traceID).toBe('8f4a19b2e0714c339b85021a7d1e4012')
+
+    const sorted = sortCompareRows(model.rows, baseRun.id, defaultCompareSort())
+    expect(sorted.map(r => r.caseID)).toEqual(['case-refund', 'case-ship'])
+
+    const targetTotals = model.totalsByRunID.get('run-target')!
+    expect(targetTotals.primaryCell.qualifier).toBe('[1/2 pass]')
+    expect(targetTotals.primaryDelta).toEqual({ text: '-0.38', tone: 'neg' })
+
+    const serialized = serializeEvalComparisonJSON(model, refundRow)
+    const parsed = JSON.parse(serialized)
+    expect(parsed.caseID).toBe('case-refund')
+    expect(parsed.runs).toHaveLength(2)
+    expect(parsed.runs[1].primaryDelta).toBe('-0.75')
+    expect(evalComparisonDownloadFilename(refundRow)).toBe(
+      'eval-compare-case-refund.json'
+    )
+  })
+
+  it('computes 6-column comparison cells, real column counts, visible totals, and Depth 1/2 EvalDetails selection without experiment trace fallback', () => {
+    const baseRun = makeRun({
+      traceID: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+      cases: [
+        makeCase({
+          id: 'c-1',
+          sourceCaseID: 'case-1',
+          ordinal: 0,
+          name: 'case-1',
+          metadata: {
+            kind: 'map',
+            value: [
+              { key: 'service', value: { kind: 'string', value: 'cart' } },
+            ],
+          },
+          results: [
+            makeResult({
+              id: 'r-b-1',
+              caseID: 'c-1',
+              traceID: null,
+              duration: 1_000_000_000n,
+              totalTokens: 1_000n,
+              cost: 0.02,
+              toolCallCount: 2,
+              grades: [makeGrade({ name: 'reward', score: 1, passed: true })],
+              steps: [
+                makeStep({
+                  id: 's-b-1',
+                  kind: 'tool',
+                  name: 'lookup_order',
+                  duration: 200_000_000n,
+                }),
+              ],
+            }),
+          ],
+        }),
+        makeCase({
+          id: 'c-2',
+          sourceCaseID: 'case-2',
+          ordinal: 1,
+          name: 'case-2',
+          metadata: null,
+          results: [
+            makeResult({
+              id: 'r-b-2',
+              caseID: 'c-2',
+              traceID: 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb',
+              duration: 2_000_000_000n,
+              totalTokens: 2_000n,
+              cost: 0.04,
+              toolCallCount: 1,
+              grades: [makeGrade({ name: 'reward', score: 1, passed: true })],
+              steps: [],
+            }),
+          ],
+        }),
+      ],
+      graders: ['reward'],
+    })
+
+    const targetRun = makeRun({
+      id: 'run-target',
+      name: 'claude-sonnet',
+      cases: [
+        makeCase({
+          id: 'c-1',
+          sourceCaseID: 'case-1',
+          ordinal: 0,
+          name: 'case-1',
+          results: [
+            makeResult({
+              id: 'r-t-1',
+              caseID: 'c-1',
+              traceID: null,
+              duration: 1_500_000_000n,
+              totalTokens: 1_500n,
+              cost: 0.03,
+              toolCallCount: 3,
+              grades: [makeGrade({ name: 'reward', score: 0, passed: false })],
+              steps: [
+                makeStep({
+                  id: 's-t-1',
+                  kind: 'tool',
+                  name: 'lookup_order',
+                  hasError: true,
+                  errorMessage: 'timeout',
+                }),
+              ],
+            }),
+          ],
+        }),
+        makeCase({
+          id: 'c-2',
+          sourceCaseID: 'case-2',
+          ordinal: 1,
+          name: 'case-2',
+          results: [
+            makeResult({
+              id: 'r-t-2',
+              caseID: 'c-2',
+              traceID: null,
+              duration: 2_000_000_000n,
+              totalTokens: 2_000n,
+              cost: 0.04,
+              toolCallCount: 1,
+              grades: [makeGrade({ name: 'reward', score: 1, passed: true })],
+              steps: [],
+            }),
+          ],
+        }),
+      ],
+      graders: ['reward'],
+    })
+
+    const model = buildEvalComparison(baseRun, [targetRun])
+
+    // Result-level traceID stays null instead of silently inheriting baseRun.traceID.
+    expect(model.rows[0].entriesByRunID.get('run-base')?.traceID).toBeNull()
+    expect(model.rows[1].entriesByRunID.get('run-base')?.traceID).toBe(
+      'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb'
+    )
+
+    // Catalog counts real populated rows (service only on 1 of 2 cases).
+    const catalog = buildEvalCompareColumnCatalog(model)
+    expect(catalog.find(c => c.id === 'meta:service')?.count).toBe(1)
+
+    // Depth 0 cells for 2 runs.
+    const c1Cell = computeCompareCaseGraderCell(model.rows[0], 'reward', model)
+    expect(c1Cell.valueText).toBe('-1.00')
+    expect(c1Cell.qualifier).toBe('(Regressed)')
+    const c2Cell = computeCompareCaseGraderCell(model.rows[1], 'reward', model)
+    expect(c2Cell.valueText).toBe('0.00')
+    expect(c2Cell.qualifier).toBe('(Both pass)')
+
+    // Visible totals use [basePass to candPass pass] with ASCII to.
+    const visibleTotals = computeCompareFooterTotals(model, [model.rows[0]])
+    expect(visibleTotals.caseCount).toBe(1)
+    expect(visibleTotals.graderCells.get('grader:reward')?.qualifier).toBe(
+      '[1 to 0 pass]'
+    )
+    expect(visibleTotals.costText).toBe('+$0.01')
+
+    // Depth 1 and Depth 2 rows resolve to EvalDetails selections.
+    const treeRows = buildEvalCompareTreeRows(
+      model,
+      model.rows,
+      new Set(),
+      new Set(['run:c-1:run-target']),
+      new Map()
+    )
+    expect(
+      treeRows.some(r => r.id === 'run:c-1:run-target:res:r-t-1:step:s-t-1')
+    ).toBe(true)
+
+    const depth1Sel = resolveCompareSelection(model, 'run:c-1:run-target')
+    expect(depth1Sel?.kind).toBe('detail')
+    if (depth1Sel?.kind === 'detail') {
+      expect(depth1Sel.selection.kind).toBe('case')
+      expect(depth1Sel.selection.run.id).toBe('run-target')
+    }
+
+    const depth2Sel = resolveCompareSelection(
+      model,
+      'run:c-1:run-target:res:r-t-1:step:s-t-1'
+    )
+    expect(depth2Sel?.kind).toBe('detail')
+    if (depth2Sel?.kind === 'detail') {
+      expect(depth2Sel.selection.kind).toBe('step')
+      if (depth2Sel.selection.kind === 'step') {
+        expect(depth2Sel.selection.step.id).toBe('s-t-1')
+      }
+    }
+  })
+
+  it('aligns cases across runs by sourceCaseID when UUIDs differ, resolves Depth 1/2 to target UUIDs, and omits [0 to 0 pass] on score-only graders', () => {
+    const stepBase = makeStep({ id: 'step-sonnet-1', name: 'bash_exec' })
+    const stepCand = makeStep({ id: 'step-ds-1', name: 'bash_exec' })
+
+    const baseRun = makeRun({
+      id: 'run-sonnet',
+      name: '2026-05-05__04-10-26',
+      model: 'anthropic-claude-4.6-sonnet',
+      graders: ['rca_accuracy', 'reward'],
+      primaryMetric: { name: 'rca_accuracy', meanScore: 0.5 },
+      cases: [
+        makeCase({
+          id: 'case-sonnet-uuid-1',
+          sourceCaseID: 'orca-bench/003c01ccc301d321',
+          ordinal: 0,
+          name: '003c01ccc301d321',
+          results: [
+            makeResult({
+              id: 'res-sonnet-1',
+              caseID: 'case-sonnet-uuid-1',
+              status: 'completed',
+              grades: [
+                makeGrade({
+                  id: 'g-s-rca-1',
+                  name: 'rca_accuracy',
+                  score: 1,
+                  passed: null,
+                }),
+                makeGrade({
+                  id: 'g-s-rew-1',
+                  name: 'reward',
+                  score: 1,
+                  passed: true,
+                }),
+              ],
+              steps: [stepBase],
+            }),
+          ],
+        }),
+        makeCase({
+          id: 'case-sonnet-uuid-2',
+          sourceCaseID: 'orca-bench/004d02ddd402e432',
+          ordinal: 1,
+          name: '004d02ddd402e432',
+          hasError: true,
+          results: [
+            makeResult({
+              id: 'res-sonnet-2',
+              caseID: 'case-sonnet-uuid-2',
+              status: 'error',
+              hasError: true,
+              grades: [
+                makeGrade({
+                  id: 'g-s-rca-2',
+                  name: 'rca_accuracy',
+                  score: 0,
+                  passed: null,
+                }),
+                makeGrade({
+                  id: 'g-s-rew-2',
+                  name: 'reward',
+                  score: 0,
+                  passed: false,
+                }),
+              ],
+              steps: [],
+            }),
+          ],
+        }),
+      ],
+    })
+
+    const candRun = makeRun({
+      id: 'run-deepseek',
+      name: '2026-05-06__01-02-03',
+      model: 'deepseek-v4-pro',
+      graders: ['rca_accuracy', 'reward'],
+      primaryMetric: { name: 'rca_accuracy', meanScore: 0 },
+      cases: [
+        makeCase({
+          id: 'case-ds-uuid-1',
+          sourceCaseID: 'orca-bench/003c01ccc301d321',
+          ordinal: 0,
+          name: '003c01ccc301d321',
+          results: [
+            makeResult({
+              id: 'res-ds-1',
+              caseID: 'case-ds-uuid-1',
+              status: 'completed',
+              grades: [
+                makeGrade({
+                  id: 'g-d-rca-1',
+                  name: 'rca_accuracy',
+                  score: 0,
+                  passed: null,
+                }),
+                makeGrade({
+                  id: 'g-d-rew-1',
+                  name: 'reward',
+                  score: 0,
+                  passed: false,
+                }),
+              ],
+              steps: [stepCand],
+            }),
+          ],
+        }),
+        makeCase({
+          id: 'case-ds-uuid-2',
+          sourceCaseID: 'orca-bench/004d02ddd402e432',
+          ordinal: 1,
+          name: '004d02ddd402e432',
+          hasError: true,
+          results: [
+            makeResult({
+              id: 'res-ds-2',
+              caseID: 'case-ds-uuid-2',
+              status: 'error',
+              hasError: true,
+              grades: [
+                makeGrade({
+                  id: 'g-d-rca-2',
+                  name: 'rca_accuracy',
+                  score: 0,
+                  passed: null,
+                }),
+                makeGrade({
+                  id: 'g-d-rew-2',
+                  name: 'reward',
+                  score: 0,
+                  passed: false,
+                }),
+              ],
+              steps: [],
+            }),
+          ],
+        }),
+      ],
+    })
+
+    expect(compareCaseKey(baseRun.cases[0])).toBe('orca-bench/003c01ccc301d321')
+    const model = buildEvalComparison(baseRun, [candRun])
+    expect(model.totalCases).toBe(2)
+    expect(model.rows[0].compareKey).toBe('orca-bench/003c01ccc301d321')
+    expect(model.rows[0].entriesByRunID.get('run-deepseek')?.evalCase.id).toBe(
+      'case-ds-uuid-1'
+    )
+
+    // Identical score-only 0.00 cells on both-errored case remain dotless '(Same)'.
+    const sameRcaCell = computeCompareCaseGraderCell(
+      model.rows[1],
+      'rca_accuracy',
+      model
+    )
+    expect(sameRcaCell).toMatchObject({
+      dot: 'none',
+      valueText: '0.00',
+      qualifier: '(Same)',
+    })
+
+    // Footer keeps rca_accuracy clean without [0 to 0 pass] while keeping reward's pass count.
+    const totals = computeCompareFooterTotals(model, model.rows)
+    expect(totals.graderCells.get('grader:rca_accuracy')).toMatchObject({
+      valueText: '-0.50',
+      qualifier: '',
+    })
+    expect(totals.graderCells.get('grader:reward')).toMatchObject({
+      valueText: '-0.50',
+      qualifier: '[1 to 0 pass]',
+    })
+
+    // Depth-1 rows keep stored run names verbatim and populate modelLabel when distinct.
+    const treeRows = buildEvalCompareTreeRows(
+      model,
+      model.rows,
+      new Set(),
+      new Set(['run:case-sonnet-uuid-1:run-deepseek']),
+      new Map()
+    )
+    const sonnetRow = treeRows.find(
+      r => r.id === 'run:case-sonnet-uuid-1:run-sonnet'
+    )
+    expect(sonnetRow?.label).toBe('2026-05-05__04-10-26')
+    expect(sonnetRow?.modelLabel).toBe('anthropic-claude-4.6-sonnet')
+    expect(sonnetRow?.isBase).toBe(true)
+
+    const deepseekRow = treeRows.find(
+      r => r.id === 'run:case-sonnet-uuid-1:run-deepseek'
+    )
+    expect(deepseekRow?.label).toBe('2026-05-06__01-02-03')
+    expect(deepseekRow?.modelLabel).toBe('deepseek-v4-pro')
+    expect(deepseekRow?.isBase).toBe(false)
+
+    const sameNameBase: EvalRunDetail = {
+      ...baseRun,
+      name: '  anthropic-claude-4.6-sonnet  ',
+    }
+    const sameModelRows = buildEvalCompareTreeRows(
+      buildEvalComparison(sameNameBase, [candRun]),
+      model.rows,
+      new Set(),
+      new Set(),
+      new Map()
+    )
+    expect(
+      sameModelRows.find(r => r.id === 'run:case-sonnet-uuid-1:run-sonnet')
+        ?.modelLabel
+    ).toBeNull()
+
+    const depth1Sel = resolveCompareSelection(
+      model,
+      'run:case-sonnet-uuid-1:run-deepseek'
+    )
+    expect(depth1Sel?.kind).toBe('detail')
+    if (depth1Sel?.kind === 'detail' && depth1Sel.selection.kind === 'case') {
+      expect(depth1Sel.selection.run.id).toBe('run-deepseek')
+      expect(depth1Sel.selection.evalCase.id).toBe('case-ds-uuid-1')
+    }
+
+    const depth2Sel = resolveCompareSelection(
+      model,
+      'run:case-sonnet-uuid-1:run-deepseek:res:res-ds-1:step:step-ds-1'
+    )
+    expect(depth2Sel?.kind).toBe('detail')
+    if (depth2Sel?.kind === 'detail' && depth2Sel.selection.kind === 'step') {
+      expect(depth2Sel.selection.run.id).toBe('run-deepseek')
+      expect(depth2Sel.selection.evalCase.id).toBe('case-ds-uuid-1')
+      expect(depth2Sel.selection.step.id).toBe('step-ds-1')
+    }
+  })
+})

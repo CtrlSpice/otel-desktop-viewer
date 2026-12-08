@@ -8,14 +8,14 @@ import (
 )
 
 type rawHit struct {
-	rawName   string
-	hitName   string
-	ctxName   string
-	owner     string
-	word      string
-	parameter string
-	shared    bool
-	sql       string
+	rawName    string
+	hitName    string
+	ctxName    string
+	owner      string
+	words      []string
+	parameters []string
+	shared     bool
+	sql        string
 }
 
 // Compile selected child comparisons once over their native rows. Joining the

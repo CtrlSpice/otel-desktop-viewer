@@ -1,0 +1,772 @@
+<script lang="ts">
+  import { tick, untrack } from 'svelte'
+  import { SvelteSet } from 'svelte/reactivity'
+  import { HugeiconsIcon } from '@hugeicons/svelte'
+  import { UnfoldLessIcon, UnfoldMoreIcon } from '@hugeicons/core-free-icons'
+  import PaneHeader from '@/components/shared/Layout/WorkspaceHeader.svelte'
+  import ErrorNavigationBadge from '@/components/shared/Cards/ErrorNavigationBadge.svelte'
+  import ResizableTable, {
+    type ResizableTableColumn,
+  } from '@/components/shared/Tables/ResizableTable.svelte'
+  import TableColumnsPicker from '@/components/shared/Tables/TableColumnsPicker.svelte'
+  import TableSortButton from '@/components/shared/Tables/TableSortButton.svelte'
+  import TableColumnHeading from '@/components/shared/Tables/TableColumnHeading.svelte'
+  import { selectableTableRow } from '@/components/shared/Tables/selectable-table-row'
+  import { escapeForSelector } from '@/components/shared/Tables/table-keyboard-nav'
+  import TreeRowIdentity from '@/components/shared/Tree/TreeRowIdentity.svelte'
+  import type { EvalRunDetail } from '@/types/eval-types'
+  import {
+    evalHeaderSubmeta,
+    evalRunDisplayName,
+    resolveRunCurrencyMode,
+  } from './eval-format'
+  import {
+    buildEvalColumnCatalog,
+    buildEvalTreeRows,
+    columnOptionsForPicker,
+    computeEvalRunFooterTotals,
+    defaultEvalTreeSort,
+    expandableTreeKeys,
+    isFailedTestCase,
+    resultStepCount,
+    sortEvalCases,
+    type EvalGraderCell,
+    type EvalTextCell,
+    type EvalTreeColumnDef,
+    type EvalTreeRow,
+    type EvalTreeSort,
+  } from './eval-tree'
+
+  type Props = {
+    run: EvalRunDetail
+    selectedRowID?: string | null
+    onRequestCaseSteps?: (runID: string, caseID: string) => void
+    onExpandAllSteps?: (runID: string, caseIDs: readonly string[]) => void
+    onCollapseAllSteps?: () => void
+  }
+
+  let {
+    run: incomingRun,
+    selectedRowID = $bindable<string | null>(null),
+    onRequestCaseSteps,
+    onExpandAllSteps,
+    onCollapseAllSteps,
+  }: Props = $props()
+
+  // Retain the last valid run across outgoing branch teardown when the
+  // persistent workspace header evaluates before main unmounts this tree.
+  let retainedRun = $state.raw<EvalRunDetail>(untrack(() => incomingRun))
+  $effect.pre(() => {
+    if (incomingRun) retainedRun = incomingRun
+  })
+  let run = $derived(incomingRun ?? retainedRun)
+
+  let hostEl = $state<HTMLDivElement | null>(null)
+  let userSort = $state<EvalTreeSort | null>(null)
+  let lastRunID = $state<string | null>(null)
+
+  const collapsedKeys = new SvelteSet<string>()
+  const disabledDefaultColumnIDs = new SvelteSet<string>()
+  const enabledOptionalColumnIDs = new SvelteSet<string>()
+
+  const AUTO_COLLAPSE_STEP_THRESHOLD = 200
+
+  function countRunStepRows(detail: EvalRunDetail): number {
+    let count = 0
+    for (const tc of detail.cases) {
+      for (const res of tc.results) {
+        count += resultStepCount(res)
+      }
+    }
+    return count
+  }
+
+  function caseNeedsStepHydration(caseID: string): boolean {
+    const tc = run.cases.find(item => item.id === caseID)
+    if (!tc) return false
+    return tc.results.some(
+      res => res.steps.length === 0 && resultStepCount(res) > 0
+    )
+  }
+
+  $effect.pre(() => {
+    if (run.id !== lastRunID) {
+      lastRunID = run.id
+      userSort = null
+      collapsedKeys.clear()
+      if (countRunStepRows(run) > AUTO_COLLAPSE_STEP_THRESHOLD) {
+        for (const key of expandableTreeKeys(run)) {
+          collapsedKeys.add(key)
+        }
+      } else {
+        for (const tc of run.cases) {
+          const caseKey = `case:${tc.id}`
+          if (tc.results.length > 1) {
+            for (const res of tc.results) {
+              if (res.steps.length === 0 && resultStepCount(res) > 0) {
+                collapsedKeys.add(`${caseKey}:rep:${res.id}`)
+              }
+            }
+          } else if (
+            tc.results.length === 1 &&
+            tc.results[0].steps.length === 0 &&
+            resultStepCount(tc.results[0]) > 0
+          ) {
+            collapsedKeys.add(caseKey)
+          }
+        }
+      }
+      const firstCase = sortEvalCases(
+        run.cases,
+        defaultEvalTreeSort(run),
+        run.graders[0] ?? null
+      )[0]
+      selectedRowID = firstCase ? `case:${firstCase.id}` : null
+    }
+  })
+
+  let primaryGraderName = $derived(run.graders[0] ?? null)
+  let currencyMode = $derived(resolveRunCurrencyMode(run))
+  let catalog = $derived(buildEvalColumnCatalog(run, currencyMode))
+  let pickerOptions = $derived(columnOptionsForPicker(catalog))
+
+  function isDefaultColumn(col: EvalTreeColumnDef): boolean {
+    if (col.kind === 'metadata') return false
+    if (col.kind === 'grader') return col.key === primaryGraderName
+    return true
+  }
+
+  let activeColumnIDs = $derived(
+    catalog.flatMap(col => {
+      const enabled = isDefaultColumn(col)
+        ? !disabledDefaultColumnIDs.has(col.id)
+        : enabledOptionalColumnIDs.has(col.id)
+      return enabled ? [col.id] : []
+    })
+  )
+
+  let activeColumns = $derived.by(() => {
+    const selected = new Set(activeColumnIDs)
+    return catalog.filter(col => selected.has(col.id))
+  })
+
+  let resizableColumns = $derived<ResizableTableColumn[]>([
+    {
+      id: 'case',
+      label: 'Test case',
+      min: 134,
+      width: 180,
+    },
+    ...activeColumns.map(col => ({
+      id: col.id,
+      label: col.label,
+      min: col.minWidth,
+      width: col.defaultWidth,
+    })),
+  ])
+
+  let effectiveSort = $derived.by<EvalTreeSort>(() => {
+    if (userSort !== null) {
+      if (
+        userSort.key === 'name' ||
+        catalog.some(col => col.id === userSort?.key)
+      ) {
+        return userSort
+      }
+    }
+    return defaultEvalTreeSort(run)
+  })
+
+  let sortedCases = $derived(
+    sortEvalCases(run.cases, effectiveSort, primaryGraderName)
+  )
+
+  let rows = $derived(
+    buildEvalTreeRows(run, sortedCases, collapsedKeys, currencyMode)
+  )
+
+  let anyCaseHasChildren = $derived(
+    rows.some(row => row.depth === 0 && row.tree.childrenCount > 0)
+  )
+
+  let countDigits = $derived(
+    String(
+      rows.reduce(
+        (maximum, row) => Math.max(maximum, row.tree.childrenCount),
+        1
+      )
+    ).length
+  )
+
+  let expandableKeys = $derived(expandableTreeKeys(run))
+  let totals = $derived(computeEvalRunFooterTotals(run, currencyMode))
+
+  let headerSubmeta = $derived(evalHeaderSubmeta(run))
+  let displayName = $derived(evalRunDisplayName(run))
+
+  let failedCaseIDs = $derived(
+    sortedCases.flatMap(tc =>
+      isFailedTestCase(tc, primaryGraderName) ? [tc.id] : []
+    )
+  )
+  let failedCaseSet = $derived(new Set(failedCaseIDs))
+
+  let selectedCaseID = $derived.by<string | null>(() => {
+    if (!selectedRowID) return null
+    const matchedRow = rows.find(row => row.id === selectedRowID)
+    if (matchedRow) return matchedRow.caseID
+    if (selectedRowID.startsWith('case:')) {
+      return selectedRowID.slice(5).split(':')[0] ?? null
+    }
+    return null
+  })
+
+  let selectedCaseOrderIndex = $derived(
+    selectedCaseID === null
+      ? -1
+      : sortedCases.findIndex(tc => tc.id === selectedCaseID)
+  )
+
+  let selectedFailureIndex = $derived(
+    selectedCaseID === null ? -1 : failedCaseIDs.indexOf(selectedCaseID)
+  )
+
+  let previousFailedCaseID = $derived.by<string | null>(() => {
+    if (selectedCaseOrderIndex <= 0) return null
+    const prior = sortedCases
+      .slice(0, selectedCaseOrderIndex)
+      .findLast(tc => failedCaseSet.has(tc.id))
+    return prior?.id ?? null
+  })
+
+  let nextFailedCaseID = $derived.by<string | null>(() => {
+    const startIndex =
+      selectedCaseOrderIndex < 0 ? 0 : selectedCaseOrderIndex + 1
+    const next = sortedCases
+      .slice(startIndex)
+      .find(tc => failedCaseSet.has(tc.id))
+    return next?.id ?? null
+  })
+
+  function handleColumnsChange(nextIDs: string[]) {
+    const chosen = new Set(nextIDs)
+    for (const col of catalog) {
+      if (!isDefaultColumn(col)) {
+        if (chosen.has(col.id)) enabledOptionalColumnIDs.add(col.id)
+        else enabledOptionalColumnIDs.delete(col.id)
+      } else if (chosen.has(col.id)) {
+        disabledDefaultColumnIDs.delete(col.id)
+      } else {
+        disabledDefaultColumnIDs.add(col.id)
+      }
+    }
+  }
+
+  function toggleSort(key: string) {
+    if (effectiveSort.key === key) {
+      userSort = {
+        key,
+        direction: effectiveSort.direction === 'asc' ? 'desc' : 'asc',
+      }
+    } else {
+      userSort = { key, direction: 'asc' }
+    }
+  }
+
+  function toggleCollapse(key: string) {
+    if (collapsedKeys.has(key)) {
+      collapsedKeys.delete(key)
+      if (key.startsWith('case:')) {
+        const body = key.slice(5)
+        const repIdx = body.indexOf(':rep:')
+        const caseID = repIdx === -1 ? body : body.slice(0, repIdx)
+        if (caseID && caseNeedsStepHydration(caseID)) {
+          onRequestCaseSteps?.(run.id, caseID)
+        }
+      }
+    } else {
+      collapsedKeys.add(key)
+    }
+  }
+
+  function setAllCollapsed(collapse: boolean) {
+    collapsedKeys.clear()
+    if (collapse) {
+      for (const key of expandableKeys) {
+        collapsedKeys.add(key)
+      }
+      onCollapseAllSteps?.()
+      return
+    }
+    const missingCaseIDs = sortedCases
+      .filter(tc => caseNeedsStepHydration(tc.id))
+      .map(tc => tc.id)
+    if (missingCaseIDs.length > 0) {
+      onExpandAllSteps?.(run.id, missingCaseIDs)
+    }
+  }
+
+  async function selectCaseAndReveal(caseID: string) {
+    const rowID = `case:${caseID}`
+    selectedRowID = rowID
+    await tick()
+    const tr = hostEl?.querySelector<HTMLElement>(
+      `tr[data-eval-row-id="${escapeForSelector(rowID)}"]`
+    )
+    tr?.scrollIntoView?.({ block: 'nearest' })
+  }
+
+  function selectPreviousFailure() {
+    if (previousFailedCaseID !== null) {
+      void selectCaseAndReveal(previousFailedCaseID)
+    }
+  }
+
+  function selectNextFailure() {
+    if (nextFailedCaseID !== null) {
+      void selectCaseAndReveal(nextFailedCaseID)
+    }
+  }
+
+  function cellForColumn(
+    row: EvalTreeRow,
+    col: EvalTreeColumnDef
+  ): EvalTextCell | undefined {
+    switch (col.kind) {
+      case 'metadata':
+        return row.metaCells[col.id]
+      case 'duration':
+        return row.durationCell
+      case 'tools':
+        return row.toolsCell
+      case 'tokens':
+        return row.tokensCell
+      case 'cost':
+        return row.costCell
+      case 'grader':
+        return undefined
+    }
+  }
+
+  function toggleLabelForRow(row: EvalTreeRow): string | undefined {
+    if (!row.toggleKey) return undefined
+    const action = row.subtreeCollapsed ? 'Expand' : 'Collapse'
+    const count = row.tree.childrenCount
+    const childNoun =
+      row.kind === 'case' && row.qualifier.startsWith('×')
+        ? count === 1
+          ? 'repeat'
+          : 'repeats'
+        : count === 1
+          ? 'step'
+          : 'steps'
+    return `${action} ${row.label}, ${count} ${childNoun}`
+  }
+</script>
+
+{#snippet renderGraderContent(
+  cell: EvalGraderCell | undefined,
+  isChild: boolean
+)}
+  {#if cell && (cell.valueText || cell.qualifier)}
+    <span class="eval-grader-cell" class:eval-grader-cell--child={isChild}>
+      {#if !isChild && cell.dot !== 'none'}
+        <span class="eval-dot eval-dot--{cell.dot}" aria-hidden="true"></span>
+      {/if}
+      <span>
+        {cell.valueText}{#if cell.qualifier}<span
+            class="eval-grader-cell__qual"
+          >
+            {cell.valueText ? ` ${cell.qualifier}` : cell.qualifier}
+          </span>{/if}
+      </span>
+    </span>
+  {/if}
+{/snippet}
+
+<div
+  bind:this={hostEl}
+  class="eval-run-tree"
+  class:eval-run-tree--has-branches={anyCaseHasChildren}
+  style:--tree-count-width={countDigits > 1
+    ? `max(var(--waterfall-gutter-col), calc(${countDigits + 2}ch + 0.5rem))`
+    : undefined}
+>
+  <PaneHeader
+    pill
+    mode="title"
+    title={displayName}
+    ariaLabel="Evaluation results"
+  >
+    {#snippet titleTrailing()}
+      {#if headerSubmeta}
+        <span class="eval-run-tree__submeta-group">
+          <span class="shrink-0 text-subtle" aria-hidden="true">·</span>
+          <span class="eval-run-tree__submeta" title={headerSubmeta}>
+            {headerSubmeta}
+          </span>
+        </span>
+      {/if}
+    {/snippet}
+
+    {#snippet metaCenter()}
+      {#if failedCaseIDs.length > 0}
+        <ErrorNavigationBadge
+          count={failedCaseIDs.length}
+          index={selectedFailureIndex >= 0 ? selectedFailureIndex + 1 : null}
+          previous={previousFailedCaseID !== null}
+          next={nextFailedCaseID !== null}
+          onPrevious={selectPreviousFailure}
+          onNext={selectNextFailure}
+          unit="fail"
+          noun="failure"
+        />
+      {/if}
+    {/snippet}
+
+    {#snippet metaRight()}
+      <div
+        class="header-icon-controls"
+        role="group"
+        aria-label="Tree disclosure"
+      >
+        <button
+          type="button"
+          class="btn btn-xs chart-header-control tooltip tooltip-left"
+          onclick={() => setAllCollapsed(true)}
+          disabled={expandableKeys.length === 0}
+          aria-label="Collapse all"
+          data-tip="Collapse all"
+        >
+          <HugeiconsIcon
+            icon={UnfoldLessIcon}
+            size="1em"
+            strokeWidth={1.5}
+            class="h-4 w-4"
+            aria-hidden="true"
+          />
+        </button>
+        <button
+          type="button"
+          class="btn btn-xs chart-header-control tooltip tooltip-left"
+          onclick={() => setAllCollapsed(false)}
+          disabled={expandableKeys.length === 0}
+          aria-label="Expand all"
+          data-tip="Expand all"
+        >
+          <HugeiconsIcon
+            icon={UnfoldMoreIcon}
+            size="1em"
+            strokeWidth={1.5}
+            class="h-4 w-4"
+            aria-hidden="true"
+          />
+        </button>
+      </div>
+      <TableColumnsPicker
+        label="Tree columns"
+        options={pickerOptions}
+        selected={activeColumnIDs}
+        onchange={handleColumnsChange}
+      />
+    {/snippet}
+  </PaneHeader>
+
+  {#if run.cases.length === 0}
+    <div class="p-6 text-sm text-subtle">
+      <p>No test cases recorded for this run.</p>
+    </div>
+  {:else}
+    <ResizableTable
+      columns={resizableColumns}
+      storageKey="eval-run-tree:widths"
+      caption={`${displayName} test cases`}
+      fillColumn="case"
+      selectable
+    >
+      {#snippet header()}
+        <tr>
+          <th
+            scope="col"
+            class="table-cell eval-run-tree__first-head"
+            aria-sort={effectiveSort.key === 'name'
+              ? effectiveSort.direction === 'asc'
+                ? 'ascending'
+                : 'descending'
+              : 'none'}
+          >
+            <TableSortButton
+              label="Test case"
+              inlineDirection
+              direction={effectiveSort.key === 'name'
+                ? effectiveSort.direction
+                : undefined}
+              onclick={() => toggleSort('name')}
+            >
+              <TableColumnHeading label="Test case" />
+            </TableSortButton>
+          </th>
+          {#each activeColumns as col (col.id)}
+            <th
+              scope="col"
+              class="table-cell"
+              class:text-right={col.numeric}
+              aria-sort={effectiveSort.key === col.id
+                ? effectiveSort.direction === 'asc'
+                  ? 'ascending'
+                  : 'descending'
+                : 'none'}
+            >
+              <TableSortButton
+                label={col.label}
+                align={col.numeric ? 'right' : 'left'}
+                inlineDirection
+                direction={effectiveSort.key === col.id
+                  ? effectiveSort.direction
+                  : undefined}
+                onclick={() => toggleSort(col.id)}
+              >
+                <TableColumnHeading
+                  label={col.label}
+                  align={col.numeric ? 'right' : 'left'}
+                />
+              </TableSortButton>
+            </th>
+          {/each}
+        </tr>
+      {/snippet}
+
+      {#snippet children()}
+        {#each rows as row (row.id)}
+          {@const toggleKey = row.toggleKey}
+          <tr
+            class="table-row item-state"
+            class:table-row--selected={selectedRowID === row.id}
+            aria-selected={selectedRowID === row.id}
+            data-eval-row-id={row.id}
+            data-selectable-row
+            use:selectableTableRow={{
+              selected: selectedRowID === row.id,
+              onSelect: () => {
+                selectedRowID = row.id
+              },
+            }}
+          >
+            <td class="table-cell eval-run-tree__tree-cell">
+              <TreeRowIdentity
+                name={row.label}
+                depth={row.depth}
+                tree={row.tree}
+                color={row.nodeColor}
+                subtreeCollapsed={row.subtreeCollapsed}
+                toggleLabel={toggleLabelForRow(row)}
+                onToggle={toggleKey
+                  ? () => toggleCollapse(toggleKey)
+                  : undefined}
+                titleClass="flex items-center overflow-hidden"
+              >
+                <span class="truncate text-base-content">{row.label}</span>
+                {#if row.qualifier}
+                  <span class="ml-2 shrink-0 text-subtle">{row.qualifier}</span>
+                {/if}
+              </TreeRowIdentity>
+            </td>
+
+            {#each activeColumns as col (col.id)}
+              {#if col.kind === 'grader'}
+                <td class="table-cell text-right tabular-nums">
+                  {@render renderGraderContent(
+                    row.graderCells[col.id],
+                    row.depth > 0
+                  )}
+                </td>
+              {:else}
+                {@const cell = cellForColumn(row, col)}
+                <td
+                  class="table-cell truncate"
+                  class:text-right={col.numeric}
+                  class:tabular-nums={col.numeric}
+                  class:eval-cell--muted={row.depth > 0 && col.numeric}
+                  class:eval-cell--subtle={!(row.depth > 0 && col.numeric) &&
+                    Boolean(cell?.subtle)}
+                >
+                  {#if cell && cell.text}
+                    {#if cell.hasError}
+                      <span
+                        class="inline-flex items-center justify-end gap-1.5"
+                      >
+                        <span class="eval-dot eval-dot--fail" aria-hidden="true"
+                        ></span>
+                        <span>{cell.text}</span>
+                      </span>
+                    {:else}
+                      {cell.text}
+                    {/if}
+                  {/if}
+                </td>
+              {/if}
+            {/each}
+          </tr>
+        {/each}
+      {/snippet}
+
+      {#snippet footer()}
+        <tr
+          class="eval-run-tree__totals"
+          aria-label="Totals for shown test cases"
+        >
+          <th
+            scope="row"
+            class="table-cell eval-run-tree__first-head text-left font-normal text-base-content"
+          >
+            Total
+            <span class="ml-1 tabular-nums text-subtle">
+              [{totals.caseCount}]
+            </span>
+          </th>
+          {#each activeColumns as col (col.id)}
+            {#if col.kind === 'grader'}
+              <td class="table-cell text-right tabular-nums">
+                {@render renderGraderContent(totals.graderCells[col.id], false)}
+              </td>
+            {:else if col.kind === 'duration'}
+              <td class="table-cell text-right tabular-nums">
+                {totals.durationText}
+              </td>
+            {:else if col.kind === 'tools'}
+              <td class="table-cell text-right tabular-nums">
+                {#if totals.toolsCell.text}
+                  {#if totals.toolsCell.hasError}
+                    <span class="inline-flex items-center justify-end gap-1.5">
+                      <span class="eval-dot eval-dot--fail" aria-hidden="true"
+                      ></span>
+                      <span>{totals.toolsCell.text}</span>
+                    </span>
+                  {:else}
+                    {totals.toolsCell.text}
+                  {/if}
+                {/if}
+              </td>
+            {:else if col.kind === 'tokens'}
+              <td class="table-cell text-right tabular-nums">
+                {totals.tokensText}
+              </td>
+            {:else if col.kind === 'cost'}
+              <td class="table-cell text-right tabular-nums">
+                {totals.costText}
+              </td>
+            {:else}
+              <td class="table-cell"></td>
+            {/if}
+          {/each}
+        </tr>
+      {/snippet}
+    </ResizableTable>
+  {/if}
+</div>
+
+<style lang="postcss">
+  @reference "../../app.css";
+
+  .eval-run-tree {
+    @apply flex h-full min-h-0 min-w-0 flex-1 flex-col overflow-hidden bg-base-100;
+    --waterfall-gutter-col: 14px;
+    --waterfall-gutter-tail: 2px;
+    --tree-count-width: 18px;
+  }
+
+  .eval-run-tree :global(.table-cell),
+  .eval-run-tree :global(.tree-row-identity__title),
+  .eval-run-tree :global(.table-sort) {
+    font-size: 0.75rem;
+  }
+
+  .eval-run-tree :global(.table-cell) {
+    padding-inline: 0.25rem;
+  }
+
+  .eval-run-tree__submeta-group {
+    @apply flex min-w-0 items-center gap-2 overflow-hidden;
+    flex: 0 100 auto;
+  }
+
+  @container header (max-width: 42rem) {
+    .eval-run-tree__submeta-group {
+      display: none;
+    }
+  }
+
+  .eval-run-tree__submeta {
+    @apply min-w-0 truncate text-sm font-normal;
+    color: var(--color-subtle);
+  }
+
+  .eval-run-tree__tree-cell {
+    padding-block: 0;
+    padding-inline: 0.25rem;
+  }
+
+  .eval-run-tree__first-head {
+    padding-left: calc(
+      0.25rem + var(--waterfall-gutter-col) + var(--waterfall-gutter-tail) +
+        0.25rem
+    );
+  }
+
+  .eval-run-tree--has-branches .eval-run-tree__first-head {
+    padding-left: calc(
+      0.25rem + var(--tree-count-width) + var(--waterfall-gutter-col) +
+        var(--waterfall-gutter-tail) + 0.25rem
+    );
+  }
+
+  .eval-run-tree :global(.resizable-table__table tfoot) {
+    position: sticky;
+    bottom: 0;
+    z-index: 5;
+    background-color: var(--color-base-100);
+  }
+
+  .eval-run-tree :global(.resizable-table__table tfoot :is(th, td)) {
+    font-weight: 400;
+  }
+
+  .eval-run-tree__totals {
+    height: var(--table-row-h);
+  }
+
+  .eval-grader-cell {
+    @apply inline-flex min-w-0 items-center justify-end gap-2 whitespace-nowrap tabular-nums;
+    color: var(--color-base-content);
+  }
+
+  .eval-grader-cell__qual {
+    color: var(--color-subtle);
+  }
+
+  .eval-grader-cell--child,
+  .eval-grader-cell--child .eval-grader-cell__qual,
+  .eval-cell--muted {
+    color: var(--color-muted);
+  }
+
+  .eval-cell--subtle {
+    color: var(--color-subtle);
+  }
+
+  .eval-dot {
+    @apply size-2 shrink-0 rounded-full;
+  }
+
+  .eval-dot--pass {
+    background-color: var(--color-accent);
+  }
+
+  .eval-dot--warn {
+    background-color: var(--color-warning);
+  }
+
+  .eval-dot--fail {
+    background-color: var(--color-error);
+  }
+</style>

@@ -1,0 +1,796 @@
+<script lang="ts">
+  import { tick, untrack } from 'svelte'
+  import { SvelteSet } from 'svelte/reactivity'
+  import { HugeiconsIcon } from '@hugeicons/svelte'
+  import {
+    GitCompareIcon,
+    UnfoldLessIcon,
+    UnfoldMoreIcon,
+  } from '@hugeicons/core-free-icons'
+  import PaneHeader from '@/components/shared/Layout/WorkspaceHeader.svelte'
+  import ErrorNavigationBadge from '@/components/shared/Cards/ErrorNavigationBadge.svelte'
+  import LoadingStatus from '@/components/shared/LoadingStatus.svelte'
+  import ResizableTable, {
+    type ResizableTableColumn,
+  } from '@/components/shared/Tables/ResizableTable.svelte'
+  import TableColumnsPicker from '@/components/shared/Tables/TableColumnsPicker.svelte'
+  import TableSortButton from '@/components/shared/Tables/TableSortButton.svelte'
+  import TableColumnHeading from '@/components/shared/Tables/TableColumnHeading.svelte'
+  import { selectableTableRow } from '@/components/shared/Tables/selectable-table-row'
+  import { escapeForSelector } from '@/components/shared/Tables/table-keyboard-nav'
+  import TreeRowIdentity from '@/components/shared/Tree/TreeRowIdentity.svelte'
+  import { themeSignal } from '@/state/theme.svelte'
+  import type { EvalRunDetail } from '@/types/eval-types'
+  import { evalRunDisplayName, formatCompareRunTitle } from './eval-format'
+  import type {
+    EvalGraderCell,
+    EvalTextCell,
+    EvalTreeColumnDef,
+  } from './eval-tree'
+  import {
+    buildEvalCompareColumnCatalog,
+    buildEvalCompareTreeRows,
+    buildEvalComparison,
+    caseIDFromCompareRowID,
+    compareCaseStatus,
+    compareColumnOptionsForPicker,
+    computeCompareFooterTotals,
+    defaultEvalCompareTreeSort,
+    expandableCompareCaseKeys,
+    expandableCompareStepKeys,
+    resolveCompareSelection,
+    sortEvalCompareTreeCases,
+    type EvalCompareSort,
+    type EvalCompareTreeRow,
+  } from './eval-compare'
+
+  type Props = {
+    baseRun: EvalRunDetail
+    targetRuns: readonly EvalRunDetail[]
+    runColors: ReadonlyMap<string, string>
+    selectedRowID?: string | null
+    pendingTargets?: boolean
+    onRequestCaseSteps?: (runID: string, caseID: string) => void
+    onExpandAllSteps?: (
+      pairs: readonly { readonly runID: string; readonly caseID: string }[]
+    ) => void
+    onCollapseAllSteps?: () => void
+  }
+
+  let {
+    baseRun: incomingBase,
+    targetRuns,
+    runColors,
+    selectedRowID = $bindable<string | null>(null),
+    pendingTargets = false,
+    onRequestCaseSteps,
+    onExpandAllSteps,
+    onCollapseAllSteps,
+  }: Props = $props()
+
+  // Retain the last valid base run across outgoing branch teardown when the
+  // persistent workspace header evaluates before main unmounts this tree.
+  let retainedBase = $state.raw<EvalRunDetail>(untrack(() => incomingBase))
+  $effect.pre(() => {
+    if (incomingBase) retainedBase = incomingBase
+  })
+  let baseRun = $derived(incomingBase ?? retainedBase)
+
+  let hostEl = $state<HTMLDivElement | null>(null)
+  let userSort = $state<EvalCompareSort | null>(null)
+  let lastBaseID = $state<string | null>(null)
+
+  const collapsedCaseKeys = new SvelteSet<string>()
+  const expandedStepRunKeys = new SvelteSet<string>()
+  const disabledDefaultColumnIDs = new SvelteSet<string>()
+  const enabledOptionalColumnIDs = new SvelteSet<string>()
+
+  let model = $derived(buildEvalComparison(baseRun, targetRuns))
+  let catalog = $derived(buildEvalCompareColumnCatalog(model))
+  let pickerOptions = $derived(compareColumnOptionsForPicker(catalog))
+
+  function isDefaultColumn(col: EvalTreeColumnDef): boolean {
+    if (col.kind === 'metadata') return false
+    if (col.kind === 'grader') return col.key === model.primaryGraderName
+    return true
+  }
+
+  let activeColumnIDs = $derived(
+    catalog.flatMap(col => {
+      const enabled = isDefaultColumn(col)
+        ? !disabledDefaultColumnIDs.has(col.id)
+        : enabledOptionalColumnIDs.has(col.id)
+      return enabled ? [col.id] : []
+    })
+  )
+
+  let activeColumns = $derived.by(() => {
+    const selected = new Set(activeColumnIDs)
+    return catalog.filter(col => selected.has(col.id))
+  })
+
+  let resizableColumns = $derived<ResizableTableColumn[]>([
+    {
+      id: 'case',
+      label: 'Test case',
+      min: 126,
+      width: 170,
+    },
+    ...activeColumns.map(col => ({
+      id: col.id,
+      label: col.label,
+      min: col.minWidth,
+      width: col.defaultWidth,
+    })),
+  ])
+
+  let effectiveSort = $derived.by<EvalCompareSort>(() => {
+    if (userSort !== null) {
+      if (
+        userSort.key === 'name' ||
+        catalog.some(col => col.id === userSort?.key)
+      ) {
+        return userSort
+      }
+    }
+    return defaultEvalCompareTreeSort(model)
+  })
+
+  let sortedVisibleCases = $derived(
+    sortEvalCompareTreeCases(model.rows, effectiveSort, model)
+  )
+
+  let rows = $derived(
+    buildEvalCompareTreeRows(
+      model,
+      sortedVisibleCases,
+      collapsedCaseKeys,
+      expandedStepRunKeys,
+      runColors,
+      themeSignal.value
+    )
+  )
+
+  let anyCaseHasChildren = $derived(
+    rows.some(row => row.depth === 0 && row.tree.childrenCount > 0)
+  )
+
+  let countDigits = $derived(
+    String(
+      rows.reduce(
+        (maximum, row) => Math.max(maximum, row.tree.childrenCount),
+        1
+      )
+    ).length
+  )
+
+  let expandableCaseKeys = $derived(
+    expandableCompareCaseKeys(model, sortedVisibleCases)
+  )
+  let expandableStepKeys = $derived(
+    expandableCompareStepKeys(model, sortedVisibleCases)
+  )
+  let totals = $derived(computeCompareFooterTotals(model, sortedVisibleCases))
+
+  let regressedCaseIDs = $derived(
+    sortedVisibleCases.flatMap(r =>
+      compareCaseStatus(r, model) === 'regressed' ? [r.caseID] : []
+    )
+  )
+  let regressedSet = $derived(new Set(regressedCaseIDs))
+
+  $effect.pre(() => {
+    if (baseRun.id !== lastBaseID) {
+      lastBaseID = baseRun.id
+      userSort = null
+      collapsedCaseKeys.clear()
+      expandedStepRunKeys.clear()
+    }
+    const selCaseID = caseIDFromCompareRowID(selectedRowID)
+    const caseVisible =
+      selCaseID !== null && sortedVisibleCases.some(r => r.caseID === selCaseID)
+    const selectionValid =
+      caseVisible && resolveCompareSelection(model, selectedRowID) !== null
+    if (!selectionValid) {
+      if (caseVisible && selCaseID !== null) {
+        selectedRowID = `case:${selCaseID}`
+      } else {
+        selectedRowID = sortedVisibleCases[0]
+          ? `case:${sortedVisibleCases[0].caseID}`
+          : null
+      }
+    }
+  })
+
+  let selectedCaseID = $derived(caseIDFromCompareRowID(selectedRowID))
+
+  let selectedOrderIndex = $derived(
+    selectedCaseID === null
+      ? -1
+      : sortedVisibleCases.findIndex(r => r.caseID === selectedCaseID)
+  )
+
+  let selectedRegressionIndex = $derived(
+    selectedCaseID === null ? -1 : regressedCaseIDs.indexOf(selectedCaseID)
+  )
+
+  let previousRegressedCaseID = $derived.by<string | null>(() => {
+    if (selectedOrderIndex <= 0) return null
+    const prior = sortedVisibleCases
+      .slice(0, selectedOrderIndex)
+      .findLast(r => regressedSet.has(r.caseID))
+    return prior?.caseID ?? null
+  })
+
+  let nextRegressedCaseID = $derived.by<string | null>(() => {
+    const startIdx = selectedOrderIndex < 0 ? 0 : selectedOrderIndex + 1
+    const next = sortedVisibleCases
+      .slice(startIdx)
+      .find(r => regressedSet.has(r.caseID))
+    return next?.caseID ?? null
+  })
+
+  function handleColumnsChange(nextIDs: string[]) {
+    const chosen = new Set(nextIDs)
+    for (const col of catalog) {
+      if (!isDefaultColumn(col)) {
+        if (chosen.has(col.id)) enabledOptionalColumnIDs.add(col.id)
+        else enabledOptionalColumnIDs.delete(col.id)
+      } else if (chosen.has(col.id)) {
+        disabledDefaultColumnIDs.delete(col.id)
+      } else {
+        disabledDefaultColumnIDs.add(col.id)
+      }
+    }
+  }
+
+  function toggleSort(key: string) {
+    if (effectiveSort.key === key) {
+      userSort = {
+        key,
+        direction: effectiveSort.direction === 'asc' ? 'desc' : 'asc',
+      }
+    } else {
+      userSort = { key, direction: 'asc' }
+    }
+  }
+
+  function toggleNode(row: EvalCompareTreeRow) {
+    const key = row.toggleKey
+    if (!key) return
+    if (row.kind === 'case') {
+      if (collapsedCaseKeys.has(key)) collapsedCaseKeys.delete(key)
+      else collapsedCaseKeys.add(key)
+      return
+    }
+    if (row.kind === 'run') {
+      if (expandedStepRunKeys.has(key)) {
+        expandedStepRunKeys.delete(key)
+      } else {
+        expandedStepRunKeys.add(key)
+        if (row.runID) {
+          const entry = model.rows
+            .find(r => r.caseID === row.caseID)
+            ?.entriesByRunID.get(row.runID)
+          if (entry && entry.stepCount > 0 && entry.steps.length === 0) {
+            onRequestCaseSteps?.(row.runID, entry.evalCase.id)
+          }
+        }
+      }
+    }
+  }
+
+  function collapseAll() {
+    collapsedCaseKeys.clear()
+    expandedStepRunKeys.clear()
+    for (const key of expandableCaseKeys) {
+      collapsedCaseKeys.add(key)
+    }
+    onCollapseAllSteps?.()
+  }
+
+  function expandAll() {
+    collapsedCaseKeys.clear()
+    expandedStepRunKeys.clear()
+    for (const key of expandableStepKeys) {
+      expandedStepRunKeys.add(key)
+    }
+    const pairs: { readonly runID: string; readonly caseID: string }[] = []
+    for (const row of sortedVisibleCases) {
+      for (const run of model.runs) {
+        const entry = row.entriesByRunID.get(run.id)
+        if (entry && entry.stepCount > 0 && entry.steps.length === 0) {
+          pairs.push({ runID: run.id, caseID: entry.evalCase.id })
+        }
+      }
+    }
+    if (pairs.length > 0) {
+      onExpandAllSteps?.(pairs)
+    }
+  }
+
+  async function selectCaseAndReveal(caseID: string) {
+    const rowID = `case:${caseID}`
+    selectedRowID = rowID
+    await tick()
+    const tr = hostEl?.querySelector<HTMLElement>(
+      `tr[data-eval-compare-row-id="${escapeForSelector(rowID)}"]`
+    )
+    tr?.scrollIntoView?.({ block: 'nearest' })
+  }
+
+  function selectPreviousRegression() {
+    if (previousRegressedCaseID !== null) {
+      void selectCaseAndReveal(previousRegressedCaseID)
+    }
+  }
+
+  function selectNextRegression() {
+    if (nextRegressedCaseID !== null) {
+      void selectCaseAndReveal(nextRegressedCaseID)
+    }
+  }
+
+  function cellForColumn(
+    row: EvalCompareTreeRow,
+    col: EvalTreeColumnDef
+  ): EvalTextCell | undefined {
+    switch (col.kind) {
+      case 'metadata':
+        return row.metaCells.get(col.id)
+      case 'duration':
+        return row.durationCell
+      case 'tools':
+        return row.toolsCell
+      case 'tokens':
+        return row.tokensCell
+      case 'cost':
+        return row.costCell
+      case 'grader':
+        return undefined
+    }
+  }
+
+  function toggleLabelForRow(row: EvalCompareTreeRow): string | undefined {
+    if (!row.toggleKey) return undefined
+    const action = row.subtreeCollapsed ? 'Expand' : 'Collapse'
+    const count = row.tree.childrenCount
+    const childNoun =
+      row.kind === 'case'
+        ? count === 1
+          ? 'run'
+          : 'runs'
+        : count === 1
+          ? 'step'
+          : 'steps'
+    return `${action} ${row.label}, ${count} ${childNoun}`
+  }
+</script>
+
+{#snippet renderGraderContent(
+  cell: EvalGraderCell | undefined,
+  isChild: boolean
+)}
+  {#if cell && (cell.valueText || cell.qualifier)}
+    <span class="eval-grader-cell" class:eval-grader-cell--child={isChild}>
+      {#if !isChild && cell.dot !== 'none'}
+        <span class="eval-dot eval-dot--{cell.dot}" aria-hidden="true"></span>
+      {/if}
+      <span>
+        {cell.valueText}{#if cell.qualifier}<span
+            class="eval-grader-cell__qual"
+          >
+            {cell.valueText ? ` ${cell.qualifier}` : cell.qualifier}
+          </span>{/if}
+      </span>
+    </span>
+  {/if}
+{/snippet}
+
+<div
+  bind:this={hostEl}
+  class="eval-compare-tree"
+  class:eval-compare-tree--has-branches={anyCaseHasChildren}
+  style:--tree-count-width={countDigits > 1
+    ? `max(var(--waterfall-gutter-col), calc(${countDigits + 2}ch + 0.5rem))`
+    : undefined}
+>
+  <PaneHeader
+    pill
+    mode="title"
+    title={baseRun.dataset.trim() || 'Compare'}
+    ariaLabel="Evaluation comparison"
+  >
+    {#snippet leading()}
+      <HugeiconsIcon
+        icon={GitCompareIcon}
+        size={16}
+        strokeWidth={1.5}
+        aria-hidden="true"
+      />
+    {/snippet}
+
+    {#snippet metaCenter()}
+      {#if targetRuns.length > 0 && regressedCaseIDs.length > 0}
+        <ErrorNavigationBadge
+          count={regressedCaseIDs.length}
+          index={selectedRegressionIndex >= 0
+            ? selectedRegressionIndex + 1
+            : null}
+          previous={previousRegressedCaseID !== null}
+          next={nextRegressedCaseID !== null}
+          onPrevious={selectPreviousRegression}
+          onNext={selectNextRegression}
+          unit="regressed"
+          noun="regression"
+        />
+      {/if}
+    {/snippet}
+
+    {#snippet metaRight()}
+      {#if targetRuns.length > 0}
+        <div
+          class="header-icon-controls"
+          role="group"
+          aria-label="Tree disclosure"
+        >
+          <button
+            type="button"
+            class="btn btn-xs chart-header-control tooltip tooltip-left"
+            onclick={collapseAll}
+            disabled={expandableCaseKeys.length === 0 &&
+              expandableStepKeys.length === 0}
+            aria-label="Collapse all"
+            data-tip="Collapse all"
+          >
+            <HugeiconsIcon
+              icon={UnfoldLessIcon}
+              size="1em"
+              strokeWidth={1.5}
+              class="h-4 w-4"
+              aria-hidden="true"
+            />
+          </button>
+          <button
+            type="button"
+            class="btn btn-xs chart-header-control tooltip tooltip-left"
+            onclick={expandAll}
+            disabled={expandableCaseKeys.length === 0 &&
+              expandableStepKeys.length === 0}
+            aria-label="Expand all"
+            data-tip="Expand all"
+          >
+            <HugeiconsIcon
+              icon={UnfoldMoreIcon}
+              size="1em"
+              strokeWidth={1.5}
+              class="h-4 w-4"
+              aria-hidden="true"
+            />
+          </button>
+        </div>
+        <TableColumnsPicker
+          label="Tree columns"
+          options={pickerOptions}
+          selected={activeColumnIDs}
+          onchange={handleColumnsChange}
+        />
+      {/if}
+    {/snippet}
+  </PaneHeader>
+
+  {#if targetRuns.length === 0}
+    <div class="eval-compare-tree__empty">
+      {#if pendingTargets}
+        <LoadingStatus pending label="Loading compared runs…" />
+      {:else}
+        <p class="text-sm text-subtle">
+          Select another run on the left to compare against {evalRunDisplayName(
+            baseRun
+          )}
+        </p>
+      {/if}
+    </div>
+  {:else if sortedVisibleCases.length === 0}
+    <div class="eval-compare-tree__empty">
+      <p class="text-sm text-subtle">No test cases available to compare.</p>
+    </div>
+  {:else}
+    <ResizableTable
+      columns={resizableColumns}
+      storageKey="eval-compare-tree:widths"
+      caption="Evaluation run comparison"
+      fillColumn="case"
+      selectable
+    >
+      {#snippet header()}
+        <tr>
+          <th
+            scope="col"
+            class="table-cell eval-compare-tree__first-head"
+            aria-sort={effectiveSort.key === 'name'
+              ? effectiveSort.direction === 'asc'
+                ? 'ascending'
+                : 'descending'
+              : 'none'}
+          >
+            <TableSortButton
+              label="Test case"
+              inlineDirection
+              direction={effectiveSort.key === 'name'
+                ? effectiveSort.direction
+                : undefined}
+              onclick={() => toggleSort('name')}
+            >
+              <TableColumnHeading label="Test case" />
+            </TableSortButton>
+          </th>
+          {#each activeColumns as col (col.id)}
+            <th
+              scope="col"
+              class="table-cell"
+              class:text-right={col.numeric}
+              aria-sort={effectiveSort.key === col.id
+                ? effectiveSort.direction === 'asc'
+                  ? 'ascending'
+                  : 'descending'
+                : 'none'}
+            >
+              <TableSortButton
+                label={col.label}
+                align={col.numeric ? 'right' : 'left'}
+                inlineDirection
+                direction={effectiveSort.key === col.id
+                  ? effectiveSort.direction
+                  : undefined}
+                onclick={() => toggleSort(col.id)}
+              >
+                <TableColumnHeading
+                  label={col.label}
+                  align={col.numeric ? 'right' : 'left'}
+                />
+              </TableSortButton>
+            </th>
+          {/each}
+        </tr>
+      {/snippet}
+
+      {#snippet children()}
+        {#each rows as row (row.id)}
+          <tr
+            class="table-row item-state"
+            class:table-row--selected={selectedRowID === row.id}
+            aria-selected={selectedRowID === row.id}
+            data-eval-compare-row-id={row.id}
+            data-selectable-row
+            use:selectableTableRow={{
+              selected: selectedRowID === row.id,
+              onSelect: () => {
+                selectedRowID = row.id
+              },
+            }}
+          >
+            <td class="table-cell eval-compare-tree__tree-cell">
+              <TreeRowIdentity
+                name={row.kind === 'run'
+                  ? formatCompareRunTitle(row.label, row.modelLabel, row.isBase)
+                  : row.label}
+                depth={row.depth}
+                tree={row.tree}
+                color={row.nodeColor}
+                subtreeCollapsed={row.subtreeCollapsed}
+                toggleLabel={toggleLabelForRow(row)}
+                onToggle={row.toggleKey ? () => toggleNode(row) : undefined}
+                titleClass="flex min-w-0 items-center overflow-hidden"
+              >
+                <span
+                  class="min-w-0 truncate"
+                  class:text-base-content={row.depth === 0}
+                  class:eval-compare-tree__child-label={row.depth > 0}
+                >
+                  {row.label}
+                </span>
+                {#if row.modelLabel}
+                  <span class="ml-1.5 shrink-0 eval-compare-tree__model">
+                    · {row.modelLabel}
+                  </span>
+                {/if}
+                {#if row.isBase}
+                  <span class="ml-1.5 shrink-0 text-secondary">· base</span>
+                {/if}
+                {#if row.stepKind}
+                  <span class="ml-1.5 shrink-0 eval-compare-tree__step-kind">
+                    {row.stepKind}
+                  </span>
+                {/if}
+              </TreeRowIdentity>
+            </td>
+
+            {#each activeColumns as col (col.id)}
+              {#if col.kind === 'grader'}
+                <td class="table-cell text-right tabular-nums">
+                  {@render renderGraderContent(
+                    row.graderCells.get(col.id),
+                    row.depth > 0
+                  )}
+                </td>
+              {:else}
+                {@const cell = cellForColumn(row, col)}
+                <td
+                  class="table-cell truncate"
+                  class:text-right={col.numeric}
+                  class:tabular-nums={col.numeric}
+                  class:eval-cell--muted={row.depth > 0 && col.numeric}
+                  class:eval-cell--subtle={!(row.depth > 0 && col.numeric) &&
+                    Boolean(cell?.subtle)}
+                >
+                  {#if cell && cell.text}
+                    {#if cell.hasError}
+                      <span
+                        class="inline-flex items-center justify-end gap-1.5"
+                      >
+                        <span class="eval-dot eval-dot--fail" aria-hidden="true"
+                        ></span>
+                        <span>{cell.text}</span>
+                      </span>
+                    {:else}
+                      {cell.text}
+                    {/if}
+                  {/if}
+                </td>
+              {/if}
+            {/each}
+          </tr>
+        {/each}
+      {/snippet}
+
+      {#snippet footer()}
+        <tr
+          class="eval-compare-tree__totals"
+          aria-label="Totals for shown test cases"
+        >
+          <th
+            scope="row"
+            class="table-cell eval-compare-tree__first-head text-left font-normal text-base-content"
+          >
+            Total
+            <span class="ml-1 tabular-nums text-subtle">
+              [{totals.caseCount}]
+            </span>
+          </th>
+          {#each activeColumns as col (col.id)}
+            {#if col.kind === 'grader'}
+              <td class="table-cell text-right tabular-nums">
+                {@render renderGraderContent(
+                  totals.graderCells.get(col.id),
+                  false
+                )}
+              </td>
+            {:else if col.kind === 'duration'}
+              <td class="table-cell text-right tabular-nums">
+                {totals.durationText}
+              </td>
+            {:else if col.kind === 'tools'}
+              <td class="table-cell text-right tabular-nums">
+                {totals.toolsText}
+              </td>
+            {:else if col.kind === 'tokens'}
+              <td class="table-cell text-right tabular-nums">
+                {totals.tokensText}
+              </td>
+            {:else if col.kind === 'cost'}
+              <td class="table-cell text-right tabular-nums">
+                {totals.costText}
+              </td>
+            {:else}
+              <td class="table-cell"></td>
+            {/if}
+          {/each}
+        </tr>
+      {/snippet}
+    </ResizableTable>
+  {/if}
+</div>
+
+<style lang="postcss">
+  @reference "../../app.css";
+
+  .eval-compare-tree {
+    @apply flex h-full min-h-0 min-w-0 flex-1 flex-col overflow-hidden bg-base-100;
+    --waterfall-gutter-col: 14px;
+    --waterfall-gutter-tail: 2px;
+    --tree-count-width: 18px;
+  }
+
+  .eval-compare-tree :global(.table-cell),
+  .eval-compare-tree :global(.tree-row-identity__title),
+  .eval-compare-tree :global(.table-sort) {
+    font-size: 0.75rem;
+  }
+
+  .eval-compare-tree :global(.table-cell) {
+    padding-inline: 0.25rem;
+  }
+
+  .eval-compare-tree__empty {
+    @apply flex flex-1 items-center justify-center p-6 text-center;
+  }
+
+  .eval-compare-tree__tree-cell {
+    padding-block: 0;
+    padding-inline: 0.25rem;
+  }
+
+  .eval-compare-tree__first-head {
+    padding-left: calc(
+      0.25rem + var(--waterfall-gutter-col) + var(--waterfall-gutter-tail) +
+        0.25rem
+    );
+  }
+
+  .eval-compare-tree--has-branches .eval-compare-tree__first-head {
+    padding-left: calc(
+      0.25rem + var(--tree-count-width) + var(--waterfall-gutter-col) +
+        var(--waterfall-gutter-tail) + 0.25rem
+    );
+  }
+
+  .eval-compare-tree :global(.resizable-table__table tfoot) {
+    position: sticky;
+    bottom: 0;
+    z-index: 5;
+    background-color: var(--color-base-100);
+  }
+
+  .eval-compare-tree :global(.resizable-table__table tfoot :is(th, td)) {
+    font-weight: 400;
+  }
+
+  .eval-compare-tree__totals {
+    height: var(--table-row-h);
+  }
+
+  .eval-compare-tree__child-label {
+    color: var(--color-subtle);
+  }
+
+  .eval-compare-tree__model,
+  .eval-compare-tree__step-kind {
+    color: var(--color-muted);
+  }
+
+  .eval-grader-cell {
+    @apply inline-flex min-w-0 items-center justify-end gap-2 whitespace-nowrap tabular-nums;
+    color: var(--color-base-content);
+  }
+
+  .eval-grader-cell__qual {
+    color: var(--color-subtle);
+  }
+
+  .eval-grader-cell--child,
+  .eval-grader-cell--child .eval-grader-cell__qual,
+  .eval-cell--muted {
+    color: var(--color-muted);
+  }
+
+  .eval-cell--subtle {
+    color: var(--color-subtle);
+  }
+
+  .eval-dot {
+    @apply size-2 shrink-0 rounded-full;
+  }
+
+  .eval-dot--pass {
+    background-color: var(--color-accent);
+  }
+
+  .eval-dot--warn {
+    background-color: var(--color-warning);
+  }
+
+  .eval-dot--fail {
+    background-color: var(--color-error);
+  }
+</style>

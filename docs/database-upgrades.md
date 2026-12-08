@@ -1,6 +1,6 @@
 # Database upgrades
 
-The current schema is version 29. Schema 27 (shipped in 0.7.0) is the oldest
+The current schema is version 30. Schema 27 (shipped in 0.7.0) is the oldest
 schema supported by automatic upgrades, starting with `028_evals_store_reset.sql`.
 
 ## Open a database

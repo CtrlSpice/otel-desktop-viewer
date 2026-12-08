@@ -1,0 +1,1247 @@
+import type { AttributeValue } from '@/types/api-types'
+import type {
+  EvalCase,
+  EvalGrade,
+  EvalResult,
+  EvalRunDetail,
+  EvalStep,
+} from '@/types/eval-types'
+import type { TreeConnectorMeta } from '@/components/shared/Tree/TreeGutter.svelte'
+import type { TableColumnOption } from '@/components/shared/Tables/TableColumnsPicker.svelte'
+import { tableValuePreview } from '@/components/shared/Tables/table-value-preview'
+import { formatDuration } from '@/utils/time'
+import {
+  costColumnHeaderLabel,
+  formatEvalCost,
+  formatEvalScore,
+  formatEvalTokens,
+  resolveRunCurrencyMode,
+  type EvalCurrencyMode,
+  type EvalSemanticDot,
+  type EvalSortDirection,
+} from './eval-format'
+
+export type EvalGraderCell = {
+  readonly dot: EvalSemanticDot
+  readonly valueText: string
+  readonly qualifier: string
+  readonly sortRank: number | null
+  readonly sortScore: number | null
+}
+
+export type EvalTextCell = {
+  readonly text: string
+  readonly hasError: boolean
+  readonly subtle: boolean
+}
+
+export type EvalTreeColumnKind =
+  'metadata' | 'grader' | 'duration' | 'tools' | 'tokens' | 'cost'
+
+export type EvalTreeColumnDef = {
+  readonly id: string
+  readonly kind: EvalTreeColumnKind
+  readonly key: string
+  readonly label: string
+  readonly pickerLabel: string
+  readonly group: 'graders' | 'run fields' | 'test case metadata'
+  readonly numeric: boolean
+  readonly minWidth: number
+  readonly defaultWidth: number
+  readonly count: number
+}
+
+export type EvalTreeRowKind = 'case' | 'repeat' | 'step'
+
+export type EvalTreeRow = {
+  readonly id: string
+  readonly kind: EvalTreeRowKind
+  readonly caseID: string
+  readonly resultID: string | null
+  readonly stepID: string | null
+  readonly depth: number
+  readonly label: string
+  readonly qualifier: string
+  readonly nodeColor: string
+  readonly toggleKey: string | null
+  readonly subtreeCollapsed: boolean
+  readonly tree: TreeConnectorMeta
+  readonly graderCells: Readonly<Record<string, EvalGraderCell>>
+  readonly metaCells: Readonly<Record<string, EvalTextCell>>
+  readonly durationCell: EvalTextCell
+  readonly toolsCell: EvalTextCell
+  readonly tokensCell: EvalTextCell
+  readonly costCell: EvalTextCell
+}
+
+export type EvalTreeSort = {
+  readonly key: string
+  readonly direction: EvalSortDirection
+}
+
+export type EvalFooterTotals = {
+  readonly caseCount: number
+  readonly graderCells: Readonly<Record<string, EvalGraderCell>>
+  readonly durationText: string
+  readonly toolsCell: EvalTextCell
+  readonly tokensText: string
+  readonly costText: string
+}
+
+export const EMPTY_TEXT_CELL: EvalTextCell = {
+  text: '',
+  hasError: false,
+  subtle: false,
+}
+
+export const EMPTY_GRADER_CELL: EvalGraderCell = {
+  dot: 'none',
+  valueText: '',
+  qualifier: '',
+  sortRank: null,
+  sortScore: null,
+}
+
+export function resultStepCount(
+  res: Pick<EvalResult, 'steps' | 'stepCount'>
+): number {
+  return res.steps.length > 0 ? res.steps.length : (res.stepCount ?? 0)
+}
+
+export function caseDisplayName(tc: EvalCase, index: number): string {
+  const named = tc.name?.trim()
+  if (named) return named
+  const sourceID = tc.sourceCaseID?.trim()
+  if (sourceID) return sourceID
+  if (tc.input !== null) {
+    const preview = tableValuePreview(tc.input).trim()
+    if (preview) {
+      return preview.length > 64 ? `${preview.slice(0, 63)}…` : preview
+    }
+  }
+  const inputPreview = tc.inputPreview?.trim()
+  if (inputPreview) {
+    return inputPreview.length > 64
+      ? `${inputPreview.slice(0, 63)}…`
+      : inputPreview
+  }
+  const ord = tc.ordinal ?? index
+  return `Test case ${ord + 1}`
+}
+
+function findGradeByName(
+  grades: readonly EvalGrade[],
+  graderName: string
+): EvalGrade | undefined {
+  return grades.find(g => g.name === graderName)
+}
+
+export function resultStatusPassFallback(result: EvalResult): boolean | null {
+  const st = result.status?.trim().toLowerCase() ?? ''
+  if (st === 'pass' || st === 'passed') return true
+  if (st === 'fail' || st === 'failed') return false
+  return null
+}
+
+export function computeResultGraderCell(
+  result: EvalResult,
+  graderName: string,
+  isPrimary: boolean,
+  hasPassRuleForGrader = false
+): EvalGraderCell {
+  const grade = findGradeByName(result.grades, graderName)
+  const score = grade?.score ?? null
+  const valueText = score !== null ? formatEvalScore(score) : ''
+  const passed =
+    grade?.passed ??
+    (isPrimary && grade === undefined ? resultStatusPassFallback(result) : null)
+
+  if (passed === true && !result.hasError) {
+    return {
+      dot: 'none',
+      valueText,
+      qualifier: valueText ? '(Pass)' : 'Pass',
+      sortRank: 2,
+      sortScore: score ?? 1,
+    }
+  }
+  if (passed === false || (passed === true && result.hasError)) {
+    return {
+      dot: 'none',
+      valueText,
+      qualifier: valueText ? '(Fail)' : 'Fail',
+      sortRank: 0,
+      sortScore: score ?? 0,
+    }
+  }
+  if (
+    isPrimary &&
+    result.hasError &&
+    (hasPassRuleForGrader || score === null)
+  ) {
+    return {
+      dot: 'none',
+      valueText,
+      qualifier: valueText ? '(Fail)' : 'Fail',
+      sortRank: 0,
+      sortScore: score ?? 0,
+    }
+  }
+  if (score !== null) {
+    return {
+      dot: 'none',
+      valueText,
+      qualifier: '',
+      sortRank: 1,
+      sortScore: score,
+    }
+  }
+  return EMPTY_GRADER_CELL
+}
+
+export function graderHasPassRule(
+  cases: readonly EvalCase[],
+  graderName: string,
+  isPrimary: boolean
+): boolean {
+  for (const tc of cases) {
+    for (const res of tc.results) {
+      const grade = findGradeByName(res.grades, graderName)
+      if (grade?.passed !== null && grade?.passed !== undefined) return true
+      if (
+        isPrimary &&
+        grade === undefined &&
+        resultStatusPassFallback(res) !== null
+      ) {
+        return true
+      }
+    }
+  }
+  return false
+}
+
+export function computeCaseGraderCell(
+  tc: EvalCase,
+  graderName: string,
+  isPrimary: boolean,
+  hasPassRuleForGrader = false
+): EvalGraderCell {
+  if (tc.results.length === 0) return EMPTY_GRADER_CELL
+
+  if (tc.results.length === 1) {
+    const res = tc.results[0]
+    const grade = findGradeByName(res.grades, graderName)
+    const score = grade?.score ?? null
+    const valueText = score !== null ? formatEvalScore(score) : ''
+    const passed =
+      grade?.passed ??
+      (isPrimary && grade === undefined ? resultStatusPassFallback(res) : null)
+
+    if (passed === true && !res.hasError) {
+      return {
+        dot: 'pass',
+        valueText,
+        qualifier: valueText ? '(Pass)' : 'Pass',
+        sortRank: 2,
+        sortScore: score ?? 1,
+      }
+    }
+    if (passed === false || (passed === true && res.hasError)) {
+      return {
+        dot: 'fail',
+        valueText,
+        qualifier: valueText ? '(Fail)' : 'Fail',
+        sortRank: 0,
+        sortScore: score ?? 0,
+      }
+    }
+    if (isPrimary && res.hasError && (hasPassRuleForGrader || score === null)) {
+      return {
+        dot: 'fail',
+        valueText,
+        qualifier: valueText ? '(Fail)' : 'Fail',
+        sortRank: 0,
+        sortScore: score ?? 0,
+      }
+    }
+    if (score !== null) {
+      return {
+        dot: hasPassRuleForGrader ? 'warn' : 'none',
+        valueText,
+        qualifier: '',
+        sortRank: 1,
+        sortScore: score,
+      }
+    }
+    return EMPTY_GRADER_CELL
+  }
+
+  let scoreSum = 0
+  let scoreCount = 0
+  let passCount = 0
+  let failCount = 0
+  let anyPassRule = false
+
+  for (const res of tc.results) {
+    const grade = findGradeByName(res.grades, graderName)
+    if (grade?.score !== null && grade?.score !== undefined) {
+      scoreSum += grade.score
+      scoreCount++
+    }
+    const passed =
+      grade?.passed ??
+      (isPrimary && grade === undefined ? resultStatusPassFallback(res) : null)
+    if (passed !== null) {
+      anyPassRule = true
+      if (passed && !res.hasError) passCount++
+      else failCount++
+    } else if (isPrimary && res.hasError && hasPassRuleForGrader) {
+      failCount++
+    }
+  }
+
+  const meanScore = scoreCount > 0 ? scoreSum / scoreCount : null
+  const valueText = meanScore !== null ? formatEvalScore(meanScore) : ''
+  const total = tc.results.length
+
+  if (anyPassRule || (isPrimary && tc.hasError && meanScore === null)) {
+    const qualifier = `[${passCount}/${total} pass]`
+    const dot: EvalSemanticDot =
+      passCount === total && !tc.hasError
+        ? 'pass'
+        : passCount === 0 && failCount > 0
+          ? 'fail'
+          : 'warn'
+    const sortRank = dot === 'fail' ? 0 : dot === 'warn' ? 1 : 2
+    return {
+      dot,
+      valueText,
+      qualifier,
+      sortRank,
+      sortScore: meanScore ?? passCount / total,
+    }
+  }
+
+  if (meanScore !== null) {
+    return {
+      dot: 'none',
+      valueText,
+      qualifier: '',
+      sortRank: 1,
+      sortScore: meanScore,
+    }
+  }
+
+  return EMPTY_GRADER_CELL
+}
+
+export function caseOutcomeDot(
+  tc: EvalCase,
+  primaryGraderName: string | null,
+  primaryHasPassRule = false
+): EvalSemanticDot {
+  if (primaryGraderName !== null) {
+    const primaryCell = computeCaseGraderCell(
+      tc,
+      primaryGraderName,
+      true,
+      primaryHasPassRule
+    )
+    if (primaryCell.dot !== 'none') return primaryCell.dot
+  }
+  if (tc.hasError) return 'fail'
+  if (tc.results.length === 0) return 'none'
+  let passCount = 0
+  let failCount = 0
+  let anyRule = false
+  for (const res of tc.results) {
+    const fallback = resultStatusPassFallback(res)
+    if (fallback !== null) {
+      anyRule = true
+      if (fallback && !res.hasError) passCount++
+      else failCount++
+    }
+  }
+  if (!anyRule) return 'none'
+  if (passCount === tc.results.length) return 'pass'
+  if (passCount === 0 && failCount > 0) return 'fail'
+  return 'warn'
+}
+
+export function isFailedTestCase(
+  tc: EvalCase,
+  primaryGraderName: string | null
+): boolean {
+  return caseOutcomeDot(tc, primaryGraderName) === 'fail'
+}
+
+export function dotToTreeColor(dot: EvalSemanticDot): string {
+  switch (dot) {
+    case 'pass':
+      return 'var(--color-accent)'
+    case 'warn':
+      return 'var(--color-warning)'
+    case 'fail':
+      return 'var(--color-error)'
+    case 'none':
+      return 'var(--color-primary)'
+  }
+}
+
+export function resultOutcomeDot(
+  result: EvalResult,
+  primaryGraderName: string | null,
+  primaryHasPassRule: boolean
+): EvalSemanticDot {
+  if (result.hasError) return 'fail'
+  if (primaryGraderName !== null) {
+    const grade = findGradeByName(result.grades, primaryGraderName)
+    if (grade?.passed === true) return 'pass'
+    if (grade?.passed === false) return 'fail'
+    if (
+      primaryHasPassRule &&
+      grade?.score !== null &&
+      grade?.score !== undefined
+    ) {
+      return 'warn'
+    }
+  }
+  const fallback = resultStatusPassFallback(result)
+  if (fallback === true) return 'pass'
+  if (fallback === false) return 'fail'
+  return 'none'
+}
+
+export function extractCaseMetadataMap(
+  metadata: AttributeValue | null
+): Map<string, AttributeValue> {
+  const out = new Map<string, AttributeValue>()
+  if (metadata === null || metadata.kind !== 'map') return out
+  for (const entry of metadata.value) {
+    if (entry.key.trim()) out.set(entry.key, entry.value)
+  }
+  return out
+}
+
+export function collectMetadataKeys(
+  cases: readonly EvalCase[]
+): { readonly key: string; readonly count: number }[] {
+  const counts = new Map<string, number>()
+  for (const tc of cases) {
+    const entries = extractCaseMetadataMap(tc.metadata)
+    for (const key of entries.keys()) {
+      counts.set(key, (counts.get(key) ?? 0) + 1)
+    }
+  }
+  return [...counts.entries()]
+    .sort((a, b) => a[0].localeCompare(b[0], undefined, { numeric: true }))
+    .map(([key, count]) => ({ key, count }))
+}
+
+export function sumCaseDuration(tc: EvalCase): bigint | null {
+  let sum = 0n
+  let any = false
+  for (const r of tc.results) {
+    if (r.duration !== null) {
+      sum += r.duration
+      any = true
+    }
+  }
+  return any ? sum : null
+}
+
+export function sumCaseTokens(tc: EvalCase): bigint | null {
+  let sum = 0n
+  let any = false
+  for (const r of tc.results) {
+    if (r.totalTokens !== null) {
+      sum += r.totalTokens
+      any = true
+    }
+  }
+  return any ? sum : null
+}
+
+export function sumCaseCost(tc: EvalCase) {
+  let sum = 0
+  let any = false
+  const currencies = new Set<string>()
+  for (const r of tc.results) {
+    if (r.cost !== null) {
+      sum += r.cost
+      any = true
+    }
+    const c = r.costCurrency?.trim()
+    if (c) currencies.add(c)
+  }
+  if (!any) return { cost: null, currency: null }
+  if (currencies.size > 1) return { cost: null, currency: null }
+  const [single] = currencies
+  return { cost: sum, currency: single ?? null }
+}
+
+export function buildEvalColumnCatalog(
+  run: EvalRunDetail,
+  currencyMode: EvalCurrencyMode = resolveRunCurrencyMode(run)
+): EvalTreeColumnDef[] {
+  const metaDefs: EvalTreeColumnDef[] = collectMetadataKeys(run.cases).map(
+    ({ key, count }) => ({
+      id: `meta:${key}`,
+      kind: 'metadata',
+      key,
+      label: key,
+      pickerLabel: key,
+      group: 'test case metadata',
+      numeric: false,
+      minWidth: 96,
+      defaultWidth: 124,
+      count,
+    })
+  )
+
+  const graderDefs: EvalTreeColumnDef[] = run.graders.map(name => {
+    let count = 0
+    for (const tc of run.cases) {
+      const cell = computeCaseGraderCell(tc, name, name === run.graders[0])
+      if (cell.valueText || cell.qualifier) count++
+    }
+    return {
+      id: `grader:${name}`,
+      kind: 'grader',
+      key: name,
+      label: name,
+      pickerLabel: name,
+      group: 'graders',
+      numeric: true,
+      minWidth: 108,
+      defaultWidth: 124,
+      count,
+    }
+  })
+
+  let durationCount = 0
+  let toolsCount = 0
+  let tokensCount = 0
+  let costCount = 0
+  for (const tc of run.cases) {
+    if (sumCaseDuration(tc) !== null) durationCount++
+    if (tc.toolCallCount > 0 || tc.hasToolError) toolsCount++
+    if (sumCaseTokens(tc) !== null) tokensCount++
+    if (sumCaseCost(tc).cost !== null) costCount++
+  }
+
+  const runFieldDefs: EvalTreeColumnDef[] = [
+    {
+      id: 'duration',
+      kind: 'duration',
+      key: 'duration',
+      label: 'Duration',
+      pickerLabel: 'Duration',
+      group: 'run fields',
+      numeric: true,
+      minWidth: 72,
+      defaultWidth: 84,
+      count: durationCount,
+    },
+    {
+      id: 'tools',
+      kind: 'tools',
+      key: 'tools',
+      label: 'Tool calls',
+      pickerLabel: 'Tool calls',
+      group: 'run fields',
+      numeric: true,
+      minWidth: 60,
+      defaultWidth: 68,
+      count: toolsCount,
+    },
+    {
+      id: 'tokens',
+      kind: 'tokens',
+      key: 'tokens',
+      label: 'Tokens',
+      pickerLabel: 'Tokens',
+      group: 'run fields',
+      numeric: true,
+      minWidth: 48,
+      defaultWidth: 58,
+      count: tokensCount,
+    },
+    {
+      id: 'cost',
+      kind: 'cost',
+      key: 'cost',
+      label: costColumnHeaderLabel(currencyMode),
+      pickerLabel: 'Cost',
+      group: 'run fields',
+      numeric: true,
+      minWidth: 70,
+      defaultWidth: 76,
+      count: costCount,
+    },
+  ]
+
+  return [...metaDefs, ...graderDefs, ...runFieldDefs]
+}
+
+export function columnOptionsForPicker(
+  catalog: readonly EvalTreeColumnDef[]
+): TableColumnOption[] {
+  const orderedGroups: EvalTreeColumnDef['group'][] = [
+    'graders',
+    'run fields',
+    'test case metadata',
+  ]
+  const options: TableColumnOption[] = []
+  for (const group of orderedGroups) {
+    for (const col of catalog) {
+      if (col.group !== group) continue
+      options.push({
+        id: col.id,
+        label: col.pickerLabel,
+        accessibleLabel: `${col.group}: ${col.pickerLabel}`,
+        group: col.group,
+        count: col.count,
+        countTitle: `${col.count} ${col.count === 1 ? 'test case' : 'test cases'}`,
+      })
+    }
+  }
+  return options
+}
+
+export function defaultEvalTreeSort(run: EvalRunDetail): EvalTreeSort {
+  const primary = run.graders[0]
+  if (primary) {
+    return { key: `grader:${primary}`, direction: 'asc' }
+  }
+  return { key: 'name', direction: 'asc' }
+}
+
+function caseOrdinalTieBreak(
+  left: EvalCase,
+  leftIdx: number,
+  right: EvalCase,
+  rightIdx: number
+): number {
+  const lo = left.ordinal ?? leftIdx
+  const ro = right.ordinal ?? rightIdx
+  if (lo !== ro) return lo - ro
+  return left.id.localeCompare(right.id)
+}
+
+function compareBigIntNullable(
+  left: bigint | null,
+  right: bigint | null,
+  mult: number
+): number | null {
+  if (left === null && right === null) return 0
+  if (left === null) return 1
+  if (right === null) return -1
+  if (left === right) return 0
+  return (left < right ? -1 : 1) * mult
+}
+
+export function sortEvalCases(
+  cases: readonly EvalCase[],
+  sort: EvalTreeSort,
+  primaryGraderName: string | null
+): EvalCase[] {
+  const mult = sort.direction === 'desc' ? -1 : 1
+  const graderPassRule = sort.key.startsWith('grader:')
+    ? graderHasPassRule(
+        cases,
+        sort.key.slice(7),
+        sort.key.slice(7) === primaryGraderName
+      )
+    : false
+  const indexed = cases.map((tc, idx) => ({ tc, idx }))
+
+  indexed.sort((a, b) => {
+    const left = a.tc
+    const right = b.tc
+
+    if (sort.key === 'name') {
+      const ln = caseDisplayName(left, a.idx)
+      const rn = caseDisplayName(right, b.idx)
+      const cmp = ln.localeCompare(rn, undefined, { numeric: true }) * mult
+      return cmp || caseOrdinalTieBreak(left, a.idx, right, b.idx)
+    }
+
+    if (sort.key.startsWith('meta:')) {
+      const metaKey = sort.key.slice(5)
+      const lv = extractCaseMetadataMap(left.metadata).get(metaKey)
+      const rv = extractCaseMetadataMap(right.metadata).get(metaKey)
+      if (lv === undefined && rv === undefined) {
+        return caseOrdinalTieBreak(left, a.idx, right, b.idx)
+      }
+      if (lv === undefined) return 1
+      if (rv === undefined) return -1
+      const cmp =
+        tableValuePreview(lv).localeCompare(tableValuePreview(rv), undefined, {
+          numeric: true,
+        }) * mult
+      return cmp || caseOrdinalTieBreak(left, a.idx, right, b.idx)
+    }
+
+    if (sort.key.startsWith('grader:')) {
+      const graderName = sort.key.slice(7)
+      const isPrimary = graderName === primaryGraderName
+      const lc = computeCaseGraderCell(
+        left,
+        graderName,
+        isPrimary,
+        graderPassRule
+      )
+      const rc = computeCaseGraderCell(
+        right,
+        graderName,
+        isPrimary,
+        graderPassRule
+      )
+      if (lc.sortRank === null && rc.sortRank === null) {
+        return caseOrdinalTieBreak(left, a.idx, right, b.idx)
+      }
+      if (lc.sortRank === null) return 1
+      if (rc.sortRank === null) return -1
+      const rankDiff = (lc.sortRank - rc.sortRank) * mult
+      if (rankDiff !== 0) return rankDiff
+      const ls = lc.sortScore ?? 0
+      const rs = rc.sortScore ?? 0
+      const scoreDiff = (ls - rs) * mult
+      if (scoreDiff !== 0) return scoreDiff
+      return caseOrdinalTieBreak(left, a.idx, right, b.idx)
+    }
+
+    if (sort.key === 'duration') {
+      const cmp = compareBigIntNullable(
+        sumCaseDuration(left),
+        sumCaseDuration(right),
+        mult
+      )
+      return (cmp ?? 0) || caseOrdinalTieBreak(left, a.idx, right, b.idx)
+    }
+
+    if (sort.key === 'tokens') {
+      const cmp = compareBigIntNullable(
+        sumCaseTokens(left),
+        sumCaseTokens(right),
+        mult
+      )
+      return (cmp ?? 0) || caseOrdinalTieBreak(left, a.idx, right, b.idx)
+    }
+
+    if (sort.key === 'tools') {
+      const lt =
+        left.toolCallCount > 0 || left.hasToolError ? left.toolCallCount : null
+      const rt =
+        right.toolCallCount > 0 || right.hasToolError
+          ? right.toolCallCount
+          : null
+      if (lt === null && rt === null) {
+        return caseOrdinalTieBreak(left, a.idx, right, b.idx)
+      }
+      if (lt === null) return 1
+      if (rt === null) return -1
+      const cmp = (lt - rt) * mult
+      return cmp || caseOrdinalTieBreak(left, a.idx, right, b.idx)
+    }
+
+    if (sort.key === 'cost') {
+      const lc = sumCaseCost(left).cost
+      const rc = sumCaseCost(right).cost
+      if (lc === null && rc === null) {
+        return caseOrdinalTieBreak(left, a.idx, right, b.idx)
+      }
+      if (lc === null) return 1
+      if (rc === null) return -1
+      const cmp = (lc - rc) * mult
+      return cmp || caseOrdinalTieBreak(left, a.idx, right, b.idx)
+    }
+
+    return caseOrdinalTieBreak(left, a.idx, right, b.idx)
+  })
+
+  return indexed.map(item => item.tc)
+}
+
+function buildStepDraftRow(
+  step: EvalStep,
+  parentKey: string,
+  caseID: string,
+  resultID: string,
+  depth: number,
+  currencyMode: EvalCurrencyMode
+): Omit<EvalTreeRow, 'tree'> {
+  const rawKind = step.kind?.trim() ?? ''
+  const isTool = rawKind.toLowerCase() === 'tool'
+  const rawName = step.name?.trim() ?? ''
+  const label = rawName || rawKind || 'step'
+  const qualifier = rawName && rawKind ? rawKind : ''
+
+  return {
+    id: `${parentKey}:step:${step.id}`,
+    kind: 'step',
+    caseID,
+    resultID,
+    stepID: step.id,
+    depth,
+    label,
+    qualifier,
+    nodeColor: step.hasError ? 'var(--color-error)' : 'var(--color-primary)',
+    toggleKey: null,
+    subtreeCollapsed: false,
+    graderCells: {},
+    metaCells: {},
+    durationCell: {
+      text: step.duration !== null ? formatDuration(step.duration) : '',
+      hasError: false,
+      subtle: true,
+    },
+    toolsCell: isTool
+      ? {
+          text: '1',
+          hasError: step.hasError,
+          subtle: true,
+        }
+      : EMPTY_TEXT_CELL,
+    tokensCell: {
+      text: formatEvalTokens(step.totalTokens),
+      hasError: false,
+      subtle: true,
+    },
+    costCell: {
+      text: formatEvalCost(step.cost, step.costCurrency, currencyMode),
+      hasError: false,
+      subtle: true,
+    },
+  }
+}
+
+type DraftTreeRow = Omit<EvalTreeRow, 'tree'> & {
+  readonly directChildCount: number
+}
+
+export function isLastSiblingAt(
+  rows: readonly { readonly depth: number }[],
+  index: number
+): boolean {
+  const depth = rows[index].depth
+  for (let j = index + 1; j < rows.length; j++) {
+    if (rows[j].depth < depth) return true
+    if (rows[j].depth === depth) return false
+  }
+  return true
+}
+
+export function ancestorContinuationAt(
+  rows: readonly { readonly depth: number }[],
+  index: number
+): boolean[] {
+  const depth = rows[index].depth
+  const flags: boolean[] = []
+  for (let d = 0; d < depth; d++) {
+    let hasMoreAtNextLevel = false
+    for (let j = index + 1; j < rows.length; j++) {
+      if (rows[j].depth <= d) break
+      if (rows[j].depth === d + 1) {
+        hasMoreAtNextLevel = true
+        break
+      }
+    }
+    flags.push(hasMoreAtNextLevel)
+  }
+  return flags
+}
+
+export function buildEvalTreeRows(
+  run: EvalRunDetail,
+  sortedCases: readonly EvalCase[],
+  collapsedKeys: ReadonlySet<string>,
+  currencyMode: EvalCurrencyMode = resolveRunCurrencyMode(run)
+): EvalTreeRow[] {
+  const primaryGrader = run.graders[0] ?? null
+  const passRuleByGrader = new Map<string, boolean>(
+    run.graders.map(name => [
+      name,
+      graderHasPassRule(run.cases, name, name === primaryGrader),
+    ])
+  )
+  const primaryHasPassRule =
+    primaryGrader !== null && (passRuleByGrader.get(primaryGrader) ?? false)
+  const drafts: DraftTreeRow[] = []
+
+  for (let cIdx = 0; cIdx < sortedCases.length; cIdx++) {
+    const tc = sortedCases[cIdx]
+    const caseKey = `case:${tc.id}`
+    const hasRepeats = tc.results.length > 1
+    const singleSteps =
+      !hasRepeats && tc.results.length === 1 ? tc.results[0].steps : []
+    const singleStepCount =
+      !hasRepeats && tc.results.length === 1
+        ? resultStepCount(tc.results[0])
+        : 0
+    const directChildCount = hasRepeats ? tc.results.length : singleStepCount
+    const isCollapsed = directChildCount > 0 && collapsedKeys.has(caseKey)
+
+    const graderCells: Record<string, EvalGraderCell> = {}
+    for (const graderName of run.graders) {
+      graderCells[`grader:${graderName}`] = computeCaseGraderCell(
+        tc,
+        graderName,
+        graderName === primaryGrader,
+        passRuleByGrader.get(graderName) ?? false
+      )
+    }
+
+    const metaCells: Record<string, EvalTextCell> = {}
+    const metaMap = extractCaseMetadataMap(tc.metadata)
+    for (const [key, val] of metaMap.entries()) {
+      metaCells[`meta:${key}`] = {
+        text: tableValuePreview(val),
+        hasError: false,
+        subtle: true,
+      }
+    }
+
+    const caseDur = sumCaseDuration(tc)
+    const caseTokens = sumCaseTokens(tc)
+    const caseCost = sumCaseCost(tc)
+    const dot = caseOutcomeDot(tc, primaryGrader, primaryHasPassRule)
+
+    drafts.push({
+      id: caseKey,
+      kind: 'case',
+      caseID: tc.id,
+      resultID: tc.results.length === 1 ? tc.results[0].id : null,
+      stepID: null,
+      depth: 0,
+      label: caseDisplayName(tc, cIdx),
+      qualifier: hasRepeats ? `×${tc.results.length}` : '',
+      nodeColor: dotToTreeColor(dot),
+      toggleKey: directChildCount > 0 ? caseKey : null,
+      subtreeCollapsed: isCollapsed,
+      directChildCount,
+      graderCells,
+      metaCells,
+      durationCell: {
+        text: caseDur !== null ? formatDuration(caseDur) : '',
+        hasError: false,
+        subtle: false,
+      },
+      toolsCell:
+        tc.toolCallCount > 0 || tc.hasToolError
+          ? {
+              text: String(tc.toolCallCount),
+              hasError: tc.hasToolError,
+              subtle: false,
+            }
+          : EMPTY_TEXT_CELL,
+      tokensCell: {
+        text: formatEvalTokens(caseTokens),
+        hasError: false,
+        subtle: false,
+      },
+      costCell: {
+        text: formatEvalCost(caseCost.cost, caseCost.currency, currencyMode),
+        hasError: false,
+        subtle: false,
+      },
+    })
+
+    if (directChildCount === 0 || isCollapsed) continue
+
+    if (hasRepeats) {
+      for (let rIdx = 0; rIdx < tc.results.length; rIdx++) {
+        const res = tc.results[rIdx]
+        const repKey = `${caseKey}:rep:${res.id}`
+        const stepCount = resultStepCount(res)
+        const repCollapsed = stepCount > 0 && collapsedKeys.has(repKey)
+
+        const repGraders: Record<string, EvalGraderCell> = {}
+        for (const graderName of run.graders) {
+          repGraders[`grader:${graderName}`] = computeResultGraderCell(
+            res,
+            graderName,
+            graderName === primaryGrader,
+            passRuleByGrader.get(graderName) ?? false
+          )
+        }
+
+        const repDot = resultOutcomeDot(res, primaryGrader, primaryHasPassRule)
+        drafts.push({
+          id: repKey,
+          kind: 'repeat',
+          caseID: tc.id,
+          resultID: res.id,
+          stepID: null,
+          depth: 1,
+          label: `#${(res.repeatIndex ?? rIdx) + 1}`,
+          qualifier: '',
+          nodeColor: dotToTreeColor(repDot),
+          toggleKey: stepCount > 0 ? repKey : null,
+          subtreeCollapsed: repCollapsed,
+          directChildCount: stepCount,
+          graderCells: repGraders,
+          metaCells: {},
+          durationCell: {
+            text: res.duration !== null ? formatDuration(res.duration) : '',
+            hasError: false,
+            subtle: true,
+          },
+          toolsCell:
+            res.toolCallCount > 0 || res.hasToolError
+              ? {
+                  text: String(res.toolCallCount),
+                  hasError: res.hasToolError,
+                  subtle: true,
+                }
+              : EMPTY_TEXT_CELL,
+          tokensCell: {
+            text: formatEvalTokens(res.totalTokens),
+            hasError: false,
+            subtle: true,
+          },
+          costCell: {
+            text: formatEvalCost(res.cost, res.costCurrency, currencyMode),
+            hasError: false,
+            subtle: true,
+          },
+        })
+
+        if (res.steps.length > 0 && !repCollapsed) {
+          for (const step of res.steps) {
+            drafts.push({
+              ...buildStepDraftRow(
+                step,
+                repKey,
+                tc.id,
+                res.id,
+                2,
+                currencyMode
+              ),
+              directChildCount: 0,
+            })
+          }
+        }
+      }
+    } else {
+      const res = tc.results[0]
+      for (const step of singleSteps) {
+        drafts.push({
+          ...buildStepDraftRow(step, caseKey, tc.id, res.id, 1, currencyMode),
+          directChildCount: 0,
+        })
+      }
+    }
+  }
+
+  return drafts.map((draft, idx) => {
+    const { directChildCount, ...rest } = draft
+    return {
+      ...rest,
+      tree: {
+        childrenCount: directChildCount,
+        isLastChild: draft.depth === 0 ? false : isLastSiblingAt(drafts, idx),
+        ancestorHasNextSibling:
+          draft.depth === 0 ? [] : ancestorContinuationAt(drafts, idx),
+      },
+    }
+  })
+}
+
+export function expandableTreeKeys(run: EvalRunDetail): string[] {
+  const keys: string[] = []
+  for (const tc of run.cases) {
+    const caseKey = `case:${tc.id}`
+    if (tc.results.length > 1) {
+      keys.push(caseKey)
+      for (const res of tc.results) {
+        if (resultStepCount(res) > 0) {
+          keys.push(`${caseKey}:rep:${res.id}`)
+        }
+      }
+    } else if (tc.results.length === 1 && resultStepCount(tc.results[0]) > 0) {
+      keys.push(caseKey)
+    }
+  }
+  return keys
+}
+
+export function computeEvalRunFooterTotals(
+  run: EvalRunDetail,
+  currencyMode: EvalCurrencyMode = resolveRunCurrencyMode(run)
+): EvalFooterTotals {
+  const primaryGrader = run.graders[0] ?? null
+  const graderCells: Record<string, EvalGraderCell> = {}
+  const totalCases = run.cases.length
+
+  for (const graderName of run.graders) {
+    const colID = `grader:${graderName}`
+    if (totalCases === 0) {
+      const sg = run.summaryGrades.find(g => g.name === graderName)
+      if (!sg) {
+        graderCells[colID] = EMPTY_GRADER_CELL
+        continue
+      }
+      const val = sg.score !== null ? formatEvalScore(sg.score) : ''
+      const dot: EvalSemanticDot =
+        sg.passed === true ? 'pass' : sg.passed === false ? 'fail' : 'none'
+      const qual =
+        sg.passed === true
+          ? val
+            ? '(Pass)'
+            : 'Pass'
+          : sg.passed === false
+            ? val
+              ? '(Fail)'
+              : 'Fail'
+            : ''
+      graderCells[colID] = {
+        dot,
+        valueText: val,
+        qualifier: qual,
+        sortRank: null,
+        sortScore: sg.score,
+      }
+      continue
+    }
+
+    let scoreSum = 0
+    let scoreCount = 0
+    let passCases = 0
+    let failCases = 0
+    let anyPassRule = false
+
+    const hasRule = graderHasPassRule(
+      run.cases,
+      graderName,
+      graderName === primaryGrader
+    )
+    for (const tc of run.cases) {
+      const cell = computeCaseGraderCell(
+        tc,
+        graderName,
+        graderName === primaryGrader,
+        hasRule
+      )
+      if (cell.sortScore !== null && cell.valueText !== '') {
+        scoreSum += cell.sortScore
+        scoreCount++
+      }
+      if (hasRule && cell.dot !== 'none') {
+        anyPassRule = true
+        if (cell.dot === 'pass') passCases++
+        else if (cell.dot === 'fail') failCases++
+      }
+    }
+
+    const mean = scoreCount > 0 ? formatEvalScore(scoreSum / scoreCount) : ''
+    if (anyPassRule) {
+      const dot: EvalSemanticDot =
+        passCases === totalCases && !run.hasError
+          ? 'pass'
+          : passCases === 0 && failCases > 0
+            ? 'fail'
+            : 'warn'
+      graderCells[colID] = {
+        dot,
+        valueText: mean,
+        qualifier: `[${passCases}/${totalCases} pass]`,
+        sortRank: null,
+        sortScore: scoreCount > 0 ? scoreSum / scoreCount : null,
+      }
+    } else if (mean) {
+      graderCells[colID] = {
+        dot: 'none',
+        valueText: mean,
+        qualifier: '',
+        sortRank: null,
+        sortScore: scoreSum / scoreCount,
+      }
+    } else {
+      graderCells[colID] = EMPTY_GRADER_CELL
+    }
+  }
+
+  if (totalCases === 0) {
+    return {
+      caseCount: 0,
+      graderCells,
+      durationText: run.duration !== null ? formatDuration(run.duration) : '',
+      toolsCell:
+        run.toolCallCount > 0 || run.hasToolError
+          ? {
+              text: String(run.toolCallCount),
+              hasError: run.hasToolError,
+              subtle: false,
+            }
+          : EMPTY_TEXT_CELL,
+      tokensText: formatEvalTokens(run.totalTokens),
+      costText: formatEvalCost(run.cost, run.costCurrency, currencyMode),
+    }
+  }
+
+  let durSum = 0n
+  let anyDur = false
+  let tokSum = 0n
+  let anyTok = false
+  let toolSum = 0
+  let anyToolErr = false
+  let costSum = 0
+  let anyCost = false
+  const costCurrencies = new Set<string>()
+
+  for (const tc of run.cases) {
+    const d = sumCaseDuration(tc)
+    if (d !== null) {
+      durSum += d
+      anyDur = true
+    }
+    const t = sumCaseTokens(tc)
+    if (t !== null) {
+      tokSum += t
+      anyTok = true
+    }
+    toolSum += tc.toolCallCount
+    if (tc.hasToolError) anyToolErr = true
+    const c = sumCaseCost(tc)
+    if (c.cost !== null) {
+      costSum += c.cost
+      anyCost = true
+      if (c.currency) costCurrencies.add(c.currency)
+    } else {
+      for (const res of tc.results) {
+        const rc = res.costCurrency?.trim()
+        if (rc) costCurrencies.add(rc)
+      }
+    }
+  }
+
+  const fallbackCurrency =
+    currencyMode.kind === 'single' ? currencyMode.currency : run.costCurrency
+
+  return {
+    caseCount: totalCases,
+    graderCells,
+    durationText: anyDur ? formatDuration(durSum) : '',
+    toolsCell:
+      toolSum > 0 || anyToolErr
+        ? {
+            text: String(toolSum),
+            hasError: anyToolErr,
+            subtle: false,
+          }
+        : EMPTY_TEXT_CELL,
+    tokensText: anyTok ? formatEvalTokens(tokSum) : '',
+    costText:
+      anyCost && currencyMode.kind !== 'mixed' && costCurrencies.size <= 1
+        ? formatEvalCost(
+            costSum,
+            costCurrencies.size === 1
+              ? [...costCurrencies][0]
+              : fallbackCurrency,
+            currencyMode
+          )
+        : '',
+  }
+}

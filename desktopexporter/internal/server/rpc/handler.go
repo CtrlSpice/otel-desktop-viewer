@@ -186,6 +186,9 @@ func (h *Handler) Handle(ctx context.Context, req *jsonrpc2.Request) (any, error
 	case "query":
 		return h.query(ctx, req)
 	default:
+		if result, handled, err := h.handleEvals(ctx, req); handled {
+			return result, err
+		}
 		return nil, jsonrpc2.ErrMethodNotFound
 	}
 }

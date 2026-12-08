@@ -8,10 +8,9 @@ import (
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/search"
 )
 
-// These boundaries preserve the previous complete-token plus punctuation-
-// component contract. No token table or inverted text index is persisted.
+// splitText preserves the token boundary contract used across token ingestion
+// and free-text search parsing.
 var splitText = regexp.MustCompile(`[^\p{L}\p{N}_.:/?=&%#@+~-]+`)
-var plainWord = regexp.MustCompile(`^[\p{L}\p{N}]+$`)
 
 const (
 	ownerKindResource   = 0
@@ -27,22 +26,10 @@ const (
 	stdSpanScope   = "try_cast(split_part(search_record.root_key,':',1) as uuid)=s.trace_id and try_cast('0x'||split_part(search_record.root_key,':',2) as ubigint)=s.span_id"
 	stdLogScope    = "try_cast(search_record.root_key as uuid)=l.id"
 	stdMetricScope = "try_cast(search_record.root_key as uuid)=s.id"
-
-	ownerKindCaseSQL = `case owner` +
-		` when 'resource' then 0::utinyint` +
-		` when 'scope' then 1::utinyint` +
-		` when 'span' then 2::utinyint` +
-		` when 'event' then 3::utinyint` +
-		` when 'link' then 3::utinyint` +
-		` when 'log' then 4::utinyint` +
-		` when 'metric' then 5::utinyint` +
-		` when 'datapoint' then 6::utinyint` +
-		` when 'exemplar' then 7::utinyint` +
-		` else 8::utinyint end`
 )
 
 // SharedSignalQuery pairs a signal name with its parsed search query tree so
-// cross-signal callers (such as Home discovery) can share dictionary and
+// cross-signal callers (such as Home discovery) can share token and
 // postings lookups across signals in a single SQL statement.
 type SharedSignalQuery struct {
 	Signal string
@@ -52,63 +39,147 @@ type SharedSignalQuery struct {
 // SharedScope holds pre-hoisted token lookup CTEs shared across multiple
 // signals in one outer WITH statement.
 type SharedScope struct {
-	ctes    []string
-	args    []any
-	wordIdx map[string]int
+	ctes      []string
+	args      []any
+	wordIdx   map[string]int
+	phraseIdx map[string]int
 }
 
-// NewSharedScope builds hoisted search_values, search_paths, search_postings,
+// NewSharedScope builds hoisted search_tokens, search_token_postings,
 // and context-owner CTEs when at least two signals evaluate untargeted text.
-// Returns nil when zero or one signal uses untargeted text so single-signal
-// queries keep their narrower signal-specific path filter.
 func NewSharedScope(queries []SharedSignalQuery) *SharedScope {
 	var activeSignals []string
 	seenSignal := map[string]bool{}
 	var words []string
+	tokIdx := map[string]int{}
+	var singleWords []string
 	wordIdx := map[string]int{}
+	var phrases [][]string
+	phraseIdx := map[string]int{}
 
+	addWord := func(w string) {
+		if _, exists := tokIdx[w]; !exists {
+			tokIdx[w] = len(words)
+			words = append(words, w)
+		}
+	}
+	collectUntargetedTerms(queries, &activeSignals, seenSignal, addWord, &singleWords, wordIdx, &phrases, phraseIdx)
+	if len(activeSignals) < 2 || len(words) == 0 {
+		return nil
+	}
+
+	sigFilter := SignalFilterSQL(activeSignals)
+	needCtx := signalNeedsContext(activeSignals)
+	ctes := make([]string, 0, len(words)+len(singleWords)*2+len(phrases)*2)
+	args := make([]any, len(words))
+	for i, word := range words {
+		args[i] = word
+		param := fmt.Sprintf("$%d", i+1)
+		toksName := fmt.Sprintf("search_shared_toks_%d", i)
+		ctes = append(ctes, toksName+` as materialized (select id from search_tokens where `+TokenPredicateSQL(word, param)+`)`)
+	}
+	for _, word := range singleWords {
+		i := wordIdx[word]
+		toksName := fmt.Sprintf("search_shared_toks_%d", tokIdx[word])
+		rawName := fmt.Sprintf("search_shared_raw_%d", i)
+		ctes = append(ctes, rawName+` as materialized (`+intersectedTokenPostingsSQL([]string{toksName}, sigFilter)+`)`)
+		if needCtx {
+			ctxName := fmt.Sprintf("search_shared_ctx_%d", i)
+			ctes = append(ctes, ctxName+` as materialized (select o.owner, o.ref from search_owners o where o.signal='' and o.id in(select id from `+rawName+` where kind in(0,1)))`)
+		}
+	}
+	for i, phrase := range phrases {
+		tokNames := make([]string, len(phrase))
+		for j, w := range phrase {
+			tokNames[j] = fmt.Sprintf("search_shared_toks_%d", tokIdx[w])
+		}
+		rawName := fmt.Sprintf("search_shared_praw_%d", i)
+		ctes = append(ctes, rawName+` as materialized (`+intersectedTokenPostingsSQL(tokNames, sigFilter)+`)`)
+		if needCtx {
+			ctxName := fmt.Sprintf("search_shared_pctx_%d", i)
+			ctes = append(ctes, ctxName+` as materialized (select o.owner, o.ref from search_owners o where o.signal='' and o.id in(select id from `+rawName+` where kind in(0,1)))`)
+		}
+	}
+	return &SharedScope{
+		ctes:      ctes,
+		args:      args,
+		wordIdx:   wordIdx,
+		phraseIdx: phraseIdx,
+	}
+}
+
+func collectUntargetedTerms(
+	queries []SharedSignalQuery,
+	activeSignals *[]string,
+	seenSignal map[string]bool,
+	addWord func(string),
+	singleWords *[]string,
+	wordIdx map[string]int,
+	phrases *[][]string,
+	phraseIdx map[string]int,
+) {
+	var walk func(*search.QueryNode)
+	walk = func(node *search.QueryNode) {
+		if node == nil {
+			return
+		}
+		if node.Type == "group" {
+			if node.Group != nil {
+				for i := range node.Group.Children {
+					walk(&node.Group.Children[i])
+				}
+			}
+			return
+		}
+		if node.Query == nil {
+			return
+		}
+		isUntargeted := (node.Type == "text" && node.Query.Field == nil) ||
+			(node.Type == "condition" && node.Query.Field != nil && node.Query.Field.Owner == "" && node.Query.Field.SearchScope == "global")
+		if !isUntargeted {
+			return
+		}
+		words := splitWords(node.Query.Value)
+		if len(words) == 0 {
+			return
+		}
+		for _, w := range words {
+			addWord(w)
+		}
+		if IsQuotedTextQuery(node.Query.Value) && len(words) > 1 {
+			key := strings.Join(words, "\x00")
+			if _, ok := phraseIdx[key]; !ok {
+				phraseIdx[key] = len(*phrases)
+				*phrases = append(*phrases, append([]string(nil), words...))
+			}
+			return
+		}
+		for _, w := range words {
+			if _, ok := wordIdx[w]; !ok {
+				wordIdx[w] = len(*singleWords)
+				*singleWords = append(*singleWords, w)
+			}
+		}
+	}
 	for _, q := range queries {
 		if q.Node == nil || !search.HasUntargetedText(q.Node) {
 			continue
 		}
 		if !seenSignal[q.Signal] {
 			seenSignal[q.Signal] = true
-			activeSignals = append(activeSignals, q.Signal)
+			*activeSignals = append(*activeSignals, q.Signal)
 		}
-		collectUntargetedWords(q.Node, &words, wordIdx)
+		walk(q.Node)
 	}
-	if len(activeSignals) < 2 || len(words) == 0 {
-		return nil
-	}
+}
 
-	ownersSQL, needCtx := allowedOwnersForSignals(activeSignals)
-	ctes := make([]string, 0, 1+len(words)*4)
-	ctes = append(ctes, `search_shared_sig_paths as materialized (select id, `+ownerKindCaseSQL+` as kind from search_paths where owner in (`+ownersSQL+`))`)
-
-	args := make([]any, len(words))
-	for i, word := range words {
-		args[i] = word
-		param := fmt.Sprintf("$%d", i+1)
-		valsName := fmt.Sprintf("search_shared_vals_%d", i)
-		pathsName := fmt.Sprintf("search_shared_paths_%d", i)
-		rawName := fmt.Sprintf("search_shared_raw_%d", i)
-		ctes = append(ctes,
-			valsName+` as materialized (select id from search_values where `+tokenMatchSQL("value", word, param)+`)`,
-			pathsName+` as materialized (select id, `+ownerKindCaseSQL+` as kind from search_paths where is_attribute and owner in (`+ownersSQL+`) and `+tokenMatchSQL("key_text", word, param)+`)`,
-			rawName+` as materialized (select p.owner_id as id, sp.kind from search_postings p join search_shared_sig_paths sp on sp.id=p.path_id where p.value_id in(select id from `+valsName+`) union select p.owner_id as id, mp.kind from search_postings p join `+pathsName+` mp on mp.id=p.path_id)`,
-		)
-		if needCtx {
-			ctxName := fmt.Sprintf("search_shared_ctx_%d", i)
-			ctes = append(ctes,
-				ctxName+` as materialized (select o.owner, o.ref from search_owners o where o.signal='' and o.id in(select id from `+rawName+` where kind in(0,1)))`,
-			)
+func signalNeedsContext(signals []string) bool {
+	for _, sig := range signals {
+		if sig == "span" || sig == "log" || sig == "metric" {
+			return true
 		}
 	}
-	return &SharedScope{
-		ctes:    ctes,
-		args:    args,
-		wordIdx: wordIdx,
-	}
+	return false
 }
 
 // CTEs returns the comma-joined CTE definitions without a leading WITH keyword.
@@ -127,64 +198,6 @@ func (s *SharedScope) Args() []any {
 	return append([]any(nil), s.args...)
 }
 
-func collectUntargetedWords(node *search.QueryNode, words *[]string, wordIdx map[string]int) {
-	if node == nil {
-		return
-	}
-	if node.Type == "group" {
-		if node.Group != nil {
-			for i := range node.Group.Children {
-				collectUntargetedWords(&node.Group.Children[i], words, wordIdx)
-			}
-		}
-		return
-	}
-	if node.Query == nil {
-		return
-	}
-	isUntargeted := (node.Type == "text" && node.Query.Field == nil) ||
-		(node.Type == "condition" && node.Query.Field != nil && node.Query.Field.Owner == "" && node.Query.Field.SearchScope == "global")
-	if !isUntargeted {
-		return
-	}
-	for _, w := range splitWords(node.Query.Value) {
-		if _, exists := wordIdx[w]; !exists {
-			wordIdx[w] = len(*words)
-			*words = append(*words, w)
-		}
-	}
-}
-
-func allowedOwnersForSignals(signals []string) (string, bool) {
-	seen := map[string]bool{}
-	var list []string
-	add := func(owners ...string) {
-		for _, o := range owners {
-			if !seen[o] {
-				seen[o] = true
-				list = append(list, "'"+o+"'")
-			}
-		}
-	}
-	needCtx := false
-	for _, sig := range signals {
-		switch sig {
-		case "span":
-			needCtx = true
-			add("resource", "scope", "span", "event", "link")
-		case "log":
-			needCtx = true
-			add("resource", "scope", "log")
-		case "metric":
-			needCtx = true
-			add("resource", "scope", "metric", "datapoint", "exemplar")
-		case "experiment":
-			add("experiment", "case", "result", "grade", "step")
-		}
-	}
-	return strings.Join(list, ","), needCtx
-}
-
 func BuildSearchSQL(node *search.QueryNode, mapper search.FieldMapper, timeCondition string, timeParams []search.NamedParam, signal, scope string) (string, string, []any, error) {
 	return BuildSearchSQLWithScope(node, mapper, timeCondition, timeParams, signal, scope, nil)
 }
@@ -199,7 +212,7 @@ func BuildSearchSQLWithScope(node *search.QueryNode, mapper search.FieldMapper, 
 	default:
 		return "", "", nil, fmt.Errorf("invalid search signal: %w", search.ErrInvalidQuery)
 	}
-	if cte, where, args, ok := singleTokenSearchSQL(node, timeCondition, timeParams, signal, scope, shared); ok {
+	if cte, where, args, ok := singleTextSearchSQL(node, timeCondition, timeParams, signal, scope, shared); ok {
 		return cte, where, args, nil
 	}
 
@@ -212,32 +225,56 @@ func BuildSearchSQLWithScope(node *search.QueryNode, mapper search.FieldMapper, 
 		if q.FieldOperator != "CONTAINS" && q.FieldOperator != "NOT CONTAINS" {
 			return "", fmt.Errorf("untargeted text supports CONTAINS and NOT CONTAINS: %w", search.ErrInvalidQuery)
 		}
+		words := splitWords(q.Value)
 		var conditions []string
-		for _, word := range splitWords(q.Value) {
+		addHit := func(hitWords []string) {
 			idx := len(hits)
 			hitName := fmt.Sprintf("search_hits_%d", idx)
 			if shared != nil {
-				if sharedIdx, ok := shared.wordIdx[word]; ok {
+				if len(hitWords) == 1 {
+					if sharedIdx, ok := shared.wordIdx[hitWords[0]]; ok {
+						hits = append(hits, rawHit{
+							rawName: fmt.Sprintf("search_shared_raw_%d", sharedIdx),
+							ctxName: fmt.Sprintf("search_shared_ctx_%d", sharedIdx),
+							hitName: hitName,
+							words:   hitWords,
+							shared:  true,
+						})
+						conditions = append(conditions, "search_record.id in(select candidate_id from "+hitName+")")
+						return
+					}
+				} else if sharedIdx, ok := shared.phraseIdx[strings.Join(hitWords, "\x00")]; ok {
 					hits = append(hits, rawHit{
-						rawName: fmt.Sprintf("search_shared_raw_%d", sharedIdx),
-						ctxName: fmt.Sprintf("search_shared_ctx_%d", sharedIdx),
+						rawName: fmt.Sprintf("search_shared_praw_%d", sharedIdx),
+						ctxName: fmt.Sprintf("search_shared_pctx_%d", sharedIdx),
 						hitName: hitName,
-						word:    word,
+						words:   hitWords,
 						shared:  true,
 					})
 					conditions = append(conditions, "search_record.id in(select candidate_id from "+hitName+")")
-					continue
+					return
 				}
 			}
-			*params = append(*params, search.NamedParam{Name: fmt.Sprintf("text_%d", len(*params)), Value: word})
+			wordParams := make([]string, len(hitWords))
+			for i, w := range hitWords {
+				*params = append(*params, search.NamedParam{Name: fmt.Sprintf("text_%d", len(*params)), Value: w})
+				wordParams[i] = fmt.Sprintf("$%d", len(*params))
+			}
 			hits = append(hits, rawHit{
-				rawName:   fmt.Sprintf("search_raw_%d", idx),
-				ctxName:   fmt.Sprintf("search_ctx_%d", idx),
-				hitName:   hitName,
-				word:      word,
-				parameter: fmt.Sprintf("$%d", len(*params)),
+				rawName:    fmt.Sprintf("search_raw_%d", idx),
+				ctxName:    fmt.Sprintf("search_ctx_%d", idx),
+				hitName:    hitName,
+				words:      hitWords,
+				parameters: wordParams,
 			})
 			conditions = append(conditions, "search_record.id in(select candidate_id from "+hitName+")")
+		}
+		if len(words) > 1 && IsQuotedTextQuery(q.Value) {
+			addHit(words)
+		} else {
+			for _, word := range words {
+				addHit([]string{word})
+			}
 		}
 		positivePredicate := "false"
 		if len(conditions) > 0 {
@@ -374,16 +411,20 @@ func splitWords(value string) []string {
 	return words
 }
 
-func tokenPattern(word, parameter string) string {
-	boundary := `[^\p{L}\p{N}_.:/?=&%#@+~-]`
-	if plainWord.MatchString(word) {
-		boundary = `[^\p{L}\p{N}]`
+func intersectedTokenPostingsSQL(tokNames []string, sigFilterSQL string) string {
+	if len(tokNames) == 1 {
+		return `select distinct tp.owner_id as id, tp.owner_kind as kind from search_token_postings tp` +
+			` where tp.signal in (` + sigFilterSQL + `) and tp.token_id in (select id from ` + tokNames[0] + `)`
 	}
-	return `'(^|` + boundary + `)'||regexp_escape(lower(` + parameter + `))||'(` + boundary + `|$)'`
-}
-
-func tokenMatchSQL(column, word, parameter string) string {
-	return `contains(lower(` + column + `),lower(` + parameter + `)) and regexp_matches(lower(` + column + `),` + tokenPattern(word, parameter) + `)`
+	var b strings.Builder
+	b.WriteString(`select distinct tp0.owner_id as id, tp0.owner_kind as kind from search_token_postings tp0`)
+	b.WriteString(` where tp0.signal in (` + sigFilterSQL + `) and tp0.token_id in (select id from ` + tokNames[0] + `)`)
+	for i := 1; i < len(tokNames); i++ {
+		alias := fmt.Sprintf("tp%d", i)
+		fmt.Fprintf(&b, ` and tp0.owner_id in (select %s.owner_id from search_token_postings %s where %s.signal in (%s) and %s.token_id in (select id from %s))`,
+			alias, alias, alias, sigFilterSQL, alias, tokNames[i])
+	}
+	return b.String()
 }
 
 func singleTextQuery(node *search.QueryNode) *search.Query {
@@ -488,17 +529,17 @@ func signalRootOwnerFilter(signal string) string {
 	}
 }
 
-// singleTokenSearchSQL resolves a single untargeted text token directly to
-// distinct matching root keys without materializing per-child candidate IDs,
-// splitting value/key and direct/context lookups into equality semi-joins so
-// DuckDB pushes dynamic bloom filters into search_postings and search_owners.
-func singleTokenSearchSQL(node *search.QueryNode, timeCondition string, timeParams []search.NamedParam, signal, scope string, shared *SharedScope) (string, string, []any, bool) {
+// singleTextSearchSQL resolves a single untargeted text word or quoted
+// same-owner phrase directly to distinct matching root keys without
+// materializing per-child candidate IDs.
+func singleTextSearchSQL(node *search.QueryNode, timeCondition string, timeParams []search.NamedParam, signal, scope string, shared *SharedScope) (string, string, []any, bool) {
 	q := singleTextQuery(node)
 	if q == nil || (q.FieldOperator != "CONTAINS" && q.FieldOperator != "NOT CONTAINS") {
 		return "", "", nil, false
 	}
 	words := splitWords(q.Value)
-	if len(words) != 1 {
+	isQuoted := IsQuotedTextQuery(q.Value)
+	if len(words) == 0 || (len(words) > 1 && !isQuoted) {
 		return "", "", nil, false
 	}
 	params := append([]search.NamedParam(nil), timeParams...)
@@ -508,23 +549,32 @@ func singleTokenSearchSQL(node *search.QueryNode, timeCondition string, timePara
 	var prefixCTEs []string
 
 	if shared != nil {
-		if sharedIdx, ok := shared.wordIdx[words[0]]; ok {
-			rawName = fmt.Sprintf("search_shared_raw_%d", sharedIdx)
-			ctxName = fmt.Sprintf("search_shared_ctx_%d", sharedIdx)
+		if len(words) == 1 {
+			if sharedIdx, ok := shared.wordIdx[words[0]]; ok {
+				rawName = fmt.Sprintf("search_shared_raw_%d", sharedIdx)
+				ctxName = fmt.Sprintf("search_shared_ctx_%d", sharedIdx)
+			} else {
+				shared = nil
+			}
+		} else if sharedIdx, ok := shared.phraseIdx[strings.Join(words, "\x00")]; ok {
+			rawName = fmt.Sprintf("search_shared_praw_%d", sharedIdx)
+			ctxName = fmt.Sprintf("search_shared_pctx_%d", sharedIdx)
 		} else {
 			shared = nil
 		}
 	}
 	if shared == nil {
-		params = append(params, search.NamedParam{Name: fmt.Sprintf("text_%d", len(params)), Value: words[0]})
-		param := fmt.Sprintf("$%d", len(params))
-		ownersSQL, needCtx := allowedOwnersForSignals([]string{signal})
-		prefixCTEs = append(prefixCTEs,
-			`search_matched_vals as materialized (select id from search_values where `+tokenMatchSQL("value", words[0], param)+`)`,
-			`search_sig_paths as materialized (select id, `+ownerKindCaseSQL+` as kind from search_paths where owner in (`+ownersSQL+`))`,
-			`search_matched_paths as materialized (select id, `+ownerKindCaseSQL+` as kind from search_paths where is_attribute and owner in (`+ownersSQL+`) and `+tokenMatchSQL("key_text", words[0], param)+`)`,
-			`search_postings_hits as materialized (select p.owner_id as id, sp.kind from search_postings p join search_sig_paths sp on sp.id=p.path_id where p.value_id in(select id from search_matched_vals) union select p.owner_id as id, mp.kind from search_postings p join search_matched_paths mp on mp.id=p.path_id)`,
-		)
+		sigFilter := SignalFilterSQL([]string{signal})
+		needCtx := signalNeedsContext([]string{signal})
+		tokNames := make([]string, len(words))
+		for i, w := range words {
+			params = append(params, search.NamedParam{Name: fmt.Sprintf("text_%d", len(params)), Value: w})
+			param := fmt.Sprintf("$%d", len(params))
+			tokName := fmt.Sprintf("search_matched_toks_%d", i)
+			tokNames[i] = tokName
+			prefixCTEs = append(prefixCTEs, tokName+` as materialized (select id from search_tokens where `+TokenPredicateSQL(w, param)+`)`)
+		}
+		prefixCTEs = append(prefixCTEs, `search_postings_hits as materialized (`+intersectedTokenPostingsSQL(tokNames, sigFilter)+`)`)
 		if needCtx {
 			prefixCTEs = append(prefixCTEs,
 				`search_matched_ctx as materialized (select o.owner, o.ref from search_owners o where o.signal='' and o.id in(select id from search_postings_hits where kind in(0,1)))`,
@@ -553,17 +603,8 @@ func singleTokenSearchSQL(node *search.QueryNode, timeCondition string, timePara
 }
 
 func appendLocalTokenCTEs(ctes *[]string, signal string, hits []rawHit) {
-	hasLocalText := false
-	for _, h := range hits {
-		if h.owner == "" && !h.shared {
-			hasLocalText = true
-			break
-		}
-	}
-	ownersSQL, needCtx := allowedOwnersForSignals([]string{signal})
-	if hasLocalText {
-		*ctes = append(*ctes, `search_sig_paths as materialized (select id, `+ownerKindCaseSQL+` as kind from search_paths where owner in (`+ownersSQL+`))`)
-	}
+	sigFilter := SignalFilterSQL([]string{signal})
+	needCtx := signalNeedsContext([]string{signal})
 	for i, h := range hits {
 		if h.owner != "" {
 			*ctes = append(*ctes, h.rawName+" as materialized ("+h.sql+")")
@@ -572,12 +613,14 @@ func appendLocalTokenCTEs(ctes *[]string, signal string, hits []rawHit) {
 		if h.shared {
 			continue
 		}
-		valsName := fmt.Sprintf("search_vals_%d", i)
-		pathsName := fmt.Sprintf("search_paths_%d", i)
+		tokNames := make([]string, len(h.words))
+		for j, w := range h.words {
+			tokName := fmt.Sprintf("search_toks_%d_%d", i, j)
+			tokNames[j] = tokName
+			*ctes = append(*ctes, tokName+` as materialized (select id from search_tokens where `+TokenPredicateSQL(w, h.parameters[j])+`)`)
+		}
 		*ctes = append(*ctes,
-			valsName+` as materialized (select id from search_values where `+tokenMatchSQL("value", h.word, h.parameter)+`)`,
-			pathsName+` as materialized (select id, `+ownerKindCaseSQL+` as kind from search_paths where is_attribute and owner in (`+ownersSQL+`) and `+tokenMatchSQL("key_text", h.word, h.parameter)+`)`,
-			h.rawName+` as materialized (select p.owner_id as id, sp.kind from search_postings p join search_sig_paths sp on sp.id=p.path_id where p.value_id in(select id from `+valsName+`) union select p.owner_id as id, mp.kind from search_postings p join `+pathsName+` mp on mp.id=p.path_id)`,
+			h.rawName+` as materialized (`+intersectedTokenPostingsSQL(tokNames, sigFilter)+`)`,
 		)
 		if needCtx {
 			*ctes = append(*ctes,
@@ -642,30 +685,52 @@ func buildCandidatePlan(signal, scope, fastScope string, hits []rawHit, allLeave
 func buildExperimentCTEs(hits []rawHit, extraCols string) ([]string, string) {
 	var ctes []string
 	appendLocalTokenCTEs(&ctes, "experiment", hits)
-	ctes = append(ctes, `search_scope_refs as materialized (
-	 select c.id candidate_id,unnest([c.ref,c.parent_ref,p.parent_ref,g.parent_ref]) ref
-	 from search_owners c
-	 left join search_owners p on p.signal='experiment' and p.ref=c.parent_ref
-	 left join search_owners g on g.signal='experiment' and g.ref=p.parent_ref
-	 where c.signal='experiment'
-	 union all
-	 select c.id candidate_id,rg.ref
-	 from search_owners c
-	 left join search_owners p on p.signal='experiment' and p.ref=c.parent_ref
-	 left join search_owners g on g.signal='experiment' and g.ref=p.parent_ref
-	 join search_owners rg on rg.signal='experiment' and rg.owner='grade' and rg.parent_ref in (c.ref,c.parent_ref,p.parent_ref,g.parent_ref)
-	 where c.signal='experiment'
-	)`, `search_scope as materialized (
-	 select distinct r.candidate_id,o.id owner_id from search_scope_refs r join search_owners o on o.signal='experiment' and o.ref=r.ref
-	)`)
+
+	rawUnions := make([]string, len(hits))
+	for i, h := range hits {
+		if h.owner == "" {
+			rawUnions[i] = fmt.Sprintf("select id from %s where kind=%d", h.rawName, ownerKindExperiment)
+		} else {
+			rawUnions[i] = "select id from " + h.rawName
+		}
+	}
+
+	ctes = append(ctes,
+		`search_active_owners as materialized (
+		 select o.id, o.ref, o.owner, o.parent_ref, o.root_key
+		 from search_owners o
+		 where o.signal='experiment' and o.id in (`+strings.Join(rawUnions, " union ")+`)
+		)`,
+		`search_scope_chains as materialized (
+		 select c.id as candidate_id, c.ref, c.parent_ref, p.parent_ref as grandparent_ref, g.parent_ref as great_grandparent_ref
+		 from search_active_owners c
+		 left join search_owners p on p.signal='experiment' and p.ref=c.parent_ref
+		 left join search_owners g on g.signal='experiment' and g.ref=p.parent_ref
+		)`,
+		`search_scope_refs as materialized (
+		 select candidate_id, unnest([ref, parent_ref, grandparent_ref, great_grandparent_ref]) as ref
+		 from search_scope_chains
+		 union all
+		 select sc.candidate_id, rg.ref
+		 from search_scope_chains sc
+		 join search_active_owners rg on rg.owner='grade' and rg.parent_ref in (sc.ref, sc.parent_ref, sc.grandparent_ref, sc.great_grandparent_ref)
+		)`,
+		`search_scope as materialized (
+		 select distinct r.candidate_id, o.id as owner_id
+		 from search_scope_refs r
+		 join search_active_owners o on o.ref=r.ref
+		)`,
+	)
 	for _, h := range hits {
 		rawSelect := h.rawName
 		if h.owner == "" {
-			rawSelect = "(select id from " + h.rawName + " where kind=8)"
+			rawSelect = fmt.Sprintf("(select id from %s where kind=%d)", h.rawName, ownerKindExperiment)
 		}
 		ctes = append(ctes, h.hitName+" as (select distinct s.candidate_id from search_scope s join "+rawSelect+" m on m.id=s.owner_id)")
 	}
-	return ctes, "select id, root_key" + extraCols + " from search_owners where signal='experiment'"
+	fallback := "select id, root_key" + extraCols + " from search_active_owners" +
+		" union select id, root_key" + extraCols + " from search_owners where signal='experiment' and parent_ref is null"
+	return ctes, fallback
 }
 
 func buildLogCTEs(hits []rawHit, extraCols string) ([]string, string) {

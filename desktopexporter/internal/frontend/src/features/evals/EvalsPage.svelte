@@ -24,7 +24,7 @@
       items={[]}
       selectedID={null}
       drawerID="signal-drawer"
-      drawerLabel="Evaluations"
+      drawerLabel="Evals"
       mainSurface="base"
       loading
     >
@@ -43,7 +43,7 @@
       items={[]}
       selectedID={null}
       drawerID="signal-drawer"
-      drawerLabel="Evaluations"
+      drawerLabel="Evals"
       mainSurface="base"
     >
       {#snippet main()}<p class="p-6 text-sm text-papaya" role="alert">

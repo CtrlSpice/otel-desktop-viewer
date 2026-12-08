@@ -15,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/features"
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/server/apidoc"
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/server/rpc"
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store"
@@ -105,13 +106,20 @@ func createRPCRequest(method string, params any) *jsonrpc2.Request {
 }
 
 func dispatchedRPCMethods() []string {
-	src, err := os.ReadFile("rpc/handler.go")
-	if err != nil {
-		panic(err)
+	files := []string{"rpc/handler.go"}
+	if features.EvalsBuilt {
+		files = append(files, "rpc/evals_enabled.go")
 	}
 	var out []string
-	for _, m := range regexp.MustCompile(`case "([a-zA-Z.]+)":`).FindAllSubmatch(src, -1) {
-		out = append(out, string(m[1]))
+	re := regexp.MustCompile(`case "([a-zA-Z.]+)":`)
+	for _, file := range files {
+		src, err := os.ReadFile(file)
+		if err != nil {
+			panic(err)
+		}
+		for _, m := range re.FindAllSubmatch(src, -1) {
+			out = append(out, string(m[1]))
+		}
 	}
 	return out
 }
@@ -383,8 +391,12 @@ func TestOpenRPCMethodsParametersAndRequirednessMatchHandlers(t *testing.T) {
 				} else {
 					require.False(t, optional, "required params must precede optional params")
 					switch param.Name {
-					case "traceID", "logRef", "metricRef", "seriesRef":
+					case "traceID", "logRef", "metricRef", "seriesRef", "runID", "stepID":
 						required = append(required, "00000000000000000000000000000001")
+					case "runIDs":
+						required = append(required, []string{"00000000000000000000000000000001"})
+					case "caseID":
+						required = append(required, "case-1")
 					case "spanID":
 						required = append(required, "0000000000000001")
 					default:

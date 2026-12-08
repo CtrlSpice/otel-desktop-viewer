@@ -13,6 +13,7 @@ import { callAppAPI, callRPC } from './telemetry-request'
 import { traceAPI } from './signals/trace-service'
 import { logAPI } from './signals/log-service'
 import { metricAPI } from './signals/metric-service'
+import { evalAPI } from './signals/eval-service'
 import { discoveryAPI } from './discovery/discovery-service'
 import { attributeSearchAPI } from './discovery/attribute-search-service'
 export { JsonRpcError } from './service-error'
@@ -215,6 +216,7 @@ export let telemetryAPI = {
   ...traceAPI,
   ...logAPI,
   ...metricAPI,
+  ...evalAPI,
   ...discoveryAPI,
   ...attributeSearchAPI,
   // Managed database sessions

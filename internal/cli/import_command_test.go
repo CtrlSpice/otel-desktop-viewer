@@ -208,7 +208,13 @@ func TestImportCommandPortDiscoveryTablesAndFilePreservation(t *testing.T) {
 	} {
 		help, _, err := execCLI(t, cliOptions{client: offlineHTTPClient(t)}, tc.args...)
 		require.NoError(t, err)
-		assertGolden(t, tc.golden, help)
+		if tc.golden == "help_root" && cliEvalsBuilt {
+			require.Contains(t, help, "COMMANDS")
+			require.Contains(t, help, "evals")
+			require.Contains(t, help, "eval ")
+		} else {
+			assertGolden(t, tc.golden, help)
+		}
 	}
 }
 

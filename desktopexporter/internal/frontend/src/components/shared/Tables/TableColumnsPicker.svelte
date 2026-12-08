@@ -24,12 +24,14 @@
     onchange,
     label = 'Table columns',
     minimumSelected = 0,
+    showCount = false,
   }: {
     options: TableColumnOption[]
     selected: string[]
     onchange: (ids: string[]) => void
     label?: string
     minimumSelected?: number
+    showCount?: boolean
   } = $props()
   const popoverID = createPopoverID('table-columns')
   let trigger = $state<HTMLButtonElement>()
@@ -83,6 +85,9 @@
     strokeWidth={1.5}
     aria-hidden="true"
   />
+  {#if showCount}<span class="tabular-nums text-subtle">
+      [{selected.length}]
+    </span>{/if}
 </button>
 <div
   bind:this={popover}

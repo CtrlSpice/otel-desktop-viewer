@@ -12,6 +12,14 @@ import {
   stubRpcResponse,
   stubRpcResult,
 } from '@/test/fixtures/telemetry-service-fixtures'
+import { arrowResponse } from '@/test/fixtures/arrow-fixtures'
+import {
+  evalAttributeDefinitionsTable,
+  evalCaseDetailTable,
+  evalRunSummariesTable,
+  evalRunViewTable,
+  evalStepDetailTable,
+} from '@/test/fixtures/eval-arrow-fixtures'
 
 function captureRequest() {
   const fetchMock = vi
@@ -261,6 +269,28 @@ describe('request cancellation', () => {
           signal
         ),
     ],
+    [
+      'getEvalAttributeDefinitions',
+      (signal: AbortSignal) => telemetryAPI.getEvalAttributeDefinitions(signal),
+    ],
+    [
+      'searchEvalRunSummaries',
+      (signal: AbortSignal) => telemetryAPI.listEvalRuns({}, signal),
+    ],
+    [
+      'getEvalRunView',
+      (signal: AbortSignal) => telemetryAPI.getEvalRun('run-1', signal),
+    ],
+    [
+      'getEvalCase',
+      (signal: AbortSignal) =>
+        telemetryAPI.getEvalCase(['run-1', 'run-2'], 'case-1', signal),
+    ],
+    [
+      'getEvalStep',
+      (signal: AbortSignal) =>
+        telemetryAPI.getEvalStep('run-1', 'step-1', signal),
+    ],
   ] as const)('forwards cancellation through %s', async (method, invoke) => {
     const fetch = vi
       .fn()
@@ -409,6 +439,63 @@ describe('request parameters', () => {
       'deleteMetric',
       () => telemetryAPI.deleteMetric('s1'),
       { metricRef: 's1' },
+    ],
+    [
+      'getEvalAttributeDefinitions',
+      () => telemetryAPI.getEvalAttributeDefinitions(),
+      {},
+    ],
+    [
+      'searchEvalRunSummaries',
+      () => telemetryAPI.listEvalRuns(),
+      { startTime: null, endTime: null },
+    ],
+    [
+      'searchEvalRunSummaries',
+      () =>
+        telemetryAPI.listEvalRuns({
+          datasets: ['orca-bench-rca'],
+          search: 'sonnet',
+          limit: 10,
+          sort: { field: 'started', direction: 'desc' },
+        }),
+      {
+        startTime: null,
+        endTime: null,
+        query: {
+          id: 'eval-search',
+          type: 'text',
+          query: { fieldOperator: 'CONTAINS', value: 'sonnet' },
+        },
+        datasets: ['orca-bench-rca'],
+        limit: 10,
+        sort: { field: 'started', direction: 'desc' },
+      },
+    ],
+    [
+      'getEvalRunView',
+      () => telemetryAPI.getEvalRun('run-1'),
+      { runID: 'run-1' },
+    ],
+    [
+      'getEvalCase',
+      () => telemetryAPI.getEvalCase(['run-1', 'run-2'], 'case-1'),
+      { runIDs: ['run-1', 'run-2'], caseID: 'case-1' },
+    ],
+    [
+      'getEvalStep',
+      () => telemetryAPI.getEvalStep('run-1', 'step-1'),
+      { stepID: 'step-1', runID: 'run-1' },
+    ],
+    [
+      'getEvalStep',
+      () => telemetryAPI.getEvalStep(undefined, 'step-1'),
+      { stepID: 'step-1' },
+    ],
+    [
+      'deleteEvalRun',
+      () => telemetryAPI.deleteEvalRun('run-1'),
+      { runID: 'run-1' },
     ],
   ] as const
 
@@ -1090,5 +1177,208 @@ describe('request parameters', () => {
     await expect(
       telemetryAPI.updateSettings({ browserPort: 8080 })
     ).rejects.toThrow('The viewer returned an invalid settings payload')
+  })
+})
+
+describe('evals Arrow IPC and JSON-RPC endpoints', () => {
+  it('routes read methods through /api/data/{method} and decodes Arrow IPC frames', async () => {
+    const summaryTable = evalRunSummariesTable([
+      {
+        id: '11111111-1111-1111-1111-111111111111',
+        evaluation: 'orca-bench-rca',
+        name: 'sonnet',
+        source: 'harbor',
+        observedTimestamp: 1_700_000_000n,
+        caseCount: 1,
+        resultCount: 1,
+        passedCount: 1,
+        failedCount: 0,
+        hasPassRule: true,
+        hasError: false,
+        toolCallCount: 1,
+        hasToolError: false,
+      },
+    ])
+    const viewTable = evalRunViewTable({
+      run: {
+        id: '11111111-1111-1111-1111-111111111111',
+        evaluation: 'orca-bench-rca',
+        name: 'sonnet',
+        source: 'harbor',
+        observedTimestamp: 1_700_000_000n,
+        caseCount: 1,
+        resultCount: 1,
+        passedCount: 1,
+        failedCount: 0,
+        hasPassRule: true,
+        hasError: false,
+        toolCallCount: 1,
+        hasToolError: false,
+      },
+      comparableRunIDs: [],
+      graders: ['reward'],
+      cases: [
+        {
+          id: 'c1',
+          name: 'case-1',
+          hasError: false,
+          toolCallCount: 1,
+          hasToolError: false,
+        },
+      ],
+      results: [
+        {
+          id: 'r1',
+          caseID: 'c1',
+          hasError: false,
+          toolCallCount: 1,
+          hasToolError: false,
+        },
+      ],
+      grades: [
+        {
+          id: 'g1',
+          resultID: 'r1',
+          caseID: 'c1',
+          name: 'reward',
+          score: 1,
+          passed: true,
+        },
+      ],
+      steps: [
+        {
+          id: 's1',
+          resultID: 'r1',
+          caseID: 'c1',
+          ordinal: 0,
+          kind: 'tool',
+          name: 'search_traces',
+          hasError: false,
+          toolCallCount: 1,
+        },
+      ],
+    })
+    const caseTable = evalCaseDetailTable({
+      case: {
+        id: 'c1',
+        name: 'case-1',
+        input: { kind: 'string', value: 'investigate 500s' },
+        target: { kind: 'string', value: 'db pool' },
+      },
+      runs: [
+        {
+          runID: '11111111-1111-1111-1111-111111111111',
+          evaluation: 'orca-bench-rca',
+          name: 'sonnet',
+          source: 'harbor',
+          observedTimestamp: 1_700_000_000n,
+          caseFound: true,
+          hasError: false,
+          toolCallCount: 1,
+          hasToolError: false,
+        },
+      ],
+      results: [
+        {
+          runID: '11111111-1111-1111-1111-111111111111',
+          id: 'r1',
+          caseID: 'c1',
+          hasError: false,
+          output: { kind: 'string', value: 'db pool' },
+          toolCallCount: 1,
+          hasToolError: false,
+        },
+      ],
+      grades: [
+        {
+          runID: '11111111-1111-1111-1111-111111111111',
+          id: 'g1',
+          resultID: 'r1',
+          caseID: 'c1',
+          name: 'reward',
+          passed: true,
+          score: 1,
+          explanation: 'exact match',
+        },
+      ],
+      steps: [],
+    })
+    const stepTable = evalStepDetailTable({
+      id: 's1',
+      runID: '11111111-1111-1111-1111-111111111111',
+      caseID: 'c1',
+      resultID: 'r1',
+      kind: 'tool',
+      name: 'search_traces',
+      hasError: false,
+      input: { kind: 'string', value: 'service=checkout' },
+      output: { kind: 'string', value: '2 spans' },
+    })
+    const defsTable = evalAttributeDefinitionsTable()
+
+    const fetchMock = vi.fn(async (url: string) => {
+      switch (url) {
+        case '/api/data/getEvalAttributeDefinitions':
+          return arrowResponse(defsTable)
+        case '/api/data/searchEvalRunSummaries':
+          return arrowResponse(summaryTable)
+        case '/api/data/getEvalRunView':
+          return arrowResponse(viewTable)
+        case '/api/data/getEvalCase':
+          return arrowResponse(caseTable)
+        case '/api/data/getEvalStep':
+          return arrowResponse(stepTable)
+        default:
+          throw new Error(`Unexpected URL ${url}`)
+      }
+    })
+    vi.stubGlobal('fetch', fetchMock)
+
+    const defs = await telemetryAPI.getEvalAttributeDefinitions()
+    expect(defs).toHaveLength(2)
+
+    const runs = await telemetryAPI.listEvalRuns()
+    expect(runs).toHaveLength(1)
+    expect(runs[0]!.dataset).toBe('orca-bench-rca')
+
+    const runView = await telemetryAPI.getEvalRun(
+      '11111111-1111-1111-1111-111111111111'
+    )
+    expect(runView.cases[0]!.results[0]!.steps[0]!.name).toBe('search_traces')
+
+    const caseDetail = await telemetryAPI.getEvalCase(
+      ['11111111-1111-1111-1111-111111111111'],
+      'c1'
+    )
+    expect(
+      caseDetail.casesByRunID.get('11111111-1111-1111-1111-111111111111')!
+        .results[0]!.grades[0]!.explanation
+    ).toBe('exact match')
+
+    const stepDetail = await telemetryAPI.getEvalStep(
+      '11111111-1111-1111-1111-111111111111',
+      's1'
+    )
+    expect(stepDetail.step.input).toEqual({
+      kind: 'string',
+      value: 'service=checkout',
+    })
+
+    for (const [url] of fetchMock.mock.calls) {
+      expect(url).toMatch(/^\/api\/data\//)
+    }
+  })
+
+  it('routes deleteEvalRun and clearEvals through /rpc and rejects invalid delete replies', async () => {
+    stubRpcResult({ deleted: true })
+    expect(await telemetryAPI.deleteEvalRun('run-1')).toBe(true)
+
+    stubRpcResult('Evals cleared successfully')
+    expect(await telemetryAPI.clearEvals()).toBe('Evals cleared successfully')
+
+    stubRpcResult({ wrong: true })
+    await expect(telemetryAPI.deleteEvalRun('run-1')).rejects.toThrow(
+      'The viewer returned an invalid evaluation delete payload'
+    )
   })
 })

@@ -751,6 +751,10 @@
     margin-inline-start: var(--layout-gap);
   }
 
+  .signal-drawer__controls :global(.pane-header__top) {
+    min-width: 0;
+  }
+
   .signal-drawer__body {
     @apply relative flex-1 min-h-0 overflow-hidden;
   }

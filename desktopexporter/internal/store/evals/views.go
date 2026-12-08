@@ -1,0 +1,2145 @@
+//go:build evals
+
+package evals
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"strconv"
+	"strings"
+
+	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/arrowread"
+	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/search"
+	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/searchindex"
+	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/timerange"
+	"github.com/google/uuid"
+)
+
+type queryRower interface {
+	QueryRowContext(context.Context, string, ...any) *sql.Row
+}
+
+// SearchRunSummariesOptions configures Evals summary search queries across Arrow and JSON-RPC.
+type SearchRunSummariesOptions struct {
+	TimeRange timerange.TimeRange
+	Criteria  any
+	Datasets  []string
+	Options   search.ResultOptions
+}
+
+func normalizeCanonicalUUID(raw string, invalidErr error) (string, error) {
+	trimmed := strings.TrimSpace(raw)
+	if len(trimmed) != 32 && len(trimmed) != 36 {
+		return "", fmt.Errorf("%w: %q", invalidErr, raw)
+	}
+	parsed, err := uuid.Parse(trimmed)
+	if err != nil {
+		return "", fmt.Errorf("%w: %q: %w", invalidErr, raw, err)
+	}
+	return parsed.String(), nil
+}
+
+func optionalTokenFromExtrasSQL(expr string, keys ...string) string {
+	var branches strings.Builder
+	branches.WriteString("case when variant_type(" + expr + ") = 'OBJECT' then case")
+	for _, key := range keys {
+		quoted := "'" + key + "'"
+		branches.WriteString(" when contains(variant_type(" + expr + "[" + quoted + "]), 'INT') then try_cast(" + expr + "[" + quoted + "] as ubigint)")
+	}
+	branches.WriteString(" else null::ubigint end else null::ubigint end")
+	return branches.String()
+}
+
+const isResultErrorSQL = `((%s.error_message is not null and trim(%s.error_message) <> '') or lower(coalesce(%s.status, '')) in ('error', 'errored', 'crashed', 'timeout'))`
+const isStepErrorSQL = `((%s.error_message is not null and trim(%s.error_message) <> '') or lower(coalesce(%s.status, '')) in ('error', 'errored', 'fail', 'failed'))`
+
+func resolveSummarySortSQL(sort *search.Sort) (string, error) {
+	if sort == nil {
+		return "effective_time desc, observed_timestamp desc, id asc", nil
+	}
+	dir, err := search.SortDirectionSQL(sort.Direction)
+	if err != nil {
+		return "", err
+	}
+	orderMap := map[string]string{
+		"started":           "effective_time " + dir + ", observed_timestamp " + dir + ", id asc",
+		"startTime":         "effective_time " + dir + ", observed_timestamp " + dir + ", id asc",
+		"observedTimestamp": "observed_timestamp " + dir + ", id asc",
+		"duration":          "duration " + dir + " nulls last, effective_time desc, id asc",
+		"dataset":           "evaluation " + dir + ", effective_time desc, id asc",
+		"evaluation":        "evaluation " + dir + ", effective_time desc, id asc",
+		"name":              "name " + dir + ", effective_time desc, id asc",
+		"source":            "source " + dir + ", effective_time desc, id asc",
+		"model":             "model " + dir + " nulls last, effective_time desc, id asc",
+		"caseCount":         "case_count " + dir + ", effective_time desc, id asc",
+		"resultCount":       "result_count " + dir + ", effective_time desc, id asc",
+		"passedCount":       "passed_count " + dir + ", effective_time desc, id asc",
+		"failedCount":       "failed_count " + dir + ", effective_time desc, id asc",
+		"errorCount":        "error_count " + dir + ", effective_time desc, id asc",
+		"passRate":          "pass_rate " + dir + " nulls last, effective_time desc, id asc",
+		"totalCost":         "total_cost " + dir + " nulls last, effective_time desc, id asc",
+		"cost":              "total_cost " + dir + " nulls last, effective_time desc, id asc",
+		"totalTokens":       "total_tokens " + dir + " nulls last, effective_time desc, id asc",
+		"toolCallCount":     "tool_call_count " + dir + ", effective_time desc, id asc",
+	}
+	clause, ok := orderMap[sort.Field]
+	if !ok {
+		return "", fmt.Errorf("unsupported sort field %q: %w", sort.Field, search.ErrInvalidSort)
+	}
+	return clause, nil
+}
+
+func cleanDatasetsList(datasets []string) []string {
+	out := make([]string, 0, len(datasets))
+	seen := make(map[string]bool, len(datasets))
+	for _, ds := range datasets {
+		if trimmed := strings.TrimSpace(ds); trimmed != "" && !seen[trimmed] {
+			seen[trimmed] = true
+			out = append(out, trimmed)
+		}
+	}
+	return out
+}
+
+func buildSearchRunSummariesPlan(ctx context.Context, db *sql.DB, opts SearchRunSummariesOptions, arrow bool) (string, []any, bool, error) {
+	if opts.Options.Limit != nil && *opts.Options.Limit < 1 {
+		return "", nil, false, ErrInvalidEvalLimit
+	}
+	orderSQL, err := resolveSummarySortSQL(opts.Options.Sort)
+	if err != nil {
+		return "", nil, false, err
+	}
+
+	var searchTree *search.QueryNode
+	if opts.Criteria != nil {
+		searchTree, err = search.ParseQueryTree(opts.Criteria)
+		if err != nil {
+			return "", nil, false, fmt.Errorf("%w: %w", ErrInvalidEvalQuery, err)
+		}
+	}
+
+	var matchedIDs []string
+	if searchTree != nil {
+		cte, where, searchArgs, buildErr := searchindex.BuildSearchSQL(
+			searchTree,
+			evalSearchResolver(),
+			"true",
+			nil,
+			"experiment",
+			"search_record.root_key = e.id::varchar",
+		)
+		if buildErr != nil {
+			return "", nil, false, fmt.Errorf("%w: %w", ErrInvalidEvalQuery, buildErr)
+		}
+		rows, qErr := db.QueryContext(ctx, cte+` select e.id::varchar from eval_experiments e where `+where, searchArgs...)
+		if qErr != nil {
+			return "", nil, false, qErr
+		}
+		for rows.Next() {
+			var id string
+			if sErr := rows.Scan(&id); sErr != nil {
+				_ = rows.Close()
+				return "", nil, false, sErr
+			}
+			matchedIDs = append(matchedIDs, id)
+		}
+		if rErr := rows.Err(); rErr != nil {
+			_ = rows.Close()
+			return "", nil, false, rErr
+		}
+		if cErr := rows.Close(); cErr != nil {
+			return "", nil, false, cErr
+		}
+		if len(matchedIDs) == 0 {
+			return "", nil, true, nil
+		}
+	}
+
+	cleanedDatasets := cleanDatasetsList(opts.Datasets)
+	var args []any
+	bind := func(v any) string {
+		args = append(args, v)
+		return "$" + strconv.Itoa(len(args))
+	}
+
+	var targetFilters []string
+	if len(matchedIDs) > 0 {
+		targetFilters = append(targetFilters, "e.id in (select id from uuid_list("+bind(matchedIDs)+"))")
+	}
+	if len(cleanedDatasets) > 0 {
+		targetFilters = append(targetFilters, "e.evaluation = any("+bind(cleanedDatasets)+"::varchar[])")
+	}
+	targetWhere := "true"
+	if len(targetFilters) > 0 {
+		targetWhere = strings.Join(targetFilters, " and ")
+	}
+
+	var timeFilters []string
+	if opts.TimeRange.Start != nil {
+		timeFilters = append(timeFilters, "coalesce(te.start_time, rt.min_start_time, te.observed_timestamp) >= "+bind(strconv.FormatUint(*opts.TimeRange.Start, 10))+"::ubigint")
+	}
+	if opts.TimeRange.End != nil {
+		timeFilters = append(timeFilters, "coalesce(te.start_time, rt.min_start_time, te.observed_timestamp) <= "+bind(strconv.FormatUint(*opts.TimeRange.End, 10))+"::ubigint")
+	}
+	timeWhere := "true"
+	if len(timeFilters) > 0 {
+		timeWhere = strings.Join(timeFilters, " and ")
+	}
+
+	limitClause := ""
+	if opts.Options.Limit != nil {
+		limitClause = " limit " + bind(*opts.Options.Limit)
+	}
+
+	summaryGradeItem := `struct_pack(
+		id := sg.g.id::varchar,
+		sourceGradeID := sg.g.source_grade_id,
+		name := coalesce(nullif(trim(sg.g.name), ''), nullif(trim(sg.g.grader), ''), 'score'),
+		rawName := sg.g.name,
+		grader := sg.g.grader,
+		passed := sg.g.passed,
+		score := sg.g.score,
+		explanation := sg.g.explanation,
+		traceID := trace_id_wire(sg.g.trace_id),
+		spanID := case when sg.g.span_id is null then null else span_id_wire(sg.g.span_id) end,
+		observedTimestamp := sg.g.observed_timestamp,
+		extras := sg.g.extras
+	)`
+	if !arrow {
+		summaryGradeItem = `json_object(
+			'id', sg.g.id::varchar,
+			'sourceGradeID', sg.g.source_grade_id,
+			'name', coalesce(nullif(trim(sg.g.name), ''), nullif(trim(sg.g.grader), ''), 'score'),
+			'rawName', sg.g.name,
+			'grader', sg.g.grader,
+			'passed', sg.g.passed,
+			'score', double_wire_json(sg.g.score),
+			'explanation', sg.g.explanation,
+			'traceID', trace_id_wire(sg.g.trace_id),
+			'spanID', case when sg.g.span_id is null then null else span_id_wire(sg.g.span_id) end,
+			'observedTimestamp', sg.g.observed_timestamp::varchar,
+			'extras', case when sg.g.extras is null then null else otel_value_json(sg.g.extras) end
+		)`
+	}
+
+	sqlText := `with target_experiments as materialized (
+		select e.id,
+		       e.evaluation,
+		       e.name,
+		       e.source,
+		       e.source_eval_id,
+		       e.source_path,
+		       e.model,
+		       e.agent,
+		       e.prompt_variant,
+		       e.observed_timestamp,
+		       e.start_time,
+		       e.end_time,
+		       e.duration,
+		       e.input_tokens,
+		       e.output_tokens,
+		       e.total_tokens,
+		       e.cost,
+		       e.cost_currency,
+		       e.summary_grades
+		from eval_experiments e
+		where ` + targetWhere + `
+	),
+	latest_result_records as materialized (
+		select experiment_id, record_id, received_order, r.id as result_id
+		from (
+			select id as experiment_id, record_id, received_order, unnest(results) as r
+			from eval_records
+			where id in (select id from target_experiments)
+		) raw_results
+		qualify row_number() over(partition by r.id order by received_order desc) = 1
+	),
+	ordered_result_grades as (
+		select g_rows.experiment_id,
+		       win.received_order,
+		       g_rows.ord as grade_ord,
+		       g_rows.g.result_id,
+		       g_rows.g.case_id,
+		       coalesce(nullif(trim(g_rows.g.name), ''), nullif(trim(g_rows.g.grader), ''), 'score') as metric_name,
+		       g_rows.g.passed,
+		       g_rows.g.score
+		from (
+			select id as experiment_id,
+			       record_id,
+			       unnest(grades) as g,
+			       generate_subscripts(grades, 1) as ord
+			from eval_records
+			where id in (select id from target_experiments)
+		) g_rows
+		join latest_result_records win
+		  on win.record_id = g_rows.record_id and win.result_id = g_rows.g.result_id
+	),
+	ordered_summary_grades as (
+		select sg.experiment_id,
+		       sg.ord as grade_ord,
+		       coalesce(nullif(trim(sg.g.name), ''), nullif(trim(sg.g.grader), ''), 'score') as metric_name,
+		       sg.g.passed,
+		       sg.g.score
+		from (
+			select id as experiment_id,
+			       unnest(summary_grades) as g,
+			       generate_subscripts(summary_grades, 1) as ord
+			from target_experiments
+		) sg
+	),
+	primary_result_grader as (
+		select experiment_id,
+		       arg_min(metric_name, struct_pack(r := received_order, o := grade_ord)) as metric_name,
+		       coalesce(bool_or(passed is not null), false) as any_grade_passed_rule
+		from ordered_result_grades
+		group by experiment_id
+	),
+	primary_summary_grader as (
+		select experiment_id,
+		       arg_min(metric_name, grade_ord) as metric_name,
+		       arg_min(score, grade_ord) as first_score,
+		       arg_min(passed, grade_ord) as first_passed,
+		       coalesce(bool_or(passed is not null), false) as any_summary_passed_rule
+		from ordered_summary_grades
+		group by experiment_id
+	),
+	result_primary_grades as (
+		select g.experiment_id,
+		       g.result_id,
+		       g.passed,
+		       g.score
+		from ordered_result_grades g
+		join primary_result_grader prg
+		  on prg.experiment_id = g.experiment_id and prg.metric_name = g.metric_name
+		qualify row_number() over(partition by g.experiment_id, g.result_id order by g.grade_ord asc) = 1
+	),
+	exp_results as (
+		select raw_r.experiment_id,
+		       raw_r.r.id,
+		       raw_r.r.case_id,
+		       raw_r.r.status,
+		       raw_r.r.error_message,
+		       raw_r.r.start_time,
+		       raw_r.r.end_time,
+		       raw_r.r.duration,
+		       raw_r.r.input_tokens,
+		       raw_r.r.output_tokens,
+		       raw_r.r.total_tokens,
+		       raw_r.r.cost,
+		       raw_r.r.cost_currency
+		from (
+			select id as experiment_id, record_id, received_order, unnest(results) as r
+			from eval_records
+			where id in (select id from target_experiments)
+		) raw_r
+		qualify row_number() over(partition by raw_r.r.id order by raw_r.received_order desc) = 1
+	),
+	exp_cases as (
+		select raw_c.experiment_id,
+		       raw_c.c.id
+		from (
+			select id as experiment_id, received_order, unnest(cases) as c
+			from eval_records
+			where id in (select id from target_experiments)
+		) raw_c
+		qualify row_number() over(partition by raw_c.experiment_id, raw_c.c.id order by raw_c.received_order desc) = 1
+	),
+	result_rollups as (
+		select r.experiment_id,
+		       r.id as result_id,
+		       r.case_id,
+		       ` + fmt.Sprintf(isResultErrorSQL, "r", "r", "r") + ` as is_error,
+		       case
+		           when rpg.passed is not null then rpg.passed
+		           when lower(coalesce(r.status, '')) in ('pass', 'passed') then true
+		           when lower(coalesce(r.status, '')) in ('fail', 'failed') then false
+		           else null
+		       end as effective_passed,
+		       rpg.score as primary_score,
+		       r.start_time,
+		       r.end_time,
+		       r.duration,
+		       r.input_tokens,
+		       r.output_tokens,
+		       case
+		           when r.total_tokens is not null then r.total_tokens
+		           when r.input_tokens is not null or r.output_tokens is not null
+		               then coalesce(r.input_tokens, 0::ubigint) + coalesce(r.output_tokens, 0::ubigint)
+		           else null
+		       end as effective_total_tokens,
+		       r.cost,
+		       nullif(trim(r.cost_currency), '') as cost_currency
+		from exp_results r
+		left join result_primary_grades rpg
+		  on rpg.experiment_id = r.experiment_id and rpg.result_id = r.id
+	),
+	result_totals as (
+		select experiment_id,
+		       count(*) as result_count,
+		       coalesce(bool_or(is_error), false) as any_result_error,
+		       coalesce(bool_or(effective_passed is not null), false) as any_result_pass_rule,
+		       min(start_time) as min_start_time,
+		       max(end_time) as max_end_time,
+		       sum(duration) as sum_duration,
+		       sum(input_tokens) as sum_input_tokens,
+		       sum(output_tokens) as sum_output_tokens,
+		       sum(effective_total_tokens) as sum_total_tokens,
+		       sum(cost) as sum_cost,
+		       count(distinct cost_currency) as currency_count,
+		       case when count(distinct cost_currency) = 1 then min(cost_currency) else null end as single_currency
+		from result_rollups
+		group by experiment_id
+	),
+	case_rollups as (
+		select c.experiment_id,
+		       c.id as case_id,
+		       count(rr.result_id) as res_count,
+		       coalesce(bool_or(rr.is_error), false) as case_has_error,
+		       count(*) filter (where rr.effective_passed is true and not rr.is_error) as res_passed_count,
+		       count(*) filter (where rr.effective_passed is false or rr.is_error) as res_failed_count,
+		       avg(rr.primary_score) as case_mean_score
+		from exp_cases c
+		left join result_rollups rr
+		  on rr.experiment_id = c.experiment_id and rr.case_id = c.id
+		group by c.experiment_id, c.id
+	),
+	case_totals as (
+		select experiment_id,
+		       count(*) as case_count,
+		       min(res_count) as min_repeats,
+		       max(res_count) as max_repeats,
+		       count(*) filter (where res_count > 0 and res_passed_count = res_count and not case_has_error) as passed_cases,
+		       count(*) filter (where res_count > 0 and res_passed_count = 0 and res_failed_count > 0) as failed_cases,
+		       count(*) filter (where case_has_error) as error_cases,
+		       avg(case_mean_score) as mean_primary_score
+		from case_rollups
+		group by experiment_id
+	),
+	step_totals as (
+		select s.experiment_id,
+		       count(*) filter (where lower(coalesce(s.kind, '')) = 'tool') as tool_call_count,
+		       coalesce(bool_or(
+		           lower(coalesce(s.kind, '')) = 'tool' and ` + fmt.Sprintf(isStepErrorSQL, "s", "s", "s") + `
+		       ), false) as has_tool_error
+		from eval_step_rows s
+		where s.experiment_id in (select id from target_experiments)
+		group by s.experiment_id
+	),
+	summary_grades_agg as (
+		select sg.experiment_id,
+		       ` + func() string {
+		if arrow {
+			return "list(" + summaryGradeItem + " order by sg.ord)"
+		}
+		return "to_json(list(" + summaryGradeItem + " order by sg.ord))"
+	}() + ` as items
+		from (
+			select id as experiment_id,
+			       unnest(summary_grades) as g,
+			       generate_subscripts(summary_grades, 1) as ord
+			from target_experiments
+		) sg
+		group by sg.experiment_id
+	),
+	assembled as (
+		select te.id::varchar as id,
+		       te.evaluation as evaluation,
+		       te.name as name,
+		       te.source as source,
+		       te.source_eval_id as source_eval_id,
+		       te.source_path as source_path,
+		       te.model as model,
+		       te.agent as agent,
+		       te.prompt_variant as prompt_variant,
+		       te.observed_timestamp as observed_timestamp,
+		       coalesce(te.start_time, rt.min_start_time) as start_time,
+		       coalesce(te.end_time, rt.max_end_time) as end_time,
+		       coalesce(te.start_time, rt.min_start_time, te.observed_timestamp) as effective_time,
+		       case
+		           when te.duration is not null then te.duration::hugeint
+		           else rt.sum_duration
+		       end as duration,
+		       case
+		           when te.input_tokens is not null then te.input_tokens::hugeint
+		           else rt.sum_input_tokens
+		       end as input_tokens,
+		       case
+		           when te.output_tokens is not null then te.output_tokens::hugeint
+		           else rt.sum_output_tokens
+		       end as output_tokens,
+		       case
+		           when te.total_tokens is not null then te.total_tokens::hugeint
+		           when te.input_tokens is not null or te.output_tokens is not null
+		               then (coalesce(te.input_tokens, 0::ubigint) + coalesce(te.output_tokens, 0::ubigint))::hugeint
+		           else rt.sum_total_tokens
+		       end as total_tokens,
+		       case
+		           when te.cost is not null then te.cost
+		           when coalesce(rt.currency_count, 0) <= 1 then rt.sum_cost
+		           else null::double
+		       end as total_cost,
+		       coalesce(nullif(trim(te.cost_currency), ''), rt.single_currency) as cost_currency,
+		       coalesce(ct.case_count, 0)::bigint as case_count,
+		       coalesce(rt.result_count, 0)::bigint as result_count,
+		       case
+		           when coalesce(ct.case_count, 0) > 0 and ct.min_repeats = ct.max_repeats and ct.min_repeats > 1
+		               then ct.min_repeats::bigint
+		           else null::bigint
+		       end as repeat_count,
+		       case
+		           when coalesce(ct.case_count, 0) > 0 then coalesce(ct.passed_cases, 0)::bigint
+		           when psg.first_passed is true then 1::bigint
+		           else 0::bigint
+		       end as passed_count,
+		       case
+		           when coalesce(ct.case_count, 0) > 0 then coalesce(ct.failed_cases, 0)::bigint
+		           when psg.first_passed is false then 1::bigint
+		           else 0::bigint
+		       end as failed_count,
+		       case
+		           when coalesce(ct.case_count, 0) > 0 then coalesce(ct.error_cases, 0)::bigint
+		           else 0::bigint
+		       end as error_count,
+		       case
+		           when coalesce(ct.case_count, 0) > 0
+		               then coalesce(rt.any_result_pass_rule, false) or coalesce(prg.any_grade_passed_rule, false)
+		           else coalesce(psg.any_summary_passed_rule, false)
+		       end as has_pass_rule,
+		       coalesce(rt.any_result_error, false) as has_error,
+		       coalesce(prg.metric_name, psg.metric_name) as primary_metric_name,
+		       case
+		           when prg.metric_name is not null then ct.mean_primary_score
+		           else psg.first_score
+		       end as primary_metric_mean,
+		       coalesce(st.tool_call_count, 0)::bigint as tool_call_count,
+		       coalesce(st.has_tool_error, false) as has_tool_error,
+		       psg.first_passed as summary_first_passed,
+		       sga.items as summary_grades_items
+		from target_experiments te
+		left join result_totals rt on rt.experiment_id = te.id
+		left join case_totals ct on ct.experiment_id = te.id
+		left join primary_result_grader prg on prg.experiment_id = te.id
+		left join primary_summary_grader psg on psg.experiment_id = te.id
+		left join step_totals st on st.experiment_id = te.id
+		left join summary_grades_agg sga on sga.experiment_id = te.id
+		where ` + timeWhere + `
+	),
+	with_pass_rate as (
+		select *,
+		       case
+		           when has_pass_rule and case_count > 0
+		               then passed_count::double / case_count::double
+		           when has_pass_rule and case_count = 0
+		               then case when summary_first_passed is true then 1.0::double else 0.0::double end
+		           else null::double
+		       end as pass_rate
+		from assembled
+	),
+	ordered as (
+		select *
+		from with_pass_rate
+		order by ` + orderSQL + limitClause + `
+	)`
+
+	emptySummaryGradesArrow := `(select coalesce(list(` + summaryGradeItem + `), []) from (select unnest([]::struct(
+		id uuid,
+		source_grade_id varchar,
+		name varchar,
+		grader varchar,
+		passed boolean,
+		score double,
+		explanation varchar,
+		trace_id uuid,
+		span_id ubigint,
+		observed_timestamp ubigint,
+		extras variant
+	)[]) as g) sg where false)`
+
+	if arrow {
+		sqlText += `
+		select id,
+		       evaluation,
+		       name,
+		       source,
+		       source_eval_id as sourceEvalID,
+		       source_path as sourcePath,
+		       model,
+		       agent,
+		       prompt_variant as promptVariant,
+		       observed_timestamp as observedTimestamp,
+		       start_time as startTime,
+		       end_time as endTime,
+		       duration,
+		       input_tokens as inputTokens,
+		       output_tokens as outputTokens,
+		       total_tokens as totalTokens,
+		       total_cost as totalCost,
+		       cost_currency as costCurrency,
+		       case_count as caseCount,
+		       result_count as resultCount,
+		       repeat_count as repeatCount,
+		       passed_count as passedCount,
+		       failed_count as failedCount,
+		       error_count as errorCount,
+		       has_pass_rule as hasPassRule,
+		       has_error as hasError,
+		       pass_rate as passRate,
+		       primary_metric_name as primaryMetricName,
+		       primary_metric_mean as primaryMetricMean,
+		       tool_call_count as toolCallCount,
+		       has_tool_error as hasToolError,
+		       coalesce(summary_grades_items, ` + emptySummaryGradesArrow + `) as summaryGrades
+		from ordered
+		order by ` + orderSQL
+		return sqlText, args, false, nil
+	}
+
+	sqlText += `
+	select coalesce(to_json(list(json_object(
+		'id', id,
+		'evaluation', evaluation,
+		'name', name,
+		'source', source,
+		'sourceEvalID', source_eval_id,
+		'sourcePath', source_path,
+		'model', model,
+		'agent', agent,
+		'promptVariant', prompt_variant,
+		'observedTimestamp', observed_timestamp::varchar,
+		'startTime', start_time::varchar,
+		'endTime', end_time::varchar,
+		'duration', duration::varchar,
+		'inputTokens', input_tokens::varchar,
+		'outputTokens', output_tokens::varchar,
+		'totalTokens', total_tokens::varchar,
+		'totalCost', double_wire_json(total_cost),
+		'costCurrency', cost_currency,
+		'caseCount', case_count,
+		'resultCount', result_count,
+		'repeatCount', repeat_count,
+		'passedCount', passed_count,
+		'failedCount', failed_count,
+		'errorCount', error_count,
+		'hasPassRule', has_pass_rule,
+		'hasError', has_error,
+		'passRate', double_wire_json(pass_rate),
+		'primaryMetricName', primary_metric_name,
+		'primaryMetricMean', double_wire_json(primary_metric_mean),
+		'toolCallCount', tool_call_count,
+		'hasToolError', has_tool_error,
+		'summaryGrades', coalesce(summary_grades_items, json('[]'))
+	) order by ` + orderSQL + `)), json('[]'))::varchar
+	from ordered`
+	return sqlText, args, false, nil
+}
+
+// SearchRunSummariesArrow returns an Arrow IPC batch of matching Evals run summaries.
+func SearchRunSummariesArrow(ctx context.Context, db *sql.DB, opts SearchRunSummariesOptions) (*arrowread.Result, error) {
+	query, args, empty, err := buildSearchRunSummariesPlan(ctx, db, opts, true)
+	if err != nil {
+		return nil, err
+	}
+	if empty {
+		// Re-run with an impossible ID predicate so DuckDB supplies the exact typed Arrow schema with 0 rows.
+		emptyOpts := opts
+		emptyOpts.Criteria = nil
+		emptyOpts.Datasets = nil
+		emptyOpts.Options.Limit = nil
+		schemaQuery, schemaArgs, _, schemaErr := buildSearchRunSummariesPlan(ctx, db, emptyOpts, true)
+		if schemaErr != nil {
+			return nil, schemaErr
+		}
+		return arrowread.Read(ctx, db, `select * from (`+schemaQuery+`) where false`, schemaArgs...)
+	}
+	return arrowread.Read(ctx, db, query, args...)
+}
+
+// SearchRunSummariesJSON returns matching Evals run summaries as JSON array bytes.
+func SearchRunSummariesJSON(ctx context.Context, db *sql.DB, opts SearchRunSummariesOptions) (json.RawMessage, error) {
+	query, args, empty, err := buildSearchRunSummariesPlan(ctx, db, opts, false)
+	if err != nil {
+		return nil, err
+	}
+	if empty {
+		return json.RawMessage("[]"), nil
+	}
+	var raw []byte
+	if err := db.QueryRowContext(ctx, query, args...).Scan(&raw); err != nil {
+		return nil, err
+	}
+	if len(raw) == 0 {
+		return json.RawMessage("[]"), nil
+	}
+	return json.RawMessage(raw), nil
+}
+
+func checkRunExists(ctx context.Context, db queryRower, runID string) error {
+	var found string
+	err := db.QueryRowContext(ctx, `select id::varchar from eval_experiments where id = $1::uuid limit 1`, runID).Scan(&found)
+	if errors.Is(err, sql.ErrNoRows) {
+		return ErrRunNotFound
+	}
+	return err
+}
+
+func buildRunViewSQL(arrow bool) string {
+	resultCacheTokens := optionalTokenFromExtrasSQL("r.extras", "cache_tokens", "cached_tokens", "cache_read_tokens")
+	resultReasoningTokens := optionalTokenFromExtrasSQL("r.extras", "reasoning_tokens")
+
+	caseStruct := func(alias string) string {
+		if arrow {
+			return `struct_pack(
+				id := ` + alias + `.id::varchar,
+				sourceCaseID := ` + alias + `.source_case_id,
+				ordinal := ` + alias + `.ordinal,
+				name := ` + alias + `.name,
+				hasInput := (` + alias + `.input is not null and variant_type(` + alias + `.input) <> 'VARIANT_NULL'),
+				inputPreview := case when ` + alias + `.input is not null and variant_type(` + alias + `.input) <> 'VARIANT_NULL' then native_body_preview(` + alias + `.input) else null::varchar end,
+				metadata := ` + alias + `.metadata,
+				hasError := coalesce(cr.has_error, false),
+				toolCallCount := coalesce(cr.tool_call_count, 0)::bigint,
+				hasToolError := coalesce(cr.has_tool_error, false)
+			)`
+		}
+		return `json_object(
+			'id', ` + alias + `.id::varchar,
+			'sourceCaseID', ` + alias + `.source_case_id,
+			'ordinal', ` + alias + `.ordinal,
+			'name', ` + alias + `.name,
+			'hasInput', (` + alias + `.input is not null and variant_type(` + alias + `.input) <> 'VARIANT_NULL'),
+			'inputPreview', case when ` + alias + `.input is not null and variant_type(` + alias + `.input) <> 'VARIANT_NULL' then native_body_preview(` + alias + `.input) else null::varchar end,
+			'metadata', case when ` + alias + `.metadata is null then null else otel_value_json(` + alias + `.metadata) end,
+			'hasError', coalesce(cr.has_error, false),
+			'toolCallCount', coalesce(cr.tool_call_count, 0)::bigint,
+			'hasToolError', coalesce(cr.has_tool_error, false)
+		)`
+	}
+
+	resultStruct := func(alias string) string {
+		if arrow {
+			return `struct_pack(
+				id := ` + alias + `.id::varchar,
+				caseID := ` + alias + `.case_id::varchar,
+				sourceResultID := ` + alias + `.source_result_id,
+				repeatIndex := ` + alias + `.repeat_index,
+				ordinal := ` + alias + `.ordinal,
+				status := ` + alias + `.status,
+				hasError := ` + alias + `.is_error,
+				errorMessage := ` + alias + `.error_message,
+				observedTimestamp := ` + alias + `.observed_timestamp,
+				startTime := ` + alias + `.start_time,
+				endTime := ` + alias + `.end_time,
+				duration := ` + alias + `.duration,
+				inputTokens := ` + alias + `.input_tokens,
+				outputTokens := ` + alias + `.output_tokens,
+				cacheTokens := ` + alias + `.cache_tokens,
+				reasoningTokens := ` + alias + `.reasoning_tokens,
+				totalTokens := ` + alias + `.effective_total_tokens,
+				cost := ` + alias + `.cost,
+				costCurrency := ` + alias + `.cost_currency,
+				traceID := ` + alias + `.trace_id,
+				spanID := ` + alias + `.span_id,
+				stepCount := coalesce(sr.step_count, 0)::bigint,
+				toolCallCount := coalesce(sr.tool_call_count, 0)::bigint,
+				hasToolError := coalesce(sr.has_tool_error, false)
+			)`
+		}
+		return `json_object(
+			'id', ` + alias + `.id::varchar,
+			'caseID', ` + alias + `.case_id::varchar,
+			'sourceResultID', ` + alias + `.source_result_id,
+			'repeatIndex', ` + alias + `.repeat_index,
+			'ordinal', ` + alias + `.ordinal,
+			'status', ` + alias + `.status,
+			'hasError', ` + alias + `.is_error,
+			'errorMessage', ` + alias + `.error_message,
+			'observedTimestamp', ` + alias + `.observed_timestamp::varchar,
+			'startTime', ` + alias + `.start_time::varchar,
+			'endTime', ` + alias + `.end_time::varchar,
+			'duration', ` + alias + `.duration::varchar,
+			'inputTokens', ` + alias + `.input_tokens::varchar,
+			'outputTokens', ` + alias + `.output_tokens::varchar,
+			'cacheTokens', ` + alias + `.cache_tokens::varchar,
+			'reasoningTokens', ` + alias + `.reasoning_tokens::varchar,
+			'totalTokens', ` + alias + `.effective_total_tokens::varchar,
+			'cost', double_wire_json(` + alias + `.cost),
+			'costCurrency', ` + alias + `.cost_currency,
+			'traceID', ` + alias + `.trace_id,
+			'spanID', ` + alias + `.span_id,
+			'stepCount', coalesce(sr.step_count, 0)::bigint,
+			'toolCallCount', coalesce(sr.tool_call_count, 0)::bigint,
+			'hasToolError', coalesce(sr.has_tool_error, false)
+		)`
+	}
+
+	gradeStruct := func(alias string) string {
+		if arrow {
+			return `struct_pack(
+				id := ` + alias + `.id::varchar,
+				resultID := ` + alias + `.result_id::varchar,
+				caseID := ` + alias + `.case_id::varchar,
+				sourceGradeID := ` + alias + `.source_grade_id,
+				name := ` + alias + `.metric_name,
+				rawName := ` + alias + `.raw_name,
+				grader := ` + alias + `.grader,
+				score := ` + alias + `.score,
+				passed := ` + alias + `.passed
+			)`
+		}
+		return `json_object(
+			'id', ` + alias + `.id::varchar,
+			'resultID', ` + alias + `.result_id::varchar,
+			'caseID', ` + alias + `.case_id::varchar,
+			'sourceGradeID', ` + alias + `.source_grade_id,
+			'name', ` + alias + `.metric_name,
+			'rawName', ` + alias + `.raw_name,
+			'grader', ` + alias + `.grader,
+			'score', double_wire_json(` + alias + `.score),
+			'passed', ` + alias + `.passed
+		)`
+	}
+
+	stepStruct := func(alias string) string {
+		if arrow {
+			return `struct_pack(
+				id := ` + alias + `.id::varchar,
+				resultID := ` + alias + `.result_id::varchar,
+				caseID := ` + alias + `.case_id::varchar,
+				ordinal := ` + alias + `.ordinal,
+				parentStepID := ` + alias + `.parent_step_id,
+				kind := ` + alias + `.kind,
+				name := ` + alias + `.name,
+				status := ` + alias + `.status,
+				hasError := ` + alias + `.has_error,
+				duration := ` + alias + `.duration,
+				totalTokens := ` + alias + `.effective_total_tokens,
+				cost := ` + alias + `.cost,
+				costCurrency := ` + alias + `.cost_currency,
+				toolCallCount := ` + alias + `.tool_call_count
+			)`
+		}
+		return `json_object(
+			'id', ` + alias + `.id::varchar,
+			'resultID', ` + alias + `.result_id::varchar,
+			'caseID', ` + alias + `.case_id::varchar,
+			'ordinal', ` + alias + `.ordinal,
+			'parentStepID', ` + alias + `.parent_step_id,
+			'kind', ` + alias + `.kind,
+			'name', ` + alias + `.name,
+			'status', ` + alias + `.status,
+			'hasError', ` + alias + `.has_error,
+			'duration', ` + alias + `.duration::varchar,
+			'totalTokens', ` + alias + `.effective_total_tokens::varchar,
+			'cost', double_wire_json(` + alias + `.cost),
+			'costCurrency', ` + alias + `.cost_currency,
+			'toolCallCount', ` + alias + `.tool_call_count
+		)`
+	}
+
+	summaryGradeItem := `struct_pack(
+		id := sg.g.id::varchar,
+		sourceGradeID := sg.g.source_grade_id,
+		name := coalesce(nullif(trim(sg.g.name), ''), nullif(trim(sg.g.grader), ''), 'score'),
+		rawName := sg.g.name,
+		grader := sg.g.grader,
+		passed := sg.g.passed,
+		score := sg.g.score,
+		explanation := sg.g.explanation,
+		traceID := trace_id_wire(sg.g.trace_id),
+		spanID := case when sg.g.span_id is null then null else span_id_wire(sg.g.span_id) end,
+		observedTimestamp := sg.g.observed_timestamp,
+		extras := sg.g.extras
+	)`
+	if !arrow {
+		summaryGradeItem = `json_object(
+			'id', sg.g.id::varchar,
+			'sourceGradeID', sg.g.source_grade_id,
+			'name', coalesce(nullif(trim(sg.g.name), ''), nullif(trim(sg.g.grader), ''), 'score'),
+			'rawName', sg.g.name,
+			'grader', sg.g.grader,
+			'passed', sg.g.passed,
+			'score', double_wire_json(sg.g.score),
+			'explanation', sg.g.explanation,
+			'traceID', trace_id_wire(sg.g.trace_id),
+			'spanID', case when sg.g.span_id is null then null else span_id_wire(sg.g.span_id) end,
+			'observedTimestamp', sg.g.observed_timestamp::varchar,
+			'extras', case when sg.g.extras is null then null else otel_value_json(sg.g.extras) end
+		)`
+	}
+
+	sqlText := `with exp_header as materialized (
+		select * exclude(record_id, received_order, cases, results, grades)
+		from eval_records
+		where id = $1::uuid
+		qualify row_number() over(order by received_order desc) = 1
+	),
+	latest_result_records as materialized (
+		select record_id, received_order, r.id as result_id
+		from (
+			select record_id, received_order, unnest(results) as r
+			from eval_records
+			where id = $1::uuid
+		) raw_results
+		qualify row_number() over(partition by r.id order by received_order desc) = 1
+	),
+	exp_cases as materialized (
+		select c.id,
+		       c.source_case_id,
+		       c.ordinal,
+		       c.name,
+		       c.input,
+		       c.metadata
+		from (
+			select received_order, unnest(cases) as c
+			from eval_records
+			where id = $1::uuid
+		) raw_cases
+		qualify row_number() over(partition by c.id order by received_order desc) = 1
+	),
+	exp_results as materialized (
+		select r.id,
+		       r.case_id,
+		       r.source_result_id,
+		       r.repeat_index,
+		       r.ordinal,
+		       r.status,
+		       r.error_message,
+		       ` + fmt.Sprintf(isResultErrorSQL, "r", "r", "r") + ` as is_error,
+		       r.observed_timestamp,
+		       r.start_time,
+		       r.end_time,
+		       r.duration,
+		       r.input_tokens,
+		       r.output_tokens,
+		       ` + resultCacheTokens + ` as cache_tokens,
+		       ` + resultReasoningTokens + ` as reasoning_tokens,
+		       case
+		           when r.total_tokens is not null then r.total_tokens
+		           when r.input_tokens is not null or r.output_tokens is not null
+		               then coalesce(r.input_tokens, 0::ubigint) + coalesce(r.output_tokens, 0::ubigint)
+		           else null
+		       end as effective_total_tokens,
+		       r.cost,
+		       nullif(trim(r.cost_currency), '') as cost_currency,
+		       trace_id_wire(r.trace_id) as trace_id,
+		       case when r.span_id is null then null else span_id_wire(r.span_id) end as span_id
+		from (
+			select received_order, unnest(results) as r
+			from eval_records
+			where id = $1::uuid
+		) raw_results
+		qualify row_number() over(partition by r.id order by received_order desc) = 1
+	),
+	exp_grades as materialized (
+		select win.received_order,
+		       g_rows.ord as grade_ord,
+		       g_rows.g.id,
+		       g_rows.g.result_id,
+		       g_rows.g.case_id,
+		       g_rows.g.source_grade_id,
+		       coalesce(nullif(trim(g_rows.g.name), ''), nullif(trim(g_rows.g.grader), ''), 'score') as metric_name,
+		       g_rows.g.name as raw_name,
+		       g_rows.g.grader,
+		       g_rows.g.passed,
+		       g_rows.g.score
+		from (
+			select record_id,
+			       unnest(grades) as g,
+			       generate_subscripts(grades, 1) as ord
+			from eval_records
+			where id = $1::uuid
+		) g_rows
+		join latest_result_records win
+		  on win.record_id = g_rows.record_id and win.result_id = g_rows.g.result_id
+	),
+	step_rollups_by_result as materialized (
+		select s.result_id,
+		       count(*)::bigint as step_count,
+		       count(*) filter (where lower(coalesce(s.kind, '')) = 'tool')::bigint as tool_call_count,
+		       coalesce(bool_or(
+		           lower(coalesce(s.kind, '')) = 'tool' and ` + fmt.Sprintf(isStepErrorSQL, "s", "s", "s") + `
+		       ), false) as has_tool_error
+		from eval_step_rows s
+		where s.experiment_id = $1::uuid
+		group by s.result_id
+	),
+	ordered_summary_grades as (
+		select sg.ord as grade_ord,
+		       coalesce(nullif(trim(sg.g.name), ''), nullif(trim(sg.g.grader), ''), 'score') as metric_name,
+		       sg.g.passed,
+		       sg.g.score
+		from (
+			select unnest(summary_grades) as g,
+			       generate_subscripts(summary_grades, 1) as ord
+			from exp_header
+		) sg
+	),
+	grader_order_rows as (
+		select metric_name,
+		       row_number() over(order by first_seen) as ord
+		from (
+			select metric_name,
+			       min(struct_pack(r := received_order, o := grade_ord)) as first_seen
+			from exp_grades
+			group by metric_name
+		)
+	),
+	summary_grader_order_rows as (
+		select metric_name,
+		       min(grade_ord) as ord
+		from ordered_summary_grades
+		group by metric_name
+	),
+	primary_result_grader as (
+		select metric_name,
+		       (select coalesce(bool_or(passed is not null), false) from exp_grades) as any_grade_passed_rule
+		from grader_order_rows
+		order by ord asc
+		limit 1
+	),
+	primary_summary_grader as (
+		select arg_min(metric_name, grade_ord) as metric_name,
+		       arg_min(score, grade_ord) as first_score,
+		       arg_min(passed, grade_ord) as first_passed,
+		       coalesce(bool_or(passed is not null), false) as any_summary_passed_rule
+		from ordered_summary_grades
+	),
+	result_primary_grades as (
+		select g.result_id, g.passed, g.score
+		from exp_grades g
+		join primary_result_grader prg on prg.metric_name = g.metric_name
+		qualify row_number() over(partition by g.result_id order by g.grade_ord asc) = 1
+	),
+	result_rollups as (
+		select r.id as result_id,
+		       r.case_id,
+		       r.is_error,
+		       case
+		           when rpg.passed is not null then rpg.passed
+		           when lower(coalesce(r.status, '')) in ('pass', 'passed') then true
+		           when lower(coalesce(r.status, '')) in ('fail', 'failed') then false
+		           else null
+		       end as effective_passed,
+		       rpg.score as primary_score,
+		       r.start_time,
+		       r.end_time,
+		       r.duration,
+		       r.input_tokens,
+		       r.output_tokens,
+		       r.effective_total_tokens,
+		       r.cost,
+		       r.cost_currency
+		from exp_results r
+		left join result_primary_grades rpg on rpg.result_id = r.id
+	),
+	result_totals as (
+		select count(*) as result_count,
+		       coalesce(bool_or(is_error), false) as any_result_error,
+		       coalesce(bool_or(effective_passed is not null), false) as any_result_pass_rule,
+		       min(start_time) as min_start_time,
+		       max(end_time) as max_end_time,
+		       sum(duration) as sum_duration,
+		       sum(input_tokens) as sum_input_tokens,
+		       sum(output_tokens) as sum_output_tokens,
+		       sum(effective_total_tokens) as sum_total_tokens,
+		       sum(cost) as sum_cost,
+		       count(distinct cost_currency) as currency_count,
+		       case when count(distinct cost_currency) = 1 then min(cost_currency) else null end as single_currency
+		from result_rollups
+	),
+	case_rollups as (
+		select c.id as case_id,
+		       count(rr.result_id) as res_count,
+		       coalesce(bool_or(rr.is_error), false) as has_error,
+		       coalesce(sum(coalesce(sr.tool_call_count, 0)), 0)::bigint as tool_call_count,
+		       coalesce(bool_or(coalesce(sr.has_tool_error, false)), false) as has_tool_error,
+		       count(*) filter (where rr.effective_passed is true and not rr.is_error) as res_passed_count,
+		       count(*) filter (where rr.effective_passed is false or rr.is_error) as res_failed_count,
+		       avg(rr.primary_score) as case_mean_score
+		from exp_cases c
+		left join result_rollups rr on rr.case_id = c.id
+		left join step_rollups_by_result sr on sr.result_id = rr.result_id
+		group by c.id
+	),
+	case_totals as (
+		select count(*) as case_count,
+		       min(res_count) as min_repeats,
+		       max(res_count) as max_repeats,
+		       count(*) filter (where res_count > 0 and res_passed_count = res_count and not has_error) as passed_cases,
+		       count(*) filter (where res_count > 0 and res_passed_count = 0 and res_failed_count > 0) as failed_cases,
+		       count(*) filter (where has_error) as error_cases,
+		       avg(case_mean_score) as mean_primary_score
+		from case_rollups
+	),
+	step_totals as (
+		select coalesce(sum(sr.tool_call_count), 0)::bigint as tool_call_count,
+		       coalesce(bool_or(sr.has_tool_error), false) as has_tool_error
+		from exp_results r
+		join step_rollups_by_result sr on sr.result_id = r.id
+	),
+	comparable_runs as materialized (
+		select distinct other_exp.id::varchar as id
+		from exp_header base_exp
+		cross join exp_cases base
+		join eval_cases other
+		  on other.experiment_id <> $1::uuid
+		join eval_experiments other_exp
+		  on other_exp.id = other.experiment_id
+		where other.id = base.id
+		   or (
+		     nullif(trim(base.source_case_id), '') is not null
+		     and trim(other.source_case_id) = trim(base.source_case_id)
+		     and (
+		       base_exp.evaluation = other_exp.evaluation
+		       or trim(base_exp.evaluation) = ''
+		       or trim(other_exp.evaluation) = ''
+		     )
+		   )
+		order by id asc
+	),
+	header_summary as (
+		select te.id::varchar as id,
+		       te.evaluation,
+		       te.name,
+		       te.source,
+		       te.source_eval_id,
+		       te.source_path,
+		       te.model,
+		       te.agent,
+		       te.prompt_variant,
+		       trace_id_wire(te.trace_id) as trace_id,
+		       case when te.span_id is null then null else span_id_wire(te.span_id) end as span_id,
+		       te.observed_timestamp,
+		       coalesce(te.start_time, rt.min_start_time) as start_time,
+		       coalesce(te.end_time, rt.max_end_time) as end_time,
+		       case when te.duration is not null then te.duration::hugeint else rt.sum_duration end as duration,
+		       case when te.input_tokens is not null then te.input_tokens::hugeint else rt.sum_input_tokens end as input_tokens,
+		       case when te.output_tokens is not null then te.output_tokens::hugeint else rt.sum_output_tokens end as output_tokens,
+		       case
+		           when te.total_tokens is not null then te.total_tokens::hugeint
+		           when te.input_tokens is not null or te.output_tokens is not null
+		               then (coalesce(te.input_tokens, 0::ubigint) + coalesce(te.output_tokens, 0::ubigint))::hugeint
+		           else rt.sum_total_tokens
+		       end as total_tokens,
+		       case when te.cost is not null then te.cost when coalesce(rt.currency_count, 0) <= 1 then rt.sum_cost else null::double end as total_cost,
+		       coalesce(nullif(trim(te.cost_currency), ''), rt.single_currency) as cost_currency,
+		       coalesce(ct.case_count, 0)::bigint as case_count,
+		       coalesce(rt.result_count, 0)::bigint as result_count,
+		       case when coalesce(ct.case_count, 0) > 0 and ct.min_repeats = ct.max_repeats and ct.min_repeats > 1 then ct.min_repeats::bigint else null::bigint end as repeat_count,
+		       case when coalesce(ct.case_count, 0) > 0 then coalesce(ct.passed_cases, 0)::bigint when psg.first_passed is true then 1::bigint else 0::bigint end as passed_count,
+		       case when coalesce(ct.case_count, 0) > 0 then coalesce(ct.failed_cases, 0)::bigint when psg.first_passed is false then 1::bigint else 0::bigint end as failed_count,
+		       case when coalesce(ct.case_count, 0) > 0 then coalesce(ct.error_cases, 0)::bigint else 0::bigint end as error_count,
+		       case when coalesce(ct.case_count, 0) > 0 then coalesce(rt.any_result_pass_rule, false) or coalesce((select any_grade_passed_rule from primary_result_grader), false) else coalesce(psg.any_summary_passed_rule, false) end as has_pass_rule,
+		       coalesce(rt.any_result_error, false) as has_error,
+		       coalesce((select metric_name from primary_result_grader), psg.metric_name) as primary_metric_name,
+		       case when (select metric_name from primary_result_grader) is not null then ct.mean_primary_score else psg.first_score end as primary_metric_mean,
+		       coalesce(st.tool_call_count, 0)::bigint as tool_call_count,
+		       coalesce(st.has_tool_error, false) as has_tool_error,
+		       psg.first_passed as summary_first_passed
+		from exp_header te
+		cross join result_totals rt
+		cross join case_totals ct
+		cross join primary_summary_grader psg
+		cross join step_totals st
+	)`
+
+	if arrow {
+		return sqlText + `
+		select struct_pack(
+			id := h.id,
+			evaluation := h.evaluation,
+			name := h.name,
+			source := h.source,
+			sourceEvalID := h.source_eval_id,
+			sourcePath := h.source_path,
+			model := h.model,
+			agent := h.agent,
+			promptVariant := h.prompt_variant,
+			traceID := h.trace_id,
+			spanID := h.span_id,
+			observedTimestamp := h.observed_timestamp,
+			startTime := h.start_time,
+			endTime := h.end_time,
+			duration := h.duration,
+			inputTokens := h.input_tokens,
+			outputTokens := h.output_tokens,
+			totalTokens := h.total_tokens,
+			totalCost := h.total_cost,
+			costCurrency := h.cost_currency,
+			caseCount := h.case_count,
+			resultCount := h.result_count,
+			repeatCount := h.repeat_count,
+			passedCount := h.passed_count,
+			failedCount := h.failed_count,
+			errorCount := h.error_count,
+			hasPassRule := h.has_pass_rule,
+			hasError := h.has_error,
+			passRate := case
+				when h.has_pass_rule and h.case_count > 0 then h.passed_count::double / h.case_count::double
+				when h.has_pass_rule and h.case_count = 0 then case when h.summary_first_passed is true then 1.0::double else 0.0::double end
+				else null::double
+			end,
+			primaryMetricName := h.primary_metric_name,
+			primaryMetricMean := h.primary_metric_mean,
+			toolCallCount := h.tool_call_count,
+			hasToolError := h.has_tool_error,
+			summaryGrades := (select coalesce(list(` + summaryGradeItem + ` order by sg.ord), []) from (select unnest(summary_grades) as g, generate_subscripts(summary_grades, 1) as ord from exp_header) sg)
+		) as run,
+		(select coalesce(list(id order by id asc), []) from comparable_runs) as comparableRunIDs,
+		case
+			when exists (select 1 from grader_order_rows)
+				then (select coalesce(list(metric_name order by ord asc), []) from grader_order_rows)
+			else (select coalesce(list(metric_name order by ord asc), []) from summary_grader_order_rows)
+		end as graders,
+		(select coalesce(list(` + caseStruct("c") + ` order by c.ordinal asc nulls last, c.source_case_id asc nulls last, c.id::varchar asc), [])
+			from exp_cases c left join case_rollups cr on cr.case_id = c.id) as cases,
+		(select coalesce(list(` + resultStruct("r") + ` order by r.case_id::varchar asc, r.repeat_index asc nulls first, r.ordinal asc nulls last, r.id::varchar asc), [])
+			from exp_results r left join step_rollups_by_result sr on sr.result_id = r.id) as results,
+		(select coalesce(list(` + gradeStruct("g") + ` order by g.received_order asc, g.grade_ord asc), [])
+			from exp_grades g) as grades,
+		(select coalesce(list(` + stepStruct("st") + `), []) from (select
+			null::uuid as id,
+			null::uuid as result_id,
+			null::uuid as case_id,
+			null::ubigint as ordinal,
+			null::varchar as parent_step_id,
+			null::varchar as kind,
+			null::varchar as name,
+			null::varchar as status,
+			null::boolean as has_error,
+			null::ubigint as duration,
+			null::ubigint as effective_total_tokens,
+			null::double as cost,
+			null::varchar as cost_currency,
+			null::bigint as tool_call_count
+		) st where false) as steps
+		from header_summary h`
+	}
+
+	return sqlText + `
+	select json_object(
+		'run', json_object(
+			'id', h.id,
+			'evaluation', h.evaluation,
+			'name', h.name,
+			'source', h.source,
+			'sourceEvalID', h.source_eval_id,
+			'sourcePath', h.source_path,
+			'model', h.model,
+			'agent', h.agent,
+			'promptVariant', h.prompt_variant,
+			'traceID', h.trace_id,
+			'spanID', h.span_id,
+			'observedTimestamp', h.observed_timestamp::varchar,
+			'startTime', h.start_time::varchar,
+			'endTime', h.end_time::varchar,
+			'duration', h.duration::varchar,
+			'inputTokens', h.input_tokens::varchar,
+			'outputTokens', h.output_tokens::varchar,
+			'totalTokens', h.total_tokens::varchar,
+			'totalCost', double_wire_json(h.total_cost),
+			'costCurrency', h.cost_currency,
+			'caseCount', h.case_count,
+			'resultCount', h.result_count,
+			'repeatCount', h.repeat_count,
+			'passedCount', h.passed_count,
+			'failedCount', h.failed_count,
+			'errorCount', h.error_count,
+			'hasPassRule', h.has_pass_rule,
+			'hasError', h.has_error,
+			'passRate', double_wire_json(case
+				when h.has_pass_rule and h.case_count > 0 then h.passed_count::double / h.case_count::double
+				when h.has_pass_rule and h.case_count = 0 then case when h.summary_first_passed is true then 1.0::double else 0.0::double end
+				else null::double
+			end),
+			'primaryMetricName', h.primary_metric_name,
+			'primaryMetricMean', double_wire_json(h.primary_metric_mean),
+			'toolCallCount', h.tool_call_count,
+			'hasToolError', h.has_tool_error,
+			'summaryGrades', coalesce((select to_json(list(` + summaryGradeItem + ` order by sg.ord)) from (select unnest(summary_grades) as g, generate_subscripts(summary_grades, 1) as ord from exp_header) sg), json('[]'))
+		),
+		'comparableRunIDs', coalesce((select to_json(list(id order by id asc)) from comparable_runs), json('[]')),
+		'graders', case
+			when exists (select 1 from grader_order_rows)
+				then coalesce((select to_json(list(metric_name order by ord asc)) from grader_order_rows), json('[]'))
+			else coalesce((select to_json(list(metric_name order by ord asc)) from summary_grader_order_rows), json('[]'))
+		end,
+		'cases', coalesce((select to_json(list(` + caseStruct("c") + ` order by c.ordinal asc nulls last, c.source_case_id asc nulls last, c.id::varchar asc))
+			from exp_cases c left join case_rollups cr on cr.case_id = c.id), json('[]')),
+		'results', coalesce((select to_json(list(` + resultStruct("r") + ` order by r.case_id::varchar asc, r.repeat_index asc nulls first, r.ordinal asc nulls last, r.id::varchar asc))
+			from exp_results r left join step_rollups_by_result sr on sr.result_id = r.id), json('[]')),
+		'grades', coalesce((select to_json(list(` + gradeStruct("g") + ` order by g.received_order asc, g.grade_ord asc))
+			from exp_grades g), json('[]')),
+		'steps', json('[]')
+	)::varchar
+	from header_summary h`
+}
+
+// GetRunViewArrow streams the lightweight middle-tree view for one Evals run as Arrow IPC.
+func GetRunViewArrow(ctx context.Context, db *sql.DB, runID string) (*arrowread.Result, error) {
+	canonical, err := normalizeCanonicalUUID(runID, ErrInvalidRunID)
+	if err != nil {
+		return nil, err
+	}
+	if err := checkRunExists(ctx, db, canonical); err != nil {
+		return nil, err
+	}
+	result, err := arrowread.Read(ctx, db, buildRunViewSQL(true), canonical)
+	if err != nil {
+		return nil, err
+	}
+	if result.NumRows() == 0 {
+		result.Close()
+		return nil, ErrRunNotFound
+	}
+	return result, nil
+}
+
+// GetRunViewJSON returns the lightweight middle-tree view for one Evals run as JSON bytes.
+func GetRunViewJSON(ctx context.Context, db *sql.DB, runID string) (json.RawMessage, error) {
+	canonical, err := normalizeCanonicalUUID(runID, ErrInvalidRunID)
+	if err != nil {
+		return nil, err
+	}
+	var raw []byte
+	err = db.QueryRowContext(ctx, buildRunViewSQL(false), canonical).Scan(&raw)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrRunNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	if len(raw) == 0 {
+		return nil, ErrRunNotFound
+	}
+	return json.RawMessage(raw), nil
+}
+
+func resolveCaseForRuns(ctx context.Context, db *sql.DB, runIDs []string, caseSelector string) ([]string, string, sql.NullString, error) {
+	if len(runIDs) == 0 {
+		return nil, "", sql.NullString{}, fmt.Errorf("%w: runIDs cannot be empty", ErrInvalidRunID)
+	}
+	canonicalRuns := make([]string, 0, len(runIDs))
+	seenRuns := make(map[string]bool, len(runIDs))
+	for _, raw := range runIDs {
+		canon, err := normalizeCanonicalUUID(raw, ErrInvalidRunID)
+		if err != nil {
+			return nil, "", sql.NullString{}, err
+		}
+		if !seenRuns[canon] {
+			seenRuns[canon] = true
+			canonicalRuns = append(canonicalRuns, canon)
+		}
+	}
+
+	sel := strings.TrimSpace(caseSelector)
+	if sel == "" {
+		return nil, "", sql.NullString{}, ErrInvalidCaseID
+	}
+
+	var existingCount int
+	if err := db.QueryRowContext(ctx, `select count(*) from eval_experiments where id in (select id from uuid_list($1))`, canonicalRuns).Scan(&existingCount); err != nil {
+		return nil, "", sql.NullString{}, err
+	}
+	if existingCount != len(canonicalRuns) {
+		return nil, "", sql.NullString{}, ErrRunNotFound
+	}
+
+	latestCasesCTE := `with requested_runs as (
+		select u.raw_id::uuid as id, u.ord
+		from unnest($1::varchar[]) with ordinality as u(raw_id, ord)
+	),
+	latest_cases as (
+		select rr.ord as run_ord,
+		       raw_c.c.id as id,
+		       raw_c.c.source_case_id as source_case_id,
+		       raw_c.c.name as name
+		from (
+			select id as experiment_id, received_order, unnest(cases) as c
+			from eval_records
+			where id in (select id from requested_runs)
+		) raw_c
+		join requested_runs rr on rr.id = raw_c.experiment_id
+		qualify row_number() over(partition by raw_c.experiment_id, raw_c.c.id order by raw_c.received_order desc) = 1
+	)`
+
+	if parsedUUID, err := normalizeCanonicalUUID(sel, ErrInvalidCaseID); err == nil {
+		var (
+			matchedID     string
+			matchedSource sql.NullString
+		)
+		qErr := db.QueryRowContext(ctx, latestCasesCTE+`
+		select id::varchar, nullif(trim(source_case_id), '')
+		from latest_cases
+		where id = $2::uuid
+		order by run_ord asc
+		limit 1`, canonicalRuns, parsedUUID).Scan(&matchedID, &matchedSource)
+		if errors.Is(qErr, sql.ErrNoRows) {
+			return nil, "", sql.NullString{}, ErrCaseNotFound
+		}
+		if qErr != nil {
+			return nil, "", sql.NullString{}, qErr
+		}
+		return canonicalRuns, matchedID, matchedSource, nil
+	}
+
+	rows, err := db.QueryContext(ctx, latestCasesCTE+`
+	select id::varchar,
+	       nullif(trim(source_case_id), ''),
+	       coalesce(nullif(trim(source_case_id), ''), id::varchar) as canonical_key
+	from latest_cases
+	where trim(coalesce(source_case_id, '')) = $2
+	   or trim(coalesce(name, '')) = $2
+	order by run_ord asc, id::varchar asc`, canonicalRuns, sel)
+	if err != nil {
+		return nil, "", sql.NullString{}, err
+	}
+	defer rows.Close()
+
+	var (
+		firstID           string
+		firstSourceCaseID sql.NullString
+		distinctKeys      []string
+		seenKeys          = map[string]bool{}
+	)
+	for rows.Next() {
+		var (
+			cid          string
+			sourceCaseID sql.NullString
+			canonKey     string
+		)
+		if sErr := rows.Scan(&cid, &sourceCaseID, &canonKey); sErr != nil {
+			return nil, "", sql.NullString{}, sErr
+		}
+		if !seenKeys[canonKey] {
+			seenKeys[canonKey] = true
+			distinctKeys = append(distinctKeys, canonKey)
+			if len(distinctKeys) == 1 {
+				firstID = cid
+				firstSourceCaseID = sourceCaseID
+			}
+		}
+	}
+	if rErr := rows.Err(); rErr != nil {
+		return nil, "", sql.NullString{}, rErr
+	}
+	if len(distinctKeys) == 0 {
+		return nil, "", sql.NullString{}, ErrCaseNotFound
+	}
+	if len(distinctKeys) > 1 {
+		return nil, "", sql.NullString{}, fmt.Errorf("%w: %q matched %s", ErrAmbiguousCase, sel, strings.Join(distinctKeys, ", "))
+	}
+	return canonicalRuns, firstID, firstSourceCaseID, nil
+}
+
+func buildGetCaseSQL(arrow bool) string {
+	sqlText := `with requested_runs as materialized (
+		select u.raw_id::uuid as id, u.ord
+		from unnest($1::varchar[]) with ordinality as u(raw_id, ord)
+	),
+	latest_exps as materialized (
+		select rr.ord as run_ord,
+		       er.* exclude(record_id, received_order, cases, results, grades)
+		from requested_runs rr
+		join eval_records er on er.id = rr.id
+		qualify row_number() over(partition by er.id order by er.received_order desc) = 1
+	),
+	latest_result_records as materialized (
+		select experiment_id, record_id, received_order, r.id as result_id
+		from (
+			select id as experiment_id, record_id, received_order, unnest(results) as r
+			from eval_records
+			where id in (select id from requested_runs)
+		) raw_r
+		qualify row_number() over(partition by r.id order by received_order desc) = 1
+	),
+	latest_run_cases as materialized (
+		select rr.ord as run_ord,
+		       raw_c.experiment_id,
+		       raw_c.c.id,
+		       raw_c.c.source_case_id,
+		       raw_c.c.ordinal,
+		       raw_c.c.name,
+		       raw_c.c.input,
+		       raw_c.c.target,
+		       raw_c.c.metadata
+		from (
+			select id as experiment_id, received_order, unnest(cases) as c
+			from eval_records
+			where id in (select id from requested_runs)
+		) raw_c
+		join requested_runs rr on rr.id = raw_c.experiment_id
+		qualify row_number() over(partition by raw_c.experiment_id, raw_c.c.id order by raw_c.received_order desc) = 1
+	),
+	matching_cases as materialized (
+		select *
+		from latest_run_cases
+		where id = $2::uuid
+		   or ($3::varchar is not null and nullif(trim(source_case_id), '') = $3::varchar)
+		qualify row_number() over(partition by experiment_id order by case when id = $2::uuid then 0 else 1 end, ordinal asc nulls last, id::varchar asc) = 1
+	),
+	primary_case as (
+		select id, source_case_id, ordinal, name, input, target, metadata
+		from matching_cases
+		order by run_ord asc
+		limit 1
+	),
+	case_results as materialized (
+		select mc.run_ord,
+		       raw_r.experiment_id,
+		       raw_r.r.id,
+		       raw_r.r.case_id,
+		       raw_r.r.source_result_id,
+		       raw_r.r.repeat_index,
+		       raw_r.r.ordinal,
+		       raw_r.r.status,
+		       raw_r.r.error_message,
+		       ` + fmt.Sprintf(isResultErrorSQL, "raw_r.r", "raw_r.r", "raw_r.r") + ` as is_error,
+		       raw_r.r.output,
+		       raw_r.r.observed_timestamp,
+		       raw_r.r.start_time,
+		       raw_r.r.end_time,
+		       raw_r.r.duration,
+		       raw_r.r.input_tokens,
+		       raw_r.r.output_tokens,
+		       ` + optionalTokenFromExtrasSQL("raw_r.r.extras", "cache_tokens", "cached_tokens", "cache_read_tokens") + ` as cache_tokens,
+		       ` + optionalTokenFromExtrasSQL("raw_r.r.extras", "reasoning_tokens") + ` as reasoning_tokens,
+		       case
+		           when raw_r.r.total_tokens is not null then raw_r.r.total_tokens
+		           when raw_r.r.input_tokens is not null or raw_r.r.output_tokens is not null
+		               then coalesce(raw_r.r.input_tokens, 0::ubigint) + coalesce(raw_r.r.output_tokens, 0::ubigint)
+		           else null
+		       end as effective_total_tokens,
+		       raw_r.r.cost,
+		       nullif(trim(raw_r.r.cost_currency), '') as cost_currency,
+		       trace_id_wire(raw_r.r.trace_id) as trace_id,
+		       case when raw_r.r.span_id is null then null else span_id_wire(raw_r.r.span_id) end as span_id,
+		       raw_r.r.extras
+		from (
+			select id as experiment_id, received_order, unnest(results) as r
+			from eval_records
+			where id in (select id from requested_runs)
+		) raw_r
+		join matching_cases mc
+		  on mc.experiment_id = raw_r.experiment_id and mc.id = raw_r.r.case_id
+		qualify row_number() over(partition by raw_r.r.id order by raw_r.received_order desc) = 1
+	),
+	case_grades as materialized (
+		select cr.run_ord,
+		       g_rows.experiment_id,
+		       win.received_order,
+		       g_rows.ord as grade_ord,
+		       g_rows.g.id,
+		       g_rows.g.result_id,
+		       g_rows.g.case_id,
+		       g_rows.g.source_grade_id,
+		       coalesce(nullif(trim(g_rows.g.name), ''), nullif(trim(g_rows.g.grader), ''), 'score') as metric_name,
+		       g_rows.g.name as raw_name,
+		       g_rows.g.grader,
+		       g_rows.g.passed,
+		       g_rows.g.score,
+		       g_rows.g.explanation,
+		       trace_id_wire(g_rows.g.trace_id) as trace_id,
+		       case when g_rows.g.span_id is null then null else span_id_wire(g_rows.g.span_id) end as span_id,
+		       g_rows.g.observed_timestamp,
+		       g_rows.g.extras
+		from (
+			select id as experiment_id, record_id, unnest(grades) as g, generate_subscripts(grades, 1) as ord
+			from eval_records
+			where id in (select id from requested_runs)
+		) g_rows
+		join latest_result_records win
+		  on win.record_id = g_rows.record_id and win.result_id = g_rows.g.result_id
+		join case_results cr on cr.id = g_rows.g.result_id
+	),
+	case_steps as materialized (
+		select cr.run_ord,
+		       st.experiment_id,
+		       st.step_order,
+		       st.id,
+		       st.result_id,
+		       st.case_id,
+		       st.source_step_id,
+		       st.ordinal,
+		       st.parent_step_id,
+		       st.kind,
+		       st.name,
+		       st.status,
+		       st.error_message,
+		       ` + fmt.Sprintf(isStepErrorSQL, "st", "st", "st") + ` as has_error,
+		       st.observed_timestamp,
+		       st.start_time,
+		       st.end_time,
+		       st.duration,
+		       st.input_tokens,
+		       st.output_tokens,
+		       st.cache_tokens,
+		       st.reasoning_tokens,
+		       case
+		           when st.total_tokens is not null then st.total_tokens
+		           when st.input_tokens is not null or st.output_tokens is not null
+		               then coalesce(st.input_tokens, 0::ubigint) + coalesce(st.output_tokens, 0::ubigint)
+		           else null
+		       end as effective_total_tokens,
+		       st.cost,
+		       nullif(trim(st.cost_currency), '') as cost_currency,
+		       trace_id_wire(st.trace_id) as trace_id,
+		       case when st.span_id is null then null else span_id_wire(st.span_id) end as span_id,
+		       case when lower(coalesce(st.kind, '')) = 'tool' then 1::bigint else 0::bigint end as tool_call_count
+		from eval_step_rows st
+		join case_results cr
+		  on cr.experiment_id = st.experiment_id and cr.id = st.result_id
+		where st.experiment_id in (select id from requested_runs)
+	),
+	step_rollups_by_result as (
+		select result_id,
+		       sum(tool_call_count)::bigint as tool_call_count,
+		       coalesce(bool_or(tool_call_count > 0 and has_error), false) as has_tool_error
+		from case_steps
+		group by result_id
+	),
+	run_case_rollups as (
+		select cr.experiment_id,
+		       coalesce(bool_or(cr.is_error), false) as has_error,
+		       coalesce(sum(coalesce(sr.tool_call_count, 0)), 0)::bigint as tool_call_count,
+		       coalesce(bool_or(coalesce(sr.has_tool_error, false)), false) as has_tool_error
+		from case_results cr
+		left join step_rollups_by_result sr on sr.result_id = cr.id
+		group by cr.experiment_id
+	)`
+
+	if arrow {
+		return sqlText + `
+		select struct_pack(
+			id := pc.id::varchar,
+			sourceCaseID := pc.source_case_id,
+			ordinal := pc.ordinal,
+			name := pc.name,
+			input := pc.input,
+			target := pc.target,
+			metadata := pc.metadata
+		) as "case",
+		(select coalesce(list(struct_pack(
+			runID := le.id::varchar,
+			evaluation := le.evaluation,
+			name := le.name,
+			source := le.source,
+			sourceEvalID := le.source_eval_id,
+			sourcePath := le.source_path,
+			model := le.model,
+			agent := le.agent,
+			promptVariant := le.prompt_variant,
+			observedTimestamp := le.observed_timestamp,
+			startTime := le.start_time,
+			endTime := le.end_time,
+			duration := le.duration,
+			costCurrency := nullif(trim(le.cost_currency), ''),
+			traceID := trace_id_wire(le.trace_id),
+			spanID := case when le.span_id is null then null else span_id_wire(le.span_id) end,
+			config := le.config,
+			metadata := le.metadata,
+			caseFound := (mc.id is not null),
+			caseID := mc.id::varchar,
+			caseOrdinal := mc.ordinal,
+			caseName := mc.name,
+			hasError := coalesce(rcr.has_error, false),
+			toolCallCount := coalesce(rcr.tool_call_count, 0)::bigint,
+			hasToolError := coalesce(rcr.has_tool_error, false)
+		) order by le.run_ord asc), [])
+			from latest_exps le
+			left join matching_cases mc on mc.experiment_id = le.id
+			left join run_case_rollups rcr on rcr.experiment_id = le.id) as runs,
+		(select coalesce(list(struct_pack(
+			runID := cr.experiment_id::varchar,
+			id := cr.id::varchar,
+			caseID := cr.case_id::varchar,
+			sourceResultID := cr.source_result_id,
+			repeatIndex := cr.repeat_index,
+			ordinal := cr.ordinal,
+			status := cr.status,
+			hasError := cr.is_error,
+			errorMessage := cr.error_message,
+			observedTimestamp := cr.observed_timestamp,
+			startTime := cr.start_time,
+			endTime := cr.end_time,
+			duration := cr.duration,
+			inputTokens := cr.input_tokens,
+			outputTokens := cr.output_tokens,
+			cacheTokens := cr.cache_tokens,
+			reasoningTokens := cr.reasoning_tokens,
+			totalTokens := cr.effective_total_tokens,
+			cost := cr.cost,
+			costCurrency := cr.cost_currency,
+			traceID := cr.trace_id,
+			spanID := cr.span_id,
+			output := cr.output,
+			extras := cr.extras,
+			toolCallCount := coalesce(sr.tool_call_count, 0)::bigint,
+			hasToolError := coalesce(sr.has_tool_error, false)
+		) order by cr.run_ord asc, cr.repeat_index asc nulls first, cr.ordinal asc nulls last, cr.id::varchar asc), [])
+			from case_results cr
+			left join step_rollups_by_result sr on sr.result_id = cr.id) as results,
+		(select coalesce(list(struct_pack(
+			runID := g.experiment_id::varchar,
+			id := g.id::varchar,
+			resultID := g.result_id::varchar,
+			caseID := g.case_id::varchar,
+			sourceGradeID := g.source_grade_id,
+			name := g.metric_name,
+			rawName := g.raw_name,
+			grader := g.grader,
+			passed := g.passed,
+			score := g.score,
+			explanation := g.explanation,
+			traceID := g.trace_id,
+			spanID := g.span_id,
+			observedTimestamp := g.observed_timestamp,
+			extras := g.extras
+		) order by g.run_ord asc, g.received_order asc, g.grade_ord asc), [])
+			from case_grades g) as grades,
+		(select coalesce(list(struct_pack(
+			runID := st.experiment_id::varchar,
+			id := st.id::varchar,
+			resultID := st.result_id::varchar,
+			caseID := st.case_id::varchar,
+			sourceStepID := st.source_step_id,
+			ordinal := st.ordinal,
+			parentStepID := st.parent_step_id,
+			kind := st.kind,
+			name := st.name,
+			status := st.status,
+			errorMessage := st.error_message,
+			hasError := st.has_error,
+			observedTimestamp := st.observed_timestamp,
+			startTime := st.start_time,
+			endTime := st.end_time,
+			duration := st.duration,
+			inputTokens := st.input_tokens,
+			outputTokens := st.output_tokens,
+			cacheTokens := st.cache_tokens,
+			reasoningTokens := st.reasoning_tokens,
+			totalTokens := st.effective_total_tokens,
+			cost := st.cost,
+			costCurrency := st.cost_currency,
+			traceID := st.trace_id,
+			spanID := st.span_id,
+			toolCallCount := st.tool_call_count
+		) order by st.run_ord asc, st.result_id::varchar asc, st.ordinal asc nulls last, st.step_order asc), [])
+			from case_steps st) as steps
+		from primary_case pc`
+	}
+
+	return sqlText + `
+	select json_object(
+		'case', json_object(
+			'id', pc.id::varchar,
+			'sourceCaseID', pc.source_case_id,
+			'ordinal', pc.ordinal,
+			'name', pc.name,
+			'input', case when pc.input is null then null else otel_value_json(pc.input) end,
+			'target', case when pc.target is null then null else otel_value_json(pc.target) end,
+			'metadata', case when pc.metadata is null then null else otel_value_json(pc.metadata) end
+		),
+		'runs', coalesce((select to_json(list(json_object(
+			'runID', le.id::varchar,
+			'evaluation', le.evaluation,
+			'name', le.name,
+			'source', le.source,
+			'sourceEvalID', le.source_eval_id,
+			'sourcePath', le.source_path,
+			'model', le.model,
+			'agent', le.agent,
+			'promptVariant', le.prompt_variant,
+			'observedTimestamp', le.observed_timestamp::varchar,
+			'startTime', le.start_time::varchar,
+			'endTime', le.end_time::varchar,
+			'duration', le.duration::varchar,
+			'costCurrency', nullif(trim(le.cost_currency), ''),
+			'traceID', trace_id_wire(le.trace_id),
+			'spanID', case when le.span_id is null then null else span_id_wire(le.span_id) end,
+			'config', case when le.config is null then null else otel_value_json(le.config) end,
+			'metadata', case when le.metadata is null then null else otel_value_json(le.metadata) end,
+			'caseFound', (mc.id is not null),
+			'caseID', mc.id::varchar,
+			'caseOrdinal', mc.ordinal,
+			'caseName', mc.name,
+			'hasError', coalesce(rcr.has_error, false),
+			'toolCallCount', coalesce(rcr.tool_call_count, 0)::bigint,
+			'hasToolError', coalesce(rcr.has_tool_error, false)
+		) order by le.run_ord asc))
+			from latest_exps le
+			left join matching_cases mc on mc.experiment_id = le.id
+			left join run_case_rollups rcr on rcr.experiment_id = le.id), json('[]')),
+		'results', coalesce((select to_json(list(json_object(
+			'runID', cr.experiment_id::varchar,
+			'id', cr.id::varchar,
+			'caseID', cr.case_id::varchar,
+			'sourceResultID', cr.source_result_id,
+			'repeatIndex', cr.repeat_index,
+			'ordinal', cr.ordinal,
+			'status', cr.status,
+			'hasError', cr.is_error,
+			'errorMessage', cr.error_message,
+			'observedTimestamp', cr.observed_timestamp::varchar,
+			'startTime', cr.start_time::varchar,
+			'endTime', cr.end_time::varchar,
+			'duration', cr.duration::varchar,
+			'inputTokens', cr.input_tokens::varchar,
+			'outputTokens', cr.output_tokens::varchar,
+			'cacheTokens', cr.cache_tokens::varchar,
+			'reasoningTokens', cr.reasoning_tokens::varchar,
+			'totalTokens', cr.effective_total_tokens::varchar,
+			'cost', double_wire_json(cr.cost),
+			'costCurrency', cr.cost_currency,
+			'traceID', cr.trace_id,
+			'spanID', cr.span_id,
+			'output', case when cr.output is null then null else otel_value_json(cr.output) end,
+			'extras', case when cr.extras is null then null else otel_value_json(cr.extras) end,
+			'toolCallCount', coalesce(sr.tool_call_count, 0)::bigint,
+			'hasToolError', coalesce(sr.has_tool_error, false)
+		) order by cr.run_ord asc, cr.repeat_index asc nulls first, cr.ordinal asc nulls last, cr.id::varchar asc))
+			from case_results cr
+			left join step_rollups_by_result sr on sr.result_id = cr.id), json('[]')),
+		'grades', coalesce((select to_json(list(json_object(
+			'runID', g.experiment_id::varchar,
+			'id', g.id::varchar,
+			'resultID', g.result_id::varchar,
+			'caseID', g.case_id::varchar,
+			'sourceGradeID', g.source_grade_id,
+			'name', g.metric_name,
+			'rawName', g.raw_name,
+			'grader', g.grader,
+			'passed', g.passed,
+			'score', double_wire_json(g.score),
+			'explanation', g.explanation,
+			'traceID', g.trace_id,
+			'spanID', g.span_id,
+			'observedTimestamp', g.observed_timestamp::varchar,
+			'extras', case when g.extras is null then null else otel_value_json(g.extras) end
+		) order by g.run_ord asc, g.received_order asc, g.grade_ord asc))
+			from case_grades g), json('[]')),
+		'steps', coalesce((select to_json(list(json_object(
+			'runID', st.experiment_id::varchar,
+			'id', st.id::varchar,
+			'resultID', st.result_id::varchar,
+			'caseID', st.case_id::varchar,
+			'sourceStepID', st.source_step_id,
+			'ordinal', st.ordinal,
+			'parentStepID', st.parent_step_id,
+			'kind', st.kind,
+			'name', st.name,
+			'status', st.status,
+			'errorMessage', st.error_message,
+			'hasError', st.has_error,
+			'observedTimestamp', st.observed_timestamp::varchar,
+			'startTime', st.start_time::varchar,
+			'endTime', st.end_time::varchar,
+			'duration', st.duration::varchar,
+			'inputTokens', st.input_tokens::varchar,
+			'outputTokens', st.output_tokens::varchar,
+			'cacheTokens', st.cache_tokens::varchar,
+			'reasoningTokens', st.reasoning_tokens::varchar,
+			'totalTokens', st.effective_total_tokens::varchar,
+			'cost', double_wire_json(st.cost),
+			'costCurrency', st.cost_currency,
+			'traceID', st.trace_id,
+			'spanID', st.span_id,
+			'toolCallCount', st.tool_call_count
+		) order by st.run_ord asc, st.result_id::varchar asc, st.ordinal asc nulls last, st.step_order asc))
+			from case_steps st), json('[]'))
+	)::varchar
+	from primary_case pc`
+}
+
+// GetCaseArrow streams one full resolved Test case across one or more Evals runs as Arrow IPC.
+func GetCaseArrow(ctx context.Context, db *sql.DB, runIDs []string, caseSelector string) (*arrowread.Result, error) {
+	canonicalRuns, caseID, sourceCaseID, err := resolveCaseForRuns(ctx, db, runIDs, caseSelector)
+	if err != nil {
+		return nil, err
+	}
+	res, err := arrowread.Read(ctx, db, buildGetCaseSQL(true), canonicalRuns, caseID, sourceCaseID)
+	if err != nil {
+		return nil, err
+	}
+	if res.NumRows() == 0 {
+		res.Close()
+		return nil, ErrCaseNotFound
+	}
+	return res, nil
+}
+
+// GetCaseJSON returns one full resolved Test case across one or more Evals runs as JSON bytes.
+func GetCaseJSON(ctx context.Context, db *sql.DB, runIDs []string, caseSelector string) (json.RawMessage, error) {
+	canonicalRuns, caseID, sourceCaseID, err := resolveCaseForRuns(ctx, db, runIDs, caseSelector)
+	if err != nil {
+		return nil, err
+	}
+	var raw []byte
+	err = db.QueryRowContext(ctx, buildGetCaseSQL(false), canonicalRuns, caseID, sourceCaseID).Scan(&raw)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrCaseNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	if len(raw) == 0 {
+		return nil, ErrCaseNotFound
+	}
+	return json.RawMessage(raw), nil
+}
+
+func stepMatchCTE() string {
+	return `matching_steps as materialized (
+		select s.experiment_id,
+		       s.result_id,
+		       s.case_id,
+		       s.id,
+		       s.ordinal,
+		       s.kind,
+		       s.name,
+		       s.status,
+		       s.error_message,
+		       s.duration
+		from eval_step_rows s
+		where s.id = $1::uuid
+		order by s.experiment_id::varchar asc, s.step_order asc
+	),
+	latest_experiments as (
+		select id, evaluation, name, model
+		from eval_records
+		where id in (select distinct experiment_id from matching_steps)
+		qualify row_number() over(partition by id order by received_order desc) = 1
+	),
+	joined as (
+		select ms.experiment_id::varchar as run_id,
+		       le.evaluation,
+		       le.name as run_name,
+		       le.model,
+		       ms.case_id::varchar as case_id,
+		       ms.result_id::varchar as result_id,
+		       ms.id::varchar as step_id,
+		       ms.ordinal,
+		       ms.kind,
+		       ms.name,
+		       ms.status,
+		       ms.error_message,
+		       ms.duration
+		from matching_steps ms
+		join latest_experiments le on le.id = ms.experiment_id
+	)`
+}
+
+// GetStepSummaries returns bounded summary rows matching one stepID across runs and total match count.
+func GetStepSummaries(ctx context.Context, db queryRower, stepID string, limit int64) (json.RawMessage, int64, error) {
+	canonicalStep, err := normalizeCanonicalUUID(stepID, ErrInvalidStepID)
+	if err != nil {
+		return nil, 0, err
+	}
+	if limit < 1 {
+		return nil, 0, ErrInvalidEvalLimit
+	}
+	q := `with ` + stepMatchCTE() + `,
+	bounded as (
+		select * from joined order by run_id asc limit $2
+	)
+	select coalesce((select to_json(list(json_object(
+		'runID', run_id,
+		'evaluation', evaluation,
+		'runName', run_name,
+		'model', model,
+		'caseID', case_id,
+		'resultID', result_id,
+		'stepID', step_id,
+		'ordinal', ordinal,
+		'kind', kind,
+		'name', name,
+		'status', status,
+		'errorMessage', error_message,
+		'duration', duration::varchar
+	) order by run_id asc)) from bounded), json('[]'))::varchar,
+	(select count(*) from joined)`
+	var raw []byte
+	var matchCount int64
+	if err := db.QueryRowContext(ctx, q, canonicalStep, limit).Scan(&raw, &matchCount); err != nil {
+		return nil, 0, err
+	}
+	if len(raw) == 0 {
+		raw = []byte("[]")
+	}
+	return json.RawMessage(raw), matchCount, nil
+}
+
+func buildGetStepSQL(arrow bool) string {
+	sqlText := `with selected_step as (
+		select s.experiment_id,
+		       s.id,
+		       s.case_id,
+		       s.result_id,
+		       s.source_step_id,
+		       s.ordinal,
+		       s.parent_step_id,
+		       s.kind,
+		       s.name,
+		       s.status,
+		       s.error_message,
+		       ` + fmt.Sprintf(isStepErrorSQL, "s", "s", "s") + ` as has_error,
+		       s.observed_timestamp,
+		       s.start_time,
+		       s.end_time,
+		       s.duration,
+		       s.input_tokens,
+		       s.output_tokens,
+		       s.cache_tokens,
+		       s.reasoning_tokens,
+		       case
+		           when s.total_tokens is not null then s.total_tokens
+		           when s.input_tokens is not null or s.output_tokens is not null
+		               then coalesce(s.input_tokens, 0::ubigint) + coalesce(s.output_tokens, 0::ubigint)
+		           else null
+		       end as effective_total_tokens,
+		       s.cost,
+		       nullif(trim(s.cost_currency), '') as cost_currency,
+		       trace_id_wire(s.trace_id) as trace_id,
+		       case when s.span_id is null then null else span_id_wire(s.span_id) end as span_id,
+		       p.input,
+		       p.output,
+		       p.extras
+		from eval_step_rows s
+		left join eval_step_payloads p
+		  on p.experiment_id = s.experiment_id and p.step_id = s.id
+		where s.experiment_id = $1::uuid and s.id = $2::uuid
+		order by s.step_order asc
+		limit 1
+	)`
+	if arrow {
+		return sqlText + `
+		select id::varchar as id,
+		       experiment_id::varchar as runID,
+		       case_id::varchar as caseID,
+		       result_id::varchar as resultID,
+		       source_step_id as sourceStepID,
+		       ordinal as ordinal,
+		       parent_step_id as parentStepID,
+		       kind as kind,
+		       name as name,
+		       status as status,
+		       error_message as errorMessage,
+		       has_error as hasError,
+		       observed_timestamp as observedTimestamp,
+		       start_time as startTime,
+		       end_time as endTime,
+		       duration as duration,
+		       input_tokens as inputTokens,
+		       output_tokens as outputTokens,
+		       cache_tokens as cacheTokens,
+		       reasoning_tokens as reasoningTokens,
+		       effective_total_tokens as totalTokens,
+		       cost as cost,
+		       cost_currency as costCurrency,
+		       trace_id as traceID,
+		       span_id as spanID,
+		       input as input,
+		       output as output,
+		       extras as extras
+		from selected_step`
+	}
+	return sqlText + `
+	select json_object(
+		'id', id::varchar,
+		'runID', experiment_id::varchar,
+		'caseID', case_id::varchar,
+		'resultID', result_id::varchar,
+		'sourceStepID', source_step_id,
+		'ordinal', ordinal,
+		'parentStepID', parent_step_id,
+		'kind', kind,
+		'name', name,
+		'status', status,
+		'errorMessage', error_message,
+		'hasError', has_error,
+		'observedTimestamp', observed_timestamp::varchar,
+		'startTime', start_time::varchar,
+		'endTime', end_time::varchar,
+		'duration', duration::varchar,
+		'inputTokens', input_tokens::varchar,
+		'outputTokens', output_tokens::varchar,
+		'cacheTokens', cache_tokens::varchar,
+		'reasoningTokens', reasoning_tokens::varchar,
+		'totalTokens', effective_total_tokens::varchar,
+		'cost', double_wire_json(cost),
+		'costCurrency', cost_currency,
+		'traceID', trace_id,
+		'spanID', span_id,
+		'input', case when input is null then null else otel_value_json(input) end,
+		'output', case when output is null then null else otel_value_json(output) end,
+		'extras', case when extras is null then null else otel_value_json(extras) end
+	)::varchar
+	from selected_step`
+}
+
+// GetStepJSON returns one full stored Step JSON object for (runID, stepID), or nil when missing.
+func GetStepJSON(ctx context.Context, db queryRower, runID, stepID string) (json.RawMessage, error) {
+	canonRun, err := normalizeCanonicalUUID(runID, ErrInvalidRunID)
+	if err != nil {
+		return nil, err
+	}
+	canonStep, err := normalizeCanonicalUUID(stepID, ErrInvalidStepID)
+	if err != nil {
+		return nil, err
+	}
+	var raw []byte
+	err = db.QueryRowContext(ctx, buildGetStepSQL(false), canonRun, canonStep).Scan(&raw)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	if len(raw) == 0 {
+		return nil, nil
+	}
+	return json.RawMessage(raw), nil
+}
+
+// GetStepArrow streams one full stored Step row as Arrow IPC.
+// When runID is nil, it resolves unambiguously or returns ErrStepNotFound / ErrAmbiguousStep.
+func GetStepArrow(ctx context.Context, db *sql.DB, stepID string, runID *string) (*arrowread.Result, error) {
+	canonStep, err := normalizeCanonicalUUID(stepID, ErrInvalidStepID)
+	if err != nil {
+		return nil, err
+	}
+	var targetRun string
+	if runID != nil {
+		targetRun, err = normalizeCanonicalUUID(*runID, ErrInvalidRunID)
+		if err != nil {
+			return nil, err
+		}
+	} else {
+		var matchCount int64
+		var singleRunID sql.NullString
+		qErr := db.QueryRowContext(ctx, `select count(distinct experiment_id), min(experiment_id::varchar) from eval_step_rows where id = $1::uuid`, canonStep).Scan(&matchCount, &singleRunID)
+		if qErr != nil {
+			return nil, qErr
+		}
+		if matchCount == 0 || !singleRunID.Valid {
+			return nil, ErrStepNotFound
+		}
+		if matchCount > 1 {
+			return nil, ErrAmbiguousStep
+		}
+		targetRun = singleRunID.String
+	}
+
+	res, err := arrowread.Read(ctx, db, buildGetStepSQL(true), targetRun, canonStep)
+	if err != nil {
+		return nil, err
+	}
+	if res.NumRows() == 0 {
+		res.Close()
+		return nil, ErrStepNotFound
+	}
+	return res, nil
+}

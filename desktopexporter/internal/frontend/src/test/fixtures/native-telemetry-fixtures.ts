@@ -27,6 +27,12 @@ import {
   variantField,
   variantStorageType,
 } from './variant-fixtures'
+import {
+  evalCaseDetailTable,
+  evalRunSummariesTable,
+  evalRunViewTable,
+  evalStepDetailTable,
+} from './eval-arrow-fixtures'
 
 type Value =
   | null
@@ -268,6 +274,7 @@ export function telemetryDataset(method: string, result: any): Table {
     case 'getTraceAttributeDefinitions':
     case 'getLogAttributeDefinitions':
     case 'getMetricAttributeDefinitions':
+    case 'getEvalAttributeDefinitions':
     case 'searchAttributeMatches':
       rows = result.map((entry: RecordFixture) => {
         const row = {
@@ -459,6 +466,30 @@ export function telemetryDataset(method: string, result: any): Table {
       break
     case 'getSpanLogs':
       rows = (result.logs ?? []).map(log)
+      break
+    case 'searchEvalRunSummaries':
+      if (Array.isArray(result) && result.length > 0) {
+        return evalRunSummariesTable(result)
+      }
+      rows = []
+      break
+    case 'getEvalRunView':
+      if (result && typeof result === 'object' && !Array.isArray(result)) {
+        return evalRunViewTable(result)
+      }
+      rows = []
+      break
+    case 'getEvalCase':
+      if (result && typeof result === 'object' && !Array.isArray(result)) {
+        return evalCaseDetailTable(result)
+      }
+      rows = []
+      break
+    case 'getEvalStep':
+      if (result && typeof result === 'object' && !Array.isArray(result)) {
+        return evalStepDetailTable(result)
+      }
+      rows = []
       break
     default:
       throw new Error(`Missing native fixture projection for ${method}`)

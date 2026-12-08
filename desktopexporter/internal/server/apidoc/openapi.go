@@ -312,19 +312,29 @@ func OpenAPIDocument() map[string]any {
 			},
 		}}
 	}
+	arrowMethods := []string{
+		"searchAttributeMatches", "getTraceAttributeDefinitions", "getLogAttributeDefinitions", "getMetricAttributeDefinitions", "getTraceAttributeDefinitionsByTraceID",
+		"getFieldValueCompletions", "discoverTelemetry", "getMetricView", "getMetricAggregateView", "getMetric", "getMetricSeriesOrder", "getMetricSeries",
+		"getTraceView", "getSpan", "getTraceColumnPreviews", "searchLogPage", "getLog", "getTraceLogSummaries", "getSpanLogs",
+		"searchTraceSummaries", "searchMetricSummaries", "searchLogSummaries",
+	}
+	if features.EvalsBuilt {
+		arrowMethods = append(arrowMethods,
+			"getEvalAttributeDefinitions",
+			"searchEvalRunSummaries",
+			"getEvalRunView",
+			"getEvalCase",
+			"getEvalStep",
+		)
+	}
 	arrowSuccess := apiResponse("Arrow IPC stream; Cache-Control: no-store. Discard interrupted streams.", rpc.ArrowStreamContentType, map[string]any{"type": "string", "format": "binary"})
 	arrowSuccess["headers"] = map[string]any{"X-Arrow-Rows": map[string]any{"description": "Expected total row count; validate the complete stream.", "schema": map[string]any{"type": "integer", "minimum": 0}}}
 	paths["/api/data/{method}"] = map[string]any{"post": map[string]any{
 		"operationId": "browserDataset", "summary": "Fetch an Arrow dataset for a table or chart", "tags": []string{"Viewer UI"},
 		"description":  "Send parameters directly (1 MiB maximum). Shared methods use OpenRPC parameter names and validation. getSpan and getSpanLogs require both IDs in getSpan order. getTraceColumnPreviews takes traceID and columns. getTraceView returns waterfall data by default; pass a bounded spanIDs list for full details of selected spans. Use /rpc for SQL.",
 		"externalDocs": map[string]any{"url": "/llms.txt", "description": "Use JSON-RPC or the CLI for agent inspection"},
-		"parameters": []any{parameter("method", "path", "Supported native dataset read.", map[string]any{"type": "string", "enum": []string{
-			"searchAttributeMatches", "getTraceAttributeDefinitions", "getLogAttributeDefinitions", "getMetricAttributeDefinitions", "getTraceAttributeDefinitionsByTraceID",
-			"getFieldValueCompletions", "discoverTelemetry", "getMetricView", "getMetricAggregateView", "getMetric", "getMetricSeriesOrder", "getMetricSeries",
-			"getTraceView", "getSpan", "getTraceColumnPreviews", "searchLogPage", "getLog", "getTraceLogSummaries", "getSpanLogs",
-			"searchTraceSummaries", "searchMetricSummaries", "searchLogSummaries",
-		}})},
-		"requestBody": map[string]any{"required": true, "content": map[string]any{"application/json": map[string]any{"schema": map[string]any{"type": []string{"object", "array", "null"}}}}},
+		"parameters":   []any{parameter("method", "path", "Supported native dataset read.", map[string]any{"type": "string", "enum": arrowMethods})},
+		"requestBody":  map[string]any{"required": true, "content": map[string]any{"application/json": map[string]any{"schema": map[string]any{"type": []string{"object", "array", "null"}}}}},
 		"responses": map[string]any{
 			"200": arrowSuccess,
 			"400": apiResponse("Invalid JSON, parameters, query or cancelled request.", "application/json", apiErrorSchema()),

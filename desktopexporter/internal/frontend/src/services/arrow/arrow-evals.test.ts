@@ -1,0 +1,420 @@
+import { describe, expect, it } from 'vitest'
+import {
+  evalAttributeDefinitions,
+  evalCaseDetail,
+  evalRunSummaries,
+  evalRunView,
+  evalStepDetail,
+} from './arrow-evals'
+import {
+  evalAttributeDefinitionsTable,
+  evalCaseDetailTable,
+  evalRunSummariesTable,
+  evalRunViewTable,
+  evalStepDetailTable,
+  ipcFrame,
+} from '@/test/fixtures/eval-arrow-fixtures'
+
+describe('arrow-evals decoders', () => {
+  it('decodes experiment and child attribute definitions from Arrow IPC', async () => {
+    const fields = await evalAttributeDefinitions(
+      ipcFrame(evalAttributeDefinitionsTable())
+    )
+    expect(fields).toHaveLength(2)
+    expect(fields[0]).toMatchObject({
+      owner: 'case',
+      name: 'service',
+      type: 'string',
+      path: ['metadata', 'service'],
+    })
+    expect(fields[1]).toMatchObject({
+      owner: 'step',
+      name: '["retries",0]',
+      type: 'int64',
+      path: ['extras', 'retries', 0],
+    })
+  })
+
+  it('decodes run summaries with ubigint, Decimal128 hugeint, nullables, and Variant summary grades', () => {
+    const table = evalRunSummariesTable([
+      {
+        id: '11111111-1111-1111-1111-111111111111',
+        evaluation: 'orca-bench-rca',
+        name: 'claude-sonnet-4-6',
+        source: 'harbor',
+        sourceEvalID: 'eval-src-1',
+        sourcePath: '/runs/sonnet',
+        model: 'claude-sonnet-4-6',
+        agent: 'claude-code',
+        promptVariant: 'v2',
+        observedTimestamp: 18_446_744_073_709_551_615n,
+        startTime: 1_700_000_100_000_000_000n,
+        endTime: 1_700_000_300_000_000_000n,
+        duration: 200_000_000_000n,
+        inputTokens: 80_000n,
+        outputTokens: 20_000n,
+        totalTokens: 100_000n,
+        totalCost: 0.42,
+        costCurrency: 'USD',
+        caseCount: 2,
+        resultCount: 2,
+        repeatCount: null,
+        passedCount: 1,
+        failedCount: 1,
+        errorCount: 0,
+        hasPassRule: true,
+        hasError: false,
+        passRate: 0.5,
+        primaryMetricName: 'reward',
+        primaryMetricMean: 0.75,
+        toolCallCount: 5,
+        hasToolError: false,
+        summaryGrades: [
+          {
+            id: 'sg-1',
+            name: 'reward',
+            passed: true,
+            score: 0.75,
+            explanation: 'Overall mean',
+            extras: {
+              kind: 'map',
+              value: [{ key: 'note', value: { kind: 'string', value: 'ok' } }],
+            },
+          },
+        ],
+      },
+      {
+        id: '22222222-2222-2222-2222-222222222222',
+        evaluation: 'cybench',
+        name: 'empty-run',
+        source: 'parquet',
+        observedTimestamp: 1_700_000_000_000_000_000n,
+        caseCount: 0,
+        resultCount: 0,
+        passedCount: 0,
+        failedCount: 0,
+        hasPassRule: false,
+        hasError: false,
+        toolCallCount: 0,
+        hasToolError: false,
+      },
+    ])
+
+    const summaries = evalRunSummaries(ipcFrame(table))
+    expect(summaries).toHaveLength(2)
+    expect(summaries[0]).toMatchObject({
+      id: '11111111-1111-1111-1111-111111111111',
+      dataset: 'orca-bench-rca',
+      name: 'claude-sonnet-4-6',
+      source: 'harbor',
+      sourceEvalID: 'eval-src-1',
+      sourcePath: '/runs/sonnet',
+      model: 'claude-sonnet-4-6',
+      agent: 'claude-code',
+      promptVariant: 'v2',
+      observedTimestamp: 18_446_744_073_709_551_615n,
+      duration: 200_000_000_000n,
+      totalTokens: 100_000n,
+      cost: 0.42,
+      costCurrency: 'USD',
+      caseCount: 2,
+      resultCount: 2,
+      passedCount: 1,
+      failedCount: 1,
+      errorCount: 0,
+      hasPassRule: true,
+      hasError: false,
+      passRate: 0.5,
+      toolCallCount: 5,
+      hasToolError: false,
+      primaryMetric: { name: 'reward', meanScore: 0.75 },
+    })
+    expect(summaries[0]!.summaryGrades[0]!.extras).toMatchObject({
+      kind: 'map',
+      value: [{ key: 'note', value: { kind: 'string', value: 'ok' } }],
+    })
+    expect(summaries[1]!.primaryMetric).toBeNull()
+    expect(summaries[1]!.summaryGrades).toEqual([])
+  })
+
+  it('decodes lightweight run view and reconstructs case/result/grade/step tree', () => {
+    const table = evalRunViewTable({
+      run: {
+        id: '11111111-1111-1111-1111-111111111111',
+        evaluation: 'orca-bench-rca',
+        name: 'run-one',
+        source: 'harbor',
+        observedTimestamp: 1_700_000_200_000_000_000n,
+        caseCount: 1,
+        resultCount: 1,
+        passedCount: 1,
+        failedCount: 0,
+        hasPassRule: true,
+        hasError: false,
+        primaryMetricName: 'reward',
+        primaryMetricMean: 1,
+        toolCallCount: 1,
+        hasToolError: false,
+        traceID: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+      },
+      comparableRunIDs: ['22222222-2222-2222-2222-222222222222'],
+      graders: ['reward'],
+      cases: [
+        {
+          id: 'case-1',
+          sourceCaseID: null,
+          ordinal: 0,
+          name: null,
+          hasInput: true,
+          inputPreview: 'Investigate checkout failure',
+          metadata: {
+            kind: 'map',
+            value: [
+              {
+                key: 'service',
+                value: { kind: 'string', value: 'checkout-api' },
+              },
+            ],
+          },
+          hasError: false,
+          toolCallCount: 1,
+          hasToolError: false,
+        },
+      ],
+      results: [
+        {
+          id: 'res-1',
+          caseID: 'case-1',
+          ordinal: 0,
+          status: 'passed',
+          hasError: false,
+          duration: 500n,
+          cacheTokens: 20n,
+          reasoningTokens: 10n,
+          totalTokens: 150n,
+          cost: 0.05,
+          costCurrency: 'USD',
+          stepCount: 1,
+          toolCallCount: 1,
+          hasToolError: false,
+        },
+      ],
+      grades: [
+        {
+          id: 'grade-1',
+          resultID: 'res-1',
+          caseID: 'case-1',
+          name: 'reward',
+          score: 1,
+          passed: true,
+        },
+      ],
+      steps: [
+        {
+          id: 'step-1',
+          resultID: 'res-1',
+          caseID: 'case-1',
+          ordinal: 0,
+          parentStepID: 'parent-0',
+          kind: 'tool',
+          name: 'search_traces',
+          status: 'ok',
+          hasError: false,
+          duration: 120n,
+          totalTokens: 40n,
+          cost: 0.01,
+          costCurrency: 'USD',
+          toolCallCount: 1,
+        },
+      ],
+    })
+
+    const detail = evalRunView(ipcFrame(table))
+    expect(detail.comparableRunIDs).toEqual([
+      '22222222-2222-2222-2222-222222222222',
+    ])
+    expect(detail.graders).toEqual(['reward'])
+    expect(detail.traceID).toBe('aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa')
+    expect(detail.cases).toHaveLength(1)
+    expect(detail.cases[0]).toMatchObject({
+      id: 'case-1',
+      hasInput: true,
+      inputPreview: 'Investigate checkout failure',
+      input: null,
+      target: null,
+    })
+    expect(detail.cases[0]!.metadata).toMatchObject({
+      kind: 'map',
+      value: [
+        { key: 'service', value: { kind: 'string', value: 'checkout-api' } },
+      ],
+    })
+    expect(detail.cases[0]!.results[0]).toMatchObject({
+      id: 'res-1',
+      cacheTokens: 20n,
+      reasoningTokens: 10n,
+      stepCount: 1,
+      output: null,
+    })
+    expect(detail.cases[0]!.results[0]!.grades[0]).toMatchObject({
+      id: 'grade-1',
+      name: 'reward',
+      score: 1,
+      passed: true,
+      explanation: null,
+    })
+    expect(detail.cases[0]!.results[0]!.steps[0]).toMatchObject({
+      id: 'step-1',
+      parentStepID: 'parent-0',
+      name: 'search_traces',
+      errorMessage: null,
+      input: null,
+      output: null,
+    })
+  })
+
+  it('decodes full multi-run getEvalCase and single getEvalStep payloads', () => {
+    const caseTable = evalCaseDetailTable({
+      case: {
+        id: 'case-1',
+        sourceCaseID: 'checkout-500',
+        ordinal: 0,
+        name: 'checkout-500',
+        input: { kind: 'string', value: 'Find the failing DB pool' },
+        target: { kind: 'string', value: 'connection pool exhausted' },
+        metadata: { kind: 'empty', value: null },
+      },
+      runs: [
+        {
+          runID: 'run-a',
+          evaluation: 'orca-bench-rca',
+          name: 'sonnet',
+          source: 'harbor',
+          observedTimestamp: 1_700_000_000n,
+          traceID: 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb',
+          caseFound: true,
+          caseOrdinal: 0,
+          caseName: 'checkout-500',
+          hasError: false,
+          toolCallCount: 1,
+          hasToolError: false,
+        },
+        {
+          runID: 'run-b',
+          evaluation: 'orca-bench-rca',
+          name: 'opus',
+          source: 'harbor',
+          observedTimestamp: 1_700_000_100n,
+          caseFound: false,
+          hasError: false,
+          toolCallCount: 0,
+          hasToolError: false,
+        },
+      ],
+      results: [
+        {
+          runID: 'run-a',
+          id: 'res-a',
+          caseID: 'case-1',
+          hasError: false,
+          output: { kind: 'string', value: 'pool_exhausted' },
+          extras: {
+            kind: 'map',
+            value: [{ key: 'attempt', value: { kind: 'int64', value: '1' } }],
+          },
+          toolCallCount: 1,
+          hasToolError: false,
+        },
+      ],
+      grades: [
+        {
+          runID: 'run-a',
+          id: 'g-a',
+          resultID: 'res-a',
+          caseID: 'case-1',
+          name: 'reward',
+          passed: true,
+          score: 1,
+          explanation: 'Identified DB pool exhaustion.',
+        },
+      ],
+      steps: [
+        {
+          runID: 'run-a',
+          id: 'st-a',
+          resultID: 'res-a',
+          caseID: 'case-1',
+          ordinal: 0,
+          kind: 'tool',
+          name: 'query_logs',
+          status: 'error',
+          errorMessage: 'log query timed out',
+          hasError: true,
+          toolCallCount: 1,
+        },
+      ],
+    })
+
+    const decodedCase = evalCaseDetail(ipcFrame(caseTable))
+    expect(decodedCase.caseID).toBe('case-1')
+    expect(decodedCase.input).toEqual({
+      kind: 'string',
+      value: 'Find the failing DB pool',
+    })
+    expect(decodedCase.target).toEqual({
+      kind: 'string',
+      value: 'connection pool exhausted',
+    })
+    expect(decodedCase.metadata).toBeNull()
+    expect(decodedCase.casesByRunID.has('run-a')).toBe(true)
+    expect(decodedCase.casesByRunID.has('run-b')).toBe(false)
+    const runACase = decodedCase.casesByRunID.get('run-a')!
+    expect(runACase.results[0]!.output).toEqual({
+      kind: 'string',
+      value: 'pool_exhausted',
+    })
+    expect(runACase.results[0]!.grades[0]!.explanation).toBe(
+      'Identified DB pool exhaustion.'
+    )
+    expect(runACase.results[0]!.steps[0]!.errorMessage).toBe(
+      'log query timed out'
+    )
+
+    const stepTable = evalStepDetailTable({
+      id: 'st-a',
+      runID: 'run-a',
+      caseID: 'case-1',
+      resultID: 'res-a',
+      ordinal: 1,
+      parentStepID: 'st-0',
+      kind: 'tool',
+      name: 'query_logs',
+      status: 'error',
+      errorMessage: 'log query timed out',
+      hasError: true,
+      cacheTokens: 30n,
+      reasoningTokens: 15n,
+      totalTokens: 90n,
+      input: { kind: 'string', value: 'select * from logs' },
+      output: { kind: 'string', value: 'timeout' },
+      extras: {
+        kind: 'map',
+        value: [{ key: 'retry', value: { kind: 'bool', value: true } }],
+      },
+    })
+
+    const decodedStep = evalStepDetail(ipcFrame(stepTable))
+    expect(decodedStep.runID).toBe('run-a')
+    expect(decodedStep.caseID).toBe('case-1')
+    expect(decodedStep.resultID).toBe('res-a')
+    expect(decodedStep.step).toMatchObject({
+      id: 'st-a',
+      parentStepID: 'st-0',
+      errorMessage: 'log query timed out',
+      cacheTokens: 30n,
+      reasoningTokens: 15n,
+      input: { kind: 'string', value: 'select * from logs' },
+      output: { kind: 'string', value: 'timeout' },
+    })
+  })
+})

@@ -61,7 +61,14 @@ export const OPERATORS = {
 export type Operator = (typeof OPERATORS)[keyof typeof OPERATORS]
 
 export type ValueOwner =
-  Exclude<AttributeScope, 'metadata'> | 'metric' | 'experiment' | 'result' | ''
+  | Exclude<AttributeScope, 'metadata'>
+  | 'metric'
+  | 'experiment'
+  | 'case'
+  | 'result'
+  | 'grade'
+  | 'step'
+  | ''
 export type ValuePath = readonly (string | number)[]
 
 export type FieldReference = {

@@ -87,6 +87,7 @@
     href,
     disabled = false,
   }: Props = $props()
+  let actionWidth = $state(0)
 </script>
 
 {#snippet cardContent()}
@@ -97,7 +98,11 @@
       class:signal-row__header--wrap={wrapTitle}
       class:signal-row__header--action={Boolean(action)}
     >
-      {#if action}<span class="size-6 shrink-0" aria-hidden="true"></span>{/if}
+      {#if action}<span
+          class="h-6 shrink-0"
+          style:width={actionWidth ? `${actionWidth}px` : '1.5rem'}
+          aria-hidden="true"
+        ></span>{/if}
       <span class="signal-row__title-cluster" {title}>
         <span class="signal-row__title">
           {#if titleContent}{@render titleContent()}{:else}{title}{/if}
@@ -251,7 +256,9 @@
 {#if action}
   <div class="signal-card-with-action">
     {@render selectableCard()}
-    <div class="signal-card__action">{@render action()}</div>
+    <div class="signal-card__action" bind:clientWidth={actionWidth}>
+      {@render action()}
+    </div>
   </div>
 {:else}
   {@render selectableCard()}
@@ -262,13 +269,14 @@
 
   .signal-card-with-action {
     display: grid;
+    grid-template-columns: minmax(0, 1fr);
     min-width: 0;
   }
   .signal-card-with-action > .signal-row {
     grid-area: 1 / 1;
   }
   .signal-card__action {
-    @apply flex size-6 items-center justify-center;
+    @apply flex min-w-6 h-6 items-center justify-center;
     grid-area: 1 / 1;
     justify-self: start;
     align-self: start;

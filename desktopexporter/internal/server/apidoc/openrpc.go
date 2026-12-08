@@ -83,6 +83,11 @@ func rpcDiscoveryRows(service, location, text, count, timestamp map[string]any) 
 	return result
 }
 
+type rpcMethodSpec struct {
+	name, result, summary, description string
+	required                           int
+}
+
 func OpenRPCDocument() map[string]any {
 	text := map[string]any{"type": "string"}
 	integer := map[string]any{"type": "integer"}
@@ -227,10 +232,8 @@ func OpenRPCDocument() map[string]any {
 		"logSeverityCounts": rpcRecord(map[string]any{"trace": count, "debug": count, "info": count, "warn": count, "error": count, "fatal": count, "other": count}),
 	})
 	schemas["DiscoveryRows"] = rpcDiscoveryRows(rpcSchemaRef("DiscoveryService"), rpcRecord(map[string]any{"signal": text, "ownerType": text}), text, count, uintText)
-	specs := []struct {
-		name, result, summary, description string
-		required                           int
-	}{
+	registerEvalRPCSchemas(schemas)
+	specs := []rpcMethodSpec{
 		{"rpc.discover", "", "Retrieve the full OpenRPC document over JSON-RPC.", "Equivalent to GET /openrpc.json. Does not require database access.", 0},
 		{"query", "QueryResult", "Run read-only DuckDB SQL against stored telemetry.", "Each row follows column order. SQL null becomes JSON null. truncated is true if another row exists. For exact integers, decimals and numbers inside JSON columns, use a parser that preserves precision or cast to varchar in SQL. Top-level float and double values use JSON numbers when finite and OTLP strings otherwise.", 1},
 
@@ -267,6 +270,7 @@ func OpenRPCDocument() map[string]any {
 		{"getServiceCount", "Integer", "Count distinct services across the database.", "Counts typed service identities across retained spans, logs and Metric datapoints. A missing namespace counts as an empty namespace. A missing service name stays distinct.", 0},
 		{"getServiceLabels", "ServiceLabels", "Resolve a service reference to its full name and namespace.", "Pass the serviceIdentity from a service summary as serviceRef to get unabridged labels.", 1},
 	}
+	specs = append(specs, evalRPCSpecs()...)
 	methods := make([]RPCMethodDescription, 0, len(specs))
 	for _, spec := range specs {
 		method := RPCMethodDescription{Name: spec.name, Summary: spec.summary, Description: spec.description, ParamStructure: "either", Params: []RPCDescriptor{}, Result: RPCDescriptor{Name: "result", Required: true, Schema: rpcSchemaRef(spec.result)}}
@@ -334,6 +338,8 @@ func OpenRPCDocument() map[string]any {
 					description = "Maximum summaries for an ambiguous span ID: 1 through 9223372036854775806. Omit or pass null for 25."
 				} else if spec.name == "getFieldValueCompletions" {
 					description = "Signed int64. Values below 1 use 1. Values above 500 use 500. Null is invalid."
+				} else if evalSchema, evalDesc, ok := evalRPCParamDescriptor(spec, name); ok {
+					schema, description = evalSchema, evalDesc
 				}
 			case "targetBuckets", "viewBuckets", "sparklineBuckets", "datapointSeriesLimit", "tzOffsetNs":
 				schema = rpcSchemaRef("IntInput")
@@ -392,6 +398,10 @@ func OpenRPCDocument() map[string]any {
 				description = "Allowed pairs: traces/name, logs/eventName, metrics/name or metrics/unit."
 			case "sql":
 				description = "One read-only select or supported inspection statement. Use show tables to list tables and describe <table> to list columns."
+			default:
+				if evalSchema, evalDesc, ok := evalRPCParamDescriptor(spec, name); ok {
+					schema, description = evalSchema, evalDesc
+				}
 			}
 			if i >= spec.required && spec.name != "query" && name != "query" && name != "sort" {
 				schema = map[string]any{"anyOf": []any{schema, map[string]any{"type": "null"}}}
@@ -416,6 +426,7 @@ func OpenRPCDocument() map[string]any {
 		if spec.name == "query" || spec.name == "getTraceView" || spec.name == "searchTraceSummaries" || spec.name == "searchLogSummaries" || spec.name == "searchLogPage" || spec.name == "getLogErrorNavigation" || spec.name == "searchMetricSummaries" || spec.name == "getFieldValueCompletions" {
 			method.Errors = append(method.Errors, map[string]any{"code": rpc.ErrCodeInvalidQuery, "message": "Invalid query"})
 		}
+		method.Errors = appendEvalRPCErrors(spec, names, method.Errors)
 		method.Examples = rpcExamples(spec.name)
 		methods = append(methods, method)
 	}
@@ -514,7 +525,7 @@ func rpcExamples(method string) []map[string]any {
 		params = []map[string]any{{"name": "spanID", "value": "0000000000000001"}, {"name": "traceID", "value": "00000000000000000000000000000001"}}
 		result = map[string]any{"status": "notFound", "spanID": "0000000000000001", "traceID": "00000000000000000000000000000001"}
 	default:
-		return nil
+		return evalRPCExamples(method)
 	}
 	return []map[string]any{{"name": "empty-store", "params": params, "result": map[string]any{"name": "result", "value": result}}}
 }

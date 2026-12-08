@@ -1,0 +1,605 @@
+// @vitest-environment jsdom
+import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { fireEvent, screen, waitFor, within } from '@testing-library/svelte'
+import EvalCompareDetails from './EvalCompareDetails.svelte'
+import {
+  buildEvalComparison,
+  serializeEvalComparisonJSON,
+} from '../eval-compare'
+import { renderWithContexts } from '@/test/render-helpers'
+import type {
+  EvalCase,
+  EvalGrade,
+  EvalResult,
+  EvalRunDetail,
+  EvalStep,
+} from '@/types/eval-types'
+
+const { copyText } = vi.hoisted(() => ({
+  copyText: vi.fn(),
+}))
+
+vi.mock('@/utils/clipboard', () => ({
+  copyText,
+}))
+
+beforeEach(() => {
+  copyText.mockReset()
+  copyText.mockResolvedValue(undefined)
+})
+
+function makeGrade(overrides: Partial<EvalGrade> = {}): EvalGrade {
+  return {
+    id: 'g-1',
+    sourceGradeID: null,
+    name: 'reward',
+    rawName: 'reward',
+    grader: 'verifier',
+    passed: true,
+    score: 1,
+    explanation: 'Correctly identified pool exhaustion.',
+    traceID: null,
+    spanID: null,
+    observedTimestamp: null,
+    extras: null,
+    ...overrides,
+  }
+}
+
+function makeStep(overrides: Partial<EvalStep> = {}): EvalStep {
+  return {
+    id: 's-1',
+    sourceStepID: null,
+    ordinal: 0,
+    kind: 'tool',
+    name: 'query_logs',
+    status: 'ok',
+    errorMessage: null,
+    hasError: false,
+    input: null,
+    output: null,
+    observedTimestamp: null,
+    startTime: null,
+    endTime: null,
+    duration: 240_000_000n,
+    inputTokens: null,
+    outputTokens: null,
+    totalTokens: null,
+    cost: null,
+    costCurrency: null,
+    traceID: null,
+    spanID: null,
+    extras: null,
+    ...overrides,
+  }
+}
+
+function makeResult(overrides: Partial<EvalResult> = {}): EvalResult {
+  return {
+    id: 'res-1',
+    caseID: 'case-1',
+    sourceResultID: null,
+    repeatIndex: null,
+    ordinal: 0,
+    status: 'ok',
+    errorMessage: null,
+    hasError: false,
+    output: { kind: 'string', value: '{"service":"checkout-api"}' },
+    observedTimestamp: null,
+    startTime: null,
+    endTime: null,
+    duration: 1_200_000_000n,
+    inputTokens: 900n,
+    outputTokens: 300n,
+    totalTokens: 1_200n,
+    cost: 0.024,
+    costCurrency: 'USD',
+    traceID: '11111111111111111111111111111111',
+    spanID: '2222222222222222',
+    extras: null,
+    toolCallCount: 1,
+    hasToolError: false,
+    steps: [makeStep()],
+    grades: [makeGrade()],
+    ...overrides,
+  }
+}
+
+function makeCase(overrides: Partial<EvalCase> = {}): EvalCase {
+  return {
+    id: 'case-1',
+    sourceCaseID: null,
+    ordinal: 0,
+    name: 'checkout-500-spike',
+    input: { kind: 'string', value: 'Investigate checkout 500s' },
+    target: { kind: 'string', value: 'checkout-api pool exhaustion' },
+    metadata: null,
+    hasError: false,
+    toolCallCount: 1,
+    hasToolError: false,
+    results: [makeResult()],
+    ...overrides,
+  }
+}
+
+function makeRun(
+  id: string,
+  name: string,
+  cases: EvalCase[],
+  overrides: Partial<EvalRunDetail> = {}
+): EvalRunDetail {
+  return {
+    id,
+    dataset: 'orca-bench',
+    name,
+    source: 'harbor',
+    sourceEvalID: null,
+    model: 'gpt-5',
+    agent: 'codex-cli',
+    promptVariant: null,
+    observedTimestamp: 1_700_000_000_000_000_000n,
+    startTime: 1_700_000_000_000_000_000n,
+    endTime: 1_700_000_005_000_000_000n,
+    duration: 5_000_000_000n,
+    inputTokens: 900n,
+    outputTokens: 300n,
+    totalTokens: 1_200n,
+    cost: 0.024,
+    costCurrency: 'USD',
+    summaryGrades: [],
+    caseCount: cases.length,
+    resultCount: cases.length,
+    repeatCount: null,
+    passedCount: cases.length,
+    failedCount: 0,
+    hasPassRule: true,
+    hasError: false,
+    toolCallCount: 1,
+    hasToolError: false,
+    primaryMetric: { name: 'reward', meanScore: 1 },
+    traceID: null,
+    spanID: null,
+    config: null,
+    metadata: null,
+    graders: ['reward'],
+    comparableRunIDs: [],
+    cases,
+    ...overrides,
+  }
+}
+
+describe('EvalCompareDetails', () => {
+  it('renders legend, stacked graders, error banner, outputs, target, collapsed Steps, Metadata with trace_id, and collapsed Input', async () => {
+    const baseRun = makeRun('run-base', 'gpt-5', [
+      makeCase({
+        results: [
+          makeResult({
+            id: 'res-base',
+            traceID: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+            steps: [makeStep({ id: 's-base', name: 'read_metrics' })],
+          }),
+        ],
+      }),
+    ])
+
+    const targetRun = makeRun('run-target', 'claude-sonnet', [
+      makeCase({
+        results: [
+          makeResult({
+            id: 'res-target',
+            hasError: true,
+            errorMessage: 'upstream gateway timeout',
+            output: {
+              kind: 'string',
+              value: 'Timeout before identifying root cause',
+            },
+            duration: 2_100_000_000n,
+            totalTokens: 1_650n,
+            cost: 0.039,
+            traceID: 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb',
+            grades: [
+              makeGrade({
+                id: 'g-t1',
+                passed: false,
+                score: 0.25,
+                explanation: 'Missed connection pool metric.',
+              }),
+            ],
+            steps: [
+              makeStep({
+                id: 's-t1',
+                kind: 'model',
+                name: 'reason',
+                duration: 300_000_000n,
+              }),
+              makeStep({
+                id: 's-t2',
+                kind: 'tool',
+                name: 'fetch_traces',
+                hasError: true,
+                errorMessage: 'context deadline exceeded',
+              }),
+            ],
+          }),
+        ],
+      }),
+    ])
+
+    const model = buildEvalComparison(baseRun, [targetRun])
+    const row = model.rows[0]
+    const colors = new Map([
+      ['run-base', '#6e8efb'],
+      ['run-target', '#f0a65b'],
+    ])
+
+    renderWithContexts(EvalCompareDetails, { model, row, runColors: colors })
+
+    const header = screen.getByRole('region', {
+      name: 'Evaluation comparison details',
+    })
+    expect(within(header).getByText('checkout-500-spike')).toBeVisible()
+    expect(
+      within(header).queryByLabelText('Compared runs legend')
+    ).not.toBeInTheDocument()
+    expect(
+      within(header).getByRole('button', { name: 'Copy comparison' })
+    ).toBeVisible()
+    expect(
+      within(header).getByRole('button', { name: 'Download comparison' })
+    ).toBeVisible()
+
+    // Graders stacked with trailing · base marker, delta, and explanation
+    const graderGroup = screen.getByRole('group', {
+      name: 'reward comparison',
+    })
+    expect(within(graderGroup).getByText('gpt-5')).toBeVisible()
+    expect(within(graderGroup).getByText('· base')).toHaveClass(
+      'text-secondary'
+    )
+    expect(within(graderGroup).getByText('claude-sonnet')).toBeVisible()
+    expect(
+      within(graderGroup).getByText('Correctly identified pool exhaustion.')
+    ).toBeVisible()
+    expect(
+      within(graderGroup).getByText('Missed connection pool metric.')
+    ).toBeVisible()
+    expect(within(graderGroup).getByText('-0.75')).toBeVisible()
+
+    // Stored result error_message rendered with the same run-colour card and backdrop var
+    expect(document.querySelector('.eval-details__error-section')).toBeNull()
+    const errorGroup = screen.getByRole('group', { name: 'error_message' })
+    expect(within(errorGroup).getByText('error_message')).toBeVisible()
+    const errorCard = errorGroup.querySelector('.compare-error-row')!
+    expect(errorCard).not.toBeNull()
+    expect(errorCard.getAttribute('style')).toContain('--run-color: #f0a65b')
+    expect(
+      within(errorGroup).getByText('upstream gateway timeout')
+    ).toBeVisible()
+    expect(
+      within(errorGroup).getByRole('button', {
+        name: 'Copy claude-sonnet error_message',
+      })
+    ).toBeVisible()
+
+    // Outputs + visible shared target (plain output heading)
+    const outputGroup = screen.getByRole('group', { name: 'output comparison' })
+    expect(outputGroup).toBeVisible()
+    expect(within(outputGroup).getByText('output')).toBeVisible()
+    expect(within(outputGroup).queryByText('string')).toBeNull()
+    expect(
+      screen.getByText('Timeout before identifying root cause')
+    ).toBeVisible()
+    expect(screen.getByText('checkout-api pool exhaustion')).toBeVisible()
+
+    // Steps collapsed by default showing only [1 err] when errors exist
+    const stepsSummary = screen.getByText('Steps').closest('summary')!
+    const stepsDetails = stepsSummary.closest('details')!
+    expect(stepsDetails.open).toBe(false)
+    expect(within(stepsSummary).getByText('[1 err]')).toBeVisible()
+    expect(within(stepsSummary).queryByText(/3 steps/)).toBeNull()
+
+    await fireEvent.click(stepsSummary)
+    await waitFor(() => {
+      expect(stepsDetails.open).toBe(true)
+      expect(screen.getByText('fetch_traces')).toBeVisible()
+      expect(screen.getByText('context deadline exceeded')).toBeVisible()
+    })
+
+    // Metadata with duration, Tool calls, total_tokens, cost, trace_id link
+    const durationGroup = screen.getByRole('group', { name: 'duration' })
+    expect(durationGroup).toBeVisible()
+    expect(within(durationGroup).getByText('· base')).toHaveClass(
+      'text-secondary'
+    )
+    expect(within(durationGroup).queryByText('base')).toBeNull()
+    expect(screen.getByRole('group', { name: 'Tool calls' })).toBeVisible()
+    expect(screen.getByRole('group', { name: 'total_tokens' })).toBeVisible()
+    expect(screen.getByRole('group', { name: 'cost' })).toBeVisible()
+    const traceIDGroup = screen.getByRole('group', { name: 'trace_id' })
+    expect(within(traceIDGroup).getByText('· base')).toHaveClass(
+      'text-secondary'
+    )
+    expect(
+      screen.getByRole('link', {
+        name: 'Open trace aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+      })
+    ).toHaveAttribute('href', '/traces/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa')
+
+    // Input collapsed by default, opens on click, and has no repeated inner input row
+    const inputSummary = screen.getByText('Input').closest('summary')!
+    const inputDetails = inputSummary.closest('details')!
+    expect(inputDetails.open).toBe(false)
+    await fireEvent.click(inputSummary)
+    await waitFor(() => {
+      expect(inputDetails.open).toBe(true)
+      expect(screen.getByText('Investigate checkout 500s')).toBeVisible()
+    })
+    expect(within(inputDetails).queryByRole('table')).not.toBeInTheDocument()
+  })
+
+  it('retains displayed comparison for Copy during refresh loading', async () => {
+    const baseRun = makeRun('run-base', 'gpt-5', [makeCase()])
+    const targetRun = makeRun('run-target', 'claude-sonnet', [makeCase()])
+    const model = buildEvalComparison(baseRun, [targetRun])
+    const row = model.rows[0]
+    const colors = new Map([
+      ['run-base', '#6e8efb'],
+      ['run-target', '#f0a65b'],
+    ])
+
+    const view = renderWithContexts(EvalCompareDetails, {
+      model,
+      row,
+      runColors: colors,
+      loading: false,
+    })
+
+    await view.rerender({
+      component: EvalCompareDetails,
+      componentProps: {
+        model: null,
+        row: null,
+        runColors: colors,
+        loading: true,
+      },
+    })
+
+    expect(screen.getByText('checkout-500-spike')).toBeVisible()
+    expect(serializeEvalComparisonJSON(model, row)).toContain(
+      'checkout-500-spike'
+    )
+
+    const copyBtn = screen.getByRole('button', { name: 'Copy comparison' })
+    await fireEvent.click(copyBtn)
+
+    await waitFor(() => {
+      expect(copyText).toHaveBeenCalledTimes(1)
+    })
+    expect(copyText.mock.calls[0]?.[0]).toContain('checkout-500-spike')
+  })
+
+  it('toggles run colour backdrops with PaintBucketIcon and preserves state across test case selection', async () => {
+    const baseRun = makeRun('run-base', 'gpt-5', [
+      makeCase({ id: 'case-1', name: 'checkout-500-spike', ordinal: 0 }),
+      makeCase({ id: 'case-2', name: 'cart-timeout', ordinal: 1 }),
+    ])
+    const targetRun = makeRun('run-target', 'claude-sonnet', [
+      makeCase({ id: 'case-1', name: 'checkout-500-spike', ordinal: 0 }),
+      makeCase({ id: 'case-2', name: 'cart-timeout', ordinal: 1 }),
+    ])
+    const model = buildEvalComparison(baseRun, [targetRun])
+    const colors = new Map([
+      ['run-base', '#6e8efb'],
+      ['run-target', '#f0a65b'],
+    ])
+
+    const view = renderWithContexts(EvalCompareDetails, {
+      model,
+      row: model.rows[0],
+      runColors: colors,
+    })
+
+    const rootEl = document.querySelector('.eval-compare-details')
+    expect(rootEl).not.toHaveClass('eval-compare-details--plain')
+
+    const toggleOff = screen.getByRole('button', {
+      name: 'Hide run colour backdrops',
+    })
+    expect(toggleOff).toHaveAttribute('aria-pressed', 'true')
+
+    await fireEvent.click(toggleOff)
+
+    expect(rootEl).toHaveClass('eval-compare-details--plain')
+    const toggleOn = screen.getByRole('button', {
+      name: 'Show run colour backdrops',
+    })
+    expect(toggleOn).toHaveAttribute('aria-pressed', 'false')
+
+    // Switching test case row preserves OFF state
+    await view.rerender({
+      component: EvalCompareDetails,
+      componentProps: {
+        model,
+        row: model.rows[1],
+        runColors: colors,
+      },
+    })
+
+    expect(screen.getByText('cart-timeout')).toBeVisible()
+    expect(rootEl).toHaveClass('eval-compare-details--plain')
+    expect(
+      screen.getByRole('button', { name: 'Show run colour backdrops' })
+    ).toHaveAttribute('aria-pressed', 'false')
+
+    await fireEvent.click(
+      screen.getByRole('button', { name: 'Show run colour backdrops' })
+    )
+    expect(rootEl).not.toHaveClass('eval-compare-details--plain')
+    expect(
+      screen.getByRole('button', { name: 'Hide run colour backdrops' })
+    ).toHaveAttribute('aria-pressed', 'true')
+  })
+
+  it('distinguishes experiment trace_id origin and hides Steps badge when zero step errors exist', () => {
+    const baseRun = makeRun(
+      'run-base',
+      'gpt-5',
+      [
+        makeCase({
+          results: [
+            makeResult({
+              traceID: null,
+              steps: [makeStep({ id: 's-ok', hasError: false })],
+            }),
+          ],
+        }),
+      ],
+      { traceID: 'dddddddddddddddddddddddddddddddd' }
+    )
+    const targetRun = makeRun('run-target', 'claude-sonnet', [
+      makeCase({
+        results: [
+          makeResult({
+            id: 'r-t',
+            traceID: 'eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee',
+            steps: [makeStep({ id: 's-ok-2', hasError: false })],
+          }),
+        ],
+      }),
+    ])
+    const model = buildEvalComparison(baseRun, [targetRun])
+    const colors = new Map([
+      ['run-base', '#6e8efb'],
+      ['run-target', '#f0a65b'],
+    ])
+    renderWithContexts(EvalCompareDetails, {
+      model,
+      row: model.rows[0],
+      runColors: colors,
+    })
+
+    const stepsSummary = screen.getByText('Steps').closest('summary')!
+    expect(within(stepsSummary).queryByText(/steps/)).toBeNull()
+    expect(within(stepsSummary).queryByText(/err/)).toBeNull()
+
+    const traceGroup = screen.getByRole('group', { name: 'trace_id' })
+    expect(within(traceGroup).getByText('experiment ·')).toBeVisible()
+  })
+
+  it('displays verbatim run names followed by subtle model qualifiers across all compare detail sections while keeping serialized JSON raw', async () => {
+    const baseRun = makeRun(
+      'run-base',
+      '2026-05-05__04-10-26',
+      [
+        makeCase({
+          id: 'uuid-base',
+          sourceCaseID: 'orca-bench/task-1',
+          results: [
+            makeResult({
+              id: 'res-base',
+              hasError: true,
+              errorMessage: 'base timeout',
+              traceID: null,
+              steps: [makeStep({ id: 's-b', name: 'base_step' })],
+            }),
+          ],
+        }),
+      ],
+      {
+        model: 'anthropic-claude-4.6-sonnet',
+        traceID: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+      }
+    )
+    const targetRun = makeRun(
+      'run-target',
+      '2026-05-06__05-20-30',
+      [
+        makeCase({
+          id: 'uuid-cand',
+          sourceCaseID: 'orca-bench/task-1',
+          results: [
+            makeResult({
+              id: 'res-cand',
+              hasError: true,
+              errorMessage: 'target timeout',
+              traceID: 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb',
+              steps: [makeStep({ id: 's-t', name: 'target_step' })],
+            }),
+          ],
+        }),
+      ],
+      { model: 'deepseek-v4-pro' }
+    )
+    const sameModelRun = makeRun(
+      'run-same',
+      'gpt-5',
+      [
+        makeCase({
+          id: 'uuid-same',
+          sourceCaseID: 'orca-bench/task-1',
+          results: [
+            makeResult({
+              id: 'res-same',
+              traceID: 'cccccccccccccccccccccccccccccccc',
+              steps: [],
+            }),
+          ],
+        }),
+      ],
+      { model: 'gpt-5' }
+    )
+    const model = buildEvalComparison(baseRun, [targetRun, sameModelRun])
+    const row = model.rows[0]
+    const colors = new Map([
+      ['run-base', '#6e8efb'],
+      ['run-target', '#f0a65b'],
+      ['run-same', '#7bc6c4'],
+    ])
+
+    renderWithContexts(EvalCompareDetails, { model, row, runColors: colors })
+
+    const stepsSummary = screen.getByText('Steps').closest('summary')!
+    await fireEvent.click(stepsSummary)
+
+    const sections = [
+      screen.getByRole('group', { name: 'reward comparison' }),
+      screen.getByRole('group', { name: 'error_message' }),
+      screen.getByRole('group', { name: 'output comparison' }),
+      stepsSummary.closest('details')!,
+      screen.getByRole('group', { name: 'trace_id' }),
+    ]
+
+    for (const section of sections) {
+      const baseName = within(section).getByText('2026-05-05__04-10-26')
+      const baseModel = within(section).getByText(
+        '· anthropic-claude-4.6-sonnet'
+      )
+      const baseBadge = within(section).getByText('· base')
+      expect(baseName).toHaveClass('min-w-0', 'truncate')
+      expect(baseModel).toHaveClass('shrink-0')
+      expect(baseBadge).toHaveClass('shrink-0', 'text-secondary')
+      expect(
+        Boolean(
+          baseName.compareDocumentPosition(baseModel) &
+          Node.DOCUMENT_POSITION_FOLLOWING
+        )
+      ).toBe(true)
+      expect(
+        Boolean(
+          baseModel.compareDocumentPosition(baseBadge) &
+          Node.DOCUMENT_POSITION_FOLLOWING
+        )
+      ).toBe(true)
+
+      expect(within(section).getByText('2026-05-06__05-20-30')).toBeVisible()
+      expect(within(section).getByText('· deepseek-v4-pro')).toHaveClass(
+        'shrink-0'
+      )
+      expect(within(section).queryByText('· gpt-5')).toBeNull()
+    }
+
+    const parsed = JSON.parse(serializeEvalComparisonJSON(model, row))
+    expect(parsed.runs[0].name).toBe('2026-05-05__04-10-26')
+    expect(parsed.runs[1].name).toBe('2026-05-06__05-20-30')
+  })
+})

@@ -121,6 +121,12 @@ func assertFTSIntegrity(t *testing.T, s *store.Store) {
 		require.Zero(t, orphans)
 		require.NoError(t, db.QueryRow(`select count(*) from search_postings l where not exists(select 1 from search_owners o where o.id=l.owner_id) or not exists(select 1 from search_paths p where p.id=l.path_id) or not exists(select 1 from search_values v where v.id=l.value_id)`).Scan(&orphans))
 		require.Zero(t, orphans)
+		require.NoError(t, db.QueryRow(`select count(*) from search_token_postings l where not exists(select 1 from search_owners o where o.id=l.owner_id) or not exists(select 1 from search_tokens t where t.id=l.token_id)`).Scan(&orphans))
+		require.Zero(t, orphans)
+		require.NoError(t, db.QueryRow(`select count(*) from search_tokens t where not exists(select 1 from search_token_postings l where l.token_id=t.id)`).Scan(&orphans))
+		require.Zero(t, orphans)
+		require.NoError(t, db.QueryRow(`select count(*) from search_paths where not is_attribute`).Scan(&orphans))
+		require.Zero(t, orphans)
 		return nil
 	}))
 }
@@ -154,7 +160,8 @@ func TestCatalogueProductionBoundariesRollbackRetryAndReopen(t *testing.T) {
 	require.Equal(t, 1, ftsSummaryCount(t, s, "span", notAlpha), "NOT CONTAINS excludes a span when any child event matches")
 	require.Zero(t, ftsSummaryCount(t, s, "span", ftsAnd("alpha", "beta")), "two different events cannot satisfy free-text AND")
 	require.Equal(t, 1, ftsSummaryCount(t, s, "span", ftsAnd("rootword", "alpha")))
-	require.Zero(t, ftsSummaryCount(t, s, "span", ftsAnd("alph")), "untargeted text is token search, not substring search")
+	require.Equal(t, 1, ftsSummaryCount(t, s, "span", ftsAnd("alph")), "3+ byte untargeted text matches token trigrams")
+	require.Zero(t, ftsSummaryCount(t, s, "span", ftsAnd("al")), "1-2 byte untargeted text requires exact token match")
 	selected := &search.QueryNode{Type: "condition", Query: &search.Query{Field: &search.FieldDefinition{Owner: "event", Path: []any{"name"}}, FieldOperator: "CONTAINS", Value: "alph"}}
 	require.Equal(t, 1, ftsSummaryCount(t, s, "span", selected), "selected native CONTAINS keeps substring semantics")
 	mixed := ftsAnd("alpha")
@@ -163,7 +170,7 @@ func TestCatalogueProductionBoundariesRollbackRetryAndReopen(t *testing.T) {
 	// A derived-index failure must roll back native rows and be retriable, not
 	// misclassified as a bad received row that bisection silently skips.
 	require.NoError(t, s.WithDBWrite(func(db *sql.DB) error {
-		_, err := db.Exec(`alter table search_paths rename to unavailable_search_paths`)
+		_, err := db.Exec(`alter table search_tokens rename to unavailable_search_tokens`)
 		return err
 	}))
 	more := ptrace.NewTraces()
@@ -173,7 +180,7 @@ func TestCatalogueProductionBoundariesRollbackRetryAndReopen(t *testing.T) {
 	p.SetName("retryword")
 	require.Error(t, s.WithConn(func(c driver.Conn) error { return spans.Ingest(t.Context(), c, more) }))
 	require.NoError(t, s.WithDBWrite(func(db *sql.DB) error {
-		_, err := db.Exec(`alter table unavailable_search_paths rename to search_paths`)
+		_, err := db.Exec(`alter table unavailable_search_tokens rename to search_tokens`)
 		return err
 	}))
 	require.Zero(t, ftsSummaryCount(t, s, "span", ftsAnd("retryword")))
@@ -320,14 +327,14 @@ func TestCatalogueNewOwnerCTERuntimeFailureRollsBackEveryWrite(t *testing.T) {
 	data := plog.NewLogs()
 	data.ResourceLogs().AppendEmpty().ScopeLogs().AppendEmpty().LogRecords().AppendEmpty().Body().SetStr("runtime rollback word")
 	require.NoError(t, s.WithDBWrite(func(db *sql.DB) error {
-		_, err := db.Exec(`alter table search_postings rename to held_search_postings;
-		create table search_postings(owner_id bigint check(owner_id<0),path_id bigint,value_id bigint)`)
+		_, err := db.Exec(`alter table search_token_postings rename to held_search_token_postings;
+		create table search_token_postings(signal utinyint,owner_kind utinyint,owner_id bigint check(owner_id<0),token_id bigint)`)
 		return err
 	}))
 	err = s.WithConn(func(c driver.Conn) error { return logs.Ingest(t.Context(), c, data) })
 	require.ErrorContains(t, err, "CHECK constraint failed")
 	require.NoError(t, s.WithDBRead(func(db *sql.DB) error {
-		for _, table := range []string{"logs", "search_owners", "search_paths", "search_values", "search_postings"} {
+		for _, table := range []string{"logs", "search_owners", "search_paths", "search_values", "search_postings", "search_tokens", "search_token_postings"} {
 			var count int
 			require.NoError(t, db.QueryRow(`select count(*) from `+table).Scan(&count))
 			require.Zero(t, count, table)
@@ -335,7 +342,7 @@ func TestCatalogueNewOwnerCTERuntimeFailureRollsBackEveryWrite(t *testing.T) {
 		return nil
 	}))
 	require.NoError(t, s.WithDBWrite(func(db *sql.DB) error {
-		_, err := db.Exec(`drop table search_postings;alter table held_search_postings rename to search_postings`)
+		_, err := db.Exec(`drop table search_token_postings;alter table held_search_token_postings rename to search_token_postings`)
 		return err
 	}))
 	for i := 0; i < 2; i++ {
@@ -346,6 +353,8 @@ func TestCatalogueNewOwnerCTERuntimeFailureRollsBackEveryWrite(t *testing.T) {
 		var count int
 		require.NoError(t, db.QueryRow(`select count(*) from (select owner_id,path_id,value_id from search_postings group by all having count(*)>1)`).Scan(&count))
 		require.Zero(t, count, "existing shared contexts must not receive duplicate links")
+		require.NoError(t, db.QueryRow(`select count(*) from (select signal,owner_kind,owner_id,token_id from search_token_postings group by all having count(*)>1)`).Scan(&count))
+		require.Zero(t, count, "existing shared contexts must not receive duplicate token postings")
 		require.NoError(t, db.QueryRow(`select count(*) from search_owners where signal=''`).Scan(&count))
 		require.Equal(t, 2, count, "one shared Resource and Scope across accepted transactions")
 		return nil
@@ -588,6 +597,10 @@ func TestMetricMultiRecordAndNegatedSearchBoundaries(t *testing.T) {
 	require.Equal(t, 2, ftsSummaryCount(t, s, "metric", notCrossRecord), "cross-record pair never matches so NOT CONTAINS excludes neither metric")
 	notSameRecord := &search.QueryNode{Type: "text", Query: &search.Query{FieldOperator: "NOT CONTAINS", Value: "first_desc route_one"}}
 	require.Equal(t, 1, ftsSummaryCount(t, s, "metric", notSameRecord))
+	quotedCrossOwner := &search.QueryNode{Type: "text", Query: &search.Query{FieldOperator: "CONTAINS", Value: `"first_desc route_one"`}}
+	require.Zero(t, ftsSummaryCount(t, s, "metric", quotedCrossOwner), "quoted multi-word text requires same owner_id")
+	unquotedCrossOwner := &search.QueryNode{Type: "text", Query: &search.Query{FieldOperator: "CONTAINS", Value: "first_desc route_one"}}
+	require.Equal(t, 1, ftsSummaryCount(t, s, "metric", unquotedCrossOwner), "unquoted multi-word text preserves candidate scope")
 	blankText := &search.QueryNode{Type: "text", Query: &search.Query{FieldOperator: "CONTAINS", Value: "   "}}
 	require.Zero(t, ftsSummaryCount(t, s, "metric", blankText))
 }

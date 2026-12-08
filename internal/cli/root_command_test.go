@@ -49,7 +49,13 @@ func TestCommandHelpSnapshotsGolden(t *testing.T) {
 				},
 			}, tc.args...)
 			require.NoError(t, err)
-			assertGolden(t, "help_"+tc.name, out)
+			if tc.name == "root" && cliEvalsBuilt {
+				assert.Contains(t, out, "evals")
+				assert.Contains(t, out, "eval ")
+				assert.Contains(t, out, "COMMANDS")
+			} else {
+				assertGolden(t, "help_"+tc.name, out)
+			}
 			assert.False(t, started)
 		})
 	}
@@ -365,7 +371,11 @@ func TestRootExposesOnlyViewerCommandsAndFlags(t *testing.T) {
 			names = append(names, child.Name())
 		}
 	}
-	assert.Equal(t, []string{"attributes", "export", "import", "log", "logs", "metric", "metrics", "query", "services", "settings", "skills", "span", "trace", "traces"}, names)
+	wantNames := []string{"attributes", "export", "import", "log", "logs", "metric", "metrics", "query", "services", "settings", "skills", "span", "trace", "traces"}
+	if cliEvalsBuilt {
+		wantNames = []string{"attributes", "eval", "evals", "export", "import", "log", "logs", "metric", "metrics", "query", "services", "settings", "skills", "span", "trace", "traces"}
+	}
+	assert.Equal(t, wantNames, names)
 	for _, forbidden := range []string{"config", "set", "feature-gates"} {
 		assert.Nil(t, cmd.Flags().Lookup(forbidden))
 	}
@@ -487,6 +497,8 @@ func TestSubcommandDefaultEndpointFromSavedSettings(t *testing.T) {
 					body = `{"jsonrpc":"2.0","id":1,"result":{"trace":{"traceID":"0123456789abcdef0123456789abcdef","spanCount":0,"logCount":0,"startTime":"0","durationNs":"0"},"spans":[],"logs":[]}}`
 				case "getSpan":
 					body = `{"jsonrpc":"2.0","id":1,"result":{"status":"notFound","spanID":"000000000000002a"}}`
+				case "getEvalRunView":
+					body = `{"jsonrpc":"2.0","id":1,"result":{"run":{"id":"018f0000-0000-7000-8000-000000000001","evaluation":"ev","name":"nm","source":"src","observedTimestamp":"1","caseCount":0,"resultCount":0,"passedCount":0,"failedCount":0,"errorCount":0,"hasPassRule":false,"hasError":false,"toolCallCount":0,"hasToolError":false,"summaryGrades":[]},"comparableRunIDs":[],"graders":[],"cases":[],"results":[],"grades":[],"steps":[]}}`
 				default:
 					body = `{"jsonrpc":"2.0","id":1,"result":[]}`
 				}
@@ -516,6 +528,9 @@ func TestSubcommandDefaultEndpointFromSavedSettings(t *testing.T) {
 		{"export", "trace", "0123456789abcdef0123456789abcdef"},
 		{"import", importFile},
 		{"settings"},
+	}
+	if cliEvalsBuilt {
+		subcommands = append(subcommands, []string{"evals"}, []string{"eval", "018f0000-0000-7000-8000-000000000001"})
 	}
 
 	t.Run("saved host and browserPort apply when --endpoint is omitted", func(t *testing.T) {

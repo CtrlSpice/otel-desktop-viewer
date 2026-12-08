@@ -134,7 +134,7 @@ export async function callRPC<T>(
 export async function callAppAPI<T>(
   path: string,
   options: {
-    method?: 'GET' | 'POST' | 'PUT'
+    method?: 'GET' | 'POST' | 'PUT' | 'DELETE'
     body?: string
     signal?: AbortSignal
   } = {}
