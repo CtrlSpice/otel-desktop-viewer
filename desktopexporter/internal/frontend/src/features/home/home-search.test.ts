@@ -98,7 +98,7 @@ describe('cross-signal Home queries', () => {
     'search("  exact spacing  ")',
     'body NOT REGEXP "healthcheck"',
     'search("checkout") AND resource.attributes["service.name"]::VARCHAR = "api"',
-    'search("a\\\"b\\\\c") OR severityNumber >= 17',
+    'search("a\\"b\\\\c") OR severityNumber >= 17',
     'span.attributes["exact"]::BIGINT IN (9007199254740993, -9223372036854775808)',
     'resource.attributes["service.namespace"]::VARCHAR IS NULL',
     'duration > 1.5s',

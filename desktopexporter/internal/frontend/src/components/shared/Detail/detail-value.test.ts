@@ -183,7 +183,7 @@ describe('detail value formatting', () => {
 
   it.each([
     '{message: "checkout: ready, now", paid: true, total: 49.95, … (+1 fields)}',
-    '["line\\n\\\"quoted", object (3 fields), array (2 items), … (+2 items)]',
+    '["line\\n\\"quoted", object (3 fields), array (2 items), … (+2 items)]',
     '{sequence: 9223372036854775807, zero: -0, empty: null}',
     '{odd key: "<script>not HTML</script>", nested: object (2 fields)}',
   ])('colours compact previews without changing their text: %s', text => {
@@ -279,7 +279,7 @@ describe('detail value formatting', () => {
     const source = String.raw` {"z":9007199254740993,"z":-0,"a":[1.2300e+40,{},[],"x\n\"y"],"ok":true} `
     const tokens = jsonContainerTokens(source)!
     expect(tokens.map(token => token.text).join('')).toBe(
-      '{\n  "z": 9007199254740993,\n  "z": -0,\n  "a": [\n    1.2300e+40,\n    {},\n    [],\n    "x\\n\\\"y"\n  ],\n  "ok": true\n}'
+      '{\n  "z": 9007199254740993,\n  "z": -0,\n  "a": [\n    1.2300e+40,\n    {},\n    [],\n    "x\\n\\"y"\n  ],\n  "ok": true\n}'
     )
     expect(
       tokens.filter(token => token.kind === 'key').map(token => token.text)
