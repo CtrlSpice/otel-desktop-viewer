@@ -2,9 +2,16 @@
   import { tick, untrack } from 'svelte'
   import { SvelteSet } from 'svelte/reactivity'
   import { HugeiconsIcon } from '@hugeicons/svelte'
-  import { UnfoldLessIcon, UnfoldMoreIcon } from '@hugeicons/core-free-icons'
+  import {
+    FilterIcon,
+    UnfoldLessIcon,
+    UnfoldMoreIcon,
+  } from '@hugeicons/core-free-icons'
   import PaneHeader from '@/components/shared/Layout/WorkspaceHeader.svelte'
   import ErrorNavigationBadge from '@/components/shared/Cards/ErrorNavigationBadge.svelte'
+  import FieldGroup from '@/components/shared/Detail/FieldGroup.svelte'
+  import FilterOption from '@/components/shared/Toolbar/FilterOption.svelte'
+  import FilterPopover from '@/components/shared/Toolbar/FilterPopover.svelte'
   import ResizableTable, {
     type ResizableTableColumn,
   } from '@/components/shared/Tables/ResizableTable.svelte'
@@ -20,16 +27,25 @@
     evalRunDisplayName,
     resolveRunCurrencyMode,
   } from './eval-format'
+  import StepsBarcode from './StepsBarcode.svelte'
+  import type { EvalStepJumpRequest } from './eval-steps'
+  import { floatingTooltip } from './floating-tooltip'
+  import './eval-steps.css'
   import {
     buildEvalColumnCatalog,
     buildEvalTreeRows,
+    caseCouldHaveRetryLoop,
+    caseHasRetryLoop,
     columnOptionsForPicker,
     computeEvalRunFooterTotals,
     defaultEvalTreeSort,
+    EMPTY_TEXT_CELL,
+    expandableLoopKeys,
     expandableTreeKeys,
     isFailedTestCase,
     resultStepCount,
     sortEvalCases,
+    type EvalFooterTotals,
     type EvalGraderCell,
     type EvalTextCell,
     type EvalTreeColumnDef,
@@ -37,20 +53,26 @@
     type EvalTreeSort,
   } from './eval-tree'
 
+  type EvalCaseFilterMode = 'all' | 'failed' | 'loops'
+
   type Props = {
     run: EvalRunDetail
     selectedRowID?: string | null
+    runColor?: string
     onRequestCaseSteps?: (runID: string, caseID: string) => void
     onExpandAllSteps?: (runID: string, caseIDs: readonly string[]) => void
     onCollapseAllSteps?: () => void
+    onSelectStepRange?: (jump: EvalStepJumpRequest) => void
   }
 
   let {
     run: incomingRun,
     selectedRowID = $bindable<string | null>(null),
+    runColor = 'var(--color-primary)',
     onRequestCaseSteps,
     onExpandAllSteps,
     onCollapseAllSteps,
+    onSelectStepRange,
   }: Props = $props()
 
   // Retain the last valid run across outgoing branch teardown when the
@@ -64,8 +86,12 @@
   let hostEl = $state<HTMLDivElement | null>(null)
   let userSort = $state<EvalTreeSort | null>(null)
   let lastRunID = $state<string | null>(null)
+  let caseFilter = $state<EvalCaseFilterMode>('all')
+  let pendingExpandAllLoops = $state(false)
+  let stepJumpSeq = 0
 
   const collapsedKeys = new SvelteSet<string>()
+  const expandedLoopKeys = new SvelteSet<string>()
   const disabledDefaultColumnIDs = new SvelteSet<string>()
   const enabledOptionalColumnIDs = new SvelteSet<string>()
 
@@ -93,7 +119,10 @@
     if (run.id !== lastRunID) {
       lastRunID = run.id
       userSort = null
+      caseFilter = 'all'
+      pendingExpandAllLoops = false
       collapsedKeys.clear()
+      expandedLoopKeys.clear()
       if (countRunStepRows(run) > AUTO_COLLAPSE_STEP_THRESHOLD) {
         for (const key of expandableTreeKeys(run)) {
           collapsedKeys.add(key)
@@ -125,6 +154,16 @@
     }
   })
 
+  $effect.pre(() => {
+    if (!pendingExpandAllLoops) return
+    const loadedLoops = expandableLoopKeys(run.cases)
+    untrack(() => {
+      for (const key of loadedLoops) {
+        expandedLoopKeys.add(key)
+      }
+    })
+  })
+
   let primaryGraderName = $derived(run.graders[0] ?? null)
   let currencyMode = $derived(resolveRunCurrencyMode(run))
   let catalog = $derived(buildEvalColumnCatalog(run, currencyMode))
@@ -133,6 +172,7 @@
   function isDefaultColumn(col: EvalTreeColumnDef): boolean {
     if (col.kind === 'metadata') return false
     if (col.kind === 'grader') return col.key === primaryGraderName
+    if (col.kind === 'cost' && col.count === 0) return false
     return true
   }
 
@@ -154,8 +194,8 @@
     {
       id: 'case',
       label: 'Test case',
-      min: 134,
-      width: 180,
+      min: 130,
+      width: 184,
     },
     ...activeColumns.map(col => ({
       id: col.id,
@@ -181,8 +221,53 @@
     sortEvalCases(run.cases, effectiveSort, primaryGraderName)
   )
 
+  let failedCaseIDs = $derived(
+    sortedCases.flatMap(tc =>
+      isFailedTestCase(tc, primaryGraderName) ? [tc.id] : []
+    )
+  )
+  let failedCaseSet = $derived(new Set(failedCaseIDs))
+
+  let retryLoopCaseIDs = $derived(
+    sortedCases.flatMap(tc => (caseHasRetryLoop(tc) ? [tc.id] : []))
+  )
+  let retryLoopCaseSet = $derived(new Set(retryLoopCaseIDs))
+
+  let unhydratedLoopCandidateIDs = $derived(
+    sortedCases.flatMap(tc =>
+      caseCouldHaveRetryLoop(tc) &&
+      !retryLoopCaseSet.has(tc.id) &&
+      tc.results.some(res => res.steps.length === 0)
+        ? [tc.id]
+        : []
+    )
+  )
+
+  function ensureLoopCandidatesHydrated() {
+    if (unhydratedLoopCandidateIDs.length > 0) {
+      onExpandAllSteps?.(run.id, unhydratedLoopCandidateIDs)
+    }
+  }
+
+  let visibleCases = $derived.by(() => {
+    if (caseFilter === 'failed') {
+      return sortedCases.filter(tc => failedCaseSet.has(tc.id))
+    }
+    if (caseFilter === 'loops') {
+      return sortedCases.filter(tc => retryLoopCaseSet.has(tc.id))
+    }
+    return sortedCases
+  })
+  let visibleCaseSet = $derived(new Set(visibleCases.map(tc => tc.id)))
+
   let rows = $derived(
-    buildEvalTreeRows(run, sortedCases, collapsedKeys, currencyMode)
+    buildEvalTreeRows(
+      run,
+      visibleCases,
+      collapsedKeys,
+      expandedLoopKeys,
+      currencyMode
+    )
   )
 
   let anyCaseHasChildren = $derived(
@@ -199,17 +284,32 @@
   )
 
   let expandableKeys = $derived(expandableTreeKeys(run))
-  let totals = $derived(computeEvalRunFooterTotals(run, currencyMode))
+  let totals = $derived.by<EvalFooterTotals>(() => {
+    if (caseFilter !== 'all') {
+      if (visibleCases.length === 0 && run.cases.length > 0) {
+        return {
+          caseCount: 0,
+          graderCells: {},
+          durationText: '',
+          toolsCell: EMPTY_TEXT_CELL,
+          tokensText: '',
+          costText: '',
+        }
+      }
+      return computeEvalRunFooterTotals(
+        {
+          ...run,
+          cases: visibleCases,
+          hasError: visibleCases.some(tc => tc.hasError),
+        },
+        currencyMode
+      )
+    }
+    return computeEvalRunFooterTotals(run, currencyMode)
+  })
 
   let headerSubmeta = $derived(evalHeaderSubmeta(run))
   let displayName = $derived(evalRunDisplayName(run))
-
-  let failedCaseIDs = $derived(
-    sortedCases.flatMap(tc =>
-      isFailedTestCase(tc, primaryGraderName) ? [tc.id] : []
-    )
-  )
-  let failedCaseSet = $derived(new Set(failedCaseIDs))
 
   let selectedCaseID = $derived.by<string | null>(() => {
     if (!selectedRowID) return null
@@ -274,6 +374,15 @@
   }
 
   function toggleCollapse(key: string) {
+    if (key.includes(':loop:')) {
+      pendingExpandAllLoops = false
+      if (expandedLoopKeys.has(key)) {
+        expandedLoopKeys.delete(key)
+      } else {
+        expandedLoopKeys.add(key)
+      }
+      return
+    }
     if (collapsedKeys.has(key)) {
       collapsedKeys.delete(key)
       if (key.startsWith('case:')) {
@@ -291,12 +400,18 @@
 
   function setAllCollapsed(collapse: boolean) {
     collapsedKeys.clear()
+    expandedLoopKeys.clear()
     if (collapse) {
+      pendingExpandAllLoops = false
       for (const key of expandableKeys) {
         collapsedKeys.add(key)
       }
       onCollapseAllSteps?.()
       return
+    }
+    pendingExpandAllLoops = true
+    for (const key of expandableLoopKeys(run.cases)) {
+      expandedLoopKeys.add(key)
     }
     const missingCaseIDs = sortedCases
       .filter(tc => caseNeedsStepHydration(tc.id))
@@ -307,6 +422,9 @@
   }
 
   async function selectCaseAndReveal(caseID: string) {
+    if (!visibleCaseSet.has(caseID)) {
+      caseFilter = 'all'
+    }
     const rowID = `case:${caseID}`
     selectedRowID = rowID
     await tick()
@@ -344,6 +462,7 @@
       case 'cost':
         return row.costCell
       case 'grader':
+      case 'steps':
         return undefined
     }
   }
@@ -425,6 +544,73 @@
     {/snippet}
 
     {#snippet metaRight()}
+      <FilterPopover
+        label="Case filter"
+        tooltip="Filter cases"
+        popoverClass="filter-popover--choices"
+        compact
+        showHeader={false}
+        showCount
+        count={caseFilter === 'all' ? 0 : 1}
+        onOpenChange={open => {
+          if (open) ensureLoopCandidatesHydrated()
+        }}
+      >
+        {#snippet icon()}
+          <HugeiconsIcon
+            icon={FilterIcon}
+            size={16}
+            strokeWidth={1.5}
+            aria-hidden="true"
+          />
+        {/snippet}
+        {#snippet children(close)}
+          <FieldGroup label="Case filter" bare>
+            <div class="filter-options">
+              <FilterOption
+                label="All cases"
+                selected={caseFilter === 'all'}
+                onclick={() => {
+                  caseFilter = 'all'
+                  close()
+                }}
+              >
+                <span>All cases</span>
+                <span class="tabular-nums text-subtle">
+                  [{run.cases.length}]
+                </span>
+              </FilterOption>
+              <FilterOption
+                label="Failed cases"
+                selected={caseFilter === 'failed'}
+                onclick={() => {
+                  caseFilter = 'failed'
+                  close()
+                }}
+              >
+                <span>Failed cases</span>
+                <span class="tabular-nums text-subtle">
+                  [{failedCaseIDs.length}]
+                </span>
+              </FilterOption>
+              <FilterOption
+                label="Retry loops"
+                selected={caseFilter === 'loops'}
+                onclick={() => {
+                  ensureLoopCandidatesHydrated()
+                  caseFilter = 'loops'
+                  close()
+                }}
+              >
+                <span>Retry loops</span>
+                <span class="tabular-nums text-subtle">
+                  [{retryLoopCaseIDs.length}]
+                </span>
+              </FilterOption>
+            </div>
+          </FieldGroup>
+        {/snippet}
+      </FilterPopover>
       <div
         class="header-icon-controls"
         role="group"
@@ -565,10 +751,29 @@
                   : undefined}
                 titleClass="flex items-center overflow-hidden"
               >
-                <span class="truncate text-base-content">{row.label}</span>
-                {#if row.qualifier}
-                  <span class="ml-2 shrink-0 text-subtle">{row.qualifier}</span>
-                {/if}
+                <span
+                  class="flex min-w-0 flex-1 items-center overflow-hidden"
+                  use:floatingTooltip={row.tooltip}
+                >
+                  <span
+                    class="min-w-0 truncate text-base-content"
+                    class:eval-run-tree__loop-label={row.kind === 'loop'}
+                  >
+                    {row.label}
+                  </span>
+                  {#if row.qualifier}
+                    <span
+                      class="ml-2"
+                      class:shrink-0={row.kind !== 'loop'}
+                      class:eval-run-tree__loop-qual={row.kind === 'loop'}
+                      class:eval-qualifier--error={row.qualifierTone ===
+                        'error'}
+                      class:text-subtle={row.qualifierTone !== 'error'}
+                    >
+                      {row.qualifier}
+                    </span>
+                  {/if}
+                </span>
               </TreeRowIdentity>
             </td>
 
@@ -579,6 +784,35 @@
                     row.graderCells[col.id],
                     row.depth > 0
                   )}
+                </td>
+              {:else if col.kind === 'steps'}
+                <td class="table-cell text-right tabular-nums">
+                  {#if row.stepsBar}
+                    {@const bar = row.stepsBar}
+                    <StepsBarcode
+                      variant="left"
+                      stepCount={bar.stepCount}
+                      maxSteps={bar.maxSteps}
+                      steps={bar.steps}
+                      {runColor}
+                      onSelectSlot={slot => {
+                        selectedRowID = row.id
+                        if (caseNeedsStepHydration(bar.caseID)) {
+                          onRequestCaseSteps?.(run.id, bar.caseID)
+                        }
+                        onSelectStepRange?.({
+                          nonce: ++stepJumpSeq,
+                          runID: run.id,
+                          caseID: bar.caseID,
+                          resultID: bar.resultID,
+                          startIndex: slot.startIndex,
+                          endIndex: slot.endIndex,
+                        })
+                      }}
+                    />
+                  {:else if row.stepsCell.text}
+                    <span class="eval-cell--subtle">{row.stepsCell.text}</span>
+                  {/if}
                 </td>
               {:else}
                 {@const cell = cellForColumn(row, col)}
@@ -591,7 +825,7 @@
                     Boolean(cell?.subtle)}
                 >
                   {#if cell && cell.text}
-                    {#if cell.hasError}
+                    {#if cell.hasError && col.kind !== 'tools'}
                       <span
                         class="inline-flex items-center justify-end gap-1.5"
                       >
@@ -606,6 +840,15 @@
                 </td>
               {/if}
             {/each}
+          </tr>
+        {:else}
+          <tr class="table-row">
+            <td
+              colspan={1 + activeColumns.length}
+              class="p-6 text-sm text-subtle"
+            >
+              No test cases match the current filter.
+            </td>
           </tr>
         {/each}
       {/snippet}
@@ -629,23 +872,15 @@
               <td class="table-cell text-right tabular-nums">
                 {@render renderGraderContent(totals.graderCells[col.id], false)}
               </td>
+            {:else if col.kind === 'steps'}
+              <td class="table-cell"></td>
             {:else if col.kind === 'duration'}
               <td class="table-cell text-right tabular-nums">
                 {totals.durationText}
               </td>
             {:else if col.kind === 'tools'}
               <td class="table-cell text-right tabular-nums">
-                {#if totals.toolsCell.text}
-                  {#if totals.toolsCell.hasError}
-                    <span class="inline-flex items-center justify-end gap-1.5">
-                      <span class="eval-dot eval-dot--fail" aria-hidden="true"
-                      ></span>
-                      <span>{totals.toolsCell.text}</span>
-                    </span>
-                  {:else}
-                    {totals.toolsCell.text}
-                  {/if}
-                {/if}
+                {totals.toolsCell.text}
               </td>
             {:else if col.kind === 'tokens'}
               <td class="table-cell text-right tabular-nums">
@@ -752,6 +987,21 @@
 
   .eval-cell--subtle {
     color: var(--color-subtle);
+  }
+
+  .eval-qualifier--error {
+    color: var(--color-error);
+  }
+
+  .eval-run-tree__loop-label {
+    flex: 0 1 auto;
+    min-width: 2.75rem;
+  }
+
+  .eval-run-tree__loop-qual {
+    @apply min-w-0 truncate;
+    flex: 0 1 auto;
+    min-width: 2.5rem;
   }
 
   .eval-dot {

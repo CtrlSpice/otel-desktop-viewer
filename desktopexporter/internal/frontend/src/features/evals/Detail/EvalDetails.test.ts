@@ -386,7 +386,9 @@ describe('EvalDetails component', () => {
     ).toBeVisible()
 
     // Input DetailBubble starts collapsed, expands on click, and renders no redundant inner input row.
-    const inputSummary = screen.getByText('Input').closest('summary')!
+    const inputSummary = screen
+      .getByText('Input', { selector: 'summary span' })
+      .closest('summary')!
     const inputDetails = inputSummary.closest('details')!
     expect(inputDetails.open).toBe(false)
     await fireEvent.click(inputSummary)
@@ -546,5 +548,288 @@ describe('EvalDetails component', () => {
     ).toHaveAttribute('href', '/traces/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa')
 
     view.unmount()
+  })
+
+  it('renders Steps DetailBubble with Failed/All toggle, 60-slot barcode, and loop selection details', async () => {
+    const run = makeDetailRun()
+    const baseCase = run.cases[0]!
+    const baseRes = baseCase.results[0]!
+    const loopRun: EvalRunDetail = {
+      ...run,
+      cases: [
+        {
+          ...baseCase,
+          results: [
+            {
+              ...baseRes,
+              steps: [
+                ...baseRes.steps,
+                {
+                  ...baseRes.steps[0]!,
+                  id: 'm-2',
+                  ordinal: 2,
+                  kind: 'model',
+                  name: 'gpt-5',
+                },
+                {
+                  ...baseRes.steps[1]!,
+                  id: 't-2',
+                  ordinal: 3,
+                  kind: 'tool',
+                  name: 'kubectl_logs',
+                  hasError: true,
+                  errorMessage: 'pod log stream timed out',
+                },
+                {
+                  ...baseRes.steps[0]!,
+                  id: 'm-3',
+                  ordinal: 4,
+                  kind: 'model',
+                  name: 'gpt-5',
+                },
+                {
+                  ...baseRes.steps[1]!,
+                  id: 't-3',
+                  ordinal: 5,
+                  kind: 'tool',
+                  name: 'kubectl_logs',
+                  hasError: true,
+                  errorMessage: 'pod log stream timed out',
+                },
+              ],
+            },
+          ],
+        },
+      ],
+    }
+
+    const caseSel = resolveEvalSelection(loopRun, 'case:case-1')
+    const view = renderWithContexts(EvalDetails, {
+      selection: caseSel,
+      loading: false,
+    })
+
+    const stepsBubble = screen
+      .getByText('Steps')
+      .closest('.detail-bubble') as HTMLElement
+    expect(
+      within(stepsBubble).getByRole('button', { name: 'Failed [3]' })
+    ).toHaveAttribute('aria-pressed', 'true')
+    expect(within(stepsBubble).getAllByText('kubectl_logs')).toHaveLength(3)
+
+    const loopSel = resolveEvalSelection(
+      loopRun,
+      'case:case-1:res:res-1:loop:st-model'
+    )
+    expect(loopSel?.kind).toBe('loop')
+    if (!loopSel || loopSel.kind !== 'loop')
+      throw new Error('expected loop selection')
+    expect(
+      buildEvalDetailMetadata(loopSel).find(f => f.key === 'Tool calls')?.value
+    ).toBe('3')
+
+    await view.rerender({
+      component: EvalDetails,
+      componentProps: { selection: loopSel, loading: false },
+    })
+    expect(screen.getByText('(retry loop · 3 failed)')).toBeVisible()
+    expect(
+      screen.getByRole('table', { name: 'Retry loop metadata' })
+    ).toBeVisible()
+
+    view.unmount()
+  })
+
+  it('renders single-metric Tokens per step Area chart with Total | Input | Output switch, omits Cost when null, and jumps to clicked steps', async () => {
+    const widthSpy = vi
+      .spyOn(HTMLElement.prototype, 'clientWidth', 'get')
+      .mockReturnValue(360)
+    const heightSpy = vi
+      .spyOn(HTMLElement.prototype, 'clientHeight', 'get')
+      .mockReturnValue(176)
+
+    try {
+      const baseRun = makeDetailRun()
+      const baseCase = baseRun.cases[0]!
+      const baseRes = baseCase.results[0]!
+
+      // 1) Cost-null run (ORCA-Bench shape): shows Total | Input | Output switch, omits Cost and single-run legend.
+      const noCostRun: EvalRunDetail = {
+        ...baseRun,
+        cost: null,
+        costCurrency: null,
+        cases: [
+          {
+            ...baseCase,
+            results: [
+              {
+                ...baseRes,
+                cost: null,
+                costCurrency: null,
+                steps: baseRes.steps.map(st => ({
+                  ...st,
+                  cost: null,
+                  costCurrency: null,
+                })),
+              },
+            ],
+          },
+        ],
+      }
+      const noCostView = renderWithContexts(EvalDetails, {
+        selection: resolveEvalSelection(noCostRun, 'case:case-1'),
+        loading: false,
+      })
+      const bubble = screen
+        .getByText('Tokens per step')
+        .closest('.detail-bubble') as HTMLElement
+      expect(bubble).toBeVisible()
+      const noCostToggle = within(bubble).getByRole('group', {
+        name: 'Step chart metric',
+      })
+      expect(
+        within(noCostToggle).getByRole('button', { name: 'Total' })
+      ).toHaveAttribute('aria-pressed', 'true')
+      expect(
+        within(noCostToggle).getByRole('button', { name: 'Input' })
+      ).toHaveAttribute('aria-pressed', 'false')
+      expect(
+        within(noCostToggle).getByRole('button', { name: 'Output' })
+      ).toHaveAttribute('aria-pressed', 'false')
+      expect(
+        within(noCostToggle).queryByRole('button', { name: 'Cost' })
+      ).toBeNull()
+      // Duplicate Input tokens / Output tokens legend is removed in single-run mode.
+      expect(within(bubble).queryByText('Input tokens')).toBeNull()
+      expect(within(bubble).queryByText('Output tokens')).toBeNull()
+      // Uncluttered chart renders zero permanent beaded circle markers before selection.
+      expect(bubble.querySelectorAll('circle')).toHaveLength(0)
+
+      await fireEvent.click(
+        within(noCostToggle).getByRole('button', { name: 'Output' })
+      )
+      expect(
+        within(noCostToggle).getByRole('button', { name: 'Output' })
+      ).toHaveAttribute('aria-pressed', 'true')
+      noCostView.unmount()
+
+      // 1b) Single-metric-only run (only totalTokens stored): omits segmented switch completely.
+      const totalOnlyRun: EvalRunDetail = {
+        ...noCostRun,
+        cases: [
+          {
+            ...baseCase,
+            results: [
+              {
+                ...baseRes,
+                cost: null,
+                costCurrency: null,
+                steps: baseRes.steps.map(st => ({
+                  ...st,
+                  inputTokens: null,
+                  outputTokens: null,
+                  cost: null,
+                  costCurrency: null,
+                })),
+              },
+            ],
+          },
+        ],
+      }
+      const totalOnlyView = renderWithContexts(EvalDetails, {
+        selection: resolveEvalSelection(totalOnlyRun, 'case:case-1'),
+        loading: false,
+      })
+      expect(
+        screen.queryByRole('group', { name: 'Step chart metric' })
+      ).toBeNull()
+      totalOnlyView.unmount()
+
+      // 2) Run with stored cost: renders Total | Input | Output | Cost toggle, switches chart title, and clicking plot jumps to Steps.
+      const withCostView = renderWithContexts(EvalDetails, {
+        selection: resolveEvalSelection(baseRun, 'case:case-1'),
+        loading: false,
+      })
+      const metricToggle = screen.getByRole('group', {
+        name: 'Step chart metric',
+      })
+      expect(
+        within(metricToggle).getByRole('button', { name: 'Total' })
+      ).toHaveAttribute('aria-pressed', 'true')
+
+      await fireEvent.click(
+        within(metricToggle).getByRole('button', { name: 'Cost' })
+      )
+      expect(screen.getByText('Cost per step')).toBeVisible()
+
+      const costBubble = screen
+        .getByText('Cost per step')
+        .closest<HTMLElement>('.detail-bubble')!
+      expect(costBubble.querySelectorAll('circle')).toHaveLength(0)
+
+      const plotRoot = costBubble.querySelector('.lc-root-container')!
+      expect(plotRoot).not.toBeNull()
+      // st-model is step 1 of 2 (xDomain [1, 2] -> xScale(1) = 0 -> clientX ~ padding.left = 36).
+      await fireEvent.click(plotRoot, { clientX: 40, clientY: 26 })
+
+      const stepsBubble = screen
+        .getByText('Steps')
+        .closest<HTMLElement>('.detail-bubble')!
+      await waitFor(() => {
+        expect(
+          within(stepsBubble).getByRole('button', { name: 'All' })
+        ).toHaveAttribute('aria-pressed', 'true')
+        const selectedRow = stepsBubble.querySelector(
+          '[data-step-row-key="run-1:res-1:0"]'
+        )
+        expect(selectedRow).toHaveClass('step-row--selected')
+        expect(
+          costBubble.querySelector('circle[data-step-point="run-1:st-model"]')
+        ).not.toBeNull()
+      })
+
+      // Focusing keyboard surface shows step readout and Enter jumps cleanly
+      const keyboardSurface = screen.getByRole('application', {
+        name: 'Cost per step chart',
+      })
+      await fireEvent.focus(keyboardSurface)
+      expect(
+        keyboardSurface.querySelector('.chart-keyboard-readout')?.textContent
+      ).toContain('Step 1 · gpt-5')
+      await fireEvent.keyDown(keyboardSurface, { key: 'Enter' })
+
+      withCostView.unmount()
+
+      // 3) Case whose steps have no stored tokens or cost: omits chart bubble entirely.
+      const noMetricsRun: EvalRunDetail = {
+        ...noCostRun,
+        cases: [
+          {
+            ...baseCase,
+            results: [
+              {
+                ...baseRes,
+                steps: [
+                  {
+                    ...baseRes.steps[1]!,
+                    id: 'only-tool',
+                  },
+                ],
+              },
+            ],
+          },
+        ],
+      }
+      const noMetricsView = renderWithContexts(EvalDetails, {
+        selection: resolveEvalSelection(noMetricsRun, 'case:case-1'),
+        loading: false,
+      })
+      expect(screen.queryByText('Tokens per step')).toBeNull()
+      expect(screen.queryByText('Cost per step')).toBeNull()
+      noMetricsView.unmount()
+    } finally {
+      widthSpy.mockRestore()
+      heightSpy.mockRestore()
+    }
   })
 })

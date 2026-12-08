@@ -12,6 +12,7 @@
   import ValueCopyButton from '@/components/shared/ValueCopyButton.svelte'
   import DetailBubble from '@/components/shared/Detail/DetailBubble.svelte'
   import DetailProperty from '@/components/shared/Detail/DetailProperty.svelte'
+  import ExpandableValue from '@/components/shared/Detail/ExpandableValue.svelte'
   import AttributeValueView from '@/components/shared/Detail/AttributeValue.svelte'
   import GraphColorPicker from '@/components/shared/Visuals/GraphColorPicker.svelte'
   import {
@@ -22,12 +23,19 @@
   import { isPlainLeftClick, itemHref, navigateToItem } from '@/route'
   import { detailPanel } from '@/state/detail-panel.svelte'
   import { themeSignal } from '@/state/theme.svelte'
+  import type { EvalStepDetail } from '@/types/eval-types'
   import {
     evalRunDisplayName,
     evalRunDisplayNames,
     evalRunModelQualifier,
     formatCompareRunTitle,
   } from '../eval-format'
+  import { isEvalStepFailed, type EvalStepJumpRequest } from '../eval-steps'
+  import EvalStepsBubble, {
+    type EvalStepsBubbleGroup,
+  } from './EvalStepsBubble.svelte'
+  import EvalStepMetricsBubble from './EvalStepMetricsBubble.svelte'
+  import type { EvalStepChartGroupInput } from './eval-step-chart'
   import {
     EVAL_COLOR_SCOPE,
     defaultEvalRunColor,
@@ -55,6 +63,9 @@
     loading?: boolean
     error?: string | null
     showRunBackdrops?: boolean
+    stepJumpRequest?: EvalStepJumpRequest | null
+    hydratedStepPayloads?: ReadonlyMap<string, EvalStepDetail>
+    onRequestStepDetail?: (runID: string, stepID: string) => void
   }
 
   let {
@@ -64,6 +75,9 @@
     loading = false,
     error = null,
     showRunBackdrops = $bindable(true),
+    stepJumpRequest = null,
+    hydratedStepPayloads,
+    onRequestStepDetail,
   }: Props = $props()
 
   // Retain the last valid compared case across refreshes so Copy and Download
@@ -209,37 +223,83 @@
     }
   })
 
-  let stepGroups = $derived.by(() => {
+  let mergedJumpSeq = 0
+  let lastExternalJump = $state.raw<EvalStepJumpRequest | null>(null)
+  let effectiveStepJump = $state.raw<EvalStepJumpRequest | null>(null)
+  let activeChartStep = $state.raw<{
+    readonly groupKey: string
+    readonly stepIndex: number
+  } | null>(null)
+
+  $effect.pre(() => {
+    if (stepJumpRequest && stepJumpRequest !== lastExternalJump) {
+      lastExternalJump = stepJumpRequest
+      effectiveStepJump = { ...stepJumpRequest, nonce: ++mergedJumpSeq }
+    }
+  })
+
+  function handleChartStepSelect(jump: EvalStepJumpRequest) {
+    effectiveStepJump = { ...jump, nonce: ++mergedJumpSeq }
+  }
+
+  let stepChartGroups = $derived.by((): EvalStepChartGroupInput[] => {
     const current = displayedState
     if (!current) return []
-    const groups: {
-      readonly runID: string
-      readonly name: string
-      readonly modelLabel: string | null
-      readonly isBase: boolean
-      readonly entry: EvalCompareCaseEntry
-    }[] = []
+    const out: EvalStepChartGroupInput[] = []
     for (const run of current.model.runs) {
       const entry = current.row.entriesByRunID.get(run.id)
       if (!entry || entry.steps.length === 0) continue
-      groups.push({
+      out.push({
         runID: run.id,
+        caseID: entry.evalCase.id,
+        resultID: entry.steps[0]?.resultID ?? null,
+        groupKey: `${current.row.caseID}:${run.id}`,
         name: labelForRun(run),
         modelLabel: evalRunModelQualifier(run),
         isBase: run.id === current.model.baseRun.id,
-        entry,
+        color: colorForRun(run.id),
+        currency: entry.costCurrency ?? run.costCurrency,
+        steps: entry.steps.map(item => item.step),
+      })
+    }
+    return out
+  })
+
+  let stepsBubbleGroups = $derived.by((): EvalStepsBubbleGroup[] => {
+    const current = displayedState
+    if (!current) return []
+    const groups: EvalStepsBubbleGroup[] = []
+    for (const run of current.model.runs) {
+      const entry = current.row.entriesByRunID.get(run.id)
+      if (!entry) continue
+      const count = Math.max(entry.stepCount, entry.steps.length)
+      if (count === 0) continue
+      const rawSteps = entry.steps.map(item => item.step)
+      let errCount = 0
+      if (rawSteps.length > 0) {
+        for (const st of rawSteps) {
+          if (isEvalStepFailed(st)) errCount++
+        }
+      } else if (entry.hasToolError) {
+        errCount = 1
+      }
+      groups.push({
+        runID: run.id,
+        caseID: entry.evalCase.id,
+        compareCaseID: current.row.caseID,
+        groupKey: `${current.row.caseID}:${run.id}`,
+        name: labelForRun(run),
+        modelLabel: evalRunModelQualifier(run),
+        isBase: run.id === current.model.baseRun.id,
+        color: colorForRun(run.id),
+        allowColorPick: true,
+        stepCount: count,
+        errorCount: errCount,
+        steps: rawSteps,
       })
     }
     return groups
   })
-
-  let totalStepsCount = $derived(
-    stepGroups.reduce((sum, g) => sum + g.entry.steps.length, 0)
-  )
-
-  let totalStepErrorsCount = $derived(
-    stepGroups.reduce((sum, g) => sum + g.entry.stepErrorCount, 0)
-  )
 
   type MetricComparisonRow = {
     readonly runID: string
@@ -368,6 +428,24 @@
     navigateToItem('traces', traceID, 'push')
   }
 </script>
+
+{#snippet renderCompareCardTitle(
+  name: string,
+  modelLabel: string | null,
+  isBase: boolean,
+  className: string
+)}
+  <span
+    class={className}
+    title={formatCompareRunTitle(name, modelLabel, isBase)}
+  >
+    <span class="min-w-0 truncate">{name}</span>{#if isBase}<span
+        class="shrink-0 text-secondary"
+      >
+        · base
+      </span>{/if}
+  </span>
+{/snippet}
 
 {#snippet renderCompareRunLabel(
   name: string,
@@ -525,7 +603,7 @@
                         color={colorForRun(run.id)}
                         compact
                       />
-                      {@render renderCompareRunLabel(
+                      {@render renderCompareCardTitle(
                         runLabel,
                         modelLabel,
                         isBase,
@@ -537,11 +615,6 @@
                             {entry ? 'No grade' : 'Not in run'}
                           </span>
                         {:else}
-                          {#if !isBase && delta}
-                            <span class="delta-badge delta-badge--{delta.tone}">
-                              {delta.text}
-                            </span>
-                          {/if}
                           <span class="compare-verdict__score">
                             {#if cell.dot !== 'none'}
                               <span
@@ -558,6 +631,20 @@
                         {/if}
                       </span>
                     </div>
+                    {#if modelLabel || (!isBase && delta)}
+                      <div class="compare-card-sub">
+                        {#if modelLabel}
+                          <span class="min-w-0 truncate">{modelLabel}</span>
+                        {:else}
+                          <span></span>
+                        {/if}
+                        {#if !isBase && delta}
+                          <span class="delta-badge delta-badge--{delta.tone}">
+                            {delta.text}
+                          </span>
+                        {/if}
+                      </div>
+                    {/if}
                     {#if explanation}
                       <p class="grade-explanation">{explanation}</p>
                     {/if}
@@ -594,7 +681,7 @@
                     color={colorForRun(errRun.runID)}
                     compact
                   />
-                  {@render renderCompareRunLabel(
+                  {@render renderCompareCardTitle(
                     errRun.name,
                     errRun.modelLabel,
                     errRun.isBase,
@@ -610,11 +697,22 @@
                     />
                   </div>
                 </div>
+                {#if errRun.modelLabel}
+                  <div class="compare-card-sub">
+                    <span class="min-w-0 truncate">{errRun.modelLabel}</span>
+                  </div>
+                {/if}
                 {#each errRun.messages as msg, idx (`${errRun.runID}-${idx}`)}
                   <div class="compare-error-row__body">
                     <span class="compare-error-row__dot" aria-hidden="true"
                     ></span>
-                    <span class="compare-error-row__msg">{msg}</span>
+                    <div class="compare-error-row__msg">
+                      <ExpandableValue
+                        value={msg}
+                        identity={`${errRun.runID}:${active.row.caseID}:err:${idx}:${msg}`}
+                        valueClass="text-sm text-base-content whitespace-pre-wrap"
+                      />
+                    </div>
                   </div>
                 {/each}
               </div>
@@ -661,7 +759,7 @@
                     color={colorForRun(item.runID)}
                     compact
                   />
-                  {@render renderCompareRunLabel(
+                  {@render renderCompareCardTitle(
                     item.name,
                     item.modelLabel,
                     item.isBase,
@@ -677,6 +775,11 @@
                     />
                   </div>
                 </div>
+                {#if item.modelLabel}
+                  <div class="compare-card-sub">
+                    <span class="min-w-0 truncate">{item.modelLabel}</span>
+                  </div>
+                {/if}
                 <div class="stacked-output-card__body">
                   {#each item.entry.outputs as outItem (outItem.id)}
                     {#if outItem.qualifier}
@@ -711,74 +814,25 @@
       {/if}
 
       <div class="eval-compare-details__bubble">
-        <DetailBubble
-          label="Steps"
-          initialOpen={false}
-          disabled={totalStepsCount === 0}
-        >
-          {#snippet trailing()}
-            {#if totalStepErrorsCount > 0}
-              <span class="badge-count inline-flex items-center gap-1.5">
-                <span class="eval-dot eval-dot--fail" aria-hidden="true"></span>
-                <span>[{totalStepErrorsCount} err]</span>
-              </span>
-            {/if}
-          {/snippet}
+        <EvalStepsBubble
+          groups={stepsBubbleGroups}
+          resetKey={active.row.caseID}
+          jumpRequest={effectiveStepJump}
+          {hydratedStepPayloads}
+          {onRequestStepDetail}
+          onSelectedStepChange={step => {
+            activeChartStep = step
+          }}
+        />
+      </div>
 
-          <div class="steps-groups">
-            {#each stepGroups as group (group.runID)}
-              <div class="steps-run-group">
-                <div class="steps-run-group__head">
-                  <GraphColorPicker
-                    scope={EVAL_COLOR_SCOPE}
-                    identity={group.runID}
-                    label={`Colour for ${group.name}`}
-                    color={colorForRun(group.runID)}
-                    compact
-                  />
-                  {@render renderCompareRunLabel(
-                    group.name,
-                    group.modelLabel,
-                    group.isBase,
-                    'steps-run-group__name'
-                  )}
-                  <span class="steps-run-group__count">
-                    [{group.entry.steps.length}]
-                  </span>
-                </div>
-                <div class="steps-run-group__rows">
-                  {#each group.entry.steps as step (step.id)}
-                    <div class="step-row">
-                      <div class="step-row__main">
-                        {#if step.hasError}
-                          <span
-                            class="eval-dot eval-dot--fail"
-                            aria-label="Step error"
-                          ></span>
-                        {/if}
-                        {#if step.repeatLabel}
-                          <span class="step-row__kind">{step.repeatLabel}</span>
-                        {/if}
-                        <span class="step-row__name">{step.name}</span>
-                        {#if step.kind}
-                          <span class="step-row__kind">{step.kind}</span>
-                        {/if}
-                        {#if step.durationText}
-                          <span class="step-row__duration">
-                            {step.durationText}
-                          </span>
-                        {/if}
-                      </div>
-                      {#if step.errorMessage}
-                        <div class="step-row__error">{step.errorMessage}</div>
-                      {/if}
-                    </div>
-                  {/each}
-                </div>
-              </div>
-            {/each}
-          </div>
-        </DetailBubble>
+      <div class="eval-compare-details__bubble">
+        <EvalStepMetricsBubble
+          groups={stepChartGroups}
+          resetKey={active.row.caseID}
+          selectedStep={activeChartStep}
+          onSelectStep={handleChartStepSelect}
+        />
       </div>
 
       <div class="eval-compare-details__bubble">
@@ -1017,11 +1071,24 @@
   }
 
   .compare-grade-head {
-    @apply flex min-w-0 items-center gap-1.5 tabular-nums;
+    @apply flex min-w-0 items-center gap-2 tabular-nums;
+  }
+
+  .compare-grade-head :global(.series-colour-edit--compact),
+  .compare-error-row__head :global(.series-colour-edit--compact),
+  .stacked-output-card__head :global(.series-colour-edit--compact) {
+    margin-left: -0.5rem;
+    margin-right: -0.5rem;
+  }
+
+  .compare-card-sub {
+    @apply flex min-w-0 items-center justify-between gap-2 text-xs;
+    padding-left: 1rem;
+    color: var(--color-subtle);
   }
 
   .compare-run-name {
-    @apply inline-flex min-w-0 items-center gap-1 text-sm text-base-content;
+    @apply inline-flex min-w-0 flex-1 items-center gap-1.5 text-sm text-base-content;
   }
 
   .compare-verdict {
@@ -1034,6 +1101,7 @@
 
   .grade-explanation {
     @apply m-0 text-sm;
+    padding-left: 1rem;
     color: var(--color-subtle);
     line-height: 1.45;
     white-space: pre-wrap;
@@ -1057,11 +1125,11 @@
   }
 
   .compare-error-row__head {
-    @apply flex min-w-0 items-center gap-1.5;
+    @apply flex min-w-0 items-center gap-2;
   }
 
   .compare-error-row__name {
-    @apply inline-flex min-w-0 items-center gap-1 text-sm text-base-content;
+    @apply inline-flex min-w-0 flex-1 items-center gap-1.5 text-sm text-base-content;
   }
 
   .compare-error-row__copy {
@@ -1090,10 +1158,8 @@
   }
 
   .compare-error-row__msg {
-    @apply text-sm text-base-content;
+    @apply min-w-0 text-sm text-base-content;
     line-height: 1.5;
-    white-space: pre-wrap;
-    overflow-wrap: anywhere;
   }
 
   .compare-input-body {
@@ -1102,12 +1168,12 @@
   }
 
   .stacked-output-card__head {
-    @apply flex min-w-0 items-center gap-1.5 text-xs;
-    color: var(--color-subtle);
+    @apply flex min-w-0 items-center gap-2 text-sm;
+    color: var(--color-base-content);
   }
 
   .stacked-output-card__name {
-    @apply inline-flex min-w-0 items-center gap-1 text-base-content;
+    @apply inline-flex min-w-0 flex-1 items-center gap-1.5 text-sm text-base-content;
   }
 
   .stacked-output-card__copy {
@@ -1126,68 +1192,8 @@
 
   .stacked-output-card__body {
     @apply min-w-0 text-base-content;
+    padding-left: 1rem;
     line-height: 1.5;
-  }
-
-  .steps-groups {
-    @apply flex flex-col gap-1 pt-0.5 pb-1;
-  }
-
-  .steps-run-group {
-    @apply flex flex-col gap-0.5 py-1.5;
-    padding-inline: var(--pane-inline-inset);
-  }
-
-  .steps-run-group__head {
-    @apply flex min-w-0 items-center gap-1.5 pb-0.5 text-xs text-base-content;
-  }
-
-  .steps-run-group__name {
-    @apply inline-flex min-w-0 items-center gap-1;
-  }
-
-  .steps-run-group__count {
-    @apply shrink-0 tabular-nums;
-    color: var(--color-subtle);
-  }
-
-  .steps-run-group__rows {
-    @apply flex flex-col gap-0.5 pl-6;
-  }
-
-  .step-row {
-    @apply flex flex-col gap-0.5 rounded-lg px-2 py-1;
-    transition: background-color var(--motion-feedback-duration)
-      var(--motion-settle-easing);
-  }
-
-  .step-row:hover {
-    background: var(--item-hover-bg);
-  }
-
-  .step-row__main {
-    @apply flex min-w-0 items-center gap-1.5;
-  }
-
-  .step-row__name {
-    @apply truncate text-base-content;
-  }
-
-  .step-row__kind {
-    @apply shrink-0 text-xs;
-    color: var(--color-muted);
-  }
-
-  .step-row__duration {
-    @apply ml-auto shrink-0 tabular-nums;
-    color: var(--color-subtle);
-  }
-
-  .step-row__error {
-    @apply text-xs text-base-content;
-    line-height: 1.4;
-    padding-left: 0.875rem;
-    overflow-wrap: anywhere;
   }
 
   .compare-metadata-fields {

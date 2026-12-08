@@ -1,5 +1,4 @@
 import { describe, expect, it } from 'vitest'
-import { getSeriesPalette } from '@/themes'
 import type {
   EvalCase,
   EvalGrade,
@@ -13,11 +12,14 @@ import {
   buildEvalCompareTreeRows,
   buildEvalComparison,
   compareCaseKey,
+  compareCaseOutcomeCategory,
   computeCompareCaseGraderCell,
   computeCompareFooterTotals,
+  countCompareOutcomes,
   defaultCompareSort,
   defaultEvalRunColor,
   evalComparisonDownloadFilename,
+  expandableCompareLoopKeys,
   formatCostDelta,
   formatCountDelta,
   formatDurationDelta,
@@ -208,55 +210,43 @@ function makeRun(overrides: Partial<EvalRunDetail> = {}): EvalRunDetail {
 }
 
 describe('eval-compare pure comparison helpers', () => {
-  it('assigns contrasting theme-aware run colours from getSeriesPalette across Autumn Night and Autumn Day', () => {
+  it('assigns locked 5-run non-error Madoromi colours across Autumn Night and Autumn Day without overlapping error hues', () => {
     const ids = [
       '11111111-1111-1111-1111-111111111111',
       '22222222-2222-2222-2222-222222222222',
       '33333333-3333-3333-3333-333333333333',
       '44444444-4444-4444-4444-444444444444',
+      '55555555-5555-5555-5555-555555555555',
+      '66666666-6666-6666-6666-666666666666',
     ]
-    const hueDeg = (hex: string): number => {
-      const r = Number.parseInt(hex.slice(1, 3), 16) / 255
-      const g = Number.parseInt(hex.slice(3, 5), 16) / 255
-      const b = Number.parseInt(hex.slice(5, 7), 16) / 255
-      const max = Math.max(r, g, b)
-      const min = Math.min(r, g, b)
-      const delta = max - min
-      if (delta === 0) return 0
-      const raw =
-        max === r
-          ? ((g - b) / delta) % 6
-          : max === g
-            ? (b - r) / delta + 2
-            : (r - g) / delta + 4
-      return (raw * 60 + 360) % 360
-    }
-    const minHueGap = (colors: readonly string[]): number => {
-      const hues = colors.map(hueDeg)
-      let minGap = 360
-      for (let i = 0; i < hues.length; i++) {
-        for (let j = i + 1; j < hues.length; j++) {
-          const diff = Math.abs(hues[i]! - hues[j]!) % 360
-          minGap = Math.min(minGap, diff > 180 ? 360 - diff : diff)
-        }
-      }
-      return minGap
-    }
+    const darkPalette = ['#68a5d5', '#bcd943', '#edb667', '#7bc6c4', '#caace5']
+    const lightPalette = ['#1e5d88', '#4b7535', '#9e6500', '#0e6d75', '#694d80']
+
+    const darkAssigned = assignEvalRunColors(
+      ids.slice(0, 5),
+      'madoromi-aki-yoru'
+    )
+    expect([...darkAssigned.values()]).toEqual(darkPalette)
+
+    const lightAssigned = assignEvalRunColors(
+      ids.slice(0, 5),
+      'madoromi-aki-hiru'
+    )
+    expect([...lightAssigned.values()]).toEqual(lightPalette)
+
+    const sixAssigned = assignEvalRunColors(ids, 'madoromi-aki-yoru')
+    expect(sixAssigned.size).toBe(6)
+    expect(new Set(sixAssigned.values()).size).toBe(6)
+    expect([...sixAssigned.values()]).not.toContain('#ed7d93')
+    expect([...sixAssigned.values()]).not.toContain('#9b334e')
 
     for (const theme of ['madoromi-aki-yoru', 'madoromi-aki-hiru'] as const) {
-      const palette = new Set(getSeriesPalette(theme))
-      for (const count of [2, 3, 4]) {
-        const assigned = assignEvalRunColors(ids.slice(0, count), theme)
-        expect(assigned.size).toBe(count)
-        expect(new Set(assigned.values()).size).toBe(count)
-        for (const hex of assigned.values()) {
-          expect(palette.has(hex)).toBe(true)
-        }
-        expect(minHueGap([...assigned.values()])).toBeGreaterThanOrEqual(55)
-      }
+      const expected = new Set(
+        theme === 'madoromi-aki-yoru' ? darkPalette : lightPalette
+      )
       const def = defaultEvalRunColor('run-a', theme)
       expect(defaultEvalRunColor('run-a', theme)).toBe(def)
-      expect(palette.has(def)).toBe(true)
+      expect(expected.has(def)).toBe(true)
     }
 
     const withOverride = assignEvalRunColors(
@@ -834,5 +824,189 @@ describe('eval-compare pure comparison helpers', () => {
       expect(depth2Sel.selection.evalCase.id).toBe('case-ds-uuid-1')
       expect(depth2Sel.selection.step.id).toBe('step-ds-1')
     }
+  })
+
+  it('uses uniform [P/N pass] cells, non-overlapping Outcome counts, Steps/Tool ranges, and Depth-2 retry loop folding for 3+ runs', () => {
+    const failedTurn = (idx: number): EvalStep[] => [
+      makeStep({
+        id: `lm-${idx}`,
+        kind: 'model',
+        name: 'gpt-5',
+        duration: 200_000_000n,
+      }),
+      makeStep({
+        id: `lt-${idx}`,
+        kind: 'tool',
+        name: 'bash_command',
+        hasError: true,
+        errorMessage: 'command failed',
+        duration: 300_000_000n,
+      }),
+    ]
+    const loopSteps = [...failedTurn(1), ...failedTurn(2), ...failedTurn(3)]
+
+    const makeCaseRow = (
+      id: string,
+      passed: boolean,
+      toolCount: number,
+      stepCount: number,
+      steps: EvalStep[] = []
+    ) =>
+      makeCase({
+        id,
+        sourceCaseID: id,
+        name: id,
+        toolCallCount: toolCount,
+        hasToolError: !passed,
+        results: [
+          makeResult({
+            id: `r-${id}`,
+            caseID: id,
+            toolCallCount: toolCount,
+            hasToolError: !passed,
+            stepCount,
+            steps,
+            grades: [
+              makeGrade({
+                name: 'reward',
+                score: passed ? 1 : 0,
+                passed,
+              }),
+            ],
+          }),
+        ],
+      })
+
+    const r1 = makeRun({
+      id: 'run-1',
+      name: 'base',
+      graders: ['reward'],
+      cases: [
+        makeCaseRow('c-regressed', true, 45, 61),
+        makeCaseRow('c-improved', false, 50, 70),
+        makeCaseRow('c-all-fail', false, 80, 120),
+        makeCaseRow('c-all-pass', true, 30, 50),
+      ],
+    })
+    const r2 = makeRun({
+      id: 'run-2',
+      name: 't1',
+      graders: ['reward'],
+      cases: [
+        makeCaseRow('c-regressed', false, 116, 190, loopSteps),
+        makeCaseRow('c-improved', true, 60, 80),
+        makeCaseRow('c-all-fail', false, 90, 130),
+        makeCaseRow('c-all-pass', true, 35, 55),
+      ],
+    })
+    const r3 = makeRun({
+      id: 'run-3',
+      name: 't2',
+      graders: ['reward'],
+      cases: [
+        makeCaseRow('c-regressed', true, 70, 95),
+        makeCaseRow('c-improved', false, 55, 75),
+        makeCaseRow('c-all-fail', false, 100, 140),
+        makeCaseRow('c-all-pass', true, 40, 60),
+      ],
+    })
+
+    const model = buildEvalComparison(r1, [r2, r3])
+    const rowsByID = new Map(model.rows.map(r => [r.caseID, r]))
+
+    expect(
+      computeCompareCaseGraderCell(rowsByID.get('c-all-pass')!, 'reward', model)
+    ).toMatchObject({ valueText: '[3/3 pass]', qualifier: '', dot: 'pass' })
+    expect(
+      computeCompareCaseGraderCell(rowsByID.get('c-all-fail')!, 'reward', model)
+    ).toMatchObject({ valueText: '[0/3 pass]', qualifier: '', dot: 'fail' })
+    expect(
+      computeCompareCaseGraderCell(
+        rowsByID.get('c-regressed')!,
+        'reward',
+        model
+      )
+    ).toMatchObject({ valueText: '[2/3 pass]', qualifier: '', dot: 'fail' })
+    expect(
+      computeCompareCaseGraderCell(rowsByID.get('c-improved')!, 'reward', model)
+    ).toMatchObject({ valueText: '[1/3 pass]', qualifier: '', dot: 'warn' })
+
+    expect(
+      compareCaseOutcomeCategory(rowsByID.get('c-regressed')!, model)
+    ).toBe('regressed')
+    expect(compareCaseOutcomeCategory(rowsByID.get('c-improved')!, model)).toBe(
+      'improved'
+    )
+    expect(compareCaseOutcomeCategory(rowsByID.get('c-all-fail')!, model)).toBe(
+      'all_failed'
+    )
+    expect(compareCaseOutcomeCategory(rowsByID.get('c-all-pass')!, model)).toBe(
+      'all_passed'
+    )
+    expect(countCompareOutcomes(model)).toEqual({
+      regressed: 1,
+      improved: 1,
+      all_failed: 1,
+      all_passed: 1,
+    })
+
+    const collapsedRows = buildEvalCompareTreeRows(
+      model,
+      [rowsByID.get('c-regressed')!],
+      new Set(),
+      new Set(['run:c-regressed:run-2']),
+      new Map()
+    )
+    const caseRow = collapsedRows[0]!
+    expect(caseRow.stepsCell).toEqual({
+      text: '6 - 95',
+      hasError: false,
+      subtle: true,
+    })
+    expect(caseRow.toolsCell).toEqual({
+      text: '45 - 116',
+      hasError: false,
+      subtle: true,
+    })
+
+    const unhydratedRangeRow = buildEvalCompareTreeRows(
+      model,
+      [rowsByID.get('c-all-fail')!],
+      new Set(),
+      new Set(),
+      new Map()
+    )[0]!
+    expect(unhydratedRangeRow.stepsCell.text).toBe('120 - 140')
+
+    const run2Child = collapsedRows.find(r => r.id === 'run:c-regressed:run-2')!
+    expect(run2Child.stepsBar?.stepCount).toBe(6)
+
+    const loopRow = collapsedRows.find(r => r.kind === 'loop')!
+    expect(loopRow).toBeDefined()
+    expect(loopRow.label).toBe('bash_command')
+    expect(loopRow.qualifier).toBe('retry loop · 3 failed')
+    expect(loopRow.depth).toBe(2)
+
+    const loopSel = resolveCompareSelection(model, loopRow.id)
+    expect(loopSel?.kind).toBe('detail')
+    if (loopSel?.kind === 'detail') {
+      expect(loopSel.selection.kind).toBe('loop')
+    }
+
+    const loopKeys = expandableCompareLoopKeys(model, [
+      rowsByID.get('c-regressed')!,
+    ])
+    const expandedRows = buildEvalCompareTreeRows(
+      model,
+      [rowsByID.get('c-regressed')!],
+      new Set(),
+      new Set(['run:c-regressed:run-2']),
+      new Map(),
+      '',
+      new Set(loopKeys)
+    )
+    expect(
+      expandedRows.filter(r => r.kind === 'step' && r.depth === 3)
+    ).toHaveLength(6)
   })
 })

@@ -248,22 +248,30 @@ describe('EvalCompareDetails', () => {
       within(header).getByRole('button', { name: 'Download comparison' })
     ).toBeVisible()
 
-    // Graders stacked with trailing · base marker, delta, and explanation
+    // Graders stacked with 2-row cards (Row 1: run name + · base + result; Row 2: subtle model + delta)
     const graderGroup = screen.getByRole('group', {
       name: 'reward comparison',
     })
-    expect(within(graderGroup).getByText('gpt-5')).toBeVisible()
-    expect(within(graderGroup).getByText('· base')).toHaveClass(
+    const baseGradeCard = within(graderGroup)
+      .getByText('· base')
+      .closest('.compare-grade-item') as HTMLElement
+    const targetGradeCard = within(graderGroup)
+      .getByText('claude-sonnet')
+      .closest('.compare-grade-item') as HTMLElement
+    expect(within(baseGradeCard).getByText('gpt-5')).toBeVisible()
+    expect(within(baseGradeCard).getByText('· base')).toHaveClass(
       'text-secondary'
     )
-    expect(within(graderGroup).getByText('claude-sonnet')).toBeVisible()
+    expect(within(baseGradeCard).getByText(/1\.00.*\(Pass\)/)).toBeVisible()
+    expect(within(targetGradeCard).getByText('claude-sonnet')).toBeVisible()
+    expect(within(targetGradeCard).getByText('gpt-5')).toBeVisible()
+    expect(within(targetGradeCard).getByText('-0.75')).toBeVisible()
     expect(
       within(graderGroup).getByText('Correctly identified pool exhaustion.')
     ).toBeVisible()
     expect(
       within(graderGroup).getByText('Missed connection pool metric.')
     ).toBeVisible()
-    expect(within(graderGroup).getByText('-0.75')).toBeVisible()
 
     // Stored result error_message rendered with the same run-colour card and backdrop var
     expect(document.querySelector('.eval-details__error-section')).toBeNull()
@@ -291,18 +299,28 @@ describe('EvalCompareDetails', () => {
     ).toBeVisible()
     expect(screen.getByText('checkout-api pool exhaustion')).toBeVisible()
 
-    // Steps collapsed by default showing only [1 err] when errors exist
+    // Steps DetailBubble starts open with Failed [1] | All switch, 60-slot barcodes, and failed rows
     const stepsSummary = screen.getByText('Steps').closest('summary')!
     const stepsDetails = stepsSummary.closest('details')!
-    expect(stepsDetails.open).toBe(false)
-    expect(within(stepsSummary).getByText('[1 err]')).toBeVisible()
-    expect(within(stepsSummary).queryByText(/3 steps/)).toBeNull()
+    const stepsBubble = stepsDetails.closest('.detail-bubble') as HTMLElement
+    expect(stepsDetails.open).toBe(true)
+    expect(
+      within(stepsBubble).getByRole('button', { name: 'Failed [1]' })
+    ).toHaveAttribute('aria-pressed', 'true')
+    expect(
+      within(stepsBubble).getByRole('button', { name: 'All' })
+    ).toHaveAttribute('aria-pressed', 'false')
+    expect(within(stepsDetails).getByText('fetch_traces')).toBeVisible()
+    expect(
+      within(stepsDetails).getByText('context deadline exceeded')
+    ).toBeVisible()
+    expect(within(stepsDetails).queryByText('reason')).toBeNull()
 
-    await fireEvent.click(stepsSummary)
+    await fireEvent.click(
+      within(stepsBubble).getByRole('button', { name: 'All' })
+    )
     await waitFor(() => {
-      expect(stepsDetails.open).toBe(true)
-      expect(screen.getByText('fetch_traces')).toBeVisible()
-      expect(screen.getByText('context deadline exceeded')).toBeVisible()
+      expect(within(stepsDetails).getByText('reason')).toBeVisible()
     })
 
     // Metadata with duration, Tool calls, total_tokens, cost, trace_id link
@@ -479,8 +497,12 @@ describe('EvalCompareDetails', () => {
     })
 
     const stepsSummary = screen.getByText('Steps').closest('summary')!
-    expect(within(stepsSummary).queryByText(/steps/)).toBeNull()
+    const stepsBubble = stepsSummary.closest<HTMLElement>('.detail-bubble')!
+    expect(
+      within(stepsBubble).queryByRole('group', { name: 'Step filter' })
+    ).toBeNull()
     expect(within(stepsSummary).queryByText(/err/)).toBeNull()
+    expect(screen.getByText('query_logs')).toBeVisible()
 
     const traceGroup = screen.getByRole('group', { name: 'trace_id' })
     expect(within(traceGroup).getByText('experiment ·')).toBeVisible()
@@ -558,48 +580,314 @@ describe('EvalCompareDetails', () => {
 
     renderWithContexts(EvalCompareDetails, { model, row, runColors: colors })
 
-    const stepsSummary = screen.getByText('Steps').closest('summary')!
-    await fireEvent.click(stepsSummary)
-
-    const sections = [
+    const cardSections = [
       screen.getByRole('group', { name: 'reward comparison' }),
       screen.getByRole('group', { name: 'error_message' }),
       screen.getByRole('group', { name: 'output comparison' }),
-      stepsSummary.closest('details')!,
-      screen.getByRole('group', { name: 'trace_id' }),
+      screen.getByText('Steps').closest<HTMLElement>('.detail-bubble')!,
     ]
 
-    for (const section of sections) {
+    for (const section of cardSections) {
       const baseName = within(section).getByText('2026-05-05__04-10-26')
-      const baseModel = within(section).getByText(
-        '· anthropic-claude-4.6-sonnet'
-      )
       const baseBadge = within(section).getByText('· base')
+      const baseModel = within(section).getByText('anthropic-claude-4.6-sonnet')
       expect(baseName).toHaveClass('min-w-0', 'truncate')
-      expect(baseModel).toHaveClass('shrink-0')
       expect(baseBadge).toHaveClass('shrink-0', 'text-secondary')
       expect(
         Boolean(
-          baseName.compareDocumentPosition(baseModel) &
+          baseName.compareDocumentPosition(baseBadge) &
           Node.DOCUMENT_POSITION_FOLLOWING
         )
       ).toBe(true)
       expect(
         Boolean(
-          baseModel.compareDocumentPosition(baseBadge) &
+          baseBadge.compareDocumentPosition(baseModel) &
           Node.DOCUMENT_POSITION_FOLLOWING
         )
       ).toBe(true)
 
       expect(within(section).getByText('2026-05-06__05-20-30')).toBeVisible()
-      expect(within(section).getByText('· deepseek-v4-pro')).toHaveClass(
-        'shrink-0'
-      )
+      expect(within(section).getByText('deepseek-v4-pro')).toBeVisible()
       expect(within(section).queryByText('· gpt-5')).toBeNull()
     }
+
+    const traceSection = screen.getByRole('group', { name: 'trace_id' })
+    expect(
+      within(traceSection).getByText('· anthropic-claude-4.6-sonnet')
+    ).toBeVisible()
+    expect(within(traceSection).getByText('· base')).toHaveClass(
+      'text-secondary'
+    )
 
     const parsed = JSON.parse(serializeEvalComparisonJSON(model, row))
     expect(parsed.runs[0].name).toBe('2026-05-05__04-10-26')
     expect(parsed.runs[1].name).toBe('2026-05-06__05-20-30')
+  })
+
+  it('opens collapsed Steps, switches to All on healthy step pill jump, and hydrates step payload via onRequestStepDetail', async () => {
+    const baseRun = makeRun('run-base', 'sonnet', [
+      makeCase({
+        results: [
+          makeResult({
+            id: 'res-b',
+            steps: [
+              makeStep({
+                id: 's-ok',
+                ordinal: 0,
+                kind: 'tool',
+                name: 'read_metrics',
+                input: null,
+                output: null,
+              }),
+              makeStep({
+                id: 's-err',
+                ordinal: 1,
+                kind: 'tool',
+                name: 'fetch_traces',
+                hasError: true,
+                errorMessage: 'timeout',
+              }),
+            ],
+          }),
+        ],
+      }),
+    ])
+    const targetRun = makeRun('run-target', 'gpt-5', [makeCase()])
+    const model = buildEvalComparison(baseRun, [targetRun])
+    const colors = new Map([
+      ['run-base', '#68a5d5'],
+      ['run-target', '#bcd943'],
+    ])
+    const onRequestStepDetail = vi.fn()
+    const hydrated = new Map()
+
+    const view = renderWithContexts(EvalCompareDetails, {
+      model,
+      row: model.rows[0],
+      runColors: colors,
+      hydratedStepPayloads: hydrated,
+      onRequestStepDetail,
+    })
+
+    // Collapse Steps first to prove pill jump re-opens it cleanly
+    const stepsSummary = screen.getByText('Steps').closest('summary')!
+    const stepsDetails = stepsSummary.closest('details')!
+    await fireEvent.click(stepsSummary)
+    expect(stepsDetails.open).toBe(false)
+
+    await view.rerender({
+      component: EvalCompareDetails,
+      componentProps: {
+        model,
+        row: model.rows[0],
+        runColors: colors,
+        hydratedStepPayloads: hydrated,
+        onRequestStepDetail,
+        stepJumpRequest: {
+          nonce: 1,
+          runID: 'run-base',
+          caseID: 'case-1',
+          resultID: 'res-b',
+          startIndex: 0,
+          endIndex: 1,
+        },
+      },
+    })
+
+    await waitFor(() => {
+      const updatedDetails = screen.getByText('Steps').closest('details')!
+      expect(updatedDetails.open).toBe(true)
+      expect(screen.getByText('read_metrics')).toBeVisible()
+    })
+    expect(onRequestStepDetail).toHaveBeenCalledWith('run-base', 's-ok')
+
+    const updatedHydrated = new Map([
+      [
+        'run-base:s-ok',
+        {
+          runID: 'run-base',
+          caseID: 'case-1',
+          resultID: 'res-b',
+          step: makeStep({
+            id: 's-ok',
+            ordinal: 0,
+            kind: 'tool',
+            name: 'read_metrics',
+            input: {
+              kind: 'string',
+              value: 'kubectl top pods --namespace prod',
+            },
+          }),
+        },
+      ],
+    ])
+    await view.rerender({
+      component: EvalCompareDetails,
+      componentProps: {
+        model,
+        row: model.rows[0],
+        runColors: colors,
+        hydratedStepPayloads: updatedHydrated,
+        onRequestStepDetail,
+      },
+    })
+    expect(screen.getByText('kubectl top pods --namespace prod')).toBeVisible()
+  })
+
+  it('renders multi-run Tokens per step Splines with assigned runColours, omits Cost when null, and jumps on point click', async () => {
+    const widthSpy = vi
+      .spyOn(HTMLElement.prototype, 'clientWidth', 'get')
+      .mockReturnValue(360)
+    const heightSpy = vi
+      .spyOn(HTMLElement.prototype, 'clientHeight', 'get')
+      .mockReturnValue(176)
+
+    try {
+      const baseRun = makeRun('run-base', 'sonnet', [
+        makeCase({
+          results: [
+            makeResult({
+              id: 'res-b',
+              cost: null,
+              costCurrency: null,
+              steps: [
+                makeStep({
+                  id: 'b-m1',
+                  ordinal: 0,
+                  kind: 'model',
+                  name: 'sonnet',
+                  totalTokens: 5_000n,
+                  inputTokens: 4_000n,
+                  outputTokens: 1_000n,
+                  cost: null,
+                  costCurrency: null,
+                }),
+                makeStep({
+                  id: 'b-t1',
+                  ordinal: 1,
+                  kind: 'tool',
+                  name: 'search_traces',
+                  totalTokens: null,
+                  cost: null,
+                }),
+              ],
+            }),
+          ],
+        }),
+      ])
+      const targetRun = makeRun('run-target', 'deepseek', [
+        makeCase({
+          results: [
+            makeResult({
+              id: 'res-t',
+              cost: null,
+              costCurrency: null,
+              steps: [
+                makeStep({
+                  id: 't-m1',
+                  ordinal: 0,
+                  kind: 'model',
+                  name: 'deepseek',
+                  totalTokens: 3_200n,
+                  inputTokens: 2_500n,
+                  outputTokens: 700n,
+                  cost: null,
+                  costCurrency: null,
+                }),
+                makeStep({
+                  id: 't-m2',
+                  ordinal: 1,
+                  kind: 'model',
+                  name: 'deepseek',
+                  totalTokens: 4_100n,
+                  inputTokens: 3_100n,
+                  outputTokens: 1_000n,
+                  cost: null,
+                  costCurrency: null,
+                }),
+              ],
+            }),
+          ],
+        }),
+      ])
+
+      const model = buildEvalComparison(baseRun, [targetRun])
+      const colors = new Map([
+        ['run-base', '#68a5d5'],
+        ['run-target', '#bcd943'],
+      ])
+      const onRequestStepDetail = vi.fn()
+
+      renderWithContexts(EvalCompareDetails, {
+        model,
+        row: model.rows[0],
+        runColors: colors,
+        onRequestStepDetail,
+      })
+
+      const chartBubble = screen
+        .getByText('Tokens per step')
+        .closest<HTMLElement>('.detail-bubble')!
+      expect(chartBubble).toBeVisible()
+      const metricToggle = within(chartBubble).getByRole('group', {
+        name: 'Step chart metric',
+      })
+      expect(
+        within(metricToggle).getByRole('button', { name: 'Total' })
+      ).toHaveAttribute('aria-pressed', 'true')
+      expect(
+        within(metricToggle).getByRole('button', { name: 'Input' })
+      ).toHaveAttribute('aria-pressed', 'false')
+      expect(
+        within(metricToggle).getByRole('button', { name: 'Output' })
+      ).toHaveAttribute('aria-pressed', 'false')
+      expect(
+        within(metricToggle).queryByRole('button', { name: 'Cost' })
+      ).toBeNull()
+
+      // Switch to Output and confirm active tab updates without losing multi-run Splines.
+      await fireEvent.click(
+        within(metricToggle).getByRole('button', { name: 'Output' })
+      )
+      expect(
+        within(metricToggle).getByRole('button', { name: 'Output' })
+      ).toHaveAttribute('aria-pressed', 'true')
+      await fireEvent.click(
+        within(metricToggle).getByRole('button', { name: 'Total' })
+      )
+
+      // Compare mode uses multi-line Splines (zero overlapping Area fills).
+      expect(chartBubble.querySelectorAll('.lc-area')).toHaveLength(0)
+      const baseSpline = chartBubble.querySelector(
+        'path[data-series-key="case-1:run-base"]'
+      )
+      const targetSpline = chartBubble.querySelector(
+        'path[data-series-key="case-1:run-target"]'
+      )
+      expect(baseSpline).toHaveAttribute('stroke', '#68a5d5')
+      expect(targetSpline).toHaveAttribute('stroke', '#bcd943')
+      // Clean compare lines omit permanent beaded circles prior to selection/hover.
+      expect(chartBubble.querySelectorAll('circle')).toHaveLength(0)
+
+      const compareLegend = within(chartBubble).getByRole('list', {
+        name: 'Runs',
+      })
+      expect(within(compareLegend).getByText('sonnet')).toBeVisible()
+      expect(within(compareLegend).getByText('· base')).toBeVisible()
+      expect(within(compareLegend).getByText('deepseek')).toBeVisible()
+
+      const plotRoot = chartBubble.querySelector('.lc-root-container')!
+      expect(plotRoot).not.toBeNull()
+      await fireEvent.click(plotRoot, { clientX: 348, clientY: 42 })
+      expect(onRequestStepDetail).toHaveBeenCalledWith('run-target', 't-m2')
+      await waitFor(() => {
+        expect(
+          chartBubble.querySelector('circle[data-step-point="run-target:t-m2"]')
+        ).not.toBeNull()
+      })
+    } finally {
+      widthSpy.mockRestore()
+      heightSpy.mockRestore()
+    }
   })
 })

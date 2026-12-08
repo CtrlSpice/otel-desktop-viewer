@@ -358,6 +358,7 @@ describe('EvalCompareTree', () => {
     expect(columnHeaders).toEqual([
       'Test case',
       'reward',
+      'Steps',
       'Duration',
       'Tool calls',
       'Tokens',
@@ -409,8 +410,8 @@ describe('EvalCompareTree', () => {
     )!
     expect(modelStepRow).not.toBeNull()
     expect(toolStepRow).not.toBeNull()
-    expect(modelStepRow.querySelectorAll('td')[3]?.textContent?.trim()).toBe('')
-    expect(toolStepRow.querySelectorAll('td')[3]?.textContent?.trim()).toBe('1')
+    expect(modelStepRow.querySelectorAll('td')[4]?.textContent?.trim()).toBe('')
+    expect(toolStepRow.querySelectorAll('td')[4]?.textContent?.trim()).toBe('1')
     expect(
       toolStepRow.querySelector('.gutter')?.getAttribute('style')
     ).toContain('var(--color-error)')
@@ -523,14 +524,15 @@ describe('EvalCompareTree', () => {
 
     expect(c1Row.textContent).toContain('0.20 to 0.90')
     expect(c1Row.textContent).not.toContain('–')
-    expect(c2Row.textContent).toContain('1.00 (All pass)')
+    expect(c2Row.textContent).toContain('[3/3 pass]')
 
-    // Duration, Tool calls, Tokens, Cost cells on Depth 0 are blank for 3+ runs.
+    // Steps and Tool calls show counts while Duration, Tokens, Cost cells on Depth 0 are blank for 3+ runs.
     const c1Cells = c1Row.querySelectorAll('td')
-    expect(c1Cells[2]?.textContent?.trim()).toBe('')
+    expect(c1Cells[2]?.textContent?.trim()).toBe('1')
     expect(c1Cells[3]?.textContent?.trim()).toBe('')
-    expect(c1Cells[4]?.textContent?.trim()).toBe('')
+    expect(c1Cells[4]?.textContent?.trim()).toBe('1')
     expect(c1Cells[5]?.textContent?.trim()).toBe('')
+    expect(c1Cells[6]?.textContent?.trim()).toBe('')
 
     const totalsRow = within(grid).getByRole('row', {
       name: 'Totals for shown test cases',
@@ -792,5 +794,177 @@ describe('EvalCompareTree', () => {
 
     await fireEvent.click(screen.getByRole('button', { name: 'Collapse all' }))
     expect(onCollapseAllSteps).toHaveBeenCalled()
+  })
+
+  it('filters multi-run comparisons with the non-overlapping Outcomes popover, emits step jumps on barcode pill clicks, and folds 3+ failed tool turns into Depth-2 loops', async () => {
+    const failedTurn = (idx: number): EvalStep[] => [
+      makeStep({
+        id: `m-${idx}`,
+        ordinal: idx * 2,
+        kind: 'model',
+        name: 'gpt-5',
+      }),
+      makeStep({
+        id: `t-${idx}`,
+        ordinal: idx * 2 + 1,
+        kind: 'tool',
+        name: 'bash_command',
+        hasError: true,
+        errorMessage: 'permission denied',
+      }),
+    ]
+    const loopSteps = [...failedTurn(1), ...failedTurn(2), ...failedTurn(3)]
+
+    const caseFixture = (
+      id: string,
+      passed: boolean,
+      toolCount: number,
+      stepCount: number,
+      steps: EvalStep[] = []
+    ) =>
+      makeCase({
+        id,
+        sourceCaseID: id,
+        name: id,
+        toolCallCount: toolCount,
+        hasToolError: !passed,
+        results: [
+          makeResult({
+            id: `r-${id}`,
+            caseID: id,
+            toolCallCount: toolCount,
+            hasToolError: !passed,
+            stepCount,
+            steps,
+            grades: [
+              makeGrade({ name: 'reward', score: passed ? 1 : 0, passed }),
+            ],
+          }),
+        ],
+      })
+
+    const baseRun = makeRun('run-1', 'sonnet', [
+      caseFixture('c-regressed', true, 45, 61),
+      caseFixture('c-improved', false, 50, 70),
+      caseFixture('c-all-fail', false, 80, 120),
+      caseFixture('c-all-pass', true, 30, 50),
+    ])
+    const candA = makeRun('run-2', 'gpt-5-run', [
+      caseFixture('c-regressed', false, 116, 190, loopSteps),
+      caseFixture('c-improved', true, 60, 80),
+      caseFixture('c-all-fail', false, 90, 130),
+      caseFixture('c-all-pass', true, 35, 55),
+    ])
+    const candB = makeRun('run-3', 'glm-5', [
+      caseFixture('c-regressed', true, 70, 95),
+      caseFixture('c-improved', false, 55, 75),
+      caseFixture('c-all-fail', false, 100, 140),
+      caseFixture('c-all-pass', true, 40, 60),
+    ])
+
+    const onSelectStepRange = vi.fn()
+    renderWithContexts(EvalCompareTree, {
+      baseRun,
+      targetRuns: [candA, candB],
+      runColors: new Map([
+        ['run-1', '#68a5d5'],
+        ['run-2', '#bcd943'],
+        ['run-3', '#edb667'],
+      ]),
+      onSelectStepRange,
+    })
+
+    const outcomesBtn = screen.getByRole('button', { name: 'Outcomes' })
+    await fireEvent.click(outcomesBtn)
+    const popover = screen.getByRole('group', { name: 'Outcomes options' })
+    expect(within(popover).getByText('Outcomes')).toBeVisible()
+    expect(
+      within(popover).getByRole('button', { name: 'Outcome Regressed' })
+        .textContent
+    ).toContain('[1]')
+    expect(
+      within(popover).getByRole('button', { name: 'Outcome Improved' })
+        .textContent
+    ).toContain('[1]')
+    expect(
+      within(popover).getByRole('button', { name: 'Outcome All failed' })
+        .textContent
+    ).toContain('[1]')
+    expect(
+      within(popover).getByRole('button', { name: 'Outcome All passed' })
+        .textContent
+    ).toContain('[1]')
+
+    await fireEvent.click(
+      within(popover).getByRole('button', { name: 'Outcome Regressed' })
+    )
+    await fireEvent.click(
+      within(popover).getByRole('button', { name: 'Outcome Improved' })
+    )
+    await fireEvent.click(
+      within(popover).getByRole('button', { name: 'Apply' })
+    )
+
+    expect(outcomesBtn.textContent).toContain('[2]')
+    const grid = screen.getByRole('grid', { name: 'Evaluation run comparison' })
+    expect(
+      grid.querySelector('tr[data-eval-compare-row-id="case:c-regressed"]')
+    ).not.toBeNull()
+    expect(
+      grid.querySelector('tr[data-eval-compare-row-id="case:c-improved"]')
+    ).not.toBeNull()
+    expect(
+      grid.querySelector('tr[data-eval-compare-row-id="case:c-all-pass"]')
+    ).toBeNull()
+
+    // Click Depth-1 Steps pill -> fires onSelectStepRange
+    const run2Row = grid.querySelector(
+      'tr[data-eval-compare-row-id="run:c-regressed:run-2"]'
+    ) as HTMLElement
+    const firstPill = run2Row.querySelector('button.seg-pill') as HTMLElement
+    await fireEvent.pointerEnter(firstPill)
+    expect(
+      document.querySelector('.madoromi-tooltip')?.getAttribute('data-open')
+    ).toBe('true')
+    await fireEvent.click(firstPill)
+    expect(onSelectStepRange).toHaveBeenCalledWith(
+      expect.objectContaining({
+        runID: 'run-2',
+        caseID: 'c-regressed',
+      })
+    )
+
+    // Expand Depth-2 on run-2 -> shows folded bash_command retry loop, hover tooltip, and expand to Depth-3
+    await fireEvent.click(
+      within(run2Row).getByRole('button', { name: 'Expand gpt-5-run, 6 steps' })
+    )
+    const loopRow = grid.querySelector(
+      'tr[data-eval-compare-row-id*="c-regressed:run-2:res:"][data-eval-compare-row-id*=":loop:"]'
+    ) as HTMLElement
+    expect(loopRow).not.toBeNull()
+    expect(loopRow.textContent).toContain('bash_command')
+    expect(loopRow.textContent).toContain('retry loop · 3 failed')
+    expect(loopRow.textContent).not.toContain('err')
+
+    await fireEvent.click(
+      within(loopRow).getByRole('button', {
+        name: 'Expand bash_command, 6 steps',
+      })
+    )
+    expect(
+      grid.querySelectorAll('tr[data-eval-compare-row-id*=":step:"]')
+    ).toHaveLength(6)
+
+    // Clear + Apply restores all 4 cases
+    await fireEvent.click(outcomesBtn)
+    await fireEvent.click(
+      within(popover).getByRole('button', { name: 'Clear outcomes filter' })
+    )
+    await fireEvent.click(
+      within(popover).getByRole('button', { name: 'Apply' })
+    )
+    expect(
+      grid.querySelector('tr[data-eval-compare-row-id="case:c-all-pass"]')
+    ).not.toBeNull()
   })
 })

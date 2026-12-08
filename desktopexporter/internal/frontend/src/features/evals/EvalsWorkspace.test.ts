@@ -9,6 +9,7 @@ import type {
   EvalCaseDetail,
   EvalRunDetail,
   EvalRunSummary,
+  EvalStep,
   EvalStepDetail,
 } from '@/types/eval-types'
 
@@ -700,6 +701,7 @@ describe('EvalsWorkspace and EvalRunTree', () => {
     expect(columnHeaders).toEqual([
       'Test case',
       'reward',
+      'Steps',
       'Duration',
       'Tool calls',
       'Tokens',
@@ -757,13 +759,13 @@ describe('EvalsWorkspace and EvalRunTree', () => {
     expect(toolStepRow1).not.toBeNull()
     expect(toolStepRow2).not.toBeNull()
 
-    // Columns: 0=Test case, 1=reward, 2=Duration, 3=Tool calls, 4=Tokens, 5=Cost · USD
+    // Columns: 0=Test case, 1=reward, 2=Steps, 3=Duration, 4=Tool calls, 5=Tokens, 6=Cost · USD
     const modelStepCells = modelStepRow!.querySelectorAll('td')
     const toolStepCells1 = toolStepRow1!.querySelectorAll('td')
     const toolStepCells2 = toolStepRow2!.querySelectorAll('td')
-    expect(modelStepCells[3]?.textContent?.trim()).toBe('')
-    expect(toolStepCells1[3]?.textContent?.trim()).toBe('1')
-    expect(toolStepCells2[3]?.textContent?.trim()).toBe('1')
+    expect(modelStepCells[4]?.textContent?.trim()).toBe('')
+    expect(toolStepCells1[4]?.textContent?.trim()).toBe('1')
+    expect(toolStepCells2[4]?.textContent?.trim()).toBe('1')
 
     // Sticky footer renders Total [3] and sums of shown cases.
     const totalsRow = screen.getByRole('row', {
@@ -801,9 +803,9 @@ describe('EvalsWorkspace and EvalRunTree', () => {
       screen.getByText('Matched checkout-api pool exhaustion.')
     ).toBeVisible()
     expect(screen.getByText('checkout-api pool exhaustion')).toBeVisible()
-    const inputDetails = document
-      .querySelector('details summary')
-      ?.closest('details')
+    const inputDetails = screen
+      .getByText('Input', { selector: 'summary span' })
+      .closest('details')
     expect(inputDetails?.hasAttribute('open')).toBe(false)
 
     // Select model step row -> highlight moves onto the model step row and off the parent Test case row.
@@ -1607,6 +1609,178 @@ describe('EvalsWorkspace and EvalRunTree', () => {
     await fireEvent.click(inputSummary)
     await waitFor(() => {
       expect(screen.getByText('agent@bbb444555666:/app$ trace')).toBeVisible()
+    })
+
+    view.unmount()
+  })
+
+  it('filters Single-Run cases by Retry loops while keeping ErrorNavigationBadge intact, and hydrates step payloads on Steps pill jump', async () => {
+    setTestUrl('/evals/run-gpt5')
+    const failedTurn = (idx: number): EvalStep[] => [
+      {
+        id: `loop-m-${idx}`,
+        sourceStepID: null,
+        ordinal: idx * 2,
+        kind: 'model',
+        name: 'gpt-5',
+        status: 'ok',
+        errorMessage: null,
+        hasError: false,
+        input: null,
+        output: null,
+        observedTimestamp: null,
+        startTime: null,
+        endTime: null,
+        duration: 200_000_000n,
+        inputTokens: null,
+        outputTokens: null,
+        totalTokens: null,
+        cost: null,
+        costCurrency: null,
+        traceID: null,
+        spanID: null,
+        extras: null,
+      },
+      {
+        id: `loop-t-${idx}`,
+        sourceStepID: null,
+        ordinal: idx * 2 + 1,
+        kind: 'tool',
+        name: 'bash_command',
+        status: 'error',
+        errorMessage: 'permission denied',
+        hasError: true,
+        input: { kind: 'string', value: `cat /etc/secret-${idx}` },
+        output: null,
+        observedTimestamp: null,
+        startTime: null,
+        endTime: null,
+        duration: 100_000_000n,
+        inputTokens: null,
+        outputTokens: null,
+        totalTokens: null,
+        cost: null,
+        costCurrency: null,
+        traceID: null,
+        spanID: null,
+        extras: null,
+      },
+    ]
+
+    const baseDetail = makeGpt5Detail()
+    const loopSteps: EvalStep[] = [
+      ...failedTurn(1),
+      ...failedTurn(2),
+      ...failedTurn(3),
+    ]
+    const detailWithLoop: EvalRunDetail = {
+      ...baseDetail,
+      cases: [
+        baseDetail.cases[0]!,
+        {
+          ...baseDetail.cases[1]!,
+          hasError: true,
+          hasToolError: true,
+          toolCallCount: 3,
+          results: [
+            {
+              ...baseDetail.cases[1]!.results[0]!,
+              hasError: true,
+              hasToolError: true,
+              toolCallCount: 3,
+              stepCount: loopSteps.length,
+              steps: loopSteps,
+              grades: [
+                {
+                  ...baseDetail.cases[1]!.results[0]!.grades[0]!,
+                  passed: false,
+                  score: 0,
+                },
+              ],
+            },
+          ],
+        },
+        baseDetail.cases[2]!,
+      ],
+    }
+
+    listEvalRuns.mockResolvedValue([makeSummaryRuns()[0]!])
+    getEvalRun.mockResolvedValue(stripRunToView(detailWithLoop))
+    getEvalCase.mockImplementation(
+      async (runIDs: readonly string[], caseID: string) => {
+        const detail = buildCaseDetailFromRuns([detailWithLoop], runIDs, caseID)
+        const stripped = new Map<string, EvalCase>()
+        for (const [rID, tc] of detail.casesByRunID.entries()) {
+          stripped.set(rID, {
+            ...tc,
+            results: tc.results.map(res => ({
+              ...res,
+              steps: res.steps.map(st => ({
+                ...st,
+                input: null,
+                output: null,
+              })),
+            })),
+          })
+        }
+        return { ...detail, casesByRunID: stripped }
+      }
+    )
+    getEvalStep.mockImplementation(
+      async (runID: string | undefined, stepID: string) =>
+        buildStepDetailFromRuns([detailWithLoop], runID, stepID)
+    )
+
+    const view = renderWithContexts(EvalsWorkspace)
+    await waitFor(() => {
+      expect(
+        screen.getByRole('region', { name: 'Evaluation results' })
+      ).toBeVisible()
+    })
+
+    // Click Case filter popover -> hydrates loop candidates and filters to Retry loops [1]
+    const filterBtn = screen.getByRole('button', { name: 'Case filter' })
+    await fireEvent.click(filterBtn)
+    const filterPopover = screen.getByRole('group', {
+      name: 'Case filter options',
+    })
+    await waitFor(() => {
+      expect(
+        within(filterPopover).getByRole('button', { name: 'Retry loops' })
+          .textContent
+      ).toContain('[1]')
+    })
+    await fireEvent.click(
+      within(filterPopover).getByRole('button', { name: 'Retry loops' })
+    )
+    expect(filterBtn.textContent).toContain('[1]')
+    expect(
+      screen.getByRole('group', { name: 'Failure navigation' })
+    ).toHaveTextContent('[1/2 fail]')
+
+    // Reset filter to All cases and click a healthy step pill on checkout-500-spike -> jumps & hydrates getEvalStep!
+    await fireEvent.click(filterBtn)
+    await fireEvent.click(
+      within(filterPopover).getByRole('button', { name: 'All cases' })
+    )
+
+    const grid = screen.getByRole('grid', {
+      name: 'gpt-5 + desktop-viewer test cases',
+    })
+    const checkoutRow = grid.querySelector(
+      'tr[data-eval-row-id="case:case-checkout"]'
+    ) as HTMLElement
+    const firstPill = checkoutRow.querySelector(
+      'button.seg-pill'
+    ) as HTMLElement
+    await fireEvent.click(firstPill)
+
+    await waitFor(() => {
+      expect(getEvalStep).toHaveBeenCalledWith(
+        'run-gpt5',
+        'st-1',
+        expect.any(AbortSignal)
+      )
     })
 
     view.unmount()

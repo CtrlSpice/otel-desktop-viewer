@@ -30,13 +30,20 @@ import {
   resolveRunCurrencyMode,
 } from './eval-format'
 import {
+  buildBarcodeSlots,
+  foldRetryLoops,
+  formatStepRangeCell,
+} from './eval-steps'
+import {
   buildEvalColumnCatalog,
   buildEvalTreeRows,
+  caseHasRetryLoop,
   columnOptionsForPicker,
   computeCaseGraderCell,
   computeEvalRunFooterTotals,
   computeResultGraderCell,
   defaultEvalTreeSort,
+  expandableLoopKeys,
   expandableTreeKeys,
   graderHasPassRule,
   isFailedTestCase,
@@ -709,6 +716,7 @@ describe('eval-tree unified outline tree calculations', () => {
       'meta:service',
       'meta:severity',
       'grader:reward',
+      'steps',
       'duration',
       'tools',
       'tokens',
@@ -871,6 +879,168 @@ describe('eval-tree unified outline tree calculations', () => {
       valueText: '0.50',
       qualifier: '[1/2 pass]',
     })
+  })
+
+  it('folds only 3+ consecutive failed turns of the same tool into collapsed retry loops and builds proportional Steps barcodes', () => {
+    const failedTurn = (
+      idx: number,
+      toolName: string,
+      msg: string
+    ): EvalStep[] => [
+      makeStep({
+        id: `m-${idx}`,
+        ordinal: idx * 2,
+        kind: 'model',
+        name: 'glm-5',
+        duration: 1_000_000_000n,
+        totalTokens: 500n,
+        cost: 0.01,
+        costCurrency: 'USD',
+      }),
+      makeStep({
+        id: `t-${idx}`,
+        ordinal: idx * 2 + 1,
+        kind: 'tool',
+        name: toolName,
+        hasError: true,
+        errorMessage: msg,
+        duration: 500_000_000n,
+      }),
+    ]
+
+    const healthyStep = makeStep({
+      id: 'h-0',
+      ordinal: 0,
+      kind: 'model',
+      name: 'glm-5',
+      duration: 400_000_000n,
+    })
+
+    // 3 consecutive failed turns of bash_command fold into one loop;
+    // 2 consecutive failed turns of search_logs do NOT fold;
+    // 3 failed turns across different tools (read_a, read_b, read_c) do NOT fold.
+    const sameToolSteps: EvalStep[] = [
+      healthyStep,
+      ...failedTurn(1, 'bash_command', 'line 1\npermission denied'),
+      ...failedTurn(2, 'bash_command', 'permission denied'),
+      ...failedTurn(3, 'bash_command', 'permission denied'),
+    ]
+    const foldedSame = foldRetryLoops(
+      sameToolSteps,
+      'case:c-loop:res:r-loop:loop'
+    )
+    expect(foldedSame).toHaveLength(2)
+    expect(foldedSame[0]?.kind).toBe('step')
+    expect(foldedSame[1]?.kind).toBe('loop')
+    if (foldedSame[1]?.kind === 'loop') {
+      expect(foldedSame[1].loop.toolName).toBe('bash_command')
+      expect(foldedSame[1].loop.errCount).toBe(3)
+      expect(foldedSame[1].loop.steps).toHaveLength(6)
+      expect(foldedSame[1].loop.toolCallCount).toBe(3)
+      expect(foldedSame[1].loop.tooltip).toContain('bash_command')
+      expect(foldedSame[1].loop.tooltip).toContain('3 failed')
+      expect(foldedSame[1].loop.tooltip).toContain('permission denied')
+    }
+
+    const twoTurnSteps: EvalStep[] = [
+      ...failedTurn(1, 'search_logs', 'timeout'),
+      ...failedTurn(2, 'search_logs', 'timeout'),
+    ]
+    expect(
+      foldRetryLoops(twoTurnSteps, 'two').every(i => i.kind === 'step')
+    ).toBe(true)
+
+    const mixedToolSteps: EvalStep[] = [
+      ...failedTurn(1, 'read_a', 'err a'),
+      ...failedTurn(2, 'read_b', 'err b'),
+      ...failedTurn(3, 'read_c', 'err c'),
+    ]
+    expect(
+      foldRetryLoops(mixedToolSteps, 'mixed').every(i => i.kind === 'step')
+    ).toBe(true)
+
+    const loopCase = makeCase({
+      id: 'c-loop',
+      name: 'loop-case',
+      toolCallCount: 3,
+      hasToolError: true,
+      results: [
+        makeResult({
+          id: 'r-loop',
+          caseID: 'c-loop',
+          toolCallCount: 3,
+          hasToolError: true,
+          steps: sameToolSteps,
+        }),
+      ],
+    })
+    const loopRun: EvalRunDetail = {
+      ...runDetail,
+      cases: [loopCase, repeatedCase],
+    }
+    expect(caseHasRetryLoop(loopCase)).toBe(true)
+    expect(caseHasRetryLoop(passCase)).toBe(false)
+
+    const collapsedRows = buildEvalTreeRows(
+      loopRun,
+      [loopCase, repeatedCase],
+      new Set()
+    )
+    const loopRow = collapsedRows.find(r => r.kind === 'loop')!
+    expect(loopRow).toBeDefined()
+    expect(loopRow.label).toBe('bash_command')
+    expect(loopRow.qualifier).toBe('retry loop · 3 failed')
+    expect(loopRow.qualifierTone).toBe('error')
+    expect(loopRow.subtreeCollapsed).toBe(true)
+    expect(loopRow.toolsCell.hasError).toBe(false)
+
+    const expandedRows = buildEvalTreeRows(
+      loopRun,
+      [loopCase],
+      new Set(),
+      new Set(expandableLoopKeys([loopCase]))
+    )
+    expect(expandedRows.filter(r => r.kind === 'step')).toHaveLength(7)
+
+    // Repeat case Depth 0 uses hyphenated step range without st suffix, and Depth 1 gets barcode.
+    const multiRepeatCase = makeCase({
+      id: 'c-mr',
+      results: [
+        makeResult({ id: 'mr-1', stepCount: 61, steps: [] }),
+        makeResult({ id: 'mr-2', stepCount: 190, steps: [] }),
+      ],
+    })
+    const mrRows = buildEvalTreeRows(
+      { ...runDetail, cases: [multiRepeatCase] },
+      [multiRepeatCase],
+      new Set()
+    )
+    expect(mrRows[0]?.stepsCell.text).toBe('61 - 190')
+    expect(mrRows[0]?.stepsBar).toBeNull()
+    expect(mrRows[1]?.stepsBar?.stepCount).toBe(61)
+    expect(mrRows[2]?.stepsBar?.stepCount).toBe(190)
+
+    expect(formatStepRangeCell([61, 190])).toBe('61 - 190')
+    expect(formatStepRangeCell([45, 45])).toBe('45')
+    expect(formatStepRangeCell([0, 0])).toBe('')
+
+    const leftBarcode = buildBarcodeSlots(
+      sameToolSteps.length,
+      14,
+      sameToolSteps,
+      'left'
+    )
+    expect(leftBarcode.gridCols).toBe(18)
+    expect(leftBarcode.slots.some(s => s.hasError)).toBe(true)
+    const rightBarcode = buildBarcodeSlots(
+      sameToolSteps.length,
+      7,
+      sameToolSteps,
+      'right',
+      3
+    )
+    expect(rightBarcode.slots).toHaveLength(7)
+    expect(rightBarcode.slots[3]?.selected).toBe(true)
   })
 })
 

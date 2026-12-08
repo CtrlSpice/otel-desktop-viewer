@@ -17,6 +17,17 @@
   import { detailPanel } from '@/state/detail-panel.svelte'
   import { createRead } from '@/services/reads'
   import type { AttributeValue } from '@/types/api-types'
+  import type { EvalStepDetail } from '@/types/eval-types'
+  import { themeSignal } from '@/state/theme.svelte'
+  import { nonErrorRunPalette } from '../eval-compare'
+  import { evalRunDisplayName, evalRunModelQualifier } from '../eval-format'
+  import { isEvalStepFailed, type EvalStepJumpRequest } from '../eval-steps'
+  import { resultStepCount } from '../eval-tree'
+  import EvalStepsBubble, {
+    type EvalStepsBubbleGroup,
+  } from './EvalStepsBubble.svelte'
+  import EvalStepMetricsBubble from './EvalStepMetricsBubble.svelte'
+  import type { EvalStepChartGroupInput } from './eval-step-chart'
   import {
     buildEvalDetailGraders,
     buildEvalDetailHeader,
@@ -31,6 +42,10 @@
     selection: EvalDetailSelection | null
     loading?: boolean
     error?: string | null
+    runColor?: string
+    stepJumpRequest?: EvalStepJumpRequest | null
+    hydratedStepPayloads?: ReadonlyMap<string, EvalStepDetail>
+    onRequestStepDetail?: (runID: string, stepID: string) => void
   }
 
   type OutputEntry = {
@@ -45,7 +60,15 @@
     readonly message: string
   }
 
-  let { selection, loading = false, error = null }: Props = $props()
+  let {
+    selection,
+    loading = false,
+    error = null,
+    runColor = 'var(--color-primary)',
+    stepJumpRequest = null,
+    hydratedStepPayloads,
+    onRequestStepDetail,
+  }: Props = $props()
 
   // Retain the displayed selection during refreshes so Copy and Download
   // always serialize the record currently shown in the pane.
@@ -90,10 +113,149 @@
   let copyLabel = $derived(
     displayedSelection?.kind === 'step'
       ? 'step'
-      : displayedSelection?.kind === 'repeat'
-        ? 'repeat'
-        : 'test case'
+      : displayedSelection?.kind === 'loop'
+        ? 'retry loop'
+        : displayedSelection?.kind === 'repeat'
+          ? 'repeat'
+          : 'test case'
   )
+
+  let stepsGroups = $derived.by((): EvalStepsBubbleGroup[] => {
+    const current = displayedSelection
+    if (!current || current.kind === 'step') return []
+    if (current.kind === 'loop') {
+      const { run, result, loop } = current
+      return [
+        {
+          runID: run.id,
+          caseID: current.evalCase.id,
+          groupKey: loop.key,
+          name: evalRunDisplayName(run),
+          modelLabel: evalRunModelQualifier(run),
+          isBase: false,
+          color: runColor,
+          allowColorPick: false,
+          stepCount: loop.steps.length,
+          errorCount: loop.errCount,
+          steps: loop.steps.map(entry => entry.step),
+          stepOffset: loop.startIndex,
+        },
+      ]
+    }
+    if (current.kind === 'repeat') {
+      const count = resultStepCount(current.result)
+      if (count === 0) return []
+      let errCount = 0
+      for (const st of current.result.steps) {
+        if (isEvalStepFailed(st)) errCount++
+      }
+      return [
+        {
+          runID: current.run.id,
+          caseID: current.evalCase.id,
+          groupKey: `${current.run.id}:${current.result.id}`,
+          name: evalRunDisplayName(current.run),
+          modelLabel: evalRunModelQualifier(current.run),
+          isBase: false,
+          color: runColor,
+          allowColorPick: false,
+          stepCount: count,
+          errorCount: errCount,
+          steps: current.result.steps,
+        },
+      ]
+    }
+    const out: EvalStepsBubbleGroup[] = []
+    const hasRepeats = current.evalCase.results.length > 1
+    for (let idx = 0; idx < current.evalCase.results.length; idx++) {
+      const res = current.evalCase.results[idx]!
+      const count = resultStepCount(res)
+      if (count === 0) continue
+      let errCount = 0
+      for (const st of res.steps) {
+        if (isEvalStepFailed(st)) errCount++
+      }
+      const repSuffix = hasRepeats ? ` · #${(res.repeatIndex ?? idx) + 1}` : ''
+      out.push({
+        runID: current.run.id,
+        caseID: current.evalCase.id,
+        groupKey: `${current.run.id}:${res.id}`,
+        name: `${evalRunDisplayName(current.run)}${repSuffix}`,
+        modelLabel: evalRunModelQualifier(current.run),
+        isBase: false,
+        color: runColor,
+        allowColorPick: false,
+        stepCount: count,
+        errorCount: errCount,
+        steps: res.steps,
+      })
+    }
+    return out
+  })
+
+  let mergedJumpSeq = 0
+  let lastExternalJump = $state.raw<EvalStepJumpRequest | null>(null)
+  let effectiveStepJump = $state.raw<EvalStepJumpRequest | null>(null)
+  let activeChartStep = $state.raw<{
+    readonly groupKey: string
+    readonly stepIndex: number
+  } | null>(null)
+
+  $effect.pre(() => {
+    if (stepJumpRequest && stepJumpRequest !== lastExternalJump) {
+      lastExternalJump = stepJumpRequest
+      effectiveStepJump = { ...stepJumpRequest, nonce: ++mergedJumpSeq }
+    }
+  })
+
+  function handleChartStepSelect(jump: EvalStepJumpRequest) {
+    effectiveStepJump = { ...jump, nonce: ++mergedJumpSeq }
+  }
+
+  let stepsResetKey = $derived(
+    displayedSelection?.kind === 'loop'
+      ? displayedSelection.loop.key
+      : displayedSelection?.kind === 'repeat'
+        ? displayedSelection.result.id
+        : displayedSelection?.kind === 'case'
+          ? displayedSelection.evalCase.id
+          : null
+  )
+
+  let stepChartGroups = $derived.by((): EvalStepChartGroupInput[] => {
+    const current = displayedSelection
+    if (
+      !current ||
+      (current.kind !== 'case' && current.kind !== 'repeat') ||
+      stepsGroups.length === 0
+    ) {
+      return []
+    }
+    const palette = nonErrorRunPalette(themeSignal.value)
+    const multiRepeat = stepsGroups.length > 1
+    const results = current.evalCase.results
+    const out: EvalStepChartGroupInput[] = []
+    for (let idx = 0; idx < stepsGroups.length; idx++) {
+      const grp = stepsGroups[idx]!
+      const res =
+        current.kind === 'repeat'
+          ? current.result
+          : results.find(item => grp.groupKey.endsWith(`:${item.id}`))
+      const color = multiRepeat ? palette[idx % palette.length]! : grp.color
+      out.push({
+        runID: grp.runID,
+        caseID: grp.caseID,
+        resultID: res?.id ?? null,
+        groupKey: grp.groupKey,
+        name: grp.name,
+        isBase: grp.isBase,
+        color,
+        currency: res?.costCurrency ?? current.run.costCurrency,
+        steps: grp.steps,
+      })
+    }
+    return out
+  })
 
   const loadRecordJSON = $derived.by(() => {
     const current = displayedSelection
@@ -130,7 +292,9 @@
 
   let caseOutputs = $derived.by((): OutputEntry[] => {
     const current = displayedSelection
-    if (!current || current.kind === 'step') return []
+    if (!current || current.kind === 'step' || current.kind === 'loop') {
+      return []
+    }
     if (current.kind === 'repeat') {
       return isPresentAttributeValue(current.result.output)
         ? [{ id: current.result.id, value: current.result.output }]
@@ -159,7 +323,9 @@
 
   let caseErrors = $derived.by((): ErrorEntry[] => {
     const current = displayedSelection
-    if (!current || current.kind === 'step') return []
+    if (!current || current.kind === 'step' || current.kind === 'loop') {
+      return []
+    }
     if (current.kind === 'repeat') {
       const msg = current.result.errorMessage?.trim()
       return msg ? [{ id: current.result.id, message: msg }] : []
@@ -194,7 +360,9 @@
 
   let caseTarget = $derived.by((): AttributeValue | null => {
     const current = displayedSelection
-    if (!current || current.kind === 'step') return null
+    if (!current || current.kind === 'step' || current.kind === 'loop') {
+      return null
+    }
     return isPresentAttributeValue(current.evalCase.target)
       ? current.evalCase.target
       : null
@@ -202,7 +370,9 @@
 
   let caseInput = $derived.by((): AttributeValue | null => {
     const current = displayedSelection
-    if (!current || current.kind === 'step') return null
+    if (!current || current.kind === 'step' || current.kind === 'loop') {
+      return null
+    }
     return isPresentAttributeValue(current.evalCase.input)
       ? current.evalCase.input
       : null
@@ -387,6 +557,61 @@
             {/if}
           </DetailBubble>
         </div>
+      {:else if displayedSelection.kind === 'loop'}
+        <EvalStepsBubble
+          groups={stepsGroups}
+          resetKey={stepsResetKey}
+          {hydratedStepPayloads}
+          {onRequestStepDetail}
+        />
+
+        <div class="eval-details__bubble">
+          <DetailBubble label="Metadata" disabled={metadataFields.length === 0}>
+            {#if metadataFields.length > 0}
+              <table
+                class="detail-fields w-full"
+                aria-label="Retry loop metadata"
+              >
+                <tbody>
+                  {#each metadataFields as field (field.id)}
+                    {#if field.traceID}
+                      {@const traceID = field.traceID}
+                      <DetailProperty
+                        fieldName={field.key}
+                        qualifier={field.qualifier}
+                        fieldType={field.type ?? ''}
+                        fieldValue={field.value}
+                        showType={false}
+                        sourceKey={displayedSelection}
+                      >
+                        {#snippet value()}
+                          <a
+                            class="eval-trace-link"
+                            href={itemHref('traces', traceID)}
+                            title={traceID}
+                            aria-label={`Open trace ${traceID}`}
+                            onclick={event => openTrace(event, traceID)}
+                          >
+                            <Identifier value={traceID} />
+                          </a>
+                        {/snippet}
+                      </DetailProperty>
+                    {:else}
+                      <DetailProperty
+                        fieldName={field.key}
+                        qualifier={field.qualifier}
+                        fieldType={field.type ?? ''}
+                        fieldValue={field.value}
+                        showType={false}
+                        sourceKey={displayedSelection}
+                      />
+                    {/if}
+                  {/each}
+                </tbody>
+              </table>
+            {/if}
+          </DetailBubble>
+        </div>
       {:else}
         {#if graders.length > 0}
           <section class="eval-details__graders" aria-label="Graders">
@@ -459,6 +684,24 @@
             </table>
           </div>
         {/if}
+
+        <EvalStepsBubble
+          groups={stepsGroups}
+          resetKey={stepsResetKey}
+          jumpRequest={effectiveStepJump}
+          {hydratedStepPayloads}
+          {onRequestStepDetail}
+          onSelectedStepChange={step => {
+            activeChartStep = step
+          }}
+        />
+
+        <EvalStepMetricsBubble
+          groups={stepChartGroups}
+          resetKey={stepsResetKey}
+          selectedStep={activeChartStep}
+          onSelectStep={handleChartStepSelect}
+        />
 
         <div class="eval-details__bubble">
           <DetailBubble label="Input" initialOpen={false} disabled={!caseInput}>

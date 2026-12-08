@@ -125,6 +125,7 @@
     type EvalRunSortColumn,
     type EvalSortDirection,
   } from './eval-format'
+  import { foldRetryLoops, type EvalStepJumpRequest } from './eval-steps'
   import { createRead, createReadMap } from '@/services/reads'
   import { graphColorOverrides } from '@/state/graph-color-overrides.svelte'
   import { themeSignal } from '@/state/theme.svelte'
@@ -249,6 +250,11 @@
     formatError: () => 'Could not load step details.',
   })
 
+  const stepPayloadReads = createReadMap<string, EvalStepDetail>({
+    group: readGroup,
+    formatError: () => 'Could not load step details.',
+  })
+
   type HydratedStepsMap = ReadonlyMap<
     string,
     ReadonlyMap<string, ReadonlyMap<string, readonly EvalStep[]>>
@@ -285,7 +291,12 @@
   let actionError = $state<string | null>(null)
   let displayedRun = $state.raw<EvalRunDetail | null>(null)
   let hydratedStepsByRun = $state.raw<HydratedStepsMap>(new Map())
+  let hydratedStepPayloads = $state.raw<ReadonlyMap<string, EvalStepDetail>>(
+    new Map()
+  )
   let batchStepQueueToken = 0
+  let workspaceJumpNonce = 0
+  let activeStepJump = $state.raw<EvalStepJumpRequest | null>(null)
   let displayedCase = $state.raw<{
     readonly key: string
     readonly detail: EvalCaseDetail
@@ -400,7 +411,10 @@
         const caseID = rawCompareSelection.row.caseID
         return { key: `${runIDs.join(',')}:${caseID}`, runIDs, caseID }
       }
-      if (rawCompareSelection.selection.kind === 'case') {
+      if (
+        rawCompareSelection.selection.kind === 'case' ||
+        rawCompareSelection.selection.kind === 'loop'
+      ) {
         const runID = rawCompareSelection.selection.run.id
         const caseID = rawCompareSelection.selection.evalCase.id
         return { key: `${runID}:${caseID}`, runIDs: [runID], caseID }
@@ -410,7 +424,8 @@
     if (
       rawSingleSelection &&
       (rawSingleSelection.kind === 'case' ||
-        rawSingleSelection.kind === 'repeat')
+        rawSingleSelection.kind === 'repeat' ||
+        rawSingleSelection.kind === 'loop')
     ) {
       const runID = rawSingleSelection.run.id
       const caseID = rawSingleSelection.evalCase.id
@@ -477,6 +492,30 @@
         caseIndex: rawSingleSelection.caseIndex,
       }
     }
+    if (rawSingleSelection.kind === 'loop') {
+      const hydratedResult =
+        hydratedCase.results.find(r => r.id === rawSingleSelection.result.id) ??
+        rawSingleSelection.result
+      const prefix = rawSingleSelection.loop.key.slice(
+        0,
+        rawSingleSelection.loop.key.lastIndexOf(':')
+      )
+      const matched = foldRetryLoops(hydratedResult.steps, prefix).find(
+        item =>
+          item.kind === 'loop' && item.loop.key === rawSingleSelection.loop.key
+      )
+      return {
+        kind: 'loop',
+        run: hydratedRun,
+        evalCase: hydratedCase,
+        caseIndex: rawSingleSelection.caseIndex,
+        result: hydratedResult,
+        loop:
+          matched && matched.kind === 'loop'
+            ? matched.loop
+            : rawSingleSelection.loop,
+      }
+    }
     const hydratedResult =
       hydratedCase.results.find(r => r.id === rawSingleSelection.result.id) ??
       hydratedCase.results[rawSingleSelection.repeatIndex]
@@ -518,21 +557,55 @@
           resolution: { kind: 'compare', row },
         }
       }
-      if (rawCompareSelection.selection.kind === 'case') {
+      if (
+        rawCompareSelection.selection.kind === 'case' ||
+        rawCompareSelection.selection.kind === 'loop'
+      ) {
         if (!resolvedCaseDetail) return null
         const targetRun = rawCompareSelection.selection.run
         const hydratedRun = hydrateRunForCase(targetRun, resolvedCaseDetail)
         const hydratedCase = resolvedCaseDetail.casesByRunID.get(targetRun.id)
         if (!hydratedCase) return null
+        if (rawCompareSelection.selection.kind === 'case') {
+          return {
+            model: compareModel,
+            resolution: {
+              kind: 'detail',
+              selection: {
+                kind: 'case',
+                run: hydratedRun,
+                evalCase: hydratedCase,
+                caseIndex: rawCompareSelection.selection.caseIndex,
+              },
+            },
+          }
+        }
+        const loopSelection = rawCompareSelection.selection
+        const hydratedResult =
+          hydratedCase.results.find(r => r.id === loopSelection.result.id) ??
+          loopSelection.result
+        const prefix = loopSelection.loop.key.slice(
+          0,
+          loopSelection.loop.key.lastIndexOf(':')
+        )
+        const matched = foldRetryLoops(hydratedResult.steps, prefix).find(
+          item =>
+            item.kind === 'loop' && item.loop.key === loopSelection.loop.key
+        )
         return {
           model: compareModel,
           resolution: {
             kind: 'detail',
             selection: {
-              kind: 'case',
+              kind: 'loop',
               run: hydratedRun,
               evalCase: hydratedCase,
-              caseIndex: rawCompareSelection.selection.caseIndex,
+              caseIndex: loopSelection.caseIndex,
+              result: hydratedResult,
+              loop:
+                matched && matched.kind === 'loop'
+                  ? matched.loop
+                  : loopSelection.loop,
             },
           },
         }
@@ -623,6 +696,43 @@
     for (const key of keysToDelete) {
       stepHydrationReads.delete(key)
     }
+    let payloadsMutated = false
+    const nextPayloads = new Map(hydratedStepPayloads)
+    for (const key of nextPayloads.keys()) {
+      if (key.startsWith(prefix)) {
+        nextPayloads.delete(key)
+        payloadsMutated = true
+      }
+    }
+    if (payloadsMutated) {
+      hydratedStepPayloads = nextPayloads
+    }
+    const payloadReadKeys: string[] = []
+    for (const key of stepPayloadReads.keys()) {
+      if (key.startsWith(prefix)) {
+        payloadReadKeys.push(key)
+      }
+    }
+    for (const key of payloadReadKeys) {
+      stepPayloadReads.delete(key)
+    }
+  }
+
+  function requestStepDetail(runID: string, stepID: string): Promise<void> {
+    const key = `${runID}:${stepID}`
+    if (hydratedStepPayloads.has(key)) return Promise.resolve()
+    return stepPayloadReads.for(key).load(
+      signal => telemetryAPI.getEvalStep(runID, stepID, signal),
+      detail => {
+        const next = new Map(hydratedStepPayloads)
+        next.set(key, detail)
+        hydratedStepPayloads = next
+      }
+    )
+  }
+
+  function handleSelectStepRange(jump: EvalStepJumpRequest) {
+    activeStepJump = { ...jump, nonce: ++workspaceJumpNonce }
   }
 
   function cancelStepHydrations() {
@@ -846,6 +956,8 @@
 
   function exitCompareMode() {
     cancelStepHydrations()
+    stepPayloadReads.clear()
+    activeStepJump = null
     compareMode = false
     compareTargetIDs = []
     selectedCompareRowID = null
@@ -860,6 +972,7 @@
     if (!displayedRun && sortedRuns.length > 0) {
       selectRun(sortedRuns[0].id)
     }
+    activeStepJump = null
     compareMode = true
     compareTargetIDs = []
     selectedCompareRowID = null
@@ -886,6 +999,7 @@
   function selectRun(runID: string) {
     actionError = null
     if (runID !== selectedRunID) {
+      activeStepJump = null
       navigateToRun(runID, 'push')
     }
   }
@@ -1163,6 +1277,7 @@
         onRequestCaseSteps={requestCaseSteps}
         onExpandAllSteps={requestBatchCaseSteps}
         onCollapseAllSteps={cancelStepHydrations}
+        onSelectStepRange={handleSelectStepRange}
       />
     {:else if effectiveRun}
       {@const activeRun = effectiveRun}
@@ -1173,6 +1288,7 @@
         onExpandAllSteps={(runID, caseIDs) =>
           requestBatchCaseSteps(caseIDs.map(caseID => ({ runID, caseID })))}
         onCollapseAllSteps={cancelStepHydrations}
+        onSelectStepRange={handleSelectStepRange}
       />
     {:else if !listRead.pending && sortedRuns.length === 0}
       <div class="p-6 text-sm text-subtle">
@@ -1192,8 +1308,12 @@
           selection={compareDetailState?.resolution.kind === 'detail'
             ? compareDetailState.resolution.selection
             : null}
+          runColor={resolvedRunColors.get(rawCompareSelection.selection.run.id)}
           loading={detailPending}
           error={detailError}
+          stepJumpRequest={activeStepJump}
+          {hydratedStepPayloads}
+          onRequestStepDetail={requestStepDetail}
         />
       {:else}
         <EvalCompareDetails
@@ -1205,6 +1325,9 @@
           loading={detailPending}
           error={detailError}
           bind:showRunBackdrops
+          stepJumpRequest={activeStepJump}
+          {hydratedStepPayloads}
+          onRequestStepDetail={requestStepDetail}
         />
       {/if}
     {:else}
@@ -1212,6 +1335,9 @@
         selection={detailSelection}
         loading={detailPending}
         error={detailError}
+        stepJumpRequest={activeStepJump}
+        {hydratedStepPayloads}
+        onRequestStepDetail={requestStepDetail}
       />
     {/if}
   {/snippet}

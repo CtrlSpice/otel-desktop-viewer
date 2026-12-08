@@ -12,6 +12,7 @@ import {
   formatEvalScore,
   type EvalSemanticDot,
 } from '../eval-format'
+import { foldRetryLoops, type EvalRetryLoop } from '../eval-steps'
 import {
   caseDisplayName,
   caseOutcomeDot,
@@ -35,6 +36,14 @@ export type EvalDetailSelection =
       readonly caseIndex: number
       readonly result: EvalResult
       readonly repeatIndex: number
+    }
+  | {
+      readonly kind: 'loop'
+      readonly run: EvalRunDetail
+      readonly evalCase: EvalCase
+      readonly caseIndex: number
+      readonly result: EvalResult
+      readonly loop: EvalRetryLoop
     }
   | {
       readonly kind: 'step'
@@ -94,6 +103,23 @@ export function resolveEvalSelection(
 
     if (evalCase.results.length === 1) {
       const result = evalCase.results[0]
+      const loopPrefix = `${caseKey}:res:${result.id}:loop`
+      if (selectedRowID.startsWith(`${loopPrefix}:`)) {
+        const folded = foldRetryLoops(result.steps, loopPrefix)
+        const matched = folded.find(
+          item => item.kind === 'loop' && item.loop.key === selectedRowID
+        )
+        if (matched && matched.kind === 'loop') {
+          return {
+            kind: 'loop',
+            run,
+            evalCase,
+            caseIndex,
+            result,
+            loop: matched.loop,
+          }
+        }
+      }
       for (const step of result.steps) {
         if (selectedRowID === `${caseKey}:step:${step.id}`) {
           return { kind: 'step', run, evalCase, caseIndex, result, step }
@@ -119,6 +145,23 @@ export function resolveEvalSelection(
         }
       }
       if (!selectedRowID.startsWith(`${repKey}:`)) continue
+      const repLoopPrefix = `${repKey}:loop`
+      if (selectedRowID.startsWith(`${repLoopPrefix}:`)) {
+        const folded = foldRetryLoops(result.steps, repLoopPrefix)
+        const matched = folded.find(
+          item => item.kind === 'loop' && item.loop.key === selectedRowID
+        )
+        if (matched && matched.kind === 'loop') {
+          return {
+            kind: 'loop',
+            run,
+            evalCase,
+            caseIndex,
+            result,
+            loop: matched.loop,
+          }
+        }
+      }
       for (const step of result.steps) {
         if (selectedRowID === `${repKey}:step:${step.id}`) {
           return { kind: 'step', run, evalCase, caseIndex, result, step }
@@ -144,6 +187,16 @@ function resultStatusPassFallback(result: EvalResult): boolean | null {
 export function buildEvalDetailHeader(
   selection: EvalDetailSelection
 ): EvalDetailHeader {
+  if (selection.kind === 'loop') {
+    return {
+      title: selection.loop.toolName,
+      subtitle: `retry loop · ${selection.loop.errCount} failed`,
+      qualifier: '',
+      dot: 'fail',
+      badgeText: `Steps ${selection.loop.startIndex + 1} - ${selection.loop.endIndex + 1}`,
+    }
+  }
+
   if (selection.kind === 'step') {
     const rawName = selection.step.name?.trim() ?? ''
     const rawKind = selection.step.kind?.trim() ?? ''
@@ -446,6 +499,45 @@ export function buildEvalDetailMetadata(
   selection: EvalDetailSelection
 ): EvalMetadataField[] {
   const fields: EvalMetadataField[] = []
+
+  if (selection.kind === 'loop') {
+    const { loop, result, run } = selection
+    if (loop.durationNs !== null) {
+      fields.push({
+        id: 'duration',
+        key: 'duration',
+        value: formatDuration(loop.durationNs),
+      })
+    }
+    if (loop.toolCallCount > 0) {
+      fields.push({
+        id: 'Tool calls',
+        key: 'Tool calls',
+        value: String(loop.toolCallCount),
+      })
+    }
+    const tokens = formatTokenBreakdown(loop.totalTokens, null, null)
+    if (tokens) {
+      fields.push({ id: 'total_tokens', key: 'total_tokens', value: tokens })
+    }
+    const cost = formatSingleCost(
+      loop.cost,
+      loop.costCurrency ?? result.costCurrency ?? run.costCurrency
+    )
+    if (cost) {
+      fields.push({ id: 'cost', key: 'cost', value: cost })
+    }
+    const traceID = result.traceID?.trim()
+    if (traceID) {
+      fields.push({
+        id: 'trace_id',
+        key: 'trace_id',
+        value: traceID,
+        traceID,
+      })
+    }
+    return fields
+  }
 
   if (selection.kind === 'step') {
     const { step } = selection
@@ -754,6 +846,18 @@ export function serializeEvalSelectionJSON(
           ['target', serializeOptionalAttribute(selection.evalCase.target)],
           ['result', serializeResultJSON(selection.result)],
         ])
+      case 'loop':
+        return formatJsonObject([
+          ['runID', JSON.stringify(selection.run.id)],
+          ['caseID', JSON.stringify(selection.evalCase.id)],
+          ['resultID', JSON.stringify(selection.result.id)],
+          ['toolName', JSON.stringify(selection.loop.toolName)],
+          ['failedCount', String(selection.loop.errCount)],
+          [
+            'steps',
+            `[${selection.loop.steps.map(item => serializeStepJSON(item.step)).join(',')}]`,
+          ],
+        ])
       case 'step':
         return formatJsonObject([
           ['runID', JSON.stringify(selection.run.id)],
@@ -775,6 +879,8 @@ export function evalSelectionDownloadFilename(
       return `eval-case-${selection.evalCase.id}.json`
     case 'repeat':
       return `eval-result-${selection.result.id}.json`
+    case 'loop':
+      return `eval-loop-${selection.evalCase.id}-${selection.loop.startIndex + 1}.json`
     case 'step':
       return `eval-step-${selection.step.id}.json`
   }

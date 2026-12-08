@@ -1,0 +1,24 @@
+.madoromi-tooltip {
+  position: fixed;
+  left: 0;
+  top: 0;
+  z-index: 9999;
+  pointer-events: none;
+  background: var(--color-base-200);
+  color: var(--color-base-content);
+  box-shadow: var(--popover-shadow);
+  font-weight: 400;
+  font-size: 0.75rem;
+  line-height: 1.35;
+  border-radius: 0.5rem;
+  padding: 0.25rem 0.5rem;
+  max-width: min(26rem, calc(100vw - 2rem));
+  white-space: normal;
+  overflow-wrap: anywhere;
+  opacity: 0;
+  transition: opacity 80ms ease;
+}
+
+.madoromi-tooltip[data-open='true'] {
+  opacity: 1;
+}
