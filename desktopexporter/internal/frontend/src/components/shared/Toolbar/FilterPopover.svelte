@@ -76,17 +76,6 @@
     popover?.hidePopover()
     trigger?.focus({ preventScroll: true })
   }
-
-  const accessibleLabel = $derived.by(() => {
-    const base = compact ? label : `${label} filter`
-    if (count > 0) {
-      return `${base} ${showCount ? `[${count}]` : `(${count})`}`
-    }
-    if (custom) {
-      return `${base}: custom query`
-    }
-    return base
-  })
 </script>
 
 <button
@@ -97,7 +86,7 @@
       ? 'btn btn-xs chart-header-control tooltip tooltip-left'
       : 'btn btn-ghost btn-sm rounded-full text-sm font-normal')}
   class:text-primary={count > 0 || custom}
-  aria-label={accessibleLabel}
+  aria-label={compact ? label : `${label} filter`}
   data-tip={compact ? (tooltip ?? label) : undefined}
   aria-expanded={open}
   aria-haspopup={role === 'dialog' ? 'dialog' : undefined}

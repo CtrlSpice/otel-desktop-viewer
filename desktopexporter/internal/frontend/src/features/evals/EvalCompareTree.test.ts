@@ -905,7 +905,7 @@ describe('EvalCompareTree', () => {
       within(popover).getByRole('button', { name: 'Apply' })
     )
 
-    expect(outcomesBtn).toHaveAccessibleName('Outcomes [2]')
+    expect(outcomesBtn.textContent).toContain('[2]')
     const grid = screen.getByRole('grid', { name: 'Evaluation run comparison' })
     expect(
       grid.querySelector('tr[data-eval-compare-row-id="case:c-regressed"]')
@@ -956,7 +956,7 @@ describe('EvalCompareTree', () => {
     ).toHaveLength(6)
 
     // Clear + Apply restores all 4 cases
-    await fireEvent.click(screen.getByRole('button', { name: 'Outcomes [2]' }))
+    await fireEvent.click(outcomesBtn)
     await fireEvent.click(
       within(popover).getByRole('button', { name: 'Clear outcomes filter' })
     )

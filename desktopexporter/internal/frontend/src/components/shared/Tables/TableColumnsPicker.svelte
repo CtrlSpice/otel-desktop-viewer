@@ -75,7 +75,7 @@
   type="button"
   popovertarget={popoverID}
   aria-expanded={open}
-  aria-label={showCount ? `Columns [${selected.length}]` : 'Columns'}
+  aria-label="Columns"
   data-tip="Select columns"
   class="btn btn-xs chart-header-control tooltip tooltip-left"
 >

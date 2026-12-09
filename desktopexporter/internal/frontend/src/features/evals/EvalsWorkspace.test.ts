@@ -904,7 +904,7 @@ describe('EvalsWorkspace and EvalRunTree', () => {
     })
 
     // Clear + Apply clears dataset filter.
-    await fireEvent.click(screen.getByRole('button', { name: 'Filters [1]' }))
+    await fireEvent.click(screen.getByRole('button', { name: 'Filters' }))
     await fireEvent.click(
       within(filterPopover).getByRole('button', { name: 'Clear filters' })
     )
@@ -1763,7 +1763,7 @@ describe('EvalsWorkspace and EvalRunTree', () => {
     await fireEvent.click(
       within(filterPopover).getByRole('button', { name: 'Retry loops [1]' })
     )
-    expect(filterBtn).toHaveAccessibleName('Case filter [1]')
+    expect(filterBtn.textContent).toContain('[1]')
     expect(
       screen.getByRole('group', { name: 'Failure navigation' })
     ).toHaveTextContent('[1/2 fail]')
