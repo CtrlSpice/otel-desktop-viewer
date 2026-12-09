@@ -13,7 +13,7 @@
   import ScrollToTopButton from '@/components/shared/ScrollToTopButton.svelte'
   import LogField from '@/components/shared/Detail/DetailProperty.svelte'
   import AttributeRows from '@/components/shared/Detail/AttributeRows.svelte'
-  import AssociatedTrace from './AssociatedTrace.svelte'
+  import AssociatedTrace from '@/components/shared/Detail/AssociatedTrace.svelte'
   import { severityLabel as buildSeverityLabel } from '@/features/logs/log-severity'
   import LogSeverity from './LogSeverity.svelte'
   import { formatTimestamp } from '@/utils/time'

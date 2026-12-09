@@ -43,6 +43,7 @@
     EMPTY_TEXT_CELL,
     evalCaseRowID,
     evalRepeatRowID,
+    evalTreeRowDotColor,
     expandableLoopKeys,
     expandableTreeKeys,
     graderHasPassRule,
@@ -239,10 +240,9 @@
   let pickerOptions = $derived(columnOptionsForPicker(catalog))
 
   function isDefaultColumn(col: EvalTreeColumnDef): boolean {
-    if (col.kind === 'metadata') return false
+    if (col.kind === 'steps') return true
     if (col.kind === 'grader') return col.key === primaryGraderName
-    if (col.kind === 'cost' && col.count === 0) return false
-    return true
+    return false
   }
 
   let activeColumnIDs = $derived(
@@ -263,8 +263,8 @@
     {
       id: 'case',
       label: 'Test case',
-      min: 130,
-      width: 184,
+      min: 184,
+      width: 240,
     },
     ...activeColumns.map(col => ({
       id: col.id,
@@ -851,6 +851,7 @@
         {#each rows as row, rowIdx (row.id)}
           {@const toggleKey = row.toggleKey}
           {@const ariaMeta = rowAriaMeta[rowIdx]}
+          {@const dotColor = evalTreeRowDotColor(row)}
           <tr
             class="table-row item-state"
             class:table-row--selected={selectedRowID === row.id}
@@ -876,7 +877,8 @@
                 name={row.label}
                 depth={row.depth}
                 tree={row.tree}
-                color={row.nodeColor}
+                color={dotColor}
+                showDot={Boolean(dotColor)}
                 subtreeCollapsed={row.subtreeCollapsed}
                 toggleLabel={toggleLabelForRow(row)}
                 onToggle={toggleKey
@@ -1123,7 +1125,7 @@
 
   .eval-run-tree__loop-label {
     flex: 0 1 auto;
-    min-width: 2.75rem;
+    min-width: min(5.5rem, 55%);
   }
 
   .eval-run-tree__loop-qual {

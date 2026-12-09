@@ -279,7 +279,7 @@ func evalSearchResolver() search.FieldMapper {
 		case "grade.explanation":
 			return search.Text("g.explanation"), nil
 		case "grade.passed":
-			return search.Text("g.passed::varchar"), nil
+			return search.Boolean("g.passed"), nil
 		case "grade.score":
 			return search.ResolvedExpression{SQL: "g.score", OperandMode: search.AttributeDoubleOperand}, nil
 		case "step.kind":

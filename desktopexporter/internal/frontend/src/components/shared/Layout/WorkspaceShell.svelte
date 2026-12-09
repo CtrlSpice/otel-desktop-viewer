@@ -31,6 +31,7 @@
     loadingMessage?: string
     loadingRequestKey?: string
     drawerChromeToolbar?: Snippet
+    hideTimeFilter?: boolean
     drawerSearch?: Snippet
     drawerControls?: Snippet
     drawerFooter?: Snippet
@@ -95,6 +96,7 @@
     loadingMessage,
     loadingRequestKey,
     drawerChromeToolbar,
+    hideTimeFilter,
     drawerSearch,
     drawerControls,
     drawerFooter,
@@ -182,6 +184,7 @@
     {refreshAsideTip}
     {loading}
     {drawerChromeToolbar}
+    {hideTimeFilter}
     {drawerSearch}
     {drawerControls}
     {drawerContent}

@@ -68,6 +68,11 @@ export type EvalDetailHeader = {
   readonly badgeText: string
 }
 
+export type EvalTraceRef = {
+  readonly traceID: string
+  readonly spanID: string | null
+}
+
 export type EvalDetailGraderRow = {
   readonly id: string
   readonly name: string
@@ -75,6 +80,7 @@ export type EvalDetailGraderRow = {
   readonly scoreText: string
   readonly verdictText: string
   readonly explanation: string | null
+  readonly traceRef?: EvalTraceRef | null
 }
 
 export type EvalMetadataField = {
@@ -84,6 +90,66 @@ export type EvalMetadataField = {
   readonly type?: string
   readonly value: string
   readonly traceID?: string
+  readonly spanID?: string | null
+}
+
+export function atomicTraceRef(
+  record:
+    | {
+        readonly traceID: string | null
+        readonly spanID?: string | null
+      }
+    | null
+    | undefined
+): EvalTraceRef | null {
+  const traceID = record?.traceID?.trim()
+  if (!traceID) return null
+  return {
+    traceID,
+    spanID: record?.spanID?.trim() || null,
+  }
+}
+
+export function resolveEvalSelectionTraceRef(
+  selection: EvalDetailSelection
+): EvalTraceRef | null {
+  if (selection.kind === 'step') {
+    return (
+      atomicTraceRef(selection.step) ??
+      atomicTraceRef(selection.result) ??
+      atomicTraceRef(selection.run)
+    )
+  }
+  if (selection.kind === 'loop') {
+    const steps = selection.loop.steps
+    if (steps.length > 0) {
+      const firstTraceID = steps[0]!.step.traceID?.trim() || ''
+      if (
+        firstTraceID &&
+        steps.every(
+          entry => (entry.step.traceID?.trim() || '') === firstTraceID
+        )
+      ) {
+        if (steps.length === 1) {
+          return atomicTraceRef(steps[0]!.step)
+        }
+        return { traceID: firstTraceID, spanID: null }
+      }
+    }
+    return atomicTraceRef(selection.result) ?? atomicTraceRef(selection.run)
+  }
+  if (selection.kind === 'repeat') {
+    return atomicTraceRef(selection.result) ?? atomicTraceRef(selection.run)
+  }
+  if (selection.evalCase.results.length === 1) {
+    return (
+      atomicTraceRef(selection.evalCase.results[0]) ??
+      atomicTraceRef(selection.run)
+    )
+  }
+  return selection.evalCase.results.some(res => atomicTraceRef(res) !== null)
+    ? null
+    : atomicTraceRef(selection.run)
 }
 
 export function isPresentAttributeValue(
@@ -194,6 +260,15 @@ export function buildEvalDetailHeader(
   selection: EvalDetailSelection
 ): EvalDetailHeader {
   if (selection.kind === 'loop') {
+    if (selection.loop.errCount === 0) {
+      return {
+        title: selection.loop.toolName,
+        subtitle: '',
+        qualifier: `${selection.loop.turnCount} turns · Steps ${selection.loop.startIndex + 1} to ${selection.loop.endIndex + 1}`,
+        dot: 'none',
+        badgeText: '',
+      }
+    }
     return {
       title: selection.loop.toolName,
       subtitle: `retry loop · ${selection.loop.errCount} failed`,
@@ -295,15 +370,18 @@ function singleResultGraderRow(
   const scoreText = score !== null ? formatEvalScore(score) : ''
   const passed = grade?.passed ?? fallbackPass
   const explanation = grade?.explanation?.trim() || null
+  const traceRef = atomicTraceRef(grade)
+  const id = grade?.id ?? `${result.id}:${graderName}`
 
   if (passed === true && !result.hasError) {
     return {
-      id: grade?.id ?? `${result.id}:${graderName}`,
+      id,
       name: graderName,
       dot: 'pass',
       scoreText,
       verdictText: scoreText ? '(Pass)' : 'Pass',
       explanation,
+      traceRef,
     }
   }
 
@@ -313,34 +391,37 @@ function singleResultGraderRow(
     (isPrimary && result.hasError && (hasPassRule || score === null))
   ) {
     return {
-      id: grade?.id ?? `${result.id}:${graderName}`,
+      id,
       name: graderName,
       dot: 'fail',
       scoreText,
       verdictText: scoreText ? '(Fail)' : 'Fail',
       explanation,
+      traceRef,
     }
   }
 
   if (score !== null) {
     return {
-      id: grade?.id ?? `${result.id}:${graderName}`,
+      id,
       name: graderName,
       dot: hasPassRule ? 'warn' : 'none',
       scoreText,
       verdictText: '',
       explanation,
+      traceRef,
     }
   }
 
   if (explanation) {
     return {
-      id: grade?.id ?? `${result.id}:${graderName}`,
+      id,
       name: graderName,
       dot: hasPassRule ? 'warn' : 'none',
       scoreText: '',
       verdictText: '',
       explanation,
+      traceRef,
     }
   }
 
@@ -533,13 +614,14 @@ export function buildEvalDetailMetadata(
     if (cost) {
       fields.push({ id: 'cost', key: 'cost', value: cost })
     }
-    const traceID = result.traceID?.trim()
-    if (traceID) {
+    const traceRef = resolveEvalSelectionTraceRef(selection)
+    if (traceRef) {
       fields.push({
         id: 'trace_id',
         key: 'trace_id',
-        value: traceID,
-        traceID,
+        value: traceRef.traceID,
+        traceID: traceRef.traceID,
+        spanID: traceRef.spanID,
       })
     }
     return fields
@@ -569,13 +651,17 @@ export function buildEvalDetailMetadata(
     if (cost) {
       fields.push({ id: 'cost', key: 'cost', value: cost })
     }
-    const stepTraceID = step.traceID?.trim()
-    if (stepTraceID) {
+    const traceRef =
+      atomicTraceRef(step) ??
+      atomicTraceRef(selection.result) ??
+      atomicTraceRef(selection.run)
+    if (traceRef) {
       fields.push({
         id: 'trace_id',
         key: 'trace_id',
-        value: stepTraceID,
-        traceID: stepTraceID,
+        value: traceRef.traceID,
+        traceID: traceRef.traceID,
+        spanID: traceRef.spanID,
       })
     }
     return fields
@@ -646,26 +732,42 @@ export function buildEvalDetailMetadata(
   }
 
   if (singleResult) {
-    const resultTraceID = singleResult.traceID?.trim()
-    if (resultTraceID) {
+    const traceRef = atomicTraceRef(singleResult) ?? atomicTraceRef(run)
+    if (traceRef) {
       fields.push({
         id: 'trace_id',
         key: 'trace_id',
-        value: resultTraceID,
-        traceID: resultTraceID,
+        value: traceRef.traceID,
+        traceID: traceRef.traceID,
+        spanID: traceRef.spanID,
       })
     }
   } else {
+    let anyResultTrace = false
     for (let idx = 0; idx < evalCase.results.length; idx++) {
       const res = evalCase.results[idx]
-      const resultTraceID = res.traceID?.trim()
-      if (resultTraceID) {
+      const resultTraceRef = atomicTraceRef(res)
+      if (resultTraceRef) {
+        anyResultTrace = true
         fields.push({
           id: `trace_id:${res.id}`,
           key: 'trace_id',
           qualifier: `#${(res.repeatIndex ?? idx) + 1}`,
-          value: resultTraceID,
-          traceID: resultTraceID,
+          value: resultTraceRef.traceID,
+          traceID: resultTraceRef.traceID,
+          spanID: resultTraceRef.spanID,
+        })
+      }
+    }
+    if (!anyResultTrace) {
+      const runTraceRef = atomicTraceRef(run)
+      if (runTraceRef) {
+        fields.push({
+          id: 'trace_id',
+          key: 'trace_id',
+          value: runTraceRef.traceID,
+          traceID: runTraceRef.traceID,
+          spanID: runTraceRef.spanID,
         })
       }
     }

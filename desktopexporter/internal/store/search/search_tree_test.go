@@ -940,3 +940,47 @@ func TestValidateQueryTreeDepthAndNodeCaps(t *testing.T) {
 	err = ValidateQueryTree(&wide)
 	require.ErrorIs(t, err, ErrInvalidQuery)
 }
+
+func TestBuildOperatorCondition_BooleanOperand(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		op       string
+		value    string
+		wantSQL  string
+		wantArgs []NamedParam
+	}{
+		{"lowercase true", "=", "true", "g.passed = $1", []NamedParam{{"value_0", true}}},
+		{"uppercase TRUE", "=", "TRUE", "g.passed = $1", []NamedParam{{"value_0", true}}},
+		{"mixed False", "=", "False", "g.passed = $1", []NamedParam{{"value_0", false}}},
+		{"not equals true", "!=", "true", "g.passed != $1", []NamedParam{{"value_0", true}}},
+		{"IN list", "IN", `["true","False"]`, "g.passed in cast($1 as boolean[])", []NamedParam{{"value_0", []any{true, false}}}},
+		{"NOT IN list", "NOT IN", `["TRUE"]`, "g.passed not in cast($1 as boolean[])", []NamedParam{{"value_0", []any{true}}}},
+		{"IS NULL", "IS NULL", "", "g.passed is null", nil},
+		{"IS NOT NULL", "IS NOT NULL", "", "g.passed is not null", nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var params []NamedParam
+			sql, err := BuildOperatorCondition(Boolean("g.passed"), &Query{FieldOperator: tc.op, Value: tc.value}, &params)
+			require.NoError(t, err)
+			assert.Equal(t, tc.wantSQL, sql)
+			assert.Equal(t, tc.wantArgs, params)
+		})
+	}
+
+	for _, tc := range []struct {
+		name  string
+		op    string
+		value string
+	}{
+		{"invalid scalar", "=", "maybe"},
+		{"empty scalar", "=", ""},
+		{"invalid list element", "IN", `["true","maybe"]`},
+		{"unsupported operator", ">", "true"},
+		{"unsupported text operator", "CONTAINS", "true"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := BuildOperatorCondition(Boolean("g.passed"), &Query{FieldOperator: tc.op, Value: tc.value}, &[]NamedParam{})
+			assert.ErrorIs(t, err, ErrInvalidQuery)
+		})
+	}
+}

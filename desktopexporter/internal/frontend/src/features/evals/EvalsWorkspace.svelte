@@ -1,66 +1,211 @@
 <script module lang="ts">
   import {
-    builtinFieldReference,
     getOperatorsForFieldType,
     type FieldDefinition,
   } from '@/search/model'
   import type { SearchDefinition } from '@/components/shared/Search/search-editor-api'
 
-  function stringEvalField(
+  function evalField(
     name: string,
-    owner: 'experiment' | 'result',
-    description: string
+    owner: 'experiment' | 'case' | 'result' | 'grade' | 'step',
+    type: 'string' | 'int64' | 'float64' | 'boolean',
+    description: string,
+    enumValues?: readonly string[]
   ): FieldDefinition {
+    const dot = name.indexOf('.')
+    const path = dot >= 0 ? [name.slice(dot + 1)] : [name]
     return {
-      ...builtinFieldReference(name, owner),
+      owner,
+      path,
       name,
-      type: 'string',
-      operators: getOperatorsForFieldType('string'),
+      type,
+      operators: getOperatorsForFieldType(type),
       description,
+      enumValues,
     }
   }
 
   const EVALS_SEARCH_DEFINITION: SearchDefinition = {
     path: '/evals',
-    label: 'runs',
+    label: 'evals',
     fields: [
-      stringEvalField('dataset', 'experiment', 'Dataset name for the run'),
-      stringEvalField('name', 'experiment', 'Run display name'),
-      stringEvalField(
+      evalField('dataset', 'experiment', 'string', 'Dataset name for the run'),
+      evalField('name', 'experiment', 'string', 'Run display name'),
+      evalField(
         'source',
         'experiment',
+        'string',
         'Evaluation harness or import format'
       ),
-      stringEvalField('model', 'experiment', 'Evaluated model identifier'),
-      stringEvalField('agent', 'experiment', 'Evaluated agent or harness'),
-      stringEvalField(
+      evalField(
+        'sourceEvalID',
+        'experiment',
+        'string',
+        'Source evaluation identifier'
+      ),
+      evalField(
+        'sourcePath',
+        'experiment',
+        'string',
+        'Source file or directory path'
+      ),
+      evalField('model', 'experiment', 'string', 'Evaluated model identifier'),
+      evalField('agent', 'experiment', 'string', 'Evaluated agent or harness'),
+      evalField(
         'promptVariant',
         'experiment',
+        'string',
         'Prompt or configuration variant'
       ),
-      stringEvalField('costCurrency', 'experiment', 'Recorded cost currency'),
-      {
-        ...builtinFieldReference('cost', 'experiment'),
-        name: 'cost',
-        type: 'float64',
-        operators: getOperatorsForFieldType('float64'),
-        description: 'Total recorded run cost',
-      },
-      stringEvalField(
+      evalField(
+        'costCurrency',
+        'experiment',
+        'string',
+        'Recorded cost currency'
+      ),
+      evalField('cost', 'experiment', 'float64', 'Total recorded run cost'),
+      evalField(
+        'inputTokens',
+        'experiment',
+        'int64',
+        'Total input tokens across the run'
+      ),
+      evalField(
+        'outputTokens',
+        'experiment',
+        'int64',
+        'Total output tokens across the run'
+      ),
+      evalField(
+        'totalTokens',
+        'experiment',
+        'int64',
+        'Total tokens across the run'
+      ),
+      evalField(
+        'duration',
+        'experiment',
+        'int64',
+        'Run duration (e.g. "30s", "500ms")'
+      ),
+      evalField('case.name', 'case', 'string', 'Test case display name'),
+      evalField(
+        'case.sourceCaseID',
+        'case',
+        'string',
+        'Source benchmark test case identifier'
+      ),
+      evalField(
+        'case.ordinal',
+        'case',
+        'int64',
+        'Zero-based test case ordinal'
+      ),
+      evalField(
         'result.status',
         'result',
+        'string',
         'Execution status on any test case result'
       ),
-      stringEvalField(
+      evalField(
         'result.errorMessage',
         'result',
+        'string',
         'Error message recorded on a test case result'
       ),
+      evalField(
+        'result.repeatIndex',
+        'result',
+        'int64',
+        'Zero-based repeat index on a result'
+      ),
+      evalField(
+        'result.ordinal',
+        'result',
+        'int64',
+        'Zero-based result ordinal'
+      ),
+      evalField(
+        'result.inputTokens',
+        'result',
+        'int64',
+        'Input tokens on a test case result'
+      ),
+      evalField(
+        'result.outputTokens',
+        'result',
+        'int64',
+        'Output tokens on a test case result'
+      ),
+      evalField(
+        'result.totalTokens',
+        'result',
+        'int64',
+        'Total tokens on a test case result'
+      ),
+      evalField(
+        'result.cost',
+        'result',
+        'float64',
+        'Cost recorded on a test case result'
+      ),
+      evalField('grade.name', 'grade', 'string', 'Grader metric name'),
+      evalField('grade.grader', 'grade', 'string', 'Grader verifier name'),
+      evalField(
+        'grade.explanation',
+        'grade',
+        'string',
+        'Grader rationale or explanation text'
+      ),
+      evalField(
+        'grade.passed',
+        'grade',
+        'boolean',
+        'Boolean pass verdict recorded by a grader',
+        ['true', 'false']
+      ),
+      evalField(
+        'grade.score',
+        'grade',
+        'float64',
+        'Numeric score recorded by a grader'
+      ),
+      evalField(
+        'step.kind',
+        'step',
+        'string',
+        'Step kind (model, tool, observation)'
+      ),
+      evalField('step.name', 'step', 'string', 'Step or tool name'),
+      evalField('step.status', 'step', 'string', 'Execution status on a step'),
+      evalField(
+        'step.errorMessage',
+        'step',
+        'string',
+        'Error message recorded on a step'
+      ),
+      evalField(
+        'step.ordinal',
+        'step',
+        'int64',
+        'Zero-based step index within a result'
+      ),
+      evalField('step.inputTokens', 'step', 'int64', 'Input tokens on a step'),
+      evalField(
+        'step.outputTokens',
+        'step',
+        'int64',
+        'Output tokens on a step'
+      ),
+      evalField('step.totalTokens', 'step', 'int64', 'Total tokens on a step'),
+      evalField('step.cost', 'step', 'float64', 'Cost recorded on a step'),
     ],
     examples: [
       { label: 'Filter by dataset', query: 'dataset = "orca-bench-rca"' },
       { label: 'Filter by source tool', query: 'source = "harbor"' },
       { label: 'Find runs by model', query: 'model CONTAINS "gpt-5"' },
+      { label: 'Find failed tool steps', query: 'step.status = "error"' },
+      { label: 'Find failing grades', query: 'grade.passed = false' },
     ],
   }
 
@@ -1026,14 +1171,21 @@
     startBatchWorkers(batchQueueState)
   }
 
-  function fetchRunView(
+  const loadedPredicateByRun = new WeakMap<
+    EvalRunDetail,
+    ParsedSearchRequest['predicate']
+  >()
+
+  async function fetchRunView(
     runID: string,
     signal: AbortSignal
   ): Promise<EvalRunDetail> {
-    const query = submittedRequest?.predicate ?? undefined
-    return query
-      ? telemetryAPI.getEvalRun(runID, signal, query)
-      : telemetryAPI.getEvalRun(runID, signal)
+    const predicate = submittedRequest?.predicate ?? null
+    const detail = predicate
+      ? await telemetryAPI.getEvalRun(runID, signal, predicate)
+      : await telemetryAPI.getEvalRun(runID, signal)
+    loadedPredicateByRun.set(detail, predicate)
+    return detail
   }
 
   function pruneCompareTargetsForBase(detail: EvalRunDetail) {
@@ -1444,6 +1596,31 @@
 
   let hasActiveSearch = $derived(Boolean(submittedRequest?.predicate))
 
+  let matchingCaseCountByRunID = $derived.by(() => {
+    const counts = new Map<string, number>()
+    const activePredicate = submittedRequest?.predicate ?? null
+    if (!activePredicate) return counts
+    const addLoadedRun = (detail: EvalRunDetail | undefined) => {
+      if (!detail) return
+      if (
+        loadedPredicateByRun.has(detail) &&
+        loadedPredicateByRun.get(detail) !== activePredicate
+      ) {
+        return
+      }
+      let matchedCount = 0
+      for (const tc of detail.cases) {
+        if (tc.matched !== false) matchedCount++
+      }
+      counts.set(detail.id, matchedCount)
+    }
+    addLoadedRun(runDetailRead.data)
+    for (const targetID of compareTargetIDs) {
+      addLoadedRun(compareRunReads.get(targetID)?.data)
+    }
+    return counts
+  })
+
   let detailPending = $derived(
     runDetailRead.pending ||
       (compareMode && compareRunReads.pending) ||
@@ -1509,9 +1686,8 @@
   loading={listRead.pending && listRead.data === undefined}
   {loadingMessage}
   {loadingRequestKey}
+  hideTimeFilter={true}
 >
-  {#snippet drawerChromeToolbar()}{/snippet}
-
   {#snippet drawerSearch()}
     <SearchEditor
       definition={EVALS_SEARCH_DEFINITION}
@@ -1652,6 +1828,9 @@
       checked={compareMode &&
         (displayedRun?.id === run.id || compareTargetIDs.includes(run.id))}
       runColor={resolvedRunColors.get(run.id)}
+      matchingCaseCount={hasActiveSearch
+        ? matchingCaseCountByRunID.get(run.id)
+        : undefined}
       onclick={selectRun}
       onToggleCompare={toggleCompareRun}
     />

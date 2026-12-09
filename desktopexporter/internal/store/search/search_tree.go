@@ -94,6 +94,7 @@ const (
 	OTelArrayOperand
 	AttributeSignedIntegerOperand
 	AttributeDoubleOperand
+	BooleanOperand
 )
 
 // ResolvedExpression is the mapper-owned SQL expression and operand contract.
@@ -126,6 +127,9 @@ func Duration(expr string) ResolvedExpression {
 }
 func WireID(expr string) ResolvedExpression {
 	return ResolvedExpression{SQL: expr, OperandMode: WireIDOperand}
+}
+func Boolean(expr string) ResolvedExpression {
+	return ResolvedExpression{SQL: expr, OperandMode: BooleanOperand}
 }
 func TextExpressions(expressions []string) []ResolvedExpression {
 	resolved := make([]ResolvedExpression, len(expressions))
@@ -393,6 +397,11 @@ func BuildOperatorCondition(resolved ResolvedExpression, query *Query, params *[
 		return expression + " " + strings.ToLower(operator), nil
 	}
 
+	if resolved.OperandMode == BooleanOperand &&
+		operator != "=" && operator != "!=" && operator != "IN" && operator != "NOT IN" {
+		return "", fmt.Errorf("unsupported operator %s for boolean operand: %w", operator, ErrInvalidQuery)
+	}
+
 	if resolved.OperandMode == WireIDOperand {
 		value = normalizeWireIDValue(value)
 	}
@@ -426,6 +435,12 @@ func BuildOperatorCondition(resolved ResolvedExpression, query *Query, params *[
 			return "", err
 		}
 		bindValue, _ = strconv.ParseInt(normalized, 10, 64)
+	} else if resolved.OperandMode == BooleanOperand && operator != "IN" && operator != "NOT IN" {
+		parsed, err := normalizeBoolean(value)
+		if err != nil {
+			return "", err
+		}
+		bindValue = parsed
 	}
 
 	parameter := Parameter(len(*params), bindValue)
@@ -498,6 +513,11 @@ func BuildOperatorCondition(resolved ResolvedExpression, query *Query, params *[
 			for i, value := range values {
 				values[i] = normalizeWireIDValue(value.(string))
 			}
+		} else if resolved.OperandMode == BooleanOperand {
+			values, err = normalizeBooleanList(values)
+			if err != nil {
+				return "", err
+			}
 		}
 		if resolved.OperandMode == NativeSignedIntegerOperand || resolved.OperandMode == AttributeSignedIntegerOperand || resolved.OperandMode == DurationOperand {
 			for i, value := range values {
@@ -515,6 +535,8 @@ func BuildOperatorCondition(resolved ResolvedExpression, query *Query, params *[
 			operatorString = fmt.Sprintf("%s cast(%s as bigint[])", strings.ToLower(operator), parameter)
 		} else if resolved.OperandMode == AttributeDoubleOperand {
 			operatorString = fmt.Sprintf("%s cast(%s as double[])", strings.ToLower(operator), parameter)
+		} else if resolved.OperandMode == BooleanOperand {
+			operatorString = fmt.Sprintf("%s cast(%s as boolean[])", strings.ToLower(operator), parameter)
 		} else {
 			operatorString = strings.ToLower(operator) + " " + parameter
 		}
@@ -561,6 +583,33 @@ func normalizeAttributeDoubleList(values []any) ([]any, error) {
 		parsed, err := normalizeAttributeDouble(text)
 		if err != nil {
 			return nil, fmt.Errorf("double list element %d: %w", i+1, err)
+		}
+		normalized[i] = parsed
+	}
+	return normalized, nil
+}
+
+func normalizeBoolean(value string) (bool, error) {
+	switch strings.ToLower(value) {
+	case "true":
+		return true, nil
+	case "false":
+		return false, nil
+	default:
+		return false, fmt.Errorf("boolean %q is invalid: %w", value, ErrInvalidQuery)
+	}
+}
+
+func normalizeBooleanList(values []any) ([]any, error) {
+	normalized := make([]any, len(values))
+	for i, value := range values {
+		text, ok := value.(string)
+		if !ok {
+			return nil, fmt.Errorf("boolean list element %d is invalid: %w", i+1, ErrInvalidQuery)
+		}
+		parsed, err := normalizeBoolean(text)
+		if err != nil {
+			return nil, fmt.Errorf("boolean list element %d: %w", i+1, err)
 		}
 		normalized[i] = parsed
 	}

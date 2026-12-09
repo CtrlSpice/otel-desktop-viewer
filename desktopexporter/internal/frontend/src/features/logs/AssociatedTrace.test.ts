@@ -4,7 +4,7 @@ import { fireEvent, screen, waitFor } from '@testing-library/svelte'
 import userEvent from '@testing-library/user-event'
 import type { SpanTiming, TraceSummary } from '@/types/api-types'
 import { renderWithContexts, setTestUrl } from '@/test/render-helpers'
-import AssociatedTrace from './AssociatedTrace.svelte'
+import AssociatedTrace from '@/components/shared/Detail/AssociatedTrace.svelte'
 
 const { getTraceSummary, getSpanTimings } = vi.hoisted(() => ({
   getTraceSummary: vi.fn(),

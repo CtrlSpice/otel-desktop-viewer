@@ -25,6 +25,7 @@ import {
   evalRunDisplayNames,
   evalRunModelQualifier,
   formatCompareRunTitle,
+  formatEvalCompactDuration,
   formatEvalCost,
   formatEvalTokens,
   resolveRunCurrencyMode,
@@ -33,6 +34,7 @@ import {
   buildBarcodeSlots,
   foldRetryLoops,
   formatStepRangeCell,
+  resultHasRetryLoop,
 } from './eval-steps'
 import {
   buildEvalColumnCatalog,
@@ -45,6 +47,7 @@ import {
   computeResultGraderCell,
   computeTreeAriaPositions,
   defaultEvalTreeSort,
+  evalTreeRowDotColor,
   expandableLoopKeys,
   expandableTreeKeys,
   graderHasPassRule,
@@ -662,7 +665,9 @@ describe('eval-tree unified outline tree calculations', () => {
     const modelStep = byId.get('case:c-pass:step:s-1')!
     expect(modelStep.depth).toBe(1)
     expect(modelStep.toolsCell.text).toBe('')
-    expect(modelStep.nodeColor).toBe('var(--color-primary)')
+    expect(modelStep.dot).toBe('none')
+    expect(evalTreeRowDotColor(modelStep)).toBeUndefined()
+    expect(modelStep.hasError).toBe(false)
     expect(modelStep.tree.isLastChild).toBe(false)
 
     const okToolStep = byId.get('case:c-pass:step:s-2')!
@@ -671,6 +676,8 @@ describe('eval-tree unified outline tree calculations', () => {
       hasError: false,
       subtle: true,
     })
+    expect(okToolStep.dot).toBe('none')
+    expect(evalTreeRowDotColor(okToolStep)).toBeUndefined()
 
     const errToolStep = byId.get('case:c-pass:step:s-3')!
     expect(errToolStep.toolsCell).toEqual({
@@ -678,7 +685,9 @@ describe('eval-tree unified outline tree calculations', () => {
       hasError: true,
       subtle: true,
     })
-    expect(errToolStep.nodeColor).toBe('var(--color-error)')
+    expect(errToolStep.dot).toBe('fail')
+    expect(evalTreeRowDotColor(errToolStep)).toBe('var(--color-error)')
+    expect(errToolStep.hasError).toBe(true)
 
     const obsStep = byId.get('case:c-pass:step:s-4')!
     expect(obsStep.toolsCell.text).toBe('')
@@ -693,12 +702,14 @@ describe('eval-tree unified outline tree calculations', () => {
     const rep1Row = byId.get('case:c-rep:rep:r-rep-1')!
     expect(rep1Row.depth).toBe(1)
     expect(rep1Row.label).toBe('#1')
-    expect(rep1Row.nodeColor).toBe('var(--color-accent)')
+    expect(rep1Row.dot).toBe('pass')
+    expect(evalTreeRowDotColor(rep1Row)).toBe('var(--color-accent)')
     expect(rep1Row.tree.childrenCount).toBe(1)
 
     const rep2Row = byId.get('case:c-rep:rep:r-rep-2')!
     expect(rep2Row.label).toBe('#2')
-    expect(rep2Row.nodeColor).toBe('var(--color-warning)')
+    expect(rep2Row.dot).toBe('warn')
+    expect(evalTreeRowDotColor(rep2Row)).toBe('var(--color-warning)')
 
     const nestedStep = byId.get('case:c-rep:rep:r-rep-1:step:s-rep-tool')!
     expect(nestedStep.depth).toBe(2)
@@ -995,6 +1006,9 @@ describe('eval-tree unified outline tree calculations', () => {
     expect(loopRow.label).toBe('bash_command')
     expect(loopRow.qualifier).toBe('retry loop · 3 failed')
     expect(loopRow.qualifierTone).toBe('error')
+    expect(loopRow.dot).toBe('fail')
+    expect(evalTreeRowDotColor(loopRow)).toBe('var(--color-error)')
+    expect(loopRow.hasError).toBe(true)
     expect(loopRow.subtreeCollapsed).toBe(true)
     expect(loopRow.toolsCell.hasError).toBe(false)
 
@@ -1495,5 +1509,171 @@ describe('eval-tree safety, disambiguation, and colon-encoded keys', () => {
       { level: 2, posInSet: 2, setSize: 2 },
       { level: 1, posInSet: 2, setSize: 2 },
     ])
+  })
+
+  it('folds 2+ healthy same-tool turns into dotless tool streaks without counting as retry loops and formats compact table durations', () => {
+    expect(formatEvalCompactDuration(0n)).toBe('0 ns')
+    expect(formatEvalCompactDuration(500n)).toBe('500 ns')
+    expect(formatEvalCompactDuration(1_500n)).toBe('1.5 μs')
+    expect(formatEvalCompactDuration(500_000_000n)).toBe('500.0 ms')
+    expect(formatEvalCompactDuration(14_000_000_000n)).toBe('14.00 s')
+    expect(formatEvalCompactDuration(786_000_000_000n)).toBe('13.1 m')
+    expect(formatEvalCompactDuration(5_400_000_000_000n)).toBe('1.5 h')
+
+    const healthyTurn = (idx: number, toolName: string): EvalStep[] => [
+      makeStep({
+        id: `hm-${idx}`,
+        ordinal: idx * 2,
+        kind: 'model',
+        name: 'gpt-5',
+        duration: 300_000_000_000n,
+      }),
+      makeStep({
+        id: `ht-${idx}`,
+        ordinal: idx * 2 + 1,
+        kind: 'tool',
+        name: toolName,
+        hasError: false,
+        duration: 93_000_000_000n,
+      }),
+    ]
+
+    const stepsWithHealthyStreak: EvalStep[] = [
+      ...healthyTurn(0, 'search_traces'),
+      ...healthyTurn(1, 'search_traces'),
+      makeStep({
+        id: 'hm-solo',
+        ordinal: 4,
+        kind: 'model',
+        name: 'gpt-5',
+      }),
+      makeStep({
+        id: 'ht-mixed-a',
+        ordinal: 5,
+        kind: 'tool',
+        name: 'read_a',
+      }),
+      makeStep({
+        id: 'ht-mixed-b',
+        ordinal: 6,
+        kind: 'tool',
+        name: 'read_b',
+      }),
+      // Leading model failure prevents folding even though the tool step itself passed.
+      makeStep({
+        id: 'hm-err',
+        ordinal: 7,
+        kind: 'model',
+        name: 'gpt-5',
+        hasError: true,
+        errorMessage: 'rate limit',
+      }),
+      makeStep({
+        id: 'ht-after-err-1',
+        ordinal: 8,
+        kind: 'tool',
+        name: 'inspect_logs',
+      }),
+      ...healthyTurn(5, 'inspect_logs'),
+    ]
+
+    const folded = foldRetryLoops(
+      stepsWithHealthyStreak,
+      'case:c-streak:res:r-streak:loop'
+    )
+    expect(folded[0]?.kind).toBe('loop')
+    if (folded[0]?.kind === 'loop') {
+      expect(folded[0].loop.toolName).toBe('search_traces')
+      expect(folded[0].loop.errCount).toBe(0)
+      expect(folded[0].loop.turnCount).toBe(2)
+      expect(folded[0].loop.firstErrorMessage).toBeNull()
+      expect(folded[0].loop.tooltip).toBe(
+        'search_traces · Steps 1 - 4 · 2 turns'
+      )
+    }
+    // Single-turn + mixed-tool + failed-model turn remain unfolded in exact chronological order.
+    expect(
+      folded
+        .slice(1)
+        .map(item => (item.kind === 'step' ? item.entry.step.id : item.kind))
+    ).toEqual([
+      'hm-solo',
+      'ht-mixed-a',
+      'ht-mixed-b',
+      'hm-err',
+      'ht-after-err-1',
+      'hm-5',
+      'ht-5',
+    ])
+
+    // Healthy 2+ tool streaks MUST NOT count as retry loops.
+    expect(resultHasRetryLoop(stepsWithHealthyStreak)).toBe(false)
+    const streakCase = makeCase({
+      id: 'c-streak',
+      name: 'healthy-streak-case',
+      toolCallCount: 5,
+      results: [
+        makeResult({
+          id: 'r-streak',
+          caseID: 'c-streak',
+          duration: 786_000_000_000n,
+          toolCallCount: 5,
+          steps: stepsWithHealthyStreak,
+        }),
+      ],
+    })
+    expect(caseHasRetryLoop(streakCase)).toBe(false)
+
+    const streakRun: EvalRunDetail = {
+      ...makeSummary({
+        id: 'run-streak',
+        caseCount: 1,
+        passedCount: 1,
+        failedCount: 0,
+        duration: 786_000_000_000n,
+        toolCallCount: 5,
+        hasToolError: false,
+      }),
+      traceID: null,
+      spanID: null,
+      config: null,
+      metadata: null,
+      graders: ['reward'],
+      comparableRunIDs: [],
+      cases: [streakCase],
+    }
+    const rows = buildEvalTreeRows(
+      streakRun,
+      [streakCase],
+      new Set(),
+      new Set(expandableLoopKeys([streakCase]))
+    )
+    const caseRow = rows.find(r => r.kind === 'case')!
+    expect(caseRow.durationCell.text).toBe('13.1 m')
+
+    const streakRow = rows.find(r => r.kind === 'loop')!
+    expect(streakRow.qualifier).toBe('· 2 turns')
+    expect(streakRow.qualifierTone).toBe('default')
+    expect(streakRow.dot).toBe('none')
+    expect(evalTreeRowDotColor(streakRow)).toBeUndefined()
+    expect(streakRow.hasError).toBe(false)
+    expect(streakRow.durationCell.text).toBe('13.1 m')
+
+    const healthyChildStep = rows.find(
+      r => r.kind === 'step' && r.stepID === 'ht-0'
+    )!
+    expect(healthyChildStep.dot).toBe('none')
+    expect(evalTreeRowDotColor(healthyChildStep)).toBeUndefined()
+    expect(healthyChildStep.hasError).toBe(false)
+
+    const failedModelChildStep = rows.find(
+      r => r.kind === 'step' && r.stepID === 'hm-err'
+    )!
+    expect(failedModelChildStep.dot).toBe('fail')
+    expect(evalTreeRowDotColor(failedModelChildStep)).toBe('var(--color-error)')
+    expect(failedModelChildStep.hasError).toBe(true)
+
+    const totals = computeEvalRunFooterTotals(streakRun)
+    expect(totals.durationText).toBe('13.1 m')
   })
 })

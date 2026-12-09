@@ -23,6 +23,7 @@
     comparable?: boolean
     checked?: boolean
     runColor?: string
+    matchingCaseCount?: number
     onclick?: (id: string) => void
     onToggleCompare?: (id: string) => void
   }
@@ -36,6 +37,7 @@
     comparable = true,
     checked = false,
     runColor,
+    matchingCaseCount,
     onclick,
     onToggleCompare,
   }: Props = $props()
@@ -122,6 +124,14 @@
   <span class="eval-run-card__cue">No shared test cases</span>
 {/snippet}
 
+{#snippet matchingSummary()}
+  <span class="text-subtle">
+    [{matchingCaseCount?.toLocaleString()} matching {matchingCaseCount === 1
+      ? 'case'
+      : 'cases'}]
+  </span>
+{/snippet}
+
 <div
   class="eval-run-card"
   class:eval-run-card--dimmed={nonComparable}
@@ -134,7 +144,11 @@
     title={resolvedName}
     titleContent={compareMode && isBase ? titleWithBase : undefined}
     action={compareMode ? compareAction : undefined}
-    meta={nonComparable ? nonComparableCue : undefined}
+    meta={nonComparable
+      ? nonComparableCue
+      : matchingCaseCount !== undefined
+        ? matchingSummary
+        : undefined}
     dateEnd={durationParts ? durationSummary : undefined}
     onclick={handleCardClick}
   >

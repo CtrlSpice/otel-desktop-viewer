@@ -9,18 +9,19 @@ import type {
 import type { TreeConnectorMeta } from '@/components/shared/Tree/TreeGutter.svelte'
 import type { TableColumnOption } from '@/components/shared/Tables/TableColumnsPicker.svelte'
 import { tableValuePreview } from '@/components/shared/Tables/table-value-preview'
-import { formatDuration } from '@/utils/time'
 import {
   foldRetryLoops,
   formatLoopRowCost,
   formatLoopRowDuration,
   formatLoopRowTokens,
   formatStepRangeCell,
+  isEvalStepFailed,
   resultHasRetryLoop,
   type EvalRetryLoop,
 } from './eval-steps'
 import {
   costColumnHeaderLabel,
+  formatEvalCompactDuration,
   formatEvalCost,
   formatEvalScore,
   formatEvalTokens,
@@ -82,7 +83,9 @@ export type EvalTreeRow = {
   readonly depth: number
   readonly label: string
   readonly qualifier: string
-  readonly nodeColor: string
+  readonly dot: EvalSemanticDot
+  readonly customDotColor?: string
+  readonly hasError: boolean
   readonly toggleKey: string | null
   readonly subtreeCollapsed: boolean
   readonly tree: TreeConnectorMeta
@@ -461,7 +464,7 @@ export function isFailedTestCase(
   return caseOutcomeDot(tc, primaryGraderName, primaryHasPassRule) === 'fail'
 }
 
-export function dotToTreeColor(dot: EvalSemanticDot): string {
+export function dotToTreeColor(dot: EvalSemanticDot): string | undefined {
   switch (dot) {
     case 'pass':
       return 'var(--color-accent)'
@@ -470,8 +473,15 @@ export function dotToTreeColor(dot: EvalSemanticDot): string {
     case 'fail':
       return 'var(--color-error)'
     case 'none':
-      return 'var(--color-primary)'
+      return undefined
   }
+}
+
+export function evalTreeRowDotColor(row: {
+  readonly dot: EvalSemanticDot
+  readonly customDotColor?: string
+}): string | undefined {
+  return row.customDotColor ?? dotToTreeColor(row.dot)
 }
 
 export function resultOutcomeDot(
@@ -640,8 +650,8 @@ export function buildEvalColumnCatalog(
       pickerLabel: 'Duration',
       group: 'run fields',
       numeric: true,
-      minWidth: 64,
-      defaultWidth: 76,
+      minWidth: 74,
+      defaultWidth: 82,
       count: durationCount,
     },
     {
@@ -652,8 +662,8 @@ export function buildEvalColumnCatalog(
       pickerLabel: 'Tool calls',
       group: 'run fields',
       numeric: true,
-      minWidth: 62,
-      defaultWidth: 68,
+      minWidth: 76,
+      defaultWidth: 82,
       count: toolsCount,
     },
     {
@@ -664,8 +674,8 @@ export function buildEvalColumnCatalog(
       pickerLabel: 'Tokens',
       group: 'run fields',
       numeric: true,
-      minWidth: 48,
-      defaultWidth: 58,
+      minWidth: 64,
+      defaultWidth: 72,
       count: tokensCount,
     },
     {
@@ -676,8 +686,8 @@ export function buildEvalColumnCatalog(
       pickerLabel: 'Cost',
       group: 'run fields',
       numeric: true,
-      minWidth: 70,
-      defaultWidth: 76,
+      minWidth: 72,
+      defaultWidth: 80,
       count: costCount,
     },
   ]
@@ -913,6 +923,7 @@ function buildStepDraftRow(
   const rawName = step.name?.trim() ?? ''
   const label = rawName || rawKind || 'step'
   const qualifier = rawName && rawKind ? rawKind : ''
+  const failed = isEvalStepFailed(step)
 
   return {
     id: evalStepRowID(parentKey, step.id),
@@ -926,7 +937,9 @@ function buildStepDraftRow(
     depth,
     label,
     qualifier,
-    nodeColor: step.hasError ? 'var(--color-error)' : 'var(--color-primary)',
+    dot: failed ? 'fail' : 'none',
+    customDotColor: undefined,
+    hasError: failed,
     toggleKey: null,
     subtreeCollapsed: false,
     graderCells: {},
@@ -934,14 +947,15 @@ function buildStepDraftRow(
     stepsCell: EMPTY_TEXT_CELL,
     stepsBar: null,
     durationCell: {
-      text: step.duration !== null ? formatDuration(step.duration) : '',
+      text:
+        step.duration !== null ? formatEvalCompactDuration(step.duration) : '',
       hasError: false,
       subtle: true,
     },
     toolsCell: isTool
       ? {
           text: '1',
-          hasError: step.hasError,
+          hasError: failed,
           subtle: true,
         }
       : EMPTY_TEXT_CELL,
@@ -1142,6 +1156,7 @@ function buildLoopDraftRow(
   fallbackCurrency: string | null,
   currencyMode: EvalCurrencyMode
 ): DraftTreeRow {
+  const isRetryLoop = loop.errCount > 0
   return {
     id: loop.key,
     kind: 'loop',
@@ -1150,11 +1165,15 @@ function buildLoopDraftRow(
     stepID: null,
     loop,
     tooltip: loop.tooltip,
-    qualifierTone: 'error',
+    qualifierTone: isRetryLoop ? 'error' : 'default',
     depth,
     label: loop.toolName,
-    qualifier: `retry loop · ${loop.errCount} failed`,
-    nodeColor: 'var(--color-error)',
+    qualifier: isRetryLoop
+      ? `retry loop · ${loop.errCount} failed`
+      : `· ${loop.turnCount} turns`,
+    dot: isRetryLoop ? 'fail' : 'none',
+    customDotColor: undefined,
+    hasError: isRetryLoop,
     toggleKey: loop.key,
     subtreeCollapsed: !isExpanded,
     directChildCount: loop.steps.length,
@@ -1264,7 +1283,9 @@ export function buildEvalTreeRows(
       depth: 0,
       label: caseDisplayName(tc, cIdx),
       qualifier: hasRepeats ? `×${tc.results.length}` : '',
-      nodeColor: dotToTreeColor(dot),
+      dot,
+      customDotColor: undefined,
+      hasError: dot === 'fail' || tc.hasError,
       toggleKey: directChildCount > 0 ? caseKey : null,
       subtreeCollapsed: isCollapsed,
       directChildCount,
@@ -1288,7 +1309,7 @@ export function buildEvalTreeRows(
             }
           : null,
       durationCell: {
-        text: caseDur !== null ? formatDuration(caseDur) : '',
+        text: caseDur !== null ? formatEvalCompactDuration(caseDur) : '',
         hasError: false,
         subtle: false,
       },
@@ -1345,7 +1366,9 @@ export function buildEvalTreeRows(
           depth: 1,
           label: `#${(res.repeatIndex ?? rIdx) + 1}`,
           qualifier: '',
-          nodeColor: dotToTreeColor(repDot),
+          dot: repDot,
+          customDotColor: undefined,
+          hasError: repDot === 'fail' || res.hasError,
           toggleKey: stepCount > 0 ? repKey : null,
           subtreeCollapsed: repCollapsed,
           directChildCount: stepCount,
@@ -1363,7 +1386,10 @@ export function buildEvalTreeRows(
                 }
               : null,
           durationCell: {
-            text: res.duration !== null ? formatDuration(res.duration) : '',
+            text:
+              res.duration !== null
+                ? formatEvalCompactDuration(res.duration)
+                : '',
             hasError: false,
             subtle: true,
           },
@@ -1639,7 +1665,8 @@ export function computeEvalRunFooterTotals(
     return {
       caseCount: 0,
       graderCells,
-      durationText: run.duration !== null ? formatDuration(run.duration) : '',
+      durationText:
+        run.duration !== null ? formatEvalCompactDuration(run.duration) : '',
       toolsCell:
         run.toolCallCount > 0 || run.hasToolError
           ? {
@@ -1695,7 +1722,7 @@ export function computeEvalRunFooterTotals(
   return {
     caseCount: totalCases,
     graderCells,
-    durationText: anyDur ? formatDuration(durSum) : '',
+    durationText: anyDur ? formatEvalCompactDuration(durSum) : '',
     toolsCell:
       toolSum > 0 || anyToolErr
         ? {

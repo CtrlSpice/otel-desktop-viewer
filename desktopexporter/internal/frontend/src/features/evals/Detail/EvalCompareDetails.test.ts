@@ -7,6 +7,7 @@ import {
   serializeEvalComparisonJSON,
 } from '../eval-compare'
 import { renderWithContexts } from '@/test/render-helpers'
+import type { SpanTiming, TraceSummary } from '@/types/api-types'
 import type {
   EvalCase,
   EvalGrade,
@@ -15,17 +16,54 @@ import type {
   EvalStep,
 } from '@/types/eval-types'
 
-const { copyText } = vi.hoisted(() => ({
+const { copyText, getTraceSummary, getSpanTimings } = vi.hoisted(() => ({
   copyText: vi.fn(),
+  getTraceSummary: vi.fn(),
+  getSpanTimings: vi.fn(),
 }))
 
 vi.mock('@/utils/clipboard', () => ({
   copyText,
 }))
 
+vi.mock('@/services/telemetry-service', async importOriginal => {
+  const actual =
+    await importOriginal<typeof import('@/services/telemetry-service')>()
+  return {
+    ...actual,
+    telemetryAPI: {
+      ...actual.telemetryAPI,
+      getTraceSummary,
+      getSpanTimings,
+    },
+  }
+})
+
+const defaultTraceSummary: TraceSummary = {
+  traceID: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+  hasRootSpan: true,
+  rootSpan: { name: 'GET /eval', serviceName: 'api' },
+  startTime: 1_700_000_000_000_000_000n,
+  durationNs: 100_000_000n,
+  spanCount: 2,
+  errorCount: 0,
+}
+
+const defaultSpanTiming: SpanTiming = {
+  traceID: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+  spanID: '2222222222222222',
+  name: 'agent.run',
+  serviceName: 'api',
+  startTime: 1_700_000_000_000_000_000n,
+  endTime: 1_700_000_000_050_000_000n,
+  statusCodeValue: 1,
+}
+
 beforeEach(() => {
   copyText.mockReset()
   copyText.mockResolvedValue(undefined)
+  getTraceSummary.mockReset().mockResolvedValue(defaultTraceSummary)
+  getSpanTimings.mockReset().mockResolvedValue([defaultSpanTiming])
 })
 
 function makeGrade(overrides: Partial<EvalGrade> = {}): EvalGrade {
@@ -341,9 +379,12 @@ describe('EvalCompareDetails', () => {
     )
     expect(
       screen.getByRole('link', {
-        name: 'Open trace aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+        name: 'Open span 2222222222222222 in trace aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
       })
-    ).toHaveAttribute('href', '/traces/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa')
+    ).toHaveAttribute(
+      'href',
+      '/traces/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa?span=2222222222222222'
+    )
 
     // Input collapsed by default, opens on click, and has no repeated inner input row
     const inputSummary = screen.getByText('Input').closest('summary')!
@@ -1021,5 +1062,191 @@ describe('EvalCompareDetails', () => {
       )
     ).toBeDefined()
     view.unmount()
+  })
+
+  it('uses atomic (traceID, spanID) pairs in trace_id rows without mixing orphan result spans or dropping unavailable states', async () => {
+    getSpanTimings.mockResolvedValue([])
+    getTraceSummary.mockResolvedValue({ ...defaultTraceSummary })
+
+    const baseRun = makeRun(
+      'run-base',
+      'gpt-5',
+      [
+        makeCase({
+          results: [
+            makeResult({
+              id: 'res-base',
+              traceID: null,
+              spanID: 'orphan-entry-span',
+            }),
+          ],
+        }),
+      ],
+      {
+        traceID: 'dddddddddddddddddddddddddddddddd',
+        spanID: 'eeeeeeeeeeeeeeee',
+      }
+    )
+    const targetRun = makeRun('run-target', 'claude-sonnet', [
+      makeCase({
+        results: [
+          makeResult({
+            id: 'res-target',
+            traceID: 'ffffffffffffffffffffffffffffffff',
+            spanID: null,
+          }),
+        ],
+      }),
+    ])
+    const model = buildEvalComparison(baseRun, [targetRun])
+    renderWithContexts(EvalCompareDetails, {
+      model,
+      row: model.rows[0],
+      runColors: new Map([
+        ['run-base', '#68a5d5'],
+        ['run-target', '#f0a65b'],
+      ]),
+    })
+
+    const traceGroup = screen.getByRole('group', { name: 'trace_id' })
+    await waitFor(() => {
+      expect(within(traceGroup).getByText('(unavailable)')).toBeVisible()
+    })
+    // Experiment fallback takes run.traceID + run.spanID, NEVER orphan-entry-span.
+    expect(within(traceGroup).queryByTitle('orphan-entry-span')).toBeNull()
+    expect(
+      within(traceGroup).getByRole('link', {
+        name: 'Open span eeeeeeeeeeeeeeee in trace dddddddddddddddddddddddddddddddd',
+      })
+    ).toHaveAttribute(
+      'href',
+      '/traces/dddddddddddddddddddddddddddddddd?span=eeeeeeeeeeeeeeee'
+    )
+    // Target trace with spanID=null falls back to trace link without ?span=.
+    expect(
+      within(traceGroup).getByRole('link', {
+        name: 'Open trace ffffffffffffffffffffffffffffffff',
+      })
+    ).toHaveAttribute('href', '/traces/ffffffffffffffffffffffffffffffff')
+  })
+
+  it('lists every repeat atomic (traceID, spanID) pair in trace_id rows and only falls back to experiment when none exist', async () => {
+    getSpanTimings.mockResolvedValue([defaultSpanTiming])
+    getTraceSummary.mockResolvedValue({ ...defaultTraceSummary })
+
+    const baseRun = makeRun(
+      'run-base',
+      'gpt-5',
+      [
+        makeCase({
+          results: [
+            makeResult({
+              id: 'res-b1',
+              repeatIndex: 0,
+              traceID: '11111111111111111111111111111111',
+              spanID: 'span-r1',
+              steps: [makeStep({ id: 's-b1' })],
+            }),
+            makeResult({
+              id: 'res-b2',
+              repeatIndex: 1,
+              traceID: null,
+              spanID: 'orphan-r2-span',
+              steps: [makeStep({ id: 's-b2' })],
+            }),
+            makeResult({
+              id: 'res-b3',
+              repeatIndex: 2,
+              traceID: '22222222222222222222222222222222',
+              spanID: 'span-r3',
+              steps: [makeStep({ id: 's-b3' })],
+            }),
+          ],
+        }),
+      ],
+      {
+        traceID: 'dddddddddddddddddddddddddddddddd',
+        spanID: 'eeeeeeeeeeeeeeee',
+      }
+    )
+    const targetRun = makeRun(
+      'run-target',
+      'claude-sonnet',
+      [
+        makeCase({
+          results: [
+            makeResult({
+              id: 'res-t1',
+              repeatIndex: 0,
+              traceID: null,
+              spanID: 'orphan-t1-span',
+              steps: [makeStep({ id: 's-t1' })],
+            }),
+            makeResult({
+              id: 'res-t2',
+              repeatIndex: 1,
+              traceID: null,
+              spanID: null,
+              steps: [makeStep({ id: 's-t2' })],
+            }),
+          ],
+        }),
+      ],
+      {
+        traceID: '99999999999999999999999999999999',
+        spanID: '8888888888888888',
+      }
+    )
+
+    const model = buildEvalComparison(baseRun, [targetRun])
+    renderWithContexts(EvalCompareDetails, {
+      model,
+      row: model.rows[0],
+      runColors: new Map([
+        ['run-base', '#68a5d5'],
+        ['run-target', '#f0a65b'],
+      ]),
+    })
+
+    const traceGroup = screen.getByRole('group', { name: 'trace_id' })
+    expect(within(traceGroup).queryByTitle('orphan-r2-span')).toBeNull()
+    expect(within(traceGroup).queryByTitle('orphan-t1-span')).toBeNull()
+
+    expect(
+      within(traceGroup).getByRole('link', {
+        name: 'Open span span-r1 in trace 11111111111111111111111111111111',
+      })
+    ).toHaveAttribute(
+      'href',
+      '/traces/11111111111111111111111111111111?span=span-r1'
+    )
+    expect(
+      within(traceGroup).getByRole('link', {
+        name: 'Open span span-r3 in trace 22222222222222222222222222222222',
+      })
+    ).toHaveAttribute(
+      'href',
+      '/traces/22222222222222222222222222222222?span=span-r3'
+    )
+    expect(within(traceGroup).getByText('#1 ·')).toBeVisible()
+    expect(within(traceGroup).getByText('#3 ·')).toBeVisible()
+
+    // Base run has case-level result traces so it does not emit an experiment fallback row.
+    expect(
+      within(traceGroup).queryByRole('link', {
+        name: 'Open span eeeeeeeeeeeeeeee in trace dddddddddddddddddddddddddddddddd',
+      })
+    ).toBeNull()
+
+    // Target run has zero valid result traces so it falls back atomically to experiment trace+span.
+    expect(
+      within(traceGroup).getByRole('link', {
+        name: 'Open span 8888888888888888 in trace 99999999999999999999999999999999',
+      })
+    ).toHaveAttribute(
+      'href',
+      '/traces/99999999999999999999999999999999?span=8888888888888888'
+    )
+    expect(within(traceGroup).getByText('experiment ·')).toBeVisible()
   })
 })

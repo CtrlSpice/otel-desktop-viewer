@@ -477,12 +477,6 @@
                           role="img"
                           aria-label="Step error"
                         ></span>
-                      {:else}
-                        <span
-                          class="eval-dot"
-                          style:background-color={group.color}
-                          aria-hidden="true"
-                        ></span>
                       {/if}
                       <span class="step-row__name">
                         <span class="step-row__order">
@@ -500,7 +494,10 @@
                       {/if}
                     </button>
                     {#if body}
-                      <div class="step-row__body">
+                      <div
+                        class="step-row__body"
+                        class:step-row__body--indented={isFailed}
+                      >
                         <ExpandableValue
                           value={body.text}
                           identity={`${group.groupKey}:${encodeURIComponent(entry.step.id)}:${body.text}`}
@@ -601,11 +598,15 @@
 
   .steps-run-group__rows {
     @apply mt-1 flex flex-col gap-0.5;
+    margin-inline: -0.5rem;
+    padding-inline: 0.5rem;
+    max-height: 14rem;
+    overflow-x: hidden;
+    overflow-y: auto;
   }
 
   .step-row {
     @apply flex flex-col gap-0.5 rounded-lg px-2 py-1;
-    margin-inline: -0.5rem;
     transition: background-color var(--motion-feedback-duration)
       var(--motion-settle-easing);
   }
@@ -640,7 +641,7 @@
     color: var(--color-subtle);
   }
 
-  .step-row__body {
+  .step-row__body--indented {
     padding-left: 1rem;
   }
 

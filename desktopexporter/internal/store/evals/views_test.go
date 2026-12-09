@@ -975,3 +975,85 @@ func TestGetRunViewMatchedQueryJSONAndArrow(t *testing.T) {
 		return nil
 	}))
 }
+
+func TestGetRunViewGradePassedBoolean(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	st, err := store.NewStore(ctx, "", zap.NewNop())
+	require.NoError(t, err)
+	defer st.Close()
+
+	runOut, err := evals.IngestExperiment(ctx, st, evals.ExperimentBatch{
+		Evaluation:        "grade-bool-view",
+		Name:              "run-grade-bool",
+		Source:            "harbor",
+		SourceEvalID:      ptr("grade-bool-1"),
+		ObservedTimestamp: 1_700_000_300_000_000_000,
+		Results: []evals.ResultInput{
+			{
+				Case:           evals.CaseInput{SourceCaseID: ptr("case-pass"), Ordinal: ptr(uint64(0)), Name: ptr("passing")},
+				SourceResultID: ptr("res-pass"),
+				Grades:         []evals.GradeInput{{Name: ptr("accuracy"), Passed: ptr(true)}},
+			},
+			{
+				Case:           evals.CaseInput{SourceCaseID: ptr("case-fail"), Ordinal: ptr(uint64(1)), Name: ptr("failing")},
+				SourceResultID: ptr("res-fail"),
+				Grades:         []evals.GradeInput{{Name: ptr("accuracy"), Passed: ptr(false)}},
+			},
+			{
+				Case:           evals.CaseInput{SourceCaseID: ptr("case-null"), Ordinal: ptr(uint64(2)), Name: ptr("ungraded")},
+				SourceResultID: ptr("res-null"),
+				Grades:         []evals.GradeInput{{Name: ptr("accuracy"), Passed: nil}},
+			},
+		},
+	}, nil)
+	require.NoError(t, err)
+	runID := ingest.FormatUUID(runOut.ExperimentID)
+
+	require.NoError(t, st.WithDBRead(func(db *sql.DB) error {
+		readMatched := func(op, value string) map[string]bool {
+			t.Helper()
+			raw, jErr := evals.GetRunViewJSON(ctx, db, runID, map[string]any{
+				"type": "condition",
+				"query": map[string]any{
+					"field":         map[string]any{"name": "grade.passed", "searchScope": "field"},
+					"fieldOperator": op,
+					"value":         value,
+				},
+			})
+			require.NoError(t, jErr)
+			var doc struct {
+				Cases []struct {
+					SourceCaseID string `json:"sourceCaseID"`
+					Matched      bool   `json:"matched"`
+				} `json:"cases"`
+			}
+			require.NoError(t, json.Unmarshal(raw, &doc))
+			out := make(map[string]bool, len(doc.Cases))
+			for _, c := range doc.Cases {
+				out[c.SourceCaseID] = c.Matched
+			}
+			return out
+		}
+
+		assert.Equal(t, map[string]bool{"case-pass": true, "case-fail": false, "case-null": false}, readMatched("=", "true"))
+		assert.Equal(t, map[string]bool{"case-pass": true, "case-fail": false, "case-null": false}, readMatched("=", "TRUE"))
+		assert.Equal(t, map[string]bool{"case-pass": false, "case-fail": true, "case-null": false}, readMatched("=", "false"))
+		assert.Equal(t, map[string]bool{"case-pass": false, "case-fail": true, "case-null": false}, readMatched("=", "False"))
+		assert.Equal(t, map[string]bool{"case-pass": false, "case-fail": true, "case-null": false}, readMatched("!=", "true"))
+		assert.Equal(t, map[string]bool{"case-pass": true, "case-fail": true, "case-null": false}, readMatched("IN", `["true","false"]`))
+		assert.Equal(t, map[string]bool{"case-pass": false, "case-fail": false, "case-null": true}, readMatched("IS NULL", ""))
+
+		_, badErr := evals.GetRunViewJSON(ctx, db, runID, map[string]any{
+			"type": "condition",
+			"query": map[string]any{
+				"field":         map[string]any{"name": "grade.passed", "searchScope": "field"},
+				"fieldOperator": "=",
+				"value":         "maybe",
+			},
+		})
+		require.ErrorIs(t, badErr, search.ErrInvalidQuery)
+		require.ErrorIs(t, badErr, evals.ErrInvalidEvalQuery)
+		return nil
+	}))
+}

@@ -267,11 +267,11 @@ describe('eval-compare pure comparison helpers', () => {
     expect(formatScoreDelta(null, 1)).toBeNull()
 
     expect(formatDurationDelta(1_120_000_000n, 1_840_000_000n)).toEqual({
-      text: '+720.000 ms',
+      text: '+720.0 ms',
       tone: 'neg',
     })
     expect(formatDurationDelta(1_120_000_000n, 940_000_000n)).toEqual({
-      text: '-180.000 ms',
+      text: '-180.0 ms',
       tone: 'pos',
     })
 
@@ -1463,5 +1463,177 @@ describe('eval-compare pure comparison helpers', () => {
         model
       ).map(r => r.caseID)
     ).toEqual(['c-mixed-pass', 'c-worst', 'c-best'])
+  })
+
+  it('pairs result (traceID, spanID) atomically without orphan or cross-result mixing and folds healthy streaks without child dots', () => {
+    const healthyTurn = (idx: number): EvalStep[] => [
+      makeStep({
+        id: `hs-m-${idx}`,
+        ordinal: idx * 2,
+        kind: 'model',
+        name: 'gpt-5',
+        duration: 300_000_000_000n,
+      }),
+      makeStep({
+        id: `hs-t-${idx}`,
+        ordinal: idx * 2 + 1,
+        kind: 'tool',
+        name: 'read_logs',
+        hasError: false,
+        duration: 93_000_000_000n,
+      }),
+    ]
+
+    const baseRun = makeRun({
+      id: 'run-base',
+      name: 'sonnet',
+      cases: [
+        makeCase({
+          id: 'case-atomic',
+          sourceCaseID: 'atomic-1',
+          results: [
+            makeResult({
+              id: 'res-orphan',
+              caseID: 'case-atomic',
+              traceID: null,
+              spanID: 'orphan-span-from-r0',
+              steps: [],
+            }),
+            makeResult({
+              id: 'res-first-valid',
+              caseID: 'case-atomic',
+              traceID: '11111111111111111111111111111111',
+              spanID: null,
+              steps: [],
+            }),
+            makeResult({
+              id: 'res-second-valid',
+              caseID: 'case-atomic',
+              traceID: '22222222222222222222222222222222',
+              spanID: 'span-from-r2',
+              steps: [],
+            }),
+          ],
+        }),
+        makeCase({
+          id: 'case-orphan-only',
+          sourceCaseID: 'orphan-only',
+          results: [
+            makeResult({
+              id: 'res-orphan-only',
+              caseID: 'case-orphan-only',
+              traceID: null,
+              spanID: 'orphan-only-span',
+              duration: 786_000_000_000n,
+              steps: [...healthyTurn(0), ...healthyTurn(1)],
+            }),
+          ],
+        }),
+      ],
+    })
+    const targetRun = makeRun({
+      id: 'run-target',
+      name: 'gpt-5',
+      cases: [
+        makeCase({
+          id: 'case-atomic',
+          sourceCaseID: 'atomic-1',
+          results: [
+            makeResult({
+              id: 'res-t-1',
+              caseID: 'case-atomic',
+              traceID: '33333333333333333333333333333333',
+              spanID: 'span-from-target',
+              steps: [],
+            }),
+          ],
+        }),
+        makeCase({
+          id: 'case-orphan-only',
+          sourceCaseID: 'orphan-only',
+          results: [
+            makeResult({
+              id: 'res-t-2',
+              caseID: 'case-orphan-only',
+              traceID: null,
+              spanID: null,
+              steps: [makeStep({ id: 't-step', hasError: true })],
+            }),
+          ],
+        }),
+      ],
+    })
+
+    const model = buildEvalComparison(baseRun, [targetRun])
+    const atomicBase = model.rows[0]!.entriesByRunID.get('run-base')!
+    // Never grabs orphan span from res 0 or span from res 2 when res 1 owns the first valid traceID.
+    expect(atomicBase.traceID).toBe('11111111111111111111111111111111')
+    expect(atomicBase.spanID).toBeNull()
+    expect(atomicBase.traceRefs).toEqual([
+      {
+        resultID: 'res-first-valid',
+        qualifier: '#2',
+        traceID: '11111111111111111111111111111111',
+        spanID: null,
+      },
+      {
+        resultID: 'res-second-valid',
+        qualifier: '#3',
+        traceID: '22222222222222222222222222222222',
+        spanID: 'span-from-r2',
+      },
+    ])
+
+    const atomicTarget = model.rows[0]!.entriesByRunID.get('run-target')!
+    expect(atomicTarget.traceID).toBe('33333333333333333333333333333333')
+    expect(atomicTarget.spanID).toBe('span-from-target')
+
+    const orphanBase = model.rows[1]!.entriesByRunID.get('run-base')!
+    expect(orphanBase.traceID).toBeNull()
+    expect(orphanBase.spanID).toBeNull()
+    expect(orphanBase.durationText).toBe('13.1 minutes')
+
+    const treeRows = buildEvalCompareTreeRows(
+      model,
+      [model.rows[1]!],
+      new Set(),
+      new Set([
+        'run:case-orphan-only:run-base',
+        'run:case-orphan-only:run-target',
+      ]),
+      new Map([
+        ['run-base', '#68a5d5'],
+        ['run-target', '#caace5'],
+      ]),
+      '',
+      new Set(expandableCompareLoopKeys(model, [model.rows[1]!]))
+    )
+    const baseRunRow = treeRows.find(
+      r => r.id === 'run:case-orphan-only:run-base'
+    )!
+    expect(baseRunRow.dot).toBe('none')
+    expect(baseRunRow.customDotColor).toBe('#68a5d5')
+    expect(baseRunRow.durationCell.text).toBe('13.1 m')
+
+    const streakRow = treeRows.find(r => r.kind === 'loop')!
+    expect(streakRow.dot).toBe('none')
+    expect(streakRow.customDotColor).toBeUndefined()
+    expect(streakRow.hasError).toBe(false)
+    expect(streakRow.qualifier).toBe('· 2 turns')
+    expect(streakRow.qualifierTone).toBe('default')
+
+    const healthyStepRow = treeRows.find(
+      r => r.kind === 'step' && r.stepID === 'hs-t-0'
+    )!
+    expect(healthyStepRow.dot).toBe('none')
+    expect(healthyStepRow.customDotColor).toBeUndefined()
+    expect(healthyStepRow.hasError).toBe(false)
+
+    const failedStepRow = treeRows.find(
+      r => r.kind === 'step' && r.stepID === 't-step'
+    )!
+    expect(failedStepRow.dot).toBe('fail')
+    expect(failedStepRow.customDotColor).toBeUndefined()
+    expect(failedStepRow.hasError).toBe(true)
   })
 })

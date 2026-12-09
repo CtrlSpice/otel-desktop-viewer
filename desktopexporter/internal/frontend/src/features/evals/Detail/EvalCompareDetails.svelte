@@ -8,10 +8,10 @@
   } from '@hugeicons/core-free-icons'
   import PaneHeader from '@/components/shared/Layout/PaneHeader.svelte'
   import IconButton from '@/components/shared/IconButton.svelte'
-  import Identifier from '@/components/shared/Identifier.svelte'
   import ValueCopyButton from '@/components/shared/ValueCopyButton.svelte'
   import DetailBubble from '@/components/shared/Detail/DetailBubble.svelte'
   import DetailProperty from '@/components/shared/Detail/DetailProperty.svelte'
+  import TraceReferenceLink from '@/components/shared/Detail/TraceReferenceLink.svelte'
   import ExpandableValue from '@/components/shared/Detail/ExpandableValue.svelte'
   import AttributeValueView from '@/components/shared/Detail/AttributeValue.svelte'
   import GraphColorPicker from '@/components/shared/Visuals/GraphColorPicker.svelte'
@@ -20,8 +20,6 @@
     structuredValueText,
   } from '@/components/shared/Detail/detail-value'
   import { createRead } from '@/services/reads'
-  import { isPlainLeftClick, itemHref, navigateToItem } from '@/route'
-  import { detailPanel } from '@/state/detail-panel.svelte'
   import { themeSignal } from '@/state/theme.svelte'
   import type { EvalStepDetail } from '@/types/eval-types'
   import {
@@ -445,39 +443,54 @@
     const current = displayedState
     if (!current) return []
     const out: {
+      readonly key: string
       readonly runID: string
+      readonly qualifier: string | null
       readonly label: string
       readonly modelLabel: string | null
       readonly isBase: boolean
       readonly traceID: string
+      readonly spanID: string | null
       readonly origin: 'experiment' | null
     }[] = []
     for (const run of current.model.runs) {
       const entry = current.row.entriesByRunID.get(run.id)
-      const resultTraceID = entry?.traceID ?? null
-      const experimentTraceID = !resultTraceID
-        ? (run.traceID?.trim() ?? null)
-        : null
-      const traceID = resultTraceID ?? experimentTraceID
-      if (!traceID) continue
-      out.push({
-        runID: run.id,
-        label: labelForRun(run),
-        modelLabel: evalRunModelQualifier(run),
-        isBase: run.id === current.model.baseRun.id,
-        traceID,
-        origin: resultTraceID ? null : 'experiment',
-      })
+      const label = labelForRun(run)
+      const modelLabel = evalRunModelQualifier(run)
+      const isBase = run.id === current.model.baseRun.id
+      if (entry && entry.traceRefs.length > 0) {
+        for (const ref of entry.traceRefs) {
+          out.push({
+            key: `${run.id}:${ref.resultID}`,
+            runID: run.id,
+            qualifier: ref.qualifier,
+            label,
+            modelLabel,
+            isBase,
+            traceID: ref.traceID,
+            spanID: ref.spanID,
+            origin: null,
+          })
+        }
+        continue
+      }
+      const runTraceID = run.traceID?.trim()
+      if (runTraceID) {
+        out.push({
+          key: run.id,
+          runID: run.id,
+          qualifier: null,
+          label,
+          modelLabel,
+          isBase,
+          traceID: runTraceID,
+          spanID: run.spanID?.trim() || null,
+          origin: 'experiment',
+        })
+      }
     }
     return out
   })
-
-  function openTrace(event: MouseEvent, traceID: string) {
-    if (!isPlainLeftClick(event)) return
-    event.preventDefault()
-    detailPanel.reveal()
-    navigateToItem('traces', traceID, 'push')
-  }
 </script>
 
 {#snippet renderCompareCardTitle(
@@ -984,7 +997,7 @@
                 </div>
                 <div class="detail-property__body">
                   <div class="metric-runs-list">
-                    {#each traceIDRows as tRow (tRow.runID)}
+                    {#each traceIDRows as tRow (tRow.key)}
                       <div class="metric-runs-row">
                         <GraphColorPicker
                           scope={EVAL_COLOR_SCOPE}
@@ -993,22 +1006,19 @@
                           color={colorForRun(tRow.runID)}
                           compact
                         />
-                        <a
-                          class="trace-link"
-                          href={itemHref('traces', tRow.traceID)}
-                          title={tRow.traceID}
-                          aria-label={`Open trace ${tRow.traceID}`}
-                          onclick={event => openTrace(event, tRow.traceID)}
-                        >
-                          <Identifier value={tRow.traceID} />
-                        </a>
+                        <TraceReferenceLink
+                          traceID={tRow.traceID}
+                          spanID={tRow.spanID}
+                        />
                         {@render renderCompareRunLabel(
                           tRow.label,
                           tRow.modelLabel,
                           tRow.isBase,
                           'metric-runs-row__right metric-runs-row__run text-subtle',
                           'text-subtle',
-                          tRow.origin === 'experiment' ? 'experiment' : null
+                          tRow.origin === 'experiment'
+                            ? 'experiment'
+                            : tRow.qualifier
                         )}
                       </div>
                     {/each}
@@ -1312,15 +1322,6 @@
 
   .metric-runs-row__run {
     @apply inline-flex min-w-0 items-center gap-1;
-  }
-
-  .trace-link {
-    @apply shrink-0 cursor-pointer whitespace-nowrap underline underline-offset-2;
-    color: var(--color-primary);
-  }
-
-  .trace-link:hover {
-    opacity: 0.85;
   }
 
   .eval-dot {

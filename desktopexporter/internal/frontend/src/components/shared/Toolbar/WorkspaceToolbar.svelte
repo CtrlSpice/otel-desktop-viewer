@@ -36,6 +36,7 @@
     onRefresh,
     refreshPulse = false,
     refreshAsideTip = '',
+    hideTimeFilter = false,
   }: {
     search?: Snippet
     controls?: Snippet
@@ -44,6 +45,7 @@
     onRefresh?: () => void
     refreshPulse?: boolean
     refreshAsideTip?: string
+    hideTimeFilter?: boolean
   } = $props()
 
   const refreshLabel = $derived(
@@ -71,7 +73,10 @@
           role="group"
           aria-label="Data controls"
         >
-          {#if controls}{@render controls()}{:else}<DateTimeFilter />{/if}
+          {#if controls}{@render controls()}{/if}
+          <div style:display={controls || hideTimeFilter ? 'none' : 'contents'}>
+            <DateTimeFilter />
+          </div>
           {#if changes && onRefresh}
             <div class="indicator indicator--circle shrink-0">
               <IconButton

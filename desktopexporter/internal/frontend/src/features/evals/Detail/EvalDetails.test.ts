@@ -5,22 +5,63 @@ import EvalDetails from './EvalDetails.svelte'
 import EvalStepsBubble from './EvalStepsBubble.svelte'
 import EvalStepMetricsBubble from './EvalStepMetricsBubble.svelte'
 import StepsBarcode from '../StepsBarcode.svelte'
+import TraceReferenceLink from '@/components/shared/Detail/TraceReferenceLink.svelte'
 import {
+  atomicTraceRef,
   buildEvalDetailGraders,
+  buildEvalDetailHeader,
   buildEvalDetailMetadata,
   resolveEvalSelection,
+  resolveEvalSelectionTraceRef,
   serializeEvalSelectionJSON,
 } from './eval-details'
-import { renderWithContexts } from '@/test/render-helpers'
+import { foldRetryLoops } from '../eval-steps'
+import { renderWithContexts, setTestUrl } from '@/test/render-helpers'
+import type { SpanTiming, TraceSummary } from '@/types/api-types'
 import type { EvalRunDetail } from '@/types/eval-types'
 
-const { copyText } = vi.hoisted(() => ({
+const { copyText, getTraceSummary, getSpanTimings } = vi.hoisted(() => ({
   copyText: vi.fn(),
+  getTraceSummary: vi.fn(),
+  getSpanTimings: vi.fn(),
 }))
 
 vi.mock('@/utils/clipboard', () => ({
   copyText,
 }))
+
+vi.mock('@/services/telemetry-service', async importOriginal => {
+  const actual =
+    await importOriginal<typeof import('@/services/telemetry-service')>()
+  return {
+    ...actual,
+    telemetryAPI: {
+      ...actual.telemetryAPI,
+      getTraceSummary,
+      getSpanTimings,
+    },
+  }
+})
+
+const defaultTraceSummary: TraceSummary = {
+  traceID: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+  hasRootSpan: true,
+  rootSpan: { name: 'POST /checkout', serviceName: 'checkout-api' },
+  startTime: 1_700_000_000_000_000_000n,
+  durationNs: 250_000_000n,
+  spanCount: 4,
+  errorCount: 0,
+}
+
+const defaultSpanTiming: SpanTiming = {
+  traceID: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+  spanID: '1111111111111111',
+  name: 'tool.kubectl_logs',
+  serviceName: 'checkout-api',
+  startTime: 1_700_000_000_000_000_000n,
+  endTime: 1_700_000_000_120_000_000n,
+  statusCodeValue: 1,
+}
 
 function makeDetailRun(): EvalRunDetail {
   return {
@@ -255,6 +296,8 @@ function makeDetailRun(): EvalRunDetail {
 beforeEach(() => {
   copyText.mockReset()
   copyText.mockResolvedValue(undefined)
+  getTraceSummary.mockReset().mockResolvedValue(defaultTraceSummary)
+  getSpanTimings.mockReset().mockResolvedValue([defaultSpanTiming])
 })
 
 describe('eval-details pure helpers', () => {
@@ -354,6 +397,203 @@ describe('eval-details pure helpers', () => {
       scoreText: '1.00',
       verdictText: '',
     })
+  })
+
+  it('extracts atomic (traceID, spanID) pairs without orphan spans or cross-owner mixing across case, repeat, loop, and step selections', () => {
+    expect(atomicTraceRef(null)).toBeNull()
+    expect(atomicTraceRef({ traceID: null, spanID: 'orphan-span' })).toBeNull()
+    expect(atomicTraceRef({ traceID: '   ', spanID: 'orphan-span' })).toBeNull()
+    expect(
+      atomicTraceRef({ traceID: 'trace-a', spanID: '  span-a  ' })
+    ).toEqual({
+      traceID: 'trace-a',
+      spanID: 'span-a',
+    })
+
+    const base = makeDetailRun()
+    const traceRun: EvalRunDetail = {
+      ...base,
+      traceID: 'run-trace',
+      spanID: 'run-span',
+      cases: [
+        {
+          ...base.cases[0]!,
+          results: [
+            {
+              ...base.cases[0]!.results[0]!,
+              traceID: 'res-trace',
+              spanID: null,
+              steps: [
+                {
+                  ...base.cases[0]!.results[0]!.steps[0]!,
+                  id: 'step-orphan-span',
+                  traceID: null,
+                  spanID: 'orphan-step-span',
+                },
+                {
+                  ...base.cases[0]!.results[0]!.steps[1]!,
+                  id: 'step-own-pair',
+                  traceID: 'step-trace',
+                  spanID: 'step-span',
+                },
+              ],
+            },
+          ],
+        },
+        {
+          ...base.cases[1]!,
+          results: [
+            {
+              ...base.cases[1]!.results[0]!,
+              id: 'rep-1',
+              repeatIndex: 0,
+              traceID: 'rep-1-trace',
+              spanID: 'rep-1-span',
+            },
+            {
+              ...base.cases[1]!.results[0]!,
+              id: 'rep-2',
+              repeatIndex: 1,
+              traceID: null,
+              spanID: null,
+            },
+          ],
+        },
+      ],
+    }
+
+    // Step with orphan spanID falls back atomically to result (res-trace, null), never mixing res-trace with orphan-step-span.
+    const orphanStepSel = resolveEvalSelection(
+      traceRun,
+      'case:case-1:step:step-orphan-span'
+    )!
+    expect(resolveEvalSelectionTraceRef(orphanStepSel)).toEqual({
+      traceID: 'res-trace',
+      spanID: null,
+    })
+
+    // Step with its own traceID pairs with its own spanID.
+    const ownStepSel = resolveEvalSelection(
+      traceRun,
+      'case:case-1:step:step-own-pair'
+    )!
+    expect(resolveEvalSelectionTraceRef(ownStepSel)).toEqual({
+      traceID: 'step-trace',
+      spanID: 'step-span',
+    })
+
+    // Multi-repeat case with result trace omits misleading top-level trace; multi-repeat without result trace uses run pair.
+    const multiRepeatWithResultTrace = resolveEvalSelection(
+      traceRun,
+      'case:case-2'
+    )!
+    expect(resolveEvalSelectionTraceRef(multiRepeatWithResultTrace)).toBeNull()
+
+    const multiRepeatWithoutResultTrace: EvalRunDetail = {
+      ...traceRun,
+      cases: [
+        traceRun.cases[0]!,
+        {
+          ...traceRun.cases[1]!,
+          results: traceRun.cases[1]!.results.map(r => ({
+            ...r,
+            traceID: null,
+            spanID: 'orphan-res-span',
+          })),
+        },
+      ],
+    }
+    expect(
+      resolveEvalSelectionTraceRef(
+        resolveEvalSelection(multiRepeatWithoutResultTrace, 'case:case-2')!
+      )
+    ).toEqual({ traceID: 'run-trace', spanID: 'run-span' })
+
+    // Loop with shared traceID resolves to { traceID, spanID: null }; mixed traces fall back to result.
+    const loopResult = traceRun.cases[0]!.results[0]!
+    const sharedLoopSteps = [
+      {
+        ...loopResult.steps[0]!,
+        id: 'l-1',
+        traceID: 'shared-loop-trace',
+        spanID: 'sp-1',
+      },
+      {
+        ...loopResult.steps[1]!,
+        id: 'l-2',
+        kind: 'tool',
+        name: 'read_logs',
+        hasError: false,
+        errorMessage: null,
+        traceID: 'shared-loop-trace',
+        spanID: 'sp-2',
+      },
+      {
+        ...loopResult.steps[0]!,
+        id: 'l-3',
+        traceID: 'shared-loop-trace',
+        spanID: 'sp-3',
+      },
+      {
+        ...loopResult.steps[1]!,
+        id: 'l-4',
+        kind: 'tool',
+        name: 'read_logs',
+        hasError: false,
+        errorMessage: null,
+        traceID: 'shared-loop-trace',
+        spanID: 'sp-4',
+      },
+    ]
+    const folded = foldRetryLoops(sharedLoopSteps, 'case:case-1:res:res-1:loop')
+    expect(folded[0]?.kind).toBe('loop')
+    if (folded[0]?.kind === 'loop') {
+      expect(
+        resolveEvalSelectionTraceRef({
+          kind: 'loop',
+          run: traceRun,
+          evalCase: traceRun.cases[0]!,
+          caseIndex: 0,
+          result: loopResult,
+          loop: folded[0].loop,
+        })
+      ).toEqual({ traceID: 'shared-loop-trace', spanID: null })
+
+      const mixedSteps = [
+        folded[0].loop.steps[0]!,
+        {
+          ...folded[0].loop.steps[1]!,
+          step: { ...folded[0].loop.steps[1]!.step, traceID: 'other-trace' },
+        },
+      ]
+      expect(
+        resolveEvalSelectionTraceRef({
+          kind: 'loop',
+          run: traceRun,
+          evalCase: traceRun.cases[0]!,
+          caseIndex: 0,
+          result: loopResult,
+          loop: { ...folded[0].loop, steps: mixedSteps },
+        })
+      ).toEqual({ traceID: 'res-trace', spanID: null })
+
+      // Healthy streak header omits retry loop label and sets subtle turn qualifier.
+      const healthyHeader = buildEvalDetailHeader({
+        kind: 'loop',
+        run: traceRun,
+        evalCase: traceRun.cases[0]!,
+        caseIndex: 0,
+        result: loopResult,
+        loop: folded[0].loop,
+      })
+      expect(healthyHeader).toEqual({
+        title: 'read_logs',
+        subtitle: '',
+        qualifier: '2 turns · Steps 1 to 4',
+        dot: 'none',
+        badgeText: '',
+      })
+    }
   })
 })
 
@@ -1141,5 +1381,383 @@ describe('EvalDetails component', () => {
     const qualifierEl = screen.getByTitle('#1')
     expect(qualifierEl).toHaveClass('eval-details__qualifier')
     detailsView.unmount()
+  })
+
+  it('renders AssociatedTrace below PaneHeader, healthy tool streak header/metadata, grader trace links, and unavailable span fallback', async () => {
+    const baseRun = makeDetailRun()
+    const baseCase = baseRun.cases[0]!
+    const baseRes = baseCase.results[0]!
+    const healthyStreakSteps = [
+      {
+        ...baseRes.steps[0]!,
+        id: 'hs-m1',
+        ordinal: 0,
+        kind: 'model',
+        name: 'gpt-5',
+        traceID: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+        spanID: 'span-m1',
+      },
+      {
+        ...baseRes.steps[1]!,
+        id: 'hs-t1',
+        ordinal: 1,
+        kind: 'tool',
+        name: 'read_logs',
+        hasError: false,
+        errorMessage: null,
+        traceID: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+        spanID: 'span-t1',
+      },
+      {
+        ...baseRes.steps[0]!,
+        id: 'hs-m2',
+        ordinal: 2,
+        kind: 'model',
+        name: 'gpt-5',
+        traceID: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+        spanID: 'span-m2',
+      },
+      {
+        ...baseRes.steps[1]!,
+        id: 'hs-t2',
+        ordinal: 3,
+        kind: 'tool',
+        name: 'read_logs',
+        hasError: false,
+        errorMessage: null,
+        traceID: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+        spanID: 'span-t2',
+      },
+    ]
+
+    const correlatedRun: EvalRunDetail = {
+      ...baseRun,
+      traceID: 'dddddddddddddddddddddddddddddddd',
+      spanID: 'eeeeeeeeeeeeeeee',
+      cases: [
+        {
+          ...baseCase,
+          results: [
+            {
+              ...baseRes,
+              traceID: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+              spanID: '1111111111111111',
+              grades: [
+                {
+                  ...baseRes.grades[0]!,
+                  traceID: 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb',
+                  spanID: '2222222222222222',
+                },
+                {
+                  ...baseRes.grades[1]!,
+                  traceID: null,
+                  spanID: 'orphan-grade-span',
+                },
+              ],
+              steps: healthyStreakSteps,
+            },
+          ],
+        },
+        {
+          ...baseRun.cases[1]!,
+          results: [
+            {
+              ...baseRun.cases[1]!.results[0]!,
+              traceID: null,
+              spanID: 'orphan-res-span',
+            },
+          ],
+        },
+      ],
+    }
+
+    // 1) Case selection renders AssociatedTrace with span pair + grader TraceReferenceLink (and ignores orphan grade spanID).
+    const caseSel = resolveEvalSelection(correlatedRun, 'case:case-1')!
+    const view = renderWithContexts(EvalDetails, {
+      selection: caseSel,
+      loading: false,
+    })
+
+    const traceRegion = await screen.findByRole('region', {
+      name: 'Trace context',
+    })
+    expect(traceRegion.closest('.eval-detail-panel__trace')).not.toBeNull()
+    expect(getSpanTimings).toHaveBeenCalledWith(
+      [
+        {
+          traceID: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+          spanID: '1111111111111111',
+        },
+      ],
+      expect.any(AbortSignal)
+    )
+    expect(
+      within(traceRegion).getByRole('link', {
+        name: 'Open span 1111111111111111 in trace aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+      })
+    ).toHaveAttribute(
+      'href',
+      '/traces/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa?span=1111111111111111'
+    )
+
+    const graderLink = screen.getByRole('link', {
+      name: 'Open span 2222222222222222 in trace bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb',
+    })
+    expect(graderLink).toHaveAttribute(
+      'href',
+      '/traces/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb?span=2222222222222222'
+    )
+    expect(screen.queryByTitle('orphan-grade-span')).toBeNull()
+
+    // 2) Healthy 2+ tool streak selection renders subtle turns qualifier and Tool streak metadata.
+    const streakSel = resolveEvalSelection(
+      correlatedRun,
+      'case:case-1:res:res-1:loop:hs-m1'
+    )!
+    await view.rerender({
+      component: EvalDetails,
+      componentProps: { selection: streakSel, loading: false },
+    })
+    expect(screen.getByText('2 turns · Steps 1 to 4')).toBeVisible()
+    expect(screen.queryByText(/retry loop/i)).toBeNull()
+    expect(
+      screen.getByRole('table', { name: 'Tool streak metadata' })
+    ).toBeVisible()
+
+    // 3) Case with missing result trace falls back atomically to run pair, and empty getSpanTimings marks UnavailableTelemetryReference.
+    getSpanTimings.mockResolvedValue([])
+    getTraceSummary.mockResolvedValue(null)
+    const fallbackSel = resolveEvalSelection(correlatedRun, 'case:case-2')!
+    await view.rerender({
+      component: EvalDetails,
+      componentProps: { selection: fallbackSel, loading: false },
+    })
+    const metadataTable = screen.getByRole('table', {
+      name: 'Test case metadata',
+    })
+    await waitFor(() => {
+      expect(within(metadataTable).getByText('(unavailable)')).toBeVisible()
+    })
+    expect(
+      within(metadataTable).getByRole('link', {
+        name: 'Open span eeeeeeeeeeeeeeee in trace dddddddddddddddddddddddddddddddd',
+      })
+    ).toHaveAttribute(
+      'href',
+      '/traces/dddddddddddddddddddddddddddddddd?span=eeeeeeeeeeeeeeee'
+    )
+    expect(screen.queryByTitle('orphan-res-span')).toBeNull()
+
+    view.unmount()
+  })
+
+  it('keys TraceReferenceLink availability across prop swaps and keeps trace vs span navigation distinct when unavailable', async () => {
+    setTestUrl('/evals')
+    getSpanTimings.mockResolvedValue([])
+    getTraceSummary.mockResolvedValue(null)
+
+    const view = renderWithContexts(TraceReferenceLink, {
+      traceID: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+      spanID: '1111111111111111',
+    })
+
+    await waitFor(() => {
+      expect(screen.getByText('(unavailable)')).toBeVisible()
+    })
+
+    const traceLink = screen.getByRole('link', {
+      name: 'Open trace aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+    })
+    const spanLink = screen.getByRole('link', {
+      name: 'Open span 1111111111111111 in trace aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+    })
+    expect(traceLink).toHaveAttribute(
+      'href',
+      '/traces/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'
+    )
+    expect(spanLink).toHaveAttribute(
+      'href',
+      '/traces/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa?span=1111111111111111'
+    )
+
+    await fireEvent.click(traceLink)
+    expect(window.location.pathname).toBe(
+      '/traces/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'
+    )
+    expect(window.location.search).toBe('')
+
+    setTestUrl('/evals')
+    await fireEvent.click(spanLink)
+    expect(window.location.pathname).toBe(
+      '/traces/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'
+    )
+    expect(window.location.search).toBe('?span=1111111111111111')
+
+    let resolveNext!: (rows: SpanTiming[]) => void
+    getSpanTimings.mockImplementation(
+      () =>
+        new Promise<SpanTiming[]>(resolve => {
+          resolveNext = resolve
+        })
+    )
+
+    let sawStaleUnavailable = false
+    const observer = new MutationObserver(() => {
+      const content = view.container.textContent ?? ''
+      if (
+        content.includes('bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb') &&
+        content.includes('(unavailable)')
+      ) {
+        sawStaleUnavailable = true
+      }
+    })
+    observer.observe(view.container, {
+      childList: true,
+      subtree: true,
+      characterData: true,
+    })
+
+    await view.rerender({
+      component: TraceReferenceLink,
+      componentProps: {
+        traceID: 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb',
+        spanID: '2222222222222222',
+      },
+    })
+
+    expect(sawStaleUnavailable).toBe(false)
+    expect(screen.queryByText('(unavailable)')).toBeNull()
+    observer.disconnect()
+
+    resolveNext([
+      {
+        ...defaultSpanTiming,
+        traceID: 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb',
+        spanID: '2222222222222222',
+      },
+    ])
+    await waitFor(() => {
+      expect(
+        screen.getByRole('link', {
+          name: 'Open span 2222222222222222 in trace bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb',
+        })
+      ).toHaveAttribute(
+        'href',
+        '/traces/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb?span=2222222222222222'
+      )
+    })
+    view.unmount()
+  })
+
+  it('aligns loop metadata trace_id with header resolveEvalSelectionTraceRef', async () => {
+    const baseRun = makeDetailRun()
+    const baseCase = baseRun.cases[0]!
+    const baseRes = baseCase.results[0]!
+    const sharedStepTrace = 'cccccccccccccccccccccccccccccccc'
+    const runFallbackTrace = 'dddddddddddddddddddddddddddddddd'
+    const loopSteps = [
+      {
+        ...baseRes.steps[0]!,
+        id: 'ls-m1',
+        ordinal: 0,
+        kind: 'model',
+        name: 'gpt-5',
+        traceID: sharedStepTrace,
+        spanID: 'span-ls-m1',
+      },
+      {
+        ...baseRes.steps[1]!,
+        id: 'ls-t1',
+        ordinal: 1,
+        kind: 'tool',
+        name: 'read_logs',
+        hasError: false,
+        errorMessage: null,
+        traceID: sharedStepTrace,
+        spanID: 'span-ls-t1',
+      },
+      {
+        ...baseRes.steps[0]!,
+        id: 'ls-m2',
+        ordinal: 2,
+        kind: 'model',
+        name: 'gpt-5',
+        traceID: sharedStepTrace,
+        spanID: 'span-ls-m2',
+      },
+      {
+        ...baseRes.steps[1]!,
+        id: 'ls-t2',
+        ordinal: 3,
+        kind: 'tool',
+        name: 'read_logs',
+        hasError: false,
+        errorMessage: null,
+        traceID: sharedStepTrace,
+        spanID: 'span-ls-t2',
+      },
+    ]
+
+    const runWithLoopStepTrace: EvalRunDetail = {
+      ...baseRun,
+      traceID: runFallbackTrace,
+      spanID: 'eeeeeeeeeeeeeeee',
+      cases: [
+        {
+          ...baseCase,
+          results: [
+            {
+              ...baseRes,
+              traceID: null,
+              spanID: null,
+              steps: loopSteps,
+            },
+          ],
+        },
+      ],
+    }
+
+    const loopSel = resolveEvalSelection(
+      runWithLoopStepTrace,
+      'case:case-1:res:res-1:loop:ls-m1'
+    )!
+    expect(loopSel.kind).toBe('loop')
+
+    const headerTrace = resolveEvalSelectionTraceRef(loopSel)
+    expect(headerTrace).toEqual({ traceID: sharedStepTrace, spanID: null })
+
+    const metadataTrace = buildEvalDetailMetadata(loopSel).find(
+      field => field.key === 'trace_id'
+    )
+    expect(metadataTrace).toMatchObject({
+      traceID: sharedStepTrace,
+      spanID: null,
+    })
+
+    getTraceSummary.mockResolvedValue({
+      ...defaultTraceSummary,
+      traceID: sharedStepTrace,
+    })
+    const view = renderWithContexts(EvalDetails, {
+      selection: loopSel,
+      loading: false,
+    })
+    const traceRegion = await screen.findByRole('region', {
+      name: 'Trace context',
+    })
+    expect(
+      within(traceRegion).getByRole('link', {
+        name: `Open trace ${sharedStepTrace}`,
+      })
+    ).toBeVisible()
+    const metadataTable = screen.getByRole('table', {
+      name: 'Tool streak metadata',
+    })
+    expect(
+      within(metadataTable).getByRole('link', {
+        name: `Open trace ${sharedStepTrace}`,
+      })
+    ).toHaveAttribute('href', `/traces/${sharedStepTrace}`)
+    view.unmount()
   })
 })

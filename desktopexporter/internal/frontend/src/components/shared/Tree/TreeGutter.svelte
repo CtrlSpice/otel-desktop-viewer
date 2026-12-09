@@ -24,6 +24,7 @@
     node?: Snippet
     subtreeCollapsed: boolean
     showStem?: boolean
+    showDot?: boolean
   }
 
   let {
@@ -33,6 +34,7 @@
     node,
     subtreeCollapsed,
     showStem = true,
+    showDot = true,
   }: Props = $props()
 
   let hasChildren = $derived(tree.childrenCount > 0)
@@ -80,9 +82,11 @@
         <TreeConnector
           {kind}
           broken={d === depth - 1 && tree.brokenParent}
-          targetSize={hasChildren
-            ? 'var(--waterfall-gutter-hub)'
-            : 'var(--waterfall-gutter-leaf)'}
+          targetSize={showDot
+            ? hasChildren
+              ? 'var(--waterfall-gutter-hub)'
+              : 'var(--waterfall-gutter-leaf)'
+            : '0px'}
         />
       {/if}
     </span>
@@ -97,9 +101,12 @@
         <TreeConnector kind="incoming" broken />
       {/if}
       {#if hasChildren && !subtreeCollapsed && showStem}
-        <TreeConnector kind="stem" />
+        <TreeConnector
+          kind="stem"
+          targetSize={showDot ? 'var(--waterfall-gutter-hub)' : '0px'}
+        />
       {/if}
-      {#if node}{@render node()}{:else}<span
+      {#if node}{@render node()}{:else if showDot}<span
           class="gutter__dot"
           class:gutter__dot--leaf={!hasChildren}
         ></span>{/if}

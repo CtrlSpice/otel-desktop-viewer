@@ -18,6 +18,7 @@ import {
   evalRunDisplayName,
   evalRunDisplayNames,
   evalRunModelQualifier,
+  formatEvalCompactDuration,
   formatEvalCost,
   formatEvalScore,
   formatEvalTokens,
@@ -31,6 +32,7 @@ import {
   formatLoopRowDuration,
   formatLoopRowTokens,
   formatStepRangeCell,
+  isEvalStepFailed,
   type EvalRetryLoop,
 } from './eval-steps'
 import {
@@ -41,7 +43,6 @@ import {
   computeCaseGraderCell,
   computeEvalRunFooterTotals,
   decodeEvalKeySegment,
-  dotToTreeColor,
   extractCaseMetadataMap,
   graderHasPassRule,
   isFiniteEvalNumber,
@@ -54,6 +55,7 @@ import {
   type EvalTreeColumnDef,
 } from './eval-tree'
 import {
+  atomicTraceRef,
   formatJsonObject,
   formatSingleCost,
   formatTokenBreakdown,
@@ -296,6 +298,13 @@ export type EvalCompareOutputItem = {
   readonly value: AttributeValue
 }
 
+export type EvalCompareTraceRef = {
+  readonly resultID: string
+  readonly qualifier: string | null
+  readonly traceID: string
+  readonly spanID: string | null
+}
+
 export type EvalCompareCaseEntry = {
   readonly runID: string
   readonly evalCase: EvalCase
@@ -321,7 +330,9 @@ export type EvalCompareCaseEntry = {
   readonly cost: number | null
   readonly costCurrency: string | null
   readonly costText: string | null
+  readonly traceRefs: readonly EvalCompareTraceRef[]
   readonly traceID: string | null
+  readonly spanID: string | null
 }
 
 export type EvalCompareRow = {
@@ -412,7 +423,9 @@ export type EvalCompareTreeRow = {
   readonly modelLabel: string | null
   readonly isBase: boolean
   readonly stepKind: string
-  readonly nodeColor: string
+  readonly dot: EvalSemanticDot
+  readonly customDotColor?: string
+  readonly hasError: boolean
   readonly toggleKey: string | null
   readonly subtreeCollapsed: boolean
   readonly tree: TreeConnectorMeta
@@ -478,7 +491,7 @@ export function formatDurationDelta(
   if (baseNs === null || targetNs === null) return null
   const diff = targetNs - baseNs
   if (diff === 0n) return { text: '0 ms', tone: 'flat' }
-  const absText = formatDuration(diff < 0n ? -diff : diff)
+  const absText = formatEvalCompactDuration(diff < 0n ? -diff : diff)
   return diff > 0n
     ? { text: `+${absText}`, tone: 'neg' }
     : { text: `-${absText}`, tone: 'pos' }
@@ -687,12 +700,23 @@ function collectCaseSteps(tc: EvalCase) {
   return { steps, errorCount }
 }
 
-function firstCaseResultTraceID(results: readonly EvalResult[]): string | null {
-  for (const res of results) {
-    const trimmed = res.traceID?.trim()
-    if (trimmed) return trimmed
+function collectCaseTraceRefs(
+  results: readonly EvalResult[]
+): EvalCompareTraceRef[] {
+  const out: EvalCompareTraceRef[] = []
+  const hasRepeats = results.length > 1
+  for (let idx = 0; idx < results.length; idx++) {
+    const res = results[idx]!
+    const ref = atomicTraceRef(res)
+    if (!ref) continue
+    out.push({
+      resultID: res.id,
+      qualifier: hasRepeats ? `#${(res.repeatIndex ?? idx) + 1}` : null,
+      traceID: ref.traceID,
+      spanID: ref.spanID,
+    })
   }
-  return null
+  return out
 }
 
 export function compareCaseRowID(caseID: string): string {
@@ -840,6 +864,8 @@ function buildCaseEntry(
   const outputTokens = sumBigIntField(tc.results, r => r.outputTokens)
   const costData = sumCaseCostWithCurrency(tc.results)
   const costCurrency = costData.currency ?? run.costCurrency
+  const traceRefs = collectCaseTraceRefs(tc.results)
+  const primaryTraceRef = traceRefs[0] ?? null
 
   return {
     runID: run.id,
@@ -870,7 +896,9 @@ function buildCaseEntry(
     cost: costData.cost,
     costCurrency,
     costText: formatSingleCost(costData.cost, costCurrency),
-    traceID: firstCaseResultTraceID(tc.results),
+    traceRefs,
+    traceID: primaryTraceRef?.traceID ?? null,
+    spanID: primaryTraceRef?.spanID ?? null,
   }
 }
 
@@ -1604,8 +1632,8 @@ export function buildEvalCompareColumnCatalog(
       pickerLabel: 'Duration',
       group: 'run fields',
       numeric: true,
-      minWidth: 64,
-      defaultWidth: 76,
+      minWidth: 74,
+      defaultWidth: 82,
       count: durationCount,
     },
     {
@@ -1616,8 +1644,8 @@ export function buildEvalCompareColumnCatalog(
       pickerLabel: 'Tool calls',
       group: 'run fields',
       numeric: true,
-      minWidth: 66,
-      defaultWidth: 70,
+      minWidth: 76,
+      defaultWidth: 82,
       count: toolsCount,
     },
     {
@@ -1628,8 +1656,8 @@ export function buildEvalCompareColumnCatalog(
       pickerLabel: 'Tokens',
       group: 'run fields',
       numeric: true,
-      minWidth: 46,
-      defaultWidth: 58,
+      minWidth: 64,
+      defaultWidth: 72,
       count: tokensCount,
     },
     {
@@ -1640,8 +1668,8 @@ export function buildEvalCompareColumnCatalog(
       pickerLabel: 'Cost',
       group: 'run fields',
       numeric: true,
-      minWidth: 66,
-      defaultWidth: 74,
+      minWidth: 72,
+      defaultWidth: 80,
       count: costCount,
     },
   ]
@@ -1966,7 +1994,6 @@ function buildCompareStepDraftRow(
   resultID: string,
   repeatLabel: string | null,
   depth: number,
-  runColor: string,
   currencyMode: EvalCurrencyMode
 ): DraftCompareTreeRow {
   const rawKind = step.kind?.trim() ?? ''
@@ -1981,6 +2008,7 @@ function buildCompareStepDraftRow(
     step.costCurrency ?? run.costCurrency,
     currencyMode
   )
+  const failed = isEvalStepFailed(step)
   return {
     id: compareStepRowID(caseID, run.id, resultID, step.id),
     kind: 'step',
@@ -1997,7 +2025,9 @@ function buildCompareStepDraftRow(
     modelLabel: null,
     isBase: false,
     stepKind: stepKindText,
-    nodeColor: step.hasError ? 'var(--color-error)' : runColor,
+    dot: failed ? 'fail' : 'none',
+    customDotColor: undefined,
+    hasError: failed,
     toggleKey: null,
     subtreeCollapsed: false,
     directChildCount: 0,
@@ -2006,7 +2036,8 @@ function buildCompareStepDraftRow(
     stepsCell: EMPTY_TEXT_CELL,
     stepsBar: null,
     durationCell: {
-      text: step.duration !== null ? formatDuration(step.duration) : '',
+      text:
+        step.duration !== null ? formatEvalCompactDuration(step.duration) : '',
       hasError: false,
       subtle: true,
     },
@@ -2115,6 +2146,7 @@ export function buildEvalCompareTreeRows(
         )
       : null
 
+    const caseDot = caseTreeNodeDot(row, model)
     drafts.push({
       id: caseKey,
       kind: 'case',
@@ -2131,7 +2163,9 @@ export function buildEvalCompareTreeRows(
       modelLabel: null,
       isBase: false,
       stepKind: '',
-      nodeColor: dotToTreeColor(caseTreeNodeDot(row, model)),
+      dot: caseDot,
+      customDotColor: undefined,
+      hasError: caseDot === 'fail',
       toggleKey: directChildCount > 0 ? caseKey : null,
       subtreeCollapsed: isCollapsed,
       directChildCount,
@@ -2202,7 +2236,9 @@ export function buildEvalCompareTreeRows(
         modelLabel: evalRunModelQualifier(run),
         isBase: run.id === model.baseRun.id,
         stepKind: '',
-        nodeColor: runColor,
+        dot: 'none',
+        customDotColor: runColor,
+        hasError: entry.outcome === 'fail' || entry.evalCase.hasError,
         toggleKey: stepCount > 0 ? runKey : null,
         subtreeCollapsed: stepCount > 0 && !stepsExpanded,
         directChildCount: stepCount,
@@ -2222,7 +2258,10 @@ export function buildEvalCompareTreeRows(
               }
             : null,
         durationCell: {
-          text: entry.durationText,
+          text:
+            entry.duration !== null
+              ? formatEvalCompactDuration(entry.duration)
+              : '',
           hasError: false,
           subtle: true,
         },
@@ -2260,6 +2299,7 @@ export function buildEvalCompareTreeRows(
           for (const item of folded) {
             if (item.kind === 'loop') {
               const loopExpanded = expandedLoopKeys.has(item.loop.key)
+              const isRetryLoop = item.loop.errCount > 0
               drafts.push({
                 id: item.loop.key,
                 kind: 'loop',
@@ -2269,14 +2309,18 @@ export function buildEvalCompareTreeRows(
                 stepID: null,
                 loop: item.loop,
                 tooltip: item.loop.tooltip,
-                qualifier: `retry loop · ${item.loop.errCount} failed`,
-                qualifierTone: 'error',
+                qualifier: isRetryLoop
+                  ? `retry loop · ${item.loop.errCount} failed`
+                  : `· ${item.loop.turnCount} turns`,
+                qualifierTone: isRetryLoop ? 'error' : 'default',
                 depth: 2,
                 label: item.loop.toolName,
                 modelLabel: null,
                 isBase: false,
                 stepKind: repeatLabel ?? '',
-                nodeColor: 'var(--color-error)',
+                dot: isRetryLoop ? 'fail' : 'none',
+                customDotColor: undefined,
+                hasError: isRetryLoop,
                 toggleKey: item.loop.key,
                 subtreeCollapsed: !loopExpanded,
                 directChildCount: item.loop.steps.length,
@@ -2322,7 +2366,6 @@ export function buildEvalCompareTreeRows(
                       res.id,
                       repeatLabel,
                       3,
-                      runColor,
                       model.currencyMode
                     )
                   )
@@ -2337,7 +2380,6 @@ export function buildEvalCompareTreeRows(
                   res.id,
                   repeatLabel,
                   2,
-                  runColor,
                   model.currencyMode
                 )
               )

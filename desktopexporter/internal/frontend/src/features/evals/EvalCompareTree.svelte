@@ -32,6 +32,7 @@
   import './eval-steps.css'
   import {
     computeTreeAriaPositions,
+    evalTreeRowDotColor,
     resolveTreeRowKeyAction,
     resultStepCount,
     type EvalGraderCell,
@@ -179,10 +180,9 @@
   let pickerOptions = $derived(compareColumnOptionsForPicker(catalog))
 
   function isDefaultColumn(col: EvalTreeColumnDef): boolean {
-    if (col.kind === 'metadata') return false
+    if (col.kind === 'steps') return true
     if (col.kind === 'grader') return col.key === model.primaryGraderName
-    if (col.kind === 'cost' && col.count === 0) return false
-    return true
+    return false
   }
 
   let activeColumnIDs = $derived(
@@ -203,8 +203,8 @@
     {
       id: 'case',
       label: 'Test case',
-      min: 138,
-      width: 176,
+      min: 184,
+      width: 240,
     },
     ...activeColumns.map(col => ({
       id: col.id,
@@ -913,6 +913,7 @@
       {#snippet children()}
         {#each rows as row, rowIdx (row.id)}
           {@const ariaMeta = rowAriaMeta[rowIdx]}
+          {@const dotColor = evalTreeRowDotColor(row)}
           <tr
             class="table-row item-state"
             class:table-row--selected={selectedRowID === row.id}
@@ -940,7 +941,8 @@
                   : row.label}
                 depth={row.depth}
                 tree={row.tree}
-                color={row.nodeColor}
+                color={dotColor}
+                showDot={Boolean(dotColor)}
                 subtreeCollapsed={row.subtreeCollapsed}
                 toggleLabel={toggleLabelForRow(row)}
                 onToggle={row.toggleKey ? () => toggleNode(row) : undefined}
@@ -949,6 +951,7 @@
                 <span class="flex min-w-0 flex-1 items-center overflow-hidden">
                   <span
                     class="min-w-0 truncate"
+                    class:eval-compare-tree__run-label={row.kind === 'run'}
                     class:eval-compare-tree__loop-label={row.kind === 'loop'}
                     class:text-base-content={row.depth === 0}
                     class:eval-compare-tree__child-label={row.depth > 0}
@@ -956,7 +959,7 @@
                     {row.label}
                   </span>
                   {#if row.modelLabel}
-                    <span class="ml-1.5 shrink-0 eval-compare-tree__model">
+                    <span class="ml-1.5 eval-compare-tree__model">
                       · {row.modelLabel}
                     </span>
                   {/if}
@@ -1001,7 +1004,9 @@
                       stepCount={bar.stepCount}
                       maxSteps={bar.maxSteps}
                       steps={bar.steps}
-                      runColor={runColors.get(bar.runID) ?? row.nodeColor}
+                      runColor={runColors.get(bar.runID) ??
+                        row.customDotColor ??
+                        'var(--color-primary)'}
                       groupLabel={`Steps for ${row.label}`}
                       onSelectSlot={slot => {
                         selectedRowID = compareCaseRowID(bar.caseID)
@@ -1185,12 +1190,23 @@
     color: var(--color-subtle);
   }
 
-  .eval-compare-tree__loop-label {
+  .eval-compare-tree__run-label {
     flex: 0 1 auto;
-    min-width: 2.75rem;
+    min-width: min(6.5rem, 50%);
   }
 
-  .eval-compare-tree__model,
+  .eval-compare-tree__loop-label {
+    flex: 0 1 auto;
+    min-width: min(5.5rem, 55%);
+  }
+
+  .eval-compare-tree__model {
+    @apply min-w-0 truncate;
+    flex: 0 2 auto;
+    min-width: min(5rem, 45%);
+    color: var(--color-subtle);
+  }
+
   .eval-compare-tree__step-kind {
     color: var(--color-subtle);
   }

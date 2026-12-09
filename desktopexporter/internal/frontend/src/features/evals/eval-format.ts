@@ -311,6 +311,27 @@ export function compareEvalRuns(
   )
 }
 
+export function formatEvalCompactDuration(nanoseconds: bigint): string {
+  const sign = nanoseconds < 0n ? '-' : ''
+  const abs = nanoseconds < 0n ? -nanoseconds : nanoseconds
+  if (abs >= 3_600_000_000_000n) {
+    return `${sign}${(Number(abs) / 3_600_000_000_000).toFixed(1)} h`
+  }
+  if (abs >= 60_000_000_000n) {
+    return `${sign}${(Number(abs) / 60_000_000_000).toFixed(1)} m`
+  }
+  if (abs >= 1_000_000_000n) {
+    return `${sign}${(Number(abs) / 1_000_000_000).toFixed(2)} s`
+  }
+  if (abs >= 1_000_000n) {
+    return `${sign}${(Number(abs) / 1_000_000).toFixed(1)} ms`
+  }
+  if (abs >= 1_000n) {
+    return `${sign}${(Number(abs) / 1_000).toFixed(1)} μs`
+  }
+  return `${sign}${abs.toString()} ns`
+}
+
 export function formatEvalTokens(tokens: bigint | null): string {
   if (tokens === null) return ''
   if (tokens < 1_000n) return tokens.toString()

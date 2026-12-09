@@ -5,6 +5,7 @@ import {
 } from '@/components/shared/Detail/detail-value'
 import { formatDuration } from '@/utils/time'
 import {
+  formatEvalCompactDuration,
   formatEvalCost,
   formatEvalTokens,
   type EvalCurrencyMode,
@@ -20,6 +21,7 @@ export type EvalRetryLoop = {
   readonly groupPrefix: string
   readonly toolName: string
   readonly errCount: number
+  readonly turnCount: number
   readonly startIndex: number
   readonly endIndex: number
   readonly durationNs: bigint | null
@@ -118,11 +120,13 @@ export function stepBodyText(step: EvalStep): EvalStepBodyText | null {
 type TurnUnit = {
   readonly entries: readonly EvalStepEntry[]
   readonly failedToolName: string | null
+  readonly healthyToolName: string | null
 }
 
-function classifyTurnFailedTool(
-  entries: readonly EvalStepEntry[]
-): string | null {
+function uniformTurnTool(entries: readonly EvalStepEntry[]): {
+  readonly toolName: string
+  readonly toolEntries: readonly EvalStepEntry[]
+} | null {
   const toolEntries: EvalStepEntry[] = []
   for (const entry of entries) {
     if (isToolStepKind(entry.step.kind)) {
@@ -132,11 +136,38 @@ function classifyTurnFailedTool(
   if (toolEntries.length === 0) return null
   const firstToolName = toolEntries[0]!.step.name?.trim() || 'tool'
   for (const toolEntry of toolEntries) {
-    if (!isEvalStepFailed(toolEntry.step)) return null
     const name = toolEntry.step.name?.trim() || 'tool'
     if (name !== firstToolName) return null
   }
-  return firstToolName
+  return { toolName: firstToolName, toolEntries }
+}
+
+function classifyTurnFailedTool(
+  entries: readonly EvalStepEntry[]
+): string | null {
+  const match = uniformTurnTool(entries)
+  if (!match) return null
+  for (const toolEntry of match.toolEntries) {
+    if (!isEvalStepFailed(toolEntry.step)) return null
+  }
+  return match.toolName
+}
+
+function classifyTurnHealthyTool(
+  entries: readonly EvalStepEntry[]
+): string | null {
+  for (const entry of entries) {
+    if (isEvalStepFailed(entry.step)) return null
+  }
+  return uniformTurnTool(entries)?.toolName ?? null
+}
+
+function makeTurnUnit(entries: readonly EvalStepEntry[]): TurnUnit {
+  return {
+    entries,
+    failedToolName: classifyTurnFailedTool(entries),
+    healthyToolName: classifyTurnHealthyTool(entries),
+  }
 }
 
 function groupStepsIntoTurns(steps: readonly EvalStep[]): TurnUnit[] {
@@ -145,10 +176,7 @@ function groupStepsIntoTurns(steps: readonly EvalStep[]): TurnUnit[] {
 
   const flushCurrent = () => {
     if (!currentEntries || currentEntries.length === 0) return
-    turns.push({
-      entries: currentEntries,
-      failedToolName: classifyTurnFailedTool(currentEntries),
-    })
+    turns.push(makeTurnUnit(currentEntries))
     currentEntries = null
   }
 
@@ -165,25 +193,112 @@ function groupStepsIntoTurns(steps: readonly EvalStep[]): TurnUnit[] {
       continue
     }
     if (isToolStepKind(step.kind)) {
-      turns.push({
-        entries: [entry],
-        failedToolName: classifyTurnFailedTool([entry]),
-      })
+      turns.push(makeTurnUnit([entry]))
       continue
     }
     turns.push({
       entries: [entry],
       failedToolName: null,
+      healthyToolName: null,
     })
   }
   flushCurrent()
   return turns
 }
 
+function buildFoldedTurnGroup(
+  turns: readonly TurnUnit[],
+  startTurn: number,
+  endTurn: number,
+  toolName: string,
+  keyPrefix: string,
+  mode: 'failed' | 'healthy'
+): Extract<EvalFoldedStepItem, { kind: 'loop' }> {
+  const childEntries: EvalStepEntry[] = []
+  for (let k = startTurn; k < endTurn; k++) {
+    for (const entry of turns[k]!.entries) {
+      childEntries.push(entry)
+    }
+  }
+  const turnCount = endTurn - startTurn
+  let errCount = 0
+  let toolCallCount = 0
+  let durSum = 0n
+  let anyDur = false
+  let tokSum = 0n
+  let anyTok = false
+  let costSum = 0
+  let anyCost = false
+  const currencies = new Set<string>()
+  let firstErrorMessage: string | null = null
+
+  for (const entry of childEntries) {
+    const st = entry.step
+    if (mode === 'failed' && isEvalStepFailed(st)) {
+      errCount++
+      if (firstErrorMessage === null && st.errorMessage?.trim()) {
+        firstErrorMessage = st.errorMessage.trim()
+      }
+    }
+    if (isToolStepKind(st.kind)) {
+      toolCallCount++
+    }
+    if (st.duration !== null) {
+      durSum += st.duration
+      anyDur = true
+    }
+    if (st.totalTokens !== null) {
+      tokSum += st.totalTokens
+      anyTok = true
+    }
+    if (st.cost !== null && Number.isFinite(st.cost)) {
+      costSum += st.cost
+      anyCost = true
+      const cur = st.costCurrency?.trim()
+      if (cur) currencies.add(cur)
+    }
+  }
+
+  const startIndex = childEntries[0]!.index
+  const endIndex = childEntries[childEntries.length - 1]!.index
+  const shortReason =
+    mode === 'failed' ? stepShortErrorReason(firstErrorMessage) : ''
+  const tooltip =
+    mode === 'failed'
+      ? `${toolName} · Steps ${startIndex + 1} - ${endIndex + 1} · ${errCount} failed${shortReason ? ` · ${shortReason}` : ''}`
+      : `${toolName} · Steps ${startIndex + 1} - ${endIndex + 1} · ${turnCount} turns`
+  const singleCurrency = currencies.size === 1 ? [...currencies][0]! : null
+
+  return {
+    kind: 'loop',
+    loop: {
+      key: `${keyPrefix}:${encodeURIComponent(childEntries[0]!.step.id)}`,
+      groupPrefix: keyPrefix,
+      toolName,
+      errCount,
+      turnCount,
+      startIndex,
+      endIndex,
+      durationNs: anyDur ? durSum : null,
+      toolCallCount,
+      totalTokens: anyTok ? tokSum : null,
+      cost:
+        anyCost && currencies.size <= 1 && Number.isFinite(costSum)
+          ? costSum
+          : null,
+      costCurrency: singleCurrency,
+      firstErrorMessage,
+      tooltip,
+      steps: childEntries,
+    },
+  }
+}
+
 /**
- * Folds only 3+ consecutive failed turns of the exact same tool into expandable
- * retry-loop branches. Healthy steps, model-only errors, shorter streaks, and
- * mixed-tool error sequences remain unfolded.
+ * Folds 3+ consecutive failed turns of the exact same tool into retry-loop
+ * branches and 2+ consecutive healthy turns of the exact same tool into
+ * expandable tool streaks. Single turns, model-only turns without tools, and
+ * mixed-tool sequences remain unfolded in chronological order.
  */
 export function foldRetryLoops(
   steps: readonly EvalStep[],
@@ -195,95 +310,54 @@ export function foldRetryLoops(
 
   let idx = 0
   while (idx < turns.length) {
-    const toolName = turns[idx]!.failedToolName
-    if (toolName !== null) {
+    const turn = turns[idx]!
+    if (turn.failedToolName !== null) {
       let endIdx = idx
       while (
         endIdx < turns.length &&
-        turns[endIdx]!.failedToolName === toolName
+        turns[endIdx]!.failedToolName === turn.failedToolName
       ) {
         endIdx++
       }
       if (endIdx - idx >= 3) {
-        const childEntries: EvalStepEntry[] = []
-        for (let k = idx; k < endIdx; k++) {
-          for (const entry of turns[k]!.entries) {
-            childEntries.push(entry)
-          }
-        }
-        let errCount = 0
-        let toolCallCount = 0
-        let durSum = 0n
-        let anyDur = false
-        let tokSum = 0n
-        let anyTok = false
-        let costSum = 0
-        let anyCost = false
-        const currencies = new Set<string>()
-        let firstErrorMessage: string | null = null
-
-        for (const entry of childEntries) {
-          const st = entry.step
-          if (isEvalStepFailed(st)) {
-            errCount++
-            if (firstErrorMessage === null && st.errorMessage?.trim()) {
-              firstErrorMessage = st.errorMessage.trim()
-            }
-          }
-          if (isToolStepKind(st.kind)) {
-            toolCallCount++
-          }
-          if (st.duration !== null) {
-            durSum += st.duration
-            anyDur = true
-          }
-          if (st.totalTokens !== null) {
-            tokSum += st.totalTokens
-            anyTok = true
-          }
-          if (st.cost !== null && Number.isFinite(st.cost)) {
-            costSum += st.cost
-            anyCost = true
-            const cur = st.costCurrency?.trim()
-            if (cur) currencies.add(cur)
-          }
-        }
-
-        const startIndex = childEntries[0]!.index
-        const endIndex = childEntries[childEntries.length - 1]!.index
-        const shortReason = stepShortErrorReason(firstErrorMessage)
-        const tooltip = `${toolName} · Steps ${startIndex + 1} - ${endIndex + 1} · ${errCount} failed${shortReason ? ` · ${shortReason}` : ''}`
-        const singleCurrency =
-          currencies.size === 1 ? [...currencies][0]! : null
-
-        items.push({
-          kind: 'loop',
-          loop: {
-            key: `${keyPrefix}:${encodeURIComponent(childEntries[0]!.step.id)}`,
-            groupPrefix: keyPrefix,
-            toolName,
-            errCount,
-            startIndex,
-            endIndex,
-            durationNs: anyDur ? durSum : null,
-            toolCallCount,
-            totalTokens: anyTok ? tokSum : null,
-            cost:
-              anyCost && currencies.size <= 1 && Number.isFinite(costSum)
-                ? costSum
-                : null,
-            costCurrency: singleCurrency,
-            firstErrorMessage,
-            tooltip,
-            steps: childEntries,
-          },
-        })
+        items.push(
+          buildFoldedTurnGroup(
+            turns,
+            idx,
+            endIdx,
+            turn.failedToolName,
+            keyPrefix,
+            'failed'
+          )
+        )
+        idx = endIdx
+        continue
+      }
+    } else if (turn.healthyToolName !== null) {
+      let endIdx = idx
+      while (
+        endIdx < turns.length &&
+        turns[endIdx]!.healthyToolName === turn.healthyToolName
+      ) {
+        endIdx++
+      }
+      if (endIdx - idx >= 2) {
+        items.push(
+          buildFoldedTurnGroup(
+            turns,
+            idx,
+            endIdx,
+            turn.healthyToolName,
+            keyPrefix,
+            'healthy'
+          )
+        )
         idx = endIdx
         continue
       }
     }
 
-    for (const entry of turns[idx]!.entries) {
+    for (const entry of turn.entries) {
       items.push({ kind: 'step', entry })
     }
     idx++
@@ -294,7 +368,9 @@ export function foldRetryLoops(
 
 export function resultHasRetryLoop(steps: readonly EvalStep[]): boolean {
   if (steps.length < 3) return false
-  return foldRetryLoops(steps, 'probe').some(item => item.kind === 'loop')
+  return foldRetryLoops(steps, 'probe').some(
+    item => item.kind === 'loop' && item.loop.errCount > 0
+  )
 }
 
 export type EvalBarcodeLayout = {
@@ -410,7 +486,9 @@ export function formatStepRangeCell(counts: readonly number[]): string {
 }
 
 export function formatLoopRowDuration(loop: EvalRetryLoop): string {
-  return loop.durationNs !== null ? formatDuration(loop.durationNs) : ''
+  return loop.durationNs !== null
+    ? formatEvalCompactDuration(loop.durationNs)
+    : ''
 }
 
 export function formatLoopRowTokens(loop: EvalRetryLoop): string {

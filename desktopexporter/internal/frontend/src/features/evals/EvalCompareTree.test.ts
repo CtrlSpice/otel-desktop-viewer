@@ -352,6 +352,37 @@ describe('EvalCompareTree', () => {
     const grid = screen.getByRole('treegrid', {
       name: 'Evaluation run comparison',
     })
+    const defaultHeaders = within(grid)
+      .getAllByRole('columnheader')
+      .map(el => el.textContent?.replace(/[↑↓]/g, '').trim())
+    expect(defaultHeaders).toEqual(['Test case', 'reward', 'Steps'])
+
+    // Toggle all optional metric columns on via Tree columns picker.
+    await fireEvent.click(colsBtn)
+    const picker = screen.getByRole('group', { name: 'Tree columns' })
+    const serviceLabel = within(picker)
+      .getByRole('checkbox', { name: 'test case metadata: service' })
+      .closest('label')!
+    expect(serviceLabel.textContent).toContain('1')
+    const accuracyLabel = within(picker)
+      .getByRole('checkbox', { name: 'graders: accuracy' })
+      .closest('label')!
+    expect(accuracyLabel.textContent).toContain('1')
+
+    await fireEvent.click(
+      within(picker).getByRole('checkbox', { name: 'run fields: Duration' })
+    )
+    await fireEvent.click(
+      within(picker).getByRole('checkbox', { name: 'run fields: Tool calls' })
+    )
+    await fireEvent.click(
+      within(picker).getByRole('checkbox', { name: 'run fields: Tokens' })
+    )
+    await fireEvent.click(
+      within(picker).getByRole('checkbox', { name: 'run fields: Cost' })
+    )
+    await fireEvent.click(colsBtn)
+
     const columnHeaders = within(grid)
       .getAllByRole('columnheader')
       .map(el => el.textContent?.replace(/[↑↓]/g, '').trim())
@@ -365,13 +396,13 @@ describe('EvalCompareTree', () => {
       'Cost · USD',
     ])
 
-    // Depth 0 rows show delta + verdict and signed deltas.
+    // Depth 0 rows show delta + verdict and compact signed deltas.
     const regressedRow = grid.querySelector(
       'tr[data-eval-compare-row-id="case:c-1"]'
     )!
     expect(regressedRow).not.toBeNull()
     expect(regressedRow.textContent).toContain('-1.00 (Regressed)')
-    expect(regressedRow.textContent).toContain('+500.000 ms')
+    expect(regressedRow.textContent).toContain('+500.0 ms')
     expect(regressedRow.textContent).toContain('+$0.01')
 
     const unchangedRow = grid.querySelector(
@@ -391,8 +422,9 @@ describe('EvalCompareTree', () => {
     expect(
       baseChildRow.querySelector('.gutter')?.getAttribute('style')
     ).toContain('#68a5d5')
+    expect(baseChildRow.querySelector('.gutter__dot')).not.toBeNull()
 
-    // Expand Depth 2 steps on target run child row.
+    // Expand Depth 2 steps on target run child row: healthy steps omit dots; errored steps keep --color-error.
     const targetChildRow = grid.querySelector(
       'tr[data-eval-compare-row-id="run:c-1:run-target"]'
     )!
@@ -410,6 +442,8 @@ describe('EvalCompareTree', () => {
     )!
     expect(modelStepRow).not.toBeNull()
     expect(toolStepRow).not.toBeNull()
+    expect(modelStepRow.querySelector('.gutter__dot')).toBeNull()
+    expect(toolStepRow.querySelector('.gutter__dot')).not.toBeNull()
     expect(modelStepRow.querySelectorAll('td')[4]?.textContent?.trim()).toBe('')
     expect(toolStepRow.querySelectorAll('td')[4]?.textContent?.trim()).toBe('1')
     expect(
@@ -422,21 +456,9 @@ describe('EvalCompareTree', () => {
     })
     expect(totalsRow.textContent).toContain('[2]')
     expect(totalsRow.textContent).toContain('-0.50 [2 to 1 pass]')
-
-    // Verify real populated counts in TableColumnsPicker.
-    await fireEvent.click(colsBtn)
-    const picker = screen.getByRole('group', { name: 'Tree columns' })
-    const serviceLabel = within(picker)
-      .getByRole('checkbox', { name: 'test case metadata: service' })
-      .closest('label')!
-    expect(serviceLabel.textContent).toContain('1')
-    const accuracyLabel = within(picker)
-      .getByRole('checkbox', { name: 'graders: accuracy' })
-      .closest('label')!
-    expect(accuracyLabel.textContent).toContain('1')
   })
 
-  it('renders 3+ runs with [P/N pass], ASCII min to max ranges, and blank Depth 0 metric deltas', () => {
+  it('renders 3+ runs with [P/N pass], ASCII min to max ranges, and blank Depth 0 metric deltas when optional columns are enabled', async () => {
     const baseRun = makeRun('run-a', 'sonnet', [
       makeCase({
         id: 'c-1',
@@ -519,6 +541,21 @@ describe('EvalCompareTree', () => {
     const grid = screen.getByRole('treegrid', {
       name: 'Evaluation run comparison',
     })
+    const colsBtn = screen.getByRole('button', { name: 'Columns' })
+    await fireEvent.click(colsBtn)
+    const picker = screen.getByRole('group', { name: 'Tree columns' })
+    for (const label of [
+      'run fields: Duration',
+      'run fields: Tool calls',
+      'run fields: Tokens',
+      'run fields: Cost',
+    ]) {
+      await fireEvent.click(
+        within(picker).getByRole('checkbox', { name: label })
+      )
+    }
+    await fireEvent.click(colsBtn)
+
     const c1Row = grid.querySelector('tr[data-eval-compare-row-id="case:c-1"]')!
     const c2Row = grid.querySelector('tr[data-eval-compare-row-id="case:c-2"]')!
 
@@ -690,8 +727,13 @@ describe('EvalCompareTree', () => {
     expect(baseRow).toHaveAttribute('aria-level', '2')
     expect(baseRow).toHaveAttribute('aria-posinset', '1')
     expect(baseRow).toHaveAttribute('aria-setsize', '3')
-    expect(baseName).toHaveClass('min-w-0', 'truncate')
-    expect(baseModel).toHaveClass('shrink-0', 'eval-compare-tree__model')
+    expect(baseName).toHaveClass(
+      'min-w-0',
+      'truncate',
+      'eval-compare-tree__run-label'
+    )
+    expect(baseModel).toHaveClass('eval-compare-tree__model')
+    expect(baseModel).not.toHaveClass('shrink-0')
     expect(baseMarker).toHaveClass('shrink-0', 'text-secondary')
     expect(
       Boolean(
@@ -1144,5 +1186,72 @@ describe('EvalCompareTree', () => {
     expect(caseRow).toHaveAttribute('aria-selected', 'true')
     expect(caseRow).toHaveAttribute('tabindex', '0')
     expect(caseRow).toHaveFocus()
+  })
+
+  it('folds 2+ healthy same-tool turns into dotless streaks with subtle qualifier in Compare tree', async () => {
+    const healthyTurn = (idx: number): EvalStep[] => [
+      makeStep({
+        id: `hm-${idx}`,
+        ordinal: idx * 2,
+        kind: 'model',
+        name: 'gpt-5',
+      }),
+      makeStep({
+        id: `ht-${idx}`,
+        ordinal: idx * 2 + 1,
+        kind: 'tool',
+        name: 'grep_repo',
+        hasError: false,
+      }),
+    ]
+    const baseRun = makeRun('run-1', 'sonnet', [
+      makeCase({
+        id: 'c-streak',
+        name: 'c-streak',
+        results: [
+          makeResult({
+            id: 'r-1',
+            caseID: 'c-streak',
+            steps: [...healthyTurn(0), ...healthyTurn(1)],
+          }),
+        ],
+      }),
+    ])
+    const targetRun = makeRun('run-2', 'gpt-5', [
+      makeCase({
+        id: 'c-streak',
+        name: 'c-streak',
+        results: [makeResult({ id: 'r-2', caseID: 'c-streak', steps: [] })],
+      }),
+    ])
+
+    renderWithContexts(EvalCompareTree, {
+      baseRun,
+      targetRuns: [targetRun],
+      runColors: new Map([
+        ['run-1', '#68a5d5'],
+        ['run-2', '#bcd943'],
+      ]),
+    })
+
+    const grid = screen.getByRole('treegrid', {
+      name: 'Evaluation run comparison',
+    })
+    const run1Row = grid.querySelector(
+      'tr[data-eval-compare-row-id="run:c-streak:run-1"]'
+    ) as HTMLElement
+    expect(run1Row.querySelector('.gutter__dot')).not.toBeNull()
+    await fireEvent.click(
+      within(run1Row).getByRole('button', { name: 'Expand sonnet, 4 steps' })
+    )
+
+    const streakRow = grid.querySelector(
+      'tr[data-eval-compare-row-id*="c-streak:run-1:res:"][data-eval-compare-row-id*=":loop:"]'
+    ) as HTMLElement
+    expect(streakRow).not.toBeNull()
+    expect(streakRow.querySelector('.gutter__dot')).toBeNull()
+    const qual = within(streakRow).getByText('· 2 turns')
+    expect(qual).toHaveClass('text-subtle')
+    expect(qual).not.toHaveClass('eval-qualifier--error')
   })
 })

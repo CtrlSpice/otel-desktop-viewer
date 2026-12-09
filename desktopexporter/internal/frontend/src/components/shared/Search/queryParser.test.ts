@@ -1015,3 +1015,158 @@ describe('review findings', () => {
     )
   })
 })
+
+describe('built-in boolean, int64, float64, and dotted duration validation', () => {
+  const typedBuiltinFields: FieldDefinition[] = [
+    {
+      name: 'grade.passed',
+      type: 'boolean',
+      owner: 'grade',
+      path: ['passed'],
+      operators: [
+        OPERATORS.EQUALS,
+        OPERATORS.NOT_EQUALS,
+        OPERATORS.IN,
+        OPERATORS.NOT_IN,
+      ],
+    },
+    {
+      name: 'step.ordinal',
+      type: 'int64',
+      owner: 'step',
+      path: ['ordinal'],
+      operators: [
+        OPERATORS.EQUALS,
+        OPERATORS.NOT_EQUALS,
+        OPERATORS.GREATER_THAN,
+        OPERATORS.LESS_THAN,
+        OPERATORS.IN,
+        OPERATORS.NOT_IN,
+      ],
+    },
+    {
+      name: 'grade.score',
+      type: 'float64',
+      owner: 'grade',
+      path: ['score'],
+      operators: [
+        OPERATORS.EQUALS,
+        OPERATORS.NOT_EQUALS,
+        OPERATORS.GREATER_THAN,
+        OPERATORS.LESS_THAN,
+        OPERATORS.IN,
+        OPERATORS.NOT_IN,
+      ],
+    },
+    {
+      name: 'duration',
+      type: 'int64',
+      owner: 'experiment',
+      path: ['duration'],
+      operators: [
+        OPERATORS.EQUALS,
+        OPERATORS.GREATER_THAN,
+        OPERATORS.IN,
+        OPERATORS.NOT_IN,
+      ],
+    },
+    {
+      name: 'result.duration',
+      type: 'int64',
+      owner: 'result',
+      path: ['duration'],
+      operators: [OPERATORS.EQUALS, OPERATORS.GREATER_THAN],
+    },
+  ]
+
+  it('normalizes valid built-in boolean scalars and lists and rejects invalid literals', () => {
+    expect(
+      expectCondition(parseQuery('grade.passed = TRUE', typedBuiltinFields))
+        .query.value
+    ).toBe('true')
+    expect(
+      expectCondition(parseQuery('grade.passed != False', typedBuiltinFields))
+        .query.value
+    ).toBe('false')
+    expect(
+      expectCondition(
+        parseQuery('grade.passed IN (TRUE, False)', typedBuiltinFields)
+      ).query.value
+    ).toBe('["true","false"]')
+    expect(
+      expectCondition(parseQuery('grade.passed IS NULL', typedBuiltinFields))
+        .query.operator.symbol
+    ).toBe('IS NULL')
+
+    for (const invalid of [
+      'grade.passed = maybe',
+      'grade.passed != "yes"',
+      'grade.passed IN (true, maybe)',
+    ]) {
+      expect(() => parseQuery(invalid, typedBuiltinFields)).toThrow(
+        /true or false/
+      )
+      expect(validateQuery(invalid, typedBuiltinFields)).toEqual([
+        expect.objectContaining({
+          message: expect.stringMatching(/true or false/),
+        }),
+      ])
+    }
+  })
+
+  it('validates built-in int64 and float64 fields while preserving duration parsing', () => {
+    expect(
+      expectCondition(parseQuery('step.ordinal = 42', typedBuiltinFields)).query
+        .value
+    ).toBe('42')
+    expect(
+      expectCondition(parseQuery('grade.score = 0.875', typedBuiltinFields))
+        .query.value
+    ).toBe('0.875')
+    expect(
+      expectCondition(
+        parseQuery('grade.score IN (-0.5, 1e-2)', typedBuiltinFields)
+      ).query.value
+    ).toBe('["-0.5","1e-2"]')
+    expect(
+      expectCondition(parseQuery('duration > "30s"', typedBuiltinFields)).query
+        .value
+    ).toBe('30000000000')
+    expect(
+      expectCondition(parseQuery('duration > 1000', typedBuiltinFields)).query
+        .value
+    ).toBe('1000')
+    expect(
+      expectCondition(parseQuery('result.duration > "30s"', typedBuiltinFields))
+        .query.value
+    ).toBe('30000000000')
+
+    for (const badInt of ['step.ordinal = abc', 'step.ordinal IN (1, abc)']) {
+      expect(() => parseQuery(badInt, typedBuiltinFields)).toThrow(
+        /exact signed 64-bit integer/
+      )
+      expect(validateQuery(badInt, typedBuiltinFields)).toEqual([
+        expect.objectContaining({
+          message: expect.stringMatching(/exact signed 64-bit integer/),
+        }),
+      ])
+    }
+
+    for (const badFloat of [
+      'grade.score = nope',
+      'grade.score = NaN',
+      'grade.score = Infinity',
+      'grade.score = 1e309',
+      'grade.score IN (0.5, nope)',
+    ]) {
+      expect(() => parseQuery(badFloat, typedBuiltinFields)).toThrow(
+        /finite number/
+      )
+      expect(validateQuery(badFloat, typedBuiltinFields)).toEqual([
+        expect.objectContaining({
+          message: expect.stringMatching(/finite number/),
+        }),
+      ])
+    }
+  })
+})

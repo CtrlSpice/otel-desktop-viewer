@@ -4,17 +4,16 @@
   import { ArrowLeft01Icon, Download01Icon } from '@hugeicons/core-free-icons'
   import PaneHeader from '@/components/shared/Layout/PaneHeader.svelte'
   import IconButton from '@/components/shared/IconButton.svelte'
-  import Identifier from '@/components/shared/Identifier.svelte'
   import ValueCopyButton from '@/components/shared/ValueCopyButton.svelte'
+  import AssociatedTrace from '@/components/shared/Detail/AssociatedTrace.svelte'
   import DetailBubble from '@/components/shared/Detail/DetailBubble.svelte'
   import DetailProperty from '@/components/shared/Detail/DetailProperty.svelte'
+  import TraceReferenceLink from '@/components/shared/Detail/TraceReferenceLink.svelte'
   import AttributeValueView from '@/components/shared/Detail/AttributeValue.svelte'
   import {
     attributeValueCopy,
     structuredValueText,
   } from '@/components/shared/Detail/detail-value'
-  import { isPlainLeftClick, itemHref, navigateToItem } from '@/route'
-  import { detailPanel } from '@/state/detail-panel.svelte'
   import { createRead } from '@/services/reads'
   import type { AttributeValue } from '@/types/api-types'
   import type { EvalStepDetail } from '@/types/eval-types'
@@ -34,6 +33,7 @@
     buildEvalDetailMetadata,
     evalSelectionDownloadFilename,
     isPresentAttributeValue,
+    resolveEvalSelectionTraceRef,
     serializeEvalSelectionJSON,
     type EvalDetailSelection,
   } from './eval-details'
@@ -128,11 +128,17 @@
     displayedSelection ? buildEvalDetailMetadata(displayedSelection) : []
   )
 
+  let primaryTraceRef = $derived(
+    displayedSelection ? resolveEvalSelectionTraceRef(displayedSelection) : null
+  )
+
   let copyLabel = $derived(
     displayedSelection?.kind === 'step'
       ? 'step'
       : displayedSelection?.kind === 'loop'
-        ? 'retry loop'
+        ? displayedSelection.loop.errCount > 0
+          ? 'retry loop'
+          : 'tool streak'
         : displayedSelection?.kind === 'repeat'
           ? 'repeat'
           : 'test case'
@@ -411,13 +417,6 @@
     return entries
   })
 
-  function openTrace(event: MouseEvent, traceID: string) {
-    if (!isPlainLeftClick(event)) return
-    event.preventDefault()
-    detailPanel.reveal()
-    navigateToItem('traces', traceID, 'push')
-  }
-
   let caseTarget = $derived.by((): AttributeValue | null => {
     const current = displayedSelection
     if (!current || current.kind === 'step' || current.kind === 'loop') {
@@ -458,6 +457,39 @@
       : null
   )
 </script>
+
+{#snippet metadataTable(ariaLabel: string)}
+  <table class="detail-fields w-full" aria-label={ariaLabel}>
+    <tbody>
+      {#each metadataFields as field (field.id)}
+        {#if field.traceID}
+          {@const traceID = field.traceID}
+          <DetailProperty
+            fieldName={field.key}
+            qualifier={field.qualifier}
+            fieldType={field.type ?? ''}
+            fieldValue={field.value}
+            showType={false}
+            sourceKey={displayedSelection}
+          >
+            {#snippet value()}
+              <TraceReferenceLink {traceID} spanID={field.spanID ?? null} />
+            {/snippet}
+          </DetailProperty>
+        {:else}
+          <DetailProperty
+            fieldName={field.key}
+            qualifier={field.qualifier}
+            fieldType={field.type ?? ''}
+            fieldValue={field.value}
+            showType={false}
+            sourceKey={displayedSelection}
+          />
+        {/if}
+      {/each}
+    </tbody>
+  </table>
+{/snippet}
 
 <div class="eval-detail-panel">
   {#if !displayedSelection || !header}
@@ -562,6 +594,15 @@
       {/snippet}
     </PaneHeader>
 
+    {#if primaryTraceRef}
+      <div class="eval-detail-panel__trace">
+        <AssociatedTrace
+          traceID={primaryTraceRef.traceID}
+          spanID={primaryTraceRef.spanID}
+        />
+      </div>
+    {/if}
+
     {#if error}
       <div
         class="flex items-center justify-between gap-2 px-4 pt-2 text-xs text-error"
@@ -628,44 +669,7 @@
         <div class="eval-details__bubble">
           <DetailBubble label="Metadata" disabled={metadataFields.length === 0}>
             {#if metadataFields.length > 0}
-              <table class="detail-fields w-full" aria-label="Step metadata">
-                <tbody>
-                  {#each metadataFields as field (field.id)}
-                    {#if field.traceID}
-                      {@const traceID = field.traceID}
-                      <DetailProperty
-                        fieldName={field.key}
-                        qualifier={field.qualifier}
-                        fieldType={field.type ?? ''}
-                        fieldValue={field.value}
-                        showType={false}
-                        sourceKey={displayedSelection}
-                      >
-                        {#snippet value()}
-                          <a
-                            class="eval-trace-link"
-                            href={itemHref('traces', traceID)}
-                            title={traceID}
-                            aria-label={`Open trace ${traceID}`}
-                            onclick={event => openTrace(event, traceID)}
-                          >
-                            <Identifier value={traceID} />
-                          </a>
-                        {/snippet}
-                      </DetailProperty>
-                    {:else}
-                      <DetailProperty
-                        fieldName={field.key}
-                        qualifier={field.qualifier}
-                        fieldType={field.type ?? ''}
-                        fieldValue={field.value}
-                        showType={false}
-                        sourceKey={displayedSelection}
-                      />
-                    {/if}
-                  {/each}
-                </tbody>
-              </table>
+              {@render metadataTable('Step metadata')}
             {/if}
           </DetailBubble>
         </div>
@@ -680,47 +684,11 @@
         <div class="eval-details__bubble">
           <DetailBubble label="Metadata" disabled={metadataFields.length === 0}>
             {#if metadataFields.length > 0}
-              <table
-                class="detail-fields w-full"
-                aria-label="Retry loop metadata"
-              >
-                <tbody>
-                  {#each metadataFields as field (field.id)}
-                    {#if field.traceID}
-                      {@const traceID = field.traceID}
-                      <DetailProperty
-                        fieldName={field.key}
-                        qualifier={field.qualifier}
-                        fieldType={field.type ?? ''}
-                        fieldValue={field.value}
-                        showType={false}
-                        sourceKey={displayedSelection}
-                      >
-                        {#snippet value()}
-                          <a
-                            class="eval-trace-link"
-                            href={itemHref('traces', traceID)}
-                            title={traceID}
-                            aria-label={`Open trace ${traceID}`}
-                            onclick={event => openTrace(event, traceID)}
-                          >
-                            <Identifier value={traceID} />
-                          </a>
-                        {/snippet}
-                      </DetailProperty>
-                    {:else}
-                      <DetailProperty
-                        fieldName={field.key}
-                        qualifier={field.qualifier}
-                        fieldType={field.type ?? ''}
-                        fieldValue={field.value}
-                        showType={false}
-                        sourceKey={displayedSelection}
-                      />
-                    {/if}
-                  {/each}
-                </tbody>
-              </table>
+              {@render metadataTable(
+                displayedSelection.loop.errCount > 0
+                  ? 'Retry loop metadata'
+                  : 'Tool streak metadata'
+              )}
             {/if}
           </DetailBubble>
         </div>
@@ -752,6 +720,14 @@
                   <p class="eval-grader-row__explanation">
                     {grader.explanation}
                   </p>
+                {/if}
+                {#if grader.traceRef}
+                  <div class="eval-grader-row__trace">
+                    <TraceReferenceLink
+                      traceID={grader.traceRef.traceID}
+                      spanID={grader.traceRef.spanID}
+                    />
+                  </div>
                 {/if}
               </div>
             {/each}
@@ -839,47 +815,7 @@
         <div class="eval-details__bubble">
           <DetailBubble label="Metadata" disabled={metadataFields.length === 0}>
             {#if metadataFields.length > 0}
-              <table
-                class="detail-fields w-full"
-                aria-label="Test case metadata"
-              >
-                <tbody>
-                  {#each metadataFields as field (field.id)}
-                    {#if field.traceID}
-                      {@const traceID = field.traceID}
-                      <DetailProperty
-                        fieldName={field.key}
-                        qualifier={field.qualifier}
-                        fieldType={field.type ?? ''}
-                        fieldValue={field.value}
-                        showType={false}
-                        sourceKey={displayedSelection}
-                      >
-                        {#snippet value()}
-                          <a
-                            class="eval-trace-link"
-                            href={itemHref('traces', traceID)}
-                            title={traceID}
-                            aria-label={`Open trace ${traceID}`}
-                            onclick={event => openTrace(event, traceID)}
-                          >
-                            <Identifier value={traceID} />
-                          </a>
-                        {/snippet}
-                      </DetailProperty>
-                    {:else}
-                      <DetailProperty
-                        fieldName={field.key}
-                        qualifier={field.qualifier}
-                        fieldType={field.type ?? ''}
-                        fieldValue={field.value}
-                        showType={false}
-                        sourceKey={displayedSelection}
-                      />
-                    {/if}
-                  {/each}
-                </tbody>
-              </table>
+              {@render metadataTable('Test case metadata')}
             {/if}
           </DetailBubble>
         </div>
@@ -893,6 +829,10 @@
 
   .eval-detail-panel {
     @apply flex h-full min-h-0 min-w-0 flex-col overflow-hidden bg-base-100;
+  }
+
+  .eval-detail-panel__trace {
+    @apply shrink-0;
   }
 
   .eval-detail-panel__scroll {
@@ -945,6 +885,10 @@
     overflow-wrap: anywhere;
   }
 
+  .eval-grader-row__trace {
+    @apply text-xs;
+  }
+
   .eval-details__section {
     @apply min-w-0;
   }
@@ -952,15 +896,6 @@
   .eval-details__input-body {
     @apply min-w-0 py-2;
     padding-inline: var(--pane-inline-inset);
-  }
-
-  .eval-trace-link {
-    @apply cursor-pointer whitespace-nowrap underline underline-offset-2;
-    color: var(--color-primary);
-  }
-
-  .eval-trace-link:hover {
-    opacity: 0.85;
   }
 
   .eval-details__bubble {

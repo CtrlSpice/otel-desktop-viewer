@@ -1978,3 +1978,85 @@ func TestSearchRunsUnscopedDocsAndOrphanOwnerDelete(t *testing.T) {
 		return nil
 	}))
 }
+
+func TestGradePassedBooleanSearch(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	st, err := store.NewStore(ctx, "", zap.NewNop())
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, st.Close()) })
+
+	ingestRun := func(evalID string, passed *bool) string {
+		out, inErr := evals.IngestExperiment(ctx, st, evals.ExperimentBatch{
+			Evaluation:        "bool-grade-bench",
+			Name:              evalID,
+			Source:            "harbor",
+			SourceEvalID:      ptr(evalID),
+			ObservedTimestamp: 1700000200000000000,
+			Results: []evals.ResultInput{
+				{
+					Case:           evals.CaseInput{SourceCaseID: ptr("c-" + evalID), Name: ptr("case-" + evalID)},
+					SourceResultID: ptr("r-" + evalID),
+					Status:         ptr("completed"),
+					Grades:         []evals.GradeInput{{Name: ptr("accuracy"), Passed: passed}},
+				},
+			},
+		}, nil)
+		require.NoError(t, inErr)
+		return ingest.FormatUUID(out.ExperimentID)
+	}
+
+	passRun := ingestRun("run-pass", ptr(true))
+	failRun := ingestRun("run-fail", ptr(false))
+	nullRun := ingestRun("run-null", nil)
+
+	searchGradePassed := func(op, value string) []string {
+		t.Helper()
+		runs, sErr := evals.SearchRuns(ctx, st, evals.ListRunsOptions{
+			Query: &search.QueryNode{
+				Type: "condition",
+				Query: &search.Query{
+					Field:         &search.FieldDefinition{Name: "grade.passed", SearchScope: "field"},
+					FieldOperator: op,
+					Value:         value,
+				},
+			},
+		})
+		require.NoError(t, sErr)
+		ids := make([]string, len(runs))
+		for i, r := range runs {
+			ids[i] = r.ID
+		}
+		return ids
+	}
+
+	assert.Equal(t, []string{passRun}, searchGradePassed("=", "true"))
+	assert.Equal(t, []string{passRun}, searchGradePassed("=", "TRUE"))
+	assert.Equal(t, []string{failRun}, searchGradePassed("=", "false"))
+	assert.Equal(t, []string{failRun}, searchGradePassed("=", "False"))
+	assert.Equal(t, []string{failRun}, searchGradePassed("!=", "true"))
+	assert.ElementsMatch(t, []string{passRun, failRun}, searchGradePassed("IN", `["true","false"]`))
+	assert.Equal(t, []string{failRun}, searchGradePassed("NOT IN", `["TRUE"]`))
+	assert.Equal(t, []string{nullRun}, searchGradePassed("IS NULL", ""))
+
+	for _, bad := range []struct {
+		op    string
+		value string
+	}{
+		{"=", "maybe"},
+		{"IN", `["true","maybe"]`},
+		{">", "true"},
+	} {
+		_, qErr := evals.SearchRuns(ctx, st, evals.ListRunsOptions{
+			Query: &search.QueryNode{
+				Type: "condition",
+				Query: &search.Query{
+					Field:         &search.FieldDefinition{Name: "grade.passed", SearchScope: "field"},
+					FieldOperator: bad.op,
+					Value:         bad.value,
+				},
+			},
+		})
+		require.ErrorIs(t, qErr, search.ErrInvalidQuery)
+	}
+}

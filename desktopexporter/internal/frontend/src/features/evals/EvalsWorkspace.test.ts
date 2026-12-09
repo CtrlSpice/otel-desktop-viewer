@@ -4,6 +4,7 @@ import { fireEvent, screen, waitFor, within } from '@testing-library/svelte'
 import EvalsWorkspace from './EvalsWorkspace.svelte'
 import EvalRunCard from './EvalRunCard.svelte'
 import { renderWithContexts, setTestUrl } from '@/test/render-helpers'
+import type { SpanTiming, TraceSummary } from '@/types/api-types'
 import type {
   EvalCase,
   EvalCaseDetail,
@@ -20,6 +21,8 @@ const {
   getEvalStep,
   deleteEvalRun,
   getEvalAttributeDefinitions,
+  getTraceSummary,
+  getSpanTimings,
 } = vi.hoisted(() => ({
   listEvalRuns: vi.fn(),
   getEvalRun: vi.fn(),
@@ -27,6 +30,8 @@ const {
   getEvalStep: vi.fn(),
   deleteEvalRun: vi.fn(),
   getEvalAttributeDefinitions: vi.fn(),
+  getTraceSummary: vi.fn(),
+  getSpanTimings: vi.fn(),
 }))
 
 vi.mock('@/services/telemetry-service', async importOriginal => {
@@ -42,9 +47,31 @@ vi.mock('@/services/telemetry-service', async importOriginal => {
       getEvalStep,
       deleteEvalRun,
       getEvalAttributeDefinitions,
+      getTraceSummary,
+      getSpanTimings,
     },
   }
 })
+
+const workspaceTraceSummary: TraceSummary = {
+  traceID: 'cccccccccccccccccccccccccccccccc',
+  hasRootSpan: true,
+  rootSpan: { name: 'root.eval', serviceName: 'agent' },
+  startTime: 1_700_000_000_000_000_000n,
+  durationNs: 100_000_000n,
+  spanCount: 2,
+  errorCount: 0,
+}
+
+const workspaceSpanTiming: SpanTiming = {
+  traceID: 'cccccccccccccccccccccccccccccccc',
+  spanID: '1111111111111111',
+  name: 'tool.call',
+  serviceName: 'agent',
+  startTime: 1_700_000_000_000_000_000n,
+  endTime: 1_700_000_000_020_000_000n,
+  statusCodeValue: 1,
+}
 
 function buildCaseDetailFromRuns(
   fixtureRuns: readonly EvalRunDetail[],
@@ -621,11 +648,13 @@ beforeEach(() => {
   deleteEvalRun.mockReset()
   getEvalAttributeDefinitions.mockReset()
   getEvalAttributeDefinitions.mockResolvedValue([])
+  getTraceSummary.mockReset().mockResolvedValue(workspaceTraceSummary)
+  getSpanTimings.mockReset().mockResolvedValue([workspaceSpanTiming])
   localStorage.clear()
 })
 
 describe('EvalRunCard', () => {
-  it('renders 3-row Start + Duration card and Imported fallback with zero checkboxes in Browse mode', () => {
+  it('renders 3-row Start + Duration card and Imported fallback with zero checkboxes in Browse mode', async () => {
     setTestUrl('/evals')
     const [scored, unscored] = makeSummaryRuns()
 
@@ -657,6 +686,19 @@ describe('EvalRunCard', () => {
     expect(screen.queryByText('Duration:')).toBeNull()
     expect(screen.queryByRole('checkbox')).toBeNull()
     second.unmount()
+
+    const withMatches = renderWithContexts(EvalRunCard, {
+      run: scored,
+      selected: false,
+      matchingCaseCount: 1,
+    })
+    expect(screen.getByText('[1 matching case]')).toBeVisible()
+    await withMatches.rerender({
+      component: EvalRunCard,
+      componentProps: { run: scored, selected: false, matchingCaseCount: 3 },
+    })
+    expect(screen.getByText('[3 matching cases]')).toBeVisible()
+    withMatches.unmount()
   })
 })
 
@@ -694,6 +736,7 @@ describe('EvalsWorkspace and EvalRunTree', () => {
       ).toBeVisible()
     })
 
+    expect(screen.getByText('search evals...')).toBeInTheDocument()
     const header = screen.getByRole('region', { name: 'Evaluation results' })
     expect(within(header).getByText('gpt-5 + desktop-viewer')).toBeVisible()
     expect(within(header).queryByText('[2/4 pass]')).toBeNull()
@@ -705,6 +748,26 @@ describe('EvalsWorkspace and EvalRunTree', () => {
     ).toHaveTextContent('[1/1 fail]')
 
     const grid = screen.getByRole('treegrid')
+    const defaultHeaders = within(grid)
+      .getAllByRole('columnheader')
+      .map(el => el.textContent?.replace(/[↑↓]/g, '').trim())
+    expect(defaultHeaders).toEqual(['Test case', 'reward', 'Steps'])
+
+    const colsBtn = within(header).getByRole('button', { name: 'Columns' })
+    await fireEvent.click(colsBtn)
+    const picker = screen.getByRole('group', { name: 'Tree columns' })
+    for (const label of [
+      'run fields: Duration',
+      'run fields: Tool calls',
+      'run fields: Tokens',
+      'run fields: Cost',
+    ]) {
+      await fireEvent.click(
+        within(picker).getByRole('checkbox', { name: label })
+      )
+    }
+    await fireEvent.click(colsBtn)
+
     const columnHeaders = within(grid)
       .getAllByRole('columnheader')
       .map(el => el.textContent?.replace(/[↑↓]/g, '').trim())
@@ -901,11 +964,17 @@ describe('EvalsWorkspace and EvalRunTree', () => {
       screen.getByRole('button', { name: 'Sort by: Dataset' })
     ).toBeVisible()
 
-    // DateTimeFilter is omitted on /evals while Live and Refresh stay visible,
-    // and Dataset filter uses a non-nested div heading instead of a summary button.
+    // DateTimeFilter stays mounted in the DOM for route shell identity while
+    // hidden on /evals, leaving Live and Refresh visible.
     expect(
       screen.queryByRole('button', { name: /^Change time range/ })
     ).toBeNull()
+    const timeRangeButton = document.querySelector(
+      'button[aria-label^="Change time range"]'
+    )
+    expect(timeRangeButton).not.toBeNull()
+    expect(timeRangeButton?.closest('[style*="display: none"]')).not.toBeNull()
+    expect(timeRangeButton).not.toBeVisible()
     expect(screen.getByRole('button', { name: 'Refresh' })).toBeVisible()
 
     // FilterPopover filters by Dataset on Apply.
@@ -2168,6 +2237,14 @@ describe('EvalsWorkspace and EvalRunTree', () => {
       )
     })
 
+    // Card displays [1 matching case] for the active URL-restored search.
+    const runCard = document.querySelector('[data-run-id="run-gpt5"]')!
+    await waitFor(() => {
+      expect(
+        within(runCard as HTMLElement).getByText('[1 matching case]')
+      ).toBeVisible()
+    })
+
     const grid = screen.getByRole('treegrid', {
       name: 'gpt-5 + desktop-viewer test cases',
     })
@@ -2182,16 +2259,47 @@ describe('EvalsWorkspace and EvalRunTree', () => {
     })
     expect(totalsRow.textContent).toContain('[1]')
 
-    // Clear search reloads getEvalRun without a query and restores all cases.
+    // Clear search reloads getEvalRun without a query, hides [1 matching case], and restores all cases.
     await fireEvent.click(screen.getByRole('button', { name: 'Clear search' }))
     await waitFor(() => {
       expect(
         grid.querySelector('tr[data-eval-row-id="case:case-checkout"]')
       ).not.toBeNull()
+      expect(within(runCard as HTMLElement).queryByText(/matching/)).toBeNull()
     })
     expect(totalsRow.textContent).toContain('[3]')
+    expect(screen.getByText('search evals...')).toBeInTheDocument()
 
     view.unmount()
+
+    // Schema 30 fields like step.status, grade.passed, case.name restore cleanly from URL & submit!
+    setTestUrl(
+      '/evals/run-gpt5?q=' +
+        encodeURIComponent(
+          'step.status = "error" AND grade.passed = false AND case.name CONTAINS "dns"'
+        )
+    )
+    const twoMatchedDetail: EvalRunDetail = {
+      ...baseDetail,
+      cases: baseDetail.cases.map((tc, idx) => ({
+        ...tc,
+        matched: idx !== 1,
+      })),
+    }
+    getEvalRun.mockImplementation(
+      async (_id: string, _signal?: AbortSignal, query?: unknown) =>
+        query ? stripRunToView(twoMatchedDetail) : stripRunToView(baseDetail)
+    )
+    const schemaView = renderWithContexts(EvalsWorkspace)
+    await waitFor(() => {
+      expect(getEvalRun).toHaveBeenCalledWith(
+        'run-gpt5',
+        expect.any(AbortSignal),
+        expect.objectContaining({ type: 'group' })
+      )
+      expect(screen.getByText('[2 matching cases]')).toBeVisible()
+    })
+    schemaView.unmount()
   })
 
   it('expands all 10 unhydrated cases without cancelling active sibling fetches and completes multi-repeat hydration without stale pre-refresh writeback', async () => {
@@ -2564,10 +2672,15 @@ describe('EvalsWorkspace and EvalRunTree', () => {
     expect(
       screen.getByText('Import an evaluation directory or file to get started.')
     ).toBeVisible()
-    expect(screen.queryByText(/time range/i)).toBeNull()
+    expect(screen.getByRole('status').textContent).not.toMatch(/time range/i)
     expect(
       screen.queryByRole('button', { name: /^Change time range/ })
     ).toBeNull()
+    const timeRangeButton = document.querySelector(
+      'button[aria-label^="Change time range"]'
+    )
+    expect(timeRangeButton).not.toBeNull()
+    expect(timeRangeButton?.closest('[style*="display: none"]')).not.toBeNull()
     emptyView.unmount()
 
     // Rapid Expand all -> Collapse all (while 6 fetches remain mid-flight) -> immediate Expand all!

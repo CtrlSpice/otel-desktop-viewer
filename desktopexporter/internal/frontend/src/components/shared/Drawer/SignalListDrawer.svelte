@@ -43,6 +43,7 @@
     emptyDrawer?: boolean
     emptyHint?: string
     drawerChromeToolbar?: Snippet
+    hideTimeFilter?: boolean
     drawerSearch?: Snippet
     drawerControls?: Snippet
     drawerContent?: Snippet
@@ -73,6 +74,7 @@
     emptyDrawer = false,
     emptyHint,
     drawerChromeToolbar,
+    hideTimeFilter = false,
     drawerSearch,
     drawerControls,
     drawerContent,
@@ -521,6 +523,7 @@
   <WorkspaceToolbar
     search={drawerSearch}
     controls={drawerChromeToolbar}
+    {hideTimeFilter}
     {navigationTrailing}
     {onRefresh}
     {refreshPulse}

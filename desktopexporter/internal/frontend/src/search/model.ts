@@ -106,8 +106,7 @@ export function builtinFieldReference(
     (prefix === 'resource' ||
       prefix === 'scope' ||
       prefix === 'event' ||
-      prefix === 'link' ||
-      prefix === 'result')
+      prefix === 'link')
   ) {
     return { owner: prefix, path: [name.slice(dot + 1)] }
   }

@@ -214,7 +214,7 @@
 </section>
 
 <style lang="postcss">
-  @reference "../../app.css";
+  @reference "../../../app.css";
   .trace-context :global([data-field].detail-property--revealed) {
     background-color: var(--color-highlight-low);
   }
