@@ -442,10 +442,10 @@ result_rollups as (
            r.input_tokens,
            r.output_tokens,
            case
-               when r.total_tokens is not null then r.total_tokens
+               when r.total_tokens is not null then r.total_tokens::hugeint
                when r.input_tokens is not null or r.output_tokens is not null
-                   then coalesce(r.input_tokens, 0::ubigint) + coalesce(r.output_tokens, 0::ubigint)
-               else null
+                   then coalesce(r.input_tokens::hugeint, 0::hugeint) + coalesce(r.output_tokens::hugeint, 0::hugeint)
+               else null::hugeint
            end as effective_total_tokens,
            r.cost,
            nullif(trim(r.cost_currency), '') as cost_currency
@@ -537,7 +537,7 @@ select te.id::varchar,
        case
            when te.total_tokens is not null then te.total_tokens::varchar
            when te.input_tokens is not null or te.output_tokens is not null
-               then (coalesce(te.input_tokens, 0::ubigint) + coalesce(te.output_tokens, 0::ubigint))::varchar
+               then (coalesce(te.input_tokens::hugeint, 0::hugeint) + coalesce(te.output_tokens::hugeint, 0::hugeint))::varchar
            when rt.sum_total_tokens is not null then rt.sum_total_tokens::varchar
            else null
        end,
@@ -1310,7 +1310,7 @@ func loadResultsForRun(ctx context.Context, db *sql.DB, expID string) (map[strin
 		case
 			when r.total_tokens is not null then r.total_tokens::varchar
 			when r.input_tokens is not null or r.output_tokens is not null
-				then (coalesce(r.input_tokens, 0::ubigint) + coalesce(r.output_tokens, 0::ubigint))::varchar
+				then (coalesce(r.input_tokens::hugeint, 0::hugeint) + coalesce(r.output_tokens::hugeint, 0::hugeint))::varchar
 			else null
 		end,
 		r.cost,
@@ -1495,7 +1495,7 @@ func attachStepsForRun(ctx context.Context, db *sql.DB, expID string, byID map[s
 	       case
 	           when s.total_tokens is not null then s.total_tokens::varchar
 	           when s.input_tokens is not null or s.output_tokens is not null
-	               then (coalesce(s.input_tokens, 0::ubigint) + coalesce(s.output_tokens, 0::ubigint))::varchar
+	               then (coalesce(s.input_tokens::hugeint, 0::hugeint) + coalesce(s.output_tokens::hugeint, 0::hugeint))::varchar
 	           else null
 	       end,
 	       s.cost,

@@ -343,10 +343,10 @@ func buildSearchRunSummariesPlan(ctx context.Context, db *sql.DB, opts SearchRun
 		       r.input_tokens,
 		       r.output_tokens,
 		       case
-		           when r.total_tokens is not null then r.total_tokens
+		           when r.total_tokens is not null then r.total_tokens::hugeint
 		           when r.input_tokens is not null or r.output_tokens is not null
-		               then coalesce(r.input_tokens, 0::ubigint) + coalesce(r.output_tokens, 0::ubigint)
-		           else null
+		               then coalesce(r.input_tokens::hugeint, 0::hugeint) + coalesce(r.output_tokens::hugeint, 0::hugeint)
+		           else null::hugeint
 		       end as effective_total_tokens,
 		       r.cost,
 		       nullif(trim(r.cost_currency), '') as cost_currency
@@ -451,7 +451,7 @@ func buildSearchRunSummariesPlan(ctx context.Context, db *sql.DB, opts SearchRun
 		       case
 		           when te.total_tokens is not null then te.total_tokens::hugeint
 		           when te.input_tokens is not null or te.output_tokens is not null
-		               then (coalesce(te.input_tokens, 0::ubigint) + coalesce(te.output_tokens, 0::ubigint))::hugeint
+		               then coalesce(te.input_tokens::hugeint, 0::hugeint) + coalesce(te.output_tokens::hugeint, 0::hugeint)
 		           else rt.sum_total_tokens
 		       end as total_tokens,
 		       case
@@ -987,10 +987,10 @@ func buildRunViewSQL(arrow bool, matchCTEs []string, matchPredicate, literalMatc
 		       ` + resultCacheTokens + ` as cache_tokens,
 		       ` + resultReasoningTokens + ` as reasoning_tokens,
 		       case
-		           when r.total_tokens is not null then r.total_tokens
+		           when r.total_tokens is not null then r.total_tokens::hugeint
 		           when r.input_tokens is not null or r.output_tokens is not null
-		               then coalesce(r.input_tokens, 0::ubigint) + coalesce(r.output_tokens, 0::ubigint)
-		           else null
+		               then coalesce(r.input_tokens::hugeint, 0::hugeint) + coalesce(r.output_tokens::hugeint, 0::hugeint)
+		           else null::hugeint
 		       end as effective_total_tokens,
 		       r.cost,
 		       nullif(trim(r.cost_currency), '') as cost_currency,
@@ -1191,7 +1191,7 @@ func buildRunViewSQL(arrow bool, matchCTEs []string, matchPredicate, literalMatc
 		       case
 		           when te.total_tokens is not null then te.total_tokens::hugeint
 		           when te.input_tokens is not null or te.output_tokens is not null
-		               then (coalesce(te.input_tokens, 0::ubigint) + coalesce(te.output_tokens, 0::ubigint))::hugeint
+		               then coalesce(te.input_tokens::hugeint, 0::hugeint) + coalesce(te.output_tokens::hugeint, 0::hugeint)
 		           else rt.sum_total_tokens
 		       end as total_tokens,
 		       case when te.cost is not null then te.cost when coalesce(rt.currency_count, 0) <= 1 then rt.sum_cost else null::double end as total_cost,
@@ -1295,7 +1295,7 @@ func buildRunViewSQL(arrow bool, matchCTEs []string, matchPredicate, literalMatc
 			null::varchar as status,
 			null::boolean as has_error,
 			null::ubigint as duration,
-			null::ubigint as effective_total_tokens,
+			null::hugeint as effective_total_tokens,
 			null::double as cost,
 			null::varchar as cost_currency,
 			null::bigint as tool_call_count
@@ -1785,10 +1785,10 @@ func buildGetCaseSQL(arrow bool) string {
 		       ` + optionalTokenFromExtrasSQL("raw_r.r.extras", "cache_tokens", "cached_tokens", "cache_read_tokens") + ` as cache_tokens,
 		       ` + optionalTokenFromExtrasSQL("raw_r.r.extras", "reasoning_tokens") + ` as reasoning_tokens,
 		       case
-		           when raw_r.r.total_tokens is not null then raw_r.r.total_tokens
+		           when raw_r.r.total_tokens is not null then raw_r.r.total_tokens::hugeint
 		           when raw_r.r.input_tokens is not null or raw_r.r.output_tokens is not null
-		               then coalesce(raw_r.r.input_tokens, 0::ubigint) + coalesce(raw_r.r.output_tokens, 0::ubigint)
-		           else null
+		               then coalesce(raw_r.r.input_tokens::hugeint, 0::hugeint) + coalesce(raw_r.r.output_tokens::hugeint, 0::hugeint)
+		           else null::hugeint
 		       end as effective_total_tokens,
 		       raw_r.r.cost,
 		       nullif(trim(raw_r.r.cost_currency), '') as cost_currency,
@@ -1856,10 +1856,10 @@ func buildGetCaseSQL(arrow bool) string {
 		       st.cache_tokens,
 		       st.reasoning_tokens,
 		       case
-		           when st.total_tokens is not null then st.total_tokens
+		           when st.total_tokens is not null then st.total_tokens::hugeint
 		           when st.input_tokens is not null or st.output_tokens is not null
-		               then coalesce(st.input_tokens, 0::ubigint) + coalesce(st.output_tokens, 0::ubigint)
-		           else null
+		               then coalesce(st.input_tokens::hugeint, 0::hugeint) + coalesce(st.output_tokens::hugeint, 0::hugeint)
+		           else null::hugeint
 		       end as effective_total_tokens,
 		       st.cost,
 		       nullif(trim(st.cost_currency), '') as cost_currency,
@@ -2272,10 +2272,10 @@ func buildGetStepSQL(arrow bool) string {
 		       s.cache_tokens,
 		       s.reasoning_tokens,
 		       case
-		           when s.total_tokens is not null then s.total_tokens
+		           when s.total_tokens is not null then s.total_tokens::hugeint
 		           when s.input_tokens is not null or s.output_tokens is not null
-		               then coalesce(s.input_tokens, 0::ubigint) + coalesce(s.output_tokens, 0::ubigint)
-		           else null
+		               then coalesce(s.input_tokens::hugeint, 0::hugeint) + coalesce(s.output_tokens::hugeint, 0::hugeint)
+		           else null::hugeint
 		       end as effective_total_tokens,
 		       s.cost,
 		       nullif(trim(s.cost_currency), '') as cost_currency,

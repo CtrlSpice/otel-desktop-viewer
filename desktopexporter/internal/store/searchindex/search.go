@@ -638,12 +638,10 @@ func compileSearchPlan(node *search.QueryNode, mapper search.FieldMapper, signal
 		if op != "AND" && op != "OR" {
 			return planNode{}, false, fmt.Errorf("invalid logical operator %s: %w", node.Group.LogicalOperator, search.ErrInvalidQuery)
 		}
+		node = flattenSameOpGroup(node)
 		if signal == "experiment" && op == "AND" {
 			node = distributeExperimentGradeAND(node)
 			op = strings.ToUpper(node.Group.LogicalOperator)
-			if op == "OR" {
-				return compileSearchPlan(node, mapper, signal, hits, params, opts)
-			}
 		}
 		var children []planNode
 		var pureGrades []*search.QueryNode
@@ -1232,6 +1230,48 @@ func hasGradeCondition(signal string, node *search.QueryNode) bool {
 		}
 	}
 	return false
+}
+
+func flattenGroupChildren(children []search.QueryNode, op string) []search.QueryNode {
+	var flat []search.QueryNode
+	for i := range children {
+		ch := children[i]
+		if ch.Type == "group" && ch.Group != nil && strings.EqualFold(ch.Group.LogicalOperator, op) {
+			flat = append(flat, flattenGroupChildren(ch.Group.Children, op)...)
+			continue
+		}
+		if ch.Type == "group" && ch.Group != nil && (strings.EqualFold(ch.Group.LogicalOperator, "AND") || strings.EqualFold(ch.Group.LogicalOperator, "OR")) {
+			chOp := strings.ToUpper(ch.Group.LogicalOperator)
+			ch = search.QueryNode{
+				ID:   ch.ID,
+				Type: ch.Type,
+				Group: &search.QueryGroup{
+					LogicalOperator: ch.Group.LogicalOperator,
+					Children:        flattenGroupChildren(ch.Group.Children, chOp),
+				},
+			}
+		}
+		flat = append(flat, ch)
+	}
+	return flat
+}
+
+func flattenSameOpGroup(node *search.QueryNode) *search.QueryNode {
+	if node == nil || node.Type != "group" || node.Group == nil {
+		return node
+	}
+	op := strings.ToUpper(node.Group.LogicalOperator)
+	if op != "AND" && op != "OR" {
+		return node
+	}
+	return &search.QueryNode{
+		ID:   node.ID,
+		Type: node.Type,
+		Group: &search.QueryGroup{
+			LogicalOperator: node.Group.LogicalOperator,
+			Children:        flattenGroupChildren(node.Group.Children, op),
+		},
+	}
 }
 
 // distributeExperimentGradeAND expands small mixed OR children carrying grade predicates

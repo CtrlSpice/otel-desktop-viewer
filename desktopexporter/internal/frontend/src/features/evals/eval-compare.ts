@@ -1169,7 +1169,7 @@ export function computeCompareCaseGraderCell(
     const entry = row.entriesByRunID.get(run.id)
     if (!entry) continue
     const cell = entry.graderCells.get(graderName)
-    if (!cell) continue
+    if (!cell || (!cell.valueText && !cell.qualifier)) continue
     present.push({ run, entry, cell })
   }
 
@@ -1330,10 +1330,14 @@ export function computeCompareCaseGraderCell(
     }
   }
 
-  const baseItem = present[0]
-  const regressedAny = present
-    .slice(1)
-    .some(item =>
+  const baseItem =
+    present.find(item => item.run.id === model.baseRun.id) ?? null
+  const candidates = baseItem
+    ? present.filter(item => item.run.id !== model.baseRun.id)
+    : []
+  const regressedAny =
+    baseItem !== null &&
+    candidates.some(item =>
       isGraderCellRegressed(
         baseItem.cell,
         item.cell,
@@ -1343,8 +1347,9 @@ export function computeCompareCaseGraderCell(
       )
     )
   const improvedAny =
+    baseItem !== null &&
     !regressedAny &&
-    present.slice(1).some(item => {
+    candidates.some(item => {
       const bScore = numericCellScore(baseItem.cell)
       const cScore = numericCellScore(item.cell)
       return (
@@ -1353,8 +1358,11 @@ export function computeCompareCaseGraderCell(
         (baseItem.cell.dot === 'warn' && item.cell.dot === 'pass')
       )
     })
-  const baseNum = numericCellScore(baseItem.cell)
-  const lastNum = numericCellScore(present[count - 1].cell)
+  const baseNum = baseItem ? numericCellScore(baseItem.cell) : null
+  const lastNum =
+    candidates.length > 0
+      ? numericCellScore(candidates[candidates.length - 1]!.cell)
+      : null
   const delta = baseNum !== null && lastNum !== null ? lastNum - baseNum : null
   const status: EvalCompareCaseStatus = regressedAny
     ? 'regressed'

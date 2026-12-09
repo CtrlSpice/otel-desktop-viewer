@@ -164,8 +164,10 @@
       class="tab shrink-0 flex-nowrap items-center gap-2 px-4 text-sm"
       class:tab-active={active}
       aria-current={active ? 'page' : undefined}
-      aria-label={`${item.label}${item.id === 'evals' ? ' [experimental]' : ''}${itemCount === undefined ? '' : ` [${itemCount}]`}`}
-      title={item.id === 'evals' ? 'Test Feature Please Ignore' : undefined}
+      aria-label={`${item.label}${__EVALS_BUILT__ && item.id === 'evals' ? ' [experimental]' : ''}${itemCount === undefined ? '' : ` [${itemCount}]`}`}
+      title={__EVALS_BUILT__ && item.id === 'evals'
+        ? 'Test Feature Please Ignore'
+        : undefined}
       aria-describedby={itemCount !== undefined
         ? `${countID}-${item.id}`
         : undefined}
@@ -182,7 +184,9 @@
         <item.icon class="size-4 shrink-0 {active ? 'text-primary' : ''}" />
       {/if}
       <span>{item.label}</span>
-      {#if item.id === 'evals'}<span>[experimental]</span>{/if}
+      {#if __EVALS_BUILT__ && item.id === 'evals'}<span>
+          [experimental]
+        </span>{/if}
       <span
         id={`${countID}-${item.id}`}
         class="primary-navigation__count shrink-0 text-sm"
@@ -190,7 +194,7 @@
         aria-hidden={itemCount === undefined}
       >
         <span class="sr-only">
-          {item.id === 'evals'
+          {__EVALS_BUILT__ && item.id === 'evals'
             ? 'Stored experiments:'
             : item.id === 'home'
               ? `${totals?.matching ? 'Matching' : 'Stored'} services:`

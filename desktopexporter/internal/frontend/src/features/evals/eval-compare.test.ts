@@ -13,6 +13,7 @@ import {
   buildEvalComparison,
   compareCaseKey,
   compareCaseOutcomeCategory,
+  compareCaseStatus,
   computeCompareCaseGraderCell,
   computeCompareFooterTotals,
   countCompareOutcomes,
@@ -1136,5 +1137,118 @@ describe('eval-compare pure comparison helpers', () => {
       expect(resolvedStep.selection.run.id).toBe('run:base:1')
       expect(resolvedStep.selection.step.id).toBe('step:b:1')
     }
+  })
+
+  it('keeps multi-run comparison status unchanged when baseRun omits the case or grade', () => {
+    const baseRun = makeRun({
+      id: 'run-base',
+      name: 'base',
+      graders: ['reward', 'safety'],
+      cases: [
+        makeCase({
+          id: 'c-ungraded',
+          sourceCaseID: 'c-ungraded',
+          name: 'c-ungraded',
+          results: [
+            makeResult({
+              id: 'r-base-u',
+              caseID: 'c-ungraded',
+              grades: [makeGrade({ name: 'reward', passed: true, score: 1 })],
+            }),
+          ],
+        }),
+      ],
+    })
+    const candA = makeRun({
+      id: 'run-cand-a',
+      name: 'cand-a',
+      graders: ['reward', 'safety'],
+      cases: [
+        makeCase({
+          id: 'c-missing',
+          sourceCaseID: 'c-missing',
+          name: 'c-missing',
+          results: [
+            makeResult({
+              id: 'r-a-m',
+              caseID: 'c-missing',
+              grades: [makeGrade({ name: 'reward', passed: true, score: 1 })],
+            }),
+          ],
+        }),
+        makeCase({
+          id: 'c-ungraded',
+          sourceCaseID: 'c-ungraded',
+          name: 'c-ungraded',
+          results: [
+            makeResult({
+              id: 'r-a-u',
+              caseID: 'c-ungraded',
+              grades: [
+                makeGrade({ name: 'reward', passed: true, score: 1 }),
+                makeGrade({ name: 'safety', passed: true, score: 1 }),
+              ],
+            }),
+          ],
+        }),
+      ],
+    })
+    const candB = makeRun({
+      id: 'run-cand-b',
+      name: 'cand-b',
+      graders: ['reward', 'safety'],
+      cases: [
+        makeCase({
+          id: 'c-missing',
+          sourceCaseID: 'c-missing',
+          name: 'c-missing',
+          results: [
+            makeResult({
+              id: 'r-b-m',
+              caseID: 'c-missing',
+              grades: [makeGrade({ name: 'reward', passed: false, score: 0 })],
+            }),
+          ],
+        }),
+        makeCase({
+          id: 'c-ungraded',
+          sourceCaseID: 'c-ungraded',
+          name: 'c-ungraded',
+          results: [
+            makeResult({
+              id: 'r-b-u',
+              caseID: 'c-ungraded',
+              grades: [
+                makeGrade({ name: 'reward', passed: true, score: 1 }),
+                makeGrade({ name: 'safety', passed: false, score: 0 }),
+              ],
+            }),
+          ],
+        }),
+      ],
+    })
+
+    const model = buildEvalComparison(baseRun, [candA, candB])
+    const missingRow = model.rows.find(r => r.caseID === 'c-missing')!
+    expect(missingRow).toBeDefined()
+    expect(
+      computeCompareCaseGraderCell(missingRow, 'reward', model)
+    ).toMatchObject({
+      valueText: '[1/2 pass]',
+      status: 'unchanged',
+      deltaValue: null,
+      dot: 'warn',
+    })
+    expect(compareCaseStatus(missingRow, model)).toBe('unchanged')
+
+    const ungradedRow = model.rows.find(r => r.caseID === 'c-ungraded')!
+    expect(
+      computeCompareCaseGraderCell(ungradedRow, 'safety', model)
+    ).toMatchObject({
+      valueText: '[1/2 pass]',
+      status: 'unchanged',
+      deltaValue: null,
+      dot: 'warn',
+    })
   })
 })

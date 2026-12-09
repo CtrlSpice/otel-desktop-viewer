@@ -27,7 +27,9 @@ var (
 
 var cliEvalJSONKeySet = map[string]bool{
 	"evalId": true, "eval": true, "gradingResult": true, "namedScores": true,
-	"task_name": true, "trajectory_id": true, "schema_version": true, "verifier_result": true, "agent_result": true,
+	"task_name": true, "trial_name": true, "trajectory_id": true, "schema_version": true,
+	"verifier_result": true, "agent_result": true, "agent_info": true, "exception_info": true,
+	"reward": true, "rewards": true,
 	"evaluation": true, "experiment": true, "cases": true, "results": true, "rows": true, "data": true, "summary_grades": true,
 	"input": true, "prompt": true, "question": true, "messages": true, "query": true,
 	"output": true, "completion": true, "answer": true, "prediction": true,
@@ -238,6 +240,7 @@ func isEvalsJSONStreamBounded(ctx context.Context, r io.Reader, maxScanBytes int
 
 func inspectFirstCLIJSONObject(ctx context.Context, dec *json.Decoder) (bool, bool, error) {
 	matchedEval := false
+	var hasSessionID, hasStepsArray, hasAgent bool
 	for dec.More() {
 		if err := ctx.Err(); err != nil {
 			return false, false, err
@@ -256,8 +259,32 @@ func inspectFirstCLIJSONObject(ctx context.Context, dec *json.Decoder) (bool, bo
 		if cliEvalJSONKeySet[key] {
 			matchedEval = true
 		}
-		if err := skipCLIJSONValue(ctx, dec); err != nil {
-			return false, false, err
+		switch key {
+		case "session_id":
+			tok, err := skipCLIJSONValueToken(ctx, dec)
+			if err != nil {
+				return false, false, err
+			}
+			if tok != nil {
+				hasSessionID = true
+			}
+		case "steps":
+			tok, err := skipCLIJSONValueToken(ctx, dec)
+			if err != nil {
+				return false, false, err
+			}
+			if d, isDelim := tok.(json.Delim); isDelim && d == '[' {
+				hasStepsArray = true
+			}
+		case "agent":
+			hasAgent = true
+			if err := skipCLIJSONValue(ctx, dec); err != nil {
+				return false, false, err
+			}
+		default:
+			if err := skipCLIJSONValue(ctx, dec); err != nil {
+				return false, false, err
+			}
 		}
 	}
 	endTok, endErr := dec.Token()
@@ -267,28 +294,36 @@ func inspectFirstCLIJSONObject(ctx context.Context, dec *json.Decoder) (bool, bo
 		}
 		return false, false, errors.New("unclosed object")
 	}
+	if hasSessionID && hasStepsArray && hasAgent {
+		matchedEval = true
+	}
 	return matchedEval, false, nil
 }
 
-func skipCLIJSONValue(ctx context.Context, dec *json.Decoder) error {
+func skipCLIJSONValueToken(ctx context.Context, dec *json.Decoder) (json.Token, error) {
 	tok, err := dec.Token()
 	if err != nil {
-		return err
+		return nil, err
 	}
 	delim, isDelim := tok.(json.Delim)
 	if !isDelim {
-		return nil
+		return tok, nil
 	}
 	if delim != '{' && delim != '[' {
-		return errors.New("unexpected closing delimiter")
+		return nil, errors.New("unexpected closing delimiter")
 	}
 	if !skipRemainingCLIJSONContainer(ctx, dec) {
 		if ctx.Err() != nil {
-			return ctx.Err()
+			return nil, ctx.Err()
 		}
-		return errors.New("unclosed container")
+		return nil, errors.New("unclosed container")
 	}
-	return nil
+	return tok, nil
+}
+
+func skipCLIJSONValue(ctx context.Context, dec *json.Decoder) error {
+	_, err := skipCLIJSONValueToken(ctx, dec)
+	return err
 }
 
 func skipRemainingCLIJSONContainer(ctx context.Context, dec *json.Decoder) bool {

@@ -994,6 +994,50 @@ export function ancestorContinuationAt(
   return flags
 }
 
+export type TreeRowAriaMeta = {
+  readonly level: number
+  readonly posInSet: number
+  readonly setSize: number
+}
+
+/**
+ * Computes WAI-ARIA treegrid level, posinset, and setsize for a pre-order list
+ * of visible rows at 0-based depths.
+ */
+export function computeTreeAriaPositions(
+  rows: readonly { readonly depth: number }[]
+): TreeRowAriaMeta[] {
+  const result = Array.from<TreeRowAriaMeta>({ length: rows.length })
+  const groupsByDepth: number[][] = []
+
+  function flushFromDepth(minDepth: number) {
+    for (let d = groupsByDepth.length - 1; d >= minDepth; d--) {
+      const group = groupsByDepth[d]
+      const setSize = group.length
+      for (let pos = 0; pos < setSize; pos++) {
+        const rowIndex = group[pos]!
+        result[rowIndex] = {
+          level: d + 1,
+          posInSet: pos + 1,
+          setSize,
+        }
+      }
+    }
+    groupsByDepth.length = minDepth
+  }
+
+  for (let i = 0; i < rows.length; i++) {
+    const depth = rows[i]!.depth
+    flushFromDepth(depth + 1)
+    if (!groupsByDepth[depth]) {
+      groupsByDepth[depth] = []
+    }
+    groupsByDepth[depth]!.push(i)
+  }
+  flushFromDepth(0)
+  return result
+}
+
 export function buildTreeConnectorMeta(
   rows: readonly { readonly depth: number; readonly directChildCount: number }[]
 ): TreeConnectorMeta[] {

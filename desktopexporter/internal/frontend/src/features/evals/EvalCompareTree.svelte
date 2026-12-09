@@ -30,10 +30,12 @@
   import type { EvalStepJumpRequest } from './eval-steps'
   import { floatingTooltip } from './floating-tooltip'
   import './eval-steps.css'
-  import type {
-    EvalGraderCell,
-    EvalTextCell,
-    EvalTreeColumnDef,
+  import {
+    computeTreeAriaPositions,
+    resultStepCount,
+    type EvalGraderCell,
+    type EvalTextCell,
+    type EvalTreeColumnDef,
   } from './eval-tree'
   import {
     buildEvalCompareColumnCatalog,
@@ -53,6 +55,7 @@
     expandableCompareStepKeys,
     parseCompareRowID,
     sortEvalCompareTreeCases,
+    type EvalCompareCaseEntry,
     type EvalCompareOutcomeCategory,
     type EvalCompareSort,
     type EvalCompareTreeRow,
@@ -129,10 +132,36 @@
   })
   let baseRun = $derived(incomingBase ?? retainedBase)
 
+  type CaseHydrationSnapshot = {
+    readonly sig: string
+    readonly hydrated: boolean
+  }
+
+  function entryNeedsStepHydration(entry: EvalCompareCaseEntry): boolean {
+    return (
+      entry.stepCount > 0 &&
+      (entry.steps.length === 0 ||
+        entry.evalCase.results.some(
+          res => res.steps.length === 0 && resultStepCount(res) > 0
+        ))
+    )
+  }
+
+  function entryHydrationSnapshot(
+    entry: EvalCompareCaseEntry
+  ): CaseHydrationSnapshot {
+    return {
+      sig: entry.evalCase.results
+        .map(res => `${encodeURIComponent(res.id)}:${resultStepCount(res)}`)
+        .join(','),
+      hydrated: !entryNeedsStepHydration(entry),
+    }
+  }
+
   let hostEl = $state<HTMLDivElement | null>(null)
   let userSort = $state<EvalCompareSort | null>(null)
   let lastBaseID = $state<string | null>(null)
-  let lastHydrationRunKey = ''
+  let lastCompareSnapshots = new Map<string, CaseHydrationSnapshot>()
   let pendingExpandAllLoops = $state(false)
   let stepJumpSeq = 0
 
@@ -233,6 +262,8 @@
     )
   )
 
+  let rowAriaMeta = $derived(computeTreeAriaPositions(rows))
+
   let anyCaseHasChildren = $derived(
     rows.some(row => row.depth === 0 && row.tree.childrenCount > 0)
   )
@@ -293,26 +324,39 @@
       expandedLoopKeys.clear()
       selectedOutcomes.clear()
       draftOutcomes.clear()
+      const nextSnapshots = new Map<string, CaseHydrationSnapshot>()
+      for (const compareRow of model.rows) {
+        for (const run of model.runs) {
+          const entry = compareRow.entriesByRunID.get(run.id)
+          if (!entry) continue
+          const snapKey = `${encodeURIComponent(run.id)}:${encodeURIComponent(entry.evalCase.id)}`
+          nextSnapshots.set(snapKey, entryHydrationSnapshot(entry))
+        }
+      }
+      lastCompareSnapshots = nextSnapshots
     } else if (runsRefsChanged(baseRun, targetRuns)) {
       lastBaseRef = baseRun
       lastTargetRefs = targetRuns
-      if (expandedStepRunKeys.size > 0) {
-        const pairs: { readonly runID: string; readonly caseID: string }[] = []
-        for (const compareRow of model.rows) {
-          for (const run of model.runs) {
-            const runKey = compareRunRowID(compareRow.caseID, run.id)
-            if (!expandedStepRunKeys.has(runKey)) continue
-            const entry = compareRow.entriesByRunID.get(run.id)
-            if (entry && entry.stepCount > 0 && entry.steps.length === 0) {
-              pairs.push({ runID: run.id, caseID: entry.evalCase.id })
-            }
+      const nextSnapshots = new Map<string, CaseHydrationSnapshot>()
+      const pairs: { readonly runID: string; readonly caseID: string }[] = []
+      for (const compareRow of model.rows) {
+        for (const run of model.runs) {
+          const entry = compareRow.entriesByRunID.get(run.id)
+          if (!entry) continue
+          const snapKey = `${encodeURIComponent(run.id)}:${encodeURIComponent(entry.evalCase.id)}`
+          const snap = entryHydrationSnapshot(entry)
+          nextSnapshots.set(snapKey, snap)
+          const runKey = compareRunRowID(compareRow.caseID, run.id)
+          if (!expandedStepRunKeys.has(runKey) || snap.hydrated) continue
+          const prev = lastCompareSnapshots.get(snapKey)
+          if (!prev || prev.sig !== snap.sig || prev.hydrated) {
+            pairs.push({ runID: run.id, caseID: entry.evalCase.id })
           }
         }
-        if (pairs.length > 0) {
-          void lastHydrationRunKey
-          lastHydrationRunKey = baseRun.id
-          untrack(() => onExpandAllSteps?.(pairs))
-        }
+      }
+      lastCompareSnapshots = nextSnapshots
+      if (pairs.length > 0) {
+        untrack(() => onExpandAllSteps?.(pairs))
       }
     }
   })
@@ -427,7 +471,7 @@
           const entry = model.rows
             .find(r => r.caseID === row.caseID)
             ?.entriesByRunID.get(row.runID)
-          if (entry && entry.stepCount > 0 && entry.steps.length === 0) {
+          if (entry && entryNeedsStepHydration(entry)) {
             onRequestCaseSteps?.(row.runID, entry.evalCase.id)
           }
         }
@@ -461,7 +505,7 @@
     for (const row of sortedVisibleCases) {
       for (const run of model.runs) {
         const entry = row.entriesByRunID.get(run.id)
-        if (entry && entry.stepCount > 0 && entry.steps.length === 0) {
+        if (entry && entryNeedsStepHydration(entry)) {
           pairs.push({ runID: run.id, caseID: entry.evalCase.id })
         }
       }
@@ -827,6 +871,7 @@
       caption="Evaluation run comparison"
       fillColumn="case"
       selectable
+      tableRole="treegrid"
     >
       {#snippet header()}
         <tr>
@@ -881,10 +926,14 @@
       {/snippet}
 
       {#snippet children()}
-        {#each rows as row (row.id)}
+        {#each rows as row, rowIdx (row.id)}
+          {@const ariaMeta = rowAriaMeta[rowIdx]}
           <tr
             class="table-row item-state"
             class:table-row--selected={selectedRowID === row.id}
+            aria-level={ariaMeta?.level}
+            aria-posinset={ariaMeta?.posInSet}
+            aria-setsize={ariaMeta?.setSize}
             aria-selected={selectedRowID === row.id}
             aria-expanded={row.toggleKey ? !row.subtreeCollapsed : undefined}
             data-eval-compare-row-id={row.id}
@@ -970,7 +1019,10 @@
                       groupLabel={`Steps for ${row.label}`}
                       onSelectSlot={slot => {
                         selectedRowID = compareCaseRowID(bar.caseID)
-                        if (bar.steps.length === 0 && bar.stepCount > 0) {
+                        if (
+                          bar.steps.length < bar.stepCount &&
+                          bar.stepCount > 0
+                        ) {
                           onRequestCaseSteps?.(bar.runID, bar.evalCaseID)
                         }
                         onSelectStepRange?.({
@@ -993,8 +1045,7 @@
                   class="table-cell truncate"
                   class:text-right={col.numeric}
                   class:tabular-nums={col.numeric}
-                  class:eval-cell--muted={row.depth > 0 && col.numeric}
-                  class:eval-cell--subtle={!(row.depth > 0 && col.numeric) &&
+                  class:eval-cell--subtle={(row.depth > 0 && col.numeric) ||
                     Boolean(cell?.subtle)}
                 >
                   {#if cell && cell.text}
@@ -1155,7 +1206,7 @@
 
   .eval-compare-tree__model,
   .eval-compare-tree__step-kind {
-    color: var(--color-muted);
+    color: var(--color-subtle);
   }
 
   .eval-compare-tree__loop-qual {
@@ -1175,10 +1226,6 @@
 
   .eval-grader-cell--child,
   .eval-grader-cell--child .eval-grader-cell__qual,
-  .eval-cell--muted {
-    color: var(--color-muted);
-  }
-
   .eval-cell--subtle {
     color: var(--color-subtle);
   }

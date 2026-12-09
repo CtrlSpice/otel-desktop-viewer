@@ -136,7 +136,9 @@
   import { telemetryAPI } from '@/services/telemetry-service'
   import type { ParsedSearchRequest } from '@/search/model'
   import type {
+    EvalCase,
     EvalCaseDetail,
+    EvalResult,
     EvalRunDetail,
     EvalRunSummary,
     EvalStep,
@@ -247,12 +249,12 @@
   })
 
   const stepHydrationReads = createReadMap<string, EvalCaseDetail>({
-    group: readGroup,
+    group: null,
     formatError: () => 'Could not load step details.',
   })
 
   const stepPayloadReads = createReadMap<string, EvalStepDetail>({
-    group: readGroup,
+    group: null,
     formatError: () => 'Could not load step details.',
   })
 
@@ -275,7 +277,14 @@
       const nextResults = tc.results.map(res => {
         if (res.steps.length > 0) return res
         const cachedSteps = forCase.get(res.id)
-        if (!cachedSteps || cachedSteps.length === 0) return res
+        const expectedCount = resultStepCount(res)
+        if (
+          !cachedSteps ||
+          cachedSteps.length === 0 ||
+          cachedSteps.length !== expectedCount
+        ) {
+          return res
+        }
         caseChanged = true
         return { ...res, steps: cachedSteps }
       })
@@ -325,6 +334,13 @@
     new Map()
   )
   let batchStepQueueToken = 0
+  const hydrationSignatures = new Map<string, string>()
+  const pendingBatchPairs: {
+    readonly runID: string
+    readonly caseID: string
+  }[] = []
+  const queuedBatchKeys = new Set<string>()
+  let activeBatchWorkers = 0
   let workspaceJumpNonce = 0
   let activeStepJump = $state.raw<EvalStepJumpRequest | null>(null)
   let displayedCase = $state.raw<{
@@ -690,22 +706,70 @@
     )
   }
 
+  function findRawRun(runID: string): EvalRunDetail | null {
+    if (displayedRun?.id === runID) return displayedRun
+    for (const targetID of compareTargetIDs) {
+      const value = compareRunReads.get(targetID)?.data
+      if (value?.id === runID) return value
+    }
+    return null
+  }
+
+  function caseHydrationSignature(tc: EvalCase): string {
+    return tc.results
+      .map(
+        res =>
+          `${encodeURIComponent(res.id)}:${res.steps.length}:${resultStepCount(res)}`
+      )
+      .join(',')
+  }
+
+  function isResultHydrated(
+    res: EvalResult,
+    forCase: ReadonlyMap<string, readonly EvalStep[]> | undefined
+  ): boolean {
+    const expectedCount = resultStepCount(res)
+    if (expectedCount === 0) return true
+    if (res.steps.length > 0) return res.steps.length === expectedCount
+    const cached = forCase?.get(res.id)
+    return Boolean(cached && cached.length === expectedCount)
+  }
+
+  function isCaseStepsHydrated(runID: string, caseID: string): boolean {
+    const rawCase = findRawRun(runID)?.cases.find(item => item.id === caseID)
+    const forCase = hydratedStepsByRun.get(runID)?.get(caseID)
+    if (!rawCase) {
+      return Boolean(forCase && forCase.size > 0)
+    }
+    return rawCase.results.every(res => isResultHydrated(res, forCase))
+  }
+
   function cacheHydratedCaseDetail(detail: EvalCaseDetail) {
     let mutated = false
     const nextByRun = new Map(hydratedStepsByRun)
     for (const [runID, tc] of detail.casesByRunID.entries()) {
+      const rawRun = findRawRun(runID)
+      const rawCase = rawRun?.cases.find(item => item.id === tc.id)
+      if (rawRun && !rawCase) continue
       const prevRunMap = nextByRun.get(runID)
       const nextCaseMap = new Map(prevRunMap)
       const prevResMap = nextCaseMap.get(tc.id)
       const nextResMap = new Map(prevResMap)
       let resMutated = false
       for (const res of tc.results) {
-        if (res.steps.length > 0) {
-          nextResMap.set(res.id, res.steps)
-          resMutated = true
+        if (res.steps.length === 0) continue
+        if (rawCase) {
+          const rawRes = rawCase.results.find(item => item.id === res.id)
+          if (!rawRes) continue
+          const expectedCount = resultStepCount(rawRes)
+          if (rawRes.steps.length === 0 && res.steps.length !== expectedCount) {
+            continue
+          }
         }
+        nextResMap.set(res.id, res.steps)
+        resMutated = true
       }
-      if (resMutated || !prevRunMap?.has(tc.id)) {
+      if (resMutated) {
         nextCaseMap.set(tc.id, nextResMap)
         nextByRun.set(runID, nextCaseMap)
         mutated = true
@@ -772,19 +836,26 @@
       hydratedStepsByRun = nextByRun
     }
 
-    const validCaseIDs = new Set(freshRun.cases.map(tc => tc.id))
+    const freshSignatures = new Map<string, string>()
+    for (const tc of freshRun.cases) {
+      freshSignatures.set(tc.id, caseHydrationSignature(tc))
+    }
     const staleHydrationKeys: string[] = []
     for (const key of stepHydrationReads.keys()) {
       const parsed = parsePairKey(key)
-      if (
-        parsed &&
-        parsed.first === freshRun.id &&
-        !validCaseIDs.has(parsed.second)
-      ) {
-        staleHydrationKeys.push(key)
+      if (parsed && parsed.first === freshRun.id) {
+        const freshSig = freshSignatures.get(parsed.second)
+        const expectedSig = hydrationSignatures.get(key)
+        if (
+          !freshSig ||
+          (expectedSig !== undefined && freshSig !== expectedSig)
+        ) {
+          staleHydrationKeys.push(key)
+        }
       }
     }
     for (const key of staleHydrationKeys) {
+      hydrationSignatures.delete(key)
       stepHydrationReads.delete(key)
     }
 
@@ -878,41 +949,76 @@
 
   function cancelStepHydrations() {
     batchStepQueueToken++
+    pendingBatchPairs.length = 0
+    queuedBatchKeys.clear()
+    hydrationSignatures.clear()
     stepHydrationReads.clear()
   }
 
   function requestCaseSteps(runID: string, caseID: string): Promise<void> {
-    if (hydratedStepsByRun.get(runID)?.has(caseID)) {
+    if (isCaseStepsHydrated(runID, caseID)) {
       return Promise.resolve()
     }
     const key = encodedPairKey(runID, caseID)
+    const existing = stepHydrationReads.get(key)
+    if (existing?.pending) {
+      return existing.completion
+    }
+    const rawCase = findRawRun(runID)?.cases.find(item => item.id === caseID)
+    if (rawCase) {
+      hydrationSignatures.set(key, caseHydrationSignature(rawCase))
+    } else {
+      hydrationSignatures.delete(key)
+    }
     return stepHydrationReads.for(key).load(
       signal => telemetryAPI.getEvalCase([runID], caseID, signal),
       detail => {
+        hydrationSignatures.delete(key)
         cacheHydratedCaseDetail(detail)
+      },
+      {
+        onError: () => {
+          hydrationSignatures.delete(key)
+        },
       }
     )
+  }
+
+  function startBatchWorkers(token: number) {
+    const target = Math.min(6, activeBatchWorkers + pendingBatchPairs.length)
+    while (activeBatchWorkers < target) {
+      activeBatchWorkers++
+      void (async () => {
+        try {
+          while (
+            token === batchStepQueueToken &&
+            pendingBatchPairs.length > 0
+          ) {
+            const pair = pendingBatchPairs.shift()!
+            queuedBatchKeys.delete(encodedPairKey(pair.runID, pair.caseID))
+            await requestCaseSteps(pair.runID, pair.caseID)
+          }
+        } finally {
+          activeBatchWorkers--
+        }
+      })()
+    }
   }
 
   function requestBatchCaseSteps(
     pairs: readonly { readonly runID: string; readonly caseID: string }[]
   ) {
-    const pending = pairs.filter(
-      pair => !hydratedStepsByRun.get(pair.runID)?.has(pair.caseID)
-    )
-    if (pending.length === 0) return
-    const token = ++batchStepQueueToken
-    let nextIdx = 0
-    const concurrency = Math.min(6, pending.length)
-    const worker = async () => {
-      while (token === batchStepQueueToken && nextIdx < pending.length) {
-        const pair = pending[nextIdx++]!
-        await requestCaseSteps(pair.runID, pair.caseID)
+    for (const pair of pairs) {
+      if (isCaseStepsHydrated(pair.runID, pair.caseID)) continue
+      const key = encodedPairKey(pair.runID, pair.caseID)
+      if (stepHydrationReads.get(key)?.pending || queuedBatchKeys.has(key)) {
+        continue
       }
+      queuedBatchKeys.add(key)
+      pendingBatchPairs.push(pair)
     }
-    for (let i = 0; i < concurrency; i++) {
-      void worker()
-    }
+    if (pendingBatchPairs.length === 0) return
+    startBatchWorkers(batchStepQueueToken)
   }
 
   function fetchRunView(
@@ -998,7 +1104,9 @@
       },
       {
         onError: () => {
-          displayedCase = null
+          if (displayedCase && displayedCase.key !== target.key) {
+            displayedCase = null
+          }
         },
       }
     )
@@ -1012,10 +1120,24 @@
       },
       {
         onError: () => {
-          displayedStep = null
+          if (displayedStep && displayedStep.key !== target.key) {
+            displayedStep = null
+          }
         },
       }
     )
+  }
+
+  function retryDetail() {
+    const stepTarget = activeStepTarget
+    if (stepTarget) {
+      void loadStepDetail(stepTarget)
+      return
+    }
+    const caseTarget = activeCaseTarget
+    if (caseTarget) {
+      void loadCaseDetail(caseTarget)
+    }
   }
 
   async function refreshWorkspace(): Promise<void> {
@@ -1596,6 +1718,7 @@
           {hydratedStepPayloads}
           onRequestStepDetail={requestStepDetail}
           onConsumeStepJump={consumeStepJump}
+          onRetry={retryDetail}
         />
       {:else}
         <EvalCompareDetails
@@ -1611,6 +1734,7 @@
           {hydratedStepPayloads}
           onRequestStepDetail={requestStepDetail}
           onConsumeStepJump={consumeStepJump}
+          onRetry={retryDetail}
         />
       {/if}
     {:else}
@@ -1625,6 +1749,7 @@
         {hydratedStepPayloads}
         onRequestStepDetail={requestStepDetail}
         onConsumeStepJump={consumeStepJump}
+        onRetry={retryDetail}
       />
     {/if}
   {/snippet}

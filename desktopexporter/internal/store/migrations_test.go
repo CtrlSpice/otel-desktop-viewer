@@ -1108,3 +1108,74 @@ func TestMigration030IntermediateTargetDefersFinalDDLAndRecoversMidReclaim(t *te
 	}))
 	require.NoError(t, resumed.Close())
 }
+
+func TestMigration030PreserveInsertionOrderAndByteBoundedTextBatch(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "v29_order_and_bytes.db")
+	s := newFileStore(t, path)
+	require.NoError(t, s.Close())
+
+	db := openMigrationDB(t, path)
+	defer db.Close()
+	rewindEvalStepsToV29(t, db)
+	rewindCatalogueAndTokenIndexToV29(t, db)
+	_, err := db.Exec(`
+		insert into search_values (identity, kind, value) values
+			('b-1', 'string', 'alpha_first_value'),
+			('b-2', 'string', 'beta_second_value_padding_beyond_thirty_two_bytes'),
+			('b-3', 'string', 'gamma_third'),
+			('b-4', 'string', 'delta_fourth_value');
+		update schema_meta set version = 29;
+	`)
+	require.NoError(t, err)
+
+	conn, err := db.Conn(t.Context())
+	require.NoError(t, err)
+	defer conn.Close()
+
+	// Exercise backfillSearchValueTokens030 directly with a tight byte cap (32 B) to verify cursor resumption.
+	var seenBatches [][]string
+	require.NoError(t, conn.Raw(func(dc any) error {
+		return backfillSearchValueTokens030(t.Context(), dc.(driver.Conn), 32, func(batch []string) error {
+			cp := append([]string(nil), batch...)
+			seenBatches = append(seenBatches, cp)
+			return nil
+		})
+	}))
+	var seenFlat []string
+	for _, b := range seenBatches {
+		seenFlat = append(seenFlat, b...)
+	}
+	require.Greater(t, len(seenBatches), 1, "byte cap must split values across multiple sub-batches")
+	require.Equal(t, []string{
+		"alpha_first_value",
+		"beta_second_value_padding_beyond_thirty_two_bytes",
+		"gamma_third",
+		"delta_fourth_value",
+	}, seenFlat)
+
+	// Verify preserve_insertion_order stays false through Migration 030 reclamation into vNext and resets afterward.
+	shipped, err := schema.Migrations()
+	require.NoError(t, err)
+	vNext := schema.Version + 1
+	multiChain := append([]schema.Migration{}, shipped...)
+	multiChain = append(multiChain, schema.Migration{
+		Version: vNext,
+		Name:    "031_record_insertion_order.sql",
+		SQL:     `create table mig31_order as select current_setting('preserve_insertion_order') as val;`,
+	})
+	pending, err := schema.Plan(29, vNext, multiChain)
+	require.NoError(t, err)
+	ddl := append(queries.Types(), queries.Tables()...)
+	ddl = append(ddl, queries.Indexes()...)
+	ddl = append(ddl, queries.Macros()...)
+	require.NoError(t, sqlfunctions.Register(t.Context(), db))
+	require.NoError(t, applySchema(t.Context(), db, 29, vNext, pending, ddl))
+
+	var duringMig31 bool
+	require.NoError(t, db.QueryRow(`select val from mig31_order`).Scan(&duringMig31))
+	require.False(t, duringMig31, "preserve_insertion_order must stay false after backfillTokenPostings030 until applySchema finishes")
+
+	var afterApply bool
+	require.NoError(t, db.QueryRow(`select current_setting('preserve_insertion_order')`).Scan(&afterApply))
+	require.True(t, afterApply, "applySchema must reset preserve_insertion_order after migrations complete")
+}

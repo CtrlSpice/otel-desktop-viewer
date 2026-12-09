@@ -1402,3 +1402,260 @@ func TestSecurityAndCorrectnessRegressions(t *testing.T) {
 		assert.Equal(t, 2, queryCount(t, st, `select count(*) from eval_experiments where config is not null and metadata is not null and cost is null`))
 	})
 }
+
+func TestPromptfooLargePromptIdxAndAssertionFailureClassification(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	t.Run("promptIdx above MaxInt64 never wraps negative or panics", func(t *testing.T) {
+		t.Parallel()
+		st := newEvalTestStore(t)
+
+		rawDoc, err := evals.DecodeJSONValue([]byte(`{
+			"evalId": "pf-uint64-idx",
+			"prompts": [
+				{"id": "p-alpha", "label": "alpha", "provider": "openai:gpt-4o"}
+			],
+			"results": {
+				"version": 3,
+				"results": [
+					{
+						"id": "r-max-u64",
+						"promptIdx": 18446744073709551615,
+						"promptId": "p-alpha",
+						"testIdx": 0,
+						"vars": {"q": "hi"},
+						"response": {"output": "hello"},
+						"success": true
+					},
+					{
+						"id": "r-high-u64-no-id",
+						"promptIdx": 9223372036854775808,
+						"testIdx": 1,
+						"provider": {"id": "openai:gpt-4o"},
+						"vars": {"q": "bye"},
+						"response": {"output": "goodbye"},
+						"success": true
+					}
+				]
+			}
+		}`))
+		require.NoError(t, err)
+
+		batches, err := evals.MapPromptfooDocument(rawDoc, "pf-uint64", nil, 1_700_000_000_000_000_000)
+		require.NoError(t, err)
+		require.Len(t, batches, 2)
+
+		// Also verify empty prompts slice does not panic with promptIdx > MaxInt64.
+		emptyPromptDoc, err := evals.DecodeJSONValue([]byte(`{
+			"evalId": "pf-uint64-empty-prompts",
+			"results": [{
+				"id": "r-empty",
+				"promptIdx": 18446744073709551615,
+				"provider": "openai:gpt-4o",
+				"vars": {"q": "ok"},
+				"response": {"output": "ok"},
+				"success": true
+			}]
+		}`))
+		require.NoError(t, err)
+		emptyBatches, err := evals.MapPromptfooDocument(emptyPromptDoc, "pf-uint64-empty", nil, 1_700_000_000_000_000_000)
+		require.NoError(t, err)
+		require.Len(t, emptyBatches, 1)
+
+		for _, b := range batches {
+			_, inErr := evals.IngestExperiment(ctx, st, b, nil)
+			require.NoError(t, inErr)
+		}
+		assert.Equal(t, 2, queryCount(t, st, `select count(*) from eval_results`))
+	})
+
+	t.Run("Promptfoo failureReason 1 assertion mismatch stays failed without inflating error count", func(t *testing.T) {
+		t.Parallel()
+		st := newEvalTestStore(t)
+
+		p := filepath.Join(t.TempDir(), "promptfoo-assert-fail.json")
+		require.NoError(t, os.WriteFile(p, []byte(`{
+			"evalId": "pf-assert-vs-err",
+			"config": {"description": "Assertion Error Split"},
+			"results": {
+				"version": 3,
+				"results": [
+					{
+						"id": "assert-no-reason",
+						"testIdx": 0,
+						"provider": {"id": "openai:gpt-4o"},
+						"vars": {"q": "capital of France"},
+						"response": {"output": "Lyon"},
+						"error": "Expected output to contain Paris",
+						"failureReason": 1,
+						"success": false,
+						"score": 0,
+						"gradingResult": {"pass": false, "score": 0}
+					},
+					{
+						"id": "assert-with-reason",
+						"testIdx": 1,
+						"provider": {"id": "openai:gpt-4o"},
+						"vars": {"q": "2+2"},
+						"response": {"output": "5"},
+						"error": "Assertion mismatch: expected 4",
+						"failureReason": 1,
+						"success": false,
+						"score": 0,
+						"gradingResult": {"pass": false, "score": 0, "reason": "Wrong sum"}
+					},
+					{
+						"id": "assert-no-grade",
+						"testIdx": 2,
+						"provider": {"id": "openai:gpt-4o"},
+						"vars": {"q": "3+3"},
+						"response": {"output": "7"},
+						"error": "Expected 6",
+						"failureReason": 1
+					},
+					{
+						"id": "exec-error",
+						"testIdx": 3,
+						"provider": {"id": "openai:gpt-4o"},
+						"vars": {"q": "4+4"},
+						"error": "HTTP 500 upstream timeout",
+						"failureReason": 2,
+						"success": false
+					}
+				]
+			}
+		}`), 0o600))
+
+		sum, err := evals.ImportPath(ctx, st, p, nil, evals.ImportOptions{})
+		require.NoError(t, err)
+		assert.Equal(t, 1, sum.Experiments)
+		assert.Equal(t, 4, sum.WrittenResults)
+
+		runs, err := evals.ListRuns(ctx, st, evals.ListRunsOptions{})
+		require.NoError(t, err)
+		require.Len(t, runs, 1)
+		assert.True(t, runs[0].HasError, "exec-error row should still set HasError")
+
+		detail, err := evals.GetRun(ctx, st, runs[0].ID)
+		require.NoError(t, err)
+		byResultID := map[string]evals.ResultDetail{}
+		for _, c := range detail.Cases {
+			for _, r := range c.Results {
+				if r.SourceResultID != nil {
+					byResultID[*r.SourceResultID] = r
+				}
+			}
+		}
+
+		rNoReason := byResultID["assert-no-reason"]
+		require.NotNil(t, rNoReason.Status)
+		assert.Equal(t, "failed", *rNoReason.Status)
+		assert.False(t, rNoReason.HasError)
+		assert.Nil(t, rNoReason.ErrorMessage)
+		require.Len(t, rNoReason.Grades, 1)
+		require.NotNil(t, rNoReason.Grades[0].Explanation)
+		assert.Equal(t, "Expected output to contain Paris", *rNoReason.Grades[0].Explanation)
+
+		rWithReason := byResultID["assert-with-reason"]
+		require.NotNil(t, rWithReason.Status)
+		assert.Equal(t, "failed", *rWithReason.Status)
+		assert.False(t, rWithReason.HasError)
+		assert.Nil(t, rWithReason.ErrorMessage)
+		require.Len(t, rWithReason.Grades, 1)
+		require.NotNil(t, rWithReason.Grades[0].Explanation)
+		assert.Equal(t, "Wrong sum", *rWithReason.Grades[0].Explanation)
+		assert.Contains(t, string(rWithReason.Extras), "Assertion mismatch: expected 4")
+
+		rNoGrade := byResultID["assert-no-grade"]
+		require.NotNil(t, rNoGrade.Status)
+		assert.Equal(t, "failed", *rNoGrade.Status)
+		assert.False(t, rNoGrade.HasError)
+		assert.Nil(t, rNoGrade.ErrorMessage)
+		assert.Contains(t, string(rNoGrade.Extras), "Expected 6")
+
+		rExecErr := byResultID["exec-error"]
+		require.NotNil(t, rExecErr.Status)
+		assert.Equal(t, "error", *rExecErr.Status)
+		assert.True(t, rExecErr.HasError)
+		require.NotNil(t, rExecErr.ErrorMessage)
+		assert.Equal(t, "HTTP 500 upstream timeout", *rExecErr.ErrorMessage)
+
+		// Verify SearchRunSummariesJSON counts only exec-error (errorCount == 1), not the 3 assertion failures.
+		require.NoError(t, st.WithDBRead(func(db *sql.DB) error {
+			raw, qErr := evals.SearchRunSummariesJSON(ctx, db, evals.SearchRunSummariesOptions{})
+			require.NoError(t, qErr)
+			var summaries []map[string]any
+			require.NoError(t, json.Unmarshal(raw, &summaries))
+			require.Len(t, summaries, 1)
+			assert.EqualValues(t, 1, summaries[0]["errorCount"])
+			assert.EqualValues(t, 4, summaries[0]["failedCount"])
+			return nil
+		}))
+	})
+}
+
+func TestInspectMapperSaturatingUint64Additions(t *testing.T) {
+	t.Parallel()
+
+	doc, err := evals.DecodeJSONValue([]byte(fmt.Sprintf(`{
+		"version": 2,
+		"eval": {"eval_id": "ins-sat-1", "task": "sat-task", "model": "openai/gpt-4.1"},
+		"stats": {
+			"model_usage": {
+				"model-a": {"input_tokens": %d, "output_tokens": %d, "total_tokens": %d},
+				"model-b": {"input_tokens": 100, "output_tokens": 200, "total_tokens": 300}
+			}
+		},
+		"samples": [
+			{
+				"id": 1,
+				"epoch": 1,
+				"input": "hello",
+				"output": {"completion": "world"},
+				"model_usage": {
+					"model-a": {"input_tokens": %d, "output_tokens": %d, "total_tokens": %d},
+					"model-b": {"input_tokens": 50, "output_tokens": 50, "total_tokens": 100}
+				},
+				"events": [
+					{
+						"event": "model",
+						"model": "openai/gpt-4.1",
+						"timestamp": %d,
+						"working_time": 10.0,
+						"output": {"completion": "world"}
+					}
+				]
+			}
+		]
+	}`, uint64(math.MaxUint64-5), uint64(math.MaxUint64-5), uint64(math.MaxUint64-5),
+		uint64(math.MaxUint64-5), uint64(math.MaxUint64-5), uint64(math.MaxUint64-5),
+		uint64(math.MaxUint64-100))))
+	require.NoError(t, err)
+
+	batch, err := evals.MapInspectDocument(doc, "sat", nil, 1_700_000_000_000_000_000)
+	require.NoError(t, err)
+
+	require.NotNil(t, batch.InputTokens)
+	require.NotNil(t, batch.OutputTokens)
+	require.NotNil(t, batch.TotalTokens)
+	assert.Equal(t, uint64(math.MaxUint64), *batch.InputTokens)
+	assert.Equal(t, uint64(math.MaxUint64), *batch.OutputTokens)
+	assert.Equal(t, uint64(math.MaxUint64), *batch.TotalTokens)
+
+	require.Len(t, batch.Results, 1)
+	res := batch.Results[0]
+	require.NotNil(t, res.InputTokens)
+	require.NotNil(t, res.OutputTokens)
+	require.NotNil(t, res.TotalTokens)
+	assert.Equal(t, uint64(math.MaxUint64), *res.InputTokens)
+	assert.Equal(t, uint64(math.MaxUint64), *res.OutputTokens)
+	assert.Equal(t, uint64(math.MaxUint64), *res.TotalTokens)
+
+	require.Len(t, res.Steps, 1)
+	step := res.Steps[0]
+	require.NotNil(t, step.StartTime)
+	require.NotNil(t, step.EndTime)
+	assert.Equal(t, uint64(math.MaxUint64), *step.EndTime)
+	assert.GreaterOrEqual(t, *step.EndTime, *step.StartTime)
+}

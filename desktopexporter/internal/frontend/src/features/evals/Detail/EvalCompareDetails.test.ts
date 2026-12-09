@@ -981,6 +981,24 @@ describe('EvalCompareDetails', () => {
       expect(onConsumeStepJump).toHaveBeenCalledTimes(1)
       expect(onConsumeStepJump).toHaveBeenCalledWith(7)
     })
+
+    // Transient refresh errors render inline alert + Retry while preserving the displayed comparison.
+    const onRetry = vi.fn()
+    await view.rerender({
+      component: EvalCompareDetails,
+      componentProps: {
+        model,
+        row: model.rows[1],
+        runColors: colors,
+        error: 'Could not refresh comparison details.',
+        onRetry,
+      },
+    })
+    const alert = screen.getByRole('alert')
+    expect(alert.textContent).toContain('Could not refresh comparison details.')
+    expect(screen.getByText('other-case')).toBeVisible()
+    await fireEvent.click(within(alert).getByRole('button', { name: 'Retry' }))
+    expect(onRetry).toHaveBeenCalledOnce()
     view.unmount()
   })
 })

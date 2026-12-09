@@ -586,8 +586,9 @@ func TestGetRunViewMatchedQueryJSONAndArrow(t *testing.T) {
 				SourceResultID: ptr("res-one"),
 				Status:         ptr("passed"),
 				Output:         evals.MapValue(map[string]evals.Value{"answer": evals.StringValue("pool leaked")}),
+				Extras:         evals.MapValue(map[string]evals.Value{"resTag": evals.StringValue("res-only")}),
 				Grades: []evals.GradeInput{
-					{Name: ptr("accuracy"), Passed: ptr(true), Score: ptr(1.0)},
+					{Name: ptr("accuracy"), Passed: ptr(true), Score: ptr(1.0), Extras: evals.MapValue(map[string]evals.Value{"gradeTag": evals.StringValue("grade-only")})},
 					{Name: ptr("safety"), Passed: ptr(false), Score: ptr(0.0)},
 				},
 				Steps: []evals.StepInput{
@@ -597,8 +598,9 @@ func TestGetRunViewMatchedQueryJSONAndArrow(t *testing.T) {
 						Kind:         ptr("tool"),
 						Name:         ptr("search_traces"),
 						Status:       ptr("ok"),
-						Input:        evals.MapValue(map[string]evals.Value{"service": evals.StringValue("checkout")}),
+						Input:        evals.MapValue(map[string]evals.Value{"service": evals.StringValue("checkout"), "stepPrompt": evals.StringValue("step-input-val")}),
 						Output:       evals.StringValue("checking logs"),
+						Extras:       evals.MapValue(map[string]evals.Value{"stepTag": evals.StringValue("step-only")}),
 					},
 				},
 			},
@@ -811,6 +813,62 @@ func TestGetRunViewMatchedQueryJSONAndArrow(t *testing.T) {
 				},
 			}), "field=%s phrase=%s", tc.field, tc.phrase)
 		}
+
+		// Unscoped dynamic document paths across case, result, grade, and step owners in GetRunView.
+		for _, tc := range []struct {
+			path []any
+			val  string
+			want map[string]bool
+		}{
+			{path: []any{"input", "stepPrompt"}, val: "step-input-val", want: map[string]bool{"case-one": true, "case-two": false}},
+			{path: []any{"output", "answer"}, val: "pool leaked", want: map[string]bool{"case-one": true, "case-two": false}},
+			{path: []any{"metadata", "service"}, val: "checkout", want: map[string]bool{"case-one": true, "case-two": false}},
+			{path: []any{"extras", "resTag"}, val: "res-only", want: map[string]bool{"case-one": true, "case-two": false}},
+			{path: []any{"extras", "gradeTag"}, val: "grade-only", want: map[string]bool{"case-one": true, "case-two": false}},
+			{path: []any{"extras", "stepTag"}, val: "step-only", want: map[string]bool{"case-one": true, "case-two": false}},
+		} {
+			assert.Equal(t, tc.want, readMatchedMap(map[string]any{
+				"type": "condition",
+				"query": map[string]any{
+					"field":         map[string]any{"searchScope": "field", "owner": "", "path": tc.path, "type": "string"},
+					"fieldOperator": "=",
+					"value":         tc.val,
+				},
+			}), "unscoped path=%v", tc.path)
+		}
+
+		// Compound AND with unscoped step payload path plus text verifies role scoping cleanly.
+		assert.Equal(t, map[string]bool{"case-one": true, "case-two": false}, readMatchedMap(map[string]any{
+			"type": "group",
+			"group": map[string]any{
+				"logicalOperator": "AND",
+				"children": []any{
+					map[string]any{
+						"type": "condition",
+						"query": map[string]any{
+							"field":         map[string]any{"searchScope": "field", "owner": "", "path": []any{"input", "stepPrompt"}, "type": "string"},
+							"fieldOperator": "=",
+							"value":         "step-input-val",
+						},
+					},
+					map[string]any{
+						"type":  "text",
+						"query": map[string]any{"fieldOperator": "CONTAINS", "value": `"checking logs"`},
+					},
+				},
+			},
+		}))
+
+		// Unscoped dynamic field with invalid regex returns ErrInvalidEvalQuery.
+		_, badUnscopedErr := evals.GetRunViewJSON(ctx, db, runID, map[string]any{
+			"type": "condition",
+			"query": map[string]any{
+				"field":         map[string]any{"searchScope": "field", "owner": "", "path": []any{"input", "stepPrompt"}, "type": "string"},
+				"fieldOperator": "REGEXP",
+				"value":         "[",
+			},
+		})
+		require.ErrorIs(t, badUnscopedErr, evals.ErrInvalidEvalQuery)
 
 		// Zero matching cases keeps all cases in view with matched=false.
 		assert.Equal(t, map[string]bool{"case-one": false, "case-two": false}, readMatchedMap(map[string]any{

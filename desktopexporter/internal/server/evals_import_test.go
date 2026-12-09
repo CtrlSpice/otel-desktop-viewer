@@ -255,3 +255,39 @@ func TestEvalsImportHandlerSpoolFailureReturnsGeneric500(t *testing.T) {
 	assert.Contains(t, w.Body.String(), "Could not prepare import workspace")
 	assert.NotContains(t, w.Body.String(), notADir)
 }
+
+func TestEvalsImportMultipartModeFileWithSubdirectoryPath(t *testing.T) {
+	t.Parallel()
+	st, ctx := storetest.New(t)
+	srv, err := NewServer("localhost:0", 0, st, zap.NewNop(), nil)
+	require.NoError(t, err)
+
+	var body bytes.Buffer
+	mw := multipart.NewWriter(&body)
+	require.NoError(t, mw.WriteField("mode", "file"))
+	require.NoError(t, mw.WriteField("path", "sub/sample.json"))
+	fw, err := mw.CreateFormFile("file", "sample.json")
+	require.NoError(t, err)
+	_, err = fw.Write([]byte(`{"input":"2+2","output":"4","score":1.0,"passed":true}`))
+	require.NoError(t, err)
+	require.NoError(t, mw.Close())
+
+	req := httptest.NewRequest(http.MethodPost, "/api/evals/import", bytes.NewReader(body.Bytes()))
+	req.Host = "localhost:8000"
+	req.Header.Set("Content-Type", mw.FormDataContentType())
+	w := httptest.NewRecorder()
+	srv.server.Handler.ServeHTTP(w, req)
+
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	var reply evalImportResponse
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &reply))
+	assert.Equal(t, "generic_json", reply.Format)
+	assert.Equal(t, 1, reply.Experiments)
+	assert.Equal(t, 1, reply.WrittenResults)
+
+	var expCount int
+	require.NoError(t, st.WithDBRead(func(db *sql.DB) error {
+		return db.QueryRowContext(ctx, `select count(*) from eval_experiments`).Scan(&expCount)
+	}))
+	assert.Equal(t, 1, expCount)
+}

@@ -60,7 +60,83 @@ func streamInspectArchive(
 		mergeInspectReductionsMetadata(&baseHeader, redVal)
 	}
 
+	postHeaderReadBytes := archive.totalReadBytes
 	sampleEntries := archive.listPrefix("samples/")
+	summaryEntries := archive.listPrefix("_journal/summaries/")
+	hasSummariesFile := archive.hasEntry("summaries.json")
+
+	// Validate all sample and summary entries within byte/attachment budgets before emitting any chunks to DuckDB.
+	valBudget := maxArchiveAttachmentExpBytes
+	for _, entryName := range sampleEntries {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if !strings.HasSuffix(strings.ToLower(entryName), ".json") {
+			continue
+		}
+		rawSample, readErr := archive.readEntry(entryName)
+		if readErr != nil {
+			return readErr
+		}
+		sampleVal, decErr := DecodeJSONValue(rawSample)
+		if decErr == nil && sampleVal.Kind() == KindMap {
+			_, _, attErr := resolveInspectSampleAttachments(sampleVal, nil, nil, &valBudget)
+			if attErr != nil && valBudget < 0 {
+				return fmt.Errorf("%w: %w", ErrInvalidContainer, attErr)
+			}
+		}
+	}
+
+	validateSummaryBytes := func(raw []byte, label string) error {
+		val, decErr := DecodeJSONValue(raw)
+		if decErr != nil {
+			return fmt.Errorf("%w: invalid Inspect %s: %w", ErrInvalidContainer, label, decErr)
+		}
+		items, ok := val.AsArray()
+		if !ok {
+			return nil
+		}
+		for _, item := range items {
+			if item.Kind() != KindMap {
+				continue
+			}
+			_, _, attErr := resolveInspectSampleAttachments(item, nil, nil, &valBudget)
+			if attErr != nil && valBudget < 0 {
+				return fmt.Errorf("%w: %w", ErrInvalidContainer, attErr)
+			}
+		}
+		return nil
+	}
+
+	if hasSummariesFile {
+		sumBytes, sumErr := archive.readEntry("summaries.json")
+		if sumErr != nil && !errors.Is(sumErr, fs.ErrNotExist) {
+			return sumErr
+		}
+		if len(sumBytes) > 0 {
+			if err := validateSummaryBytes(sumBytes, "summaries.json"); err != nil {
+				return err
+			}
+		}
+	} else {
+		for _, jEntry := range summaryEntries {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			if !strings.HasSuffix(strings.ToLower(jEntry), ".json") {
+				continue
+			}
+			sumBytes, sumErr := archive.readEntry(jEntry)
+			if sumErr != nil {
+				return sumErr
+			}
+			if err := validateSummaryBytes(sumBytes, jEntry); err != nil {
+				return err
+			}
+		}
+	}
+
+	archive.totalReadBytes = postHeaderReadBytes
 	seenSampleKeys := map[string]bool{}
 	sentHeader := false
 	buf := make([]ResultInput, 0, MaxResultsPerRecord)
@@ -174,7 +250,7 @@ func streamInspectArchive(
 		return nil
 	}
 
-	if archive.hasEntry("summaries.json") {
+	if hasSummariesFile {
 		sumBytes, sumErr := archive.readEntry("summaries.json")
 		if sumErr != nil && !errors.Is(sumErr, fs.ErrNotExist) {
 			return sumErr
@@ -185,7 +261,7 @@ func streamInspectArchive(
 			}
 		}
 	} else {
-		for _, jEntry := range archive.listPrefix("_journal/summaries/") {
+		for _, jEntry := range summaryEntries {
 			if !strings.HasSuffix(strings.ToLower(jEntry), ".json") {
 				continue
 			}

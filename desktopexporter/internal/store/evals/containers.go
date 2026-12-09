@@ -747,6 +747,9 @@ func streamHarborJob(
 			}
 			header.Trials = append(header.Trials, trial)
 		}
+		if len(header.Trials) == 1 && header.Trials[0].RowDecodeError != nil && !header.JobConfig.IsRecorded() && !header.JobResult.IsRecorded() {
+			return fmt.Errorf("%w: %w", ErrInvalidContainer, header.Trials[0].RowDecodeError)
+		}
 		batches, mapErr := MapHarborBundle(header, sourcePath)
 		if mapErr != nil {
 			return mapErr
@@ -775,13 +778,16 @@ func streamHarborJob(
 		obs          uint64
 		start        *uint64
 		end          *uint64
+		origIdx      int
+		probeErr     error
 	}
 
 	var groupOrder []harborGroupKey
 	grouped := map[harborGroupKey][]trialProbe{}
+	var failedProbes []trialProbe
 
 	// Probe trial metadata without retaining decoded Value trees across trials.
-	for _, relDir := range job.trialRelDirs {
+	for idx, relDir := range job.trialRelDirs {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
@@ -822,14 +828,13 @@ func streamHarborJob(
 			if errors.Is(probeErr, errHarborBudgetExceeded) {
 				return probeErr
 			}
-			key := harborGroupKey{agent: jobDefaultAgent, model: jobDefaultModel}
-			if len(groupOrder) > 0 {
-				key = groupOrder[0]
-			}
-			if _, exists := grouped[key]; !exists {
-				groupOrder = append(groupOrder, key)
-			}
-			grouped[key] = append(grouped[key], trialProbe{relDir: relDir, relWithinJob: relWithinJob, group: key, obs: obs})
+			failedProbes = append(failedProbes, trialProbe{
+				relDir:       relDir,
+				relWithinJob: relWithinJob,
+				obs:          obs,
+				origIdx:      idx,
+				probeErr:     probeErr,
+			})
 			continue
 		}
 
@@ -842,6 +847,9 @@ func streamHarborJob(
 						if errors.Is(rErr, errHarborBudgetExceeded) {
 							return rErr
 						}
+						if agent == "" && model == "" {
+							probeErr = rErr
+						}
 					} else {
 						trajVal = val
 						if ts := modTimeNanos(info.ModTime()); ts > obs {
@@ -850,6 +858,16 @@ func streamHarborJob(
 					}
 					break
 				}
+			}
+			if probeErr != nil {
+				failedProbes = append(failedProbes, trialProbe{
+					relDir:       relDir,
+					relWithinJob: relWithinJob,
+					obs:          obs,
+					origIdx:      idx,
+					probeErr:     probeErr,
+				})
+				continue
 			}
 			if agent == "" || model == "" {
 				agent, model = extractHarborAgentModel(resVal, cfgVal, trajVal)
@@ -882,7 +900,23 @@ func streamHarborJob(
 			obs:          obs,
 			start:        start,
 			end:          end,
+			origIdx:      idx,
 		})
+	}
+
+	if len(failedProbes) > 0 {
+		if len(groupOrder) == 1 {
+			onlyKey := groupOrder[0]
+			for _, fp := range failedProbes {
+				fp.group = onlyKey
+				grouped[onlyKey] = append(grouped[onlyKey], fp)
+			}
+			sort.Slice(grouped[onlyKey], func(i, j int) bool {
+				return grouped[onlyKey][i].origIdx < grouped[onlyKey][j].origIdx
+			})
+		} else {
+			return fmt.Errorf("%w: %w", ErrInvalidContainer, failedProbes[0].probeErr)
+		}
 	}
 
 	if evaluation == "" {
@@ -1502,6 +1536,24 @@ func arrowFieldValueAt(field arrow.Field, col arrow.Array, idx int) (Value, erro
 	if extName, ok := field.Metadata.GetValue("ARROW:extension:name"); ok && extName == "arrow.parquet.variant" {
 		return decodeArrowVariantCell(col, idx)
 	}
+	durCol := col
+	durIdx := idx
+	if dict, isDict := col.(*array.Dictionary); isDict {
+		durCol = dict.Dictionary()
+		durIdx = dict.GetValueIndex(idx)
+	}
+	if durArr, ok := durCol.(*array.Duration); ok && !durCol.IsNull(durIdx) {
+		dt, hasDT := durArr.DataType().(*arrow.DurationType)
+		if hasDT {
+			raw := int64(durArr.Value(durIdx))
+			switch field.Name {
+			case "duration_ms", "latency_ms":
+				return arrowDurationScaledValue(raw, dt.Unit, arrow.Millisecond)
+			case "duration_s", "duration_sec":
+				return arrowDurationScaledValue(raw, dt.Unit, arrow.Second)
+			}
+		}
+	}
 	return arrowValueAt(col, idx)
 }
 
@@ -1652,7 +1704,11 @@ func arrowValueAt(col arrow.Array, idx int) (Value, error) {
 		}
 		return StringValue(toTime(arr.Value(idx)).UTC().Format(time.RFC3339Nano)), nil
 	case *array.Duration:
-		return Int64Value(int64(arr.Value(idx))), nil
+		dt, ok := arr.DataType().(*arrow.DurationType)
+		if !ok {
+			return Int64Value(int64(arr.Value(idx))), nil
+		}
+		return arrowDurationToNanosValue(int64(arr.Value(idx)), dt.Unit)
 	case *array.List:
 		start, end := arr.ValueOffsets(idx)
 		return arrowSliceValues(arr.ListValues(), int(start), int(end))
@@ -1715,6 +1771,77 @@ func arrowSliceValues(values arrow.Array, start, end int) (Value, error) {
 		items = append(items, v)
 	}
 	return ArrayValue(items...), nil
+}
+
+func arrowDurationUnitNanos(unit arrow.TimeUnit) (int64, error) {
+	switch unit {
+	case arrow.Second:
+		return 1_000_000_000, nil
+	case arrow.Millisecond:
+		return 1_000_000, nil
+	case arrow.Microsecond:
+		return 1_000, nil
+	case arrow.Nanosecond:
+		return 1, nil
+	default:
+		return 0, fmt.Errorf("unsupported Arrow duration unit %v", unit)
+	}
+}
+
+func arrowDurationToNanosValue(raw int64, unit arrow.TimeUnit) (Value, error) {
+	mult, err := arrowDurationUnitNanos(unit)
+	if err != nil {
+		return Unrecorded(), err
+	}
+	if mult == 1 {
+		return Int64Value(raw), nil
+	}
+	if raw >= 0 {
+		u := uint64(raw)
+		um := uint64(mult)
+		if u > math.MaxUint64/um {
+			return Unrecorded(), fmt.Errorf("duration %d (%s) overflows uint64 nanoseconds", raw, unit)
+		}
+		return Uint64Value(u * um), nil
+	}
+	if raw < math.MinInt64/mult {
+		return Unrecorded(), fmt.Errorf("duration %d (%s) overflows int64 nanoseconds", raw, unit)
+	}
+	return Int64Value(raw * mult), nil
+}
+
+func arrowDurationScaledValue(raw int64, fromUnit, toUnit arrow.TimeUnit) (Value, error) {
+	fromNanos, err := arrowDurationUnitNanos(fromUnit)
+	if err != nil {
+		return Unrecorded(), err
+	}
+	toNanos, err := arrowDurationUnitNanos(toUnit)
+	if err != nil {
+		return Unrecorded(), err
+	}
+	if fromNanos == toNanos {
+		return Int64Value(raw), nil
+	}
+	if fromNanos > toNanos {
+		factor := fromNanos / toNanos
+		if raw >= 0 {
+			u := uint64(raw)
+			uf := uint64(factor)
+			if u > math.MaxUint64/uf {
+				return Unrecorded(), fmt.Errorf("duration %d (%s) overflows uint64 %s", raw, fromUnit, toUnit)
+			}
+			return Uint64Value(u * uf), nil
+		}
+		if raw < math.MinInt64/factor {
+			return Unrecorded(), fmt.Errorf("duration %d (%s) overflows int64 %s", raw, fromUnit, toUnit)
+		}
+		return Int64Value(raw * factor), nil
+	}
+	divisor := toNanos / fromNanos
+	if raw%divisor == 0 {
+		return Int64Value(raw / divisor), nil
+	}
+	return Float64Value(float64(raw) / float64(divisor)), nil
 }
 
 // streamJSONArrayElements streams top-level JSON array items in bounded chunks.

@@ -3,9 +3,12 @@
 package evals
 
 import (
+	"archive/zip"
 	"bytes"
 	"context"
+	"database/sql"
 	"encoding/binary"
+	"fmt"
 	"io"
 	"math"
 	"os"
@@ -14,6 +17,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store"
 	"github.com/apache/arrow-go/v18/arrow"
 	"github.com/apache/arrow-go/v18/arrow/array"
 	"github.com/apache/arrow-go/v18/arrow/memory"
@@ -21,8 +25,10 @@ import (
 	"github.com/apache/arrow-go/v18/parquet/compress"
 	"github.com/apache/arrow-go/v18/parquet/metadata"
 	"github.com/apache/arrow-go/v18/parquet/pqarrow"
+	"github.com/klauspost/compress/zstd"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.uber.org/zap"
 )
 
 func writeCompressedTestParquet(t *testing.T, rowCount int, payloadSize int) []byte {
@@ -472,4 +478,291 @@ func TestHarborDirectoryStreamingAndByteBudgetBounds(t *testing.T) {
 		return nil
 	})
 	require.ErrorIs(t, overBudgetErr, ErrInvalidContainer)
+}
+
+func TestParquetArrowDurationUnitsAndOverflowGuards(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	buildDurationFieldAndArray := func(t *testing.T, colName string, unit arrow.TimeUnit, val arrow.Duration) (arrow.Field, *array.Duration) {
+		t.Helper()
+		dt := &arrow.DurationType{Unit: unit}
+		bDur := array.NewDurationBuilder(memory.DefaultAllocator, dt)
+		defer bDur.Release()
+		bDur.Append(val)
+		arr := bDur.NewArray().(*array.Duration)
+		t.Cleanup(arr.Release)
+		return arrow.Field{Name: colName, Type: dt, Nullable: false}, arr
+	}
+
+	cases := []struct {
+		name     string
+		col      string
+		unit     arrow.TimeUnit
+		raw      arrow.Duration
+		wantNano uint64
+	}{
+		{name: "duration seconds", col: "duration", unit: arrow.Second, raw: 5, wantNano: 5_000_000_000},
+		{name: "duration milliseconds", col: "duration", unit: arrow.Millisecond, raw: 250, wantNano: 250_000_000},
+		{name: "duration microseconds", col: "duration", unit: arrow.Microsecond, raw: 750, wantNano: 750_000},
+		{name: "duration nanoseconds", col: "duration", unit: arrow.Nanosecond, raw: 999, wantNano: 999},
+		{name: "duration_ms no double scale", col: "duration_ms", unit: arrow.Millisecond, raw: 250, wantNano: 250_000_000},
+		{name: "duration_s no double scale", col: "duration_s", unit: arrow.Second, raw: 3, wantNano: 3_000_000_000},
+		{name: "duration_s from millisecond Arrow unit", col: "duration_s", unit: arrow.Millisecond, raw: 1500, wantNano: 1_500_000_000},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			st, err := store.NewStore(ctx, "", zap.NewNop())
+			require.NoError(t, err)
+			defer st.Close()
+
+			field, durArr := buildDurationFieldAndArray(t, tc.col, tc.unit, tc.raw)
+			durVal, err := arrowFieldValueAt(field, durArr, 0)
+			require.NoError(t, err)
+
+			// Verify raw arrowValueAt always converts *array.Duration to exact nanoseconds.
+			nsVal, err := arrowValueAt(durArr, 0)
+			require.NoError(t, err)
+			gotRawNS, ok := nsVal.AsUint64()
+			require.True(t, ok)
+			assert.Equal(t, tc.wantNano, gotRawNS)
+
+			// Feed through mapTabularValuesToBatches + IngestExperiment (same path as streamGenericParquet).
+			row := MapValue(map[string]Value{
+				"case_id": StringValue("c1"),
+				"input":   StringValue("q1"),
+				"output":  StringValue("a1"),
+				tc.col:    durVal,
+			})
+			batches := mapTabularValuesToBatches([]Value{row}, 0, tabularExpGroupKey{
+				evaluation: "dur-test",
+				name:       "dur-test",
+				source:     "parquet",
+			}, nil, 1_700_000_000_000_000_000)
+			require.Len(t, batches, 1)
+			_, err = IngestExperiment(ctx, st, batches[0], nil)
+			require.NoError(t, err)
+
+			require.NoError(t, st.WithDBRead(func(db *sql.DB) error {
+				var got uint64
+				require.NoError(t, db.QueryRowContext(ctx, `select duration from eval_results limit 1`).Scan(&got))
+				assert.Equal(t, tc.wantNano, got)
+				return nil
+			}))
+		})
+	}
+
+	t.Run("handles negative duration and rejects overflowing Arrow duration", func(t *testing.T) {
+		t.Parallel()
+		_, negArr := buildDurationFieldAndArray(t, "duration", arrow.Second, -5)
+		negVal, err := arrowValueAt(negArr, 0)
+		require.NoError(t, err)
+		negI64, ok := negVal.AsInt64()
+		require.True(t, ok)
+		assert.Equal(t, int64(-5_000_000_000), negI64)
+
+		overField, overArr := buildDurationFieldAndArray(t, "duration", arrow.Second, arrow.Duration(math.MaxInt64))
+		_, err = arrowFieldValueAt(overField, overArr, 0)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "overflows")
+	})
+}
+
+func TestHarborEarlyProbeErrorAndInspectLateArchiveRollback(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	t.Run("Harbor early probe error attaches to single real group and keeps SummaryGrades without phantom empty experiment", func(t *testing.T) {
+		t.Parallel()
+		st, err := store.NewStore(ctx, "", zap.NewNop())
+		require.NoError(t, err)
+		defer st.Close()
+
+		root := t.TempDir()
+		require.NoError(t, os.WriteFile(filepath.Join(root, "config.json"), []byte(`{
+			"job_id": "hb-early-probe-1",
+			"dataset_name": "swe-bench"
+		}`), 0o600))
+		require.NoError(t, os.WriteFile(filepath.Join(root, "result.json"), []byte(`{
+			"id": "hb-early-probe-1",
+			"n_total_trials": 2,
+			"stats": {"evals": {"main": {"n_trials": 2, "metrics": [{"mean": 0.5}]}}}
+		}`), 0o600))
+
+		// Alphabetically first trial fails probing (corrupt result.json); job header has no agent/model.
+		badTrial := filepath.Join(root, "a-bad-trial")
+		goodTrial := filepath.Join(root, "b-good-trial")
+		require.NoError(t, os.MkdirAll(badTrial, 0o700))
+		require.NoError(t, os.MkdirAll(goodTrial, 0o700))
+		require.NoError(t, os.WriteFile(filepath.Join(badTrial, "result.json"), []byte(`{"task_name": broken`), 0o600))
+		require.NoError(t, os.WriteFile(filepath.Join(goodTrial, "result.json"), []byte(`{
+			"task_name": "django-1",
+			"trial_name": "b-good-trial",
+			"agent_info": {"name": "codex", "model_info": {"name": "gpt-5"}},
+			"verifier_result": {"rewards": {"reward": 1.0}}
+		}`), 0o600))
+
+		sum, err := ImportPath(ctx, st, root, nil, ImportOptions{})
+		require.NoError(t, err)
+		assert.Equal(t, 1, sum.Experiments, "must not create a phantom empty experiment row")
+		assert.Equal(t, 1, sum.WrittenResults)
+		assert.Equal(t, 1, sum.RejectedResults)
+
+		runs, err := ListRuns(ctx, st, ListRunsOptions{})
+		require.NoError(t, err)
+		require.Len(t, runs, 1)
+		require.NotNil(t, runs[0].Agent)
+		assert.Equal(t, "codex", *runs[0].Agent)
+		require.NotNil(t, runs[0].Model)
+		assert.Equal(t, "gpt-5", *runs[0].Model)
+		assert.NotEmpty(t, runs[0].SummaryGrades, "SummaryGrades must be preserved on single real group")
+	})
+
+	t.Run("Harbor job with zero valid trials or multiple groups plus probeErr surfaces rejection without bogus empty experiment", func(t *testing.T) {
+		t.Parallel()
+
+		// Case 1: 0 valid trials.
+		stZero, err := store.NewStore(ctx, "", zap.NewNop())
+		require.NoError(t, err)
+		defer stZero.Close()
+
+		zeroRoot := t.TempDir()
+		for _, name := range []string{"t1", "t2"} {
+			td := filepath.Join(zeroRoot, name)
+			require.NoError(t, os.MkdirAll(td, 0o700))
+			require.NoError(t, os.WriteFile(filepath.Join(td, "result.json"), []byte(`{bad`), 0o600))
+		}
+		_, err = ImportPath(ctx, stZero, zeroRoot, nil, ImportOptions{})
+		require.ErrorIs(t, err, ErrInvalidContainer)
+		require.NoError(t, stZero.WithDBRead(func(db *sql.DB) error {
+			var expCount, rejCount int
+			require.NoError(t, db.QueryRowContext(ctx, `select count(*) from eval_experiments`).Scan(&expCount))
+			require.NoError(t, db.QueryRowContext(ctx, `select coalesce(sum(occurrences), 0)::integer from ingest_rejections where signal = 'evals'`).Scan(&rejCount))
+			assert.Zero(t, expCount)
+			assert.Equal(t, 1, rejCount)
+			return nil
+		}))
+
+		// Case 2: multiple real groups + unattributable probeErr.
+		stMulti, err := store.NewStore(ctx, "", zap.NewNop())
+		require.NoError(t, err)
+		defer stMulti.Close()
+
+		multiRoot := t.TempDir()
+		require.NoError(t, os.MkdirAll(filepath.Join(multiRoot, "a-bad"), 0o700))
+		require.NoError(t, os.WriteFile(filepath.Join(multiRoot, "a-bad", "result.json"), []byte(`{bad`), 0o600))
+		for _, pair := range []struct{ dir, agent, model string }{
+			{"b-codex", "codex", "gpt-5"},
+			{"c-claude", "claude", "claude-4"},
+		} {
+			td := filepath.Join(multiRoot, pair.dir)
+			require.NoError(t, os.MkdirAll(td, 0o700))
+			require.NoError(t, os.WriteFile(filepath.Join(td, "result.json"), []byte(fmt.Sprintf(`{
+				"task_name": "t",
+				"trial_name": "%s",
+				"agent_info": {"name": "%s", "model_info": {"name": "%s"}}
+			}`, pair.dir, pair.agent, pair.model)), 0o600))
+		}
+		_, err = ImportPath(ctx, stMulti, multiRoot, nil, ImportOptions{})
+		require.ErrorIs(t, err, ErrInvalidContainer)
+		require.NoError(t, stMulti.WithDBRead(func(db *sql.DB) error {
+			var expCount, rejCount int
+			require.NoError(t, db.QueryRowContext(ctx, `select count(*) from eval_experiments`).Scan(&expCount))
+			require.NoError(t, db.QueryRowContext(ctx, `select coalesce(sum(occurrences), 0)::integer from ingest_rejections where signal = 'evals'`).Scan(&rejCount))
+			assert.Zero(t, expCount)
+			assert.Equal(t, 1, rejCount)
+			return nil
+		}))
+	})
+
+	t.Run("Inspect archive with >512 samples and late corrupt summary or budget error leaves zero committed chunks", func(t *testing.T) {
+		t.Parallel()
+
+		buildLargeArchive := func(t *testing.T, summariesPayload []byte, extraHugeSample bool) string {
+			t.Helper()
+			var buf bytes.Buffer
+			zw := zip.NewWriter(&buf)
+			zw.RegisterCompressor(93, func(out io.Writer) (io.WriteCloser, error) {
+				return zstd.NewWriter(out)
+			})
+			hw, err := zw.CreateHeader(&zip.FileHeader{Name: "header.json", Method: 93})
+			require.NoError(t, err)
+			_, err = hw.Write([]byte(`{"version":2,"status":"success","eval":{"eval_id":"late-err-1","task":"late-task","model":"openai/gpt-4.1"}}`))
+			require.NoError(t, err)
+
+			// Emit 515 valid samples (> MaxResultsPerRecord=512) so single-pass streaming would commit chunk 0 before reaching summaries.json.
+			for idx := 1; idx <= 515; idx++ {
+				sw, sErr := zw.CreateHeader(&zip.FileHeader{
+					Name:   fmt.Sprintf("samples/%04d_epoch_1.json", idx),
+					Method: 93,
+				})
+				require.NoError(t, sErr)
+				_, sErr = fmt.Fprintf(sw, `{"id":%d,"epoch":1,"input":"q%d","output":{"completion":"a%d"}}`, idx, idx, idx)
+				require.NoError(t, sErr)
+			}
+
+			if extraHugeSample {
+				// 9 attachments x 30 MiB = 270 MiB > maxArchiveAttachmentExpBytes (256 MiB) on sample 516.
+				attStr := strings.Repeat("Z", 30<<20)
+				for k := range 9 {
+					sw, sErr := zw.CreateHeader(&zip.FileHeader{
+						Name:   fmt.Sprintf("samples/9%03d_epoch_1.json", k),
+						Method: 93,
+					})
+					require.NoError(t, sErr)
+					_, _ = sw.Write([]byte(`{"id":`))
+					_, _ = sw.Write([]byte(strconv.Itoa(1000 + k)))
+					_, _ = sw.Write([]byte(`,"epoch":1,"input":"attachment://big","attachments":{"big":"`))
+					_, _ = sw.Write([]byte(attStr))
+					_, _ = sw.Write([]byte(`"}}`))
+				}
+			}
+
+			if summariesPayload != nil {
+				smw, smErr := zw.CreateHeader(&zip.FileHeader{Name: "summaries.json", Method: 93})
+				require.NoError(t, smErr)
+				_, smErr = smw.Write(summariesPayload)
+				require.NoError(t, smErr)
+			}
+
+			require.NoError(t, zw.Close())
+			p := filepath.Join(t.TempDir(), "late-fail.eval")
+			require.NoError(t, os.WriteFile(p, buf.Bytes(), 0o600))
+			return p
+		}
+
+		// Subtest 1: corrupt trailing summaries.json after 515 valid samples.
+		stSum, err := store.NewStore(ctx, "", zap.NewNop())
+		require.NoError(t, err)
+		defer stSum.Close()
+
+		corruptSummaryArchive := buildLargeArchive(t, []byte(`[{corrupt-trailing-summary`), false)
+		_, err = ImportPath(ctx, stSum, corruptSummaryArchive, nil, ImportOptions{})
+		require.ErrorIs(t, err, ErrInvalidContainer)
+		require.NoError(t, stSum.WithDBRead(func(db *sql.DB) error {
+			var recCount, resCount int
+			require.NoError(t, db.QueryRowContext(ctx, `select count(*) from eval_records`).Scan(&recCount))
+			require.NoError(t, db.QueryRowContext(ctx, `select count(*) from eval_results`).Scan(&resCount))
+			assert.Zero(t, recCount, "no half-committed eval_records allowed on late archive error")
+			assert.Zero(t, resCount, "no half-committed eval_results allowed on late archive error")
+			return nil
+		}))
+
+		// Subtest 2: attachment expansion budget overflow after 515 valid samples.
+		stBudget, err := store.NewStore(ctx, "", zap.NewNop())
+		require.NoError(t, err)
+		defer stBudget.Close()
+
+		budgetArchive := buildLargeArchive(t, nil, true)
+		_, err = ImportPath(ctx, stBudget, budgetArchive, nil, ImportOptions{})
+		require.ErrorIs(t, err, ErrInvalidContainer)
+		require.NoError(t, stBudget.WithDBRead(func(db *sql.DB) error {
+			var recCount int
+			require.NoError(t, db.QueryRowContext(ctx, `select count(*) from eval_records`).Scan(&recCount))
+			assert.Zero(t, recCount, "no half-committed eval_records allowed on late budget overflow")
+			return nil
+		}))
+	})
 }

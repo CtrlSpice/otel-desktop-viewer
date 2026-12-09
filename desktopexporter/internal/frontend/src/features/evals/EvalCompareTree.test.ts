@@ -349,7 +349,7 @@ describe('EvalCompareTree', () => {
     const colsBtn = within(header).getByRole('button', { name: 'Columns' })
     expect(colsBtn.textContent?.trim()).toBe('')
 
-    const grid = screen.getByRole('grid', {
+    const grid = screen.getByRole('treegrid', {
       name: 'Evaluation run comparison',
     })
     const columnHeaders = within(grid)
@@ -516,7 +516,7 @@ describe('EvalCompareTree', () => {
       runColors: colors,
     })
 
-    const grid = screen.getByRole('grid', {
+    const grid = screen.getByRole('treegrid', {
       name: 'Evaluation run comparison',
     })
     const c1Row = grid.querySelector('tr[data-eval-compare-row-id="case:c-1"]')!
@@ -675,7 +675,7 @@ describe('EvalCompareTree', () => {
       ]),
     })
 
-    const grid = screen.getByRole('grid', {
+    const grid = screen.getByRole('treegrid', {
       name: 'Evaluation run comparison',
     })
     const rows = grid.querySelectorAll('tr[data-eval-compare-row-id^="case:"]')
@@ -687,6 +687,9 @@ describe('EvalCompareTree', () => {
     const baseName = within(baseRow).getByText('2026-05-05__04-10-26')
     const baseModel = within(baseRow).getByText('· anthropic-claude-4.6-sonnet')
     const baseMarker = within(baseRow).getByText('· base')
+    expect(baseRow).toHaveAttribute('aria-level', '2')
+    expect(baseRow).toHaveAttribute('aria-posinset', '1')
+    expect(baseRow).toHaveAttribute('aria-setsize', '3')
     expect(baseName).toHaveClass('min-w-0', 'truncate')
     expect(baseModel).toHaveClass('shrink-0', 'eval-compare-tree__model')
     expect(baseMarker).toHaveClass('shrink-0', 'text-secondary')
@@ -771,7 +774,7 @@ describe('EvalCompareTree', () => {
       onCollapseAllSteps,
     })
 
-    const grid = screen.getByRole('grid', {
+    const grid = screen.getByRole('treegrid', {
       name: 'Evaluation run comparison',
     })
     const targetRow = grid.querySelector(
@@ -906,7 +909,9 @@ describe('EvalCompareTree', () => {
     )
 
     expect(outcomesBtn.textContent).toContain('[2]')
-    const grid = screen.getByRole('grid', { name: 'Evaluation run comparison' })
+    const grid = screen.getByRole('treegrid', {
+      name: 'Evaluation run comparison',
+    })
     expect(
       grid.querySelector('tr[data-eval-compare-row-id="case:c-regressed"]')
     ).not.toBeNull()
@@ -1065,7 +1070,7 @@ describe('EvalCompareTree', () => {
     )
     expect(onRemoveCompareRun).toHaveBeenCalledWith('run:failed')
 
-    const grid = screen.getByRole('grid', {
+    const grid = screen.getByRole('treegrid', {
       name: 'Evaluation run comparison',
     })
     expect(
@@ -1079,6 +1084,9 @@ describe('EvalCompareTree', () => {
     const caseRow = grid.querySelector(
       'tr[data-eval-compare-row-id="case:suite%3Acase%3A1"]'
     ) as HTMLElement
+    expect(caseRow).toHaveAttribute('aria-level', '1')
+    expect(caseRow).toHaveAttribute('aria-posinset', '1')
+    expect(caseRow).toHaveAttribute('aria-setsize', '1')
     expect(caseRow).toHaveAttribute('aria-expanded', 'true')
     expect(caseRow).toHaveAttribute('tabindex', '0')
 
@@ -1089,6 +1097,9 @@ describe('EvalCompareTree', () => {
 
     // ArrowRight re-expands case row.
     await fireEvent.keyDown(caseRow, { key: 'ArrowRight' })
+    expect(caseRow).toHaveAttribute('aria-level', '1')
+    expect(caseRow).toHaveAttribute('aria-posinset', '1')
+    expect(caseRow).toHaveAttribute('aria-setsize', '1')
     expect(caseRow).toHaveAttribute('aria-expanded', 'true')
 
     const targetRunRow = grid.querySelector(

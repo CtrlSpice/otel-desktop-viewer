@@ -3,14 +3,18 @@
 package evals_test
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
+	"encoding/json"
+	"math"
 	"testing"
 
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store"
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/evals"
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/ingest"
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/search"
+	"github.com/apache/arrow-go/v18/arrow/ipc"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/zap"
@@ -522,4 +526,173 @@ func TestComparableRunsMatchBySourceCaseIDAcrossDistinctInputsAndSameEvaluation(
 	require.NoError(t, err)
 	assert.Equal(t, []string{sameEvalDiffPromptID}, detail.ComparableRunIDs)
 	assert.NotContains(t, detail.ComparableRunIDs, otherEvalID)
+}
+
+func TestTokenSumOverflowAboveMaxUint64AcrossViewsAndReads(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	st, err := store.NewStore(ctx, "", zap.NewNop())
+	require.NoError(t, err)
+	defer st.Close()
+
+	maxU64 := uint64(math.MaxUint64)
+	wantSum := "18446744073709551657" // math.MaxUint64 + 42
+
+	// 1. Run with explicit experiment-level inputTokens + outputTokens summing > MaxUint64 (and totalTokens == nil).
+	expOverflowOut, err := evals.IngestExperiment(ctx, st, evals.ExperimentBatch{
+		Evaluation:        "overflow-suite",
+		Name:              "exp-level-overflow",
+		Source:            "promptfoo",
+		SourceEvalID:      ptr("ov-exp"),
+		ObservedTimestamp: 1_700_000_002_000_000_000,
+		InputTokens:       ptr(maxU64),
+		OutputTokens:      ptr(uint64(42)),
+	}, nil)
+	require.NoError(t, err)
+	expOverflowID := ingest.FormatUUID(expOverflowOut.ExperimentID)
+
+	// 2. Run with result-level and step-level inputTokens + outputTokens summing > MaxUint64 (and totalTokens == nil).
+	rowOverflowOut, err := evals.IngestExperiment(ctx, st, evals.ExperimentBatch{
+		Evaluation:        "overflow-suite",
+		Name:              "row-level-overflow",
+		Source:            "inspect_ai",
+		SourceEvalID:      ptr("ov-row"),
+		ObservedTimestamp: 1_700_000_001_000_000_000,
+		Results: []evals.ResultInput{
+			{
+				Case: evals.CaseInput{
+					SourceCaseID: ptr("ov-case-1"),
+					Ordinal:      ptr(uint64(0)),
+					Input:        evals.StringValue("overflow case"),
+				},
+				SourceResultID: ptr("ov-res-1"),
+				Ordinal:        ptr(uint64(0)),
+				Status:         ptr("passed"),
+				InputTokens:    ptr(maxU64),
+				OutputTokens:   ptr(uint64(42)),
+				Steps: []evals.StepInput{
+					{
+						SourceStepID: ptr("ov-step-1"),
+						Ordinal:      ptr(uint64(0)),
+						Kind:         ptr("model"),
+						Name:         ptr("big-model"),
+						InputTokens:  ptr(maxU64),
+						OutputTokens: ptr(uint64(42)),
+					},
+				},
+			},
+		},
+	}, nil)
+	require.NoError(t, err)
+	rowOverflowID := ingest.FormatUUID(rowOverflowOut.ExperimentID)
+
+	// read.go: ListRuns + GetRun.
+	runs, err := evals.ListRuns(ctx, st, evals.ListRunsOptions{})
+	require.NoError(t, err)
+	require.Len(t, runs, 2)
+	require.NotNil(t, runs[0].TotalTokens)
+	assert.Equal(t, wantSum, *runs[0].TotalTokens)
+	require.NotNil(t, runs[1].TotalTokens)
+	assert.Equal(t, wantSum, *runs[1].TotalTokens)
+
+	rowDetail, err := evals.GetRun(ctx, st, rowOverflowID)
+	require.NoError(t, err)
+	require.NotNil(t, rowDetail.TotalTokens)
+	assert.Equal(t, wantSum, *rowDetail.TotalTokens)
+	require.Len(t, rowDetail.Cases, 1)
+	require.Len(t, rowDetail.Cases[0].Results, 1)
+	require.NotNil(t, rowDetail.Cases[0].Results[0].TotalTokens)
+	assert.Equal(t, wantSum, *rowDetail.Cases[0].Results[0].TotalTokens)
+	require.Len(t, rowDetail.Cases[0].Results[0].Steps, 1)
+	require.NotNil(t, rowDetail.Cases[0].Results[0].Steps[0].TotalTokens)
+	assert.Equal(t, wantSum, *rowDetail.Cases[0].Results[0].Steps[0].TotalTokens)
+
+	caseID := rowDetail.Cases[0].ID
+	stepID := rowDetail.Cases[0].Results[0].Steps[0].ID
+
+	// views.go: SearchRunSummariesJSON/Arrow, GetRunViewJSON/Arrow, GetCaseJSON/Arrow, GetStepJSON/Arrow.
+	require.NoError(t, st.WithDBRead(func(db *sql.DB) error {
+		sumJSON, sErr := evals.SearchRunSummariesJSON(ctx, db, evals.SearchRunSummariesOptions{})
+		require.NoError(t, sErr)
+		var sumItems []struct {
+			ID          string  `json:"id"`
+			TotalTokens *string `json:"totalTokens"`
+		}
+		require.NoError(t, json.Unmarshal(sumJSON, &sumItems))
+		require.Len(t, sumItems, 2)
+		for _, item := range sumItems {
+			require.NotNil(t, item.TotalTokens)
+			assert.Equal(t, wantSum, *item.TotalTokens)
+		}
+
+		sumArrow, saErr := evals.SearchRunSummariesArrow(ctx, db, evals.SearchRunSummariesOptions{})
+		require.NoError(t, saErr)
+		defer sumArrow.Close()
+		var buf bytes.Buffer
+		require.NoError(t, sumArrow.Write(ctx, &buf))
+		rdr, rErr := ipc.NewReader(bytes.NewReader(buf.Bytes()))
+		require.NoError(t, rErr)
+		rdr.Release()
+
+		for _, rid := range []string{expOverflowID, rowOverflowID} {
+			rvJSON, rvErr := evals.GetRunViewJSON(ctx, db, rid, nil)
+			require.NoError(t, rvErr)
+			var rv struct {
+				Run struct {
+					TotalTokens *string `json:"totalTokens"`
+				} `json:"run"`
+				Results []struct {
+					TotalTokens *string `json:"totalTokens"`
+				} `json:"results"`
+			}
+			require.NoError(t, json.Unmarshal(rvJSON, &rv))
+			require.NotNil(t, rv.Run.TotalTokens)
+			assert.Equal(t, wantSum, *rv.Run.TotalTokens)
+			if rid == rowOverflowID {
+				require.Len(t, rv.Results, 1)
+				require.NotNil(t, rv.Results[0].TotalTokens)
+				assert.Equal(t, wantSum, *rv.Results[0].TotalTokens)
+			}
+
+			rvArrow, rvaErr := evals.GetRunViewArrow(ctx, db, rid, nil)
+			require.NoError(t, rvaErr)
+			rvArrow.Close()
+		}
+
+		cJSON, cErr := evals.GetCaseJSON(ctx, db, []string{rowOverflowID}, caseID)
+		require.NoError(t, cErr)
+		var cv struct {
+			Results []struct {
+				TotalTokens *string `json:"totalTokens"`
+			} `json:"results"`
+			Steps []struct {
+				TotalTokens *string `json:"totalTokens"`
+			} `json:"steps"`
+		}
+		require.NoError(t, json.Unmarshal(cJSON, &cv))
+		require.Len(t, cv.Results, 1)
+		require.NotNil(t, cv.Results[0].TotalTokens)
+		assert.Equal(t, wantSum, *cv.Results[0].TotalTokens)
+		require.Len(t, cv.Steps, 1)
+		require.NotNil(t, cv.Steps[0].TotalTokens)
+		assert.Equal(t, wantSum, *cv.Steps[0].TotalTokens)
+
+		cArrow, caErr := evals.GetCaseArrow(ctx, db, []string{rowOverflowID}, caseID)
+		require.NoError(t, caErr)
+		cArrow.Close()
+
+		stJSON, stErr := evals.GetStepJSON(ctx, db, rowOverflowID, stepID)
+		require.NoError(t, stErr)
+		var stv struct {
+			TotalTokens *string `json:"totalTokens"`
+		}
+		require.NoError(t, json.Unmarshal(stJSON, &stv))
+		require.NotNil(t, stv.TotalTokens)
+		assert.Equal(t, wantSum, *stv.TotalTokens)
+
+		stArrow, staErr := evals.GetStepArrow(ctx, db, stepID, &rowOverflowID)
+		require.NoError(t, staErr)
+		stArrow.Close()
+		return nil
+	}))
 }

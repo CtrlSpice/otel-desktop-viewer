@@ -704,7 +704,7 @@ describe('EvalsWorkspace and EvalRunTree', () => {
       within(header).getByRole('group', { name: 'Failure navigation' })
     ).toHaveTextContent('[1/1 fail]')
 
-    const grid = screen.getByRole('grid')
+    const grid = screen.getByRole('treegrid')
     const columnHeaders = within(grid)
       .getAllByRole('columnheader')
       .map(el => el.textContent?.replace(/[↑↓]/g, '').trim())
@@ -732,6 +732,15 @@ describe('EvalsWorkspace and EvalRunTree', () => {
     )
     expect(retryRow?.textContent).toContain('×3')
     expect(retryRow?.textContent).toContain('0.83 [2/3 pass]')
+    expect(
+      grid.querySelector('tr[data-eval-row-id="case:case-retry:rep:rep-1"]')
+    ).toHaveAttribute('aria-level', '2')
+    expect(
+      grid.querySelector('tr[data-eval-row-id="case:case-retry:rep:rep-1"]')
+    ).toHaveAttribute('aria-posinset', '1')
+    expect(
+      grid.querySelector('tr[data-eval-row-id="case:case-retry:rep:rep-1"]')
+    ).toHaveAttribute('aria-setsize', '3')
     expect(
       grid.querySelector('tr[data-eval-row-id="case:case-retry:rep:rep-1"]')
     ).not.toBeNull()
@@ -1148,7 +1157,7 @@ describe('EvalsWorkspace and EvalRunTree', () => {
     ).toHaveTextContent('[1 regressed]')
 
     // Click checkout-500-spike row in Compare tree and verify EvalCompareDetails updates
-    const compareGrid = screen.getByRole('grid', {
+    const compareGrid = screen.getByRole('treegrid', {
       name: 'Evaluation run comparison',
     })
     const checkoutCaseRow = compareGrid.querySelector(
@@ -1290,7 +1299,7 @@ describe('EvalsWorkspace and EvalRunTree', () => {
     )
 
     // Initially checkout-500-spike starts collapsed with [3] stepCount badge until expanded lazily.
-    const grid = screen.getByRole('grid')
+    const grid = screen.getByRole('treegrid')
     const checkoutRow = grid.querySelector(
       'tr[data-eval-row-id="case:case-checkout"]'
     )!
@@ -1550,7 +1559,7 @@ describe('EvalsWorkspace and EvalRunTree', () => {
     ).toBeVisible()
 
     // rca_accuracy footer does NOT show [0/1 pass] because passed is null.
-    const runGrid = screen.getByRole('grid')
+    const runGrid = screen.getByRole('treegrid')
     const totalsRow = within(runGrid).getByRole('row', {
       name: 'Totals for shown test cases',
     })
@@ -1571,11 +1580,11 @@ describe('EvalsWorkspace and EvalRunTree', () => {
 
     await waitFor(() => {
       expect(
-        screen.getByRole('grid', { name: 'Evaluation run comparison' })
+        screen.getByRole('treegrid', { name: 'Evaluation run comparison' })
       ).toBeVisible()
     })
 
-    const compareGrid = screen.getByRole('grid', {
+    const compareGrid = screen.getByRole('treegrid', {
       name: 'Evaluation run comparison',
     })
     // Both runs align into a single case row despite distinct case UUIDs.
@@ -1774,7 +1783,7 @@ describe('EvalsWorkspace and EvalRunTree', () => {
       within(filterPopover).getByRole('button', { name: 'All cases [3]' })
     )
 
-    const grid = screen.getByRole('grid', {
+    const grid = screen.getByRole('treegrid', {
       name: 'gpt-5 + desktop-viewer test cases',
     })
     const checkoutRow = grid.querySelector(
@@ -1818,7 +1827,7 @@ describe('EvalsWorkspace and EvalRunTree', () => {
       ).toBeVisible()
     })
 
-    const grid = screen.getByRole('grid', {
+    const grid = screen.getByRole('treegrid', {
       name: 'gpt-5 + desktop-viewer test cases',
     })
     const checkoutRow = grid.querySelector(
@@ -2063,7 +2072,7 @@ describe('EvalsWorkspace and EvalRunTree', () => {
     )
     await waitFor(() => {
       expect(
-        screen.getByRole('grid', { name: 'Evaluation run comparison' })
+        screen.getByRole('treegrid', { name: 'Evaluation run comparison' })
       ).toBeVisible()
     })
 
@@ -2128,7 +2137,7 @@ describe('EvalsWorkspace and EvalRunTree', () => {
       )
     })
 
-    const grid = screen.getByRole('grid', {
+    const grid = screen.getByRole('treegrid', {
       name: 'gpt-5 + desktop-viewer test cases',
     })
     expect(
@@ -2151,6 +2160,368 @@ describe('EvalsWorkspace and EvalRunTree', () => {
     })
     expect(totalsRow.textContent).toContain('[3]')
 
+    view.unmount()
+  })
+
+  it('expands all 10 unhydrated cases without cancelling active sibling fetches and completes multi-repeat hydration without stale pre-refresh writeback', async () => {
+    setTestUrl('/evals/run-batch')
+    const baseRun = makeGpt5Detail()
+    const templateCase = baseRun.cases[0]!
+    const templateStep = templateCase.results[0]!.steps[0]!
+    const manyCases: EvalCase[] = Array.from({ length: 10 }, (_, idx) => {
+      const id = `batch-case-${idx}`
+      const resID = `batch-res-${idx}`
+      return {
+        ...templateCase,
+        id,
+        sourceCaseID: id,
+        ordinal: idx,
+        name: `task-${idx}`,
+        results: [
+          {
+            ...templateCase.results[0]!,
+            id: resID,
+            caseID: id,
+            stepCount: 2,
+            steps: [
+              {
+                ...templateStep,
+                id: `${resID}-s1`,
+                ordinal: 0,
+                name: 'step_1',
+              },
+              {
+                ...templateStep,
+                id: `${resID}-s2`,
+                ordinal: 1,
+                name: 'step_2',
+              },
+            ],
+          },
+        ],
+      }
+    })
+    const batchSummary: EvalRunSummary = {
+      ...makeSummaryRuns()[0]!,
+      id: 'run-batch',
+      name: 'batch-run',
+      caseCount: 10,
+      resultCount: 10,
+    }
+    const fullBatchRun: EvalRunDetail = {
+      ...baseRun,
+      ...batchSummary,
+      cases: manyCases,
+    }
+
+    listEvalRuns.mockResolvedValue([batchSummary])
+    getEvalRun.mockResolvedValue(stripRunToView(fullBatchRun))
+    getEvalStep.mockImplementation(
+      async (runID: string | undefined, stepID: string) =>
+        buildStepDetailFromRuns([fullBatchRun], runID, stepID)
+    )
+
+    const recordedCalls = new Map<
+      string,
+      { signal: AbortSignal | undefined; count: number; resolve: () => void }
+    >()
+    getEvalCase.mockImplementation(
+      (runIDs: readonly string[], caseID: string, signal?: AbortSignal) => {
+        const prev = recordedCalls.get(caseID)
+        if (!prev && !signal) {
+          return Promise.resolve(
+            buildCaseDetailFromRuns([fullBatchRun], runIDs, caseID)
+          )
+        }
+        return new Promise<EvalCaseDetail>(resolve => {
+          recordedCalls.set(caseID, {
+            signal,
+            count: (prev?.count ?? 0) + 1,
+            resolve: () =>
+              resolve(buildCaseDetailFromRuns([fullBatchRun], runIDs, caseID)),
+          })
+        })
+      }
+    )
+
+    const view = renderWithContexts(EvalsWorkspace)
+    await waitFor(() => {
+      expect(
+        screen.getByRole('treegrid', { name: 'batch-run test cases' })
+      ).toBeVisible()
+    })
+
+    // Resolve initial selected task-0 detail call before testing Expand all across remaining unhydrated cases.
+    await waitFor(() => {
+      expect(recordedCalls.has('batch-case-0')).toBe(true)
+    })
+    recordedCalls.get('batch-case-0')!.resolve()
+    await waitFor(() => {
+      expect(
+        screen.getByRole('region', { name: 'Evaluation details' })
+      ).toHaveTextContent('task-0')
+    })
+    recordedCalls.clear()
+    getEvalCase.mockClear()
+
+    // Click Expand all across batch-case-1..9 -> active workers stay under concurrency 6 without aborting each other.
+    await fireEvent.click(screen.getByRole('button', { name: 'Expand all' }))
+
+    await waitFor(() => {
+      expect(recordedCalls.size).toBe(6)
+    })
+
+    // Resolve the active workers one by one and confirm no active request was ever aborted or re-fetched.
+    for (let wave = 0; wave < 9; wave++) {
+      const nextEntry = [...recordedCalls.entries()].find(
+        ([, rec]) => !rec.signal?.aborted
+      )
+      if (!nextEntry) break
+      const [id, rec] = nextEntry
+      expect(rec.signal?.aborted).toBe(false)
+      rec.resolve()
+      recordedCalls.delete(id)
+      await Promise.resolve()
+    }
+
+    await waitFor(() => {
+      for (let i = 1; i < 10; i++) {
+        expect(recordedCalls.get(`batch-case-${i}`)?.signal?.aborted).not.toBe(
+          true
+        )
+      }
+      const grid = screen.getByRole('treegrid', {
+        name: 'batch-run test cases',
+      })
+      expect(
+        grid.querySelector(
+          'tr[data-eval-row-id="case:batch-case-9:step:batch-res-9-s2"]'
+        )
+      ).not.toBeNull()
+    })
+    const callsByCase = new Map<string, number>()
+    for (const [, caseID] of getEvalCase.mock.calls) {
+      callsByCase.set(caseID, (callsByCase.get(caseID) ?? 0) + 1)
+    }
+    for (let i = 1; i < 10; i++) {
+      expect(callsByCase.get(`batch-case-${i}`)).toBe(1)
+    }
+
+    view.unmount()
+
+    // Verify multi-repeat partial hydration is not locked out & stale pre-refresh getEvalCase is aborted when stepCount changes.
+    setTestUrl('/evals/run-rep')
+    const repSummary: EvalRunSummary = {
+      ...batchSummary,
+      id: 'run-rep',
+      name: 'repeat-run',
+      caseCount: 1,
+      resultCount: 2,
+    }
+    const repCaseInitial: EvalCase = {
+      ...templateCase,
+      id: 'case-rep',
+      sourceCaseID: 'case-rep',
+      name: 'repeat-case',
+      results: [
+        {
+          ...templateCase.results[0]!,
+          id: 'rep-1',
+          caseID: 'case-rep',
+          repeatIndex: 0,
+          stepCount: 1,
+          steps: [
+            { ...templateStep, id: 'r1-s1', ordinal: 0, name: 'r1_step' },
+          ],
+        },
+        {
+          ...templateCase.results[0]!,
+          id: 'rep-2',
+          caseID: 'case-rep',
+          repeatIndex: 1,
+          stepCount: 2,
+          steps: [
+            { ...templateStep, id: 'r2-s1', ordinal: 0, name: 'r2_step_1' },
+            { ...templateStep, id: 'r2-s2', ordinal: 1, name: 'r2_step_2' },
+          ],
+        },
+      ],
+    }
+    const repRunV1: EvalRunDetail = {
+      ...baseRun,
+      ...repSummary,
+      cases: [repCaseInitial],
+    }
+    const repRunV2: EvalRunDetail = {
+      ...repRunV1,
+      cases: [
+        {
+          ...repCaseInitial,
+          results: [
+            repCaseInitial.results[0]!,
+            {
+              ...repCaseInitial.results[1]!,
+              stepCount: 3,
+              steps: [
+                ...repCaseInitial.results[1]!.steps,
+                { ...templateStep, id: 'r2-s3', ordinal: 2, name: 'r2_step_3' },
+              ],
+            },
+          ],
+        },
+      ],
+    }
+
+    listEvalRuns.mockResolvedValue([repSummary])
+    let activeVersion: 'v1-partial' | 'v1' | 'v2' = 'v1-partial'
+    let staleHydrationSignal: AbortSignal | undefined
+    let holdHydration = false
+    getEvalRun.mockImplementation(async () =>
+      stripRunToView(activeVersion === 'v2' ? repRunV2 : repRunV1)
+    )
+    getEvalCase.mockImplementation(
+      (runIDs: readonly string[], caseID: string, signal?: AbortSignal) => {
+        if (holdHydration) {
+          staleHydrationSignal = signal
+          return new Promise(() => {})
+        }
+        const source = activeVersion === 'v2' ? repRunV2 : repRunV1
+        const built = buildCaseDetailFromRuns([source], runIDs, caseID)
+        if (activeVersion === 'v1-partial') {
+          const partialCase = {
+            ...built.casesByRunID.get('run-rep')!,
+            results: [
+              built.casesByRunID.get('run-rep')!.results[0]!,
+              { ...built.casesByRunID.get('run-rep')!.results[1]!, steps: [] },
+            ],
+          }
+          return Promise.resolve({
+            ...built,
+            casesByRunID: new Map([['run-rep', partialCase]]),
+          })
+        }
+        return Promise.resolve(built)
+      }
+    )
+
+    const repView = renderWithContexts(EvalsWorkspace)
+    const repGrid = await screen.findByRole('treegrid', {
+      name: 'repeat-run test cases',
+    })
+
+    // First hydration returned only rep-1; rep-2 stays collapsed & MUST NOT be locked out!
+    const rep2Row = repGrid.querySelector(
+      'tr[data-eval-row-id="case:case-rep:rep:rep-2"]'
+    ) as HTMLElement
+    expect(rep2Row).not.toBeNull()
+    activeVersion = 'v1'
+    holdHydration = true
+    await fireEvent.click(
+      within(rep2Row).getByRole('button', { name: 'Expand #2, 2 steps' })
+    )
+    await waitFor(() => {
+      expect(staleHydrationSignal).toBeDefined()
+    })
+
+    // Before stale v1 hydration finishes, Refresh delivers v2 (stepCount: 3) -> aborts stale v1 request & hydrates 3 steps!
+    activeVersion = 'v2'
+    holdHydration = false
+    await fireEvent.click(screen.getByRole('button', { name: 'Refresh' }))
+
+    await waitFor(() => {
+      expect(staleHydrationSignal?.aborted).toBe(true)
+      expect(
+        repGrid.querySelector(
+          'tr[data-eval-row-id="case:case-rep:rep:rep-2:step:r2-s3"]'
+        )
+      ).not.toBeNull()
+    })
+    repView.unmount()
+  })
+
+  it('retains displayed case and step details when refresh detail requests fail and clears the banner on Retry', async () => {
+    setTestUrl('/evals/run-gpt5')
+    const [summary] = makeSummaryRuns()
+    const fullDetail = makeGpt5Detail()
+    listEvalRuns.mockResolvedValue([summary])
+    getEvalRun.mockResolvedValue(stripRunToView(fullDetail))
+    getEvalCase.mockImplementation(
+      async (runIDs: readonly string[], caseID: string) =>
+        buildCaseDetailFromRuns([fullDetail], runIDs, caseID)
+    )
+    getEvalStep.mockImplementation(
+      async (runID: string | undefined, stepID: string) =>
+        buildStepDetailFromRuns([fullDetail], runID, stepID)
+    )
+
+    const view = renderWithContexts(EvalsWorkspace)
+    const detailPanel = await waitFor(() => {
+      const headerRegion = screen.getByRole('region', {
+        name: 'Evaluation details',
+      })
+      expect(
+        within(headerRegion).getByText('coredns-upstream-drop')
+      ).toBeVisible()
+      return headerRegion.closest('.eval-detail-panel') as HTMLElement
+    })
+
+    // Fail getEvalCase on Refresh while run list/detail succeeds -> keep case detail visible with Retry!
+    getEvalCase.mockRejectedValueOnce(
+      new Error('transient case refresh failure')
+    )
+    await fireEvent.click(screen.getByRole('button', { name: 'Refresh' }))
+    const caseAlert = await within(detailPanel).findByRole('alert')
+    expect(caseAlert.textContent).toContain('Could not load test case details.')
+    expect(within(detailPanel).getByText('coredns-upstream-drop')).toBeVisible()
+    expect(
+      within(detailPanel).getByRole('button', { name: 'Copy test case' })
+    ).toBeEnabled()
+
+    await fireEvent.click(
+      within(caseAlert).getByRole('button', { name: 'Retry' })
+    )
+    await waitFor(() => {
+      expect(within(detailPanel).queryByRole('alert')).toBeNull()
+    })
+
+    // Select a step, fail getEvalStep on Refresh -> keep step detail visible with Retry!
+    const grid = screen.getByRole('treegrid', {
+      name: 'gpt-5 + desktop-viewer test cases',
+    })
+    const checkoutRow = grid.querySelector(
+      'tr[data-eval-row-id="case:case-checkout"]'
+    ) as HTMLElement
+    await fireEvent.click(
+      within(checkoutRow).getByRole('button', {
+        name: 'Expand checkout-500-spike, 3 steps',
+      })
+    )
+    const stepRow = await waitFor(() => {
+      const row = grid.querySelector(
+        'tr[data-eval-row-id="case:case-checkout:step:st-3"]'
+      )
+      expect(row).not.toBeNull()
+      return row as HTMLElement
+    })
+    await fireEvent.click(stepRow)
+    await waitFor(() => {
+      expect(within(detailPanel).getByText('log store timed out')).toBeVisible()
+    })
+
+    getEvalStep.mockRejectedValueOnce(
+      new Error('transient step refresh failure')
+    )
+    await fireEvent.click(screen.getByRole('button', { name: 'Refresh' }))
+    const stepAlert = await within(detailPanel).findByRole('alert')
+    expect(stepAlert.textContent).toContain('Could not load step details.')
+    expect(within(detailPanel).getByText('log store timed out')).toBeVisible()
+
+    await fireEvent.click(
+      within(stepAlert).getByRole('button', { name: 'Retry' })
+    )
+    await waitFor(() => {
+      expect(within(detailPanel).queryByRole('alert')).toBeNull()
+    })
     view.unmount()
   })
 })

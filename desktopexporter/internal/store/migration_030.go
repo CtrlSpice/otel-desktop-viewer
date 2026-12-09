@@ -31,7 +31,10 @@ const (
 	mig30ValueReclaimChunk   = 1_000_000
 	mig30PostingsCopyChunk   = 5_000_000
 	mig30MaxStageCopyRows    = 1_000_000
+	mig30MaxTextBatchBytes   = 16 << 20
 )
+
+var errMig30BatchFull = errors.New("migration 030 text batch full")
 
 type mig30IDRange struct {
 	lo int64
@@ -529,29 +532,8 @@ func backfillSearchTokens030(ctx context.Context, conn driver.Conn) error {
 		}
 		pathTexts = nil
 
-		valRanges, err := planIDRanges(ctx, conn,
-			`select (id // ?) as b, count(*) from search_values where value is not null and value <> '' group by 1 order by 1`,
-			mig30ArrowChunkSize, mig30ArrowChunkSize)
-		if err != nil {
+		if err := backfillSearchValueTokens030(ctx, conn, mig30MaxTextBatchBytes, flushTexts); err != nil {
 			return err
-		}
-		for _, r := range valRanges {
-			vals := make([]string, 0, mig30ArrowChunkSize)
-			if err := rawQueryRows(ctx, conn,
-				`select value from search_values where id >= ? and id < ? and value is not null and value <> ''`,
-				[]any{r.lo, r.hi}, 1, func(row []driver.Value) error {
-					s, err := asString(row[0])
-					if err != nil {
-						return err
-					}
-					vals = append(vals, s)
-					return nil
-				}); err != nil {
-				return err
-			}
-			if err := flushTexts(vals); err != nil {
-				return err
-			}
 		}
 
 		if len(hotCache) > 0 {
@@ -601,6 +583,54 @@ func backfillSearchTokens030(ctx context.Context, conn driver.Conn) error {
 		return err
 	}
 	return checkpointDB(ctx, conn)
+}
+
+func backfillSearchValueTokens030(ctx context.Context, conn driver.Conn, maxBatchBytes int, flushTexts func([]string) error) error {
+	valRanges, err := planIDRanges(ctx, conn,
+		`select (id // ?) as b, count(*) from search_values where value is not null and value <> '' group by 1 order by 1`,
+		mig30ArrowChunkSize, mig30ArrowChunkSize)
+	if err != nil {
+		return err
+	}
+	for _, r := range valRanges {
+		curLo := r.lo
+		for curLo < r.hi {
+			var vals []string
+			var valBytes int
+			lastID := curLo - 1
+			hitCap := false
+			if err := rawQueryRows(ctx, conn,
+				`select id, value from search_values where id >= ? and id < ? and value is not null and value <> '' order by id`,
+				[]any{curLo, r.hi}, 2, func(row []driver.Value) error {
+					id, err := asInt64(row[0])
+					if err != nil {
+						return err
+					}
+					s, err := asString(row[1])
+					if err != nil {
+						return err
+					}
+					if len(vals) > 0 && (len(vals) >= mig30ArrowChunkSize || valBytes+len(s) > maxBatchBytes) {
+						hitCap = true
+						return errMig30BatchFull
+					}
+					vals = append(vals, s)
+					valBytes += len(s)
+					lastID = id
+					return nil
+				}); err != nil && !errors.Is(err, errMig30BatchFull) {
+				return err
+			}
+			if err := flushTexts(vals); err != nil {
+				return err
+			}
+			if !hitCap {
+				break
+			}
+			curLo = lastID + 1
+		}
+	}
+	return nil
 }
 
 func extractBatchTokensParallel(texts []string) [][]string {
@@ -805,7 +835,6 @@ func backfillTokenPostings030(ctx context.Context, conn driver.Conn) (*mig30Toke
 		_, _ = conn.(driver.ExecerContext).ExecContext(context.Background(), `drop table if exists _mig30_bp`, nil)
 		_, _ = conn.(driver.ExecerContext).ExecContext(context.Background(), `drop table if exists _mig30_path_tokens`, nil)
 		_, _ = conn.(driver.ExecerContext).ExecContext(context.Background(), `drop table if exists _mig30_postings_stage`, nil)
-		_, _ = conn.(driver.ExecerContext).ExecContext(context.Background(), `set preserve_insertion_order = true`, nil)
 	}()
 
 	var maxTokID int64
@@ -979,9 +1008,6 @@ func backfillTokenPostings030(ctx context.Context, conn driver.Conn) (*mig30Toke
 	}
 
 	if err := rawExec(ctx, conn, `drop table if exists _mig30_postings_stage`); err != nil {
-		return nil, err
-	}
-	if err := rawExec(ctx, conn, `set preserve_insertion_order = true`); err != nil {
 		return nil, err
 	}
 	if err := checkpointDB(ctx, conn); err != nil {

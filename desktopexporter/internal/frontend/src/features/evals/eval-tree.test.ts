@@ -43,6 +43,7 @@ import {
   computeCaseGraderCell,
   computeEvalRunFooterTotals,
   computeResultGraderCell,
+  computeTreeAriaPositions,
   defaultEvalTreeSort,
   expandableLoopKeys,
   expandableTreeKeys,
@@ -1417,5 +1418,23 @@ describe('eval-tree safety, disambiguation, and colon-encoded keys', () => {
     expect(connectors[2]?.isLastChild).toBe(true)
     expect(connectors[3]?.isLastChild).toBe(true)
     expect(connectors[4]?.isLastChild).toBe(false)
+
+    // computeTreeAriaPositions computes 1-based aria-level, aria-posinset, and aria-setsize per sibling group.
+    const aria = computeTreeAriaPositions([
+      { depth: 0 },
+      { depth: 1 },
+      { depth: 2 },
+      { depth: 2 },
+      { depth: 1 },
+      { depth: 0 },
+    ])
+    expect(aria).toEqual([
+      { level: 1, posInSet: 1, setSize: 2 },
+      { level: 2, posInSet: 1, setSize: 2 },
+      { level: 3, posInSet: 1, setSize: 2 },
+      { level: 3, posInSet: 2, setSize: 2 },
+      { level: 2, posInSet: 2, setSize: 2 },
+      { level: 1, posInSet: 2, setSize: 2 },
+    ])
   })
 })

@@ -289,6 +289,13 @@ func mergeInspectReductionsMetadata(header *ExperimentBatch, reductions Value) {
 	header.Metadata = MapValue(meta)
 }
 
+func addUint64Saturating(a, b uint64) uint64 {
+	if a > math.MaxUint64-b {
+		return math.MaxUint64
+	}
+	return a + b
+}
+
 func sumInspectModelUsage(usageVal Value) (*uint64, *uint64, *uint64, *float64, *string) {
 	m, ok := usageVal.AsMap()
 	if !ok || len(m) == 0 {
@@ -307,15 +314,15 @@ func sumInspectModelUsage(usageVal Value) (*uint64, *uint64, *uint64, *float64, 
 			continue
 		}
 		if u := OptUint64(entry.Field("input_tokens")); u != nil {
-			sumIn += *u
+			sumIn = addUint64Saturating(sumIn, *u)
 			hasIn = true
 		}
 		if u := OptUint64(entry.Field("output_tokens")); u != nil {
-			sumOut += *u
+			sumOut = addUint64Saturating(sumOut, *u)
 			hasOut = true
 		}
 		if u := OptUint64(entry.Field("total_tokens")); u != nil {
-			sumTot += *u
+			sumTot = addUint64Saturating(sumTot, *u)
 			hasTot = true
 		}
 		if c := OptFloat64(entry.Field("cost", "total_cost")); c != nil {
@@ -655,7 +662,7 @@ func extractInspectSteps(events []Value, messagesVal Value) ([]StepInput, *uint6
 			endTS := ParseTimestampNanos(ev.Field("completed"))
 			dur := ParseSecondsToNanos(ev.Field("working_time"))
 			if endTS == nil && ts != nil && dur != nil {
-				e := *ts + *dur
+				e := addUint64Saturating(*ts, *dur)
 				endTS = &e
 			}
 			if ts != nil && (firstTS == nil || *ts < *firstTS) {

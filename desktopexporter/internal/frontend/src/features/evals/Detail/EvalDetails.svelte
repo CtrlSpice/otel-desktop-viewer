@@ -48,6 +48,7 @@
     hydratedStepPayloads?: ReadonlyMap<string, EvalStepDetail>
     onRequestStepDetail?: (runID: string, stepID: string) => void
     onConsumeStepJump?: (nonce: number) => void
+    onRetry?: () => void
   }
 
   type OutputEntry = {
@@ -72,6 +73,7 @@
     hydratedStepPayloads,
     onRequestStepDetail,
     onConsumeStepJump,
+    onRetry,
   }: Props = $props()
 
   // Retain the displayed selection during refreshes so Copy and Download
@@ -454,7 +456,21 @@
       ariaLabel="Evaluation details"
     />
     {#if error}
-      <p class="eval-details__empty text-error" role="alert">{error}</p>
+      <div
+        class="flex items-center justify-between gap-2 p-4 text-sm text-error"
+        role="alert"
+      >
+        <span class="min-w-0">{error}</span>
+        {#if onRetry}
+          <button
+            type="button"
+            class="btn btn-ghost btn-xs font-normal"
+            onclick={onRetry}
+          >
+            Retry
+          </button>
+        {/if}
+      </div>
     {:else}
       <p class="eval-details__empty">
         Select a test case or step to view details
@@ -513,6 +529,24 @@
         </div>
       {/snippet}
     </PaneHeader>
+
+    {#if error}
+      <div
+        class="flex items-center justify-between gap-2 px-4 pt-2 text-xs text-error"
+        role="alert"
+      >
+        <span class="min-w-0 truncate">{error}</span>
+        {#if onRetry}
+          <button
+            type="button"
+            class="btn btn-ghost btn-xs font-normal"
+            onclick={onRetry}
+          >
+            Retry
+          </button>
+        {/if}
+      </div>
+    {/if}
 
     {#if downloadRead.error}
       <p class="px-4 pt-2 text-xs text-error" role="alert">

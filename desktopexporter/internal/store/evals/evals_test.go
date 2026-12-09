@@ -1391,6 +1391,70 @@ func TestSearchEvalGradeCorrelationFloatPrecisionAndDeleteIsolation(t *testing.T
 	}
 	assert.Empty(t, countHits(mismatchWithResult), "mismatched sibling grades must not match with result.status")
 
+	// Nested AND groups carrying grade predicates must still correlate on one eval_grades row.
+	nestedMismatch := &search.QueryNode{
+		Type: "group",
+		Group: &search.QueryGroup{
+			LogicalOperator: "AND",
+			Children: []search.QueryNode{
+				{
+					Type: "group",
+					Group: &search.QueryGroup{
+						LogicalOperator: "AND",
+						Children: []search.QueryNode{
+							mismatchAlone.Group.Children[0],
+							{Type: "condition", Query: &search.Query{
+								Field:         &search.FieldDefinition{Name: "result.status", SearchScope: "field"},
+								FieldOperator: "=",
+								Value:         "pass",
+							}},
+						},
+					},
+				},
+				mismatchAlone.Group.Children[1],
+			},
+		},
+	}
+	assert.Empty(t, countHits(nestedMismatch), "nested AND grade fields across sibling grades must not match")
+
+	nestedORMismatch := &search.QueryNode{
+		Type: "group",
+		Group: &search.QueryGroup{
+			LogicalOperator: "AND",
+			Children: []search.QueryNode{
+				{
+					Type: "group",
+					Group: &search.QueryGroup{
+						LogicalOperator: "AND",
+						Children: []search.QueryNode{
+							mismatchAlone.Group.Children[0],
+							{
+								Type: "group",
+								Group: &search.QueryGroup{
+									LogicalOperator: "OR",
+									Children: []search.QueryNode{
+										{Type: "condition", Query: &search.Query{
+											Field:         &search.FieldDefinition{Name: "result.status", SearchScope: "field"},
+											FieldOperator: "=",
+											Value:         "pass",
+										}},
+										{Type: "condition", Query: &search.Query{
+											Field:         &search.FieldDefinition{Name: "case.sourceCaseID", SearchScope: "field"},
+											FieldOperator: "=",
+											Value:         "case-1",
+										}},
+									},
+								},
+							},
+						},
+					},
+				},
+				mismatchAlone.Group.Children[1],
+			},
+		},
+	}
+	assert.Empty(t, countHits(nestedORMismatch), "nested AND/OR grade fields across sibling grades must not match")
+
 	mismatchWithText := &search.QueryNode{
 		Type: "group",
 		Group: &search.QueryGroup{
@@ -1649,4 +1713,173 @@ func TestExperimentBatchedAndSplitStepVerification(t *testing.T) {
 		})
 		assert.Equal(t, []string{runPayload}, hits, "field=%s", ownerField.field)
 	}
+}
+
+func TestSearchRunsUnscopedDocsAndOrphanOwnerDelete(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	st, err := store.NewStore(ctx, "", zap.NewNop())
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, st.Close()) })
+
+	ingestRun := func(evalID string, caseMeta, resOut, gradeExt, stepIn evals.Value) string {
+		out, inErr := evals.IngestExperiment(ctx, st, evals.ExperimentBatch{
+			Evaluation:        "unscoped-suite",
+			Name:              evalID,
+			Source:            "harbor",
+			SourceEvalID:      ptr(evalID),
+			ObservedTimestamp: 1_700_000_200_000_000_000,
+			Results: []evals.ResultInput{{
+				Case: evals.CaseInput{
+					SourceCaseID: ptr("c-" + evalID),
+					Input:        evals.MapValue(map[string]evals.Value{"prompt": evals.StringValue("alpha beta " + evalID)}),
+					Metadata:     caseMeta,
+				},
+				Status: ptr("passed"),
+				Output: resOut,
+				Grades: []evals.GradeInput{{
+					Name:   ptr("accuracy"),
+					Passed: ptr(true),
+					Extras: gradeExt,
+				}},
+				Steps: []evals.StepInput{{
+					SourceStepID: ptr("s-" + evalID),
+					Kind:         ptr("tool"),
+					Name:         ptr("lookup"),
+					Status:       ptr("ok"),
+					Input:        stepIn,
+				}},
+			}},
+		}, nil)
+		require.NoError(t, inErr)
+		return ingest.FormatUUID(out.ExperimentID)
+	}
+
+	expHit := ingestRun(
+		"run-hit",
+		evals.MapValue(map[string]evals.Value{"env": evals.StringValue("staging")}),
+		evals.MapValue(map[string]evals.Value{"answer": evals.StringValue("found")}),
+		evals.MapValue(map[string]evals.Value{"gradeKey": evals.StringValue("gradeVal")}),
+		evals.MapValue(map[string]evals.Value{"stepPrompt": evals.StringValue("step-needle")}),
+	)
+	expMiss := ingestRun("run-miss", evals.Value{}, evals.Value{}, evals.Value{}, evals.Value{})
+
+	searchIDs := func(q *search.QueryNode) []string {
+		t.Helper()
+		runs, sErr := evals.SearchRuns(ctx, st, evals.ListRunsOptions{Query: q})
+		require.NoError(t, sErr)
+		ids := make([]string, len(runs))
+		for i, r := range runs {
+			ids[i] = r.ID
+		}
+		return ids
+	}
+
+	unscopedCond := func(path []any, val string) search.QueryNode {
+		return search.QueryNode{
+			Type: "condition",
+			Query: &search.Query{
+				Field:         &search.FieldDefinition{SearchScope: "field", Owner: "", Path: path, Type: "string"},
+				FieldOperator: "=",
+				Value:         val,
+			},
+		}
+	}
+
+	// Verified AND combining multi-word text + unscoped dynamic document fields must work without binder errors.
+	for _, tc := range []struct {
+		path []any
+		val  string
+	}{
+		{path: []any{"input", "stepPrompt"}, val: "step-needle"},
+		{path: []any{"output", "answer"}, val: "found"},
+		{path: []any{"metadata", "env"}, val: "staging"},
+		{path: []any{"extras", "gradeKey"}, val: "gradeVal"},
+	} {
+		hits := searchIDs(&search.QueryNode{
+			Type: "group",
+			Group: &search.QueryGroup{
+				LogicalOperator: "AND",
+				Children: []search.QueryNode{
+					{Type: "text", Query: &search.Query{FieldOperator: "CONTAINS", Value: "alpha beta"}},
+					unscopedCond(tc.path, tc.val),
+				},
+			},
+		})
+		assert.Equal(t, []string{expHit}, hits, "path=%v", tc.path)
+	}
+
+	// OR combining single word text and unscoped step-payload document field must preserve exact hits.
+	orHits := searchIDs(&search.QueryNode{
+		Type: "group",
+		Group: &search.QueryGroup{
+			LogicalOperator: "OR",
+			Children: []search.QueryNode{
+				{Type: "text", Query: &search.Query{FieldOperator: "CONTAINS", Value: "step-needle"}},
+				unscopedCond([]any{"input", "prompt"}, "alpha beta run-miss"),
+			},
+		},
+	})
+	assert.ElementsMatch(t, []string{expHit, expMiss}, orHits)
+
+	// Invalid unscoped regexp must fail validation with ErrInvalidQuery.
+	_, badErr := evals.SearchRuns(ctx, st, evals.ListRunsOptions{
+		Query: &search.QueryNode{
+			Type: "group",
+			Group: &search.QueryGroup{
+				LogicalOperator: "AND",
+				Children: []search.QueryNode{
+					{Type: "text", Query: &search.Query{FieldOperator: "CONTAINS", Value: "alpha beta"}},
+					{
+						Type: "condition",
+						Query: &search.Query{
+							Field:         &search.FieldDefinition{SearchScope: "field", Owner: "", Path: []any{"input", "stepPrompt"}, Type: "string"},
+							FieldOperator: "REGEXP",
+							Value:         "[",
+						},
+					},
+				},
+			},
+		},
+	})
+	require.ErrorIs(t, badErr, search.ErrInvalidQuery)
+
+	// DeleteRun/DeleteExperiments/Clear must delete orphaned search_owners even when eval_records is out of sync.
+	orphanA := "00000000-0000-0000-0000-0000000000a1"
+	orphanB := "00000000-0000-0000-0000-0000000000b2"
+	orphanC := "00000000-0000-0000-0000-0000000000c3"
+	require.NoError(t, st.WithDBWrite(func(db *sql.DB) error {
+		for _, oid := range []string{orphanA, orphanB, orphanC} {
+			_, execErr := db.Exec(`insert into search_owners (ref, signal, owner, root_key, record_key, fingerprint)
+				values (?, 'experiment', 'experiment', ?, ?, ?)`,
+				"experiment:experiment:"+oid, oid, oid, "fp-"+oid)
+			require.NoError(t, execErr)
+		}
+		_, delErr := db.Exec(`delete from eval_records where id = ?::uuid`, expHit)
+		require.NoError(t, delErr)
+		require.NoError(t, evals.DeleteExperiments(ctx, db, []string{expHit, orphanA}))
+		var cntA, cntHit int
+		require.NoError(t, db.QueryRow(`select count(*) from search_owners where signal = 'experiment' and root_key = ?`, orphanA).Scan(&cntA))
+		require.NoError(t, db.QueryRow(`select count(*) from search_owners where signal = 'experiment' and root_key = ?`, expHit).Scan(&cntHit))
+		assert.Zero(t, cntA)
+		assert.Zero(t, cntHit)
+		return nil
+	}))
+
+	_, delRunErr := evals.DeleteRun(ctx, st, orphanB)
+	require.NoError(t, delRunErr)
+	require.NoError(t, st.WithDBWrite(func(db *sql.DB) error {
+		var cntB int
+		require.NoError(t, db.QueryRow(`select count(*) from search_owners where signal = 'experiment' and root_key = ?`, orphanB).Scan(&cntB))
+		assert.Zero(t, cntB)
+
+		// Delete remaining eval_records first so Clear runs against empty eval_records + orphaned search_owners.
+		_, execErr := db.Exec(`delete from eval_records`)
+		require.NoError(t, execErr)
+		require.NoError(t, evals.Clear(ctx, db))
+		var remainingOwners int
+		require.NoError(t, db.QueryRow(`select count(*) from search_owners where signal = 'experiment'`).Scan(&remainingOwners))
+		assert.Zero(t, remainingOwners)
+		return nil
+	}))
 }

@@ -1038,4 +1038,62 @@ describe('EvalDetails component', () => {
     expect(pills[0]).toHaveFocus()
     barcodeView.unmount()
   })
+
+  it('auto-opens Steps bubble after mounting on a 0-step case and surfaces retained refresh errors with Retry', async () => {
+    const run = makeDetailRun()
+    const zeroCase = {
+      ...run.cases[0]!,
+      id: 'c-zero',
+      name: 'zero-step-case',
+      results: [
+        {
+          ...run.cases[0]!.results[0]!,
+          id: 'res-zero',
+          stepCount: 0,
+          steps: [],
+        },
+      ],
+    }
+    const populatedCase = run.cases[0]!
+    const onRetry = vi.fn()
+
+    const detailsView = renderWithContexts(EvalDetails, {
+      selection: {
+        kind: 'case',
+        run: { ...run, cases: [zeroCase, populatedCase] },
+        evalCase: zeroCase,
+        caseIndex: 0,
+      },
+      onRetry,
+    })
+
+    const initialToggle = screen.getByRole('button', { name: 'Steps' })
+    expect(initialToggle).toHaveAttribute('aria-disabled', 'true')
+    expect(initialToggle.closest('details')).toBeNull()
+
+    await detailsView.rerender({
+      component: EvalDetails,
+      componentProps: {
+        selection: {
+          kind: 'case',
+          run: { ...run, cases: [zeroCase, populatedCase] },
+          evalCase: populatedCase,
+          caseIndex: 1,
+        },
+        error: 'Could not refresh test case details.',
+        onRetry,
+      },
+    })
+
+    const reopenedDetailsEl = screen
+      .getByText('Steps')
+      .closest('details') as HTMLDetailsElement
+    expect(reopenedDetailsEl.open).toBe(true)
+
+    const alert = screen.getByRole('alert')
+    expect(alert.textContent).toContain('Could not refresh test case details.')
+    await fireEvent.click(within(alert).getByRole('button', { name: 'Retry' }))
+    expect(onRetry).toHaveBeenCalledOnce()
+    detailsView.unmount()
+  })
 })

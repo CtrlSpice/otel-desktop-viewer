@@ -80,6 +80,8 @@
   )
   let lastSeenJumpNonce = 0
   let userToggledGroups = false
+  let initializedStepsState = false
+  let lastHasSteps = false
 
   const expandedGroupKeys = new SvelteSet<string>()
 
@@ -185,6 +187,16 @@
 
   $effect.pre(() => {
     const hasLoadedSteps = groups.some(g => g.steps.length > 0)
+    const hasAnySteps = totalStepCount > 0
+    if (!initializedStepsState) {
+      initializedStepsState = true
+      lastHasSteps = hasAnySteps
+    } else {
+      if (hasAnySteps && !lastHasSteps) {
+        forceOpenNonce++
+      }
+      lastHasSteps = hasAnySteps
+    }
     if (resetKey !== lastResetKey) {
       lastResetKey = resetKey
       pendingJump = null
@@ -621,7 +633,7 @@
 
   .step-row__kind {
     @apply shrink-0 text-xs;
-    color: var(--color-muted);
+    color: var(--color-subtle);
   }
 
   .step-row__duration {

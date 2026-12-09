@@ -103,8 +103,8 @@ func MapPromptfooDocument(doc Value, fileStem string, sourcePath *string, observ
 }
 
 func matchPromptfooMeta(row Value, promptIdx *uint64, promptMetas []promptfooPromptMeta) *promptfooPromptMeta {
-	if promptIdx != nil && int(*promptIdx) < len(promptMetas) {
-		return &promptMetas[int(*promptIdx)]
+	if promptIdx != nil && *promptIdx < uint64(len(promptMetas)) {
+		return &promptMetas[*promptIdx]
 	}
 	if pID := OptString(row.Field("promptId", "prompt_id")); pID != nil {
 		for i := range promptMetas {
@@ -225,17 +225,19 @@ func mapPromptfooResultRow(row Value, defaultOrdinal uint64, promptMetas []promp
 	errMsg := firstString(row.Field("error"), resp.Field("error"))
 	success := OptBool(row.Field("success"))
 	failureReason, hasFailureReason := row.Field("failureReason", "failure_reason").AsInt64()
+	isAssertionFailure := hasFailureReason && failureReason == 1
 
+	// In Promptfoo, ResultFailureReason.ERROR == 2, whereas ASSERT == 1 is an assertion failure.
 	var status *string
-	if (hasFailureReason && failureReason == 2) || (errMsg != nil && (success == nil || !*success)) {
-		// In Promptfoo, ResultFailureReason.ERROR == 2, whereas ASSERT == 1 is an assertion failure.
-		if hasFailureReason && failureReason == 1 {
-			st := "failed"
-			status = &st
-		} else {
-			st := "error"
-			status = &st
-		}
+	if hasFailureReason && failureReason == 2 {
+		st := "error"
+		status = &st
+	} else if isAssertionFailure {
+		st := "failed"
+		status = &st
+	} else if errMsg != nil && (success == nil || !*success) {
+		st := "error"
+		status = &st
 	} else if success != nil {
 		if *success {
 			st := "passed"
@@ -289,6 +291,19 @@ func mapPromptfooResultRow(row Value, defaultOrdinal uint64, promptMetas []promp
 	}
 	if guardrails := resp.NonNullField("guardrails"); guardrails.IsRecorded() {
 		extrasMap["guardrails"] = guardrails
+	}
+	// Preserve assertion mismatch text without populating ErrorMessage so isResultErrorSQL stays false.
+	if isAssertionFailure && errMsg != nil {
+		placedInGrade := false
+		if len(grades) > 0 && grades[0].Name != nil && *grades[0].Name == "overall" && grades[0].Explanation == nil {
+			exp := *errMsg
+			grades[0].Explanation = &exp
+			placedInGrade = true
+		}
+		if !placedInGrade && (len(grades) == 0 || grades[0].Explanation == nil || *grades[0].Explanation != *errMsg) {
+			extrasMap["assertion_error"] = StringValue(*errMsg)
+		}
+		errMsg = nil
 	}
 	var extras Value
 	if len(extrasMap) > 0 {

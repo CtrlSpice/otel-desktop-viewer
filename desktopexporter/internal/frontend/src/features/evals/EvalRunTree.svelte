@@ -21,7 +21,7 @@
   import { selectableTableRow } from '@/components/shared/Tables/selectable-table-row'
   import { escapeForSelector } from '@/components/shared/Tables/table-keyboard-nav'
   import TreeRowIdentity from '@/components/shared/Tree/TreeRowIdentity.svelte'
-  import type { EvalRunDetail } from '@/types/eval-types'
+  import type { EvalCase, EvalRunDetail } from '@/types/eval-types'
   import {
     evalHeaderSubmeta,
     evalRunDisplayName,
@@ -38,6 +38,7 @@
     caseHasRetryLoop,
     columnOptionsForPicker,
     computeEvalRunFooterTotals,
+    computeTreeAriaPositions,
     defaultEvalTreeSort,
     EMPTY_TEXT_CELL,
     evalCaseRowID,
@@ -92,10 +93,27 @@
   })
   let run = $derived(incomingRun ?? retainedRun)
 
+  type CaseHydrationSnapshot = {
+    readonly sig: string
+    readonly hydrated: boolean
+  }
+
+  function caseHydrationSnapshot(tc: EvalCase): CaseHydrationSnapshot {
+    return {
+      sig: tc.results
+        .map(res => `${encodeURIComponent(res.id)}:${resultStepCount(res)}`)
+        .join(','),
+      hydrated: tc.results.every(
+        res => res.steps.length > 0 || resultStepCount(res) === 0
+      ),
+    }
+  }
+
   let hostEl = $state<HTMLDivElement | null>(null)
   let userSort = $state<EvalTreeSort | null>(null)
   let lastRunID = $state<string | null>(null)
   let lastHydrationRunRef: EvalRunDetail | null = null
+  let lastCaseHydrationSnapshots = new Map<string, CaseHydrationSnapshot>()
   let caseFilter = $state<EvalCaseFilterMode>('all')
   let pendingExpandAllLoops = $state(false)
   let stepJumpSeq = 0
@@ -181,11 +199,23 @@
         run.graders[0] ?? null
       )[0]
       selectedRowID = firstCase ? evalCaseRowID(firstCase.id) : null
+      lastCaseHydrationSnapshots = new Map(
+        run.cases.map(tc => [tc.id, caseHydrationSnapshot(tc)])
+      )
     } else if (run !== lastHydrationRunRef) {
       lastHydrationRunRef = run
-      const rehydrateIDs = run.cases
-        .filter(tc => isCaseExpandedForHydration(tc))
-        .map(tc => tc.id)
+      const nextSnapshots = new Map<string, CaseHydrationSnapshot>()
+      const rehydrateIDs: string[] = []
+      for (const tc of run.cases) {
+        const snap = caseHydrationSnapshot(tc)
+        nextSnapshots.set(tc.id, snap)
+        if (!isCaseExpandedForHydration(tc)) continue
+        const prev = lastCaseHydrationSnapshots.get(tc.id)
+        if (!prev || prev.sig !== snap.sig || prev.hydrated) {
+          rehydrateIDs.push(tc.id)
+        }
+      }
+      lastCaseHydrationSnapshots = nextSnapshots
       if (rehydrateIDs.length > 0) {
         untrack(() => onExpandAllSteps?.(run.id, rehydrateIDs))
       }
@@ -318,6 +348,8 @@
       currencyMode
     )
   )
+
+  let rowAriaMeta = $derived(computeTreeAriaPositions(rows))
 
   $effect.pre(() => {
     if (rows.length === 0) {
@@ -776,6 +808,7 @@
       caption={`${displayName} test cases`}
       fillColumn="case"
       selectable
+      tableRole="treegrid"
     >
       {#snippet header()}
         <tr>
@@ -830,11 +863,15 @@
       {/snippet}
 
       {#snippet children()}
-        {#each rows as row (row.id)}
+        {#each rows as row, rowIdx (row.id)}
           {@const toggleKey = row.toggleKey}
+          {@const ariaMeta = rowAriaMeta[rowIdx]}
           <tr
             class="table-row item-state"
             class:table-row--selected={selectedRowID === row.id}
+            aria-level={ariaMeta?.level}
+            aria-posinset={ariaMeta?.posInSet}
+            aria-setsize={ariaMeta?.setSize}
             aria-selected={selectedRowID === row.id}
             aria-expanded={toggleKey ? !row.subtreeCollapsed : undefined}
             data-eval-row-id={row.id}
@@ -928,8 +965,7 @@
                   class="table-cell truncate"
                   class:text-right={col.numeric}
                   class:tabular-nums={col.numeric}
-                  class:eval-cell--muted={row.depth > 0 && col.numeric}
-                  class:eval-cell--subtle={!(row.depth > 0 && col.numeric) &&
+                  class:eval-cell--subtle={(row.depth > 0 && col.numeric) ||
                     Boolean(cell?.subtle)}
                 >
                   {#if cell && cell.text}
@@ -1091,10 +1127,6 @@
 
   .eval-grader-cell--child,
   .eval-grader-cell--child .eval-grader-cell__qual,
-  .eval-cell--muted {
-    color: var(--color-muted);
-  }
-
   .eval-cell--subtle {
     color: var(--color-subtle);
   }

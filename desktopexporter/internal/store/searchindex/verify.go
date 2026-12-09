@@ -37,6 +37,7 @@ const (
 	condEvalResult
 	condEvalGrade
 	condEvalStep
+	condEvalUnscopedDoc
 )
 
 type compiledBranch struct {
@@ -201,11 +202,27 @@ func compileTextAndVerifySearch(
 		return "", "", nil, err
 	}
 
+	if (root.isConstTrue || root.isConstFalse) && len(params) > len(timeParams) {
+		params = append([]search.NamedParam(nil), timeParams...)
+		c.ctes = nil
+		c.tokenHits = nil
+		c.specParamIdxs = nil
+		c.expMaskChunks = map[int]bool{}
+		c.caseMaskChunks = map[int]bool{}
+		c.resMaskChunks = map[int]bool{}
+		c.expGradeMaskChunks = map[int]bool{}
+		c.resGradeMaskChunks = map[int]bool{}
+	}
+
 	var predicate string
 	if root.isConstTrue {
 		predicate = "true"
 	} else if root.isConstFalse {
 		predicate = "false"
+	} else if !opts.RootPrefilterOnly && !root.hasVerify && signal != "log" {
+		noSpecOpts := opts
+		noSpecOpts.RootPrefilterOnly = true
+		return compileTextAndVerifySearch(node, mapper, timeCondition, timeParams, signal, shared, noSpecOpts)
 	} else if signal == "experiment" && (opts.StepVerifyMode == StepVerifyScalarOnly || opts.StepVerifyMode == StepVerifyPayloadOnly) && !opts.EvalCaseScope {
 		predicate, err = c.buildExperimentVerifyExpr(root)
 		if err != nil {
@@ -379,15 +396,14 @@ func (c *textPlanCompiler) compileNode(node *search.QueryNode) (compiledBranch, 
 		if node.Group == nil {
 			return compiledBranch{}, fmt.Errorf("BuildConditions: invalid group: missing group data: %w", search.ErrInvalidQuery)
 		}
-		if c.signal == "experiment" && strings.EqualFold(node.Group.LogicalOperator, "AND") {
-			distributed := distributeExperimentGradeAND(node)
-			if distributed != node {
-				return c.compileNode(distributed)
-			}
-		}
 		op := strings.ToUpper(node.Group.LogicalOperator)
 		if op != "AND" && op != "OR" {
 			return compiledBranch{}, fmt.Errorf("invalid logical operator %s: %w", node.Group.LogicalOperator, search.ErrInvalidQuery)
+		}
+		node = flattenSameOpGroup(node)
+		if c.signal == "experiment" && op == "AND" {
+			node = distributeExperimentGradeAND(node)
+			op = strings.ToUpper(node.Group.LogicalOperator)
 		}
 		var children []compiledBranch
 		for i := range node.Group.Children {
@@ -646,14 +662,19 @@ func (c *textPlanCompiler) compileConditionLeaf(node *search.QueryNode, q *searc
 		if c.opts.StepVerifyMode == StepVerifyScalarOnly && kind == condEvalStep && evalStepFieldUsesPayload(q) {
 			return compiledBranch{isConstFalse: true}, nil
 		}
-		if c.opts.StepVerifyMode == StepVerifyPayloadOnly && (kind != condEvalStep || !evalStepFieldUsesPayload(q)) {
+		if c.opts.StepVerifyMode == StepVerifyPayloadOnly && (!evalStepFieldUsesPayload(q) || (kind != condEvalStep && kind != condEvalUnscopedDoc)) {
 			return compiledBranch{isConstFalse: true}, nil
 		}
 	}
 
 	if c.opts.SkipAttributeCatalogue {
 		rootExactSQL := ""
-		if kind == condRootExact || (c.opts.EvalCaseScope && (kind == condEvalCase || kind == condEvalResult || kind == condEvalGrade || kind == condEvalStep)) {
+		if kind == condEvalUnscopedDoc {
+			tmpParams := append([]search.NamedParam(nil), *c.params...)
+			if _, _, err := c.buildNativeCondsWithParams(field, q, false, &tmpParams); err != nil {
+				return compiledBranch{}, err
+			}
+		} else if kind == condRootExact || (c.opts.EvalCaseScope && (kind == condEvalCase || kind == condEvalResult || kind == condEvalGrade || kind == condEvalStep)) {
 			var err error
 			rootExactSQL, _, err = c.buildNativeConds(field, q, false)
 			if err != nil {
@@ -692,12 +713,30 @@ func (c *textPlanCompiler) compileConditionLeaf(node *search.QueryNode, q *searc
 		}, nil
 	}
 
+	if c.signal == "experiment" && kind == condEvalUnscopedDoc &&
+		(c.opts.StepVerifyMode == StepVerifyScalarOnly || c.opts.StepVerifyMode == StepVerifyPayloadOnly) {
+		tmpParams := append([]search.NamedParam(nil), *c.params...)
+		if _, _, err := c.buildNativeCondsWithParams(field, q, false, &tmpParams); err != nil {
+			return compiledBranch{}, err
+		}
+		return compiledBranch{
+			node:          node,
+			query:         q,
+			kind:          kind,
+			prefilterSQL:  "true",
+			hasChildAmbig: true,
+		}, nil
+	}
+
 	nativeSQL, prefilterSQL, err := c.buildNativeConds(field, q, true)
 	if err != nil {
 		return compiledBranch{}, err
 	}
 	if c.signal == "experiment" && kind == condEvalStep && !evalStepFieldUsesPayload(q) {
 		prefilterSQL = strings.Replace(prefilterSQL, "exists(select 1 from eval_steps st where ", "exists(select 1 from eval_step_rows st where ", 1)
+	}
+	if kind == condEvalUnscopedDoc {
+		nativeSQL = ""
 	}
 	return compiledBranch{
 		node:          node,
@@ -710,7 +749,11 @@ func (c *textPlanCompiler) compileConditionLeaf(node *search.QueryNode, q *searc
 }
 
 func (c *textPlanCompiler) buildNativeConds(field *search.FieldDefinition, q *search.Query, correlate bool) (string, string, error) {
-	exprs, err := c.mapper(field, q, c.params)
+	return c.buildNativeCondsWithParams(field, q, correlate, c.params)
+}
+
+func (c *textPlanCompiler) buildNativeCondsWithParams(field *search.FieldDefinition, q *search.Query, correlate bool, params *[]search.NamedParam) (string, string, error) {
+	exprs, err := c.mapper(field, q, params)
 	if err != nil {
 		return "", "", fmt.Errorf("resolve search value: %w", err)
 	}
@@ -718,7 +761,7 @@ func (c *textPlanCompiler) buildNativeConds(field *search.FieldDefinition, q *se
 	for _, e := range exprs {
 		corr := e.Correlation
 		e.Correlation = ""
-		cond, err := search.BuildOperatorCondition(e, q, c.params)
+		cond, err := search.BuildOperatorCondition(e, q, params)
 		if err != nil {
 			return "", "", fmt.Errorf("build operator condition: %w", err)
 		}
@@ -821,6 +864,8 @@ func (c *textPlanCompiler) classifyCondition(field *search.FieldDefinition) text
 			return condSpanUnscopedAttr
 		case "metric":
 			return condMetricUnscopedAttr
+		case "experiment":
+			return condEvalUnscopedDoc
 		default:
 			return condRootExact
 		}
@@ -1775,15 +1820,34 @@ func (c *textPlanCompiler) verifyMaskLeftJoinsSQL(condSQL, expOwner, caseOwner s
 	return b.String()
 }
 
+func (c *textPlanCompiler) activeMaskChunks() []int {
+	merged := map[int]bool{}
+	for _, m := range []map[int]bool{
+		c.expMaskChunks,
+		c.caseMaskChunks,
+		c.resMaskChunks,
+		c.expGradeMaskChunks,
+		c.resGradeMaskChunks,
+	} {
+		for k, v := range m {
+			if v {
+				merged[k] = true
+			}
+		}
+	}
+	return sortedMaskKeys(merged)
+}
+
 func (c *textPlanCompiler) emitExperimentGradeCTEs() {
-	if c.signal != "experiment" || (len(c.expMaskChunks) == 0 && len(c.caseMaskChunks) == 0 && len(c.resMaskChunks) == 0 && len(c.expGradeMaskChunks) == 0 && len(c.resGradeMaskChunks) == 0) {
+	chunks := c.activeMaskChunks()
+	if c.signal != "experiment" || len(chunks) == 0 {
 		return
 	}
 	if c.opts.EvalCaseScope {
 		casesTable := c.caseScope.CasesTable
 		resultsTable := c.caseScope.ResultsTable
 		gradesTable := c.caseScope.GradesTable
-		for chunk := range c.specParamIdxs {
+		for _, chunk := range chunks {
 			sp := c.specParam(chunk)
 			if c.expMaskChunks[chunk] {
 				c.ctes = append(c.ctes, fmt.Sprintf(
@@ -1828,7 +1892,7 @@ func (c *textPlanCompiler) emitExperimentGradeCTEs() {
 	} else if c.opts.TargetExperimentListExpr != "" {
 		expAndSQL = " and g.experiment_id in " + c.opts.TargetExperimentListExpr
 	}
-	for chunk := range c.specParamIdxs {
+	for _, chunk := range chunks {
 		sp := c.specParam(chunk)
 		if c.expMaskChunks[chunk] {
 			c.ctes = append(c.ctes, fmt.Sprintf(
@@ -1874,6 +1938,9 @@ func (c *textPlanCompiler) evalRoleCanSatisfy(b compiledBranch, role string, ind
 		}
 		if b.kind == condRootExact {
 			return !independentOwners || role == "experiment" || (c.opts.EvalCaseScope && role == "case")
+		}
+		if b.kind == condEvalUnscopedDoc {
+			return c.evalUnscopedSatisfiable(b.query, role, independentOwners)
 		}
 		if independentOwners {
 			switch role {
@@ -1927,12 +1994,185 @@ func evalStepFieldUsesPayload(q *search.Query) bool {
 	if q == nil || q.Field == nil {
 		return false
 	}
+	if path := q.Field.UnscopedPath(); len(path) > 0 {
+		root, ok := path[0].(string)
+		return ok && (root == "input" || root == "output" || root == "extras")
+	}
 	ref, err := q.Field.Reference("experiment")
 	if err != nil || ref.Owner != "step" || len(ref.Path) == 0 {
 		return false
 	}
 	root, ok := ref.Path[0].(string)
 	return ok && (root == "input" || root == "output" || root == "extras")
+}
+
+func evalOwnersForDocRoot(root string) []string {
+	switch root {
+	case "config":
+		return []string{"experiment"}
+	case "metadata":
+		return []string{"experiment", "case"}
+	case "input":
+		return []string{"case", "step"}
+	case "target":
+		return []string{"case"}
+	case "output":
+		return []string{"result", "step"}
+	case "extras":
+		return []string{"result", "grade", "step"}
+	default:
+		return nil
+	}
+}
+
+func (c *textPlanCompiler) evalUnscopedOwnersForRole(owners []string, role string, independentOwners bool, stepMode StepVerifyMode) []string {
+	var allowed []string
+	for _, own := range owners {
+		if independentOwners {
+			switch role {
+			case "experiment":
+				if own == "experiment" {
+					allowed = append(allowed, own)
+				}
+			case "grade":
+				if own == "grade" {
+					allowed = append(allowed, own)
+				}
+			case "case":
+				if own == "case" || (c.opts.EvalCaseScope && own == "experiment") {
+					allowed = append(allowed, own)
+				}
+			case "result":
+				if own == "result" {
+					allowed = append(allowed, own)
+				}
+			case "step":
+				if own == "step" && stepMode != StepVerifyScalarOnly {
+					allowed = append(allowed, own)
+				}
+			}
+			continue
+		}
+		switch role {
+		case "experiment":
+			if own == "experiment" || own == "grade" {
+				allowed = append(allowed, own)
+			}
+		case "grade":
+			if own == "grade" {
+				allowed = append(allowed, own)
+			}
+		case "case":
+			if own == "experiment" || own == "case" || own == "grade" {
+				allowed = append(allowed, own)
+			}
+		case "result":
+			if own == "experiment" || own == "case" || own == "result" || own == "grade" {
+				allowed = append(allowed, own)
+			}
+		case "step":
+			if own == "experiment" || own == "case" || own == "result" || own == "grade" || (own == "step" && stepMode != StepVerifyScalarOnly) {
+				allowed = append(allowed, own)
+			}
+		}
+	}
+	return allowed
+}
+
+func (c *textPlanCompiler) evalUnscopedSatisfiable(q *search.Query, role string, independentOwners bool) bool {
+	if q == nil || q.Field == nil {
+		return false
+	}
+	path := q.Field.UnscopedPath()
+	if len(path) < 2 {
+		return false
+	}
+	root, ok := path[0].(string)
+	if !ok {
+		return false
+	}
+	owners := evalOwnersForDocRoot(root)
+	if len(owners) == 0 {
+		return !independentOwners || role == "experiment" || (c.opts.EvalCaseScope && role == "case")
+	}
+	stepMode := c.effectiveStepVerifyMode(independentOwners)
+	return len(c.evalUnscopedOwnersForRole(owners, role, independentOwners, stepMode)) > 0
+}
+
+func (c *textPlanCompiler) evalEvalUnscopedNative(q *search.Query, role string, independentOwners bool, stepMode StepVerifyMode) (string, error) {
+	path := q.Field.UnscopedPath()
+	root, ok := path[0].(string)
+	if !ok || len(path) < 2 {
+		return "", fmt.Errorf("unscoped field must address a document value: %w", search.ErrInvalidQuery)
+	}
+	owners := evalOwnersForDocRoot(root)
+	if len(owners) == 0 {
+		exprs, err := c.mapper(q.Field, q, c.params)
+		if err != nil {
+			return "", err
+		}
+		conds := make([]string, 0, len(exprs))
+		for _, e := range exprs {
+			e.Correlation = ""
+			cond, err := search.BuildOperatorCondition(e, q, c.params)
+			if err != nil {
+				return "", err
+			}
+			conds = append(conds, cond)
+		}
+		if len(conds) == 0 {
+			return "false", nil
+		}
+		if len(conds) == 1 {
+			return conds[0], nil
+		}
+		return "(" + strings.Join(conds, " or ") + ")", nil
+	}
+	active := c.evalUnscopedOwnersForRole(owners, role, independentOwners, stepMode)
+	if len(active) == 0 {
+		return "false", nil
+	}
+	expRef := c.expRefSQL()
+	var conds []string
+	for _, owner := range active {
+		fCopy := search.FieldDefinition{Owner: owner, Path: path, Type: q.Field.Type}
+		exprs, err := c.mapper(&fCopy, q, c.params)
+		if err != nil {
+			return "", err
+		}
+		for _, e := range exprs {
+			e.Correlation = ""
+			cond, err := search.BuildOperatorCondition(e, q, c.params)
+			if err != nil {
+				return "", err
+			}
+			if owner == "grade" && role != "grade" {
+				if c.opts.EvalCaseScope {
+					switch role {
+					case "experiment", "case":
+						cond = "exists (select 1 from " + c.caseScope.GradesTable + " g where g.target_kind = 'experiment' and (" + cond + ") limit 1)"
+					default:
+						cond = "exists (select 1 from " + c.caseScope.GradesTable + " g where (g.target_kind = 'experiment' or g.result_id = r.id) and (" + cond + ") limit 1)"
+					}
+				} else {
+					switch role {
+					case "experiment", "case":
+						cond = "exists (select 1 from eval_grades g where g.experiment_id = " + expRef + " and g.target_kind = 'experiment' and (" + cond + ") limit 1)"
+					default:
+						cond = "exists (select 1 from eval_grades g where g.experiment_id = " + expRef + " and (g.target_kind = 'experiment' or g.result_id = r.id) and (" + cond + ") limit 1)"
+					}
+				}
+			}
+			conds = append(conds, cond)
+		}
+	}
+	if len(conds) == 0 {
+		return "false", nil
+	}
+	if len(conds) == 1 {
+		return conds[0], nil
+	}
+	return "(" + strings.Join(conds, " or ") + ")", nil
 }
 
 func stepBranchNeedsPayload(b compiledBranch) bool {
@@ -2346,6 +2586,8 @@ func (c *textPlanCompiler) evalEvalRoleTree(b, scopeRoot compiledBranch, role st
 	switch b.kind {
 	case condRootExact:
 		return b.rootExactSQL, nil
+	case condEvalUnscopedDoc:
+		return c.evalEvalUnscopedNative(b.query, role, independentOwners, stepMode)
 	case condEvalCase:
 		if role == "case" || role == "result" || role == "step" {
 			return b.rootExactSQL, nil

@@ -329,7 +329,7 @@ func spoolMultipartEvalImport(mr *multipart.Reader, tmpDir string) (string, stri
 		return "", "", errors.New("single-file upload mode received multiple files")
 	}
 
-	isFolderUpload := mode == "directory" || len(writtenPaths) > 1 || strings.Contains(writtenPaths[0], "/")
+	isFolderUpload := mode == "directory" || (mode != "file" && (len(writtenPaths) > 1 || strings.Contains(writtenPaths[0], "/")))
 	if !isFolderUpload {
 		singleRel := writtenPaths[0]
 		display := sanitizeDisplayOverride(explicitName)

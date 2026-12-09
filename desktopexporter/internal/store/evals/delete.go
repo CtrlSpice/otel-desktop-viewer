@@ -48,15 +48,8 @@ func evalRefsFromRecordsSQL(targetCTE, filter string) string {
 		where s.step_id is not null`
 }
 
-func collectOwnerIDsForExperiments(ctx context.Context, tx *sql.Tx, expIDs []string) ([]int64, error) {
-	if len(expIDs) == 0 {
-		return nil, nil
-	}
-	q := `with ` + evalRefsFromRecordsSQL(
-		`target_ids as materialized (select id from uuid_list($1)), refs as (`,
-		` where id in (select id from target_ids)`,
-	) + `) select o.id from refs r join search_owners o using(ref)`
-	rows, err := tx.QueryContext(ctx, q, expIDs)
+func queryInt64Column(ctx context.Context, tx *sql.Tx, query string, args ...any) ([]int64, error) {
+	rows, err := tx.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -72,30 +65,17 @@ func collectOwnerIDsForExperiments(ctx context.Context, tx *sql.Tx, expIDs []str
 	return ids, rows.Err()
 }
 
-func collectAllEvalOwnerIDs(ctx context.Context, tx *sql.Tx) ([]int64, error) {
-	var hasRecords bool
-	if err := tx.QueryRowContext(ctx, `select exists(select 1 from eval_records limit 1)`).Scan(&hasRecords); err != nil {
-		return nil, err
-	}
-	if !hasRecords {
+func collectOwnerIDsForExperiments(ctx context.Context, tx *sql.Tx, expIDs []string) ([]int64, error) {
+	if len(expIDs) == 0 {
 		return nil, nil
 	}
-	q := `with refs as (` + evalRefsFromRecordsSQL("", "") + `)
-		select o.id from refs r join search_owners o using(ref)`
-	rows, err := tx.QueryContext(ctx, q)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var ids []int64
-	for rows.Next() {
-		var id int64
-		if scanErr := rows.Scan(&id); scanErr != nil {
-			return nil, scanErr
-		}
-		ids = append(ids, id)
-	}
-	return ids, rows.Err()
+	return queryInt64Column(ctx, tx,
+		`select id from search_owners where signal = 'experiment' and try_cast(root_key as uuid) in (select id from uuid_list($1))`,
+		expIDs)
+}
+
+func collectAllEvalOwnerIDs(ctx context.Context, tx *sql.Tx) ([]int64, error) {
+	return queryInt64Column(ctx, tx, `select id from search_owners where signal = 'experiment'`)
 }
 
 // DeleteRun deletes one Run (experiment_id) from eval_records and garbage-collects

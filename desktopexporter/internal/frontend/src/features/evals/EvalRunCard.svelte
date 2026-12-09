@@ -193,7 +193,7 @@
 
   .eval-run-card__cue {
     @apply text-xs font-normal;
-    color: var(--color-muted);
+    color: var(--color-subtle);
   }
 
   .eval-run-card__subtitle {
