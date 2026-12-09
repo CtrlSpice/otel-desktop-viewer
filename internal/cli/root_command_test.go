@@ -37,6 +37,7 @@ func TestCommandHelpSnapshotsGolden(t *testing.T) {
 		{name: "export_trace", args: []string{"export", "trace", "--help"}},
 		{name: "import", args: []string{"import", "--help"}},
 		{name: "settings", args: []string{"settings", "--help"}},
+		{name: "stats", args: []string{"stats", "--help"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			started := false
@@ -56,6 +57,7 @@ func TestCommandHelpSnapshotsGolden(t *testing.T) {
 			if tc.name == "root" && cliEvalsBuilt {
 				assert.Contains(t, out, "evals")
 				assert.Contains(t, out, "eval ")
+				assert.Contains(t, out, "stats")
 				assert.Contains(t, out, "COMMANDS")
 			} else {
 				assertGolden(t, "help_"+tc.name, out)
@@ -385,9 +387,9 @@ func TestRootExposesOnlyViewerCommandsAndFlags(t *testing.T) {
 			names = append(names, child.Name())
 		}
 	}
-	wantNames := []string{"attributes", "export", "import", "log", "logs", "metric", "metrics", "query", "services", "settings", "skills", "span", "trace", "traces"}
+	wantNames := []string{"attributes", "export", "import", "log", "logs", "metric", "metrics", "query", "services", "settings", "skills", "span", "stats", "trace", "traces"}
 	if cliEvalsBuilt {
-		wantNames = []string{"attributes", "eval", "evals", "export", "import", "log", "logs", "metric", "metrics", "query", "services", "settings", "skills", "span", "trace", "traces"}
+		wantNames = []string{"attributes", "eval", "evals", "export", "import", "log", "logs", "metric", "metrics", "query", "services", "settings", "skills", "span", "stats", "trace", "traces"}
 	}
 	assert.Equal(t, wantNames, names)
 	for _, forbidden := range []string{"config", "set", "feature-gates"} {
@@ -500,7 +502,7 @@ func TestSubcommandDefaultEndpointFromSavedSettings(t *testing.T) {
 			case strings.HasPrefix(r.URL.Path, "/v1/"):
 				body = `{}`
 			default:
-				var req queryRPCRequest
+				var req rpcRequestEnvelope
 				_ = decodeExactJSONFromReader(r.Body, &req)
 				switch req.Method {
 				case "query":
@@ -513,6 +515,8 @@ func TestSubcommandDefaultEndpointFromSavedSettings(t *testing.T) {
 					body = `{"jsonrpc":"2.0","id":1,"result":{"status":"notFound","spanID":"000000000000002a"}}`
 				case "getEvalRunView":
 					body = `{"jsonrpc":"2.0","id":1,"result":{"run":{"id":"018f0000-0000-7000-8000-000000000001","evaluation":"ev","name":"nm","source":"src","observedTimestamp":"1","caseCount":0,"resultCount":0,"passedCount":0,"failedCount":0,"errorCount":0,"hasPassRule":false,"hasError":false,"toolCallCount":0,"hasToolError":false,"summaryGrades":[]},"comparableRunIDs":[],"graders":[],"cases":[],"results":[],"grades":[],"steps":[]}}`
+				case "getStats":
+					body = `{"jsonrpc":"2.0","id":1,"result":{"storage":{"sizeBytes":0,"maxSizeBytes":0},"traces":{"traceCount":0,"spanCount":0,"serviceCount":0,"errorCount":0,"lastReceived":null},"logs":{"logCount":0,"errorCount":0,"lastReceived":null},"metrics":{"metricCount":0,"dataPointCount":0,"lastReceived":null},"rejections":[]}}`
 				default:
 					body = `{"jsonrpc":"2.0","id":1,"result":[]}`
 				}
@@ -542,6 +546,7 @@ func TestSubcommandDefaultEndpointFromSavedSettings(t *testing.T) {
 		{"export", "trace", "0123456789abcdef0123456789abcdef"},
 		{"import", importFile},
 		{"settings"},
+		{"stats"},
 	}
 	if cliEvalsBuilt {
 		subcommands = append(subcommands, []string{"evals"}, []string{"eval", "018f0000-0000-7000-8000-000000000001"})

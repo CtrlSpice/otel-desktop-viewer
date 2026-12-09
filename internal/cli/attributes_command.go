@@ -75,11 +75,12 @@ func newAttributeKeysCommand(client *http.Client, now func() time.Time) *cobra.C
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			cmd.SilenceUsage, cmd.SilenceErrors = true, true
-			query, err := resolveAttributeSearch(cmd, options, signal, ownerType, true, now())
+			endpoint := resolveCommandEndpoint(cmd, options.Endpoint)
+			query, window, err := resolveAttributeSearch(cmd, client, endpoint, options, signal, ownerType, true, now())
 			if err != nil {
 				return err
 			}
-			_, result, err := requestQuery(cmd.Context(), client, resolveCommandEndpoint(cmd, options.Endpoint), attributeKeysSQL(query), uint64(query.Limit))
+			_, result, err := requestQuery(cmd.Context(), client, endpoint, attributeKeysSQL(query), uint64(query.Limit))
 			if err != nil {
 				return err
 			}
@@ -92,17 +93,24 @@ func newAttributeKeysCommand(client *http.Client, now func() time.Time) *cobra.C
 				keys = append(keys, key)
 			}
 			if jsonOutput {
-				return json.NewEncoder(cmd.OutOrStdout()).Encode(attributeKeysResult{Keys: keys, Truncated: result.Truncated})
+				if err := json.NewEncoder(cmd.OutOrStdout()).Encode(attributeKeysResult{Keys: keys, Truncated: result.Truncated}); err != nil {
+					return err
+				}
+				maybeWriteEmptyWindowHint(cmd, client, endpoint, options, window, len(keys), false)
+				return nil
 			}
 			rows := make([][]any, 0, len(keys))
 			for _, key := range keys {
 				rows = append(rows, []any{key.Key, key.Kind, key.FoundOn})
 			}
-			_, err = io.WriteString(cmd.OutOrStdout(), formatQueryColumns(queryResult{
+			if _, err := io.WriteString(cmd.OutOrStdout(), formatQueryColumns(queryResult{
 				Columns: []queryColumn{{Name: "key"}, {Name: "kind"}, {Name: "foundOn"}},
 				Rows:    rows, Truncated: result.Truncated,
-			}))
-			return err
+			})); err != nil {
+				return err
+			}
+			maybeWriteEmptyWindowHint(cmd, client, endpoint, options, window, len(keys), false)
+			return nil
 		},
 	}
 	addAttributeFlags(cmd, &options, &signal, &ownerType, &jsonOutput)
@@ -129,11 +137,12 @@ func newAttributeValuesCommand(client *http.Client, now func() time.Time) *cobra
 		Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			cmd.SilenceUsage, cmd.SilenceErrors = true, true
-			query, err := resolveAttributeSearch(cmd, options, signal, ownerType, false, now())
+			endpoint := resolveCommandEndpoint(cmd, options.Endpoint)
+			query, window, err := resolveAttributeSearch(cmd, client, endpoint, options, signal, ownerType, false, now())
 			if err != nil {
 				return err
 			}
-			_, result, err := requestQuery(cmd.Context(), client, resolveCommandEndpoint(cmd, options.Endpoint), attributeValuesSQL(query, args[0]), uint64(query.Limit))
+			_, result, err := requestQuery(cmd.Context(), client, endpoint, attributeValuesSQL(query, args[0]), uint64(query.Limit))
 			if err != nil {
 				return err
 			}
@@ -146,7 +155,11 @@ func newAttributeValuesCommand(client *http.Client, now func() time.Time) *cobra
 				values = append(values, value)
 			}
 			if jsonOutput {
-				return json.NewEncoder(cmd.OutOrStdout()).Encode(attributeValuesResult{Key: args[0], Values: values, Truncated: result.Truncated})
+				if err := json.NewEncoder(cmd.OutOrStdout()).Encode(attributeValuesResult{Key: args[0], Values: values, Truncated: result.Truncated}); err != nil {
+					return err
+				}
+				maybeWriteEmptyWindowHint(cmd, client, endpoint, options, window, len(values), false)
+				return nil
 			}
 			rows := make([][]any, 0, len(values))
 			for _, value := range values {
@@ -159,11 +172,14 @@ func newAttributeValuesCommand(client *http.Client, now func() time.Time) *cobra
 				}
 				rows = append(rows, []any{tagged.Value, tagged.Kind, value.Count, strconv.FormatFloat(value.RelativeFrequency*100, 'f', 2, 64) + "%", value.FoundOn})
 			}
-			_, err = io.WriteString(cmd.OutOrStdout(), formatQueryColumns(queryResult{
+			if _, err := io.WriteString(cmd.OutOrStdout(), formatQueryColumns(queryResult{
 				Columns: []queryColumn{{Name: "value"}, {Name: "kind"}, {Name: "count"}, {Name: "percentage"}, {Name: "foundOn"}},
 				Rows:    rows, Truncated: result.Truncated,
-			}))
-			return err
+			})); err != nil {
+				return err
+			}
+			maybeWriteEmptyWindowHint(cmd, client, endpoint, options, window, len(values), false)
+			return nil
 		},
 	}
 	addAttributeFlags(cmd, &options, &signal, &ownerType, &jsonOutput)
@@ -179,25 +195,39 @@ func addAttributeFlags(cmd *cobra.Command, options *telemetrySearchOptions, sign
 	cmd.Flags().StringVar(ownerType, "owner-type", "", "Limit to one owner: span/event/link (traces), log (logs), datapoint/exemplar/metadata (metrics), resource or scope")
 }
 
-func resolveAttributeSearch(cmd *cobra.Command, options telemetrySearchOptions, signal, ownerType string, keysOnly bool, now time.Time) (attributeSearchQuery, error) {
+func resolveAttributeSearch(cmd *cobra.Command, client *http.Client, endpoint string, options telemetrySearchOptions, signal, ownerType string, keysOnly bool, now time.Time) (attributeSearchQuery, resolvedTelemetryWindow, error) {
 	if signal == "" && cmd.Flags().Changed("signal") {
-		return attributeSearchQuery{}, fmt.Errorf("--signal cannot be empty")
+		return attributeSearchQuery{}, resolvedTelemetryWindow{}, fmt.Errorf("--signal cannot be empty")
 	}
 	if ownerType == "" && cmd.Flags().Changed("owner-type") {
-		return attributeSearchQuery{}, fmt.Errorf("--owner-type cannot be empty")
+		return attributeSearchQuery{}, resolvedTelemetryWindow{}, fmt.Errorf("--owner-type cannot be empty")
 	}
-	query, err := resolveTelemetrySearch(options, cmd.Flags().Changed("since"), now)
-	if err != nil {
-		return attributeSearchQuery{}, err
+	flags := telemetryWindowFlagsFromCommand(cmd, false)
+	if _, err := validateTelemetryWindowOptions(options, flags); err != nil {
+		return attributeSearchQuery{}, resolvedTelemetryWindow{}, err
 	}
 	var b discovery.Builder
+	// Validate --signal and --owner-type offline before fetching stats for --anchor latest.
+	if keysOnly {
+		if _, err := b.AttributeKeyRecords(discovery.Query{}, signal, ownerType); err != nil {
+			return attributeSearchQuery{}, resolvedTelemetryWindow{}, err
+		}
+	} else {
+		if _, err := b.AttributeRecords(discovery.Query{}, signal, ownerType); err != nil {
+			return attributeSearchQuery{}, resolvedTelemetryWindow{}, err
+		}
+	}
+	window, err := resolveTelemetryWindowForCommand(cmd.Context(), client, endpoint, options, flags, now, false)
+	if err != nil {
+		return attributeSearchQuery{}, resolvedTelemetryWindow{}, err
+	}
 	var records string
 	if keysOnly {
-		records, err = b.AttributeKeyRecords(discoveryQuery(query), signal, ownerType)
+		records, err = b.AttributeKeyRecords(discoveryQuery(window.Query), signal, ownerType)
 	} else {
-		records, err = b.AttributeRecords(discoveryQuery(query), signal, ownerType)
+		records, err = b.AttributeRecords(discoveryQuery(window.Query), signal, ownerType)
 	}
-	return attributeSearchQuery{telemetrySearchQuery: query, builder: b, records: records}, err
+	return attributeSearchQuery{telemetrySearchQuery: window.Query, builder: b, records: records}, window, err
 }
 
 func decodeAttributeEntry(row []any, entry any) error {

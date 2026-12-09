@@ -14,15 +14,28 @@ Reuse the user's viewer and leave it running. Start a viewer only if asked. Keep
 
 ## Find telemetry
 
-`services` lists counts and `serviceIdentity`. `services connections <service-identity>` lists recorded parent–child connections. Follow its next-page hint.
+Run `stats` first to check stored record counts, latest timestamps, and rejections:
 
-Use `traces`, `logs`, or `metrics` to find records. Searches default to the last hour and 25 rows:
+```sh
+otel-desktop-viewer stats
+```
+
+`services` lists counts and `serviceIdentity`. `services connections <service-identity>` lists recorded parent-child connections. Follow its next-page hint.
+
+Use `traces`, `logs`, or `metrics` to find records. Searches default to the last hour from now (`--since 1h --anchor now`) and 25 rows:
 
 ```sh
 otel-desktop-viewer logs --service checkout --since 30m
 ```
 
-For a fixed window, use `--start` or `--end` or both instead of `--since`. Check the endpoint and filters before reporting no matches. Increase `--limit` when a result reports truncation and you need more rows.
+For historical data older than `--since`, pass `--anchor latest` to look back from the newest stored timestamp, or pass `--all-time` to remove time bounds while keeping `--limit`:
+
+```sh
+otel-desktop-viewer traces --anchor latest --since 1h
+otel-desktop-viewer logs --all-time
+```
+
+For a fixed window, use `--start` or `--end` or both instead of `--since`, `--anchor`, or `--all-time`. Check the endpoint and filters before reporting no matches. Increase `--limit` when a result reports truncation and you need more rows.
 
 ### Attribute keys and values
 

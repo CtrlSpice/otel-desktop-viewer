@@ -64,11 +64,12 @@ func newServicesCommand(client *http.Client, now func() time.Time) *cobra.Comman
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			cmd.SilenceUsage, cmd.SilenceErrors = true, true
-			query, err := resolveTelemetrySearch(options, cmd.Flags().Changed("since"), now())
+			endpoint := resolveCommandEndpoint(cmd, options.Endpoint)
+			window, err := resolveTelemetryWindowForCommand(cmd.Context(), client, endpoint, options, telemetryWindowFlagsFromCommand(cmd, false), now(), false)
 			if err != nil {
 				return err
 			}
-			_, result, err := requestQuery(cmd.Context(), client, resolveCommandEndpoint(cmd, options.Endpoint), servicesSQL(query), uint64(query.Limit))
+			_, result, err := requestQuery(cmd.Context(), client, endpoint, servicesSQL(window.Query), uint64(window.Query.Limit))
 			if err != nil {
 				return err
 			}
@@ -87,10 +88,14 @@ func newServicesCommand(client *http.Client, now func() time.Time) *cobra.Comman
 				}
 				services = append(services, summary)
 			}
-			return writeServicesResult(cmd.OutOrStdout(), servicesResult{
-				StartTime: query.StartTime, EndTime: query.EndTime,
+			if err := writeServicesResult(cmd.OutOrStdout(), servicesResult{
+				StartTime: window.Query.StartTime, EndTime: window.Query.EndTime,
 				Services: services, Truncated: result.Truncated,
-			}, jsonOutput)
+			}, jsonOutput); err != nil {
+				return err
+			}
+			maybeWriteEmptyWindowHint(cmd, client, endpoint, options, window, len(services), false)
+			return nil
 		},
 	}
 	addTelemetrySearchFlags(cmd, &options, &jsonOutput)

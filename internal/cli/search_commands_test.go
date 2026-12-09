@@ -11,7 +11,10 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.opentelemetry.io/collector/pdata/pcommon"
+	"go.opentelemetry.io/collector/pdata/plog"
 	"go.opentelemetry.io/collector/pdata/pmetric"
+	"go.opentelemetry.io/collector/pdata/ptrace"
 )
 
 func TestResolveTelemetrySearchWindowsAndErrors(t *testing.T) {
@@ -29,20 +32,61 @@ func TestResolveTelemetrySearchWindowsAndErrors(t *testing.T) {
 	assert.Equal(t, "1790928000000000001", *query.StartTime)
 	assert.Equal(t, "1790928000999999999", *query.EndTime)
 
+	allTimeWindow, err := resolveTelemetryWindow(telemetrySearchOptions{AllTime: true, Since: time.Hour, Limit: 25}, telemetryWindowFlags{}, now, nil)
+	require.NoError(t, err)
+	assert.Nil(t, allTimeWindow.Query.StartTime)
+	assert.Nil(t, allTimeWindow.Query.EndTime)
+	assert.False(t, allTimeWindow.UsedNowSince)
+
+	latestNs := uint64(1_700_000_000_000_000_000)
+	latestWindow, err := resolveTelemetryWindow(telemetrySearchOptions{Since: 30 * time.Minute, Anchor: "latest", Limit: 25}, telemetryWindowFlags{AnchorChanged: true}, now, &latestNs)
+	require.NoError(t, err)
+	assert.Equal(t, strconv.FormatUint(latestNs-uint64(30*time.Minute), 10), *latestWindow.Query.StartTime)
+	assert.Equal(t, strconv.FormatUint(latestNs, 10), *latestWindow.Query.EndTime)
+	assert.False(t, latestWindow.UsedNowSince)
+
+	nearEpochNs := uint64(10 * time.Minute)
+	clampedWindow, err := resolveTelemetryWindow(telemetrySearchOptions{Since: time.Hour, Anchor: "latest", Limit: 25}, telemetryWindowFlags{AnchorChanged: true}, now, &nearEpochNs)
+	require.NoError(t, err)
+	assert.Equal(t, "0", *clampedWindow.Query.StartTime)
+	assert.Equal(t, strconv.FormatUint(nearEpochNs, 10), *clampedWindow.Query.EndTime)
+
+	emptyLatestWindow, err := resolveTelemetryWindow(telemetrySearchOptions{Since: time.Hour, Anchor: "latest", Limit: 25}, telemetryWindowFlags{AnchorChanged: true}, now, nil)
+	require.NoError(t, err)
+	assert.Equal(t, strconv.FormatInt(now.Add(-time.Hour).UnixNano(), 10), *emptyLatestWindow.Query.StartTime)
+	assert.Equal(t, strconv.FormatInt(now.UnixNano(), 10), *emptyLatestWindow.Query.EndTime)
+	assert.False(t, emptyLatestWindow.UsedNowSince)
+
+	zeroLatestNs := uint64(0)
+	zeroLatestWindow, err := resolveTelemetryWindow(telemetrySearchOptions{Since: time.Hour, Anchor: "latest", Limit: 25}, telemetryWindowFlags{AnchorChanged: true}, now, &zeroLatestNs)
+	require.NoError(t, err)
+	assert.Equal(t, strconv.FormatInt(now.Add(-time.Hour).UnixNano(), 10), *zeroLatestWindow.Query.StartTime)
+	assert.Equal(t, strconv.FormatInt(now.UnixNano(), 10), *zeroLatestWindow.Query.EndTime)
+	assert.False(t, zeroLatestWindow.UsedNowSince)
+
 	for _, tc := range []struct {
-		name         string
-		options      telemetrySearchOptions
-		sinceChanged bool
-		message      string
+		name    string
+		options telemetrySearchOptions
+		flags   telemetryWindowFlags
+		message string
 	}{
-		{"since conflict", telemetrySearchOptions{Since: time.Hour, Start: "2026-10-02T08:00:00Z", Limit: 25}, true, "cannot be combined"},
-		{"zero since", telemetrySearchOptions{Limit: 25}, false, "greater than zero"},
-		{"zero limit", telemetrySearchOptions{Since: time.Hour}, false, "greater than zero"},
-		{"bad start", telemetrySearchOptions{Since: time.Hour, Start: "yesterday", Limit: 25}, false, "use RFC3339"},
-		{"reverse range", telemetrySearchOptions{Since: time.Hour, Start: "2026-10-02T09:00:00Z", End: "2026-10-02T08:00:00Z", Limit: 25}, false, "must not be after"},
+		{"since conflict", telemetrySearchOptions{Since: time.Hour, Start: "2026-10-02T08:00:00Z", Limit: 25}, telemetryWindowFlags{SinceChanged: true, StartChanged: true}, "cannot be combined"},
+		{"zero since", telemetrySearchOptions{Limit: 25}, telemetryWindowFlags{}, "greater than zero"},
+		{"zero limit", telemetrySearchOptions{Since: time.Hour}, telemetryWindowFlags{}, "greater than zero"},
+		{"bad start", telemetrySearchOptions{Since: time.Hour, Start: "yesterday", Limit: 25}, telemetryWindowFlags{StartChanged: true}, "use RFC3339"},
+		{"reverse range", telemetrySearchOptions{Since: time.Hour, Start: "2026-10-02T09:00:00Z", End: "2026-10-02T08:00:00Z", Limit: 25}, telemetryWindowFlags{StartChanged: true, EndChanged: true}, "must not be after"},
+		{"invalid anchor", telemetrySearchOptions{Since: time.Hour, Anchor: "future", Limit: 25}, telemetryWindowFlags{AnchorChanged: true}, `invalid --anchor "future": use now or latest`},
+		{"empty anchor", telemetrySearchOptions{Since: time.Hour, Anchor: "", Limit: 25}, telemetryWindowFlags{AnchorChanged: true}, `invalid --anchor "": use now or latest`},
+		{"all-time with since", telemetrySearchOptions{AllTime: true, Since: time.Hour, Limit: 25}, telemetryWindowFlags{SinceChanged: true}, "--all-time cannot be combined with --since, --anchor, --start, or --end"},
+		{"all-time with anchor", telemetrySearchOptions{AllTime: true, Anchor: "latest", Limit: 25}, telemetryWindowFlags{AnchorChanged: true}, "--all-time cannot be combined with --since, --anchor, --start, or --end"},
+		{"all-time with start", telemetrySearchOptions{AllTime: true, Start: "2026-10-02T08:00:00Z", Limit: 25}, telemetryWindowFlags{StartChanged: true}, "--all-time cannot be combined with --since, --anchor, --start, or --end"},
+		{"all-time with end", telemetrySearchOptions{AllTime: true, End: "2026-10-02T08:00:00Z", Limit: 25}, telemetryWindowFlags{EndChanged: true}, "--all-time cannot be combined with --since, --anchor, --start, or --end"},
+		{"anchor with start", telemetrySearchOptions{Since: time.Hour, Anchor: "latest", Start: "2026-10-02T08:00:00Z", Limit: 25}, telemetryWindowFlags{AnchorChanged: true, StartChanged: true}, "--anchor cannot be combined with --start or --end"},
+		{"anchor with end", telemetrySearchOptions{Since: time.Hour, Anchor: "now", End: "2026-10-02T08:00:00Z", Limit: 25}, telemetryWindowFlags{AnchorChanged: true, EndChanged: true}, "--anchor cannot be combined with --start or --end"},
+		{"evals anchor without since", telemetrySearchOptions{Anchor: "latest", Limit: 25}, telemetryWindowFlags{AnchorChanged: true, RequireSinceForAnchor: true}, "--anchor requires --since"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			_, err := resolveTelemetrySearch(tc.options, tc.sinceChanged, now)
+			_, err := resolveTelemetryWindow(tc.options, tc.flags, now, nil)
 			require.Error(t, err)
 			assert.Contains(t, err.Error(), tc.message)
 		})
@@ -304,4 +348,247 @@ func TestMetricsCommandThroughProductionServer(t *testing.T) {
 		descriptions = append(descriptions, description)
 	}
 	assert.ElementsMatch(t, []string{"received request duration", ""}, descriptions)
+}
+
+func TestTelemetryCommandsAllTimeAnchorLatestAndEmptyHint(t *testing.T) {
+	now := time.Date(2026, 10, 2, 12, 0, 0, 0, time.UTC)
+	const latestTraceNs = uint64(1_577_836_800_000_000_000)  // 2020-01-01T00:00:00Z
+	const latestMetricNs = uint64(1_577_840_400_000_000_000) // 2020-01-01T01:00:00Z
+
+	for _, tc := range []struct {
+		command string
+		method  string
+		twoRows string
+	}{
+		{
+			command: "traces",
+			method:  "searchTraceSummaries",
+			twoRows: `[{"traceID":"1","hasRootSpan":false,"rootSpan":null,"startTime":"1","durationNs":null,"spanCount":1,"errorCount":0},` +
+				`{"traceID":"2","hasRootSpan":false,"rootSpan":null,"startTime":"2","durationNs":null,"spanCount":1,"errorCount":0}]`,
+		},
+		{
+			command: "logs",
+			method:  "searchLogSummaries",
+			twoRows: `[{"logRef":"1","timestamp":"1","severityText":"INFO","severityNumber":9,"serviceName":"svc","bodyPreview":"one"},` +
+				`{"logRef":"2","timestamp":"2","severityText":"INFO","severityNumber":9,"serviceName":"svc","bodyPreview":"two"}]`,
+		},
+		{
+			command: "metrics",
+			method:  "searchMetricSummaries",
+			twoRows: `[{"metricRef":"1","name":"requests","unit":"1","metricType":"Gauge","aggregationTemporalityCode":null,"aggregationTemporality":null,"isMonotonic":null,"serviceName":"svc","seriesCount":1,"seriesCardinality":1,"dataPointCount":1,"lastValue":1,"lastSeen":"1"},` +
+				`{"metricRef":"2","name":"requests","unit":"1","metricType":"Gauge","aggregationTemporalityCode":null,"aggregationTemporality":null,"isMonotonic":null,"serviceName":"svc","seriesCount":1,"seriesCardinality":1,"dataPointCount":1,"lastValue":2,"lastSeen":"2"}]`,
+		},
+	} {
+		t.Run(tc.command, func(t *testing.T) {
+			t.Run("all-time sends null bounds and keeps limit", func(t *testing.T) {
+				var seen queryRPCRequest
+				viewer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					require.NoError(t, json.NewDecoder(r.Body).Decode(&seen))
+					_, err := w.Write([]byte(`{"jsonrpc":"2.0","id":1,"result":` + tc.twoRows + `}`))
+					require.NoError(t, err)
+				}))
+				defer viewer.Close()
+
+				out, errOut, err := execCLI(t, cliOptions{client: viewer.Client(), now: fixedClock(now)},
+					tc.command, "--endpoint", viewer.URL, "--all-time", "--limit", "1", "--json")
+				require.NoError(t, err)
+				assert.Empty(t, errOut)
+				assert.Equal(t, tc.method, seen.Method)
+				assert.Nil(t, seen.Params["startTime"])
+				assert.Nil(t, seen.Params["endTime"])
+				assert.Equal(t, float64(2), seen.Params["limit"])
+				var rows []any
+				require.NoError(t, json.Unmarshal([]byte(out), &rows))
+				assert.Len(t, rows, 1)
+			})
+
+			t.Run("anchor latest uses max lastReceived or falls back to now on empty store", func(t *testing.T) {
+				var statsJSON string
+				var seen []rpcRequestEnvelope
+				viewer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					var req rpcRequestEnvelope
+					require.NoError(t, json.NewDecoder(r.Body).Decode(&req))
+					seen = append(seen, req)
+					if req.Method == "getStats" {
+						_, err := w.Write([]byte(`{"jsonrpc":"2.0","id":1,"result":` + statsJSON + `}`))
+						require.NoError(t, err)
+						return
+					}
+					_, err := w.Write([]byte(`{"jsonrpc":"2.0","id":1,"result":[]}`))
+					require.NoError(t, err)
+				}))
+				defer viewer.Close()
+
+				statsJSON = `{"storage":{"sizeBytes":0,"maxSizeBytes":0},"traces":{"traceCount":1,"spanCount":1,"serviceCount":1,"errorCount":0,"lastReceived":"` + strconv.FormatUint(latestTraceNs, 10) + `"},"logs":{"logCount":0,"errorCount":0,"lastReceived":null},"metrics":{"metricCount":1,"dataPointCount":1,"lastReceived":"` + strconv.FormatUint(latestMetricNs, 10) + `"},"rejections":[]}`
+				out, errOut, err := execCLI(t, cliOptions{client: viewer.Client(), now: fixedClock(now)},
+					tc.command, "--endpoint", viewer.URL, "--since", "30m", "--anchor", "latest", "--json")
+				require.NoError(t, err)
+				assert.Equal(t, "[]\n", out)
+				assert.Empty(t, errOut)
+				require.Len(t, seen, 2)
+				assert.Equal(t, "getStats", seen[0].Method)
+				assert.Equal(t, tc.method, seen[1].Method)
+				searchParams := seen[1].Params.(map[string]any)
+				assert.Equal(t, strconv.FormatUint(latestMetricNs-uint64(30*time.Minute), 10), searchParams["startTime"])
+				assert.Equal(t, strconv.FormatUint(latestMetricNs, 10), searchParams["endTime"])
+
+				seen = nil
+				statsJSON = `{"storage":{"sizeBytes":0,"maxSizeBytes":0},"traces":{"traceCount":0,"spanCount":0,"serviceCount":0,"errorCount":0,"lastReceived":null},"logs":{"logCount":0,"errorCount":0,"lastReceived":null},"metrics":{"metricCount":0,"dataPointCount":0,"lastReceived":null},"rejections":[]}`
+				out, errOut, err = execCLI(t, cliOptions{client: viewer.Client(), now: fixedClock(now)},
+					tc.command, "--endpoint", viewer.URL, "--since", "30m", "--anchor", "latest", "--json")
+				require.NoError(t, err)
+				assert.Equal(t, "[]\n", out)
+				assert.Empty(t, errOut)
+				require.Len(t, seen, 2)
+				searchParams = seen[1].Params.(map[string]any)
+				assert.Equal(t, strconv.FormatInt(now.Add(-30*time.Minute).UnixNano(), 10), searchParams["startTime"])
+				assert.Equal(t, strconv.FormatInt(now.UnixNano(), 10), searchParams["endTime"])
+			})
+
+			t.Run("empty-window stderr hint fires only on now-anchored empty queries with older stored telemetry", func(t *testing.T) {
+				statsStatus := http.StatusOK
+				statsResult := `{"storage":{"sizeBytes":10,"maxSizeBytes":0},"traces":{"traceCount":1,"spanCount":1,"serviceCount":1,"errorCount":0,"lastReceived":"` + strconv.FormatUint(latestTraceNs, 10) + `"},"logs":{"logCount":0,"errorCount":0,"lastReceived":null},"metrics":{"metricCount":0,"dataPointCount":0,"lastReceived":null},"rejections":[]}`
+				viewer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					var req rpcRequestEnvelope
+					require.NoError(t, json.NewDecoder(r.Body).Decode(&req))
+					if req.Method == "getStats" {
+						if statsStatus != http.StatusOK {
+							w.WriteHeader(statsStatus)
+							return
+						}
+						_, err := w.Write([]byte(`{"jsonrpc":"2.0","id":1,"result":` + statsResult + `}`))
+						require.NoError(t, err)
+						return
+					}
+					_, err := w.Write([]byte(`{"jsonrpc":"2.0","id":1,"result":[]}`))
+					require.NoError(t, err)
+				}))
+				defer viewer.Close()
+
+				// Emits hint to stderr while keeping --json stdout pure.
+				out, errOut, err := execCLI(t, cliOptions{client: viewer.Client(), now: fixedClock(now)},
+					tc.command, "--endpoint", viewer.URL, "--json")
+				require.NoError(t, err)
+				assert.Equal(t, "[]\n", out)
+				assert.Equal(t, "Note: no records in the last 1h0m0s from now. Latest stored telemetry is 2020-01-01T00:00:00Z. Try --anchor latest or --all-time.\n", errOut)
+
+				// Does not emit when --all-time or --start is used.
+				for _, extra := range [][]string{{"--all-time"}, {"--start", "2026-10-02T10:00:00Z"}} {
+					out, errOut, err = execCLI(t, cliOptions{client: viewer.Client(), now: fixedClock(now)},
+						append([]string{tc.command, "--endpoint", viewer.URL, "--json"}, extra...)...)
+					require.NoError(t, err)
+					assert.Equal(t, "[]\n", out)
+					assert.Empty(t, errOut)
+				}
+
+				// Does not emit when lastReceived is within the queried window.
+				withinWindowNs := strconv.FormatInt(now.Add(-10*time.Minute).UnixNano(), 10)
+				statsResult = `{"storage":{"sizeBytes":10,"maxSizeBytes":0},"traces":{"traceCount":1,"spanCount":1,"serviceCount":1,"errorCount":0,"lastReceived":"` + withinWindowNs + `"},"logs":{"logCount":0,"errorCount":0,"lastReceived":null},"metrics":{"metricCount":0,"dataPointCount":0,"lastReceived":null},"rejections":[]}`
+				_, errOut, err = execCLI(t, cliOptions{client: viewer.Client(), now: fixedClock(now)},
+					tc.command, "--endpoint", viewer.URL)
+				require.NoError(t, err)
+				assert.Empty(t, errOut)
+
+				// Does not emit when store is empty.
+				statsResult = `{"storage":{"sizeBytes":0,"maxSizeBytes":0},"traces":{"traceCount":0,"spanCount":0,"serviceCount":0,"errorCount":0,"lastReceived":null},"logs":{"logCount":0,"errorCount":0,"lastReceived":null},"metrics":{"metricCount":0,"dataPointCount":0,"lastReceived":null},"rejections":[]}`
+				_, errOut, err = execCLI(t, cliOptions{client: viewer.Client(), now: fixedClock(now)},
+					tc.command, "--endpoint", viewer.URL)
+				require.NoError(t, err)
+				assert.Empty(t, errOut)
+
+				// Silently ignores failed or non-stats getStats responses.
+				statsResult = `[]`
+				_, errOut, err = execCLI(t, cliOptions{client: viewer.Client(), now: fixedClock(now)},
+					tc.command, "--endpoint", viewer.URL)
+				require.NoError(t, err)
+				assert.Empty(t, errOut)
+
+				statsStatus = http.StatusInternalServerError
+				_, errOut, err = execCLI(t, cliOptions{client: viewer.Client(), now: fixedClock(now)},
+					tc.command, "--endpoint", viewer.URL)
+				require.NoError(t, err)
+				assert.Empty(t, errOut)
+			})
+
+			t.Run("flag conflict errors fail offline", func(t *testing.T) {
+				for _, bad := range [][]string{
+					{"--anchor", "bogus"},
+					{"--all-time", "--since", "1h"},
+					{"--all-time", "--anchor", "now"},
+					{"--all-time", "--start", "2026-10-02T08:00:00Z"},
+					{"--anchor", "latest", "--start", "2026-10-02T08:00:00Z"},
+				} {
+					_, _, err := execCLI(t, cliOptions{client: offlineHTTPClient(t)}, append([]string{tc.command}, bad...)...)
+					require.Error(t, err, "%v", bad)
+				}
+			})
+		})
+	}
+}
+
+func TestTracesLogsMetricsAllTimeAndAnchorLatestThroughProductionServer(t *testing.T) {
+	t.Parallel()
+	endpoint, te, le, me := startAttributeIntegration(t)
+	ctx := context.Background()
+
+	const hist1 = uint64(1_577_836_800_000_000_000) // 2020-01-01T00:00:00Z
+	const hist2 = uint64(1_577_836_860_000_000_000) // 2020-01-01T00:01:00Z
+
+	traces := ptrace.NewTraces()
+	rs := traces.ResourceSpans().AppendEmpty()
+	rs.Resource().Attributes().PutStr("service.name", "checkout")
+	for i, ts := range []uint64{hist1, hist2} {
+		sp := rs.ScopeSpans().AppendEmpty().Spans().AppendEmpty()
+		sp.SetTraceID(pcommon.TraceID{15: byte(i + 1)})
+		sp.SetSpanID(pcommon.SpanID{7: byte(i + 1)})
+		sp.SetName("op")
+		sp.SetStartTimestamp(pcommon.Timestamp(ts))
+		sp.SetEndTimestamp(pcommon.Timestamp(ts + 1000))
+	}
+	require.NoError(t, te.ConsumeTraces(ctx, traces))
+
+	logs := plog.NewLogs()
+	rl := logs.ResourceLogs().AppendEmpty()
+	rl.Resource().Attributes().PutStr("service.name", "checkout")
+	for _, ts := range []uint64{hist1, hist2} {
+		lr := rl.ScopeLogs().AppendEmpty().LogRecords().AppendEmpty()
+		lr.SetTimestamp(pcommon.Timestamp(ts))
+		lr.Body().SetStr("hist-log")
+	}
+	require.NoError(t, le.ConsumeLogs(ctx, logs))
+
+	metrics := pmetric.NewMetrics()
+	rm := metrics.ResourceMetrics().AppendEmpty()
+	rm.Resource().Attributes().PutStr("service.name", "checkout")
+	for i, ts := range []uint64{hist1, hist2} {
+		m := rm.ScopeMetrics().AppendEmpty().Metrics().AppendEmpty()
+		m.SetName("hist.metric." + strconv.Itoa(i))
+		dp := m.SetEmptyGauge().DataPoints().AppendEmpty()
+		dp.SetTimestamp(pcommon.Timestamp(ts))
+		dp.SetIntValue(1)
+	}
+	require.NoError(t, me.ConsumeMetrics(ctx, metrics))
+
+	laterNow := time.Date(2026, 10, 2, 12, 0, 0, 0, time.UTC)
+	for _, cmdName := range []string{"traces", "logs", "metrics"} {
+		// Default now-anchored --since sees 0 rows and prints the stderr hint.
+		out, errOut, err := execCLI(t, cliOptions{now: fixedClock(laterNow)}, cmdName, "--endpoint", endpoint, "--json")
+		require.NoError(t, err)
+		assert.Equal(t, "[]\n", out)
+		assert.Contains(t, errOut, "Latest stored telemetry is 2020-01-01T00:01:00Z. Try --anchor latest or --all-time.")
+
+		// --anchor latest returns both historical items cleanly.
+		out, errOut, err = execCLI(t, cliOptions{now: fixedClock(laterNow)}, cmdName, "--endpoint", endpoint, "--anchor", "latest", "--json")
+		require.NoError(t, err)
+		assert.Empty(t, errOut)
+		var rows []any
+		require.NoError(t, json.Unmarshal([]byte(out), &rows))
+		assert.Len(t, rows, 2)
+
+		// --all-time --limit 1 enforces the limit while returning stored records.
+		tableOut, errOut, err := execCLI(t, cliOptions{now: fixedClock(laterNow)}, cmdName, "--endpoint", endpoint, "--all-time", "--limit", "1")
+		require.NoError(t, err)
+		assert.Empty(t, errOut)
+		assert.Contains(t, tableOut, "[1 rows shown; more rows available; use --limit to return more]")
+	}
 }

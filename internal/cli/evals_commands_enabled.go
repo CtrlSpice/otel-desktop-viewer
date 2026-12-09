@@ -157,6 +157,8 @@ func newEvalsCommand(client *http.Client, now func() time.Time) *cobra.Command {
 		since      time.Duration
 		start      string
 		end        string
+		allTime    bool
+		anchor     string
 		queryFlag  string
 		datasets   []string
 		sortFlag   string
@@ -169,6 +171,7 @@ func newEvalsCommand(client *http.Client, now func() time.Time) *cobra.Command {
 		Short: "🧪 Search evaluation runs in a running viewer",
 		Long: "🧪 Search stored evaluation runs in the running viewer. " +
 			"All times are returned unless --since, --start, or --end is provided. " +
+			"Use --anchor latest with --since to look back from the latest stored timestamp. " +
 			"--query accepts either a plain text search term or a JSON SearchQuery predicate.",
 		Example: "  otel-desktop-viewer evals\n" +
 			"  otel-desktop-viewer evals --dataset orca-bench --query sonnet --limit 10\n" +
@@ -178,55 +181,19 @@ func newEvalsCommand(client *http.Client, now func() time.Time) *cobra.Command {
 			cmd.SilenceUsage = true
 			cmd.SilenceErrors = true
 
-			if limit < 1 {
-				return errors.New("--limit must be greater than zero")
+			options := telemetrySearchOptions{
+				Endpoint: endpoint,
+				Since:    since,
+				Start:    start,
+				End:      end,
+				AllTime:  allTime,
+				Anchor:   anchor,
+				Limit:    limit,
 			}
-			if limit == math.MaxInt64 {
-				return errors.New("--limit is too large")
+			flags := telemetryWindowFlagsFromCommand(cmd, true)
+			if _, err := validateTelemetryWindowOptions(options, flags); err != nil {
+				return err
 			}
-			sinceChanged := cmd.Flags().Changed("since")
-			if sinceChanged && (start != "" || end != "") {
-				return errors.New("--since cannot be combined with --start or --end")
-			}
-			if sinceChanged && since <= 0 {
-				return errors.New("--since must be greater than zero")
-			}
-
-			var startTime, endTime *string
-			if sinceChanged {
-				current := now()
-				endVal, err := exactTelemetryUnixNano(current, "current time")
-				if err != nil {
-					return err
-				}
-				startVal, err := exactTelemetryUnixNano(current.Add(-since), "--since start")
-				if err != nil {
-					return err
-				}
-				startTime = telemetryDecimalString(startVal)
-				endTime = telemetryDecimalString(endVal)
-			} else {
-				var startPtr, endPtr *uint64
-				var err error
-				if start != "" {
-					startPtr, err = parseTelemetryTime(start, "--start")
-					if err != nil {
-						return err
-					}
-					startTime = telemetryDecimalString(*startPtr)
-				}
-				if end != "" {
-					endPtr, err = parseTelemetryTime(end, "--end")
-					if err != nil {
-						return err
-					}
-					endTime = telemetryDecimalString(*endPtr)
-				}
-				if startPtr != nil && endPtr != nil && *startPtr > *endPtr {
-					return errors.New("--start must not be after --end")
-				}
-			}
-
 			queryNode, err := parseEvalQueryFlag(queryFlag)
 			if err != nil {
 				return err
@@ -236,9 +203,15 @@ func newEvalsCommand(client *http.Client, now func() time.Time) *cobra.Command {
 				return err
 			}
 
+			resolvedEndpoint := resolveCommandEndpoint(cmd, endpoint)
+			window, err := resolveTelemetryWindowForCommand(cmd.Context(), client, resolvedEndpoint, options, flags, now(), true)
+			if err != nil {
+				return err
+			}
+
 			params := map[string]any{
-				"startTime": startTime,
-				"endTime":   endTime,
+				"startTime": window.Query.StartTime,
+				"endTime":   window.Query.EndTime,
 				"query":     queryNode,
 				"limit":     limit + 1,
 			}
@@ -249,7 +222,7 @@ func newEvalsCommand(client *http.Client, now func() time.Time) *cobra.Command {
 				params["sort"] = sortSpec
 			}
 
-			raw, err := requestViewerRPC(cmd.Context(), client, resolveCommandEndpoint(cmd, endpoint), "searchEvalRunSummaries", params)
+			raw, err := requestViewerRPC(cmd.Context(), client, resolvedEndpoint, "searchEvalRunSummaries", params)
 			if err != nil {
 				return err
 			}
@@ -268,11 +241,15 @@ func newEvalsCommand(client *http.Client, now func() time.Time) *cobra.Command {
 			if err != nil {
 				return fmt.Errorf("decode viewer searchEvalRunSummaries result: %w", err)
 			}
-			return writeTelemetrySearchResult(cmd.OutOrStdout(), telemetrySearchResult{
+			if err := writeTelemetrySearchResult(cmd.OutOrStdout(), telemetrySearchResult{
 				Summaries: summaries,
 				Rows:      rows,
 				Truncated: truncated,
-			}, evalRunSummaryFields, jsonOutput)
+			}, evalRunSummaryFields, jsonOutput); err != nil {
+				return err
+			}
+			maybeWriteEmptyWindowHint(cmd, client, resolvedEndpoint, options, window, len(summaries), true)
+			return nil
 		},
 	}
 
@@ -280,6 +257,8 @@ func newEvalsCommand(client *http.Client, now func() time.Time) *cobra.Command {
 	cmd.Flags().DurationVar(&since, "since", 0, "Optional relative lookback window (for example 30m, 6h, or 24h)")
 	cmd.Flags().StringVar(&start, "start", "", "Optional inclusive RFC3339 start time")
 	cmd.Flags().StringVar(&end, "end", "", "Optional inclusive RFC3339 end time")
+	cmd.Flags().BoolVar(&allTime, "all-time", false, "Include all stored time without window bounds")
+	cmd.Flags().StringVar(&anchor, "anchor", telemetryDefaultAnchor, "Reference point for --since: now or latest")
 	cmd.Flags().StringVar(&queryFlag, "query", "", "Filter text or JSON SearchQuery predicate")
 	cmd.Flags().StringArrayVar(&datasets, "dataset", nil, "Exact dataset filter (repeatable)")
 	cmd.Flags().StringVar(&sortFlag, "sort", "", "Optional sort as field or field:asc|desc (for example passRate:desc)")

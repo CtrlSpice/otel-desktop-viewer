@@ -6,6 +6,7 @@ USAGE
 
 COMMANDS
   skills      🧠 Print the agent usage guide
+  stats       📊 Inspect stored record counts and latest timestamps
   logs        🪵 Search logs in a running viewer
   log         🪵 Inspect one complete log
   metrics     📈 Search metrics in a running viewer

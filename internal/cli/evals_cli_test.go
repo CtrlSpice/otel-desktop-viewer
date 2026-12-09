@@ -4,8 +4,11 @@ package cli
 
 import (
 	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -174,6 +177,13 @@ func TestEvalsAndEvalCLIValidationErrors(t *testing.T) {
 		{"evals", "--limit", "0"},
 		{"evals", "--query", "{invalid"},
 		{"evals", "--sort", "passRate:sideways"},
+		{"evals", "--anchor", "bogus", "--since", "1h"},
+		{"evals", "--anchor", "latest"},
+		{"evals", "--anchor", "now"},
+		{"evals", "--all-time", "--since", "1h"},
+		{"evals", "--all-time", "--anchor", "latest"},
+		{"evals", "--all-time", "--start", "2026-10-02T08:00:00Z"},
+		{"evals", "--anchor", "latest", "--start", "2026-10-02T08:00:00Z"},
 		{"eval"},
 		{"eval", "--all"},
 		{"eval", "--delete"},
@@ -256,4 +266,95 @@ func TestEvalCLIComparesHarborRunsWithDistinctCaseUUIDsAndTimestampNames(t *test
 	require.NoError(t, err)
 	assert.Contains(t, caseOut, "output-from-anthropic-claude-4.6-sonnet")
 	assert.Contains(t, caseOut, "output-from-deepseek-v4-pro")
+}
+
+func TestEvalsAllTimeAnchorLatestAndEmptyHint(t *testing.T) {
+	now := time.Date(2026, 10, 2, 12, 0, 0, 0, time.UTC)
+	const evalLastNs = uint64(1_577_836_920_000_000_000)  // 2020-01-01T00:02:00Z
+	const traceLastNs = uint64(1_577_836_800_000_000_000) // 2020-01-01T00:00:00Z
+
+	var statsPayloadJSON string
+	var seen []rpcRequestEnvelope
+	var searchResultJSON string
+
+	viewer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req rpcRequestEnvelope
+		require.NoError(t, json.NewDecoder(r.Body).Decode(&req))
+		seen = append(seen, req)
+		if req.Method == "getStats" {
+			_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":1,"result":` + statsPayloadJSON + `}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":1,"result":` + searchResultJSON + `}`))
+	}))
+	defer viewer.Close()
+
+	// 1. --all-time sends null bounds and enforces limit.
+	searchResultJSON = `[{"id":"r1","evaluation":"ev","name":"n1","model":"m","source":"harbor","caseCount":1,"resultCount":1,"passedCount":1,"failedCount":0,"errorCount":0,"passRate":1.0,"primaryMetricName":null,"primaryMetricMean":null,"totalCost":null,"costCurrency":null,"duration":null},{"id":"r2","evaluation":"ev","name":"n2","model":"m","source":"harbor","caseCount":1,"resultCount":1,"passedCount":0,"failedCount":1,"errorCount":0,"passRate":0.0,"primaryMetricName":null,"primaryMetricMean":null,"totalCost":null,"costCurrency":null,"duration":null}]`
+	out, errOut, err := execCLI(t, cliOptions{client: viewer.Client(), now: fixedClock(now)}, "evals", "--endpoint", viewer.URL, "--all-time", "--limit", "1", "--json")
+	require.NoError(t, err)
+	assert.Empty(t, errOut)
+	require.Len(t, seen, 1)
+	params := seen[0].Params.(map[string]any)
+	assert.Nil(t, params["startTime"])
+	assert.Nil(t, params["endTime"])
+	var summaries []map[string]any
+	require.NoError(t, json.Unmarshal([]byte(out), &summaries))
+	assert.Len(t, summaries, 1)
+
+	// 2. --since 30m --anchor latest includes evals.lastReceived when present.
+	seen = nil
+	searchResultJSON = `[]`
+	statsPayloadJSON = `{"storage":{"sizeBytes":0,"maxSizeBytes":0},"traces":{"traceCount":1,"spanCount":1,"serviceCount":1,"errorCount":0,"lastReceived":"` + strconv.FormatUint(traceLastNs, 10) + `"},"logs":{"logCount":0,"errorCount":0,"lastReceived":null},"metrics":{"metricCount":0,"dataPointCount":0,"lastReceived":null},"evals":{"runCount":1,"lastReceived":"` + strconv.FormatUint(evalLastNs, 10) + `"},"rejections":[]}`
+	out, errOut, err = execCLI(t, cliOptions{client: viewer.Client(), now: fixedClock(now)}, "evals", "--endpoint", viewer.URL, "--since", "30m", "--anchor", "latest", "--json")
+	require.NoError(t, err)
+	assert.Equal(t, "[]\n", out)
+	assert.Empty(t, errOut)
+	require.Len(t, seen, 2)
+	params = seen[1].Params.(map[string]any)
+	assert.Equal(t, strconv.FormatUint(evalLastNs-uint64(30*time.Minute), 10), params["startTime"])
+	assert.Equal(t, strconv.FormatUint(evalLastNs, 10), params["endTime"])
+
+	// 3. Without evals block in getStats, --since 30m --anchor latest uses max across traces/logs/metrics.
+	seen = nil
+	statsPayloadJSON = `{"storage":{"sizeBytes":0,"maxSizeBytes":0},"traces":{"traceCount":1,"spanCount":1,"serviceCount":1,"errorCount":0,"lastReceived":"` + strconv.FormatUint(traceLastNs, 10) + `"},"logs":{"logCount":0,"errorCount":0,"lastReceived":null},"metrics":{"metricCount":0,"dataPointCount":0,"lastReceived":null},"rejections":[]}`
+	_, errOut, err = execCLI(t, cliOptions{client: viewer.Client(), now: fixedClock(now)}, "evals", "--endpoint", viewer.URL, "--since", "30m", "--anchor", "latest", "--json")
+	require.NoError(t, err)
+	assert.Empty(t, errOut)
+	require.Len(t, seen, 2)
+	params = seen[1].Params.(map[string]any)
+	assert.Equal(t, strconv.FormatUint(traceLastNs-uint64(30*time.Minute), 10), params["startTime"])
+	assert.Equal(t, strconv.FormatUint(traceLastNs, 10), params["endTime"])
+
+	// 4. Empty-store fallback on --since 30m --anchor latest falls back to now.
+	seen = nil
+	statsPayloadJSON = `{"storage":{"sizeBytes":0,"maxSizeBytes":0},"traces":{"traceCount":0,"spanCount":0,"serviceCount":0,"errorCount":0,"lastReceived":null},"logs":{"logCount":0,"errorCount":0,"lastReceived":null},"metrics":{"metricCount":0,"dataPointCount":0,"lastReceived":null},"rejections":[]}`
+	_, errOut, err = execCLI(t, cliOptions{client: viewer.Client(), now: fixedClock(now)}, "evals", "--endpoint", viewer.URL, "--since", "30m", "--anchor", "latest", "--json")
+	require.NoError(t, err)
+	assert.Empty(t, errOut)
+	require.Len(t, seen, 2)
+	params = seen[1].Params.(map[string]any)
+	assert.Equal(t, strconv.FormatInt(now.Add(-30*time.Minute).UnixNano(), 10), params["startTime"])
+	assert.Equal(t, strconv.FormatInt(now.UnixNano(), 10), params["endTime"])
+
+	// 5. evals --since 1h (now-anchored) with 0 results emits stderr hint when older stored data exists. Plain evals (unbounded) does not.
+	seen = nil
+	statsPayloadJSON = `{"storage":{"sizeBytes":0,"maxSizeBytes":0},"traces":{"traceCount":1,"spanCount":1,"serviceCount":1,"errorCount":0,"lastReceived":"` + strconv.FormatUint(traceLastNs, 10) + `"},"logs":{"logCount":0,"errorCount":0,"lastReceived":null},"metrics":{"metricCount":0,"dataPointCount":0,"lastReceived":null},"rejections":[]}`
+	out, errOut, err = execCLI(t, cliOptions{client: viewer.Client(), now: fixedClock(now)}, "evals", "--endpoint", viewer.URL, "--since", "1h", "--json")
+	require.NoError(t, err)
+	assert.Equal(t, "[]\n", out)
+	assert.Equal(t, "Note: no records in the last 1h0m0s from now. Latest stored telemetry is 2020-01-01T00:00:00Z. Try --anchor latest or --all-time.\n", errOut)
+
+	seen = nil
+	out, errOut, err = execCLI(t, cliOptions{client: viewer.Client(), now: fixedClock(now)}, "evals", "--endpoint", viewer.URL, "--json")
+	require.NoError(t, err)
+	assert.Equal(t, "[]\n", out)
+	assert.Empty(t, errOut)
+	require.Len(t, seen, 1, "unbounded evals must not call getStats")
+
+	// 6. evals --help exposes --all-time and --anchor.
+	help, _, err := execCLI(t, cliOptions{client: offlineHTTPClient(t), mergeErr: true}, "evals", "--help")
+	require.NoError(t, err)
+	assert.Contains(t, help, "--all-time")
+	assert.Contains(t, help, "--anchor")
 }

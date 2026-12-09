@@ -40,7 +40,8 @@ func newTracesCommand(client *http.Client, now func() time.Time) *cobra.Command 
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			cmd.SilenceUsage = true
 			cmd.SilenceErrors = true
-			query, err := resolveTelemetrySearch(options, cmd.Flags().Changed("since"), now())
+			endpoint := resolveCommandEndpoint(cmd, options.Endpoint)
+			window, err := resolveTelemetryWindowForCommand(cmd.Context(), client, endpoint, options, telemetryWindowFlagsFromCommand(cmd, false), now(), false)
 			if err != nil {
 				return err
 			}
@@ -48,7 +49,7 @@ func newTracesCommand(client *http.Client, now func() time.Time) *cobra.Command 
 			if options.Service != "" {
 				fields = filteredTraceSummaryFields
 			}
-			result, err := requestTelemetrySearch(cmd.Context(), client, resolveCommandEndpoint(cmd, options.Endpoint), "searchTraceSummaries", query, fields)
+			result, err := requestTelemetrySearch(cmd.Context(), client, endpoint, "searchTraceSummaries", window.Query, fields)
 			if err != nil {
 				return err
 			}
@@ -61,7 +62,11 @@ func newTracesCommand(client *http.Client, now func() time.Time) *cobra.Command 
 				fields = slices.Clone(fields)
 				fields[matchColumn] = "matchedSpans (row traceID omitted)"
 			}
-			return writeProjectedSearchResult(cmd.OutOrStdout(), result, fields, jsonOutput)
+			if err := writeProjectedSearchResult(cmd.OutOrStdout(), result, fields, jsonOutput); err != nil {
+				return err
+			}
+			maybeWriteEmptyWindowHint(cmd, client, endpoint, options, window, len(result.Rows), false)
+			return nil
 		},
 	}
 	addTelemetrySearchFlags(cmd, &options, &jsonOutput)
