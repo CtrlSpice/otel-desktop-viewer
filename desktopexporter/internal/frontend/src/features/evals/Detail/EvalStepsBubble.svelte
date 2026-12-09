@@ -577,7 +577,6 @@
 
   .steps-run-group__head-toggle {
     @apply cursor-pointer rounded-md border-0 bg-transparent px-1 py-0.5;
-    margin-left: -0.25rem;
   }
 
   .steps-run-group__head-toggle:hover {

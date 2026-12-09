@@ -104,6 +104,17 @@ Report assessment outcomes separately from execution errors and telemetry comple
 State which evidence paths contain the original answers and failures.
 State which capability was checked: result import, trace ingestion, or live Evals association.
 
-Current limitation: production live Evals association remains unfinished.
-Do not claim that stored spans automatically populate Evals rows.
-Use full supported envelopes for current imports. Native bare-row JSONL lacks required run context.
+## Import and inspect Evals
+
+Use `import <path>` to load evaluation data into a running viewer. Supported formats are bare-row or envelope JSON and JSONL/NDJSON, Parquet (`.parquet`), Promptfoo SQLite (`.db`, `.sqlite`, `.sqlite3`), Promptfoo JSON/JSONL, Inspect `.eval` archives, Inspect SQLite/JSON, and Harbor directories or standalone Harbor trial and trajectory JSON files.
+
+Use `evals` to list runs (all stored time by default, or bounded with `--since`, `--anchor latest`, `--all-time`, `--start`, `--end`, `--dataset`, `--query`, `--sort`, and `--limit`) and `eval` to inspect, compare, or delete runs:
+
+```sh
+otel-desktop-viewer evals --since 24h --anchor latest
+otel-desktop-viewer eval <run-id>
+otel-desktop-viewer eval <run-id-1> <run-id-2> --case <case-id>
+otel-desktop-viewer eval --step <step-id>
+```
+
+Current limitation: live OTLP span ingestion does not automatically create or link Evals rows. Import supported evaluation files or directories explicitly when testing Evals views.

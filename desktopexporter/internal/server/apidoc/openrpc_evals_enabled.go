@@ -308,6 +308,25 @@ func registerEvalRPCSchemas(schemas map[string]any) {
 	schemas["EvalDeleteResult"] = rpcRecord(map[string]any{
 		"deleted": boolean,
 	})
+
+	if statsSchema, ok := schemas["Stats"].(map[string]any); ok {
+		if props, ok := statsSchema["properties"].(map[string]any); ok {
+			props["evals"] = rpcObject(map[string]any{
+				"runCount":     integer,
+				"caseCount":    integer,
+				"resultCount":  integer,
+				"errorCount":   integer,
+				"lastReceived": nullableDecimal,
+			}, "runCount", "caseCount", "resultCount", "errorCount", "lastReceived")
+		}
+		if req, ok := statsSchema["required"].([]string); ok {
+			statsSchema["required"] = append(req, "evals")
+		}
+	}
+}
+
+func evalStatsDescriptionSuffix() string {
+	return "\n- Evals: latest run start (or earliest result start, or observedTimestamp)."
 }
 
 func evalRPCSpecs() []rpcMethodSpec {

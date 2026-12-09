@@ -82,7 +82,7 @@ func ImportPath(
 	emitChunked := func(batch ExperimentBatch) error {
 		return ingestBatchInBoundedChunks(ctx, st, batch, redactor, func(outcome IngestOutcome) {
 			ingestedAny = true
-			if !seenExp[outcome.ExperimentID] {
+			if (outcome.WrittenRecords > 0 || outcome.SkippedUnchanged > 0) && !seenExp[outcome.ExperimentID] {
 				seenExp[outcome.ExperimentID] = true
 				summary.ExperimentIDs = append(summary.ExperimentIDs, outcome.ExperimentID)
 			}

@@ -570,6 +570,9 @@ func parseEvalImportHTTPResponse(resp *http.Response) (int, []string, error) {
 		return 0, nil, errors.New("invalid Evals import response from viewer")
 	}
 	if len(parsed.Issues) > 0 {
+		if *parsed.WrittenRecords > 0 || *parsed.WrittenResults > 0 {
+			return 1, parsed.Issues, nil
+		}
 		return 0, parsed.Issues, nil
 	}
 	return 1, nil, nil

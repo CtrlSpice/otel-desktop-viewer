@@ -8,6 +8,7 @@ import (
 	"database/sql"
 	"database/sql/driver"
 	"encoding/json"
+	"errors"
 	"io/fs"
 	"math"
 	"os"
@@ -633,6 +634,33 @@ func TestContainerFailureAndRowBisectionIntoIngestRejections(t *testing.T) {
 	assert.Equal(t, 2, out.WrittenResults)
 	assert.Equal(t, 1, out.RejectedResults)
 
+	// 2b. Unseen Experiment batch whose Results all fail writes no phantom empty Run while still tallying eval_refused.
+	allBadOut, err := evals.IngestExperiment(ctx, st, evals.ExperimentBatch{
+		Evaluation: "All Bad Batch",
+		Source:     "json",
+		Results: []evals.ResultInput{
+			{
+				Case:     evals.CaseInput{SourceCaseID: ptr("bad-row-1")},
+				RowError: errors.New("corrupt line 1"),
+			},
+			{
+				Case:   evals.CaseInput{SourceCaseID: ptr("bad-row-2")},
+				Output: evals.StringValue("A2"),
+				Grades: []evals.GradeInput{{Name: ptr("broken"), Score: &infVal}},
+			},
+		},
+	}, nil)
+	require.NoError(t, err)
+	assert.Zero(t, allBadOut.WrittenRecords)
+	assert.Zero(t, allBadOut.WrittenResults)
+	assert.Equal(t, 2, allBadOut.RejectedResults)
+	require.NoError(t, st.WithDBRead(func(db *sql.DB) error {
+		var phantomCount int
+		require.NoError(t, db.QueryRow(`select count(*) from eval_experiments where evaluation = 'All Bad Batch'`).Scan(&phantomCount))
+		assert.Zero(t, phantomCount)
+		return nil
+	}))
+
 	// Record one OTLP traces rejection so evals.Clear can verify signal isolation.
 	require.NoError(t, st.WithConn(func(conn driver.Conn) error {
 		return ingest.RecordRejections(ctx, conn, []ingest.RejectionRecord{
@@ -662,7 +690,7 @@ func TestContainerFailureAndRowBisectionIntoIngestRejections(t *testing.T) {
 			byKind[r.Kind] = r.Occurrences
 		}
 		assert.Equal(t, uint64(1), byKind[evals.KindContainerInvalid])
-		assert.Equal(t, uint64(1), byKind[evals.KindEvalRefused])
+		assert.Equal(t, uint64(3), byKind[evals.KindEvalRefused])
 		assert.Equal(t, uint64(1), byKind["span_refused"])
 		return nil
 	}))
@@ -1821,6 +1849,73 @@ func TestSearchRunsUnscopedDocsAndOrphanOwnerDelete(t *testing.T) {
 		},
 	})
 	assert.ElementsMatch(t, []string{expHit, expMiss}, orHits)
+
+	// Unquoted multi-word NOT CONTAINS inside AND must exclude runs containing all words.
+	expClean := ingestRun("run-clean",
+		evals.MapValue(map[string]evals.Value{"env": evals.StringValue("staging")}),
+		evals.MapValue(map[string]evals.Value{"answer": evals.StringValue("baz foo bar")}),
+		evals.Value{},
+		evals.Value{},
+	)
+	andNotHits := searchIDs(&search.QueryNode{
+		Type: "group",
+		Group: &search.QueryGroup{
+			LogicalOperator: "AND",
+			Children: []search.QueryNode{
+				{
+					Type: "condition",
+					Query: &search.Query{
+						Field:         &search.FieldDefinition{Name: "result.status", SearchScope: "field"},
+						FieldOperator: "=",
+						Value:         "passed",
+					},
+				},
+				{Type: "text", Query: &search.Query{FieldOperator: "NOT CONTAINS", Value: "run-hit run-hit"}},
+			},
+		},
+	})
+	assert.ElementsMatch(t, []string{expMiss, expClean}, andNotHits)
+
+	andNotPairHits := searchIDs(&search.QueryNode{
+		Type: "group",
+		Group: &search.QueryGroup{
+			LogicalOperator: "AND",
+			Children: []search.QueryNode{
+				{
+					Type: "condition",
+					Query: &search.Query{
+						Field:         &search.FieldDefinition{Name: "result.status", SearchScope: "field"},
+						FieldOperator: "=",
+						Value:         "passed",
+					},
+				},
+				{Type: "text", Query: &search.Query{FieldOperator: "NOT CONTAINS", Value: "alpha found"}},
+			},
+		},
+	})
+	assert.ElementsMatch(t, []string{expMiss, expClean}, andNotPairHits)
+
+	// Nested negated phrase OR unscoped metadata inside AND must execute without missing-table errors.
+	nestedMaskHits := searchIDs(&search.QueryNode{
+		Type: "group",
+		Group: &search.QueryGroup{
+			LogicalOperator: "AND",
+			Children: []search.QueryNode{
+				{
+					Type: "group",
+					Group: &search.QueryGroup{
+						LogicalOperator: "OR",
+						Children: []search.QueryNode{
+							{Type: "text", Query: &search.Query{FieldOperator: "NOT CONTAINS", Value: `"foo bar"`}},
+							unscopedCond([]any{"metadata", "env"}, "staging"),
+						},
+					},
+				},
+				{Type: "text", Query: &search.Query{FieldOperator: "CONTAINS", Value: "baz"}},
+			},
+		},
+	})
+	assert.Equal(t, []string{expClean}, nestedMaskHits)
 
 	// Invalid unscoped regexp must fail validation with ErrInvalidQuery.
 	_, badErr := evals.SearchRuns(ctx, st, evals.ListRunsOptions{

@@ -1054,3 +1054,62 @@ func TestSpanAttributesCombinedWithEventAndUnicodeSearch(t *testing.T) {
 		return nil
 	}))
 }
+
+func TestSpanAndMultiWordNotContainsExecution(t *testing.T) {
+	t.Parallel()
+	s, ctx := storetest.New(t)
+	tr := ptrace.NewTraces()
+	rs := tr.ResourceSpans().AppendEmpty()
+	rs.Resource().Attributes().PutStr("service.name", "api")
+	ss := rs.ScopeSpans().AppendEmpty()
+
+	spBoth := ss.Spans().AppendEmpty()
+	spBoth.SetTraceID(pcommon.TraceID([16]byte{0x44, 1}))
+	spBoth.SetSpanID(pcommon.SpanID([8]byte{0, 0, 0, 0, 0, 0, 0, 1}))
+	spBoth.SetName("span-has-both")
+	spBoth.Status().SetCode(ptrace.StatusCodeOk)
+	spBoth.SetStartTimestamp(1000)
+	spBoth.SetEndTimestamp(2000)
+	spBoth.Attributes().PutStr("note", "alpha and beta together")
+
+	spAlphaOnly := ss.Spans().AppendEmpty()
+	spAlphaOnly.SetTraceID(pcommon.TraceID([16]byte{0x55, 2}))
+	spAlphaOnly.SetSpanID(pcommon.SpanID([8]byte{0, 0, 0, 0, 0, 0, 0, 2}))
+	spAlphaOnly.SetName("span-alpha-only")
+	spAlphaOnly.Status().SetCode(ptrace.StatusCodeOk)
+	spAlphaOnly.SetStartTimestamp(1000)
+	spAlphaOnly.SetEndTimestamp(2000)
+	spAlphaOnly.Attributes().PutStr("note", "only alpha present")
+
+	require.NoError(t, s.WithConn(func(c driver.Conn) error { return spans.Ingest(ctx, c, tr) }))
+
+	q := search.QueryNode{
+		Type: "group",
+		Group: &search.QueryGroup{
+			LogicalOperator: "AND",
+			Children: []search.QueryNode{
+				{
+					Type: "condition",
+					Query: &search.Query{
+						Field:         &search.FieldDefinition{Name: "statusCode", SearchScope: "field", Type: "string"},
+						FieldOperator: "=",
+						Value:         "Ok",
+					},
+				},
+				{Type: "text", Query: &search.Query{FieldOperator: "NOT CONTAINS", Value: "alpha beta"}},
+			},
+		},
+	}
+
+	require.NoError(t, s.WithDBRead(func(db *sql.DB) error {
+		raw, err := spans.SearchTraceSummaries(ctx, db, store.BoundedTimeRange(0, 5000), &q)
+		require.NoError(t, err)
+		var out []struct {
+			TraceID string `json:"traceID"`
+		}
+		require.NoError(t, json.Unmarshal(raw, &out))
+		require.Len(t, out, 1)
+		require.Equal(t, "55020000000000000000000000000000", out[0].TraceID)
+		return nil
+	}))
+}

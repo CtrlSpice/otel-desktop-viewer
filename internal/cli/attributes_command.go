@@ -96,7 +96,7 @@ func newAttributeKeysCommand(client *http.Client, now func() time.Time) *cobra.C
 				if err := json.NewEncoder(cmd.OutOrStdout()).Encode(attributeKeysResult{Keys: keys, Truncated: result.Truncated}); err != nil {
 					return err
 				}
-				maybeWriteEmptyWindowHint(cmd, client, endpoint, options, window, len(keys), false)
+				maybeWriteEmptyWindowHint(cmd, client, endpoint, options, window, len(keys), latestScopeForAttributeSignal(signal), options.Service != "" || signal != "" || ownerType != "")
 				return nil
 			}
 			rows := make([][]any, 0, len(keys))
@@ -109,7 +109,7 @@ func newAttributeKeysCommand(client *http.Client, now func() time.Time) *cobra.C
 			})); err != nil {
 				return err
 			}
-			maybeWriteEmptyWindowHint(cmd, client, endpoint, options, window, len(keys), false)
+			maybeWriteEmptyWindowHint(cmd, client, endpoint, options, window, len(keys), latestScopeForAttributeSignal(signal), options.Service != "" || signal != "" || ownerType != "")
 			return nil
 		},
 	}
@@ -158,7 +158,7 @@ func newAttributeValuesCommand(client *http.Client, now func() time.Time) *cobra
 				if err := json.NewEncoder(cmd.OutOrStdout()).Encode(attributeValuesResult{Key: args[0], Values: values, Truncated: result.Truncated}); err != nil {
 					return err
 				}
-				maybeWriteEmptyWindowHint(cmd, client, endpoint, options, window, len(values), false)
+				maybeWriteEmptyWindowHint(cmd, client, endpoint, options, window, len(values), latestScopeForAttributeSignal(signal), true)
 				return nil
 			}
 			rows := make([][]any, 0, len(values))
@@ -178,7 +178,7 @@ func newAttributeValuesCommand(client *http.Client, now func() time.Time) *cobra
 			})); err != nil {
 				return err
 			}
-			maybeWriteEmptyWindowHint(cmd, client, endpoint, options, window, len(values), false)
+			maybeWriteEmptyWindowHint(cmd, client, endpoint, options, window, len(values), latestScopeForAttributeSignal(signal), true)
 			return nil
 		},
 	}
@@ -217,7 +217,7 @@ func resolveAttributeSearch(cmd *cobra.Command, client *http.Client, endpoint st
 			return attributeSearchQuery{}, resolvedTelemetryWindow{}, err
 		}
 	}
-	window, err := resolveTelemetryWindowForCommand(cmd.Context(), client, endpoint, options, flags, now, false)
+	window, err := resolveTelemetryWindowForCommand(cmd.Context(), client, endpoint, options, flags, now, latestScopeForAttributeSignal(signal))
 	if err != nil {
 		return attributeSearchQuery{}, resolvedTelemetryWindow{}, err
 	}

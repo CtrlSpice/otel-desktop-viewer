@@ -92,7 +92,6 @@
   import SearchEditor from '@/components/shared/Search/SearchEditor.svelte'
   import ListHeaderControls from '@/components/shared/Search/ListHeaderControls.svelte'
   import ListFilter from '@/components/shared/Search/ListFilter.svelte'
-  import FieldGroup from '@/components/shared/Detail/FieldGroup.svelte'
   import DrawerSortControl, {
     type SortOption,
   } from '@/components/shared/Drawer/DrawerSortControl.svelte'
@@ -111,7 +110,9 @@
   import EvalCompareTree from './EvalCompareTree.svelte'
   import {
     buildEvalComparison,
+    caseIDFromCompareRowID,
     compareCaseKey,
+    compareCaseRowID,
     defaultEvalRunColor,
     resolveCompareSelection,
     assignEvalRunColors,
@@ -126,7 +127,7 @@
     type EvalSortDirection,
   } from './eval-format'
   import { foldRetryLoops, type EvalStepJumpRequest } from './eval-steps'
-  import { resultStepCount } from './eval-tree'
+  import { evalCaseRowID, resultStepCount } from './eval-tree'
   import { createRead, createReadMap } from '@/services/reads'
   import { graphColorOverrides } from '@/state/graph-color-overrides.svelte'
   import { themeSignal } from '@/state/theme.svelte'
@@ -333,14 +334,14 @@
   let hydratedStepPayloads = $state.raw<ReadonlyMap<string, EvalStepDetail>>(
     new Map()
   )
-  let batchStepQueueToken = 0
+  type BatchQueueState = { token: number; active: number }
+  let batchQueueState: BatchQueueState = { token: 0, active: 0 }
   const hydrationSignatures = new Map<string, string>()
   const pendingBatchPairs: {
     readonly runID: string
     readonly caseID: string
   }[] = []
   const queuedBatchKeys = new Set<string>()
-  let activeBatchWorkers = 0
   let workspaceJumpNonce = 0
   let activeStepJump = $state.raw<EvalStepJumpRequest | null>(null)
   let displayedCase = $state.raw<{
@@ -948,7 +949,7 @@
   }
 
   function cancelStepHydrations() {
-    batchStepQueueToken++
+    batchQueueState = { token: batchQueueState.token + 1, active: 0 }
     pendingBatchPairs.length = 0
     queuedBatchKeys.clear()
     hydrationSignatures.clear()
@@ -984,22 +985,26 @@
     )
   }
 
-  function startBatchWorkers(token: number) {
-    const target = Math.min(6, activeBatchWorkers + pendingBatchPairs.length)
-    while (activeBatchWorkers < target) {
-      activeBatchWorkers++
+  function startBatchWorkers(state: BatchQueueState) {
+    const target = Math.min(6, state.active + pendingBatchPairs.length)
+    while (state.active < target) {
+      state.active++
       void (async () => {
         try {
-          while (
-            token === batchStepQueueToken &&
-            pendingBatchPairs.length > 0
-          ) {
+          while (state === batchQueueState && pendingBatchPairs.length > 0) {
             const pair = pendingBatchPairs.shift()!
             queuedBatchKeys.delete(encodedPairKey(pair.runID, pair.caseID))
             await requestCaseSteps(pair.runID, pair.caseID)
           }
         } finally {
-          activeBatchWorkers--
+          state.active--
+          if (
+            state === batchQueueState &&
+            pendingBatchPairs.length > 0 &&
+            state.active < 6
+          ) {
+            startBatchWorkers(state)
+          }
         }
       })()
     }
@@ -1018,7 +1023,7 @@
       pendingBatchPairs.push(pair)
     }
     if (pendingBatchPairs.length === 0) return
-    startBatchWorkers(batchStepQueueToken)
+    startBatchWorkers(batchQueueState)
   }
 
   function fetchRunView(
@@ -1126,6 +1131,24 @@
         },
       }
     )
+  }
+
+  function handleBackToCase() {
+    activeStepJump = null
+    if (compareMode) {
+      const targetCaseID =
+        caseIDFromCompareRowID(selectedCompareRowID) ??
+        (rawCompareSelection?.kind === 'detail'
+          ? rawCompareSelection.selection.evalCase.id
+          : null)
+      if (targetCaseID) {
+        selectedCompareRowID = compareCaseRowID(targetCaseID)
+      }
+      return
+    }
+    if (rawSingleSelection) {
+      selectedTreeRowID = evalCaseRowID(rawSingleSelection.evalCase.id)
+    }
   }
 
   function retryDetail() {
@@ -1476,6 +1499,10 @@
   selectedID={selectedRunID}
   drawerID="signal-drawer"
   drawerLabel="Evals"
+  drawerEmptyHint={selectedDatasets.size > 0 ||
+  Boolean(submittedRequest?.predicate)
+    ? 'Try adjusting your search or dataset filter.'
+    : 'Import an evaluation directory or file to get started.'}
   itemKey={run => run.id}
   sortKey={`${sortColumn}:${sortDirection}`}
   onRefresh={() => void readGroup.refresh()}
@@ -1483,6 +1510,8 @@
   {loadingMessage}
   {loadingRequestKey}
 >
+  {#snippet drawerChromeToolbar()}{/snippet}
+
   {#snippet drawerSearch()}
     <SearchEditor
       definition={EVALS_SEARCH_DEFINITION}
@@ -1555,32 +1584,36 @@
               bind:value={datasetSearch}
             >
               {#snippet children(filterToggle, filterField)}
-                <FieldGroup label="Dataset" bare>
-                  {#snippet headerAction()}
-                    <span class="min-w-0 flex-1">Dataset</span>
-                    {@render filterToggle()}
-                  {/snippet}
-                  {@render filterField()}
-                  <div class="filter-options">
-                    {#each visibleDatasets as dataset (dataset)}
-                      <FilterOption
-                        label={`Dataset ${dataset}`}
-                        selected={draftDatasets.has(dataset)}
-                        onclick={() => toggleDraftDataset(dataset)}
-                      >
-                        <span class="min-w-0 truncate" title={dataset}>
-                          {dataset}
-                        </span>
-                      </FilterOption>
-                    {:else}
-                      <p class="filter-hint">
-                        {datasetSearch
-                          ? 'No matching datasets.'
-                          : 'No datasets recorded yet.'}
-                      </p>
-                    {/each}
-                  </div>
-                </FieldGroup>
+                <div class="mb-2 flex min-h-8 min-w-0 items-center gap-2">
+                  <span class="min-w-0 flex-1 text-sm text-subtle">
+                    Dataset
+                  </span>
+                  {@render filterToggle()}
+                </div>
+                {@render filterField()}
+                <div
+                  class="filter-options"
+                  role="group"
+                  aria-label="Dataset options"
+                >
+                  {#each visibleDatasets as dataset (dataset)}
+                    <FilterOption
+                      label={`Dataset ${dataset}`}
+                      selected={draftDatasets.has(dataset)}
+                      onclick={() => toggleDraftDataset(dataset)}
+                    >
+                      <span class="min-w-0 truncate" title={dataset}>
+                        {dataset}
+                      </span>
+                    </FilterOption>
+                  {:else}
+                    <p class="filter-hint">
+                      {datasetSearch
+                        ? 'No matching datasets.'
+                        : 'No datasets recorded yet.'}
+                    </p>
+                  {/each}
+                </div>
               {/snippet}
             </ListFilter>
           </FilterPopover>
@@ -1635,7 +1668,7 @@
     {/if}
 
     {#if actionError}
-      <p class="px-6 py-3 text-sm text-papaya" role="alert">{actionError}</p>
+      <p class="px-6 py-3 text-sm text-error" role="alert">{actionError}</p>
     {/if}
 
     {#if retainedListError || retainedRunError}
@@ -1657,9 +1690,9 @@
     {/if}
 
     {#if listRead.error && runs.length === 0}
-      <p class="p-6 text-sm text-papaya" role="alert">{listRead.error}</p>
+      <p class="p-6 text-sm text-error" role="alert">{listRead.error}</p>
     {:else if runDetailRead.error && !displayedRun}
-      <p class="p-6 text-sm text-papaya" role="alert">{runDetailRead.error}</p>
+      <p class="p-6 text-sm text-error" role="alert">{runDetailRead.error}</p>
     {:else if compareMode && effectiveRun}
       <EvalCompareTree
         baseRun={effectiveRun}
@@ -1719,6 +1752,8 @@
           onRequestStepDetail={requestStepDetail}
           onConsumeStepJump={consumeStepJump}
           onRetry={retryDetail}
+          backLabel="Back to comparison"
+          onBackToCase={handleBackToCase}
         />
       {:else}
         <EvalCompareDetails
@@ -1727,6 +1762,7 @@
             ? compareDetailState.resolution.row
             : null}
           runColors={resolvedRunColors}
+          {runDisplayNames}
           loading={detailPending}
           error={detailError}
           bind:showRunBackdrops
@@ -1750,6 +1786,8 @@
         onRequestStepDetail={requestStepDetail}
         onConsumeStepJump={consumeStepJump}
         onRetry={retryDetail}
+        backLabel="Back to case"
+        onBackToCase={handleBackToCase}
       />
     {/if}
   {/snippet}

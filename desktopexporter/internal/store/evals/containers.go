@@ -905,18 +905,17 @@ func streamHarborJob(
 	}
 
 	if len(failedProbes) > 0 {
-		if len(groupOrder) == 1 {
-			onlyKey := groupOrder[0]
-			for _, fp := range failedProbes {
-				fp.group = onlyKey
-				grouped[onlyKey] = append(grouped[onlyKey], fp)
-			}
-			sort.Slice(grouped[onlyKey], func(i, j int) bool {
-				return grouped[onlyKey][i].origIdx < grouped[onlyKey][j].origIdx
-			})
-		} else {
+		if len(groupOrder) == 0 {
 			return fmt.Errorf("%w: %w", ErrInvalidContainer, failedProbes[0].probeErr)
 		}
+		targetKey := groupOrder[0]
+		for _, fp := range failedProbes {
+			fp.group = targetKey
+			grouped[targetKey] = append(grouped[targetKey], fp)
+		}
+		sort.Slice(grouped[targetKey], func(i, j int) bool {
+			return grouped[targetKey][i].origIdx < grouped[targetKey][j].origIdx
+		})
 	}
 
 	if evaluation == "" {
@@ -1012,6 +1011,16 @@ func streamHarborJob(
 		}
 
 		for idx, tp := range probes {
+			if tp.probeErr != nil {
+				if len(chunkResults) > 0 && len(chunkResults) >= batchTrialCap {
+					if err := flushChunk(); err != nil {
+						return err
+					}
+				}
+				ord := uint64(idx)
+				chunkResults = append(chunkResults, ResultInput{Ordinal: &ord, RowError: tp.probeErr})
+				continue
+			}
 			fullDir := filepath.Join(plan.absRoot, filepath.FromSlash(tp.relDir))
 			trial, rawB, decB, tErr := loadHarborTrialFilesBounded(ctx, fullDir, tp.relWithinJob, path.Base(tp.relDir), plan.dirFiles[tp.relDir], plan.dirModTimes[tp.relDir], tracker)
 			if tErr != nil {

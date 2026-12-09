@@ -438,7 +438,8 @@ func IngestExperiment(ctx context.Context, st *store.Store, batch ExperimentBatc
 				remainingCases = append(remainingCases, c)
 			}
 		}
-		if len(remainingCases) > 0 || (outcome.WrittenRecords == 0 && headerChanged) {
+		skipEmptyFailedExperiment := !hadPriorState && len(batch.Results) > 0 && outcome.WrittenResults == 0 && len(remainingCases) == 0 && len(exp.summaryGrades) == 0
+		if !skipEmptyFailedExperiment && (len(remainingCases) > 0 || (outcome.WrittenRecords == 0 && headerChanged)) {
 			var extraRecords int
 			var writtenMap map[string]string
 			var removedRefs []string

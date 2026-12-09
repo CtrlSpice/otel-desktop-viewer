@@ -870,6 +870,82 @@ func TestGetRunViewMatchedQueryJSONAndArrow(t *testing.T) {
 		})
 		require.ErrorIs(t, badUnscopedErr, evals.ErrInvalidEvalQuery)
 
+		// Unquoted multi-word NOT CONTAINS inside AND preserves negation across cases.
+		assert.Equal(t, map[string]bool{"case-one": false, "case-two": true}, readMatchedMap(map[string]any{
+			"type": "group",
+			"group": map[string]any{
+				"logicalOperator": "AND",
+				"children": []any{
+					map[string]any{
+						"type": "condition",
+						"query": map[string]any{
+							"field":         map[string]any{"name": "model", "searchScope": "field"},
+							"fieldOperator": "=",
+							"value":         "gpt-5",
+						},
+					},
+					map[string]any{
+						"type":  "text",
+						"query": map[string]any{"fieldOperator": "NOT CONTAINS", "value": "checking logs"},
+					},
+				},
+			},
+		}))
+
+		// Negated text predicates nested inside caseOnly queries must not leak res mask joins.
+		assert.Equal(t, map[string]bool{"case-one": true, "case-two": false}, readMatchedMap(map[string]any{
+			"type": "group",
+			"group": map[string]any{
+				"logicalOperator": "OR",
+				"children": []any{
+					map[string]any{
+						"type": "condition",
+						"query": map[string]any{
+							"field":         map[string]any{"searchScope": "field", "owner": "", "path": []any{"input", "service"}, "type": "string"},
+							"fieldOperator": "=",
+							"value":         "checkout",
+						},
+					},
+					map[string]any{
+						"type":  "text",
+						"query": map[string]any{"fieldOperator": "NOT CONTAINS", "value": "CoreDNS"},
+					},
+				},
+			},
+		}))
+		assert.Equal(t, map[string]bool{"case-one": true, "case-two": false}, readMatchedMap(map[string]any{
+			"type": "group",
+			"group": map[string]any{
+				"logicalOperator": "AND",
+				"children": []any{
+					map[string]any{
+						"type": "group",
+						"group": map[string]any{
+							"logicalOperator": "OR",
+							"children": []any{
+								map[string]any{
+									"type":  "text",
+									"query": map[string]any{"fieldOperator": "NOT CONTAINS", "value": `"checking logs"`},
+								},
+								map[string]any{
+									"type": "condition",
+									"query": map[string]any{
+										"field":         map[string]any{"searchScope": "field", "owner": "", "path": []any{"metadata", "service"}, "type": "string"},
+										"fieldOperator": "=",
+										"value":         "checkout",
+									},
+								},
+							},
+						},
+					},
+					map[string]any{
+						"type":  "text",
+						"query": map[string]any{"fieldOperator": "CONTAINS", "value": "pool"},
+					},
+				},
+			},
+		}))
+
 		// Zero matching cases keeps all cases in view with matched=false.
 		assert.Equal(t, map[string]bool{"case-one": false, "case-two": false}, readMatchedMap(map[string]any{
 			"type":  "text",

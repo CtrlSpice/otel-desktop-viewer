@@ -1,0 +1,18 @@
+//go:build evals
+
+package skills
+
+const evalsGuideSection = `
+## Evaluation runs (Evals builds)
+
+Use ` + "`evals`" + ` to search stored evaluation runs (all stored time by default, or use ` + "`--since`" + `, ` + "`--anchor latest`" + `, ` + "`--all-time`" + `, ` + "`--start`" + `, ` + "`--end`" + `, ` + "`--dataset`" + `, ` + "`--query`" + `, ` + "`--sort`" + `, and ` + "`--limit`" + `):
+
+` + "```sh" + `
+otel-desktop-viewer evals --anchor latest --since 24h
+otel-desktop-viewer eval <run-id>
+otel-desktop-viewer eval <run-id-1> <run-id-2> --case <case-id>
+otel-desktop-viewer eval --step <step-id>
+` + "```" + `
+
+` + "`import <path>`" + ` also accepts Evals inputs (bare-row or envelope JSON and JSONL/NDJSON, Parquet, Promptfoo SQLite/JSON/JSONL, Inspect ` + "`.eval`" + `/SQLite/JSON, and Harbor directories or trial JSON).
+`

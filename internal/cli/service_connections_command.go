@@ -77,7 +77,7 @@ func newServiceConnectionsCommand(client *http.Client, now func() time.Time) *co
 			}
 			endpoint := resolveCommandEndpoint(cmd, options.Endpoint)
 			at := now()
-			window, err := resolveTelemetryWindowForCommand(cmd.Context(), client, endpoint, options, flags, at, false)
+			window, err := resolveTelemetryWindowForCommand(cmd.Context(), client, endpoint, options, flags, at, latestScopeTraces)
 			if err != nil {
 				return err
 			}
@@ -94,7 +94,7 @@ func newServiceConnectionsCommand(client *http.Client, now func() time.Time) *co
 				if err := json.NewEncoder(cmd.OutOrStdout()).Encode(map[string]any{"startTime": q.StartTime, "endTime": q.EndTime, "connections": entries, "truncated": truncated}); err != nil {
 					return err
 				}
-				maybeWriteEmptyWindowHint(cmd, client, endpoint, options, window, len(rows), false)
+				maybeWriteEmptyWindowHint(cmd, client, endpoint, options, window, len(rows), latestScopeTraces, true)
 				return nil
 			}
 			_, err = fmt.Fprint(cmd.OutOrStdout(), formatQueryColumns(queryResult{Columns: []queryColumn{{Name: "sourceNamespace"}, {Name: "sourceName"}, {Name: "sourceIdentity"}, {Name: "targetNamespace"}, {Name: "targetName"}, {Name: "targetIdentity"}, {Name: "spanCount"}, {Name: "traceCount"}, {Name: "errorSpanCount"}}, Rows: rows}))
@@ -125,7 +125,7 @@ func newServiceConnectionsCommand(client *http.Client, now func() time.Time) *co
 			if err != nil {
 				return err
 			}
-			maybeWriteEmptyWindowHint(cmd, client, endpoint, options, window, len(rows), false)
+			maybeWriteEmptyWindowHint(cmd, client, endpoint, options, window, len(rows), latestScopeTraces, true)
 			return nil
 		},
 	}

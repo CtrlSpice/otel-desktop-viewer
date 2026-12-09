@@ -620,10 +620,10 @@ func TestHarborEarlyProbeErrorAndInspectLateArchiveRollback(t *testing.T) {
 		assert.NotEmpty(t, runs[0].SummaryGrades, "SummaryGrades must be preserved on single real group")
 	})
 
-	t.Run("Harbor job with zero valid trials or multiple groups plus probeErr surfaces rejection without bogus empty experiment", func(t *testing.T) {
+	t.Run("Harbor job with zero valid trials fails container while multi-group job plus corrupt trial keeps valid runs", func(t *testing.T) {
 		t.Parallel()
 
-		// Case 1: 0 valid trials.
+		// Case 1: 0 valid trials still fails as ErrInvalidContainer with zero empty runs.
 		stZero, err := store.NewStore(ctx, "", zap.NewNop())
 		require.NoError(t, err)
 		defer stZero.Close()
@@ -645,7 +645,7 @@ func TestHarborEarlyProbeErrorAndInspectLateArchiveRollback(t *testing.T) {
 			return nil
 		}))
 
-		// Case 2: multiple real groups + unattributable probeErr.
+		// Case 2: 2 valid model groups + 1 corrupt trial preserves both runs and records rejection.
 		stMulti, err := store.NewStore(ctx, "", zap.NewNop())
 		require.NoError(t, err)
 		defer stMulti.Close()
@@ -665,13 +665,18 @@ func TestHarborEarlyProbeErrorAndInspectLateArchiveRollback(t *testing.T) {
 				"agent_info": {"name": "%s", "model_info": {"name": "%s"}}
 			}`, pair.dir, pair.agent, pair.model)), 0o600))
 		}
-		_, err = ImportPath(ctx, stMulti, multiRoot, nil, ImportOptions{})
-		require.ErrorIs(t, err, ErrInvalidContainer)
+		sum, err := ImportPath(ctx, stMulti, multiRoot, nil, ImportOptions{})
+		require.NoError(t, err)
+		assert.Equal(t, 2, sum.Experiments)
+		assert.Equal(t, 2, sum.WrittenResults)
+		assert.Equal(t, 1, sum.RejectedResults)
 		require.NoError(t, stMulti.WithDBRead(func(db *sql.DB) error {
-			var expCount, rejCount int
+			var expCount, resCount, rejCount int
 			require.NoError(t, db.QueryRowContext(ctx, `select count(*) from eval_experiments`).Scan(&expCount))
+			require.NoError(t, db.QueryRowContext(ctx, `select count(*) from eval_results`).Scan(&resCount))
 			require.NoError(t, db.QueryRowContext(ctx, `select coalesce(sum(occurrences), 0)::integer from ingest_rejections where signal = 'evals'`).Scan(&rejCount))
-			assert.Zero(t, expCount)
+			assert.Equal(t, 2, expCount)
+			assert.Equal(t, 2, resCount)
 			assert.Equal(t, 1, rejCount)
 			return nil
 		}))

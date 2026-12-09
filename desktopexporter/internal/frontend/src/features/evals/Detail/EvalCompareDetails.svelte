@@ -60,6 +60,7 @@
     model: EvalCompareModel | null
     row: EvalCompareRow | null
     runColors: ReadonlyMap<string, string>
+    runDisplayNames?: ReadonlyMap<string, string>
     loading?: boolean
     error?: string | null
     showRunBackdrops?: boolean
@@ -74,6 +75,7 @@
     model,
     row,
     runColors,
+    runDisplayNames: providedRunDisplayNames,
     loading = false,
     error = null,
     showRunBackdrops = $bindable(true),
@@ -145,11 +147,19 @@
     })
   }
 
-  let runDisplayNames = $derived(
-    displayedState
-      ? evalRunDisplayNames(displayedState.model.runs)
-      : new Map<string, string>()
-  )
+  let runDisplayNames = $derived.by(() => {
+    if (!displayedState) return new Map<string, string>()
+    const localNames = evalRunDisplayNames(displayedState.model.runs)
+    if (!providedRunDisplayNames || providedRunDisplayNames.size === 0) {
+      return localNames
+    }
+    const merged = new Map(localNames)
+    for (const run of displayedState.model.runs) {
+      const provided = providedRunDisplayNames.get(run.id)
+      if (provided) merged.set(run.id, provided)
+    }
+    return merged
+  })
 
   function labelForRun(run: {
     readonly id: string
@@ -343,6 +353,7 @@
   type MetricComparisonRow = {
     readonly runID: string
     readonly label: string
+    readonly modelLabel: string | null
     readonly isBase: boolean
     readonly valueText: string
     readonly delta: EvalDeltaBadge | null
@@ -376,6 +387,7 @@
         rows.push({
           runID: run.id,
           label: labelForRun(run),
+          modelLabel: evalRunModelQualifier(run),
           isBase,
           valueText: val,
           delta: !isBase && baseEntry ? computeDelta(baseEntry, entry) : null,
@@ -935,20 +947,23 @@
                           compact
                         />
                         <span class="metric-runs-row__val">
-                          {mRow.valueText}{#if mRow.isBase}<span
-                              class="text-secondary"
-                            >
-                              {' '}· base
-                            </span>{/if}
+                          {mRow.valueText}
                         </span>
                         {#if !mRow.isBase && mRow.delta}
                           <span
-                            class="metric-runs-row__right delta-badge delta-badge--{mRow
-                              .delta.tone}"
+                            class="delta-badge delta-badge--{mRow.delta.tone}"
                           >
                             {mRow.delta.text}
                           </span>
                         {/if}
+                        {@render renderCompareRunLabel(
+                          mRow.label,
+                          mRow.modelLabel,
+                          mRow.isBase,
+                          'metric-runs-row__right metric-runs-row__run text-subtle',
+                          'text-subtle',
+                          null
+                        )}
                       </div>
                     {/each}
                   </div>

@@ -1,7 +1,7 @@
 <script lang="ts">
   import { untrack } from 'svelte'
   import { HugeiconsIcon } from '@hugeicons/svelte'
-  import { Download01Icon } from '@hugeicons/core-free-icons'
+  import { ArrowLeft01Icon, Download01Icon } from '@hugeicons/core-free-icons'
   import PaneHeader from '@/components/shared/Layout/PaneHeader.svelte'
   import IconButton from '@/components/shared/IconButton.svelte'
   import Identifier from '@/components/shared/Identifier.svelte'
@@ -49,6 +49,8 @@
     onRequestStepDetail?: (runID: string, stepID: string) => void
     onConsumeStepJump?: (nonce: number) => void
     onRetry?: () => void
+    backLabel?: string
+    onBackToCase?: () => void
   }
 
   type OutputEntry = {
@@ -74,6 +76,8 @@
     onRequestStepDetail,
     onConsumeStepJump,
     onRetry,
+    backLabel = 'Back to case',
+    onBackToCase,
   }: Props = $props()
 
   // Retain the displayed selection during refreshes so Copy and Download
@@ -99,6 +103,14 @@
     void displayedSelection
     downloadRead.clear()
   })
+
+  let showBackButton = $derived(
+    Boolean(
+      onBackToCase &&
+      displayedSelection &&
+      (displayedSelection.kind === 'step' || displayedSelection.kind === 'loop')
+    )
+  )
 
   let header = $derived(
     displayedSelection ? buildEvalDetailHeader(displayedSelection) : null
@@ -477,18 +489,38 @@
       </p>
     {/if}
   {:else}
+    {#snippet backButton()}
+      <IconButton
+        label={backLabel}
+        tooltip={backLabel}
+        onclick={() => onBackToCase?.()}
+      >
+        <HugeiconsIcon
+          icon={ArrowLeft01Icon}
+          size={16}
+          strokeWidth={1.5}
+          aria-hidden="true"
+        />
+      </IconButton>
+    {/snippet}
+
     <PaneHeader
       pill
       mode="title"
       title={header.title}
       ariaLabel="Evaluation details"
+      leading={showBackButton ? backButton : undefined}
     >
       {#snippet titleTrailing()}
         {#if header.subtitle}
-          <span class="eval-details__subtitle">({header.subtitle})</span>
+          <span class="eval-details__subtitle" title={header.subtitle}>
+            ({header.subtitle})
+          </span>
         {/if}
         {#if header.qualifier}
-          <span class="eval-details__qualifier">{header.qualifier}</span>
+          <span class="eval-details__qualifier" title={header.qualifier}>
+            {header.qualifier}
+          </span>
         {/if}
         {#if header.dot !== 'none'}
           <span class="eval-dot eval-dot--{header.dot}" aria-hidden="true"
@@ -873,9 +905,15 @@
     color: var(--color-subtle);
   }
 
+  .eval-detail-panel :global(.pane-header__title) {
+    flex: 0 1 auto;
+    min-width: min(5.5rem, 100%);
+  }
+
   .eval-details__subtitle,
   .eval-details__qualifier {
-    @apply shrink-0 text-sm;
+    @apply min-w-0 truncate text-sm;
+    flex: 0 100 auto;
     color: var(--color-subtle);
   }
 

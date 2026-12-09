@@ -120,6 +120,39 @@ function uniqueSuffixesByID(ids: readonly string[]): Map<string, string> {
   return out
 }
 
+function formatQualifiedRunName(
+  name: string,
+  qualifiers: readonly string[]
+): string {
+  return qualifiers.length > 0 ? `${name} (${qualifiers.join(' · ')})` : name
+}
+
+function refineCollisionSubgroups(
+  subgroups: readonly (readonly DisambiguatableRun[])[],
+  qualifiers: Map<string, string[]>,
+  pick: (run: DisambiguatableRun) => string
+): DisambiguatableRun[][] {
+  for (const subgroup of subgroups) {
+    if (subgroup.length <= 1) continue
+    const picked = subgroup.map(pick)
+    if (new Set(picked).size <= 1) continue
+    for (let i = 0; i < subgroup.length; i++) {
+      const value = picked[i]!
+      if (value) qualifiers.get(subgroup[i]!.id)!.push(value)
+    }
+  }
+  const byLabel = new Map<string, DisambiguatableRun[]>()
+  for (const subgroup of subgroups) {
+    for (const run of subgroup) {
+      const label = formatQualifiedRunName(run.name, qualifiers.get(run.id)!)
+      const bucket = byLabel.get(label)
+      if (bucket) bucket.push(run)
+      else byLabel.set(label, [run])
+    }
+  }
+  return [...byLabel.values()].filter(bucket => bucket.length > 1)
+}
+
 export function evalRunDisplayNames(
   runs: readonly DisambiguatableRun[]
 ): Map<string, string> {
@@ -139,41 +172,27 @@ export function evalRunDisplayNames(
       continue
     }
 
-    const variants = group.map(r => r.promptVariant?.trim() ?? '')
-    if (variants.every(Boolean) && new Set(variants).size === group.length) {
-      for (let i = 0; i < group.length; i++) {
-        const r = group[i]!
-        out.set(r.id, `${r.name} (${variants[i]!})`)
-      }
-      continue
+    const qualifiers = new Map<string, string[]>(group.map(run => [run.id, []]))
+    let colliding = refineCollisionSubgroups(
+      [group],
+      qualifiers,
+      r => r.promptVariant?.trim() ?? ''
+    )
+    if (colliding.length > 0) {
+      colliding = refineCollisionSubgroups(
+        colliding,
+        qualifiers,
+        r => r.agent?.trim() ?? ''
+      )
     }
-
-    const agents = group.map(r => r.agent?.trim() ?? '')
-    if (agents.every(Boolean) && new Set(agents).size === group.length) {
-      for (let i = 0; i < group.length; i++) {
-        const r = group[i]!
-        out.set(r.id, `${r.name} (${agents[i]!})`)
+    for (const sub of colliding) {
+      const idSuffixes = uniqueSuffixesByID(sub.map(r => r.id))
+      for (const run of sub) {
+        qualifiers.get(run.id)!.push(idSuffixes.get(run.id) ?? run.id)
       }
-      continue
     }
-
-    const combined = group.map((_r, i) => {
-      const parts = [variants[i]!, agents[i]!].filter(Boolean)
-      return parts.join(' · ')
-    })
-    if (combined.every(Boolean) && new Set(combined).size === group.length) {
-      for (let i = 0; i < group.length; i++) {
-        const r = group[i]!
-        out.set(r.id, `${r.name} (${combined[i]!})`)
-      }
-      continue
-    }
-
-    const idSuffixes = uniqueSuffixesByID(group.map(r => r.id))
-    for (let i = 0; i < group.length; i++) {
-      const r = group[i]!
-      const parts = [combined[i], idSuffixes.get(r.id) ?? r.id].filter(Boolean)
-      out.set(r.id, `${r.name} (${parts.join(' · ')})`)
+    for (const run of group) {
+      out.set(run.id, formatQualifiedRunName(run.name, qualifiers.get(run.id)!))
     }
   }
   return out

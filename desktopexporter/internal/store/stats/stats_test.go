@@ -444,12 +444,16 @@ func TestGetStats_EvalsRejectionsRespectBuildFlag(t *testing.T) {
 	}))
 
 	var got struct {
+		Evals      any `json:"evals"`
 		Rejections []struct {
 			Signal string `json:"signal"`
 			Kind   string `json:"kind"`
 		} `json:"rejections"`
 	}
-	require.NoError(t, json.Unmarshal(rawStats(t, s, ctx), &got))
+	var top map[string]any
+	raw := rawStats(t, s, ctx)
+	require.NoError(t, json.Unmarshal(raw, &top))
+	require.NoError(t, json.Unmarshal(raw, &got))
 
 	signals := make([]string, 0, len(got.Rejections))
 	for _, r := range got.Rejections {
@@ -457,7 +461,9 @@ func TestGetStats_EvalsRejectionsRespectBuildFlag(t *testing.T) {
 	}
 	if features.EvalsBuilt {
 		assert.ElementsMatch(t, []string{"traces", "evals"}, signals)
+		assert.Contains(t, top, "evals")
 	} else {
 		assert.Equal(t, []string{"traces"}, signals)
+		assert.NotContains(t, top, "evals")
 	}
 }

@@ -163,6 +163,7 @@
   }
 
   .seg-pill {
+    position: relative;
     display: block;
     border: 0;
     padding: 0;
@@ -171,6 +172,13 @@
       var(--run-color, var(--color-primary)) 82%,
       var(--color-base-200)
     );
+  }
+
+  .seg-pill--clickable::before {
+    content: '';
+    position: absolute;
+    inset-block: -6px;
+    inset-inline: 0;
   }
 
   .seg-pill--left {

@@ -1038,6 +1038,71 @@ export function computeTreeAriaPositions(
   return result
 }
 
+export type TreeRowKeyTarget<
+  Row extends {
+    readonly id: string
+    readonly depth: number
+    readonly toggleKey: string | null
+    readonly subtreeCollapsed: boolean
+  },
+> =
+  | { readonly action: 'toggle' }
+  | { readonly action: 'move'; readonly target: Row }
+
+/**
+ * Resolves consistent treegrid keyboard navigation across ArrowUp/Down/Home/End
+ * and hierarchical ArrowLeft/ArrowRight keys.
+ */
+export function resolveTreeRowKeyAction<
+  Row extends {
+    readonly id: string
+    readonly depth: number
+    readonly toggleKey: string | null
+    readonly subtreeCollapsed: boolean
+  },
+>(rows: readonly Row[], row: Row, key: string): TreeRowKeyTarget<Row> | null {
+  const idx = rows.indexOf(row)
+  if (idx === -1) return null
+
+  if (key === 'ArrowDown' || key === 'ArrowUp') {
+    const nextIdx = Math.max(
+      0,
+      Math.min(rows.length - 1, idx + (key === 'ArrowDown' ? 1 : -1))
+    )
+    const target = rows[nextIdx]
+    return target && target.id !== row.id ? { action: 'move', target } : null
+  }
+  if (key === 'Home' || key === 'End') {
+    const target = rows[key === 'Home' ? 0 : rows.length - 1]
+    return target && target.id !== row.id ? { action: 'move', target } : null
+  }
+  if (key === 'ArrowRight') {
+    if (row.toggleKey && row.subtreeCollapsed) {
+      return { action: 'toggle' }
+    }
+    if (row.toggleKey && !row.subtreeCollapsed) {
+      const next = rows[idx + 1]
+      if (next && next.depth > row.depth) {
+        return { action: 'move', target: next }
+      }
+    }
+    return null
+  }
+  if (key === 'ArrowLeft') {
+    if (row.toggleKey && !row.subtreeCollapsed) {
+      return { action: 'toggle' }
+    }
+    if (row.depth > 0) {
+      for (let i = idx - 1; i >= 0; i--) {
+        if (rows[i]!.depth < row.depth) {
+          return { action: 'move', target: rows[i]! }
+        }
+      }
+    }
+  }
+  return null
+}
+
 export function buildTreeConnectorMeta(
   rows: readonly { readonly depth: number; readonly directChildCount: number }[]
 ): TreeConnectorMeta[] {

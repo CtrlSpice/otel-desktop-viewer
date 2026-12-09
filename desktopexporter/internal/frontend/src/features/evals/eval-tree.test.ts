@@ -49,6 +49,7 @@ import {
   expandableTreeKeys,
   graderHasPassRule,
   isFailedTestCase,
+  resolveTreeRowKeyAction,
   sortEvalCases,
 } from './eval-tree'
 import { resolveEvalSelection } from './Detail/eval-details'
@@ -1401,7 +1402,65 @@ describe('eval-tree safety, disambiguation, and colon-encoded keys', () => {
     const dupC: EvalRunSummary = { ...dupA, id: 'id-3333cccc' }
     const disambiguated = evalRunDisplayNames([dupA, dupB, dupC])
     expect(new Set(disambiguated.values()).size).toBe(3)
-    expect(disambiguated.get(dupB.id)).toContain('v2')
+    expect(disambiguated.get(dupB.id)).toBe('eval-run (v2)')
+    expect(disambiguated.get(dupA.id)).not.toContain('codex')
+
+    // Iterative (name, model) disambiguation refines colliding subgroups only as needed.
+    const iterA: EvalRunSummary = {
+      ...dupA,
+      id: 'iter-1',
+      promptVariant: 'concise',
+      agent: 'codex',
+    }
+    const iterB: EvalRunSummary = {
+      ...dupA,
+      id: 'iter-2',
+      promptVariant: 'concise',
+      agent: 'claude',
+    }
+    const iterC: EvalRunSummary = {
+      ...dupA,
+      id: 'iter-3',
+      promptVariant: 'detailed',
+      agent: 'codex',
+    }
+    const iterativeNames = evalRunDisplayNames([iterA, iterB, iterC])
+    expect(iterativeNames.get(iterC.id)).toBe('eval-run (detailed)')
+    expect(iterativeNames.get(iterA.id)).toBe('eval-run (concise · codex)')
+    expect(iterativeNames.get(iterB.id)).toBe('eval-run (concise · claude)')
+
+    // resolveTreeRowKeyAction handles ArrowDown/ArrowUp/Home/End/ArrowLeft/ArrowRight uniformly.
+    const keyRows = [
+      { id: 'case-1', depth: 0, toggleKey: 'case-1', subtreeCollapsed: false },
+      { id: 'step-1', depth: 1, toggleKey: null, subtreeCollapsed: false },
+      { id: 'case-2', depth: 0, toggleKey: 'case-2', subtreeCollapsed: true },
+    ]
+    expect(resolveTreeRowKeyAction(keyRows, keyRows[0]!, 'ArrowDown')).toEqual({
+      action: 'move',
+      target: keyRows[1],
+    })
+    expect(resolveTreeRowKeyAction(keyRows, keyRows[1]!, 'ArrowUp')).toEqual({
+      action: 'move',
+      target: keyRows[0],
+    })
+    expect(resolveTreeRowKeyAction(keyRows, keyRows[0]!, 'End')).toEqual({
+      action: 'move',
+      target: keyRows[2],
+    })
+    expect(resolveTreeRowKeyAction(keyRows, keyRows[2]!, 'Home')).toEqual({
+      action: 'move',
+      target: keyRows[0],
+    })
+    expect(resolveTreeRowKeyAction(keyRows, keyRows[0]!, 'ArrowRight')).toEqual(
+      { action: 'move', target: keyRows[1] }
+    )
+    expect(resolveTreeRowKeyAction(keyRows, keyRows[1]!, 'ArrowLeft')).toEqual({
+      action: 'move',
+      target: keyRows[0],
+    })
+    expect(resolveTreeRowKeyAction(keyRows, keyRows[2]!, 'ArrowRight')).toEqual(
+      { action: 'toggle' }
+    )
 
     // O(N) buildTreeConnectorMeta sets childrenCount and ancestor continuations cleanly.
     const connectors = buildTreeConnectorMeta([

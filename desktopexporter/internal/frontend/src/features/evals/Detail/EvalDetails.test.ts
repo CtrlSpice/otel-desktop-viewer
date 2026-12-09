@@ -1094,6 +1094,52 @@ describe('EvalDetails component', () => {
     expect(alert.textContent).toContain('Could not refresh test case details.')
     await fireEvent.click(within(alert).getByRole('button', { name: 'Retry' }))
     expect(onRetry).toHaveBeenCalledOnce()
+
+    // Back button renders ONLY for step/loop drill-down and invokes onBackToCase, and subtitle/qualifier truncate cleanly.
+    expect(screen.queryByRole('button', { name: 'Back to case' })).toBeNull()
+    const onBackToCase = vi.fn()
+    await detailsView.rerender({
+      component: EvalDetails,
+      componentProps: {
+        selection: {
+          kind: 'step',
+          run: { ...run, cases: [zeroCase, populatedCase] },
+          evalCase: populatedCase,
+          caseIndex: 1,
+          result: populatedCase.results[0]!,
+          step: populatedCase.results[0]!.steps[0]!,
+        },
+        backLabel: 'Back to comparison',
+        onBackToCase,
+      },
+    })
+    const subtitleEl = screen.getByTitle('model')
+    expect(subtitleEl).toHaveClass('eval-details__subtitle')
+    const backBtn = screen.getByRole('button', { name: 'Back to comparison' })
+    expect(backBtn).toBeVisible()
+    await fireEvent.click(backBtn)
+    expect(onBackToCase).toHaveBeenCalledOnce()
+
+    await detailsView.rerender({
+      component: EvalDetails,
+      componentProps: {
+        selection: {
+          kind: 'repeat',
+          run: { ...run, cases: [zeroCase, populatedCase] },
+          evalCase: populatedCase,
+          caseIndex: 1,
+          result: populatedCase.results[0]!,
+          repeatIndex: 0,
+        },
+        backLabel: 'Back to comparison',
+        onBackToCase,
+      },
+    })
+    expect(
+      screen.queryByRole('button', { name: 'Back to comparison' })
+    ).toBeNull()
+    const qualifierEl = screen.getByTitle('#1')
+    expect(qualifierEl).toHaveClass('eval-details__qualifier')
     detailsView.unmount()
   })
 })

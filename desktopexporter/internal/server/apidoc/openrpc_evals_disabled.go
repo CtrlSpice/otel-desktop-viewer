@@ -19,3 +19,7 @@ func appendEvalRPCErrors(_ rpcMethodSpec, _ []string, methodErrors []map[string]
 func evalRPCExamples(_ string) []map[string]any {
 	return nil
 }
+
+func evalStatsDescriptionSuffix() string {
+	return ""
+}

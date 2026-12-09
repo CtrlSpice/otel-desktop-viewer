@@ -1276,6 +1276,40 @@ func TestSecurityAndCorrectnessRegressions(t *testing.T) {
 		require.NoError(t, err)
 		assert.Equal(t, 2, sumChunked.Experiments)
 		assert.Equal(t, 520, sumChunked.WrittenResults)
+
+		// Multi-model Promptfoo JSONL with a trailing corrupt line on chunk 2 must attach the rejection
+		// to an existing group without inventing a 3rd empty experiment.
+		var trailingFaultJL bytes.Buffer
+		for i := range 512 {
+			fmt.Fprintf(&trailingFaultJL, `{"provider":"openai:gpt-4o","prompt":"p","vars":{"i":%d},"response":{"output":"ok"},"score":1}`+"\n", i)
+		}
+		trailingFaultJL.WriteString(`{"provider":"anthropic:claude-4","prompt":"p","vars":{"i":512},"response":{"output":"ok"},"score":1}` + "\n")
+		trailingFaultJL.WriteString(`{corrupt-trailing-line` + "\n")
+		trailingFaultPath := filepath.Join(t.TempDir(), "chunked-pf-trailing-fault.jsonl")
+		require.NoError(t, os.WriteFile(trailingFaultPath, trailingFaultJL.Bytes(), 0o600))
+
+		stTrailing := newEvalTestStore(t)
+		sumTrailing, err := evals.ImportPath(ctx, stTrailing, trailingFaultPath, nil, evals.ImportOptions{})
+		require.NoError(t, err)
+		assert.Equal(t, 2, sumTrailing.Experiments)
+		assert.Equal(t, 513, sumTrailing.WrittenResults)
+		assert.Equal(t, 1, sumTrailing.RejectedResults)
+		assert.Equal(t, 2, queryCount(t, stTrailing, `select count(*) from eval_experiments`))
+		assert.Equal(t, 1, queryCount(t, stTrailing, `select coalesce(sum(occurrences), 0)::integer from ingest_rejections where signal = 'evals' and kind = 'eval_refused'`))
+
+		// JSONL where every row fails validation or JSON parsing writes 0 experiments and records rejections.
+		allFailedJL := filepath.Join(t.TempDir(), "all-failed.jsonl")
+		require.NoError(t, os.WriteFile(allFailedJL, []byte(
+			`{"case_id":"bad-only","input":"x","output":"y","trace_id":"not-a-valid-uuid"}`+"\n"+
+				`{corrupt-second-line`+"\n",
+		), 0o600))
+		sumAllBad, err := evals.ImportPath(ctx, stTrailing, allFailedJL, nil, evals.ImportOptions{})
+		require.NoError(t, err)
+		assert.Equal(t, 0, sumAllBad.Experiments)
+		assert.Equal(t, 0, sumAllBad.WrittenResults)
+		assert.Equal(t, 2, sumAllBad.RejectedResults)
+		assert.Equal(t, 2, queryCount(t, stTrailing, `select count(*) from eval_experiments`))
+		assert.Equal(t, 3, queryCount(t, stTrailing, `select coalesce(sum(occurrences), 0)::integer from ingest_rejections where signal = 'evals' and kind = 'eval_refused'`))
 	})
 
 	t.Run("Harbor nested jobs-dir, summary grades without trial counts, NaN guard, and separate cache_tokens vs metadata", func(t *testing.T) {

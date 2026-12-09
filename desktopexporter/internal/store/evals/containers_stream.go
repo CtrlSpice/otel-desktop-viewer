@@ -294,12 +294,18 @@ func streamPromptfooJSONL(
 
 	// Pre-scan distinct (model, promptVariant) groups so Experiment naming stays stable across 512-row chunk flushes.
 	distinctGroups := map[promptfooGroupKey]bool{}
+	var firstGroup promptfooGroupKey
+	hasFirstGroup := false
 	if preErr := streamJSONLines(ctx, f, MaxResultsPerRecord, func(rows []jsonlRow) error {
 		for _, item := range rows {
 			if item.RowFault != nil || looksLikePromptfooDocument(item.Value) {
 				continue
 			}
 			key := extractPromptfooRowGroupKey(item.Value, nil)
+			if !hasFirstGroup {
+				firstGroup = key
+				hasFirstGroup = true
+			}
 			distinctGroups[key] = true
 		}
 		return nil
@@ -319,15 +325,13 @@ func streamPromptfooJSONL(
 			ord := globalOrdinal
 			globalOrdinal++
 			if item.RowFault != nil {
-				defKey := promptfooGroupKey{}
+				var defKey promptfooGroupKey
 				if len(order) > 0 {
 					defKey = order[0]
-				} else if len(distinctGroups) == 1 {
-					for onlyKey := range distinctGroups {
-						defKey = onlyKey
-					}
-					order = append(order, defKey)
-				} else {
+				} else if hasFirstGroup {
+					defKey = firstGroup
+				}
+				if _, exists := grouped[defKey]; !exists {
 					order = append(order, defKey)
 				}
 				grouped[defKey] = append(grouped[defKey], ResultInput{

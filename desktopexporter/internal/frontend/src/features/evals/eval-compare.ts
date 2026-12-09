@@ -1359,11 +1359,21 @@ export function computeCompareCaseGraderCell(
       )
     })
   const baseNum = baseItem ? numericCellScore(baseItem.cell) : null
-  const lastNum =
-    candidates.length > 0
-      ? numericCellScore(candidates[candidates.length - 1]!.cell)
-      : null
-  const delta = baseNum !== null && lastNum !== null ? lastNum - baseNum : null
+  const candidateDeltas: number[] = []
+  if (baseNum !== null) {
+    for (const cand of candidates) {
+      const cNum = numericCellScore(cand.cell)
+      if (cNum !== null) {
+        candidateDeltas.push(cNum - baseNum)
+      }
+    }
+  }
+  const delta =
+    candidateDeltas.length === 0
+      ? null
+      : regressedAny
+        ? Math.min(...candidateDeltas)
+        : Math.max(...candidateDeltas)
   const status: EvalCompareCaseStatus = regressedAny
     ? 'regressed'
     : improvedAny
@@ -1374,7 +1384,7 @@ export function computeCompareCaseGraderCell(
     const dot: EvalSemanticDot =
       passCount === count && !regressedAny
         ? 'pass'
-        : regressedAny || passCount === 0
+        : regressedAny || (passCount === 0 && failCount > 0)
           ? 'fail'
           : 'warn'
     const sortRank = regressedAny
@@ -1715,12 +1725,67 @@ function compareMetricNullableBigInt(
   return (left < right ? -1 : 1) * mult
 }
 
+function maxPresentBigInt(
+  row: EvalCompareRow,
+  runs: readonly EvalRunDetail[],
+  pick: (entry: EvalCompareCaseEntry) => bigint | null
+): bigint | null {
+  let max: bigint | null = null
+  for (const run of runs) {
+    const entry = row.entriesByRunID.get(run.id)
+    if (!entry) continue
+    const value = pick(entry)
+    if (value !== null && (max === null || value > max)) {
+      max = value
+    }
+  }
+  return max
+}
+
+function maxPresentToolCount(
+  row: EvalCompareRow,
+  runs: readonly EvalRunDetail[]
+): number | null {
+  let anyTools = false
+  let max = 0
+  for (const run of runs) {
+    const entry = row.entriesByRunID.get(run.id)
+    if (!entry) continue
+    if (entry.toolCallCount > 0 || entry.hasToolError) anyTools = true
+    if (entry.toolCallCount > max) max = entry.toolCallCount
+  }
+  return anyTools ? max : null
+}
+
+function maxComparableCost(
+  row: EvalCompareRow,
+  runs: readonly EvalRunDetail[],
+  currencyMode: EvalCurrencyMode
+): number | null {
+  if (currencyMode.kind === 'mixed') return null
+  let expectedCurrency: string | null = null
+  let max: number | null = null
+  for (const run of runs) {
+    const entry = row.entriesByRunID.get(run.id)
+    if (!entry || !isFiniteEvalNumber(entry.cost)) continue
+    const curr =
+      (entry.costCurrency ?? run.costCurrency)?.trim().toUpperCase() || null
+    if (curr) {
+      if (expectedCurrency && expectedCurrency !== curr) return null
+      expectedCurrency = curr
+    }
+    if (max === null || entry.cost > max) max = entry.cost
+  }
+  return max
+}
+
 export function sortEvalCompareTreeCases(
   rows: readonly EvalCompareRow[],
   sort: EvalCompareSort,
   model: EvalCompareModel
 ): EvalCompareRow[] {
   const mult = sort.direction === 'desc' ? -1 : 1
+  const twoRuns = model.runs.length === 2
   const baseID = model.baseRun.id
   const lastID = model.runs[model.runs.length - 1]?.id ?? baseID
   const out = [...rows]
@@ -1758,8 +1823,8 @@ export function sortEvalCompareTreeCases(
       if (rc.sortRank === null) return -1
       const rankDiff = (lc.sortRank - rc.sortRank) * mult
       if (rankDiff !== 0) return rankDiff
-      const ld = lc.deltaValue ?? 0
-      const rd = rc.deltaValue ?? 0
+      const ld = lc.deltaValue ?? lc.sortScore ?? 0
+      const rd = rc.deltaValue ?? rc.sortScore ?? 0
       if (lc.status === 'improved' && ld !== rd) {
         return (rd - ld) * mult
       }
@@ -1787,35 +1852,59 @@ export function sortEvalCompareTreeCases(
     }
 
     if (sort.key === 'duration') {
-      const lb = left.entriesByRunID.get(baseID)?.duration ?? null
-      const lc = left.entriesByRunID.get(lastID)?.duration ?? null
-      const rb = right.entriesByRunID.get(baseID)?.duration ?? null
-      const rc = right.entriesByRunID.get(lastID)?.duration ?? null
-      const lDiff = lb !== null && lc !== null ? lc - lb : null
-      const rDiff = rb !== null && rc !== null ? rc - rb : null
-      const cmp = compareMetricNullableBigInt(lDiff, rDiff, mult)
+      const lMetric = twoRuns
+        ? (() => {
+            const lb = left.entriesByRunID.get(baseID)?.duration ?? null
+            const lc = left.entriesByRunID.get(lastID)?.duration ?? null
+            return lb !== null && lc !== null ? lc - lb : null
+          })()
+        : maxPresentBigInt(left, model.runs, e => e.duration)
+      const rMetric = twoRuns
+        ? (() => {
+            const rb = right.entriesByRunID.get(baseID)?.duration ?? null
+            const rc = right.entriesByRunID.get(lastID)?.duration ?? null
+            return rb !== null && rc !== null ? rc - rb : null
+          })()
+        : maxPresentBigInt(right, model.runs, e => e.duration)
+      const cmp = compareMetricNullableBigInt(lMetric, rMetric, mult)
       return (cmp ?? 0) || left.ordinal - right.ordinal
     }
 
     if (sort.key === 'tools') {
-      const lb = left.entriesByRunID.get(baseID)
-      const lc = left.entriesByRunID.get(lastID)
-      const rb = right.entriesByRunID.get(baseID)
-      const rc = right.entriesByRunID.get(lastID)
-      const lDiff = lb && lc ? lc.toolCallCount - lb.toolCallCount : null
-      const rDiff = rb && rc ? rc.toolCallCount - rb.toolCallCount : null
-      const cmp = compareMetricNullableNumber(lDiff, rDiff, mult)
+      const lMetric = twoRuns
+        ? (() => {
+            const lb = left.entriesByRunID.get(baseID)
+            const lc = left.entriesByRunID.get(lastID)
+            return lb && lc ? lc.toolCallCount - lb.toolCallCount : null
+          })()
+        : maxPresentToolCount(left, model.runs)
+      const rMetric = twoRuns
+        ? (() => {
+            const rb = right.entriesByRunID.get(baseID)
+            const rc = right.entriesByRunID.get(lastID)
+            return rb && rc ? rc.toolCallCount - rb.toolCallCount : null
+          })()
+        : maxPresentToolCount(right, model.runs)
+      const cmp = compareMetricNullableNumber(lMetric, rMetric, mult)
       return (cmp ?? 0) || left.ordinal - right.ordinal
     }
 
     if (sort.key === 'tokens') {
-      const lb = left.entriesByRunID.get(baseID)?.totalTokens ?? null
-      const lc = left.entriesByRunID.get(lastID)?.totalTokens ?? null
-      const rb = right.entriesByRunID.get(baseID)?.totalTokens ?? null
-      const rc = right.entriesByRunID.get(lastID)?.totalTokens ?? null
-      const lDiff = lb !== null && lc !== null ? lc - lb : null
-      const rDiff = rb !== null && rc !== null ? rc - rb : null
-      const cmp = compareMetricNullableBigInt(lDiff, rDiff, mult)
+      const lMetric = twoRuns
+        ? (() => {
+            const lb = left.entriesByRunID.get(baseID)?.totalTokens ?? null
+            const lc = left.entriesByRunID.get(lastID)?.totalTokens ?? null
+            return lb !== null && lc !== null ? lc - lb : null
+          })()
+        : maxPresentBigInt(left, model.runs, e => e.totalTokens)
+      const rMetric = twoRuns
+        ? (() => {
+            const rb = right.entriesByRunID.get(baseID)?.totalTokens ?? null
+            const rc = right.entriesByRunID.get(lastID)?.totalTokens ?? null
+            return rb !== null && rc !== null ? rc - rb : null
+          })()
+        : maxPresentBigInt(right, model.runs, e => e.totalTokens)
+      const cmp = compareMetricNullableBigInt(lMetric, rMetric, mult)
       return (cmp ?? 0) || left.ordinal - right.ordinal
     }
 
@@ -1823,21 +1912,25 @@ export function sortEvalCompareTreeCases(
       const baseCurrency = model.baseRun.costCurrency
       const lastCurrency =
         model.runs[model.runs.length - 1]?.costCurrency ?? null
-      const lDiff = comparableEntryCostDiff(
-        left.entriesByRunID.get(baseID),
-        left.entriesByRunID.get(lastID),
-        baseCurrency,
-        lastCurrency,
-        model.currencyMode
-      )
-      const rDiff = comparableEntryCostDiff(
-        right.entriesByRunID.get(baseID),
-        right.entriesByRunID.get(lastID),
-        baseCurrency,
-        lastCurrency,
-        model.currencyMode
-      )
-      const cmp = compareMetricNullableNumber(lDiff, rDiff, mult)
+      const lMetric = twoRuns
+        ? comparableEntryCostDiff(
+            left.entriesByRunID.get(baseID),
+            left.entriesByRunID.get(lastID),
+            baseCurrency,
+            lastCurrency,
+            model.currencyMode
+          )
+        : maxComparableCost(left, model.runs, model.currencyMode)
+      const rMetric = twoRuns
+        ? comparableEntryCostDiff(
+            right.entriesByRunID.get(baseID),
+            right.entriesByRunID.get(lastID),
+            baseCurrency,
+            lastCurrency,
+            model.currencyMode
+          )
+        : maxComparableCost(right, model.runs, model.currencyMode)
+      const cmp = compareMetricNullableNumber(lMetric, rMetric, mult)
       return (cmp ?? 0) || left.ordinal - right.ordinal
     }
 

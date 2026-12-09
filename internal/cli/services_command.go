@@ -65,7 +65,7 @@ func newServicesCommand(client *http.Client, now func() time.Time) *cobra.Comman
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			cmd.SilenceUsage, cmd.SilenceErrors = true, true
 			endpoint := resolveCommandEndpoint(cmd, options.Endpoint)
-			window, err := resolveTelemetryWindowForCommand(cmd.Context(), client, endpoint, options, telemetryWindowFlagsFromCommand(cmd, false), now(), false)
+			window, err := resolveTelemetryWindowForCommand(cmd.Context(), client, endpoint, options, telemetryWindowFlagsFromCommand(cmd, false), now(), latestScopeAllTelemetry)
 			if err != nil {
 				return err
 			}
@@ -94,7 +94,7 @@ func newServicesCommand(client *http.Client, now func() time.Time) *cobra.Comman
 			}, jsonOutput); err != nil {
 				return err
 			}
-			maybeWriteEmptyWindowHint(cmd, client, endpoint, options, window, len(services), false)
+			maybeWriteEmptyWindowHint(cmd, client, endpoint, options, window, len(services), latestScopeAllTelemetry, options.Service != "")
 			return nil
 		},
 	}

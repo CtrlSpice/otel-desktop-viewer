@@ -77,7 +77,7 @@
 {#snippet compareAction()}
   <div class="eval-run-card__action">
     <span
-      class="inline-flex items-center"
+      class="eval-run-card__checkbox"
       title={isBase
         ? 'Active base run'
         : nonComparable
@@ -179,12 +179,23 @@
     @apply min-w-0;
   }
 
-  .eval-run-card--dimmed {
+  .eval-run-card--dimmed :global(.signal-row__title),
+  .eval-run-card--dimmed :global(.text-base-content),
+  .eval-run-card--dimmed :global(.text-secondary) {
+    color: var(--color-subtle);
+  }
+
+  .eval-run-card--dimmed .eval-card-dot {
     opacity: 0.55;
   }
 
   .eval-run-card__action {
-    @apply flex items-center gap-1 pr-1;
+    @apply flex items-center gap-2 pr-1;
+  }
+
+  .eval-run-card__checkbox {
+    @apply inline-flex size-6 items-center justify-center;
+    margin-left: -0.25rem;
   }
 
   .eval-run-card__title-wrap {

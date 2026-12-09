@@ -49,6 +49,7 @@
     isFailedTestCase,
     parseEvalCaseIDFromRowID,
     parseEvalToggleKey,
+    resolveTreeRowKeyAction,
     resultStepCount,
     sortEvalCases,
     type EvalFooterTotals,
@@ -528,39 +529,23 @@
 
   function handleRowKeydown(event: KeyboardEvent, row: EvalTreeRow) {
     if (event.target !== event.currentTarget) return
-    if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return
-    if (event.key === 'ArrowRight') {
-      if (row.toggleKey && row.subtreeCollapsed) {
-        event.preventDefault()
-        toggleCollapse(row.toggleKey)
-      } else if (row.toggleKey && !row.subtreeCollapsed) {
-        const idx = rows.indexOf(row)
-        const next = rows[idx + 1]
-        if (next && next.depth > row.depth) {
-          event.preventDefault()
-          selectedRowID = next.id
-          void focusRowByID(next.id)
-        }
-      }
+    if (
+      event.altKey ||
+      event.metaKey ||
+      event.shiftKey ||
+      (event.ctrlKey && event.key !== 'Home' && event.key !== 'End')
+    ) {
       return
     }
-    if (event.key === 'ArrowLeft') {
-      if (row.toggleKey && !row.subtreeCollapsed) {
-        event.preventDefault()
-        toggleCollapse(row.toggleKey)
-      } else if (row.depth > 0) {
-        const idx = rows.indexOf(row)
-        for (let i = idx - 1; i >= 0; i--) {
-          if (rows[i]!.depth < row.depth) {
-            event.preventDefault()
-            const parent = rows[i]!
-            selectedRowID = parent.id
-            void focusRowByID(parent.id)
-            break
-          }
-        }
-      }
+    const resolved = resolveTreeRowKeyAction(rows, row, event.key)
+    if (!resolved) return
+    event.preventDefault()
+    if (resolved.action === 'toggle') {
+      if (row.toggleKey) toggleCollapse(row.toggleKey)
+      return
     }
+    selectedRowID = resolved.target.id
+    void focusRowByID(resolved.target.id)
   }
 
   async function selectCaseAndReveal(caseID: string) {
@@ -879,6 +864,7 @@
             use:floatingTooltip={row.tooltip}
             use:selectableTableRow={{
               selected: selectedRowID === row.id,
+              arrowMove: false,
               onSelect: () => {
                 selectedRowID = row.id
               },

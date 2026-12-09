@@ -146,23 +146,77 @@ func parseOptionalUint64String(value *string, label string) (*uint64, error) {
 	return &parsed, nil
 }
 
-func latestStoredTimestampNs(payload statsPayload, includeEvals bool) (*uint64, error) {
+type telemetryLatestScope uint8
+
+const (
+	latestScopeAllTelemetry telemetryLatestScope = iota
+	latestScopeTraces
+	latestScopeLogs
+	latestScopeMetrics
+	latestScopeEvals
+)
+
+func hintSignalLabel(scope telemetryLatestScope) string {
+	switch scope {
+	case latestScopeTraces:
+		return "trace telemetry"
+	case latestScopeLogs:
+		return "log telemetry"
+	case latestScopeMetrics:
+		return "metric telemetry"
+	case latestScopeEvals:
+		return "evaluation runs"
+	default:
+		return "telemetry"
+	}
+}
+
+func latestScopeForAttributeSignal(signal string) telemetryLatestScope {
+	switch signal {
+	case "traces":
+		return latestScopeTraces
+	case "logs":
+		return latestScopeLogs
+	case "metrics":
+		return latestScopeMetrics
+	default:
+		return latestScopeAllTelemetry
+	}
+}
+
+func latestStoredTimestampNs(payload statsPayload, scope telemetryLatestScope) (*uint64, error) {
 	type namedTimestamp struct {
 		label string
 		value *string
 	}
-	candidates := make([]namedTimestamp, 0, 4)
-	if payload.Traces != nil {
-		candidates = append(candidates, namedTimestamp{label: "traces.lastReceived", value: payload.Traces.LastReceived})
-	}
-	if payload.Logs != nil {
-		candidates = append(candidates, namedTimestamp{label: "logs.lastReceived", value: payload.Logs.LastReceived})
-	}
-	if payload.Metrics != nil {
-		candidates = append(candidates, namedTimestamp{label: "metrics.lastReceived", value: payload.Metrics.LastReceived})
-	}
-	if includeEvals && payload.Evals != nil {
-		candidates = append(candidates, namedTimestamp{label: "evals.lastReceived", value: payload.Evals.LastReceived})
+	var candidates []namedTimestamp
+	switch scope {
+	case latestScopeTraces:
+		if payload.Traces != nil {
+			candidates = append(candidates, namedTimestamp{label: "traces.lastReceived", value: payload.Traces.LastReceived})
+		}
+	case latestScopeLogs:
+		if payload.Logs != nil {
+			candidates = append(candidates, namedTimestamp{label: "logs.lastReceived", value: payload.Logs.LastReceived})
+		}
+	case latestScopeMetrics:
+		if payload.Metrics != nil {
+			candidates = append(candidates, namedTimestamp{label: "metrics.lastReceived", value: payload.Metrics.LastReceived})
+		}
+	case latestScopeEvals:
+		if payload.Evals != nil {
+			candidates = append(candidates, namedTimestamp{label: "evals.lastReceived", value: payload.Evals.LastReceived})
+		}
+	default:
+		if payload.Traces != nil {
+			candidates = append(candidates, namedTimestamp{label: "traces.lastReceived", value: payload.Traces.LastReceived})
+		}
+		if payload.Logs != nil {
+			candidates = append(candidates, namedTimestamp{label: "logs.lastReceived", value: payload.Logs.LastReceived})
+		}
+		if payload.Metrics != nil {
+			candidates = append(candidates, namedTimestamp{label: "metrics.lastReceived", value: payload.Metrics.LastReceived})
+		}
 	}
 
 	var latest *uint64

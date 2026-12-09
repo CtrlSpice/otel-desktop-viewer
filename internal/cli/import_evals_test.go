@@ -131,6 +131,49 @@ func TestParseEvalImportHTTPResponseValidatesRequiredFields(t *testing.T) {
 	}
 }
 
+func TestParseEvalImportHTTPResponseCountsPartialAcceptance(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name         string
+		body         string
+		wantAccepted int
+		wantIssues   []string
+	}{
+		{
+			name:         "written records positive with row issues counts request as accepted",
+			body:         `{"format":"generic_jsonl","experiments":1,"writtenRecords":2,"writtenResults":0,"skippedUnchanged":0,"rejectedResults":1,"issues":["Rejected 1 evaluation result rows"]}`,
+			wantAccepted: 1,
+			wantIssues:   []string{"Rejected 1 evaluation result rows"},
+		},
+		{
+			name:         "written results positive with row issues counts request as accepted",
+			body:         `{"format":"generic_jsonl","experiments":1,"writtenRecords":0,"writtenResults":1,"skippedUnchanged":0,"rejectedResults":1,"issues":["Rejected 1 evaluation result rows"]}`,
+			wantAccepted: 1,
+			wantIssues:   []string{"Rejected 1 evaluation result rows"},
+		},
+		{
+			name:         "nothing written with row issues reports zero accepted requests",
+			body:         `{"format":"generic_jsonl","experiments":0,"writtenRecords":0,"writtenResults":0,"skippedUnchanged":0,"rejectedResults":2,"issues":["Rejected 2 evaluation result rows"]}`,
+			wantAccepted: 0,
+			wantIssues:   []string{"Rejected 2 evaluation result rows"},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			resp := &http.Response{
+				StatusCode: http.StatusOK,
+				Status:     "200 OK",
+				Body:       io.NopCloser(strings.NewReader(tc.body)),
+			}
+			accepted, issues, err := parseEvalImportHTTPResponse(resp)
+			require.NoError(t, err)
+			assert.Equal(t, tc.wantAccepted, accepted)
+			assert.Equal(t, tc.wantIssues, issues)
+		})
+	}
+}
+
 type endlessTokenReader struct {
 	prefix []byte
 	fill   byte

@@ -191,7 +191,7 @@ func resolveTelemetryWindow(
 		return resolvedTelemetryWindow{Query: query, Anchor: anchor}, nil
 	}
 
-	if anchor == "latest" && latestStoredNs != nil && *latestStoredNs > 0 {
+	if anchor == "latest" && latestStoredNs != nil {
 		end := *latestStoredNs
 		start := saturatingSubUint64(end, uint64(options.Since))
 		query.StartTime = telemetryDecimalString(start)
@@ -208,10 +208,7 @@ func resolveTelemetryWindow(
 	if err != nil {
 		return resolvedTelemetryWindow{}, err
 	}
-	start, err := exactTelemetryUnixNano(now.Add(-options.Since), "--since start")
-	if err != nil {
-		return resolvedTelemetryWindow{}, err
-	}
+	start := saturatingSubUint64(end, uint64(options.Since))
 	query.StartTime = telemetryDecimalString(start)
 	query.EndTime = telemetryDecimalString(end)
 	return resolvedTelemetryWindow{
@@ -230,7 +227,7 @@ func resolveTelemetryWindowForCommand(
 	options telemetrySearchOptions,
 	flags telemetryWindowFlags,
 	now time.Time,
-	includeEvals bool,
+	scope telemetryLatestScope,
 ) (resolvedTelemetryWindow, error) {
 	anchor, err := validateTelemetryWindowOptions(options, flags)
 	if err != nil {
@@ -242,12 +239,26 @@ func resolveTelemetryWindowForCommand(
 		if err != nil {
 			return resolvedTelemetryWindow{}, err
 		}
-		latestStoredNs, err = latestStoredTimestampNs(payload, includeEvals)
+		latestStoredNs, err = latestStoredTimestampNs(payload, scope)
 		if err != nil {
 			return resolvedTelemetryWindow{}, err
 		}
 	}
 	return resolveTelemetryWindow(options, flags, now, latestStoredNs)
+}
+
+func emptyWindowHintMessage(since time.Duration, scope telemetryLatestScope, latestNs uint64, hasFilter bool) string {
+	noun := "records"
+	if hasFilter {
+		noun = "matching records"
+	}
+	return fmt.Sprintf(
+		"Note: no %s in the last %s from now. Latest stored %s is %s. Try --anchor latest or --all-time.\n",
+		noun,
+		since,
+		hintSignalLabel(scope),
+		formatUnixNanoUTC(latestNs),
+	)
 }
 
 func maybeWriteEmptyWindowHint(
@@ -257,7 +268,8 @@ func maybeWriteEmptyWindowHint(
 	options telemetrySearchOptions,
 	window resolvedTelemetryWindow,
 	rowCount int,
-	includeEvals bool,
+	scope telemetryLatestScope,
+	hasFilter bool,
 ) {
 	if rowCount > 0 || !window.UsedNowSince {
 		return
@@ -266,16 +278,11 @@ func maybeWriteEmptyWindowHint(
 	if err != nil {
 		return
 	}
-	latestStoredNs, err := latestStoredTimestampNs(payload, includeEvals)
-	if err != nil || latestStoredNs == nil || *latestStoredNs == 0 || *latestStoredNs >= window.StartNs {
+	latestStoredNs, err := latestStoredTimestampNs(payload, scope)
+	if err != nil || latestStoredNs == nil || *latestStoredNs >= window.StartNs {
 		return
 	}
-	_, _ = fmt.Fprintf(
-		cmd.ErrOrStderr(),
-		"Note: no records in the last %s from now. Latest stored telemetry is %s. Try --anchor latest or --all-time.\n",
-		options.Since,
-		formatUnixNanoUTC(*latestStoredNs),
-	)
+	_, _ = io.WriteString(cmd.ErrOrStderr(), emptyWindowHintMessage(options.Since, scope, *latestStoredNs, hasFilter))
 }
 
 func resolveTelemetrySearch(options telemetrySearchOptions, sinceChanged bool, now time.Time) (telemetrySearchQuery, error) {

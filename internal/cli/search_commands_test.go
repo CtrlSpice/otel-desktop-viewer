@@ -60,9 +60,49 @@ func TestResolveTelemetrySearchWindowsAndErrors(t *testing.T) {
 	zeroLatestNs := uint64(0)
 	zeroLatestWindow, err := resolveTelemetryWindow(telemetrySearchOptions{Since: time.Hour, Anchor: "latest", Limit: 25}, telemetryWindowFlags{AnchorChanged: true}, now, &zeroLatestNs)
 	require.NoError(t, err)
-	assert.Equal(t, strconv.FormatInt(now.Add(-time.Hour).UnixNano(), 10), *zeroLatestWindow.Query.StartTime)
-	assert.Equal(t, strconv.FormatInt(now.UnixNano(), 10), *zeroLatestWindow.Query.EndTime)
+	assert.Equal(t, "0", *zeroLatestWindow.Query.StartTime)
+	assert.Equal(t, "0", *zeroLatestWindow.Query.EndTime)
 	assert.False(t, zeroLatestWindow.UsedNowSince)
+
+	preEpochNow := time.Unix(10000, 0).UTC()
+	hugeSinceWindow, err := resolveTelemetryWindow(telemetrySearchOptions{Since: 600000 * time.Hour, Limit: 25}, telemetryWindowFlags{SinceChanged: true}, preEpochNow, nil)
+	require.NoError(t, err)
+	assert.Equal(t, "0", *hugeSinceWindow.Query.StartTime)
+	assert.Equal(t, strconv.FormatInt(preEpochNow.UnixNano(), 10), *hugeSinceWindow.Query.EndTime)
+	assert.True(t, hugeSinceWindow.UsedNowSince)
+
+	strPtr := func(s string) *string { return &s }
+	scopedPayload := statsPayload{
+		Storage: &statsStorage{},
+		Traces:  &statsTraces{LastReceived: strPtr("100")},
+		Logs:    &statsLogs{LastReceived: strPtr("200")},
+		Metrics: &statsMetrics{LastReceived: strPtr("0")},
+		Evals:   &statsEvals{LastReceived: strPtr("400")},
+	}
+	gotTrace, err := latestStoredTimestampNs(scopedPayload, latestScopeTraces)
+	require.NoError(t, err)
+	require.NotNil(t, gotTrace)
+	assert.Equal(t, uint64(100), *gotTrace)
+
+	gotLog, err := latestStoredTimestampNs(scopedPayload, latestScopeLogs)
+	require.NoError(t, err)
+	require.NotNil(t, gotLog)
+	assert.Equal(t, uint64(200), *gotLog)
+
+	gotMetric, err := latestStoredTimestampNs(scopedPayload, latestScopeMetrics)
+	require.NoError(t, err)
+	require.NotNil(t, gotMetric)
+	assert.Equal(t, uint64(0), *gotMetric)
+
+	gotEval, err := latestStoredTimestampNs(scopedPayload, latestScopeEvals)
+	require.NoError(t, err)
+	require.NotNil(t, gotEval)
+	assert.Equal(t, uint64(400), *gotEval)
+
+	gotAll, err := latestStoredTimestampNs(scopedPayload, latestScopeAllTelemetry)
+	require.NoError(t, err)
+	require.NotNil(t, gotAll)
+	assert.Equal(t, uint64(200), *gotAll)
 
 	for _, tc := range []struct {
 		name    string
@@ -353,28 +393,37 @@ func TestMetricsCommandThroughProductionServer(t *testing.T) {
 func TestTelemetryCommandsAllTimeAnchorLatestAndEmptyHint(t *testing.T) {
 	now := time.Date(2026, 10, 2, 12, 0, 0, 0, time.UTC)
 	const latestTraceNs = uint64(1_577_836_800_000_000_000)  // 2020-01-01T00:00:00Z
+	const latestLogNs = uint64(1_577_836_860_000_000_000)    // 2020-01-01T00:01:00Z
 	const latestMetricNs = uint64(1_577_840_400_000_000_000) // 2020-01-01T01:00:00Z
 
 	for _, tc := range []struct {
-		command string
-		method  string
-		twoRows string
+		command        string
+		method         string
+		signalLabel    string
+		signalLatestNs uint64
+		twoRows        string
 	}{
 		{
-			command: "traces",
-			method:  "searchTraceSummaries",
+			command:        "traces",
+			method:         "searchTraceSummaries",
+			signalLabel:    "trace telemetry",
+			signalLatestNs: latestTraceNs,
 			twoRows: `[{"traceID":"1","hasRootSpan":false,"rootSpan":null,"startTime":"1","durationNs":null,"spanCount":1,"errorCount":0},` +
 				`{"traceID":"2","hasRootSpan":false,"rootSpan":null,"startTime":"2","durationNs":null,"spanCount":1,"errorCount":0}]`,
 		},
 		{
-			command: "logs",
-			method:  "searchLogSummaries",
+			command:        "logs",
+			method:         "searchLogSummaries",
+			signalLabel:    "log telemetry",
+			signalLatestNs: latestLogNs,
 			twoRows: `[{"logRef":"1","timestamp":"1","severityText":"INFO","severityNumber":9,"serviceName":"svc","bodyPreview":"one"},` +
 				`{"logRef":"2","timestamp":"2","severityText":"INFO","severityNumber":9,"serviceName":"svc","bodyPreview":"two"}]`,
 		},
 		{
-			command: "metrics",
-			method:  "searchMetricSummaries",
+			command:        "metrics",
+			method:         "searchMetricSummaries",
+			signalLabel:    "metric telemetry",
+			signalLatestNs: latestMetricNs,
 			twoRows: `[{"metricRef":"1","name":"requests","unit":"1","metricType":"Gauge","aggregationTemporalityCode":null,"aggregationTemporality":null,"isMonotonic":null,"serviceName":"svc","seriesCount":1,"seriesCardinality":1,"dataPointCount":1,"lastValue":1,"lastSeen":"1"},` +
 				`{"metricRef":"2","name":"requests","unit":"1","metricType":"Gauge","aggregationTemporalityCode":null,"aggregationTemporality":null,"isMonotonic":null,"serviceName":"svc","seriesCount":1,"seriesCardinality":1,"dataPointCount":1,"lastValue":2,"lastSeen":"2"}]`,
 		},
@@ -402,7 +451,7 @@ func TestTelemetryCommandsAllTimeAnchorLatestAndEmptyHint(t *testing.T) {
 				assert.Len(t, rows, 1)
 			})
 
-			t.Run("anchor latest uses max lastReceived or falls back to now on empty store", func(t *testing.T) {
+			t.Run("anchor latest uses only queried signal lastReceived or falls back to now on empty signal", func(t *testing.T) {
 				var statsJSON string
 				var seen []rpcRequestEnvelope
 				viewer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -419,7 +468,20 @@ func TestTelemetryCommandsAllTimeAnchorLatestAndEmptyHint(t *testing.T) {
 				}))
 				defer viewer.Close()
 
-				statsJSON = `{"storage":{"sizeBytes":0,"maxSizeBytes":0},"traces":{"traceCount":1,"spanCount":1,"serviceCount":1,"errorCount":0,"lastReceived":"` + strconv.FormatUint(latestTraceNs, 10) + `"},"logs":{"logCount":0,"errorCount":0,"lastReceived":null},"metrics":{"metricCount":1,"dataPointCount":1,"lastReceived":"` + strconv.FormatUint(latestMetricNs, 10) + `"},"rejections":[]}`
+				// Other signals have much newer timestamps (now - 5m) and must not skew the queried signal anchor.
+				recentOther := strconv.FormatInt(now.Add(-5*time.Minute).UnixNano(), 10)
+				traceTS := recentOther
+				logTS := recentOther
+				metricTS := recentOther
+				switch tc.command {
+				case "traces":
+					traceTS = strconv.FormatUint(tc.signalLatestNs, 10)
+				case "logs":
+					logTS = strconv.FormatUint(tc.signalLatestNs, 10)
+				case "metrics":
+					metricTS = strconv.FormatUint(tc.signalLatestNs, 10)
+				}
+				statsJSON = `{"storage":{"sizeBytes":0,"maxSizeBytes":0},"traces":{"traceCount":1,"spanCount":1,"serviceCount":1,"errorCount":0,"lastReceived":"` + traceTS + `"},"logs":{"logCount":1,"errorCount":0,"lastReceived":"` + logTS + `"},"metrics":{"metricCount":1,"dataPointCount":1,"lastReceived":"` + metricTS + `"},"rejections":[]}`
 				out, errOut, err := execCLI(t, cliOptions{client: viewer.Client(), now: fixedClock(now)},
 					tc.command, "--endpoint", viewer.URL, "--since", "30m", "--anchor", "latest", "--json")
 				require.NoError(t, err)
@@ -429,11 +491,19 @@ func TestTelemetryCommandsAllTimeAnchorLatestAndEmptyHint(t *testing.T) {
 				assert.Equal(t, "getStats", seen[0].Method)
 				assert.Equal(t, tc.method, seen[1].Method)
 				searchParams := seen[1].Params.(map[string]any)
-				assert.Equal(t, strconv.FormatUint(latestMetricNs-uint64(30*time.Minute), 10), searchParams["startTime"])
-				assert.Equal(t, strconv.FormatUint(latestMetricNs, 10), searchParams["endTime"])
+				assert.Equal(t, strconv.FormatUint(tc.signalLatestNs-uint64(30*time.Minute), 10), searchParams["startTime"])
+				assert.Equal(t, strconv.FormatUint(tc.signalLatestNs, 10), searchParams["endTime"])
 
+				// If the queried signal is null while other signals have timestamps, fall back to now.
 				seen = nil
-				statsJSON = `{"storage":{"sizeBytes":0,"maxSizeBytes":0},"traces":{"traceCount":0,"spanCount":0,"serviceCount":0,"errorCount":0,"lastReceived":null},"logs":{"logCount":0,"errorCount":0,"lastReceived":null},"metrics":{"metricCount":0,"dataPointCount":0,"lastReceived":null},"rejections":[]}`
+				switch tc.command {
+				case "traces":
+					statsJSON = `{"storage":{"sizeBytes":0,"maxSizeBytes":0},"traces":{"traceCount":0,"spanCount":0,"serviceCount":0,"errorCount":0,"lastReceived":null},"logs":{"logCount":1,"errorCount":0,"lastReceived":"` + recentOther + `"},"metrics":{"metricCount":1,"dataPointCount":1,"lastReceived":"` + recentOther + `"},"rejections":[]}`
+				case "logs":
+					statsJSON = `{"storage":{"sizeBytes":0,"maxSizeBytes":0},"traces":{"traceCount":1,"spanCount":1,"serviceCount":1,"errorCount":0,"lastReceived":"` + recentOther + `"},"logs":{"logCount":0,"errorCount":0,"lastReceived":null},"metrics":{"metricCount":1,"dataPointCount":1,"lastReceived":"` + recentOther + `"},"rejections":[]}`
+				case "metrics":
+					statsJSON = `{"storage":{"sizeBytes":0,"maxSizeBytes":0},"traces":{"traceCount":1,"spanCount":1,"serviceCount":1,"errorCount":0,"lastReceived":"` + recentOther + `"},"logs":{"logCount":1,"errorCount":0,"lastReceived":"` + recentOther + `"},"metrics":{"metricCount":0,"dataPointCount":0,"lastReceived":null},"rejections":[]}`
+				}
 				out, errOut, err = execCLI(t, cliOptions{client: viewer.Client(), now: fixedClock(now)},
 					tc.command, "--endpoint", viewer.URL, "--since", "30m", "--anchor", "latest", "--json")
 				require.NoError(t, err)
@@ -445,9 +515,28 @@ func TestTelemetryCommandsAllTimeAnchorLatestAndEmptyHint(t *testing.T) {
 				assert.Equal(t, strconv.FormatInt(now.UnixNano(), 10), searchParams["endTime"])
 			})
 
-			t.Run("empty-window stderr hint fires only on now-anchored empty queries with older stored telemetry", func(t *testing.T) {
+			t.Run("empty-window stderr hint fires only on now-anchored empty queries with older stored telemetry in queried signal", func(t *testing.T) {
 				statsStatus := http.StatusOK
-				statsResult := `{"storage":{"sizeBytes":10,"maxSizeBytes":0},"traces":{"traceCount":1,"spanCount":1,"serviceCount":1,"errorCount":0,"lastReceived":"` + strconv.FormatUint(latestTraceNs, 10) + `"},"logs":{"logCount":0,"errorCount":0,"lastReceived":null},"metrics":{"metricCount":0,"dataPointCount":0,"lastReceived":null},"rejections":[]}`
+				makeStatsForSignal := func(lastReceived *string, otherTS *string) string {
+					encodePtr := func(v *string) string {
+						if v == nil {
+							return "null"
+						}
+						return `"` + *v + `"`
+					}
+					traceVal, logVal, metricVal := otherTS, otherTS, otherTS
+					switch tc.command {
+					case "traces":
+						traceVal = lastReceived
+					case "logs":
+						logVal = lastReceived
+					case "metrics":
+						metricVal = lastReceived
+					}
+					return `{"storage":{"sizeBytes":10,"maxSizeBytes":0},"traces":{"traceCount":1,"spanCount":1,"serviceCount":1,"errorCount":0,"lastReceived":` + encodePtr(traceVal) + `},"logs":{"logCount":1,"errorCount":0,"lastReceived":` + encodePtr(logVal) + `},"metrics":{"metricCount":1,"dataPointCount":1,"lastReceived":` + encodePtr(metricVal) + `},"rejections":[]}`
+				}
+				oldTS := strconv.FormatUint(tc.signalLatestNs, 10)
+				statsResult := makeStatsForSignal(&oldTS, nil)
 				viewer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 					var req rpcRequestEnvelope
 					require.NoError(t, json.NewDecoder(r.Body).Decode(&req))
@@ -465,14 +554,38 @@ func TestTelemetryCommandsAllTimeAnchorLatestAndEmptyHint(t *testing.T) {
 				}))
 				defer viewer.Close()
 
-				// Emits hint to stderr while keeping --json stdout pure.
+				// Emits unfiltered hint to stderr while keeping --json stdout pure.
 				out, errOut, err := execCLI(t, cliOptions{client: viewer.Client(), now: fixedClock(now)},
 					tc.command, "--endpoint", viewer.URL, "--json")
 				require.NoError(t, err)
 				assert.Equal(t, "[]\n", out)
-				assert.Equal(t, "Note: no records in the last 1h0m0s from now. Latest stored telemetry is 2020-01-01T00:00:00Z. Try --anchor latest or --all-time.\n", errOut)
+				assert.Equal(t, "Note: no records in the last 1h0m0s from now. Latest stored "+tc.signalLabel+" is "+formatUnixNanoUTC(tc.signalLatestNs)+". Try --anchor latest or --all-time.\n", errOut)
+
+				// Emits filter-aware wording when --service is set.
+				out, errOut, err = execCLI(t, cliOptions{client: viewer.Client(), now: fixedClock(now)},
+					tc.command, "--endpoint", viewer.URL, "--service", "checkout", "--json")
+				require.NoError(t, err)
+				assert.Equal(t, "[]\n", out)
+				assert.Equal(t, "Note: no matching records in the last 1h0m0s from now. Latest stored "+tc.signalLabel+" is "+formatUnixNanoUTC(tc.signalLatestNs)+". Try --anchor latest or --all-time.\n", errOut)
+
+				// Timestamp "0" is a valid stored timestamp and emits the epoch hint.
+				epochZero := "0"
+				statsResult = makeStatsForSignal(&epochZero, nil)
+				out, errOut, err = execCLI(t, cliOptions{client: viewer.Client(), now: fixedClock(now)},
+					tc.command, "--endpoint", viewer.URL, "--json")
+				require.NoError(t, err)
+				assert.Equal(t, "[]\n", out)
+				assert.Equal(t, "Note: no records in the last 1h0m0s from now. Latest stored "+tc.signalLabel+" is 1970-01-01T00:00:00Z. Try --anchor latest or --all-time.\n", errOut)
+
+				// Does not emit when queried signal is null even if another signal has older data.
+				statsResult = makeStatsForSignal(nil, &oldTS)
+				_, errOut, err = execCLI(t, cliOptions{client: viewer.Client(), now: fixedClock(now)},
+					tc.command, "--endpoint", viewer.URL)
+				require.NoError(t, err)
+				assert.Empty(t, errOut)
 
 				// Does not emit when --all-time or --start is used.
+				statsResult = makeStatsForSignal(&oldTS, nil)
 				for _, extra := range [][]string{{"--all-time"}, {"--start", "2026-10-02T10:00:00Z"}} {
 					out, errOut, err = execCLI(t, cliOptions{client: viewer.Client(), now: fixedClock(now)},
 						append([]string{tc.command, "--endpoint", viewer.URL, "--json"}, extra...)...)
@@ -483,14 +596,14 @@ func TestTelemetryCommandsAllTimeAnchorLatestAndEmptyHint(t *testing.T) {
 
 				// Does not emit when lastReceived is within the queried window.
 				withinWindowNs := strconv.FormatInt(now.Add(-10*time.Minute).UnixNano(), 10)
-				statsResult = `{"storage":{"sizeBytes":10,"maxSizeBytes":0},"traces":{"traceCount":1,"spanCount":1,"serviceCount":1,"errorCount":0,"lastReceived":"` + withinWindowNs + `"},"logs":{"logCount":0,"errorCount":0,"lastReceived":null},"metrics":{"metricCount":0,"dataPointCount":0,"lastReceived":null},"rejections":[]}`
+				statsResult = makeStatsForSignal(&withinWindowNs, nil)
 				_, errOut, err = execCLI(t, cliOptions{client: viewer.Client(), now: fixedClock(now)},
 					tc.command, "--endpoint", viewer.URL)
 				require.NoError(t, err)
 				assert.Empty(t, errOut)
 
 				// Does not emit when store is empty.
-				statsResult = `{"storage":{"sizeBytes":0,"maxSizeBytes":0},"traces":{"traceCount":0,"spanCount":0,"serviceCount":0,"errorCount":0,"lastReceived":null},"logs":{"logCount":0,"errorCount":0,"lastReceived":null},"metrics":{"metricCount":0,"dataPointCount":0,"lastReceived":null},"rejections":[]}`
+				statsResult = makeStatsForSignal(nil, nil)
 				_, errOut, err = execCLI(t, cliOptions{client: viewer.Client(), now: fixedClock(now)},
 					tc.command, "--endpoint", viewer.URL)
 				require.NoError(t, err)
@@ -570,15 +683,22 @@ func TestTracesLogsMetricsAllTimeAndAnchorLatestThroughProductionServer(t *testi
 	require.NoError(t, me.ConsumeMetrics(ctx, metrics))
 
 	laterNow := time.Date(2026, 10, 2, 12, 0, 0, 0, time.UTC)
-	for _, cmdName := range []string{"traces", "logs", "metrics"} {
+	for _, tc := range []struct {
+		cmdName string
+		label   string
+	}{
+		{cmdName: "traces", label: "trace telemetry"},
+		{cmdName: "logs", label: "log telemetry"},
+		{cmdName: "metrics", label: "metric telemetry"},
+	} {
 		// Default now-anchored --since sees 0 rows and prints the stderr hint.
-		out, errOut, err := execCLI(t, cliOptions{now: fixedClock(laterNow)}, cmdName, "--endpoint", endpoint, "--json")
+		out, errOut, err := execCLI(t, cliOptions{now: fixedClock(laterNow)}, tc.cmdName, "--endpoint", endpoint, "--json")
 		require.NoError(t, err)
 		assert.Equal(t, "[]\n", out)
-		assert.Contains(t, errOut, "Latest stored telemetry is 2020-01-01T00:01:00Z. Try --anchor latest or --all-time.")
+		assert.Contains(t, errOut, "Latest stored "+tc.label+" is 2020-01-01T00:01:00Z. Try --anchor latest or --all-time.")
 
 		// --anchor latest returns both historical items cleanly.
-		out, errOut, err = execCLI(t, cliOptions{now: fixedClock(laterNow)}, cmdName, "--endpoint", endpoint, "--anchor", "latest", "--json")
+		out, errOut, err = execCLI(t, cliOptions{now: fixedClock(laterNow)}, tc.cmdName, "--endpoint", endpoint, "--anchor", "latest", "--json")
 		require.NoError(t, err)
 		assert.Empty(t, errOut)
 		var rows []any
@@ -586,7 +706,7 @@ func TestTracesLogsMetricsAllTimeAndAnchorLatestThroughProductionServer(t *testi
 		assert.Len(t, rows, 2)
 
 		// --all-time --limit 1 enforces the limit while returning stored records.
-		tableOut, errOut, err := execCLI(t, cliOptions{now: fixedClock(laterNow)}, cmdName, "--endpoint", endpoint, "--all-time", "--limit", "1")
+		tableOut, errOut, err := execCLI(t, cliOptions{now: fixedClock(laterNow)}, tc.cmdName, "--endpoint", endpoint, "--all-time", "--limit", "1")
 		require.NoError(t, err)
 		assert.Empty(t, errOut)
 		assert.Contains(t, tableOut, "[1 rows shown; more rows available; use --limit to return more]")

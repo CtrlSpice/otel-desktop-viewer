@@ -1251,4 +1251,217 @@ describe('eval-compare pure comparison helpers', () => {
       dot: 'warn',
     })
   })
+
+  it('uses warn dot when passCount=0 and failCount=0, aggregates worst/best deltas across all 3+ candidates, and sorts 3+ run metrics across all present runs', () => {
+    const base = makeRun({
+      id: 'run-base',
+      name: 'base',
+      graders: ['reward'],
+      cases: [
+        makeCase({
+          id: 'c-worst',
+          sourceCaseID: 'c-worst',
+          name: 'c-worst',
+          toolCallCount: 1,
+          results: [
+            makeResult({
+              id: 'rb-w',
+              caseID: 'c-worst',
+              duration: 100_000_000n,
+              totalTokens: 500n,
+              cost: 0.01,
+              toolCallCount: 1,
+              grades: [makeGrade({ name: 'reward', passed: true, score: 1 })],
+            }),
+          ],
+        }),
+        makeCase({
+          id: 'c-best',
+          sourceCaseID: 'c-best',
+          name: 'c-best',
+          toolCallCount: 2,
+          results: [
+            makeResult({
+              id: 'rb-b',
+              caseID: 'c-best',
+              duration: 200_000_000n,
+              totalTokens: 1_000n,
+              cost: 0.02,
+              toolCallCount: 2,
+              grades: [makeGrade({ name: 'reward', passed: false, score: 0 })],
+            }),
+          ],
+        }),
+        makeCase({
+          id: 'c-mixed-pass',
+          sourceCaseID: 'c-mixed-pass',
+          name: 'c-mixed-pass',
+          toolCallCount: 9,
+          results: [
+            makeResult({
+              id: 'rb-m',
+              caseID: 'c-mixed-pass',
+              duration: 500_000_000n,
+              totalTokens: 5_000n,
+              cost: 0.1,
+              toolCallCount: 9,
+              grades: [makeGrade({ name: 'reward', passed: null, score: 0.5 })],
+            }),
+          ],
+        }),
+      ],
+    })
+    const cand1 = makeRun({
+      id: 'run-c1',
+      name: 'c1',
+      graders: ['reward'],
+      cases: [
+        makeCase({
+          id: 'c-worst',
+          sourceCaseID: 'c-worst',
+          name: 'c-worst',
+          toolCallCount: 12,
+          results: [
+            makeResult({
+              id: 'rc1-w',
+              caseID: 'c-worst',
+              duration: 900_000_000n,
+              totalTokens: 3_000n,
+              cost: 0.25,
+              toolCallCount: 12,
+              grades: [makeGrade({ name: 'reward', passed: false, score: 0 })],
+            }),
+          ],
+        }),
+        makeCase({
+          id: 'c-best',
+          sourceCaseID: 'c-best',
+          name: 'c-best',
+          toolCallCount: 3,
+          results: [
+            makeResult({
+              id: 'rc1-b',
+              caseID: 'c-best',
+              duration: 300_000_000n,
+              totalTokens: 1_200n,
+              cost: 0.03,
+              toolCallCount: 3,
+              grades: [makeGrade({ name: 'reward', passed: true, score: 1 })],
+            }),
+          ],
+        }),
+        makeCase({
+          id: 'c-mixed-pass',
+          sourceCaseID: 'c-mixed-pass',
+          name: 'c-mixed-pass',
+          toolCallCount: 5,
+          results: [
+            makeResult({
+              id: 'rc1-m',
+              caseID: 'c-mixed-pass',
+              duration: 400_000_000n,
+              totalTokens: 4_000n,
+              cost: 0.05,
+              toolCallCount: 5,
+              grades: [makeGrade({ name: 'reward', passed: null, score: 0.5 })],
+            }),
+          ],
+        }),
+      ],
+    })
+    // Notice cand2 omits c-worst/c-mixed-pass cleanly, and scores 0.50 on c-best!
+    const cand2 = makeRun({
+      id: 'run-c2',
+      name: 'c2',
+      graders: ['reward'],
+      cases: [
+        makeCase({
+          id: 'c-best',
+          sourceCaseID: 'c-best',
+          name: 'c-best',
+          toolCallCount: 4,
+          results: [
+            makeResult({
+              id: 'rc2-b',
+              caseID: 'c-best',
+              duration: 250_000_000n,
+              totalTokens: 1_100n,
+              cost: 0.025,
+              toolCallCount: 4,
+              grades: [makeGrade({ name: 'reward', passed: true, score: 0.5 })],
+            }),
+          ],
+        }),
+        makeCase({
+          id: 'c-mixed-pass',
+          sourceCaseID: 'c-mixed-pass',
+          name: 'c-mixed-pass',
+          toolCallCount: 8,
+          results: [
+            makeResult({
+              id: 'rc2-m',
+              caseID: 'c-mixed-pass',
+              duration: 600_000_000n,
+              totalTokens: 4_500n,
+              cost: 0.08,
+              toolCallCount: 8,
+              grades: [makeGrade({ name: 'reward', passed: true, score: 0.5 })],
+            }),
+          ],
+        }),
+      ],
+    })
+
+    const model = buildEvalComparison(base, [cand1, cand2])
+    const rowsByID = new Map(model.rows.map(r => [r.caseID, r]))
+
+    // Worst regression across cand1/cand2 is -1 (even though cand2 omitted c-worst!).
+    expect(
+      computeCompareCaseGraderCell(rowsByID.get('c-worst')!, 'reward', model)
+    ).toMatchObject({ status: 'regressed', deltaValue: -1, dot: 'fail' })
+
+    // Best improvement across cand1/cand2 is +1 (even though cand2 scored +0.5!).
+    expect(
+      computeCompareCaseGraderCell(rowsByID.get('c-best')!, 'reward', model)
+    ).toMatchObject({ status: 'improved', deltaValue: 1 })
+
+    // Unpassed/zero-fail baseline with 1 passing candidate gives warn dot aligned with sortRank=1.
+    expect(
+      computeCompareCaseGraderCell(
+        rowsByID.get('c-mixed-pass')!,
+        'reward',
+        model
+      )
+    ).toMatchObject({ valueText: '[1/3 pass]', dot: 'warn', sortRank: 1 })
+
+    // 3+ run duration/tools/tokens/cost sort across ALL present runs even when last run (cand2) omits c-worst.
+    expect(
+      sortEvalCompareTreeCases(
+        model.rows,
+        { key: 'duration', direction: 'desc' },
+        model
+      ).map(r => r.caseID)
+    ).toEqual(['c-worst', 'c-mixed-pass', 'c-best'])
+    expect(
+      sortEvalCompareTreeCases(
+        model.rows,
+        { key: 'tools', direction: 'desc' },
+        model
+      ).map(r => r.caseID)
+    ).toEqual(['c-worst', 'c-mixed-pass', 'c-best'])
+    expect(
+      sortEvalCompareTreeCases(
+        model.rows,
+        { key: 'cost', direction: 'desc' },
+        model
+      ).map(r => r.caseID)
+    ).toEqual(['c-worst', 'c-mixed-pass', 'c-best'])
+    expect(
+      sortEvalCompareTreeCases(
+        model.rows,
+        { key: 'tokens', direction: 'desc' },
+        model
+      ).map(r => r.caseID)
+    ).toEqual(['c-mixed-pass', 'c-worst', 'c-best'])
+  })
 })

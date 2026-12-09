@@ -41,6 +41,7 @@
     /** Leave the drawer blank for pages with no list yet (Home).
      * Empty result lists still show the drawer's empty state. */
     emptyDrawer?: boolean
+    emptyHint?: string
     drawerChromeToolbar?: Snippet
     drawerSearch?: Snippet
     drawerControls?: Snippet
@@ -70,6 +71,7 @@
     refreshAsideTip = '',
     loading = false,
     emptyDrawer = false,
+    emptyHint,
     drawerChromeToolbar,
     drawerSearch,
     drawerControls,
@@ -620,7 +622,8 @@
                         No {label.toLowerCase()} found
                       </p>
                       <p class="signal-drawer__empty-hint">
-                        Try widening the time range or clearing the search.
+                        {emptyHint ??
+                          'Try widening the time range or clearing the search.'}
                       </p>
                     </div>
                   {:else}

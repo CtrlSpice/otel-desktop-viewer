@@ -67,7 +67,9 @@
       />
     </button>
   </header>
-  <div class="help-dialog__body">
+  <!-- Keyboard users must be able to focus and scroll the reference table. -->
+  <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
+  <div class="help-dialog__body" tabindex="0">
     <section class="help-reference" aria-label="Query reference">
       <table>
         <caption>Query reference</caption>
@@ -222,6 +224,11 @@
   .help-dialog__body {
     @apply flex min-h-0 flex-col gap-4 overflow-y-auto px-4 py-3;
     overscroll-behavior: contain;
+  }
+
+  .help-dialog__body:focus-visible {
+    outline: 2px solid var(--color-primary);
+    outline-offset: -2px;
   }
   .help-examples {
     @apply flex flex-col gap-2;

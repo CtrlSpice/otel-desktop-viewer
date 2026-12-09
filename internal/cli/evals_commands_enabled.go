@@ -204,7 +204,7 @@ func newEvalsCommand(client *http.Client, now func() time.Time) *cobra.Command {
 			}
 
 			resolvedEndpoint := resolveCommandEndpoint(cmd, endpoint)
-			window, err := resolveTelemetryWindowForCommand(cmd.Context(), client, resolvedEndpoint, options, flags, now(), true)
+			window, err := resolveTelemetryWindowForCommand(cmd.Context(), client, resolvedEndpoint, options, flags, now(), latestScopeEvals)
 			if err != nil {
 				return err
 			}
@@ -248,7 +248,7 @@ func newEvalsCommand(client *http.Client, now func() time.Time) *cobra.Command {
 			}, evalRunSummaryFields, jsonOutput); err != nil {
 				return err
 			}
-			maybeWriteEmptyWindowHint(cmd, client, resolvedEndpoint, options, window, len(summaries), true)
+			maybeWriteEmptyWindowHint(cmd, client, resolvedEndpoint, options, window, len(summaries), latestScopeEvals, len(datasets) > 0 || strings.TrimSpace(queryFlag) != "")
 			return nil
 		},
 	}

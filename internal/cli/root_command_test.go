@@ -14,6 +14,7 @@ import (
 
 	"github.com/CtrlSpice/otel-desktop-viewer/internal/collector"
 	"github.com/CtrlSpice/otel-desktop-viewer/internal/settings"
+	"github.com/CtrlSpice/otel-desktop-viewer/skills"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.opentelemetry.io/collector/otelcol"
@@ -83,6 +84,12 @@ func TestSkillsCommandPrintsBundledGuide(t *testing.T) {
 
 	out, _, err := execCLI(t, cliOptions{client: offlineHTTPClient(t), mergeErr: true}, "skills")
 	require.NoError(t, err)
+	if cliEvalsBuilt {
+		assert.True(t, strings.HasPrefix(out, string(expected)))
+		assert.Contains(t, out, "otel-desktop-viewer evals")
+		assert.Equal(t, skills.Guide(), out)
+		return
+	}
 	assert.Equal(t, string(expected), out)
 }
 

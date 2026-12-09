@@ -40,7 +40,7 @@ func newMetricsCommand(client *http.Client, now func() time.Time) *cobra.Command
 			cmd.SilenceUsage = true
 			cmd.SilenceErrors = true
 			endpoint := resolveCommandEndpoint(cmd, options.Endpoint)
-			window, err := resolveTelemetryWindowForCommand(cmd.Context(), client, endpoint, options, telemetryWindowFlagsFromCommand(cmd, false), now(), false)
+			window, err := resolveTelemetryWindowForCommand(cmd.Context(), client, endpoint, options, telemetryWindowFlagsFromCommand(cmd, false), now(), latestScopeMetrics)
 			if err != nil {
 				return err
 			}
@@ -51,7 +51,7 @@ func newMetricsCommand(client *http.Client, now func() time.Time) *cobra.Command
 			if err := writeProjectedSearchResult(cmd.OutOrStdout(), result, metricSummaryFields, jsonOutput); err != nil {
 				return err
 			}
-			maybeWriteEmptyWindowHint(cmd, client, endpoint, options, window, len(result.Rows), false)
+			maybeWriteEmptyWindowHint(cmd, client, endpoint, options, window, len(result.Rows), latestScopeMetrics, options.Service != "")
 			return nil
 		},
 	}

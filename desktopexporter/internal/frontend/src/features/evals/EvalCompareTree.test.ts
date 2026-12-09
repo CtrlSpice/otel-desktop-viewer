@@ -1128,5 +1128,21 @@ describe('EvalCompareTree', () => {
     expect(
       grid.querySelectorAll('tr[data-selectable-row][tabindex="0"]')
     ).toHaveLength(1)
+
+    // ArrowDown and ArrowUp move both selection and focus consistently with ArrowLeft/ArrowRight.
+    await fireEvent.keyDown(caseRow, { key: 'ArrowRight' })
+    expect(caseRow).toHaveAttribute('aria-expanded', 'true')
+    const baseRunRow = grid.querySelector(
+      'tr[data-eval-compare-row-id="run:suite%3Acase%3A1:run%3Abase"]'
+    ) as HTMLElement
+    caseRow.focus()
+    await fireEvent.keyDown(caseRow, { key: 'ArrowDown' })
+    expect(baseRunRow).toHaveAttribute('aria-selected', 'true')
+    expect(baseRunRow).toHaveAttribute('tabindex', '0')
+    expect(baseRunRow).toHaveFocus()
+    await fireEvent.keyDown(baseRunRow, { key: 'ArrowUp' })
+    expect(caseRow).toHaveAttribute('aria-selected', 'true')
+    expect(caseRow).toHaveAttribute('tabindex', '0')
+    expect(caseRow).toHaveFocus()
   })
 })

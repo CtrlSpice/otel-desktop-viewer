@@ -437,7 +437,7 @@ func (c *textPlanCompiler) combineGroup(op string, raw []compiledBranch) compile
 				continue
 			}
 		}
-		if ch.op == op {
+		if ch.op == op && !ch.negated {
 			flat = append(flat, ch.children...)
 		} else {
 			flat = append(flat, ch)
@@ -1765,7 +1765,7 @@ func sortedMaskKeys(m map[int]bool) []int {
 	return keys
 }
 
-func (c *textPlanCompiler) verifyMaskLeftJoinsSQL(condSQL, expOwner, caseOwner string) string {
+func (c *textPlanCompiler) verifyMaskLeftJoinsSQL(condSQL, expOwner, caseOwner, resOwner string) string {
 	var b strings.Builder
 	for _, k := range sortedMaskKeys(c.expMaskChunks) {
 		if !strings.Contains(condSQL, fmt.Sprintf("em_%d.mask", k)) {
@@ -1788,13 +1788,13 @@ func (c *textPlanCompiler) verifyMaskLeftJoinsSQL(condSQL, expOwner, caseOwner s
 		}
 	}
 	for _, k := range sortedMaskKeys(c.resMaskChunks) {
-		if !strings.Contains(condSQL, fmt.Sprintf("rm_%d.mask", k)) {
+		if resOwner == "" || !strings.Contains(condSQL, fmt.Sprintf("rm_%d.mask", k)) {
 			continue
 		}
 		if c.opts.EvalCaseScope {
-			fmt.Fprintf(&b, " left join search_eval_res_masks_%d rm_%d on rm_%d.result_id = r.id", k, k, k)
+			fmt.Fprintf(&b, " left join search_eval_res_masks_%d rm_%d on rm_%d.result_id = %s", k, k, k, resOwner)
 		} else {
-			fmt.Fprintf(&b, " left join search_eval_res_masks_%d rm_%d on rm_%d.experiment_id = %s and rm_%d.result_id = r.id", k, k, k, expOwner, k)
+			fmt.Fprintf(&b, " left join search_eval_res_masks_%d rm_%d on rm_%d.experiment_id = %s and rm_%d.result_id = %s", k, k, k, expOwner, k, resOwner)
 		}
 	}
 	for _, k := range sortedMaskKeys(c.expGradeMaskChunks) {
@@ -1808,13 +1808,13 @@ func (c *textPlanCompiler) verifyMaskLeftJoinsSQL(condSQL, expOwner, caseOwner s
 		}
 	}
 	for _, k := range sortedMaskKeys(c.resGradeMaskChunks) {
-		if !strings.Contains(condSQL, fmt.Sprintf("rg_%d.mask", k)) {
+		if resOwner == "" || !strings.Contains(condSQL, fmt.Sprintf("rg_%d.mask", k)) {
 			continue
 		}
 		if c.opts.EvalCaseScope {
-			fmt.Fprintf(&b, " left join search_eval_res_grade_masks_%d rg_%d on rg_%d.result_id = r.id", k, k, k)
+			fmt.Fprintf(&b, " left join search_eval_res_grade_masks_%d rg_%d on rg_%d.result_id = %s", k, k, k, resOwner)
 		} else {
-			fmt.Fprintf(&b, " left join search_eval_res_grade_masks_%d rg_%d on rg_%d.experiment_id = %s and rg_%d.result_id = r.id", k, k, k, expOwner, k)
+			fmt.Fprintf(&b, " left join search_eval_res_grade_masks_%d rg_%d on rg_%d.experiment_id = %s and rg_%d.result_id = %s", k, k, k, expOwner, k, resOwner)
 		}
 	}
 	return b.String()
@@ -2261,10 +2261,10 @@ func (c *textPlanCompiler) experimentCandidateExistsSQL(b compiledBranch) (strin
 		} else if independentOwners {
 			branches = append(branches, "exists (select 1 from eval_cases c where c.experiment_id = "+expRef+" and ("+caseOnly+") limit 1)")
 		} else if c.opts.TargetExperimentExpr != "" {
-			caseJoins := c.verifyMaskLeftJoinsSQL(caseOnly, "e.id", "c.id")
+			caseJoins := c.verifyMaskLeftJoinsSQL(caseOnly, "e.id", "c.id", "")
 			branches = append(branches, "exists (select 1 from eval_experiments e join eval_cases c on c.experiment_id = e.id"+caseJoins+" where e.id = "+expRef+" and ("+caseOnly+") limit 1)")
 		} else {
-			caseJoins := c.verifyMaskLeftJoinsSQL(caseOnly, "c.experiment_id", "c.id")
+			caseJoins := c.verifyMaskLeftJoinsSQL(caseOnly, "c.experiment_id", "c.id", "")
 			branches = append(branches, "exists (select 1 from eval_cases c"+caseJoins+" where c.experiment_id = "+expRef+" and ("+caseOnly+") limit 1)")
 		}
 	}
@@ -2274,10 +2274,10 @@ func (c *textPlanCompiler) experimentCandidateExistsSQL(b compiledBranch) (strin
 		} else if independentOwners {
 			branches = append(branches, "exists (select 1 from eval_results r where r.experiment_id = "+expRef+" and ("+resOnly+") limit 1)")
 		} else if c.opts.TargetExperimentExpr != "" {
-			resJoins := c.verifyMaskLeftJoinsSQL(resOnly, "e.id", "r.case_id")
+			resJoins := c.verifyMaskLeftJoinsSQL(resOnly, "e.id", "r.case_id", "r.id")
 			branches = append(branches, "exists (select 1 from eval_experiments e join eval_results r on r.experiment_id = e.id join eval_cases c on c.experiment_id = e.id and c.id = r.case_id"+resJoins+" where e.id = "+expRef+" and ("+resOnly+") limit 1)")
 		} else {
-			resJoins := c.verifyMaskLeftJoinsSQL(resOnly, "r.experiment_id", "r.case_id")
+			resJoins := c.verifyMaskLeftJoinsSQL(resOnly, "r.experiment_id", "r.case_id", "r.id")
 			branches = append(branches, "exists (select 1 from eval_results r join eval_cases c on c.experiment_id = r.experiment_id and c.id = r.case_id"+resJoins+" where r.experiment_id = "+expRef+" and ("+resOnly+") limit 1)")
 		}
 	}
@@ -2291,10 +2291,10 @@ func (c *textPlanCompiler) experimentCandidateExistsSQL(b compiledBranch) (strin
 		if independentOwners {
 			branches = append(branches, "exists (select 1 from "+stepTable+" st where st.experiment_id = "+expRef+" and ("+stepCond+") limit 1)")
 		} else if c.opts.TargetExperimentExpr != "" {
-			stepJoins := c.verifyMaskLeftJoinsSQL(stepCond, "e.id", "r.case_id")
+			stepJoins := c.verifyMaskLeftJoinsSQL(stepCond, "e.id", "r.case_id", "r.id")
 			branches = append(branches, "exists (select 1 from eval_experiments e join "+stepTable+" st on st.experiment_id = e.id join eval_results r on r.experiment_id = e.id and r.id = st.result_id join eval_cases c on c.experiment_id = e.id and c.id = r.case_id"+stepJoins+" where e.id = "+expRef+" and ("+stepCond+") limit 1)")
 		} else {
-			stepJoins := c.verifyMaskLeftJoinsSQL(stepCond, "st.experiment_id", "r.case_id")
+			stepJoins := c.verifyMaskLeftJoinsSQL(stepCond, "st.experiment_id", "r.case_id", "r.id")
 			branches = append(branches, "exists (select 1 from "+stepTable+" st join eval_results r on r.experiment_id = st.experiment_id and r.id = st.result_id join eval_cases c on c.experiment_id = st.experiment_id and c.id = r.case_id"+stepJoins+" where st.experiment_id = "+expRef+" and ("+stepCond+") limit 1)")
 		}
 	}
@@ -2367,7 +2367,7 @@ func (c *textPlanCompiler) evalCaseCandidateExistsSQL(b compiledBranch) (string,
 		if independentOwners {
 			branches = append(branches, caseOnly)
 		} else {
-			caseJoins := c.verifyMaskLeftJoinsSQL(caseOnly, "", "c.id")
+			caseJoins := c.verifyMaskLeftJoinsSQL(caseOnly, "", "c.id", "")
 			if caseJoins != "" {
 				branches = append(branches, "c.id in (select c.id from "+c.caseScope.CasesTable+" c cross join exp_header e"+caseJoins+" where ("+caseOnly+"))")
 			} else {
@@ -2385,7 +2385,7 @@ func (c *textPlanCompiler) evalCaseCandidateExistsSQL(b compiledBranch) (string,
 		if independentOwners {
 			branches = append(branches, "c.id in (select r.case_id from "+c.caseScope.ResultsTable+" r where r.case_id is not null and ("+resOnly+"))")
 		} else {
-			resJoins := c.verifyMaskLeftJoinsSQL(resOnly, "", "c.id")
+			resJoins := c.verifyMaskLeftJoinsSQL(resOnly, "", "c.id", "r.id")
 			branches = append(branches, "c.id in (select r.case_id from "+c.caseScope.ResultsTable+" r join "+c.caseScope.CasesTable+" c on c.id = r.case_id cross join exp_header e"+resJoins+" where r.case_id is not null and ("+resOnly+"))")
 		}
 	}
@@ -2397,7 +2397,7 @@ func (c *textPlanCompiler) evalCaseCandidateExistsSQL(b compiledBranch) (string,
 		if independentOwners {
 			branches = append(branches, "c.id in (select st.case_id from "+stepTable+" st where st.experiment_id = "+c.caseScope.RunIDParam+" and st.case_id is not null and ("+stepCond+"))")
 		} else {
-			stepJoins := c.verifyMaskLeftJoinsSQL(stepCond, "", "c.id")
+			stepJoins := c.verifyMaskLeftJoinsSQL(stepCond, "", "c.id", "r.id")
 			branches = append(branches, "c.id in (select r.case_id from "+stepTable+" st join "+c.caseScope.ResultsTable+" r on r.id = st.result_id join "+c.caseScope.CasesTable+" c on c.id = r.case_id cross join exp_header e"+stepJoins+" where st.experiment_id = "+c.caseScope.RunIDParam+" and r.case_id is not null and ("+stepCond+"))")
 		}
 	}

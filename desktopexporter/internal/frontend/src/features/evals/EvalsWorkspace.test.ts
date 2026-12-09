@@ -849,6 +849,14 @@ describe('EvalsWorkspace and EvalRunTree', () => {
     expect(caseRow).toHaveAttribute('aria-selected', 'false')
     expect(screen.getByText('log store timed out')).toBeVisible()
 
+    // Back to case returns cleanly from step view to the parent test case.
+    await fireEvent.click(screen.getByRole('button', { name: 'Back to case' }))
+    await waitFor(() => {
+      const details = screen.getByRole('region', { name: 'Evaluation details' })
+      expect(within(details).getByText('checkout-500-spike')).toBeVisible()
+    })
+    expect(caseRow).toHaveAttribute('aria-selected', 'true')
+
     view.unmount()
   })
 
@@ -893,9 +901,21 @@ describe('EvalsWorkspace and EvalRunTree', () => {
       screen.getByRole('button', { name: 'Sort by: Dataset' })
     ).toBeVisible()
 
+    // DateTimeFilter is omitted on /evals while Live and Refresh stay visible,
+    // and Dataset filter uses a non-nested div heading instead of a summary button.
+    expect(
+      screen.queryByRole('button', { name: /^Change time range/ })
+    ).toBeNull()
+    expect(screen.getByRole('button', { name: 'Refresh' })).toBeVisible()
+
     // FilterPopover filters by Dataset on Apply.
     await fireEvent.click(screen.getByRole('button', { name: 'Filters' }))
     const filterPopover = screen.getByRole('group', { name: 'Filters options' })
+    expect(
+      within(filterPopover)
+        .getByRole('button', { name: 'Find datasets' })
+        .closest('summary')
+    ).toBeNull()
     await fireEvent.click(
       within(filterPopover).getByRole('button', {
         name: 'Dataset orca-bench-rca',
@@ -1206,6 +1226,17 @@ describe('EvalsWorkspace and EvalRunTree', () => {
       expect(within(singleDetails).getByText('get_span_logs')).toBeVisible()
       expect(screen.getByText('log store timed out')).toBeVisible()
     })
+
+    // Clicking Back to comparison returns from step drill-down to EvalCompareDetails!
+    await fireEvent.click(
+      screen.getByRole('button', { name: 'Back to comparison' })
+    )
+    const backCompareDetails = await screen.findByRole('region', {
+      name: 'Evaluation comparison details',
+    })
+    expect(
+      within(backCompareDetails).getByText('checkout-500-spike')
+    ).toBeVisible()
 
     // Return to Depth 0 Test case row and toggle PaintBucketIcon OFF
     await fireEvent.click(checkoutCaseRow)
@@ -2523,5 +2554,112 @@ describe('EvalsWorkspace and EvalRunTree', () => {
       expect(within(detailPanel).queryByRole('alert')).toBeNull()
     })
     view.unmount()
+  })
+
+  it('drains batch hydration cleanly after rapid cancel + re-expand and hides time-range hint when 0 runs are imported', async () => {
+    setTestUrl('/evals')
+    listEvalRuns.mockResolvedValue([])
+    const emptyView = renderWithContexts(EvalsWorkspace)
+    expect(await screen.findByText('No evals found')).toBeVisible()
+    expect(
+      screen.getByText('Import an evaluation directory or file to get started.')
+    ).toBeVisible()
+    expect(screen.queryByText(/time range/i)).toBeNull()
+    expect(
+      screen.queryByRole('button', { name: /^Change time range/ })
+    ).toBeNull()
+    emptyView.unmount()
+
+    // Rapid Expand all -> Collapse all (while 6 fetches remain mid-flight) -> immediate Expand all!
+    setTestUrl('/evals/run-rapid')
+    const baseRun = makeGpt5Detail()
+    const templateCase = baseRun.cases[0]!
+    const templateStep = templateCase.results[0]!.steps[0]!
+    const manyCases: EvalCase[] = Array.from({ length: 8 }, (_, idx) => {
+      const id = `rapid-case-${idx}`
+      const resID = `rapid-res-${idx}`
+      return {
+        ...templateCase,
+        id,
+        sourceCaseID: id,
+        ordinal: idx,
+        name: `rapid-${idx}`,
+        results: [
+          {
+            ...templateCase.results[0]!,
+            id: resID,
+            caseID: id,
+            stepCount: 1,
+            steps: [
+              {
+                ...templateStep,
+                id: `${resID}-s1`,
+                ordinal: 0,
+                name: 'step_1',
+              },
+            ],
+          },
+        ],
+      }
+    })
+    const rapidSummary: EvalRunSummary = {
+      ...makeSummaryRuns()[0]!,
+      id: 'run-rapid',
+      name: 'rapid-run',
+      caseCount: 8,
+      resultCount: 8,
+    }
+    const rapidDetail: EvalRunDetail = {
+      ...baseRun,
+      ...rapidSummary,
+      cases: manyCases,
+    }
+
+    listEvalRuns.mockResolvedValue([rapidSummary])
+    getEvalRun.mockResolvedValue(stripRunToView(rapidDetail))
+
+    let holdFirstBatch = true
+    const heldResolvers: (() => void)[] = []
+    getEvalCase.mockImplementation(
+      (runIDs: readonly string[], caseID: string) => {
+        if (caseID === 'rapid-case-0' || !holdFirstBatch) {
+          return Promise.resolve(
+            buildCaseDetailFromRuns([rapidDetail], runIDs, caseID)
+          )
+        }
+        return new Promise<EvalCaseDetail>(resolve => {
+          heldResolvers.push(() =>
+            resolve(buildCaseDetailFromRuns([rapidDetail], runIDs, caseID))
+          )
+        })
+      }
+    )
+
+    const rapidView = renderWithContexts(EvalsWorkspace)
+    const grid = await screen.findByRole('treegrid', {
+      name: 'rapid-run test cases',
+    })
+
+    // First Expand all leaves 6 workers blocked on unresolved promises.
+    await fireEvent.click(screen.getByRole('button', { name: 'Expand all' }))
+    await waitFor(() => {
+      expect(heldResolvers).toHaveLength(6)
+    })
+
+    // Collapse all while those 6 promises are still pending, then immediately switch mock & re-expand!
+    await fireEvent.click(screen.getByRole('button', { name: 'Collapse all' }))
+    holdFirstBatch = false
+    await fireEvent.click(screen.getByRole('button', { name: 'Expand all' }))
+
+    // Even before old resolvers finish, fresh batch generation spawns workers & hydrates rapid-case-7!
+    await waitFor(() => {
+      expect(
+        grid.querySelector(
+          'tr[data-eval-row-id="case:rapid-case-7:step:rapid-res-7-s1"]'
+        )
+      ).not.toBeNull()
+    })
+    for (const done of heldResolvers) done()
+    rapidView.unmount()
   })
 })

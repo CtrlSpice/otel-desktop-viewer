@@ -103,7 +103,10 @@
     type NavigationCounts,
   } from '@/contexts/navigation-counts.svelte'
 
-  let { counts = {} }: { counts?: NavigationCounts } = $props()
+  let {
+    counts = {},
+  }: { counts?: Partial<Record<keyof NavigationCounts, number | null>> } =
+    $props()
   const countID = $props.id()
   const routeContext = getRouteContext()
   const totals = getNavigationCounts()
@@ -148,6 +151,7 @@
   {#each items as item (item.id)}
     {@const active = isNavItemActive(item.id, routeContext.route.path)}
     {@const itemCount = counts[item.id]}
+    {@const hasCount = itemCount !== undefined && itemCount !== null}
     {@const disabled =
       totals?.matching &&
       item.id !== 'home' &&
@@ -164,13 +168,11 @@
       class="tab shrink-0 flex-nowrap items-center gap-2 px-4 text-sm"
       class:tab-active={active}
       aria-current={active ? 'page' : undefined}
-      aria-label={`${item.label}${__EVALS_BUILT__ && item.id === 'evals' ? ' [experimental]' : ''}${itemCount === undefined ? '' : ` [${itemCount}]`}`}
+      aria-label={`${item.label}${__EVALS_BUILT__ && item.id === 'evals' ? ' [experimental]' : ''}${hasCount ? ` [${itemCount}]` : ''}`}
       title={__EVALS_BUILT__ && item.id === 'evals'
         ? 'Test Feature Please Ignore'
         : undefined}
-      aria-describedby={itemCount !== undefined
-        ? `${countID}-${item.id}`
-        : undefined}
+      aria-describedby={hasCount ? `${countID}-${item.id}` : undefined}
       onclick={event => goto(item.id, event)}
     >
       {#if item.iconType === 'hugeicon'}
@@ -190,8 +192,8 @@
       <span
         id={`${countID}-${item.id}`}
         class="primary-navigation__count shrink-0 text-sm"
-        class:invisible={itemCount === undefined}
-        aria-hidden={itemCount === undefined}
+        class:invisible={!hasCount}
+        aria-hidden={!hasCount}
       >
         <span class="sr-only">
           {__EVALS_BUILT__ && item.id === 'evals'
@@ -199,7 +201,7 @@
             : item.id === 'home'
               ? `${totals?.matching ? 'Matching' : 'Stored'} services:`
               : `${totals?.matching ? 'Matching' : 'Stored'} ${item.id}:`}
-        </span>{' '}{itemCount === undefined ? '' : `[${itemCount}]`}
+        </span>{' '}{hasCount ? `[${itemCount}]` : ''}
       </span>
     </a>
   {/each}

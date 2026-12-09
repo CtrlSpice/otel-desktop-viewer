@@ -803,6 +803,20 @@ func TestLogCatalogueAttributeAndServiceIdentityOperators(t *testing.T) {
 		{"serviceIdentity !=", search.QueryNode{Type: "condition", Query: &search.Query{Field: &search.FieldDefinition{Name: "serviceIdentity", SearchScope: "field"}, FieldOperator: "!=", Value: apiStagingRef}}, []string{"log-a", "log-c"}},
 		{"serviceIdentity IS NULL", search.QueryNode{Type: "condition", Query: &search.Query{Field: &search.FieldDefinition{Name: "serviceIdentity", SearchScope: "field"}, FieldOperator: "IS NULL", Value: ""}}, []string{}},
 		{"serviceIdentity IS NOT NULL", search.QueryNode{Type: "condition", Query: &search.Query{Field: &search.FieldDefinition{Name: "serviceIdentity", SearchScope: "field"}, FieldOperator: "IS NOT NULL", Value: ""}}, []string{"log-a", "log-b", "log-c"}},
+		{
+			"AND preserves multi-word NOT CONTAINS negation",
+			search.QueryNode{
+				Type: "group",
+				Group: &search.QueryGroup{
+					LogicalOperator: "AND",
+					Children: []search.QueryNode{
+						{Type: "condition", Query: &search.Query{Field: &search.FieldDefinition{Name: "serviceIdentity", SearchScope: "field"}, FieldOperator: "=", Value: apiProdRef}},
+						{Type: "text", Query: &search.Query{FieldOperator: "NOT CONTAINS", Value: "alpha beta"}},
+					},
+				},
+			},
+			[]string{"log-a"},
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			require.ElementsMatch(t, tc.want, evalNames(&tc.q))

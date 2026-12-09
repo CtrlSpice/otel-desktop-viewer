@@ -315,20 +315,9 @@ func TestEvalsAllTimeAnchorLatestAndEmptyHint(t *testing.T) {
 	assert.Equal(t, strconv.FormatUint(evalLastNs-uint64(30*time.Minute), 10), params["startTime"])
 	assert.Equal(t, strconv.FormatUint(evalLastNs, 10), params["endTime"])
 
-	// 3. Without evals block in getStats, --since 30m --anchor latest uses max across traces/logs/metrics.
+	// 3. Without evals block in getStats, --since 30m --anchor latest ignores traces/logs/metrics and falls back to now.
 	seen = nil
 	statsPayloadJSON = `{"storage":{"sizeBytes":0,"maxSizeBytes":0},"traces":{"traceCount":1,"spanCount":1,"serviceCount":1,"errorCount":0,"lastReceived":"` + strconv.FormatUint(traceLastNs, 10) + `"},"logs":{"logCount":0,"errorCount":0,"lastReceived":null},"metrics":{"metricCount":0,"dataPointCount":0,"lastReceived":null},"rejections":[]}`
-	_, errOut, err = execCLI(t, cliOptions{client: viewer.Client(), now: fixedClock(now)}, "evals", "--endpoint", viewer.URL, "--since", "30m", "--anchor", "latest", "--json")
-	require.NoError(t, err)
-	assert.Empty(t, errOut)
-	require.Len(t, seen, 2)
-	params = seen[1].Params.(map[string]any)
-	assert.Equal(t, strconv.FormatUint(traceLastNs-uint64(30*time.Minute), 10), params["startTime"])
-	assert.Equal(t, strconv.FormatUint(traceLastNs, 10), params["endTime"])
-
-	// 4. Empty-store fallback on --since 30m --anchor latest falls back to now.
-	seen = nil
-	statsPayloadJSON = `{"storage":{"sizeBytes":0,"maxSizeBytes":0},"traces":{"traceCount":0,"spanCount":0,"serviceCount":0,"errorCount":0,"lastReceived":null},"logs":{"logCount":0,"errorCount":0,"lastReceived":null},"metrics":{"metricCount":0,"dataPointCount":0,"lastReceived":null},"rejections":[]}`
 	_, errOut, err = execCLI(t, cliOptions{client: viewer.Client(), now: fixedClock(now)}, "evals", "--endpoint", viewer.URL, "--since", "30m", "--anchor", "latest", "--json")
 	require.NoError(t, err)
 	assert.Empty(t, errOut)
@@ -337,13 +326,44 @@ func TestEvalsAllTimeAnchorLatestAndEmptyHint(t *testing.T) {
 	assert.Equal(t, strconv.FormatInt(now.Add(-30*time.Minute).UnixNano(), 10), params["startTime"])
 	assert.Equal(t, strconv.FormatInt(now.UnixNano(), 10), params["endTime"])
 
-	// 5. evals --since 1h (now-anchored) with 0 results emits stderr hint when older stored data exists. Plain evals (unbounded) does not.
+	// 4. Empty-store fallback on --since 30m --anchor latest falls back to now.
 	seen = nil
-	statsPayloadJSON = `{"storage":{"sizeBytes":0,"maxSizeBytes":0},"traces":{"traceCount":1,"spanCount":1,"serviceCount":1,"errorCount":0,"lastReceived":"` + strconv.FormatUint(traceLastNs, 10) + `"},"logs":{"logCount":0,"errorCount":0,"lastReceived":null},"metrics":{"metricCount":0,"dataPointCount":0,"lastReceived":null},"rejections":[]}`
+	statsPayloadJSON = `{"storage":{"sizeBytes":0,"maxSizeBytes":0},"traces":{"traceCount":0,"spanCount":0,"serviceCount":0,"errorCount":0,"lastReceived":null},"logs":{"logCount":0,"errorCount":0,"lastReceived":null},"metrics":{"metricCount":0,"dataPointCount":0,"lastReceived":null},"evals":{"runCount":0,"lastReceived":null},"rejections":[]}`
+	_, errOut, err = execCLI(t, cliOptions{client: viewer.Client(), now: fixedClock(now)}, "evals", "--endpoint", viewer.URL, "--since", "30m", "--anchor", "latest", "--json")
+	require.NoError(t, err)
+	assert.Empty(t, errOut)
+	require.Len(t, seen, 2)
+	params = seen[1].Params.(map[string]any)
+	assert.Equal(t, strconv.FormatInt(now.Add(-30*time.Minute).UnixNano(), 10), params["startTime"])
+	assert.Equal(t, strconv.FormatInt(now.UnixNano(), 10), params["endTime"])
+
+	// 5. evals --since 1h (now-anchored) with 0 results emits stderr hint using evals.lastReceived only (and filter-aware wording). Plain evals (unbounded) does not.
+	seen = nil
+	statsPayloadJSON = `{"storage":{"sizeBytes":0,"maxSizeBytes":0},"traces":{"traceCount":1,"spanCount":1,"serviceCount":1,"errorCount":0,"lastReceived":"` + strconv.FormatUint(traceLastNs, 10) + `"},"logs":{"logCount":0,"errorCount":0,"lastReceived":null},"metrics":{"metricCount":0,"dataPointCount":0,"lastReceived":null},"evals":{"runCount":1,"lastReceived":"` + strconv.FormatUint(evalLastNs, 10) + `"},"rejections":[]}`
 	out, errOut, err = execCLI(t, cliOptions{client: viewer.Client(), now: fixedClock(now)}, "evals", "--endpoint", viewer.URL, "--since", "1h", "--json")
 	require.NoError(t, err)
 	assert.Equal(t, "[]\n", out)
-	assert.Equal(t, "Note: no records in the last 1h0m0s from now. Latest stored telemetry is 2020-01-01T00:00:00Z. Try --anchor latest or --all-time.\n", errOut)
+	assert.Equal(t, "Note: no records in the last 1h0m0s from now. Latest stored evaluation runs is 2020-01-01T00:02:00Z. Try --anchor latest or --all-time.\n", errOut)
+
+	_, errOut, err = execCLI(t, cliOptions{client: viewer.Client(), now: fixedClock(now)}, "evals", "--endpoint", viewer.URL, "--dataset", "orca-bench", "--since", "1h", "--json")
+	require.NoError(t, err)
+	assert.Equal(t, "Note: no matching records in the last 1h0m0s from now. Latest stored evaluation runs is 2020-01-01T00:02:00Z. Try --anchor latest or --all-time.\n", errOut)
+
+	// When evals has no stored data while traces has older data, evals --since must not emit a false trace hint.
+	statsPayloadJSON = `{"storage":{"sizeBytes":0,"maxSizeBytes":0},"traces":{"traceCount":1,"spanCount":1,"serviceCount":1,"errorCount":0,"lastReceived":"` + strconv.FormatUint(traceLastNs, 10) + `"},"logs":{"logCount":0,"errorCount":0,"lastReceived":null},"metrics":{"metricCount":0,"dataPointCount":0,"lastReceived":null},"evals":{"runCount":0,"lastReceived":null},"rejections":[]}`
+	_, errOut, err = execCLI(t, cliOptions{client: viewer.Client(), now: fixedClock(now)}, "evals", "--endpoint", viewer.URL, "--since", "1h", "--json")
+	require.NoError(t, err)
+	assert.Empty(t, errOut)
+
+	// Pre-epoch --since clamps startTime cleanly to "0" without error.
+	seen = nil
+	_, errOut, err = execCLI(t, cliOptions{client: viewer.Client(), now: fixedClock(now)}, "evals", "--endpoint", viewer.URL, "--since", "600000h", "--json")
+	require.NoError(t, err)
+	assert.Empty(t, errOut)
+	require.Len(t, seen, 2)
+	assert.Equal(t, "searchEvalRunSummaries", seen[0].Method)
+	assert.Equal(t, "getStats", seen[1].Method)
+	assert.Equal(t, "0", seen[0].Params.(map[string]any)["startTime"])
 
 	seen = nil
 	out, errOut, err = execCLI(t, cliOptions{client: viewer.Client(), now: fixedClock(now)}, "evals", "--endpoint", viewer.URL, "--json")

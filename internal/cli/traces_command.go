@@ -41,7 +41,7 @@ func newTracesCommand(client *http.Client, now func() time.Time) *cobra.Command 
 			cmd.SilenceUsage = true
 			cmd.SilenceErrors = true
 			endpoint := resolveCommandEndpoint(cmd, options.Endpoint)
-			window, err := resolveTelemetryWindowForCommand(cmd.Context(), client, endpoint, options, telemetryWindowFlagsFromCommand(cmd, false), now(), false)
+			window, err := resolveTelemetryWindowForCommand(cmd.Context(), client, endpoint, options, telemetryWindowFlagsFromCommand(cmd, false), now(), latestScopeTraces)
 			if err != nil {
 				return err
 			}
@@ -65,7 +65,7 @@ func newTracesCommand(client *http.Client, now func() time.Time) *cobra.Command 
 			if err := writeProjectedSearchResult(cmd.OutOrStdout(), result, fields, jsonOutput); err != nil {
 				return err
 			}
-			maybeWriteEmptyWindowHint(cmd, client, endpoint, options, window, len(result.Rows), false)
+			maybeWriteEmptyWindowHint(cmd, client, endpoint, options, window, len(result.Rows), latestScopeTraces, options.Service != "")
 			return nil
 		},
 	}

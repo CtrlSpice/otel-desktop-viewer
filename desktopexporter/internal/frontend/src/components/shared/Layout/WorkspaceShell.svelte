@@ -13,6 +13,7 @@
     items: T[]
     /** Keep the drawer blank on pages with no list yet (Home). */
     emptyDrawer?: boolean
+    drawerEmptyHint?: string
     selectedID: string | null
     drawerID: string
     /** Tooltip label on the collapsed open-drawer button. */
@@ -80,6 +81,7 @@
     mainHeaderInert,
     items,
     emptyDrawer,
+    drawerEmptyHint,
     selectedID,
     drawerID,
     drawerLabel,
@@ -168,6 +170,7 @@
   <SignalListDrawer
     {items}
     {emptyDrawer}
+    emptyHint={drawerEmptyHint}
     {selectedID}
     {drawerID}
     label={drawerLabel}

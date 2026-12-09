@@ -289,10 +289,23 @@ func TestAttributesAllTimeAnchorLatestAndEmptyHint(t *testing.T) {
 	assert.JSONEq(t, `{"keys":[],"truncated":false}`, out)
 	assert.Equal(t, "Note: no records in the last 1h0m0s from now. Latest stored telemetry is 2020-01-01T00:00:00Z. Try --anchor latest or --all-time.\n", errOut)
 
+	_, errOut, err = execCLI(t, cliOptions{now: fixedClock(laterNow)}, "attributes", "keys", "--signal", "traces", "--endpoint", endpoint, "--json")
+	require.NoError(t, err)
+	assert.Equal(t, "Note: no matching records in the last 1h0m0s from now. Latest stored trace telemetry is 2020-01-01T00:00:00Z. Try --anchor latest or --all-time.\n", errOut)
+
+	// When --signal logs is specified and logs is empty while traces has old data, no false trace hint is emitted.
+	_, errOut, err = execCLI(t, cliOptions{now: fixedClock(laterNow)}, "attributes", "keys", "--signal", "logs", "--endpoint", endpoint, "--json")
+	require.NoError(t, err)
+	assert.Empty(t, errOut)
+
 	out, errOut, err = execCLI(t, cliOptions{now: fixedClock(laterNow)}, "attributes", "values", "http.method", "--endpoint", endpoint, "--json")
 	require.NoError(t, err)
 	assert.JSONEq(t, `{"key":"http.method","values":[],"truncated":false}`, out)
-	assert.Equal(t, "Note: no records in the last 1h0m0s from now. Latest stored telemetry is 2020-01-01T00:00:00Z. Try --anchor latest or --all-time.\n", errOut)
+	assert.Equal(t, "Note: no matching records in the last 1h0m0s from now. Latest stored telemetry is 2020-01-01T00:00:00Z. Try --anchor latest or --all-time.\n", errOut)
+
+	_, errOut, err = execCLI(t, cliOptions{now: fixedClock(laterNow)}, "attributes", "values", "http.method", "--signal", "traces", "--endpoint", endpoint, "--json")
+	require.NoError(t, err)
+	assert.Equal(t, "Note: no matching records in the last 1h0m0s from now. Latest stored trace telemetry is 2020-01-01T00:00:00Z. Try --anchor latest or --all-time.\n", errOut)
 
 	// 2. --anchor latest returns historical keys and values.
 	out, errOut, err = execCLI(t, cliOptions{now: fixedClock(laterNow)}, "attributes", "keys", "--endpoint", endpoint, "--anchor", "latest", "--json")

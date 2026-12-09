@@ -878,19 +878,21 @@
     column-gap: 0.75rem;
     min-height: 1.375rem;
     padding: 0.125rem 0.25rem;
-    margin-inline: -0.25rem;
     border-radius: 0.375rem;
     font-size: 0.75rem;
-    transition: opacity var(--motion-feedback-duration)
-      var(--motion-settle-easing);
   }
 
   .eval-step-chart__compare-row:hover {
     background: var(--item-hover-bg);
   }
 
-  .eval-step-chart__compare-row--dimmed {
-    opacity: 0.6;
+  .eval-step-chart__compare-row--dimmed :global(.text-base-content),
+  .eval-step-chart__compare-row--dimmed :global(.text-secondary) {
+    color: var(--color-subtle);
+  }
+
+  .eval-step-chart__compare-row--dimmed .eval-step-chart__legend-dot {
+    opacity: 0.5;
   }
 
   .eval-step-chart__compare-left {

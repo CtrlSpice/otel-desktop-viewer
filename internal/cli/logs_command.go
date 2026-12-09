@@ -32,7 +32,7 @@ func newLogsCommand(client *http.Client, now func() time.Time) *cobra.Command {
 			cmd.SilenceUsage = true
 			cmd.SilenceErrors = true
 			endpoint := resolveCommandEndpoint(cmd, options.Endpoint)
-			window, err := resolveTelemetryWindowForCommand(cmd.Context(), client, endpoint, options, telemetryWindowFlagsFromCommand(cmd, false), now(), false)
+			window, err := resolveTelemetryWindowForCommand(cmd.Context(), client, endpoint, options, telemetryWindowFlagsFromCommand(cmd, false), now(), latestScopeLogs)
 			if err != nil {
 				return err
 			}
@@ -43,7 +43,7 @@ func newLogsCommand(client *http.Client, now func() time.Time) *cobra.Command {
 			if err := writeTelemetrySearchResult(cmd.OutOrStdout(), result, logSummaryFields, jsonOutput); err != nil {
 				return err
 			}
-			maybeWriteEmptyWindowHint(cmd, client, endpoint, options, window, len(result.Rows), false)
+			maybeWriteEmptyWindowHint(cmd, client, endpoint, options, window, len(result.Rows), latestScopeLogs, options.Service != "")
 			return nil
 		},
 	}

@@ -329,7 +329,9 @@ describe('EvalCompareDetails', () => {
     expect(within(durationGroup).getByText('· base')).toHaveClass(
       'text-secondary'
     )
-    expect(within(durationGroup).queryByText('base')).toBeNull()
+    expect(within(durationGroup).getByText('gpt-5')).toBeVisible()
+    expect(within(durationGroup).getByText('claude-sonnet')).toBeVisible()
+    expect(within(durationGroup).getByText('· gpt-5')).toBeVisible()
     expect(screen.getByRole('group', { name: 'Tool calls' })).toBeVisible()
     expect(screen.getByRole('group', { name: 'total_tokens' })).toBeVisible()
     expect(screen.getByRole('group', { name: 'cost' })).toBeVisible()
@@ -999,6 +1001,25 @@ describe('EvalCompareDetails', () => {
     expect(screen.getByText('other-case')).toBeVisible()
     await fireEvent.click(within(alert).getByRole('button', { name: 'Retry' }))
     expect(onRetry).toHaveBeenCalledOnce()
+
+    // Explicit runDisplayNames override disambiguates metric-row labels consistently with the workspace drawer.
+    await view.rerender({
+      component: EvalCompareDetails,
+      componentProps: {
+        model,
+        row: model.rows[1],
+        runColors: colors,
+        runDisplayNames: new Map([
+          ['run-base', 'sonnet (prompt-a)'],
+          ['run-target', 'gpt-5 (prompt-b)'],
+        ]),
+      },
+    })
+    expect(
+      within(screen.getByRole('group', { name: 'Tool calls' })).queryByText(
+        'sonnet (prompt-a)'
+      )
+    ).toBeDefined()
     view.unmount()
   })
 })

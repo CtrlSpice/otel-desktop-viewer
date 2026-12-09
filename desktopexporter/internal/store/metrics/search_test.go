@@ -1363,4 +1363,55 @@ func TestMetricSearchMatchesOlderRecordResourceSchemaURL(t *testing.T) {
 	require.NoError(t, json.Unmarshal(raw, &out))
 	require.Len(t, out, 1)
 	require.Equal(t, "schema.metric", out[0].Name)
+
+	// AND preserves multi-word NOT CONTAINS negation on metrics.
+	negKeep := &search.QueryNode{
+		Type: "group",
+		Group: &search.QueryGroup{
+			LogicalOperator: "AND",
+			Children: []search.QueryNode{
+				{
+					Type: "condition",
+					Query: &search.Query{
+						Field:         &search.FieldDefinition{Name: "name", SearchScope: "field", Type: "string"},
+						FieldOperator: "=",
+						Value:         "schema.metric",
+					},
+				},
+				{Type: "text", Query: &search.Query{FieldOperator: "NOT CONTAINS", Value: "schema missingtoken"}},
+			},
+		},
+	}
+	negKeepRaw, err := storetest.Read(s, func(db *sql.DB) (json.RawMessage, error) {
+		return metrics.SearchSummaries(ctx, db, store.BoundedTimeRange(0, end), negKeep)
+	})
+	require.NoError(t, err)
+	out = nil
+	require.NoError(t, json.Unmarshal(negKeepRaw, &out))
+	require.Len(t, out, 1)
+
+	negDrop := &search.QueryNode{
+		Type: "group",
+		Group: &search.QueryGroup{
+			LogicalOperator: "AND",
+			Children: []search.QueryNode{
+				{
+					Type: "condition",
+					Query: &search.Query{
+						Field:         &search.FieldDefinition{Name: "name", SearchScope: "field", Type: "string"},
+						FieldOperator: "=",
+						Value:         "schema.metric",
+					},
+				},
+				{Type: "text", Query: &search.Query{FieldOperator: "NOT CONTAINS", Value: "schema newschema"}},
+			},
+		},
+	}
+	negDropRaw, err := storetest.Read(s, func(db *sql.DB) (json.RawMessage, error) {
+		return metrics.SearchSummaries(ctx, db, store.BoundedTimeRange(0, end), negDrop)
+	})
+	require.NoError(t, err)
+	out = nil
+	require.NoError(t, json.Unmarshal(negDropRaw, &out))
+	require.Empty(t, out)
 }

@@ -37,6 +37,19 @@ func testMapper(signal string) search.FieldMapper {
 			}
 			return search.Text("s." + f.Name), nil
 		}, search.RejectUnindexedText)
+	case "experiment":
+		return search.Resolver("experiment", map[string]search.ValueOwner{
+			"experiment": {Documents: map[string]string{"config": "e.config", "metadata": "e.metadata"}},
+			"case":       {Documents: map[string]string{"input": "c.input", "target": "c.target", "metadata": "c.metadata"}, Correlation: "eval_cases c where c.experiment_id = e.id"},
+			"result":     {Documents: map[string]string{"output": "r.output", "extras": "r.extras"}, Correlation: "eval_results r where r.experiment_id = e.id"},
+			"grade":      {Documents: map[string]string{"extras": "g.extras"}, Correlation: "eval_grades g where g.experiment_id = e.id"},
+			"step":       {Documents: map[string]string{"input": "st.input", "output": "st.output", "extras": "st.extras"}, Correlation: "eval_steps st where st.experiment_id = e.id"},
+		}, func(f *search.FieldDefinition) (search.ResolvedExpression, error) {
+			if f.Name == "status" {
+				return search.Text("r.status"), nil
+			}
+			return search.Text("e." + f.Name), nil
+		}, search.RejectUnindexedText)
 	default:
 		return search.Resolver("log", map[string]search.ValueOwner{
 			"log":      {Documents: map[string]string{"attributes": "l.attributes"}},
@@ -619,4 +632,117 @@ func TestHotSpot3ContextGuardsAndMetricRecordsRouting(t *testing.T) {
 	require.Contains(t, mWhere, "from metric_records mr")
 	require.NotContains(t, mCTE, "o.resource_ref")
 	require.NotContains(t, mCTE, "o.scope_ref")
+}
+
+func TestCombineGroupNegatedMultiWordAndCaseOnlyMaskJoins(t *testing.T) {
+	t.Parallel()
+
+	andNegQuery := &search.QueryNode{
+		Type: "group",
+		Group: &search.QueryGroup{
+			LogicalOperator: "AND",
+			Children: []search.QueryNode{
+				{
+					Type: "condition",
+					Query: &search.Query{
+						Field:         &search.FieldDefinition{Name: "name", SearchScope: "field"},
+						FieldOperator: "=",
+						Value:         "ok",
+					},
+				},
+				{
+					Type:  "text",
+					Query: &search.Query{FieldOperator: "NOT CONTAINS", Value: "alpha beta"},
+				},
+			},
+		},
+	}
+
+	for _, tc := range []struct {
+		signal string
+		scope  string
+		want   string
+	}{
+		{signal: "span", scope: stdSpanScope, want: "not ("},
+		{signal: "log", scope: "search_record.root_key = l.id::varchar", want: "not ("},
+		{signal: "metric", scope: stdMetricScope, want: "not exists (select 1 from metric_records mr"},
+		{signal: "experiment", scope: "search_record.root_key = e.id::varchar", want: "not ("},
+	} {
+		t.Run("and_not_contains_"+tc.signal, func(t *testing.T) {
+			_, where, _, err := BuildSearchSQL(andNegQuery, testMapper(tc.signal), "", nil, tc.signal, tc.scope)
+			require.NoError(t, err)
+			require.Contains(t, where, tc.want)
+		})
+	}
+
+	unscopedNegOr := &search.QueryNode{
+		Type: "group",
+		Group: &search.QueryGroup{
+			LogicalOperator: "OR",
+			Children: []search.QueryNode{
+				{
+					Type: "condition",
+					Query: &search.Query{
+						Field:         &search.FieldDefinition{SearchScope: "field", Owner: "", Path: []any{"input", "x"}, Type: "string"},
+						FieldOperator: "=",
+						Value:         "1",
+					},
+				},
+				{
+					Type:  "text",
+					Query: &search.Query{FieldOperator: "NOT CONTAINS", Value: "foo"},
+				},
+			},
+		},
+	}
+	_, caseWhere, _, err := BuildEvalCaseMatchSQL(unscopedNegOr, testMapper("experiment"), EvalCaseMatchOptions{
+		RunIDParam:   "$1::uuid",
+		CasesTable:   "exp_cases",
+		ResultsTable: "exp_results",
+		GradesTable:  "exp_grades",
+	})
+	require.NoError(t, err)
+	require.NotContains(t, caseWhere, "left join search_eval_res_masks_")
+	require.NotContains(t, caseWhere, "left join search_eval_res_grade_masks_")
+
+	complexNegAnd := &search.QueryNode{
+		Type: "group",
+		Group: &search.QueryGroup{
+			LogicalOperator: "AND",
+			Children: []search.QueryNode{
+				{
+					Type: "group",
+					Group: &search.QueryGroup{
+						LogicalOperator: "OR",
+						Children: []search.QueryNode{
+							{Type: "text", Query: &search.Query{FieldOperator: "NOT CONTAINS", Value: `"foo bar"`}},
+							{
+								Type: "condition",
+								Query: &search.Query{
+									Field:         &search.FieldDefinition{SearchScope: "field", Owner: "", Path: []any{"metadata", "k"}, Type: "string"},
+									FieldOperator: "=",
+									Value:         "v",
+								},
+							},
+						},
+					},
+				},
+				{Type: "text", Query: &search.Query{FieldOperator: "CONTAINS", Value: "baz"}},
+			},
+		},
+	}
+	_, complexCaseWhere, _, err := BuildEvalCaseMatchSQL(complexNegAnd, testMapper("experiment"), EvalCaseMatchOptions{
+		RunIDParam:   "$1::uuid",
+		CasesTable:   "exp_cases",
+		ResultsTable: "exp_results",
+		GradesTable:  "exp_grades",
+	})
+	require.NoError(t, err)
+	require.NotContains(t, complexCaseWhere, "cross join exp_header e left join search_eval_res_masks_")
+	require.NotContains(t, complexCaseWhere, "cross join exp_header e left join search_eval_res_grade_masks_")
+
+	_, expWhere, _, err := BuildSearchSQL(complexNegAnd, testMapper("experiment"), "", nil, "experiment", "search_record.root_key = e.id::varchar")
+	require.NoError(t, err)
+	require.NotContains(t, expWhere, "from eval_cases c left join search_eval_res_masks_")
+	require.NotContains(t, expWhere, "from eval_cases c left join search_eval_res_grade_masks_")
 }
