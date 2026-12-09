@@ -17,7 +17,12 @@ type WaterfallColumn struct {
 	Key    string `json:"key"`
 }
 
+const maxWaterfallColumns = 64
+
 func ValidateWaterfallColumns(columns []WaterfallColumn) error {
+	if len(columns) > maxWaterfallColumns {
+		return fmt.Errorf("columns supports at most %d entries: %w", maxWaterfallColumns, ErrInvalidTraceQuery)
+	}
 	for _, c := range columns {
 		if _, err := waterfallColumnOwner(c.Source, "s"); err != nil {
 			return err

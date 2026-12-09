@@ -5,6 +5,7 @@ package server
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"encoding/json"
 	"math"
 	"net/http"
@@ -179,20 +180,45 @@ func TestEvalsOpenRPCAndArrowEndToEnd(t *testing.T) {
 	defer sumBatch.Release()
 	require.Equal(t, int64(2), sumBatch.NumRows())
 
-	// 3. Run view (RPC + Arrow)
+	// 3. Run view (RPC + Arrow, without and with query)
 	view := validateRPC("getEvalRunView", map[string]any{"runID": run1}).(map[string]any)
 	require.Equal(t, []any{run2}, view["comparableRunIDs"])
 	cases := view["cases"].([]any)
 	require.Len(t, cases, 1)
+	require.Equal(t, true, cases[0].(map[string]any)["matched"])
 	caseUUID := cases[0].(map[string]any)["id"].(string)
 	require.Empty(t, view["steps"].([]any))
 	results := view["results"].([]any)
 	require.Len(t, results, 1)
 	require.Equal(t, json.Number("1"), results[0].(map[string]any)["stepCount"])
 
+	filteredView := validateRPC("getEvalRunView", map[string]any{
+		"runID": run1,
+		"query": map[string]any{
+			"type":  "text",
+			"query": map[string]any{"fieldOperator": "CONTAINS", "value": "unmatched_needle"},
+		},
+	}).(map[string]any)
+	filteredCases := filteredView["cases"].([]any)
+	require.Len(t, filteredCases, 1)
+	require.Equal(t, false, filteredCases[0].(map[string]any)["matched"])
+
+	_, badViewErr := handler.Handle(context.Background(), createRPCRequest("getEvalRunView", map[string]any{
+		"runID": run1,
+		"query": map[string]any{"type": "bad"},
+	}))
+	require.ErrorIs(t, badViewErr, rpc.ErrInvalidQuery)
+
 	viewBatch := readEvalArrowDataset(t, handler, "getEvalRunView", `{"runID":"`+run1+`"}`)
 	defer viewBatch.Release()
 	require.Equal(t, int64(1), viewBatch.NumRows())
+
+	filteredViewBatch := readEvalArrowDataset(t, handler, "getEvalRunView", `{"runID":"`+run1+`","query":{"type":"text","query":{"fieldOperator":"CONTAINS","value":"OOMKilled"}}}`)
+	defer filteredViewBatch.Release()
+	require.Equal(t, int64(1), filteredViewBatch.NumRows())
+	filteredCasesArrow := filteredViewBatch.Column(filteredViewBatch.Schema().FieldIndices("cases")[0]).(*array.List).ListValues().(*array.Struct)
+	matchedIdx := filteredCasesArrow.DataType().(*arrow.StructType).FieldIndices("matched")[0]
+	require.True(t, filteredCasesArrow.Field(matchedIdx).(*array.Boolean).Value(0))
 
 	// 4. Case inspection across runs (RPC + Arrow, supporting UUID or sourceCaseID)
 	caseDetail := validateRPC("getEvalCase", map[string]any{
@@ -223,7 +249,7 @@ func TestEvalsOpenRPCAndArrowEndToEnd(t *testing.T) {
 	require.Equal(t, int64(1), stepBatch.NumRows())
 	require.Equal(t, stepUUID, stepBatch.Column(0).(*array.String).Value(0))
 
-	// Ambiguous / notFound HTTP codes on /api/data/{method}
+	// Ambiguous / notFound / badRequest HTTP codes on /api/data/{method}
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /api/data/{method}", handler.ServeArrow)
 
@@ -231,9 +257,57 @@ func TestEvalsOpenRPCAndArrowEndToEnd(t *testing.T) {
 	mux.ServeHTTP(wMissing, httptest.NewRequest(http.MethodPost, "/api/data/getEvalRunView", bytes.NewBufferString(`{"runID":"00000000-0000-0000-0000-000000000099"}`)))
 	require.Equal(t, http.StatusNotFound, wMissing.Code)
 
+	wStepMissing := httptest.NewRecorder()
+	mux.ServeHTTP(wStepMissing, httptest.NewRequest(http.MethodPost, "/api/data/getEvalStep", bytes.NewBufferString(`{"stepID":"00000000-0000-0000-0000-000000000099"}`)))
+	require.Equal(t, http.StatusNotFound, wStepMissing.Code)
+
+	wStepLimit := httptest.NewRecorder()
+	mux.ServeHTTP(wStepLimit, httptest.NewRequest(http.MethodPost, "/api/data/getEvalStep", bytes.NewBufferString(`{"stepID":"`+stepUUID+`","limit":1}`)))
+	require.Equal(t, http.StatusBadRequest, wStepLimit.Code)
+
+	wStepLimitPos := httptest.NewRecorder()
+	mux.ServeHTTP(wStepLimitPos, httptest.NewRequest(http.MethodPost, "/api/data/getEvalStep", bytes.NewBufferString(`["`+stepUUID+`",null,1]`)))
+	require.Equal(t, http.StatusBadRequest, wStepLimitPos.Code)
+
+	// Duplicate step UUID onto run2 so getEvalStep without runID sees an ambiguous match across runs.
+	require.NoError(t, st.WithDBWrite(func(db *sql.DB) error {
+		_, execErr := db.ExecContext(context.Background(), `
+			insert into eval_step_rows (
+				id, experiment_id, result_id, case_id, step_order, kind, name
+			) values ($1::uuid, $2::uuid, $3::uuid, $4::uuid, 1, 'tool', 'grep_logs')
+		`, stepUUID, run2, "00000000-0000-0000-0000-00000000aa02", caseUUID)
+		return execErr
+	}))
+
+	wStepAmbiguous := httptest.NewRecorder()
+	mux.ServeHTTP(wStepAmbiguous, httptest.NewRequest(http.MethodPost, "/api/data/getEvalStep", bytes.NewBufferString(`{"stepID":"`+stepUUID+`"}`)))
+	require.Equal(t, http.StatusBadRequest, wStepAmbiguous.Code)
+	require.Contains(t, wStepAmbiguous.Body.String(), "-32019")
+
+	wViewBadQuery := httptest.NewRecorder()
+	mux.ServeHTTP(wViewBadQuery, httptest.NewRequest(http.MethodPost, "/api/data/getEvalRunView", bytes.NewBufferString(`{"runID":"`+run1+`","query":{"type":"bad"}}`)))
+	require.Equal(t, http.StatusBadRequest, wViewBadQuery.Code)
+
+	wViewMissingValidQuery := httptest.NewRecorder()
+	mux.ServeHTTP(wViewMissingValidQuery, httptest.NewRequest(http.MethodPost, "/api/data/getEvalRunView", bytes.NewBufferString(`{"runID":"00000000-0000-0000-0000-000000000099","query":{"type":"text","query":{"fieldOperator":"CONTAINS","value":"ok"}}}`)))
+	require.Equal(t, http.StatusNotFound, wViewMissingValidQuery.Code)
+
 	wBadQuery := httptest.NewRecorder()
 	mux.ServeHTTP(wBadQuery, httptest.NewRequest(http.MethodPost, "/api/data/searchEvalRunSummaries", bytes.NewBufferString(`{"query":{"type":"bad"}}`)))
 	require.Equal(t, http.StatusBadRequest, wBadQuery.Code)
+
+	// getEvalCase rejects > 64 runIDs on both JSON-RPC and Arrow.
+	tooManyRuns := make([]string, 65)
+	for i := range tooManyRuns {
+		tooManyRuns[i] = run1
+	}
+	_, err = handler.Handle(context.Background(), createRPCRequest("getEvalCase", map[string]any{"runIDs": tooManyRuns, "caseID": caseUUID}))
+	require.ErrorIs(t, err, jsonrpc2.ErrInvalidParams)
+	tooManyRunsJSON, err := json.Marshal(map[string]any{"runIDs": tooManyRuns, "caseID": caseUUID})
+	require.NoError(t, err)
+	wTooManyRuns := httptest.NewRecorder()
+	mux.ServeHTTP(wTooManyRuns, httptest.NewRequest(http.MethodPost, "/api/data/getEvalCase", bytes.NewReader(tooManyRunsJSON)))
+	require.Equal(t, http.StatusBadRequest, wTooManyRuns.Code)
 
 	// Confirm empty search result Arrow stream still includes schema.
 	wEmpty := httptest.NewRecorder()

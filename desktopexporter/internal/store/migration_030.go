@@ -130,58 +130,89 @@ func applyChainWithMigration030(ctx context.Context, rawConn driver.Conn, curren
 }
 
 // applyMigration030 executes Migration 030 across bounded stage transactions with
-// explicit checkpoints between heavy backfills so DuckDB flushes LocalStorage and
-// ART index allocations cleanly inside the default 2 GiB memory cap.
-// Source v29 tables (eval_records.steps, search_postings, search_paths, search_values)
-// and schema_meta stay untouched until the final atomic transaction, so any failure
-// or cancellation leaves the database retryable from v29.
+// explicit checkpoints between heavy backfills and catalogue reclamation so DuckDB
+// flushes LocalStorage and ART index allocations cleanly inside 2 GiB RAM.
+// Once _mig30_reclaim_started is committed, Stage 1-4 outputs are preserved so
+// resume after crash picks up reclamation without dropping populated token postings.
 func applyMigration030(ctx context.Context, conn driver.Conn, ddlSQL string, target int, ddl []queries.Statement, isFinalVersion bool) error {
-	if err := ingest.InTransaction(ctx, conn, func() error {
-		if err := cleanupPartialMigration030(ctx, conn); err != nil {
-			return err
-		}
-		return rawExec(ctx, conn, ddlSQL)
-	}); err != nil {
-		return err
-	}
-	if err := checkpointDB(ctx, conn); err != nil {
-		return err
-	}
-
-	if err := migrateEvalSteps030(ctx, conn); err != nil {
-		return err
-	}
-	if err := backfillSearchTokens030(ctx, conn); err != nil {
-		return err
-	}
-	usedTokens, err := backfillTokenPostings030(ctx, conn)
+	reclaimStarted, err := rawQueryBool(ctx, conn,
+		`select exists(select 1 from duckdb_tables() where database_name = current_database() and schema_name = current_schema() and table_name = '_mig30_reclaim_started')`)
 	if err != nil {
 		return err
 	}
-	if err := pruneUnusedTokens030(ctx, conn, usedTokens); err != nil {
-		return err
-	}
-	usedTokens = nil
-
-	if err := ingest.InTransaction(ctx, conn, func() error {
-		if err := reclaimNonAttributeCatalogue030(ctx, conn); err != nil {
+	if !reclaimStarted {
+		if err := ingest.InTransaction(ctx, conn, func() error {
+			if err := cleanupPartialMigration030(ctx, conn); err != nil {
+				return err
+			}
+			return rawExec(ctx, conn, ddlSQL)
+		}); err != nil {
 			return err
 		}
-		if err := rawExec(ctx, conn, `alter table eval_records drop column steps`); err != nil {
+		if err := checkpointDB(ctx, conn); err != nil {
+			return err
+		}
+
+		if err := migrateEvalSteps030(ctx, conn); err != nil {
+			return err
+		}
+		if err := backfillSearchTokens030(ctx, conn); err != nil {
+			return err
+		}
+		usedTokens, err := backfillTokenPostings030(ctx, conn)
+		if err != nil {
+			return err
+		}
+		if err := pruneUnusedTokens030(ctx, conn, usedTokens); err != nil {
+			return err
+		}
+		usedTokens = nil
+
+		if err := ingest.InTransaction(ctx, conn, func() error {
+			if err := rawExec(ctx, conn, `create or replace table _mig30_reclaim_started (stage varchar not null)`); err != nil {
+				return err
+			}
+			return rawExec(ctx, conn, `insert into _mig30_reclaim_started values ('postings')`)
+		}); err != nil {
+			return err
+		}
+		if err := checkpointDB(ctx, conn); err != nil {
+			return err
+		}
+	} else if err := cleanupPartialReclaim030(ctx, conn); err != nil {
+		return err
+	}
+
+	if err := reclaimNonAttributeCatalogue030(ctx, conn); err != nil {
+		return err
+	}
+
+	if err := ingest.InTransaction(ctx, conn, func() error {
+		if err := rawExec(ctx, conn, `drop table if exists _mig30_reclaim_started`); err != nil {
+			return err
+		}
+		if err := rawExec(ctx, conn, `alter table eval_records drop column if exists steps`); err != nil {
 			return err
 		}
 		if err := rawExec(ctx, conn, evalViewsDDL030); err != nil {
 			return err
 		}
-		finalTarget := 30
 		if isFinalVersion {
-			finalTarget = target
+			return applyDDLAndStamp(ctx, conn, 29, target, ddl)
 		}
-		return applyDDLAndStamp(ctx, conn, 29, finalTarget, ddl)
+		return rawExec(ctx, conn, `update schema_meta set version = 30`)
 	}); err != nil {
 		return err
 	}
 	return checkpointDB(ctx, conn)
+}
+
+func cleanupPartialReclaim030(ctx context.Context, conn driver.Conn) error {
+	return rawExec(ctx, conn, `
+		drop table if exists _mig30_live_vals;
+		drop table if exists _mig30_search_postings_new;
+		drop table if exists _mig30_search_values_new;
+	`)
 }
 
 func cleanupPartialMigration030(ctx context.Context, conn driver.Conn) error {
@@ -1356,41 +1387,93 @@ func reclaimNonAttributeCatalogue030(ctx context.Context, conn driver.Conn) erro
 		_, _ = conn.(driver.ExecerContext).ExecContext(context.Background(), `drop table if exists _mig30_search_values_new`, nil)
 	}()
 
-	hasNonAttr, err := rawQueryBool(ctx, conn, `select exists(select 1 from search_paths where not is_attribute)`)
+	stage, err := rawQueryString(ctx, conn, `select stage from _mig30_reclaim_started limit 1`)
 	if err != nil {
 		return err
 	}
-	if hasNonAttr {
-		ranges, err := planIDRanges(ctx, conn,
-			`select (owner_id // ?) as b, count(*) from search_postings group by 1 order by 1`,
-			mig30ValueReclaimChunk, mig30PostingsCopyChunk)
+
+	if stage == "postings" {
+		hasNonAttr, err := rawQueryBool(ctx, conn, `select exists(select 1 from search_paths where not is_attribute)`)
 		if err != nil {
 			return err
 		}
-		if err := rawExec(ctx, conn, `create or replace table _mig30_search_postings_new (
-			owner_id bigint not null,
-			path_id bigint not null,
-			value_id bigint not null
-		)`); err != nil {
-			return err
-		}
-		for _, r := range ranges {
-			if err := rawExec(ctx, conn,
-				`insert into _mig30_search_postings_new
-				 select p.owner_id, p.path_id, p.value_id
-				 from search_postings p
-				 join search_paths sp on sp.id = p.path_id
-				 where p.owner_id >= ? and p.owner_id < ? and sp.is_attribute`,
-				r.lo, r.hi); err != nil {
+		nextStage := "values"
+		if hasNonAttr {
+			ranges, err := planIDRanges(ctx, conn,
+				`select (owner_id // ?) as b, count(*) from search_postings group by 1 order by 1`,
+				mig30ValueReclaimChunk, mig30PostingsCopyChunk)
+			if err != nil {
+				return err
+			}
+			if err := ingest.InTransaction(ctx, conn, func() error {
+				return rawExec(ctx, conn, `create or replace table _mig30_search_postings_new (
+					owner_id bigint not null,
+					path_id bigint not null,
+					value_id bigint not null
+				)`)
+			}); err != nil {
+				return err
+			}
+			for i, r := range ranges {
+				if err := ingest.InTransaction(ctx, conn, func() error {
+					return rawExec(ctx, conn,
+						`insert into _mig30_search_postings_new
+						 select p.owner_id, p.path_id, p.value_id
+						 from search_postings p
+						 join search_paths sp on sp.id = p.path_id
+						 where p.owner_id >= ? and p.owner_id < ? and sp.is_attribute`,
+						r.lo, r.hi)
+				}); err != nil {
+					return err
+				}
+				if (i+1)%mig30PostingsCommitEvery == 0 {
+					if err := checkpointDB(ctx, conn); err != nil {
+						return err
+					}
+				}
+			}
+			if err := ingest.InTransaction(ctx, conn, func() error {
+				if err := rawExec(ctx, conn, `drop table search_postings; alter table _mig30_search_postings_new rename to search_postings`); err != nil {
+					return err
+				}
+				if err := rawExec(ctx, conn, `delete from search_paths where not is_attribute`); err != nil {
+					return err
+				}
+				return rawExec(ctx, conn, `update _mig30_reclaim_started set stage = ?`, nextStage)
+			}); err != nil {
+				return err
+			}
+			if err := checkpointDB(ctx, conn); err != nil {
+				return err
+			}
+		} else {
+			hasValues, err := rawQueryBool(ctx, conn, `select exists(select 1 from search_values)`)
+			if err != nil {
+				return err
+			}
+			hasOrphans := false
+			if hasValues {
+				hasOrphans, err = rawQueryBool(ctx, conn, `select exists(
+					select 1 from search_values v where not exists (select 1 from search_postings p where p.value_id = v.id)
+				)`)
+				if err != nil {
+					return err
+				}
+			}
+			if !hasOrphans {
+				nextStage = "done"
+			}
+			if err := ingest.InTransaction(ctx, conn, func() error {
+				return rawExec(ctx, conn, `update _mig30_reclaim_started set stage = ?`, nextStage)
+			}); err != nil {
 				return err
 			}
 		}
-		if err := rawExec(ctx, conn, `drop table search_postings; alter table _mig30_search_postings_new rename to search_postings`); err != nil {
-			return err
-		}
-		if err := rawExec(ctx, conn, `delete from search_paths where not is_attribute`); err != nil {
-			return err
-		}
+		stage = nextStage
+	}
+
+	if stage != "values" {
+		return nil
 	}
 
 	hasValues, err := rawQueryBool(ctx, conn, `select exists(select 1 from search_values)`)
@@ -1398,18 +1481,9 @@ func reclaimNonAttributeCatalogue030(ctx context.Context, conn driver.Conn) erro
 		return err
 	}
 	if !hasValues {
-		return nil
-	}
-	if !hasNonAttr {
-		hasOrphans, err := rawQueryBool(ctx, conn, `select exists(
-			select 1 from search_values v where not exists (select 1 from search_postings p where p.value_id = v.id)
-		)`)
-		if err != nil {
-			return err
-		}
-		if !hasOrphans {
-			return nil
-		}
+		return ingest.InTransaction(ctx, conn, func() error {
+			return rawExec(ctx, conn, `update _mig30_reclaim_started set stage = 'done'`)
+		})
 	}
 
 	valRanges, err := planIDRanges(ctx, conn,
@@ -1418,33 +1492,50 @@ func reclaimNonAttributeCatalogue030(ctx context.Context, conn driver.Conn) erro
 	if err != nil {
 		return err
 	}
-	if err := rawExec(ctx, conn, `create or replace table _mig30_search_values_new (
-		id bigint primary key default nextval('search_value_ids'),
-		identity varchar unique not null,
-		kind varchar not null,
-		value varchar
-	)`); err != nil {
+	if err := ingest.InTransaction(ctx, conn, func() error {
+		return rawExec(ctx, conn, `create or replace table _mig30_search_values_new (
+			id bigint primary key default nextval('search_value_ids'),
+			identity varchar unique not null,
+			kind varchar not null,
+			value varchar
+		)`)
+	}); err != nil {
 		return err
 	}
-	for _, r := range valRanges {
-		if err := rawExec(ctx, conn, `create or replace temp table _mig30_live_vals as
-			select distinct p.value_id as id
-			from search_postings p
-			where p.value_id >= ? and p.value_id < ?`, r.lo, r.hi); err != nil {
+	for i, r := range valRanges {
+		if err := ingest.InTransaction(ctx, conn, func() error {
+			if err := rawExec(ctx, conn, `create or replace temp table _mig30_live_vals as
+				select distinct p.value_id as id
+				from search_postings p
+				where p.value_id >= ? and p.value_id < ?`, r.lo, r.hi); err != nil {
+				return err
+			}
+			if err := rawExec(ctx, conn, `insert into _mig30_search_values_new (id, identity, kind, value)
+				select v.id, v.identity, v.kind, v.value
+				from search_values v
+				join _mig30_live_vals l on l.id = v.id
+				where v.id >= ? and v.id < ?`, r.lo, r.hi); err != nil {
+				return err
+			}
+			return rawExec(ctx, conn, `drop table if exists _mig30_live_vals`)
+		}); err != nil {
 			return err
 		}
-		if err := rawExec(ctx, conn, `insert into _mig30_search_values_new (id, identity, kind, value)
-			select v.id, v.identity, v.kind, v.value
-			from search_values v
-			join _mig30_live_vals l on l.id = v.id
-			where v.id >= ? and v.id < ?`, r.lo, r.hi); err != nil {
-			return err
-		}
-		if err := rawExec(ctx, conn, `drop table if exists _mig30_live_vals`); err != nil {
-			return err
+		if (i+1)%2 == 0 {
+			if err := checkpointDB(ctx, conn); err != nil {
+				return err
+			}
 		}
 	}
-	return rawExec(ctx, conn, `drop table search_values; alter table _mig30_search_values_new rename to search_values`)
+	if err := ingest.InTransaction(ctx, conn, func() error {
+		if err := rawExec(ctx, conn, `drop table search_values; alter table _mig30_search_values_new rename to search_values`); err != nil {
+			return err
+		}
+		return rawExec(ctx, conn, `update _mig30_reclaim_started set stage = 'done'`)
+	}); err != nil {
+		return err
+	}
+	return checkpointDB(ctx, conn)
 }
 
 func planOwnerPostingBatches(ctx context.Context, conn driver.Conn) ([]mig30IDRange, error) {
@@ -1659,6 +1750,26 @@ func rawQueryBool(ctx context.Context, conn driver.Conn, query string, values ..
 	}
 	if !got {
 		return false, fmt.Errorf("expected boolean row for query")
+	}
+	return out, nil
+}
+
+func rawQueryString(ctx context.Context, conn driver.Conn, query string, values ...any) (string, error) {
+	var out string
+	var got bool
+	if err := rawQueryRows(ctx, conn, query, values, 1, func(vals []driver.Value) error {
+		v, err := asString(vals[0])
+		if err != nil {
+			return err
+		}
+		out = v
+		got = true
+		return nil
+	}); err != nil {
+		return "", err
+	}
+	if !got {
+		return "", fmt.Errorf("expected string row for query")
 	}
 	return out, nil
 }

@@ -43,7 +43,7 @@ var (
 
 func init() {
 	MethodParamNames["searchEvalRunSummaries"] = []string{"startTime", "endTime", "query", "datasets", "limit", "sort"}
-	MethodParamNames["getEvalRunView"] = []string{"runID"}
+	MethodParamNames["getEvalRunView"] = []string{"runID", "query"}
 	MethodParamNames["getEvalCase"] = []string{"runIDs", "caseID"}
 	MethodParamNames["getEvalStep"] = []string{"stepID", "runID", "limit"}
 	MethodParamNames["deleteEvalRun"] = []string{"runID"}
@@ -146,12 +146,12 @@ func (h *Handler) readArrowEvals(ctx context.Context, method string, params json
 			})
 		},
 		"getEvalRunView": func(ctx context.Context, params json.RawMessage) (*arrowread.Result, error) {
-			runID, err := parseSingleIDParam(params, ErrInvalidEvalRunID, normalizeUUID)
+			runID, query, err := parseGetEvalRunViewParams(params)
 			if err != nil {
 				return nil, err
 			}
 			return h.arrowRead(ctx, func(db *sql.DB) (*arrowread.Result, error) {
-				return evals.GetRunViewArrow(ctx, db, runID)
+				return evals.GetRunViewArrow(ctx, db, runID, query)
 			})
 		},
 		"getEvalCase": func(ctx context.Context, params json.RawMessage) (*arrowread.Result, error) {
@@ -164,12 +164,24 @@ func (h *Handler) readArrowEvals(ctx context.Context, method string, params json
 			})
 		},
 		"getEvalStep": func(ctx context.Context, params json.RawMessage) (*arrowread.Result, error) {
-			args, err := parseGetEvalStepParams(params)
+			arrowParams, err := decodePositionalParams(params, 1, 2)
 			if err != nil {
 				return nil, err
 			}
+			stepID, err := parseIDParam(arrowParams[0], ErrInvalidEvalStepID, normalizeUUID)
+			if err != nil {
+				return nil, err
+			}
+			var runID *string
+			if len(arrowParams) == 2 && arrowParams[1] != nil {
+				id, runErr := parseIDParam(arrowParams[1], ErrInvalidEvalRunID, normalizeUUID)
+				if runErr != nil {
+					return nil, runErr
+				}
+				runID = &id
+			}
 			return h.arrowRead(ctx, func(db *sql.DB) (*arrowread.Result, error) {
-				return evals.GetStepArrow(ctx, db, args.stepID, args.runID)
+				return evals.GetStepArrow(ctx, db, stepID, runID)
 			})
 		},
 	}
@@ -259,13 +271,29 @@ func (h *Handler) searchEvalRunSummaries(ctx context.Context, req *jsonrpc2.Requ
 	})
 }
 
+func parseGetEvalRunViewParams(raw json.RawMessage) (string, any, error) {
+	params, err := decodePositionalParams(raw, 1, 2)
+	if err != nil {
+		return "", nil, err
+	}
+	runID, err := parseIDParam(params[0], ErrInvalidEvalRunID, normalizeUUID)
+	if err != nil {
+		return "", nil, err
+	}
+	var query any
+	if len(params) == 2 {
+		query = params[1]
+	}
+	return runID, query, nil
+}
+
 func (h *Handler) getEvalRunView(ctx context.Context, req *jsonrpc2.Request) (any, error) {
-	runID, err := parseSingleIDParam(req.Params, ErrInvalidEvalRunID, normalizeUUID)
+	runID, query, err := parseGetEvalRunViewParams(req.Params)
 	if err != nil {
 		return nil, err
 	}
 	return handlerRead(ctx, h, func(db *sql.DB) (json.RawMessage, error) {
-		return evals.GetRunViewJSON(ctx, db, runID)
+		return evals.GetRunViewJSON(ctx, db, runID, query)
 	})
 }
 
@@ -274,8 +302,9 @@ func parseGetEvalCaseParams(raw json.RawMessage) ([]string, string, error) {
 	if err != nil {
 		return nil, "", err
 	}
+	const maxEvalCaseRunIDs = 64
 	rawRuns, ok := params[0].([]any)
-	if !ok || len(rawRuns) == 0 {
+	if !ok || len(rawRuns) == 0 || len(rawRuns) > maxEvalCaseRunIDs {
 		return nil, "", jsonrpc2.ErrInvalidParams
 	}
 	runIDs := make([]string, 0, len(rawRuns))

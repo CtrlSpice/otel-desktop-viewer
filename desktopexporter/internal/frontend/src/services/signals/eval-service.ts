@@ -1,4 +1,4 @@
-import type { FieldDefinition } from '@/search/model'
+import type { FieldDefinition, QueryNode } from '@/search/model'
 import type {
   EvalCaseDetail,
   EvalListRunsOptions,
@@ -92,9 +92,19 @@ export const evalAPI = {
 
   getEvalRun: async (
     runID: string,
-    signal?: AbortSignal
+    signal?: AbortSignal,
+    query?: QueryNode
   ): Promise<EvalRunDetail> =>
-    evalRunView(await callArrow('getEvalRunView', named({ runID }), signal)),
+    evalRunView(
+      await callArrow(
+        'getEvalRunView',
+        named({
+          runID,
+          query: query ? convertQueryTreeForBackend(query) : undefined,
+        }),
+        signal
+      )
+    ),
 
   getEvalCase: async (
     runIDs: readonly string[],

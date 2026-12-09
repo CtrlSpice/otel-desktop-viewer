@@ -183,6 +183,40 @@ func AttributeExpression(sql, kind string, mode OperandMode) ResolvedExpression 
 // (e.g. for parameterized attribute scope/key lookups).
 type FieldMapper func(field *FieldDefinition, query *Query, params *[]NamedParam) ([]ResolvedExpression, error)
 
+const (
+	// MaxQueryTreeDepth caps nesting depth of QueryNode trees accepted from clients.
+	MaxQueryTreeDepth = 32
+	// MaxQueryTreeNodes caps total QueryNode count accepted in one query tree.
+	MaxQueryTreeNodes = 128
+)
+
+// ValidateQueryTree rejects query trees that exceed depth or node-count bounds.
+func ValidateQueryTree(node *QueryNode) error {
+	nodes := 0
+	var walk func(n *QueryNode, depth int) error
+	walk = func(n *QueryNode, depth int) error {
+		if n == nil {
+			return nil
+		}
+		if depth > MaxQueryTreeDepth {
+			return fmt.Errorf("search query exceeds maximum depth of %d: %w", MaxQueryTreeDepth, ErrInvalidQuery)
+		}
+		nodes++
+		if nodes > MaxQueryTreeNodes {
+			return fmt.Errorf("search query exceeds maximum of %d nodes: %w", MaxQueryTreeNodes, ErrInvalidQuery)
+		}
+		if n.Type == "group" && n.Group != nil {
+			for i := range n.Group.Children {
+				if err := walk(&n.Group.Children[i], depth+1); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+	}
+	return walk(node, 1)
+}
+
 // ParseQueryTree converts JSON from frontend to QueryNode struct.
 func ParseQueryTree(jsonData any) (*QueryNode, error) {
 	jsonBytes, err := json.Marshal(jsonData)
@@ -194,6 +228,9 @@ func ParseQueryTree(jsonData any) (*QueryNode, error) {
 	if err := json.Unmarshal(jsonBytes, &queryNode); err != nil {
 		return nil, fmt.Errorf("ParseQueryTree: %w: %w", ErrInvalidQuery, err)
 	}
+	if err := ValidateQueryTree(&queryNode); err != nil {
+		return nil, err
+	}
 
 	return &queryNode, nil
 }
@@ -202,6 +239,9 @@ func ParseQueryTree(jsonData any) (*QueryNode, error) {
 // appending parameter values to params. The caller provides a FieldMapper
 // so the tree walker doesn't need to know about signal-specific schema.
 func BuildConditions(node *QueryNode, conditions *[]string, params *[]NamedParam, mapper FieldMapper) error {
+	if err := ValidateQueryTree(node); err != nil {
+		return err
+	}
 	return buildConditions(node, conditions, params, mapper, nil)
 }
 
@@ -396,26 +436,32 @@ func BuildOperatorCondition(resolved ResolvedExpression, query *Query, params *[
 	// DuckDB uses ~ and !~ as full-match regex operators. !~ on NULL yields
 	// NULL and excludes the row, matching NOT LIKE behavior.
 	case "REGEXP":
+		if _, err := regexp.Compile(value); err != nil {
+			return "", fmt.Errorf("invalid regular expression %q: %w: %w", value, err, ErrInvalidQuery)
+		}
 		*params = append(*params, NamedParam{paramName, bindValue})
 		operatorString = "~ " + parameter
 	case "NOT REGEXP":
+		if _, err := regexp.Compile(value); err != nil {
+			return "", fmt.Errorf("invalid regular expression %q: %w: %w", value, err, ErrInvalidQuery)
+		}
 		*params = append(*params, NamedParam{paramName, bindValue})
 		operatorString = "!~ " + parameter
 	case "LIKE", "NOT LIKE":
 		*params = append(*params, NamedParam{paramName, bindValue})
 		operatorString = strings.ToLower(operator) + " " + parameter
 	case "CONTAINS":
-		*params = append(*params, NamedParam{paramName, "%" + value + "%"})
-		operatorString = "like " + parameter
+		*params = append(*params, NamedParam{paramName, "%" + escapeLikePattern(value) + "%"})
+		operatorString = `like ` + parameter + ` escape '\'`
 	case "NOT CONTAINS":
-		*params = append(*params, NamedParam{paramName, "%" + value + "%"})
-		operatorString = "not like " + parameter
+		*params = append(*params, NamedParam{paramName, "%" + escapeLikePattern(value) + "%"})
+		operatorString = `not like ` + parameter + ` escape '\'`
 	case "^":
-		*params = append(*params, NamedParam{paramName, value + "%"})
-		operatorString = "like " + parameter
+		*params = append(*params, NamedParam{paramName, escapeLikePattern(value) + "%"})
+		operatorString = `like ` + parameter + ` escape '\'`
 	case "$":
-		*params = append(*params, NamedParam{paramName, "%" + value})
-		operatorString = "like " + parameter
+		*params = append(*params, NamedParam{paramName, "%" + escapeLikePattern(value)})
+		operatorString = `like ` + parameter + ` escape '\'`
 	case "IN", "NOT IN":
 		values, err := ParseArrayValue(value)
 		if err != nil {
@@ -480,6 +526,12 @@ func BuildOperatorCondition(resolved ResolvedExpression, query *Query, params *[
 		return strings.ReplaceAll(expression, condToken, operatorString), nil
 	}
 	return expression + " " + operatorString, nil
+}
+
+var likePatternEscaper = strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`)
+
+func escapeLikePattern(value string) string {
+	return likePatternEscaper.Replace(value)
 }
 
 func normalizeAttributeDouble(value string) (float64, error) {

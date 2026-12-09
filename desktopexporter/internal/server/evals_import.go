@@ -13,6 +13,7 @@ import (
 	"path"
 	"path/filepath"
 	"strings"
+	"syscall"
 
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/evals"
 	"go.uber.org/zap"
@@ -41,6 +42,21 @@ type evalImportErrorBody struct {
 
 func writeEvalImportError(w http.ResponseWriter, status int, message string) {
 	writeJSON(w, status, evalImportErrorBody{Message: message})
+}
+
+var errEvalImportSpoolIO = errors.New("eval import spool I/O failure")
+
+type spoolFileWriter struct {
+	file        *os.File
+	writeFailed bool
+}
+
+func (w *spoolFileWriter) Write(p []byte) (int, error) {
+	n, err := w.file.Write(p)
+	if err != nil {
+		w.writeFailed = true
+	}
+	return n, err
 }
 
 func (s *Server) evalsImportHandler(w http.ResponseWriter, r *http.Request) {
@@ -77,7 +93,12 @@ func (s *Server) evalsImportHandler(w http.ResponseWriter, r *http.Request) {
 			writeEvalImportError(w, http.StatusRequestEntityTooLarge, "Evaluation import exceeds 512 MiB")
 			return
 		}
-		writeEvalImportError(w, http.StatusBadRequest, spoolErr.Error())
+		if errors.Is(spoolErr, errEvalImportSpoolIO) {
+			s.logger.Error("staging Evals import upload", zap.Error(spoolErr))
+			writeEvalImportError(w, http.StatusInternalServerError, "Could not stage evaluation import upload")
+			return
+		}
+		writeEvalImportError(w, http.StatusBadRequest, cleanEvalImportError(spoolErr, tmpDir))
 		return
 	}
 
@@ -149,15 +170,19 @@ func spoolSingleEvalBody(r *http.Request, tmpDir string) (string, string, error)
 
 	outFile, err := os.OpenFile(destPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
 	if err != nil {
-		return "", "", errors.New("could not create temporary import file")
+		return "", "", fmt.Errorf("%w: open temporary import file: %w", errEvalImportSpoolIO, err)
 	}
-	written, copyErr := io.Copy(outFile, r.Body)
+	dst := &spoolFileWriter{file: outFile}
+	written, copyErr := io.Copy(dst, r.Body)
 	closeErr := outFile.Close()
 	if copyErr != nil {
+		if dst.writeFailed {
+			return "", "", fmt.Errorf("%w: write temporary import file: %w", errEvalImportSpoolIO, copyErr)
+		}
 		return "", "", copyErr
 	}
 	if closeErr != nil {
-		return "", "", errors.New("could not finalize temporary import file")
+		return "", "", fmt.Errorf("%w: close temporary import file: %w", errEvalImportSpoolIO, closeErr)
 	}
 	if written == 0 {
 		return "", "", errors.New("empty evaluation import body")
@@ -168,7 +193,7 @@ func spoolSingleEvalBody(r *http.Request, tmpDir string) (string, string, error)
 func spoolMultipartEvalImport(mr *multipart.Reader, tmpDir string) (string, string, error) {
 	bundleDir := filepath.Join(tmpDir, "bundle")
 	if err := os.MkdirAll(bundleDir, 0o700); err != nil {
-		return "", "", errors.New("could not create temporary bundle directory")
+		return "", "", fmt.Errorf("%w: create temporary bundle directory: %w", errEvalImportSpoolIO, err)
 	}
 
 	var (
@@ -261,21 +286,31 @@ func spoolMultipartEvalImport(mr *multipart.Reader, tmpDir string) (string, stri
 		}
 		if err := os.MkdirAll(filepath.Dir(destPath), 0o700); err != nil {
 			_ = part.Close()
-			return "", "", errors.New("could not create upload subdirectory")
+			if errors.Is(err, os.ErrExist) || errors.Is(err, syscall.ENOTDIR) {
+				return "", "", errors.New("conflicting relative file path in upload")
+			}
+			return "", "", fmt.Errorf("%w: create upload subdirectory: %w", errEvalImportSpoolIO, err)
 		}
 		outFile, openErr := os.OpenFile(destPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
 		if openErr != nil {
 			_ = part.Close()
-			return "", "", errors.New("duplicate or invalid relative file path in upload")
+			if errors.Is(openErr, os.ErrExist) || errors.Is(openErr, syscall.EISDIR) {
+				return "", "", errors.New("duplicate or invalid relative file path in upload")
+			}
+			return "", "", fmt.Errorf("%w: open uploaded file: %w", errEvalImportSpoolIO, openErr)
 		}
-		n, copyErr := io.Copy(outFile, part)
+		dst := &spoolFileWriter{file: outFile}
+		n, copyErr := io.Copy(dst, part)
 		closeErr := outFile.Close()
 		_ = part.Close()
 		if copyErr != nil {
+			if dst.writeFailed {
+				return "", "", fmt.Errorf("%w: write uploaded file: %w", errEvalImportSpoolIO, copyErr)
+			}
 			return "", "", copyErr
 		}
 		if closeErr != nil {
-			return "", "", errors.New("could not finalize uploaded file")
+			return "", "", fmt.Errorf("%w: close uploaded file: %w", errEvalImportSpoolIO, closeErr)
 		}
 		totalBytes += n
 		if totalBytes > maxEvalImportUploadBytes {

@@ -13,6 +13,7 @@ import (
 
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/arrowread"
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/search"
+	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/searchindex"
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/timerange"
 	"github.com/google/uuid"
 )
@@ -662,9 +663,108 @@ func checkRunExists(ctx context.Context, db queryRower, runID string) error {
 	return err
 }
 
-func buildRunViewSQL(arrow bool) string {
+const (
+	runViewHeaderAndCasesCTEs = `exp_header as materialized (
+		select * exclude(record_id, received_order, cases, results, grades)
+		from eval_records
+		where id = $1::uuid
+		qualify row_number() over(order by received_order desc) = 1
+	),
+	latest_result_records as materialized (
+		select record_id, received_order, r.id as result_id
+		from (
+			select record_id, received_order, unnest(results) as r
+			from eval_records
+			where id = $1::uuid
+		) raw_results
+		qualify row_number() over(partition by r.id order by received_order desc) = 1
+	),`
+
+	runViewMatchSupportCTEs = `exp_match_results as materialized (
+		select r.id,
+		       r.case_id,
+		       r.source_result_id,
+		       r.repeat_index,
+		       r.ordinal,
+		       r.status,
+		       r.error_message,
+		       r.output,
+		       r.observed_timestamp,
+		       r.start_time,
+		       r.end_time,
+		       r.duration,
+		       r.input_tokens,
+		       r.output_tokens,
+		       r.total_tokens,
+		       r.cost,
+		       r.cost_currency,
+		       r.trace_id,
+		       r.span_id,
+		       r.extras
+		from (
+			select received_order, unnest(results) as r
+			from eval_records
+			where id = $1::uuid
+		) raw_results
+		qualify row_number() over(partition by r.id order by received_order desc) = 1
+	),
+	exp_all_grades as materialized (
+		select 'experiment'::varchar as target_kind,
+		       null::uuid as result_id,
+		       null::uuid as case_id,
+		       sg.g.id,
+		       sg.g.source_grade_id,
+		       sg.g.name,
+		       sg.g.grader,
+		       sg.g.passed,
+		       sg.g.score,
+		       sg.g.explanation,
+		       sg.g.trace_id,
+		       sg.g.span_id,
+		       sg.g.observed_timestamp,
+		       sg.g.extras
+		from (
+			select unnest(summary_grades) as g
+			from exp_header
+		) sg
+		union all
+		select 'result'::varchar as target_kind,
+		       g_rows.g.result_id,
+		       g_rows.g.case_id,
+		       g_rows.g.id,
+		       g_rows.g.source_grade_id,
+		       g_rows.g.name,
+		       g_rows.g.grader,
+		       g_rows.g.passed,
+		       g_rows.g.score,
+		       g_rows.g.explanation,
+		       g_rows.g.trace_id,
+		       g_rows.g.span_id,
+		       g_rows.g.observed_timestamp,
+		       g_rows.g.extras
+		from (
+			select record_id,
+			       unnest(grades) as g
+			from eval_records
+			where id = $1::uuid
+		) g_rows
+		join latest_result_records win
+		  on win.record_id = g_rows.record_id and win.result_id = g_rows.g.result_id
+	)`
+)
+
+func buildRunViewSQL(arrow bool, matchCTEs []string, matchPredicate, literalMatchedExpr string) string {
 	resultCacheTokens := optionalTokenFromExtrasSQL("r.extras", "cache_tokens", "cached_tokens", "cache_read_tokens")
 	resultReasoningTokens := optionalTokenFromExtrasSQL("r.extras", "reasoning_tokens")
+	hasMatch := matchPredicate != ""
+	matchedExpr := "true"
+	caseJoinSQL := ""
+	if literalMatchedExpr != "" {
+		matchedExpr = literalMatchedExpr
+	} else if hasMatch {
+		matchedExpr = "(mc.case_id is not null)"
+		caseJoinSQL = " left join matched_cases mc on mc.case_id = c.id"
+	}
 
 	caseStruct := func(alias string) string {
 		if arrow {
@@ -678,7 +778,8 @@ func buildRunViewSQL(arrow bool) string {
 				metadata := ` + alias + `.metadata,
 				hasError := coalesce(cr.has_error, false),
 				toolCallCount := coalesce(cr.tool_call_count, 0)::bigint,
-				hasToolError := coalesce(cr.has_tool_error, false)
+				hasToolError := coalesce(cr.has_tool_error, false),
+				matched := ` + matchedExpr + `
 			)`
 		}
 		return `json_object(
@@ -691,7 +792,8 @@ func buildRunViewSQL(arrow bool) string {
 			'metadata', case when ` + alias + `.metadata is null then null else otel_value_json(` + alias + `.metadata) end,
 			'hasError', coalesce(cr.has_error, false),
 			'toolCallCount', coalesce(cr.tool_call_count, 0)::bigint,
-			'hasToolError', coalesce(cr.has_tool_error, false)
+			'hasToolError', coalesce(cr.has_tool_error, false),
+			'matched', ` + matchedExpr + `
 		)`
 	}
 
@@ -847,27 +949,18 @@ func buildRunViewSQL(arrow bool) string {
 		)`
 	}
 
-	sqlText := `with exp_header as materialized (
-		select * exclude(record_id, received_order, cases, results, grades)
-		from eval_records
-		where id = $1::uuid
-		qualify row_number() over(order by received_order desc) = 1
-	),
-	latest_result_records as materialized (
-		select record_id, received_order, r.id as result_id
-		from (
-			select record_id, received_order, unnest(results) as r
-			from eval_records
-			where id = $1::uuid
-		) raw_results
-		qualify row_number() over(partition by r.id order by received_order desc) = 1
-	),
+	caseTargetCol := ""
+	if hasMatch && literalMatchedExpr == "" {
+		caseTargetCol = `
+		       c.target,`
+	}
+	sqlText := `with ` + runViewHeaderAndCasesCTEs + `
 	exp_cases as materialized (
 		select c.id,
 		       c.source_case_id,
 		       c.ordinal,
 		       c.name,
-		       c.input,
+		       c.input,` + caseTargetCol + `
 		       c.metadata
 		from (
 			select received_order, unnest(cases) as c
@@ -1123,6 +1216,20 @@ func buildRunViewSQL(arrow bool) string {
 		cross join step_totals st
 	)`
 
+	if hasMatch && literalMatchedExpr == "" {
+		sqlText += ",\n\t" + runViewMatchSupportCTEs
+		if len(matchCTEs) > 0 {
+			sqlText += ",\n\t" + strings.Join(matchCTEs, ",\n\t")
+		}
+		sqlText += `,
+	matched_cases as materialized (
+		select c.id as case_id
+		from exp_header e
+		cross join exp_cases c
+		where (` + matchPredicate + `)
+	)`
+	}
+
 	if arrow {
 		return sqlText + `
 		select struct_pack(
@@ -1172,7 +1279,7 @@ func buildRunViewSQL(arrow bool) string {
 			else (select coalesce(list(metric_name order by ord asc), []) from summary_grader_order_rows)
 		end as graders,
 		(select coalesce(list(` + caseStruct("c") + ` order by c.ordinal asc nulls last, c.source_case_id asc nulls last, c.id::varchar asc), [])
-			from exp_cases c left join case_rollups cr on cr.case_id = c.id) as cases,
+			from exp_cases c left join case_rollups cr on cr.case_id = c.id` + caseJoinSQL + `) as cases,
 		(select coalesce(list(` + resultStruct("r") + ` order by r.case_id::varchar asc, r.repeat_index asc nulls first, r.ordinal asc nulls last, r.id::varchar asc), [])
 			from exp_results r left join step_rollups_by_result sr on sr.result_id = r.id) as results,
 		(select coalesce(list(` + gradeStruct("g") + ` order by g.received_order asc, g.grade_ord asc), [])
@@ -1245,7 +1352,7 @@ func buildRunViewSQL(arrow bool) string {
 			else coalesce((select to_json(list(metric_name order by ord asc)) from summary_grader_order_rows), json('[]'))
 		end,
 		'cases', coalesce((select to_json(list(` + caseStruct("c") + ` order by c.ordinal asc nulls last, c.source_case_id asc nulls last, c.id::varchar asc))
-			from exp_cases c left join case_rollups cr on cr.case_id = c.id), json('[]')),
+			from exp_cases c left join case_rollups cr on cr.case_id = c.id` + caseJoinSQL + `), json('[]')),
 		'results', coalesce((select to_json(list(` + resultStruct("r") + ` order by r.case_id::varchar asc, r.repeat_index asc nulls first, r.ordinal asc nulls last, r.id::varchar asc))
 			from exp_results r left join step_rollups_by_result sr on sr.result_id = r.id), json('[]')),
 		'grades', coalesce((select to_json(list(` + gradeStruct("g") + ` order by g.received_order asc, g.grade_ord asc))
@@ -1255,16 +1362,205 @@ func buildRunViewSQL(arrow bool) string {
 	from header_summary h`
 }
 
+func runViewCaseMatchSQL(caseFilterSQL string, matchCTEs []string, matchPredicate string) string {
+	sqlText := `with ` + runViewHeaderAndCasesCTEs + `
+	exp_cases as materialized (
+		select c.id,
+		       c.source_case_id,
+		       c.ordinal,
+		       c.name,
+		       c.input,
+		       c.target,
+		       c.metadata
+		from (
+			select received_order, unnest(cases) as c
+			from eval_records
+			where id = $1::uuid
+		) raw_cases
+		` + caseFilterSQL + `
+		qualify row_number() over(partition by c.id order by received_order desc) = 1
+	),
+	` + runViewMatchSupportCTEs
+	if len(matchCTEs) > 0 {
+		sqlText += ",\n\t" + strings.Join(matchCTEs, ",\n\t")
+	}
+	return sqlText + `
+	select c.id::varchar
+	from exp_header e
+	cross join exp_cases c
+	where (` + matchPredicate + `)`
+}
+
+func findMatchingRunViewCaseIDs(ctx context.Context, db *sql.DB, canonical string, searchTree *search.QueryNode) ([]string, int, error) {
+	if err := checkRunExists(ctx, db, canonical); err != nil {
+		return nil, 0, err
+	}
+	allCaseIDs, err := queryExperimentIDs(ctx, db, `select c.id::varchar
+		from (
+			select received_order, unnest(cases) as c
+			from eval_records
+			where id = $1::uuid
+		) raw_cases
+		qualify row_number() over(partition by c.id order by received_order desc) = 1`, []any{canonical})
+	if err != nil {
+		return nil, 0, err
+	}
+	if len(allCaseIDs) == 0 {
+		return nil, 0, nil
+	}
+
+	opts1 := searchindex.EvalCaseMatchOptions{
+		RunIDParam:     "$1::uuid",
+		Params:         []search.NamedParam{{Name: "run_id", Value: canonical}},
+		GradesTable:    "exp_all_grades",
+		CasesTable:     "exp_cases",
+		ResultsTable:   "exp_match_results",
+		StepVerifyMode: searchindex.StepVerifyScalarOnly,
+	}
+	ctes1, pred1, args1, err := searchindex.BuildEvalCaseMatchSQL(searchTree, evalSearchResolver(), opts1)
+	if err != nil {
+		if errors.Is(err, search.ErrInvalidQuery) {
+			return nil, 0, fmt.Errorf("%w: %w", ErrInvalidEvalQuery, err)
+		}
+		return nil, 0, err
+	}
+	matched, err := queryExperimentIDs(ctx, db, runViewCaseMatchSQL("", ctes1, pred1), args1)
+	if err != nil {
+		return nil, 0, err
+	}
+	unmatched := unmatchedExperimentIDs(allCaseIDs, matched)
+	if len(unmatched) == 0 {
+		return matched, len(allCaseIDs), nil
+	}
+
+	if searchindex.CanUseSplitCaseStepVerify(searchTree) {
+		opts2 := searchindex.EvalCaseMatchOptions{
+			RunIDParam:     "$1::uuid",
+			Params:         []search.NamedParam{{Name: "run_id", Value: canonical}, {Name: "case_ids", Value: unmatched}},
+			StepVerifyMode: searchindex.StepVerifyPayloadOnly,
+		}
+		_, pred2, args2, err := searchindex.BuildEvalCaseMatchSQL(searchTree, evalSearchResolver(), opts2)
+		if err != nil {
+			if errors.Is(err, search.ErrInvalidQuery) {
+				return nil, 0, fmt.Errorf("%w: %w", ErrInvalidEvalQuery, err)
+			}
+			return nil, 0, err
+		}
+		if pred2 != "false" {
+			payloadSQL := `select distinct s.case_id::varchar
+				from eval_step_rows s
+				join eval_step_payloads st
+				  on st.experiment_id = s.experiment_id and st.step_id = s.id
+				where s.experiment_id = $1::uuid
+				  and s.case_id in (select id from uuid_list($2))
+				  and (` + pred2 + `)`
+			payloadMatched, pErr := queryExperimentIDs(ctx, db, payloadSQL, args2)
+			if pErr != nil {
+				return nil, 0, pErr
+			}
+			matched = append(matched, payloadMatched...)
+			unmatched = unmatchedExperimentIDs(unmatched, payloadMatched)
+		}
+		if len(unmatched) == 0 || !searchindex.QueryHasMultiWordText(searchTree) {
+			return matched, len(allCaseIDs), nil
+		}
+	}
+
+	opts3 := searchindex.EvalCaseMatchOptions{
+		RunIDParam:     "$1::uuid",
+		Params:         []search.NamedParam{{Name: "run_id", Value: canonical}, {Name: "case_ids", Value: unmatched}},
+		GradesTable:    "exp_all_grades",
+		CasesTable:     "exp_cases",
+		ResultsTable:   "exp_match_results",
+		StepVerifyMode: searchindex.StepVerifyFull,
+	}
+	ctes3, pred3, args3, err := searchindex.BuildEvalCaseMatchSQL(searchTree, evalSearchResolver(), opts3)
+	if err != nil {
+		if errors.Is(err, search.ErrInvalidQuery) {
+			return nil, 0, fmt.Errorf("%w: %w", ErrInvalidEvalQuery, err)
+		}
+		return nil, 0, err
+	}
+	splitMatched, sErr := queryExperimentIDs(ctx, db, runViewCaseMatchSQL("where c.id in (select id from uuid_list($2))", ctes3, pred3), args3)
+	if sErr != nil {
+		return nil, 0, sErr
+	}
+	return append(matched, splitMatched...), len(allCaseIDs), nil
+}
+
+type runViewQueryPlan struct {
+	matchCTEs          []string
+	matchPredicate     string
+	literalMatchedExpr string
+	args               []any
+}
+
+func prepareRunViewPlan(ctx context.Context, db *sql.DB, canonical string, criteria any, checkExists bool) (runViewQueryPlan, error) {
+	baseParams := []search.NamedParam{{Name: "run_id", Value: canonical}}
+	if criteria == nil {
+		if checkExists {
+			if err := checkRunExists(ctx, db, canonical); err != nil {
+				return runViewQueryPlan{}, err
+			}
+		}
+		return runViewQueryPlan{literalMatchedExpr: "true", args: search.Arguments(baseParams)}, nil
+	}
+
+	searchTree, err := search.ParseQueryTree(criteria)
+	if err != nil {
+		return runViewQueryPlan{}, fmt.Errorf("%w: %w", ErrInvalidEvalQuery, err)
+	}
+	ctes, predSQL, args, err := searchindex.BuildEvalCaseMatchSQL(searchTree, evalSearchResolver(), searchindex.EvalCaseMatchOptions{
+		RunIDParam:   "$1::uuid",
+		Params:       baseParams,
+		GradesTable:  "exp_all_grades",
+		CasesTable:   "exp_cases",
+		ResultsTable: "exp_match_results",
+	})
+	if err != nil {
+		if errors.Is(err, search.ErrInvalidQuery) {
+			return runViewQueryPlan{}, fmt.Errorf("%w: %w", ErrInvalidEvalQuery, err)
+		}
+		return runViewQueryPlan{}, err
+	}
+
+	if searchindex.CanUseScalarCasePreVerify(searchTree) {
+		matched, totalCases, fErr := findMatchingRunViewCaseIDs(ctx, db, canonical, searchTree)
+		if fErr != nil {
+			return runViewQueryPlan{}, fErr
+		}
+		switch {
+		case totalCases == 0 || len(matched) == 0:
+			return runViewQueryPlan{literalMatchedExpr: "false", args: search.Arguments(baseParams)}, nil
+		case len(matched) == totalCases:
+			return runViewQueryPlan{literalMatchedExpr: "true", args: search.Arguments(baseParams)}, nil
+		default:
+			return runViewQueryPlan{
+				literalMatchedExpr: "c.id in (select id from uuid_list($2))",
+				args:               []any{canonical, matched},
+			}, nil
+		}
+	}
+
+	if checkExists {
+		if err := checkRunExists(ctx, db, canonical); err != nil {
+			return runViewQueryPlan{}, err
+		}
+	}
+	return runViewQueryPlan{matchCTEs: ctes, matchPredicate: predSQL, args: args}, nil
+}
+
 // GetRunViewArrow streams the lightweight middle-tree view for one Evals run as Arrow IPC.
-func GetRunViewArrow(ctx context.Context, db *sql.DB, runID string) (*arrowread.Result, error) {
+func GetRunViewArrow(ctx context.Context, db *sql.DB, runID string, criteria any) (*arrowread.Result, error) {
 	canonical, err := normalizeCanonicalUUID(runID, ErrInvalidRunID)
 	if err != nil {
 		return nil, err
 	}
-	if err := checkRunExists(ctx, db, canonical); err != nil {
+	plan, err := prepareRunViewPlan(ctx, db, canonical, criteria, true)
+	if err != nil {
 		return nil, err
 	}
-	result, err := arrowread.Read(ctx, db, buildRunViewSQL(true), canonical)
+	result, err := arrowread.Read(ctx, db, buildRunViewSQL(true, plan.matchCTEs, plan.matchPredicate, plan.literalMatchedExpr), plan.args...)
 	if err != nil {
 		return nil, err
 	}
@@ -1276,13 +1572,17 @@ func GetRunViewArrow(ctx context.Context, db *sql.DB, runID string) (*arrowread.
 }
 
 // GetRunViewJSON returns the lightweight middle-tree view for one Evals run as JSON bytes.
-func GetRunViewJSON(ctx context.Context, db *sql.DB, runID string) (json.RawMessage, error) {
+func GetRunViewJSON(ctx context.Context, db *sql.DB, runID string, criteria any) (json.RawMessage, error) {
 	canonical, err := normalizeCanonicalUUID(runID, ErrInvalidRunID)
 	if err != nil {
 		return nil, err
 	}
+	plan, err := prepareRunViewPlan(ctx, db, canonical, criteria, false)
+	if err != nil {
+		return nil, err
+	}
 	var raw []byte
-	err = db.QueryRowContext(ctx, buildRunViewSQL(false), canonical).Scan(&raw)
+	err = db.QueryRowContext(ctx, buildRunViewSQL(false, plan.matchCTEs, plan.matchPredicate, plan.literalMatchedExpr), plan.args...).Scan(&raw)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrRunNotFound
 	}

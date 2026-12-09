@@ -174,6 +174,8 @@ func ComputeTokenMeta(lowerToken string) TokenMeta {
 }
 
 // TokenPredicateSQL builds a search_tokens filter predicate for word using param.
+// Callers must bind strings.ToLower(word) as param so Go Unicode case-folding
+// matches ingested tokens without depending on SQL lower().
 func TokenPredicateSQL(word, param string) string {
 	lowerTerm := strings.ToLower(word)
 	if len(lowerTerm) == 0 {
@@ -181,7 +183,7 @@ func TokenPredicateSQL(word, param string) string {
 	}
 	if len(lowerTerm) < 3 {
 		meta := ComputeTokenMeta(lowerTerm)
-		return fmt.Sprintf("token_len = %d and token_hash = %d::ubigint and token = lower(%s)", meta.Len, meta.Hash, param)
+		return fmt.Sprintf("token_len = %d and token_hash = %d::ubigint and token = %s", meta.Len, meta.Hash, param)
 	}
 	sigs := SignatureMask(lowerTerm)
 	parts := make([]string, 0, 6)
@@ -193,7 +195,7 @@ func TokenPredicateSQL(word, param string) string {
 	}
 	parts = append(parts,
 		fmt.Sprintf("token_len >= %d", len(lowerTerm)),
-		"contains(token, lower("+param+"))",
+		"contains(token, "+param+")",
 	)
 	return strings.Join(parts, " and ")
 }

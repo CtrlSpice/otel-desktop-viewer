@@ -417,4 +417,89 @@ describe('arrow-evals decoders', () => {
       output: { kind: 'string', value: 'timeout' },
     })
   })
+
+  it('decodes case matched flags and normalizes non-finite float numbers to null', () => {
+    const table = evalRunViewTable({
+      run: {
+        id: '11111111-1111-1111-1111-111111111111',
+        evaluation: 'orca-bench-rca',
+        name: 'run-nan',
+        source: 'harbor',
+        observedTimestamp: 1_700_000_200_000_000_000n,
+        totalCost: Number.NaN,
+        caseCount: 2,
+        resultCount: 2,
+        passedCount: 1,
+        failedCount: 0,
+        hasPassRule: true,
+        hasError: false,
+        primaryMetricName: 'reward',
+        primaryMetricMean: Number.POSITIVE_INFINITY,
+        toolCallCount: 0,
+        hasToolError: false,
+      },
+      comparableRunIDs: [],
+      graders: ['reward'],
+      cases: [
+        {
+          id: 'case-matched',
+          ordinal: 0,
+          name: 'matched-case',
+          matched: true,
+          hasError: false,
+          toolCallCount: 0,
+          hasToolError: false,
+        },
+        {
+          id: 'case-unmatched',
+          ordinal: 1,
+          name: 'unmatched-case',
+          matched: false,
+          hasError: false,
+          toolCallCount: 0,
+          hasToolError: false,
+        },
+      ],
+      results: [
+        {
+          id: 'res-m',
+          caseID: 'case-matched',
+          cost: Number.POSITIVE_INFINITY,
+          hasError: false,
+          toolCallCount: 0,
+          hasToolError: false,
+        },
+      ],
+      grades: [
+        {
+          id: 'g-m',
+          resultID: 'res-m',
+          caseID: 'case-matched',
+          name: 'reward',
+          score: Number.NaN,
+          passed: null,
+        },
+      ],
+      steps: [
+        {
+          id: 'st-m',
+          resultID: 'res-m',
+          caseID: 'case-matched',
+          ordinal: 0,
+          hasError: false,
+          toolCallCount: 0,
+          cost: Number.NEGATIVE_INFINITY,
+        },
+      ],
+    })
+
+    const detail = evalRunView(ipcFrame(table))
+    expect(detail.cost).toBeNull()
+    expect(detail.primaryMetric?.meanScore).toBeNull()
+    expect(detail.cases[0]?.matched).toBe(true)
+    expect(detail.cases[1]?.matched).toBe(false)
+    expect(detail.cases[0]?.results[0]?.cost).toBeNull()
+    expect(detail.cases[0]?.results[0]?.grades[0]?.score).toBeNull()
+    expect(detail.cases[0]?.results[0]?.steps[0]?.cost).toBeNull()
+  })
 })

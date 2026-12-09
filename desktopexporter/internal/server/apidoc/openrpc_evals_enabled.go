@@ -87,6 +87,7 @@ func registerEvalRPCSchemas(schemas map[string]any) {
 		"hasError":      boolean,
 		"toolCallCount": integer,
 		"hasToolError":  boolean,
+		"matched":       boolean,
 	})
 	schemas["EvalViewResult"] = rpcRecord(map[string]any{
 		"id":                text,
@@ -329,7 +330,7 @@ func evalRPCSpecs() []rpcMethodSpec {
 			name:        "getEvalRunView",
 			result:      "EvalRunView",
 			summary:     "UI view: Read the lightweight case, result, and grade tree for one evaluation run.",
-			description: "Returns summary metadata, grader columns, comparable run IDs, and case/result rows with per-result stepCount without full case inputs, result outputs, grade explanations, or collapsed steps. Use getEvalCase and getEvalStep for steps and full detail.",
+			description: "Returns summary metadata, grader columns, comparable run IDs, and case/result rows with per-result stepCount without full case inputs, result outputs, grade explanations, or collapsed steps. Optional query sets matched per case while returning the full run tree. Use getEvalCase and getEvalStep for steps and full detail.",
 			required:    1,
 		},
 		{
@@ -343,7 +344,7 @@ func evalRPCSpecs() []rpcMethodSpec {
 			name:        "getEvalStep",
 			result:      "EvalStepResult",
 			summary:     "Read full step inputs, outputs, metadata, and metrics by step ID and optional run ID.",
-			description: "Supply runID when known. A stepID alone resolves unambiguously or lists matching run summaries.",
+			description: "Supply runID when known. Over JSON-RPC, an unambiguous stepID resolves to found or lists up to limit matching run summaries under ambiguous.",
 			required:    1,
 		},
 		{
@@ -377,7 +378,7 @@ func evalRPCParamDescriptor(spec rpcMethodSpec, name string) (map[string]any, st
 		return rpcArray(map[string]any{"type": "string"}), "Optional exact dataset filter. Matches any listed dataset.", true
 	case "limit":
 		if spec.name == "getEvalStep" {
-			return rpcSchemaRef("IntInput"), "Maximum summaries for an ambiguous step ID: 1 through 9223372036854775806. Omit or pass null for 25.", true
+			return rpcSchemaRef("IntInput"), "JSON-RPC only: maximum summaries for an ambiguous step ID (1 through 9223372036854775806). Omit or pass null for 25.", true
 		}
 		return rpcSchemaRef("IntInput"), "Positive int64. Omit or pass null for no limit.", true
 	case "sort":
@@ -410,7 +411,10 @@ func appendEvalRPCErrors(spec rpcMethodSpec, paramNames []string, methodErrors [
 	case "searchEvalRunSummaries":
 		methodErrors = append(methodErrors, map[string]any{"code": rpc.ErrCodeInvalidQuery, "message": "Invalid query"})
 	case "getEvalRunView":
-		methodErrors = append(methodErrors, map[string]any{"code": rpc.ErrCodeEvalRunNotFound, "message": "Evaluation run not found"})
+		methodErrors = append(methodErrors,
+			map[string]any{"code": rpc.ErrCodeInvalidQuery, "message": "Invalid query"},
+			map[string]any{"code": rpc.ErrCodeEvalRunNotFound, "message": "Evaluation run not found"},
+		)
 	case "getEvalCase":
 		methodErrors = append(methodErrors,
 			map[string]any{"code": rpc.ErrCodeEvalRunNotFound, "message": "Evaluation run not found"},

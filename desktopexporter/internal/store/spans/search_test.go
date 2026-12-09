@@ -948,3 +948,109 @@ func TestCatalogueAttributeAndServiceIdentityEquivalenceWithNative(t *testing.T)
 		})
 	}
 }
+
+func TestSpanAttributesCombinedWithEventAndUnicodeSearch(t *testing.T) {
+	t.Parallel()
+	s, ctx := storetest.New(t)
+	tr := ptrace.NewTraces()
+	rs := tr.ResourceSpans().AppendEmpty()
+	rs.Resource().Attributes().PutStr("service.name", "api")
+	ss := rs.ScopeSpans().AppendEmpty()
+
+	spMatch := ss.Spans().AppendEmpty()
+	spMatch.SetTraceID(pcommon.TraceID([16]byte{0x11, 1}))
+	spMatch.SetSpanID(pcommon.SpanID([8]byte{0, 0, 0, 0, 0, 0, 0, 1}))
+	spMatch.SetName("span-match")
+	spMatch.SetStartTimestamp(1000)
+	spMatch.SetEndTimestamp(2000)
+	spMatch.Attributes().PutStr("http.method", "GET")
+	spMatch.Attributes().PutStr("locale.note", "CAFÉ spécial")
+	spMatch.Events().AppendEmpty().SetName("exception")
+
+	spMissMethod := ss.Spans().AppendEmpty()
+	spMissMethod.SetTraceID(pcommon.TraceID([16]byte{0x22, 2}))
+	spMissMethod.SetSpanID(pcommon.SpanID([8]byte{0, 0, 0, 0, 0, 0, 0, 2}))
+	spMissMethod.SetName("span-post-exception")
+	spMissMethod.SetStartTimestamp(1000)
+	spMissMethod.SetEndTimestamp(2000)
+	spMissMethod.Attributes().PutStr("http.method", "POST")
+	spMissMethod.Events().AppendEmpty().SetName("exception")
+
+	spMissEvent := ss.Spans().AppendEmpty()
+	spMissEvent.SetTraceID(pcommon.TraceID([16]byte{0x33, 3}))
+	spMissEvent.SetSpanID(pcommon.SpanID([8]byte{0, 0, 0, 0, 0, 0, 0, 3}))
+	spMissEvent.SetName("span-get-ok")
+	spMissEvent.SetStartTimestamp(1000)
+	spMissEvent.SetEndTimestamp(2000)
+	spMissEvent.Attributes().PutStr("http.method", "GET")
+	spMissEvent.Events().AppendEmpty().SetName("ok")
+
+	require.NoError(t, s.WithConn(func(c driver.Conn) error { return spans.Ingest(ctx, c, tr) }))
+
+	combined := search.QueryNode{
+		Type: "group",
+		Group: &search.QueryGroup{
+			LogicalOperator: "AND",
+			Children: []search.QueryNode{
+				{Type: "condition", Query: &search.Query{
+					Field:         &search.FieldDefinition{Name: "http.method", SearchScope: "attribute", AttributeScope: "span", Type: "string"},
+					FieldOperator: "=",
+					Value:         "GET",
+				}},
+				{Type: "condition", Query: &search.Query{
+					Field:         &search.FieldDefinition{Name: "event.name", SearchScope: "field", Type: "string"},
+					FieldOperator: "=",
+					Value:         "exception",
+				}},
+			},
+		},
+	}
+
+	require.NoError(t, s.WithDBRead(func(db *sql.DB) error {
+		raw, err := spans.SearchTraceSummaries(ctx, db, store.BoundedTimeRange(0, 5000), &combined)
+		require.NoError(t, err)
+		var out []struct {
+			TraceID string `json:"traceID"`
+		}
+		require.NoError(t, json.Unmarshal(raw, &out))
+		require.Len(t, out, 1)
+		require.Equal(t, "11010000000000000000000000000000", out[0].TraceID)
+
+		cafeQuery := search.QueryNode{Type: "text", Query: &search.Query{FieldOperator: "CONTAINS", Value: "CAFÉ"}}
+		cafeRaw, err := spans.SearchTraceSummaries(ctx, db, store.BoundedTimeRange(0, 5000), &cafeQuery)
+		require.NoError(t, err)
+		out = nil
+		require.NoError(t, json.Unmarshal(cafeRaw, &out))
+		require.Len(t, out, 1)
+		require.Equal(t, "11010000000000000000000000000000", out[0].TraceID)
+
+		// Empty field name must fail cleanly with ErrInvalidTraceQuery instead of generating invalid SQL.
+		emptyField := search.QueryNode{Type: "condition", Query: &search.Query{
+			Field:         &search.FieldDefinition{Name: "", SearchScope: "field", Type: "string"},
+			FieldOperator: "=",
+			Value:         "x",
+		}}
+		_, err = spans.SearchTraceSummaries(ctx, db, store.BoundedTimeRange(0, 5000), &emptyField)
+		require.ErrorIs(t, err, spans.ErrInvalidTraceQuery)
+
+		// Invalid regular expression must fail cleanly with search.ErrInvalidQuery.
+		badRegex := search.QueryNode{Type: "condition", Query: &search.Query{
+			Field:         &search.FieldDefinition{Name: "name", SearchScope: "field", Type: "string"},
+			FieldOperator: "REGEXP",
+			Value:         "[unclosed",
+		}}
+		_, err = spans.SearchTraceSummaries(ctx, db, store.BoundedTimeRange(0, 5000), &badRegex)
+		require.ErrorIs(t, err, search.ErrInvalidQuery)
+
+		// LIKE metacharacters in CONTAINS must match literally rather than acting as wildcards.
+		pctMiss := search.QueryNode{Type: "condition", Query: &search.Query{
+			Field:         &search.FieldDefinition{Name: "name", SearchScope: "field", Type: "string"},
+			FieldOperator: "CONTAINS",
+			Value:         "span%match",
+		}}
+		pctRaw, err := spans.SearchTraceSummaries(ctx, db, store.BoundedTimeRange(0, 5000), &pctMiss)
+		require.NoError(t, err)
+		require.JSONEq(t, "[]", string(pctRaw))
+		return nil
+	}))
+}

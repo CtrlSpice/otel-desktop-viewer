@@ -28,6 +28,7 @@ import {
   resolveCompareSelection,
   serializeEvalComparisonJSON,
   sortCompareRows,
+  sortEvalCompareTreeCases,
 } from './eval-compare'
 
 function makeGrade(overrides: Partial<EvalGrade> = {}): EvalGrade {
@@ -1008,5 +1009,132 @@ describe('eval-compare pure comparison helpers', () => {
     expect(
       expandedRows.filter(r => r.kind === 'step' && r.depth === 3)
     ).toHaveLength(6)
+  })
+
+  it('classifies pass -> none transitions as regressed, keeps mixed-currency cost sorts incomparable, and supports colon IDs', () => {
+    const baseRun = makeRun({
+      id: 'run:base:1',
+      name: 'dup-run',
+      cases: [
+        makeCase({
+          id: 'suite:case:1',
+          sourceCaseID: 'suite:case:1',
+          name: 'pass-to-none',
+          results: [
+            makeResult({
+              id: 'res:base:1',
+              caseID: 'suite:case:1',
+              cost: 0.1,
+              costCurrency: 'USD',
+              steps: [
+                makeStep({
+                  id: 'step:b:1',
+                  ordinal: 0,
+                  kind: 'model',
+                  name: 'gpt-5',
+                }),
+              ],
+              grades: [makeGrade({ name: 'reward', passed: true, score: 1 })],
+            }),
+          ],
+        }),
+        makeCase({
+          id: 'suite:case:2',
+          sourceCaseID: 'suite:case:2',
+          name: 'all-pass-2',
+          results: [
+            makeResult({
+              id: 'res:base:2',
+              caseID: 'suite:case:2',
+              cost: 0.2,
+              costCurrency: 'USD',
+              grades: [makeGrade({ name: 'reward', passed: true, score: 1 })],
+            }),
+          ],
+        }),
+      ],
+    })
+    const candRun = makeRun({
+      id: 'run:cand:2',
+      name: 'dup-run',
+      cases: [
+        makeCase({
+          id: 'suite:case:1',
+          sourceCaseID: 'suite:case:1',
+          name: 'pass-to-none',
+          results: [
+            makeResult({
+              id: 'res:cand:1',
+              caseID: 'suite:case:1',
+              cost: 5,
+              costCurrency: 'EUR',
+              grades: [makeGrade({ name: 'reward', passed: null, score: 0 })],
+            }),
+          ],
+        }),
+        makeCase({
+          id: 'suite:case:2',
+          sourceCaseID: 'suite:case:2',
+          name: 'all-pass-2',
+          results: [
+            makeResult({
+              id: 'res:cand:2',
+              caseID: 'suite:case:2',
+              cost: 1,
+              costCurrency: 'EUR',
+              grades: [makeGrade({ name: 'reward', passed: true, score: 1 })],
+            }),
+          ],
+        }),
+      ],
+    })
+
+    const model = buildEvalComparison(baseRun, [candRun])
+    const passToNoneRow = model.rows.find(r => r.caseID === 'suite:case:1')!
+    expect(passToNoneRow).toBeDefined()
+    expect(compareCaseOutcomeCategory(passToNoneRow, model)).toBe('regressed')
+
+    // Cost diff sort treats mixed currencies (USD vs EUR) as incomparable and never orders +4.9 above +0.8 in either direction.
+    const sortedMixedDesc = sortEvalCompareTreeCases(
+      [model.rows[1]!, model.rows[0]!],
+      { key: 'cost', direction: 'desc' },
+      model
+    )
+    const sortedMixedAsc = sortEvalCompareTreeCases(
+      [model.rows[0]!, model.rows[1]!],
+      { key: 'cost', direction: 'asc' },
+      model
+    )
+    expect(sortedMixedDesc.map(r => r.caseID)).toEqual([
+      'suite:case:2',
+      'suite:case:1',
+    ])
+    expect(sortedMixedAsc.map(r => r.caseID)).toEqual([
+      'suite:case:1',
+      'suite:case:2',
+    ])
+
+    // Colon IDs in Depth-1/Depth-2 rows resolve without truncation and duplicate run names get disambiguated.
+    const rows = buildEvalCompareTreeRows(
+      model,
+      [passToNoneRow],
+      new Set(),
+      new Set(['run:suite%3Acase%3A1:run%3Abase%3A1']),
+      new Map()
+    )
+    const runRows = rows.filter(r => r.kind === 'run')
+    expect(new Set(runRows.map(r => r.label)).size).toBe(2)
+
+    const stepRow = rows.find(r => r.kind === 'step')!
+    expect(stepRow).toBeDefined()
+    const resolvedStep = resolveCompareSelection(model, stepRow.id)
+    expect(resolvedStep?.kind).toBe('detail')
+    if (
+      resolvedStep?.kind === 'detail' &&
+      resolvedStep.selection.kind === 'step'
+    ) {
+      expect(resolvedStep.selection.run.id).toBe('run:base:1')
+      expect(resolvedStep.selection.step.id).toBe('step:b:1')
+    }
   })
 })

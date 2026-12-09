@@ -11,7 +11,7 @@ export type EvalCurrencyMode =
   | { readonly kind: 'mixed' }
 
 export function formatEvalScore(score: number): string {
-  return score.toFixed(2)
+  return Number.isFinite(score) ? score.toFixed(2) : ''
 }
 
 export function evalCardDot(run: EvalRunSummary): EvalSemanticDot {
@@ -39,22 +39,30 @@ export function evalCardBadgeText(run: EvalRunSummary): string {
       ? ` ×${run.repeatCount}`
       : ''
 
+  if (
+    run.hasPassRule &&
+    run.caseCount === 0 &&
+    run.primaryMetric?.meanScore !== null &&
+    run.primaryMetric?.meanScore !== undefined &&
+    Number.isFinite(run.primaryMetric.meanScore)
+  ) {
+    const verdict = run.passedCount > 0 ? 'Pass' : 'Fail'
+    return `[${formatEvalScore(run.primaryMetric.meanScore)} (${verdict})]`
+  }
+
   if (run.hasPassRule) {
     if (run.caseCount > 0) {
       return `[${run.passedCount}/${run.caseCount} pass${repeatSuffix}]`
-    }
-    if (
-      run.primaryMetric?.meanScore !== null &&
-      run.primaryMetric?.meanScore !== undefined
-    ) {
-      const verdict = run.passedCount > 0 ? 'Pass' : 'Fail'
-      return `[${formatEvalScore(run.primaryMetric.meanScore)} (${verdict})]`
     }
     return `[${run.passedCount > 0 ? 'Pass' : 'Fail'}]`
   }
 
   const noun = run.caseCount === 1 ? 'case' : 'cases'
-  if (run.primaryMetric !== null && run.primaryMetric.meanScore !== null) {
+  if (
+    run.primaryMetric !== null &&
+    run.primaryMetric.meanScore !== null &&
+    Number.isFinite(run.primaryMetric.meanScore)
+  ) {
     const score = formatEvalScore(run.primaryMetric.meanScore)
     if (run.caseCount > 0) {
       return `[${score} ${run.primaryMetric.name} | ${run.caseCount} ${noun}${countRepeats}]`
@@ -89,12 +97,84 @@ export function evalRunDisplayName(run: Pick<EvalRunSummary, 'name'>): string {
   return run.name
 }
 
+type DisambiguatableRun = Pick<EvalRunSummary, 'id' | 'name'> &
+  Partial<Pick<EvalRunSummary, 'model' | 'agent' | 'promptVariant'>>
+
+function uniqueSuffixesByID(ids: readonly string[]): Map<string, string> {
+  const out = new Map<string, string>()
+  let prefixLen = 6
+  const maxLen = ids.reduce((m, id) => Math.max(m, id.length), 0)
+  while (prefixLen < maxLen) {
+    const slices = ids.map(id => (id.length <= 8 ? id : id.slice(0, prefixLen)))
+    if (new Set(slices).size === ids.length) {
+      for (let i = 0; i < ids.length; i++) {
+        out.set(ids[i]!, slices[i]!)
+      }
+      return out
+    }
+    prefixLen += 2
+  }
+  for (const id of ids) {
+    out.set(id, id)
+  }
+  return out
+}
+
 export function evalRunDisplayNames(
-  runs: readonly Pick<EvalRunSummary, 'id' | 'name'>[]
+  runs: readonly DisambiguatableRun[]
 ): Map<string, string> {
   const out = new Map<string, string>()
+  const groups = new Map<string, DisambiguatableRun[]>()
   for (const run of runs) {
-    out.set(run.id, run.name)
+    const key = `${run.name.trim()}\0${(run.model ?? '').trim()}`
+    const existing = groups.get(key)
+    if (existing) existing.push(run)
+    else groups.set(key, [run])
+  }
+
+  for (const group of groups.values()) {
+    if (group.length === 1) {
+      const only = group[0]!
+      out.set(only.id, only.name)
+      continue
+    }
+
+    const variants = group.map(r => r.promptVariant?.trim() ?? '')
+    if (variants.every(Boolean) && new Set(variants).size === group.length) {
+      for (let i = 0; i < group.length; i++) {
+        const r = group[i]!
+        out.set(r.id, `${r.name} (${variants[i]!})`)
+      }
+      continue
+    }
+
+    const agents = group.map(r => r.agent?.trim() ?? '')
+    if (agents.every(Boolean) && new Set(agents).size === group.length) {
+      for (let i = 0; i < group.length; i++) {
+        const r = group[i]!
+        out.set(r.id, `${r.name} (${agents[i]!})`)
+      }
+      continue
+    }
+
+    const combined = group.map((_r, i) => {
+      const parts = [variants[i]!, agents[i]!].filter(Boolean)
+      return parts.join(' · ')
+    })
+    if (combined.every(Boolean) && new Set(combined).size === group.length) {
+      for (let i = 0; i < group.length; i++) {
+        const r = group[i]!
+        out.set(r.id, `${r.name} (${combined[i]!})`)
+      }
+      continue
+    }
+
+    const idSuffixes = uniqueSuffixesByID(group.map(r => r.id))
+    for (let i = 0; i < group.length; i++) {
+      const r = group[i]!
+      const parts = [combined[i], idSuffixes.get(r.id) ?? r.id].filter(Boolean)
+      out.set(r.id, `${r.name} (${parts.join(' · ')})`)
+    }
   }
   return out
 }
@@ -136,7 +216,8 @@ function runPassRatio(run: EvalRunSummary): number | null {
   }
   if (
     run.primaryMetric?.meanScore !== null &&
-    run.primaryMetric?.meanScore !== undefined
+    run.primaryMetric?.meanScore !== undefined &&
+    Number.isFinite(run.primaryMetric.meanScore)
   ) {
     return run.primaryMetric.meanScore
   }
@@ -248,6 +329,7 @@ export function costColumnHeaderLabel(mode: EvalCurrencyMode): string {
 }
 
 function formatCostAmount(amount: number): string {
+  if (!Number.isFinite(amount)) return ''
   const abs = Math.abs(amount)
   if (abs > 0 && abs < 0.01) {
     return amount.toFixed(4).replace(/0+$/, '').replace(/\.$/, '.00')
@@ -260,8 +342,9 @@ export function formatEvalCost(
   rowCurrency: string | null,
   mode: EvalCurrencyMode
 ): string {
-  if (cost === null) return ''
+  if (cost === null || !Number.isFinite(cost)) return ''
   const num = formatCostAmount(cost)
+  if (!num) return ''
   if (mode.kind === 'single') {
     return mode.currency.toUpperCase() === 'USD' ? `$${num}` : num
   }

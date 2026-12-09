@@ -4,6 +4,7 @@ import (
 	"database/sql/driver"
 	"encoding/json"
 	"fmt"
+	"strconv"
 	"sync"
 
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/texttokens"
@@ -11,7 +12,16 @@ import (
 	"github.com/duckdb/duckdb-go/v2"
 )
 
+const (
+	maxTokenMaskCacheEntries = 256
+	maxTokenMaskSpecBytes    = 16 * 1024
+)
+
 type tokenMaskUDF struct {
+	config duckdb.ScalarFuncConfig
+}
+
+type goFloatTextUDF struct {
 	config duckdb.ScalarFuncConfig
 }
 
@@ -20,9 +30,47 @@ type tokenMaskScratch struct {
 	tokens []string
 }
 
+type boundedTokenMaskCache struct {
+	mu      sync.Mutex
+	order   []string
+	entries map[string][][]string
+}
+
+func (c *boundedTokenMaskCache) get(spec string) ([][]string, bool) {
+	c.mu.Lock()
+	terms, ok := c.entries[spec]
+	c.mu.Unlock()
+	return terms, ok
+}
+
+func (c *boundedTokenMaskCache) put(spec string, terms [][]string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if _, ok := c.entries[spec]; ok {
+		return
+	}
+	if len(c.entries) >= maxTokenMaskCacheEntries {
+		evict := c.order[0]
+		copy(c.order, c.order[1:])
+		c.order = c.order[:len(c.order)-1]
+		delete(c.entries, evict)
+	}
+	c.entries[spec] = terms
+	c.order = append(c.order, spec)
+}
+
+func (c *boundedTokenMaskCache) len() int {
+	c.mu.Lock()
+	n := len(c.entries)
+	c.mu.Unlock()
+	return n
+}
+
 var (
-	tokenMaskTermCache sync.Map // string -> [][]string
-	tokenMaskPool      = sync.Pool{
+	tokenMaskTermCache = boundedTokenMaskCache{
+		entries: make(map[string][][]string, maxTokenMaskCacheEntries),
+	}
+	tokenMaskPool = sync.Pool{
 		New: func() any {
 			return &tokenMaskScratch{seen: make(map[string]struct{}, 64)}
 		},
@@ -30,15 +78,34 @@ var (
 )
 
 func parseTokenMaskTerms(spec string) ([][]string, error) {
-	if cached, ok := tokenMaskTermCache.Load(spec); ok {
-		return cached.([][]string), nil
+	if len(spec) <= maxTokenMaskSpecBytes {
+		if cached, ok := tokenMaskTermCache.get(spec); ok {
+			return cached, nil
+		}
 	}
 	var terms [][]string
 	if err := json.Unmarshal([]byte(spec), &terms); err != nil {
 		return nil, fmt.Errorf("otel_token_mask invalid spec: %w", err)
 	}
-	tokenMaskTermCache.Store(spec, terms)
+	if len(spec) <= maxTokenMaskSpecBytes {
+		tokenMaskTermCache.put(spec, terms)
+	}
 	return terms, nil
+}
+
+func (f *goFloatTextUDF) Config() duckdb.ScalarFuncConfig { return f.config }
+
+func (f *goFloatTextUDF) Executor() duckdb.ScalarFuncExecutor {
+	return duckdb.ScalarFuncExecutor{RowExecutor: func(args []driver.Value) (any, error) {
+		if len(args) == 0 || args[0] == nil {
+			return nil, nil
+		}
+		v, ok := args[0].(float64)
+		if !ok {
+			return nil, fmt.Errorf("otel_go_float_text expected float64, got %T", args[0])
+		}
+		return strconv.FormatFloat(v, 'g', -1, 64), nil
+	}}
 }
 
 func variantPartsType(blob duckdb.TypeInfo) (duckdb.TypeInfo, error) {

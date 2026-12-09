@@ -377,6 +377,7 @@ func TestCORSHeaders(t *testing.T) {
 			// Even a simple text/plain request without preflight must be blocked on /rpc and mutating /api routes.
 			for _, tc := range []struct{ method, path, body string }{
 				{http.MethodPost, "/rpc", `{"jsonrpc":"2.0","id":1,"method":"clearTraces","params":[]}`},
+				{http.MethodPost, "/api/data/searchTraceSummaries", `[]`},
 				{http.MethodPost, "/api/databases", `{"name":"pwned"}`},
 				{http.MethodPut, "/api/databases/active", `{"name":"pwned"}`},
 				{http.MethodPut, "/api/settings", `{"browserPort":8001}`},
@@ -396,6 +397,7 @@ func TestCORSHeaders(t *testing.T) {
 	t.Run("blocks Sec-Fetch-Site cross-site without Origin", func(t *testing.T) {
 		for _, tc := range []struct{ method, path, body string }{
 			{http.MethodPost, "/rpc", `{"jsonrpc":"2.0","id":1,"method":"getStats","params":[]}`},
+			{http.MethodPost, "/api/data/searchTraceSummaries", `[]`},
 			{http.MethodPost, "/api/databases", `{"name":"pwned"}`},
 			{http.MethodPut, "/api/databases/active", `{"name":"pwned"}`},
 			{http.MethodPut, "/api/settings", `{"browserPort":8001}`},
@@ -409,6 +411,17 @@ func TestCORSHeaders(t *testing.T) {
 			postRes.Body.Close()
 			assert.Equal(t, http.StatusForbidden, postRes.StatusCode, "%s %s", tc.method, tc.path)
 		}
+	})
+
+	t.Run("allows loopback Origin on /api/data", func(t *testing.T) {
+		req, err := http.NewRequest(http.MethodPost, testServer.URL+"/api/data/searchTraceSummaries", strings.NewReader(`[null, null]`))
+		require.NoError(t, err)
+		req.Header.Set("Origin", "http://localhost:3001")
+		req.Header.Set("Content-Type", "application/json")
+		res, err := client.Do(req)
+		require.NoError(t, err)
+		defer res.Body.Close()
+		assert.Equal(t, http.StatusOK, res.StatusCode)
 	})
 }
 

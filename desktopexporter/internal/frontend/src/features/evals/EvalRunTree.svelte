@@ -40,9 +40,14 @@
     computeEvalRunFooterTotals,
     defaultEvalTreeSort,
     EMPTY_TEXT_CELL,
+    evalCaseRowID,
+    evalRepeatRowID,
     expandableLoopKeys,
     expandableTreeKeys,
+    graderHasPassRule,
     isFailedTestCase,
+    parseEvalCaseIDFromRowID,
+    parseEvalToggleKey,
     resultStepCount,
     sortEvalCases,
     type EvalFooterTotals,
@@ -57,6 +62,8 @@
 
   type Props = {
     run: EvalRunDetail
+    displayName?: string
+    hasActiveSearch?: boolean
     selectedRowID?: string | null
     runColor?: string
     onRequestCaseSteps?: (runID: string, caseID: string) => void
@@ -67,6 +74,8 @@
 
   let {
     run: incomingRun,
+    displayName: providedDisplayName,
+    hasActiveSearch = false,
     selectedRowID = $bindable<string | null>(null),
     runColor = 'var(--color-primary)',
     onRequestCaseSteps,
@@ -86,6 +95,7 @@
   let hostEl = $state<HTMLDivElement | null>(null)
   let userSort = $state<EvalTreeSort | null>(null)
   let lastRunID = $state<string | null>(null)
+  let lastHydrationRunRef: EvalRunDetail | null = null
   let caseFilter = $state<EvalCaseFilterMode>('all')
   let pendingExpandAllLoops = $state(false)
   let stepJumpSeq = 0
@@ -115,9 +125,29 @@
     )
   }
 
+  function isCaseExpandedForHydration(
+    tc: EvalRunDetail['cases'][number]
+  ): boolean {
+    if (tc.results.length > 1) {
+      return tc.results.some(
+        res =>
+          res.steps.length === 0 &&
+          resultStepCount(res) > 0 &&
+          !collapsedKeys.has(evalRepeatRowID(tc.id, res.id))
+      )
+    }
+    return (
+      tc.results.length === 1 &&
+      tc.results[0]!.steps.length === 0 &&
+      resultStepCount(tc.results[0]!) > 0 &&
+      !collapsedKeys.has(evalCaseRowID(tc.id))
+    )
+  }
+
   $effect.pre(() => {
     if (run.id !== lastRunID) {
       lastRunID = run.id
+      lastHydrationRunRef = run
       userSort = null
       caseFilter = 'all'
       pendingExpandAllLoops = false
@@ -129,11 +159,11 @@
         }
       } else {
         for (const tc of run.cases) {
-          const caseKey = `case:${tc.id}`
+          const caseKey = evalCaseRowID(tc.id)
           if (tc.results.length > 1) {
             for (const res of tc.results) {
               if (res.steps.length === 0 && resultStepCount(res) > 0) {
-                collapsedKeys.add(`${caseKey}:rep:${res.id}`)
+                collapsedKeys.add(evalRepeatRowID(tc.id, res.id))
               }
             }
           } else if (
@@ -150,7 +180,15 @@
         defaultEvalTreeSort(run),
         run.graders[0] ?? null
       )[0]
-      selectedRowID = firstCase ? `case:${firstCase.id}` : null
+      selectedRowID = firstCase ? evalCaseRowID(firstCase.id) : null
+    } else if (run !== lastHydrationRunRef) {
+      lastHydrationRunRef = run
+      const rehydrateIDs = run.cases
+        .filter(tc => isCaseExpandedForHydration(tc))
+        .map(tc => tc.id)
+      if (rehydrateIDs.length > 0) {
+        untrack(() => onExpandAllSteps?.(run.id, rehydrateIDs))
+      }
     }
   })
 
@@ -221,20 +259,31 @@
     sortEvalCases(run.cases, effectiveSort, primaryGraderName)
   )
 
+  let primaryHasPassRule = $derived(
+    primaryGraderName !== null &&
+      graderHasPassRule(run.cases, primaryGraderName, true)
+  )
+
+  let matchedCases = $derived(
+    hasActiveSearch
+      ? sortedCases.filter(tc => tc.matched !== false)
+      : sortedCases
+  )
+
   let failedCaseIDs = $derived(
-    sortedCases.flatMap(tc =>
-      isFailedTestCase(tc, primaryGraderName) ? [tc.id] : []
+    matchedCases.flatMap(tc =>
+      isFailedTestCase(tc, primaryGraderName, primaryHasPassRule) ? [tc.id] : []
     )
   )
   let failedCaseSet = $derived(new Set(failedCaseIDs))
 
   let retryLoopCaseIDs = $derived(
-    sortedCases.flatMap(tc => (caseHasRetryLoop(tc) ? [tc.id] : []))
+    matchedCases.flatMap(tc => (caseHasRetryLoop(tc) ? [tc.id] : []))
   )
   let retryLoopCaseSet = $derived(new Set(retryLoopCaseIDs))
 
   let unhydratedLoopCandidateIDs = $derived(
-    sortedCases.flatMap(tc =>
+    matchedCases.flatMap(tc =>
       caseCouldHaveRetryLoop(tc) &&
       !retryLoopCaseSet.has(tc.id) &&
       tc.results.some(res => res.steps.length === 0)
@@ -251,12 +300,12 @@
 
   let visibleCases = $derived.by(() => {
     if (caseFilter === 'failed') {
-      return sortedCases.filter(tc => failedCaseSet.has(tc.id))
+      return matchedCases.filter(tc => failedCaseSet.has(tc.id))
     }
     if (caseFilter === 'loops') {
-      return sortedCases.filter(tc => retryLoopCaseSet.has(tc.id))
+      return matchedCases.filter(tc => retryLoopCaseSet.has(tc.id))
     }
-    return sortedCases
+    return matchedCases
   })
   let visibleCaseSet = $derived(new Set(visibleCases.map(tc => tc.id)))
 
@@ -269,6 +318,27 @@
       currencyMode
     )
   )
+
+  $effect.pre(() => {
+    if (rows.length === 0) {
+      if (selectedRowID !== null) selectedRowID = null
+      return
+    }
+    if (selectedRowID !== null && rows.some(r => r.id === selectedRowID)) {
+      return
+    }
+    const selCaseID = parseEvalCaseIDFromRowID(selectedRowID)
+    const fallbackRow =
+      (selCaseID !== null
+        ? (rows.find(
+            r =>
+              (r.kind === 'repeat' || r.kind === 'case') &&
+              r.caseID === selCaseID &&
+              selectedRowID?.startsWith(`${r.id}:`)
+          ) ?? rows.find(r => r.kind === 'case' && r.caseID === selCaseID))
+        : undefined) ?? rows[0]!
+    selectedRowID = fallbackRow.id
+  })
 
   let anyCaseHasChildren = $derived(
     rows.some(row => row.depth === 0 && row.tree.childrenCount > 0)
@@ -283,9 +353,11 @@
     ).length
   )
 
-  let expandableKeys = $derived(expandableTreeKeys(run))
+  let expandableKeys = $derived(
+    expandableTreeKeys({ ...run, cases: matchedCases })
+  )
   let totals = $derived.by<EvalFooterTotals>(() => {
-    if (caseFilter !== 'all') {
+    if (hasActiveSearch || caseFilter !== 'all') {
       if (visibleCases.length === 0 && run.cases.length > 0) {
         return {
           caseCount: 0,
@@ -309,22 +381,19 @@
   })
 
   let headerSubmeta = $derived(evalHeaderSubmeta(run))
-  let displayName = $derived(evalRunDisplayName(run))
+  let displayName = $derived(providedDisplayName ?? evalRunDisplayName(run))
 
   let selectedCaseID = $derived.by<string | null>(() => {
     if (!selectedRowID) return null
     const matchedRow = rows.find(row => row.id === selectedRowID)
     if (matchedRow) return matchedRow.caseID
-    if (selectedRowID.startsWith('case:')) {
-      return selectedRowID.slice(5).split(':')[0] ?? null
-    }
-    return null
+    return parseEvalCaseIDFromRowID(selectedRowID)
   })
 
   let selectedCaseOrderIndex = $derived(
     selectedCaseID === null
       ? -1
-      : sortedCases.findIndex(tc => tc.id === selectedCaseID)
+      : matchedCases.findIndex(tc => tc.id === selectedCaseID)
   )
 
   let selectedFailureIndex = $derived(
@@ -333,7 +402,7 @@
 
   let previousFailedCaseID = $derived.by<string | null>(() => {
     if (selectedCaseOrderIndex <= 0) return null
-    const prior = sortedCases
+    const prior = matchedCases
       .slice(0, selectedCaseOrderIndex)
       .findLast(tc => failedCaseSet.has(tc.id))
     return prior?.id ?? null
@@ -342,7 +411,7 @@
   let nextFailedCaseID = $derived.by<string | null>(() => {
     const startIndex =
       selectedCaseOrderIndex < 0 ? 0 : selectedCaseOrderIndex + 1
-    const next = sortedCases
+    const next = matchedCases
       .slice(startIndex)
       .find(tc => failedCaseSet.has(tc.id))
     return next?.id ?? null
@@ -374,7 +443,8 @@
   }
 
   function toggleCollapse(key: string) {
-    if (key.includes(':loop:')) {
+    const parsed = parseEvalToggleKey(key)
+    if (parsed?.kind === 'loop') {
       pendingExpandAllLoops = false
       if (expandedLoopKeys.has(key)) {
         expandedLoopKeys.delete(key)
@@ -385,13 +455,8 @@
     }
     if (collapsedKeys.has(key)) {
       collapsedKeys.delete(key)
-      if (key.startsWith('case:')) {
-        const body = key.slice(5)
-        const repIdx = body.indexOf(':rep:')
-        const caseID = repIdx === -1 ? body : body.slice(0, repIdx)
-        if (caseID && caseNeedsStepHydration(caseID)) {
-          onRequestCaseSteps?.(run.id, caseID)
-        }
+      if (parsed?.caseID && caseNeedsStepHydration(parsed.caseID)) {
+        onRequestCaseSteps?.(run.id, parsed.caseID)
       }
     } else {
       collapsedKeys.add(key)
@@ -410,10 +475,10 @@
       return
     }
     pendingExpandAllLoops = true
-    for (const key of expandableLoopKeys(run.cases)) {
+    for (const key of expandableLoopKeys(matchedCases)) {
       expandedLoopKeys.add(key)
     }
-    const missingCaseIDs = sortedCases
+    const missingCaseIDs = matchedCases
       .filter(tc => caseNeedsStepHydration(tc.id))
       .map(tc => tc.id)
     if (missingCaseIDs.length > 0) {
@@ -421,11 +486,56 @@
     }
   }
 
+  async function focusRowByID(rowID: string) {
+    await tick()
+    const tr = hostEl?.querySelector<HTMLElement>(
+      `tr[data-eval-row-id="${escapeForSelector(rowID)}"]`
+    )
+    tr?.focus({ preventScroll: true })
+  }
+
+  function handleRowKeydown(event: KeyboardEvent, row: EvalTreeRow) {
+    if (event.target !== event.currentTarget) return
+    if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return
+    if (event.key === 'ArrowRight') {
+      if (row.toggleKey && row.subtreeCollapsed) {
+        event.preventDefault()
+        toggleCollapse(row.toggleKey)
+      } else if (row.toggleKey && !row.subtreeCollapsed) {
+        const idx = rows.indexOf(row)
+        const next = rows[idx + 1]
+        if (next && next.depth > row.depth) {
+          event.preventDefault()
+          selectedRowID = next.id
+          void focusRowByID(next.id)
+        }
+      }
+      return
+    }
+    if (event.key === 'ArrowLeft') {
+      if (row.toggleKey && !row.subtreeCollapsed) {
+        event.preventDefault()
+        toggleCollapse(row.toggleKey)
+      } else if (row.depth > 0) {
+        const idx = rows.indexOf(row)
+        for (let i = idx - 1; i >= 0; i--) {
+          if (rows[i]!.depth < row.depth) {
+            event.preventDefault()
+            const parent = rows[i]!
+            selectedRowID = parent.id
+            void focusRowByID(parent.id)
+            break
+          }
+        }
+      }
+    }
+  }
+
   async function selectCaseAndReveal(caseID: string) {
     if (!visibleCaseSet.has(caseID)) {
       caseFilter = 'all'
     }
-    const rowID = `case:${caseID}`
+    const rowID = evalCaseRowID(caseID)
     selectedRowID = rowID
     await tick()
     const tr = hostEl?.querySelector<HTMLElement>(
@@ -568,7 +678,6 @@
           <FieldGroup label="Case filter" bare>
             <div class="filter-options">
               <FilterOption
-                label="All cases"
                 selected={caseFilter === 'all'}
                 onclick={() => {
                   caseFilter = 'all'
@@ -577,11 +686,10 @@
               >
                 <span>All cases</span>
                 <span class="tabular-nums text-subtle">
-                  [{run.cases.length}]
+                  [{matchedCases.length}]
                 </span>
               </FilterOption>
               <FilterOption
-                label="Failed cases"
                 selected={caseFilter === 'failed'}
                 onclick={() => {
                   caseFilter = 'failed'
@@ -594,7 +702,6 @@
                 </span>
               </FilterOption>
               <FilterOption
-                label="Retry loops"
                 selected={caseFilter === 'loops'}
                 onclick={() => {
                   ensureLoopCandidatesHydrated()
@@ -729,14 +836,17 @@
             class="table-row item-state"
             class:table-row--selected={selectedRowID === row.id}
             aria-selected={selectedRowID === row.id}
+            aria-expanded={toggleKey ? !row.subtreeCollapsed : undefined}
             data-eval-row-id={row.id}
             data-selectable-row
+            use:floatingTooltip={row.tooltip}
             use:selectableTableRow={{
               selected: selectedRowID === row.id,
               onSelect: () => {
                 selectedRowID = row.id
               },
             }}
+            onkeydown={event => handleRowKeydown(event, row)}
           >
             <td class="table-cell eval-run-tree__tree-cell">
               <TreeRowIdentity
@@ -751,10 +861,7 @@
                   : undefined}
                 titleClass="flex items-center overflow-hidden"
               >
-                <span
-                  class="flex min-w-0 flex-1 items-center overflow-hidden"
-                  use:floatingTooltip={row.tooltip}
-                >
+                <span class="flex min-w-0 flex-1 items-center overflow-hidden">
                   <span
                     class="min-w-0 truncate text-base-content"
                     class:eval-run-tree__loop-label={row.kind === 'loop'}
@@ -795,6 +902,7 @@
                       maxSteps={bar.maxSteps}
                       steps={bar.steps}
                       {runColor}
+                      groupLabel={`Steps for ${row.label}`}
                       onSelectSlot={slot => {
                         selectedRowID = row.id
                         if (caseNeedsStepHydration(bar.caseID)) {
@@ -847,7 +955,9 @@
               colspan={1 + activeColumns.length}
               class="p-6 text-sm text-subtle"
             >
-              No test cases match the current filter.
+              {hasActiveSearch && matchedCases.length === 0
+                ? 'No test cases match the current search.'
+                : 'No test cases match the current filter.'}
             </td>
           </tr>
         {/each}

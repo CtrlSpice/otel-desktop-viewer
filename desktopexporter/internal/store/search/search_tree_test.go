@@ -138,7 +138,7 @@ func TestBuildOperatorCondition(t *testing.T) {
 			expression:     "Name",
 			operator:       "CONTAINS",
 			value:          "test",
-			expectedSQL:    "Name like $3",
+			expectedSQL:    `Name like $3 escape '\'`,
 			expectedParams: []NamedParam{{"value_2", "%test%"}},
 		},
 		{
@@ -146,7 +146,7 @@ func TestBuildOperatorCondition(t *testing.T) {
 			expression:     "Name",
 			operator:       "^",
 			value:          "test",
-			expectedSQL:    "Name like $3",
+			expectedSQL:    `Name like $3 escape '\'`,
 			expectedParams: []NamedParam{{"value_2", "test%"}},
 		},
 		{
@@ -154,7 +154,7 @@ func TestBuildOperatorCondition(t *testing.T) {
 			expression:     "Name",
 			operator:       "$",
 			value:          "span",
-			expectedSQL:    "Name like $3",
+			expectedSQL:    `Name like $3 escape '\'`,
 			expectedParams: []NamedParam{{"value_2", "%span"}},
 		},
 		{
@@ -162,8 +162,16 @@ func TestBuildOperatorCondition(t *testing.T) {
 			expression:     "Name",
 			operator:       "NOT CONTAINS",
 			value:          "test",
-			expectedSQL:    "Name not like $3",
+			expectedSQL:    `Name not like $3 escape '\'`,
 			expectedParams: []NamedParam{{"value_2", "%test%"}},
+		},
+		{
+			name:           "contains escapes LIKE wildcards and backslash",
+			expression:     "Name",
+			operator:       "CONTAINS",
+			value:          `100%_a\b`,
+			expectedSQL:    `Name like $3 escape '\'`,
+			expectedParams: []NamedParam{{"value_2", `%100\%\_a\\b%`}},
 		},
 		{
 			name:           "IN operator",
@@ -263,6 +271,20 @@ func TestBuildOperatorCondition(t *testing.T) {
 			wantErr:    true,
 		},
 		{
+			name:       "invalid REGEXP rejects as invalid query",
+			expression: "Name",
+			operator:   "REGEXP",
+			value:      "[unclosed",
+			wantErr:    true,
+		},
+		{
+			name:       "invalid NOT REGEXP rejects as invalid query",
+			expression: "Name",
+			operator:   "NOT REGEXP",
+			value:      "(unclosed",
+			wantErr:    true,
+		},
+		{
 			name:           "placeholder expression equality",
 			expression:     "s.SearchText {COND}",
 			operator:       "=",
@@ -275,7 +297,7 @@ func TestBuildOperatorCondition(t *testing.T) {
 			expression:     "s.SearchText {COND}",
 			operator:       "CONTAINS",
 			value:          "test",
-			expectedSQL:    "s.SearchText like $3",
+			expectedSQL:    `s.SearchText like $3 escape '\'`,
 			expectedParams: []NamedParam{{"value_2", "%test%"}},
 		},
 		{
@@ -804,7 +826,7 @@ func TestBuildSearchSQL_GlobalORs(t *testing.T) {
 	timeCondition, timeParams := TimePredicate("StartTime", &start, &end)
 	_, where, args, err := BuildSearchSQL(query, mapper, timeCondition, timeParams)
 	require.NoError(t, err)
-	assert.Contains(t, where, "SearchText like $3 or Name like $4")
+	assert.Contains(t, where, `SearchText like $3 escape '\' or Name like $4 escape '\'`)
 	assert.Contains(t, args, "%test%")
 }
 
@@ -893,4 +915,28 @@ func TestTimePredicateShapes(t *testing.T) {
 			assert.Equal(t, tc.wantArgs, gotArgs)
 		})
 	}
+}
+
+func TestValidateQueryTreeDepthAndNodeCaps(t *testing.T) {
+	// Depth 33 exceeds MaxQueryTreeDepth (32).
+	deep := QueryNode{Type: "text", Query: &Query{FieldOperator: "CONTAINS", Value: "leaf"}}
+	for range MaxQueryTreeDepth {
+		deep = QueryNode{
+			Type:  "group",
+			Group: &QueryGroup{LogicalOperator: "AND", Children: []QueryNode{deep}},
+		}
+	}
+	err := ValidateQueryTree(&deep)
+	require.ErrorIs(t, err, ErrInvalidQuery)
+
+	// Flat group with >128 leaves exceeds MaxQueryTreeNodes (128).
+	wide := QueryNode{
+		Type:  "group",
+		Group: &QueryGroup{LogicalOperator: "OR", Children: make([]QueryNode, MaxQueryTreeNodes)},
+	}
+	for i := range wide.Group.Children {
+		wide.Group.Children[i] = QueryNode{Type: "text", Query: &Query{FieldOperator: "CONTAINS", Value: "x"}}
+	}
+	err = ValidateQueryTree(&wide)
+	require.ErrorIs(t, err, ErrInvalidQuery)
 }

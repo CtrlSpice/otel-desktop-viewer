@@ -879,33 +879,33 @@ describe('EvalCompareTree', () => {
     const popover = screen.getByRole('group', { name: 'Outcomes options' })
     expect(within(popover).getByText('Outcomes')).toBeVisible()
     expect(
-      within(popover).getByRole('button', { name: 'Outcome Regressed' })
+      within(popover).getByRole('button', { name: 'Outcome Regressed [1]' })
         .textContent
     ).toContain('[1]')
     expect(
-      within(popover).getByRole('button', { name: 'Outcome Improved' })
+      within(popover).getByRole('button', { name: 'Outcome Improved [1]' })
         .textContent
     ).toContain('[1]')
     expect(
-      within(popover).getByRole('button', { name: 'Outcome All failed' })
+      within(popover).getByRole('button', { name: 'Outcome All failed [1]' })
         .textContent
     ).toContain('[1]')
     expect(
-      within(popover).getByRole('button', { name: 'Outcome All passed' })
+      within(popover).getByRole('button', { name: 'Outcome All passed [1]' })
         .textContent
     ).toContain('[1]')
 
     await fireEvent.click(
-      within(popover).getByRole('button', { name: 'Outcome Regressed' })
+      within(popover).getByRole('button', { name: 'Outcome Regressed [1]' })
     )
     await fireEvent.click(
-      within(popover).getByRole('button', { name: 'Outcome Improved' })
+      within(popover).getByRole('button', { name: 'Outcome Improved [1]' })
     )
     await fireEvent.click(
       within(popover).getByRole('button', { name: 'Apply' })
     )
 
-    expect(outcomesBtn.textContent).toContain('[2]')
+    expect(outcomesBtn).toHaveAccessibleName('Outcomes [2]')
     const grid = screen.getByRole('grid', { name: 'Evaluation run comparison' })
     expect(
       grid.querySelector('tr[data-eval-compare-row-id="case:c-regressed"]')
@@ -956,7 +956,7 @@ describe('EvalCompareTree', () => {
     ).toHaveLength(6)
 
     // Clear + Apply restores all 4 cases
-    await fireEvent.click(outcomesBtn)
+    await fireEvent.click(screen.getByRole('button', { name: 'Outcomes [2]' }))
     await fireEvent.click(
       within(popover).getByRole('button', { name: 'Clear outcomes filter' })
     )
@@ -966,5 +966,156 @@ describe('EvalCompareTree', () => {
     expect(
       grid.querySelector('tr[data-eval-compare-row-id="case:c-all-pass"]')
     ).not.toBeNull()
+  })
+
+  it('surfaces compareErrors with Retry and Uncheck actions, filters by matched when searching, and supports tree keyboard nav with tabindex="0"', async () => {
+    const baseRun = makeRun('run:base', 'sonnet', [
+      makeCase({
+        id: 'suite:case:1',
+        name: 'matched-case',
+        matched: true,
+        results: [
+          makeResult({
+            id: 'res:1',
+            caseID: 'suite:case:1',
+            steps: [
+              makeStep({
+                id: 'step:1',
+                ordinal: 0,
+                kind: 'tool',
+                name: 'grep',
+              }),
+            ],
+            grades: [makeGrade({ name: 'reward', passed: true, score: 1 })],
+          }),
+        ],
+      }),
+      makeCase({
+        id: 'suite:case:2',
+        name: 'unmatched-case',
+        matched: false,
+        results: [
+          makeResult({
+            id: 'res:2',
+            caseID: 'suite:case:2',
+            grades: [makeGrade({ name: 'reward', passed: false, score: 0 })],
+          }),
+        ],
+      }),
+    ])
+    const targetRun = makeRun('run:target', 'gpt-5', [
+      makeCase({
+        id: 'suite:case:1',
+        name: 'matched-case',
+        matched: true,
+        results: [
+          makeResult({
+            id: 'res:t1',
+            caseID: 'suite:case:1',
+            steps: [
+              makeStep({
+                id: 'step:t1',
+                ordinal: 0,
+                kind: 'tool',
+                name: 'cat',
+              }),
+            ],
+            grades: [makeGrade({ name: 'reward', passed: true, score: 1 })],
+          }),
+        ],
+      }),
+      makeCase({
+        id: 'suite:case:2',
+        name: 'unmatched-case',
+        matched: false,
+      }),
+    ])
+    const onRetryCompareRun = vi.fn()
+    const onRemoveCompareRun = vi.fn()
+
+    renderWithContexts(EvalCompareTree, {
+      baseRun,
+      targetRuns: [targetRun],
+      runColors: new Map([
+        ['run:base', '#68a5d5'],
+        ['run:target', '#bcd943'],
+      ]),
+      hasActiveSearch: true,
+      compareErrors: [
+        {
+          runID: 'run:failed',
+          label: 'broken-run',
+          error: 'Could not load compared evaluation run.',
+        },
+      ],
+      onRetryCompareRun,
+      onRemoveCompareRun,
+    })
+
+    const alert = screen.getByRole('alert')
+    expect(alert.textContent).toContain(
+      'broken-run: Could not load compared evaluation run.'
+    )
+    await fireEvent.click(
+      within(alert).getByRole('button', { name: 'Retry broken-run' })
+    )
+    expect(onRetryCompareRun).toHaveBeenCalledWith('run:failed')
+    await fireEvent.click(
+      within(alert).getByRole('button', { name: 'Uncheck broken-run' })
+    )
+    expect(onRemoveCompareRun).toHaveBeenCalledWith('run:failed')
+
+    const grid = screen.getByRole('grid', {
+      name: 'Evaluation run comparison',
+    })
+    expect(
+      grid.querySelector('tr[data-eval-compare-row-id="case:suite%3Acase%3A1"]')
+    ).not.toBeNull()
+    expect(
+      grid.querySelector('tr[data-eval-compare-row-id="case:suite%3Acase%3A2"]')
+    ).toBeNull()
+
+    // Expand via ArrowRight, step via ArrowRight into run child, expand run steps, select child step, then collapse via tree toggle.
+    const caseRow = grid.querySelector(
+      'tr[data-eval-compare-row-id="case:suite%3Acase%3A1"]'
+    ) as HTMLElement
+    expect(caseRow).toHaveAttribute('aria-expanded', 'true')
+    expect(caseRow).toHaveAttribute('tabindex', '0')
+
+    // ArrowLeft collapses case row cleanly.
+    caseRow.focus()
+    await fireEvent.keyDown(caseRow, { key: 'ArrowLeft' })
+    expect(caseRow).toHaveAttribute('aria-expanded', 'false')
+
+    // ArrowRight re-expands case row.
+    await fireEvent.keyDown(caseRow, { key: 'ArrowRight' })
+    expect(caseRow).toHaveAttribute('aria-expanded', 'true')
+
+    const targetRunRow = grid.querySelector(
+      'tr[data-eval-compare-row-id="run:suite%3Acase%3A1:run%3Atarget"]'
+    ) as HTMLElement
+    await fireEvent.click(targetRunRow)
+    expect(targetRunRow).toHaveAttribute('aria-expanded', 'false')
+    targetRunRow.focus()
+    await fireEvent.keyDown(targetRunRow, { key: 'ArrowRight' })
+    expect(targetRunRow).toHaveAttribute('aria-expanded', 'true')
+
+    const stepRow = grid.querySelector(
+      'tr[data-eval-compare-row-id="run:suite%3Acase%3A1:run%3Atarget:res:res%3At1:step:step%3At1"]'
+    ) as HTMLElement
+    await fireEvent.click(stepRow)
+    expect(stepRow).toHaveAttribute('tabindex', '0')
+
+    // ArrowLeft on leaf step moves selection & focus up to parent run row; collapsing keeps tabindex="0" on visible ancestor!
+    stepRow.focus()
+    await fireEvent.keyDown(stepRow, { key: 'ArrowLeft' })
+    expect(targetRunRow).toHaveAttribute('tabindex', '0')
+    expect(targetRunRow).toHaveFocus()
+
+    await fireEvent.keyDown(caseRow, { key: 'ArrowLeft' })
+    expect(caseRow).toHaveAttribute('aria-expanded', 'false')
+    expect(
+      grid.querySelectorAll('tr[data-selectable-row][tabindex="0"]')
+    ).toHaveLength(1)
   })
 })

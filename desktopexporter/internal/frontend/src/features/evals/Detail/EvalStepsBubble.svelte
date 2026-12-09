@@ -5,6 +5,7 @@
     readonly runID: string
     readonly caseID: string
     readonly compareCaseID?: string
+    readonly resultID?: string | null
     readonly groupKey: string
     readonly name: string
     readonly modelLabel: string | null
@@ -55,6 +56,7 @@
     hydratedStepPayloads?: ReadonlyMap<string, EvalStepDetail>
     onRequestStepDetail?: (runID: string, stepID: string) => void
     onSelectedStepChange?: (step: SelectedBubbleStep | null) => void
+    onJumpApplied?: (jump: EvalStepJumpRequest) => void
   }
 
   let {
@@ -64,6 +66,7 @@
     hydratedStepPayloads,
     onRequestStepDetail,
     onSelectedStepChange,
+    onJumpApplied,
   }: Props = $props()
 
   let rootEl = $state<HTMLDivElement | null>(null)
@@ -133,7 +136,9 @@
   }
 
   function resolveStep(group: EvalStepsBubbleGroup, step: EvalStep): EvalStep {
-    const detail = hydratedStepPayloads?.get(`${group.runID}:${step.id}`)
+    const detail = hydratedStepPayloads?.get(
+      `${encodeURIComponent(group.runID)}:${encodeURIComponent(step.id)}`
+    )
     if (!detail) return step
     return detail.step
   }
@@ -179,8 +184,10 @@
   }
 
   $effect.pre(() => {
+    const hasLoadedSteps = groups.some(g => g.steps.length > 0)
     if (resetKey !== lastResetKey) {
       lastResetKey = resetKey
+      pendingJump = null
       userFilterMode = 'auto'
       selectedGroupKey = null
       selectedLocalIndex = null
@@ -188,9 +195,13 @@
       expandedGroupKeys.clear()
       untrack(() => {
         onSelectedStepChange?.(null)
-        ensureDefaultExpandedGroup()
+        if (hasLoadedSteps) ensureDefaultExpandedGroup()
       })
-    } else if (!userToggledGroups && expandedGroupKeys.size === 0) {
+    } else if (
+      hasLoadedSteps &&
+      !userToggledGroups &&
+      expandedGroupKeys.size === 0
+    ) {
       untrack(() => ensureDefaultExpandedGroup())
     }
   })
@@ -202,13 +213,16 @@
       g => g.caseID === jump.caseID || g.compareCaseID === jump.caseID
     )
     if (matchingCase.length === 0) return undefined
+    const runMatches = matchingCase.filter(g => g.runID === jump.runID)
+    if (runMatches.length === 0) return undefined
     if (jump.resultID) {
-      const suffixMatch = matchingCase.find(
-        g => g.runID === jump.runID && g.groupKey.endsWith(`:${jump.resultID}`)
+      const exactResultMatch = runMatches.find(
+        g => g.resultID === jump.resultID
       )
-      if (suffixMatch) return suffixMatch
+      if (exactResultMatch) return exactResultMatch
+      if (runMatches.length > 1) return undefined
     }
-    return matchingCase.find(g => g.runID === jump.runID)
+    return runMatches[0]
   }
 
   async function activateStepInGroup(
@@ -246,6 +260,15 @@
     const incoming = jumpRequest
     if (!incoming || incoming.nonce === lastSeenJumpNonce) return
     lastSeenJumpNonce = incoming.nonce
+    const currentGroups = groups
+    if (
+      currentGroups.length > 0 &&
+      !currentGroups.some(
+        g => g.caseID === incoming.caseID || g.compareCaseID === incoming.caseID
+      )
+    ) {
+      return
+    }
     untrack(() => {
       pendingJump = incoming
     })
@@ -279,6 +302,7 @@
         forceOpenNonce++
       }
       void activateStepInGroup(group, targetIdx)
+      onJumpApplied?.(jump)
     })
   })
 
@@ -417,7 +441,7 @@
 
             {#if rowsOpen}
               <div class="steps-run-group__rows">
-                {#each visibleEntries as entry (`${group.groupKey}:${entry.step.id}`)}
+                {#each visibleEntries as entry (`${group.groupKey}:s:${encodeURIComponent(entry.step.id)}`)}
                   {@const isFailed = isEvalStepFailed(entry.step)}
                   {@const isSelected =
                     selectedGroupKey === group.groupKey &&
@@ -431,12 +455,14 @@
                     <button
                       type="button"
                       class="step-row__main"
+                      aria-pressed={isSelected}
                       onclick={() =>
                         void activateStepInGroup(group, entry.localIndex)}
                     >
                       {#if isFailed}
                         <span
                           class="eval-dot eval-dot--fail"
+                          role="img"
                           aria-label="Step error"
                         ></span>
                       {:else}
@@ -465,7 +491,7 @@
                       <div class="step-row__body">
                         <ExpandableValue
                           value={body.text}
-                          identity={`${group.groupKey}:${entry.step.id}:${body.text}`}
+                          identity={`${group.groupKey}:${encodeURIComponent(entry.step.id)}:${body.text}`}
                           valueClass={body.mono
                             ? 'font-mono text-xs whitespace-pre-wrap'
                             : 'text-xs whitespace-pre-wrap'}

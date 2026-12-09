@@ -478,6 +478,23 @@ describe('request parameters', () => {
       { runID: 'run-1' },
     ],
     [
+      'getEvalRunView',
+      () =>
+        telemetryAPI.getEvalRun('run-1', undefined, {
+          id: 'q1',
+          type: 'text',
+          query: { operator: OPERATORS.CONTAINS, value: 'timeout' },
+        }),
+      {
+        runID: 'run-1',
+        query: {
+          id: 'q1',
+          type: 'text',
+          query: { fieldOperator: 'CONTAINS', value: 'timeout' },
+        },
+      },
+    ],
+    [
       'getEvalCase',
       () => telemetryAPI.getEvalCase(['run-1', 'run-2'], 'case-1'),
       { runIDs: ['run-1', 'run-2'], caseID: 'case-1' },

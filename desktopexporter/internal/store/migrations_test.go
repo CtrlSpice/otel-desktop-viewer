@@ -20,6 +20,7 @@ import (
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/search"
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/searchindex"
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/spans"
+	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/sqlfunctions"
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/stats"
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/timerange"
 	"github.com/stretchr/testify/require"
@@ -1011,4 +1012,99 @@ func TestMigration030SplitsEvalStepsAndBuildsTokenSearch(t *testing.T) {
 		require.NoError(t, afterOpen.QueryRow(query).Scan(&actual))
 		require.JSONEq(t, expected, actual)
 	}
+}
+
+func TestMigration030IntermediateTargetDefersFinalDDLAndRecoversMidReclaim(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "v29_multi_hop.db")
+	s := newFileStore(t, path)
+	td := ptrace.NewTraces()
+	sp := td.ResourceSpans().AppendEmpty().ScopeSpans().AppendEmpty().Spans().AppendEmpty()
+	sp.SetTraceID(pcommon.TraceID{15: 1})
+	sp.SetSpanID(pcommon.SpanID{7: 1})
+	sp.SetName("intermediate-span-hit")
+	require.NoError(t, s.WithConn(func(conn driver.Conn) error { return spans.Ingest(t.Context(), conn, td) }))
+	require.NoError(t, s.Close())
+
+	// 1. Rewind to v29 and apply a multi-hop chain (v29 -> v30 -> synthetic v31) whose final DDL
+	// depends on a table created by v31. Migration 030 must not apply final DDL prematurely.
+	db := openMigrationDB(t, path)
+	rewindEvalStepsToV29(t, db)
+	rewindCatalogueAndTokenIndexToV29(t, db)
+	_, err := db.Exec(`
+		insert into search_paths (identity, owner, path, kind, key, key_text, attribute_scope, is_attribute)
+		values ('v29-span-name', 'span', '["name"]'::json, 'string', 'name', '', 'span', false);
+		insert into search_values (identity, kind, value)
+		values ('v29-span-val', 'string', 'intermediate-span-hit');
+		insert into search_postings
+		select o.id, p.id, v.id from search_owners o, search_paths p, search_values v
+		where o.signal = 'span' and o.owner = 'span' and p.identity = 'v29-span-name' and v.identity = 'v29-span-val';
+		update schema_meta set version = 29;
+	`)
+	require.NoError(t, err)
+
+	shipped, err := schema.Migrations()
+	require.NoError(t, err)
+	vNext := schema.Version + 1
+	multiChain := append([]schema.Migration{}, shipped...)
+	multiChain = append(multiChain, schema.Migration{
+		Version: vNext,
+		Name:    "031_create_prereq.sql",
+		SQL:     `create table mig31_prereq (id integer);`,
+	})
+	pending, err := schema.Plan(29, vNext, multiChain)
+	require.NoError(t, err)
+	ddl := append(queries.Types(), queries.Tables()...)
+	ddl = append(ddl, queries.Indexes()...)
+	ddl = append(ddl, queries.Macros()...)
+	ddl = append(ddl, queries.Statement{
+		Name: "tables/post_031_view.sql",
+		SQL:  `create or replace view post_031_view as select id from mig31_prereq;`,
+	})
+	require.NoError(t, sqlfunctions.Register(t.Context(), db))
+	require.NoError(t, applySchema(t.Context(), db, 29, vNext, pending, ddl))
+
+	var stamped int
+	require.NoError(t, db.QueryRow(schema.ReadVersionQuery).Scan(&stamped))
+	require.Equal(t, vNext, stamped)
+
+	// 2. Simulate a crash right before the values reclaim stage on a v29->v30 resume.
+	// search_tokens / search_token_postings are populated, non-attr search_paths & postings were dropped,
+	// orphaned search_values still remain, eval_records.steps still exists, and _mig30_reclaim_started = 'values'.
+	_, err = db.Exec(`
+		drop view if exists post_031_view;
+		drop table if exists mig31_prereq;
+		alter table eval_records add column steps struct(id uuid)[];
+		insert into search_values (identity, kind, value) values ('v30-orphan-val', 'string', 'should-be-reclaimed');
+		create table _mig30_reclaim_started (stage varchar not null);
+		insert into _mig30_reclaim_started values ('values');
+		update schema_meta set version = 29;
+	`)
+	require.NoError(t, err)
+	require.NoError(t, db.Close())
+
+	resumed := newFileStore(t, path)
+	require.Equal(t, SchemaOK, resumed.SchemaCompatibility())
+	require.NoError(t, resumed.WithDBRead(func(rdb *sql.DB) error {
+		var ver, orphans, hasMarker, stepsCol int
+		require.NoError(t, rdb.QueryRow(schema.ReadVersionQuery).Scan(&ver))
+		require.Equal(t, 30, ver)
+		require.NoError(t, rdb.QueryRow(`select count(*) from search_values where identity = 'v30-orphan-val'`).Scan(&orphans))
+		require.Zero(t, orphans)
+		require.NoError(t, rdb.QueryRow(`select count(*) from duckdb_tables() where table_name = '_mig30_reclaim_started'`).Scan(&hasMarker))
+		require.Zero(t, hasMarker)
+		require.NoError(t, rdb.QueryRow(`select count(*) from duckdb_columns() where table_name = 'eval_records' and column_name = 'steps'`).Scan(&stepsCol))
+		require.Zero(t, stepsCol)
+
+		// Resumed migration must preserve already-populated token postings from Stage 1-4.
+		raw, sErr := spans.SearchTraceSummaries(t.Context(), rdb, timerange.TimeRange{}, &search.QueryNode{
+			Type:  "text",
+			Query: &search.Query{FieldOperator: "CONTAINS", Value: "intermediate-span-hit"},
+		})
+		require.NoError(t, sErr)
+		var hits []json.RawMessage
+		require.NoError(t, json.Unmarshal(raw, &hits))
+		require.Len(t, hits, 1)
+		return nil
+	}))
+	require.NoError(t, resumed.Close())
 }

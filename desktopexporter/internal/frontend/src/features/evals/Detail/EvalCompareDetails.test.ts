@@ -866,8 +866,19 @@ describe('EvalCompareDetails', () => {
       )
       expect(baseSpline).toHaveAttribute('stroke', '#68a5d5')
       expect(targetSpline).toHaveAttribute('stroke', '#bcd943')
-      // Clean compare lines omit permanent beaded circles prior to selection/hover.
-      expect(chartBubble.querySelectorAll('circle')).toHaveLength(0)
+      // Clean compare lines omit permanent beaded circles on multi-point series,
+      // while 1-point series (run-base) render a visible single-point marker.
+      expect(
+        chartBubble.querySelectorAll('circle.eval-step-chart__single-point')
+      ).toHaveLength(1)
+      expect(
+        chartBubble.querySelector(
+          'circle.eval-step-chart__single-point[data-step-point="run-base:b-m1"]'
+        )
+      ).not.toBeNull()
+      expect(
+        chartBubble.querySelector('circle[data-step-point="run-target:t-m1"]')
+      ).toBeNull()
 
       const compareLegend = within(chartBubble).getByRole('list', {
         name: 'Runs',
@@ -889,5 +900,87 @@ describe('EvalCompareDetails', () => {
       widthSpy.mockRestore()
       heightSpy.mockRestore()
     }
+  })
+
+  it('consumes matching stepJumpRequest via onConsumeStepJump and ignores jumps for another case', async () => {
+    const baseRun = makeRun('run-base', 'sonnet', [
+      makeCase({
+        id: 'c-1',
+        results: [
+          makeResult({
+            id: 'res-b',
+            caseID: 'c-1',
+            steps: [
+              makeStep({ id: 'b-s1', ordinal: 0, kind: 'tool', name: 'grep' }),
+            ],
+          }),
+        ],
+      }),
+      makeCase({
+        id: 'c-2',
+        name: 'other-case',
+        results: [
+          makeResult({
+            id: 'res-b2',
+            caseID: 'c-2',
+            steps: [
+              makeStep({ id: 'b-s2', ordinal: 0, kind: 'tool', name: 'cat' }),
+            ],
+          }),
+        ],
+      }),
+    ])
+    const targetRun = makeRun('run-target', 'gpt-5', [
+      makeCase({ id: 'c-1' }),
+      makeCase({ id: 'c-2', name: 'other-case' }),
+    ])
+    const model = buildEvalComparison(baseRun, [targetRun])
+    const colors = new Map([
+      ['run-base', '#68a5d5'],
+      ['run-target', '#bcd943'],
+    ])
+    const onConsumeStepJump = vi.fn()
+
+    const view = renderWithContexts(EvalCompareDetails, {
+      model,
+      row: model.rows[0],
+      runColors: colors,
+      stepJumpRequest: {
+        nonce: 7,
+        runID: 'run-base',
+        caseID: 'c-2',
+        resultID: 'res-b2',
+        startIndex: 0,
+        endIndex: 1,
+      },
+      onConsumeStepJump,
+    })
+
+    // Jump for c-2 must NOT fire or consume while viewing c-1.
+    expect(onConsumeStepJump).not.toHaveBeenCalled()
+
+    // Switching row to c-2 matches and consumes nonce 7 once.
+    await view.rerender({
+      component: EvalCompareDetails,
+      componentProps: {
+        model,
+        row: model.rows[1],
+        runColors: colors,
+        stepJumpRequest: {
+          nonce: 7,
+          runID: 'run-base',
+          caseID: 'c-2',
+          resultID: 'res-b2',
+          startIndex: 0,
+          endIndex: 1,
+        },
+        onConsumeStepJump,
+      },
+    })
+    await waitFor(() => {
+      expect(onConsumeStepJump).toHaveBeenCalledTimes(1)
+      expect(onConsumeStepJump).toHaveBeenCalledWith(7)
+    })
+    view.unmount()
   })
 })

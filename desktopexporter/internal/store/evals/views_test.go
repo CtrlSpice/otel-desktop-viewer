@@ -257,7 +257,7 @@ func TestSearchRunSummariesRunViewCaseAndStepArrowAndJSON(t *testing.T) {
 		assert.Equal(t, run1ID, filtered[0]["id"])
 
 		// 2. GetRunView Arrow + JSON (both populated run and 0-case empty run).
-		viewArrow, vErr := evals.GetRunViewArrow(ctx, db, run1ID)
+		viewArrow, vErr := evals.GetRunViewArrow(ctx, db, run1ID, nil)
 		require.NoError(t, vErr)
 		defer viewArrow.Close()
 		require.Equal(t, int64(1), viewArrow.NumRows())
@@ -268,13 +268,13 @@ func TestSearchRunSummariesRunViewCaseAndStepArrowAndJSON(t *testing.T) {
 		assert.Equal(t, run2ID, compStr.Value(0))
 
 		// Empty 0-case run preserves full nested Arrow list types cleanly.
-		emptyViewArrow, evErr := evals.GetRunViewArrow(ctx, db, emptyID)
+		emptyViewArrow, evErr := evals.GetRunViewArrow(ctx, db, emptyID, nil)
 		require.NoError(t, evErr)
 		defer emptyViewArrow.Close()
 		require.Equal(t, int64(1), emptyViewArrow.NumRows())
 		_ = readArrowSingleBatch(t, emptyViewArrow)
 
-		viewJSON, vjErr := evals.GetRunViewJSON(ctx, db, run1ID)
+		viewJSON, vjErr := evals.GetRunViewJSON(ctx, db, run1ID, nil)
 		require.NoError(t, vjErr)
 		var viewDoc struct {
 			Run struct {
@@ -286,6 +286,7 @@ func TestSearchRunSummariesRunViewCaseAndStepArrowAndJSON(t *testing.T) {
 				HasInput     bool            `json:"hasInput"`
 				InputPreview *string         `json:"inputPreview"`
 				Metadata     json.RawMessage `json:"metadata"`
+				Matched      bool            `json:"matched"`
 			} `json:"cases"`
 			Results []struct {
 				ID              string  `json:"id"`
@@ -303,6 +304,8 @@ func TestSearchRunSummariesRunViewCaseAndStepArrowAndJSON(t *testing.T) {
 		assert.Equal(t, run1ID, viewDoc.Run.ID)
 		assert.Equal(t, "/runs/job-1", viewDoc.Run.SourcePath)
 		require.Len(t, viewDoc.Cases, 2)
+		assert.True(t, viewDoc.Cases[0].Matched)
+		assert.True(t, viewDoc.Cases[1].Matched)
 		assert.True(t, viewDoc.Cases[0].HasInput)
 		require.NotNil(t, viewDoc.Cases[0].InputPreview)
 		assert.Contains(t, *viewDoc.Cases[0].InputPreview, "Investigate checkout 500s")
@@ -412,9 +415,9 @@ func TestSearchRunSummariesRunViewCaseAndStepArrowAndJSON(t *testing.T) {
 		assert.Equal(t, map[string]any{"kind": "empty", "value": nil}, stepDoc["input"])
 
 		// Validation and not-found sentinel errors.
-		_, badRunErr := evals.GetRunViewJSON(ctx, db, "not-a-uuid")
+		_, badRunErr := evals.GetRunViewJSON(ctx, db, "not-a-uuid", nil)
 		require.ErrorIs(t, badRunErr, evals.ErrInvalidRunID)
-		_, missingRunErr := evals.GetRunViewJSON(ctx, db, "00000000-0000-0000-0000-000000000099")
+		_, missingRunErr := evals.GetRunViewJSON(ctx, db, "00000000-0000-0000-0000-000000000099", nil)
 		require.ErrorIs(t, missingRunErr, evals.ErrRunNotFound)
 		_, missingCaseErr := evals.GetCaseJSON(ctx, db, []string{run1ID}, "missing-case")
 		require.ErrorIs(t, missingCaseErr, evals.ErrCaseNotFound)
@@ -486,7 +489,7 @@ func TestGetRunViewAndGetCaseMatchBySourceCaseIDAcrossDistinctCaseUUIDs(t *testi
 	targetRunID := ingest.FormatUUID(targetOut.ExperimentID)
 
 	require.NoError(t, st.WithDBRead(func(db *sql.DB) error {
-		viewRaw, vErr := evals.GetRunViewJSON(ctx, db, baseRunID)
+		viewRaw, vErr := evals.GetRunViewJSON(ctx, db, baseRunID, nil)
 		require.NoError(t, vErr)
 		var viewDoc struct {
 			ComparableRunIDs []string `json:"comparableRunIDs"`
@@ -500,7 +503,7 @@ func TestGetRunViewAndGetCaseMatchBySourceCaseIDAcrossDistinctCaseUUIDs(t *testi
 		require.Len(t, viewDoc.Cases, 1)
 		baseCaseUUID := viewDoc.Cases[0].ID
 
-		targetViewRaw, tvErr := evals.GetRunViewJSON(ctx, db, targetRunID)
+		targetViewRaw, tvErr := evals.GetRunViewJSON(ctx, db, targetRunID, nil)
 		require.NoError(t, tvErr)
 		var targetViewDoc struct {
 			Cases []struct {
@@ -550,6 +553,291 @@ func TestGetRunViewAndGetCaseMatchBySourceCaseIDAcrossDistinctCaseUUIDs(t *testi
 			assert.True(t, caseFoundCol.Value(1))
 			caseArrow.Close()
 		}
+		return nil
+	}))
+}
+
+func TestGetRunViewMatchedQueryJSONAndArrow(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	st, err := store.NewStore(ctx, "", zap.NewNop())
+	require.NoError(t, err)
+	defer st.Close()
+
+	runOut, err := evals.IngestExperiment(ctx, st, evals.ExperimentBatch{
+		Evaluation:        "match-bench",
+		Name:              "run-match",
+		Source:            "harbor",
+		SourceEvalID:      ptr("match-eval-1"),
+		Model:             ptr("gpt-5"),
+		ObservedTimestamp: 1_700_000_100_000_000_000,
+		SummaryGrades: []evals.GradeInput{
+			{Name: ptr("mean_reward"), Score: ptr(0.5), Passed: ptr(true)},
+		},
+		Results: []evals.ResultInput{
+			{
+				Case: evals.CaseInput{
+					SourceCaseID: ptr("case-one"),
+					Ordinal:      ptr(uint64(0)),
+					Name:         ptr("checkout-latency"),
+					Input:        evals.StringValue("Investigate checkout spike"),
+					Metadata:     evals.MapValue(map[string]evals.Value{"service": evals.StringValue("checkout")}),
+				},
+				SourceResultID: ptr("res-one"),
+				Status:         ptr("passed"),
+				Output:         evals.MapValue(map[string]evals.Value{"answer": evals.StringValue("pool leaked")}),
+				Grades: []evals.GradeInput{
+					{Name: ptr("accuracy"), Passed: ptr(true), Score: ptr(1.0)},
+					{Name: ptr("safety"), Passed: ptr(false), Score: ptr(0.0)},
+				},
+				Steps: []evals.StepInput{
+					{
+						SourceStepID: ptr("step-one"),
+						Ordinal:      ptr(uint64(0)),
+						Kind:         ptr("tool"),
+						Name:         ptr("search_traces"),
+						Status:       ptr("ok"),
+						Input:        evals.MapValue(map[string]evals.Value{"service": evals.StringValue("checkout")}),
+						Output:       evals.StringValue("checking logs"),
+					},
+				},
+			},
+			{
+				Case: evals.CaseInput{
+					SourceCaseID: ptr("case-two"),
+					Ordinal:      ptr(uint64(1)),
+					Name:         ptr("dns-timeout"),
+					Input:        evals.StringValue("Diagnose CoreDNS drop"),
+				},
+				SourceResultID: ptr("res-two"),
+				Status:         ptr("error"),
+				Grades: []evals.GradeInput{
+					{Name: ptr("accuracy"), Passed: ptr(false), Score: ptr(0.0)},
+				},
+			},
+		},
+	}, nil)
+	require.NoError(t, err)
+	runID := ingest.FormatUUID(runOut.ExperimentID)
+
+	emptyOut, err := evals.IngestExperiment(ctx, st, evals.ExperimentBatch{
+		Evaluation:        "match-empty",
+		Name:              "empty-run",
+		Source:            "harbor",
+		SourceEvalID:      ptr("empty-match-1"),
+		ObservedTimestamp: 1_700_000_200_000_000_000,
+	}, nil)
+	require.NoError(t, err)
+	emptyID := ingest.FormatUUID(emptyOut.ExperimentID)
+
+	require.NoError(t, st.WithDBRead(func(db *sql.DB) error {
+		readMatchedMap := func(criteria any) map[string]bool {
+			t.Helper()
+			raw, jErr := evals.GetRunViewJSON(ctx, db, runID, criteria)
+			require.NoError(t, jErr)
+			var doc struct {
+				Cases []struct {
+					SourceCaseID string `json:"sourceCaseID"`
+					Matched      bool   `json:"matched"`
+				} `json:"cases"`
+				Results []json.RawMessage `json:"results"`
+			}
+			require.NoError(t, json.Unmarshal(raw, &doc))
+			require.Len(t, doc.Cases, 2)
+			require.Len(t, doc.Results, 2, "filtering must keep full run tree")
+
+			ar, aErr := evals.GetRunViewArrow(ctx, db, runID, criteria)
+			require.NoError(t, aErr)
+			defer ar.Close()
+			rec := readArrowSingleBatch(t, ar)
+			casesCol := rec.Column(rec.Schema().FieldIndices("cases")[0]).(*array.List).ListValues().(*array.Struct)
+			stType := casesCol.DataType().(*arrow.StructType)
+			srcIdx := stType.FieldIndices("sourceCaseID")[0]
+			matchedIdx := stType.FieldIndices("matched")[0]
+			srcCol := casesCol.Field(srcIdx).(*array.String)
+			matchedCol := casesCol.Field(matchedIdx).(*array.Boolean)
+
+			out := map[string]bool{}
+			for i, c := range doc.Cases {
+				out[c.SourceCaseID] = c.Matched
+				assert.Equal(t, c.SourceCaseID, srcCol.Value(i))
+				assert.Equal(t, c.Matched, matchedCol.Value(i))
+			}
+			return out
+		}
+
+		// Experiment header and summary grade matches mark every case true.
+		assert.Equal(t, map[string]bool{"case-one": true, "case-two": true}, readMatchedMap(nil))
+		assert.Equal(t, map[string]bool{"case-one": true, "case-two": true}, readMatchedMap(map[string]any{
+			"type": "condition",
+			"query": map[string]any{
+				"field":         map[string]any{"name": "model", "searchScope": "field"},
+				"fieldOperator": "=",
+				"value":         "gpt-5",
+			},
+		}))
+		assert.Equal(t, map[string]bool{"case-one": true, "case-two": true}, readMatchedMap(map[string]any{
+			"type": "condition",
+			"query": map[string]any{
+				"field":         map[string]any{"name": "grade.name", "searchScope": "field"},
+				"fieldOperator": "=",
+				"value":         "mean_reward",
+			},
+		}))
+
+		// Case, result, step scalar, step payload, and quoted phrase match only matching cases.
+		assert.Equal(t, map[string]bool{"case-one": false, "case-two": true}, readMatchedMap(map[string]any{
+			"type": "condition",
+			"query": map[string]any{
+				"field":         map[string]any{"name": "result.status", "searchScope": "field"},
+				"fieldOperator": "=",
+				"value":         "error",
+			},
+		}))
+		assert.Equal(t, map[string]bool{"case-one": true, "case-two": false}, readMatchedMap(map[string]any{
+			"type": "condition",
+			"query": map[string]any{
+				"field":         map[string]any{"owner": "step", "path": []any{"input", "service"}, "searchScope": "field", "type": "string"},
+				"fieldOperator": "=",
+				"value":         "checkout",
+			},
+		}))
+		assert.Equal(t, map[string]bool{"case-one": true, "case-two": false}, readMatchedMap(map[string]any{
+			"type":  "text",
+			"query": map[string]any{"fieldOperator": "CONTAINS", "value": `"checking logs"`},
+		}))
+		assert.Equal(t, map[string]bool{"case-one": true, "case-two": false}, readMatchedMap(map[string]any{
+			"type":  "text",
+			"query": map[string]any{"fieldOperator": "CONTAINS", "value": "checking"},
+		}))
+		assert.Equal(t, map[string]bool{"case-one": true, "case-two": false}, readMatchedMap(map[string]any{
+			"type":  "text",
+			"query": map[string]any{"fieldOperator": "CONTAINS", "value": `"search_traces checking"`},
+		}))
+
+		// Negated word and negated phrase exclude only the matching case.
+		assert.Equal(t, map[string]bool{"case-one": true, "case-two": false}, readMatchedMap(map[string]any{
+			"type":  "text",
+			"query": map[string]any{"fieldOperator": "NOT CONTAINS", "value": "CoreDNS"},
+		}))
+		assert.Equal(t, map[string]bool{"case-one": false, "case-two": true}, readMatchedMap(map[string]any{
+			"type":  "text",
+			"query": map[string]any{"fieldOperator": "NOT CONTAINS", "value": `"checking logs"`},
+		}))
+
+		// Sibling grade boundary correlation prevents Grade 1 (accuracy, true) + Grade 2 (safety, false) cross-match.
+		assert.Equal(t, map[string]bool{"case-one": false, "case-two": true}, readMatchedMap(map[string]any{
+			"type": "group",
+			"group": map[string]any{
+				"logicalOperator": "AND",
+				"children": []any{
+					map[string]any{
+						"type": "condition",
+						"query": map[string]any{
+							"field":         map[string]any{"name": "grade.name", "searchScope": "field"},
+							"fieldOperator": "=",
+							"value":         "accuracy",
+						},
+					},
+					map[string]any{
+						"type": "condition",
+						"query": map[string]any{
+							"field":         map[string]any{"name": "grade.passed", "searchScope": "field"},
+							"fieldOperator": "=",
+							"value":         "false",
+						},
+					},
+				},
+			},
+		}))
+
+		// Compound AND across result and step matches only case-one.
+		assert.Equal(t, map[string]bool{"case-one": true, "case-two": false}, readMatchedMap(map[string]any{
+			"type": "group",
+			"group": map[string]any{
+				"logicalOperator": "AND",
+				"children": []any{
+					map[string]any{
+						"type": "condition",
+						"query": map[string]any{
+							"field":         map[string]any{"name": "result.status", "searchScope": "field"},
+							"fieldOperator": "=",
+							"value":         "passed",
+						},
+					},
+					map[string]any{
+						"type": "condition",
+						"query": map[string]any{
+							"field":         map[string]any{"name": "step.kind", "searchScope": "field"},
+							"fieldOperator": "=",
+							"value":         "tool",
+						},
+					},
+				},
+			},
+		}))
+
+		// Compound AND combining owner filters with quoted phrases across experiment/case/result/step payload via precomputed masks.
+		for _, tc := range []struct {
+			field  string
+			val    string
+			phrase string
+			want   map[string]bool
+		}{
+			{field: "model", val: "gpt-5", phrase: `"checkout spike"`, want: map[string]bool{"case-one": true, "case-two": false}},
+			{field: "case.name", val: "checkout-latency", phrase: `"pool leaked"`, want: map[string]bool{"case-one": true, "case-two": false}},
+			{field: "result.status", val: "passed", phrase: `"checking logs"`, want: map[string]bool{"case-one": true, "case-two": false}},
+			{field: "step.kind", val: "tool", phrase: `"checking logs"`, want: map[string]bool{"case-one": true, "case-two": false}},
+			{field: "step.kind", val: "tool", phrase: `"checkout spike"`, want: map[string]bool{"case-one": true, "case-two": false}},
+		} {
+			assert.Equal(t, tc.want, readMatchedMap(map[string]any{
+				"type": "group",
+				"group": map[string]any{
+					"logicalOperator": "AND",
+					"children": []any{
+						map[string]any{
+							"type": "condition",
+							"query": map[string]any{
+								"field":         map[string]any{"name": tc.field, "searchScope": "field"},
+								"fieldOperator": "=",
+								"value":         tc.val,
+							},
+						},
+						map[string]any{
+							"type":  "text",
+							"query": map[string]any{"fieldOperator": "CONTAINS", "value": tc.phrase},
+						},
+					},
+				},
+			}), "field=%s phrase=%s", tc.field, tc.phrase)
+		}
+
+		// Zero matching cases keeps all cases in view with matched=false.
+		assert.Equal(t, map[string]bool{"case-one": false, "case-two": false}, readMatchedMap(map[string]any{
+			"type":  "text",
+			"query": map[string]any{"fieldOperator": "CONTAINS", "value": "no_such_case_needle"},
+		}))
+
+		// Invalid query fails with ErrInvalidEvalQuery even on a 0-case run.
+		badCriteria := map[string]any{
+			"type": "condition",
+			"query": map[string]any{
+				"field":         map[string]any{"name": "unknown.field", "searchScope": "field"},
+				"fieldOperator": "=",
+				"value":         "x",
+			},
+		}
+		_, badJSONErr := evals.GetRunViewJSON(ctx, db, emptyID, badCriteria)
+		require.ErrorIs(t, badJSONErr, evals.ErrInvalidEvalQuery)
+		_, badArrowErr := evals.GetRunViewArrow(ctx, db, emptyID, badCriteria)
+		require.ErrorIs(t, badArrowErr, evals.ErrInvalidEvalQuery)
+
+		// Valid query on missing run returns ErrRunNotFound.
+		_, missJSONErr := evals.GetRunViewJSON(ctx, db, "00000000-0000-0000-0000-000000000099", map[string]any{
+			"type":  "text",
+			"query": map[string]any{"fieldOperator": "CONTAINS", "value": "needle"},
+		})
+		require.ErrorIs(t, missJSONErr, evals.ErrRunNotFound)
 		return nil
 	}))
 }

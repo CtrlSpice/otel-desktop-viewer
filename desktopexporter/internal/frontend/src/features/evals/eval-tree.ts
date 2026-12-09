@@ -124,6 +124,69 @@ export const EMPTY_GRADER_CELL: EvalGraderCell = {
   sortScore: null,
 }
 
+export function isFiniteEvalNumber(
+  value: number | null | undefined
+): value is number {
+  return value !== null && value !== undefined && Number.isFinite(value)
+}
+
+export function decodeEvalKeySegment(segment: string): string | null {
+  try {
+    return decodeURIComponent(segment)
+  } catch {
+    return null
+  }
+}
+
+export function evalCaseRowID(caseID: string): string {
+  return `case:${encodeURIComponent(caseID)}`
+}
+
+export function evalRepeatRowID(caseID: string, resultID: string): string {
+  return `${evalCaseRowID(caseID)}:rep:${encodeURIComponent(resultID)}`
+}
+
+export function evalStepRowID(parentKey: string, stepID: string): string {
+  return `${parentKey}:step:${encodeURIComponent(stepID)}`
+}
+
+export function evalSingleLoopPrefix(caseID: string, resultID: string): string {
+  return `${evalCaseRowID(caseID)}:res:${encodeURIComponent(resultID)}:loop`
+}
+
+export function evalRepeatLoopPrefix(caseID: string, resultID: string): string {
+  return `${evalRepeatRowID(caseID, resultID)}:loop`
+}
+
+export function parseEvalCaseIDFromRowID(rowID: string | null): string | null {
+  if (!rowID || !rowID.startsWith('case:')) return null
+  const firstPart = rowID.slice(5).split(':')[0]
+  return firstPart !== undefined ? decodeEvalKeySegment(firstPart) : null
+}
+
+export function parseEvalToggleKey(key: string): {
+  readonly kind: 'case' | 'repeat' | 'loop'
+  readonly caseID: string
+} | null {
+  if (!key.startsWith('case:')) return null
+  const parts = key.split(':')
+  const caseID = parts[1] !== undefined ? decodeEvalKeySegment(parts[1]) : null
+  if (caseID === null) return null
+  if (parts.length === 2) {
+    return { kind: 'case', caseID }
+  }
+  if (parts.length === 4 && parts[2] === 'rep') {
+    return { kind: 'repeat', caseID }
+  }
+  if (
+    (parts.length === 6 && parts[2] === 'rep' && parts[4] === 'loop') ||
+    (parts.length === 6 && parts[2] === 'res' && parts[4] === 'loop')
+  ) {
+    return { kind: 'loop', caseID }
+  }
+  return null
+}
+
 export function resultStepCount(
   res: Pick<EvalResult, 'steps' | 'stepCount'>
 ): number {
@@ -172,7 +235,7 @@ export function computeResultGraderCell(
   hasPassRuleForGrader = false
 ): EvalGraderCell {
   const grade = findGradeByName(result.grades, graderName)
-  const score = grade?.score ?? null
+  const score = isFiniteEvalNumber(grade?.score) ? grade.score : null
   const valueText = score !== null ? formatEvalScore(score) : ''
   const passed =
     grade?.passed ??
@@ -253,7 +316,7 @@ export function computeCaseGraderCell(
   if (tc.results.length === 1) {
     const res = tc.results[0]
     const grade = findGradeByName(res.grades, graderName)
-    const score = grade?.score ?? null
+    const score = isFiniteEvalNumber(grade?.score) ? grade.score : null
     const valueText = score !== null ? formatEvalScore(score) : ''
     const passed =
       grade?.passed ??
@@ -306,7 +369,7 @@ export function computeCaseGraderCell(
 
   for (const res of tc.results) {
     const grade = findGradeByName(res.grades, graderName)
-    if (grade?.score !== null && grade?.score !== undefined) {
+    if (isFiniteEvalNumber(grade?.score)) {
       scoreSum += grade.score
       scoreCount++
     }
@@ -392,9 +455,10 @@ export function caseOutcomeDot(
 
 export function isFailedTestCase(
   tc: EvalCase,
-  primaryGraderName: string | null
+  primaryGraderName: string | null,
+  primaryHasPassRule = false
 ): boolean {
-  return caseOutcomeDot(tc, primaryGraderName) === 'fail'
+  return caseOutcomeDot(tc, primaryGraderName, primaryHasPassRule) === 'fail'
 }
 
 export function dotToTreeColor(dot: EvalSemanticDot): string {
@@ -489,15 +553,16 @@ export function sumCaseCost(tc: EvalCase) {
   let any = false
   const currencies = new Set<string>()
   for (const r of tc.results) {
-    if (r.cost !== null) {
+    if (isFiniteEvalNumber(r.cost)) {
       sum += r.cost
       any = true
     }
     const c = r.costCurrency?.trim()
     if (c) currencies.add(c)
   }
-  if (!any) return { cost: null, currency: null }
-  if (currencies.size > 1) return { cost: null, currency: null }
+  if (!any || currencies.size > 1 || !Number.isFinite(sum)) {
+    return { cost: null, currency: null }
+  }
   const [single] = currencies
   return { cost: sum, currency: single ?? null }
 }
@@ -850,7 +915,7 @@ function buildStepDraftRow(
   const qualifier = rawName && rawKind ? rawKind : ''
 
   return {
-    id: `${parentKey}:step:${step.id}`,
+    id: evalStepRowID(parentKey, step.id),
     kind: 'step',
     caseID,
     resultID,
@@ -929,15 +994,35 @@ export function ancestorContinuationAt(
   return flags
 }
 
+export function buildTreeConnectorMeta(
+  rows: readonly { readonly depth: number; readonly directChildCount: number }[]
+): TreeConnectorMeta[] {
+  const result = Array.from<TreeConnectorMeta>({ length: rows.length })
+  const hasNextAtDepth: boolean[] = []
+
+  for (let i = rows.length - 1; i >= 0; i--) {
+    const row = rows[i]!
+    const d = row.depth
+    const isLastChild = d === 0 ? false : !hasNextAtDepth[d]
+    const ancestorHasNextSibling: boolean[] = []
+    for (let anc = 0; anc < d; anc++) {
+      ancestorHasNextSibling.push(Boolean(hasNextAtDepth[anc + 1]))
+    }
+    result[i] = {
+      childrenCount: row.directChildCount,
+      isLastChild,
+      ancestorHasNextSibling,
+    }
+    hasNextAtDepth[d] = true
+    if (hasNextAtDepth.length > d + 1) {
+      hasNextAtDepth.length = d + 1
+    }
+  }
+
+  return result
+}
+
 const EMPTY_LOOP_SET: ReadonlySet<string> = new Set()
-
-function singleResultLoopPrefix(caseKey: string, resultID: string): string {
-  return `${caseKey}:res:${resultID}:loop`
-}
-
-function repeatResultLoopPrefix(repKey: string): string {
-  return `${repKey}:loop`
-}
 
 function buildLoopDraftRow(
   loop: EvalRetryLoop,
@@ -1023,7 +1108,7 @@ export function buildEvalTreeRows(
 
   for (let cIdx = 0; cIdx < sortedCases.length; cIdx++) {
     const tc = sortedCases[cIdx]
-    const caseKey = `case:${tc.id}`
+    const caseKey = evalCaseRowID(tc.id)
     const hasRepeats = tc.results.length > 1
     const singleResult =
       !hasRepeats && tc.results.length === 1 ? tc.results[0] : null
@@ -1124,7 +1209,7 @@ export function buildEvalTreeRows(
       const repeatMaxSteps = Math.max(1, ...caseStepCounts)
       for (let rIdx = 0; rIdx < tc.results.length; rIdx++) {
         const res = tc.results[rIdx]
-        const repKey = `${caseKey}:rep:${res.id}`
+        const repKey = evalRepeatRowID(tc.id, res.id)
         const stepCount = resultStepCount(res)
         const repCollapsed = stepCount > 0 && collapsedKeys.has(repKey)
 
@@ -1196,7 +1281,7 @@ export function buildEvalTreeRows(
         if (res.steps.length > 0 && !repCollapsed) {
           const folded = foldRetryLoops(
             res.steps,
-            repeatResultLoopPrefix(repKey)
+            evalRepeatLoopPrefix(tc.id, res.id)
           )
           for (const item of folded) {
             if (item.kind === 'loop') {
@@ -1246,7 +1331,7 @@ export function buildEvalTreeRows(
     } else if (singleResult) {
       const folded = foldRetryLoops(
         singleSteps,
-        singleResultLoopPrefix(caseKey, singleResult.id)
+        evalSingleLoopPrefix(tc.id, singleResult.id)
       )
       for (const item of folded) {
         if (item.kind === 'loop') {
@@ -1294,16 +1379,12 @@ export function buildEvalTreeRows(
     }
   }
 
+  const connectors = buildTreeConnectorMeta(drafts)
   return drafts.map((draft, idx) => {
-    const { directChildCount, ...rest } = draft
+    const { directChildCount: _directChildCount, ...rest } = draft
     return {
       ...rest,
-      tree: {
-        childrenCount: directChildCount,
-        isLastChild: draft.depth === 0 ? false : isLastSiblingAt(drafts, idx),
-        ancestorHasNextSibling:
-          draft.depth === 0 ? [] : ancestorContinuationAt(drafts, idx),
-      },
+      tree: connectors[idx]!,
     }
   })
 }
@@ -1311,19 +1392,18 @@ export function buildEvalTreeRows(
 export function expandableLoopKeys(cases: readonly EvalCase[]): string[] {
   const keys: string[] = []
   for (const tc of cases) {
-    const caseKey = `case:${tc.id}`
     const hasRepeats = tc.results.length > 1
     if (hasRepeats) {
       for (const res of tc.results) {
         if (res.steps.length === 0) continue
-        const prefix = repeatResultLoopPrefix(`${caseKey}:rep:${res.id}`)
+        const prefix = evalRepeatLoopPrefix(tc.id, res.id)
         for (const item of foldRetryLoops(res.steps, prefix)) {
           if (item.kind === 'loop') keys.push(item.loop.key)
         }
       }
     } else if (tc.results.length === 1 && tc.results[0].steps.length > 0) {
       const res = tc.results[0]
-      const prefix = singleResultLoopPrefix(caseKey, res.id)
+      const prefix = evalSingleLoopPrefix(tc.id, res.id)
       for (const item of foldRetryLoops(res.steps, prefix)) {
         if (item.kind === 'loop') keys.push(item.loop.key)
       }
@@ -1335,12 +1415,12 @@ export function expandableLoopKeys(cases: readonly EvalCase[]): string[] {
 export function expandableTreeKeys(run: EvalRunDetail): string[] {
   const keys: string[] = []
   for (const tc of run.cases) {
-    const caseKey = `case:${tc.id}`
+    const caseKey = evalCaseRowID(tc.id)
     if (tc.results.length > 1) {
       keys.push(caseKey)
       for (const res of tc.results) {
         if (resultStepCount(res) > 0) {
-          keys.push(`${caseKey}:rep:${res.id}`)
+          keys.push(evalRepeatRowID(tc.id, res.id))
         }
       }
     } else if (tc.results.length === 1 && resultStepCount(tc.results[0]) > 0) {
@@ -1366,7 +1446,7 @@ export function computeEvalRunFooterTotals(
         graderCells[colID] = EMPTY_GRADER_CELL
         continue
       }
-      const val = sg.score !== null ? formatEvalScore(sg.score) : ''
+      const val = isFiniteEvalNumber(sg.score) ? formatEvalScore(sg.score) : ''
       const dot: EvalSemanticDot =
         sg.passed === true ? 'pass' : sg.passed === false ? 'fail' : 'none'
       const qual =
@@ -1517,7 +1597,10 @@ export function computeEvalRunFooterTotals(
         : EMPTY_TEXT_CELL,
     tokensText: anyTok ? formatEvalTokens(tokSum) : '',
     costText:
-      anyCost && currencyMode.kind !== 'mixed' && costCurrencies.size <= 1
+      anyCost &&
+      Number.isFinite(costSum) &&
+      currencyMode.kind !== 'mixed' &&
+      costCurrencies.size <= 1
         ? formatEvalCost(
             costSum,
             costCurrencies.size === 1

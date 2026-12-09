@@ -1327,3 +1327,40 @@ func TestMetricDatapointAndServiceIdentityCatalogueQueries(t *testing.T) {
 		})
 	}
 }
+
+func TestMetricSearchMatchesOlderRecordResourceSchemaURL(t *testing.T) {
+	t.Parallel()
+	s, ctx := storetest.New(t)
+	base := time.Now().Add(-time.Minute)
+
+	ingestWithSchema := func(schemaURL string, offset time.Duration) {
+		m := pmetric.NewMetrics()
+		rm := m.ResourceMetrics().AppendEmpty()
+		rm.SetSchemaUrl(schemaURL)
+		rm.Resource().Attributes().PutStr("service.name", "schema-svc")
+		metric := rm.ScopeMetrics().AppendEmpty().Metrics().AppendEmpty()
+		metric.SetName("schema.metric")
+		dp := metric.SetEmptyGauge().DataPoints().AppendEmpty()
+		dp.SetTimestamp(pcommon.Timestamp(base.Add(offset).UnixNano()))
+		dp.SetIntValue(1)
+		require.NoError(t, s.WithConn(func(conn driver.Conn) error {
+			return metrics.Ingest(ctx, conn, m)
+		}))
+	}
+
+	ingestWithSchema("https://oldschema.example/v1", 0)
+	ingestWithSchema("https://newschema.example/v2", time.Second)
+
+	end := time.Now().UnixNano() + int64(time.Hour)
+	q := &search.QueryNode{Type: "text", Query: &search.Query{FieldOperator: "CONTAINS", Value: "oldschema"}}
+	raw, err := storetest.Read(s, func(db *sql.DB) (json.RawMessage, error) {
+		return metrics.SearchSummaries(ctx, db, store.BoundedTimeRange(0, end), q)
+	})
+	require.NoError(t, err)
+	var out []struct {
+		Name string `json:"name"`
+	}
+	require.NoError(t, json.Unmarshal(raw, &out))
+	require.Len(t, out, 1)
+	require.Equal(t, "schema.metric", out[0].Name)
+}

@@ -17,6 +17,7 @@ export type EvalStepEntry = {
 
 export type EvalRetryLoop = {
   readonly key: string
+  readonly groupPrefix: string
   readonly toolName: string
   readonly errCount: number
   readonly startIndex: number
@@ -240,7 +241,7 @@ export function foldRetryLoops(
             tokSum += st.totalTokens
             anyTok = true
           }
-          if (st.cost !== null) {
+          if (st.cost !== null && Number.isFinite(st.cost)) {
             costSum += st.cost
             anyCost = true
             const cur = st.costCurrency?.trim()
@@ -258,7 +259,8 @@ export function foldRetryLoops(
         items.push({
           kind: 'loop',
           loop: {
-            key: `${keyPrefix}:${childEntries[0]!.step.id}`,
+            key: `${keyPrefix}:${encodeURIComponent(childEntries[0]!.step.id)}`,
+            groupPrefix: keyPrefix,
             toolName,
             errCount,
             startIndex,
@@ -266,7 +268,10 @@ export function foldRetryLoops(
             durationNs: anyDur ? durSum : null,
             toolCallCount,
             totalTokens: anyTok ? tokSum : null,
-            cost: anyCost && currencies.size <= 1 ? costSum : null,
+            cost:
+              anyCost && currencies.size <= 1 && Number.isFinite(costSum)
+                ? costSum
+                : null,
             costCurrency: singleCurrency,
             firstErrorMessage,
             tooltip,

@@ -186,7 +186,7 @@ func DeleteExperiments(ctx context.Context, db *sql.DB, experimentIDs []string) 
 			return fmt.Errorf("%w: %w", ErrEvalsDeleteInternal, err)
 		}
 	}
-	if err := searchindex.DeleteSignalTokenPostings(ctx, tx, searchindex.SignalCodeExperiment); err != nil {
+	if err := searchindex.DeleteRootTokenPostings(ctx, tx, searchindex.SignalCodeExperiment, cleaned); err != nil {
 		return fmt.Errorf("%w: %w", ErrEvalsDeleteInternal, err)
 	}
 	if err := tx.Commit(); err != nil {

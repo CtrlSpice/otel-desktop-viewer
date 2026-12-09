@@ -429,3 +429,47 @@ func TestJSONLDetectionBoundAndFirstLineGuard(t *testing.T) {
 		}
 	})
 }
+
+func TestHarborDirectoryStreamingAndByteBudgetBounds(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	root := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(root, "config.json"), []byte(`{"job_name":"stream-job"}`), 0o600))
+	for i := range 5 {
+		tDir := filepath.Join(root, "trial-"+strconv.Itoa(i))
+		require.NoError(t, os.MkdirAll(tDir, 0o700))
+		resJSON := `{"task_name":"task-` + strconv.Itoa(i) + `","trial_name":"t-` + strconv.Itoa(i) + `","agent_info":{"name":"codex","model_info":{"name":"gpt-5"}},"verifier_result":{"rewards":{"reward":1.0}}}`
+		require.NoError(t, os.WriteFile(filepath.Join(tDir, "result.json"), []byte(resJSON), 0o600))
+	}
+
+	var chunkCount, totalResults int
+	err := streamHarborDirWithLimits(ctx, root, "stream-job", "", nil, harborLimits{
+		maxTotalRaw:     10 << 20,
+		maxArtifactRaw:  1 << 20,
+		maxBatchRaw:     10 << 20,
+		maxBatchDecoded: 10 << 20,
+		maxTrialDecoded: 1 << 20,
+		maxBatchTrials:  2,
+	}, func(b ExperimentBatch) error {
+		chunkCount++
+		totalResults += len(b.Results)
+		return nil
+	})
+	require.NoError(t, err)
+	assert.Equal(t, 3, chunkCount, "5 trials with maxBatchTrials=2 must emit 3 bounded chunks")
+	assert.Equal(t, 5, totalResults)
+
+	// Exceeding cumulative Harbor raw byte limit must reject with ErrInvalidContainer.
+	overBudgetErr := streamHarborDirWithLimits(ctx, root, "stream-job", "", nil, harborLimits{
+		maxTotalRaw:     400,
+		maxArtifactRaw:  1 << 20,
+		maxBatchRaw:     10 << 20,
+		maxBatchDecoded: 10 << 20,
+		maxTrialDecoded: 1 << 20,
+		maxBatchTrials:  2,
+	}, func(b ExperimentBatch) error {
+		return nil
+	})
+	require.ErrorIs(t, overBudgetErr, ErrInvalidContainer)
+}

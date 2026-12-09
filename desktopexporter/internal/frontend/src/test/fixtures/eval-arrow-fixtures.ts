@@ -516,6 +516,7 @@ export function evalRunViewTable(seed: {
     sourceCaseID?: string | null
     ordinal?: number | null
     name?: string | null
+    matched?: boolean | null
     hasInput?: boolean
     inputPreview?: string | null
     metadata?: AttributeFixture | null
@@ -646,6 +647,16 @@ export function evalRunViewTable(seed: {
       new Bool(),
       false
     ),
+    ...(seed.cases.some(c => c.matched !== undefined)
+      ? [
+          col(
+            'matched',
+            seed.cases.map(c => (c.matched === undefined ? true : c.matched)),
+            new Bool(),
+            true
+          ),
+        ]
+      : []),
   ])
 
   const resultsCol = structListFromColumns('results', seed.results.length, [

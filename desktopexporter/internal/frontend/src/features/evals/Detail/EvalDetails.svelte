@@ -43,9 +43,11 @@
     loading?: boolean
     error?: string | null
     runColor?: string
+    runDisplayName?: string
     stepJumpRequest?: EvalStepJumpRequest | null
     hydratedStepPayloads?: ReadonlyMap<string, EvalStepDetail>
     onRequestStepDetail?: (runID: string, stepID: string) => void
+    onConsumeStepJump?: (nonce: number) => void
   }
 
   type OutputEntry = {
@@ -65,9 +67,11 @@
     loading = false,
     error = null,
     runColor = 'var(--color-primary)',
+    runDisplayName,
     stepJumpRequest = null,
     hydratedStepPayloads,
     onRequestStepDetail,
+    onConsumeStepJump,
   }: Props = $props()
 
   // Retain the displayed selection during refreshes so Copy and Download
@@ -123,14 +127,16 @@
   let stepsGroups = $derived.by((): EvalStepsBubbleGroup[] => {
     const current = displayedSelection
     if (!current || current.kind === 'step') return []
+    const resolvedName = runDisplayName ?? evalRunDisplayName(current.run)
     if (current.kind === 'loop') {
       const { run, result, loop } = current
       return [
         {
           runID: run.id,
           caseID: current.evalCase.id,
+          resultID: result.id,
           groupKey: loop.key,
-          name: evalRunDisplayName(run),
+          name: resolvedName,
           modelLabel: evalRunModelQualifier(run),
           isBase: false,
           color: runColor,
@@ -153,8 +159,9 @@
         {
           runID: current.run.id,
           caseID: current.evalCase.id,
-          groupKey: `${current.run.id}:${current.result.id}`,
-          name: evalRunDisplayName(current.run),
+          resultID: current.result.id,
+          groupKey: `${encodeURIComponent(current.run.id)}:${encodeURIComponent(current.result.id)}`,
+          name: resolvedName,
           modelLabel: evalRunModelQualifier(current.run),
           isBase: false,
           color: runColor,
@@ -179,8 +186,9 @@
       out.push({
         runID: current.run.id,
         caseID: current.evalCase.id,
-        groupKey: `${current.run.id}:${res.id}`,
-        name: `${evalRunDisplayName(current.run)}${repSuffix}`,
+        resultID: res.id,
+        groupKey: `${encodeURIComponent(current.run.id)}:${encodeURIComponent(res.id)}`,
+        name: `${resolvedName}${repSuffix}`,
         modelLabel: evalRunModelQualifier(current.run),
         isBase: false,
         color: runColor,
@@ -193,18 +201,55 @@
     return out
   })
 
+  function stepJumpMatchesSelection(
+    sel: EvalDetailSelection | null,
+    jump: EvalStepJumpRequest
+  ): boolean {
+    if (!sel || sel.kind === 'step') return false
+    if (sel.run.id !== jump.runID || sel.evalCase.id !== jump.caseID) {
+      return false
+    }
+    if (sel.kind === 'repeat' && jump.resultID) {
+      return sel.result.id === jump.resultID
+    }
+    return true
+  }
+
   let mergedJumpSeq = 0
-  let lastExternalJump = $state.raw<EvalStepJumpRequest | null>(null)
+  let lastAcceptedExternalNonce = 0
+  let lastJumpScopeKey = $state<string | null>(null)
+  const externalNonceByMerged = new Map<number, number>()
   let effectiveStepJump = $state.raw<EvalStepJumpRequest | null>(null)
   let activeChartStep = $state.raw<{
     readonly groupKey: string
     readonly stepIndex: number
   } | null>(null)
 
+  let stepsResetKey = $derived(
+    displayedSelection?.kind === 'loop'
+      ? displayedSelection.loop.key
+      : displayedSelection?.kind === 'repeat'
+        ? `${encodeURIComponent(displayedSelection.run.id)}:${encodeURIComponent(displayedSelection.evalCase.id)}:rep:${encodeURIComponent(displayedSelection.result.id)}`
+        : displayedSelection?.kind === 'case'
+          ? `${encodeURIComponent(displayedSelection.run.id)}:${encodeURIComponent(displayedSelection.evalCase.id)}`
+          : null
+  )
+
   $effect.pre(() => {
-    if (stepJumpRequest && stepJumpRequest !== lastExternalJump) {
-      lastExternalJump = stepJumpRequest
-      effectiveStepJump = { ...stepJumpRequest, nonce: ++mergedJumpSeq }
+    if (stepsResetKey !== lastJumpScopeKey) {
+      lastJumpScopeKey = stepsResetKey
+      effectiveStepJump = null
+      externalNonceByMerged.clear()
+    }
+    if (
+      stepJumpRequest &&
+      stepJumpRequest.nonce !== lastAcceptedExternalNonce &&
+      stepJumpMatchesSelection(displayedSelection, stepJumpRequest)
+    ) {
+      lastAcceptedExternalNonce = stepJumpRequest.nonce
+      const nextNonce = ++mergedJumpSeq
+      externalNonceByMerged.set(nextNonce, stepJumpRequest.nonce)
+      effectiveStepJump = { ...stepJumpRequest, nonce: nextNonce }
     }
   })
 
@@ -212,15 +257,16 @@
     effectiveStepJump = { ...jump, nonce: ++mergedJumpSeq }
   }
 
-  let stepsResetKey = $derived(
-    displayedSelection?.kind === 'loop'
-      ? displayedSelection.loop.key
-      : displayedSelection?.kind === 'repeat'
-        ? displayedSelection.result.id
-        : displayedSelection?.kind === 'case'
-          ? displayedSelection.evalCase.id
-          : null
-  )
+  function handleJumpApplied(applied: EvalStepJumpRequest) {
+    if (effectiveStepJump?.nonce === applied.nonce) {
+      effectiveStepJump = null
+    }
+    const externalNonce = externalNonceByMerged.get(applied.nonce)
+    if (externalNonce !== undefined) {
+      externalNonceByMerged.delete(applied.nonce)
+      onConsumeStepJump?.(externalNonce)
+    }
+  }
 
   let stepChartGroups = $derived.by((): EvalStepChartGroupInput[] => {
     const current = displayedSelection
@@ -240,7 +286,7 @@
       const res =
         current.kind === 'repeat'
           ? current.result
-          : results.find(item => grp.groupKey.endsWith(`:${item.id}`))
+          : results.find(item => item.id === grp.resultID)
       const color = multiRepeat ? palette[idx % palette.length]! : grp.color
       out.push({
         runID: grp.runID,
@@ -691,6 +737,7 @@
           jumpRequest={effectiveStepJump}
           {hydratedStepPayloads}
           {onRequestStepDetail}
+          onJumpApplied={handleJumpApplied}
           onSelectedStepChange={step => {
             activeChartStep = step
           }}

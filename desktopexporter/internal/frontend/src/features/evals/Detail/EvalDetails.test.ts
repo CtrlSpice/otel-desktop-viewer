@@ -2,6 +2,9 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { fireEvent, screen, waitFor, within } from '@testing-library/svelte'
 import EvalDetails from './EvalDetails.svelte'
+import EvalStepsBubble from './EvalStepsBubble.svelte'
+import EvalStepMetricsBubble from './EvalStepMetricsBubble.svelte'
+import StepsBarcode from '../StepsBarcode.svelte'
 import {
   buildEvalDetailGraders,
   buildEvalDetailMetadata,
@@ -702,8 +705,10 @@ describe('EvalDetails component', () => {
       // Duplicate Input tokens / Output tokens legend is removed in single-run mode.
       expect(within(bubble).queryByText('Input tokens')).toBeNull()
       expect(within(bubble).queryByText('Output tokens')).toBeNull()
-      // Uncluttered chart renders zero permanent beaded circle markers before selection.
-      expect(bubble.querySelectorAll('circle')).toHaveLength(0)
+      // Single-point series renders one visible point dot without a blank plot.
+      expect(
+        bubble.querySelectorAll('circle.eval-step-chart__single-point')
+      ).toHaveLength(1)
 
       await fireEvent.click(
         within(noCostToggle).getByRole('button', { name: 'Output' })
@@ -765,7 +770,9 @@ describe('EvalDetails component', () => {
       const costBubble = screen
         .getByText('Cost per step')
         .closest<HTMLElement>('.detail-bubble')!
-      expect(costBubble.querySelectorAll('circle')).toHaveLength(0)
+      expect(
+        costBubble.querySelectorAll('circle.eval-step-chart__single-point')
+      ).toHaveLength(1)
 
       const plotRoot = costBubble.querySelector('.lc-root-container')!
       expect(plotRoot).not.toBeNull()
@@ -831,5 +838,204 @@ describe('EvalDetails component', () => {
       widthSpy.mockRestore()
       heightSpy.mockRestore()
     }
+  })
+
+  it('consumes stepJumpRequest once without replaying across remounts, handles late hydration in EvalStepsBubble, and preserves unique chart surface IDs', async () => {
+    const baseRun = makeDetailRun()
+    const baseCase = baseRun.cases[0]!
+    const baseRes = baseCase.results[0]!
+    const twoPointRun: EvalRunDetail = {
+      ...baseRun,
+      cases: [
+        {
+          ...baseCase,
+          results: [
+            {
+              ...baseRes,
+              steps: [
+                baseRes.steps[0]!,
+                {
+                  ...baseRes.steps[0]!,
+                  id: 'st-model-2',
+                  ordinal: 1,
+                  totalTokens: 9_000n,
+                  inputTokens: 7_000n,
+                  outputTokens: 2_000n,
+                  cost: 0.04,
+                },
+              ],
+            },
+          ],
+        },
+      ],
+    }
+
+    const onConsumeStepJump = vi.fn()
+    const jumpReq = {
+      nonce: 42,
+      runID: 'run-1',
+      caseID: 'case-1',
+      resultID: 'res-1',
+      startIndex: 0,
+      endIndex: 1,
+    }
+    const view = renderWithContexts(EvalDetails, {
+      selection: resolveEvalSelection(twoPointRun, 'case:case-1'),
+      loading: false,
+      stepJumpRequest: jumpReq,
+      onConsumeStepJump,
+    })
+
+    await waitFor(() => {
+      expect(onConsumeStepJump).toHaveBeenCalledWith(42)
+    })
+
+    // Multi-point series omits single-point circles prior to selection/hover.
+    const chartBubble = screen
+      .getByText('Tokens per step')
+      .closest<HTMLElement>('.detail-bubble')!
+    expect(
+      chartBubble.querySelectorAll('circle.eval-step-chart__single-point')
+    ).toHaveLength(0)
+
+    // Switch back after clearing stepJumpRequest (mismatched case jump must not fire on wrong case).
+    onConsumeStepJump.mockClear()
+    await view.rerender({
+      component: EvalDetails,
+      componentProps: {
+        selection: resolveEvalSelection(twoPointRun, 'case:case-1'),
+        loading: false,
+        stepJumpRequest: {
+          nonce: 99,
+          runID: 'run-1',
+          caseID: 'other-case',
+          resultID: 'res-other',
+          startIndex: 0,
+          endIndex: 1,
+        },
+        onConsumeStepJump,
+      },
+    })
+    expect(onConsumeStepJump).not.toHaveBeenCalled()
+    view.unmount()
+
+    // Two EvalStepMetricsBubble instances produce distinct ChartKeyboardSurface IDs.
+    const groupOne = [
+      {
+        runID: 'run-1',
+        caseID: 'case-1',
+        resultID: 'res-1',
+        groupKey: 'run-1:res-1',
+        name: 'gpt-5',
+        isBase: false,
+        color: '#68a5d5',
+        currency: 'USD',
+        steps: twoPointRun.cases[0]!.results[0]!.steps,
+      },
+    ]
+    const dual = renderWithContexts(EvalStepMetricsBubble, {
+      groups: groupOne,
+    })
+    const secondSurface = renderWithContexts(EvalStepMetricsBubble, {
+      groups: groupOne,
+    })
+    const surfaces = screen.getAllByRole('application', {
+      name: 'Tokens per step chart',
+    })
+    expect(surfaces).toHaveLength(2)
+    expect(surfaces[0]!.id).not.toBe(surfaces[1]!.id)
+    dual.unmount()
+    secondSurface.unmount()
+
+    // Late hydration expands default EvalStepsBubble group and renders ARIA semantics on failed/selected steps.
+    const emptyStepsBubble = renderWithContexts(EvalStepsBubble, {
+      groups: [
+        {
+          runID: 'run-1',
+          caseID: 'case-1',
+          resultID: 'res-1',
+          groupKey: 'run-1:res-1',
+          name: 'gpt-5',
+          modelLabel: 'gpt-5',
+          isBase: false,
+          color: '#68a5d5',
+          allowColorPick: false,
+          stepCount: 1,
+          errorCount: 1,
+          steps: [],
+        },
+      ],
+      resetKey: 'case-1',
+    })
+    expect(screen.queryByText('search_logs')).toBeNull()
+    await emptyStepsBubble.rerender({
+      component: EvalStepsBubble,
+      componentProps: {
+        groups: [
+          {
+            runID: 'run-1',
+            caseID: 'case-1',
+            resultID: 'res-1',
+            groupKey: 'run-1:res-1',
+            name: 'gpt-5',
+            modelLabel: 'gpt-5',
+            isBase: false,
+            color: '#68a5d5',
+            allowColorPick: false,
+            stepCount: 1,
+            errorCount: 1,
+            steps: [
+              {
+                ...baseRes.steps[1]!,
+                id: 'hydrated-err',
+                name: 'search_logs',
+                hasError: true,
+                errorMessage: 'boom',
+              },
+            ],
+          },
+        ],
+        resetKey: 'case-1',
+      },
+    })
+    const stepButton = screen
+      .getByText('search_logs')
+      .closest('button') as HTMLButtonElement
+    expect(stepButton).toBeVisible()
+    expect(stepButton).toHaveAttribute('aria-pressed', 'false')
+    expect(
+      within(stepButton).getByRole('img', { name: 'Step error' })
+    ).toBeVisible()
+    emptyStepsBubble.unmount()
+
+    // StepsBarcode implements roving tabindex, Arrow navigation, and aria-pressed on right variant.
+    const onSelectSlot = vi.fn()
+    const barcodeView = renderWithContexts(StepsBarcode, {
+      variant: 'right',
+      stepCount: 3,
+      maxSteps: 3,
+      steps: [
+        { ...baseRes.steps[0]!, id: 's-1', name: 's1' },
+        { ...baseRes.steps[0]!, id: 's-2', name: 's2' },
+        { ...baseRes.steps[0]!, id: 's-3', name: 's3' },
+      ],
+      runColor: '#68a5d5',
+      selectedIndex: 1,
+      groupLabel: 'Steps for case-1',
+      onSelectSlot,
+    })
+    const barcodeGroup = screen.getByRole('group', { name: 'Steps for case-1' })
+    const pills = within(barcodeGroup).getAllByRole('button')
+    expect(pills).toHaveLength(3)
+    expect(pills[0]).toHaveAttribute('tabindex', '-1')
+    expect(pills[1]).toHaveAttribute('tabindex', '0')
+    expect(pills[1]).toHaveAttribute('aria-pressed', 'true')
+    expect(pills[2]).toHaveAttribute('tabindex', '-1')
+    pills[1]!.focus()
+    await fireEvent.keyDown(pills[1]!, { key: 'ArrowRight' })
+    expect(pills[2]).toHaveFocus()
+    await fireEvent.keyDown(pills[2]!, { key: 'Home' })
+    expect(pills[0]).toHaveFocus()
+    barcodeView.unmount()
   })
 })

@@ -1309,3 +1309,344 @@ func TestBatchDeduplicationRevisionPruningChunkingAndThreeHopSearch(t *testing.T
 		return nil
 	}))
 }
+
+func TestSearchEvalGradeCorrelationFloatPrecisionAndDeleteIsolation(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	st, err := store.NewStore(ctx, "", zap.NewNop())
+	require.NoError(t, err)
+	defer st.Close()
+
+	runOne := func(evalID, uniqueToken string, score float64) string {
+		out, inErr := evals.IngestExperiment(ctx, st, evals.ExperimentBatch{
+			Evaluation:        "Grade Correlation Suite",
+			Name:              evalID,
+			Source:            "harbor",
+			SourceEvalID:      ptr(evalID),
+			ObservedTimestamp: 1_700_000_000_000_000_000,
+			Results: []evals.ResultInput{{
+				Case: evals.CaseInput{
+					SourceCaseID: ptr("case-1"),
+					Input:        evals.StringValue("SharedNeedle " + uniqueToken),
+				},
+				Status: ptr("pass"),
+				Grades: []evals.GradeInput{
+					{Name: ptr("accuracy"), Passed: ptr(true), Score: ptr(score)},
+					{Name: ptr("safety"), Passed: ptr(false), Score: ptr(0.0)},
+				},
+			}},
+		}, nil)
+		require.NoError(t, inErr)
+		return ingest.FormatUUID(out.ExperimentID)
+	}
+
+	exp1 := runOne("exp-delete-me", "AlphaFirstRun", 0.87654321)
+	exp2 := runOne("exp-keep-me", "BetaSurvivingRun", 0.5)
+
+	countHits := func(q *search.QueryNode) []string {
+		runs, listErr := evals.ListRuns(ctx, st, evals.ListRunsOptions{Query: q, Limit: 50})
+		require.NoError(t, listErr)
+		var ids []string
+		for _, r := range runs {
+			ids = append(ids, r.ID)
+		}
+		return ids
+	}
+
+	// Sibling grade-boundary correlation must prevent Grade 1 (accuracy, passed=true) +
+	// Grade 2 (safety, passed=false) from matching grade.name='accuracy' AND grade.passed=false.
+	mismatchAlone := &search.QueryNode{
+		Type: "group",
+		Group: &search.QueryGroup{
+			LogicalOperator: "AND",
+			Children: []search.QueryNode{
+				{Type: "condition", Query: &search.Query{
+					Field:         &search.FieldDefinition{Name: "grade.name", SearchScope: "field"},
+					FieldOperator: "=",
+					Value:         "accuracy",
+				}},
+				{Type: "condition", Query: &search.Query{
+					Field:         &search.FieldDefinition{Name: "grade.passed", SearchScope: "field"},
+					FieldOperator: "=",
+					Value:         "false",
+				}},
+			},
+		},
+	}
+	assert.Empty(t, countHits(mismatchAlone), "mismatched grade fields across sibling grades must not match alone")
+
+	mismatchWithResult := &search.QueryNode{
+		Type: "group",
+		Group: &search.QueryGroup{
+			LogicalOperator: "AND",
+			Children: append(append([]search.QueryNode(nil), mismatchAlone.Group.Children...), search.QueryNode{
+				Type: "condition",
+				Query: &search.Query{
+					Field:         &search.FieldDefinition{Name: "result.status", SearchScope: "field"},
+					FieldOperator: "=",
+					Value:         "pass",
+				},
+			}),
+		},
+	}
+	assert.Empty(t, countHits(mismatchWithResult), "mismatched sibling grades must not match with result.status")
+
+	mismatchWithText := &search.QueryNode{
+		Type: "group",
+		Group: &search.QueryGroup{
+			LogicalOperator: "AND",
+			Children: append(append([]search.QueryNode(nil), mismatchAlone.Group.Children...), search.QueryNode{
+				Type:  "text",
+				Query: &search.Query{FieldOperator: "CONTAINS", Value: "SharedNeedle"},
+			}),
+		},
+	}
+	assert.Empty(t, countHits(mismatchWithText), "mismatched sibling grades must not match with free-text")
+
+	sameGradeMatch := &search.QueryNode{
+		Type: "group",
+		Group: &search.QueryGroup{
+			LogicalOperator: "AND",
+			Children: []search.QueryNode{
+				{Type: "condition", Query: &search.Query{
+					Field:         &search.FieldDefinition{Name: "grade.name", SearchScope: "field"},
+					FieldOperator: "=",
+					Value:         "accuracy",
+				}},
+				{Type: "condition", Query: &search.Query{
+					Field:         &search.FieldDefinition{Name: "grade.passed", SearchScope: "field"},
+					FieldOperator: "=",
+					Value:         "true",
+				}},
+			},
+		},
+	}
+	assert.ElementsMatch(t, []string{exp1, exp2}, countHits(sameGradeMatch))
+
+	// High-precision float (>6 significant digits) must match via FTS.
+	floatHits := countHits(&search.QueryNode{
+		Type:  "text",
+		Query: &search.Query{FieldOperator: "CONTAINS", Value: "0.87654321"},
+	})
+	assert.Equal(t, []string{exp1}, floatHits)
+
+	// Deleting one experiment must keep surviving experiment's root token postings intact.
+	require.NoError(t, st.WithDBWrite(func(db *sql.DB) error {
+		return evals.DeleteExperiments(ctx, db, []string{exp1})
+	}))
+	assert.Empty(t, countHits(&search.QueryNode{
+		Type:  "text",
+		Query: &search.Query{FieldOperator: "CONTAINS", Value: "AlphaFirstRun"},
+	}))
+	assert.Equal(t, []string{exp2}, countHits(&search.QueryNode{
+		Type:  "text",
+		Query: &search.Query{FieldOperator: "CONTAINS", Value: "SharedNeedle"},
+	}))
+	assert.Equal(t, []string{exp2}, countHits(&search.QueryNode{
+		Type:  "text",
+		Query: &search.Query{FieldOperator: "CONTAINS", Value: "BetaSurvivingRun"},
+	}))
+}
+
+func TestExperimentBatchedAndSplitStepVerification(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	st, err := store.NewStore(ctx, "", zap.NewNop())
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, st.Close()) })
+
+	ingestStepRun := func(evalID, stepKind, stepName string, stepOutput evals.Value) string {
+		out, inErr := evals.IngestExperiment(ctx, st, evals.ExperimentBatch{
+			Evaluation:        "step-batch-bench",
+			Name:              evalID,
+			Source:            "harbor",
+			SourceEvalID:      ptr(evalID),
+			ObservedTimestamp: 1700000100000000000,
+			Results: []evals.ResultInput{
+				{
+					Case: evals.CaseInput{
+						SourceCaseID: ptr("c-" + evalID),
+						Name:         ptr("case-" + evalID),
+					},
+					SourceResultID: ptr("r-" + evalID),
+					Status:         ptr("passed"),
+					Grades: []evals.GradeInput{
+						{Name: ptr("accuracy"), Passed: ptr(true), Score: ptr(1.0)},
+					},
+					Steps: []evals.StepInput{
+						{
+							SourceStepID: ptr("s-" + evalID),
+							Kind:         ptr(stepKind),
+							Name:         ptr(stepName),
+							Status:       ptr("ok"),
+							Output:       stepOutput,
+						},
+					},
+				},
+			},
+		}, nil)
+		require.NoError(t, inErr)
+		return ingest.FormatUUID(out.ExperimentID)
+	}
+
+	runScalar := ingestStepRun("run-scalar", "tool", "lookup schema", evals.StringValue("plain result"))
+	runPayload := ingestStepRun("run-payload", "model", "reason", evals.MapValue(map[string]evals.Value{
+		"note": evals.StringValue("deep tool call trace"),
+	}))
+	runSplit := ingestStepRun("run-split", "tool", "lookup", evals.StringValue("records loaded"))
+	runSecret := ingestStepRun("run-secret", "llm", "audit", evals.StringValue("contains secret payload"))
+
+	searchIDs := func(q *search.QueryNode) []string {
+		t.Helper()
+		runs, sErr := evals.SearchRuns(ctx, st, evals.ListRunsOptions{Query: q})
+		require.NoError(t, sErr)
+		ids := make([]string, len(runs))
+		for i, r := range runs {
+			ids[i] = r.ID
+		}
+		return ids
+	}
+
+	// Pass 1 scalar quoted phrase hit.
+	assert.Equal(t, []string{runScalar}, searchIDs(&search.QueryNode{
+		Type:  "text",
+		Query: &search.Query{FieldOperator: "CONTAINS", Value: `"lookup schema"`},
+	}))
+
+	// Pass 2 payload-only quoted phrase hit.
+	assert.Equal(t, []string{runPayload}, searchIDs(&search.QueryNode{
+		Type:  "text",
+		Query: &search.Query{FieldOperator: "CONTAINS", Value: `"tool call"`},
+	}))
+
+	// Pass 3 split phrase across eval_step_rows.name ("lookup") and eval_step_payloads.output ("records").
+	assert.Equal(t, []string{runSplit}, searchIDs(&search.QueryNode{
+		Type:  "text",
+		Query: &search.Query{FieldOperator: "CONTAINS", Value: `"lookup records"`},
+	}))
+
+	// OR between payload document attribute and quoted scalar phrase runs Pass 1 + Pass 2 cleanly.
+	orQuery := &search.QueryNode{
+		Type: "group",
+		Group: &search.QueryGroup{
+			LogicalOperator: "OR",
+			Children: []search.QueryNode{
+				{
+					Type: "condition",
+					Query: &search.Query{
+						Field:         &search.FieldDefinition{Owner: "step", Path: []any{"output", "note"}, SearchScope: "field", Type: "string"},
+						FieldOperator: "CONTAINS",
+						Value:         "deep tool",
+					},
+				},
+				{
+					Type:  "text",
+					Query: &search.Query{FieldOperator: "CONTAINS", Value: `"lookup schema"`},
+				},
+			},
+		},
+	}
+	assert.ElementsMatch(t, []string{runScalar, runPayload}, searchIDs(orQuery))
+
+	// AND query with scalar step column and text spans multiple runs in one batched verification pass.
+	andQuery := &search.QueryNode{
+		Type: "group",
+		Group: &search.QueryGroup{
+			LogicalOperator: "AND",
+			Children: []search.QueryNode{
+				{
+					Type: "condition",
+					Query: &search.Query{
+						Field:         &search.FieldDefinition{Name: "step.kind", SearchScope: "field"},
+						FieldOperator: "=",
+						Value:         "tool",
+					},
+				},
+				{
+					Type:  "text",
+					Query: &search.Query{FieldOperator: "CONTAINS", Value: "lookup"},
+				},
+			},
+		},
+	}
+	assert.ElementsMatch(t, []string{runScalar, runSplit}, searchIDs(andQuery))
+
+	andQuotedQuery := &search.QueryNode{
+		Type: "group",
+		Group: &search.QueryGroup{
+			LogicalOperator: "AND",
+			Children: []search.QueryNode{
+				{
+					Type: "condition",
+					Query: &search.Query{
+						Field:         &search.FieldDefinition{Name: "step.kind", SearchScope: "field"},
+						FieldOperator: "=",
+						Value:         "tool",
+					},
+				},
+				{
+					Type:  "text",
+					Query: &search.Query{FieldOperator: "CONTAINS", Value: `"lookup schema"`},
+				},
+			},
+		},
+	}
+	assert.Equal(t, []string{runScalar}, searchIDs(andQuotedQuery))
+
+	// NOT CONTAINS inside AND never skips eval_step_payloads, so runSecret is excluded.
+	notQuery := &search.QueryNode{
+		Type: "group",
+		Group: &search.QueryGroup{
+			LogicalOperator: "AND",
+			Children: []search.QueryNode{
+				{
+					Type: "condition",
+					Query: &search.Query{
+						Field:         &search.FieldDefinition{Name: "grade.name", SearchScope: "field"},
+						FieldOperator: "=",
+						Value:         "accuracy",
+					},
+				},
+				{
+					Type:  "text",
+					Query: &search.Query{FieldOperator: "NOT CONTAINS", Value: "secret"},
+				},
+			},
+		},
+	}
+	notHits := searchIDs(notQuery)
+	assert.ElementsMatch(t, []string{runScalar, runPayload, runSplit}, notHits)
+	assert.NotContains(t, notHits, runSecret)
+
+	// AND across case/result/experiment owners with a step-payload quoted phrase must match runPayload via precomputed masks.
+	for _, ownerField := range []struct {
+		field string
+		val   string
+	}{
+		{field: "case.name", val: "case-run-payload"},
+		{field: "result.status", val: "passed"},
+		{field: "evaluation", val: "step-batch-bench"},
+	} {
+		hits := searchIDs(&search.QueryNode{
+			Type: "group",
+			Group: &search.QueryGroup{
+				LogicalOperator: "AND",
+				Children: []search.QueryNode{
+					{
+						Type: "condition",
+						Query: &search.Query{
+							Field:         &search.FieldDefinition{Name: ownerField.field, SearchScope: "field"},
+							FieldOperator: "=",
+							Value:         ownerField.val,
+						},
+					},
+					{
+						Type:  "text",
+						Query: &search.Query{FieldOperator: "CONTAINS", Value: `"tool call"`},
+					},
+				},
+			},
+		})
+		assert.Equal(t, []string{runPayload}, hits, "field=%s", ownerField.field)
+	}
+}

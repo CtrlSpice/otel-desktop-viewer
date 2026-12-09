@@ -126,6 +126,7 @@
     type EvalSortDirection,
   } from './eval-format'
   import { foldRetryLoops, type EvalStepJumpRequest } from './eval-steps'
+  import { resultStepCount } from './eval-tree'
   import { createRead, createReadMap } from '@/services/reads'
   import { graphColorOverrides } from '@/state/graph-color-overrides.svelte'
   import { themeSignal } from '@/state/theme.svelte'
@@ -285,6 +286,35 @@
     return changed ? { ...run, cases: nextCases } : run
   }
 
+  function encodedPairKey(left: string, right: string): string {
+    return `${encodeURIComponent(left)}:${encodeURIComponent(right)}`
+  }
+
+  function pairKeyMatchesFirst(key: string, expectedFirst: string): boolean {
+    const colon = key.indexOf(':')
+    if (colon === -1) return false
+    try {
+      return decodeURIComponent(key.slice(0, colon)) === expectedFirst
+    } catch {
+      return false
+    }
+  }
+
+  function parsePairKey(
+    key: string
+  ): { readonly first: string; readonly second: string } | null {
+    const colon = key.indexOf(':')
+    if (colon === -1) return null
+    try {
+      return {
+        first: decodeURIComponent(key.slice(0, colon)),
+        second: decodeURIComponent(key.slice(colon + 1)),
+      }
+    } catch {
+      return null
+    }
+  }
+
   let sortColumn = $state<EvalRunSortColumn>('started')
   let sortDirection = $state<EvalSortDirection>('desc')
   let submittedRequest = $state.raw<ParsedSearchRequest | null>(null)
@@ -409,7 +439,11 @@
       if (rawCompareSelection.kind === 'compare') {
         const runIDs = compareModel.runs.map(run => run.id)
         const caseID = rawCompareSelection.row.caseID
-        return { key: `${runIDs.join(',')}:${caseID}`, runIDs, caseID }
+        return {
+          key: `cmp:${runIDs.map(encodeURIComponent).join(',')}:${encodeURIComponent(caseID)}`,
+          runIDs,
+          caseID,
+        }
       }
       if (
         rawCompareSelection.selection.kind === 'case' ||
@@ -417,7 +451,11 @@
       ) {
         const runID = rawCompareSelection.selection.run.id
         const caseID = rawCompareSelection.selection.evalCase.id
-        return { key: `${runID}:${caseID}`, runIDs: [runID], caseID }
+        return {
+          key: `single:${encodedPairKey(runID, caseID)}`,
+          runIDs: [runID],
+          caseID,
+        }
       }
       return null
     }
@@ -429,7 +467,11 @@
     ) {
       const runID = rawSingleSelection.run.id
       const caseID = rawSingleSelection.evalCase.id
-      return { key: `${runID}:${caseID}`, runIDs: [runID], caseID }
+      return {
+        key: `single:${encodedPairKey(runID, caseID)}`,
+        runIDs: [runID],
+        caseID,
+      }
     }
     return null
   })
@@ -442,14 +484,14 @@
       ) {
         const runID = rawCompareSelection.selection.run.id
         const stepID = rawCompareSelection.selection.step.id
-        return { key: `${runID}:${stepID}`, runID, stepID }
+        return { key: encodedPairKey(runID, stepID), runID, stepID }
       }
       return null
     }
     if (rawSingleSelection?.kind === 'step') {
       const runID = rawSingleSelection.run.id
       const stepID = rawSingleSelection.step.id
-      return { key: `${runID}:${stepID}`, runID, stepID }
+      return { key: encodedPairKey(runID, stepID), runID, stepID }
     }
     return null
   })
@@ -496,10 +538,7 @@
       const hydratedResult =
         hydratedCase.results.find(r => r.id === rawSingleSelection.result.id) ??
         rawSingleSelection.result
-      const prefix = rawSingleSelection.loop.key.slice(
-        0,
-        rawSingleSelection.loop.key.lastIndexOf(':')
-      )
+      const prefix = rawSingleSelection.loop.groupPrefix
       const matched = foldRetryLoops(hydratedResult.steps, prefix).find(
         item =>
           item.kind === 'loop' && item.loop.key === rawSingleSelection.loop.key
@@ -584,10 +623,7 @@
         const hydratedResult =
           hydratedCase.results.find(r => r.id === loopSelection.result.id) ??
           loopSelection.result
-        const prefix = loopSelection.loop.key.slice(
-          0,
-          loopSelection.loop.key.lastIndexOf(':')
-        )
+        const prefix = loopSelection.loop.groupPrefix
         const matched = foldRetryLoops(hydratedResult.steps, prefix).find(
           item =>
             item.kind === 'loop' && item.loop.key === loopSelection.loop.key
@@ -680,16 +716,115 @@
     }
   }
 
-  function clearHydratedStepsForRun(runID: string) {
+  function reconcileHydratedStepsForRun(freshRun: EvalRunDetail) {
+    const prevRunMap = hydratedStepsByRun.get(freshRun.id)
+    const validStepIDs = new Set<string>()
+    const nextCaseMap = new Map<
+      string,
+      ReadonlyMap<string, readonly EvalStep[]>
+    >()
+    let stepsMutated = false
+
+    for (const tc of freshRun.cases) {
+      const prevCaseMap = prevRunMap?.get(tc.id)
+      const nextResMap = new Map<string, readonly EvalStep[]>()
+      for (const res of tc.results) {
+        if (res.steps.length > 0) {
+          for (const st of res.steps) {
+            validStepIDs.add(st.id)
+          }
+          continue
+        }
+        const expectedCount = resultStepCount(res)
+        const cached = prevCaseMap?.get(res.id)
+        if (cached && cached.length > 0 && cached.length === expectedCount) {
+          nextResMap.set(res.id, cached)
+          for (const st of cached) {
+            validStepIDs.add(st.id)
+          }
+        } else if (cached) {
+          stepsMutated = true
+        }
+      }
+      if (nextResMap.size > 0) {
+        nextCaseMap.set(tc.id, nextResMap)
+      } else if (prevCaseMap && prevCaseMap.size > 0) {
+        stepsMutated = true
+      }
+    }
+
+    if (prevRunMap) {
+      for (const prevCaseID of prevRunMap.keys()) {
+        if (!nextCaseMap.has(prevCaseID)) {
+          stepsMutated = true
+          break
+        }
+      }
+    }
+
+    if (prevRunMap && (stepsMutated || nextCaseMap.size !== prevRunMap.size)) {
+      const nextByRun = new Map(hydratedStepsByRun)
+      if (nextCaseMap.size > 0) {
+        nextByRun.set(freshRun.id, nextCaseMap)
+      } else {
+        nextByRun.delete(freshRun.id)
+      }
+      hydratedStepsByRun = nextByRun
+    }
+
+    const validCaseIDs = new Set(freshRun.cases.map(tc => tc.id))
+    const staleHydrationKeys: string[] = []
+    for (const key of stepHydrationReads.keys()) {
+      const parsed = parsePairKey(key)
+      if (
+        parsed &&
+        parsed.first === freshRun.id &&
+        !validCaseIDs.has(parsed.second)
+      ) {
+        staleHydrationKeys.push(key)
+      }
+    }
+    for (const key of staleHydrationKeys) {
+      stepHydrationReads.delete(key)
+    }
+
+    let payloadsMutated = false
+    const nextPayloads = new Map(hydratedStepPayloads)
+    for (const [key, detail] of nextPayloads.entries()) {
+      if (detail.runID === freshRun.id && !validStepIDs.has(detail.step.id)) {
+        nextPayloads.delete(key)
+        payloadsMutated = true
+      }
+    }
+    if (payloadsMutated) {
+      hydratedStepPayloads = nextPayloads
+    }
+
+    const stalePayloadKeys: string[] = []
+    for (const key of stepPayloadReads.keys()) {
+      const parsed = parsePairKey(key)
+      if (
+        parsed &&
+        parsed.first === freshRun.id &&
+        !validStepIDs.has(parsed.second)
+      ) {
+        stalePayloadKeys.push(key)
+      }
+    }
+    for (const key of stalePayloadKeys) {
+      stepPayloadReads.delete(key)
+    }
+  }
+
+  function purgeHydratedRun(runID: string) {
     if (hydratedStepsByRun.has(runID)) {
       const next = new Map(hydratedStepsByRun)
       next.delete(runID)
       hydratedStepsByRun = next
     }
-    const prefix = `${runID}:`
     const keysToDelete: string[] = []
     for (const key of stepHydrationReads.keys()) {
-      if (key.startsWith(prefix)) {
+      if (pairKeyMatchesFirst(key, runID)) {
         keysToDelete.push(key)
       }
     }
@@ -698,8 +833,8 @@
     }
     let payloadsMutated = false
     const nextPayloads = new Map(hydratedStepPayloads)
-    for (const key of nextPayloads.keys()) {
-      if (key.startsWith(prefix)) {
+    for (const [key, detail] of nextPayloads.entries()) {
+      if (detail.runID === runID || pairKeyMatchesFirst(key, runID)) {
         nextPayloads.delete(key)
         payloadsMutated = true
       }
@@ -709,7 +844,7 @@
     }
     const payloadReadKeys: string[] = []
     for (const key of stepPayloadReads.keys()) {
-      if (key.startsWith(prefix)) {
+      if (pairKeyMatchesFirst(key, runID)) {
         payloadReadKeys.push(key)
       }
     }
@@ -719,7 +854,7 @@
   }
 
   function requestStepDetail(runID: string, stepID: string): Promise<void> {
-    const key = `${runID}:${stepID}`
+    const key = encodedPairKey(runID, stepID)
     if (hydratedStepPayloads.has(key)) return Promise.resolve()
     return stepPayloadReads.for(key).load(
       signal => telemetryAPI.getEvalStep(runID, stepID, signal),
@@ -735,6 +870,12 @@
     activeStepJump = { ...jump, nonce: ++workspaceJumpNonce }
   }
 
+  function consumeStepJump(nonce: number) {
+    if (activeStepJump?.nonce === nonce) {
+      activeStepJump = null
+    }
+  }
+
   function cancelStepHydrations() {
     batchStepQueueToken++
     stepHydrationReads.clear()
@@ -744,7 +885,7 @@
     if (hydratedStepsByRun.get(runID)?.has(caseID)) {
       return Promise.resolve()
     }
-    const key = `${runID}:${caseID}`
+    const key = encodedPairKey(runID, caseID)
     return stepHydrationReads.for(key).load(
       signal => telemetryAPI.getEvalCase([runID], caseID, signal),
       detail => {
@@ -774,12 +915,49 @@
     }
   }
 
+  function fetchRunView(
+    runID: string,
+    signal: AbortSignal
+  ): Promise<EvalRunDetail> {
+    const query = submittedRequest?.predicate ?? undefined
+    return query
+      ? telemetryAPI.getEvalRun(runID, signal, query)
+      : telemetryAPI.getEvalRun(runID, signal)
+  }
+
+  function pruneCompareTargetsForBase(detail: EvalRunDetail) {
+    const nextComparable = new Set(detail.comparableRunIDs)
+    const hadTargets = compareTargetIDs.length > 0
+    const surviving = compareTargetIDs.filter(
+      id => id !== detail.id && nextComparable.has(id)
+    )
+    const survivingSet = new Set(surviving)
+    for (const prevID of compareTargetIDs) {
+      if (!survivingSet.has(prevID)) {
+        compareRunReads.delete(prevID)
+      }
+    }
+    if (hadTargets && surviving.length === 0) {
+      if (detail.comparableRunIDs.length === 0) {
+        exitCompareMode()
+      } else {
+        compareTargetIDs = []
+        selectedCompareRowID = null
+      }
+    } else if (surviving.length !== compareTargetIDs.length) {
+      compareTargetIDs = surviving
+    }
+  }
+
   function loadSelectedRun(runID: string): Promise<void> {
     return runDetailRead.load(
-      signal => telemetryAPI.getEvalRun(runID, signal),
+      signal => fetchRunView(runID, signal),
       detail => {
-        clearHydratedStepsForRun(detail.id)
+        reconcileHydratedStepsForRun(detail)
         displayedRun = detail
+        if (compareMode) {
+          pruneCompareTargetsForBase(detail)
+        }
       },
       {
         onError: () => {
@@ -790,6 +968,25 @@
         },
       }
     )
+  }
+
+  function loadCompareTargetRun(runID: string): Promise<void> {
+    return compareRunReads.for(runID).load(
+      signal => fetchRunView(runID, signal),
+      detail => {
+        reconcileHydratedStepsForRun(detail)
+      }
+    )
+  }
+
+  function retryCompareRun(runID: string) {
+    if (!compareMode || !compareTargetIDs.includes(runID)) return
+    void loadCompareTargetRun(runID)
+  }
+
+  function removeCompareRun(runID: string) {
+    compareTargetIDs = compareTargetIDs.filter(id => id !== runID)
+    compareRunReads.delete(runID)
   }
 
   function loadCaseDetail(target: CaseDetailTarget): Promise<void> {
@@ -822,33 +1019,30 @@
   }
 
   async function refreshWorkspace(): Promise<void> {
-    const listTask = loadRuns()
     const currentID = untrack(() => selectedRunID)
-    const tasks: Promise<void>[] = [listTask]
+    const runTasks: Promise<void>[] = [loadRuns()]
     if (currentID !== null) {
-      tasks.push(loadSelectedRun(currentID))
+      runTasks.push(loadSelectedRun(currentID))
     }
     if (untrack(() => compareMode)) {
       for (const targetID of untrack(() => compareTargetIDs)) {
-        tasks.push(
-          compareRunReads.for(targetID).load(
-            signal => telemetryAPI.getEvalRun(targetID, signal),
-            detail => {
-              clearHydratedStepsForRun(detail.id)
-            }
-          )
-        )
+        runTasks.push(loadCompareTargetRun(targetID))
       }
     }
+    await Promise.all(runTasks)
+
+    const detailTasks: Promise<void>[] = []
     const caseTarget = untrack(() => activeCaseTarget)
     if (caseTarget !== null) {
-      tasks.push(loadCaseDetail(caseTarget))
+      detailTasks.push(loadCaseDetail(caseTarget))
     }
     const stepTarget = untrack(() => activeStepTarget)
     if (stepTarget !== null) {
-      tasks.push(loadStepDetail(stepTarget))
+      detailTasks.push(loadStepDetail(stepTarget))
     }
-    await Promise.all(tasks)
+    if (detailTasks.length > 0) {
+      await Promise.all(detailTasks)
+    }
   }
 
   // Ensure initial fetch runs even if drawer search mounts asynchronously.
@@ -871,9 +1065,17 @@
     }
   })
 
+  let lastHandledRunID: string | null = null
+
   $effect.pre(() => {
     const runID = selectedRunID
     untrack(() => {
+      if (runID !== lastHandledRunID) {
+        lastHandledRunID = runID
+        cancelStepHydrations()
+        stepPayloadReads.clear()
+        activeStepJump = null
+      }
       if (runID !== null) {
         void loadSelectedRun(runID)
       } else {
@@ -881,8 +1083,34 @@
         runDetailRead.clearError()
         displayedRun = null
         selectedTreeRowID = null
+        if (compareMode) {
+          exitCompareMode()
+        }
       }
     })
+  })
+
+  $effect.pre(() => {
+    const jump = activeStepJump
+    if (!jump) return
+    if (compareMode) {
+      if (!rawCompareSelection) return
+      if (
+        rawCompareSelection.kind !== 'compare' ||
+        rawCompareSelection.row.caseID !== jump.caseID
+      ) {
+        activeStepJump = null
+      }
+      return
+    }
+    if (!rawSingleSelection) return
+    if (
+      rawSingleSelection.kind === 'step' ||
+      rawSingleSelection.run.id !== jump.runID ||
+      rawSingleSelection.evalCase.id !== jump.caseID
+    ) {
+      activeStepJump = null
+    }
   })
 
   $effect.pre(() => {
@@ -920,6 +1148,15 @@
   function handleSearchRequest(request: ParsedSearchRequest | null) {
     submittedRequest = request
     void loadRuns()
+    const currentID = selectedRunID
+    if (currentID !== null) {
+      void loadSelectedRun(currentID)
+    }
+    if (compareMode) {
+      for (const targetID of compareTargetIDs) {
+        void loadCompareTargetRun(targetID)
+      }
+    }
   }
 
   function handleSortChange(
@@ -983,17 +1220,11 @@
     if (!compareMode || !displayedRun) return
     if (runID === displayedRun.id || !comparableSet.has(runID)) return
     if (compareTargetIDs.includes(runID)) {
-      compareTargetIDs = compareTargetIDs.filter(id => id !== runID)
-      compareRunReads.delete(runID)
+      removeCompareRun(runID)
       return
     }
     compareTargetIDs = [...compareTargetIDs, runID]
-    void compareRunReads.for(runID).load(
-      signal => telemetryAPI.getEvalRun(runID, signal),
-      detail => {
-        clearHydratedStepsForRun(detail.id)
-      }
-    )
+    void loadCompareTargetRun(runID)
   }
 
   function selectRun(runID: string) {
@@ -1031,7 +1262,7 @@
       caseDetailRead.clear()
       stepDetailRead.clear()
       cancelStepHydrations()
-      clearHydratedStepsForRun(runID)
+      purgeHydratedRun(runID)
       if (compareMode) {
         exitCompareMode()
       }
@@ -1045,6 +1276,28 @@
           : 'Could not delete the selected run.'
     }
   }
+
+  let retainedListError = $derived(
+    listRead.error && runs.length > 0 ? listRead.error : null
+  )
+
+  let retainedRunError = $derived(
+    runDetailRead.error && displayedRun ? runDetailRead.error : null
+  )
+
+  let compareErrors = $derived(
+    compareTargetIDs.flatMap(runID => {
+      const err = compareRunReads.get(runID)?.error
+      if (!err) return []
+      const summary = runs.find(r => r.id === runID)
+      const label = summary
+        ? (runDisplayNames.get(summary.id) ?? summary.name)
+        : runID
+      return [{ runID, label, error: err }]
+    })
+  )
+
+  let hasActiveSearch = $derived(Boolean(submittedRequest?.predicate))
 
   let detailPending = $derived(
     runDetailRead.pending ||
@@ -1263,6 +1516,24 @@
       <p class="px-6 py-3 text-sm text-papaya" role="alert">{actionError}</p>
     {/if}
 
+    {#if retainedListError || retainedRunError}
+      <div
+        class="flex items-center justify-between gap-2 px-4 py-2 text-xs text-error"
+        role="alert"
+      >
+        <span class="min-w-0 truncate">
+          {retainedRunError ?? retainedListError}
+        </span>
+        <button
+          type="button"
+          class="btn btn-ghost btn-xs font-normal"
+          onclick={() => void refreshWorkspace()}
+        >
+          Retry
+        </button>
+      </div>
+    {/if}
+
     {#if listRead.error && runs.length === 0}
       <p class="p-6 text-sm text-papaya" role="alert">{listRead.error}</p>
     {:else if runDetailRead.error && !displayedRun}
@@ -1270,10 +1541,15 @@
     {:else if compareMode && effectiveRun}
       <EvalCompareTree
         baseRun={effectiveRun}
+        baseDisplayName={runDisplayNames.get(effectiveRun.id)}
         targetRuns={loadedTargetRuns}
         runColors={resolvedRunColors}
         bind:selectedRowID={selectedCompareRowID}
         pendingTargets={compareRunReads.pending}
+        {hasActiveSearch}
+        {compareErrors}
+        onRetryCompareRun={retryCompareRun}
+        onRemoveCompareRun={removeCompareRun}
         onRequestCaseSteps={requestCaseSteps}
         onExpandAllSteps={requestBatchCaseSteps}
         onCollapseAllSteps={cancelStepHydrations}
@@ -1283,6 +1559,8 @@
       {@const activeRun = effectiveRun}
       <EvalRunTree
         run={activeRun}
+        displayName={runDisplayNames.get(activeRun.id)}
+        {hasActiveSearch}
         bind:selectedRowID={selectedTreeRowID}
         onRequestCaseSteps={requestCaseSteps}
         onExpandAllSteps={(runID, caseIDs) =>
@@ -1309,11 +1587,15 @@
             ? compareDetailState.resolution.selection
             : null}
           runColor={resolvedRunColors.get(rawCompareSelection.selection.run.id)}
+          runDisplayName={runDisplayNames.get(
+            rawCompareSelection.selection.run.id
+          )}
           loading={detailPending}
           error={detailError}
           stepJumpRequest={activeStepJump}
           {hydratedStepPayloads}
           onRequestStepDetail={requestStepDetail}
+          onConsumeStepJump={consumeStepJump}
         />
       {:else}
         <EvalCompareDetails
@@ -1328,16 +1610,21 @@
           stepJumpRequest={activeStepJump}
           {hydratedStepPayloads}
           onRequestStepDetail={requestStepDetail}
+          onConsumeStepJump={consumeStepJump}
         />
       {/if}
     {:else}
       <EvalDetails
         selection={detailSelection}
+        runDisplayName={detailSelection
+          ? runDisplayNames.get(detailSelection.run.id)
+          : undefined}
         loading={detailPending}
         error={detailError}
         stepJumpRequest={activeStepJump}
         {hydratedStepPayloads}
         onRequestStepDetail={requestStepDetail}
+        onConsumeStepJump={consumeStepJump}
       />
     {/if}
   {/snippet}

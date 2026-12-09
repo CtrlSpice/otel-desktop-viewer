@@ -63,7 +63,7 @@ func NewSharedScope(queries []SharedSignalQuery) *SharedScope {
 	ctes := make([]string, 0, len(words)+len(singleWords)+len(phrases))
 	args := make([]any, len(words))
 	for i, word := range words {
-		args[i] = word
+		args[i] = strings.ToLower(word)
 		param := fmt.Sprintf("$%d", i+1)
 		toksName := fmt.Sprintf("search_shared_toks_%d", i)
 		ctes = append(ctes, toksName+` as materialized (select id from search_tokens where `+TokenPredicateSQL(word, param)+`)`)
@@ -180,6 +180,9 @@ func BuildSearchSQLWithScope(node *search.QueryNode, mapper search.FieldMapper, 
 }
 
 func buildSearchSQLInternal(node *search.QueryNode, mapper search.FieldMapper, timeCondition string, timeParams []search.NamedParam, signal, scope string, shared *SharedScope, opts SearchOptions) (string, string, []any, error) {
+	if err := search.ValidateQueryTree(node); err != nil {
+		return "", "", nil, err
+	}
 	hasText := search.HasUntargetedText(node)
 	useNative := !hasText &&
 		(opts.SkipAttributeCatalogue || !hasCatalogueAttribute(signal, node)) &&
@@ -446,7 +449,7 @@ func singleTextSearchSQL(node *search.QueryNode, timeCondition string, timeParam
 		sigFilter := SignalFilterSQL([]string{signal})
 		tokNames := make([]string, len(words))
 		for i, w := range words {
-			params = append(params, search.NamedParam{Name: fmt.Sprintf("text_%d", len(params)), Value: w})
+			params = append(params, search.NamedParam{Name: fmt.Sprintf("text_%d", len(params)), Value: strings.ToLower(w)})
 			param := fmt.Sprintf("$%d", len(params))
 			tokName := fmt.Sprintf("search_matched_toks_%d", i)
 			tokNames[i] = tokName
@@ -635,15 +638,35 @@ func compileSearchPlan(node *search.QueryNode, mapper search.FieldMapper, signal
 		if op != "AND" && op != "OR" {
 			return planNode{}, false, fmt.Errorf("invalid logical operator %s: %w", node.Group.LogicalOperator, search.ErrInvalidQuery)
 		}
+		if signal == "experiment" && op == "AND" {
+			node = distributeExperimentGradeAND(node)
+			op = strings.ToUpper(node.Group.LogicalOperator)
+			if op == "OR" {
+				return compileSearchPlan(node, mapper, signal, hits, params, opts)
+			}
+		}
 		var children []planNode
+		var pureGrades []*search.QueryNode
 		for i := range node.Group.Children {
-			child, ok, err := compileSearchPlan(&node.Group.Children[i], mapper, signal, hits, params, opts)
+			ch := &node.Group.Children[i]
+			if op == "AND" && isPureGradeNode(signal, ch) {
+				pureGrades = append(pureGrades, ch)
+				continue
+			}
+			child, ok, err := compileSearchPlan(ch, mapper, signal, hits, params, opts)
 			if err != nil {
 				return planNode{}, false, fmt.Errorf("BuildConditions: %w", err)
 			}
 			if ok {
 				children = append(children, child)
 			}
+		}
+		if len(pureGrades) > 0 {
+			gradeHit, err := compilePureGradeGroupHit(pureGrades, mapper, params, hits)
+			if err != nil {
+				return planNode{}, false, fmt.Errorf("BuildConditions: %w", err)
+			}
+			children = append(children, gradeHit)
 		}
 		if len(children) == 0 {
 			return planNode{}, false, nil
@@ -991,7 +1014,7 @@ func buildExperimentCTEs(hits []rawHit) []string {
 		 where o.signal='experiment' and o.id in (`+strings.Join(rawUnions, " union ")+`)
 		)`,
 		`search_scope_chains as materialized (
-		 select c.id as candidate_id, c.ref, c.parent_ref, p.parent_ref as grandparent_ref, g.parent_ref as great_grandparent_ref
+		 select c.id as candidate_id, c.owner, c.ref, c.parent_ref, p.parent_ref as grandparent_ref, g.parent_ref as great_grandparent_ref
 		 from search_active_owners c
 		 left join search_owners p on p.signal='experiment' and p.ref=c.parent_ref
 		 left join search_owners g on g.signal='experiment' and g.ref=p.parent_ref
@@ -1002,7 +1025,7 @@ func buildExperimentCTEs(hits []rawHit) []string {
 		 union all
 		 select sc.candidate_id, rg.ref
 		 from search_scope_chains sc
-		 join search_active_owners rg on rg.owner='grade' and rg.parent_ref in (sc.ref, sc.parent_ref, sc.grandparent_ref, sc.great_grandparent_ref)
+		 join search_active_owners rg on rg.owner='grade' and sc.owner <> 'grade' and rg.parent_ref in (sc.ref, sc.parent_ref, sc.grandparent_ref, sc.great_grandparent_ref)
 		)`,
 		`search_scope as materialized (
 		 select distinct r.candidate_id, o.id as owner_id
@@ -1063,6 +1086,16 @@ func buildSpanCTEs(hits []rawHit, needChildScoping bool) []string {
 					" union all select candidate_id from ("+
 					fmt.Sprintf("select cc.id as candidate_id from search_child_chains cc where cc.id in(select id from %s where kind=%d)", h.rawName, ownerKindSpanChild)+
 					" union select cc.id as candidate_id from search_child_chains cc where cc.span_owner_id in(select id from "+rootName+")))",
+			)
+			continue
+		}
+		if h.owner == "span" && needChildren {
+			rootName := fmt.Sprintf("search_roots_%d", i)
+			ctes = append(ctes, rootName+" as materialized (select id from "+h.rawName+")")
+			ctes = append(ctes,
+				h.hitName+" as ("+
+					"select id as candidate_id from "+rootName+
+					" union select cc.id as candidate_id from search_child_chains cc where cc.span_owner_id in(select id from "+rootName+"))",
 			)
 			continue
 		}
@@ -1149,4 +1182,181 @@ func buildMetricCTEs(hits []rawHit) []string {
 		}
 	}
 	return ctes
+}
+
+func isPureGradeNode(signal string, node *search.QueryNode) bool {
+	if signal != "experiment" || node == nil {
+		return false
+	}
+	switch node.Type {
+	case "condition":
+		if node.Query == nil || node.Query.Field == nil || len(node.Query.Field.UnscopedPath()) > 0 {
+			return false
+		}
+		if f := node.Query.Field; f.Owner == "" && f.SearchScope == "global" {
+			return false
+		}
+		ref, err := node.Query.Field.Reference(signal)
+		return err == nil && ref.Owner == "grade"
+	case "group":
+		if node.Group == nil || len(node.Group.Children) == 0 {
+			return false
+		}
+		op := strings.ToUpper(node.Group.LogicalOperator)
+		if op != "AND" && op != "OR" {
+			return false
+		}
+		for i := range node.Group.Children {
+			if !isPureGradeNode(signal, &node.Group.Children[i]) {
+				return false
+			}
+		}
+		return true
+	default:
+		return false
+	}
+}
+
+func hasGradeCondition(signal string, node *search.QueryNode) bool {
+	if signal != "experiment" || node == nil {
+		return false
+	}
+	if node.Type == "condition" {
+		return isPureGradeNode(signal, node)
+	}
+	if node.Type == "group" && node.Group != nil {
+		for i := range node.Group.Children {
+			if hasGradeCondition(signal, &node.Group.Children[i]) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// distributeExperimentGradeAND expands small mixed OR children carrying grade predicates
+// inside an experiment AND group so sibling grade predicates correlate on one eval_grades row.
+func distributeExperimentGradeAND(node *search.QueryNode) *search.QueryNode {
+	if node == nil || node.Type != "group" || node.Group == nil || !strings.EqualFold(node.Group.LogicalOperator, "AND") {
+		return node
+	}
+	var fixed []search.QueryNode
+	var mixedORs [][]search.QueryNode
+	hasOtherGrade := false
+	combos := 1
+	for i := range node.Group.Children {
+		ch := &node.Group.Children[i]
+		if ch.Type == "group" && ch.Group != nil && strings.EqualFold(ch.Group.LogicalOperator, "OR") &&
+			len(ch.Group.Children) > 0 && hasGradeCondition("experiment", ch) && !isPureGradeNode("experiment", ch) {
+			if combos*len(ch.Group.Children) > 8 {
+				return node
+			}
+			combos *= len(ch.Group.Children)
+			mixedORs = append(mixedORs, ch.Group.Children)
+			continue
+		}
+		if hasGradeCondition("experiment", ch) {
+			hasOtherGrade = true
+		}
+		fixed = append(fixed, *ch)
+	}
+	if len(mixedORs) == 0 || (!hasOtherGrade && len(mixedORs) < 2) {
+		return node
+	}
+	branches := [][]search.QueryNode{fixed}
+	for _, opts := range mixedORs {
+		next := make([][]search.QueryNode, 0, len(branches)*len(opts))
+		for _, br := range branches {
+			for _, opt := range opts {
+				dup := make([]search.QueryNode, 0, len(br)+1)
+				dup = append(dup, br...)
+				dup = append(dup, opt)
+				next = append(next, dup)
+			}
+		}
+		branches = next
+	}
+	orChildren := make([]search.QueryNode, len(branches))
+	for i, br := range branches {
+		orChildren[i] = search.QueryNode{
+			Type:  "group",
+			Group: &search.QueryGroup{LogicalOperator: "AND", Children: br},
+		}
+	}
+	return &search.QueryNode{
+		Type:  "group",
+		Group: &search.QueryGroup{LogicalOperator: "OR", Children: orChildren},
+	}
+}
+
+func compilePureGradeNodeSQL(node *search.QueryNode, mapper search.FieldMapper, params *[]search.NamedParam) (string, error) {
+	switch node.Type {
+	case "condition":
+		expressions, err := mapper(node.Query.Field, node.Query, params)
+		if err != nil {
+			return "", fmt.Errorf("resolve search value: %w", err)
+		}
+		parts := make([]string, 0, len(expressions))
+		for _, e := range expressions {
+			e.Correlation = ""
+			cond, err := search.BuildOperatorCondition(e, node.Query, params)
+			if err != nil {
+				return "", fmt.Errorf("build operator condition: %w", err)
+			}
+			parts = append(parts, cond)
+		}
+		if len(parts) == 0 {
+			return "false", nil
+		}
+		if len(parts) == 1 {
+			return parts[0], nil
+		}
+		return "(" + strings.Join(parts, " and ") + ")", nil
+	case "group":
+		op := strings.ToUpper(node.Group.LogicalOperator)
+		joiner := " and "
+		if op == "OR" {
+			joiner = " or "
+		}
+		parts := make([]string, len(node.Group.Children))
+		for i := range node.Group.Children {
+			p, err := compilePureGradeNodeSQL(&node.Group.Children[i], mapper, params)
+			if err != nil {
+				return "", err
+			}
+			parts[i] = p
+		}
+		if len(parts) == 1 {
+			return parts[0], nil
+		}
+		return "(" + strings.Join(parts, joiner) + ")", nil
+	default:
+		return "false", nil
+	}
+}
+
+func compilePureGradeGroupHit(nodes []*search.QueryNode, mapper search.FieldMapper, params *[]search.NamedParam, hits *[]rawHit) (planNode, error) {
+	parts := make([]string, len(nodes))
+	for i, n := range nodes {
+		p, err := compilePureGradeNodeSQL(n, mapper, params)
+		if err != nil {
+			return planNode{}, err
+		}
+		parts[i] = p
+	}
+	predicate := parts[0]
+	if len(parts) > 1 {
+		predicate = "(" + strings.Join(parts, " and ") + ")"
+	}
+	idx := len(*hits)
+	rawName := fmt.Sprintf("search_raw_%d", idx)
+	hitName := fmt.Sprintf("search_native_hits_%d", idx)
+	*hits = append(*hits, rawHit{
+		rawName: rawName,
+		hitName: hitName,
+		owner:   "grade",
+		sql: `select matched.id from search_owners matched join eval_grades g on matched.ref='experiment:grade:'||g.id::varchar` +
+			` where matched.signal='experiment' and matched.owner='grade' and (` + predicate + `)`,
+	})
+	return makePlanCand(hitName), nil
 }

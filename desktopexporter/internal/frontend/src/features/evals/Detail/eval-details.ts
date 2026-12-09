@@ -18,7 +18,13 @@ import {
   caseOutcomeDot,
   computeCaseGraderCell,
   computeResultGraderCell,
+  evalCaseRowID,
+  evalRepeatLoopPrefix,
+  evalRepeatRowID,
+  evalSingleLoopPrefix,
+  evalStepRowID,
   graderHasPassRule,
+  isFiniteEvalNumber,
   resultOutcomeDot,
 } from '../eval-tree'
 
@@ -95,7 +101,7 @@ export function resolveEvalSelection(
   }
   for (let caseIndex = 0; caseIndex < run.cases.length; caseIndex++) {
     const evalCase = run.cases[caseIndex]
-    const caseKey = `case:${evalCase.id}`
+    const caseKey = evalCaseRowID(evalCase.id)
     if (selectedRowID === caseKey) {
       return { kind: 'case', run, evalCase, caseIndex }
     }
@@ -103,7 +109,7 @@ export function resolveEvalSelection(
 
     if (evalCase.results.length === 1) {
       const result = evalCase.results[0]
-      const loopPrefix = `${caseKey}:res:${result.id}:loop`
+      const loopPrefix = evalSingleLoopPrefix(evalCase.id, result.id)
       if (selectedRowID.startsWith(`${loopPrefix}:`)) {
         const folded = foldRetryLoops(result.steps, loopPrefix)
         const matched = folded.find(
@@ -121,7 +127,7 @@ export function resolveEvalSelection(
         }
       }
       for (const step of result.steps) {
-        if (selectedRowID === `${caseKey}:step:${step.id}`) {
+        if (selectedRowID === evalStepRowID(caseKey, step.id)) {
           return { kind: 'step', run, evalCase, caseIndex, result, step }
         }
       }
@@ -133,7 +139,7 @@ export function resolveEvalSelection(
       repeatIndex++
     ) {
       const result = evalCase.results[repeatIndex]
-      const repKey: string = `${caseKey}:rep:${result.id}`
+      const repKey: string = evalRepeatRowID(evalCase.id, result.id)
       if (selectedRowID === repKey) {
         return {
           kind: 'repeat',
@@ -145,7 +151,7 @@ export function resolveEvalSelection(
         }
       }
       if (!selectedRowID.startsWith(`${repKey}:`)) continue
-      const repLoopPrefix = `${repKey}:loop`
+      const repLoopPrefix = evalRepeatLoopPrefix(evalCase.id, result.id)
       if (selectedRowID.startsWith(`${repLoopPrefix}:`)) {
         const folded = foldRetryLoops(result.steps, repLoopPrefix)
         const matched = folded.find(
@@ -163,7 +169,7 @@ export function resolveEvalSelection(
         }
       }
       for (const step of result.steps) {
-        if (selectedRowID === `${repKey}:step:${step.id}`) {
+        if (selectedRowID === evalStepRowID(repKey, step.id)) {
           return { kind: 'step', run, evalCase, caseIndex, result, step }
         }
       }
@@ -285,7 +291,7 @@ function singleResultGraderRow(
   }
 
   const hasPassRule = graderHasPassRule(run.cases, graderName, isPrimary)
-  const score = grade?.score ?? null
+  const score = isFiniteEvalNumber(grade?.score) ? grade.score : null
   const scoreText = score !== null ? formatEvalScore(score) : ''
   const passed = grade?.passed ?? fallbackPass
   const explanation = grade?.explanation?.trim() || null
@@ -439,7 +445,7 @@ export function formatSingleCost(
   cost: number | null,
   currency: string | null
 ): string | null {
-  if (cost === null) return null
+  if (!isFiniteEvalNumber(cost)) return null
   const trimmedCurrency = currency?.trim() || null
   if (!trimmedCurrency) {
     return formatEvalCost(cost, null, { kind: 'none' })
@@ -481,14 +487,14 @@ export function sumCaseCostWithCurrency(
   let any = false
   const currencies = new Set<string>()
   for (const result of results) {
-    if (result.cost !== null) {
+    if (isFiniteEvalNumber(result.cost)) {
       sum += result.cost
       any = true
     }
     const curr = result.costCurrency?.trim()
     if (curr) currencies.add(curr)
   }
-  if (!any || currencies.size > 1) {
+  if (!any || currencies.size > 1 || !Number.isFinite(sum)) {
     return { cost: null, currency: null }
   }
   const [singleCurrency] = currencies
@@ -797,7 +803,7 @@ export function serializeResultJSON(result: EvalResult): string {
     ['totalTokens', serializeNullableBigInt(result.totalTokens)],
     ['cost', serializeNullableNumber(result.cost)],
     ['costCurrency', serializeNullableString(result.costCurrency)],
-    ['toolCallCount', String(result.toolCallCount)],
+    ['toolCallCount', serializeNullableNumber(result.toolCallCount)],
     ['grades', `[${result.grades.map(serializeGradeJSON).join(',')}]`],
     ['steps', `[${result.steps.map(serializeStepJSON).join(',')}]`],
   ])

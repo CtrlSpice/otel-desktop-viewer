@@ -405,7 +405,8 @@ func TestFreeTextUsesTokenTrigramPrefilterAndSignalPostings(t *testing.T) {
 	single := &search.QueryNode{Type: "text", Query: &search.Query{FieldOperator: "CONTAINS", Value: "checkout"}}
 	cte, where, args, err := BuildSearchSQLWithOptions(single, testMapper("span"), "time_ok", nil, "span", stdSpanScope, nil, SearchOptions{TraceLevelEligibility: true})
 	require.NoError(t, err)
-	require.Contains(t, cte, "contains(token, lower($1))")
+	require.Contains(t, cte, "contains(token, $1)")
+	require.NotContains(t, cte, "lower(")
 	require.Contains(t, cte, "(sig0 &")
 	require.Contains(t, cte, "tp.signal in (0::utinyint,1::utinyint,2::utinyint)")
 	require.NotContains(t, cte, "search_owners")
@@ -416,13 +417,14 @@ func TestFreeTextUsesTokenTrigramPrefilterAndSignalPostings(t *testing.T) {
 	multi := &search.QueryNode{Type: "text", Query: &search.Query{FieldOperator: "CONTAINS", Value: "checkout GET"}}
 	mCTE, mWhere, mArgs, err := BuildSearchSQL(multi, testMapper("metric"), "time_ok", nil, "metric", stdMetricScope)
 	require.NoError(t, err)
-	require.Contains(t, mCTE, "contains(token, lower($1))")
-	require.Contains(t, mCTE, "contains(token, lower($3))")
+	require.Contains(t, mCTE, "contains(token, $1)")
+	require.Contains(t, mCTE, "contains(token, $3)")
+	require.NotContains(t, mCTE, "lower(")
 	require.Contains(t, mCTE, "tp.signal in (0::utinyint,1::utinyint,4::utinyint)")
 	require.NotContains(t, mCTE, "search_owners")
 	require.Contains(t, mWhere, "otel_token_mask($2")
 	require.Contains(t, mWhere, "and time_ok")
-	require.Equal(t, []any{"checkout", `[["checkout"],["get"]]`, "GET"}, mArgs)
+	require.Equal(t, []any{"checkout", `[["checkout"],["get"]]`, "get"}, mArgs)
 }
 
 func TestQuotedMultiWordFreeTextUsesSameOwnerSinglePass(t *testing.T) {
@@ -451,7 +453,8 @@ func TestShortFreeTextUsesExactTokenMatchSQL(t *testing.T) {
 	cte, _, args, err := BuildSearchSQL(short, testMapper("log"), "", nil, "log", stdLogScope)
 	require.NoError(t, err)
 	require.Contains(t, cte, "token_len = 2 and token_hash =")
-	require.Contains(t, cte, "token = lower($1)")
+	require.Contains(t, cte, "token = $1")
+	require.NotContains(t, cte, "lower(")
 	require.NotContains(t, cte, "sig0")
 	require.Equal(t, []any{"db"}, args)
 }
@@ -500,7 +503,7 @@ func TestSharedScopeDeduplicatesCrossSignalTokens(t *testing.T) {
 		{Signal: "metric", Node: tree},
 	})
 	require.NotNil(t, shared)
-	require.Equal(t, []any{"checkout", "GET"}, shared.Args())
+	require.Equal(t, []any{"checkout", "get"}, shared.Args())
 	require.Contains(t, shared.CTEs(), "search_shared_toks_0")
 	require.Contains(t, shared.CTEs(), "search_shared_toks_1")
 	require.Equal(t, 2, strings.Count(shared.CTEs(), "from search_tokens"))
@@ -535,7 +538,7 @@ func TestOrWithBlankTextDoesNotDropIndexedBranch(t *testing.T) {
 	require.NotContains(t, cte, "select 0::bigint as id where false")
 	require.Contains(t, cte, "search_tok_raw_0")
 	require.Contains(t, cte, "search_tok_raw_1")
-	require.Equal(t, []any{"checkout", `[["checkout"],["get"]]`, "GET"}, args)
+	require.Equal(t, []any{"checkout", `[["checkout"],["get"]]`, "get"}, args)
 }
 
 func TestMixedRootAndTextQueriesFactorRootPredicatesOutOfSearchOwners(t *testing.T) {

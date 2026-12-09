@@ -41,15 +41,17 @@
     buildEvalComparison,
     caseIDFromCompareRowID,
     compareCaseOutcomeCategory,
+    compareCaseRowID,
     compareCaseStatus,
     compareColumnOptionsForPicker,
+    compareRunRowID,
     computeCompareFooterTotals,
     countCompareOutcomes,
     defaultEvalCompareTreeSort,
     expandableCompareCaseKeys,
     expandableCompareLoopKeys,
     expandableCompareStepKeys,
-    resolveCompareSelection,
+    parseCompareRowID,
     sortEvalCompareTreeCases,
     type EvalCompareOutcomeCategory,
     type EvalCompareSort,
@@ -77,12 +79,23 @@
     return true
   }
 
+  export type EvalCompareRunError = {
+    readonly runID: string
+    readonly label: string
+    readonly error: string
+  }
+
   type Props = {
     baseRun: EvalRunDetail
+    baseDisplayName?: string
     targetRuns: readonly EvalRunDetail[]
     runColors: ReadonlyMap<string, string>
     selectedRowID?: string | null
     pendingTargets?: boolean
+    hasActiveSearch?: boolean
+    compareErrors?: readonly EvalCompareRunError[]
+    onRetryCompareRun?: (runID: string) => void
+    onRemoveCompareRun?: (runID: string) => void
     onRequestCaseSteps?: (runID: string, caseID: string) => void
     onExpandAllSteps?: (
       pairs: readonly { readonly runID: string; readonly caseID: string }[]
@@ -93,10 +106,15 @@
 
   let {
     baseRun: incomingBase,
+    baseDisplayName,
     targetRuns,
     runColors,
     selectedRowID = $bindable<string | null>(null),
     pendingTargets = false,
+    hasActiveSearch = false,
+    compareErrors = [],
+    onRetryCompareRun,
+    onRemoveCompareRun,
     onRequestCaseSteps,
     onExpandAllSteps,
     onCollapseAllSteps,
@@ -114,6 +132,7 @@
   let hostEl = $state<HTMLDivElement | null>(null)
   let userSort = $state<EvalCompareSort | null>(null)
   let lastBaseID = $state<string | null>(null)
+  let lastHydrationRunKey = ''
   let pendingExpandAllLoops = $state(false)
   let stepJumpSeq = 0
 
@@ -177,11 +196,22 @@
     return defaultEvalCompareTreeSort(model)
   })
 
-  let outcomeCounts = $derived(countCompareOutcomes(model))
+  let searchMatchedRows = $derived(
+    hasActiveSearch
+      ? model.rows.filter(row =>
+          model.runs.some(run => {
+            const entry = row.entriesByRunID.get(run.id)
+            return entry !== undefined && entry.evalCase.matched !== false
+          })
+        )
+      : model.rows
+  )
+
+  let outcomeCounts = $derived(countCompareOutcomes(model, searchMatchedRows))
 
   let filteredModelRows = $derived.by(() => {
-    if (selectedOutcomes.size === 0) return model.rows
-    return model.rows.filter(row => {
+    if (selectedOutcomes.size === 0) return searchMatchedRows
+    return searchMatchedRows.filter(row => {
       const cat = compareCaseOutcomeCategory(row, model)
       return cat !== null && selectedOutcomes.has(cat)
     })
@@ -231,9 +261,31 @@
   )
   let regressedSet = $derived(new Set(regressedCaseIDs))
 
+  let lastBaseRef: EvalRunDetail | null = null
+  let lastTargetRefs: readonly EvalRunDetail[] = []
+
+  function runsRefsChanged(
+    nextBase: EvalRunDetail,
+    nextTargets: readonly EvalRunDetail[]
+  ): boolean {
+    if (
+      nextBase !== lastBaseRef ||
+      nextTargets.length !== lastTargetRefs.length
+    ) {
+      return true
+    }
+    for (let i = 0; i < nextTargets.length; i++) {
+      if (nextTargets[i] !== lastTargetRefs[i]) return true
+    }
+    return false
+  }
+
   $effect.pre(() => {
-    if (baseRun.id !== lastBaseID) {
+    const baseChanged = baseRun.id !== lastBaseID
+    if (baseChanged) {
       lastBaseID = baseRun.id
+      lastBaseRef = baseRun
+      lastTargetRefs = targetRuns
       userSort = null
       pendingExpandAllLoops = false
       collapsedCaseKeys.clear()
@@ -241,21 +293,52 @@
       expandedLoopKeys.clear()
       selectedOutcomes.clear()
       draftOutcomes.clear()
-    }
-    const selCaseID = caseIDFromCompareRowID(selectedRowID)
-    const caseVisible =
-      selCaseID !== null && sortedVisibleCases.some(r => r.caseID === selCaseID)
-    const selectionValid =
-      caseVisible && resolveCompareSelection(model, selectedRowID) !== null
-    if (!selectionValid) {
-      if (caseVisible && selCaseID !== null) {
-        selectedRowID = `case:${selCaseID}`
-      } else {
-        selectedRowID = sortedVisibleCases[0]
-          ? `case:${sortedVisibleCases[0].caseID}`
-          : null
+    } else if (runsRefsChanged(baseRun, targetRuns)) {
+      lastBaseRef = baseRun
+      lastTargetRefs = targetRuns
+      if (expandedStepRunKeys.size > 0) {
+        const pairs: { readonly runID: string; readonly caseID: string }[] = []
+        for (const compareRow of model.rows) {
+          for (const run of model.runs) {
+            const runKey = compareRunRowID(compareRow.caseID, run.id)
+            if (!expandedStepRunKeys.has(runKey)) continue
+            const entry = compareRow.entriesByRunID.get(run.id)
+            if (entry && entry.stepCount > 0 && entry.steps.length === 0) {
+              pairs.push({ runID: run.id, caseID: entry.evalCase.id })
+            }
+          }
+        }
+        if (pairs.length > 0) {
+          void lastHydrationRunKey
+          lastHydrationRunKey = baseRun.id
+          untrack(() => onExpandAllSteps?.(pairs))
+        }
       }
     }
+  })
+
+  $effect.pre(() => {
+    if (rows.length === 0) {
+      if (selectedRowID !== null) selectedRowID = null
+      return
+    }
+    if (selectedRowID !== null && rows.some(r => r.id === selectedRowID)) {
+      return
+    }
+    const parsed = parseCompareRowID(selectedRowID)
+    const fallbackRow =
+      (parsed
+        ? (((parsed.kind === 'step' || parsed.kind === 'loop') && parsed.runID
+            ? rows.find(
+                r =>
+                  r.kind === 'run' &&
+                  r.caseID === parsed.caseID &&
+                  r.runID === parsed.runID
+              )
+            : undefined) ??
+          rows.find(r => r.kind === 'case' && r.caseID === parsed.caseID))
+        : undefined) ?? rows[0]!
+    selectedRowID = fallbackRow.id
   })
 
   $effect.pre(() => {
@@ -411,8 +494,53 @@
     }
   }
 
+  async function focusRowByID(rowID: string) {
+    await tick()
+    const tr = hostEl?.querySelector<HTMLElement>(
+      `tr[data-eval-compare-row-id="${escapeForSelector(rowID)}"]`
+    )
+    tr?.focus({ preventScroll: true })
+  }
+
+  function handleRowKeydown(event: KeyboardEvent, row: EvalCompareTreeRow) {
+    if (event.target !== event.currentTarget) return
+    if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return
+    if (event.key === 'ArrowRight') {
+      if (row.toggleKey && row.subtreeCollapsed) {
+        event.preventDefault()
+        toggleNode(row)
+      } else if (row.toggleKey && !row.subtreeCollapsed) {
+        const idx = rows.indexOf(row)
+        const next = rows[idx + 1]
+        if (next && next.depth > row.depth) {
+          event.preventDefault()
+          selectedRowID = next.id
+          void focusRowByID(next.id)
+        }
+      }
+      return
+    }
+    if (event.key === 'ArrowLeft') {
+      if (row.toggleKey && !row.subtreeCollapsed) {
+        event.preventDefault()
+        toggleNode(row)
+      } else if (row.depth > 0) {
+        const idx = rows.indexOf(row)
+        for (let i = idx - 1; i >= 0; i--) {
+          if (rows[i]!.depth < row.depth) {
+            event.preventDefault()
+            const parent = rows[i]!
+            selectedRowID = parent.id
+            void focusRowByID(parent.id)
+            break
+          }
+        }
+      }
+    }
+  }
+
   async function selectCaseAndReveal(caseID: string) {
-    const rowID = `case:${caseID}`
+    const rowID = compareCaseRowID(caseID)
     selectedRowID = rowID
     await tick()
     const tr = hostEl?.querySelector<HTMLElement>(
@@ -580,7 +708,7 @@
             <div class="filter-options">
               {#each OUTCOME_OPTIONS as option (option.id)}
                 <FilterOption
-                  label={`Outcome ${option.label}`}
+                  label={`Outcome ${option.label} [${outcomeCounts[option.id]}]`}
                   selected={draftOutcomes.has(option.id)}
                   onclick={() => toggleDraftOutcome(option.id)}
                 >
@@ -643,15 +771,48 @@
     {/snippet}
   </PaneHeader>
 
+  {#if compareErrors.length > 0}
+    <div class="eval-compare-tree__errors" role="alert">
+      {#each compareErrors as err (err.runID)}
+        <div class="eval-compare-tree__error-row">
+          <span class="min-w-0 truncate text-error">
+            {err.label}: {err.error}
+          </span>
+          <div class="flex shrink-0 items-center gap-1">
+            {#if onRetryCompareRun}
+              <button
+                type="button"
+                class="btn btn-ghost btn-xs font-normal"
+                aria-label={`Retry ${err.label}`}
+                onclick={() => onRetryCompareRun(err.runID)}
+              >
+                Retry
+              </button>
+            {/if}
+            {#if onRemoveCompareRun}
+              <button
+                type="button"
+                class="btn btn-ghost btn-xs font-normal"
+                aria-label={`Uncheck ${err.label}`}
+                onclick={() => onRemoveCompareRun(err.runID)}
+              >
+                Uncheck
+              </button>
+            {/if}
+          </div>
+        </div>
+      {/each}
+    </div>
+  {/if}
+
   {#if targetRuns.length === 0}
     <div class="eval-compare-tree__empty">
       {#if pendingTargets}
         <LoadingStatus pending label="Loading compared runs…" />
       {:else}
         <p class="text-sm text-subtle">
-          Select another run on the left to compare against {evalRunDisplayName(
-            baseRun
-          )}
+          Select another run on the left to compare against {baseDisplayName ??
+            evalRunDisplayName(baseRun)}
         </p>
       {/if}
     </div>
@@ -725,14 +886,17 @@
             class="table-row item-state"
             class:table-row--selected={selectedRowID === row.id}
             aria-selected={selectedRowID === row.id}
+            aria-expanded={row.toggleKey ? !row.subtreeCollapsed : undefined}
             data-eval-compare-row-id={row.id}
             data-selectable-row
+            use:floatingTooltip={row.tooltip}
             use:selectableTableRow={{
               selected: selectedRowID === row.id,
               onSelect: () => {
                 selectedRowID = row.id
               },
             }}
+            onkeydown={event => handleRowKeydown(event, row)}
           >
             <td class="table-cell eval-compare-tree__tree-cell">
               <TreeRowIdentity
@@ -747,10 +911,7 @@
                 onToggle={row.toggleKey ? () => toggleNode(row) : undefined}
                 titleClass="flex min-w-0 items-center overflow-hidden"
               >
-                <span
-                  class="flex min-w-0 flex-1 items-center overflow-hidden"
-                  use:floatingTooltip={row.tooltip}
-                >
+                <span class="flex min-w-0 flex-1 items-center overflow-hidden">
                   <span
                     class="min-w-0 truncate"
                     class:eval-compare-tree__loop-label={row.kind === 'loop'}
@@ -806,8 +967,9 @@
                       maxSteps={bar.maxSteps}
                       steps={bar.steps}
                       runColor={runColors.get(bar.runID) ?? row.nodeColor}
+                      groupLabel={`Steps for ${row.label}`}
                       onSelectSlot={slot => {
-                        selectedRowID = `case:${bar.caseID}`
+                        selectedRowID = compareCaseRowID(bar.caseID)
                         if (bar.steps.length === 0 && bar.stepCount > 0) {
                           onRequestCaseSteps?.(bar.runID, bar.evalCaseID)
                         }
@@ -858,7 +1020,9 @@
               colspan={1 + activeColumns.length}
               class="p-6 text-sm text-subtle"
             >
-              No test cases match the selected outcomes.
+              {hasActiveSearch && searchMatchedRows.length === 0
+                ? 'No test cases match the current search.'
+                : 'No test cases match the selected outcomes.'}
             </td>
           </tr>
         {/each}
@@ -936,6 +1100,14 @@
 
   .eval-compare-tree__empty {
     @apply flex flex-1 items-center justify-center p-6 text-center;
+  }
+
+  .eval-compare-tree__errors {
+    @apply flex flex-col gap-1 px-4 py-2 text-xs;
+  }
+
+  .eval-compare-tree__error-row {
+    @apply flex min-w-0 items-center justify-between gap-2;
   }
 
   .eval-compare-tree__tree-cell {

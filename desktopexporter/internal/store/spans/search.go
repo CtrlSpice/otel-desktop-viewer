@@ -645,20 +645,20 @@ func mapTraceFieldExpression(field *search.FieldDefinition) (search.ResolvedExpr
 	case "statusCodeValue":
 		return search.NativeInteger("s.status_code"), nil
 	}
-	if len(field.Name) > 0 {
-		col := util.CamelToSnake(field.Name)
-		if err := util.ValidateColumnName(col, spanColumns); err != nil {
-			return search.ResolvedExpression{}, fmt.Errorf("trace field %q: %w: %w", field.Name, err, ErrInvalidTraceQuery)
-		}
-		expr := "s." + col
-		switch field.Name {
-		case "startTime", "endTime":
-			return search.Timestamp(expr), nil
-		case "flags", "droppedAttributesCount", "droppedEventsCount", "droppedLinksCount":
-			return search.NativeInteger(expr), nil
-		default:
-			return search.Text(expr), nil
-		}
+	if field.Name == "" {
+		return search.ResolvedExpression{}, fmt.Errorf("empty field name: %w", ErrInvalidTraceQuery)
 	}
-	return search.Text(field.Name), nil
+	col := util.CamelToSnake(field.Name)
+	if err := util.ValidateColumnName(col, spanColumns); err != nil {
+		return search.ResolvedExpression{}, fmt.Errorf("trace field %q: %w: %w", field.Name, err, ErrInvalidTraceQuery)
+	}
+	expr := "s." + col
+	switch field.Name {
+	case "startTime", "endTime":
+		return search.Timestamp(expr), nil
+	case "flags", "droppedAttributesCount", "droppedEventsCount", "droppedLinksCount":
+		return search.NativeInteger(expr), nil
+	default:
+		return search.Text(expr), nil
+	}
 }

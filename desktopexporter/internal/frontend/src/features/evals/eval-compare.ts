@@ -35,15 +35,16 @@ import {
 } from './eval-steps'
 import {
   EMPTY_TEXT_CELL,
-  ancestorContinuationAt,
+  buildTreeConnectorMeta,
   caseDisplayName,
   caseOutcomeDot,
   computeCaseGraderCell,
   computeEvalRunFooterTotals,
+  decodeEvalKeySegment,
   dotToTreeColor,
   extractCaseMetadataMap,
   graderHasPassRule,
-  isLastSiblingAt,
+  isFiniteEvalNumber,
   resultStepCount,
   sumCaseCost,
   sumCaseDuration,
@@ -694,8 +695,35 @@ function firstCaseResultTraceID(results: readonly EvalResult[]): string | null {
   return null
 }
 
+export function compareCaseRowID(caseID: string): string {
+  return `case:${encodeURIComponent(caseID)}`
+}
+
+export function compareRunRowID(caseID: string, runID: string): string {
+  return `run:${encodeURIComponent(caseID)}:${encodeURIComponent(runID)}`
+}
+
+export function compareLoopPrefix(
+  caseID: string,
+  runID: string,
+  resultID: string
+): string {
+  return `${compareRunRowID(caseID, runID)}:res:${encodeURIComponent(resultID)}:loop`
+}
+
+export function compareStepRowID(
+  caseID: string,
+  runID: string,
+  resultID: string,
+  stepID: string
+): string {
+  return `${compareRunRowID(caseID, runID)}:res:${encodeURIComponent(resultID)}:step:${encodeURIComponent(stepID)}`
+}
+
 function numericCellScore(cell: EvalGraderCell): number | null {
-  if (cell.valueText !== '' && cell.sortScore !== null) return cell.sortScore
+  if (cell.valueText !== '' && isFiniteEvalNumber(cell.sortScore)) {
+    return cell.sortScore
+  }
   if (cell.dot === 'pass') return 1
   if (cell.dot === 'fail') return 0
   return null
@@ -705,10 +733,7 @@ function isEntryRegressed(
   baseEntry: EvalCompareCaseEntry,
   targetEntry: EvalCompareCaseEntry
 ): boolean {
-  if (
-    baseEntry.outcome === 'pass' &&
-    (targetEntry.outcome === 'fail' || targetEntry.outcome === 'warn')
-  ) {
+  if (baseEntry.outcome === 'pass' && targetEntry.outcome !== 'pass') {
     return true
   }
   if (baseEntry.outcome !== 'fail' && targetEntry.outcome === 'fail') {
@@ -734,10 +759,7 @@ function isGraderCellRegressed(
   isPrimary: boolean
 ): boolean {
   if (isPrimary && isEntryRegressed(baseEntry, candEntry)) return true
-  if (
-    baseCell.dot === 'pass' &&
-    (candCell.dot === 'fail' || candCell.dot === 'warn')
-  ) {
+  if (baseCell.dot === 'pass' && candCell.dot !== 'pass') {
     return true
   }
   if (baseCell.dot !== 'fail' && candCell.dot === 'fail') {
@@ -1125,6 +1147,7 @@ export function sortCompareRows(
 }
 
 function formatSignedScoreDelta(diff: number): string {
+  if (!Number.isFinite(diff)) return ''
   if (Math.abs(diff) < 0.005) return '0.00'
   return diff > 0
     ? `+${formatEvalScore(diff)}`
@@ -1264,7 +1287,7 @@ export function computeCompareCaseGraderCell(
 
   for (const item of present) {
     if (item.cell.valueText || item.cell.qualifier) hasAnyContent = true
-    if (item.cell.valueText !== '' && item.cell.sortScore !== null) {
+    if (item.cell.valueText !== '' && isFiniteEvalNumber(item.cell.sortScore)) {
       numericScores.push(item.cell.sortScore)
     }
     if (item.cell.dot === 'pass') passCount++
@@ -1408,13 +1431,14 @@ export function compareCaseOutcomeCategory(
 }
 
 export function countCompareOutcomes(
-  model: EvalCompareModel
+  model: EvalCompareModel,
+  rows: readonly EvalCompareRow[] = model.rows
 ): EvalCompareOutcomeCounts {
   let regressed = 0
   let improved = 0
   let all_failed = 0
   let all_passed = 0
-  for (const row of model.rows) {
+  for (const row of rows) {
     const category = compareCaseOutcomeCategory(row, model)
     if (category === 'regressed') regressed++
     else if (category === 'improved') improved++
@@ -1433,12 +1457,21 @@ export function compareCaseStatus(
       .status
   }
   if (row.hasRegression) return 'regressed'
-  const outcomes = new Set<EvalSemanticDot>()
-  for (const run of model.runs) {
-    const entry = row.entriesByRunID.get(run.id)
-    if (entry) outcomes.add(entry.outcome)
+  const baseEntry = row.entriesByRunID.get(model.baseRun.id)
+  if (!baseEntry) return 'unchanged'
+  for (const targetRun of model.targetRuns) {
+    const entry = row.entriesByRunID.get(targetRun.id)
+    if (!entry) continue
+    if (
+      (baseEntry.outcome === 'fail' &&
+        (entry.outcome === 'pass' || entry.outcome === 'warn')) ||
+      ((baseEntry.outcome === 'warn' || baseEntry.outcome === 'none') &&
+        entry.outcome === 'pass')
+    ) {
+      return 'improved'
+    }
   }
-  return outcomes.size > 1 ? 'improved' : 'unchanged'
+  return 'unchanged'
 }
 
 function rowMetadataMap(
@@ -1628,11 +1661,38 @@ function compareMetricNullableNumber(
   right: number | null,
   mult: number
 ): number | null {
-  if (left === null && right === null) return 0
-  if (left === null) return 1
-  if (right === null) return -1
-  if (left === right) return 0
-  return (left < right ? -1 : 1) * mult
+  const l = isFiniteEvalNumber(left) ? left : null
+  const r = isFiniteEvalNumber(right) ? right : null
+  if (l === null && r === null) return 0
+  if (l === null) return 1
+  if (r === null) return -1
+  if (l === r) return 0
+  return (l < r ? -1 : 1) * mult
+}
+
+function comparableEntryCostDiff(
+  baseEntry: EvalCompareCaseEntry | undefined,
+  targetEntry: EvalCompareCaseEntry | undefined,
+  baseRunCurrency: string | null,
+  targetRunCurrency: string | null,
+  currencyMode: EvalCurrencyMode
+): number | null {
+  if (currencyMode.kind === 'mixed') return null
+  if (!baseEntry || !targetEntry) return null
+  if (
+    !isFiniteEvalNumber(baseEntry.cost) ||
+    !isFiniteEvalNumber(targetEntry.cost)
+  ) {
+    return null
+  }
+  const bCurr =
+    (baseEntry.costCurrency ?? baseRunCurrency)?.trim().toUpperCase() || null
+  const tCurr =
+    (targetEntry.costCurrency ?? targetRunCurrency)?.trim().toUpperCase() ||
+    null
+  if (bCurr && tCurr && bCurr !== tCurr) return null
+  const diff = targetEntry.cost - baseEntry.cost
+  return Number.isFinite(diff) ? diff : null
 }
 
 function compareMetricNullableBigInt(
@@ -1752,12 +1812,23 @@ export function sortEvalCompareTreeCases(
     }
 
     if (sort.key === 'cost') {
-      const lb = left.entriesByRunID.get(baseID)?.cost ?? null
-      const lc = left.entriesByRunID.get(lastID)?.cost ?? null
-      const rb = right.entriesByRunID.get(baseID)?.cost ?? null
-      const rc = right.entriesByRunID.get(lastID)?.cost ?? null
-      const lDiff = lb !== null && lc !== null ? lc - lb : null
-      const rDiff = rb !== null && rc !== null ? rc - rb : null
+      const baseCurrency = model.baseRun.costCurrency
+      const lastCurrency =
+        model.runs[model.runs.length - 1]?.costCurrency ?? null
+      const lDiff = comparableEntryCostDiff(
+        left.entriesByRunID.get(baseID),
+        left.entriesByRunID.get(lastID),
+        baseCurrency,
+        lastCurrency,
+        model.currencyMode
+      )
+      const rDiff = comparableEntryCostDiff(
+        right.entriesByRunID.get(baseID),
+        right.entriesByRunID.get(lastID),
+        baseCurrency,
+        lastCurrency,
+        model.currencyMode
+      )
       const cmp = compareMetricNullableNumber(lDiff, rDiff, mult)
       return (cmp ?? 0) || left.ordinal - right.ordinal
     }
@@ -1789,7 +1860,6 @@ const EMPTY_COMPARE_LOOP_SET: ReadonlySet<string> = new Set()
 
 function buildCompareStepDraftRow(
   step: EvalStep,
-  runKey: string,
   caseID: string,
   run: EvalRunDetail,
   resultID: string,
@@ -1811,7 +1881,7 @@ function buildCompareStepDraftRow(
     currencyMode
   )
   return {
-    id: `${runKey}:res:${resultID}:step:${step.id}`,
+    id: compareStepRowID(caseID, run.id, resultID, step.id),
     kind: 'step',
     caseID,
     runID: run.id,
@@ -1875,7 +1945,7 @@ export function buildEvalCompareTreeRows(
   const candRun = twoRuns ? model.runs[1] : null
 
   for (const row of visibleCases) {
-    const caseKey = `case:${row.caseID}`
+    const caseKey = compareCaseRowID(row.caseID)
     const presentRuns = model.runs.filter(run => row.entriesByRunID.has(run.id))
     const directChildCount = presentRuns.length
     const isCollapsed = directChildCount > 0 && collapsedCaseKeys.has(caseKey)
@@ -1992,7 +2062,7 @@ export function buildEvalCompareTreeRows(
 
     for (const run of presentRuns) {
       const entry = row.entriesByRunID.get(run.id)!
-      const runKey = `run:${row.caseID}:${run.id}`
+      const runKey = compareRunRowID(row.caseID, run.id)
       const steps = entry.steps
       const stepCount = entry.stepCount
       const stepsExpanded = stepCount > 0 && expandedStepRunKeys.has(runKey)
@@ -2084,7 +2154,7 @@ export function buildEvalCompareTreeRows(
             : null
           const folded = foldRetryLoops(
             res.steps,
-            `${runKey}:res:${res.id}:loop`
+            compareLoopPrefix(row.caseID, run.id, res.id)
           )
           for (const item of folded) {
             if (item.kind === 'loop') {
@@ -2146,7 +2216,6 @@ export function buildEvalCompareTreeRows(
                   drafts.push(
                     buildCompareStepDraftRow(
                       child.step,
-                      runKey,
                       row.caseID,
                       run,
                       res.id,
@@ -2162,7 +2231,6 @@ export function buildEvalCompareTreeRows(
               drafts.push(
                 buildCompareStepDraftRow(
                   item.entry.step,
-                  runKey,
                   row.caseID,
                   run,
                   res.id,
@@ -2179,16 +2247,12 @@ export function buildEvalCompareTreeRows(
     }
   }
 
+  const connectors = buildTreeConnectorMeta(drafts)
   return drafts.map((draft, idx) => {
-    const { directChildCount, ...rest } = draft
+    const { directChildCount: _directChildCount, ...rest } = draft
     return {
       ...rest,
-      tree: {
-        childrenCount: directChildCount,
-        isLastChild: draft.depth === 0 ? false : isLastSiblingAt(drafts, idx),
-        ancestorHasNextSibling:
-          draft.depth === 0 ? [] : ancestorContinuationAt(drafts, idx),
-      },
+      tree: connectors[idx]!,
     }
   })
 }
@@ -2202,10 +2266,12 @@ export function expandableCompareLoopKeys(
     for (const run of model.runs) {
       const entry = row.entriesByRunID.get(run.id)
       if (!entry) continue
-      const runKey = `run:${row.caseID}:${run.id}`
       for (const res of entry.evalCase.results) {
         if (res.steps.length === 0) continue
-        const folded = foldRetryLoops(res.steps, `${runKey}:res:${res.id}:loop`)
+        const folded = foldRetryLoops(
+          res.steps,
+          compareLoopPrefix(row.caseID, run.id, res.id)
+        )
         for (const item of folded) {
           if (item.kind === 'loop') keys.push(item.loop.key)
         }
@@ -2224,7 +2290,7 @@ export function expandableCompareStepKeys(
     for (const run of model.runs) {
       const entry = row.entriesByRunID.get(run.id)
       if (entry && entry.stepCount > 0) {
-        keys.push(`run:${row.caseID}:${run.id}`)
+        keys.push(compareRunRowID(row.caseID, run.id))
       }
     }
   }
@@ -2238,7 +2304,7 @@ export function expandableCompareCaseKeys(
   const keys: string[] = []
   for (const row of visibleCases) {
     if (model.runs.some(run => row.entriesByRunID.has(run.id))) {
-      keys.push(`case:${row.caseID}`)
+      keys.push(compareCaseRowID(row.caseID))
     }
   }
   return keys
@@ -2408,8 +2474,8 @@ export function computeCompareFooterTotals(
       anyTok = true
     }
     if (
-      b.cost !== null &&
-      c.cost !== null &&
+      isFiniteEvalNumber(b.cost) &&
+      isFiniteEvalNumber(c.cost) &&
       model.currencyMode.kind !== 'mixed'
     ) {
       costDiff += c.cost - b.cost
@@ -2426,16 +2492,80 @@ export function computeCompareFooterTotals(
     durationText: anyDur ? (formatDurationDelta(0n, durDiff)?.text ?? '') : '',
     toolsText: anyTools ? (formatCountDelta(0, toolDiff)?.text ?? '') : '',
     tokensText: anyTok ? (formatTokenDelta(0n, tokDiff)?.text ?? '') : '',
-    costText: anyCost
-      ? (formatCostDelta(
-          0,
-          singleCurrency,
-          costDiff,
-          singleCurrency,
-          model.currencyMode
-        )?.text ?? '')
-      : '',
+    costText:
+      anyCost && Number.isFinite(costDiff)
+        ? (formatCostDelta(
+            0,
+            singleCurrency,
+            costDiff,
+            singleCurrency,
+            model.currencyMode
+          )?.text ?? '')
+        : '',
   }
+}
+
+type ParsedCompareRowID =
+  | { readonly kind: 'case'; readonly caseID: string }
+  | { readonly kind: 'run'; readonly caseID: string; readonly runID: string }
+  | {
+      readonly kind: 'loop'
+      readonly caseID: string
+      readonly runID: string
+      readonly resultID: string
+      readonly stepID: string
+    }
+  | {
+      readonly kind: 'step'
+      readonly caseID: string
+      readonly runID: string
+      readonly resultID: string
+      readonly stepID: string
+    }
+
+export function parseCompareRowID(
+  rowID: string | null | undefined
+): ParsedCompareRowID | null {
+  if (!rowID) return null
+  const parts = rowID.split(':')
+  if (parts[0] === 'case' && parts.length === 2) {
+    const caseID = decodeEvalKeySegment(parts[1]!)
+    return caseID !== null ? { kind: 'case', caseID } : null
+  }
+  if (parts[0] !== 'run') return null
+  if (parts.length === 3) {
+    const caseID = decodeEvalKeySegment(parts[1]!)
+    const runID = decodeEvalKeySegment(parts[2]!)
+    return caseID !== null && runID !== null
+      ? { kind: 'run', caseID, runID }
+      : null
+  }
+  if (
+    parts.length === 7 &&
+    parts[3] === 'res' &&
+    (parts[5] === 'loop' || parts[5] === 'step')
+  ) {
+    const caseID = decodeEvalKeySegment(parts[1]!)
+    const runID = decodeEvalKeySegment(parts[2]!)
+    const resultID = decodeEvalKeySegment(parts[4]!)
+    const stepID = decodeEvalKeySegment(parts[6]!)
+    if (
+      caseID === null ||
+      runID === null ||
+      resultID === null ||
+      stepID === null
+    ) {
+      return null
+    }
+    return {
+      kind: parts[5] === 'loop' ? 'loop' : 'step',
+      caseID,
+      runID,
+      resultID,
+      stepID,
+    }
+  }
+  return null
 }
 
 export function resolveCompareSelection(
@@ -2443,70 +2573,44 @@ export function resolveCompareSelection(
   selectedRowID: string | null
 ): EvalCompareSelectionResolution | null {
   if (!model || !selectedRowID) return null
-  if (selectedRowID.startsWith('case:')) {
-    const caseID = selectedRowID.slice(5)
-    const row = model.rows.find(r => r.caseID === caseID)
+  const parsed = parseCompareRowID(selectedRowID)
+  if (!parsed) return null
+
+  if (parsed.kind === 'case') {
+    const row = model.rows.find(r => r.caseID === parsed.caseID)
     return row ? { kind: 'compare', row } : null
   }
-  if (!selectedRowID.startsWith('run:')) return null
 
-  const rest = selectedRowID.slice(4)
-  const stepMarker = ':res:'
-  const markerIdx = rest.indexOf(stepMarker)
+  const run = model.runs.find(r => r.id === parsed.runID)
+  if (!run) return null
+  const row = model.rows.find(r => r.caseID === parsed.caseID)
+  const caseIndex = run.cases.findIndex(c =>
+    row
+      ? compareCaseKey(c) === row.compareKey || c.id === parsed.caseID
+      : c.id === parsed.caseID
+  )
+  if (caseIndex === -1) return null
+  const evalCase = run.cases[caseIndex]
 
-  if (markerIdx === -1) {
-    const sepIdx = rest.lastIndexOf(':')
-    if (sepIdx === -1) return null
-    const caseID = rest.slice(0, sepIdx)
-    const runID = rest.slice(sepIdx + 1)
-    const run = model.runs.find(r => r.id === runID)
-    if (!run) return null
-    const row = model.rows.find(r => r.caseID === caseID)
-    const caseIndex = run.cases.findIndex(c =>
-      row
-        ? compareCaseKey(c) === row.compareKey || c.id === caseID
-        : c.id === caseID
-    )
-    if (caseIndex === -1) return null
+  if (parsed.kind === 'run') {
     return {
       kind: 'detail',
       selection: {
         kind: 'case',
         run,
-        evalCase: run.cases[caseIndex],
+        evalCase,
         caseIndex,
       },
     }
   }
 
-  const caseAndRun = rest.slice(0, markerIdx)
-  const sepIdx = caseAndRun.lastIndexOf(':')
-  if (sepIdx === -1) return null
-  const caseID = caseAndRun.slice(0, sepIdx)
-  const runID = caseAndRun.slice(sepIdx + 1)
-  const tail = rest.slice(markerIdx + stepMarker.length)
-  const stepSep = tail.indexOf(':step:')
-  const loopSep = tail.indexOf(':loop:')
-  if (stepSep === -1 && loopSep === -1) return null
+  const result = evalCase.results.find(r => r.id === parsed.resultID)
+  if (!result) return null
 
-  const run = model.runs.find(r => r.id === runID)
-  if (!run) return null
-  const row = model.rows.find(r => r.caseID === caseID)
-  const caseIndex = run.cases.findIndex(c =>
-    row
-      ? compareCaseKey(c) === row.compareKey || c.id === caseID
-      : c.id === caseID
-  )
-  if (caseIndex === -1) return null
-  const evalCase = run.cases[caseIndex]
-
-  if (loopSep !== -1) {
-    const resultID = tail.slice(0, loopSep)
-    const result = evalCase.results.find(r => r.id === resultID)
-    if (!result) return null
+  if (parsed.kind === 'loop') {
     const folded = foldRetryLoops(
       result.steps,
-      `run:${caseID}:${runID}:res:${resultID}:loop`
+      compareLoopPrefix(parsed.caseID, parsed.runID, parsed.resultID)
     )
     const matched = folded.find(
       item => item.kind === 'loop' && item.loop.key === selectedRowID
@@ -2525,11 +2629,7 @@ export function resolveCompareSelection(
     }
   }
 
-  const resultID = tail.slice(0, stepSep)
-  const stepID = tail.slice(stepSep + 6)
-  const result = evalCase.results.find(r => r.id === resultID)
-  if (!result) return null
-  const step = result.steps.find(s => s.id === stepID)
+  const step = result.steps.find(s => s.id === parsed.stepID)
   if (!step) return null
 
   return {
@@ -2546,16 +2646,7 @@ export function resolveCompareSelection(
 }
 
 export function caseIDFromCompareRowID(rowID: string | null): string | null {
-  if (!rowID) return null
-  if (rowID.startsWith('case:')) return rowID.slice(5)
-  if (rowID.startsWith('run:')) {
-    const rest = rowID.slice(4)
-    const markerIdx = rest.indexOf(':res:')
-    const caseAndRun = markerIdx === -1 ? rest : rest.slice(0, markerIdx)
-    const sepIdx = caseAndRun.lastIndexOf(':')
-    return sepIdx === -1 ? null : caseAndRun.slice(0, sepIdx)
-  }
-  return null
+  return parseCompareRowID(rowID)?.caseID ?? null
 }
 
 export function serializeEvalComparisonJSON(

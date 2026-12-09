@@ -11,6 +11,7 @@
     steps: readonly EvalStep[]
     runColor: string
     selectedIndex?: number | null
+    groupLabel?: string
     onSelectSlot?: (slot: EvalBarcodeSlot) => void
   }
 
@@ -21,48 +22,100 @@
     steps,
     runColor,
     selectedIndex = null,
+    groupLabel = 'Step timeline',
     onSelectSlot,
   }: Props = $props()
+
+  let trackEl = $state<HTMLDivElement | null>(null)
+  let focusedSlotIndex = $state<number>(0)
 
   let barcode = $derived(
     buildBarcodeSlots(stepCount, maxSteps, steps, variant, selectedIndex)
   )
+
+  let activeTabSlotIndex = $derived.by(() => {
+    if (barcode.slots.length === 0) return 0
+    const selectedIdx = barcode.slots.findIndex(slot => slot.selected)
+    if (selectedIdx >= 0) return selectedIdx
+    if (focusedSlotIndex >= 0 && focusedSlotIndex < barcode.slots.length) {
+      return focusedSlotIndex
+    }
+    return 0
+  })
+
+  function handleSlotKeydown(event: KeyboardEvent, currentIdx: number) {
+    if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) {
+      return
+    }
+    const total = barcode.slots.length
+    if (total === 0) return
+    event.preventDefault()
+    event.stopPropagation()
+    const nextIdx =
+      event.key === 'Home'
+        ? 0
+        : event.key === 'End'
+          ? total - 1
+          : event.key === 'ArrowLeft'
+            ? Math.max(0, currentIdx - 1)
+            : Math.min(total - 1, currentIdx + 1)
+    focusedSlotIndex = nextIdx
+    trackEl
+      ?.querySelectorAll<HTMLButtonElement>('button.seg-pill')
+      [nextIdx]?.focus()
+  }
 </script>
 
 {#if barcode.slots.length > 0}
   <div
+    bind:this={trackEl}
     class="seg-track"
     class:seg-track--left={variant === 'left'}
     class:seg-track--right={variant === 'right'}
+    role="group"
+    aria-label={groupLabel}
     style:--run-color={runColor}
   >
     {#if variant === 'left'}
-      {#each barcode.slots as slot (slot.slotIndex)}
+      {#each barcode.slots as slot, idx (slot.slotIndex)}
         <button
           type="button"
           class="seg-pill seg-pill--left seg-pill--clickable"
           class:seg-pill--err={slot.hasError}
+          tabindex={idx === activeTabSlotIndex ? 0 : -1}
           aria-label={slot.tooltip}
           use:floatingTooltip={slot.tooltip}
+          onfocus={() => {
+            focusedSlotIndex = idx
+          }}
+          onkeydown={event => handleSlotKeydown(event, idx)}
           onclick={event => {
             event.stopPropagation()
+            focusedSlotIndex = idx
             onSelectSlot?.(slot)
           }}
         ></button>
       {/each}
     {:else}
       <div class="seg-span--right" style:--seg-cols={barcode.gridCols}>
-        {#each barcode.slots as slot (slot.slotIndex)}
+        {#each barcode.slots as slot, idx (slot.slotIndex)}
           <button
             type="button"
             class="seg-pill seg-pill--right"
             class:seg-pill--err={slot.hasError}
             class:seg-pill--clickable={Boolean(onSelectSlot)}
             class:seg-pill--selected={slot.selected}
+            tabindex={idx === activeTabSlotIndex ? 0 : -1}
             aria-label={slot.tooltip}
+            aria-pressed={onSelectSlot ? slot.selected : undefined}
             use:floatingTooltip={slot.tooltip}
+            onfocus={() => {
+              focusedSlotIndex = idx
+            }}
+            onkeydown={event => handleSlotKeydown(event, idx)}
             onclick={event => {
               event.stopPropagation()
+              focusedSlotIndex = idx
               onSelectSlot?.(slot)
             }}
           ></button>
@@ -90,7 +143,7 @@
     height: 10px;
     padding: 1px 2px;
     gap: 1.5px;
-    overflow: hidden;
+    overflow: visible;
   }
 
   .seg-track--right {

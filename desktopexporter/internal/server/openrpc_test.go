@@ -656,3 +656,60 @@ func TestOpenRPCExactTimeInputs(t *testing.T) {
 	require.NoError(t, err)
 	assert.True(t, bytes.Contains(encoded, []byte(`"maximum":18446744073709551615`)))
 }
+
+func TestOpenRPCCapsAndQueryValidation(t *testing.T) {
+	handler, _ := newRPCTestHandler(t)
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST /api/data/{method}", handler.ServeArrow)
+
+	// 1. Over-64 columns rejected on both getTraceView and searchLogPage.
+	tooManyCols := make([]map[string]any, 65)
+	for i := range tooManyCols {
+		tooManyCols[i] = map[string]any{"source": "span", "kind": "field", "key": "name"}
+	}
+	_, err := handler.Handle(context.Background(), createRPCRequest("getTraceView", []any{testOpenRPCTraceID, nil, nil, tooManyCols}))
+	require.ErrorIs(t, err, jsonrpc2.ErrInvalidParams)
+
+	tooManyLogCols := make([]map[string]any, 65)
+	for i := range tooManyLogCols {
+		tooManyLogCols[i] = map[string]any{"source": "log", "kind": "field", "key": "severityText"}
+	}
+	_, err = handler.Handle(context.Background(), createRPCRequest("searchLogPage", []any{nil, nil, nil, nil, nil, 10, 0, tooManyLogCols}))
+	require.ErrorIs(t, err, jsonrpc2.ErrInvalidParams)
+
+	traceArrowParams, err := json.Marshal([]any{testOpenRPCTraceID, nil, nil, tooManyCols})
+	require.NoError(t, err)
+	wCols := httptest.NewRecorder()
+	mux.ServeHTTP(wCols, httptest.NewRequest(http.MethodPost, "/api/data/getTraceView", bytes.NewReader(traceArrowParams)))
+	require.Equal(t, http.StatusBadRequest, wCols.Code)
+
+	// 2. Invalid REGEXP and overly deep query trees return ErrInvalidQuery (-32007) / HTTP 400.
+	badRegexpQuery := map[string]any{
+		"id":   "root",
+		"type": "condition",
+		"query": map[string]any{
+			"field":         map[string]any{"owner": "span", "path": []any{"name"}, "searchScope": "field", "type": "string"},
+			"fieldOperator": "REGEXP",
+			"value":         "[",
+		},
+	}
+	_, err = handler.Handle(context.Background(), createRPCRequest("searchTraceSummaries", []any{nil, nil, badRegexpQuery}))
+	require.ErrorIs(t, err, rpc.ErrInvalidQuery)
+
+	badRegexArrow, err := json.Marshal([]any{nil, nil, badRegexpQuery})
+	require.NoError(t, err)
+	wRegex := httptest.NewRecorder()
+	mux.ServeHTTP(wRegex, httptest.NewRequest(http.MethodPost, "/api/data/searchTraceSummaries", bytes.NewReader(badRegexArrow)))
+	require.Equal(t, http.StatusBadRequest, wRegex.Code)
+
+	deep := map[string]any{"id": "leaf", "type": "text", "query": map[string]any{"fieldOperator": "CONTAINS", "value": "x"}}
+	for i := 0; i < 35; i++ {
+		deep = map[string]any{
+			"id":    "g",
+			"type":  "group",
+			"group": map[string]any{"logicalOperator": "AND", "children": []any{deep}},
+		}
+	}
+	_, err = handler.Handle(context.Background(), createRPCRequest("searchTraceSummaries", []any{nil, nil, deep}))
+	require.ErrorIs(t, err, rpc.ErrInvalidQuery)
+}

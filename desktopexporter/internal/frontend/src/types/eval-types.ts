@@ -85,6 +85,7 @@ export type EvalCase = {
   readonly sourceCaseID: string | null
   readonly ordinal: number | null
   readonly name: string | null
+  readonly matched?: boolean
   readonly hasInput?: boolean
   readonly inputPreview?: string | null
   readonly input: AttributeValue | null

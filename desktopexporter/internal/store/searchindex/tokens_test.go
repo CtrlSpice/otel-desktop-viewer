@@ -2,6 +2,7 @@ package searchindex
 
 import (
 	"database/sql"
+	"strconv"
 	"strings"
 	"testing"
 	"unicode/utf8"
@@ -52,14 +53,40 @@ func TestTokenPredicateSQLModes(t *testing.T) {
 	short := TokenPredicateSQL("db", "$1")
 	require.Contains(t, short, "token_len = 2")
 	require.Contains(t, short, "token_hash =")
-	require.Contains(t, short, "token = lower($1)")
+	require.Contains(t, short, "token = $1")
+	require.NotContains(t, short, "lower(")
 	require.NotContains(t, short, "sig0")
 	require.NotContains(t, short, "contains(")
 
 	trigram := TokenPredicateSQL("CHECKOUT", "$1")
 	require.Contains(t, trigram, "(sig0 &")
 	require.Contains(t, trigram, "token_len >= 8")
-	require.Contains(t, trigram, "contains(token, lower($1))")
+	require.Contains(t, trigram, "contains(token, $1)")
+	require.NotContains(t, trigram, "lower(")
+
+	// Unicode case-folding: CAFÉ -> café, İ -> i\u0307 (matched against Go-lowercased bound param).
+	for _, word := range []string{"CAFÉ", "İ"} {
+		lower := strings.ToLower(word)
+		meta := ComputeTokenMeta(lower)
+		pred := TokenPredicateSQL(word, "$1")
+		require.NotContains(t, pred, "lower(")
+
+		db, err := sql.Open("duckdb", "")
+		require.NoError(t, err)
+		var matched int
+		err = db.QueryRow(
+			`with search_tokens as (
+				select ?::varchar as token, ?::varchar::ubigint as token_hash, ?::uinteger as token_len,
+				       ?::varchar::ubigint as sig0, ?::varchar::ubigint as sig1, ?::varchar::ubigint as sig2, ?::varchar::ubigint as sig3
+			) select count(*) from search_tokens where `+pred,
+			meta.Token, strconv.FormatUint(meta.Hash, 10), meta.Len,
+			strconv.FormatUint(meta.Sig0, 10), strconv.FormatUint(meta.Sig1, 10),
+			strconv.FormatUint(meta.Sig2, 10), strconv.FormatUint(meta.Sig3, 10), lower,
+		).Scan(&matched)
+		require.NoError(t, db.Close())
+		require.NoError(t, err)
+		require.Equal(t, 1, matched, "Unicode token predicate must match Go-lowercased token for %q", word)
+	}
 }
 
 func TestTokenMetaAndRegexMatchDuckDBSQLBitForBit(t *testing.T) {

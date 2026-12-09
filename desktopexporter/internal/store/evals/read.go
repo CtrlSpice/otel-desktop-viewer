@@ -613,6 +613,94 @@ func queryExperimentIDs(ctx context.Context, db *sql.DB, query string, args []an
 
 var errEvalQueryBuild = errors.New("eval search query build")
 
+const maxExperimentVerifyBatch = 64
+
+func verifyExperimentBatch(
+	ctx context.Context,
+	db *sql.DB,
+	queryNode *search.QueryNode,
+	ids []string,
+	mode searchindex.StepVerifyMode,
+) ([]string, error) {
+	if len(ids) == 0 {
+		return nil, nil
+	}
+	// Payload scans and correlated AND/NOT queries evaluate one experiment at a time
+	// so DuckDB pushes limit 1 onto single-run tables instead of DelimJoining across runs.
+	if mode == searchindex.StepVerifyPayloadOnly || mode == searchindex.StepVerifyFull || !searchindex.CanUseSplitExperimentStepVerify(queryNode) {
+		var matched []string
+		for _, eid := range ids {
+			cte, where, searchArgs, buildErr := searchindex.BuildSearchSQLWithOptions(
+				queryNode,
+				evalSearchResolver(),
+				"e.id = try_cast($1 as uuid)",
+				[]search.NamedParam{{Name: "exp_id", Value: eid}},
+				"experiment",
+				"search_record.root_key = e.id::varchar",
+				nil,
+				searchindex.SearchOptions{
+					TargetExperimentExpr: "try_cast($1 as uuid)",
+					StepVerifyMode:       mode,
+				},
+			)
+			if buildErr != nil {
+				return nil, fmt.Errorf("%w: %w", errEvalQueryBuild, buildErr)
+			}
+			hit, err := queryExperimentIDs(ctx, db, cte+` select e.id::varchar from eval_experiments e where `+where, searchArgs)
+			if err != nil {
+				return nil, err
+			}
+			matched = append(matched, hit...)
+		}
+		return matched, nil
+	}
+
+	var matched []string
+	for start := 0; start < len(ids); start += maxExperimentVerifyBatch {
+		end := min(start+maxExperimentVerifyBatch, len(ids))
+		batch := ids[start:end]
+		cte, where, searchArgs, buildErr := searchindex.BuildSearchSQLWithOptions(
+			queryNode,
+			evalSearchResolver(),
+			"e.id in (select id from uuid_list($1))",
+			[]search.NamedParam{{Name: "exp_ids", Value: batch}},
+			"experiment",
+			"search_record.root_key = e.id::varchar",
+			nil,
+			searchindex.SearchOptions{
+				TargetExperimentListExpr: "(select id from uuid_list($1))",
+				StepVerifyMode:           mode,
+			},
+		)
+		if buildErr != nil {
+			return nil, fmt.Errorf("%w: %w", errEvalQueryBuild, buildErr)
+		}
+		hits, err := queryExperimentIDs(ctx, db, cte+` select e.id::varchar from eval_experiments e where `+where, searchArgs)
+		if err != nil {
+			return nil, err
+		}
+		matched = append(matched, hits...)
+	}
+	return matched, nil
+}
+
+func unmatchedExperimentIDs(candidates, confirmed []string) []string {
+	if len(confirmed) == 0 {
+		return candidates
+	}
+	seen := make(map[string]struct{}, len(confirmed))
+	for _, id := range confirmed {
+		seen[id] = struct{}{}
+	}
+	remaining := make([]string, 0, len(candidates))
+	for _, id := range candidates {
+		if _, ok := seen[id]; !ok {
+			remaining = append(remaining, id)
+		}
+	}
+	return remaining
+}
+
 func findMatchingExperimentIDs(ctx context.Context, db *sql.DB, queryNode *search.QueryNode) ([]string, error) {
 	if !searchindex.NeedsExperimentVerify(queryNode) {
 		cte, where, searchArgs, buildErr := searchindex.BuildSearchSQL(
@@ -647,28 +735,52 @@ func findMatchingExperimentIDs(ctx context.Context, db *sql.DB, queryNode *searc
 		return cands, err
 	}
 
-	var matched []string
-	for _, eid := range cands {
-		cte, where, searchArgs, buildErr := searchindex.BuildSearchSQLWithOptions(
-			queryNode,
-			evalSearchResolver(),
-			"e.id = try_cast($1 as uuid)",
-			[]search.NamedParam{{Name: "exp_id", Value: eid}},
-			"experiment",
-			"search_record.root_key = e.id::varchar",
-			nil,
-			searchindex.SearchOptions{TargetExperimentExpr: "try_cast($1 as uuid)"},
-		)
-		if buildErr != nil {
-			return nil, fmt.Errorf("%w: %w", errEvalQueryBuild, buildErr)
+	if !searchindex.CanUseSplitExperimentStepVerify(queryNode) {
+		if searchindex.CanUseScalarExperimentPreVerify(queryNode) {
+			matched, err := verifyExperimentBatch(ctx, db, queryNode, cands, searchindex.StepVerifyScalarOnly)
+			if err != nil {
+				return nil, err
+			}
+			unmatched := unmatchedExperimentIDs(cands, matched)
+			if len(unmatched) == 0 {
+				return matched, nil
+			}
+			fullMatched, err := verifyExperimentBatch(ctx, db, queryNode, unmatched, searchindex.StepVerifyFull)
+			if err != nil {
+				return nil, err
+			}
+			return append(matched, fullMatched...), nil
 		}
-		hit, err := queryExperimentIDs(ctx, db, cte+` select e.id::varchar from eval_experiments e where `+where, searchArgs)
-		if err != nil {
-			return nil, err
-		}
-		matched = append(matched, hit...)
+		return verifyExperimentBatch(ctx, db, queryNode, cands, searchindex.StepVerifyFull)
 	}
-	return matched, nil
+
+	// Pass 1 checks experiments, grades, cases, results, and eval_step_rows without touching eval_step_payloads.
+	matched, err := verifyExperimentBatch(ctx, db, queryNode, cands, searchindex.StepVerifyScalarOnly)
+	if err != nil {
+		return nil, err
+	}
+	unmatched := unmatchedExperimentIDs(cands, matched)
+	if len(unmatched) == 0 {
+		return matched, nil
+	}
+
+	// Pass 2 checks only eval_step_payloads directly without joining eval_step_rows.
+	payloadMatched, err := verifyExperimentBatch(ctx, db, queryNode, unmatched, searchindex.StepVerifyPayloadOnly)
+	if err != nil {
+		return nil, err
+	}
+	matched = append(matched, payloadMatched...)
+	unmatched = unmatchedExperimentIDs(unmatched, payloadMatched)
+	if len(unmatched) == 0 || !searchindex.QueryHasMultiWordText(queryNode) {
+		return matched, nil
+	}
+
+	// Pass 3 handles phrases split between scalar step columns and variant payload columns.
+	splitMatched, err := verifyExperimentBatch(ctx, db, queryNode, unmatched, searchindex.StepVerifyFull)
+	if err != nil {
+		return nil, err
+	}
+	return append(matched, splitMatched...), nil
 }
 
 // SearchRuns is an alias for ListRuns supporting structured and text search.

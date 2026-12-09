@@ -22,7 +22,6 @@ import {
   boolean,
   listValues,
   nullableInteger,
-  nullableNumber,
   nullableText,
   number,
   text,
@@ -53,6 +52,12 @@ const FIELD_TYPES_BY_KIND = new Map<string, FieldType>([
   ['array', 'array'],
   ['map', 'map'],
 ])
+
+function nullableNumber(cell: ArrowCell): number | null {
+  if (cell.isNull) return null
+  const value = cell.number()
+  return Number.isFinite(value) ? value : null
+}
 
 function nullableBool(cell: ArrowCell): boolean | null {
   return cell.isNull ? null : cell.boolean()
@@ -543,6 +548,12 @@ export function evalRunView(frame: ArrowFrame): EvalRunDetail {
           name: nullableText(cFrame.cell('name', row)),
           hasInput: boolean(cFrame.cell('hasInput', row)),
           inputPreview: nullableText(cFrame.cell('inputPreview', row)),
+          matched: cFrame.has('matched')
+            ? (() => {
+                const cell = cFrame.cell('matched', row)
+                return cell.isNull ? true : cell.boolean()
+              })()
+            : true,
           input: null,
           target: null,
           metadata: optionalVariant(cFrame.cell('metadata', row)),

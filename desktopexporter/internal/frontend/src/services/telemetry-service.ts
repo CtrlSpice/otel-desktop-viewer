@@ -212,11 +212,24 @@ function validateDatabaseList(list: DatabaseList): DatabaseList {
   return list
 }
 
+const evalDisabled = (): Promise<never> =>
+  Promise.reject(new Error('Evaluations are disabled in this build'))
+
+const DISABLED_EVAL_API: typeof evalAPI = {
+  getEvalAttributeDefinitions: evalDisabled,
+  listEvalRuns: evalDisabled,
+  getEvalRun: evalDisabled,
+  getEvalCase: evalDisabled,
+  getEvalStep: evalDisabled,
+  deleteEvalRun: evalDisabled,
+  clearEvals: evalDisabled,
+}
+
 export let telemetryAPI = {
   ...traceAPI,
   ...logAPI,
   ...metricAPI,
-  ...evalAPI,
+  ...(__EVALS_BUILT__ || __VITEST__ ? evalAPI : DISABLED_EVAL_API),
   ...discoveryAPI,
   ...attributeSearchAPI,
   // Managed database sessions

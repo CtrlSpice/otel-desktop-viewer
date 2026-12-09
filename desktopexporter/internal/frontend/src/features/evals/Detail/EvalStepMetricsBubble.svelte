@@ -70,6 +70,8 @@
     onSelectStep,
   }: Props = $props()
 
+  const chartInstanceID = $props.id()
+  const keyboardSurfaceID = `eval-step-chart-keyboard-${chartInstanceID}`
   let userMetric = $state<EvalStepChartMetric>('total')
   let lastResetKey = $state<string | number | object | null | undefined>(
     undefined
@@ -180,7 +182,7 @@
     visibleLineSeries.map(series => ({
       key: series.groupKey,
       points: series.points.map(point => ({
-        key: `${series.groupKey}:${point.stepID}`,
+        key: `${series.groupKey}:${encodeURIComponent(point.stepID)}`,
         timestampMs: point.stepOrder,
       })),
     }))
@@ -198,7 +200,7 @@
     if (!point) return null
     return lineCursorAt(keyboardLines, {
       lineKey: series.groupKey,
-      pointKey: `${series.groupKey}:${point.stepID}`,
+      pointKey: `${series.groupKey}:${encodeURIComponent(point.stepID)}`,
       timestampMs: point.stepOrder,
       requireExact: true,
     })
@@ -651,7 +653,7 @@
             {/if}
           </MetricChartPlot>
           <ChartKeyboardSurface
-            id="eval-step-chart-keyboard-surface"
+            id={keyboardSurfaceID}
             label={`${chartTitle} chart`}
             roleDescription="interactive step metrics chart"
             instructions={keyboardInstructions}
@@ -716,6 +718,35 @@
 {#snippet pointMarkersAndCursor(context: ChartContextRef)}
   {@const yTop = context.yRange[1]}
   {@const yBot = context.yRange[0]}
+  {#each visibleLineSeries as series (series.groupKey)}
+    {#if series.points.length === 1}
+      {@const onlyPoint = series.points[0]!}
+      {@const alreadySelected =
+        selectedStep !== null &&
+        selectedStep.groupKey === series.groupKey &&
+        selectedStep.stepIndex === onlyPoint.stepIndex}
+      {@const alreadyKeyboard =
+        keyboardFocused &&
+        keyboardPoint !== null &&
+        keyboardPoint.groupKey === series.groupKey &&
+        keyboardPoint.stepIndex === onlyPoint.stepIndex}
+      {#if !alreadySelected && !alreadyKeyboard}
+        {@const cx = context.xScale(onlyPoint.stepOrder)}
+        {@const cy = context.yScale(onlyPoint.value)}
+        {#if Number.isFinite(cx) && Number.isFinite(cy)}
+          <circle
+            {cx}
+            {cy}
+            r="3.5"
+            fill={series.color}
+            class="eval-step-chart__single-point"
+            data-step-point={`${onlyPoint.runID}:${onlyPoint.stepID}`}
+            aria-hidden="true"
+          />
+        {/if}
+      {/if}
+    {/if}
+  {/each}
   {#if selectedStep !== null}
     {#each visibleLineSeries as series (series.groupKey)}
       {#if series.groupKey === selectedStep.groupKey}
@@ -876,5 +907,9 @@
 
   .eval-step-chart__legend-dot {
     @apply size-2 shrink-0 rounded-full;
+  }
+
+  .eval-step-chart__single-point {
+    pointer-events: none;
   }
 </style>

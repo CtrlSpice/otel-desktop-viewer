@@ -302,14 +302,14 @@ func TestMigration030EvalsScaleCappedMemoryUpgradeAndReadBench(t *testing.T) {
 		require.Equal(t, int64(2), sumArrow.NumRows())
 
 		startView := time.Now()
-		viewArrow, vErr := evals.GetRunViewArrow(ctx, db, run1ID)
+		viewArrow, vErr := evals.GetRunViewArrow(ctx, db, run1ID, nil)
 		if vErr != nil {
 			return vErr
 		}
 		defer viewArrow.Close()
 		viewElapsed = time.Since(startView)
 
-		viewJSON, vjErr := evals.GetRunViewJSON(ctx, db, run1ID)
+		viewJSON, vjErr := evals.GetRunViewJSON(ctx, db, run1ID, nil)
 		if vjErr != nil {
 			return vjErr
 		}

@@ -37,6 +37,7 @@ import {
 import {
   buildEvalColumnCatalog,
   buildEvalTreeRows,
+  buildTreeConnectorMeta,
   caseHasRetryLoop,
   columnOptionsForPicker,
   computeCaseGraderCell,
@@ -49,6 +50,7 @@ import {
   isFailedTestCase,
   sortEvalCases,
 } from './eval-tree'
+import { resolveEvalSelection } from './Detail/eval-details'
 
 function makeGrade(overrides: Partial<EvalGrade> = {}): EvalGrade {
   return {
@@ -1153,5 +1155,267 @@ describe('eval-service runtime wire validation', () => {
     } finally {
       fetchSpy.mockRestore()
     }
+  })
+})
+
+describe('eval-tree safety, disambiguation, and colon-encoded keys', () => {
+  it('resolves colon-bearing case, repeat, loop, and step IDs without splitting collisions', () => {
+    const failedTurn = (idx: number): EvalStep[] => [
+      makeStep({
+        id: `m:${idx}`,
+        ordinal: idx * 2,
+        kind: 'model',
+        name: 'gpt-5',
+      }),
+      makeStep({
+        id: `t:${idx}`,
+        ordinal: idx * 2 + 1,
+        kind: 'tool',
+        name: 'bash:exec',
+        hasError: true,
+        errorMessage: 'boom',
+      }),
+    ]
+    const loopSteps: EvalStep[] = [
+      ...failedTurn(1),
+      ...failedTurn(2),
+      ...failedTurn(3),
+    ]
+    const colonCase = makeCase({
+      id: 'suite:case:1',
+      name: 'suite:case:1',
+      results: [
+        makeResult({
+          id: 'res:a:1',
+          caseID: 'suite:case:1',
+          repeatIndex: 0,
+          steps: loopSteps,
+          grades: [makeGrade({ name: 'reward', passed: false, score: 0 })],
+        }),
+        makeResult({
+          id: 'res:b:2',
+          caseID: 'suite:case:1',
+          repeatIndex: 1,
+          steps: [
+            makeStep({
+              id: 'step:x:y',
+              ordinal: 0,
+              kind: 'tool',
+              name: 'read_logs',
+            }),
+          ],
+          grades: [makeGrade({ name: 'reward', passed: true, score: 1 })],
+        }),
+      ],
+    })
+    const run: EvalRunDetail = {
+      id: 'org:run:1',
+      dataset: 'orca',
+      name: 'gpt-5',
+      source: 'harbor',
+      sourceEvalID: null,
+      model: 'gpt-5',
+      agent: null,
+      promptVariant: null,
+      observedTimestamp: 1_700_000_000_000_000_000n,
+      startTime: null,
+      endTime: null,
+      duration: null,
+      inputTokens: null,
+      outputTokens: null,
+      totalTokens: null,
+      cost: null,
+      costCurrency: null,
+      summaryGrades: [],
+      caseCount: 1,
+      resultCount: 2,
+      repeatCount: 2,
+      passedCount: 1,
+      failedCount: 1,
+      hasPassRule: true,
+      hasError: false,
+      toolCallCount: 3,
+      hasToolError: true,
+      primaryMetric: { name: 'reward', meanScore: 0.5 },
+      traceID: null,
+      spanID: null,
+      config: null,
+      metadata: null,
+      graders: ['reward'],
+      comparableRunIDs: [],
+      cases: [colonCase],
+    }
+
+    const loopKeys = expandableLoopKeys([colonCase])
+    expect(loopKeys).toHaveLength(1)
+    const rows = buildEvalTreeRows(
+      run,
+      [colonCase],
+      new Set(),
+      new Set(loopKeys)
+    )
+    const loopRow = rows.find(r => r.kind === 'loop')!
+    const stepRow = rows.find(
+      r => r.kind === 'step' && r.label === 'read_logs'
+    )!
+    expect(loopRow).toBeDefined()
+    expect(stepRow).toBeDefined()
+
+    const selLoop = resolveEvalSelection(run, loopRow.id)
+    expect(selLoop?.kind).toBe('loop')
+    if (selLoop?.kind === 'loop') {
+      expect(selLoop.result.id).toBe('res:a:1')
+      expect(selLoop.evalCase.id).toBe('suite:case:1')
+    }
+
+    const selStep = resolveEvalSelection(run, stepRow.id)
+    expect(selStep?.kind).toBe('step')
+    if (selStep?.kind === 'step') {
+      expect(selStep.step.id).toBe('step:x:y')
+      expect(selStep.result.id).toBe('res:b:2')
+    }
+  })
+
+  it('guards NaN/Infinity in grader cells, cost totals, primaryHasPassRule failures, connectors, and duplicate run names', () => {
+    const scoredZeroCase = makeCase({
+      id: 'c-zero',
+      hasError: false,
+      results: [
+        makeResult({
+          id: 'r-zero',
+          caseID: 'c-zero',
+          hasError: false,
+          cost: Number.NaN,
+          grades: [
+            makeGrade({
+              name: 'accuracy',
+              passed: null,
+              score: Number.POSITIVE_INFINITY,
+            }),
+          ],
+        }),
+      ],
+    })
+    const erroredScoredCase = makeCase({
+      id: 'c-err',
+      hasError: true,
+      results: [
+        makeResult({
+          id: 'r-err',
+          caseID: 'c-err',
+          hasError: true,
+          cost: 0.25,
+          grades: [makeGrade({ name: 'accuracy', passed: null, score: 0.5 })],
+        }),
+      ],
+    })
+
+    // With primaryHasPassRule=false, unscored/0-score healthy cases are NOT treated as failed unless hasError=true.
+    expect(isFailedTestCase(scoredZeroCase, 'accuracy', false)).toBe(false)
+    expect(isFailedTestCase(erroredScoredCase, 'accuracy', false)).toBe(true)
+
+    const cell = computeCaseGraderCell(scoredZeroCase, 'accuracy', false)
+    expect(cell.valueText).toBe('')
+    expect(cell.sortScore).toBeNull()
+
+    const totals = computeEvalRunFooterTotals(
+      {
+        id: 'r-nan',
+        dataset: 'orca',
+        name: 'r-nan',
+        source: 'harbor',
+        sourceEvalID: null,
+        model: null,
+        agent: null,
+        promptVariant: null,
+        observedTimestamp: 0n,
+        startTime: null,
+        endTime: null,
+        duration: null,
+        inputTokens: null,
+        outputTokens: null,
+        totalTokens: null,
+        cost: Number.NaN,
+        costCurrency: 'USD',
+        summaryGrades: [],
+        caseCount: 2,
+        resultCount: 2,
+        repeatCount: null,
+        passedCount: 0,
+        failedCount: 0,
+        hasPassRule: false,
+        hasError: true,
+        toolCallCount: 0,
+        hasToolError: false,
+        primaryMetric: null,
+        traceID: null,
+        spanID: null,
+        config: null,
+        metadata: null,
+        graders: ['accuracy'],
+        comparableRunIDs: [],
+        cases: [scoredZeroCase, erroredScoredCase],
+      },
+      { kind: 'single', currency: 'USD' }
+    )
+    expect(totals.costText).toBe('$0.25')
+    expect(totals.graderCells['grader:accuracy']?.valueText).toBe('0.50')
+
+    // Duplicate (name, model) disambiguation preserves unique names while distinguishing collisions cleanly.
+    const dupA: EvalRunSummary = {
+      id: 'id-1111aaaa',
+      dataset: 'orca',
+      name: 'eval-run',
+      source: 'harbor',
+      sourceEvalID: null,
+      model: 'gpt-5',
+      agent: 'codex',
+      promptVariant: 'v1',
+      observedTimestamp: 0n,
+      startTime: null,
+      endTime: null,
+      duration: null,
+      inputTokens: null,
+      outputTokens: null,
+      totalTokens: null,
+      cost: null,
+      costCurrency: null,
+      summaryGrades: [],
+      caseCount: 1,
+      resultCount: 1,
+      repeatCount: null,
+      passedCount: 1,
+      failedCount: 0,
+      hasPassRule: true,
+      hasError: false,
+      toolCallCount: 0,
+      hasToolError: false,
+      primaryMetric: null,
+    }
+    const dupB: EvalRunSummary = {
+      ...dupA,
+      id: 'id-2222bbbb',
+      promptVariant: 'v2',
+    }
+    const dupC: EvalRunSummary = { ...dupA, id: 'id-3333cccc' }
+    const disambiguated = evalRunDisplayNames([dupA, dupB, dupC])
+    expect(new Set(disambiguated.values()).size).toBe(3)
+    expect(disambiguated.get(dupB.id)).toContain('v2')
+
+    // O(N) buildTreeConnectorMeta sets childrenCount and ancestor continuations cleanly.
+    const connectors = buildTreeConnectorMeta([
+      { depth: 0, directChildCount: 2 },
+      { depth: 1, directChildCount: 1 },
+      { depth: 2, directChildCount: 0 },
+      { depth: 1, directChildCount: 0 },
+      { depth: 0, directChildCount: 0 },
+    ])
+    expect(connectors[0]?.childrenCount).toBe(2)
+    expect(connectors[1]?.ancestorHasNextSibling).toEqual([true])
+    expect(connectors[1]?.isLastChild).toBe(false)
+    expect(connectors[2]?.ancestorHasNextSibling).toEqual([true, false])
+    expect(connectors[2]?.isLastChild).toBe(true)
+    expect(connectors[3]?.isLastChild).toBe(true)
+    expect(connectors[4]?.isLastChild).toBe(false)
   })
 })

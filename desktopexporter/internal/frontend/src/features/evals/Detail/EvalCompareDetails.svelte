@@ -66,6 +66,7 @@
     stepJumpRequest?: EvalStepJumpRequest | null
     hydratedStepPayloads?: ReadonlyMap<string, EvalStepDetail>
     onRequestStepDetail?: (runID: string, stepID: string) => void
+    onConsumeStepJump?: (nonce: number) => void
   }
 
   let {
@@ -78,6 +79,7 @@
     stepJumpRequest = null,
     hydratedStepPayloads,
     onRequestStepDetail,
+    onConsumeStepJump,
   }: Props = $props()
 
   // Retain the last valid compared case across refreshes so Copy and Download
@@ -223,8 +225,19 @@
     }
   })
 
+  function stepJumpMatchesCompare(
+    state: CompareDetailState | null,
+    jump: EvalStepJumpRequest
+  ): boolean {
+    if (!state) return false
+    if (state.row.caseID !== jump.caseID) return false
+    return state.model.runs.some(r => r.id === jump.runID)
+  }
+
   let mergedJumpSeq = 0
-  let lastExternalJump = $state.raw<EvalStepJumpRequest | null>(null)
+  let lastAcceptedExternalNonce = 0
+  let lastJumpCaseID = $state<string | null>(null)
+  const externalNonceByMerged = new Map<number, number>()
   let effectiveStepJump = $state.raw<EvalStepJumpRequest | null>(null)
   let activeChartStep = $state.raw<{
     readonly groupKey: string
@@ -232,14 +245,37 @@
   } | null>(null)
 
   $effect.pre(() => {
-    if (stepJumpRequest && stepJumpRequest !== lastExternalJump) {
-      lastExternalJump = stepJumpRequest
-      effectiveStepJump = { ...stepJumpRequest, nonce: ++mergedJumpSeq }
+    const currentCaseID = displayedState?.row.caseID ?? null
+    if (currentCaseID !== lastJumpCaseID) {
+      lastJumpCaseID = currentCaseID
+      effectiveStepJump = null
+      externalNonceByMerged.clear()
+    }
+    if (
+      stepJumpRequest &&
+      stepJumpRequest.nonce !== lastAcceptedExternalNonce &&
+      stepJumpMatchesCompare(displayedState, stepJumpRequest)
+    ) {
+      lastAcceptedExternalNonce = stepJumpRequest.nonce
+      const nextNonce = ++mergedJumpSeq
+      externalNonceByMerged.set(nextNonce, stepJumpRequest.nonce)
+      effectiveStepJump = { ...stepJumpRequest, nonce: nextNonce }
     }
   })
 
   function handleChartStepSelect(jump: EvalStepJumpRequest) {
     effectiveStepJump = { ...jump, nonce: ++mergedJumpSeq }
+  }
+
+  function handleJumpApplied(applied: EvalStepJumpRequest) {
+    if (effectiveStepJump?.nonce === applied.nonce) {
+      effectiveStepJump = null
+    }
+    const externalNonce = externalNonceByMerged.get(applied.nonce)
+    if (externalNonce !== undefined) {
+      externalNonceByMerged.delete(applied.nonce)
+      onConsumeStepJump?.(externalNonce)
+    }
   }
 
   let stepChartGroups = $derived.by((): EvalStepChartGroupInput[] => {
@@ -253,7 +289,7 @@
         runID: run.id,
         caseID: entry.evalCase.id,
         resultID: entry.steps[0]?.resultID ?? null,
-        groupKey: `${current.row.caseID}:${run.id}`,
+        groupKey: `${encodeURIComponent(current.row.caseID)}:${encodeURIComponent(run.id)}`,
         name: labelForRun(run),
         modelLabel: evalRunModelQualifier(run),
         isBase: run.id === current.model.baseRun.id,
@@ -287,7 +323,8 @@
         runID: run.id,
         caseID: entry.evalCase.id,
         compareCaseID: current.row.caseID,
-        groupKey: `${current.row.caseID}:${run.id}`,
+        resultID: entry.steps[0]?.resultID ?? null,
+        groupKey: `${encodeURIComponent(current.row.caseID)}:${encodeURIComponent(run.id)}`,
         name: labelForRun(run),
         modelLabel: evalRunModelQualifier(run),
         isBase: run.id === current.model.baseRun.id,
@@ -692,7 +729,7 @@
                       label={`${errRun.name} error_message`}
                       tooltip="Copy error_message"
                       text={errRun.messages.join('\n')}
-                      sourceKey={`${errRun.runID}:${active.row.caseID}:error`}
+                      sourceKey={`${encodeURIComponent(errRun.runID)}:${encodeURIComponent(active.row.caseID)}:error`}
                       contextual
                     />
                   </div>
@@ -709,7 +746,7 @@
                     <div class="compare-error-row__msg">
                       <ExpandableValue
                         value={msg}
-                        identity={`${errRun.runID}:${active.row.caseID}:err:${idx}:${msg}`}
+                        identity={`${encodeURIComponent(errRun.runID)}:${encodeURIComponent(active.row.caseID)}:err:${idx}:${msg}`}
                         valueClass="text-sm text-base-content whitespace-pre-wrap"
                       />
                     </div>
@@ -770,7 +807,7 @@
                       label={`${item.name} output`}
                       tooltip="Copy output"
                       text={singleText}
-                      sourceKey={`${item.runID}:${active.row.caseID}`}
+                      sourceKey={`${encodeURIComponent(item.runID)}:${encodeURIComponent(active.row.caseID)}`}
                       contextual
                     />
                   </div>
@@ -820,6 +857,7 @@
           jumpRequest={effectiveStepJump}
           {hydratedStepPayloads}
           {onRequestStepDetail}
+          onJumpApplied={handleJumpApplied}
           onSelectedStepChange={step => {
             activeChartStep = step
           }}

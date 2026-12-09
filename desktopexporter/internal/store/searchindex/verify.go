@@ -3,6 +3,7 @@ package searchindex
 import (
 	"encoding/json"
 	"fmt"
+	"sort"
 	"strings"
 
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/search"
@@ -59,12 +60,23 @@ type compiledBranch struct {
 	isConstFalse  bool
 }
 
+// EvalCaseMatchOptions configures single-run per-case match compilation for GetRunView.
+type EvalCaseMatchOptions struct {
+	RunIDParam     string
+	Params         []search.NamedParam
+	GradesTable    string
+	CasesTable     string
+	ResultsTable   string
+	StepVerifyMode StepVerifyMode
+}
+
 type textPlanCompiler struct {
 	signal             string
 	mapper             search.FieldMapper
 	params             *[]search.NamedParam
 	shared             *SharedScope
 	opts               SearchOptions
+	caseScope          EvalCaseMatchOptions
 	ctes               []string
 	tokenHits          []tokenHitEntry
 	tokenHitByKey      map[string]int
@@ -72,8 +84,84 @@ type textPlanCompiler struct {
 	terms              [][]string
 	termByKey          map[string]termBitRef
 	specParamIdxs      []int
+	expMaskChunks      map[int]bool
+	caseMaskChunks     map[int]bool
+	resMaskChunks      map[int]bool
 	expGradeMaskChunks map[int]bool
 	resGradeMaskChunks map[int]bool
+}
+
+// BuildEvalCaseMatchSQL compiles node into CTE definitions (without leading
+// "with ") and a boolean SQL predicate referencing outer aliases (e for experiment,
+// c for case), plus combined bound arguments starting with opts.Params.
+func BuildEvalCaseMatchSQL(node *search.QueryNode, mapper search.FieldMapper, opts EvalCaseMatchOptions) ([]string, string, []any, error) {
+	if err := search.ValidateQueryTree(node); err != nil {
+		return nil, "", nil, err
+	}
+	if opts.RunIDParam == "" {
+		opts.RunIDParam = "$1::uuid"
+	}
+	if opts.GradesTable == "" {
+		opts.GradesTable = "exp_all_grades"
+	}
+	if opts.CasesTable == "" {
+		opts.CasesTable = "exp_cases"
+	}
+	if opts.ResultsTable == "" {
+		opts.ResultsTable = "exp_match_results"
+	}
+	params := append([]search.NamedParam(nil), opts.Params...)
+	if node == nil {
+		return nil, "true", search.Arguments(params), nil
+	}
+	stepMode := opts.StepVerifyMode
+	if stepMode == StepVerifyPayloadOnly && (queryHasNegation(node) || queryHasAND(node)) {
+		stepMode = StepVerifyFull
+	} else if stepMode == StepVerifyScalarOnly && queryHasNegation(node) {
+		stepMode = StepVerifyFull
+	}
+	c := &textPlanCompiler{
+		signal: "experiment",
+		mapper: mapper,
+		params: &params,
+		opts: SearchOptions{
+			SkipAttributeCatalogue: true,
+			TargetExperimentExpr:   opts.RunIDParam,
+			StepVerifyMode:         stepMode,
+			EvalCaseScope:          true,
+		},
+		caseScope:          opts,
+		tokenHitByKey:      map[string]int{},
+		termByKey:          map[string]termBitRef{},
+		expMaskChunks:      map[int]bool{},
+		caseMaskChunks:     map[int]bool{},
+		resMaskChunks:      map[int]bool{},
+		expGradeMaskChunks: map[int]bool{},
+		resGradeMaskChunks: map[int]bool{},
+	}
+
+	root, err := c.compileNode(node)
+	if err != nil {
+		return nil, "", nil, err
+	}
+
+	predicate := "true"
+	if root.isConstTrue {
+		predicate = "true"
+	} else if root.isConstFalse {
+		predicate = "false"
+	} else {
+		predicate, err = c.evalCaseCandidateExistsSQL(root)
+		if err != nil {
+			return nil, "", nil, err
+		}
+	}
+
+	if err := c.finalizeSpecs(); err != nil {
+		return nil, "", nil, err
+	}
+	c.emitExperimentGradeCTEs()
+	return c.ctes, predicate, search.Arguments(params), nil
 }
 
 func compileTextAndVerifySearch(
@@ -85,6 +173,13 @@ func compileTextAndVerifySearch(
 	shared *SharedScope,
 	opts SearchOptions,
 ) (string, string, []any, error) {
+	if signal == "experiment" && !opts.EvalCaseScope {
+		if opts.StepVerifyMode == StepVerifyPayloadOnly && (queryHasNegation(node) || queryHasAND(node)) {
+			opts.StepVerifyMode = StepVerifyFull
+		} else if opts.StepVerifyMode == StepVerifyScalarOnly && queryHasNegation(node) {
+			opts.StepVerifyMode = StepVerifyFull
+		}
+	}
 	params := append([]search.NamedParam(nil), timeParams...)
 	c := &textPlanCompiler{
 		signal:             signal,
@@ -94,6 +189,9 @@ func compileTextAndVerifySearch(
 		opts:               opts,
 		tokenHitByKey:      map[string]int{},
 		termByKey:          map[string]termBitRef{},
+		expMaskChunks:      map[int]bool{},
+		caseMaskChunks:     map[int]bool{},
+		resMaskChunks:      map[int]bool{},
 		expGradeMaskChunks: map[int]bool{},
 		resGradeMaskChunks: map[int]bool{},
 	}
@@ -108,6 +206,11 @@ func compileTextAndVerifySearch(
 		predicate = "true"
 	} else if root.isConstFalse {
 		predicate = "false"
+	} else if signal == "experiment" && (opts.StepVerifyMode == StepVerifyScalarOnly || opts.StepVerifyMode == StepVerifyPayloadOnly) && !opts.EvalCaseScope {
+		predicate, err = c.buildExperimentVerifyExpr(root)
+		if err != nil {
+			return "", "", nil, err
+		}
 	} else if opts.RootPrefilterOnly || !root.hasVerify || signal == "log" {
 		predicate = root.prefilterSQL
 	} else {
@@ -138,6 +241,9 @@ func compileTextAndVerifySearch(
 }
 
 func (c *textPlanCompiler) registerTokenHit(words []string, isPhrase bool) string {
+	if c.signal == "experiment" && (c.opts.StepVerifyMode == StepVerifyScalarOnly || c.opts.StepVerifyMode == StepVerifyPayloadOnly) && !c.opts.EvalCaseScope {
+		return ""
+	}
 	if c.opts.SkipAttributeCatalogue {
 		return ""
 	}
@@ -178,7 +284,7 @@ func (c *textPlanCompiler) registerTokenHit(words []string, isPhrase bool) strin
 
 	wordParams := make([]string, len(words))
 	for i, w := range words {
-		*c.params = append(*c.params, search.NamedParam{Name: fmt.Sprintf("text_%d", len(*c.params)), Value: w})
+		*c.params = append(*c.params, search.NamedParam{Name: fmt.Sprintf("text_%d", len(*c.params)), Value: strings.ToLower(w)})
 		wordParams[i] = fmt.Sprintf("$%d", len(*c.params))
 	}
 	c.tokenHitByKey[key] = idx
@@ -272,6 +378,12 @@ func (c *textPlanCompiler) compileNode(node *search.QueryNode) (compiledBranch, 
 	case "group":
 		if node.Group == nil {
 			return compiledBranch{}, fmt.Errorf("BuildConditions: invalid group: missing group data: %w", search.ErrInvalidQuery)
+		}
+		if c.signal == "experiment" && strings.EqualFold(node.Group.LogicalOperator, "AND") {
+			distributed := distributeExperimentGradeAND(node)
+			if distributed != node {
+				return c.compileNode(distributed)
+			}
 		}
 		op := strings.ToUpper(node.Group.LogicalOperator)
 		if op != "AND" && op != "OR" {
@@ -397,9 +509,9 @@ func (c *textPlanCompiler) compileTextLeaf(node *search.QueryNode, q *search.Que
 			rawName = c.registerTokenHit(words, isQuoted)
 		}
 		needTermBit := !c.opts.RootPrefilterOnly && c.signal != "log" &&
-			(c.signal == "span" || isQuoted || isNeg)
+			(c.signal == "span" || isQuoted || isNeg || c.opts.EvalCaseScope)
 		var term termBitRef
-		if needTermBit && (c.signal == "span" || isQuoted) {
+		if needTermBit && (c.signal == "span" || isQuoted || c.opts.EvalCaseScope) {
 			term = c.registerTerm(words)
 		}
 		pfSQL := c.singleHitPrefilterSQL(rawName, isNeg, isQuoted)
@@ -504,9 +616,9 @@ func (c *textPlanCompiler) singleHitPrefilterSQL(rawName string, isNeg, isQuoted
 			return "not (" + matchSQL + ")"
 		}
 		// Negated quoted phrases stay conservative when child records could split words across owners.
-		resCtx := contextColumnMatchSQL(rawName, 0, "s.resource_id")
-		scopeCtx := contextColumnMatchSQL(rawName, 1, "s.scope_id")
-		return "not (" + resCtx + " or " + scopeCtx + ")"
+		resCtx := contextColumnMatchSQL(rawName, 0, "mr.resource_id")
+		scopeCtx := contextColumnMatchSQL(rawName, 1, "mr.scope_id")
+		return "not ((exists(select 1 from " + rawName + " where signal = 0::utinyint) or exists(select 1 from " + rawName + " where signal = 1::utinyint)) and exists(select 1 from metric_records mr where mr.id = s.id and (" + resCtx + " or " + scopeCtx + ")))"
 	case "experiment":
 		if !isQuoted {
 			return "not (" + matchSQL + ")"
@@ -530,9 +642,18 @@ func (c *textPlanCompiler) compileConditionLeaf(node *search.QueryNode, q *searc
 	field := q.Field
 	kind := c.classifyCondition(field)
 
+	if c.signal == "experiment" {
+		if c.opts.StepVerifyMode == StepVerifyScalarOnly && kind == condEvalStep && evalStepFieldUsesPayload(q) {
+			return compiledBranch{isConstFalse: true}, nil
+		}
+		if c.opts.StepVerifyMode == StepVerifyPayloadOnly && (kind != condEvalStep || !evalStepFieldUsesPayload(q)) {
+			return compiledBranch{isConstFalse: true}, nil
+		}
+	}
+
 	if c.opts.SkipAttributeCatalogue {
 		rootExactSQL := ""
-		if kind == condRootExact {
+		if kind == condRootExact || (c.opts.EvalCaseScope && (kind == condEvalCase || kind == condEvalResult || kind == condEvalGrade || kind == condEvalStep)) {
 			var err error
 			rootExactSQL, _, err = c.buildNativeConds(field, q, false)
 			if err != nil {
@@ -574,6 +695,9 @@ func (c *textPlanCompiler) compileConditionLeaf(node *search.QueryNode, q *searc
 	nativeSQL, prefilterSQL, err := c.buildNativeConds(field, q, true)
 	if err != nil {
 		return compiledBranch{}, err
+	}
+	if c.signal == "experiment" && kind == condEvalStep && !evalStepFieldUsesPayload(q) {
+		prefilterSQL = strings.Replace(prefilterSQL, "exists(select 1 from eval_steps st where ", "exists(select 1 from eval_step_rows st where ", 1)
 	}
 	return compiledBranch{
 		node:          node,
@@ -765,8 +889,10 @@ func rootContextMatchSQL(signal, rawName string) string {
 			contextColumnMatchSQL(rawName, 1, "s.scope.id") + ")"
 	case "metric":
 		return "(s.id in (select root_id from " + rawName + " where signal = 4::utinyint) or " +
-			contextColumnMatchSQL(rawName, 0, "s.resource_id") + " or " +
-			contextColumnMatchSQL(rawName, 1, "s.scope_id") + ")"
+			"((exists(select 1 from " + rawName + " where signal = 0::utinyint) or exists(select 1 from " + rawName + " where signal = 1::utinyint)) and " +
+			"exists(select 1 from metric_records mr where mr.id = s.id and (" +
+			contextColumnMatchSQL(rawName, 0, "mr.resource_id") + " or " +
+			contextColumnMatchSQL(rawName, 1, "mr.scope_id") + "))))"
 	default:
 		return "e.id in (select root_id from " + rawName + " where signal = 5::utinyint)"
 	}
@@ -1527,55 +1653,227 @@ func (c *textPlanCompiler) expRefSQL() string {
 	return "e.id"
 }
 
-func (c *textPlanCompiler) evalSummaryGradesMaskExpr(chunk int) string {
+func (c *textPlanCompiler) evalExpMaskCTERef(chunk int, joined bool) string {
+	c.expMaskChunks[chunk] = true
+	if joined {
+		return fmt.Sprintf("coalesce(em_%d.mask, 0::ubigint)", chunk)
+	}
+	if c.opts.EvalCaseScope {
+		return fmt.Sprintf("coalesce((select em.mask from search_eval_exp_masks_%d em), 0::ubigint)", chunk)
+	}
+	return fmt.Sprintf("coalesce((select em.mask from search_eval_exp_masks_%d em where em.experiment_id = %s), 0::ubigint)", chunk, c.expRefSQL())
+}
+
+func (c *textPlanCompiler) evalCaseMaskCTERef(chunk int, joined bool) string {
+	c.caseMaskChunks[chunk] = true
+	if joined {
+		return fmt.Sprintf("coalesce(cm_%d.mask, 0::ubigint)", chunk)
+	}
+	if c.opts.EvalCaseScope {
+		return fmt.Sprintf("coalesce((select cm.mask from search_eval_case_masks_%d cm where cm.case_id = c.id), 0::ubigint)", chunk)
+	}
+	return fmt.Sprintf("coalesce((select cm.mask from search_eval_case_masks_%d cm where cm.experiment_id = c.experiment_id and cm.case_id = c.id), 0::ubigint)", chunk)
+}
+
+func (c *textPlanCompiler) evalResultMaskCTERef(chunk int, joined bool) string {
+	c.resMaskChunks[chunk] = true
+	if joined {
+		return fmt.Sprintf("coalesce(rm_%d.mask, 0::ubigint)", chunk)
+	}
+	if c.opts.EvalCaseScope {
+		return fmt.Sprintf("coalesce((select rm.mask from search_eval_res_masks_%d rm where rm.result_id = r.id), 0::ubigint)", chunk)
+	}
+	return fmt.Sprintf("coalesce((select rm.mask from search_eval_res_masks_%d rm where rm.experiment_id = r.experiment_id and rm.result_id = r.id), 0::ubigint)", chunk)
+}
+
+func (c *textPlanCompiler) evalSummaryGradesMaskExpr(chunk int, joined bool) string {
 	c.expGradeMaskChunks[chunk] = true
+	if joined {
+		return fmt.Sprintf("coalesce(sg_%d.mask, 0::ubigint)", chunk)
+	}
+	if c.opts.EvalCaseScope {
+		return fmt.Sprintf("coalesce((select sg.mask from search_eval_exp_grade_masks_%d sg), 0::ubigint)", chunk)
+	}
 	return fmt.Sprintf("coalesce((select sg.mask from search_eval_exp_grade_masks_%d sg where sg.experiment_id = %s), 0::ubigint)", chunk, c.expRefSQL())
 }
 
-func (c *textPlanCompiler) evalResultGradesMaskExpr(chunk int) string {
+func (c *textPlanCompiler) evalResultGradesMaskExpr(chunk int, joined bool) string {
 	c.resGradeMaskChunks[chunk] = true
+	if joined {
+		return fmt.Sprintf("coalesce(rg_%d.mask, 0::ubigint)", chunk)
+	}
+	if c.opts.EvalCaseScope {
+		return fmt.Sprintf("coalesce((select rg.mask from search_eval_res_grade_masks_%d rg where rg.result_id = r.id), 0::ubigint)", chunk)
+	}
 	return fmt.Sprintf("coalesce((select rg.mask from search_eval_res_grade_masks_%d rg where rg.experiment_id = r.experiment_id and rg.result_id = r.id), 0::ubigint)", chunk)
 }
 
+func sortedMaskKeys(m map[int]bool) []int {
+	if len(m) == 0 {
+		return nil
+	}
+	keys := make([]int, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	sort.Ints(keys)
+	return keys
+}
+
+func (c *textPlanCompiler) verifyMaskLeftJoinsSQL(condSQL, expOwner, caseOwner string) string {
+	var b strings.Builder
+	for _, k := range sortedMaskKeys(c.expMaskChunks) {
+		if !strings.Contains(condSQL, fmt.Sprintf("em_%d.mask", k)) {
+			continue
+		}
+		if c.opts.EvalCaseScope {
+			fmt.Fprintf(&b, " left join search_eval_exp_masks_%d em_%d on true", k, k)
+		} else {
+			fmt.Fprintf(&b, " left join search_eval_exp_masks_%d em_%d on em_%d.experiment_id = %s", k, k, k, expOwner)
+		}
+	}
+	for _, k := range sortedMaskKeys(c.caseMaskChunks) {
+		if caseOwner == "" || !strings.Contains(condSQL, fmt.Sprintf("cm_%d.mask", k)) {
+			continue
+		}
+		if c.opts.EvalCaseScope {
+			fmt.Fprintf(&b, " left join search_eval_case_masks_%d cm_%d on cm_%d.case_id = %s", k, k, k, caseOwner)
+		} else {
+			fmt.Fprintf(&b, " left join search_eval_case_masks_%d cm_%d on cm_%d.experiment_id = %s and cm_%d.case_id = %s", k, k, k, expOwner, k, caseOwner)
+		}
+	}
+	for _, k := range sortedMaskKeys(c.resMaskChunks) {
+		if !strings.Contains(condSQL, fmt.Sprintf("rm_%d.mask", k)) {
+			continue
+		}
+		if c.opts.EvalCaseScope {
+			fmt.Fprintf(&b, " left join search_eval_res_masks_%d rm_%d on rm_%d.result_id = r.id", k, k, k)
+		} else {
+			fmt.Fprintf(&b, " left join search_eval_res_masks_%d rm_%d on rm_%d.experiment_id = %s and rm_%d.result_id = r.id", k, k, k, expOwner, k)
+		}
+	}
+	for _, k := range sortedMaskKeys(c.expGradeMaskChunks) {
+		if !strings.Contains(condSQL, fmt.Sprintf("sg_%d.mask", k)) {
+			continue
+		}
+		if c.opts.EvalCaseScope {
+			fmt.Fprintf(&b, " left join search_eval_exp_grade_masks_%d sg_%d on true", k, k)
+		} else {
+			fmt.Fprintf(&b, " left join search_eval_exp_grade_masks_%d sg_%d on sg_%d.experiment_id = %s", k, k, k, expOwner)
+		}
+	}
+	for _, k := range sortedMaskKeys(c.resGradeMaskChunks) {
+		if !strings.Contains(condSQL, fmt.Sprintf("rg_%d.mask", k)) {
+			continue
+		}
+		if c.opts.EvalCaseScope {
+			fmt.Fprintf(&b, " left join search_eval_res_grade_masks_%d rg_%d on rg_%d.result_id = r.id", k, k, k)
+		} else {
+			fmt.Fprintf(&b, " left join search_eval_res_grade_masks_%d rg_%d on rg_%d.experiment_id = %s and rg_%d.result_id = r.id", k, k, k, expOwner, k)
+		}
+	}
+	return b.String()
+}
+
 func (c *textPlanCompiler) emitExperimentGradeCTEs() {
-	if c.signal != "experiment" || (len(c.expGradeMaskChunks) == 0 && len(c.resGradeMaskChunks) == 0) {
+	if c.signal != "experiment" || (len(c.expMaskChunks) == 0 && len(c.caseMaskChunks) == 0 && len(c.resMaskChunks) == 0 && len(c.expGradeMaskChunks) == 0 && len(c.resGradeMaskChunks) == 0) {
 		return
 	}
-	expFilter := ""
+	if c.opts.EvalCaseScope {
+		casesTable := c.caseScope.CasesTable
+		resultsTable := c.caseScope.ResultsTable
+		gradesTable := c.caseScope.GradesTable
+		for chunk := range c.specParamIdxs {
+			sp := c.specParam(chunk)
+			if c.expMaskChunks[chunk] {
+				c.ctes = append(c.ctes, fmt.Sprintf(
+					"search_eval_exp_masks_%d as materialized (select %s as mask from exp_header e)",
+					chunk, evalExpMaskExpr(sp, "e")))
+			}
+			if c.caseMaskChunks[chunk] {
+				c.ctes = append(c.ctes, fmt.Sprintf(
+					"search_eval_case_masks_%d as materialized (select c.id as case_id, %s as mask from %s c)",
+					chunk, evalCaseMaskExpr(sp, "c"), casesTable))
+			}
+			if c.resMaskChunks[chunk] {
+				c.ctes = append(c.ctes, fmt.Sprintf(
+					"search_eval_res_masks_%d as materialized (select r.id as result_id, %s as mask from %s r where r.case_id in (select id from %s))",
+					chunk, evalResultMaskExpr(sp, "r"), resultsTable, casesTable))
+			}
+			if c.expGradeMaskChunks[chunk] {
+				c.ctes = append(c.ctes, fmt.Sprintf(
+					"search_eval_exp_grade_masks_%d as materialized (select bit_or(%s) as mask from %s g where g.target_kind = 'experiment')",
+					chunk, evalGradeMaskExpr(sp, "g"), gradesTable))
+			}
+			if c.resGradeMaskChunks[chunk] {
+				c.ctes = append(c.ctes, fmt.Sprintf(
+					"search_eval_res_grade_masks_%d as materialized (select g.result_id, bit_or(%s) as mask from %s g where g.target_kind <> 'experiment' group by g.result_id)",
+					chunk, evalGradeMaskExpr(sp, "g"), gradesTable))
+			}
+		}
+		return
+	}
+	expWhereSQL := func(col string) string {
+		if c.opts.TargetExperimentExpr != "" {
+			return " where " + col + " = " + c.opts.TargetExperimentExpr
+		}
+		if c.opts.TargetExperimentListExpr != "" {
+			return " where " + col + " in " + c.opts.TargetExperimentListExpr
+		}
+		return ""
+	}
+	expAndSQL := ""
 	if c.opts.TargetExperimentExpr != "" {
-		expFilter = " and g.experiment_id = " + c.opts.TargetExperimentExpr
+		expAndSQL = " and g.experiment_id = " + c.opts.TargetExperimentExpr
+	} else if c.opts.TargetExperimentListExpr != "" {
+		expAndSQL = " and g.experiment_id in " + c.opts.TargetExperimentListExpr
 	}
 	for chunk := range c.specParamIdxs {
 		sp := c.specParam(chunk)
+		if c.expMaskChunks[chunk] {
+			c.ctes = append(c.ctes, fmt.Sprintf(
+				"search_eval_exp_masks_%d as materialized (select e.id as experiment_id, %s as mask from eval_experiments e%s)",
+				chunk, evalExpMaskExpr(sp, "e"), expWhereSQL("e.id")))
+		}
+		if c.caseMaskChunks[chunk] {
+			c.ctes = append(c.ctes, fmt.Sprintf(
+				"search_eval_case_masks_%d as materialized (select c.experiment_id, c.id as case_id, %s as mask from eval_cases c%s)",
+				chunk, evalCaseMaskExpr(sp, "c"), expWhereSQL("c.experiment_id")))
+		}
+		if c.resMaskChunks[chunk] {
+			c.ctes = append(c.ctes, fmt.Sprintf(
+				"search_eval_res_masks_%d as materialized (select r.experiment_id, r.id as result_id, %s as mask from eval_results r%s)",
+				chunk, evalResultMaskExpr(sp, "r"), expWhereSQL("r.experiment_id")))
+		}
 		if c.expGradeMaskChunks[chunk] {
 			c.ctes = append(c.ctes, fmt.Sprintf(
 				"search_eval_exp_grade_masks_%d as materialized (select g.experiment_id, bit_or(%s) as mask from eval_grades g where g.target_kind = 'experiment'%s group by g.experiment_id)",
-				chunk, evalGradeMaskExpr(sp, "g"), expFilter))
+				chunk, evalGradeMaskExpr(sp, "g"), expAndSQL))
 		}
 		if c.resGradeMaskChunks[chunk] {
 			c.ctes = append(c.ctes, fmt.Sprintf(
 				"search_eval_res_grade_masks_%d as materialized (select g.experiment_id, g.result_id, bit_or(%s) as mask from eval_grades g where g.target_kind <> 'experiment'%s group by g.experiment_id, g.result_id)",
-				chunk, evalGradeMaskExpr(sp, "g"), expFilter))
+				chunk, evalGradeMaskExpr(sp, "g"), expAndSQL))
 		}
 	}
 }
 
-func evalRoleCanSatisfy(b compiledBranch, role string, independentOwners bool) bool {
+func (c *textPlanCompiler) evalRoleCanSatisfy(b compiledBranch, role string, independentOwners bool) bool {
 	if b.isConstFalse {
 		return false
 	}
 	if b.isConstTrue {
-		return !independentOwners || role == "experiment"
+		return !independentOwners || role == "experiment" || (c.opts.EvalCaseScope && role == "case")
 	}
 	if len(b.children) == 0 {
 		if b.hasText {
 			if independentOwners && b.negated {
-				return role == "experiment"
+				return role == "experiment" || (c.opts.EvalCaseScope && role == "case")
 			}
 			return true
 		}
 		if b.kind == condRootExact {
-			return !independentOwners || role == "experiment"
+			return !independentOwners || role == "experiment" || (c.opts.EvalCaseScope && role == "case")
 		}
 		if independentOwners {
 			switch role {
@@ -1607,29 +1905,204 @@ func evalRoleCanSatisfy(b compiledBranch, role string, independentOwners bool) b
 		}
 	}
 	if b.negated {
-		return !independentOwners || role == "experiment"
+		return !independentOwners || role == "experiment" || (c.opts.EvalCaseScope && role == "case")
 	}
 	if b.op == "AND" {
 		for _, ch := range b.children {
-			if !evalRoleCanSatisfy(ch, role, independentOwners) {
+			if !c.evalRoleCanSatisfy(ch, role, independentOwners) {
 				return false
 			}
 		}
 		return true
 	}
 	for _, ch := range b.children {
-		if evalRoleCanSatisfy(ch, role, independentOwners) {
+		if c.evalRoleCanSatisfy(ch, role, independentOwners) {
 			return true
 		}
 	}
 	return false
 }
 
+func evalStepFieldUsesPayload(q *search.Query) bool {
+	if q == nil || q.Field == nil {
+		return false
+	}
+	ref, err := q.Field.Reference("experiment")
+	if err != nil || ref.Owner != "step" || len(ref.Path) == 0 {
+		return false
+	}
+	root, ok := ref.Path[0].(string)
+	return ok && (root == "input" || root == "output" || root == "extras")
+}
+
+func stepBranchNeedsPayload(b compiledBranch) bool {
+	if b.isConstTrue || b.isConstFalse {
+		return false
+	}
+	if len(b.children) > 0 {
+		for _, ch := range b.children {
+			if stepBranchNeedsPayload(ch) {
+				return true
+			}
+		}
+		return false
+	}
+	if b.hasText {
+		return true
+	}
+	return evalStepFieldUsesPayload(b.query)
+}
+
+func (c *textPlanCompiler) effectiveStepVerifyMode(independentOwners bool) StepVerifyMode {
+	if c.opts.StepVerifyMode == StepVerifyScalarOnly {
+		return StepVerifyScalarOnly
+	}
+	if !independentOwners {
+		return StepVerifyFull
+	}
+	return c.opts.StepVerifyMode
+}
+
 func (c *textPlanCompiler) experimentCandidateExistsSQL(b compiledBranch) (string, error) {
 	expRef := c.expRefSQL()
 	independentOwners := !branchHasAND(b) && !b.negated
+	stepMode := c.effectiveStepVerifyMode(independentOwners)
 
-	expOnly, err := c.evalEvalRoleTree(b, b, "experiment", independentOwners)
+	expOnly := "false"
+	gradeOnly := "false"
+	caseOnly := "false"
+	resOnly := "false"
+	var err error
+
+	if stepMode != StepVerifyPayloadOnly {
+		expOnly, err = c.evalEvalRoleTree(b, b, "experiment", independentOwners)
+		if err != nil {
+			return "", err
+		}
+		if independentOwners {
+			gradeOnly, err = c.evalEvalRoleTree(b, b, "grade", true)
+			if err != nil {
+				return "", err
+			}
+		}
+		caseOnly, err = c.evalEvalRoleTree(b, b, "case", independentOwners)
+		if err != nil {
+			return "", err
+		}
+		resOnly, err = c.evalEvalRoleTree(b, b, "result", independentOwners)
+		if err != nil {
+			return "", err
+		}
+	}
+	stepCond, err := c.evalEvalRoleTree(b, b, "step", independentOwners)
+	if err != nil {
+		return "", err
+	}
+
+	batchList := ""
+	if c.opts.TargetExperimentExpr == "" && c.opts.TargetExperimentListExpr != "" {
+		batchList = c.opts.TargetExperimentListExpr
+	}
+
+	var branches []string
+	if expOnly != "false" {
+		branches = append(branches, expOnly)
+	}
+	if gradeOnly != "false" {
+		if independentOwners && batchList != "" {
+			branches = append(branches, "e.id in (select g.experiment_id from eval_grades g where g.experiment_id in "+batchList+" and ("+gradeOnly+"))")
+		} else {
+			branches = append(branches, "exists (select 1 from eval_grades g where g.experiment_id = "+expRef+" and ("+gradeOnly+") limit 1)")
+		}
+	}
+	if caseOnly != "false" {
+		if independentOwners && batchList != "" {
+			branches = append(branches, "e.id in (select c.experiment_id from eval_cases c where c.experiment_id in "+batchList+" and ("+caseOnly+"))")
+		} else if independentOwners {
+			branches = append(branches, "exists (select 1 from eval_cases c where c.experiment_id = "+expRef+" and ("+caseOnly+") limit 1)")
+		} else if c.opts.TargetExperimentExpr != "" {
+			caseJoins := c.verifyMaskLeftJoinsSQL(caseOnly, "e.id", "c.id")
+			branches = append(branches, "exists (select 1 from eval_experiments e join eval_cases c on c.experiment_id = e.id"+caseJoins+" where e.id = "+expRef+" and ("+caseOnly+") limit 1)")
+		} else {
+			caseJoins := c.verifyMaskLeftJoinsSQL(caseOnly, "c.experiment_id", "c.id")
+			branches = append(branches, "exists (select 1 from eval_cases c"+caseJoins+" where c.experiment_id = "+expRef+" and ("+caseOnly+") limit 1)")
+		}
+	}
+	if resOnly != "false" {
+		if independentOwners && batchList != "" {
+			branches = append(branches, "e.id in (select r.experiment_id from eval_results r where r.experiment_id in "+batchList+" and ("+resOnly+"))")
+		} else if independentOwners {
+			branches = append(branches, "exists (select 1 from eval_results r where r.experiment_id = "+expRef+" and ("+resOnly+") limit 1)")
+		} else if c.opts.TargetExperimentExpr != "" {
+			resJoins := c.verifyMaskLeftJoinsSQL(resOnly, "e.id", "r.case_id")
+			branches = append(branches, "exists (select 1 from eval_experiments e join eval_results r on r.experiment_id = e.id join eval_cases c on c.experiment_id = e.id and c.id = r.case_id"+resJoins+" where e.id = "+expRef+" and ("+resOnly+") limit 1)")
+		} else {
+			resJoins := c.verifyMaskLeftJoinsSQL(resOnly, "r.experiment_id", "r.case_id")
+			branches = append(branches, "exists (select 1 from eval_results r join eval_cases c on c.experiment_id = r.experiment_id and c.id = r.case_id"+resJoins+" where r.experiment_id = "+expRef+" and ("+resOnly+") limit 1)")
+		}
+	}
+	if stepCond != "false" {
+		stepTable := "eval_steps"
+		if stepMode == StepVerifyPayloadOnly {
+			stepTable = "eval_step_payloads"
+		} else if stepMode == StepVerifyScalarOnly || !stepBranchNeedsPayload(b) {
+			stepTable = "eval_step_rows"
+		}
+		if independentOwners {
+			branches = append(branches, "exists (select 1 from "+stepTable+" st where st.experiment_id = "+expRef+" and ("+stepCond+") limit 1)")
+		} else if c.opts.TargetExperimentExpr != "" {
+			stepJoins := c.verifyMaskLeftJoinsSQL(stepCond, "e.id", "r.case_id")
+			branches = append(branches, "exists (select 1 from eval_experiments e join "+stepTable+" st on st.experiment_id = e.id join eval_results r on r.experiment_id = e.id and r.id = st.result_id join eval_cases c on c.experiment_id = e.id and c.id = r.case_id"+stepJoins+" where e.id = "+expRef+" and ("+stepCond+") limit 1)")
+		} else {
+			stepJoins := c.verifyMaskLeftJoinsSQL(stepCond, "st.experiment_id", "r.case_id")
+			branches = append(branches, "exists (select 1 from "+stepTable+" st join eval_results r on r.experiment_id = st.experiment_id and r.id = st.result_id join eval_cases c on c.experiment_id = st.experiment_id and c.id = r.case_id"+stepJoins+" where st.experiment_id = "+expRef+" and ("+stepCond+") limit 1)")
+		}
+	}
+	if len(branches) == 0 {
+		return "false", nil
+	}
+	return "(" + strings.Join(branches, " or ") + ")", nil
+}
+
+func isPureGradeBranch(b compiledBranch) bool {
+	if b.isConstFalse || b.isConstTrue || b.hasText || b.negated {
+		return false
+	}
+	if len(b.children) == 0 {
+		return b.kind == condEvalGrade
+	}
+	if b.op != "AND" && b.op != "OR" {
+		return false
+	}
+	for _, ch := range b.children {
+		if !isPureGradeBranch(ch) {
+			return false
+		}
+	}
+	return true
+}
+
+func (c *textPlanCompiler) evalCaseCandidateExistsSQL(b compiledBranch) (string, error) {
+	if c.opts.StepVerifyMode == StepVerifyPayloadOnly && !branchHasAND(b) && !b.negated {
+		stepCond, err := c.evalEvalRoleTree(b, b, "step", true)
+		if err != nil {
+			return "", err
+		}
+		return stepCond, nil
+	}
+	if b.negated {
+		pos := b
+		pos.negated = false
+		hit, err := c.evalCaseCandidateExistsSQL(pos)
+		if err != nil {
+			return "", err
+		}
+		return "not " + hit, nil
+	}
+	independentOwners := !branchHasAND(b) && !b.negated
+	stepMode := c.effectiveStepVerifyMode(independentOwners)
+
+	caseOnly, err := c.evalEvalRoleTree(b, b, "case", independentOwners)
 	if err != nil {
 		return "", err
 	}
@@ -1639,10 +2112,6 @@ func (c *textPlanCompiler) experimentCandidateExistsSQL(b compiledBranch) (strin
 		if err != nil {
 			return "", err
 		}
-	}
-	caseOnly, err := c.evalEvalRoleTree(b, b, "case", independentOwners)
-	if err != nil {
-		return "", err
 	}
 	resOnly, err := c.evalEvalRoleTree(b, b, "result", independentOwners)
 	if err != nil {
@@ -1654,27 +2123,42 @@ func (c *textPlanCompiler) experimentCandidateExistsSQL(b compiledBranch) (strin
 	}
 
 	var branches []string
-	if expOnly != "false" {
-		branches = append(branches, expOnly)
+	if caseOnly != "false" {
+		if independentOwners {
+			branches = append(branches, caseOnly)
+		} else {
+			caseJoins := c.verifyMaskLeftJoinsSQL(caseOnly, "", "c.id")
+			if caseJoins != "" {
+				branches = append(branches, "c.id in (select c.id from "+c.caseScope.CasesTable+" c cross join exp_header e"+caseJoins+" where ("+caseOnly+"))")
+			} else {
+				branches = append(branches, caseOnly)
+			}
+		}
 	}
 	if gradeOnly != "false" {
-		branches = append(branches, "exists (select 1 from eval_grades g where g.experiment_id = "+expRef+" and ("+gradeOnly+") limit 1)")
-	}
-	if caseOnly != "false" {
-		branches = append(branches, "exists (select 1 from eval_cases c where c.experiment_id = "+expRef+" and ("+caseOnly+") limit 1)")
+		branches = append(branches,
+			"exists (select 1 from "+c.caseScope.GradesTable+" g where g.target_kind = 'experiment' and ("+gradeOnly+") limit 1)",
+			"c.id in (select g.case_id from "+c.caseScope.GradesTable+" g where g.target_kind <> 'experiment' and g.case_id is not null and ("+gradeOnly+"))",
+		)
 	}
 	if resOnly != "false" {
 		if independentOwners {
-			branches = append(branches, "exists (select 1 from eval_results r where r.experiment_id = "+expRef+" and ("+resOnly+") limit 1)")
+			branches = append(branches, "c.id in (select r.case_id from "+c.caseScope.ResultsTable+" r where r.case_id is not null and ("+resOnly+"))")
 		} else {
-			branches = append(branches, "exists (select 1 from eval_results r join eval_cases c on c.experiment_id = r.experiment_id and c.id = r.case_id where r.experiment_id = "+expRef+" and ("+resOnly+") limit 1)")
+			resJoins := c.verifyMaskLeftJoinsSQL(resOnly, "", "c.id")
+			branches = append(branches, "c.id in (select r.case_id from "+c.caseScope.ResultsTable+" r join "+c.caseScope.CasesTable+" c on c.id = r.case_id cross join exp_header e"+resJoins+" where r.case_id is not null and ("+resOnly+"))")
 		}
 	}
 	if stepCond != "false" {
+		stepTable := "eval_steps"
+		if stepMode == StepVerifyScalarOnly || !stepBranchNeedsPayload(b) {
+			stepTable = "eval_step_rows"
+		}
 		if independentOwners {
-			branches = append(branches, "exists (select 1 from eval_steps st where st.experiment_id = "+expRef+" and ("+stepCond+") limit 1)")
+			branches = append(branches, "c.id in (select st.case_id from "+stepTable+" st where st.experiment_id = "+c.caseScope.RunIDParam+" and st.case_id is not null and ("+stepCond+"))")
 		} else {
-			branches = append(branches, "exists (select 1 from eval_steps st join eval_results r on r.experiment_id = st.experiment_id and r.id = st.result_id join eval_cases c on c.experiment_id = st.experiment_id and c.id = r.case_id where st.experiment_id = "+expRef+" and ("+stepCond+") limit 1)")
+			stepJoins := c.verifyMaskLeftJoinsSQL(stepCond, "", "c.id")
+			branches = append(branches, "c.id in (select r.case_id from "+stepTable+" st join "+c.caseScope.ResultsTable+" r on r.id = st.result_id join "+c.caseScope.CasesTable+" c on c.id = r.case_id cross join exp_header e"+stepJoins+" where st.experiment_id = "+c.caseScope.RunIDParam+" and r.case_id is not null and ("+stepCond+"))")
 		}
 	}
 	if len(branches) == 0 {
@@ -1687,14 +2171,20 @@ func (c *textPlanCompiler) evalEvalRoleTree(b, scopeRoot compiledBranch, role st
 	if b.isConstTrue {
 		return "true", nil
 	}
-	if b.isConstFalse || !evalRoleCanSatisfy(b, role, independentOwners) {
+	if b.isConstFalse || !c.evalRoleCanSatisfy(b, role, independentOwners) {
 		return "false", nil
 	}
 	if len(b.children) > 0 {
 		if b.negated {
 			pos := b
 			pos.negated = false
-			hit, err := c.experimentCandidateExistsSQL(pos)
+			var hit string
+			var err error
+			if c.opts.EvalCaseScope {
+				hit, err = c.evalCaseCandidateExistsSQL(pos)
+			} else {
+				hit, err = c.experimentCandidateExistsSQL(pos)
+			}
 			if err != nil {
 				return "", err
 			}
@@ -1705,7 +2195,21 @@ func (c *textPlanCompiler) evalEvalRoleTree(b, scopeRoot compiledBranch, role st
 			joiner = " or "
 		}
 		var parts []string
+		var gradeParts []string
 		for _, ch := range b.children {
+			if b.op == "AND" && c.signal == "experiment" && isPureGradeBranch(ch) {
+				gp, err := c.evalEvalRoleTree(ch, scopeRoot, "grade", independentOwners)
+				if err != nil {
+					return "", err
+				}
+				if gp == "false" {
+					return "false", nil
+				}
+				if gp != "true" {
+					gradeParts = append(gradeParts, gp)
+				}
+				continue
+			}
 			p, err := c.evalEvalRoleTree(ch, scopeRoot, role, independentOwners)
 			if err != nil {
 				return "", err
@@ -1724,6 +2228,32 @@ func (c *textPlanCompiler) evalEvalRoleTree(b, scopeRoot compiledBranch, role st
 			}
 			parts = append(parts, p)
 		}
+		if len(gradeParts) > 0 {
+			gExpr := gradeParts[0]
+			if len(gradeParts) > 1 {
+				gExpr = "(" + strings.Join(gradeParts, " and ") + ")"
+			}
+			if c.opts.EvalCaseScope {
+				switch role {
+				case "grade":
+					parts = append(parts, gExpr)
+				case "experiment", "case":
+					parts = append(parts, "exists (select 1 from "+c.caseScope.GradesTable+" g where g.target_kind = 'experiment' and ("+gExpr+") limit 1)")
+				default:
+					parts = append(parts, "exists (select 1 from "+c.caseScope.GradesTable+" g where (g.target_kind = 'experiment' or g.result_id = r.id) and ("+gExpr+") limit 1)")
+				}
+			} else {
+				expRef := c.expRefSQL()
+				switch role {
+				case "grade":
+					parts = append(parts, gExpr)
+				case "experiment", "case":
+					parts = append(parts, "exists (select 1 from eval_grades g where g.experiment_id = "+expRef+" and g.target_kind = 'experiment' and ("+gExpr+") limit 1)")
+				default:
+					parts = append(parts, "exists (select 1 from eval_grades g where g.experiment_id = "+expRef+" and (g.target_kind = 'experiment' or g.result_id = r.id) and ("+gExpr+") limit 1)")
+				}
+			}
+		}
 		if len(parts) == 0 {
 			if b.op == "AND" {
 				return "true", nil
@@ -1738,12 +2268,19 @@ func (c *textPlanCompiler) evalEvalRoleTree(b, scopeRoot compiledBranch, role st
 
 	if b.hasText {
 		if b.negated {
-			if !b.isPhrase {
+			if !b.isPhrase && !c.opts.EvalCaseScope {
 				return b.prefilterSQL, nil
 			}
-			hit, err := c.experimentCandidateExistsSQL(compiledBranch{
+			pos := compiledBranch{
 				hasText: true, term: b.term, isPhrase: b.isPhrase, words: b.words, rawName: b.rawName,
-			})
+			}
+			var hit string
+			var err error
+			if c.opts.EvalCaseScope {
+				hit, err = c.evalCaseCandidateExistsSQL(pos)
+			} else {
+				hit, err = c.experimentCandidateExistsSQL(pos)
+			}
 			if err != nil {
 				return "", err
 			}
@@ -1751,6 +2288,7 @@ func (c *textPlanCompiler) evalEvalRoleTree(b, scopeRoot compiledBranch, role st
 		}
 		bitLit := fmt.Sprintf("%d::ubigint", b.term.bit)
 		sp := c.specParam(b.term.chunk)
+		stepMode := c.effectiveStepVerifyMode(independentOwners)
 		if independentOwners {
 			var maskExpr string
 			switch role {
@@ -1759,27 +2297,52 @@ func (c *textPlanCompiler) evalEvalRoleTree(b, scopeRoot compiledBranch, role st
 			case "grade":
 				maskExpr = evalGradeMaskExpr(sp, "g")
 			case "case":
-				maskExpr = evalCaseMaskExpr(sp, "c")
+				if c.opts.EvalCaseScope {
+					maskExpr = "(" + c.evalExpMaskCTERef(b.term.chunk, false) + " | " + evalCaseMaskExpr(sp, "c") + ")"
+				} else {
+					maskExpr = evalCaseMaskExpr(sp, "c")
+				}
 			case "result":
 				maskExpr = evalResultMaskExpr(sp, "r")
 			case "step":
-				maskExpr = evalStepMaskExpr(sp, "st", "st")
+				switch stepMode {
+				case StepVerifyScalarOnly:
+					maskExpr = evalStepScalarMaskExpr(sp, "st")
+				case StepVerifyPayloadOnly:
+					maskExpr = evalStepPayloadMaskExpr(sp, "st")
+				default:
+					maskExpr = evalStepMaskExpr(sp, "st", "st")
+				}
 			}
 			return "(" + maskExpr + " & " + bitLit + ") <> 0::ubigint", nil
 		}
-		maskExpr := "(" + evalExpMaskExpr(sp, "e") + " | " + c.evalSummaryGradesMaskExpr(b.term.chunk) + ")"
+		expMask := evalExpMaskExpr(sp, "e")
+		if role != "experiment" {
+			expMask = c.evalExpMaskCTERef(b.term.chunk, true)
+		}
+		joinedSummary := role == "case" || role == "result" || role == "step"
+		ancestorMask := "(" + expMask + " | " + c.evalSummaryGradesMaskExpr(b.term.chunk, joinedSummary) + ")"
 		switch role {
 		case "case":
-			maskExpr = "(" + maskExpr + " | " + evalCaseMaskExpr(sp, "c") + ")"
+			maskExpr := "(" + ancestorMask + " | " + c.evalCaseMaskCTERef(b.term.chunk, true) + ")"
+			return "(" + maskExpr + " & " + bitLit + ") <> 0::ubigint", nil
 		case "result":
-			maskExpr = "(" + maskExpr + " | " + evalCaseMaskExpr(sp, "c") + " | " + evalResultMaskExpr(sp, "r") + " | " + c.evalResultGradesMaskExpr(b.term.chunk) + ")"
+			maskExpr := "(" + ancestorMask + " | " + c.evalCaseMaskCTERef(b.term.chunk, true) + " | " + c.evalResultMaskCTERef(b.term.chunk, true) + " | " + c.evalResultGradesMaskExpr(b.term.chunk, true) + ")"
+			return "(" + maskExpr + " & " + bitLit + ") <> 0::ubigint", nil
 		case "step":
-			maskExpr = "(" + maskExpr + " | " + evalCaseMaskExpr(sp, "c") + " | " + evalResultMaskExpr(sp, "r") + " | " + c.evalResultGradesMaskExpr(b.term.chunk) + " | " + evalStepMaskExpr(sp, "st", "st") + ")"
+			ancestorMask = "(" + ancestorMask + " | " + c.evalCaseMaskCTERef(b.term.chunk, true) + " | " + c.evalResultMaskCTERef(b.term.chunk, true) + " | " + c.evalResultGradesMaskExpr(b.term.chunk, true) + ")"
+			stepMask := evalStepMaskExpr(sp, "st", "st")
+			if stepMode == StepVerifyScalarOnly {
+				stepMask = evalStepScalarMaskExpr(sp, "st")
+			}
+			return "((" + ancestorMask + " & " + bitLit + ") <> 0::ubigint or (" + stepMask + " & " + bitLit + ") <> 0::ubigint)", nil
+		default:
+			return "(" + ancestorMask + " & " + bitLit + ") <> 0::ubigint", nil
 		}
-		return "(" + maskExpr + " & " + bitLit + ") <> 0::ubigint", nil
 	}
 
 	expRef := c.expRefSQL()
+	stepMode := c.effectiveStepVerifyMode(independentOwners)
 	switch b.kind {
 	case condRootExact:
 		return b.rootExactSQL, nil
@@ -1795,10 +2358,27 @@ func (c *textPlanCompiler) evalEvalRoleTree(b, scopeRoot compiledBranch, role st
 		return "false", nil
 	case condEvalStep:
 		if role == "step" {
+			usesPayload := evalStepFieldUsesPayload(b.query)
+			if stepMode == StepVerifyScalarOnly && usesPayload {
+				return "false", nil
+			}
+			if stepMode == StepVerifyPayloadOnly && !usesPayload {
+				return "false", nil
+			}
 			return b.rootExactSQL, nil
 		}
 		return "false", nil
 	case condEvalGrade:
+		if c.opts.EvalCaseScope {
+			switch role {
+			case "grade":
+				return b.rootExactSQL, nil
+			case "experiment", "case":
+				return "exists (select 1 from " + c.caseScope.GradesTable + " g where g.target_kind = 'experiment' and (" + b.rootExactSQL + ") limit 1)", nil
+			default:
+				return "exists (select 1 from " + c.caseScope.GradesTable + " g where (g.target_kind = 'experiment' or g.result_id = r.id) and (" + b.rootExactSQL + ") limit 1)", nil
+			}
+		}
 		switch role {
 		case "grade":
 			return b.rootExactSQL, nil
@@ -1823,7 +2403,7 @@ func evalRootNullTextSQL(col string) string {
 }
 
 func evalFloatTextSQL(col string) string {
-	return "case when " + col + " is not null then printf('%g', " + col + ") end"
+	return "case when " + col + " is not null then otel_go_float_text(" + col + ") end"
 }
 
 func spanSelfMaskExpr(specParam string) string {
@@ -1904,6 +2484,21 @@ func evalGradeMaskExpr(specParam, g string) string {
 		"), " + variantPartsSQL(g+".extras") + ")"
 }
 
+func evalStepScalarMaskExpr(specParam, st string) string {
+	return "otel_token_mask(" + specParam + ", concat_ws(' '," +
+		" " + st + ".source_step_id, " + st + ".ordinal::varchar, " + st + ".kind, " + st + ".name, " + st + ".status, " + st + ".error_message," +
+		" " + st + ".observed_timestamp::varchar, " + st + ".start_time::varchar, " + st + ".end_time::varchar, " + st + ".duration::varchar," +
+		" " + st + ".input_tokens::varchar, " + st + ".output_tokens::varchar, " + st + ".total_tokens::varchar, " + evalFloatTextSQL(st+".cost") + ", " + st + ".cost_currency," +
+		" " + st + ".trace_id::varchar, " + st + ".span_id::varchar" +
+		"))"
+}
+
+func evalStepPayloadMaskExpr(specParam, p string) string {
+	return "otel_token_mask(" + specParam + ", concat_ws(' '," +
+		" " + evalRootNullTextSQL(p+".input") + ", " + evalRootNullTextSQL(p+".output") + ", " + evalRootNullTextSQL(p+".extras") +
+		"), " + variantPartsSQL(p+".input") + ", " + variantPartsSQL(p+".output") + ", " + variantPartsSQL(p+".extras") + ")"
+}
+
 func evalStepMaskExpr(specParam, st, p string) string {
 	return "otel_token_mask(" + specParam + ", concat_ws(' '," +
 		" " + st + ".source_step_id, " + st + ".ordinal::varchar, " + st + ".kind, " + st + ".name, " + st + ".status, " + st + ".error_message," +
@@ -1956,6 +2551,123 @@ func NeedsExperimentVerify(node *search.QueryNode) bool {
 		return false
 	}
 	return walk(node)
+}
+
+func isNegativeQueryOp(op string) bool {
+	switch strings.ToUpper(op) {
+	case "!=", "NOT CONTAINS", "NOT LIKE", "NOT REGEXP", "NOT IN", "IS NULL":
+		return true
+	default:
+		return false
+	}
+}
+
+func queryHasNegation(node *search.QueryNode) bool {
+	if node == nil {
+		return false
+	}
+	if node.Type == "group" && node.Group != nil {
+		for i := range node.Group.Children {
+			if queryHasNegation(&node.Group.Children[i]) {
+				return true
+			}
+		}
+		return false
+	}
+	if node.Query != nil {
+		return isNegativeQueryOp(node.Query.FieldOperator)
+	}
+	return false
+}
+
+func queryHasAND(node *search.QueryNode) bool {
+	if node == nil {
+		return false
+	}
+	if node.Type == "group" && node.Group != nil {
+		if strings.EqualFold(node.Group.LogicalOperator, "AND") && len(node.Group.Children) > 1 {
+			return true
+		}
+		for i := range node.Group.Children {
+			if queryHasAND(&node.Group.Children[i]) {
+				return true
+			}
+		}
+		return false
+	}
+	if (node.Type == "text" || (node.Type == "condition" && node.Query != nil && node.Query.Field != nil && node.Query.Field.Owner == "" && node.Query.Field.SearchScope == "global")) && node.Query != nil {
+		words := splitWords(node.Query.Value)
+		return !IsQuotedTextQuery(node.Query.Value) && len(words) > 1
+	}
+	return false
+}
+
+// QueryStepNeedsPayload reports whether evaluating node may inspect eval_step_payloads.
+func QueryStepNeedsPayload(node *search.QueryNode) bool {
+	if node == nil {
+		return false
+	}
+	if node.Type == "group" && node.Group != nil {
+		for i := range node.Group.Children {
+			if QueryStepNeedsPayload(&node.Group.Children[i]) {
+				return true
+			}
+		}
+		return false
+	}
+	if node.Query == nil {
+		return false
+	}
+	if node.Type == "text" || (node.Type == "condition" && node.Query.Field != nil && node.Query.Field.Owner == "" && node.Query.Field.SearchScope == "global") {
+		return len(splitWords(node.Query.Value)) > 0
+	}
+	return evalStepFieldUsesPayload(node.Query)
+}
+
+// CanUseScalarExperimentPreVerify reports whether positive experiment queries
+// that inspect eval_step_payloads can safely confirm matches against eval_step_rows first.
+func CanUseScalarExperimentPreVerify(node *search.QueryNode) bool {
+	return NeedsExperimentVerify(node) && !queryHasNegation(node) && QueryStepNeedsPayload(node)
+}
+
+// CanUseSplitCaseStepVerify reports whether case-level verification can split
+// cleanly into Pass 1 (eval_step_rows scalars) followed by Pass 2 (eval_step_payloads)
+// and, only if multi-word phrases remain unmatched, Pass 3 (joined eval_steps).
+func CanUseSplitCaseStepVerify(node *search.QueryNode) bool {
+	return node != nil && !queryHasNegation(node) && !queryHasAND(node) && QueryStepNeedsPayload(node)
+}
+
+// CanUseScalarCasePreVerify reports whether positive case queries that inspect
+// eval_step_payloads can safely confirm matches against eval_step_rows first.
+func CanUseScalarCasePreVerify(node *search.QueryNode) bool {
+	return node != nil && !queryHasNegation(node) && QueryStepNeedsPayload(node)
+}
+
+// CanUseSplitExperimentStepVerify reports whether step verification can split cleanly
+// into Pass 1 (eval_step_rows scalars) followed by Pass 2 (eval_step_payloads) and,
+// only if multi-word phrases remain unmatched, Pass 3 (joined eval_steps).
+func CanUseSplitExperimentStepVerify(node *search.QueryNode) bool {
+	return NeedsExperimentVerify(node) && !queryHasNegation(node) && !queryHasAND(node) && search.HasUntargetedText(node)
+}
+
+// QueryHasMultiWordText reports whether node contains any untargeted text term with
+// more than one extracted word.
+func QueryHasMultiWordText(node *search.QueryNode) bool {
+	if node == nil {
+		return false
+	}
+	if node.Type == "group" && node.Group != nil {
+		for i := range node.Group.Children {
+			if QueryHasMultiWordText(&node.Group.Children[i]) {
+				return true
+			}
+		}
+		return false
+	}
+	if (node.Type == "text" || (node.Type == "condition" && node.Query != nil && node.Query.Field != nil && node.Query.Field.Owner == "" && node.Query.Field.SearchScope == "global")) && node.Query != nil {
+		return len(splitWords(node.Query.Value)) > 1
+	}
+	return false
 }
 
 // IsSinglePositiveTextWord reports whether node collapses to one single-word untargeted

@@ -17,7 +17,12 @@ var columnFields = map[string]map[string]bool{
 	"scope":    {"name": true, "version": true, "droppedAttributesCount": true, "schemaUrl": true},
 }
 
+const maxLogColumns = 64
+
 func ValidateColumns(columns []Column) error {
+	if len(columns) > maxLogColumns {
+		return fmt.Errorf("columns supports at most %d entries: %w", maxLogColumns, ErrInvalidLogQuery)
+	}
 	seen := make(map[Column]bool, len(columns))
 	for _, column := range columns {
 		fields, ok := columnFields[column.Source]

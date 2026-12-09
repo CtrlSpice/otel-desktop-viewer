@@ -7,6 +7,19 @@ import (
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/search"
 )
 
+// StepVerifyMode controls which eval step tables are inspected during
+// experiment verification.
+type StepVerifyMode uint8
+
+const (
+	// StepVerifyFull checks both scalar step columns and variant payload columns.
+	StepVerifyFull StepVerifyMode = iota
+	// StepVerifyScalarOnly checks eval_step_rows without joining eval_step_payloads.
+	StepVerifyScalarOnly
+	// StepVerifyPayloadOnly checks only eval_step_payloads without joining eval_step_rows.
+	StepVerifyPayloadOnly
+)
+
 // SearchOptions configures optional search compilation behaviour.
 type SearchOptions struct {
 	// SkipAttributeCatalogue keeps attribute lookups purely native when the
@@ -21,6 +34,16 @@ type SearchOptions struct {
 	// TargetExperimentExpr scopes correlated experiment verification subqueries
 	// to a single bound experiment UUID expression (for example "try_cast($1 as uuid)").
 	TargetExperimentExpr string
+	// TargetExperimentListExpr scopes experiment verification subqueries to a
+	// batch of candidate experiment UUIDs via an SQL subquery expression (for
+	// example "(select id from uuid_list($1))"). Ignored when TargetExperimentExpr is set.
+	TargetExperimentListExpr string
+	// StepVerifyMode narrows step verification to eval_step_rows only,
+	// eval_step_payloads only, or both joined.
+	StepVerifyMode StepVerifyMode
+	// EvalCaseScope compiles single-run per-case match predicates against the
+	// run-view CTE aliases without re-unnesting other experiments.
+	EvalCaseScope bool
 }
 
 func BuildSearchSQLWithOptions(node *search.QueryNode, mapper search.FieldMapper, timeCondition string, timeParams []search.NamedParam, signal, scope string, shared *SharedScope, opts SearchOptions) (string, string, []any, error) {
