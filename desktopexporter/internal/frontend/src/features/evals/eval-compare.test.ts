@@ -6,6 +6,7 @@ import type {
   EvalRunDetail,
   EvalStep,
 } from '@/types/eval-types'
+import { EMPTY_GRADER_CELL, evalTreeRowDotColor } from './eval-tree'
 import {
   assignEvalRunColors,
   buildEvalCompareColumnCatalog,
@@ -20,7 +21,6 @@ import {
   defaultCompareSort,
   defaultEvalRunColor,
   evalComparisonDownloadFilename,
-  expandableCompareLoopKeys,
   formatCostDelta,
   formatCountDelta,
   formatDurationDelta,
@@ -221,8 +221,8 @@ describe('eval-compare pure comparison helpers', () => {
       '55555555-5555-5555-5555-555555555555',
       '66666666-6666-6666-6666-666666666666',
     ]
-    const darkPalette = ['#68a5d5', '#bcd943', '#edb667', '#7bc6c4', '#caace5']
-    const lightPalette = ['#1e5d88', '#4b7535', '#9e6500', '#0e6d75', '#694d80']
+    const darkPalette = ['#68a5d5', '#caace5', '#edb667', '#83a3ff', '#d4be5c']
+    const lightPalette = ['#1e5d88', '#694d80', '#9e6500', '#3652b3', '#7d6418']
 
     const darkAssigned = assignEvalRunColors(
       ids.slice(0, 5),
@@ -241,6 +241,8 @@ describe('eval-compare pure comparison helpers', () => {
     expect(new Set(sixAssigned.values()).size).toBe(6)
     expect([...sixAssigned.values()]).not.toContain('#ed7d93')
     expect([...sixAssigned.values()]).not.toContain('#9b334e')
+    expect([...sixAssigned.values()]).not.toContain('#bcd943')
+    expect([...sixAssigned.values()]).not.toContain('#7bc6c4')
 
     for (const theme of ['madoromi-aki-yoru', 'madoromi-aki-hiru'] as const) {
       const expected = new Set(
@@ -806,6 +808,23 @@ describe('eval-compare pure comparison helpers', () => {
         ?.modelLabel
     ).toBeNull()
 
+    const encodedNameBase: EvalRunDetail = {
+      ...baseRun,
+      name: '2026-12-09__sonnet-4.6',
+      model: 'anthropic-claude-4.6-sonnet',
+    }
+    const encodedModelRows = buildEvalCompareTreeRows(
+      buildEvalComparison(encodedNameBase, [candRun]),
+      model.rows,
+      new Set(),
+      new Set(),
+      new Map()
+    )
+    expect(
+      encodedModelRows.find(r => r.id === 'run:case-sonnet-uuid-1:run-sonnet')
+        ?.modelLabel
+    ).toBeNull()
+
     const depth1Sel = resolveCompareSelection(
       model,
       'run:case-sonnet-uuid-1:run-deepseek'
@@ -828,24 +847,49 @@ describe('eval-compare pure comparison helpers', () => {
     }
   })
 
-  it('uses uniform [P/N pass] cells, non-overlapping Outcome counts, Steps/Tool ranges, and Depth-2 retry loop folding for 3+ runs', () => {
-    const failedTurn = (idx: number): EvalStep[] => [
+  it('uses uniform [P/N pass] cells, non-overlapping Outcome counts, Steps/Tool ranges, and nested step hierarchy for 3+ runs', () => {
+    const nestedSteps: EvalStep[] = [
       makeStep({
-        id: `lm-${idx}`,
+        id: 'lm-1',
+        ordinal: 0,
+        parentStepID: null,
+        depth: 0,
+        childCount: 2,
         kind: 'model',
         name: 'gpt-5',
         duration: 200_000_000n,
       }),
       makeStep({
-        id: `lt-${idx}`,
+        id: 'lt-1',
+        ordinal: 1,
+        parentStepID: 'lm-1',
+        depth: 1,
+        childCount: 1,
         kind: 'tool',
         name: 'bash_command',
         hasError: true,
         errorMessage: 'command failed',
         duration: 300_000_000n,
       }),
+      makeStep({
+        id: 'lo-1',
+        ordinal: 2,
+        parentStepID: 'lt-1',
+        depth: 2,
+        childCount: 0,
+        kind: 'observation',
+        name: null,
+      }),
+      makeStep({
+        id: 'lt-2',
+        ordinal: 3,
+        parentStepID: 'lm-1',
+        depth: 1,
+        childCount: 0,
+        kind: 'tool',
+        name: 'read_file',
+      }),
     ]
-    const loopSteps = [...failedTurn(1), ...failedTurn(2), ...failedTurn(3)]
 
     const makeCaseRow = (
       id: string,
@@ -895,7 +939,7 @@ describe('eval-compare pure comparison helpers', () => {
       name: 't1',
       graders: ['reward'],
       cases: [
-        makeCaseRow('c-regressed', false, 116, 190, loopSteps),
+        makeCaseRow('c-regressed', false, 116, 190, nestedSteps),
         makeCaseRow('c-improved', true, 60, 80),
         makeCaseRow('c-all-fail', false, 90, 130),
         makeCaseRow('c-all-pass', true, 35, 55),
@@ -918,7 +962,7 @@ describe('eval-compare pure comparison helpers', () => {
 
     expect(
       computeCompareCaseGraderCell(rowsByID.get('c-all-pass')!, 'reward', model)
-    ).toMatchObject({ valueText: '[3/3 pass]', qualifier: '', dot: 'pass' })
+    ).toMatchObject({ valueText: '[3/3 pass]', qualifier: '', dot: 'none' })
     expect(
       computeCompareCaseGraderCell(rowsByID.get('c-all-fail')!, 'reward', model)
     ).toMatchObject({ valueText: '[0/3 pass]', qualifier: '', dot: 'fail' })
@@ -931,7 +975,7 @@ describe('eval-compare pure comparison helpers', () => {
     ).toMatchObject({ valueText: '[2/3 pass]', qualifier: '', dot: 'fail' })
     expect(
       computeCompareCaseGraderCell(rowsByID.get('c-improved')!, 'reward', model)
-    ).toMatchObject({ valueText: '[1/3 pass]', qualifier: '', dot: 'warn' })
+    ).toMatchObject({ valueText: '[1/3 pass]', qualifier: '', dot: 'fail' })
 
     expect(
       compareCaseOutcomeCategory(rowsByID.get('c-regressed')!, model)
@@ -952,16 +996,32 @@ describe('eval-compare pure comparison helpers', () => {
       all_passed: 1,
     })
 
-    const collapsedRows = buildEvalCompareTreeRows(
+    const expandedStepRows = buildEvalCompareTreeRows(
       model,
-      [rowsByID.get('c-regressed')!],
+      [
+        rowsByID.get('c-regressed')!,
+        rowsByID.get('c-improved')!,
+        rowsByID.get('c-all-pass')!,
+      ],
       new Set(),
       new Set(['run:c-regressed:run-2']),
-      new Map()
+      new Map([['run-2', '#bcd943']])
     )
-    const caseRow = collapsedRows[0]!
+    const caseRow = expandedStepRows[0]!
+    expect(caseRow.dot).toBe('fail')
+    expect(caseRow.customDotColor).toBe('var(--color-error)')
+    const improvedParentRow = expandedStepRows.find(
+      r => r.id === 'case:c-improved'
+    )!
+    expect(improvedParentRow.dot).toBe('fail')
+    expect(improvedParentRow.customDotColor).toBe('var(--color-error)')
+    const allPassParentRow = expandedStepRows.find(
+      r => r.id === 'case:c-all-pass'
+    )!
+    expect(allPassParentRow.dot).toBe('pass')
+    expect(allPassParentRow.customDotColor).toBe('var(--eval-pass-color)')
     expect(caseRow.stepsCell).toEqual({
-      text: '6 - 95',
+      text: '4 - 95',
       hasError: false,
       subtle: true,
     })
@@ -980,36 +1040,66 @@ describe('eval-compare pure comparison helpers', () => {
     )[0]!
     expect(unhydratedRangeRow.stepsCell.text).toBe('120 - 140')
 
-    const run2Child = collapsedRows.find(r => r.id === 'run:c-regressed:run-2')!
-    expect(run2Child.stepsBar?.stepCount).toBe(6)
+    const run2Child = expandedStepRows.find(
+      r => r.id === 'run:c-regressed:run-2'
+    )!
+    expect(run2Child.stepsBar?.stepCount).toBe(4)
+    expect(run2Child.dot).toBe('fail')
+    expect(run2Child.customDotColor).toBe('var(--color-error)')
+    expect(run2Child.hasError).toBe(true)
+    expect(evalTreeRowDotColor(run2Child)).toBe('var(--color-error)')
 
-    const loopRow = collapsedRows.find(r => r.kind === 'loop')!
-    expect(loopRow).toBeDefined()
-    expect(loopRow.label).toBe('bash_command')
-    expect(loopRow.qualifier).toBe('retry loop · 3 failed')
-    expect(loopRow.depth).toBe(2)
+    const rootStep = expandedStepRows.find(
+      r => r.kind === 'step' && r.stepID === 'lm-1'
+    )!
+    expect(rootStep.label).toBe('gpt-5')
+    expect(rootStep.qualifier).toBe('')
+    expect(rootStep.stepKind).toBe('model')
+    expect(rootStep.depth).toBe(2)
+    expect(rootStep.toggleKey).toBe(rootStep.id)
+    expect(rootStep.tree.childrenCount).toBe(2)
+    expect(rootStep.customDotColor).toBe('#bcd943')
+    expect(rootStep.stepsCell.text).toBe('')
+    expect(rootStep.stepsBar).toBeNull()
 
-    const loopSel = resolveCompareSelection(model, loopRow.id)
-    expect(loopSel?.kind).toBe('detail')
-    if (loopSel?.kind === 'detail') {
-      expect(loopSel.selection.kind).toBe('loop')
+    const failedChild = expandedStepRows.find(
+      r => r.kind === 'step' && r.stepID === 'lt-1'
+    )!
+    expect(failedChild.depth).toBe(3)
+    expect(failedChild.toggleKey).toBe(failedChild.id)
+    expect(failedChild.tree.childrenCount).toBe(1)
+    expect(failedChild.customDotColor).toBe('var(--color-error)')
+
+    const grandchild = expandedStepRows.find(
+      r => r.kind === 'step' && r.stepID === 'lo-1'
+    )!
+    expect(grandchild.depth).toBe(4)
+    expect(grandchild.label).toBe('observation')
+    expect(grandchild.toggleKey).toBeNull()
+
+    const grandchildSel = resolveCompareSelection(model, grandchild.id)
+    expect(grandchildSel?.kind).toBe('detail')
+    if (grandchildSel?.kind === 'detail') {
+      expect(grandchildSel.selection.kind).toBe('step')
+      if (grandchildSel.selection.kind === 'step') {
+        expect(grandchildSel.selection.step.id).toBe('lo-1')
+      }
     }
 
-    const loopKeys = expandableCompareLoopKeys(model, [
-      rowsByID.get('c-regressed')!,
-    ])
-    const expandedRows = buildEvalCompareTreeRows(
+    const collapsedBranchRows = buildEvalCompareTreeRows(
       model,
       [rowsByID.get('c-regressed')!],
       new Set(),
       new Set(['run:c-regressed:run-2']),
       new Map(),
       '',
-      new Set(loopKeys)
+      new Set([rootStep.id])
     )
     expect(
-      expandedRows.filter(r => r.kind === 'step' && r.depth === 3)
-    ).toHaveLength(6)
+      collapsedBranchRows
+        .filter(r => r.kind === 'step')
+        .map(r => ({ id: r.stepID, collapsed: r.subtreeCollapsed }))
+    ).toEqual([{ id: 'lm-1', collapsed: true }])
   })
 
   it('classifies pass -> none transitions as regressed, keeps mixed-currency cost sorts incomparable, and supports colon IDs', () => {
@@ -1237,7 +1327,7 @@ describe('eval-compare pure comparison helpers', () => {
       valueText: '[1/2 pass]',
       status: 'unchanged',
       deltaValue: null,
-      dot: 'warn',
+      dot: 'fail',
     })
     expect(compareCaseStatus(missingRow, model)).toBe('unchanged')
 
@@ -1248,11 +1338,11 @@ describe('eval-compare pure comparison helpers', () => {
       valueText: '[1/2 pass]',
       status: 'unchanged',
       deltaValue: null,
-      dot: 'warn',
+      dot: 'fail',
     })
   })
 
-  it('uses warn dot when passCount=0 and failCount=0, aggregates worst/best deltas across all 3+ candidates, and sorts 3+ run metrics across all present runs', () => {
+  it('uses none dot when zero runs fail, aggregates worst/best deltas across all 3+ candidates, and sorts 3+ run metrics across all present runs', () => {
     const base = makeRun({
       id: 'run-base',
       name: 'base',
@@ -1425,14 +1515,14 @@ describe('eval-compare pure comparison helpers', () => {
       computeCompareCaseGraderCell(rowsByID.get('c-best')!, 'reward', model)
     ).toMatchObject({ status: 'improved', deltaValue: 1 })
 
-    // Unpassed/zero-fail baseline with 1 passing candidate gives warn dot aligned with sortRank=1.
+    // Unpassed/zero-fail baseline with 1 passing candidate gives none dot aligned with sortRank=1.
     expect(
       computeCompareCaseGraderCell(
         rowsByID.get('c-mixed-pass')!,
         'reward',
         model
       )
-    ).toMatchObject({ valueText: '[1/3 pass]', dot: 'warn', sortRank: 1 })
+    ).toMatchObject({ valueText: '[1/3 pass]', dot: 'none', sortRank: 1 })
 
     // 3+ run duration/tools/tokens/cost sort across ALL present runs even when last run (cand2) omits c-worst.
     expect(
@@ -1604,9 +1694,7 @@ describe('eval-compare pure comparison helpers', () => {
       new Map([
         ['run-base', '#68a5d5'],
         ['run-target', '#caace5'],
-      ]),
-      '',
-      new Set(expandableCompareLoopKeys(model, [model.rows[1]!]))
+      ])
     )
     const baseRunRow = treeRows.find(
       r => r.id === 'run:case-orphan-only:run-base'
@@ -1615,25 +1703,373 @@ describe('eval-compare pure comparison helpers', () => {
     expect(baseRunRow.customDotColor).toBe('#68a5d5')
     expect(baseRunRow.durationCell.text).toBe('13.1 m')
 
-    const streakRow = treeRows.find(r => r.kind === 'loop')!
-    expect(streakRow.dot).toBe('none')
-    expect(streakRow.customDotColor).toBeUndefined()
-    expect(streakRow.hasError).toBe(false)
-    expect(streakRow.qualifier).toBe('· 2 turns')
-    expect(streakRow.qualifierTone).toBe('default')
-
     const healthyStepRow = treeRows.find(
       r => r.kind === 'step' && r.stepID === 'hs-t-0'
     )!
     expect(healthyStepRow.dot).toBe('none')
-    expect(healthyStepRow.customDotColor).toBeUndefined()
+    expect(healthyStepRow.customDotColor).toBe('#68a5d5')
     expect(healthyStepRow.hasError).toBe(false)
 
     const failedStepRow = treeRows.find(
       r => r.kind === 'step' && r.stepID === 't-step'
     )!
     expect(failedStepRow.dot).toBe('fail')
-    expect(failedStepRow.customDotColor).toBeUndefined()
+    expect(failedStepRow.customDotColor).toBe('var(--color-error)')
     expect(failedStepRow.hasError).toBe(true)
+  })
+
+  it('always overrides failed or errored Compare run-row dots with var(--color-error) while keeping healthy run and step colours', () => {
+    const baseRun = makeRun({
+      id: 'run-base',
+      name: 'base',
+      graders: ['score_only'],
+      cases: [
+        makeCase({
+          id: 'case-pass-recovered-step',
+          sourceCaseID: 'case-pass-recovered-step',
+          ordinal: 0,
+          hasError: false,
+          results: [
+            makeResult({
+              id: 'r-b-pass',
+              caseID: 'case-pass-recovered-step',
+              hasError: false,
+              status: 'passed',
+              grades: [
+                makeGrade({ name: 'score_only', score: 0, passed: null }),
+              ],
+              steps: [
+                makeStep({
+                  id: 's-b-err',
+                  hasError: true,
+                  errorMessage: 'recovered',
+                }),
+              ],
+            }),
+          ],
+        }),
+        makeCase({
+          id: 'case-errored-scored',
+          sourceCaseID: 'case-errored-scored',
+          ordinal: 1,
+          hasError: false,
+          results: [
+            makeResult({
+              id: 'r-b-err',
+              caseID: 'case-errored-scored',
+              hasError: false,
+              status: 'passed',
+              grades: [
+                makeGrade({ name: 'score_only', score: 1, passed: null }),
+              ],
+            }),
+          ],
+        }),
+        makeCase({
+          id: 'case-mixed-repeat-err',
+          sourceCaseID: 'case-mixed-repeat-err',
+          ordinal: 2,
+          hasError: true,
+          results: [
+            makeResult({
+              id: 'r-b-rep-1',
+              caseID: 'case-mixed-repeat-err',
+              repeatIndex: 0,
+              hasError: false,
+              status: 'passed',
+              grades: [
+                makeGrade({ name: 'score_only', score: 1, passed: true }),
+              ],
+            }),
+            makeResult({
+              id: 'r-b-rep-2',
+              caseID: 'case-mixed-repeat-err',
+              repeatIndex: 1,
+              hasError: true,
+              status: 'error',
+              grades: [
+                makeGrade({ name: 'score_only', score: 0, passed: null }),
+              ],
+            }),
+          ],
+        }),
+      ],
+    })
+
+    const targetRun = makeRun({
+      id: 'run-target',
+      name: 'target',
+      graders: ['score_only'],
+      cases: [
+        makeCase({
+          id: 'case-pass-recovered-step',
+          sourceCaseID: 'case-pass-recovered-step',
+          ordinal: 0,
+          hasError: false,
+          results: [
+            makeResult({
+              id: 'r-t-fail-status',
+              caseID: 'case-pass-recovered-step',
+              hasError: false,
+              status: 'failed',
+              grades: [],
+            }),
+          ],
+        }),
+        makeCase({
+          id: 'case-errored-scored',
+          sourceCaseID: 'case-errored-scored',
+          ordinal: 1,
+          hasError: true,
+          results: [
+            makeResult({
+              id: 'r-t-err',
+              caseID: 'case-errored-scored',
+              hasError: true,
+              status: 'error',
+              grades: [
+                makeGrade({ name: 'score_only', score: 0.75, passed: null }),
+              ],
+              steps: [
+                makeStep({ id: 's-t-ok', ordinal: 0, hasError: false }),
+                makeStep({
+                  id: 's-t-err',
+                  ordinal: 1,
+                  hasError: true,
+                  errorMessage: 'boom',
+                }),
+              ],
+            }),
+          ],
+        }),
+        makeCase({
+          id: 'case-mixed-repeat-err',
+          sourceCaseID: 'case-mixed-repeat-err',
+          ordinal: 2,
+          hasError: false,
+          results: [
+            makeResult({
+              id: 'r-t-rep-1',
+              caseID: 'case-mixed-repeat-err',
+              repeatIndex: 0,
+              hasError: false,
+              status: 'passed',
+              grades: [
+                makeGrade({ name: 'score_only', score: 1, passed: true }),
+              ],
+            }),
+            makeResult({
+              id: 'r-t-rep-2',
+              caseID: 'case-mixed-repeat-err',
+              repeatIndex: 1,
+              hasError: false,
+              status: 'failed',
+              grades: [
+                makeGrade({ name: 'score_only', score: 0, passed: false }),
+              ],
+            }),
+          ],
+        }),
+      ],
+    })
+
+    const model = buildEvalComparison(baseRun, [targetRun])
+    const treeRows = buildEvalCompareTreeRows(
+      model,
+      model.rows,
+      new Set(),
+      new Set(['run:case-errored-scored:run-target']),
+      new Map([
+        ['run-base', '#68a5d5'],
+        ['run-target', '#caace5'],
+      ])
+    )
+    const byID = new Map(treeRows.map(r => [r.id, r]))
+
+    // Healthy case with recovered step error stays in run colour.
+    const baseHealthy = byID.get('run:case-pass-recovered-step:run-base')!
+    expect(baseHealthy.dot).toBe('none')
+    expect(baseHealthy.customDotColor).toBe('#68a5d5')
+    expect(baseHealthy.hasError).toBe(false)
+    expect(evalTreeRowDotColor(baseHealthy)).toBe('#68a5d5')
+
+    // Status-failed case without primary grade cell fails on outcome -> error dot.
+    const targetOutcomeFailed = byID.get(
+      'run:case-pass-recovered-step:run-target'
+    )!
+    expect(targetOutcomeFailed.dot).toBe('fail')
+    expect(targetOutcomeFailed.customDotColor).toBe('var(--color-error)')
+    expect(targetOutcomeFailed.hasError).toBe(true)
+    expect(evalTreeRowDotColor(targetOutcomeFailed)).toBe('var(--color-error)')
+
+    // Errored case with score-only primary grader (0.75) gets error dot, while healthy child step keeps run colour.
+    const targetErrored = byID.get('run:case-errored-scored:run-target')!
+    expect(targetErrored.dot).toBe('fail')
+    expect(targetErrored.customDotColor).toBe('var(--color-error)')
+    expect(targetErrored.hasError).toBe(true)
+    expect(evalTreeRowDotColor(targetErrored)).toBe('var(--color-error)')
+
+    const healthyStepUnderErroredRun = byID.get(
+      'run:case-errored-scored:run-target:res:r-t-err:step:s-t-ok'
+    )!
+    expect(healthyStepUnderErroredRun.dot).toBe('none')
+    expect(healthyStepUnderErroredRun.customDotColor).toBe('#caace5')
+    expect(evalTreeRowDotColor(healthyStepUnderErroredRun)).toBe('#caace5')
+
+    const erroredStepUnderErroredRun = byID.get(
+      'run:case-errored-scored:run-target:res:r-t-err:step:s-t-err'
+    )!
+    expect(erroredStepUnderErroredRun.dot).toBe('fail')
+    expect(erroredStepUnderErroredRun.customDotColor).toBe('var(--color-error)')
+
+    // Mixed repeat where one repeat errored -> err wins on the run row.
+    const baseMixedError = byID.get('run:case-mixed-repeat-err:run-base')!
+    expect(baseMixedError.dot).toBe('fail')
+    expect(baseMixedError.customDotColor).toBe('var(--color-error)')
+    expect(baseMixedError.hasError).toBe(true)
+
+    // Mixed repeat with 1/2 pass and no error stays in run colour.
+    const targetMixedNoError = byID.get('run:case-mixed-repeat-err:run-target')!
+    expect(targetMixedNoError.dot).toBe('none')
+    expect(targetMixedNoError.customDotColor).toBe('#caace5')
+    expect(targetMixedNoError.hasError).toBe(false)
+
+    // Score-only 0.75 on errored target never invents (Fail) while missing grade on target stays empty.
+    expect(targetErrored.graderCells.get('grader:score_only')).toMatchObject({
+      valueText: '0.75',
+      qualifier: '',
+    })
+    expect(targetOutcomeFailed.graderCells.get('grader:score_only')).toEqual(
+      EMPTY_GRADER_CELL
+    )
+
+    // Status regression without a target grade still marks the case regressed in model & Depth-0 dot.
+    const statusRegressedRow = model.rows.find(
+      r => r.caseID === 'case-pass-recovered-step'
+    )!
+    expect(statusRegressedRow.hasRegression).toBe(true)
+    expect(compareCaseStatus(statusRegressedRow, model)).toBe('regressed')
+    const statusRegressedCaseRow = byID.get('case:case-pass-recovered-step')!
+    expect(statusRegressedCaseRow.dot).toBe('fail')
+  })
+
+  it('never synthesizes (Fail) or [0/N pass] on errored score-only Compare runs across 2 or 3 runs', () => {
+    const makeScoreOnlyRun = (
+      id: string,
+      name: string,
+      score: number,
+      hasError: boolean
+    ) =>
+      makeRun({
+        id,
+        name,
+        hasPassRule: false,
+        hasError,
+        graders: ['rca_accuracy'],
+        cases: [
+          makeCase({
+            id: 'c-1',
+            sourceCaseID: 'c-1',
+            hasError,
+            results: [
+              makeResult({
+                id: `r-${id}`,
+                caseID: 'c-1',
+                status: hasError ? 'error' : 'completed',
+                hasError,
+                grades: [
+                  makeGrade({
+                    name: 'rca_accuracy',
+                    score,
+                    passed: null,
+                  }),
+                ],
+              }),
+            ],
+          }),
+        ],
+      })
+
+    const r1 = makeScoreOnlyRun('r1', 'base', 0.8, false)
+    const r2 = makeScoreOnlyRun('r2', 'cand-a', 0.25, true)
+    const r3 = makeScoreOnlyRun('r3', 'cand-b', 0.5, true)
+
+    const twoRunModel = buildEvalComparison(r1, [r2])
+    const twoRunRows = buildEvalCompareTreeRows(
+      twoRunModel,
+      twoRunModel.rows,
+      new Set(),
+      new Set(),
+      new Map()
+    )
+    const r2Row = twoRunRows.find(r => r.id === 'run:c-1:r2')!
+    expect(r2Row.dot).toBe('fail')
+    expect(r2Row.graderCells.get('grader:rca_accuracy')).toMatchObject({
+      valueText: '0.25',
+      qualifier: '',
+    })
+    const twoTotals = computeCompareFooterTotals(twoRunModel, twoRunModel.rows)
+    expect(twoTotals.graderCells.get('grader:rca_accuracy')).toMatchObject({
+      valueText: '-0.55',
+      qualifier: '',
+    })
+
+    const threeRunModel = buildEvalComparison(r1, [r2, r3])
+    const threeCell = computeCompareCaseGraderCell(
+      threeRunModel.rows[0]!,
+      'rca_accuracy',
+      threeRunModel
+    )
+    expect(threeCell).toMatchObject({
+      dot: 'fail',
+      valueText: '0.25 to 0.80',
+      qualifier: '',
+    })
+  })
+
+  it('propagates Compare currencyMode into buildCaseEntry costText even when one run omits case currency', () => {
+    const usdBase = makeRun({
+      id: 'run-usd',
+      name: 'base',
+      costCurrency: 'USD',
+      cases: [
+        makeCase({
+          id: 'c-cost',
+          sourceCaseID: 'c-cost',
+          results: [
+            makeResult({
+              id: 'r-usd',
+              caseID: 'c-cost',
+              cost: 0.0085,
+              costCurrency: 'USD',
+            }),
+          ],
+        }),
+      ],
+    })
+    const missingCurrencyTarget = makeRun({
+      id: 'run-no-curr',
+      name: 'cand',
+      costCurrency: null,
+      cases: [
+        makeCase({
+          id: 'c-cost',
+          sourceCaseID: 'c-cost',
+          results: [
+            makeResult({
+              id: 'r-no-curr',
+              caseID: 'c-cost',
+              cost: 0.0042,
+              costCurrency: null,
+            }),
+          ],
+        }),
+      ],
+    })
+    const compare = buildEvalComparison(usdBase, [missingCurrencyTarget])
+    expect(compare.currencyMode).toEqual({ kind: 'single', currency: 'USD' })
+    expect(compare.rows[0]!.entriesByRunID.get('run-no-curr')?.costText).toBe(
+      '$0.0042'
+    )
   })
 })

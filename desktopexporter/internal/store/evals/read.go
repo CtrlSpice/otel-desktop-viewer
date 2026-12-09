@@ -56,6 +56,8 @@ type StepDetail struct {
 	ID                string          `json:"id"`
 	SourceStepID      *string         `json:"sourceStepID,omitempty"`
 	ParentStepID      *string         `json:"parentStepID,omitempty"`
+	Depth             int             `json:"depth"`
+	ChildCount        int             `json:"childCount"`
 	Ordinal           *uint64         `json:"ordinal"`
 	Kind              *string         `json:"kind"`
 	Name              *string         `json:"name"`
@@ -1473,10 +1475,39 @@ func attachGradesForRun(ctx context.Context, db *sql.DB, expID string, byID map[
 }
 
 func attachStepsForRun(ctx context.Context, db *sql.DB, expID string, byID map[string]*ResultDetail) error {
-	rows, err := db.QueryContext(ctx, `select s.result_id::varchar,
+	query := `with recursive run_step_rows as materialized (
+		select s.experiment_id,
+		       s.result_id,
+		       s.id,
+		       s.source_step_id,
+		       s.parent_step_id,
+		       s.ordinal,
+		       s.step_order,
+		       s.kind,
+		       s.name,
+		       s.status,
+		       s.error_message,
+		       s.observed_timestamp,
+		       s.start_time,
+		       s.end_time,
+		       s.duration,
+		       s.input_tokens,
+		       s.output_tokens,
+		       s.total_tokens,
+		       s.cost,
+		       s.cost_currency,
+		       s.trace_id,
+		       s.span_id
+		from eval_step_rows s
+		where s.experiment_id = $1::uuid
+	),
+	` + stepTreeFlatteningCTEsSQL("run_step_rows") + `
+	select s.result_id::varchar,
 	       s.id::varchar,
 	       s.source_step_id,
-	       s.parent_step_id,
+	       w.resolved_parent_step_id,
+	       w.depth::uinteger,
+	       cc.child_count::bigint,
 	       s.ordinal,
 	       s.kind,
 	       s.name,
@@ -1484,8 +1515,8 @@ func attachStepsForRun(ctx context.Context, db *sql.DB, expID string, byID map[s
 	       s.error_message,
 	       ((s.error_message is not null and trim(s.error_message) <> '') or
 	        lower(coalesce(s.status, '')) in ('error', 'errored', 'fail', 'failed')) as has_error,
-	       case when s.input is null then null else otel_value_json(s.input)::varchar end,
-	       case when s.output is null then null else otel_value_json(s.output)::varchar end,
+	       case when p.input is null then null else otel_value_json(p.input)::varchar end,
+	       case when p.output is null then null else otel_value_json(p.output)::varchar end,
 	       s.observed_timestamp::varchar,
 	       s.start_time::varchar,
 	       s.end_time::varchar,
@@ -1502,10 +1533,22 @@ func attachStepsForRun(ctx context.Context, db *sql.DB, expID string, byID map[s
 	       nullif(trim(s.cost_currency), ''),
 	       trace_id_wire(s.trace_id),
 	       case when s.span_id is null then null else span_id_wire(s.span_id) end,
-	       case when s.extras is null then null else otel_value_json(s.extras)::varchar end
-	from eval_steps s
-	where s.experiment_id = $1::uuid
-	order by s.result_id::varchar asc, s.ordinal asc nulls last, s.step_order asc`, expID)
+	       case when p.extras is null then null else otel_value_json(p.extras)::varchar end
+	from run_step_rows s
+	join walked_steps w
+	  on w.experiment_id = s.experiment_id
+	 and w.result_id = s.result_id
+	 and w.id = s.id
+	join step_child_counts cc
+	  on cc.experiment_id = s.experiment_id
+	 and cc.result_id = s.result_id
+	 and cc.id = s.id
+	left join eval_step_payloads p
+	  on p.experiment_id = s.experiment_id
+	 and p.step_id = s.id
+	order by s.result_id::varchar asc, w.sort_path asc`
+
+	rows, err := db.QueryContext(ctx, query, expID)
 	if err != nil {
 		return err
 	}
@@ -1542,6 +1585,8 @@ func attachStepsForRun(ctx context.Context, db *sql.DB, expID string, byID map[s
 			&st.ID,
 			&sourceStepID,
 			&parentStepID,
+			&st.Depth,
+			&st.ChildCount,
 			&ordinal,
 			&kind,
 			&name,

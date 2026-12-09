@@ -403,27 +403,145 @@ func extractPromptfooGrades(row Value) []GradeInput {
 }
 
 func extractPromptfooSteps(resp, row Value) []StepInput {
-	rawCalls, ok := firstRecorded(resp.Field("toolCalls", "functionCall"), row.Field("toolCalls")).AsArray()
-	if !ok || len(rawCalls) == 0 {
+	rawCalls, hasCalls := firstRecorded(resp.Field("toolCalls", "tool_calls", "functionCall"), row.Field("toolCalls", "tool_calls")).AsArray()
+	if hasCalls && len(rawCalls) > 0 {
+		steps := make([]StepInput, 0, len(rawCalls))
+		for i, tc := range rawCalls {
+			ord := uint64(i)
+			kind := "tool"
+			fn := tc.Field("function")
+			name := firstString(tc.Field("name"), fn.Field("name"))
+			args := firstRecorded(tc.NonNullField("arguments", "args", "input"), fn.NonNullField("arguments"))
+			out := tc.NonNullField("output", "result")
+			id := CleanOptionalID(OptString(tc.Field("id", "tool_call_id")))
+			parentID := CleanOptionalID(OptString(tc.Field("parent_step_id", "parentStepID", "parent_id", "parentId")))
+			steps = append(steps, StepInput{
+				SourceStepID: id,
+				ParentStepID: parentID,
+				Ordinal:      &ord,
+				Kind:         &kind,
+				Name:         name,
+				Input:        args,
+				Output:       out,
+			})
+		}
+		return steps
+	}
+
+	turnsVal := firstRecorded(
+		resp.NonNullField("turns", "messages"),
+		row.NonNullField("turns", "messages"),
+		row.Field("metadata").NonNullField("turns", "messages"),
+	)
+	turns, hasTurns := turnsVal.AsArray()
+	if !hasTurns || len(turns) == 0 {
 		return nil
 	}
-	steps := make([]StepInput, 0, len(rawCalls))
-	for i, tc := range rawCalls {
-		ord := uint64(i)
-		kind := "tool"
-		fn := tc.Field("function")
-		name := firstString(tc.Field("name"), fn.Field("name"))
-		args := firstRecorded(tc.NonNullField("arguments", "args", "input"), fn.NonNullField("arguments"))
-		out := tc.NonNullField("output", "result")
-		id := CleanOptionalID(OptString(tc.Field("id", "tool_call_id")))
+
+	hasAssistantToolCalls := false
+	toolOutputs := map[string]Value{}
+	toolErrors := map[string]*string{}
+	for _, msg := range turns {
+		if msg.Kind() != KindMap {
+			continue
+		}
+		role := strings.ToLower(derefTrim(OptString(msg.Field("role", "source"))))
+		if role == "tool" {
+			if callID := CleanOptionalID(OptString(msg.Field("tool_call_id", "toolCallId", "id"))); callID != nil {
+				if out := msg.NonNullField("content", "output", "result"); out.IsRecorded() {
+					toolOutputs[*callID] = out
+				}
+				if errMsg := OptString(msg.Field("error")); errMsg != nil {
+					toolErrors[*callID] = errMsg
+				}
+			}
+			continue
+		}
+		if role == "assistant" || role == "model" || (role == "" && msg.Field("toolCalls", "tool_calls").IsRecorded()) {
+			if tcs, ok := msg.Field("toolCalls", "tool_calls").AsArray(); ok && len(tcs) > 0 {
+				hasAssistantToolCalls = true
+			}
+		}
+	}
+	if !hasAssistantToolCalls {
+		return nil
+	}
+
+	var steps []StepInput
+	var ord uint64
+	for turnIdx, msg := range turns {
+		if msg.Kind() != KindMap {
+			continue
+		}
+		role := strings.ToLower(derefTrim(OptString(msg.Field("role", "source"))))
+		if role == "user" || role == "system" || role == "tool" {
+			continue
+		}
+		tcs, hasTC := msg.Field("toolCalls", "tool_calls").AsArray()
+		content := msg.NonNullField("content", "output", "text", "message")
+		if !content.IsRecorded() && (!hasTC || len(tcs) == 0) {
+			continue
+		}
+
+		modelOrd := ord
+		ord++
+		modelKind := "model"
+		modelLocalKey := fmt.Sprintf("promptfoo:turn:%d", turnIdx)
+		modelName := OptString(msg.Field("model"))
+		if modelName == nil {
+			modelName = optNonEmpty(extractPromptfooProviderLabel(row.Field("provider")))
+		}
 		steps = append(steps, StepInput{
-			SourceStepID: id,
-			Ordinal:      &ord,
-			Kind:         &kind,
-			Name:         name,
-			Input:        args,
-			Output:       out,
+			SourceStepID: CleanOptionalID(OptString(msg.Field("source_step_id", "step_id", "id"))),
+			ParentStepID: CleanOptionalID(OptString(msg.Field("parent_step_id", "parentStepID", "parent_id", "parentId"))),
+			Ordinal:      &modelOrd,
+			Kind:         &modelKind,
+			Name:         modelName,
+			Output:       content,
+			localKey:     modelLocalKey,
 		})
+
+		for _, tc := range tcs {
+			toolOrd := ord
+			ord++
+			toolKind := "tool"
+			fn := tc.Field("function")
+			name := firstString(tc.Field("name"), fn.Field("name"))
+			args := firstRecorded(tc.NonNullField("arguments", "args", "input"), fn.NonNullField("arguments"))
+			out := tc.NonNullField("output", "result")
+			callID := CleanOptionalID(OptString(tc.Field("id", "tool_call_id")))
+			var errMsg, status *string
+			if callID != nil {
+				if !out.IsRecorded() {
+					out = toolOutputs[*callID]
+				}
+				errMsg = toolErrors[*callID]
+			}
+			if errMsg != nil {
+				st := "error"
+				status = &st
+			} else if out.IsRecorded() {
+				st := "ok"
+				status = &st
+			}
+			explicitParent := CleanOptionalID(OptString(tc.Field("parent_step_id", "parentStepID", "parent_id", "parentId")))
+			parentLocalKey := ""
+			if explicitParent == nil {
+				parentLocalKey = modelLocalKey
+			}
+			steps = append(steps, StepInput{
+				SourceStepID:   callID,
+				ParentStepID:   explicitParent,
+				Ordinal:        &toolOrd,
+				Kind:           &toolKind,
+				Name:           name,
+				Status:         status,
+				ErrorMessage:   errMsg,
+				Input:          args,
+				Output:         out,
+				parentLocalKey: parentLocalKey,
+			})
+		}
 	}
 	return steps
 }

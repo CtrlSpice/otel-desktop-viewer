@@ -13,6 +13,7 @@
   } from './eval-format'
   import { EVAL_COLOR_SCOPE, defaultEvalRunColor } from './eval-compare'
   import { themeSignal } from '@/state/theme.svelte'
+  import './eval-steps.css'
 
   type Props = {
     run: EvalRunSummary
@@ -76,36 +77,42 @@
   {/if}
 {/snippet}
 
-{#snippet compareAction()}
-  <div class="eval-run-card__action">
-    <span
-      class="eval-run-card__checkbox"
-      title={isBase
-        ? 'Active base run'
-        : nonComparable
-          ? 'No shared test cases'
-          : `Compare ${resolvedName}`}
-    >
-      <Checkbox
-        label={isBase
-          ? `${resolvedName} (base run)`
+{#snippet cardAction()}
+  <div
+    class="eval-run-card__action"
+    class:eval-run-card__action--picker-only={!compareMode}
+  >
+    {#if compareMode}
+      <span
+        class="eval-run-card__checkbox"
+        title={isBase
+          ? 'Active base run'
           : nonComparable
-            ? `${resolvedName} (no shared test cases)`
+            ? 'No shared test cases'
             : `Compare ${resolvedName}`}
-        checked={isBase || checked}
-        disabled={isBase || nonComparable}
-        onchange={() => {
-          if (!isBase && comparable) onToggleCompare?.(run.id)
-        }}
-      />
-    </span>
-    {#if isBase || checked}
+      >
+        <Checkbox
+          label={isBase
+            ? `${resolvedName} (base run)`
+            : nonComparable
+              ? `${resolvedName} (no shared test cases)`
+              : `Compare ${resolvedName}`}
+          checked={isBase || checked}
+          disabled={isBase || nonComparable}
+          onchange={() => {
+            if (!isBase && comparable) onToggleCompare?.(run.id)
+          }}
+        />
+      </span>
+    {/if}
+    {#if !nonComparable}
       <GraphColorPicker
         scope={EVAL_COLOR_SCOPE}
         identity={run.id}
         label={`Colour for ${resolvedName}`}
         color={effectiveColor}
         compact
+        tooltipPosition="right"
       />
     {/if}
   </div>
@@ -143,7 +150,7 @@
     disabled={nonComparable}
     title={resolvedName}
     titleContent={compareMode && isBase ? titleWithBase : undefined}
-    action={compareMode ? compareAction : undefined}
+    action={cardAction}
     meta={nonComparable
       ? nonComparableCue
       : matchingCaseCount !== undefined
@@ -153,7 +160,7 @@
     onclick={handleCardClick}
   >
     {#snippet badge()}
-      <span class="inline-flex items-center gap-2" class:pl-2={compareMode}>
+      <span class="inline-flex items-center gap-2 pl-2">
         {#if dot !== 'none'}
           <span class="eval-card-dot eval-card-dot--{dot}" aria-hidden="true"
           ></span>
@@ -207,6 +214,10 @@
     @apply flex items-center gap-2 pr-1;
   }
 
+  .eval-run-card__action--picker-only {
+    margin-left: -0.25rem;
+  }
+
   .eval-run-card__checkbox {
     @apply inline-flex size-6 items-center justify-center;
     margin-left: -0.25rem;
@@ -239,11 +250,7 @@
   }
 
   .eval-card-dot--pass {
-    background-color: var(--color-accent);
-  }
-
-  .eval-card-dot--warn {
-    background-color: var(--color-warning);
+    background-color: var(--eval-pass-color);
   }
 
   .eval-card-dot--fail {

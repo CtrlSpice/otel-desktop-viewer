@@ -4,39 +4,23 @@ import {
   structuredValueText,
 } from '@/components/shared/Detail/detail-value'
 import { formatDuration } from '@/utils/time'
-import {
-  formatEvalCompactDuration,
-  formatEvalCost,
-  formatEvalTokens,
-  type EvalCurrencyMode,
-} from './eval-format'
+
+export type EvalStepKindName = 'model' | 'tool' | 'observation' | 'unknown'
 
 export type EvalStepEntry = {
   readonly index: number
   readonly step: EvalStep
 }
 
-export type EvalRetryLoop = {
-  readonly key: string
-  readonly groupPrefix: string
-  readonly toolName: string
-  readonly errCount: number
-  readonly turnCount: number
-  readonly startIndex: number
-  readonly endIndex: number
-  readonly durationNs: bigint | null
-  readonly toolCallCount: number
-  readonly totalTokens: bigint | null
-  readonly cost: number | null
-  readonly costCurrency: string | null
-  readonly firstErrorMessage: string | null
-  readonly tooltip: string
-  readonly steps: readonly EvalStepEntry[]
+export type EvalStepTreeNode = {
+  readonly step: EvalStep
+  readonly depth: number
+  readonly childCount: number
 }
 
-export type EvalFoldedStepItem =
-  | { readonly kind: 'loop'; readonly loop: EvalRetryLoop }
-  | { readonly kind: 'step'; readonly entry: EvalStepEntry }
+export type VisibleEvalStepNode = EvalStepTreeNode & {
+  readonly subtreeCollapsed: boolean
+}
 
 export type EvalBarcodeSlot = {
   readonly slotIndex: number
@@ -57,6 +41,23 @@ export type EvalStepJumpRequest = {
   readonly endIndex: number
 }
 
+export type EvalFocusedStep = {
+  readonly nonce: number
+  readonly runID: string
+  readonly caseID: string
+  readonly compareCaseID?: string
+  readonly resultID: string | null
+  readonly stepID: string
+}
+
+export type EvalUserSelectedStep = {
+  readonly runID: string
+  readonly caseID: string
+  readonly compareCaseID?: string
+  readonly resultID: string | null
+  readonly stepID: string
+}
+
 export type EvalStepBodyText = {
   readonly text: string
   readonly mono: boolean
@@ -69,27 +70,39 @@ export function isEvalStepFailed(
   return step.hasError || Boolean(step.errorMessage?.trim())
 }
 
+export function normalizeEvalStepKind(
+  kind: string | null | undefined
+): EvalStepKindName {
+  const normalized = kind?.trim().toLowerCase() ?? ''
+  if (
+    normalized === 'model' ||
+    normalized === 'tool' ||
+    normalized === 'observation'
+  ) {
+    return normalized
+  }
+  return 'unknown'
+}
+
+export function stepIconLabel(
+  kind: string | null | undefined,
+  hasError = false
+): string {
+  const raw = kind?.trim() ?? ''
+  const base = raw ? `${raw} step` : 'step'
+  return hasError ? `${base}, failed` : base
+}
+
 export function isToolStepKind(kind: string | null | undefined): boolean {
-  return (kind?.trim().toLowerCase() ?? '') === 'tool'
+  return normalizeEvalStepKind(kind) === 'tool'
 }
 
 export function isModelStepKind(kind: string | null | undefined): boolean {
-  return (kind?.trim().toLowerCase() ?? '') === 'model'
+  return normalizeEvalStepKind(kind) === 'model'
 }
 
 function cleanSingleLine(raw: string): string {
   return raw.replace(/\s+/g, ' ').trim()
-}
-
-function stepShortErrorReason(raw: string | null): string {
-  if (!raw) return ''
-  const lines: string[] = []
-  for (const line of raw.split('\n')) {
-    const trimmed = line.trim()
-    if (trimmed) lines.push(trimmed)
-  }
-  if (lines.length > 1) return lines[lines.length - 1] ?? ''
-  return cleanSingleLine(raw)
 }
 
 export function stepDisplayName(step: Pick<EvalStep, 'kind' | 'name'>): string {
@@ -117,260 +130,128 @@ export function stepBodyText(step: EvalStep): EvalStepBodyText | null {
   return null
 }
 
-type TurnUnit = {
-  readonly entries: readonly EvalStepEntry[]
-  readonly failedToolName: string | null
-  readonly healthyToolName: string | null
-}
+/**
+ * Resolves step depth and direct child counts in DFS pre-order.
+ * Preserves DuckDB recursive-CTE depth and childCount directly when present,
+ * and falls back to computing hierarchy from parentStepID in older fixtures.
+ */
+export function resolveEvalStepTree(
+  steps: readonly EvalStep[]
+): EvalStepTreeNode[] {
+  if (steps.length === 0) return []
+  if (steps.every(s => s.depth !== undefined && s.childCount !== undefined)) {
+    return steps.map(step => ({
+      step,
+      depth: Math.max(0, step.depth ?? 0),
+      childCount: Math.max(0, step.childCount ?? 0),
+    }))
+  }
 
-function uniformTurnTool(entries: readonly EvalStepEntry[]): {
-  readonly toolName: string
-  readonly toolEntries: readonly EvalStepEntry[]
-} | null {
-  const toolEntries: EvalStepEntry[] = []
-  for (const entry of entries) {
-    if (isToolStepKind(entry.step.kind)) {
-      toolEntries.push(entry)
+  const idToIndex = new Map<string, number>()
+  for (let i = 0; i < steps.length; i++) {
+    const id = steps[i]!.id
+    if (!idToIndex.has(id)) idToIndex.set(id, i)
+  }
+
+  const childrenByParent = new Map<number, number[]>()
+  const roots: number[] = []
+  for (let i = 0; i < steps.length; i++) {
+    const parentID = steps[i]!.parentStepID?.trim() || null
+    const parentIdx = parentID ? idToIndex.get(parentID) : undefined
+    if (parentIdx !== undefined && parentIdx !== i) {
+      const existing = childrenByParent.get(parentIdx)
+      if (existing) existing.push(i)
+      else childrenByParent.set(parentIdx, [i])
+    } else {
+      roots.push(i)
     }
   }
-  if (toolEntries.length === 0) return null
-  const firstToolName = toolEntries[0]!.step.name?.trim() || 'tool'
-  for (const toolEntry of toolEntries) {
-    const name = toolEntry.step.name?.trim() || 'tool'
-    if (name !== firstToolName) return null
-  }
-  return { toolName: firstToolName, toolEntries }
-}
 
-function classifyTurnFailedTool(
-  entries: readonly EvalStepEntry[]
-): string | null {
-  const match = uniformTurnTool(entries)
-  if (!match) return null
-  for (const toolEntry of match.toolEntries) {
-    if (!isEvalStepFailed(toolEntry.step)) return null
-  }
-  return match.toolName
-}
+  const nodes: EvalStepTreeNode[] = []
+  const visited = new Set<number>()
 
-function classifyTurnHealthyTool(
-  entries: readonly EvalStepEntry[]
-): string | null {
-  for (const entry of entries) {
-    if (isEvalStepFailed(entry.step)) return null
-  }
-  return uniformTurnTool(entries)?.toolName ?? null
-}
-
-function makeTurnUnit(entries: readonly EvalStepEntry[]): TurnUnit {
-  return {
-    entries,
-    failedToolName: classifyTurnFailedTool(entries),
-    healthyToolName: classifyTurnHealthyTool(entries),
-  }
-}
-
-function groupStepsIntoTurns(steps: readonly EvalStep[]): TurnUnit[] {
-  const turns: TurnUnit[] = []
-  let currentEntries: EvalStepEntry[] | null = null
-
-  const flushCurrent = () => {
-    if (!currentEntries || currentEntries.length === 0) return
-    turns.push(makeTurnUnit(currentEntries))
-    currentEntries = null
-  }
-
-  for (let idx = 0; idx < steps.length; idx++) {
+  function visit(idx: number, computedDepth: number) {
+    if (visited.has(idx)) return
+    visited.add(idx)
     const step = steps[idx]!
-    const entry: EvalStepEntry = { index: idx, step }
-    if (isModelStepKind(step.kind)) {
-      flushCurrent()
-      currentEntries = [entry]
-      continue
+    const rawChildren = childrenByParent.get(idx) ?? []
+    const activeChildren: number[] = []
+    for (const childIdx of rawChildren) {
+      if (!visited.has(childIdx)) activeChildren.push(childIdx)
     }
-    if (currentEntries !== null) {
-      currentEntries.push(entry)
-      continue
-    }
-    if (isToolStepKind(step.kind)) {
-      turns.push(makeTurnUnit([entry]))
-      continue
-    }
-    turns.push({
-      entries: [entry],
-      failedToolName: null,
-      healthyToolName: null,
+    nodes.push({
+      step,
+      depth: step.depth !== undefined ? Math.max(0, step.depth) : computedDepth,
+      childCount:
+        step.childCount !== undefined
+          ? Math.max(0, step.childCount)
+          : activeChildren.length,
     })
-  }
-  flushCurrent()
-  return turns
-}
-
-function buildFoldedTurnGroup(
-  turns: readonly TurnUnit[],
-  startTurn: number,
-  endTurn: number,
-  toolName: string,
-  keyPrefix: string,
-  mode: 'failed' | 'healthy'
-): Extract<EvalFoldedStepItem, { kind: 'loop' }> {
-  const childEntries: EvalStepEntry[] = []
-  for (let k = startTurn; k < endTurn; k++) {
-    for (const entry of turns[k]!.entries) {
-      childEntries.push(entry)
-    }
-  }
-  const turnCount = endTurn - startTurn
-  let errCount = 0
-  let toolCallCount = 0
-  let durSum = 0n
-  let anyDur = false
-  let tokSum = 0n
-  let anyTok = false
-  let costSum = 0
-  let anyCost = false
-  const currencies = new Set<string>()
-  let firstErrorMessage: string | null = null
-
-  for (const entry of childEntries) {
-    const st = entry.step
-    if (mode === 'failed' && isEvalStepFailed(st)) {
-      errCount++
-      if (firstErrorMessage === null && st.errorMessage?.trim()) {
-        firstErrorMessage = st.errorMessage.trim()
-      }
-    }
-    if (isToolStepKind(st.kind)) {
-      toolCallCount++
-    }
-    if (st.duration !== null) {
-      durSum += st.duration
-      anyDur = true
-    }
-    if (st.totalTokens !== null) {
-      tokSum += st.totalTokens
-      anyTok = true
-    }
-    if (st.cost !== null && Number.isFinite(st.cost)) {
-      costSum += st.cost
-      anyCost = true
-      const cur = st.costCurrency?.trim()
-      if (cur) currencies.add(cur)
+    for (const childIdx of activeChildren) {
+      visit(childIdx, computedDepth + 1)
     }
   }
 
-  const startIndex = childEntries[0]!.index
-  const endIndex = childEntries[childEntries.length - 1]!.index
-  const shortReason =
-    mode === 'failed' ? stepShortErrorReason(firstErrorMessage) : ''
-  const tooltip =
-    mode === 'failed'
-      ? `${toolName} · Steps ${startIndex + 1} - ${endIndex + 1} · ${errCount} failed${shortReason ? ` · ${shortReason}` : ''}`
-      : `${toolName} · Steps ${startIndex + 1} - ${endIndex + 1} · ${turnCount} turns`
-  const singleCurrency = currencies.size === 1 ? [...currencies][0]! : null
-
-  return {
-    kind: 'loop',
-    loop: {
-      key: `${keyPrefix}:${encodeURIComponent(childEntries[0]!.step.id)}`,
-      groupPrefix: keyPrefix,
-      toolName,
-      errCount,
-      turnCount,
-      startIndex,
-      endIndex,
-      durationNs: anyDur ? durSum : null,
-      toolCallCount,
-      totalTokens: anyTok ? tokSum : null,
-      cost:
-        anyCost && currencies.size <= 1 && Number.isFinite(costSum)
-          ? costSum
-          : null,
-      costCurrency: singleCurrency,
-      firstErrorMessage,
-      tooltip,
-      steps: childEntries,
-    },
+  for (const rootIdx of roots) {
+    visit(rootIdx, 0)
   }
+  for (let i = 0; i < steps.length; i++) {
+    if (!visited.has(i)) visit(i, 0)
+  }
+
+  return nodes
 }
 
 /**
- * Folds 3+ consecutive failed turns of the exact same tool into retry-loop
- * branches and 2+ consecutive healthy turns of the exact same tool into
- * expandable tool streaks. Single turns, model-only turns without tools, and
- * mixed-tool sequences remain unfolded in chronological order.
+ * Filters a pre-order step tree to currently visible rows, skipping
+ * descendants beneath collapsed branch steps.
  */
-export function foldRetryLoops(
+export function collectVisibleEvalStepNodes(
   steps: readonly EvalStep[],
-  keyPrefix: string
-): EvalFoldedStepItem[] {
-  if (steps.length === 0) return []
-  const turns = groupStepsIntoTurns(steps)
-  const items: EvalFoldedStepItem[] = []
+  isCollapsed: (step: EvalStep) => boolean
+): VisibleEvalStepNode[] {
+  const nodes = resolveEvalStepTree(steps)
+  const visible: VisibleEvalStepNode[] = []
+  let hiddenBelowDepth: number | null = null
 
-  let idx = 0
-  while (idx < turns.length) {
-    const turn = turns[idx]!
-    if (turn.failedToolName !== null) {
-      let endIdx = idx
-      while (
-        endIdx < turns.length &&
-        turns[endIdx]!.failedToolName === turn.failedToolName
-      ) {
-        endIdx++
-      }
-      if (endIdx - idx >= 3) {
-        items.push(
-          buildFoldedTurnGroup(
-            turns,
-            idx,
-            endIdx,
-            turn.failedToolName,
-            keyPrefix,
-            'failed'
-          )
-        )
-        idx = endIdx
-        continue
-      }
-    } else if (turn.healthyToolName !== null) {
-      let endIdx = idx
-      while (
-        endIdx < turns.length &&
-        turns[endIdx]!.healthyToolName === turn.healthyToolName
-      ) {
-        endIdx++
-      }
-      if (endIdx - idx >= 2) {
-        items.push(
-          buildFoldedTurnGroup(
-            turns,
-            idx,
-            endIdx,
-            turn.healthyToolName,
-            keyPrefix,
-            'healthy'
-          )
-        )
-        idx = endIdx
-        continue
-      }
+  for (const node of nodes) {
+    if (hiddenBelowDepth !== null) {
+      if (node.depth > hiddenBelowDepth) continue
+      hiddenBelowDepth = null
     }
-
-    for (const entry of turn.entries) {
-      items.push({ kind: 'step', entry })
+    const hasChildren = node.childCount > 0
+    const subtreeCollapsed = hasChildren && isCollapsed(node.step)
+    if (subtreeCollapsed) {
+      hiddenBelowDepth = node.depth
     }
-    idx++
+    visible.push({
+      step: node.step,
+      depth: node.depth,
+      childCount: node.childCount,
+      subtreeCollapsed,
+    })
   }
 
-  return items
+  return visible
 }
 
-export function resultHasRetryLoop(steps: readonly EvalStep[]): boolean {
-  if (steps.length < 3) return false
-  return foldRetryLoops(steps, 'probe').some(
-    item => item.kind === 'loop' && item.loop.errCount > 0
-  )
+export function findClosestVisibleStepID(
+  steps: readonly EvalStep[],
+  targetStepID: string,
+  isStepVisible: (stepID: string) => boolean
+): string | null {
+  const byID = new Map<string, EvalStep>()
+  for (const step of steps) {
+    if (!byID.has(step.id)) byID.set(step.id, step)
+  }
+  const visited = new Set<string>([targetStepID])
+  let current = byID.get(targetStepID)?.parentStepID?.trim() || null
+  while (current && !visited.has(current)) {
+    if (isStepVisible(current)) return current
+    visited.add(current)
+    current = byID.get(current)?.parentStepID?.trim() || null
+  }
+  return null
 }
 
 export type EvalBarcodeLayout = {
@@ -483,26 +364,4 @@ export function formatStepRangeCell(counts: readonly number[]): string {
   }
   if (max <= 0 || !Number.isFinite(min)) return ''
   return min === max ? String(min) : `${min} - ${max}`
-}
-
-export function formatLoopRowDuration(loop: EvalRetryLoop): string {
-  return loop.durationNs !== null
-    ? formatEvalCompactDuration(loop.durationNs)
-    : ''
-}
-
-export function formatLoopRowTokens(loop: EvalRetryLoop): string {
-  return formatEvalTokens(loop.totalTokens)
-}
-
-export function formatLoopRowCost(
-  loop: EvalRetryLoop,
-  fallbackCurrency: string | null,
-  currencyMode: EvalCurrencyMode
-): string {
-  return formatEvalCost(
-    loop.cost,
-    loop.costCurrency ?? fallbackCurrency,
-    currencyMode
-  )
 }

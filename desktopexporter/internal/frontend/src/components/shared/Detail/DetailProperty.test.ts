@@ -572,4 +572,79 @@ describe('DetailProperty copy controls', () => {
       'value-copy--copied'
     )
   })
+
+  it('clamps tall structured fields behind Show more / Show less only when clampStructured is enabled and resets on sourceKey change', async () => {
+    const user = userEvent.setup()
+    const scrollHeightSpy = vi
+      .spyOn(HTMLElement.prototype, 'scrollHeight', 'get')
+      .mockReturnValue(220)
+
+    try {
+      const longMap = {
+        kind: 'map' as const,
+        value: [
+          {
+            key: 'stdout',
+            value: { kind: 'string' as const, value: 'line 1\nline 2\nline 3' },
+          },
+          {
+            key: 'stderr',
+            value: { kind: 'string' as const, value: 'line 4\nline 5\nline 6' },
+          },
+        ],
+      }
+
+      const view = render(DetailProperty, {
+        fieldName: 'output',
+        fieldType: 'map',
+        typedValue: longMap,
+        clampStructured: true,
+        sourceKey: 'step-1',
+      })
+
+      const toggle = await screen.findByRole('button', { name: 'Show more' })
+      expect(toggle).toHaveAttribute('aria-expanded', 'false')
+      expect(
+        view.container.querySelector('.detail-property__structured--clamped')
+      ).not.toBeNull()
+
+      await user.click(toggle)
+      expect(screen.getByRole('button', { name: 'Show less' })).toHaveAttribute(
+        'aria-expanded',
+        'true'
+      )
+      expect(
+        view.container.querySelector('.detail-property__structured--clamped')
+      ).toBeNull()
+
+      await view.rerender({
+        fieldName: 'output',
+        fieldType: 'map',
+        typedValue: longMap,
+        clampStructured: true,
+        sourceKey: 'step-2',
+      })
+      expect(
+        await screen.findByRole('button', { name: 'Show more' })
+      ).toHaveAttribute('aria-expanded', 'false')
+      expect(
+        view.container.querySelector('.detail-property__structured--clamped')
+      ).not.toBeNull()
+
+      scrollHeightSpy.mockReturnValue(40)
+      await view.rerender({
+        fieldName: 'output',
+        fieldType: 'map',
+        typedValue: {
+          kind: 'map' as const,
+          value: [{ key: 'ok', value: { kind: 'bool' as const, value: true } }],
+        },
+        clampStructured: true,
+        sourceKey: 'step-3',
+      })
+      expect(screen.queryByRole('button', { name: 'Show more' })).toBeNull()
+    } finally {
+      scrollHeightSpy.mockRestore()
+    }
+  })
 })

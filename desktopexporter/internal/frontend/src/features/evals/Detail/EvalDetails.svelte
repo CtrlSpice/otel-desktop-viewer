@@ -1,7 +1,7 @@
 <script lang="ts">
   import { untrack } from 'svelte'
   import { HugeiconsIcon } from '@hugeicons/svelte'
-  import { ArrowLeft01Icon, Download01Icon } from '@hugeicons/core-free-icons'
+  import { Download01Icon } from '@hugeicons/core-free-icons'
   import PaneHeader from '@/components/shared/Layout/PaneHeader.svelte'
   import IconButton from '@/components/shared/IconButton.svelte'
   import ValueCopyButton from '@/components/shared/ValueCopyButton.svelte'
@@ -18,25 +18,34 @@
   import type { AttributeValue } from '@/types/api-types'
   import type { EvalStepDetail } from '@/types/eval-types'
   import { themeSignal } from '@/state/theme.svelte'
+  import '../eval-steps.css'
   import { nonErrorRunPalette } from '../eval-compare'
   import { evalRunDisplayName, evalRunModelQualifier } from '../eval-format'
-  import { isEvalStepFailed, type EvalStepJumpRequest } from '../eval-steps'
+  import {
+    isEvalStepFailed,
+    type EvalFocusedStep,
+    type EvalStepJumpRequest,
+    type EvalUserSelectedStep,
+  } from '../eval-steps'
   import { resultStepCount } from '../eval-tree'
   import EvalStepsBubble, {
     type EvalStepsBubbleGroup,
   } from './EvalStepsBubble.svelte'
-  import EvalStepMetricsBubble from './EvalStepMetricsBubble.svelte'
-  import type { EvalStepChartGroupInput } from './eval-step-chart'
   import {
     buildEvalDetailGraders,
     buildEvalDetailHeader,
-    buildEvalDetailMetadata,
+    buildEvalStoredMetadataAttributes,
     evalSelectionDownloadFilename,
     isPresentAttributeValue,
     resolveEvalSelectionTraceRef,
     serializeEvalSelectionJSON,
     type EvalDetailSelection,
   } from './eval-details'
+
+  type CaseOrRepeatSelection = Exclude<
+    EvalDetailSelection,
+    { readonly kind: 'step' }
+  >
 
   type Props = {
     selection: EvalDetailSelection | null
@@ -45,12 +54,13 @@
     runColor?: string
     runDisplayName?: string
     stepJumpRequest?: EvalStepJumpRequest | null
+    focusedStep?: EvalFocusedStep | null
     hydratedStepPayloads?: ReadonlyMap<string, EvalStepDetail>
     onRequestStepDetail?: (runID: string, stepID: string) => void
     onConsumeStepJump?: (nonce: number) => void
+    onUserSelectStep?: (step: EvalUserSelectedStep) => void
+    onDisplayedStepChange?: (step: EvalUserSelectedStep | null) => void
     onRetry?: () => void
-    backLabel?: string
-    onBackToCase?: () => void
   }
 
   type OutputEntry = {
@@ -65,6 +75,30 @@
     readonly message: string
   }
 
+  function toOverviewSelection(
+    sel: EvalDetailSelection | null
+  ): CaseOrRepeatSelection | null {
+    if (!sel) return null
+    if (sel.kind !== 'step') return sel
+    if (sel.evalCase.results.length > 1) {
+      const idx = sel.evalCase.results.findIndex(r => r.id === sel.result.id)
+      return {
+        kind: 'repeat',
+        run: sel.run,
+        evalCase: sel.evalCase,
+        caseIndex: sel.caseIndex,
+        result: sel.result,
+        repeatIndex: sel.result.repeatIndex ?? Math.max(0, idx),
+      }
+    }
+    return {
+      kind: 'case',
+      run: sel.run,
+      evalCase: sel.evalCase,
+      caseIndex: sel.caseIndex,
+    }
+  }
+
   let {
     selection,
     loading = false,
@@ -72,23 +106,25 @@
     runColor = 'var(--color-primary)',
     runDisplayName,
     stepJumpRequest = null,
+    focusedStep = null,
     hydratedStepPayloads,
     onRequestStepDetail,
     onConsumeStepJump,
+    onUserSelectStep,
+    onDisplayedStepChange,
     onRetry,
-    backLabel = 'Back to case',
-    onBackToCase,
   }: Props = $props()
 
   // Retain the displayed selection during refreshes so Copy and Download
   // always serialize the record currently shown in the pane.
-  let displayedSelection = $state.raw<EvalDetailSelection | null>(
-    untrack(() => selection)
+  let displayedSelection = $state.raw<CaseOrRepeatSelection | null>(
+    untrack(() => toOverviewSelection(selection))
   )
 
   $effect.pre(() => {
-    if (selection !== null) {
-      displayedSelection = selection
+    const normalized = toOverviewSelection(selection)
+    if (normalized !== null) {
+      displayedSelection = normalized
     } else if (!loading) {
       displayedSelection = null
     }
@@ -104,28 +140,18 @@
     downloadRead.clear()
   })
 
-  let showBackButton = $derived(
-    Boolean(
-      onBackToCase &&
-      displayedSelection &&
-      (displayedSelection.kind === 'step' || displayedSelection.kind === 'loop')
-    )
-  )
-
   let header = $derived(
     displayedSelection ? buildEvalDetailHeader(displayedSelection) : null
   )
 
   let graders = $derived(
-    displayedSelection &&
-      (displayedSelection.kind === 'case' ||
-        displayedSelection.kind === 'repeat')
-      ? buildEvalDetailGraders(displayedSelection)
-      : []
+    displayedSelection ? buildEvalDetailGraders(displayedSelection) : []
   )
 
-  let metadataFields = $derived(
-    displayedSelection ? buildEvalDetailMetadata(displayedSelection) : []
+  let storedMetadataAttributes = $derived(
+    displayedSelection
+      ? buildEvalStoredMetadataAttributes(displayedSelection)
+      : []
   )
 
   let primaryTraceRef = $derived(
@@ -133,41 +159,13 @@
   )
 
   let copyLabel = $derived(
-    displayedSelection?.kind === 'step'
-      ? 'step'
-      : displayedSelection?.kind === 'loop'
-        ? displayedSelection.loop.errCount > 0
-          ? 'retry loop'
-          : 'tool streak'
-        : displayedSelection?.kind === 'repeat'
-          ? 'repeat'
-          : 'test case'
+    displayedSelection?.kind === 'repeat' ? 'repeat' : 'test case'
   )
 
   let stepsGroups = $derived.by((): EvalStepsBubbleGroup[] => {
     const current = displayedSelection
-    if (!current || current.kind === 'step') return []
+    if (!current) return []
     const resolvedName = runDisplayName ?? evalRunDisplayName(current.run)
-    if (current.kind === 'loop') {
-      const { run, result, loop } = current
-      return [
-        {
-          runID: run.id,
-          caseID: current.evalCase.id,
-          resultID: result.id,
-          groupKey: loop.key,
-          name: resolvedName,
-          modelLabel: evalRunModelQualifier(run),
-          isBase: false,
-          color: runColor,
-          allowColorPick: false,
-          stepCount: loop.steps.length,
-          errorCount: loop.errCount,
-          steps: loop.steps.map(entry => entry.step),
-          stepOffset: loop.startIndex,
-        },
-      ]
-    }
     if (current.kind === 'repeat') {
       const count = resultStepCount(current.result)
       if (count === 0) return []
@@ -186,6 +184,7 @@
           isBase: false,
           color: runColor,
           allowColorPick: false,
+          currency: current.result.costCurrency ?? current.run.costCurrency,
           stepCount: count,
           errorCount: errCount,
           steps: current.result.steps,
@@ -194,6 +193,7 @@
     }
     const out: EvalStepsBubbleGroup[] = []
     const hasRepeats = current.evalCase.results.length > 1
+    const palette = nonErrorRunPalette(themeSignal.value)
     for (let idx = 0; idx < current.evalCase.results.length; idx++) {
       const res = current.evalCase.results[idx]!
       const count = resultStepCount(res)
@@ -203,6 +203,7 @@
         if (isEvalStepFailed(st)) errCount++
       }
       const repSuffix = hasRepeats ? ` · #${(res.repeatIndex ?? idx) + 1}` : ''
+      const color = hasRepeats ? palette[idx % palette.length]! : runColor
       out.push({
         runID: current.run.id,
         caseID: current.evalCase.id,
@@ -211,8 +212,9 @@
         name: `${resolvedName}${repSuffix}`,
         modelLabel: evalRunModelQualifier(current.run),
         isBase: false,
-        color: runColor,
+        color,
         allowColorPick: false,
+        currency: res.costCurrency ?? current.run.costCurrency,
         stepCount: count,
         errorCount: errCount,
         steps: res.steps,
@@ -222,10 +224,10 @@
   })
 
   function stepJumpMatchesSelection(
-    sel: EvalDetailSelection | null,
+    sel: CaseOrRepeatSelection | null,
     jump: EvalStepJumpRequest
   ): boolean {
-    if (!sel || sel.kind === 'step') return false
+    if (!sel) return false
     if (sel.run.id !== jump.runID || sel.evalCase.id !== jump.caseID) {
       return false
     }
@@ -240,19 +242,13 @@
   let lastJumpScopeKey = $state<string | null>(null)
   const externalNonceByMerged = new Map<number, number>()
   let effectiveStepJump = $state.raw<EvalStepJumpRequest | null>(null)
-  let activeChartStep = $state.raw<{
-    readonly groupKey: string
-    readonly stepIndex: number
-  } | null>(null)
 
   let stepsResetKey = $derived(
-    displayedSelection?.kind === 'loop'
-      ? displayedSelection.loop.key
-      : displayedSelection?.kind === 'repeat'
-        ? `${encodeURIComponent(displayedSelection.run.id)}:${encodeURIComponent(displayedSelection.evalCase.id)}:rep:${encodeURIComponent(displayedSelection.result.id)}`
-        : displayedSelection?.kind === 'case'
-          ? `${encodeURIComponent(displayedSelection.run.id)}:${encodeURIComponent(displayedSelection.evalCase.id)}`
-          : null
+    displayedSelection?.kind === 'repeat'
+      ? `${encodeURIComponent(displayedSelection.run.id)}:${encodeURIComponent(displayedSelection.evalCase.id)}:rep:${encodeURIComponent(displayedSelection.result.id)}`
+      : displayedSelection?.kind === 'case'
+        ? `${encodeURIComponent(displayedSelection.run.id)}:${encodeURIComponent(displayedSelection.evalCase.id)}`
+        : null
   )
 
   $effect.pre(() => {
@@ -273,10 +269,6 @@
     }
   })
 
-  function handleChartStepSelect(jump: EvalStepJumpRequest) {
-    effectiveStepJump = { ...jump, nonce: ++mergedJumpSeq }
-  }
-
   function handleJumpApplied(applied: EvalStepJumpRequest) {
     if (effectiveStepJump?.nonce === applied.nonce) {
       effectiveStepJump = null
@@ -287,41 +279,6 @@
       onConsumeStepJump?.(externalNonce)
     }
   }
-
-  let stepChartGroups = $derived.by((): EvalStepChartGroupInput[] => {
-    const current = displayedSelection
-    if (
-      !current ||
-      (current.kind !== 'case' && current.kind !== 'repeat') ||
-      stepsGroups.length === 0
-    ) {
-      return []
-    }
-    const palette = nonErrorRunPalette(themeSignal.value)
-    const multiRepeat = stepsGroups.length > 1
-    const results = current.evalCase.results
-    const out: EvalStepChartGroupInput[] = []
-    for (let idx = 0; idx < stepsGroups.length; idx++) {
-      const grp = stepsGroups[idx]!
-      const res =
-        current.kind === 'repeat'
-          ? current.result
-          : results.find(item => item.id === grp.resultID)
-      const color = multiRepeat ? palette[idx % palette.length]! : grp.color
-      out.push({
-        runID: grp.runID,
-        caseID: grp.caseID,
-        resultID: res?.id ?? null,
-        groupKey: grp.groupKey,
-        name: grp.name,
-        isBase: grp.isBase,
-        color,
-        currency: res?.costCurrency ?? current.run.costCurrency,
-        steps: grp.steps,
-      })
-    }
-    return out
-  })
 
   const loadRecordJSON = $derived.by(() => {
     const current = displayedSelection
@@ -358,7 +315,7 @@
 
   let caseOutputs = $derived.by((): OutputEntry[] => {
     const current = displayedSelection
-    if (!current || current.kind === 'step' || current.kind === 'loop') {
+    if (!current) {
       return []
     }
     if (current.kind === 'repeat') {
@@ -389,7 +346,7 @@
 
   let caseErrors = $derived.by((): ErrorEntry[] => {
     const current = displayedSelection
-    if (!current || current.kind === 'step' || current.kind === 'loop') {
+    if (!current) {
       return []
     }
     if (current.kind === 'repeat') {
@@ -419,7 +376,7 @@
 
   let caseTarget = $derived.by((): AttributeValue | null => {
     const current = displayedSelection
-    if (!current || current.kind === 'step' || current.kind === 'loop') {
+    if (!current) {
       return null
     }
     return isPresentAttributeValue(current.evalCase.target)
@@ -429,63 +386,38 @@
 
   let caseInput = $derived.by((): AttributeValue | null => {
     const current = displayedSelection
-    if (!current || current.kind === 'step' || current.kind === 'loop') {
+    if (!current) {
       return null
     }
     return isPresentAttributeValue(current.evalCase.input)
       ? current.evalCase.input
       : null
   })
-
-  let stepErrorMessage = $derived(
-    displayedSelection?.kind === 'step'
-      ? displayedSelection.step.errorMessage?.trim() || null
-      : null
-  )
-
-  let stepOutput = $derived(
-    displayedSelection?.kind === 'step' &&
-      isPresentAttributeValue(displayedSelection.step.output)
-      ? displayedSelection.step.output
-      : null
-  )
-
-  let stepInput = $derived(
-    displayedSelection?.kind === 'step' &&
-      isPresentAttributeValue(displayedSelection.step.input)
-      ? displayedSelection.step.input
-      : null
-  )
 </script>
+
+{#snippet metadataCountSuffix()}
+  <span
+    class="badge-count shrink-0"
+    aria-label={`${storedMetadataAttributes.length.toLocaleString()} attributes`}
+  >
+    [{storedMetadataAttributes.length.toLocaleString()}]
+  </span>
+{/snippet}
 
 {#snippet metadataTable(ariaLabel: string)}
   <table class="detail-fields w-full" aria-label={ariaLabel}>
     <tbody>
-      {#each metadataFields as field (field.id)}
-        {#if field.traceID}
-          {@const traceID = field.traceID}
-          <DetailProperty
-            fieldName={field.key}
-            qualifier={field.qualifier}
-            fieldType={field.type ?? ''}
-            fieldValue={field.value}
-            showType={false}
-            sourceKey={displayedSelection}
-          >
-            {#snippet value()}
-              <TraceReferenceLink {traceID} spanID={field.spanID ?? null} />
-            {/snippet}
-          </DetailProperty>
-        {:else}
-          <DetailProperty
-            fieldName={field.key}
-            qualifier={field.qualifier}
-            fieldType={field.type ?? ''}
-            fieldValue={field.value}
-            showType={false}
-            sourceKey={displayedSelection}
-          />
-        {/if}
+      {#each storedMetadataAttributes as attr (attr.id)}
+        <DetailProperty
+          fieldName={attr.key}
+          qualifier={attr.qualifier}
+          origin={attr.origin}
+          fieldType={attr.value.kind}
+          typedValue={attr.value}
+          fieldKind="attribute"
+          fieldSource="eval"
+          sourceKey={displayedSelection}
+        />
       {/each}
     </tbody>
   </table>
@@ -521,27 +453,11 @@
       </p>
     {/if}
   {:else}
-    {#snippet backButton()}
-      <IconButton
-        label={backLabel}
-        tooltip={backLabel}
-        onclick={() => onBackToCase?.()}
-      >
-        <HugeiconsIcon
-          icon={ArrowLeft01Icon}
-          size={16}
-          strokeWidth={1.5}
-          aria-hidden="true"
-        />
-      </IconButton>
-    {/snippet}
-
     <PaneHeader
       pill
       mode="title"
       title={header.title}
       ariaLabel="Evaluation details"
-      leading={showBackButton ? backButton : undefined}
     >
       {#snippet titleTrailing()}
         {#if header.subtitle}
@@ -594,15 +510,6 @@
       {/snippet}
     </PaneHeader>
 
-    {#if primaryTraceRef}
-      <div class="eval-detail-panel__trace">
-        <AssociatedTrace
-          traceID={primaryTraceRef.traceID}
-          spanID={primaryTraceRef.spanID}
-        />
-      </div>
-    {/if}
-
     {#if error}
       <div
         class="flex items-center justify-between gap-2 px-4 pt-2 text-xs text-error"
@@ -628,195 +535,144 @@
     {/if}
 
     <div class="eval-detail-panel__scroll">
-      {#if displayedSelection.kind === 'step'}
-        {#if stepErrorMessage || stepOutput || stepInput}
-          <div class="eval-details__section">
-            <table class="detail-fields w-full" aria-label="Step fields">
-              <tbody>
-                {#if stepErrorMessage}
-                  <DetailProperty
-                    fieldName="error_message"
-                    fieldType="string"
-                    fieldValue={stepErrorMessage}
-                    valueTone="error"
-                    showType={true}
-                    sourceKey={displayedSelection}
-                  />
-                {/if}
-                {#if stepOutput}
-                  <DetailProperty
-                    fieldName="output"
-                    fieldType={stepOutput.kind}
-                    typedValue={stepOutput}
-                    jsonText={structuredValueText(stepOutput)}
-                    sourceKey={displayedSelection}
-                  />
-                {/if}
-                {#if stepInput}
-                  <DetailProperty
-                    fieldName="input"
-                    fieldType={stepInput.kind}
-                    typedValue={stepInput}
-                    jsonText={structuredValueText(stepInput)}
-                    sourceKey={displayedSelection}
-                  />
-                {/if}
-              </tbody>
-            </table>
-          </div>
-        {/if}
-
+      {#if graders.length > 0 || caseErrors.length > 0 || caseOutputs.length > 0 || caseTarget}
         <div class="eval-details__bubble">
-          <DetailBubble label="Metadata" disabled={metadataFields.length === 0}>
-            {#if metadataFields.length > 0}
-              {@render metadataTable('Step metadata')}
-            {/if}
-          </DetailBubble>
-        </div>
-      {:else if displayedSelection.kind === 'loop'}
-        <EvalStepsBubble
-          groups={stepsGroups}
-          resetKey={stepsResetKey}
-          {hydratedStepPayloads}
-          {onRequestStepDetail}
-        />
-
-        <div class="eval-details__bubble">
-          <DetailBubble label="Metadata" disabled={metadataFields.length === 0}>
-            {#if metadataFields.length > 0}
-              {@render metadataTable(
-                displayedSelection.loop.errCount > 0
-                  ? 'Retry loop metadata'
-                  : 'Tool streak metadata'
-              )}
-            {/if}
-          </DetailBubble>
-        </div>
-      {:else}
-        {#if graders.length > 0}
-          <section class="eval-details__graders" aria-label="Graders">
-            {#each graders as grader (grader.id)}
-              <div class="eval-grader-row item-state">
-                <div class="eval-grader-row__top">
-                  <span class="eval-grader-row__name">
-                    {#if grader.dot !== 'none'}
-                      <span
-                        class="eval-dot eval-dot--{grader.dot}"
-                        aria-hidden="true"
-                      ></span>
-                    {/if}
-                    <span class="truncate">{grader.name}</span>
-                  </span>
-                  <span class="eval-grader-row__score">
-                    {#if grader.scoreText}
-                      <span>{grader.scoreText}</span>
-                    {/if}
-                    {#if grader.verdictText}
-                      <span class="text-subtle">{grader.verdictText}</span>
-                    {/if}
-                  </span>
-                </div>
-                {#if grader.explanation}
-                  <p class="eval-grader-row__explanation">
-                    {grader.explanation}
-                  </p>
-                {/if}
-                {#if grader.traceRef}
-                  <div class="eval-grader-row__trace">
-                    <TraceReferenceLink
-                      traceID={grader.traceRef.traceID}
-                      spanID={grader.traceRef.spanID}
-                    />
-                  </div>
-                {/if}
-              </div>
-            {/each}
-          </section>
-        {/if}
-
-        {#if caseErrors.length > 0 || caseOutputs.length > 0 || caseTarget}
-          <div class="eval-details__section">
-            <table class="detail-fields w-full" aria-label="Test case fields">
-              <tbody>
-                {#each caseErrors as entry (entry.id)}
-                  <DetailProperty
-                    fieldName="error_message"
-                    qualifier={entry.qualifier}
-                    fieldType="string"
-                    fieldValue={entry.message}
-                    valueTone="error"
-                    showType={true}
-                    sourceKey={displayedSelection}
-                  />
-                {/each}
-                {#each caseOutputs as entry (entry.id)}
-                  <DetailProperty
-                    fieldName="output"
-                    qualifier={entry.qualifier}
-                    fieldType={entry.value.kind}
-                    typedValue={entry.value}
-                    jsonText={structuredValueText(entry.value)}
-                    sourceKey={displayedSelection}
-                  />
-                {/each}
-                {#if caseTarget}
-                  <DetailProperty
-                    fieldName="target"
-                    fieldType={caseTarget.kind}
-                    typedValue={caseTarget}
-                    jsonText={structuredValueText(caseTarget)}
-                    sourceKey={displayedSelection}
-                  />
-                {/if}
-              </tbody>
-            </table>
-          </div>
-        {/if}
-
-        <EvalStepsBubble
-          groups={stepsGroups}
-          resetKey={stepsResetKey}
-          jumpRequest={effectiveStepJump}
-          {hydratedStepPayloads}
-          {onRequestStepDetail}
-          onJumpApplied={handleJumpApplied}
-          onSelectedStepChange={step => {
-            activeChartStep = step
-          }}
-        />
-
-        <EvalStepMetricsBubble
-          groups={stepChartGroups}
-          resetKey={stepsResetKey}
-          selectedStep={activeChartStep}
-          onSelectStep={handleChartStepSelect}
-        />
-
-        <div class="eval-details__bubble">
-          <DetailBubble label="Input" initialOpen={false} disabled={!caseInput}>
-            {#snippet action()}
-              {#if caseInput}
-                <ValueCopyButton
-                  label="input"
-                  tooltip="Copy input"
-                  text={attributeValueCopy(caseInput)}
-                  sourceKey={displayedSelection}
-                />
+          <DetailBubble label="Results" initialOpen={true}>
+            <div class="eval-details__results">
+              {#if graders.length > 0}
+                <section class="eval-details__graders" aria-label="Graders">
+                  {#each graders as grader (grader.id)}
+                    <div class="eval-grader-row item-state">
+                      <div class="eval-grader-row__top">
+                        <span class="eval-grader-row__name">
+                          {#if grader.dot !== 'none'}
+                            <span
+                              class="eval-dot eval-dot--{grader.dot}"
+                              aria-hidden="true"
+                            ></span>
+                          {/if}
+                          <span class="truncate">{grader.name}</span>
+                        </span>
+                        <span class="eval-grader-row__score">
+                          {#if grader.scoreText}
+                            <span>{grader.scoreText}</span>
+                          {/if}
+                          {#if grader.verdictText}
+                            <span class="text-subtle">
+                              {grader.verdictText}
+                            </span>
+                          {/if}
+                        </span>
+                      </div>
+                      {#if grader.explanation}
+                        <p class="eval-grader-row__explanation">
+                          {grader.explanation}
+                        </p>
+                      {/if}
+                      {#if grader.traceRef}
+                        <div class="eval-grader-row__trace">
+                          <TraceReferenceLink
+                            traceID={grader.traceRef.traceID}
+                            spanID={grader.traceRef.spanID}
+                          />
+                        </div>
+                      {/if}
+                    </div>
+                  {/each}
+                </section>
               {/if}
-            {/snippet}
-            {#if caseInput}
-              <div class="eval-details__input-body">
-                <AttributeValueView value={caseInput} path="input" />
-              </div>
-            {/if}
+
+              {#if caseErrors.length > 0 || caseOutputs.length > 0 || caseTarget}
+                <div class="eval-details__section">
+                  <table
+                    class="detail-fields w-full"
+                    aria-label="Test case fields"
+                  >
+                    <tbody>
+                      {#each caseErrors as entry (entry.id)}
+                        <DetailProperty
+                          fieldName="error_message"
+                          qualifier={entry.qualifier}
+                          fieldType="string"
+                          fieldValue={entry.message}
+                          valueTone="error"
+                          showType={true}
+                          sourceKey={displayedSelection}
+                        />
+                      {/each}
+                      {#each caseOutputs as entry (entry.id)}
+                        <DetailProperty
+                          fieldName="output"
+                          qualifier={entry.qualifier}
+                          fieldType={entry.value.kind}
+                          typedValue={entry.value}
+                          jsonText={structuredValueText(entry.value)}
+                          sourceKey={displayedSelection}
+                        />
+                      {/each}
+                      {#if caseTarget}
+                        <DetailProperty
+                          fieldName="target"
+                          fieldType={caseTarget.kind}
+                          typedValue={caseTarget}
+                          jsonText={structuredValueText(caseTarget)}
+                          sourceKey={displayedSelection}
+                        />
+                      {/if}
+                    </tbody>
+                  </table>
+                </div>
+              {/if}
+            </div>
           </DetailBubble>
         </div>
+      {/if}
 
+      <EvalStepsBubble
+        groups={stepsGroups}
+        resetKey={stepsResetKey}
+        jumpRequest={effectiveStepJump}
+        {focusedStep}
+        {hydratedStepPayloads}
+        {onRequestStepDetail}
+        onJumpApplied={handleJumpApplied}
+        {onUserSelectStep}
+        {onDisplayedStepChange}
+      />
+
+      {#if primaryTraceRef}
         <div class="eval-details__bubble">
-          <DetailBubble label="Metadata" disabled={metadataFields.length === 0}>
-            {#if metadataFields.length > 0}
-              {@render metadataTable('Test case metadata')}
+          <AssociatedTrace
+            traceID={primaryTraceRef.traceID}
+            spanID={primaryTraceRef.spanID}
+          />
+        </div>
+      {/if}
+
+      <div class="eval-details__bubble">
+        <DetailBubble label="Input" initialOpen={false} disabled={!caseInput}>
+          {#snippet action()}
+            {#if caseInput}
+              <ValueCopyButton
+                label="input"
+                tooltip="Copy input"
+                text={attributeValueCopy(caseInput)}
+                sourceKey={displayedSelection}
+              />
             {/if}
+          {/snippet}
+          {#if caseInput}
+            <div class="eval-details__input-body">
+              <AttributeValueView value={caseInput} path="input" />
+            </div>
+          {/if}
+        </DetailBubble>
+      </div>
+
+      {#if storedMetadataAttributes.length > 0}
+        <div class="eval-details__bubble">
+          <DetailBubble label="Metadata" labelSuffix={metadataCountSuffix}>
+            {@render metadataTable('Test case metadata')}
           </DetailBubble>
         </div>
       {/if}
@@ -829,10 +685,6 @@
 
   .eval-detail-panel {
     @apply flex h-full min-h-0 min-w-0 flex-col overflow-hidden bg-base-100;
-  }
-
-  .eval-detail-panel__trace {
-    @apply shrink-0;
   }
 
   .eval-detail-panel__scroll {
@@ -893,6 +745,10 @@
     @apply min-w-0;
   }
 
+  .eval-details__results {
+    @apply flex min-w-0 flex-col gap-1 pt-1;
+  }
+
   .eval-details__input-body {
     @apply min-w-0 py-2;
     padding-inline: var(--pane-inline-inset);
@@ -907,7 +763,7 @@
   }
 
   .eval-dot--pass {
-    background-color: var(--color-accent);
+    background-color: var(--eval-pass-color);
   }
 
   .eval-dot--warn {

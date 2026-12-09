@@ -242,6 +242,8 @@ func registerEvalRPCSchemas(schemas map[string]any) {
 			"sourceStepID":      nullableText,
 			"ordinal":           nullableInteger,
 			"parentStepID":      nullableText,
+			"depth":             integer,
+			"childCount":        integer,
 			"kind":              nullableText,
 			"name":              nullableText,
 			"status":            nullableText,

@@ -1,14 +1,19 @@
-import { scaleLinear } from 'd3-scale'
 import type { EvalStep } from '@/types/eval-types'
 import { formatEvalCost, type EvalCurrencyMode } from '../eval-format'
 import { isEvalStepFailed, stepDisplayName } from '../eval-steps'
 
-export type EvalStepChartMetric = 'total' | 'input' | 'output' | 'cost'
+export const MAX_SINGLE_STEP_BAR_WIDTH_PX = 9.5
+export const MIN_SINGLE_STEP_BAR_WIDTH_PX = 5.5
+export const MAX_COMPARE_DUO_BAR_WIDTH_PX = 8.5
+export const MIN_COMPARE_DUO_STEP_BAR_WIDTH_PX = 5
+export const MAX_COMPARE_MULTI_BAR_WIDTH_PX = 7
+export const MIN_COMPARE_MULTI_STEP_BAR_WIDTH_PX = 4
+export const COMPARE_BAR_GAP_PX = 1
+
+export type EvalStepChartMetric = 'tokens' | 'cost'
 
 export const EVAL_STEP_CHART_METRICS: readonly EvalStepChartMetric[] = [
-  'total',
-  'input',
-  'output',
+  'tokens',
   'cost',
 ]
 
@@ -16,10 +21,16 @@ export const EVAL_STEP_CHART_METRIC_LABELS: Record<
   EvalStepChartMetric,
   string
 > = {
-  total: 'Total',
-  input: 'Input',
-  output: 'Output',
+  tokens: 'Tokens',
   cost: 'Cost',
+}
+
+export type EvalStepChartAvailability = {
+  readonly hasTokens: boolean
+  readonly hasCost: boolean
+  readonly hasFailedSteps: boolean
+  readonly availableMetrics: readonly EvalStepChartMetric[]
+  readonly hasAnyData: boolean
 }
 
 export type EvalStepChartGroupInput = {
@@ -31,76 +42,209 @@ export type EvalStepChartGroupInput = {
   readonly modelLabel?: string | null
   readonly isBase: boolean
   readonly color: string
-  readonly currency: string | null
+  readonly currency?: string | null
+  readonly errorCount?: number
+  readonly stepCount?: number
   readonly steps: readonly EvalStep[]
 }
 
-export type EvalStepChartAvailability = {
-  readonly hasTotal: boolean
-  readonly hasInput: boolean
-  readonly hasOutput: boolean
-  readonly hasCost: boolean
-  readonly availableMetrics: readonly EvalStepChartMetric[]
-  readonly hasAnyData: boolean
-}
-
-export type EvalStepChartPoint = {
+export type EvalStepChartBar = {
   readonly groupKey: string
+  readonly groupIndex: number
   readonly runID: string
   readonly caseID: string
   readonly resultID: string | null
   readonly seriesLabel: string
-  readonly color: string
+  readonly rawName: string
+  readonly modelLabel: string | null
+  readonly isBase: boolean
+  readonly groupColor: string
   readonly stepID: string
   readonly stepIndex: number
   readonly stepOrder: number
   readonly stepName: string
   readonly kind: string
   readonly hasError: boolean
-  readonly value: number
-  readonly rawTotalTokens: bigint | null
+  readonly value: number | null
+  readonly inputTokens: number | null
+  readonly outputTokens: number | null
+  readonly totalTokens: number | null
   readonly rawInputTokens: bigint | null
   readonly rawOutputTokens: bigint | null
-  readonly rawCacheTokens: bigint | null
-  readonly rawReasoningTokens: bigint | null
+  readonly rawTotalTokens: bigint | null
   readonly cost: number | null
   readonly costCurrency: string | null
   readonly formattedValue: string
-  readonly formattedTotalTokens: string
   readonly formattedInputTokens: string
   readonly formattedOutputTokens: string
-  readonly formattedCacheTokens: string
-  readonly formattedReasoningTokens: string
+  readonly formattedTotalTokens: string
   readonly formattedCost: string
 }
 
-export type EvalStepChartSeries = {
-  readonly groupKey: string
-  readonly runID: string
-  readonly caseID: string
-  readonly resultID: string | null
-  readonly label: string
-  readonly rawName: string
-  readonly modelLabel: string | null
-  readonly isBase: boolean
-  readonly color: string
-  readonly currency: string | null
-  readonly endValueText: string
-  readonly points: readonly EvalStepChartPoint[]
+export type EvalStepChartSlot = {
+  readonly key: string
+  readonly stepIndex: number
+  readonly stepOrder: number
+  readonly maxValue: number
+  readonly bars: readonly EvalStepChartBar[]
 }
 
 export type EvalStepChartModel = {
-  readonly mode: 'area' | 'multi-line'
   readonly metric: EvalStepChartMetric
-  readonly availability: EvalStepChartAvailability
-  readonly availableMetrics: readonly EvalStepChartMetric[]
-  readonly hasAnyData: boolean
+  readonly hasTokens: boolean
+  readonly hasCost: boolean
+  readonly showMetricToggle: boolean
+  readonly hasFailedSteps: boolean
+  readonly hasPositiveMetric: boolean
+  readonly hasChartContent: boolean
   readonly maxStepCount: number
-  readonly xDomain: readonly [number, number]
+  readonly xTickKeys: readonly string[]
   readonly yAxisLabel: string
   readonly currencyMode: EvalCurrencyMode
-  readonly series: readonly EvalStepChartSeries[]
-  readonly areaData: readonly EvalStepChartPoint[]
+  readonly slots: readonly EvalStepChartSlot[]
+  readonly slotByKey: ReadonlyMap<string, EvalStepChartSlot>
+}
+
+export type StepSlotClusterLayout = {
+  readonly clusterX: number
+  readonly clusterWidth: number
+  readonly barWidth: number
+  readonly gap: number
+}
+
+export type StepSlotBarGeometry = {
+  readonly x: number
+  readonly width: number
+}
+
+export type StepSlotPlacedBar = {
+  readonly bar: EvalStepChartBar
+  readonly x: number
+  readonly width: number
+}
+
+export type StepSlotVisibleBarsGeometry = {
+  readonly cluster: StepSlotClusterLayout
+  readonly bars: readonly StepSlotPlacedBar[]
+}
+
+type StepTokenTotals = {
+  readonly total: number | null
+  readonly input: number | null
+  readonly output: number | null
+  readonly effectiveTotalBigInt: bigint | null
+}
+
+export type EvalStepHoverTooltipItem = {
+  readonly key: string
+  readonly label: string
+  readonly color?: string
+  readonly valueText: string
+}
+
+export type EvalStepHoverTooltipSummary = {
+  readonly header: string
+  readonly items: readonly EvalStepHoverTooltipItem[]
+}
+
+export function formatCompareStepTokensSummary(bar: EvalStepChartBar): string {
+  if (!bar.formattedTotalTokens) return ''
+  if (bar.formattedInputTokens || bar.formattedOutputTokens) {
+    return `${bar.formattedTotalTokens} (${bar.formattedInputTokens || '0'} in / ${bar.formattedOutputTokens || '0'} out)`
+  }
+  return bar.formattedTotalTokens
+}
+
+export function buildStepHoverTooltipSummary(
+  model: EvalStepChartModel,
+  slot: EvalStepChartSlot,
+  compareMode: boolean
+): EvalStepHoverTooltipSummary | null {
+  if (slot.bars.length === 0) return null
+  if (!compareMode) {
+    const bar = slot.bars[0]!
+    const header = `Step ${bar.stepOrder} · ${bar.stepName}`
+    const items: EvalStepHoverTooltipItem[] = []
+    if (model.metric === 'cost') {
+      if (bar.formattedCost) {
+        items.push({
+          key: 'cost',
+          label: 'cost',
+          valueText: bar.formattedCost,
+        })
+      } else if (bar.hasError) {
+        items.push({
+          key: 'status',
+          label: 'status',
+          color: 'var(--color-error)',
+          valueText: 'failed',
+        })
+      }
+    } else {
+      if (bar.formattedInputTokens) {
+        items.push({
+          key: 'input',
+          label: 'input',
+          valueText: bar.formattedInputTokens,
+        })
+      }
+      if (bar.formattedOutputTokens) {
+        items.push({
+          key: 'output',
+          label: 'output',
+          valueText: bar.formattedOutputTokens,
+        })
+      }
+      if (bar.formattedTotalTokens) {
+        items.push({
+          key: 'total',
+          label: 'total',
+          valueText: bar.formattedTotalTokens,
+        })
+      } else if (bar.hasError) {
+        items.push({
+          key: 'status',
+          label: 'status',
+          color: 'var(--color-error)',
+          valueText: 'failed',
+        })
+      }
+    }
+    if (items.length === 0) return null
+    return { header, items }
+  }
+
+  let commonName: string | null = null
+  let namesSame = true
+  const items: EvalStepHoverTooltipItem[] = []
+  for (const bar of slot.bars) {
+    if (commonName === null) commonName = bar.stepName
+    else if (commonName !== bar.stepName) namesSame = false
+    const rawVal =
+      model.metric === 'cost'
+        ? bar.formattedCost
+        : formatCompareStepTokensSummary(bar)
+    const valText = rawVal
+      ? bar.hasError
+        ? `${rawVal} · failed`
+        : rawVal
+      : bar.hasError
+        ? 'failed'
+        : ''
+    if (!valText) continue
+    items.push({
+      key: bar.groupKey,
+      label: bar.seriesLabel,
+      color: bar.groupColor,
+      valueText: valText,
+    })
+  }
+  if (items.length === 0) return null
+  const header =
+    namesSame && commonName
+      ? `Step ${slot.stepOrder} · ${commonName}`
+      : `Step ${slot.stepOrder}`
+  return { header, items }
 }
 
 function hasStepCost(step: EvalStep): step is EvalStep & { cost: number } {
@@ -113,78 +257,38 @@ function hasStepBigInt(value: bigint | null | undefined): value is bigint {
   return value !== null && value !== undefined
 }
 
-function metricStepValue(
-  step: EvalStep,
-  metric: EvalStepChartMetric
-): number | null {
-  switch (metric) {
-    case 'total':
-      return hasStepBigInt(step.totalTokens) ? Number(step.totalTokens) : null
-    case 'input':
-      return hasStepBigInt(step.inputTokens) ? Number(step.inputTokens) : null
-    case 'output':
-      return hasStepBigInt(step.outputTokens) ? Number(step.outputTokens) : null
-    case 'cost':
-      return hasStepCost(step) ? step.cost : null
+function stepTokenTotals(step: EvalStep): StepTokenTotals {
+  const input = hasStepBigInt(step.inputTokens)
+    ? Number(step.inputTokens)
+    : null
+  const output = hasStepBigInt(step.outputTokens)
+    ? Number(step.outputTokens)
+    : null
+  const rawTotal = hasStepBigInt(step.totalTokens)
+    ? Number(step.totalTokens)
+    : null
+  if (rawTotal !== null) {
+    return {
+      total: rawTotal,
+      input,
+      output,
+      effectiveTotalBigInt: step.totalTokens,
+    }
   }
+  if (input !== null || output !== null) {
+    const combined = (step.inputTokens ?? 0n) + (step.outputTokens ?? 0n)
+    return {
+      total: Number(combined),
+      input,
+      output,
+      effectiveTotalBigInt: combined,
+    }
+  }
+  return { total: null, input: null, output: null, effectiveTotalBigInt: null }
 }
 
 function formatNullableBigInt(value: bigint | null | undefined): string {
   return hasStepBigInt(value) ? value.toLocaleString() : ''
-}
-
-function formatPointMetricValue(
-  metric: EvalStepChartMetric,
-  formattedTotalTokens: string,
-  formattedInputTokens: string,
-  formattedOutputTokens: string,
-  formattedCost: string
-): string {
-  switch (metric) {
-    case 'total':
-      return formattedTotalTokens
-    case 'input':
-      return formattedInputTokens
-    case 'output':
-      return formattedOutputTokens
-    case 'cost':
-      return formattedCost
-  }
-}
-
-export function detectStepChartAvailability(
-  groups: readonly EvalStepChartGroupInput[]
-): EvalStepChartAvailability {
-  let hasTotal = false
-  let hasInput = false
-  let hasOutput = false
-  let hasCost = false
-
-  for (const group of groups) {
-    for (const step of group.steps) {
-      if (!hasTotal && hasStepBigInt(step.totalTokens)) hasTotal = true
-      if (!hasInput && hasStepBigInt(step.inputTokens)) hasInput = true
-      if (!hasOutput && hasStepBigInt(step.outputTokens)) hasOutput = true
-      if (!hasCost && hasStepCost(step)) hasCost = true
-      if (hasTotal && hasInput && hasOutput && hasCost) break
-    }
-    if (hasTotal && hasInput && hasOutput && hasCost) break
-  }
-
-  const availableMetrics: EvalStepChartMetric[] = []
-  if (hasTotal) availableMetrics.push('total')
-  if (hasInput) availableMetrics.push('input')
-  if (hasOutput) availableMetrics.push('output')
-  if (hasCost) availableMetrics.push('cost')
-
-  return {
-    hasTotal,
-    hasInput,
-    hasOutput,
-    hasCost,
-    availableMetrics,
-    hasAnyData: availableMetrics.length > 0,
-  }
 }
 
 function resolveGroupsCurrencyMode(
@@ -211,28 +315,66 @@ function formatSeriesLabel(group: EvalStepChartGroupInput): string {
   return group.isBase ? `${group.name} · base` : group.name
 }
 
-export function buildStepChartTicks(maxStepCount: number): number[] {
-  if (maxStepCount <= 1) return [1]
-  const raw = scaleLinear()
-    .domain([1, maxStepCount])
-    .ticks(Math.min(maxStepCount, 5))
-  const out: number[] = []
-  const seen = new Set<number>()
-  for (const value of raw) {
-    if (
-      Number.isInteger(value) &&
-      value >= 1 &&
-      value <= maxStepCount &&
-      !seen.has(value)
-    ) {
-      seen.add(value)
-      out.push(value)
+export function detectStepChartAvailability(
+  groups: readonly EvalStepChartGroupInput[]
+): EvalStepChartAvailability {
+  let hasTokens = false
+  let hasCost = false
+  let hasFailedSteps = false
+  let hasPositiveTokens = false
+  let hasPositiveCost = false
+
+  for (const group of groups) {
+    if ((group.errorCount ?? 0) > 0) {
+      hasFailedSteps = true
+    }
+    for (const step of group.steps) {
+      if (isEvalStepFailed(step)) hasFailedSteps = true
+      const tokens = stepTokenTotals(step)
+      if (tokens.total !== null) {
+        hasTokens = true
+        if (tokens.total > 0) hasPositiveTokens = true
+      }
+      if (hasStepCost(step)) {
+        hasCost = true
+        if (step.cost > 0) hasPositiveCost = true
+      }
     }
   }
-  if (out.length === 0) {
-    return [1, maxStepCount]
+
+  const availableMetrics: EvalStepChartMetric[] = []
+  if (hasTokens) availableMetrics.push('tokens')
+  if (hasCost) availableMetrics.push('cost')
+
+  return {
+    hasTokens,
+    hasCost,
+    hasFailedSteps,
+    availableMetrics,
+    hasAnyData: hasPositiveTokens || hasPositiveCost,
   }
-  return out
+}
+
+export function buildStepBandTicks(maxStepCount: number): string[] {
+  if (maxStepCount <= 0) return []
+  if (maxStepCount === 1) return ['1']
+  if (maxStepCount <= 5) {
+    const small: string[] = []
+    for (let step = 1; step <= maxStepCount; step++) {
+      small.push(String(step))
+    }
+    return small
+  }
+  const ticks: number[] = []
+  for (let step = 1; step <= maxStepCount; step += 3) {
+    if (step === maxStepCount || maxStepCount - step >= 2) {
+      ticks.push(step)
+    }
+  }
+  if (ticks[ticks.length - 1] !== maxStepCount) {
+    ticks.push(maxStepCount)
+  }
+  return ticks.map(String)
 }
 
 function formatCompactScaled(scaled: number, maxDecimals: number): string {
@@ -254,121 +396,264 @@ export function formatStepAxisTokens(value: number): string {
   return `${formatCompactScaled(value / 1_000_000, 2)}M`
 }
 
+type StepBarDimensions = {
+  readonly barWidth: number
+  readonly gap: number
+}
+
+function stepBarDimensions(
+  bandwidth: number,
+  groupCount: number
+): StepBarDimensions {
+  if (groupCount <= 1) {
+    const usable = bandwidth * 0.62
+    return {
+      barWidth: Math.min(
+        MAX_SINGLE_STEP_BAR_WIDTH_PX,
+        Math.max(MIN_SINGLE_STEP_BAR_WIDTH_PX, usable)
+      ),
+      gap: 0,
+    }
+  }
+  const gap = COMPARE_BAR_GAP_PX
+  if (groupCount === 2) {
+    const clusterBudget = bandwidth * 0.88
+    const perGroup = (clusterBudget - gap) / 2
+    return {
+      barWidth: Math.min(
+        MAX_COMPARE_DUO_BAR_WIDTH_PX,
+        Math.max(MIN_COMPARE_DUO_STEP_BAR_WIDTH_PX, perGroup)
+      ),
+      gap,
+    }
+  }
+  const perGroup = (bandwidth - gap * (groupCount - 1)) / groupCount
+  return {
+    barWidth: Math.min(
+      MAX_COMPARE_MULTI_BAR_WIDTH_PX,
+      Math.max(MIN_COMPARE_MULTI_STEP_BAR_WIDTH_PX, perGroup)
+    ),
+    gap,
+  }
+}
+
+export function slotVisibleBars(
+  slot: EvalStepChartSlot
+): readonly EvalStepChartBar[] {
+  return slot.bars
+    .filter(bar => (bar.value !== null && bar.value > 0) || bar.hasError)
+    .sort((a, b) => a.groupIndex - b.groupIndex)
+}
+
+export function computeStepSlotClusterLayout(
+  bandX: number,
+  bandwidth: number,
+  groupCount: number,
+  visibleCount: number = groupCount
+): StepSlotClusterLayout {
+  const { barWidth, gap } = stepBarDimensions(bandwidth, groupCount)
+  const count = Math.max(1, visibleCount)
+  const clusterWidth =
+    visibleCount <= 0 ? barWidth : count * barWidth + (count - 1) * gap
+  return {
+    clusterX: bandX + (bandwidth - clusterWidth) / 2,
+    clusterWidth,
+    barWidth,
+    gap,
+  }
+}
+
+export function computeStepSlotVisibleBarsGeometry(
+  slot: EvalStepChartSlot,
+  bandX: number,
+  bandwidth: number,
+  groupCount: number
+): StepSlotVisibleBarsGeometry {
+  const visible = slotVisibleBars(slot)
+  if (groupCount <= 1) {
+    const cluster = computeStepSlotClusterLayout(bandX, bandwidth, 1, 1)
+    const bars = visible.map(bar => ({
+      bar,
+      x: cluster.clusterX,
+      width: cluster.barWidth,
+    }))
+    return { cluster, bars }
+  }
+  const cluster = computeStepSlotClusterLayout(
+    bandX,
+    bandwidth,
+    groupCount,
+    groupCount
+  )
+  const bars = visible.map(bar => {
+    const geom = computeStepSlotBarGeometry(
+      bandX,
+      bandwidth,
+      bar.groupIndex,
+      groupCount
+    )
+    return {
+      bar,
+      x: geom.x,
+      width: geom.width,
+    }
+  })
+  return { cluster, bars }
+}
+
+export function computeStepSlotBarGeometry(
+  bandX: number,
+  bandwidth: number,
+  groupIndex: number,
+  groupCount: number
+): StepSlotBarGeometry {
+  const layout = computeStepSlotClusterLayout(
+    bandX,
+    bandwidth,
+    groupCount,
+    groupCount
+  )
+  return {
+    x: layout.clusterX + groupIndex * (layout.barWidth + layout.gap),
+    width: layout.barWidth,
+  }
+}
+
+export function resolveGroupBarAtPointer(
+  slot: EvalStepChartSlot,
+  plotX: number,
+  bandX: number,
+  bandwidth: number,
+  groupCount: number
+): EvalStepChartBar | null {
+  const visible = computeStepSlotVisibleBarsGeometry(
+    slot,
+    bandX,
+    bandwidth,
+    groupCount
+  ).bars
+  if (visible.length === 0) return null
+  if (visible.length === 1 || groupCount <= 1) return visible[0]!.bar
+  let bestBar = visible[0]!.bar
+  let bestDist = Infinity
+  for (const placed of visible) {
+    const center = placed.x + placed.width / 2
+    const dist = Math.abs(plotX - center)
+    if (dist < bestDist) {
+      bestDist = dist
+      bestBar = placed.bar
+    }
+  }
+  return bestBar
+}
+
 export function buildEvalStepChartModel(
   groups: readonly EvalStepChartGroupInput[],
   requestedMetric: EvalStepChartMetric
 ): EvalStepChartModel {
   const availability = detectStepChartAvailability(groups)
   const effectiveMetric: EvalStepChartMetric =
-    availability.availableMetrics.includes(requestedMetric)
-      ? requestedMetric
-      : (availability.availableMetrics[0] ?? 'total')
+    requestedMetric === 'cost' && availability.hasCost
+      ? 'cost'
+      : availability.hasTokens
+        ? 'tokens'
+        : availability.hasCost
+          ? 'cost'
+          : 'tokens'
 
-  const currencyMode = resolveGroupsCurrencyMode(groups)
-  const mode: 'area' | 'multi-line' =
-    groups.length === 1 ? 'area' : 'multi-line'
+  const showMetricToggle = availability.hasTokens && availability.hasCost
 
-  let maxStepCount = 1
+  let maxStepCount = 0
   for (const group of groups) {
     if (group.steps.length > maxStepCount) {
       maxStepCount = group.steps.length
     }
   }
 
-  const builtSeries: EvalStepChartSeries[] = []
-  let maxOrderObserved = 1
+  const currencyMode = resolveGroupsCurrencyMode(groups)
+  const slots: EvalStepChartSlot[] = []
+  const slotByKey = new Map<string, EvalStepChartSlot>()
+  let hasPositiveMetric = false
 
-  for (const group of groups) {
-    const label = formatSeriesLabel(group)
-    const points: EvalStepChartPoint[] = []
+  for (let idx = 0; idx < maxStepCount; idx++) {
+    const stepOrder = idx + 1
+    const key = String(stepOrder)
+    const bars: EvalStepChartBar[] = []
+    let maxValue = 0
 
-    for (let idx = 0; idx < group.steps.length; idx++) {
-      const step = group.steps[idx]!
-      const value = metricStepValue(step, effectiveMetric)
-      if (value === null) continue
+    for (let gIdx = 0; gIdx < groups.length; gIdx++) {
+      const group = groups[gIdx]!
+      const step = group.steps[idx]
+      if (!step) continue
 
-      const stepOrder = idx + 1
-      if (stepOrder > maxOrderObserved) maxOrderObserved = stepOrder
-
+      const hasError = isEvalStepFailed(step)
+      const tokens = stepTokenTotals(step)
       const stepCost = hasStepCost(step) ? step.cost : null
-      const stepCurr = step.costCurrency?.trim() || group.currency
+      const stepCurr =
+        step.costCurrency?.trim() || group.currency?.trim() || null
+      const value = effectiveMetric === 'cost' ? stepCost : tokens.total
+      if (value !== null && value > 0) {
+        hasPositiveMetric = true
+        if (value > maxValue) maxValue = value
+      }
 
-      const formattedTotalTokens = formatNullableBigInt(step.totalTokens)
       const formattedInputTokens = formatNullableBigInt(step.inputTokens)
       const formattedOutputTokens = formatNullableBigInt(step.outputTokens)
-      const formattedCacheTokens = formatNullableBigInt(step.cacheTokens)
-      const formattedReasoningTokens = formatNullableBigInt(
-        step.reasoningTokens
+      const formattedTotalTokens = formatNullableBigInt(
+        tokens.effectiveTotalBigInt
       )
       const formattedCost =
         stepCost !== null
           ? formatEvalCost(stepCost, stepCurr, currencyMode)
           : ''
-      const formattedValue = formatPointMetricValue(
-        effectiveMetric,
-        formattedTotalTokens,
-        formattedInputTokens,
-        formattedOutputTokens,
-        formattedCost
-      )
 
-      points.push({
+      const formattedValue =
+        effectiveMetric === 'cost' ? formattedCost : formattedTotalTokens
+
+      bars.push({
         groupKey: group.groupKey,
+        groupIndex: gIdx,
         runID: group.runID,
         caseID: group.caseID,
         resultID: group.resultID ?? null,
-        seriesLabel: label,
-        color: group.color,
+        seriesLabel: formatSeriesLabel(group),
+        rawName: group.name,
+        modelLabel: group.modelLabel?.trim() || null,
+        isBase: group.isBase,
+        groupColor: group.color,
         stepID: step.id,
         stepIndex: idx,
         stepOrder,
         stepName: stepDisplayName(step),
         kind: step.kind?.trim() ?? '',
-        hasError: isEvalStepFailed(step),
+        hasError,
         value,
-        rawTotalTokens: step.totalTokens ?? null,
+        inputTokens: tokens.input,
+        outputTokens: tokens.output,
+        totalTokens: tokens.total,
         rawInputTokens: step.inputTokens ?? null,
         rawOutputTokens: step.outputTokens ?? null,
-        rawCacheTokens: step.cacheTokens ?? null,
-        rawReasoningTokens: step.reasoningTokens ?? null,
+        rawTotalTokens: tokens.effectiveTotalBigInt,
         cost: stepCost,
         costCurrency: stepCurr,
         formattedValue,
-        formattedTotalTokens,
         formattedInputTokens,
         formattedOutputTokens,
-        formattedCacheTokens,
-        formattedReasoningTokens,
+        formattedTotalTokens,
         formattedCost,
       })
     }
 
-    const lastPoint = points[points.length - 1]
-    const endValueText = lastPoint
-      ? effectiveMetric === 'cost'
-        ? lastPoint.formattedCost
-        : formatStepAxisTokens(lastPoint.value)
-      : ''
-
-    builtSeries.push({
-      groupKey: group.groupKey,
-      runID: group.runID,
-      caseID: group.caseID,
-      resultID: group.resultID ?? null,
-      label,
-      rawName: group.name,
-      modelLabel: group.modelLabel?.trim() || null,
-      isBase: group.isBase,
-      color: group.color,
-      currency: group.currency,
-      endValueText,
-      points,
-    })
+    const slot: EvalStepChartSlot = {
+      key,
+      stepIndex: idx,
+      stepOrder,
+      maxValue,
+      bars,
+    }
+    slots.push(slot)
+    slotByKey.set(key, slot)
   }
-
-  const effectiveMaxStep = Math.max(maxStepCount, maxOrderObserved)
-  const xDomain: readonly [number, number] =
-    effectiveMaxStep <= 1 ? [0.5, 1.5] : [1, effectiveMaxStep]
 
   const yAxisLabel =
     effectiveMetric === 'cost'
@@ -378,55 +663,20 @@ export function buildEvalStepChartModel(
       : 'tokens'
 
   return {
-    mode,
     metric: effectiveMetric,
-    availability,
-    availableMetrics: availability.availableMetrics,
-    hasAnyData: availability.hasAnyData,
-    maxStepCount: effectiveMaxStep,
-    xDomain,
+    hasTokens: availability.hasTokens,
+    hasCost: availability.hasCost,
+    showMetricToggle,
+    hasFailedSteps: availability.hasFailedSteps,
+    hasPositiveMetric,
+    hasChartContent:
+      maxStepCount > 0 &&
+      (availability.hasAnyData || availability.hasFailedSteps),
+    maxStepCount,
+    xTickKeys: buildStepBandTicks(maxStepCount),
     yAxisLabel,
     currencyMode,
-    series: builtSeries,
-    areaData: builtSeries[0]?.points ?? [],
+    slots,
+    slotByKey,
   }
-}
-
-export type EvalStepPointHit = {
-  readonly point: EvalStepChartPoint
-  readonly distance: number
-}
-
-export function nearestStepChartPointAtPointer(
-  seriesList: readonly EvalStepChartSeries[],
-  pointerX: number,
-  pointerY: number,
-  xScale: (x: number) => number,
-  yScale: (y: number) => number,
-  preferredGroupKey?: string
-): EvalStepPointHit | null {
-  let best: EvalStepPointHit | null = null
-  for (const series of seriesList) {
-    if (preferredGroupKey && series.groupKey !== preferredGroupKey) continue
-    for (const point of series.points) {
-      const dist = Math.hypot(
-        xScale(point.stepOrder) - pointerX,
-        yScale(point.value) - pointerY
-      )
-      if (!Number.isFinite(dist)) continue
-      if (best === null || dist < best.distance) {
-        best = { point, distance: dist }
-      }
-    }
-  }
-  if (best === null && preferredGroupKey) {
-    return nearestStepChartPointAtPointer(
-      seriesList,
-      pointerX,
-      pointerY,
-      xScale,
-      yScale
-    )
-  }
-  return best
 }

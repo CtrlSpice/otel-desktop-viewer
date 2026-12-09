@@ -1057,3 +1057,151 @@ func TestGetRunViewGradePassedBoolean(t *testing.T) {
 		return nil
 	}))
 }
+
+func TestStepTreeRecursiveCTEEdgeCasesAcrossReads(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	st, err := store.NewStore(ctx, "", zap.NewNop())
+	require.NoError(t, err)
+	defer st.Close()
+
+	// Exercise self-links, external orphans, descendants under orphans, cross-result isolation,
+	// legacy un-normalized source_step_id parent pointers, and cyclic parent_step_id salvage.
+	batch := evals.ExperimentBatch{
+		Evaluation:        "step-tree-edge-cases",
+		Name:              "cte-edge-cases",
+		Source:            "harbor",
+		SourceEvalID:      ptr("cte-edge-1"),
+		ObservedTimestamp: 1_700_000_400_000_000_000,
+		Results: []evals.ResultInput{
+			{
+				Case:           evals.CaseInput{SourceCaseID: ptr("tree-case"), Ordinal: ptr(uint64(0))},
+				SourceResultID: ptr("res-tree"),
+				Steps: []evals.StepInput{
+					{SourceStepID: ptr("self-step"), ParentStepID: ptr("self-step"), Ordinal: ptr(uint64(0)), Kind: ptr("tool"), Name: ptr("self_linked")},
+					{SourceStepID: ptr("orphan-root"), ParentStepID: ptr("missing-external-parent"), Ordinal: ptr(uint64(1)), Kind: ptr("model"), Name: ptr("orphan_parent")},
+					{SourceStepID: ptr("orphan-child"), ParentStepID: ptr("orphan-root"), Ordinal: ptr(uint64(2)), Kind: ptr("tool"), Name: ptr("under_orphan")},
+					{SourceStepID: ptr("cyc-a"), ParentStepID: ptr("cyc-c"), Ordinal: ptr(uint64(3)), Kind: ptr("tool"), Name: ptr("cycle_a")},
+					{SourceStepID: ptr("cyc-b"), ParentStepID: ptr("cyc-a"), Ordinal: ptr(uint64(4)), Kind: ptr("tool"), Name: ptr("cycle_b")},
+					{SourceStepID: ptr("cyc-c"), ParentStepID: ptr("cyc-b"), Ordinal: ptr(uint64(5)), Kind: ptr("tool"), Name: ptr("cycle_c")},
+					{SourceStepID: ptr("normal-root"), Ordinal: ptr(uint64(6)), Kind: ptr("model"), Name: ptr("normal_root")},
+					{SourceStepID: ptr("normal-child"), ParentStepID: ptr("normal-root"), Ordinal: ptr(uint64(7)), Kind: ptr("tool"), Name: ptr("normal_child")},
+				},
+			},
+			{
+				Case:           evals.CaseInput{SourceCaseID: ptr("isolated-case"), Ordinal: ptr(uint64(1))},
+				SourceResultID: ptr("res-other"),
+				Steps: []evals.StepInput{
+					// Points to source_step_id belonging to res-tree, NOT res-other -> treated as orphan at depth 0.
+					{SourceStepID: ptr("other-step"), ParentStepID: ptr("normal-root"), Ordinal: ptr(uint64(0)), Kind: ptr("tool"), Name: ptr("cross_result_orphan")},
+				},
+			},
+		},
+	}
+
+	out, err := evals.IngestExperiment(ctx, st, batch, nil)
+	require.NoError(t, err)
+	runID := ingest.FormatUUID(out.ExperimentID)
+
+	// Rewrite normal-child in DuckDB to store an un-normalized source_step_id string in parent_step_id
+	// to verify the SQL CTE resolves legacy un-normalized parent pointers cleanly as well.
+	require.NoError(t, st.WithDBWrite(func(db *sql.DB) error {
+		_, uErr := db.ExecContext(ctx, `
+			update eval_step_rows
+			set parent_step_id = 'normal-root'
+			where experiment_id = $1::uuid and source_step_id = 'normal-child'
+		`, runID)
+		return uErr
+	}))
+
+	detail, err := evals.GetRun(ctx, st, runID)
+	require.NoError(t, err)
+	require.Len(t, detail.Cases, 2)
+
+	resTreeSteps := detail.Cases[0].Results[0].Steps
+	require.Len(t, resTreeSteps, 8, "cyclic steps must be salvaged and zero steps dropped")
+
+	// Normal roots and orphans sort first in DFS order (self-step, orphan-root -> orphan-child, normal-root -> normal-child),
+	// followed by salvaged cycle (cyc-a -> cyc-b -> cyc-c).
+	wantOrder := []struct {
+		src        string
+		depth      int
+		childCount int
+	}{
+		{"self-step", 0, 0},
+		{"orphan-root", 0, 1},
+		{"orphan-child", 1, 0},
+		{"normal-root", 0, 1},
+		{"normal-child", 1, 0},
+		{"cyc-a", 0, 1},
+		{"cyc-b", 1, 1},
+		{"cyc-c", 2, 0},
+	}
+	for i, w := range wantOrder {
+		assert.Equal(t, w.src, *resTreeSteps[i].SourceStepID, "index %d sourceStepID", i)
+		assert.Equal(t, w.depth, resTreeSteps[i].Depth, "index %d depth", i)
+		assert.Equal(t, w.childCount, resTreeSteps[i].ChildCount, "index %d childCount", i)
+	}
+	assert.Nil(t, resTreeSteps[0].ParentStepID, "self-parenting must normalize to NULL")
+	require.NotNil(t, resTreeSteps[1].ParentStepID)
+	assert.Equal(t, "missing-external-parent", *resTreeSteps[1].ParentStepID, "orphan parent ID stays inspectable while depth=0")
+	require.NotNil(t, resTreeSteps[2].ParentStepID)
+	assert.Equal(t, resTreeSteps[1].ID, *resTreeSteps[2].ParentStepID)
+	require.NotNil(t, resTreeSteps[4].ParentStepID)
+	assert.Equal(t, resTreeSteps[3].ID, *resTreeSteps[4].ParentStepID, "legacy source_step_id parent resolves to canonical UUID")
+
+	// Verify cross-result orphan stays depth 0 and preserves raw ref.
+	otherSteps := detail.Cases[1].Results[0].Steps
+	require.Len(t, otherSteps, 1)
+	assert.Equal(t, 0, otherSteps[0].Depth)
+	assert.Equal(t, 0, otherSteps[0].ChildCount)
+	require.NotNil(t, otherSteps[0].ParentStepID)
+	assert.Equal(t, "normal-root", *otherSteps[0].ParentStepID)
+
+	// Verify GetCaseArrow types/values and GetCaseJSON + GetStepJSON parity.
+	require.NoError(t, st.WithDBRead(func(db *sql.DB) error {
+		caseArrow, aErr := evals.GetCaseArrow(ctx, db, []string{runID}, "tree-case")
+		require.NoError(t, aErr)
+		defer caseArrow.Close()
+		rec := readArrowSingleBatch(t, caseArrow)
+		stepsCol := rec.Column(rec.Schema().FieldIndices("steps")[0]).(*array.List).ListValues().(*array.Struct)
+		stType := stepsCol.DataType().(*arrow.StructType)
+		idIdx := stType.FieldIndices("id")[0]
+		parentIdx := stType.FieldIndices("parentStepID")[0]
+		depthIdx := stType.FieldIndices("depth")[0]
+		childCountIdx := stType.FieldIndices("childCount")[0]
+
+		idArr := stepsCol.Field(idIdx).(*array.String)
+		parentArr := stepsCol.Field(parentIdx).(*array.String)
+		depthArr := stepsCol.Field(depthIdx).(*array.Uint32)
+		childCountArr := stepsCol.Field(childCountIdx).(*array.Int64)
+
+		require.Equal(t, len(resTreeSteps), stepsCol.Len())
+		for i, expected := range resTreeSteps {
+			assert.Equal(t, expected.ID, idArr.Value(i))
+			if expected.ParentStepID == nil {
+				assert.True(t, parentArr.IsNull(i), "row %d parentStepID should be null", i)
+			} else {
+				require.False(t, parentArr.IsNull(i), "row %d parentStepID should be non-null", i)
+				assert.Equal(t, *expected.ParentStepID, parentArr.Value(i))
+			}
+			assert.Equal(t, uint32(expected.Depth), depthArr.Value(i))
+			assert.Equal(t, int64(expected.ChildCount), childCountArr.Value(i))
+		}
+
+		// Legacy un-normalized normal-child GetStepJSON must also resolve parentStepID to normal-root's UUID.
+		stepJSON, sErr := evals.GetStepJSON(ctx, db, runID, resTreeSteps[4].ID)
+		require.NoError(t, sErr)
+		var stepDoc map[string]any
+		require.NoError(t, json.Unmarshal(stepJSON, &stepDoc))
+		assert.Equal(t, resTreeSteps[3].ID, stepDoc["parentStepID"])
+
+		// Self-step GetStepJSON must normalize self-link to null.
+		selfJSON, sjErr := evals.GetStepJSON(ctx, db, runID, resTreeSteps[0].ID)
+		require.NoError(t, sjErr)
+		var selfDoc map[string]any
+		require.NoError(t, json.Unmarshal(selfJSON, &selfDoc))
+		assert.Nil(t, selfDoc["parentStepID"])
+		return nil
+	}))
+}

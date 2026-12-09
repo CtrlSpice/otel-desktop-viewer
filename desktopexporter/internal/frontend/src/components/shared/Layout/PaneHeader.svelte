@@ -112,6 +112,8 @@
     title: string
     /** Optional content rendered directly after the title without a forced separator dot. */
     titleTrailing?: Snippet
+    /** Optional action rendered directly beside the title row, outside title clipping. */
+    titleAction?: Snippet
     /** Optional full-width second row rendered inside the header pill. */
     subrow?: Snippet
     /** Optional service name shown as "(service)" after the title. */
@@ -414,6 +416,11 @@
           {@render badgeBlock(props.badges, props.badge)}
         {/if}
       </div>
+      {#if props.mode === 'title' && props.titleAction}
+        <div class="header-controls pane-header__title-action">
+          {@render props.titleAction()}
+        </div>
+      {/if}
     </div>
     {#if props.mode === 'title-tabs'}
       {@render metaRow(false)}
@@ -569,7 +576,11 @@
   }
 
   .pane-header__title-row {
-    @apply flex min-w-0 flex-1 flex-nowrap items-center gap-2 overflow-hidden;
+    @apply flex min-w-0 flex-initial flex-nowrap items-center gap-2 overflow-hidden;
+  }
+
+  .pane-header__title-action {
+    @apply flex shrink-0 items-center;
   }
 
   .pane-header__title {

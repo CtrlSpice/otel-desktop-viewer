@@ -216,6 +216,8 @@ describe('arrow-evals decoders', () => {
           caseID: 'case-1',
           ordinal: 0,
           parentStepID: 'parent-0',
+          depth: 1,
+          childCount: 2,
           kind: 'tool',
           name: 'search_traces',
           status: 'ok',
@@ -266,6 +268,8 @@ describe('arrow-evals decoders', () => {
     expect(detail.cases[0]!.results[0]!.steps[0]).toMatchObject({
       id: 'step-1',
       parentStepID: 'parent-0',
+      depth: 1,
+      childCount: 2,
       name: 'search_traces',
       errorMessage: null,
       input: null,
@@ -341,10 +345,24 @@ describe('arrow-evals decoders', () => {
       steps: [
         {
           runID: 'run-a',
-          id: 'st-a',
+          id: 'st-0',
           resultID: 'res-a',
           caseID: 'case-1',
           ordinal: 0,
+          parentStepID: null,
+          kind: 'model',
+          name: 'claude-sonnet',
+          status: 'ok',
+          hasError: false,
+          toolCallCount: 1,
+        },
+        {
+          runID: 'run-a',
+          id: 'st-a',
+          resultID: 'res-a',
+          caseID: 'case-1',
+          ordinal: 1,
+          parentStepID: 'st-0',
           kind: 'tool',
           name: 'query_logs',
           status: 'error',
@@ -376,9 +394,19 @@ describe('arrow-evals decoders', () => {
     expect(runACase.results[0]!.grades[0]!.explanation).toBe(
       'Identified DB pool exhaustion.'
     )
-    expect(runACase.results[0]!.steps[0]!.errorMessage).toBe(
-      'log query timed out'
-    )
+    expect(runACase.results[0]!.steps[0]).toMatchObject({
+      id: 'st-0',
+      parentStepID: null,
+      depth: 0,
+      childCount: 1,
+    })
+    expect(runACase.results[0]!.steps[1]).toMatchObject({
+      id: 'st-a',
+      parentStepID: 'st-0',
+      depth: 1,
+      childCount: 0,
+      errorMessage: 'log query timed out',
+    })
 
     const stepTable = evalStepDetailTable({
       id: 'st-a',
@@ -387,6 +415,8 @@ describe('arrow-evals decoders', () => {
       resultID: 'res-a',
       ordinal: 1,
       parentStepID: 'st-0',
+      depth: 1,
+      childCount: 0,
       kind: 'tool',
       name: 'query_logs',
       status: 'error',
@@ -410,6 +440,8 @@ describe('arrow-evals decoders', () => {
     expect(decodedStep.step).toMatchObject({
       id: 'st-a',
       parentStepID: 'st-0',
+      depth: 1,
+      childCount: 0,
       errorMessage: 'log query timed out',
       cacheTokens: 30n,
       reasoningTokens: 15n,

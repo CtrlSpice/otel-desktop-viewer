@@ -287,15 +287,16 @@ func (e errReader) Read([]byte) (int, error) { return 0, e.err }
 
 // HarborTrialFiles holds the raw decoded contents read from one Harbor trial folder.
 type HarborTrialFiles struct {
-	DirName        string
-	RelPath        string
-	ObservedNanos  uint64
-	Config         Value
-	Result         Value
-	Trajectory     Value
-	RewardJSON     Value
-	RewardText     *string
-	RowDecodeError error
+	DirName              string
+	RelPath              string
+	ObservedNanos        uint64
+	Config               Value
+	Result               Value
+	Trajectory           Value
+	SubagentTrajectories map[string]Value
+	RewardJSON           Value
+	RewardText           *string
+	RowDecodeError       error
 }
 
 // HarborJobBundle holds the raw decoded contents of a Harbor single-trial or multi-trial folder.
@@ -1094,6 +1095,7 @@ func loadHarborTrialFilesBounded(ctx context.Context, fullDir, relDir, dirName s
 		trial.RowDecodeError = fmt.Errorf("%s/result.json: %w", relDir, err)
 		return trial, rawTotal, decTotal, nil
 	}
+	var trajCandidateDir string
 	for _, trajCandidate := range []string{"trajectory.json", "agent/trajectory.json", "trajectories/trajectory.json"} {
 		if entries[trajCandidate] {
 			if trial.Trajectory, err = readOptJSON(trajCandidate); err != nil {
@@ -1103,7 +1105,21 @@ func loadHarborTrialFilesBounded(ctx context.Context, fullDir, relDir, dirName s
 				trial.RowDecodeError = fmt.Errorf("%s/%s: %w", relDir, trajCandidate, err)
 				return trial, rawTotal, decTotal, nil
 			}
+			trajCandidateDir = path.Dir(trajCandidate)
 			break
+		}
+	}
+	if trial.Trajectory.IsRecorded() {
+		subTrajs, subErr := loadHarborSubagentTrajectories(ctx, fullDir, trajCandidateDir, trial.Trajectory, &rawTotal, &decTotal, tracker)
+		if subErr != nil {
+			if errors.Is(subErr, errHarborBudgetExceeded) {
+				return HarborTrialFiles{}, 0, 0, subErr
+			}
+			trial.RowDecodeError = fmt.Errorf("%s subagent trajectory: %w", relDir, subErr)
+			return trial, rawTotal, decTotal, nil
+		}
+		if len(subTrajs) > 0 {
+			trial.SubagentTrajectories = subTrajs
 		}
 	}
 	for _, rewJSON := range []string{"verifier/reward.json", "reward.json"} {
@@ -1138,6 +1154,159 @@ func loadHarborTrialFilesBounded(ctx context.Context, fullDir, relDir, dirName s
 		}
 	}
 	return trial, rawTotal, decTotal, nil
+}
+
+const maxHarborSubagentLoadDepth = 8
+
+func collectATIFSubagentTrajectoryPaths(v Value) []string {
+	var out []string
+	var walk func(cur Value)
+	walk = func(cur Value) {
+		switch cur.Kind() {
+		case KindMap:
+			m, _ := cur.AsMap()
+			if ref, ok := m["subagent_trajectory_ref"]; ok {
+				appendRef := func(item Value) {
+					if p := OptString(item.Field("trajectory_path", "path")); p != nil {
+						out = append(out, *p)
+					}
+				}
+				switch ref.Kind() {
+				case KindMap:
+					appendRef(ref)
+				case KindArray:
+					if items, ok := ref.AsArray(); ok {
+						for _, item := range items {
+							appendRef(item)
+						}
+					}
+				}
+			}
+			for _, child := range m {
+				walk(child)
+			}
+		case KindArray:
+			items, _ := cur.AsArray()
+			for _, item := range items {
+				walk(item)
+			}
+		}
+	}
+	walk(v)
+	return out
+}
+
+func sanitizeHarborSubagentRelPath(raw string) (string, bool) {
+	slashed := strings.TrimSpace(strings.ReplaceAll(raw, "\\", "/"))
+	if slashed == "" || strings.HasPrefix(slashed, "/") || filepath.IsAbs(raw) {
+		return "", false
+	}
+	cleaned := path.Clean(slashed)
+	if cleaned == "." || cleaned == ".." || strings.HasPrefix(cleaned, "../") || strings.HasPrefix(cleaned, "/") {
+		return "", false
+	}
+	for _, seg := range strings.Split(cleaned, "/") {
+		if seg == "" || seg == "." || seg == ".." || strings.HasPrefix(seg, ".") {
+			return "", false
+		}
+	}
+	return cleaned, true
+}
+
+func checkSymlinkFreeSubpath(baseDir, relPath string) (string, os.FileInfo, error) {
+	cur := baseDir
+	parts := strings.Split(relPath, "/")
+	for i, part := range parts {
+		cur = filepath.Join(cur, part)
+		info, err := os.Lstat(cur)
+		if err != nil {
+			return "", nil, err
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			return "", nil, fmt.Errorf("%w: symlink %q is not allowed", ErrInvalidContainer, relPath)
+		}
+		if i < len(parts)-1 && !info.IsDir() {
+			return "", nil, fs.ErrNotExist
+		}
+		if i == len(parts)-1 {
+			if !info.Mode().IsRegular() {
+				return "", nil, fs.ErrNotExist
+			}
+			return cur, info, nil
+		}
+	}
+	return "", nil, fs.ErrNotExist
+}
+
+func loadHarborSubagentTrajectories(
+	ctx context.Context,
+	fullDir string,
+	trajDir string,
+	rootTraj Value,
+	rawTotal *int64,
+	decTotal *int64,
+	tracker *harborReadTracker,
+) (map[string]Value, error) {
+	out := map[string]Value{}
+	visited := map[string]bool{}
+
+	var loadNested func(traj Value, baseSubDir string, depth int) error
+	loadNested = func(traj Value, baseSubDir string, depth int) error {
+		if depth >= maxHarborSubagentLoadDepth {
+			return nil
+		}
+		for _, rawPath := range collectATIFSubagentTrajectoryPaths(traj) {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			cleaned, ok := sanitizeHarborSubagentRelPath(rawPath)
+			if !ok {
+				continue
+			}
+			candidates := []string{cleaned}
+			if baseSubDir != "" && baseSubDir != "." {
+				alt := path.Clean(baseSubDir + "/" + cleaned)
+				if alt != cleaned {
+					candidates = append(candidates, alt)
+				}
+			}
+			for _, cand := range candidates {
+				if visited[cand] {
+					break
+				}
+				fullPath, _, err := checkSymlinkFreeSubpath(fullDir, cand)
+				if err != nil {
+					if errors.Is(err, fs.ErrNotExist) {
+						continue
+					}
+					return err
+				}
+				visited[cand] = true
+				val, _, rawB, decB, readErr := tracker.readJSON(fullPath)
+				if readErr != nil {
+					return readErr
+				}
+				*rawTotal += rawB
+				*decTotal += decB
+				if tracker.limits.maxTrialDecoded > 0 && *decTotal > tracker.limits.maxTrialDecoded {
+					return fmt.Errorf("%w: %w: decoded Harbor trial exceeds %d bytes", ErrInvalidContainer, errHarborBudgetExceeded, tracker.limits.maxTrialDecoded)
+				}
+				out[rawPath] = val
+				out[cleaned] = val
+				out[cand] = val
+				if err := loadNested(val, path.Dir(cand), depth+1); err != nil {
+					return err
+				}
+				break
+			}
+		}
+		return nil
+	}
+
+	if err := loadNested(rootTraj, trajDir, 0); err != nil {
+		return nil, err
+	}
+	return out, nil
 }
 
 func modTimeNanos(t time.Time) uint64 {

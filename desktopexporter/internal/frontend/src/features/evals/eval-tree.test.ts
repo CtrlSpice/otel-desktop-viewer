@@ -32,15 +32,17 @@ import {
 } from './eval-format'
 import {
   buildBarcodeSlots,
-  foldRetryLoops,
+  findClosestVisibleStepID,
   formatStepRangeCell,
-  resultHasRetryLoop,
+  resolveEvalStepTree,
+  stepIconLabel,
 } from './eval-steps'
 import {
+  EMPTY_GRADER_CELL,
   buildEvalColumnCatalog,
   buildEvalTreeRows,
   buildTreeConnectorMeta,
-  caseHasRetryLoop,
+  caseOutcomeDot,
   columnOptionsForPicker,
   computeCaseGraderCell,
   computeEvalRunFooterTotals,
@@ -48,10 +50,11 @@ import {
   computeTreeAriaPositions,
   defaultEvalTreeSort,
   evalTreeRowDotColor,
-  expandableLoopKeys,
   expandableTreeKeys,
   graderHasPassRule,
   isFailedTestCase,
+  parseEvalToggleKey,
+  resultOutcomeDot,
   resolveTreeRowKeyAction,
   sortEvalCases,
 } from './eval-tree'
@@ -209,7 +212,7 @@ describe('eval-format pure presentation helpers', () => {
       repeatCount: 3,
       hasPassRule: true,
     })
-    expect(evalCardDot(mixedRepeats)).toBe('warn')
+    expect(evalCardDot(mixedRepeats)).toBe('fail')
     expect(evalCardBadgeText(mixedRepeats)).toBe('[2/5 pass · ×3]')
 
     const zeroPass = makeSummary({
@@ -425,6 +428,39 @@ describe('eval-format pure presentation helpers', () => {
     )
     expect(evalRunModelQualifier(harborSpaceNoModel)).toBeNull()
     expect(evalRunModelQualifier(nameMatchesModel)).toBeNull()
+    expect(
+      evalRunModelQualifier({ name: '2026-12-09__glm-5', model: 'glm-5' })
+    ).toBeNull()
+    expect(
+      evalRunModelQualifier({
+        name: '2026-12-09__sonnet-4.6',
+        model: 'anthropic-claude-4.6-sonnet',
+      })
+    ).toBeNull()
+    expect(
+      evalRunModelQualifier({
+        name: '2026-12-09__opus-4.7',
+        model: 'anthropic-claude-opus-4.7',
+      })
+    ).toBeNull()
+    expect(
+      evalRunModelQualifier({
+        name: '2026-12-09__claude',
+        model: 'claude',
+      })
+    ).toBeNull()
+    expect(
+      evalRunModelQualifier({
+        name: 'baseline-run',
+        model: 'gpt-5',
+      })
+    ).toBe('gpt-5')
+    expect(
+      evalRunModelQualifier({
+        name: 'baseline-run',
+        model: 'claude',
+      })
+    ).toBe('claude')
     expect(
       formatCompareRunTitle(
         '2026-05-05__04-10-26',
@@ -655,6 +691,10 @@ describe('eval-tree unified outline tree calculations', () => {
     // Single-result case expands its 4 chronological steps at depth 1.
     const passRow = byId.get('case:c-pass')!
     expect(passRow.depth).toBe(0)
+    expect(passRow.dot).toBe('pass')
+    expect(evalTreeRowDotColor(passRow, '#68a5d5')).toBe(
+      'var(--eval-pass-color)'
+    )
     expect(passRow.tree.childrenCount).toBe(4)
     expect(passRow.toolsCell).toEqual({
       text: '2',
@@ -664,10 +704,17 @@ describe('eval-tree unified outline tree calculations', () => {
 
     const modelStep = byId.get('case:c-pass:step:s-1')!
     expect(modelStep.depth).toBe(1)
+    expect(modelStep.label).toBe('gpt-5')
+    expect(modelStep.qualifier).toBe('')
+    expect(modelStep.stepKind).toBe('model')
+    expect(modelStep.stepsCell.text).toBe('')
+    expect(modelStep.stepsBar).toBeNull()
     expect(modelStep.toolsCell.text).toBe('')
     expect(modelStep.dot).toBe('none')
-    expect(evalTreeRowDotColor(modelStep)).toBeUndefined()
+    expect(evalTreeRowDotColor(modelStep)).toBe('var(--color-muted)')
+    expect(evalTreeRowDotColor(modelStep, '#68a5d5')).toBe('#68a5d5')
     expect(modelStep.hasError).toBe(false)
+    expect(modelStep.tree.childrenCount).toBe(0)
     expect(modelStep.tree.isLastChild).toBe(false)
 
     const okToolStep = byId.get('case:c-pass:step:s-2')!
@@ -676,8 +723,9 @@ describe('eval-tree unified outline tree calculations', () => {
       hasError: false,
       subtle: true,
     })
+    expect(okToolStep.qualifier).toBe('')
     expect(okToolStep.dot).toBe('none')
-    expect(evalTreeRowDotColor(okToolStep)).toBeUndefined()
+    expect(evalTreeRowDotColor(okToolStep)).toBe('var(--color-muted)')
 
     const errToolStep = byId.get('case:c-pass:step:s-3')!
     expect(errToolStep.toolsCell).toEqual({
@@ -686,7 +734,9 @@ describe('eval-tree unified outline tree calculations', () => {
       subtle: true,
     })
     expect(errToolStep.dot).toBe('fail')
-    expect(evalTreeRowDotColor(errToolStep)).toBe('var(--color-error)')
+    expect(evalTreeRowDotColor(errToolStep, '#68a5d5')).toBe(
+      'var(--color-error)'
+    )
     expect(errToolStep.hasError).toBe(true)
 
     const obsStep = byId.get('case:c-pass:step:s-4')!
@@ -703,13 +753,17 @@ describe('eval-tree unified outline tree calculations', () => {
     expect(rep1Row.depth).toBe(1)
     expect(rep1Row.label).toBe('#1')
     expect(rep1Row.dot).toBe('pass')
-    expect(evalTreeRowDotColor(rep1Row)).toBe('var(--color-accent)')
+    expect(evalTreeRowDotColor(rep1Row)).toBe('var(--eval-pass-color)')
+    expect(evalTreeRowDotColor(rep1Row, '#68a5d5')).toBe(
+      'var(--eval-pass-color)'
+    )
     expect(rep1Row.tree.childrenCount).toBe(1)
 
     const rep2Row = byId.get('case:c-rep:rep:r-rep-2')!
     expect(rep2Row.label).toBe('#2')
     expect(rep2Row.dot).toBe('warn')
     expect(evalTreeRowDotColor(rep2Row)).toBe('var(--color-warning)')
+    expect(evalTreeRowDotColor(rep2Row, '#68a5d5')).toBe('var(--color-warning)')
 
     const nestedStep = byId.get('case:c-rep:rep:r-rep-1:step:s-rep-tool')!
     expect(nestedStep.depth).toBe(2)
@@ -896,129 +950,182 @@ describe('eval-tree unified outline tree calculations', () => {
     })
   })
 
-  it('folds only 3+ consecutive failed turns of the same tool into collapsed retry loops and builds proportional Steps barcodes', () => {
-    const failedTurn = (
-      idx: number,
-      toolName: string,
-      msg: string
-    ): EvalStep[] => [
+  it('renders DuckDB CTE step hierarchy across arbitrary depths, supports branch collapse/expand, and builds proportional Steps barcodes', () => {
+    const hierarchicalSteps: EvalStep[] = [
       makeStep({
-        id: `m-${idx}`,
-        ordinal: idx * 2,
+        id: 'm-root',
+        ordinal: 0,
+        parentStepID: null,
+        depth: 0,
+        childCount: 2,
         kind: 'model',
         name: 'glm-5',
         duration: 1_000_000_000n,
         totalTokens: 500n,
-        cost: 0.01,
-        costCurrency: 'USD',
       }),
       makeStep({
-        id: `t-${idx}`,
-        ordinal: idx * 2 + 1,
+        id: 't-child-1',
+        ordinal: 1,
+        parentStepID: 'm-root',
+        depth: 1,
+        childCount: 1,
         kind: 'tool',
-        name: toolName,
+        name: 'bash_command',
+        duration: 400_000_000n,
+      }),
+      makeStep({
+        id: 'o-grandchild',
+        ordinal: 2,
+        parentStepID: 't-child-1',
+        depth: 2,
+        childCount: 0,
+        kind: 'observation',
+        name: null,
         hasError: true,
-        errorMessage: msg,
-        duration: 500_000_000n,
+        errorMessage: 'permission denied',
+        duration: 50_000_000n,
+      }),
+      makeStep({
+        id: 't-child-2',
+        ordinal: 3,
+        parentStepID: 'm-root',
+        depth: 1,
+        childCount: 0,
+        kind: 'tool',
+        name: 'read_file',
+        duration: 100_000_000n,
+      }),
+      makeStep({
+        id: 'm-leaf',
+        ordinal: 4,
+        parentStepID: null,
+        depth: 0,
+        childCount: 0,
+        kind: 'model',
+        name: 'glm-5',
+        duration: 300_000_000n,
       }),
     ]
 
-    const healthyStep = makeStep({
-      id: 'h-0',
-      ordinal: 0,
-      kind: 'model',
-      name: 'glm-5',
-      duration: 400_000_000n,
-    })
-
-    // 3 consecutive failed turns of bash_command fold into one loop;
-    // 2 consecutive failed turns of search_logs do NOT fold;
-    // 3 failed turns across different tools (read_a, read_b, read_c) do NOT fold.
-    const sameToolSteps: EvalStep[] = [
-      healthyStep,
-      ...failedTurn(1, 'bash_command', 'line 1\npermission denied'),
-      ...failedTurn(2, 'bash_command', 'permission denied'),
-      ...failedTurn(3, 'bash_command', 'permission denied'),
-    ]
-    const foldedSame = foldRetryLoops(
-      sameToolSteps,
-      'case:c-loop:res:r-loop:loop'
-    )
-    expect(foldedSame).toHaveLength(2)
-    expect(foldedSame[0]?.kind).toBe('step')
-    expect(foldedSame[1]?.kind).toBe('loop')
-    if (foldedSame[1]?.kind === 'loop') {
-      expect(foldedSame[1].loop.toolName).toBe('bash_command')
-      expect(foldedSame[1].loop.errCount).toBe(3)
-      expect(foldedSame[1].loop.steps).toHaveLength(6)
-      expect(foldedSame[1].loop.toolCallCount).toBe(3)
-      expect(foldedSame[1].loop.tooltip).toContain('bash_command')
-      expect(foldedSame[1].loop.tooltip).toContain('3 failed')
-      expect(foldedSame[1].loop.tooltip).toContain('permission denied')
-    }
-
-    const twoTurnSteps: EvalStep[] = [
-      ...failedTurn(1, 'search_logs', 'timeout'),
-      ...failedTurn(2, 'search_logs', 'timeout'),
-    ]
-    expect(
-      foldRetryLoops(twoTurnSteps, 'two').every(i => i.kind === 'step')
-    ).toBe(true)
-
-    const mixedToolSteps: EvalStep[] = [
-      ...failedTurn(1, 'read_a', 'err a'),
-      ...failedTurn(2, 'read_b', 'err b'),
-      ...failedTurn(3, 'read_c', 'err c'),
-    ]
-    expect(
-      foldRetryLoops(mixedToolSteps, 'mixed').every(i => i.kind === 'step')
-    ).toBe(true)
-
-    const loopCase = makeCase({
-      id: 'c-loop',
-      name: 'loop-case',
-      toolCallCount: 3,
+    const cteCase = makeCase({
+      id: 'c-cte',
+      name: 'cte-case',
+      toolCallCount: 2,
       hasToolError: true,
       results: [
         makeResult({
-          id: 'r-loop',
-          caseID: 'c-loop',
-          toolCallCount: 3,
+          id: 'r-cte',
+          caseID: 'c-cte',
+          toolCallCount: 2,
           hasToolError: true,
-          steps: sameToolSteps,
+          steps: hierarchicalSteps,
         }),
       ],
     })
-    const loopRun: EvalRunDetail = {
+    const cteRun: EvalRunDetail = {
       ...runDetail,
-      cases: [loopCase, repeatedCase],
+      cases: [cteCase, repeatedCase],
     }
-    expect(caseHasRetryLoop(loopCase)).toBe(true)
-    expect(caseHasRetryLoop(passCase)).toBe(false)
 
-    const collapsedRows = buildEvalTreeRows(
-      loopRun,
-      [loopCase, repeatedCase],
+    // By default, branch steps start expanded and retain exact depths and direct child counts.
+    const expandedRows = buildEvalTreeRows(
+      cteRun,
+      [cteCase, repeatedCase],
       new Set()
     )
-    const loopRow = collapsedRows.find(r => r.kind === 'loop')!
-    expect(loopRow).toBeDefined()
-    expect(loopRow.label).toBe('bash_command')
-    expect(loopRow.qualifier).toBe('retry loop · 3 failed')
-    expect(loopRow.qualifierTone).toBe('error')
-    expect(loopRow.dot).toBe('fail')
-    expect(evalTreeRowDotColor(loopRow)).toBe('var(--color-error)')
-    expect(loopRow.hasError).toBe(true)
-    expect(loopRow.subtreeCollapsed).toBe(true)
-    expect(loopRow.toolsCell.hasError).toBe(false)
+    const expandedByID = new Map(expandedRows.map(r => [r.id, r]))
 
-    const expandedRows = buildEvalTreeRows(
-      loopRun,
-      [loopCase],
-      new Set(),
-      new Set(expandableLoopKeys([loopCase]))
+    const rootModelRow = expandedByID.get('case:c-cte:step:m-root')!
+    expect(rootModelRow.depth).toBe(1)
+    expect(rootModelRow.label).toBe('glm-5')
+    expect(rootModelRow.qualifier).toBe('')
+    expect(rootModelRow.stepKind).toBe('model')
+    expect(rootModelRow.toggleKey).toBe('case:c-cte:step:m-root')
+    expect(rootModelRow.subtreeCollapsed).toBe(false)
+    expect(rootModelRow.tree.childrenCount).toBe(2)
+    expect(rootModelRow.tree.isLastChild).toBe(false)
+    expect(rootModelRow.stepsCell.text).toBe('')
+    expect(rootModelRow.stepsBar).toBeNull()
+
+    const childTool1 = expandedByID.get('case:c-cte:step:t-child-1')!
+    expect(childTool1.depth).toBe(2)
+    expect(childTool1.toggleKey).toBe('case:c-cte:step:t-child-1')
+    expect(childTool1.tree.childrenCount).toBe(1)
+    expect(childTool1.tree.isLastChild).toBe(false)
+    expect(childTool1.tree.ancestorHasNextSibling).toEqual([true, true])
+
+    const grandchildObs = expandedByID.get('case:c-cte:step:o-grandchild')!
+    expect(grandchildObs.depth).toBe(3)
+    expect(grandchildObs.label).toBe('observation')
+    expect(grandchildObs.toggleKey).toBeNull()
+    expect(grandchildObs.tree.childrenCount).toBe(0)
+    expect(grandchildObs.hasError).toBe(true)
+    expect(evalTreeRowDotColor(grandchildObs)).toBe('var(--color-error)')
+    expect(grandchildObs.tree.isLastChild).toBe(true)
+    expect(grandchildObs.tree.ancestorHasNextSibling).toEqual([
+      true,
+      true,
+      false,
+    ])
+
+    const childTool2 = expandedByID.get('case:c-cte:step:t-child-2')!
+    expect(childTool2.depth).toBe(2)
+    expect(childTool2.toggleKey).toBeNull()
+    expect(childTool2.tree.childrenCount).toBe(0)
+    expect(childTool2.tree.isLastChild).toBe(true)
+
+    const rootLeaf = expandedByID.get('case:c-cte:step:m-leaf')!
+    expect(rootLeaf.depth).toBe(1)
+    expect(rootLeaf.toggleKey).toBeNull()
+    expect(rootLeaf.tree.isLastChild).toBe(true)
+
+    // Collapsing a branch step hides all descendants cleanly while keeping siblings visible.
+    const collapsedBranchRows = buildEvalTreeRows(
+      cteRun,
+      [cteCase],
+      new Set(['case:c-cte:step:m-root'])
     )
-    expect(expandedRows.filter(r => r.kind === 'step')).toHaveLength(7)
+    expect(
+      collapsedBranchRows
+        .filter(r => r.kind === 'step')
+        .map(r => ({
+          id: r.stepID,
+          collapsed: r.subtreeCollapsed,
+          count: r.tree.childrenCount,
+        }))
+    ).toEqual([
+      { id: 'm-root', collapsed: true, count: 2 },
+      { id: 'm-leaf', collapsed: false, count: 0 },
+    ])
+
+    // Parent fallback walks parentStepID to the closest visible ancestor step.
+    const visibleIDs = new Set(['m-root', 'm-leaf'])
+    expect(
+      findClosestVisibleStepID(hierarchicalSteps, 'o-grandchild', id =>
+        visibleIDs.has(id)
+      )
+    ).toBe('m-root')
+
+    // Missing depth/childCount falls back cleanly from parentStepID.
+    const legacyParentOnly: EvalStep[] = [
+      makeStep({ id: 'p-1', kind: 'model', name: 'gpt-5' }),
+      makeStep({
+        id: 'c-1',
+        parentStepID: 'p-1',
+        kind: 'tool',
+        name: 'grep',
+      }),
+    ]
+    expect(
+      resolveEvalStepTree(legacyParentOnly).map(n => ({
+        id: n.step.id,
+        depth: n.depth,
+        childCount: n.childCount,
+      }))
+    ).toEqual([
+      { id: 'p-1', depth: 0, childCount: 1 },
+      { id: 'c-1', depth: 1, childCount: 0 },
+    ])
 
     // Repeat case Depth 0 uses hyphenated step range without st suffix, and Depth 1 gets barcode.
     const multiRepeatCase = makeCase({
@@ -1043,22 +1150,22 @@ describe('eval-tree unified outline tree calculations', () => {
     expect(formatStepRangeCell([0, 0])).toBe('')
 
     const leftBarcode = buildBarcodeSlots(
-      sameToolSteps.length,
+      hierarchicalSteps.length,
       14,
-      sameToolSteps,
+      hierarchicalSteps,
       'left'
     )
     expect(leftBarcode.gridCols).toBe(18)
     expect(leftBarcode.slots.some(s => s.hasError)).toBe(true)
     const rightBarcode = buildBarcodeSlots(
-      sameToolSteps.length,
-      7,
-      sameToolSteps,
+      hierarchicalSteps.length,
+      5,
+      hierarchicalSteps,
       'right',
-      3
+      2
     )
-    expect(rightBarcode.slots).toHaveLength(7)
-    expect(rightBarcode.slots[3]?.selected).toBe(true)
+    expect(rightBarcode.slots).toHaveLength(5)
+    expect(rightBarcode.slots[2]?.selected).toBe(true)
   })
 })
 
@@ -1175,27 +1282,28 @@ describe('eval-service runtime wire validation', () => {
 })
 
 describe('eval-tree safety, disambiguation, and colon-encoded keys', () => {
-  it('resolves colon-bearing case, repeat, loop, and step IDs without splitting collisions', () => {
-    const failedTurn = (idx: number): EvalStep[] => [
+  it('resolves colon-bearing case, repeat, and nested step IDs without splitting collisions', () => {
+    const nestedColonSteps: EvalStep[] = [
       makeStep({
-        id: `m:${idx}`,
-        ordinal: idx * 2,
+        id: 'm:1',
+        ordinal: 0,
+        parentStepID: null,
+        depth: 0,
+        childCount: 1,
         kind: 'model',
         name: 'gpt-5',
       }),
       makeStep({
-        id: `t:${idx}`,
-        ordinal: idx * 2 + 1,
+        id: 't:1',
+        ordinal: 1,
+        parentStepID: 'm:1',
+        depth: 1,
+        childCount: 0,
         kind: 'tool',
         name: 'bash:exec',
         hasError: true,
         errorMessage: 'boom',
       }),
-    ]
-    const loopSteps: EvalStep[] = [
-      ...failedTurn(1),
-      ...failedTurn(2),
-      ...failedTurn(3),
     ]
     const colonCase = makeCase({
       id: 'suite:case:1',
@@ -1205,7 +1313,7 @@ describe('eval-tree safety, disambiguation, and colon-encoded keys', () => {
           id: 'res:a:1',
           caseID: 'suite:case:1',
           repeatIndex: 0,
-          steps: loopSteps,
+          steps: nestedColonSteps,
           grades: [makeGrade({ name: 'reward', passed: false, score: 0 })],
         }),
         makeResult({
@@ -1262,26 +1370,34 @@ describe('eval-tree safety, disambiguation, and colon-encoded keys', () => {
       cases: [colonCase],
     }
 
-    const loopKeys = expandableLoopKeys([colonCase])
-    expect(loopKeys).toHaveLength(1)
-    const rows = buildEvalTreeRows(
-      run,
-      [colonCase],
-      new Set(),
-      new Set(loopKeys)
-    )
-    const loopRow = rows.find(r => r.kind === 'loop')!
+    const rows = buildEvalTreeRows(run, [colonCase], new Set())
+    const parentStepRow = rows.find(
+      r => r.kind === 'step' && r.stepID === 'm:1'
+    )!
+    const childStepRow = rows.find(
+      r => r.kind === 'step' && r.stepID === 't:1'
+    )!
     const stepRow = rows.find(
       r => r.kind === 'step' && r.label === 'read_logs'
     )!
-    expect(loopRow).toBeDefined()
+    expect(parentStepRow).toBeDefined()
+    expect(parentStepRow.toggleKey).toBe(parentStepRow.id)
+    expect(childStepRow.depth).toBe(3)
     expect(stepRow).toBeDefined()
 
-    const selLoop = resolveEvalSelection(run, loopRow.id)
-    expect(selLoop?.kind).toBe('loop')
-    if (selLoop?.kind === 'loop') {
-      expect(selLoop.result.id).toBe('res:a:1')
-      expect(selLoop.evalCase.id).toBe('suite:case:1')
+    expect(parseEvalToggleKey(parentStepRow.id)).toEqual({
+      kind: 'step',
+      caseID: 'suite:case:1',
+      resultID: 'res:a:1',
+      stepID: 'm:1',
+    })
+
+    const selChild = resolveEvalSelection(run, childStepRow.id)
+    expect(selChild?.kind).toBe('step')
+    if (selChild?.kind === 'step') {
+      expect(selChild.step.id).toBe('t:1')
+      expect(selChild.result.id).toBe('res:a:1')
+      expect(selChild.evalCase.id).toBe('suite:case:1')
     }
 
     const selStep = resolveEvalSelection(run, stepRow.id)
@@ -1511,7 +1627,7 @@ describe('eval-tree safety, disambiguation, and colon-encoded keys', () => {
     ])
   })
 
-  it('folds 2+ healthy same-tool turns into dotless tool streaks without counting as retry loops and formats compact table durations', () => {
+  it('formats compact table durations, step icon labels, and clean step rows without qualifiers', () => {
     expect(formatEvalCompactDuration(0n)).toBe('0 ns')
     expect(formatEvalCompactDuration(500n)).toBe('500 ns')
     expect(formatEvalCompactDuration(1_500n)).toBe('1.5 μs')
@@ -1520,118 +1636,72 @@ describe('eval-tree safety, disambiguation, and colon-encoded keys', () => {
     expect(formatEvalCompactDuration(786_000_000_000n)).toBe('13.1 m')
     expect(formatEvalCompactDuration(5_400_000_000_000n)).toBe('1.5 h')
 
-    const healthyTurn = (idx: number, toolName: string): EvalStep[] => [
-      makeStep({
-        id: `hm-${idx}`,
-        ordinal: idx * 2,
-        kind: 'model',
-        name: 'gpt-5',
-        duration: 300_000_000_000n,
-      }),
-      makeStep({
-        id: `ht-${idx}`,
-        ordinal: idx * 2 + 1,
-        kind: 'tool',
-        name: toolName,
-        hasError: false,
-        duration: 93_000_000_000n,
-      }),
-    ]
+    expect(stepIconLabel('model', false)).toBe('model step')
+    expect(stepIconLabel('tool', true)).toBe('tool step, failed')
+    expect(stepIconLabel('observation', false)).toBe('observation step')
+    expect(stepIconLabel(null, false)).toBe('step')
+    expect(stepIconLabel(null, true)).toBe('step, failed')
 
-    const stepsWithHealthyStreak: EvalStep[] = [
-      ...healthyTurn(0, 'search_traces'),
-      ...healthyTurn(1, 'search_traces'),
+    const stepTree: EvalStep[] = [
       makeStep({
-        id: 'hm-solo',
-        ordinal: 4,
+        id: 'hm-0',
+        ordinal: 0,
+        parentStepID: null,
+        depth: 0,
+        childCount: 1,
         kind: 'model',
         name: 'gpt-5',
+        duration: 600_000_000_000n,
       }),
       makeStep({
-        id: 'ht-mixed-a',
-        ordinal: 5,
+        id: 'ht-0',
+        ordinal: 1,
+        parentStepID: 'hm-0',
+        depth: 1,
+        childCount: 0,
         kind: 'tool',
-        name: 'read_a',
+        name: 'search_traces',
+        hasError: false,
+        duration: 186_000_000_000n,
       }),
-      makeStep({
-        id: 'ht-mixed-b',
-        ordinal: 6,
-        kind: 'tool',
-        name: 'read_b',
-      }),
-      // Leading model failure prevents folding even though the tool step itself passed.
       makeStep({
         id: 'hm-err',
-        ordinal: 7,
+        ordinal: 2,
+        parentStepID: null,
+        depth: 0,
+        childCount: 0,
         kind: 'model',
         name: 'gpt-5',
         hasError: true,
         errorMessage: 'rate limit',
       }),
-      makeStep({
-        id: 'ht-after-err-1',
-        ordinal: 8,
-        kind: 'tool',
-        name: 'inspect_logs',
-      }),
-      ...healthyTurn(5, 'inspect_logs'),
     ]
 
-    const folded = foldRetryLoops(
-      stepsWithHealthyStreak,
-      'case:c-streak:res:r-streak:loop'
-    )
-    expect(folded[0]?.kind).toBe('loop')
-    if (folded[0]?.kind === 'loop') {
-      expect(folded[0].loop.toolName).toBe('search_traces')
-      expect(folded[0].loop.errCount).toBe(0)
-      expect(folded[0].loop.turnCount).toBe(2)
-      expect(folded[0].loop.firstErrorMessage).toBeNull()
-      expect(folded[0].loop.tooltip).toBe(
-        'search_traces · Steps 1 - 4 · 2 turns'
-      )
-    }
-    // Single-turn + mixed-tool + failed-model turn remain unfolded in exact chronological order.
-    expect(
-      folded
-        .slice(1)
-        .map(item => (item.kind === 'step' ? item.entry.step.id : item.kind))
-    ).toEqual([
-      'hm-solo',
-      'ht-mixed-a',
-      'ht-mixed-b',
-      'hm-err',
-      'ht-after-err-1',
-      'hm-5',
-      'ht-5',
-    ])
-
-    // Healthy 2+ tool streaks MUST NOT count as retry loops.
-    expect(resultHasRetryLoop(stepsWithHealthyStreak)).toBe(false)
-    const streakCase = makeCase({
-      id: 'c-streak',
-      name: 'healthy-streak-case',
-      toolCallCount: 5,
+    const nestedCase = makeCase({
+      id: 'c-nested',
+      name: 'nested-case',
+      toolCallCount: 1,
+      hasError: true,
       results: [
         makeResult({
-          id: 'r-streak',
-          caseID: 'c-streak',
+          id: 'r-nested',
+          caseID: 'c-nested',
           duration: 786_000_000_000n,
-          toolCallCount: 5,
-          steps: stepsWithHealthyStreak,
+          toolCallCount: 1,
+          hasError: true,
+          steps: stepTree,
         }),
       ],
     })
-    expect(caseHasRetryLoop(streakCase)).toBe(false)
 
-    const streakRun: EvalRunDetail = {
+    const nestedRun: EvalRunDetail = {
       ...makeSummary({
-        id: 'run-streak',
+        id: 'run-nested',
         caseCount: 1,
         passedCount: 1,
         failedCount: 0,
         duration: 786_000_000_000n,
-        toolCallCount: 5,
+        toolCallCount: 1,
         hasToolError: false,
       }),
       traceID: null,
@@ -1640,40 +1710,219 @@ describe('eval-tree safety, disambiguation, and colon-encoded keys', () => {
       metadata: null,
       graders: ['reward'],
       comparableRunIDs: [],
-      cases: [streakCase],
+      cases: [nestedCase],
     }
-    const rows = buildEvalTreeRows(
-      streakRun,
-      [streakCase],
-      new Set(),
-      new Set(expandableLoopKeys([streakCase]))
-    )
+    const rows = buildEvalTreeRows(nestedRun, [nestedCase], new Set())
     const caseRow = rows.find(r => r.kind === 'case')!
     expect(caseRow.durationCell.text).toBe('13.1 m')
-
-    const streakRow = rows.find(r => r.kind === 'loop')!
-    expect(streakRow.qualifier).toBe('· 2 turns')
-    expect(streakRow.qualifierTone).toBe('default')
-    expect(streakRow.dot).toBe('none')
-    expect(evalTreeRowDotColor(streakRow)).toBeUndefined()
-    expect(streakRow.hasError).toBe(false)
-    expect(streakRow.durationCell.text).toBe('13.1 m')
 
     const healthyChildStep = rows.find(
       r => r.kind === 'step' && r.stepID === 'ht-0'
     )!
+    expect(healthyChildStep.depth).toBe(2)
+    expect(healthyChildStep.label).toBe('search_traces')
+    expect(healthyChildStep.qualifier).toBe('')
     expect(healthyChildStep.dot).toBe('none')
-    expect(evalTreeRowDotColor(healthyChildStep)).toBeUndefined()
+    expect(evalTreeRowDotColor(healthyChildStep)).toBe('var(--color-muted)')
     expect(healthyChildStep.hasError).toBe(false)
 
-    const failedModelChildStep = rows.find(
+    const failedModelStep = rows.find(
       r => r.kind === 'step' && r.stepID === 'hm-err'
     )!
-    expect(failedModelChildStep.dot).toBe('fail')
-    expect(evalTreeRowDotColor(failedModelChildStep)).toBe('var(--color-error)')
-    expect(failedModelChildStep.hasError).toBe(true)
+    expect(failedModelStep.dot).toBe('fail')
+    expect(evalTreeRowDotColor(failedModelStep)).toBe('var(--color-error)')
+    expect(failedModelStep.hasError).toBe(true)
 
-    const totals = computeEvalRunFooterTotals(streakRun)
+    const totals = computeEvalRunFooterTotals(nestedRun)
     expect(totals.durationText).toBe('13.1 m')
+  })
+
+  it('never synthesizes (Pass), (Fail), or [k/n pass] in grader cells when grade.passed is null or missing', () => {
+    const erroredScoredCase = makeCase({
+      id: 'c-err-scored',
+      hasError: true,
+      results: [
+        makeResult({
+          id: 'r-err-scored',
+          caseID: 'c-err-scored',
+          status: 'error',
+          hasError: true,
+          grades: [
+            makeGrade({
+              name: 'accuracy',
+              score: 0.25,
+              passed: null,
+            }),
+          ],
+        }),
+      ],
+    })
+    const missingGradeFailedCase = makeCase({
+      id: 'c-missing-failed',
+      hasError: false,
+      results: [
+        makeResult({
+          id: 'r-missing-failed',
+          caseID: 'c-missing-failed',
+          status: 'failed',
+          hasError: false,
+          grades: [],
+        }),
+      ],
+    })
+    const missingGradePassedCase = makeCase({
+      id: 'c-missing-passed',
+      hasError: false,
+      results: [
+        makeResult({
+          id: 'r-missing-passed',
+          caseID: 'c-missing-passed',
+          status: 'passed',
+          hasError: false,
+          grades: [],
+        }),
+      ],
+    })
+    const repeatedErroredScoreOnly = makeCase({
+      id: 'c-rep-score-only',
+      hasError: true,
+      results: [
+        makeResult({
+          id: 'r-rep-so-1',
+          caseID: 'c-rep-score-only',
+          repeatIndex: 0,
+          status: 'error',
+          hasError: true,
+          grades: [makeGrade({ name: 'accuracy', score: 0.25, passed: null })],
+        }),
+        makeResult({
+          id: 'r-rep-so-2',
+          caseID: 'c-rep-score-only',
+          repeatIndex: 1,
+          status: 'completed',
+          hasError: false,
+          grades: [makeGrade({ name: 'accuracy', score: 0.75, passed: null })],
+        }),
+      ],
+    })
+    const repeatedUngradedError = makeCase({
+      id: 'c-rep-ungraded-err',
+      hasError: true,
+      results: [
+        makeResult({
+          id: 'r-rep-ug-1',
+          caseID: 'c-rep-ungraded-err',
+          repeatIndex: 0,
+          status: 'error',
+          hasError: true,
+          grades: [],
+        }),
+        makeResult({
+          id: 'r-rep-ug-2',
+          caseID: 'c-rep-ungraded-err',
+          repeatIndex: 1,
+          status: 'error',
+          hasError: true,
+          grades: [],
+        }),
+      ],
+    })
+
+    const cases = [
+      erroredScoredCase,
+      missingGradeFailedCase,
+      missingGradePassedCase,
+      repeatedErroredScoreOnly,
+      repeatedUngradedError,
+    ]
+    expect(graderHasPassRule(cases, 'accuracy', true)).toBe(false)
+
+    // Score-only grade with hasError=true never invents (Fail), even when hasPassRuleForGrader=true.
+    expect(
+      computeCaseGraderCell(erroredScoredCase, 'accuracy', true, true)
+    ).toMatchObject({
+      valueText: '0.25',
+      qualifier: '',
+    })
+    expect(
+      computeResultGraderCell(
+        erroredScoredCase.results[0]!,
+        'accuracy',
+        true,
+        true
+      )
+    ).toMatchObject({
+      valueText: '0.25',
+      qualifier: '',
+    })
+    expect(caseOutcomeDot(erroredScoredCase, 'accuracy', true)).toBe('fail')
+    expect(isFailedTestCase(erroredScoredCase, 'accuracy', true)).toBe(true)
+
+    // Absent grades return EMPTY_GRADER_CELL instead of synthesizing Pass/Fail from result.status.
+    expect(
+      computeCaseGraderCell(missingGradeFailedCase, 'accuracy', true, false)
+    ).toEqual(EMPTY_GRADER_CELL)
+    expect(
+      computeResultGraderCell(
+        missingGradeFailedCase.results[0]!,
+        'accuracy',
+        true,
+        false
+      )
+    ).toEqual(EMPTY_GRADER_CELL)
+    expect(
+      computeCaseGraderCell(missingGradePassedCase, 'accuracy', true, false)
+    ).toEqual(EMPTY_GRADER_CELL)
+    expect(caseOutcomeDot(missingGradeFailedCase, 'accuracy', false)).toBe(
+      'fail'
+    )
+    expect(
+      resultOutcomeDot(missingGradeFailedCase.results[0]!, 'accuracy', false)
+    ).toBe('fail')
+    expect(caseOutcomeDot(missingGradePassedCase, 'accuracy', false)).toBe(
+      'pass'
+    )
+    expect(
+      resultOutcomeDot(missingGradePassedCase.results[0]!, 'accuracy', false)
+    ).toBe('pass')
+
+    // Multi-repeat errored score-only or ungraded cases never invent [0/N pass].
+    expect(
+      computeCaseGraderCell(repeatedErroredScoreOnly, 'accuracy', true, true)
+    ).toMatchObject({
+      valueText: '0.50',
+      qualifier: '',
+    })
+    expect(caseOutcomeDot(repeatedErroredScoreOnly, 'accuracy', true)).toBe(
+      'fail'
+    )
+    expect(
+      computeCaseGraderCell(repeatedUngradedError, 'accuracy', true, true)
+    ).toEqual(EMPTY_GRADER_CELL)
+    expect(caseOutcomeDot(repeatedUngradedError, 'accuracy', true)).toBe('fail')
+
+    const scoreOnlyRun: EvalRunDetail = {
+      ...makeSummary({
+        id: 'run-score-only',
+        caseCount: cases.length,
+        passedCount: 0,
+        failedCount: 0,
+        hasPassRule: false,
+        hasError: true,
+      }),
+      traceID: null,
+      spanID: null,
+      config: null,
+      metadata: null,
+      graders: ['accuracy'],
+      comparableRunIDs: [],
+      cases,
+    }
+    const totals = computeEvalRunFooterTotals(scoreOnlyRun)
+    expect(totals.graderCells['grader:accuracy']).toMatchObject({
+      dot: 'none',
+      valueText: '0.38',
+      qualifier: '',
+    })
   })
 })

@@ -583,7 +583,7 @@ func mapHarborTrial(trial HarborTrialFiles, ordinal uint64) ResultInput {
 		cost, costCurrency = extractHarborCost(finalMetrics)
 	}
 
-	steps, trajFirstTS, trajLastTS, lastAgentMsg := mapATIFTrajectorySteps(traj)
+	steps, trajFirstTS, trajLastTS, lastAgentMsg := mapATIFTrajectorySteps(traj, trial.SubagentTrajectories)
 
 	start, end, dur := extractHarborTiming(res)
 	if start == nil {
@@ -913,38 +913,204 @@ func extractFirstATIFUserPrompt(traj Value) Value {
 }
 
 type atifObservationResult struct {
-	output   Value
-	status   *string
-	errMsg   *string
-	extras   Value
-	consumed bool
+	output        Value
+	status        *string
+	errMsg        *string
+	extras        Value
+	subagentRefs  []Value
+	sourceCallID  *string
+	sourceStepIdx int
+	consumed      bool
+}
+
+type harborATIFWalkState struct {
+	out           []StepInput
+	firstTS       *uint64
+	lastTS        *uint64
+	lastAgentMsg  Value
+	nextOrdinal   uint64
+	subagentTrajs map[string]Value
+	activeSubRefs map[string]bool
+}
+
+func (w *harborATIFWalkState) noteTiming(ts, endTS *uint64) {
+	if ts != nil && (w.firstTS == nil || *ts < *w.firstTS) {
+		v := *ts
+		w.firstTS = &v
+	}
+	stepEnd := endTS
+	if stepEnd == nil {
+		stepEnd = ts
+	}
+	if stepEnd != nil && (w.lastTS == nil || *stepEnd > *w.lastTS) {
+		v := *stepEnd
+		w.lastTS = &v
+	}
+}
+
+func extractATIFStepRef(v Value, keys ...string) *string {
+	field := v.Field(keys...)
+	if s := CleanOptionalID(OptString(field)); s != nil {
+		return s
+	}
+	if i, isInt := field.AsInt64(); isInt {
+		formatted := fmt.Sprintf("step_%d", i)
+		return &formatted
+	}
+	return nil
+}
+
+func qualifyHarborStepRef(prefix string, ref *string) *string {
+	if ref == nil {
+		return nil
+	}
+	if prefix == "" {
+		return ref
+	}
+	qualified := prefix + *ref
+	return &qualified
+}
+
+func extractATIFSubagentRefs(v Value) []Value {
+	refVal := v.Field("subagent_trajectory_ref")
+	if !refVal.IsRecorded() || refVal.Kind() == KindNull {
+		return nil
+	}
+	switch refVal.Kind() {
+	case KindMap:
+		return []Value{refVal}
+	case KindArray:
+		items, ok := refVal.AsArray()
+		if !ok {
+			return nil
+		}
+		var refs []Value
+		for _, item := range items {
+			if item.Kind() == KindMap {
+				refs = append(refs, item)
+			}
+		}
+		return refs
+	default:
+		return nil
+	}
+}
+
+func resolveATIFSubagentTrajectory(ref Value, subagentTrajs map[string]Value) (Value, string) {
+	if ref.Kind() != KindMap {
+		return Unrecorded(), ""
+	}
+	sessionID := derefTrim(OptString(ref.Field("session_id")))
+	if steps := ref.Field("steps"); steps.Kind() == KindArray {
+		return ref, sessionID
+	}
+	if nested := ref.Field("trajectory"); nested.Kind() == KindMap && nested.Field("steps").Kind() == KindArray {
+		return nested, sessionID
+	}
+	if rawPath := OptString(ref.Field("trajectory_path", "path")); rawPath != nil {
+		if len(subagentTrajs) > 0 {
+			if traj, ok := subagentTrajs[*rawPath]; ok {
+				if sessionID == "" {
+					sessionID = derefTrim(OptString(traj.Field("session_id", "trajectory_id")))
+				}
+				return traj, *rawPath
+			}
+			slashed := strings.TrimSpace(strings.ReplaceAll(*rawPath, "\\", "/"))
+			if traj, ok := subagentTrajs[slashed]; ok {
+				return traj, slashed
+			}
+		}
+		return Unrecorded(), *rawPath
+	}
+	return Unrecorded(), sessionID
 }
 
 // mapATIFTrajectorySteps converts ATIF trajectory.json steps (agent turns, tool calls, and observations) into StepInputs.
-func mapATIFTrajectorySteps(traj Value) ([]StepInput, *uint64, *uint64, Value) {
+func mapATIFTrajectorySteps(traj Value, subagentTrajs map[string]Value) ([]StepInput, *uint64, *uint64, Value) {
+	state := &harborATIFWalkState{
+		lastAgentMsg:  Unrecorded(),
+		subagentTrajs: subagentTrajs,
+		activeSubRefs: map[string]bool{},
+	}
+	state.mapTrajectory(traj, "", "", "", nil, true, 0)
+	return state.out, state.firstTS, state.lastTS, state.lastAgentMsg
+}
+
+func (w *harborATIFWalkState) appendSubagentTrajectory(
+	ref Value,
+	parentLocalKey string,
+	keyPrefix string,
+	idPrefix string,
+	refIdx int,
+	depth int,
+) {
+	if depth >= 8 {
+		return
+	}
+	subTraj, refIdentity := resolveATIFSubagentTrajectory(ref, w.subagentTrajs)
+	if !subTraj.IsRecorded() || subTraj.Field("steps").Kind() != KindArray {
+		return
+	}
+	if refIdentity != "" {
+		if w.activeSubRefs[refIdentity] {
+			return
+		}
+		w.activeSubRefs[refIdentity] = true
+		defer delete(w.activeSubRefs, refIdentity)
+	}
+	sessionLabel := derefTrim(OptString(ref.Field("session_id")))
+	if sessionLabel == "" {
+		sessionLabel = derefTrim(OptString(subTraj.Field("session_id", "trajectory_id")))
+	}
+	if sessionLabel == "" {
+		sessionLabel = fmt.Sprintf("r%d", refIdx)
+	}
+	subKeyPrefix := fmt.Sprintf("%ssub_%d_", keyPrefix, refIdx)
+	subIDPrefix := fmt.Sprintf("%ssub:%s:", idPrefix, sessionLabel)
+	w.mapTrajectory(subTraj, subKeyPrefix, subIDPrefix, parentLocalKey, nil, false, depth+1)
+}
+
+func (w *harborATIFWalkState) mapTrajectory(
+	traj Value,
+	keyPrefix string,
+	idPrefix string,
+	defaultParentLocalKey string,
+	defaultParentStepID *string,
+	captureFinalMsg bool,
+	depth int,
+) {
 	rawSteps, ok := traj.Field("steps").AsArray()
 	if !ok || len(rawSteps) == 0 {
-		return nil, nil, nil, Unrecorded()
+		return
 	}
 
 	// Pre-index observations keyed by tool_call_id / source_call_id across all steps so
 	// separate environment/tool turns still pair cleanly with their originating tool_call.
 	obsByCallID := map[string]*atifObservationResult{}
-	for _, rawStep := range rawSteps {
-		collectATIFObservationByID(rawStep.Field("observation"), obsByCallID)
+	for stepIdx, rawStep := range rawSteps {
+		if rawStep.Kind() != KindMap {
+			continue
+		}
 		src := strings.ToLower(derefTrim(OptString(rawStep.Field("source", "role"))))
+		obsIdx := -1
+		if src != "agent" && src != "assistant" && src != "model" {
+			obsIdx = stepIdx
+		}
+		collectATIFObservationByID(rawStep.Field("observation"), obsByCallID, obsIdx)
 		if src == "tool" || src == "environment" {
 			if callID := OptString(rawStep.Field("tool_call_id", "source_call_id")); callID != nil {
-				res := parseATIFSingleObservation(rawStep)
-				obsByCallID[*callID] = &res
+				if _, exists := obsByCallID[*callID]; !exists {
+					res := parseATIFSingleObservation(rawStep)
+					res.sourceCallID = callID
+					res.sourceStepIdx = stepIdx
+					obsByCallID[*callID] = &res
+				}
 			}
 		}
 	}
 
-	var out []StepInput
-	var firstTS, lastTS *uint64
-	lastAgentMsg := Unrecorded()
-	var nextOrdinal uint64
+	consumedRawSteps := map[int]bool{}
+	toolLocalByCallID := map[string]string{}
 
 	for idx, rawStep := range rawSteps {
 		if rawStep.Kind() != KindMap {
@@ -952,32 +1118,16 @@ func mapATIFTrajectorySteps(traj Value) ([]StepInput, *uint64, *uint64, Value) {
 		}
 		ts := ParseTimestampNanos(rawStep.Field("timestamp", "started_at", "start_time"))
 		endTS := ParseTimestampNanos(rawStep.Field("finished_at", "end_time"))
-		if ts != nil && (firstTS == nil || *ts < *firstTS) {
-			v := *ts
-			firstTS = &v
-		}
-		stepEnd := endTS
-		if stepEnd == nil {
-			stepEnd = ts
-		}
-		if stepEnd != nil && (lastTS == nil || *stepEnd > *lastTS) {
-			v := *stepEnd
-			lastTS = &v
-		}
+		w.noteTiming(ts, endTS)
 
 		src := strings.ToLower(derefTrim(OptString(rawStep.Field("source", "role"))))
 		if src == "user" || src == "system" {
 			continue
 		}
 
-		stepIDVal := rawStep.Field("step_id", "id")
-		var stepIDStr *string
-		if s := OptString(stepIDVal); s != nil {
-			stepIDStr = s
-		} else if i, isInt := stepIDVal.AsInt64(); isInt {
-			formatted := fmt.Sprintf("step_%d", i)
-			stepIDStr = &formatted
-		}
+		rawStepID := extractATIFStepRef(rawStep, "step_id", "id")
+		stepIDStr := qualifyHarborStepRef(idPrefix, rawStepID)
+		explicitParentID := qualifyHarborStepRef(idPrefix, extractATIFStepRef(rawStep, "parent_step_id", "parentStepID", "parent_id"))
 
 		msg := rawStep.NonNullField("message", "content")
 		reasoning := rawStep.NonNullField("reasoning_content", "thought", "reasoning")
@@ -986,17 +1136,29 @@ func mapATIFTrajectorySteps(traj Value) ([]StepInput, *uint64, *uint64, Value) {
 		localObs := parseATIFLocalObservations(rawStep.Field("observation"))
 
 		isAgentTurn := src == "agent" || src == "assistant" || src == "model" ||
-			(src == "" && (msg.IsRecorded() || reasoning.IsRecorded() || metrics.IsRecorded()))
+			(src == "" && (msg.IsRecorded() || reasoning.IsRecorded() || metrics.IsRecorded() || (hasToolCalls && len(toolCalls) > 0)))
 
-		if isAgentTurn && msg.IsRecorded() {
-			lastAgentMsg = msg
+		if captureFinalMsg && isAgentTurn && msg.IsRecorded() {
+			w.lastAgentMsg = msg
 		}
 
-		if isAgentTurn && (msg.IsRecorded() || reasoning.IsRecorded() || metrics.IsRecorded() || !hasToolCalls) {
-			ord := nextOrdinal
-			nextOrdinal++
+		turnParentStepID := explicitParentID
+		turnParentLocalKey := ""
+		if turnParentStepID == nil {
+			turnParentStepID = defaultParentStepID
+			turnParentLocalKey = defaultParentLocalKey
+		}
+
+		var modelLocalKey string
+		if isAgentTurn && (msg.IsRecorded() || reasoning.IsRecorded() || metrics.IsRecorded() || !hasToolCalls || len(toolCalls) > 0) {
+			ord := w.nextOrdinal
+			w.nextOrdinal++
 			kind := "model"
-			name := OptString(rawStep.Field("model_name", "model"))
+			name := firstString(
+				rawStep.Field("model_name", "model"),
+				traj.Field("agent").Field("model_name", "model"),
+				traj.Field("model_name", "model"),
+			)
 			if name == nil {
 				n := "agent_turn"
 				name = &n
@@ -1030,9 +1192,11 @@ func mapATIFTrajectorySteps(traj Value) ([]StepInput, *uint64, *uint64, Value) {
 
 			traceID := OptString(rawStep.Field("trace_id"))
 			spanHex, spanNum := extractSpanLink(rawStep.Field("span_id"))
+			modelLocalKey = fmt.Sprintf("%sturn#%d", keyPrefix, idx)
 
-			out = append(out, StepInput{
+			w.out = append(w.out, StepInput{
 				SourceStepID:      stepIDStr,
+				ParentStepID:      turnParentStepID,
 				Ordinal:           &ord,
 				Kind:              &kind,
 				Name:              name,
@@ -1050,15 +1214,18 @@ func mapATIFTrajectorySteps(traj Value) ([]StepInput, *uint64, *uint64, Value) {
 				SpanIDHex:         spanHex,
 				SpanID:            spanNum,
 				Extras:            stepExtras,
+				localKey:          modelLocalKey,
+				parentLocalKey:    turnParentLocalKey,
 			})
 		}
 
 		if hasToolCalls && len(toolCalls) > 0 {
 			for tcIdx, tc := range toolCalls {
-				ord := nextOrdinal
-				nextOrdinal++
+				ord := w.nextOrdinal
+				w.nextOrdinal++
 				kind := "tool"
-				callID := CleanOptionalID(OptString(tc.Field("tool_call_id", "id")))
+				rawCallID := CleanOptionalID(OptString(tc.Field("tool_call_id", "id")))
+				callID := qualifyHarborStepRef(idPrefix, rawCallID)
 				fnObj := tc.Field("function")
 				toolName := firstString(
 					tc.Field("function_name", "name", "tool"),
@@ -1070,9 +1237,12 @@ func mapATIFTrajectorySteps(traj Value) ([]StepInput, *uint64, *uint64, Value) {
 				)
 
 				var matched *atifObservationResult
-				if callID != nil {
-					if byID, found := obsByCallID[*callID]; found {
+				if rawCallID != nil {
+					if byID, found := obsByCallID[*rawCallID]; found {
 						byID.consumed = true
+						if byID.sourceStepIdx >= 0 {
+							consumedRawSteps[byID.sourceStepIdx] = true
+						}
 						matched = byID
 					}
 				}
@@ -1081,32 +1251,59 @@ func mapATIFTrajectorySteps(traj Value) ([]StepInput, *uint64, *uint64, Value) {
 					matched = &localObs[tcIdx]
 				}
 
+				tcExplicitParent := qualifyHarborStepRef(idPrefix, extractATIFStepRef(tc, "parent_step_id", "parentStepID", "parent_id"))
+				var tcParentStepID *string
+				var tcParentLocalKey string
+				switch {
+				case tcExplicitParent != nil:
+					tcParentStepID = tcExplicitParent
+				case modelLocalKey != "":
+					tcParentLocalKey = modelLocalKey
+				default:
+					tcParentStepID = turnParentStepID
+					tcParentLocalKey = turnParentLocalKey
+				}
+
+				toolLocalKey := fmt.Sprintf("%stool#%d#%d", keyPrefix, idx, tcIdx)
+				if rawCallID != nil {
+					toolLocalByCallID[*rawCallID] = toolLocalKey
+				}
+
 				step := StepInput{
 					SourceStepID:      callID,
+					ParentStepID:      tcParentStepID,
 					Ordinal:           &ord,
 					Kind:              &kind,
 					Name:              toolName,
 					Input:             args,
 					ObservedTimestamp: ts,
 					StartTime:         ts,
+					localKey:          toolLocalKey,
+					parentLocalKey:    tcParentLocalKey,
 				}
+				subRefs := extractATIFSubagentRefs(tc)
 				if matched != nil {
 					step.Output = matched.output
 					step.Status = matched.status
 					step.ErrorMessage = matched.errMsg
 					step.Extras = matched.extras
+					if len(matched.subagentRefs) > 0 {
+						subRefs = append(subRefs, matched.subagentRefs...)
+					}
 				}
-				out = append(out, step)
+				w.out = append(w.out, step)
+
+				for refIdx, ref := range subRefs {
+					w.appendSubagentTrajectory(ref, toolLocalKey, fmt.Sprintf("%s#%d#%d_", keyPrefix, idx, tcIdx), idPrefix, refIdx, depth)
+				}
 			}
 			continue
 		}
 
 		// Standalone observation or environment feedback turn not already consumed by tool_call_id.
 		if src == "environment" || src == "tool" || rawStep.Field("observation").IsRecorded() {
-			if callID := OptString(rawStep.Field("tool_call_id", "source_call_id")); callID != nil {
-				if byID, found := obsByCallID[*callID]; found && byID.consumed {
-					continue
-				}
+			if consumedRawSteps[idx] {
+				continue
 			}
 			allConsumed := len(localObs) > 0
 			for _, lo := range localObs {
@@ -1119,17 +1316,42 @@ func mapATIFTrajectorySteps(traj Value) ([]StepInput, *uint64, *uint64, Value) {
 				continue
 			}
 			obs := parseATIFSingleObservation(rawStep)
-			if obs.output.IsRecorded() || obs.errMsg != nil {
-				ord := nextOrdinal
-				nextOrdinal++
+			if obs.output.IsRecorded() || obs.errMsg != nil || len(obs.subagentRefs) > 0 {
+				ord := w.nextOrdinal
+				w.nextOrdinal++
 				kind := "observation"
 				name := OptString(rawStep.Field("name", "tool_name"))
 				if name == nil {
 					n := fmt.Sprintf("observation_%d", idx+1)
 					name = &n
 				}
-				out = append(out, StepInput{
+				obsCallID := CleanOptionalID(firstString(
+					rawStep.Field("tool_call_id", "source_call_id"),
+					rawStep.Field("observation").Field("source_call_id", "tool_call_id"),
+				))
+				if obsCallID == nil && obs.sourceCallID != nil {
+					obsCallID = CleanOptionalID(obs.sourceCallID)
+				}
+				var obsParentStepID *string
+				var obsParentLocalKey string
+				if explicitParentID != nil {
+					obsParentStepID = explicitParentID
+				} else if obsCallID != nil {
+					if toolKey, found := toolLocalByCallID[*obsCallID]; found {
+						obsParentLocalKey = toolKey
+					} else {
+						obsParentStepID = defaultParentStepID
+						obsParentLocalKey = defaultParentLocalKey
+					}
+				} else {
+					obsParentStepID = defaultParentStepID
+					obsParentLocalKey = defaultParentLocalKey
+				}
+
+				obsLocalKey := fmt.Sprintf("%sobs#%d", keyPrefix, idx)
+				w.out = append(w.out, StepInput{
 					SourceStepID:      stepIDStr,
+					ParentStepID:      obsParentStepID,
 					Ordinal:           &ord,
 					Kind:              &kind,
 					Name:              name,
@@ -1139,27 +1361,40 @@ func mapATIFTrajectorySteps(traj Value) ([]StepInput, *uint64, *uint64, Value) {
 					ObservedTimestamp: ts,
 					StartTime:         ts,
 					Extras:            obs.extras,
+					localKey:          obsLocalKey,
+					parentLocalKey:    obsParentLocalKey,
 				})
+				subRefs := append(extractATIFSubagentRefs(rawStep), obs.subagentRefs...)
+				for refIdx, ref := range subRefs {
+					w.appendSubagentTrajectory(ref, obsLocalKey, fmt.Sprintf("%sobs#%d_", keyPrefix, idx), idPrefix, refIdx, depth)
+				}
 			}
 		}
 	}
-	return out, firstTS, lastTS, lastAgentMsg
 }
 
-func collectATIFObservationByID(obsVal Value, dest map[string]*atifObservationResult) {
+func collectATIFObservationByID(obsVal Value, dest map[string]*atifObservationResult, stepIdx int) {
 	if obsVal.Kind() != KindMap {
 		return
 	}
 	if results, ok := obsVal.Field("results").AsArray(); ok {
 		for _, item := range results {
 			if id := OptString(item.Field("source_call_id", "tool_call_id", "id")); id != nil {
-				parsed := parseATIFSingleObservation(item)
-				dest[*id] = &parsed
+				if _, exists := dest[*id]; !exists {
+					parsed := parseATIFSingleObservation(item)
+					parsed.sourceCallID = id
+					parsed.sourceStepIdx = stepIdx
+					dest[*id] = &parsed
+				}
 			}
 		}
 	} else if id := OptString(obsVal.Field("source_call_id", "tool_call_id", "id")); id != nil {
-		parsed := parseATIFSingleObservation(obsVal)
-		dest[*id] = &parsed
+		if _, exists := dest[*id]; !exists {
+			parsed := parseATIFSingleObservation(obsVal)
+			parsed.sourceCallID = id
+			parsed.sourceStepIdx = stepIdx
+			dest[*id] = &parsed
+		}
 	}
 }
 
@@ -1179,12 +1414,16 @@ func parseATIFLocalObservations(obsVal Value) []atifObservationResult {
 
 func parseATIFSingleObservation(v Value) atifObservationResult {
 	if v.Kind() != KindMap {
-		return atifObservationResult{output: v}
+		return atifObservationResult{output: v, sourceStepIdx: -1}
 	}
 	if nested := v.NonNullField("observation"); nested.IsRecorded() && !v.Field("content", "output", "stdout").IsRecorded() {
 		local := parseATIFLocalObservations(nested)
 		if len(local) > 0 {
-			return local[0]
+			res := local[0]
+			if len(res.subagentRefs) == 0 {
+				res.subagentRefs = extractATIFSubagentRefs(v)
+			}
+			return res
 		}
 	}
 	output := firstRecorded(
@@ -1227,10 +1466,13 @@ func parseATIFSingleObservation(v Value) atifObservationResult {
 		"source_call_id", "tool_call_id", "id", "content", "output", "result", "message", "is_error", "error", "error_message",
 	)
 	return atifObservationResult{
-		output: output,
-		status: status,
-		errMsg: errMsg,
-		extras: extras,
+		output:        output,
+		status:        status,
+		errMsg:        errMsg,
+		extras:        extras,
+		subagentRefs:  extractATIFSubagentRefs(v),
+		sourceCallID:  CleanOptionalID(OptString(v.Field("source_call_id", "tool_call_id"))),
+		sourceStepIdx: -1,
 	}
 }
 

@@ -1,3 +1,11 @@
+:root {
+  --eval-pass-color: #8ec045;
+}
+
+html[data-color-scheme='light'] {
+  --eval-pass-color: #4b7535;
+}
+
 .madoromi-tooltip {
   position: fixed;
   left: 0;

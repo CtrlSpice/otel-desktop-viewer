@@ -12,12 +12,14 @@
     label,
     color,
     compact = false,
+    tooltipPosition = 'left',
   }: {
     scope: string
     identity: string
     label: string
     color: string
     compact?: boolean
+    tooltipPosition?: 'left' | 'right' | 'top' | 'bottom'
   } = $props()
 
   const override = $derived(graphColorOverrides.get(scope, identity))
@@ -40,7 +42,7 @@
   role="dialog"
   showHeader={false}
   popoverClass="graph-colour-popover"
-  triggerClass={`series-colour-edit header-icon-button tooltip tooltip-left ${compact ? 'series-colour-edit--compact' : ''}`}
+  triggerClass={`series-colour-edit header-icon-button tooltip tooltip-${tooltipPosition} ${compact ? 'series-colour-edit--compact' : ''}`}
   onOpenChange={open => {
     if (open) {
       hex = selected

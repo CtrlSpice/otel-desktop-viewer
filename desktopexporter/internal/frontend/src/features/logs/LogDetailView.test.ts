@@ -171,15 +171,18 @@ describe('LogDetailView trace correlation', () => {
     const headings = container.querySelectorAll(
       'summary.detail-bubble__heading'
     )
-    expect(headings).toHaveLength(0)
+    expect(headings).toHaveLength(1)
+    expect(headings[0]).toHaveTextContent('Trace context')
     const fields = screen.getByRole('table', { name: 'Log fields' })
     const trace = screen.getByRole('region', { name: 'Trace context' })
+    expect(trace.closest('.log-detail-panel__trace')).not.toBeNull()
     expect(trace.closest('.log-detail-panel__scroll')).toBeNull()
     expect(fields.querySelector('[data-field="traceId"]')).toBeNull()
     expect(
       trace.compareDocumentPosition(fields) & Node.DOCUMENT_POSITION_FOLLOWING
     ).not.toBe(0)
     expect(trace.closest('details')).toBeNull()
+    expect(trace.querySelector('details')?.open).toBe(true)
     expect(
       screen.getByRole('table', { name: 'Log fields' }).closest('details')
     ).toBeNull()

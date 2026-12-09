@@ -26,6 +26,8 @@ export type EvalStep = {
   readonly sourceStepID: string | null
   readonly ordinal: number | null
   readonly parentStepID?: string | null
+  readonly depth?: number
+  readonly childCount?: number
   readonly kind: string | null
   readonly name: string | null
   readonly status: string | null
@@ -47,6 +49,7 @@ export type EvalStep = {
   readonly traceID: string | null
   readonly spanID: string | null
   readonly extras: AttributeValue | null
+  readonly payloadsLoaded?: boolean
 }
 
 export type EvalResult = {

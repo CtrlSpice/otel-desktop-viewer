@@ -26,6 +26,7 @@
           ...base,
           subrow: base.subrow ? subrow : undefined,
           titleTrailing: base.titleTrailing ? titleTrailing : undefined,
+          titleAction: base.titleAction ? titleAction : undefined,
         }
       : base
   }
@@ -43,6 +44,9 @@
   </WorkspaceContent>{/snippet}
 {#snippet titleTrailing()}<WorkspaceContent {contexts}>
     {#if props.mode === 'title'}{@render props.titleTrailing?.()}{/if}
+  </WorkspaceContent>{/snippet}
+{#snippet titleAction()}<WorkspaceContent {contexts}>
+    {#if props.mode === 'title'}{@render props.titleAction?.()}{/if}
   </WorkspaceContent>{/snippet}
 {#snippet subrow()}<WorkspaceContent {contexts}>
     {#if props.mode === 'title'}{@render props.subrow?.()}{/if}

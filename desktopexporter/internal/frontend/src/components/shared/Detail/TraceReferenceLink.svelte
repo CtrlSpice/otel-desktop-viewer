@@ -17,10 +17,17 @@
   const normalizedTraceID = $derived(traceID.trim())
   const normalizedSpanID = $derived(spanID?.trim() || null)
   const refKey = $derived(`${normalizedTraceID}\0${normalizedSpanID ?? ''}`)
-  let checked = $state<{ key: string; missing: boolean } | null>(null)
-  const reference = createRead<boolean>()
-  const unavailable = $derived(
-    !reference.pending && checked?.key === refKey && checked.missing
+  let checked = $state<{
+    key: string
+    traceMissing: boolean
+    spanMissing: boolean
+  } | null>(null)
+  const reference = createRead<{
+    traceMissing: boolean
+    spanMissing: boolean
+  }>()
+  const currentCheck = $derived(
+    !reference.pending && checked?.key === refKey ? checked : null
   )
   const patch = $derived(
     normalizedSpanID ? { [SPAN_PARAM]: normalizedSpanID } : undefined
@@ -42,17 +49,32 @@
       return
     }
     void reference.load(
-      async signal =>
-        linkedSpanID
-          ? (
-              await telemetryAPI.getSpanTimings(
-                [{ traceID: id, spanID: linkedSpanID }],
-                signal
-              )
-            ).length === 0
-          : (await telemetryAPI.getTraceSummary(id, signal)) === null,
-      missing => {
-        checked = { key, missing }
+      async signal => {
+        if (linkedSpanID) {
+          const spans = await telemetryAPI.getSpanTimings(
+            [{ traceID: id, spanID: linkedSpanID }],
+            signal
+          )
+          signal.throwIfAborted()
+          if (spans.length > 0) {
+            return { traceMissing: false, spanMissing: false }
+          }
+          const traceSummary = await telemetryAPI.getTraceSummary(id, signal)
+          signal.throwIfAborted()
+          return {
+            traceMissing: traceSummary === null,
+            spanMissing: traceSummary !== null,
+          }
+        }
+        const traceSummary = await telemetryAPI.getTraceSummary(id, signal)
+        signal.throwIfAborted()
+        return {
+          traceMissing: traceSummary === null,
+          spanMissing: false,
+        }
+      },
+      result => {
+        checked = { key, ...result }
       }
     )
     return () => reference.cancel()
@@ -71,13 +93,17 @@
   }
 </script>
 
-{#if !reference.pending && unavailable && normalizedTraceID}
+{#if currentCheck?.traceMissing && normalizedTraceID}
+  <UnavailableTelemetryReference
+    traceID={normalizedTraceID}
+    spanID={normalizedSpanID}
+  />
+{:else if currentCheck?.spanMissing && normalizedTraceID}
   <UnavailableTelemetryReference
     traceID={normalizedTraceID}
     spanID={normalizedSpanID}
     traceHref={traceOnlyHref}
-    spanHref={normalizedSpanID ? spanOrTraceHref : undefined}
-    onopen={(event, selectSpan) => open(event, selectSpan)}
+    onopen={event => open(event, false)}
   />
 {:else if normalizedTraceID}
   <a
@@ -86,7 +112,7 @@
     aria-label={normalizedSpanID
       ? `Open span ${normalizedSpanID} in trace ${normalizedTraceID}`
       : `Open trace ${normalizedTraceID}`}
-    onclick={open}
+    onclick={event => open(event, Boolean(normalizedSpanID))}
   >
     <Identifier value={normalizedTraceID} />
     {#if normalizedSpanID}

@@ -1713,7 +1713,7 @@ func resolveCaseForRuns(ctx context.Context, db *sql.DB, runIDs []string, caseSe
 }
 
 func buildGetCaseSQL(arrow bool) string {
-	sqlText := `with requested_runs as materialized (
+	sqlText := `with recursive requested_runs as materialized (
 		select u.raw_id::uuid as id, u.ord
 		from unnest($1::varchar[]) with ordinality as u(raw_id, ord)
 	),
@@ -1886,6 +1886,23 @@ func buildGetCaseSQL(arrow bool) string {
 		from case_results cr
 		left join step_rollups_by_result sr on sr.result_id = cr.id
 		group by cr.experiment_id
+	),
+	` + stepTreeFlatteningCTEsSQL("case_steps") + `,
+	flattened_case_steps as materialized (
+		select st.*,
+		       w.resolved_parent_step_id,
+		       w.depth::uinteger as depth,
+		       cc.child_count::bigint as child_count,
+		       w.sort_path
+		from case_steps st
+		join walked_steps w
+		  on w.experiment_id = st.experiment_id
+		 and w.result_id = st.result_id
+		 and w.id = st.id
+		join step_child_counts cc
+		  on cc.experiment_id = st.experiment_id
+		 and cc.result_id = st.result_id
+		 and cc.id = st.id
 	)`
 
 	if arrow {
@@ -1984,7 +2001,9 @@ func buildGetCaseSQL(arrow bool) string {
 			caseID := st.case_id::varchar,
 			sourceStepID := st.source_step_id,
 			ordinal := st.ordinal,
-			parentStepID := st.parent_step_id,
+			parentStepID := st.resolved_parent_step_id,
+			depth := st.depth::uinteger,
+			childCount := st.child_count::bigint,
 			kind := st.kind,
 			name := st.name,
 			status := st.status,
@@ -2004,8 +2023,8 @@ func buildGetCaseSQL(arrow bool) string {
 			traceID := st.trace_id,
 			spanID := st.span_id,
 			toolCallCount := st.tool_call_count
-		) order by st.run_ord asc, st.result_id::varchar asc, st.ordinal asc nulls last, st.step_order asc), [])
-			from case_steps st) as steps
+		) order by st.run_ord asc, st.result_id::varchar asc, st.sort_path asc), [])
+			from flattened_case_steps st) as steps
 		from primary_case pc`
 	}
 
@@ -2105,7 +2124,9 @@ func buildGetCaseSQL(arrow bool) string {
 			'caseID', st.case_id::varchar,
 			'sourceStepID', st.source_step_id,
 			'ordinal', st.ordinal,
-			'parentStepID', st.parent_step_id,
+			'parentStepID', st.resolved_parent_step_id,
+			'depth', st.depth,
+			'childCount', st.child_count,
 			'kind', st.kind,
 			'name', st.name,
 			'status', st.status,
@@ -2125,8 +2146,8 @@ func buildGetCaseSQL(arrow bool) string {
 			'traceID', st.trace_id,
 			'spanID', st.span_id,
 			'toolCallCount', st.tool_call_count
-		) order by st.run_ord asc, st.result_id::varchar asc, st.ordinal asc nulls last, st.step_order asc))
-			from case_steps st), json('[]'))
+		) order by st.run_ord asc, st.result_id::varchar asc, st.sort_path asc))
+			from flattened_case_steps st), json('[]'))
 	)::varchar
 	from primary_case pc`
 }
@@ -2249,8 +2270,192 @@ func GetStepSummaries(ctx context.Context, db queryRower, stepID string, limit i
 	return json.RawMessage(raw), matchCount, nil
 }
 
+func stepTreeFlatteningCTEsSQL(sourceCTE string) string {
+	return `step_id_lookup as materialized (
+		select distinct experiment_id, result_id, id
+		from ` + sourceCTE + `
+	),
+	step_source_lookup as materialized (
+		select experiment_id,
+		       result_id,
+		       trim(source_step_id) as source_key,
+		       id
+		from ` + sourceCTE + `
+		where nullif(trim(source_step_id), '') is not null
+		qualify row_number() over (
+			partition by experiment_id, result_id, trim(source_step_id)
+			order by step_order asc, ordinal asc nulls last, id asc
+		) = 1
+	),
+	resolved_steps as materialized (
+		select s.*,
+		       case
+		           when nullif(trim(s.parent_step_id), '') is null then null::uuid
+		           when by_id.id is not null and by_id.id <> s.id then by_id.id
+		           when by_id.id is null and by_src.id is not null and by_src.id <> s.id then by_src.id
+		           else null::uuid
+		       end as effective_parent_id,
+		       case
+		           when nullif(trim(s.parent_step_id), '') is null then null::varchar
+		           when by_id.id = s.id then null::varchar
+		           when by_id.id is null and by_src.id = s.id then null::varchar
+		           when by_id.id is not null then by_id.id::varchar
+		           when by_src.id is not null then by_src.id::varchar
+		           else trim(s.parent_step_id)
+		       end as resolved_parent_step_id
+		from ` + sourceCTE + ` s
+		left join step_id_lookup by_id
+		  on by_id.experiment_id = s.experiment_id
+		 and by_id.result_id = s.result_id
+		 and by_id.id = try_cast(nullif(trim(s.parent_step_id), '') as uuid)
+		left join step_source_lookup by_src
+		  on by_src.experiment_id = s.experiment_id
+		 and by_src.result_id = s.result_id
+		 and by_src.source_key = trim(s.parent_step_id)
+		 and by_id.id is null
+	),
+	ranked_steps as materialized (
+		select r.*,
+		       row_number() over (
+		           partition by r.experiment_id, r.result_id, r.effective_parent_id
+		           order by r.step_order asc, r.ordinal asc nulls last, r.id asc
+		       )::bigint as sibling_rank,
+		       row_number() over (
+		           partition by r.experiment_id, r.result_id
+		           order by r.step_order asc, r.ordinal asc nulls last, r.id asc
+		       )::bigint as root_rank
+		from resolved_steps r
+	),
+	steps_tree as (
+		select r.experiment_id,
+		       r.result_id,
+		       r.id,
+		       r.effective_parent_id,
+		       r.resolved_parent_step_id,
+		       0::uinteger as depth,
+		       array[0::bigint, r.root_rank] as sort_path,
+		       array[r.id] as visited
+		from ranked_steps r
+		where r.effective_parent_id is null
+
+		union all
+
+		select r.experiment_id,
+		       r.result_id,
+		       r.id,
+		       r.effective_parent_id,
+		       r.resolved_parent_step_id,
+		       (st.depth + 1)::uinteger as depth,
+		       st.sort_path || array[r.sibling_rank] as sort_path,
+		       list_append(st.visited, r.id) as visited
+		from ranked_steps r
+		join steps_tree st
+		  on r.experiment_id = st.experiment_id
+		 and r.result_id = st.result_id
+		 and r.effective_parent_id = st.id
+		where st.depth < 64::uinteger
+		  and not list_contains(st.visited, r.id)
+	),
+	salvage_seed as materialized (
+		select r.*,
+		       row_number() over (
+		           partition by r.experiment_id, r.result_id
+		           order by r.step_order asc, r.ordinal asc nulls last, r.id asc
+		       )::bigint as entry_rank
+		from ranked_steps r
+		where not exists (
+			select 1
+			from steps_tree st
+			where st.experiment_id = r.experiment_id
+			  and st.result_id = r.result_id
+			  and st.id = r.id
+		)
+	),
+	salvage_walk as (
+		select sd.experiment_id,
+		       sd.result_id,
+		       sd.id,
+		       sd.effective_parent_id,
+		       sd.resolved_parent_step_id,
+		       sd.entry_rank,
+		       0::uinteger as depth,
+		       []::bigint[] as relative_path,
+		       array[sd.id] as visited
+		from salvage_seed sd
+
+		union all
+
+		select r.experiment_id,
+		       r.result_id,
+		       r.id,
+		       r.effective_parent_id,
+		       r.resolved_parent_step_id,
+		       sw.entry_rank,
+		       (sw.depth + 1)::uinteger as depth,
+		       sw.relative_path || array[r.sibling_rank] as relative_path,
+		       list_append(sw.visited, r.id) as visited
+		from salvage_seed r
+		join salvage_walk sw
+		  on r.experiment_id = sw.experiment_id
+		 and r.result_id = sw.result_id
+		 and r.effective_parent_id = sw.id
+		where sw.depth < 64::uinteger
+		  and not list_contains(sw.visited, r.id)
+	),
+	salvaged_steps as materialized (
+		select experiment_id,
+		       result_id,
+		       id,
+		       effective_parent_id,
+		       resolved_parent_step_id,
+		       depth,
+		       array[1::bigint, entry_rank] || relative_path as sort_path
+		from salvage_walk
+		qualify row_number() over (
+			partition by experiment_id, result_id, id
+			order by entry_rank asc, depth asc
+		) = 1
+	),
+	walked_steps as materialized (
+		select experiment_id,
+		       result_id,
+		       id,
+		       effective_parent_id,
+		       resolved_parent_step_id,
+		       depth,
+		       sort_path
+		from steps_tree
+
+		union all
+
+		select experiment_id,
+		       result_id,
+		       id,
+		       effective_parent_id,
+		       resolved_parent_step_id,
+		       depth,
+		       sort_path
+		from salvaged_steps
+	),
+	step_child_counts as materialized (
+		select p.experiment_id,
+		       p.result_id,
+		       p.id,
+		       count(c.id)::bigint as child_count
+		from walked_steps p
+		left join walked_steps c
+		  on c.experiment_id = p.experiment_id
+		 and c.result_id = p.result_id
+		 and c.effective_parent_id = p.id
+		 and c.depth > 0::uinteger
+		 and len(c.sort_path) = len(p.sort_path) + 1
+		 and c.sort_path[1:len(p.sort_path)] = p.sort_path
+		group by p.experiment_id, p.result_id, p.id
+	)`
+}
+
 func buildGetStepSQL(arrow bool) string {
-	sqlText := `with selected_step as (
+	sqlText := `with raw_step as materialized (
 		select s.experiment_id,
 		       s.id,
 		       s.case_id,
@@ -2290,6 +2495,34 @@ func buildGetStepSQL(arrow bool) string {
 		where s.experiment_id = $1::uuid and s.id = $2::uuid
 		order by s.step_order asc
 		limit 1
+	),
+	selected_step as (
+		select rs.* exclude(parent_step_id),
+		       case
+		           when nullif(trim(rs.parent_step_id), '') is null then null::varchar
+		           when by_id.id = rs.id then null::varchar
+		           when by_id.id is null and by_src.id = rs.id then null::varchar
+		           when by_id.id is not null then by_id.id::varchar
+		           when by_src.id is not null then by_src.id::varchar
+		           else trim(rs.parent_step_id)
+		       end as parent_step_id
+		from raw_step rs
+		left join lateral (
+			select distinct sib.id
+			from eval_step_rows sib
+			where sib.experiment_id = rs.experiment_id
+			  and sib.result_id = rs.result_id
+			  and sib.id = try_cast(nullif(trim(rs.parent_step_id), '') as uuid)
+		) by_id on true
+		left join lateral (
+			select sib.id
+			from eval_step_rows sib
+			where sib.experiment_id = rs.experiment_id
+			  and sib.result_id = rs.result_id
+			  and nullif(trim(sib.source_step_id), '') = trim(rs.parent_step_id)
+			order by sib.step_order asc, sib.ordinal asc nulls last, sib.id asc
+			limit 1
+		) by_src on by_id.id is null
 	)`
 	if arrow {
 		return sqlText + `

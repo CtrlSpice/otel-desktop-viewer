@@ -28,14 +28,17 @@
     resolveRunCurrencyMode,
   } from './eval-format'
   import StepsBarcode from './StepsBarcode.svelte'
-  import type { EvalStepJumpRequest } from './eval-steps'
+  import EvalStepIcon from './EvalStepIcon.svelte'
+  import {
+    findClosestVisibleStepID,
+    type EvalStepJumpRequest,
+    type EvalUserSelectedStep,
+  } from './eval-steps'
   import { floatingTooltip } from './floating-tooltip'
   import './eval-steps.css'
   import {
     buildEvalColumnCatalog,
     buildEvalTreeRows,
-    caseCouldHaveRetryLoop,
-    caseHasRetryLoop,
     columnOptionsForPicker,
     computeEvalRunFooterTotals,
     computeTreeAriaPositions,
@@ -43,8 +46,8 @@
     EMPTY_TEXT_CELL,
     evalCaseRowID,
     evalRepeatRowID,
+    evalStepRowID,
     evalTreeRowDotColor,
-    expandableLoopKeys,
     expandableTreeKeys,
     graderHasPassRule,
     isFailedTestCase,
@@ -61,7 +64,7 @@
     type EvalTreeSort,
   } from './eval-tree'
 
-  type EvalCaseFilterMode = 'all' | 'failed' | 'loops'
+  type EvalCaseFilterMode = 'all' | 'failed'
 
   type Props = {
     run: EvalRunDetail
@@ -80,7 +83,7 @@
     displayName: providedDisplayName,
     hasActiveSearch = false,
     selectedRowID = $bindable<string | null>(null),
-    runColor = 'var(--color-primary)',
+    runColor,
     onRequestCaseSteps,
     onExpandAllSteps,
     onCollapseAllSteps,
@@ -117,11 +120,9 @@
   let lastHydrationRunRef: EvalRunDetail | null = null
   let lastCaseHydrationSnapshots = new Map<string, CaseHydrationSnapshot>()
   let caseFilter = $state<EvalCaseFilterMode>('all')
-  let pendingExpandAllLoops = $state(false)
   let stepJumpSeq = 0
 
   const collapsedKeys = new SvelteSet<string>()
-  const expandedLoopKeys = new SvelteSet<string>()
   const disabledDefaultColumnIDs = new SvelteSet<string>()
   const enabledOptionalColumnIDs = new SvelteSet<string>()
 
@@ -170,9 +171,7 @@
       lastHydrationRunRef = run
       userSort = null
       caseFilter = 'all'
-      pendingExpandAllLoops = false
       collapsedKeys.clear()
-      expandedLoopKeys.clear()
       if (countRunStepRows(run) > AUTO_COLLAPSE_STEP_THRESHOLD) {
         for (const key of expandableTreeKeys(run)) {
           collapsedKeys.add(key)
@@ -222,16 +221,6 @@
         untrack(() => onExpandAllSteps?.(run.id, rehydrateIDs))
       }
     }
-  })
-
-  $effect.pre(() => {
-    if (!pendingExpandAllLoops) return
-    const loadedLoops = expandableLoopKeys(run.cases)
-    untrack(() => {
-      for (const key of loadedLoops) {
-        expandedLoopKeys.add(key)
-      }
-    })
   })
 
   let primaryGraderName = $derived(run.graders[0] ?? null)
@@ -308,46 +297,15 @@
   )
   let failedCaseSet = $derived(new Set(failedCaseIDs))
 
-  let retryLoopCaseIDs = $derived(
-    matchedCases.flatMap(tc => (caseHasRetryLoop(tc) ? [tc.id] : []))
+  let visibleCases = $derived(
+    caseFilter === 'failed'
+      ? matchedCases.filter(tc => failedCaseSet.has(tc.id))
+      : matchedCases
   )
-  let retryLoopCaseSet = $derived(new Set(retryLoopCaseIDs))
-
-  let unhydratedLoopCandidateIDs = $derived(
-    matchedCases.flatMap(tc =>
-      caseCouldHaveRetryLoop(tc) &&
-      !retryLoopCaseSet.has(tc.id) &&
-      tc.results.some(res => res.steps.length === 0)
-        ? [tc.id]
-        : []
-    )
-  )
-
-  function ensureLoopCandidatesHydrated() {
-    if (unhydratedLoopCandidateIDs.length > 0) {
-      onExpandAllSteps?.(run.id, unhydratedLoopCandidateIDs)
-    }
-  }
-
-  let visibleCases = $derived.by(() => {
-    if (caseFilter === 'failed') {
-      return matchedCases.filter(tc => failedCaseSet.has(tc.id))
-    }
-    if (caseFilter === 'loops') {
-      return matchedCases.filter(tc => retryLoopCaseSet.has(tc.id))
-    }
-    return matchedCases
-  })
   let visibleCaseSet = $derived(new Set(visibleCases.map(tc => tc.id)))
 
   let rows = $derived(
-    buildEvalTreeRows(
-      run,
-      visibleCases,
-      collapsedKeys,
-      expandedLoopKeys,
-      currencyMode
-    )
+    buildEvalTreeRows(run, visibleCases, collapsedKeys, currencyMode)
   )
 
   let rowAriaMeta = $derived(computeTreeAriaPositions(rows))
@@ -359,6 +317,41 @@
     }
     if (selectedRowID !== null && rows.some(r => r.id === selectedRowID)) {
       return
+    }
+    const parsedToggle = selectedRowID
+      ? parseEvalToggleKey(selectedRowID)
+      : null
+    if (parsedToggle?.kind === 'step' && parsedToggle.stepID) {
+      const tc = run.cases.find(item => item.id === parsedToggle.caseID)
+      const res = parsedToggle.resultID
+        ? tc?.results.find(item => item.id === parsedToggle.resultID)
+        : tc?.results.length === 1
+          ? tc.results[0]
+          : undefined
+      if (res) {
+        const parentKey = parsedToggle.resultID
+          ? evalRepeatRowID(parsedToggle.caseID, parsedToggle.resultID)
+          : evalCaseRowID(parsedToggle.caseID)
+        const visibleStepIDs = new Set<string>()
+        for (const row of rows) {
+          if (
+            row.kind === 'step' &&
+            row.stepID &&
+            row.caseID === parsedToggle.caseID
+          ) {
+            visibleStepIDs.add(row.id)
+          }
+        }
+        const closestID = findClosestVisibleStepID(
+          res.steps,
+          parsedToggle.stepID,
+          id => visibleStepIDs.has(evalStepRowID(parentKey, id))
+        )
+        if (closestID !== null) {
+          selectedRowID = evalStepRowID(parentKey, closestID)
+          return
+        }
+      }
     }
     const selCaseID = parseEvalCaseIDFromRowID(selectedRowID)
     const fallbackRow =
@@ -477,18 +470,13 @@
 
   function toggleCollapse(key: string) {
     const parsed = parseEvalToggleKey(key)
-    if (parsed?.kind === 'loop') {
-      pendingExpandAllLoops = false
-      if (expandedLoopKeys.has(key)) {
-        expandedLoopKeys.delete(key)
-      } else {
-        expandedLoopKeys.add(key)
-      }
-      return
-    }
     if (collapsedKeys.has(key)) {
       collapsedKeys.delete(key)
-      if (parsed?.caseID && caseNeedsStepHydration(parsed.caseID)) {
+      if (
+        parsed &&
+        parsed.kind !== 'step' &&
+        caseNeedsStepHydration(parsed.caseID)
+      ) {
         onRequestCaseSteps?.(run.id, parsed.caseID)
       }
     } else {
@@ -498,18 +486,12 @@
 
   function setAllCollapsed(collapse: boolean) {
     collapsedKeys.clear()
-    expandedLoopKeys.clear()
     if (collapse) {
-      pendingExpandAllLoops = false
       for (const key of expandableKeys) {
         collapsedKeys.add(key)
       }
       onCollapseAllSteps?.()
       return
-    }
-    pendingExpandAllLoops = true
-    for (const key of expandableLoopKeys(matchedCases)) {
-      expandedLoopKeys.add(key)
     }
     const missingCaseIDs = matchedCases
       .filter(tc => caseNeedsStepHydration(tc.id))
@@ -573,6 +555,51 @@
     }
   }
 
+  export function syncStepSelectionRowID(
+    target: EvalUserSelectedStep
+  ): string | null {
+    if (target.runID !== run.id || selectedCaseID !== target.caseID) {
+      return null
+    }
+    const tc = run.cases.find(item => item.id === target.caseID)
+    if (!tc) return null
+    const res =
+      tc.results.length > 1
+        ? target.resultID
+          ? tc.results.find(item => item.id === target.resultID)
+          : undefined
+        : tc.results[0]
+    if (!res) return null
+    const currentRow = rows.find(r => r.id === selectedRowID)
+    if (tc.results.length > 1 && currentRow?.kind === 'case') {
+      return null
+    }
+    const parentKey =
+      tc.results.length > 1
+        ? evalRepeatRowID(tc.id, res.id)
+        : evalCaseRowID(tc.id)
+    const exactID = evalStepRowID(parentKey, target.stepID)
+    if (rows.some(r => r.id === exactID)) {
+      return exactID
+    }
+    if (currentRow?.kind !== 'step') return null
+    const visibleStepIDs = new Set<string>()
+    for (const row of rows) {
+      if (
+        row.kind === 'step' &&
+        row.caseID === tc.id &&
+        row.id.startsWith(`${parentKey}:`)
+      ) {
+        visibleStepIDs.add(row.id)
+      }
+    }
+    if (visibleStepIDs.size === 0) return null
+    const closestID = findClosestVisibleStepID(res.steps, target.stepID, id =>
+      visibleStepIDs.has(evalStepRowID(parentKey, id))
+    )
+    return closestID !== null ? evalStepRowID(parentKey, closestID) : null
+  }
+
   function cellForColumn(
     row: EvalTreeRow,
     col: EvalTreeColumnDef
@@ -616,16 +643,9 @@
 )}
   {#if cell && (cell.valueText || cell.qualifier)}
     <span class="eval-grader-cell" class:eval-grader-cell--child={isChild}>
-      {#if !isChild && cell.dot !== 'none'}
-        <span class="eval-dot eval-dot--{cell.dot}" aria-hidden="true"></span>
-      {/if}
-      <span>
-        {cell.valueText}{#if cell.qualifier}<span
-            class="eval-grader-cell__qual"
-          >
-            {cell.valueText ? ` ${cell.qualifier}` : cell.qualifier}
-          </span>{/if}
-      </span>
+      {cell.valueText}{#if cell.qualifier}<span class="eval-grader-cell__qual">
+          {cell.valueText ? ` ${cell.qualifier}` : cell.qualifier}
+        </span>{/if}
     </span>
   {/if}
 {/snippet}
@@ -679,9 +699,6 @@
         showHeader={false}
         showCount
         count={caseFilter === 'all' ? 0 : 1}
-        onOpenChange={open => {
-          if (open) ensureLoopCandidatesHydrated()
-        }}
       >
         {#snippet icon()}
           <HugeiconsIcon
@@ -716,19 +733,6 @@
                 <span>Failed cases</span>
                 <span class="tabular-nums text-subtle">
                   [{failedCaseIDs.length}]
-                </span>
-              </FilterOption>
-              <FilterOption
-                selected={caseFilter === 'loops'}
-                onclick={() => {
-                  ensureLoopCandidatesHydrated()
-                  caseFilter = 'loops'
-                  close()
-                }}
-              >
-                <span>Retry loops</span>
-                <span class="tabular-nums text-subtle">
-                  [{retryLoopCaseIDs.length}]
                 </span>
               </FilterOption>
             </div>
@@ -851,7 +855,14 @@
         {#each rows as row, rowIdx (row.id)}
           {@const toggleKey = row.toggleKey}
           {@const ariaMeta = rowAriaMeta[rowIdx]}
-          {@const dotColor = evalTreeRowDotColor(row)}
+          {@const rowColor = evalTreeRowDotColor(row, runColor)}
+          {#snippet stepNode()}
+            <EvalStepIcon
+              kind={row.stepKind}
+              hasError={row.hasError}
+              color={runColor ?? 'var(--color-muted)'}
+            />
+          {/snippet}
           <tr
             class="table-row item-state"
             class:table-row--selected={selectedRowID === row.id}
@@ -877,8 +888,8 @@
                 name={row.label}
                 depth={row.depth}
                 tree={row.tree}
-                color={dotColor}
-                showDot={Boolean(dotColor)}
+                color={rowColor}
+                node={row.kind === 'step' ? stepNode : undefined}
                 subtreeCollapsed={row.subtreeCollapsed}
                 toggleLabel={toggleLabelForRow(row)}
                 onToggle={toggleKey
@@ -887,17 +898,12 @@
                 titleClass="flex items-center overflow-hidden"
               >
                 <span class="flex min-w-0 flex-1 items-center overflow-hidden">
-                  <span
-                    class="min-w-0 truncate text-base-content"
-                    class:eval-run-tree__loop-label={row.kind === 'loop'}
-                  >
+                  <span class="min-w-0 truncate text-base-content">
                     {row.label}
                   </span>
                   {#if row.qualifier}
                     <span
-                      class="ml-2"
-                      class:shrink-0={row.kind !== 'loop'}
-                      class:eval-run-tree__loop-qual={row.kind === 'loop'}
+                      class="ml-2 shrink-0"
                       class:eval-qualifier--error={row.qualifierTone ===
                         'error'}
                       class:text-subtle={row.qualifierTone !== 'error'}
@@ -911,7 +917,7 @@
 
             {#each activeColumns as col (col.id)}
               {#if col.kind === 'grader'}
-                <td class="table-cell text-right tabular-nums">
+                <td class="table-cell truncate text-right tabular-nums">
                   {@render renderGraderContent(
                     row.graderCells[col.id],
                     row.depth > 0
@@ -926,7 +932,7 @@
                       stepCount={bar.stepCount}
                       maxSteps={bar.maxSteps}
                       steps={bar.steps}
-                      {runColor}
+                      runColor={runColor ?? 'var(--color-muted)'}
                       groupLabel={`Steps for ${row.label}`}
                       onSelectSlot={slot => {
                         selectedRowID = row.id
@@ -1003,7 +1009,7 @@
           </th>
           {#each activeColumns as col (col.id)}
             {#if col.kind === 'grader'}
-              <td class="table-cell text-right tabular-nums">
+              <td class="table-cell truncate text-right tabular-nums">
                 {@render renderGraderContent(totals.graderCells[col.id], false)}
               </td>
             {:else if col.kind === 'steps'}
@@ -1105,7 +1111,7 @@
   }
 
   .eval-grader-cell {
-    @apply inline-flex min-w-0 items-center justify-end gap-2 whitespace-nowrap tabular-nums;
+    @apply whitespace-nowrap tabular-nums;
     color: var(--color-base-content);
   }
 
@@ -1123,27 +1129,8 @@
     color: var(--color-error);
   }
 
-  .eval-run-tree__loop-label {
-    flex: 0 1 auto;
-    min-width: min(5.5rem, 55%);
-  }
-
-  .eval-run-tree__loop-qual {
-    @apply min-w-0 truncate;
-    flex: 0 1 auto;
-    min-width: 2.5rem;
-  }
-
   .eval-dot {
     @apply size-2 shrink-0 rounded-full;
-  }
-
-  .eval-dot--pass {
-    background-color: var(--color-accent);
-  }
-
-  .eval-dot--warn {
-    background-color: var(--color-warning);
   }
 
   .eval-dot--fail {

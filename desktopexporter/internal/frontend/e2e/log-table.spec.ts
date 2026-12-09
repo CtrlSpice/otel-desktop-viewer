@@ -495,7 +495,8 @@ test('Details pins enriched trace context above scrolling fields', async ({
   await page.reload()
   const panel = page.locator('.log-detail-panel')
   const headings = panel.locator('summary.detail-bubble__heading')
-  await expect(headings).toHaveCount(0)
+  await expect(headings).toHaveCount(1)
+  await expect(headings.first()).toContainText('Trace context')
   const trace = panel.getByRole('region', { name: 'Trace context' })
   const card = trace.getByText('POST /checkout', { exact: true })
   await expect(card).toBeVisible()
@@ -508,7 +509,9 @@ test('Details pins enriched trace context above scrolling fields', async ({
   ).toHaveAttribute('href', `/traces/${traceID}?time=all&span=${spanID}`)
   expect(waterfallFetches).toBe(0)
   expect(associatedFetches).toBe(1)
-  expect(await trace.evaluate(element => element.closest('details'))).toBeNull()
+  expect(
+    await trace.evaluate(element => element.querySelector('details')?.open)
+  ).toBe(true)
   expect(
     await trace.evaluate(element => {
       const fields = element

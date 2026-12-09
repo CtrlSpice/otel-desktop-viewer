@@ -319,7 +319,7 @@
   }
 
   .log-detail-panel__trace {
-    @apply shrink-0;
+    @apply shrink-0 pt-2;
   }
 
   .log-detail-panel__body {

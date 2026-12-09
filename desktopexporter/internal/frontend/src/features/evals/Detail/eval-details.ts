@@ -6,22 +6,18 @@ import type {
   EvalRunDetail,
   EvalStep,
 } from '@/types/eval-types'
-import { formatDuration } from '@/utils/time'
 import {
   formatEvalCost,
   formatEvalScore,
   type EvalSemanticDot,
 } from '../eval-format'
-import { foldRetryLoops, type EvalRetryLoop } from '../eval-steps'
 import {
   caseDisplayName,
   caseOutcomeDot,
   computeCaseGraderCell,
   computeResultGraderCell,
   evalCaseRowID,
-  evalRepeatLoopPrefix,
   evalRepeatRowID,
-  evalSingleLoopPrefix,
   evalStepRowID,
   graderHasPassRule,
   isFiniteEvalNumber,
@@ -42,14 +38,6 @@ export type EvalDetailSelection =
       readonly caseIndex: number
       readonly result: EvalResult
       readonly repeatIndex: number
-    }
-  | {
-      readonly kind: 'loop'
-      readonly run: EvalRunDetail
-      readonly evalCase: EvalCase
-      readonly caseIndex: number
-      readonly result: EvalResult
-      readonly loop: EvalRetryLoop
     }
   | {
       readonly kind: 'step'
@@ -83,14 +71,36 @@ export type EvalDetailGraderRow = {
   readonly traceRef?: EvalTraceRef | null
 }
 
-export type EvalMetadataField = {
+export type EvalStoredMetadataAttribute = {
   readonly id: string
   readonly key: string
+  readonly value: AttributeValue
   readonly qualifier?: string
-  readonly type?: string
-  readonly value: string
-  readonly traceID?: string
-  readonly spanID?: string | null
+  readonly origin?: string
+}
+
+export type EvalCompareMetadataInputRun = {
+  readonly runID: string
+  readonly label: string
+  readonly isBase: boolean
+  readonly evalCase: EvalCase | null
+}
+
+export type EvalCompareMetadataRow = {
+  readonly id: string
+  readonly runID: string
+  readonly label: string
+  readonly isBase: boolean
+  readonly qualifier?: string
+  readonly value: AttributeValue
+}
+
+export type EvalCompareMetadataGroup = {
+  readonly id: string
+  readonly key: string
+  readonly origin?: string
+  readonly sharedValue: AttributeValue | null
+  readonly rows: readonly EvalCompareMetadataRow[]
 }
 
 export function atomicTraceRef(
@@ -119,24 +129,6 @@ export function resolveEvalSelectionTraceRef(
       atomicTraceRef(selection.result) ??
       atomicTraceRef(selection.run)
     )
-  }
-  if (selection.kind === 'loop') {
-    const steps = selection.loop.steps
-    if (steps.length > 0) {
-      const firstTraceID = steps[0]!.step.traceID?.trim() || ''
-      if (
-        firstTraceID &&
-        steps.every(
-          entry => (entry.step.traceID?.trim() || '') === firstTraceID
-        )
-      ) {
-        if (steps.length === 1) {
-          return atomicTraceRef(steps[0]!.step)
-        }
-        return { traceID: firstTraceID, spanID: null }
-      }
-    }
-    return atomicTraceRef(selection.result) ?? atomicTraceRef(selection.run)
   }
   if (selection.kind === 'repeat') {
     return atomicTraceRef(selection.result) ?? atomicTraceRef(selection.run)
@@ -175,23 +167,6 @@ export function resolveEvalSelection(
 
     if (evalCase.results.length === 1) {
       const result = evalCase.results[0]
-      const loopPrefix = evalSingleLoopPrefix(evalCase.id, result.id)
-      if (selectedRowID.startsWith(`${loopPrefix}:`)) {
-        const folded = foldRetryLoops(result.steps, loopPrefix)
-        const matched = folded.find(
-          item => item.kind === 'loop' && item.loop.key === selectedRowID
-        )
-        if (matched && matched.kind === 'loop') {
-          return {
-            kind: 'loop',
-            run,
-            evalCase,
-            caseIndex,
-            result,
-            loop: matched.loop,
-          }
-        }
-      }
       for (const step of result.steps) {
         if (selectedRowID === evalStepRowID(caseKey, step.id)) {
           return { kind: 'step', run, evalCase, caseIndex, result, step }
@@ -217,23 +192,6 @@ export function resolveEvalSelection(
         }
       }
       if (!selectedRowID.startsWith(`${repKey}:`)) continue
-      const repLoopPrefix = evalRepeatLoopPrefix(evalCase.id, result.id)
-      if (selectedRowID.startsWith(`${repLoopPrefix}:`)) {
-        const folded = foldRetryLoops(result.steps, repLoopPrefix)
-        const matched = folded.find(
-          item => item.kind === 'loop' && item.loop.key === selectedRowID
-        )
-        if (matched && matched.kind === 'loop') {
-          return {
-            kind: 'loop',
-            run,
-            evalCase,
-            caseIndex,
-            result,
-            loop: matched.loop,
-          }
-        }
-      }
       for (const step of result.steps) {
         if (selectedRowID === evalStepRowID(repKey, step.id)) {
           return { kind: 'step', run, evalCase, caseIndex, result, step }
@@ -259,25 +217,6 @@ function resultStatusPassFallback(result: EvalResult): boolean | null {
 export function buildEvalDetailHeader(
   selection: EvalDetailSelection
 ): EvalDetailHeader {
-  if (selection.kind === 'loop') {
-    if (selection.loop.errCount === 0) {
-      return {
-        title: selection.loop.toolName,
-        subtitle: '',
-        qualifier: `${selection.loop.turnCount} turns · Steps ${selection.loop.startIndex + 1} to ${selection.loop.endIndex + 1}`,
-        dot: 'none',
-        badgeText: '',
-      }
-    }
-    return {
-      title: selection.loop.toolName,
-      subtitle: `retry loop · ${selection.loop.errCount} failed`,
-      qualifier: '',
-      dot: 'fail',
-      badgeText: `Steps ${selection.loop.startIndex + 1} - ${selection.loop.endIndex + 1}`,
-    }
-  }
-
   if (selection.kind === 'step') {
     const rawName = selection.step.name?.trim() ?? ''
     const rawKind = selection.step.kind?.trim() ?? ''
@@ -503,22 +442,32 @@ export function buildEvalDetailGraders(
 export function formatTokenBreakdown(
   totalTokens: bigint | null,
   inputTokens: bigint | null,
-  outputTokens: bigint | null
+  outputTokens: bigint | null,
+  cacheTokens: bigint | null = null,
+  reasoningTokens: bigint | null = null
 ): string | null {
   const effectiveTotal =
     totalTokens ??
     (inputTokens !== null || outputTokens !== null
       ? (inputTokens ?? 0n) + (outputTokens ?? 0n)
       : null)
-  if (effectiveTotal === null) return null
+  const hasCached = cacheTokens !== null && cacheTokens > 0n
+  const hasReasoning = reasoningTokens !== null && reasoningTokens > 0n
+  if (effectiveTotal === null && !hasCached && !hasReasoning) return null
 
-  const totalLabel = effectiveTotal.toLocaleString()
-  if (inputTokens === null && outputTokens === null) {
-    return totalLabel
-  }
   const parts: string[] = []
   if (inputTokens !== null) parts.push(`${inputTokens.toLocaleString()} in`)
   if (outputTokens !== null) parts.push(`${outputTokens.toLocaleString()} out`)
+  if (hasCached) parts.push(`${cacheTokens.toLocaleString()} cached`)
+  if (hasReasoning) parts.push(`${reasoningTokens.toLocaleString()} reasoning`)
+
+  if (effectiveTotal === null) {
+    return parts.join(' / ')
+  }
+  const totalLabel = effectiveTotal.toLocaleString()
+  if (parts.length === 0) {
+    return totalLabel
+  }
   return `${totalLabel} (${parts.join(' / ')})`
 }
 
@@ -582,230 +531,374 @@ export function sumCaseCostWithCurrency(
   return { cost: sum, currency: singleCurrency ?? null }
 }
 
-export function buildEvalDetailMetadata(
-  selection: EvalDetailSelection
-): EvalMetadataField[] {
-  const fields: EvalMetadataField[] = []
+export function areAttributeValuesEqual(
+  left: AttributeValue,
+  right: AttributeValue
+): boolean {
+  return (
+    left.kind === right.kind &&
+    serializeAttributeValueToPlainJSON(left) ===
+      serializeAttributeValueToPlainJSON(right)
+  )
+}
 
-  if (selection.kind === 'loop') {
-    const { loop, result, run } = selection
-    if (loop.durationNs !== null) {
-      fields.push({
-        id: 'duration',
-        key: 'duration',
-        value: formatDuration(loop.durationNs),
+function unpackAttributeEntries(
+  attr: AttributeValue | null | undefined,
+  fallbackKey: string
+): { readonly key: string; readonly value: AttributeValue }[] {
+  if (!isPresentAttributeValue(attr)) return []
+  if (attr.kind === 'map') {
+    const out: { readonly key: string; readonly value: AttributeValue }[] = []
+    for (const entry of attr.value) {
+      if (isPresentAttributeValue(entry.value)) {
+        out.push({ key: entry.key, value: entry.value })
+      }
+    }
+    return out
+  }
+  return [{ key: fallbackKey, value: attr }]
+}
+
+export function buildEvalStoredMetadataAttributes(
+  selection: EvalDetailSelection
+): EvalStoredMetadataAttribute[] {
+  const out: EvalStoredMetadataAttribute[] = []
+  const caseKeys = new Set<string>()
+  const caseMeta = selection.evalCase.metadata
+
+  if (isPresentAttributeValue(caseMeta)) {
+    if (caseMeta.kind === 'map') {
+      for (let idx = 0; idx < caseMeta.value.length; idx++) {
+        const entry = caseMeta.value[idx]!
+        if (!isPresentAttributeValue(entry.value)) continue
+        caseKeys.add(entry.key)
+        out.push({
+          id: `case:meta:${idx}:${entry.key}`,
+          key: entry.key,
+          value: entry.value,
+        })
+      }
+    } else {
+      caseKeys.add('metadata')
+      out.push({
+        id: 'case:metadata',
+        key: 'metadata',
+        value: caseMeta,
       })
     }
-    if (loop.toolCallCount > 0) {
-      fields.push({
-        id: 'Tool calls',
-        key: 'Tool calls',
-        value: String(loop.toolCallCount),
-      })
-    }
-    const tokens = formatTokenBreakdown(loop.totalTokens, null, null)
-    if (tokens) {
-      fields.push({ id: 'total_tokens', key: 'total_tokens', value: tokens })
-    }
-    const cost = formatSingleCost(
-      loop.cost,
-      loop.costCurrency ?? result.costCurrency ?? run.costCurrency
-    )
-    if (cost) {
-      fields.push({ id: 'cost', key: 'cost', value: cost })
-    }
-    const traceRef = resolveEvalSelectionTraceRef(selection)
-    if (traceRef) {
-      fields.push({
-        id: 'trace_id',
-        key: 'trace_id',
-        value: traceRef.traceID,
-        traceID: traceRef.traceID,
-        spanID: traceRef.spanID,
-      })
-    }
-    return fields
   }
 
   if (selection.kind === 'step') {
-    const { step } = selection
-    if (step.duration !== null) {
-      fields.push({
-        id: 'duration',
-        key: 'duration',
-        value: formatDuration(step.duration),
+    const stepEntries = unpackAttributeEntries(selection.step.extras, 'extras')
+    for (let idx = 0; idx < stepEntries.length; idx++) {
+      const item = stepEntries[idx]!
+      out.push({
+        id: `step:extras:${idx}:${item.key}`,
+        key: item.key,
+        value: item.value,
+        origin: caseKeys.has(item.key) ? 'step' : undefined,
       })
     }
-    const tokens = formatTokenBreakdown(
-      step.totalTokens,
-      step.inputTokens,
-      step.outputTokens
+    return out
+  }
+
+  if (selection.kind === 'repeat') {
+    const repeatEntries = unpackAttributeEntries(
+      selection.result.extras,
+      'extras'
     )
-    if (tokens) {
-      fields.push({ id: 'total_tokens', key: 'total_tokens', value: tokens })
-    }
-    const cost = formatSingleCost(
-      step.cost,
-      step.costCurrency ?? selection.run.costCurrency
-    )
-    if (cost) {
-      fields.push({ id: 'cost', key: 'cost', value: cost })
-    }
-    const traceRef =
-      atomicTraceRef(step) ??
-      atomicTraceRef(selection.result) ??
-      atomicTraceRef(selection.run)
-    if (traceRef) {
-      fields.push({
-        id: 'trace_id',
-        key: 'trace_id',
-        value: traceRef.traceID,
-        traceID: traceRef.traceID,
-        spanID: traceRef.spanID,
+    for (let idx = 0; idx < repeatEntries.length; idx++) {
+      const item = repeatEntries[idx]!
+      out.push({
+        id: `repeat:${selection.result.id}:extras:${idx}:${item.key}`,
+        key: item.key,
+        value: item.value,
+        origin: caseKeys.has(item.key) ? 'extras' : undefined,
       })
     }
-    return fields
+    return out
   }
 
-  const { run, evalCase } = selection
-  const singleResult =
-    selection.kind === 'repeat'
-      ? selection.result
-      : evalCase.results.length === 1
-        ? evalCase.results[0]
-        : null
-
-  const duration = singleResult
-    ? singleResult.duration
-    : sumBigIntField(evalCase.results, r => r.duration)
-  if (duration !== null) {
-    fields.push({
-      id: 'duration',
-      key: 'duration',
-      value: formatDuration(duration),
-    })
+  const results = selection.evalCase.results
+  if (results.length === 1) {
+    const only = results[0]!
+    const singleEntries = unpackAttributeEntries(only.extras, 'extras')
+    for (let idx = 0; idx < singleEntries.length; idx++) {
+      const item = singleEntries[idx]!
+      out.push({
+        id: `result:${only.id}:extras:${idx}:${item.key}`,
+        key: item.key,
+        value: item.value,
+        origin: caseKeys.has(item.key) ? 'extras' : undefined,
+      })
+    }
+    return out
   }
 
-  const toolCalls = singleResult
-    ? singleResult.toolCallCount
-    : evalCase.toolCallCount
-  const hasToolError = singleResult
-    ? singleResult.hasToolError
-    : evalCase.hasToolError
-  if (toolCalls > 0 || hasToolError) {
-    fields.push({
-      id: 'Tool calls',
-      key: 'Tool calls',
-      value: String(toolCalls),
-    })
-  }
-
-  const totalTokens = singleResult
-    ? singleResult.totalTokens
-    : sumBigIntField(evalCase.results, r => r.totalTokens)
-  const inputTokens = singleResult
-    ? singleResult.inputTokens
-    : sumBigIntField(evalCase.results, r => r.inputTokens)
-  const outputTokens = singleResult
-    ? singleResult.outputTokens
-    : sumBigIntField(evalCase.results, r => r.outputTokens)
-  const tokens = formatTokenBreakdown(totalTokens, inputTokens, outputTokens)
-  if (tokens) {
-    fields.push({ id: 'total_tokens', key: 'total_tokens', value: tokens })
-  }
-
-  const costData = singleResult
-    ? {
-        cost: singleResult.cost,
-        currency: singleResult.costCurrency ?? run.costCurrency,
-      }
-    : (() => {
-        const summed = sumCaseCostWithCurrency(evalCase.results)
-        return {
-          cost: summed.cost,
-          currency: summed.currency ?? run.costCurrency,
+  if (results.length > 1) {
+    const keyOrder: string[] = []
+    const byKey = new Map<
+      string,
+      {
+        readonly repeatIdx: number
+        readonly resultID: string
+        readonly qualifier: string
+        readonly value: AttributeValue
+        readonly occIdx: number
+      }[]
+    >()
+    for (let rIdx = 0; rIdx < results.length; rIdx++) {
+      const res = results[rIdx]!
+      const repQualifier = `#${(res.repeatIndex ?? rIdx) + 1}`
+      const entries = unpackAttributeEntries(res.extras, 'extras')
+      for (let eIdx = 0; eIdx < entries.length; eIdx++) {
+        const item = entries[eIdx]!
+        let bucket = byKey.get(item.key)
+        if (!bucket) {
+          bucket = []
+          byKey.set(item.key, bucket)
+          keyOrder.push(item.key)
         }
-      })()
-  const cost = formatSingleCost(costData.cost, costData.currency)
-  if (cost) {
-    fields.push({ id: 'cost', key: 'cost', value: cost })
+        bucket.push({
+          repeatIdx: rIdx,
+          resultID: res.id,
+          qualifier: repQualifier,
+          value: item.value,
+          occIdx: eIdx,
+        })
+      }
+    }
+    for (const key of keyOrder) {
+      const occs = byKey.get(key)!
+      const origin = caseKeys.has(key) ? 'extras' : undefined
+      const uniqueRepeats = new Set<number>()
+      for (const occ of occs) uniqueRepeats.add(occ.repeatIdx)
+      const firstVal = occs[0]!.value
+      const allIdentical =
+        occs.length === results.length &&
+        uniqueRepeats.size === results.length &&
+        occs.every(o => areAttributeValuesEqual(firstVal, o.value))
+      if (allIdentical) {
+        out.push({
+          id: `case:extras:${key}`,
+          key,
+          value: firstVal,
+          origin,
+        })
+      } else {
+        for (const occ of occs) {
+          out.push({
+            id: `repeat:${occ.resultID}:extras:${occ.occIdx}:${key}`,
+            key,
+            qualifier: occ.qualifier,
+            value: occ.value,
+            origin,
+          })
+        }
+      }
+    }
   }
 
-  if (singleResult) {
-    const traceRef = atomicTraceRef(singleResult) ?? atomicTraceRef(run)
-    if (traceRef) {
-      fields.push({
-        id: 'trace_id',
-        key: 'trace_id',
-        value: traceRef.traceID,
-        traceID: traceRef.traceID,
-        spanID: traceRef.spanID,
+  return out
+}
+
+function collectRunExtrasRows(
+  run: EvalCompareMetadataInputRun,
+  results: readonly EvalResult[]
+): {
+  readonly key: string
+  readonly id: string
+  readonly qualifier?: string
+  readonly value: AttributeValue
+}[] {
+  if (results.length === 0) return []
+  if (results.length === 1) {
+    const only = results[0]!
+    const entries = unpackAttributeEntries(only.extras, 'extras')
+    const out: {
+      readonly key: string
+      readonly id: string
+      readonly qualifier?: string
+      readonly value: AttributeValue
+    }[] = []
+    for (let idx = 0; idx < entries.length; idx++) {
+      const item = entries[idx]!
+      out.push({
+        key: item.key,
+        id: `${run.runID}:${only.id}:${idx}:${item.key}`,
+        value: item.value,
       })
     }
-  } else {
-    let anyResultTrace = false
-    for (let idx = 0; idx < evalCase.results.length; idx++) {
-      const res = evalCase.results[idx]
-      const resultTraceRef = atomicTraceRef(res)
-      if (resultTraceRef) {
-        anyResultTrace = true
-        fields.push({
-          id: `trace_id:${res.id}`,
-          key: 'trace_id',
-          qualifier: `#${(res.repeatIndex ?? idx) + 1}`,
-          value: resultTraceRef.traceID,
-          traceID: resultTraceRef.traceID,
-          spanID: resultTraceRef.spanID,
-        })
+    return out
+  }
+
+  const keyOrder: string[] = []
+  const byKey = new Map<
+    string,
+    {
+      readonly repeatIdx: number
+      readonly resultID: string
+      readonly qualifier: string
+      readonly value: AttributeValue
+      readonly occIdx: number
+    }[]
+  >()
+  for (let rIdx = 0; rIdx < results.length; rIdx++) {
+    const res = results[rIdx]!
+    const repQualifier = `#${(res.repeatIndex ?? rIdx) + 1}`
+    const entries = unpackAttributeEntries(res.extras, 'extras')
+    for (let eIdx = 0; eIdx < entries.length; eIdx++) {
+      const item = entries[eIdx]!
+      let bucket = byKey.get(item.key)
+      if (!bucket) {
+        bucket = []
+        byKey.set(item.key, bucket)
+        keyOrder.push(item.key)
       }
-    }
-    if (!anyResultTrace) {
-      const runTraceRef = atomicTraceRef(run)
-      if (runTraceRef) {
-        fields.push({
-          id: 'trace_id',
-          key: 'trace_id',
-          value: runTraceRef.traceID,
-          traceID: runTraceRef.traceID,
-          spanID: runTraceRef.spanID,
-        })
-      }
+      bucket.push({
+        repeatIdx: rIdx,
+        resultID: res.id,
+        qualifier: repQualifier,
+        value: item.value,
+        occIdx: eIdx,
+      })
     }
   }
 
-  if (evalCase.sourceCaseID?.trim()) {
-    fields.push({
-      id: 'source_case_id',
-      key: 'source_case_id',
-      type: 'string',
-      value: evalCase.sourceCaseID.trim(),
+  const out: {
+    readonly key: string
+    readonly id: string
+    readonly qualifier?: string
+    readonly value: AttributeValue
+  }[] = []
+  for (const key of keyOrder) {
+    const occs = byKey.get(key)!
+    const uniqueRepeats = new Set<number>()
+    for (const occ of occs) uniqueRepeats.add(occ.repeatIdx)
+    const firstVal = occs[0]!.value
+    const allIdentical =
+      occs.length === results.length &&
+      uniqueRepeats.size === results.length &&
+      occs.every(o => areAttributeValuesEqual(firstVal, o.value))
+    if (allIdentical) {
+      out.push({
+        key,
+        id: `${run.runID}:extras:${key}`,
+        value: firstVal,
+      })
+    } else {
+      for (const occ of occs) {
+        out.push({
+          key,
+          id: `${run.runID}:${occ.resultID}:${occ.occIdx}:${key}`,
+          qualifier: occ.qualifier,
+          value: occ.value,
+        })
+      }
+    }
+  }
+  return out
+}
+
+export function buildEvalCompareStoredMetadata(
+  runs: readonly EvalCompareMetadataInputRun[]
+): EvalCompareMetadataGroup[] {
+  let presentRunCount = 0
+  const caseMetaKeys = new Set<string>()
+  const groupOrder: string[] = []
+  const groupsByID = new Map<
+    string,
+    {
+      readonly id: string
+      readonly key: string
+      readonly origin?: string
+      readonly rows: EvalCompareMetadataRow[]
+    }
+  >()
+
+  const pushToGroup = (
+    groupID: string,
+    key: string,
+    origin: string | undefined,
+    row: EvalCompareMetadataRow
+  ) => {
+    let bucket = groupsByID.get(groupID)
+    if (!bucket) {
+      bucket = { id: groupID, key, origin, rows: [] }
+      groupsByID.set(groupID, bucket)
+      groupOrder.push(groupID)
+    }
+    bucket.rows.push(row)
+  }
+
+  for (const run of runs) {
+    if (!run.evalCase) continue
+    presentRunCount++
+    const metaEntries = unpackAttributeEntries(
+      run.evalCase.metadata,
+      'metadata'
+    )
+    for (let idx = 0; idx < metaEntries.length; idx++) {
+      const item = metaEntries[idx]!
+      caseMetaKeys.add(item.key)
+      pushToGroup(`meta:${item.key}`, item.key, undefined, {
+        id: `${run.runID}:meta:${idx}:${item.key}`,
+        runID: run.runID,
+        label: run.label,
+        isBase: run.isBase,
+        value: item.value,
+      })
+    }
+  }
+
+  for (const run of runs) {
+    if (!run.evalCase) continue
+    const extrasRows = collectRunExtrasRows(run, run.evalCase.results)
+    for (const item of extrasRows) {
+      const origin = caseMetaKeys.has(item.key) ? 'extras' : undefined
+      pushToGroup(`extras:${item.key}`, item.key, origin, {
+        id: item.id,
+        runID: run.runID,
+        label: run.label,
+        isBase: run.isBase,
+        qualifier: item.qualifier,
+        value: item.value,
+      })
+    }
+  }
+
+  const out: EvalCompareMetadataGroup[] = []
+  for (const groupID of groupOrder) {
+    const bucket = groupsByID.get(groupID)!
+    let sharedValue: AttributeValue | null = null
+    if (
+      presentRunCount > 0 &&
+      bucket.rows.length === presentRunCount &&
+      bucket.rows.every(r => r.qualifier === undefined)
+    ) {
+      const firstVal = bucket.rows[0]!.value
+      const distinctRuns = new Set<string>()
+      let allMatch = true
+      for (const row of bucket.rows) {
+        distinctRuns.add(row.runID)
+        if (!areAttributeValuesEqual(firstVal, row.value)) {
+          allMatch = false
+          break
+        }
+      }
+      if (allMatch && distinctRuns.size === presentRunCount) {
+        sharedValue = firstVal
+      }
+    }
+    out.push({
+      id: bucket.id,
+      key: bucket.key,
+      origin: bucket.origin,
+      sharedValue,
+      rows: bucket.rows,
     })
   }
-  if (run.dataset.trim()) {
-    fields.push({
-      id: 'evaluation',
-      key: 'evaluation',
-      type: 'string',
-      value: run.dataset.trim(),
-    })
-  }
-  if (run.model?.trim()) {
-    fields.push({
-      id: 'model',
-      key: 'model',
-      type: 'string',
-      value: run.model.trim(),
-    })
-  }
-  if (run.agent?.trim()) {
-    fields.push({
-      id: 'agent',
-      key: 'agent',
-      type: 'string',
-      value: run.agent.trim(),
-    })
-  }
-  return fields
+  return out
 }
 
 function serializeAttributeValueToPlainJSON(value: AttributeValue): string {
@@ -954,18 +1047,6 @@ export function serializeEvalSelectionJSON(
           ['target', serializeOptionalAttribute(selection.evalCase.target)],
           ['result', serializeResultJSON(selection.result)],
         ])
-      case 'loop':
-        return formatJsonObject([
-          ['runID', JSON.stringify(selection.run.id)],
-          ['caseID', JSON.stringify(selection.evalCase.id)],
-          ['resultID', JSON.stringify(selection.result.id)],
-          ['toolName', JSON.stringify(selection.loop.toolName)],
-          ['failedCount', String(selection.loop.errCount)],
-          [
-            'steps',
-            `[${selection.loop.steps.map(item => serializeStepJSON(item.step)).join(',')}]`,
-          ],
-        ])
       case 'step':
         return formatJsonObject([
           ['runID', JSON.stringify(selection.run.id)],
@@ -987,8 +1068,6 @@ export function evalSelectionDownloadFilename(
       return `eval-case-${selection.evalCase.id}.json`
     case 'repeat':
       return `eval-result-${selection.result.id}.json`
-    case 'loop':
-      return `eval-loop-${selection.evalCase.id}-${selection.loop.startIndex + 1}.json`
     case 'step':
       return `eval-step-${selection.step.id}.json`
   }

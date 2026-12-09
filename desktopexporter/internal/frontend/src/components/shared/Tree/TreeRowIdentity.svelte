@@ -11,7 +11,6 @@
     node,
     subtreeCollapsed = false,
     showStem = true,
-    showDot = true,
     toggleLabel,
     onToggle,
     children,
@@ -26,7 +25,6 @@
     node?: Snippet
     subtreeCollapsed?: boolean
     showStem?: boolean
-    showDot?: boolean
     toggleLabel?: string
     onToggle?: () => void
     children: Snippet
@@ -43,7 +41,6 @@
     {node}
     {subtreeCollapsed}
     {showStem}
-    {showDot}
   />{/snippet}
 
 <div class="tree-row-identity">

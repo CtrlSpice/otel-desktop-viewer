@@ -33,6 +33,7 @@
     drawerChromeToolbar?: Snippet
     hideTimeFilter?: boolean
     drawerSearch?: Snippet
+    drawerTitleAction?: Snippet
     drawerControls?: Snippet
     drawerFooter?: Snippet
     /** Custom left-pane content, such as Home's welcome, import and services. */
@@ -98,6 +99,7 @@
     drawerChromeToolbar,
     hideTimeFilter,
     drawerSearch,
+    drawerTitleAction,
     drawerControls,
     drawerFooter,
     drawerContent,
@@ -186,6 +188,7 @@
     {drawerChromeToolbar}
     {hideTimeFilter}
     {drawerSearch}
+    {drawerTitleAction}
     {drawerControls}
     {drawerContent}
     {hideDrawer}

@@ -207,7 +207,7 @@ function makeRun(
 }
 
 describe('EvalCompareDetails', () => {
-  it('renders legend, stacked graders, error banner, outputs, target, collapsed Steps, Metadata with trace_id, and collapsed Input', async () => {
+  it('renders stacked graders without model subtitles, outputs, target, Steps without active-step-banner, hoisted Trace context, collapsed Input, and omits empty Metadata', async () => {
     const baseRun = makeRun('run-base', 'gpt-5', [
       makeCase({
         results: [
@@ -220,48 +220,55 @@ describe('EvalCompareDetails', () => {
       }),
     ])
 
-    const targetRun = makeRun('run-target', 'claude-sonnet', [
-      makeCase({
-        results: [
-          makeResult({
-            id: 'res-target',
-            hasError: true,
-            errorMessage: 'upstream gateway timeout',
-            output: {
-              kind: 'string',
-              value: 'Timeout before identifying root cause',
-            },
-            duration: 2_100_000_000n,
-            totalTokens: 1_650n,
-            cost: 0.039,
-            traceID: 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb',
-            grades: [
-              makeGrade({
-                id: 'g-t1',
-                passed: false,
-                score: 0.25,
-                explanation: 'Missed connection pool metric.',
-              }),
-            ],
-            steps: [
-              makeStep({
-                id: 's-t1',
-                kind: 'model',
-                name: 'reason',
-                duration: 300_000_000n,
-              }),
-              makeStep({
-                id: 's-t2',
-                kind: 'tool',
-                name: 'fetch_traces',
-                hasError: true,
-                errorMessage: 'context deadline exceeded',
-              }),
-            ],
-          }),
-        ],
-      }),
-    ])
+    const targetRun = makeRun(
+      'run-target',
+      'claude-sonnet',
+      [
+        makeCase({
+          results: [
+            makeResult({
+              id: 'res-target',
+              hasError: true,
+              errorMessage: 'upstream gateway timeout',
+              output: {
+                kind: 'string',
+                value: 'Timeout before identifying root cause',
+              },
+              duration: 2_100_000_000n,
+              inputTokens: 1_200n,
+              outputTokens: 450n,
+              totalTokens: 1_650n,
+              cost: 0.039,
+              traceID: 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb',
+              grades: [
+                makeGrade({
+                  id: 'g-t1',
+                  passed: false,
+                  score: 0.25,
+                  explanation: 'Missed connection pool metric.',
+                }),
+              ],
+              steps: [
+                makeStep({
+                  id: 's-t1',
+                  kind: 'model',
+                  name: 'reason',
+                  duration: 300_000_000n,
+                }),
+                makeStep({
+                  id: 's-t2',
+                  kind: 'tool',
+                  name: 'fetch_traces',
+                  hasError: true,
+                  errorMessage: 'context deadline exceeded',
+                }),
+              ],
+            }),
+          ],
+        }),
+      ],
+      { model: 'anthropic-claude-4.6-sonnet' }
+    )
 
     const model = buildEvalComparison(baseRun, [targetRun])
     const row = model.rows[0]
@@ -286,10 +293,18 @@ describe('EvalCompareDetails', () => {
       within(header).getByRole('button', { name: 'Download comparison' })
     ).toBeVisible()
 
-    // Graders stacked with 2-row cards (Row 1: run name + · base + result; Row 2: subtle model + delta)
+    // Top Results DetailBubble starts open and collapses cleanly on click.
+    const resultsSummary = screen
+      .getByText('Results', { selector: 'summary span' })
+      .closest('summary')!
+    const resultsDetails = resultsSummary.closest('details')!
+    expect(resultsDetails.open).toBe(true)
+
+    // Graders stacked with clean single-line header (run name + · base on left, score + delta on right, no model subtitle)
     const graderGroup = screen.getByRole('group', {
       name: 'reward comparison',
     })
+    expect(graderGroup.querySelector('.compare-card-sub')).toBeNull()
     const baseGradeCard = within(graderGroup)
       .getByText('· base')
       .closest('.compare-grade-item') as HTMLElement
@@ -302,7 +317,9 @@ describe('EvalCompareDetails', () => {
     )
     expect(within(baseGradeCard).getByText(/1\.00.*\(Pass\)/)).toBeVisible()
     expect(within(targetGradeCard).getByText('claude-sonnet')).toBeVisible()
-    expect(within(targetGradeCard).getByText('gpt-5')).toBeVisible()
+    expect(
+      within(targetGradeCard).queryByText('anthropic-claude-4.6-sonnet')
+    ).toBeNull()
     expect(within(targetGradeCard).getByText('-0.75')).toBeVisible()
     expect(
       within(graderGroup).getByText('Correctly identified pool exhaustion.')
@@ -313,11 +330,16 @@ describe('EvalCompareDetails', () => {
 
     // Stored result error_message rendered with the same run-colour card and backdrop var
     expect(document.querySelector('.eval-details__error-section')).toBeNull()
-    const errorGroup = screen.getByRole('group', { name: 'error_message' })
+    const errorGroup = document
+      .querySelector('.compare-error-row')!
+      .closest<HTMLElement>('[role="group"][aria-label="error_message"]')!
     expect(within(errorGroup).getByText('error_message')).toBeVisible()
     const errorCard = errorGroup.querySelector('.compare-error-row')!
     expect(errorCard).not.toBeNull()
     expect(errorCard.getAttribute('style')).toContain('--run-color: #f0a65b')
+    expect(
+      within(errorGroup).queryByText('anthropic-claude-4.6-sonnet')
+    ).toBeNull()
     expect(
       within(errorGroup).getByText('upstream gateway timeout')
     ).toBeVisible()
@@ -327,68 +349,109 @@ describe('EvalCompareDetails', () => {
       })
     ).toBeVisible()
 
-    // Outputs + visible shared target (plain output heading)
+    // Outputs + visible shared target (plain output heading, no model subtitles)
     const outputGroup = screen.getByRole('group', { name: 'output comparison' })
     expect(outputGroup).toBeVisible()
     expect(within(outputGroup).getByText('output')).toBeVisible()
     expect(within(outputGroup).queryByText('string')).toBeNull()
     expect(
+      within(outputGroup).queryByText('anthropic-claude-4.6-sonnet')
+    ).toBeNull()
+    expect(
       screen.getByText('Timeout before identifying root cause')
     ).toBeVisible()
     expect(screen.getByText('checkout-api pool exhaustion')).toBeVisible()
 
-    // Steps DetailBubble starts open with Failed [1] | All switch, 60-slot barcodes, and failed rows
+    // Steps DetailBubble starts open with hoisted ErrorNavigationBadge, no active-step-banner, and centered pager
+    expect(screen.queryByText('Tokens per step')).toBeNull()
+    expect(screen.queryByText('Cost per step')).toBeNull()
     const stepsSummary = screen.getByText('Steps').closest('summary')!
     const stepsDetails = stepsSummary.closest('details')!
     const stepsBubble = stepsDetails.closest('.detail-bubble') as HTMLElement
     expect(stepsDetails.open).toBe(true)
+    expect(stepsDetails.querySelector('.active-step-banner')).toBeNull()
     expect(
-      within(stepsBubble).getByRole('button', { name: 'Failed [1]' })
-    ).toHaveAttribute('aria-pressed', 'true')
-    expect(
-      within(stepsBubble).getByRole('button', { name: 'All' })
-    ).toHaveAttribute('aria-pressed', 'false')
-    expect(within(stepsDetails).getByText('fetch_traces')).toBeVisible()
+      within(stepsBubble).getByRole('group', { name: 'Error navigation' })
+    ).toHaveTextContent('[1/1 err]')
+    const stepsPager = within(stepsBubble).getByRole('group', {
+      name: 'step navigation',
+    })
+    expect(stepsPager).toHaveTextContent('2 / 2 steps')
+    const stepFields = within(stepsBubble).getByRole('table', {
+      name: 'Selected step fields',
+    })
+    const stepIdentityRow = within(stepFields).getByRole('group', {
+      name: 'step',
+    })
+    expect(stepIdentityRow).toHaveTextContent('tool')
+    expect(stepIdentityRow).toHaveTextContent('claude-sonnet')
+    expect(stepIdentityRow).toHaveTextContent('fetch_traces')
     expect(
       within(stepsDetails).getByText('context deadline exceeded')
     ).toBeVisible()
-    expect(within(stepsDetails).queryByText('reason')).toBeNull()
 
     await fireEvent.click(
-      within(stepsBubble).getByRole('button', { name: 'All' })
+      within(stepsPager).getByRole('button', { name: 'Previous step' })
     )
     await waitFor(() => {
-      expect(within(stepsDetails).getByText('reason')).toBeVisible()
+      expect(stepsPager).toHaveTextContent('1 / 2 steps')
+      expect(
+        within(stepFields).getByRole('group', { name: 'step' })
+      ).toHaveTextContent('reason')
     })
 
-    // Metadata with duration, Tool calls, total_tokens, cost, trace_id link
-    const durationGroup = screen.getByRole('group', { name: 'duration' })
-    expect(durationGroup).toBeVisible()
-    expect(within(durationGroup).getByText('· base')).toHaveClass(
-      'text-secondary'
-    )
-    expect(within(durationGroup).getByText('gpt-5')).toBeVisible()
-    expect(within(durationGroup).getByText('claude-sonnet')).toBeVisible()
-    expect(within(durationGroup).getByText('· gpt-5')).toBeVisible()
-    expect(screen.getByRole('group', { name: 'Tool calls' })).toBeVisible()
-    expect(screen.getByRole('group', { name: 'total_tokens' })).toBeVisible()
-    expect(screen.getByRole('group', { name: 'cost' })).toBeVisible()
-    const traceIDGroup = screen.getByRole('group', { name: 'trace_id' })
-    expect(within(traceIDGroup).getByText('· base')).toHaveClass(
+    // Trace context sits right after Steps and before Input and Metadata, listing differing trace links cleanly
+    const traceRegion = screen.getByRole('region', { name: 'Trace context' })
+    expect(within(traceRegion).getByText('· base')).toHaveClass(
       'text-secondary'
     )
     expect(
-      screen.getByRole('link', {
+      within(traceRegion).getByRole('link', {
         name: 'Open span 2222222222222222 in trace aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
       })
     ).toHaveAttribute(
       'href',
       '/traces/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa?span=2222222222222222'
     )
+    expect(
+      within(traceRegion).getByRole('link', {
+        name: 'Open span 2222222222222222 in trace bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb',
+      })
+    ).toHaveAttribute(
+      'href',
+      '/traces/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb?span=2222222222222222'
+    )
 
-    // Input collapsed by default, opens on click, and has no repeated inner input row
+    // Empty Metadata is omitted completely when case.metadata and result.extras are null.
+    expect(document.querySelector('.compare-metadata-fields')).toBeNull()
+    expect(
+      screen.queryByText('Metadata', { selector: 'summary span' })
+    ).toBeNull()
+    expect(
+      screen.queryByRole('table', { name: 'Test case metadata' })
+    ).toBeNull()
+
+    // Section order: Steps -> Trace context -> Input
+    const scrollContainer = document.querySelector(
+      '.eval-compare-details__scroll'
+    ) as HTMLElement
+    const stepsWrap = stepsBubble.closest('.eval-compare-details__bubble')!
+    const traceWrap = traceRegion.closest('.eval-compare-details__bubble')!
     const inputSummary = screen.getByText('Input').closest('summary')!
     const inputDetails = inputSummary.closest('details')!
+    const inputWrap = inputDetails.closest('.eval-compare-details__bubble')!
+    expect([...scrollContainer.children].slice(-3)).toEqual([
+      stepsWrap,
+      traceWrap,
+      inputWrap,
+    ])
+
+    await fireEvent.click(resultsSummary)
+    await waitFor(() => {
+      expect(resultsDetails.open).toBe(false)
+    })
+
+    // Input collapsed by default, opens on click, and has no repeated inner input row
     expect(inputDetails.open).toBe(false)
     await fireEvent.click(inputSummary)
     await waitFor(() => {
@@ -396,6 +459,215 @@ describe('EvalCompareDetails', () => {
       expect(screen.getByText('Investigate checkout 500s')).toBeVisible()
     })
     expect(within(inputDetails).queryByRole('table')).not.toBeInTheDocument()
+  })
+
+  it('deduplicates shared stored metadata and labels base rows on differing Compare metadata attributes', async () => {
+    const baseRun = makeRun('run-base', 'gpt-5', [
+      makeCase({
+        metadata: {
+          kind: 'map',
+          value: [
+            {
+              key: 'service',
+              value: { kind: 'string', value: 'checkout-api' },
+            },
+            { key: 'region', value: { kind: 'string', value: 'west' } },
+          ],
+        },
+        results: [
+          makeResult({
+            id: 'res-base',
+            extras: {
+              kind: 'map',
+              value: [
+                {
+                  key: 'sandbox',
+                  value: { kind: 'string', value: 'docker-1' },
+                },
+                {
+                  key: 'region',
+                  value: { kind: 'string', value: 'us-west-2' },
+                },
+              ],
+            },
+            steps: [makeStep({ id: 's-b', name: 'read_metrics' })],
+          }),
+        ],
+      }),
+    ])
+    const targetRun = makeRun('run-target', 'claude-sonnet', [
+      makeCase({
+        metadata: {
+          kind: 'map',
+          value: [
+            {
+              key: 'service',
+              value: { kind: 'string', value: 'checkout-api' },
+            },
+            { key: 'region', value: { kind: 'string', value: 'west' } },
+          ],
+        },
+        results: [
+          makeResult({
+            id: 'res-target',
+            extras: {
+              kind: 'map',
+              value: [
+                {
+                  key: 'sandbox',
+                  value: { kind: 'string', value: 'firecracker' },
+                },
+                {
+                  key: 'region',
+                  value: { kind: 'string', value: 'ca-central-1' },
+                },
+              ],
+            },
+            steps: [makeStep({ id: 's-t', name: 'read_metrics' })],
+          }),
+        ],
+      }),
+    ])
+    const model = buildEvalComparison(baseRun, [targetRun])
+    const colors = new Map([
+      ['run-base', '#6e8efb'],
+      ['run-target', '#f0a65b'],
+    ])
+
+    renderWithContexts(EvalCompareDetails, {
+      model,
+      row: model.rows[0],
+      runColors: colors,
+    })
+
+    const metadataFields = document.querySelector(
+      '.compare-metadata-fields'
+    ) as HTMLElement
+    expect(metadataFields).not.toBeNull()
+    expect(
+      within(metadataFields).queryByRole('group', { name: 'duration' })
+    ).toBeNull()
+    expect(
+      within(metadataFields).queryByRole('group', { name: 'tool_calls' })
+    ).toBeNull()
+    expect(
+      within(metadataFields).queryByRole('group', { name: 'total_tokens' })
+    ).toBeNull()
+    expect(
+      within(metadataFields).queryByRole('group', { name: 'cost' })
+    ).toBeNull()
+    expect(
+      within(metadataFields).queryByRole('group', { name: 'trace_id' })
+    ).toBeNull()
+
+    // Shared identical case.metadata attributes render once in the metadata table.
+    const sharedTable = within(metadataFields).getByRole('table', {
+      name: 'Test case metadata',
+    })
+    expect(within(sharedTable).getAllByText('checkout-api')).toHaveLength(1)
+    expect(within(sharedTable).getAllByText('west')).toHaveLength(1)
+
+    // Differing extras render dot-keyed cards with sr-only labels, floatingTooltip, and visible · base tag.
+    const sandboxGroup = within(metadataFields).getByRole('group', {
+      name: 'sandbox',
+    })
+    expect(within(sandboxGroup).getByText('docker-1')).toBeVisible()
+    expect(within(sandboxGroup).getByText('firecracker')).toBeVisible()
+    expect(within(sandboxGroup).getByText('· base')).toHaveClass(
+      'text-secondary'
+    )
+    expect(within(sandboxGroup).getByText('gpt-5 (base):')).toHaveClass(
+      'sr-only'
+    )
+    expect(within(sandboxGroup).getByText('claude-sonnet:')).toHaveClass(
+      'sr-only'
+    )
+
+    const sandboxRows = sandboxGroup.querySelectorAll('.dot-metric-row')
+    await fireEvent.pointerEnter(sandboxRows[0]!)
+    expect(
+      document.getElementById('madoromi-floating-tooltip')?.textContent
+    ).toBe('gpt-5 · base')
+    await fireEvent.pointerEnter(sandboxRows[1]!)
+    expect(
+      document.getElementById('madoromi-floating-tooltip')?.textContent
+    ).toBe('claude-sonnet')
+    await fireEvent.pointerLeave(sandboxRows[1]!)
+
+    // Colliding extras key preserves · extras origin badge cleanly separately from shared case metadata.
+    const regionGroups = within(metadataFields).getAllByRole('group', {
+      name: 'region',
+    })
+    expect(regionGroups).toHaveLength(2)
+    expect(within(regionGroups[0]!).getByText('west')).toBeVisible()
+    const extrasRegionGroup = regionGroups[1]!
+    expect(within(extrasRegionGroup).getByText('extras')).toBeVisible()
+    expect(within(extrasRegionGroup).getByText('us-west-2')).toBeVisible()
+    expect(within(extrasRegionGroup).getByText('ca-central-1')).toBeVisible()
+  })
+
+  it('renders ONE shared AssociatedTrace after Steps when all compared runs share the same (traceID, spanID)', async () => {
+    const baseRun = makeRun(
+      'run-base',
+      '2026-12-09__sonnet-4.6',
+      [
+        makeCase({
+          results: [
+            makeResult({
+              id: 'res-base',
+              traceID: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+              spanID: '2222222222222222',
+              steps: [makeStep({ id: 's-b', name: 'read_metrics' })],
+            }),
+          ],
+        }),
+      ],
+      { model: 'anthropic-claude-4.6-sonnet' }
+    )
+
+    const targetRun = makeRun(
+      'run-target',
+      '2026-12-09__opus-4.7',
+      [
+        makeCase({
+          results: [
+            makeResult({
+              id: 'res-target',
+              traceID: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+              spanID: '2222222222222222',
+              steps: [makeStep({ id: 's-t', name: 'query_logs' })],
+            }),
+          ],
+        }),
+      ],
+      { model: 'anthropic-claude-opus-4.7' }
+    )
+
+    const model = buildEvalComparison(baseRun, [targetRun])
+    renderWithContexts(EvalCompareDetails, {
+      model,
+      row: model.rows[0],
+      runColors: new Map([
+        ['run-base', '#6e8efb'],
+        ['run-target', '#f0a65b'],
+      ]),
+    })
+
+    const traceRegion = await screen.findByRole('region', {
+      name: 'Trace context',
+    })
+    expect(traceRegion).toHaveClass('trace-context')
+    expect(traceRegion.querySelectorAll('.compare-trace-row')).toHaveLength(0)
+    expect(
+      within(traceRegion).getByRole('link', {
+        name: 'Open span 2222222222222222 in trace aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+      })
+    ).toBeVisible()
+
+    // Model-encoded Harbor names suppress redundant model qualifiers across all detail sections
+    expect(screen.queryByRole('list', { name: 'Metadata runs' })).toBeNull()
+    expect(screen.queryByText('anthropic-claude-4.6-sonnet')).toBeNull()
+    expect(screen.queryByText('anthropic-claude-opus-4.7')).toBeNull()
   })
 
   it('retains displayed comparison for Copy during refresh loading', async () => {
@@ -540,18 +812,29 @@ describe('EvalCompareDetails', () => {
     })
 
     const stepsSummary = screen.getByText('Steps').closest('summary')!
-    const stepsBubble = stepsSummary.closest<HTMLElement>('.detail-bubble')!
+    const stepsSection =
+      stepsSummary.closest<HTMLElement>('.eval-steps-bubble')!
+    expect(stepsSection.querySelector('.active-step-banner')).toBeNull()
     expect(
-      within(stepsBubble).queryByRole('group', { name: 'Step filter' })
+      within(stepsSection).queryByRole('group', { name: 'Error navigation' })
     ).toBeNull()
     expect(within(stepsSummary).queryByText(/err/)).toBeNull()
-    expect(screen.getByText('query_logs')).toBeVisible()
+    const stepsPager = within(stepsSection).getByRole('group', {
+      name: 'step navigation',
+    })
+    expect(stepsPager).toHaveTextContent('1 / 1 step')
+    const stepFields = within(stepsSection).getByRole('table', {
+      name: 'Selected step fields',
+    })
+    const stepRow = within(stepFields).getByRole('group', { name: 'step' })
+    expect(stepRow).toHaveTextContent('query_logs')
+    expect(stepRow).toHaveTextContent('gpt-5 · base')
 
-    const traceGroup = screen.getByRole('group', { name: 'trace_id' })
-    expect(within(traceGroup).getByText('experiment ·')).toBeVisible()
+    const traceRegion = screen.getByRole('region', { name: 'Trace context' })
+    expect(within(traceRegion).getByText('· experiment')).toBeVisible()
   })
 
-  it('displays verbatim run names followed by subtle model qualifiers across all compare detail sections while keeping serialized JSON raw', async () => {
+  it('displays verbatim run names cleanly without repeating model subtitles while keeping non-redundant model qualifiers in Metadata cards and raw serialized JSON', async () => {
     const baseRun = makeRun(
       'run-base',
       '2026-05-05__04-10-26',
@@ -623,17 +906,25 @@ describe('EvalCompareDetails', () => {
 
     renderWithContexts(EvalCompareDetails, { model, row, runColors: colors })
 
+    const stepsBubble = screen
+      .getByText('Steps')
+      .closest<HTMLElement>('.eval-steps-bubble')!
+    expect(
+      within(stepsBubble).queryByRole('list', { name: 'Compared runs' })
+    ).toBeNull()
+    expect(
+      within(stepsBubble).getByRole('group', { name: 'step' })
+    ).toHaveTextContent('2026-05-05__04-10-26 · base')
+
     const cardSections = [
       screen.getByRole('group', { name: 'reward comparison' }),
       screen.getByRole('group', { name: 'error_message' }),
       screen.getByRole('group', { name: 'output comparison' }),
-      screen.getByText('Steps').closest<HTMLElement>('.detail-bubble')!,
     ]
 
     for (const section of cardSections) {
       const baseName = within(section).getByText('2026-05-05__04-10-26')
       const baseBadge = within(section).getByText('· base')
-      const baseModel = within(section).getByText('anthropic-claude-4.6-sonnet')
       expect(baseName).toHaveClass('min-w-0', 'truncate')
       expect(baseBadge).toHaveClass('shrink-0', 'text-secondary')
       expect(
@@ -642,32 +933,35 @@ describe('EvalCompareDetails', () => {
           Node.DOCUMENT_POSITION_FOLLOWING
         )
       ).toBe(true)
-      expect(
-        Boolean(
-          baseBadge.compareDocumentPosition(baseModel) &
-          Node.DOCUMENT_POSITION_FOLLOWING
-        )
-      ).toBe(true)
 
       expect(within(section).getByText('2026-05-06__05-20-30')).toBeVisible()
-      expect(within(section).getByText('deepseek-v4-pro')).toBeVisible()
+      expect(
+        within(section).queryByText('anthropic-claude-4.6-sonnet')
+      ).toBeNull()
+      expect(within(section).queryByText('deepseek-v4-pro')).toBeNull()
       expect(within(section).queryByText('· gpt-5')).toBeNull()
     }
 
-    const traceSection = screen.getByRole('group', { name: 'trace_id' })
-    expect(
-      within(traceSection).getByText('· anthropic-claude-4.6-sonnet')
-    ).toBeVisible()
+    const traceSection = screen.getByRole('region', { name: 'Trace context' })
+    expect(within(traceSection).getByText('2026-05-05__04-10-26')).toBeVisible()
     expect(within(traceSection).getByText('· base')).toHaveClass(
       'text-secondary'
     )
+    expect(within(traceSection).getByText('· experiment')).toBeVisible()
+    expect(within(traceSection).getByText('2026-05-06__05-20-30')).toBeVisible()
+    expect(within(traceSection).getByText('gpt-5')).toBeVisible()
+
+    expect(document.querySelector('.compare-metadata-fields')).toBeNull()
+    expect(
+      screen.queryByText('Metadata', { selector: 'summary span' })
+    ).toBeNull()
 
     const parsed = JSON.parse(serializeEvalComparisonJSON(model, row))
     expect(parsed.runs[0].name).toBe('2026-05-05__04-10-26')
     expect(parsed.runs[1].name).toBe('2026-05-06__05-20-30')
   })
 
-  it('opens collapsed Steps, switches to All on healthy step pill jump, and hydrates step payload via onRequestStepDetail', async () => {
+  it('opens collapsed Steps on stepJumpRequest and hydrates step payload via onRequestStepDetail', async () => {
     const baseRun = makeRun('run-base', 'sonnet', [
       makeCase({
         results: [
@@ -741,6 +1035,9 @@ describe('EvalCompareDetails', () => {
       const updatedDetails = screen.getByText('Steps').closest('details')!
       expect(updatedDetails.open).toBe(true)
       expect(screen.getByText('read_metrics')).toBeVisible()
+      expect(
+        screen.getByRole('group', { name: 'step navigation' })
+      ).toHaveTextContent('1 / 2 steps')
     })
     expect(onRequestStepDetail).toHaveBeenCalledWith('run-base', 's-ok')
 
@@ -777,7 +1074,7 @@ describe('EvalCompareDetails', () => {
     expect(screen.getByText('kubectl top pods --namespace prod')).toBeVisible()
   })
 
-  it('renders multi-run Tokens per step Splines with assigned runColours, omits Cost when null, and jumps on point click', async () => {
+  it('renders simultaneous two-layer grouped bars across all compared runs, hides Tokens | Cost without cost, and selects runs on bar or legend click', async () => {
     const widthSpy = vi
       .spyOn(HTMLElement.prototype, 'clientWidth', 'get')
       .mockReturnValue(360)
@@ -868,77 +1165,175 @@ describe('EvalCompareDetails', () => {
         onRequestStepDetail,
       })
 
-      const chartBubble = screen
-        .getByText('Tokens per step')
-        .closest<HTMLElement>('.detail-bubble')!
-      expect(chartBubble).toBeVisible()
-      const metricToggle = within(chartBubble).getByRole('group', {
-        name: 'Step chart metric',
-      })
+      expect(screen.queryByText('Tokens per step')).toBeNull()
+      const stepsSection = screen
+        .getByText('Steps')
+        .closest<HTMLElement>('.eval-steps-bubble')!
+      expect(stepsSection).toBeVisible()
+
+      // Cost is null everywhere, so the metric toggle is completely hidden and zero swatch legends exist.
       expect(
-        within(metricToggle).getByRole('button', { name: 'Total' })
-      ).toHaveAttribute('aria-pressed', 'true')
-      expect(
-        within(metricToggle).getByRole('button', { name: 'Input' })
-      ).toHaveAttribute('aria-pressed', 'false')
-      expect(
-        within(metricToggle).getByRole('button', { name: 'Output' })
-      ).toHaveAttribute('aria-pressed', 'false')
-      expect(
-        within(metricToggle).queryByRole('button', { name: 'Cost' })
+        within(stepsSection).queryByRole('group', { name: 'Step chart metric' })
       ).toBeNull()
+      expect(within(stepsSection).queryByText('Input')).toBeNull()
+      expect(within(stepsSection).queryByText('Output')).toBeNull()
 
-      // Switch to Output and confirm active tab updates without losing multi-run Splines.
-      await fireEvent.click(
-        within(metricToggle).getByRole('button', { name: 'Output' })
-      )
+      // All compared runs' bars render simultaneously as unified-border two-layer capsules in their run colours.
+      expect(stepsSection.querySelectorAll('.lc-area')).toHaveLength(0)
+      expect(stepsSection.querySelectorAll('.chart-svg circle')).toHaveLength(0)
+      const baseBar1 = stepsSection.querySelector(
+        '[data-step-bar="run-base:b-m1"]'
+      ) as SVGGElement
+      const targetBar1 = stepsSection.querySelector(
+        '[data-step-bar="run-target:t-m1"]'
+      ) as SVGGElement
+      const targetBar2 = stepsSection.querySelector(
+        '[data-step-bar="run-target:t-m2"]'
+      ) as SVGGElement
+      expect(baseBar1).not.toBeNull()
+      expect(targetBar1).not.toBeNull()
+      expect(targetBar2).not.toBeNull()
+      expect(baseBar1.getAttribute('style')).toContain('#68a5d5')
+      expect(targetBar1.getAttribute('style')).toContain('#bcd943')
+      expect(baseBar1.querySelector('clipPath')).toBeNull()
+      expect(baseBar1.querySelector('rect.histogram-bar__fill')).not.toBeNull()
       expect(
-        within(metricToggle).getByRole('button', { name: 'Output' })
-      ).toHaveAttribute('aria-pressed', 'true')
-      await fireEvent.click(
-        within(metricToggle).getByRole('button', { name: 'Total' })
-      )
-
-      // Compare mode uses multi-line Splines (zero overlapping Area fills).
-      expect(chartBubble.querySelectorAll('.lc-area')).toHaveLength(0)
-      const baseSpline = chartBubble.querySelector(
-        'path[data-series-key="case-1:run-base"]'
-      )
-      const targetSpline = chartBubble.querySelector(
-        'path[data-series-key="case-1:run-target"]'
-      )
-      expect(baseSpline).toHaveAttribute('stroke', '#68a5d5')
-      expect(targetSpline).toHaveAttribute('stroke', '#bcd943')
-      // Clean compare lines omit permanent beaded circles on multi-point series,
-      // while 1-point series (run-base) render a visible single-point marker.
-      expect(
-        chartBubble.querySelectorAll('circle.eval-step-chart__single-point')
-      ).toHaveLength(1)
-      expect(
-        chartBubble.querySelector(
-          'circle.eval-step-chart__single-point[data-step-point="run-base:b-m1"]'
-        )
+        targetBar1.querySelector('rect.histogram-bar__fill')
       ).not.toBeNull()
       expect(
-        chartBubble.querySelector('circle[data-step-point="run-target:t-m1"]')
+        baseBar1.querySelectorAll('rect.histogram-bar__liner')
+      ).toHaveLength(0)
+
+      expect(
+        within(stepsSection).queryByRole('list', { name: 'Compared runs' })
       ).toBeNull()
+      expect(stepsSection.querySelector('.eval-step-chart__top-cue')).toBeNull()
 
-      const compareLegend = within(chartBubble).getByRole('list', {
-        name: 'Runs',
-      })
-      expect(within(compareLegend).getByText('sonnet')).toBeVisible()
-      expect(within(compareLegend).getByText('· base')).toBeVisible()
-      expect(within(compareLegend).getByText('deepseek')).toBeVisible()
-
-      const plotRoot = chartBubble.querySelector('.lc-root-container')!
+      // Clicking target run's Step 2 bar selects deepseek (2 / 2 steps) while keeping ALL runs' bars visible.
+      const plotRoot = stepsSection.querySelector('.lc-root-container')!
       expect(plotRoot).not.toBeNull()
-      await fireEvent.click(plotRoot, { clientX: 348, clientY: 42 })
-      expect(onRequestStepDetail).toHaveBeenCalledWith('run-target', 't-m2')
+      await fireEvent.click(plotRoot, { clientX: 290, clientY: 64 })
       await waitFor(() => {
+        expect(onRequestStepDetail).toHaveBeenCalledWith('run-target', 't-m2')
+        const pager = within(stepsSection).getByRole('group', {
+          name: 'step navigation',
+        })
+        expect(pager).toHaveTextContent('2 / 2 steps')
+        const stepRow = within(stepsSection).getByRole('group', {
+          name: 'step',
+        })
+        expect(stepRow).toHaveTextContent('deepseek')
         expect(
-          chartBubble.querySelector('circle[data-step-point="run-target:t-m2"]')
+          stepsSection.querySelector('[data-step-bar="run-target:t-m2"]')
+        ).toHaveClass('histogram-bar--pinned')
+      })
+      expect(
+        stepsSection.querySelector('[data-step-bar="run-base:b-m1"]')
+      ).not.toBeNull()
+
+      // Clicking base run's Step 1 bar switches the active step back to sonnet · base while keeping all bars visible.
+      await fireEvent.click(plotRoot, { clientX: 60, clientY: 64 })
+      await waitFor(() => {
+        const pager = within(stepsSection).getByRole('group', {
+          name: 'step navigation',
+        })
+        expect(pager).toHaveTextContent('1 / 2 steps')
+        const stepRow = within(stepsSection).getByRole('group', {
+          name: 'step',
+        })
+        expect(stepRow).toHaveTextContent('sonnet · base')
+        expect(
+          stepsSection.querySelector('[data-step-bar="run-target:t-m2"]')
         ).not.toBeNull()
       })
+    } finally {
+      widthSpy.mockRestore()
+      heightSpy.mockRestore()
+    }
+  })
+
+  it('marks only failed run bars with small error dots while keeping run colours intact on grouped Compare charts', async () => {
+    const widthSpy = vi
+      .spyOn(HTMLElement.prototype, 'clientWidth', 'get')
+      .mockReturnValue(360)
+    const heightSpy = vi
+      .spyOn(HTMLElement.prototype, 'clientHeight', 'get')
+      .mockReturnValue(176)
+
+    try {
+      const baseRun = makeRun('run-base', 'sonnet', [
+        makeCase({
+          results: [
+            makeResult({
+              id: 'res-b',
+              steps: [
+                makeStep({
+                  id: 'b-m1',
+                  ordinal: 0,
+                  kind: 'model',
+                  name: 'sonnet',
+                  totalTokens: 2_000n,
+                  inputTokens: 1_500n,
+                  outputTokens: 500n,
+                }),
+              ],
+            }),
+          ],
+        }),
+      ])
+      const targetRun = makeRun('run-target', 'deepseek', [
+        makeCase({
+          results: [
+            makeResult({
+              id: 'res-t',
+              steps: [
+                makeStep({
+                  id: 't-m1',
+                  ordinal: 0,
+                  kind: 'model',
+                  name: 'deepseek',
+                  hasError: true,
+                  errorMessage: 'context limit hit',
+                  totalTokens: 3_000n,
+                  inputTokens: 2_400n,
+                  outputTokens: 600n,
+                }),
+              ],
+            }),
+          ],
+        }),
+      ])
+
+      const model = buildEvalComparison(baseRun, [targetRun])
+      renderWithContexts(EvalCompareDetails, {
+        model,
+        row: model.rows[0],
+        runColors: new Map([
+          ['run-base', '#68a5d5'],
+          ['run-target', '#bcd943'],
+        ]),
+      })
+
+      const stepsSection = screen
+        .getByText('Steps')
+        .closest<HTMLElement>('.eval-steps-bubble')!
+      // Passing bar keeps its run colour; failed bar paints var(--color-error) directly without overlay pills.
+      const baseBar = stepsSection.querySelector(
+        '[data-step-bar="run-base:b-m1"]'
+      )!
+      expect(baseBar.getAttribute('data-step-bar-error')).toBeNull()
+      expect(baseBar.getAttribute('style')).toContain('#68a5d5')
+
+      const failedBar = stepsSection.querySelector(
+        '[data-step-bar="run-target:t-m1"]'
+      )!
+      expect(failedBar.getAttribute('data-step-bar-error')).toBe('true')
+      expect(failedBar.getAttribute('style')).toContain(
+        '--histogram-bar-color: var(--color-error)'
+      )
+      expect(
+        stepsSection.querySelectorAll('rect.eval-step-bar__error-pill')
+      ).toHaveLength(0)
     } finally {
       widthSpy.mockRestore()
       heightSpy.mockRestore()
@@ -1043,7 +1438,7 @@ describe('EvalCompareDetails', () => {
     await fireEvent.click(within(alert).getByRole('button', { name: 'Retry' }))
     expect(onRetry).toHaveBeenCalledOnce()
 
-    // Explicit runDisplayNames override disambiguates metric-row labels consistently with the workspace drawer.
+    // Explicit runDisplayNames override disambiguates labels across comparison cards and Steps legend.
     await view.rerender({
       component: EvalCompareDetails,
       componentProps: {
@@ -1056,11 +1451,14 @@ describe('EvalCompareDetails', () => {
         ]),
       },
     })
+    const graderGroup = screen.getByRole('group', { name: 'reward comparison' })
+    expect(within(graderGroup).getByText('sonnet (prompt-a)')).toBeVisible()
+    expect(within(graderGroup).getByText('gpt-5 (prompt-b)')).toBeVisible()
     expect(
-      within(screen.getByRole('group', { name: 'Tool calls' })).queryByText(
-        'sonnet (prompt-a)'
+      within(screen.getByRole('group', { name: 'step' })).getByText(
+        'sonnet (prompt-a) · base'
       )
-    ).toBeDefined()
+    ).toBeVisible()
     view.unmount()
   })
 
@@ -1108,26 +1506,80 @@ describe('EvalCompareDetails', () => {
       ]),
     })
 
-    const traceGroup = screen.getByRole('group', { name: 'trace_id' })
+    const traceGroup = screen.getByRole('region', { name: 'Trace context' })
     await waitFor(() => {
       expect(within(traceGroup).getByText('(unavailable)')).toBeVisible()
     })
     // Experiment fallback takes run.traceID + run.spanID, NEVER orphan-entry-span.
+    // Stored trace exists while span is missing: links only trace ID without ?span=.
     expect(within(traceGroup).queryByTitle('orphan-entry-span')).toBeNull()
     expect(
       within(traceGroup).getByRole('link', {
-        name: 'Open span eeeeeeeeeeeeeeee in trace dddddddddddddddddddddddddddddddd',
+        name: 'Open trace dddddddddddddddddddddddddddddddd',
       })
-    ).toHaveAttribute(
-      'href',
-      '/traces/dddddddddddddddddddddddddddddddd?span=eeeeeeeeeeeeeeee'
-    )
+    ).toHaveAttribute('href', '/traces/dddddddddddddddddddddddddddddddd')
+    expect(
+      within(traceGroup).queryByRole('link', { name: /^Open span/ })
+    ).toBeNull()
+    expect(
+      within(traceGroup).getByTitle('eeeeeeeeeeeeeeee').closest('a')
+    ).toBeNull()
     // Target trace with spanID=null falls back to trace link without ?span=.
     expect(
       within(traceGroup).getByRole('link', {
         name: 'Open trace ffffffffffffffffffffffffffffffff',
       })
     ).toHaveAttribute('href', '/traces/ffffffffffffffffffffffffffffffff')
+  })
+
+  it('renders zero links in trace_id rows when referenced traces are missing from storage', async () => {
+    getSpanTimings.mockResolvedValue([])
+    getTraceSummary.mockResolvedValue(null)
+
+    const baseRun = makeRun('run-base', 'gpt-5', [
+      makeCase({
+        results: [
+          makeResult({
+            id: 'res-base',
+            traceID: 'dddddddddddddddddddddddddddddddd',
+            spanID: 'eeeeeeeeeeeeeeee',
+          }),
+        ],
+      }),
+    ])
+    const targetRun = makeRun('run-target', 'claude-sonnet', [
+      makeCase({
+        results: [
+          makeResult({
+            id: 'res-target',
+            traceID: 'ffffffffffffffffffffffffffffffff',
+            spanID: null,
+          }),
+        ],
+      }),
+    ])
+    const model = buildEvalComparison(baseRun, [targetRun])
+    renderWithContexts(EvalCompareDetails, {
+      model,
+      row: model.rows[0],
+      runColors: new Map([
+        ['run-base', '#68a5d5'],
+        ['run-target', '#f0a65b'],
+      ]),
+    })
+
+    const traceGroup = screen.getByRole('region', { name: 'Trace context' })
+    await waitFor(() => {
+      expect(within(traceGroup).getAllByText('(unavailable)')).toHaveLength(2)
+    })
+    expect(within(traceGroup).queryAllByRole('link')).toHaveLength(0)
+    expect(
+      within(traceGroup).getByTitle('dddddddddddddddddddddddddddddddd')
+    ).toBeVisible()
+    expect(within(traceGroup).getByTitle('eeeeeeeeeeeeeeee')).toBeVisible()
+    expect(
+      within(traceGroup).getByTitle('ffffffffffffffffffffffffffffffff')
+    ).toBeVisible()
   })
 
   it('lists every repeat atomic (traceID, spanID) pair in trace_id rows and only falls back to experiment when none exist', async () => {
@@ -1208,7 +1660,7 @@ describe('EvalCompareDetails', () => {
       ]),
     })
 
-    const traceGroup = screen.getByRole('group', { name: 'trace_id' })
+    const traceGroup = screen.getByRole('region', { name: 'Trace context' })
     expect(within(traceGroup).queryByTitle('orphan-r2-span')).toBeNull()
     expect(within(traceGroup).queryByTitle('orphan-t1-span')).toBeNull()
 
@@ -1228,8 +1680,8 @@ describe('EvalCompareDetails', () => {
       'href',
       '/traces/22222222222222222222222222222222?span=span-r3'
     )
-    expect(within(traceGroup).getByText('#1 ·')).toBeVisible()
-    expect(within(traceGroup).getByText('#3 ·')).toBeVisible()
+    expect(within(traceGroup).getByText('· #1')).toBeVisible()
+    expect(within(traceGroup).getByText('· #3')).toBeVisible()
 
     // Base run has case-level result traces so it does not emit an experiment fallback row.
     expect(
@@ -1247,6 +1699,6 @@ describe('EvalCompareDetails', () => {
       'href',
       '/traces/99999999999999999999999999999999?span=8888888888888888'
     )
-    expect(within(traceGroup).getByText('experiment ·')).toBeVisible()
+    expect(within(traceGroup).getByText('· experiment')).toBeVisible()
   })
 })

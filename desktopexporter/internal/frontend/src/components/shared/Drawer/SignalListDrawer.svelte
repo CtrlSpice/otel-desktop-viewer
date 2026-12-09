@@ -45,6 +45,7 @@
     drawerChromeToolbar?: Snippet
     hideTimeFilter?: boolean
     drawerSearch?: Snippet
+    drawerTitleAction?: Snippet
     drawerControls?: Snippet
     drawerContent?: Snippet
     hideDrawer?: boolean
@@ -76,6 +77,7 @@
     drawerChromeToolbar,
     hideTimeFilter = false,
     drawerSearch,
+    drawerTitleAction,
     drawerControls,
     drawerContent,
     hideDrawer = false,
@@ -593,7 +595,7 @@
             {#if drawerContent}
               {@render drawerContent()}
             {:else}
-              {#if !emptyDrawer && drawerControls}
+              {#if !emptyDrawer && (drawerControls || drawerTitleAction)}
                 <div
                   class="signal-drawer__controls"
                   role="group"
@@ -604,16 +606,18 @@
                     title={label}
                     ariaLabel={`${label} list header`}
                     pill
-                  >
-                    {#snippet metaRight()}{@render drawerControls()}{/snippet}
-                  </PaneHeader>
+                    titleAction={drawerTitleAction}
+                    metaRight={drawerControls}
+                  />
                 </div>
               {/if}
               {#if !emptyDrawer}
                 <!-- svelte-ignore a11y_no_static_element_interactions -->
                 <div
                   class="signal-drawer__body"
-                  class:signal-drawer__body--after-controls={!!drawerControls}
+                  class:signal-drawer__body--after-controls={Boolean(
+                    drawerControls || drawerTitleAction
+                  )}
                   bind:this={drawerBodyEl}
                   onfocusin={handleListFocusin}
                   onkeydown={handleListKeydown}

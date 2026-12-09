@@ -15,17 +15,21 @@ export function formatEvalScore(score: number): string {
 }
 
 export function evalCardDot(run: EvalRunSummary): EvalSemanticDot {
-  if (run.hasPassRule) {
-    if (run.caseCount > 0) {
-      if (run.passedCount === run.caseCount && !run.hasError) return 'pass'
-      if (run.passedCount === 0) return 'fail'
-      return 'warn'
-    }
-    if (run.passedCount > 0 && !run.hasError) return 'pass'
-    if (run.failedCount > 0 || run.hasError) return 'fail'
-    return 'warn'
+  if (
+    run.hasError ||
+    run.failedCount > 0 ||
+    (run.hasPassRule && run.caseCount > 0 && run.passedCount < run.caseCount) ||
+    (run.hasPassRule && run.caseCount === 0 && run.passedCount === 0)
+  ) {
+    return 'fail'
   }
-  if (run.hasError) return 'fail'
+  if (
+    run.hasPassRule &&
+    ((run.caseCount > 0 && run.passedCount === run.caseCount) ||
+      (run.caseCount === 0 && run.passedCount > 0))
+  ) {
+    return 'pass'
+  }
   return 'none'
 }
 
@@ -198,11 +202,47 @@ export function evalRunDisplayNames(
   return out
 }
 
+const MODEL_WRAPPER_TOKENS = new Set([
+  'anthropic',
+  'claude',
+  'openai',
+  'google',
+  'meta',
+  'mistral',
+  'mistralai',
+  'alibaba',
+  'zhipu',
+])
+
+function tokenizeModelIdentifier(value: string): string[] {
+  return value
+    .toLowerCase()
+    .split(/[^a-z0-9]+/)
+    .filter(Boolean)
+}
+
 export function evalRunModelQualifier(
   run: Pick<EvalRunSummary, 'name' | 'model'>
 ): string | null {
   const model = run.model?.trim() ?? ''
-  if (!model || model === run.name.trim()) return null
+  if (!model) return null
+  const nameLower = run.name.trim().toLowerCase()
+  const modelLower = model.toLowerCase()
+  if (nameLower === modelLower || nameLower.includes(modelLower)) return null
+
+  const nameTokens = new Set(tokenizeModelIdentifier(nameLower))
+  const modelTokens = tokenizeModelIdentifier(modelLower)
+  const nonWrapperTokens = modelTokens.filter(
+    token => !MODEL_WRAPPER_TOKENS.has(token)
+  )
+  const coreTokens =
+    nonWrapperTokens.length > 0 ? nonWrapperTokens : modelTokens
+  if (
+    coreTokens.length > 0 &&
+    coreTokens.every(token => nameTokens.has(token))
+  ) {
+    return null
+  }
   return model
 }
 

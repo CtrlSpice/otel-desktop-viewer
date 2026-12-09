@@ -44,6 +44,9 @@ type preparedStep struct {
 	id                duckdb.UUID
 	sourceStepID      *string
 	parentStepID      *string
+	sourceKey         string
+	localKey          string
+	parentLocalKey    string
 	ordinal           *uint64
 	kind              *string
 	name              *string
@@ -931,6 +934,7 @@ func prepareResult(r *redaction.Redactor, expID duckdb.UUID, defaultObserved uin
 		rawSteps = append(rawSteps, ps)
 	}
 	steps := dedupByID(rawSteps, func(s preparedStep) duckdb.UUID { return s.id })
+	resolveStepParents(steps)
 
 	pr := preparedResult{
 		id:                resID,
@@ -1292,13 +1296,80 @@ func extractStepScalarExtras(extras Value) (*string, *uint64, *uint64) {
 		return nil, nil, nil
 	}
 	var parentStepID *string
-	if v, ok := extras.obj["parent_step_id"]; ok && v.kind == KindString {
-		s := v.str
-		parentStepID = &s
+	for _, key := range []string{"parent_step_id", "parentStepID", "parent_id", "parentId"} {
+		if v, ok := extras.obj[key]; ok && v.kind == KindString {
+			if cleaned := CleanOptionalID(&v.str); cleaned != nil {
+				parentStepID = cleaned
+				break
+			}
+		}
 	}
 	cacheTokens := extractOptU64FromMap(extras.obj, "cached_tokens", "cache_tokens", "cache_read_tokens")
 	reasoningTokens := extractOptU64FromMap(extras.obj, "reasoning_tokens")
 	return parentStepID, cacheTokens, reasoningTokens
+}
+
+func resolveStepParents(steps []preparedStep) {
+	if len(steps) == 0 {
+		return
+	}
+	byUUID := make(map[string]string, len(steps))
+	bySource := make(map[string]string, len(steps))
+	byLocal := make(map[string]string, len(steps))
+	for _, st := range steps {
+		canon := ingest.FormatUUID(st.id)
+		byUUID[canon] = canon
+		if st.sourceKey != "" {
+			if _, exists := bySource[st.sourceKey]; !exists {
+				bySource[st.sourceKey] = canon
+			}
+		}
+		if st.localKey != "" {
+			if _, exists := byLocal[st.localKey]; !exists {
+				byLocal[st.localKey] = canon
+			}
+		}
+	}
+	for i := range steps {
+		selfID := ingest.FormatUUID(steps[i].id)
+		var resolved *string
+		if steps[i].parentStepID != nil {
+			raw := strings.TrimSpace(*steps[i].parentStepID)
+			if raw != "" {
+				if parsed, err := uuid.Parse(raw); err == nil {
+					cand := ingest.FormatUUID(duckdb.UUID(parsed))
+					if target, ok := byUUID[cand]; ok {
+						t := target
+						resolved = &t
+					} else {
+						kept := cand
+						resolved = &kept
+					}
+				} else if target, ok := bySource[raw]; ok {
+					t := target
+					resolved = &t
+				} else if target, ok := byLocal[raw]; ok {
+					t := target
+					resolved = &t
+				} else {
+					kept := raw
+					resolved = &kept
+				}
+			}
+		} else if steps[i].parentLocalKey != "" {
+			if target, ok := byLocal[steps[i].parentLocalKey]; ok {
+				t := target
+				resolved = &t
+			}
+		}
+		if resolved != nil && *resolved == selfID {
+			resolved = nil
+		}
+		if resolved != nil && steps[i].sourceKey != "" && *resolved == steps[i].sourceKey {
+			resolved = nil
+		}
+		steps[i].parentStepID = resolved
+	}
 }
 
 func prepareStep(
@@ -1340,7 +1411,15 @@ func prepareStep(
 	if err != nil {
 		return preparedStep{}, fmt.Errorf("step extras: %w", err)
 	}
-	parentStepID, cacheTokens, reasoningTokens := extractStepScalarExtras(extrasVal)
+	extraParentStepID, cacheTokens, reasoningTokens := extractStepScalarExtras(extrasVal)
+	parentStepID := CleanOptionalID(redactOptStr(r, s.ParentStepID))
+	if parentStepID == nil {
+		parentStepID = extraParentStepID
+	}
+	var sourceKey string
+	if cleanedSrc := CleanOptionalID(src); cleanedSrc != nil {
+		sourceKey = *cleanedSrc
+	}
 
 	recKey := ingest.FormatUUID(id)
 	obj := searchindex.Object{
@@ -1388,6 +1467,9 @@ func prepareStep(
 		id:                id,
 		sourceStepID:      src,
 		parentStepID:      parentStepID,
+		sourceKey:         sourceKey,
+		localKey:          s.localKey,
+		parentLocalKey:    s.parentLocalKey,
 		ordinal:           cloneOpt(s.Ordinal),
 		kind:              kind,
 		name:              name,

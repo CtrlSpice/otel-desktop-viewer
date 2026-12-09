@@ -9,6 +9,7 @@ import {
   Schema,
   Struct,
   Table,
+  Uint32,
   Uint64,
   Utf8,
   makeData,
@@ -148,6 +149,62 @@ function hugeintCol(
 
 function stringList(name: string, items: readonly string[]): ArrowColumnEntry {
   return fieldList(name, vectorFromArray(items, new Utf8()).data[0]!)
+}
+
+type StepHierarchySeed = {
+  readonly id: string
+  readonly resultID: string
+  readonly parentStepID?: string | null
+  readonly depth?: number | null
+  readonly childCount?: number | null
+}
+
+function computeSeedStepHierarchy(
+  steps: readonly StepHierarchySeed[]
+): { readonly depth: number; readonly childCount: number }[] {
+  const byResult = new Map<string, Map<string, StepHierarchySeed>>()
+  const childCounts = new Map<string, Map<string, number>>()
+
+  for (const step of steps) {
+    let resultMap = byResult.get(step.resultID)
+    if (!resultMap) {
+      resultMap = new Map()
+      byResult.set(step.resultID, resultMap)
+    }
+    if (!resultMap.has(step.id)) resultMap.set(step.id, step)
+  }
+
+  for (const step of steps) {
+    const parentID = step.parentStepID?.trim() || null
+    if (!parentID || parentID === step.id) continue
+    const resultMap = byResult.get(step.resultID)
+    if (!resultMap?.has(parentID)) continue
+    let counts = childCounts.get(step.resultID)
+    if (!counts) {
+      counts = new Map()
+      childCounts.set(step.resultID, counts)
+    }
+    counts.set(parentID, (counts.get(parentID) ?? 0) + 1)
+  }
+
+  return steps.map(step => {
+    const resultMap = byResult.get(step.resultID)
+    let depth = 0
+    let currentParent = step.parentStepID?.trim() || null
+    const visited = new Set<string>([step.id])
+    while (currentParent && !visited.has(currentParent)) {
+      const parent = resultMap?.get(currentParent)
+      if (!parent) break
+      visited.add(currentParent)
+      depth++
+      currentParent = parent.parentStepID?.trim() || null
+    }
+    const counts = childCounts.get(step.resultID)
+    return {
+      depth: step.depth ?? depth,
+      childCount: step.childCount ?? counts?.get(step.id) ?? 0,
+    }
+  })
 }
 
 export function ipcFrame(table: Table): ArrowFrame {
@@ -567,6 +624,8 @@ export function evalRunViewTable(seed: {
     caseID: string
     ordinal?: number | null
     parentStepID?: string | null
+    depth?: number | null
+    childCount?: number | null
     kind?: string | null
     name?: string | null
     status?: string | null
@@ -851,6 +910,7 @@ export function evalRunViewTable(seed: {
     ),
   ])
 
+  const viewHierarchy = computeSeedStepHierarchy(seed.steps)
   const stepsCol = structListFromColumns('steps', seed.steps.length, [
     col(
       'id',
@@ -881,6 +941,18 @@ export function evalRunViewTable(seed: {
       'parentStepID',
       seed.steps.map(s => s.parentStepID ?? null),
       new Utf8()
+    ),
+    col(
+      'depth',
+      viewHierarchy.map(h => h.depth),
+      new Uint32(),
+      false
+    ),
+    col(
+      'childCount',
+      viewHierarchy.map(h => BigInt(h.childCount)),
+      new Int64(),
+      false
     ),
     col(
       'kind',
@@ -1039,6 +1111,8 @@ export function evalCaseDetailTable(seed: {
     sourceStepID?: string | null
     ordinal?: number | null
     parentStepID?: string | null
+    depth?: number | null
+    childCount?: number | null
     kind?: string | null
     name?: string | null
     status?: string | null
@@ -1442,6 +1516,7 @@ export function evalCaseDetailTable(seed: {
     ),
   ])
 
+  const caseHierarchy = computeSeedStepHierarchy(seed.steps)
   const stepsCol = structListFromColumns('steps', seed.steps.length, [
     col(
       'runID',
@@ -1483,6 +1558,18 @@ export function evalCaseDetailTable(seed: {
       'parentStepID',
       seed.steps.map(s => s.parentStepID ?? null),
       new Utf8()
+    ),
+    col(
+      'depth',
+      caseHierarchy.map(h => h.depth),
+      new Uint32(),
+      false
+    ),
+    col(
+      'childCount',
+      caseHierarchy.map(h => BigInt(h.childCount)),
+      new Int64(),
+      false
     ),
     col(
       'kind',
@@ -1601,6 +1688,8 @@ export function evalStepDetailTable(seed: {
   sourceStepID?: string | null
   ordinal?: number | null
   parentStepID?: string | null
+  depth?: number | null
+  childCount?: number | null
   kind?: string | null
   name?: string | null
   status?: string | null
@@ -1639,6 +1728,8 @@ export function evalStepDetailTable(seed: {
       new Uint64()
     ),
     col('parentStepID', [seed.parentStepID ?? null], new Utf8()),
+    col('depth', [seed.depth ?? 0], new Uint32(), false),
+    col('childCount', [BigInt(seed.childCount ?? 0)], new Int64(), false),
     col('kind', [seed.kind ?? null], new Utf8()),
     col('name', [seed.name ?? null], new Utf8()),
     col('status', [seed.status ?? null], new Utf8()),

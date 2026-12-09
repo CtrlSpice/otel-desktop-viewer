@@ -9,6 +9,7 @@
   import PaneHeader from '@/components/shared/Layout/PaneHeader.svelte'
   import IconButton from '@/components/shared/IconButton.svelte'
   import ValueCopyButton from '@/components/shared/ValueCopyButton.svelte'
+  import AssociatedTrace from '@/components/shared/Detail/AssociatedTrace.svelte'
   import DetailBubble from '@/components/shared/Detail/DetailBubble.svelte'
   import DetailProperty from '@/components/shared/Detail/DetailProperty.svelte'
   import TraceReferenceLink from '@/components/shared/Detail/TraceReferenceLink.svelte'
@@ -21,6 +22,7 @@
   } from '@/components/shared/Detail/detail-value'
   import { createRead } from '@/services/reads'
   import { themeSignal } from '@/state/theme.svelte'
+  import '../eval-steps.css'
   import type { EvalStepDetail } from '@/types/eval-types'
   import {
     evalRunDisplayName,
@@ -28,26 +30,29 @@
     evalRunModelQualifier,
     formatCompareRunTitle,
   } from '../eval-format'
-  import { isEvalStepFailed, type EvalStepJumpRequest } from '../eval-steps'
+  import {
+    isEvalStepFailed,
+    type EvalFocusedStep,
+    type EvalStepJumpRequest,
+    type EvalUserSelectedStep,
+  } from '../eval-steps'
   import EvalStepsBubble, {
     type EvalStepsBubbleGroup,
   } from './EvalStepsBubble.svelte'
-  import EvalStepMetricsBubble from './EvalStepMetricsBubble.svelte'
-  import type { EvalStepChartGroupInput } from './eval-step-chart'
   import {
     EVAL_COLOR_SCOPE,
     defaultEvalRunColor,
     evalComparisonDownloadFilename,
-    formatCostDelta,
-    formatCountDelta,
-    formatDurationDelta,
-    formatTokenDelta,
     serializeEvalComparisonJSON,
     type EvalCompareCaseEntry,
     type EvalCompareModel,
     type EvalCompareRow,
-    type EvalDeltaBadge,
   } from '../eval-compare'
+  import {
+    buildEvalCompareStoredMetadata,
+    type EvalCompareMetadataGroup,
+  } from './eval-details'
+  import { floatingTooltip } from '../floating-tooltip'
 
   type CompareDetailState = {
     readonly model: EvalCompareModel
@@ -63,9 +68,12 @@
     error?: string | null
     showRunBackdrops?: boolean
     stepJumpRequest?: EvalStepJumpRequest | null
+    focusedStep?: EvalFocusedStep | null
     hydratedStepPayloads?: ReadonlyMap<string, EvalStepDetail>
     onRequestStepDetail?: (runID: string, stepID: string) => void
     onConsumeStepJump?: (nonce: number) => void
+    onUserSelectStep?: (step: EvalUserSelectedStep) => void
+    onDisplayedStepChange?: (step: EvalUserSelectedStep | null) => void
     onRetry?: () => void
   }
 
@@ -78,9 +86,12 @@
     error = null,
     showRunBackdrops = $bindable(true),
     stepJumpRequest = null,
+    focusedStep = null,
     hydratedStepPayloads,
     onRequestStepDetail,
     onConsumeStepJump,
+    onUserSelectStep,
+    onDisplayedStepChange,
     onRetry,
   }: Props = $props()
 
@@ -249,10 +260,6 @@
   let lastJumpCaseID = $state<string | null>(null)
   const externalNonceByMerged = new Map<number, number>()
   let effectiveStepJump = $state.raw<EvalStepJumpRequest | null>(null)
-  let activeChartStep = $state.raw<{
-    readonly groupKey: string
-    readonly stepIndex: number
-  } | null>(null)
 
   $effect.pre(() => {
     const currentCaseID = displayedState?.row.caseID ?? null
@@ -273,10 +280,6 @@
     }
   })
 
-  function handleChartStepSelect(jump: EvalStepJumpRequest) {
-    effectiveStepJump = { ...jump, nonce: ++mergedJumpSeq }
-  }
-
   function handleJumpApplied(applied: EvalStepJumpRequest) {
     if (effectiveStepJump?.nonce === applied.nonce) {
       effectiveStepJump = null
@@ -287,29 +290,6 @@
       onConsumeStepJump?.(externalNonce)
     }
   }
-
-  let stepChartGroups = $derived.by((): EvalStepChartGroupInput[] => {
-    const current = displayedState
-    if (!current) return []
-    const out: EvalStepChartGroupInput[] = []
-    for (const run of current.model.runs) {
-      const entry = current.row.entriesByRunID.get(run.id)
-      if (!entry || entry.steps.length === 0) continue
-      out.push({
-        runID: run.id,
-        caseID: entry.evalCase.id,
-        resultID: entry.steps[0]?.resultID ?? null,
-        groupKey: `${encodeURIComponent(current.row.caseID)}:${encodeURIComponent(run.id)}`,
-        name: labelForRun(run),
-        modelLabel: evalRunModelQualifier(run),
-        isBase: run.id === current.model.baseRun.id,
-        color: colorForRun(run.id),
-        currency: entry.costCurrency ?? run.costCurrency,
-        steps: entry.steps.map(item => item.step),
-      })
-    }
-    return out
-  })
 
   let stepsBubbleGroups = $derived.by((): EvalStepsBubbleGroup[] => {
     const current = displayedState
@@ -340,6 +320,7 @@
         isBase: run.id === current.model.baseRun.id,
         color: colorForRun(run.id),
         allowColorPick: true,
+        currency: entry.costCurrency ?? run.costCurrency,
         stepCount: count,
         errorCount: errCount,
         steps: rawSteps,
@@ -348,95 +329,59 @@
     return groups
   })
 
-  type MetricComparisonRow = {
-    readonly runID: string
-    readonly label: string
-    readonly modelLabel: string | null
-    readonly isBase: boolean
-    readonly valueText: string
-    readonly delta: EvalDeltaBadge | null
-  }
+  type CompareMetadataRenderBlock =
+    | {
+        readonly kind: 'shared'
+        readonly id: string
+        readonly items: readonly EvalCompareMetadataGroup[]
+      }
+    | {
+        readonly kind: 'diff'
+        readonly id: string
+        readonly group: EvalCompareMetadataGroup
+      }
 
-  type MetricComparisonGroup = {
-    readonly key: string
-    readonly rows: readonly MetricComparisonRow[]
-  }
-
-  let metadataMetricGroups = $derived.by<MetricComparisonGroup[]>(() => {
+  let compareMetadataGroups = $derived.by((): EvalCompareMetadataGroup[] => {
     const current = displayedState
     if (!current) return []
-    const { model: m, row: r } = current
-    const baseEntry = r.entriesByRunID.get(m.baseRun.id) ?? null
+    const inputs = current.model.runs.map(run => {
+      const entry = current.row.entriesByRunID.get(run.id)
+      return {
+        runID: run.id,
+        label: labelForRun(run),
+        isBase: run.id === current.model.baseRun.id,
+        evalCase: entry?.evalCase ?? null,
+      }
+    })
+    return buildEvalCompareStoredMetadata(inputs)
+  })
 
-    const buildRows = (
-      pickValue: (entry: EvalCompareCaseEntry) => string | null,
-      computeDelta: (
-        base: EvalCompareCaseEntry,
-        target: EvalCompareCaseEntry
-      ) => EvalDeltaBadge | null
-    ): MetricComparisonRow[] => {
-      const rows: MetricComparisonRow[] = []
-      for (const run of m.runs) {
-        const entry = r.entriesByRunID.get(run.id)
-        if (!entry) continue
-        const val = pickValue(entry)
-        if (!val) continue
-        const isBase = run.id === m.baseRun.id
-        rows.push({
-          runID: run.id,
-          label: labelForRun(run),
-          modelLabel: evalRunModelQualifier(run),
-          isBase,
-          valueText: val,
-          delta: !isBase && baseEntry ? computeDelta(baseEntry, entry) : null,
+  let compareMetadataBlocks = $derived.by((): CompareMetadataRenderBlock[] => {
+    const blocks: CompareMetadataRenderBlock[] = []
+    let sharedBatch: EvalCompareMetadataGroup[] = []
+    const flushShared = () => {
+      if (sharedBatch.length === 0) return
+      blocks.push({
+        kind: 'shared',
+        id: `shared:${sharedBatch[0]!.id}`,
+        items: sharedBatch,
+      })
+      sharedBatch = []
+    }
+    for (const group of compareMetadataGroups) {
+      if (group.sharedValue !== null) {
+        sharedBatch.push(group)
+      } else {
+        flushShared()
+        blocks.push({
+          kind: 'diff',
+          id: group.id,
+          group,
         })
       }
-      return rows
     }
-
-    const groups: MetricComparisonGroup[] = []
-
-    const durationRows = buildRows(
-      e => e.durationText || null,
-      (b, t) => formatDurationDelta(b.duration, t.duration)
-    )
-    if (durationRows.length > 0) {
-      groups.push({ key: 'duration', rows: durationRows })
-    }
-
-    const toolRows = buildRows(
-      e =>
-        e.toolCallCount > 0 || e.hasToolError ? String(e.toolCallCount) : null,
-      (b, t) => formatCountDelta(b.toolCallCount, t.toolCallCount)
-    )
-    if (toolRows.length > 0) {
-      groups.push({ key: 'Tool calls', rows: toolRows })
-    }
-
-    const tokenRows = buildRows(
-      e => e.totalTokensText,
-      (b, t) => formatTokenDelta(b.totalTokens, t.totalTokens)
-    )
-    if (tokenRows.length > 0) {
-      groups.push({ key: 'total_tokens', rows: tokenRows })
-    }
-
-    const costRows = buildRows(
-      e => e.costText,
-      (b, t) =>
-        formatCostDelta(
-          b.cost,
-          b.costCurrency,
-          t.cost,
-          t.costCurrency,
-          m.currencyMode
-        )
-    )
-    if (costRows.length > 0) {
-      groups.push({ key: 'cost', rows: costRows })
-    }
-
-    return groups
+    flushShared()
+    return blocks
   })
 
   let traceIDRows = $derived.by(() => {
@@ -491,7 +436,32 @@
     }
     return out
   })
+
+  let sharedTraceRef = $derived.by(() => {
+    if (traceIDRows.length === 0) return null
+    const first = traceIDRows[0]!
+    const firstSpan = first.spanID ?? null
+    for (let i = 1; i < traceIDRows.length; i++) {
+      const item = traceIDRows[i]!
+      if (
+        item.traceID !== first.traceID ||
+        (item.spanID ?? null) !== firstSpan
+      ) {
+        return null
+      }
+    }
+    return { traceID: first.traceID, spanID: firstSpan }
+  })
 </script>
+
+{#snippet metadataCountSuffix()}
+  <span
+    class="badge-count shrink-0"
+    aria-label={`${compareMetadataGroups.length.toLocaleString()} attributes`}
+  >
+    [{compareMetadataGroups.length.toLocaleString()}]
+  </span>
+{/snippet}
 
 {#snippet renderCompareCardTitle(
   name: string,
@@ -506,30 +476,6 @@
     <span class="min-w-0 truncate">{name}</span>{#if isBase}<span
         class="shrink-0 text-secondary"
       >
-        · base
-      </span>{/if}
-  </span>
-{/snippet}
-
-{#snippet renderCompareRunLabel(
-  name: string,
-  modelLabel: string | null,
-  isBase: boolean,
-  className: string,
-  modelClass: string = 'text-subtle',
-  prefix: string | null = null
-)}
-  <span
-    class={className}
-    title={formatCompareRunTitle(name, modelLabel, isBase, prefix)}
-  >
-    {#if prefix}<span class="shrink-0 {modelClass}">{prefix} ·</span>{/if}<span
-      class="min-w-0 truncate"
-    >
-      {name}
-    </span>{#if modelLabel}<span class="shrink-0 {modelClass}">
-        · {modelLabel}
-      </span>{/if}{#if isBase}<span class="shrink-0 text-secondary">
         · base
       </span>{/if}
   </span>
@@ -662,248 +608,247 @@
     {/if}
 
     <div class="eval-compare-details__scroll">
-      {#if active.model.graders.length > 0}
-        <div class="eval-compare-details__section">
-          {#each active.model.graders as graderName (graderName)}
-            <div
-              class="detail-property__group"
-              role="group"
-              aria-label={`${graderName} comparison`}
-            >
-              <div class="detail-property__header">
-                <div class="detail-property__heading">
-                  <span class="detail-property__key">{graderName}</span>
-                </div>
-              </div>
-              <div class="compare-grade-list">
-                {#each active.model.runs as run (run.id)}
-                  {@const entry = active.row.entriesByRunID.get(run.id)}
-                  {@const isBase = run.id === active.model.baseRun.id}
-                  {@const runLabel = labelForRun(run)}
-                  {@const modelLabel = evalRunModelQualifier(run)}
-                  {@const cell = entry?.graderCells.get(graderName)}
-                  {@const explanation =
-                    entry?.graderExplanations.get(graderName) ?? null}
-                  {@const delta = entry?.graderDeltas.get(graderName) ?? null}
-                  <div
-                    class="compare-grade-item"
-                    style:--run-color={colorForRun(run.id)}
-                  >
-                    <div class="compare-grade-head">
-                      <GraphColorPicker
-                        scope={EVAL_COLOR_SCOPE}
-                        identity={run.id}
-                        label={`Colour for ${runLabel}`}
-                        color={colorForRun(run.id)}
-                        compact
-                      />
-                      {@render renderCompareCardTitle(
-                        runLabel,
-                        modelLabel,
-                        isBase,
-                        'compare-run-name'
-                      )}
-                      <span class="compare-verdict">
-                        {#if !entry || !cell || (!cell.valueText && !cell.qualifier)}
-                          <span class="text-xs text-subtle">
-                            {entry ? 'No grade' : 'Not in run'}
-                          </span>
-                        {:else}
-                          <span class="compare-verdict__score">
-                            {#if cell.dot !== 'none'}
-                              <span
-                                class="eval-dot eval-dot--{cell.dot}"
-                                aria-hidden="true"
-                              ></span>
-                            {/if}
-                            <span>
-                              {cell.valueText}{#if cell.qualifier}{cell.valueText
-                                  ? ` ${cell.qualifier}`
-                                  : cell.qualifier}{/if}
-                            </span>
-                          </span>
-                        {/if}
-                      </span>
-                    </div>
-                    {#if modelLabel || (!isBase && delta)}
-                      <div class="compare-card-sub">
-                        {#if modelLabel}
-                          <span class="min-w-0 truncate">{modelLabel}</span>
-                        {:else}
-                          <span></span>
-                        {/if}
-                        {#if !isBase && delta}
-                          <span class="delta-badge delta-badge--{delta.tone}">
-                            {delta.text}
-                          </span>
-                        {/if}
+      {#if active.model.graders.length > 0 || erroredRuns.length > 0 || outputEntries.length > 0 || active.row.target}
+        <div class="eval-compare-details__bubble">
+          <DetailBubble label="Results" initialOpen={true}>
+            <div class="eval-compare-details__results">
+              {#if active.model.graders.length > 0}
+                <div class="eval-compare-details__section">
+                  {#each active.model.graders as graderName (graderName)}
+                    <div
+                      class="detail-property__group"
+                      role="group"
+                      aria-label={`${graderName} comparison`}
+                    >
+                      <div class="detail-property__header">
+                        <div class="detail-property__heading">
+                          <span class="detail-property__key">{graderName}</span>
+                        </div>
                       </div>
-                    {/if}
-                    {#if explanation}
-                      <p class="grade-explanation">{explanation}</p>
-                    {/if}
-                  </div>
-                {/each}
-              </div>
-            </div>
-          {/each}
-        </div>
-      {/if}
-
-      {#if erroredRuns.length > 0}
-        <div
-          class="detail-property__group"
-          role="group"
-          aria-label="error_message"
-        >
-          <div class="detail-property__header">
-            <div class="detail-property__heading">
-              <span class="detail-property__key">error_message</span>
-            </div>
-          </div>
-          <div class="compare-error-list">
-            {#each erroredRuns as errRun (errRun.runID)}
-              <div
-                class="compare-error-row"
-                style:--run-color={colorForRun(errRun.runID)}
-              >
-                <div class="compare-error-row__head">
-                  <GraphColorPicker
-                    scope={EVAL_COLOR_SCOPE}
-                    identity={errRun.runID}
-                    label={`Colour for ${errRun.name}`}
-                    color={colorForRun(errRun.runID)}
-                    compact
-                  />
-                  {@render renderCompareCardTitle(
-                    errRun.name,
-                    errRun.modelLabel,
-                    errRun.isBase,
-                    'compare-error-row__name'
-                  )}
-                  <div class="compare-error-row__copy">
-                    <ValueCopyButton
-                      label={`${errRun.name} error_message`}
-                      tooltip="Copy error_message"
-                      text={errRun.messages.join('\n')}
-                      sourceKey={`${encodeURIComponent(errRun.runID)}:${encodeURIComponent(active.row.caseID)}:error`}
-                      contextual
-                    />
-                  </div>
-                </div>
-                {#if errRun.modelLabel}
-                  <div class="compare-card-sub">
-                    <span class="min-w-0 truncate">{errRun.modelLabel}</span>
-                  </div>
-                {/if}
-                {#each errRun.messages as msg, idx (`${errRun.runID}-${idx}`)}
-                  <div class="compare-error-row__body">
-                    <span class="compare-error-row__dot" aria-hidden="true"
-                    ></span>
-                    <div class="compare-error-row__msg">
-                      <ExpandableValue
-                        value={msg}
-                        identity={`${encodeURIComponent(errRun.runID)}:${encodeURIComponent(active.row.caseID)}:err:${idx}:${msg}`}
-                        valueClass="text-sm text-base-content whitespace-pre-wrap"
-                      />
+                      <div class="compare-grade-list">
+                        {#each active.model.runs as run (run.id)}
+                          {@const entry = active.row.entriesByRunID.get(run.id)}
+                          {@const isBase = run.id === active.model.baseRun.id}
+                          {@const runLabel = labelForRun(run)}
+                          {@const modelLabel = evalRunModelQualifier(run)}
+                          {@const cell = entry?.graderCells.get(graderName)}
+                          {@const explanation =
+                            entry?.graderExplanations.get(graderName) ?? null}
+                          {@const delta =
+                            entry?.graderDeltas.get(graderName) ?? null}
+                          <div
+                            class="compare-grade-item"
+                            style:--run-color={colorForRun(run.id)}
+                          >
+                            <div class="compare-grade-head">
+                              <GraphColorPicker
+                                scope={EVAL_COLOR_SCOPE}
+                                identity={run.id}
+                                label={`Colour for ${runLabel}`}
+                                color={colorForRun(run.id)}
+                                compact
+                              />
+                              {@render renderCompareCardTitle(
+                                runLabel,
+                                modelLabel,
+                                isBase,
+                                'compare-run-name'
+                              )}
+                              <span class="compare-verdict">
+                                {#if !entry || !cell || (!cell.valueText && !cell.qualifier)}
+                                  <span class="text-xs text-subtle">
+                                    {entry ? 'No grade' : 'Not in run'}
+                                  </span>
+                                {:else}
+                                  <span class="compare-verdict__score">
+                                    {#if cell.dot !== 'none'}
+                                      <span
+                                        class="eval-dot eval-dot--{cell.dot}"
+                                        aria-hidden="true"
+                                      ></span>
+                                    {/if}
+                                    <span>
+                                      {cell.valueText}{#if cell.qualifier}{cell.valueText
+                                          ? ` ${cell.qualifier}`
+                                          : cell.qualifier}{/if}
+                                    </span>
+                                  </span>
+                                {/if}
+                                {#if !isBase && delta}
+                                  <span
+                                    class="delta-badge delta-badge--{delta.tone}"
+                                  >
+                                    {delta.text}
+                                  </span>
+                                {/if}
+                              </span>
+                            </div>
+                            {#if explanation}
+                              <p class="grade-explanation">{explanation}</p>
+                            {/if}
+                          </div>
+                        {/each}
+                      </div>
                     </div>
-                  </div>
-                {/each}
-              </div>
-            {/each}
-          </div>
-        </div>
-      {/if}
-
-      {#if outputEntries.length > 0}
-        <div
-          class="detail-property__group"
-          role="group"
-          aria-label="output comparison"
-        >
-          <div class="detail-property__header">
-            <div class="detail-property__heading">
-              <span class="detail-property__key">output</span>
-            </div>
-            <ValueCopyButton
-              label="compared outputs"
-              tooltip="Copy compared outputs"
-              loadText={loadAllOutputsText}
-              sourceKey={active}
-            />
-          </div>
-          <div class="stacked-outputs">
-            {#each outputEntries as item (item.runID)}
-              {@const singleText = item.entry.outputs
-                .map(o =>
-                  o.qualifier
-                    ? `${o.qualifier}: ${attributeValueCopy(o.value)}`
-                    : attributeValueCopy(o.value)
-                )
-                .join('\n')}
-              <div
-                class="stacked-output-card"
-                style:--run-color={colorForRun(item.runID)}
-              >
-                <div class="stacked-output-card__head">
-                  <GraphColorPicker
-                    scope={EVAL_COLOR_SCOPE}
-                    identity={item.runID}
-                    label={`Colour for ${item.name}`}
-                    color={colorForRun(item.runID)}
-                    compact
-                  />
-                  {@render renderCompareCardTitle(
-                    item.name,
-                    item.modelLabel,
-                    item.isBase,
-                    'stacked-output-card__name'
-                  )}
-                  <div class="stacked-output-card__copy">
-                    <ValueCopyButton
-                      label={`${item.name} output`}
-                      tooltip="Copy output"
-                      text={singleText}
-                      sourceKey={`${encodeURIComponent(item.runID)}:${encodeURIComponent(active.row.caseID)}`}
-                      contextual
-                    />
-                  </div>
-                </div>
-                {#if item.modelLabel}
-                  <div class="compare-card-sub">
-                    <span class="min-w-0 truncate">{item.modelLabel}</span>
-                  </div>
-                {/if}
-                <div class="stacked-output-card__body">
-                  {#each item.entry.outputs as outItem (outItem.id)}
-                    {#if outItem.qualifier}
-                      <div class="text-xs text-subtle">{outItem.qualifier}</div>
-                    {/if}
-                    <AttributeValueView
-                      value={outItem.value}
-                      path={`output-${item.runID}-${outItem.id}`}
-                    />
                   {/each}
                 </div>
-              </div>
-            {/each}
-          </div>
-        </div>
-      {/if}
+              {/if}
 
-      {#if active.row.target}
-        <div class="eval-compare-details__section">
-          <table class="detail-fields w-full" aria-label="Test case target">
-            <tbody>
-              <DetailProperty
-                fieldName="target"
-                fieldType={active.row.target.kind}
-                typedValue={active.row.target}
-                jsonText={structuredValueText(active.row.target)}
-                sourceKey={active}
-              />
-            </tbody>
-          </table>
+              {#if erroredRuns.length > 0}
+                <div
+                  class="detail-property__group"
+                  role="group"
+                  aria-label="error_message"
+                >
+                  <div class="detail-property__header">
+                    <div class="detail-property__heading">
+                      <span class="detail-property__key">error_message</span>
+                    </div>
+                  </div>
+                  <div class="compare-error-list">
+                    {#each erroredRuns as errRun (errRun.runID)}
+                      <div
+                        class="compare-error-row"
+                        style:--run-color={colorForRun(errRun.runID)}
+                      >
+                        <div class="compare-error-row__head">
+                          <GraphColorPicker
+                            scope={EVAL_COLOR_SCOPE}
+                            identity={errRun.runID}
+                            label={`Colour for ${errRun.name}`}
+                            color={colorForRun(errRun.runID)}
+                            compact
+                          />
+                          {@render renderCompareCardTitle(
+                            errRun.name,
+                            errRun.modelLabel,
+                            errRun.isBase,
+                            'compare-error-row__name'
+                          )}
+                          <div class="compare-error-row__copy">
+                            <ValueCopyButton
+                              label={`${errRun.name} error_message`}
+                              tooltip="Copy error_message"
+                              text={errRun.messages.join('\n')}
+                              sourceKey={`${encodeURIComponent(errRun.runID)}:${encodeURIComponent(active.row.caseID)}:error`}
+                              contextual
+                            />
+                          </div>
+                        </div>
+                        {#each errRun.messages as msg, idx (`${errRun.runID}-${idx}`)}
+                          <div class="compare-error-row__body">
+                            <span
+                              class="compare-error-row__dot"
+                              aria-hidden="true"
+                            ></span>
+                            <div class="compare-error-row__msg">
+                              <ExpandableValue
+                                value={msg}
+                                identity={`${encodeURIComponent(errRun.runID)}:${encodeURIComponent(active.row.caseID)}:err:${idx}:${msg}`}
+                                valueClass="text-sm text-base-content whitespace-pre-wrap"
+                              />
+                            </div>
+                          </div>
+                        {/each}
+                      </div>
+                    {/each}
+                  </div>
+                </div>
+              {/if}
+
+              {#if outputEntries.length > 0}
+                <div
+                  class="detail-property__group"
+                  role="group"
+                  aria-label="output comparison"
+                >
+                  <div class="detail-property__header">
+                    <div class="detail-property__heading">
+                      <span class="detail-property__key">output</span>
+                    </div>
+                    <ValueCopyButton
+                      label="compared outputs"
+                      tooltip="Copy compared outputs"
+                      loadText={loadAllOutputsText}
+                      sourceKey={active}
+                    />
+                  </div>
+                  <div class="stacked-outputs">
+                    {#each outputEntries as item (item.runID)}
+                      {@const singleText = item.entry.outputs
+                        .map(o =>
+                          o.qualifier
+                            ? `${o.qualifier}: ${attributeValueCopy(o.value)}`
+                            : attributeValueCopy(o.value)
+                        )
+                        .join('\n')}
+                      <div
+                        class="stacked-output-card"
+                        style:--run-color={colorForRun(item.runID)}
+                      >
+                        <div class="stacked-output-card__head">
+                          <GraphColorPicker
+                            scope={EVAL_COLOR_SCOPE}
+                            identity={item.runID}
+                            label={`Colour for ${item.name}`}
+                            color={colorForRun(item.runID)}
+                            compact
+                          />
+                          {@render renderCompareCardTitle(
+                            item.name,
+                            item.modelLabel,
+                            item.isBase,
+                            'stacked-output-card__name'
+                          )}
+                          <div class="stacked-output-card__copy">
+                            <ValueCopyButton
+                              label={`${item.name} output`}
+                              tooltip="Copy output"
+                              text={singleText}
+                              sourceKey={`${encodeURIComponent(item.runID)}:${encodeURIComponent(active.row.caseID)}`}
+                              contextual
+                            />
+                          </div>
+                        </div>
+                        <div class="stacked-output-card__body">
+                          {#each item.entry.outputs as outItem (outItem.id)}
+                            {#if outItem.qualifier}
+                              <div class="text-xs text-subtle">
+                                {outItem.qualifier}
+                              </div>
+                            {/if}
+                            <AttributeValueView
+                              value={outItem.value}
+                              path={`output-${item.runID}-${outItem.id}`}
+                            />
+                          {/each}
+                        </div>
+                      </div>
+                    {/each}
+                  </div>
+                </div>
+              {/if}
+
+              {#if active.row.target}
+                <div class="eval-compare-details__section">
+                  <table
+                    class="detail-fields w-full"
+                    aria-label="Test case target"
+                  >
+                    <tbody>
+                      <DetailProperty
+                        fieldName="target"
+                        fieldType={active.row.target.kind}
+                        typedValue={active.row.target}
+                        jsonText={structuredValueText(active.row.target)}
+                        sourceKey={active}
+                      />
+                    </tbody>
+                  </table>
+                </div>
+              {/if}
+            </div>
+          </DetailBubble>
         </div>
       {/if}
 
@@ -912,93 +857,32 @@
           groups={stepsBubbleGroups}
           resetKey={active.row.caseID}
           jumpRequest={effectiveStepJump}
+          {focusedStep}
           {hydratedStepPayloads}
           {onRequestStepDetail}
           onJumpApplied={handleJumpApplied}
-          onSelectedStepChange={step => {
-            activeChartStep = step
-          }}
+          {onUserSelectStep}
+          {onDisplayedStepChange}
         />
       </div>
 
-      <div class="eval-compare-details__bubble">
-        <EvalStepMetricsBubble
-          groups={stepChartGroups}
-          resetKey={active.row.caseID}
-          selectedStep={activeChartStep}
-          onSelectStep={handleChartStepSelect}
-        />
-      </div>
-
-      <div class="eval-compare-details__bubble">
-        <DetailBubble
-          label="Metadata"
-          disabled={metadataMetricGroups.length === 0 &&
-            traceIDRows.length === 0}
-        >
-          <div class="compare-metadata-fields">
-            {#each metadataMetricGroups as group (group.key)}
-              <div
-                class="detail-property__card item-state"
-                role="group"
-                aria-label={group.key}
-              >
-                <div class="detail-property__header">
-                  <div class="detail-property__heading">
-                    <span class="detail-property__key">{group.key}</span>
-                  </div>
-                </div>
-                <div class="detail-property__body">
-                  <div class="metric-runs-list">
-                    {#each group.rows as mRow (mRow.runID)}
-                      <div class="metric-runs-row">
-                        <GraphColorPicker
-                          scope={EVAL_COLOR_SCOPE}
-                          identity={mRow.runID}
-                          label={`Colour for ${mRow.label}`}
-                          color={colorForRun(mRow.runID)}
-                          compact
-                        />
-                        <span class="metric-runs-row__val">
-                          {mRow.valueText}
-                        </span>
-                        {#if !mRow.isBase && mRow.delta}
-                          <span
-                            class="delta-badge delta-badge--{mRow.delta.tone}"
-                          >
-                            {mRow.delta.text}
-                          </span>
-                        {/if}
-                        {@render renderCompareRunLabel(
-                          mRow.label,
-                          mRow.modelLabel,
-                          mRow.isBase,
-                          'metric-runs-row__right metric-runs-row__run text-subtle',
-                          'text-subtle',
-                          null
-                        )}
-                      </div>
-                    {/each}
-                  </div>
-                </div>
-              </div>
-            {/each}
-
-            {#if traceIDRows.length > 0}
-              <div
-                class="detail-property__card item-state"
-                role="group"
-                aria-label="trace_id"
-              >
-                <div class="detail-property__header">
-                  <div class="detail-property__heading">
-                    <span class="detail-property__key">trace_id</span>
-                  </div>
-                </div>
-                <div class="detail-property__body">
-                  <div class="metric-runs-list">
-                    {#each traceIDRows as tRow (tRow.key)}
-                      <div class="metric-runs-row">
+      {#if traceIDRows.length > 0}
+        <div class="eval-compare-details__bubble">
+          {#if sharedTraceRef}
+            <AssociatedTrace
+              traceID={sharedTraceRef.traceID}
+              spanID={sharedTraceRef.spanID}
+            />
+          {:else}
+            <section
+              class="eval-compare-trace text-sm"
+              aria-label="Trace context"
+            >
+              <DetailBubble label="Trace context" initialOpen={true}>
+                <ul class="compare-trace-list">
+                  {#each traceIDRows as tRow (tRow.key)}
+                    <li class="compare-trace-row item-state">
+                      <div class="compare-trace-row__left">
                         <GraphColorPicker
                           scope={EVAL_COLOR_SCOPE}
                           identity={tRow.runID}
@@ -1006,29 +890,48 @@
                           color={colorForRun(tRow.runID)}
                           compact
                         />
+                        <span
+                          class="compare-trace-row__run"
+                          title={formatCompareRunTitle(
+                            tRow.label,
+                            tRow.modelLabel,
+                            tRow.isBase,
+                            tRow.origin === 'experiment'
+                              ? 'experiment'
+                              : tRow.qualifier
+                          )}
+                        >
+                          <span class="min-w-0 truncate text-base-content">
+                            {tRow.label}
+                          </span>
+                          {#if tRow.isBase}
+                            <span class="shrink-0 text-secondary">· base</span>
+                          {/if}
+                          {#if tRow.origin === 'experiment'}
+                            <span class="shrink-0 text-subtle">
+                              · experiment
+                            </span>
+                          {:else if tRow.qualifier}
+                            <span class="shrink-0 text-subtle">
+                              · {tRow.qualifier}
+                            </span>
+                          {/if}
+                        </span>
+                      </div>
+                      <div class="compare-trace-row__link">
                         <TraceReferenceLink
                           traceID={tRow.traceID}
                           spanID={tRow.spanID}
                         />
-                        {@render renderCompareRunLabel(
-                          tRow.label,
-                          tRow.modelLabel,
-                          tRow.isBase,
-                          'metric-runs-row__right metric-runs-row__run text-subtle',
-                          'text-subtle',
-                          tRow.origin === 'experiment'
-                            ? 'experiment'
-                            : tRow.qualifier
-                        )}
                       </div>
-                    {/each}
-                  </div>
-                </div>
-              </div>
-            {/if}
-          </div>
-        </DetailBubble>
-      </div>
+                    </li>
+                  {/each}
+                </ul>
+              </DetailBubble>
+            </section>
+          {/if}
+        </div>
+      {/if}
 
       <div class="eval-compare-details__bubble">
         <DetailBubble
@@ -1053,6 +956,99 @@
           {/if}
         </DetailBubble>
       </div>
+
+      {#if compareMetadataGroups.length > 0}
+        <div class="eval-compare-details__bubble">
+          <DetailBubble label="Metadata" labelSuffix={metadataCountSuffix}>
+            <div class="compare-metadata-fields">
+              {#each compareMetadataBlocks as block (block.id)}
+                {#if block.kind === 'shared'}
+                  <table
+                    class="detail-fields w-full"
+                    aria-label="Test case metadata"
+                  >
+                    <tbody>
+                      {#each block.items as group (group.id)}
+                        {#if group.sharedValue}
+                          <DetailProperty
+                            fieldName={group.key}
+                            origin={group.origin}
+                            fieldType={group.sharedValue.kind}
+                            typedValue={group.sharedValue}
+                            fieldKind="attribute"
+                            fieldSource="eval"
+                            sourceKey={active}
+                          />
+                        {/if}
+                      {/each}
+                    </tbody>
+                  </table>
+                {:else}
+                  {@const group = block.group}
+                  <div
+                    class="detail-property__card item-state"
+                    role="group"
+                    aria-label={group.key}
+                  >
+                    <div class="detail-property__header">
+                      <div class="detail-property__heading">
+                        <span class="detail-property__key">
+                          {group.key}{#if group.origin}<span
+                              class="text-subtle"
+                            >
+                              {' · '}
+                            </span><span class="detail-property__origin">
+                              {group.origin}
+                            </span>{/if}
+                        </span>
+                      </div>
+                    </div>
+                    <div class="detail-property__body">
+                      <div class="dot-metric-list">
+                        {#each group.rows as mRow (mRow.id)}
+                          <div
+                            class="dot-metric-row"
+                            use:floatingTooltip={mRow.isBase
+                              ? `${mRow.label} · base`
+                              : mRow.label}
+                          >
+                            <div class="dot-metric-row__left">
+                              <span
+                                class="eval-dot dot-metric-row__dot shrink-0"
+                                style:background-color={colorForRun(mRow.runID)}
+                                aria-hidden="true"
+                              ></span>
+                              <span class="sr-only">
+                                {mRow.label}{mRow.isBase ? ' (base)' : ''}:{' '}
+                              </span>
+                              {#if mRow.qualifier}
+                                <span class="shrink-0 text-xs text-subtle">
+                                  {mRow.qualifier}
+                                </span>
+                              {/if}
+                              <div class="dot-metric-row__val min-w-0">
+                                <AttributeValueView
+                                  value={mRow.value}
+                                  path={`${group.key}-${mRow.id}`}
+                                />
+                              </div>
+                              {#if mRow.isBase}
+                                <span class="shrink-0 text-xs text-secondary">
+                                  · base
+                                </span>
+                              {/if}
+                            </div>
+                          </div>
+                        {/each}
+                      </div>
+                    </div>
+                  </div>
+                {/if}
+              {/each}
+            </div>
+          </DetailBubble>
+        </div>
+      {/if}
     </div>
   {/if}
 </div>
@@ -1084,6 +1080,10 @@
     @apply min-w-0;
   }
 
+  .eval-compare-details__results {
+    @apply flex min-w-0 flex-col gap-1 pt-1;
+  }
+
   .detail-property__group {
     @apply relative min-w-0 py-2;
     padding-inline: var(--pane-inline-inset);
@@ -1109,7 +1109,7 @@
     overflow-wrap: anywhere;
   }
 
-  .detail-property__type {
+  .detail-property__origin {
     color: var(--color-subtle);
   }
 
@@ -1176,12 +1176,6 @@
     margin-right: -0.5rem;
   }
 
-  .compare-card-sub {
-    @apply flex min-w-0 items-center justify-between gap-2 text-xs;
-    padding-left: 1rem;
-    color: var(--color-subtle);
-  }
-
   .compare-run-name {
     @apply inline-flex min-w-0 flex-1 items-center gap-1.5 text-sm text-base-content;
   }
@@ -1212,7 +1206,7 @@
   }
 
   .delta-badge--pos {
-    color: var(--color-accent);
+    color: var(--eval-pass-color);
   }
 
   .delta-badge--flat {
@@ -1291,8 +1285,40 @@
     line-height: 1.5;
   }
 
+  .eval-compare-trace {
+    @apply min-w-0;
+  }
+
+  .compare-trace-list {
+    @apply m-0 flex list-none flex-col gap-0.5 pt-1.5 pb-1;
+    padding-inline: var(--pane-inline-inset);
+  }
+
+  .compare-trace-row {
+    @apply flex min-h-7 min-w-0 flex-wrap items-center justify-between gap-x-2 gap-y-0.5 rounded-lg px-2 py-1 text-xs;
+    margin-inline: -0.5rem;
+  }
+
+  .compare-trace-row :global(.series-colour-edit--compact) {
+    margin-left: -0.375rem;
+    margin-right: -0.25rem;
+  }
+
+  .compare-trace-row__left {
+    @apply inline-flex min-w-0 items-center gap-1.5;
+    flex: 1 1 8rem;
+  }
+
+  .compare-trace-row__run {
+    @apply inline-flex min-w-0 items-center gap-1.5;
+  }
+
+  .compare-trace-row__link {
+    @apply ml-auto inline-flex min-w-0 max-w-full shrink-0 justify-end text-right tabular-nums;
+  }
+
   .compare-metadata-fields {
-    @apply flex flex-col gap-0.5 pb-1;
+    @apply flex flex-col gap-0.5 pt-1 pb-1;
   }
 
   .detail-property__card {
@@ -1304,24 +1330,25 @@
     @apply min-w-0 pt-0.5;
   }
 
-  .metric-runs-list {
-    @apply flex flex-col gap-1 pt-0.5 tabular-nums;
+  .dot-metric-list {
+    @apply flex flex-col gap-1 pt-0.5;
   }
 
-  .metric-runs-row {
-    @apply flex min-h-5.5 min-w-0 items-center gap-1.5;
+  .dot-metric-row {
+    @apply flex min-h-5.5 min-w-0 items-baseline justify-between gap-2;
   }
 
-  .metric-runs-row__val {
-    @apply text-base-content;
+  .dot-metric-row__left {
+    @apply flex min-w-0 items-baseline gap-2 text-sm;
   }
 
-  .metric-runs-row__right {
-    @apply ml-auto text-xs;
+  .dot-metric-row__dot {
+    @apply self-start;
+    margin-top: calc((1lh - 0.5rem) / 2);
   }
 
-  .metric-runs-row__run {
-    @apply inline-flex min-w-0 items-center gap-1;
+  .dot-metric-row__val :global(.attribute-value) {
+    @apply text-sm tabular-nums;
   }
 
   .eval-dot {
@@ -1329,7 +1356,7 @@
   }
 
   .eval-dot--pass {
-    background-color: var(--color-accent);
+    background-color: var(--eval-pass-color);
   }
 
   .eval-dot--warn {

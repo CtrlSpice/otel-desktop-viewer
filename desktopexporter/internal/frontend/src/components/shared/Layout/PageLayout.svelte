@@ -27,6 +27,9 @@
         itemSnippet: props.itemSnippet ? itemSlot : undefined,
         drawerContent: props.drawerContent ? drawerSlot : undefined,
         drawerSearch: props.drawerSearch ? searchSlot : undefined,
+        drawerTitleAction: props.drawerTitleAction
+          ? titleActionSlot
+          : undefined,
         drawerControls: props.drawerControls ? controlsSlot : undefined,
         drawerChromeToolbar: props.drawerChromeToolbar
           ? toolbarSlot
@@ -54,6 +57,9 @@
   </WorkspaceContent>{/snippet}
 {#snippet searchSlot()}<WorkspaceContent {contexts}>
     {@render props.drawerSearch?.()}
+  </WorkspaceContent>{/snippet}
+{#snippet titleActionSlot()}<WorkspaceContent {contexts}>
+    {@render props.drawerTitleAction?.()}
   </WorkspaceContent>{/snippet}
 {#snippet controlsSlot()}<WorkspaceContent {contexts}>
     {@render props.drawerControls?.()}

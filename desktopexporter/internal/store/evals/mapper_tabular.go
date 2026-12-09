@@ -519,6 +519,7 @@ func extractTabularRowSteps(v Value) []StepInput {
 		}
 		out = append(out, StepInput{
 			SourceStepID:      CleanOptionalID(OptString(s.Field("source_step_id", "id", "tool_call_id"))),
+			ParentStepID:      CleanOptionalID(OptString(s.Field("parent_step_id", "parentStepID", "parent_id", "parentId"))),
 			Ordinal:           ord,
 			Kind:              OptString(s.Field("kind", "type")),
 			Name:              OptString(s.Field("name", "function", "tool")),

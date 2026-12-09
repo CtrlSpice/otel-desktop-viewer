@@ -4,6 +4,8 @@ import { fireEvent, screen, waitFor, within } from '@testing-library/svelte'
 import EvalsWorkspace from './EvalsWorkspace.svelte'
 import EvalRunCard from './EvalRunCard.svelte'
 import { renderWithContexts, setTestUrl } from '@/test/render-helpers'
+import { graphColorOverrides } from '@/state/graph-color-overrides.svelte'
+import { EVAL_COLOR_SCOPE } from './eval-compare'
 import type { SpanTiming, TraceSummary } from '@/types/api-types'
 import type {
   EvalCase,
@@ -650,16 +652,20 @@ beforeEach(() => {
   getEvalAttributeDefinitions.mockResolvedValue([])
   getTraceSummary.mockReset().mockResolvedValue(workspaceTraceSummary)
   getSpanTimings.mockReset().mockResolvedValue([workspaceSpanTiming])
+  for (const [identity] of graphColorOverrides.entries(EVAL_COLOR_SCOPE)) {
+    graphColorOverrides.set(EVAL_COLOR_SCOPE, identity, null)
+  }
   localStorage.clear()
 })
 
 describe('EvalRunCard', () => {
-  it('renders 3-row Start + Duration card and Imported fallback with zero checkboxes in Browse mode', async () => {
+  it('renders 3-row Start + Duration card and Imported fallback with colour picker and zero checkboxes in Browse mode', async () => {
     setTestUrl('/evals')
     const [scored, unscored] = makeSummaryRuns()
 
     const first = renderWithContexts(EvalRunCard, {
       run: scored,
+      runColor: '#1e5d88',
       selected: true,
     })
 
@@ -670,6 +676,10 @@ describe('EvalRunCard', () => {
     expect(screen.getByText('Start:')).toBeVisible()
     expect(screen.getByText('Duration:')).toBeVisible()
     expect(screen.queryByRole('checkbox')).toBeNull()
+    const picker = screen.getByRole('button', {
+      name: 'Colour for gpt-5 + desktop-viewer',
+    })
+    expect(picker).toHaveClass('tooltip-right')
     first.unmount()
 
     const second = renderWithContexts(EvalRunCard, {
@@ -685,7 +695,38 @@ describe('EvalRunCard', () => {
     expect(screen.getByText('Recorded:')).toBeVisible()
     expect(screen.queryByText('Duration:')).toBeNull()
     expect(screen.queryByRole('checkbox')).toBeNull()
+    expect(
+      screen.getByRole('button', { name: 'Colour for o3-mini leaderboard' })
+    ).toBeVisible()
     second.unmount()
+
+    const comparableInCompare = renderWithContexts(EvalRunCard, {
+      run: scored,
+      compareMode: true,
+      comparable: true,
+      checked: false,
+      runColor: '#4b7535',
+    })
+    expect(
+      screen.getByRole('button', { name: 'Colour for gpt-5 + desktop-viewer' })
+    ).toBeVisible()
+    comparableInCompare.unmount()
+
+    const nonComparableInCompare = renderWithContexts(EvalRunCard, {
+      run: unscored,
+      compareMode: true,
+      comparable: false,
+      checked: false,
+    })
+    expect(
+      screen.queryByRole('button', { name: 'Colour for o3-mini leaderboard' })
+    ).toBeNull()
+    expect(
+      screen.getByRole('checkbox', {
+        name: 'o3-mini leaderboard (no shared test cases)',
+      })
+    ).toBeDisabled()
+    nonComparableInCompare.unmount()
 
     const withMatches = renderWithContexts(EvalRunCard, {
       run: scored,
@@ -861,17 +902,55 @@ describe('EvalsWorkspace and EvalRunTree', () => {
     expect(document.body.textContent).not.toContain('Partial')
     expect(document.body.textContent).not.toContain('Internal fault')
 
-    // Drawer header displays Evals, Title Case sort options, and compact Dataset filter popover.
+    // Drawer header places Compare toggle beside Evals in titleAction, with Sort + Filters on the right.
     const drawerHeader = screen.getByRole('region', {
       name: 'Evals list header',
     })
     expect(within(drawerHeader).getByText('Evals')).toBeVisible()
+    const compareToggle = within(drawerHeader).getByRole('button', {
+      name: 'Compare runs',
+    })
+    expect(
+      drawerHeader.querySelector('.pane-header__top .pane-header__title-action')
+    ).toContainElement(compareToggle)
+    expect(
+      drawerHeader.querySelector('.pane-header__meta-controls')
+    ).not.toContainElement(compareToggle)
     expect(
       within(drawerHeader).getByRole('button', { name: 'Sort by: Start Time' })
     ).toBeVisible()
     expect(
       within(drawerHeader).getByRole('button', { name: 'Filters' })
     ).toBeVisible()
+
+    // Single-Run mode assigns and preserves per-run Madoromi colours in card, tree, and Steps bars (even across re-sorting).
+    const stepBarSelector = '[data-step-bar="run-gpt5:st-1"]'
+    await fireEvent.click(caseRow!)
+    await waitFor(() => {
+      expect(document.querySelector(stepBarSelector)).not.toBeNull()
+    })
+    const initialStepBarColor = document
+      .querySelector(stepBarSelector)
+      ?.getAttribute('style')
+    expect(initialStepBarColor).toBeTruthy()
+    expect(initialStepBarColor).not.toContain('var(--color-primary)')
+
+    // Re-sorting the left drawer does not shuffle the active run's colour.
+    await fireEvent.click(
+      within(drawerHeader).getByRole('button', { name: 'Sort by: Start Time' })
+    )
+    await fireEvent.click(screen.getByRole('button', { name: 'Dataset' }))
+    expect(document.querySelector(stepBarSelector)?.getAttribute('style')).toBe(
+      initialStepBarColor
+    )
+
+    // Overriding run colour updates Single-Run Steps bars and tree step icons.
+    graphColorOverrides.set(EVAL_COLOR_SCOPE, 'run-gpt5', '#4b7535')
+    await waitFor(() => {
+      expect(
+        document.querySelector(stepBarSelector)?.getAttribute('style')
+      ).toContain('#4b7535')
+    })
 
     // Select checkout-500-spike case row -> Details pane displays grader, output, target, collapsed Input, and Metadata.
     await fireEvent.click(caseRow!)
@@ -890,35 +969,62 @@ describe('EvalsWorkspace and EvalRunTree', () => {
       .closest('details')
     expect(inputDetails?.hasAttribute('open')).toBe(false)
 
-    // Select model step row -> highlight moves onto the model step row and off the parent Test case row.
+    // Select model step row -> highlight moves onto the model step row while keeping the Case overview open.
     await fireEvent.click(modelStepRow!)
     await waitFor(() => {
       expect(modelStepRow).toHaveAttribute('aria-selected', 'true')
       expect(modelStepRow).toHaveClass('table-row--selected')
       expect(caseRow).toHaveAttribute('aria-selected', 'false')
       expect(caseRow).not.toHaveClass('table-row--selected')
-    })
-
-    // Select errored tool step row -> highlight moves onto the tool step row and Details pane switches to step details.
-    await fireEvent.click(toolStepRow2!)
-    await waitFor(() => {
-      const details = screen.getByRole('region', { name: 'Evaluation details' })
-      expect(within(details).getByText('get_span_logs')).toBeVisible()
-      expect(within(details).getByText('(tool)')).toBeVisible()
-    })
-    expect(toolStepRow2).toHaveAttribute('aria-selected', 'true')
-    expect(toolStepRow2).toHaveClass('table-row--selected')
-    expect(modelStepRow).toHaveAttribute('aria-selected', 'false')
-    expect(caseRow).toHaveAttribute('aria-selected', 'false')
-    expect(screen.getByText('log store timed out')).toBeVisible()
-
-    // Back to case returns cleanly from step view to the parent test case.
-    await fireEvent.click(screen.getByRole('button', { name: 'Back to case' }))
-    await waitFor(() => {
       const details = screen.getByRole('region', { name: 'Evaluation details' })
       expect(within(details).getByText('checkout-500-spike')).toBeVisible()
+      expect(
+        screen.getByRole('group', { name: 'step navigation' })
+      ).toHaveTextContent('1 / 3 steps')
     })
-    expect(caseRow).toHaveAttribute('aria-selected', 'true')
+    expect(
+      screen.getByText('Matched checkout-api pool exhaustion.')
+    ).toBeVisible()
+    expect(
+      screen.getByRole('table', { name: 'Selected step fields' })
+    ).toHaveTextContent('Find root cause for 500s')
+
+    // Select errored tool step row -> highlight moves onto the tool step row and Steps positions on 3 / 3 steps.
+    await fireEvent.click(toolStepRow2!)
+    await waitFor(() => {
+      expect(toolStepRow2).toHaveAttribute('aria-selected', 'true')
+      expect(toolStepRow2).toHaveClass('table-row--selected')
+      expect(
+        screen.getByRole('group', { name: 'step navigation' })
+      ).toHaveTextContent('3 / 3 steps')
+      expect(screen.getByText('log store timed out')).toBeVisible()
+    })
+    expect(modelStepRow).toHaveAttribute('aria-selected', 'false')
+    expect(caseRow).toHaveAttribute('aria-selected', 'false')
+    expect(
+      within(
+        screen.getByRole('region', { name: 'Evaluation details' })
+      ).getByText('checkout-500-spike')
+    ).toBeVisible()
+
+    // Paging back inside Steps syncs tree selection onto the expanded step row without stealing focus.
+    const prevStepButton = screen.getByRole('button', { name: 'Previous step' })
+    prevStepButton.focus()
+    await fireEvent.click(prevStepButton)
+    await waitFor(() => {
+      expect(
+        screen.getByRole('group', { name: 'step navigation' })
+      ).toHaveTextContent('2 / 3 steps')
+      expect(toolStepRow1).toHaveAttribute('aria-selected', 'true')
+    })
+    expect(toolStepRow2).toHaveAttribute('aria-selected', 'false')
+    expect(document.activeElement).toBe(prevStepButton)
+
+    // Clicking the Case row directly restores row selection on the Case row cleanly.
+    await fireEvent.click(caseRow!)
+    await waitFor(() => {
+      expect(caseRow).toHaveAttribute('aria-selected', 'true')
+    })
 
     view.unmount()
   })
@@ -1279,7 +1385,7 @@ describe('EvalsWorkspace and EvalRunTree', () => {
       expect(screen.getByText('claude runner timeout')).toBeVisible()
     })
 
-    // Expand Depth 2 steps on the Run row and click a step -> EvalDetails shows that step!
+    // Expand Depth 2 steps on the Run row and click a step -> EvalCompareDetails stays open, positioned on that run's step!
     const stepToggle = within(claudeRunRow as HTMLElement).getByRole('button', {
       name: 'Expand claude-sonnet + viewer, 3 steps',
     })
@@ -1289,23 +1395,43 @@ describe('EvalsWorkspace and EvalRunTree', () => {
     )!
     await fireEvent.click(toolStepRow)
     await waitFor(() => {
-      const singleDetails = screen.getByRole('region', {
-        name: 'Evaluation details',
+      const compareAgain = screen.getByRole('region', {
+        name: 'Evaluation comparison details',
       })
-      expect(within(singleDetails).getByText('get_span_logs')).toBeVisible()
+      expect(within(compareAgain).getByText('checkout-500-spike')).toBeVisible()
+      expect(
+        screen.getByRole('group', { name: 'step navigation' })
+      ).toHaveTextContent('3 / 3 steps')
       expect(screen.getByText('log store timed out')).toBeVisible()
     })
-
-    // Clicking Back to comparison returns from step drill-down to EvalCompareDetails!
-    await fireEvent.click(
-      screen.getByRole('button', { name: 'Back to comparison' })
-    )
-    const backCompareDetails = await screen.findByRole('region', {
-      name: 'Evaluation comparison details',
-    })
     expect(
-      within(backCompareDetails).getByText('checkout-500-spike')
+      screen.getByText('Matched checkout-api pool exhaustion.')
     ).toBeVisible()
+    expect(screen.getByText('Incorrect root cause hypothesis.')).toBeVisible()
+    expect(document.querySelector('.active-step-banner')).toBeNull()
+    expect(
+      screen.getByRole('table', { name: 'Selected step fields' })
+    ).toHaveTextContent('get_span_logs')
+    expect(
+      screen.getByRole('table', { name: 'Selected step fields' })
+    ).toHaveTextContent('span_id=abc123')
+
+    // Paging in Compare Steps syncs the expanded Depth 2 step row in Compare tree without losing button focus.
+    const comparePrevStep = screen.getByRole('button', {
+      name: 'Previous step',
+    })
+    comparePrevStep.focus()
+    await fireEvent.click(comparePrevStep)
+    const compareModelStepRow = compareGrid.querySelector(
+      'tr[data-eval-compare-row-id="run:case-checkout:run-claude:res:res-checkout-claude:step:st-2"]'
+    )!
+    await waitFor(() => {
+      expect(
+        screen.getByRole('group', { name: 'step navigation' })
+      ).toHaveTextContent('2 / 3 steps')
+      expect(compareModelStepRow).toHaveAttribute('aria-selected', 'true')
+    })
+    expect(document.activeElement).toBe(comparePrevStep)
 
     // Return to Depth 0 Test case row and toggle PaintBucketIcon OFF
     await fireEvent.click(checkoutCaseRow)
@@ -1363,6 +1489,26 @@ describe('EvalsWorkspace and EvalRunTree', () => {
     listEvalRuns.mockResolvedValue([summary])
     getEvalRun.mockResolvedValue(lightDetail)
 
+    const stripStepPayloads = (detail: EvalCaseDetail): EvalCaseDetail => {
+      const stripped = new Map<string, EvalCase>()
+      for (const [rID, tc] of detail.casesByRunID.entries()) {
+        stripped.set(rID, {
+          ...tc,
+          results: tc.results.map(res => ({
+            ...res,
+            steps: res.steps.map(st => ({
+              ...st,
+              input: null,
+              output: null,
+              extras: null,
+              payloadsLoaded: false,
+            })),
+          })),
+        })
+      }
+      return { ...detail, casesByRunID: stripped }
+    }
+
     let holdCheckout = false
     let resolvePendingCase!: (value: EvalCaseDetail) => void
     let capturedAbortSignal: AbortSignal | undefined
@@ -1375,10 +1521,12 @@ describe('EvalsWorkspace and EvalRunTree', () => {
         if (caseID === 'case-checkout' && holdCheckout) {
           capturedAbortSignal = signal
           return new Promise<EvalCaseDetail>(resolve => {
-            resolvePendingCase = resolve
+            resolvePendingCase = value => resolve(stripStepPayloads(value))
           })
         }
-        return buildCaseDetailFromRuns([fullDetail], runIDs, caseID)
+        return stripStepPayloads(
+          buildCaseDetailFromRuns([fullDetail], runIDs, caseID)
+        )
       }
     )
     getEvalStep.mockImplementation(
@@ -1420,7 +1568,7 @@ describe('EvalsWorkspace and EvalRunTree', () => {
     })
 
     // Clicking checkout-500-spike keeps coredns-upstream-drop displayed while getEvalCase is pending,
-    // and clicking a step cancels the pending getEvalCase request.
+    // and clicking its child step reuses that in-flight getEvalCase request before hydrating getEvalStep.
     holdCheckout = true
     await fireEvent.click(checkoutRow)
 
@@ -1438,39 +1586,47 @@ describe('EvalsWorkspace and EvalRunTree', () => {
       within(detailsDuringLoad).getByText('coredns-upstream-drop')
     ).toBeVisible()
 
-    // Clicking a step cancels the pending getEvalCase request and loads getEvalStep instead.
+    // Clicking a child step keeps the same activeCaseTarget in flight and positions Steps once resolved.
     const stepRow = grid.querySelector(
       'tr[data-eval-row-id="case:case-checkout:step:st-3"]'
     )!
     await fireEvent.click(stepRow)
+    expect(capturedAbortSignal?.aborted).toBe(false)
 
-    await waitFor(() => {
-      expect(capturedAbortSignal?.aborted).toBe(true)
-      expect(getEvalStep).toHaveBeenCalledWith(
-        'run-gpt5',
-        'st-3',
-        expect.any(AbortSignal)
-      )
-      expect(
-        within(
-          screen.getByRole('region', { name: 'Evaluation details' })
-        ).getByText('get_span_logs')
-      ).toBeVisible()
-      expect(screen.getByText('log store timed out')).toBeVisible()
-    })
-
-    // Switching back to checkout-500-spike waits cleanly and displays full explanation + output.
-    await fireEvent.click(checkoutRow)
     resolvePendingCase(
       buildCaseDetailFromRuns([fullDetail], ['run-gpt5'], 'case-checkout')
     )
     await waitFor(() => {
       const details = screen.getByRole('region', { name: 'Evaluation details' })
       expect(within(details).getByText('checkout-500-spike')).toBeVisible()
+      expect(getEvalStep).toHaveBeenCalledWith(
+        'run-gpt5',
+        'st-3',
+        expect.any(AbortSignal)
+      )
       expect(
         screen.getByText('Matched checkout-api pool exhaustion.')
       ).toBeVisible()
       expect(screen.getByText('checkout-api pool exhaustion')).toBeVisible()
+      expect(screen.getByText('log store timed out')).toBeVisible()
+    })
+
+    // Switching to another case cancels a superseded pending getEvalCase request.
+    const dnsRow = grid.querySelector(
+      'tr[data-eval-row-id="case:case-dns"]'
+    ) as HTMLElement
+    await fireEvent.click(dnsRow)
+    await waitFor(() => {
+      const details = screen.getByRole('region', { name: 'Evaluation details' })
+      expect(within(details).getByText('coredns-upstream-drop')).toBeVisible()
+    })
+    await fireEvent.click(checkoutRow)
+    await waitFor(() => {
+      expect(capturedAbortSignal?.aborted).toBe(false)
+    })
+    await fireEvent.click(dnsRow)
+    await waitFor(() => {
+      expect(capturedAbortSignal?.aborted).toBe(true)
     })
 
     view.unmount()
@@ -1665,11 +1821,13 @@ describe('EvalsWorkspace and EvalRunTree', () => {
     })
     expect(totalsRow.textContent).not.toContain('pass]')
 
-    // EvalDetails Metadata shows model and agent without duplicating run_name.
+    // EvalDetails Metadata shows stored case.metadata without duplicating model or run_name.
     const metaTable = screen.getByRole('table', { name: 'Test case metadata' })
+    expect(within(metaTable).getByText('service')).toBeVisible()
+    expect(within(metaTable).getByText('checkout-api')).toBeVisible()
     expect(
-      within(metaTable).getByText('anthropic-claude-4.6-sonnet')
-    ).toBeVisible()
+      within(metaTable).queryByText('anthropic-claude-4.6-sonnet')
+    ).toBeNull()
     expect(within(metaTable).queryByText('run_name')).toBeNull()
 
     // Enter Compare mode and check DeepSeek run.
@@ -1733,13 +1891,16 @@ describe('EvalsWorkspace and EvalRunTree', () => {
     view.unmount()
   })
 
-  it('filters Single-Run cases by Retry loops while keeping ErrorNavigationBadge intact, and hydrates step payloads on Steps pill jump', async () => {
+  it('filters Single-Run cases by Failed cases without Retry loops, expands nested CTE step branches, and hydrates step payloads on Steps pill jump', async () => {
     setTestUrl('/evals/run-gpt5')
-    const failedTurn = (idx: number): EvalStep[] => [
+    const nestedSteps: EvalStep[] = [
       {
-        id: `loop-m-${idx}`,
+        id: 'tree-m-1',
         sourceStepID: null,
-        ordinal: idx * 2,
+        ordinal: 0,
+        parentStepID: null,
+        depth: 0,
+        childCount: 2,
         kind: 'model',
         name: 'gpt-5',
         status: 'ok',
@@ -1761,15 +1922,18 @@ describe('EvalsWorkspace and EvalRunTree', () => {
         extras: null,
       },
       {
-        id: `loop-t-${idx}`,
+        id: 'tree-t-1',
         sourceStepID: null,
-        ordinal: idx * 2 + 1,
+        ordinal: 1,
+        parentStepID: 'tree-m-1',
+        depth: 1,
+        childCount: 1,
         kind: 'tool',
         name: 'bash_command',
         status: 'error',
         errorMessage: 'permission denied',
         hasError: true,
-        input: { kind: 'string', value: `cat /etc/secret-${idx}` },
+        input: { kind: 'string', value: 'cat /etc/secret-1' },
         output: null,
         observedTimestamp: null,
         startTime: null,
@@ -1784,15 +1948,64 @@ describe('EvalsWorkspace and EvalRunTree', () => {
         spanID: null,
         extras: null,
       },
+      {
+        id: 'tree-o-1',
+        sourceStepID: null,
+        ordinal: 2,
+        parentStepID: 'tree-t-1',
+        depth: 2,
+        childCount: 0,
+        kind: 'observation',
+        name: 'stdout',
+        status: 'ok',
+        errorMessage: null,
+        hasError: false,
+        input: null,
+        output: { kind: 'string', value: 'done' },
+        observedTimestamp: null,
+        startTime: null,
+        endTime: null,
+        duration: 20_000_000n,
+        inputTokens: null,
+        outputTokens: null,
+        totalTokens: null,
+        cost: null,
+        costCurrency: null,
+        traceID: null,
+        spanID: null,
+        extras: null,
+      },
+      {
+        id: 'tree-t-2',
+        sourceStepID: null,
+        ordinal: 3,
+        parentStepID: 'tree-m-1',
+        depth: 1,
+        childCount: 0,
+        kind: 'tool',
+        name: 'read_logs',
+        status: 'ok',
+        errorMessage: null,
+        hasError: false,
+        input: null,
+        output: null,
+        observedTimestamp: null,
+        startTime: null,
+        endTime: null,
+        duration: 80_000_000n,
+        inputTokens: null,
+        outputTokens: null,
+        totalTokens: null,
+        cost: null,
+        costCurrency: null,
+        traceID: null,
+        spanID: null,
+        extras: null,
+      },
     ]
 
     const baseDetail = makeGpt5Detail()
-    const loopSteps: EvalStep[] = [
-      ...failedTurn(1),
-      ...failedTurn(2),
-      ...failedTurn(3),
-    ]
-    const detailWithLoop: EvalRunDetail = {
+    const detailWithHierarchy: EvalRunDetail = {
       ...baseDetail,
       cases: [
         baseDetail.cases[0]!,
@@ -1800,15 +2013,15 @@ describe('EvalsWorkspace and EvalRunTree', () => {
           ...baseDetail.cases[1]!,
           hasError: true,
           hasToolError: true,
-          toolCallCount: 3,
+          toolCallCount: 2,
           results: [
             {
               ...baseDetail.cases[1]!.results[0]!,
               hasError: true,
               hasToolError: true,
-              toolCallCount: 3,
-              stepCount: loopSteps.length,
-              steps: loopSteps,
+              toolCallCount: 2,
+              stepCount: nestedSteps.length,
+              steps: nestedSteps,
               grades: [
                 {
                   ...baseDetail.cases[1]!.results[0]!.grades[0]!,
@@ -1824,10 +2037,14 @@ describe('EvalsWorkspace and EvalRunTree', () => {
     }
 
     listEvalRuns.mockResolvedValue([makeSummaryRuns()[0]!])
-    getEvalRun.mockResolvedValue(stripRunToView(detailWithLoop))
+    getEvalRun.mockResolvedValue(stripRunToView(detailWithHierarchy))
     getEvalCase.mockImplementation(
       async (runIDs: readonly string[], caseID: string) => {
-        const detail = buildCaseDetailFromRuns([detailWithLoop], runIDs, caseID)
+        const detail = buildCaseDetailFromRuns(
+          [detailWithHierarchy],
+          runIDs,
+          caseID
+        )
         const stripped = new Map<string, EvalCase>()
         for (const [rID, tc] of detail.casesByRunID.entries()) {
           stripped.set(rID, {
@@ -1847,7 +2064,7 @@ describe('EvalsWorkspace and EvalRunTree', () => {
     )
     getEvalStep.mockImplementation(
       async (runID: string | undefined, stepID: string) =>
-        buildStepDetailFromRuns([detailWithLoop], runID, stepID)
+        buildStepDetailFromRuns([detailWithHierarchy], runID, stepID)
     )
 
     const view = renderWithContexts(EvalsWorkspace)
@@ -1857,25 +2074,86 @@ describe('EvalsWorkspace and EvalRunTree', () => {
       ).toBeVisible()
     })
 
-    // Click Case filter popover -> hydrates loop candidates and filters to Retry loops [1]
+    // Case filter offers All cases [3] and Failed cases [2] (no Retry loops option).
     const filterBtn = screen.getByRole('button', { name: 'Case filter' })
     await fireEvent.click(filterBtn)
     const filterPopover = screen.getByRole('group', {
       name: 'Case filter options',
     })
-    await waitFor(() => {
-      expect(
-        within(filterPopover).getByRole('button', { name: 'Retry loops [1]' })
-          .textContent
-      ).toContain('[1]')
-    })
+    expect(
+      within(filterPopover).queryByRole('button', { name: /Retry loops/i })
+    ).toBeNull()
     await fireEvent.click(
-      within(filterPopover).getByRole('button', { name: 'Retry loops [1]' })
+      within(filterPopover).getByRole('button', { name: 'Failed cases [2]' })
     )
     expect(filterBtn.textContent).toContain('[1]')
     expect(
       screen.getByRole('group', { name: 'Failure navigation' })
     ).toHaveTextContent('[1/2 fail]')
+
+    const grid = screen.getByRole('treegrid', {
+      name: 'gpt-5 + desktop-viewer test cases',
+    })
+    const secondCaseRow = grid.querySelector(
+      `tr[data-eval-row-id="case:${detailWithHierarchy.cases[1]!.id}"]`
+    ) as HTMLElement
+    await fireEvent.click(
+      within(secondCaseRow).getByRole('button', {
+        name: `Expand ${detailWithHierarchy.cases[1]!.name}, 4 steps`,
+      })
+    )
+
+    await waitFor(() => {
+      expect(
+        grid.querySelector(
+          `tr[data-eval-row-id="case:${detailWithHierarchy.cases[1]!.id}:step:tree-o-1"]`
+        )
+      ).not.toBeNull()
+    })
+
+    const rootStepRow = grid.querySelector(
+      `tr[data-eval-row-id="case:${detailWithHierarchy.cases[1]!.id}:step:tree-m-1"]`
+    ) as HTMLElement
+    const failedToolRow = grid.querySelector(
+      `tr[data-eval-row-id="case:${detailWithHierarchy.cases[1]!.id}:step:tree-t-1"]`
+    ) as HTMLElement
+    const obsRow = grid.querySelector(
+      `tr[data-eval-row-id="case:${detailWithHierarchy.cases[1]!.id}:step:tree-o-1"]`
+    ) as HTMLElement
+
+    expect(
+      within(rootStepRow).getByRole('img', { name: 'model step' })
+    ).toHaveAttribute('data-step-kind', 'model')
+    expect(within(rootStepRow).getByText('[2]')).toBeVisible()
+    expect(
+      within(failedToolRow)
+        .getByRole('img', { name: 'tool step, failed' })
+        .getAttribute('style')
+    ).toContain('var(--color-error)')
+    expect(obsRow.querySelector('.gutter__count')).toBeNull()
+    expect(obsRow).toHaveAttribute('aria-level', '4')
+
+    // Collapsing branch step tree-m-1 hides its children and grandchild, then expanding restores them.
+    await fireEvent.click(
+      within(rootStepRow).getByRole('button', {
+        name: 'Collapse gpt-5, 2 steps',
+      })
+    )
+    expect(
+      grid.querySelector(
+        `tr[data-eval-row-id="case:${detailWithHierarchy.cases[1]!.id}:step:tree-o-1"]`
+      )
+    ).toBeNull()
+    await fireEvent.click(
+      within(rootStepRow).getByRole('button', {
+        name: 'Expand gpt-5, 2 steps',
+      })
+    )
+    expect(
+      grid.querySelector(
+        `tr[data-eval-row-id="case:${detailWithHierarchy.cases[1]!.id}:step:tree-o-1"]`
+      )
+    ).not.toBeNull()
 
     // Reset filter to All cases and click a healthy step pill on checkout-500-spike -> jumps & hydrates getEvalStep!
     await fireEvent.click(filterBtn)
@@ -1883,9 +2161,6 @@ describe('EvalsWorkspace and EvalRunTree', () => {
       within(filterPopover).getByRole('button', { name: 'All cases [3]' })
     )
 
-    const grid = screen.getByRole('treegrid', {
-      name: 'gpt-5 + desktop-viewer test cases',
-    })
     const checkoutRow = grid.querySelector(
       'tr[data-eval-row-id="case:case-checkout"]'
     ) as HTMLElement
@@ -2774,5 +3049,273 @@ describe('EvalsWorkspace and EvalRunTree', () => {
     })
     for (const done of heldResolvers) done()
     rapidView.unmount()
+  })
+
+  it('renders zero .eval-dot elements in EvalRunTree grader cells, keeps qualifiers subtle, and omits (Fail) when grade.passed is null', async () => {
+    setTestUrl('/evals/run-grader-dots')
+    const baseDetail = makeGpt5Detail()
+    const runSummary: EvalRunSummary = {
+      ...makeSummaryRuns()[0]!,
+      id: 'run-grader-dots',
+      name: 'grader-cleanup-run',
+      caseCount: 4,
+      resultCount: 4,
+      passedCount: 1,
+      failedCount: 1,
+    }
+    const detail: EvalRunDetail = {
+      ...baseDetail,
+      ...runSummary,
+      graders: ['reward'],
+      cases: [
+        {
+          ...baseDetail.cases[0]!,
+          id: 'case-pass',
+          ordinal: 0,
+          name: 'passing-case',
+          hasError: false,
+          results: [
+            {
+              ...baseDetail.cases[0]!.results[0]!,
+              id: 'res-pass',
+              caseID: 'case-pass',
+              hasError: false,
+              grades: [
+                {
+                  ...baseDetail.cases[0]!.results[0]!.grades[0]!,
+                  id: 'g-pass',
+                  name: 'reward',
+                  score: 1,
+                  passed: true,
+                },
+              ],
+              steps: [],
+            },
+          ],
+        },
+        {
+          ...baseDetail.cases[2]!,
+          id: 'case-fail',
+          ordinal: 1,
+          name: 'failing-case',
+          hasError: true,
+          results: [
+            {
+              ...baseDetail.cases[2]!.results[0]!,
+              id: 'res-fail',
+              caseID: 'case-fail',
+              hasError: true,
+              grades: [
+                {
+                  ...baseDetail.cases[2]!.results[0]!.grades[0]!,
+                  id: 'g-fail',
+                  name: 'reward',
+                  score: 0.33,
+                  passed: false,
+                },
+              ],
+              steps: [],
+            },
+          ],
+        },
+        {
+          ...baseDetail.cases[0]!,
+          id: 'case-score-only-err',
+          ordinal: 2,
+          name: 'score-only-errored',
+          hasError: true,
+          results: [
+            {
+              ...baseDetail.cases[0]!.results[0]!,
+              id: 'res-score-only-err',
+              caseID: 'case-score-only-err',
+              status: 'error',
+              hasError: true,
+              grades: [
+                {
+                  ...baseDetail.cases[0]!.results[0]!.grades[0]!,
+                  id: 'g-score-only',
+                  name: 'reward',
+                  score: 0.25,
+                  passed: null,
+                },
+              ],
+              steps: [],
+            },
+          ],
+        },
+        {
+          ...baseDetail.cases[0]!,
+          id: 'case-ungraded-fail',
+          ordinal: 3,
+          name: 'ungraded-status-failed',
+          hasError: false,
+          results: [
+            {
+              ...baseDetail.cases[0]!.results[0]!,
+              id: 'res-ungraded-fail',
+              caseID: 'case-ungraded-fail',
+              status: 'failed',
+              hasError: false,
+              grades: [],
+              steps: [],
+            },
+          ],
+        },
+      ],
+    }
+
+    listEvalRuns.mockResolvedValue([runSummary])
+    getEvalRun.mockResolvedValue(stripRunToView(detail))
+    getEvalCase.mockImplementation(
+      async (runIDs: readonly string[], caseID: string) =>
+        buildCaseDetailFromRuns([detail], runIDs, caseID)
+    )
+
+    const view = renderWithContexts(EvalsWorkspace)
+    const grid = await screen.findByRole('treegrid', {
+      name: 'grader-cleanup-run test cases',
+    })
+
+    // Zero .eval-dot elements inside any grader cell (body or totals footer).
+    expect(grid.querySelectorAll('.eval-grader-cell .eval-dot')).toHaveLength(0)
+    expect(grid.querySelectorAll('td .eval-dot')).toHaveLength(0)
+
+    const passRow = grid.querySelector(
+      'tr[data-eval-row-id="case:case-pass"]'
+    ) as HTMLElement
+    const passCell = passRow.querySelector('.eval-grader-cell') as HTMLElement
+    expect(passCell.textContent?.trim()).toBe('1.00 (Pass)')
+    expect(
+      passCell.querySelector('.eval-grader-cell__qual')?.textContent?.trim()
+    ).toBe('(Pass)')
+
+    const failRow = grid.querySelector(
+      'tr[data-eval-row-id="case:case-fail"]'
+    ) as HTMLElement
+    const failCell = failRow.querySelector('.eval-grader-cell') as HTMLElement
+    expect(failCell.textContent?.trim()).toBe('0.33 (Fail)')
+    expect(
+      failCell.querySelector('.eval-grader-cell__qual')?.textContent?.trim()
+    ).toBe('(Fail)')
+
+    // Score-only grade (passed: null) on errored trial renders 0.25 with no (Fail), while gutter stays error pink.
+    const scoreOnlyErrRow = grid.querySelector(
+      'tr[data-eval-row-id="case:case-score-only-err"]'
+    ) as HTMLElement
+    expect(
+      scoreOnlyErrRow.querySelector('.gutter')?.getAttribute('style')
+    ).toContain('var(--color-error)')
+    const scoreOnlyCell = scoreOnlyErrRow.querySelector(
+      '.eval-grader-cell'
+    ) as HTMLElement
+    expect(scoreOnlyCell.textContent?.trim()).toBe('0.25')
+    expect(scoreOnlyCell.querySelector('.eval-grader-cell__qual')).toBeNull()
+
+    // Missing grade on status-failed case renders empty grader cell while gutter turns error pink.
+    const ungradedRow = grid.querySelector(
+      'tr[data-eval-row-id="case:case-ungraded-fail"]'
+    ) as HTMLElement
+    expect(
+      ungradedRow.querySelector('.gutter')?.getAttribute('style')
+    ).toContain('var(--color-error)')
+    expect(ungradedRow.querySelector('.eval-grader-cell')).toBeNull()
+
+    const totalsRow = within(grid).getByRole('row', {
+      name: 'Totals for shown test cases',
+    })
+    const footerCell = totalsRow.querySelector(
+      '.eval-grader-cell'
+    ) as HTMLElement
+    expect(footerCell.textContent?.trim()).toBe('0.53 [1/4 pass]')
+    expect(
+      footerCell.querySelector('.eval-grader-cell__qual')?.textContent?.trim()
+    ).toBe('[1/4 pass]')
+
+    view.unmount()
+  })
+
+  it('keeps collapsed tree rows closed on Steps paging and opens collapsed Steps when a tree step is clicked', async () => {
+    setTestUrl('/evals/run-gpt5')
+    const [summary] = makeSummaryRuns()
+    const detail = makeGpt5Detail()
+    listEvalRuns.mockResolvedValue([summary])
+    getEvalRun.mockResolvedValue(stripRunToView(detail))
+    getEvalCase.mockImplementation(
+      async (runIDs: readonly string[], caseID: string) =>
+        buildCaseDetailFromRuns([detail], runIDs, caseID)
+    )
+    getEvalStep.mockImplementation(
+      async (runID: string | undefined, stepID: string) =>
+        buildStepDetailFromRuns([detail], runID, stepID)
+    )
+
+    const view = renderWithContexts(EvalsWorkspace)
+    const grid = await screen.findByRole('treegrid', {
+      name: 'gpt-5 + desktop-viewer test cases',
+    })
+    const checkoutRow = grid.querySelector(
+      'tr[data-eval-row-id="case:case-checkout"]'
+    ) as HTMLElement
+    await fireEvent.click(checkoutRow)
+
+    await waitFor(() => {
+      expect(
+        screen.getByRole('group', { name: 'step navigation' })
+      ).toHaveTextContent('3 / 3 steps')
+      expect(screen.getByText('log store timed out')).toBeVisible()
+    })
+
+    // While checkout-500-spike is collapsed, paging in Steps does NOT auto-expand the tree or change tree selection.
+    expect(
+      grid.querySelector('tr[data-eval-row-id="case:case-checkout:step:st-2"]')
+    ).toBeNull()
+    const prevBtn = screen.getByRole('button', { name: 'Previous step' })
+    await fireEvent.click(prevBtn)
+    await waitFor(() => {
+      expect(
+        screen.getByRole('group', { name: 'step navigation' })
+      ).toHaveTextContent('2 / 3 steps')
+    })
+    expect(checkoutRow).toHaveAttribute('aria-selected', 'true')
+    expect(
+      grid.querySelector('tr[data-eval-row-id="case:case-checkout:step:st-2"]')
+    ).toBeNull()
+
+    // Collapse the Steps DetailBubble, expand tree steps, and click Step 1 -> Steps re-opens on Step 1 / 3!
+    const stepsDetails = document.querySelector(
+      '.eval-steps-bubble details'
+    ) as HTMLDetailsElement
+    expect(stepsDetails.open).toBe(true)
+    const stepsSummary = stepsDetails.querySelector('summary') as HTMLElement
+    await fireEvent.click(stepsSummary)
+    await waitFor(() => {
+      expect(stepsDetails.open).toBe(false)
+    })
+
+    await fireEvent.click(
+      within(checkoutRow).getByRole('button', {
+        name: 'Expand checkout-500-spike, 3 steps',
+      })
+    )
+    const step1Row = await waitFor(() => {
+      const row = grid.querySelector(
+        'tr[data-eval-row-id="case:case-checkout:step:st-1"]'
+      )
+      expect(row).not.toBeNull()
+      return row as HTMLElement
+    })
+    await fireEvent.click(step1Row)
+    await waitFor(() => {
+      const currentStepsDetails = document.querySelector(
+        '.eval-steps-bubble details'
+      ) as HTMLDetailsElement | null
+      expect(currentStepsDetails?.open).toBe(true)
+      expect(
+        screen.getByRole('group', { name: 'step navigation' })
+      ).toHaveTextContent('1 / 3 steps')
+    })
+
+    view.unmount()
   })
 })

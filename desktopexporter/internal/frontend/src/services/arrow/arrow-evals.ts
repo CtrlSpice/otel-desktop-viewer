@@ -175,7 +175,19 @@ function readStep(
       return nullableNumber(frame.cell('ordinal', row))
     },
     get parentStepID() {
-      return nullableText(frame.cell('parentStepID', row))
+      return frame.has('parentStepID')
+        ? nullableText(frame.cell('parentStepID', row))
+        : null
+    },
+    get depth() {
+      return frame.has('depth')
+        ? (nullableNumber(frame.cell('depth', row)) ?? 0)
+        : 0
+    },
+    get childCount() {
+      return frame.has('childCount')
+        ? (nullableNumber(frame.cell('childCount', row)) ?? 0)
+        : 0
     },
     get kind() {
       return nullableText(frame.cell('kind', row))
@@ -253,6 +265,9 @@ function readStep(
     },
     get extras() {
       return hasPayloads ? optionalVariant(frame.cell('extras', row)) : null
+    },
+    get payloadsLoaded() {
+      return hasPayloads
     },
   })
 }
