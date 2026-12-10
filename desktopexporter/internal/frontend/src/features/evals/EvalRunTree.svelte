@@ -31,6 +31,7 @@
   import EvalStepIcon from './EvalStepIcon.svelte'
   import StepTraceLink from './StepTraceLink.svelte'
   import {
+    atomicTraceRef,
     findClosestVisibleStepID,
     type EvalStepJumpRequest,
     type EvalUserSelectedStep,
@@ -412,6 +413,7 @@
   })
 
   let headerSubmeta = $derived(evalHeaderSubmeta(run))
+  let runTraceRef = $derived(atomicTraceRef(run))
   let displayName = $derived(providedDisplayName ?? evalRunDisplayName(run))
 
   let selectedCaseID = $derived.by<string | null>(() => {
@@ -693,6 +695,15 @@
           </span>
         </span>
       {/if}
+      {#if runTraceRef}
+        <span class="ml-1 shrink-0">
+          <StepTraceLink
+            variant="icon"
+            traceID={runTraceRef.traceID}
+            spanID={runTraceRef.spanID}
+          />
+        </span>
+      {/if}
     {/snippet}
 
     {#snippet metaCenter()}
@@ -881,7 +892,7 @@
           {@const ariaMeta = rowAriaMeta[rowIdx]}
           {@const rowColor = evalTreeRowDotColor(row, runColor)}
           {#snippet stepTraceTrailing()}
-            {#if row.kind === 'step' && row.traceRef !== null}
+            {#if row.traceRef !== null}
               <StepTraceLink
                 variant="icon"
                 traceID={row.traceRef.traceID}
@@ -924,9 +935,7 @@
                 onToggle={toggleKey
                   ? () => toggleCollapse(toggleKey)
                   : undefined}
-                trailing={row.kind === 'step' && row.traceRef !== null
-                  ? stepTraceTrailing
-                  : undefined}
+                trailing={row.traceRef !== null ? stepTraceTrailing : undefined}
                 titleClass="flex items-center overflow-hidden"
               >
                 <span class="flex min-w-0 flex-1 items-center overflow-hidden">

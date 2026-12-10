@@ -1015,7 +1015,7 @@
               ? defaultEvalRunColor(row.runID, themeSignal.value)
               : 'var(--color-primary)')}
           {#snippet stepTraceTrailing()}
-            {#if row.kind === 'step' && row.traceRef !== null}
+            {#if row.traceRef !== null}
               <StepTraceLink
                 variant="icon"
                 traceID={row.traceRef.traceID}
@@ -1058,9 +1058,7 @@
                 subtreeCollapsed={row.subtreeCollapsed}
                 toggleLabel={toggleLabelForRow(row)}
                 onToggle={row.toggleKey ? () => toggleNode(row) : undefined}
-                trailing={row.kind === 'step' && row.traceRef !== null
-                  ? stepTraceTrailing
-                  : undefined}
+                trailing={row.traceRef !== null ? stepTraceTrailing : undefined}
                 titleClass="flex min-w-0 items-center overflow-hidden"
               >
                 <span class="flex min-w-0 flex-1 items-center overflow-hidden">

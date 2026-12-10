@@ -242,7 +242,9 @@
     },
     yAxis: {
       ...axisValue(model.yAxisLabel),
-      ticks: model.hasPositiveMetric ? 3 : [],
+      ticks: model.hasPositiveMetric
+        ? chartContext?.yScale.ticks?.(3).filter((value: number) => value !== 0)
+        : [],
       format: (value: number) => (value === 0 ? '' : formatYTick(value)),
     },
   })
@@ -448,12 +450,12 @@
             yNice={model.hasPositiveMetric}
             padding={chartPadding}
             bandPadding={0.36}
-            rule={false}
             tooltipContext
             highlight={false}
             props={chartAxes}
           >
             {#snippet grid()}{''}{/snippet}
+            {#snippet rule()}{''}{/snippet}
             {#snippet marks()}
               {#if chartContext}
                 {@const xs = histogramBandScale(chartContext)}

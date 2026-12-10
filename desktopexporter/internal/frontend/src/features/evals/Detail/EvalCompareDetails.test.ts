@@ -8,7 +8,8 @@ import {
   serializeEvalComparisonJSON,
 } from '../eval-compare'
 import { renderWithContexts } from '@/test/render-helpers'
-import type { SpanTiming, TraceSummary } from '@/types/api-types'
+import { clearEvalTelemetryCache } from '../eval-telemetry-links'
+import type { LogSummary, SpanTiming, TraceSummary } from '@/types/api-types'
 import type {
   EvalCase,
   EvalGrade,
@@ -17,10 +18,18 @@ import type {
   EvalStep,
 } from '@/types/eval-types'
 
-const { copyText, getTraceSummary, getSpanTimings } = vi.hoisted(() => ({
+const {
+  copyText,
+  getTraceSummary,
+  getSpanTimings,
+  getTraceLogSummaries,
+  getSpanLogs,
+} = vi.hoisted(() => ({
   copyText: vi.fn(),
   getTraceSummary: vi.fn(),
   getSpanTimings: vi.fn(),
+  getTraceLogSummaries: vi.fn(),
+  getSpanLogs: vi.fn(),
 }))
 
 vi.mock('@/utils/clipboard', () => ({
@@ -36,6 +45,8 @@ vi.mock('@/services/telemetry-service', async importOriginal => {
       ...actual.telemetryAPI,
       getTraceSummary,
       getSpanTimings,
+      getTraceLogSummaries,
+      getSpanLogs,
     },
   }
 })
@@ -61,10 +72,13 @@ const defaultSpanTiming: SpanTiming = {
 }
 
 beforeEach(() => {
+  clearEvalTelemetryCache()
   copyText.mockReset()
   copyText.mockResolvedValue(undefined)
   getTraceSummary.mockReset().mockResolvedValue(defaultTraceSummary)
   getSpanTimings.mockReset().mockResolvedValue([defaultSpanTiming])
+  getTraceLogSummaries.mockReset().mockResolvedValue([])
+  getSpanLogs.mockReset().mockResolvedValue([])
 })
 
 function makeGrade(overrides: Partial<EvalGrade> = {}): EvalGrade {
@@ -283,7 +297,9 @@ describe('EvalCompareDetails', () => {
     const header = screen.getByRole('region', {
       name: 'Evaluation comparison details',
     })
-    expect(within(header).getByText('checkout-500-spike')).toBeVisible()
+    expect(
+      within(header).getByText('Results', { selector: 'summary span' })
+    ).toBeVisible()
     expect(
       within(header).queryByLabelText('Compared runs legend')
     ).not.toBeInTheDocument()
@@ -294,12 +310,9 @@ describe('EvalCompareDetails', () => {
       within(header).getByRole('button', { name: 'Download comparison' })
     ).toBeVisible()
 
-    // Top case pill is a single collapsible DetailBubble (no redundant Results bubble).
-    expect(
-      screen.queryByText('Results', { selector: 'summary span' })
-    ).toBeNull()
+    // Top collapsible DetailBubble is labeled "Results".
     const topSummary = screen
-      .getByText('checkout-500-spike', { selector: 'summary span' })
+      .getByText('Results', { selector: 'summary span' })
       .closest('summary')!
     const topDetails = topSummary.closest('details')!
     expect(topDetails.open).toBe(true)
@@ -422,27 +435,8 @@ describe('EvalCompareDetails', () => {
       ).toHaveTextContent('reason')
     })
 
-    // Trace context sits right after Steps and before Input and Metadata, listing differing trace links cleanly
-    const traceRegion = screen.getByRole('region', { name: 'Trace context' })
-    expect(within(traceRegion).getByText('· base')).toHaveClass(
-      'text-secondary'
-    )
-    expect(
-      within(traceRegion).getByRole('link', {
-        name: 'Open span 2222222222222222 in trace aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
-      })
-    ).toHaveAttribute(
-      'href',
-      '/traces/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa?span=2222222222222222'
-    )
-    expect(
-      within(traceRegion).getByRole('link', {
-        name: 'Open span 2222222222222222 in trace bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb',
-      })
-    ).toHaveAttribute(
-      'href',
-      '/traces/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb?span=2222222222222222'
-    )
+    // Trace context section is removed; traces and correlated logs live in-situ on rows and graders.
+    expect(screen.queryByRole('region', { name: 'Trace context' })).toBeNull()
 
     // Empty Metadata is omitted completely when case.metadata and result.extras are null.
     expect(document.querySelector('.compare-metadata-fields')).toBeNull()
@@ -453,20 +447,18 @@ describe('EvalCompareDetails', () => {
       screen.queryByRole('table', { name: 'Test case metadata' })
     ).toBeNull()
 
-    // Section order: Top case bubble -> Steps -> Trace context -> Input
+    // Section order: Top Results bubble -> Steps -> Input
     const scrollContainer = document.querySelector(
       '.eval-compare-details__scroll'
     ) as HTMLElement
     const topWrap = topDetails.closest('.eval-compare-details__top-bubble')!
     const stepsWrap = stepsBubble.closest('.eval-compare-details__bubble')!
-    const traceWrap = traceRegion.closest('.eval-compare-details__bubble')!
     const inputSummary = screen.getByText('Input').closest('summary')!
     const inputDetails = inputSummary.closest('details')!
     const inputWrap = inputDetails.closest('.eval-compare-details__bubble')!
     expect([...scrollContainer.children]).toEqual([
       topWrap,
       stepsWrap,
-      traceWrap,
       inputWrap,
     ])
 
@@ -625,7 +617,7 @@ describe('EvalCompareDetails', () => {
     expect(within(extrasRegionGroup).getByText('ca-central-1')).toBeVisible()
   })
 
-  it('renders ONE shared AssociatedTrace after Steps when all compared runs share the same (traceID, spanID)', async () => {
+  it('omits Trace context and keeps non-redundant model subtitles suppressed across compared runs', async () => {
     const baseRun = makeRun(
       'run-base',
       '2026-12-09__sonnet-4.6',
@@ -672,16 +664,10 @@ describe('EvalCompareDetails', () => {
       ]),
     })
 
-    const traceRegion = await screen.findByRole('region', {
-      name: 'Trace context',
-    })
-    expect(traceRegion).toHaveClass('trace-context')
-    expect(traceRegion.querySelectorAll('.compare-trace-row')).toHaveLength(0)
     expect(
-      within(traceRegion).getByRole('link', {
-        name: 'Open span 2222222222222222 in trace aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
-      })
+      screen.getByText('Results', { selector: 'summary span' })
     ).toBeVisible()
+    expect(screen.queryByRole('region', { name: 'Trace context' })).toBeNull()
 
     // Model-encoded Harbor names suppress redundant model qualifiers across all detail sections
     expect(screen.queryByRole('list', { name: 'Metadata runs' })).toBeNull()
@@ -716,7 +702,9 @@ describe('EvalCompareDetails', () => {
       },
     })
 
-    expect(screen.getByText('checkout-500-spike')).toBeVisible()
+    expect(
+      screen.getByText('Results', { selector: 'summary span' })
+    ).toBeVisible()
     expect(serializeEvalComparisonJSON(model, row)).toContain(
       'checkout-500-spike'
     )
@@ -733,11 +721,33 @@ describe('EvalCompareDetails', () => {
   it('toggles run colour backdrops with PaintBucketIcon and preserves state across test case selection', async () => {
     const baseRun = makeRun('run-base', 'gpt-5', [
       makeCase({ id: 'case-1', name: 'checkout-500-spike', ordinal: 0 }),
-      makeCase({ id: 'case-2', name: 'cart-timeout', ordinal: 1 }),
+      makeCase({
+        id: 'case-2',
+        name: 'cart-timeout',
+        ordinal: 1,
+        results: [
+          makeResult({
+            id: 'res-cart-base',
+            caseID: 'case-2',
+            output: { kind: 'string', value: 'cart-timeout output' },
+          }),
+        ],
+      }),
     ])
     const targetRun = makeRun('run-target', 'claude-sonnet', [
       makeCase({ id: 'case-1', name: 'checkout-500-spike', ordinal: 0 }),
-      makeCase({ id: 'case-2', name: 'cart-timeout', ordinal: 1 }),
+      makeCase({
+        id: 'case-2',
+        name: 'cart-timeout',
+        ordinal: 1,
+        results: [
+          makeResult({
+            id: 'res-cart-target',
+            caseID: 'case-2',
+            output: { kind: 'string', value: 'cart-timeout output' },
+          }),
+        ],
+      }),
     ])
     const model = buildEvalComparison(baseRun, [targetRun])
     const colors = new Map([
@@ -777,7 +787,7 @@ describe('EvalCompareDetails', () => {
       },
     })
 
-    expect(screen.getByText('cart-timeout')).toBeVisible()
+    expect(screen.getAllByText('cart-timeout output')).toHaveLength(2)
     expect(rootEl).toHaveClass('eval-compare-details--plain')
     expect(
       screen.getByRole('button', { name: 'Show run colour backdrops' })
@@ -792,7 +802,7 @@ describe('EvalCompareDetails', () => {
     ).toHaveAttribute('aria-pressed', 'true')
   })
 
-  it('distinguishes experiment trace_id origin and hides Steps badge when zero step errors exist', () => {
+  it('hides Steps error badge when zero step errors exist and omits Trace context', () => {
     const baseRun = makeRun(
       'run-base',
       'gpt-5',
@@ -848,9 +858,7 @@ describe('EvalCompareDetails', () => {
     const stepRow = within(stepFields).getByRole('group', { name: 'step' })
     expect(stepRow).toHaveTextContent('query_logs')
     expect(stepRow).not.toHaveTextContent('gpt-5 · base')
-
-    const traceRegion = screen.getByRole('region', { name: 'Trace context' })
-    expect(within(traceRegion).getByText('· experiment')).toBeVisible()
+    expect(screen.queryByRole('region', { name: 'Trace context' })).toBeNull()
   })
 
   it('displays verbatim run names cleanly without repeating model subtitles while keeping non-redundant model qualifiers in Metadata cards and raw serialized JSON', async () => {
@@ -968,14 +976,7 @@ describe('EvalCompareDetails', () => {
       expect(within(section).queryByText('· gpt-5')).toBeNull()
     }
 
-    const traceSection = screen.getByRole('region', { name: 'Trace context' })
-    expect(within(traceSection).getByText('2026-05-05__04-10-26')).toBeVisible()
-    expect(within(traceSection).getByText('· base')).toHaveClass(
-      'text-secondary'
-    )
-    expect(within(traceSection).getByText('· experiment')).toBeVisible()
-    expect(within(traceSection).getByText('2026-05-06__05-20-30')).toBeVisible()
-    expect(within(traceSection).getByText('gpt-5')).toBeVisible()
+    expect(screen.queryByRole('region', { name: 'Trace context' })).toBeNull()
 
     expect(document.querySelector('.compare-metadata-fields')).toBeNull()
     expect(
@@ -1393,6 +1394,7 @@ describe('EvalCompareDetails', () => {
           makeResult({
             id: 'res-b2',
             caseID: 'c-2',
+            output: { kind: 'string', value: 'other-case output' },
             steps: [
               makeStep({ id: 'b-s2', ordinal: 0, kind: 'tool', name: 'cat' }),
             ],
@@ -1402,7 +1404,17 @@ describe('EvalCompareDetails', () => {
     ])
     const targetRun = makeRun('run-target', 'gpt-5', [
       makeCase({ id: 'c-1' }),
-      makeCase({ id: 'c-2', name: 'other-case' }),
+      makeCase({
+        id: 'c-2',
+        name: 'other-case',
+        results: [
+          makeResult({
+            id: 'res-t2',
+            caseID: 'c-2',
+            output: { kind: 'string', value: 'other-case output' },
+          }),
+        ],
+      }),
     ])
     const model = buildEvalComparison(baseRun, [targetRun])
     const colors = new Map([
@@ -1466,7 +1478,7 @@ describe('EvalCompareDetails', () => {
     })
     const alert = screen.getByRole('alert')
     expect(alert.textContent).toContain('Could not refresh comparison details.')
-    expect(screen.getByText('other-case')).toBeVisible()
+    expect(screen.getAllByText('other-case output')).toHaveLength(2)
     await fireEvent.click(within(alert).getByRole('button', { name: 'Retry' }))
     expect(onRetry).toHaveBeenCalledOnce()
 
@@ -1882,87 +1894,38 @@ describe('EvalCompareDetails', () => {
     nestedTinted.unmount()
   })
 
-  it('uses atomic (traceID, spanID) pairs in trace_id rows without mixing orphan result spans or dropping unavailable states', async () => {
-    getSpanTimings.mockResolvedValue([])
-    getTraceSummary.mockResolvedValue({ ...defaultTraceSummary })
-
-    const baseRun = makeRun(
-      'run-base',
-      'gpt-5',
-      [
-        makeCase({
-          results: [
-            makeResult({
-              id: 'res-base',
-              traceID: null,
-              spanID: 'orphan-entry-span',
-            }),
-          ],
-        }),
-      ],
-      {
-        traceID: 'dddddddddddddddddddddddddddddddd',
-        spanID: 'eeeeeeeeeeeeeeee',
-      }
+  it('renders quiet inline grader trace and correlated log icons in .compare-grade-head, ignoring orphan spans and unavailable traces', async () => {
+    const gradeLog: LogSummary = {
+      logRef: 'log-grade-1',
+      timestamp: 1_700_000_000_050_000_000n,
+      severityText: 'WARN',
+      severityNumber: 13,
+      bodyPreview: 'grader evaluated partial trace',
+      serviceName: 'grader-svc',
+      eventName: '',
+    }
+    getSpanTimings.mockResolvedValue([defaultSpanTiming])
+    getSpanLogs.mockImplementation(async (traceID: string, spanID: string) =>
+      traceID === 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa' &&
+      spanID === '2222222222222222'
+        ? [gradeLog]
+        : []
     )
-    const targetRun = makeRun('run-target', 'claude-sonnet', [
-      makeCase({
-        results: [
-          makeResult({
-            id: 'res-target',
-            traceID: 'ffffffffffffffffffffffffffffffff',
-            spanID: null,
-          }),
-        ],
-      }),
-    ])
-    const model = buildEvalComparison(baseRun, [targetRun])
-    renderWithContexts(EvalCompareDetails, {
-      model,
-      row: model.rows[0],
-      runColors: new Map([
-        ['run-base', '#68a5d5'],
-        ['run-target', '#f0a65b'],
-      ]),
-    })
-
-    const traceGroup = screen.getByRole('region', { name: 'Trace context' })
-    await waitFor(() => {
-      expect(within(traceGroup).getByText('(unavailable)')).toBeVisible()
-    })
-    // Experiment fallback takes run.traceID + run.spanID, NEVER orphan-entry-span.
-    // Stored trace exists while span is missing: links only trace ID without ?span=.
-    expect(within(traceGroup).queryByTitle('orphan-entry-span')).toBeNull()
-    expect(
-      within(traceGroup).getByRole('link', {
-        name: 'Open trace dddddddddddddddddddddddddddddddd',
-      })
-    ).toHaveAttribute('href', '/traces/dddddddddddddddddddddddddddddddd')
-    expect(
-      within(traceGroup).queryByRole('link', { name: /^Open span/ })
-    ).toBeNull()
-    expect(
-      within(traceGroup).getByTitle('eeeeeeeeeeeeeeee').closest('a')
-    ).toBeNull()
-    // Target trace with spanID=null falls back to trace link without ?span=.
-    expect(
-      within(traceGroup).getByRole('link', {
-        name: 'Open trace ffffffffffffffffffffffffffffffff',
-      })
-    ).toHaveAttribute('href', '/traces/ffffffffffffffffffffffffffffffff')
-  })
-
-  it('renders zero links in trace_id rows when referenced traces are missing from storage', async () => {
-    getSpanTimings.mockResolvedValue([])
-    getTraceSummary.mockResolvedValue(null)
+    getTraceSummary.mockResolvedValue({ ...defaultTraceSummary })
 
     const baseRun = makeRun('run-base', 'gpt-5', [
       makeCase({
         results: [
           makeResult({
             id: 'res-base',
-            traceID: 'dddddddddddddddddddddddddddddddd',
-            spanID: 'eeeeeeeeeeeeeeee',
+            grades: [
+              makeGrade({
+                id: 'g-linked',
+                name: 'reward',
+                traceID: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+                spanID: '2222222222222222',
+              }),
+            ],
           }),
         ],
       }),
@@ -1972,14 +1935,20 @@ describe('EvalCompareDetails', () => {
         results: [
           makeResult({
             id: 'res-target',
-            traceID: 'ffffffffffffffffffffffffffffffff',
-            spanID: null,
+            grades: [
+              makeGrade({
+                id: 'g-orphan',
+                name: 'reward',
+                traceID: null,
+                spanID: 'orphan-grade-span',
+              }),
+            ],
           }),
         ],
       }),
     ])
     const model = buildEvalComparison(baseRun, [targetRun])
-    renderWithContexts(EvalCompareDetails, {
+    const view = renderWithContexts(EvalCompareDetails, {
       model,
       row: model.rows[0],
       runColors: new Map([
@@ -1988,138 +1957,75 @@ describe('EvalCompareDetails', () => {
       ]),
     })
 
-    const traceGroup = screen.getByRole('region', { name: 'Trace context' })
+    expect(screen.queryByRole('region', { name: 'Trace context' })).toBeNull()
+    const traceIconLink = await screen.findByRole('link', {
+      name: 'Open span 2222222222222222 in trace aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+    })
+    expect(traceIconLink).toHaveClass(
+      'step-trace-link',
+      'step-trace-link--icon'
+    )
+    expect(traceIconLink.closest('.compare-grade-head')).not.toBeNull()
+    expect(traceIconLink.textContent?.trim()).toBe('')
+
+    const logIconLink = await screen.findByRole('link', {
+      name: 'Open 1 span log for trace aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+    })
+    expect(logIconLink).toHaveClass('step-trace-link', 'step-trace-link--icon')
+    expect(logIconLink.closest('.compare-grade-head')).not.toBeNull()
+    const logIconUrl = new URL(
+      logIconLink.getAttribute('href')!,
+      'http://localhost'
+    )
+    expect(logIconUrl.pathname).toBe('/logs/log-grade-1')
+    expect(logIconUrl.searchParams.get('q')).toBe(
+      'traceID = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" AND spanID = "2222222222222222"'
+    )
+    expect(screen.queryByTitle('orphan-grade-span')).toBeNull()
+    view.unmount()
+
+    // Unavailable grader traces emit zero trace or log links.
+    clearEvalTelemetryCache()
+    getSpanTimings.mockResolvedValue([])
+    getSpanLogs.mockResolvedValue([])
+    getTraceSummary.mockResolvedValue(null)
+    const missingRun = makeRun('run-base', 'gpt-5', [
+      makeCase({
+        results: [
+          makeResult({
+            id: 'res-missing',
+            grades: [
+              makeGrade({
+                id: 'g-missing',
+                name: 'reward',
+                traceID: 'ffffffffffffffffffffffffffffffff',
+                spanID: '9999999999999999',
+              }),
+            ],
+          }),
+        ],
+      }),
+    ])
+    const missingModel = buildEvalComparison(missingRun, [
+      makeRun('run-target', 'claude-sonnet', [makeCase()]),
+    ])
+    const missingView = renderWithContexts(EvalCompareDetails, {
+      model: missingModel,
+      row: missingModel.rows[0],
+      runColors: new Map([
+        ['run-base', '#68a5d5'],
+        ['run-target', '#f0a65b'],
+      ]),
+    })
     await waitFor(() => {
-      expect(within(traceGroup).getAllByText('(unavailable)')).toHaveLength(2)
+      expect(getTraceSummary).toHaveBeenCalled()
     })
-    expect(within(traceGroup).queryAllByRole('link')).toHaveLength(0)
+    expect(screen.queryByRole('link', { name: /^Open span/ })).toBeNull()
+    expect(screen.queryByRole('link', { name: /^Open trace/ })).toBeNull()
     expect(
-      within(traceGroup).getByTitle('dddddddddddddddddddddddddddddddd')
-    ).toBeVisible()
-    expect(within(traceGroup).getByTitle('eeeeeeeeeeeeeeee')).toBeVisible()
-    expect(
-      within(traceGroup).getByTitle('ffffffffffffffffffffffffffffffff')
-    ).toBeVisible()
-  })
-
-  it('lists every repeat atomic (traceID, spanID) pair in trace_id rows and only falls back to experiment when none exist', async () => {
-    getSpanTimings.mockResolvedValue([defaultSpanTiming])
-    getTraceSummary.mockResolvedValue({ ...defaultTraceSummary })
-
-    const baseRun = makeRun(
-      'run-base',
-      'gpt-5',
-      [
-        makeCase({
-          results: [
-            makeResult({
-              id: 'res-b1',
-              repeatIndex: 0,
-              traceID: '11111111111111111111111111111111',
-              spanID: 'span-r1',
-              steps: [makeStep({ id: 's-b1' })],
-            }),
-            makeResult({
-              id: 'res-b2',
-              repeatIndex: 1,
-              traceID: null,
-              spanID: 'orphan-r2-span',
-              steps: [makeStep({ id: 's-b2' })],
-            }),
-            makeResult({
-              id: 'res-b3',
-              repeatIndex: 2,
-              traceID: '22222222222222222222222222222222',
-              spanID: 'span-r3',
-              steps: [makeStep({ id: 's-b3' })],
-            }),
-          ],
-        }),
-      ],
-      {
-        traceID: 'dddddddddddddddddddddddddddddddd',
-        spanID: 'eeeeeeeeeeeeeeee',
-      }
-    )
-    const targetRun = makeRun(
-      'run-target',
-      'claude-sonnet',
-      [
-        makeCase({
-          results: [
-            makeResult({
-              id: 'res-t1',
-              repeatIndex: 0,
-              traceID: null,
-              spanID: 'orphan-t1-span',
-              steps: [makeStep({ id: 's-t1' })],
-            }),
-            makeResult({
-              id: 'res-t2',
-              repeatIndex: 1,
-              traceID: null,
-              spanID: null,
-              steps: [makeStep({ id: 's-t2' })],
-            }),
-          ],
-        }),
-      ],
-      {
-        traceID: '99999999999999999999999999999999',
-        spanID: '8888888888888888',
-      }
-    )
-
-    const model = buildEvalComparison(baseRun, [targetRun])
-    renderWithContexts(EvalCompareDetails, {
-      model,
-      row: model.rows[0],
-      runColors: new Map([
-        ['run-base', '#68a5d5'],
-        ['run-target', '#f0a65b'],
-      ]),
-    })
-
-    const traceGroup = screen.getByRole('region', { name: 'Trace context' })
-    expect(within(traceGroup).queryByTitle('orphan-r2-span')).toBeNull()
-    expect(within(traceGroup).queryByTitle('orphan-t1-span')).toBeNull()
-
-    expect(
-      within(traceGroup).getByRole('link', {
-        name: 'Open span span-r1 in trace 11111111111111111111111111111111',
-      })
-    ).toHaveAttribute(
-      'href',
-      '/traces/11111111111111111111111111111111?span=span-r1'
-    )
-    expect(
-      within(traceGroup).getByRole('link', {
-        name: 'Open span span-r3 in trace 22222222222222222222222222222222',
-      })
-    ).toHaveAttribute(
-      'href',
-      '/traces/22222222222222222222222222222222?span=span-r3'
-    )
-    expect(within(traceGroup).getByText('· #1')).toBeVisible()
-    expect(within(traceGroup).getByText('· #3')).toBeVisible()
-
-    // Base run has case-level result traces so it does not emit an experiment fallback row.
-    expect(
-      within(traceGroup).queryByRole('link', {
-        name: 'Open span eeeeeeeeeeeeeeee in trace dddddddddddddddddddddddddddddddd',
-      })
+      screen.queryByRole('link', { name: /^Open \d+ (span|trace) logs?/ })
     ).toBeNull()
-
-    // Target run has zero valid result traces so it falls back atomically to experiment trace+span.
-    expect(
-      within(traceGroup).getByRole('link', {
-        name: 'Open span 8888888888888888 in trace 99999999999999999999999999999999',
-      })
-    ).toHaveAttribute(
-      'href',
-      '/traces/99999999999999999999999999999999?span=8888888888888888'
-    )
-    expect(within(traceGroup).getByText('· experiment')).toBeVisible()
+    missingView.unmount()
   })
 
   it('splits drifted target and auto-opens Input with per-run tinted cards, while keeping matching input/target deduplicated', async () => {

@@ -620,9 +620,12 @@ describe('eval-compare pure comparison helpers', () => {
       new Map()
     )
     expect(treeRows.find(r => r.id === 'case:c-1')?.traceRef).toBeNull()
-    expect(
-      treeRows.find(r => r.id === 'run:c-1:run-target')?.traceRef
-    ).toBeNull()
+    expect(treeRows.find(r => r.id === 'run:c-1:run-target')?.traceRef).toEqual(
+      {
+        traceID: 'eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee',
+        spanID: '5555555555555555',
+      }
+    )
     expect(
       treeRows.find(r => r.id === 'run:c-1:run-target:res:r-t-1:step:s-t-1')
         ?.traceRef

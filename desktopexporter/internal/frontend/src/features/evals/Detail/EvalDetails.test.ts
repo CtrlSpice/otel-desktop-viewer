@@ -4,8 +4,8 @@ import { fireEvent, screen, waitFor, within } from '@testing-library/svelte'
 import EvalDetails from './EvalDetails.svelte'
 import EvalStepsBubble from './EvalStepsBubble.svelte'
 import StepsBarcode from '../StepsBarcode.svelte'
-import TraceReferenceLink from '@/components/shared/Detail/TraceReferenceLink.svelte'
 import StepTraceLink from '../StepTraceLink.svelte'
+import { clearEvalTelemetryCache } from '../eval-telemetry-links'
 import {
   areAttributeValuesEqual,
   atomicTraceRef,
@@ -16,13 +16,21 @@ import {
   serializeEvalSelectionJSON,
 } from './eval-details'
 import { renderWithContexts, setTestUrl } from '@/test/render-helpers'
-import type { SpanTiming, TraceSummary } from '@/types/api-types'
+import type { LogSummary, SpanTiming, TraceSummary } from '@/types/api-types'
 import type { EvalRunDetail } from '@/types/eval-types'
 
-const { copyText, getTraceSummary, getSpanTimings } = vi.hoisted(() => ({
+const {
+  copyText,
+  getTraceSummary,
+  getSpanTimings,
+  getTraceLogSummaries,
+  getSpanLogs,
+} = vi.hoisted(() => ({
   copyText: vi.fn(),
   getTraceSummary: vi.fn(),
   getSpanTimings: vi.fn(),
+  getTraceLogSummaries: vi.fn(),
+  getSpanLogs: vi.fn(),
 }))
 
 vi.mock('@/utils/clipboard', () => ({
@@ -38,6 +46,8 @@ vi.mock('@/services/telemetry-service', async importOriginal => {
       ...actual.telemetryAPI,
       getTraceSummary,
       getSpanTimings,
+      getTraceLogSummaries,
+      getSpanLogs,
     },
   }
 })
@@ -293,10 +303,13 @@ function makeDetailRun(): EvalRunDetail {
 }
 
 beforeEach(() => {
+  clearEvalTelemetryCache()
   copyText.mockReset()
   copyText.mockResolvedValue(undefined)
   getTraceSummary.mockReset().mockResolvedValue(defaultTraceSummary)
   getSpanTimings.mockReset().mockResolvedValue([defaultSpanTiming])
+  getTraceLogSummaries.mockReset().mockResolvedValue([])
+  getSpanLogs.mockReset().mockResolvedValue([])
 })
 
 describe('eval-details pure helpers', () => {
@@ -696,12 +709,9 @@ describe('EvalDetails component', () => {
       loading: false,
     })
 
-    // Top case pill is a single collapsible DetailBubble (no redundant Results bubble).
-    expect(
-      screen.queryByText('Results', { selector: 'summary span' })
-    ).toBeNull()
+    // Top collapsible section is labeled "Results".
     const topSummary = screen
-      .getByText('checkout-500-spike', { selector: 'summary span' })
+      .getByText('Results', { selector: 'summary span' })
       .closest('summary')!
     const topDetails = topSummary.closest('details')!
     expect(topDetails.open).toBe(true)
@@ -722,9 +732,8 @@ describe('EvalDetails component', () => {
       expect(topDetails.open).toBe(true)
     })
 
-    expect(screen.getByText('checkout-500-spike')).toBeVisible()
     expect(
-      screen.getByText('Correctly diagnosed connection pool exhaustion.')
+      screen.getByText('Results', { selector: 'summary span' })
     ).toBeVisible()
     expect(screen.getByText('0.50')).toBeVisible()
     expect(document.body.textContent).not.toContain('Partial')
@@ -891,17 +900,13 @@ describe('EvalDetails component', () => {
       component: EvalDetails,
       componentProps: { selection: null, loading: true },
     })
-    // Top case DetailBubble stays open during refresh and Copy does not toggle its disclosure.
-    expect(
-      screen.queryByText('Results', { selector: 'summary span' })
-    ).toBeNull()
+    // Top Results DetailBubble stays open during refresh and Copy does not toggle its disclosure.
     const topSummary = screen
-      .getByText('checkout-500-spike', { selector: 'summary span' })
+      .getByText('Results', { selector: 'summary span' })
       .closest('summary')!
     const topDetails = topSummary.closest('details')!
     expect(topDetails.open).toBe(true)
 
-    expect(screen.getByText('checkout-500-spike')).toBeVisible()
     expect(within(stepsSection).getByText('kubectl_logs')).toBeVisible()
 
     const copyBtn = screen.getByRole('button', { name: 'Copy test case' })
@@ -911,7 +916,7 @@ describe('EvalDetails component', () => {
     })
     expect(
       screen
-        .getByText('checkout-500-spike', { selector: 'summary span' })
+        .getByText('Results', { selector: 'summary span' })
         .closest('details')!.open
     ).toBe(true)
 
@@ -1150,16 +1155,15 @@ describe('EvalDetails component', () => {
         screen.getByRole('group', { name: 'step navigation' })
       ).toHaveTextContent('4 / 5 steps')
     })
-    // Top case DetailBubble starts open with no separate Results header.
-    expect(
-      screen.queryByText('Results', { selector: 'summary span' })
-    ).toBeNull()
+    // Top Results DetailBubble starts open.
     const topDetails = screen
-      .getByText('checkout-500-spike', { selector: 'summary span' })
+      .getByText('Results', { selector: 'summary span' })
       .closest('details')!
     expect(topDetails.open).toBe(true)
 
-    expect(screen.getByText('checkout-500-spike')).toBeVisible()
+    expect(
+      screen.getByText('Results', { selector: 'summary span' })
+    ).toBeVisible()
     expect(onUserSelectStep).not.toHaveBeenCalled()
 
     view.unmount()
@@ -1256,6 +1260,11 @@ describe('EvalDetails component', () => {
       )
       const toolRect = toolBar.querySelector('rect.histogram-bar__fill')!
       expect(toolRect).toHaveAttribute('height', '6')
+      expect(bubble.querySelectorAll('.lc-rule-y-line')).toHaveLength(0)
+      const yAxisTickTexts = [
+        ...bubble.querySelectorAll('.lc-axis-tick text'),
+      ].map(el => el.textContent?.trim())
+      expect(yAxisTickTexts).not.toContain('0')
       noCostView.unmount()
 
       // 1b) Total-tokens-only run also omits toggle and renders single flat fill.
@@ -1768,52 +1777,34 @@ describe('EvalDetails component', () => {
     detailsView.unmount()
   })
 
-  it('renders AssociatedTrace as a peer DetailBubble subsection after Steps without a heading icon, healthy tool streak header/metadata, grader trace links, and unavailable span fallback', async () => {
+  it('omits Trace context, renders quiet inline grader trace and correlated log icons, and ignores orphan grade spanID', async () => {
     const baseRun = makeDetailRun()
     const baseCase = baseRun.cases[0]!
     const baseRes = baseCase.results[0]!
-    const healthyStreakSteps = [
-      {
-        ...baseRes.steps[0]!,
-        id: 'hs-m1',
-        ordinal: 0,
-        kind: 'model',
-        name: 'gpt-5',
-        traceID: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
-        spanID: 'span-m1',
-      },
-      {
-        ...baseRes.steps[1]!,
-        id: 'hs-t1',
-        ordinal: 1,
-        kind: 'tool',
-        name: 'read_logs',
-        hasError: false,
-        errorMessage: null,
-        traceID: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
-        spanID: 'span-t1',
-      },
-      {
-        ...baseRes.steps[0]!,
-        id: 'hs-m2',
-        ordinal: 2,
-        kind: 'model',
-        name: 'gpt-5',
-        traceID: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
-        spanID: 'span-m2',
-      },
-      {
-        ...baseRes.steps[1]!,
-        id: 'hs-t2',
-        ordinal: 3,
-        kind: 'tool',
-        name: 'read_logs',
-        hasError: false,
-        errorMessage: null,
-        traceID: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
-        spanID: 'span-t2',
-      },
-    ]
+    const correlatedLog: LogSummary = {
+      logRef: 'log-1',
+      timestamp: 1_700_000_000_050_000_000n,
+      severityText: 'ERROR',
+      severityNumber: 17,
+      bodyPreview: 'connection pool exhausted',
+      serviceName: 'checkout-api',
+      eventName: '',
+    }
+    getSpanLogs.mockImplementation(async (traceID: string, spanID: string) =>
+      traceID === 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb' &&
+      spanID === '2222222222222222'
+        ? [correlatedLog]
+        : []
+    )
+    getSpanTimings.mockImplementation(
+      async (refs: Array<{ traceID: string; spanID: string }>) =>
+        refs.map(ref => ({
+          ...defaultSpanTiming,
+          traceID: ref.traceID,
+          spanID: ref.spanID,
+          name: 'grade.reward',
+        }))
+    )
 
     const correlatedRun: EvalRunDetail = {
       ...baseRun,
@@ -1839,7 +1830,6 @@ describe('EvalDetails component', () => {
                   spanID: 'orphan-grade-span',
                 },
               ],
-              steps: healthyStreakSteps,
             },
           ],
         },
@@ -1856,230 +1846,132 @@ describe('EvalDetails component', () => {
       ],
     }
 
-    // 1) Case selection renders AssociatedTrace with span pair + grader TraceReferenceLink (and ignores orphan grade spanID).
     const caseSel = resolveEvalSelection(correlatedRun, 'case:case-1')!
     const view = renderWithContexts(EvalDetails, {
       selection: caseSel,
       loading: false,
     })
 
-    const traceRegion = await screen.findByRole('region', {
-      name: 'Trace context',
-    })
-    expect(traceRegion.closest('.eval-detail-panel__trace')).toBeNull()
+    expect(screen.queryByRole('region', { name: 'Trace context' })).toBeNull()
     expect(
-      traceRegion.querySelector('summary.detail-bubble__heading svg')
-    ).toBeNull()
-    const scroll = traceRegion.closest(
-      '.eval-detail-panel__scroll'
-    ) as HTMLElement
-    expect(scroll).not.toBeNull()
-    const stepsBubble = screen.getByText('Steps').closest('.eval-steps-bubble')!
-    const traceBubble = traceRegion.closest('.eval-details__bubble')!
-    const inputBubble = screen
-      .getByText('Input', { selector: 'summary span' })
-      .closest('.eval-details__bubble')!
-    expect(
-      screen.queryByText('Metadata', { selector: 'summary span' })
-    ).toBeNull()
-    expect([...scroll.children].slice(-3)).toEqual([
-      stepsBubble,
-      traceBubble,
-      inputBubble,
-    ])
-    expect(getSpanTimings).toHaveBeenCalledWith(
-      [
-        {
-          traceID: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
-          spanID: '1111111111111111',
-        },
-      ],
-      expect.any(AbortSignal)
-    )
-    expect(
-      within(traceRegion).getByRole('link', {
-        name: 'Open span 1111111111111111 in trace aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
-      })
-    ).toHaveAttribute(
-      'href',
-      '/traces/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa?span=1111111111111111'
-    )
+      screen.getByText('Results', { selector: 'summary span' })
+    ).toBeVisible()
 
-    const graderLink = screen.getByRole('link', {
+    const graderTraceLink = await screen.findByRole('link', {
       name: 'Open span 2222222222222222 in trace bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb',
     })
-    expect(graderLink).toHaveAttribute(
+    expect(graderTraceLink).toHaveClass(
+      'step-trace-link',
+      'step-trace-link--icon'
+    )
+    expect(graderTraceLink).toHaveAttribute(
       'href',
       '/traces/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb?span=2222222222222222'
     )
+    expect(graderTraceLink.closest('.eval-grader-row__name')).not.toBeNull()
+    expect(graderTraceLink.textContent?.trim()).toBe('')
+
+    const graderLogsLink = await screen.findByRole('link', {
+      name: 'Open 1 span log for trace bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb',
+    })
+    expect(graderLogsLink).toHaveClass(
+      'step-trace-link',
+      'step-trace-link--icon'
+    )
+    const graderLogsUrl = new URL(
+      graderLogsLink.getAttribute('href')!,
+      'http://localhost'
+    )
+    expect(graderLogsUrl.pathname).toBe('/logs/log-1')
+    expect(graderLogsUrl.searchParams.get('q')).toBe(
+      'traceID = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" AND spanID = "2222222222222222"'
+    )
     expect(screen.queryByTitle('orphan-grade-span')).toBeNull()
 
-    // 2) Case with missing result trace falls back atomically to run pair:
-    // stored trace + missing span links only the trace ID, and missing trace renders zero links.
-    getSpanTimings.mockResolvedValue([])
-    getTraceSummary.mockResolvedValue({
-      ...defaultTraceSummary,
-      traceID: 'dddddddddddddddddddddddddddddddd',
-    })
+    // Switching to case-2 with no trace links leaves Trace context absent and clears grader links.
     const fallbackSel = resolveEvalSelection(correlatedRun, 'case:case-2')!
     await view.rerender({
       component: EvalDetails,
       componentProps: { selection: fallbackSel, loading: false },
     })
-    await waitFor(() => {
-      expect(within(traceRegion).getByText('[unavailable]')).toBeVisible()
-    })
-    expect(
-      within(traceRegion).getByRole('link', {
-        name: 'Open trace dddddddddddddddddddddddddddddddd',
-      })
-    ).toHaveAttribute('href', '/traces/dddddddddddddddddddddddddddddddd')
-    expect(
-      within(traceRegion).queryByRole('link', { name: /^Open span/ })
-    ).toBeNull()
+    expect(screen.queryByRole('region', { name: 'Trace context' })).toBeNull()
     expect(screen.queryByTitle('orphan-res-span')).toBeNull()
 
     view.unmount()
   })
 
-  it('keys TraceReferenceLink availability across prop swaps and enforces missing-trace zero-link vs stored-trace trace-only rules', async () => {
+  it('deduplicates StepTraceLink telemetry lookups in cache and omits correlated log icon when no logs exist', async () => {
     setTestUrl('/evals')
-    getSpanTimings.mockResolvedValue([])
-    getTraceSummary.mockResolvedValue(null)
-
-    const view = renderWithContexts(TraceReferenceLink, {
-      traceID: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
-      spanID: '1111111111111111',
-    })
-
-    await waitFor(() => {
-      expect(screen.getByText('(unavailable)')).toBeVisible()
-    })
-    expect(screen.queryAllByRole('link')).toHaveLength(0)
-    expect(screen.getByTitle('aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa')).toBeVisible()
-    expect(screen.getByTitle('1111111111111111')).toBeVisible()
-
-    getTraceSummary.mockResolvedValue({
-      ...defaultTraceSummary,
-      traceID: 'cccccccccccccccccccccccccccccccc',
-    })
-    await view.rerender({
-      component: TraceReferenceLink,
-      componentProps: {
-        traceID: 'cccccccccccccccccccccccccccccccc',
-        spanID: '3333333333333333',
-      },
-    })
-
-    await waitFor(() => {
-      expect(screen.getByText('(unavailable)')).toBeVisible()
-    })
-    const traceLink = screen.getByRole('link', {
-      name: 'Open trace cccccccccccccccccccccccccccccccc',
-    })
-    expect(screen.getAllByRole('link')).toHaveLength(1)
-    expect(screen.queryByRole('link', { name: /^Open span/ })).toBeNull()
-    expect(screen.getByTitle('3333333333333333').closest('a')).toBeNull()
-    expect(traceLink).toHaveAttribute(
-      'href',
-      '/traces/cccccccccccccccccccccccccccccccc'
-    )
-
-    await fireEvent.click(traceLink)
-    expect(window.location.pathname).toBe(
-      '/traces/cccccccccccccccccccccccccccccccc'
-    )
-    expect(window.location.search).toBe('')
-
-    let resolveNext!: (rows: SpanTiming[]) => void
-    getSpanTimings.mockImplementation(
-      () =>
-        new Promise<SpanTiming[]>(resolve => {
-          resolveNext = resolve
-        })
-    )
-
-    let sawStaleUnavailable = false
-    const observer = new MutationObserver(() => {
-      const content = view.container.textContent ?? ''
-      if (
-        content.includes('bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb') &&
-        content.includes('(unavailable)')
-      ) {
-        sawStaleUnavailable = true
-      }
-    })
-    observer.observe(view.container, {
-      childList: true,
-      subtree: true,
-      characterData: true,
-    })
-
-    await view.rerender({
-      component: TraceReferenceLink,
-      componentProps: {
-        traceID: 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb',
-        spanID: '2222222222222222',
-      },
-    })
-
-    expect(sawStaleUnavailable).toBe(false)
-    expect(screen.queryByText('(unavailable)')).toBeNull()
-    observer.disconnect()
-
-    resolveNext([
+    const traceA = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'
+    const spanA = '1111111111111111'
+    getSpanTimings.mockResolvedValue([
       {
         ...defaultSpanTiming,
-        traceID: 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb',
-        spanID: '2222222222222222',
+        traceID: traceA,
+        spanID: spanA,
+        name: 'tool.lookup',
       },
     ])
-    await waitFor(() => {
-      expect(
-        screen.getByRole('link', {
-          name: 'Open span 2222222222222222 in trace bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb',
-        })
-      ).toHaveAttribute(
-        'href',
-        '/traces/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb?span=2222222222222222'
-      )
-    })
-
-    // Transient RPC failures on getTraceSummary must not falsely mark a reference unavailable.
-    getSpanTimings.mockResolvedValue([])
-    getTraceSummary.mockRejectedValueOnce(new Error('offline'))
-    await view.rerender({
-      component: TraceReferenceLink,
-      componentProps: {
-        traceID: 'dddddddddddddddddddddddddddddddd',
-        spanID: '4444444444444444',
+    getSpanLogs.mockResolvedValue([
+      {
+        logRef: 'log-cache-1',
+        timestamp: 1_700_000_000_050_000_000n,
+        severityText: 'INFO',
+        severityNumber: 9,
+        bodyPreview: 'lookup ok',
+        serviceName: 'checkout-api',
+        eventName: '',
       },
-    })
-    await waitFor(() => {
-      expect(
-        screen.getByRole('link', {
-          name: 'Open span 4444444444444444 in trace dddddddddddddddddddddddddddddddd',
-        })
-      ).toBeVisible()
-    })
-    expect(screen.queryByText('(unavailable)')).toBeNull()
+    ])
 
-    // Missing trace with spanID=null also renders zero links.
-    getTraceSummary.mockResolvedValueOnce(null)
-    await view.rerender({
-      component: TraceReferenceLink,
-      componentProps: {
-        traceID: 'eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee',
-        spanID: null,
-      },
+    const view = renderWithContexts(StepTraceLink, {
+      traceID: traceA,
+      spanID: spanA,
+      variant: 'icon',
     })
-    await waitFor(() => {
-      expect(screen.getByText('(unavailable)')).toBeVisible()
+    await screen.findByRole('link', {
+      name: `Open span ${spanA} in trace ${traceA}`,
     })
-    expect(screen.queryAllByRole('link')).toHaveLength(0)
-    expect(screen.getByTitle('eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee')).toBeVisible()
+    await screen.findByRole('link', {
+      name: `Open 1 span log for trace ${traceA}`,
+    })
+    expect(getSpanTimings).toHaveBeenCalledTimes(1)
+    expect(getSpanLogs).toHaveBeenCalledTimes(1)
 
+    // Rendering the same trace/span pair again reuses the cached resolution.
     view.unmount()
+    const cachedView = renderWithContexts(StepTraceLink, {
+      traceID: traceA,
+      spanID: spanA,
+      variant: 'icon',
+    })
+    await screen.findByRole('link', {
+      name: `Open 1 span log for trace ${traceA}`,
+    })
+    expect(getSpanTimings).toHaveBeenCalledTimes(1)
+    expect(getSpanLogs).toHaveBeenCalledTimes(1)
+    cachedView.unmount()
+
+    // Trace-only ref queries getTraceLogSummaries and omits log icon when empty.
+    const traceOnly = 'ffffffffffffffffffffffffffffffff'
+    getTraceSummary.mockResolvedValue({
+      ...defaultTraceSummary,
+      traceID: traceOnly,
+    })
+    getTraceLogSummaries.mockResolvedValue([])
+    const noLogsView = renderWithContexts(StepTraceLink, {
+      traceID: traceOnly,
+      spanID: null,
+      variant: 'icon',
+    })
+    await screen.findByRole('link', {
+      name: `Open trace ${traceOnly}`,
+    })
+    expect(getTraceLogSummaries).toHaveBeenCalledTimes(1)
+    expect(
+      screen.queryByRole('link', { name: /^Open \d+ (span|trace) logs?/ })
+    ).toBeNull()
+    noLogsView.unmount()
   })
 
   it('resolves StepTraceLink span and trace names across icon and named variants without raw hex in visible text', async () => {
@@ -2171,6 +2063,7 @@ describe('EvalDetails component', () => {
     })
     expect(screen.queryAllByRole('link')).toHaveLength(0)
 
+    clearEvalTelemetryCache()
     let resolveSwap!: (rows: SpanTiming[]) => void
     getSpanTimings.mockImplementation(
       () =>
@@ -2267,7 +2160,7 @@ describe('EvalDetails component', () => {
     view.unmount()
   })
 
-  it('resolves step trace links in Steps fields and AssociatedTrace while omitting empty Metadata', async () => {
+  it('resolves step trace links in Steps fields without Trace context while omitting empty Metadata', async () => {
     const baseRun = makeDetailRun()
     const baseCase = baseRun.cases[0]!
     const baseRes = baseCase.results[0]!
@@ -2331,27 +2224,17 @@ describe('EvalDetails component', () => {
         stepID: 'ls-m1',
       },
     })
-    const traceRegion = await screen.findByRole('region', {
-      name: 'Trace context',
-    })
-    expect(traceRegion.closest('.eval-detail-panel__trace')).toBeNull()
-    expect(
-      traceRegion.querySelector('summary.detail-bubble__heading svg')
-    ).toBeNull()
-    const scroll = traceRegion.closest(
-      '.eval-detail-panel__scroll'
-    ) as HTMLElement
-    expect(scroll).not.toBeNull()
     const stepsSection = screen
       .getByText('Steps')
       .closest('.eval-steps-bubble') as HTMLElement
+    expect(screen.queryByRole('region', { name: 'Trace context' })).toBeNull()
     const stepFieldsTable = within(stepsSection).getByRole('table', {
       name: 'Selected step fields',
     })
     const stepRowGroup = within(stepFieldsTable).getByRole('group', {
       name: 'step',
     })
-    const stepTraceLink = within(stepRowGroup).getByRole('link', {
+    const stepTraceLink = await within(stepRowGroup).findByRole('link', {
       name: `Open span span-ls-m1 in trace ${sharedStepTrace}`,
     })
     expect(stepTraceLink).toHaveAttribute(
@@ -2369,14 +2252,6 @@ describe('EvalDetails component', () => {
     expect(
       within(stepFieldsTable).queryByRole('group', { name: 'trace_id' })
     ).toBeNull()
-    expect(
-      within(traceRegion).getByRole('link', {
-        name: `Open span eeeeeeeeeeeeeeee in trace ${runFallbackTrace}`,
-      })
-    ).toHaveAttribute(
-      'href',
-      `/traces/${runFallbackTrace}?span=eeeeeeeeeeeeeeee`
-    )
     expect(
       screen.queryByRole('table', { name: 'Test case metadata' })
     ).toBeNull()

@@ -5,6 +5,7 @@ import EvalsWorkspace from './EvalsWorkspace.svelte'
 import EvalRunCard from './EvalRunCard.svelte'
 import { renderWithContexts, setTestUrl } from '@/test/render-helpers'
 import { graphColorOverrides } from '@/state/graph-color-overrides.svelte'
+import { clearEvalTelemetryCache } from './eval-telemetry-links'
 import { EVAL_COLOR_SCOPE } from './eval-compare'
 import type { SpanTiming, TraceSummary } from '@/types/api-types'
 import type {
@@ -25,6 +26,8 @@ const {
   getEvalAttributeDefinitions,
   getTraceSummary,
   getSpanTimings,
+  getTraceLogSummaries,
+  getSpanLogs,
 } = vi.hoisted(() => ({
   listEvalRuns: vi.fn(),
   getEvalRun: vi.fn(),
@@ -34,6 +37,8 @@ const {
   getEvalAttributeDefinitions: vi.fn(),
   getTraceSummary: vi.fn(),
   getSpanTimings: vi.fn(),
+  getTraceLogSummaries: vi.fn(),
+  getSpanLogs: vi.fn(),
 }))
 
 vi.mock('@/services/telemetry-service', async importOriginal => {
@@ -51,6 +56,8 @@ vi.mock('@/services/telemetry-service', async importOriginal => {
       getEvalAttributeDefinitions,
       getTraceSummary,
       getSpanTimings,
+      getTraceLogSummaries,
+      getSpanLogs,
     },
   }
 })
@@ -643,6 +650,7 @@ function makeGpt5Detail(): EvalRunDetail {
 }
 
 beforeEach(() => {
+  clearEvalTelemetryCache()
   listEvalRuns.mockReset()
   getEvalRun.mockReset()
   getEvalCase.mockReset()
@@ -652,6 +660,8 @@ beforeEach(() => {
   getEvalAttributeDefinitions.mockResolvedValue([])
   getTraceSummary.mockReset().mockResolvedValue(workspaceTraceSummary)
   getSpanTimings.mockReset().mockResolvedValue([workspaceSpanTiming])
+  getTraceLogSummaries.mockReset().mockResolvedValue([])
+  getSpanLogs.mockReset().mockResolvedValue([])
   for (const [identity] of graphColorOverrides.entries(EVAL_COLOR_SCOPE)) {
     graphColorOverrides.set(EVAL_COLOR_SCOPE, identity, null)
   }
@@ -956,13 +966,15 @@ describe('EvalsWorkspace and EvalRunTree', () => {
     await fireEvent.click(caseRow!)
     await waitFor(() => {
       const details = screen.getByRole('region', { name: 'Evaluation details' })
-      expect(within(details).getByText('checkout-500-spike')).toBeVisible()
+      expect(
+        within(details).getByText('Results', { selector: 'summary span' })
+      ).toBeVisible()
+      expect(
+        within(details).getByText('Matched checkout-api pool exhaustion.')
+      ).toBeVisible()
     })
     expect(caseRow).toHaveAttribute('aria-selected', 'true')
     expect(caseRow).toHaveClass('table-row--selected')
-    expect(
-      screen.getByText('Matched checkout-api pool exhaustion.')
-    ).toBeVisible()
     expect(screen.getByText('checkout-api pool exhaustion')).toBeVisible()
     const inputDetails = screen
       .getByText('Input', { selector: 'summary span' })
@@ -977,7 +989,9 @@ describe('EvalsWorkspace and EvalRunTree', () => {
       expect(caseRow).toHaveAttribute('aria-selected', 'false')
       expect(caseRow).not.toHaveClass('table-row--selected')
       const details = screen.getByRole('region', { name: 'Evaluation details' })
-      expect(within(details).getByText('checkout-500-spike')).toBeVisible()
+      expect(
+        within(details).getByText('Results', { selector: 'summary span' })
+      ).toBeVisible()
       expect(
         screen.getByRole('group', { name: 'step navigation' })
       ).toHaveTextContent('1 / 3 steps')
@@ -1004,7 +1018,7 @@ describe('EvalsWorkspace and EvalRunTree', () => {
     expect(
       within(
         screen.getByRole('region', { name: 'Evaluation details' })
-      ).getByText('checkout-500-spike')
+      ).getByText('Results', { selector: 'summary span' })
     ).toBeVisible()
 
     // Paging back inside Steps syncs tree selection onto the expanded step row without stealing focus.
@@ -1365,7 +1379,14 @@ describe('EvalsWorkspace and EvalRunTree', () => {
     })
     await waitFor(() => {
       expect(
-        within(compareDetails).getByText('checkout-500-spike')
+        within(compareDetails).getByText('Results', {
+          selector: 'summary span',
+        })
+      ).toBeVisible()
+      expect(
+        within(compareDetails).getByText(
+          'Matched checkout-api pool exhaustion.'
+        )
       ).toBeVisible()
     })
     expect(screen.getByText('Incorrect root cause hypothesis.')).toBeVisible()
@@ -1402,7 +1423,11 @@ describe('EvalsWorkspace and EvalRunTree', () => {
       const compareAgain = screen.getByRole('region', {
         name: 'Evaluation comparison details',
       })
-      expect(within(compareAgain).getByText('checkout-500-spike')).toBeVisible()
+      expect(
+        within(compareAgain).getByText('Results', {
+          selector: 'summary span',
+        })
+      ).toBeVisible()
       expect(
         screen.getByRole('group', { name: 'step navigation' })
       ).toHaveTextContent('3 / 3 steps')
@@ -1453,8 +1478,8 @@ describe('EvalsWorkspace and EvalRunTree', () => {
     await fireEvent.click(dnsCaseRow)
     await waitFor(() => {
       expect(
-        within(restoredCompareDetails).getByText('coredns-upstream-drop')
-      ).toBeVisible()
+        within(restoredCompareDetails).getAllByText('tool timeout').length
+      ).toBeGreaterThan(0)
     })
     expect(
       within(restoredCompareDetails).getByRole('button', {
@@ -1542,7 +1567,7 @@ describe('EvalsWorkspace and EvalRunTree', () => {
 
     await waitFor(() => {
       const details = screen.getByRole('region', { name: 'Evaluation details' })
-      expect(within(details).getByText('coredns-upstream-drop')).toBeVisible()
+      expect(within(details).getByText('tool timeout')).toBeVisible()
     })
     expect(getEvalCase).toHaveBeenCalledWith(
       ['run-gpt5'],
@@ -1586,9 +1611,7 @@ describe('EvalsWorkspace and EvalRunTree', () => {
     const detailsDuringLoad = screen.getByRole('region', {
       name: 'Evaluation details',
     })
-    expect(
-      within(detailsDuringLoad).getByText('coredns-upstream-drop')
-    ).toBeVisible()
+    expect(within(detailsDuringLoad).getByText('tool timeout')).toBeVisible()
 
     // Clicking a child step keeps the same activeCaseTarget in flight and positions Steps once resolved.
     const stepRow = grid.querySelector(
@@ -1602,7 +1625,9 @@ describe('EvalsWorkspace and EvalRunTree', () => {
     )
     await waitFor(() => {
       const details = screen.getByRole('region', { name: 'Evaluation details' })
-      expect(within(details).getByText('checkout-500-spike')).toBeVisible()
+      expect(
+        within(details).getByText('Results', { selector: 'summary span' })
+      ).toBeVisible()
       expect(getEvalStep).toHaveBeenCalledWith(
         'run-gpt5',
         'st-3',
@@ -1622,7 +1647,7 @@ describe('EvalsWorkspace and EvalRunTree', () => {
     await fireEvent.click(dnsRow)
     await waitFor(() => {
       const details = screen.getByRole('region', { name: 'Evaluation details' })
-      expect(within(details).getByText('coredns-upstream-drop')).toBeVisible()
+      expect(within(details).getByText('tool timeout')).toBeVisible()
     })
     await fireEvent.click(checkoutRow)
     await waitFor(() => {
@@ -1883,7 +1908,7 @@ describe('EvalsWorkspace and EvalRunTree', () => {
         expect.any(AbortSignal)
       )
       const details = screen.getByRole('region', { name: 'Evaluation details' })
-      expect(within(details).getByText('003c01ccc301d321')).toBeVisible()
+      expect(within(details).getByText('rca_accuracy')).toBeVisible()
     })
 
     const inputSummary = screen.getByText('Input').closest('summary')!
@@ -2684,7 +2709,7 @@ describe('EvalsWorkspace and EvalRunTree', () => {
     await waitFor(() => {
       expect(
         screen.getByRole('region', { name: 'Evaluation details' })
-      ).toHaveTextContent('task-0')
+      ).toHaveTextContent('Matched checkout-api pool exhaustion.')
     })
     recordedCalls.clear()
     getEvalCase.mockClear()
@@ -2884,9 +2909,7 @@ describe('EvalsWorkspace and EvalRunTree', () => {
       const headerRegion = screen.getByRole('region', {
         name: 'Evaluation details',
       })
-      expect(
-        within(headerRegion).getByText('coredns-upstream-drop')
-      ).toBeVisible()
+      expect(within(headerRegion).getByText('tool timeout')).toBeVisible()
       return headerRegion.closest('.eval-detail-panel') as HTMLElement
     })
 
@@ -2897,7 +2920,7 @@ describe('EvalsWorkspace and EvalRunTree', () => {
     await fireEvent.click(screen.getByRole('button', { name: 'Refresh' }))
     const caseAlert = await within(detailPanel).findByRole('alert')
     expect(caseAlert.textContent).toContain('Could not load test case details.')
-    expect(within(detailPanel).getByText('coredns-upstream-drop')).toBeVisible()
+    expect(within(detailPanel).getByText('tool timeout')).toBeVisible()
     expect(
       within(detailPanel).getByRole('button', { name: 'Copy test case' })
     ).toBeEnabled()
@@ -3330,7 +3353,7 @@ describe('EvalsWorkspace and EvalRunTree', () => {
     view.unmount()
   })
 
-  it('renders compact TraceReferenceLinks in expanded EvalRunTree step rows only when steps store a traceID', async () => {
+  it('renders compact StepTraceLink icons across run header, case result row, and linked step rows', async () => {
     setTestUrl('/evals/run-gpt5')
     const [summary] = makeSummaryRuns()
     const baseDetail = makeGpt5Detail()
@@ -3373,13 +3396,14 @@ describe('EvalsWorkspace and EvalRunTree', () => {
       async (runID: string | undefined, stepID: string) =>
         buildStepDetailFromRuns([detail], runID, stepID)
     )
-    getSpanTimings.mockResolvedValue([
-      {
-        ...workspaceSpanTiming,
-        traceID: linkedTrace,
-        spanID: linkedSpan,
-      },
-    ])
+    getSpanTimings.mockImplementation(
+      async (refs: Array<{ traceID: string; spanID: string }>) =>
+        refs.map(ref => ({
+          ...workspaceSpanTiming,
+          traceID: ref.traceID,
+          spanID: ref.spanID,
+        }))
+    )
     getTraceSummary.mockResolvedValue({
       ...workspaceTraceSummary,
       traceID: linkedTrace,
@@ -3389,9 +3413,24 @@ describe('EvalsWorkspace and EvalRunTree', () => {
     const grid = await screen.findByRole('treegrid', {
       name: 'gpt-5 + desktop-viewer test cases',
     })
+    const resultsHeader = screen.getByRole('region', {
+      name: 'Evaluation results',
+    })
+    const runHeaderLink = await within(resultsHeader).findByRole('link', {
+      name: 'Open span 4444444444444444 in trace dddddddddddddddddddddddddddddddd',
+    })
+    expect(runHeaderLink).toHaveClass(
+      'step-trace-link',
+      'step-trace-link--icon'
+    )
+
     const checkoutRow = grid.querySelector(
       'tr[data-eval-row-id="case:case-checkout"]'
     ) as HTMLElement
+    const resultLink = await within(checkoutRow).findByRole('link', {
+      name: 'Open span 5555555555555555 in trace eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee',
+    })
+    expect(resultLink).toHaveClass('step-trace-link', 'step-trace-link--icon')
     await fireEvent.click(
       within(checkoutRow).getByRole('button', {
         name: 'Expand checkout-500-spike, 3 steps',

@@ -9,10 +9,8 @@
   import PaneHeader from '@/components/shared/Layout/PaneHeader.svelte'
   import IconButton from '@/components/shared/IconButton.svelte'
   import ValueCopyButton from '@/components/shared/ValueCopyButton.svelte'
-  import AssociatedTrace from '@/components/shared/Detail/AssociatedTrace.svelte'
   import DetailBubble from '@/components/shared/Detail/DetailBubble.svelte'
   import DetailProperty from '@/components/shared/Detail/DetailProperty.svelte'
-  import TraceReferenceLink from '@/components/shared/Detail/TraceReferenceLink.svelte'
   import ExpandableValue from '@/components/shared/Detail/ExpandableValue.svelte'
   import AttributeValueView from '@/components/shared/Detail/AttributeValue.svelte'
   import GraphColorPicker from '@/components/shared/Visuals/GraphColorPicker.svelte'
@@ -38,6 +36,7 @@
     type EvalUserSelectedStep,
   } from '../eval-steps'
   import CompareStepTintedCard from './CompareStepTintedCard.svelte'
+  import StepTraceLink from '../StepTraceLink.svelte'
   import EvalStepsBubble, {
     type EvalStepsBubbleGroup,
   } from './EvalStepsBubble.svelte'
@@ -432,75 +431,6 @@
     flushShared()
     return blocks
   })
-
-  let traceIDRows = $derived.by(() => {
-    const current = displayedState
-    if (!current) return []
-    const out: {
-      readonly key: string
-      readonly runID: string
-      readonly qualifier: string | null
-      readonly label: string
-      readonly modelLabel: string | null
-      readonly isBase: boolean
-      readonly traceID: string
-      readonly spanID: string | null
-      readonly origin: 'experiment' | null
-    }[] = []
-    for (const run of current.model.runs) {
-      const entry = current.row.entriesByRunID.get(run.id)
-      const label = labelForRun(run)
-      const modelLabel = evalRunModelQualifier(run)
-      const isBase = run.id === current.model.baseRun.id
-      if (entry && entry.traceRefs.length > 0) {
-        for (const ref of entry.traceRefs) {
-          out.push({
-            key: `${run.id}:${ref.resultID}`,
-            runID: run.id,
-            qualifier: ref.qualifier,
-            label,
-            modelLabel,
-            isBase,
-            traceID: ref.traceID,
-            spanID: ref.spanID,
-            origin: null,
-          })
-        }
-        continue
-      }
-      const runTraceID = run.traceID?.trim()
-      if (runTraceID) {
-        out.push({
-          key: run.id,
-          runID: run.id,
-          qualifier: null,
-          label,
-          modelLabel,
-          isBase,
-          traceID: runTraceID,
-          spanID: run.spanID?.trim() || null,
-          origin: 'experiment',
-        })
-      }
-    }
-    return out
-  })
-
-  let sharedTraceRef = $derived.by(() => {
-    if (traceIDRows.length === 0) return null
-    const first = traceIDRows[0]!
-    const firstSpan = first.spanID ?? null
-    for (let i = 1; i < traceIDRows.length; i++) {
-      const item = traceIDRows[i]!
-      if (
-        item.traceID !== first.traceID ||
-        (item.spanID ?? null) !== firstSpan
-      ) {
-        return null
-      }
-    }
-    return { traceID: first.traceID, spanID: firstSpan }
-  })
 </script>
 
 {#snippet metadataCountSuffix()}
@@ -640,7 +570,7 @@
         class:eval-compare-details__top-bubble--empty={!hasCompareTopBody}
       >
         <DetailBubble
-          label={active.row.name}
+          label="Results"
           icon={compareLeadingIcon}
           action={compareHeaderActions}
           initialOpen={true}
@@ -695,6 +625,8 @@
                             entry?.graderExplanations.get(graderName) ?? null}
                           {@const delta =
                             entry?.graderDeltas.get(graderName) ?? null}
+                          {@const graderTraceRef =
+                            entry?.graderTraceRefs.get(graderName) ?? null}
                           <div
                             class="compare-grade-item"
                             style:--run-color={colorForRun(run.id)}
@@ -713,6 +645,13 @@
                                 isBase,
                                 'compare-run-name'
                               )}
+                              {#if graderTraceRef}
+                                <StepTraceLink
+                                  variant="icon"
+                                  traceID={graderTraceRef.traceID}
+                                  spanID={graderTraceRef.spanID}
+                                />
+                              {/if}
                               <span class="compare-verdict">
                                 {#if !entry || !cell || (!cell.valueText && !cell.qualifier)}
                                   <span class="text-xs text-subtle">
@@ -949,73 +888,6 @@
           {onDisplayedStepChange}
         />
       </div>
-
-      {#if traceIDRows.length > 0}
-        <div class="eval-compare-details__bubble">
-          {#if sharedTraceRef}
-            <AssociatedTrace
-              traceID={sharedTraceRef.traceID}
-              spanID={sharedTraceRef.spanID}
-            />
-          {:else}
-            <section
-              class="eval-compare-trace text-sm"
-              aria-label="Trace context"
-            >
-              <DetailBubble label="Trace context" initialOpen={true}>
-                <ul class="compare-trace-list">
-                  {#each traceIDRows as tRow (tRow.key)}
-                    <li class="compare-trace-row item-state">
-                      <div class="compare-trace-row__left">
-                        <GraphColorPicker
-                          scope={EVAL_COLOR_SCOPE}
-                          identity={tRow.runID}
-                          label={`Colour for ${tRow.label}`}
-                          color={colorForRun(tRow.runID)}
-                          compact
-                        />
-                        <span
-                          class="compare-trace-row__run"
-                          title={formatCompareRunTitle(
-                            tRow.label,
-                            tRow.modelLabel,
-                            tRow.isBase,
-                            tRow.origin === 'experiment'
-                              ? 'experiment'
-                              : tRow.qualifier
-                          )}
-                        >
-                          <span class="min-w-0 truncate text-base-content">
-                            {tRow.label}
-                          </span>
-                          {#if tRow.isBase}
-                            <span class="shrink-0 text-secondary">· base</span>
-                          {/if}
-                          {#if tRow.origin === 'experiment'}
-                            <span class="shrink-0 text-subtle">
-                              · experiment
-                            </span>
-                          {:else if tRow.qualifier}
-                            <span class="shrink-0 text-subtle">
-                              · {tRow.qualifier}
-                            </span>
-                          {/if}
-                        </span>
-                      </div>
-                      <div class="compare-trace-row__link">
-                        <TraceReferenceLink
-                          traceID={tRow.traceID}
-                          spanID={tRow.spanID}
-                        />
-                      </div>
-                    </li>
-                  {/each}
-                </ul>
-              </DetailBubble>
-            </section>
-          {/if}
-        </div>
-      {/if}
 
       <div class="eval-compare-details__bubble">
         {#key Boolean(active.row.input) || inputEntries.length === 0}
@@ -1299,7 +1171,7 @@
   }
 
   .compare-run-name {
-    @apply inline-flex min-w-0 flex-1 items-center gap-1.5 text-sm text-base-content;
+    @apply inline-flex min-w-0 items-center gap-1.5 text-sm text-base-content;
   }
 
   .compare-verdict {
@@ -1413,38 +1285,6 @@
     @apply min-w-0 text-base-content;
     padding-left: 1rem;
     line-height: 1.5;
-  }
-
-  .eval-compare-trace {
-    @apply min-w-0;
-  }
-
-  .compare-trace-list {
-    @apply m-0 flex list-none flex-col gap-0.5 pt-1.5 pb-1;
-    padding-inline: var(--pane-inline-inset);
-  }
-
-  .compare-trace-row {
-    @apply flex min-h-7 min-w-0 flex-wrap items-center justify-between gap-x-2 gap-y-0.5 rounded-lg px-2 py-1 text-xs;
-    margin-inline: -0.5rem;
-  }
-
-  .compare-trace-row :global(.series-colour-edit--compact) {
-    margin-left: -0.375rem;
-    margin-right: -0.25rem;
-  }
-
-  .compare-trace-row__left {
-    @apply inline-flex min-w-0 items-center gap-1.5;
-    flex: 1 1 8rem;
-  }
-
-  .compare-trace-row__run {
-    @apply inline-flex min-w-0 items-center gap-1.5;
-  }
-
-  .compare-trace-row__link {
-    @apply ml-auto inline-flex min-w-0 max-w-full shrink-0 justify-end text-right tabular-nums;
   }
 
   .compare-metadata-fields {

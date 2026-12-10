@@ -863,7 +863,10 @@ describe('eval-tree unified outline tree calculations', () => {
     const tracedRows = buildEvalTreeRows(tracedRun, tracedRun.cases, new Set())
     expect(
       tracedRows.find(r => r.id === 'case:c-step-trace')?.traceRef
-    ).toBeNull()
+    ).toEqual({
+      traceID: 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb',
+      spanID: '2222222222222222',
+    })
     expect(
       tracedRows.find(r => r.id === 'case:c-step-trace:step:s-linked')?.traceRef
     ).toEqual({

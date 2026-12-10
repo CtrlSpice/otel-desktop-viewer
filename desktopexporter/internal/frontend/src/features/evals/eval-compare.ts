@@ -328,6 +328,7 @@ export type EvalCompareCaseEntry = {
   readonly primaryDelta: EvalDeltaBadge | null
   readonly graderCells: Map<string, EvalGraderCell>
   readonly graderExplanations: Map<string, string | null>
+  readonly graderTraceRefs: Map<string, EvalTraceRef | null>
   readonly graderDeltas: Map<string, EvalDeltaBadge | null>
   readonly errorMessages: readonly string[]
   readonly outputs: readonly EvalCompareOutputItem[]
@@ -651,6 +652,21 @@ function extractGraderExplanation(
   return lines.length > 0 ? lines.join('\n') : null
 }
 
+function extractGraderTraceRef(
+  tc: EvalCase,
+  graderName: string
+): EvalTraceRef | null {
+  const unique = new Map<string, EvalTraceRef>()
+  for (const res of tc.results) {
+    const grade = res.grades.find(g => g.name === graderName)
+    const ref = atomicTraceRef(grade)
+    if (ref) {
+      unique.set(`${ref.traceID}\0${ref.spanID ?? ''}`, ref)
+    }
+  }
+  return unique.size === 1 ? ([...unique.values()][0] ?? null) : null
+}
+
 function collectCaseOutputs(tc: EvalCase): EvalCompareOutputItem[] {
   if (tc.results.length === 1) {
     const only = tc.results[0]
@@ -813,6 +829,7 @@ function buildCaseEntry(
 ): EvalCompareCaseEntry {
   const graderCells = new Map<string, EvalGraderCell>()
   const graderExplanations = new Map<string, string | null>()
+  const graderTraceRefs = new Map<string, EvalTraceRef | null>()
   const graderDeltas = new Map<string, EvalDeltaBadge | null>()
 
   for (const graderName of graders) {
@@ -825,6 +842,7 @@ function buildCaseEntry(
     )
     graderCells.set(graderName, cell)
     graderExplanations.set(graderName, extractGraderExplanation(tc, graderName))
+    graderTraceRefs.set(graderName, extractGraderTraceRef(tc, graderName))
 
     if (baseEntry) {
       const baseCell = baseEntry.graderCells.get(graderName)
@@ -883,6 +901,7 @@ function buildCaseEntry(
     primaryDelta,
     graderCells,
     graderExplanations,
+    graderTraceRefs,
     graderDeltas,
     errorMessages: collectCaseErrors(tc),
     outputs: collectCaseOutputs(tc),
@@ -2307,7 +2326,13 @@ export function buildEvalCompareTreeRows(
                 runID: run.id,
               }
             : null,
-        traceRef: null,
+        traceRef:
+          entry.traceRefs.length === 1
+            ? {
+                traceID: entry.traceRefs[0]!.traceID,
+                spanID: entry.traceRefs[0]!.spanID,
+              }
+            : null,
         durationCell: {
           text:
             entry.duration !== null

@@ -1,42 +1,44 @@
 <script lang="ts">
   import { HugeiconsIcon } from '@hugeicons/svelte'
   import { BarChartHorizontalIcon } from '@hugeicons/core-free-icons'
-  import { telemetryAPI } from '@/services/telemetry-service'
+  import { LogIcon } from '@/icons'
   import { createRead } from '@/services/reads'
   import {
     isPlainLeftClick,
     itemHref,
+    navigate,
     navigateToItem,
     SPAN_PARAM,
   } from '@/route'
   import { detailPanel } from '@/state/detail-panel.svelte'
-  import type { SpanTiming, TraceSummary } from '@/types/api-types'
+  import {
+    correlatedLogsHref,
+    evalTelemetryCacheKey,
+    resolveEvalTelemetryInfo,
+    type EvalTelemetryCheckResult,
+  } from './eval-telemetry-links'
   import { floatingTooltip } from './floating-tooltip'
 
   type Props = {
     traceID: string
     spanID?: string | null
     variant: 'icon' | 'named'
+    showLogs?: boolean
   }
 
-  type StepTraceCheckResult = {
-    readonly spanTiming: SpanTiming | null
-    readonly traceSummary: TraceSummary | null
-    readonly traceMissing: boolean
-    readonly spanMissing: boolean
-  }
-
-  type StepTraceChecked = StepTraceCheckResult & {
+  type StepTraceChecked = EvalTelemetryCheckResult & {
     readonly key: string
   }
 
-  let { traceID, spanID = null, variant }: Props = $props()
+  let { traceID, spanID = null, variant, showLogs = true }: Props = $props()
 
   const normalizedTraceID = $derived(traceID.trim())
   const normalizedSpanID = $derived(spanID?.trim() || null)
-  const refKey = $derived(`${normalizedTraceID}\0${normalizedSpanID ?? ''}`)
+  const refKey = $derived(
+    evalTelemetryCacheKey(normalizedTraceID, normalizedSpanID)
+  )
   let checked = $state<StepTraceChecked | null>(null)
-  const reference = createRead<StepTraceCheckResult>()
+  const reference = createRead<EvalTelemetryCheckResult>()
   const currentCheck = $derived(
     !reference.pending && checked?.key === refKey ? checked : null
   )
@@ -85,6 +87,35 @@
         : 'Open trace'
   )
 
+  const hasCorrelatedLogs = $derived(
+    showLogs &&
+      Boolean(normalizedTraceID) &&
+      currentCheck !== null &&
+      currentCheck.logCount > 0
+  )
+  const logsHref = $derived(
+    hasCorrelatedLogs && currentCheck
+      ? correlatedLogsHref(
+          normalizedTraceID,
+          normalizedSpanID,
+          currentCheck.firstLogRef
+        )
+      : undefined
+  )
+  const logsAriaLabel = $derived.by(() => {
+    const count = currentCheck?.logCount ?? 0
+    const scope = normalizedSpanID ? 'span' : 'trace'
+    const noun = count === 1 ? 'log' : 'logs'
+    return `Open ${count} ${scope} ${noun} for trace ${normalizedTraceID}`
+  })
+  const logsTooltip = $derived.by(() => {
+    const count = currentCheck?.logCount ?? 0
+    const scope = normalizedSpanID ? 'span' : 'trace'
+    const noun = count === 1 ? 'log' : 'logs'
+    return `Open ${count} ${scope} ${noun}`
+  })
+  const logIconSize = $derived(variant === 'icon' ? 14 : 13)
+
   $effect(() => {
     const id = normalizedTraceID
     const linkedSpanID = normalizedSpanID
@@ -95,43 +126,7 @@
       return
     }
     void reference.load(
-      async signal => {
-        if (linkedSpanID) {
-          const spans = await telemetryAPI.getSpanTimings(
-            [{ traceID: id, spanID: linkedSpanID }],
-            signal
-          )
-          signal.throwIfAborted()
-          const matched =
-            spans.find(s => s.traceID === id && s.spanID === linkedSpanID) ??
-            spans[0] ??
-            null
-          if (matched) {
-            return {
-              spanTiming: matched,
-              traceSummary: null,
-              traceMissing: false,
-              spanMissing: false,
-            }
-          }
-          const traceSummary = await telemetryAPI.getTraceSummary(id, signal)
-          signal.throwIfAborted()
-          return {
-            spanTiming: null,
-            traceSummary,
-            traceMissing: traceSummary === null,
-            spanMissing: traceSummary !== null,
-          }
-        }
-        const traceSummary = await telemetryAPI.getTraceSummary(id, signal)
-        signal.throwIfAborted()
-        return {
-          spanTiming: null,
-          traceSummary,
-          traceMissing: traceSummary === null,
-          spanMissing: false,
-        }
-      },
+      signal => resolveEvalTelemetryInfo(id, linkedSpanID, signal),
       result => {
         checked = { key, ...result }
       }
@@ -139,7 +134,10 @@
     return () => reference.cancel()
   })
 
-  function open(event: MouseEvent, selectSpan = Boolean(normalizedSpanID)) {
+  function openTrace(
+    event: MouseEvent,
+    selectSpan = Boolean(normalizedSpanID)
+  ) {
     if (!normalizedTraceID || !isPlainLeftClick(event)) return
     event.preventDefault()
     event.stopPropagation()
@@ -151,65 +149,112 @@
       selectSpan ? patch : undefined
     )
   }
+
+  function openLogs(event: MouseEvent) {
+    if (!logsHref || !isPlainLeftClick(event)) return
+    event.preventDefault()
+    event.stopPropagation()
+    detailPanel.reveal()
+    navigate(logsHref, 'push')
+  }
 </script>
 
-{#if currentCheck?.traceMissing && normalizedTraceID}
-  {#if variant === 'icon'}
-    <span
-      class="step-trace-link step-trace-link--icon step-trace-link--unavailable"
-      role="img"
-      aria-label="Trace unavailable"
-      use:floatingTooltip={'Trace unavailable'}
-    >
-      <HugeiconsIcon
-        icon={BarChartHorizontalIcon}
-        size={14}
-        strokeWidth={1.5}
-        aria-hidden="true"
-      />
-      <span class="sr-only">(unavailable)</span>
-    </span>
-  {:else}
-    <span
-      class="step-trace-link step-trace-link--named step-trace-link--unavailable"
-      use:floatingTooltip={'Trace unavailable'}
-    >
-      <HugeiconsIcon
-        icon={BarChartHorizontalIcon}
-        size={13}
-        strokeWidth={1.5}
-        class="shrink-0"
-        aria-hidden="true"
-      />
-      <span>Trace unavailable</span>
-      <span class="sr-only">(unavailable)</span>
-    </span>
-  {/if}
-{:else if currentCheck?.spanMissing && normalizedTraceID}
-  {#if variant === 'icon'}
-    <a
-      class="step-trace-link step-trace-link--icon"
-      href={traceOnlyHref}
-      aria-label={`Open trace ${normalizedTraceID} (span unavailable)`}
-      use:floatingTooltip={`Open trace · ${resolvedTraceName} (span unavailable)`}
-      onclick={event => open(event, false)}
-    >
-      <HugeiconsIcon
-        icon={BarChartHorizontalIcon}
-        size={14}
-        strokeWidth={1.5}
-        aria-hidden="true"
-      />
-      <span class="sr-only">(unavailable)</span>
-    </a>
-  {:else}
-    <span class="inline-flex max-w-full min-w-0 items-center gap-1.5 text-xs">
+{#if normalizedTraceID}
+  <span class="step-telemetry-links">
+    {#if currentCheck?.traceMissing}
+      {#if variant === 'icon'}
+        <span
+          class="step-trace-link step-trace-link--icon step-trace-link--unavailable"
+          role="img"
+          aria-label="Trace unavailable"
+          use:floatingTooltip={'Trace unavailable'}
+        >
+          <HugeiconsIcon
+            icon={BarChartHorizontalIcon}
+            size={14}
+            strokeWidth={1.5}
+            aria-hidden="true"
+          />
+          <span class="sr-only">(unavailable)</span>
+        </span>
+      {:else}
+        <span
+          class="step-trace-link step-trace-link--named step-trace-link--unavailable"
+          use:floatingTooltip={'Trace unavailable'}
+        >
+          <HugeiconsIcon
+            icon={BarChartHorizontalIcon}
+            size={13}
+            strokeWidth={1.5}
+            class="shrink-0"
+            aria-hidden="true"
+          />
+          <span>Trace unavailable</span>
+          <span class="sr-only">(unavailable)</span>
+        </span>
+      {/if}
+    {:else if currentCheck?.spanMissing}
+      {#if variant === 'icon'}
+        <a
+          class="step-trace-link step-trace-link--icon"
+          href={traceOnlyHref}
+          aria-label={`Open trace ${normalizedTraceID} (span unavailable)`}
+          use:floatingTooltip={`Open trace · ${resolvedTraceName} (span unavailable)`}
+          onclick={event => openTrace(event, false)}
+        >
+          <HugeiconsIcon
+            icon={BarChartHorizontalIcon}
+            size={14}
+            strokeWidth={1.5}
+            aria-hidden="true"
+          />
+          <span class="sr-only">(unavailable)</span>
+        </a>
+      {:else}
+        <span
+          class="inline-flex max-w-full min-w-0 items-center gap-1.5 text-xs"
+        >
+          <a
+            class="step-trace-link step-trace-link--named"
+            href={traceOnlyHref}
+            aria-label={`Open trace ${normalizedTraceID}`}
+            use:floatingTooltip={`Open trace · ${resolvedTraceName}`}
+            onclick={event => openTrace(event, false)}
+          >
+            <HugeiconsIcon
+              icon={BarChartHorizontalIcon}
+              size={13}
+              strokeWidth={1.5}
+              class="shrink-0"
+              aria-hidden="true"
+            />
+            <span class="min-w-0 truncate">{resolvedTraceName}</span>
+          </a>
+          <span class="shrink-0 text-muted">(span unavailable)</span>
+        </span>
+      {/if}
+    {:else if variant === 'icon'}
+      <a
+        class="step-trace-link step-trace-link--icon"
+        href={spanOrTraceHref}
+        aria-label={linkAriaLabel}
+        use:floatingTooltip={linkTooltip}
+        onclick={event => openTrace(event, Boolean(normalizedSpanID))}
+      >
+        <HugeiconsIcon
+          icon={BarChartHorizontalIcon}
+          size={14}
+          strokeWidth={1.5}
+          aria-hidden="true"
+        />
+      </a>
+    {:else}
       <a
         class="step-trace-link step-trace-link--named"
-        href={traceOnlyHref}
-        aria-label={`Open trace ${normalizedTraceID}`}
-        use:floatingTooltip={`Open trace · ${resolvedTraceName}`}
-        onclick={event => open(event, false)}
+        href={spanOrTraceHref}
+        aria-label={linkAriaLabel}
+        use:floatingTooltip={linkTooltip}
+        onclick={event => openTrace(event, Boolean(normalizedSpanID))}
       >
         <HugeiconsIcon
           icon={BarChartHorizontalIcon}
@@ -218,49 +263,35 @@
           class="shrink-0"
           aria-hidden="true"
         />
-        <span class="min-w-0 truncate">{resolvedTraceName}</span>
+        <span class="min-w-0 truncate">{resolvedName}</span>
       </a>
-      <span class="shrink-0 text-muted">(span unavailable)</span>
-    </span>
-  {/if}
-{:else if normalizedTraceID}
-  {#if variant === 'icon'}
-    <a
-      class="step-trace-link step-trace-link--icon"
-      href={spanOrTraceHref}
-      aria-label={linkAriaLabel}
-      use:floatingTooltip={linkTooltip}
-      onclick={event => open(event, Boolean(normalizedSpanID))}
-    >
-      <HugeiconsIcon
-        icon={BarChartHorizontalIcon}
-        size={14}
-        strokeWidth={1.5}
-        aria-hidden="true"
-      />
-    </a>
-  {:else}
-    <a
-      class="step-trace-link step-trace-link--named"
-      href={spanOrTraceHref}
-      aria-label={linkAriaLabel}
-      use:floatingTooltip={linkTooltip}
-      onclick={event => open(event, Boolean(normalizedSpanID))}
-    >
-      <HugeiconsIcon
-        icon={BarChartHorizontalIcon}
-        size={13}
-        strokeWidth={1.5}
-        class="shrink-0"
-        aria-hidden="true"
-      />
-      <span class="min-w-0 truncate">{resolvedName}</span>
-    </a>
-  {/if}
+    {/if}
+
+    {#if hasCorrelatedLogs && logsHref}
+      <a
+        class="step-trace-link step-trace-link--icon"
+        href={logsHref}
+        aria-label={logsAriaLabel}
+        use:floatingTooltip={logsTooltip}
+        onclick={openLogs}
+      >
+        <LogIcon
+          width={logIconSize}
+          height={logIconSize}
+          class="shrink-0"
+          aria-hidden="true"
+        />
+      </a>
+    {/if}
+  </span>
 {/if}
 
 <style lang="postcss">
   @reference "../../app.css";
+
+  .step-telemetry-links {
+    @apply inline-flex max-w-full min-w-0 shrink-0 items-center gap-0.5;
+  }
 
   .step-trace-link {
     text-decoration: none;

@@ -3,6 +3,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { fireEvent, screen, waitFor, within } from '@testing-library/svelte'
 import EvalCompareTree from './EvalCompareTree.svelte'
 import { defaultEvalRunColor } from './eval-compare'
+import { clearEvalTelemetryCache } from './eval-telemetry-links'
 import { renderWithContexts } from '@/test/render-helpers'
 import type { SpanTiming, TraceSummary } from '@/types/api-types'
 import type {
@@ -13,10 +14,13 @@ import type {
   EvalStep,
 } from '@/types/eval-types'
 
-const { getTraceSummary, getSpanTimings } = vi.hoisted(() => ({
-  getTraceSummary: vi.fn(),
-  getSpanTimings: vi.fn(),
-}))
+const { getTraceSummary, getSpanTimings, getTraceLogSummaries, getSpanLogs } =
+  vi.hoisted(() => ({
+    getTraceSummary: vi.fn(),
+    getSpanTimings: vi.fn(),
+    getTraceLogSummaries: vi.fn(),
+    getSpanLogs: vi.fn(),
+  }))
 
 vi.mock('@/services/telemetry-service', async importOriginal => {
   const actual =
@@ -27,6 +31,8 @@ vi.mock('@/services/telemetry-service', async importOriginal => {
       ...actual.telemetryAPI,
       getTraceSummary,
       getSpanTimings,
+      getTraceLogSummaries,
+      getSpanLogs,
     },
   }
 })
@@ -52,8 +58,11 @@ const defaultSpanTiming: SpanTiming = {
 }
 
 beforeEach(() => {
+  clearEvalTelemetryCache()
   getTraceSummary.mockReset().mockResolvedValue(defaultTraceSummary)
   getSpanTimings.mockReset().mockResolvedValue([defaultSpanTiming])
+  getTraceLogSummaries.mockReset().mockResolvedValue([])
+  getSpanLogs.mockReset().mockResolvedValue([])
 })
 
 function makeGrade(overrides: Partial<EvalGrade> = {}): EvalGrade {
@@ -1781,6 +1790,15 @@ describe('EvalCompareTree', () => {
     const baseRow = grid.querySelector(
       'tr[data-eval-compare-row-id="run:c-1:run-base"]'
     ) as HTMLElement
+    // Compare run row shows result-level trace link cleanly on its tree identity cell.
+    expect(
+      within(baseRow).getByRole('link', {
+        name: 'Open span 3333333333333333 in trace cccccccccccccccccccccccccccccccc',
+      })
+    ).toHaveAttribute(
+      'href',
+      '/traces/cccccccccccccccccccccccccccccccc?span=3333333333333333'
+    )
     await fireEvent.click(
       within(baseRow).getByRole('button', { name: 'Expand gpt-5, 3 steps' })
     )

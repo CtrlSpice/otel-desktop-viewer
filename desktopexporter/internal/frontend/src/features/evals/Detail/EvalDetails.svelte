@@ -5,10 +5,8 @@
   import PaneHeader from '@/components/shared/Layout/PaneHeader.svelte'
   import IconButton from '@/components/shared/IconButton.svelte'
   import ValueCopyButton from '@/components/shared/ValueCopyButton.svelte'
-  import AssociatedTrace from '@/components/shared/Detail/AssociatedTrace.svelte'
   import DetailBubble from '@/components/shared/Detail/DetailBubble.svelte'
   import DetailProperty from '@/components/shared/Detail/DetailProperty.svelte'
-  import TraceReferenceLink from '@/components/shared/Detail/TraceReferenceLink.svelte'
   import AttributeValueView from '@/components/shared/Detail/AttributeValue.svelte'
   import {
     attributeValueCopy,
@@ -28,6 +26,7 @@
     type EvalUserSelectedStep,
   } from '../eval-steps'
   import { resultStepCount } from '../eval-tree'
+  import StepTraceLink from '../StepTraceLink.svelte'
   import EvalStepsBubble, {
     type EvalStepsBubbleGroup,
   } from './EvalStepsBubble.svelte'
@@ -37,7 +36,6 @@
     buildEvalStoredMetadataAttributes,
     evalSelectionDownloadFilename,
     isPresentAttributeValue,
-    resolveEvalSelectionTraceRef,
     serializeEvalSelectionJSON,
     type EvalDetailSelection,
   } from './eval-details'
@@ -152,10 +150,6 @@
     displayedSelection
       ? buildEvalStoredMetadataAttributes(displayedSelection)
       : []
-  )
-
-  let primaryTraceRef = $derived(
-    displayedSelection ? resolveEvalSelectionTraceRef(displayedSelection) : null
   )
 
   let copyLabel = $derived(
@@ -518,7 +512,7 @@
         class:eval-details__top-bubble--empty={!hasTopBody}
       >
         <DetailBubble
-          label={header.title}
+          label="Results"
           labelSuffix={topTitleSuffix}
           action={topDetailActions}
           initialOpen={true}
@@ -562,6 +556,13 @@
                             ></span>
                           {/if}
                           <span class="truncate">{grader.name}</span>
+                          {#if grader.traceRef}
+                            <StepTraceLink
+                              variant="icon"
+                              traceID={grader.traceRef.traceID}
+                              spanID={grader.traceRef.spanID}
+                            />
+                          {/if}
                         </span>
                         <span class="eval-grader-row__score">
                           {#if grader.scoreText}
@@ -578,14 +579,6 @@
                         <p class="eval-grader-row__explanation">
                           {grader.explanation}
                         </p>
-                      {/if}
-                      {#if grader.traceRef}
-                        <div class="eval-grader-row__trace">
-                          <TraceReferenceLink
-                            traceID={grader.traceRef.traceID}
-                            spanID={grader.traceRef.spanID}
-                          />
-                        </div>
                       {/if}
                     </div>
                   {/each}
@@ -650,15 +643,6 @@
         {onDisplayedStepChange}
       />
 
-      {#if primaryTraceRef}
-        <div class="eval-details__bubble">
-          <AssociatedTrace
-            traceID={primaryTraceRef.traceID}
-            spanID={primaryTraceRef.spanID}
-          />
-        </div>
-      {/if}
-
       <div class="eval-details__bubble">
         <DetailBubble label="Input" initialOpen={false} disabled={!caseInput}>
           {#snippet action()}
@@ -717,7 +701,7 @@
     ) {
     color: var(--color-base-content);
     flex: 0 1 auto;
-    min-width: min(5.5rem, 100%);
+    min-width: 0;
   }
 
   .eval-details__top-bubble--empty :global(.detail-bubble__content) {
@@ -757,10 +741,6 @@
     color: var(--color-subtle);
     white-space: pre-wrap;
     overflow-wrap: anywhere;
-  }
-
-  .eval-grader-row__trace {
-    @apply text-xs;
   }
 
   .eval-details__section {

@@ -1223,7 +1223,7 @@ export function buildEvalTreeRows(
               resultID: singleResult.id,
             }
           : null,
-      traceRef: null,
+      traceRef: singleResult ? atomicTraceRef(singleResult) : null,
       durationCell: {
         text: caseDur !== null ? formatEvalCompactDuration(caseDur) : '',
         hasError: false,
@@ -1301,7 +1301,7 @@ export function buildEvalTreeRows(
                   resultID: res.id,
                 }
               : null,
-          traceRef: null,
+          traceRef: atomicTraceRef(res),
           durationCell: {
             text:
               res.duration !== null
