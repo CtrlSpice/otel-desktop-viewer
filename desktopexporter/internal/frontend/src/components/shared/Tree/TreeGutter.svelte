@@ -36,6 +36,13 @@
   }: Props = $props()
 
   let hasChildren = $derived(tree.childrenCount > 0)
+  let countDigits = $derived(String(tree.childrenCount).length)
+  let hubWidthPx = $derived(
+    hasChildren ? (countDigits <= 1 ? 18 : 18 + (countDigits - 1) * 6) : 8
+  )
+  let hubTailExtraPx = $derived(
+    hasChildren ? Math.max(0, Math.ceil((hubWidthPx - 22) / 2) + 2) : 0
+  )
 
   /**
    * Picks the line shape for one gutter column.
@@ -65,10 +72,9 @@
 <span
   class="gutter"
   aria-hidden={node ? undefined : true}
-  style:width="calc(var(--tree-count-width) + {depth + 1} * var(--waterfall-gutter-col)
-  + var(--waterfall-gutter-tail))"
+  style:width="calc({depth + 1} * var(--waterfall-gutter-col) + var(--waterfall-gutter-tail)
+  + {hubTailExtraPx}px)"
   style:--tree-accent={color}
-  style:--tree-count-width={hasChildren ? undefined : '0px'}
 >
   {#each segments as kind, d}
     <span
@@ -81,7 +87,7 @@
           {kind}
           broken={d === depth - 1 && tree.brokenParent}
           targetSize={hasChildren
-            ? 'var(--waterfall-gutter-hub)'
+            ? `${hubWidthPx}px`
             : 'var(--waterfall-gutter-leaf)'}
         />
       {/if}
@@ -94,21 +100,25 @@
   >
     <span class="gutter__node">
       {#if depth === 0 && tree.brokenParent}
-        <TreeConnector kind="incoming" broken />
+        <TreeConnector
+          kind="incoming"
+          broken
+          targetSize={hasChildren
+            ? 'var(--waterfall-gutter-hub)'
+            : 'var(--waterfall-gutter-leaf)'}
+        />
       {/if}
       {#if hasChildren && !subtreeCollapsed && showStem}
-        <TreeConnector kind="stem" />
+        <TreeConnector kind="stem" targetSize="var(--waterfall-gutter-hub)" />
       {/if}
       {#if node}{@render node()}{:else}<span
           class="gutter__dot"
           class:gutter__dot--leaf={!hasChildren}
-        ></span>{/if}
+          class:gutter__dot--hub={hasChildren}
+        >
+          {#if hasChildren}<TreeChildCount count={tree.childrenCount} />{/if}
+        </span>{/if}
     </span>
-    {#if hasChildren}
-      <span class="gutter__count">
-        <TreeChildCount count={tree.childrenCount} />
-      </span>
-    {/if}
   </span>
 </span>
 
@@ -125,12 +135,7 @@
   }
   .gutter__identity {
     @apply absolute inset-y-0;
-    width: calc(var(--waterfall-gutter-col) + var(--tree-count-width));
-  }
-  .gutter__count {
-    @apply absolute inset-y-0 flex items-center justify-center;
-    left: var(--waterfall-gutter-col);
-    width: var(--tree-count-width);
+    width: var(--waterfall-gutter-col);
   }
 
   /* ───── Decorative node slot ───── */
@@ -143,13 +148,21 @@
 
   .gutter__dot {
     @apply relative z-[1] rounded-full;
-    width: var(--waterfall-gutter-hub);
+  }
+
+  .gutter__dot--hub {
+    @apply inline-flex items-center justify-center;
+    box-sizing: border-box;
+    min-width: var(--waterfall-gutter-hub);
     height: var(--waterfall-gutter-hub);
-    background-color: var(--tree-accent);
+    padding-inline: 0.25rem;
+    border: 1px solid var(--tree-accent);
+    background-color: var(--item-state-bg, var(--color-base-100));
   }
 
   .gutter__dot--leaf {
     width: var(--leaf-dot-size);
     height: var(--leaf-dot-size);
+    background-color: var(--tree-accent);
   }
 </style>

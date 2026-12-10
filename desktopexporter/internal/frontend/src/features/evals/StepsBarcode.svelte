@@ -139,7 +139,7 @@
   .seg-track--left {
     width: 120px;
     flex: 0 0 120px;
-    margin-left: auto;
+    margin-left: 0;
     height: 10px;
     padding: 1px 2px;
     gap: 1.5px;

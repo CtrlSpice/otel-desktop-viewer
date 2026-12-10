@@ -423,7 +423,11 @@
   </table>
 {/snippet}
 
-<div class="eval-detail-panel">
+<div
+  class="eval-detail-panel"
+  role={displayedSelection && header ? 'region' : undefined}
+  aria-label={displayedSelection && header ? 'Evaluation details' : undefined}
+>
   {#if !displayedSelection || !header}
     <PaneHeader
       pill
@@ -453,91 +457,97 @@
       </p>
     {/if}
   {:else}
-    <PaneHeader
-      pill
-      mode="title"
-      title={header.title}
-      ariaLabel="Evaluation details"
-    >
-      {#snippet titleTrailing()}
-        {#if header.subtitle}
-          <span class="eval-details__subtitle" title={header.subtitle}>
-            ({header.subtitle})
-          </span>
-        {/if}
-        {#if header.qualifier}
-          <span class="eval-details__qualifier" title={header.qualifier}>
-            {header.qualifier}
-          </span>
-        {/if}
-        {#if header.dot !== 'none'}
-          <span class="eval-dot eval-dot--{header.dot}" aria-hidden="true"
-          ></span>
-        {/if}
-        {#if header.badgeText}
-          <span class="badge-count shrink-0 text-sm">{header.badgeText}</span>
-        {/if}
-      {/snippet}
-
-      {#snippet metaRight()}
-        <div
-          class="header-icon-controls"
-          role="group"
-          aria-label="Evaluation detail actions"
-        >
-          <ValueCopyButton
-            label={copyLabel}
-            tooltip={`Copy ${copyLabel} JSON`}
-            loadText={loadRecordJSON}
-            sourceKey={displayedSelection}
-          />
-          <IconButton
-            label={`Download ${copyLabel}`}
-            tooltip={`Download ${copyLabel} JSON`}
-            aria-busy={downloadRead.pending}
-            aria-disabled={downloadRead.pending}
-            disabled={!displayedSelection}
-            onclick={() => void downloadRecord()}
-          >
-            <HugeiconsIcon
-              icon={Download01Icon}
-              size={16}
-              strokeWidth={1.5}
-              aria-hidden="true"
-            />
-          </IconButton>
-        </div>
-      {/snippet}
-    </PaneHeader>
-
-    {#if error}
+    {@const hasResultsBody =
+      graders.length > 0 ||
+      caseErrors.length > 0 ||
+      caseOutputs.length > 0 ||
+      Boolean(caseTarget)}
+    {@const hasTopBody =
+      hasResultsBody || Boolean(error) || Boolean(downloadRead.error)}
+    {#snippet topTitleSuffix()}
+      {#if header.subtitle}
+        <span class="eval-details__subtitle" title={header.subtitle}>
+          ({header.subtitle})
+        </span>
+      {/if}
+      {#if header.qualifier}
+        <span class="eval-details__qualifier" title={header.qualifier}>
+          {header.qualifier}
+        </span>
+      {/if}
+      {#if header.dot !== 'none'}
+        <span class="eval-dot eval-dot--{header.dot}" aria-hidden="true"></span>
+      {/if}
+      {#if header.badgeText}
+        <span class="badge-count shrink-0 text-sm">{header.badgeText}</span>
+      {/if}
+    {/snippet}
+    {#snippet topDetailActions()}
       <div
-        class="flex items-center justify-between gap-2 px-4 pt-2 text-xs text-error"
-        role="alert"
+        class="header-icon-controls"
+        role="group"
+        aria-label="Evaluation detail actions"
       >
-        <span class="min-w-0 truncate">{error}</span>
-        {#if onRetry}
-          <button
-            type="button"
-            class="btn btn-ghost btn-xs font-normal"
-            onclick={onRetry}
-          >
-            Retry
-          </button>
-        {/if}
+        <ValueCopyButton
+          label={copyLabel}
+          tooltip={`Copy ${copyLabel} JSON`}
+          loadText={loadRecordJSON}
+          sourceKey={displayedSelection}
+        />
+        <IconButton
+          label={`Download ${copyLabel}`}
+          tooltip={`Download ${copyLabel} JSON`}
+          aria-busy={downloadRead.pending}
+          aria-disabled={downloadRead.pending}
+          disabled={!displayedSelection}
+          onclick={() => void downloadRecord()}
+        >
+          <HugeiconsIcon
+            icon={Download01Icon}
+            size={16}
+            strokeWidth={1.5}
+            aria-hidden="true"
+          />
+        </IconButton>
       </div>
-    {/if}
-
-    {#if downloadRead.error}
-      <p class="px-4 pt-2 text-xs text-error" role="alert">
-        {downloadRead.error}
-      </p>
-    {/if}
+    {/snippet}
 
     <div class="eval-detail-panel__scroll">
-      {#if graders.length > 0 || caseErrors.length > 0 || caseOutputs.length > 0 || caseTarget}
-        <div class="eval-details__bubble">
-          <DetailBubble label="Results" initialOpen={true}>
+      <div
+        class="eval-details__bubble eval-details__top-bubble"
+        class:eval-details__top-bubble--empty={!hasTopBody}
+      >
+        <DetailBubble
+          label={header.title}
+          labelSuffix={topTitleSuffix}
+          action={topDetailActions}
+          initialOpen={true}
+        >
+          {#if error}
+            <div
+              class="flex items-center justify-between gap-2 px-4 pt-2 text-xs text-error"
+              role="alert"
+            >
+              <span class="min-w-0 truncate">{error}</span>
+              {#if onRetry}
+                <button
+                  type="button"
+                  class="btn btn-ghost btn-xs font-normal"
+                  onclick={onRetry}
+                >
+                  Retry
+                </button>
+              {/if}
+            </div>
+          {/if}
+
+          {#if downloadRead.error}
+            <p class="px-4 pt-2 text-xs text-error" role="alert">
+              {downloadRead.error}
+            </p>
+          {/if}
+
+          {#if hasResultsBody}
             <div class="eval-details__results">
               {#if graders.length > 0}
                 <section class="eval-details__graders" aria-label="Graders">
@@ -624,9 +634,9 @@
                 </div>
               {/if}
             </div>
-          </DetailBubble>
-        </div>
-      {/if}
+          {/if}
+        </DetailBubble>
+      </div>
 
       <EvalStepsBubble
         groups={stepsGroups}
@@ -688,7 +698,7 @@
   }
 
   .eval-detail-panel__scroll {
-    @apply flex min-h-0 flex-1 flex-col gap-2 overflow-y-auto pt-2 pb-4;
+    @apply flex min-h-0 flex-1 flex-col gap-2 overflow-y-auto pt-0 pb-4;
     scrollbar-width: thin;
   }
 
@@ -697,9 +707,21 @@
     color: var(--color-subtle);
   }
 
-  .eval-detail-panel :global(.pane-header__title) {
+  .eval-details__top-bubble
+    > :global(
+      .detail-bubble
+        > details
+        > .detail-bubble__heading
+        .detail-bubble__title-row
+        > .truncate
+    ) {
+    color: var(--color-base-content);
     flex: 0 1 auto;
     min-width: min(5.5rem, 100%);
+  }
+
+  .eval-details__top-bubble--empty :global(.detail-bubble__content) {
+    display: none;
   }
 
   .eval-details__subtitle,

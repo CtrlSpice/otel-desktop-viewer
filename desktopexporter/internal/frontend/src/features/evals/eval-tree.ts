@@ -10,11 +10,13 @@ import type { TreeConnectorMeta } from '@/components/shared/Tree/TreeGutter.svel
 import type { TableColumnOption } from '@/components/shared/Tables/TableColumnsPicker.svelte'
 import { tableValuePreview } from '@/components/shared/Tables/table-value-preview'
 import {
+  atomicTraceRef,
   collectVisibleEvalStepNodes,
   formatStepRangeCell,
   isEvalStepFailed,
   isToolStepKind,
   stepDisplayName,
+  type EvalTraceRef,
   type VisibleEvalStepNode,
 } from './eval-steps'
 import {
@@ -91,6 +93,7 @@ export type EvalTreeRow = {
   readonly metaCells: Readonly<Record<string, EvalTextCell>>
   readonly stepsCell: EvalTextCell
   readonly stepsBar: EvalStepsBar | null
+  readonly traceRef: EvalTraceRef | null
   readonly durationCell: EvalTextCell
   readonly toolsCell: EvalTextCell
   readonly tokensCell: EvalTextCell
@@ -348,7 +351,9 @@ export function computeCaseGraderCell(
   const total = tc.results.length
 
   if (anyPassRule) {
-    const qualifier = `[${passCount}/${total} pass]`
+    const qualifier = valueText
+      ? `(${passCount}/${total} pass)`
+      : `${passCount}/${total} pass`
     const dot: EvalSemanticDot =
       passCount === total && !tc.hasError
         ? 'pass'
@@ -437,8 +442,8 @@ export function evalTreeRowDotColor(
   },
   runColor?: string
 ): string {
-  if (row.dot === 'fail' || row.hasError) return 'var(--color-error)'
   if (row.customDotColor) return row.customDotColor
+  if (row.dot === 'fail' || row.hasError) return 'var(--color-error)'
   if (row.dot === 'pass') return 'var(--eval-pass-color)'
   if (row.dot === 'warn') return 'var(--color-warning)'
   return runColor ?? dotToTreeColor(row.dot)
@@ -570,8 +575,8 @@ export function buildEvalColumnCatalog(
       pickerLabel: name,
       group: 'graders',
       numeric: true,
-      minWidth: 112,
-      defaultWidth: 120,
+      minWidth: 120,
+      defaultWidth: 128,
       count,
     }
   })
@@ -589,19 +594,20 @@ export function buildEvalColumnCatalog(
     if (sumCaseCost(tc).cost !== null) costCount++
   }
 
-  const runFieldDefs: EvalTreeColumnDef[] = [
-    {
-      id: 'steps',
-      kind: 'steps',
-      key: 'steps',
-      label: 'Steps',
-      pickerLabel: 'Steps',
-      group: 'run fields',
-      numeric: true,
-      minWidth: 128,
-      defaultWidth: 132,
-      count: stepsCount,
-    },
+  const stepsDef: EvalTreeColumnDef = {
+    id: 'steps',
+    kind: 'steps',
+    key: 'steps',
+    label: 'Steps',
+    pickerLabel: 'Steps',
+    group: 'run fields',
+    numeric: false,
+    minWidth: 96,
+    defaultWidth: 112,
+    count: stepsCount,
+  }
+
+  const otherRunFieldDefs: EvalTreeColumnDef[] = [
     {
       id: 'duration',
       kind: 'duration',
@@ -610,8 +616,8 @@ export function buildEvalColumnCatalog(
       pickerLabel: 'Duration',
       group: 'run fields',
       numeric: true,
-      minWidth: 74,
-      defaultWidth: 82,
+      minWidth: 88,
+      defaultWidth: 96,
       count: durationCount,
     },
     {
@@ -622,8 +628,8 @@ export function buildEvalColumnCatalog(
       pickerLabel: 'Tool calls',
       group: 'run fields',
       numeric: true,
-      minWidth: 76,
-      defaultWidth: 82,
+      minWidth: 84,
+      defaultWidth: 92,
       count: toolsCount,
     },
     {
@@ -634,8 +640,8 @@ export function buildEvalColumnCatalog(
       pickerLabel: 'Tokens',
       group: 'run fields',
       numeric: true,
-      minWidth: 64,
-      defaultWidth: 72,
+      minWidth: 74,
+      defaultWidth: 82,
       count: tokensCount,
     },
     {
@@ -646,13 +652,13 @@ export function buildEvalColumnCatalog(
       pickerLabel: 'Cost',
       group: 'run fields',
       numeric: true,
-      minWidth: 72,
-      defaultWidth: 80,
+      minWidth: 94,
+      defaultWidth: 102,
       count: costCount,
     },
   ]
 
-  return [...metaDefs, ...graderDefs, ...runFieldDefs]
+  return [stepsDef, ...graderDefs, ...otherRunFieldDefs, ...metaDefs]
 }
 
 export function columnOptionsForPicker(
@@ -890,6 +896,7 @@ function buildStepDraftRow(
     metaCells: {},
     stepsCell: EMPTY_TEXT_CELL,
     stepsBar: null,
+    traceRef: atomicTraceRef(step),
     durationCell: {
       text:
         step.duration !== null ? formatEvalCompactDuration(step.duration) : '',
@@ -1216,6 +1223,7 @@ export function buildEvalTreeRows(
               resultID: singleResult.id,
             }
           : null,
+      traceRef: null,
       durationCell: {
         text: caseDur !== null ? formatEvalCompactDuration(caseDur) : '',
         hasError: false,
@@ -1293,6 +1301,7 @@ export function buildEvalTreeRows(
                   resultID: res.id,
                 }
               : null,
+          traceRef: null,
           durationCell: {
             text:
               res.duration !== null
@@ -1455,7 +1464,9 @@ export function computeEvalRunFooterTotals(
       graderCells[colID] = {
         dot,
         valueText: mean,
-        qualifier: `[${passCases}/${totalCases} pass]`,
+        qualifier: mean
+          ? `(${passCases}/${totalCases} pass)`
+          : `${passCases}/${totalCases} pass`,
         sortRank: null,
         sortScore: scoreCount > 0 ? scoreSum / scoreCount : null,
       }

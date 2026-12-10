@@ -412,7 +412,7 @@ describe('eval-compare pure comparison helpers', () => {
     expect(sorted.map(r => r.caseID)).toEqual(['case-refund', 'case-ship'])
 
     const targetTotals = model.totalsByRunID.get('run-target')!
-    expect(targetTotals.primaryCell.qualifier).toBe('[1/2 pass]')
+    expect(targetTotals.primaryCell.qualifier).toBe('(1/2 pass)')
     expect(targetTotals.primaryDelta).toEqual({ text: '-0.38', tone: 'neg' })
 
     const serialized = serializeEvalComparisonJSON(model, refundRow)
@@ -547,8 +547,22 @@ describe('eval-compare pure comparison helpers', () => {
       'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb'
     )
 
-    // Catalog counts real populated rows (service only on 1 of 2 cases).
+    // Catalog puts Steps first and counts real populated rows (service only on 1 of 2 cases).
     const catalog = buildEvalCompareColumnCatalog(model)
+    expect(catalog.map(c => c.id)).toEqual([
+      'steps',
+      'grader:reward',
+      'duration',
+      'tools',
+      'tokens',
+      'cost',
+      'meta:service',
+    ])
+    expect(catalog.find(c => c.id === 'steps')).toMatchObject({
+      numeric: false,
+      minWidth: 96,
+      defaultWidth: 112,
+    })
     expect(catalog.find(c => c.id === 'meta:service')?.count).toBe(1)
 
     // Depth 0 cells for 2 runs.
@@ -565,19 +579,62 @@ describe('eval-compare pure comparison helpers', () => {
     expect(visibleTotals.graderCells.get('grader:reward')?.qualifier).toBe(
       '[1 to 0 pass]'
     )
-    expect(visibleTotals.costText).toBe('+$0.01')
+    expect(visibleTotals.costText).toBe('+$0.0100')
 
-    // Depth 1 and Depth 2 rows resolve to EvalDetails selections.
+    // Depth 1 and Depth 2 rows resolve to EvalDetails selections and expose strictly step-owned traceRefs.
+    const linkedTargetRun: EvalRunDetail = {
+      ...targetRun,
+      traceID: 'dddddddddddddddddddddddddddddddd',
+      spanID: '4444444444444444',
+      cases: [
+        {
+          ...targetRun.cases[0]!,
+          results: [
+            {
+              ...targetRun.cases[0]!.results[0]!,
+              traceID: 'eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee',
+              spanID: '5555555555555555',
+              steps: [
+                targetRun.cases[0]!.results[0]!.steps[0]!,
+                makeStep({
+                  id: 's-t-linked',
+                  ordinal: 1,
+                  kind: 'tool',
+                  name: 'read_trace',
+                  traceID: 'ffffffffffffffffffffffffffffffff',
+                  spanID: '6666666666666666',
+                }),
+              ],
+            },
+          ],
+        },
+        targetRun.cases[1]!,
+      ],
+    }
+    const linkedModel = buildEvalComparison(baseRun, [linkedTargetRun])
     const treeRows = buildEvalCompareTreeRows(
-      model,
-      model.rows,
+      linkedModel,
+      linkedModel.rows,
       new Set(),
       new Set(['run:c-1:run-target']),
       new Map()
     )
+    expect(treeRows.find(r => r.id === 'case:c-1')?.traceRef).toBeNull()
     expect(
-      treeRows.some(r => r.id === 'run:c-1:run-target:res:r-t-1:step:s-t-1')
-    ).toBe(true)
+      treeRows.find(r => r.id === 'run:c-1:run-target')?.traceRef
+    ).toBeNull()
+    expect(
+      treeRows.find(r => r.id === 'run:c-1:run-target:res:r-t-1:step:s-t-1')
+        ?.traceRef
+    ).toBeNull()
+    expect(
+      treeRows.find(
+        r => r.id === 'run:c-1:run-target:res:r-t-1:step:s-t-linked'
+      )?.traceRef
+    ).toEqual({
+      traceID: 'ffffffffffffffffffffffffffffffff',
+      spanID: '6666666666666666',
+    })
 
     const depth1Sel = resolveCompareSelection(model, 'run:c-1:run-target')
     expect(depth1Sel?.kind).toBe('detail')
@@ -962,20 +1019,20 @@ describe('eval-compare pure comparison helpers', () => {
 
     expect(
       computeCompareCaseGraderCell(rowsByID.get('c-all-pass')!, 'reward', model)
-    ).toMatchObject({ valueText: '[3/3 pass]', qualifier: '', dot: 'none' })
+    ).toMatchObject({ valueText: '3/3 pass', qualifier: '', dot: 'none' })
     expect(
       computeCompareCaseGraderCell(rowsByID.get('c-all-fail')!, 'reward', model)
-    ).toMatchObject({ valueText: '[0/3 pass]', qualifier: '', dot: 'fail' })
+    ).toMatchObject({ valueText: '0/3 pass', qualifier: '', dot: 'fail' })
     expect(
       computeCompareCaseGraderCell(
         rowsByID.get('c-regressed')!,
         'reward',
         model
       )
-    ).toMatchObject({ valueText: '[2/3 pass]', qualifier: '', dot: 'fail' })
+    ).toMatchObject({ valueText: '2/3 pass', qualifier: '', dot: 'fail' })
     expect(
       computeCompareCaseGraderCell(rowsByID.get('c-improved')!, 'reward', model)
-    ).toMatchObject({ valueText: '[1/3 pass]', qualifier: '', dot: 'fail' })
+    ).toMatchObject({ valueText: '1/3 pass', qualifier: '', dot: 'fail' })
 
     expect(
       compareCaseOutcomeCategory(rowsByID.get('c-regressed')!, model)
@@ -1045,9 +1102,9 @@ describe('eval-compare pure comparison helpers', () => {
     )!
     expect(run2Child.stepsBar?.stepCount).toBe(4)
     expect(run2Child.dot).toBe('fail')
-    expect(run2Child.customDotColor).toBe('var(--color-error)')
+    expect(run2Child.customDotColor).toBe('#bcd943')
     expect(run2Child.hasError).toBe(true)
-    expect(evalTreeRowDotColor(run2Child)).toBe('var(--color-error)')
+    expect(evalTreeRowDotColor(run2Child)).toBe('#bcd943')
 
     const rootStep = expandedStepRows.find(
       r => r.kind === 'step' && r.stepID === 'lm-1'
@@ -1324,7 +1381,7 @@ describe('eval-compare pure comparison helpers', () => {
     expect(
       computeCompareCaseGraderCell(missingRow, 'reward', model)
     ).toMatchObject({
-      valueText: '[1/2 pass]',
+      valueText: '1/2 pass',
       status: 'unchanged',
       deltaValue: null,
       dot: 'fail',
@@ -1335,7 +1392,7 @@ describe('eval-compare pure comparison helpers', () => {
     expect(
       computeCompareCaseGraderCell(ungradedRow, 'safety', model)
     ).toMatchObject({
-      valueText: '[1/2 pass]',
+      valueText: '1/2 pass',
       status: 'unchanged',
       deltaValue: null,
       dot: 'fail',
@@ -1522,7 +1579,7 @@ describe('eval-compare pure comparison helpers', () => {
         'reward',
         model
       )
-    ).toMatchObject({ valueText: '[1/3 pass]', dot: 'none', sortRank: 1 })
+    ).toMatchObject({ valueText: '1/3 pass', dot: 'none', sortRank: 1 })
 
     // 3+ run duration/tools/tokens/cost sort across ALL present runs even when last run (cand2) omits c-worst.
     expect(
@@ -1718,7 +1775,7 @@ describe('eval-compare pure comparison helpers', () => {
     expect(failedStepRow.hasError).toBe(true)
   })
 
-  it('always overrides failed or errored Compare run-row dots with var(--color-error) while keeping healthy run and step colours', () => {
+  it('preserves run identity colours on failed or errored Compare run-row dots while surfacing failure flags for score columns', () => {
     const baseRun = makeRun({
       id: 'run-base',
       name: 'base',
@@ -1893,21 +1950,21 @@ describe('eval-compare pure comparison helpers', () => {
     expect(baseHealthy.hasError).toBe(false)
     expect(evalTreeRowDotColor(baseHealthy)).toBe('#68a5d5')
 
-    // Status-failed case without primary grade cell fails on outcome -> error dot.
+    // Status-failed case without primary grade cell keeps identifying run colour while marking dot/hasError.
     const targetOutcomeFailed = byID.get(
       'run:case-pass-recovered-step:run-target'
     )!
     expect(targetOutcomeFailed.dot).toBe('fail')
-    expect(targetOutcomeFailed.customDotColor).toBe('var(--color-error)')
+    expect(targetOutcomeFailed.customDotColor).toBe('#caace5')
     expect(targetOutcomeFailed.hasError).toBe(true)
-    expect(evalTreeRowDotColor(targetOutcomeFailed)).toBe('var(--color-error)')
+    expect(evalTreeRowDotColor(targetOutcomeFailed)).toBe('#caace5')
 
-    // Errored case with score-only primary grader (0.75) gets error dot, while healthy child step keeps run colour.
+    // Errored case with score-only primary grader (0.75) keeps identifying run colour on run and healthy child step.
     const targetErrored = byID.get('run:case-errored-scored:run-target')!
     expect(targetErrored.dot).toBe('fail')
-    expect(targetErrored.customDotColor).toBe('var(--color-error)')
+    expect(targetErrored.customDotColor).toBe('#caace5')
     expect(targetErrored.hasError).toBe(true)
-    expect(evalTreeRowDotColor(targetErrored)).toBe('var(--color-error)')
+    expect(evalTreeRowDotColor(targetErrored)).toBe('#caace5')
 
     const healthyStepUnderErroredRun = byID.get(
       'run:case-errored-scored:run-target:res:r-t-err:step:s-t-ok'
@@ -1922,10 +1979,10 @@ describe('eval-compare pure comparison helpers', () => {
     expect(erroredStepUnderErroredRun.dot).toBe('fail')
     expect(erroredStepUnderErroredRun.customDotColor).toBe('var(--color-error)')
 
-    // Mixed repeat where one repeat errored -> err wins on the run row.
+    // Mixed repeat where one repeat errored keeps identifying run colour while marking hasError.
     const baseMixedError = byID.get('run:case-mixed-repeat-err:run-base')!
     expect(baseMixedError.dot).toBe('fail')
-    expect(baseMixedError.customDotColor).toBe('var(--color-error)')
+    expect(baseMixedError.customDotColor).toBe('#68a5d5')
     expect(baseMixedError.hasError).toBe(true)
 
     // Mixed repeat with 1/2 pass and no error stays in run colour.
@@ -2071,5 +2128,77 @@ describe('eval-compare pure comparison helpers', () => {
     expect(compare.rows[0]!.entriesByRunID.get('run-no-curr')?.costText).toBe(
       '$0.0042'
     )
+  })
+
+  it('sets row.input and row.target only when every present run agrees, preserving drifted values in run entries', () => {
+    const baseRun = makeRun({
+      id: 'run-base',
+      name: 'base',
+      cases: [
+        makeCase({
+          id: 'c-shared',
+          sourceCaseID: 'c-shared',
+          input: { kind: 'string', value: 'same prompt' },
+          target: { kind: 'string', value: 'same answer' },
+        }),
+        makeCase({
+          id: 'c-drifted',
+          sourceCaseID: 'c-drifted',
+          input: { kind: 'string', value: 'prompt v1' },
+          target: { kind: 'string', value: 'answer v1' },
+        }),
+        makeCase({
+          id: 'c-partial',
+          sourceCaseID: 'c-partial',
+          input: { kind: 'string', value: 'only on base' },
+          target: null,
+        }),
+      ],
+    })
+    const candRun = makeRun({
+      id: 'run-cand',
+      name: 'cand',
+      cases: [
+        makeCase({
+          id: 'c-shared',
+          sourceCaseID: 'c-shared',
+          input: { kind: 'string', value: 'same prompt' },
+          target: { kind: 'string', value: 'same answer' },
+        }),
+        makeCase({
+          id: 'c-drifted',
+          sourceCaseID: 'c-drifted',
+          input: { kind: 'string', value: 'prompt v2' },
+          target: { kind: 'string', value: 'answer v2' },
+        }),
+        makeCase({
+          id: 'c-partial',
+          sourceCaseID: 'c-partial',
+          input: null,
+          target: { kind: 'string', value: 'only on cand' },
+        }),
+      ],
+    })
+
+    const model = buildEvalComparison(baseRun, [candRun])
+    const shared = model.rows.find(r => r.compareKey === 'c-shared')!
+    const drifted = model.rows.find(r => r.compareKey === 'c-drifted')!
+    const partial = model.rows.find(r => r.compareKey === 'c-partial')!
+
+    expect(shared.input).toEqual({ kind: 'string', value: 'same prompt' })
+    expect(shared.target).toEqual({ kind: 'string', value: 'same answer' })
+    expect(drifted.input).toBeNull()
+    expect(drifted.target).toBeNull()
+    expect(partial.input).toBeNull()
+    expect(partial.target).toBeNull()
+
+    expect(drifted.entriesByRunID.get('run-base')?.evalCase.input).toEqual({
+      kind: 'string',
+      value: 'prompt v1',
+    })
+    expect(drifted.entriesByRunID.get('run-cand')?.evalCase.target).toEqual({
+      kind: 'string',
+      value: 'answer v2',
+    })
   })
 })

@@ -165,7 +165,7 @@
           const radius = Math.min(6, width / 2, height / 2)
           const isActiveBar =
             slot.stepIndex === activeStepIndex &&
-            bar.groupKey === activeGroup?.groupKey
+            (groups.length > 1 || bar.groupKey === activeGroup?.groupKey)
 
           bars.push({
             key: `${slot.key}:${bar.groupKey}`,
@@ -385,6 +385,16 @@
     if (hitBar) {
       event.stopPropagation()
       onSelectStep(hitBar.groupKey, hitBar.stepIndex)
+    } else if (slot.bars.length > 0) {
+      const activeFallback =
+        activeGroup && slot.stepIndex < activeGroup.steps.length
+          ? activeGroup.groupKey
+          : null
+      const targetGroupKey = activeFallback ?? slot.bars[0]?.groupKey
+      if (targetGroupKey) {
+        event.stopPropagation()
+        onSelectStep(targetGroupKey, slot.stepIndex)
+      }
     } else if (activeGroup && slot.stepIndex < activeGroup.steps.length) {
       event.stopPropagation()
       onSelectStep(activeGroup.groupKey, slot.stepIndex)

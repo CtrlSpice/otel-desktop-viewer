@@ -23,7 +23,8 @@
   import { createRead } from '@/services/reads'
   import { themeSignal } from '@/state/theme.svelte'
   import '../eval-steps.css'
-  import type { EvalStepDetail } from '@/types/eval-types'
+  import type { AttributeValue } from '@/types/api-types'
+  import type { EvalCase, EvalStepDetail } from '@/types/eval-types'
   import {
     evalRunDisplayName,
     evalRunDisplayNames,
@@ -36,6 +37,7 @@
     type EvalStepJumpRequest,
     type EvalUserSelectedStep,
   } from '../eval-steps'
+  import CompareStepTintedCard from './CompareStepTintedCard.svelte'
   import EvalStepsBubble, {
     type EvalStepsBubbleGroup,
   } from './EvalStepsBubble.svelte'
@@ -50,6 +52,7 @@
   } from '../eval-compare'
   import {
     buildEvalCompareStoredMetadata,
+    isPresentAttributeValue,
     type EvalCompareMetadataGroup,
   } from './eval-details'
   import { floatingTooltip } from '../floating-tooltip'
@@ -242,6 +245,52 @@
             .join('\n')
           return `${item.name}: ${text}`
         })
+        .join('\n\n')
+    }
+  })
+
+  type CompareCaseAttributeEntry = {
+    readonly runID: string
+    readonly name: string
+    readonly isBase: boolean
+    readonly value: AttributeValue
+  }
+
+  function collectPresentCaseFieldEntries(
+    state: CompareDetailState | null,
+    pick: (tc: EvalCase) => AttributeValue | null
+  ): CompareCaseAttributeEntry[] {
+    if (!state) return []
+    const out: CompareCaseAttributeEntry[] = []
+    for (const run of state.model.runs) {
+      const entry = state.row.entriesByRunID.get(run.id)
+      if (!entry) continue
+      const val = pick(entry.evalCase)
+      if (!isPresentAttributeValue(val)) continue
+      out.push({
+        runID: run.id,
+        name: labelForRun(run),
+        isBase: run.id === state.model.baseRun.id,
+        value: val,
+      })
+    }
+    return out
+  }
+
+  let targetEntries = $derived(
+    collectPresentCaseFieldEntries(displayedState, tc => tc.target)
+  )
+  let inputEntries = $derived(
+    collectPresentCaseFieldEntries(displayedState, tc => tc.input)
+  )
+
+  const loadAllInputsText = $derived.by(() => {
+    const entries = inputEntries
+    if (entries.length === 0) return undefined
+    return async (signal: AbortSignal) => {
+      signal.throwIfAborted()
+      return entries
+        .map(item => `${item.name}: ${attributeValueCopy(item.value)}`)
         .join('\n\n')
     }
   })
@@ -484,6 +533,8 @@
 <div
   class="eval-compare-details"
   class:eval-compare-details--plain={!showRunBackdrops}
+  role={displayedState ? 'region' : undefined}
+  aria-label={displayedState ? 'Evaluation comparison details' : undefined}
 >
   {#if !displayedState}
     <PaneHeader
@@ -515,102 +566,110 @@
     {/if}
   {:else}
     {@const active = displayedState}
-    <PaneHeader
-      pill
-      mode="title"
-      title={active.row.name}
-      ariaLabel="Evaluation comparison details"
-    >
-      {#snippet leading()}
-        <HugeiconsIcon
-          icon={GitCompareIcon}
-          size={16}
-          strokeWidth={1.5}
-          aria-hidden="true"
-        />
-      {/snippet}
-
-      {#snippet metaRight()}
-        <div
-          class="header-icon-controls"
-          role="group"
-          aria-label="Comparison detail actions"
-        >
-          <button
-            type="button"
-            class="header-icon-button item-state tooltip tooltip-left"
-            class:text-primary={showRunBackdrops}
-            aria-pressed={showRunBackdrops}
-            aria-label={showRunBackdrops
-              ? 'Hide run colour backdrops'
-              : 'Show run colour backdrops'}
-            data-tip={showRunBackdrops
-              ? 'Hide run colour backdrops'
-              : 'Show run colour backdrops'}
-            onclick={() => {
-              showRunBackdrops = !showRunBackdrops
-            }}
-          >
-            <HugeiconsIcon
-              icon={PaintBucketIcon}
-              size={16}
-              strokeWidth={1.5}
-              aria-hidden="true"
-            />
-          </button>
-          <ValueCopyButton
-            label="comparison"
-            tooltip="Copy comparison JSON"
-            loadText={loadComparisonJSON}
-            sourceKey={active}
-          />
-          <IconButton
-            label="Download comparison"
-            tooltip="Download comparison JSON"
-            aria-busy={downloadRead.pending}
-            aria-disabled={downloadRead.pending}
-            disabled={!displayedState}
-            onclick={() => void downloadComparison()}
-          >
-            <HugeiconsIcon
-              icon={Download01Icon}
-              size={16}
-              strokeWidth={1.5}
-              aria-hidden="true"
-            />
-          </IconButton>
-        </div>
-      {/snippet}
-    </PaneHeader>
-
-    {#if error}
+    {@const hasCompareResultsBody =
+      active.model.graders.length > 0 ||
+      erroredRuns.length > 0 ||
+      outputEntries.length > 0 ||
+      targetEntries.length > 0}
+    {@const hasCompareTopBody =
+      hasCompareResultsBody || Boolean(error) || Boolean(downloadRead.error)}
+    {#snippet compareLeadingIcon()}
+      <HugeiconsIcon
+        icon={GitCompareIcon}
+        size={16}
+        strokeWidth={1.5}
+        class="shrink-0 text-subtle"
+        aria-hidden="true"
+      />
+    {/snippet}
+    {#snippet compareHeaderActions()}
       <div
-        class="flex items-center justify-between gap-2 px-4 pt-2 text-xs text-error"
-        role="alert"
+        class="header-icon-controls"
+        role="group"
+        aria-label="Comparison detail actions"
       >
-        <span class="min-w-0 truncate">{error}</span>
-        {#if onRetry}
-          <button
-            type="button"
-            class="btn btn-ghost btn-xs font-normal"
-            onclick={onRetry}
-          >
-            Retry
-          </button>
-        {/if}
+        <button
+          type="button"
+          class="header-icon-button item-state tooltip tooltip-left"
+          class:text-primary={showRunBackdrops}
+          aria-pressed={showRunBackdrops}
+          aria-label={showRunBackdrops
+            ? 'Hide run colour backdrops'
+            : 'Show run colour backdrops'}
+          data-tip={showRunBackdrops
+            ? 'Hide run colour backdrops'
+            : 'Show run colour backdrops'}
+          onclick={() => {
+            showRunBackdrops = !showRunBackdrops
+          }}
+        >
+          <HugeiconsIcon
+            icon={PaintBucketIcon}
+            size={16}
+            strokeWidth={1.5}
+            aria-hidden="true"
+          />
+        </button>
+        <ValueCopyButton
+          label="comparison"
+          tooltip="Copy comparison JSON"
+          loadText={loadComparisonJSON}
+          sourceKey={active}
+        />
+        <IconButton
+          label="Download comparison"
+          tooltip="Download comparison JSON"
+          aria-busy={downloadRead.pending}
+          aria-disabled={downloadRead.pending}
+          disabled={!displayedState}
+          onclick={() => void downloadComparison()}
+        >
+          <HugeiconsIcon
+            icon={Download01Icon}
+            size={16}
+            strokeWidth={1.5}
+            aria-hidden="true"
+          />
+        </IconButton>
       </div>
-    {/if}
-
-    {#if downloadRead.error}
-      <p class="px-4 pt-2 text-xs text-error" role="alert">
-        {downloadRead.error}
-      </p>
-    {/if}
+    {/snippet}
 
     <div class="eval-compare-details__scroll">
-      {#if active.model.graders.length > 0 || erroredRuns.length > 0 || outputEntries.length > 0 || active.row.target}
-        <div class="eval-compare-details__bubble">
-          <DetailBubble label="Results" initialOpen={true}>
+      <div
+        class="eval-compare-details__bubble eval-compare-details__top-bubble"
+        class:eval-compare-details__top-bubble--empty={!hasCompareTopBody}
+      >
+        <DetailBubble
+          label={active.row.name}
+          icon={compareLeadingIcon}
+          action={compareHeaderActions}
+          initialOpen={true}
+        >
+          {#if error}
+            <div
+              class="flex items-center justify-between gap-2 px-4 pt-2 text-xs text-error"
+              role="alert"
+            >
+              <span class="min-w-0 truncate">{error}</span>
+              {#if onRetry}
+                <button
+                  type="button"
+                  class="btn btn-ghost btn-xs font-normal"
+                  onclick={onRetry}
+                >
+                  Retry
+                </button>
+              {/if}
+            </div>
+          {/if}
+
+          {#if downloadRead.error}
+            <p class="px-4 pt-2 text-xs text-error" role="alert">
+              {downloadRead.error}
+            </p>
+          {/if}
+
+          {#if hasCompareResultsBody}
             <div class="eval-compare-details__results">
               {#if active.model.graders.length > 0}
                 <div class="eval-compare-details__section">
@@ -846,11 +905,36 @@
                     </tbody>
                   </table>
                 </div>
+              {:else if targetEntries.length > 0}
+                <div
+                  class="detail-property__group"
+                  role="group"
+                  aria-label="target comparison"
+                >
+                  <div class="detail-property__header">
+                    <div class="detail-property__heading">
+                      <span class="detail-property__key">target</span>
+                    </div>
+                  </div>
+                  <div class="compare-step-tinted-list">
+                    {#each targetEntries as item (item.runID)}
+                      <CompareStepTintedCard
+                        runName={item.name}
+                        isBase={item.isBase}
+                        color={colorForRun(item.runID)}
+                        fieldName="target"
+                        value={item.value}
+                        sourceKey={`${encodeURIComponent(item.runID)}:${encodeURIComponent(active.row.caseID)}:target`}
+                        path={`target-${item.runID}`}
+                      />
+                    {/each}
+                  </div>
+                </div>
               {/if}
             </div>
-          </DetailBubble>
-        </div>
-      {/if}
+          {/if}
+        </DetailBubble>
+      </div>
 
       <div class="eval-compare-details__bubble">
         <EvalStepsBubble
@@ -934,27 +1018,50 @@
       {/if}
 
       <div class="eval-compare-details__bubble">
-        <DetailBubble
-          label="Input"
-          initialOpen={false}
-          disabled={!active.row.input}
-        >
-          {#snippet action()}
+        {#key Boolean(active.row.input) || inputEntries.length === 0}
+          <DetailBubble
+            label="Input"
+            initialOpen={inputEntries.length > 0 && !active.row.input}
+            disabled={inputEntries.length === 0}
+          >
+            {#snippet action()}
+              {#if active.row.input}
+                <ValueCopyButton
+                  label="input"
+                  tooltip="Copy input"
+                  text={attributeValueCopy(active.row.input)}
+                  sourceKey={active}
+                />
+              {:else if inputEntries.length > 0}
+                <ValueCopyButton
+                  label="compared inputs"
+                  tooltip="Copy compared inputs"
+                  loadText={loadAllInputsText}
+                  sourceKey={active}
+                />
+              {/if}
+            {/snippet}
             {#if active.row.input}
-              <ValueCopyButton
-                label="input"
-                tooltip="Copy input"
-                text={attributeValueCopy(active.row.input)}
-                sourceKey={active}
-              />
+              <div class="compare-input-body">
+                <AttributeValueView value={active.row.input} path="input" />
+              </div>
+            {:else if inputEntries.length > 0}
+              <div class="compare-input-body compare-step-tinted-list">
+                {#each inputEntries as item (item.runID)}
+                  <CompareStepTintedCard
+                    runName={item.name}
+                    isBase={item.isBase}
+                    color={colorForRun(item.runID)}
+                    fieldName="input"
+                    value={item.value}
+                    sourceKey={`${encodeURIComponent(item.runID)}:${encodeURIComponent(active.row.caseID)}:input`}
+                    path={`input-${item.runID}`}
+                  />
+                {/each}
+              </div>
             {/if}
-          {/snippet}
-          {#if active.row.input}
-            <div class="compare-input-body">
-              <AttributeValueView value={active.row.input} path="input" />
-            </div>
-          {/if}
-        </DetailBubble>
+          </DetailBubble>
+        {/key}
       </div>
 
       {#if compareMetadataGroups.length > 0}
@@ -1071,13 +1178,28 @@
   }
 
   .eval-compare-details__scroll {
-    @apply flex min-h-0 flex-1 flex-col gap-1 overflow-y-auto pt-1 pb-4;
+    @apply flex min-h-0 flex-1 flex-col gap-1 overflow-y-auto pt-0 pb-4;
     scrollbar-width: thin;
   }
 
   .eval-compare-details__section,
   .eval-compare-details__bubble {
     @apply min-w-0;
+  }
+
+  .eval-compare-details__top-bubble
+    > :global(
+      .detail-bubble
+        > details
+        > .detail-bubble__heading
+        .detail-bubble__title-row
+        > .truncate
+    ) {
+    color: var(--color-base-content);
+  }
+
+  .eval-compare-details__top-bubble--empty :global(.detail-bubble__content) {
+    display: none;
   }
 
   .eval-compare-details__results {
@@ -1254,6 +1376,14 @@
   .compare-input-body {
     @apply min-w-0 py-2;
     padding-inline: var(--pane-inline-inset);
+  }
+
+  .compare-step-tinted-list {
+    @apply mt-1 flex flex-col gap-1.5;
+  }
+
+  .compare-input-body.compare-step-tinted-list {
+    @apply mt-0 py-2;
   }
 
   .stacked-output-card__head {

@@ -468,6 +468,8 @@
   let actionError = $state<string | null>(null)
   let displayedRun = $state.raw<EvalRunDetail | null>(null)
   let hydratedStepsByRun = $state.raw<HydratedStepsMap>(new Map())
+  const disabledDefaultColumnIDs = new SvelteSet<string>()
+  const enabledOptionalColumnIDs = new SvelteSet<string>()
   let hydratedStepPayloads = $state.raw<ReadonlyMap<string, EvalStepDetail>>(
     new Map()
   )
@@ -1922,6 +1924,8 @@
         pendingTargets={compareRunReads.pending}
         {hasActiveSearch}
         {compareErrors}
+        {disabledDefaultColumnIDs}
+        {enabledOptionalColumnIDs}
         onRetryCompareRun={retryCompareRun}
         onRemoveCompareRun={removeCompareRun}
         onRequestCaseSteps={requestCaseSteps}
@@ -1937,6 +1941,8 @@
         displayName={runDisplayNames.get(activeRun.id)}
         runColor={resolvedRunColors.get(activeRun.id)}
         {hasActiveSearch}
+        {disabledDefaultColumnIDs}
+        {enabledOptionalColumnIDs}
         bind:selectedRowID={selectedTreeRowID}
         onRequestCaseSteps={requestCaseSteps}
         onExpandAllSteps={(runID, caseIDs) =>

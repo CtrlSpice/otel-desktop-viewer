@@ -53,7 +53,7 @@ describe('WaterfallTreeGutter dots', () => {
     expect(container.querySelector('svg')).toBeNull()
   })
 
-  it('keeps parent connectors decorative and removes the stem when collapsed', async () => {
+  it('keeps parent connectors decorative, nests the count inside the hub dot, and removes the stem when collapsed', async () => {
     const { container, rerender } = render(WaterfallTreeGutter, {
       depth: 2,
       tree: {
@@ -64,7 +64,12 @@ describe('WaterfallTreeGutter dots', () => {
       color: 'var(--color-primary)',
       subtreeCollapsed: false,
     })
-    expect(container.querySelector('.gutter__dot')).toBeEmptyDOMElement()
+    const hubDot = container.querySelector('.gutter__dot--hub')
+    expect(hubDot).not.toBeNull()
+    expect(
+      hubDot?.querySelector('.tree-child-count')?.textContent?.trim()
+    ).toBe('2')
+    expect(container.querySelector('.gutter__count')).toBeNull()
     expect(container.querySelector('svg')).toBeNull()
     expect(container.querySelector('button')).toBeNull()
     expect(container.querySelector('.gutter__stem')).not.toBeNull()

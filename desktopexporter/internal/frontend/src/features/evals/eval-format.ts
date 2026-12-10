@@ -409,12 +409,7 @@ export function costColumnHeaderLabel(mode: EvalCurrencyMode): string {
 }
 
 function formatCostAmount(amount: number): string {
-  if (!Number.isFinite(amount)) return ''
-  const abs = Math.abs(amount)
-  if (abs > 0 && abs < 0.01) {
-    return amount.toFixed(4).replace(/0+$/, '').replace(/\.$/, '.00')
-  }
-  return amount.toFixed(2)
+  return Number.isFinite(amount) ? amount.toFixed(4) : ''
 }
 
 export function formatEvalCost(

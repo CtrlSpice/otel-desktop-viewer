@@ -792,7 +792,7 @@ describe('EvalsWorkspace and EvalRunTree', () => {
     const defaultHeaders = within(grid)
       .getAllByRole('columnheader')
       .map(el => el.textContent?.replace(/[↑↓]/g, '').trim())
-    expect(defaultHeaders).toEqual(['Test case', 'reward', 'Steps'])
+    expect(defaultHeaders).toEqual(['Test case', 'Steps', 'reward'])
 
     const colsBtn = within(header).getByRole('button', { name: 'Columns' })
     await fireEvent.click(colsBtn)
@@ -814,8 +814,8 @@ describe('EvalsWorkspace and EvalRunTree', () => {
       .map(el => el.textContent?.replace(/[↑↓]/g, '').trim())
     expect(columnHeaders).toEqual([
       'Test case',
-      'reward',
       'Steps',
+      'reward',
       'Duration',
       'Tool calls',
       'Tokens',
@@ -835,7 +835,7 @@ describe('EvalsWorkspace and EvalRunTree', () => {
       'tr[data-eval-row-id="case:case-retry"]'
     )
     expect(retryRow?.textContent).toContain('×3')
-    expect(retryRow?.textContent).toContain('0.83 [2/3 pass]')
+    expect(retryRow?.textContent).toContain('0.83 (2/3 pass)')
     expect(
       grid.querySelector('tr[data-eval-row-id="case:case-retry:rep:rep-1"]')
     ).toHaveAttribute('aria-level', '2')
@@ -882,7 +882,7 @@ describe('EvalsWorkspace and EvalRunTree', () => {
     expect(toolStepRow1).not.toBeNull()
     expect(toolStepRow2).not.toBeNull()
 
-    // Columns: 0=Test case, 1=reward, 2=Steps, 3=Duration, 4=Tool calls, 5=Tokens, 6=Cost · USD
+    // Columns: 0=Test case, 1=Steps, 2=reward, 3=Duration, 4=Tool calls, 5=Tokens, 6=Cost · USD
     const modelStepCells = modelStepRow!.querySelectorAll('td')
     const toolStepCells1 = toolStepRow1!.querySelectorAll('td')
     const toolStepCells2 = toolStepRow2!.querySelectorAll('td')
@@ -896,7 +896,7 @@ describe('EvalsWorkspace and EvalRunTree', () => {
     })
     expect(totalsRow.textContent).toContain('Total')
     expect(totalsRow.textContent).toContain('[3]')
-    expect(totalsRow.textContent).toContain('$0.50')
+    expect(totalsRow.textContent).toContain('$0.5000')
 
     // Forbidden invented labels never appear anywhere.
     expect(document.body.textContent).not.toContain('Partial')
@@ -1381,7 +1381,11 @@ describe('EvalsWorkspace and EvalRunTree', () => {
       const singleDetails = screen.getByRole('region', {
         name: 'Evaluation details',
       })
-      expect(within(singleDetails).getByText('0.00 (Fail)')).toBeVisible()
+      const topSummary = singleDetails.querySelector(
+        '.eval-details__top-bubble > .detail-bubble > details > summary'
+      ) as HTMLElement
+      expect(topSummary).not.toBeNull()
+      expect(within(topSummary).getByText('0.00 (Fail)')).toBeVisible()
       expect(screen.getByText('claude runner timeout')).toBeVisible()
     })
 
@@ -1402,7 +1406,7 @@ describe('EvalsWorkspace and EvalRunTree', () => {
       expect(
         screen.getByRole('group', { name: 'step navigation' })
       ).toHaveTextContent('3 / 3 steps')
-      expect(screen.getByText('log store timed out')).toBeVisible()
+      expect(screen.getAllByText('log store timed out')).toHaveLength(2)
     })
     expect(
       screen.getByText('Matched checkout-api pool exhaustion.')
@@ -2124,13 +2128,20 @@ describe('EvalsWorkspace and EvalRunTree', () => {
     expect(
       within(rootStepRow).getByRole('img', { name: 'model step' })
     ).toHaveAttribute('data-step-kind', 'model')
-    expect(within(rootStepRow).getByText('[2]')).toBeVisible()
+    expect(
+      rootStepRow
+        .querySelector('.gutter__dot--hub .tree-child-count')
+        ?.textContent?.trim()
+    ).toBe('2')
     expect(
       within(failedToolRow)
         .getByRole('img', { name: 'tool step, failed' })
         .getAttribute('style')
+    ).toContain('var(--color-muted)')
+    expect(
+      failedToolRow.querySelector('.gutter')?.getAttribute('style')
     ).toContain('var(--color-error)')
-    expect(obsRow.querySelector('.gutter__count')).toBeNull()
+    expect(obsRow.querySelector('.tree-child-count')).toBeNull()
     expect(obsRow).toHaveAttribute('aria-level', '4')
 
     // Collapsing branch step tree-m-1 hides its children and grandchild, then expanding restores them.
@@ -3227,10 +3238,10 @@ describe('EvalsWorkspace and EvalRunTree', () => {
     const footerCell = totalsRow.querySelector(
       '.eval-grader-cell'
     ) as HTMLElement
-    expect(footerCell.textContent?.trim()).toBe('0.53 [1/4 pass]')
+    expect(footerCell.textContent?.trim()).toBe('0.53 (1/4 pass)')
     expect(
       footerCell.querySelector('.eval-grader-cell__qual')?.textContent?.trim()
-    ).toBe('[1/4 pass]')
+    ).toBe('(1/4 pass)')
 
     view.unmount()
   })
@@ -3315,6 +3326,113 @@ describe('EvalsWorkspace and EvalRunTree', () => {
         screen.getByRole('group', { name: 'step navigation' })
       ).toHaveTextContent('1 / 3 steps')
     })
+
+    view.unmount()
+  })
+
+  it('renders compact TraceReferenceLinks in expanded EvalRunTree step rows only when steps store a traceID', async () => {
+    setTestUrl('/evals/run-gpt5')
+    const [summary] = makeSummaryRuns()
+    const baseDetail = makeGpt5Detail()
+    const linkedTrace = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'
+    const linkedSpan = '1111111111111111'
+    const detail: EvalRunDetail = {
+      ...baseDetail,
+      traceID: 'dddddddddddddddddddddddddddddddd',
+      spanID: '4444444444444444',
+      cases: [
+        {
+          ...baseDetail.cases[0]!,
+          results: [
+            {
+              ...baseDetail.cases[0]!.results[0]!,
+              traceID: 'eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee',
+              spanID: '5555555555555555',
+              steps: [
+                {
+                  ...baseDetail.cases[0]!.results[0]!.steps[0]!,
+                  traceID: linkedTrace,
+                  spanID: linkedSpan,
+                },
+                ...baseDetail.cases[0]!.results[0]!.steps.slice(1),
+              ],
+            },
+          ],
+        },
+        ...baseDetail.cases.slice(1),
+      ],
+    }
+
+    listEvalRuns.mockResolvedValue([summary])
+    getEvalRun.mockResolvedValue(stripRunToView(detail))
+    getEvalCase.mockImplementation(
+      async (runIDs: readonly string[], caseID: string) =>
+        buildCaseDetailFromRuns([detail], runIDs, caseID)
+    )
+    getEvalStep.mockImplementation(
+      async (runID: string | undefined, stepID: string) =>
+        buildStepDetailFromRuns([detail], runID, stepID)
+    )
+    getSpanTimings.mockResolvedValue([
+      {
+        ...workspaceSpanTiming,
+        traceID: linkedTrace,
+        spanID: linkedSpan,
+      },
+    ])
+    getTraceSummary.mockResolvedValue({
+      ...workspaceTraceSummary,
+      traceID: linkedTrace,
+    })
+
+    const view = renderWithContexts(EvalsWorkspace)
+    const grid = await screen.findByRole('treegrid', {
+      name: 'gpt-5 + desktop-viewer test cases',
+    })
+    const checkoutRow = grid.querySelector(
+      'tr[data-eval-row-id="case:case-checkout"]'
+    ) as HTMLElement
+    await fireEvent.click(
+      within(checkoutRow).getByRole('button', {
+        name: 'Expand checkout-500-spike, 3 steps',
+      })
+    )
+
+    const linkedStepRow = await waitFor(() => {
+      const row = grid.querySelector(
+        'tr[data-eval-row-id="case:case-checkout:step:st-1"]'
+      )
+      expect(row).not.toBeNull()
+      return row as HTMLElement
+    })
+    const unlinkedStepRow = grid.querySelector(
+      'tr[data-eval-row-id="case:case-checkout:step:st-2"]'
+    ) as HTMLElement
+
+    // Column 0 is Test case (trailing StepTraceLink icon on linked steps); column 1 is Steps (empty on step rows).
+    const linkedFirstCell = linkedStepRow.querySelectorAll(
+      'td'
+    )[0] as HTMLElement
+    const link = within(linkedFirstCell).getByRole('link', {
+      name: `Open span ${linkedSpan} in trace ${linkedTrace}`,
+    })
+    expect(link).toHaveAttribute(
+      'href',
+      `/traces/${linkedTrace}?span=${linkedSpan}`
+    )
+    expect(link).toHaveClass('step-trace-link', 'step-trace-link--icon')
+    expect(link.textContent?.trim()).toBe('')
+    expect(linkedStepRow.querySelectorAll('td')[1]?.textContent?.trim()).toBe(
+      ''
+    )
+    expect(
+      within(
+        unlinkedStepRow.querySelectorAll('td')[0] as HTMLElement
+      ).queryAllByRole('link')
+    ).toHaveLength(0)
+    expect(unlinkedStepRow.querySelectorAll('td')[1]?.textContent?.trim()).toBe(
+      ''
+    )
 
     view.unmount()
   })

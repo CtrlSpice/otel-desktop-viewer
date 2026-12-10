@@ -27,11 +27,13 @@ import {
   type EvalSortDirection,
 } from './eval-format'
 import {
+  atomicTraceRef,
   collectVisibleEvalStepNodes,
   formatStepRangeCell,
   isEvalStepFailed,
   isToolStepKind,
   stepDisplayName,
+  type EvalTraceRef,
   type VisibleEvalStepNode,
 } from './eval-steps'
 import {
@@ -54,7 +56,7 @@ import {
   type EvalTreeColumnDef,
 } from './eval-tree'
 import {
-  atomicTraceRef,
+  areAttributeValuesEqual,
   formatJsonObject,
   formatTokenBreakdown,
   isPresentAttributeValue,
@@ -160,6 +162,21 @@ function contrastingEvalSlots(
   const usedSlots = new Set<number>()
   const usedInks = new Set(seedInks)
   const usedHues = [...seedHues]
+
+  for (const color of preferred) {
+    const key = color.toLowerCase()
+    if (usedHex.has(key)) continue
+    const hue = hexHue(color)
+    if (
+      hue !== null &&
+      usedHues.some(prev => hueDistance(prev, hue) < MIN_HUE_SEPARATION)
+    ) {
+      continue
+    }
+    usedHex.add(key)
+    if (hue !== null) usedHues.push(hue)
+    chosen.push(color)
+  }
 
   for (const color of preferred) {
     const key = color.toLowerCase()
@@ -430,6 +447,7 @@ export type EvalCompareTreeRow = {
   readonly metaCells: ReadonlyMap<string, EvalTextCell>
   readonly stepsCell: EvalTextCell
   readonly stepsBar: EvalCompareStepsBar | null
+  readonly traceRef: EvalTraceRef | null
   readonly durationCell: EvalTextCell
   readonly toolsCell: EvalTextCell
   readonly tokensCell: EvalTextCell
@@ -895,6 +913,22 @@ function buildCaseEntry(
   }
 }
 
+function sharedPresentCaseAttribute(
+  entries: readonly EvalCompareCaseEntry[],
+  pick: (tc: EvalCase) => AttributeValue | null
+): AttributeValue | null {
+  if (entries.length === 0) return null
+  const first = pick(entries[0]!.evalCase)
+  if (!isPresentAttributeValue(first)) return null
+  for (let i = 1; i < entries.length; i++) {
+    const val = pick(entries[i]!.evalCase)
+    if (!isPresentAttributeValue(val) || !areAttributeValuesEqual(first, val)) {
+      return null
+    }
+  }
+  return first
+}
+
 export function compareCaseKey(
   tc: Pick<EvalCase, 'id' | 'sourceCaseID'>
 ): string {
@@ -1003,6 +1037,7 @@ export function buildEvalComparison(
 
     const hasRegression = regressedRunIDs.length > 0
     if (hasRegression) regressedCaseIDs.push(caseID)
+    const presentEntries = [...entriesByRunID.values()]
 
     rows.push({
       caseID,
@@ -1010,12 +1045,8 @@ export function buildEvalComparison(
       name: caseDisplayName(representative, idx),
       sourceCaseID: representative.sourceCaseID,
       ordinal: representative.ordinal ?? idx,
-      input: isPresentAttributeValue(representative.input)
-        ? representative.input
-        : null,
-      target: isPresentAttributeValue(representative.target)
-        ? representative.target
-        : null,
+      input: sharedPresentCaseAttribute(presentEntries, tc => tc.input),
+      target: sharedPresentCaseAttribute(presentEntries, tc => tc.target),
       metadata: isPresentAttributeValue(representative.metadata)
         ? representative.metadata
         : null,
@@ -1419,7 +1450,7 @@ export function computeCompareCaseGraderCell(
           : 1
     return {
       dot,
-      valueText: `[${passCount}/${count} pass]`,
+      valueText: `${passCount}/${count} pass`,
       qualifier: '',
       sortRank,
       sortScore:
@@ -1573,8 +1604,8 @@ export function buildEvalCompareColumnCatalog(
       pickerLabel: name,
       group: 'graders',
       numeric: true,
-      minWidth: 100,
-      defaultWidth: 114,
+      minWidth: 120,
+      defaultWidth: 128,
       count,
     }
   })
@@ -1606,19 +1637,21 @@ export function buildEvalCompareColumnCatalog(
     if (hasCost) costCount++
   }
 
-  const runFieldDefs: EvalTreeColumnDef[] = [
-    {
-      id: 'steps',
-      kind: 'steps',
-      key: 'steps',
-      label: 'Steps',
-      pickerLabel: 'Steps',
-      group: 'run fields',
-      numeric: true,
-      minWidth: 128,
-      defaultWidth: 132,
-      count: stepsCount,
-    },
+  const stepsDef: EvalTreeColumnDef = {
+    id: 'steps',
+    kind: 'steps',
+    key: 'steps',
+    label: 'Steps',
+    pickerLabel: 'Steps',
+    group: 'run fields',
+    numeric: false,
+    minWidth: 96,
+    defaultWidth: 112,
+    count: stepsCount,
+  }
+
+  const isMultiRunRange = model.runs.length > 2
+  const otherRunFieldDefs: EvalTreeColumnDef[] = [
     {
       id: 'duration',
       kind: 'duration',
@@ -1627,8 +1660,8 @@ export function buildEvalCompareColumnCatalog(
       pickerLabel: 'Duration',
       group: 'run fields',
       numeric: true,
-      minWidth: 74,
-      defaultWidth: 82,
+      minWidth: isMultiRunRange ? 118 : 88,
+      defaultWidth: isMultiRunRange ? 126 : 96,
       count: durationCount,
     },
     {
@@ -1639,8 +1672,8 @@ export function buildEvalCompareColumnCatalog(
       pickerLabel: 'Tool calls',
       group: 'run fields',
       numeric: true,
-      minWidth: 76,
-      defaultWidth: 82,
+      minWidth: 84,
+      defaultWidth: 92,
       count: toolsCount,
     },
     {
@@ -1651,8 +1684,8 @@ export function buildEvalCompareColumnCatalog(
       pickerLabel: 'Tokens',
       group: 'run fields',
       numeric: true,
-      minWidth: 64,
-      defaultWidth: 72,
+      minWidth: isMultiRunRange ? 104 : 74,
+      defaultWidth: isMultiRunRange ? 112 : 82,
       count: tokensCount,
     },
     {
@@ -1663,13 +1696,13 @@ export function buildEvalCompareColumnCatalog(
       pickerLabel: 'Cost',
       group: 'run fields',
       numeric: true,
-      minWidth: 72,
-      defaultWidth: 80,
+      minWidth: isMultiRunRange ? 134 : 94,
+      defaultWidth: isMultiRunRange ? 142 : 102,
       count: costCount,
     },
   ]
 
-  return [...metaDefs, ...graderDefs, ...runFieldDefs]
+  return [stepsDef, ...graderDefs, ...otherRunFieldDefs, ...metaDefs]
 }
 
 export function compareColumnOptionsForPicker(
@@ -2042,6 +2075,7 @@ function buildCompareStepDraftRow(
     metaCells: new Map(),
     stepsCell: EMPTY_TEXT_CELL,
     stepsBar: null,
+    traceRef: atomicTraceRef(step),
     durationCell: {
       text:
         step.duration !== null ? formatEvalCompactDuration(step.duration) : '',
@@ -2188,6 +2222,7 @@ export function buildEvalCompareTreeRows(
         subtle: true,
       },
       stepsBar: null,
+      traceRef: null,
       durationCell: durBadge
         ? { text: durBadge.text, hasError: false, subtle: false }
         : EMPTY_TEXT_CELL,
@@ -2252,7 +2287,7 @@ export function buildEvalCompareTreeRows(
         isBase: run.id === model.baseRun.id,
         stepKind: null,
         dot: runFailed ? 'fail' : 'none',
-        customDotColor: runFailed ? 'var(--color-error)' : runColor,
+        customDotColor: runColor,
         hasError: runFailed,
         toggleKey: stepCount > 0 ? runKey : null,
         subtreeCollapsed: stepCount > 0 && !stepsExpanded,
@@ -2272,6 +2307,7 @@ export function buildEvalCompareTreeRows(
                 runID: run.id,
               }
             : null,
+        traceRef: null,
         durationCell: {
           text:
             entry.duration !== null
@@ -2369,6 +2405,18 @@ export function expandableCompareCaseKeys(
   return keys
 }
 
+function formatCompactDurationRange(minD: bigint, maxD: bigint): string {
+  const minStr = formatEvalCompactDuration(minD)
+  const maxStr = formatEvalCompactDuration(maxD)
+  if (minStr === maxStr) return minStr
+  const minMatch = minStr.match(/^(.+)\s+([a-zµ]+)$/i)
+  const maxMatch = maxStr.match(/^(.+)\s+([a-zµ]+)$/i)
+  if (minMatch && maxMatch && minMatch[2] === maxMatch[2]) {
+    return `${minMatch[1]}-${maxMatch[1]} ${minMatch[2]}`
+  }
+  return `${minStr} - ${maxStr}`
+}
+
 export function computeCompareFooterTotals(
   model: EvalCompareModel,
   visibleCases: readonly EvalCompareRow[]
@@ -2414,13 +2462,112 @@ export function computeCompareFooterTotals(
         })
       }
     }
+
+    const runDurations: bigint[] = []
+    const runTools: number[] = []
+    const runTokens: bigint[] = []
+    const runCosts: number[] = []
+    const costCurrencies = new Set<string>()
+
+    for (const run of model.runs) {
+      let durSum = 0n
+      let anyDur = false
+      let toolSum = 0
+      let anyTool = false
+      let tokSum = 0n
+      let anyTok = false
+      let costSum = 0
+      let anyCost = false
+
+      for (const row of visibleCases) {
+        const entry = row.entriesByRunID.get(run.id)
+        if (!entry) continue
+        if (entry.duration !== null) {
+          durSum += entry.duration
+          anyDur = true
+        }
+        if (entry.toolCallCount > 0 || entry.hasToolError) {
+          toolSum += entry.toolCallCount
+          anyTool = true
+        }
+        if (entry.totalTokens !== null) {
+          tokSum += entry.totalTokens
+          anyTok = true
+        }
+        if (isFiniteEvalNumber(entry.cost)) {
+          costSum += entry.cost
+          anyCost = true
+          const cur = (entry.costCurrency ?? run.costCurrency)?.trim()
+          if (cur) costCurrencies.add(cur)
+        } else {
+          const cur = (entry.costCurrency ?? run.costCurrency)?.trim()
+          if (cur) costCurrencies.add(cur)
+        }
+      }
+
+      if (anyDur) runDurations.push(durSum)
+      if (anyTool) runTools.push(toolSum)
+      if (anyTok) runTokens.push(tokSum)
+      if (anyCost && Number.isFinite(costSum)) runCosts.push(costSum)
+    }
+
+    let durationText = ''
+    if (runDurations.length > 0) {
+      let minD = runDurations[0]!
+      let maxD = runDurations[0]!
+      for (const d of runDurations) {
+        if (d < minD) minD = d
+        if (d > maxD) maxD = d
+      }
+      durationText = formatCompactDurationRange(minD, maxD)
+    }
+
+    let toolsText = ''
+    if (runTools.length > 0) {
+      const minT = Math.min(...runTools)
+      const maxT = Math.max(...runTools)
+      toolsText = minT === maxT ? String(minT) : `${minT}-${maxT}`
+    }
+
+    let tokensText = ''
+    if (runTokens.length > 0) {
+      let minTok = runTokens[0]!
+      let maxTok = runTokens[0]!
+      for (const tok of runTokens) {
+        if (tok < minTok) minTok = tok
+        if (tok > maxTok) maxTok = tok
+      }
+      const minStr = formatEvalTokens(minTok)
+      const maxStr = formatEvalTokens(maxTok)
+      tokensText = minStr === maxStr ? minStr : `${minStr}-${maxStr}`
+    }
+
+    let costText = ''
+    const fallbackCurrency =
+      model.currencyMode.kind === 'single'
+        ? model.currencyMode.currency
+        : (model.baseRun.costCurrency ?? null)
+    const sharedCurrency =
+      costCurrencies.size === 1 ? [...costCurrencies][0]! : fallbackCurrency
+    if (
+      runCosts.length > 0 &&
+      model.currencyMode.kind !== 'mixed' &&
+      costCurrencies.size <= 1
+    ) {
+      const minC = Math.min(...runCosts)
+      const maxC = Math.max(...runCosts)
+      const minStr = formatEvalCost(minC, sharedCurrency, model.currencyMode)
+      const maxStr = formatEvalCost(maxC, sharedCurrency, model.currencyMode)
+      costText = minStr === maxStr ? minStr : `${minStr}-${maxStr}`
+    }
+
     return {
       caseCount: visibleCases.length,
       graderCells,
-      durationText: '',
-      toolsText: '',
-      tokensText: '',
-      costText: '',
+      durationText,
+      toolsText,
+      tokensText,
+      costText,
     }
   }
 

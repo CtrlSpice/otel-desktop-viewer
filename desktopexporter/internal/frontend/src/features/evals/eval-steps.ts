@@ -64,6 +64,27 @@ export type EvalStepBodyText = {
   readonly isError: boolean
 }
 
+export type EvalTraceRef = {
+  readonly traceID: string
+  readonly spanID: string | null
+}
+
+export type EvalTraceRecord = {
+  readonly traceID: string | null
+  readonly spanID?: string | null
+}
+
+export function atomicTraceRef(
+  record: EvalTraceRecord | null | undefined
+): EvalTraceRef | null {
+  const traceID = record?.traceID?.trim()
+  if (!traceID) return null
+  return {
+    traceID,
+    spanID: record?.spanID?.trim() || null,
+  }
+}
+
 export function isEvalStepFailed(
   step: Pick<EvalStep, 'hasError' | 'errorMessage'>
 ): boolean {

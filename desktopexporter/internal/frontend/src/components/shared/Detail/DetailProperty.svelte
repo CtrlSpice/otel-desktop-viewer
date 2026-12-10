@@ -15,7 +15,11 @@
   } from '@/state/value-presentation.svelte'
   import { HugeiconsIcon } from '@hugeicons/svelte'
   import { UnfoldLessIcon, UnfoldMoreIcon } from '@hugeicons/core-free-icons'
-  import { attributeValueCopy, structuredValueText } from './detail-value'
+  import {
+    attributeValueCopy,
+    hasFoldableJsonChildren,
+    structuredValueText,
+  } from './detail-value'
 
   let {
     fieldName,
@@ -126,6 +130,12 @@
     shellText !== undefined && valuePresentation.isShell(presentationKey)
   )
 
+  const canFoldStructured = $derived(
+    (nativeContainer !== undefined || structuredText !== undefined) &&
+      !showShell &&
+      hasFoldableJsonChildren(nativeContainer ?? typedValue, structuredText)
+  )
+
   const structuredContentID = $props.id()
   const structuredResetKey = $derived(
     sourceKey ?? typedValue ?? jsonText ?? fieldValue
@@ -190,7 +200,7 @@
           {origin}
         </span>{/if}
     </div>
-    {#if (nativeContainer || structuredText !== undefined) && !showShell}
+    {#if canFoldStructured}
       <div
         class="detail-property__folding"
         role="group"
@@ -377,8 +387,20 @@
   .detail-property__folding {
     @apply ml-auto flex shrink-0 self-start gap-1;
   }
+  .detail-property__folding > :global(.header-icon-button) {
+    @apply size-5;
+  }
   .detail-property__folding + :global(.value-copy) {
-    margin-left: 0;
+    margin-left: -0.25rem;
+  }
+  @media (hover: hover) and (pointer: fine) {
+    .detail-property__folding {
+      opacity: 0;
+    }
+    .detail-property__card:hover .detail-property__folding,
+    .detail-property__card:focus-within .detail-property__folding {
+      opacity: 1;
+    }
   }
   .detail-property__heading {
     min-width: 0;

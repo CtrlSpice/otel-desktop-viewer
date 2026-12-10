@@ -12,6 +12,11 @@ import {
   type EvalSemanticDot,
 } from '../eval-format'
 import {
+  atomicTraceRef,
+  type EvalTraceRecord,
+  type EvalTraceRef,
+} from '../eval-steps'
+import {
   caseDisplayName,
   caseOutcomeDot,
   computeCaseGraderCell,
@@ -56,10 +61,8 @@ export type EvalDetailHeader = {
   readonly badgeText: string
 }
 
-export type EvalTraceRef = {
-  readonly traceID: string
-  readonly spanID: string | null
-}
+export type { EvalTraceRecord, EvalTraceRef }
+export { atomicTraceRef }
 
 export type EvalDetailGraderRow = {
   readonly id: string
@@ -101,23 +104,6 @@ export type EvalCompareMetadataGroup = {
   readonly origin?: string
   readonly sharedValue: AttributeValue | null
   readonly rows: readonly EvalCompareMetadataRow[]
-}
-
-export function atomicTraceRef(
-  record:
-    | {
-        readonly traceID: string | null
-        readonly spanID?: string | null
-      }
-    | null
-    | undefined
-): EvalTraceRef | null {
-  const traceID = record?.traceID?.trim()
-  if (!traceID) return null
-  return {
-    traceID,
-    spanID: record?.spanID?.trim() || null,
-  }
 }
 
 export function resolveEvalSelectionTraceRef(

@@ -189,12 +189,12 @@ describe('eval-step-chart pure helpers', () => {
     expect(costModel.metric).toBe('cost')
     expect(costModel.hasCost).toBe(true)
     expect(costModel.yAxisLabel).toBe('USD')
-    expect(costModel.slots[0]!.bars[0]!.formattedCost).toBe('$0.02')
+    expect(costModel.slots[0]!.bars[0]!.formattedCost).toBe('$0.0200')
     expect(
       buildStepHoverTooltipSummary(costModel, costModel.slots[0]!, false)
     ).toEqual({
       header: 'Step 1 · gpt-5',
-      items: [{ key: 'cost', label: 'cost', valueText: '$0.02' }],
+      items: [{ key: 'cost', label: 'cost', valueText: '$0.0200' }],
     })
   })
 

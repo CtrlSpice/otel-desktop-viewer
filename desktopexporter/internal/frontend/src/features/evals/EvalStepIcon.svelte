@@ -12,10 +12,12 @@
     kind,
     hasError = false,
     color,
+    tintOnError = true,
   }: {
     kind: string | null | undefined
     hasError?: boolean
     color: string
+    tintOnError?: boolean
   } = $props()
 
   let normalized = $derived(normalizeEvalStepKind(kind))
@@ -27,7 +29,7 @@
   role="img"
   aria-label={label}
   data-step-kind={normalized}
-  style:color={hasError ? 'var(--color-error)' : color}
+  style:color={hasError && tintOnError ? 'var(--color-error)' : color}
 >
   {#if normalized === 'model'}
     <HugeiconsIcon

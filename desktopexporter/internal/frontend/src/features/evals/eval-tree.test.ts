@@ -323,12 +323,18 @@ describe('eval-format pure presentation helpers', () => {
     expect(costColumnHeaderLabel({ kind: 'mixed' })).toBe('Cost')
     expect(
       formatEvalCost(0.12, 'USD', { kind: 'single', currency: 'USD' })
-    ).toBe('$0.12')
+    ).toBe('$0.1200')
+    expect(
+      formatEvalCost(0.0081, 'USD', { kind: 'single', currency: 'USD' })
+    ).toBe('$0.0081')
+    expect(formatEvalCost(0, 'USD', { kind: 'single', currency: 'USD' })).toBe(
+      '$0.0000'
+    )
     expect(
       formatEvalCost(0.12, 'EUR', { kind: 'single', currency: 'EUR' })
-    ).toBe('0.12')
-    expect(formatEvalCost(0.12, 'EUR', { kind: 'mixed' })).toBe('0.12 EUR')
-    expect(formatEvalCost(0.12, null, { kind: 'none' })).toBe('0.12')
+    ).toBe('0.1200')
+    expect(formatEvalCost(0.12, 'EUR', { kind: 'mixed' })).toBe('0.1200 EUR')
+    expect(formatEvalCost(0.12, null, { kind: 'none' })).toBe('0.1200')
   })
 
   it('sorts Runs by started, dataset, duration, and pass rate with missing values last', () => {
@@ -642,7 +648,28 @@ describe('eval-tree unified outline tree calculations', () => {
     const repOuter = computeCaseGraderCell(repeatedCase, 'reward', true)
     expect(repOuter.dot).toBe('warn')
     expect(repOuter.valueText).toBe('0.83')
-    expect(repOuter.qualifier).toBe('[2/3 pass]')
+    expect(repOuter.qualifier).toBe('(2/3 pass)')
+
+    const passOnlyRepeatCase = makeCase({
+      id: 'c-rep-pass-only',
+      results: [
+        makeResult({
+          id: 'r-po-1',
+          grades: [makeGrade({ name: 'reward', passed: true, score: null })],
+        }),
+        makeResult({
+          id: 'r-po-2',
+          grades: [makeGrade({ name: 'reward', passed: false, score: null })],
+        }),
+      ],
+    })
+    const passOnlyRepeatCell = computeCaseGraderCell(
+      passOnlyRepeatCase,
+      'reward',
+      true
+    )
+    expect(passOnlyRepeatCell.valueText).toBe('')
+    expect(passOnlyRepeatCell.qualifier).toBe('1/2 pass')
 
     const repChild1 = computeResultGraderCell(
       repeatedCase.results[0],
@@ -782,15 +809,71 @@ describe('eval-tree unified outline tree calculations', () => {
     const mode = resolveRunCurrencyMode(runDetail)
     const catalog = buildEvalColumnCatalog(runDetail, mode)
     expect(catalog.map(c => c.id)).toEqual([
-      'meta:service',
-      'meta:severity',
-      'grader:reward',
       'steps',
+      'grader:reward',
       'duration',
       'tools',
       'tokens',
       'cost',
+      'meta:service',
+      'meta:severity',
     ])
+    expect(catalog.find(c => c.id === 'steps')).toMatchObject({
+      numeric: false,
+      minWidth: 96,
+      defaultWidth: 112,
+    })
+
+    // Expanded step rows keep atomic step traceRef only, never inheriting run/result traceIDs.
+    const tracedRun: EvalRunDetail = {
+      ...runDetail,
+      traceID: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+      spanID: '1111111111111111',
+      cases: [
+        makeCase({
+          id: 'c-step-trace',
+          results: [
+            makeResult({
+              id: 'r-step-trace',
+              traceID: 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb',
+              spanID: '2222222222222222',
+              steps: [
+                makeStep({
+                  id: 's-linked',
+                  ordinal: 0,
+                  kind: 'tool',
+                  name: 'query_logs',
+                  traceID: 'cccccccccccccccccccccccccccccccc',
+                  spanID: '3333333333333333',
+                }),
+                makeStep({
+                  id: 's-unlinked',
+                  ordinal: 1,
+                  kind: 'model',
+                  name: 'reason',
+                  traceID: null,
+                  spanID: 'orphan-span',
+                }),
+              ],
+            }),
+          ],
+        }),
+      ],
+    }
+    const tracedRows = buildEvalTreeRows(tracedRun, tracedRun.cases, new Set())
+    expect(
+      tracedRows.find(r => r.id === 'case:c-step-trace')?.traceRef
+    ).toBeNull()
+    expect(
+      tracedRows.find(r => r.id === 'case:c-step-trace:step:s-linked')?.traceRef
+    ).toEqual({
+      traceID: 'cccccccccccccccccccccccccccccccc',
+      spanID: '3333333333333333',
+    })
+    expect(
+      tracedRows.find(r => r.id === 'case:c-step-trace:step:s-unlinked')
+        ?.traceRef
+    ).toBeNull()
 
     const pickerOpts = columnOptionsForPicker(catalog)
     expect([...new Set(pickerOpts.map(o => o.group))]).toEqual([
@@ -801,13 +884,13 @@ describe('eval-tree unified outline tree calculations', () => {
 
     const totals = computeEvalRunFooterTotals(runDetail, mode)
     expect(totals.caseCount).toBe(5)
-    expect(totals.graderCells['grader:reward'].qualifier).toBe('[1/5 pass]')
+    expect(totals.graderCells['grader:reward'].qualifier).toBe('(1/5 pass)')
     expect(totals.toolsCell).toEqual({
       text: '4',
       hasError: true,
       subtle: false,
     })
-    expect(totals.costText).toBe('$0.72')
+    expect(totals.costText).toBe('$0.7200')
 
     // Stored repeatIndex drives #N repeat labels even when sparse.
     const sparseRepCase = makeCase({
@@ -946,7 +1029,7 @@ describe('eval-tree unified outline tree calculations', () => {
     expect(totals.graderCells['grader:reward']).toMatchObject({
       dot: 'warn',
       valueText: '0.50',
-      qualifier: '[1/2 pass]',
+      qualifier: '(1/2 pass)',
     })
   })
 
@@ -1490,7 +1573,7 @@ describe('eval-tree safety, disambiguation, and colon-encoded keys', () => {
       },
       { kind: 'single', currency: 'USD' }
     )
-    expect(totals.costText).toBe('$0.25')
+    expect(totals.costText).toBe('$0.2500')
     expect(totals.graderCells['grader:accuracy']?.valueText).toBe('0.50')
 
     // Duplicate (name, model) disambiguation preserves unique names while distinguishing collisions cleanly.

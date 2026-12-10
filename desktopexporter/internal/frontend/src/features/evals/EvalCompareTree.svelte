@@ -28,6 +28,7 @@
   import { evalRunDisplayName, formatCompareRunTitle } from './eval-format'
   import StepsBarcode from './StepsBarcode.svelte'
   import EvalStepIcon from './EvalStepIcon.svelte'
+  import StepTraceLink from './StepTraceLink.svelte'
   import {
     findClosestVisibleStepID,
     type EvalStepJumpRequest,
@@ -105,6 +106,8 @@
     pendingTargets?: boolean
     hasActiveSearch?: boolean
     compareErrors?: readonly EvalCompareRunError[]
+    disabledDefaultColumnIDs?: SvelteSet<string>
+    enabledOptionalColumnIDs?: SvelteSet<string>
     onRetryCompareRun?: (runID: string) => void
     onRemoveCompareRun?: (runID: string) => void
     onRequestCaseSteps?: (runID: string, caseID: string) => void
@@ -124,6 +127,8 @@
     pendingTargets = false,
     hasActiveSearch = false,
     compareErrors = [],
+    disabledDefaultColumnIDs: providedDisabledDefaultColumnIDs,
+    enabledOptionalColumnIDs: providedEnabledOptionalColumnIDs,
     onRetryCompareRun,
     onRemoveCompareRun,
     onRequestCaseSteps,
@@ -177,8 +182,14 @@
   const collapsedStepKeys = new SvelteSet<string>()
   const selectedOutcomes = new SvelteSet<EvalCompareOutcomeCategory>()
   const draftOutcomes = new SvelteSet<EvalCompareOutcomeCategory>()
-  const disabledDefaultColumnIDs = new SvelteSet<string>()
-  const enabledOptionalColumnIDs = new SvelteSet<string>()
+  const localDisabledDefaultColumnIDs = new SvelteSet<string>()
+  const localEnabledOptionalColumnIDs = new SvelteSet<string>()
+  let disabledDefaultColumnIDs = $derived(
+    providedDisabledDefaultColumnIDs ?? localDisabledDefaultColumnIDs
+  )
+  let enabledOptionalColumnIDs = $derived(
+    providedEnabledOptionalColumnIDs ?? localEnabledOptionalColumnIDs
+  )
 
   let model = $derived(buildEvalComparison(baseRun, targetRuns))
   let catalog = $derived(buildEvalCompareColumnCatalog(model))
@@ -203,21 +214,6 @@
     const selected = new Set(activeColumnIDs)
     return catalog.filter(col => selected.has(col.id))
   })
-
-  let resizableColumns = $derived<ResizableTableColumn[]>([
-    {
-      id: 'case',
-      label: 'Test case',
-      min: 184,
-      width: 240,
-    },
-    ...activeColumns.map(col => ({
-      id: col.id,
-      label: col.label,
-      min: col.minWidth,
-      width: col.defaultWidth,
-    })),
-  ])
 
   let effectiveSort = $derived.by<EvalCompareSort>(() => {
     if (userSort !== null) {
@@ -270,18 +266,27 @@
 
   let rowAriaMeta = $derived(computeTreeAriaPositions(rows))
 
-  let anyCaseHasChildren = $derived(
-    rows.some(row => row.depth === 0 && row.tree.childrenCount > 0)
+  let maxVisibleDepth = $derived(
+    Math.min(
+      8,
+      rows.reduce((max, row) => Math.max(max, row.depth), 0)
+    )
   )
-
-  let countDigits = $derived(
-    String(
-      rows.reduce(
-        (maximum, row) => Math.max(maximum, row.tree.childrenCount),
-        1
-      )
-    ).length
-  )
+  let treeColMin = $derived(Math.max(188, (maxVisibleDepth + 1) * 22 + 136))
+  let resizableColumns = $derived<ResizableTableColumn[]>([
+    {
+      id: 'case',
+      label: 'Test case',
+      min: treeColMin,
+      width: Math.max(248, treeColMin),
+    },
+    ...activeColumns.map(col => ({
+      id: col.id,
+      label: col.label,
+      min: col.minWidth,
+      width: col.defaultWidth,
+    })),
+  ])
 
   let expandableCaseKeys = $derived(
     expandableCompareCaseKeys(model, sortedVisibleCases)
@@ -451,6 +456,8 @@
   })
 
   function handleColumnsChange(nextIDs: string[]) {
+    const previousActive = new Set(activeColumnIDs)
+    const addedID = nextIDs.find(id => !previousActive.has(id))
     const chosen = new Set(nextIDs)
     for (const col of catalog) {
       if (!isDefaultColumn(col)) {
@@ -461,6 +468,21 @@
       } else {
         disabledDefaultColumnIDs.add(col.id)
       }
+    }
+    if (addedID) {
+      void tick().then(() => {
+        const scrollEl = hostEl?.querySelector<HTMLElement>(
+          '.resizable-table__scroll'
+        )
+        const th = hostEl?.querySelector<HTMLElement>(
+          `th[data-col-id="${escapeForSelector(addedID)}"]`
+        )
+        if (!scrollEl || !th) return
+        const rightEdge = th.offsetLeft + th.offsetWidth
+        if (rightEdge > scrollEl.scrollLeft + scrollEl.clientWidth) {
+          scrollEl.scrollLeft = Math.max(0, rightEdge - scrollEl.clientWidth)
+        }
+      })
     }
   }
 
@@ -698,10 +720,15 @@
 
 {#snippet renderGraderContent(
   cell: EvalGraderCell | undefined,
-  isChild: boolean
+  isChild: boolean,
+  isFail: boolean = false
 )}
   {#if cell && (cell.valueText || cell.qualifier)}
-    <span class="eval-grader-cell" class:eval-grader-cell--child={isChild}>
+    <span
+      class="eval-grader-cell"
+      class:eval-grader-cell--child={isChild && !isFail}
+      class:eval-grader-cell--fail={isFail}
+    >
       {cell.valueText}{#if cell.qualifier}<span class="eval-grader-cell__qual">
           {cell.valueText ? ` ${cell.qualifier}` : cell.qualifier}
         </span>{/if}
@@ -709,14 +736,7 @@
   {/if}
 {/snippet}
 
-<div
-  bind:this={hostEl}
-  class="eval-compare-tree"
-  class:eval-compare-tree--has-branches={anyCaseHasChildren}
-  style:--tree-count-width={countDigits > 1
-    ? `max(var(--waterfall-gutter-col), calc(${countDigits + 2}ch + 0.5rem))`
-    : undefined}
->
+<div bind:this={hostEl} class="eval-compare-tree">
   <PaneHeader
     pill
     mode="title"
@@ -914,17 +934,20 @@
   {:else}
     <ResizableTable
       columns={resizableColumns}
-      storageKey="eval-compare-tree:widths"
+      storageKey="eval-compare-tree:widths:v10"
       caption="Evaluation run comparison"
+      pinnedCount={1}
       fillColumn="case"
       selectable
       tableRole="treegrid"
     >
-      {#snippet header()}
+      {#snippet header(layout)}
         <tr>
           <th
             scope="col"
             class="table-cell eval-compare-tree__first-head"
+            class:table-cell--pinned={layout.pinned.case !== undefined}
+            style:left="{layout.pinned.case}px"
             aria-sort={effectiveSort.key === 'name'
               ? effectiveSort.direction === 'asc'
                 ? 'ascending'
@@ -945,6 +968,7 @@
           {#each activeColumns as col (col.id)}
             <th
               scope="col"
+              data-col-id={col.id}
               class="table-cell"
               class:text-right={col.numeric}
               aria-sort={effectiveSort.key === col.id
@@ -972,29 +996,32 @@
         </tr>
       {/snippet}
 
-      {#snippet children()}
+      {#snippet children(layout)}
         {#each rows as row, rowIdx (row.id)}
           {@const ariaMeta = rowAriaMeta[rowIdx]}
           {@const isFailedRow = row.dot === 'fail' || row.hasError}
-          {@const dotColor = isFailedRow
-            ? 'var(--color-error)'
-            : row.kind === 'case'
-              ? row.dot === 'pass'
-                ? 'var(--eval-pass-color)'
-                : 'var(--color-muted)'
+          {@const dotColor =
+            row.kind === 'case'
+              ? isFailedRow
+                ? 'var(--color-error)'
+                : row.dot === 'pass'
+                  ? 'var(--eval-pass-color)'
+                  : 'var(--color-muted)'
               : evalTreeRowDotColor(row)}
           {@const stepRunColor =
             (row.runID ? runColors.get(row.runID) : undefined) ??
-            (isFailedRow ? undefined : row.customDotColor) ??
+            (row.kind === 'run' ? row.customDotColor : undefined) ??
             (row.runID
               ? defaultEvalRunColor(row.runID, themeSignal.value)
               : 'var(--color-primary)')}
-          {#snippet stepNode()}
-            <EvalStepIcon
-              kind={row.stepKind}
-              hasError={row.hasError}
-              color={stepRunColor}
-            />
+          {#snippet stepTraceTrailing()}
+            {#if row.kind === 'step' && row.traceRef !== null}
+              <StepTraceLink
+                variant="icon"
+                traceID={row.traceRef.traceID}
+                spanID={row.traceRef.spanID}
+              />
+            {/if}
           {/snippet}
           <tr
             class="table-row item-state"
@@ -1016,22 +1043,24 @@
             }}
             onkeydown={event => handleRowKeydown(event, row)}
           >
-            <td class="table-cell eval-compare-tree__tree-cell">
+            <td
+              class="table-cell eval-compare-tree__tree-cell"
+              class:table-cell--pinned={layout.pinned.case !== undefined}
+              style:left="{layout.pinned.case}px"
+            >
               <TreeRowIdentity
                 name={row.kind === 'run'
                   ? formatCompareRunTitle(row.label, row.modelLabel, row.isBase)
                   : row.label}
                 depth={row.depth}
                 tree={row.tree}
-                color={row.kind === 'run'
-                  ? isFailedRow
-                    ? 'var(--color-error)'
-                    : stepRunColor
-                  : dotColor}
-                node={row.kind === 'step' ? stepNode : undefined}
+                color={row.kind === 'run' ? stepRunColor : dotColor}
                 subtreeCollapsed={row.subtreeCollapsed}
                 toggleLabel={toggleLabelForRow(row)}
                 onToggle={row.toggleKey ? () => toggleNode(row) : undefined}
+                trailing={row.kind === 'step' && row.traceRef !== null
+                  ? stepTraceTrailing
+                  : undefined}
                 titleClass="flex min-w-0 items-center overflow-hidden"
               >
                 <span class="flex min-w-0 flex-1 items-center overflow-hidden">
@@ -1043,6 +1072,16 @@
                   >
                     {row.label}
                   </span>
+                  {#if row.kind === 'step'}
+                    <span class="ml-1.5 inline-flex shrink-0 items-center">
+                      <EvalStepIcon
+                        kind={row.stepKind}
+                        hasError={row.hasError}
+                        color="var(--color-muted)"
+                        tintOnError={false}
+                      />
+                    </span>
+                  {/if}
                   {#if row.modelLabel}
                     <span class="ml-1.5 eval-compare-tree__model">
                       · {row.modelLabel}
@@ -1067,14 +1106,21 @@
 
             {#each activeColumns as col (col.id)}
               {#if col.kind === 'grader'}
+                {@const graderCell = row.graderCells.get(col.id)}
+                {@const isImprovedCaseCell =
+                  graderCell !== undefined &&
+                  'status' in graderCell &&
+                  graderCell.status === 'improved'}
                 <td class="table-cell truncate text-right tabular-nums">
                   {@render renderGraderContent(
-                    row.graderCells.get(col.id),
-                    row.depth > 0
+                    graderCell,
+                    row.depth > 0,
+                    (graderCell?.dot === 'fail' && !isImprovedCaseCell) ||
+                      (row.kind === 'run' && row.hasError)
                   )}
                 </td>
               {:else if col.kind === 'steps'}
-                <td class="table-cell text-right tabular-nums">
+                <td class="table-cell text-left tabular-nums">
                   {#if row.stepsBar}
                     {@const bar = row.stepsBar}
                     <StepsBarcode
@@ -1083,7 +1129,7 @@
                       maxSteps={bar.maxSteps}
                       steps={bar.steps}
                       runColor={runColors.get(bar.runID) ??
-                        (isFailedRow ? undefined : row.customDotColor) ??
+                        row.customDotColor ??
                         defaultEvalRunColor(bar.runID, themeSignal.value)}
                       groupLabel={`Steps for ${row.label}`}
                       onSelectSlot={slot => {
@@ -1148,7 +1194,7 @@
         {/each}
       {/snippet}
 
-      {#snippet footer()}
+      {#snippet footer(layout)}
         <tr
           class="eval-compare-tree__totals"
           aria-label="Totals for shown test cases"
@@ -1156,6 +1202,8 @@
           <th
             scope="row"
             class="table-cell eval-compare-tree__first-head text-left font-normal text-base-content"
+            class:table-cell--pinned={layout.pinned.case !== undefined}
+            style:left="{layout.pinned.case}px"
           >
             Total
             <span class="ml-1 tabular-nums text-subtle">
@@ -1173,19 +1221,31 @@
             {:else if col.kind === 'steps'}
               <td class="table-cell"></td>
             {:else if col.kind === 'duration'}
-              <td class="table-cell text-right tabular-nums">
+              <td
+                class="table-cell truncate text-right tabular-nums"
+                title={totals.durationText || undefined}
+              >
                 {totals.durationText}
               </td>
             {:else if col.kind === 'tools'}
-              <td class="table-cell text-right tabular-nums">
+              <td
+                class="table-cell truncate text-right tabular-nums"
+                title={totals.toolsText || undefined}
+              >
                 {totals.toolsText}
               </td>
             {:else if col.kind === 'tokens'}
-              <td class="table-cell text-right tabular-nums">
+              <td
+                class="table-cell truncate text-right tabular-nums"
+                title={totals.tokensText || undefined}
+              >
                 {totals.tokensText}
               </td>
             {:else if col.kind === 'cost'}
-              <td class="table-cell text-right tabular-nums">
+              <td
+                class="table-cell truncate text-right tabular-nums"
+                title={totals.costText || undefined}
+              >
                 {totals.costText}
               </td>
             {:else}
@@ -1203,19 +1263,10 @@
 
   .eval-compare-tree {
     @apply flex h-full min-h-0 min-w-0 flex-1 flex-col overflow-hidden bg-base-100;
-    --waterfall-gutter-col: 14px;
-    --waterfall-gutter-tail: 2px;
-    --tree-count-width: 18px;
-  }
-
-  .eval-compare-tree :global(.table-cell),
-  .eval-compare-tree :global(.tree-row-identity__title),
-  .eval-compare-tree :global(.table-sort) {
-    font-size: 0.75rem;
   }
 
   .eval-compare-tree :global(.table-cell) {
-    padding-inline: 0.25rem;
+    padding-inline: 0.5rem;
   }
 
   .eval-compare-tree__empty {
@@ -1232,20 +1283,13 @@
 
   .eval-compare-tree__tree-cell {
     padding-block: 0;
-    padding-inline: 0.25rem;
+    padding-inline: 0.5rem;
   }
 
   .eval-compare-tree__first-head {
     padding-left: calc(
-      0.25rem + var(--waterfall-gutter-col) + var(--waterfall-gutter-tail) +
+      0.5rem + var(--waterfall-gutter-col) + var(--waterfall-gutter-tail) +
         0.25rem
-    );
-  }
-
-  .eval-compare-tree--has-branches .eval-compare-tree__first-head {
-    padding-left: calc(
-      0.25rem + var(--tree-count-width) + var(--waterfall-gutter-col) +
-        var(--waterfall-gutter-tail) + 0.25rem
     );
   }
 
@@ -1293,6 +1337,11 @@
   .eval-grader-cell--child .eval-grader-cell__qual,
   .eval-cell--subtle {
     color: var(--color-subtle);
+  }
+
+  .eval-grader-cell--fail,
+  .eval-grader-cell--fail .eval-grader-cell__qual {
+    color: var(--color-error);
   }
 
   .eval-qualifier--error {
