@@ -34,6 +34,16 @@ func registerEvalRPCSchemas(schemas map[string]any) {
 	sourceEnum := map[string]any{"type": "string", "enum": []string{"stored", "computed", "none"}}
 	repeatScopeEnum := map[string]any{"type": "string", "enum": []string{"summary", "single", "uniform", "partial", "none"}}
 
+	schemas["EvalTagFacet"] = rpcRecord(map[string]any{
+		"tag":   text,
+		"count": integer,
+	})
+	schemas["EvalStoredFacet"] = rpcRecord(map[string]any{
+		"key":   text,
+		"value": text,
+		"count": integer,
+	})
+
 	runSummaryFields := map[string]any{
 		"id":                  text,
 		"evaluation":          text,
@@ -85,6 +95,10 @@ func registerEvalRPCSchemas(schemas map[string]any) {
 		"toolCallCount":       integer,
 		"hasToolError":        boolean,
 		"summaryGrades":       rpcArray(rpcSchemaRef("EvalGrade")),
+		"localTags":           rpcArray(text),
+		"localNote":           nullableText,
+		"taggedCaseCount":     integer,
+		"availableLocalTags":  rpcArray(rpcSchemaRef("EvalTagFacet")),
 	}
 	schemas["EvalRunSummary"] = rpcRecord(runSummaryFields)
 	schemas["EvalRunSummaries"] = rpcArray(rpcSchemaRef("EvalRunSummary"))
@@ -109,6 +123,9 @@ func registerEvalRPCSchemas(schemas map[string]any) {
 		"toolCallCount": integer,
 		"hasToolError":  boolean,
 		"matched":       boolean,
+		"compareKey":    text,
+		"localTags":     rpcArray(text),
+		"localNote":     nullableText,
 	})
 	schemas["EvalViewResult"] = rpcRecord(map[string]any{
 		"id":                text,
@@ -171,6 +188,8 @@ func registerEvalRPCSchemas(schemas map[string]any) {
 		"results":          rpcArray(rpcSchemaRef("EvalViewResult")),
 		"grades":           rpcArray(rpcSchemaRef("EvalViewGrade")),
 		"steps":            rpcArray(rpcSchemaRef("EvalViewStep")),
+		"storedFacets":     rpcArray(rpcSchemaRef("EvalStoredFacet")),
+		"localTagFacets":   rpcArray(rpcSchemaRef("EvalTagFacet")),
 	})
 
 	schemas["EvalCaseDetail"] = rpcRecord(map[string]any{
@@ -182,6 +201,9 @@ func registerEvalRPCSchemas(schemas map[string]any) {
 			"input":        nullableValue,
 			"target":       nullableValue,
 			"metadata":     nullableValue,
+			"compareKey":   text,
+			"localTags":    rpcArray(text),
+			"localNote":    nullableText,
 		}),
 		"runs": rpcArray(rpcRecord(map[string]any{
 			"runID":             text,
@@ -465,6 +487,39 @@ func registerEvalRPCSchemas(schemas map[string]any) {
 		"matches":            rpcArray(rpcSchemaRef("EvalStepErrorMatch")),
 	})
 
+	scopeEnum := map[string]any{"type": "string", "enum": []string{"experiment", "case"}}
+	schemas["EvalAddTagResult"] = rpcRecord(map[string]any{
+		"scopeKind":  scopeEnum,
+		"evaluation": text,
+		"scopeKey":   text,
+		"tags":       rpcArray(text),
+		"tag":        text,
+		"updatedAt":  integer,
+	})
+	schemas["EvalRemoveTagResult"] = rpcRecord(map[string]any{
+		"scopeKind":  scopeEnum,
+		"evaluation": text,
+		"scopeKey":   text,
+		"tags":       rpcArray(text),
+		"updatedAt":  integer,
+	})
+	schemas["EvalSetNoteResult"] = rpcRecord(map[string]any{
+		"scopeKind":  scopeEnum,
+		"evaluation": text,
+		"scopeKey":   text,
+		"note":       text,
+		"updatedAt":  integer,
+	})
+	schemas["EvalTagSummary"] = rpcRecord(map[string]any{
+		"tag":        text,
+		"scopeKind":  scopeEnum,
+		"count":      integer,
+		"lastUsedAt": integer,
+	})
+	schemas["EvalTagListResult"] = rpcRecord(map[string]any{
+		"tags": rpcArray(rpcSchemaRef("EvalTagSummary")),
+	})
+
 	if statsSchema, ok := schemas["Stats"].(map[string]any); ok {
 		if props, ok := statsSchema["properties"].(map[string]any); ok {
 			props["evals"] = rpcObject(map[string]any{
@@ -544,6 +599,34 @@ func evalRPCSpecs() []rpcMethodSpec {
 			required:    0,
 		},
 		{
+			name:        "addEvalTag",
+			result:      "EvalAddTagResult",
+			summary:     "Attach a normalized local tag to an evaluation run or case.",
+			description: "Normalizes internal and surrounding whitespace, lowercases the tag, and stores it in eval_tags keyed by (scopeKind, evaluation, scopeKey).",
+			required:    4,
+		},
+		{
+			name:        "removeEvalTag",
+			result:      "EvalRemoveTagResult",
+			summary:     "Remove a local tag from an evaluation run or case.",
+			description: "Deletes the normalized tag from eval_tags for the specified target and returns the remaining sorted tags.",
+			required:    4,
+		},
+		{
+			name:        "setEvalNote",
+			result:      "EvalSetNoteResult",
+			summary:     "Set or clear a short local triage note on an evaluation run or case.",
+			description: "Trims surrounding whitespace and enforces a 2000-rune limit. Saving an empty string removes the stored row from eval_notes.",
+			required:    4,
+		},
+		{
+			name:        "listEvalTags",
+			result:      "EvalTagListResult",
+			summary:     "List local evaluation tags and their usage counts.",
+			description: "Returns distinct local tags across runs and cases with target counts and last-used timestamps, optionally filtered to one evaluation.",
+			required:    0,
+		},
+		{
 			name:        "deleteEvalRun",
 			result:      "EvalDeleteResult",
 			summary:     "Delete one stored evaluation run and its search catalogue entries.",
@@ -605,6 +688,19 @@ func evalRPCParamDescriptor(spec rpcMethodSpec, name string) (map[string]any, st
 		if spec.name == "searchEvalRunSummaries" {
 			return rpcSchemaRef("Sort"), "Sort matching runs before applying limit.", true
 		}
+	case "scopeKind":
+		return map[string]any{"type": "string", "enum": []string{"experiment", "case"}}, "Annotation target scope kind ('experiment' or 'case').", true
+	case "evaluation":
+		if spec.name == "listEvalTags" {
+			return map[string]any{"type": "string"}, "Optional evaluation name filter. Omit or pass empty string for all evaluations.", true
+		}
+		return map[string]any{"type": []string{"string", "null"}}, "Evaluation name for 'case' scope (empty string or null for 'experiment' scope).", true
+	case "scopeKey":
+		return map[string]any{"type": "string", "minLength": 1}, "Experiment UUID for 'experiment' scope, or compareKey for 'case' scope.", true
+	case "tag":
+		return map[string]any{"type": "string", "minLength": 1, "maxLength": 48}, "Local tag label (normalized to lowercase, 1 to 48 runes, no control characters).", true
+	case "note":
+		return map[string]any{"type": "string", "maxLength": 2000}, "Short local triage note (up to 2000 runes after trimming; empty string clears the note).", true
 	}
 	return nil, "", false
 }
@@ -655,6 +751,18 @@ func appendEvalRPCErrors(spec rpcMethodSpec, paramNames []string, methodErrors [
 		methodErrors = append(methodErrors,
 			map[string]any{"code": rpc.ErrCodeEvalRunNotFound, "message": "Evaluation run not found"},
 			map[string]any{"code": rpc.ErrCodeInvalidQuery, "message": "Invalid query"},
+		)
+	case "addEvalTag", "removeEvalTag":
+		methodErrors = append(methodErrors,
+			map[string]any{"code": rpc.ErrCodeInvalidEvalAnnotationScope, "message": "Invalid evaluation annotation scope"},
+			map[string]any{"code": rpc.ErrCodeInvalidEvalTag, "message": "Invalid evaluation tag"},
+			map[string]any{"code": rpc.ErrCodeEvalAnnotationTargetNotFound, "message": "Evaluation annotation target not found"},
+		)
+	case "setEvalNote":
+		methodErrors = append(methodErrors,
+			map[string]any{"code": rpc.ErrCodeInvalidEvalAnnotationScope, "message": "Invalid evaluation annotation scope"},
+			map[string]any{"code": rpc.ErrCodeEvalNoteTooLong, "message": "Evaluation note exceeds maximum length"},
+			map[string]any{"code": rpc.ErrCodeEvalAnnotationTargetNotFound, "message": "Evaluation annotation target not found"},
 		)
 	}
 	return methodErrors
@@ -710,6 +818,11 @@ func evalRPCExamples(method string) []map[string]any {
 			"toolFacets":         []any{},
 			"errorPatterns":      []any{},
 			"matches":            []any{},
+		}
+	case "listEvalTags":
+		params = []map[string]any{}
+		result = map[string]any{
+			"tags": []any{},
 		}
 	default:
 		return nil

@@ -104,6 +104,8 @@ func rewindEvalStepsToV29(t *testing.T, db *sql.DB) {
 		drop view if exists eval_results;
 		drop view if exists eval_cases;
 		drop view if exists eval_experiments;
+		drop table if exists eval_notes;
+		drop table if exists eval_tags;
 		drop table if exists eval_step_payloads;
 		drop table if exists eval_step_rows;
 
@@ -266,6 +268,8 @@ func TestMigration028UpgradesBaselineStore(t *testing.T) {
 		drop view if exists eval_results;
 		drop view if exists eval_cases;
 		drop view if exists eval_experiments;
+		drop table if exists eval_notes;
+		drop table if exists eval_tags;
 		drop table if exists eval_step_payloads;
 		drop table if exists eval_step_rows;
 		drop table if exists eval_records;
@@ -423,6 +427,8 @@ func TestMigration028UpgradesBaselineStore(t *testing.T) {
 	for _, query := range []string{
 		`select to_json(list(struct_pack(t:=table_name, c:=column_name, ty:=data_type, n:=is_nullable, d:=column_default)
 			order by table_name, column_index))::varchar from duckdb_columns() where schema_name = 'main'`,
+		`select to_json(list(struct_pack(t:=table_name, ty:=constraint_type, text:=constraint_text)
+			order by table_name, constraint_index))::varchar from duckdb_constraints() where schema_name = 'main'`,
 		`select to_json(list(struct_pack(v:=view_name, s:=sql) order by view_name))::varchar
 			from duckdb_views() where schema_name = 'main' and not internal and view_name not like 'eval_%'`,
 		`select to_json(list(sql order by index_name))::varchar from duckdb_indexes() where schema_name = 'main'`,
@@ -740,6 +746,8 @@ func TestMigration029FlattensMetricPointsAndPreservesOTLP(t *testing.T) {
 	for _, query := range []string{
 		`select to_json(list(struct_pack(t:=table_name, c:=column_name, ty:=data_type, n:=is_nullable, d:=column_default)
 			order by table_name, column_index))::varchar from duckdb_columns() where schema_name = 'main'`,
+		`select to_json(list(struct_pack(t:=table_name, ty:=constraint_type, text:=constraint_text)
+			order by table_name, constraint_index))::varchar from duckdb_constraints() where schema_name = 'main'`,
 		`select to_json(list(struct_pack(v:=view_name, s:=sql) order by view_name))::varchar
 			from duckdb_views() where schema_name = 'main' and not internal and view_name not like 'eval_%'`,
 		`select to_json(list(sql order by index_name))::varchar from duckdb_indexes() where schema_name = 'main'`,
@@ -878,6 +886,13 @@ func TestMigration030SplitsEvalStepsAndBuildsTokenSearch(t *testing.T) {
 	require.NoError(t, db.Close())
 
 	// Upgrade v29 -> v30.
+	var preAnnotationTables int
+	preCheckDB := openMigrationDB(t, path)
+	require.NoError(t, preCheckDB.QueryRow(`select count(*) from duckdb_tables()
+		where schema_name = 'main' and table_name in ('eval_tags', 'eval_notes')`).Scan(&preAnnotationTables))
+	require.Zero(t, preAnnotationTables)
+	require.NoError(t, preCheckDB.Close())
+
 	upgraded := newFileStore(t, path)
 	require.Equal(t, SchemaOK, upgraded.SchemaCompatibility())
 
@@ -885,6 +900,11 @@ func TestMigration030SplitsEvalStepsAndBuildsTokenSearch(t *testing.T) {
 		var version int
 		require.NoError(t, db.QueryRow(schema.ReadVersionQuery).Scan(&version))
 		require.Equal(t, 30, version)
+
+		var annotationTables int
+		require.NoError(t, db.QueryRow(`select count(*) from duckdb_tables()
+			where schema_name = 'main' and table_name in ('eval_tags', 'eval_notes')`).Scan(&annotationTables))
+		require.Equal(t, 2, annotationTables)
 
 		// Verify split eval_step_rows + eval_step_payloads preserved only winning result steps.
 		var rowCount, payloadCount int
@@ -1001,6 +1021,8 @@ func TestMigration030SplitsEvalStepsAndBuildsTokenSearch(t *testing.T) {
 	for _, query := range []string{
 		`select to_json(list(struct_pack(t:=table_name, c:=column_name, ty:=data_type, n:=is_nullable, d:=column_default)
 			order by table_name, column_index))::varchar from duckdb_columns() where schema_name = 'main'`,
+		`select to_json(list(struct_pack(t:=table_name, ty:=constraint_type, text:=constraint_text)
+			order by table_name, constraint_index))::varchar from duckdb_constraints() where schema_name = 'main'`,
 		`select to_json(list(struct_pack(v:=view_name, s:=sql) order by view_name))::varchar
 			from duckdb_views() where schema_name = 'main' and not internal and view_name not like 'eval_%'`,
 		`select to_json(list(sql order by index_name))::varchar from duckdb_indexes() where schema_name = 'main'`,

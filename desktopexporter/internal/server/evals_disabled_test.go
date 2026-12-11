@@ -46,7 +46,15 @@ func TestPublicBuildHasNoEvalsRoutes(t *testing.T) {
 	openAPI := apidoc.OpenAPIDocument()
 	dataMethodParam := openAPI["paths"].(map[string]any)["/api/data/{method}"].(map[string]any)["post"].(map[string]any)["parameters"].([]any)[0].(map[string]any)
 	enumMethods := dataMethodParam["schema"].(map[string]any)["enum"].([]string)
-	for _, method := range []string{"getEvalDatasetOverview", "getEvalDatasetCaseOutcomes", "getEvalStepErrorFacets"} {
+	for _, method := range []string{
+		"getEvalDatasetOverview",
+		"getEvalDatasetCaseOutcomes",
+		"getEvalStepErrorFacets",
+		"addEvalTag",
+		"removeEvalTag",
+		"setEvalNote",
+		"listEvalTags",
+	} {
 		require.NotContains(t, enumMethods, method)
 		arrowResp := httptest.NewRecorder()
 		s.server.Handler.ServeHTTP(arrowResp, httptest.NewRequest(http.MethodPost, "/api/data/"+method, bytes.NewBufferString(`{}`)))

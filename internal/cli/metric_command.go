@@ -4,25 +4,45 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
+	"strconv"
+	"strings"
 
 	"github.com/spf13/cobra"
 )
 
+func parseMetricQuantiles(raw string) ([]float64, error) {
+	parts := strings.Split(raw, ",")
+	quantiles := make([]float64, 0, len(parts))
+	for _, part := range parts {
+		trimmed := strings.TrimSpace(part)
+		if trimmed == "" {
+			return nil, fmt.Errorf("--quantiles values must be comma-separated numbers between 0 and 1")
+		}
+		q, err := strconv.ParseFloat(trimmed, 64)
+		if err != nil || math.IsNaN(q) || math.IsInf(q, 0) || q < 0 || q > 1 {
+			return nil, fmt.Errorf("invalid quantile %q: must be between 0 and 1", trimmed)
+		}
+		quantiles = append(quantiles, q)
+	}
+	return quantiles, nil
+}
+
 func newMetricCommand(client *http.Client) *cobra.Command {
-	var endpoint, seriesRef, start, end string
-	var jsonOutput bool
+	var endpoint, seriesRef, start, end, quantilesRaw string
+	var view, aggregate, jsonOutput bool
+	var buckets int64
 	cmd := &cobra.Command{
 		Use:   "metric <metric-ref>",
-		Short: "📈 Inspect one Metric or its series datapoints",
+		Short: "📈 Inspect one Metric, its series datapoints, or computed views",
 		Long: "📈 Inspect a Metric descriptor, metadata, resource, scope and series catalogue. " +
-			"Use metricRef from metrics. Select --series to retrieve its exact retained datapoints, optionally bounded by --start/--end. " +
-			"Unspecified bounds include all retained times; all selected datapoints are returned. " +
-			"metricRef, seriesRef and datapointRef are viewer-generated database references. " +
-			"Catalogue counts and first/last timestamps are computed from stored datapoints. " +
-			"--json preserves the detail response: 64-bit integers and nanosecond timestamps use decimal strings; doubles use JSON numbers or IEEE-754 bit strings for special values and negative zero.",
+			"Use metricRef from metrics. Select --series to retrieve exact retained datapoints, or --view/--aggregate for computed rates, stats, and histogram quantiles, optionally bounded by --start/--end. " +
+			"Unspecified bounds include all retained times; --view and --aggregate default to 1 whole-window bucket unless --buckets is set. " +
+			"--json preserves the raw RPC response.",
 		Example: "  otel-desktop-viewer metric 018f0000-0000-7000-8000-000000000001\n" +
-			"  otel-desktop-viewer metric 018f0000-0000-7000-8000-000000000001 --series 018f0000-0000-7000-8000-000000000002 --start 2026-10-07T08:00:00Z --end 2026-10-07T09:00:00Z --json",
+			"  otel-desktop-viewer metric 018f0000-0000-7000-8000-000000000001 --series 018f0000-0000-7000-8000-000000000002 --start 2026-10-07T08:00:00Z --end 2026-10-07T09:00:00Z --json\n" +
+			"  otel-desktop-viewer metric 018f0000-0000-7000-8000-000000000001 --view --quantiles 0.5,0.95",
 		Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			cmd.SilenceUsage, cmd.SilenceErrors = true, true
@@ -30,17 +50,41 @@ func newMetricCommand(client *http.Client) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			if seriesRef == "" && (cmd.Flags().Changed("series") || cmd.Flags().Changed("start") || cmd.Flags().Changed("end")) {
-				return fmt.Errorf("--start and --end require a nonempty --series reference")
+			if view && aggregate {
+				return fmt.Errorf("cannot combine --view and --aggregate")
 			}
-			method := "getMetric"
-			params := map[string]any{"metricRef": ref}
-			if seriesRef != "" {
-				series, err := normalizeDetailRef(seriesRef, "series")
+			viewMode := view || aggregate
+			if buckets < 0 {
+				return fmt.Errorf("--buckets must be non-negative")
+			}
+			if !viewMode && (cmd.Flags().Changed("quantiles") || cmd.Flags().Changed("buckets")) {
+				return fmt.Errorf("--quantiles and --buckets require --view or --aggregate")
+			}
+			if cmd.Flags().Changed("series") && seriesRef == "" {
+				return fmt.Errorf("--series requires a nonempty series reference")
+			}
+			if seriesRef == "" && !viewMode && (cmd.Flags().Changed("start") || cmd.Flags().Changed("end")) {
+				return fmt.Errorf("--start and --end require --series, --view, or --aggregate")
+			}
+
+			var quantiles []float64
+			if cmd.Flags().Changed("quantiles") {
+				quantiles, err = parseMetricQuantiles(quantilesRaw)
 				if err != nil {
 					return err
 				}
-				bounds := map[string]*uint64{"start": nil, "end": nil}
+			}
+
+			var normalizedSeries string
+			if seriesRef != "" {
+				normalizedSeries, err = normalizeDetailRef(seriesRef, "series")
+				if err != nil {
+					return err
+				}
+			}
+
+			bounds := map[string]*uint64{"start": nil, "end": nil}
+			if seriesRef != "" || viewMode {
 				for _, bound := range []struct{ flag, value string }{{"start", start}, {"end", end}} {
 					if cmd.Flags().Changed(bound.flag) {
 						value, err := parseTelemetryTime(bound.value, "--"+bound.flag)
@@ -53,8 +97,41 @@ func newMetricCommand(client *http.Client) *cobra.Command {
 				if bounds["start"] != nil && bounds["end"] != nil && *bounds["start"] > *bounds["end"] {
 					return fmt.Errorf("--start must not be after --end")
 				}
+			}
+
+			method := "getMetric"
+			params := map[string]any{"metricRef": ref}
+			if viewMode {
+				if aggregate {
+					method = "getMetricAggregateView"
+				} else {
+					method = "getMetricView"
+					params["sparklineBuckets"] = "0"
+				}
+				for _, flag := range []string{"start", "end"} {
+					params[flag+"Time"] = nil
+					if bounds[flag] != nil {
+						params[flag+"Time"] = telemetryDecimalString(*bounds[flag])
+					}
+				}
+				effectiveBuckets := buckets
+				if effectiveBuckets == 0 {
+					effectiveBuckets = 1
+				}
+				bucketText := strconv.FormatInt(effectiveBuckets, 10)
+				params["targetBuckets"] = bucketText
+				params["viewBuckets"] = bucketText
+				params["tzOffsetNs"] = "0"
+				if normalizedSeries != "" {
+					params["seriesRefs"] = []string{normalizedSeries}
+					params["selectedSeriesRefs"] = []string{normalizedSeries}
+				}
+				if len(quantiles) > 0 {
+					params["quantiles"] = quantiles
+				}
+			} else if normalizedSeries != "" {
 				method = "getMetricSeries"
-				params["seriesRef"] = series
+				params["seriesRef"] = normalizedSeries
 				for _, flag := range []string{"start", "end"} {
 					params[flag+"Time"] = nil
 					if bounds[flag] != nil {
@@ -62,6 +139,7 @@ func newMetricCommand(client *http.Client) *cobra.Command {
 					}
 				}
 			}
+
 			raw, err := requestViewerRPC(cmd.Context(), client, resolveCommandEndpoint(cmd, endpoint), method, params)
 			if err != nil {
 				return err
@@ -70,7 +148,15 @@ func newMetricCommand(client *http.Client) *cobra.Command {
 				_, err = fmt.Fprintln(cmd.OutOrStdout(), string(raw))
 				return err
 			}
-			formatted, err := formatMetricDetail(raw, seriesRef != "")
+			var formatted string
+			switch method {
+			case "getMetricView":
+				formatted, err = formatMetricViewResult(raw)
+			case "getMetricAggregateView":
+				formatted, err = formatMetricAggregateViewResult(raw, normalizedSeries != "")
+			default:
+				formatted, err = formatMetricDetail(raw, normalizedSeries != "")
+			}
 			if err != nil {
 				return fmt.Errorf("decode viewer %s result: %w", method, err)
 			}
@@ -79,9 +165,13 @@ func newMetricCommand(client *http.Client) *cobra.Command {
 		},
 	}
 	cmd.Flags().StringVar(&endpoint, "endpoint", defaultViewerEndpoint, "Running viewer HTTP endpoint")
-	cmd.Flags().StringVar(&seriesRef, "series", "", "Series reference from the Metric catalogue; return its exact datapoints")
-	cmd.Flags().StringVar(&start, "start", "", "Inclusive RFC3339 datapoint start time; requires --series")
-	cmd.Flags().StringVar(&end, "end", "", "Inclusive RFC3339 datapoint end time; requires --series")
+	cmd.Flags().StringVar(&seriesRef, "series", "", "Series reference from the Metric catalogue; narrow datapoints or views")
+	cmd.Flags().BoolVar(&view, "view", false, "Return computed series stats, rates, and buckets")
+	cmd.Flags().BoolVar(&aggregate, "aggregate", false, "Return only the cross-series aggregate view")
+	cmd.Flags().StringVar(&quantilesRaw, "quantiles", "", "Histogram quantiles between 0 and 1 (for example 0.5,0.95)")
+	cmd.Flags().Int64Var(&buckets, "buckets", 0, "Target chart bucket count (default 1 in view modes)")
+	cmd.Flags().StringVar(&start, "start", "", "Inclusive RFC3339 start time; requires --series, --view, or --aggregate")
+	cmd.Flags().StringVar(&end, "end", "", "Inclusive RFC3339 end time; requires --series, --view, or --aggregate")
 	cmd.Flags().BoolVar(&jsonOutput, "json", false, "Emit the complete detail response as JSON instead of sections")
 	return cmd
 }
@@ -156,4 +246,119 @@ func formatMetricDetail(raw json.RawMessage, seriesSelected bool) (string, error
 	return output + "\nSERIES\n" + detailTable([]string{"seriesRef"}, [][]any{{document["seriesRef"]}}) +
 		"\nDATAPOINT ATTRIBUTES\n" + formatDetailAttributes(document["attributes"].([]any)) +
 		fmt.Sprintf("\nDATAPOINTS (%d; special doubles and negative zero use IEEE-754 bit strings)\n", len(rows)) + detailTable(columns, rows), nil
+}
+
+func formatMetricViewResult(raw json.RawMessage) (string, error) {
+	var doc map[string]any
+	if err := decodeExactJSON(raw, &doc); err != nil {
+		return "", err
+	}
+	if err := checkDetailFields(doc, map[string]func(any) bool{
+		"metricRef": detailRef, "name": detailString, "unit": detailString, "metricType": detailString,
+	}); err != nil {
+		return "", err
+	}
+	timeseries, ok := doc["timeseries"].([]any)
+	if !ok {
+		return "", fmt.Errorf("missing or invalid timeseries")
+	}
+
+	metricFields := []string{"metricRef", "name", "metricType", "unit", "datapointCount", "lastSeenNs"}
+	out := "METRIC\n" + detailTable(metricFields, [][]any{detailFieldValues(doc, metricFields)})
+
+	seriesRows := make([][]any, 0, len(timeseries))
+	for _, entry := range timeseries {
+		ts, ok := entry.(map[string]any)
+		if !ok {
+			return "", fmt.Errorf("invalid timeseries entry")
+		}
+		stats, _ := ts["stats"].(map[string]any)
+		rateStats, _ := ts["rateStats"].(map[string]any)
+		seriesRows = append(seriesRows, []any{
+			ts["seriesRef"],
+			ts["datapointCount"],
+			stats["count"],
+			stats["min"],
+			stats["avg"],
+			stats["max"],
+			stats["sum"],
+			rateStats["min"],
+			rateStats["avg"],
+			rateStats["max"],
+			ts["labelPreviews"],
+		})
+	}
+	out += fmt.Sprintf("\nSERIES (%d)\n", len(seriesRows)) +
+		detailTable([]string{"seriesRef", "datapoints", "count", "min", "avg", "max", "sum", "rateMin", "rateAvg", "rateMax", "labels"}, seriesRows)
+
+	for _, entry := range timeseries {
+		ts := entry.(map[string]any)
+		ref, _ := ts["seriesRef"].(string)
+		if views, ok := ts["views"].([]any); ok && len(views) > 0 {
+			out += formatScalarBucketsSection(fmt.Sprintf("\nSERIES VIEWS (%s)\n", ref), views)
+		} else if dps, ok := ts["datapoints"].([]any); ok && len(dps) > 0 {
+			if kind, _ := doc["metricType"].(string); kind == "Histogram" || kind == "ExponentialHistogram" {
+				out += formatHistogramBucketsSection(fmt.Sprintf("\nSERIES BUCKETS (%s)\n", ref), dps)
+			}
+		}
+	}
+
+	out += formatAggregateSections(doc, false)
+	return out, nil
+}
+
+func formatMetricAggregateViewResult(raw json.RawMessage, selectedOnly bool) (string, error) {
+	var doc map[string]any
+	if err := decodeExactJSON(raw, &doc); err != nil {
+		return "", err
+	}
+	_, hasAgg := doc["aggregate"]
+	_, hasScalar := doc["scalarAggregate"]
+	if !hasAgg || !hasScalar {
+		return "", fmt.Errorf("expected aggregate and scalarAggregate fields")
+	}
+	out := formatAggregateSections(doc, selectedOnly)
+	if out == "" {
+		return "AGGREGATE\n(empty)\n", nil
+	}
+	return strings.TrimPrefix(out, "\n"), nil
+}
+
+func formatAggregateSections(doc map[string]any, selectedOnly bool) string {
+	var out strings.Builder
+	if agg, ok := doc["aggregate"].([]any); ok && len(agg) > 0 {
+		out.WriteString(formatHistogramBucketsSection("\nHISTOGRAM AGGREGATE\n", agg))
+	}
+	if scalarAgg, ok := doc["scalarAggregate"].(map[string]any); ok {
+		poolKey := "all"
+		if selectedOnly {
+			poolKey = "selected"
+		}
+		if buckets, ok := scalarAgg[poolKey].([]any); ok && len(buckets) > 0 {
+			out.WriteString(formatScalarBucketsSection("\nSCALAR AGGREGATE\n", buckets))
+		}
+	}
+	return out.String()
+}
+
+func formatScalarBucketsSection(heading string, buckets []any) string {
+	cols := []string{"bucketStart", "sampleCount", "sum", "avg", "rate", "slope", "hasReset"}
+	rows := make([][]any, 0, len(buckets))
+	for _, item := range buckets {
+		if entry, ok := item.(map[string]any); ok {
+			rows = append(rows, detailFieldValues(entry, cols))
+		}
+	}
+	return heading + detailTable(cols, rows)
+}
+
+func formatHistogramBucketsSection(heading string, buckets []any) string {
+	cols := []string{"timestamp", "count", "sum", "min", "max", "quantiles"}
+	rows := make([][]any, 0, len(buckets))
+	for _, item := range buckets {
+		if entry, ok := item.(map[string]any); ok {
+			rows = append(rows, detailFieldValues(entry, cols))
+		}
+	}
+	return heading + detailTable(cols, rows)
 }

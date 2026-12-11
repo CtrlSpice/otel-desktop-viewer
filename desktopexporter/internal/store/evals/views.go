@@ -338,7 +338,8 @@ func buildSearchRunSummariesPlan(ctx context.Context, db *sql.DB, opts SearchRun
 	),
 	exp_cases as (
 		select raw_c.experiment_id,
-		       raw_c.c.id
+		       raw_c.c.id,
+		       raw_c.c.source_case_id
 		from (
 			select id as experiment_id, received_order, unnest(cases) as c
 			from eval_records
@@ -445,6 +446,43 @@ func buildSearchRunSummariesPlan(ctx context.Context, db *sql.DB, opts SearchRun
 		) sg
 		group by sg.experiment_id
 	),
+	exp_local_tags as (
+		select t.scope_key as experiment_id,
+		       list(t.tag order by t.tag asc) as tags
+		from eval_tags t
+		where t.scope_kind = 'experiment'
+		  and t.evaluation = ''
+		  and t.scope_key in (select id::varchar from target_experiments)
+		group by t.scope_key
+	),
+	exp_local_notes as (
+		select n.scope_key as experiment_id,
+		       n.note
+		from eval_notes n
+		where n.scope_kind = 'experiment'
+		  and n.evaluation = ''
+		  and n.scope_key in (select id::varchar from target_experiments)
+	),
+	exp_tagged_cases as (
+		select ec.experiment_id,
+		       count(distinct coalesce(nullif(trim(ec.source_case_id), ''), ec.id::varchar))::bigint as tagged_case_count
+		from exp_cases ec
+		join target_experiments te on te.id = ec.experiment_id
+		where exists (
+			select 1
+			from eval_tags t
+			where t.scope_kind = 'case'
+			  and t.evaluation = trim(te.evaluation)
+			  and t.scope_key = coalesce(nullif(trim(ec.source_case_id), ''), ec.id::varchar)
+		) or exists (
+			select 1
+			from eval_notes n
+			where n.scope_kind = 'case'
+			  and n.evaluation = trim(te.evaluation)
+			  and n.scope_key = coalesce(nullif(trim(ec.source_case_id), ''), ec.id::varchar)
+		)
+		group by ec.experiment_id
+	),
 	assembled as (
 		select te.id::varchar as id,
 		       te.evaluation as evaluation,
@@ -534,7 +572,10 @@ func buildSearchRunSummariesPlan(ctx context.Context, db *sql.DB, opts SearchRun
 		       coalesce(st.tool_call_count, 0)::bigint as tool_call_count,
 		       coalesce(st.has_tool_error, false) as has_tool_error,
 		       psg.first_passed as summary_first_passed,
-		       sga.items as summary_grades_items
+		       sga.items as summary_grades_items,
+		       coalesce(elt.tags, []::varchar[]) as local_tags,
+		       eln.note as local_note,
+		       coalesce(etc.tagged_case_count, 0)::bigint as tagged_case_count
 		from target_experiments te
 		left join result_totals rt on rt.experiment_id = te.id
 		left join case_totals ct on ct.experiment_id = te.id
@@ -542,6 +583,9 @@ func buildSearchRunSummariesPlan(ctx context.Context, db *sql.DB, opts SearchRun
 		left join primary_summary_grader psg on psg.experiment_id = te.id
 		left join step_totals st on st.experiment_id = te.id
 		left join summary_grades_agg sga on sga.experiment_id = te.id
+		left join exp_local_tags elt on elt.experiment_id = te.id::varchar
+		left join exp_local_notes eln on eln.experiment_id = te.id::varchar
+		left join exp_tagged_cases etc on etc.experiment_id = te.id
 		where ` + timeWhere + `
 	),
 	with_pass_rate as (
@@ -563,6 +607,29 @@ func buildSearchRunSummariesPlan(ctx context.Context, db *sql.DB, opts SearchRun
 		select *
 		from with_pass_rate
 		order by ` + orderSQL + limitClause + `
+	),
+	matched_case_keys as (
+		select distinct trim(te.evaluation) as evaluation,
+		       coalesce(nullif(trim(ec.source_case_id), ''), ec.id::varchar) as compare_key
+		from ordered o
+		join target_experiments te on te.id::varchar = o.id
+		join exp_cases ec on ec.experiment_id = te.id
+	),
+	available_local_tags as (
+		select tag, count(*)::bigint as count
+		from (
+			select t.scope_kind, t.evaluation, t.scope_key, t.tag
+			from eval_tags t
+			where (t.scope_kind = 'experiment' and t.evaluation = '' and t.scope_key in (select id from ordered))
+			   or (t.scope_kind = 'case' and exists (
+				   select 1
+				   from matched_case_keys mk
+				   where mk.evaluation = t.evaluation
+				     and mk.compare_key = t.scope_key
+			   ))
+		) scoped
+		group by tag
+		order by count desc, tag asc
 	)`
 
 	emptySummaryGradesArrow := `(select coalesce(list(` + summaryGradeItem + `), []) from (select unnest([]::struct(
@@ -630,7 +697,11 @@ func buildSearchRunSummariesPlan(ctx context.Context, db *sql.DB, opts SearchRun
 		       primary_metric_mean as primaryMetricMean,
 		       tool_call_count as toolCallCount,
 		       has_tool_error as hasToolError,
-		       coalesce(summary_grades_items, ` + emptySummaryGradesArrow + `) as summaryGrades
+		       coalesce(summary_grades_items, ` + emptySummaryGradesArrow + `) as summaryGrades,
+		       local_tags as localTags,
+		       local_note as localNote,
+		       tagged_case_count as taggedCaseCount,
+		       (select coalesce(list(struct_pack(tag := alt.tag, count := alt.count) order by alt.count desc, alt.tag asc), []::struct(tag varchar, count bigint)[]) from available_local_tags alt) as availableLocalTags
 		from ordered
 		order by ` + orderSQL
 		return sqlText, args, false, nil
@@ -687,7 +758,11 @@ func buildSearchRunSummariesPlan(ctx context.Context, db *sql.DB, opts SearchRun
 		'primaryMetricMean', double_wire_json(primary_metric_mean),
 		'toolCallCount', tool_call_count,
 		'hasToolError', has_tool_error,
-		'summaryGrades', coalesce(summary_grades_items, json('[]'))
+		'summaryGrades', coalesce(summary_grades_items, json('[]')),
+		'localTags', coalesce(to_json(local_tags), json('[]')),
+		'localNote', local_note,
+		'taggedCaseCount', tagged_case_count,
+		'availableLocalTags', coalesce((select to_json(list(json_object('tag', alt.tag, 'count', alt.count) order by alt.count desc, alt.tag asc)) from available_local_tags alt), json('[]'))
 	) order by ` + orderSQL + `)), json('[]'))::varchar
 	from ordered`
 	return sqlText, args, false, nil
@@ -832,6 +907,96 @@ const (
 	)`
 )
 
+func variantObjectFieldSQL(objExpr, key string) string {
+	return `case when ` + objExpr + ` is not null and variant_type(` + objExpr + `) = 'OBJECT' then ` + objExpr + `['` + key + `'] else null::variant end`
+}
+
+func variantScalarTextSQL(valExpr string) string {
+	return `case
+		when ` + valExpr + ` is null or variant_type(` + valExpr + `) in ('VARIANT_NULL', 'OBJECT', 'ARRAY') then null::varchar
+		when variant_type(` + valExpr + `) = 'VARCHAR' then nullif(trim(try_cast(` + valExpr + ` as varchar)), '')
+		else nullif(trim(` + valExpr + `::varchar), '')
+	end`
+}
+
+func storedFacetScalarSelectSQL(facetKey string, candidates ...string) string {
+	exprs := make([]string, len(candidates))
+	for i, c := range candidates {
+		exprs[i] = variantScalarTextSQL(c)
+	}
+	return `select cmo.case_id, '` + facetKey + `'::varchar as key, coalesce(` + strings.Join(exprs, ", ") + `) as value from case_meta_objects cmo`
+}
+
+func storedFacetTagsSelectSQL(tagExpr string) string {
+	return `select cmo.case_id, 'tags'::varchar as key, ` + variantScalarTextSQL("tag_item.val") + ` as value
+		from case_meta_objects cmo
+		cross join unnest(
+			case
+				when ` + tagExpr + ` is not null and variant_type(` + tagExpr + `) = 'ARRAY'
+					then ` + tagExpr + `::variant[]
+				else []::variant[]
+			end
+		) as tag_item(val)
+		union all
+		select cmo.case_id, 'tags'::varchar as key, ` + variantScalarTextSQL(tagExpr) + ` as value
+		from case_meta_objects cmo
+		where ` + tagExpr + ` is not null and variant_type(` + tagExpr + `) <> 'ARRAY'`
+}
+
+func storedFacetsCTEsSQL() string {
+	return `case_meta_objects as (
+		select eck.case_id,
+		       case when eck.case_metadata is not null and variant_type(eck.case_metadata) = 'OBJECT' then eck.case_metadata else null::variant end as c_obj,
+		       case
+		           when eck.case_metadata is not null
+		            and variant_type(eck.case_metadata) = 'OBJECT'
+		            and eck.case_metadata['task_metadata'] is not null
+		            and variant_type(eck.case_metadata['task_metadata']) = 'OBJECT'
+		               then eck.case_metadata['task_metadata']
+		           else null::variant
+		       end as t_obj,
+		       case when eck.exp_metadata is not null and variant_type(eck.exp_metadata) = 'OBJECT' then eck.exp_metadata else null::variant end as e_obj
+		from exp_case_keys eck
+	),
+	case_stored_facet_entries as (
+		select distinct case_id, key, value
+		from (
+			` + storedFacetScalarSelectSQL("category",
+		variantObjectFieldSQL("cmo.c_obj", "category"),
+		variantObjectFieldSQL("cmo.c_obj", "orca_category"),
+		variantObjectFieldSQL("cmo.t_obj", "category"),
+		variantObjectFieldSQL("cmo.t_obj", "orca_category"),
+		variantObjectFieldSQL("cmo.e_obj", "category"),
+		variantObjectFieldSQL("cmo.e_obj", "orca_category"),
+	) + `
+			union all
+			` + storedFacetScalarSelectSQL("difficulty",
+		variantObjectFieldSQL("cmo.c_obj", "difficulty"),
+		variantObjectFieldSQL("cmo.t_obj", "difficulty"),
+		variantObjectFieldSQL("cmo.e_obj", "difficulty"),
+	) + `
+			union all
+			` + storedFacetScalarSelectSQL("domain",
+		variantObjectFieldSQL("cmo.c_obj", "domain"),
+		variantObjectFieldSQL("cmo.t_obj", "domain"),
+		variantObjectFieldSQL("cmo.e_obj", "domain"),
+	) + `
+			union all
+			` + storedFacetTagsSelectSQL(variantObjectFieldSQL("cmo.c_obj", "tags")) + `
+			union all
+			` + storedFacetTagsSelectSQL(variantObjectFieldSQL("cmo.t_obj", "tags")) + `
+			union all
+			` + storedFacetTagsSelectSQL(variantObjectFieldSQL("cmo.e_obj", "tags")) + `
+		) raw_facets
+		where value is not null
+	),
+	stored_facets as (
+		select key, value, count(distinct case_id)::bigint as count
+		from case_stored_facet_entries
+		group by key, value
+	)`
+}
+
 func buildRunViewSQL(arrow bool, matchCTEs []string, matchPredicate, literalMatchedExpr string) string {
 	resultCacheTokens := optionalTokenFromExtrasSQL("r.extras", "cache_tokens", "cached_tokens", "cache_read_tokens")
 	resultReasoningTokens := optionalTokenFromExtrasSQL("r.extras", "reasoning_tokens")
@@ -858,7 +1023,10 @@ func buildRunViewSQL(arrow bool, matchCTEs []string, matchPredicate, literalMatc
 				hasError := coalesce(cr.has_error, false),
 				toolCallCount := coalesce(cr.tool_call_count, 0)::bigint,
 				hasToolError := coalesce(cr.has_tool_error, false),
-				matched := ` + matchedExpr + `
+				matched := ` + matchedExpr + `,
+				compareKey := eck.compare_key,
+				localTags := coalesce(clt.tags, []::varchar[]),
+				localNote := cln.note
 			)`
 		}
 		return `json_object(
@@ -872,7 +1040,10 @@ func buildRunViewSQL(arrow bool, matchCTEs []string, matchPredicate, literalMatc
 			'hasError', coalesce(cr.has_error, false),
 			'toolCallCount', coalesce(cr.tool_call_count, 0)::bigint,
 			'hasToolError', coalesce(cr.has_tool_error, false),
-			'matched', ` + matchedExpr + `
+			'matched', ` + matchedExpr + `,
+			'compareKey', eck.compare_key,
+			'localTags', coalesce(to_json(clt.tags), json('[]')),
+			'localNote', cln.note
 		)`
 	}
 
@@ -1236,6 +1407,73 @@ func buildRunViewSQL(arrow bool, matchCTEs []string, matchPredicate, literalMatc
 		from exp_results r
 		join step_rollups_by_result sr on sr.result_id = r.id
 	),
+	exp_case_keys as materialized (
+		select c.id as case_id,
+		       coalesce(nullif(trim(c.source_case_id), ''), c.id::varchar) as compare_key,
+		       trim(eh.evaluation) as evaluation,
+		       c.metadata as case_metadata,
+		       eh.metadata as exp_metadata
+		from exp_cases c
+		cross join exp_header eh
+	),
+	case_local_tags as (
+		select eck.case_id,
+		       list(t.tag order by t.tag asc) as tags
+		from exp_case_keys eck
+		join eval_tags t
+		  on t.scope_kind = 'case'
+		 and t.evaluation = eck.evaluation
+		 and t.scope_key = eck.compare_key
+		group by eck.case_id
+	),
+	case_local_notes as (
+		select eck.case_id,
+		       n.note
+		from exp_case_keys eck
+		join eval_notes n
+		  on n.scope_kind = 'case'
+		 and n.evaluation = eck.evaluation
+		 and n.scope_key = eck.compare_key
+	),
+	run_tagged_case_count as (
+		select count(distinct eck.compare_key)::bigint as tagged_case_count
+		from exp_case_keys eck
+		where exists (
+			select 1
+			from eval_tags t
+			where t.scope_kind = 'case'
+			  and t.evaluation = eck.evaluation
+			  and t.scope_key = eck.compare_key
+		) or exists (
+			select 1
+			from eval_notes n
+			where n.scope_kind = 'case'
+			  and n.evaluation = eck.evaluation
+			  and n.scope_key = eck.compare_key
+		)
+	),
+	local_tag_facets as (
+		select t.tag,
+		       count(distinct eck.case_id)::bigint as count
+		from exp_case_keys eck
+		join eval_tags t
+		  on t.scope_kind = 'case'
+		 and t.evaluation = eck.evaluation
+		 and t.scope_key = eck.compare_key
+		group by t.tag
+	),
+	run_available_local_tags as (
+		select tag, count(*)::bigint as count
+		from (
+			select t.scope_kind, t.evaluation, t.scope_key, t.tag
+			from eval_tags t
+			cross join exp_header eh
+			where (t.scope_kind = 'experiment' and t.evaluation = '' and t.scope_key = eh.id::varchar)
+			   or (t.scope_kind = 'case' and t.evaluation = trim(eh.evaluation) and t.scope_key in (select compare_key from exp_case_keys))
+		) scoped
+		group by tag
+	),
+	` + storedFacetsCTEsSQL() + `,
 	comparable_runs as materialized (
 		select distinct other_exp.id::varchar as id
 		from exp_header base_exp
@@ -1390,7 +1628,24 @@ func buildRunViewSQL(arrow bool, matchCTEs []string, matchPredicate, literalMatc
 			primaryMetricMean := h.primary_metric_mean,
 			toolCallCount := h.tool_call_count,
 			hasToolError := h.has_tool_error,
-			summaryGrades := (select coalesce(list(` + summaryGradeItem + ` order by sg.ord), []) from (select unnest(summary_grades) as g, generate_subscripts(summary_grades, 1) as ord from exp_header) sg)
+			summaryGrades := (select coalesce(list(` + summaryGradeItem + ` order by sg.ord), []) from (select unnest(summary_grades) as g, generate_subscripts(summary_grades, 1) as ord from exp_header) sg),
+			localTags := coalesce((
+				select list(t.tag order by t.tag asc)
+				from eval_tags t
+				where t.scope_kind = 'experiment'
+				  and t.evaluation = ''
+				  and t.scope_key = h.id
+			), []::varchar[]),
+			localNote := (
+				select n.note
+				from eval_notes n
+				where n.scope_kind = 'experiment'
+				  and n.evaluation = ''
+				  and n.scope_key = h.id
+				limit 1
+			),
+			taggedCaseCount := coalesce((select tagged_case_count from run_tagged_case_count), 0::bigint),
+			availableLocalTags := (select coalesce(list(struct_pack(tag := alt.tag, count := alt.count) order by alt.count desc, alt.tag asc), []::struct(tag varchar, count bigint)[]) from run_available_local_tags alt)
 		) as run,
 		(select coalesce(list(id order by id asc), []) from comparable_runs) as comparableRunIDs,
 		case
@@ -1399,7 +1654,11 @@ func buildRunViewSQL(arrow bool, matchCTEs []string, matchPredicate, literalMatc
 			else (select coalesce(list(metric_name order by ord asc), []) from summary_grader_order_rows)
 		end as graders,
 		(select coalesce(list(` + caseStruct("c") + ` order by c.ordinal asc nulls last, c.source_case_id asc nulls last, c.id::varchar asc), [])
-			from exp_cases c left join case_rollups cr on cr.case_id = c.id` + caseJoinSQL + `) as cases,
+			from exp_cases c
+			left join case_rollups cr on cr.case_id = c.id
+			left join exp_case_keys eck on eck.case_id = c.id
+			left join case_local_tags clt on clt.case_id = c.id
+			left join case_local_notes cln on cln.case_id = c.id` + caseJoinSQL + `) as cases,
 		(select coalesce(list(` + resultStruct("r") + ` order by r.case_id::varchar asc, r.repeat_index asc nulls first, r.ordinal asc nulls last, r.id::varchar asc), [])
 			from exp_results r left join step_rollups_by_result sr on sr.result_id = r.id) as results,
 		(select coalesce(list(` + gradeStruct("g") + ` order by g.received_order asc, g.grade_ord asc), [])
@@ -1419,7 +1678,9 @@ func buildRunViewSQL(arrow bool, matchCTEs []string, matchPredicate, literalMatc
 			null::double as cost,
 			null::varchar as cost_currency,
 			null::bigint as tool_call_count
-		) st where false) as steps
+		) st where false) as steps,
+		(select coalesce(list(struct_pack(key := sf.key, value := sf.value, count := sf.count) order by sf.key asc, sf.count desc, sf.value asc), []::struct(key varchar, value varchar, count bigint)[]) from stored_facets sf) as storedFacets,
+		(select coalesce(list(struct_pack(tag := ltf.tag, count := ltf.count) order by ltf.count desc, ltf.tag asc), []::struct(tag varchar, count bigint)[]) from local_tag_facets ltf) as localTagFacets
 		from header_summary h`
 	}
 
@@ -1481,7 +1742,24 @@ func buildRunViewSQL(arrow bool, matchCTEs []string, matchPredicate, literalMatc
 			'primaryMetricMean', double_wire_json(h.primary_metric_mean),
 			'toolCallCount', h.tool_call_count,
 			'hasToolError', h.has_tool_error,
-			'summaryGrades', coalesce((select to_json(list(` + summaryGradeItem + ` order by sg.ord)) from (select unnest(summary_grades) as g, generate_subscripts(summary_grades, 1) as ord from exp_header) sg), json('[]'))
+			'summaryGrades', coalesce((select to_json(list(` + summaryGradeItem + ` order by sg.ord)) from (select unnest(summary_grades) as g, generate_subscripts(summary_grades, 1) as ord from exp_header) sg), json('[]')),
+			'localTags', coalesce((
+				select to_json(list(t.tag order by t.tag asc))
+				from eval_tags t
+				where t.scope_kind = 'experiment'
+				  and t.evaluation = ''
+				  and t.scope_key = h.id
+			), json('[]')),
+			'localNote', (
+				select n.note
+				from eval_notes n
+				where n.scope_kind = 'experiment'
+				  and n.evaluation = ''
+				  and n.scope_key = h.id
+				limit 1
+			),
+			'taggedCaseCount', coalesce((select tagged_case_count from run_tagged_case_count), 0::bigint),
+			'availableLocalTags', coalesce((select to_json(list(json_object('tag', alt.tag, 'count', alt.count) order by alt.count desc, alt.tag asc)) from run_available_local_tags alt), json('[]'))
 		),
 		'comparableRunIDs', coalesce((select to_json(list(id order by id asc)) from comparable_runs), json('[]')),
 		'graders', case
@@ -1490,12 +1768,18 @@ func buildRunViewSQL(arrow bool, matchCTEs []string, matchPredicate, literalMatc
 			else coalesce((select to_json(list(metric_name order by ord asc)) from summary_grader_order_rows), json('[]'))
 		end,
 		'cases', coalesce((select to_json(list(` + caseStruct("c") + ` order by c.ordinal asc nulls last, c.source_case_id asc nulls last, c.id::varchar asc))
-			from exp_cases c left join case_rollups cr on cr.case_id = c.id` + caseJoinSQL + `), json('[]')),
+			from exp_cases c
+			left join case_rollups cr on cr.case_id = c.id
+			left join exp_case_keys eck on eck.case_id = c.id
+			left join case_local_tags clt on clt.case_id = c.id
+			left join case_local_notes cln on cln.case_id = c.id` + caseJoinSQL + `), json('[]')),
 		'results', coalesce((select to_json(list(` + resultStruct("r") + ` order by r.case_id::varchar asc, r.repeat_index asc nulls first, r.ordinal asc nulls last, r.id::varchar asc))
 			from exp_results r left join step_rollups_by_result sr on sr.result_id = r.id), json('[]')),
 		'grades', coalesce((select to_json(list(` + gradeStruct("g") + ` order by g.received_order asc, g.grade_ord asc))
 			from exp_grades g), json('[]')),
-		'steps', json('[]')
+		'steps', json('[]'),
+		'storedFacets', coalesce((select to_json(list(json_object('key', sf.key, 'value', sf.value, 'count', sf.count) order by sf.key asc, sf.count desc, sf.value asc)) from stored_facets sf), json('[]')),
+		'localTagFacets', coalesce((select to_json(list(json_object('tag', ltf.tag, 'count', ltf.count) order by ltf.count desc, ltf.tag asc)) from local_tag_facets ltf), json('[]'))
 	)::varchar
 	from header_summary h`
 }
@@ -1922,9 +2206,18 @@ func buildGetCaseSQL(arrow bool) string {
 		qualify row_number() over(partition by experiment_id order by case when id = $2::uuid then 0 else 1 end, ordinal asc nulls last, id::varchar asc) = 1
 	),
 	primary_case as (
-		select id, source_case_id, ordinal, name, input, target, metadata
-		from matching_cases
-		order by run_ord asc
+		select mc.id,
+		       mc.source_case_id,
+		       mc.ordinal,
+		       mc.name,
+		       mc.input,
+		       mc.target,
+		       mc.metadata,
+		       coalesce(nullif(trim(mc.source_case_id), ''), mc.id::varchar) as compare_key,
+		       trim(le.evaluation) as evaluation
+		from matching_cases mc
+		join latest_exps le on le.id = mc.experiment_id
+		order by mc.run_ord asc
 		limit 1
 	),
 	case_results as materialized (
@@ -2078,7 +2371,23 @@ func buildGetCaseSQL(arrow bool) string {
 			name := pc.name,
 			input := pc.input,
 			target := pc.target,
-			metadata := pc.metadata
+			metadata := pc.metadata,
+			compareKey := pc.compare_key,
+			localTags := coalesce((
+				select list(t.tag order by t.tag asc)
+				from eval_tags t
+				where t.scope_kind = 'case'
+				  and t.evaluation = pc.evaluation
+				  and t.scope_key = pc.compare_key
+			), []::varchar[]),
+			localNote := (
+				select n.note
+				from eval_notes n
+				where n.scope_kind = 'case'
+				  and n.evaluation = pc.evaluation
+				  and n.scope_key = pc.compare_key
+				limit 1
+			)
 		) as "case",
 		(select coalesce(list(struct_pack(
 			runID := le.id::varchar,
@@ -2202,7 +2511,23 @@ func buildGetCaseSQL(arrow bool) string {
 			'name', pc.name,
 			'input', case when pc.input is null then null else otel_value_json(pc.input) end,
 			'target', case when pc.target is null then null else otel_value_json(pc.target) end,
-			'metadata', case when pc.metadata is null then null else otel_value_json(pc.metadata) end
+			'metadata', case when pc.metadata is null then null else otel_value_json(pc.metadata) end,
+			'compareKey', pc.compare_key,
+			'localTags', coalesce((
+				select to_json(list(t.tag order by t.tag asc))
+				from eval_tags t
+				where t.scope_kind = 'case'
+				  and t.evaluation = pc.evaluation
+				  and t.scope_key = pc.compare_key
+			), json('[]')),
+			'localNote', (
+				select n.note
+				from eval_notes n
+				where n.scope_kind = 'case'
+				  and n.evaluation = pc.evaluation
+				  and n.scope_key = pc.compare_key
+				limit 1
+			)
 		),
 		'runs', coalesce((select to_json(list(json_object(
 			'runID', le.id::varchar,

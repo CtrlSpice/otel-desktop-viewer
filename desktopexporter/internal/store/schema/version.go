@@ -2,8 +2,9 @@ package schema
 
 // Version is the schema this build writes and expects.
 //
-// Bump it for each persisted schema change, update current DDL, and add the
-// corresponding immutable SQL migration. See migrations/README.md.
+// Keep released migrations immutable, fold unreleased changes into the current
+// open release migration, and bump Version when opening the next release
+// migration. See migrations/README.md.
 const Version = 30
 
 // VersionTableQuery creates the version table.

@@ -186,6 +186,8 @@ func TestMigration030EvalsScaleCappedMemoryUpgradeAndReadBench(t *testing.T) {
 
 		drop table eval_step_payloads;
 		drop table eval_step_rows;
+		drop table eval_notes;
+		drop table eval_tags;
 
 		insert into search_paths (identity, owner, path, kind, key, key_text, attribute_scope, is_attribute) values
 			('v29-step-out-path', 'step', '["output"]'::json, 'string', 'output', '', 'step', false),
@@ -397,7 +399,44 @@ func TestMigration030EvalsScaleCappedMemoryUpgradeAndReadBench(t *testing.T) {
 	t.Logf("Post-migration Evals read latencies: SearchRuns=%s, GetRunViewArrow=%s, GetCaseArrow=%s, GetStepArrow=%s",
 		summaryElapsed, viewElapsed, caseElapsed, stepElapsed)
 
-	// 6. Verify DeleteRun on the migrated store leaves zero orphans across all catalogue tables.
+	// 6. Verify eval_tags/eval_notes exist and work on the migrated store, and DeleteRun leaves zero orphans.
+	addTagRes, tagErr := func() (evals.EvalTagMutationResult, error) {
+		var res evals.EvalTagMutationResult
+		wErr := migrated.WithDBWrite(func(db *sql.DB) error {
+			var innerErr error
+			res, innerErr = evals.AddTag(ctx, db, evals.AnnotationScopeCase, "orca-bench/orca-bench", "orca-bench/task-000", "Flaky")
+			return innerErr
+		})
+		return res, wErr
+	}()
+	require.NoError(t, tagErr)
+	assert.Equal(t, []string{"flaky"}, addTagRes.Tags)
+
+	require.NoError(t, migrated.WithDBWrite(func(db *sql.DB) error {
+		_, err := evals.SetNote(ctx, db, evals.AnnotationScopeCase, "orca-bench/orca-bench", "orca-bench/task-000", "Migrated note")
+		return err
+	}))
+
+	require.NoError(t, migrated.WithDBRead(func(db *sql.DB) error {
+		viewJSON, vjErr := evals.GetRunViewJSON(ctx, db, run1ID, nil)
+		require.NoError(t, vjErr)
+		var viewDoc struct {
+			Run struct {
+				TaggedCaseCount int64 `json:"taggedCaseCount"`
+			} `json:"run"`
+			LocalTagFacets []struct {
+				Tag   string `json:"tag"`
+				Count int64  `json:"count"`
+			} `json:"localTagFacets"`
+		}
+		require.NoError(t, json.Unmarshal(viewJSON, &viewDoc))
+		assert.Equal(t, int64(1), viewDoc.Run.TaggedCaseCount)
+		require.Len(t, viewDoc.LocalTagFacets, 1)
+		assert.Equal(t, "flaky", viewDoc.LocalTagFacets[0].Tag)
+		assert.Equal(t, int64(1), viewDoc.LocalTagFacets[0].Count)
+		return nil
+	}))
+
 	deleted, err := evals.DeleteRun(ctx, migrated, run0ID)
 	require.NoError(t, err)
 	assert.True(t, deleted)

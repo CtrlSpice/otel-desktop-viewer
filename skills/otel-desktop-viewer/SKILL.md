@@ -45,7 +45,7 @@ Use `attributes keys` to find keys and types. `attributes values <key>` shows va
 
 - `trace <trace-id>` shows spans and trace-linked log previews. `span <trace-id> <span-id>` shows one full span and logs matching both IDs.
 - `log <log-ref>` shows the full typed body and context. Use `logRef` from `logs`.
-- `metric <metric-ref>` lists series for a `metricRef` from `metrics`. Add `--series <series-ref>` for datapoints and exemplars. Use `--start` or `--end` to bound the series; otherwise it returns every retained point.
+- `metric <metric-ref>` lists series for a `metricRef` from `metrics`. Add `--series <series-ref>` for datapoints and exemplars, or add `--view` or `--aggregate` with `--quantiles` and `--buckets` for computed rates, stats, and quantiles. Use `--start` or `--end` to bound the series; otherwise it returns every retained point.
 
 ## Read-only SQL
 

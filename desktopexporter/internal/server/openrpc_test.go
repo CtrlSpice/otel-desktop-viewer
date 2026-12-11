@@ -420,9 +420,18 @@ func TestOpenRPCMethodsParametersAndRequirednessMatchHandlers(t *testing.T) {
 	}
 	assert.ElementsMatch(t, dispatchedRPCMethods(), names)
 	assert.Len(t, names, len(mapMethodNames(methods)))
+	for _, method := range methods {
+		rawMethod, mErr := json.Marshal(method)
+		require.NoError(t, mErr)
+		var methodObj map[string]any
+		require.NoError(t, json.Unmarshal(rawMethod, &methodObj))
+		assert.NotContains(t, methodObj, "tags")
+	}
 	encoded, err := json.Marshal(document)
 	require.NoError(t, err)
-	assert.NotContains(t, string(encoded), `"tags"`)
+	if !features.EvalsBuilt {
+		assert.NotContains(t, string(encoded), `"tags"`)
+	}
 	assert.Equal(t, 1, strings.Count(string(encoded), "Methods ending in View return UI-shaped data intended for rendering in the viewer."))
 }
 

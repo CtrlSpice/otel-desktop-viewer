@@ -641,3 +641,184 @@ func TestEvalsErrorsCLIValidationAndEmptyHint(t *testing.T) {
 	assert.Equal(t, facetsPayload+"\n", out)
 	assert.Equal(t, "Note: no records in the last 1h0m0s from now. Latest stored evaluation runs is 2020-01-01T00:02:00Z. Try --anchor latest or --all-time.\n", errOut)
 }
+
+func TestEvalsTagsAndNotesCLIEndToEndWithDuckDB(t *testing.T) {
+	t.Parallel()
+	viewer, _ := startCLIImportIntegration(t)
+	tmp := t.TempDir()
+
+	writeHarborRun := func(dirName, jobID, dataset, model, promptText string) string {
+		harborDir := filepath.Join(tmp, dirName)
+		trialDir := filepath.Join(harborDir, "oom-task__t1")
+		require.NoError(t, os.MkdirAll(filepath.Join(trialDir, "verifier"), 0o755))
+		require.NoError(t, os.WriteFile(filepath.Join(harborDir, "config.json"), []byte(`{
+			"job_id": "`+jobID+`",
+			"dataset_name": "`+dataset+`",
+			"agent": {"name": "mini-swe", "model_name": "`+model+`"}
+		}`), 0o600))
+		require.NoError(t, os.WriteFile(filepath.Join(trialDir, "result.json"), []byte(`{
+			"task_name": "oom-task",
+			"trial_name": "oom-task__t1",
+			"instruction": "`+promptText+`",
+			"agent_result": {"output": "out"}
+		}`), 0o600))
+		require.NoError(t, os.WriteFile(filepath.Join(trialDir, "verifier", "reward.txt"), []byte("1.0\n"), 0o600))
+		return harborDir
+	}
+
+	dir1 := writeHarborRun("hb-tag-1", "tag-job-1", "orca-bench", "anthropic/claude-sonnet-4-6", "Prompt 1")
+	dir2 := writeHarborRun("hb-tag-2", "tag-job-2", "orca-bench", "openai/gpt-5", "Prompt 2")
+	dir3 := writeHarborRun("hb-tag-3", "tag-job-3", "sql-bench", "openai/gpt-5", "Prompt 3")
+	_ = runImportIntegrationCLI(t, viewer, dir1, dir2, dir3)
+
+	out, _, err := execCLI(t, cliOptions{}, "evals", "--endpoint", viewer, "--json")
+	require.NoError(t, err)
+	var summaries []map[string]any
+	require.NoError(t, json.Unmarshal([]byte(out), &summaries))
+	require.Len(t, summaries, 3)
+
+	var run1, run2 string
+	for _, s := range summaries {
+		if s["evaluation"] == "orca-bench" && strings.Contains(s["model"].(string), "sonnet") {
+			run1 = s["id"].(string)
+		} else if s["evaluation"] == "orca-bench" {
+			run2 = s["id"].(string)
+		}
+	}
+	require.NotEmpty(t, run1)
+	require.NotEmpty(t, run2)
+
+	// 1. Add case tag + case note via CLI, verify hydrated into run2 and isolated from sql-bench.
+	out, _, err = execCLI(t, cliOptions{}, "evals", "tag", "add", "  Bad   Grader ", "--endpoint", viewer, "--dataset", "orca-bench", "--case", "oom-task")
+	require.NoError(t, err)
+	assert.Contains(t, out, "TAG UPDATED")
+	assert.Contains(t, out, "bad grader")
+
+	out, _, err = execCLI(t, cliOptions{}, "evals", "tag", "add", "Baseline", "--endpoint", viewer, "--run", run1, "--json")
+	require.NoError(t, err)
+	var addExpDoc struct {
+		ScopeKind string   `json:"scopeKind"`
+		ScopeKey  string   `json:"scopeKey"`
+		Tags      []string `json:"tags"`
+		Tag       string   `json:"tag"`
+	}
+	require.NoError(t, json.Unmarshal([]byte(out), &addExpDoc))
+	assert.Equal(t, "experiment", addExpDoc.ScopeKind)
+	assert.Equal(t, run1, addExpDoc.ScopeKey)
+	assert.Equal(t, []string{"baseline"}, addExpDoc.Tags)
+	assert.Equal(t, "baseline", addExpDoc.Tag)
+
+	out, _, err = execCLI(t, cliOptions{}, "evals", "note", "  Verifier times out randomly  ", "--endpoint", viewer, "--dataset", "orca-bench", "--case", "oom-task", "--json")
+	require.NoError(t, err)
+	var noteDoc struct {
+		Note string `json:"note"`
+	}
+	require.NoError(t, json.Unmarshal([]byte(out), &noteDoc))
+	assert.Equal(t, "Verifier times out randomly", noteDoc.Note)
+
+	out, _, err = execCLI(t, cliOptions{}, "evals", "note", "Run 1 baseline note", "--endpoint", viewer, "--run", run1)
+	require.NoError(t, err)
+	assert.Contains(t, out, "NOTE UPDATED")
+	assert.Contains(t, out, "Run 1 baseline note")
+
+	// 2. evals tags (filtered and unfiltered, text and JSON).
+	out, _, err = execCLI(t, cliOptions{}, "evals", "tags", "--endpoint", viewer)
+	require.NoError(t, err)
+	assert.Contains(t, out, "LOCAL TAGS (2)")
+	assert.Contains(t, out, "bad grader")
+	assert.Contains(t, out, "baseline")
+
+	out, _, err = execCLI(t, cliOptions{}, "evals", "tags", "--endpoint", viewer, "--dataset", "sql-bench", "--json")
+	require.NoError(t, err)
+	var sqlTagsDoc struct {
+		Tags []any `json:"tags"`
+	}
+	require.NoError(t, json.Unmarshal([]byte(out), &sqlTagsDoc))
+	assert.Empty(t, sqlTagsDoc.Tags)
+
+	// 3. eval <run2> --json and eval <run2> --case oom-task --json see the shared case annotation.
+	out, _, err = execCLI(t, cliOptions{}, "eval", "--endpoint", viewer, run2, "--json")
+	require.NoError(t, err)
+	var run2View struct {
+		Run struct {
+			TaggedCaseCount int64 `json:"taggedCaseCount"`
+		} `json:"run"`
+		Cases []struct {
+			CompareKey string   `json:"compareKey"`
+			LocalTags  []string `json:"localTags"`
+			LocalNote  *string  `json:"localNote"`
+		} `json:"cases"`
+	}
+	require.NoError(t, json.Unmarshal([]byte(out), &run2View))
+	assert.Equal(t, int64(1), run2View.Run.TaggedCaseCount)
+	require.Len(t, run2View.Cases, 1)
+	assert.Equal(t, "oom-task", run2View.Cases[0].CompareKey)
+	assert.Equal(t, []string{"bad grader"}, run2View.Cases[0].LocalTags)
+	require.NotNil(t, run2View.Cases[0].LocalNote)
+	assert.Equal(t, "Verifier times out randomly", *run2View.Cases[0].LocalNote)
+
+	// 4. Remove tag and clear note.
+	out, _, err = execCLI(t, cliOptions{}, "evals", "tag", "remove", "bad grader", "--endpoint", viewer, "--dataset", "orca-bench", "--case", "oom-task", "--json")
+	require.NoError(t, err)
+	var remDoc struct {
+		Tags []string `json:"tags"`
+	}
+	require.NoError(t, json.Unmarshal([]byte(out), &remDoc))
+	assert.Empty(t, remDoc.Tags)
+
+	out, _, err = execCLI(t, cliOptions{}, "evals", "note", "--clear", "--endpoint", viewer, "--dataset", "orca-bench", "--case", "oom-task")
+	require.NoError(t, err)
+	assert.Contains(t, out, "NOTE CLEARED")
+
+	out, _, err = execCLI(t, cliOptions{}, "evals", "note", "--clear", "--endpoint", viewer, "--run", run1, "--json")
+	require.NoError(t, err)
+	require.NoError(t, json.Unmarshal([]byte(out), &noteDoc))
+	assert.Equal(t, "", noteDoc.Note)
+}
+
+func TestEvalsTagsAndNotesCLIValidationErrors(t *testing.T) {
+	t.Parallel()
+	client := offlineHTTPClient(t)
+	validRun := "018f0000-0000-7000-8000-000000000001"
+
+	badCases := [][]string{
+		// Missing target
+		{"evals", "tag", "add", "flaky"},
+		{"evals", "tag", "remove", "flaky"},
+		{"evals", "note", "some note"},
+		{"evals", "note", "--clear"},
+		// --run vs --case / --dataset mutual exclusion
+		{"evals", "tag", "add", "flaky", "--run", validRun, "--case", "c1"},
+		{"evals", "tag", "add", "flaky", "--run", validRun, "--dataset", "ds"},
+		{"evals", "tag", "remove", "flaky", "--run", validRun, "--dataset", "ds", "--case", "c1"},
+		{"evals", "note", "text", "--run", validRun, "--case", "c1"},
+		{"evals", "note", "--clear", "--run", validRun, "--dataset", "ds"},
+		// --case without --dataset or empty --case / --run
+		{"evals", "tag", "add", "flaky", "--case", "c1"},
+		{"evals", "tag", "add", "flaky", "--dataset", "", "--case", "c1"},
+		{"evals", "tag", "add", "flaky", "--dataset", "ds", "--case", "   "},
+		{"evals", "tag", "add", "flaky", "--run", ""},
+		{"evals", "tag", "add", "flaky", "--run", "not-a-uuid"},
+		// Empty / invalid tag
+		{"evals", "tag", "add", "", "--run", validRun},
+		{"evals", "tag", "add", "   ", "--run", validRun},
+		{"evals", "tag", "add", "bad\ntag", "--run", validRun},
+		{"evals", "tag", "add", strings.Repeat("a", 49), "--run", validRun},
+		{"evals", "tag", "remove", "   ", "--run", validRun},
+		// --clear vs [text] and empty / overlong note
+		{"evals", "note", "--run", validRun},
+		{"evals", "note", "text", "--clear", "--run", validRun},
+		{"evals", "note", "   ", "--run", validRun},
+		{"evals", "note", strings.Repeat("a", 2001), "--run", validRun},
+		// Unexpected positional args
+		{"evals", "tags", "extra"},
+		{"evals", "tag", "add", "--run", validRun},
+		{"evals", "note", "one", "two", "--run", validRun},
+	}
+
+	for _, args := range badCases {
+		_, _, err := execCLI(t, cliOptions{client: client}, args...)
+		require.Error(t, err, "args=%v", args)
+		assert.False(t, strings.Contains(err.Error(), "unexpected HTTP"), "args=%v err=%v", args, err)
+	}
+}

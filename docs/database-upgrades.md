@@ -1,6 +1,6 @@
 # Database upgrades
 
-The current schema is version 30. Schema 27 (shipped in 0.7.0) is the oldest
+Current schema is version 30. Schema 27 (shipped in 0.7.0) is the oldest
 schema supported by automatic upgrades, starting with `028_evals_store_reset.sql`.
 
 ## Open a database
@@ -23,24 +23,30 @@ original viewer or choose a new `--db` path and reload source data. Malformed
 metadata requires a known-good backup or a new database. Downgrades are unsupported.
 
 The application schema version is separate from the DuckDB engine version,
-currently 2.0.0. SQL migrations require DuckDB to open the file; they cannot
+currently 2.0.0. SQL migrations require DuckDB to open the file, so they cannot
 convert an unreadable engine file format. All viewer builds share the schema
 and migration chain.
 
-## Add a migration
+## Release-synced migrations
 
-1. Increment `schema.Version` and update the current SQL definitions in
-   [`queries/ddl`](../desktopexporter/internal/store/queries/ddl/), including
-   their `_order` manifests.
-2. Add `NNN_description.sql` under
+Migrations follow releases rather than intermediate pull requests:
+
+1. Migrations that shipped in a release tag are immutable (`028` and `029`
+   shipped in `v0.9.1`).
+2. Unreleased schema changes targeting the next release fold into the single
+   open release migration (`030`) and the current definitions in
+   [`queries/ddl`](../desktopexporter/internal/store/queries/ddl/) until that
+   release is tagged.
+3. When starting schema changes after a tagged release, increment
+   `schema.Version`, update [`queries/ddl`](../desktopexporter/internal/store/queries/ddl/)
+   including `_order` manifests, and add the next `NNN_description.sql` under
    [`schema/migrations`](../desktopexporter/internal/store/schema/migrations/).
-   The first step is `028_`. Published steps are immutable.
-3. Test populated upgrades, data preservation, equivalence with a fresh schema,
+4. Test populated upgrades, data preservation, equivalence with a fresh schema,
    reopening without replay, and rollback.
 
 Each step must preserve existing data and rebuild affected derived data.
 Use self-contained SQL that does not depend on current macro definitions.
-The runner owns the transaction and version stamp: migration SQL must not
+The runner owns the transaction and version stamp, so migration SQL must not
 contain transaction commands or write `schema_meta`.
 
 The runner checks for a complete, ordered, nonempty chain before changing any

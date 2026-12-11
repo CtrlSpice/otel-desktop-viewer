@@ -13,6 +13,11 @@ otel-desktop-viewer evals overview --dataset <dataset> --min-runs 2
 otel-desktop-viewer evals overview --case <case-key>
 otel-desktop-viewer evals errors --dataset <dataset>
 otel-desktop-viewer evals errors <run-id>
+otel-desktop-viewer evals tags --dataset <dataset>
+otel-desktop-viewer evals tag add <tag> --dataset <dataset> --case <case-key>
+otel-desktop-viewer evals tag remove <tag> --run <run-id>
+otel-desktop-viewer evals note "Triage note" --dataset <dataset> --case <case-key>
+otel-desktop-viewer evals note --clear --run <run-id>
 otel-desktop-viewer eval <run-id>
 otel-desktop-viewer eval <run-id-1> <run-id-2> --case <case-id>
 otel-desktop-viewer eval --step <step-id>

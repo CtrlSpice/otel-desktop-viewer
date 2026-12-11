@@ -108,6 +108,12 @@ func DeleteRun(ctx context.Context, st *store.Store, runID string) (bool, error)
 		if _, execErr := tx.ExecContext(ctx, `delete from eval_step_rows where experiment_id = ?::uuid`, canonical); execErr != nil {
 			return fmt.Errorf("%w: %w", ErrEvalsDeleteInternal, execErr)
 		}
+		if _, execErr := tx.ExecContext(ctx, `delete from eval_tags where scope_kind = 'experiment' and evaluation = '' and scope_key = ?`, canonical); execErr != nil {
+			return fmt.Errorf("%w: %w", ErrEvalsDeleteInternal, execErr)
+		}
+		if _, execErr := tx.ExecContext(ctx, `delete from eval_notes where scope_kind = 'experiment' and evaluation = '' and scope_key = ?`, canonical); execErr != nil {
+			return fmt.Errorf("%w: %w", ErrEvalsDeleteInternal, execErr)
+		}
 		affected, rowsErr := res.RowsAffected()
 		if rowsErr != nil {
 			return fmt.Errorf("%w: %w", ErrEvalsDeleteInternal, rowsErr)
@@ -161,6 +167,12 @@ func DeleteExperiments(ctx context.Context, db *sql.DB, experimentIDs []string) 
 	if _, err := tx.ExecContext(ctx, `delete from eval_step_rows where experiment_id in (select id from uuid_list(?))`, cleaned); err != nil {
 		return fmt.Errorf("%w: %w", ErrEvalsDeleteInternal, err)
 	}
+	if _, err := tx.ExecContext(ctx, `delete from eval_tags where scope_kind = 'experiment' and evaluation = '' and scope_key = any(?::varchar[])`, cleaned); err != nil {
+		return fmt.Errorf("%w: %w", ErrEvalsDeleteInternal, err)
+	}
+	if _, err := tx.ExecContext(ctx, `delete from eval_notes where scope_kind = 'experiment' and evaluation = '' and scope_key = any(?::varchar[])`, cleaned); err != nil {
+		return fmt.Errorf("%w: %w", ErrEvalsDeleteInternal, err)
+	}
 	if len(ownerIDs) > 0 {
 		if err := searchindex.DeleteOwnersByIDs(ctx, tx, ownerIDs); err != nil {
 			return fmt.Errorf("%w: %w", ErrEvalsDeleteInternal, err)
@@ -193,6 +205,12 @@ func Clear(ctx context.Context, db *sql.DB) error {
 		return fmt.Errorf("%w: %w", ErrEvalsDeleteInternal, err)
 	}
 	if _, err := tx.ExecContext(ctx, `truncate table eval_step_rows`); err != nil {
+		return fmt.Errorf("%w: %w", ErrEvalsDeleteInternal, err)
+	}
+	if _, err := tx.ExecContext(ctx, `truncate table eval_tags`); err != nil {
+		return fmt.Errorf("%w: %w", ErrEvalsDeleteInternal, err)
+	}
+	if _, err := tx.ExecContext(ctx, `truncate table eval_notes`); err != nil {
 		return fmt.Errorf("%w: %w", ErrEvalsDeleteInternal, err)
 	}
 	if _, err := tx.ExecContext(ctx, `delete from ingest_rejections where signal = ?`, RejectionSignal); err != nil {

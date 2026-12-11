@@ -452,6 +452,126 @@ func TestEvalsOpenRPCAndArrowEndToEnd(t *testing.T) {
 	_, err = handler.Handle(context.Background(), createRPCRequest("getEvalCase", []any{[]string{run1}}))
 	require.ErrorIs(t, err, jsonrpc2.ErrInvalidParams)
 
+	// 5.6 Local Eval Tags & Notes (OpenRPC, error codes -32020..-32023, commitbridge revision, Arrow & JSON hydration)
+	revBefore, _, closed := st.CommitSnapshot()
+	require.False(t, closed)
+
+	addCaseTag := validateRPC("addEvalTag", map[string]any{
+		"scopeKind":  "case",
+		"evaluation": "orca-bench",
+		"scopeKey":   sharedCaseID,
+		"tag":        "  Bad   Grader ",
+	}).(map[string]any)
+	require.Equal(t, "case", addCaseTag["scopeKind"])
+	require.Equal(t, "orca-bench", addCaseTag["evaluation"])
+	require.Equal(t, sharedCaseID, addCaseTag["scopeKey"])
+	require.Equal(t, "bad grader", addCaseTag["tag"])
+	require.Equal(t, []any{"bad grader"}, addCaseTag["tags"])
+
+	revAfterTag, _, _ := st.CommitSnapshot()
+	require.Greater(t, revAfterTag, revBefore)
+
+	_ = validateRPC("addEvalTag", map[string]any{
+		"scopeKind":  "experiment",
+		"evaluation": "",
+		"scopeKey":   run1,
+		"tag":        "baseline",
+	})
+	_ = validateRPC("setEvalNote", map[string]any{
+		"scopeKind":  "case",
+		"evaluation": "orca-bench",
+		"scopeKey":   sharedCaseID,
+		"note":       "  flaky verifier timeout  ",
+	})
+	setExpNote := validateRPC("setEvalNote", map[string]any{
+		"scopeKind":  "experiment",
+		"evaluation": "",
+		"scopeKey":   run1,
+		"note":       "run1 note",
+	}).(map[string]any)
+	require.Equal(t, "run1 note", setExpNote["note"])
+
+	listedTags := validateRPC("listEvalTags", map[string]any{"evaluation": "orca-bench"}).(map[string]any)
+	require.Len(t, listedTags["tags"].([]any), 2)
+
+	// Verify hydrated fields in searchEvalRunSummaries, getEvalRunView, and getEvalCase (RPC + Arrow).
+	hydratedSums := validateRPC("searchEvalRunSummaries", map[string]any{"datasets": []string{"orca-bench"}}).([]any)
+	require.Len(t, hydratedSums, 2)
+	var run1Summary map[string]any
+	for _, entry := range hydratedSums {
+		m := entry.(map[string]any)
+		if m["id"] == run1 {
+			run1Summary = m
+		}
+	}
+	require.NotNil(t, run1Summary)
+	require.Equal(t, []any{"baseline"}, run1Summary["localTags"])
+	require.Equal(t, "run1 note", run1Summary["localNote"])
+	require.Equal(t, json.Number("1"), run1Summary["taggedCaseCount"])
+	require.NotEmpty(t, run1Summary["availableLocalTags"].([]any))
+
+	hydratedView := validateRPC("getEvalRunView", map[string]any{"runID": run2}).(map[string]any)
+	require.Equal(t, json.Number("1"), hydratedView["run"].(map[string]any)["taggedCaseCount"])
+	require.NotEmpty(t, hydratedView["storedFacets"].([]any))
+	require.Equal(t, []any{map[string]any{"tag": "bad grader", "count": json.Number("1")}}, hydratedView["localTagFacets"])
+	viewCase := hydratedView["cases"].([]any)[0].(map[string]any)
+	require.Equal(t, sharedCaseID, viewCase["compareKey"])
+	require.Equal(t, []any{"bad grader"}, viewCase["localTags"])
+	require.Equal(t, "flaky verifier timeout", viewCase["localNote"])
+
+	hydratedCase := validateRPC("getEvalCase", map[string]any{"runIDs": []string{run2}, "caseID": sharedCaseID}).(map[string]any)
+	caseObj := hydratedCase["case"].(map[string]any)
+	require.Equal(t, sharedCaseID, caseObj["compareKey"])
+	require.Equal(t, []any{"bad grader"}, caseObj["localTags"])
+	require.Equal(t, "flaky verifier timeout", caseObj["localNote"])
+
+	hydratedSumBatch := readEvalArrowDataset(t, handler, "searchEvalRunSummaries", `{"datasets":["orca-bench"]}`)
+	defer hydratedSumBatch.Release()
+	require.NotEmpty(t, hydratedSumBatch.Schema().FieldIndices("localTags"))
+	require.NotEmpty(t, hydratedSumBatch.Schema().FieldIndices("localNote"))
+	require.NotEmpty(t, hydratedSumBatch.Schema().FieldIndices("taggedCaseCount"))
+	require.NotEmpty(t, hydratedSumBatch.Schema().FieldIndices("availableLocalTags"))
+
+	hydratedViewBatch := readEvalArrowDataset(t, handler, "getEvalRunView", `{"runID":"`+run2+`"}`)
+	defer hydratedViewBatch.Release()
+	require.NotEmpty(t, hydratedViewBatch.Schema().FieldIndices("storedFacets"))
+	require.NotEmpty(t, hydratedViewBatch.Schema().FieldIndices("localTagFacets"))
+
+	hydratedCaseBatch := readEvalArrowDataset(t, handler, "getEvalCase", `{"runIDs":["`+run2+`"],"caseID":"`+sharedCaseID+`"}`)
+	defer hydratedCaseBatch.Release()
+	hydratedCaseStruct := hydratedCaseBatch.Column(hydratedCaseBatch.Schema().FieldIndices("case")[0]).(*array.Struct).DataType().(*arrow.StructType)
+	require.NotEmpty(t, hydratedCaseStruct.FieldIndices("compareKey"))
+	require.NotEmpty(t, hydratedCaseStruct.FieldIndices("localTags"))
+	require.NotEmpty(t, hydratedCaseStruct.FieldIndices("localNote"))
+
+	// Annotation error codes -32020..-32023.
+	_, err = handler.Handle(context.Background(), createRPCRequest("addEvalTag", map[string]any{
+		"scopeKind": "invalid", "evaluation": "", "scopeKey": run1, "tag": "flaky",
+	}))
+	require.ErrorIs(t, err, rpc.ErrInvalidEvalAnnotationScope)
+	_, err = handler.Handle(context.Background(), createRPCRequest("addEvalTag", map[string]any{
+		"scopeKind": "case", "evaluation": "orca-bench", "scopeKey": sharedCaseID, "tag": "   ",
+	}))
+	require.ErrorIs(t, err, rpc.ErrInvalidEvalTag)
+	_, err = handler.Handle(context.Background(), createRPCRequest("setEvalNote", map[string]any{
+		"scopeKind": "case", "evaluation": "orca-bench", "scopeKey": sharedCaseID, "note": string(bytes.Repeat([]byte("a"), 2001)),
+	}))
+	require.ErrorIs(t, err, rpc.ErrEvalNoteTooLong)
+	_, err = handler.Handle(context.Background(), createRPCRequest("addEvalTag", map[string]any{
+		"scopeKind": "experiment", "evaluation": "", "scopeKey": "00000000-0000-0000-0000-000000000099", "tag": "flaky",
+	}))
+	require.ErrorIs(t, err, rpc.ErrEvalAnnotationTargetNotFound)
+
+	// Clear note and remove tag via RPC.
+	clearedNoteRes := validateRPC("setEvalNote", map[string]any{
+		"scopeKind": "case", "evaluation": "orca-bench", "scopeKey": sharedCaseID, "note": "",
+	}).(map[string]any)
+	require.Equal(t, "", clearedNoteRes["note"])
+	remTagRes := validateRPC("removeEvalTag", map[string]any{
+		"scopeKind": "case", "evaluation": "orca-bench", "scopeKey": sharedCaseID, "tag": "BAD GRADER",
+	}).(map[string]any)
+	require.Empty(t, remTagRes["tags"].([]any))
+
 	// 6. Delete run & clear evals
 	delRes := validateRPC("deleteEvalRun", map[string]any{"runID": run1}).(map[string]any)
 	require.Equal(t, true, delRes["deleted"])

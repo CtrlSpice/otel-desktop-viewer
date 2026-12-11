@@ -20,25 +20,33 @@ import (
 
 // Evals JSON-RPC error codes, allocated after the shared telemetry codes.
 const (
-	ErrCodeEvalRunNotFound   = -32012
-	ErrCodeInvalidEvalRunID  = -32013
-	ErrCodeEvalCaseNotFound  = -32014
-	ErrCodeInvalidEvalCaseID = -32015
-	ErrCodeAmbiguousEvalCase = -32016
-	ErrCodeEvalStepNotFound  = -32017
-	ErrCodeInvalidEvalStepID = -32018
-	ErrCodeAmbiguousEvalStep = -32019
+	ErrCodeEvalRunNotFound              = -32012
+	ErrCodeInvalidEvalRunID             = -32013
+	ErrCodeEvalCaseNotFound             = -32014
+	ErrCodeInvalidEvalCaseID            = -32015
+	ErrCodeAmbiguousEvalCase            = -32016
+	ErrCodeEvalStepNotFound             = -32017
+	ErrCodeInvalidEvalStepID            = -32018
+	ErrCodeAmbiguousEvalStep            = -32019
+	ErrCodeInvalidEvalAnnotationScope   = -32020
+	ErrCodeInvalidEvalTag               = -32021
+	ErrCodeEvalNoteTooLong              = -32022
+	ErrCodeEvalAnnotationTargetNotFound = -32023
 )
 
 var (
-	ErrEvalRunNotFound   = jsonrpc2.NewError(ErrCodeEvalRunNotFound, "Evaluation run not found")
-	ErrInvalidEvalRunID  = jsonrpc2.NewError(ErrCodeInvalidEvalRunID, "Invalid evaluation run ID")
-	ErrEvalCaseNotFound  = jsonrpc2.NewError(ErrCodeEvalCaseNotFound, "Evaluation case not found")
-	ErrInvalidEvalCaseID = jsonrpc2.NewError(ErrCodeInvalidEvalCaseID, "Invalid evaluation case ID")
-	ErrAmbiguousEvalCase = jsonrpc2.NewError(ErrCodeAmbiguousEvalCase, "Evaluation case identifier matches multiple cases")
-	ErrEvalStepNotFound  = jsonrpc2.NewError(ErrCodeEvalStepNotFound, "Evaluation step not found")
-	ErrInvalidEvalStepID = jsonrpc2.NewError(ErrCodeInvalidEvalStepID, "Invalid evaluation step ID")
-	ErrAmbiguousEvalStep = jsonrpc2.NewError(ErrCodeAmbiguousEvalStep, "Evaluation step identifier matches multiple runs")
+	ErrEvalRunNotFound              = jsonrpc2.NewError(ErrCodeEvalRunNotFound, "Evaluation run not found")
+	ErrInvalidEvalRunID             = jsonrpc2.NewError(ErrCodeInvalidEvalRunID, "Invalid evaluation run ID")
+	ErrEvalCaseNotFound             = jsonrpc2.NewError(ErrCodeEvalCaseNotFound, "Evaluation case not found")
+	ErrInvalidEvalCaseID            = jsonrpc2.NewError(ErrCodeInvalidEvalCaseID, "Invalid evaluation case ID")
+	ErrAmbiguousEvalCase            = jsonrpc2.NewError(ErrCodeAmbiguousEvalCase, "Evaluation case identifier matches multiple cases")
+	ErrEvalStepNotFound             = jsonrpc2.NewError(ErrCodeEvalStepNotFound, "Evaluation step not found")
+	ErrInvalidEvalStepID            = jsonrpc2.NewError(ErrCodeInvalidEvalStepID, "Invalid evaluation step ID")
+	ErrAmbiguousEvalStep            = jsonrpc2.NewError(ErrCodeAmbiguousEvalStep, "Evaluation step identifier matches multiple runs")
+	ErrInvalidEvalAnnotationScope   = jsonrpc2.NewError(ErrCodeInvalidEvalAnnotationScope, "Invalid evaluation annotation scope")
+	ErrInvalidEvalTag               = jsonrpc2.NewError(ErrCodeInvalidEvalTag, "Invalid evaluation tag")
+	ErrEvalNoteTooLong              = jsonrpc2.NewError(ErrCodeEvalNoteTooLong, "Evaluation note exceeds maximum length")
+	ErrEvalAnnotationTargetNotFound = jsonrpc2.NewError(ErrCodeEvalAnnotationTargetNotFound, "Evaluation annotation target not found")
 )
 
 func init() {
@@ -49,6 +57,10 @@ func init() {
 	MethodParamNames["getEvalDatasetOverview"] = []string{"startTime", "endTime", "query", "datasets", "minRuns", "caseLimit", "caseSort"}
 	MethodParamNames["getEvalDatasetCaseOutcomes"] = []string{"startTime", "endTime", "query", "datasets", "canonicalCaseKey", "limit"}
 	MethodParamNames["getEvalStepErrorFacets"] = []string{"runIDs", "datasets", "startTime", "endTime", "query", "limit"}
+	MethodParamNames["addEvalTag"] = []string{"scopeKind", "evaluation", "scopeKey", "tag"}
+	MethodParamNames["removeEvalTag"] = []string{"scopeKind", "evaluation", "scopeKey", "tag"}
+	MethodParamNames["setEvalNote"] = []string{"scopeKind", "evaluation", "scopeKey", "note"}
+	MethodParamNames["listEvalTags"] = []string{"evaluation"}
 	MethodParamNames["deleteEvalRun"] = []string{"runID"}
 }
 
@@ -90,6 +102,14 @@ func mapEvalStoreError(err error) error {
 		return ErrInvalidQuery
 	case errors.Is(err, evals.ErrInvalidEvalLimit):
 		return jsonrpc2.ErrInvalidParams
+	case errors.Is(err, evals.ErrInvalidEvalAnnotationScope):
+		return ErrInvalidEvalAnnotationScope
+	case errors.Is(err, evals.ErrInvalidEvalTag):
+		return ErrInvalidEvalTag
+	case errors.Is(err, evals.ErrEvalNoteTooLong):
+		return ErrEvalNoteTooLong
+	case errors.Is(err, evals.ErrAnnotationTargetNotFound):
+		return ErrEvalAnnotationTargetNotFound
 	default:
 		return nil
 	}
@@ -120,6 +140,18 @@ func (h *Handler) handleEvals(ctx context.Context, req *jsonrpc2.Request) (any, 
 		return res, true, err
 	case "getEvalStepErrorFacets":
 		res, err := h.getEvalStepErrorFacets(ctx, req)
+		return res, true, err
+	case "addEvalTag":
+		res, err := h.addEvalTag(ctx, req)
+		return res, true, err
+	case "removeEvalTag":
+		res, err := h.removeEvalTag(ctx, req)
+		return res, true, err
+	case "setEvalNote":
+		res, err := h.setEvalNote(ctx, req)
+		return res, true, err
+	case "listEvalTags":
+		res, err := h.listEvalTags(ctx, req)
 		return res, true, err
 	case "deleteEvalRun":
 		res, err := h.deleteEvalRun(ctx, req)
@@ -655,6 +687,98 @@ func (h *Handler) getEvalStep(ctx context.Context, req *jsonrpc2.Request) (any, 
 			return evalStepNotFoundResult{Status: "notFound", StepID: args.stepID, RunID: targetRunID}, nil
 		}
 		return evalStepFoundResult{Status: "found", RunID: *targetRunID, Step: step}, nil
+	})
+}
+
+func parseEvalAnnotationWriteParams(raw json.RawMessage) (scopeKind, evaluation, scopeKey, value string, err error) {
+	params, err := decodePositionalParams(raw, 4, 4)
+	if err != nil {
+		return "", "", "", "", err
+	}
+	scopeKind, ok := params[0].(string)
+	if !ok {
+		return "", "", "", "", jsonrpc2.ErrInvalidParams
+	}
+	if params[1] != nil {
+		evaluation, ok = params[1].(string)
+		if !ok {
+			return "", "", "", "", jsonrpc2.ErrInvalidParams
+		}
+	}
+	scopeKey, ok = params[2].(string)
+	if !ok {
+		return "", "", "", "", jsonrpc2.ErrInvalidParams
+	}
+	value, ok = params[3].(string)
+	if !ok {
+		return "", "", "", "", jsonrpc2.ErrInvalidParams
+	}
+	return scopeKind, evaluation, scopeKey, value, nil
+}
+
+func (h *Handler) addEvalTag(ctx context.Context, req *jsonrpc2.Request) (any, error) {
+	scopeKind, evaluation, scopeKey, tag, err := parseEvalAnnotationWriteParams(req.Params)
+	if err != nil {
+		return nil, err
+	}
+	var out evals.EvalTagMutationResult
+	if err := h.store.WithDBWrite(func(db *sql.DB) error {
+		var innerErr error
+		out, innerErr = evals.AddTag(ctx, db, scopeKind, evaluation, scopeKey, tag)
+		return innerErr
+	}); err != nil {
+		return nil, h.handleStoreError(ctx, err)
+	}
+	return out, nil
+}
+
+func (h *Handler) removeEvalTag(ctx context.Context, req *jsonrpc2.Request) (any, error) {
+	scopeKind, evaluation, scopeKey, tag, err := parseEvalAnnotationWriteParams(req.Params)
+	if err != nil {
+		return nil, err
+	}
+	var out evals.EvalTagMutationResult
+	if err := h.store.WithDBWrite(func(db *sql.DB) error {
+		var innerErr error
+		out, innerErr = evals.RemoveTag(ctx, db, scopeKind, evaluation, scopeKey, tag)
+		return innerErr
+	}); err != nil {
+		return nil, h.handleStoreError(ctx, err)
+	}
+	return out, nil
+}
+
+func (h *Handler) setEvalNote(ctx context.Context, req *jsonrpc2.Request) (any, error) {
+	scopeKind, evaluation, scopeKey, note, err := parseEvalAnnotationWriteParams(req.Params)
+	if err != nil {
+		return nil, err
+	}
+	var out evals.EvalNoteMutationResult
+	if err := h.store.WithDBWrite(func(db *sql.DB) error {
+		var innerErr error
+		out, innerErr = evals.SetNote(ctx, db, scopeKind, evaluation, scopeKey, note)
+		return innerErr
+	}); err != nil {
+		return nil, h.handleStoreError(ctx, err)
+	}
+	return out, nil
+}
+
+func (h *Handler) listEvalTags(ctx context.Context, req *jsonrpc2.Request) (any, error) {
+	params, err := decodePositionalParams(req.Params, 0, 1)
+	if err != nil {
+		return nil, err
+	}
+	evaluation := ""
+	if len(params) == 1 && params[0] != nil {
+		rawEval, ok := params[0].(string)
+		if !ok {
+			return nil, jsonrpc2.ErrInvalidParams
+		}
+		evaluation = rawEval
+	}
+	return handlerRead(ctx, h, func(db *sql.DB) (evals.EvalTagListResult, error) {
+		return evals.ListTags(ctx, db, evaluation)
 	})
 }
 
