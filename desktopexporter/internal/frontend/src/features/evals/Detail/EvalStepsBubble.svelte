@@ -108,6 +108,7 @@
     resetKey?: unknown
     jumpRequest?: EvalStepJumpRequest | null
     focusedStep?: EvalFocusedStep | null
+    matchedStepIDs?: ReadonlySet<string> | null
     hydratedStepPayloads?: ReadonlyMap<string, EvalStepDetail>
     onRequestStepDetail?: (runID: string, stepID: string) => void
     onJumpApplied?: (jump: EvalStepJumpRequest) => void
@@ -120,6 +121,7 @@
     resetKey = null,
     jumpRequest = null,
     focusedStep = null,
+    matchedStepIDs = null,
     hydratedStepPayloads,
     onRequestStepDetail,
     onJumpApplied,
@@ -151,7 +153,11 @@
     const detail = hydratedStepPayloads?.get(
       stepPayloadKey(group.runID, step.id)
     )
-    return detail ? detail.step : step
+    if (!detail) return step
+    return {
+      ...detail.step,
+      errorPatternKey: detail.step.errorPatternKey ?? step.errorPatternKey,
+    }
   }
 
   function stepHasLoadedPayload(
@@ -653,7 +659,10 @@
     if (!activeGroup) return []
     const out: number[] = []
     for (let i = 0; i < activeGroup.steps.length; i++) {
-      if (isEvalStepFailed(activeGroup.steps[i]!)) out.push(i)
+      const step = activeGroup.steps[i]!
+      if (!isEvalStepFailed(step)) continue
+      if (matchedStepIDs !== null && !matchedStepIDs.has(step.id)) continue
+      out.push(i)
     }
     return out
   })
@@ -663,7 +672,11 @@
     const out: number[] = []
     for (let i = 0; i < maxLoadedCompareSteps; i++) {
       if (
-        resolvedGroups.some(g => g.steps[i] && isEvalStepFailed(g.steps[i]!))
+        resolvedGroups.some(g => {
+          const step = g.steps[i]
+          if (!step || !isEvalStepFailed(step)) return false
+          return matchedStepIDs !== null ? matchedStepIDs.has(step.id) : true
+        })
       ) {
         out.push(i)
       }
@@ -1324,6 +1337,7 @@
         {groups}
         activeGroupKey={activeGroup?.groupKey ?? null}
         activeStepIndex={activeIndex}
+        {matchedStepIDs}
         {resetKey}
         onSelectStep={selectStepInGroup}
       />

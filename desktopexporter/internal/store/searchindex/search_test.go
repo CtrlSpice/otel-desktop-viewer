@@ -746,3 +746,88 @@ func TestCombineGroupNegatedMultiWordAndCaseOnlyMaskJoins(t *testing.T) {
 	require.NotContains(t, expWhere, "from eval_cases c left join search_eval_res_masks_")
 	require.NotContains(t, expWhere, "from eval_cases c left join search_eval_res_grade_masks_")
 }
+
+func TestScalarStepQueriesUseEvalStepRowsWithoutPayloadJoin(t *testing.T) {
+	t.Parallel()
+	stepMapper := search.Resolver("experiment", map[string]search.ValueOwner{
+		"experiment": {Documents: map[string]string{"config": "e.config", "metadata": "e.metadata"}},
+		"case":       {Documents: map[string]string{"input": "c.input", "target": "c.target", "metadata": "c.metadata"}, Correlation: "eval_cases c where c.experiment_id = e.id"},
+		"result":     {Documents: map[string]string{"output": "r.output", "extras": "r.extras"}, Correlation: "eval_results r where r.experiment_id = e.id"},
+		"grade":      {Documents: map[string]string{"extras": "g.extras"}, Correlation: "eval_grades g where g.experiment_id = e.id"},
+		"step":       {Documents: map[string]string{"input": "st.input", "output": "st.output", "extras": "st.extras"}, Correlation: "eval_steps st where st.experiment_id = e.id"},
+	}, func(f *search.FieldDefinition) (search.ResolvedExpression, error) {
+		switch f.Name {
+		case "step.name":
+			return search.Text("st.name"), nil
+		case "step.hasError":
+			return search.Boolean("((st.error_message is not null and trim(st.error_message) <> '') or lower(coalesce(st.status, '')) in ('error', 'errored', 'fail', 'failed'))"), nil
+		case "step.errorPattern":
+			return search.Text("case when st.error_message is not null then st.error_message else null::varchar end"), nil
+		default:
+			return search.Text("e." + f.Name), nil
+		}
+	}, search.RejectUnindexedText)
+
+	scalarCases := []struct {
+		name string
+		node *search.QueryNode
+	}{
+		{
+			name: "step.name",
+			node: &search.QueryNode{Type: "condition", Query: &search.Query{
+				Field:         &search.FieldDefinition{Name: "step.name", SearchScope: "field", Type: "string"},
+				FieldOperator: "=",
+				Value:         "grafana_query_prometheus",
+			}},
+		},
+		{
+			name: "step.hasError",
+			node: &search.QueryNode{Type: "condition", Query: &search.Query{
+				Field:         &search.FieldDefinition{Name: "step.hasError", SearchScope: "field", Type: "boolean"},
+				FieldOperator: "=",
+				Value:         "true",
+			}},
+		},
+		{
+			name: "step.errorPattern",
+			node: &search.QueryNode{Type: "condition", Query: &search.Query{
+				Field:         &search.FieldDefinition{Name: "step.errorPattern", SearchScope: "field", Type: "string"},
+				FieldOperator: "CONTAINS",
+				Value:         "timeout",
+			}},
+		},
+	}
+
+	for _, tc := range scalarCases {
+		t.Run(tc.name, func(t *testing.T) {
+			require.False(t, QueryStepNeedsPayload(tc.node))
+
+			cte, _, _, err := BuildSearchSQL(tc.node, stepMapper, "", nil, "experiment", "search_record.root_key = e.id::varchar")
+			require.NoError(t, err)
+			require.Contains(t, cte, "eval_step_rows st")
+			require.NotContains(t, cte, "eval_steps")
+			require.NotContains(t, cte, "eval_step_payloads")
+
+			_, caseWhere, _, err := BuildEvalCaseMatchSQL(tc.node, stepMapper, EvalCaseMatchOptions{
+				RunIDParam:   "$1::uuid",
+				CasesTable:   "exp_cases",
+				ResultsTable: "exp_results",
+				GradesTable:  "exp_grades",
+			})
+			require.NoError(t, err)
+			require.Contains(t, caseWhere, "eval_step_rows st")
+			require.NotContains(t, caseWhere, "eval_steps")
+			require.NotContains(t, caseWhere, "eval_step_payloads")
+		})
+	}
+
+	payloadNode := &search.QueryNode{Type: "condition", Query: &search.Query{
+		Field:         &search.FieldDefinition{Owner: "step", Path: []any{"input", "prompt"}, SearchScope: "field", Type: "string"},
+		FieldOperator: "CONTAINS",
+		Value:         "latency",
+	}}
+	require.True(t, QueryStepNeedsPayload(payloadNode))
+	cte, _, _, err := BuildSearchSQL(payloadNode, stepMapper, "", nil, "experiment", "search_record.root_key = e.id::varchar")
+	require.NoError(t, err)
+	require.Contains(t, cte, "eval_steps st")
+}

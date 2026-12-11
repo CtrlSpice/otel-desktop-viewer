@@ -34,11 +34,11 @@
   }
 
   const COLUMNS: ResizableTableColumn[] = [
-    { id: 'caseName', label: 'Test case', min: 140, width: 220 },
-    { id: 'passPowK', label: 'Pass^k', min: 112, width: 124 },
-    { id: 'passAt1', label: 'Pass@1', min: 96, width: 104 },
-    { id: 'meanCost', label: 'Cost', min: 72, width: 80 },
-    { id: 'meanDuration', label: 'Duration', min: 92, width: 96 },
+    { id: 'caseName', label: 'Test case', min: 112, width: 140 },
+    { id: 'passPowK', label: 'Pass^k', min: 100, width: 106 },
+    { id: 'passAt1', label: 'Pass@1', min: 90, width: 96 },
+    { id: 'meanCost', label: 'Cost', min: 64, width: 70 },
+    { id: 'meanDuration', label: 'Duration', min: 80, width: 84 },
   ]
 
   const FILTER_OPTIONS: readonly {

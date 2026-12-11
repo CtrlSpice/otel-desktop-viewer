@@ -28,6 +28,7 @@ export type EvalBarcodeSlot = {
   readonly endIndex: number
   readonly errorIndices: readonly number[]
   readonly hasError: boolean
+  readonly dimError?: boolean
   readonly selected: boolean
   readonly tooltip: string
 }
@@ -285,7 +286,8 @@ export function buildBarcodeSlots(
   maxSteps: number,
   steps: readonly EvalStep[],
   variant: 'left' | 'right',
-  selectedIndex: number | null = null
+  selectedIndex: number | null = null,
+  matchedStepIDs: ReadonlySet<string> | null = null
 ): EvalBarcodeLayout {
   const actualSteps = Math.max(0, steps.length > 0 ? steps.length : stepCount)
   const effectiveMax = Math.max(1, maxSteps, actualSteps)
@@ -331,6 +333,13 @@ export function buildBarcodeSlots(
       }
     }
     const hasError = binErrs.length > 0
+    const dimError =
+      hasError &&
+      matchedStepIDs !== null &&
+      !binErrs.some(idx => {
+        const step = steps[idx]
+        return step ? matchedStepIDs.has(step.id) : false
+      })
     const sliceLen = endIndex - startIndex
     const targetIdx = hasError ? binErrs[0]! : startIndex
     const targetStep = steps[targetIdx]
@@ -367,6 +376,7 @@ export function buildBarcodeSlots(
       endIndex,
       errorIndices: binErrs,
       hasError,
+      dimError,
       selected,
       tooltip,
     })

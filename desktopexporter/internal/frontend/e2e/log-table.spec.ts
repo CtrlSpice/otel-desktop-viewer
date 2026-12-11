@@ -567,12 +567,7 @@ test('Details pins enriched trace context above scrolling fields', async ({
       errorColour
     )
   }
-  await trace
-    .getByRole('link', {
-      name: `Open span ${spanID} in trace ${traceID}`,
-      exact: true,
-    })
-    .click()
+  await traceLink.click()
   await expect(page).toHaveURL(new RegExp(`/traces/${traceID}\\?`))
   expect(new URL(page.url()).searchParams.get('span')).toBe(spanID)
   expect(new URL(page.url()).searchParams.get('time')).toBe('all')

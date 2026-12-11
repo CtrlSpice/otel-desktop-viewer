@@ -20,8 +20,13 @@
   import TableColumnHeading from '@/components/shared/Tables/TableColumnHeading.svelte'
   import { selectableTableRow } from '@/components/shared/Tables/selectable-table-row'
   import { escapeForSelector } from '@/components/shared/Tables/table-keyboard-nav'
+  import ListFilter from '@/components/shared/Search/ListFilter.svelte'
   import TreeRowIdentity from '@/components/shared/Tree/TreeRowIdentity.svelte'
-  import type { EvalCase, EvalRunDetail } from '@/types/eval-types'
+  import type {
+    EvalCase,
+    EvalRunDetail,
+    EvalStepErrorFacets,
+  } from '@/types/eval-types'
   import {
     evalHeaderSubmeta,
     evalRunDisplayName,
@@ -33,9 +38,20 @@
   import {
     atomicTraceRef,
     findClosestVisibleStepID,
+    type EvalFocusedStep,
     type EvalStepJumpRequest,
     type EvalUserSelectedStep,
   } from './eval-steps'
+  import {
+    collectMatchedStepIDs,
+    collectMatchingSingleRunCaseIDs,
+    evalStepToolKey,
+    formatErrorPatternFacetTitle,
+    formatToolErrorFacetTitle,
+    hasActiveStepErrorFilter,
+    resolveSingleRunFilterFocus,
+    type EvalStepErrorSelection,
+  } from './eval-step-error-filters'
   import { floatingTooltip } from './floating-tooltip'
   import './eval-steps.css'
   import {
@@ -74,13 +90,18 @@
     hasActiveSearch?: boolean
     selectedRowID?: string | null
     runColor?: string
+    stepErrorFacets?: EvalStepErrorFacets | null
+    stepErrorFacetsError?: string | null
     disabledDefaultColumnIDs?: SvelteSet<string>
     enabledOptionalColumnIDs?: SvelteSet<string>
     right?: Snippet
+    onRetryStepErrorFacets?: () => void
     onRequestCaseSteps?: (runID: string, caseID: string) => void
     onExpandAllSteps?: (runID: string, caseIDs: readonly string[]) => void
     onCollapseAllSteps?: () => void
     onSelectStepRange?: (jump: EvalStepJumpRequest) => void
+    onFilterFocus?: (target: EvalFocusedStep | null) => void
+    onStepErrorSelectionChange?: (selection: EvalStepErrorSelection) => void
   }
 
   let {
@@ -89,13 +110,18 @@
     hasActiveSearch = false,
     selectedRowID = $bindable<string | null>(null),
     runColor,
+    stepErrorFacets = null,
+    stepErrorFacetsError = null,
     disabledDefaultColumnIDs: providedDisabledDefaultColumnIDs,
     enabledOptionalColumnIDs: providedEnabledOptionalColumnIDs,
     right: providedRight,
+    onRetryStepErrorFacets,
     onRequestCaseSteps,
     onExpandAllSteps,
     onCollapseAllSteps,
     onSelectStepRange,
+    onFilterFocus,
+    onStepErrorSelectionChange,
   }: Props = $props()
 
   // Retain the last valid run across outgoing branch teardown when the
@@ -128,7 +154,23 @@
   let lastHydrationRunRef: EvalRunDetail | null = null
   let lastCaseHydrationSnapshots = new Map<string, CaseHydrationSnapshot>()
   let caseFilter = $state<EvalCaseFilterMode>('all')
+  let draftCaseFilter = $state<EvalCaseFilterMode>('all')
+  const selectedToolKeys = new SvelteSet<string>()
+  const selectedPatternKeys = new SvelteSet<string>()
+  const draftToolKeys = new SvelteSet<string>()
+  const draftPatternKeys = new SvelteSet<string>()
+  let toolSearch = $state('')
+  let patternSearch = $state('')
   let stepJumpSeq = 0
+  let stepFocusSeq = 0
+
+  function sameKeySet(left: ReadonlySet<string>, right: ReadonlySet<string>) {
+    if (left.size !== right.size) return false
+    for (const item of left) {
+      if (!right.has(item)) return false
+    }
+    return true
+  }
 
   const collapsedKeys = new SvelteSet<string>()
   const localDisabledDefaultColumnIDs = new SvelteSet<string>()
@@ -185,6 +227,13 @@
       lastHydrationRunRef = run
       userSort = null
       caseFilter = 'all'
+      draftCaseFilter = 'all'
+      selectedToolKeys.clear()
+      selectedPatternKeys.clear()
+      draftToolKeys.clear()
+      draftPatternKeys.clear()
+      toolSearch = ''
+      patternSearch = ''
       collapsedKeys.clear()
       if (countRunStepRows(run) > AUTO_COLLAPSE_STEP_THRESHOLD) {
         for (const key of expandableTreeKeys(run)) {
@@ -296,12 +345,76 @@
   )
   let failedCaseSet = $derived(new Set(failedCaseIDs))
 
+  let toolFacets = $derived(stepErrorFacets?.toolFacets ?? [])
+  let errorPatternFacets = $derived(stepErrorFacets?.errorPatterns ?? [])
+
+  let visibleToolFacets = $derived.by(() => {
+    const query = toolSearch.trim().toLowerCase()
+    if (!query) return toolFacets
+    return toolFacets.filter(
+      f =>
+        f.name.toLowerCase().includes(query) ||
+        f.kind.toLowerCase().includes(query)
+    )
+  })
+
+  let visiblePatternFacets = $derived.by(() => {
+    const query = patternSearch.trim().toLowerCase()
+    if (!query) return errorPatternFacets
+    return errorPatternFacets.filter(
+      p =>
+        p.displayPattern.toLowerCase().includes(query) ||
+        p.normalizedPattern.toLowerCase().includes(query) ||
+        (p.sampleMessage?.toLowerCase().includes(query) ?? false)
+    )
+  })
+
+  let stepErrorSelection = $derived<EvalStepErrorSelection>({
+    selectedToolKeys: new Set(selectedToolKeys),
+    selectedPatternKeys: new Set(selectedPatternKeys),
+  })
+
+  $effect(() => {
+    const selection = stepErrorSelection
+    untrack(() => {
+      onStepErrorSelectionChange?.(selection)
+    })
+  })
+
+  let stepErrorActive = $derived(hasActiveStepErrorFilter(stepErrorSelection))
+
+  let matchedStepCaseSet = $derived(
+    collectMatchingSingleRunCaseIDs(
+      stepErrorFacets?.matches ?? [],
+      stepErrorSelection,
+      run.id
+    )
+  )
+
+  function filterVisibleCasesFor(
+    statusFilter: EvalCaseFilterMode,
+    selection: EvalStepErrorSelection
+  ): EvalCase[] {
+    const stepCaseSet = collectMatchingSingleRunCaseIDs(
+      stepErrorFacets?.matches ?? [],
+      selection,
+      run.id
+    )
+    return matchedCases.filter(tc => {
+      if (stepCaseSet !== null && !stepCaseSet.has(tc.id)) return false
+      if (statusFilter === 'failed' && !failedCaseSet.has(tc.id)) return false
+      return true
+    })
+  }
+
   let visibleCases = $derived(
-    caseFilter === 'failed'
-      ? matchedCases.filter(tc => failedCaseSet.has(tc.id))
-      : matchedCases
+    filterVisibleCasesFor(caseFilter, stepErrorSelection)
   )
   let visibleCaseSet = $derived(new Set(visibleCases.map(tc => tc.id)))
+  let visibleFailedCaseIDs = $derived(
+    visibleCases.flatMap(tc => (failedCaseSet.has(tc.id) ? [tc.id] : []))
+  )
+  let visibleFailedCaseSet = $derived(new Set(visibleFailedCaseIDs))
 
   let rows = $derived(
     buildEvalTreeRows(run, visibleCases, collapsedKeys, currencyMode)
@@ -391,7 +504,7 @@
     expandableTreeKeys({ ...run, cases: matchedCases })
   )
   let totals = $derived.by<EvalFooterTotals>(() => {
-    if (hasActiveSearch || caseFilter !== 'all') {
+    if (hasActiveSearch || caseFilter !== 'all' || stepErrorActive) {
       if (visibleCases.length === 0 && run.cases.length > 0) {
         return {
           caseCount: 0,
@@ -428,27 +541,27 @@
   let selectedCaseOrderIndex = $derived(
     selectedCaseID === null
       ? -1
-      : matchedCases.findIndex(tc => tc.id === selectedCaseID)
+      : visibleCases.findIndex(tc => tc.id === selectedCaseID)
   )
 
   let selectedFailureIndex = $derived(
-    selectedCaseID === null ? -1 : failedCaseIDs.indexOf(selectedCaseID)
+    selectedCaseID === null ? -1 : visibleFailedCaseIDs.indexOf(selectedCaseID)
   )
 
   let previousFailedCaseID = $derived.by<string | null>(() => {
     if (selectedCaseOrderIndex <= 0) return null
-    const prior = matchedCases
+    const prior = visibleCases
       .slice(0, selectedCaseOrderIndex)
-      .findLast(tc => failedCaseSet.has(tc.id))
+      .findLast(tc => visibleFailedCaseSet.has(tc.id))
     return prior?.id ?? null
   })
 
   let nextFailedCaseID = $derived.by<string | null>(() => {
     const startIndex =
       selectedCaseOrderIndex < 0 ? 0 : selectedCaseOrderIndex + 1
-    const next = matchedCases
+    const next = visibleCases
       .slice(startIndex)
-      .find(tc => failedCaseSet.has(tc.id))
+      .find(tc => visibleFailedCaseSet.has(tc.id))
     return next?.id ?? null
   })
 
@@ -535,6 +648,30 @@
     tr?.focus({ preventScroll: true })
   }
 
+  function selectTreeRow(
+    targetRow: EvalTreeRow,
+    redirectCaseToRepeat: boolean
+  ) {
+    selectedRowID = targetRow.id
+    if (
+      stepErrorActive &&
+      (targetRow.kind === 'case' || targetRow.kind === 'repeat')
+    ) {
+      const focus = emitStepFocusForCase(
+        targetRow.caseID,
+        targetRow.kind === 'repeat' ? (targetRow.resultID ?? null) : null,
+        stepErrorSelection,
+        visibleCases
+      )
+      if (focus) {
+        if (redirectCaseToRepeat && targetRow.kind === 'case') {
+          selectedRowID = selectTargetRowForFocus(focus.caseID, focus.resultID)
+        }
+        onFilterFocus?.(focus)
+      }
+    }
+  }
+
   function handleRowKeydown(event: KeyboardEvent, row: EvalTreeRow) {
     if (event.target !== event.currentTarget) return
     if (
@@ -552,15 +689,121 @@
       if (row.toggleKey) toggleCollapse(row.toggleKey)
       return
     }
-    selectedRowID = resolved.target.id
+    selectTreeRow(resolved.target, false)
     void focusRowByID(resolved.target.id)
+  }
+
+  function syncDraftFilters() {
+    draftCaseFilter = caseFilter
+    draftToolKeys.clear()
+    for (const key of selectedToolKeys) {
+      draftToolKeys.add(key)
+    }
+    draftPatternKeys.clear()
+    for (const key of selectedPatternKeys) {
+      draftPatternKeys.add(key)
+    }
+    toolSearch = ''
+    patternSearch = ''
+  }
+
+  function clearDraftFilters() {
+    draftCaseFilter = 'all'
+    draftToolKeys.clear()
+    draftPatternKeys.clear()
+  }
+
+  function toggleDraftTool(key: string) {
+    if (draftToolKeys.has(key)) draftToolKeys.delete(key)
+    else draftToolKeys.add(key)
+  }
+
+  function toggleDraftPattern(key: string) {
+    if (draftPatternKeys.has(key)) draftPatternKeys.delete(key)
+    else draftPatternKeys.add(key)
+  }
+
+  function selectTargetRowForFocus(
+    caseID: string,
+    resultID: string | null
+  ): string {
+    const tc = run.cases.find(item => item.id === caseID)
+    if (tc && tc.results.length > 1 && resultID) {
+      collapsedKeys.delete(evalCaseRowID(caseID))
+      return evalRepeatRowID(caseID, resultID)
+    }
+    return evalCaseRowID(caseID)
+  }
+
+  function emitStepFocusForCase(
+    caseID: string,
+    resultID: string | null,
+    selection: EvalStepErrorSelection,
+    casesToCheck: readonly EvalCase[]
+  ): EvalFocusedStep | null {
+    return resolveSingleRunFilterFocus({
+      runID: run.id,
+      visibleCases: casesToCheck,
+      selection,
+      matches: stepErrorFacets?.matches ?? [],
+      nonce: ++stepFocusSeq,
+      preferredCaseID: caseID,
+      preferredResultID: resultID,
+    })
+  }
+
+  function applyDraftFilters() {
+    caseFilter = draftCaseFilter
+    selectedToolKeys.clear()
+    for (const key of draftToolKeys) {
+      selectedToolKeys.add(key)
+    }
+    selectedPatternKeys.clear()
+    for (const key of draftPatternKeys) {
+      selectedPatternKeys.add(key)
+    }
+    const nextSelection: EvalStepErrorSelection = {
+      selectedToolKeys: new Set(selectedToolKeys),
+      selectedPatternKeys: new Set(selectedPatternKeys),
+    }
+    if (!hasActiveStepErrorFilter(nextSelection)) {
+      onFilterFocus?.(null)
+      return
+    }
+    const nextVisible = filterVisibleCasesFor(draftCaseFilter, nextSelection)
+    const focus = resolveSingleRunFilterFocus({
+      runID: run.id,
+      visibleCases: nextVisible,
+      selection: nextSelection,
+      matches: stepErrorFacets?.matches ?? [],
+      nonce: ++stepFocusSeq,
+      preferredCaseID: selectedCaseID,
+    })
+    if (focus) {
+      selectedRowID = selectTargetRowForFocus(focus.caseID, focus.resultID)
+      onFilterFocus?.(focus)
+    } else {
+      onFilterFocus?.(null)
+    }
   }
 
   async function selectCaseAndReveal(caseID: string) {
     if (!visibleCaseSet.has(caseID)) {
       caseFilter = 'all'
     }
-    const rowID = evalCaseRowID(caseID)
+    let rowID = evalCaseRowID(caseID)
+    if (stepErrorActive) {
+      const focus = emitStepFocusForCase(
+        caseID,
+        null,
+        stepErrorSelection,
+        visibleCases
+      )
+      if (focus) {
+        rowID = selectTargetRowForFocus(focus.caseID, focus.resultID)
+        onFilterFocus?.(focus)
+      }
+    }
     selectedRowID = rowID
     await tick()
     const tr = hostEl?.querySelector<HTMLElement>(
@@ -710,9 +953,9 @@
     {/snippet}
 
     {#snippet metaCenter()}
-      {#if failedCaseIDs.length > 0}
+      {#if visibleFailedCaseIDs.length > 0}
         <ErrorNavigationBadge
-          count={failedCaseIDs.length}
+          count={visibleFailedCaseIDs.length}
           index={selectedFailureIndex >= 0 ? selectedFailureIndex + 1 : null}
           previous={previousFailedCaseID !== null}
           next={nextFailedCaseID !== null}
@@ -725,6 +968,18 @@
     {/snippet}
 
     {#snippet metaRight()}
+      {@const activeFilterCount =
+        (caseFilter === 'all' ? 0 : 1) +
+        selectedToolKeys.size +
+        selectedPatternKeys.size}
+      {@const draftFilterEmpty =
+        draftCaseFilter === 'all' &&
+        draftToolKeys.size === 0 &&
+        draftPatternKeys.size === 0}
+      {@const draftFilterUnchanged =
+        draftCaseFilter === caseFilter &&
+        sameKeySet(draftToolKeys, selectedToolKeys) &&
+        sameKeySet(draftPatternKeys, selectedPatternKeys)}
       <FilterPopover
         label="Case filter"
         tooltip="Filter cases"
@@ -732,7 +987,10 @@
         compact
         showHeader={false}
         showCount
-        count={caseFilter === 'all' ? 0 : 1}
+        count={activeFilterCount}
+        onOpenChange={open => {
+          if (open) syncDraftFilters()
+        }}
       >
         {#snippet icon()}
           <HugeiconsIcon
@@ -742,36 +1000,219 @@
             aria-hidden="true"
           />
         {/snippet}
-        {#snippet children(close)}
-          <FieldGroup label="Case filter" bare>
-            <div class="filter-options">
-              <FilterOption
-                selected={caseFilter === 'all'}
-                onclick={() => {
-                  caseFilter = 'all'
-                  close()
-                }}
-              >
-                <span>All cases</span>
-                <span class="tabular-nums text-subtle">
-                  [{matchedCases.length}]
-                </span>
-              </FilterOption>
-              <FilterOption
-                selected={caseFilter === 'failed'}
-                onclick={() => {
-                  caseFilter = 'failed'
-                  close()
-                }}
-              >
-                <span>Failed cases</span>
-                <span class="tabular-nums text-subtle">
-                  [{failedCaseIDs.length}]
-                </span>
-              </FilterOption>
-            </div>
-          </FieldGroup>
+
+        {#snippet footer(close)}
+          <button
+            type="button"
+            class="btn btn-ghost btn-sm text-sm font-normal"
+            aria-label="Clear case filters"
+            disabled={draftFilterEmpty}
+            onclick={clearDraftFilters}
+          >
+            Clear
+          </button>
+          <button
+            type="button"
+            class="btn btn-ghost btn-sm text-sm font-normal text-primary"
+            disabled={draftFilterUnchanged}
+            onclick={() => {
+              applyDraftFilters()
+              close()
+            }}
+          >
+            Apply
+          </button>
         {/snippet}
+
+        <FieldGroup label="Case filter" bare>
+          <div class="filter-options">
+            <FilterOption
+              selected={draftCaseFilter === 'all'}
+              onclick={() => {
+                draftCaseFilter = 'all'
+              }}
+            >
+              <span>All cases</span>
+              <span class="tabular-nums text-subtle">
+                [{matchedCases.length}]
+              </span>
+            </FilterOption>
+            <FilterOption
+              selected={draftCaseFilter === 'failed'}
+              onclick={() => {
+                draftCaseFilter = 'failed'
+              }}
+            >
+              <span>Failed cases</span>
+              <span class="tabular-nums text-subtle">
+                [{failedCaseIDs.length}]
+              </span>
+            </FilterOption>
+          </div>
+        </FieldGroup>
+
+        {#if stepErrorFacetsError}
+          <div
+            class="flex items-center justify-between gap-2 px-2 py-1 text-xs text-error"
+            role="alert"
+          >
+            <span class="min-w-0 truncate">
+              Could not load step error filters.
+            </span>
+            {#if onRetryStepErrorFacets}
+              <button
+                type="button"
+                class="btn btn-ghost btn-xs shrink-0 font-normal"
+                onclick={onRetryStepErrorFacets}
+              >
+                Retry
+              </button>
+            {/if}
+          </div>
+        {/if}
+
+        {#if toolFacets.length > 0}
+          {#if toolFacets.length > 6}
+            <ListFilter
+              label="Find failing tools"
+              placeholder="Find tools…"
+              bind:value={toolSearch}
+            >
+              {#snippet children(filterToggle, filterField)}
+                <FieldGroup label="Failing tools" bare>
+                  {#snippet headerAction()}
+                    <span class="min-w-0 flex-1">Failing tools</span>
+                    {@render filterToggle()}
+                  {/snippet}
+                  {@render filterField()}
+                  <div
+                    class="filter-options"
+                    role="group"
+                    aria-label="Failing tools options"
+                  >
+                    {#each visibleToolFacets as facet (`${facet.kind}\0${facet.name}\0${facet.rawName ?? ''}`)}
+                      {@const toolKey = evalStepToolKey(facet.kind, facet.name)}
+                      <FilterOption
+                        label={`Failing tool ${facet.name} [${facet.caseCount}]`}
+                        title={formatToolErrorFacetTitle(facet)}
+                        selected={draftToolKeys.has(toolKey)}
+                        onclick={() => toggleDraftTool(toolKey)}
+                      >
+                        <EvalStepIcon
+                          kind={facet.kind}
+                          hasError={true}
+                          color="var(--color-error)"
+                        />
+                        <span class="min-w-0 truncate">{facet.name}</span>
+                        <span class="shrink-0 tabular-nums text-subtle">
+                          [{facet.caseCount}]
+                        </span>
+                      </FilterOption>
+                    {:else}
+                      <p class="filter-hint">No matching failing tools.</p>
+                    {/each}
+                  </div>
+                </FieldGroup>
+              {/snippet}
+            </ListFilter>
+          {:else}
+            <FieldGroup label="Failing tools" bare>
+              <div
+                class="filter-options"
+                role="group"
+                aria-label="Failing tools options"
+              >
+                {#each toolFacets as facet (`${facet.kind}\0${facet.name}\0${facet.rawName ?? ''}`)}
+                  {@const toolKey = evalStepToolKey(facet.kind, facet.name)}
+                  <FilterOption
+                    label={`Failing tool ${facet.name} [${facet.caseCount}]`}
+                    title={formatToolErrorFacetTitle(facet)}
+                    selected={draftToolKeys.has(toolKey)}
+                    onclick={() => toggleDraftTool(toolKey)}
+                  >
+                    <EvalStepIcon
+                      kind={facet.kind}
+                      hasError={true}
+                      color="var(--color-error)"
+                    />
+                    <span class="min-w-0 truncate">{facet.name}</span>
+                    <span class="shrink-0 tabular-nums text-subtle">
+                      [{facet.caseCount}]
+                    </span>
+                  </FilterOption>
+                {/each}
+              </div>
+            </FieldGroup>
+          {/if}
+        {/if}
+
+        {#if errorPatternFacets.length > 0}
+          {#if errorPatternFacets.length > 6}
+            <ListFilter
+              label="Find error patterns"
+              placeholder="Find patterns…"
+              bind:value={patternSearch}
+            >
+              {#snippet children(filterToggle, filterField)}
+                <FieldGroup label="Error patterns" bare>
+                  {#snippet headerAction()}
+                    <span class="min-w-0 flex-1">Error patterns</span>
+                    {@render filterToggle()}
+                  {/snippet}
+                  {@render filterField()}
+                  <div
+                    class="filter-options"
+                    role="group"
+                    aria-label="Error patterns options"
+                  >
+                    {#each visiblePatternFacets as facet (facet.patternKey)}
+                      <FilterOption
+                        label={`Error pattern ${facet.displayPattern} [${facet.caseCount}]`}
+                        title={formatErrorPatternFacetTitle(facet)}
+                        selected={draftPatternKeys.has(facet.patternKey)}
+                        onclick={() => toggleDraftPattern(facet.patternKey)}
+                      >
+                        <span class="filter-dot bg-error" aria-hidden="true"
+                        ></span>
+                        <span class="min-w-0 truncate">
+                          {facet.displayPattern}
+                        </span>
+                        <span class="shrink-0 tabular-nums text-subtle">
+                          [{facet.caseCount}]
+                        </span>
+                      </FilterOption>
+                    {:else}
+                      <p class="filter-hint">No matching error patterns.</p>
+                    {/each}
+                  </div>
+                </FieldGroup>
+              {/snippet}
+            </ListFilter>
+          {:else}
+            <FieldGroup label="Error patterns" bare>
+              <div
+                class="filter-options"
+                role="group"
+                aria-label="Error patterns options"
+              >
+                {#each errorPatternFacets as facet (facet.patternKey)}
+                  <FilterOption
+                    label={`Error pattern ${facet.displayPattern} [${facet.caseCount}]`}
+                    title={formatErrorPatternFacetTitle(facet)}
+                    selected={draftPatternKeys.has(facet.patternKey)}
+                    onclick={() => toggleDraftPattern(facet.patternKey)}
+                  >
+                    <span class="filter-dot bg-error" aria-hidden="true"></span>
+                    <span class="min-w-0 truncate">{facet.displayPattern}</span>
+                    <span class="shrink-0 tabular-nums text-subtle">
+                      [{facet.caseCount}]
+                    </span>
+                  </FilterOption>
+                {/each}
+              </div>
+            </FieldGroup>
+          {/if}
+        {/if}
       </FilterPopover>
       <div
         class="header-icon-controls"
@@ -909,7 +1350,7 @@
               selected: selectedRowID === row.id,
               arrowMove: false,
               onSelect: () => {
-                selectedRowID = row.id
+                selectTreeRow(row, true)
               },
             }}
             onkeydown={event => handleRowKeydown(event, row)}
@@ -987,6 +1428,13 @@
                       stepCount={bar.stepCount}
                       maxSteps={bar.maxSteps}
                       steps={bar.steps}
+                      matchedStepIDs={stepErrorActive
+                        ? collectMatchedStepIDs(
+                            bar.steps,
+                            stepErrorSelection,
+                            stepErrorFacets?.matches ?? []
+                          )
+                        : null}
                       runColor={runColor ?? 'var(--color-muted)'}
                       groupLabel={`Steps for ${row.label}`}
                       onSelectSlot={slot => {
@@ -1181,5 +1629,10 @@
 
   .eval-dot--fail {
     background-color: var(--color-error);
+  }
+
+  .filter-hint {
+    @apply my-2 px-2 text-sm;
+    color: var(--color-subtle);
   }
 </style>

@@ -86,7 +86,11 @@
       ? 'btn btn-xs chart-header-control tooltip tooltip-left'
       : 'btn btn-ghost btn-sm rounded-full text-sm font-normal')}
   class:text-primary={count > 0 || custom}
-  aria-label={compact ? label : `${label} filter`}
+  aria-label={compact
+    ? showCount && count > 0
+      ? `${label} [${count}]`
+      : label
+    : `${label} filter`}
   data-tip={compact ? (tooltip ?? label) : undefined}
   aria-expanded={open}
   aria-haspopup={role === 'dialog' ? 'dialog' : undefined}

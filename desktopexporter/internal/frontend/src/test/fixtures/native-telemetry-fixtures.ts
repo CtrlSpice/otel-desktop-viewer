@@ -34,6 +34,7 @@ import {
   evalRunSummariesTable,
   evalRunViewTable,
   evalStepDetailTable,
+  evalStepErrorFacetsTable,
 } from './eval-arrow-fixtures'
 
 type Value =
@@ -502,6 +503,12 @@ export function telemetryDataset(method: string, result: any): Table {
     case 'getEvalDatasetCaseOutcomes':
       if (result && typeof result === 'object' && !Array.isArray(result)) {
         return evalDatasetCaseOutcomesTable(result)
+      }
+      rows = []
+      break
+    case 'getEvalStepErrorFacets':
+      if (result && typeof result === 'object' && !Array.isArray(result)) {
+        return evalStepErrorFacetsTable(result)
       }
       rows = []
       break

@@ -312,6 +312,10 @@ func evalSearchResolver() search.FieldMapper {
 			return search.Text("st.status"), nil
 		case "step.errorMessage", "step.error_message":
 			return search.Text("st.error_message"), nil
+		case "step.hasError", "step.has_error":
+			return search.Boolean(fmt.Sprintf(isStepErrorSQL, "st", "st", "st")), nil
+		case "step.errorPattern", "step.error_pattern":
+			return search.Text(evalStepErrorCanonicalPatternSQL("st")), nil
 		case "step.ordinal":
 			return search.NativeInteger("st.ordinal"), nil
 		case "step.duration":

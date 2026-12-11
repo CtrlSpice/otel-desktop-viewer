@@ -453,4 +453,191 @@ func TestEvalsAllTimeAnchorLatestAndEmptyHint(t *testing.T) {
 	require.NoError(t, err)
 	assert.Contains(t, help, "--all-time")
 	assert.Contains(t, help, "--anchor")
+	assert.Contains(t, help, "errors")
+}
+
+func TestEvalsErrorsCLIEndToEndWithDuckDB(t *testing.T) {
+	t.Parallel()
+	viewer, _ := startCLIImportIntegration(t)
+	tmp := t.TempDir()
+
+	writeHarborErrRun := func(dirName, jobID, dataset, model, toolMsg string, statusOnly bool) string {
+		harborDir := filepath.Join(tmp, dirName)
+		trialDir := filepath.Join(harborDir, "checkout-fail__t1")
+		require.NoError(t, os.MkdirAll(filepath.Join(trialDir, "verifier"), 0o755))
+		require.NoError(t, os.WriteFile(filepath.Join(harborDir, "config.json"), []byte(`{
+			"job_id": "`+jobID+`",
+			"dataset_name": "`+dataset+`",
+			"agent": {"name": "mini-swe", "model_name": "`+model+`"}
+		}`), 0o600))
+		require.NoError(t, os.WriteFile(filepath.Join(trialDir, "result.json"), []byte(`{
+			"task_name": "checkout-fail",
+			"trial_name": "checkout-fail__t1",
+			"agent_result": {"output": "tool call failed"}
+		}`), 0o600))
+
+		obsResults := `{"source_call_id": "tc-1", "is_error": true, "error": "` + toolMsg + `"}`
+		toolCalls := `[{"tool_call_id": "tc-1", "function_name": "grafana_query_prometheus", "arguments": {"expr": "up"}}]`
+		if statusOnly {
+			toolCalls = `[
+				{"tool_call_id": "tc-1", "function_name": "grafana_query_prometheus", "arguments": {"expr": "up"}},
+				{"tool_call_id": "tc-2", "function_name": "fetch_token", "arguments": {}}
+			]`
+			obsResults += `, {"source_call_id": "tc-2", "exit_code": 1}`
+		}
+
+		require.NoError(t, os.WriteFile(filepath.Join(trialDir, "agent", "trajectory.json"), []byte(`{
+			"schema_version": "ATIF-v1.6",
+			"trajectory_id": "traj-`+jobID+`",
+			"agent": {"name": "mini-swe", "model_name": "`+model+`"},
+			"steps": [{
+				"step_id": 1,
+				"source": "agent",
+				"message": "Querying metrics",
+				"tool_calls": `+toolCalls+`,
+				"observation": {"results": [`+obsResults+`]}
+			}]
+		}`), 0o600))
+		require.NoError(t, os.WriteFile(filepath.Join(trialDir, "verifier", "reward.txt"), []byte("0.0\n"), 0o600))
+		return harborDir
+	}
+
+	// Ensure agent directory exists before writing trajectory.json in Harbor layout.
+	require.NoError(t, os.MkdirAll(filepath.Join(tmp, "hb-err-1", "checkout-fail__t1", "agent"), 0o755))
+	require.NoError(t, os.MkdirAll(filepath.Join(tmp, "hb-err-2", "checkout-fail__t1", "agent"), 0o755))
+	require.NoError(t, os.MkdirAll(filepath.Join(tmp, "hb-err-3", "checkout-fail__t1", "agent"), 0o755))
+
+	dir1 := writeHarborErrRun("hb-err-1", "err-job-1", "o11y-bench", "anthropic/claude-sonnet-4-6", "PromQL timeout after 1500ms at 2026-12-10T10:00:00Z", true)
+	dir2 := writeHarborErrRun("hb-err-2", "err-job-2", "o11y-bench", "openai/gpt-5", "PromQL timeout after 2900ms at 2026-12-10T11:00:00Z", false)
+	dir3 := writeHarborErrRun("hb-err-3", "err-job-3", "other-bench", "openai/gpt-5", "Other dataset error", false)
+	_ = runImportIntegrationCLI(t, viewer, dir1, dir2, dir3)
+
+	out, _, err := execCLI(t, cliOptions{}, "evals", "--endpoint", viewer, "--json")
+	require.NoError(t, err)
+	var summaries []map[string]any
+	require.NoError(t, json.Unmarshal([]byte(out), &summaries))
+	require.Len(t, summaries, 3)
+
+	var run1, run2 string
+	for _, s := range summaries {
+		if s["evaluation"] == "o11y-bench" && strings.Contains(s["model"].(string), "sonnet") {
+			run1 = s["id"].(string)
+		} else if s["evaluation"] == "o11y-bench" {
+			run2 = s["id"].(string)
+		}
+	}
+	require.NotEmpty(t, run1)
+	require.NotEmpty(t, run2)
+
+	// 1. Single-run text + JSON includes MATCHES.
+	out, _, err = execCLI(t, cliOptions{}, "evals", "errors", "--endpoint", viewer, run1)
+	require.NoError(t, err)
+	assert.Contains(t, out, "STEP ERROR SUMMARY")
+	assert.Contains(t, out, "FAILING TOOLS (2)")
+	assert.Contains(t, out, "ERROR PATTERNS (2)")
+	assert.Contains(t, out, "MATCHES (2)")
+	assert.Contains(t, out, "grafana_query_prometheus")
+	assert.Contains(t, out, "fetch_token")
+	assert.Contains(t, out, "PromQL timeout after <dur> at <ts>")
+	assert.Contains(t, out, "Status: error")
+
+	out, _, err = execCLI(t, cliOptions{}, "evals", "errors", "--endpoint", viewer, run1, "--json")
+	require.NoError(t, err)
+	var singleDoc struct {
+		TotalFailingSteps  int64            `json:"totalFailingSteps"`
+		TotalAffectedCases int64            `json:"totalAffectedCases"`
+		ToolFacets         []map[string]any `json:"toolFacets"`
+		ErrorPatterns      []map[string]any `json:"errorPatterns"`
+		Matches            []map[string]any `json:"matches"`
+	}
+	require.NoError(t, json.Unmarshal([]byte(out), &singleDoc))
+	assert.Equal(t, int64(2), singleDoc.TotalFailingSteps)
+	assert.Equal(t, int64(1), singleDoc.TotalAffectedCases)
+	assert.Len(t, singleDoc.Matches, 2)
+
+	// 2. Compare two runs deduplicates caseCount across runs and emits MATCHES.
+	out, _, err = execCLI(t, cliOptions{}, "evals", "errors", "--endpoint", viewer, run1, run2, "--json")
+	require.NoError(t, err)
+	var compareDoc struct {
+		TotalFailingSteps  int64            `json:"totalFailingSteps"`
+		TotalAffectedCases int64            `json:"totalAffectedCases"`
+		ToolFacets         []map[string]any `json:"toolFacets"`
+		Matches            []map[string]any `json:"matches"`
+	}
+	require.NoError(t, json.Unmarshal([]byte(out), &compareDoc))
+	assert.Equal(t, int64(3), compareDoc.TotalFailingSteps)
+	assert.Equal(t, int64(1), compareDoc.TotalAffectedCases)
+	assert.Equal(t, "grafana_query_prometheus", compareDoc.ToolFacets[0]["name"])
+	assert.EqualValues(t, 2, compareDoc.ToolFacets[0]["runCount"])
+	assert.Len(t, compareDoc.Matches, 3)
+
+	// 3. Dataset + limit + query scope omits MATCHES section in text and returns matches=[] in JSON.
+	out, _, err = execCLI(t, cliOptions{}, "evals", "errors", "--endpoint", viewer, "--dataset", "o11y-bench", "--limit", "1")
+	require.NoError(t, err)
+	assert.Contains(t, out, "STEP ERROR SUMMARY")
+	assert.Contains(t, out, "FAILING TOOLS (1)")
+	assert.Contains(t, out, "ERROR PATTERNS (1)")
+	assert.NotContains(t, out, "MATCHES (")
+
+	out, _, err = execCLI(t, cliOptions{}, "evals", "errors", "--endpoint", viewer, "--dataset", "o11y-bench", "--query", "gpt-5", "--json")
+	require.NoError(t, err)
+	var dsDoc struct {
+		TotalFailingSteps int64            `json:"totalFailingSteps"`
+		ToolFacets        []map[string]any `json:"toolFacets"`
+		Matches           []any            `json:"matches"`
+	}
+	require.NoError(t, json.Unmarshal([]byte(out), &dsDoc))
+	assert.Equal(t, int64(1), dsDoc.TotalFailingSteps)
+	assert.Len(t, dsDoc.ToolFacets, 1)
+	assert.Empty(t, dsDoc.Matches)
+}
+
+func TestEvalsErrorsCLIValidationAndEmptyHint(t *testing.T) {
+	t.Parallel()
+	client := offlineHTTPClient(t)
+	validRun := "018f0000-0000-7000-8000-000000000001"
+
+	badCases := [][]string{
+		{"evals", "errors", "--limit", "0"},
+		{"evals", "errors", "--limit", "101"},
+		{"evals", "errors", "not-a-uuid"},
+		{"evals", "errors", validRun, "--dataset", "o11y-bench"},
+		{"evals", "errors", validRun, "--query", "timeout"},
+		{"evals", "errors", validRun, "--since", "1h"},
+		{"evals", "errors", validRun, "--start", "2026-10-02T08:00:00Z"},
+		{"evals", "errors", validRun, "--end", "2026-10-02T09:00:00Z"},
+		{"evals", "errors", validRun, "--all-time"},
+		{"evals", "errors", validRun, "--anchor", "latest"},
+		{"evals", "errors", "--since", "5m", "--start", "2026-10-02T08:00:00Z"},
+		{"evals", "errors", "--anchor", "latest"},
+	}
+	tooMany := append([]string{"evals", "errors"}, strings.Split(strings.TrimSpace(strings.Repeat(validRun+" ", 65)), " ")...)
+	badCases = append(badCases, tooMany)
+
+	for _, args := range badCases {
+		_, _, err := execCLI(t, cliOptions{client: client}, args...)
+		require.Error(t, err, "args=%v", args)
+	}
+
+	// Verify empty window stderr hint fires when totalFailingSteps == 0 and --since misses older stored runs.
+	now := time.Date(2026, 10, 2, 12, 0, 0, 0, time.UTC)
+	const evalLastNs = uint64(1_577_836_920_000_000_000)
+	statsPayload := `{"storage":{"sizeBytes":0,"maxSizeBytes":0},"traces":{"traceCount":0,"spanCount":0,"serviceCount":0,"errorCount":0,"lastReceived":null},"logs":{"logCount":0,"errorCount":0,"lastReceived":null},"metrics":{"metricCount":0,"dataPointCount":0,"lastReceived":null},"evals":{"runCount":1,"lastReceived":"` + strconv.FormatUint(evalLastNs, 10) + `"},"rejections":[]}`
+	facetsPayload := `{"totalFailingSteps":0,"totalAffectedCases":0,"toolFacets":[],"errorPatterns":[],"matches":[]}`
+
+	viewer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req rpcRequestEnvelope
+		require.NoError(t, json.NewDecoder(r.Body).Decode(&req))
+		if req.Method == "getStats" {
+			_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":1,"result":` + statsPayload + `}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":1,"result":` + facetsPayload + `}`))
+	}))
+	defer viewer.Close()
+
+	out, errOut, err := execCLI(t, cliOptions{client: viewer.Client(), now: fixedClock(now)}, "evals", "errors", "--endpoint", viewer.URL, "--since", "1h", "--json")
+	require.NoError(t, err)
+	assert.Equal(t, facetsPayload+"\n", out)
+	assert.Equal(t, "Note: no records in the last 1h0m0s from now. Latest stored evaluation runs is 2020-01-01T00:02:00Z. Try --anchor latest or --all-time.\n", errOut)
 }

@@ -2010,7 +2010,7 @@ describe('EvalDetails component', () => {
 
     await waitFor(() => {
       const link = screen.getByRole('link', {
-        name: `Open span ${spanB} in trace ${traceB}`,
+        name: `stripe/create-charge: Open span ${spanB} in trace ${traceB}`,
       })
       expect(link).toHaveClass('step-trace-link', 'step-trace-link--named')
       expect(link).toHaveAttribute('href', `/traces/${traceB}?span=${spanB}`)
@@ -2030,7 +2030,7 @@ describe('EvalDetails component', () => {
     })
     await waitFor(() => {
       const link = screen.getByRole('link', {
-        name: `Open trace ${traceB}`,
+        name: `POST /api/v2/orders: Open trace ${traceB}`,
       })
       expect(link).toHaveAttribute('href', `/traces/${traceB}`)
       expect(link).toHaveTextContent('POST /api/v2/orders')
@@ -2050,7 +2050,7 @@ describe('EvalDetails component', () => {
       expect(screen.getByText('(span unavailable)')).toBeVisible()
     })
     const recoveredTraceLink = screen.getByRole('link', {
-      name: `Open trace ${traceB}`,
+      name: `POST /api/v2/orders: Open trace ${traceB}`,
     })
     expect(recoveredTraceLink).toHaveAttribute('href', `/traces/${traceB}`)
     expect(recoveredTraceLink).toHaveTextContent('POST /api/v2/orders')
@@ -2242,7 +2242,7 @@ describe('EvalDetails component', () => {
       name: 'step',
     })
     const stepTraceLink = await within(stepRowGroup).findByRole('link', {
-      name: `Open span span-ls-m1 in trace ${sharedStepTrace}`,
+      name: new RegExp(`Open span span-ls-m1 in trace ${sharedStepTrace}$`),
     })
     expect(stepTraceLink).toHaveAttribute(
       'href',
@@ -2254,6 +2254,9 @@ describe('EvalDetails component', () => {
     )
     await waitFor(() => {
       expect(stepTraceLink).toHaveTextContent('tool.kubectl_logs')
+      expect(stepTraceLink).toHaveAccessibleName(
+        `tool.kubectl_logs: Open span span-ls-m1 in trace ${sharedStepTrace}`
+      )
     })
     expect(stepTraceLink.textContent).not.toContain(sharedStepTrace.slice(0, 8))
     expect(
@@ -2559,6 +2562,197 @@ describe('EvalDetails component', () => {
           '[data-step-bar="run-1:st-keep-2"] rect.histogram-bar__fill'
         )
       ).toBe(rect2Before)
+    } finally {
+      view?.unmount()
+      widthSpy.mockRestore()
+      heightSpy.mockRestore()
+    }
+  })
+
+  it('scopes ErrorNavigationBadge, dims non-matching failed steps to 0.45, preserves errorPatternKey on hydration, and loads only focusedStep', async () => {
+    const widthSpy = vi
+      .spyOn(HTMLElement.prototype, 'clientWidth', 'get')
+      .mockReturnValue(360)
+    const heightSpy = vi
+      .spyOn(HTMLElement.prototype, 'clientHeight', 'get')
+      .mockReturnValue(176)
+
+    const onRequestStepDetail = vi.fn()
+    let view: ReturnType<typeof renderWithContexts> | undefined
+    try {
+      const baseRun = makeDetailRun()
+      const baseCase = baseRun.cases[0]!
+      const templateStep = baseCase.results[0]!.steps[0]!
+      const steps = [
+        {
+          ...templateStep,
+          id: 'st-other-fail',
+          ordinal: 0,
+          kind: 'tool',
+          name: 'loki_query',
+          hasError: true,
+          errorMessage: 'rate limit 429',
+          errorPatternKey: 'pat-429',
+          inputTokens: 100n,
+          outputTokens: 50n,
+          input: null,
+          output: null,
+          extras: null,
+          payloadsLoaded: false,
+        },
+        {
+          ...templateStep,
+          id: 'st-match-1',
+          ordinal: 1,
+          kind: 'tool',
+          name: 'grafana_query_prometheus',
+          hasError: true,
+          errorMessage: 'timeout after 5000ms',
+          errorPatternKey: 'pat-timeout',
+          inputTokens: 200n,
+          outputTokens: 80n,
+          input: null,
+          output: null,
+          extras: null,
+          payloadsLoaded: false,
+        },
+        {
+          ...templateStep,
+          id: 'st-match-2',
+          ordinal: 2,
+          kind: 'tool',
+          name: 'grafana_query_prometheus',
+          hasError: true,
+          errorMessage: 'timeout after 8000ms',
+          errorPatternKey: 'pat-timeout',
+          inputTokens: 150n,
+          outputTokens: 70n,
+          input: null,
+          output: null,
+          extras: null,
+          payloadsLoaded: false,
+        },
+      ]
+      const filteredRun: EvalRunDetail = {
+        ...baseRun,
+        cases: [
+          {
+            ...baseCase,
+            results: [
+              {
+                ...baseCase.results[0]!,
+                steps,
+              },
+            ],
+          },
+        ],
+      }
+
+      const hydratedPayloads = new Map([
+        [
+          'run-1:st-match-1',
+          {
+            runID: 'run-1',
+            caseID: 'case-1',
+            resultID: 'res-1',
+            step: {
+              ...steps[1]!,
+              // Simulate getEvalStep response omitting errorPatternKey
+              errorPatternKey: null,
+              payloadsLoaded: true,
+              input: { kind: 'string' as const, value: 'promql query' },
+              output: { kind: 'string' as const, value: 'timeout error' },
+            },
+          },
+        ],
+      ])
+
+      const matchedStepIDs = new Set(['st-match-1', 'st-match-2'])
+      view = renderWithContexts(EvalDetails, {
+        selection: resolveEvalSelection(filteredRun, 'case:case-1'),
+        focusedStep: {
+          nonce: 1,
+          runID: 'run-1',
+          caseID: 'case-1',
+          resultID: 'res-1',
+          stepID: 'st-match-1',
+        },
+        matchedStepIDs,
+        hydratedStepPayloads: new Map(),
+        onRequestStepDetail,
+      })
+
+      await waitFor(() => {
+        expect(onRequestStepDetail).toHaveBeenCalledTimes(1)
+        expect(onRequestStepDetail).toHaveBeenCalledWith('run-1', 'st-match-1')
+      })
+
+      await view.rerender({
+        component: EvalDetails,
+        componentProps: {
+          selection: resolveEvalSelection(filteredRun, 'case:case-1'),
+          focusedStep: {
+            nonce: 1,
+            runID: 'run-1',
+            caseID: 'case-1',
+            resultID: 'res-1',
+            stepID: 'st-match-1',
+          },
+          matchedStepIDs,
+          hydratedStepPayloads: hydratedPayloads,
+          onRequestStepDetail,
+        },
+      })
+
+      await waitFor(() => {
+        expect(screen.getByText('grafana_query_prometheus')).toBeVisible()
+      })
+
+      // Focused on matching step st-match-1 so step nav is 2 / 3 while error nav is scoped to [1/2 err]
+      expect(
+        screen.getByRole('group', { name: 'step navigation' })
+      ).toHaveTextContent('2 / 3 steps')
+      const errBadge = screen.getByRole('group', { name: 'Error navigation' })
+      expect(errBadge).toHaveTextContent('[1/2 err]')
+      expect(onRequestStepDetail).toHaveBeenCalledTimes(1)
+
+      // Advance scoped error nav to st-match-2 and verify chart dimming on st-other-fail
+      const nextErrBtn = within(errBadge).getByRole('button', {
+        name: 'Next error',
+      })
+      await fireEvent.click(nextErrBtn)
+      await waitFor(() => {
+        expect(errBadge).toHaveTextContent('[2/2 err]')
+        expect(
+          screen.getByRole('group', { name: 'step navigation' })
+        ).toHaveTextContent('3 / 3 steps')
+      })
+
+      const mutedBar = document.querySelector(
+        '[data-step-bar="run-1:st-other-fail"]'
+      )
+      const activeErrBar = document.querySelector(
+        '[data-step-bar="run-1:st-match-1"]'
+      )
+      expect(mutedBar).toHaveClass('histogram-bar--muted-error')
+      expect(mutedBar).toHaveAttribute('data-step-bar-muted', 'true')
+      expect(activeErrBar).not.toHaveClass('histogram-bar--muted-error')
+      expect(activeErrBar).not.toHaveAttribute('data-step-bar-muted')
+
+      // StepsBarcode dims non-matching failed slots as well
+      const barcodeView = renderWithContexts(StepsBarcode, {
+        variant: 'right',
+        stepCount: 3,
+        maxSteps: 3,
+        steps,
+        matchedStepIDs,
+        runColor: '#68a5d5',
+      })
+      const pills = barcodeView.container.querySelectorAll('button.seg-pill')
+      expect(pills[0]).toHaveClass('seg-pill--err-muted')
+      expect(pills[1]).toHaveClass('seg-pill--err')
+      expect(pills[1]).not.toHaveClass('seg-pill--err-muted')
+      barcodeView.unmount()
     } finally {
       view?.unmount()
       widthSpy.mockRestore()

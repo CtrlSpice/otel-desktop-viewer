@@ -11,6 +11,7 @@
     steps: readonly EvalStep[]
     runColor: string
     selectedIndex?: number | null
+    matchedStepIDs?: ReadonlySet<string> | null
     groupLabel?: string
     onSelectSlot?: (slot: EvalBarcodeSlot) => void
   }
@@ -22,6 +23,7 @@
     steps,
     runColor,
     selectedIndex = null,
+    matchedStepIDs = null,
     groupLabel = 'Step timeline',
     onSelectSlot,
   }: Props = $props()
@@ -30,7 +32,14 @@
   let focusedSlotIndex = $state<number>(0)
 
   let barcode = $derived(
-    buildBarcodeSlots(stepCount, maxSteps, steps, variant, selectedIndex)
+    buildBarcodeSlots(
+      stepCount,
+      maxSteps,
+      steps,
+      variant,
+      selectedIndex,
+      matchedStepIDs
+    )
   )
 
   let activeTabSlotIndex = $derived.by(() => {
@@ -82,6 +91,7 @@
           type="button"
           class="seg-pill seg-pill--left seg-pill--clickable"
           class:seg-pill--err={slot.hasError}
+          class:seg-pill--err-muted={Boolean(slot.dimError)}
           tabindex={idx === activeTabSlotIndex ? 0 : -1}
           aria-label={slot.tooltip}
           use:floatingTooltip={slot.tooltip}
@@ -103,6 +113,7 @@
             type="button"
             class="seg-pill seg-pill--right"
             class:seg-pill--err={slot.hasError}
+            class:seg-pill--err-muted={Boolean(slot.dimError)}
             class:seg-pill--clickable={Boolean(onSelectSlot)}
             class:seg-pill--selected={slot.selected}
             tabindex={idx === activeTabSlotIndex ? 0 : -1}
@@ -196,6 +207,10 @@
 
   .seg-pill--err {
     background: var(--color-error);
+  }
+
+  .seg-pill--err-muted {
+    opacity: 0.45;
   }
 
   .seg-pill:focus {

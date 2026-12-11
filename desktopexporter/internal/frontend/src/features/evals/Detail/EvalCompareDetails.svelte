@@ -72,6 +72,7 @@
     showRunBackdrops?: boolean
     stepJumpRequest?: EvalStepJumpRequest | null
     focusedStep?: EvalFocusedStep | null
+    matchedStepIDs?: ReadonlySet<string> | null
     hydratedStepPayloads?: ReadonlyMap<string, EvalStepDetail>
     onRequestStepDetail?: (runID: string, stepID: string) => void
     onConsumeStepJump?: (nonce: number) => void
@@ -90,6 +91,7 @@
     showRunBackdrops = $bindable(true),
     stepJumpRequest = null,
     focusedStep = null,
+    matchedStepIDs = null,
     hydratedStepPayloads,
     onRequestStepDetail,
     onConsumeStepJump,
@@ -893,6 +895,7 @@
         resetKey={active.row.caseID}
         jumpRequest={effectiveStepJump}
         {focusedStep}
+        {matchedStepIDs}
         {hydratedStepPayloads}
         {onRequestStepDetail}
         onJumpApplied={handleJumpApplied}

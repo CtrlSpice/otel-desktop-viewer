@@ -12,6 +12,7 @@ import type {
   EvalResult,
   EvalRunDetail,
   EvalStep,
+  EvalStepErrorFacets,
 } from '@/types/eval-types'
 
 const { getTraceSummary, getSpanTimings, getTraceLogSummaries, getSpanLogs } =
@@ -1997,5 +1998,391 @@ describe('EvalCompareTree', () => {
         Object.defineProperty(HTMLElement.prototype, 'clientWidth', desc)
       }
     }
+  })
+
+  it('filters Compare cases by Failing tools and Error patterns, preserves case pass ratios, renders inline [count] without hit text, and prioritizes regressed target run focus', async () => {
+    const baseRun = makeRun('run-base', 'sonnet', [
+      makeCase({
+        id: 'b-1',
+        sourceCaseID: 'case-shared-1',
+        name: 'checkout-timeout',
+        hasError: false,
+        toolCallCount: 2,
+        hasToolError: false,
+        results: [
+          makeResult({
+            id: 'br-1',
+            caseID: 'b-1',
+            grades: [makeGrade({ id: 'bg-1', passed: true, score: 1 })],
+            steps: [
+              makeStep({
+                id: 'bs-1',
+                name: 'grafana_query_prometheus',
+                hasError: false,
+              }),
+            ],
+          }),
+        ],
+      }),
+      makeCase({
+        id: 'b-2',
+        sourceCaseID: 'case-shared-2',
+        name: 'loki-rate-limit',
+        hasError: true,
+        toolCallCount: 1,
+        hasToolError: true,
+        results: [
+          makeResult({
+            id: 'br-2',
+            caseID: 'b-2',
+            hasError: true,
+            hasToolError: true,
+            grades: [makeGrade({ id: 'bg-2', passed: false, score: 0 })],
+            steps: [
+              makeStep({
+                id: 'bs-2',
+                name: 'loki_query',
+                hasError: true,
+                errorMessage: 'rate limit 429',
+              }),
+            ],
+          }),
+        ],
+      }),
+    ])
+
+    const targetRun = makeRun('run-target', 'gpt-5', [
+      makeCase({
+        id: 't-1',
+        sourceCaseID: 'case-shared-1',
+        name: 'checkout-timeout',
+        hasError: true,
+        toolCallCount: 3,
+        hasToolError: true,
+        results: [
+          makeResult({
+            id: 'tr-1',
+            caseID: 't-1',
+            hasError: true,
+            hasToolError: true,
+            grades: [makeGrade({ id: 'tg-1', passed: false, score: 0 })],
+            steps: [
+              makeStep({
+                id: 'ts-1',
+                name: 'grafana_query_prometheus',
+                hasError: true,
+                errorMessage: 'timeout after 5000ms',
+              }),
+            ],
+          }),
+          makeResult({
+            id: 'tr-1b',
+            caseID: 't-1',
+            hasError: false,
+            hasToolError: false,
+            grades: [makeGrade({ id: 'tg-1b', passed: true, score: 1 })],
+            steps: [
+              makeStep({
+                id: 'ts-1b',
+                name: 'grafana_query_prometheus',
+                hasError: false,
+              }),
+            ],
+          }),
+        ],
+      }),
+      makeCase({
+        id: 't-2',
+        sourceCaseID: 'case-shared-2',
+        name: 'loki-rate-limit',
+        hasError: true,
+        toolCallCount: 1,
+        hasToolError: true,
+        results: [
+          makeResult({
+            id: 'tr-2',
+            caseID: 't-2',
+            hasError: true,
+            hasToolError: true,
+            grades: [makeGrade({ id: 'tg-2', passed: false, score: 0 })],
+            steps: [
+              makeStep({
+                id: 'ts-2',
+                name: 'loki_query',
+                hasError: true,
+                errorMessage: 'rate limit 429',
+              }),
+            ],
+          }),
+        ],
+      }),
+    ])
+
+    const extraTools = Array.from({ length: 7 }, (_, i) => ({
+      kind: 'tool',
+      name: i === 0 ? 'grafana_query_prometheus' : `tool_extra_${i}`,
+      rawName: i === 0 ? 'grafana_query_prometheus' : `tool_extra_${i}`,
+      stepCount: i === 0 ? 4 : 1,
+      resultCount: i === 0 ? 2 : 1,
+      caseCount: i === 0 ? 2 : 1,
+      runCount: 2,
+      tracedStepCount: 1,
+      sampleTraceID: 'trace-1',
+      sampleSpanID: 'span-1',
+    }))
+
+    const facets: EvalStepErrorFacets = {
+      totalFailingSteps: 5,
+      totalAffectedCases: 2,
+      toolFacets: extraTools,
+      errorPatterns: [
+        {
+          patternKey: 'pat-timeout',
+          displayPattern: 'timeout after <dur>',
+          normalizedPattern: 'timeout after <dur>',
+          sampleMessage: 'timeout after 5000ms',
+          stepCount: 4,
+          resultCount: 2,
+          caseCount: 1,
+          runCount: 1,
+          tracedStepCount: 1,
+          sampleTraceID: null,
+          sampleSpanID: null,
+        },
+        {
+          patternKey: 'pat-429',
+          displayPattern: 'rate limit 429',
+          normalizedPattern: 'rate limit 429',
+          sampleMessage: 'rate limit 429',
+          stepCount: 2,
+          resultCount: 2,
+          caseCount: 1,
+          runCount: 2,
+          tracedStepCount: 0,
+          sampleTraceID: null,
+          sampleSpanID: null,
+        },
+      ],
+      matches: [
+        {
+          runID: 'run-base',
+          caseID: 'b-1',
+          compareKey: 'case-shared-1',
+          resultID: 'br-1',
+          stepKind: 'tool',
+          stepName: 'grafana_query_prometheus',
+          patternKey: 'pat-other',
+          hitCount: 1,
+          firstStepID: 'bs-1',
+          firstStepOrder: 0,
+          firstTraceID: null,
+          firstSpanID: null,
+        },
+        {
+          runID: 'run-target',
+          caseID: 't-1',
+          compareKey: 'case-shared-1',
+          resultID: 'tr-1',
+          stepKind: 'tool',
+          stepName: 'grafana_query_prometheus',
+          patternKey: 'pat-timeout',
+          hitCount: 1,
+          firstStepID: 'ts-1',
+          firstStepOrder: 2,
+          firstTraceID: null,
+          firstSpanID: null,
+        },
+        {
+          runID: 'run-target',
+          caseID: 't-2',
+          compareKey: 'case-shared-2',
+          resultID: 'tr-2',
+          stepKind: 'tool',
+          stepName: 'loki_query',
+          patternKey: 'pat-429',
+          hitCount: 1,
+          firstStepID: 'ts-2',
+          firstStepOrder: 1,
+          firstTraceID: null,
+          firstSpanID: null,
+        },
+      ],
+    }
+
+    const onFilterFocus = vi.fn()
+    renderWithContexts(EvalCompareTree, {
+      baseRun,
+      targetRuns: [targetRun],
+      stepErrorFacets: facets,
+      runColors: new Map([
+        ['run-base', '#68a5d5'],
+        ['run-target', '#edb667'],
+      ]),
+      onFilterFocus,
+    })
+
+    const outcomesBtn = screen.getByRole('button', { name: 'Outcomes' })
+    await fireEvent.click(outcomesBtn)
+    const popover = screen.getByRole('group', { name: 'Outcomes options' })
+
+    // > 6 tool facets renders ListFilter search input cleanly
+    expect(
+      within(popover).getByRole('button', { name: 'Find failing tools' })
+    ).toBeVisible()
+
+    const toolOption = within(popover).getByRole('button', {
+      name: 'Failing tool grafana_query_prometheus [2]',
+    })
+    expect(toolOption).toHaveAttribute(
+      'title',
+      'grafana_query_prometheus · 4 hits across 2 trials in 2 cases'
+    )
+    // CRITICAL LOCKED UI OVERRIDE: no right-aligned "N hits" text inside option button
+    expect(toolOption.textContent).not.toMatch(/\bhit/)
+    expect(toolOption.textContent).toContain('grafana_query_prometheus')
+    expect(toolOption.textContent).toContain('[2]')
+
+    const patternOption = within(popover).getByRole('button', {
+      name: 'Error pattern timeout after <dur> [1]',
+    })
+    expect(patternOption).toHaveAttribute(
+      'title',
+      'timeout after <dur> · Sample: timeout after 5000ms · 4 hits across 2 trials in 1 case'
+    )
+    expect(patternOption.textContent).not.toMatch(/\bhit/)
+
+    await fireEvent.click(toolOption)
+    await fireEvent.click(patternOption)
+    await fireEvent.click(
+      within(popover).getByRole('button', { name: 'Apply' })
+    )
+
+    expect(outcomesBtn.textContent).toContain('[2]')
+
+    const grid = screen.getByRole('treegrid', {
+      name: 'Evaluation run comparison',
+    })
+    expect(
+      grid.querySelector('tr[data-eval-compare-row-id="case:b-1"]')
+    ).not.toBeNull()
+    expect(
+      grid.querySelector('tr[data-eval-compare-row-id="case:b-2"]')
+    ).toBeNull()
+
+    // Total [K] and Regression navigation recompute strictly over visibleCases
+    const totalsRow = within(grid).getByRole('row', {
+      name: 'Totals for shown test cases',
+    })
+    expect(totalsRow.textContent).toContain('[1]')
+    expect(
+      screen.getByRole('group', { name: 'Regression navigation' })
+    ).toHaveTextContent('[1/1 regressed]')
+
+    // Stored/computed pass ratio on case-shared-1 target child stays truthful (1/2)
+    const targetRow = grid.querySelector(
+      'tr[data-eval-compare-row-id="run:b-1:run-target"]'
+    ) as HTMLElement
+    expect(targetRow.textContent).toContain('1/2 pass')
+
+    // Emitted focus prefers the failing/regressed target run (run-target) over base
+    expect(onFilterFocus).toHaveBeenCalledWith(
+      expect.objectContaining({
+        runID: 'run-target',
+        caseID: 't-1',
+        compareCaseID: 'case-shared-1',
+        resultID: 'tr-1',
+        stepID: 'ts-1',
+      })
+    )
+
+    // Keyboard row navigation (ArrowDown / ArrowUp / Home / End) emits step focus handoff.
+    await fireEvent.click(outcomesBtn)
+    const clearPopover = screen.getByRole('group', {
+      name: 'Outcomes options',
+    })
+    await fireEvent.click(
+      within(clearPopover).getByRole('button', {
+        name: 'Clear outcomes filter',
+      })
+    )
+    const firstTool = within(clearPopover).getByRole('button', {
+      name: 'Failing tool grafana_query_prometheus [2]',
+    })
+    await fireEvent.click(firstTool)
+    await fireEvent.click(
+      within(clearPopover).getByRole('button', { name: 'Apply' })
+    )
+    onFilterFocus.mockClear()
+
+    const caseOneRow = grid.querySelector<HTMLElement>(
+      'tr[data-eval-compare-row-id="case:b-1"]'
+    )!
+    caseOneRow.focus()
+    await fireEvent.keyDown(caseOneRow, { key: 'ArrowDown' })
+    expect(onFilterFocus).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        runID: 'run-base',
+        caseID: 'b-1',
+        stepID: 'bs-1',
+      })
+    )
+    const baseRunRow = grid.querySelector<HTMLElement>(
+      'tr[data-eval-compare-row-id="run:b-1:run-base"]'
+    )!
+    await fireEvent.keyDown(baseRunRow, { key: 'ArrowDown' })
+    expect(onFilterFocus).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        runID: 'run-target',
+        caseID: 't-1',
+        stepID: 'ts-1',
+      })
+    )
+    const targetRunRowEl = grid.querySelector<HTMLElement>(
+      'tr[data-eval-compare-row-id="run:b-1:run-target"]'
+    )!
+    await fireEvent.keyDown(targetRunRowEl, { key: 'Home' })
+    expect(onFilterFocus).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        runID: 'run-target',
+        caseID: 't-1',
+        stepID: 'ts-1',
+      })
+    )
+  })
+
+  it('surfaces inline step error facet failure with Retry inside Outcomes popover', async () => {
+    const baseRun = makeRun('run-base', 'Base', [
+      makeCase({
+        id: 'b-1',
+        sourceCaseID: 'c1',
+        results: [makeResult({ id: 'br-1', caseID: 'b-1', hasError: false })],
+      }),
+    ])
+    const targetRun = makeRun('run-target', 'Target', [
+      makeCase({
+        id: 't-1',
+        sourceCaseID: 'c1',
+        hasError: true,
+        results: [makeResult({ id: 'tr-1', caseID: 't-1', hasError: true })],
+      }),
+    ])
+    const onRetryStepErrorFacets = vi.fn()
+    renderWithContexts(EvalCompareTree, {
+      baseRun,
+      targetRuns: [targetRun],
+      runColors: new Map([
+        ['run-base', '#68a5d5'],
+        ['run-target', '#edb667'],
+      ]),
+      stepErrorFacetsError: 'Facet query failed',
+      onRetryStepErrorFacets,
+    })
+
+    await fireEvent.click(screen.getByRole('button', { name: 'Outcomes' }))
+    const popover = screen.getByRole('group', { name: 'Outcomes options' })
+    const alert = within(popover).getByRole('alert')
+    expect(alert.textContent).toContain('Could not load step error filters.')
+    await fireEvent.click(within(alert).getByRole('button', { name: 'Retry' }))
+    expect(onRetryStepErrorFacets).toHaveBeenCalledOnce()
   })
 })

@@ -277,45 +277,49 @@
                 currencyMode
               )}
               {@const label = outcomeLabel(item)}
-              <button
-                type="button"
-                class="eval-overview-run-row item-state"
-                data-overview-outcome-run-id={item.runID}
-                onclick={() => onInspectOutcome(item.runID, item.caseID)}
-              >
-                <div class="eval-overview-run-row__top">
-                  <span class="eval-overview-run-row__run">
-                    <span
-                      class="eval-overview-run-color"
-                      style:background={runColors.get(item.runID) ??
-                        'var(--color-primary)'}
-                      aria-hidden="true"
-                    ></span>
-                    <span class="min-w-0 truncate" title={label}>{label}</span>
-                  </span>
-
-                  <span class="eval-overview-run-row__meta tabular-nums">
-                    <span class="eval-overview-run-row__verdict">
+              <div role="listitem">
+                <button
+                  type="button"
+                  class="eval-overview-run-row item-state"
+                  data-overview-outcome-run-id={item.runID}
+                  onclick={() => onInspectOutcome(item.runID, item.caseID)}
+                >
+                  <div class="eval-overview-run-row__top">
+                    <span class="eval-overview-run-row__run">
                       <span
-                        class="eval-semantic-dot eval-semantic-dot--{verdict.dot}"
+                        class="eval-overview-run-color"
+                        style:background={runColors.get(item.runID) ??
+                          'var(--color-primary)'}
                         aria-hidden="true"
                       ></span>
-                      <span>{verdict.text}</span>
+                      <span class="min-w-0 truncate" title={label}>
+                        {label}
+                      </span>
                     </span>
-                    {#if itemCost}
-                      <span class="text-subtle">{itemCost}</span>
-                    {/if}
-                  </span>
-                </div>
-                {#if item.firstErrorMessage}
-                  <p
-                    class="eval-overview-run-row__err"
-                    title={item.firstErrorMessage}
-                  >
-                    {item.firstErrorMessage}
-                  </p>
-                {/if}
-              </button>
+
+                    <span class="eval-overview-run-row__meta tabular-nums">
+                      <span class="eval-overview-run-row__verdict">
+                        <span
+                          class="eval-semantic-dot eval-semantic-dot--{verdict.dot}"
+                          aria-hidden="true"
+                        ></span>
+                        <span>{verdict.text}</span>
+                      </span>
+                      {#if itemCost}
+                        <span class="text-subtle">{itemCost}</span>
+                      {/if}
+                    </span>
+                  </div>
+                  {#if item.firstErrorMessage}
+                    <p
+                      class="eval-overview-run-row__err"
+                      title={item.firstErrorMessage}
+                    >
+                      {item.firstErrorMessage}
+                    </p>
+                  {/if}
+                </button>
+              </div>
             {/each}
           </div>
         {/if}
@@ -325,7 +329,7 @@
     <DetailStack
       label="Dataset case overview"
       storageKey="eval-overview-detail-section-sizes"
-      defaultWeights={{ OverviewCase: 0.48, OverviewRuns: 0.52 }}
+      defaultWeights={{ OverviewCase: 0.5, OverviewRuns: 0.5 }}
       sections={[
         { id: 'overview-case', content: caseSummarySection },
         { id: 'overview-runs', content: runsSection },

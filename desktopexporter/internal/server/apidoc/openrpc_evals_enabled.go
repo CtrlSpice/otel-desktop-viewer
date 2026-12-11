@@ -270,6 +270,7 @@ func registerEvalRPCSchemas(schemas map[string]any) {
 			"status":            nullableText,
 			"errorMessage":      nullableText,
 			"hasError":          boolean,
+			"errorPatternKey":   nullableText,
 			"observedTimestamp": nullableDecimal,
 			"startTime":         nullableDecimal,
 			"endTime":           nullableDecimal,
@@ -414,6 +415,56 @@ func registerEvalRPCSchemas(schemas map[string]any) {
 		"outcomes":         rpcArray(rpcSchemaRef("EvalDatasetCaseOutcome")),
 	})
 
+	schemas["EvalToolErrorFacet"] = rpcRecord(map[string]any{
+		"kind":            text,
+		"name":            text,
+		"rawName":         nullableText,
+		"stepCount":       integer,
+		"resultCount":     integer,
+		"caseCount":       integer,
+		"runCount":        integer,
+		"tracedStepCount": integer,
+		"sampleTraceID":   nullableText,
+		"sampleSpanID":    nullableText,
+	})
+
+	schemas["EvalErrorPatternFacet"] = rpcRecord(map[string]any{
+		"patternKey":        text,
+		"displayPattern":    text,
+		"normalizedPattern": text,
+		"sampleMessage":     nullableText,
+		"stepCount":         integer,
+		"resultCount":       integer,
+		"caseCount":         integer,
+		"runCount":          integer,
+		"tracedStepCount":   integer,
+		"sampleTraceID":     nullableText,
+		"sampleSpanID":      nullableText,
+	})
+
+	schemas["EvalStepErrorMatch"] = rpcRecord(map[string]any{
+		"runID":          text,
+		"caseID":         text,
+		"compareKey":     text,
+		"resultID":       text,
+		"stepKind":       text,
+		"stepName":       text,
+		"patternKey":     text,
+		"hitCount":       integer,
+		"firstStepID":    text,
+		"firstStepOrder": integer,
+		"firstTraceID":   nullableText,
+		"firstSpanID":    nullableText,
+	})
+
+	schemas["EvalStepErrorFacets"] = rpcRecord(map[string]any{
+		"totalFailingSteps":  integer,
+		"totalAffectedCases": integer,
+		"toolFacets":         rpcArray(rpcSchemaRef("EvalToolErrorFacet")),
+		"errorPatterns":      rpcArray(rpcSchemaRef("EvalErrorPatternFacet")),
+		"matches":            rpcArray(rpcSchemaRef("EvalStepErrorMatch")),
+	})
+
 	if statsSchema, ok := schemas["Stats"].(map[string]any); ok {
 		if props, ok := statsSchema["properties"].(map[string]any); ok {
 			props["evals"] = rpcObject(map[string]any{
@@ -486,6 +537,13 @@ func evalRPCSpecs() []rpcMethodSpec {
 			required:    5,
 		},
 		{
+			name:        "getEvalStepErrorFacets",
+			result:      "EvalStepErrorFacets",
+			summary:     "Aggregate failing tools and normalized error patterns over scalar step metadata.",
+			description: "Reads only eval_step_rows without joining step payloads. Supports run, multi-run compare, and dataset or query scopes, returning ranked failing tools, normalized error pattern buckets, and step matches when runIDs are supplied.",
+			required:    0,
+		},
+		{
 			name:        "deleteEvalRun",
 			result:      "EvalDeleteResult",
 			summary:     "Delete one stored evaluation run and its search catalogue entries.",
@@ -507,13 +565,19 @@ func evalRPCParamDescriptor(spec rpcMethodSpec, name string) (map[string]any, st
 	case "runID":
 		return rpcSchemaRef("EntityID"), "Stored evaluation run UUID (32 hex or dashed UUID).", true
 	case "runIDs":
+		if spec.name == "getEvalStepErrorFacets" {
+			return map[string]any{"anyOf": []any{
+				map[string]any{"type": "array", "minItems": 0, "maxItems": 64, "items": rpcSchemaRef("EntityID")},
+				map[string]any{"type": "null"},
+			}}, "Optional evaluation run UUIDs (0 to 64) in display order. Omit or pass empty to scope by datasets, time range, and query.", true
+		}
 		return map[string]any{"type": "array", "minItems": 1, "items": rpcSchemaRef("EntityID")}, "One or more evaluation run UUIDs in display order.", true
 	case "caseID":
 		return map[string]any{"type": "string", "minLength": 1}, "Test case UUID, or an unambiguous sourceCaseID or case name.", true
 	case "stepID":
 		return rpcSchemaRef("EntityID"), "Stored step UUID (32 hex or dashed UUID).", true
 	case "datasets":
-		if spec.name == "getEvalDatasetCaseOutcomes" {
+		if spec.name == "getEvalDatasetCaseOutcomes" || spec.name == "getEvalStepErrorFacets" {
 			return map[string]any{"anyOf": []any{rpcArray(map[string]any{"type": "string"}), map[string]any{"type": "null"}}}, "Optional exact dataset filter. Matches any listed dataset.", true
 		}
 		return rpcArray(map[string]any{"type": "string"}), "Optional exact dataset filter. Matches any listed dataset.", true
@@ -528,6 +592,13 @@ func evalRPCParamDescriptor(spec rpcMethodSpec, name string) (map[string]any, st
 	case "limit":
 		if spec.name == "getEvalStep" {
 			return rpcSchemaRef("IntInput"), "JSON-RPC only: maximum summaries for an ambiguous step ID (1 through 9223372036854775806). Omit or pass null for 25.", true
+		}
+		if spec.name == "getEvalStepErrorFacets" {
+			return map[string]any{"anyOf": []any{
+				map[string]any{"type": "integer", "minimum": 1, "maximum": 100},
+				map[string]any{"type": "string", "pattern": "^(100|[1-9][0-9]?)$"},
+				map[string]any{"type": "null"},
+			}}, "Maximum failing tools and error patterns to return (1 through 100). Omit or pass null for 25.", true
 		}
 		return rpcSchemaRef("IntInput"), "Positive int64. Omit or pass null for no limit.", true
 	case "sort":
@@ -580,6 +651,11 @@ func appendEvalRPCErrors(spec rpcMethodSpec, paramNames []string, methodErrors [
 			map[string]any{"code": rpc.ErrCodeInvalidEvalCaseID, "message": "Invalid evaluation case ID"},
 			map[string]any{"code": rpc.ErrCodeEvalCaseNotFound, "message": "Evaluation case not found"},
 		)
+	case "getEvalStepErrorFacets":
+		methodErrors = append(methodErrors,
+			map[string]any{"code": rpc.ErrCodeEvalRunNotFound, "message": "Evaluation run not found"},
+			map[string]any{"code": rpc.ErrCodeInvalidQuery, "message": "Invalid query"},
+		)
 	}
 	return methodErrors
 }
@@ -620,6 +696,20 @@ func evalRPCExamples(method string) []map[string]any {
 				"medianRunDuration":        nil,
 			},
 			"cases": []any{},
+		}
+	case "getEvalStepErrorFacets":
+		params = []map[string]any{
+			{"name": "runIDs", "value": nil},
+			{"name": "datasets", "value": nil},
+			{"name": "startTime", "value": "18446744073709551615"},
+			{"name": "endTime", "value": "0"},
+		}
+		result = map[string]any{
+			"totalFailingSteps":  0,
+			"totalAffectedCases": 0,
+			"toolFacets":         []any{},
+			"errorPatterns":      []any{},
+			"matches":            []any{},
 		}
 	default:
 		return nil

@@ -185,6 +185,19 @@
         'Error message recorded on a step'
       ),
       evalField(
+        'step.hasError',
+        'step',
+        'boolean',
+        'Whether a step failed or returned an error status',
+        ['true', 'false']
+      ),
+      evalField(
+        'step.errorPattern',
+        'step',
+        'string',
+        'Normalized first-line error pattern on a failing step'
+      ),
+      evalField(
         'step.ordinal',
         'step',
         'int64',
@@ -205,6 +218,15 @@
       { label: 'Filter by source tool', query: 'source = "harbor"' },
       { label: 'Find runs by model', query: 'model CONTAINS "gpt-5"' },
       { label: 'Find failed tool steps', query: 'step.status = "error"' },
+      {
+        label: 'Find failing tool calls',
+        query: 'step.kind = "tool" AND step.hasError = true',
+      },
+      {
+        label: 'Filter by failing tool name',
+        query:
+          'step.name = "grafana_query_prometheus" AND step.hasError = true',
+      },
       { label: 'Find failing grades', query: 'grade.passed = false' },
     ],
   }
@@ -235,11 +257,13 @@
   import { FilterIcon } from '@hugeicons/core-free-icons'
   import PageLayout from '@/components/shared/Layout/PageLayout.svelte'
   import SearchEditor from '@/components/shared/Search/SearchEditor.svelte'
+  import type { SearchEditorAPI } from '@/components/shared/Search/search-editor-api'
   import ListHeaderControls from '@/components/shared/Search/ListHeaderControls.svelte'
   import ListFilter from '@/components/shared/Search/ListFilter.svelte'
   import DrawerSortControl, {
     type SortOption,
   } from '@/components/shared/Drawer/DrawerSortControl.svelte'
+  import FieldGroup from '@/components/shared/Detail/FieldGroup.svelte'
   import FilterPopover from '@/components/shared/Toolbar/FilterPopover.svelte'
   import FilterOption from '@/components/shared/Toolbar/FilterOption.svelte'
   import SignalFooter from '@/components/shared/Cards/SignalFooter.svelte'
@@ -255,6 +279,7 @@
   import EvalRunCard from './EvalRunCard.svelte'
   import EvalRunTree from './EvalRunTree.svelte'
   import EvalCompareTree from './EvalCompareTree.svelte'
+  import EvalStepIcon from './EvalStepIcon.svelte'
   import EvalWorkspaceModeControls from './EvalWorkspaceModeControls.svelte'
   import {
     buildEvalComparison,
@@ -278,6 +303,17 @@
     EvalStepJumpRequest,
     EvalUserSelectedStep,
   } from './eval-steps'
+  import {
+    EMPTY_STEP_ERROR_SELECTION,
+    collectMatchedStepIDs,
+    evalStepToolKey,
+    formatErrorPatternFacetTitle,
+    formatToolErrorFacetTitle,
+    hasActiveStepErrorFilter,
+    readEvalDrawerStepErrorFilters,
+    setEvalDrawerStepErrorFilter,
+    type EvalStepErrorSelection,
+  } from './eval-step-error-filters'
   import { evalCaseRowID, resultStepCount } from './eval-tree'
   import {
     resolveOverviewCurrencyMode,
@@ -297,7 +333,7 @@
     type HistoryMode,
   } from '@/route'
   import { telemetryAPI } from '@/services/telemetry-service'
-  import type { ParsedSearchRequest } from '@/search/model'
+  import type { ParsedSearchRequest, QueryNode } from '@/search/model'
   import type {
     EvalCase,
     EvalCaseDetail,
@@ -308,6 +344,8 @@
     EvalRunSummary,
     EvalStep,
     EvalStepDetail,
+    EvalStepErrorFacets,
+    EvalToolErrorFacet,
   } from '@/types/eval-types'
   import type { ImportFailure } from '@/types/import-types'
 
@@ -412,6 +450,16 @@
     formatError: () => 'Could not load case outcomes across runs.',
   })
 
+  const datasetErrorFacetsRead = createRead<EvalStepErrorFacets>({
+    group: readGroup,
+    formatError: () => 'Could not load step error filters.',
+  })
+
+  const treeErrorFacetsRead = createRead<EvalStepErrorFacets>({
+    group: readGroup,
+    formatError: () => 'Could not load step error facets.',
+  })
+
   const stepHydrationReads = createReadMap<string, EvalCaseDetail>({
     group: null,
     formatError: () => 'Could not load step details.',
@@ -512,6 +560,31 @@
   let activeStepJump = $state.raw<EvalStepJumpRequest | null>(null)
   let singleFocusedStep = $state.raw<EvalFocusedStep | null>(null)
   let compareFocusedStep = $state.raw<EvalFocusedStep | null>(null)
+  let filterSingleFocus = $state.raw<EvalFocusedStep | null>(null)
+  let filterCompareFocus = $state.raw<EvalFocusedStep | null>(null)
+  let singleStepErrorSelection = $state.raw<EvalStepErrorSelection>(
+    EMPTY_STEP_ERROR_SELECTION
+  )
+  let compareStepErrorSelection = $state.raw<EvalStepErrorSelection>(
+    EMPTY_STEP_ERROR_SELECTION
+  )
+  let displayedTreeFacets = $state.raw<{
+    readonly key: string
+    readonly facets: EvalStepErrorFacets
+  } | null>(null)
+  let displayedDatasetFacets = $state.raw<{
+    readonly scopeKey: string
+    readonly facets: EvalStepErrorFacets
+  } | null>(null)
+  let treeFacetRefreshNonce = $state(0)
+  let lastTreeFacetRefreshNonce = 0
+  let searchEditorAPI = $state<SearchEditorAPI | null>(null)
+  let searchEditorText = $state('')
+  let draftDrawerQuery = $state('')
+  let drawerToolSearch = $state('')
+  let drawerPatternSearch = $state('')
+  let lastTreeFacetReqKey = ''
+  let lastTreeFacetRunRef: EvalRunDetail | null = null
   let activePayloadReadKey = $state<string | null>(null)
   let suppressedSingleSyncKey: string | null = null
   let suppressedCompareSyncKey: string | null = null
@@ -530,6 +603,7 @@
   let stagedRunIDs = $state<string[]>([])
   let selectedOverviewCaseKey = $state<string | null>(null)
   let displayedOverview = $state.raw<EvalDatasetOverviewData | null>(null)
+  let displayedOverviewScopeKey = ''
   let displayedCaseOutcomes = $state.raw<EvalDatasetCaseOutcomes | null>(null)
   let showRunBackdrops = $state(true)
   let datasetSearch = $state('')
@@ -876,6 +950,10 @@
   function loadOverviewData(): Promise<void> {
     const datasets = overviewDatasetScope.activeDatasets
     const request = submittedRequest
+    const scopeKey = JSON.stringify({
+      datasets,
+      predicate: request?.predicate ?? null,
+    })
     return overviewRead.load(
       signal =>
         telemetryAPI.getEvalDatasetOverview(
@@ -887,6 +965,7 @@
         ),
       loaded => {
         displayedOverview = loaded
+        displayedOverviewScopeKey = scopeKey
         if (
           selectedOverviewCaseKey &&
           !loaded.cases.some(
@@ -899,6 +978,19 @@
           caseOutcomesRead.cancel()
           caseOutcomesRead.clearError()
         }
+      },
+      {
+        onError: () => {
+          if (displayedOverview && displayedOverviewScopeKey !== scopeKey) {
+            displayedOverview = null
+            displayedOverviewScopeKey = ''
+            selectedOverviewCaseKey = null
+            displayedCaseOutcomes = null
+            lastOutcomesRequestKey = ''
+            caseOutcomesRead.cancel()
+            caseOutcomesRead.clearError()
+          }
+        },
       }
     )
   }
@@ -932,10 +1024,70 @@
     )
   }
 
+  function loadDatasetStepErrorFacets(): Promise<void> {
+    const datasets = [...selectedDatasets]
+    const request = submittedRequest
+    const scopeKey = JSON.stringify({
+      datasets,
+      predicate: request?.predicate ?? null,
+    })
+    return datasetErrorFacetsRead.load(
+      signal =>
+        telemetryAPI.getEvalStepErrorFacets(
+          {
+            datasets: datasets.length > 0 ? datasets : undefined,
+            query: request?.predicate ?? undefined,
+          },
+          signal
+        ),
+      loaded => {
+        displayedDatasetFacets = { scopeKey, facets: loaded }
+      },
+      {
+        onError: () => {
+          if (
+            displayedDatasetFacets &&
+            displayedDatasetFacets.scopeKey !== scopeKey
+          ) {
+            displayedDatasetFacets = null
+          }
+        },
+      }
+    )
+  }
+
+  function loadTreeStepErrorFacets(
+    key: string,
+    runIDs: readonly string[],
+    query?: QueryNode | null
+  ): Promise<void> {
+    return treeErrorFacetsRead.load(
+      signal =>
+        telemetryAPI.getEvalStepErrorFacets(
+          {
+            runIDs,
+            query: query ?? undefined,
+          },
+          signal
+        ),
+      facets => {
+        displayedTreeFacets = { key, facets }
+      },
+      {
+        onError: () => {
+          if (displayedTreeFacets && displayedTreeFacets.key !== key) {
+            displayedTreeFacets = null
+          }
+        },
+      }
+    )
+  }
+
   function loadRuns(): Promise<void> {
     initialFetchTriggered = true
     const datasets = [...selectedDatasets]
     const request = submittedRequest
+    void loadDatasetStepErrorFacets()
     return listRead.load(
       signal =>
         telemetryAPI.listEvalRuns(
@@ -1216,7 +1368,23 @@
   }
 
   function handleSelectStepRange(jump: EvalStepJumpRequest) {
+    filterSingleFocus = null
+    filterCompareFocus = null
     activeStepJump = { ...jump, nonce: ++workspaceJumpNonce }
+  }
+
+  function handleFilterFocus(target: EvalFocusedStep | null) {
+    if (!target) {
+      if (compareMode) filterCompareFocus = null
+      else filterSingleFocus = null
+      return
+    }
+    const next: EvalFocusedStep = {
+      ...target,
+      nonce: ++workspaceFocusNonce,
+    }
+    if (compareMode) filterCompareFocus = next
+    else filterSingleFocus = next
   }
 
   function consumeStepJump(nonce: number) {
@@ -1432,6 +1600,9 @@
         runTasks.push(loadCompareTargetRun(targetID))
       }
     }
+    if (untrack(() => Boolean(activeTreeFacetKey))) {
+      treeFacetRefreshNonce++
+    }
     await Promise.all(runTasks)
 
     const detailTasks: Promise<void>[] = []
@@ -1482,6 +1653,7 @@
     if (listRead.pending && listRead.data === undefined) return
     if (overviewRuns.length === 0) {
       displayedOverview = null
+      displayedOverviewScopeKey = ''
       selectedOverviewCaseKey = null
       displayedCaseOutcomes = null
       lastOverviewRequestKey = ''
@@ -1546,6 +1718,10 @@
         activeStepJump = null
         singleFocusedStep = null
         compareFocusedStep = null
+        filterSingleFocus = null
+        filterCompareFocus = null
+        singleStepErrorSelection = EMPTY_STEP_ERROR_SELECTION
+        compareStepErrorSelection = EMPTY_STEP_ERROR_SELECTION
         suppressedSingleSyncKey = null
         suppressedCompareSyncKey = null
         displayedBubbleStep = null
@@ -1624,6 +1800,19 @@
       resultID: sel.result.id,
       stepID: sel.step.id,
     }
+    filterSingleFocus = null
+  })
+
+  $effect.pre(() => {
+    const focus = filterSingleFocus
+    if (!focus) return
+    if (compareMode) {
+      filterSingleFocus = null
+      return
+    }
+    if (rawSingleSelection && rawSingleSelection.evalCase.id !== focus.caseID) {
+      filterSingleFocus = null
+    }
   })
 
   $effect.pre(() => {
@@ -1666,7 +1855,146 @@
       resultID: stepSel.result.id,
       stepID: stepSel.step.id,
     }
+    filterCompareFocus = null
   })
+
+  $effect.pre(() => {
+    const focus = filterCompareFocus
+    if (!focus) return
+    if (!compareMode) {
+      filterCompareFocus = null
+      return
+    }
+    const activeCaseID = caseIDFromCompareRowID(selectedCompareRowID)
+    const targetCaseID = focus.compareCaseID ?? focus.caseID
+    if (activeCaseID && activeCaseID !== targetCaseID) {
+      filterCompareFocus = null
+    }
+  })
+
+  let activeTreeFacetRunIDs = $derived.by<readonly string[]>(() => {
+    if (overviewMode || !displayedRun) return []
+    if (!compareMode) return [displayedRun.id]
+    const ids = [displayedRun.id]
+    for (const targetID of compareTargetIDs) {
+      if (!ids.includes(targetID)) ids.push(targetID)
+    }
+    return ids
+  })
+
+  let activeTreeFacetPredicate = $derived(submittedRequest?.predicate ?? null)
+
+  let activeTreeFacetKey = $derived(
+    activeTreeFacetRunIDs.length > 0
+      ? JSON.stringify({
+          runIDs: activeTreeFacetRunIDs,
+          predicate: activeTreeFacetPredicate,
+        })
+      : ''
+  )
+
+  let activeTreeFacets = $derived(
+    activeTreeFacetKey && displayedTreeFacets?.key === activeTreeFacetKey
+      ? displayedTreeFacets.facets
+      : null
+  )
+
+  $effect(() => {
+    const key = activeTreeFacetKey
+    const runIDs = activeTreeFacetRunIDs
+    const query = activeTreeFacetPredicate
+    const currentRunRef = displayedRun
+    const refreshNonce = treeFacetRefreshNonce
+    untrack(() => {
+      if (!key) {
+        lastTreeFacetReqKey = ''
+        lastTreeFacetRunRef = null
+        lastTreeFacetRefreshNonce = refreshNonce
+        treeErrorFacetsRead.cancel()
+        treeErrorFacetsRead.clearError()
+        return
+      }
+      if (
+        key !== lastTreeFacetReqKey ||
+        currentRunRef !== lastTreeFacetRunRef ||
+        refreshNonce !== lastTreeFacetRefreshNonce
+      ) {
+        lastTreeFacetReqKey = key
+        lastTreeFacetRunRef = currentRunRef
+        lastTreeFacetRefreshNonce = refreshNonce
+        void loadTreeStepErrorFacets(key, runIDs, query)
+      }
+    })
+  })
+
+  function retryTreeStepErrorFacets() {
+    if (!activeTreeFacetKey) return
+    lastTreeFacetReqKey = activeTreeFacetKey
+    lastTreeFacetRunRef = displayedRun
+    lastTreeFacetRefreshNonce = treeFacetRefreshNonce
+    void loadTreeStepErrorFacets(
+      activeTreeFacetKey,
+      activeTreeFacetRunIDs,
+      activeTreeFacetPredicate
+    )
+  }
+
+  let effectiveSingleFocusedStep = $derived(
+    singleFocusedStep ?? filterSingleFocus
+  )
+  let effectiveCompareFocusedStep = $derived(
+    compareFocusedStep ?? filterCompareFocus
+  )
+
+  let activeDetailMatchedStepIDs = $derived.by<ReadonlySet<string> | null>(
+    () => {
+      const matches = activeTreeFacets?.matches ?? []
+      if (compareMode) {
+        if (!hasActiveStepErrorFilter(compareStepErrorSelection)) return null
+        if (compareDetailState?.resolution.kind === 'compare') {
+          const steps: EvalStep[] = []
+          for (const entry of compareDetailState.resolution.row.entriesByRunID.values()) {
+            for (const res of entry.evalCase.results) {
+              for (const step of res.steps) {
+                steps.push(step)
+              }
+            }
+          }
+          return collectMatchedStepIDs(
+            steps,
+            compareStepErrorSelection,
+            matches
+          )
+        }
+        if (
+          compareDetailState?.resolution.kind === 'detail' &&
+          compareDetailState.resolution.selection.kind === 'case'
+        ) {
+          const steps =
+            compareDetailState.resolution.selection.evalCase.results.flatMap(
+              res => res.steps
+            )
+          return collectMatchedStepIDs(
+            steps,
+            compareStepErrorSelection,
+            matches
+          )
+        }
+        return null
+      }
+      if (
+        !hasActiveStepErrorFilter(singleStepErrorSelection) ||
+        !detailSelection
+      ) {
+        return null
+      }
+      const steps =
+        detailSelection.kind === 'repeat'
+          ? detailSelection.result.steps
+          : detailSelection.evalCase.results.flatMap(res => res.steps)
+      return collectMatchedStepIDs(steps, singleStepErrorSelection, matches)
+    }
+  )
 
   $effect.pre(() => {
     const target = activeCaseTarget
@@ -1686,6 +2014,7 @@
 
   function handleSearchRequest(request: ParsedSearchRequest | null) {
     submittedRequest = request
+    treeFacetRefreshNonce++
     void loadRuns()
     const currentID = selectedRunID
     if (currentID !== null) {
@@ -1711,6 +2040,9 @@
     for (const ds of selectedDatasets) {
       draftDatasets.add(ds)
     }
+    draftDrawerQuery = searchEditorText
+    drawerToolSearch = ''
+    drawerPatternSearch = ''
   }
 
   function toggleDraftDataset(dataset: string) {
@@ -1720,14 +2052,144 @@
 
   function clearDraftDatasets() {
     draftDatasets.clear()
+    const cleared = setEvalDrawerStepErrorFilter(
+      draftDrawerQuery,
+      EVALS_SEARCH_DEFINITION.fields,
+      { toolNames: [], toolKinds: [], errorPatterns: [] }
+    )
+    if (cleared !== null) {
+      draftDrawerQuery = cleared
+    }
   }
 
   function applyDraftDatasets() {
+    const datasetsChanged = !setsEqual(draftDatasets, selectedDatasets)
+    const queryChanged =
+      draftDrawerQuery !== searchEditorText &&
+      Boolean(searchEditorAPI?.setQuery)
     selectedDatasets.clear()
     for (const ds of draftDatasets) {
       selectedDatasets.add(ds)
     }
-    void loadRuns()
+    if (queryChanged) {
+      searchEditorAPI?.setQuery?.(draftDrawerQuery)
+      return
+    }
+    if (datasetsChanged) {
+      void loadRuns()
+    }
+  }
+
+  let drawerFilterState = $derived(
+    readEvalDrawerStepErrorFilters(
+      searchEditorText,
+      EVALS_SEARCH_DEFINITION.fields
+    )
+  )
+
+  let draftDrawerState = $derived(
+    readEvalDrawerStepErrorFilters(
+      draftDrawerQuery,
+      EVALS_SEARCH_DEFINITION.fields
+    )
+  )
+
+  let activeDatasetFacetScopeKey = $derived(
+    JSON.stringify({
+      datasets: [...selectedDatasets],
+      predicate: submittedRequest?.predicate ?? null,
+    })
+  )
+
+  let drawerToolFacets = $derived(
+    displayedDatasetFacets?.scopeKey === activeDatasetFacetScopeKey
+      ? displayedDatasetFacets.facets.toolFacets
+      : []
+  )
+  let drawerPatternFacets = $derived(
+    displayedDatasetFacets?.scopeKey === activeDatasetFacetScopeKey
+      ? displayedDatasetFacets.facets.errorPatterns
+      : []
+  )
+
+  let visibleDrawerToolFacets = $derived.by(() => {
+    const query = drawerToolSearch.trim().toLowerCase()
+    if (!query) return drawerToolFacets
+    return drawerToolFacets.filter(
+      f =>
+        f.name.toLowerCase().includes(query) ||
+        f.kind.toLowerCase().includes(query)
+    )
+  })
+
+  let visibleDrawerPatternFacets = $derived.by(() => {
+    const query = drawerPatternSearch.trim().toLowerCase()
+    if (!query) return drawerPatternFacets
+    return drawerPatternFacets.filter(
+      p =>
+        p.displayPattern.toLowerCase().includes(query) ||
+        p.normalizedPattern.toLowerCase().includes(query) ||
+        (p.sampleMessage?.toLowerCase().includes(query) ?? false)
+    )
+  })
+
+  function drawerFacetKey(facet: EvalToolErrorFacet): string {
+    return `${facet.kind}\0${facet.name}\0${facet.rawName ?? ''}`
+  }
+
+  function isDraftDrawerToolSelected(facet: EvalToolErrorFacet): boolean {
+    return facet.rawName
+      ? draftDrawerState.tool.values.includes(facet.rawName)
+      : draftDrawerState.toolKind.values.includes(facet.kind)
+  }
+
+  function isDraftDrawerToolDisabled(facet: EvalToolErrorFacet): boolean {
+    if (!draftDrawerState.editable || !searchEditorAPI?.setQuery) return true
+    return facet.rawName
+      ? draftDrawerState.tool.custom
+      : draftDrawerState.toolKind.custom
+  }
+
+  function toggleDraftDrawerTool(facet: EvalToolErrorFacet) {
+    let nextNames = draftDrawerState.tool.values
+    let nextKinds = draftDrawerState.toolKind.values
+    if (facet.rawName) {
+      const rawName = facet.rawName
+      nextNames = nextNames.includes(rawName)
+        ? nextNames.filter(v => v !== rawName)
+        : [...nextNames, rawName]
+    } else {
+      nextKinds = nextKinds.includes(facet.kind)
+        ? nextKinds.filter(v => v !== facet.kind)
+        : [...nextKinds, facet.kind]
+    }
+    const next = setEvalDrawerStepErrorFilter(
+      draftDrawerQuery,
+      EVALS_SEARCH_DEFINITION.fields,
+      {
+        toolNames: nextNames,
+        toolKinds: nextKinds,
+        errorPatterns: draftDrawerState.errorPattern.values,
+      }
+    )
+    if (next !== null) draftDrawerQuery = next
+  }
+
+  function toggleDraftDrawerPattern(normalizedPattern: string) {
+    const current = draftDrawerState.errorPattern.values
+    const nextPatterns = current.includes(normalizedPattern)
+      ? current.filter(v => v !== normalizedPattern)
+      : [...current, normalizedPattern]
+    const next = setEvalDrawerStepErrorFilter(
+      draftDrawerQuery,
+      EVALS_SEARCH_DEFINITION.fields,
+      {
+        toolNames: draftDrawerState.tool.values,
+        toolKinds: draftDrawerState.toolKind.values,
+        errorPatterns: nextPatterns,
+      }
+    )
+    if (next !== null) draftDrawerQuery = next
   }
 
   function exitCompareMode() {
@@ -1735,6 +2197,9 @@
     stepPayloadReads.clear()
     activeStepJump = null
     compareFocusedStep = null
+    filterSingleFocus = null
+    filterCompareFocus = null
+    compareStepErrorSelection = EMPTY_STEP_ERROR_SELECTION
     suppressedCompareSyncKey = null
     displayedBubbleStep = null
     activePayloadReadKey = null
@@ -1755,6 +2220,9 @@
     activeStepJump = null
     singleFocusedStep = null
     compareFocusedStep = null
+    filterSingleFocus = null
+    filterCompareFocus = null
+    compareStepErrorSelection = EMPTY_STEP_ERROR_SELECTION
     suppressedSingleSyncKey = null
     suppressedCompareSyncKey = null
     displayedBubbleStep = null
@@ -1803,6 +2271,10 @@
         activeStepJump = null
         singleFocusedStep = null
         compareFocusedStep = null
+        filterSingleFocus = null
+        filterCompareFocus = null
+        singleStepErrorSelection = EMPTY_STEP_ERROR_SELECTION
+        compareStepErrorSelection = EMPTY_STEP_ERROR_SELECTION
         suppressedSingleSyncKey = null
         suppressedCompareSyncKey = null
         displayedBubbleStep = null
@@ -2059,6 +2531,12 @@
     <SearchEditor
       definition={EVALS_SEARCH_DEFINITION}
       variant="drawer"
+      onReady={api => {
+        searchEditorAPI = api
+      }}
+      onQueryChange={text => {
+        searchEditorText = text
+      }}
       onSearchRequest={handleSearchRequest}
     />
   {/snippet}
@@ -2074,6 +2552,24 @@
         />
       {/snippet}
       {#snippet filters()}
+        {@const activeDrawerCount =
+          selectedDatasets.size +
+          drawerFilterState.tool.values.length +
+          drawerFilterState.toolKind.values.length +
+          drawerFilterState.errorPattern.values.length}
+        {@const customDrawerQuery =
+          !drawerFilterState.editable ||
+          drawerFilterState.tool.custom ||
+          drawerFilterState.toolKind.custom ||
+          drawerFilterState.errorPattern.custom}
+        {@const draftDrawerEmpty =
+          draftDatasets.size === 0 &&
+          draftDrawerState.tool.values.length === 0 &&
+          draftDrawerState.toolKind.values.length === 0 &&
+          draftDrawerState.errorPattern.values.length === 0}
+        {@const draftDrawerUnchanged =
+          setsEqual(draftDatasets, selectedDatasets) &&
+          draftDrawerQuery === searchEditorText}
         <div class="flex shrink-0 items-center gap-1">
           <FilterPopover
             label="Filters"
@@ -2081,7 +2577,8 @@
             compact
             showHeader={false}
             showCount
-            count={selectedDatasets.size}
+            count={activeDrawerCount}
+            custom={customDrawerQuery}
             onOpenChange={open => {
               if (open) {
                 syncDraftFromSelected()
@@ -2103,7 +2600,7 @@
                 type="button"
                 class="btn btn-ghost btn-sm text-sm font-normal"
                 aria-label="Clear filters"
-                disabled={draftDatasets.size === 0}
+                disabled={draftDrawerEmpty}
                 onclick={clearDraftDatasets}
               >
                 Clear
@@ -2111,7 +2608,7 @@
               <button
                 type="button"
                 class="btn btn-ghost btn-sm text-sm font-normal text-primary"
-                disabled={setsEqual(draftDatasets, selectedDatasets)}
+                disabled={draftDrawerUnchanged}
                 onclick={() => {
                   applyDraftDatasets()
                   close()
@@ -2120,6 +2617,28 @@
                 Apply
               </button>
             {/snippet}
+
+            {#if !draftDrawerState.editable && (drawerToolFacets.length > 0 || drawerPatternFacets.length > 0)}
+              <p class="filter-hint" role="status">Edit query in search</p>
+            {/if}
+
+            {#if datasetErrorFacetsRead.error}
+              <div
+                class="flex items-center justify-between gap-2 px-2 py-1 text-xs text-error"
+                role="alert"
+              >
+                <span class="min-w-0 truncate">
+                  Could not load step error filters.
+                </span>
+                <button
+                  type="button"
+                  class="btn btn-ghost btn-xs shrink-0 font-normal"
+                  onclick={() => void loadDatasetStepErrorFacets()}
+                >
+                  Retry
+                </button>
+              </div>
+            {/if}
 
             <ListFilter
               label="Find datasets"
@@ -2159,6 +2678,176 @@
                 </div>
               {/snippet}
             </ListFilter>
+
+            {#if drawerToolFacets.length > 0}
+              {#if drawerToolFacets.length > 6}
+                <ListFilter
+                  label="Find failing tools"
+                  placeholder="Find tools…"
+                  bind:value={drawerToolSearch}
+                >
+                  {#snippet children(filterToggle, filterField)}
+                    <FieldGroup label="Failing tools" bare>
+                      {#snippet headerAction()}
+                        <span class="min-w-0 flex-1">Failing tools</span>
+                        {@render filterToggle()}
+                      {/snippet}
+                      {@render filterField()}
+                      {#if (draftDrawerState.tool.custom || draftDrawerState.toolKind.custom) && draftDrawerState.editable}
+                        <p class="filter-hint">Edit tool filter in search</p>
+                      {/if}
+                      <div
+                        class="filter-options"
+                        role="group"
+                        aria-label="Failing tools options"
+                      >
+                        {#each visibleDrawerToolFacets as facet (drawerFacetKey(facet))}
+                          <FilterOption
+                            label={`Failing tool ${facet.name} [${facet.caseCount}]`}
+                            title={formatToolErrorFacetTitle(facet)}
+                            selected={isDraftDrawerToolSelected(facet)}
+                            disabled={isDraftDrawerToolDisabled(facet)}
+                            onclick={() => toggleDraftDrawerTool(facet)}
+                          >
+                            <EvalStepIcon
+                              kind={facet.kind}
+                              hasError={true}
+                              color="var(--color-error)"
+                            />
+                            <span class="min-w-0 truncate">{facet.name}</span>
+                            <span class="shrink-0 tabular-nums text-subtle">
+                              [{facet.caseCount}]
+                            </span>
+                          </FilterOption>
+                        {:else}
+                          <p class="filter-hint">No matching failing tools.</p>
+                        {/each}
+                      </div>
+                    </FieldGroup>
+                  {/snippet}
+                </ListFilter>
+              {:else}
+                <FieldGroup label="Failing tools" bare>
+                  {#if (draftDrawerState.tool.custom || draftDrawerState.toolKind.custom) && draftDrawerState.editable}
+                    <p class="filter-hint">Edit tool filter in search</p>
+                  {/if}
+                  <div
+                    class="filter-options"
+                    role="group"
+                    aria-label="Failing tools options"
+                  >
+                    {#each drawerToolFacets as facet (drawerFacetKey(facet))}
+                      <FilterOption
+                        label={`Failing tool ${facet.name} [${facet.caseCount}]`}
+                        title={formatToolErrorFacetTitle(facet)}
+                        selected={isDraftDrawerToolSelected(facet)}
+                        disabled={isDraftDrawerToolDisabled(facet)}
+                        onclick={() => toggleDraftDrawerTool(facet)}
+                      >
+                        <EvalStepIcon
+                          kind={facet.kind}
+                          hasError={true}
+                          color="var(--color-error)"
+                        />
+                        <span class="min-w-0 truncate">{facet.name}</span>
+                        <span class="shrink-0 tabular-nums text-subtle">
+                          [{facet.caseCount}]
+                        </span>
+                      </FilterOption>
+                    {/each}
+                  </div>
+                </FieldGroup>
+              {/if}
+            {/if}
+
+            {#if drawerPatternFacets.length > 0}
+              {#if drawerPatternFacets.length > 6}
+                <ListFilter
+                  label="Find error patterns"
+                  placeholder="Find patterns…"
+                  bind:value={drawerPatternSearch}
+                >
+                  {#snippet children(filterToggle, filterField)}
+                    <FieldGroup label="Error patterns" bare>
+                      {#snippet headerAction()}
+                        <span class="min-w-0 flex-1">Error patterns</span>
+                        {@render filterToggle()}
+                      {/snippet}
+                      {@render filterField()}
+                      {#if draftDrawerState.errorPattern.custom && draftDrawerState.editable}
+                        <p class="filter-hint">Edit error pattern in search</p>
+                      {/if}
+                      <div
+                        class="filter-options"
+                        role="group"
+                        aria-label="Error patterns options"
+                      >
+                        {#each visibleDrawerPatternFacets as facet (facet.patternKey)}
+                          <FilterOption
+                            label={`Error pattern ${facet.displayPattern} [${facet.caseCount}]`}
+                            title={formatErrorPatternFacetTitle(facet)}
+                            selected={draftDrawerState.errorPattern.values.includes(
+                              facet.normalizedPattern
+                            )}
+                            disabled={!draftDrawerState.editable ||
+                              draftDrawerState.errorPattern.custom ||
+                              !searchEditorAPI?.setQuery}
+                            onclick={() =>
+                              toggleDraftDrawerPattern(facet.normalizedPattern)}
+                          >
+                            <span class="filter-dot bg-error" aria-hidden="true"
+                            ></span>
+                            <span class="min-w-0 truncate">
+                              {facet.displayPattern}
+                            </span>
+                            <span class="shrink-0 tabular-nums text-subtle">
+                              [{facet.caseCount}]
+                            </span>
+                          </FilterOption>
+                        {:else}
+                          <p class="filter-hint">No matching error patterns.</p>
+                        {/each}
+                      </div>
+                    </FieldGroup>
+                  {/snippet}
+                </ListFilter>
+              {:else}
+                <FieldGroup label="Error patterns" bare>
+                  {#if draftDrawerState.errorPattern.custom && draftDrawerState.editable}
+                    <p class="filter-hint">Edit error pattern in search</p>
+                  {/if}
+                  <div
+                    class="filter-options"
+                    role="group"
+                    aria-label="Error patterns options"
+                  >
+                    {#each drawerPatternFacets as facet (facet.patternKey)}
+                      <FilterOption
+                        label={`Error pattern ${facet.displayPattern} [${facet.caseCount}]`}
+                        title={formatErrorPatternFacetTitle(facet)}
+                        selected={draftDrawerState.errorPattern.values.includes(
+                          facet.normalizedPattern
+                        )}
+                        disabled={!draftDrawerState.editable ||
+                          draftDrawerState.errorPattern.custom ||
+                          !searchEditorAPI?.setQuery}
+                        onclick={() =>
+                          toggleDraftDrawerPattern(facet.normalizedPattern)}
+                      >
+                        <span class="filter-dot bg-error" aria-hidden="true"
+                        ></span>
+                        <span class="min-w-0 truncate">
+                          {facet.displayPattern}
+                        </span>
+                        <span class="shrink-0 tabular-nums text-subtle">
+                          [{facet.caseCount}]
+                        </span>
+                      </FilterOption>
+                    {/each}
+                  </div>
+                </FieldGroup>
+              {/if}
+            {/if}
           </FilterPopover>
         </div>
       {/snippet}
@@ -2255,6 +2944,9 @@
         pendingTargets={compareRunReads.pending}
         {hasActiveSearch}
         {compareErrors}
+        stepErrorFacets={activeTreeFacets}
+        stepErrorFacetsError={treeErrorFacetsRead.error}
+        onRetryStepErrorFacets={retryTreeStepErrorFacets}
         {disabledDefaultColumnIDs}
         {enabledOptionalColumnIDs}
         right={modeControls}
@@ -2264,6 +2956,10 @@
         onExpandAllSteps={requestBatchCaseSteps}
         onCollapseAllSteps={cancelStepHydrations}
         onSelectStepRange={handleSelectStepRange}
+        onFilterFocus={handleFilterFocus}
+        onStepErrorSelectionChange={sel => {
+          compareStepErrorSelection = sel
+        }}
       />
     {:else if effectiveRun}
       {@const activeRun = effectiveRun}
@@ -2273,6 +2969,9 @@
         displayName={runDisplayNames.get(activeRun.id)}
         runColor={resolvedRunColors.get(activeRun.id)}
         {hasActiveSearch}
+        stepErrorFacets={activeTreeFacets}
+        stepErrorFacetsError={treeErrorFacetsRead.error}
+        onRetryStepErrorFacets={retryTreeStepErrorFacets}
         {disabledDefaultColumnIDs}
         {enabledOptionalColumnIDs}
         right={modeControls}
@@ -2282,6 +2981,10 @@
           requestBatchCaseSteps(caseIDs.map(caseID => ({ runID, caseID })))}
         onCollapseAllSteps={cancelStepHydrations}
         onSelectStepRange={handleSelectStepRange}
+        onFilterFocus={handleFilterFocus}
+        onStepErrorSelectionChange={sel => {
+          singleStepErrorSelection = sel
+        }}
       />
     {:else if !listRead.pending && sortedRuns.length === 0}
       <div class="p-6 text-sm text-subtle">
@@ -2326,9 +3029,12 @@
           loading={detailPending}
           error={detailError}
           stepJumpRequest={activeStepJump}
+          focusedStep={effectiveCompareFocusedStep}
+          matchedStepIDs={activeDetailMatchedStepIDs}
           {hydratedStepPayloads}
           onRequestStepDetail={requestStepDetail}
           onConsumeStepJump={consumeStepJump}
+          onUserSelectStep={handleUserSelectStep}
           onDisplayedStepChange={handleDisplayedStepChange}
           onRetry={retryDetail}
         />
@@ -2344,7 +3050,8 @@
           error={detailError}
           bind:showRunBackdrops
           stepJumpRequest={activeStepJump}
-          focusedStep={compareFocusedStep}
+          focusedStep={effectiveCompareFocusedStep}
+          matchedStepIDs={activeDetailMatchedStepIDs}
           {hydratedStepPayloads}
           onRequestStepDetail={requestStepDetail}
           onConsumeStepJump={consumeStepJump}
@@ -2365,7 +3072,8 @@
         loading={detailPending}
         error={detailError}
         stepJumpRequest={activeStepJump}
-        focusedStep={singleFocusedStep}
+        focusedStep={effectiveSingleFocusedStep}
+        matchedStepIDs={activeDetailMatchedStepIDs}
         {hydratedStepPayloads}
         onRequestStepDetail={requestStepDetail}
         onConsumeStepJump={consumeStepJump}

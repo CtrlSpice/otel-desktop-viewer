@@ -19,6 +19,7 @@ import {
   evalRunSummariesTable,
   evalRunViewTable,
   evalStepDetailTable,
+  evalStepErrorFacetsTable,
 } from '@/test/fixtures/eval-arrow-fixtures'
 
 function captureRequest() {
@@ -303,6 +304,11 @@ describe('request cancellation', () => {
           signal
         ),
     ],
+    [
+      'getEvalStepErrorFacets',
+      (signal: AbortSignal) =>
+        telemetryAPI.getEvalStepErrorFacets({ runIDs: ['run-1'] }, signal),
+    ],
   ] as const)('forwards cancellation through %s', async (method, invoke) => {
     const fetch = vi
       .fn()
@@ -559,6 +565,22 @@ describe('request parameters', () => {
         datasets: ['orca-bench-rca'],
         canonicalCaseKey: 'case-1',
         limit: 20,
+      },
+    ],
+    [
+      'getEvalStepErrorFacets',
+      () =>
+        telemetryAPI.getEvalStepErrorFacets({
+          runIDs: ['run-1'],
+          datasets: ['orca-bench-rca'],
+          limit: 15,
+        }),
+      {
+        runIDs: ['run-1'],
+        datasets: ['orca-bench-rca'],
+        startTime: null,
+        endTime: null,
+        limit: 15,
       },
     ],
     [
@@ -1432,6 +1454,54 @@ describe('evals Arrow IPC and JSON-RPC endpoints', () => {
       kind: 'string',
       value: 'service=checkout',
     })
+
+    const facetsTable = evalStepErrorFacetsTable({
+      toolFacets: [
+        {
+          kind: 'tool',
+          name: 'search_traces',
+          stepCount: 1,
+          resultCount: 1,
+          caseCount: 1,
+          runCount: 1,
+          tracedStepCount: 0,
+        },
+      ],
+      errorPatterns: [
+        {
+          patternKey: 'timeout after <n>ms',
+          displayPattern: 'timeout after <n>ms',
+          sampleMessage: 'timeout after 200ms',
+        },
+      ],
+      matches: [
+        {
+          runID: '11111111-1111-1111-1111-111111111111',
+          caseID: 'c1',
+          resultID: 'r1',
+          stepKind: 'tool',
+          stepName: 'search_traces',
+          patternKey: 'timeout after <n>ms',
+          firstStepID: 's1',
+          firstStepOrder: 1,
+        },
+      ],
+    })
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string) => {
+        if (url === '/api/data/getEvalStepErrorFacets') {
+          return arrowResponse(facetsTable)
+        }
+        throw new Error(`Unexpected URL ${url}`)
+      })
+    )
+    const facets = await telemetryAPI.getEvalStepErrorFacets({
+      runIDs: ['11111111-1111-1111-1111-111111111111'],
+    })
+    expect(facets.toolFacets[0]?.name).toBe('search_traces')
+    expect(facets.errorPatterns[0]?.patternKey).toBe('timeout after <n>ms')
+    expect(facets.matches[0]?.firstStepID).toBe('s1')
 
     for (const [url] of fetchMock.mock.calls) {
       expect(url).toMatch(/^\/api\/data\//)

@@ -9,6 +9,8 @@ import type {
   EvalRunDetail,
   EvalRunSummary,
   EvalStepDetail,
+  EvalStepErrorFacets,
+  EvalStepErrorFacetsOptions,
 } from '@/types/eval-types'
 import type { JsonQueryNode } from '@/types/wire-types'
 import { isReply } from '@/services/files/json-file'
@@ -20,6 +22,7 @@ import {
   evalRunSummaries,
   evalRunView,
   evalStepDetail,
+  evalStepErrorFacets,
 } from '../arrow/arrow-evals'
 import {
   callArrow,
@@ -29,13 +32,13 @@ import {
   serializeNanoseconds,
 } from '../telemetry-request'
 
-function normalizeDatasets(
-  datasets?: readonly string[]
+function normalizeTextList(
+  values?: readonly string[]
 ): readonly string[] | undefined {
-  if (!datasets) return undefined
+  if (!values) return undefined
   const out: string[] = []
-  for (const dataset of datasets) {
-    const trimmed = dataset.trim()
+  for (const value of values) {
+    const trimmed = value.trim()
     if (trimmed) out.push(trimmed)
   }
   return out.length > 0 ? out : undefined
@@ -87,7 +90,7 @@ export const evalAPI = {
         startTime,
         endTime,
         query: buildSearchQuery(options),
-        datasets: normalizeDatasets(options.datasets),
+        datasets: normalizeTextList(options.datasets),
         limit: options.limit,
         sort: options.sort,
       }),
@@ -148,7 +151,7 @@ export const evalAPI = {
         startTime,
         endTime,
         query: buildSearchQuery(options),
-        datasets: normalizeDatasets(options.datasets),
+        datasets: normalizeTextList(options.datasets),
         minRuns: options.minRuns,
         caseLimit: options.caseLimit,
         caseSort: options.caseSort,
@@ -176,13 +179,40 @@ export const evalAPI = {
         startTime,
         endTime,
         query: buildSearchQuery(options),
-        datasets: normalizeDatasets(options.datasets),
+        datasets: normalizeTextList(options.datasets),
         canonicalCaseKey: options.canonicalCaseKey,
         limit: options.limit,
       }),
       signal
     )
     return evalDatasetCaseOutcomes(frame)
+  },
+
+  getEvalStepErrorFacets: async (
+    options: EvalStepErrorFacetsOptions = {},
+    signal?: AbortSignal
+  ): Promise<EvalStepErrorFacets> => {
+    const startTime =
+      options.startTime !== undefined
+        ? serializeNanoseconds(options.startTime)
+        : null
+    const endTime =
+      options.endTime !== undefined
+        ? serializeNanoseconds(options.endTime)
+        : null
+    const frame = await callArrow(
+      'getEvalStepErrorFacets',
+      named({
+        runIDs: normalizeTextList(options.runIDs),
+        datasets: normalizeTextList(options.datasets),
+        startTime,
+        endTime,
+        query: buildSearchQuery(options),
+        limit: options.limit,
+      }),
+      signal
+    )
+    return evalStepErrorFacets(frame)
   },
 
   deleteEvalRun: async (

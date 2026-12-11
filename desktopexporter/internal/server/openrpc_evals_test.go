@@ -244,6 +244,7 @@ func TestEvalsOpenRPCAndArrowEndToEnd(t *testing.T) {
 	require.NotEmpty(t, caseStepsType.FieldIndices("depth"))
 	require.NotEmpty(t, caseStepsType.FieldIndices("childCount"))
 	require.NotEmpty(t, caseStepsType.FieldIndices("parentStepID"))
+	require.NotEmpty(t, caseStepsType.FieldIndices("errorPatternKey"))
 
 	// 5. Step inspection (found with runID, notFound with different step, plus Arrow)
 	stepFound := validateRPC("getEvalStep", map[string]any{"stepID": stepUUID, "runID": run1}).(map[string]any)
@@ -405,6 +406,47 @@ func TestEvalsOpenRPCAndArrowEndToEnd(t *testing.T) {
 	enumMethods := dataMethodParam["schema"].(map[string]any)["enum"].([]string)
 	require.Contains(t, enumMethods, "getEvalDatasetOverview")
 	require.Contains(t, enumMethods, "getEvalDatasetCaseOutcomes")
+	require.Contains(t, enumMethods, "getEvalStepErrorFacets")
+
+	// Verify getEvalStepErrorFacets over OpenRPC JSON-RPC, Arrow IPC, and parameter limits.
+	facetsRes := validateRPC("getEvalStepErrorFacets", map[string]any{
+		"runIDs": []string{run1, run2},
+	}).(map[string]any)
+	require.Contains(t, facetsRes, "totalFailingSteps")
+	require.Contains(t, facetsRes, "totalAffectedCases")
+	require.Contains(t, facetsRes, "toolFacets")
+	require.Contains(t, facetsRes, "errorPatterns")
+	require.Contains(t, facetsRes, "matches")
+
+	facetsDatasetRes := validateRPC("getEvalStepErrorFacets", map[string]any{
+		"datasets": []string{"o11y-bench"},
+		"limit":    10,
+	}).(map[string]any)
+	require.Empty(t, facetsDatasetRes["matches"].([]any))
+
+	facetsBatch := readEvalArrowDataset(t, handler, "getEvalStepErrorFacets", `{"runIDs":["`+run1+`","`+run2+`"],"limit":10}`)
+	defer facetsBatch.Release()
+	require.Equal(t, int64(1), facetsBatch.NumRows())
+	require.NotEmpty(t, facetsBatch.Schema().FieldIndices("toolFacets"))
+	require.NotEmpty(t, facetsBatch.Schema().FieldIndices("errorPatterns"))
+	require.NotEmpty(t, facetsBatch.Schema().FieldIndices("matches"))
+
+	for _, badParams := range []any{
+		map[string]any{"limit": 0},
+		map[string]any{"limit": 101},
+		map[string]any{"runIDs": tooManyRuns},
+	} {
+		_, err = handler.Handle(context.Background(), createRPCRequest("getEvalStepErrorFacets", badParams))
+		require.ErrorIs(t, err, jsonrpc2.ErrInvalidParams)
+	}
+	wBadFacets := httptest.NewRecorder()
+	mux.ServeHTTP(wBadFacets, httptest.NewRequest(http.MethodPost, "/api/data/getEvalStepErrorFacets", bytes.NewBufferString(`{"limit":101}`)))
+	require.Equal(t, http.StatusBadRequest, wBadFacets.Code)
+
+	_, err = handler.Handle(context.Background(), createRPCRequest("getEvalStepErrorFacets", map[string]any{"runIDs": []string{"not-a-uuid"}}))
+	require.ErrorIs(t, err, rpc.ErrInvalidEvalRunID)
+	_, err = handler.Handle(context.Background(), createRPCRequest("getEvalStepErrorFacets", map[string]any{"runIDs": []string{"00000000-0000-0000-0000-000000000099"}}))
+	require.ErrorIs(t, err, rpc.ErrEvalRunNotFound)
 
 	// Verify missing required positional slot errors cleanly before hitting store.
 	_, err = handler.Handle(context.Background(), createRPCRequest("getEvalCase", []any{[]string{run1}}))

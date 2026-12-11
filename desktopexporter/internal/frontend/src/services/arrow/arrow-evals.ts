@@ -12,6 +12,7 @@ import type {
   EvalDatasetCaseOutcome,
   EvalDatasetCaseOutcomes,
   EvalDatasetOverview,
+  EvalErrorPatternFacet,
   EvalGrade,
   EvalMetricSource,
   EvalOverviewCase,
@@ -23,6 +24,9 @@ import type {
   EvalRunSummary,
   EvalStep,
   EvalStepDetail,
+  EvalStepErrorFacets,
+  EvalStepErrorMatch,
+  EvalToolErrorFacet,
 } from '@/types/eval-types'
 import { ArrowCell, ArrowFrame } from './arrow-data'
 import {
@@ -236,6 +240,11 @@ function readStep(
     },
     get hasError() {
       return boolean(frame.cell('hasError', row))
+    },
+    get errorPatternKey() {
+      return frame.has('errorPatternKey')
+        ? nullableText(frame.cell('errorPatternKey', row))
+        : null
     },
     get input() {
       return hasPayloads ? optionalVariant(frame.cell('input', row)) : null
@@ -1127,5 +1136,148 @@ export function evalDatasetCaseOutcomes(
     inputPreview: nullableText(frame.cell('inputPreview', 0)),
     metadata: optionalVariant(frame.cell('metadata', 0)),
     outcomes: outcomesFrame ? rowViews(outcomesFrame, readCaseOutcome) : [],
+  }
+}
+
+function readToolErrorFacet(
+  tFrame: ArrowFrame,
+  row: number
+): EvalToolErrorFacet {
+  return cachedView({
+    get kind() {
+      return text(tFrame.cell('kind', row))
+    },
+    get name() {
+      return text(tFrame.cell('name', row))
+    },
+    get rawName() {
+      return nullableText(tFrame.cell('rawName', row))
+    },
+    get stepCount() {
+      return number(tFrame.cell('stepCount', row))
+    },
+    get resultCount() {
+      return number(tFrame.cell('resultCount', row))
+    },
+    get caseCount() {
+      return number(tFrame.cell('caseCount', row))
+    },
+    get runCount() {
+      return number(tFrame.cell('runCount', row))
+    },
+    get tracedStepCount() {
+      return number(tFrame.cell('tracedStepCount', row))
+    },
+    get sampleTraceID() {
+      return nullableText(tFrame.cell('sampleTraceID', row))
+    },
+    get sampleSpanID() {
+      return nullableText(tFrame.cell('sampleSpanID', row))
+    },
+  })
+}
+
+function readErrorPatternFacet(
+  pFrame: ArrowFrame,
+  row: number
+): EvalErrorPatternFacet {
+  return cachedView({
+    get patternKey() {
+      return text(pFrame.cell('patternKey', row))
+    },
+    get displayPattern() {
+      return text(pFrame.cell('displayPattern', row))
+    },
+    get normalizedPattern() {
+      return text(pFrame.cell('normalizedPattern', row))
+    },
+    get sampleMessage() {
+      return nullableText(pFrame.cell('sampleMessage', row))
+    },
+    get stepCount() {
+      return number(pFrame.cell('stepCount', row))
+    },
+    get resultCount() {
+      return number(pFrame.cell('resultCount', row))
+    },
+    get caseCount() {
+      return number(pFrame.cell('caseCount', row))
+    },
+    get runCount() {
+      return number(pFrame.cell('runCount', row))
+    },
+    get tracedStepCount() {
+      return number(pFrame.cell('tracedStepCount', row))
+    },
+    get sampleTraceID() {
+      return nullableText(pFrame.cell('sampleTraceID', row))
+    },
+    get sampleSpanID() {
+      return nullableText(pFrame.cell('sampleSpanID', row))
+    },
+  })
+}
+
+function readStepErrorMatch(
+  mFrame: ArrowFrame,
+  row: number
+): EvalStepErrorMatch {
+  return cachedView({
+    get runID() {
+      return text(mFrame.cell('runID', row))
+    },
+    get caseID() {
+      return text(mFrame.cell('caseID', row))
+    },
+    get compareKey() {
+      return text(mFrame.cell('compareKey', row))
+    },
+    get resultID() {
+      return text(mFrame.cell('resultID', row))
+    },
+    get stepKind() {
+      return text(mFrame.cell('stepKind', row))
+    },
+    get stepName() {
+      return text(mFrame.cell('stepName', row))
+    },
+    get patternKey() {
+      return text(mFrame.cell('patternKey', row))
+    },
+    get hitCount() {
+      return number(mFrame.cell('hitCount', row))
+    },
+    get firstStepID() {
+      return text(mFrame.cell('firstStepID', row))
+    },
+    get firstStepOrder() {
+      return number(mFrame.cell('firstStepOrder', row))
+    },
+    get firstTraceID() {
+      return nullableText(mFrame.cell('firstTraceID', row))
+    },
+    get firstSpanID() {
+      return nullableText(mFrame.cell('firstSpanID', row))
+    },
+  })
+}
+
+export function evalStepErrorFacets(frame: ArrowFrame): EvalStepErrorFacets {
+  if (frame.length === 0) {
+    throw new Error(
+      'The viewer returned an empty evaluation step error facets payload'
+    )
+  }
+  const toolsFrame = listFrame(frame.cell('toolFacets', 0))
+  const patternsFrame = listFrame(frame.cell('errorPatterns', 0))
+  const matchesFrame = listFrame(frame.cell('matches', 0))
+  return {
+    totalFailingSteps: number(frame.cell('totalFailingSteps', 0)),
+    totalAffectedCases: number(frame.cell('totalAffectedCases', 0)),
+    toolFacets: toolsFrame ? rowViews(toolsFrame, readToolErrorFacet) : [],
+    errorPatterns: patternsFrame
+      ? rowViews(patternsFrame, readErrorPatternFacet)
+      : [],
+    matches: matchesFrame ? rowViews(matchesFrame, readStepErrorMatch) : [],
   }
 }

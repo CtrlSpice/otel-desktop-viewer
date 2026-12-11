@@ -72,10 +72,21 @@
           ? 'Open span'
           : 'Open trace')
   )
-  const linkAriaLabel = $derived(
+  const baseAriaLabel = $derived(
     normalizedSpanID
       ? `Open span ${normalizedSpanID} in trace ${normalizedTraceID}`
       : `Open trace ${normalizedTraceID}`
+  )
+  const linkAriaLabel = $derived(
+    variant === 'named' && !baseAriaLabel.includes(resolvedName)
+      ? `${resolvedName}: ${baseAriaLabel}`
+      : baseAriaLabel
+  )
+  const traceOnlyAriaLabel = $derived(`Open trace ${normalizedTraceID}`)
+  const spanMissingNamedAriaLabel = $derived(
+    traceOnlyAriaLabel.includes(resolvedTraceName)
+      ? traceOnlyAriaLabel
+      : `${resolvedTraceName}: ${traceOnlyAriaLabel}`
   )
   const linkTooltip = $derived(
     normalizedSpanID
@@ -218,7 +229,7 @@
           <a
             class="step-trace-link step-trace-link--named"
             href={traceOnlyHref}
-            aria-label={`Open trace ${normalizedTraceID}`}
+            aria-label={spanMissingNamedAriaLabel}
             use:floatingTooltip={`Open trace · ${resolvedTraceName}`}
             onclick={event => openTrace(event, false)}
           >

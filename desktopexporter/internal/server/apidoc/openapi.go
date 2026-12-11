@@ -327,6 +327,7 @@ func OpenAPIDocument() map[string]any {
 			"getEvalStep",
 			"getEvalDatasetOverview",
 			"getEvalDatasetCaseOutcomes",
+			"getEvalStepErrorFacets",
 		)
 	}
 	arrowSuccess := apiResponse("Arrow IPC stream; Cache-Control: no-store. Discard interrupted streams.", rpc.ArrowStreamContentType, map[string]any{"type": "string", "format": "binary"})

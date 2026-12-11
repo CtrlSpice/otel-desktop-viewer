@@ -40,6 +40,8 @@ type experimentFilterPlan struct {
 	timeWhere   string
 	args        []any
 	empty       bool
+	searchTree  *search.QueryNode
+	matchedIDs  map[string]bool
 }
 
 func (p *experimentFilterPlan) bind(v any) string {
@@ -64,6 +66,7 @@ func resolveExperimentFilterPlan(
 	}
 
 	var matchedIDs []string
+	var matchedIDSet map[string]bool
 	empty := false
 	if searchTree != nil {
 		var findErr error
@@ -76,10 +79,19 @@ func resolveExperimentFilterPlan(
 		}
 		if len(matchedIDs) == 0 {
 			empty = true
+		} else {
+			matchedIDSet = make(map[string]bool, len(matchedIDs))
+			for _, id := range matchedIDs {
+				matchedIDSet[id] = true
+			}
 		}
 	}
 
-	plan := &experimentFilterPlan{empty: empty}
+	plan := &experimentFilterPlan{
+		empty:      empty,
+		searchTree: searchTree,
+		matchedIDs: matchedIDSet,
+	}
 
 	cleanedDatasets := cleanDatasetsList(datasets)
 	if empty {

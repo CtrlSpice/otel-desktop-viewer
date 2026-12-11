@@ -4,7 +4,10 @@ const evals = process.env.EVALS ?? '0'
 if (evals !== '0' && evals !== '1') throw new Error('EVALS must be 0 or 1')
 const port = evals === '1' ? 3003 : 3002
 const baseURL = `http://127.0.0.1:${port}`
-const evalsBuildSpecs = ['**/workspace-shell.spec.ts']
+const evalsBuildSpecs = [
+  '**/workspace-shell.spec.ts',
+  '**/evals-step-error-filters.spec.ts',
+]
 
 export default defineConfig({
   testDir: '../e2e',

@@ -36,6 +36,7 @@
     groups: readonly EvalStepChartGroupInput[]
     activeGroupKey: string | null
     activeStepIndex: number | null
+    matchedStepIDs?: ReadonlySet<string> | null
     resetKey?: unknown
     onSelectStep: (groupKey: string, stepIndex: number) => void
   }
@@ -86,6 +87,7 @@
     groups,
     activeGroupKey,
     activeStepIndex,
+    matchedStepIDs = null,
     resetKey = null,
     onSelectStep,
   }: Props = $props()
@@ -530,17 +532,23 @@
                 {/if}
               {/if}
               {#each chartMarks.bars as item (item.key)}
+                {@const mutedError =
+                  matchedStepIDs !== null &&
+                  item.bar.hasError &&
+                  !matchedStepIDs.has(item.bar.stepID)}
                 <g
                   class="histogram-bar"
                   class:histogram-bar--active={hoveredSlotKey ===
                     item.slot.key ||
                     (keyboardFocused && keyboardSlot?.key === item.slot.key)}
                   class:histogram-bar--pinned={isBarActive(item)}
+                  class:histogram-bar--muted-error={mutedError}
                   style:--histogram-bar-color={item.bar.hasError
                     ? 'var(--color-error)'
                     : item.bar.groupColor}
                   data-step-bar={`${item.bar.runID}:${item.bar.stepID}`}
                   data-step-bar-error={item.bar.hasError ? 'true' : undefined}
+                  data-step-bar-muted={mutedError ? 'true' : undefined}
                 >
                   <rect
                     class="histogram-bar__fill"
@@ -624,6 +632,10 @@
 
   .histogram-bar {
     pointer-events: none;
+  }
+
+  .histogram-bar--muted-error {
+    opacity: 0.45;
   }
 
   .histogram-bar__fill {

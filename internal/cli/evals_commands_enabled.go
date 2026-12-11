@@ -180,7 +180,8 @@ func newEvalsCommand(client *http.Client, now func() time.Time) *cobra.Command {
 		Example: "  otel-desktop-viewer evals\n" +
 			"  otel-desktop-viewer evals --dataset orca-bench --query sonnet --limit 10\n" +
 			"  otel-desktop-viewer evals --sort passPowK:desc --json\n" +
-			"  otel-desktop-viewer evals overview --dataset orca-bench",
+			"  otel-desktop-viewer evals overview --dataset orca-bench\n" +
+			"  otel-desktop-viewer evals errors --dataset orca-bench",
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			cmd.SilenceUsage = true
@@ -270,6 +271,7 @@ func newEvalsCommand(client *http.Client, now func() time.Time) *cobra.Command {
 	cmd.Flags().Int64Var(&limit, "limit", telemetryDefaultLimit, "Maximum run summaries to return")
 	cmd.Flags().BoolVar(&jsonOutput, "json", false, "Emit matching run summaries as JSON instead of columns")
 	cmd.AddCommand(newEvalsOverviewCommand(client, now))
+	cmd.AddCommand(newEvalsErrorsCommand(client, now))
 	return cmd
 }
 
@@ -495,6 +497,196 @@ func runEvalsOverviewCaseCommand(
 	out += fmt.Sprintf("\nOUTCOMES (%d)\n", len(outcomesList)) + detailTable(outcomeFields, rowsFromMaps(outcomesList, outcomeFields))
 	_, err = io.WriteString(cmd.OutOrStdout(), out)
 	return err
+}
+
+func newEvalsErrorsCommand(client *http.Client, now func() time.Time) *cobra.Command {
+	const defaultLimit = int64(25)
+	const maxLimit = int64(100)
+	const maxRunIDs = 64
+
+	var (
+		endpoint   string
+		since      time.Duration
+		start      string
+		end        string
+		allTime    bool
+		anchor     string
+		queryFlag  string
+		datasets   []string
+		limit      int64
+		jsonOutput bool
+	)
+
+	cmd := &cobra.Command{
+		Use:   "errors [run-id...]",
+		Short: "🧪 Aggregate failing tools and normalized error patterns",
+		Long: "🧪 Aggregate failing tools and normalized error patterns over scalar step rows without reading payloads. " +
+			"Pass 1 to 64 run IDs to include matching step hits, or pass --dataset, --query, and time flags to scope across runs.",
+		Example: "  otel-desktop-viewer evals errors --dataset orca-bench\n" +
+			"  otel-desktop-viewer evals errors --dataset orca-bench --since 24h --anchor latest\n" +
+			"  otel-desktop-viewer evals errors 018f0000-0000-7000-8000-000000000001\n" +
+			"  otel-desktop-viewer evals errors <run-id-1> <run-id-2> --limit 10 --json",
+		Args: cobra.ArbitraryArgs,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			cmd.SilenceUsage = true
+			cmd.SilenceErrors = true
+
+			if limit < 1 || limit > maxLimit {
+				return fmt.Errorf("--limit must be between 1 and %d", maxLimit)
+			}
+			if len(args) > maxRunIDs {
+				return fmt.Errorf("accepts at most %d run IDs", maxRunIDs)
+			}
+
+			resolvedEndpoint := resolveCommandEndpoint(cmd, endpoint)
+
+			if len(args) > 0 {
+				if len(datasets) > 0 ||
+					strings.TrimSpace(queryFlag) != "" ||
+					cmd.Flags().Changed("dataset") ||
+					cmd.Flags().Changed("query") ||
+					cmd.Flags().Changed("since") ||
+					cmd.Flags().Changed("start") ||
+					cmd.Flags().Changed("end") ||
+					cmd.Flags().Changed("all-time") ||
+					cmd.Flags().Changed("anchor") {
+					return errors.New("cannot combine positional run IDs with --dataset, --query, or window flags")
+				}
+				runIDs := make([]string, len(args))
+				for i, raw := range args {
+					id, err := normalizeEvalUUID(raw, "run ID")
+					if err != nil {
+						return err
+					}
+					runIDs[i] = id
+				}
+				return runEvalsErrorsCommand(cmd, client, resolvedEndpoint, runIDs, telemetrySearchOptions{}, resolvedTelemetryWindow{}, nil, nil, limit, false, jsonOutput)
+			}
+
+			options := telemetrySearchOptions{
+				Endpoint: endpoint,
+				Since:    since,
+				Start:    start,
+				End:      end,
+				AllTime:  allTime,
+				Anchor:   anchor,
+				Limit:    limit,
+			}
+			flags := telemetryWindowFlagsFromCommand(cmd, true)
+			if _, err := validateTelemetryWindowOptions(options, flags); err != nil {
+				return err
+			}
+			queryNode, err := parseEvalQueryFlag(queryFlag)
+			if err != nil {
+				return err
+			}
+			window, err := resolveTelemetryWindowForCommand(cmd.Context(), client, resolvedEndpoint, options, flags, now(), latestScopeEvals)
+			if err != nil {
+				return err
+			}
+			hasFilter := len(datasets) > 0 || strings.TrimSpace(queryFlag) != ""
+			return runEvalsErrorsCommand(cmd, client, resolvedEndpoint, nil, options, window, datasets, queryNode, limit, hasFilter, jsonOutput)
+		},
+	}
+
+	cmd.Flags().StringVar(&endpoint, "endpoint", defaultViewerEndpoint, "Running viewer HTTP endpoint")
+	cmd.Flags().DurationVar(&since, "since", 0, "Optional relative lookback window (for example 30m, 6h, or 24h)")
+	cmd.Flags().StringVar(&start, "start", "", "Optional inclusive RFC3339 start time")
+	cmd.Flags().StringVar(&end, "end", "", "Optional inclusive RFC3339 end time")
+	cmd.Flags().BoolVar(&allTime, "all-time", false, "Include all stored time without window bounds")
+	cmd.Flags().StringVar(&anchor, "anchor", telemetryDefaultAnchor, "Reference point for --since: now or latest")
+	cmd.Flags().StringVar(&queryFlag, "query", "", "Filter text or JSON SearchQuery predicate")
+	cmd.Flags().StringArrayVar(&datasets, "dataset", nil, "Exact dataset filter (repeatable)")
+	cmd.Flags().Int64Var(&limit, "limit", defaultLimit, "Maximum failing tools and error patterns to return (1 through 100)")
+	cmd.Flags().BoolVar(&jsonOutput, "json", false, "Emit the JSON response instead of formatted sections")
+	return cmd
+}
+
+func runEvalsErrorsCommand(
+	cmd *cobra.Command,
+	client *http.Client,
+	endpoint string,
+	runIDs []string,
+	options telemetrySearchOptions,
+	window resolvedTelemetryWindow,
+	datasets []string,
+	queryNode any,
+	limit int64,
+	hasFilter bool,
+	jsonOutput bool,
+) error {
+	params := map[string]any{
+		"limit": limit,
+	}
+	datasetMode := len(runIDs) == 0
+	if len(runIDs) > 0 {
+		params["runIDs"] = runIDs
+	} else {
+		params["startTime"] = window.Query.StartTime
+		params["endTime"] = window.Query.EndTime
+		params["query"] = queryNode
+		if len(datasets) > 0 {
+			params["datasets"] = datasets
+		}
+	}
+
+	raw, err := requestViewerRPC(cmd.Context(), client, endpoint, "getEvalStepErrorFacets", params)
+	if err != nil {
+		return err
+	}
+
+	var countProbe struct {
+		TotalFailingSteps int `json:"totalFailingSteps"`
+	}
+	if err := json.Unmarshal(raw, &countProbe); err != nil {
+		return fmt.Errorf("decode viewer getEvalStepErrorFacets result: %w", err)
+	}
+
+	if jsonOutput {
+		if _, err := fmt.Fprintf(cmd.OutOrStdout(), "%s\n", raw); err != nil {
+			return err
+		}
+		if datasetMode {
+			maybeWriteEmptyWindowHint(cmd, client, endpoint, options, window, countProbe.TotalFailingSteps, latestScopeEvals, hasFilter)
+		}
+		return nil
+	}
+
+	var payload map[string]any
+	if err := decodeExactJSON(raw, &payload); err != nil {
+		return fmt.Errorf("decode viewer getEvalStepErrorFacets result: %w", err)
+	}
+	toolFacets, _ := payload["toolFacets"].([]any)
+	errorPatterns, _ := payload["errorPatterns"].([]any)
+	matches, _ := payload["matches"].([]any)
+
+	summaryFields := []string{"totalFailingSteps", "totalAffectedCases"}
+	toolFields := []string{
+		"kind", "name", "stepCount", "resultCount", "caseCount",
+		"runCount", "tracedStepCount", "sampleTraceID", "sampleSpanID",
+	}
+	patternFields := []string{
+		"patternKey", "displayPattern", "stepCount", "resultCount", "caseCount",
+		"runCount", "tracedStepCount", "sampleMessage",
+	}
+	matchFields := []string{
+		"runID", "caseID", "compareKey", "resultID", "stepKind", "stepName",
+		"patternKey", "hitCount", "firstStepID", "firstStepOrder", "firstTraceID", "firstSpanID",
+	}
+
+	out := "STEP ERROR SUMMARY\n" + detailTable(summaryFields, [][]any{detailFieldValues(payload, summaryFields)}) +
+		fmt.Sprintf("\nFAILING TOOLS (%d)\n", len(toolFacets)) + detailTable(toolFields, rowsFromMaps(toolFacets, toolFields)) +
+		fmt.Sprintf("\nERROR PATTERNS (%d)\n", len(errorPatterns)) + detailTable(patternFields, rowsFromMaps(errorPatterns, patternFields))
+	if len(runIDs) > 0 {
+		out += fmt.Sprintf("\nMATCHES (%d)\n", len(matches)) + detailTable(matchFields, rowsFromMaps(matches, matchFields))
+	}
+	if _, err := io.WriteString(cmd.OutOrStdout(), out); err != nil {
+		return err
+	}
+	if datasetMode {
+		maybeWriteEmptyWindowHint(cmd, client, endpoint, options, window, countProbe.TotalFailingSteps, latestScopeEvals, hasFilter)
+	}
+	return nil
 }
 
 func newEvalCommand(client *http.Client) *cobra.Command {

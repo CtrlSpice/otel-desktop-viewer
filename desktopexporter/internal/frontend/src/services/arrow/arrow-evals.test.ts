@@ -7,6 +7,7 @@ import {
   evalRunSummaries,
   evalRunView,
   evalStepDetail,
+  evalStepErrorFacets,
 } from './arrow-evals'
 import {
   evalAttributeDefinitionsTable,
@@ -16,6 +17,7 @@ import {
   evalRunSummariesTable,
   evalRunViewTable,
   evalStepDetailTable,
+  evalStepErrorFacetsTable,
   ipcFrame,
 } from '@/test/fixtures/eval-arrow-fixtures'
 
@@ -761,5 +763,178 @@ describe('arrow-evals decoders', () => {
       duration: 6_400_000_000n,
       firstErrorMessage: 'context deadline exceeded',
     })
+  })
+
+  it('decodes evalStepErrorFacets and optional errorPatternKey on evalCaseDetail steps', () => {
+    const facetsTable = evalStepErrorFacetsTable({
+      totalFailingSteps: 3,
+      totalAffectedCases: 2,
+      toolFacets: [
+        {
+          kind: 'tool',
+          name: 'grafana_query_prometheus',
+          rawName: 'grafana_query_prometheus',
+          stepCount: 2,
+          resultCount: 2,
+          caseCount: 2,
+          runCount: 1,
+          tracedStepCount: 1,
+          sampleTraceID: 'trace-1',
+          sampleSpanID: 'span-1',
+        },
+        {
+          kind: 'model',
+          name: 'model',
+          rawName: null,
+          stepCount: 1,
+          resultCount: 1,
+          caseCount: 1,
+          runCount: 1,
+          tracedStepCount: 0,
+          sampleTraceID: null,
+          sampleSpanID: null,
+        },
+      ],
+      errorPatterns: [
+        {
+          patternKey: 'timeout after <n>ms',
+          displayPattern: 'timeout after <n>…',
+          normalizedPattern:
+            'timeout after <n>ms with distinct canonical suffix beyond char 88',
+          sampleMessage: 'timeout after 5000ms',
+          stepCount: 3,
+          resultCount: 2,
+          caseCount: 2,
+          runCount: 1,
+          tracedStepCount: 1,
+          sampleTraceID: 'trace-1',
+          sampleSpanID: 'span-1',
+        },
+      ],
+      matches: [
+        {
+          runID: 'run-1',
+          caseID: 'case-1',
+          compareKey: 'checkout-timeout',
+          resultID: 'res-1',
+          stepKind: 'tool',
+          stepName: 'grafana_query_prometheus',
+          patternKey: 'timeout after <n>ms',
+          hitCount: 2,
+          firstStepID: 'step-2',
+          firstStepOrder: 2,
+          firstTraceID: 'trace-1',
+          firstSpanID: 'span-1',
+        },
+      ],
+    })
+
+    const facets = evalStepErrorFacets(ipcFrame(facetsTable))
+    expect(facets.totalFailingSteps).toBe(3)
+    expect(facets.totalAffectedCases).toBe(2)
+    expect(facets.toolFacets[0]).toMatchObject({
+      kind: 'tool',
+      name: 'grafana_query_prometheus',
+      rawName: 'grafana_query_prometheus',
+      stepCount: 2,
+      resultCount: 2,
+      caseCount: 2,
+      runCount: 1,
+      tracedStepCount: 1,
+      sampleTraceID: 'trace-1',
+      sampleSpanID: 'span-1',
+    })
+    expect(facets.toolFacets[1]).toMatchObject({
+      kind: 'model',
+      name: 'model',
+      rawName: null,
+      stepCount: 1,
+    })
+    expect(facets.errorPatterns[0]).toMatchObject({
+      patternKey: 'timeout after <n>ms',
+      displayPattern: 'timeout after <n>…',
+      normalizedPattern:
+        'timeout after <n>ms with distinct canonical suffix beyond char 88',
+      sampleMessage: 'timeout after 5000ms',
+      caseCount: 2,
+    })
+    expect(facets.matches[0]).toMatchObject({
+      runID: 'run-1',
+      caseID: 'case-1',
+      compareKey: 'checkout-timeout',
+      resultID: 'res-1',
+      stepKind: 'tool',
+      stepName: 'grafana_query_prometheus',
+      patternKey: 'timeout after <n>ms',
+      hitCount: 2,
+      firstStepID: 'step-2',
+      firstStepOrder: 2,
+      firstTraceID: 'trace-1',
+      firstSpanID: 'span-1',
+    })
+
+    const emptyFacets = evalStepErrorFacets(
+      ipcFrame(evalStepErrorFacetsTable())
+    )
+    expect(emptyFacets.totalFailingSteps).toBe(0)
+    expect(emptyFacets.toolFacets).toEqual([])
+    expect(emptyFacets.errorPatterns).toEqual([])
+    expect(emptyFacets.matches).toEqual([])
+
+    const caseDetail = evalCaseDetail(
+      ipcFrame(
+        evalCaseDetailTable({
+          case: {
+            id: 'case-1',
+            sourceCaseID: 'case-1',
+            name: 'case-1',
+          },
+          runs: [
+            {
+              runID: 'run-1',
+              evaluation: 'eval-1',
+              name: 'run-1',
+              source: 'harbor',
+              caseID: 'case-1',
+              observedTimestamp: 1_000n,
+              caseFound: true,
+              hasError: true,
+              toolCallCount: 1,
+              hasToolError: true,
+            },
+          ],
+          results: [
+            {
+              runID: 'run-1',
+              id: 'res-1',
+              caseID: 'case-1',
+              hasError: true,
+              toolCallCount: 1,
+              hasToolError: true,
+            },
+          ],
+          grades: [],
+          steps: [
+            {
+              runID: 'run-1',
+              id: 'step-2',
+              resultID: 'res-1',
+              caseID: 'case-1',
+              ordinal: 2,
+              kind: 'tool',
+              name: 'grafana_query_prometheus',
+              hasError: true,
+              errorMessage: 'timeout after 5000ms',
+              errorPatternKey: 'timeout after <n>ms',
+              toolCallCount: 1,
+            },
+          ],
+        })
+      )
+    )
+    expect(
+      caseDetail.casesByRunID.get('run-1')!.results[0]!.steps[0]!
+        .errorPatternKey
+    ).toBe('timeout after <n>ms')
   })
 })

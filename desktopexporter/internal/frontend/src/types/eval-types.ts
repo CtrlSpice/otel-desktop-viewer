@@ -33,6 +33,7 @@ export type EvalStep = {
   readonly status: string | null
   readonly errorMessage: string | null
   readonly hasError: boolean
+  readonly errorPatternKey?: string | null
   readonly input: AttributeValue | null
   readonly output: AttributeValue | null
   readonly observedTimestamp: bigint | null
@@ -329,5 +330,65 @@ export type EvalDatasetCaseOutcomesOptions = {
   readonly startTime?: bigint | null
   readonly endTime?: bigint | null
   readonly canonicalCaseKey: string
+  readonly limit?: number
+}
+
+export type EvalToolErrorFacet = {
+  readonly kind: string
+  readonly name: string
+  readonly rawName: string | null
+  readonly stepCount: number
+  readonly resultCount: number
+  readonly caseCount: number
+  readonly runCount: number
+  readonly tracedStepCount: number
+  readonly sampleTraceID: string | null
+  readonly sampleSpanID: string | null
+}
+
+export type EvalErrorPatternFacet = {
+  readonly patternKey: string
+  readonly displayPattern: string
+  readonly normalizedPattern: string
+  readonly sampleMessage: string | null
+  readonly stepCount: number
+  readonly resultCount: number
+  readonly caseCount: number
+  readonly runCount: number
+  readonly tracedStepCount: number
+  readonly sampleTraceID: string | null
+  readonly sampleSpanID: string | null
+}
+
+export type EvalStepErrorMatch = {
+  readonly runID: string
+  readonly caseID: string
+  readonly compareKey: string
+  readonly resultID: string
+  readonly stepKind: string
+  readonly stepName: string
+  readonly patternKey: string
+  readonly hitCount: number
+  readonly firstStepID: string
+  readonly firstStepOrder: number
+  readonly firstTraceID: string | null
+  readonly firstSpanID: string | null
+}
+
+export type EvalStepErrorFacets = {
+  readonly totalFailingSteps: number
+  readonly totalAffectedCases: number
+  readonly toolFacets: readonly EvalToolErrorFacet[]
+  readonly errorPatterns: readonly EvalErrorPatternFacet[]
+  readonly matches: readonly EvalStepErrorMatch[]
+}
+
+export type EvalStepErrorFacetsOptions = {
+  readonly runIDs?: readonly string[]
+  readonly datasets?: readonly string[]
+  readonly search?: string
+  readonly query?: QueryNode
+  readonly startTime?: bigint | null
+  readonly endTime?: bigint | null
   readonly limit?: number
 }

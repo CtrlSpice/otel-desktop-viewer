@@ -48,6 +48,7 @@ func init() {
 	MethodParamNames["getEvalStep"] = []string{"stepID", "runID", "limit"}
 	MethodParamNames["getEvalDatasetOverview"] = []string{"startTime", "endTime", "query", "datasets", "minRuns", "caseLimit", "caseSort"}
 	MethodParamNames["getEvalDatasetCaseOutcomes"] = []string{"startTime", "endTime", "query", "datasets", "canonicalCaseKey", "limit"}
+	MethodParamNames["getEvalStepErrorFacets"] = []string{"runIDs", "datasets", "startTime", "endTime", "query", "limit"}
 	MethodParamNames["deleteEvalRun"] = []string{"runID"}
 }
 
@@ -116,6 +117,9 @@ func (h *Handler) handleEvals(ctx context.Context, req *jsonrpc2.Request) (any, 
 		return res, true, err
 	case "getEvalDatasetCaseOutcomes":
 		res, err := h.getEvalDatasetCaseOutcomes(ctx, req)
+		return res, true, err
+	case "getEvalStepErrorFacets":
+		res, err := h.getEvalStepErrorFacets(ctx, req)
 		return res, true, err
 	case "deleteEvalRun":
 		res, err := h.deleteEvalRun(ctx, req)
@@ -208,6 +212,15 @@ func (h *Handler) readArrowEvals(ctx context.Context, method string, params json
 			}
 			return h.arrowRead(ctx, func(db *sql.DB) (*arrowread.Result, error) {
 				return evals.GetDatasetCaseOutcomesArrow(ctx, db, opts)
+			})
+		},
+		"getEvalStepErrorFacets": func(ctx context.Context, params json.RawMessage) (*arrowread.Result, error) {
+			opts, err := parseGetEvalStepErrorFacetsParams(params)
+			if err != nil {
+				return nil, err
+			}
+			return h.arrowRead(ctx, func(db *sql.DB) (*arrowread.Result, error) {
+				return evals.GetStepErrorFacetsArrow(ctx, db, opts)
 			})
 		},
 	}
@@ -394,6 +407,72 @@ func (h *Handler) getEvalDatasetCaseOutcomes(ctx context.Context, req *jsonrpc2.
 	}
 	return handlerRead(ctx, h, func(db *sql.DB) (json.RawMessage, error) {
 		return evals.GetDatasetCaseOutcomesJSON(ctx, db, opts)
+	})
+}
+
+func parseGetEvalStepErrorFacetsParams(raw json.RawMessage) (evals.StepErrorFacetsOptions, error) {
+	params, err := decodePositionalParams(raw, 0, 6)
+	if err != nil {
+		return evals.StepErrorFacetsOptions{}, err
+	}
+	var runIDs []string
+	if len(params) >= 1 && params[0] != nil {
+		const maxEvalFacetRunIDs = 64
+		rawRuns, ok := params[0].([]any)
+		if !ok || len(rawRuns) > maxEvalFacetRunIDs {
+			return evals.StepErrorFacetsOptions{}, jsonrpc2.ErrInvalidParams
+		}
+		runIDs = make([]string, 0, len(rawRuns))
+		for _, entry := range rawRuns {
+			runID, idErr := parseIDParam(entry, ErrInvalidEvalRunID, normalizeUUID)
+			if idErr != nil {
+				return evals.StepErrorFacetsOptions{}, idErr
+			}
+			runIDs = append(runIDs, runID)
+		}
+	}
+	datasets, err := parseOptionalStringList(params, 1)
+	if err != nil {
+		return evals.StepErrorFacetsOptions{}, err
+	}
+	var startParam, endParam any
+	if len(params) >= 3 {
+		startParam = params[2]
+	}
+	if len(params) >= 4 {
+		endParam = params[3]
+	}
+	timeRange, err := parseTimeRange(startParam, endParam)
+	if err != nil {
+		return evals.StepErrorFacetsOptions{}, err
+	}
+	var query any
+	if len(params) >= 5 {
+		query = params[4]
+	}
+	limit, err := parseOptionalPositiveInt64Param(params, 5, "limit")
+	if err != nil {
+		return evals.StepErrorFacetsOptions{}, err
+	}
+	if limit != nil && *limit > 100 {
+		return evals.StepErrorFacetsOptions{}, jsonrpc2.ErrInvalidParams
+	}
+	return evals.StepErrorFacetsOptions{
+		RunIDs:    runIDs,
+		Datasets:  datasets,
+		TimeRange: timeRange,
+		Criteria:  query,
+		Limit:     limit,
+	}, nil
+}
+
+func (h *Handler) getEvalStepErrorFacets(ctx context.Context, req *jsonrpc2.Request) (any, error) {
+	opts, err := parseGetEvalStepErrorFacetsParams(req.Params)
+	if err != nil {
+		return nil, err
+	}
+	return handlerRead(ctx, h, func(db *sql.DB) (json.RawMessage, error) {
+		return evals.GetStepErrorFacetsJSON(ctx, db, opts)
 	})
 }
 

@@ -1626,6 +1626,31 @@ func findMatchingRunViewCaseIDs(ctx context.Context, db *sql.DB, canonical strin
 	return append(matched, splitMatched...), len(allCaseIDs), nil
 }
 
+func findMatchingCaseIDsForRun(ctx context.Context, db *sql.DB, canonical string, searchTree *search.QueryNode) ([]string, error) {
+	if searchTree == nil {
+		return nil, nil
+	}
+	if searchindex.CanUseScalarCasePreVerify(searchTree) {
+		matched, _, err := findMatchingRunViewCaseIDs(ctx, db, canonical, searchTree)
+		return matched, err
+	}
+	baseParams := []search.NamedParam{{Name: "run_id", Value: canonical}}
+	ctes, predSQL, args, err := searchindex.BuildEvalCaseMatchSQL(searchTree, evalSearchResolver(), searchindex.EvalCaseMatchOptions{
+		RunIDParam:   "$1::uuid",
+		Params:       baseParams,
+		GradesTable:  "exp_all_grades",
+		CasesTable:   "exp_cases",
+		ResultsTable: "exp_match_results",
+	})
+	if err != nil {
+		if errors.Is(err, search.ErrInvalidQuery) {
+			return nil, fmt.Errorf("%w: %w", ErrInvalidEvalQuery, err)
+		}
+		return nil, err
+	}
+	return queryExperimentIDs(ctx, db, runViewCaseMatchSQL("", ctes, predSQL), args)
+}
+
 type runViewQueryPlan struct {
 	matchCTEs          []string
 	matchPredicate     string
@@ -1985,6 +2010,7 @@ func buildGetCaseSQL(arrow bool) string {
 		       st.status,
 		       st.error_message,
 		       ` + fmt.Sprintf(isStepErrorSQL, "st", "st", "st") + ` as has_error,
+		       ` + evalStepErrorPatternKeySQL("st") + ` as error_pattern_key,
 		       st.observed_timestamp,
 		       st.start_time,
 		       st.end_time,
@@ -2147,6 +2173,7 @@ func buildGetCaseSQL(arrow bool) string {
 			status := st.status,
 			errorMessage := st.error_message,
 			hasError := st.has_error,
+			errorPatternKey := st.error_pattern_key,
 			observedTimestamp := st.observed_timestamp,
 			startTime := st.start_time,
 			endTime := st.end_time,
@@ -2270,6 +2297,7 @@ func buildGetCaseSQL(arrow bool) string {
 			'status', st.status,
 			'errorMessage', st.error_message,
 			'hasError', st.has_error,
+			'errorPatternKey', st.error_pattern_key,
 			'observedTimestamp', st.observed_timestamp::varchar,
 			'startTime', st.start_time::varchar,
 			'endTime', st.end_time::varchar,

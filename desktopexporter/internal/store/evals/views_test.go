@@ -331,6 +331,14 @@ func TestSearchRunSummariesRunViewCaseAndStepArrowAndJSON(t *testing.T) {
 		caseRec := readArrowSingleBatch(t, caseArrow)
 		runsCol := caseRec.Column(caseRec.Schema().FieldIndices("runs")[0]).(*array.List).ListValues().(*array.Struct)
 		require.Equal(t, 2, runsCol.Len())
+		caseStepsCol := caseRec.Column(caseRec.Schema().FieldIndices("steps")[0]).(*array.List).ListValues().(*array.Struct)
+		caseStepsType := caseStepsCol.DataType().(*arrow.StructType)
+		errPatternIdx := caseStepsType.FieldIndices("errorPatternKey")
+		require.Len(t, errPatternIdx, 1)
+		errPatternArr := caseStepsCol.Field(errPatternIdx[0]).(*array.String)
+		require.Equal(t, 2, caseStepsCol.Len())
+		assert.True(t, errPatternArr.IsNull(0))
+		assert.True(t, errPatternArr.IsNull(1))
 
 		caseJSON, cjErr := evals.GetCaseJSON(ctx, db, []string{run1ID, run2ID}, caseID)
 		require.NoError(t, cjErr)
@@ -352,8 +360,9 @@ func TestSearchRunSummariesRunViewCaseAndStepArrowAndJSON(t *testing.T) {
 				Explanation *string `json:"explanation"`
 			} `json:"grades"`
 			Steps []struct {
-				ID            string `json:"id"`
-				ToolCallCount int    `json:"toolCallCount"`
+				ID              string  `json:"id"`
+				ErrorPatternKey *string `json:"errorPatternKey"`
+				ToolCallCount   int     `json:"toolCallCount"`
 			} `json:"steps"`
 		}
 		require.NoError(t, json.Unmarshal(caseJSON, &caseDoc))
@@ -364,6 +373,8 @@ func TestSearchRunSummariesRunViewCaseAndStepArrowAndJSON(t *testing.T) {
 		require.Len(t, caseDoc.Results, 2)
 		require.Len(t, caseDoc.Grades, 2)
 		require.Len(t, caseDoc.Steps, 2)
+		assert.Nil(t, caseDoc.Steps[0].ErrorPatternKey)
+		assert.Nil(t, caseDoc.Steps[1].ErrorPatternKey)
 		require.NotNil(t, caseDoc.Grades[0].Explanation)
 		assert.Equal(t, "Exact match.", *caseDoc.Grades[0].Explanation)
 

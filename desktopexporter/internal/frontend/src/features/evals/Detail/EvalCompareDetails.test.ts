@@ -1686,7 +1686,7 @@ describe('EvalCompareDetails', () => {
       // Differing traceID/spanID pairs prevent collapsing identical tool/model names into one shared step row.
       expect(within(stepGroup).getByText('· base')).toBeVisible()
       const baseStepLink = within(stepGroup).getByRole('link', {
-        name: 'Open span 1111111111111111 in trace aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+        name: /Open span 1111111111111111 in trace aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa$/,
       })
       expect(baseStepLink).toHaveClass(
         'step-trace-link',
@@ -1695,9 +1695,12 @@ describe('EvalCompareDetails', () => {
       expect(baseStepLink).toBeVisible()
       await waitFor(() => {
         expect(baseStepLink).toHaveTextContent('agent.run')
+        expect(baseStepLink).toHaveAccessibleName(
+          'agent.run: Open span 1111111111111111 in trace aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'
+        )
       })
       const targetStepLink = within(stepGroup).getByRole('link', {
-        name: 'Open span 2222222222222222 in trace bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb',
+        name: /Open span 2222222222222222 in trace bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb$/,
       })
       expect(targetStepLink).toHaveClass(
         'step-trace-link',

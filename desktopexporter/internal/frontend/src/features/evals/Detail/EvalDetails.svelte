@@ -54,6 +54,7 @@
     runDisplayName?: string
     stepJumpRequest?: EvalStepJumpRequest | null
     focusedStep?: EvalFocusedStep | null
+    matchedStepIDs?: ReadonlySet<string> | null
     hydratedStepPayloads?: ReadonlyMap<string, EvalStepDetail>
     onRequestStepDetail?: (runID: string, stepID: string) => void
     onConsumeStepJump?: (nonce: number) => void
@@ -106,6 +107,7 @@
     runDisplayName,
     stepJumpRequest = null,
     focusedStep = null,
+    matchedStepIDs = null,
     hydratedStepPayloads,
     onRequestStepDetail,
     onConsumeStepJump,
@@ -662,6 +664,7 @@
         resetKey={stepsResetKey}
         jumpRequest={effectiveStepJump}
         {focusedStep}
+        {matchedStepIDs}
         {hydratedStepPayloads}
         {onRequestStepDetail}
         onJumpApplied={handleJumpApplied}

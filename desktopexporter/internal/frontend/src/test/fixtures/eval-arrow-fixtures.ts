@@ -1288,6 +1288,7 @@ export function evalCaseDetailTable(seed: {
     status?: string | null
     errorMessage?: string | null
     hasError: boolean
+    errorPatternKey?: string | null
     observedTimestamp?: bigint | null
     startTime?: bigint | null
     endTime?: bigint | null
@@ -1766,6 +1767,11 @@ export function evalCaseDetailTable(seed: {
       seed.steps.map(s => s.hasError),
       new Bool(),
       false
+    ),
+    col(
+      'errorPatternKey',
+      seed.steps.map(s => s.errorPatternKey ?? null),
+      new Utf8()
     ),
     col(
       'observedTimestamp',
@@ -2342,6 +2348,299 @@ export function evalDatasetCaseOutcomesTable(
     col('inputPreview', [seed.inputPreview ?? null], new Utf8()),
     buildVariantFieldAndData('metadata', [seed.metadata ?? null]),
     outcomesCol,
+  ]
+  const schema = new Schema(cols.map(c => c.field))
+  const batchData = makeData({
+    type: new Struct(schema.fields),
+    length: 1,
+    children: cols.map(c => c.data),
+  })
+  return new Table(new RecordBatch(schema, batchData))
+}
+
+export type EvalToolErrorFacetSeed = {
+  readonly kind: string
+  readonly name: string
+  readonly rawName?: string | null
+  readonly stepCount?: number
+  readonly resultCount?: number
+  readonly caseCount?: number
+  readonly runCount?: number
+  readonly tracedStepCount?: number
+  readonly sampleTraceID?: string | null
+  readonly sampleSpanID?: string | null
+}
+
+export type EvalErrorPatternFacetSeed = {
+  readonly patternKey: string
+  readonly displayPattern: string
+  readonly normalizedPattern?: string
+  readonly sampleMessage?: string | null
+  readonly stepCount?: number
+  readonly resultCount?: number
+  readonly caseCount?: number
+  readonly runCount?: number
+  readonly tracedStepCount?: number
+  readonly sampleTraceID?: string | null
+  readonly sampleSpanID?: string | null
+}
+
+export type EvalStepErrorMatchSeed = {
+  readonly runID: string
+  readonly caseID: string
+  readonly compareKey?: string
+  readonly resultID: string
+  readonly stepKind: string
+  readonly stepName: string
+  readonly patternKey: string
+  readonly hitCount?: number
+  readonly firstStepID: string
+  readonly firstStepOrder?: number
+  readonly firstTraceID?: string | null
+  readonly firstSpanID?: string | null
+}
+
+export type EvalStepErrorFacetsSeed = {
+  readonly totalFailingSteps?: number
+  readonly totalAffectedCases?: number
+  readonly toolFacets?: readonly EvalToolErrorFacetSeed[]
+  readonly errorPatterns?: readonly EvalErrorPatternFacetSeed[]
+  readonly matches?: readonly EvalStepErrorMatchSeed[]
+}
+
+export function evalStepErrorFacetsTable(
+  seed: EvalStepErrorFacetsSeed = {}
+): Table {
+  const toolFacets = seed.toolFacets ?? []
+  const errorPatterns = seed.errorPatterns ?? []
+  const matches = seed.matches ?? []
+  const defaultFailingSteps = matches.reduce(
+    (sum, m) => sum + (m.hitCount ?? 1),
+    0
+  )
+  const defaultAffectedCases = new Set(
+    matches.map(m => m.compareKey ?? m.caseID)
+  ).size
+
+  const toolsCol = structListFromColumns('toolFacets', toolFacets.length, [
+    col(
+      'kind',
+      toolFacets.map(f => f.kind),
+      new Utf8(),
+      false
+    ),
+    col(
+      'name',
+      toolFacets.map(f => f.name),
+      new Utf8(),
+      false
+    ),
+    col(
+      'rawName',
+      toolFacets.map(f => (f.rawName === undefined ? f.name : f.rawName)),
+      new Utf8()
+    ),
+    col(
+      'stepCount',
+      toolFacets.map(f => BigInt(f.stepCount ?? 1)),
+      new Int64(),
+      false
+    ),
+    col(
+      'resultCount',
+      toolFacets.map(f => BigInt(f.resultCount ?? 1)),
+      new Int64(),
+      false
+    ),
+    col(
+      'caseCount',
+      toolFacets.map(f => BigInt(f.caseCount ?? 1)),
+      new Int64(),
+      false
+    ),
+    col(
+      'runCount',
+      toolFacets.map(f => BigInt(f.runCount ?? 1)),
+      new Int64(),
+      false
+    ),
+    col(
+      'tracedStepCount',
+      toolFacets.map(f => BigInt(f.tracedStepCount ?? 0)),
+      new Int64(),
+      false
+    ),
+    col(
+      'sampleTraceID',
+      toolFacets.map(f => f.sampleTraceID ?? null),
+      new Utf8()
+    ),
+    col(
+      'sampleSpanID',
+      toolFacets.map(f => f.sampleSpanID ?? null),
+      new Utf8()
+    ),
+  ])
+
+  const patternsCol = structListFromColumns(
+    'errorPatterns',
+    errorPatterns.length,
+    [
+      col(
+        'patternKey',
+        errorPatterns.map(p => p.patternKey),
+        new Utf8(),
+        false
+      ),
+      col(
+        'displayPattern',
+        errorPatterns.map(p => p.displayPattern),
+        new Utf8(),
+        false
+      ),
+      col(
+        'normalizedPattern',
+        errorPatterns.map(p => p.normalizedPattern ?? p.displayPattern),
+        new Utf8(),
+        false
+      ),
+      col(
+        'sampleMessage',
+        errorPatterns.map(p => p.sampleMessage ?? null),
+        new Utf8()
+      ),
+      col(
+        'stepCount',
+        errorPatterns.map(p => BigInt(p.stepCount ?? 1)),
+        new Int64(),
+        false
+      ),
+      col(
+        'resultCount',
+        errorPatterns.map(p => BigInt(p.resultCount ?? 1)),
+        new Int64(),
+        false
+      ),
+      col(
+        'caseCount',
+        errorPatterns.map(p => BigInt(p.caseCount ?? 1)),
+        new Int64(),
+        false
+      ),
+      col(
+        'runCount',
+        errorPatterns.map(p => BigInt(p.runCount ?? 1)),
+        new Int64(),
+        false
+      ),
+      col(
+        'tracedStepCount',
+        errorPatterns.map(p => BigInt(p.tracedStepCount ?? 0)),
+        new Int64(),
+        false
+      ),
+      col(
+        'sampleTraceID',
+        errorPatterns.map(p => p.sampleTraceID ?? null),
+        new Utf8()
+      ),
+      col(
+        'sampleSpanID',
+        errorPatterns.map(p => p.sampleSpanID ?? null),
+        new Utf8()
+      ),
+    ]
+  )
+
+  const matchesCol = structListFromColumns('matches', matches.length, [
+    col(
+      'runID',
+      matches.map(m => m.runID),
+      new Utf8(),
+      false
+    ),
+    col(
+      'caseID',
+      matches.map(m => m.caseID),
+      new Utf8(),
+      false
+    ),
+    col(
+      'compareKey',
+      matches.map(m => m.compareKey ?? m.caseID),
+      new Utf8(),
+      false
+    ),
+    col(
+      'resultID',
+      matches.map(m => m.resultID),
+      new Utf8(),
+      false
+    ),
+    col(
+      'stepKind',
+      matches.map(m => m.stepKind),
+      new Utf8(),
+      false
+    ),
+    col(
+      'stepName',
+      matches.map(m => m.stepName),
+      new Utf8(),
+      false
+    ),
+    col(
+      'patternKey',
+      matches.map(m => m.patternKey),
+      new Utf8(),
+      false
+    ),
+    col(
+      'hitCount',
+      matches.map(m => BigInt(m.hitCount ?? 1)),
+      new Int64(),
+      false
+    ),
+    col(
+      'firstStepID',
+      matches.map(m => m.firstStepID),
+      new Utf8(),
+      false
+    ),
+    col(
+      'firstStepOrder',
+      matches.map(m => BigInt(m.firstStepOrder ?? 1)),
+      new Int64(),
+      false
+    ),
+    col(
+      'firstTraceID',
+      matches.map(m => m.firstTraceID ?? null),
+      new Utf8()
+    ),
+    col(
+      'firstSpanID',
+      matches.map(m => m.firstSpanID ?? null),
+      new Utf8()
+    ),
+  ])
+
+  const cols = [
+    col(
+      'totalFailingSteps',
+      [BigInt(seed.totalFailingSteps ?? defaultFailingSteps)],
+      new Int64(),
+      false
+    ),
+    col(
+      'totalAffectedCases',
+      [BigInt(seed.totalAffectedCases ?? defaultAffectedCases)],
+      new Int64(),
+      false
+    ),
+    toolsCol,
+    patternsCol,
+    matchesCol,
   ]
   const schema = new Schema(cols.map(c => c.field))
   const batchData = makeData({
