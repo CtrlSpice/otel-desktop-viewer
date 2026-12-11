@@ -252,7 +252,7 @@
 
 <script lang="ts">
   import { untrack } from 'svelte'
-  import { SvelteSet } from 'svelte/reactivity'
+  import { SvelteMap, SvelteSet } from 'svelte/reactivity'
   import { HugeiconsIcon } from '@hugeicons/svelte'
   import {
     ChartScatterIcon,
@@ -321,6 +321,20 @@
     type EvalStepErrorSelection,
   } from './eval-step-error-filters'
   import { resultStepCount } from './eval-tree'
+  import {
+    applyAnnotationOverlayToCaseDetail,
+    applyAnnotationOverlayToRunDetail,
+    applyAnnotationOverlayToRunSummaries,
+    buildTagSuggestions,
+    evalAnnotationTargetKey,
+    formatEvalAnnotationError,
+    resolveAnnotationEvaluation,
+    type EvalAnnotationDraftTarget,
+    type EvalAnnotationHandlers,
+    type EvalAnnotationOverlayEntry,
+    type EvalAnnotationTargetStatus,
+    type EvalTagSuggestion,
+  } from './eval-annotations'
   import { floatingTooltip } from './floating-tooltip'
   import {
     MAX_COMPARE_RUNS,
@@ -359,6 +373,7 @@
     EvalStep,
     EvalStepDetail,
     EvalStepErrorFacets,
+    EvalTagListResult,
     EvalToolErrorFacet,
   } from '@/types/eval-types'
   import type { ImportFailure } from '@/types/import-types'
@@ -426,7 +441,16 @@
       nextCases = run.cases.map(tc => {
         if (tc.id === fullCase.id || compareCaseKey(tc) === detailKey) {
           matched = true
-          return { ...fullCase, id: tc.id }
+          return {
+            ...fullCase,
+            id: tc.id,
+            compareKey: fullCase.compareKey ?? tc.compareKey,
+            localTags: fullCase.localTags ?? tc.localTags,
+            localNote:
+              fullCase.localNote !== undefined
+                ? fullCase.localNote
+                : tc.localNote,
+          }
         }
         return tc
       })
@@ -452,6 +476,31 @@
   const caseDetailRead = createRead<EvalCaseDetail>({
     group: readGroup,
     formatError: () => 'Could not load test case details.',
+  })
+
+  const tagListRead = createRead<EvalTagListResult>({
+    group: readGroup,
+    formatError: () => 'Could not load local tag suggestions.',
+  })
+
+  const annotationOverlays = new SvelteMap<string, EvalAnnotationOverlayEntry>()
+  const tagPendingKeys = new SvelteSet<string>()
+  const notePendingKeys = new SvelteSet<string>()
+  const tagErrorByKey = new SvelteMap<string, string>()
+  const noteErrorByKey = new SvelteMap<string, string>()
+  const savedNoteKeys = new SvelteSet<string>()
+  const tagMutationSeq = new Map<string, number>()
+  const noteMutationSeq = new Map<string, number>()
+  const noteSavedTimers = new Map<string, ReturnType<typeof setTimeout>>()
+  let tagSuggestionsNonce = $state(0)
+
+  $effect(() => {
+    return () => {
+      for (const timer of noteSavedTimers.values()) {
+        clearTimeout(timer)
+      }
+      noteSavedTimers.clear()
+    }
   })
 
   const datasetErrorFacetsRead = createRead<EvalStepErrorFacets>({
@@ -628,7 +677,29 @@
   const draftDatasets = new SvelteSet<string>()
   const knownDatasets = new SvelteSet<string>()
 
-  let runs = $derived(listRead.data ?? [])
+  let hydratedDetailsByID = $derived.by(
+    (): ReadonlyMap<string, EvalRunDetail> => {
+      const map = new Map<string, EvalRunDetail>()
+      if (displayedRun) {
+        map.set(displayedRun.id, displayedRun)
+      }
+      for (const targetID of compareTargetIDs) {
+        const data = compareRunReads.get(targetID)?.data
+        if (data) map.set(data.id, data)
+      }
+      return map
+    }
+  )
+
+  let rawRuns = $derived(listRead.data ?? [])
+
+  let runs = $derived(
+    applyAnnotationOverlayToRunSummaries(
+      rawRuns,
+      hydratedDetailsByID,
+      annotationOverlays
+    )
+  )
 
   let sortedRuns = $derived(
     [...runs].sort((left, right) =>
@@ -695,7 +766,12 @@
   )
 
   let effectiveRun = $derived(
-    displayedRun ? applyHydratedSteps(displayedRun, hydratedStepsByRun) : null
+    displayedRun
+      ? applyAnnotationOverlayToRunDetail(
+          applyHydratedSteps(displayedRun, hydratedStepsByRun),
+          annotationOverlays
+        )
+      : null
   )
 
   let rawSingleSelection = $derived(
@@ -763,7 +839,14 @@
     compareTargetIDs.flatMap(id => {
       if (id === effectiveRun?.id) return []
       const data = compareRunReads.get(id)?.data
-      return data ? [applyHydratedSteps(data, hydratedStepsByRun)] : []
+      return data
+        ? [
+            applyAnnotationOverlayToRunDetail(
+              applyHydratedSteps(data, hydratedStepsByRun),
+              annotationOverlays
+            ),
+          ]
+        : []
     })
   )
 
@@ -829,11 +912,21 @@
     return null
   })
 
-  let resolvedCaseDetail = $derived(
-    activeCaseTarget && displayedCase?.key === activeCaseTarget.key
-      ? displayedCase.detail
-      : null
-  )
+  let resolvedCaseDetail = $derived.by(() => {
+    if (!activeCaseTarget || displayedCase?.key !== activeCaseTarget.key) {
+      return null
+    }
+    const evalName = resolveAnnotationEvaluation(
+      rawSingleSelection?.run.dataset ??
+        compareModel?.baseRun.dataset ??
+        effectiveRun?.dataset
+    )
+    return applyAnnotationOverlayToCaseDetail(
+      displayedCase.detail,
+      evalName,
+      annotationOverlays
+    )
+  })
 
   let detailSelection = $derived.by((): EvalDetailSelection | null => {
     if (compareMode || !rawSingleSelection || !resolvedCaseDetail) return null
@@ -988,6 +1081,320 @@
       }
     )
   }
+
+  function loadTagSuggestions(evaluation?: string): Promise<void> {
+    const evalName = evaluation?.trim() || undefined
+    return tagListRead.load(signal =>
+      telemetryAPI.listEvalTags(evalName, signal)
+    )
+  }
+
+  type EvalResolvedAnnotations = {
+    readonly tags: readonly string[]
+    readonly note: string | null
+  }
+
+  function resolveRawTargetAnnotations(
+    target: EvalAnnotationDraftTarget
+  ): EvalResolvedAnnotations {
+    if (target.scopeKind === 'experiment') {
+      const detail = hydratedDetailsByID.get(target.scopeKey)
+      if (detail) {
+        return {
+          tags: detail.localTags ?? [],
+          note: detail.localNote ?? null,
+        }
+      }
+      const summary = rawRuns.find(r => r.id === target.scopeKey)
+      return {
+        tags: summary?.localTags ?? [],
+        note: summary?.localNote ?? null,
+      }
+    }
+
+    const evalKey = resolveAnnotationEvaluation(target.evaluation)
+    const rawDetail =
+      activeCaseTarget && displayedCase?.key === activeCaseTarget.key
+        ? displayedCase.detail
+        : null
+    if (rawDetail) {
+      const detailCompareKey =
+        rawDetail.compareKey?.trim() ||
+        rawDetail.sourceCaseID?.trim() ||
+        rawDetail.caseID
+      if (detailCompareKey === target.scopeKey) {
+        return {
+          tags: rawDetail.localTags ?? [],
+          note: rawDetail.localNote ?? null,
+        }
+      }
+    }
+
+    for (const detail of hydratedDetailsByID.values()) {
+      if (resolveAnnotationEvaluation(detail.dataset) !== evalKey) continue
+      for (const tc of detail.cases) {
+        if (compareCaseKey(tc) === target.scopeKey) {
+          return {
+            tags: tc.localTags ?? [],
+            note: tc.localNote ?? null,
+          }
+        }
+      }
+    }
+
+    return { tags: [], note: null }
+  }
+
+  function getAnnotationState(
+    target: EvalAnnotationDraftTarget,
+    fallbackTags?: readonly string[],
+    fallbackNote?: string | null
+  ): EvalAnnotationTargetStatus {
+    const key = evalAnnotationTargetKey(
+      target.scopeKind,
+      target.evaluation,
+      target.scopeKey
+    )
+    const overlay = annotationOverlays.get(key)
+    const raw = resolveRawTargetAnnotations(target)
+    const baseTags = fallbackTags ?? raw.tags
+    const baseNote = fallbackNote !== undefined ? fallbackNote : raw.note
+    return {
+      tags: overlay?.tags ?? baseTags,
+      note: overlay && overlay.note !== undefined ? overlay.note : baseNote,
+      tagPending: tagPendingKeys.has(key),
+      notePending: notePendingKeys.has(key),
+      tagError: tagErrorByKey.get(key) ?? null,
+      noteError: noteErrorByKey.get(key) ?? null,
+      noteSaved: savedNoteKeys.has(key),
+    }
+  }
+
+  function setTagsOverlay(key: string, tags: readonly string[]) {
+    const existing = annotationOverlays.get(key)
+    annotationOverlays.set(key, {
+      ...existing,
+      tags,
+    })
+  }
+
+  function setNoteOverlay(key: string, note: string | null) {
+    const existing = annotationOverlays.get(key)
+    annotationOverlays.set(key, {
+      ...existing,
+      note,
+    })
+  }
+
+  function clearAnnotationErrors(target: EvalAnnotationDraftTarget) {
+    const key = evalAnnotationTargetKey(
+      target.scopeKind,
+      target.evaluation,
+      target.scopeKey
+    )
+    tagErrorByKey.delete(key)
+    noteErrorByKey.delete(key)
+  }
+
+  function scheduleSavedIndicatorClear(key: string) {
+    const prevTimer = noteSavedTimers.get(key)
+    if (prevTimer) clearTimeout(prevTimer)
+    savedNoteKeys.add(key)
+    const timer = setTimeout(() => {
+      savedNoteKeys.delete(key)
+      noteSavedTimers.delete(key)
+    }, 2500)
+    noteSavedTimers.set(key, timer)
+  }
+
+  async function handleAddEvalTag(
+    target: EvalAnnotationDraftTarget,
+    tag: string
+  ): Promise<boolean> {
+    const key = evalAnnotationTargetKey(
+      target.scopeKind,
+      target.evaluation,
+      target.scopeKey
+    )
+    const seq = (tagMutationSeq.get(key) ?? 0) + 1
+    tagMutationSeq.set(key, seq)
+    const currentOverlay = annotationOverlays.get(key)
+    const prevOverlayTags = currentOverlay?.tags
+    const baseTags = prevOverlayTags ?? resolveRawTargetAnnotations(target).tags
+    const nextTags = baseTags.includes(tag) ? baseTags : [...baseTags, tag]
+
+    tagErrorByKey.delete(key)
+    tagPendingKeys.add(key)
+    setTagsOverlay(key, nextTags)
+
+    try {
+      const res = await telemetryAPI.addEvalTag({
+        scopeKind: target.scopeKind,
+        evaluation: target.evaluation,
+        scopeKey: target.scopeKey,
+        tag,
+      })
+      if (tagMutationSeq.get(key) === seq) {
+        setTagsOverlay(key, res.tags)
+      }
+      tagSuggestionsNonce++
+      void loadRuns()
+      return true
+    } catch (err) {
+      if (tagMutationSeq.get(key) === seq) {
+        if (prevOverlayTags !== undefined) {
+          setTagsOverlay(key, prevOverlayTags)
+        } else if (currentOverlay?.note !== undefined) {
+          annotationOverlays.set(key, { note: currentOverlay.note })
+        } else {
+          annotationOverlays.delete(key)
+        }
+        tagErrorByKey.set(
+          key,
+          err instanceof Error
+            ? formatEvalAnnotationError(err)
+            : 'Unable to save tag.'
+        )
+      }
+      return false
+    } finally {
+      if (tagMutationSeq.get(key) === seq) {
+        tagPendingKeys.delete(key)
+      }
+    }
+  }
+
+  async function handleRemoveEvalTag(
+    target: EvalAnnotationDraftTarget,
+    tag: string
+  ): Promise<boolean> {
+    const key = evalAnnotationTargetKey(
+      target.scopeKind,
+      target.evaluation,
+      target.scopeKey
+    )
+    const seq = (tagMutationSeq.get(key) ?? 0) + 1
+    tagMutationSeq.set(key, seq)
+    const currentOverlay = annotationOverlays.get(key)
+    const prevOverlayTags = currentOverlay?.tags
+    const baseTags = prevOverlayTags ?? resolveRawTargetAnnotations(target).tags
+    const nextTags = baseTags.filter(item => item !== tag)
+
+    tagErrorByKey.delete(key)
+    tagPendingKeys.add(key)
+    setTagsOverlay(key, nextTags)
+
+    try {
+      const res = await telemetryAPI.removeEvalTag({
+        scopeKind: target.scopeKind,
+        evaluation: target.evaluation,
+        scopeKey: target.scopeKey,
+        tag,
+      })
+      if (tagMutationSeq.get(key) === seq) {
+        setTagsOverlay(key, res.tags)
+      }
+      tagSuggestionsNonce++
+      void loadRuns()
+      return true
+    } catch (err) {
+      if (tagMutationSeq.get(key) === seq) {
+        if (prevOverlayTags !== undefined) {
+          setTagsOverlay(key, prevOverlayTags)
+        } else if (currentOverlay?.note !== undefined) {
+          annotationOverlays.set(key, { note: currentOverlay.note })
+        } else {
+          annotationOverlays.delete(key)
+        }
+        tagErrorByKey.set(
+          key,
+          err instanceof Error
+            ? formatEvalAnnotationError(err)
+            : 'Unable to remove tag.'
+        )
+      }
+      return false
+    } finally {
+      if (tagMutationSeq.get(key) === seq) {
+        tagPendingKeys.delete(key)
+      }
+    }
+  }
+
+  async function handleSaveEvalNote(
+    target: EvalAnnotationDraftTarget,
+    note: string
+  ): Promise<boolean> {
+    const key = evalAnnotationTargetKey(
+      target.scopeKind,
+      target.evaluation,
+      target.scopeKey
+    )
+    const seq = (noteMutationSeq.get(key) ?? 0) + 1
+    noteMutationSeq.set(key, seq)
+    const currentOverlay = annotationOverlays.get(key)
+    const prevOverlayNote = currentOverlay?.note
+    const normalizedNext = note.trim() ? note.trim() : null
+
+    noteErrorByKey.delete(key)
+    savedNoteKeys.delete(key)
+    notePendingKeys.add(key)
+    setNoteOverlay(key, normalizedNext)
+
+    try {
+      const res = await telemetryAPI.setEvalNote({
+        scopeKind: target.scopeKind,
+        evaluation: target.evaluation,
+        scopeKey: target.scopeKey,
+        note,
+      })
+      if (noteMutationSeq.get(key) === seq) {
+        setNoteOverlay(key, res.note ? res.note : null)
+        scheduleSavedIndicatorClear(key)
+      }
+      void loadRuns()
+      return true
+    } catch (err) {
+      if (noteMutationSeq.get(key) === seq) {
+        if (prevOverlayNote !== undefined) {
+          setNoteOverlay(key, prevOverlayNote)
+        } else if (currentOverlay?.tags !== undefined) {
+          annotationOverlays.set(key, { tags: currentOverlay.tags })
+        } else {
+          annotationOverlays.delete(key)
+        }
+        noteErrorByKey.set(
+          key,
+          err instanceof Error
+            ? formatEvalAnnotationError(err)
+            : 'Unable to save note.'
+        )
+      }
+      return false
+    } finally {
+      if (noteMutationSeq.get(key) === seq) {
+        notePendingKeys.delete(key)
+      }
+    }
+  }
+
+  let availableTagSuggestions = $derived.by((): readonly EvalTagSuggestion[] =>
+    buildTagSuggestions(
+      effectiveRun?.availableLocalTags ?? [],
+      tagListRead.data?.tags ?? [],
+      [],
+      ''
+    )
+  )
+
+  let annotationHandlers = $derived<EvalAnnotationHandlers>({
+    getState: getAnnotationState,
+    suggestions: availableTagSuggestions,
+    onAddTag: handleAddEvalTag,
+    onRemoveTag: handleRemoveEvalTag,
+    onSaveNote: handleSaveEvalNote,
+    onClearErrors: clearAnnotationErrors,
+  })
 
   function loadTreeStepErrorFacets(
     key: string,
@@ -1584,10 +1991,28 @@
         forceRefreshStepDetail(activeStep.runID, activeStep.stepID)
       )
     }
+    detailTasks.push(
+      loadTagSuggestions(
+        untrack(
+          () => effectiveRun?.dataset ?? activeDatasetForOverview ?? undefined
+        )
+      )
+    )
     if (detailTasks.length > 0) {
       await Promise.all(detailTasks)
     }
   }
+
+  $effect(() => {
+    const evalName = resolveAnnotationEvaluation(
+      effectiveRun?.dataset ?? activeDatasetForOverview
+    )
+    void tagSuggestionsNonce
+    if (rawRuns.length === 0 && !displayedRun) return
+    untrack(() => {
+      void loadTagSuggestions(evalName || undefined)
+    })
+  })
 
   // Ensure initial fetch runs even if drawer search mounts asynchronously.
   $effect(() => {
@@ -3051,6 +3476,9 @@
           selection={compareDetailState?.resolution.kind === 'detail'
             ? compareDetailState.resolution.selection
             : null}
+          run={compareDetailState?.resolution.kind === 'detail'
+            ? compareDetailState.resolution.selection.run
+            : null}
           runColor={resolvedRunColors.get(rawCompareSelection.selection.run.id)}
           runDisplayName={runDisplayNames.get(
             rawCompareSelection.selection.run.id
@@ -3061,6 +3489,7 @@
           focusedStep={effectiveCompareFocusedStep}
           matchedStepIDs={activeDetailMatchedStepIDs}
           {hydratedStepPayloads}
+          annotations={annotationHandlers}
           onRequestStepDetail={requestStepDetail}
           onConsumeStepJump={consumeStepJump}
           onUserSelectStep={handleUserSelectStep}
@@ -3082,6 +3511,7 @@
           focusedStep={effectiveCompareFocusedStep}
           matchedStepIDs={activeDetailMatchedStepIDs}
           {hydratedStepPayloads}
+          annotations={annotationHandlers}
           onRequestStepDetail={requestStepDetail}
           onConsumeStepJump={consumeStepJump}
           onUserSelectStep={handleUserSelectStep}
@@ -3092,18 +3522,24 @@
     {:else}
       <EvalDetails
         selection={detailSelection}
+        run={effectiveRun}
         runColor={detailSelection
           ? resolvedRunColors.get(detailSelection.run.id)
-          : undefined}
+          : effectiveRun
+            ? resolvedRunColors.get(effectiveRun.id)
+            : undefined}
         runDisplayName={detailSelection
           ? runDisplayNames.get(detailSelection.run.id)
-          : undefined}
+          : effectiveRun
+            ? runDisplayNames.get(effectiveRun.id)
+            : undefined}
         loading={detailPending}
         error={detailError}
         stepJumpRequest={activeStepJump}
         focusedStep={effectiveSingleFocusedStep}
         matchedStepIDs={activeDetailMatchedStepIDs}
         {hydratedStepPayloads}
+        annotations={annotationHandlers}
         onRequestStepDetail={requestStepDetail}
         onConsumeStepJump={consumeStepJump}
         onUserSelectStep={handleUserSelectStep}

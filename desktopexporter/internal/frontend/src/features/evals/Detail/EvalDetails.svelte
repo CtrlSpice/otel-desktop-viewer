@@ -15,7 +15,7 @@
   } from '@/components/shared/Detail/detail-value'
   import { createRead } from '@/services/reads'
   import type { AttributeValue } from '@/types/api-types'
-  import type { EvalStepDetail } from '@/types/eval-types'
+  import type { EvalRunDetail, EvalStepDetail } from '@/types/eval-types'
   import { themeSignal } from '@/state/theme.svelte'
   import '../eval-steps.css'
   import { evalRunDisplayName, evalRunModelQualifier } from '../eval-format'
@@ -30,6 +30,14 @@
   import EvalStepsBubble, {
     type EvalStepsBubbleGroup,
   } from './EvalStepsBubble.svelte'
+  import EvalAnnotationRows from './EvalAnnotationRows.svelte'
+  import {
+    resolveCaseAnnotationTarget,
+    resolveExperimentAnnotationTarget,
+    type EvalAnnotationDraftTarget,
+    type EvalAnnotationHandlers,
+    type EvalAnnotationTargetStatus,
+  } from '../eval-annotations'
   import {
     buildEvalDetailGraders,
     buildEvalDetailHeader,
@@ -48,6 +56,7 @@
 
   type Props = {
     selection: EvalDetailSelection | null
+    run?: EvalRunDetail | null
     loading?: boolean
     error?: string | null
     runColor?: string
@@ -56,6 +65,7 @@
     focusedStep?: EvalFocusedStep | null
     matchedStepIDs?: ReadonlySet<string> | null
     hydratedStepPayloads?: ReadonlyMap<string, EvalStepDetail>
+    annotations?: EvalAnnotationHandlers
     onRequestStepDetail?: (runID: string, stepID: string) => void
     onConsumeStepJump?: (nonce: number) => void
     onUserSelectStep?: (step: EvalUserSelectedStep) => void
@@ -101,6 +111,7 @@
 
   let {
     selection,
+    run = null,
     loading = false,
     error = null,
     runColor = 'var(--color-primary)',
@@ -109,12 +120,32 @@
     focusedStep = null,
     matchedStepIDs = null,
     hydratedStepPayloads,
+    annotations,
     onRequestStepDetail,
     onConsumeStepJump,
     onUserSelectStep,
     onDisplayedStepChange,
     onRetry,
   }: Props = $props()
+
+  function resolveAnnotationStatus(
+    target: EvalAnnotationDraftTarget,
+    fallbackTags?: readonly string[],
+    fallbackNote?: string | null
+  ): EvalAnnotationTargetStatus {
+    if (annotations?.getState) {
+      return annotations.getState(target, fallbackTags, fallbackNote)
+    }
+    return {
+      tags: fallbackTags ?? [],
+      note: fallbackNote ?? null,
+      tagPending: false,
+      notePending: false,
+      tagError: null,
+      noteError: null,
+      noteSaved: false,
+    }
+  }
 
   function sameOverviewSelection(
     left: CaseOrRepeatSelection | null,
@@ -417,11 +448,26 @@
       : null
   })
 
+  const caseAnnotationTarget = $derived(
+    displayedSelection
+      ? resolveCaseAnnotationTarget(
+          displayedSelection.run.dataset,
+          displayedSelection.evalCase
+        )
+      : null
+  )
+  const experimentAnnotationTarget = $derived(
+    !displayedSelection && run
+      ? resolveExperimentAnnotationTarget(run.id)
+      : null
+  )
+
   const hasResultsBody = $derived(
     graders.length > 0 ||
       caseErrors.length > 0 ||
       caseOutputs.length > 0 ||
-      Boolean(caseTarget)
+      Boolean(caseTarget) ||
+      caseAnnotationTarget !== null
   )
   const hasTopBody = $derived(
     hasResultsBody || Boolean(error) || Boolean(downloadRead.error)
@@ -485,6 +531,46 @@
           </button>
         {/if}
       </div>
+    {:else if !loading && experimentAnnotationTarget && run}
+      {@const expState = resolveAnnotationStatus(
+        experimentAnnotationTarget,
+        run.localTags,
+        run.localNote
+      )}
+      {#snippet runSummarySection()}
+        <DetailBubble
+          label={evalRunDisplayName(run)}
+          layoutKey="Run"
+          initialOpen={true}
+        >
+          <div class="eval-details__section">
+            <table class="detail-fields w-full" aria-label="Local annotations">
+              <tbody>
+                <EvalAnnotationRows
+                  target={experimentAnnotationTarget}
+                  tags={expState.tags}
+                  note={expState.note}
+                  suggestions={annotations?.suggestions ?? []}
+                  tagPending={expState.tagPending}
+                  notePending={expState.notePending}
+                  tagError={expState.tagError}
+                  noteError={expState.noteError}
+                  noteSaved={expState.noteSaved}
+                  onAddTag={annotations?.onAddTag}
+                  onRemoveTag={annotations?.onRemoveTag}
+                  onSaveNote={annotations?.onSaveNote}
+                  onClearErrors={annotations?.onClearErrors}
+                />
+              </tbody>
+            </table>
+          </div>
+        </DetailBubble>
+      {/snippet}
+      <DetailStack
+        label="Evaluation run details"
+        storageKey="eval-run-annotation-sizes"
+        sections={[{ id: 'run', content: runSummarySection }]}
+      />
     {:else}
       <p class="eval-details__empty">
         Select a test case or step to view details
@@ -652,6 +738,38 @@
                         sourceKey={displayedSelection}
                       />
                     {/if}
+                  </tbody>
+                </table>
+              </div>
+            {/if}
+
+            {#if caseAnnotationTarget && displayedSelection}
+              {@const annState = resolveAnnotationStatus(
+                caseAnnotationTarget,
+                displayedSelection.evalCase.localTags,
+                displayedSelection.evalCase.localNote
+              )}
+              <div class="eval-details__section">
+                <table
+                  class="detail-fields w-full"
+                  aria-label="Local annotations"
+                >
+                  <tbody>
+                    <EvalAnnotationRows
+                      target={caseAnnotationTarget}
+                      tags={annState.tags}
+                      note={annState.note}
+                      suggestions={annotations?.suggestions ?? []}
+                      tagPending={annState.tagPending}
+                      notePending={annState.notePending}
+                      tagError={annState.tagError}
+                      noteError={annState.noteError}
+                      noteSaved={annState.noteSaved}
+                      onAddTag={annotations?.onAddTag}
+                      onRemoveTag={annotations?.onRemoveTag}
+                      onSaveNote={annotations?.onSaveNote}
+                      onClearErrors={annotations?.onClearErrors}
+                    />
                   </tbody>
                 </table>
               </div>

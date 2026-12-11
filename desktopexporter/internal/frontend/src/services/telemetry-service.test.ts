@@ -584,6 +584,60 @@ describe('request parameters', () => {
       },
     ],
     [
+      'addEvalTag',
+      () =>
+        telemetryAPI.addEvalTag({
+          scopeKind: 'case',
+          evaluation: 'orca-bench',
+          scopeKey: 'case-1',
+          tag: 'flaky',
+        }),
+      {
+        scopeKind: 'case',
+        evaluation: 'orca-bench',
+        scopeKey: 'case-1',
+        tag: 'flaky',
+      },
+    ],
+    [
+      'removeEvalTag',
+      () =>
+        telemetryAPI.removeEvalTag({
+          scopeKind: 'experiment',
+          evaluation: '',
+          scopeKey: 'run-1',
+          tag: 'baseline',
+        }),
+      {
+        scopeKind: 'experiment',
+        evaluation: '',
+        scopeKey: 'run-1',
+        tag: 'baseline',
+      },
+    ],
+    [
+      'setEvalNote',
+      () =>
+        telemetryAPI.setEvalNote({
+          scopeKind: 'case',
+          evaluation: 'orca-bench',
+          scopeKey: 'case-1',
+          note: 'Check tool retry timing',
+        }),
+      {
+        scopeKind: 'case',
+        evaluation: 'orca-bench',
+        scopeKey: 'case-1',
+        note: 'Check tool retry timing',
+      },
+    ],
+    [
+      'listEvalTags',
+      () => telemetryAPI.listEvalTags('orca-bench'),
+      { evaluation: 'orca-bench' },
+    ],
+    ['listEvalTags', () => telemetryAPI.listEvalTags(), {}],
+    [
       'deleteEvalRun',
       () => telemetryAPI.deleteEvalRun('run-1'),
       { runID: 'run-1' },
@@ -1518,6 +1572,83 @@ describe('evals Arrow IPC and JSON-RPC endpoints', () => {
     stubRpcResult({ wrong: true })
     await expect(telemetryAPI.deleteEvalRun('run-1')).rejects.toThrow(
       'The viewer returned an invalid evaluation delete payload'
+    )
+  })
+
+  it('routes eval annotation RPCs through /rpc and rejects invalid payloads', async () => {
+    stubRpcResult({
+      scopeKind: 'case',
+      evaluation: 'orca-bench',
+      scopeKey: 'case-1',
+      tag: 'flaky',
+      tags: ['flaky'],
+      updatedAt: 1700000000,
+    })
+    await expect(
+      telemetryAPI.addEvalTag({
+        scopeKind: 'case',
+        evaluation: 'orca-bench',
+        scopeKey: 'case-1',
+        tag: 'flaky',
+      })
+    ).resolves.toMatchObject({ tags: ['flaky'] })
+
+    stubRpcResult({
+      scopeKind: 'case',
+      evaluation: 'orca-bench',
+      scopeKey: 'case-1',
+      tags: [],
+      updatedAt: 1700000001,
+    })
+    await expect(
+      telemetryAPI.removeEvalTag({
+        scopeKind: 'case',
+        evaluation: 'orca-bench',
+        scopeKey: 'case-1',
+        tag: 'flaky',
+      })
+    ).resolves.toMatchObject({ tags: [] })
+
+    stubRpcResult({
+      scopeKind: 'experiment',
+      evaluation: '',
+      scopeKey: 'run-1',
+      note: 'Triage note',
+      updatedAt: 1700000002,
+    })
+    await expect(
+      telemetryAPI.setEvalNote({
+        scopeKind: 'experiment',
+        evaluation: '',
+        scopeKey: 'run-1',
+        note: 'Triage note',
+      })
+    ).resolves.toMatchObject({ note: 'Triage note' })
+
+    stubRpcResult({
+      tags: [
+        {
+          tag: 'flaky',
+          scopeKind: 'case',
+          count: 3,
+          lastUsedAt: 1700000003,
+        },
+      ],
+    })
+    await expect(telemetryAPI.listEvalTags('orca-bench')).resolves.toEqual({
+      tags: [
+        {
+          tag: 'flaky',
+          scopeKind: 'case',
+          count: 3,
+          lastUsedAt: 1700000003,
+        },
+      ],
+    })
+
+    stubRpcResult({ tags: 'invalid' })
+    await expect(telemetryAPI.listEvalTags()).rejects.toThrow(
+      'The viewer returned an invalid evaluation tag list payload'
     )
   })
 })

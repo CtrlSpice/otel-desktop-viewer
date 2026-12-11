@@ -937,4 +937,146 @@ describe('arrow-evals decoders', () => {
         .errorPatternKey
     ).toBe('timeout after <n>ms')
   })
+
+  it('decodes local annotations, compareKey, and stored/local facets across summaries, run view, and case detail', () => {
+    const summaryTable = evalRunSummariesTable([
+      {
+        id: 'run-ann-1',
+        evaluation: 'orca-bench',
+        name: 'baseline',
+        source: 'harbor',
+        observedTimestamp: 100n,
+        caseCount: 2,
+        resultCount: 2,
+        passedCount: 1,
+        failedCount: 1,
+        hasPassRule: true,
+        hasError: false,
+        toolCallCount: 3,
+        hasToolError: false,
+        localTags: ['smoke', 'candidate'],
+        localNote: 'Baseline triage summary',
+        taggedCaseCount: 2,
+        availableLocalTags: [
+          { tag: 'flaky', count: 2 },
+          { tag: 'smoke', count: 1 },
+        ],
+      },
+    ])
+    const [decodedSummary] = evalRunSummaries(ipcFrame(summaryTable))
+    expect(decodedSummary?.localTags).toEqual(['smoke', 'candidate'])
+    expect(decodedSummary?.localNote).toBe('Baseline triage summary')
+    expect(decodedSummary?.taggedCaseCount).toBe(2)
+    expect(decodedSummary?.availableLocalTags).toEqual([
+      { tag: 'flaky', count: 2 },
+      { tag: 'smoke', count: 1 },
+    ])
+
+    const viewTable = evalRunViewTable({
+      run: {
+        id: 'run-ann-1',
+        evaluation: 'orca-bench',
+        name: 'baseline',
+        source: 'harbor',
+        observedTimestamp: 100n,
+        caseCount: 1,
+        resultCount: 1,
+        passedCount: 0,
+        failedCount: 1,
+        hasPassRule: true,
+        hasError: false,
+        toolCallCount: 1,
+        hasToolError: false,
+        localTags: ['candidate'],
+        localNote: 'Run note',
+        taggedCaseCount: 1,
+        availableLocalTags: [{ tag: 'flaky', count: 1 }],
+      },
+      comparableRunIDs: [],
+      graders: ['reward'],
+      storedFacets: [
+        { key: 'difficulty', value: 'hard', count: 1 },
+        { key: 'category', value: 'concurrency', count: 1 },
+      ],
+      localTagFacets: [{ tag: 'flaky', count: 1 }],
+      cases: [
+        {
+          id: 'c-internal',
+          sourceCaseID: 'case-alpha',
+          compareKey: 'case-alpha',
+          name: 'Case Alpha',
+          hasError: false,
+          toolCallCount: 1,
+          hasToolError: false,
+          localTags: ['flaky', 'bad grader'],
+          localNote: 'Timeout spikes under lock',
+        },
+      ],
+      results: [
+        {
+          id: 'res-1',
+          caseID: 'c-internal',
+          hasError: false,
+          toolCallCount: 1,
+          hasToolError: false,
+        },
+      ],
+      grades: [],
+      steps: [],
+    })
+    const decodedView = evalRunView(ipcFrame(viewTable))
+    expect(decodedView.localTags).toEqual(['candidate'])
+    expect(decodedView.localNote).toBe('Run note')
+    expect(decodedView.taggedCaseCount).toBe(1)
+    expect(decodedView.availableLocalTags).toEqual([{ tag: 'flaky', count: 1 }])
+    expect(decodedView.storedFacets).toEqual([
+      { key: 'difficulty', value: 'hard', count: 1 },
+      { key: 'category', value: 'concurrency', count: 1 },
+    ])
+    expect(decodedView.localTagFacets).toEqual([{ tag: 'flaky', count: 1 }])
+    expect(decodedView.cases[0]?.compareKey).toBe('case-alpha')
+    expect(decodedView.cases[0]?.localTags).toEqual(['flaky', 'bad grader'])
+    expect(decodedView.cases[0]?.localNote).toBe('Timeout spikes under lock')
+
+    const caseDetailTable = evalCaseDetailTable({
+      case: {
+        id: 'c-internal',
+        sourceCaseID: 'case-alpha',
+        compareKey: 'case-alpha',
+        name: 'Case Alpha',
+        localTags: ['flaky'],
+        localNote: 'Verify retry backoff',
+      },
+      runs: [
+        {
+          runID: 'run-ann-1',
+          evaluation: 'orca-bench',
+          name: 'baseline',
+          source: 'harbor',
+          caseID: 'c-internal',
+          observedTimestamp: 100n,
+          caseFound: true,
+          hasError: false,
+          toolCallCount: 1,
+          hasToolError: false,
+        },
+      ],
+      results: [],
+      grades: [],
+      steps: [],
+    })
+    const decodedCase = evalCaseDetail(ipcFrame(caseDetailTable))
+    expect(decodedCase.compareKey).toBe('case-alpha')
+    expect(decodedCase.localTags).toEqual(['flaky'])
+    expect(decodedCase.localNote).toBe('Verify retry backoff')
+    expect(decodedCase.casesByRunID.get('run-ann-1')?.compareKey).toBe(
+      'case-alpha'
+    )
+    expect(decodedCase.casesByRunID.get('run-ann-1')?.localTags).toEqual([
+      'flaky',
+    ])
+    expect(decodedCase.casesByRunID.get('run-ann-1')?.localNote).toBe(
+      'Verify retry backoff'
+    )
+  })
 })

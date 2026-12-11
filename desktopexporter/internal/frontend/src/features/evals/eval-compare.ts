@@ -39,6 +39,14 @@ import {
   type VisibleEvalStepNode,
 } from './eval-steps'
 import {
+  extractCaseStoredFacets,
+  extractUniformRunFacets,
+  groupSelectedStoredFacets,
+  matchesLocalAnnotationFilter,
+  matchesStoredFacetSelection,
+  type EvalStoredFacetPair,
+} from './eval-annotations'
+import {
   EMPTY_TEXT_CELL,
   buildTreeConnectorMeta,
   caseDisplayName,
@@ -340,6 +348,8 @@ export type EvalCompareRow = {
   readonly target: AttributeValue | null
   readonly metadata: AttributeValue | null
   readonly entriesByRunID: Map<string, EvalCompareCaseEntry>
+  readonly localTags: readonly string[]
+  readonly localNote: string | null
   readonly hasRegression: boolean
   readonly regressedRunIDs: readonly string[]
   readonly evaluatedRuns: number
@@ -434,6 +444,7 @@ export type EvalCompareTreeRow = {
   readonly stepKind: string | null
   readonly dot: EvalSemanticDot
   readonly customDotColor?: string
+  readonly localTags?: readonly string[]
   readonly hasError: boolean
   readonly toggleKey: string | null
   readonly subtreeCollapsed: boolean
@@ -947,9 +958,9 @@ function sharedPresentCaseAttribute(
 }
 
 export function compareCaseKey(
-  tc: Pick<EvalCase, 'id' | 'sourceCaseID'>
+  tc: Pick<EvalCase, 'id' | 'sourceCaseID' | 'compareKey'>
 ): string {
-  return tc.sourceCaseID?.trim() || tc.id
+  return tc.compareKey?.trim() || tc.sourceCaseID?.trim() || tc.id
 }
 
 type CompareRowCrossRunMetrics = {
@@ -1160,6 +1171,10 @@ export function buildEvalComparison(
         ? representative.metadata
         : null,
       entriesByRunID,
+      localTags:
+        (baseCase ? baseCase.localTags : representative.localTags) ?? [],
+      localNote:
+        (baseCase ? baseCase.localNote : representative.localNote) ?? null,
       hasRegression,
       regressedRunIDs,
       evaluatedRuns: crossRunMetrics.evaluatedRuns,
@@ -1630,6 +1645,68 @@ export function countCompareOutcomes(
     else if (category === 'all_passed') all_passed++
   }
   return { regressed, improved, all_failed, all_passed }
+}
+
+export type EvalCompareFilterCriteria = {
+  readonly outcomes: ReadonlySet<EvalCompareOutcomeCategory>
+  readonly localTags: readonly string[]
+  readonly hasNote: boolean
+  readonly untagged: boolean
+  readonly selectedStoredFacets: ReadonlySet<string>
+  readonly stepErrorCompareKeys: ReadonlySet<string> | null
+}
+
+export function filterEvalCompareRows(
+  model: EvalCompareModel,
+  criteria: EvalCompareFilterCriteria,
+  sourceRows: readonly EvalCompareRow[] = model.rows
+): EvalCompareRow[] {
+  const groupedStored = groupSelectedStoredFacets(criteria.selectedStoredFacets)
+  const runByID = new Map<string, EvalRunDetail>()
+  const uniformByRunID = new Map<string, readonly EvalStoredFacetPair[]>()
+  if (groupedStored.size > 0) {
+    for (const run of model.runs) {
+      runByID.set(run.id, run)
+      uniformByRunID.set(run.id, extractUniformRunFacets(run))
+    }
+  }
+
+  const out: EvalCompareRow[] = []
+  for (const row of sourceRows) {
+    if (criteria.outcomes.size > 0) {
+      const cat = compareCaseOutcomeCategory(row, model)
+      if (cat === null || !criteria.outcomes.has(cat)) continue
+    }
+    if (
+      !matchesLocalAnnotationFilter(row, {
+        tags: criteria.localTags,
+        hasNote: criteria.hasNote,
+        untagged: criteria.untagged,
+      })
+    ) {
+      continue
+    }
+    if (groupedStored.size > 0) {
+      const combinedPairs: EvalStoredFacetPair[] = []
+      for (const [runID, entry] of row.entriesByRunID.entries()) {
+        const pairs = extractCaseStoredFacets(
+          entry.evalCase.metadata,
+          runByID.get(runID)?.metadata ?? null,
+          uniformByRunID.get(runID) ?? []
+        )
+        for (const pair of pairs) combinedPairs.push(pair)
+      }
+      if (!matchesStoredFacetSelection(combinedPairs, groupedStored)) continue
+    }
+    if (
+      criteria.stepErrorCompareKeys !== null &&
+      !criteria.stepErrorCompareKeys.has(row.compareKey)
+    ) {
+      continue
+    }
+    out.push(row)
+  }
+  return out
 }
 
 export function compareCaseStatus(
@@ -2395,6 +2472,7 @@ export function buildEvalCompareTreeRows(
           : caseDot === 'pass'
             ? 'var(--eval-pass-color)'
             : 'var(--color-muted)',
+      localTags: row.localTags,
       hasError: caseDot === 'fail',
       toggleKey: directChildCount > 0 ? caseKey : null,
       subtreeCollapsed: isCollapsed,

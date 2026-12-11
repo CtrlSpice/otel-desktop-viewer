@@ -41,6 +41,13 @@
   import EvalStepsBubble, {
     type EvalStepsBubbleGroup,
   } from './EvalStepsBubble.svelte'
+  import EvalAnnotationRows from './EvalAnnotationRows.svelte'
+  import {
+    resolveCaseAnnotationTarget,
+    type EvalAnnotationDraftTarget,
+    type EvalAnnotationHandlers,
+    type EvalAnnotationTargetStatus,
+  } from '../eval-annotations'
   import {
     EVAL_COLOR_SCOPE,
     defaultEvalRunColor,
@@ -74,6 +81,7 @@
     focusedStep?: EvalFocusedStep | null
     matchedStepIDs?: ReadonlySet<string> | null
     hydratedStepPayloads?: ReadonlyMap<string, EvalStepDetail>
+    annotations?: EvalAnnotationHandlers
     onRequestStepDetail?: (runID: string, stepID: string) => void
     onConsumeStepJump?: (nonce: number) => void
     onUserSelectStep?: (step: EvalUserSelectedStep) => void
@@ -93,12 +101,32 @@
     focusedStep = null,
     matchedStepIDs = null,
     hydratedStepPayloads,
+    annotations,
     onRequestStepDetail,
     onConsumeStepJump,
     onUserSelectStep,
     onDisplayedStepChange,
     onRetry,
   }: Props = $props()
+
+  function resolveAnnotationStatus(
+    target: EvalAnnotationDraftTarget,
+    fallbackTags?: readonly string[],
+    fallbackNote?: string | null
+  ): EvalAnnotationTargetStatus {
+    if (annotations?.getState) {
+      return annotations.getState(target, fallbackTags, fallbackNote)
+    }
+    return {
+      tags: fallbackTags ?? [],
+      note: fallbackNote ?? null,
+      tagPending: false,
+      notePending: false,
+      tagError: null,
+      noteError: null,
+      noteSaved: false,
+    }
+  }
 
   // Retain the last valid compared case across refreshes so Copy and Download
   // always serialize the comparison currently shown in the pane.
@@ -438,12 +466,22 @@
   })
 
   const active = $derived(displayedState)
+  const compareAnnotationTarget = $derived(
+    active
+      ? resolveCaseAnnotationTarget(active.model.baseRun.dataset, {
+          id: active.row.caseID,
+          sourceCaseID: active.row.sourceCaseID,
+          compareKey: active.row.compareKey,
+        })
+      : null
+  )
   const hasCompareResultsBody = $derived(
     active
       ? active.model.graders.length > 0 ||
           erroredRuns.length > 0 ||
           outputEntries.length > 0 ||
-          targetEntries.length > 0
+          targetEntries.length > 0 ||
+          compareAnnotationTarget !== null
       : false
   )
   const hasCompareTopBody = $derived(
@@ -882,6 +920,40 @@
                     />
                   {/each}
                 </div>
+              </div>
+            {/if}
+
+            {#if compareAnnotationTarget && active}
+              {@const annState = resolveAnnotationStatus(
+                compareAnnotationTarget,
+                active.row.localTags,
+                active.row.localNote
+              )}
+              {@const runCount = active.model.runs.length}
+              <div class="eval-compare-details__section">
+                <table
+                  class="detail-fields w-full"
+                  aria-label="Local annotations"
+                >
+                  <tbody>
+                    <EvalAnnotationRows
+                      target={compareAnnotationTarget}
+                      tags={annState.tags}
+                      note={annState.note}
+                      tagQualifier={`local · across ${runCount} ${runCount === 1 ? 'run' : 'runs'}`}
+                      suggestions={annotations?.suggestions ?? []}
+                      tagPending={annState.tagPending}
+                      notePending={annState.notePending}
+                      tagError={annState.tagError}
+                      noteError={annState.noteError}
+                      noteSaved={annState.noteSaved}
+                      onAddTag={annotations?.onAddTag}
+                      onRemoveTag={annotations?.onRemoveTag}
+                      onSaveNote={annotations?.onSaveNote}
+                      onClearErrors={annotations?.onClearErrors}
+                    />
+                  </tbody>
+                </table>
               </div>
             {/if}
           </div>

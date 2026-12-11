@@ -1,4 +1,6 @@
 <script lang="ts">
+  import { HugeiconsIcon } from '@hugeicons/svelte'
+  import { Tag01Icon } from '@hugeicons/core-free-icons'
   import Checkbox from '@/components/shared/Checkbox.svelte'
   import SignalCard from '@/components/shared/Cards/SignalCard.svelte'
   import SignalDate from '@/components/shared/Cards/SignalDate.svelte'
@@ -13,6 +15,10 @@
     evalRunDisplayName,
   } from './eval-format'
   import { EVAL_COLOR_SCOPE, defaultEvalRunColor } from './eval-compare'
+  import {
+    hasNonEmptyLocalNote,
+    runSummaryHasLocalAnnotations,
+  } from './eval-annotations'
   import { themeSignal } from '@/state/theme.svelte'
   import './eval-steps.css'
 
@@ -59,7 +65,23 @@
   let durationParts = $derived(
     run.duration !== null ? formatDurationParts(run.duration) : null
   )
+  let hasAnnotations = $derived(runSummaryHasLocalAnnotations(run))
+  let annotationSummary = $derived.by(() => {
+    const parts: string[] = []
+    if ((run.localTags?.length ?? 0) > 0) {
+      parts.push(run.localTags!.join(', '))
+    } else if (hasNonEmptyLocalNote(run.localNote)) {
+      parts.push('note')
+    }
+    if ((run.taggedCaseCount ?? 0) > 0) {
+      parts.push(`[${run.taggedCaseCount!.toLocaleString()} tagged]`)
+    }
+    return parts.join(' ')
+  })
   let nonComparable = $derived(compareMode && !isBase && !comparable)
+  let hasMetaRow = $derived(
+    nonComparable || matchingCaseCount !== undefined || hasAnnotations
+  )
   let effectiveColor = $derived(
     runColor ?? defaultEvalRunColor(run.id, themeSignal.value)
   )
@@ -188,6 +210,32 @@
   </span>
 {/snippet}
 
+{#snippet cardMeta()}
+  <span class="eval-run-card__meta-row">
+    {#if nonComparable}
+      {@render nonComparableCue()}
+    {:else if matchingCaseCount !== undefined}
+      {@render matchingSummary()}
+    {/if}
+    {#if hasAnnotations && annotationSummary}
+      <span
+        class="eval-run-card__annotations"
+        aria-label={`Local annotations: ${annotationSummary}`}
+        title={annotationSummary}
+      >
+        <HugeiconsIcon
+          icon={Tag01Icon}
+          size={12}
+          strokeWidth={1.6}
+          class="shrink-0"
+          aria-hidden="true"
+        />
+        <span class="min-w-0 truncate">{annotationSummary}</span>
+      </span>
+    {/if}
+  </span>
+{/snippet}
+
 {#snippet setBaseAction()}
   <button
     type="button"
@@ -218,11 +266,7 @@
     trailingAction={compareMode && checked && !isBase && onSetBase
       ? setBaseAction
       : undefined}
-    meta={nonComparable
-      ? nonComparableCue
-      : matchingCaseCount !== undefined
-        ? matchingSummary
-        : undefined}
+    meta={hasMetaRow ? cardMeta : undefined}
     dateEnd={durationParts ? durationSummary : undefined}
     onclick={handleCardClick}
     onModifiedClick={handleModifiedCardClick}
@@ -366,6 +410,15 @@
 
   .eval-run-card__cue {
     @apply text-xs font-normal;
+    color: var(--color-subtle);
+  }
+
+  .eval-run-card__meta-row {
+    @apply flex min-w-0 flex-wrap items-center gap-x-2 gap-y-0.5;
+  }
+
+  .eval-run-card__annotations {
+    @apply inline-flex min-w-0 items-center gap-1 text-xs font-normal;
     color: var(--color-subtle);
   }
 

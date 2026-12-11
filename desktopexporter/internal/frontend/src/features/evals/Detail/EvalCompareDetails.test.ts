@@ -2154,4 +2154,94 @@ describe('EvalCompareDetails', () => {
 
     view.unmount()
   })
+
+  it('renders shared local tags across runs and editable note inside Results while excluding annotations from comparison JSON', async () => {
+    const baseRun = makeRun('run-base', 'gpt-5', [
+      makeCase({
+        id: 'base-case-1',
+        sourceCaseID: null,
+        compareKey: 'shared-case-key',
+        localTags: ['flaky'],
+        localNote: 'Shared compare note',
+      }),
+    ])
+    const targetRun = makeRun('run-target', 'claude-sonnet', [
+      makeCase({
+        id: 'target-case-1',
+        sourceCaseID: null,
+        compareKey: 'shared-case-key',
+        localTags: ['flaky'],
+        localNote: 'Shared compare note',
+      }),
+    ])
+    const model = buildEvalComparison(baseRun, [targetRun])
+    const row = model.rows[0]!
+    const runColors = new Map([
+      ['run-base', '#68a5d5'],
+      ['run-target', '#f0a65b'],
+    ])
+
+    const onAddTag = vi.fn(async () => true)
+    const onSaveNote = vi.fn(async () => true)
+
+    const view = renderWithContexts(EvalCompareDetails, {
+      model,
+      row,
+      runColors,
+      annotations: {
+        getState: () => ({
+          tags: ['flaky'],
+          note: 'Shared compare note',
+          tagPending: false,
+          notePending: false,
+          tagError: null,
+          noteError: null,
+          noteSaved: false,
+        }),
+        onAddTag,
+        onSaveNote,
+      },
+    })
+
+    const table = screen.getByRole('table', { name: 'Local annotations' })
+    expect(within(table).getByText('local · across 2 runs')).toBeVisible()
+    expect(within(table).getByText('flaky')).toBeVisible()
+
+    await fireEvent.click(
+      within(table).getByRole('button', { name: 'add tag' })
+    )
+    const tagInput = within(table).getByRole('textbox', {
+      name: 'Add local tag',
+    })
+    await fireEvent.input(tagInput, { target: { value: 'regression' } })
+    await fireEvent.keyDown(tagInput, { key: 'Enter' })
+    expect(onAddTag).toHaveBeenCalledWith(
+      {
+        scopeKind: 'case',
+        evaluation: 'orca-bench',
+        scopeKey: 'shared-case-key',
+      },
+      'regression'
+    )
+
+    const noteInput = within(table).getByRole('textbox', {
+      name: 'Local triage note',
+    })
+    await fireEvent.input(noteInput, { target: { value: 'Updated note' } })
+    await fireEvent.keyDown(noteInput, { key: 'Enter' })
+    expect(onSaveNote).toHaveBeenCalledWith(
+      {
+        scopeKind: 'case',
+        evaluation: 'orca-bench',
+        scopeKey: 'shared-case-key',
+      },
+      'Updated note'
+    )
+
+    const serialized = serializeEvalComparisonJSON(model, row)
+    expect(serialized).not.toContain('Shared compare note')
+    expect(serialized).not.toContain('flaky')
+
+    view.unmount()
+  })
 })

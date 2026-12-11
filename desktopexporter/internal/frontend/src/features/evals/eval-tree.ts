@@ -30,6 +30,13 @@ import {
   type EvalSemanticDot,
   type EvalSortDirection,
 } from './eval-format'
+import {
+  extractCaseStoredFacets,
+  extractUniformRunFacets,
+  groupSelectedStoredFacets,
+  matchesLocalAnnotationFilter,
+  matchesStoredFacetSelection,
+} from './eval-annotations'
 
 export type EvalGraderCell = {
   readonly dot: EvalSemanticDot
@@ -85,6 +92,7 @@ export type EvalTreeRow = {
   readonly qualifier: string
   readonly dot: EvalSemanticDot
   readonly customDotColor?: string
+  readonly localTags?: readonly string[]
   readonly hasError: boolean
   readonly toggleKey: string | null
   readonly subtreeCollapsed: boolean
@@ -422,6 +430,62 @@ export function isFailedTestCase(
   primaryHasPassRule = false
 ): boolean {
   return caseOutcomeDot(tc, primaryGraderName, primaryHasPassRule) === 'fail'
+}
+
+export type EvalRunFilterCriteria = {
+  readonly failedOnly: boolean
+  readonly primaryGrader: string | null
+  readonly primaryHasPassRule: boolean
+  readonly localTags: readonly string[]
+  readonly hasNote: boolean
+  readonly untagged: boolean
+  readonly selectedStoredFacets: ReadonlySet<string>
+  readonly stepErrorCaseIDs: ReadonlySet<string> | null
+}
+
+export function filterEvalRunCases(
+  run: EvalRunDetail,
+  cases: readonly EvalCase[],
+  criteria: EvalRunFilterCriteria
+): EvalCase[] {
+  const groupedStored = groupSelectedStoredFacets(criteria.selectedStoredFacets)
+  const uniformRunFacets =
+    groupedStored.size > 0 ? extractUniformRunFacets(run) : []
+
+  const out: EvalCase[] = []
+  for (const tc of cases) {
+    if (
+      criteria.failedOnly &&
+      !isFailedTestCase(tc, criteria.primaryGrader, criteria.primaryHasPassRule)
+    ) {
+      continue
+    }
+    if (
+      !matchesLocalAnnotationFilter(tc, {
+        tags: criteria.localTags,
+        hasNote: criteria.hasNote,
+        untagged: criteria.untagged,
+      })
+    ) {
+      continue
+    }
+    if (groupedStored.size > 0) {
+      const pairs = extractCaseStoredFacets(
+        tc.metadata,
+        run.metadata,
+        uniformRunFacets
+      )
+      if (!matchesStoredFacetSelection(pairs, groupedStored)) continue
+    }
+    if (
+      criteria.stepErrorCaseIDs !== null &&
+      !criteria.stepErrorCaseIDs.has(tc.id)
+    ) {
+      continue
+    }
+    out.push(tc)
+  }
+  return out
 }
 
 export function dotToTreeColor(
@@ -1200,6 +1264,7 @@ export function buildEvalTreeRows(
       qualifier: hasRepeats ? `×${tc.results.length}` : '',
       dot,
       customDotColor: undefined,
+      localTags: tc.localTags ?? [],
       hasError: dot === 'fail' || tc.hasError,
       toggleKey: directChildCount > 0 ? caseKey : null,
       subtreeCollapsed: isCollapsed,

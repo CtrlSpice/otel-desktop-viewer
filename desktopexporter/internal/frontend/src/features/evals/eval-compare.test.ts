@@ -21,6 +21,7 @@ import {
   defaultCompareSort,
   defaultEvalRunColor,
   evalComparisonDownloadFilename,
+  filterEvalCompareRows,
   formatCostDelta,
   formatCountDelta,
   formatDurationDelta,
@@ -33,6 +34,7 @@ import {
   swapCompareBase,
   uncheckCompareRun,
 } from './eval-compare'
+import { encodeStoredFacetKey } from './eval-annotations'
 
 function makeGrade(overrides: Partial<EvalGrade> = {}): EvalGrade {
   return {
@@ -2471,5 +2473,152 @@ describe('eval-compare pure comparison helpers', () => {
       baseRunID: 'run-a',
       targetRunIDs: [],
     })
+  })
+
+  it('preserves compareKey/local annotations in compare rows, filters by metadata across active runs, and excludes annotations from JSON export', () => {
+    const baseRun = makeRun({
+      id: 'run-base',
+      cases: [
+        makeCase({
+          id: 'base-uuid-1',
+          sourceCaseID: null,
+          compareKey: 'canonical-1',
+          name: 'Case One',
+          localTags: ['flaky'],
+          localNote: 'Shared triage note',
+          metadata: {
+            kind: 'map',
+            value: [
+              { key: 'difficulty', value: { kind: 'string', value: 'hard' } },
+            ],
+          },
+          results: [
+            makeResult({
+              id: 'rb1',
+              caseID: 'base-uuid-1',
+              grades: [
+                makeGrade({
+                  id: 'gb1',
+                  name: 'reward',
+                  passed: true,
+                  score: 1,
+                }),
+              ],
+            }),
+          ],
+        }),
+        makeCase({
+          id: 'base-uuid-2',
+          sourceCaseID: 'case-2',
+          compareKey: 'case-2',
+          name: 'Case Two',
+          localTags: [],
+          localNote: null,
+          results: [
+            makeResult({
+              id: 'rb2',
+              caseID: 'base-uuid-2',
+              grades: [
+                makeGrade({
+                  id: 'gb2',
+                  name: 'reward',
+                  passed: true,
+                  score: 1,
+                }),
+              ],
+            }),
+          ],
+        }),
+      ],
+    })
+    const targetRun = makeRun({
+      id: 'run-cand',
+      cases: [
+        makeCase({
+          id: 'cand-uuid-1',
+          sourceCaseID: null,
+          compareKey: 'canonical-1',
+          name: 'Case One',
+          localTags: ['flaky'],
+          localNote: 'Shared triage note',
+          metadata: {
+            kind: 'map',
+            value: [
+              { key: 'category', value: { kind: 'string', value: 'locks' } },
+            ],
+          },
+          results: [
+            makeResult({
+              id: 'rc1',
+              caseID: 'cand-uuid-1',
+              grades: [
+                makeGrade({
+                  id: 'gc1',
+                  name: 'reward',
+                  passed: false,
+                  score: 0,
+                }),
+              ],
+            }),
+          ],
+        }),
+        makeCase({
+          id: 'cand-uuid-2',
+          sourceCaseID: 'case-2',
+          compareKey: 'case-2',
+          name: 'Case Two',
+          localTags: [],
+          localNote: null,
+          results: [
+            makeResult({
+              id: 'rc2',
+              caseID: 'cand-uuid-2',
+              grades: [
+                makeGrade({
+                  id: 'gc2',
+                  name: 'reward',
+                  passed: true,
+                  score: 1,
+                }),
+              ],
+            }),
+          ],
+        }),
+      ],
+    })
+
+    expect(compareCaseKey(baseRun.cases[0]!)).toBe('canonical-1')
+    const model = buildEvalComparison(baseRun, [targetRun])
+    expect(model.rows[0]?.compareKey).toBe('canonical-1')
+    expect(model.rows[0]?.localTags).toEqual(['flaky'])
+    expect(model.rows[0]?.localNote).toBe('Shared triage note')
+
+    // Base carries difficulty:hard, candidate carries category:locks -> AND across both runs' entries matches row 1.
+    const filtered = filterEvalCompareRows(model, {
+      outcomes: new Set(['regressed']),
+      localTags: ['flaky'],
+      hasNote: false,
+      untagged: false,
+      selectedStoredFacets: new Set([
+        encodeStoredFacetKey('difficulty', 'hard'),
+        encodeStoredFacetKey('category', 'locks'),
+      ]),
+      stepErrorCompareKeys: null,
+    })
+    expect(filtered.map(r => r.compareKey)).toEqual(['canonical-1'])
+
+    const treeRows = buildEvalCompareTreeRows(
+      model,
+      filtered,
+      new Set(['case:base-uuid-1']),
+      new Set(),
+      new Map()
+    )
+    expect(treeRows[0]?.localTags).toEqual(['flaky'])
+
+    const exported = serializeEvalComparisonJSON(model, model.rows[0]!)
+    expect(exported).not.toContain('"localTags"')
+    expect(exported).not.toContain('"localNote"')
+    expect(exported).not.toContain('Shared triage note')
   })
 })

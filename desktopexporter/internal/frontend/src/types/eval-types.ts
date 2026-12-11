@@ -87,6 +87,7 @@ export type EvalResult = {
 export type EvalCase = {
   readonly id: string
   readonly sourceCaseID: string | null
+  readonly compareKey?: string
   readonly ordinal: number | null
   readonly name: string | null
   readonly matched?: boolean
@@ -98,6 +99,8 @@ export type EvalCase = {
   readonly hasError: boolean
   readonly toolCallCount: number
   readonly hasToolError: boolean
+  readonly localTags?: readonly string[]
+  readonly localNote?: string | null
   readonly results: readonly EvalResult[]
 }
 
@@ -156,6 +159,10 @@ export type EvalRunSummary = {
   readonly toolCallCount: number
   readonly hasToolError: boolean
   readonly primaryMetric: EvalPrimaryMetric | null
+  readonly localTags?: readonly string[]
+  readonly localNote?: string | null
+  readonly taggedCaseCount?: number
+  readonly availableLocalTags?: readonly EvalTagFacet[]
 }
 
 export type EvalOverviewSummary = {
@@ -248,6 +255,8 @@ export type EvalRunDetail = EvalRunSummary & {
   readonly graders: readonly string[]
   readonly comparableRunIDs: readonly string[]
   readonly cases: readonly EvalCase[]
+  readonly storedFacets?: readonly EvalStoredFacet[]
+  readonly localTagFacets?: readonly EvalTagFacet[]
 }
 
 export type EvalCaseRunInfo = {
@@ -281,11 +290,14 @@ export type EvalCaseRunInfo = {
 export type EvalCaseDetail = {
   readonly caseID: string
   readonly sourceCaseID: string | null
+  readonly compareKey?: string
   readonly ordinal: number | null
   readonly name: string | null
   readonly input: AttributeValue | null
   readonly target: AttributeValue | null
   readonly metadata: AttributeValue | null
+  readonly localTags?: readonly string[]
+  readonly localNote?: string | null
   readonly runs: readonly EvalCaseRunInfo[]
   readonly casesByRunID: ReadonlyMap<string, EvalCase>
 }
@@ -391,4 +403,53 @@ export type EvalStepErrorFacetsOptions = {
   readonly startTime?: bigint | null
   readonly endTime?: bigint | null
   readonly limit?: number
+}
+
+export type EvalAnnotationScope = 'experiment' | 'case'
+
+export type EvalTagFacet = {
+  readonly tag: string
+  readonly count: number
+}
+
+export type EvalStoredFacet = {
+  readonly key: string
+  readonly value: string
+  readonly count: number
+}
+
+export type EvalAnnotationTarget = {
+  readonly scopeKind: EvalAnnotationScope
+  readonly evaluation: string
+  readonly scopeKey: string
+}
+
+export type EvalTagMutationParams = EvalAnnotationTarget & {
+  readonly tag: string
+}
+
+export type EvalNoteMutationParams = EvalAnnotationTarget & {
+  readonly note: string
+}
+
+export type EvalTagMutationResult = EvalAnnotationTarget & {
+  readonly tag?: string
+  readonly tags: readonly string[]
+  readonly updatedAt: number
+}
+
+export type EvalNoteMutationResult = EvalAnnotationTarget & {
+  readonly note: string
+  readonly updatedAt: number
+}
+
+export type EvalTagSummary = {
+  readonly tag: string
+  readonly scopeKind: EvalAnnotationScope
+  readonly count: number
+  readonly lastUsedAt: number
+}
+
+export type EvalTagListResult = {
+  readonly tags: readonly EvalTagSummary[]
 }

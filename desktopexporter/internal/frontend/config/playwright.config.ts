@@ -8,6 +8,7 @@ const evalsBuildSpecs = [
   '**/workspace-shell.spec.ts',
   '**/evals-overview-and-compare.spec.ts',
   '**/evals-step-error-filters.spec.ts',
+  '**/evals-annotations-and-filters.spec.ts',
 ]
 
 export default defineConfig({

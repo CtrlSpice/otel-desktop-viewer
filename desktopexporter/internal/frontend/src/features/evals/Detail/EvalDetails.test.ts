@@ -2990,4 +2990,258 @@ describe('EvalDetails component', () => {
       offsetHeightSpy.mockRestore()
     }
   })
+
+  it('supports keyboard tagging, noteDraftDirty protection across SSE updates, canonical export exclusion, and experiment-scope run summaries', async () => {
+    const run = makeDetailRun()
+    const annotatedRun: EvalRunDetail = {
+      ...run,
+      cases: [
+        {
+          ...run.cases[0]!,
+          localTags: ['flaky'],
+          localNote: 'Initial server note',
+        },
+        run.cases[1]!,
+      ],
+    }
+    let currentTags = ['flaky']
+    let currentNote: string | null = 'Initial server note'
+    let tagErr: string | null = null
+    let noteErr: string | null = null
+    let savedFlag = false
+
+    const onAddTag = vi.fn(async (_target, tag: string) => {
+      currentTags = [...currentTags, tag]
+      return true
+    })
+    const onRemoveTag = vi.fn(async (_target, tag: string) => {
+      currentTags = currentTags.filter(t => t !== tag)
+      return true
+    })
+    const onSaveNote = vi.fn(async (_target, note: string) => {
+      currentNote = note || null
+      savedFlag = true
+      return true
+    })
+
+    const selection = resolveEvalSelection(annotatedRun, 'case:case-1')!
+    const annotations = {
+      getState: () => ({
+        tags: currentTags,
+        note: currentNote,
+        tagPending: false,
+        notePending: false,
+        tagError: tagErr,
+        noteError: noteErr,
+        noteSaved: savedFlag,
+      }),
+      suggestions: [
+        { tag: 'bad grader', count: 5 },
+        { tag: 'follow up', count: 3 },
+      ],
+      onAddTag,
+      onRemoveTag,
+      onSaveNote,
+    }
+
+    const view = renderWithContexts(EvalDetails, {
+      selection,
+      run: annotatedRun,
+      loading: false,
+      annotations,
+    })
+
+    const annotationsTable = screen.getByRole('table', {
+      name: 'Local annotations',
+    })
+    expect(within(annotationsTable).getByText('flaky')).toBeVisible()
+    const noteInput = within(annotationsTable).getByRole('textbox', {
+      name: 'Local triage note',
+    }) as HTMLTextAreaElement
+    expect(noteInput.value).toBe('Initial server note')
+
+    // Canonical Copy payload excludes mutable local tags and notes.
+    expect(serializeEvalSelectionJSON(selection)).not.toContain('flaky')
+    expect(serializeEvalSelectionJSON(selection)).not.toContain(
+      'Initial server note'
+    )
+
+    // Keyboard tagging: open composer, add tag with Enter, pick suggestion, remove with Backspace, close with Escape.
+    await fireEvent.click(
+      within(annotationsTable).getByRole('button', { name: 'add tag' })
+    )
+    const tagInput = within(annotationsTable).getByRole('textbox', {
+      name: 'Add local tag',
+    }) as HTMLInputElement
+    await fireEvent.input(tagInput, { target: { value: ' Retry  Spike ' } })
+    await fireEvent.keyDown(tagInput, { key: 'Enter' })
+    expect(onAddTag).toHaveBeenCalledWith(
+      {
+        scopeKind: 'case',
+        evaluation: 'orca-bench-rca',
+        scopeKey: 'checkout-500',
+      },
+      'retry spike'
+    )
+
+    await view.rerender({
+      component: EvalDetails,
+      componentProps: {
+        selection,
+        run: annotatedRun,
+        loading: false,
+        annotations: { ...annotations },
+      },
+    })
+
+    await fireEvent.keyDown(tagInput, { key: 'ArrowDown' })
+    await fireEvent.keyDown(tagInput, { key: 'Enter' })
+    expect(onAddTag).toHaveBeenLastCalledWith(
+      {
+        scopeKind: 'case',
+        evaluation: 'orca-bench-rca',
+        scopeKey: 'checkout-500',
+      },
+      'bad grader'
+    )
+
+    await view.rerender({
+      component: EvalDetails,
+      componentProps: {
+        selection,
+        run: annotatedRun,
+        loading: false,
+        annotations: { ...annotations },
+      },
+    })
+
+    // Empty input + Backspace removes last tag.
+    expect(tagInput.value).toBe('')
+    await fireEvent.keyDown(tagInput, { key: 'Backspace' })
+    expect(onRemoveTag).toHaveBeenCalledWith(
+      {
+        scopeKind: 'case',
+        evaluation: 'orca-bench-rca',
+        scopeKey: 'checkout-500',
+      },
+      'bad grader'
+    )
+
+    await fireEvent.keyDown(tagInput, { key: 'Escape' })
+    expect(
+      within(annotationsTable).queryByRole('textbox', { name: 'Add local tag' })
+    ).toBeNull()
+
+    // noteDraftDirty preserves in-progress note typing when SSE/rerender pushes new server props.
+    await fireEvent.input(noteInput, {
+      target: { value: 'Drafting investigation note...' },
+    })
+    currentNote = 'Server background update'
+    await view.rerender({
+      component: EvalDetails,
+      componentProps: {
+        selection: {
+          ...selection,
+          evalCase: {
+            ...selection.evalCase,
+            localNote: 'Server background update',
+          },
+        },
+        run: annotatedRun,
+        loading: false,
+        annotations: { ...annotations },
+      },
+    })
+    expect(noteInput.value).toBe('Drafting investigation note...')
+
+    // Enter commits note and clears empty notes to delete.
+    await fireEvent.keyDown(noteInput, { key: 'Enter' })
+    expect(onSaveNote).toHaveBeenCalledWith(
+      {
+        scopeKind: 'case',
+        evaluation: 'orca-bench-rca',
+        scopeKey: 'checkout-500',
+      },
+      'Drafting investigation note...'
+    )
+    await view.rerender({
+      component: EvalDetails,
+      componentProps: {
+        selection,
+        run: annotatedRun,
+        loading: false,
+        annotations: { ...annotations },
+      },
+    })
+    await waitFor(() => {
+      expect(within(annotationsTable).getByText('saved')).toBeVisible()
+    })
+
+    await fireEvent.input(noteInput, { target: { value: '   ' } })
+    await fireEvent.blur(noteInput)
+    expect(onSaveNote).toHaveBeenLastCalledWith(
+      {
+        scopeKind: 'case',
+        evaluation: 'orca-bench-rca',
+        scopeKey: 'checkout-500',
+      },
+      ''
+    )
+
+    // FieldErrorMessage surfaces server validation error.
+    noteErr = 'Notes must be 2000 characters or fewer.'
+    await view.rerender({
+      component: EvalDetails,
+      componentProps: {
+        selection,
+        run: annotatedRun,
+        loading: false,
+        annotations: { ...annotations },
+      },
+    })
+    expect(within(annotationsTable).getByRole('alert')).toHaveTextContent(
+      'Notes must be 2000 characters or fewer.'
+    )
+
+    // Summary-only run (selection === null, run !== null) binds experiment scope.
+    const expOnlyRun: EvalRunDetail = {
+      ...annotatedRun,
+      id: 'run-summary-only',
+      name: 'summary-only',
+      cases: [],
+      localTags: ['baseline'],
+      localNote: 'Run summary note',
+    }
+    const expAddTag = vi.fn(async () => true)
+    await view.rerender({
+      component: EvalDetails,
+      componentProps: {
+        selection: null,
+        run: expOnlyRun,
+        loading: false,
+        annotations: {
+          getState: () => ({
+            tags: ['baseline'],
+            note: 'Run summary note',
+            tagPending: false,
+            notePending: false,
+            tagError: null,
+            noteError: null,
+            noteSaved: false,
+          }),
+          onAddTag: expAddTag,
+        },
+      },
+    })
+    await fireEvent.click(screen.getByRole('button', { name: 'add tag' }))
+    const expTagInput = screen.getByRole('textbox', { name: 'Add local tag' })
+    await fireEvent.input(expTagInput, { target: { value: 'candidate' } })
+    await fireEvent.keyDown(expTagInput, { key: 'Enter' })
+    expect(expAddTag).toHaveBeenCalledWith(
+      { scopeKind: 'experiment', evaluation: '', scopeKey: 'run-summary-only' },
+      'candidate'
+    )
+
+    view.unmount()
+  })
 })

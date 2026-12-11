@@ -7,6 +7,7 @@
     FilterIcon,
     GitCompareIcon,
     HelpCircleIcon,
+    Tag01Icon,
     UnfoldLessIcon,
     UnfoldMoreIcon,
   } from '@hugeicons/core-free-icons'
@@ -75,6 +76,7 @@
     defaultEvalRunColor,
     expandableCompareCaseKeys,
     expandableCompareStepKeys,
+    filterEvalCompareRows,
     parseCompareRowID,
     sortEvalCompareTreeCases,
     type EvalCompareCaseEntry,
@@ -83,6 +85,11 @@
     type EvalCompareSort,
     type EvalCompareTreeRow,
   } from './eval-compare'
+  import {
+    collectCompareStoredFacets,
+    collectLocalAnnotationFacets,
+  } from './eval-annotations'
+  import EvalTreeFilterSections from './EvalTreeFilterSections.svelte'
 
   const OUTCOME_OPTIONS: readonly {
     readonly id: EvalCompareOutcomeCategory
@@ -199,10 +206,15 @@
   const expandedStepRunKeys = new SvelteSet<string>()
   const collapsedStepKeys = new SvelteSet<string>()
   const selectedOutcomes = new SvelteSet<EvalCompareOutcomeCategory>()
+  const selectedLocalTags = new SvelteSet<string>()
+  let filterHasNote = $state(false)
+  let filterUntagged = $state(false)
+  const selectedStoredFacets = new SvelteSet<string>()
   const selectedToolKeys = new SvelteSet<string>()
   const selectedPatternKeys = new SvelteSet<string>()
   let toolSearch = $state('')
   let patternSearch = $state('')
+  let filterOpenNonce = $state(0)
   const localDisabledDefaultColumnIDs = new SvelteSet<string>()
   const localEnabledOptionalColumnIDs = new SvelteSet<string>()
   let disabledDefaultColumnIDs = $derived(
@@ -299,6 +311,18 @@
   let stepErrorActive = $derived(hasActiveStepErrorFilter(stepErrorSelection))
 
   let outcomeCounts = $derived(countCompareOutcomes(model, searchMatchedRows))
+  let localAnnotationFacets = $derived(
+    collectLocalAnnotationFacets(searchMatchedRows)
+  )
+  let storedAnnotationFacets = $derived(
+    collectCompareStoredFacets(searchMatchedRows, model.runs)
+  )
+  let hasExtraCompareFilters = $derived(
+    selectedLocalTags.size > 0 ||
+      filterHasNote ||
+      filterUntagged ||
+      selectedStoredFacets.size > 0
+  )
 
   function filterModelRowsFor(
     outcomes: ReadonlySet<EvalCompareOutcomeCategory>,
@@ -308,17 +332,18 @@
       stepErrorFacets?.matches ?? [],
       selection
     )
-    if (outcomes.size === 0 && matchedKeys === null) return searchMatchedRows
-    return searchMatchedRows.filter(row => {
-      if (outcomes.size > 0) {
-        const cat = compareCaseOutcomeCategory(row, model)
-        if (cat === null || !outcomes.has(cat)) return false
-      }
-      if (matchedKeys !== null) {
-        if (!matchedKeys.has(row.compareKey || row.caseID)) return false
-      }
-      return true
-    })
+    return filterEvalCompareRows(
+      model,
+      {
+        outcomes,
+        localTags: [...selectedLocalTags],
+        hasNote: filterHasNote,
+        untagged: filterUntagged,
+        selectedStoredFacets: new Set(selectedStoredFacets),
+        stepErrorCompareKeys: matchedKeys,
+      },
+      searchMatchedRows
+    )
   }
 
   let filteredModelRows = $derived(
@@ -411,6 +436,10 @@
       expandedStepRunKeys.clear()
       collapsedStepKeys.clear()
       selectedOutcomes.clear()
+      selectedLocalTags.clear()
+      filterHasNote = false
+      filterUntagged = false
+      selectedStoredFacets.clear()
       selectedToolKeys.clear()
       selectedPatternKeys.clear()
       toolSearch = ''
@@ -670,6 +699,29 @@
     syncCompareFilterSelection()
   }
 
+  function toggleLocalTagFilter(tag: string) {
+    if (selectedLocalTags.has(tag)) selectedLocalTags.delete(tag)
+    else selectedLocalTags.add(tag)
+    syncCompareFilterSelection()
+  }
+
+  function toggleHasNoteFilter() {
+    filterHasNote = !filterHasNote
+    syncCompareFilterSelection()
+  }
+
+  function toggleUntaggedFilter() {
+    filterUntagged = !filterUntagged
+    syncCompareFilterSelection()
+  }
+
+  function toggleStoredFacetFilter(encodedKey: string) {
+    if (selectedStoredFacets.has(encodedKey))
+      selectedStoredFacets.delete(encodedKey)
+    else selectedStoredFacets.add(encodedKey)
+    syncCompareFilterSelection()
+  }
+
   function toggleToolFilter(key: string) {
     if (selectedToolKeys.has(key)) selectedToolKeys.delete(key)
     else selectedToolKeys.add(key)
@@ -684,6 +736,10 @@
 
   function clearCompareFilters(close: () => void) {
     selectedOutcomes.clear()
+    selectedLocalTags.clear()
+    filterHasNote = false
+    filterUntagged = false
+    selectedStoredFacets.clear()
     selectedToolKeys.clear()
     selectedPatternKeys.clear()
     onFilterFocus?.(null)
@@ -963,6 +1019,10 @@
       {#if targetRuns.length > 0}
         {@const activeFilterCount =
           selectedOutcomes.size +
+          selectedLocalTags.size +
+          (filterHasNote ? 1 : 0) +
+          (filterUntagged ? 1 : 0) +
+          selectedStoredFacets.size +
           selectedToolKeys.size +
           selectedPatternKeys.size}
         <FilterPopover
@@ -977,6 +1037,7 @@
             if (open) {
               toolSearch = ''
               patternSearch = ''
+              filterOpenNonce++
             }
           }}
         >
@@ -1017,6 +1078,24 @@
               {/each}
             </div>
           </FieldGroup>
+
+          <EvalTreeFilterSections
+            localFacets={localAnnotationFacets}
+            storedFacets={storedAnnotationFacets}
+            {selectedLocalTags}
+            {filterHasNote}
+            {filterUntagged}
+            {selectedStoredFacets}
+            resetNonce={filterOpenNonce}
+            onToggleLocalTag={toggleLocalTagFilter}
+            onToggleHasNote={toggleHasNoteFilter}
+            onToggleUntagged={toggleUntaggedFilter}
+            onToggleStoredFacet={toggleStoredFacetFilter}
+          />
+
+          {#if stepErrorFacetsError || toolFacets.length > 0 || errorPatternFacets.length > 0}
+            <span class="separator" aria-hidden="true"></span>
+          {/if}
 
           {#if stepErrorFacetsError}
             <div
@@ -1476,6 +1555,22 @@
                       {row.qualifier}
                     </span>
                   {/if}
+                  {#if row.kind === 'case' && (row.localTags?.length ?? 0) > 0}
+                    <span
+                      class="eval-tree-local-tags"
+                      aria-label={`Local tags: ${row.localTags!.join(', ')}`}
+                      title={row.localTags!.join(', ')}
+                    >
+                      <HugeiconsIcon
+                        icon={Tag01Icon}
+                        size={12}
+                        strokeWidth={1.6}
+                        class="shrink-0"
+                        aria-hidden="true"
+                      />
+                      <span class="truncate">{row.localTags!.join(', ')}</span>
+                    </span>
+                  {/if}
                   {#if row.traceRef !== null}
                     <span class="ml-1 inline-flex shrink-0 items-center">
                       <StepTraceLink
@@ -1596,7 +1691,9 @@
             >
               {hasActiveSearch && searchMatchedRows.length === 0
                 ? 'No test cases match the current search.'
-                : selectedOutcomes.size > 0 && !stepErrorActive
+                : selectedOutcomes.size > 0 &&
+                    !stepErrorActive &&
+                    !hasExtraCompareFilters
                   ? 'No test cases match the selected outcomes.'
                   : 'No test cases match the current filter.'}
             </td>
@@ -1822,6 +1919,12 @@
 
   .filter-hint {
     @apply my-2 px-2 text-sm;
+    color: var(--color-subtle);
+  }
+
+  .eval-tree-local-tags {
+    @apply ml-2 inline-flex min-w-0 max-w-44 shrink items-center gap-1 font-normal;
+    font-size: var(--text-sm);
     color: var(--color-subtle);
   }
 </style>

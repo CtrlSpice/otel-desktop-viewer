@@ -52,6 +52,7 @@ import {
   defaultEvalTreeSort,
   evalTreeRowDotColor,
   expandableTreeKeys,
+  filterEvalRunCases,
   graderHasPassRule,
   isFailedTestCase,
   parseEvalToggleKey,
@@ -59,6 +60,13 @@ import {
   resolveTreeRowKeyAction,
   sortEvalCases,
 } from './eval-tree'
+import {
+  collectLocalAnnotationFacets,
+  collectRunStoredFacets,
+  encodeStoredFacetKey,
+  normalizeEvalNoteDraft,
+  normalizeEvalTagDraft,
+} from './eval-annotations'
 import { resolveEvalSelection } from './Detail/eval-details'
 
 function makeGrade(overrides: Partial<EvalGrade> = {}): EvalGrade {
@@ -2044,5 +2052,225 @@ describe('eval-tree safety, disambiguation, and colon-encoded keys', () => {
       valueText: '0.38',
       qualifier: '',
     })
+  })
+
+  it('normalizes annotation drafts, collects local/stored facets, and filters cases with OR-within-group and AND-across-group semantics', () => {
+    expect(normalizeEvalTagDraft('  Flaky  Check  ')).toEqual({
+      ok: true,
+      tag: 'flaky check',
+    })
+    expect(normalizeEvalTagDraft('   ')).toEqual({
+      ok: false,
+      message: 'Enter a tag.',
+    })
+    expect(normalizeEvalTagDraft('bad\u0007tag')).toEqual({
+      ok: false,
+      message: 'Tags cannot contain control characters.',
+    })
+    expect(normalizeEvalTagDraft('a'.repeat(49))).toEqual({
+      ok: false,
+      message: 'Tags must be 48 characters or fewer.',
+    })
+    expect(normalizeEvalNoteDraft('  trimmed note  ')).toEqual({
+      ok: true,
+      note: 'trimmed note',
+    })
+    expect(normalizeEvalNoteDraft('x'.repeat(2001))).toEqual({
+      ok: false,
+      message: 'Notes must be 2000 characters or fewer.',
+    })
+
+    const unannotated = [makeCase({ id: 'c1' }), makeCase({ id: 'c2' })]
+    expect(collectLocalAnnotationFacets(unannotated)).toEqual({
+      hasAnyAnnotations: false,
+      tags: [],
+      hasNoteCount: 0,
+      untaggedCount: 2,
+    })
+
+    const cases: EvalCase[] = [
+      makeCase({
+        id: 'c1',
+        localTags: ['flaky', 'network'],
+        localNote: 'Retried twice on DNS timeout',
+        metadata: {
+          kind: 'map',
+          value: [
+            {
+              key: 'difficulty',
+              value: { kind: 'string', value: 'hard' },
+            },
+            {
+              key: 'task_metadata',
+              value: {
+                kind: 'map',
+                value: [
+                  {
+                    key: 'orca_category',
+                    value: { kind: 'string', value: 'concurrency' },
+                  },
+                  {
+                    key: 'tags',
+                    value: {
+                      kind: 'array',
+                      value: [{ kind: 'string', value: 'multi-file' }],
+                    },
+                  },
+                ],
+              },
+            },
+          ],
+        },
+        results: [
+          makeResult({
+            id: 'r1',
+            caseID: 'c1',
+            grades: [
+              makeGrade({ id: 'g1', name: 'reward', passed: false, score: 0 }),
+            ],
+          }),
+        ],
+      }),
+      makeCase({
+        id: 'c2',
+        localTags: ['bad grader'],
+        localNote: null,
+        metadata: {
+          kind: 'map',
+          value: [
+            {
+              key: 'difficulty',
+              value: { kind: 'string', value: 'medium' },
+            },
+            {
+              key: 'category',
+              value: { kind: 'string', value: 'concurrency' },
+            },
+          ],
+        },
+        results: [
+          makeResult({
+            id: 'r2',
+            caseID: 'c2',
+            grades: [
+              makeGrade({ id: 'g2', name: 'reward', passed: false, score: 0 }),
+            ],
+          }),
+        ],
+      }),
+      makeCase({
+        id: 'c3',
+        localTags: [],
+        localNote: 'Note without tags',
+        metadata: {
+          kind: 'map',
+          value: [
+            {
+              key: 'difficulty',
+              value: { kind: 'string', value: 'hard' },
+            },
+            {
+              key: 'category',
+              value: { kind: 'string', value: 'routing' },
+            },
+          ],
+        },
+        results: [
+          makeResult({
+            id: 'r3',
+            caseID: 'c3',
+            grades: [
+              makeGrade({ id: 'g3', name: 'reward', passed: true, score: 1 }),
+            ],
+          }),
+        ],
+      }),
+    ]
+
+    const run: EvalRunDetail = {
+      ...makeSummary({
+        id: 'run-filter',
+        caseCount: cases.length,
+        passedCount: 1,
+        failedCount: 2,
+      }),
+      traceID: null,
+      spanID: null,
+      config: null,
+      metadata: {
+        kind: 'map',
+        value: [{ key: 'domain', value: { kind: 'string', value: 'sre' } }],
+      },
+      graders: ['reward'],
+      comparableRunIDs: [],
+      cases,
+    }
+
+    const localFacets = collectLocalAnnotationFacets(cases)
+    expect(localFacets.hasAnyAnnotations).toBe(true)
+    expect(localFacets.hasNoteCount).toBe(2)
+    expect(localFacets.untaggedCount).toBe(1)
+    expect(localFacets.tags[0]).toEqual({ tag: 'bad grader', count: 1 })
+
+    const storedFacets = collectRunStoredFacets(run)
+    expect(storedFacets).toEqual(
+      expect.arrayContaining([
+        { key: 'category', value: 'concurrency', count: 2 },
+        { key: 'category', value: 'routing', count: 1 },
+        { key: 'difficulty', value: 'hard', count: 2 },
+        { key: 'difficulty', value: 'medium', count: 1 },
+        { key: 'domain', value: 'sre', count: 3 },
+        { key: 'tags', value: 'multi-file', count: 1 },
+      ])
+    )
+
+    // Local tags group uses OR (flaky OR untagged -> c1, c3).
+    const localOrMatched = filterEvalRunCases(run, cases, {
+      failedOnly: false,
+      primaryGrader: 'reward',
+      primaryHasPassRule: true,
+      localTags: ['flaky'],
+      hasNote: false,
+      untagged: true,
+      selectedStoredFacets: new Set(),
+      stepErrorCaseIDs: null,
+    })
+    expect(localOrMatched.map(c => c.id)).toEqual(['c1', 'c3'])
+
+    // Stored metadata facets OR within key (hard OR medium) and AND across keys (AND concurrency).
+    const metadataMatched = filterEvalRunCases(run, cases, {
+      failedOnly: false,
+      primaryGrader: 'reward',
+      primaryHasPassRule: true,
+      localTags: [],
+      hasNote: false,
+      untagged: false,
+      selectedStoredFacets: new Set([
+        encodeStoredFacetKey('difficulty', 'hard'),
+        encodeStoredFacetKey('difficulty', 'medium'),
+        encodeStoredFacetKey('category', 'concurrency'),
+      ]),
+      stepErrorCaseIDs: null,
+    })
+    expect(metadataMatched.map(c => c.id)).toEqual(['c1', 'c2'])
+
+    // Cross-group AND: failedOnly AND hasNote AND difficulty:hard -> c1 only.
+    const combinedMatched = filterEvalRunCases(run, cases, {
+      failedOnly: true,
+      primaryGrader: 'reward',
+      primaryHasPassRule: true,
+      localTags: [],
+      hasNote: true,
+      untagged: false,
+      selectedStoredFacets: new Set([
+        encodeStoredFacetKey('difficulty', 'hard'),
+      ]),
+      stepErrorCaseIDs: null,
+    })
+    expect(combinedMatched.map(c => c.id)).toEqual(['c1'])
+
+    const treeRows = buildEvalTreeRows(run, cases, new Set())
+    expect(treeRows[0]?.kind).toBe('case')
+    expect(treeRows[0]?.localTags).toEqual(['flaky', 'network'])
   })
 })

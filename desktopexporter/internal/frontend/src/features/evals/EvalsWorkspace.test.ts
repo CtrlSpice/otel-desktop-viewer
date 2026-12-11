@@ -5,6 +5,7 @@ import EvalsWorkspace from './EvalsWorkspace.svelte'
 import EvalRunCard from './EvalRunCard.svelte'
 import EvalRunTree from './EvalRunTree.svelte'
 import { renderWithContexts, setTestUrl } from '@/test/render-helpers'
+import { JsonRpcError } from '@/services/service-error'
 import { graphColorOverrides } from '@/state/graph-color-overrides.svelte'
 import { clearEvalTelemetryCache } from './eval-telemetry-links'
 import { EVAL_COLOR_SCOPE } from './eval-compare'
@@ -28,6 +29,10 @@ const {
   getEvalDatasetOverview,
   getEvalDatasetCaseOutcomes,
   getEvalStepErrorFacets,
+  addEvalTag,
+  removeEvalTag,
+  setEvalNote,
+  listEvalTags,
   deleteEvalRun,
   getEvalAttributeDefinitions,
   getTraceSummary,
@@ -42,6 +47,10 @@ const {
   getEvalDatasetOverview: vi.fn(),
   getEvalDatasetCaseOutcomes: vi.fn(),
   getEvalStepErrorFacets: vi.fn(),
+  addEvalTag: vi.fn(),
+  removeEvalTag: vi.fn(),
+  setEvalNote: vi.fn(),
+  listEvalTags: vi.fn(),
   deleteEvalRun: vi.fn(),
   getEvalAttributeDefinitions: vi.fn(),
   getTraceSummary: vi.fn(),
@@ -64,6 +73,10 @@ vi.mock('@/services/telemetry-service', async importOriginal => {
       getEvalDatasetOverview,
       getEvalDatasetCaseOutcomes,
       getEvalStepErrorFacets,
+      addEvalTag,
+      removeEvalTag,
+      setEvalNote,
+      listEvalTags,
       deleteEvalRun,
       getEvalAttributeDefinitions,
       getTraceSummary,
@@ -678,6 +691,28 @@ beforeEach(() => {
   getEvalDatasetOverview.mockReset()
   getEvalDatasetCaseOutcomes.mockReset()
   getEvalStepErrorFacets.mockReset().mockResolvedValue(EMPTY_STEP_ERROR_FACETS)
+  addEvalTag.mockReset().mockResolvedValue({
+    scopeKind: 'case',
+    evaluation: '',
+    scopeKey: '',
+    tags: [],
+    updatedAt: 1,
+  })
+  removeEvalTag.mockReset().mockResolvedValue({
+    scopeKind: 'case',
+    evaluation: '',
+    scopeKey: '',
+    tags: [],
+    updatedAt: 1,
+  })
+  setEvalNote.mockReset().mockResolvedValue({
+    scopeKind: 'case',
+    evaluation: '',
+    scopeKey: '',
+    note: '',
+    updatedAt: 1,
+  })
+  listEvalTags.mockReset().mockResolvedValue({ tags: [] })
   deleteEvalRun.mockReset()
   getEvalAttributeDefinitions.mockReset()
   getEvalAttributeDefinitions.mockResolvedValue([])
@@ -5241,5 +5276,163 @@ describe('EvalsWorkspace and EvalRunTree', () => {
       localStorage.removeItem('eval-run-tree:widths:v9')
       localStorage.removeItem('eval-run-tree:widths:v10')
     }
+  })
+
+  it('supports unified Local tags/Metadata live filtering without Apply, quiet tree/card indicators, optimistic rollback, and noteDraftDirty preservation', async () => {
+    setTestUrl('/evals')
+    const baseDetail = makeGpt5Detail()
+    const detail: EvalRunDetail = {
+      ...baseDetail,
+      localTags: ['candidate'],
+      taggedCaseCount: 1,
+      availableLocalTags: [{ tag: 'flaky', count: 1 }],
+      storedFacets: [
+        { key: 'difficulty', value: 'hard', count: 1 },
+        { key: 'category', value: 'networking', count: 1 },
+      ],
+      localTagFacets: [{ tag: 'flaky', count: 1 }],
+      cases: [
+        {
+          ...baseDetail.cases[0]!,
+          localTags: ['flaky'],
+          localNote: 'Timeout on upstream retry',
+          metadata: {
+            kind: 'map',
+            value: [
+              { key: 'difficulty', value: { kind: 'string', value: 'hard' } },
+              {
+                key: 'category',
+                value: { kind: 'string', value: 'networking' },
+              },
+            ],
+          },
+        },
+        {
+          ...baseDetail.cases[1]!,
+          localTags: [],
+          localNote: null,
+          metadata: {
+            kind: 'map',
+            value: [
+              { key: 'difficulty', value: { kind: 'string', value: 'easy' } },
+            ],
+          },
+        },
+        ...baseDetail.cases.slice(2),
+      ],
+    }
+
+    const baseSummaries = makeSummaryRuns()
+    const summaries: EvalRunSummary[] = [
+      {
+        ...baseSummaries[0]!,
+        localTags: ['candidate'],
+        taggedCaseCount: 1,
+        availableLocalTags: [{ tag: 'flaky', count: 1 }],
+      },
+      baseSummaries[1]!,
+    ]
+
+    listEvalRuns.mockResolvedValue(summaries)
+    getEvalRun.mockResolvedValue(stripRunToView(detail))
+    getEvalCase.mockImplementation(
+      async (runIDs: readonly string[], caseID: string) =>
+        buildCaseDetailFromRuns([detail], runIDs, caseID)
+    )
+    getEvalStep.mockImplementation(
+      async (runID: string | undefined, stepID: string) =>
+        buildStepDetailFromRuns([detail], runID, stepID)
+    )
+    listEvalTags.mockResolvedValue({
+      tags: [{ tag: 'flaky', scopeKind: 'case', count: 1, lastUsedAt: 100 }],
+    })
+
+    const view = renderWithContexts(EvalsWorkspace)
+
+    await waitFor(() => {
+      expect(
+        screen.getByRole('region', { name: 'Evaluation results' })
+      ).toBeVisible()
+    })
+
+    // EvalRunCard displays subtle run-level indicator on annotated run and none on unannotated run.
+    const annotatedCard = document.querySelector<HTMLElement>(
+      '[data-run-id="run-gpt5"]'
+    )!
+    expect(annotatedCard).toHaveTextContent('candidate [1 tagged]')
+    const unannotatedCard = document.querySelector<HTMLElement>(
+      '[data-run-id="run-parquet"]'
+    )!
+    expect(unannotatedCard).not.toHaveTextContent('tagged')
+
+    // Tree row shows quiet inline local tag indicator without borders.
+    const grid = screen.getByRole('treegrid')
+    const firstRow = grid.querySelector<HTMLElement>(
+      `tr[data-eval-row-id="case:${detail.cases[0]!.id}"]`
+    )!
+    expect(firstRow).toHaveTextContent('flaky')
+
+    // FilterPopover opens unified sections (Outcomes, Local tags, Metadata) with NO Apply button and instant live-apply.
+    await fireEvent.click(screen.getByRole('button', { name: /^Case filter/ }))
+    const popover = screen.getByRole('group', { name: 'Case filter options' })
+    expect(within(popover).queryByRole('button', { name: 'Apply' })).toBeNull()
+    expect(within(popover).getByText('Outcomes')).toBeVisible()
+    expect(within(popover).getByText('Local tags')).toBeVisible()
+    expect(within(popover).getByText('Metadata')).toBeVisible()
+
+    await fireEvent.click(
+      within(popover).getByRole('button', { name: 'Local tag flaky [1]' })
+    )
+    await waitFor(() => {
+      expect(
+        grid.querySelector(`tr[data-eval-row-id="case:${detail.cases[1]!.id}"]`)
+      ).toBeNull()
+    })
+
+    await fireEvent.click(
+      within(popover).getByRole('button', { name: 'Clear case filters' })
+    )
+    await waitFor(() => {
+      expect(
+        grid.querySelector(`tr[data-eval-row-id="case:${detail.cases[1]!.id}"]`)
+      ).not.toBeNull()
+    })
+
+    // Optimistic addEvalTag rolls back cleanly and renders FieldErrorMessage on RPC error.
+    addEvalTag.mockRejectedValueOnce(
+      new JsonRpcError(-32021, 'invalid evaluation tag')
+    )
+    const detailsTable = screen.getByRole('table', {
+      name: 'Local annotations',
+    })
+    await fireEvent.click(
+      within(detailsTable).getByRole('button', { name: 'add tag' })
+    )
+    const tagInput = within(detailsTable).getByRole('textbox', {
+      name: 'Add local tag',
+    })
+    await fireEvent.input(tagInput, { target: { value: 'will-fail' } })
+    await fireEvent.keyDown(tagInput, { key: 'Enter' })
+
+    // Optimistic update applied immediately, then rolled back once rejection settles.
+    await waitFor(() => {
+      expect(within(detailsTable).getByRole('alert')).toBeVisible()
+    })
+    expect(within(detailsTable).queryByText('will-fail')).toBeNull()
+
+    // In-progress note edit survives background list/run refreshes via noteDraftDirty.
+    const noteInput = within(detailsTable).getByRole('textbox', {
+      name: 'Local triage note',
+    }) as HTMLTextAreaElement
+    await fireEvent.input(noteInput, {
+      target: { value: 'Unsaved local draft' },
+    })
+    await fireEvent.click(screen.getByRole('button', { name: 'Refresh' }))
+    await waitFor(() => {
+      expect(listEvalRuns).toHaveBeenCalledTimes(2)
+    })
+    expect(noteInput.value).toBe('Unsaved local draft')
+
+    view.unmount()
   })
 })

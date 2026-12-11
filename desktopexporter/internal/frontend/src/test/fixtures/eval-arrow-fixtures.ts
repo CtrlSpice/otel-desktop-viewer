@@ -151,6 +151,119 @@ function stringList(name: string, items: readonly string[]): ArrowColumnEntry {
   return fieldList(name, vectorFromArray(items, new Utf8()).data[0]!)
 }
 
+function stringLists(
+  name: string,
+  rows: readonly (readonly string[])[]
+): ArrowColumnEntry {
+  const itemField = new Field('item', new Utf8(), false)
+  const type = new List(itemField)
+  const flat: string[] = []
+  const offsets = new Int32Array(rows.length + 1)
+  for (let i = 0; i < rows.length; i++) {
+    offsets[i] = flat.length
+    for (const value of rows[i]!) flat.push(value)
+  }
+  offsets[rows.length] = flat.length
+  const child = vectorFromArray(flat, new Utf8()).data[0]!
+  return {
+    field: new Field(name, type, false),
+    data: makeData({
+      type,
+      length: rows.length,
+      child,
+      valueOffsets: offsets,
+    }),
+  }
+}
+
+function tagFacetLists(
+  name: string,
+  rows: readonly (readonly { readonly tag: string; readonly count: number }[])[]
+): ArrowColumnEntry {
+  const fields = [
+    new Field('tag', new Utf8(), false),
+    new Field('count', new Int64(), false),
+  ]
+  const structType = new Struct(fields)
+  const listType = new List(new Field('item', structType, false))
+  const flatTags: string[] = []
+  const flatCounts: bigint[] = []
+  const offsets = new Int32Array(rows.length + 1)
+  for (let i = 0; i < rows.length; i++) {
+    offsets[i] = flatTags.length
+    for (const item of rows[i]!) {
+      flatTags.push(item.tag)
+      flatCounts.push(BigInt(item.count))
+    }
+  }
+  offsets[rows.length] = flatTags.length
+  const child = makeData({
+    type: structType,
+    length: flatTags.length,
+    children: [
+      vectorFromArray(flatTags, new Utf8()).data[0]!,
+      vectorFromArray(flatCounts, new Int64()).data[0]!,
+    ],
+  })
+  return {
+    field: new Field(name, listType, false),
+    data: makeData({
+      type: listType,
+      length: rows.length,
+      child,
+      valueOffsets: offsets,
+    }),
+  }
+}
+
+function storedFacetLists(
+  name: string,
+  rows: readonly (readonly {
+    readonly key: string
+    readonly value: string
+    readonly count: number
+  }[])[]
+): ArrowColumnEntry {
+  const fields = [
+    new Field('key', new Utf8(), false),
+    new Field('value', new Utf8(), false),
+    new Field('count', new Int64(), false),
+  ]
+  const structType = new Struct(fields)
+  const listType = new List(new Field('item', structType, false))
+  const flatKeys: string[] = []
+  const flatValues: string[] = []
+  const flatCounts: bigint[] = []
+  const offsets = new Int32Array(rows.length + 1)
+  for (let i = 0; i < rows.length; i++) {
+    offsets[i] = flatKeys.length
+    for (const item of rows[i]!) {
+      flatKeys.push(item.key)
+      flatValues.push(item.value)
+      flatCounts.push(BigInt(item.count))
+    }
+  }
+  offsets[rows.length] = flatKeys.length
+  const child = makeData({
+    type: structType,
+    length: flatKeys.length,
+    children: [
+      vectorFromArray(flatKeys, new Utf8()).data[0]!,
+      vectorFromArray(flatValues, new Utf8()).data[0]!,
+      vectorFromArray(flatCounts, new Int64()).data[0]!,
+    ],
+  })
+  return {
+    field: new Field(name, listType, false),
+    data: makeData({
+      type: listType,
+      length: rows.length,
+      child,
+      valueOffsets: offsets,
+    }),
+  }
+}
+
 type StepHierarchySeed = {
   readonly id: string
   readonly resultID: string
@@ -290,6 +403,13 @@ export type EvalSummarySeed = {
   primaryMetricMean?: number | null
   toolCallCount: number
   hasToolError: boolean
+  localTags?: readonly string[]
+  localNote?: string | null
+  taggedCaseCount?: number
+  availableLocalTags?: readonly {
+    readonly tag: string
+    readonly count: number
+  }[]
   summaryGrades?: {
     id: string
     name: string
@@ -723,6 +843,25 @@ export function evalRunSummariesTable(rows: readonly EvalSummarySeed[]): Table {
       new Bool(),
       false
     ),
+    stringLists(
+      'localTags',
+      rows.map(r => r.localTags ?? [])
+    ),
+    col(
+      'localNote',
+      rows.map(r => r.localNote ?? null),
+      new Utf8()
+    ),
+    col(
+      'taggedCaseCount',
+      rows.map(r => BigInt(r.taggedCaseCount ?? 0)),
+      new Int64(),
+      false
+    ),
+    tagFacetLists(
+      'availableLocalTags',
+      rows.map(r => r.availableLocalTags ?? [])
+    ),
     buildSummaryGradeList(rows),
   ]
   const schema = new Schema(columns.map(c => c.field))
@@ -741,6 +880,7 @@ export function evalRunViewTable(seed: {
   cases: readonly {
     id: string
     sourceCaseID?: string | null
+    compareKey?: string
     ordinal?: number | null
     name?: string | null
     matched?: boolean | null
@@ -750,7 +890,15 @@ export function evalRunViewTable(seed: {
     hasError: boolean
     toolCallCount: number
     hasToolError: boolean
+    localTags?: readonly string[]
+    localNote?: string | null
   }[]
+  storedFacets?: readonly {
+    readonly key: string
+    readonly value: string
+    readonly count: number
+  }[]
+  localTagFacets?: readonly { readonly tag: string; readonly count: number }[]
   results: readonly {
     id: string
     caseID: string
@@ -832,6 +980,12 @@ export function evalRunViewTable(seed: {
       new Utf8()
     ),
     col(
+      'compareKey',
+      seed.cases.map(c => c.compareKey ?? c.sourceCaseID?.trim() ?? c.id),
+      new Utf8(),
+      false
+    ),
+    col(
       'ordinal',
       seed.cases.map(c =>
         c.ordinal !== undefined && c.ordinal !== null ? BigInt(c.ordinal) : null
@@ -875,6 +1029,15 @@ export function evalRunViewTable(seed: {
       seed.cases.map(c => c.hasToolError),
       new Bool(),
       false
+    ),
+    stringLists(
+      'localTags',
+      seed.cases.map(c => c.localTags ?? [])
+    ),
+    col(
+      'localNote',
+      seed.cases.map(c => c.localNote ?? null),
+      new Utf8()
     ),
     ...(seed.cases.some(c => c.matched !== undefined)
       ? [
@@ -1177,6 +1340,8 @@ export function evalRunViewTable(seed: {
     runStruct,
     stringList('comparableRunIDs', seed.comparableRunIDs),
     stringList('graders', seed.graders),
+    storedFacetLists('storedFacets', [seed.storedFacets ?? []]),
+    tagFacetLists('localTagFacets', [seed.localTagFacets ?? []]),
     casesCol,
     resultsCol,
     gradesCol,
@@ -1195,11 +1360,14 @@ export function evalCaseDetailTable(seed: {
   case: {
     id: string
     sourceCaseID?: string | null
+    compareKey?: string
     ordinal?: number | null
     name?: string | null
     input?: AttributeFixture | null
     target?: AttributeFixture | null
     metadata?: AttributeFixture | null
+    localTags?: readonly string[]
+    localNote?: string | null
   }
   runs: readonly {
     runID: string
@@ -1309,6 +1477,12 @@ export function evalCaseDetailTable(seed: {
     col('id', [seed.case.id], new Utf8(), false),
     col('sourceCaseID', [seed.case.sourceCaseID ?? null], new Utf8()),
     col(
+      'compareKey',
+      [seed.case.compareKey ?? seed.case.sourceCaseID?.trim() ?? seed.case.id],
+      new Utf8(),
+      false
+    ),
+    col(
       'ordinal',
       [
         seed.case.ordinal !== undefined && seed.case.ordinal !== null
@@ -1321,6 +1495,8 @@ export function evalCaseDetailTable(seed: {
     buildVariantFieldAndData('input', [seed.case.input ?? null]),
     buildVariantFieldAndData('target', [seed.case.target ?? null]),
     buildVariantFieldAndData('metadata', [seed.case.metadata ?? null]),
+    stringList('localTags', seed.case.localTags ?? []),
+    col('localNote', [seed.case.localNote ?? null], new Utf8()),
   ])
 
   const runsCol = structListFromColumns('runs', seed.runs.length, [

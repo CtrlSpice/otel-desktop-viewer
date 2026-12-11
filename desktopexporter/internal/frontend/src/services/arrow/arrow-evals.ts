@@ -26,6 +26,8 @@ import type {
   EvalStepDetail,
   EvalStepErrorFacets,
   EvalStepErrorMatch,
+  EvalStoredFacet,
+  EvalTagFacet,
   EvalToolErrorFacet,
 } from '@/types/eval-types'
 import { ArrowCell, ArrowFrame } from './arrow-data'
@@ -107,6 +109,27 @@ function optionalVariant(cell: ArrowCell): AttributeValue | null {
 function textList(cell: ArrowCell): string[] {
   if (cell.isNull) return []
   return listValues(cell, text)
+}
+
+function readTagFacets(cell: ArrowCell): EvalTagFacet[] {
+  if (cell.isNull) return []
+  const frame = listFrame(cell)
+  if (!frame) return []
+  return rowViews(frame, (itemFrame, row) => ({
+    tag: text(itemFrame.cell('tag', row)),
+    count: number(itemFrame.cell('count', row)),
+  }))
+}
+
+function readStoredFacets(cell: ArrowCell): EvalStoredFacet[] {
+  if (cell.isNull) return []
+  const frame = listFrame(cell)
+  if (!frame) return []
+  return rowViews(frame, (itemFrame, row) => ({
+    key: text(itemFrame.cell('key', row)),
+    value: text(itemFrame.cell('value', row)),
+    count: number(itemFrame.cell('count', row)),
+  }))
 }
 
 function listFrame(cell: ArrowCell): ArrowFrame | null {
@@ -621,6 +644,26 @@ export function evalRunSummary(frame: ArrowFrame, row: number): EvalRunSummary {
     get primaryMetric() {
       return readPrimaryMetric(frame, row)
     },
+    get localTags() {
+      return frame.has('localTags')
+        ? textList(frame.cell('localTags', row))
+        : []
+    },
+    get localNote() {
+      return frame.has('localNote')
+        ? nullableText(frame.cell('localNote', row))
+        : null
+    },
+    get taggedCaseCount() {
+      return frame.has('taggedCaseCount')
+        ? number(frame.cell('taggedCaseCount', row))
+        : 0
+    },
+    get availableLocalTags() {
+      return frame.has('availableLocalTags')
+        ? readTagFacets(frame.cell('availableLocalTags', row))
+        : []
+    },
   })
 }
 
@@ -689,6 +732,9 @@ export function evalRunView(frame: ArrowFrame): EvalRunDetail {
         return {
           id: caseID,
           sourceCaseID: nullableText(cFrame.cell('sourceCaseID', row)),
+          compareKey: cFrame.has('compareKey')
+            ? text(cFrame.cell('compareKey', row))
+            : undefined,
           ordinal: nullableNumber(cFrame.cell('ordinal', row)),
           name: nullableText(cFrame.cell('name', row)),
           hasInput: boolean(cFrame.cell('hasInput', row)),
@@ -705,6 +751,12 @@ export function evalRunView(frame: ArrowFrame): EvalRunDetail {
           hasError: boolean(cFrame.cell('hasError', row)),
           toolCallCount: number(cFrame.cell('toolCallCount', row)),
           hasToolError: boolean(cFrame.cell('hasToolError', row)),
+          localTags: cFrame.has('localTags')
+            ? textList(cFrame.cell('localTags', row))
+            : [],
+          localNote: cFrame.has('localNote')
+            ? nullableText(cFrame.cell('localNote', row))
+            : null,
           results: resultsByCase.get(caseID) ?? [],
         }
       })
@@ -760,12 +812,22 @@ export function evalRunView(frame: ArrowFrame): EvalRunDetail {
     toolCallCount: summary.toolCallCount,
     hasToolError: summary.hasToolError,
     primaryMetric: summary.primaryMetric,
+    localTags: summary.localTags,
+    localNote: summary.localNote,
+    taggedCaseCount: summary.taggedCaseCount,
+    availableLocalTags: summary.availableLocalTags,
     traceID: nullableText(runFrame.cell('traceID', 0)),
     spanID: nullableText(runFrame.cell('spanID', 0)),
     config: null,
     metadata: null,
     graders: textList(frame.cell('graders', 0)),
     comparableRunIDs: textList(frame.cell('comparableRunIDs', 0)),
+    storedFacets: frame.has('storedFacets')
+      ? readStoredFacets(frame.cell('storedFacets', 0))
+      : [],
+    localTagFacets: frame.has('localTagFacets')
+      ? readTagFacets(frame.cell('localTagFacets', 0))
+      : [],
     cases,
   }
 }
@@ -777,11 +839,20 @@ export function evalCaseDetail(frame: ArrowFrame): EvalCaseDetail {
   const caseFrame = frame.cell('case', 0).struct()
   const caseID = text(caseFrame.cell('id', 0))
   const sourceCaseID = nullableText(caseFrame.cell('sourceCaseID', 0))
+  const compareKey = caseFrame.has('compareKey')
+    ? text(caseFrame.cell('compareKey', 0))
+    : undefined
   const ordinal = nullableNumber(caseFrame.cell('ordinal', 0))
   const name = nullableText(caseFrame.cell('name', 0))
   const input = optionalVariant(caseFrame.cell('input', 0))
   const target = optionalVariant(caseFrame.cell('target', 0))
   const metadata = optionalVariant(caseFrame.cell('metadata', 0))
+  const localTags = caseFrame.has('localTags')
+    ? textList(caseFrame.cell('localTags', 0))
+    : []
+  const localNote = caseFrame.has('localNote')
+    ? nullableText(caseFrame.cell('localNote', 0))
+    : null
 
   const runsFrame = listFrame(frame.cell('runs', 0))
   const runs: EvalCaseRunInfo[] = runsFrame
@@ -872,6 +943,7 @@ export function evalCaseDetail(frame: ArrowFrame): EvalCaseDetail {
     casesByRunID.set(runInfo.runID, {
       id: runInfo.caseID ?? runResults[0]?.caseID ?? caseID,
       sourceCaseID,
+      compareKey,
       ordinal: runInfo.caseOrdinal ?? ordinal,
       name: runInfo.caseName ?? name,
       hasInput: input !== null,
@@ -882,6 +954,8 @@ export function evalCaseDetail(frame: ArrowFrame): EvalCaseDetail {
       hasError: runInfo.hasError,
       toolCallCount: runInfo.toolCallCount,
       hasToolError: runInfo.hasToolError,
+      localTags,
+      localNote,
       results: runResults,
     })
   }
@@ -889,11 +963,14 @@ export function evalCaseDetail(frame: ArrowFrame): EvalCaseDetail {
   return {
     caseID,
     sourceCaseID,
+    compareKey,
     ordinal,
     name,
     input,
     target,
     metadata,
+    localTags,
+    localNote,
     runs,
     casesByRunID,
   }

@@ -4,6 +4,7 @@
   import { HugeiconsIcon } from '@hugeicons/svelte'
   import {
     FilterIcon,
+    Tag01Icon,
     UnfoldLessIcon,
     UnfoldMoreIcon,
   } from '@hugeicons/core-free-icons'
@@ -67,6 +68,7 @@
     evalStepRowID,
     evalTreeRowDotColor,
     expandableTreeKeys,
+    filterEvalRunCases,
     graderHasPassRule,
     isFailedTestCase,
     parseEvalCaseIDFromRowID,
@@ -81,6 +83,11 @@
     type EvalTreeRow,
     type EvalTreeSort,
   } from './eval-tree'
+  import {
+    collectLocalAnnotationFacets,
+    collectRunStoredFacets,
+  } from './eval-annotations'
+  import EvalTreeFilterSections from './EvalTreeFilterSections.svelte'
 
   type EvalCaseFilterMode = 'all' | 'failed'
 
@@ -152,10 +159,15 @@
   let lastHydrationRunRef: EvalRunDetail | null = null
   let lastCaseHydrationSnapshots = new Map<string, CaseHydrationSnapshot>()
   let caseFilter = $state<EvalCaseFilterMode>('all')
+  const selectedLocalTags = new SvelteSet<string>()
+  let filterHasNote = $state(false)
+  let filterUntagged = $state(false)
+  const selectedStoredFacets = new SvelteSet<string>()
   const selectedToolKeys = new SvelteSet<string>()
   const selectedPatternKeys = new SvelteSet<string>()
   let toolSearch = $state('')
   let patternSearch = $state('')
+  let filterOpenNonce = $state(0)
   let stepJumpSeq = 0
   let stepFocusSeq = 0
 
@@ -214,6 +226,10 @@
       lastHydrationRunRef = run
       userSort = null
       caseFilter = 'all'
+      selectedLocalTags.clear()
+      filterHasNote = false
+      filterUntagged = false
+      selectedStoredFacets.clear()
       selectedToolKeys.clear()
       selectedPatternKeys.clear()
       toolSearch = ''
@@ -375,6 +391,13 @@
     )
   )
 
+  let localAnnotationFacets = $derived(
+    collectLocalAnnotationFacets(matchedCases)
+  )
+  let storedAnnotationFacets = $derived(
+    collectRunStoredFacets({ ...run, cases: matchedCases })
+  )
+
   function filterVisibleCasesFor(
     statusFilter: EvalCaseFilterMode,
     selection: EvalStepErrorSelection
@@ -384,10 +407,15 @@
       selection,
       run.id
     )
-    return matchedCases.filter(tc => {
-      if (stepCaseSet !== null && !stepCaseSet.has(tc.id)) return false
-      if (statusFilter === 'failed' && !failedCaseSet.has(tc.id)) return false
-      return true
+    return filterEvalRunCases(run, matchedCases, {
+      failedOnly: statusFilter === 'failed',
+      primaryGrader: run.graders[0] ?? null,
+      primaryHasPassRule,
+      localTags: [...selectedLocalTags],
+      hasNote: filterHasNote,
+      untagged: filterUntagged,
+      selectedStoredFacets: new Set(selectedStoredFacets),
+      stepErrorCaseIDs: stepCaseSet,
     })
   }
 
@@ -487,8 +515,19 @@
   let expandableKeys = $derived(
     expandableTreeKeys({ ...run, cases: matchedCases })
   )
+  let hasExtraCaseFilters = $derived(
+    selectedLocalTags.size > 0 ||
+      filterHasNote ||
+      filterUntagged ||
+      selectedStoredFacets.size > 0
+  )
   let totals = $derived.by<EvalFooterTotals>(() => {
-    if (hasActiveSearch || caseFilter !== 'all' || stepErrorActive) {
+    if (
+      hasActiveSearch ||
+      caseFilter !== 'all' ||
+      hasExtraCaseFilters ||
+      stepErrorActive
+    ) {
       if (visibleCases.length === 0 && run.cases.length > 0) {
         return {
           caseCount: 0,
@@ -709,6 +748,29 @@
     syncCaseFilterSelection()
   }
 
+  function toggleLocalTagFilter(tag: string) {
+    if (selectedLocalTags.has(tag)) selectedLocalTags.delete(tag)
+    else selectedLocalTags.add(tag)
+    syncCaseFilterSelection()
+  }
+
+  function toggleHasNoteFilter() {
+    filterHasNote = !filterHasNote
+    syncCaseFilterSelection()
+  }
+
+  function toggleUntaggedFilter() {
+    filterUntagged = !filterUntagged
+    syncCaseFilterSelection()
+  }
+
+  function toggleStoredFacetFilter(encodedKey: string) {
+    if (selectedStoredFacets.has(encodedKey))
+      selectedStoredFacets.delete(encodedKey)
+    else selectedStoredFacets.add(encodedKey)
+    syncCaseFilterSelection()
+  }
+
   function toggleToolFilter(key: string) {
     if (selectedToolKeys.has(key)) selectedToolKeys.delete(key)
     else selectedToolKeys.add(key)
@@ -723,6 +785,10 @@
 
   function clearCaseFilters(close: () => void) {
     caseFilter = 'all'
+    selectedLocalTags.clear()
+    filterHasNote = false
+    filterUntagged = false
+    selectedStoredFacets.clear()
     selectedToolKeys.clear()
     selectedPatternKeys.clear()
     onFilterFocus?.(null)
@@ -761,6 +827,10 @@
   async function selectCaseAndReveal(caseID: string) {
     if (!visibleCaseSet.has(caseID)) {
       caseFilter = 'all'
+      selectedLocalTags.clear()
+      filterHasNote = false
+      filterUntagged = false
+      selectedStoredFacets.clear()
     }
     let rowID = evalCaseRowID(caseID)
     if (stepErrorActive) {
@@ -940,6 +1010,10 @@
     {#snippet metaRight()}
       {@const activeFilterCount =
         (caseFilter === 'all' ? 0 : 1) +
+        selectedLocalTags.size +
+        (filterHasNote ? 1 : 0) +
+        (filterUntagged ? 1 : 0) +
+        selectedStoredFacets.size +
         selectedToolKeys.size +
         selectedPatternKeys.size}
       <FilterPopover
@@ -954,6 +1028,7 @@
           if (open) {
             toolSearch = ''
             patternSearch = ''
+            filterOpenNonce++
           }
         }}
       >
@@ -978,7 +1053,7 @@
           </button>
         {/snippet}
 
-        <FieldGroup label="Case filter" bare>
+        <FieldGroup label="Outcomes" bare>
           <div class="filter-options">
             <FilterOption
               selected={caseFilter === 'all'}
@@ -1000,6 +1075,24 @@
             </FilterOption>
           </div>
         </FieldGroup>
+
+        <EvalTreeFilterSections
+          localFacets={localAnnotationFacets}
+          storedFacets={storedAnnotationFacets}
+          {selectedLocalTags}
+          {filterHasNote}
+          {filterUntagged}
+          {selectedStoredFacets}
+          resetNonce={filterOpenNonce}
+          onToggleLocalTag={toggleLocalTagFilter}
+          onToggleHasNote={toggleHasNoteFilter}
+          onToggleUntagged={toggleUntaggedFilter}
+          onToggleStoredFacet={toggleStoredFacetFilter}
+        />
+
+        {#if stepErrorFacetsError || toolFacets.length > 0 || errorPatternFacets.length > 0}
+          <span class="separator" aria-hidden="true"></span>
+        {/if}
 
         {#if stepErrorFacetsError}
           <div
@@ -1347,6 +1440,22 @@
                       {row.qualifier}
                     </span>
                   {/if}
+                  {#if row.kind === 'case' && (row.localTags?.length ?? 0) > 0}
+                    <span
+                      class="eval-tree-local-tags"
+                      aria-label={`Local tags: ${row.localTags!.join(', ')}`}
+                      title={row.localTags!.join(', ')}
+                    >
+                      <HugeiconsIcon
+                        icon={Tag01Icon}
+                        size={12}
+                        strokeWidth={1.6}
+                        class="shrink-0"
+                        aria-hidden="true"
+                      />
+                      <span class="truncate">{row.localTags!.join(', ')}</span>
+                    </span>
+                  {/if}
                   {#if row.traceRef !== null}
                     <span class="ml-1 inline-flex shrink-0 items-center">
                       <StepTraceLink
@@ -1584,6 +1693,12 @@
 
   .filter-hint {
     @apply my-2 px-2 text-sm;
+    color: var(--color-subtle);
+  }
+
+  .eval-tree-local-tags {
+    @apply ml-2 inline-flex min-w-0 max-w-44 shrink items-center gap-1 font-normal;
+    font-size: var(--text-sm);
     color: var(--color-subtle);
   }
 </style>
