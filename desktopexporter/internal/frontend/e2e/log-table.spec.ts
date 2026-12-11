@@ -496,51 +496,38 @@ test('Details pins enriched trace context above scrolling fields', async ({
   const panel = page.locator('.log-detail-panel')
   const headings = panel.locator('summary.detail-bubble__heading')
   await expect(headings).toHaveCount(1)
-  await expect(headings.first()).toContainText('Trace context')
-  const trace = panel.getByRole('region', { name: 'Trace context' })
-  const card = trace.getByText('POST /checkout', { exact: true })
-  await expect(card).toBeVisible()
-  await expect(trace.locator('.signal-row')).toHaveCount(0)
+  await expect(headings.first()).toContainText('Log')
   await expect(
-    trace.getByRole('link', {
-      name: `Open span ${spanID} in trace ${traceID}`,
-      exact: true,
-    })
-  ).toHaveAttribute('href', `/traces/${traceID}?time=all&span=${spanID}`)
+    panel.getByRole('region', { name: 'Trace context' })
+  ).toHaveCount(0)
+  const traceLink = headings.first().getByRole('link', {
+    name: `Open span ${spanID} in trace ${traceID}`,
+    exact: true,
+  })
+  await expect(traceLink).toHaveAttribute(
+    'href',
+    `/traces/${traceID}?time=all&span=${spanID}`
+  )
   expect(waterfallFetches).toBe(0)
-  expect(associatedFetches).toBe(1)
-  expect(
-    await trace.evaluate(element => element.querySelector('details')?.open)
-  ).toBe(true)
-  expect(
-    await trace.evaluate(element => {
-      const fields = element
-        .closest('.log-detail-panel')!
-        .querySelector('table[aria-label="Log fields"]')!
-      return !!(
-        element.compareDocumentPosition(fields) &
-        Node.DOCUMENT_POSITION_FOLLOWING
-      )
-    })
-  ).toBe(true)
-  const pinnedY = (await card.boundingBox())!.y
+  expect(associatedFetches).toBe(0)
+  const pinnedY = (await headings.first().boundingBox())!.y
   const scroll = panel.locator('.log-detail-panel__scroll')
   await scroll.evaluate(element => (element.scrollTop = element.scrollHeight))
   expect(await scroll.evaluate(element => element.scrollTop)).toBeGreaterThan(0)
-  expect((await card.boundingBox())!.y).toBeCloseTo(pinnedY, 0)
+  expect((await headings.first().boundingBox())!.y).toBeCloseTo(pinnedY, 0)
   await expect(panel.locator('table [data-field="traceId"]')).toHaveCount(0)
   await panel.getByRole('tab', { name: 'JSON', exact: true }).click()
-  await expect(card).toBeVisible()
+  await expect(traceLink).toBeVisible()
   await panel.getByRole('tab', { name: 'Properties', exact: true }).click()
   await expect(panel.getByRole('table', { name: 'Log fields' })).toBeVisible()
-  await expect(card).toBeVisible()
+  await expect(traceLink).toBeVisible()
   const exportButton = panel.getByRole('button', { name: 'Download log' })
-  const header = panel.getByRole('region', { name: 'Log record' })
-  const tabs = header.getByRole('tablist', { name: 'Detail view' })
+  const logSection = panel.locator('[data-detail-section="log"]')
+  const header = logSection.locator('.detail-bubble__heading')
+  const tabs = logSection.getByRole('tablist', { name: 'Detail view' })
   await expect(tabs).toBeVisible()
-  await expect(header.getByLabel('Log timestamp')).toHaveCount(0)
+  await expect(logSection.getByLabel('Log timestamp')).toHaveCount(0)
   await expect(header.locator('.badge')).toHaveCount(0)
-  await expect(header.locator('.pane-header__meta-row')).toHaveCount(1)
   const tabsBounds = (await tabs.boundingBox())!
   const headerBounds = (await header.boundingBox())!
   const exportBounds = (await exportButton.boundingBox())!
@@ -552,8 +539,8 @@ test('Details pins enriched trace context above scrolling fields', async ({
   ).toHaveCount(0)
   await expect(exportButton).toHaveClass(/header-icon-button/)
   await expect(exportButton).toHaveText('')
-  const titleBounds = (await panel
-    .locator('.pane-header__title')
+  const titleBounds = (await header
+    .locator('.detail-bubble__title-row')
     .boundingBox())!
   expect(exportBounds.x).toBeGreaterThanOrEqual(tabsBounds.x + tabsBounds.width)
   expect(tabsBounds.y + tabsBounds.height / 2).toBeCloseTo(
@@ -669,7 +656,7 @@ test('header Copy log preserves exact export text with pointer and Enter', async
     expect(route.request().method()).toBe('GET')
     return route.fulfill({ contentType: 'application/json', body: source })
   })
-  const header = page.getByRole('region', { name: 'Log record', exact: true })
+  const header = page.locator('[data-detail-section="log"]')
   const copy = header.getByRole('button', { name: 'Copy log', exact: true })
   await expect(copy).toBeVisible()
   await expect(
@@ -762,7 +749,7 @@ test('a delayed old-log Copy response cannot overwrite the newly selected log cl
       aborted: () => signal?.aborted,
     }
   }, `/export/logs/${firstID}`)
-  const header = page.getByRole('region', { name: 'Log record', exact: true })
+  const header = page.locator('[data-detail-section="log"]')
   const copy = header.getByRole('button', { name: 'Copy log', exact: true })
   try {
     await copy.press('Enter')
@@ -961,7 +948,7 @@ test('Raw JSON folding uses waterfall-style icon controls on the top line', asyn
     await expect(button.locator('svg')).toBeVisible()
   }
   const headerBounds = (await page
-    .getByRole('region', { name: 'Log record', exact: true })
+    .locator('[data-detail-section="log"] .detail-bubble__heading')
     .boundingBox())!
   const groupBounds = (await folding.boundingBox())!
   const toolbarBounds = (await inspector
@@ -1313,7 +1300,7 @@ test('embedded JSON previews are coloured and Details wraps at keys with working
       body: route.request().method() === 'HEAD' ? '' : raw,
     })
   )
-  const header = page.getByRole('region', { name: 'Log record', exact: true })
+  const header = page.locator('[data-detail-section="log"]')
   const jsonStatus = page
     .getByRole('region', { name: 'Raw JSON inspector' })
     .getByRole('status', {
@@ -1321,8 +1308,8 @@ test('embedded JSON previews are coloured and Details wraps at keys with working
     })
   await header.getByRole('tab', { name: 'JSON', exact: true }).click()
   await expect(jsonStatus).toHaveText(/^OTLP JSON · /)
-  await expect(header.locator('.pane-header__title-row')).toHaveText('Log')
-  await expect(header.locator('.pane-header__title-row')).not.toContainText(
+  await expect(header.locator('.detail-bubble__title-row')).toHaveText('Log')
+  await expect(header.locator('.detail-bubble__title-row')).not.toContainText(
     'OTLP JSON'
   )
   await expect(page.locator('.raw-inspector__controls')).toContainText(

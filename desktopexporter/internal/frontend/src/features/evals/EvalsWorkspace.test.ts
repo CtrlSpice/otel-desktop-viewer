@@ -967,7 +967,7 @@ describe('EvalsWorkspace and EvalRunTree', () => {
     await waitFor(() => {
       const details = screen.getByRole('region', { name: 'Evaluation details' })
       expect(
-        within(details).getByText('Results', { selector: 'summary span' })
+        within(details).getByText('Result', { selector: 'summary span' })
       ).toBeVisible()
       expect(
         within(details).getByText('Matched checkout-api pool exhaustion.')
@@ -990,7 +990,7 @@ describe('EvalsWorkspace and EvalRunTree', () => {
       expect(caseRow).not.toHaveClass('table-row--selected')
       const details = screen.getByRole('region', { name: 'Evaluation details' })
       expect(
-        within(details).getByText('Results', { selector: 'summary span' })
+        within(details).getByText('Result', { selector: 'summary span' })
       ).toBeVisible()
       expect(
         screen.getByRole('group', { name: 'step navigation' })
@@ -1018,7 +1018,7 @@ describe('EvalsWorkspace and EvalRunTree', () => {
     expect(
       within(
         screen.getByRole('region', { name: 'Evaluation details' })
-      ).getByText('Results', { selector: 'summary span' })
+      ).getByText('Result', { selector: 'summary span' })
     ).toBeVisible()
 
     // Paging back inside Steps syncs tree selection onto the expanded step row without stealing focus.
@@ -1403,7 +1403,7 @@ describe('EvalsWorkspace and EvalRunTree', () => {
         name: 'Evaluation details',
       })
       const topSummary = singleDetails.querySelector(
-        '.eval-details__top-bubble > .detail-bubble > details > summary'
+        '[data-detail-section="result"] > details > summary'
       ) as HTMLElement
       expect(topSummary).not.toBeNull()
       expect(within(topSummary).getByText('0.00 (Fail)')).toBeVisible()
@@ -1626,7 +1626,7 @@ describe('EvalsWorkspace and EvalRunTree', () => {
     await waitFor(() => {
       const details = screen.getByRole('region', { name: 'Evaluation details' })
       expect(
-        within(details).getByText('Results', { selector: 'summary span' })
+        within(details).getByText('Result', { selector: 'summary span' })
       ).toBeVisible()
       expect(getEvalStep).toHaveBeenCalledWith(
         'run-gpt5',
@@ -1850,7 +1850,11 @@ describe('EvalsWorkspace and EvalRunTree', () => {
     })
     expect(totalsRow.textContent).not.toContain('pass]')
 
-    // EvalDetails Metadata shows stored case.metadata without duplicating model or run_name.
+    // EvalDetails Metadata starts collapsed and shows stored case.metadata without duplicating model or run_name.
+    const metaSummary = screen
+      .getByText('Metadata', { selector: 'summary span' })
+      .closest('summary')!
+    await fireEvent.click(metaSummary)
     const metaTable = screen.getByRole('table', { name: 'Test case metadata' })
     expect(within(metaTable).getByText('service')).toBeVisible()
     expect(within(metaTable).getByText('checkout-api')).toBeVisible()
@@ -3318,7 +3322,7 @@ describe('EvalsWorkspace and EvalRunTree', () => {
 
     // Collapse the Steps DetailBubble, expand tree steps, and click Step 1 -> Steps re-opens on Step 1 / 3!
     const stepsDetails = document.querySelector(
-      '.eval-steps-bubble details'
+      '[data-detail-section="steps"] > details'
     ) as HTMLDetailsElement
     expect(stepsDetails.open).toBe(true)
     const stepsSummary = stepsDetails.querySelector('summary') as HTMLElement
@@ -3342,7 +3346,7 @@ describe('EvalsWorkspace and EvalRunTree', () => {
     await fireEvent.click(step1Row)
     await waitFor(() => {
       const currentStepsDetails = document.querySelector(
-        '.eval-steps-bubble details'
+        '[data-detail-section="steps"] > details'
       ) as HTMLDetailsElement | null
       expect(currentStepsDetails?.open).toBe(true)
       expect(

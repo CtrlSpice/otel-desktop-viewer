@@ -449,13 +449,13 @@ describe('EvalCompareDetails', () => {
 
     // Section order: Top Results bubble -> Steps -> Input
     const scrollContainer = document.querySelector(
-      '.eval-compare-details__scroll'
+      '.detail-stack'
     ) as HTMLElement
-    const topWrap = topDetails.closest('.eval-compare-details__top-bubble')!
-    const stepsWrap = stepsBubble.closest('.eval-compare-details__bubble')!
+    const topWrap = topDetails.closest('[data-detail-section="results"]')!
+    const stepsWrap = stepsBubble.closest('[data-detail-section="steps"]')!
     const inputSummary = screen.getByText('Input').closest('summary')!
     const inputDetails = inputSummary.closest('details')!
-    const inputWrap = inputDetails.closest('.eval-compare-details__bubble')!
+    const inputWrap = inputDetails.closest('[data-detail-section="input"]')!
     expect([...scrollContainer.children]).toEqual([
       topWrap,
       stepsWrap,
@@ -551,6 +551,15 @@ describe('EvalCompareDetails', () => {
       runColors: colors,
     })
 
+    const metaSummary = screen
+      .getByText('Metadata', { selector: 'summary span' })
+      .closest('summary')!
+    const metaDetails = metaSummary.closest('details')!
+    expect(metaDetails.open).toBe(false)
+    await fireEvent.click(metaSummary)
+    await waitFor(() => {
+      expect(metaDetails.open).toBe(true)
+    })
     const metadataFields = document.querySelector(
       '.compare-metadata-fields'
     ) as HTMLElement
@@ -841,8 +850,9 @@ describe('EvalCompareDetails', () => {
     })
 
     const stepsSummary = screen.getByText('Steps').closest('summary')!
-    const stepsSection =
-      stepsSummary.closest<HTMLElement>('.eval-steps-bubble')!
+    const stepsSection = stepsSummary.closest<HTMLElement>(
+      '[data-detail-section="steps"]'
+    )!
     expect(stepsSection.querySelector('.active-step-banner')).toBeNull()
     expect(
       within(stepsSection).queryByRole('group', { name: 'Error navigation' })
@@ -935,7 +945,7 @@ describe('EvalCompareDetails', () => {
 
     const stepsBubble = screen
       .getByText('Steps')
-      .closest<HTMLElement>('.eval-steps-bubble')!
+      .closest<HTMLElement>('[data-detail-section="steps"]')!
     expect(
       within(stepsBubble).queryByRole('list', { name: 'Compared runs' })
     ).toBeNull()
@@ -1195,7 +1205,7 @@ describe('EvalCompareDetails', () => {
       expect(screen.queryByText('Tokens per step')).toBeNull()
       const stepsSection = screen
         .getByText('Steps')
-        .closest<HTMLElement>('.eval-steps-bubble')!
+        .closest<HTMLElement>('[data-detail-section="steps"]')!
       expect(stepsSection).toBeVisible()
 
       // Cost is null everywhere, so the metric toggle is completely hidden and zero swatch legends exist.
@@ -1349,7 +1359,7 @@ describe('EvalCompareDetails', () => {
 
       const stepsSection = screen
         .getByText('Steps')
-        .closest<HTMLElement>('.eval-steps-bubble')!
+        .closest<HTMLElement>('[data-detail-section="steps"]')!
       // Passing bar keeps its run colour; failed bar paints var(--color-error) directly without overlay pills.
       const baseBar = stepsSection.querySelector(
         '[data-step-bar="run-base:b-m1"]'
@@ -1644,7 +1654,7 @@ describe('EvalCompareDetails', () => {
 
       const stepsSection = screen
         .getByText('Steps')
-        .closest<HTMLElement>('.eval-steps-bubble')!
+        .closest<HTMLElement>('[data-detail-section="steps"]')!
 
       // Defaults to Step 2 where target failed, and hydrates BOTH runs present at Step 2!
       expect(
@@ -1839,7 +1849,7 @@ describe('EvalCompareDetails', () => {
 
     const stepsSection = screen
       .getByText('Steps')
-      .closest<HTMLElement>('.eval-steps-bubble')!
+      .closest<HTMLElement>('[data-detail-section="steps"]')!
     const stepGroup = within(stepsSection).getByRole('group', { name: 'step' })
     expect(within(stepGroup).queryByText('· base')).toBeNull()
     expect(within(stepGroup).getByText('bash_command')).toBeVisible()
@@ -2112,7 +2122,14 @@ describe('EvalCompareDetails', () => {
     const driftedInputDetails = screen
       .getByText('Input', { selector: 'summary span' })
       .closest('details') as HTMLDetailsElement
-    expect(driftedInputDetails.open).toBe(true)
+    expect(driftedInputDetails.open).toBe(false)
+    expect(driftedInputDetails.querySelector('summary')).toHaveTextContent(
+      /differs/
+    )
+    await fireEvent.click(driftedInputDetails.querySelector('summary')!)
+    await waitFor(() => {
+      expect(driftedInputDetails.open).toBe(true)
+    })
     expect(
       driftedInputDetails.querySelectorAll('.compare-step-tinted-card')
     ).toHaveLength(2)

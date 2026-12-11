@@ -737,7 +737,7 @@ test('associated logs reuse summary cards and open the full log without losing t
   await expect(card).toContainText('WARN (13)')
   await expect(card.locator('.signal-row__badge')).toHaveText('WARN (13)')
   await expect(card.locator('.signal-row__title')).toHaveText(
-    'order.delayed · Log event'
+    /^\s*order\.delayed\s*Log event\s*$/
   )
   await expect(associated.locator(':scope > div')).toHaveCount(0)
   const titleRows = await card
@@ -806,7 +806,7 @@ test('associated logs reuse summary cards and open the full log without losing t
   await expect(eventsHeading.getByLabel('2 events')).toHaveText('[2]')
   await expect(eventsHeading.locator('svg')).toHaveCount(1)
   await expect(eventCard.locator('.signal-row__title-cluster')).toHaveText(
-    /^\s*target event\s*·\s*Span event\s*$/
+    /^\s*target event\s*Span event\s*$/
   )
   await expect(eventCard).toHaveAttribute('aria-expanded', 'false')
   await eventCard.click()
@@ -977,12 +977,8 @@ test('detail targets reopen the panel with independent native disclosures', asyn
     await expect(fields).toHaveAttribute('open')
     await expect(activity).toHaveAttribute('open')
     await expect(activity.locator('details')).toHaveCount(0)
-    await expect(links).toHaveText('Links [0]')
-    await expect(links.getByLabel('0 links')).toHaveText('[0]')
-    await expect(
-      links.locator('details, summary, .collapse-content')
-    ).toHaveCount(0)
-    for (const section of [fields, activity, links]) {
+    await expect(links).toHaveCount(0)
+    for (const section of [fields, activity]) {
       await expect(
         section.locator(':scope > .detail-bubble__heading')
       ).toBeInViewport({
@@ -998,16 +994,8 @@ test('detail targets reopen the panel with independent native disclosures', asyn
     })
     await fields.locator(':scope > summary').focus()
     await page.keyboard.press('Enter')
-    await expect(fields).toHaveAttribute('open')
+    await expect(fields).not.toHaveAttribute('open')
     await expect(activity).toHaveAttribute('open')
-    const extraHeight = await links.evaluate(element => {
-      const heading = element.querySelector('.detail-bubble__heading')!
-      return (
-        element.getBoundingClientRect().height -
-        heading.getBoundingClientRect().height
-      )
-    })
-    expect(Math.abs(extraHeight)).toBeLessThan(1)
     await page.keyboard.press('Enter')
     await expect(fields).toHaveAttribute('open')
     await page.getByRole('button', { name: 'Collapse details' }).click()

@@ -1014,15 +1014,6 @@
             (row.runID
               ? defaultEvalRunColor(row.runID, themeSignal.value)
               : 'var(--color-primary)')}
-          {#snippet stepTraceTrailing()}
-            {#if row.traceRef !== null}
-              <StepTraceLink
-                variant="icon"
-                traceID={row.traceRef.traceID}
-                spanID={row.traceRef.spanID}
-              />
-            {/if}
-          {/snippet}
           <tr
             class="table-row item-state"
             class:table-row--selected={selectedRowID === row.id}
@@ -1058,7 +1049,6 @@
                 subtreeCollapsed={row.subtreeCollapsed}
                 toggleLabel={toggleLabelForRow(row)}
                 onToggle={row.toggleKey ? () => toggleNode(row) : undefined}
-                trailing={row.traceRef !== null ? stepTraceTrailing : undefined}
                 titleClass="flex min-w-0 items-center overflow-hidden"
               >
                 <span class="flex min-w-0 flex-1 items-center overflow-hidden">
@@ -1096,6 +1086,15 @@
                       class:text-subtle={row.qualifierTone !== 'error'}
                     >
                       {row.qualifier}
+                    </span>
+                  {/if}
+                  {#if row.traceRef !== null}
+                    <span class="ml-1 inline-flex shrink-0 items-center">
+                      <StepTraceLink
+                        variant="icon"
+                        traceID={row.traceRef.traceID}
+                        spanID={row.traceRef.spanID}
+                      />
                     </span>
                   {/if}
                 </span>

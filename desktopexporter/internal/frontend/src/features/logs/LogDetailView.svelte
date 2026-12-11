@@ -1,11 +1,12 @@
 <script lang="ts">
   import type { Snippet } from 'svelte'
   import type { LogData } from '@/types/api-types'
-  import PaneHeader from '@/components/shared/Layout/PaneHeader.svelte'
   import { LogIcon } from '@/icons'
   import ExportButton from '@/components/shared/Detail/ExportButton.svelte'
   import ValueCopyButton from '@/components/shared/ValueCopyButton.svelte'
   import { readOTLPText } from '@/services/files/export-service'
+  import DetailStack from '@/components/shared/Detail/DetailStack.svelte'
+  import DetailBubble from '@/components/shared/Detail/DetailBubble.svelte'
   import DetailViews from '@/components/shared/Detail/DetailViews.svelte'
   import DetailViewTabs, {
     type DetailViewMode,
@@ -13,7 +14,7 @@
   import ScrollToTopButton from '@/components/shared/ScrollToTopButton.svelte'
   import LogField from '@/components/shared/Detail/DetailProperty.svelte'
   import AttributeRows from '@/components/shared/Detail/AttributeRows.svelte'
-  import AssociatedTrace from '@/components/shared/Detail/AssociatedTrace.svelte'
+  import TelemetryIconLink from '@/components/shared/Detail/TelemetryIconLink.svelte'
   import { severityLabel as buildSeverityLabel } from '@/features/logs/log-severity'
   import LogSeverity from './LogSeverity.svelte'
   import { formatTimestamp } from '@/utils/time'
@@ -99,211 +100,219 @@
   )
 </script>
 
+{#snippet logIcon()}<LogIcon
+    class="size-4 shrink-0 text-subtle"
+    aria-hidden="true"
+  />{/snippet}
+
+{#snippet logActions()}
+  <DetailViewTabs id={detailViewID} bind:view={detailView} />
+  {#if actionLog}
+    <div class="header-icon-controls" role="group" aria-label="Log actions">
+      {#if actionLog.traceID}
+        <TelemetryIconLink
+          variant="icon"
+          showLogs={false}
+          traceID={actionLog.traceID}
+          spanID={actionLog.spanID}
+        />
+      {/if}
+      <ValueCopyButton
+        label="log"
+        tooltip="Copy log"
+        loadText={loadLogJSON}
+        sourceKey={actionLog}
+      />
+      <ExportButton signal="log" id={actionLog.logRef} />
+    </div>
+  {/if}
+{/snippet}
+
+{#snippet logSection()}
+  <DetailBubble label="Log" icon={logIcon} action={logActions} contained>
+    {#if error}<p class="p-3" role="alert">Error: {error}</p>{/if}
+    {#if log}
+      <div class="log-detail-panel__body">
+        <div class="log-detail-panel__scroll" bind:this={scrollEl}>
+          <DetailViews
+            id={detailViewID}
+            showTabs={false}
+            bind:view={detailView}
+            record={log}
+            refreshKey={log}
+            bind:displayedRecord={rawLog}
+            wholeURL={exportURL}
+            scopes={[
+              {
+                id: 'log',
+                label: 'Log',
+                url: exportURL,
+              },
+            ]}
+            reveal={resolvedTarget}
+          >
+            <table
+              class="detail-fields w-full"
+              aria-label="Log fields"
+              data-field-source="log"
+            >
+              <tbody>
+                <LogField
+                  fieldName="timeUnixNano"
+                  fieldType="fixed64"
+                  fieldValue={log.timestamp.toString()}
+                  timestampLabel={formatTimestamp(
+                    log.timestamp,
+                    timeContext.tz,
+                    'milliseconds'
+                  )}
+                />
+                <LogField
+                  fieldName="observedTimeUnixNano"
+                  fieldType="fixed64"
+                  fieldValue={log.observedTimestamp.toString()}
+                  timestampLabel={formatTimestamp(
+                    log.observedTimestamp,
+                    timeContext.tz,
+                    'milliseconds'
+                  )}
+                />
+                <LogField
+                  fieldName="severityText"
+                  fieldType="string"
+                  fieldValue={log.severityText}
+                >
+                  {#snippet value()}<LogSeverity
+                      number={log.severityNumber}
+                      text={log.severityText}
+                    >
+                      {log.severityText === '' ? '""' : log.severityText}
+                    </LogSeverity>{/snippet}
+                </LogField>
+                <LogField
+                  fieldName="severityNumber"
+                  fieldType="enum"
+                  fieldValue={String(log.severityNumber)}
+                >
+                  {#snippet value()}<LogSeverity
+                      number={log.severityNumber}
+                      text={log.severityText}
+                    >
+                      {log.severityNumber} ({severityLabel})
+                    </LogSeverity>{/snippet}
+                </LogField>
+                {#if log.spanID && !log.traceID}
+                  <LogField
+                    identifier
+                    fieldName="spanId"
+                    fieldType="bytes"
+                    fieldValue={log.spanID}
+                  />
+                {/if}
+                {#if log.body}
+                  <LogField
+                    fieldName="body"
+                    fieldSource="log"
+                    fieldType={log.body.kind}
+                    typedValue={log.body}
+                  />
+                {/if}
+                <LogField
+                  fieldName="eventName"
+                  fieldType="string"
+                  fieldValue={log.eventName}
+                />
+                <LogField
+                  fieldName="flags"
+                  fieldType="uint32"
+                  fieldValue={String(log.flags)}
+                />
+                <LogField
+                  fieldName="droppedAttributesCount"
+                  fieldType="uint32"
+                  fieldValue={String(log.droppedAttributesCount)}
+                />
+                <AttributeRows attributes={log.attributes} owner="log" />
+                <AttributeRows
+                  attributes={log.resource.attributes}
+                  owner="resource"
+                  origin="resource"
+                />
+                <LogField
+                  fieldName="droppedAttributesCount"
+                  origin="resource"
+                  fieldType="uint32"
+                  fieldValue={String(log.resource.droppedAttributesCount)}
+                />
+                {#if log.resourceSchemaURL !== undefined}
+                  <LogField
+                    fieldName="schemaUrl"
+                    origin="resource"
+                    fieldType="string"
+                    fieldValue={log.resourceSchemaURL}
+                  />
+                {/if}
+                <LogField
+                  fieldName="name"
+                  origin="scope"
+                  fieldType="string"
+                  fieldValue={log.scope.name}
+                />
+                <LogField
+                  fieldName="version"
+                  origin="scope"
+                  fieldType="string"
+                  fieldValue={log.scope.version}
+                />
+                {#if log.scopeSchemaURL !== undefined}
+                  <LogField
+                    fieldName="schemaUrl"
+                    origin="scope"
+                    fieldType="string"
+                    fieldValue={log.scopeSchemaURL}
+                  />
+                {/if}
+                <AttributeRows
+                  attributes={log.scope.attributes}
+                  owner="scope"
+                  origin="scope"
+                />
+                <LogField
+                  fieldName="droppedAttributesCount"
+                  origin="scope"
+                  fieldType="uint32"
+                  fieldValue={String(log.scope.droppedAttributesCount)}
+                />
+              </tbody>
+            </table>
+          </DetailViews>
+        </div>
+        <ScrollToTopButton
+          visible={scrolled}
+          label="Scroll log to top"
+          onclick={scrollToTop}
+        />
+      </div>
+    {:else if !loading && !error}<p class="p-3 text-subtle">
+        Select a log to view details
+      </p>{/if}
+  </DetailBubble>
+{/snippet}
+
 <div
   class="log-detail-panel"
   data-field-source="log"
   use:revealDetailField={resolvedTarget}
 >
-  <PaneHeader pill mode="title" title="Log" ariaLabel="Log record">
-    {#snippet leading()}<LogIcon
-        class="size-4 text-subtle"
-        aria-hidden="true"
-      />{/snippet}
-    {#snippet metaRight()}
-      <DetailViewTabs id={detailViewID} bind:view={detailView} />
-      {#if actionLog}
-        <div class="header-icon-controls" role="group" aria-label="Log actions">
-          <ValueCopyButton
-            label="log"
-            tooltip="Copy log"
-            loadText={loadLogJSON}
-            sourceKey={actionLog}
-          />
-          <ExportButton signal="log" id={actionLog.logRef} />
-        </div>
-      {/if}
-    {/snippet}
-  </PaneHeader>
+  <DetailStack
+    label="Log details"
+    storageKey="log-detail-section-sizes"
+    sections={[{ id: 'log', content: logSection }]}
+  />
 
-  {#if error}<p class="p-3" role="alert">Error: {error}</p>{/if}
-  {#if log}
-    {#if actionLog?.traceID}
-      <div class="log-detail-panel__trace">
-        <AssociatedTrace
-          traceID={actionLog.traceID}
-          spanID={actionLog.spanID}
-        />
-      </div>
-    {/if}
-
-    <div class="log-detail-panel__body">
-      <div class="log-detail-panel__scroll" bind:this={scrollEl}>
-        <DetailViews
-          id={detailViewID}
-          showTabs={false}
-          bind:view={detailView}
-          record={log}
-          refreshKey={log}
-          bind:displayedRecord={rawLog}
-          wholeURL={exportURL}
-          scopes={[
-            {
-              id: 'log',
-              label: 'Log',
-              url: exportURL,
-            },
-          ]}
-          reveal={resolvedTarget}
-        >
-          <table
-            class="detail-fields w-full"
-            aria-label="Log fields"
-            data-field-source="log"
-          >
-            <tbody>
-              <LogField
-                fieldName="timeUnixNano"
-                fieldType="fixed64"
-                fieldValue={log.timestamp.toString()}
-                timestampLabel={formatTimestamp(
-                  log.timestamp,
-                  timeContext.tz,
-                  'milliseconds'
-                )}
-              />
-              <LogField
-                fieldName="observedTimeUnixNano"
-                fieldType="fixed64"
-                fieldValue={log.observedTimestamp.toString()}
-                timestampLabel={formatTimestamp(
-                  log.observedTimestamp,
-                  timeContext.tz,
-                  'milliseconds'
-                )}
-              />
-              <LogField
-                fieldName="severityText"
-                fieldType="string"
-                fieldValue={log.severityText}
-              >
-                {#snippet value()}<LogSeverity
-                    number={log.severityNumber}
-                    text={log.severityText}
-                  >
-                    {log.severityText === '' ? '""' : log.severityText}
-                  </LogSeverity>{/snippet}
-              </LogField>
-              <LogField
-                fieldName="severityNumber"
-                fieldType="enum"
-                fieldValue={String(log.severityNumber)}
-              >
-                {#snippet value()}<LogSeverity
-                    number={log.severityNumber}
-                    text={log.severityText}
-                  >
-                    {log.severityNumber} ({severityLabel})
-                  </LogSeverity>{/snippet}
-              </LogField>
-              {#if log.spanID && !log.traceID}
-                <LogField
-                  identifier
-                  fieldName="spanId"
-                  fieldType="bytes"
-                  fieldValue={log.spanID}
-                />
-              {/if}
-              {#if log.body}
-                <LogField
-                  fieldName="body"
-                  fieldSource="log"
-                  fieldType={log.body.kind}
-                  typedValue={log.body}
-                />
-              {/if}
-              <LogField
-                fieldName="eventName"
-                fieldType="string"
-                fieldValue={log.eventName}
-              />
-              <LogField
-                fieldName="flags"
-                fieldType="uint32"
-                fieldValue={String(log.flags)}
-              />
-              <LogField
-                fieldName="droppedAttributesCount"
-                fieldType="uint32"
-                fieldValue={String(log.droppedAttributesCount)}
-              />
-              <AttributeRows attributes={log.attributes} owner="log" />
-              <AttributeRows
-                attributes={log.resource.attributes}
-                owner="resource"
-                origin="resource"
-              />
-              <LogField
-                fieldName="droppedAttributesCount"
-                origin="resource"
-                fieldType="uint32"
-                fieldValue={String(log.resource.droppedAttributesCount)}
-              />
-              {#if log.resourceSchemaURL !== undefined}
-                <LogField
-                  fieldName="schemaUrl"
-                  origin="resource"
-                  fieldType="string"
-                  fieldValue={log.resourceSchemaURL}
-                />
-              {/if}
-              <LogField
-                fieldName="name"
-                origin="scope"
-                fieldType="string"
-                fieldValue={log.scope.name}
-              />
-              <LogField
-                fieldName="version"
-                origin="scope"
-                fieldType="string"
-                fieldValue={log.scope.version}
-              />
-              {#if log.scopeSchemaURL !== undefined}
-                <LogField
-                  fieldName="schemaUrl"
-                  origin="scope"
-                  fieldType="string"
-                  fieldValue={log.scopeSchemaURL}
-                />
-              {/if}
-              <AttributeRows
-                attributes={log.scope.attributes}
-                owner="scope"
-                origin="scope"
-              />
-              <LogField
-                fieldName="droppedAttributesCount"
-                origin="scope"
-                fieldType="uint32"
-                fieldValue={String(log.scope.droppedAttributesCount)}
-              />
-            </tbody>
-          </table>
-        </DetailViews>
-      </div>
-      <ScrollToTopButton
-        visible={scrolled}
-        label="Scroll log to top"
-        onclick={scrollToTop}
-      />
-    </div>
-
-    {#if footer}
-      {@render footer()}
-    {/if}
-  {:else if !loading && !error}<p class="p-3 text-subtle">
-      Select a log to view details
-    </p>{/if}
+  {#if log && footer}
+    {@render footer()}
+  {/if}
 </div>
 
 <style lang="postcss">
@@ -314,12 +323,8 @@
   }
 
   .log-detail-panel__scroll {
-    @apply flex-1 min-h-0 overflow-y-auto;
+    @apply min-h-0 flex-1 overflow-y-auto;
     scrollbar-width: thin;
-  }
-
-  .log-detail-panel__trace {
-    @apply shrink-0 pt-2;
   }
 
   .log-detail-panel__body {

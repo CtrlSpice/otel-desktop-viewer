@@ -78,7 +78,7 @@ describe('ActivityPanel', () => {
     const card = screen.getByRole('button')
     await waitFor(() =>
       expect(card.querySelector('.signal-row__title')).toHaveTextContent(
-        'bash · Log event · Pi'
+        /^bash\s*Log event\s*·\s*Pi$/
       )
     )
     expect(request).toHaveBeenCalledExactlyOnceWith(
@@ -122,7 +122,7 @@ describe('ActivityPanel', () => {
       screen
         .getByRole('region', { name: 'Log summary' })
         .querySelector('.signal-row__title')
-    ).toHaveTextContent(/^order.delayed · Log event$/)
+    ).toHaveTextContent(/^order\.delayed\s*Log event$/)
     expect(container.querySelectorAll('details, summary')).toHaveLength(0)
     expect(
       screen.getByRole('region', { name: 'Event cache.hit' }).parentElement

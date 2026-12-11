@@ -127,13 +127,12 @@
     onDisplayedStepChange,
   }: Props = $props()
 
-  let rootEl = $state<HTMLDivElement | null>(null)
+  let bodyEl = $state<HTMLDivElement | null>(null)
   let fieldsTableEl = $state<HTMLTableElement | null>(null)
   let minFieldsHeightPx = $state(0)
   let userMetric = $state<EvalStepChartMetric>('tokens')
   let selectedGroupKey = $state<string | null>(null)
   let selectedLocalIndex = $state<number | null>(null)
-  let forceOpenNonce = $state(0)
   let pendingJump = $state.raw<EvalStepJumpRequest | null>(null)
   let pendingFocus = $state.raw<EvalFocusedStep | null>(null)
   let lastResetKey = $state<unknown>(undefined)
@@ -290,7 +289,12 @@
       lastHasSteps = hasAnySteps
     } else {
       if (hasAnySteps && !lastHasSteps) {
-        forceOpenNonce++
+        const detailsEl = bodyEl?.closest<HTMLDetailsElement>(
+          'details.detail-bubble__disclosure'
+        )
+        if (detailsEl && !detailsEl.open) {
+          detailsEl.open = true
+        }
       }
       lastHasSteps = hasAnySteps
     }
@@ -428,11 +432,11 @@
     }
     untrack(() => {
       pendingJump = null
-      const detailsEl = rootEl?.querySelector<HTMLDetailsElement>(
+      const detailsEl = bodyEl?.closest<HTMLDetailsElement>(
         'details.detail-bubble__disclosure'
       )
       if (detailsEl && !detailsEl.open) {
-        forceOpenNonce++
+        detailsEl.open = true
       }
       userSelectedStep = true
       selectedGroupKey = group.groupKey
@@ -465,20 +469,20 @@
     if (targetIdx === -1) return
     untrack(() => {
       pendingFocus = null
-      const detailsEl = rootEl?.querySelector<HTMLDetailsElement>(
+      const detailsEl = bodyEl?.closest<HTMLDetailsElement>(
         'details.detail-bubble__disclosure'
       )
       if (detailsEl && !detailsEl.open) {
-        forceOpenNonce++
+        detailsEl.open = true
       }
       userSelectedStep = true
       selectedGroupKey = group.groupKey
       selectedLocalIndex = targetIdx
       void tick().then(() => {
-        rootEl
+        detailsEl
           ?.querySelector<HTMLElement>('.detail-bubble__heading')
           ?.scrollIntoView?.({ block: 'nearest' })
-        rootEl
+        bodyEl
           ?.querySelector<HTMLElement>('.detail-nav')
           ?.scrollIntoView?.({ block: 'nearest' })
       })
@@ -643,7 +647,7 @@
     }
   })
 
-  let chartModel = $derived(buildEvalStepChartModel(resolvedGroups, userMetric))
+  let chartModel = $derived(buildEvalStepChartModel(groups, userMetric))
 
   let activeGroupFailedIndices = $derived.by((): number[] => {
     if (!activeGroup) return []
@@ -715,14 +719,14 @@
   }
 
   function preserveScrollAnchor(applyChange: () => void) {
-    const beforeTop = rootEl?.getBoundingClientRect().top ?? null
+    const beforeTop = bodyEl?.getBoundingClientRect().top ?? null
     applyChange()
-    if (beforeTop === null || !rootEl) return
+    if (beforeTop === null || !bodyEl) return
     void tick().then(() => {
-      if (!rootEl) return
-      const scroller = findScrollableParent(rootEl)
+      if (!bodyEl) return
+      const scroller = findScrollableParent(bodyEl)
       if (!scroller) return
-      const afterTop = rootEl.getBoundingClientRect().top
+      const afterTop = bodyEl.getBoundingClientRect().top
       const delta = afterTop - beforeTop
       if (Math.abs(delta) > 0.5) {
         scroller.scrollTop += delta
@@ -1304,504 +1308,490 @@
   {/if}
 {/snippet}
 
-<div bind:this={rootEl} class="eval-steps-bubble">
-  {#key forceOpenNonce}
-    <DetailBubble
-      label="Steps"
-      labelSuffix={resolvedGroups.length === 1 && singleGroupDisplayCount > 0
-        ? singleCountSuffix
-        : undefined}
-      action={hasHeaderAction ? headerAction : undefined}
-      initialOpen={totalStepCount > 0}
-      disabled={totalStepCount === 0}
-    >
-      <div class="eval-steps-body">
-        {#if chartModel.hasChartContent}
-          <EvalStepChart
-            model={chartModel}
-            groups={resolvedGroups}
-            activeGroupKey={activeGroup?.groupKey ?? null}
-            activeStepIndex={activeIndex}
-            {resetKey}
-            onSelectStep={selectStepInGroup}
-          />
-        {/if}
+<DetailBubble
+  label="Steps"
+  labelSuffix={resolvedGroups.length === 1 && singleGroupDisplayCount > 0
+    ? singleCountSuffix
+    : undefined}
+  action={hasHeaderAction ? headerAction : undefined}
+  initialOpen={totalStepCount > 0}
+  disabled={totalStepCount === 0}
+>
+  <div bind:this={bodyEl} class="eval-steps-body">
+    {#if chartModel.hasChartContent}
+      <EvalStepChart
+        model={chartModel}
+        {groups}
+        activeGroupKey={activeGroup?.groupKey ?? null}
+        activeStepIndex={activeIndex}
+        {resetKey}
+        onSelectStep={selectStepInGroup}
+      />
+    {/if}
 
-        {#if isCompareMode && activeIndex !== null && presentRunSteps.length > 0}
-          <div class="flex items-center justify-center pt-1 pb-0.5">
-            <DetailNav
-              index={activeIndex}
-              total={Math.max(maxCompareSteps, maxLoadedCompareSteps)}
-              label="step"
-              onFirst={() => selectCompareSlot(0)}
-              onPrev={() => stepBy(-1)}
-              onNext={() => stepBy(1)}
-              onLast={() =>
-                selectCompareSlot(Math.max(0, maxLoadedCompareSteps - 1))}
-            />
-          </div>
+    {#if isCompareMode && activeIndex !== null && presentRunSteps.length > 0}
+      <div class="flex items-center justify-center pt-1 pb-0.5">
+        <DetailNav
+          index={activeIndex}
+          total={Math.max(maxCompareSteps, maxLoadedCompareSteps)}
+          label="step"
+          onFirst={() => selectCompareSlot(0)}
+          onPrev={() => stepBy(-1)}
+          onNext={() => stepBy(1)}
+          onLast={() =>
+            selectCompareSlot(Math.max(0, maxLoadedCompareSteps - 1))}
+        />
+      </div>
 
-          <div
-            class="step-fields-wrap"
-            style:min-height={minFieldsHeightPx > 0
-              ? `${minFieldsHeightPx}px`
-              : undefined}
-          >
-            <table
-              bind:this={fieldsTableEl}
-              class="detail-fields w-full"
-              aria-label="Selected step fields"
-            >
-              <tbody>
-                {#if compareSharedStep}
-                  <DetailProperty
-                    fieldName="step"
-                    qualifier={compareSharedStep.kind &&
-                    compareSharedStep.kind !== compareSharedStep.name
-                      ? compareSharedStep.kind
-                      : undefined}
-                    fieldType=""
-                    fieldValue={compareSharedStep.name}
-                    showType={false}
-                    sourceKey={compareSharedStep.sourceKey}
+      <div
+        class="step-fields-wrap"
+        style:min-height={minFieldsHeightPx > 0
+          ? `${minFieldsHeightPx}px`
+          : undefined}
+      >
+        <table
+          bind:this={fieldsTableEl}
+          class="detail-fields w-full"
+          aria-label="Selected step fields"
+        >
+          <tbody>
+            {#if compareSharedStep}
+              <DetailProperty
+                fieldName="step"
+                qualifier={compareSharedStep.kind &&
+                compareSharedStep.kind !== compareSharedStep.name
+                  ? compareSharedStep.kind
+                  : undefined}
+                fieldType=""
+                fieldValue={compareSharedStep.name}
+                showType={false}
+                sourceKey={compareSharedStep.sourceKey}
+              >
+                {#snippet value()}
+                  <span
+                    class="flex w-full min-w-0 flex-wrap items-center justify-between gap-x-3 gap-y-1"
                   >
-                    {#snippet value()}
-                      <span
-                        class="flex w-full min-w-0 flex-wrap items-center justify-between gap-x-3 gap-y-1"
-                      >
-                        <span class="inline-flex min-w-0 items-center gap-1.5">
-                          <EvalStepIcon
-                            kind={compareSharedStep.kind}
-                            hasError={false}
-                            color="var(--color-subtle)"
-                          />
-                          <span class="min-w-0">{compareSharedStep.name}</span>
-                        </span>
-                        {#if compareSharedTrace}
-                          <span class="ml-auto shrink-0">
-                            <StepTraceLink
-                              variant="named"
-                              traceID={compareSharedTrace.traceID}
-                              spanID={compareSharedTrace.spanID}
-                            />
-                          </span>
-                        {/if}
+                    <span class="inline-flex min-w-0 items-center gap-1.5">
+                      <EvalStepIcon
+                        kind={compareSharedStep.kind}
+                        hasError={false}
+                        color="var(--color-subtle)"
+                      />
+                      <span class="min-w-0">{compareSharedStep.name}</span>
+                    </span>
+                    {#if compareSharedTrace}
+                      <span class="ml-auto shrink-0">
+                        <StepTraceLink
+                          variant="named"
+                          traceID={compareSharedTrace.traceID}
+                          spanID={compareSharedTrace.spanID}
+                        />
                       </span>
-                    {/snippet}
-                  </DetailProperty>
-                {:else}
-                  <tr
-                    class="detail-property"
-                    data-field="step"
-                    data-field-kind="field"
+                    {/if}
+                  </span>
+                {/snippet}
+              </DetailProperty>
+            {:else}
+              <tr
+                class="detail-property"
+                data-field="step"
+                data-field-kind="field"
+              >
+                <td class="detail-property__cell" colspan="1">
+                  <div
+                    class="detail-property__card item-state"
+                    role="group"
+                    aria-label="step"
                   >
-                    <td class="detail-property__cell" colspan="1">
-                      <div
-                        class="detail-property__card item-state"
-                        role="group"
-                        aria-label="step"
-                      >
-                        <div class="detail-property__header">
-                          <div class="detail-property__heading">
-                            <span class="detail-property__key">step</span>
-                          </div>
-                        </div>
-                        <div class="detail-property__body">
-                          <div class="dot-metric-list">
-                            {#each presentRunSteps as entry (entry.group.groupKey)}
-                              {@const stepName = stepDisplayName(entry.step)}
-                              {@const stepKind =
-                                entry.step.kind?.trim() || null}
-                              {@const stepTrace = atomicTraceRef(entry.step)}
-                              <div
-                                class="dot-metric-row"
-                                use:floatingTooltip={entry.group.isBase
-                                  ? `${entry.group.name} · base`
-                                  : entry.group.name}
+                    <div class="detail-property__header">
+                      <div class="detail-property__heading">
+                        <span class="detail-property__key">step</span>
+                      </div>
+                    </div>
+                    <div class="detail-property__body">
+                      <div class="dot-metric-list">
+                        {#each presentRunSteps as entry (entry.group.groupKey)}
+                          {@const stepName = stepDisplayName(entry.step)}
+                          {@const stepKind = entry.step.kind?.trim() || null}
+                          {@const stepTrace = atomicTraceRef(entry.step)}
+                          <div
+                            class="dot-metric-row"
+                            use:floatingTooltip={entry.group.isBase
+                              ? `${entry.group.name} · base`
+                              : entry.group.name}
+                          >
+                            <div class="dot-metric-row__left">
+                              <span
+                                class="eval-dot dot-metric-row__dot shrink-0"
+                                style:background-color={entry.group.color}
+                                aria-hidden="true"
+                              ></span>
+                              <span class="sr-only">
+                                {entry.group.name}{entry.group.isBase
+                                  ? ' (base)'
+                                  : ''}:{' '}
+                              </span>
+                              <span
+                                class="inline-flex min-w-0 items-center gap-1.5 text-sm text-base-content"
                               >
-                                <div class="dot-metric-row__left">
-                                  <span
-                                    class="eval-dot dot-metric-row__dot shrink-0"
-                                    style:background-color={entry.group.color}
-                                    aria-hidden="true"
-                                  ></span>
-                                  <span class="sr-only">
-                                    {entry.group.name}{entry.group.isBase
-                                      ? ' (base)'
-                                      : ''}:{' '}
-                                  </span>
-                                  <span
-                                    class="inline-flex min-w-0 items-center gap-1.5 text-sm text-base-content"
-                                  >
-                                    <EvalStepIcon
-                                      kind={entry.step.kind}
-                                      hasError={entry.stepFailed}
-                                      color={entry.group.color}
-                                    />
-                                    <span class="min-w-0 truncate">
-                                      {stepName}
-                                    </span>
-                                  </span>
-                                  {#if stepKind && stepKind !== stepName}
-                                    <span class="shrink-0 text-xs text-subtle">
-                                      · {stepKind}
-                                    </span>
-                                  {/if}
-                                  {#if entry.group.isBase}
-                                    <span
-                                      class="shrink-0 text-xs text-secondary"
-                                    >
-                                      · base
-                                    </span>
-                                  {/if}
-                                </div>
-                                {#if stepTrace}
-                                  <span class="ml-auto shrink-0">
-                                    <StepTraceLink
-                                      variant="named"
-                                      traceID={stepTrace.traceID}
-                                      spanID={stepTrace.spanID}
-                                    />
-                                  </span>
-                                {/if}
-                              </div>
-                            {/each}
+                                <EvalStepIcon
+                                  kind={entry.step.kind}
+                                  hasError={entry.stepFailed}
+                                  color={entry.group.color}
+                                />
+                                <span class="min-w-0 truncate">
+                                  {stepName}
+                                </span>
+                              </span>
+                              {#if stepKind && stepKind !== stepName}
+                                <span class="shrink-0 text-xs text-subtle">
+                                  · {stepKind}
+                                </span>
+                              {/if}
+                              {#if entry.group.isBase}
+                                <span class="shrink-0 text-xs text-secondary">
+                                  · base
+                                </span>
+                              {/if}
+                            </div>
+                            {#if stepTrace}
+                              <span class="ml-auto shrink-0">
+                                <StepTraceLink
+                                  variant="named"
+                                  traceID={stepTrace.traceID}
+                                  spanID={stepTrace.spanID}
+                                />
+                              </span>
+                            {/if}
                           </div>
-                        </div>
+                        {/each}
                       </div>
-                    </td>
-                  </tr>
-                {/if}
+                    </div>
+                  </div>
+                </td>
+              </tr>
+            {/if}
 
-                {#if compareErroredSteps.length > 0}
-                  <tr
-                    class="detail-property"
-                    data-field="error_message"
-                    data-field-kind="field"
+            {#if compareErroredSteps.length > 0}
+              <tr
+                class="detail-property"
+                data-field="error_message"
+                data-field-kind="field"
+              >
+                <td class="detail-property__cell" colspan="1">
+                  <div
+                    class="detail-property__card"
+                    role="group"
+                    aria-label="error_message"
                   >
-                    <td class="detail-property__cell" colspan="1">
-                      <div
-                        class="detail-property__card"
-                        role="group"
-                        aria-label="error_message"
-                      >
-                        <div class="detail-property__header">
-                          <div class="detail-property__heading">
-                            <span class="detail-property__key">
-                              error_message
-                            </span>
-                          </div>
-                        </div>
-                        <div class="detail-property__body">
-                          <div class="compare-step-tinted-list">
-                            {#each compareErroredSteps as errItem (errItem.id)}
-                              <CompareStepTintedCard
-                                runName={errItem.entry.group.name}
-                                isBase={errItem.entry.group.isBase}
-                                color={errItem.entry.group.color}
-                                fieldName="error_message"
-                                value={{
-                                  kind: 'string',
-                                  value: errItem.message,
-                                }}
-                                sourceKey={errItem.sourceKey}
-                                path={`step-err-${errItem.entry.group.runID}-${errItem.entry.step.id}`}
-                                tone="error"
-                              />
-                            {/each}
-                          </div>
-                        </div>
+                    <div class="detail-property__header">
+                      <div class="detail-property__heading">
+                        <span class="detail-property__key">
+                          error_message
+                        </span>
                       </div>
-                    </td>
-                  </tr>
-                {/if}
+                    </div>
+                    <div class="detail-property__body">
+                      <div class="compare-step-tinted-list">
+                        {#each compareErroredSteps as errItem (errItem.id)}
+                          <CompareStepTintedCard
+                            runName={errItem.entry.group.name}
+                            isBase={errItem.entry.group.isBase}
+                            color={errItem.entry.group.color}
+                            fieldName="error_message"
+                            value={{
+                              kind: 'string',
+                              value: errItem.message,
+                            }}
+                            sourceKey={errItem.sourceKey}
+                            path={`step-err-${errItem.entry.group.runID}-${errItem.entry.step.id}`}
+                            tone="error"
+                          />
+                        {/each}
+                      </div>
+                    </div>
+                  </div>
+                </td>
+              </tr>
+            {/if}
 
-                {#if compareInputField}
-                  {@render compareAttributeCard(compareInputField)}
-                {/if}
+            {#if compareInputField}
+              {@render compareAttributeCard(compareInputField)}
+            {/if}
 
-                {#if compareOutputField}
-                  {@render compareAttributeCard(compareOutputField)}
-                {/if}
+            {#if compareOutputField}
+              {@render compareAttributeCard(compareOutputField)}
+            {/if}
 
-                {#if compareSharedStatus}
-                  <DetailProperty
-                    fieldName="status"
-                    fieldType="string"
-                    fieldValue={compareSharedStatus}
-                    showType={false}
-                    sourceKey={`compare-status:${activeIndex}:${compareSharedStatus}`}
-                  />
-                {:else if compareStatusEntries.length > 0}
-                  <tr
-                    class="detail-property"
-                    data-field="status"
-                    data-field-kind="field"
+            {#if compareSharedStatus}
+              <DetailProperty
+                fieldName="status"
+                fieldType="string"
+                fieldValue={compareSharedStatus}
+                showType={false}
+                sourceKey={`compare-status:${activeIndex}:${compareSharedStatus}`}
+              />
+            {:else if compareStatusEntries.length > 0}
+              <tr
+                class="detail-property"
+                data-field="status"
+                data-field-kind="field"
+              >
+                <td class="detail-property__cell" colspan="1">
+                  <div
+                    class="detail-property__card item-state"
+                    role="group"
+                    aria-label="status"
                   >
-                    <td class="detail-property__cell" colspan="1">
-                      <div
-                        class="detail-property__card item-state"
-                        role="group"
-                        aria-label="status"
-                      >
-                        <div class="detail-property__header">
-                          <div class="detail-property__heading">
-                            <span class="detail-property__key">status</span>
-                          </div>
-                        </div>
-                        <div class="detail-property__body">
-                          <div class="dot-metric-list">
-                            {#each compareStatusEntries as stItem (stItem.id)}
-                              <div
-                                class="dot-metric-row"
-                                use:floatingTooltip={stItem.entry.group.isBase
-                                  ? `${stItem.entry.group.name} · base`
-                                  : stItem.entry.group.name}
-                              >
-                                <div class="dot-metric-row__left">
-                                  <span
-                                    class="eval-dot dot-metric-row__dot shrink-0"
-                                    style:background-color={stItem.entry.group
-                                      .color}
-                                    aria-hidden="true"
-                                  ></span>
-                                  <span class="sr-only">
-                                    {stItem.entry.group.name}{stItem.entry.group
-                                      .isBase
-                                      ? ' (base)'
-                                      : ''}:{' '}
-                                  </span>
-                                  <span
-                                    class="min-w-0 text-sm text-base-content"
-                                  >
-                                    {stItem.label}
-                                  </span>
-                                  {#if stItem.entry.group.isBase}
-                                    <span
-                                      class="shrink-0 text-xs text-secondary"
-                                    >
-                                      · base
-                                    </span>
-                                  {/if}
-                                </div>
-                              </div>
-                            {/each}
-                          </div>
-                        </div>
+                    <div class="detail-property__header">
+                      <div class="detail-property__heading">
+                        <span class="detail-property__key">status</span>
                       </div>
-                    </td>
-                  </tr>
-                {/if}
+                    </div>
+                    <div class="detail-property__body">
+                      <div class="dot-metric-list">
+                        {#each compareStatusEntries as stItem (stItem.id)}
+                          <div
+                            class="dot-metric-row"
+                            use:floatingTooltip={stItem.entry.group.isBase
+                              ? `${stItem.entry.group.name} · base`
+                              : stItem.entry.group.name}
+                          >
+                            <div class="dot-metric-row__left">
+                              <span
+                                class="eval-dot dot-metric-row__dot shrink-0"
+                                style:background-color={stItem.entry.group
+                                  .color}
+                                aria-hidden="true"
+                              ></span>
+                              <span class="sr-only">
+                                {stItem.entry.group.name}{stItem.entry.group
+                                  .isBase
+                                  ? ' (base)'
+                                  : ''}:{' '}
+                              </span>
+                              <span class="min-w-0 text-sm text-base-content">
+                                {stItem.label}
+                              </span>
+                              {#if stItem.entry.group.isBase}
+                                <span class="shrink-0 text-xs text-secondary">
+                                  · base
+                                </span>
+                              {/if}
+                            </div>
+                          </div>
+                        {/each}
+                      </div>
+                    </div>
+                  </div>
+                </td>
+              </tr>
+            {/if}
 
-                {#if compareDurationRows.length > 0}
-                  {@render compareMetricCard('duration', compareDurationRows)}
-                {/if}
+            {#if compareDurationRows.length > 0}
+              {@render compareMetricCard('duration', compareDurationRows)}
+            {/if}
 
-                {#if compareTokenRows.length > 0}
-                  {@render compareMetricCard('tokens', compareTokenRows)}
-                {/if}
+            {#if compareTokenRows.length > 0}
+              {@render compareMetricCard('tokens', compareTokenRows)}
+            {/if}
 
-                {#if compareCostRows.length > 0}
-                  {@render compareMetricCard('cost', compareCostRows)}
-                {/if}
+            {#if compareCostRows.length > 0}
+              {@render compareMetricCard('cost', compareCostRows)}
+            {/if}
 
-                {#if compareExtrasField}
-                  {@render compareAttributeCard(compareExtrasField)}
-                {/if}
-              </tbody>
-            </table>
-          </div>
-        {:else if activeGroup && activeStep && activeIndex !== null}
-          {@const activeDisplayCount = Math.max(
-            activeGroup.stepCount,
+            {#if compareExtrasField}
+              {@render compareAttributeCard(compareExtrasField)}
+            {/if}
+          </tbody>
+        </table>
+      </div>
+    {:else if activeGroup && activeStep && activeIndex !== null}
+      {@const activeDisplayCount = Math.max(
+        activeGroup.stepCount,
+        activeGroup.steps.length
+      )}
+      {@const activeKind = activeStep.kind?.trim()}
+      {@const activeName = stepDisplayName(activeStep)}
+
+      <div class="flex items-center justify-center pt-1 pb-0.5">
+        <DetailNav
+          index={activeIndex}
+          total={Math.max(
+            activeDisplayCount - (activeGroup.stepOffset ?? 0),
             activeGroup.steps.length
           )}
-          {@const activeKind = activeStep.kind?.trim()}
-          {@const activeName = stepDisplayName(activeStep)}
-
-          <div class="flex items-center justify-center pt-1 pb-0.5">
-            <DetailNav
-              index={activeIndex}
-              total={Math.max(
-                activeDisplayCount - (activeGroup.stepOffset ?? 0),
-                activeGroup.steps.length
-              )}
-              label="step"
-              onFirst={() => selectStepInGroup(activeGroup.groupKey, 0)}
-              onPrev={() => stepBy(-1)}
-              onNext={() => stepBy(1)}
-              onLast={() =>
-                selectStepInGroup(
-                  activeGroup.groupKey,
-                  Math.max(0, activeGroup.steps.length - 1)
-                )}
-            />
-          </div>
-
-          <div
-            class="step-fields-wrap"
-            style:min-height={minFieldsHeightPx > 0
-              ? `${minFieldsHeightPx}px`
-              : undefined}
-          >
-            <table
-              bind:this={fieldsTableEl}
-              class="detail-fields w-full"
-              aria-label="Selected step fields"
-            >
-              <tbody>
-                <DetailProperty
-                  fieldName="step"
-                  qualifier={activeKind && activeKind !== activeName
-                    ? activeKind
-                    : undefined}
-                  fieldType=""
-                  fieldValue={activeName}
-                  showType={false}
-                  sourceKey={stepSourceKey}
-                >
-                  {#snippet value()}
-                    <span
-                      class="flex w-full min-w-0 flex-wrap items-center justify-between gap-x-3 gap-y-1"
-                    >
-                      <span class="inline-flex min-w-0 items-center gap-1.5">
-                        <EvalStepIcon
-                          kind={activeStep.kind}
-                          hasError={activeStepFailed}
-                          color={activeGroup.color}
-                        />
-                        <span class="min-w-0">{activeName}</span>
-                      </span>
-                      {#if stepTraceRef}
-                        <span class="ml-auto shrink-0">
-                          <StepTraceLink
-                            variant="named"
-                            traceID={stepTraceRef.traceID}
-                            spanID={stepTraceRef.spanID}
-                          />
-                        </span>
-                      {/if}
-                    </span>
-                  {/snippet}
-                </DetailProperty>
-                {#if stepErrorMessage}
-                  <DetailProperty
-                    fieldName="error_message"
-                    fieldType="string"
-                    fieldValue={stepErrorMessage}
-                    valueTone="error"
-                    showType={true}
-                    sourceKey={stepSourceKey}
-                  />
-                {/if}
-                {#if stepInput}
-                  <DetailProperty
-                    fieldName="input"
-                    fieldType={stepInput.kind}
-                    typedValue={stepInput}
-                    jsonText={structuredValueText(stepInput)}
-                    clampStructured={true}
-                    sourceKey={stepSourceKey}
-                  />
-                {/if}
-                {#if stepOutput}
-                  <DetailProperty
-                    fieldName="output"
-                    fieldType={stepOutput.kind}
-                    typedValue={stepOutput}
-                    jsonText={structuredValueText(stepOutput)}
-                    clampStructured={true}
-                    sourceKey={stepSourceKey}
-                  />
-                {/if}
-                {#if stepStatusLabel}
-                  <DetailProperty
-                    fieldName="status"
-                    fieldType="string"
-                    fieldValue={stepStatusLabel}
-                    showType={false}
-                    sourceKey={stepSourceKey}
-                  />
-                {/if}
-                {#if activeStep.duration !== null}
-                  <DetailProperty
-                    fieldName="duration"
-                    fieldType=""
-                    fieldValue={formatDuration(activeStep.duration)}
-                    showType={false}
-                    sourceKey={stepSourceKey}
-                  />
-                {/if}
-                {#if activeStepTokensText}
-                  <DetailProperty
-                    fieldName="tokens"
-                    fieldType=""
-                    fieldValue={activeStepTokensText}
-                    showType={false}
-                    sourceKey={stepSourceKey}
-                  />
-                {/if}
-                {#if activeStepCostText}
-                  <DetailProperty
-                    fieldName="cost"
-                    fieldType=""
-                    fieldValue={activeStepCostText}
-                    showType={false}
-                    sourceKey={stepSourceKey}
-                  />
-                {/if}
-                {#if stepExtras}
-                  <DetailProperty
-                    fieldName="extras"
-                    fieldType={stepExtras.kind}
-                    typedValue={stepExtras}
-                    jsonText={structuredValueText(stepExtras)}
-                    clampStructured={true}
-                    sourceKey={stepSourceKey}
-                  />
-                {/if}
-              </tbody>
-            </table>
-          </div>
-        {/if}
+          label="step"
+          onFirst={() => selectStepInGroup(activeGroup.groupKey, 0)}
+          onPrev={() => stepBy(-1)}
+          onNext={() => stepBy(1)}
+          onLast={() =>
+            selectStepInGroup(
+              activeGroup.groupKey,
+              Math.max(0, activeGroup.steps.length - 1)
+            )}
+        />
       </div>
-    </DetailBubble>
-  {/key}
-</div>
+
+      <div
+        class="step-fields-wrap"
+        style:min-height={minFieldsHeightPx > 0
+          ? `${minFieldsHeightPx}px`
+          : undefined}
+      >
+        <table
+          bind:this={fieldsTableEl}
+          class="detail-fields w-full"
+          aria-label="Selected step fields"
+        >
+          <tbody>
+            <DetailProperty
+              fieldName="step"
+              qualifier={activeKind && activeKind !== activeName
+                ? activeKind
+                : undefined}
+              fieldType=""
+              fieldValue={activeName}
+              showType={false}
+              sourceKey={stepSourceKey}
+            >
+              {#snippet value()}
+                <span
+                  class="flex w-full min-w-0 flex-wrap items-center justify-between gap-x-3 gap-y-1"
+                >
+                  <span class="inline-flex min-w-0 items-center gap-1.5">
+                    <EvalStepIcon
+                      kind={activeStep.kind}
+                      hasError={activeStepFailed}
+                      color={activeGroup.color}
+                    />
+                    <span class="min-w-0">{activeName}</span>
+                  </span>
+                  {#if stepTraceRef}
+                    <span class="ml-auto shrink-0">
+                      <StepTraceLink
+                        variant="named"
+                        traceID={stepTraceRef.traceID}
+                        spanID={stepTraceRef.spanID}
+                      />
+                    </span>
+                  {/if}
+                </span>
+              {/snippet}
+            </DetailProperty>
+            {#if stepErrorMessage}
+              <DetailProperty
+                fieldName="error_message"
+                fieldType="string"
+                fieldValue={stepErrorMessage}
+                valueTone="error"
+                showType={true}
+                sourceKey={stepSourceKey}
+              />
+            {/if}
+            {#if stepInput}
+              <DetailProperty
+                fieldName="input"
+                fieldType={stepInput.kind}
+                typedValue={stepInput}
+                jsonText={structuredValueText(stepInput)}
+                clampStructured={true}
+                sourceKey={stepSourceKey}
+              />
+            {/if}
+            {#if stepOutput}
+              <DetailProperty
+                fieldName="output"
+                fieldType={stepOutput.kind}
+                typedValue={stepOutput}
+                jsonText={structuredValueText(stepOutput)}
+                clampStructured={true}
+                sourceKey={stepSourceKey}
+              />
+            {/if}
+            {#if stepStatusLabel}
+              <DetailProperty
+                fieldName="status"
+                fieldType="string"
+                fieldValue={stepStatusLabel}
+                showType={false}
+                sourceKey={stepSourceKey}
+              />
+            {/if}
+            {#if activeStep.duration !== null}
+              <DetailProperty
+                fieldName="duration"
+                fieldType=""
+                fieldValue={formatDuration(activeStep.duration)}
+                showType={false}
+                sourceKey={stepSourceKey}
+              />
+            {/if}
+            {#if activeStepTokensText}
+              <DetailProperty
+                fieldName="tokens"
+                fieldType=""
+                fieldValue={activeStepTokensText}
+                showType={false}
+                sourceKey={stepSourceKey}
+              />
+            {/if}
+            {#if activeStepCostText}
+              <DetailProperty
+                fieldName="cost"
+                fieldType=""
+                fieldValue={activeStepCostText}
+                showType={false}
+                sourceKey={stepSourceKey}
+              />
+            {/if}
+            {#if stepExtras}
+              <DetailProperty
+                fieldName="extras"
+                fieldType={stepExtras.kind}
+                typedValue={stepExtras}
+                jsonText={structuredValueText(stepExtras)}
+                clampStructured={true}
+                sourceKey={stepSourceKey}
+              />
+            {/if}
+          </tbody>
+        </table>
+      </div>
+    {/if}
+  </div>
+</DetailBubble>
 
 <style lang="postcss">
   @reference "../../../app.css";
 
-  .eval-steps-bubble {
-    @apply min-w-0;
-  }
-
   @container header (max-width: 375px) {
-    .eval-steps-bubble :global(.detail-bubble__heading) {
+    :global([data-detail-section='steps']) :global(.detail-bubble__heading) {
       padding-inline: 0.75rem;
     }
 
-    .eval-steps-bubble :global(.detail-bubble__heading--action) {
+    :global([data-detail-section='steps'])
+      :global(.detail-bubble__heading--action) {
       padding-inline-end: calc(
         0.75rem + var(--detail-action-width, 2rem) + 0.375rem
       );
     }
 
-    .eval-steps-bubble :global(.detail-bubble__title-row) {
+    :global([data-detail-section='steps']) :global(.detail-bubble__title-row) {
       gap: 0.375rem;
     }
 
-    .eval-steps-bubble :global(.detail-bubble__action) {
+    :global([data-detail-section='steps']) :global(.detail-bubble__action) {
       right: 0.75rem;
       gap: 0.25rem;
     }
 
-    .eval-steps-bubble :global(.error-nav) {
+    :global([data-detail-section='steps']) :global(.error-nav) {
       gap: 0.25rem;
       font-size: 0.75rem;
     }
 
-    .eval-steps-bubble :global(.error-nav__button) {
+    :global([data-detail-section='steps']) :global(.error-nav__button) {
       width: 1.5rem;
       height: 1.75rem;
     }

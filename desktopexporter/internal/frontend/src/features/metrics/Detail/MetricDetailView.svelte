@@ -66,6 +66,21 @@
       ? ctx.histogramTimeseriesCount
       : ctx.gaugeSumLegendTimeseries.length
   })
+  const selectedSeries = $derived(
+    (ctx.selectionSource === 'chart'
+      ? ctx.chartMetric
+      : ctx.metric
+    )?.timeseries.find(series => series.seriesRef === ctx.selectedSeriesKey)
+  )
+  const visibleSections = $derived([
+    { id: 'metric', content: metricSection },
+    ...(ctx.metric && seriesCount > 0
+      ? [{ id: 'series', content: seriesSection }]
+      : []),
+    ...(selectedSeries
+      ? [{ id: 'datapoints', content: datapointsSection }]
+      : []),
+  ])
   let metricURL = $derived(
     ctx.metric ? `/export/metrics/${ctx.metric.metricRef}` : ''
   )
@@ -255,15 +270,13 @@
             />
           </tbody>
         </table>
-      </DetailViews>{/if}
+      </DetailViews>{:else}<p class="p-3 text-subtle">
+        Select a metric to view details
+      </p>{/if}
   </DetailBubble>
 {/snippet}
 <DetailStack
   label="Metric details"
   storageKey="metric-detail-section-sizes"
-  sections={[
-    { id: 'metric', content: metricSection },
-    { id: 'series', content: seriesSection },
-    { id: 'datapoints', content: datapointsSection },
-  ]}
+  sections={visibleSections}
 />

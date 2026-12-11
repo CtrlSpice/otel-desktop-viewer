@@ -115,16 +115,28 @@ describe('detail heading collapse handoff', () => {
     }
   )
 
-  it('keeps the primary section open even when other sections are open', () => {
-    const { stack, sections, open } = fixture()
-    expect(stack.canClose('Span')).toBe(false)
+  it('collapses the primary section into the next open section and locks only the last open section', () => {
+    const available = [true, true, false]
+    const { stack, sections, open } = fixture(available)
+    expect(stack.canClose('Span')).toBe(true)
     stack.setOpen('Span', false)
-    expect(open()).toEqual(['Span', 'Events', 'Links'])
-    sections[1]!.setExpanded(false)
-    sections[2]!.setExpanded(false)
-    stack.setOpen('Span', false)
+    expect(open()).toEqual(['Events'])
+    expect(parseFloat(stack.flex('Events'))).toBeCloseTo(100)
+    expect(stack.canClose('Events')).toBe(false)
+
+    stack.setOpen('Events', false)
+    expect(open()).toEqual(['Events'])
+
+    // Reopening via ensureOpen restores primary if the sole open lower section becomes unavailable.
+    available[1] = false
+    stack.ensureOpen()
     expect(open()).toEqual(['Span'])
-    expect(parseFloat(stack.flex('Span'))).toBeCloseTo(100)
+    expect(stack.canClose('Span')).toBe(false)
+
+    // Unrelated sections stay undisturbed when headerless or single-section constraints hold.
+    sections[1]!.setExpanded(true)
+    available[1] = true
+    expect(stack.canClose('Span')).toBe(true)
   })
 
   it('hands space upward past empty neighbours', () => {

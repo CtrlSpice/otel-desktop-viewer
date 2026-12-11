@@ -57,6 +57,7 @@
   import {
     BiohazardIcon,
     BarChartHorizontalIcon,
+    Flag01Icon,
     Link01Icon,
   } from '@hugeicons/core-free-icons'
   import DetailStack from '@/components/shared/Detail/DetailStack.svelte'
@@ -64,7 +65,6 @@
   import DetailViewTabs, {
     type DetailViewMode,
   } from '@/components/shared/Detail/DetailViewTabs.svelte'
-  import { LogIcon } from '@/icons'
   import DetailBubble from '@/components/shared/Detail/DetailBubble.svelte'
   import SpanField from '@/components/shared/Detail/DetailProperty.svelte'
   import ActivityPanel from './ActivityPanel.svelte'
@@ -219,6 +219,49 @@
       span.statusCodeValue !== 1 &&
       span.statusCodeValue !== 2
   )
+  let heldEvents = $state(false)
+  let heldLinks = $state(false)
+  let hasEvents = $derived.by(() => {
+    if (!actionSpan) {
+      return loading || Boolean(error) ? heldEvents : false
+    }
+    if (
+      numCombinedEvents > 0 ||
+      Boolean(activity.logsError) ||
+      activity.logsPending
+    )
+      return true
+    if (!activity.logsKnown) return heldEvents
+    return false
+  })
+  let hasLinks = $derived.by(() => {
+    if (!actionSpan) {
+      return loading || Boolean(error) ? heldLinks : false
+    }
+    return numLinks > 0
+  })
+  $effect.pre(() => {
+    if (!actionSpan) {
+      if (!loading && !error) {
+        heldEvents = false
+        heldLinks = false
+      }
+      return
+    }
+    if (
+      activity.logsKnown ||
+      numCombinedEvents > 0 ||
+      Boolean(activity.logsError)
+    ) {
+      heldEvents = numCombinedEvents > 0 || Boolean(activity.logsError)
+    }
+    heldLinks = numLinks > 0
+  })
+  const visibleSections = $derived([
+    { id: 'span', content: spanSection },
+    ...(hasEvents ? [{ id: 'events', content: eventsSection }] : []),
+    ...(hasLinks ? [{ id: 'links', content: linksSection }] : []),
+  ])
 </script>
 
 {#snippet spanIcon()}<HugeiconsIcon
@@ -228,8 +271,11 @@
     strokeWidth={1.5}
   />{/snippet}
 
-{#snippet eventsIcon()}<LogIcon
-    class="size-4 shrink-0 text-subtle"
+{#snippet eventsIcon()}<HugeiconsIcon
+    icon={Flag01Icon}
+    size={16}
+    class="shrink-0 text-subtle"
+    strokeWidth={1.5}
     aria-hidden="true"
   />{/snippet}
 {#snippet linksIcon()}<HugeiconsIcon
@@ -586,11 +632,7 @@
 <DetailStack
   label="Span details"
   storageKey="trace-detail-section-sizes"
-  sections={[
-    { id: 'span', content: spanSection },
-    { id: 'events', content: eventsSection },
-    { id: 'links', content: linksSection },
-  ]}
+  sections={visibleSections}
 />
 
 <style lang="postcss">

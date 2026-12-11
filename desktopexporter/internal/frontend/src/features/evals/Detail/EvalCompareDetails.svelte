@@ -9,6 +9,7 @@
   import PaneHeader from '@/components/shared/Layout/PaneHeader.svelte'
   import IconButton from '@/components/shared/IconButton.svelte'
   import ValueCopyButton from '@/components/shared/ValueCopyButton.svelte'
+  import DetailStack from '@/components/shared/Detail/DetailStack.svelte'
   import DetailBubble from '@/components/shared/Detail/DetailBubble.svelte'
   import DetailProperty from '@/components/shared/Detail/DetailProperty.svelte'
   import ExpandableValue from '@/components/shared/Detail/ExpandableValue.svelte'
@@ -105,7 +106,9 @@
 
   $effect.pre(() => {
     if (model && row) {
-      displayedState = { model, row }
+      if (displayedState?.model !== model || displayedState?.row !== row) {
+        displayedState = { model, row }
+      }
     } else if (!loading) {
       displayedState = null
     }
@@ -431,7 +434,26 @@
     flushShared()
     return blocks
   })
+
+  const active = $derived(displayedState)
+  const hasCompareResultsBody = $derived(
+    active
+      ? active.model.graders.length > 0 ||
+          erroredRuns.length > 0 ||
+          outputEntries.length > 0 ||
+          targetEntries.length > 0
+      : false
+  )
+  const hasCompareTopBody = $derived(
+    hasCompareResultsBody || Boolean(error) || Boolean(downloadRead.error)
+  )
 </script>
+
+{#snippet inputDiffersSuffix()}
+  {#if active && !active.row.input && inputEntries.length > 1}
+    <span class="shrink-0 text-xs text-subtle">· differs</span>
+  {/if}
+{/snippet}
 
 {#snippet metadataCountSuffix()}
   <span
@@ -463,10 +485,11 @@
 <div
   class="eval-compare-details"
   class:eval-compare-details--plain={!showRunBackdrops}
+  data-empty-results={!hasCompareTopBody ? 'true' : undefined}
   role={displayedState ? 'region' : undefined}
   aria-label={displayedState ? 'Evaluation comparison details' : undefined}
 >
-  {#if !displayedState}
+  {#if !active}
     <PaneHeader
       pill
       mode="title"
@@ -495,14 +518,6 @@
       </p>
     {/if}
   {:else}
-    {@const active = displayedState}
-    {@const hasCompareResultsBody =
-      active.model.graders.length > 0 ||
-      erroredRuns.length > 0 ||
-      outputEntries.length > 0 ||
-      targetEntries.length > 0}
-    {@const hasCompareTopBody =
-      hasCompareResultsBody || Boolean(error) || Boolean(downloadRead.error)}
     {#snippet compareLeadingIcon()}
       <HugeiconsIcon
         icon={GitCompareIcon}
@@ -564,471 +579,484 @@
       </div>
     {/snippet}
 
-    <div class="eval-compare-details__scroll">
-      <div
-        class="eval-compare-details__bubble eval-compare-details__top-bubble"
-        class:eval-compare-details__top-bubble--empty={!hasCompareTopBody}
+    {#snippet resultsSection()}
+      <DetailBubble
+        label="Results"
+        layoutKey="Results"
+        icon={compareLeadingIcon}
+        action={compareHeaderActions}
+        initialOpen={true}
       >
-        <DetailBubble
-          label="Results"
-          icon={compareLeadingIcon}
-          action={compareHeaderActions}
-          initialOpen={true}
-        >
-          {#if error}
-            <div
-              class="flex items-center justify-between gap-2 px-4 pt-2 text-xs text-error"
-              role="alert"
-            >
-              <span class="min-w-0 truncate">{error}</span>
-              {#if onRetry}
-                <button
-                  type="button"
-                  class="btn btn-ghost btn-xs font-normal"
-                  onclick={onRetry}
-                >
-                  Retry
-                </button>
-              {/if}
-            </div>
-          {/if}
+        {#if error}
+          <div
+            class="flex items-center justify-between gap-2 px-4 pt-2 text-xs text-error"
+            role="alert"
+          >
+            <span class="min-w-0 truncate">{error}</span>
+            {#if onRetry}
+              <button
+                type="button"
+                class="btn btn-ghost btn-xs font-normal"
+                onclick={onRetry}
+              >
+                Retry
+              </button>
+            {/if}
+          </div>
+        {/if}
 
-          {#if downloadRead.error}
-            <p class="px-4 pt-2 text-xs text-error" role="alert">
-              {downloadRead.error}
-            </p>
-          {/if}
+        {#if downloadRead.error}
+          <p class="px-4 pt-2 text-xs text-error" role="alert">
+            {downloadRead.error}
+          </p>
+        {/if}
 
-          {#if hasCompareResultsBody}
-            <div class="eval-compare-details__results">
-              {#if active.model.graders.length > 0}
-                <div class="eval-compare-details__section">
-                  {#each active.model.graders as graderName (graderName)}
+        {#if hasCompareResultsBody}
+          <div class="eval-compare-details__results">
+            {#if active.model.graders.length > 0}
+              <div class="eval-compare-details__section">
+                {#each active.model.graders as graderName (graderName)}
+                  <div
+                    class="detail-property__group"
+                    role="group"
+                    aria-label={`${graderName} comparison`}
+                  >
+                    <div class="detail-property__header">
+                      <div class="detail-property__heading">
+                        <span class="detail-property__key">{graderName}</span>
+                      </div>
+                    </div>
+                    <div class="compare-grade-list">
+                      {#each active.model.runs as run (run.id)}
+                        {@const entry = active.row.entriesByRunID.get(run.id)}
+                        {@const isBase = run.id === active.model.baseRun.id}
+                        {@const runLabel = labelForRun(run)}
+                        {@const modelLabel = evalRunModelQualifier(run)}
+                        {@const cell = entry?.graderCells.get(graderName)}
+                        {@const explanation =
+                          entry?.graderExplanations.get(graderName) ?? null}
+                        {@const delta =
+                          entry?.graderDeltas.get(graderName) ?? null}
+                        {@const graderTraceRef =
+                          entry?.graderTraceRefs.get(graderName) ?? null}
+                        <div
+                          class="compare-grade-item"
+                          style:--run-color={colorForRun(run.id)}
+                        >
+                          <div class="compare-grade-head">
+                            <GraphColorPicker
+                              scope={EVAL_COLOR_SCOPE}
+                              identity={run.id}
+                              label={`Colour for ${runLabel}`}
+                              color={colorForRun(run.id)}
+                              compact
+                            />
+                            {@render renderCompareCardTitle(
+                              runLabel,
+                              modelLabel,
+                              isBase,
+                              'compare-run-name'
+                            )}
+                            {#if graderTraceRef}
+                              <StepTraceLink
+                                variant="icon"
+                                traceID={graderTraceRef.traceID}
+                                spanID={graderTraceRef.spanID}
+                              />
+                            {/if}
+                            <span class="compare-verdict">
+                              {#if !entry || !cell || (!cell.valueText && !cell.qualifier)}
+                                <span class="text-xs text-subtle">
+                                  {entry ? 'No grade' : 'Not in run'}
+                                </span>
+                              {:else}
+                                <span class="compare-verdict__score">
+                                  {#if cell.dot !== 'none'}
+                                    <span
+                                      class="eval-dot eval-dot--{cell.dot}"
+                                      aria-hidden="true"
+                                    ></span>
+                                  {/if}
+                                  <span>
+                                    {cell.valueText}{#if cell.qualifier}{cell.valueText
+                                        ? ` ${cell.qualifier}`
+                                        : cell.qualifier}{/if}
+                                  </span>
+                                </span>
+                              {/if}
+                              {#if !isBase && delta}
+                                <span
+                                  class="delta-badge delta-badge--{delta.tone}"
+                                >
+                                  {delta.text}
+                                </span>
+                              {/if}
+                            </span>
+                          </div>
+                          {#if explanation}
+                            <p class="grade-explanation">{explanation}</p>
+                          {/if}
+                        </div>
+                      {/each}
+                    </div>
+                  </div>
+                {/each}
+              </div>
+            {/if}
+
+            {#if erroredRuns.length > 0}
+              <div
+                class="detail-property__group"
+                role="group"
+                aria-label="error_message"
+              >
+                <div class="detail-property__header">
+                  <div class="detail-property__heading">
+                    <span class="detail-property__key">error_message</span>
+                  </div>
+                </div>
+                <div class="compare-error-list">
+                  {#each erroredRuns as errRun (errRun.runID)}
                     <div
-                      class="detail-property__group"
-                      role="group"
-                      aria-label={`${graderName} comparison`}
+                      class="compare-error-row"
+                      style:--run-color={colorForRun(errRun.runID)}
                     >
-                      <div class="detail-property__header">
-                        <div class="detail-property__heading">
-                          <span class="detail-property__key">{graderName}</span>
+                      <div class="compare-error-row__head">
+                        <GraphColorPicker
+                          scope={EVAL_COLOR_SCOPE}
+                          identity={errRun.runID}
+                          label={`Colour for ${errRun.name}`}
+                          color={colorForRun(errRun.runID)}
+                          compact
+                        />
+                        {@render renderCompareCardTitle(
+                          errRun.name,
+                          errRun.modelLabel,
+                          errRun.isBase,
+                          'compare-error-row__name'
+                        )}
+                        <div class="compare-error-row__copy">
+                          <ValueCopyButton
+                            label={`${errRun.name} error_message`}
+                            tooltip="Copy error_message"
+                            text={errRun.messages.join('\n')}
+                            sourceKey={`${encodeURIComponent(errRun.runID)}:${encodeURIComponent(active.row.caseID)}:error`}
+                            contextual
+                          />
                         </div>
                       </div>
-                      <div class="compare-grade-list">
-                        {#each active.model.runs as run (run.id)}
-                          {@const entry = active.row.entriesByRunID.get(run.id)}
-                          {@const isBase = run.id === active.model.baseRun.id}
-                          {@const runLabel = labelForRun(run)}
-                          {@const modelLabel = evalRunModelQualifier(run)}
-                          {@const cell = entry?.graderCells.get(graderName)}
-                          {@const explanation =
-                            entry?.graderExplanations.get(graderName) ?? null}
-                          {@const delta =
-                            entry?.graderDeltas.get(graderName) ?? null}
-                          {@const graderTraceRef =
-                            entry?.graderTraceRefs.get(graderName) ?? null}
-                          <div
-                            class="compare-grade-item"
-                            style:--run-color={colorForRun(run.id)}
-                          >
-                            <div class="compare-grade-head">
-                              <GraphColorPicker
-                                scope={EVAL_COLOR_SCOPE}
-                                identity={run.id}
-                                label={`Colour for ${runLabel}`}
-                                color={colorForRun(run.id)}
-                                compact
-                              />
-                              {@render renderCompareCardTitle(
-                                runLabel,
-                                modelLabel,
-                                isBase,
-                                'compare-run-name'
-                              )}
-                              {#if graderTraceRef}
-                                <StepTraceLink
-                                  variant="icon"
-                                  traceID={graderTraceRef.traceID}
-                                  spanID={graderTraceRef.spanID}
-                                />
-                              {/if}
-                              <span class="compare-verdict">
-                                {#if !entry || !cell || (!cell.valueText && !cell.qualifier)}
-                                  <span class="text-xs text-subtle">
-                                    {entry ? 'No grade' : 'Not in run'}
-                                  </span>
-                                {:else}
-                                  <span class="compare-verdict__score">
-                                    {#if cell.dot !== 'none'}
-                                      <span
-                                        class="eval-dot eval-dot--{cell.dot}"
-                                        aria-hidden="true"
-                                      ></span>
-                                    {/if}
-                                    <span>
-                                      {cell.valueText}{#if cell.qualifier}{cell.valueText
-                                          ? ` ${cell.qualifier}`
-                                          : cell.qualifier}{/if}
-                                    </span>
-                                  </span>
-                                {/if}
-                                {#if !isBase && delta}
-                                  <span
-                                    class="delta-badge delta-badge--{delta.tone}"
-                                  >
-                                    {delta.text}
-                                  </span>
-                                {/if}
-                              </span>
-                            </div>
-                            {#if explanation}
-                              <p class="grade-explanation">{explanation}</p>
-                            {/if}
+                      {#each errRun.messages as msg, idx (`${errRun.runID}-${idx}`)}
+                        <div class="compare-error-row__body">
+                          <span
+                            class="compare-error-row__dot"
+                            aria-hidden="true"
+                          ></span>
+                          <div class="compare-error-row__msg">
+                            <ExpandableValue
+                              value={msg}
+                              identity={`${encodeURIComponent(errRun.runID)}:${encodeURIComponent(active.row.caseID)}:err:${idx}:${msg}`}
+                              valueClass="text-sm text-base-content whitespace-pre-wrap"
+                            />
                           </div>
+                        </div>
+                      {/each}
+                    </div>
+                  {/each}
+                </div>
+              </div>
+            {/if}
+
+            {#if outputEntries.length > 0}
+              <div
+                class="detail-property__group"
+                role="group"
+                aria-label="output comparison"
+              >
+                <div class="detail-property__header">
+                  <div class="detail-property__heading">
+                    <span class="detail-property__key">output</span>
+                  </div>
+                  <ValueCopyButton
+                    label="compared outputs"
+                    tooltip="Copy compared outputs"
+                    loadText={loadAllOutputsText}
+                    sourceKey={active}
+                  />
+                </div>
+                <div class="stacked-outputs">
+                  {#each outputEntries as item (item.runID)}
+                    {@const singleText = item.entry.outputs
+                      .map(o =>
+                        o.qualifier
+                          ? `${o.qualifier}: ${attributeValueCopy(o.value)}`
+                          : attributeValueCopy(o.value)
+                      )
+                      .join('\n')}
+                    <div
+                      class="stacked-output-card"
+                      style:--run-color={colorForRun(item.runID)}
+                    >
+                      <div class="stacked-output-card__head">
+                        <GraphColorPicker
+                          scope={EVAL_COLOR_SCOPE}
+                          identity={item.runID}
+                          label={`Colour for ${item.name}`}
+                          color={colorForRun(item.runID)}
+                          compact
+                        />
+                        {@render renderCompareCardTitle(
+                          item.name,
+                          item.modelLabel,
+                          item.isBase,
+                          'stacked-output-card__name'
+                        )}
+                        <div class="stacked-output-card__copy">
+                          <ValueCopyButton
+                            label={`${item.name} output`}
+                            tooltip="Copy output"
+                            text={singleText}
+                            sourceKey={`${encodeURIComponent(item.runID)}:${encodeURIComponent(active.row.caseID)}`}
+                            contextual
+                          />
+                        </div>
+                      </div>
+                      <div class="stacked-output-card__body">
+                        {#each item.entry.outputs as outItem (outItem.id)}
+                          {#if outItem.qualifier}
+                            <div class="text-xs text-subtle">
+                              {outItem.qualifier}
+                            </div>
+                          {/if}
+                          <AttributeValueView
+                            value={outItem.value}
+                            path={`output-${item.runID}-${outItem.id}`}
+                          />
                         {/each}
                       </div>
                     </div>
                   {/each}
                 </div>
-              {/if}
-
-              {#if erroredRuns.length > 0}
-                <div
-                  class="detail-property__group"
-                  role="group"
-                  aria-label="error_message"
-                >
-                  <div class="detail-property__header">
-                    <div class="detail-property__heading">
-                      <span class="detail-property__key">error_message</span>
-                    </div>
-                  </div>
-                  <div class="compare-error-list">
-                    {#each erroredRuns as errRun (errRun.runID)}
-                      <div
-                        class="compare-error-row"
-                        style:--run-color={colorForRun(errRun.runID)}
-                      >
-                        <div class="compare-error-row__head">
-                          <GraphColorPicker
-                            scope={EVAL_COLOR_SCOPE}
-                            identity={errRun.runID}
-                            label={`Colour for ${errRun.name}`}
-                            color={colorForRun(errRun.runID)}
-                            compact
-                          />
-                          {@render renderCompareCardTitle(
-                            errRun.name,
-                            errRun.modelLabel,
-                            errRun.isBase,
-                            'compare-error-row__name'
-                          )}
-                          <div class="compare-error-row__copy">
-                            <ValueCopyButton
-                              label={`${errRun.name} error_message`}
-                              tooltip="Copy error_message"
-                              text={errRun.messages.join('\n')}
-                              sourceKey={`${encodeURIComponent(errRun.runID)}:${encodeURIComponent(active.row.caseID)}:error`}
-                              contextual
-                            />
-                          </div>
-                        </div>
-                        {#each errRun.messages as msg, idx (`${errRun.runID}-${idx}`)}
-                          <div class="compare-error-row__body">
-                            <span
-                              class="compare-error-row__dot"
-                              aria-hidden="true"
-                            ></span>
-                            <div class="compare-error-row__msg">
-                              <ExpandableValue
-                                value={msg}
-                                identity={`${encodeURIComponent(errRun.runID)}:${encodeURIComponent(active.row.caseID)}:err:${idx}:${msg}`}
-                                valueClass="text-sm text-base-content whitespace-pre-wrap"
-                              />
-                            </div>
-                          </div>
-                        {/each}
-                      </div>
-                    {/each}
-                  </div>
-                </div>
-              {/if}
-
-              {#if outputEntries.length > 0}
-                <div
-                  class="detail-property__group"
-                  role="group"
-                  aria-label="output comparison"
-                >
-                  <div class="detail-property__header">
-                    <div class="detail-property__heading">
-                      <span class="detail-property__key">output</span>
-                    </div>
-                    <ValueCopyButton
-                      label="compared outputs"
-                      tooltip="Copy compared outputs"
-                      loadText={loadAllOutputsText}
-                      sourceKey={active}
-                    />
-                  </div>
-                  <div class="stacked-outputs">
-                    {#each outputEntries as item (item.runID)}
-                      {@const singleText = item.entry.outputs
-                        .map(o =>
-                          o.qualifier
-                            ? `${o.qualifier}: ${attributeValueCopy(o.value)}`
-                            : attributeValueCopy(o.value)
-                        )
-                        .join('\n')}
-                      <div
-                        class="stacked-output-card"
-                        style:--run-color={colorForRun(item.runID)}
-                      >
-                        <div class="stacked-output-card__head">
-                          <GraphColorPicker
-                            scope={EVAL_COLOR_SCOPE}
-                            identity={item.runID}
-                            label={`Colour for ${item.name}`}
-                            color={colorForRun(item.runID)}
-                            compact
-                          />
-                          {@render renderCompareCardTitle(
-                            item.name,
-                            item.modelLabel,
-                            item.isBase,
-                            'stacked-output-card__name'
-                          )}
-                          <div class="stacked-output-card__copy">
-                            <ValueCopyButton
-                              label={`${item.name} output`}
-                              tooltip="Copy output"
-                              text={singleText}
-                              sourceKey={`${encodeURIComponent(item.runID)}:${encodeURIComponent(active.row.caseID)}`}
-                              contextual
-                            />
-                          </div>
-                        </div>
-                        <div class="stacked-output-card__body">
-                          {#each item.entry.outputs as outItem (outItem.id)}
-                            {#if outItem.qualifier}
-                              <div class="text-xs text-subtle">
-                                {outItem.qualifier}
-                              </div>
-                            {/if}
-                            <AttributeValueView
-                              value={outItem.value}
-                              path={`output-${item.runID}-${outItem.id}`}
-                            />
-                          {/each}
-                        </div>
-                      </div>
-                    {/each}
-                  </div>
-                </div>
-              {/if}
-
-              {#if active.row.target}
-                <div class="eval-compare-details__section">
-                  <table
-                    class="detail-fields w-full"
-                    aria-label="Test case target"
-                  >
-                    <tbody>
-                      <DetailProperty
-                        fieldName="target"
-                        fieldType={active.row.target.kind}
-                        typedValue={active.row.target}
-                        jsonText={structuredValueText(active.row.target)}
-                        sourceKey={active}
-                      />
-                    </tbody>
-                  </table>
-                </div>
-              {:else if targetEntries.length > 0}
-                <div
-                  class="detail-property__group"
-                  role="group"
-                  aria-label="target comparison"
-                >
-                  <div class="detail-property__header">
-                    <div class="detail-property__heading">
-                      <span class="detail-property__key">target</span>
-                    </div>
-                  </div>
-                  <div class="compare-step-tinted-list">
-                    {#each targetEntries as item (item.runID)}
-                      <CompareStepTintedCard
-                        runName={item.name}
-                        isBase={item.isBase}
-                        color={colorForRun(item.runID)}
-                        fieldName="target"
-                        value={item.value}
-                        sourceKey={`${encodeURIComponent(item.runID)}:${encodeURIComponent(active.row.caseID)}:target`}
-                        path={`target-${item.runID}`}
-                      />
-                    {/each}
-                  </div>
-                </div>
-              {/if}
-            </div>
-          {/if}
-        </DetailBubble>
-      </div>
-
-      <div class="eval-compare-details__bubble">
-        <EvalStepsBubble
-          groups={stepsBubbleGroups}
-          resetKey={active.row.caseID}
-          jumpRequest={effectiveStepJump}
-          {focusedStep}
-          {hydratedStepPayloads}
-          {onRequestStepDetail}
-          onJumpApplied={handleJumpApplied}
-          {onUserSelectStep}
-          {onDisplayedStepChange}
-        />
-      </div>
-
-      <div class="eval-compare-details__bubble">
-        {#key Boolean(active.row.input) || inputEntries.length === 0}
-          <DetailBubble
-            label="Input"
-            initialOpen={inputEntries.length > 0 && !active.row.input}
-            disabled={inputEntries.length === 0}
-          >
-            {#snippet action()}
-              {#if active.row.input}
-                <ValueCopyButton
-                  label="input"
-                  tooltip="Copy input"
-                  text={attributeValueCopy(active.row.input)}
-                  sourceKey={active}
-                />
-              {:else if inputEntries.length > 0}
-                <ValueCopyButton
-                  label="compared inputs"
-                  tooltip="Copy compared inputs"
-                  loadText={loadAllInputsText}
-                  sourceKey={active}
-                />
-              {/if}
-            {/snippet}
-            {#if active.row.input}
-              <div class="compare-input-body">
-                <AttributeValueView value={active.row.input} path="input" />
-              </div>
-            {:else if inputEntries.length > 0}
-              <div class="compare-input-body compare-step-tinted-list">
-                {#each inputEntries as item (item.runID)}
-                  <CompareStepTintedCard
-                    runName={item.name}
-                    isBase={item.isBase}
-                    color={colorForRun(item.runID)}
-                    fieldName="input"
-                    value={item.value}
-                    sourceKey={`${encodeURIComponent(item.runID)}:${encodeURIComponent(active.row.caseID)}:input`}
-                    path={`input-${item.runID}`}
-                  />
-                {/each}
               </div>
             {/if}
-          </DetailBubble>
-        {/key}
-      </div>
 
-      {#if compareMetadataGroups.length > 0}
-        <div class="eval-compare-details__bubble">
-          <DetailBubble label="Metadata" labelSuffix={metadataCountSuffix}>
-            <div class="compare-metadata-fields">
-              {#each compareMetadataBlocks as block (block.id)}
-                {#if block.kind === 'shared'}
-                  <table
-                    class="detail-fields w-full"
-                    aria-label="Test case metadata"
-                  >
-                    <tbody>
-                      {#each block.items as group (group.id)}
-                        {#if group.sharedValue}
-                          <DetailProperty
-                            fieldName={group.key}
-                            origin={group.origin}
-                            fieldType={group.sharedValue.kind}
-                            typedValue={group.sharedValue}
-                            fieldKind="attribute"
-                            fieldSource="eval"
-                            sourceKey={active}
-                          />
-                        {/if}
-                      {/each}
-                    </tbody>
-                  </table>
-                {:else}
-                  {@const group = block.group}
-                  <div
-                    class="detail-property__card item-state"
-                    role="group"
-                    aria-label={group.key}
-                  >
-                    <div class="detail-property__header">
-                      <div class="detail-property__heading">
-                        <span class="detail-property__key">
-                          {group.key}{#if group.origin}<span
-                              class="text-subtle"
-                            >
-                              {' · '}
-                            </span><span class="detail-property__origin">
-                              {group.origin}
-                            </span>{/if}
-                        </span>
-                      </div>
-                    </div>
-                    <div class="detail-property__body">
-                      <div class="dot-metric-list">
-                        {#each group.rows as mRow (mRow.id)}
-                          <div
-                            class="dot-metric-row"
-                            use:floatingTooltip={mRow.isBase
-                              ? `${mRow.label} · base`
-                              : mRow.label}
-                          >
-                            <div class="dot-metric-row__left">
-                              <span
-                                class="eval-dot dot-metric-row__dot shrink-0"
-                                style:background-color={colorForRun(mRow.runID)}
-                                aria-hidden="true"
-                              ></span>
-                              <span class="sr-only">
-                                {mRow.label}{mRow.isBase ? ' (base)' : ''}:{' '}
-                              </span>
-                              {#if mRow.qualifier}
-                                <span class="shrink-0 text-xs text-subtle">
-                                  {mRow.qualifier}
-                                </span>
-                              {/if}
-                              <div class="dot-metric-row__val min-w-0">
-                                <AttributeValueView
-                                  value={mRow.value}
-                                  path={`${group.key}-${mRow.id}`}
-                                />
-                              </div>
-                              {#if mRow.isBase}
-                                <span class="shrink-0 text-xs text-secondary">
-                                  · base
-                                </span>
-                              {/if}
-                            </div>
-                          </div>
-                        {/each}
-                      </div>
-                    </div>
+            {#if active.row.target}
+              <div class="eval-compare-details__section">
+                <table
+                  class="detail-fields w-full"
+                  aria-label="Test case target"
+                >
+                  <tbody>
+                    <DetailProperty
+                      fieldName="target"
+                      fieldType={active.row.target.kind}
+                      typedValue={active.row.target}
+                      jsonText={structuredValueText(active.row.target)}
+                      sourceKey={active}
+                    />
+                  </tbody>
+                </table>
+              </div>
+            {:else if targetEntries.length > 0}
+              <div
+                class="detail-property__group"
+                role="group"
+                aria-label="target comparison"
+              >
+                <div class="detail-property__header">
+                  <div class="detail-property__heading">
+                    <span class="detail-property__key">target</span>
                   </div>
-                {/if}
-              {/each}
-            </div>
-          </DetailBubble>
+                </div>
+                <div class="compare-step-tinted-list">
+                  {#each targetEntries as item (item.runID)}
+                    <CompareStepTintedCard
+                      runName={item.name}
+                      isBase={item.isBase}
+                      color={colorForRun(item.runID)}
+                      fieldName="target"
+                      value={item.value}
+                      sourceKey={`${encodeURIComponent(item.runID)}:${encodeURIComponent(active.row.caseID)}:target`}
+                      path={`target-${item.runID}`}
+                    />
+                  {/each}
+                </div>
+              </div>
+            {/if}
+          </div>
+        {/if}
+      </DetailBubble>
+    {/snippet}
+
+    {#snippet stepsSection()}
+      <EvalStepsBubble
+        groups={stepsBubbleGroups}
+        resetKey={active.row.caseID}
+        jumpRequest={effectiveStepJump}
+        {focusedStep}
+        {hydratedStepPayloads}
+        {onRequestStepDetail}
+        onJumpApplied={handleJumpApplied}
+        {onUserSelectStep}
+        {onDisplayedStepChange}
+      />
+    {/snippet}
+
+    {#snippet inputSection()}
+      <DetailBubble
+        label="Input"
+        labelSuffix={inputDiffersSuffix}
+        initialOpen={false}
+      >
+        {#snippet action()}
+          {#if active.row.input}
+            <ValueCopyButton
+              label="input"
+              tooltip="Copy input"
+              text={attributeValueCopy(active.row.input)}
+              sourceKey={active}
+            />
+          {:else if inputEntries.length > 0}
+            <ValueCopyButton
+              label="compared inputs"
+              tooltip="Copy compared inputs"
+              loadText={loadAllInputsText}
+              sourceKey={active}
+            />
+          {/if}
+        {/snippet}
+        {#if active.row.input}
+          <div class="compare-input-body">
+            <AttributeValueView value={active.row.input} path="input" />
+          </div>
+        {:else if inputEntries.length > 0}
+          <div class="compare-input-body compare-step-tinted-list">
+            {#each inputEntries as item (item.runID)}
+              <CompareStepTintedCard
+                runName={item.name}
+                isBase={item.isBase}
+                color={colorForRun(item.runID)}
+                fieldName="input"
+                value={item.value}
+                sourceKey={`${encodeURIComponent(item.runID)}:${encodeURIComponent(active.row.caseID)}:input`}
+                path={`input-${item.runID}`}
+              />
+            {/each}
+          </div>
+        {/if}
+      </DetailBubble>
+    {/snippet}
+
+    {#snippet metadataSection()}
+      <DetailBubble
+        label="Metadata"
+        labelSuffix={metadataCountSuffix}
+        initialOpen={false}
+      >
+        <div class="compare-metadata-fields">
+          {#each compareMetadataBlocks as block (block.id)}
+            {#if block.kind === 'shared'}
+              <table
+                class="detail-fields w-full"
+                aria-label="Test case metadata"
+              >
+                <tbody>
+                  {#each block.items as group (group.id)}
+                    {#if group.sharedValue}
+                      <DetailProperty
+                        fieldName={group.key}
+                        origin={group.origin}
+                        fieldType={group.sharedValue.kind}
+                        typedValue={group.sharedValue}
+                        fieldKind="attribute"
+                        fieldSource="eval"
+                        sourceKey={active}
+                      />
+                    {/if}
+                  {/each}
+                </tbody>
+              </table>
+            {:else}
+              {@const group = block.group}
+              <div
+                class="detail-property__card item-state"
+                role="group"
+                aria-label={group.key}
+              >
+                <div class="detail-property__header">
+                  <div class="detail-property__heading">
+                    <span class="detail-property__key">
+                      {group.key}{#if group.origin}<span class="text-subtle">
+                          {' · '}
+                        </span><span class="detail-property__origin">
+                          {group.origin}
+                        </span>{/if}
+                    </span>
+                  </div>
+                </div>
+                <div class="detail-property__body">
+                  <div class="dot-metric-list">
+                    {#each group.rows as mRow (mRow.id)}
+                      <div
+                        class="dot-metric-row"
+                        use:floatingTooltip={mRow.isBase
+                          ? `${mRow.label} · base`
+                          : mRow.label}
+                      >
+                        <div class="dot-metric-row__left">
+                          <span
+                            class="eval-dot dot-metric-row__dot shrink-0"
+                            style:background-color={colorForRun(mRow.runID)}
+                            aria-hidden="true"
+                          ></span>
+                          <span class="sr-only">
+                            {mRow.label}{mRow.isBase ? ' (base)' : ''}:{' '}
+                          </span>
+                          {#if mRow.qualifier}
+                            <span class="shrink-0 text-xs text-subtle">
+                              {mRow.qualifier}
+                            </span>
+                          {/if}
+                          <div class="dot-metric-row__val min-w-0">
+                            <AttributeValueView
+                              value={mRow.value}
+                              path={`${group.key}-${mRow.id}`}
+                            />
+                          </div>
+                          {#if mRow.isBase}
+                            <span class="shrink-0 text-xs text-secondary">
+                              · base
+                            </span>
+                          {/if}
+                        </div>
+                      </div>
+                    {/each}
+                  </div>
+                </div>
+              </div>
+            {/if}
+          {/each}
         </div>
-      {/if}
-    </div>
+      </DetailBubble>
+    {/snippet}
+
+    {@const visibleSections = [
+      { id: 'results', content: resultsSection },
+      ...(stepsBubbleGroups.length > 0
+        ? [{ id: 'steps', content: stepsSection }]
+        : []),
+      ...(inputEntries.length > 0
+        ? [{ id: 'input', content: inputSection }]
+        : []),
+      ...(compareMetadataGroups.length > 0
+        ? [{ id: 'metadata', content: metadataSection }]
+        : []),
+    ]}
+    <DetailStack
+      label="Evaluation comparison section stack"
+      storageKey="eval-compare-detail-section-sizes"
+      defaultWeights={{ Results: 0.45, Steps: 0.55 }}
+      sections={visibleSections}
+    />
   {/if}
 </div>
 
@@ -1049,19 +1077,13 @@
     color: var(--color-subtle);
   }
 
-  .eval-compare-details__scroll {
-    @apply flex min-h-0 flex-1 flex-col gap-1 overflow-y-auto pt-0 pb-4;
-    scrollbar-width: thin;
-  }
-
-  .eval-compare-details__section,
-  .eval-compare-details__bubble {
+  .eval-compare-details__section {
     @apply min-w-0;
   }
 
-  .eval-compare-details__top-bubble
-    > :global(
-      .detail-bubble
+  .eval-compare-details
+    :global(
+      [data-detail-section='results']
         > details
         > .detail-bubble__heading
         .detail-bubble__title-row
@@ -1070,7 +1092,8 @@
     color: var(--color-base-content);
   }
 
-  .eval-compare-details__top-bubble--empty :global(.detail-bubble__content) {
+  .eval-compare-details[data-empty-results='true']
+    :global([data-detail-section='results'] .detail-bubble__content) {
     display: none;
   }
 

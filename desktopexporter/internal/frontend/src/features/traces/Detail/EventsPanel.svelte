@@ -1,6 +1,9 @@
 <script lang="ts">
   import { tick } from 'svelte'
   import type { EventData } from '@/types/api-types'
+  import { HugeiconsIcon } from '@hugeicons/svelte'
+  import { Flag01Icon } from '@hugeicons/core-free-icons'
+  import { floatingTooltip } from '@/components/shared/utils/floating-tooltip'
   import SpanField from '@/components/shared/Detail/DetailProperty.svelte'
   import AttributeRows from '@/components/shared/Detail/AttributeRows.svelte'
   import DisclosureSignalCard from '@/components/shared/Cards/DisclosureSignalCard.svelte'
@@ -73,10 +76,17 @@
               aria-hidden="true"
             ></span>{/if}
           <span class="truncate">{name}</span>
-          <span class="shrink-0 text-sm text-secondary">
-            <span class="text-subtle" aria-hidden="true">{'· '}</span><span>
-              Span event
-            </span>
+          <span
+            class="inline-flex shrink-0 items-center text-muted"
+            use:floatingTooltip={'Span event'}
+          >
+            <HugeiconsIcon
+              icon={Flag01Icon}
+              size={14}
+              strokeWidth={1.5}
+              aria-hidden="true"
+            />
+            <span class="sr-only">Span event</span>
           </span>
           {#if provenance}
             <span class="shrink-0 text-sm text-subtle" aria-hidden="true">

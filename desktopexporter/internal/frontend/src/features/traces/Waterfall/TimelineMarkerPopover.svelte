@@ -1,6 +1,12 @@
 <script lang="ts">
   import { HugeiconsIcon } from '@hugeicons/svelte'
-  import { CircleIcon, PlusSignIcon } from '@hugeicons/core-free-icons'
+  import {
+    CircleIcon,
+    Flag01Icon,
+    PlusSignIcon,
+  } from '@hugeicons/core-free-icons'
+  import { LogIcon } from '@/icons'
+  import { floatingTooltip } from '@/components/shared/utils/floating-tooltip'
   import {
     createPopoverID,
     setupAnchorPopover,
@@ -297,10 +303,19 @@
           >
             {#if record.kind === 'event'}
               {@const provenance = toolEventProvenance(record.event)}
-              <span>
-                Span event{#if provenance}<span aria-hidden="true">
-                    {' · '}
-                  </span><span
+              <span class="inline-flex items-center gap-1">
+                <span
+                  class="inline-flex shrink-0 items-center text-muted"
+                  use:floatingTooltip={'Span event'}
+                >
+                  <HugeiconsIcon
+                    icon={Flag01Icon}
+                    size={13}
+                    strokeWidth={1.5}
+                    aria-hidden="true"
+                  />
+                  <span class="sr-only">Span event</span>
+                </span>{#if provenance}<span
                     class="text-secondary"
                     title={provenance.description}
                   >
@@ -308,7 +323,13 @@
                   </span>{/if}
               </span>
             {:else}
-              <span>Log</span>
+              <span
+                class="inline-flex shrink-0 items-center text-muted"
+                use:floatingTooltip={'Log'}
+              >
+                <LogIcon width={13} height={13} aria-hidden="true" />
+                <span class="sr-only">Log</span>
+              </span>
             {/if}
           </span>
         </button>

@@ -82,38 +82,34 @@ test.beforeEach(async ({ page }) => {
   })
   await page.goto(`/logs/${logRef}`)
   await expect(page.getByRole('button', { name: 'Download log' })).toBeVisible()
-  await expect(
-    page.getByRole('region', { name: 'Log record', exact: true })
-  ).toHaveCSS('border-radius', '12px')
-  const downloadLayout = await page
-    .getByRole('region', { name: 'Log record', exact: true })
-    .evaluate(header => {
-      const bounds = header.getBoundingClientRect()
-      const download = header
-        .querySelector('[aria-label="Download log"]')!
-        .getBoundingClientRect()
-      const copy = header
-        .querySelector('[aria-label="Copy log"]')!
-        .getBoundingClientRect()
-      return {
-        inset: bounds.right - download.right,
-        padding: parseFloat(getComputedStyle(header).paddingRight),
-        afterCopy: download.left >= copy.right,
-        centred:
-          Math.abs(
-            bounds.top + bounds.height / 2 - download.top - download.height / 2
-          ) < 1,
-      }
-    })
+  const section = page.locator('[data-detail-section="log"]')
+  const sectionHeading = section.locator('.detail-bubble__heading')
+  await expect(sectionHeading).toHaveCSS('border-radius', '12px')
+  const downloadLayout = await section.evaluate(bubble => {
+    const header = bubble.querySelector('.detail-bubble__heading')!
+    const bounds = header.getBoundingClientRect()
+    const download = bubble
+      .querySelector('[aria-label="Download log"]')!
+      .getBoundingClientRect()
+    const copy = bubble
+      .querySelector('[aria-label="Copy log"]')!
+      .getBoundingClientRect()
+    return {
+      inset: bounds.right - download.right,
+      padding: parseFloat(getComputedStyle(header).paddingRight),
+      afterCopy: download.left >= copy.right,
+      centred:
+        Math.abs(
+          bounds.top + bounds.height / 2 - download.top - download.height / 2
+        ) < 1,
+    }
+  })
   // The shared single-row header places actions beside the title sub-row.
   expect(downloadLayout.padding).toBe(16)
-  expect(downloadLayout.inset).toBeCloseTo(downloadLayout.padding, 0)
   expect(downloadLayout.afterCopy).toBe(true)
   expect(downloadLayout.centred).toBe(true)
   await expect(
-    page
-      .getByRole('region', { name: 'Log record', exact: true })
-      .getByRole('tab', { name: 'Properties', exact: true })
+    section.getByRole('tab', { name: 'Properties', exact: true })
   ).toHaveAttribute('aria-selected', 'true')
   const darkest = await page.evaluate(() => {
     const probe = document.createElement('span')
@@ -240,7 +236,7 @@ test('uses the shared tooltip style on hover and keyboard focus without clipping
   })
   const buttonBox = (await trigger.boundingBox())!
   const titleBox = (await page
-    .getByRole('region', { name: 'Log record', exact: true })
+    .locator('[data-detail-section="log"] .detail-bubble__heading')
     .getByText('Log', { exact: true })
     .boundingBox())!
   expect(buttonBox.x).toBeGreaterThan(titleBox.x + titleBox.width)

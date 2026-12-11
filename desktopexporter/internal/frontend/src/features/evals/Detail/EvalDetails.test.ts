@@ -709,18 +709,18 @@ describe('EvalDetails component', () => {
       loading: false,
     })
 
-    // Top collapsible section is labeled "Results".
+    // Top collapsible section is labeled "Result".
     const topSummary = screen
-      .getByText('Results', { selector: 'summary span' })
+      .getByText('Result', { selector: 'summary span' })
       .closest('summary')!
     const topDetails = topSummary.closest('details')!
     expect(topDetails.open).toBe(true)
 
-    const topScroll = topDetails.closest(
-      '.eval-detail-panel__scroll'
-    ) as HTMLElement
-    const topWrap = topDetails.closest('.eval-details__top-bubble')!
-    const stepsWrapEl = screen.getByText('Steps').closest('.eval-steps-bubble')!
+    const topScroll = topDetails.closest('.detail-stack') as HTMLElement
+    const topWrap = topDetails.closest('[data-detail-section="result"]')!
+    const stepsWrapEl = screen
+      .getByText('Steps')
+      .closest('[data-detail-section="steps"]')!
     expect([...topScroll.children].slice(0, 2)).toEqual([topWrap, stepsWrapEl])
 
     await fireEvent.click(topSummary)
@@ -733,7 +733,7 @@ describe('EvalDetails component', () => {
     })
 
     expect(
-      screen.getByText('Results', { selector: 'summary span' })
+      screen.getByText('Result', { selector: 'summary span' })
     ).toBeVisible()
     expect(screen.getByText('0.50')).toBeVisible()
     expect(document.body.textContent).not.toContain('Partial')
@@ -816,7 +816,16 @@ describe('EvalDetails component', () => {
       },
     })
 
-    // Metadata renders only stored metadata/extras attributes without duplicated totals or run info.
+    // Metadata renders only stored metadata/extras attributes (collapsed by default) without duplicated totals or run info.
+    const metaSummary = screen
+      .getByText('Metadata', { selector: 'summary span' })
+      .closest('summary')!
+    const metaDetails = metaSummary.closest('details')!
+    expect(metaDetails.open).toBe(false)
+    await fireEvent.click(metaSummary)
+    await waitFor(() => {
+      expect(metaDetails.open).toBe(true)
+    })
     const metadataTable = screen.getByRole('table', {
       name: 'Test case metadata',
     })
@@ -865,7 +874,7 @@ describe('EvalDetails component', () => {
 
     const stepsSection = screen
       .getByText('Steps')
-      .closest('.eval-steps-bubble') as HTMLElement
+      .closest('[data-detail-section="steps"]') as HTMLElement
     expect(stepsSection.querySelector('.active-step-banner')).toBeNull()
     expect(stepsSection.querySelector('.eval-step-chart__top-cue')).toBeNull()
     const stepsPager = within(stepsSection).getByRole('group', {
@@ -900,9 +909,9 @@ describe('EvalDetails component', () => {
       component: EvalDetails,
       componentProps: { selection: null, loading: true },
     })
-    // Top Results DetailBubble stays open during refresh and Copy does not toggle its disclosure.
+    // Top Result DetailBubble stays open during refresh and Copy does not toggle its disclosure.
     const topSummary = screen
-      .getByText('Results', { selector: 'summary span' })
+      .getByText('Result', { selector: 'summary span' })
       .closest('summary')!
     const topDetails = topSummary.closest('details')!
     expect(topDetails.open).toBe(true)
@@ -916,7 +925,7 @@ describe('EvalDetails component', () => {
     })
     expect(
       screen
-        .getByText('Results', { selector: 'summary span' })
+        .getByText('Result', { selector: 'summary span' })
         .closest('details')!.open
     ).toBe(true)
 
@@ -1155,14 +1164,14 @@ describe('EvalDetails component', () => {
         screen.getByRole('group', { name: 'step navigation' })
       ).toHaveTextContent('4 / 5 steps')
     })
-    // Top Results DetailBubble starts open.
+    // Top Result DetailBubble starts open.
     const topDetails = screen
-      .getByText('Results', { selector: 'summary span' })
+      .getByText('Result', { selector: 'summary span' })
       .closest('details')!
     expect(topDetails.open).toBe(true)
 
     expect(
-      screen.getByText('Results', { selector: 'summary span' })
+      screen.getByText('Result', { selector: 'summary span' })
     ).toBeVisible()
     expect(onUserSelectStep).not.toHaveBeenCalled()
 
@@ -1487,7 +1496,7 @@ describe('EvalDetails component', () => {
 
     const stepsSection = screen
       .getByText('Steps')
-      .closest<HTMLElement>('.eval-steps-bubble')!
+      .closest<HTMLElement>('[data-detail-section="steps"]')!
     expect(stepsSection.querySelectorAll('.chart-svg circle')).toHaveLength(0)
 
     // Mismatched case jump must not fire on wrong case.
@@ -1718,9 +1727,7 @@ describe('EvalDetails component', () => {
       onRetry,
     })
 
-    const initialToggle = screen.getByRole('button', { name: 'Steps' })
-    expect(initialToggle).toHaveAttribute('aria-disabled', 'true')
-    expect(initialToggle.closest('details')).toBeNull()
+    expect(screen.queryByText('Steps', { selector: 'summary span' })).toBeNull()
 
     await detailsView.rerender({
       component: EvalDetails,
@@ -1854,7 +1861,7 @@ describe('EvalDetails component', () => {
 
     expect(screen.queryByRole('region', { name: 'Trace context' })).toBeNull()
     expect(
-      screen.getByText('Results', { selector: 'summary span' })
+      screen.getByText('Result', { selector: 'summary span' })
     ).toBeVisible()
 
     const graderTraceLink = await screen.findByRole('link', {
@@ -2226,7 +2233,7 @@ describe('EvalDetails component', () => {
     })
     const stepsSection = screen
       .getByText('Steps')
-      .closest('.eval-steps-bubble') as HTMLElement
+      .closest('[data-detail-section="steps"]') as HTMLElement
     expect(screen.queryByRole('region', { name: 'Trace context' })).toBeNull()
     const stepFieldsTable = within(stepsSection).getByRole('table', {
       name: 'Selected step fields',
@@ -2370,7 +2377,9 @@ describe('EvalDetails component', () => {
         within(pager).getByRole('button', { name: 'Last step' })
       ).toBeEnabled()
 
-      const stepsBubble = pager.closest('.eval-steps-bubble') as HTMLElement
+      const stepsBubble = pager.closest(
+        '[data-detail-section="steps"]'
+      ) as HTMLElement
       const stepFields = within(stepsBubble).getByRole('table', {
         name: 'Selected step fields',
       })
@@ -2407,6 +2416,153 @@ describe('EvalDetails component', () => {
       view?.unmount()
       scrollHeightSpy.mockRestore()
       rectSpy.mockRestore()
+    }
+  })
+
+  it('preserves step bar SVG and rect DOM nodes when selecting steps or hydrating step payloads', async () => {
+    const widthSpy = vi
+      .spyOn(HTMLElement.prototype, 'clientWidth', 'get')
+      .mockReturnValue(360)
+    const heightSpy = vi
+      .spyOn(HTMLElement.prototype, 'clientHeight', 'get')
+      .mockReturnValue(176)
+
+    const onRequestStepDetail = vi.fn()
+    let view: ReturnType<typeof renderWithContexts> | undefined
+    try {
+      const baseRun = makeDetailRun()
+      const baseCase = baseRun.cases[0]!
+      const multiStepRun: EvalRunDetail = {
+        ...baseRun,
+        cases: [
+          {
+            ...baseCase,
+            results: [
+              {
+                ...baseCase.results[0]!,
+                steps: [
+                  {
+                    ...baseCase.results[0]!.steps[0]!,
+                    id: 'st-keep-1',
+                    ordinal: 0,
+                    name: 'step_one',
+                    inputTokens: 100n,
+                    outputTokens: 50n,
+                    input: null,
+                    output: null,
+                  },
+                  {
+                    ...baseCase.results[0]!.steps[0]!,
+                    id: 'st-keep-2',
+                    ordinal: 1,
+                    name: 'step_two',
+                    inputTokens: 200n,
+                    outputTokens: 80n,
+                    input: null,
+                    output: null,
+                  },
+                ],
+              },
+            ],
+          },
+        ],
+      }
+
+      const hydratedPayloads = new Map()
+      const viewSel = resolveEvalSelection(multiStepRun, 'case:case-1')!
+      view = renderWithContexts(EvalDetails, {
+        selection: viewSel,
+        loading: false,
+        hydratedStepPayloads: hydratedPayloads,
+        onRequestStepDetail,
+      })
+
+      const stepsSection = screen
+        .getByText('Steps')
+        .closest('[data-detail-section="steps"]') as HTMLElement
+      const svgBefore = stepsSection.querySelector('svg')!
+      const rect1Before = stepsSection.querySelector(
+        '[data-step-bar="run-1:st-keep-1"] rect.histogram-bar__fill'
+      )!
+      const rect2Before = stepsSection.querySelector(
+        '[data-step-bar="run-1:st-keep-2"] rect.histogram-bar__fill'
+      )!
+
+      expect(svgBefore).not.toBeNull()
+      expect(rect1Before).not.toBeNull()
+      expect(rect2Before).not.toBeNull()
+
+      await fireEvent.click(
+        within(stepsSection).getByRole('button', { name: 'Next step' })
+      )
+      await waitFor(() => {
+        expect(
+          within(stepsSection).getByRole('group', { name: 'step navigation' })
+        ).toHaveTextContent('2 / 2 steps')
+      })
+
+      expect(stepsSection.querySelector('svg')).toBe(svgBefore)
+      expect(
+        stepsSection.querySelector(
+          '[data-step-bar="run-1:st-keep-1"] rect.histogram-bar__fill'
+        )
+      ).toBe(rect1Before)
+      expect(
+        stepsSection.querySelector(
+          '[data-step-bar="run-1:st-keep-2"] rect.histogram-bar__fill'
+        )
+      ).toBe(rect2Before)
+
+      const nextHydrated = new Map([
+        [
+          'run-1:st-keep-2',
+          {
+            runID: 'run-1',
+            caseID: 'case-1',
+            resultID: 'res-1',
+            step: {
+              ...multiStepRun.cases[0]!.results[0]!.steps[1]!,
+              payloadsLoaded: true,
+              input: {
+                kind: 'string' as const,
+                value: 'hydrated step 2 input',
+              },
+              output: {
+                kind: 'string' as const,
+                value: 'hydrated step 2 output',
+              },
+            },
+          },
+        ],
+      ])
+      await view.rerender({
+        component: EvalDetails,
+        componentProps: {
+          selection: resolveEvalSelection(
+            multiStepRun,
+            'case:case-1:step:st-keep-2'
+          ),
+          loading: false,
+          hydratedStepPayloads: nextHydrated,
+          onRequestStepDetail,
+        },
+      })
+
+      await waitFor(() => {
+        expect(
+          within(stepsSection).getByText('hydrated step 2 output')
+        ).toBeVisible()
+      })
+      expect(stepsSection.querySelector('svg')).toBe(svgBefore)
+      expect(
+        stepsSection.querySelector(
+          '[data-step-bar="run-1:st-keep-2"] rect.histogram-bar__fill'
+        )
+      ).toBe(rect2Before)
+    } finally {
+      view?.unmount()
+      widthSpy.mockRestore()
+      heightSpy.mockRestore()
     }
   })
 })

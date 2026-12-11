@@ -891,15 +891,6 @@
           {@const toggleKey = row.toggleKey}
           {@const ariaMeta = rowAriaMeta[rowIdx]}
           {@const rowColor = evalTreeRowDotColor(row, runColor)}
-          {#snippet stepTraceTrailing()}
-            {#if row.traceRef !== null}
-              <StepTraceLink
-                variant="icon"
-                traceID={row.traceRef.traceID}
-                spanID={row.traceRef.spanID}
-              />
-            {/if}
-          {/snippet}
           <tr
             class="table-row item-state"
             class:table-row--selected={selectedRowID === row.id}
@@ -935,7 +926,6 @@
                 onToggle={toggleKey
                   ? () => toggleCollapse(toggleKey)
                   : undefined}
-                trailing={row.traceRef !== null ? stepTraceTrailing : undefined}
                 titleClass="flex items-center overflow-hidden"
               >
                 <span class="flex min-w-0 flex-1 items-center overflow-hidden">
@@ -960,6 +950,15 @@
                       class:text-subtle={row.qualifierTone !== 'error'}
                     >
                       {row.qualifier}
+                    </span>
+                  {/if}
+                  {#if row.traceRef !== null}
+                    <span class="ml-1 inline-flex shrink-0 items-center">
+                      <StepTraceLink
+                        variant="icon"
+                        traceID={row.traceRef.traceID}
+                        spanID={row.traceRef.spanID}
+                      />
                     </span>
                   {/if}
                 </span>

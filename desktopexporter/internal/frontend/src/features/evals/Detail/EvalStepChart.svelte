@@ -49,7 +49,16 @@
     readonly width: number
     readonly height: number
     readonly radius: number
-    readonly isActiveBar: boolean
+  }
+
+  const xScale = scaleBand<string>()
+  const yScale = scaleLinear()
+
+  function isBarActive(item: RenderedBar): boolean {
+    return (
+      item.slot.stepIndex === activeStepIndex &&
+      (groups.length > 1 || item.bar.groupKey === activeGroup?.groupKey)
+    )
   }
 
   type ChartMarksGeometry = {
@@ -163,10 +172,6 @@
           const height = Math.min(plotHeight, rawH)
           const y = baseline - height
           const radius = Math.min(6, width / 2, height / 2)
-          const isActiveBar =
-            slot.stepIndex === activeStepIndex &&
-            (groups.length > 1 || bar.groupKey === activeGroup?.groupKey)
-
           bars.push({
             key: `${slot.key}:${bar.groupKey}`,
             slot,
@@ -176,7 +181,6 @@
             width,
             height,
             radius,
-            isActiveBar,
           })
         }
       }
@@ -442,10 +446,10 @@
             bind:context={chartContext}
             data={model.slots}
             x="key"
-            xScale={scaleBand<string>()}
+            {xScale}
             xRange={chartXRange}
             y="maxValue"
-            yScale={scaleLinear()}
+            {yScale}
             yDomain={model.hasPositiveMetric ? undefined : [0, 1]}
             yNice={model.hasPositiveMetric}
             padding={chartPadding}
@@ -531,7 +535,7 @@
                   class:histogram-bar--active={hoveredSlotKey ===
                     item.slot.key ||
                     (keyboardFocused && keyboardSlot?.key === item.slot.key)}
-                  class:histogram-bar--pinned={item.isActiveBar}
+                  class:histogram-bar--pinned={isBarActive(item)}
                   style:--histogram-bar-color={item.bar.hasError
                     ? 'var(--color-error)'
                     : item.bar.groupColor}

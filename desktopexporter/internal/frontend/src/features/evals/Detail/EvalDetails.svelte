@@ -5,6 +5,7 @@
   import PaneHeader from '@/components/shared/Layout/PaneHeader.svelte'
   import IconButton from '@/components/shared/IconButton.svelte'
   import ValueCopyButton from '@/components/shared/ValueCopyButton.svelte'
+  import DetailStack from '@/components/shared/Detail/DetailStack.svelte'
   import DetailBubble from '@/components/shared/Detail/DetailBubble.svelte'
   import DetailProperty from '@/components/shared/Detail/DetailProperty.svelte'
   import AttributeValueView from '@/components/shared/Detail/AttributeValue.svelte'
@@ -113,6 +114,27 @@
     onRetry,
   }: Props = $props()
 
+  function sameOverviewSelection(
+    left: CaseOrRepeatSelection | null,
+    right: CaseOrRepeatSelection | null
+  ): boolean {
+    if (left === right) return true
+    if (!left || !right) return false
+    if (
+      left.kind !== right.kind ||
+      left.run !== right.run ||
+      left.evalCase !== right.evalCase ||
+      left.caseIndex !== right.caseIndex
+    ) {
+      return false
+    }
+    return (
+      left.kind !== 'repeat' ||
+      right.kind !== 'repeat' ||
+      (left.result === right.result && left.repeatIndex === right.repeatIndex)
+    )
+  }
+
   // Retain the displayed selection during refreshes so Copy and Download
   // always serialize the record currently shown in the pane.
   let displayedSelection = $state.raw<CaseOrRepeatSelection | null>(
@@ -122,7 +144,9 @@
   $effect.pre(() => {
     const normalized = toOverviewSelection(selection)
     if (normalized !== null) {
-      displayedSelection = normalized
+      if (!sameOverviewSelection(displayedSelection, normalized)) {
+        displayedSelection = normalized
+      }
     } else if (!loading) {
       displayedSelection = null
     }
@@ -387,6 +411,16 @@
       ? current.evalCase.input
       : null
   })
+
+  const hasResultsBody = $derived(
+    graders.length > 0 ||
+      caseErrors.length > 0 ||
+      caseOutputs.length > 0 ||
+      Boolean(caseTarget)
+  )
+  const hasTopBody = $derived(
+    hasResultsBody || Boolean(error) || Boolean(downloadRead.error)
+  )
 </script>
 
 {#snippet metadataCountSuffix()}
@@ -419,6 +453,7 @@
 
 <div
   class="eval-detail-panel"
+  data-empty-result={!hasTopBody ? 'true' : undefined}
   role={displayedSelection && header ? 'region' : undefined}
   aria-label={displayedSelection && header ? 'Evaluation details' : undefined}
 >
@@ -451,13 +486,6 @@
       </p>
     {/if}
   {:else}
-    {@const hasResultsBody =
-      graders.length > 0 ||
-      caseErrors.length > 0 ||
-      caseOutputs.length > 0 ||
-      Boolean(caseTarget)}
-    {@const hasTopBody =
-      hasResultsBody || Boolean(error) || Boolean(downloadRead.error)}
     {#snippet topTitleSuffix()}
       {#if header.subtitle}
         <span class="eval-details__subtitle" title={header.subtitle}>
@@ -506,131 +534,129 @@
       </div>
     {/snippet}
 
-    <div class="eval-detail-panel__scroll">
-      <div
-        class="eval-details__bubble eval-details__top-bubble"
-        class:eval-details__top-bubble--empty={!hasTopBody}
+    {#snippet resultSection()}
+      <DetailBubble
+        label="Result"
+        layoutKey="Result"
+        labelSuffix={topTitleSuffix}
+        action={topDetailActions}
+        initialOpen={true}
       >
-        <DetailBubble
-          label="Results"
-          labelSuffix={topTitleSuffix}
-          action={topDetailActions}
-          initialOpen={true}
-        >
-          {#if error}
-            <div
-              class="flex items-center justify-between gap-2 px-4 pt-2 text-xs text-error"
-              role="alert"
-            >
-              <span class="min-w-0 truncate">{error}</span>
-              {#if onRetry}
-                <button
-                  type="button"
-                  class="btn btn-ghost btn-xs font-normal"
-                  onclick={onRetry}
-                >
-                  Retry
-                </button>
-              {/if}
-            </div>
-          {/if}
+        {#if error}
+          <div
+            class="flex items-center justify-between gap-2 px-4 pt-2 text-xs text-error"
+            role="alert"
+          >
+            <span class="min-w-0 truncate">{error}</span>
+            {#if onRetry}
+              <button
+                type="button"
+                class="btn btn-ghost btn-xs font-normal"
+                onclick={onRetry}
+              >
+                Retry
+              </button>
+            {/if}
+          </div>
+        {/if}
 
-          {#if downloadRead.error}
-            <p class="px-4 pt-2 text-xs text-error" role="alert">
-              {downloadRead.error}
-            </p>
-          {/if}
+        {#if downloadRead.error}
+          <p class="px-4 pt-2 text-xs text-error" role="alert">
+            {downloadRead.error}
+          </p>
+        {/if}
 
-          {#if hasResultsBody}
-            <div class="eval-details__results">
-              {#if graders.length > 0}
-                <section class="eval-details__graders" aria-label="Graders">
-                  {#each graders as grader (grader.id)}
-                    <div class="eval-grader-row item-state">
-                      <div class="eval-grader-row__top">
-                        <span class="eval-grader-row__name">
-                          {#if grader.dot !== 'none'}
-                            <span
-                              class="eval-dot eval-dot--{grader.dot}"
-                              aria-hidden="true"
-                            ></span>
-                          {/if}
-                          <span class="truncate">{grader.name}</span>
-                          {#if grader.traceRef}
-                            <StepTraceLink
-                              variant="icon"
-                              traceID={grader.traceRef.traceID}
-                              spanID={grader.traceRef.spanID}
-                            />
-                          {/if}
-                        </span>
-                        <span class="eval-grader-row__score">
-                          {#if grader.scoreText}
-                            <span>{grader.scoreText}</span>
-                          {/if}
-                          {#if grader.verdictText}
-                            <span class="text-subtle">
-                              {grader.verdictText}
-                            </span>
-                          {/if}
-                        </span>
-                      </div>
-                      {#if grader.explanation}
-                        <p class="eval-grader-row__explanation">
-                          {grader.explanation}
-                        </p>
-                      {/if}
+        {#if hasResultsBody}
+          <div class="eval-details__results">
+            {#if graders.length > 0}
+              <section class="eval-details__graders" aria-label="Graders">
+                {#each graders as grader (grader.id)}
+                  <div class="eval-grader-row item-state">
+                    <div class="eval-grader-row__top">
+                      <span class="eval-grader-row__name">
+                        {#if grader.dot !== 'none'}
+                          <span
+                            class="eval-dot eval-dot--{grader.dot}"
+                            aria-hidden="true"
+                          ></span>
+                        {/if}
+                        <span class="truncate">{grader.name}</span>
+                        {#if grader.traceRef}
+                          <StepTraceLink
+                            variant="icon"
+                            traceID={grader.traceRef.traceID}
+                            spanID={grader.traceRef.spanID}
+                          />
+                        {/if}
+                      </span>
+                      <span class="eval-grader-row__score">
+                        {#if grader.scoreText}
+                          <span>{grader.scoreText}</span>
+                        {/if}
+                        {#if grader.verdictText}
+                          <span class="text-subtle">
+                            {grader.verdictText}
+                          </span>
+                        {/if}
+                      </span>
                     </div>
-                  {/each}
-                </section>
-              {/if}
+                    {#if grader.explanation}
+                      <p class="eval-grader-row__explanation">
+                        {grader.explanation}
+                      </p>
+                    {/if}
+                  </div>
+                {/each}
+              </section>
+            {/if}
 
-              {#if caseErrors.length > 0 || caseOutputs.length > 0 || caseTarget}
-                <div class="eval-details__section">
-                  <table
-                    class="detail-fields w-full"
-                    aria-label="Test case fields"
-                  >
-                    <tbody>
-                      {#each caseErrors as entry (entry.id)}
-                        <DetailProperty
-                          fieldName="error_message"
-                          qualifier={entry.qualifier}
-                          fieldType="string"
-                          fieldValue={entry.message}
-                          valueTone="error"
-                          showType={true}
-                          sourceKey={displayedSelection}
-                        />
-                      {/each}
-                      {#each caseOutputs as entry (entry.id)}
-                        <DetailProperty
-                          fieldName="output"
-                          qualifier={entry.qualifier}
-                          fieldType={entry.value.kind}
-                          typedValue={entry.value}
-                          jsonText={structuredValueText(entry.value)}
-                          sourceKey={displayedSelection}
-                        />
-                      {/each}
-                      {#if caseTarget}
-                        <DetailProperty
-                          fieldName="target"
-                          fieldType={caseTarget.kind}
-                          typedValue={caseTarget}
-                          jsonText={structuredValueText(caseTarget)}
-                          sourceKey={displayedSelection}
-                        />
-                      {/if}
-                    </tbody>
-                  </table>
-                </div>
-              {/if}
-            </div>
-          {/if}
-        </DetailBubble>
-      </div>
+            {#if caseErrors.length > 0 || caseOutputs.length > 0 || caseTarget}
+              <div class="eval-details__section">
+                <table
+                  class="detail-fields w-full"
+                  aria-label="Test case fields"
+                >
+                  <tbody>
+                    {#each caseErrors as entry (entry.id)}
+                      <DetailProperty
+                        fieldName="error_message"
+                        qualifier={entry.qualifier}
+                        fieldType="string"
+                        fieldValue={entry.message}
+                        valueTone="error"
+                        showType={true}
+                        sourceKey={displayedSelection}
+                      />
+                    {/each}
+                    {#each caseOutputs as entry (entry.id)}
+                      <DetailProperty
+                        fieldName="output"
+                        qualifier={entry.qualifier}
+                        fieldType={entry.value.kind}
+                        typedValue={entry.value}
+                        jsonText={structuredValueText(entry.value)}
+                        sourceKey={displayedSelection}
+                      />
+                    {/each}
+                    {#if caseTarget}
+                      <DetailProperty
+                        fieldName="target"
+                        fieldType={caseTarget.kind}
+                        typedValue={caseTarget}
+                        jsonText={structuredValueText(caseTarget)}
+                        sourceKey={displayedSelection}
+                      />
+                    {/if}
+                  </tbody>
+                </table>
+              </div>
+            {/if}
+          </div>
+        {/if}
+      </DetailBubble>
+    {/snippet}
 
+    {#snippet stepsSection()}
       <EvalStepsBubble
         groups={stepsGroups}
         resetKey={stepsResetKey}
@@ -642,35 +668,54 @@
         {onUserSelectStep}
         {onDisplayedStepChange}
       />
+    {/snippet}
 
-      <div class="eval-details__bubble">
-        <DetailBubble label="Input" initialOpen={false} disabled={!caseInput}>
-          {#snippet action()}
-            {#if caseInput}
-              <ValueCopyButton
-                label="input"
-                tooltip="Copy input"
-                text={attributeValueCopy(caseInput)}
-                sourceKey={displayedSelection}
-              />
-            {/if}
-          {/snippet}
+    {#snippet inputSection()}
+      <DetailBubble label="Input" initialOpen={false}>
+        {#snippet action()}
           {#if caseInput}
-            <div class="eval-details__input-body">
-              <AttributeValueView value={caseInput} path="input" />
-            </div>
+            <ValueCopyButton
+              label="input"
+              tooltip="Copy input"
+              text={attributeValueCopy(caseInput)}
+              sourceKey={displayedSelection}
+            />
           {/if}
-        </DetailBubble>
-      </div>
+        {/snippet}
+        {#if caseInput}
+          <div class="eval-details__input-body">
+            <AttributeValueView value={caseInput} path="input" />
+          </div>
+        {/if}
+      </DetailBubble>
+    {/snippet}
 
-      {#if storedMetadataAttributes.length > 0}
-        <div class="eval-details__bubble">
-          <DetailBubble label="Metadata" labelSuffix={metadataCountSuffix}>
-            {@render metadataTable('Test case metadata')}
-          </DetailBubble>
-        </div>
-      {/if}
-    </div>
+    {#snippet metadataSection()}
+      <DetailBubble
+        label="Metadata"
+        labelSuffix={metadataCountSuffix}
+        initialOpen={false}
+      >
+        {@render metadataTable('Test case metadata')}
+      </DetailBubble>
+    {/snippet}
+
+    {@const visibleSections = [
+      { id: 'result', content: resultSection },
+      ...(stepsGroups.length > 0
+        ? [{ id: 'steps', content: stepsSection }]
+        : []),
+      ...(caseInput ? [{ id: 'input', content: inputSection }] : []),
+      ...(storedMetadataAttributes.length > 0
+        ? [{ id: 'metadata', content: metadataSection }]
+        : []),
+    ]}
+    <DetailStack
+      label="Evaluation result details"
+      storageKey="eval-detail-section-sizes"
+      defaultWeights={{ Result: 0.45, Steps: 0.55 }}
+      sections={visibleSections}
+    />
   {/if}
 </div>
 
@@ -681,19 +726,14 @@
     @apply flex h-full min-h-0 min-w-0 flex-col overflow-hidden bg-base-100;
   }
 
-  .eval-detail-panel__scroll {
-    @apply flex min-h-0 flex-1 flex-col gap-2 overflow-y-auto pt-0 pb-4;
-    scrollbar-width: thin;
-  }
-
   .eval-details__empty {
     @apply p-4 text-sm;
     color: var(--color-subtle);
   }
 
-  .eval-details__top-bubble
-    > :global(
-      .detail-bubble
+  .eval-detail-panel
+    :global(
+      [data-detail-section='result']
         > details
         > .detail-bubble__heading
         .detail-bubble__title-row
@@ -704,7 +744,8 @@
     min-width: 0;
   }
 
-  .eval-details__top-bubble--empty :global(.detail-bubble__content) {
+  .eval-detail-panel[data-empty-result='true']
+    :global([data-detail-section='result'] .detail-bubble__content) {
     display: none;
   }
 
@@ -754,10 +795,6 @@
   .eval-details__input-body {
     @apply min-w-0 py-2;
     padding-inline: var(--pane-inline-inset);
-  }
-
-  .eval-details__bubble {
-    @apply min-w-0;
   }
 
   .eval-dot {

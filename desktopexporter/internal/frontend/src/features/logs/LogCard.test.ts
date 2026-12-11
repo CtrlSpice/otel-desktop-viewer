@@ -53,8 +53,9 @@ describe('LogCard', () => {
       'ERROR (17)'
     )
     expect(container.querySelector('.signal-row__title')).toHaveTextContent(
-      /^checkout-service · Log$/
+      /^checkout-service\s*Log$/
     )
+    expect(container.querySelector('.signal-row__title svg')).not.toBeNull()
   })
 
   it('falls back to the severity band label when severity text is empty', () => {

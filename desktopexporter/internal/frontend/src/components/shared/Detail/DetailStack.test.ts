@@ -217,6 +217,7 @@ it('keeps fixed section order across disclosure changes, retaining nodes and one
     'detail-bubble__heading--resizable'
   )
   await userEvent.click(telemetry.querySelector('summary')!)
+  expect(telemetry.open).toBe(false)
   expect(details.open).toBe(true)
   expect(details.querySelector('summary')).toHaveAttribute(
     'aria-disabled',
@@ -224,6 +225,26 @@ it('keeps fixed section order across disclosure changes, retaining nodes and one
   )
   await userEvent.click(details.querySelector('summary')!)
   expect(details.open).toBe(true)
+
+  // Expanding Assessments unlocks Details so the top section can collapse and hand space downward.
+  await userEvent.click(header)
+  expect(assessments.open).toBe(true)
+  expect(details.querySelector('summary')).not.toHaveAttribute(
+    'aria-disabled',
+    'true'
+  )
+  await userEvent.click(details.querySelector('summary')!)
+  expect(details.open).toBe(false)
+  expect(assessments.querySelector('summary')).toHaveAttribute(
+    'aria-disabled',
+    'true'
+  )
+  expect(header).not.toHaveClass('detail-bubble__heading--resizable')
+
+  await userEvent.click(details.querySelector('summary')!)
+  expect(details.open).toBe(true)
+  expect(header).toHaveClass('detail-bubble__heading--resizable')
+  await view.rerender({ assessments: true, unavailable: true })
   expect(keys()).toEqual([
     'details',
     'assessments',
@@ -231,10 +252,14 @@ it('keeps fixed section order across disclosure changes, retaining nodes and one
     'telemetry',
     'configuration',
   ])
-  await userEvent.click(header)
-  expect(assessments.open).toBe(true)
   expect(header).toHaveClass('detail-bubble__heading--resizable')
   expect(stack.querySelector('[data-detail-section="details"] details')).toBe(
     details
   )
+
+  // Removing the only open lower section automatically reopens Details so the pane never goes blank.
+  await userEvent.click(details.querySelector('summary')!)
+  expect(details.open).toBe(false)
+  await view.rerender({ assessments: false, unavailable: true })
+  expect(details.open).toBe(true)
 })
