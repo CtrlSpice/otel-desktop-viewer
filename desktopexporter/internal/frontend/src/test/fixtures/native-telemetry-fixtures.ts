@@ -29,6 +29,8 @@ import {
 } from './variant-fixtures'
 import {
   evalCaseDetailTable,
+  evalDatasetCaseOutcomesTable,
+  evalDatasetOverviewTable,
   evalRunSummariesTable,
   evalRunViewTable,
   evalStepDetailTable,
@@ -488,6 +490,18 @@ export function telemetryDataset(method: string, result: any): Table {
     case 'getEvalStep':
       if (result && typeof result === 'object' && !Array.isArray(result)) {
         return evalStepDetailTable(result)
+      }
+      rows = []
+      break
+    case 'getEvalDatasetOverview':
+      if (result && typeof result === 'object' && !Array.isArray(result)) {
+        return evalDatasetOverviewTable(result)
+      }
+      rows = []
+      break
+    case 'getEvalDatasetCaseOutcomes':
+      if (result && typeof result === 'object' && !Array.isArray(result)) {
+        return evalDatasetCaseOutcomesTable(result)
       }
       rows = []
       break

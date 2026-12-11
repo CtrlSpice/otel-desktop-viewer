@@ -46,6 +46,8 @@ func init() {
 	MethodParamNames["getEvalRunView"] = []string{"runID", "query"}
 	MethodParamNames["getEvalCase"] = []string{"runIDs", "caseID"}
 	MethodParamNames["getEvalStep"] = []string{"stepID", "runID", "limit"}
+	MethodParamNames["getEvalDatasetOverview"] = []string{"startTime", "endTime", "query", "datasets", "minRuns", "caseLimit", "caseSort"}
+	MethodParamNames["getEvalDatasetCaseOutcomes"] = []string{"startTime", "endTime", "query", "datasets", "canonicalCaseKey", "limit"}
 	MethodParamNames["deleteEvalRun"] = []string{"runID"}
 }
 
@@ -108,6 +110,12 @@ func (h *Handler) handleEvals(ctx context.Context, req *jsonrpc2.Request) (any, 
 		return res, true, err
 	case "getEvalStep":
 		res, err := h.getEvalStep(ctx, req)
+		return res, true, err
+	case "getEvalDatasetOverview":
+		res, err := h.getEvalDatasetOverview(ctx, req)
+		return res, true, err
+	case "getEvalDatasetCaseOutcomes":
+		res, err := h.getEvalDatasetCaseOutcomes(ctx, req)
 		return res, true, err
 	case "deleteEvalRun":
 		res, err := h.deleteEvalRun(ctx, req)
@@ -184,6 +192,24 @@ func (h *Handler) readArrowEvals(ctx context.Context, method string, params json
 				return evals.GetStepArrow(ctx, db, stepID, runID)
 			})
 		},
+		"getEvalDatasetOverview": func(ctx context.Context, params json.RawMessage) (*arrowread.Result, error) {
+			opts, err := parseGetEvalDatasetOverviewParams(params)
+			if err != nil {
+				return nil, err
+			}
+			return h.arrowRead(ctx, func(db *sql.DB) (*arrowread.Result, error) {
+				return evals.GetDatasetOverviewArrow(ctx, db, opts)
+			})
+		},
+		"getEvalDatasetCaseOutcomes": func(ctx context.Context, params json.RawMessage) (*arrowread.Result, error) {
+			opts, err := parseGetEvalDatasetCaseOutcomesParams(params)
+			if err != nil {
+				return nil, err
+			}
+			return h.arrowRead(ctx, func(db *sql.DB) (*arrowread.Result, error) {
+				return evals.GetDatasetCaseOutcomesArrow(ctx, db, opts)
+			})
+		},
 	}
 	read, ok := readers[method]
 	if !ok {
@@ -200,6 +226,36 @@ func (h *Handler) getEvalAttributeDefinitions(ctx context.Context, req *jsonrpc2
 	return handlerRead(ctx, h, func(db *sql.DB) (json.RawMessage, error) {
 		return searchindex.DefinitionsJSON(ctx, db, "experiment", "")
 	})
+}
+
+func parseOptionalPositiveInt64Param(params []any, index int, name string) (*int64, error) {
+	if len(params) <= index || params[index] == nil {
+		return nil, nil
+	}
+	parsed, err := parseTimestampParam(params[index], name)
+	if err != nil {
+		return nil, err
+	}
+	if parsed < 1 {
+		return nil, fmt.Errorf("%s must be positive: %w", name, jsonrpc2.ErrInvalidParams)
+	}
+	return &parsed, nil
+}
+
+func parseOptionalSortParam(params []any, index int, name string) (*search.Sort, error) {
+	if len(params) <= index || params[index] == nil {
+		return nil, nil
+	}
+	rawSort, ok := params[index].(map[string]any)
+	if !ok {
+		return nil, fmt.Errorf("%s must be an object: %w", name, jsonrpc2.ErrInvalidParams)
+	}
+	field, fieldOK := rawSort["field"].(string)
+	direction, directionOK := rawSort["direction"].(string)
+	if !fieldOK || !directionOK || len(rawSort) != 2 {
+		return nil, fmt.Errorf("%s must contain only string field and direction properties: %w", name, jsonrpc2.ErrInvalidParams)
+	}
+	return &search.Sort{Field: field, Direction: direction}, nil
 }
 
 func parseSearchEvalRunSummariesParams(raw json.RawMessage) (evals.SearchRunSummariesOptions, error) {
@@ -226,29 +282,13 @@ func parseSearchEvalRunSummariesParams(raw json.RawMessage) (evals.SearchRunSumm
 	if err != nil {
 		return evals.SearchRunSummariesOptions{}, err
 	}
-	var limit *int64
-	if len(params) >= 5 && params[4] != nil {
-		parsedLimit, limitErr := parseTimestampParam(params[4], "limit")
-		if limitErr != nil {
-			return evals.SearchRunSummariesOptions{}, limitErr
-		}
-		if parsedLimit < 1 {
-			return evals.SearchRunSummariesOptions{}, fmt.Errorf("limit must be positive: %w", jsonrpc2.ErrInvalidParams)
-		}
-		limit = &parsedLimit
+	limit, err := parseOptionalPositiveInt64Param(params, 4, "limit")
+	if err != nil {
+		return evals.SearchRunSummariesOptions{}, err
 	}
-	var sortSpec *search.Sort
-	if len(params) >= 6 && params[5] != nil {
-		rawSort, ok := params[5].(map[string]any)
-		if !ok {
-			return evals.SearchRunSummariesOptions{}, fmt.Errorf("sort must be an object: %w", jsonrpc2.ErrInvalidParams)
-		}
-		field, fieldOK := rawSort["field"].(string)
-		direction, directionOK := rawSort["direction"].(string)
-		if !fieldOK || !directionOK || len(rawSort) != 2 {
-			return evals.SearchRunSummariesOptions{}, fmt.Errorf("sort must contain only string field and direction properties: %w", jsonrpc2.ErrInvalidParams)
-		}
-		sortSpec = &search.Sort{Field: field, Direction: direction}
+	sortSpec, err := parseOptionalSortParam(params, 5, "sort")
+	if err != nil {
+		return evals.SearchRunSummariesOptions{}, err
 	}
 	return evals.SearchRunSummariesOptions{
 		TimeRange: timeRange,
@@ -259,6 +299,102 @@ func parseSearchEvalRunSummariesParams(raw json.RawMessage) (evals.SearchRunSumm
 			Sort:  sortSpec,
 		},
 	}, nil
+}
+
+func parseGetEvalDatasetOverviewParams(raw json.RawMessage) (evals.DatasetOverviewOptions, error) {
+	params, err := decodePositionalParams(raw, 0, 7)
+	if err != nil {
+		return evals.DatasetOverviewOptions{}, err
+	}
+	var startParam, endParam any
+	if len(params) >= 1 {
+		startParam = params[0]
+	}
+	if len(params) >= 2 {
+		endParam = params[1]
+	}
+	timeRange, err := parseTimeRange(startParam, endParam)
+	if err != nil {
+		return evals.DatasetOverviewOptions{}, err
+	}
+	var query any
+	if len(params) >= 3 {
+		query = params[2]
+	}
+	datasets, err := parseOptionalStringList(params, 3)
+	if err != nil {
+		return evals.DatasetOverviewOptions{}, err
+	}
+	minRuns, err := parseOptionalPositiveInt64Param(params, 4, "minRuns")
+	if err != nil {
+		return evals.DatasetOverviewOptions{}, err
+	}
+	caseLimit, err := parseOptionalPositiveInt64Param(params, 5, "caseLimit")
+	if err != nil {
+		return evals.DatasetOverviewOptions{}, err
+	}
+	caseSort, err := parseOptionalSortParam(params, 6, "caseSort")
+	if err != nil {
+		return evals.DatasetOverviewOptions{}, err
+	}
+	return evals.DatasetOverviewOptions{
+		TimeRange: timeRange,
+		Criteria:  query,
+		Datasets:  datasets,
+		MinRuns:   minRuns,
+		CaseLimit: caseLimit,
+		CaseSort:  caseSort,
+	}, nil
+}
+
+func parseGetEvalDatasetCaseOutcomesParams(raw json.RawMessage) (evals.DatasetCaseOutcomesOptions, error) {
+	params, err := decodePositionalParams(raw, 5, 6)
+	if err != nil {
+		return evals.DatasetCaseOutcomesOptions{}, err
+	}
+	timeRange, err := parseTimeRange(params[0], params[1])
+	if err != nil {
+		return evals.DatasetCaseOutcomesOptions{}, err
+	}
+	datasets, err := parseOptionalStringList(params, 3)
+	if err != nil {
+		return evals.DatasetCaseOutcomesOptions{}, err
+	}
+	rawCaseKey, ok := params[4].(string)
+	if !ok || strings.TrimSpace(rawCaseKey) == "" {
+		return evals.DatasetCaseOutcomesOptions{}, ErrInvalidEvalCaseID
+	}
+	limit, err := parseOptionalPositiveInt64Param(params, 5, "limit")
+	if err != nil {
+		return evals.DatasetCaseOutcomesOptions{}, err
+	}
+	return evals.DatasetCaseOutcomesOptions{
+		TimeRange:        timeRange,
+		Criteria:         params[2],
+		Datasets:         datasets,
+		CanonicalCaseKey: rawCaseKey,
+		Limit:            limit,
+	}, nil
+}
+
+func (h *Handler) getEvalDatasetOverview(ctx context.Context, req *jsonrpc2.Request) (any, error) {
+	opts, err := parseGetEvalDatasetOverviewParams(req.Params)
+	if err != nil {
+		return nil, err
+	}
+	return handlerRead(ctx, h, func(db *sql.DB) (json.RawMessage, error) {
+		return evals.GetDatasetOverviewJSON(ctx, db, opts)
+	})
+}
+
+func (h *Handler) getEvalDatasetCaseOutcomes(ctx context.Context, req *jsonrpc2.Request) (any, error) {
+	opts, err := parseGetEvalDatasetCaseOutcomesParams(req.Params)
+	if err != nil {
+		return nil, err
+	}
+	return handlerRead(ctx, h, func(db *sql.DB) (json.RawMessage, error) {
+		return evals.GetDatasetCaseOutcomesJSON(ctx, db, opts)
+	})
 }
 
 func (h *Handler) searchEvalRunSummaries(ctx context.Context, req *jsonrpc2.Request) (any, error) {

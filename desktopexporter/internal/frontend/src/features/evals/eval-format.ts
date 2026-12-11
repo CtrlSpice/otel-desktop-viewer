@@ -35,13 +35,17 @@ export function evalCardDot(run: EvalRunSummary): EvalSemanticDot {
 
 export function evalCardBadgeText(run: EvalRunSummary): string {
   const repeatSuffix =
-    run.repeatCount !== null && run.repeatCount > 1
-      ? ` · ×${run.repeatCount}`
-      : ''
+    run.repeatScope === 'partial'
+      ? ' · partial'
+      : run.repeatCount !== null && run.repeatCount > 1
+        ? ` · ×${run.repeatCount}`
+        : ''
   const countRepeats =
-    run.repeatCount !== null && run.repeatCount > 1
-      ? ` ×${run.repeatCount}`
-      : ''
+    run.repeatScope === 'partial'
+      ? ' · partial'
+      : run.repeatCount !== null && run.repeatCount > 1
+        ? ` ×${run.repeatCount}`
+        : ''
 
   if (
     run.hasPassRule &&

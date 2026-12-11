@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { tick, untrack } from 'svelte'
+  import { tick, untrack, type Snippet } from 'svelte'
   import { SvelteSet } from 'svelte/reactivity'
   import { HugeiconsIcon } from '@hugeicons/svelte'
   import {
@@ -76,6 +76,7 @@
     runColor?: string
     disabledDefaultColumnIDs?: SvelteSet<string>
     enabledOptionalColumnIDs?: SvelteSet<string>
+    right?: Snippet
     onRequestCaseSteps?: (runID: string, caseID: string) => void
     onExpandAllSteps?: (runID: string, caseIDs: readonly string[]) => void
     onCollapseAllSteps?: () => void
@@ -90,6 +91,7 @@
     runColor,
     disabledDefaultColumnIDs: providedDisabledDefaultColumnIDs,
     enabledOptionalColumnIDs: providedEnabledOptionalColumnIDs,
+    right: providedRight,
     onRequestCaseSteps,
     onExpandAllSteps,
     onCollapseAllSteps,
@@ -685,6 +687,7 @@
     mode="title"
     title={displayName}
     ariaLabel="Evaluation results"
+    right={providedRight}
   >
     {#snippet titleTrailing()}
       {#if headerSubmeta}

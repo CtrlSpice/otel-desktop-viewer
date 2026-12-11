@@ -75,11 +75,62 @@ func TestEvalsAndEvalCLIEndToEndWithDuckDBExtension(t *testing.T) {
 	require.NotEmpty(t, run1)
 	require.NotEmpty(t, run2)
 
-	// 2. evals table with --dataset, --query, --sort, --limit
-	out, _, err = execCLI(t, cliOptions{}, "evals", "--endpoint", viewer, "--dataset", "orca-bench", "--query", "sonnet", "--sort", "passRate:desc", "--limit", "5")
+	// 2. evals table with --dataset, --query, --sort, --limit and repeat-aware fields
+	out, _, err = execCLI(t, cliOptions{}, "evals", "--endpoint", viewer, "--dataset", "orca-bench", "--query", "sonnet", "--sort", "passPowK:desc", "--limit", "5")
 	require.NoError(t, err)
 	assert.Contains(t, out, run1)
+	assert.Contains(t, out, "passPowK")
+	assert.Contains(t, out, "repeatScope")
 	assert.NotContains(t, out, run2)
+
+	// 2b. evals overview across matching runs + single canonical case outcomes
+	out, _, err = execCLI(t, cliOptions{}, "evals", "overview", "--endpoint", viewer, "--dataset", "orca-bench", "--min-runs", "2", "--sort", "passPowK:asc", "--limit", "5")
+	require.NoError(t, err)
+	assert.Contains(t, out, "DATASET SUMMARY")
+	assert.Contains(t, out, "HARDEST CASES (1)")
+	assert.Contains(t, out, "oom-task")
+
+	out, _, err = execCLI(t, cliOptions{}, "evals", "overview", "--endpoint", viewer, "--dataset", "orca-bench", "--json")
+	require.NoError(t, err)
+	var overviewDoc struct {
+		Summary struct {
+			RunCount          int     `json:"runCount"`
+			DistinctCaseCount int     `json:"distinctCaseCount"`
+			MeanPassPowK      float64 `json:"meanPassPowK"`
+		} `json:"summary"`
+		Cases []struct {
+			CanonicalCaseKey string  `json:"canonicalCaseKey"`
+			RunCount         int     `json:"runCount"`
+			PassPowK         float64 `json:"passPowK"`
+		} `json:"cases"`
+	}
+	require.NoError(t, json.Unmarshal([]byte(out), &overviewDoc))
+	assert.Equal(t, 2, overviewDoc.Summary.RunCount)
+	assert.Equal(t, 1, overviewDoc.Summary.DistinctCaseCount)
+	assert.InDelta(t, 0.5, overviewDoc.Summary.MeanPassPowK, 1e-6)
+	require.Len(t, overviewDoc.Cases, 1)
+	assert.Equal(t, "oom-task", overviewDoc.Cases[0].CanonicalCaseKey)
+	assert.Equal(t, 2, overviewDoc.Cases[0].RunCount)
+
+	out, _, err = execCLI(t, cliOptions{}, "evals", "overview", "--endpoint", viewer, "--dataset", "orca-bench", "--case", "oom-task")
+	require.NoError(t, err)
+	assert.Contains(t, out, "CASE")
+	assert.Contains(t, out, "OUTCOMES (2)")
+	assert.Contains(t, out, "claude-sonnet-4-6")
+	assert.Contains(t, out, "claude-opus-4-7")
+
+	out, _, err = execCLI(t, cliOptions{}, "evals", "overview", "--endpoint", viewer, "--dataset", "orca-bench", "--case", "oom-task", "--json")
+	require.NoError(t, err)
+	var caseOutcomesDoc struct {
+		CanonicalCaseKey string `json:"canonicalCaseKey"`
+		Outcomes         []any  `json:"outcomes"`
+	}
+	require.NoError(t, json.Unmarshal([]byte(out), &caseOutcomesDoc))
+	assert.Equal(t, "oom-task", caseOutcomesDoc.CanonicalCaseKey)
+	assert.Len(t, caseOutcomesDoc.Outcomes, 2)
+
+	_, _, err = execCLI(t, cliOptions{}, "evals", "overview", "--endpoint", viewer, "--case", "does-not-exist")
+	require.Error(t, err)
 
 	// 3. evals with JSON predicate query
 	out, _, err = execCLI(t, cliOptions{}, "evals", "--endpoint", viewer, "--query", `{"type":"condition","query":{"field":{"name":"model","searchScope":"field","type":"string"},"fieldOperator":"CONTAINS","value":"opus"}}`, "--json")
@@ -184,6 +235,13 @@ func TestEvalsAndEvalCLIValidationErrors(t *testing.T) {
 		{"evals", "--all-time", "--anchor", "latest"},
 		{"evals", "--all-time", "--start", "2026-10-02T08:00:00Z"},
 		{"evals", "--anchor", "latest", "--start", "2026-10-02T08:00:00Z"},
+		{"evals", "overview", "--min-runs", "0"},
+		{"evals", "overview", "--limit", "0"},
+		{"evals", "overview", "--query", "{invalid"},
+		{"evals", "overview", "--sort", "passPowK:sideways"},
+		{"evals", "overview", "--case", "oom-task", "--min-runs", "2"},
+		{"evals", "overview", "--case", "oom-task", "--sort", "passPowK:asc"},
+		{"evals", "overview", "--all-time", "--since", "1h"},
 		{"eval"},
 		{"eval", "--all"},
 		{"eval", "--delete"},
@@ -290,7 +348,7 @@ func TestEvalsAllTimeAnchorLatestAndEmptyHint(t *testing.T) {
 	defer viewer.Close()
 
 	// 1. --all-time sends null bounds and enforces limit.
-	searchResultJSON = `[{"id":"r1","evaluation":"ev","name":"n1","model":"m","source":"harbor","caseCount":1,"resultCount":1,"passedCount":1,"failedCount":0,"errorCount":0,"passRate":1.0,"primaryMetricName":null,"primaryMetricMean":null,"totalCost":null,"costCurrency":null,"duration":null},{"id":"r2","evaluation":"ev","name":"n2","model":"m","source":"harbor","caseCount":1,"resultCount":1,"passedCount":0,"failedCount":1,"errorCount":0,"passRate":0.0,"primaryMetricName":null,"primaryMetricMean":null,"totalCost":null,"costCurrency":null,"duration":null}]`
+	searchResultJSON = `[{"id":"r1","evaluation":"ev","name":"n1","model":"m","source":"harbor","caseCount":1,"resultCount":1,"passedCount":1,"failedCount":0,"errorCount":0,"passRate":1.0,"passAt1":1.0,"passPowK":1.0,"passAtK":1.0,"repeatScope":"single","primaryMetricName":null,"primaryMetricMean":null,"totalCost":null,"costCurrency":null,"duration":null},{"id":"r2","evaluation":"ev","name":"n2","model":"m","source":"harbor","caseCount":1,"resultCount":1,"passedCount":0,"failedCount":1,"errorCount":0,"passRate":0.0,"passAt1":0.0,"passPowK":0.0,"passAtK":0.0,"repeatScope":"single","primaryMetricName":null,"primaryMetricMean":null,"totalCost":null,"costCurrency":null,"duration":null}]`
 	out, errOut, err := execCLI(t, cliOptions{client: viewer.Client(), now: fixedClock(now)}, "evals", "--endpoint", viewer.URL, "--all-time", "--limit", "1", "--json")
 	require.NoError(t, err)
 	assert.Empty(t, errOut)
@@ -372,7 +430,25 @@ func TestEvalsAllTimeAnchorLatestAndEmptyHint(t *testing.T) {
 	assert.Empty(t, errOut)
 	require.Len(t, seen, 1, "unbounded evals must not call getStats")
 
-	// 6. evals --help exposes --all-time and --anchor.
+	// 6. evals --help exposes --all-time and --anchor; evals overview --since 1h emits empty hint on 0 runs.
+	var overviewResponseJSON string
+	overviewServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req rpcRequestEnvelope
+		require.NoError(t, json.NewDecoder(r.Body).Decode(&req))
+		if req.Method == "getStats" {
+			_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":1,"result":` + statsPayloadJSON + `}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":1,"result":` + overviewResponseJSON + `}`))
+	}))
+	defer overviewServer.Close()
+
+	statsPayloadJSON = `{"storage":{"sizeBytes":0,"maxSizeBytes":0},"traces":{"traceCount":1,"spanCount":1,"serviceCount":1,"errorCount":0,"lastReceived":"` + strconv.FormatUint(traceLastNs, 10) + `"},"logs":{"logCount":0,"errorCount":0,"lastReceived":null},"metrics":{"metricCount":0,"dataPointCount":0,"lastReceived":null},"evals":{"runCount":1,"lastReceived":"` + strconv.FormatUint(evalLastNs, 10) + `"},"rejections":[]}`
+	overviewResponseJSON = `{"summary":{"runCount":0,"modelCount":0,"distinctCaseCount":0,"totalResultCount":0,"partialRepeatRunCount":0,"ungradedResultCount":0,"errorResultCount":0,"storedCostRunCount":0,"computedCostRunCount":0,"storedDurationRunCount":0,"computedDurationRunCount":0,"meanPassAt1":null,"meanPassPowK":null,"meanPassAtK":null,"medianRunCost":null,"costCurrency":null,"medianRunDuration":null},"cases":[]}`
+	_, errOut, err = execCLI(t, cliOptions{client: overviewServer.Client(), now: fixedClock(now)}, "evals", "overview", "--endpoint", overviewServer.URL, "--since", "1h", "--json")
+	require.NoError(t, err)
+	assert.Equal(t, "Note: no records in the last 1h0m0s from now. Latest stored evaluation runs is 2020-01-01T00:02:00Z. Try --anchor latest or --all-time.\n", errOut)
+
 	help, _, err := execCLI(t, cliOptions{client: offlineHTTPClient(t), mergeErr: true}, "evals", "--help")
 	require.NoError(t, err)
 	assert.Contains(t, help, "--all-time")

@@ -9,8 +9,15 @@ import type {
   EvalCase,
   EvalCaseDetail,
   EvalCaseRunInfo,
+  EvalDatasetCaseOutcome,
+  EvalDatasetCaseOutcomes,
+  EvalDatasetOverview,
   EvalGrade,
+  EvalMetricSource,
+  EvalOverviewCase,
+  EvalOverviewSummary,
   EvalPrimaryMetric,
+  EvalRepeatScope,
   EvalResult,
   EvalRunDetail,
   EvalRunSummary,
@@ -28,6 +35,30 @@ import {
 } from './arrow-record'
 import { attributeValue, rowViews } from './arrow-values'
 import { cachedView } from './lazy-view'
+
+const VALID_METRIC_SOURCES = new Map<string, EvalMetricSource>([
+  ['stored', 'stored'],
+  ['computed', 'computed'],
+  ['none', 'none'],
+])
+
+const VALID_REPEAT_SCOPES = new Map<string, EvalRepeatScope>([
+  ['summary', 'summary'],
+  ['single', 'single'],
+  ['uniform', 'uniform'],
+  ['partial', 'partial'],
+  ['none', 'none'],
+])
+
+function readMetricSource(cell: ArrowCell): EvalMetricSource {
+  const value = nullableText(cell)
+  return (value ? VALID_METRIC_SOURCES.get(value) : undefined) ?? 'none'
+}
+
+function readRepeatScope(cell: ArrowCell): EvalRepeatScope {
+  const value = nullableText(cell)
+  return (value ? VALID_REPEAT_SCOPES.get(value) : undefined) ?? 'none'
+}
 
 type EvalDynamicOwner = Extract<
   ValueOwner,
@@ -434,6 +465,21 @@ export function evalRunSummary(frame: ArrowFrame, row: number): EvalRunSummary {
     get duration() {
       return nullableInteger(frame.cell('duration', row))
     },
+    get storedDuration() {
+      return frame.has('storedDuration')
+        ? nullableInteger(frame.cell('storedDuration', row))
+        : undefined
+    },
+    get computedDuration() {
+      return frame.has('computedDuration')
+        ? nullableInteger(frame.cell('computedDuration', row))
+        : undefined
+    },
+    get durationSource() {
+      return frame.has('durationSource')
+        ? readMetricSource(frame.cell('durationSource', row))
+        : undefined
+    },
     get inputTokens() {
       return nullableInteger(frame.cell('inputTokens', row))
     },
@@ -445,6 +491,21 @@ export function evalRunSummary(frame: ArrowFrame, row: number): EvalRunSummary {
     },
     get cost() {
       return nullableNumber(frame.cell('totalCost', row))
+    },
+    get storedCost() {
+      return frame.has('storedCost')
+        ? nullableNumber(frame.cell('storedCost', row))
+        : undefined
+    },
+    get computedCost() {
+      return frame.has('computedCost')
+        ? nullableNumber(frame.cell('computedCost', row))
+        : undefined
+    },
+    get costSource() {
+      return frame.has('costSource')
+        ? readMetricSource(frame.cell('costSource', row))
+        : undefined
     },
     get costCurrency() {
       return nullableText(frame.cell('costCurrency', row))
@@ -464,6 +525,21 @@ export function evalRunSummary(frame: ArrowFrame, row: number): EvalRunSummary {
     get repeatCount() {
       return nullableNumber(frame.cell('repeatCount', row))
     },
+    get minRepeats() {
+      return frame.has('minRepeats')
+        ? nullableNumber(frame.cell('minRepeats', row))
+        : undefined
+    },
+    get maxRepeats() {
+      return frame.has('maxRepeats')
+        ? nullableNumber(frame.cell('maxRepeats', row))
+        : undefined
+    },
+    get repeatScope() {
+      return frame.has('repeatScope')
+        ? readRepeatScope(frame.cell('repeatScope', row))
+        : undefined
+    },
     get passedCount() {
       return number(frame.cell('passedCount', row))
     },
@@ -473,6 +549,36 @@ export function evalRunSummary(frame: ArrowFrame, row: number): EvalRunSummary {
     get errorCount() {
       return number(frame.cell('errorCount', row))
     },
+    get gradedCaseCount() {
+      return frame.has('gradedCaseCount')
+        ? number(frame.cell('gradedCaseCount', row))
+        : undefined
+    },
+    get ungradedCaseCount() {
+      return frame.has('ungradedCaseCount')
+        ? number(frame.cell('ungradedCaseCount', row))
+        : undefined
+    },
+    get unrunCaseCount() {
+      return frame.has('unrunCaseCount')
+        ? number(frame.cell('unrunCaseCount', row))
+        : undefined
+    },
+    get gradedResultCount() {
+      return frame.has('gradedResultCount')
+        ? number(frame.cell('gradedResultCount', row))
+        : undefined
+    },
+    get ungradedResultCount() {
+      return frame.has('ungradedResultCount')
+        ? number(frame.cell('ungradedResultCount', row))
+        : undefined
+    },
+    get errorResultCount() {
+      return frame.has('errorResultCount')
+        ? number(frame.cell('errorResultCount', row))
+        : undefined
+    },
     get hasPassRule() {
       return boolean(frame.cell('hasPassRule', row))
     },
@@ -481,6 +587,21 @@ export function evalRunSummary(frame: ArrowFrame, row: number): EvalRunSummary {
     },
     get passRate() {
       return nullableNumber(frame.cell('passRate', row))
+    },
+    get passAt1() {
+      return frame.has('passAt1')
+        ? nullableNumber(frame.cell('passAt1', row))
+        : undefined
+    },
+    get passPowK() {
+      return frame.has('passPowK')
+        ? nullableNumber(frame.cell('passPowK', row))
+        : undefined
+    },
+    get passAtK() {
+      return frame.has('passAtK')
+        ? nullableNumber(frame.cell('passAtK', row))
+        : undefined
     },
     get toolCallCount() {
       return number(frame.cell('toolCallCount', row))
@@ -594,21 +715,39 @@ export function evalRunView(frame: ArrowFrame): EvalRunDetail {
     startTime: summary.startTime,
     endTime: summary.endTime,
     duration: summary.duration,
+    storedDuration: summary.storedDuration,
+    computedDuration: summary.computedDuration,
+    durationSource: summary.durationSource,
     inputTokens: summary.inputTokens,
     outputTokens: summary.outputTokens,
     totalTokens: summary.totalTokens,
     cost: summary.cost,
+    storedCost: summary.storedCost,
+    computedCost: summary.computedCost,
+    costSource: summary.costSource,
     costCurrency: summary.costCurrency,
     summaryGrades: summary.summaryGrades,
     caseCount: summary.caseCount,
     resultCount: summary.resultCount,
     repeatCount: summary.repeatCount,
+    minRepeats: summary.minRepeats,
+    maxRepeats: summary.maxRepeats,
+    repeatScope: summary.repeatScope,
     passedCount: summary.passedCount,
     failedCount: summary.failedCount,
     errorCount: summary.errorCount,
+    gradedCaseCount: summary.gradedCaseCount,
+    ungradedCaseCount: summary.ungradedCaseCount,
+    unrunCaseCount: summary.unrunCaseCount,
+    gradedResultCount: summary.gradedResultCount,
+    ungradedResultCount: summary.ungradedResultCount,
+    errorResultCount: summary.errorResultCount,
     hasPassRule: summary.hasPassRule,
     hasError: summary.hasError,
     passRate: summary.passRate,
+    passAt1: summary.passAt1,
+    passPowK: summary.passPowK,
+    passAtK: summary.passAtK,
     toolCallCount: summary.toolCallCount,
     hasToolError: summary.hasToolError,
     primaryMetric: summary.primaryMetric,
@@ -760,5 +899,233 @@ export function evalStepDetail(frame: ArrowFrame): EvalStepDetail {
     caseID: text(frame.cell('caseID', 0)),
     resultID: text(frame.cell('resultID', 0)),
     step: readStep(frame, 0, 'full'),
+  }
+}
+
+function readOverviewSummary(sFrame: ArrowFrame): EvalOverviewSummary {
+  return cachedView({
+    get runCount() {
+      return number(sFrame.cell('runCount', 0))
+    },
+    get modelCount() {
+      return number(sFrame.cell('modelCount', 0))
+    },
+    get distinctCaseCount() {
+      return number(sFrame.cell('distinctCaseCount', 0))
+    },
+    get totalResultCount() {
+      return number(sFrame.cell('totalResultCount', 0))
+    },
+    get partialRepeatRunCount() {
+      return number(sFrame.cell('partialRepeatRunCount', 0))
+    },
+    get ungradedResultCount() {
+      return number(sFrame.cell('ungradedResultCount', 0))
+    },
+    get errorResultCount() {
+      return number(sFrame.cell('errorResultCount', 0))
+    },
+    get storedCostRunCount() {
+      return number(sFrame.cell('storedCostRunCount', 0))
+    },
+    get computedCostRunCount() {
+      return number(sFrame.cell('computedCostRunCount', 0))
+    },
+    get storedDurationRunCount() {
+      return number(sFrame.cell('storedDurationRunCount', 0))
+    },
+    get computedDurationRunCount() {
+      return number(sFrame.cell('computedDurationRunCount', 0))
+    },
+    get meanPassAt1() {
+      return nullableNumber(sFrame.cell('meanPassAt1', 0))
+    },
+    get meanPassPowK() {
+      return nullableNumber(sFrame.cell('meanPassPowK', 0))
+    },
+    get meanPassAtK() {
+      return nullableNumber(sFrame.cell('meanPassAtK', 0))
+    },
+    get medianRunCost() {
+      return nullableNumber(sFrame.cell('medianRunCost', 0))
+    },
+    get costCurrency() {
+      return nullableText(sFrame.cell('costCurrency', 0))
+    },
+    get medianRunDuration() {
+      return nullableInteger(sFrame.cell('medianRunDuration', 0))
+    },
+  })
+}
+
+function readOverviewCase(cFrame: ArrowFrame, row: number): EvalOverviewCase {
+  return cachedView({
+    get canonicalCaseKey() {
+      return text(cFrame.cell('canonicalCaseKey', row))
+    },
+    get sourceCaseID() {
+      return nullableText(cFrame.cell('sourceCaseID', row))
+    },
+    get caseName() {
+      return nullableText(cFrame.cell('caseName', row))
+    },
+    get minOrdinal() {
+      return nullableNumber(cFrame.cell('minOrdinal', row))
+    },
+    get runCount() {
+      return number(cFrame.cell('runCount', row))
+    },
+    get evaluatedRunCount() {
+      return number(cFrame.cell('evaluatedRunCount', row))
+    },
+    get passedAllRuns() {
+      return number(cFrame.cell('passedAllRuns', row))
+    },
+    get passedAnyRuns() {
+      return number(cFrame.cell('passedAnyRuns', row))
+    },
+    get failedAllRuns() {
+      return number(cFrame.cell('failedAllRuns', row))
+    },
+    get errorRuns() {
+      return number(cFrame.cell('errorRuns', row))
+    },
+    get totalTrials() {
+      return number(cFrame.cell('totalTrials', row))
+    },
+    get passedTrials() {
+      return number(cFrame.cell('passedTrials', row))
+    },
+    get failedTrials() {
+      return number(cFrame.cell('failedTrials', row))
+    },
+    get errorTrials() {
+      return number(cFrame.cell('errorTrials', row))
+    },
+    get ungradedTrials() {
+      return number(cFrame.cell('ungradedTrials', row))
+    },
+    get passAt1() {
+      return nullableNumber(cFrame.cell('passAt1', row))
+    },
+    get passPowK() {
+      return nullableNumber(cFrame.cell('passPowK', row))
+    },
+    get passAtK() {
+      return nullableNumber(cFrame.cell('passAtK', row))
+    },
+    get meanScore() {
+      return nullableNumber(cFrame.cell('meanScore', row))
+    },
+    get meanCost() {
+      return nullableNumber(cFrame.cell('meanCost', row))
+    },
+    get costCurrency() {
+      return nullableText(cFrame.cell('costCurrency', row))
+    },
+    get meanDuration() {
+      return nullableInteger(cFrame.cell('meanDuration', row))
+    },
+    get meanToolCalls() {
+      return nullableNumber(cFrame.cell('meanToolCalls', row))
+    },
+  })
+}
+
+export function evalDatasetOverview(frame: ArrowFrame): EvalDatasetOverview {
+  if (frame.length === 0) {
+    throw new Error(
+      'The viewer returned an empty evaluation dataset overview payload'
+    )
+  }
+  const summaryFrame = frame.cell('summary', 0).struct()
+  const casesFrame = listFrame(frame.cell('cases', 0))
+  return {
+    summary: readOverviewSummary(summaryFrame),
+    cases: casesFrame ? rowViews(casesFrame, readOverviewCase) : [],
+  }
+}
+
+function readCaseOutcome(
+  oFrame: ArrowFrame,
+  row: number
+): EvalDatasetCaseOutcome {
+  return cachedView({
+    get runID() {
+      return text(oFrame.cell('runID', row))
+    },
+    get runName() {
+      return text(oFrame.cell('runName', row))
+    },
+    get model() {
+      return nullableText(oFrame.cell('model', row))
+    },
+    get agent() {
+      return nullableText(oFrame.cell('agent', row))
+    },
+    get promptVariant() {
+      return nullableText(oFrame.cell('promptVariant', row))
+    },
+    get caseID() {
+      return text(oFrame.cell('caseID', row))
+    },
+    get trialCount() {
+      return number(oFrame.cell('trialCount', row))
+    },
+    get passedTrials() {
+      return number(oFrame.cell('passedTrials', row))
+    },
+    get failedTrials() {
+      return number(oFrame.cell('failedTrials', row))
+    },
+    get errorTrials() {
+      return number(oFrame.cell('errorTrials', row))
+    },
+    get ungradedTrials() {
+      return number(oFrame.cell('ungradedTrials', row))
+    },
+    get passedAll() {
+      return boolean(oFrame.cell('passedAll', row))
+    },
+    get passedAny() {
+      return boolean(oFrame.cell('passedAny', row))
+    },
+    get meanScore() {
+      return nullableNumber(oFrame.cell('meanScore', row))
+    },
+    get cost() {
+      return nullableNumber(oFrame.cell('cost', row))
+    },
+    get costCurrency() {
+      return nullableText(oFrame.cell('costCurrency', row))
+    },
+    get duration() {
+      return nullableInteger(oFrame.cell('duration', row))
+    },
+    get toolCallCount() {
+      return number(oFrame.cell('toolCallCount', row))
+    },
+    get firstErrorMessage() {
+      return nullableText(oFrame.cell('firstErrorMessage', row))
+    },
+  })
+}
+
+export function evalDatasetCaseOutcomes(
+  frame: ArrowFrame
+): EvalDatasetCaseOutcomes {
+  if (frame.length === 0) {
+    throw new Error(
+      'The viewer returned an empty evaluation case outcomes payload'
+    )
+  }
+  const outcomesFrame = listFrame(frame.cell('outcomes', 0))
+  return {
+    canonicalCaseKey: text(frame.cell('canonicalCaseKey', 0)),
+    sourceCaseID: nullableText(frame.cell('sourceCaseID', 0)),
+    caseName: nullableText(frame.cell('caseName', 0)),
+    inputPreview: nullableText(frame.cell('inputPreview', 0)),
+    metadata: optionalVariant(frame.cell('metadata', 0)),
+    outcomes: outcomesFrame ? rowViews(outcomesFrame, readCaseOutcome) : [],
   }
 }

@@ -112,6 +112,8 @@ Use `evals` to list runs (all stored time by default, or bounded with `--since`,
 
 ```sh
 otel-desktop-viewer evals --since 24h --anchor latest
+otel-desktop-viewer evals overview --dataset <dataset> --min-runs 2
+otel-desktop-viewer evals overview --case <case-key>
 otel-desktop-viewer eval <run-id>
 otel-desktop-viewer eval <run-id-1> <run-id-2> --case <case-id>
 otel-desktop-viewer eval --step <step-id>

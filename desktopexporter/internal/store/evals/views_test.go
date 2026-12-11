@@ -1205,3 +1205,336 @@ func TestStepTreeRecursiveCTEEdgeCasesAcrossReads(t *testing.T) {
 		return nil
 	}))
 }
+
+func TestRunSummaryRollupsPassAtKAndStoredVsComputed(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	st, err := store.NewStore(ctx, "", zap.NewNop())
+	require.NoError(t, err)
+	defer st.Close()
+
+	// 1. Uniform k=3 run with stored cost=0.0 and duration=5000 overriding computed trial values.
+	uniformOut, err := evals.IngestExperiment(ctx, st, evals.ExperimentBatch{
+		Evaluation:        "rollup-bench",
+		Name:              "uniform-k3",
+		Source:            "harbor",
+		SourceEvalID:      ptr("uniform-1"),
+		Model:             ptr("claude-sonnet-4"),
+		ObservedTimestamp: 1_700_000_500_000_000_000,
+		Duration:          ptr(uint64(5_000_000_000)),
+		Cost:              ptr(0.0),
+		CostCurrency:      ptr("USD"),
+		Results: []evals.ResultInput{
+			// Case 1: 3/3 pass
+			{
+				Case:         evals.CaseInput{SourceCaseID: ptr("case-a"), Ordinal: ptr(uint64(0))},
+				RepeatIndex:  ptr(uint64(0)),
+				Status:       ptr("passed"),
+				Duration:     ptr(uint64(1_000_000_000)),
+				Cost:         ptr(0.04),
+				CostCurrency: ptr("USD"),
+				Grades:       []evals.GradeInput{{Name: ptr("acc"), Passed: ptr(true), Score: ptr(1.0)}},
+			},
+			{
+				Case:         evals.CaseInput{SourceCaseID: ptr("case-a"), Ordinal: ptr(uint64(0))},
+				RepeatIndex:  ptr(uint64(1)),
+				Status:       ptr("passed"),
+				Duration:     ptr(uint64(1_000_000_000)),
+				Cost:         ptr(0.04),
+				CostCurrency: ptr("USD"),
+				Grades:       []evals.GradeInput{{Name: ptr("acc"), Passed: ptr(true), Score: ptr(1.0)}},
+			},
+			{
+				Case:         evals.CaseInput{SourceCaseID: ptr("case-a"), Ordinal: ptr(uint64(0))},
+				RepeatIndex:  ptr(uint64(2)),
+				Status:       ptr("passed"),
+				Duration:     ptr(uint64(1_000_000_000)),
+				Cost:         ptr(0.04),
+				CostCurrency: ptr("USD"),
+				Grades:       []evals.GradeInput{{Name: ptr("acc"), Passed: ptr(true), Score: ptr(1.0)}},
+			},
+			// Case 2: 2/3 pass, 1/3 fail
+			{
+				Case:        evals.CaseInput{SourceCaseID: ptr("case-b"), Ordinal: ptr(uint64(1))},
+				RepeatIndex: ptr(uint64(0)),
+				Status:      ptr("passed"),
+				Grades:      []evals.GradeInput{{Name: ptr("acc"), Passed: ptr(true), Score: ptr(1.0)}},
+			},
+			{
+				Case:        evals.CaseInput{SourceCaseID: ptr("case-b"), Ordinal: ptr(uint64(1))},
+				RepeatIndex: ptr(uint64(1)),
+				Status:      ptr("passed"),
+				Grades:      []evals.GradeInput{{Name: ptr("acc"), Passed: ptr(true), Score: ptr(1.0)}},
+			},
+			{
+				Case:        evals.CaseInput{SourceCaseID: ptr("case-b"), Ordinal: ptr(uint64(1))},
+				RepeatIndex: ptr(uint64(2)),
+				Status:      ptr("failed"),
+				Grades:      []evals.GradeInput{{Name: ptr("acc"), Passed: ptr(false), Score: ptr(0.0)}},
+			},
+			// Case 3: 0/3 pass
+			{
+				Case:        evals.CaseInput{SourceCaseID: ptr("case-c"), Ordinal: ptr(uint64(2))},
+				RepeatIndex: ptr(uint64(0)),
+				Status:      ptr("failed"),
+				Grades:      []evals.GradeInput{{Name: ptr("acc"), Passed: ptr(false), Score: ptr(0.0)}},
+			},
+			{
+				Case:        evals.CaseInput{SourceCaseID: ptr("case-c"), Ordinal: ptr(uint64(2))},
+				RepeatIndex: ptr(uint64(1)),
+				Status:      ptr("failed"),
+				Grades:      []evals.GradeInput{{Name: ptr("acc"), Passed: ptr(false), Score: ptr(0.0)}},
+			},
+			{
+				Case:        evals.CaseInput{SourceCaseID: ptr("case-c"), Ordinal: ptr(uint64(2))},
+				RepeatIndex: ptr(uint64(2)),
+				Status:      ptr("failed"),
+				Grades:      []evals.GradeInput{{Name: ptr("acc"), Passed: ptr(false), Score: ptr(0.0)}},
+			},
+		},
+	}, nil)
+	require.NoError(t, err)
+	uniformID := ingest.FormatUUID(uniformOut.ExperimentID)
+
+	// 2. Partial k=1..3 run with errored trial, ungraded trial, unrun planned case, and computed cost/duration.
+	partialOut, err := evals.IngestExperiment(ctx, st, evals.ExperimentBatch{
+		Evaluation:        "rollup-bench",
+		Name:              "partial-k1-3",
+		Source:            "harbor",
+		SourceEvalID:      ptr("partial-1"),
+		Model:             ptr("gpt-5"),
+		ObservedTimestamp: 1_700_000_400_000_000_000,
+		Cases: []evals.CaseInput{
+			{SourceCaseID: ptr("case-unrun"), Ordinal: ptr(uint64(3)), Name: ptr("unrun-case")},
+		},
+		Results: []evals.ResultInput{
+			// Case 1: 3 repeats, all pass
+			{
+				Case:         evals.CaseInput{SourceCaseID: ptr("case-a"), Ordinal: ptr(uint64(0))},
+				RepeatIndex:  ptr(uint64(0)),
+				Status:       ptr("passed"),
+				Duration:     ptr(uint64(2_000_000_000)),
+				Cost:         ptr(0.10),
+				CostCurrency: ptr("USD"),
+				Grades:       []evals.GradeInput{{Name: ptr("acc"), Passed: ptr(true), Score: ptr(1.0)}},
+			},
+			{
+				Case:        evals.CaseInput{SourceCaseID: ptr("case-a"), Ordinal: ptr(uint64(0))},
+				RepeatIndex: ptr(uint64(1)),
+				Status:      ptr("passed"),
+				Duration:    ptr(uint64(2_000_000_000)),
+				Cost:        ptr(0.10),
+				Grades:      []evals.GradeInput{{Name: ptr("acc"), Passed: ptr(true), Score: ptr(1.0)}},
+			},
+			{
+				Case:        evals.CaseInput{SourceCaseID: ptr("case-a"), Ordinal: ptr(uint64(0))},
+				RepeatIndex: ptr(uint64(2)),
+				Status:      ptr("passed"),
+				Duration:    ptr(uint64(2_000_000_000)),
+				Cost:        ptr(0.10),
+				Grades:      []evals.GradeInput{{Name: ptr("acc"), Passed: ptr(true), Score: ptr(1.0)}},
+			},
+			// Case 2: 2 repeats: 1 pass + 1 errored timeout (no grade)
+			{
+				Case:        evals.CaseInput{SourceCaseID: ptr("case-b"), Ordinal: ptr(uint64(1))},
+				RepeatIndex: ptr(uint64(0)),
+				Status:      ptr("passed"),
+				Duration:    ptr(uint64(3_000_000_000)),
+				Cost:        ptr(0.15),
+				Grades:      []evals.GradeInput{{Name: ptr("acc"), Passed: ptr(true), Score: ptr(1.0)}},
+			},
+			{
+				Case:         evals.CaseInput{SourceCaseID: ptr("case-b"), Ordinal: ptr(uint64(1))},
+				RepeatIndex:  ptr(uint64(1)),
+				Status:       ptr("error"),
+				ErrorMessage: ptr("timeout"),
+				Duration:     ptr(uint64(4_000_000_000)),
+			},
+			// Case 3: 1 ungraded repeat (status=completed, passed=nil)
+			{
+				Case:        evals.CaseInput{SourceCaseID: ptr("case-ungraded"), Ordinal: ptr(uint64(2))},
+				RepeatIndex: ptr(uint64(0)),
+				Status:      ptr("completed"),
+				Grades:      []evals.GradeInput{{Name: ptr("acc"), Passed: nil, Score: ptr(0.5)}},
+			},
+		},
+	}, nil)
+	require.NoError(t, err)
+	partialID := ingest.FormatUUID(partialOut.ExperimentID)
+
+	// 3. Single repeat (k=1) with an unrun case and mixed currencies (computed cost must be null / 'none').
+	singleOut, err := evals.IngestExperiment(ctx, st, evals.ExperimentBatch{
+		Evaluation:        "rollup-bench",
+		Name:              "single-mixed-currency",
+		Source:            "harbor",
+		SourceEvalID:      ptr("single-1"),
+		ObservedTimestamp: 1_700_000_300_000_000_000,
+		Cases: []evals.CaseInput{
+			{SourceCaseID: ptr("case-unrun"), Ordinal: ptr(uint64(2))},
+		},
+		Results: []evals.ResultInput{
+			{
+				Case:         evals.CaseInput{SourceCaseID: ptr("case-a"), Ordinal: ptr(uint64(0))},
+				Status:       ptr("passed"),
+				Cost:         ptr(0.10),
+				CostCurrency: ptr("USD"),
+				Grades:       []evals.GradeInput{{Name: ptr("acc"), Passed: ptr(true)}},
+			},
+			{
+				Case:         evals.CaseInput{SourceCaseID: ptr("case-b"), Ordinal: ptr(uint64(1))},
+				Status:       ptr("failed"),
+				Cost:         ptr(0.20),
+				CostCurrency: ptr("EUR"),
+				Grades:       []evals.GradeInput{{Name: ptr("acc"), Passed: ptr(false)}},
+			},
+		},
+	}, nil)
+	require.NoError(t, err)
+	singleID := ingest.FormatUUID(singleOut.ExperimentID)
+
+	// 4. Summary-only run with boolean passed=true vs passed=nil.
+	summaryPassOut, err := evals.IngestExperiment(ctx, st, evals.ExperimentBatch{
+		Evaluation:        "rollup-bench",
+		Name:              "summary-pass",
+		Source:            "parquet",
+		SourceEvalID:      ptr("sum-pass"),
+		ObservedTimestamp: 1_700_000_200_000_000_000,
+		SummaryGrades:     []evals.GradeInput{{Name: ptr("acc"), Passed: ptr(true), Score: ptr(1.0)}},
+	}, nil)
+	require.NoError(t, err)
+	summaryPassID := ingest.FormatUUID(summaryPassOut.ExperimentID)
+
+	summaryScoreOnlyOut, err := evals.IngestExperiment(ctx, st, evals.ExperimentBatch{
+		Evaluation:        "rollup-bench",
+		Name:              "summary-score-only",
+		Source:            "parquet",
+		SourceEvalID:      ptr("sum-score"),
+		ObservedTimestamp: 1_700_000_100_000_000_000,
+		SummaryGrades:     []evals.GradeInput{{Name: ptr("acc"), Passed: nil, Score: ptr(0.8)}},
+	}, nil)
+	require.NoError(t, err)
+	summaryScoreOnlyID := ingest.FormatUUID(summaryScoreOnlyOut.ExperimentID)
+
+	// Verify ListRuns / GetRun (read.go).
+	listed, err := evals.ListRuns(ctx, st, evals.ListRunsOptions{Datasets: []string{"rollup-bench"}})
+	require.NoError(t, err)
+	require.Len(t, listed, 5)
+	assert.Equal(t, uniformID, listed[0].ID)
+	assert.Equal(t, "uniform", listed[0].RepeatScope)
+	assert.Equal(t, "stored", listed[0].CostSource)
+	assert.Equal(t, "stored", listed[0].DurationSource)
+	require.NotNil(t, listed[0].PassAt1)
+	assert.InDelta(t, 5.0/9.0, *listed[0].PassAt1, 1e-6)
+	require.NotNil(t, listed[0].PassPowK)
+	assert.InDelta(t, 1.0/3.0, *listed[0].PassPowK, 1e-6)
+	require.NotNil(t, listed[0].PassAtK)
+	assert.InDelta(t, 2.0/3.0, *listed[0].PassAtK, 1e-6)
+
+	assert.Equal(t, partialID, listed[1].ID)
+	assert.Equal(t, "partial", listed[1].RepeatScope)
+	assert.Nil(t, listed[1].RepeatCount)
+	require.NotNil(t, listed[1].MinRepeats)
+	assert.Equal(t, 1, *listed[1].MinRepeats)
+	require.NotNil(t, listed[1].MaxRepeats)
+	assert.Equal(t, 3, *listed[1].MaxRepeats)
+	assert.Equal(t, 2, listed[1].GradedCaseCount)
+	assert.Equal(t, 1, listed[1].UngradedCaseCount)
+	assert.Equal(t, 1, listed[1].UnrunCaseCount)
+	assert.Equal(t, 4, listed[1].GradedResultCount)
+	assert.Equal(t, 1, listed[1].UngradedResultCount)
+	assert.Equal(t, 1, listed[1].ErrorResultCount)
+	assert.Equal(t, "computed", listed[1].CostSource)
+	assert.Equal(t, "computed", listed[1].DurationSource)
+	require.NotNil(t, listed[1].PassRate)
+	assert.InDelta(t, 0.25, *listed[1].PassRate, 1e-6)
+	require.NotNil(t, listed[1].PassAt1)
+	assert.InDelta(t, 0.75, *listed[1].PassAt1, 1e-6)
+	require.NotNil(t, listed[1].PassPowK)
+	assert.InDelta(t, 0.5, *listed[1].PassPowK, 1e-6)
+	require.NotNil(t, listed[1].PassAtK)
+	assert.InDelta(t, 1.0, *listed[1].PassAtK, 1e-6)
+
+	assert.Equal(t, singleID, listed[2].ID)
+	assert.Equal(t, "single", listed[2].RepeatScope)
+	assert.Equal(t, "none", listed[2].CostSource)
+	assert.Nil(t, listed[2].Cost)
+	assert.Nil(t, listed[2].ComputedCost)
+	assert.Equal(t, "none", listed[2].DurationSource)
+
+	assert.Equal(t, summaryPassID, listed[3].ID)
+	assert.Equal(t, "summary", listed[3].RepeatScope)
+	require.NotNil(t, listed[3].PassAt1)
+	assert.InDelta(t, 1.0, *listed[3].PassAt1, 1e-6)
+
+	assert.Equal(t, summaryScoreOnlyID, listed[4].ID)
+	assert.Equal(t, "none", listed[4].RepeatScope)
+	assert.Nil(t, listed[4].PassAt1)
+
+	require.NoError(t, st.WithDBRead(func(db *sql.DB) error {
+		// Verify SearchRunSummariesJSON + Arrow + GetRunViewJSON parity.
+		raw, jErr := evals.SearchRunSummariesJSON(ctx, db, evals.SearchRunSummariesOptions{
+			Datasets: []string{"rollup-bench"},
+			Options:  search.ResultOptions{Sort: &search.Sort{Field: "passAt1", Direction: "desc"}},
+		})
+		require.NoError(t, jErr)
+		var docs []map[string]any
+		require.NoError(t, json.Unmarshal(raw, &docs))
+		require.Len(t, docs, 5)
+		// Descending passAt1 puts summary-pass (1.0) first, partial (0.75) second, uniform (5/9) third, single (0.5) fourth, score-only (null) last.
+		assert.Equal(t, summaryPassID, docs[0]["id"])
+		assert.Equal(t, partialID, docs[1]["id"])
+		assert.Equal(t, uniformID, docs[2]["id"])
+		assert.Equal(t, singleID, docs[3]["id"])
+		assert.Equal(t, summaryScoreOnlyID, docs[4]["id"])
+
+		assert.InDelta(t, 0.0, docs[2]["storedCost"], 1e-9)
+		assert.InDelta(t, 0.12, docs[2]["computedCost"], 1e-9)
+		assert.Equal(t, "stored", docs[2]["costSource"])
+		assert.Equal(t, "5000000000", docs[2]["storedDuration"])
+		assert.Equal(t, "3000000000", docs[2]["computedDuration"])
+		assert.Equal(t, "stored", docs[2]["durationSource"])
+
+		assert.Nil(t, docs[1]["storedCost"])
+		assert.InDelta(t, 0.45, docs[1]["computedCost"], 1e-9)
+		assert.Equal(t, "computed", docs[1]["costSource"])
+		assert.Equal(t, "13000000000", docs[1]["computedDuration"])
+		assert.Equal(t, "computed", docs[1]["durationSource"])
+
+		// Verify GetRunViewJSON preserves identical summary fields on run.
+		viewRaw, vErr := evals.GetRunViewJSON(ctx, db, partialID, nil)
+		require.NoError(t, vErr)
+		var viewDoc struct {
+			Run map[string]any `json:"run"`
+		}
+		require.NoError(t, json.Unmarshal(viewRaw, &viewDoc))
+		assert.Equal(t, "partial", viewDoc.Run["repeatScope"])
+		assert.InDelta(t, 0.75, viewDoc.Run["passAt1"], 1e-6)
+		assert.InDelta(t, 0.5, viewDoc.Run["passPowK"], 1e-6)
+		assert.InDelta(t, 1.0, viewDoc.Run["passAtK"], 1e-6)
+		assert.InDelta(t, 0.25, viewDoc.Run["passRate"], 1e-6)
+
+		// Verify empty SearchRunSummariesArrow keeps all 18 new schema fields in 0-row Arrow batch.
+		emptyRes, eErr := evals.SearchRunSummariesArrow(ctx, db, evals.SearchRunSummariesOptions{
+			Datasets: []string{"nonexistent-dataset"},
+		})
+		require.NoError(t, eErr)
+		defer emptyRes.Close()
+		assert.Zero(t, emptyRes.NumRows())
+		var buf bytes.Buffer
+		require.NoError(t, emptyRes.Write(ctx, &buf))
+		rdr, rErr := ipc.NewReader(bytes.NewReader(buf.Bytes()))
+		require.NoError(t, rErr)
+		defer rdr.Release()
+		for _, field := range []string{
+			"passAt1", "passPowK", "passAtK",
+			"minRepeats", "maxRepeats", "repeatScope",
+			"gradedCaseCount", "ungradedCaseCount", "unrunCaseCount",
+			"gradedResultCount", "ungradedResultCount", "errorResultCount",
+			"storedCost", "computedCost", "costSource",
+			"storedDuration", "computedDuration", "durationSource",
+		} {
+			assert.NotEmpty(t, rdr.Schema().FieldIndices(field), "missing Arrow schema field %s", field)
+		}
+		return nil
+	}))
+}

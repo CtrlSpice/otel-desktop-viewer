@@ -31,39 +31,60 @@ func registerEvalRPCSchemas(schemas map[string]any) {
 		"extras":            nullableValue,
 	})
 
+	sourceEnum := map[string]any{"type": "string", "enum": []string{"stored", "computed", "none"}}
+	repeatScopeEnum := map[string]any{"type": "string", "enum": []string{"summary", "single", "uniform", "partial", "none"}}
+
 	runSummaryFields := map[string]any{
-		"id":                text,
-		"evaluation":        text,
-		"name":              text,
-		"source":            text,
-		"sourceEvalID":      nullableText,
-		"sourcePath":        nullableText,
-		"model":             nullableText,
-		"agent":             nullableText,
-		"promptVariant":     nullableText,
-		"observedTimestamp": rpcSchemaRef("Decimal"),
-		"startTime":         nullableDecimal,
-		"endTime":           nullableDecimal,
-		"duration":          nullableDecimal,
-		"inputTokens":       nullableDecimal,
-		"outputTokens":      nullableDecimal,
-		"totalTokens":       nullableDecimal,
-		"totalCost":         nullableDouble,
-		"costCurrency":      nullableText,
-		"caseCount":         integer,
-		"resultCount":       integer,
-		"repeatCount":       nullableInteger,
-		"passedCount":       integer,
-		"failedCount":       integer,
-		"errorCount":        integer,
-		"hasPassRule":       boolean,
-		"hasError":          boolean,
-		"passRate":          nullableDouble,
-		"primaryMetricName": nullableText,
-		"primaryMetricMean": nullableDouble,
-		"toolCallCount":     integer,
-		"hasToolError":      boolean,
-		"summaryGrades":     rpcArray(rpcSchemaRef("EvalGrade")),
+		"id":                  text,
+		"evaluation":          text,
+		"name":                text,
+		"source":              text,
+		"sourceEvalID":        nullableText,
+		"sourcePath":          nullableText,
+		"model":               nullableText,
+		"agent":               nullableText,
+		"promptVariant":       nullableText,
+		"observedTimestamp":   rpcSchemaRef("Decimal"),
+		"startTime":           nullableDecimal,
+		"endTime":             nullableDecimal,
+		"duration":            nullableDecimal,
+		"storedDuration":      nullableDecimal,
+		"computedDuration":    nullableDecimal,
+		"durationSource":      sourceEnum,
+		"inputTokens":         nullableDecimal,
+		"outputTokens":        nullableDecimal,
+		"totalTokens":         nullableDecimal,
+		"totalCost":           nullableDouble,
+		"storedCost":          nullableDouble,
+		"computedCost":        nullableDouble,
+		"costSource":          sourceEnum,
+		"costCurrency":        nullableText,
+		"caseCount":           integer,
+		"resultCount":         integer,
+		"repeatCount":         nullableInteger,
+		"minRepeats":          nullableInteger,
+		"maxRepeats":          nullableInteger,
+		"repeatScope":         repeatScopeEnum,
+		"passedCount":         integer,
+		"failedCount":         integer,
+		"errorCount":          integer,
+		"gradedCaseCount":     integer,
+		"ungradedCaseCount":   integer,
+		"unrunCaseCount":      integer,
+		"gradedResultCount":   integer,
+		"ungradedResultCount": integer,
+		"errorResultCount":    integer,
+		"hasPassRule":         boolean,
+		"hasError":            boolean,
+		"passRate":            nullableDouble,
+		"passAt1":             nullableDouble,
+		"passPowK":            nullableDouble,
+		"passAtK":             nullableDouble,
+		"primaryMetricName":   nullableText,
+		"primaryMetricMean":   nullableDouble,
+		"toolCallCount":       integer,
+		"hasToolError":        boolean,
+		"summaryGrades":       rpcArray(rpcSchemaRef("EvalGrade")),
 	}
 	schemas["EvalRunSummary"] = rpcRecord(runSummaryFields)
 	schemas["EvalRunSummaries"] = rpcArray(rpcSchemaRef("EvalRunSummary"))
@@ -311,6 +332,88 @@ func registerEvalRPCSchemas(schemas map[string]any) {
 		"deleted": boolean,
 	})
 
+	schemas["EvalOverviewSummary"] = rpcRecord(map[string]any{
+		"runCount":                 integer,
+		"modelCount":               integer,
+		"distinctCaseCount":        integer,
+		"totalResultCount":         integer,
+		"partialRepeatRunCount":    integer,
+		"ungradedResultCount":      integer,
+		"errorResultCount":         integer,
+		"storedCostRunCount":       integer,
+		"computedCostRunCount":     integer,
+		"storedDurationRunCount":   integer,
+		"computedDurationRunCount": integer,
+		"meanPassAt1":              nullableDouble,
+		"meanPassPowK":             nullableDouble,
+		"meanPassAtK":              nullableDouble,
+		"medianRunCost":            nullableDouble,
+		"costCurrency":             nullableText,
+		"medianRunDuration":        nullableDecimal,
+	})
+
+	schemas["EvalOverviewCase"] = rpcRecord(map[string]any{
+		"canonicalCaseKey":  text,
+		"sourceCaseID":      nullableText,
+		"caseName":          nullableText,
+		"minOrdinal":        nullableInteger,
+		"runCount":          integer,
+		"evaluatedRunCount": integer,
+		"passedAllRuns":     integer,
+		"passedAnyRuns":     integer,
+		"failedAllRuns":     integer,
+		"errorRuns":         integer,
+		"totalTrials":       integer,
+		"passedTrials":      integer,
+		"failedTrials":      integer,
+		"errorTrials":       integer,
+		"ungradedTrials":    integer,
+		"passAt1":           nullableDouble,
+		"passPowK":          nullableDouble,
+		"passAtK":           nullableDouble,
+		"meanScore":         nullableDouble,
+		"meanCost":          nullableDouble,
+		"costCurrency":      nullableText,
+		"meanDuration":      nullableDecimal,
+		"meanToolCalls":     nullableDouble,
+	})
+
+	schemas["EvalDatasetOverview"] = rpcRecord(map[string]any{
+		"summary": rpcSchemaRef("EvalOverviewSummary"),
+		"cases":   rpcArray(rpcSchemaRef("EvalOverviewCase")),
+	})
+
+	schemas["EvalDatasetCaseOutcome"] = rpcRecord(map[string]any{
+		"runID":             text,
+		"runName":           text,
+		"model":             nullableText,
+		"agent":             nullableText,
+		"promptVariant":     nullableText,
+		"caseID":            text,
+		"trialCount":        integer,
+		"passedTrials":      integer,
+		"failedTrials":      integer,
+		"errorTrials":       integer,
+		"ungradedTrials":    integer,
+		"passedAll":         boolean,
+		"passedAny":         boolean,
+		"meanScore":         nullableDouble,
+		"cost":              nullableDouble,
+		"costCurrency":      nullableText,
+		"duration":          nullableDecimal,
+		"toolCallCount":     integer,
+		"firstErrorMessage": nullableText,
+	})
+
+	schemas["EvalDatasetCaseOutcomes"] = rpcRecord(map[string]any{
+		"canonicalCaseKey": text,
+		"sourceCaseID":     nullableText,
+		"caseName":         nullableText,
+		"inputPreview":     nullableText,
+		"metadata":         nullableValue,
+		"outcomes":         rpcArray(rpcSchemaRef("EvalDatasetCaseOutcome")),
+	})
+
 	if statsSchema, ok := schemas["Stats"].(map[string]any); ok {
 		if props, ok := statsSchema["properties"].(map[string]any); ok {
 			props["evals"] = rpcObject(map[string]any{
@@ -369,6 +472,20 @@ func evalRPCSpecs() []rpcMethodSpec {
 			required:    1,
 		},
 		{
+			name:        "getEvalDatasetOverview",
+			result:      "EvalDatasetOverview",
+			summary:     "Read dataset-level reliability rollups, repeat metrics, and hardest cases across matching runs.",
+			description: "Aggregates Pass@1, Pass^k, Pass@k, stored vs computed cost and duration sources, and cross-run task failure summaries grouped by canonicalCaseKey.",
+			required:    0,
+		},
+		{
+			name:        "getEvalDatasetCaseOutcomes",
+			result:      "EvalDatasetCaseOutcomes",
+			summary:     "Read per-run trial outcomes for one canonical test case across all matching runs.",
+			description: "Supports datasets with more than 64 runs by returning per-run verdict summaries without step trees or full payloads.",
+			required:    5,
+		},
+		{
 			name:        "deleteEvalRun",
 			result:      "EvalDeleteResult",
 			summary:     "Delete one stored evaluation run and its search catalogue entries.",
@@ -396,7 +513,18 @@ func evalRPCParamDescriptor(spec rpcMethodSpec, name string) (map[string]any, st
 	case "stepID":
 		return rpcSchemaRef("EntityID"), "Stored step UUID (32 hex or dashed UUID).", true
 	case "datasets":
+		if spec.name == "getEvalDatasetCaseOutcomes" {
+			return map[string]any{"anyOf": []any{rpcArray(map[string]any{"type": "string"}), map[string]any{"type": "null"}}}, "Optional exact dataset filter. Matches any listed dataset.", true
+		}
 		return rpcArray(map[string]any{"type": "string"}), "Optional exact dataset filter. Matches any listed dataset.", true
+	case "minRuns":
+		return rpcSchemaRef("IntInput"), "Minimum number of matching runs containing a case (positive int64). Omit or pass null for 1.", true
+	case "caseLimit":
+		return rpcSchemaRef("IntInput"), "Maximum number of hardest cases to return (positive int64). Omit or pass null for no limit.", true
+	case "caseSort":
+		return rpcSchemaRef("Sort"), "Sort hardest cases before applying caseLimit.", true
+	case "canonicalCaseKey":
+		return map[string]any{"type": "string", "minLength": 1}, "Canonical cross-run case key (trimmed sourceCaseID when present, otherwise stored case UUID).", true
 	case "limit":
 		if spec.name == "getEvalStep" {
 			return rpcSchemaRef("IntInput"), "JSON-RPC only: maximum summaries for an ambiguous step ID (1 through 9223372036854775806). Omit or pass null for 25.", true
@@ -442,6 +570,16 @@ func appendEvalRPCErrors(spec rpcMethodSpec, paramNames []string, methodErrors [
 			map[string]any{"code": rpc.ErrCodeEvalCaseNotFound, "message": "Evaluation case not found"},
 			map[string]any{"code": rpc.ErrCodeAmbiguousEvalCase, "message": "Evaluation case identifier matches multiple cases"},
 		)
+	case "getEvalDatasetOverview":
+		methodErrors = append(methodErrors,
+			map[string]any{"code": rpc.ErrCodeInvalidQuery, "message": "Invalid query"},
+		)
+	case "getEvalDatasetCaseOutcomes":
+		methodErrors = append(methodErrors,
+			map[string]any{"code": rpc.ErrCodeInvalidQuery, "message": "Invalid query"},
+			map[string]any{"code": rpc.ErrCodeInvalidEvalCaseID, "message": "Invalid evaluation case ID"},
+			map[string]any{"code": rpc.ErrCodeEvalCaseNotFound, "message": "Evaluation case not found"},
+		)
 	}
 	return methodErrors
 }
@@ -459,6 +597,30 @@ func evalRPCExamples(method string) []map[string]any {
 	case "getEvalStep":
 		params = []map[string]any{{"name": "stepID", "value": "00000000-0000-0000-0000-000000000001"}, {"name": "runID", "value": "00000000-0000-0000-0000-000000000002"}}
 		result = map[string]any{"status": "notFound", "stepID": "00000000-0000-0000-0000-000000000001", "runID": "00000000-0000-0000-0000-000000000002"}
+	case "getEvalDatasetOverview":
+		params = []map[string]any{{"name": "startTime", "value": "18446744073709551615"}, {"name": "endTime", "value": "0"}}
+		result = map[string]any{
+			"summary": map[string]any{
+				"runCount":                 0,
+				"modelCount":               0,
+				"distinctCaseCount":        0,
+				"totalResultCount":         0,
+				"partialRepeatRunCount":    0,
+				"ungradedResultCount":      0,
+				"errorResultCount":         0,
+				"storedCostRunCount":       0,
+				"computedCostRunCount":     0,
+				"storedDurationRunCount":   0,
+				"computedDurationRunCount": 0,
+				"meanPassAt1":              nil,
+				"meanPassPowK":             nil,
+				"meanPassAtK":              nil,
+				"medianRunCost":            nil,
+				"costCurrency":             nil,
+				"medianRunDuration":        nil,
+			},
+			"cases": []any{},
+		}
 	default:
 		return nil
 	}

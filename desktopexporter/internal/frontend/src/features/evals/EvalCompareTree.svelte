@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { tick, untrack } from 'svelte'
+  import { tick, untrack, type Snippet } from 'svelte'
   import { SvelteSet } from 'svelte/reactivity'
   import { HugeiconsIcon } from '@hugeicons/svelte'
   import {
@@ -108,6 +108,7 @@
     compareErrors?: readonly EvalCompareRunError[]
     disabledDefaultColumnIDs?: SvelteSet<string>
     enabledOptionalColumnIDs?: SvelteSet<string>
+    right?: Snippet
     onRetryCompareRun?: (runID: string) => void
     onRemoveCompareRun?: (runID: string) => void
     onRequestCaseSteps?: (runID: string, caseID: string) => void
@@ -129,6 +130,7 @@
     compareErrors = [],
     disabledDefaultColumnIDs: providedDisabledDefaultColumnIDs,
     enabledOptionalColumnIDs: providedEnabledOptionalColumnIDs,
+    right: providedRight,
     onRetryCompareRun,
     onRemoveCompareRun,
     onRequestCaseSteps,
@@ -742,6 +744,7 @@
     mode="title"
     title={baseRun.dataset.trim() || 'Compare'}
     ariaLabel="Evaluation comparison"
+    right={providedRight}
   >
     {#snippet leading()}
       <HugeiconsIcon

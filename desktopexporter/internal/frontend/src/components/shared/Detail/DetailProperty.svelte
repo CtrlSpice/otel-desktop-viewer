@@ -14,7 +14,12 @@
     valuePresentationKey,
   } from '@/state/value-presentation.svelte'
   import { HugeiconsIcon } from '@hugeicons/svelte'
-  import { UnfoldLessIcon, UnfoldMoreIcon } from '@hugeicons/core-free-icons'
+  import {
+    HelpCircleIcon,
+    UnfoldLessIcon,
+    UnfoldMoreIcon,
+  } from '@hugeicons/core-free-icons'
+  import { floatingTooltip } from '../utils/floating-tooltip'
   import {
     attributeValueCopy,
     hasFoldableJsonChildren,
@@ -37,6 +42,7 @@
     timestampLabel,
     qualifier,
     origin,
+    labelTooltip,
     multiline = false,
     hidden = false,
     nested = false,
@@ -66,6 +72,7 @@
     /** Subtle source context shown as `field · qualifier · type`. */
     qualifier?: string
     origin?: string
+    labelTooltip?: string
     multiline?: boolean
     hidden?: boolean
     nested?: boolean
@@ -199,6 +206,16 @@
         >
           {origin}
         </span>{/if}
+      {#if labelTooltip}
+        <button
+          type="button"
+          class="detail-property__help"
+          aria-label={`Explain ${fieldName}`}
+          use:floatingTooltip={labelTooltip}
+        >
+          <HugeiconsIcon icon={HelpCircleIcon} size={12} strokeWidth={1.6} />
+        </button>
+      {/if}
     </div>
     {#if canFoldStructured}
       <div
@@ -405,6 +422,16 @@
   .detail-property__heading {
     min-width: 0;
     overflow-wrap: anywhere;
+  }
+  .detail-property__help {
+    @apply ml-1 inline-flex size-3.5 cursor-help items-center justify-center rounded-full align-middle transition-colors;
+    color: var(--color-subtle);
+    opacity: 0.72;
+  }
+  .detail-property__help:hover,
+  .detail-property__help:focus-visible {
+    color: var(--color-base-content);
+    opacity: 1;
   }
   .detail-property__key {
     @apply min-w-0 font-sans text-xs;

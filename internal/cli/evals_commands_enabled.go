@@ -32,6 +32,10 @@ var evalRunSummaryFields = []string{
 	"failedCount",
 	"errorCount",
 	"passRate",
+	"passAt1",
+	"passPowK",
+	"passAtK",
+	"repeatScope",
 	"primaryMetricName",
 	"primaryMetricMean",
 	"totalCost",
@@ -175,7 +179,8 @@ func newEvalsCommand(client *http.Client, now func() time.Time) *cobra.Command {
 			"--query accepts either a plain text search term or a JSON SearchQuery predicate.",
 		Example: "  otel-desktop-viewer evals\n" +
 			"  otel-desktop-viewer evals --dataset orca-bench --query sonnet --limit 10\n" +
-			"  otel-desktop-viewer evals --sort passRate:desc --json",
+			"  otel-desktop-viewer evals --sort passPowK:desc --json\n" +
+			"  otel-desktop-viewer evals overview --dataset orca-bench",
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			cmd.SilenceUsage = true
@@ -261,10 +266,235 @@ func newEvalsCommand(client *http.Client, now func() time.Time) *cobra.Command {
 	cmd.Flags().StringVar(&anchor, "anchor", telemetryDefaultAnchor, "Reference point for --since: now or latest")
 	cmd.Flags().StringVar(&queryFlag, "query", "", "Filter text or JSON SearchQuery predicate")
 	cmd.Flags().StringArrayVar(&datasets, "dataset", nil, "Exact dataset filter (repeatable)")
-	cmd.Flags().StringVar(&sortFlag, "sort", "", "Optional sort as field or field:asc|desc (for example passRate:desc)")
+	cmd.Flags().StringVar(&sortFlag, "sort", "", "Optional sort as field or field:asc|desc (for example passPowK:desc)")
 	cmd.Flags().Int64Var(&limit, "limit", telemetryDefaultLimit, "Maximum run summaries to return")
 	cmd.Flags().BoolVar(&jsonOutput, "json", false, "Emit matching run summaries as JSON instead of columns")
+	cmd.AddCommand(newEvalsOverviewCommand(client, now))
 	return cmd
+}
+
+func newEvalsOverviewCommand(client *http.Client, now func() time.Time) *cobra.Command {
+	var (
+		endpoint   string
+		since      time.Duration
+		start      string
+		end        string
+		allTime    bool
+		anchor     string
+		queryFlag  string
+		datasets   []string
+		minRuns    int64
+		sortFlag   string
+		caseSel    string
+		limit      int64
+		jsonOutput bool
+	)
+
+	cmd := &cobra.Command{
+		Use:   "overview",
+		Short: "🧪 Summarize evaluation runs and hardest cases across matching runs",
+		Long: "🧪 Aggregate Pass@1, Pass^k, and Pass@k rollups and rank hardest cases across matching evaluation runs, " +
+			"or inspect every run's outcome for one canonical case key via --case.",
+		Example: "  otel-desktop-viewer evals overview\n" +
+			"  otel-desktop-viewer evals overview --dataset orca-bench --min-runs 2 --sort passPowK:asc\n" +
+			"  otel-desktop-viewer evals overview --dataset orca-bench --case oom-task --json",
+		Args: cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			cmd.SilenceUsage = true
+			cmd.SilenceErrors = true
+
+			options := telemetrySearchOptions{
+				Endpoint: endpoint,
+				Since:    since,
+				Start:    start,
+				End:      end,
+				AllTime:  allTime,
+				Anchor:   anchor,
+				Limit:    limit,
+			}
+			flags := telemetryWindowFlagsFromCommand(cmd, true)
+			if _, err := validateTelemetryWindowOptions(options, flags); err != nil {
+				return err
+			}
+			if minRuns < 1 {
+				return errors.New("--min-runs must be greater than zero")
+			}
+			caseKey := strings.TrimSpace(caseSel)
+			if caseKey != "" && (cmd.Flags().Changed("min-runs") || strings.TrimSpace(sortFlag) != "") {
+				return errors.New("--case cannot be combined with --min-runs or --sort")
+			}
+			queryNode, err := parseEvalQueryFlag(queryFlag)
+			if err != nil {
+				return err
+			}
+			sortSpec, err := parseEvalSortFlag(sortFlag)
+			if err != nil {
+				return err
+			}
+
+			resolvedEndpoint := resolveCommandEndpoint(cmd, endpoint)
+			window, err := resolveTelemetryWindowForCommand(cmd.Context(), client, resolvedEndpoint, options, flags, now(), latestScopeEvals)
+			if err != nil {
+				return err
+			}
+
+			hasFilter := len(datasets) > 0 || strings.TrimSpace(queryFlag) != ""
+			if caseKey != "" {
+				return runEvalsOverviewCaseCommand(cmd, client, resolvedEndpoint, window, datasets, queryNode, caseKey, limit, jsonOutput)
+			}
+			return runEvalsOverviewSummaryCommand(cmd, client, resolvedEndpoint, options, window, datasets, queryNode, minRuns, sortSpec, limit, hasFilter, jsonOutput)
+		},
+	}
+
+	cmd.Flags().StringVar(&endpoint, "endpoint", defaultViewerEndpoint, "Running viewer HTTP endpoint")
+	cmd.Flags().DurationVar(&since, "since", 0, "Optional relative lookback window (for example 30m, 6h, or 24h)")
+	cmd.Flags().StringVar(&start, "start", "", "Optional inclusive RFC3339 start time")
+	cmd.Flags().StringVar(&end, "end", "", "Optional inclusive RFC3339 end time")
+	cmd.Flags().BoolVar(&allTime, "all-time", false, "Include all stored time without window bounds")
+	cmd.Flags().StringVar(&anchor, "anchor", telemetryDefaultAnchor, "Reference point for --since: now or latest")
+	cmd.Flags().StringVar(&queryFlag, "query", "", "Filter text or JSON SearchQuery predicate")
+	cmd.Flags().StringArrayVar(&datasets, "dataset", nil, "Exact dataset filter (repeatable)")
+	cmd.Flags().Int64Var(&minRuns, "min-runs", 1, "Minimum runs covering a case to include in hardest cases")
+	cmd.Flags().StringVar(&sortFlag, "sort", "", "Optional hardest-cases sort as field or field:asc|desc (for example passPowK:asc)")
+	cmd.Flags().StringVar(&caseSel, "case", "", "Inspect cross-run outcomes for one canonical case key")
+	cmd.Flags().Int64Var(&limit, "limit", telemetryDefaultLimit, "Maximum hardest cases or outcomes to return")
+	cmd.Flags().BoolVar(&jsonOutput, "json", false, "Emit the JSON response instead of formatted sections")
+	return cmd
+}
+
+func runEvalsOverviewSummaryCommand(
+	cmd *cobra.Command,
+	client *http.Client,
+	endpoint string,
+	options telemetrySearchOptions,
+	window resolvedTelemetryWindow,
+	datasets []string,
+	queryNode any,
+	minRuns int64,
+	sortSpec map[string]any,
+	limit int64,
+	hasFilter bool,
+	jsonOutput bool,
+) error {
+	params := map[string]any{
+		"startTime": window.Query.StartTime,
+		"endTime":   window.Query.EndTime,
+		"query":     queryNode,
+		"minRuns":   minRuns,
+		"caseLimit": limit,
+	}
+	if len(datasets) > 0 {
+		params["datasets"] = datasets
+	}
+	if sortSpec != nil {
+		params["caseSort"] = sortSpec
+	}
+
+	raw, err := requestViewerRPC(cmd.Context(), client, endpoint, "getEvalDatasetOverview", params)
+	if err != nil {
+		return err
+	}
+
+	var countProbe struct {
+		Summary struct {
+			RunCount int `json:"runCount"`
+		} `json:"summary"`
+	}
+	if err := json.Unmarshal(raw, &countProbe); err != nil {
+		return fmt.Errorf("decode viewer getEvalDatasetOverview result: %w", err)
+	}
+
+	if jsonOutput {
+		if _, err := fmt.Fprintf(cmd.OutOrStdout(), "%s\n", raw); err != nil {
+			return err
+		}
+		maybeWriteEmptyWindowHint(cmd, client, endpoint, options, window, countProbe.Summary.RunCount, latestScopeEvals, hasFilter)
+		return nil
+	}
+
+	var payload map[string]any
+	if err := decodeExactJSON(raw, &payload); err != nil {
+		return fmt.Errorf("decode viewer getEvalDatasetOverview result: %w", err)
+	}
+	summaryObj, _ := payload["summary"].(map[string]any)
+	casesList, _ := payload["cases"].([]any)
+
+	summaryFields := []string{
+		"runCount", "modelCount", "distinctCaseCount", "totalResultCount",
+		"meanPassAt1", "meanPassPowK", "meanPassAtK",
+		"medianRunCost", "costCurrency", "medianRunDuration",
+		"partialRepeatRunCount", "ungradedResultCount", "errorResultCount",
+		"storedCostRunCount", "computedCostRunCount",
+		"storedDurationRunCount", "computedDurationRunCount",
+	}
+	caseFields := []string{
+		"canonicalCaseKey", "caseName", "runCount", "evaluatedRunCount",
+		"passedAllRuns", "passedAnyRuns", "failedAllRuns", "errorRuns",
+		"passAt1", "passPowK", "passAtK", "meanScore",
+		"meanCost", "costCurrency", "meanDuration", "meanToolCalls",
+	}
+
+	out := "DATASET SUMMARY\n" + detailTable(summaryFields, [][]any{detailFieldValues(summaryObj, summaryFields)}) +
+		fmt.Sprintf("\nHARDEST CASES (%d)\n", len(casesList)) + detailTable(caseFields, rowsFromMaps(casesList, caseFields))
+	if _, err := io.WriteString(cmd.OutOrStdout(), out); err != nil {
+		return err
+	}
+	maybeWriteEmptyWindowHint(cmd, client, endpoint, options, window, countProbe.Summary.RunCount, latestScopeEvals, hasFilter)
+	return nil
+}
+
+func runEvalsOverviewCaseCommand(
+	cmd *cobra.Command,
+	client *http.Client,
+	endpoint string,
+	window resolvedTelemetryWindow,
+	datasets []string,
+	queryNode any,
+	caseKey string,
+	limit int64,
+	jsonOutput bool,
+) error {
+	params := map[string]any{
+		"startTime":        window.Query.StartTime,
+		"endTime":          window.Query.EndTime,
+		"query":            queryNode,
+		"canonicalCaseKey": caseKey,
+		"limit":            limit,
+	}
+	if len(datasets) > 0 {
+		params["datasets"] = datasets
+	}
+
+	raw, err := requestViewerRPC(cmd.Context(), client, endpoint, "getEvalDatasetCaseOutcomes", params)
+	if err != nil {
+		return err
+	}
+	if jsonOutput {
+		_, err = fmt.Fprintf(cmd.OutOrStdout(), "%s\n", raw)
+		return err
+	}
+
+	var payload map[string]any
+	if err := decodeExactJSON(raw, &payload); err != nil {
+		return fmt.Errorf("decode viewer getEvalDatasetCaseOutcomes result: %w", err)
+	}
+	outcomesList, _ := payload["outcomes"].([]any)
+
+	caseFields := []string{"canonicalCaseKey", "sourceCaseID", "caseName", "inputPreview"}
+	outcomeFields := []string{
+		"runID", "runName", "model", "agent",
+		"trialCount", "passedTrials", "failedTrials", "errorTrials", "ungradedTrials",
+		"passedAll", "passedAny", "meanScore",
+		"cost", "costCurrency", "duration", "toolCallCount", "firstErrorMessage",
+	}
+
+	out := "CASE\n" + detailTable(caseFields, [][]any{detailFieldValues(payload, caseFields)})
+	if payload["metadata"] != nil {
+		out += "\nMETADATA\n" + formatEvalTaggedValue(payload["metadata"])
+	}
+	out += fmt.Sprintf("\nOUTCOMES (%d)\n", len(outcomesList)) + detailTable(outcomeFields, rowsFromMaps(outcomesList, outcomeFields))
+	_, err = io.WriteString(cmd.OutOrStdout(), out)
+	return err
 }
 
 func newEvalCommand(client *http.Client) *cobra.Command {
@@ -597,7 +827,7 @@ func runEvalViewCommand(cmd *cobra.Command, client *http.Client, endpoint string
 		sumGradesList, _ := runMap["summaryGrades"].([]any)
 		compRuns, _ := v["comparableRunIDs"].([]any)
 
-		runFields := []string{"id", "evaluation", "name", "model", "agent", "source", "caseCount", "resultCount", "passedCount", "failedCount", "errorCount", "passRate", "primaryMetricName", "primaryMetricMean", "totalTokens", "totalCost", "costCurrency", "duration"}
+		runFields := []string{"id", "evaluation", "name", "model", "agent", "source", "caseCount", "resultCount", "passedCount", "failedCount", "errorCount", "passRate", "passAt1", "passPowK", "passAtK", "repeatScope", "primaryMetricName", "primaryMetricMean", "totalTokens", "totalCost", "costCurrency", "duration"}
 		sumGradeFields := []string{"name", "grader", "passed", "score"}
 		caseFields := []string{"id", "sourceCaseID", "ordinal", "name", "hasError", "toolCallCount", "hasToolError", "inputPreview"}
 		resultFields := []string{"id", "caseID", "repeatIndex", "status", "hasError", "errorMessage", "duration", "totalTokens", "cost", "costCurrency", "stepCount"}
@@ -623,7 +853,7 @@ func runEvalViewCommand(cmd *cobra.Command, client *http.Client, endpoint string
 	}
 
 	// Side-by-side comparison across 2 or more runs.
-	runFields := []string{"id", "evaluation", "name", "model", "caseCount", "passedCount", "failedCount", "errorCount", "passRate", "primaryMetricMean", "totalTokens", "totalCost", "duration"}
+	runFields := []string{"id", "evaluation", "name", "model", "caseCount", "passedCount", "failedCount", "errorCount", "passRate", "passAt1", "passPowK", "passAtK", "repeatScope", "primaryMetricMean", "totalTokens", "totalCost", "duration"}
 	runRows := make([][]any, 0, len(views))
 	runMaps := make([]map[string]any, 0, len(views))
 	for _, v := range views {

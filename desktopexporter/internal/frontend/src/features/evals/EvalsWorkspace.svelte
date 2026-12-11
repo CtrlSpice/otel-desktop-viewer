@@ -232,7 +232,7 @@
   import { untrack } from 'svelte'
   import { SvelteSet } from 'svelte/reactivity'
   import { HugeiconsIcon } from '@hugeicons/svelte'
-  import { FilterIcon, GitCompareIcon } from '@hugeicons/core-free-icons'
+  import { FilterIcon } from '@hugeicons/core-free-icons'
   import PageLayout from '@/components/shared/Layout/PageLayout.svelte'
   import SearchEditor from '@/components/shared/Search/SearchEditor.svelte'
   import ListHeaderControls from '@/components/shared/Search/ListHeaderControls.svelte'
@@ -246,13 +246,16 @@
   import { INGESTION_ISSUES_ID } from '@/components/shared/Import/IngestionIssues.svelte'
   import EvalDetails from '@/features/evals/Detail/EvalDetails.svelte'
   import EvalCompareDetails from '@/features/evals/Detail/EvalCompareDetails.svelte'
+  import EvalOverviewDetails from '@/features/evals/Detail/EvalOverviewDetails.svelte'
   import {
     resolveEvalSelection,
     type EvalDetailSelection,
   } from '@/features/evals/Detail/eval-details'
+  import EvalDatasetOverview from './EvalDatasetOverview.svelte'
   import EvalRunCard from './EvalRunCard.svelte'
   import EvalRunTree from './EvalRunTree.svelte'
   import EvalCompareTree from './EvalCompareTree.svelte'
+  import EvalWorkspaceModeControls from './EvalWorkspaceModeControls.svelte'
   import {
     buildEvalComparison,
     caseIDFromCompareRowID,
@@ -275,18 +278,31 @@
     EvalStepJumpRequest,
     EvalUserSelectedStep,
   } from './eval-steps'
-  import { resultStepCount } from './eval-tree'
+  import { evalCaseRowID, resultStepCount } from './eval-tree'
+  import {
+    resolveOverviewCurrencyMode,
+    resolveOverviewDatasetScope,
+    validateCompareLaunchFromOverview,
+  } from './eval-overview'
   import { createRead, createReadMap } from '@/services/reads'
   import { graphColorOverrides } from '@/state/graph-color-overrides.svelte'
   import { themeSignal } from '@/state/theme.svelte'
   import { createPageReadGroup } from '@/contexts/page-read-group.svelte'
   import { getRouteContext } from '@/contexts/route-context.svelte'
-  import { buildSearch, navigate, readRoute, type HistoryMode } from '@/route'
+  import {
+    buildSearch,
+    navigate,
+    readRoute,
+    withQueryPatch,
+    type HistoryMode,
+  } from '@/route'
   import { telemetryAPI } from '@/services/telemetry-service'
   import type { ParsedSearchRequest } from '@/search/model'
   import type {
     EvalCase,
     EvalCaseDetail,
+    EvalDatasetCaseOutcomes,
+    EvalDatasetOverview as EvalDatasetOverviewData,
     EvalResult,
     EvalRunDetail,
     EvalRunSummary,
@@ -384,6 +400,16 @@
   const caseDetailRead = createRead<EvalCaseDetail>({
     group: readGroup,
     formatError: () => 'Could not load test case details.',
+  })
+
+  const overviewRead = createRead<EvalDatasetOverviewData>({
+    group: readGroup,
+    formatError: () => 'Could not load dataset overview.',
+  })
+
+  const caseOutcomesRead = createRead<EvalDatasetCaseOutcomes>({
+    group: readGroup,
+    formatError: () => 'Could not load case outcomes across runs.',
   })
 
   const stepHydrationReads = createReadMap<string, EvalCaseDetail>({
@@ -500,10 +526,17 @@
   let compareMode = $state(false)
   let compareTargetIDs = $state<string[]>([])
   let selectedCompareRowID = $state<string | null>(null)
+  let overviewDatasetOverride = $state<string | null>(null)
+  let stagedRunIDs = $state<string[]>([])
+  let selectedOverviewCaseKey = $state<string | null>(null)
+  let displayedOverview = $state.raw<EvalDatasetOverviewData | null>(null)
+  let displayedCaseOutcomes = $state.raw<EvalDatasetCaseOutcomes | null>(null)
   let showRunBackdrops = $state(true)
   let datasetSearch = $state('')
   let initialFetchTriggered = false
   let lastCaseRequestKey = ''
+  let lastOverviewRequestKey = ''
+  let lastOutcomesRequestKey = ''
 
   const selectedDatasets = new SvelteSet<string>()
   const draftDatasets = new SvelteSet<string>()
@@ -542,7 +575,55 @@
     )
   )
 
+  let overviewMode = $derived(routeContext.route.query.view === 'overview')
+
   let selectedRunID = $derived(evalRunIdFromPath(routeContext.route.path))
+
+  let overviewDatasetScope = $derived(
+    resolveOverviewDatasetScope(
+      sortedRuns,
+      [...selectedDatasets],
+      overviewDatasetOverride
+    )
+  )
+
+  let overviewRuns = $derived.by(() => {
+    const scope = new Set(overviewDatasetScope.activeDatasets)
+    if (scope.size === 0) return sortedRuns
+    return sortedRuns.filter(run => scope.has(run.dataset.trim()))
+  })
+
+  let activeStagedRunIDs = $derived.by(() => {
+    const visible = new Set(overviewRuns.map(run => run.id))
+    const out: string[] = []
+    for (const id of stagedRunIDs) {
+      if (visible.has(id)) out.push(id)
+    }
+    return out
+  })
+
+  let overviewCurrencyMode = $derived(
+    resolveOverviewCurrencyMode(
+      overviewRuns,
+      displayedOverview?.summary.costCurrency ?? null
+    )
+  )
+
+  let selectedOverviewCase = $derived.by(() => {
+    if (!selectedOverviewCaseKey || !displayedOverview) return null
+    return (
+      displayedOverview.cases.find(
+        c => c.canonicalCaseKey === selectedOverviewCaseKey
+      ) ?? null
+    )
+  })
+
+  let resolvedCaseOutcomes = $derived(
+    selectedOverviewCaseKey &&
+      displayedCaseOutcomes?.canonicalCaseKey === selectedOverviewCaseKey
+      ? displayedCaseOutcomes
+      : null
+  )
 
   let selectedIndex = $derived(
     selectedRunID === null
@@ -781,10 +862,74 @@
     }
   )
 
-  function navigateToRun(id: string | null, mode: HistoryMode = 'push') {
+  function navigateToRun(
+    id: string | null,
+    mode: HistoryMode = 'push',
+    view: 'overview' | null = null
+  ) {
     const route = readRoute()
     const path = id ? `/evals/${encodeURIComponent(id)}` : '/evals'
-    navigate(path + buildSearch(route.query), mode)
+    const query = withQueryPatch(route.query, { view })
+    navigate(path + buildSearch(query), mode)
+  }
+
+  function loadOverviewData(): Promise<void> {
+    const datasets = overviewDatasetScope.activeDatasets
+    const request = submittedRequest
+    return overviewRead.load(
+      signal =>
+        telemetryAPI.getEvalDatasetOverview(
+          {
+            datasets: datasets.length > 0 ? datasets : undefined,
+            query: request?.predicate ?? undefined,
+          },
+          signal
+        ),
+      loaded => {
+        displayedOverview = loaded
+        if (
+          selectedOverviewCaseKey &&
+          !loaded.cases.some(
+            c => c.canonicalCaseKey === selectedOverviewCaseKey
+          )
+        ) {
+          selectedOverviewCaseKey = null
+          displayedCaseOutcomes = null
+          lastOutcomesRequestKey = ''
+          caseOutcomesRead.cancel()
+          caseOutcomesRead.clearError()
+        }
+      }
+    )
+  }
+
+  function loadOverviewCaseOutcomes(canonicalCaseKey: string): Promise<void> {
+    const datasets = overviewDatasetScope.activeDatasets
+    const request = submittedRequest
+    return caseOutcomesRead.load(
+      signal =>
+        telemetryAPI.getEvalDatasetCaseOutcomes(
+          {
+            datasets: datasets.length > 0 ? datasets : undefined,
+            query: request?.predicate ?? undefined,
+            canonicalCaseKey,
+          },
+          signal
+        ),
+      loaded => {
+        displayedCaseOutcomes = loaded
+      },
+      {
+        onError: () => {
+          if (
+            displayedCaseOutcomes &&
+            displayedCaseOutcomes.canonicalCaseKey !== canonicalCaseKey
+          ) {
+            displayedCaseOutcomes = null
+          }
+        },
+      }
+    )
   }
 
   function loadRuns(): Promise<void> {
@@ -1274,7 +1419,11 @@
 
   async function refreshWorkspace(): Promise<void> {
     const currentID = untrack(() => selectedRunID)
+    const inOverview = untrack(() => overviewMode)
     const runTasks: Promise<void>[] = [loadRuns()]
+    if (inOverview && untrack(() => sortedRuns.length > 0)) {
+      runTasks.push(loadOverviewData())
+    }
     if (currentID !== null) {
       runTasks.push(loadSelectedRun(currentID))
     }
@@ -1286,6 +1435,12 @@
     await Promise.all(runTasks)
 
     const detailTasks: Promise<void>[] = []
+    const overviewCaseKey = inOverview
+      ? untrack(() => selectedOverviewCaseKey)
+      : null
+    if (overviewCaseKey !== null) {
+      detailTasks.push(loadOverviewCaseOutcomes(overviewCaseKey))
+    }
     const caseTarget = untrack(() => activeCaseTarget)
     if (caseTarget !== null) {
       detailTasks.push(loadCaseDetail(caseTarget))
@@ -1310,9 +1465,67 @@
     }
   })
 
-  // Auto-select the first run when landing on bare /evals.
+  // Keep Overview data synchronized when Overview mode is active.
+  $effect(() => {
+    if (!overviewMode) {
+      lastOverviewRequestKey = ''
+      lastOutcomesRequestKey = ''
+      overviewRead.cancel()
+      overviewRead.clearError()
+      caseOutcomesRead.cancel()
+      caseOutcomesRead.clearError()
+      return
+    }
+    if (compareMode) {
+      untrack(() => exitCompareMode())
+    }
+    if (listRead.pending && listRead.data === undefined) return
+    if (overviewRuns.length === 0) {
+      displayedOverview = null
+      selectedOverviewCaseKey = null
+      displayedCaseOutcomes = null
+      lastOverviewRequestKey = ''
+      lastOutcomesRequestKey = ''
+      overviewRead.cancel()
+      overviewRead.clearError()
+      caseOutcomesRead.cancel()
+      caseOutcomesRead.clearError()
+      return
+    }
+    const reqKey = JSON.stringify({
+      datasets: overviewDatasetScope.activeDatasets,
+      predicate: submittedRequest?.predicate ?? null,
+      runs: overviewRuns.map(r => r.id),
+    })
+    if (reqKey !== lastOverviewRequestKey) {
+      lastOverviewRequestKey = reqKey
+      void loadOverviewData()
+    }
+  })
+
+  // Keep selected Hardest Case outcomes synchronized in Overview mode.
+  $effect(() => {
+    if (!overviewMode || !selectedOverviewCaseKey) {
+      lastOutcomesRequestKey = ''
+      caseOutcomesRead.cancel()
+      caseOutcomesRead.clearError()
+      return
+    }
+    const reqKey = JSON.stringify({
+      caseKey: selectedOverviewCaseKey,
+      datasets: overviewDatasetScope.activeDatasets,
+      predicate: submittedRequest?.predicate ?? null,
+    })
+    if (reqKey !== lastOutcomesRequestKey) {
+      lastOutcomesRequestKey = reqKey
+      void loadOverviewCaseOutcomes(selectedOverviewCaseKey)
+    }
+  })
+
+  // Auto-select the first run when landing on bare /evals outside Overview.
   $effect(() => {
     if (
+      !overviewMode &&
       routeContext.route.path === '/evals' &&
       selectedRunID === null &&
       sortedRuns.length > 0
@@ -1552,6 +1765,77 @@
     compareRunReads.clear()
   }
 
+  function toggleOverviewMode() {
+    actionError = null
+    if (overviewMode) {
+      const targetID = selectedRunID ?? sortedRuns[0]?.id ?? null
+      navigateToRun(targetID, 'push', null)
+      return
+    }
+    if (compareMode) {
+      exitCompareMode()
+    }
+    const route = readRoute()
+    const query = withQueryPatch(route.query, { view: 'overview' })
+    navigate(route.path + buildSearch(query), 'push')
+  }
+
+  function toggleStageRun(runID: string) {
+    if (stagedRunIDs.includes(runID)) {
+      stagedRunIDs = stagedRunIDs.filter(id => id !== runID)
+      return
+    }
+    stagedRunIDs = [...stagedRunIDs, runID]
+  }
+
+  function toggleCompareFromControls() {
+    if (overviewMode) {
+      if (activeStagedRunIDs.length >= 2) {
+        const validation = validateCompareLaunchFromOverview(
+          activeStagedRunIDs,
+          overviewRuns
+        )
+        if (!validation.ok) {
+          actionError = validation.message
+          return
+        }
+        actionError = null
+        activeStepJump = null
+        singleFocusedStep = null
+        compareFocusedStep = null
+        suppressedSingleSyncKey = null
+        suppressedCompareSyncKey = null
+        displayedBubbleStep = null
+        activePayloadReadKey = null
+        selectedCompareRowID = null
+        compareRunReads.clear()
+        compareTargetIDs = [...validation.targetRunIDs]
+        compareMode = true
+        navigateToRun(validation.baseRunID, 'push', null)
+        if (displayedRun?.id === validation.baseRunID) {
+          pruneCompareTargetsForBase(displayedRun)
+        }
+        for (const targetID of validation.targetRunIDs) {
+          void loadCompareTargetRun(targetID)
+        }
+        return
+      }
+      navigateToRun(selectedRunID ?? sortedRuns[0]?.id ?? null, 'push', null)
+      toggleCompareMode()
+      return
+    }
+    toggleCompareMode()
+  }
+
+  function inspectRunFromOverview(runID: string, caseID?: string) {
+    actionError = null
+    activeStepJump = null
+    if (caseID) {
+      selectedTreeRowID = evalCaseRowID(caseID)
+    }
+    navigateToRun(runID, 'push', null)
+  }
+
   function toggleCompareRun(runID: string) {
     if (!compareMode || !displayedRun) return
     if (runID === displayedRun.id || !comparableSet.has(runID)) return
@@ -1565,9 +1849,9 @@
 
   function selectRun(runID: string) {
     actionError = null
-    if (runID !== selectedRunID) {
+    if (overviewMode || runID !== selectedRunID) {
       activeStepJump = null
-      navigateToRun(runID, 'push')
+      navigateToRun(runID, 'push', null)
     }
   }
 
@@ -1664,54 +1948,98 @@
   })
 
   let detailPending = $derived(
-    runDetailRead.pending ||
-      (compareMode && compareRunReads.pending) ||
-      caseDetailRead.pending ||
-      stepPayloadReads.pending ||
-      (activeCaseTarget !== null &&
-        !resolvedCaseDetail &&
-        !caseDetailRead.error)
+    overviewMode
+      ? caseOutcomesRead.pending
+      : runDetailRead.pending ||
+          (compareMode && compareRunReads.pending) ||
+          caseDetailRead.pending ||
+          stepPayloadReads.pending ||
+          (activeCaseTarget !== null &&
+            !resolvedCaseDetail &&
+            !caseDetailRead.error)
   )
 
   let detailError = $derived(
-    caseDetailRead.error ??
-      (activePayloadReadKey
-        ? (stepPayloadReads.get(activePayloadReadKey)?.error ?? null)
-        : null)
+    overviewMode
+      ? caseOutcomesRead.error
+      : (caseDetailRead.error ??
+          (activePayloadReadKey
+            ? (stepPayloadReads.get(activePayloadReadKey)?.error ?? null)
+            : null))
   )
 
   let loadingMessage = $derived(
-    runDetailRead.pending
-      ? 'Loading selected run…'
-      : compareRunReads.pending
-        ? 'Loading compared runs…'
-        : caseDetailRead.pending
-          ? 'Loading test case details…'
-          : stepPayloadReads.pending
-            ? 'Loading step details…'
-            : listRead.pending
-              ? 'Loading runs…'
-              : undefined
+    overviewMode
+      ? overviewRead.pending
+        ? 'Loading dataset overview…'
+        : caseOutcomesRead.pending
+          ? 'Loading case outcomes…'
+          : listRead.pending
+            ? 'Loading runs…'
+            : undefined
+      : runDetailRead.pending
+        ? 'Loading selected run…'
+        : compareRunReads.pending
+          ? 'Loading compared runs…'
+          : caseDetailRead.pending
+            ? 'Loading test case details…'
+            : stepPayloadReads.pending
+              ? 'Loading step details…'
+              : listRead.pending
+                ? 'Loading runs…'
+                : undefined
   )
 
   let loadingRequestKey = $derived(
-    runDetailRead.pending
-      ? `eval-detail:${runDetailRead.requestKey}`
-      : compareRunReads.pending
-        ? `eval-compare:${compareRunReads.requestKey}`
-        : caseDetailRead.pending
-          ? `eval-case:${caseDetailRead.requestKey}`
-          : stepPayloadReads.pending
-            ? `eval-step:${stepPayloadReads.requestKey}`
-            : `eval-list:${listRead.requestKey}`
+    overviewMode
+      ? overviewRead.pending
+        ? `eval-overview:${overviewRead.requestKey}`
+        : caseOutcomesRead.pending
+          ? `eval-case-outcomes:${caseOutcomesRead.requestKey}`
+          : `eval-list:${listRead.requestKey}`
+      : runDetailRead.pending
+        ? `eval-detail:${runDetailRead.requestKey}`
+        : compareRunReads.pending
+          ? `eval-compare:${compareRunReads.requestKey}`
+          : caseDetailRead.pending
+            ? `eval-case:${caseDetailRead.requestKey}`
+            : stepPayloadReads.pending
+              ? `eval-step:${stepPayloadReads.requestKey}`
+              : `eval-list:${listRead.requestKey}`
   )
 </script>
+
+{#snippet modeControls()}
+  <EvalWorkspaceModeControls
+    mode={overviewMode ? 'overview' : compareMode ? 'compare' : 'single'}
+    stagedCount={activeStagedRunIDs.length}
+    overviewDisabled={sortedRuns.length === 0 && !overviewMode}
+    compareDisabled={sortedRuns.length === 0 && !compareMode}
+    onToggleOverview={toggleOverviewMode}
+    onToggleCompare={toggleCompareFromControls}
+  />
+{/snippet}
+
+{#snippet evalPageFooter()}
+  <SignalFooter
+    index={selectedIndex}
+    total={sortedRuns.length}
+    label="run"
+    onFirst={() => selectByIndex(0)}
+    onPrev={() => selectByIndex(selectedIndex - 1)}
+    onNext={() => selectByIndex(selectedIndex + 1)}
+    onLast={() => selectByIndex(sortedRuns.length - 1)}
+    onDelete={selectedRunID !== null
+      ? () => void deleteSelectedRun()
+      : undefined}
+  />
+{/snippet}
 
 <PageLayout
   mainTitle="Evals"
   mainSurface="base"
   items={sortedRuns}
-  selectedID={selectedRunID}
+  selectedID={overviewMode ? null : selectedRunID}
   drawerID="signal-drawer"
   drawerLabel="Evals"
   drawerEmptyHint={selectedDatasets.size > 0 ||
@@ -1725,6 +2053,7 @@
   {loadingMessage}
   {loadingRequestKey}
   hideTimeFilter={true}
+  pageFooter={overviewMode ? undefined : evalPageFooter}
 >
   {#snippet drawerSearch()}
     <SearchEditor
@@ -1732,26 +2061,6 @@
       variant="drawer"
       onSearchRequest={handleSearchRequest}
     />
-  {/snippet}
-
-  {#snippet drawerTitleAction()}
-    <button
-      type="button"
-      class="header-icon-button item-state tooltip tooltip-bottom"
-      class:text-primary={compareMode}
-      aria-label={compareMode ? 'Exit compare mode' : 'Compare runs'}
-      aria-pressed={compareMode}
-      data-tip={compareMode ? 'Exit compare mode' : 'Compare runs'}
-      disabled={sortedRuns.length === 0 && !compareMode}
-      onclick={toggleCompareMode}
-    >
-      <HugeiconsIcon
-        icon={GitCompareIcon}
-        size={16}
-        strokeWidth={1.5}
-        aria-hidden="true"
-      />
-    </button>
   {/snippet}
 
   {#snippet drawerControls()}
@@ -1911,6 +2220,28 @@
 
     {#if listRead.error && runs.length === 0}
       <p class="p-6 text-sm text-error" role="alert">{listRead.error}</p>
+    {:else if overviewMode}
+      <EvalDatasetOverview
+        runs={overviewRuns}
+        datasetScope={overviewDatasetScope}
+        overview={displayedOverview}
+        pending={overviewRead.pending}
+        error={overviewRead.error}
+        runColors={resolvedRunColors}
+        stagedRunIDs={activeStagedRunIDs}
+        selectedCaseKey={selectedOverviewCaseKey}
+        right={modeControls}
+        onSelectDataset={dataset => {
+          overviewDatasetOverride = dataset
+          selectedOverviewCaseKey = null
+          displayedCaseOutcomes = null
+          stagedRunIDs = []
+        }}
+        onToggleStageRun={toggleStageRun}
+        onInspectRun={runID => inspectRunFromOverview(runID)}
+        onSelectCase={caseKey => (selectedOverviewCaseKey = caseKey)}
+        onRetry={() => void loadOverviewData()}
+      />
     {:else if runDetailRead.error && !displayedRun}
       <p class="p-6 text-sm text-error" role="alert">{runDetailRead.error}</p>
     {:else if compareMode && effectiveRun}
@@ -1926,6 +2257,7 @@
         {compareErrors}
         {disabledDefaultColumnIDs}
         {enabledOptionalColumnIDs}
+        right={modeControls}
         onRetryCompareRun={retryCompareRun}
         onRemoveCompareRun={removeCompareRun}
         onRequestCaseSteps={requestCaseSteps}
@@ -1943,6 +2275,7 @@
         {hasActiveSearch}
         {disabledDefaultColumnIDs}
         {enabledOptionalColumnIDs}
+        right={modeControls}
         bind:selectedRowID={selectedTreeRowID}
         onRequestCaseSteps={requestCaseSteps}
         onExpandAllSteps={(runID, caseIDs) =>
@@ -1962,7 +2295,25 @@
   {/snippet}
 
   {#snippet detail()}
-    {#if compareMode}
+    {#if overviewMode}
+      <EvalOverviewDetails
+        selectedCaseKey={selectedOverviewCaseKey}
+        overviewCase={selectedOverviewCase}
+        caseOutcomes={resolvedCaseOutcomes}
+        loading={caseOutcomesRead.pending}
+        error={caseOutcomesRead.error}
+        currencyMode={overviewCurrencyMode}
+        runColors={resolvedRunColors}
+        {runDisplayNames}
+        onInspectOutcome={(runID, caseID) =>
+          inspectRunFromOverview(runID, caseID)}
+        onRetry={() => {
+          if (selectedOverviewCaseKey) {
+            void loadOverviewCaseOutcomes(selectedOverviewCaseKey)
+          }
+        }}
+      />
+    {:else if compareMode}
       {#if rawCompareSelection?.kind === 'detail' && rawCompareSelection.selection.kind === 'case'}
         <EvalDetails
           selection={compareDetailState?.resolution.kind === 'detail'
@@ -2023,21 +2374,6 @@
         onRetry={retryDetail}
       />
     {/if}
-  {/snippet}
-
-  {#snippet pageFooter()}
-    <SignalFooter
-      index={selectedIndex}
-      total={sortedRuns.length}
-      label="run"
-      onFirst={() => selectByIndex(0)}
-      onPrev={() => selectByIndex(selectedIndex - 1)}
-      onNext={() => selectByIndex(selectedIndex + 1)}
-      onLast={() => selectByIndex(sortedRuns.length - 1)}
-      onDelete={selectedRunID !== null
-        ? () => void deleteSelectedRun()
-        : undefined}
-    />
   {/snippet}
 </PageLayout>
 

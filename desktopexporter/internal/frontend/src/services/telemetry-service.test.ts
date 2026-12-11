@@ -291,6 +291,18 @@ describe('request cancellation', () => {
       (signal: AbortSignal) =>
         telemetryAPI.getEvalStep('run-1', 'step-1', signal),
     ],
+    [
+      'getEvalDatasetOverview',
+      (signal: AbortSignal) => telemetryAPI.getEvalDatasetOverview({}, signal),
+    ],
+    [
+      'getEvalDatasetCaseOutcomes',
+      (signal: AbortSignal) =>
+        telemetryAPI.getEvalDatasetCaseOutcomes(
+          { canonicalCaseKey: 'case-1' },
+          signal
+        ),
+    ],
   ] as const)('forwards cancellation through %s', async (method, invoke) => {
     const fetch = vi
       .fn()
@@ -508,6 +520,46 @@ describe('request parameters', () => {
       'getEvalStep',
       () => telemetryAPI.getEvalStep(undefined, 'step-1'),
       { stepID: 'step-1' },
+    ],
+    [
+      'getEvalDatasetOverview',
+      () =>
+        telemetryAPI.getEvalDatasetOverview({
+          datasets: ['orca-bench-rca'],
+          search: 'sonnet',
+          minRuns: 2,
+          caseLimit: 50,
+          caseSort: { field: 'passPowK', direction: 'asc' },
+        }),
+      {
+        startTime: null,
+        endTime: null,
+        query: {
+          id: 'eval-search',
+          type: 'text',
+          query: { fieldOperator: 'CONTAINS', value: 'sonnet' },
+        },
+        datasets: ['orca-bench-rca'],
+        minRuns: 2,
+        caseLimit: 50,
+        caseSort: { field: 'passPowK', direction: 'asc' },
+      },
+    ],
+    [
+      'getEvalDatasetCaseOutcomes',
+      () =>
+        telemetryAPI.getEvalDatasetCaseOutcomes({
+          datasets: ['orca-bench-rca'],
+          canonicalCaseKey: 'case-1',
+          limit: 20,
+        }),
+      {
+        startTime: null,
+        endTime: null,
+        datasets: ['orca-bench-rca'],
+        canonicalCaseKey: 'case-1',
+        limit: 20,
+      },
     ],
     [
       'deleteEvalRun',

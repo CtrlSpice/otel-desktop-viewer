@@ -100,6 +100,11 @@ export type EvalCase = {
   readonly results: readonly EvalResult[]
 }
 
+export type EvalMetricSource = 'stored' | 'computed' | 'none'
+
+export type EvalRepeatScope =
+  'summary' | 'single' | 'uniform' | 'partial' | 'none'
+
 export type EvalRunSummary = {
   readonly id: string
   readonly dataset: string
@@ -114,24 +119,124 @@ export type EvalRunSummary = {
   readonly startTime: bigint | null
   readonly endTime: bigint | null
   readonly duration: bigint | null
+  readonly storedDuration?: bigint | null
+  readonly computedDuration?: bigint | null
+  readonly durationSource?: EvalMetricSource
   readonly inputTokens: bigint | null
   readonly outputTokens: bigint | null
   readonly totalTokens: bigint | null
   readonly cost: number | null
+  readonly storedCost?: number | null
+  readonly computedCost?: number | null
+  readonly costSource?: EvalMetricSource
   readonly costCurrency: string | null
   readonly summaryGrades: readonly EvalGrade[]
   readonly caseCount: number
   readonly resultCount: number
   readonly repeatCount: number | null
+  readonly minRepeats?: number | null
+  readonly maxRepeats?: number | null
+  readonly repeatScope?: EvalRepeatScope
   readonly passedCount: number
   readonly failedCount: number
   readonly errorCount?: number
+  readonly gradedCaseCount?: number
+  readonly ungradedCaseCount?: number
+  readonly unrunCaseCount?: number
+  readonly gradedResultCount?: number
+  readonly ungradedResultCount?: number
+  readonly errorResultCount?: number
   readonly hasPassRule: boolean
   readonly hasError: boolean
   readonly passRate?: number | null
+  readonly passAt1?: number | null
+  readonly passPowK?: number | null
+  readonly passAtK?: number | null
   readonly toolCallCount: number
   readonly hasToolError: boolean
   readonly primaryMetric: EvalPrimaryMetric | null
+}
+
+export type EvalOverviewSummary = {
+  readonly runCount: number
+  readonly modelCount: number
+  readonly distinctCaseCount: number
+  readonly totalResultCount: number
+  readonly partialRepeatRunCount: number
+  readonly ungradedResultCount: number
+  readonly errorResultCount: number
+  readonly storedCostRunCount: number
+  readonly computedCostRunCount: number
+  readonly storedDurationRunCount: number
+  readonly computedDurationRunCount: number
+  readonly meanPassAt1: number | null
+  readonly meanPassPowK: number | null
+  readonly meanPassAtK: number | null
+  readonly medianRunCost: number | null
+  readonly costCurrency: string | null
+  readonly medianRunDuration: bigint | null
+}
+
+export type EvalOverviewCase = {
+  readonly canonicalCaseKey: string
+  readonly sourceCaseID: string | null
+  readonly caseName: string | null
+  readonly minOrdinal: number | null
+  readonly runCount: number
+  readonly evaluatedRunCount: number
+  readonly passedAllRuns: number
+  readonly passedAnyRuns: number
+  readonly failedAllRuns: number
+  readonly errorRuns: number
+  readonly totalTrials: number
+  readonly passedTrials: number
+  readonly failedTrials: number
+  readonly errorTrials: number
+  readonly ungradedTrials: number
+  readonly passAt1: number | null
+  readonly passPowK: number | null
+  readonly passAtK: number | null
+  readonly meanScore: number | null
+  readonly meanCost: number | null
+  readonly costCurrency: string | null
+  readonly meanDuration: bigint | null
+  readonly meanToolCalls: number | null
+}
+
+export type EvalDatasetOverview = {
+  readonly summary: EvalOverviewSummary
+  readonly cases: readonly EvalOverviewCase[]
+}
+
+export type EvalDatasetCaseOutcome = {
+  readonly runID: string
+  readonly runName: string
+  readonly model: string | null
+  readonly agent: string | null
+  readonly promptVariant: string | null
+  readonly caseID: string
+  readonly trialCount: number
+  readonly passedTrials: number
+  readonly failedTrials: number
+  readonly errorTrials: number
+  readonly ungradedTrials: number
+  readonly passedAll: boolean
+  readonly passedAny: boolean
+  readonly meanScore: number | null
+  readonly cost: number | null
+  readonly costCurrency: string | null
+  readonly duration: bigint | null
+  readonly toolCallCount: number
+  readonly firstErrorMessage: string | null
+}
+
+export type EvalDatasetCaseOutcomes = {
+  readonly canonicalCaseKey: string
+  readonly sourceCaseID: string | null
+  readonly caseName: string | null
+  readonly inputPreview: string | null
+  readonly metadata: AttributeValue | null
+  readonly outcomes: readonly EvalDatasetCaseOutcome[]
 }
 
 export type EvalRunDetail = EvalRunSummary & {
@@ -204,4 +309,25 @@ export type EvalListRunsOptions = {
   readonly sort?: EvalRunSort
   readonly startTime?: bigint | null
   readonly endTime?: bigint | null
+}
+
+export type EvalDatasetOverviewOptions = {
+  readonly datasets?: readonly string[]
+  readonly search?: string
+  readonly query?: QueryNode
+  readonly startTime?: bigint | null
+  readonly endTime?: bigint | null
+  readonly minRuns?: number
+  readonly caseLimit?: number
+  readonly caseSort?: EvalRunSort
+}
+
+export type EvalDatasetCaseOutcomesOptions = {
+  readonly datasets?: readonly string[]
+  readonly search?: string
+  readonly query?: QueryNode
+  readonly startTime?: bigint | null
+  readonly endTime?: bigint | null
+  readonly canonicalCaseKey: string
+  readonly limit?: number
 }

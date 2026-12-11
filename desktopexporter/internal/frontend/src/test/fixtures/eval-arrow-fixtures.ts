@@ -254,20 +254,38 @@ export type EvalSummarySeed = {
   startTime?: bigint | null
   endTime?: bigint | null
   duration?: bigint | null
+  storedDuration?: bigint | null
+  computedDuration?: bigint | null
+  durationSource?: 'stored' | 'computed' | 'none'
   inputTokens?: bigint | null
   outputTokens?: bigint | null
   totalTokens?: bigint | null
   totalCost?: number | null
+  storedCost?: number | null
+  computedCost?: number | null
+  costSource?: 'stored' | 'computed' | 'none'
   costCurrency?: string | null
   caseCount: number
   resultCount: number
   repeatCount?: number | null
+  minRepeats?: number | null
+  maxRepeats?: number | null
+  repeatScope?: 'summary' | 'single' | 'uniform' | 'partial' | 'none'
   passedCount: number
   failedCount: number
   errorCount?: number
+  gradedCaseCount?: number
+  ungradedCaseCount?: number
+  unrunCaseCount?: number
+  gradedResultCount?: number
+  ungradedResultCount?: number
+  errorResultCount?: number
   hasPassRule: boolean
   hasError: boolean
   passRate?: number | null
+  passAt1?: number | null
+  passPowK?: number | null
+  passAtK?: number | null
   primaryMetricName?: string | null
   primaryMetricMean?: number | null
   toolCallCount: number
@@ -454,6 +472,30 @@ export function evalRunSummariesTable(rows: readonly EvalSummarySeed[]): Table {
       rows.map(r => r.duration ?? null)
     ),
     hugeintCol(
+      'storedDuration',
+      rows.map(r =>
+        r.storedDuration !== undefined ? r.storedDuration : (r.duration ?? null)
+      )
+    ),
+    hugeintCol(
+      'computedDuration',
+      rows.map(r => r.computedDuration ?? null)
+    ),
+    col(
+      'durationSource',
+      rows.map(
+        r =>
+          r.durationSource ??
+          (r.storedDuration != null || r.duration != null
+            ? 'stored'
+            : r.computedDuration != null
+              ? 'computed'
+              : 'none')
+      ),
+      new Utf8(),
+      false
+    ),
+    hugeintCol(
       'inputTokens',
       rows.map(r => r.inputTokens ?? null)
     ),
@@ -469,6 +511,32 @@ export function evalRunSummariesTable(rows: readonly EvalSummarySeed[]): Table {
       'totalCost',
       rows.map(r => r.totalCost ?? null),
       new Float64()
+    ),
+    col(
+      'storedCost',
+      rows.map(r =>
+        r.storedCost !== undefined ? r.storedCost : (r.totalCost ?? null)
+      ),
+      new Float64()
+    ),
+    col(
+      'computedCost',
+      rows.map(r => r.computedCost ?? null),
+      new Float64()
+    ),
+    col(
+      'costSource',
+      rows.map(
+        r =>
+          r.costSource ??
+          (r.storedCost != null || r.totalCost != null
+            ? 'stored'
+            : r.computedCost != null
+              ? 'computed'
+              : 'none')
+      ),
+      new Utf8(),
+      false
     ),
     col(
       'costCurrency',
@@ -497,6 +565,46 @@ export function evalRunSummariesTable(rows: readonly EvalSummarySeed[]): Table {
       new Int64()
     ),
     col(
+      'minRepeats',
+      rows.map(r => {
+        const value =
+          r.minRepeats !== undefined
+            ? r.minRepeats
+            : (r.repeatCount ??
+              (r.caseCount > 0 && r.resultCount > 0 ? 1 : null))
+        return value !== null ? BigInt(value) : null
+      }),
+      new Int64()
+    ),
+    col(
+      'maxRepeats',
+      rows.map(r => {
+        const value =
+          r.maxRepeats !== undefined
+            ? r.maxRepeats
+            : (r.repeatCount ??
+              (r.caseCount > 0 && r.resultCount > 0 ? 1 : null))
+        return value !== null ? BigInt(value) : null
+      }),
+      new Int64()
+    ),
+    col(
+      'repeatScope',
+      rows.map(
+        r =>
+          r.repeatScope ??
+          (r.caseCount === 0 && r.hasPassRule
+            ? 'summary'
+            : r.caseCount === 0 || r.resultCount === 0
+              ? 'none'
+              : (r.repeatCount ?? 1) > 1
+                ? 'uniform'
+                : 'single')
+      ),
+      new Utf8(),
+      false
+    ),
+    col(
       'passedCount',
       rows.map(r => BigInt(r.passedCount)),
       new Int64(),
@@ -515,6 +623,47 @@ export function evalRunSummariesTable(rows: readonly EvalSummarySeed[]): Table {
       false
     ),
     col(
+      'gradedCaseCount',
+      rows.map(r => BigInt(r.gradedCaseCount ?? r.passedCount + r.failedCount)),
+      new Int64(),
+      false
+    ),
+    col(
+      'ungradedCaseCount',
+      rows.map(r =>
+        BigInt(
+          r.ungradedCaseCount ??
+            Math.max(0, r.caseCount - (r.passedCount + r.failedCount))
+        )
+      ),
+      new Int64(),
+      false
+    ),
+    col(
+      'unrunCaseCount',
+      rows.map(r => BigInt(r.unrunCaseCount ?? 0)),
+      new Int64(),
+      false
+    ),
+    col(
+      'gradedResultCount',
+      rows.map(r => BigInt(r.gradedResultCount ?? r.resultCount)),
+      new Int64(),
+      false
+    ),
+    col(
+      'ungradedResultCount',
+      rows.map(r => BigInt(r.ungradedResultCount ?? 0)),
+      new Int64(),
+      false
+    ),
+    col(
+      'errorResultCount',
+      rows.map(r => BigInt(r.errorResultCount ?? r.errorCount ?? 0)),
+      new Int64(),
+      false
+    ),
+    col(
       'hasPassRule',
       rows.map(r => r.hasPassRule),
       new Bool(),
@@ -529,6 +678,27 @@ export function evalRunSummariesTable(rows: readonly EvalSummarySeed[]): Table {
     col(
       'passRate',
       rows.map(r => r.passRate ?? null),
+      new Float64()
+    ),
+    col(
+      'passAt1',
+      rows.map(r =>
+        r.passAt1 !== undefined ? r.passAt1 : (r.passRate ?? null)
+      ),
+      new Float64()
+    ),
+    col(
+      'passPowK',
+      rows.map(r =>
+        r.passPowK !== undefined ? r.passPowK : (r.passRate ?? null)
+      ),
+      new Float64()
+    ),
+    col(
+      'passAtK',
+      rows.map(r =>
+        r.passAtK !== undefined ? r.passAtK : (r.passRate ?? null)
+      ),
       new Float64()
     ),
     col(
@@ -1751,6 +1921,427 @@ export function evalStepDetailTable(seed: {
     buildVariantFieldAndData('input', [seed.input ?? null]),
     buildVariantFieldAndData('output', [seed.output ?? null]),
     buildVariantFieldAndData('extras', [seed.extras ?? null]),
+  ]
+  const schema = new Schema(cols.map(c => c.field))
+  const batchData = makeData({
+    type: new Struct(schema.fields),
+    length: 1,
+    children: cols.map(c => c.data),
+  })
+  return new Table(new RecordBatch(schema, batchData))
+}
+
+export type EvalOverviewSummarySeed = {
+  runCount: number
+  modelCount?: number
+  distinctCaseCount?: number
+  totalResultCount?: number
+  partialRepeatRunCount?: number
+  ungradedResultCount?: number
+  errorResultCount?: number
+  storedCostRunCount?: number
+  computedCostRunCount?: number
+  storedDurationRunCount?: number
+  computedDurationRunCount?: number
+  meanPassAt1?: number | null
+  meanPassPowK?: number | null
+  meanPassAtK?: number | null
+  medianRunCost?: number | null
+  costCurrency?: string | null
+  medianRunDuration?: bigint | null
+}
+
+export type EvalOverviewCaseSeed = {
+  canonicalCaseKey: string
+  sourceCaseID?: string | null
+  caseName?: string | null
+  minOrdinal?: number | null
+  runCount: number
+  evaluatedRunCount?: number
+  passedAllRuns?: number
+  passedAnyRuns?: number
+  failedAllRuns?: number
+  errorRuns?: number
+  totalTrials?: number
+  passedTrials?: number
+  failedTrials?: number
+  errorTrials?: number
+  ungradedTrials?: number
+  passAt1?: number | null
+  passPowK?: number | null
+  passAtK?: number | null
+  meanScore?: number | null
+  meanCost?: number | null
+  costCurrency?: string | null
+  meanDuration?: bigint | null
+  meanToolCalls?: number | null
+}
+
+export type EvalDatasetOverviewSeed = {
+  summary: EvalOverviewSummarySeed
+  cases: readonly EvalOverviewCaseSeed[]
+}
+
+export function evalDatasetOverviewTable(seed: EvalDatasetOverviewSeed): Table {
+  const s = seed.summary
+  const summaryCol = singleRowStruct('summary', [
+    col('runCount', [BigInt(s.runCount)], new Int64(), false),
+    col('modelCount', [BigInt(s.modelCount ?? 0)], new Int64(), false),
+    col(
+      'distinctCaseCount',
+      [BigInt(s.distinctCaseCount ?? seed.cases.length)],
+      new Int64(),
+      false
+    ),
+    col(
+      'totalResultCount',
+      [BigInt(s.totalResultCount ?? 0)],
+      new Int64(),
+      false
+    ),
+    col(
+      'partialRepeatRunCount',
+      [BigInt(s.partialRepeatRunCount ?? 0)],
+      new Int64(),
+      false
+    ),
+    col(
+      'ungradedResultCount',
+      [BigInt(s.ungradedResultCount ?? 0)],
+      new Int64(),
+      false
+    ),
+    col(
+      'errorResultCount',
+      [BigInt(s.errorResultCount ?? 0)],
+      new Int64(),
+      false
+    ),
+    col(
+      'storedCostRunCount',
+      [BigInt(s.storedCostRunCount ?? 0)],
+      new Int64(),
+      false
+    ),
+    col(
+      'computedCostRunCount',
+      [BigInt(s.computedCostRunCount ?? 0)],
+      new Int64(),
+      false
+    ),
+    col(
+      'storedDurationRunCount',
+      [BigInt(s.storedDurationRunCount ?? 0)],
+      new Int64(),
+      false
+    ),
+    col(
+      'computedDurationRunCount',
+      [BigInt(s.computedDurationRunCount ?? 0)],
+      new Int64(),
+      false
+    ),
+    col('meanPassAt1', [s.meanPassAt1 ?? null], new Float64()),
+    col('meanPassPowK', [s.meanPassPowK ?? null], new Float64()),
+    col('meanPassAtK', [s.meanPassAtK ?? null], new Float64()),
+    col('medianRunCost', [s.medianRunCost ?? null], new Float64()),
+    col('costCurrency', [s.costCurrency ?? null], new Utf8()),
+    hugeintCol('medianRunDuration', [s.medianRunDuration ?? null]),
+  ])
+
+  const cases = seed.cases
+  const casesCol = structListFromColumns('cases', cases.length, [
+    col(
+      'canonicalCaseKey',
+      cases.map(c => c.canonicalCaseKey),
+      new Utf8(),
+      false
+    ),
+    col(
+      'sourceCaseID',
+      cases.map(c => c.sourceCaseID ?? null),
+      new Utf8()
+    ),
+    col(
+      'caseName',
+      cases.map(c => c.caseName ?? null),
+      new Utf8()
+    ),
+    col(
+      'minOrdinal',
+      cases.map(c =>
+        c.minOrdinal !== undefined && c.minOrdinal !== null
+          ? BigInt(c.minOrdinal)
+          : null
+      ),
+      new Int64()
+    ),
+    col(
+      'runCount',
+      cases.map(c => BigInt(c.runCount)),
+      new Int64(),
+      false
+    ),
+    col(
+      'evaluatedRunCount',
+      cases.map(c => BigInt(c.evaluatedRunCount ?? c.runCount)),
+      new Int64(),
+      false
+    ),
+    col(
+      'passedAllRuns',
+      cases.map(c => BigInt(c.passedAllRuns ?? 0)),
+      new Int64(),
+      false
+    ),
+    col(
+      'passedAnyRuns',
+      cases.map(c => BigInt(c.passedAnyRuns ?? 0)),
+      new Int64(),
+      false
+    ),
+    col(
+      'failedAllRuns',
+      cases.map(c => BigInt(c.failedAllRuns ?? 0)),
+      new Int64(),
+      false
+    ),
+    col(
+      'errorRuns',
+      cases.map(c => BigInt(c.errorRuns ?? 0)),
+      new Int64(),
+      false
+    ),
+    col(
+      'totalTrials',
+      cases.map(c => BigInt(c.totalTrials ?? c.runCount)),
+      new Int64(),
+      false
+    ),
+    col(
+      'passedTrials',
+      cases.map(c => BigInt(c.passedTrials ?? 0)),
+      new Int64(),
+      false
+    ),
+    col(
+      'failedTrials',
+      cases.map(c => BigInt(c.failedTrials ?? 0)),
+      new Int64(),
+      false
+    ),
+    col(
+      'errorTrials',
+      cases.map(c => BigInt(c.errorTrials ?? 0)),
+      new Int64(),
+      false
+    ),
+    col(
+      'ungradedTrials',
+      cases.map(c => BigInt(c.ungradedTrials ?? 0)),
+      new Int64(),
+      false
+    ),
+    col(
+      'passAt1',
+      cases.map(c => c.passAt1 ?? null),
+      new Float64()
+    ),
+    col(
+      'passPowK',
+      cases.map(c => c.passPowK ?? null),
+      new Float64()
+    ),
+    col(
+      'passAtK',
+      cases.map(c => c.passAtK ?? null),
+      new Float64()
+    ),
+    col(
+      'meanScore',
+      cases.map(c => c.meanScore ?? null),
+      new Float64()
+    ),
+    col(
+      'meanCost',
+      cases.map(c => c.meanCost ?? null),
+      new Float64()
+    ),
+    col(
+      'costCurrency',
+      cases.map(c => c.costCurrency ?? null),
+      new Utf8()
+    ),
+    hugeintCol(
+      'meanDuration',
+      cases.map(c => c.meanDuration ?? null)
+    ),
+    col(
+      'meanToolCalls',
+      cases.map(c => c.meanToolCalls ?? null),
+      new Float64()
+    ),
+  ])
+
+  const schema = new Schema([summaryCol.field, casesCol.field])
+  const batchData = makeData({
+    type: new Struct(schema.fields),
+    length: 1,
+    children: [summaryCol.data, casesCol.data],
+  })
+  return new Table(new RecordBatch(schema, batchData))
+}
+
+export type EvalDatasetCaseOutcomeSeed = {
+  runID: string
+  runName: string
+  model?: string | null
+  agent?: string | null
+  promptVariant?: string | null
+  caseID: string
+  trialCount: number
+  passedTrials?: number
+  failedTrials?: number
+  errorTrials?: number
+  ungradedTrials?: number
+  passedAll?: boolean
+  passedAny?: boolean
+  meanScore?: number | null
+  cost?: number | null
+  costCurrency?: string | null
+  duration?: bigint | null
+  toolCallCount?: number
+  firstErrorMessage?: string | null
+}
+
+export type EvalDatasetCaseOutcomesSeed = {
+  canonicalCaseKey: string
+  sourceCaseID?: string | null
+  caseName?: string | null
+  inputPreview?: string | null
+  metadata?: AttributeFixture | null
+  outcomes: readonly EvalDatasetCaseOutcomeSeed[]
+}
+
+export function evalDatasetCaseOutcomesTable(
+  seed: EvalDatasetCaseOutcomesSeed
+): Table {
+  const outcomes = seed.outcomes
+  const outcomesCol = structListFromColumns('outcomes', outcomes.length, [
+    col(
+      'runID',
+      outcomes.map(o => o.runID),
+      new Utf8(),
+      false
+    ),
+    col(
+      'runName',
+      outcomes.map(o => o.runName),
+      new Utf8(),
+      false
+    ),
+    col(
+      'model',
+      outcomes.map(o => o.model ?? null),
+      new Utf8()
+    ),
+    col(
+      'agent',
+      outcomes.map(o => o.agent ?? null),
+      new Utf8()
+    ),
+    col(
+      'promptVariant',
+      outcomes.map(o => o.promptVariant ?? null),
+      new Utf8()
+    ),
+    col(
+      'caseID',
+      outcomes.map(o => o.caseID),
+      new Utf8(),
+      false
+    ),
+    col(
+      'trialCount',
+      outcomes.map(o => BigInt(o.trialCount)),
+      new Int64(),
+      false
+    ),
+    col(
+      'passedTrials',
+      outcomes.map(o => BigInt(o.passedTrials ?? 0)),
+      new Int64(),
+      false
+    ),
+    col(
+      'failedTrials',
+      outcomes.map(o => BigInt(o.failedTrials ?? 0)),
+      new Int64(),
+      false
+    ),
+    col(
+      'errorTrials',
+      outcomes.map(o => BigInt(o.errorTrials ?? 0)),
+      new Int64(),
+      false
+    ),
+    col(
+      'ungradedTrials',
+      outcomes.map(o => BigInt(o.ungradedTrials ?? 0)),
+      new Int64(),
+      false
+    ),
+    col(
+      'passedAll',
+      outcomes.map(o => o.passedAll ?? false),
+      new Bool(),
+      false
+    ),
+    col(
+      'passedAny',
+      outcomes.map(o => o.passedAny ?? false),
+      new Bool(),
+      false
+    ),
+    col(
+      'meanScore',
+      outcomes.map(o => o.meanScore ?? null),
+      new Float64()
+    ),
+    col(
+      'cost',
+      outcomes.map(o => o.cost ?? null),
+      new Float64()
+    ),
+    col(
+      'costCurrency',
+      outcomes.map(o => o.costCurrency ?? null),
+      new Utf8()
+    ),
+    hugeintCol(
+      'duration',
+      outcomes.map(o => o.duration ?? null)
+    ),
+    col(
+      'toolCallCount',
+      outcomes.map(o => BigInt(o.toolCallCount ?? 0)),
+      new Int64(),
+      false
+    ),
+    col(
+      'firstErrorMessage',
+      outcomes.map(o => o.firstErrorMessage ?? null),
+      new Utf8()
+    ),
+  ])
+
+  const cols = [
+    col('canonicalCaseKey', [seed.canonicalCaseKey], new Utf8(), false),
+    col('sourceCaseID', [seed.sourceCaseID ?? null], new Utf8()),
+    col('caseName', [seed.caseName ?? null], new Utf8()),
+    col('inputPreview', [seed.inputPreview ?? null], new Utf8()),
+    buildVariantFieldAndData('metadata', [seed.metadata ?? null]),
+    outcomesCol,
   ]
   const schema = new Schema(cols.map(c => c.field))
   const batchData = makeData({

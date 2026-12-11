@@ -1,6 +1,10 @@
 import type { FieldDefinition, QueryNode } from '@/search/model'
 import type {
   EvalCaseDetail,
+  EvalDatasetCaseOutcomes,
+  EvalDatasetCaseOutcomesOptions,
+  EvalDatasetOverview,
+  EvalDatasetOverviewOptions,
   EvalListRunsOptions,
   EvalRunDetail,
   EvalRunSummary,
@@ -11,6 +15,8 @@ import { isReply } from '@/services/files/json-file'
 import {
   evalAttributeDefinitions,
   evalCaseDetail,
+  evalDatasetCaseOutcomes,
+  evalDatasetOverview,
   evalRunSummaries,
   evalRunView,
   evalStepDetail,
@@ -123,6 +129,61 @@ export const evalAPI = {
     evalStepDetail(
       await callArrow('getEvalStep', named({ stepID, runID }), signal)
     ),
+
+  getEvalDatasetOverview: async (
+    options: EvalDatasetOverviewOptions = {},
+    signal?: AbortSignal
+  ): Promise<EvalDatasetOverview> => {
+    const startTime =
+      options.startTime !== undefined
+        ? serializeNanoseconds(options.startTime)
+        : null
+    const endTime =
+      options.endTime !== undefined
+        ? serializeNanoseconds(options.endTime)
+        : null
+    const frame = await callArrow(
+      'getEvalDatasetOverview',
+      named({
+        startTime,
+        endTime,
+        query: buildSearchQuery(options),
+        datasets: normalizeDatasets(options.datasets),
+        minRuns: options.minRuns,
+        caseLimit: options.caseLimit,
+        caseSort: options.caseSort,
+      }),
+      signal
+    )
+    return evalDatasetOverview(frame)
+  },
+
+  getEvalDatasetCaseOutcomes: async (
+    options: EvalDatasetCaseOutcomesOptions,
+    signal?: AbortSignal
+  ): Promise<EvalDatasetCaseOutcomes> => {
+    const startTime =
+      options.startTime !== undefined
+        ? serializeNanoseconds(options.startTime)
+        : null
+    const endTime =
+      options.endTime !== undefined
+        ? serializeNanoseconds(options.endTime)
+        : null
+    const frame = await callArrow(
+      'getEvalDatasetCaseOutcomes',
+      named({
+        startTime,
+        endTime,
+        query: buildSearchQuery(options),
+        datasets: normalizeDatasets(options.datasets),
+        canonicalCaseKey: options.canonicalCaseKey,
+        limit: options.limit,
+      }),
+      signal
+    )
+    return evalDatasetCaseOutcomes(frame)
+  },
 
   deleteEvalRun: async (
     runID: string,

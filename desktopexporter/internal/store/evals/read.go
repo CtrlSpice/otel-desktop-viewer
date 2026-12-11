@@ -126,34 +126,54 @@ type CaseDetail struct {
 
 // RunSummary describes one Run card in the Evals left drawer.
 type RunSummary struct {
-	ID                string         `json:"id"`
-	Dataset           string         `json:"dataset"`
-	Name              string         `json:"name"`
-	Source            string         `json:"source"`
-	SourceEvalID      *string        `json:"sourceEvalID"`
-	Model             *string        `json:"model"`
-	Agent             *string        `json:"agent"`
-	PromptVariant     *string        `json:"promptVariant"`
-	ObservedTimestamp string         `json:"observedTimestamp"`
-	StartTime         *string        `json:"startTime"`
-	EndTime           *string        `json:"endTime"`
-	Duration          *string        `json:"duration"`
-	InputTokens       *string        `json:"inputTokens"`
-	OutputTokens      *string        `json:"outputTokens"`
-	TotalTokens       *string        `json:"totalTokens"`
-	Cost              *float64       `json:"cost"`
-	CostCurrency      *string        `json:"costCurrency"`
-	SummaryGrades     []GradeDetail  `json:"summaryGrades"`
-	CaseCount         int            `json:"caseCount"`
-	ResultCount       int            `json:"resultCount"`
-	RepeatCount       *int           `json:"repeatCount"`
-	PassedCount       int            `json:"passedCount"`
-	FailedCount       int            `json:"failedCount"`
-	HasPassRule       bool           `json:"hasPassRule"`
-	HasError          bool           `json:"hasError"`
-	ToolCallCount     int            `json:"toolCallCount"`
-	HasToolError      bool           `json:"hasToolError"`
-	PrimaryMetric     *PrimaryMetric `json:"primaryMetric"`
+	ID                  string         `json:"id"`
+	Dataset             string         `json:"dataset"`
+	Name                string         `json:"name"`
+	Source              string         `json:"source"`
+	SourceEvalID        *string        `json:"sourceEvalID"`
+	Model               *string        `json:"model"`
+	Agent               *string        `json:"agent"`
+	PromptVariant       *string        `json:"promptVariant"`
+	ObservedTimestamp   string         `json:"observedTimestamp"`
+	StartTime           *string        `json:"startTime"`
+	EndTime             *string        `json:"endTime"`
+	Duration            *string        `json:"duration"`
+	StoredDuration      *string        `json:"storedDuration"`
+	ComputedDuration    *string        `json:"computedDuration"`
+	DurationSource      string         `json:"durationSource"`
+	InputTokens         *string        `json:"inputTokens"`
+	OutputTokens        *string        `json:"outputTokens"`
+	TotalTokens         *string        `json:"totalTokens"`
+	Cost                *float64       `json:"cost"`
+	StoredCost          *float64       `json:"storedCost"`
+	ComputedCost        *float64       `json:"computedCost"`
+	CostSource          string         `json:"costSource"`
+	CostCurrency        *string        `json:"costCurrency"`
+	SummaryGrades       []GradeDetail  `json:"summaryGrades"`
+	CaseCount           int            `json:"caseCount"`
+	ResultCount         int            `json:"resultCount"`
+	RepeatCount         *int           `json:"repeatCount"`
+	MinRepeats          *int           `json:"minRepeats"`
+	MaxRepeats          *int           `json:"maxRepeats"`
+	RepeatScope         string         `json:"repeatScope"`
+	PassedCount         int            `json:"passedCount"`
+	FailedCount         int            `json:"failedCount"`
+	ErrorCount          int            `json:"errorCount"`
+	GradedCaseCount     int            `json:"gradedCaseCount"`
+	UngradedCaseCount   int            `json:"ungradedCaseCount"`
+	UnrunCaseCount      int            `json:"unrunCaseCount"`
+	GradedResultCount   int            `json:"gradedResultCount"`
+	UngradedResultCount int            `json:"ungradedResultCount"`
+	ErrorResultCount    int            `json:"errorResultCount"`
+	HasPassRule         bool           `json:"hasPassRule"`
+	HasError            bool           `json:"hasError"`
+	PassRate            *float64       `json:"passRate"`
+	PassAt1             *float64       `json:"passAt1"`
+	PassPowK            *float64       `json:"passPowK"`
+	PassAtK             *float64       `json:"passAtK"`
+	ToolCallCount       int            `json:"toolCallCount"`
+	HasToolError        bool           `json:"hasToolError"`
+	PrimaryMetric       *PrimaryMetric `json:"primaryMetric"`
 }
 
 // RunDetail describes a single Run header together with its ordered Test cases,
@@ -459,6 +479,9 @@ result_rollups as (
 result_totals as (
     select experiment_id,
            count(*) as result_count,
+           count(*) filter (where effective_passed is not null and not is_error) as graded_result_count,
+           count(*) filter (where effective_passed is null and not is_error) as ungraded_result_count,
+           count(*) filter (where is_error) as error_result_count,
            coalesce(bool_or(is_error), false) as any_result_error,
            coalesce(bool_or(effective_passed is not null), false) as any_result_pass_rule,
            min(start_time) as min_start_time,
@@ -480,6 +503,8 @@ case_rollups as (
            coalesce(bool_or(rr.is_error), false) as case_has_error,
            count(*) filter (where rr.effective_passed is true and not rr.is_error) as res_passed_count,
            count(*) filter (where rr.effective_passed is false or rr.is_error) as res_failed_count,
+           count(*) filter (where rr.is_error) as res_error_count,
+           count(*) filter (where rr.result_id is not null and rr.effective_passed is null and not rr.is_error) as res_ungraded_count,
            avg(rr.primary_score) as case_mean_score
     from eval_cases c
     left join result_rollups rr
@@ -490,10 +515,18 @@ case_rollups as (
 case_totals as (
     select experiment_id,
            count(*) as case_count,
-           min(res_count) as min_repeats,
-           max(res_count) as max_repeats,
-           count(*) filter (where res_count > 0 and res_passed_count = res_count and not case_has_error) as passed_cases,
+           count(*) filter (where res_count = 0) as unrun_cases,
+           count(*) filter (where res_count > 0 and (res_passed_count + res_failed_count) > 0) as evaluated_case_count,
+           count(*) filter (where res_count > 0 and (res_passed_count + res_failed_count) = 0) as ungraded_cases,
+           min(res_count) filter (where res_count > 0) as min_repeats,
+           max(res_count) filter (where res_count > 0) as max_repeats,
+           count(*) filter (where res_count > 0 and res_passed_count = res_count and res_error_count = 0) as passed_cases,
+           count(*) filter (where res_count > 0 and res_passed_count >= 1) as passed_any_cases,
            count(*) filter (where res_count > 0 and res_passed_count = 0 and res_failed_count > 0) as failed_cases,
+           count(*) filter (where case_has_error) as error_cases,
+           avg(case when res_count > 0 and (res_passed_count + res_failed_count) > 0
+                    then res_passed_count::double / res_count::double
+                    else null::double end) as pass_at_1_mean,
            avg(case_mean_score) as mean_primary_score
     from case_rollups
     group by experiment_id
@@ -509,85 +542,186 @@ step_totals as (
     from eval_step_rows
     where experiment_id in (select id from target_experiments)
     group by experiment_id
+),
+assembled as (
+    select te.id,
+           te.evaluation,
+           te.name,
+           te.source,
+           te.source_eval_id,
+           te.model,
+           te.agent,
+           te.prompt_variant,
+           te.observed_timestamp,
+           coalesce(te.start_time, rt.min_start_time) as start_time,
+           coalesce(te.end_time, rt.max_end_time) as end_time,
+           coalesce(te.start_time, rt.min_start_time, te.observed_timestamp) as effective_time,
+           case
+               when te.duration is not null then te.duration::hugeint
+               else rt.sum_duration
+           end as duration,
+           te.duration::hugeint as stored_duration,
+           rt.sum_duration as computed_duration,
+           case
+               when te.duration is not null then 'stored'
+               when rt.sum_duration is not null then 'computed'
+               else 'none'
+           end as duration_source,
+           case
+               when te.input_tokens is not null then te.input_tokens::hugeint
+               else rt.sum_input_tokens
+           end as input_tokens,
+           case
+               when te.output_tokens is not null then te.output_tokens::hugeint
+               else rt.sum_output_tokens
+           end as output_tokens,
+           case
+               when te.total_tokens is not null then te.total_tokens::hugeint
+               when te.input_tokens is not null or te.output_tokens is not null
+                   then coalesce(te.input_tokens::hugeint, 0::hugeint) + coalesce(te.output_tokens::hugeint, 0::hugeint)
+               else rt.sum_total_tokens
+           end as total_tokens,
+           case
+               when te.cost is not null then te.cost
+               when coalesce(rt.currency_count, 0) <= 1 then rt.sum_cost
+               else null::double
+           end as total_cost,
+           te.cost as stored_cost,
+           case when coalesce(rt.currency_count, 0) <= 1 then rt.sum_cost else null::double end as computed_cost,
+           case
+               when te.cost is not null then 'stored'
+               when coalesce(rt.currency_count, 0) <= 1 and rt.sum_cost is not null then 'computed'
+               else 'none'
+           end as cost_source,
+           coalesce(nullif(trim(te.cost_currency), ''), rt.single_currency) as cost_currency,
+           coalesce(ct.case_count, 0)::bigint as case_count,
+           coalesce(rt.result_count, 0)::bigint as result_count,
+           case
+               when coalesce(ct.case_count, 0) > 0 and coalesce(ct.unrun_cases, 0) = 0 and ct.min_repeats = ct.max_repeats and ct.min_repeats > 1
+                   then ct.min_repeats
+               else null
+           end as repeat_count,
+           ct.min_repeats as min_repeats,
+           ct.max_repeats as max_repeats,
+           coalesce(ct.evaluated_case_count, 0)::bigint as graded_case_count,
+           coalesce(ct.ungraded_cases, 0)::bigint as ungraded_case_count,
+           coalesce(ct.unrun_cases, 0)::bigint as unrun_case_count,
+           coalesce(rt.graded_result_count, 0)::bigint as graded_result_count,
+           coalesce(rt.ungraded_result_count, 0)::bigint as ungraded_result_count,
+           coalesce(rt.error_result_count, 0)::bigint as error_result_count,
+           case
+               when coalesce(ct.case_count, 0) > 0 then coalesce(ct.passed_cases, 0)::bigint
+               when psg.first_passed is true then 1::bigint
+               else 0::bigint
+           end as passed_count,
+           coalesce(ct.passed_any_cases, 0)::bigint as passed_any_cases,
+           case
+               when coalesce(ct.case_count, 0) > 0 then coalesce(ct.failed_cases, 0)::bigint
+               when psg.first_passed is false then 1::bigint
+               else 0::bigint
+           end as failed_count,
+           case
+               when coalesce(ct.case_count, 0) > 0 then coalesce(ct.error_cases, 0)::bigint
+               else 0::bigint
+           end as error_count,
+           case
+               when coalesce(ct.case_count, 0) > 0
+                   then coalesce(rt.any_result_pass_rule, false) or coalesce(prg.any_grade_passed_rule, false)
+               else coalesce(psg.any_summary_passed_rule, false)
+           end as has_pass_rule,
+           coalesce(rt.any_result_error, false) as has_error,
+           ct.pass_at_1_mean as pass_at_1_mean,
+           coalesce(st.tool_call_count, 0)::bigint as tool_call_count,
+           coalesce(st.has_tool_error, false) as has_tool_error,
+           coalesce(prg.metric_name, psg.metric_name) as primary_metric_name,
+           case
+               when prg.metric_name is not null then ct.mean_primary_score
+               else psg.first_score
+           end as primary_metric_mean,
+           psg.first_passed as summary_first_passed
+    from target_experiments te
+    left join result_totals rt on rt.experiment_id = te.id
+    left join case_totals ct on ct.experiment_id = te.id
+    left join primary_result_grader prg on prg.experiment_id = te.id
+    left join primary_summary_grader psg on psg.experiment_id = te.id
+    left join step_totals st on st.experiment_id = te.id
 )
-select te.id::varchar,
-       te.evaluation,
-       te.name,
-       te.source,
-       te.source_eval_id,
-       te.model,
-       te.agent,
-       te.prompt_variant,
-       te.observed_timestamp::varchar,
-       coalesce(te.start_time, rt.min_start_time)::varchar,
-       coalesce(te.end_time, rt.max_end_time)::varchar,
+select id::varchar,
+       evaluation,
+       name,
+       source,
+       source_eval_id,
+       model,
+       agent,
+       prompt_variant,
+       observed_timestamp::varchar,
+       start_time::varchar,
+       end_time::varchar,
+       duration::varchar,
+       stored_duration::varchar,
+       computed_duration::varchar,
+       duration_source,
+       input_tokens::varchar,
+       output_tokens::varchar,
+       total_tokens::varchar,
+       total_cost,
+       stored_cost,
+       computed_cost,
+       cost_source,
+       cost_currency,
+       case_count,
+       result_count,
+       repeat_count,
+       min_repeats,
+       max_repeats,
        case
-           when te.duration is not null then te.duration::varchar
-           when rt.sum_duration is not null then rt.sum_duration::varchar
-           else null
-       end,
+           when case_count = 0 and has_pass_rule then 'summary'
+           when case_count = 0 or result_count = 0 then 'none'
+           when unrun_case_count > 0 and coalesce(max_repeats, 0) > 1 then 'partial'
+           when min_repeats = 1 and max_repeats = 1 then 'single'
+           when min_repeats = max_repeats and min_repeats > 1 then 'uniform'
+           when min_repeats <> max_repeats then 'partial'
+           else 'none'
+       end as repeat_scope,
+       passed_count,
+       failed_count,
+       error_count,
+       graded_case_count,
+       ungraded_case_count,
+       unrun_case_count,
+       graded_result_count,
+       ungraded_result_count,
+       error_result_count,
+       has_pass_rule,
+       has_error,
        case
-           when te.input_tokens is not null then te.input_tokens::varchar
-           when rt.sum_input_tokens is not null then rt.sum_input_tokens::varchar
-           else null
-       end,
+           when has_pass_rule and case_count > 0 then passed_count::double / case_count::double
+           when has_pass_rule and case_count = 0 then case when summary_first_passed is true then 1.0::double else 0.0::double end
+           else null::double
+       end as pass_rate,
        case
-           when te.output_tokens is not null then te.output_tokens::varchar
-           when rt.sum_output_tokens is not null then rt.sum_output_tokens::varchar
-           else null
-       end,
+           when has_pass_rule and graded_case_count > 0 then pass_at_1_mean
+           when has_pass_rule and case_count = 0 then case when summary_first_passed is true then 1.0::double else 0.0::double end
+           else null::double
+       end as pass_at_1,
        case
-           when te.total_tokens is not null then te.total_tokens::varchar
-           when te.input_tokens is not null or te.output_tokens is not null
-               then (coalesce(te.input_tokens::hugeint, 0::hugeint) + coalesce(te.output_tokens::hugeint, 0::hugeint))::varchar
-           when rt.sum_total_tokens is not null then rt.sum_total_tokens::varchar
-           else null
-       end,
+           when has_pass_rule and graded_case_count > 0 then passed_count::double / graded_case_count::double
+           when has_pass_rule and case_count = 0 then case when summary_first_passed is true then 1.0::double else 0.0::double end
+           else null::double
+       end as pass_pow_k,
        case
-           when te.cost is not null then te.cost
-           when coalesce(rt.currency_count, 0) <= 1 then rt.sum_cost
-           else null
-       end,
-       coalesce(nullif(trim(te.cost_currency), ''), rt.single_currency),
-       coalesce(ct.case_count, 0),
-       coalesce(rt.result_count, 0),
-       case
-           when coalesce(ct.case_count, 0) > 0 and ct.min_repeats = ct.max_repeats and ct.min_repeats > 1
-               then ct.min_repeats
-           else null
-       end,
-       case
-           when coalesce(ct.case_count, 0) > 0 then coalesce(ct.passed_cases, 0)
-           when psg.first_passed is true then 1
-           else 0
-       end,
-       case
-           when coalesce(ct.case_count, 0) > 0 then coalesce(ct.failed_cases, 0)
-           when psg.first_passed is false then 1
-           else 0
-       end,
-       case
-           when coalesce(ct.case_count, 0) > 0
-               then coalesce(rt.any_result_pass_rule, false) or coalesce(prg.any_grade_passed_rule, false)
-           else coalesce(psg.any_summary_passed_rule, false)
-       end,
-       coalesce(rt.any_result_error, false),
-       coalesce(st.tool_call_count, 0),
-       coalesce(st.has_tool_error, false),
-       coalesce(prg.metric_name, psg.metric_name),
-       case
-           when prg.metric_name is not null then ct.mean_primary_score
-           else psg.first_score
-       end
-from target_experiments te
-left join result_totals rt on rt.experiment_id = te.id
-left join case_totals ct on ct.experiment_id = te.id
-left join primary_result_grader prg on prg.experiment_id = te.id
-left join primary_summary_grader psg on psg.experiment_id = te.id
-left join step_totals st on st.experiment_id = te.id
-order by coalesce(te.start_time, rt.min_start_time, te.observed_timestamp) desc,
-         te.observed_timestamp desc,
-         te.id::varchar asc`
+           when has_pass_rule and graded_case_count > 0 then passed_any_cases::double / graded_case_count::double
+           when has_pass_rule and case_count = 0 then case when summary_first_passed is true then 1.0::double else 0.0::double end
+           else null::double
+       end as pass_at_k,
+       tool_call_count,
+       has_tool_error,
+       primary_metric_name,
+       primary_metric_mean
+from assembled
+order by effective_time desc,
+         observed_timestamp desc,
+         id::varchar asc`
 
 func queryExperimentIDs(ctx context.Context, db *sql.DB, query string, args []any) ([]string, error) {
 	idRows, qErr := db.QueryContext(ctx, query, args...)
@@ -833,80 +967,11 @@ func ListRuns(ctx context.Context, st *store.Store, opts ListRunsOptions) ([]Run
 		runIndexByID := map[string]int{}
 		var runIDs []string
 		for rows.Next() {
-			var (
-				item              RunSummary
-				sourceEvalID      sql.NullString
-				model             sql.NullString
-				agent             sql.NullString
-				promptVariant     sql.NullString
-				startTime         sql.NullString
-				endTime           sql.NullString
-				duration          sql.NullString
-				inputTokens       sql.NullString
-				outputTokens      sql.NullString
-				totalTokens       sql.NullString
-				cost              sql.NullFloat64
-				costCurrency      sql.NullString
-				repeatCount       sql.NullInt64
-				primaryMetricName sql.NullString
-				primaryMeanScore  sql.NullFloat64
-			)
-			if sErr := rows.Scan(
-				&item.ID,
-				&item.Dataset,
-				&item.Name,
-				&item.Source,
-				&sourceEvalID,
-				&model,
-				&agent,
-				&promptVariant,
-				&item.ObservedTimestamp,
-				&startTime,
-				&endTime,
-				&duration,
-				&inputTokens,
-				&outputTokens,
-				&totalTokens,
-				&cost,
-				&costCurrency,
-				&item.CaseCount,
-				&item.ResultCount,
-				&repeatCount,
-				&item.PassedCount,
-				&item.FailedCount,
-				&item.HasPassRule,
-				&item.HasError,
-				&item.ToolCallCount,
-				&item.HasToolError,
-				&primaryMetricName,
-				&primaryMeanScore,
-			); sErr != nil {
+			item, sErr := scanRunSummary(rows)
+			if sErr != nil {
 				_ = rows.Close()
 				return sErr
 			}
-			item.SourceEvalID = nullStringPtr(sourceEvalID)
-			item.Model = nullStringPtr(model)
-			item.Agent = nullStringPtr(agent)
-			item.PromptVariant = nullStringPtr(promptVariant)
-			item.StartTime = nullStringPtr(startTime)
-			item.EndTime = nullStringPtr(endTime)
-			item.Duration = nullStringPtr(duration)
-			item.InputTokens = nullStringPtr(inputTokens)
-			item.OutputTokens = nullStringPtr(outputTokens)
-			item.TotalTokens = nullStringPtr(totalTokens)
-			item.Cost = nullFloatPtr(cost)
-			item.CostCurrency = nullStringPtr(costCurrency)
-			if repeatCount.Valid {
-				rc := int(repeatCount.Int64)
-				item.RepeatCount = &rc
-			}
-			if primaryMetricName.Valid && primaryMetricName.String != "" {
-				item.PrimaryMetric = &PrimaryMetric{
-					Name:      primaryMetricName.String,
-					MeanScore: nullFloatPtr(primaryMeanScore),
-				}
-			}
-			item.SummaryGrades = []GradeDetail{}
 			runIndexByID[item.ID] = len(runList)
 			runIDs = append(runIDs, item.ID)
 			runList = append(runList, item)
@@ -1091,6 +1156,120 @@ func GetRun(ctx context.Context, st *store.Store, runID string) (*RunDetail, err
 	return detail, nil
 }
 
+func scanRunSummary(rows *sql.Rows) (RunSummary, error) {
+	var (
+		item              RunSummary
+		sourceEvalID      sql.NullString
+		model             sql.NullString
+		agent             sql.NullString
+		promptVariant     sql.NullString
+		startTime         sql.NullString
+		endTime           sql.NullString
+		duration          sql.NullString
+		storedDuration    sql.NullString
+		computedDuration  sql.NullString
+		inputTokens       sql.NullString
+		outputTokens      sql.NullString
+		totalTokens       sql.NullString
+		cost              sql.NullFloat64
+		storedCost        sql.NullFloat64
+		computedCost      sql.NullFloat64
+		costCurrency      sql.NullString
+		repeatCount       sql.NullInt64
+		minRepeats        sql.NullInt64
+		maxRepeats        sql.NullInt64
+		passRate          sql.NullFloat64
+		passAt1           sql.NullFloat64
+		passPowK          sql.NullFloat64
+		passAtK           sql.NullFloat64
+		primaryMetricName sql.NullString
+		primaryMeanScore  sql.NullFloat64
+	)
+	if err := rows.Scan(
+		&item.ID,
+		&item.Dataset,
+		&item.Name,
+		&item.Source,
+		&sourceEvalID,
+		&model,
+		&agent,
+		&promptVariant,
+		&item.ObservedTimestamp,
+		&startTime,
+		&endTime,
+		&duration,
+		&storedDuration,
+		&computedDuration,
+		&item.DurationSource,
+		&inputTokens,
+		&outputTokens,
+		&totalTokens,
+		&cost,
+		&storedCost,
+		&computedCost,
+		&item.CostSource,
+		&costCurrency,
+		&item.CaseCount,
+		&item.ResultCount,
+		&repeatCount,
+		&minRepeats,
+		&maxRepeats,
+		&item.RepeatScope,
+		&item.PassedCount,
+		&item.FailedCount,
+		&item.ErrorCount,
+		&item.GradedCaseCount,
+		&item.UngradedCaseCount,
+		&item.UnrunCaseCount,
+		&item.GradedResultCount,
+		&item.UngradedResultCount,
+		&item.ErrorResultCount,
+		&item.HasPassRule,
+		&item.HasError,
+		&passRate,
+		&passAt1,
+		&passPowK,
+		&passAtK,
+		&item.ToolCallCount,
+		&item.HasToolError,
+		&primaryMetricName,
+		&primaryMeanScore,
+	); err != nil {
+		return RunSummary{}, err
+	}
+	item.SourceEvalID = nullStringPtr(sourceEvalID)
+	item.Model = nullStringPtr(model)
+	item.Agent = nullStringPtr(agent)
+	item.PromptVariant = nullStringPtr(promptVariant)
+	item.StartTime = nullStringPtr(startTime)
+	item.EndTime = nullStringPtr(endTime)
+	item.Duration = nullStringPtr(duration)
+	item.StoredDuration = nullStringPtr(storedDuration)
+	item.ComputedDuration = nullStringPtr(computedDuration)
+	item.InputTokens = nullStringPtr(inputTokens)
+	item.OutputTokens = nullStringPtr(outputTokens)
+	item.TotalTokens = nullStringPtr(totalTokens)
+	item.Cost = nullFloatPtr(cost)
+	item.StoredCost = nullFloatPtr(storedCost)
+	item.ComputedCost = nullFloatPtr(computedCost)
+	item.CostCurrency = nullStringPtr(costCurrency)
+	item.RepeatCount = nullIntPtr(repeatCount)
+	item.MinRepeats = nullIntPtr(minRepeats)
+	item.MaxRepeats = nullIntPtr(maxRepeats)
+	item.PassRate = nullFloatPtr(passRate)
+	item.PassAt1 = nullFloatPtr(passAt1)
+	item.PassPowK = nullFloatPtr(passPowK)
+	item.PassAtK = nullFloatPtr(passAtK)
+	if primaryMetricName.Valid && primaryMetricName.String != "" {
+		item.PrimaryMetric = &PrimaryMetric{
+			Name:      primaryMetricName.String,
+			MeanScore: nullFloatPtr(primaryMeanScore),
+		}
+	}
+	item.SummaryGrades = []GradeDetail{}
+	return item, nil
+}
+
 func queryRunSummaryByID(ctx context.Context, db *sql.DB, canonicalID string) ([]RunSummary, error) {
 	rows, err := db.QueryContext(ctx, listRunsRollupSQL, false, []string{canonicalID}, true, []string(nil))
 	if err != nil {
@@ -1098,80 +1277,11 @@ func queryRunSummaryByID(ctx context.Context, db *sql.DB, canonicalID string) ([
 	}
 	var runList []RunSummary
 	for rows.Next() {
-		var (
-			item              RunSummary
-			sourceEvalID      sql.NullString
-			model             sql.NullString
-			agent             sql.NullString
-			promptVariant     sql.NullString
-			startTime         sql.NullString
-			endTime           sql.NullString
-			duration          sql.NullString
-			inputTokens       sql.NullString
-			outputTokens      sql.NullString
-			totalTokens       sql.NullString
-			cost              sql.NullFloat64
-			costCurrency      sql.NullString
-			repeatCount       sql.NullInt64
-			primaryMetricName sql.NullString
-			primaryMeanScore  sql.NullFloat64
-		)
-		if sErr := rows.Scan(
-			&item.ID,
-			&item.Dataset,
-			&item.Name,
-			&item.Source,
-			&sourceEvalID,
-			&model,
-			&agent,
-			&promptVariant,
-			&item.ObservedTimestamp,
-			&startTime,
-			&endTime,
-			&duration,
-			&inputTokens,
-			&outputTokens,
-			&totalTokens,
-			&cost,
-			&costCurrency,
-			&item.CaseCount,
-			&item.ResultCount,
-			&repeatCount,
-			&item.PassedCount,
-			&item.FailedCount,
-			&item.HasPassRule,
-			&item.HasError,
-			&item.ToolCallCount,
-			&item.HasToolError,
-			&primaryMetricName,
-			&primaryMeanScore,
-		); sErr != nil {
+		item, sErr := scanRunSummary(rows)
+		if sErr != nil {
 			_ = rows.Close()
 			return nil, sErr
 		}
-		item.SourceEvalID = nullStringPtr(sourceEvalID)
-		item.Model = nullStringPtr(model)
-		item.Agent = nullStringPtr(agent)
-		item.PromptVariant = nullStringPtr(promptVariant)
-		item.StartTime = nullStringPtr(startTime)
-		item.EndTime = nullStringPtr(endTime)
-		item.Duration = nullStringPtr(duration)
-		item.InputTokens = nullStringPtr(inputTokens)
-		item.OutputTokens = nullStringPtr(outputTokens)
-		item.TotalTokens = nullStringPtr(totalTokens)
-		item.Cost = nullFloatPtr(cost)
-		item.CostCurrency = nullStringPtr(costCurrency)
-		if repeatCount.Valid {
-			rc := int(repeatCount.Int64)
-			item.RepeatCount = &rc
-		}
-		if primaryMetricName.Valid && primaryMetricName.String != "" {
-			item.PrimaryMetric = &PrimaryMetric{
-				Name:      primaryMetricName.String,
-				MeanScore: nullFloatPtr(primaryMeanScore),
-			}
-		}
-		item.SummaryGrades = []GradeDetail{}
 		runList = append(runList, item)
 	}
 	if rErr := rows.Err(); rErr != nil {
@@ -1715,6 +1825,14 @@ func nullFloatPtr(v sql.NullFloat64) *float64 {
 	}
 	f := v.Float64
 	return &f
+}
+
+func nullIntPtr(v sql.NullInt64) *int {
+	if !v.Valid {
+		return nil
+	}
+	i := int(v.Int64)
+	return &i
 }
 
 func nullUint64Ptr(v sql.NullInt64) *uint64 {

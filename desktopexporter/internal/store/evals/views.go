@@ -8,7 +8,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"strconv"
 	"strings"
 
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/arrowread"
@@ -56,6 +55,68 @@ func optionalTokenFromExtrasSQL(expr string, keys ...string) string {
 const isResultErrorSQL = `((%s.error_message is not null and trim(%s.error_message) <> '') or lower(coalesce(%s.status, '')) in ('error', 'errored', 'crashed', 'timeout'))`
 const isStepErrorSQL = `((%s.error_message is not null and trim(%s.error_message) <> '') or lower(coalesce(%s.status, '')) in ('error', 'errored', 'fail', 'failed'))`
 
+func effectivePassedExprSQL(resultAlias, gradeAlias string) string {
+	return `case
+		when ` + gradeAlias + `.passed is not null then ` + gradeAlias + `.passed
+		when lower(coalesce(` + resultAlias + `.status, '')) in ('pass', 'passed') then true
+		when lower(coalesce(` + resultAlias + `.status, '')) in ('fail', 'failed') then false
+		else null
+	end`
+}
+
+func effectiveTotalTokensExprSQL(alias string) string {
+	return `case
+		when ` + alias + `.total_tokens is not null then ` + alias + `.total_tokens::hugeint
+		when ` + alias + `.input_tokens is not null or ` + alias + `.output_tokens is not null
+			then coalesce(` + alias + `.input_tokens::hugeint, 0::hugeint) + coalesce(` + alias + `.output_tokens::hugeint, 0::hugeint)
+		else null::hugeint
+	end`
+}
+
+func repeatScopeExprSQL(caseCount, resultCount, hasPassRule, unrunCases, minRepeats, maxRepeats string) string {
+	return `case
+		when ` + caseCount + ` = 0 and ` + hasPassRule + ` then 'summary'
+		when ` + caseCount + ` = 0 or ` + resultCount + ` = 0 then 'none'
+		when ` + unrunCases + ` > 0 and coalesce(` + maxRepeats + `, 0) > 1 then 'partial'
+		when ` + minRepeats + ` = 1 and ` + maxRepeats + ` = 1 then 'single'
+		when ` + minRepeats + ` = ` + maxRepeats + ` and ` + minRepeats + ` > 1 then 'uniform'
+		when ` + minRepeats + ` <> ` + maxRepeats + ` then 'partial'
+		else 'none'
+	end`
+}
+
+func passAt1ExprSQL(hasPassRule, caseCount, evaluatedCases, passAt1Mean, summaryFirstPassed string) string {
+	return `case
+		when ` + hasPassRule + ` and ` + evaluatedCases + ` > 0 then ` + passAt1Mean + `
+		when ` + hasPassRule + ` and ` + caseCount + ` = 0 then case when ` + summaryFirstPassed + ` is true then 1.0::double else 0.0::double end
+		else null::double
+	end`
+}
+
+func passRatioExprSQL(hasPassRule, caseCount, evaluatedCases, numeratorCount, summaryFirstPassed string) string {
+	return `case
+		when ` + hasPassRule + ` and ` + evaluatedCases + ` > 0 then ` + numeratorCount + `::double / ` + evaluatedCases + `::double
+		when ` + hasPassRule + ` and ` + caseCount + ` = 0 then case when ` + summaryFirstPassed + ` is true then 1.0::double else 0.0::double end
+		else null::double
+	end`
+}
+
+func costSourceExprSQL(storedCost, currencyCount, sumCost string) string {
+	return `case
+		when ` + storedCost + ` is not null then 'stored'
+		when coalesce(` + currencyCount + `, 0) <= 1 and ` + sumCost + ` is not null then 'computed'
+		else 'none'
+	end`
+}
+
+func durationSourceExprSQL(storedDuration, sumDuration string) string {
+	return `case
+		when ` + storedDuration + ` is not null then 'stored'
+		when ` + sumDuration + ` is not null then 'computed'
+		else 'none'
+	end`
+}
+
 func resolveSummarySortSQL(sort *search.Sort) (string, error) {
 	if sort == nil {
 		return "effective_time desc, observed_timestamp desc, id asc", nil
@@ -80,6 +141,9 @@ func resolveSummarySortSQL(sort *search.Sort) (string, error) {
 		"failedCount":       "failed_count " + dir + ", effective_time desc, id asc",
 		"errorCount":        "error_count " + dir + ", effective_time desc, id asc",
 		"passRate":          "pass_rate " + dir + " nulls last, effective_time desc, id asc",
+		"passAt1":           "pass_at_1 " + dir + " nulls last, effective_time desc, id asc",
+		"passPowK":          "pass_pow_k " + dir + " nulls last, effective_time desc, id asc",
+		"passAtK":           "pass_at_k " + dir + " nulls last, effective_time desc, id asc",
 		"totalCost":         "total_cost " + dir + " nulls last, effective_time desc, id asc",
 		"cost":              "total_cost " + dir + " nulls last, effective_time desc, id asc",
 		"totalTokens":       "total_tokens " + dir + " nulls last, effective_time desc, id asc",
@@ -113,64 +177,21 @@ func buildSearchRunSummariesPlan(ctx context.Context, db *sql.DB, opts SearchRun
 		return "", nil, false, err
 	}
 
-	var searchTree *search.QueryNode
-	if opts.Criteria != nil {
-		searchTree, err = search.ParseQueryTree(opts.Criteria)
-		if err != nil {
-			return "", nil, false, fmt.Errorf("%w: %w", ErrInvalidEvalQuery, err)
-		}
+	filterPlan, err := resolveExperimentFilterPlan(ctx, db, opts.TimeRange, opts.Criteria, opts.Datasets)
+	if err != nil {
+		return "", nil, false, err
 	}
-
-	var matchedIDs []string
-	if searchTree != nil {
-		var findErr error
-		matchedIDs, findErr = findMatchingExperimentIDs(ctx, db, searchTree)
-		if findErr != nil {
-			if errors.Is(findErr, errEvalQueryBuild) || errors.Is(findErr, search.ErrInvalidQuery) {
-				return "", nil, false, fmt.Errorf("%w: %w", ErrInvalidEvalQuery, findErr)
-			}
-			return "", nil, false, findErr
-		}
-		if len(matchedIDs) == 0 {
-			return "", nil, true, nil
-		}
-	}
-
-	cleanedDatasets := cleanDatasetsList(opts.Datasets)
-	var args []any
-	bind := func(v any) string {
-		args = append(args, v)
-		return "$" + strconv.Itoa(len(args))
-	}
-
-	var targetFilters []string
-	if len(matchedIDs) > 0 {
-		targetFilters = append(targetFilters, "e.id in (select id from uuid_list("+bind(matchedIDs)+"))")
-	}
-	if len(cleanedDatasets) > 0 {
-		targetFilters = append(targetFilters, "e.evaluation = any("+bind(cleanedDatasets)+"::varchar[])")
-	}
-	targetWhere := "true"
-	if len(targetFilters) > 0 {
-		targetWhere = strings.Join(targetFilters, " and ")
-	}
-
-	var timeFilters []string
-	if opts.TimeRange.Start != nil {
-		timeFilters = append(timeFilters, "coalesce(te.start_time, rt.min_start_time, te.observed_timestamp) >= "+bind(strconv.FormatUint(*opts.TimeRange.Start, 10))+"::ubigint")
-	}
-	if opts.TimeRange.End != nil {
-		timeFilters = append(timeFilters, "coalesce(te.start_time, rt.min_start_time, te.observed_timestamp) <= "+bind(strconv.FormatUint(*opts.TimeRange.End, 10))+"::ubigint")
-	}
-	timeWhere := "true"
-	if len(timeFilters) > 0 {
-		timeWhere = strings.Join(timeFilters, " and ")
+	if filterPlan.empty {
+		return "", nil, true, nil
 	}
 
 	limitClause := ""
 	if opts.Options.Limit != nil {
-		limitClause = " limit " + bind(*opts.Options.Limit)
+		limitClause = " limit " + filterPlan.bind(*opts.Options.Limit)
 	}
+	targetWhere := filterPlan.targetWhere
+	timeWhere := filterPlan.timeWhere
+	args := filterPlan.args
 
 	summaryGradeItem := `struct_pack(
 		id := sg.g.id::varchar,
@@ -330,24 +351,14 @@ func buildSearchRunSummariesPlan(ctx context.Context, db *sql.DB, opts SearchRun
 		       r.id as result_id,
 		       r.case_id,
 		       ` + fmt.Sprintf(isResultErrorSQL, "r", "r", "r") + ` as is_error,
-		       case
-		           when rpg.passed is not null then rpg.passed
-		           when lower(coalesce(r.status, '')) in ('pass', 'passed') then true
-		           when lower(coalesce(r.status, '')) in ('fail', 'failed') then false
-		           else null
-		       end as effective_passed,
+		       ` + effectivePassedExprSQL("r", "rpg") + ` as effective_passed,
 		       rpg.score as primary_score,
 		       r.start_time,
 		       r.end_time,
 		       r.duration,
 		       r.input_tokens,
 		       r.output_tokens,
-		       case
-		           when r.total_tokens is not null then r.total_tokens::hugeint
-		           when r.input_tokens is not null or r.output_tokens is not null
-		               then coalesce(r.input_tokens::hugeint, 0::hugeint) + coalesce(r.output_tokens::hugeint, 0::hugeint)
-		           else null::hugeint
-		       end as effective_total_tokens,
+		       ` + effectiveTotalTokensExprSQL("r") + ` as effective_total_tokens,
 		       r.cost,
 		       nullif(trim(r.cost_currency), '') as cost_currency
 		from exp_results r
@@ -357,6 +368,9 @@ func buildSearchRunSummariesPlan(ctx context.Context, db *sql.DB, opts SearchRun
 	result_totals as (
 		select experiment_id,
 		       count(*) as result_count,
+		       count(*) filter (where effective_passed is not null and not is_error) as graded_result_count,
+		       count(*) filter (where effective_passed is null and not is_error) as ungraded_result_count,
+		       count(*) filter (where is_error) as error_result_count,
 		       coalesce(bool_or(is_error), false) as any_result_error,
 		       coalesce(bool_or(effective_passed is not null), false) as any_result_pass_rule,
 		       min(start_time) as min_start_time,
@@ -378,6 +392,8 @@ func buildSearchRunSummariesPlan(ctx context.Context, db *sql.DB, opts SearchRun
 		       coalesce(bool_or(rr.is_error), false) as case_has_error,
 		       count(*) filter (where rr.effective_passed is true and not rr.is_error) as res_passed_count,
 		       count(*) filter (where rr.effective_passed is false or rr.is_error) as res_failed_count,
+		       count(*) filter (where rr.is_error) as res_error_count,
+		       count(*) filter (where rr.result_id is not null and rr.effective_passed is null and not rr.is_error) as res_ungraded_count,
 		       avg(rr.primary_score) as case_mean_score
 		from exp_cases c
 		left join result_rollups rr
@@ -387,11 +403,18 @@ func buildSearchRunSummariesPlan(ctx context.Context, db *sql.DB, opts SearchRun
 	case_totals as (
 		select experiment_id,
 		       count(*) as case_count,
-		       min(res_count) as min_repeats,
-		       max(res_count) as max_repeats,
-		       count(*) filter (where res_count > 0 and res_passed_count = res_count and not case_has_error) as passed_cases,
+		       count(*) filter (where res_count = 0) as unrun_cases,
+		       count(*) filter (where res_count > 0 and (res_passed_count + res_failed_count) > 0) as evaluated_case_count,
+		       count(*) filter (where res_count > 0 and (res_passed_count + res_failed_count) = 0) as ungraded_cases,
+		       min(res_count) filter (where res_count > 0) as min_repeats,
+		       max(res_count) filter (where res_count > 0) as max_repeats,
+		       count(*) filter (where res_count > 0 and res_passed_count = res_count and res_error_count = 0) as passed_cases,
+		       count(*) filter (where res_count > 0 and res_passed_count >= 1) as passed_any_cases,
 		       count(*) filter (where res_count > 0 and res_passed_count = 0 and res_failed_count > 0) as failed_cases,
 		       count(*) filter (where case_has_error) as error_cases,
+		       avg(case when res_count > 0 and (res_passed_count + res_failed_count) > 0
+		                then res_passed_count::double / res_count::double
+		                else null::double end) as pass_at_1_mean,
 		       avg(case_mean_score) as mean_primary_score
 		from case_rollups
 		group by experiment_id
@@ -440,6 +463,9 @@ func buildSearchRunSummariesPlan(ctx context.Context, db *sql.DB, opts SearchRun
 		           when te.duration is not null then te.duration::hugeint
 		           else rt.sum_duration
 		       end as duration,
+		       te.duration::hugeint as stored_duration,
+		       rt.sum_duration as computed_duration,
+		       ` + durationSourceExprSQL("te.duration", "rt.sum_duration") + ` as duration_source,
 		       case
 		           when te.input_tokens is not null then te.input_tokens::hugeint
 		           else rt.sum_input_tokens
@@ -459,19 +485,31 @@ func buildSearchRunSummariesPlan(ctx context.Context, db *sql.DB, opts SearchRun
 		           when coalesce(rt.currency_count, 0) <= 1 then rt.sum_cost
 		           else null::double
 		       end as total_cost,
+		       te.cost as stored_cost,
+		       case when coalesce(rt.currency_count, 0) <= 1 then rt.sum_cost else null::double end as computed_cost,
+		       ` + costSourceExprSQL("te.cost", "rt.currency_count", "rt.sum_cost") + ` as cost_source,
 		       coalesce(nullif(trim(te.cost_currency), ''), rt.single_currency) as cost_currency,
 		       coalesce(ct.case_count, 0)::bigint as case_count,
 		       coalesce(rt.result_count, 0)::bigint as result_count,
 		       case
-		           when coalesce(ct.case_count, 0) > 0 and ct.min_repeats = ct.max_repeats and ct.min_repeats > 1
+		           when coalesce(ct.case_count, 0) > 0 and coalesce(ct.unrun_cases, 0) = 0 and ct.min_repeats = ct.max_repeats and ct.min_repeats > 1
 		               then ct.min_repeats::bigint
 		           else null::bigint
 		       end as repeat_count,
+		       ct.min_repeats::bigint as min_repeats,
+		       ct.max_repeats::bigint as max_repeats,
+		       coalesce(ct.evaluated_case_count, 0)::bigint as graded_case_count,
+		       coalesce(ct.ungraded_cases, 0)::bigint as ungraded_case_count,
+		       coalesce(ct.unrun_cases, 0)::bigint as unrun_case_count,
+		       coalesce(rt.graded_result_count, 0)::bigint as graded_result_count,
+		       coalesce(rt.ungraded_result_count, 0)::bigint as ungraded_result_count,
+		       coalesce(rt.error_result_count, 0)::bigint as error_result_count,
 		       case
 		           when coalesce(ct.case_count, 0) > 0 then coalesce(ct.passed_cases, 0)::bigint
 		           when psg.first_passed is true then 1::bigint
 		           else 0::bigint
 		       end as passed_count,
+		       coalesce(ct.passed_any_cases, 0)::bigint as passed_any_cases,
 		       case
 		           when coalesce(ct.case_count, 0) > 0 then coalesce(ct.failed_cases, 0)::bigint
 		           when psg.first_passed is false then 1::bigint
@@ -487,6 +525,7 @@ func buildSearchRunSummariesPlan(ctx context.Context, db *sql.DB, opts SearchRun
 		           else coalesce(psg.any_summary_passed_rule, false)
 		       end as has_pass_rule,
 		       coalesce(rt.any_result_error, false) as has_error,
+		       ct.pass_at_1_mean as pass_at_1_mean,
 		       coalesce(prg.metric_name, psg.metric_name) as primary_metric_name,
 		       case
 		           when prg.metric_name is not null then ct.mean_primary_score
@@ -507,13 +546,17 @@ func buildSearchRunSummariesPlan(ctx context.Context, db *sql.DB, opts SearchRun
 	),
 	with_pass_rate as (
 		select *,
+		       ` + repeatScopeExprSQL("case_count", "result_count", "has_pass_rule", "unrun_case_count", "min_repeats", "max_repeats") + ` as repeat_scope,
 		       case
 		           when has_pass_rule and case_count > 0
 		               then passed_count::double / case_count::double
 		           when has_pass_rule and case_count = 0
 		               then case when summary_first_passed is true then 1.0::double else 0.0::double end
 		           else null::double
-		       end as pass_rate
+		       end as pass_rate,
+		       ` + passAt1ExprSQL("has_pass_rule", "case_count", "graded_case_count", "pass_at_1_mean", "summary_first_passed") + ` as pass_at_1,
+		       ` + passRatioExprSQL("has_pass_rule", "case_count", "graded_case_count", "passed_count", "summary_first_passed") + ` as pass_pow_k,
+		       ` + passRatioExprSQL("has_pass_rule", "case_count", "graded_case_count", "passed_any_cases", "summary_first_passed") + ` as pass_at_k
 		from assembled
 	),
 	ordered as (
@@ -551,20 +594,38 @@ func buildSearchRunSummariesPlan(ctx context.Context, db *sql.DB, opts SearchRun
 		       start_time as startTime,
 		       end_time as endTime,
 		       duration,
+		       stored_duration as storedDuration,
+		       computed_duration as computedDuration,
+		       duration_source as durationSource,
 		       input_tokens as inputTokens,
 		       output_tokens as outputTokens,
 		       total_tokens as totalTokens,
 		       total_cost as totalCost,
+		       stored_cost as storedCost,
+		       computed_cost as computedCost,
+		       cost_source as costSource,
 		       cost_currency as costCurrency,
 		       case_count as caseCount,
 		       result_count as resultCount,
 		       repeat_count as repeatCount,
+		       min_repeats as minRepeats,
+		       max_repeats as maxRepeats,
+		       repeat_scope as repeatScope,
 		       passed_count as passedCount,
 		       failed_count as failedCount,
 		       error_count as errorCount,
+		       graded_case_count as gradedCaseCount,
+		       ungraded_case_count as ungradedCaseCount,
+		       unrun_case_count as unrunCaseCount,
+		       graded_result_count as gradedResultCount,
+		       ungraded_result_count as ungradedResultCount,
+		       error_result_count as errorResultCount,
 		       has_pass_rule as hasPassRule,
 		       has_error as hasError,
 		       pass_rate as passRate,
+		       pass_at_1 as passAt1,
+		       pass_pow_k as passPowK,
+		       pass_at_k as passAtK,
 		       primary_metric_name as primaryMetricName,
 		       primary_metric_mean as primaryMetricMean,
 		       tool_call_count as toolCallCount,
@@ -590,20 +651,38 @@ func buildSearchRunSummariesPlan(ctx context.Context, db *sql.DB, opts SearchRun
 		'startTime', start_time::varchar,
 		'endTime', end_time::varchar,
 		'duration', duration::varchar,
+		'storedDuration', stored_duration::varchar,
+		'computedDuration', computed_duration::varchar,
+		'durationSource', duration_source,
 		'inputTokens', input_tokens::varchar,
 		'outputTokens', output_tokens::varchar,
 		'totalTokens', total_tokens::varchar,
 		'totalCost', double_wire_json(total_cost),
+		'storedCost', double_wire_json(stored_cost),
+		'computedCost', double_wire_json(computed_cost),
+		'costSource', cost_source,
 		'costCurrency', cost_currency,
 		'caseCount', case_count,
 		'resultCount', result_count,
 		'repeatCount', repeat_count,
+		'minRepeats', min_repeats,
+		'maxRepeats', max_repeats,
+		'repeatScope', repeat_scope,
 		'passedCount', passed_count,
 		'failedCount', failed_count,
 		'errorCount', error_count,
+		'gradedCaseCount', graded_case_count,
+		'ungradedCaseCount', ungraded_case_count,
+		'unrunCaseCount', unrun_case_count,
+		'gradedResultCount', graded_result_count,
+		'ungradedResultCount', ungraded_result_count,
+		'errorResultCount', error_result_count,
 		'hasPassRule', has_pass_rule,
 		'hasError', has_error,
 		'passRate', double_wire_json(pass_rate),
+		'passAt1', double_wire_json(pass_at_1),
+		'passPowK', double_wire_json(pass_pow_k),
+		'passAtK', double_wire_json(pass_at_k),
 		'primaryMetricName', primary_metric_name,
 		'primaryMetricMean', double_wire_json(primary_metric_mean),
 		'toolCallCount', tool_call_count,
@@ -1087,12 +1166,7 @@ func buildRunViewSQL(arrow bool, matchCTEs []string, matchPredicate, literalMatc
 		select r.id as result_id,
 		       r.case_id,
 		       r.is_error,
-		       case
-		           when rpg.passed is not null then rpg.passed
-		           when lower(coalesce(r.status, '')) in ('pass', 'passed') then true
-		           when lower(coalesce(r.status, '')) in ('fail', 'failed') then false
-		           else null
-		       end as effective_passed,
+		       ` + effectivePassedExprSQL("r", "rpg") + ` as effective_passed,
 		       rpg.score as primary_score,
 		       r.start_time,
 		       r.end_time,
@@ -1107,6 +1181,9 @@ func buildRunViewSQL(arrow bool, matchCTEs []string, matchPredicate, literalMatc
 	),
 	result_totals as (
 		select count(*) as result_count,
+		       count(*) filter (where effective_passed is not null and not is_error) as graded_result_count,
+		       count(*) filter (where effective_passed is null and not is_error) as ungraded_result_count,
+		       count(*) filter (where is_error) as error_result_count,
 		       coalesce(bool_or(is_error), false) as any_result_error,
 		       coalesce(bool_or(effective_passed is not null), false) as any_result_pass_rule,
 		       min(start_time) as min_start_time,
@@ -1128,6 +1205,8 @@ func buildRunViewSQL(arrow bool, matchCTEs []string, matchPredicate, literalMatc
 		       coalesce(bool_or(coalesce(sr.has_tool_error, false)), false) as has_tool_error,
 		       count(*) filter (where rr.effective_passed is true and not rr.is_error) as res_passed_count,
 		       count(*) filter (where rr.effective_passed is false or rr.is_error) as res_failed_count,
+		       count(*) filter (where rr.is_error) as res_error_count,
+		       count(*) filter (where rr.result_id is not null and rr.effective_passed is null and not rr.is_error) as res_ungraded_count,
 		       avg(rr.primary_score) as case_mean_score
 		from exp_cases c
 		left join result_rollups rr on rr.case_id = c.id
@@ -1136,11 +1215,18 @@ func buildRunViewSQL(arrow bool, matchCTEs []string, matchPredicate, literalMatc
 	),
 	case_totals as (
 		select count(*) as case_count,
-		       min(res_count) as min_repeats,
-		       max(res_count) as max_repeats,
-		       count(*) filter (where res_count > 0 and res_passed_count = res_count and not has_error) as passed_cases,
+		       count(*) filter (where res_count = 0) as unrun_cases,
+		       count(*) filter (where res_count > 0 and (res_passed_count + res_failed_count) > 0) as evaluated_case_count,
+		       count(*) filter (where res_count > 0 and (res_passed_count + res_failed_count) = 0) as ungraded_cases,
+		       min(res_count) filter (where res_count > 0) as min_repeats,
+		       max(res_count) filter (where res_count > 0) as max_repeats,
+		       count(*) filter (where res_count > 0 and res_passed_count = res_count and res_error_count = 0) as passed_cases,
+		       count(*) filter (where res_count > 0 and res_passed_count >= 1) as passed_any_cases,
 		       count(*) filter (where res_count > 0 and res_passed_count = 0 and res_failed_count > 0) as failed_cases,
 		       count(*) filter (where has_error) as error_cases,
+		       avg(case when res_count > 0 and (res_passed_count + res_failed_count) > 0
+		                then res_passed_count::double / res_count::double
+		                else null::double end) as pass_at_1_mean,
 		       avg(case_mean_score) as mean_primary_score
 		from case_rollups
 	),
@@ -1186,6 +1272,9 @@ func buildRunViewSQL(arrow bool, matchCTEs []string, matchPredicate, literalMatc
 		       coalesce(te.start_time, rt.min_start_time) as start_time,
 		       coalesce(te.end_time, rt.max_end_time) as end_time,
 		       case when te.duration is not null then te.duration::hugeint else rt.sum_duration end as duration,
+		       te.duration::hugeint as stored_duration,
+		       rt.sum_duration as computed_duration,
+		       ` + durationSourceExprSQL("te.duration", "rt.sum_duration") + ` as duration_source,
 		       case when te.input_tokens is not null then te.input_tokens::hugeint else rt.sum_input_tokens end as input_tokens,
 		       case when te.output_tokens is not null then te.output_tokens::hugeint else rt.sum_output_tokens end as output_tokens,
 		       case
@@ -1195,15 +1284,28 @@ func buildRunViewSQL(arrow bool, matchCTEs []string, matchPredicate, literalMatc
 		           else rt.sum_total_tokens
 		       end as total_tokens,
 		       case when te.cost is not null then te.cost when coalesce(rt.currency_count, 0) <= 1 then rt.sum_cost else null::double end as total_cost,
+		       te.cost as stored_cost,
+		       case when coalesce(rt.currency_count, 0) <= 1 then rt.sum_cost else null::double end as computed_cost,
+		       ` + costSourceExprSQL("te.cost", "rt.currency_count", "rt.sum_cost") + ` as cost_source,
 		       coalesce(nullif(trim(te.cost_currency), ''), rt.single_currency) as cost_currency,
 		       coalesce(ct.case_count, 0)::bigint as case_count,
 		       coalesce(rt.result_count, 0)::bigint as result_count,
-		       case when coalesce(ct.case_count, 0) > 0 and ct.min_repeats = ct.max_repeats and ct.min_repeats > 1 then ct.min_repeats::bigint else null::bigint end as repeat_count,
+		       case when coalesce(ct.case_count, 0) > 0 and coalesce(ct.unrun_cases, 0) = 0 and ct.min_repeats = ct.max_repeats and ct.min_repeats > 1 then ct.min_repeats::bigint else null::bigint end as repeat_count,
+		       ct.min_repeats::bigint as min_repeats,
+		       ct.max_repeats::bigint as max_repeats,
+		       coalesce(ct.evaluated_case_count, 0)::bigint as graded_case_count,
+		       coalesce(ct.ungraded_cases, 0)::bigint as ungraded_case_count,
+		       coalesce(ct.unrun_cases, 0)::bigint as unrun_case_count,
+		       coalesce(rt.graded_result_count, 0)::bigint as graded_result_count,
+		       coalesce(rt.ungraded_result_count, 0)::bigint as ungraded_result_count,
+		       coalesce(rt.error_result_count, 0)::bigint as error_result_count,
 		       case when coalesce(ct.case_count, 0) > 0 then coalesce(ct.passed_cases, 0)::bigint when psg.first_passed is true then 1::bigint else 0::bigint end as passed_count,
+		       coalesce(ct.passed_any_cases, 0)::bigint as passed_any_cases,
 		       case when coalesce(ct.case_count, 0) > 0 then coalesce(ct.failed_cases, 0)::bigint when psg.first_passed is false then 1::bigint else 0::bigint end as failed_count,
 		       case when coalesce(ct.case_count, 0) > 0 then coalesce(ct.error_cases, 0)::bigint else 0::bigint end as error_count,
 		       case when coalesce(ct.case_count, 0) > 0 then coalesce(rt.any_result_pass_rule, false) or coalesce((select any_grade_passed_rule from primary_result_grader), false) else coalesce(psg.any_summary_passed_rule, false) end as has_pass_rule,
 		       coalesce(rt.any_result_error, false) as has_error,
+		       ct.pass_at_1_mean as pass_at_1_mean,
 		       coalesce((select metric_name from primary_result_grader), psg.metric_name) as primary_metric_name,
 		       case when (select metric_name from primary_result_grader) is not null then ct.mean_primary_score else psg.first_score end as primary_metric_mean,
 		       coalesce(st.tool_call_count, 0)::bigint as tool_call_count,
@@ -1248,17 +1350,32 @@ func buildRunViewSQL(arrow bool, matchCTEs []string, matchPredicate, literalMatc
 			startTime := h.start_time,
 			endTime := h.end_time,
 			duration := h.duration,
+			storedDuration := h.stored_duration,
+			computedDuration := h.computed_duration,
+			durationSource := h.duration_source,
 			inputTokens := h.input_tokens,
 			outputTokens := h.output_tokens,
 			totalTokens := h.total_tokens,
 			totalCost := h.total_cost,
+			storedCost := h.stored_cost,
+			computedCost := h.computed_cost,
+			costSource := h.cost_source,
 			costCurrency := h.cost_currency,
 			caseCount := h.case_count,
 			resultCount := h.result_count,
 			repeatCount := h.repeat_count,
+			minRepeats := h.min_repeats,
+			maxRepeats := h.max_repeats,
+			repeatScope := ` + repeatScopeExprSQL("h.case_count", "h.result_count", "h.has_pass_rule", "h.unrun_case_count", "h.min_repeats", "h.max_repeats") + `,
 			passedCount := h.passed_count,
 			failedCount := h.failed_count,
 			errorCount := h.error_count,
+			gradedCaseCount := h.graded_case_count,
+			ungradedCaseCount := h.ungraded_case_count,
+			unrunCaseCount := h.unrun_case_count,
+			gradedResultCount := h.graded_result_count,
+			ungradedResultCount := h.ungraded_result_count,
+			errorResultCount := h.error_result_count,
 			hasPassRule := h.has_pass_rule,
 			hasError := h.has_error,
 			passRate := case
@@ -1266,6 +1383,9 @@ func buildRunViewSQL(arrow bool, matchCTEs []string, matchPredicate, literalMatc
 				when h.has_pass_rule and h.case_count = 0 then case when h.summary_first_passed is true then 1.0::double else 0.0::double end
 				else null::double
 			end,
+			passAt1 := ` + passAt1ExprSQL("h.has_pass_rule", "h.case_count", "h.graded_case_count", "h.pass_at_1_mean", "h.summary_first_passed") + `,
+			passPowK := ` + passRatioExprSQL("h.has_pass_rule", "h.case_count", "h.graded_case_count", "h.passed_count", "h.summary_first_passed") + `,
+			passAtK := ` + passRatioExprSQL("h.has_pass_rule", "h.case_count", "h.graded_case_count", "h.passed_any_cases", "h.summary_first_passed") + `,
 			primaryMetricName := h.primary_metric_name,
 			primaryMetricMean := h.primary_metric_mean,
 			toolCallCount := h.tool_call_count,
@@ -1321,17 +1441,32 @@ func buildRunViewSQL(arrow bool, matchCTEs []string, matchPredicate, literalMatc
 			'startTime', h.start_time::varchar,
 			'endTime', h.end_time::varchar,
 			'duration', h.duration::varchar,
+			'storedDuration', h.stored_duration::varchar,
+			'computedDuration', h.computed_duration::varchar,
+			'durationSource', h.duration_source,
 			'inputTokens', h.input_tokens::varchar,
 			'outputTokens', h.output_tokens::varchar,
 			'totalTokens', h.total_tokens::varchar,
 			'totalCost', double_wire_json(h.total_cost),
+			'storedCost', double_wire_json(h.stored_cost),
+			'computedCost', double_wire_json(h.computed_cost),
+			'costSource', h.cost_source,
 			'costCurrency', h.cost_currency,
 			'caseCount', h.case_count,
 			'resultCount', h.result_count,
 			'repeatCount', h.repeat_count,
+			'minRepeats', h.min_repeats,
+			'maxRepeats', h.max_repeats,
+			'repeatScope', ` + repeatScopeExprSQL("h.case_count", "h.result_count", "h.has_pass_rule", "h.unrun_case_count", "h.min_repeats", "h.max_repeats") + `,
 			'passedCount', h.passed_count,
 			'failedCount', h.failed_count,
 			'errorCount', h.error_count,
+			'gradedCaseCount', h.graded_case_count,
+			'ungradedCaseCount', h.ungraded_case_count,
+			'unrunCaseCount', h.unrun_case_count,
+			'gradedResultCount', h.graded_result_count,
+			'ungradedResultCount', h.ungraded_result_count,
+			'errorResultCount', h.error_result_count,
 			'hasPassRule', h.has_pass_rule,
 			'hasError', h.has_error,
 			'passRate', double_wire_json(case
@@ -1339,6 +1474,9 @@ func buildRunViewSQL(arrow bool, matchCTEs []string, matchPredicate, literalMatc
 				when h.has_pass_rule and h.case_count = 0 then case when h.summary_first_passed is true then 1.0::double else 0.0::double end
 				else null::double
 			end),
+			'passAt1', double_wire_json(` + passAt1ExprSQL("h.has_pass_rule", "h.case_count", "h.graded_case_count", "h.pass_at_1_mean", "h.summary_first_passed") + `),
+			'passPowK', double_wire_json(` + passRatioExprSQL("h.has_pass_rule", "h.case_count", "h.graded_case_count", "h.passed_count", "h.summary_first_passed") + `),
+			'passAtK', double_wire_json(` + passRatioExprSQL("h.has_pass_rule", "h.case_count", "h.graded_case_count", "h.passed_any_cases", "h.summary_first_passed") + `),
 			'primaryMetricName', h.primary_metric_name,
 			'primaryMetricMean', double_wire_json(h.primary_metric_mean),
 			'toolCallCount', h.tool_call_count,

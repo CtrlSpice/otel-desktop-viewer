@@ -7,6 +7,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"fmt"
 	"math"
 	"net/http"
 	"net/http/httptest"
@@ -317,7 +318,72 @@ func TestEvalsOpenRPCAndArrowEndToEnd(t *testing.T) {
 	mux.ServeHTTP(wTooManyRuns, httptest.NewRequest(http.MethodPost, "/api/data/getEvalCase", bytes.NewReader(tooManyRunsJSON)))
 	require.Equal(t, http.StatusBadRequest, wTooManyRuns.Code)
 
-	// Confirm empty search result Arrow stream still includes schema.
+	// 5.5 Dataset Overview & Cross-Run Case Outcomes (RPC + Arrow + OpenRPC validation)
+	overview := validateRPC("getEvalDatasetOverview", map[string]any{
+		"datasets":  []string{"orca-bench"},
+		"minRuns":   1,
+		"caseLimit": 10,
+		"caseSort":  map[string]any{"field": "passPowK", "direction": "asc"},
+	}).(map[string]any)
+	overviewSummary := overview["summary"].(map[string]any)
+	require.Equal(t, json.Number("2"), overviewSummary["runCount"])
+	require.Equal(t, json.Number("2"), overviewSummary["modelCount"])
+	require.Equal(t, json.Number("1"), overviewSummary["distinctCaseCount"])
+	overviewCases := overview["cases"].([]any)
+	require.Len(t, overviewCases, 1)
+	require.Equal(t, sharedCaseID, overviewCases[0].(map[string]any)["canonicalCaseKey"])
+
+	overviewBatch := readEvalArrowDataset(t, handler, "getEvalDatasetOverview", `{"datasets":["orca-bench"],"minRuns":1}`)
+	defer overviewBatch.Release()
+	require.Equal(t, int64(1), overviewBatch.NumRows())
+	overviewCasesArrow := overviewBatch.Column(overviewBatch.Schema().FieldIndices("cases")[0]).(*array.List).ListValues().(*array.Struct)
+	require.Equal(t, 1, overviewCasesArrow.Len())
+
+	caseOutcomes := validateRPC("getEvalDatasetCaseOutcomes", map[string]any{
+		"datasets":         []string{"orca-bench"},
+		"canonicalCaseKey": sharedCaseID,
+		"limit":            10,
+	}).(map[string]any)
+	require.Equal(t, sharedCaseID, caseOutcomes["canonicalCaseKey"])
+	require.Len(t, caseOutcomes["outcomes"].([]any), 2)
+
+	caseOutcomesBatch := readEvalArrowDataset(t, handler, "getEvalDatasetCaseOutcomes", `{"datasets":["orca-bench"],"canonicalCaseKey":"`+sharedCaseID+`"}`)
+	defer caseOutcomesBatch.Release()
+	require.Equal(t, int64(1), caseOutcomesBatch.NumRows())
+	outcomesArrow := caseOutcomesBatch.Column(caseOutcomesBatch.Schema().FieldIndices("outcomes")[0]).(*array.List).ListValues().(*array.Struct)
+	require.Equal(t, 2, outcomesArrow.Len())
+
+	// Overview & outcomes error mapping over JSON-RPC and Arrow (/api/data/{method})
+	wOverviewBadSort := httptest.NewRecorder()
+	mux.ServeHTTP(wOverviewBadSort, httptest.NewRequest(http.MethodPost, "/api/data/getEvalDatasetOverview", bytes.NewBufferString(`{"caseSort":{"field":"bad","direction":"asc"}}`)))
+	require.Equal(t, http.StatusBadRequest, wOverviewBadSort.Code)
+
+	wOverviewBadLimit := httptest.NewRecorder()
+	mux.ServeHTTP(wOverviewBadLimit, httptest.NewRequest(http.MethodPost, "/api/data/getEvalDatasetOverview", bytes.NewBufferString(`{"minRuns":0}`)))
+	require.Equal(t, http.StatusBadRequest, wOverviewBadLimit.Code)
+
+	wOutcomesMissing := httptest.NewRecorder()
+	mux.ServeHTTP(wOutcomesMissing, httptest.NewRequest(http.MethodPost, "/api/data/getEvalDatasetCaseOutcomes", bytes.NewBufferString(`{"canonicalCaseKey":"missing-case"}`)))
+	require.Equal(t, http.StatusNotFound, wOutcomesMissing.Code)
+
+	wOutcomesBlank := httptest.NewRecorder()
+	mux.ServeHTTP(wOutcomesBlank, httptest.NewRequest(http.MethodPost, "/api/data/getEvalDatasetCaseOutcomes", bytes.NewBufferString(`{"canonicalCaseKey":"   "}`)))
+	require.Equal(t, http.StatusBadRequest, wOutcomesBlank.Code)
+
+	// Confirm empty dataset overview Arrow stream preserves summary + 23-field cases list schema.
+	wOverviewEmpty := httptest.NewRecorder()
+	mux.ServeHTTP(wOverviewEmpty, httptest.NewRequest(http.MethodPost, "/api/data/getEvalDatasetOverview", bytes.NewBufferString(`{"datasets":["missing"]}`)))
+	require.Equal(t, http.StatusOK, wOverviewEmpty.Code)
+	require.Equal(t, "1", wOverviewEmpty.Header().Get("X-Arrow-Rows"))
+	ovEmptyReader, err := ipc.NewReader(bytes.NewReader(wOverviewEmpty.Body.Bytes()))
+	require.NoError(t, err)
+	require.True(t, ovEmptyReader.Next())
+	ovEmptyRec := ovEmptyReader.RecordBatch()
+	ovCasesType := ovEmptyRec.Column(ovEmptyRec.Schema().FieldIndices("cases")[0]).DataType().(*arrow.ListType).Elem().(*arrow.StructType)
+	require.Equal(t, 23, ovCasesType.NumFields())
+	ovEmptyReader.Release()
+
+	// Confirm empty search result Arrow stream still includes schema including new EvalRunSummary fields.
 	wEmpty := httptest.NewRecorder()
 	mux.ServeHTTP(wEmpty, httptest.NewRequest(http.MethodPost, "/api/data/searchEvalRunSummaries", bytes.NewBufferString(`{"datasets":["missing"]}`)))
 	require.Equal(t, http.StatusOK, wEmpty.Code)
@@ -325,7 +391,20 @@ func TestEvalsOpenRPCAndArrowEndToEnd(t *testing.T) {
 	emptyReader, err := ipc.NewReader(bytes.NewReader(wEmpty.Body.Bytes()))
 	require.NoError(t, err)
 	require.NotEmpty(t, emptyReader.Schema().Fields())
+	require.NotEmpty(t, emptyReader.Schema().FieldIndices("passAt1"))
+	require.NotEmpty(t, emptyReader.Schema().FieldIndices("passPowK"))
+	require.NotEmpty(t, emptyReader.Schema().FieldIndices("passAtK"))
+	require.NotEmpty(t, emptyReader.Schema().FieldIndices("repeatScope"))
+	require.NotEmpty(t, emptyReader.Schema().FieldIndices("costSource"))
+	require.NotEmpty(t, emptyReader.Schema().FieldIndices("durationSource"))
 	emptyReader.Release()
+
+	// Verify OpenAPI /api/data/{method} advertises overview Arrow methods when Evals are built.
+	openAPI := apidoc.OpenAPIDocument()
+	dataMethodParam := openAPI["paths"].(map[string]any)["/api/data/{method}"].(map[string]any)["post"].(map[string]any)["parameters"].([]any)[0].(map[string]any)
+	enumMethods := dataMethodParam["schema"].(map[string]any)["enum"].([]string)
+	require.Contains(t, enumMethods, "getEvalDatasetOverview")
+	require.Contains(t, enumMethods, "getEvalDatasetCaseOutcomes")
 
 	// Verify missing required positional slot errors cleanly before hitting store.
 	_, err = handler.Handle(context.Background(), createRPCRequest("getEvalCase", []any{[]string{run1}}))
@@ -342,6 +421,71 @@ func TestEvalsOpenRPCAndArrowEndToEnd(t *testing.T) {
 	remaining := validateRPC("searchEvalRunSummaries", map[string]any{}).([]any)
 	require.Empty(t, remaining)
 }
+
+func TestEvalsDatasetCaseOutcomesOver64RunsOpenRPCAndArrow(t *testing.T) {
+	handler, st := newRPCTestHandler(t)
+	redactor, err := redaction.Default()
+	require.NoError(t, err)
+
+	const totalRuns = 73
+	for i := 0; i < totalRuns; i++ {
+		passed := i%4 == 0
+		status := "failed"
+		if passed {
+			status = "passed"
+		}
+		_, inErr := evals.IngestExperiment(t.Context(), st, evals.ExperimentBatch{
+			Evaluation:        "o11y-bench",
+			Name:              fmt.Sprintf("run-%02d", i),
+			Source:            "harbor",
+			SourceEvalID:      strPtrEval(fmt.Sprintf("eval-73-%02d", i)),
+			Model:             strPtrEval("model-x"),
+			ObservedTimestamp: uint64(1700000000000000000 + i*1000),
+			Results: []evals.ResultInput{
+				{
+					Case: evals.CaseInput{
+						SourceCaseID: strPtrEval("shared-hard-case"),
+						Name:         strPtrEval("Shared Hard Case"),
+						Input:        evals.StringValue("task prompt"),
+					},
+					Status: ptrStatus(status),
+					Grades: []evals.GradeInput{{Name: strPtrEval("reward"), Passed: boolPtrEval(passed), Score: f64PtrEval(map[bool]float64{true: 1.0, false: 0.0}[passed])}},
+				},
+			},
+		}, redactor)
+		require.NoError(t, inErr)
+	}
+
+	document := apidoc.OpenRPCDocument()
+	schemas := document["components"].(map[string]any)["schemas"].(map[string]any)
+	var outcomesSpec apidoc.RPCMethodDescription
+	for _, spec := range document["methods"].([]apidoc.RPCMethodDescription) {
+		if spec.Name == "getEvalDatasetCaseOutcomes" {
+			outcomesSpec = spec
+			break
+		}
+	}
+	require.Equal(t, "getEvalDatasetCaseOutcomes", outcomesSpec.Name)
+
+	res, callErr := handler.Handle(context.Background(), createRPCRequest("getEvalDatasetCaseOutcomes", map[string]any{
+		"datasets":         []string{"o11y-bench"},
+		"canonicalCaseKey": "shared-hard-case",
+	}))
+	require.NoError(t, callErr)
+	raw, mErr := json.Marshal(res)
+	require.NoError(t, mErr)
+	var decoded any
+	require.NoError(t, rpc.DecodeParams(raw, &decoded))
+	require.NoError(t, checkRPCWireSchema(outcomesSpec.Result.Schema, decoded, schemas))
+	require.Len(t, decoded.(map[string]any)["outcomes"].([]any), totalRuns)
+
+	batch := readEvalArrowDataset(t, handler, "getEvalDatasetCaseOutcomes", `{"datasets":["o11y-bench"],"canonicalCaseKey":"shared-hard-case"}`)
+	defer batch.Release()
+	outcomesCol := batch.Column(batch.Schema().FieldIndices("outcomes")[0]).(*array.List).ListValues().(*array.Struct)
+	require.Equal(t, totalRuns, outcomesCol.Len())
+}
+
+func ptrStatus(s string) *string { return &s }
 
 func readEvalArrowDataset(t *testing.T, h *rpc.Handler, method, params string) arrow.RecordBatch {
 	t.Helper()

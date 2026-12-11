@@ -2,6 +2,8 @@ import { describe, expect, it } from 'vitest'
 import {
   evalAttributeDefinitions,
   evalCaseDetail,
+  evalDatasetCaseOutcomes,
+  evalDatasetOverview,
   evalRunSummaries,
   evalRunView,
   evalStepDetail,
@@ -9,6 +11,8 @@ import {
 import {
   evalAttributeDefinitionsTable,
   evalCaseDetailTable,
+  evalDatasetCaseOutcomesTable,
+  evalDatasetOverviewTable,
   evalRunSummariesTable,
   evalRunViewTable,
   evalStepDetailTable,
@@ -533,5 +537,229 @@ describe('arrow-evals decoders', () => {
     expect(detail.cases[0]?.results[0]?.cost).toBeNull()
     expect(detail.cases[0]?.results[0]?.grades[0]?.score).toBeNull()
     expect(detail.cases[0]?.results[0]?.steps[0]?.cost).toBeNull()
+  })
+
+  it('decodes repeat, pass@1/pass^k/pass@k, and metric provenance fields on EvalRunSummary', () => {
+    const table = evalRunSummariesTable([
+      {
+        id: '33333333-3333-3333-3333-333333333333',
+        evaluation: 'orca-bench-rca',
+        name: 'partial-repeat-run',
+        source: 'harbor',
+        observedTimestamp: 1_700_000_500_000_000_000n,
+        duration: 12_500_000_000n,
+        storedDuration: null,
+        computedDuration: 12_500_000_000n,
+        durationSource: 'computed',
+        totalCost: 0.75,
+        storedCost: 0.75,
+        computedCost: 0.71,
+        costSource: 'stored',
+        costCurrency: 'USD',
+        caseCount: 10,
+        resultCount: 24,
+        repeatCount: null,
+        minRepeats: 1,
+        maxRepeats: 3,
+        repeatScope: 'partial',
+        passedCount: 6,
+        failedCount: 3,
+        errorCount: 1,
+        gradedCaseCount: 9,
+        ungradedCaseCount: 1,
+        unrunCaseCount: 0,
+        gradedResultCount: 22,
+        ungradedResultCount: 2,
+        errorResultCount: 1,
+        hasPassRule: true,
+        hasError: true,
+        passRate: 0.6667,
+        passAt1: 0.72,
+        passPowK: 0.6667,
+        passAtK: 0.8889,
+        toolCallCount: 42,
+        hasToolError: false,
+      },
+    ])
+
+    const [summary] = evalRunSummaries(ipcFrame(table))
+    expect(summary).toMatchObject({
+      id: '33333333-3333-3333-3333-333333333333',
+      storedDuration: null,
+      computedDuration: 12_500_000_000n,
+      durationSource: 'computed',
+      storedCost: 0.75,
+      computedCost: 0.71,
+      costSource: 'stored',
+      minRepeats: 1,
+      maxRepeats: 3,
+      repeatScope: 'partial',
+      gradedCaseCount: 9,
+      ungradedCaseCount: 1,
+      unrunCaseCount: 0,
+      gradedResultCount: 22,
+      ungradedResultCount: 2,
+      errorResultCount: 1,
+      passAt1: 0.72,
+      passPowK: 0.6667,
+      passAtK: 0.8889,
+    })
+  })
+
+  it('decodes evalDatasetOverview including empty cases lists and BigInt durations', () => {
+    const table = evalDatasetOverviewTable({
+      summary: {
+        runCount: 4,
+        modelCount: 3,
+        distinctCaseCount: 2,
+        totalResultCount: 16,
+        partialRepeatRunCount: 1,
+        ungradedResultCount: 2,
+        errorResultCount: 1,
+        storedCostRunCount: 3,
+        computedCostRunCount: 1,
+        storedDurationRunCount: 2,
+        computedDurationRunCount: 2,
+        meanPassAt1: 0.74,
+        meanPassPowK: 0.62,
+        meanPassAtK: 0.85,
+        medianRunCost: 1.42,
+        costCurrency: 'USD',
+        medianRunDuration: 14_200_000_000n,
+      },
+      cases: [
+        {
+          canonicalCaseKey: 'checkout-timeout',
+          sourceCaseID: 'checkout-timeout',
+          caseName: 'Checkout timeout retry loop',
+          minOrdinal: 0,
+          runCount: 4,
+          evaluatedRunCount: 4,
+          passedAllRuns: 1,
+          passedAnyRuns: 2,
+          failedAllRuns: 2,
+          errorRuns: 1,
+          totalTrials: 12,
+          passedTrials: 4,
+          failedTrials: 6,
+          errorTrials: 2,
+          ungradedTrials: 0,
+          passAt1: 0.3333,
+          passPowK: 0.25,
+          passAtK: 0.5,
+          meanScore: 0.4,
+          meanCost: 0.24,
+          costCurrency: 'USD',
+          meanDuration: 9_800_000_000n,
+          meanToolCalls: 6.5,
+        },
+      ],
+    })
+
+    const overview = evalDatasetOverview(ipcFrame(table))
+    expect(overview.summary).toMatchObject({
+      runCount: 4,
+      modelCount: 3,
+      distinctCaseCount: 2,
+      partialRepeatRunCount: 1,
+      meanPassAt1: 0.74,
+      meanPassPowK: 0.62,
+      meanPassAtK: 0.85,
+      medianRunCost: 1.42,
+      costCurrency: 'USD',
+      medianRunDuration: 14_200_000_000n,
+    })
+    expect(overview.cases).toHaveLength(1)
+    expect(overview.cases[0]).toMatchObject({
+      canonicalCaseKey: 'checkout-timeout',
+      sourceCaseID: 'checkout-timeout',
+      caseName: 'Checkout timeout retry loop',
+      minOrdinal: 0,
+      runCount: 4,
+      errorRuns: 1,
+      passAt1: 0.3333,
+      passPowK: 0.25,
+      passAtK: 0.5,
+      meanCost: 0.24,
+      meanDuration: 9_800_000_000n,
+      meanToolCalls: 6.5,
+    })
+
+    const emptyOverview = evalDatasetOverview(
+      ipcFrame(
+        evalDatasetOverviewTable({
+          summary: {
+            runCount: 0,
+          },
+          cases: [],
+        })
+      )
+    )
+    expect(emptyOverview.summary.runCount).toBe(0)
+    expect(emptyOverview.summary.medianRunDuration).toBeNull()
+    expect(emptyOverview.cases).toEqual([])
+  })
+
+  it('decodes evalDatasetCaseOutcomes with Variant metadata and run outcomes', () => {
+    const table = evalDatasetCaseOutcomesTable({
+      canonicalCaseKey: 'checkout-timeout',
+      sourceCaseID: 'checkout-timeout',
+      caseName: 'Checkout timeout retry loop',
+      inputPreview: 'Investigate gateway 504 spikes on /checkout',
+      metadata: {
+        kind: 'map',
+        value: [{ key: 'tier', value: { kind: 'string', value: 'p0' } }],
+      },
+      outcomes: [
+        {
+          runID: 'run-1',
+          runName: 'claude-sonnet-4-6',
+          model: 'claude-sonnet-4-6',
+          agent: 'claude-code',
+          promptVariant: 'v2',
+          caseID: 'case-run-1',
+          trialCount: 3,
+          passedTrials: 2,
+          failedTrials: 1,
+          errorTrials: 1,
+          ungradedTrials: 0,
+          passedAll: false,
+          passedAny: true,
+          meanScore: 0.67,
+          cost: 0.18,
+          costCurrency: 'USD',
+          duration: 6_400_000_000n,
+          toolCallCount: 4,
+          firstErrorMessage: 'context deadline exceeded',
+        },
+      ],
+    })
+
+    const detail = evalDatasetCaseOutcomes(ipcFrame(table))
+    expect(detail.canonicalCaseKey).toBe('checkout-timeout')
+    expect(detail.sourceCaseID).toBe('checkout-timeout')
+    expect(detail.caseName).toBe('Checkout timeout retry loop')
+    expect(detail.inputPreview).toBe(
+      'Investigate gateway 504 spikes on /checkout'
+    )
+    expect(detail.metadata).toMatchObject({
+      kind: 'map',
+      value: [{ key: 'tier', value: { kind: 'string', value: 'p0' } }],
+    })
+    expect(detail.outcomes).toHaveLength(1)
+    expect(detail.outcomes[0]).toMatchObject({
+      runID: 'run-1',
+      runName: 'claude-sonnet-4-6',
+      caseID: 'case-run-1',
+      trialCount: 3,
+      passedTrials: 2,
+      failedTrials: 1,
+      errorTrials: 1,
+      passedAll: false,
+      passedAny: true,
+      cost: 0.18,
+      duration: 6_400_000_000n,
+      firstErrorMessage: 'context deadline exceeded',
+    })
   })
 })

@@ -221,6 +221,8 @@ const DISABLED_EVAL_API: typeof evalAPI = {
   getEvalRun: evalDisabled,
   getEvalCase: evalDisabled,
   getEvalStep: evalDisabled,
+  getEvalDatasetOverview: evalDisabled,
+  getEvalDatasetCaseOutcomes: evalDisabled,
   deleteEvalRun: evalDisabled,
   clearEvals: evalDisabled,
 }
