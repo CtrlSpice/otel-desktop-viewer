@@ -50,7 +50,9 @@
     drawerContent?: Snippet
     hideDrawer?: boolean
     revealDrawer?: boolean
+    navigationLeadingAfter?: Snippet
     navigationTrailing?: Snippet
+    overview?: Snippet
     banner?: Snippet
     footer?: Snippet
     children: Snippet
@@ -82,7 +84,9 @@
     drawerContent,
     hideDrawer = false,
     revealDrawer = false,
+    navigationLeadingAfter,
     navigationTrailing,
+    overview,
     banner,
     footer,
     children,
@@ -544,8 +548,14 @@
           }}
         />
       {/if}
+      {@render navigationLeadingAfter?.()}
     {/snippet}
   </WorkspaceToolbar>
+  {#if overview}<div
+      class="workspace-shell__overview min-w-0 shrink-0 bg-base-100"
+    >
+      {@render overview()}
+    </div>{/if}
   {#if banner}<div class="min-w-0 shrink-0">{@render banner()}</div>{/if}
   <div class="signal-drawer drawer drawer-open">
     <input
@@ -707,6 +717,11 @@
 
   .workspace-shell {
     @apply flex min-h-0 min-w-0 flex-1 flex-col;
+  }
+
+  .workspace-shell__overview:empty,
+  .workspace-shell__overview:not(:has(> *)) {
+    display: none;
   }
 
   .signal-drawer {

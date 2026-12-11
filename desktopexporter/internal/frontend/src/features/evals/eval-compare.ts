@@ -14,12 +14,14 @@ import { AUTOMATIC_COLOR_SLOTS } from '@/themes/service-ink-slots'
 import { colorIdentityHash } from '@/utils/colours/color-slots'
 import { formatDuration } from '@/utils/time'
 import {
+  EVAL_METRIC_HELP,
   costColumnHeaderLabel,
   evalRunDisplayName,
   evalRunDisplayNames,
   evalRunModelQualifier,
   formatEvalCompactDuration,
   formatEvalCost,
+  formatEvalPercent,
   formatEvalScore,
   formatEvalTokens,
   type EvalCurrencyMode,
@@ -95,9 +97,17 @@ export function nonErrorRunPalette(theme: string): readonly string[] {
     : NON_ERROR_RUN_PALETTE_DARK
 }
 
+const RESERVED_OUTCOME_HEX = new Set([
+  '#ed7d93',
+  '#9b334e',
+  '#bcd943',
+  '#7bc6c4',
+])
+
 function isReservedOutcomeHue(hex: string): boolean {
+  if (RESERVED_OUTCOME_HEX.has(hex.toLowerCase())) return true
   const hue = hexHue(hex)
-  return hue !== null && (hue >= 295 || hue <= 25 || (hue >= 70 && hue <= 175))
+  return hue !== null && (hue >= 295 || hue <= 25 || (hue >= 70 && hue <= 185))
 }
 
 function hexRgb(hex: string): [number, number, number] | null {
@@ -238,8 +248,10 @@ function contrastingEvalSlots(
 }
 
 export function defaultEvalRunColor(runID: string, theme: string = ''): string {
-  const pool = nonErrorRunPalette(theme)
-  return pool[colorIdentityHash(runID) % pool.length]!
+  const pool = contrastingEvalSlots(theme, [], new Set())
+  const fallback = nonErrorRunPalette(theme)
+  const choices = pool.length > 0 ? pool : fallback
+  return choices[colorIdentityHash(runID) % choices.length]!
 }
 
 export function assignEvalRunColors(
@@ -248,42 +260,9 @@ export function assignEvalRunColors(
   overrides?: ReadonlyMap<string, string>
 ): Map<string, string> {
   const colors = new Map<string, string>()
-  const palette = getSeriesPalette(theme)
-  const seedHues: number[] = []
-  const seedInks = new Set<string>()
-  const usedHex = new Set<string>()
-  const colorToInk = new Map<string, string>()
-  for (let i = 0; i < palette.length; i++) {
-    const color = palette[i]
-    const ink = GRAPH_SWATCHES[i]?.ink
-    if (color && ink) colorToInk.set(color.toLowerCase(), ink)
-  }
-
-  if (overrides) {
-    for (const runID of runIDs) {
-      const custom = overrides.get(runID)
-      if (!custom || colors.has(runID)) continue
-      colors.set(runID, custom)
-      usedHex.add(custom.toLowerCase())
-      const h = hexHue(custom)
-      if (h !== null) seedHues.push(h)
-      const ink = colorToInk.get(custom.toLowerCase())
-      if (ink) seedInks.add(ink)
-    }
-  }
-
-  const orderedPool = contrastingEvalSlots(theme, seedHues, seedInks).filter(
-    color => !usedHex.has(color.toLowerCase())
-  )
-  let nextIdx = 0
   for (const runID of runIDs) {
-    if (colors.has(runID)) continue
-    const color =
-      orderedPool[nextIdx] ??
-      nonErrorRunPalette(theme)[nextIdx % nonErrorRunPalette(theme).length] ??
-      defaultEvalRunColor(runID, theme)
-    colors.set(runID, color)
-    nextIdx++
+    const custom = overrides?.get(runID)
+    colors.set(runID, custom ?? defaultEvalRunColor(runID, theme))
   }
   return colors
 }
@@ -363,6 +342,21 @@ export type EvalCompareRow = {
   readonly entriesByRunID: Map<string, EvalCompareCaseEntry>
   readonly hasRegression: boolean
   readonly regressedRunIDs: readonly string[]
+  readonly evaluatedRuns: number
+  readonly passedAllRuns: number
+  readonly passPowK: number | null
+  readonly passAt1: number | null
+}
+
+export type EvalCompareColumnGroup = EvalTreeColumnDef['group'] | 'cross-run'
+
+export type EvalCompareColumnKind =
+  EvalTreeColumnDef['kind'] | 'passPowK' | 'passAt1'
+
+export type EvalCompareColumnDef = Omit<EvalTreeColumnDef, 'kind' | 'group'> & {
+  readonly kind: EvalCompareColumnKind
+  readonly group: EvalCompareColumnGroup
+  readonly helpText?: string
 }
 
 export type EvalCompareRunTotals = {
@@ -453,11 +447,15 @@ export type EvalCompareTreeRow = {
   readonly toolsCell: EvalTextCell
   readonly tokensCell: EvalTextCell
   readonly costCell: EvalTextCell
+  readonly passPowKCell: EvalGraderCell
+  readonly passAt1Cell: EvalGraderCell
 }
 
 export type EvalCompareFooterTotals = {
   readonly caseCount: number
   readonly graderCells: ReadonlyMap<string, EvalGraderCell>
+  readonly passPowKText: string
+  readonly passAt1Text: string
   readonly durationText: string
   readonly toolsText: string
   readonly tokensText: string
@@ -954,6 +952,93 @@ export function compareCaseKey(
   return tc.sourceCaseID?.trim() || tc.id
 }
 
+type CompareRowCrossRunMetrics = {
+  readonly evaluatedRuns: number
+  readonly passedAllRuns: number
+  readonly passPowK: number | null
+  readonly passAt1: number | null
+}
+
+function computeCompareRowCrossRunMetrics(
+  runs: readonly EvalRunDetail[],
+  entriesByRunID: ReadonlyMap<string, EvalCompareCaseEntry>,
+  fallbackGraderName: string | null
+): CompareRowCrossRunMetrics {
+  let evaluatedRuns = 0
+  let passedAllRuns = 0
+  let passAt1Sum = 0
+
+  for (const run of runs) {
+    const entry = entriesByRunID.get(run.id)
+    if (!entry) continue
+    const tc = entry.evalCase
+    const results = tc.results
+    if (results.length === 0) continue
+
+    const primaryGrader =
+      run.graders[0] ?? results[0]?.grades[0]?.name ?? fallbackGraderName
+
+    let passedTrials = 0
+    let failedTrials = 0
+    let errorTrials = 0
+
+    for (const result of results) {
+      const statusLower = (result.status ?? '').trim().toLowerCase()
+      const resultError =
+        result.hasError ||
+        Boolean(result.errorMessage?.trim()) ||
+        statusLower === 'error' ||
+        statusLower === 'errored' ||
+        statusLower === 'crashed' ||
+        statusLower === 'timeout'
+
+      if (resultError) {
+        errorTrials++
+        continue
+      }
+
+      const matchedGrade = primaryGrader
+        ? result.grades.find(g => g.name === primaryGrader)
+        : result.grades[0]
+
+      if (matchedGrade?.passed === true) {
+        passedTrials++
+      } else if (matchedGrade?.passed === false) {
+        failedTrials++
+      } else if (statusLower === 'pass' || statusLower === 'passed') {
+        passedTrials++
+      } else if (statusLower === 'fail' || statusLower === 'failed') {
+        failedTrials++
+      }
+    }
+
+    const trialCount = results.length
+    if (trialCount > 0 && passedTrials + failedTrials + errorTrials > 0) {
+      evaluatedRuns++
+      if (passedTrials === trialCount && errorTrials === 0) {
+        passedAllRuns++
+      }
+      passAt1Sum += passedTrials / trialCount
+    }
+  }
+
+  if (evaluatedRuns === 0) {
+    return {
+      evaluatedRuns: 0,
+      passedAllRuns: 0,
+      passPowK: null,
+      passAt1: null,
+    }
+  }
+
+  return {
+    evaluatedRuns,
+    passedAllRuns,
+    passPowK: passedAllRuns / evaluatedRuns,
+    passAt1: passAt1Sum / evaluatedRuns,
+  }
+}
+
 export function buildEvalComparison(
   baseRun: EvalRunDetail,
   targetRuns: readonly EvalRunDetail[]
@@ -1057,6 +1142,11 @@ export function buildEvalComparison(
     const hasRegression = regressedRunIDs.length > 0
     if (hasRegression) regressedCaseIDs.push(caseID)
     const presentEntries = [...entriesByRunID.values()]
+    const crossRunMetrics = computeCompareRowCrossRunMetrics(
+      runs,
+      entriesByRunID,
+      primaryGraderName
+    )
 
     rows.push({
       caseID,
@@ -1072,6 +1162,10 @@ export function buildEvalComparison(
       entriesByRunID,
       hasRegression,
       regressedRunIDs,
+      evaluatedRuns: crossRunMetrics.evaluatedRuns,
+      passedAllRuns: crossRunMetrics.passedAllRuns,
+      passPowK: crossRunMetrics.passPowK,
+      passAt1: crossRunMetrics.passAt1,
     })
   }
 
@@ -1585,7 +1679,7 @@ function rowMetadataMap(
 
 export function buildEvalCompareColumnCatalog(
   model: EvalCompareModel
-): EvalTreeColumnDef[] {
+): EvalCompareColumnDef[] {
   const metaCounts = new Map<string, number>()
   for (const row of model.rows) {
     const meta = rowMetadataMap(row, model.runs)
@@ -1594,7 +1688,7 @@ export function buildEvalCompareColumnCatalog(
     }
   }
 
-  const metaDefs: EvalTreeColumnDef[] = [...metaCounts.entries()]
+  const metaDefs: EvalCompareColumnDef[] = [...metaCounts.entries()]
     .sort((a, b) => a[0].localeCompare(b[0], undefined, { numeric: true }))
     .map(([key, count]) => ({
       id: `meta:${key}`,
@@ -1609,7 +1703,7 @@ export function buildEvalCompareColumnCatalog(
       count,
     }))
 
-  const graderDefs: EvalTreeColumnDef[] = model.graders.map(name => {
+  const graderDefs: EvalCompareColumnDef[] = model.graders.map(name => {
     let count = 0
     for (const row of model.rows) {
       const cell = computeCompareCaseGraderCell(row, name, model)
@@ -1629,12 +1723,16 @@ export function buildEvalCompareColumnCatalog(
     }
   })
 
+  let passPowKCount = 0
+  let passAt1Count = 0
   let stepsCount = 0
   let durationCount = 0
   let toolsCount = 0
   let tokensCount = 0
   let costCount = 0
   for (const row of model.rows) {
+    if (row.passPowK !== null) passPowKCount++
+    if (row.passAt1 !== null) passAt1Count++
     let hasSteps = false
     let hasDur = false
     let hasTools = false
@@ -1656,7 +1754,36 @@ export function buildEvalCompareColumnCatalog(
     if (hasCost) costCount++
   }
 
-  const stepsDef: EvalTreeColumnDef = {
+  const crossRunDefs: EvalCompareColumnDef[] = [
+    {
+      id: 'passPowK',
+      kind: 'passPowK',
+      key: 'passPowK',
+      label: 'Pass^k',
+      pickerLabel: 'Pass^k',
+      group: 'cross-run',
+      numeric: true,
+      minWidth: 112,
+      defaultWidth: 124,
+      count: passPowKCount,
+      helpText: EVAL_METRIC_HELP.passPowK,
+    },
+    {
+      id: 'passAt1',
+      kind: 'passAt1',
+      key: 'passAt1',
+      label: 'Pass@1',
+      pickerLabel: 'Pass@1',
+      group: 'cross-run',
+      numeric: true,
+      minWidth: 108,
+      defaultWidth: 114,
+      count: passAt1Count,
+      helpText: EVAL_METRIC_HELP.passAt1,
+    },
+  ]
+
+  const stepsDef: EvalCompareColumnDef = {
     id: 'steps',
     kind: 'steps',
     key: 'steps',
@@ -1670,7 +1797,7 @@ export function buildEvalCompareColumnCatalog(
   }
 
   const isMultiRunRange = model.runs.length > 2
-  const otherRunFieldDefs: EvalTreeColumnDef[] = [
+  const otherRunFieldDefs: EvalCompareColumnDef[] = [
     {
       id: 'duration',
       kind: 'duration',
@@ -1721,14 +1848,21 @@ export function buildEvalCompareColumnCatalog(
     },
   ]
 
-  return [stepsDef, ...graderDefs, ...otherRunFieldDefs, ...metaDefs]
+  return [
+    stepsDef,
+    ...graderDefs,
+    ...crossRunDefs,
+    ...otherRunFieldDefs,
+    ...metaDefs,
+  ]
 }
 
 export function compareColumnOptionsForPicker(
-  catalog: readonly EvalTreeColumnDef[]
+  catalog: readonly EvalCompareColumnDef[]
 ): TableColumnOption[] {
-  const orderedGroups: EvalTreeColumnDef['group'][] = [
+  const orderedGroups: EvalCompareColumnGroup[] = [
     'graders',
+    'cross-run',
     'run fields',
     'test case metadata',
   ]
@@ -1909,6 +2043,28 @@ export function sortEvalCompareTreeCases(
       return left.ordinal - right.ordinal
     }
 
+    if (sort.key === 'passPowK') {
+      const cmp = compareMetricNullableNumber(
+        left.passPowK,
+        right.passPowK,
+        mult
+      )
+      if (cmp !== null && cmp !== 0) return cmp
+      const tie = compareMetricNullableNumber(left.passAt1, right.passAt1, mult)
+      return (tie ?? 0) || left.ordinal - right.ordinal
+    }
+
+    if (sort.key === 'passAt1') {
+      const cmp = compareMetricNullableNumber(left.passAt1, right.passAt1, mult)
+      if (cmp !== null && cmp !== 0) return cmp
+      const tie = compareMetricNullableNumber(
+        left.passPowK,
+        right.passPowK,
+        mult
+      )
+      return (tie ?? 0) || left.ordinal - right.ordinal
+    }
+
     if (sort.key === 'steps') {
       const rowMaxSteps = (r: EvalCompareRow): number | null => {
         let max = 0
@@ -2052,6 +2208,14 @@ function caseTreeNodeDot(
 
 const EMPTY_COLLAPSED_STEP_SET: ReadonlySet<string> = new Set()
 
+const EMPTY_CROSS_RUN_CELL: EvalGraderCell = {
+  dot: 'none',
+  valueText: '',
+  qualifier: '',
+  sortRank: null,
+  sortScore: null,
+}
+
 function buildCompareStepDraftRow(
   node: VisibleEvalStepNode,
   caseID: string,
@@ -2118,6 +2282,8 @@ function buildCompareStepDraftRow(
       hasError: false,
       subtle: true,
     },
+    passPowKCell: EMPTY_CROSS_RUN_CELL,
+    passAt1Cell: EMPTY_CROSS_RUN_CELL,
   }
 }
 
@@ -2256,6 +2422,26 @@ export function buildEvalCompareTreeRows(
       costCell: costBadge
         ? { text: costBadge.text, hasError: false, subtle: false }
         : EMPTY_TEXT_CELL,
+      passPowKCell:
+        row.passPowK !== null && row.evaluatedRuns > 0
+          ? {
+              dot: 'none',
+              valueText: formatEvalPercent(row.passPowK),
+              qualifier: `(${row.passedAllRuns}/${row.evaluatedRuns})`,
+              sortRank: null,
+              sortScore: row.passPowK,
+            }
+          : EMPTY_CROSS_RUN_CELL,
+      passAt1Cell:
+        row.passAt1 !== null
+          ? {
+              dot: 'none',
+              valueText: formatEvalPercent(row.passAt1),
+              qualifier: '',
+              sortRank: null,
+              sortScore: row.passAt1,
+            }
+          : EMPTY_CROSS_RUN_CELL,
     })
 
     if (directChildCount === 0 || isCollapsed) continue
@@ -2359,6 +2545,8 @@ export function buildEvalCompareTreeRows(
           hasError: false,
           subtle: true,
         },
+        passPowKCell: EMPTY_CROSS_RUN_CELL,
+        passAt1Cell: EMPTY_CROSS_RUN_CELL,
       })
 
       if (steps.length > 0 && stepsExpanded) {
@@ -2442,6 +2630,38 @@ function formatCompactDurationRange(minD: bigint, maxD: bigint): string {
   return `${minStr} - ${maxStr}`
 }
 
+type CrossRunFooterSummary = {
+  readonly passPowKText: string
+  readonly passAt1Text: string
+}
+
+function computeCrossRunFooterSummary(
+  visibleCases: readonly EvalCompareRow[]
+): CrossRunFooterSummary {
+  let passPowKSum = 0
+  let passPowKCount = 0
+  let passAt1Sum = 0
+  let passAt1Count = 0
+
+  for (const row of visibleCases) {
+    if (row.passPowK !== null && isFiniteEvalNumber(row.passPowK)) {
+      passPowKSum += row.passPowK
+      passPowKCount++
+    }
+    if (row.passAt1 !== null && isFiniteEvalNumber(row.passAt1)) {
+      passAt1Sum += row.passAt1
+      passAt1Count++
+    }
+  }
+
+  return {
+    passPowKText:
+      passPowKCount > 0 ? formatEvalPercent(passPowKSum / passPowKCount) : '',
+    passAt1Text:
+      passAt1Count > 0 ? formatEvalPercent(passAt1Sum / passAt1Count) : '',
+  }
+}
+
 export function computeCompareFooterTotals(
   model: EvalCompareModel,
   visibleCases: readonly EvalCompareRow[]
@@ -2451,12 +2671,16 @@ export function computeCompareFooterTotals(
     return {
       caseCount: 0,
       graderCells,
+      passPowKText: '',
+      passAt1Text: '',
       durationText: '',
       toolsText: '',
       tokensText: '',
       costText: '',
     }
   }
+
+  const crossRunFooter = computeCrossRunFooterSummary(visibleCases)
 
   if (model.runs.length !== 2) {
     for (const graderName of model.graders) {
@@ -2589,6 +2813,8 @@ export function computeCompareFooterTotals(
     return {
       caseCount: visibleCases.length,
       graderCells,
+      passPowKText: crossRunFooter.passPowKText,
+      passAt1Text: crossRunFooter.passAt1Text,
       durationText,
       toolsText,
       tokensText,
@@ -2720,6 +2946,8 @@ export function computeCompareFooterTotals(
   return {
     caseCount: visibleCases.length,
     graderCells,
+    passPowKText: crossRunFooter.passPowKText,
+    passAt1Text: crossRunFooter.passAt1Text,
     durationText: anyDur ? (formatDurationDelta(0n, durDiff)?.text ?? '') : '',
     toolsText: anyTools ? (formatCountDelta(0, toolDiff)?.text ?? '') : '',
     tokensText: anyTok ? (formatTokenDelta(0n, tokDiff)?.text ?? '') : '',
@@ -2879,6 +3107,47 @@ export function serializeEvalComparisonJSON(
 
 export function evalComparisonDownloadFilename(row: EvalCompareRow): string {
   return `eval-compare-${row.caseID}.json`
+}
+
+export type EvalCompareBaseSwapResult = {
+  readonly baseRunID: string
+  readonly targetRunIDs: string[]
+}
+
+/** Swap nextBaseRunID into baseRunID while moving the previous base into targetRunIDs. */
+export function swapCompareBase(
+  baseRunID: string,
+  targetRunIDs: readonly string[],
+  nextBaseRunID: string
+): EvalCompareBaseSwapResult {
+  const idx = targetRunIDs.indexOf(nextBaseRunID)
+  if (nextBaseRunID === baseRunID || idx === -1) {
+    return { baseRunID, targetRunIDs: [...targetRunIDs] }
+  }
+  const nextTargets = [...targetRunIDs]
+  nextTargets[idx] = baseRunID
+  return { baseRunID: nextBaseRunID, targetRunIDs: nextTargets }
+}
+
+/** Uncheck runID from Compare, promoting the first remaining target when unchecking base. */
+export function uncheckCompareRun(
+  baseRunID: string,
+  targetRunIDs: readonly string[],
+  runID: string
+): EvalCompareBaseSwapResult {
+  if (runID !== baseRunID) {
+    return {
+      baseRunID,
+      targetRunIDs: targetRunIDs.filter(id => id !== runID),
+    }
+  }
+  if (targetRunIDs.length === 0) {
+    return { baseRunID, targetRunIDs: [] }
+  }
+  return {
+    baseRunID: targetRunIDs[0]!,
+    targetRunIDs: targetRunIDs.slice(1),
+  }
 }
 
 // Re-export helpers for direct unit testing or callers when inspecting tree metrics.

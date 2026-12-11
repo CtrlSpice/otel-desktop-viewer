@@ -1,14 +1,110 @@
+import { scaleLinear } from 'd3-scale'
+import { area, line } from 'd3-shape'
 import type { EvalStep } from '@/types/eval-types'
-import { formatEvalCost, type EvalCurrencyMode } from '../eval-format'
+import {
+  formatEvalCompactTokens,
+  formatEvalCost,
+  type EvalCurrencyMode,
+} from '../eval-format'
 import { isEvalStepFailed, stepDisplayName } from '../eval-steps'
 
-export const MAX_SINGLE_STEP_BAR_WIDTH_PX = 9.5
-export const MIN_SINGLE_STEP_BAR_WIDTH_PX = 5.5
-export const MAX_COMPARE_DUO_BAR_WIDTH_PX = 8.5
-export const MIN_COMPARE_DUO_STEP_BAR_WIDTH_PX = 5
-export const MAX_COMPARE_MULTI_BAR_WIDTH_PX = 7
-export const MIN_COMPARE_MULTI_STEP_BAR_WIDTH_PX = 4
-export const COMPARE_BAR_GAP_PX = 1
+export const STEP_CHART_DOMAIN_PAD = 0.5
+
+/** Compute the full continuous X domain covering steps 1..maxStepCount with half-step margins. */
+export function computeStepChartFullDomain(
+  maxStepCount: number
+): [number, number] {
+  const safeMax = Math.max(1, Math.trunc(maxStepCount))
+  return [STEP_CHART_DOMAIN_PAD, safeMax + STEP_CHART_DOMAIN_PAD]
+}
+
+/** Compute an upper Y bound with slight headroom above peak values so error dots are never clipped. */
+export function computeStepChartYDomainMax(
+  maxDataValue: number,
+  metric: EvalStepChartMetric
+): number {
+  if (!Number.isFinite(maxDataValue) || maxDataValue <= 0) {
+    return metric === 'cost' ? 0.01 : 10
+  }
+  const paddedMax = maxDataValue * 1.06
+  const scale = scaleLinear().domain([0, paddedMax]).nice(3)
+  const upper = Number(scale.domain()[1])
+  return Number.isFinite(upper) && upper > 0 ? upper : paddedMax
+}
+
+/** Generate non-overlapping integer step ticks strictly inside the visible X domain. */
+export function computeNumericStepTicks(
+  domainMin: number,
+  domainMax: number,
+  maxStepCount: number,
+  plotInnerWidth: number
+): number[] {
+  const safeMax = Math.max(0, Math.trunc(maxStepCount))
+  if (safeMax <= 0) return []
+  const lo = Math.min(domainMin, domainMax)
+  const hi = Math.max(domainMin, domainMax)
+  const startStep = Math.max(1, Math.ceil(lo - 0.001))
+  const endStep = Math.min(safeMax, Math.floor(hi + 0.001))
+  if (startStep > endStep) {
+    const mid = Math.max(1, Math.min(safeMax, Math.round((lo + hi) / 2)))
+    return [mid]
+  }
+  const visibleCount = endStep - startStep + 1
+  const maxLabels = Math.max(2, Math.floor(Math.max(80, plotInnerWidth) / 38))
+  if (visibleCount <= maxLabels) {
+    const ticks: number[] = []
+    for (let s = startStep; s <= endStep; s++) {
+      ticks.push(s)
+    }
+    return ticks
+  }
+  const stride = Math.max(
+    1,
+    Math.ceil((visibleCount - 1) / Math.max(1, maxLabels - 1))
+  )
+  const ticks: number[] = []
+  for (let s = startStep; s <= endStep; s += stride) {
+    ticks.push(s)
+  }
+  const last = ticks[ticks.length - 1]
+  if (last !== undefined && last < endStep) {
+    if (endStep - last >= stride * 0.6) {
+      ticks.push(endStep)
+    } else {
+      ticks[ticks.length - 1] = endStep
+    }
+  }
+  const span = hi - lo
+  const width = Math.max(80, plotInnerWidth)
+  while (ticks.length > 1 && span > 0) {
+    const tail = ticks[ticks.length - 1]
+    const px = ((tail - lo) / span) * width
+    const halfWidth = Math.max(6, String(tail).length * 3.5)
+    if (px + halfWidth <= width + 4) break
+    ticks.pop()
+  }
+  return ticks
+}
+
+export function formatStepChartYAxisOptionLabel(
+  metric: EvalStepChartMetric,
+  currencyMode: {
+    readonly kind: 'none' | 'single' | 'mixed'
+    readonly currency?: string
+  }
+): string {
+  if (metric === 'tokens') return 'Tokens'
+  if (currencyMode.kind === 'single' && currencyMode.currency?.trim()) {
+    return `Cost (${currencyMode.currency.trim()})`
+  }
+  return 'Cost'
+}
+
+export function formatStepChartYAxisControlLabel(
+  model: EvalStepChartModel
+): string {
+  return formatStepChartYAxisOptionLabel(model.metric, model.currencyMode)
+}
 
 export type EvalStepChartMetric = 'tokens' | 'cost'
 
@@ -98,34 +194,32 @@ export type EvalStepChartModel = {
   readonly hasPositiveMetric: boolean
   readonly hasChartContent: boolean
   readonly maxStepCount: number
-  readonly xTickKeys: readonly string[]
   readonly yAxisLabel: string
   readonly currencyMode: EvalCurrencyMode
   readonly slots: readonly EvalStepChartSlot[]
   readonly slotByKey: ReadonlyMap<string, EvalStepChartSlot>
 }
 
-export type StepSlotClusterLayout = {
-  readonly clusterX: number
-  readonly clusterWidth: number
-  readonly barWidth: number
-  readonly gap: number
-}
-
-export type StepSlotBarGeometry = {
-  readonly x: number
-  readonly width: number
-}
-
-export type StepSlotPlacedBar = {
+export type EvalStepLinePoint = {
+  readonly stepOrder: number
+  readonly stepIndex: number
+  readonly value: number
   readonly bar: EvalStepChartBar
-  readonly x: number
-  readonly width: number
 }
 
-export type StepSlotVisibleBarsGeometry = {
-  readonly cluster: StepSlotClusterLayout
-  readonly bars: readonly StepSlotPlacedBar[]
+export type EvalStepLineSeries = {
+  readonly groupKey: string
+  readonly groupIndex: number
+  readonly runID: string
+  readonly color: string
+  readonly seriesLabel: string
+  readonly points: readonly EvalStepLinePoint[]
+}
+
+export type EvalStepHighlightDot = {
+  readonly key: string
+  readonly slotKey: string
+  readonly bar: EvalStepChartBar
 }
 
 type StepTokenTotals = {
@@ -355,196 +449,191 @@ export function detectStepChartAvailability(
   }
 }
 
-export function buildStepBandTicks(maxStepCount: number): string[] {
-  if (maxStepCount <= 0) return []
-  if (maxStepCount === 1) return ['1']
-  if (maxStepCount <= 5) {
-    const small: string[] = []
-    for (let step = 1; step <= maxStepCount; step++) {
-      small.push(String(step))
-    }
-    return small
-  }
-  const ticks: number[] = []
-  for (let step = 1; step <= maxStepCount; step += 3) {
-    if (step === maxStepCount || maxStepCount - step >= 2) {
-      ticks.push(step)
-    }
-  }
-  if (ticks[ticks.length - 1] !== maxStepCount) {
-    ticks.push(maxStepCount)
-  }
-  return ticks.map(String)
-}
+export const formatStepAxisTokens = formatEvalCompactTokens
 
-function formatCompactScaled(scaled: number, maxDecimals: number): string {
-  const factor = 10 ** maxDecimals
-  const rounded = Math.round(scaled * factor) / factor
-  return Number.isInteger(rounded) ? rounded.toFixed(0) : String(rounded)
-}
-
-export function formatStepAxisTokens(value: number): string {
-  if (!Number.isFinite(value)) return ''
-  if (value === 0) return '0'
-  const abs = Math.abs(value)
-  if (abs < 1_000) {
-    return String(Math.round(value))
+/** Collect measured positive points per group in step order without inserting fake zero drops. */
+export function buildEvalStepLineSeries(
+  model: EvalStepChartModel,
+  groups: readonly EvalStepChartGroupInput[]
+): EvalStepLineSeries[] {
+  const buckets = new Map<string, EvalStepLinePoint[]>()
+  for (const group of groups) {
+    buckets.set(group.groupKey, [])
   }
-  if (abs < 1_000_000) {
-    return `${formatCompactScaled(value / 1_000, 1)}k`
-  }
-  return `${formatCompactScaled(value / 1_000_000, 2)}M`
-}
 
-type StepBarDimensions = {
-  readonly barWidth: number
-  readonly gap: number
-}
-
-function stepBarDimensions(
-  bandwidth: number,
-  groupCount: number
-): StepBarDimensions {
-  if (groupCount <= 1) {
-    const usable = bandwidth * 0.62
-    return {
-      barWidth: Math.min(
-        MAX_SINGLE_STEP_BAR_WIDTH_PX,
-        Math.max(MIN_SINGLE_STEP_BAR_WIDTH_PX, usable)
-      ),
-      gap: 0,
+  for (const slot of model.slots) {
+    for (const bar of slot.bars) {
+      if (bar.value === null || bar.value <= 0) continue
+      const target = buckets.get(bar.groupKey)
+      if (!target) continue
+      target.push({
+        stepOrder: slot.stepOrder,
+        stepIndex: slot.stepIndex,
+        value: bar.value,
+        bar,
+      })
     }
   }
-  const gap = COMPARE_BAR_GAP_PX
-  if (groupCount === 2) {
-    const clusterBudget = bandwidth * 0.88
-    const perGroup = (clusterBudget - gap) / 2
-    return {
-      barWidth: Math.min(
-        MAX_COMPARE_DUO_BAR_WIDTH_PX,
-        Math.max(MIN_COMPARE_DUO_STEP_BAR_WIDTH_PX, perGroup)
-      ),
-      gap,
+
+  const result: EvalStepLineSeries[] = []
+  for (let i = 0; i < groups.length; i++) {
+    const group = groups[i]!
+    result.push({
+      groupKey: group.groupKey,
+      groupIndex: i,
+      runID: group.runID,
+      color: group.color,
+      seriesLabel: formatSeriesLabel(group),
+      points: buckets.get(group.groupKey) ?? [],
+    })
+  }
+  return result
+}
+
+function projectSeriesCoordinates(
+  points: readonly EvalStepLinePoint[],
+  xScale: (x: number) => number | undefined,
+  yScale: (y: number) => number | undefined
+): Array<[number, number]> {
+  const coords: Array<[number, number]> = []
+  for (const point of points) {
+    const px = xScale(point.stepOrder)
+    const py = yScale(point.value)
+    if (
+      px !== undefined &&
+      py !== undefined &&
+      Number.isFinite(px) &&
+      Number.isFinite(py)
+    ) {
+      coords.push([px, py])
     }
   }
-  const perGroup = (bandwidth - gap * (groupCount - 1)) / groupCount
-  return {
-    barWidth: Math.min(
-      MAX_COMPARE_MULTI_BAR_WIDTH_PX,
-      Math.max(MIN_COMPARE_MULTI_STEP_BAR_WIDTH_PX, perGroup)
-    ),
-    gap,
+  return coords
+}
+
+/** Build a continuous SVG polyline path connecting measured positive step points. */
+export function buildEvalStepLinePathData(
+  points: readonly EvalStepLinePoint[],
+  xScale: (x: number) => number | undefined,
+  yScale: (y: number) => number | undefined
+): string | null {
+  if (points.length < 2) return null
+  const coords = projectSeriesCoordinates(points, xScale, yScale)
+  if (coords.length < 2) return null
+  const generator = line<[number, number]>()
+    .x(d => d[0])
+    .y(d => d[1])
+  return generator(coords) ?? null
+}
+
+/** Build a subtle area fill path under a single continuous trajectory. */
+export function buildEvalStepAreaPathData(
+  points: readonly EvalStepLinePoint[],
+  xScale: (x: number) => number | undefined,
+  yScale: (y: number) => number | undefined,
+  baselineY: number
+): string | null {
+  if (points.length < 2 || !Number.isFinite(baselineY)) return null
+  const coords = projectSeriesCoordinates(points, xScale, yScale)
+  if (coords.length < 2) return null
+  const generator = area<[number, number]>()
+    .x(d => d[0])
+    .y0(baselineY)
+    .y1(d => d[1])
+  return generator(coords) ?? null
+}
+
+/** Resolve Y pixel coordinate for an error dot at its metric value or above the baseline. */
+export function resolveErrorDotY(
+  bar: EvalStepChartBar,
+  yScale: (y: number) => number | undefined,
+  baselineY: number
+): number | null {
+  const safeBase = Number.isFinite(baselineY) ? baselineY : null
+  if (bar.value !== null && bar.value > 0) {
+    const scaled = yScale(bar.value)
+    if (scaled !== undefined && Number.isFinite(scaled)) {
+      return scaled
+    }
   }
+  return safeBase !== null ? Math.max(4, safeBase - 4) : null
 }
 
-export function slotVisibleBars(
-  slot: EvalStepChartSlot
-): readonly EvalStepChartBar[] {
-  return slot.bars
-    .filter(bar => (bar.value !== null && bar.value > 0) || bar.hasError)
-    .sort((a, b) => a.groupIndex - b.groupIndex)
-}
-
-export function computeStepSlotClusterLayout(
-  bandX: number,
-  bandwidth: number,
-  groupCount: number,
-  visibleCount: number = groupCount
-): StepSlotClusterLayout {
-  const { barWidth, gap } = stepBarDimensions(bandwidth, groupCount)
-  const count = Math.max(1, visibleCount)
-  const clusterWidth =
-    visibleCount <= 0 ? barWidth : count * barWidth + (count - 1) * gap
-  return {
-    clusterX: bandX + (bandwidth - clusterWidth) / 2,
-    clusterWidth,
-    barWidth,
-    gap,
-  }
-}
-
-export function computeStepSlotVisibleBarsGeometry(
+/** Select the closest plotted group in a step slot by Y distance to pointerPlotY. */
+export function resolveClosestGroupBarAtY(
   slot: EvalStepChartSlot,
-  bandX: number,
-  bandwidth: number,
-  groupCount: number
-): StepSlotVisibleBarsGeometry {
-  const visible = slotVisibleBars(slot)
-  if (groupCount <= 1) {
-    const cluster = computeStepSlotClusterLayout(bandX, bandwidth, 1, 1)
-    const bars = visible.map(bar => ({
-      bar,
-      x: cluster.clusterX,
-      width: cluster.barWidth,
-    }))
-    return { cluster, bars }
-  }
-  const cluster = computeStepSlotClusterLayout(
-    bandX,
-    bandwidth,
-    groupCount,
-    groupCount
-  )
-  const bars = visible.map(bar => {
-    const geom = computeStepSlotBarGeometry(
-      bandX,
-      bandwidth,
-      bar.groupIndex,
-      groupCount
-    )
-    return {
-      bar,
-      x: geom.x,
-      width: geom.width,
-    }
-  })
-  return { cluster, bars }
-}
-
-export function computeStepSlotBarGeometry(
-  bandX: number,
-  bandwidth: number,
-  groupIndex: number,
-  groupCount: number
-): StepSlotBarGeometry {
-  const layout = computeStepSlotClusterLayout(
-    bandX,
-    bandwidth,
-    groupCount,
-    groupCount
-  )
-  return {
-    x: layout.clusterX + groupIndex * (layout.barWidth + layout.gap),
-    width: layout.barWidth,
-  }
-}
-
-export function resolveGroupBarAtPointer(
-  slot: EvalStepChartSlot,
-  plotX: number,
-  bandX: number,
-  bandwidth: number,
-  groupCount: number
+  pointerPlotY: number,
+  yScale: (y: number) => number | undefined,
+  baselineY: number,
+  preferredGroupKey: string | null = null
 ): EvalStepChartBar | null {
-  const visible = computeStepSlotVisibleBarsGeometry(
-    slot,
-    bandX,
-    bandwidth,
-    groupCount
-  ).bars
-  if (visible.length === 0) return null
-  if (visible.length === 1 || groupCount <= 1) return visible[0]!.bar
-  let bestBar = visible[0]!.bar
+  if (slot.bars.length === 0) return null
+  if (slot.bars.length === 1) return slot.bars[0]!
+  let bestBar: EvalStepChartBar | null = null
   let bestDist = Infinity
-  for (const placed of visible) {
-    const center = placed.x + placed.width / 2
-    const dist = Math.abs(plotX - center)
-    if (dist < bestDist) {
+  let bestHasVisual = false
+  const epsilon = 0.001
+
+  for (const bar of slot.bars) {
+    const hasPositive = bar.value !== null && bar.value > 0
+    const hasVisual = hasPositive || bar.hasError
+    let barY = baselineY
+    if (hasPositive && bar.value !== null) {
+      const scaled = yScale(bar.value)
+      if (scaled !== undefined && Number.isFinite(scaled)) {
+        barY = scaled
+      }
+    } else if (bar.hasError) {
+      barY = Math.max(4, baselineY - 4)
+    }
+    const dist = Math.abs(pointerPlotY - barY)
+    if (bestBar === null) {
+      bestBar = bar
       bestDist = dist
-      bestBar = placed.bar
+      bestHasVisual = hasVisual
+      continue
+    }
+    if (hasVisual && !bestHasVisual) {
+      bestBar = bar
+      bestDist = dist
+      bestHasVisual = true
+      continue
+    }
+    if (hasVisual === bestHasVisual) {
+      if (
+        dist + epsilon < bestDist ||
+        (Math.abs(dist - bestDist) <= epsilon &&
+          preferredGroupKey !== null &&
+          bar.groupKey === preferredGroupKey)
+      ) {
+        bestBar = bar
+        bestDist = dist
+      }
     }
   }
   return bestBar
+}
+
+/** Collect unique positive non-error highlight dots for active, hovered, and keyboard slots. */
+export function collectVisibleStepHighlightDots(
+  slots: readonly (EvalStepChartSlot | null)[],
+  soloGroupKeys: ReadonlySet<string>
+): EvalStepHighlightDot[] {
+  const dots: EvalStepHighlightDot[] = []
+  const seen = new Set<string>()
+  for (const slot of slots) {
+    if (!slot) continue
+    for (const bar of slot.bars) {
+      if (bar.hasError) continue
+      if (bar.value === null || bar.value <= 0) continue
+      if (soloGroupKeys.has(bar.groupKey)) continue
+      const key = `${bar.groupKey}:${bar.stepID}`
+      if (seen.has(key)) continue
+      seen.add(key)
+      dots.push({ key, slotKey: slot.key, bar })
+    }
+  }
+  return dots
 }
 
 export function buildEvalStepChartModel(
@@ -673,7 +762,6 @@ export function buildEvalStepChartModel(
       maxStepCount > 0 &&
       (availability.hasAnyData || availability.hasFailedSteps),
     maxStepCount,
-    xTickKeys: buildStepBandTicks(maxStepCount),
     yAxisLabel,
     currencyMode,
     slots,

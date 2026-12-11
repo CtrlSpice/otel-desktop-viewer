@@ -1,19 +1,34 @@
 import { describe, expect, it } from 'vitest'
-import type { EvalOverviewCase, EvalRunSummary } from '@/types/eval-types'
-import { evalCardBadgeText } from './eval-format'
+import type {
+  EvalOverviewCase,
+  EvalOverviewSummary,
+  EvalRunSummary,
+} from '@/types/eval-types'
+import { evalCardBadgeText, evalCardBadgeTitle } from './eval-format'
 import {
   EVAL_OVERVIEW_METRIC_HELP,
+  EVAL_OVERVIEW_Y_OPTIONS,
+  buildEvalOverviewSummaryRows,
   buildParetoScatterData,
   computeParetoFrontier,
   computeParetoLabelLayout,
+  computeParetoLinearTicks,
+  computeParetoLogTicks,
+  computeParetoXDomain,
+  hasOverviewRepeats,
+  computePositiveMedian,
+  defaultParetoXMetric,
+  defaultParetoXScaleMode,
   filterHardestCases,
   formatOutcomeVerdict,
   formatOverviewAxisTick,
   overviewCaseDisplayTitle,
   overviewCaseDot,
+  resolveBrushedCompareSelection,
   resolveDurationAxisUnit,
   resolveOverviewCurrencyMode,
   resolveOverviewDatasetScope,
+  resolveSymlogConstant,
   sortHardestCases,
   validateCompareLaunchFromOverview,
 } from './eval-overview'
@@ -375,15 +390,466 @@ describe('eval-overview', () => {
       })
     ).toEqual({ dot: 'fail', text: '1/3 err' })
 
+    const partialRun = makeRun({
+      caseCount: 10,
+      passedCount: 6,
+      repeatScope: 'partial',
+      repeatCount: null,
+    })
+    expect(evalCardBadgeText(partialRun)).toBe('[60% · 6/10]')
+    expect(evalCardBadgeTitle(partialRun)).toBe('6/10 passed · partial repeats')
+  })
+
+  it('auto-selects log vs linear X scale, derives symlog constants, and avoids overlapping log ticks', () => {
+    expect(computePositiveMedian([0, 0.02, 0.4, 340])).toBeCloseTo(0.4)
+    expect(computePositiveMedian([0, 0])).toBeNull()
+
+    expect(defaultParetoXScaleMode([0, 0.02, 0.4, 340])).toBe('log')
+    expect(defaultParetoXScaleMode([0.1, 0.14, 0.18, 0.25])).toBe('linear')
+    expect(defaultParetoXScaleMode([0, 0])).toBe('linear')
+
+    const secUnit = resolveDurationAxisUnit([12_000_000_000n])
+    const usdConstant = resolveSymlogConstant(
+      [0, 0.02, 0.4, 340],
+      'cost',
+      secUnit
+    )
+    expect(usdConstant).toBe(0.05)
+
+    const ticksWide = computeParetoLogTicks(
+      340,
+      340 * 1.15,
+      usdConstant,
+      'cost',
+      { kind: 'single', currency: 'USD' },
+      secUnit,
+      640
+    )
+    expect(ticksWide).toEqual([0, 0.05, 0.5, 5, 50])
     expect(
-      evalCardBadgeText(
-        makeRun({
-          caseCount: 10,
-          passedCount: 6,
-          repeatScope: 'partial',
-          repeatCount: null,
-        })
+      ticksWide.map(v =>
+        formatOverviewAxisTick(
+          v,
+          'cost',
+          { kind: 'single', currency: 'USD' },
+          secUnit
+        )
       )
-    ).toBe('[6/10 pass · partial]')
+    ).toEqual(['$0', '$0.05', '$0.50', '$5', '$50'])
+
+    const ticksUpTo500 = computeParetoLogTicks(
+      500,
+      500 * 1.15,
+      usdConstant,
+      'cost',
+      { kind: 'single', currency: 'USD' },
+      secUnit,
+      720
+    )
+    expect(ticksUpTo500).toEqual([0, 0.05, 0.5, 5, 50, 500])
+
+    const ticksNarrow = computeParetoLogTicks(
+      340,
+      340 * 1.15,
+      usdConstant,
+      'cost',
+      { kind: 'single', currency: 'USD' },
+      secUnit,
+      200
+    )
+    expect(ticksNarrow.length).toBeLessThanOrEqual(ticksWide.length)
+    expect(ticksNarrow[0]).toBe(0)
+  })
+
+  it('supports Tokens X metric, compact token tick formatting, Pareto frontier on tokens, and cost-absent fallback', () => {
+    const unit = resolveDurationAxisUnit([12_000_000_000n])
+    expect(formatOverviewAxisTick(0, 'tokens', { kind: 'none' }, unit)).toBe(
+      '0'
+    )
+    expect(
+      formatOverviewAxisTick(1_000, 'tokens', { kind: 'none' }, unit)
+    ).toBe('1k')
+    expect(
+      formatOverviewAxisTick(10_000, 'tokens', { kind: 'none' }, unit)
+    ).toBe('10k')
+    expect(
+      formatOverviewAxisTick(100_000, 'tokens', { kind: 'none' }, unit)
+    ).toBe('100k')
+    expect(
+      formatOverviewAxisTick(1_000_000, 'tokens', { kind: 'none' }, unit)
+    ).toBe('1M')
+    expect(
+      formatOverviewAxisTick(10_000_000, 'tokens', { kind: 'none' }, unit)
+    ).toBe('10M')
+
+    const tokenRuns = [
+      makeRun({
+        id: 't-cheap-low',
+        name: 'small-fast',
+        cost: null,
+        costCurrency: null,
+        totalTokens: 1_500n,
+        passPowK: 0.3,
+      }),
+      makeRun({
+        id: 't-mid-dominated',
+        name: 'mid-dominated',
+        cost: null,
+        costCurrency: null,
+        totalTokens: 25_000n,
+        passPowK: 0.25,
+      }),
+      makeRun({
+        id: 't-mid-frontier',
+        name: 'mid-frontier',
+        cost: null,
+        costCurrency: null,
+        totalTokens: 120_000n,
+        passPowK: 0.75,
+      }),
+      makeRun({
+        id: 't-heavy-frontier',
+        name: 'heavy-frontier',
+        cost: null,
+        costCurrency: null,
+        totalTokens: 2_400_000n,
+        passPowK: 0.9,
+      }),
+      makeRun({
+        id: 't-no-tokens',
+        name: 'missing-tokens',
+        cost: null,
+        costCurrency: null,
+        totalTokens: null,
+        passPowK: 0.5,
+      }),
+    ]
+
+    expect(defaultParetoXMetric(tokenRuns)).toBe('tokens')
+    expect(
+      defaultParetoXMetric([
+        ...tokenRuns,
+        makeRun({ id: 'has-cost', cost: 0.2, totalTokens: 50_000n }),
+      ])
+    ).toBe('cost')
+    expect(
+      defaultParetoXMetric([
+        makeRun({
+          id: 'dur-only',
+          cost: null,
+          totalTokens: null,
+          duration: 4_000_000_000n,
+        }),
+      ])
+    ).toBe('duration')
+
+    const scatter = buildParetoScatterData({
+      runs: tokenRuns,
+      yMetric: 'passPowK',
+      xMetric: 'tokens',
+    })
+    expect(scatter.xAxisLabel).toBe('Tokens')
+    expect(scatter.omittedCount).toBe(1)
+    expect(scatter.missingXCount).toBe(1)
+    expect(scatter.points.map(p => p.runID)).toEqual([
+      't-cheap-low',
+      't-mid-dominated',
+      't-mid-frontier',
+      't-heavy-frontier',
+    ])
+    expect(scatter.points[0]?.x).toBe(1_500)
+    expect(scatter.points[0]?.totalTokens).toBe(1_500n)
+    expect(scatter.frontier.map(p => p.runID)).toEqual([
+      't-cheap-low',
+      't-mid-frontier',
+      't-heavy-frontier',
+    ])
+
+    const tokenValues = scatter.points.map(p => p.x)
+    expect(defaultParetoXScaleMode(tokenValues)).toBe('log')
+    const tokConstant = resolveSymlogConstant(tokenValues, 'tokens', unit)
+    const tokLogTicks = computeParetoLogTicks(
+      2_400_000,
+      2_400_000 * 1.15,
+      tokConstant,
+      'tokens',
+      { kind: 'none' },
+      unit,
+      640
+    )
+    expect(tokLogTicks[0]).toBe(0)
+    expect(tokLogTicks.length).toBeGreaterThanOrEqual(3)
+    for (const tick of tokLogTicks) {
+      expect(
+        formatOverviewAxisTick(tick, 'tokens', { kind: 'none' }, unit)
+      ).toMatch(/^(0|[0-9.]+[kM]?)$/)
+    }
+  })
+
+  it('resolves 2D brushed compare selections across Single-Run and Compare modes cleanly', () => {
+    const sameDatasetRuns = Array.from({ length: 70 }, (_, idx) =>
+      makeRun({
+        id: `run-${idx + 1}`,
+        dataset: 'orca-bench-rca',
+      })
+    )
+    const crossDatasetRun = makeRun({
+      id: 'run-other-ds',
+      dataset: 'other-dataset',
+    })
+    const allRuns = [...sameDatasetRuns, crossDatasetRun]
+
+    // Single-Run: 2+ brushed comparable runs enter Compare directly.
+    expect(
+      resolveBrushedCompareSelection({
+        brushedRunIDs: ['run-2', 'run-other-ds', 'run-3', 'run-2'],
+        runs: allRuns,
+        compareMode: false,
+        baseRunID: 'run-1',
+        targetRunIDs: [],
+        comparableRunIDs: [],
+        enforceComparableList: false,
+        activeRunID: 'run-1',
+      })
+    ).toEqual({
+      kind: 'launch',
+      baseRunID: 'run-2',
+      targetRunIDs: ['run-3'],
+    })
+
+    // Single-Run: 1 other brushed run pairs [activeRunID, brushedRunID].
+    expect(
+      resolveBrushedCompareSelection({
+        brushedRunIDs: ['run-4'],
+        runs: allRuns,
+        compareMode: false,
+        baseRunID: 'run-1',
+        targetRunIDs: [],
+        comparableRunIDs: [],
+        enforceComparableList: false,
+        activeRunID: 'run-1',
+      })
+    ).toEqual({
+      kind: 'launch',
+      baseRunID: 'run-1',
+      targetRunIDs: ['run-4'],
+    })
+
+    // Single-Run: brushing only the already-active run does nothing.
+    expect(
+      resolveBrushedCompareSelection({
+        brushedRunIDs: ['run-1'],
+        runs: allRuns,
+        compareMode: false,
+        baseRunID: 'run-1',
+        targetRunIDs: [],
+        comparableRunIDs: [],
+        enforceComparableList: false,
+        activeRunID: 'run-1',
+      })
+    ).toEqual({ kind: 'none' })
+
+    // Single-Run: caps selected runs at 64 total (1 base + 63 targets).
+    const cappedLaunch = resolveBrushedCompareSelection({
+      brushedRunIDs: sameDatasetRuns.map(r => r.id),
+      runs: allRuns,
+      compareMode: false,
+      baseRunID: 'run-1',
+      targetRunIDs: [],
+      comparableRunIDs: [],
+      enforceComparableList: false,
+      activeRunID: 'run-1',
+    })
+    expect(cappedLaunch.kind).toBe('launch')
+    if (cappedLaunch.kind === 'launch') {
+      expect(1 + cappedLaunch.targetRunIDs.length).toBe(64)
+    }
+
+    // Compare mode: adds comparable targets while skipping duplicates, uncomparable runs, and respecting 64 cap.
+    const added = resolveBrushedCompareSelection({
+      brushedRunIDs: ['run-1', 'run-2', 'run-3', 'run-4'],
+      runs: allRuns,
+      compareMode: true,
+      baseRunID: 'run-1',
+      targetRunIDs: ['run-2'],
+      comparableRunIDs: ['run-2', 'run-3'],
+      enforceComparableList: true,
+      activeRunID: 'run-1',
+    })
+    expect(added).toEqual({
+      kind: 'add-targets',
+      addedRunIDs: ['run-3'],
+    })
+  })
+
+  it('trims dead zero gaps on linear and log Pareto X domains when points stay far above zero', () => {
+    const unit = resolveDurationAxisUnit([1_000_000_000n])
+
+    // 24.2k..30.5k tokens trims dead 0..22k gap cleanly in linear mode.
+    const tokenValues = [24_200, 27_400, 30_500]
+    const linearTokenDomain = computeParetoXDomain(tokenValues, 'linear')
+    expect(linearTokenDomain[0]).toBeGreaterThanOrEqual(20_000)
+    expect(linearTokenDomain[0]).toBeLessThanOrEqual(24_200)
+    expect(linearTokenDomain[1]).toBeGreaterThanOrEqual(30_500)
+    expect(linearTokenDomain[1]).toBeLessThanOrEqual(35_000)
+    const tokenTicks = computeParetoLinearTicks(
+      linearTokenDomain,
+      'tokens',
+      { kind: 'none' },
+      unit,
+      480
+    )
+    expect(tokenTicks.every(t => t >= linearTokenDomain[0])).toBe(true)
+
+    // Log domain trims near minX * 0.8 and generates readable in-range ticks.
+    const logTokenDomain = computeParetoXDomain(tokenValues, 'log')
+    expect(logTokenDomain[0]).toBeCloseTo(24_200 * 0.8, 2)
+    expect(logTokenDomain[1]).toBeCloseTo(30_500 * 1.15, 2)
+    const tokConst = resolveSymlogConstant(tokenValues, 'tokens', unit)
+    const trimmedLogTicks = computeParetoLogTicks(
+      30_500,
+      logTokenDomain[1],
+      tokConst,
+      'tokens',
+      { kind: 'none' },
+      unit,
+      480,
+      logTokenDomain[0]
+    )
+    expect(trimmedLogTicks.length).toBeGreaterThanOrEqual(2)
+    expect(trimmedLogTicks.every(t => t >= logTokenDomain[0])).toBe(true)
+    expect(trimmedLogTicks.every(t => t <= logTokenDomain[1])).toBe(true)
+
+    // $0.048..$0.095 cost frames tightly instead of starting at $0.
+    const costDomain = computeParetoXDomain([0.048, 0.095], 'linear')
+    expect(costDomain[0]).toBeGreaterThan(0.03)
+    expect(costDomain[0]).toBeLessThanOrEqual(0.048)
+    expect(costDomain[1]).toBeGreaterThanOrEqual(0.095)
+    expect(costDomain[1]).toBeLessThanOrEqual(0.12)
+
+    // Identical 52s durations apply symmetric +/-10% padding instead of collapsing to zero span.
+    const flatDurationDomain = computeParetoXDomain([52, 52], 'linear')
+    expect(flatDurationDomain[0]).toBeLessThan(52)
+    expect(flatDurationDomain[0]).toBeGreaterThanOrEqual(40)
+    expect(flatDurationDomain[1]).toBeGreaterThan(52)
+    expect(flatDurationDomain[1]).toBeLessThanOrEqual(65)
+
+    // Anchor to 0 whenever a plotted run sits at 0 or spreads across minX <= maxX * 0.15.
+    expect(computeParetoXDomain([0, 0.08], 'linear')[0]).toBe(0)
+    expect(computeParetoXDomain([0.02, 0.5], 'log')[0]).toBe(0)
+  })
+
+  it('builds grounded unbordered summary rows and includes concise Y-option hints', () => {
+    expect(EVAL_OVERVIEW_Y_OPTIONS.map(o => o.hint)).toEqual([
+      'All repeats pass',
+      'Single-attempt pass rate',
+      'At least one repeat passes',
+    ])
+
+    const summary: EvalOverviewSummary = {
+      runCount: 73,
+      modelCount: 4,
+      distinctCaseCount: 64,
+      totalResultCount: 192,
+      partialRepeatRunCount: 0,
+      ungradedResultCount: 0,
+      errorResultCount: 12,
+      storedCostRunCount: 73,
+      computedCostRunCount: 0,
+      storedDurationRunCount: 73,
+      computedDurationRunCount: 0,
+      meanPassPowK: 0.312,
+      meanPassAt1: 0.487,
+      meanPassAtK: 0.625,
+      medianRunCost: 4.4109,
+      costCurrency: 'USD',
+      medianRunDuration: 92_000_000_000n,
+    }
+    expect(
+      buildEvalOverviewSummaryRows(summary, { kind: 'single', currency: 'USD' })
+    ).toEqual([
+      {
+        key: 'passPowK',
+        label: 'Average Pass^k',
+        value: '31.2%',
+        helpText: EVAL_OVERVIEW_METRIC_HELP.passPowK,
+      },
+      {
+        key: 'passAt1',
+        label: 'Average Pass@1',
+        value: '48.7%',
+        helpText: EVAL_OVERVIEW_METRIC_HELP.passAt1,
+      },
+      { key: 'medianCost', label: 'Median run cost', value: '$4.41' },
+      { key: 'runs', label: 'Runs · 64 cases', value: '73' },
+    ])
+
+    // Sub-dollar median run costs retain 4 decimal places.
+    const smallCostRows = buildEvalOverviewSummaryRows(
+      { ...summary, medianRunCost: 0.0583 },
+      { kind: 'single', currency: 'USD' }
+    )
+    expect(smallCostRows.find(r => r.key === 'medianCost')?.value).toBe(
+      '$0.0583'
+    )
+
+    const durationOnly = buildEvalOverviewSummaryRows(
+      {
+        ...summary,
+        runCount: 2,
+        modelCount: 0,
+        distinctCaseCount: 5,
+        totalResultCount: 5,
+        meanPassPowK: null,
+        meanPassAt1: null,
+        medianRunCost: null,
+        costCurrency: null,
+        medianRunDuration: 45_000_000_000n,
+      },
+      { kind: 'none' }
+    )
+    expect(durationOnly).toEqual([
+      { key: 'medianDuration', label: 'Median run time', value: '45.00 s' },
+      { key: 'runs', label: 'Runs · 5 cases', value: '2' },
+    ])
+
+    // Single-repeat runs (k = 1) render a static Pass rate (%) Y label and deduplicated Average pass rate summary row.
+    const singleRepeatRuns = [
+      makeRun({
+        id: 'single-1',
+        repeatCount: 1,
+        minRepeats: 1,
+        maxRepeats: 1,
+        repeatScope: 'uniform',
+      }),
+    ]
+    expect(hasOverviewRepeats(singleRepeatRuns)).toBe(false)
+    expect(
+      hasOverviewRepeats([
+        ...singleRepeatRuns,
+        makeRun({ id: 'repeat-2', maxRepeats: 3, repeatCount: 3 }),
+      ])
+    ).toBe(true)
+
+    const k1Scatter = buildParetoScatterData({
+      runs: singleRepeatRuns,
+      yMetric: 'passPowK',
+      xMetric: 'cost',
+    })
+    expect(k1Scatter.hasRepeats).toBe(false)
+    expect(k1Scatter.yAxisLabel).toBe('Pass rate (%)')
+
+    expect(
+      buildEvalOverviewSummaryRows(
+        summary,
+        { kind: 'single', currency: 'USD' },
+        false
+      )
+    ).toEqual([
+      { key: 'passRate', label: 'Average pass rate', value: '48.7%' },
+      { key: 'medianCost', label: 'Median run cost', value: '$4.41' },
+      { key: 'runs', label: 'Runs', value: '73' },
+      { key: 'cases', label: 'Test cases', value: '64' },
+    ])
   })
 })

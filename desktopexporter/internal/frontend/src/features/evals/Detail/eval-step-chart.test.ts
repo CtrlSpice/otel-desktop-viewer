@@ -1,18 +1,22 @@
+import { scaleLinear } from 'd3-scale'
 import { describe, expect, it } from 'vitest'
 import type { EvalStep } from '@/types/eval-types'
 import {
-  COMPARE_BAR_GAP_PX,
-  MAX_COMPARE_DUO_BAR_WIDTH_PX,
-  MAX_COMPARE_MULTI_BAR_WIDTH_PX,
-  MAX_SINGLE_STEP_BAR_WIDTH_PX,
+  buildEvalStepAreaPathData,
   buildEvalStepChartModel,
-  buildStepBandTicks,
+  buildEvalStepLinePathData,
+  buildEvalStepLineSeries,
   buildStepHoverTooltipSummary,
-  computeStepSlotClusterLayout,
-  computeStepSlotVisibleBarsGeometry,
+  collectVisibleStepHighlightDots,
+  computeNumericStepTicks,
+  computeStepChartFullDomain,
+  computeStepChartYDomainMax,
   detectStepChartAvailability,
   formatStepAxisTokens,
-  resolveGroupBarAtPointer,
+  formatStepChartYAxisControlLabel,
+  formatStepChartYAxisOptionLabel,
+  resolveClosestGroupBarAtY,
+  resolveErrorDotY,
   type EvalStepChartGroupInput,
 } from './eval-step-chart'
 
@@ -64,7 +68,7 @@ function makeGroup(
 }
 
 describe('eval-step-chart pure helpers', () => {
-  it('detects tokens/cost availability, omits chart on passing unmetered runs, and keeps toggle hidden without cost', () => {
+  it('detects tokens/cost availability, connects measured positive points without zero drops, and keeps failed zero-token runs visible', () => {
     const toolOnly = [
       makeStep({ id: 't1', ordinal: 0, kind: 'tool', name: 'bash_command' }),
       makeStep({ id: 't2', ordinal: 1, kind: 'tool', name: 'read_file' }),
@@ -112,9 +116,10 @@ describe('eval-step-chart pure helpers', () => {
         totalTokens: 1_200n,
       }),
       makeStep({ id: 't1', ordinal: 1, kind: 'tool', name: 'search_traces' }),
+      makeStep({ id: 't2', ordinal: 2, kind: 'tool', name: 'query_logs' }),
       makeStep({
         id: 'm2',
-        ordinal: 2,
+        ordinal: 3,
         kind: 'model',
         name: 'gpt-5',
         inputTokens: 2_000n,
@@ -123,22 +128,47 @@ describe('eval-step-chart pure helpers', () => {
       }),
     ]
 
-    const tokensModel = buildEvalStepChartModel(
-      [makeGroup(mixedSteps)],
-      'tokens'
-    )
+    const groups = [makeGroup(mixedSteps)]
+    const tokensModel = buildEvalStepChartModel(groups, 'tokens')
     expect(tokensModel.metric).toBe('tokens')
     expect(tokensModel.hasTokens).toBe(true)
     expect(tokensModel.hasCost).toBe(false)
     expect(tokensModel.showMetricToggle).toBe(false)
     expect(tokensModel.hasChartContent).toBe(true)
-    expect(tokensModel.maxStepCount).toBe(3)
-    expect(tokensModel.xTickKeys).toEqual(['1', '2', '3'])
-    expect(tokensModel.slots.map(slot => slot.bars[0]!.value)).toEqual([
-      1200,
-      null,
-      2500,
+    expect(tokensModel.maxStepCount).toBe(4)
+
+    // Connects measured positive steps (1 and 4) directly without intermediate 0 drops.
+    const series = buildEvalStepLineSeries(tokensModel, groups)
+    expect(series).toHaveLength(1)
+    expect(series[0]!.points.map(p => [p.stepOrder, p.value])).toEqual([
+      [1, 1200],
+      [4, 2500],
     ])
+
+    const xScale = scaleLinear().domain([0.5, 4.5]).range([0, 320])
+    const yScale = scaleLinear().domain([0, 3000]).range([100, 0])
+    const linePath = buildEvalStepLinePathData(
+      series[0]!.points,
+      xScale,
+      yScale
+    )
+    expect(linePath).not.toBeNull()
+    const pathCommands = linePath!.match(/[ML][^ML]+/g)
+    expect(pathCommands).toHaveLength(2)
+    expect(linePath).toBe('M40,60L280,16.667')
+
+    const areaPath = buildEvalStepAreaPathData(
+      series[0]!.points,
+      xScale,
+      yScale,
+      yScale(0)
+    )
+    expect(areaPath).toContain(`L${xScale(4)},${yScale(0)}`)
+
+    // Empty tool step returns null hover tooltip summary while populated step returns details.
+    expect(
+      buildStepHoverTooltipSummary(tokensModel, tokensModel.slots[1]!, false)
+    ).toBeNull()
     expect(
       buildStepHoverTooltipSummary(tokensModel, tokensModel.slots[0]!, false)
     ).toEqual({
@@ -161,14 +191,19 @@ describe('eval-step-chart pure helpers', () => {
         totalTokens: null,
       }),
     ]
-    const fallbackModel = buildEvalStepChartModel(
-      [makeGroup(splitOnlySteps)],
-      'cost'
-    )
+    const fallbackGroup = makeGroup(splitOnlySteps)
+    const fallbackModel = buildEvalStepChartModel([fallbackGroup], 'cost')
     expect(fallbackModel.metric).toBe('tokens')
     expect(fallbackModel.showMetricToggle).toBe(false)
     expect(fallbackModel.slots[0]!.bars[0]!.value).toBe(1200)
     expect(fallbackModel.slots[0]!.bars[0]!.formattedTotalTokens).toBe('1,200')
+    expect(
+      buildEvalStepLinePathData(
+        buildEvalStepLineSeries(fallbackModel, [fallbackGroup])[0]!.points,
+        scaleLinear().domain([0.5, 1.5]).range([0, 200]),
+        scaleLinear().domain([0, 2000]).range([100, 0])
+      )
+    ).toBeNull()
 
     const withCostSteps = [
       makeStep({
@@ -198,7 +233,7 @@ describe('eval-step-chart pure helpers', () => {
     })
   })
 
-  it('builds simultaneous grouped Compare bars with run colours, input/output/total tooltips, and pointer hit resolution', () => {
+  it('builds multi-series Compare lines, error dot Y positions, and Y-proximity click selection', () => {
     const baseGroup = makeGroup(
       [
         makeStep({
@@ -209,7 +244,14 @@ describe('eval-step-chart pure helpers', () => {
           inputTokens: 3_500n,
           outputTokens: 500n,
         }),
-        makeStep({ id: 'b2', ordinal: 1, kind: 'tool' }),
+        makeStep({
+          id: 'b2',
+          ordinal: 1,
+          kind: 'tool',
+          name: 'query_metrics',
+          hasError: true,
+          errorMessage: '502 bad gateway',
+        }),
         makeStep({
           id: 'b3',
           ordinal: 2,
@@ -235,9 +277,9 @@ describe('eval-step-chart pure helpers', () => {
           id: 't1',
           ordinal: 0,
           kind: 'model',
-          totalTokens: 3_100n,
-          inputTokens: 2_600n,
-          outputTokens: 500n,
+          totalTokens: 1_100n,
+          inputTokens: 900n,
+          outputTokens: 200n,
         }),
         makeStep({
           id: 't2',
@@ -264,19 +306,73 @@ describe('eval-step-chart pure helpers', () => {
     expect(compareModel.maxStepCount).toBe(3)
     expect(compareModel.showMetricToggle).toBe(false)
     expect(compareModel.slots).toHaveLength(3)
-    expect(compareModel.slots[0]!.bars.map(b => [b.runID, b.value])).toEqual([
-      ['run-base', 4000],
-      ['run-target', 3100],
+
+    const series = buildEvalStepLineSeries(compareModel, [
+      baseGroup,
+      targetGroup,
     ])
-    expect(compareModel.slots[1]!.bars.map(b => [b.runID, b.value])).toEqual([
-      ['run-base', null],
-      ['run-target', 3900],
+    expect(series.map(s => s.groupKey)).toEqual([
+      'case-1:run-base',
+      'case-1:run-target',
     ])
-    expect(compareModel.slots[2]!.bars.map(b => [b.runID, b.value])).toEqual([
-      ['run-base', 5200],
+    expect(series[0]!.points.map(p => [p.stepOrder, p.value])).toEqual([
+      [1, 4000],
+      [3, 5200],
     ])
-    expect(compareModel.slots[2]!.bars[0]!.groupColor).toBe('#68a5d5')
-    expect(compareModel.slots[2]!.bars[0]!.hasError).toBe(true)
+    expect(series[1]!.points.map(p => [p.stepOrder, p.value])).toEqual([
+      [1, 1100],
+      [2, 3900],
+    ])
+
+    const yScale = scaleLinear().domain([0, 6000]).range([120, 0])
+    const baselineY = yScale(0)
+    // Zero-token failing tool step sits above baseline; positive failing model step sits on its value.
+    expect(
+      resolveErrorDotY(compareModel.slots[1]!.bars[0]!, yScale, baselineY)
+    ).toBe(116)
+    expect(
+      resolveErrorDotY(compareModel.slots[2]!.bars[0]!, yScale, baselineY)
+    ).toBe(yScale(5200))
+
+    // Y-proximity click snaps to the closest line/error series in the step slot.
+    const highClick = resolveClosestGroupBarAtY(
+      compareModel.slots[0]!,
+      yScale(4000) + 2,
+      yScale,
+      baselineY,
+      'case-1:run-target'
+    )
+    expect(highClick?.runID).toBe('run-base')
+
+    const lowClick = resolveClosestGroupBarAtY(
+      compareModel.slots[0]!,
+      yScale(1100) - 2,
+      yScale,
+      baselineY,
+      'case-1:run-base'
+    )
+    expect(lowClick?.runID).toBe('run-target')
+
+    // At step 2, clicking near the bottom selects zero-token failing tool step over missing/null,
+    // and clicking near 3900 selects deepseek.
+    const errClick = resolveClosestGroupBarAtY(
+      compareModel.slots[1]!,
+      115,
+      yScale,
+      baselineY,
+      'case-1:run-target'
+    )
+    expect(errClick?.stepID).toBe('b2')
+
+    // Highlight dots deduplicate shared slots and omit errors & solo series.
+    const highlights = collectVisibleStepHighlightDots(
+      [compareModel.slots[0]!, compareModel.slots[0]!, compareModel.slots[2]!],
+      new Set()
+    )
+    expect(highlights.map(d => d.key)).toEqual([
+      'case-1:run-base:b1',
+      'case-1:run-target:t1',
+    ])
 
     expect(
       buildStepHoverTooltipSummary(compareModel, compareModel.slots[0]!, true)
@@ -293,162 +389,85 @@ describe('eval-step-chart pure helpers', () => {
           key: 'case-1:run-target',
           label: 'deepseek',
           color: '#bcd943',
-          valueText: '3,100 (2,600 in / 500 out)',
+          valueText: '1,100 (900 in / 200 out)',
         },
       ],
     })
 
     expect(
-      buildStepHoverTooltipSummary(compareModel, compareModel.slots[2]!, true)
+      buildStepHoverTooltipSummary(compareModel, compareModel.slots[1]!, true)
     ).toEqual({
-      header: 'Step 3 · gpt-5',
+      header: 'Step 2',
       items: [
         {
           key: 'case-1:run-base',
           label: 'sonnet · base',
           color: '#68a5d5',
-          valueText: '5,200 (4,400 in / 800 out) · failed',
+          valueText: 'failed',
+        },
+        {
+          key: 'case-1:run-target',
+          label: 'deepseek',
+          color: '#bcd943',
+          valueText: '3,900 (3,200 in / 700 out)',
         },
       ],
     })
 
-    // Single-run wide sparse band caps bar width to 9.5px and centers cleanly.
-    const wideSingle = computeStepSlotClusterLayout(100, 120, 1, 1)
-    expect(wideSingle.barWidth).toBe(MAX_SINGLE_STEP_BAR_WIDTH_PX)
-    expect(wideSingle.clusterX).toBe(
-      100 + (120 - MAX_SINGLE_STEP_BAR_WIDTH_PX) / 2
-    )
-
-    // 2-run Compare caps bar width at 11px with tight 1.5px internal cluster gap.
-    const slot0Geom = computeStepSlotVisibleBarsGeometry(
-      compareModel.slots[0]!,
-      100,
-      120,
-      2
-    )
-    expect(slot0Geom.bars).toHaveLength(2)
-    const [leftGeom, rightGeom] = slot0Geom.bars
-    expect(leftGeom!.width).toBe(MAX_COMPARE_DUO_BAR_WIDTH_PX)
-    expect(rightGeom!.width).toBe(MAX_COMPARE_DUO_BAR_WIDTH_PX)
-    expect(rightGeom!.x - (leftGeom!.x + leftGeom!.width)).toBeCloseTo(
-      COMPARE_BAR_GAP_PX,
-      5
-    )
-
-    const leftHit = resolveGroupBarAtPointer(
-      compareModel.slots[0]!,
-      leftGeom!.x + leftGeom!.width / 2,
-      100,
-      120,
-      2
-    )
-    const rightHit = resolveGroupBarAtPointer(
-      compareModel.slots[0]!,
-      rightGeom!.x + rightGeom!.width / 2,
-      100,
-      120,
-      2
-    )
-    expect(leftHit?.runID).toBe('run-base')
-    expect(rightHit?.runID).toBe('run-target')
-
-    // Solo active bar at step 3 keeps fixed left lane (groupIndex = 0) inside the 2-run cluster.
-    const slot2Geom = computeStepSlotVisibleBarsGeometry(
-      compareModel.slots[2]!,
-      100,
-      120,
-      2
-    )
-    expect(slot2Geom.bars).toHaveLength(1)
-    expect(slot2Geom.bars[0]!.width).toBe(MAX_COMPARE_DUO_BAR_WIDTH_PX)
-    expect(slot2Geom.bars[0]!.x).toBe(slot2Geom.cluster.clusterX)
-    const slot1Geom = computeStepSlotVisibleBarsGeometry(
-      compareModel.slots[1]!,
-      100,
-      120,
-      2
-    )
-    expect(slot1Geom.bars).toHaveLength(1)
-    expect(slot1Geom.bars[0]!.x).toBe(
-      slot1Geom.cluster.clusterX +
-        MAX_COMPARE_DUO_BAR_WIDTH_PX +
-        COMPARE_BAR_GAP_PX
-    )
-    const soloStepHit = resolveGroupBarAtPointer(
-      compareModel.slots[2]!,
-      slot2Geom.cluster.clusterX + MAX_COMPARE_DUO_BAR_WIDTH_PX / 2,
-      100,
-      120,
-      2
-    )
-    expect(soloStepHit?.runID).toBe('run-base')
-
-    // 3-run Compare keeps cohesive proportional bar widths and fixed left-to-right lanes on uneven slots.
-    const triGroup = makeGroup(
-      [
-        makeStep({
-          id: 'c1',
-          ordinal: 0,
-          totalTokens: 2_800n,
-          inputTokens: 2_200n,
-          outputTokens: 600n,
-        }),
-      ],
-      {
-        runID: 'run-third',
-        groupKey: 'case-1:run-third',
-        name: 'opus',
-        isBase: false,
-        color: '#edb667',
-      }
-    )
-    const triModel = buildEvalStepChartModel(
-      [baseGroup, targetGroup, triGroup],
-      'tokens'
-    )
-    const triSlot0Wide = computeStepSlotVisibleBarsGeometry(
-      triModel.slots[0]!,
-      100,
-      120,
-      3
-    )
-    expect(triSlot0Wide.bars).toHaveLength(3)
-    expect(triSlot0Wide.bars.map(b => b.width)).toEqual([
-      MAX_COMPARE_MULTI_BAR_WIDTH_PX,
-      MAX_COMPARE_MULTI_BAR_WIDTH_PX,
-      MAX_COMPARE_MULTI_BAR_WIDTH_PX,
-    ])
-    const triSlot0 = computeStepSlotVisibleBarsGeometry(
-      triModel.slots[0]!,
-      100,
-      20.48,
-      3
-    )
-    expect(triSlot0.bars).toHaveLength(3)
-    const expectedTriBar = (20.48 - 2 * COMPARE_BAR_GAP_PX) / 3
-    expect(triSlot0.bars[0]!.width).toBeCloseTo(expectedTriBar, 5)
-    expect(triSlot0.cluster.clusterWidth).toBeCloseTo(20.48, 5)
-    const triSlot2 = computeStepSlotVisibleBarsGeometry(
-      triModel.slots[2]!,
-      100,
-      20.48,
-      3
-    )
-    expect(triSlot2.bars).toHaveLength(1)
-    expect(triSlot2.bars[0]!.width).toBeCloseTo(expectedTriBar, 5)
-    expect(triSlot2.bars[0]!.x).toBeCloseTo(100, 5)
-    // With bandPadding=0.36, bandwidth = 0.64 * stepPitch -> inter-group gap is 36% of stepPitch (11.52px vs 1px intra-group seam).
-    const triStepPitch = 20.48 / 0.64
-    expect(triStepPitch - triSlot0.cluster.clusterWidth).toBeCloseTo(11.52, 5)
-
-    expect(buildStepBandTicks(1)).toEqual(['1'])
-    expect(buildStepBandTicks(3)).toEqual(['1', '2', '3'])
-    expect(buildStepBandTicks(14)).toEqual(['1', '4', '7', '10', '14'])
     expect(formatStepAxisTokens(0)).toBe('0')
     expect(formatStepAxisTokens(450)).toBe('450')
     expect(formatStepAxisTokens(2_500)).toBe('2.5k')
     expect(formatStepAxisTokens(20_000)).toBe('20k')
     expect(formatStepAxisTokens(1_000_000)).toBe('1M')
     expect(formatStepAxisTokens(1_500_000)).toBe('1.5M')
+  })
+
+  it('shows full trajectory domain [0.5, maxStepCount + 0.5] by default, Y headroom, integer ticks, and axis labels', () => {
+    expect(computeStepChartFullDomain(8)).toEqual([0.5, 8.5])
+    expect(computeStepChartFullDomain(239)).toEqual([0.5, 239.5])
+
+    expect(computeStepChartYDomainMax(0, 'tokens')).toBe(10)
+    expect(computeStepChartYDomainMax(0, 'cost')).toBe(0.01)
+    expect(computeStepChartYDomainMax(1000, 'tokens')).toBeGreaterThan(1000)
+
+    expect(computeNumericStepTicks(0.5, 239.5, 239, 320)).toEqual([
+      1, 35, 69, 103, 137, 171, 205,
+    ])
+    expect(computeNumericStepTicks(0.5, 10.5, 10, 320)).toEqual([
+      1, 3, 5, 7, 10,
+    ])
+    expect(computeNumericStepTicks(0.5, 3.5, 3, 280)).toEqual([1, 2, 3])
+
+    expect(
+      formatStepChartYAxisOptionLabel('tokens', {
+        kind: 'single',
+        currency: 'USD',
+      })
+    ).toBe('Tokens')
+    expect(
+      formatStepChartYAxisOptionLabel('cost', {
+        kind: 'single',
+        currency: 'USD',
+      })
+    ).toBe('Cost (USD)')
+    expect(formatStepChartYAxisOptionLabel('cost', { kind: 'mixed' })).toBe(
+      'Cost'
+    )
+
+    const costModel = buildEvalStepChartModel(
+      [
+        makeGroup([
+          makeStep({
+            id: 'c1',
+            ordinal: 0,
+            totalTokens: 1_000n,
+            cost: 0.02,
+            costCurrency: 'USD',
+          }),
+        ]),
+      ],
+      'cost'
+    )
+    expect(formatStepChartYAxisControlLabel(costModel)).toBe('Cost (USD)')
   })
 })

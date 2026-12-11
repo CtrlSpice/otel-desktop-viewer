@@ -254,7 +254,12 @@
   import { untrack } from 'svelte'
   import { SvelteSet } from 'svelte/reactivity'
   import { HugeiconsIcon } from '@hugeicons/svelte'
-  import { FilterIcon } from '@hugeicons/core-free-icons'
+  import {
+    ChartScatterIcon,
+    FilterIcon,
+    HelpCircleIcon,
+  } from '@hugeicons/core-free-icons'
+  import IconButton from '@/components/shared/IconButton.svelte'
   import PageLayout from '@/components/shared/Layout/PageLayout.svelte'
   import SearchEditor from '@/components/shared/Search/SearchEditor.svelte'
   import type { SearchEditorAPI } from '@/components/shared/Search/search-editor-api'
@@ -266,21 +271,20 @@
   import FieldGroup from '@/components/shared/Detail/FieldGroup.svelte'
   import FilterPopover from '@/components/shared/Toolbar/FilterPopover.svelte'
   import FilterOption from '@/components/shared/Toolbar/FilterOption.svelte'
+  import OverviewSection from '@/components/shared/Layout/OverviewSection.svelte'
   import SignalFooter from '@/components/shared/Cards/SignalFooter.svelte'
   import { INGESTION_ISSUES_ID } from '@/components/shared/Import/IngestionIssues.svelte'
   import EvalDetails from '@/features/evals/Detail/EvalDetails.svelte'
   import EvalCompareDetails from '@/features/evals/Detail/EvalCompareDetails.svelte'
-  import EvalOverviewDetails from '@/features/evals/Detail/EvalOverviewDetails.svelte'
   import {
     resolveEvalSelection,
     type EvalDetailSelection,
   } from '@/features/evals/Detail/eval-details'
-  import EvalDatasetOverview from './EvalDatasetOverview.svelte'
+  import EvalParetoChart from './EvalParetoChart.svelte'
   import EvalRunCard from './EvalRunCard.svelte'
   import EvalRunTree from './EvalRunTree.svelte'
   import EvalCompareTree from './EvalCompareTree.svelte'
   import EvalStepIcon from './EvalStepIcon.svelte'
-  import EvalWorkspaceModeControls from './EvalWorkspaceModeControls.svelte'
   import {
     buildEvalComparison,
     caseIDFromCompareRowID,
@@ -289,6 +293,8 @@
     resolveCompareSelection,
     assignEvalRunColors,
     EVAL_COLOR_SCOPE,
+    swapCompareBase,
+    uncheckCompareRun,
     type EvalCompareModel,
     type EvalCompareSelectionResolution,
   } from './eval-compare'
@@ -314,11 +320,20 @@
     setEvalDrawerStepErrorFilter,
     type EvalStepErrorSelection,
   } from './eval-step-error-filters'
-  import { evalCaseRowID, resultStepCount } from './eval-tree'
+  import { resultStepCount } from './eval-tree'
+  import { floatingTooltip } from './floating-tooltip'
   import {
+    MAX_COMPARE_RUNS,
+    buildEvalOverviewSummaryRows,
+    buildParetoScatterData,
+    defaultParetoXMetric,
+    hasOverviewRepeats,
+    resolveBrushedCompareSelection,
     resolveOverviewCurrencyMode,
     resolveOverviewDatasetScope,
-    validateCompareLaunchFromOverview,
+    type EvalOverviewXMetric,
+    type EvalOverviewXScaleMode,
+    type EvalOverviewYMetric,
   } from './eval-overview'
   import { createRead, createReadMap } from '@/services/reads'
   import { graphColorOverrides } from '@/state/graph-color-overrides.svelte'
@@ -337,8 +352,7 @@
   import type {
     EvalCase,
     EvalCaseDetail,
-    EvalDatasetCaseOutcomes,
-    EvalDatasetOverview as EvalDatasetOverviewData,
+    EvalDatasetOverview,
     EvalResult,
     EvalRunDetail,
     EvalRunSummary,
@@ -440,19 +454,14 @@
     formatError: () => 'Could not load test case details.',
   })
 
-  const overviewRead = createRead<EvalDatasetOverviewData>({
-    group: readGroup,
-    formatError: () => 'Could not load dataset overview.',
-  })
-
-  const caseOutcomesRead = createRead<EvalDatasetCaseOutcomes>({
-    group: readGroup,
-    formatError: () => 'Could not load case outcomes across runs.',
-  })
-
   const datasetErrorFacetsRead = createRead<EvalStepErrorFacets>({
     group: readGroup,
     formatError: () => 'Could not load step error filters.',
+  })
+
+  const overviewRead = createRead<EvalDatasetOverview>({
+    group: readGroup,
+    formatError: () => 'Could not load dataset overview.',
   })
 
   const treeErrorFacetsRead = createRead<EvalStepErrorFacets>({
@@ -599,18 +608,21 @@
   let compareMode = $state(false)
   let compareTargetIDs = $state<string[]>([])
   let selectedCompareRowID = $state<string | null>(null)
-  let overviewDatasetOverride = $state<string | null>(null)
-  let stagedRunIDs = $state<string[]>([])
-  let selectedOverviewCaseKey = $state<string | null>(null)
-  let displayedOverview = $state.raw<EvalDatasetOverviewData | null>(null)
+  let overviewOpen = $state(false)
+  let paretoYMetric = $state<EvalOverviewYMetric>('passPowK')
+  let paretoXMetricOverride = $state<EvalOverviewXMetric | null>(null)
+  let paretoXScaleOverrides = $state<{
+    cost: EvalOverviewXScaleMode | null
+    tokens: EvalOverviewXScaleMode | null
+    duration: EvalOverviewXScaleMode | null
+  }>({ cost: null, tokens: null, duration: null })
+  let displayedOverview = $state.raw<EvalDatasetOverview | null>(null)
   let displayedOverviewScopeKey = ''
-  let displayedCaseOutcomes = $state.raw<EvalDatasetCaseOutcomes | null>(null)
+  let lastOverviewRequestKey = ''
   let showRunBackdrops = $state(true)
   let datasetSearch = $state('')
   let initialFetchTriggered = false
   let lastCaseRequestKey = ''
-  let lastOverviewRequestKey = ''
-  let lastOutcomesRequestKey = ''
 
   const selectedDatasets = new SvelteSet<string>()
   const draftDatasets = new SvelteSet<string>()
@@ -649,15 +661,24 @@
     )
   )
 
-  let overviewMode = $derived(routeContext.route.query.view === 'overview')
-
   let selectedRunID = $derived(evalRunIdFromPath(routeContext.route.path))
+
+  let activeDatasetForOverview = $derived.by(() => {
+    if (displayedRun?.dataset.trim()) {
+      return displayedRun.dataset.trim()
+    }
+    if (selectedRunID) {
+      const selected = sortedRuns.find(r => r.id === selectedRunID)
+      if (selected?.dataset.trim()) return selected.dataset.trim()
+    }
+    return sortedRuns[0]?.dataset.trim() ?? null
+  })
 
   let overviewDatasetScope = $derived(
     resolveOverviewDatasetScope(
       sortedRuns,
       [...selectedDatasets],
-      overviewDatasetOverride
+      activeDatasetForOverview
     )
   )
 
@@ -666,38 +687,6 @@
     if (scope.size === 0) return sortedRuns
     return sortedRuns.filter(run => scope.has(run.dataset.trim()))
   })
-
-  let activeStagedRunIDs = $derived.by(() => {
-    const visible = new Set(overviewRuns.map(run => run.id))
-    const out: string[] = []
-    for (const id of stagedRunIDs) {
-      if (visible.has(id)) out.push(id)
-    }
-    return out
-  })
-
-  let overviewCurrencyMode = $derived(
-    resolveOverviewCurrencyMode(
-      overviewRuns,
-      displayedOverview?.summary.costCurrency ?? null
-    )
-  )
-
-  let selectedOverviewCase = $derived.by(() => {
-    if (!selectedOverviewCaseKey || !displayedOverview) return null
-    return (
-      displayedOverview.cases.find(
-        c => c.canonicalCaseKey === selectedOverviewCaseKey
-      ) ?? null
-    )
-  })
-
-  let resolvedCaseOutcomes = $derived(
-    selectedOverviewCaseKey &&
-      displayedCaseOutcomes?.canonicalCaseKey === selectedOverviewCaseKey
-      ? displayedCaseOutcomes
-      : null
-  )
 
   let selectedIndex = $derived(
     selectedRunID === null
@@ -716,24 +705,15 @@
   let comparableSet = $derived(new Set(displayedRun?.comparableRunIDs ?? []))
 
   let colorOrderRunIDs = $derived.by(() => {
-    const stableRemaining = runs
-      .map(run => run.id)
-      .sort((a, b) => a.localeCompare(b))
-    if (compareMode && displayedRun) {
-      const prioritized = [displayedRun.id, ...compareTargetIDs]
-      const seen = new Set(prioritized)
-      for (const id of stableRemaining) {
-        if (!seen.has(id)) {
-          seen.add(id)
-          prioritized.push(id)
-        }
-      }
-      return prioritized
+    const ids = new Set<string>()
+    for (const run of runs) {
+      ids.add(run.id)
     }
-    if (displayedRun && !stableRemaining.includes(displayedRun.id)) {
-      return [displayedRun.id, ...stableRemaining]
+    if (displayedRun) ids.add(displayedRun.id)
+    for (const id of compareTargetIDs) {
+      ids.add(id)
     }
-    return stableRemaining
+    return [...ids].sort((a, b) => a.localeCompare(b))
   })
 
   let resolvedRunColors = $derived.by(() => {
@@ -746,8 +726,42 @@
     return assignEvalRunColors(colorOrderRunIDs, theme, overrides)
   })
 
+  let effectiveParetoXMetric = $derived(
+    paretoXMetricOverride ?? defaultParetoXMetric(overviewRuns)
+  )
+
+  let paretoScatter = $derived(
+    buildParetoScatterData({
+      runs: overviewRuns,
+      yMetric: paretoYMetric,
+      xMetric: effectiveParetoXMetric,
+      colorMap: resolvedRunColors,
+      theme: themeSignal.value,
+    })
+  )
+
+  let overviewCurrencyMode = $derived(
+    resolveOverviewCurrencyMode(
+      overviewRuns,
+      displayedOverview?.summary.costCurrency ?? null
+    )
+  )
+
+  let overviewHasRepeats = $derived(hasOverviewRepeats(overviewRuns))
+
+  let overviewSummaryRows = $derived(
+    displayedOverview?.summary
+      ? buildEvalOverviewSummaryRows(
+          displayedOverview.summary,
+          overviewCurrencyMode,
+          overviewHasRepeats
+        )
+      : []
+  )
+
   let loadedTargetRuns = $derived(
     compareTargetIDs.flatMap(id => {
+      if (id === effectiveRun?.id) return []
       const data = compareRunReads.get(id)?.data
       return data ? [applyHydratedSteps(data, hydratedStepsByRun)] : []
     })
@@ -936,92 +950,11 @@
     }
   )
 
-  function navigateToRun(
-    id: string | null,
-    mode: HistoryMode = 'push',
-    view: 'overview' | null = null
-  ) {
+  function navigateToRun(id: string | null, mode: HistoryMode = 'push') {
     const route = readRoute()
     const path = id ? `/evals/${encodeURIComponent(id)}` : '/evals'
-    const query = withQueryPatch(route.query, { view })
+    const query = withQueryPatch(route.query, { view: null })
     navigate(path + buildSearch(query), mode)
-  }
-
-  function loadOverviewData(): Promise<void> {
-    const datasets = overviewDatasetScope.activeDatasets
-    const request = submittedRequest
-    const scopeKey = JSON.stringify({
-      datasets,
-      predicate: request?.predicate ?? null,
-    })
-    return overviewRead.load(
-      signal =>
-        telemetryAPI.getEvalDatasetOverview(
-          {
-            datasets: datasets.length > 0 ? datasets : undefined,
-            query: request?.predicate ?? undefined,
-          },
-          signal
-        ),
-      loaded => {
-        displayedOverview = loaded
-        displayedOverviewScopeKey = scopeKey
-        if (
-          selectedOverviewCaseKey &&
-          !loaded.cases.some(
-            c => c.canonicalCaseKey === selectedOverviewCaseKey
-          )
-        ) {
-          selectedOverviewCaseKey = null
-          displayedCaseOutcomes = null
-          lastOutcomesRequestKey = ''
-          caseOutcomesRead.cancel()
-          caseOutcomesRead.clearError()
-        }
-      },
-      {
-        onError: () => {
-          if (displayedOverview && displayedOverviewScopeKey !== scopeKey) {
-            displayedOverview = null
-            displayedOverviewScopeKey = ''
-            selectedOverviewCaseKey = null
-            displayedCaseOutcomes = null
-            lastOutcomesRequestKey = ''
-            caseOutcomesRead.cancel()
-            caseOutcomesRead.clearError()
-          }
-        },
-      }
-    )
-  }
-
-  function loadOverviewCaseOutcomes(canonicalCaseKey: string): Promise<void> {
-    const datasets = overviewDatasetScope.activeDatasets
-    const request = submittedRequest
-    return caseOutcomesRead.load(
-      signal =>
-        telemetryAPI.getEvalDatasetCaseOutcomes(
-          {
-            datasets: datasets.length > 0 ? datasets : undefined,
-            query: request?.predicate ?? undefined,
-            canonicalCaseKey,
-          },
-          signal
-        ),
-      loaded => {
-        displayedCaseOutcomes = loaded
-      },
-      {
-        onError: () => {
-          if (
-            displayedCaseOutcomes &&
-            displayedCaseOutcomes.canonicalCaseKey !== canonicalCaseKey
-          ) {
-            displayedCaseOutcomes = null
-          }
-        },
-      }
-    )
   }
 
   function loadDatasetStepErrorFacets(): Promise<void> {
@@ -1501,15 +1434,46 @@
       }
     }
     if (hadTargets && surviving.length === 0) {
-      if (detail.comparableRunIDs.length === 0) {
-        exitCompareMode()
-      } else {
-        compareTargetIDs = []
-        selectedCompareRowID = null
-      }
+      exitCompareMode()
     } else if (surviving.length !== compareTargetIDs.length) {
       compareTargetIDs = surviving
     }
+  }
+
+  function loadOverviewData(): Promise<void> {
+    const datasets = overviewDatasetScope.activeDatasets
+    const request = submittedRequest
+    const scopeKey = JSON.stringify({
+      datasets,
+      predicate: request?.predicate ?? null,
+    })
+    return overviewRead.load(
+      signal =>
+        telemetryAPI.getEvalDatasetOverview(
+          {
+            datasets: datasets.length > 0 ? datasets : undefined,
+            query: request?.predicate ?? undefined,
+          },
+          signal
+        ),
+      loaded => {
+        if (loaded?.summary) {
+          displayedOverview = loaded
+          displayedOverviewScopeKey = scopeKey
+        } else if (displayedOverviewScopeKey !== scopeKey) {
+          displayedOverview = null
+          displayedOverviewScopeKey = ''
+        }
+      },
+      {
+        onError: () => {
+          if (displayedOverview && displayedOverviewScopeKey !== scopeKey) {
+            displayedOverview = null
+            displayedOverviewScopeKey = ''
+          }
+        },
+      }
+    )
   }
 
   function loadSelectedRun(runID: string): Promise<void> {
@@ -1548,8 +1512,13 @@
   }
 
   function removeCompareRun(runID: string) {
-    compareTargetIDs = compareTargetIDs.filter(id => id !== runID)
+    const nextTargets = compareTargetIDs.filter(id => id !== runID)
     compareRunReads.delete(runID)
+    if (nextTargets.length === 0) {
+      exitCompareMode()
+      return
+    }
+    compareTargetIDs = nextTargets
   }
 
   function loadCaseDetail(target: CaseDetailTarget): Promise<void> {
@@ -1587,9 +1556,8 @@
 
   async function refreshWorkspace(): Promise<void> {
     const currentID = untrack(() => selectedRunID)
-    const inOverview = untrack(() => overviewMode)
     const runTasks: Promise<void>[] = [loadRuns()]
-    if (inOverview && untrack(() => sortedRuns.length > 0)) {
+    if (untrack(() => overviewOpen && overviewRuns.length > 0)) {
       runTasks.push(loadOverviewData())
     }
     if (currentID !== null) {
@@ -1606,12 +1574,6 @@
     await Promise.all(runTasks)
 
     const detailTasks: Promise<void>[] = []
-    const overviewCaseKey = inOverview
-      ? untrack(() => selectedOverviewCaseKey)
-      : null
-    if (overviewCaseKey !== null) {
-      detailTasks.push(loadOverviewCaseOutcomes(overviewCaseKey))
-    }
     const caseTarget = untrack(() => activeCaseTarget)
     if (caseTarget !== null) {
       detailTasks.push(loadCaseDetail(caseTarget))
@@ -1636,32 +1598,21 @@
     }
   })
 
-  // Keep Overview data synchronized when Overview mode is active.
+  // Lazily fetch grounded dataset summary totals only when the Overview section is open.
   $effect(() => {
-    if (!overviewMode) {
+    if (!overviewOpen) {
       lastOverviewRequestKey = ''
-      lastOutcomesRequestKey = ''
       overviewRead.cancel()
       overviewRead.clearError()
-      caseOutcomesRead.cancel()
-      caseOutcomesRead.clearError()
       return
-    }
-    if (compareMode) {
-      untrack(() => exitCompareMode())
     }
     if (listRead.pending && listRead.data === undefined) return
     if (overviewRuns.length === 0) {
       displayedOverview = null
       displayedOverviewScopeKey = ''
-      selectedOverviewCaseKey = null
-      displayedCaseOutcomes = null
       lastOverviewRequestKey = ''
-      lastOutcomesRequestKey = ''
       overviewRead.cancel()
       overviewRead.clearError()
-      caseOutcomesRead.cancel()
-      caseOutcomesRead.clearError()
       return
     }
     const reqKey = JSON.stringify({
@@ -1675,29 +1626,9 @@
     }
   })
 
-  // Keep selected Hardest Case outcomes synchronized in Overview mode.
-  $effect(() => {
-    if (!overviewMode || !selectedOverviewCaseKey) {
-      lastOutcomesRequestKey = ''
-      caseOutcomesRead.cancel()
-      caseOutcomesRead.clearError()
-      return
-    }
-    const reqKey = JSON.stringify({
-      caseKey: selectedOverviewCaseKey,
-      datasets: overviewDatasetScope.activeDatasets,
-      predicate: submittedRequest?.predicate ?? null,
-    })
-    if (reqKey !== lastOutcomesRequestKey) {
-      lastOutcomesRequestKey = reqKey
-      void loadOverviewCaseOutcomes(selectedOverviewCaseKey)
-    }
-  })
-
-  // Auto-select the first run when landing on bare /evals outside Overview.
+  // Auto-select the first run when landing on bare /evals.
   $effect(() => {
     if (
-      !overviewMode &&
       routeContext.route.path === '/evals' &&
       selectedRunID === null &&
       sortedRuns.length > 0
@@ -1707,6 +1638,7 @@
   })
 
   let lastHandledRunID: string | null = null
+  let skipNextRunLoadID: string | null = null
 
   $effect.pre(() => {
     const runID = selectedRunID
@@ -1728,8 +1660,13 @@
         activePayloadReadKey = null
       }
       if (runID !== null) {
-        void loadSelectedRun(runID)
+        if (skipNextRunLoadID === runID) {
+          skipNextRunLoadID = null
+        } else {
+          void loadSelectedRun(runID)
+        }
       } else {
+        skipNextRunLoadID = null
         runDetailRead.cancel()
         runDetailRead.clearError()
         displayedRun = null
@@ -1873,7 +1810,7 @@
   })
 
   let activeTreeFacetRunIDs = $derived.by<readonly string[]>(() => {
-    if (overviewMode || !displayedRun) return []
+    if (!displayedRun) return []
     if (!compareMode) return [displayedRun.id]
     const ids = [displayedRun.id]
     for (const targetID of compareTargetIDs) {
@@ -2052,14 +1989,29 @@
 
   function clearDraftDatasets() {
     draftDatasets.clear()
+    const hasAppliedStepFilters =
+      drawerFilterState.tool.values.length > 0 ||
+      drawerFilterState.toolKind.values.length > 0 ||
+      drawerFilterState.errorPattern.values.length > 0
+    if (!hasAppliedStepFilters) {
+      draftDrawerQuery = searchEditorText
+      return
+    }
+    if (!drawerFilterState.editable) return
     const cleared = setEvalDrawerStepErrorFilter(
-      draftDrawerQuery,
+      searchEditorText,
       EVALS_SEARCH_DEFINITION.fields,
       { toolNames: [], toolKinds: [], errorPatterns: [] }
     )
     if (cleared !== null) {
       draftDrawerQuery = cleared
     }
+  }
+
+  function clearAndApplyDatasets(close: () => void) {
+    clearDraftDatasets()
+    applyDraftDatasets()
+    close()
   }
 
   function applyDraftDatasets() {
@@ -2209,121 +2161,168 @@
     compareRunReads.clear()
   }
 
-  function toggleCompareMode() {
-    if (compareMode) {
-      exitCompareMode()
-      return
+  function toggleOverviewSection() {
+    actionError = null
+    overviewOpen = !overviewOpen
+  }
+
+  function isSingleRunComparable(candidate: EvalRunSummary): boolean {
+    const baseID = displayedRun?.id ?? selectedRunID
+    if (!baseID || candidate.id === baseID) return false
+    if (displayedRun && displayedRun.id === baseID) {
+      return comparableSet.has(candidate.id)
     }
-    if (!displayedRun && sortedRuns.length > 0) {
-      selectRun(sortedRuns[0].id)
-    }
+    const baseRun = sortedRuns.find(r => r.id === baseID)
+    const baseDataset = baseRun?.dataset.trim() ?? ''
+    if (!baseDataset) return false
+    return candidate.dataset.trim() === baseDataset
+  }
+
+  function handleStartCompareWithRun(targetRunID: string) {
+    const baseID = displayedRun?.id ?? selectedRunID
+    if (!baseID || targetRunID === baseID) return
+    const targetRun = sortedRuns.find(r => r.id === targetRunID)
+    if (!targetRun || !isSingleRunComparable(targetRun)) return
+    launchCompareRuns(baseID, [targetRunID])
+  }
+
+  function launchCompareRuns(
+    baseRunID: string,
+    targetRunIDs: readonly string[]
+  ) {
+    const cappedTargets = targetRunIDs.slice(0, MAX_COMPARE_RUNS - 1)
+    actionError = null
     activeStepJump = null
     singleFocusedStep = null
     compareFocusedStep = null
     filterSingleFocus = null
     filterCompareFocus = null
+    singleStepErrorSelection = EMPTY_STEP_ERROR_SELECTION
     compareStepErrorSelection = EMPTY_STEP_ERROR_SELECTION
     suppressedSingleSyncKey = null
     suppressedCompareSyncKey = null
     displayedBubbleStep = null
     activePayloadReadKey = null
-    compareMode = true
-    compareTargetIDs = []
     selectedCompareRowID = null
     compareRunReads.clear()
+    compareTargetIDs = [...cappedTargets]
+    compareMode = true
+    navigateToRun(baseRunID, 'push')
+    if (displayedRun?.id === baseRunID) {
+      pruneCompareTargetsForBase(displayedRun)
+    }
+    for (const targetID of cappedTargets) {
+      void loadCompareTargetRun(targetID)
+    }
   }
 
-  function toggleOverviewMode() {
-    actionError = null
-    if (overviewMode) {
-      const targetID = selectedRunID ?? sortedRuns[0]?.id ?? null
-      navigateToRun(targetID, 'push', null)
-      return
-    }
-    if (compareMode) {
-      exitCompareMode()
-    }
-    const route = readRoute()
-    const query = withQueryPatch(route.query, { view: 'overview' })
-    navigate(route.path + buildSearch(query), 'push')
-  }
-
-  function toggleStageRun(runID: string) {
-    if (stagedRunIDs.includes(runID)) {
-      stagedRunIDs = stagedRunIDs.filter(id => id !== runID)
-      return
-    }
-    stagedRunIDs = [...stagedRunIDs, runID]
-  }
-
-  function toggleCompareFromControls() {
-    if (overviewMode) {
-      if (activeStagedRunIDs.length >= 2) {
-        const validation = validateCompareLaunchFromOverview(
-          activeStagedRunIDs,
-          overviewRuns
-        )
-        if (!validation.ok) {
-          actionError = validation.message
-          return
-        }
-        actionError = null
-        activeStepJump = null
-        singleFocusedStep = null
-        compareFocusedStep = null
-        filterSingleFocus = null
-        filterCompareFocus = null
-        singleStepErrorSelection = EMPTY_STEP_ERROR_SELECTION
-        compareStepErrorSelection = EMPTY_STEP_ERROR_SELECTION
-        suppressedSingleSyncKey = null
-        suppressedCompareSyncKey = null
-        displayedBubbleStep = null
-        activePayloadReadKey = null
-        selectedCompareRowID = null
-        compareRunReads.clear()
-        compareTargetIDs = [...validation.targetRunIDs]
-        compareMode = true
-        navigateToRun(validation.baseRunID, 'push', null)
-        if (displayedRun?.id === validation.baseRunID) {
-          pruneCompareTargetsForBase(displayedRun)
-        }
-        for (const targetID of validation.targetRunIDs) {
-          void loadCompareTargetRun(targetID)
-        }
-        return
+  function addBrushedCompareRuns(brushedRunIDs: readonly string[]) {
+    const result = resolveBrushedCompareSelection({
+      brushedRunIDs,
+      runs: overviewRuns,
+      compareMode,
+      baseRunID: displayedRun?.id ?? selectedRunID,
+      targetRunIDs: compareTargetIDs,
+      comparableRunIDs: displayedRun?.comparableRunIDs ?? [],
+      enforceComparableList: displayedRun !== null,
+      activeRunID: selectedRunID,
+    })
+    if (result.kind === 'none') return
+    if (result.kind === 'add-targets') {
+      actionError = null
+      compareTargetIDs = [...compareTargetIDs, ...result.addedRunIDs]
+      for (const targetID of result.addedRunIDs) {
+        void loadCompareTargetRun(targetID)
       }
-      navigateToRun(selectedRunID ?? sortedRuns[0]?.id ?? null, 'push', null)
-      toggleCompareMode()
       return
     }
-    toggleCompareMode()
+    launchCompareRuns(result.baseRunID, result.targetRunIDs)
   }
 
-  function inspectRunFromOverview(runID: string, caseID?: string) {
-    actionError = null
-    activeStepJump = null
-    if (caseID) {
-      selectedTreeRowID = evalCaseRowID(caseID)
+  function handleSetCompareBase(nextBaseID: string) {
+    if (!compareMode || !displayedRun) return
+    const prevBaseDetail = displayedRun
+    const swapped = swapCompareBase(
+      prevBaseDetail.id,
+      compareTargetIDs,
+      nextBaseID
+    )
+    if (swapped.baseRunID === prevBaseDetail.id) return
+
+    const promotedDetail = compareRunReads.get(nextBaseID)?.data ?? null
+    compareRunReads.for(prevBaseDetail.id).seed(prevBaseDetail)
+    compareRunReads.delete(nextBaseID)
+    compareTargetIDs = swapped.targetRunIDs
+    selectedCompareRowID = null
+    if (promotedDetail) {
+      displayedRun = promotedDetail
+      runDetailRead.seed(promotedDetail)
+      skipNextRunLoadID = nextBaseID
     }
-    navigateToRun(runID, 'push', null)
+    navigateToRun(nextBaseID, 'push')
   }
 
   function toggleCompareRun(runID: string) {
     if (!compareMode || !displayedRun) return
-    if (runID === displayedRun.id || !comparableSet.has(runID)) return
-    if (compareTargetIDs.includes(runID)) {
-      removeCompareRun(runID)
+    const prevBaseID = displayedRun.id
+    const isCurrentlyBase = runID === prevBaseID
+    const isCurrentlyTarget = compareTargetIDs.includes(runID)
+
+    if (isCurrentlyBase || isCurrentlyTarget) {
+      const unchecked = uncheckCompareRun(prevBaseID, compareTargetIDs, runID)
+      if (
+        unchecked.baseRunID === prevBaseID &&
+        unchecked.targetRunIDs.length === compareTargetIDs.length
+      ) {
+        return
+      }
+      if (unchecked.targetRunIDs.length === 0) {
+        const nextBaseID = unchecked.baseRunID
+        const promotedDetail = isCurrentlyBase
+          ? (compareRunReads.get(nextBaseID)?.data ?? null)
+          : null
+        exitCompareMode()
+        if (isCurrentlyBase) {
+          selectedTreeRowID = null
+          if (promotedDetail) {
+            displayedRun = promotedDetail
+            runDetailRead.seed(promotedDetail)
+            skipNextRunLoadID = nextBaseID
+          }
+          navigateToRun(nextBaseID, 'push')
+        }
+        return
+      }
+      if (isCurrentlyBase) {
+        const promotedDetail =
+          compareRunReads.get(unchecked.baseRunID)?.data ?? null
+        compareRunReads.delete(unchecked.baseRunID)
+        compareTargetIDs = unchecked.targetRunIDs
+        selectedCompareRowID = null
+        if (promotedDetail) {
+          displayedRun = promotedDetail
+          runDetailRead.seed(promotedDetail)
+          skipNextRunLoadID = unchecked.baseRunID
+        }
+        navigateToRun(unchecked.baseRunID, 'push')
+        return
+      }
+      compareTargetIDs = unchecked.targetRunIDs
+      compareRunReads.delete(runID)
       return
     }
+
+    if (!comparableSet.has(runID)) return
+    if (1 + compareTargetIDs.length >= MAX_COMPARE_RUNS) return
     compareTargetIDs = [...compareTargetIDs, runID]
     void loadCompareTargetRun(runID)
   }
 
   function selectRun(runID: string) {
     actionError = null
-    if (overviewMode || runID !== selectedRunID) {
+    if (runID !== selectedRunID) {
       activeStepJump = null
-      navigateToRun(runID, 'push', null)
+      navigateToRun(runID, 'push')
     }
   }
 
@@ -2420,76 +2419,129 @@
   })
 
   let detailPending = $derived(
-    overviewMode
-      ? caseOutcomesRead.pending
-      : runDetailRead.pending ||
-          (compareMode && compareRunReads.pending) ||
-          caseDetailRead.pending ||
-          stepPayloadReads.pending ||
-          (activeCaseTarget !== null &&
-            !resolvedCaseDetail &&
-            !caseDetailRead.error)
+    runDetailRead.pending ||
+      (compareMode && compareRunReads.pending) ||
+      caseDetailRead.pending ||
+      stepPayloadReads.pending ||
+      (activeCaseTarget !== null &&
+        !resolvedCaseDetail &&
+        !caseDetailRead.error)
   )
 
   let detailError = $derived(
-    overviewMode
-      ? caseOutcomesRead.error
-      : (caseDetailRead.error ??
-          (activePayloadReadKey
-            ? (stepPayloadReads.get(activePayloadReadKey)?.error ?? null)
-            : null))
+    caseDetailRead.error ??
+      (activePayloadReadKey
+        ? (stepPayloadReads.get(activePayloadReadKey)?.error ?? null)
+        : null)
   )
 
   let loadingMessage = $derived(
-    overviewMode
-      ? overviewRead.pending
-        ? 'Loading dataset overview…'
-        : caseOutcomesRead.pending
-          ? 'Loading case outcomes…'
-          : listRead.pending
-            ? 'Loading runs…'
-            : undefined
-      : runDetailRead.pending
-        ? 'Loading selected run…'
-        : compareRunReads.pending
-          ? 'Loading compared runs…'
-          : caseDetailRead.pending
-            ? 'Loading test case details…'
-            : stepPayloadReads.pending
-              ? 'Loading step details…'
-              : listRead.pending
-                ? 'Loading runs…'
-                : undefined
+    runDetailRead.pending
+      ? 'Loading selected run…'
+      : compareRunReads.pending
+        ? 'Loading compared runs…'
+        : caseDetailRead.pending
+          ? 'Loading test case details…'
+          : stepPayloadReads.pending
+            ? 'Loading step details…'
+            : listRead.pending
+              ? 'Loading runs…'
+              : undefined
   )
 
   let loadingRequestKey = $derived(
-    overviewMode
-      ? overviewRead.pending
-        ? `eval-overview:${overviewRead.requestKey}`
-        : caseOutcomesRead.pending
-          ? `eval-case-outcomes:${caseOutcomesRead.requestKey}`
-          : `eval-list:${listRead.requestKey}`
-      : runDetailRead.pending
-        ? `eval-detail:${runDetailRead.requestKey}`
-        : compareRunReads.pending
-          ? `eval-compare:${compareRunReads.requestKey}`
-          : caseDetailRead.pending
-            ? `eval-case:${caseDetailRead.requestKey}`
-            : stepPayloadReads.pending
-              ? `eval-step:${stepPayloadReads.requestKey}`
-              : `eval-list:${listRead.requestKey}`
+    runDetailRead.pending
+      ? `eval-detail:${runDetailRead.requestKey}`
+      : compareRunReads.pending
+        ? `eval-compare:${compareRunReads.requestKey}`
+        : caseDetailRead.pending
+          ? `eval-case:${caseDetailRead.requestKey}`
+          : stepPayloadReads.pending
+            ? `eval-step:${stepPayloadReads.requestKey}`
+            : `eval-list:${listRead.requestKey}`
   )
 </script>
 
-{#snippet modeControls()}
-  <EvalWorkspaceModeControls
-    mode={overviewMode ? 'overview' : compareMode ? 'compare' : 'single'}
-    stagedCount={activeStagedRunIDs.length}
-    overviewDisabled={sortedRuns.length === 0 && !overviewMode}
-    compareDisabled={sortedRuns.length === 0 && !compareMode}
-    onToggleOverview={toggleOverviewMode}
-    onToggleCompare={toggleCompareFromControls}
-  />
+{#snippet evalNavLeadingAfter()}
+  <IconButton
+    label="Overview"
+    aria-pressed={overviewOpen}
+    tooltip={overviewOpen ? 'Hide overview' : 'Show overview'}
+    disabled={sortedRuns.length === 0 && !overviewOpen}
+    onclick={toggleOverviewSection}
+  >
+    <HugeiconsIcon
+      icon={ChartScatterIcon}
+      size={17}
+      strokeWidth={1.5}
+      class={overviewOpen ? 'text-primary' : undefined}
+      aria-hidden="true"
+    />
+  </IconButton>
+{/snippet}
+
+{#snippet evalOverviewSummary()}
+  <dl class="eval-overview-summary" aria-label="Dataset summary">
+    {#each overviewSummaryRows as row (row.key)}
+      <div class="eval-overview-summary__row">
+        <dt class="eval-overview-summary__key">
+          <span class="inline-flex items-center gap-1">
+            <span>{row.label}</span>
+            {#if row.helpText}
+              <button
+                type="button"
+                class="eval-overview-summary__help"
+                aria-label={`Explain ${row.label}`}
+                use:floatingTooltip={row.helpText}
+              >
+                <HugeiconsIcon
+                  icon={HelpCircleIcon}
+                  size={12}
+                  strokeWidth={1.6}
+                  aria-hidden="true"
+                />
+              </button>
+            {/if}
+          </span>
+        </dt>
+        <dd class="eval-overview-summary__value">{row.value}</dd>
+      </div>
+    {/each}
+  </dl>
+{/snippet}
+
+{#snippet evalOverview()}
+  <OverviewSection
+    open={overviewOpen &&
+      sortedRuns.length > 0 &&
+      !(listRead.error && runs.length === 0)}
+    ariaLabel="Dataset overview"
+    summary={overviewSummaryRows.length > 0 ? evalOverviewSummary : undefined}
+  >
+    <EvalParetoChart
+      scatter={paretoScatter}
+      yMetric={paretoYMetric}
+      xMetric={effectiveParetoXMetric}
+      xScaleMode={paretoXScaleOverrides[effectiveParetoXMetric]}
+      {compareMode}
+      activeRunID={selectedRunID}
+      comparedRunIDs={compareMode && effectiveRun
+        ? [effectiveRun.id, ...compareTargetIDs]
+        : []}
+      onChangeYMetric={next => (paretoYMetric = next)}
+      onChangeXMetric={next => (paretoXMetricOverride = next)}
+      onChangeXScaleMode={next => {
+        paretoXScaleOverrides = {
+          ...paretoXScaleOverrides,
+          [effectiveParetoXMetric]: next,
+        }
+      }}
+      onSelectRun={runID => selectRun(runID)}
+      onStartCompareRun={handleStartCompareWithRun}
+      onToggleCompareRun={toggleCompareRun}
+      onAddCompareRuns={addBrushedCompareRuns}
+    />
+  </OverviewSection>
 {/snippet}
 
 {#snippet evalPageFooter()}
@@ -2511,7 +2563,7 @@
   mainTitle="Evals"
   mainSurface="base"
   items={sortedRuns}
-  selectedID={overviewMode ? null : selectedRunID}
+  selectedID={selectedRunID}
   drawerID="signal-drawer"
   drawerLabel="Evals"
   drawerEmptyHint={selectedDatasets.size > 0 ||
@@ -2525,7 +2577,9 @@
   {loadingMessage}
   {loadingRequestKey}
   hideTimeFilter={true}
-  pageFooter={overviewMode ? undefined : evalPageFooter}
+  navigationLeadingAfter={evalNavLeadingAfter}
+  overview={evalOverview}
+  pageFooter={evalPageFooter}
 >
   {#snippet drawerSearch()}
     <SearchEditor
@@ -2570,286 +2624,284 @@
         {@const draftDrawerUnchanged =
           setsEqual(draftDatasets, selectedDatasets) &&
           draftDrawerQuery === searchEditorText}
-        <div class="flex shrink-0 items-center gap-1">
-          <FilterPopover
-            label="Filters"
-            popoverClass="filter-popover--choices"
-            compact
-            showHeader={false}
-            showCount
-            count={activeDrawerCount}
-            custom={customDrawerQuery}
-            onOpenChange={open => {
-              if (open) {
-                syncDraftFromSelected()
-                datasetSearch = ''
-              }
-            }}
-          >
-            {#snippet icon()}
-              <HugeiconsIcon
-                icon={FilterIcon}
-                size={16}
-                strokeWidth={1.5}
-                aria-hidden="true"
-              />
-            {/snippet}
+        <FilterPopover
+          label="Filters"
+          popoverClass="filter-popover--choices"
+          compact
+          showHeader={false}
+          showCount
+          count={activeDrawerCount}
+          custom={customDrawerQuery}
+          onOpenChange={open => {
+            if (open) {
+              syncDraftFromSelected()
+              datasetSearch = ''
+            }
+          }}
+        >
+          {#snippet icon()}
+            <HugeiconsIcon
+              icon={FilterIcon}
+              size={16}
+              strokeWidth={1.5}
+              aria-hidden="true"
+            />
+          {/snippet}
 
-            {#snippet footer(close)}
-              <button
-                type="button"
-                class="btn btn-ghost btn-sm text-sm font-normal"
-                aria-label="Clear filters"
-                disabled={draftDrawerEmpty}
-                onclick={clearDraftDatasets}
-              >
-                Clear
-              </button>
-              <button
-                type="button"
-                class="btn btn-ghost btn-sm text-sm font-normal text-primary"
-                disabled={draftDrawerUnchanged}
-                onclick={() => {
-                  applyDraftDatasets()
-                  close()
-                }}
-              >
-                Apply
-              </button>
-            {/snippet}
-
-            {#if !draftDrawerState.editable && (drawerToolFacets.length > 0 || drawerPatternFacets.length > 0)}
-              <p class="filter-hint" role="status">Edit query in search</p>
-            {/if}
-
-            {#if datasetErrorFacetsRead.error}
-              <div
-                class="flex items-center justify-between gap-2 px-2 py-1 text-xs text-error"
-                role="alert"
-              >
-                <span class="min-w-0 truncate">
-                  Could not load step error filters.
-                </span>
-                <button
-                  type="button"
-                  class="btn btn-ghost btn-xs shrink-0 font-normal"
-                  onclick={() => void loadDatasetStepErrorFacets()}
-                >
-                  Retry
-                </button>
-              </div>
-            {/if}
-
-            <ListFilter
-              label="Find datasets"
-              placeholder="Find datasets…"
-              bind:value={datasetSearch}
+          {#snippet footer(close)}
+            <button
+              type="button"
+              class="btn btn-ghost btn-sm text-sm font-normal"
+              aria-label="Clear filters"
+              disabled={draftDrawerEmpty && activeDrawerCount === 0}
+              onclick={() => clearAndApplyDatasets(close)}
             >
-              {#snippet children(filterToggle, filterField)}
-                <div class="mb-2 flex min-h-8 min-w-0 items-center gap-2">
-                  <span class="min-w-0 flex-1 text-sm text-subtle">
-                    Dataset
-                  </span>
-                  {@render filterToggle()}
-                </div>
-                {@render filterField()}
+              Clear
+            </button>
+            <button
+              type="button"
+              class="btn btn-ghost btn-sm text-sm font-normal text-primary"
+              disabled={draftDrawerUnchanged}
+              onclick={() => {
+                applyDraftDatasets()
+                close()
+              }}
+            >
+              Apply
+            </button>
+          {/snippet}
+
+          {#if !draftDrawerState.editable && (drawerToolFacets.length > 0 || drawerPatternFacets.length > 0)}
+            <p class="filter-hint" role="status">Edit query in search</p>
+          {/if}
+
+          {#if datasetErrorFacetsRead.error}
+            <div
+              class="flex items-center justify-between gap-2 px-2 py-1 text-xs text-error"
+              role="alert"
+            >
+              <span class="min-w-0 truncate">
+                Could not load step error filters.
+              </span>
+              <button
+                type="button"
+                class="btn btn-ghost btn-xs shrink-0 font-normal"
+                onclick={() => void loadDatasetStepErrorFacets()}
+              >
+                Retry
+              </button>
+            </div>
+          {/if}
+
+          <ListFilter
+            label="Find datasets"
+            placeholder="Find datasets…"
+            bind:value={datasetSearch}
+          >
+            {#snippet children(filterToggle, filterField)}
+              <div class="mb-2 flex min-h-8 min-w-0 items-center gap-2">
+                <span class="min-w-0 flex-1 text-sm text-subtle">
+                  Dataset
+                </span>
+                {@render filterToggle()}
+              </div>
+              {@render filterField()}
+              <div
+                class="filter-options"
+                role="group"
+                aria-label="Dataset options"
+              >
+                {#each visibleDatasets as dataset (dataset)}
+                  <FilterOption
+                    label={`Dataset ${dataset}`}
+                    selected={draftDatasets.has(dataset)}
+                    onclick={() => toggleDraftDataset(dataset)}
+                  >
+                    <span class="min-w-0 truncate" title={dataset}>
+                      {dataset}
+                    </span>
+                  </FilterOption>
+                {:else}
+                  <p class="filter-hint">
+                    {datasetSearch
+                      ? 'No matching datasets.'
+                      : 'No datasets recorded yet.'}
+                  </p>
+                {/each}
+              </div>
+            {/snippet}
+          </ListFilter>
+
+          {#if drawerToolFacets.length > 0}
+            {#if drawerToolFacets.length > 6}
+              <ListFilter
+                label="Find failing tools"
+                placeholder="Find tools…"
+                bind:value={drawerToolSearch}
+              >
+                {#snippet children(filterToggle, filterField)}
+                  <FieldGroup label="Failing tools" bare>
+                    {#snippet headerAction()}
+                      <span class="min-w-0 flex-1">Failing tools</span>
+                      {@render filterToggle()}
+                    {/snippet}
+                    {@render filterField()}
+                    {#if (draftDrawerState.tool.custom || draftDrawerState.toolKind.custom) && draftDrawerState.editable}
+                      <p class="filter-hint">Edit tool filter in search</p>
+                    {/if}
+                    <div
+                      class="filter-options"
+                      role="group"
+                      aria-label="Failing tools options"
+                    >
+                      {#each visibleDrawerToolFacets as facet (drawerFacetKey(facet))}
+                        <FilterOption
+                          label={`Failing tool ${facet.name} [${facet.caseCount}]`}
+                          title={formatToolErrorFacetTitle(facet)}
+                          selected={isDraftDrawerToolSelected(facet)}
+                          disabled={isDraftDrawerToolDisabled(facet)}
+                          onclick={() => toggleDraftDrawerTool(facet)}
+                        >
+                          <EvalStepIcon
+                            kind={facet.kind}
+                            hasError={true}
+                            color="var(--color-error)"
+                          />
+                          <span class="min-w-0 truncate">{facet.name}</span>
+                          <span class="shrink-0 tabular-nums text-subtle">
+                            [{facet.caseCount}]
+                          </span>
+                        </FilterOption>
+                      {:else}
+                        <p class="filter-hint">No matching failing tools.</p>
+                      {/each}
+                    </div>
+                  </FieldGroup>
+                {/snippet}
+              </ListFilter>
+            {:else}
+              <FieldGroup label="Failing tools" bare>
+                {#if (draftDrawerState.tool.custom || draftDrawerState.toolKind.custom) && draftDrawerState.editable}
+                  <p class="filter-hint">Edit tool filter in search</p>
+                {/if}
                 <div
                   class="filter-options"
                   role="group"
-                  aria-label="Dataset options"
+                  aria-label="Failing tools options"
                 >
-                  {#each visibleDatasets as dataset (dataset)}
+                  {#each drawerToolFacets as facet (drawerFacetKey(facet))}
                     <FilterOption
-                      label={`Dataset ${dataset}`}
-                      selected={draftDatasets.has(dataset)}
-                      onclick={() => toggleDraftDataset(dataset)}
+                      label={`Failing tool ${facet.name} [${facet.caseCount}]`}
+                      title={formatToolErrorFacetTitle(facet)}
+                      selected={isDraftDrawerToolSelected(facet)}
+                      disabled={isDraftDrawerToolDisabled(facet)}
+                      onclick={() => toggleDraftDrawerTool(facet)}
                     >
-                      <span class="min-w-0 truncate" title={dataset}>
-                        {dataset}
+                      <EvalStepIcon
+                        kind={facet.kind}
+                        hasError={true}
+                        color="var(--color-error)"
+                      />
+                      <span class="min-w-0 truncate">{facet.name}</span>
+                      <span class="shrink-0 tabular-nums text-subtle">
+                        [{facet.caseCount}]
                       </span>
                     </FilterOption>
-                  {:else}
-                    <p class="filter-hint">
-                      {datasetSearch
-                        ? 'No matching datasets.'
-                        : 'No datasets recorded yet.'}
-                    </p>
                   {/each}
                 </div>
-              {/snippet}
-            </ListFilter>
-
-            {#if drawerToolFacets.length > 0}
-              {#if drawerToolFacets.length > 6}
-                <ListFilter
-                  label="Find failing tools"
-                  placeholder="Find tools…"
-                  bind:value={drawerToolSearch}
-                >
-                  {#snippet children(filterToggle, filterField)}
-                    <FieldGroup label="Failing tools" bare>
-                      {#snippet headerAction()}
-                        <span class="min-w-0 flex-1">Failing tools</span>
-                        {@render filterToggle()}
-                      {/snippet}
-                      {@render filterField()}
-                      {#if (draftDrawerState.tool.custom || draftDrawerState.toolKind.custom) && draftDrawerState.editable}
-                        <p class="filter-hint">Edit tool filter in search</p>
-                      {/if}
-                      <div
-                        class="filter-options"
-                        role="group"
-                        aria-label="Failing tools options"
-                      >
-                        {#each visibleDrawerToolFacets as facet (drawerFacetKey(facet))}
-                          <FilterOption
-                            label={`Failing tool ${facet.name} [${facet.caseCount}]`}
-                            title={formatToolErrorFacetTitle(facet)}
-                            selected={isDraftDrawerToolSelected(facet)}
-                            disabled={isDraftDrawerToolDisabled(facet)}
-                            onclick={() => toggleDraftDrawerTool(facet)}
-                          >
-                            <EvalStepIcon
-                              kind={facet.kind}
-                              hasError={true}
-                              color="var(--color-error)"
-                            />
-                            <span class="min-w-0 truncate">{facet.name}</span>
-                            <span class="shrink-0 tabular-nums text-subtle">
-                              [{facet.caseCount}]
-                            </span>
-                          </FilterOption>
-                        {:else}
-                          <p class="filter-hint">No matching failing tools.</p>
-                        {/each}
-                      </div>
-                    </FieldGroup>
-                  {/snippet}
-                </ListFilter>
-              {:else}
-                <FieldGroup label="Failing tools" bare>
-                  {#if (draftDrawerState.tool.custom || draftDrawerState.toolKind.custom) && draftDrawerState.editable}
-                    <p class="filter-hint">Edit tool filter in search</p>
-                  {/if}
-                  <div
-                    class="filter-options"
-                    role="group"
-                    aria-label="Failing tools options"
-                  >
-                    {#each drawerToolFacets as facet (drawerFacetKey(facet))}
-                      <FilterOption
-                        label={`Failing tool ${facet.name} [${facet.caseCount}]`}
-                        title={formatToolErrorFacetTitle(facet)}
-                        selected={isDraftDrawerToolSelected(facet)}
-                        disabled={isDraftDrawerToolDisabled(facet)}
-                        onclick={() => toggleDraftDrawerTool(facet)}
-                      >
-                        <EvalStepIcon
-                          kind={facet.kind}
-                          hasError={true}
-                          color="var(--color-error)"
-                        />
-                        <span class="min-w-0 truncate">{facet.name}</span>
-                        <span class="shrink-0 tabular-nums text-subtle">
-                          [{facet.caseCount}]
-                        </span>
-                      </FilterOption>
-                    {/each}
-                  </div>
-                </FieldGroup>
-              {/if}
+              </FieldGroup>
             {/if}
+          {/if}
 
-            {#if drawerPatternFacets.length > 0}
-              {#if drawerPatternFacets.length > 6}
-                <ListFilter
-                  label="Find error patterns"
-                  placeholder="Find patterns…"
-                  bind:value={drawerPatternSearch}
+          {#if drawerPatternFacets.length > 0}
+            {#if drawerPatternFacets.length > 6}
+              <ListFilter
+                label="Find error patterns"
+                placeholder="Find patterns…"
+                bind:value={drawerPatternSearch}
+              >
+                {#snippet children(filterToggle, filterField)}
+                  <FieldGroup label="Error patterns" bare>
+                    {#snippet headerAction()}
+                      <span class="min-w-0 flex-1">Error patterns</span>
+                      {@render filterToggle()}
+                    {/snippet}
+                    {@render filterField()}
+                    {#if draftDrawerState.errorPattern.custom && draftDrawerState.editable}
+                      <p class="filter-hint">Edit error pattern in search</p>
+                    {/if}
+                    <div
+                      class="filter-options"
+                      role="group"
+                      aria-label="Error patterns options"
+                    >
+                      {#each visibleDrawerPatternFacets as facet (facet.patternKey)}
+                        <FilterOption
+                          label={`Error pattern ${facet.displayPattern} [${facet.caseCount}]`}
+                          title={formatErrorPatternFacetTitle(facet)}
+                          selected={draftDrawerState.errorPattern.values.includes(
+                            facet.normalizedPattern
+                          )}
+                          disabled={!draftDrawerState.editable ||
+                            draftDrawerState.errorPattern.custom ||
+                            !searchEditorAPI?.setQuery}
+                          onclick={() =>
+                            toggleDraftDrawerPattern(facet.normalizedPattern)}
+                        >
+                          <span class="filter-dot bg-error" aria-hidden="true"
+                          ></span>
+                          <span class="min-w-0 truncate">
+                            {facet.displayPattern}
+                          </span>
+                          <span class="shrink-0 tabular-nums text-subtle">
+                            [{facet.caseCount}]
+                          </span>
+                        </FilterOption>
+                      {:else}
+                        <p class="filter-hint">No matching error patterns.</p>
+                      {/each}
+                    </div>
+                  </FieldGroup>
+                {/snippet}
+              </ListFilter>
+            {:else}
+              <FieldGroup label="Error patterns" bare>
+                {#if draftDrawerState.errorPattern.custom && draftDrawerState.editable}
+                  <p class="filter-hint">Edit error pattern in search</p>
+                {/if}
+                <div
+                  class="filter-options"
+                  role="group"
+                  aria-label="Error patterns options"
                 >
-                  {#snippet children(filterToggle, filterField)}
-                    <FieldGroup label="Error patterns" bare>
-                      {#snippet headerAction()}
-                        <span class="min-w-0 flex-1">Error patterns</span>
-                        {@render filterToggle()}
-                      {/snippet}
-                      {@render filterField()}
-                      {#if draftDrawerState.errorPattern.custom && draftDrawerState.editable}
-                        <p class="filter-hint">Edit error pattern in search</p>
-                      {/if}
-                      <div
-                        class="filter-options"
-                        role="group"
-                        aria-label="Error patterns options"
-                      >
-                        {#each visibleDrawerPatternFacets as facet (facet.patternKey)}
-                          <FilterOption
-                            label={`Error pattern ${facet.displayPattern} [${facet.caseCount}]`}
-                            title={formatErrorPatternFacetTitle(facet)}
-                            selected={draftDrawerState.errorPattern.values.includes(
-                              facet.normalizedPattern
-                            )}
-                            disabled={!draftDrawerState.editable ||
-                              draftDrawerState.errorPattern.custom ||
-                              !searchEditorAPI?.setQuery}
-                            onclick={() =>
-                              toggleDraftDrawerPattern(facet.normalizedPattern)}
-                          >
-                            <span class="filter-dot bg-error" aria-hidden="true"
-                            ></span>
-                            <span class="min-w-0 truncate">
-                              {facet.displayPattern}
-                            </span>
-                            <span class="shrink-0 tabular-nums text-subtle">
-                              [{facet.caseCount}]
-                            </span>
-                          </FilterOption>
-                        {:else}
-                          <p class="filter-hint">No matching error patterns.</p>
-                        {/each}
-                      </div>
-                    </FieldGroup>
-                  {/snippet}
-                </ListFilter>
-              {:else}
-                <FieldGroup label="Error patterns" bare>
-                  {#if draftDrawerState.errorPattern.custom && draftDrawerState.editable}
-                    <p class="filter-hint">Edit error pattern in search</p>
-                  {/if}
-                  <div
-                    class="filter-options"
-                    role="group"
-                    aria-label="Error patterns options"
-                  >
-                    {#each drawerPatternFacets as facet (facet.patternKey)}
-                      <FilterOption
-                        label={`Error pattern ${facet.displayPattern} [${facet.caseCount}]`}
-                        title={formatErrorPatternFacetTitle(facet)}
-                        selected={draftDrawerState.errorPattern.values.includes(
-                          facet.normalizedPattern
-                        )}
-                        disabled={!draftDrawerState.editable ||
-                          draftDrawerState.errorPattern.custom ||
-                          !searchEditorAPI?.setQuery}
-                        onclick={() =>
-                          toggleDraftDrawerPattern(facet.normalizedPattern)}
-                      >
-                        <span class="filter-dot bg-error" aria-hidden="true"
-                        ></span>
-                        <span class="min-w-0 truncate">
-                          {facet.displayPattern}
-                        </span>
-                        <span class="shrink-0 tabular-nums text-subtle">
-                          [{facet.caseCount}]
-                        </span>
-                      </FilterOption>
-                    {/each}
-                  </div>
-                </FieldGroup>
-              {/if}
+                  {#each drawerPatternFacets as facet (facet.patternKey)}
+                    <FilterOption
+                      label={`Error pattern ${facet.displayPattern} [${facet.caseCount}]`}
+                      title={formatErrorPatternFacetTitle(facet)}
+                      selected={draftDrawerState.errorPattern.values.includes(
+                        facet.normalizedPattern
+                      )}
+                      disabled={!draftDrawerState.editable ||
+                        draftDrawerState.errorPattern.custom ||
+                        !searchEditorAPI?.setQuery}
+                      onclick={() =>
+                        toggleDraftDrawerPattern(facet.normalizedPattern)}
+                    >
+                      <span class="filter-dot bg-error" aria-hidden="true"
+                      ></span>
+                      <span class="min-w-0 truncate">
+                        {facet.displayPattern}
+                      </span>
+                      <span class="shrink-0 tabular-nums text-subtle">
+                        [{facet.caseCount}]
+                      </span>
+                    </FilterOption>
+                  {/each}
+                </div>
+              </FieldGroup>
             {/if}
-          </FilterPopover>
-        </div>
+          {/if}
+        </FilterPopover>
       {/snippet}
     </ListHeaderControls>
   {/snippet}
@@ -2861,6 +2913,7 @@
       {selected}
       {compareMode}
       isBase={compareMode && displayedRun?.id === run.id}
+      canUncheckBase={compareTargetIDs.length > 0}
       comparable={!compareMode ||
         displayedRun === null ||
         comparableSet.has(run.id)}
@@ -2871,152 +2924,128 @@
         ? matchingCaseCountByRunID.get(run.id)
         : undefined}
       onclick={selectRun}
+      onStartCompare={!compareMode && isSingleRunComparable(run)
+        ? handleStartCompareWithRun
+        : undefined}
       onToggleCompare={toggleCompareRun}
+      onSetBase={handleSetCompareBase}
     />
   {/snippet}
 
   {#snippet main()}
-    {#if importFailure}
-      <div class="m-4 alert alert-error">
-        <span>Import issue in {importFailure.fileName}.</span>
-        <a class="link" href="/#{INGESTION_ISSUES_ID}" onclick={onViewIssue}>
-          View issue
-        </a>
-      </div>
-    {/if}
+    <div class="eval-workspace-main">
+      {#if importFailure}
+        <div class="m-4 shrink-0 alert alert-error">
+          <span>Import issue in {importFailure.fileName}.</span>
+          <a class="link" href="/#{INGESTION_ISSUES_ID}" onclick={onViewIssue}>
+            View issue
+          </a>
+        </div>
+      {/if}
 
-    {#if actionError}
-      <p class="px-6 py-3 text-sm text-error" role="alert">{actionError}</p>
-    {/if}
-
-    {#if retainedListError || retainedRunError}
-      <div
-        class="flex items-center justify-between gap-2 px-4 py-2 text-xs text-error"
-        role="alert"
-      >
-        <span class="min-w-0 truncate">
-          {retainedRunError ?? retainedListError}
-        </span>
-        <button
-          type="button"
-          class="btn btn-ghost btn-xs font-normal"
-          onclick={() => void refreshWorkspace()}
-        >
-          Retry
-        </button>
-      </div>
-    {/if}
-
-    {#if listRead.error && runs.length === 0}
-      <p class="p-6 text-sm text-error" role="alert">{listRead.error}</p>
-    {:else if overviewMode}
-      <EvalDatasetOverview
-        runs={overviewRuns}
-        datasetScope={overviewDatasetScope}
-        overview={displayedOverview}
-        pending={overviewRead.pending}
-        error={overviewRead.error}
-        runColors={resolvedRunColors}
-        stagedRunIDs={activeStagedRunIDs}
-        selectedCaseKey={selectedOverviewCaseKey}
-        right={modeControls}
-        onSelectDataset={dataset => {
-          overviewDatasetOverride = dataset
-          selectedOverviewCaseKey = null
-          displayedCaseOutcomes = null
-          stagedRunIDs = []
-        }}
-        onToggleStageRun={toggleStageRun}
-        onInspectRun={runID => inspectRunFromOverview(runID)}
-        onSelectCase={caseKey => (selectedOverviewCaseKey = caseKey)}
-        onRetry={() => void loadOverviewData()}
-      />
-    {:else if runDetailRead.error && !displayedRun}
-      <p class="p-6 text-sm text-error" role="alert">{runDetailRead.error}</p>
-    {:else if compareMode && effectiveRun}
-      <EvalCompareTree
-        bind:this={compareTreeRef}
-        baseRun={effectiveRun}
-        baseDisplayName={runDisplayNames.get(effectiveRun.id)}
-        targetRuns={loadedTargetRuns}
-        runColors={resolvedRunColors}
-        bind:selectedRowID={selectedCompareRowID}
-        pendingTargets={compareRunReads.pending}
-        {hasActiveSearch}
-        {compareErrors}
-        stepErrorFacets={activeTreeFacets}
-        stepErrorFacetsError={treeErrorFacetsRead.error}
-        onRetryStepErrorFacets={retryTreeStepErrorFacets}
-        {disabledDefaultColumnIDs}
-        {enabledOptionalColumnIDs}
-        right={modeControls}
-        onRetryCompareRun={retryCompareRun}
-        onRemoveCompareRun={removeCompareRun}
-        onRequestCaseSteps={requestCaseSteps}
-        onExpandAllSteps={requestBatchCaseSteps}
-        onCollapseAllSteps={cancelStepHydrations}
-        onSelectStepRange={handleSelectStepRange}
-        onFilterFocus={handleFilterFocus}
-        onStepErrorSelectionChange={sel => {
-          compareStepErrorSelection = sel
-        }}
-      />
-    {:else if effectiveRun}
-      {@const activeRun = effectiveRun}
-      <EvalRunTree
-        bind:this={runTreeRef}
-        run={activeRun}
-        displayName={runDisplayNames.get(activeRun.id)}
-        runColor={resolvedRunColors.get(activeRun.id)}
-        {hasActiveSearch}
-        stepErrorFacets={activeTreeFacets}
-        stepErrorFacetsError={treeErrorFacetsRead.error}
-        onRetryStepErrorFacets={retryTreeStepErrorFacets}
-        {disabledDefaultColumnIDs}
-        {enabledOptionalColumnIDs}
-        right={modeControls}
-        bind:selectedRowID={selectedTreeRowID}
-        onRequestCaseSteps={requestCaseSteps}
-        onExpandAllSteps={(runID, caseIDs) =>
-          requestBatchCaseSteps(caseIDs.map(caseID => ({ runID, caseID })))}
-        onCollapseAllSteps={cancelStepHydrations}
-        onSelectStepRange={handleSelectStepRange}
-        onFilterFocus={handleFilterFocus}
-        onStepErrorSelectionChange={sel => {
-          singleStepErrorSelection = sel
-        }}
-      />
-    {:else if !listRead.pending && sortedRuns.length === 0}
-      <div class="p-6 text-sm text-subtle">
-        <p>
-          {selectedDatasets.size > 0 || submittedRequest?.predicate
-            ? 'No runs match the current search or dataset filter.'
-            : 'No evaluations imported yet.'}
+      {#if actionError}
+        <p class="shrink-0 px-6 py-3 text-sm text-error" role="alert">
+          {actionError}
         </p>
-      </div>
-    {/if}
+      {/if}
+
+      {#if retainedListError || retainedRunError}
+        <div
+          class="flex shrink-0 items-center justify-between gap-2 px-4 py-2 text-xs text-error"
+          role="alert"
+        >
+          <span class="min-w-0 truncate">
+            {retainedRunError ?? retainedListError}
+          </span>
+          <button
+            type="button"
+            class="btn btn-ghost btn-xs font-normal"
+            onclick={() => void refreshWorkspace()}
+          >
+            Retry
+          </button>
+        </div>
+      {/if}
+
+      {#if listRead.error && runs.length === 0}
+        <p class="p-6 text-sm text-error" role="alert">{listRead.error}</p>
+      {:else}
+        <div class="eval-workspace-table-slot">
+          {#if runDetailRead.error && !displayedRun}
+            <p class="p-6 text-sm text-error" role="alert">
+              {runDetailRead.error}
+            </p>
+          {:else if compareMode && effectiveRun}
+            <EvalCompareTree
+              bind:this={compareTreeRef}
+              baseRun={effectiveRun}
+              baseDisplayName={runDisplayNames.get(effectiveRun.id)}
+              {runDisplayNames}
+              targetRuns={loadedTargetRuns}
+              runColors={resolvedRunColors}
+              bind:selectedRowID={selectedCompareRowID}
+              pendingTargets={compareRunReads.pending}
+              {hasActiveSearch}
+              {compareErrors}
+              stepErrorFacets={activeTreeFacets}
+              stepErrorFacetsError={treeErrorFacetsRead.error}
+              onRetryStepErrorFacets={retryTreeStepErrorFacets}
+              {disabledDefaultColumnIDs}
+              {enabledOptionalColumnIDs}
+              onRetryCompareRun={retryCompareRun}
+              onRemoveCompareRun={removeCompareRun}
+              onRequestCaseSteps={requestCaseSteps}
+              onExpandAllSteps={requestBatchCaseSteps}
+              onCollapseAllSteps={cancelStepHydrations}
+              onSelectStepRange={handleSelectStepRange}
+              onFilterFocus={handleFilterFocus}
+              onStepErrorSelectionChange={sel => {
+                compareStepErrorSelection = sel
+              }}
+              onExitCompare={exitCompareMode}
+            />
+          {:else if effectiveRun}
+            {@const activeRun = effectiveRun}
+            <EvalRunTree
+              bind:this={runTreeRef}
+              run={activeRun}
+              displayName={runDisplayNames.get(activeRun.id)}
+              runColor={resolvedRunColors.get(activeRun.id)}
+              {hasActiveSearch}
+              stepErrorFacets={activeTreeFacets}
+              stepErrorFacetsError={treeErrorFacetsRead.error}
+              onRetryStepErrorFacets={retryTreeStepErrorFacets}
+              {disabledDefaultColumnIDs}
+              {enabledOptionalColumnIDs}
+              bind:selectedRowID={selectedTreeRowID}
+              onRequestCaseSteps={requestCaseSteps}
+              onExpandAllSteps={(runID, caseIDs) =>
+                requestBatchCaseSteps(
+                  caseIDs.map(caseID => ({ runID, caseID }))
+                )}
+              onCollapseAllSteps={cancelStepHydrations}
+              onSelectStepRange={handleSelectStepRange}
+              onFilterFocus={handleFilterFocus}
+              onStepErrorSelectionChange={sel => {
+                singleStepErrorSelection = sel
+              }}
+            />
+          {:else if !listRead.pending && sortedRuns.length === 0}
+            <div class="p-6 text-sm text-subtle">
+              <p>
+                {selectedDatasets.size > 0 || submittedRequest?.predicate
+                  ? 'No runs match the current search or dataset filter.'
+                  : 'No evaluations imported yet.'}
+              </p>
+            </div>
+          {/if}
+        </div>
+      {/if}
+    </div>
   {/snippet}
 
   {#snippet detail()}
-    {#if overviewMode}
-      <EvalOverviewDetails
-        selectedCaseKey={selectedOverviewCaseKey}
-        overviewCase={selectedOverviewCase}
-        caseOutcomes={resolvedCaseOutcomes}
-        loading={caseOutcomesRead.pending}
-        error={caseOutcomesRead.error}
-        currencyMode={overviewCurrencyMode}
-        runColors={resolvedRunColors}
-        {runDisplayNames}
-        onInspectOutcome={(runID, caseID) =>
-          inspectRunFromOverview(runID, caseID)}
-        onRetry={() => {
-          if (selectedOverviewCaseKey) {
-            void loadOverviewCaseOutcomes(selectedOverviewCaseKey)
-          }
-        }}
-      />
-    {:else if compareMode}
+    {#if compareMode}
       {#if rawCompareSelection?.kind === 'detail' && rawCompareSelection.selection.kind === 'case'}
         <EvalDetails
           selection={compareDetailState?.resolution.kind === 'detail'
@@ -3088,8 +3117,70 @@
 <style lang="postcss">
   @reference "../../app.css";
 
+  .eval-workspace-main {
+    @apply flex h-full min-h-0 min-w-0 flex-1 flex-col overflow-hidden;
+  }
+
+  .eval-workspace-table-slot {
+    @apply flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden;
+  }
+
   .filter-hint {
     @apply my-2 px-2 text-sm;
     color: var(--color-subtle);
+  }
+
+  .eval-overview-summary {
+    @apply m-0 grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    column-gap: 1.25rem;
+    row-gap: 0.75rem;
+  }
+
+  .eval-overview-summary__row {
+    @apply flex min-w-0 flex-col gap-0.5;
+  }
+
+  .eval-overview-summary__key {
+    @apply min-w-0 text-xs leading-snug font-normal whitespace-nowrap;
+    color: var(--color-primary);
+  }
+
+  .eval-overview-summary__help {
+    @apply inline-flex size-3.5 shrink-0 cursor-help items-center justify-center rounded-full transition-colors;
+    color: var(--color-subtle);
+    opacity: 0.72;
+  }
+
+  .eval-overview-summary__help:hover,
+  .eval-overview-summary__help:focus-visible {
+    color: var(--color-base-content);
+    opacity: 1;
+  }
+
+  @media (hover: hover) {
+    .eval-overview-summary__help {
+      opacity: 0;
+      transition:
+        opacity 120ms ease,
+        color 120ms ease;
+    }
+
+    .eval-overview-summary__row:hover .eval-overview-summary__help,
+    .eval-overview-summary__row:focus-within .eval-overview-summary__help,
+    .eval-overview-summary__help:focus-visible {
+      opacity: 1;
+    }
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .eval-overview-summary__help {
+      transition: none;
+    }
+  }
+
+  .eval-overview-summary__value {
+    @apply m-0 truncate text-left text-lg leading-tight font-normal tabular-nums;
+    color: var(--color-base-content);
   }
 </style>

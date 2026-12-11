@@ -1058,3 +1058,34 @@ export function evalSelectionDownloadFilename(
       return `eval-step-${selection.step.id}.json`
   }
 }
+
+const REPEAT_SHADE_STEPS: readonly {
+  readonly weight: number
+  readonly target: 'base-100' | 'base-content'
+}[] = [
+  { weight: 100, target: 'base-100' },
+  { weight: 74, target: 'base-100' },
+  { weight: 78, target: 'base-content' },
+  { weight: 56, target: 'base-100' },
+  { weight: 62, target: 'base-content' },
+]
+
+/**
+ * Derive distinct lightness and tint steps from a single run's colour for repeat
+ * trials so multi-trial cases stay visually tied to one run.
+ */
+export function deriveRepeatTrialColor(
+  runColor: string,
+  repeatOrder: number
+): string {
+  const index = Math.max(0, Math.trunc(repeatOrder))
+  if (index === 0) return runColor
+  if (index < REPEAT_SHADE_STEPS.length) {
+    const step = REPEAT_SHADE_STEPS[index]!
+    return `color-mix(in oklch, ${runColor} ${step.weight}%, var(--color-${step.target}))`
+  }
+  const tier = Math.floor((index - REPEAT_SHADE_STEPS.length) / 2)
+  const weight = Math.max(38, 48 - tier * 8)
+  const target = index % 2 === 1 ? 'base-100' : 'base-content'
+  return `color-mix(in oklch, ${runColor} ${weight}%, var(--color-${target}))`
+}

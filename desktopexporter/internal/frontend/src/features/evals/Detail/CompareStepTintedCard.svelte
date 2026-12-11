@@ -16,6 +16,7 @@
 
   type Props = {
     runName: string
+    trialLabel?: string | null
     isBase: boolean
     color: string
     fieldName: string
@@ -27,6 +28,7 @@
 
   let {
     runName,
+    trialLabel = null,
     isBase,
     color,
     fieldName,
@@ -101,6 +103,9 @@
     style:background-color={color}
     aria-hidden="true"
   ></span>
+  {#if trialLabel}
+    <span class="shrink-0 text-xs text-subtle tabular-nums">{trialLabel}</span>
+  {/if}
   <div class="compare-step-tinted-card__body">
     <span class="sr-only">
       {runName}{isBase ? ' (base)' : ''}:{' '}

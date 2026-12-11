@@ -7,6 +7,7 @@
   import { formatDurationParts } from '@/utils/time'
   import {
     evalCardBadgeText,
+    evalCardBadgeTitle,
     evalCardDatasetLine,
     evalCardDot,
     evalRunDisplayName,
@@ -21,12 +22,15 @@
     selected?: boolean
     compareMode?: boolean
     isBase?: boolean
+    canUncheckBase?: boolean
     comparable?: boolean
     checked?: boolean
     runColor?: string
     matchingCaseCount?: number
     onclick?: (id: string) => void
+    onStartCompare?: (runID: string) => void
     onToggleCompare?: (id: string) => void
+    onSetBase?: (id: string) => void
   }
 
   let {
@@ -35,17 +39,21 @@
     selected = false,
     compareMode = false,
     isBase = false,
+    canUncheckBase = false,
     comparable = true,
     checked = false,
     runColor,
     matchingCaseCount,
     onclick,
+    onStartCompare,
     onToggleCompare,
+    onSetBase,
   }: Props = $props()
 
   let dot = $derived(evalCardDot(run))
   let resolvedName = $derived(displayName ?? evalRunDisplayName(run))
   let badgeText = $derived(evalCardBadgeText(run))
+  let badgeTitle = $derived(evalCardBadgeTitle(run))
   let datasetLine = $derived(evalCardDatasetLine(run))
   let sourceLabel = $derived(run.source.trim())
   let durationParts = $derived(
@@ -59,8 +67,25 @@
 
   function handleCardClick(id: string) {
     if (compareMode) {
-      if (isBase || !comparable) return
+      if ((isBase && !canUncheckBase) || nonComparable) return
       onToggleCompare?.(id)
+      return
+    }
+    onclick?.(id)
+  }
+
+  function handleModifiedCardClick(id: string, event: MouseEvent) {
+    if (compareMode) {
+      handleCardClick(id)
+      return
+    }
+    if (
+      !selected &&
+      comparable &&
+      onStartCompare &&
+      (event.metaKey || event.ctrlKey || event.shiftKey)
+    ) {
+      onStartCompare(id)
       return
     }
     onclick?.(id)
@@ -86,7 +111,9 @@
       <span
         class="eval-run-card__checkbox"
         title={isBase
-          ? 'Active base run'
+          ? canUncheckBase
+            ? 'Uncheck base run'
+            : 'Active base run'
           : nonComparable
             ? 'No shared test cases'
             : `Compare ${resolvedName}`}
@@ -98,14 +125,36 @@
               ? `${resolvedName} (no shared test cases)`
               : `Compare ${resolvedName}`}
           checked={isBase || checked}
-          disabled={isBase || nonComparable}
+          disabled={(isBase && !canUncheckBase) || nonComparable}
+          color={nonComparable ? undefined : effectiveColor}
           onchange={() => {
-            if (!isBase && comparable) onToggleCompare?.(run.id)
+            if ((!isBase || canUncheckBase) && !nonComparable) {
+              onToggleCompare?.(run.id)
+            }
           }}
         />
       </span>
-    {/if}
-    {#if !nonComparable}
+    {:else if !selected && comparable && onStartCompare}
+      <span
+        class="eval-run-card__hover-compare"
+        title={`Compare ${resolvedName}`}
+      >
+        <span
+          class="eval-run-card__hover-dot"
+          style:background-color={effectiveColor}
+          aria-hidden="true"
+        ></span>
+        <span class="eval-run-card__hover-checkbox">
+          <Checkbox
+            label={`Compare ${resolvedName}`}
+            checked={false}
+            color={effectiveColor}
+            onclick={event => event.stopPropagation()}
+            onchange={() => onStartCompare(run.id)}
+          />
+        </span>
+      </span>
+    {:else}
       <GraphColorPicker
         scope={EVAL_COLOR_SCOPE}
         identity={run.id}
@@ -122,7 +171,7 @@
   <span class="eval-run-card__title-wrap">
     <span class="min-w-0 truncate">{resolvedName}</span>
     {#if compareMode && isBase}
-      <span class="shrink-0 text-secondary">· base</span>
+      <span class="eval-run-card__base-tag text-secondary">· base</span>
     {/if}
   </span>
 {/snippet}
@@ -139,6 +188,21 @@
   </span>
 {/snippet}
 
+{#snippet setBaseAction()}
+  <button
+    type="button"
+    class="eval-run-card__inline-action eval-run-card__set-base"
+    aria-label="Set as base"
+    onclick={event => {
+      event.stopPropagation()
+      onSetBase?.(run.id)
+    }}
+  >
+    <span aria-hidden="true">·</span>
+    <span>Set as base</span>
+  </button>
+{/snippet}
+
 <div
   class="eval-run-card"
   class:eval-run-card--dimmed={nonComparable}
@@ -151,6 +215,9 @@
     title={resolvedName}
     titleContent={compareMode && isBase ? titleWithBase : undefined}
     action={cardAction}
+    trailingAction={compareMode && checked && !isBase && onSetBase
+      ? setBaseAction
+      : undefined}
     meta={nonComparable
       ? nonComparableCue
       : matchingCaseCount !== undefined
@@ -158,6 +225,7 @@
         : undefined}
     dateEnd={durationParts ? durationSummary : undefined}
     onclick={handleCardClick}
+    onModifiedClick={handleModifiedCardClick}
   >
     {#snippet badge()}
       <span class="inline-flex items-center gap-2 pl-2">
@@ -165,7 +233,7 @@
           <span class="eval-card-dot eval-card-dot--{dot}" aria-hidden="true"
           ></span>
         {/if}
-        <span class="badge-count">{badgeText}</span>
+        <span class="badge-count" title={badgeTitle}>{badgeText}</span>
       </span>
     {/snippet}
 
@@ -223,6 +291,75 @@
     margin-left: -0.25rem;
   }
 
+  .eval-run-card__hover-compare {
+    @apply relative inline-grid size-6 shrink-0 items-center justify-center;
+  }
+
+  .eval-run-card__hover-dot,
+  .eval-run-card__hover-checkbox {
+    grid-area: 1 / 1;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    transition:
+      opacity 150ms ease-out,
+      transform 150ms ease-out;
+  }
+
+  .eval-run-card__hover-dot {
+    @apply pointer-events-none size-2 shrink-0 rounded-full;
+    opacity: 0;
+    transform: scale(0.6);
+  }
+
+  @media (hover: hover) {
+    .eval-run-card__hover-dot {
+      opacity: 1;
+      transform: scale(1);
+    }
+
+    .eval-run-card__hover-checkbox {
+      opacity: 0;
+      transform: scale(0.75);
+      pointer-events: none;
+    }
+
+    .eval-run-card:hover .eval-run-card__hover-dot,
+    .eval-run-card:focus-within .eval-run-card__hover-dot {
+      opacity: 0;
+      transform: scale(0.6);
+    }
+
+    .eval-run-card:hover .eval-run-card__hover-checkbox,
+    .eval-run-card:focus-within .eval-run-card__hover-checkbox {
+      opacity: 1;
+      transform: scale(1);
+      pointer-events: auto;
+    }
+  }
+
+  .eval-run-card__checkbox :global(.selection-checkbox__circle) {
+    animation: eval-checkbox-grow 150ms ease-out;
+  }
+
+  @keyframes eval-checkbox-grow {
+    from {
+      transform: scale(0.5);
+    }
+    to {
+      transform: scale(1);
+    }
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .eval-run-card__checkbox :global(.selection-checkbox__circle),
+    .eval-run-card__hover-dot,
+    .eval-run-card__hover-checkbox {
+      animation: none;
+      transition: none;
+    }
+  }
+
   .eval-run-card__title-wrap {
     @apply inline-flex min-w-0 max-w-full items-center gap-1.5;
   }
@@ -255,5 +392,39 @@
 
   .eval-card-dot--fail {
     background-color: var(--color-error);
+  }
+
+  .eval-run-card__base-tag {
+    @apply shrink-0 text-sm leading-none font-normal text-secondary;
+  }
+
+  .eval-run-card__inline-action {
+    @apply inline-flex h-6 shrink-0 cursor-pointer items-center gap-1 rounded-md border-0 px-1 text-sm leading-none font-normal whitespace-nowrap;
+    background: transparent;
+    color: var(--color-subtle);
+    transition:
+      opacity 120ms ease,
+      color 120ms ease,
+      background-color 120ms ease;
+  }
+
+  .eval-run-card__inline-action:hover,
+  .eval-run-card__inline-action:focus-visible {
+    color: var(--color-base-content);
+    background: color-mix(in oklab, var(--color-base-content) 8%, transparent);
+  }
+
+  @media (hover: hover) {
+    .eval-run-card__inline-action {
+      opacity: 0;
+      pointer-events: none;
+    }
+
+    .eval-run-card:hover .eval-run-card__inline-action,
+    .eval-run-card:focus-within .eval-run-card__inline-action,
+    .eval-run-card__inline-action:focus-visible {
+      opacity: 1;
+      pointer-events: auto;
+    }
   }
 </style>

@@ -181,7 +181,7 @@
   }
 
   .workspace-toolbar__leading {
-    flex-shrink: 0;
+    @apply shrink-0 gap-1;
   }
 
   .workspace-toolbar__leading:empty {

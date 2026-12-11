@@ -22,6 +22,7 @@
     showHeader = true,
     showCount = false,
     icon,
+    indicator,
     onClear,
     clearable = !!onClear && count > 0,
     onOpenChange,
@@ -41,6 +42,7 @@
     showHeader?: boolean
     showCount?: boolean
     icon?: Snippet
+    indicator?: Snippet<[open: boolean]>
     onClear?: () => void
     clearable?: boolean
     onOpenChange?: (open: boolean) => void
@@ -106,17 +108,17 @@
     >
       {showCount ? `[${count}]` : `(${count})`}
     </span>{:else if custom}<span class="sr-only">: custom query</span>{/if}
-  {#if !compact}<svg
-      class="popover-indicator size-3"
-      class:popover-indicator--open={open}
-      viewBox="0 0 24 24"
-      fill="none"
-      stroke="currentColor"
-      stroke-width="1.5"
-      aria-hidden="true"
-    >
-      <path d="m6 9 6 6 6-6" />
-    </svg>{/if}
+  {#if !compact}{#if indicator}{@render indicator(open)}{:else}<svg
+        class="popover-indicator size-3"
+        class:popover-indicator--open={open}
+        viewBox="0 0 24 24"
+        fill="none"
+        stroke="currentColor"
+        stroke-width="1.5"
+        aria-hidden="true"
+      >
+        <path d="m6 9 6 6 6-6" />
+      </svg>{/if}{/if}
 </button>
 <div
   bind:this={popover}

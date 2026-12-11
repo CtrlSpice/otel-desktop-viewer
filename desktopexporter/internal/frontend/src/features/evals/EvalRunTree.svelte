@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { tick, untrack, type Snippet } from 'svelte'
+  import { tick, untrack } from 'svelte'
   import { SvelteSet } from 'svelte/reactivity'
   import { HugeiconsIcon } from '@hugeicons/svelte'
   import {
@@ -94,7 +94,6 @@
     stepErrorFacetsError?: string | null
     disabledDefaultColumnIDs?: SvelteSet<string>
     enabledOptionalColumnIDs?: SvelteSet<string>
-    right?: Snippet
     onRetryStepErrorFacets?: () => void
     onRequestCaseSteps?: (runID: string, caseID: string) => void
     onExpandAllSteps?: (runID: string, caseIDs: readonly string[]) => void
@@ -114,7 +113,6 @@
     stepErrorFacetsError = null,
     disabledDefaultColumnIDs: providedDisabledDefaultColumnIDs,
     enabledOptionalColumnIDs: providedEnabledOptionalColumnIDs,
-    right: providedRight,
     onRetryStepErrorFacets,
     onRequestCaseSteps,
     onExpandAllSteps,
@@ -154,23 +152,12 @@
   let lastHydrationRunRef: EvalRunDetail | null = null
   let lastCaseHydrationSnapshots = new Map<string, CaseHydrationSnapshot>()
   let caseFilter = $state<EvalCaseFilterMode>('all')
-  let draftCaseFilter = $state<EvalCaseFilterMode>('all')
   const selectedToolKeys = new SvelteSet<string>()
   const selectedPatternKeys = new SvelteSet<string>()
-  const draftToolKeys = new SvelteSet<string>()
-  const draftPatternKeys = new SvelteSet<string>()
   let toolSearch = $state('')
   let patternSearch = $state('')
   let stepJumpSeq = 0
   let stepFocusSeq = 0
-
-  function sameKeySet(left: ReadonlySet<string>, right: ReadonlySet<string>) {
-    if (left.size !== right.size) return false
-    for (const item of left) {
-      if (!right.has(item)) return false
-    }
-    return true
-  }
 
   const collapsedKeys = new SvelteSet<string>()
   const localDisabledDefaultColumnIDs = new SvelteSet<string>()
@@ -227,11 +214,8 @@
       lastHydrationRunRef = run
       userSort = null
       caseFilter = 'all'
-      draftCaseFilter = 'all'
       selectedToolKeys.clear()
       selectedPatternKeys.clear()
-      draftToolKeys.clear()
-      draftPatternKeys.clear()
       toolSearch = ''
       patternSearch = ''
       collapsedKeys.clear()
@@ -693,34 +677,56 @@
     void focusRowByID(resolved.target.id)
   }
 
-  function syncDraftFilters() {
-    draftCaseFilter = caseFilter
-    draftToolKeys.clear()
-    for (const key of selectedToolKeys) {
-      draftToolKeys.add(key)
+  function syncCaseFilterSelection() {
+    const nextSelection: EvalStepErrorSelection = {
+      selectedToolKeys: new Set(selectedToolKeys),
+      selectedPatternKeys: new Set(selectedPatternKeys),
     }
-    draftPatternKeys.clear()
-    for (const key of selectedPatternKeys) {
-      draftPatternKeys.add(key)
+    if (!hasActiveStepErrorFilter(nextSelection)) {
+      onFilterFocus?.(null)
+      return
     }
-    toolSearch = ''
-    patternSearch = ''
+    const nextVisible = filterVisibleCasesFor(caseFilter, nextSelection)
+    const focus = resolveSingleRunFilterFocus({
+      runID: run.id,
+      visibleCases: nextVisible,
+      selection: nextSelection,
+      matches: stepErrorFacets?.matches ?? [],
+      nonce: ++stepFocusSeq,
+      preferredCaseID: selectedCaseID,
+    })
+    if (focus) {
+      selectedRowID = selectTargetRowForFocus(focus.caseID, focus.resultID)
+      onFilterFocus?.(focus)
+    } else {
+      onFilterFocus?.(null)
+    }
   }
 
-  function clearDraftFilters() {
-    draftCaseFilter = 'all'
-    draftToolKeys.clear()
-    draftPatternKeys.clear()
+  function setCaseFilter(next: EvalCaseFilterMode) {
+    if (caseFilter === next) return
+    caseFilter = next
+    syncCaseFilterSelection()
   }
 
-  function toggleDraftTool(key: string) {
-    if (draftToolKeys.has(key)) draftToolKeys.delete(key)
-    else draftToolKeys.add(key)
+  function toggleToolFilter(key: string) {
+    if (selectedToolKeys.has(key)) selectedToolKeys.delete(key)
+    else selectedToolKeys.add(key)
+    syncCaseFilterSelection()
   }
 
-  function toggleDraftPattern(key: string) {
-    if (draftPatternKeys.has(key)) draftPatternKeys.delete(key)
-    else draftPatternKeys.add(key)
+  function togglePatternFilter(key: string) {
+    if (selectedPatternKeys.has(key)) selectedPatternKeys.delete(key)
+    else selectedPatternKeys.add(key)
+    syncCaseFilterSelection()
+  }
+
+  function clearCaseFilters(close: () => void) {
+    caseFilter = 'all'
+    selectedToolKeys.clear()
+    selectedPatternKeys.clear()
+    onFilterFocus?.(null)
+    close()
   }
 
   function selectTargetRowForFocus(
@@ -750,41 +756,6 @@
       preferredCaseID: caseID,
       preferredResultID: resultID,
     })
-  }
-
-  function applyDraftFilters() {
-    caseFilter = draftCaseFilter
-    selectedToolKeys.clear()
-    for (const key of draftToolKeys) {
-      selectedToolKeys.add(key)
-    }
-    selectedPatternKeys.clear()
-    for (const key of draftPatternKeys) {
-      selectedPatternKeys.add(key)
-    }
-    const nextSelection: EvalStepErrorSelection = {
-      selectedToolKeys: new Set(selectedToolKeys),
-      selectedPatternKeys: new Set(selectedPatternKeys),
-    }
-    if (!hasActiveStepErrorFilter(nextSelection)) {
-      onFilterFocus?.(null)
-      return
-    }
-    const nextVisible = filterVisibleCasesFor(draftCaseFilter, nextSelection)
-    const focus = resolveSingleRunFilterFocus({
-      runID: run.id,
-      visibleCases: nextVisible,
-      selection: nextSelection,
-      matches: stepErrorFacets?.matches ?? [],
-      nonce: ++stepFocusSeq,
-      preferredCaseID: selectedCaseID,
-    })
-    if (focus) {
-      selectedRowID = selectTargetRowForFocus(focus.caseID, focus.resultID)
-      onFilterFocus?.(focus)
-    } else {
-      onFilterFocus?.(null)
-    }
   }
 
   async function selectCaseAndReveal(caseID: string) {
@@ -930,7 +901,6 @@
     mode="title"
     title={displayName}
     ariaLabel="Evaluation results"
-    right={providedRight}
   >
     {#snippet titleTrailing()}
       {#if headerSubmeta}
@@ -972,14 +942,6 @@
         (caseFilter === 'all' ? 0 : 1) +
         selectedToolKeys.size +
         selectedPatternKeys.size}
-      {@const draftFilterEmpty =
-        draftCaseFilter === 'all' &&
-        draftToolKeys.size === 0 &&
-        draftPatternKeys.size === 0}
-      {@const draftFilterUnchanged =
-        draftCaseFilter === caseFilter &&
-        sameKeySet(draftToolKeys, selectedToolKeys) &&
-        sameKeySet(draftPatternKeys, selectedPatternKeys)}
       <FilterPopover
         label="Case filter"
         tooltip="Filter cases"
@@ -989,7 +951,10 @@
         showCount
         count={activeFilterCount}
         onOpenChange={open => {
-          if (open) syncDraftFilters()
+          if (open) {
+            toolSearch = ''
+            patternSearch = ''
+          }
         }}
       >
         {#snippet icon()}
@@ -1006,31 +971,18 @@
             type="button"
             class="btn btn-ghost btn-sm text-sm font-normal"
             aria-label="Clear case filters"
-            disabled={draftFilterEmpty}
-            onclick={clearDraftFilters}
+            disabled={activeFilterCount === 0}
+            onclick={() => clearCaseFilters(close)}
           >
             Clear
-          </button>
-          <button
-            type="button"
-            class="btn btn-ghost btn-sm text-sm font-normal text-primary"
-            disabled={draftFilterUnchanged}
-            onclick={() => {
-              applyDraftFilters()
-              close()
-            }}
-          >
-            Apply
           </button>
         {/snippet}
 
         <FieldGroup label="Case filter" bare>
           <div class="filter-options">
             <FilterOption
-              selected={draftCaseFilter === 'all'}
-              onclick={() => {
-                draftCaseFilter = 'all'
-              }}
+              selected={caseFilter === 'all'}
+              onclick={() => setCaseFilter('all')}
             >
               <span>All cases</span>
               <span class="tabular-nums text-subtle">
@@ -1038,10 +990,8 @@
               </span>
             </FilterOption>
             <FilterOption
-              selected={draftCaseFilter === 'failed'}
-              onclick={() => {
-                draftCaseFilter = 'failed'
-              }}
+              selected={caseFilter === 'failed'}
+              onclick={() => setCaseFilter('failed')}
             >
               <span>Failed cases</span>
               <span class="tabular-nums text-subtle">
@@ -1095,8 +1045,8 @@
                       <FilterOption
                         label={`Failing tool ${facet.name} [${facet.caseCount}]`}
                         title={formatToolErrorFacetTitle(facet)}
-                        selected={draftToolKeys.has(toolKey)}
-                        onclick={() => toggleDraftTool(toolKey)}
+                        selected={selectedToolKeys.has(toolKey)}
+                        onclick={() => toggleToolFilter(toolKey)}
                       >
                         <EvalStepIcon
                           kind={facet.kind}
@@ -1127,8 +1077,8 @@
                   <FilterOption
                     label={`Failing tool ${facet.name} [${facet.caseCount}]`}
                     title={formatToolErrorFacetTitle(facet)}
-                    selected={draftToolKeys.has(toolKey)}
-                    onclick={() => toggleDraftTool(toolKey)}
+                    selected={selectedToolKeys.has(toolKey)}
+                    onclick={() => toggleToolFilter(toolKey)}
                   >
                     <EvalStepIcon
                       kind={facet.kind}
@@ -1169,8 +1119,8 @@
                       <FilterOption
                         label={`Error pattern ${facet.displayPattern} [${facet.caseCount}]`}
                         title={formatErrorPatternFacetTitle(facet)}
-                        selected={draftPatternKeys.has(facet.patternKey)}
-                        onclick={() => toggleDraftPattern(facet.patternKey)}
+                        selected={selectedPatternKeys.has(facet.patternKey)}
+                        onclick={() => togglePatternFilter(facet.patternKey)}
                       >
                         <span class="filter-dot bg-error" aria-hidden="true"
                         ></span>
@@ -1199,8 +1149,8 @@
                   <FilterOption
                     label={`Error pattern ${facet.displayPattern} [${facet.caseCount}]`}
                     title={formatErrorPatternFacetTitle(facet)}
-                    selected={draftPatternKeys.has(facet.patternKey)}
-                    onclick={() => toggleDraftPattern(facet.patternKey)}
+                    selected={selectedPatternKeys.has(facet.patternKey)}
+                    onclick={() => togglePatternFilter(facet.patternKey)}
                   >
                     <span class="filter-dot bg-error" aria-hidden="true"></span>
                     <span class="min-w-0 truncate">{facet.displayPattern}</span>
@@ -1268,10 +1218,11 @@
   {:else}
     <ResizableTable
       columns={resizableColumns}
-      storageKey="eval-run-tree:widths:v9"
+      storageKey="eval-run-tree:widths:v10"
       caption={`${displayName} test cases`}
       pinnedCount={1}
       fillColumn="case"
+      constrainToViewport
       selectable
       tableRole="treegrid"
     >

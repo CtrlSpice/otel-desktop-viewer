@@ -410,7 +410,13 @@ describe('EvalCompareTree', () => {
     const defaultHeaders = within(grid)
       .getAllByRole('columnheader')
       .map(el => el.textContent?.replace(/[↑↓]/g, '').trim())
-    expect(defaultHeaders).toEqual(['Test case', 'Steps', 'reward'])
+    expect(defaultHeaders).toEqual([
+      'Test case',
+      'Steps',
+      'reward',
+      'Pass^k',
+      'Pass@1',
+    ])
 
     // Toggle all optional metric columns on via Tree columns picker.
     await fireEvent.click(colsBtn)
@@ -445,6 +451,8 @@ describe('EvalCompareTree', () => {
       'Test case',
       'Steps',
       'reward',
+      'Pass^k',
+      'Pass@1',
       'Duration',
       'Tool calls',
       'Tokens',
@@ -554,8 +562,12 @@ describe('EvalCompareTree', () => {
     expect(toolStepRow.querySelectorAll('td')[1]?.textContent?.trim()).toBe('')
     expect(modelStepRow.querySelectorAll('td')[2]?.textContent?.trim()).toBe('')
     expect(toolStepRow.querySelectorAll('td')[2]?.textContent?.trim()).toBe('')
+    expect(modelStepRow.querySelectorAll('td')[3]?.textContent?.trim()).toBe('')
+    expect(toolStepRow.querySelectorAll('td')[3]?.textContent?.trim()).toBe('')
     expect(modelStepRow.querySelectorAll('td')[4]?.textContent?.trim()).toBe('')
-    expect(toolStepRow.querySelectorAll('td')[4]?.textContent?.trim()).toBe('1')
+    expect(toolStepRow.querySelectorAll('td')[4]?.textContent?.trim()).toBe('')
+    expect(modelStepRow.querySelectorAll('td')[6]?.textContent?.trim()).toBe('')
+    expect(toolStepRow.querySelectorAll('td')[6]?.textContent?.trim()).toBe('1')
     expect(
       toolStepRow.querySelector('.gutter')?.getAttribute('style')
     ).toContain('var(--color-error)')
@@ -674,14 +686,19 @@ describe('EvalCompareTree', () => {
     expect(c2Row.textContent).toContain('3/3 pass')
     expect(c2Row.textContent).not.toContain('[3/3 pass]')
 
-    // Steps and Tool calls show counts while Duration, Tokens, Cost cells on Depth 0 are blank for 3+ runs.
+    // Steps and Tool calls show counts while Pass^k/Pass@1/Duration/Tokens/Cost on ungraded scored-only Depth 0 are blank.
     const c1Cells = c1Row.querySelectorAll('td')
     expect(c1Cells[1]?.textContent?.trim()).toBe('1')
     expect(c1Cells[2]?.textContent?.trim()).toBe('0.20 to 0.90')
     expect(c1Cells[3]?.textContent?.trim()).toBe('')
-    expect(c1Cells[4]?.textContent?.trim()).toBe('1')
+    expect(c1Cells[4]?.textContent?.trim()).toBe('')
     expect(c1Cells[5]?.textContent?.trim()).toBe('')
-    expect(c1Cells[6]?.textContent?.trim()).toBe('')
+    expect(c1Cells[6]?.textContent?.trim()).toBe('1')
+    expect(c1Cells[7]?.textContent?.trim()).toBe('')
+    expect(c1Cells[8]?.textContent?.trim()).toBe('')
+
+    expect(c2Row.textContent).toContain('100.0% (3/3)')
+    expect(c2Row.textContent).toContain('100.0%')
 
     const totalsRow = within(grid).getByRole('row', {
       name: 'Totals for shown test cases',
@@ -1075,16 +1092,20 @@ describe('EvalCompareTree', () => {
         .textContent
     ).toContain('[1]')
 
+    expect(within(popover).queryByRole('button', { name: 'Apply' })).toBeNull()
+    const clearBtn = within(popover).getByRole('button', {
+      name: 'Clear outcomes filter',
+    })
+    expect(clearBtn).toBeDisabled()
+
     await fireEvent.click(
       within(popover).getByRole('button', { name: 'Outcome Regressed [1]' })
     )
     await fireEvent.click(
       within(popover).getByRole('button', { name: 'Outcome Improved [1]' })
     )
-    await fireEvent.click(
-      within(popover).getByRole('button', { name: 'Apply' })
-    )
 
+    expect(clearBtn).not.toBeDisabled()
     expect(outcomesBtn.textContent).toContain('[2]')
     const grid = screen.getByRole('treegrid', {
       name: 'Evaluation run comparison',
@@ -1098,6 +1119,20 @@ describe('EvalCompareTree', () => {
     expect(
       grid.querySelector('tr[data-eval-compare-row-id="case:c-all-pass"]')
     ).toBeNull()
+
+    // Clear resets all outcomes immediately and returns focus to trigger cleanly.
+    await fireEvent.click(clearBtn)
+    expect(outcomesBtn.textContent).not.toContain('[2]')
+    expect(
+      grid.querySelector('tr[data-eval-compare-row-id="case:c-all-pass"]')
+    ).not.toBeNull()
+
+    // Re-filter for downstream Steps pill test
+    await fireEvent.click(outcomesBtn)
+    await fireEvent.click(
+      within(popover).getByRole('button', { name: 'Outcome Regressed [1]' })
+    )
+    await fireEvent.click(outcomesBtn)
 
     // Click Depth-1 Steps pill -> fires onSelectStepRange
     const run2Row = grid.querySelector(
@@ -1163,13 +1198,10 @@ describe('EvalCompareTree', () => {
       grid.querySelectorAll('tr[data-eval-compare-row-id*=":step:"]')
     ).toHaveLength(4)
 
-    // Clear + Apply restores all 4 cases
+    // Clear restores all 4 cases immediately and closes the popover
     await fireEvent.click(outcomesBtn)
     await fireEvent.click(
       within(popover).getByRole('button', { name: 'Clear outcomes filter' })
-    )
-    await fireEvent.click(
-      within(popover).getByRole('button', { name: 'Apply' })
     )
     expect(
       grid.querySelector('tr[data-eval-compare-row-id="case:c-all-pass"]')
@@ -1967,6 +1999,8 @@ describe('EvalCompareTree', () => {
         'Test case',
         'Steps',
         'rca_accuracy',
+        'Pass^k',
+        'Pass@1',
         'Duration',
         'Tokens',
         'Cost · USD',
@@ -2251,11 +2285,9 @@ describe('EvalCompareTree', () => {
     )
     expect(patternOption.textContent).not.toMatch(/\bhit/)
 
+    expect(within(popover).queryByRole('button', { name: 'Apply' })).toBeNull()
     await fireEvent.click(toolOption)
     await fireEvent.click(patternOption)
-    await fireEvent.click(
-      within(popover).getByRole('button', { name: 'Apply' })
-    )
 
     expect(outcomesBtn.textContent).toContain('[2]')
 
@@ -2296,22 +2328,21 @@ describe('EvalCompareTree', () => {
     )
 
     // Keyboard row navigation (ArrowDown / ArrowUp / Home / End) emits step focus handoff.
+    // Clear closes the currently open live popover, then reopen to filter on firstTool.
+    await fireEvent.click(
+      within(popover).getByRole('button', {
+        name: 'Clear outcomes filter',
+      })
+    )
     await fireEvent.click(outcomesBtn)
     const clearPopover = screen.getByRole('group', {
       name: 'Outcomes options',
     })
-    await fireEvent.click(
-      within(clearPopover).getByRole('button', {
-        name: 'Clear outcomes filter',
-      })
-    )
     const firstTool = within(clearPopover).getByRole('button', {
       name: 'Failing tool grafana_query_prometheus [2]',
     })
     await fireEvent.click(firstTool)
-    await fireEvent.click(
-      within(clearPopover).getByRole('button', { name: 'Apply' })
-    )
+    await fireEvent.click(outcomesBtn)
     onFilterFocus.mockClear()
 
     const caseOneRow = grid.querySelector<HTMLElement>(
@@ -2384,5 +2415,385 @@ describe('EvalCompareTree', () => {
     expect(alert.textContent).toContain('Could not load step error filters.')
     await fireEvent.click(within(alert).getByRole('button', { name: 'Retry' }))
     expect(onRetryStepErrorFacets).toHaveBeenCalledOnce()
+  })
+
+  it('shows Pass^k and Pass@1 help tooltips, sorts by cross-run rates, and toggles columns in picker', async () => {
+    const baseRun = makeRun('run-1', 'run-1', [
+      makeCase({
+        id: 'c-1',
+        sourceCaseID: 'case-1',
+        name: 'flaky-case',
+        ordinal: 0,
+        results: [
+          makeResult({
+            id: 'r1-1',
+            grades: [makeGrade({ name: 'reward', passed: true, score: 1 })],
+          }),
+          makeResult({
+            id: 'r1-2',
+            repeatIndex: 1,
+            grades: [makeGrade({ name: 'reward', passed: true, score: 1 })],
+          }),
+        ],
+      }),
+      makeCase({
+        id: 'c-2',
+        sourceCaseID: 'case-2',
+        name: 'steady-case',
+        ordinal: 1,
+        results: [
+          makeResult({
+            id: 'r1-3',
+            grades: [makeGrade({ name: 'reward', passed: true, score: 1 })],
+          }),
+          makeResult({
+            id: 'r1-4',
+            repeatIndex: 1,
+            grades: [makeGrade({ name: 'reward', passed: true, score: 1 })],
+          }),
+        ],
+      }),
+    ])
+    const run2 = makeRun('run-2', 'run-2', [
+      makeCase({
+        id: 'c-1-2',
+        sourceCaseID: 'case-1',
+        name: 'flaky-case',
+        ordinal: 0,
+        results: [
+          makeResult({
+            id: 'r2-1',
+            grades: [makeGrade({ name: 'reward', passed: true, score: 1 })],
+          }),
+          makeResult({
+            id: 'r2-2',
+            repeatIndex: 1,
+            grades: [makeGrade({ name: 'reward', passed: false, score: 0 })],
+          }),
+        ],
+      }),
+      makeCase({
+        id: 'c-2-2',
+        sourceCaseID: 'case-2',
+        name: 'steady-case',
+        ordinal: 1,
+        results: [
+          makeResult({
+            id: 'r2-3',
+            grades: [makeGrade({ name: 'reward', passed: true, score: 1 })],
+          }),
+          makeResult({
+            id: 'r2-4',
+            repeatIndex: 1,
+            grades: [makeGrade({ name: 'reward', passed: true, score: 1 })],
+          }),
+        ],
+      }),
+    ])
+    const run3 = makeRun('run-3', 'run-3', [
+      makeCase({
+        id: 'c-1-3',
+        sourceCaseID: 'case-1',
+        name: 'flaky-case',
+        ordinal: 0,
+        results: [
+          makeResult({
+            id: 'r3-1',
+            grades: [makeGrade({ name: 'reward', passed: false, score: 0 })],
+          }),
+          makeResult({
+            id: 'r3-2',
+            repeatIndex: 1,
+            grades: [makeGrade({ name: 'reward', passed: false, score: 0 })],
+          }),
+        ],
+      }),
+      makeCase({
+        id: 'c-2-3',
+        sourceCaseID: 'case-2',
+        name: 'steady-case',
+        ordinal: 1,
+        results: [
+          makeResult({
+            id: 'r3-3',
+            grades: [makeGrade({ name: 'reward', passed: true, score: 1 })],
+          }),
+          makeResult({
+            id: 'r3-4',
+            repeatIndex: 1,
+            grades: [makeGrade({ name: 'reward', passed: true, score: 1 })],
+          }),
+        ],
+      }),
+    ])
+
+    renderWithContexts(EvalCompareTree, {
+      baseRun,
+      targetRuns: [run2, run3],
+      runColors: new Map([
+        ['run-1', '#68a5d5'],
+        ['run-2', '#caace5'],
+        ['run-3', '#edb667'],
+      ]),
+    })
+
+    const grid = screen.getByRole('treegrid', {
+      name: 'Evaluation run comparison',
+    })
+    expect(within(grid).getByText('33.3%')).toBeVisible()
+    expect(within(grid).getByText('(1/3)')).toBeVisible()
+    expect(within(grid).getByText('50.0%')).toBeVisible()
+    expect(within(grid).getByText('(3/3)')).toBeVisible()
+
+    expect(screen.getByRole('button', { name: 'Explain Pass^k' })).toBeVisible()
+    expect(screen.getByRole('button', { name: 'Explain Pass@1' })).toBeVisible()
+
+    // Sort Pass@1 descending puts steady-case (100.0%) before flaky-case (50.0%).
+    await fireEvent.click(
+      screen.getByRole('button', { name: 'Sort by Pass@1' })
+    )
+    await fireEvent.click(
+      screen.getByRole('button', { name: 'Sort by Pass@1' })
+    )
+    const sortedRows = grid.querySelectorAll(
+      'tbody tr[data-eval-compare-row-id^="case:"]'
+    )
+    expect(sortedRows[0]).toHaveAttribute(
+      'data-eval-compare-row-id',
+      'case:c-2'
+    )
+    expect(sortedRows[1]).toHaveAttribute(
+      'data-eval-compare-row-id',
+      'case:c-1'
+    )
+
+    // Columns picker disables cross-run columns cleanly.
+    await fireEvent.click(screen.getByRole('button', { name: 'Columns' }))
+    const picker = screen.getByRole('group', { name: 'Tree columns' })
+    await fireEvent.click(
+      within(picker).getByRole('checkbox', { name: 'cross-run: Pass@1' })
+    )
+    await fireEvent.click(screen.getByRole('button', { name: 'Columns' }))
+    const afterHeaders = within(grid)
+      .getAllByRole('columnheader')
+      .map(el => el.textContent?.replace(/[↑↓]/g, '').trim())
+    expect(afterHeaders).not.toContain('Pass@1')
+  })
+
+  it('keeps the Compare header free of a Base dropdown so the dataset title keeps full width', () => {
+    const baseRun = makeRun('run-1', 'gpt-5-run', [
+      makeCase({ id: 'c-1', sourceCaseID: 'case-1', name: 'case-1' }),
+    ])
+    const targetRun = makeRun('run-2', 'claude-run', [
+      makeCase({ id: 'c-2', sourceCaseID: 'case-1', name: 'case-1' }),
+    ])
+
+    renderWithContexts(EvalCompareTree, {
+      baseRun: { ...baseRun, dataset: 'shop-checkout-rca' },
+      baseDisplayName: 'gpt-5-run',
+      runDisplayNames: new Map([
+        ['run-1', 'gpt-5-run'],
+        ['run-2', 'claude-run'],
+      ]),
+      targetRuns: [targetRun],
+      runColors: new Map([
+        ['run-1', '#68a5d5'],
+        ['run-2', '#caace5'],
+      ]),
+    })
+
+    const header = screen.getByRole('region', {
+      name: 'Evaluation comparison',
+    })
+    expect(within(header).getByText('shop-checkout-rca')).toBeVisible()
+    expect(within(header).queryByRole('button', { name: /Base:/ })).toBeNull()
+  })
+
+  it('constrains width to viewport and keeps Test case pinned when adding optional columns', async () => {
+    const desc = Object.getOwnPropertyDescriptor(
+      HTMLElement.prototype,
+      'clientWidth'
+    )
+    Object.defineProperty(HTMLElement.prototype, 'clientWidth', {
+      configurable: true,
+      get: () => 960,
+    })
+    localStorage.setItem(
+      'eval-compare-tree:widths:v11',
+      JSON.stringify({ case: 960, steps: 260 })
+    )
+    try {
+      const r1 = makeRun(
+        'r1',
+        'run-1',
+        [
+          makeCase({
+            id: 'c-1',
+            sourceCaseID: 'case-1',
+            name: 'checkout-500-spike',
+            metadata: {
+              kind: 'map',
+              value: [
+                {
+                  key: 'region',
+                  value: { kind: 'string', value: 'us-west' },
+                },
+              ],
+            },
+            results: [
+              makeResult({
+                id: 'res-1',
+                caseID: 'c-1',
+                duration: 1_200_000_000n,
+                totalTokens: 1_000n,
+                cost: 0.05,
+                costCurrency: 'USD',
+                grades: [
+                  makeGrade({
+                    name: 'rca_accuracy',
+                    score: 1,
+                    passed: true,
+                  }),
+                ],
+              }),
+            ],
+          }),
+        ],
+        { graders: ['rca_accuracy'], costCurrency: 'USD' }
+      )
+      const r2 = makeRun(
+        'r2',
+        'run-2',
+        [
+          makeCase({
+            id: 'c-2',
+            sourceCaseID: 'case-1',
+            name: 'checkout-500-spike',
+            results: [
+              makeResult({
+                id: 'res-2',
+                caseID: 'c-2',
+                duration: 1_400_000_000n,
+                totalTokens: 1_200n,
+                cost: 0.06,
+                costCurrency: 'USD',
+                grades: [
+                  makeGrade({
+                    name: 'rca_accuracy',
+                    score: 0.5,
+                    passed: false,
+                  }),
+                ],
+              }),
+            ],
+          }),
+        ],
+        { graders: ['rca_accuracy'], costCurrency: 'USD' }
+      )
+
+      renderWithContexts(EvalCompareTree, {
+        baseRun: r1,
+        targetRuns: [r2],
+        runColors: new Map([
+          ['r1', '#68a5d5'],
+          ['r2', '#caace5'],
+        ]),
+      })
+
+      const grid = screen.getByRole('treegrid', {
+        name: 'Evaluation run comparison',
+      })
+      const initialWidth = Number.parseFloat(
+        (grid as HTMLElement).style.width || '0'
+      )
+      expect(initialWidth).toBe(960)
+      const initialCaseWidth = Number.parseFloat(
+        grid.querySelector<HTMLElement>('colgroup col')?.style.width || '0'
+      )
+
+      await fireEvent.click(screen.getByRole('button', { name: 'Columns' }))
+      const picker = screen.getByRole('group', { name: 'Tree columns' })
+      await fireEvent.click(
+        within(picker).getByRole('checkbox', { name: 'run fields: Duration' })
+      )
+      await fireEvent.click(
+        within(picker).getByRole('checkbox', { name: 'run fields: Tokens' })
+      )
+      await fireEvent.click(
+        within(picker).getByRole('checkbox', { name: 'run fields: Cost' })
+      )
+      await fireEvent.click(screen.getByRole('button', { name: 'Columns' }))
+
+      const updatedWidth = Number.parseFloat(
+        (grid as HTMLElement).style.width || '0'
+      )
+      const updatedCaseWidth = Number.parseFloat(
+        grid.querySelector<HTMLElement>('colgroup col')?.style.width || '0'
+      )
+      expect(updatedWidth).toBe(960)
+      expect(updatedCaseWidth).toBeLessThan(initialCaseWidth)
+      expect(
+        grid.querySelector('thead th.eval-compare-tree__first-head')
+      ).toHaveClass('table-cell--pinned')
+      expect(
+        grid.querySelector('tbody td.eval-compare-tree__tree-cell')
+      ).toHaveClass('table-cell--pinned')
+    } finally {
+      if (desc) {
+        Object.defineProperty(HTMLElement.prototype, 'clientWidth', desc)
+      }
+      localStorage.removeItem('eval-compare-tree:widths:v11')
+      localStorage.removeItem('eval-compare-tree:widths:v12')
+    }
+  })
+
+  it('renders a quiet {N} runs exit pill in the Compare header when onExitCompare is provided', async () => {
+    const baseRun = makeRun('run-1', 'gpt-5-run', [
+      makeCase({ id: 'c-1', sourceCaseID: 'case-1', name: 'case-1' }),
+    ])
+    const targetRun = makeRun('run-2', 'claude-run', [
+      makeCase({ id: 'c-2', sourceCaseID: 'case-1', name: 'case-1' }),
+    ])
+    const onExitCompare = vi.fn()
+
+    const first = renderWithContexts(EvalCompareTree, {
+      baseRun: { ...baseRun, dataset: 'o11y-bench' },
+      baseDisplayName: 'gpt-5-run',
+      runDisplayNames: new Map([
+        ['run-1', 'gpt-5-run'],
+        ['run-2', 'claude-run'],
+      ]),
+      targetRuns: [targetRun],
+      runColors: new Map([
+        ['run-1', '#68a5d5'],
+        ['run-2', '#caace5'],
+      ]),
+      onExitCompare,
+    })
+
+    const header = screen.getByRole('region', {
+      name: 'Evaluation comparison',
+    })
+    const exitBtn = within(header).getByRole('button', {
+      name: 'Exit compare mode',
+    })
+    expect(exitBtn).toBeVisible()
+    expect(exitBtn).toHaveTextContent('2 runs')
+    await fireEvent.click(exitBtn)
+    expect(onExitCompare).toHaveBeenCalledTimes(1)
+    first.unmount()
+
+    const withoutExit = renderWithContexts(EvalCompareTree, {
+      baseRun: { ...baseRun, dataset: 'o11y-bench' },
+      targetRuns: [targetRun],
+      runColors: new Map([
+        ['run-1', '#68a5d5'],
+        ['run-2', '#caace5'],
+      ]),
+    })
+    expect(
+      screen.queryByRole('button', { name: 'Exit compare mode' })
+    ).toBeNull()
+    withoutExit.unmount()
   })
 })

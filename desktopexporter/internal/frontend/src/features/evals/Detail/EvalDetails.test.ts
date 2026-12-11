@@ -884,6 +884,13 @@ describe('EvalDetails component', () => {
     const stepFields = within(stepsSection).getByRole('table', {
       name: 'Selected step fields',
     })
+    expect(
+      Boolean(
+        stepFields.compareDocumentPosition(stepsPager) &
+        Node.DOCUMENT_POSITION_FOLLOWING
+      )
+    ).toBe(true)
+    expect(stepsPager.closest('.eval-steps-bubble__pager')).not.toBeNull()
     const stepRow = within(stepFields).getByRole('group', { name: 'step' })
     expect(stepRow).toHaveTextContent('kubectl_logs')
     expect(stepRow).toHaveTextContent('tool')
@@ -1226,54 +1233,62 @@ describe('EvalDetails component', () => {
       expect(
         within(bubble).queryByRole('group', { name: 'Step chart metric' })
       ).toBeNull()
+      expect(
+        within(bubble).queryByRole('button', { name: /Tokens/ })
+      ).toBeNull()
+      expect(within(bubble).getByText('Tokens')).toBeVisible()
+      expect(within(bubble).getByText('Step')).toBeVisible()
+      expect(bubble.querySelector('.histogram-chart-scroll')).toBeNull()
       expect(within(bubble).queryByText('Input')).toBeNull()
       expect(within(bubble).queryByText('Output')).toBeNull()
       expect(bubble.querySelectorAll('.lc-area')).toHaveLength(0)
+      expect(bubble.querySelectorAll('rect.histogram-bar__fill')).toHaveLength(
+        0
+      )
 
-      const modelBar = bubble.querySelector(
+      const modelDot = bubble.querySelector(
         '[data-step-bar="run-1:st-model"]'
-      ) as SVGGElement
-      expect(modelBar).not.toBeNull()
-      expect(modelBar.querySelector('clipPath')).toBeNull()
-      expect(modelBar.querySelector('rect.histogram-bar__fill')).not.toBeNull()
-      expect(modelBar.querySelector('rect.eval-step-bar__output')).toBeNull()
-      expect(
-        modelBar.querySelectorAll('rect.histogram-bar__liner')
-      ).toHaveLength(0)
+      ) as SVGCircleElement
+      expect(modelDot).not.toBeNull()
+      expect(modelDot.tagName.toLowerCase()).toBe('circle')
+      expect(modelDot).toHaveClass('eval-step-dot')
+      expect(modelDot.getAttribute('data-step-bar-error')).toBeNull()
 
-      const pinHighlight = bubble.querySelector(
-        '.value-bucket-pin-highlight'
+      const pinRule = bubble.querySelector(
+        '.eval-step-rule--pin'
       ) as Element | null
-      expect(pinHighlight).not.toBeNull()
+      expect(pinRule).not.toBeNull()
       expect(
         Boolean(
-          pinHighlight!.compareDocumentPosition(modelBar) &
+          pinRule!.compareDocumentPosition(modelDot) &
           Node.DOCUMENT_POSITION_FOLLOWING
         )
       ).toBe(true)
 
-      expect(
-        bubble.querySelectorAll('circle.eval-step-bar__error-dot')
-      ).toHaveLength(0)
-      expect(
-        bubble.querySelectorAll('rect.eval-step-bar__error-pill')
-      ).toHaveLength(0)
-      expect(modelBar.getAttribute('data-step-bar-error')).toBeNull()
-      const toolBar = bubble.querySelector(
+      const toolDot = bubble.querySelector(
         '[data-step-bar="run-1:st-tool"]'
-      ) as SVGGElement
-      expect(toolBar).not.toBeNull()
-      expect(toolBar.getAttribute('data-step-bar-error')).toBe('true')
-      expect(toolBar.getAttribute('style')).toContain(
-        '--histogram-bar-color: var(--color-error)'
+      ) as SVGCircleElement
+      expect(toolDot).not.toBeNull()
+      expect(toolDot.tagName.toLowerCase()).toBe('circle')
+      expect(toolDot).toHaveClass('eval-step-error-dot')
+      expect(toolDot.getAttribute('data-step-bar-error')).toBe('true')
+      expect(toolDot.getAttribute('style')).toContain(
+        '--step-dot-color: var(--color-error)'
       )
-      const toolRect = toolBar.querySelector('rect.histogram-bar__fill')!
-      expect(toolRect).toHaveAttribute('height', '6')
+      expect(Number(toolDot.getAttribute('cy'))).toBeGreaterThan(0)
+      expect(Number(toolDot.getAttribute('cy'))).toBeLessThan(102)
       expect(bubble.querySelectorAll('.lc-rule-y-line')).toHaveLength(0)
       const yAxisTickTexts = [
-        ...bubble.querySelectorAll('.lc-axis-tick text'),
+        ...bubble.querySelectorAll('.lc-axis-tick-label'),
       ].map(el => el.textContent?.trim())
       expect(yAxisTickTexts).not.toContain('0')
+      const gridYLines = [
+        ...bubble.querySelectorAll('.eval-step-plot .lc-grid-y-rule'),
+      ]
+      expect(gridYLines.length).toBeGreaterThan(0)
+      for (const line of gridYLines) {
+        expect(Number(line.getAttribute('y1'))).toBeLessThan(100)
+      }
       noCostView.unmount()
 
       // 1b) Total-tokens-only run also omits toggle and renders single flat fill.
@@ -1311,18 +1326,20 @@ describe('EvalDetails component', () => {
           name: 'Step chart metric',
         })
       ).toBeNull()
-      const solidOnlyBar = totalOnlySection.querySelector(
-        '[data-step-bar="run-1:st-model"]'
-      ) as SVGGElement
       expect(
-        solidOnlyBar.querySelector('rect.histogram-bar__fill')
-      ).not.toBeNull()
-      expect(
-        solidOnlyBar.querySelector('rect.eval-step-bar__output')
+        within(totalOnlySection).queryByRole('button', { name: /Tokens/ })
       ).toBeNull()
+      const solidOnlyDot = totalOnlySection.querySelector(
+        '[data-step-bar="run-1:st-model"]'
+      ) as SVGCircleElement
+      expect(solidOnlyDot).not.toBeNull()
+      expect(solidOnlyDot.tagName.toLowerCase()).toBe('circle')
+      expect(
+        totalOnlySection.querySelectorAll('rect.histogram-bar__fill')
+      ).toHaveLength(0)
       totalOnlyView.unmount()
 
-      // 2) Run with stored cost: renders Tokens | Cost toggle in header action, switches smoothly, and supports keyboard/click selection.
+      // 2) Run with stored cost: renders quiet in-axis FilterPopover (Tokens / Cost (USD)), switches smoothly, and supports keyboard/click selection.
       const withCostView = renderWithContexts(EvalDetails, {
         selection: resolveEvalSelection(baseRun, 'case:case-1'),
         loading: false,
@@ -1330,15 +1347,10 @@ describe('EvalDetails component', () => {
       const withCostBubble = screen
         .getByText('Steps')
         .closest('.detail-bubble') as HTMLElement
-      const metricToggle = within(withCostBubble).getByRole('group', {
-        name: 'Step chart metric',
+      const metricTrigger = within(withCostBubble).getByRole('button', {
+        name: 'Tokens filter',
       })
-      expect(
-        within(metricToggle).getByRole('button', { name: 'Tokens' })
-      ).toHaveAttribute('aria-pressed', 'true')
-      expect(
-        within(metricToggle).getByRole('button', { name: 'Cost' })
-      ).toHaveAttribute('aria-pressed', 'false')
+      expect(metricTrigger).toHaveTextContent('Tokens')
 
       // In Tokens mode, keyboard readout includes total, input, and output.
       const tokensSurface = screen.getByRole('application', {
@@ -1350,17 +1362,19 @@ describe('EvalDetails component', () => {
         tokensSurface.querySelector('.chart-keyboard-readout')?.textContent
       ).toContain('6,800 tokens (5,000 input, 1,800 output)')
 
-      await fireEvent.click(
-        within(metricToggle).getByRole('button', { name: 'Cost' })
-      )
+      await fireEvent.click(metricTrigger)
+      const costOption = within(withCostBubble).getByRole('button', {
+        name: 'Cost (USD)',
+      })
+      await fireEvent.click(costOption)
       expect(
-        within(metricToggle).getByRole('button', { name: 'Cost' })
-      ).toHaveAttribute('aria-pressed', 'true')
+        within(withCostBubble).getByRole('button', {
+          name: 'Cost (USD) filter',
+        })
+      ).toHaveTextContent('Cost (USD)')
       expect(
-        withCostBubble.querySelector(
-          '[data-step-bar="run-1:st-model"] rect.eval-step-bar__output'
-        )
-      ).toBeNull()
+        withCostBubble.querySelectorAll('rect.histogram-bar__fill')
+      ).toHaveLength(0)
 
       // Defaults to failed Step 2 (st-tool); clicking Step 1 bar selects Step 1 (gpt-5).
       const pager = within(withCostBubble).getByRole('group', {
@@ -2484,16 +2498,15 @@ describe('EvalDetails component', () => {
         .getByText('Steps')
         .closest('[data-detail-section="steps"]') as HTMLElement
       const svgBefore = stepsSection.querySelector('svg')!
-      const rect1Before = stepsSection.querySelector(
-        '[data-step-bar="run-1:st-keep-1"] rect.histogram-bar__fill'
-      )!
-      const rect2Before = stepsSection.querySelector(
-        '[data-step-bar="run-1:st-keep-2"] rect.histogram-bar__fill'
+      const lineBefore = stepsSection.querySelector(
+        '[data-step-series="run-1:res-1"]'
       )!
 
       expect(svgBefore).not.toBeNull()
-      expect(rect1Before).not.toBeNull()
-      expect(rect2Before).not.toBeNull()
+      expect(lineBefore).not.toBeNull()
+      expect(
+        stepsSection.querySelector('[data-step-bar="run-1:st-keep-1"]')
+      ).toHaveClass('eval-step-dot--pinned')
 
       await fireEvent.click(
         within(stepsSection).getByRole('button', { name: 'Next step' })
@@ -2506,15 +2519,11 @@ describe('EvalDetails component', () => {
 
       expect(stepsSection.querySelector('svg')).toBe(svgBefore)
       expect(
-        stepsSection.querySelector(
-          '[data-step-bar="run-1:st-keep-1"] rect.histogram-bar__fill'
-        )
-      ).toBe(rect1Before)
+        stepsSection.querySelector('[data-step-series="run-1:res-1"]')
+      ).toBe(lineBefore)
       expect(
-        stepsSection.querySelector(
-          '[data-step-bar="run-1:st-keep-2"] rect.histogram-bar__fill'
-        )
-      ).toBe(rect2Before)
+        stepsSection.querySelector('[data-step-bar="run-1:st-keep-2"]')
+      ).toHaveClass('eval-step-dot--pinned')
 
       const nextHydrated = new Map([
         [
@@ -2558,10 +2567,8 @@ describe('EvalDetails component', () => {
       })
       expect(stepsSection.querySelector('svg')).toBe(svgBefore)
       expect(
-        stepsSection.querySelector(
-          '[data-step-bar="run-1:st-keep-2"] rect.histogram-bar__fill'
-        )
-      ).toBe(rect2Before)
+        stepsSection.querySelector('[data-step-series="run-1:res-1"]')
+      ).toBe(lineBefore)
     } finally {
       view?.unmount()
       widthSpy.mockRestore()
@@ -2728,16 +2735,16 @@ describe('EvalDetails component', () => {
         ).toHaveTextContent('3 / 3 steps')
       })
 
-      const mutedBar = document.querySelector(
+      const mutedDot = document.querySelector(
         '[data-step-bar="run-1:st-other-fail"]'
       )
-      const activeErrBar = document.querySelector(
+      const activeErrDot = document.querySelector(
         '[data-step-bar="run-1:st-match-1"]'
       )
-      expect(mutedBar).toHaveClass('histogram-bar--muted-error')
-      expect(mutedBar).toHaveAttribute('data-step-bar-muted', 'true')
-      expect(activeErrBar).not.toHaveClass('histogram-bar--muted-error')
-      expect(activeErrBar).not.toHaveAttribute('data-step-bar-muted')
+      expect(mutedDot).toHaveClass('eval-step-dot--muted-error')
+      expect(mutedDot).toHaveAttribute('data-step-bar-muted', 'true')
+      expect(activeErrDot).not.toHaveClass('eval-step-dot--muted-error')
+      expect(activeErrDot).not.toHaveAttribute('data-step-bar-muted')
 
       // StepsBarcode dims non-matching failed slots as well
       const barcodeView = renderWithContexts(StepsBarcode, {
@@ -2757,6 +2764,230 @@ describe('EvalDetails component', () => {
       view?.unmount()
       widthSpy.mockRestore()
       heightSpy.mockRestore()
+    }
+  })
+
+  it('shades multi-repeat single-run trials from runColor with visible #1/#2 labels, preserves vertical scroll on step chart, and suppresses empty-step tooltips', async () => {
+    const widthSpy = vi
+      .spyOn(HTMLElement.prototype, 'clientWidth', 'get')
+      .mockReturnValue(360)
+    const heightSpy = vi
+      .spyOn(HTMLElement.prototype, 'clientHeight', 'get')
+      .mockReturnValue(168)
+    const offsetWidthSpy = vi
+      .spyOn(HTMLElement.prototype, 'offsetWidth', 'get')
+      .mockReturnValue(360)
+    const offsetHeightSpy = vi
+      .spyOn(HTMLElement.prototype, 'offsetHeight', 'get')
+      .mockReturnValue(168)
+
+    try {
+      const baseRun = makeDetailRun()
+      const baseCase = baseRun.cases[0]!
+      const baseStep = baseCase.results[0]!.steps[0]!
+      const repeatRun: EvalRunDetail = {
+        ...baseRun,
+        cases: [
+          {
+            ...baseCase,
+            results: [
+              {
+                ...baseCase.results[0]!,
+                id: 'rep-1',
+                repeatIndex: 0,
+                steps: [
+                  {
+                    ...baseStep,
+                    id: 'r1-s1',
+                    ordinal: 0,
+                    name: 'alpha_tool',
+                    totalTokens: 3_000n,
+                    inputTokens: 2_000n,
+                    outputTokens: 1_000n,
+                  },
+                ],
+              },
+              {
+                ...baseCase.results[0]!,
+                id: 'rep-2',
+                repeatIndex: 1,
+                steps: [
+                  {
+                    ...baseStep,
+                    id: 'r2-s1',
+                    ordinal: 0,
+                    name: 'beta_tool',
+                    totalTokens: 1_800n,
+                    inputTokens: 1_200n,
+                    outputTokens: 600n,
+                  },
+                ],
+              },
+            ],
+          },
+        ],
+      }
+
+      const repeatView = renderWithContexts(EvalDetails, {
+        selection: resolveEvalSelection(repeatRun, 'case:case-1'),
+        runColor: '#68a5d5',
+        loading: false,
+      })
+      const stepsSection = screen
+        .getByText('Steps')
+        .closest<HTMLElement>('[data-detail-section="steps"]')!
+      const bar1Style =
+        stepsSection
+          .querySelector('[data-step-bar="run-1:r1-s1"]')
+          ?.getAttribute('style') ?? ''
+      const bar2Style =
+        stepsSection
+          .querySelector('[data-step-bar="run-1:r2-s1"]')
+          ?.getAttribute('style') ?? ''
+      expect(bar1Style).toContain('#68a5d5')
+      expect(bar2Style).toContain('color-mix(in oklch, #68a5d5')
+      expect(bar2Style).not.toContain('#bcd943')
+
+      const stepCard = within(stepsSection).getByRole('group', { name: 'step' })
+      expect(within(stepCard).getByText('#1')).toBeVisible()
+      expect(within(stepCard).getByText('#2')).toBeVisible()
+      repeatView.unmount()
+
+      // Long step sequence: zero horizontal scroll container, active ChartClipPath, pinned Step X label, and vertical scroll pass-through.
+      const manySteps = Array.from({ length: 30 }, (_, idx) => ({
+        ...baseStep,
+        id: `long-${idx + 1}`,
+        ordinal: idx,
+        name: `step_${idx + 1}`,
+        totalTokens: idx === 1 ? null : 1_000n + BigInt(idx * 100),
+        inputTokens: idx === 1 ? null : 700n + BigInt(idx * 50),
+        outputTokens: idx === 1 ? null : 300n + BigInt(idx * 50),
+        cost: null,
+        costCurrency: null,
+        hasError: false,
+        errorMessage: null,
+      }))
+      const longRun: EvalRunDetail = {
+        ...baseRun,
+        cases: [
+          {
+            ...baseCase,
+            hasError: false,
+            results: [
+              {
+                ...baseCase.results[0]!,
+                hasError: false,
+                errorMessage: null,
+                status: 'passed',
+                steps: manySteps,
+              },
+            ],
+          },
+        ],
+      }
+      const longView = renderWithContexts(EvalDetails, {
+        selection: resolveEvalSelection(longRun, 'case:case-1'),
+        loading: false,
+      })
+      const longStepsSection = screen
+        .getByText('Steps')
+        .closest<HTMLElement>('[data-detail-section="steps"]')!
+      expect(
+        longStepsSection.querySelector('.histogram-chart-scroll')
+      ).toBeNull()
+      expect(within(longStepsSection).getByText('Step')).toBeVisible()
+      expect(longStepsSection.querySelector('clipPath')).not.toBeNull()
+
+      // Full 30-step trajectory renders in one continuous line (connecting 29 positive steps across null step 2) with subtle single-series area tint.
+      const trajectoryLine = longStepsSection.querySelector(
+        'path.eval-step-line[data-step-series="run-1:res-1"]'
+      )
+      expect(trajectoryLine).not.toBeNull()
+      expect(trajectoryLine?.getAttribute('fill')).toBe('none')
+      const segments = trajectoryLine?.getAttribute('d')?.match(/[ML][^ML]+/g)
+      expect(segments).toHaveLength(29)
+      const areaTint = longStepsSection.querySelector('path.eval-step-area')
+      expect(areaTint).not.toBeNull()
+      expect(areaTint?.getAttribute('fill-opacity')).toBe('0.08')
+      const longXTicks = [
+        ...longStepsSection.querySelectorAll('.lc-axis-tick-label'),
+      ].map(el => el.textContent?.trim())
+      expect(longXTicks).toContain('1')
+      expect(longXTicks).toContain('30')
+
+      const plotEl = longStepsSection.querySelector('.eval-step-chart__plot')!
+      const verticalWheel = new WheelEvent('wheel', {
+        deltaY: 120,
+        deltaX: 0,
+        bubbles: true,
+        cancelable: true,
+      })
+      plotEl.dispatchEvent(verticalWheel)
+      expect(verticalWheel.defaultPrevented).toBe(false)
+      longView.unmount()
+
+      // Empty step hover never shows an empty .chart-hover-card while non-empty step does.
+      const twoStepWithEmptyRun: EvalRunDetail = {
+        ...baseRun,
+        cases: [
+          {
+            ...baseCase,
+            hasError: false,
+            results: [
+              {
+                ...baseCase.results[0]!,
+                hasError: false,
+                errorMessage: null,
+                steps: [
+                  {
+                    ...baseStep,
+                    id: 'populated-1',
+                    ordinal: 0,
+                    totalTokens: 5_000n,
+                    inputTokens: 4_000n,
+                    outputTokens: 1_000n,
+                    hasError: false,
+                  },
+                  {
+                    ...baseStep,
+                    id: 'empty-2',
+                    ordinal: 1,
+                    kind: 'tool',
+                    name: 'noop_tool',
+                    totalTokens: null,
+                    inputTokens: null,
+                    outputTokens: null,
+                    cost: null,
+                    hasError: false,
+                    errorMessage: null,
+                  },
+                ],
+              },
+            ],
+          },
+        ],
+      }
+      const tooltipView = renderWithContexts(EvalDetails, {
+        selection: resolveEvalSelection(twoStepWithEmptyRun, 'case:case-1'),
+        loading: false,
+      })
+      const tooltipContext = document.querySelector(
+        '.eval-step-chart .lc-tooltip-context'
+      ) as HTMLElement
+      await fireEvent.pointerMove(tooltipContext, { clientX: 80, clientY: 60 })
+      await waitFor(() => {
+        expect(document.querySelector('.chart-hover-card')).not.toBeNull()
+      })
+      await fireEvent.pointerMove(tooltipContext, { clientX: 290, clientY: 60 })
+      await waitFor(() => {
+        expect(document.querySelector('.chart-hover-card')).toBeNull()
+      })
+      tooltipView.unmount()
+    } finally {
+      widthSpy.mockRestore()
+      heightSpy.mockRestore()
+      offsetWidthSpy.mockRestore()
+      offsetHeightSpy.mockRestore()
     }
   })
 })

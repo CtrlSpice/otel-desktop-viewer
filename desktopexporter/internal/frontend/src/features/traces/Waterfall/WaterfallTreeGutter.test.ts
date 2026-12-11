@@ -76,4 +76,89 @@ describe('WaterfallTreeGutter dots', () => {
     await rerender({ subtreeCollapsed: true })
     expect(container.querySelector('.gutter__stem')).toBeNull()
   })
+
+  it('sizes 1-, 2-, 3-, and 4-digit hubs cleanly without squashing or depth-0 left clipping', async () => {
+    const cases = [
+      {
+        count: 2,
+        wide: false,
+        targetSize: '18px',
+        extraRoot: 0,
+        extraChild: 0,
+      },
+      {
+        count: 23,
+        wide: true,
+        targetSize: '28px',
+        extraRoot: 8,
+        extraChild: 5,
+      },
+      {
+        count: 239,
+        wide: true,
+        targetSize: '35px',
+        extraRoot: 15,
+        extraChild: 9,
+      },
+      {
+        count: 1239,
+        wide: true,
+        targetSize: '42px',
+        extraRoot: 22,
+        extraChild: 12,
+      },
+    ]
+
+    for (const tc of cases) {
+      const rootRender = render(WaterfallTreeGutter, {
+        depth: 0,
+        tree: {
+          childrenCount: tc.count,
+          ancestorHasNextSibling: [],
+          isLastChild: false,
+        },
+        color: 'var(--color-primary)',
+        subtreeCollapsed: false,
+      })
+
+      const rootDot = rootRender.container.querySelector('.gutter__dot--hub')!
+      expect(rootDot).not.toBeNull()
+      expect(rootDot.classList.contains('gutter__dot--hub--wide')).toBe(tc.wide)
+      const rootNode = rootRender.container.querySelector('.gutter__node')!
+      expect(rootNode.classList.contains('gutter__node--root-wide')).toBe(
+        tc.wide
+      )
+      expect(
+        rootRender.container.querySelector('.gutter')?.getAttribute('style')
+      ).toContain(`+ ${tc.extraRoot}px`)
+      rootRender.unmount()
+
+      const childRender = render(WaterfallTreeGutter, {
+        depth: 1,
+        tree: {
+          childrenCount: tc.count,
+          ancestorHasNextSibling: [true],
+          isLastChild: false,
+        },
+        color: 'var(--color-primary)',
+        subtreeCollapsed: false,
+      })
+      const childDot = childRender.container.querySelector('.gutter__dot--hub')!
+      expect(childDot.classList.contains('gutter__dot--hub--wide')).toBe(
+        tc.wide
+      )
+      const childNode = childRender.container.querySelector('.gutter__node')!
+      expect(childNode.classList.contains('gutter__node--root-wide')).toBe(
+        false
+      )
+      const connector = childRender.container.querySelector('.tree-connector')!
+      expect(connector.getAttribute('style')).toContain(
+        `--tree-target-size: ${tc.targetSize}`
+      )
+      expect(
+        childRender.container.querySelector('.gutter')?.getAttribute('style')
+      ).toContain(`+ ${tc.extraChild}px`)
+      childRender.unmount()
+    }
+  })
 })

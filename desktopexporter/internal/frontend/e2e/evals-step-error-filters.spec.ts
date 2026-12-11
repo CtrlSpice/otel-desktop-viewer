@@ -572,8 +572,8 @@ test('filters Evals single-run repeat trials by failing tool and focuses step de
   await expect(promTool).toBeVisible()
   await expect(timeoutPattern).toBeVisible()
 
+  await expect(popover.getByRole('button', { name: 'Apply' })).toHaveCount(0)
   await promTool.click()
-  await popover.getByRole('button', { name: 'Apply', exact: true }).click()
 
   await expect(
     page.getByRole('button', { name: 'Case filter [1]', exact: true })
@@ -588,4 +588,14 @@ test('filters Evals single-run repeat trials by failing tool and focuses step de
     grid.locator(`tr[data-eval-row-id="case:${case1ID}:rep:${res1FailID}"]`)
   ).toHaveAttribute('aria-selected', 'true')
   await expect(page.getByText('rate(http_requests_total[5m])')).toBeVisible()
+
+  // Clear resets live filter immediately and closes the popover.
+  await popover.getByRole('button', { name: 'Clear case filters' }).click()
+  await expect(popover).toBeHidden()
+  await expect(
+    page.getByRole('button', { name: 'Case filter', exact: true })
+  ).toBeVisible()
+  await expect(
+    grid.locator(`tr[data-eval-row-id="case:${case2ID}"]`)
+  ).toBeVisible()
 })

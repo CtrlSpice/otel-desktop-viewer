@@ -45,6 +45,10 @@
     // ── Content slots ──────────────────────────────────────────────
     /** Primary view (waterfall, chart, logs table, home content). */
     main: Snippet
+    /** Optional navigation controls rendered right after the left sidebar toggle before primary tabs. */
+    navigationLeadingAfter?: Snippet
+    /** Optional collapsible overview shelf spanning full width below the header. */
+    overview?: Snippet
     /** Optional banner spanning List, Main and Details below navigation. */
     pageBanner?: Snippet
     /** Optional inspector pane. When present, content area becomes
@@ -106,6 +110,8 @@
     hideDrawer,
     revealDrawer,
     main,
+    navigationLeadingAfter,
+    overview,
     pageBanner,
     detail,
     pageFooter,
@@ -193,6 +199,8 @@
     {drawerContent}
     {hideDrawer}
     {revealDrawer}
+    {navigationLeadingAfter}
+    {overview}
     navigationTrailing={detail ? detailToggle : undefined}
     footer={drawerFooter}
     banner={pageBanner}

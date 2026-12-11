@@ -1953,8 +1953,7 @@ test('toolbar filters draft service and severity selections and search once on A
     exact: true,
   })
   const filtersToggle = page.getByRole('button', {
-    name: 'Filters',
-    exact: true,
+    name: /^Filters/,
   })
   let searches = 0
   page.on('request', request => {
@@ -2005,16 +2004,17 @@ test('toolbar filters draft service and severity selections and search once on A
   await filtersToggle.click()
   await expect(service).toHaveAttribute('aria-pressed', 'true')
   await page.getByRole('button', { name: 'Clear filters', exact: true }).click()
-  await expect(service).toHaveAttribute('aria-pressed', 'false')
-  await expect(error).toHaveAttribute('aria-pressed', 'false')
-  await page.keyboard.press('Escape')
-  await filtersToggle.click()
-  await expect(service).toHaveAttribute('aria-pressed', 'true')
-  expect(searches).toBe(1)
+  await expect(filtersToggle).toHaveAttribute('aria-expanded', 'false')
+  await expect(filtersToggle).toBeFocused()
+  await expect.poll(() => searches).toBe(2)
+  await expect(editor.locator('.cm-placeholder')).toBeVisible()
   await editor.click()
   await editor.fill('severityNumber =')
   await filtersToggle.click()
   await expect(error).toBeDisabled()
+  await expect(
+    page.getByRole('button', { name: 'Clear filters', exact: true })
+  ).toBeDisabled()
   await expect(editor).toHaveText('severityNumber =')
   await editor.click()
   await editor.fill('')

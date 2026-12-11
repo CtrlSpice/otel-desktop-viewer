@@ -37,11 +37,17 @@
 
   let hasChildren = $derived(tree.childrenCount > 0)
   let countDigits = $derived(String(tree.childrenCount).length)
+  let isWideHub = $derived(hasChildren && countDigits >= 2)
+  let isRootWide = $derived(depth === 0 && isWideHub)
   let hubWidthPx = $derived(
-    hasChildren ? (countDigits <= 1 ? 18 : 18 + (countDigits - 1) * 6) : 8
+    hasChildren ? (countDigits <= 1 ? 18 : Math.ceil(countDigits * 7 + 14)) : 8
   )
   let hubTailExtraPx = $derived(
-    hasChildren ? Math.max(0, Math.ceil((hubWidthPx - 22) / 2) + 2) : 0
+    !hasChildren
+      ? 0
+      : isRootWide
+        ? Math.max(0, hubWidthPx - 20)
+        : Math.max(0, Math.ceil((hubWidthPx - 22) / 2) + 2)
   )
 
   /**
@@ -98,7 +104,7 @@
     class="gutter__identity"
     style:left="calc({depth} * var(--waterfall-gutter-col))"
   >
-    <span class="gutter__node">
+    <span class="gutter__node" class:gutter__node--root-wide={isRootWide}>
       {#if depth === 0 && tree.brokenParent}
         <TreeConnector
           kind="incoming"
@@ -115,6 +121,7 @@
           class="gutter__dot"
           class:gutter__dot--leaf={!hasChildren}
           class:gutter__dot--hub={hasChildren}
+          class:gutter__dot--hub--wide={isWideHub}
         >
           {#if hasChildren}<TreeChildCount count={tree.childrenCount} />{/if}
         </span>{/if}
@@ -146,18 +153,28 @@
     width: var(--waterfall-gutter-col);
   }
 
+  .gutter__node--root-wide {
+    justify-content: flex-start;
+    padding-left: 2px;
+  }
+
   .gutter__dot {
     @apply relative z-[1] rounded-full;
   }
 
   .gutter__dot--hub {
-    @apply inline-flex items-center justify-center;
+    @apply inline-flex shrink-0 items-center justify-center;
     box-sizing: border-box;
+    width: max-content;
     min-width: var(--waterfall-gutter-hub);
     height: var(--waterfall-gutter-hub);
-    padding-inline: 0.25rem;
+    padding-inline: 0;
     border: 1px solid var(--tree-accent);
     background-color: var(--item-state-bg, var(--color-base-100));
+  }
+
+  .gutter__dot--hub--wide {
+    padding-inline: 0.375rem;
   }
 
   .gutter__dot--leaf {

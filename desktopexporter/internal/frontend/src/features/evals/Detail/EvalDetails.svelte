@@ -18,7 +18,6 @@
   import type { EvalStepDetail } from '@/types/eval-types'
   import { themeSignal } from '@/state/theme.svelte'
   import '../eval-steps.css'
-  import { nonErrorRunPalette } from '../eval-compare'
   import { evalRunDisplayName, evalRunModelQualifier } from '../eval-format'
   import {
     isEvalStepFailed,
@@ -35,6 +34,7 @@
     buildEvalDetailGraders,
     buildEvalDetailHeader,
     buildEvalStoredMetadataAttributes,
+    deriveRepeatTrialColor,
     evalSelectionDownloadFilename,
     isPresentAttributeValue,
     serializeEvalSelectionJSON,
@@ -213,7 +213,6 @@
     }
     const out: EvalStepsBubbleGroup[] = []
     const hasRepeats = current.evalCase.results.length > 1
-    const palette = nonErrorRunPalette(themeSignal.value)
     for (let idx = 0; idx < current.evalCase.results.length; idx++) {
       const res = current.evalCase.results[idx]!
       const count = resultStepCount(res)
@@ -222,14 +221,18 @@
       for (const st of res.steps) {
         if (isEvalStepFailed(st)) errCount++
       }
-      const repSuffix = hasRepeats ? ` · #${(res.repeatIndex ?? idx) + 1}` : ''
-      const color = hasRepeats ? palette[idx % palette.length]! : runColor
+      const trialLabel = hasRepeats ? `#${(res.repeatIndex ?? idx) + 1}` : null
+      const repSuffix = trialLabel ? ` · ${trialLabel}` : ''
+      const color = hasRepeats
+        ? deriveRepeatTrialColor(runColor, idx)
+        : runColor
       out.push({
         runID: current.run.id,
         caseID: current.evalCase.id,
         resultID: res.id,
         groupKey: `${encodeURIComponent(current.run.id)}:${encodeURIComponent(res.id)}`,
         name: `${resolvedName}${repSuffix}`,
+        trialLabel,
         modelLabel: evalRunModelQualifier(current.run),
         isBase: false,
         color,

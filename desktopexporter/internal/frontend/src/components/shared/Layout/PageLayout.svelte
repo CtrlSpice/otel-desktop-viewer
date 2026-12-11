@@ -22,6 +22,10 @@
         ...props,
         header,
         main: mainSlot,
+        navigationLeadingAfter: props.navigationLeadingAfter
+          ? navigationLeadingAfterSlot
+          : undefined,
+        overview: props.overview ? overviewSlot : undefined,
         pageBanner: props.pageBanner ? bannerSlot : undefined,
         detail: props.detail ? detailSlot : undefined,
         itemSnippet: props.itemSnippet ? itemSlot : undefined,
@@ -42,6 +46,12 @@
 
 {#snippet mainSlot()}<WorkspaceContent {contexts}>
     {@render props.main()}
+  </WorkspaceContent>{/snippet}
+{#snippet navigationLeadingAfterSlot()}<WorkspaceContent {contexts}>
+    {@render props.navigationLeadingAfter?.()}
+  </WorkspaceContent>{/snippet}
+{#snippet overviewSlot()}<WorkspaceContent {contexts}>
+    {@render props.overview?.()}
   </WorkspaceContent>{/snippet}
 {#snippet bannerSlot()}<WorkspaceContent {contexts}>
     {@render props.pageBanner?.()}

@@ -30,6 +30,8 @@ import {
   serializeEvalComparisonJSON,
   sortCompareRows,
   sortEvalCompareTreeCases,
+  swapCompareBase,
+  uncheckCompareRun,
 } from './eval-compare'
 
 function makeGrade(overrides: Partial<EvalGrade> = {}): EvalGrade {
@@ -212,7 +214,7 @@ function makeRun(overrides: Partial<EvalRunDetail> = {}): EvalRunDetail {
 }
 
 describe('eval-compare pure comparison helpers', () => {
-  it('assigns locked 5-run non-error Madoromi colours across Autumn Night and Autumn Day without overlapping error hues', () => {
+  it('assigns deterministic run colours by run ID without shifting other runs on reorder, filter, or override', () => {
     const ids = [
       '11111111-1111-1111-1111-111111111111',
       '22222222-2222-2222-2222-222222222222',
@@ -221,45 +223,56 @@ describe('eval-compare pure comparison helpers', () => {
       '55555555-5555-5555-5555-555555555555',
       '66666666-6666-6666-6666-666666666666',
     ]
-    const darkPalette = ['#68a5d5', '#caace5', '#edb667', '#83a3ff', '#d4be5c']
-    const lightPalette = ['#1e5d88', '#694d80', '#9e6500', '#3652b3', '#7d6418']
+    const reserved = new Set(['#ed7d93', '#9b334e', '#bcd943', '#7bc6c4'])
 
-    const darkAssigned = assignEvalRunColors(
-      ids.slice(0, 5),
-      'madoromi-aki-yoru'
-    )
-    expect([...darkAssigned.values()]).toEqual(darkPalette)
+    const darkAssigned = assignEvalRunColors(ids, 'madoromi-aki-yoru')
+    const lightAssigned = assignEvalRunColors(ids, 'madoromi-aki-hiru')
 
-    const lightAssigned = assignEvalRunColors(
-      ids.slice(0, 5),
-      'madoromi-aki-hiru'
-    )
-    expect([...lightAssigned.values()]).toEqual(lightPalette)
-
-    const sixAssigned = assignEvalRunColors(ids, 'madoromi-aki-yoru')
-    expect(sixAssigned.size).toBe(6)
-    expect(new Set(sixAssigned.values()).size).toBe(6)
-    expect([...sixAssigned.values()]).not.toContain('#ed7d93')
-    expect([...sixAssigned.values()]).not.toContain('#9b334e')
-    expect([...sixAssigned.values()]).not.toContain('#bcd943')
-    expect([...sixAssigned.values()]).not.toContain('#7bc6c4')
-
-    for (const theme of ['madoromi-aki-yoru', 'madoromi-aki-hiru'] as const) {
-      const expected = new Set(
-        theme === 'madoromi-aki-yoru' ? darkPalette : lightPalette
-      )
-      const def = defaultEvalRunColor('run-a', theme)
-      expect(defaultEvalRunColor('run-a', theme)).toBe(def)
-      expect(expected.has(def)).toBe(true)
+    for (const assigned of [darkAssigned, lightAssigned]) {
+      expect(assigned.size).toBe(ids.length)
+      for (const hex of assigned.values()) {
+        expect(reserved.has(hex.toLowerCase())).toBe(false)
+      }
     }
 
+    for (const theme of ['madoromi-aki-yoru', 'madoromi-aki-hiru'] as const) {
+      for (const id of ids) {
+        const expected = defaultEvalRunColor(id, theme)
+        expect(defaultEvalRunColor(id, theme)).toBe(expected)
+        const mapped = assignEvalRunColors(ids, theme).get(id)
+        expect(mapped).toBe(expected)
+      }
+    }
+
+    // Reordering for Compare selection preserves every run's exact colour.
+    const compareOrder = [ids[4]!, ids[1]!, ids[0]!, ids[2]!, ids[3]!, ids[5]!]
+    const compareAssigned = assignEvalRunColors(
+      compareOrder,
+      'madoromi-aki-yoru'
+    )
+    for (const id of ids) {
+      expect(compareAssigned.get(id)).toBe(darkAssigned.get(id))
+    }
+
+    // Filtering down to a subset preserves surviving run colours.
+    const filteredAssigned = assignEvalRunColors(
+      [ids[2]!, ids[5]!],
+      'madoromi-aki-yoru'
+    )
+    expect(filteredAssigned.get(ids[2]!)).toBe(darkAssigned.get(ids[2]!))
+    expect(filteredAssigned.get(ids[5]!)).toBe(darkAssigned.get(ids[5]!))
+
+    // Overriding one run's colour leaves every other run untouched.
     const withOverride = assignEvalRunColors(
-      ids.slice(0, 3),
+      ids,
       'madoromi-aki-yoru',
       new Map([[ids[1]!, '#e13870']])
     )
     expect(withOverride.get(ids[1]!)).toBe('#e13870')
-    expect(new Set(withOverride.values()).size).toBe(3)
+    for (const id of ids) {
+      if (id === ids[1]) continue
+      expect(withOverride.get(id)).toBe(darkAssigned.get(id))
+    }
   })
 
   it('formats score, duration, tool count, token, and cost deltas cleanly', () => {
@@ -547,11 +560,13 @@ describe('eval-compare pure comparison helpers', () => {
       'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb'
     )
 
-    // Catalog puts Steps first and counts real populated rows (service only on 1 of 2 cases).
+    // Catalog puts Steps first, cross-run Pass^k/Pass@1 after graders, and counts real populated rows.
     const catalog = buildEvalCompareColumnCatalog(model)
     expect(catalog.map(c => c.id)).toEqual([
       'steps',
       'grader:reward',
+      'passPowK',
+      'passAt1',
       'duration',
       'tools',
       'tokens',
@@ -2202,6 +2217,259 @@ describe('eval-compare pure comparison helpers', () => {
     expect(drifted.entriesByRunID.get('run-cand')?.evalCase.target).toEqual({
       kind: 'string',
       value: 'answer v2',
+    })
+  })
+
+  it('computes cross-run Pass^k and Pass@1 on Compare rows, sorts nulls last, and computes footer means', () => {
+    const run1 = makeRun({
+      id: 'r1',
+      name: 'run-1',
+      graders: ['reward'],
+      cases: [
+        makeCase({
+          id: 'c-1',
+          sourceCaseID: 'case-1',
+          ordinal: 0,
+          results: [
+            makeResult({
+              id: 'r1-c1-1',
+              grades: [makeGrade({ name: 'reward', passed: true, score: 1 })],
+            }),
+            makeResult({
+              id: 'r1-c1-2',
+              repeatIndex: 1,
+              grades: [makeGrade({ name: 'reward', passed: true, score: 1 })],
+            }),
+          ],
+        }),
+        makeCase({
+          id: 'c-2',
+          sourceCaseID: 'case-2',
+          ordinal: 1,
+          results: [
+            makeResult({
+              id: 'r1-c2-1',
+              grades: [makeGrade({ name: 'reward', passed: true, score: 1 })],
+            }),
+            makeResult({
+              id: 'r1-c2-2',
+              repeatIndex: 1,
+              grades: [makeGrade({ name: 'reward', passed: true, score: 1 })],
+            }),
+          ],
+        }),
+        makeCase({
+          id: 'c-3',
+          sourceCaseID: 'case-3',
+          ordinal: 2,
+          results: [
+            makeResult({
+              id: 'r1-c3-1',
+              status: 'completed',
+              grades: [makeGrade({ name: 'reward', passed: null, score: 0.5 })],
+            }),
+          ],
+        }),
+      ],
+    })
+    const run2 = makeRun({
+      id: 'r2',
+      name: 'run-2',
+      graders: ['reward'],
+      cases: [
+        makeCase({
+          id: 'c-1-b',
+          sourceCaseID: 'case-1',
+          ordinal: 0,
+          results: [
+            makeResult({
+              id: 'r2-c1-1',
+              grades: [makeGrade({ name: 'reward', passed: true, score: 1 })],
+            }),
+            makeResult({
+              id: 'r2-c1-2',
+              repeatIndex: 1,
+              grades: [makeGrade({ name: 'reward', passed: false, score: 0 })],
+            }),
+          ],
+        }),
+        makeCase({
+          id: 'c-2-b',
+          sourceCaseID: 'case-2',
+          ordinal: 1,
+          results: [
+            makeResult({
+              id: 'r2-c2-1',
+              hasError: true,
+              grades: [makeGrade({ name: 'reward', passed: true, score: 1 })],
+            }),
+            makeResult({
+              id: 'r2-c2-2',
+              repeatIndex: 1,
+              grades: [makeGrade({ name: 'reward', passed: true, score: 1 })],
+            }),
+          ],
+        }),
+        makeCase({
+          id: 'c-3-b',
+          sourceCaseID: 'case-3',
+          ordinal: 2,
+          results: [
+            makeResult({
+              id: 'r2-c3-1',
+              status: 'completed',
+              grades: [makeGrade({ name: 'reward', passed: null, score: 0.9 })],
+            }),
+          ],
+        }),
+      ],
+    })
+    const run3 = makeRun({
+      id: 'r3',
+      name: 'run-3',
+      graders: ['reward'],
+      cases: [
+        makeCase({
+          id: 'c-1-c',
+          sourceCaseID: 'case-1',
+          ordinal: 0,
+          results: [
+            makeResult({
+              id: 'r3-c1-1',
+              grades: [makeGrade({ name: 'reward', passed: false, score: 0 })],
+            }),
+            makeResult({
+              id: 'r3-c1-2',
+              repeatIndex: 1,
+              grades: [makeGrade({ name: 'reward', passed: false, score: 0 })],
+            }),
+          ],
+        }),
+        makeCase({
+          id: 'c-2-c',
+          sourceCaseID: 'case-2',
+          ordinal: 1,
+          results: [
+            makeResult({
+              id: 'r3-c2-1',
+              grades: [makeGrade({ name: 'reward', passed: true, score: 1 })],
+            }),
+            makeResult({
+              id: 'r3-c2-2',
+              repeatIndex: 1,
+              grades: [makeGrade({ name: 'reward', passed: true, score: 1 })],
+            }),
+          ],
+        }),
+        makeCase({
+          id: 'c-3-c',
+          sourceCaseID: 'case-3',
+          ordinal: 2,
+          results: [
+            makeResult({
+              id: 'r3-c3-1',
+              status: 'completed',
+              grades: [makeGrade({ name: 'reward', passed: null, score: 0.7 })],
+            }),
+          ],
+        }),
+      ],
+    })
+
+    const model = buildEvalComparison(run1, [run2, run3])
+    const row1 = model.rows.find(r => r.compareKey === 'case-1')!
+    const row2 = model.rows.find(r => r.compareKey === 'case-2')!
+    const row3 = model.rows.find(r => r.compareKey === 'case-3')!
+
+    expect(row1.evaluatedRuns).toBe(3)
+    expect(row1.passedAllRuns).toBe(1)
+    expect(row1.passPowK).toBeCloseTo(1 / 3)
+    expect(row1.passAt1).toBeCloseTo(0.5)
+
+    // Errored trial keeps run-2 out of passedAllRuns and reduces trial pass share.
+    expect(row2.evaluatedRuns).toBe(3)
+    expect(row2.passedAllRuns).toBe(2)
+    expect(row2.passPowK).toBeCloseTo(2 / 3)
+    expect(row2.passAt1).toBeCloseTo(5 / 6)
+
+    // Score-only case without pass/fail rule stays null.
+    expect(row3.evaluatedRuns).toBe(0)
+    expect(row3.passPowK).toBeNull()
+    expect(row3.passAt1).toBeNull()
+
+    const ascPowK = sortEvalCompareTreeCases(
+      model.rows,
+      { key: 'passPowK', direction: 'asc' },
+      model
+    )
+    expect(ascPowK.map(r => r.compareKey)).toEqual([
+      'case-1',
+      'case-2',
+      'case-3',
+    ])
+
+    const descAt1 = sortEvalCompareTreeCases(
+      model.rows,
+      { key: 'passAt1', direction: 'desc' },
+      model
+    )
+    expect(descAt1.map(r => r.compareKey)).toEqual([
+      'case-2',
+      'case-1',
+      'case-3',
+    ])
+
+    const treeRows = buildEvalCompareTreeRows(
+      model,
+      ascPowK,
+      new Set(['case:c-1', 'case:c-2', 'case:c-3']),
+      new Set(),
+      new Map()
+    )
+    expect(treeRows[0]!.passPowKCell.valueText).toBe('33.3%')
+    expect(treeRows[0]!.passPowKCell.qualifier).toBe('(1/3)')
+    expect(treeRows[0]!.passAt1Cell.valueText).toBe('50.0%')
+    expect(treeRows[2]!.passPowKCell).toEqual(EMPTY_GRADER_CELL)
+    expect(treeRows[2]!.passAt1Cell).toEqual(EMPTY_GRADER_CELL)
+
+    const totals = computeCompareFooterTotals(model, model.rows)
+    expect(totals.passPowKText).toBe('50.0%')
+    expect(totals.passAt1Text).toBe('66.7%')
+  })
+
+  it('swaps compare base purely and promotes next checked target when unchecking base', () => {
+    // Swapping moves the next base out of targets and puts prior base into that target slot.
+    expect(swapCompareBase('run-a', ['run-b', 'run-c'], 'run-c')).toEqual({
+      baseRunID: 'run-c',
+      targetRunIDs: ['run-b', 'run-a'],
+    })
+
+    // No-op when nextBaseRunID is already base or not in targets.
+    expect(swapCompareBase('run-a', ['run-b', 'run-c'], 'run-a')).toEqual({
+      baseRunID: 'run-a',
+      targetRunIDs: ['run-b', 'run-c'],
+    })
+    expect(swapCompareBase('run-a', ['run-b', 'run-c'], 'run-z')).toEqual({
+      baseRunID: 'run-a',
+      targetRunIDs: ['run-b', 'run-c'],
+    })
+
+    // Unchecking a target removes only that target.
+    expect(uncheckCompareRun('run-a', ['run-b', 'run-c'], 'run-b')).toEqual({
+      baseRunID: 'run-a',
+      targetRunIDs: ['run-c'],
+    })
+
+    // Unchecking the active base promotes targetRunIDs[0] cleanly.
+    expect(uncheckCompareRun('run-a', ['run-b', 'run-c'], 'run-a')).toEqual({
+      baseRunID: 'run-b',
+      targetRunIDs: ['run-c'],
+    })
+
+    // Sole checked base cannot be unchecked.
+    expect(uncheckCompareRun('run-a', [], 'run-a')).toEqual({
+      baseRunID: 'run-a',
+      targetRunIDs: [],
     })
   })
 })

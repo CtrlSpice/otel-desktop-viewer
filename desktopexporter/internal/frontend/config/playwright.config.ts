@@ -6,6 +6,7 @@ const port = evals === '1' ? 3003 : 3002
 const baseURL = `http://127.0.0.1:${port}`
 const evalsBuildSpecs = [
   '**/workspace-shell.spec.ts',
+  '**/evals-overview-and-compare.spec.ts',
   '**/evals-step-error-filters.spec.ts',
 ]
 

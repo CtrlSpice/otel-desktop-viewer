@@ -1,10 +1,12 @@
 <script lang="ts">
-  import { tick, untrack, type Snippet } from 'svelte'
+  import { tick, untrack } from 'svelte'
   import { SvelteSet } from 'svelte/reactivity'
   import { HugeiconsIcon } from '@hugeicons/svelte'
   import {
+    Cancel01Icon,
     FilterIcon,
     GitCompareIcon,
+    HelpCircleIcon,
     UnfoldLessIcon,
     UnfoldMoreIcon,
   } from '@hugeicons/core-free-icons'
@@ -55,7 +57,6 @@
     resultStepCount,
     type EvalGraderCell,
     type EvalTextCell,
-    type EvalTreeColumnDef,
   } from './eval-tree'
   import {
     buildEvalCompareColumnCatalog,
@@ -77,6 +78,7 @@
     parseCompareRowID,
     sortEvalCompareTreeCases,
     type EvalCompareCaseEntry,
+    type EvalCompareColumnDef,
     type EvalCompareOutcomeCategory,
     type EvalCompareSort,
     type EvalCompareTreeRow,
@@ -92,17 +94,6 @@
     { id: 'all_passed', label: 'All passed' },
   ]
 
-  function outcomeSetsEqual(
-    left: ReadonlySet<EvalCompareOutcomeCategory>,
-    right: ReadonlySet<EvalCompareOutcomeCategory>
-  ): boolean {
-    if (left.size !== right.size) return false
-    for (const item of left) {
-      if (!right.has(item)) return false
-    }
-    return true
-  }
-
   export type EvalCompareRunError = {
     readonly runID: string
     readonly label: string
@@ -112,6 +103,7 @@
   type Props = {
     baseRun: EvalRunDetail
     baseDisplayName?: string
+    runDisplayNames?: ReadonlyMap<string, string>
     targetRuns: readonly EvalRunDetail[]
     runColors: ReadonlyMap<string, string>
     selectedRowID?: string | null
@@ -122,7 +114,6 @@
     stepErrorFacetsError?: string | null
     disabledDefaultColumnIDs?: SvelteSet<string>
     enabledOptionalColumnIDs?: SvelteSet<string>
-    right?: Snippet
     onRetryStepErrorFacets?: () => void
     onRetryCompareRun?: (runID: string) => void
     onRemoveCompareRun?: (runID: string) => void
@@ -134,11 +125,13 @@
     onSelectStepRange?: (jump: EvalStepJumpRequest) => void
     onFilterFocus?: (target: EvalFocusedStep | null) => void
     onStepErrorSelectionChange?: (selection: EvalStepErrorSelection) => void
+    onExitCompare?: () => void
   }
 
   let {
     baseRun: incomingBase,
     baseDisplayName,
+    runDisplayNames,
     targetRuns,
     runColors,
     selectedRowID = $bindable<string | null>(null),
@@ -149,7 +142,6 @@
     stepErrorFacetsError = null,
     disabledDefaultColumnIDs: providedDisabledDefaultColumnIDs,
     enabledOptionalColumnIDs: providedEnabledOptionalColumnIDs,
-    right: providedRight,
     onRetryStepErrorFacets,
     onRetryCompareRun,
     onRemoveCompareRun,
@@ -159,6 +151,7 @@
     onSelectStepRange,
     onFilterFocus,
     onStepErrorSelectionChange,
+    onExitCompare,
   }: Props = $props()
 
   // Retain the last valid base run across outgoing branch teardown when the
@@ -206,24 +199,10 @@
   const expandedStepRunKeys = new SvelteSet<string>()
   const collapsedStepKeys = new SvelteSet<string>()
   const selectedOutcomes = new SvelteSet<EvalCompareOutcomeCategory>()
-  const draftOutcomes = new SvelteSet<EvalCompareOutcomeCategory>()
   const selectedToolKeys = new SvelteSet<string>()
   const selectedPatternKeys = new SvelteSet<string>()
-  const draftToolKeys = new SvelteSet<string>()
-  const draftPatternKeys = new SvelteSet<string>()
   let toolSearch = $state('')
   let patternSearch = $state('')
-
-  function stringSetsEqual(
-    left: ReadonlySet<string>,
-    right: ReadonlySet<string>
-  ): boolean {
-    if (left.size !== right.size) return false
-    for (const item of left) {
-      if (!right.has(item)) return false
-    }
-    return true
-  }
   const localDisabledDefaultColumnIDs = new SvelteSet<string>()
   const localEnabledOptionalColumnIDs = new SvelteSet<string>()
   let disabledDefaultColumnIDs = $derived(
@@ -237,8 +216,9 @@
   let catalog = $derived(buildEvalCompareColumnCatalog(model))
   let pickerOptions = $derived(compareColumnOptionsForPicker(catalog))
 
-  function isDefaultColumn(col: EvalTreeColumnDef): boolean {
+  function isDefaultColumn(col: EvalCompareColumnDef): boolean {
     if (col.kind === 'steps') return true
+    if (col.kind === 'passPowK' || col.kind === 'passAt1') return true
     if (col.kind === 'grader') return col.key === model.primaryGraderName
     return false
   }
@@ -431,11 +411,8 @@
       expandedStepRunKeys.clear()
       collapsedStepKeys.clear()
       selectedOutcomes.clear()
-      draftOutcomes.clear()
       selectedToolKeys.clear()
       selectedPatternKeys.clear()
-      draftToolKeys.clear()
-      draftPatternKeys.clear()
       toolSearch = ''
       patternSearch = ''
       const nextSnapshots = new Map<string, CaseHydrationSnapshot>()
@@ -661,42 +638,56 @@
     }
   }
 
-  function syncDraftOutcomes() {
-    draftOutcomes.clear()
-    for (const item of selectedOutcomes) {
-      draftOutcomes.add(item)
+  function syncCompareFilterSelection() {
+    const nextSelection: EvalStepErrorSelection = {
+      selectedToolKeys: new Set(selectedToolKeys),
+      selectedPatternKeys: new Set(selectedPatternKeys),
     }
-    draftToolKeys.clear()
-    for (const item of selectedToolKeys) {
-      draftToolKeys.add(item)
+    if (!hasActiveStepErrorFilter(nextSelection)) {
+      onFilterFocus?.(null)
+      return
     }
-    draftPatternKeys.clear()
-    for (const item of selectedPatternKeys) {
-      draftPatternKeys.add(item)
+    const nextVisible = sortEvalCompareTreeCases(
+      filterModelRowsFor(selectedOutcomes, nextSelection),
+      effectiveSort,
+      model
+    )
+    const targetRow =
+      (selectedCaseID
+        ? nextVisible.find(r => r.caseID === selectedCaseID)
+        : undefined) ?? nextVisible[0]
+    if (!targetRow) {
+      onFilterFocus?.(null)
+      return
     }
-    toolSearch = ''
-    patternSearch = ''
+    selectedRowID = compareCaseRowID(targetRow.caseID)
+    onFilterFocus?.(focusForCompareRow(targetRow, nextSelection))
   }
 
-  function toggleDraftOutcome(category: EvalCompareOutcomeCategory) {
-    if (draftOutcomes.has(category)) draftOutcomes.delete(category)
-    else draftOutcomes.add(category)
+  function toggleOutcomeFilter(category: EvalCompareOutcomeCategory) {
+    if (selectedOutcomes.has(category)) selectedOutcomes.delete(category)
+    else selectedOutcomes.add(category)
+    syncCompareFilterSelection()
   }
 
-  function toggleDraftTool(key: string) {
-    if (draftToolKeys.has(key)) draftToolKeys.delete(key)
-    else draftToolKeys.add(key)
+  function toggleToolFilter(key: string) {
+    if (selectedToolKeys.has(key)) selectedToolKeys.delete(key)
+    else selectedToolKeys.add(key)
+    syncCompareFilterSelection()
   }
 
-  function toggleDraftPattern(key: string) {
-    if (draftPatternKeys.has(key)) draftPatternKeys.delete(key)
-    else draftPatternKeys.add(key)
+  function togglePatternFilter(key: string) {
+    if (selectedPatternKeys.has(key)) selectedPatternKeys.delete(key)
+    else selectedPatternKeys.add(key)
+    syncCompareFilterSelection()
   }
 
-  function clearDraftOutcomes() {
-    draftOutcomes.clear()
-    draftToolKeys.clear()
-    draftPatternKeys.clear()
+  function clearCompareFilters(close: () => void) {
+    selectedOutcomes.clear()
+    selectedToolKeys.clear()
+    selectedPatternKeys.clear()
+    onFilterFocus?.(null)
+    close()
   }
 
   function focusForCompareRow(
@@ -726,44 +717,6 @@
       nonce: ++stepFocusSeq,
       preferredRunID,
     })
-  }
-
-  function applyDraftOutcomes() {
-    selectedOutcomes.clear()
-    for (const item of draftOutcomes) {
-      selectedOutcomes.add(item)
-    }
-    selectedToolKeys.clear()
-    for (const item of draftToolKeys) {
-      selectedToolKeys.add(item)
-    }
-    selectedPatternKeys.clear()
-    for (const item of draftPatternKeys) {
-      selectedPatternKeys.add(item)
-    }
-    const nextSelection: EvalStepErrorSelection = {
-      selectedToolKeys: new Set(selectedToolKeys),
-      selectedPatternKeys: new Set(selectedPatternKeys),
-    }
-    if (!hasActiveStepErrorFilter(nextSelection)) {
-      onFilterFocus?.(null)
-      return
-    }
-    const nextVisible = sortEvalCompareTreeCases(
-      filterModelRowsFor(selectedOutcomes, nextSelection),
-      effectiveSort,
-      model
-    )
-    const targetRow =
-      (selectedCaseID
-        ? nextVisible.find(r => r.caseID === selectedCaseID)
-        : undefined) ?? nextVisible[0]
-    if (!targetRow) {
-      onFilterFocus?.(null)
-      return
-    }
-    selectedRowID = compareCaseRowID(targetRow.caseID)
-    onFilterFocus?.(focusForCompareRow(targetRow, nextSelection))
   }
 
   async function focusRowByID(rowID: string) {
@@ -895,7 +848,7 @@
 
   function cellForColumn(
     row: EvalCompareTreeRow,
-    col: EvalTreeColumnDef
+    col: EvalCompareColumnDef
   ): EvalTextCell | undefined {
     switch (col.kind) {
       case 'metadata':
@@ -909,6 +862,8 @@
       case 'cost':
         return row.costCell
       case 'grader':
+      case 'passPowK':
+      case 'passAt1':
       case 'steps':
         return undefined
     }
@@ -954,7 +909,6 @@
     mode="title"
     title={baseRun.dataset.trim() || 'Compare'}
     ariaLabel="Evaluation comparison"
-    right={providedRight}
   >
     {#snippet leading()}
       <HugeiconsIcon
@@ -963,6 +917,29 @@
         strokeWidth={1.5}
         aria-hidden="true"
       />
+    {/snippet}
+
+    {#snippet titleTrailing()}
+      {#if onExitCompare}
+        {@const totalRunCount = 1 + targetRuns.length}
+        <button
+          type="button"
+          class="eval-compare-tree__exit-pill"
+          aria-label="Exit compare mode"
+          title="Exit compare"
+          onclick={onExitCompare}
+        >
+          <span class="tabular-nums">
+            {totalRunCount === 1 ? '1 run' : `${totalRunCount} runs`}
+          </span>
+          <HugeiconsIcon
+            icon={Cancel01Icon}
+            size={12}
+            strokeWidth={1.75}
+            aria-hidden="true"
+          />
+        </button>
+      {/if}
     {/snippet}
 
     {#snippet metaCenter()}
@@ -988,14 +965,6 @@
           selectedOutcomes.size +
           selectedToolKeys.size +
           selectedPatternKeys.size}
-        {@const draftFilterEmpty =
-          draftOutcomes.size === 0 &&
-          draftToolKeys.size === 0 &&
-          draftPatternKeys.size === 0}
-        {@const draftFilterUnchanged =
-          outcomeSetsEqual(draftOutcomes, selectedOutcomes) &&
-          stringSetsEqual(draftToolKeys, selectedToolKeys) &&
-          stringSetsEqual(draftPatternKeys, selectedPatternKeys)}
         <FilterPopover
           label="Outcomes"
           tooltip="Filter outcomes"
@@ -1005,7 +974,10 @@
           showCount
           count={activeFilterCount}
           onOpenChange={open => {
-            if (open) syncDraftOutcomes()
+            if (open) {
+              toolSearch = ''
+              patternSearch = ''
+            }
           }}
         >
           {#snippet icon()}
@@ -1022,21 +994,10 @@
               type="button"
               class="btn btn-ghost btn-sm text-sm font-normal"
               aria-label="Clear outcomes filter"
-              disabled={draftFilterEmpty}
-              onclick={clearDraftOutcomes}
+              disabled={activeFilterCount === 0}
+              onclick={() => clearCompareFilters(close)}
             >
               Clear
-            </button>
-            <button
-              type="button"
-              class="btn btn-ghost btn-sm text-sm font-normal text-primary"
-              disabled={draftFilterUnchanged}
-              onclick={() => {
-                applyDraftOutcomes()
-                close()
-              }}
-            >
-              Apply
             </button>
           {/snippet}
 
@@ -1045,8 +1006,8 @@
               {#each OUTCOME_OPTIONS as option (option.id)}
                 <FilterOption
                   label={`Outcome ${option.label} [${outcomeCounts[option.id]}]`}
-                  selected={draftOutcomes.has(option.id)}
-                  onclick={() => toggleDraftOutcome(option.id)}
+                  selected={selectedOutcomes.has(option.id)}
+                  onclick={() => toggleOutcomeFilter(option.id)}
                 >
                   <span>{option.label}</span>
                   <span class="tabular-nums text-subtle">
@@ -1104,8 +1065,8 @@
                         <FilterOption
                           label={`Failing tool ${facet.name} [${facet.caseCount}]`}
                           title={formatToolErrorFacetTitle(facet)}
-                          selected={draftToolKeys.has(toolKey)}
-                          onclick={() => toggleDraftTool(toolKey)}
+                          selected={selectedToolKeys.has(toolKey)}
+                          onclick={() => toggleToolFilter(toolKey)}
                         >
                           <EvalStepIcon
                             kind={facet.kind}
@@ -1136,8 +1097,8 @@
                     <FilterOption
                       label={`Failing tool ${facet.name} [${facet.caseCount}]`}
                       title={formatToolErrorFacetTitle(facet)}
-                      selected={draftToolKeys.has(toolKey)}
-                      onclick={() => toggleDraftTool(toolKey)}
+                      selected={selectedToolKeys.has(toolKey)}
+                      onclick={() => toggleToolFilter(toolKey)}
                     >
                       <EvalStepIcon
                         kind={facet.kind}
@@ -1178,8 +1139,8 @@
                         <FilterOption
                           label={`Error pattern ${facet.displayPattern} [${facet.caseCount}]`}
                           title={formatErrorPatternFacetTitle(facet)}
-                          selected={draftPatternKeys.has(facet.patternKey)}
-                          onclick={() => toggleDraftPattern(facet.patternKey)}
+                          selected={selectedPatternKeys.has(facet.patternKey)}
+                          onclick={() => togglePatternFilter(facet.patternKey)}
                         >
                           <span class="filter-dot bg-error" aria-hidden="true"
                           ></span>
@@ -1208,8 +1169,8 @@
                     <FilterOption
                       label={`Error pattern ${facet.displayPattern} [${facet.caseCount}]`}
                       title={formatErrorPatternFacetTitle(facet)}
-                      selected={draftPatternKeys.has(facet.patternKey)}
-                      onclick={() => toggleDraftPattern(facet.patternKey)}
+                      selected={selectedPatternKeys.has(facet.patternKey)}
+                      onclick={() => togglePatternFilter(facet.patternKey)}
                     >
                       <span class="filter-dot bg-error" aria-hidden="true"
                       ></span>
@@ -1328,10 +1289,11 @@
   {:else}
     <ResizableTable
       columns={resizableColumns}
-      storageKey="eval-compare-tree:widths:v10"
+      storageKey="eval-compare-tree:widths:v12"
       caption="Evaluation run comparison"
       pinnedCount={1}
       fillColumn="case"
+      constrainToViewport
       selectable
       tableRole="treegrid"
     >
@@ -1371,20 +1333,52 @@
                   : 'descending'
                 : 'none'}
             >
-              <TableSortButton
-                label={col.label}
-                align={col.numeric ? 'right' : 'left'}
-                inlineDirection
-                direction={effectiveSort.key === col.id
-                  ? effectiveSort.direction
-                  : undefined}
-                onclick={() => toggleSort(col.id)}
-              >
-                <TableColumnHeading
+              {#if col.helpText}
+                <div class="eval-compare-tree__th-help-group">
+                  <TableSortButton
+                    label={col.label}
+                    align={col.numeric ? 'right' : 'left'}
+                    inlineDirection
+                    direction={effectiveSort.key === col.id
+                      ? effectiveSort.direction
+                      : undefined}
+                    onclick={() => toggleSort(col.id)}
+                  >
+                    <TableColumnHeading
+                      label={col.label}
+                      align={col.numeric ? 'right' : 'left'}
+                    />
+                  </TableSortButton>
+                  <button
+                    type="button"
+                    class="eval-compare-tree__th-help-btn"
+                    aria-label={`Explain ${col.label}`}
+                    use:floatingTooltip={col.helpText}
+                  >
+                    <HugeiconsIcon
+                      icon={HelpCircleIcon}
+                      size={12}
+                      strokeWidth={1.6}
+                      aria-hidden="true"
+                    />
+                  </button>
+                </div>
+              {:else}
+                <TableSortButton
                   label={col.label}
                   align={col.numeric ? 'right' : 'left'}
-                />
-              </TableSortButton>
+                  inlineDirection
+                  direction={effectiveSort.key === col.id
+                    ? effectiveSort.direction
+                    : undefined}
+                  onclick={() => toggleSort(col.id)}
+                >
+                  <TableColumnHeading
+                    label={col.label}
+                    align={col.numeric ? 'right' : 'left'}
+                  />
+                </TableSortButton>
+              {/if}
             </th>
           {/each}
         </tr>
@@ -1510,6 +1504,22 @@
                       (row.kind === 'run' && row.hasError)
                   )}
                 </td>
+              {:else if col.kind === 'passPowK'}
+                <td class="table-cell truncate text-right tabular-nums">
+                  {@render renderGraderContent(
+                    row.passPowKCell,
+                    row.depth > 0,
+                    false
+                  )}
+                </td>
+              {:else if col.kind === 'passAt1'}
+                <td class="table-cell truncate text-right tabular-nums">
+                  {@render renderGraderContent(
+                    row.passAt1Cell,
+                    row.depth > 0,
+                    false
+                  )}
+                </td>
               {:else if col.kind === 'steps'}
                 <td class="table-cell text-left tabular-nums">
                   {#if row.stepsBar}
@@ -1618,6 +1628,20 @@
                   false
                 )}
               </td>
+            {:else if col.kind === 'passPowK'}
+              <td
+                class="table-cell truncate text-right tabular-nums"
+                title={totals.passPowKText || undefined}
+              >
+                {totals.passPowKText}
+              </td>
+            {:else if col.kind === 'passAt1'}
+              <td
+                class="table-cell truncate text-right tabular-nums"
+                title={totals.passAt1Text || undefined}
+              >
+                {totals.passAt1Text}
+              </td>
             {:else if col.kind === 'steps'}
               <td class="table-cell"></td>
             {:else if col.kind === 'duration'}
@@ -1665,8 +1689,48 @@
     @apply flex h-full min-h-0 min-w-0 flex-1 flex-col overflow-hidden bg-base-100;
   }
 
+  .eval-compare-tree__exit-pill {
+    @apply inline-flex h-6 shrink-0 cursor-pointer items-center gap-1 rounded-md border-0 px-2 text-xs font-normal whitespace-nowrap transition-colors;
+    background-color: color-mix(
+      in oklab,
+      var(--color-base-content) 7%,
+      transparent
+    );
+    color: var(--color-subtle);
+  }
+
+  .eval-compare-tree__exit-pill:hover,
+  .eval-compare-tree__exit-pill:focus-visible {
+    background-color: color-mix(
+      in oklab,
+      var(--color-base-content) 12%,
+      transparent
+    );
+    color: var(--color-base-content);
+  }
+
   .eval-compare-tree :global(.table-cell) {
     padding-inline: 0.5rem;
+  }
+
+  .eval-compare-tree__th-help-group {
+    @apply flex min-w-0 items-center justify-end gap-0.5;
+  }
+
+  .eval-compare-tree__th-help-group :global(.table-sort) {
+    width: auto;
+    flex: 0 1 auto;
+  }
+
+  .eval-compare-tree__th-help-btn {
+    @apply inline-flex size-5 shrink-0 cursor-help items-center justify-center rounded transition-colors;
+    color: var(--color-subtle);
+  }
+
+  .eval-compare-tree__th-help-btn:hover,
+  .eval-compare-tree__th-help-btn:focus-visible {
+    background: var(--item-hover-bg);
+    color: var(--color-base-content);
   }
 
   .eval-compare-tree__empty {

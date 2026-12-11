@@ -18,6 +18,7 @@ import {
   compareEvalRuns,
   costColumnHeaderLabel,
   evalCardBadgeText,
+  evalCardBadgeTitle,
   evalCardDatasetLine,
   evalCardDot,
   evalHeaderSubmeta,
@@ -203,7 +204,8 @@ describe('eval-format pure presentation helpers', () => {
       hasPassRule: true,
     })
     expect(evalCardDot(allPass)).toBe('pass')
-    expect(evalCardBadgeText(allPass)).toBe('[20/20 pass]')
+    expect(evalCardBadgeText(allPass)).toBe('[100% · 20/20]')
+    expect(evalCardBadgeTitle(allPass)).toBeUndefined()
 
     const mixedRepeats = makeSummary({
       caseCount: 5,
@@ -213,7 +215,8 @@ describe('eval-format pure presentation helpers', () => {
       hasPassRule: true,
     })
     expect(evalCardDot(mixedRepeats)).toBe('fail')
-    expect(evalCardBadgeText(mixedRepeats)).toBe('[2/5 pass · ×3]')
+    expect(evalCardBadgeText(mixedRepeats)).toBe('[40% · 2/5]')
+    expect(evalCardBadgeTitle(mixedRepeats)).toBe('2/5 passed · 3 repeats')
 
     const zeroPass = makeSummary({
       caseCount: 5,
@@ -222,7 +225,7 @@ describe('eval-format pure presentation helpers', () => {
       hasPassRule: true,
     })
     expect(evalCardDot(zeroPass)).toBe('fail')
-    expect(evalCardBadgeText(zeroPass)).toBe('[0/5 pass]')
+    expect(evalCardBadgeText(zeroPass)).toBe('[0% · 0/5]')
 
     const crashedUnscored = makeSummary({
       caseCount: 5,
@@ -256,7 +259,8 @@ describe('eval-format pure presentation helpers', () => {
       primaryMetric: null,
     })
     expect(evalCardDot(plannedRepeated)).toBe('none')
-    expect(evalCardBadgeText(plannedRepeated)).toBe('[5 cases ×3]')
+    expect(evalCardBadgeText(plannedRepeated)).toBe('[5 cases]')
+    expect(evalCardBadgeTitle(plannedRepeated)).toBe('5 cases · 3 repeats')
   })
 
   it('formats Dataset lines, header submeta, tokens, and currencies without inventing fields', () => {
@@ -311,6 +315,36 @@ describe('eval-format pure presentation helpers', () => {
         })
       )
     ).toBe('orca-bench-rca · gpt-5')
+    expect(
+      evalHeaderSubmeta(
+        makeSummary({
+          dataset: 'tasks',
+          model: 'gpt-5.4-nano',
+          agent: 'o11y-bench',
+          repeatCount: 3,
+        })
+      )
+    ).toBe('tasks · gpt-5.4-nano · o11y-bench · 3 repeats')
+    expect(
+      evalHeaderSubmeta(
+        makeSummary({
+          dataset: 'tasks',
+          model: 'gpt-5.4-nano',
+          agent: 'o11y-bench',
+          repeatScope: 'partial',
+        })
+      )
+    ).toBe('tasks · gpt-5.4-nano · o11y-bench · partial repeats')
+    expect(
+      evalCardDatasetLine(
+        makeSummary({
+          dataset: 'tasks',
+          model: 'gpt-5.4-nano',
+          agent: 'o11y-bench',
+          repeatCount: 3,
+        })
+      )
+    ).toBe('tasks · gpt-5.4-nano · o11y-bench')
 
     expect(formatEvalTokens(null)).toBe('')
     expect(formatEvalTokens(420n)).toBe('420')
@@ -820,8 +854,8 @@ describe('eval-tree unified outline tree calculations', () => {
     ])
     expect(catalog.find(c => c.id === 'steps')).toMatchObject({
       numeric: false,
-      minWidth: 96,
-      defaultWidth: 112,
+      minWidth: 112,
+      defaultWidth: 136,
     })
 
     // Expanded step rows keep atomic step traceRef only, never inheriting run/result traceIDs.

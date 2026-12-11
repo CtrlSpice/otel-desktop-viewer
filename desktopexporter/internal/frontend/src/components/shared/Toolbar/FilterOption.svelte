@@ -7,6 +7,7 @@
     selected,
     disabled = false,
     label,
+    description,
     title,
     class: className = '',
     onclick,
@@ -15,17 +16,20 @@
     selected: boolean
     disabled?: boolean
     label?: string
+    description?: string
     title?: string
     class?: string
     onclick: () => void
     children: Snippet
   } = $props()
+  const descriptionID = $props.id()
 </script>
 
 <button
   type="button"
   class="filter-option item-state {className}"
   aria-label={label}
+  aria-describedby={description ? descriptionID : undefined}
   aria-pressed={selected}
   {disabled}
   {title}
@@ -42,3 +46,6 @@
     <HugeiconsIcon icon={Tick02Icon} size={16} strokeWidth={1.5} />
   </span>
 </button>
+{#if description}
+  <span id={descriptionID} class="sr-only">{description}</span>
+{/if}

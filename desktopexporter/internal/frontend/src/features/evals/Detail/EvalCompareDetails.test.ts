@@ -1208,45 +1208,40 @@ describe('EvalCompareDetails', () => {
         .closest<HTMLElement>('[data-detail-section="steps"]')!
       expect(stepsSection).toBeVisible()
 
-      // Cost is null everywhere, so the metric toggle is completely hidden and zero swatch legends exist.
+      // Cost is null everywhere, so the in-axis metric renders as plain text without a dropdown trigger and zero swatch legends exist.
       expect(
-        within(stepsSection).queryByRole('group', { name: 'Step chart metric' })
+        within(stepsSection).queryByRole('button', { name: /Tokens/ })
       ).toBeNull()
+      expect(within(stepsSection).getByText('Tokens')).toBeVisible()
       expect(within(stepsSection).queryByText('Input')).toBeNull()
       expect(within(stepsSection).queryByText('Output')).toBeNull()
 
-      // All compared runs' bars render simultaneously as unified-border two-layer capsules in their run colours.
+      // All compared runs render crisp continuous trajectories (or solo dots) in their run colours with zero area fills.
       expect(stepsSection.querySelectorAll('.lc-area')).toHaveLength(0)
-      expect(stepsSection.querySelectorAll('.chart-svg circle')).toHaveLength(0)
-      const baseBar1 = stepsSection.querySelector(
-        '[data-step-bar="run-base:b-m1"]'
-      ) as SVGGElement
-      const targetBar1 = stepsSection.querySelector(
-        '[data-step-bar="run-target:t-m1"]'
-      ) as SVGGElement
-      const targetBar2 = stepsSection.querySelector(
-        '[data-step-bar="run-target:t-m2"]'
-      ) as SVGGElement
-      expect(baseBar1).not.toBeNull()
-      expect(targetBar1).not.toBeNull()
-      expect(targetBar2).not.toBeNull()
-      expect(baseBar1.getAttribute('style')).toContain('#68a5d5')
-      expect(targetBar1.getAttribute('style')).toContain('#bcd943')
-      expect(baseBar1.querySelector('clipPath')).toBeNull()
-      expect(baseBar1.querySelector('rect.histogram-bar__fill')).not.toBeNull()
+      expect(stepsSection.querySelectorAll('.eval-step-area')).toHaveLength(0)
       expect(
-        targetBar1.querySelector('rect.histogram-bar__fill')
-      ).not.toBeNull()
-      expect(
-        baseBar1.querySelectorAll('rect.histogram-bar__liner')
+        stepsSection.querySelectorAll('rect.histogram-bar__fill')
       ).toHaveLength(0)
+      const targetLine = stepsSection.querySelector(
+        'path.eval-step-line[data-step-series="case-1:run-target"]'
+      ) as SVGPathElement
+      expect(targetLine).not.toBeNull()
+      expect(targetLine.getAttribute('stroke')).toBe('#bcd943')
+      expect(targetLine.getAttribute('fill')).toBe('none')
+
+      const baseSoloDot = stepsSection.querySelector(
+        '[data-step-bar="run-base:b-m1"]'
+      ) as SVGCircleElement
+      expect(baseSoloDot).not.toBeNull()
+      expect(baseSoloDot.tagName.toLowerCase()).toBe('circle')
+      expect(baseSoloDot.getAttribute('style')).toContain('#68a5d5')
 
       expect(
         within(stepsSection).queryByRole('list', { name: 'Compared runs' })
       ).toBeNull()
       expect(stepsSection.querySelector('.eval-step-chart__top-cue')).toBeNull()
 
-      // Clicking Step 2 bar selects Step 2 (2 / 2 steps) while keeping ALL runs' bars visible.
+      // Clicking Step 2 selects Step 2 (2 / 2 steps) while keeping ALL runs' series visible.
       const plotRoot = stepsSection.querySelector('.lc-root-container')!
       expect(plotRoot).not.toBeNull()
       await fireEvent.click(plotRoot, { clientX: 290, clientY: 64 })
@@ -1262,13 +1257,13 @@ describe('EvalCompareDetails', () => {
         expect(stepRow).toHaveTextContent('deepseek')
         expect(
           stepsSection.querySelector('[data-step-bar="run-target:t-m2"]')
-        ).toHaveClass('histogram-bar--pinned')
+        ).toHaveClass('eval-step-dot--pinned')
       })
       expect(
         stepsSection.querySelector('[data-step-bar="run-base:b-m1"]')
       ).not.toBeNull()
 
-      // Clicking Step 1 bar selects Step 1 across both runs while keeping all bars visible.
+      // Clicking Step 1 near the top (y=36) snaps to base run (higher or preferred); clicking Step 1 selects Step 1 across both runs.
       await fireEvent.click(plotRoot, { clientX: 60, clientY: 64 })
       await waitFor(() => {
         const pager = within(stepsSection).getByRole('group', {
@@ -1286,7 +1281,9 @@ describe('EvalCompareDetails', () => {
         )
         expect(within(stepRow).getByText('deepseek:')).toHaveClass('sr-only')
         expect(
-          stepsSection.querySelector('[data-step-bar="run-target:t-m2"]')
+          stepsSection.querySelector(
+            'path.eval-step-line[data-step-series="case-1:run-target"]'
+          )
         ).not.toBeNull()
       })
     } finally {
@@ -1360,19 +1357,22 @@ describe('EvalCompareDetails', () => {
       const stepsSection = screen
         .getByText('Steps')
         .closest<HTMLElement>('[data-detail-section="steps"]')!
-      // Passing bar keeps its run colour; failed bar paints var(--color-error) directly without overlay pills.
-      const baseBar = stepsSection.querySelector(
+      // Passing point keeps its run colour; failed step paints a red error dot directly.
+      const baseDot = stepsSection.querySelector(
         '[data-step-bar="run-base:b-m1"]'
       )!
-      expect(baseBar.getAttribute('data-step-bar-error')).toBeNull()
-      expect(baseBar.getAttribute('style')).toContain('#68a5d5')
+      expect(baseDot.tagName.toLowerCase()).toBe('circle')
+      expect(baseDot.getAttribute('data-step-bar-error')).toBeNull()
+      expect(baseDot.getAttribute('style')).toContain('#68a5d5')
 
-      const failedBar = stepsSection.querySelector(
+      const failedDot = stepsSection.querySelector(
         '[data-step-bar="run-target:t-m1"]'
       )!
-      expect(failedBar.getAttribute('data-step-bar-error')).toBe('true')
-      expect(failedBar.getAttribute('style')).toContain(
-        '--histogram-bar-color: var(--color-error)'
+      expect(failedDot.tagName.toLowerCase()).toBe('circle')
+      expect(failedDot).toHaveClass('eval-step-error-dot')
+      expect(failedDot.getAttribute('data-step-bar-error')).toBe('true')
+      expect(failedDot.getAttribute('style')).toContain(
+        '--step-dot-color: var(--color-error)'
       )
       expect(
         stepsSection.querySelectorAll('rect.eval-step-bar__error-pill')

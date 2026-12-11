@@ -33,20 +33,25 @@ export function evalCardDot(run: EvalRunSummary): EvalSemanticDot {
   return 'none'
 }
 
-export function evalCardBadgeText(run: EvalRunSummary): string {
-  const repeatSuffix =
+export function evalCardBadgeTitle(run: EvalRunSummary): string | undefined {
+  const repeatText =
     run.repeatScope === 'partial'
-      ? ' · partial'
+      ? 'partial repeats'
       : run.repeatCount !== null && run.repeatCount > 1
-        ? ` · ×${run.repeatCount}`
+        ? `${run.repeatCount} repeats`
         : ''
-  const countRepeats =
-    run.repeatScope === 'partial'
-      ? ' · partial'
-      : run.repeatCount !== null && run.repeatCount > 1
-        ? ` ×${run.repeatCount}`
-        : ''
+  if (!repeatText) return undefined
+  if (run.hasPassRule && run.caseCount > 0) {
+    return `${run.passedCount}/${run.caseCount} passed · ${repeatText}`
+  }
+  if (run.caseCount > 0) {
+    const noun = run.caseCount === 1 ? 'case' : 'cases'
+    return `${run.caseCount} ${noun} · ${repeatText}`
+  }
+  return repeatText
+}
 
+export function evalCardBadgeText(run: EvalRunSummary): string {
   if (
     run.hasPassRule &&
     run.caseCount === 0 &&
@@ -60,7 +65,8 @@ export function evalCardBadgeText(run: EvalRunSummary): string {
 
   if (run.hasPassRule) {
     if (run.caseCount > 0) {
-      return `[${run.passedCount}/${run.caseCount} pass${repeatSuffix}]`
+      const pct = Math.round((run.passedCount / run.caseCount) * 100)
+      return `[${pct}% · ${run.passedCount}/${run.caseCount}]`
     }
     return `[${run.passedCount > 0 ? 'Pass' : 'Fail'}]`
   }
@@ -73,12 +79,12 @@ export function evalCardBadgeText(run: EvalRunSummary): string {
   ) {
     const score = formatEvalScore(run.primaryMetric.meanScore)
     if (run.caseCount > 0) {
-      return `[${score} ${run.primaryMetric.name} | ${run.caseCount} ${noun}${countRepeats}]`
+      return `[${score} ${run.primaryMetric.name} | ${run.caseCount} ${noun}]`
     }
     return `[${score} ${run.primaryMetric.name}]`
   }
 
-  return `[${run.caseCount} ${noun}${countRepeats}]`
+  return `[${run.caseCount} ${noun}]`
 }
 
 function runSubmetaLine(
@@ -265,7 +271,15 @@ export function formatCompareRunTitle(
 }
 
 export function evalHeaderSubmeta(run: EvalRunSummary): string {
-  return runSubmetaLine(run)
+  const base = runSubmetaLine(run)
+  const repeatText =
+    run.repeatScope === 'partial'
+      ? 'partial repeats'
+      : run.repeatCount !== null && run.repeatCount > 1
+        ? `${run.repeatCount} repeats`
+        : ''
+  if (base && repeatText) return `${base} · ${repeatText}`
+  return base || repeatText
 }
 
 function runEffectiveTime(run: EvalRunSummary): bigint {
@@ -376,6 +390,25 @@ export function formatEvalCompactDuration(nanoseconds: bigint): string {
   return `${sign}${abs.toString()} ns`
 }
 
+function formatCompactScaled(scaled: number, maxDecimals: number): string {
+  const factor = 10 ** maxDecimals
+  const rounded = Math.round(scaled * factor) / factor
+  return Number.isInteger(rounded) ? rounded.toFixed(0) : String(rounded)
+}
+
+export function formatEvalCompactTokens(value: number): string {
+  if (!Number.isFinite(value)) return ''
+  if (value === 0) return '0'
+  const abs = Math.abs(value)
+  if (abs < 1_000) {
+    return String(Math.round(value))
+  }
+  if (abs < 1_000_000) {
+    return `${formatCompactScaled(value / 1_000, 1)}k`
+  }
+  return `${formatCompactScaled(value / 1_000_000, 2)}M`
+}
+
 export function formatEvalTokens(tokens: bigint | null): string {
   if (tokens === null) return ''
   if (tokens < 1_000n) return tokens.toString()
@@ -432,4 +465,17 @@ export function formatEvalCost(
     return curr ? `${num} ${curr}` : num
   }
   return num
+}
+
+export type EvalMetricKey = 'passPowK' | 'passAt1' | 'passAtK'
+
+export const EVAL_METRIC_HELP: Readonly<Record<EvalMetricKey, string>> = {
+  passPowK: 'Tasks that passed every repeat (all k tries in a row).',
+  passAt1: 'Average share of individual tries that passed.',
+  passAtK: 'Tasks that passed at least one repeat (best of k tries).',
+}
+
+export function formatEvalPercent(ratio: number | null): string {
+  if (ratio === null || !Number.isFinite(ratio)) return ''
+  return `${(ratio * 100).toFixed(1)}%`
 }

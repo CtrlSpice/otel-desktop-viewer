@@ -8,6 +8,7 @@
     readonly resultID?: string | null
     readonly groupKey: string
     readonly name: string
+    readonly trialLabel?: string | null
     readonly modelLabel: string | null
     readonly isBase: boolean
     readonly color: string
@@ -57,8 +58,6 @@
     isPresentAttributeValue,
   } from './eval-details'
   import {
-    EVAL_STEP_CHART_METRICS,
-    EVAL_STEP_CHART_METRIC_LABELS,
     buildEvalStepChartModel,
     type EvalStepChartMetric,
   } from './eval-step-chart'
@@ -840,9 +839,7 @@
       : 0
   )
 
-  let hasHeaderAction = $derived(
-    activeFailedIndices.length > 0 || chartModel.showMetricToggle
-  )
+  let hasHeaderAction = $derived(activeFailedIndices.length > 0)
 
   let activeStepFailed = $derived(
     activeStep ? isEvalStepFailed(activeStep) : false
@@ -1203,22 +1200,6 @@
       noun="error"
     />
   {/if}
-  {#if chartModel.showMetricToggle}
-    <div class="steps-filter-tabs" role="group" aria-label="Step chart metric">
-      {#each EVAL_STEP_CHART_METRICS as metric (metric)}
-        <button
-          type="button"
-          class="steps-filter-tab"
-          aria-pressed={chartModel.metric === metric}
-          onclick={() => {
-            userMetric = metric
-          }}
-        >
-          {EVAL_STEP_CHART_METRIC_LABELS[metric]}
-        </button>
-      {/each}
-    </div>
-  {/if}
 {/snippet}
 
 {#snippet compareMetricCard(
@@ -1257,6 +1238,11 @@
                       ? ' (base)'
                       : ''}:{' '}
                   </span>
+                  {#if mRow.entry.group.trialLabel}
+                    <span class="shrink-0 text-xs text-subtle tabular-nums">
+                      {mRow.entry.group.trialLabel}
+                    </span>
+                  {/if}
                   <span class="min-w-0 tabular-nums text-sm text-base-content">
                     {mRow.text}
                   </span>
@@ -1305,6 +1291,7 @@
               {#each field.items as item (item.id)}
                 <CompareStepTintedCard
                   runName={item.entry.group.name}
+                  trialLabel={item.entry.group.trialLabel}
                   isBase={item.entry.group.isBase}
                   color={item.entry.group.color}
                   fieldName={field.key}
@@ -1338,25 +1325,14 @@
         activeGroupKey={activeGroup?.groupKey ?? null}
         activeStepIndex={activeIndex}
         {matchedStepIDs}
-        {resetKey}
+        onChangeMetric={next => {
+          userMetric = next
+        }}
         onSelectStep={selectStepInGroup}
       />
     {/if}
 
     {#if isCompareMode && activeIndex !== null && presentRunSteps.length > 0}
-      <div class="flex items-center justify-center pt-1 pb-0.5">
-        <DetailNav
-          index={activeIndex}
-          total={Math.max(maxCompareSteps, maxLoadedCompareSteps)}
-          label="step"
-          onFirst={() => selectCompareSlot(0)}
-          onPrev={() => stepBy(-1)}
-          onNext={() => stepBy(1)}
-          onLast={() =>
-            selectCompareSlot(Math.max(0, maxLoadedCompareSteps - 1))}
-        />
-      </div>
-
       <div
         class="step-fields-wrap"
         style:min-height={minFieldsHeightPx > 0
@@ -1445,6 +1421,13 @@
                                   ? ' (base)'
                                   : ''}:{' '}
                               </span>
+                              {#if entry.group.trialLabel}
+                                <span
+                                  class="shrink-0 text-xs text-subtle tabular-nums"
+                                >
+                                  {entry.group.trialLabel}
+                                </span>
+                              {/if}
                               <span
                                 class="inline-flex min-w-0 items-center gap-1.5 text-sm text-base-content"
                               >
@@ -1510,6 +1493,7 @@
                         {#each compareErroredSteps as errItem (errItem.id)}
                           <CompareStepTintedCard
                             runName={errItem.entry.group.name}
+                            trialLabel={errItem.entry.group.trialLabel}
                             isBase={errItem.entry.group.isBase}
                             color={errItem.entry.group.color}
                             fieldName="error_message"
@@ -1584,6 +1568,13 @@
                                   ? ' (base)'
                                   : ''}:{' '}
                               </span>
+                              {#if stItem.entry.group.trialLabel}
+                                <span
+                                  class="shrink-0 text-xs text-subtle tabular-nums"
+                                >
+                                  {stItem.entry.group.trialLabel}
+                                </span>
+                              {/if}
                               <span class="min-w-0 text-sm text-base-content">
                                 {stItem.label}
                               </span>
@@ -1620,6 +1611,19 @@
           </tbody>
         </table>
       </div>
+
+      <div class="eval-steps-bubble__pager">
+        <DetailNav
+          index={activeIndex}
+          total={Math.max(maxCompareSteps, maxLoadedCompareSteps)}
+          label="step"
+          onFirst={() => selectCompareSlot(0)}
+          onPrev={() => stepBy(-1)}
+          onNext={() => stepBy(1)}
+          onLast={() =>
+            selectCompareSlot(Math.max(0, maxLoadedCompareSteps - 1))}
+        />
+      </div>
     {:else if activeGroup && activeStep && activeIndex !== null}
       {@const activeDisplayCount = Math.max(
         activeGroup.stepCount,
@@ -1627,25 +1631,6 @@
       )}
       {@const activeKind = activeStep.kind?.trim()}
       {@const activeName = stepDisplayName(activeStep)}
-
-      <div class="flex items-center justify-center pt-1 pb-0.5">
-        <DetailNav
-          index={activeIndex}
-          total={Math.max(
-            activeDisplayCount - (activeGroup.stepOffset ?? 0),
-            activeGroup.steps.length
-          )}
-          label="step"
-          onFirst={() => selectStepInGroup(activeGroup.groupKey, 0)}
-          onPrev={() => stepBy(-1)}
-          onNext={() => stepBy(1)}
-          onLast={() =>
-            selectStepInGroup(
-              activeGroup.groupKey,
-              Math.max(0, activeGroup.steps.length - 1)
-            )}
-        />
-      </div>
 
       <div
         class="step-fields-wrap"
@@ -1772,6 +1757,25 @@
           </tbody>
         </table>
       </div>
+
+      <div class="eval-steps-bubble__pager">
+        <DetailNav
+          index={activeIndex}
+          total={Math.max(
+            activeDisplayCount - (activeGroup.stepOffset ?? 0),
+            activeGroup.steps.length
+          )}
+          label="step"
+          onFirst={() => selectStepInGroup(activeGroup.groupKey, 0)}
+          onPrev={() => stepBy(-1)}
+          onNext={() => stepBy(1)}
+          onLast={() =>
+            selectStepInGroup(
+              activeGroup.groupKey,
+              Math.max(0, activeGroup.steps.length - 1)
+            )}
+        />
+      </div>
     {/if}
   </div>
 </DetailBubble>
@@ -1809,33 +1813,21 @@
       width: 1.5rem;
       height: 1.75rem;
     }
-
-    .steps-filter-tab {
-      padding-inline: 0.3125rem;
-    }
   }
 
-  .steps-filter-tabs {
-    @apply inline-flex items-center gap-0.5;
-  }
-
-  .steps-filter-tab {
-    @apply inline-flex h-6 min-h-6 cursor-pointer items-center justify-center rounded-md border-0 bg-transparent px-1.5 text-xs font-normal tabular-nums whitespace-nowrap;
-    color: var(--color-subtle);
-  }
-
-  .steps-filter-tab:hover {
-    background: var(--item-hover-bg);
-    color: var(--color-base-content);
-  }
-
-  .steps-filter-tab[aria-pressed='true'] {
-    background: var(--color-highlight-med);
-    color: var(--color-base-content);
+  :global([data-detail-section='steps']) :global(.detail-bubble__content) {
+    padding-bottom: 0;
   }
 
   .eval-steps-body {
-    @apply flex min-w-0 flex-col gap-1 pb-1;
+    @apply flex min-w-0 flex-col gap-1 pb-0;
+  }
+
+  .eval-steps-bubble__pager {
+    @apply sticky bottom-0 z-[2] mt-1 flex shrink-0 items-center justify-center py-1.5;
+    background-color: var(--color-base-100);
+    border-top: 1px solid
+      color-mix(in srgb, var(--color-muted) 20%, transparent);
   }
 
   .step-fields-wrap {
@@ -1843,7 +1835,7 @@
   }
 
   .detail-property {
-    scroll-margin-block: 3rem 0.5rem;
+    scroll-margin-block: 3rem 3rem;
   }
 
   .detail-property__cell {

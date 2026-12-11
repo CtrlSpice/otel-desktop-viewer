@@ -602,8 +602,8 @@ export function buildEvalColumnCatalog(
     pickerLabel: 'Steps',
     group: 'run fields',
     numeric: false,
-    minWidth: 96,
-    defaultWidth: 112,
+    minWidth: 112,
+    defaultWidth: 136,
     count: stepsCount,
   }
 
