@@ -800,90 +800,26 @@ func streamHarborJob(
 			relWithinJob = strings.TrimPrefix(relDir, job.relDir+"/")
 		}
 		tEntries := plan.dirFiles[relDir]
-		obs := modTimeNanos(plan.dirModTimes[relDir])
-
-		var cfgVal, resVal, trajVal Value
-		var probeErr error
-		if tEntries["config.json"] {
-			val, info, _, _, rErr := tracker.readJSON(filepath.Join(fullDir, "config.json"))
-			if rErr != nil {
-				probeErr = rErr
-			} else {
-				cfgVal = val
-				if ts := modTimeNanos(info.ModTime()); ts > obs {
-					obs = ts
-				}
-			}
+		dirName := path.Base(relDir)
+		trial, _, _, tErr := loadHarborTrialFilesBounded(ctx, fullDir, relWithinJob, dirName, tEntries, plan.dirModTimes[relDir], tracker)
+		if tErr != nil {
+			return tErr
 		}
-		if probeErr == nil && tEntries["result.json"] {
-			val, info, _, _, rErr := tracker.readJSON(filepath.Join(fullDir, "result.json"))
-			if rErr != nil {
-				probeErr = rErr
-			} else {
-				resVal = val
-				if ts := modTimeNanos(info.ModTime()); ts > obs {
-					obs = ts
-				}
-			}
-		}
-
-		if probeErr != nil {
-			if errors.Is(probeErr, errHarborBudgetExceeded) {
-				return probeErr
-			}
+		obs := trial.ObservedNanos
+		if trial.RowDecodeError != nil {
 			failedProbes = append(failedProbes, trialProbe{
 				relDir:       relDir,
 				relWithinJob: relWithinJob,
 				obs:          obs,
 				origIdx:      idx,
-				probeErr:     probeErr,
+				probeErr:     trial.RowDecodeError,
 			})
 			continue
 		}
 
-		agent, model := extractHarborAgentModel(resVal, cfgVal, Unrecorded())
-		hasExplicitTaskName := OptString(resVal.Field("task_name", "task_id", "problem_id")) != nil ||
-			OptString(cfgVal.Field("task_name", "task_id", "problem_id")) != nil
-		hasExplicitInput := firstRecorded(
-			resVal.NonNullField("instruction", "prompt", "input", "task_instruction"),
-			cfgVal.NonNullField("instruction", "prompt", "input", "task_instruction"),
-		).IsRecorded()
-		if agent == "" || model == "" || evaluation == "" || !hasExplicitInput || !hasExplicitTaskName {
-			for _, trajCandidate := range []string{"trajectory.json", "agent/trajectory.json", "trajectories/trajectory.json"} {
-				if tEntries[trajCandidate] {
-					val, info, _, _, rErr := tracker.readJSON(filepath.Join(fullDir, filepath.FromSlash(trajCandidate)))
-					if rErr != nil {
-						if errors.Is(rErr, errHarborBudgetExceeded) {
-							return rErr
-						}
-						if agent == "" && model == "" {
-							probeErr = rErr
-						}
-					} else {
-						trajVal = val
-						if ts := modTimeNanos(info.ModTime()); ts > obs {
-							obs = ts
-						}
-					}
-					break
-				}
-			}
-			if probeErr != nil {
-				failedProbes = append(failedProbes, trialProbe{
-					relDir:       relDir,
-					relWithinJob: relWithinJob,
-					obs:          obs,
-					origIdx:      idx,
-					probeErr:     probeErr,
-				})
-				continue
-			}
-			if agent == "" || model == "" {
-				agent, model = extractHarborAgentModel(resVal, cfgVal, trajVal)
-			}
-		}
+		agent, model := extractHarborAgentModel(trial.Result, trial.Config, trial.Trajectory)
 		if evaluation == "" {
-			for _, src := range []Value{cfgVal, resVal, trajVal.Field("extra", "metadata")} {
+			for _, src := range []Value{trial.Config, trial.Result, trial.Trajectory.Field("extra", "metadata")} {
 				if ds := extractDatasetName(src); ds != "" {
 					evaluation = ds
 					break
@@ -897,18 +833,17 @@ func streamHarborJob(
 		if model == "" {
 			model = jobDefaultModel
 		}
-		dirName := path.Base(relDir)
-		caseInput, hasExp := extractHarborCaseInput(resVal, cfgVal, trajVal, dirName)
+		caseInput, hasExp := extractHarborCaseInput(trial.Result, trial.Config, trial.Trajectory, dirName)
 		caseRec := &harborCaseRecord{
 			caseInput:        caseInput,
-			taskChecksum:     derefTrim(OptString(resVal.Field("task_checksum"))),
+			taskChecksum:     derefTrim(OptString(trial.Result.Field("task_checksum"))),
 			hasExplicitInput: hasExp,
 			sortKey:          harborTrialSortKey(relWithinJob, dirName),
 			origIdx:          idx,
 		}
 		caseRecords = append(caseRecords, caseRec)
 
-		start, end, _ := extractHarborTiming(resVal)
+		start, end, _ := extractHarborTiming(trial.Result)
 		key := harborGroupKey{agent: agent, model: model}
 		if _, exists := grouped[key]; !exists {
 			groupOrder = append(groupOrder, key)
@@ -1064,13 +999,11 @@ func streamHarborJob(
 				chunkResults = append(chunkResults, ResultInput{Ordinal: &ord, RowError: trial.RowDecodeError})
 				continue
 			}
-			res := mapHarborTrial(trial, uint64(idx))
+			var res ResultInput
 			if tp.caseRec != nil && tp.caseRec.reconciled {
-				res.Case.SourceCaseID = tp.caseRec.caseInput.SourceCaseID
-				res.Case.Name = tp.caseRec.caseInput.Name
-				res.Case.Input = tp.caseRec.caseInput.Input
-				res.Case.Target = tp.caseRec.caseInput.Target
-				res.Case.Metadata = tp.caseRec.caseInput.Metadata
+				res = mapHarborTrialWithCase(trial, tp.caseRec.caseInput, uint64(idx))
+			} else {
+				res = mapHarborTrial(trial, uint64(idx))
 			}
 			chunkResults = append(chunkResults, res)
 		}

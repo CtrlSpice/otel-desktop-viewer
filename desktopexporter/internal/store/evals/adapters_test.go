@@ -2682,4 +2682,172 @@ func TestHarborBundleAndImportCaseReconciliation(t *testing.T) {
 		require.NoError(t, v2Err)
 		assert.NotEqual(t, v1ID, v2ID)
 	})
+
+	t.Run("ImportPath preserves trajectory.extra.metadata when explicit instruction exists and isolates Pass 2 RowDecodeError trials", func(t *testing.T) {
+		t.Parallel()
+		st := newEvalTestStore(t)
+		jobDir := filepath.Join(t.TempDir(), "streaming-parity-job")
+		require.NoError(t, os.MkdirAll(jobDir, 0o755))
+		require.NoError(t, os.WriteFile(filepath.Join(jobDir, "config.json"), []byte(`{"job_name": "streaming-parity-job"}`), 0o600))
+
+		// Two repeats with explicit instruction AND trajectory.extra.metadata must retain metadata across Pass 1 + Pass 2.
+		for _, spec := range []struct {
+			dir  string
+			id   string
+			meta string
+		}{
+			{
+				dir:  "explicit-meta__001",
+				id:   "em-1",
+				meta: `{"difficulty":"hard","tags":["traces"]}`,
+			},
+			{
+				dir:  "explicit-meta__002",
+				id:   "em-2",
+				meta: `{"category":"latency","tags":["ignored-dup"]}`,
+			},
+		} {
+			d := filepath.Join(jobDir, spec.dir, "agent")
+			require.NoError(t, os.MkdirAll(d, 0o755))
+			require.NoError(t, os.WriteFile(filepath.Join(jobDir, spec.dir, "result.json"), []byte(`{
+				"id": "`+spec.id+`",
+				"task_name": "explicit-meta",
+				"instruction": "Explicit prompt from result",
+				"agent_info": {"name": "opencode", "model_info": {"name": "gpt-6"}}
+			}`), 0o600))
+			require.NoError(t, os.WriteFile(filepath.Join(d, "trajectory.json"), []byte(`{
+				"extra": `+spec.meta+`,
+				"steps": [{"step_id": 1, "source": "user", "message": "Ignored trajectory prompt"}]
+			}`), 0o600))
+		}
+
+		// Valid repeat paired with two corrupt siblings:
+		// 1) corrupt trajectory.json even when agent/model exist in result.json
+		// 2) corrupt verifier/reward.json with explicit instruction + conflicting task_checksum
+		validDir := filepath.Join(jobDir, "poison-guard__001")
+		require.NoError(t, os.MkdirAll(validDir, 0o755))
+		require.NoError(t, os.WriteFile(filepath.Join(validDir, "result.json"), []byte(`{
+			"id": "pg-valid",
+			"task_name": "poison-guard",
+			"task_checksum": "sha-good",
+			"agent_info": {"name": "opencode", "model_info": {"name": "gpt-6"}}
+		}`), 0o600))
+
+		badTrajDir := filepath.Join(jobDir, "poison-guard__002", "agent")
+		require.NoError(t, os.MkdirAll(badTrajDir, 0o755))
+		require.NoError(t, os.WriteFile(filepath.Join(jobDir, "poison-guard__002", "result.json"), []byte(`{
+			"id": "pg-bad-traj",
+			"task_name": "poison-guard",
+			"instruction": "Corrupt traj instruction must not leak",
+			"agent_info": {"name": "opencode", "model_info": {"name": "gpt-6"}}
+		}`), 0o600))
+		require.NoError(t, os.WriteFile(filepath.Join(badTrajDir, "trajectory.json"), []byte(`{not-valid-json`), 0o600))
+
+		badRewardDir := filepath.Join(jobDir, "poison-guard__003", "verifier")
+		require.NoError(t, os.MkdirAll(badRewardDir, 0o755))
+		require.NoError(t, os.WriteFile(filepath.Join(jobDir, "poison-guard__003", "result.json"), []byte(`{
+			"id": "pg-bad-reward",
+			"task_name": "poison-guard",
+			"task_checksum": "sha-corrupt",
+			"instruction": "Corrupt reward instruction must not leak",
+			"agent_info": {"name": "opencode", "model_info": {"name": "gpt-6"}}
+		}`), 0o600))
+		require.NoError(t, os.WriteFile(filepath.Join(badRewardDir, "reward.json"), []byte(`{broken-reward-json`), 0o600))
+
+		sum, err := evals.ImportPath(ctx, st, jobDir, nil, evals.ImportOptions{})
+		require.NoError(t, err)
+		assert.Equal(t, 1, sum.Experiments)
+		assert.Equal(t, 3, sum.WrittenResults)
+		assert.Equal(t, 2, sum.RejectedResults)
+
+		assert.Equal(t, 1, queryCount(t, st, `select count(*) from eval_cases where source_case_id = 'explicit-meta'`))
+		assert.Equal(t, 1, queryCount(t, st, `select count(*) from eval_cases where source_case_id = 'poison-guard'`))
+
+		require.NoError(t, st.WithDBRead(func(db *sql.DB) error {
+			var metaText, inputText sql.NullString
+			err := db.QueryRowContext(ctx, `select metadata::varchar, input::varchar from eval_cases where source_case_id = 'explicit-meta'`).Scan(&metaText, &inputText)
+			require.NoError(t, err)
+			require.True(t, metaText.Valid)
+			assert.Equal(t, "{'category': latency, 'difficulty': hard, 'tags': [traces]}", metaText.String)
+			assert.Equal(t, "Explicit prompt from result", inputText.String)
+
+			var poisonInput sql.NullString
+			err = db.QueryRowContext(ctx, `select input::varchar from eval_cases where source_case_id = 'poison-guard'`).Scan(&poisonInput)
+			require.NoError(t, err)
+			assert.False(t, poisonInput.Valid)
+			return nil
+		}))
+	})
+
+	t.Run("nil/blank SourceCaseID stays separate and mixed checksum + empty-checksum trials stay properly grouped", func(t *testing.T) {
+		t.Parallel()
+		mustJSON := func(raw string) evals.Value {
+			v, decErr := evals.DecodeJSONValue([]byte(raw))
+			require.NoError(t, decErr)
+			return v
+		}
+
+		batches, err := evals.MapHarborBundle(evals.HarborJobBundle{
+			RootName: "mixed-checksum-bundle",
+			Trials: []evals.HarborTrialFiles{
+				// Blank task_name results in SourceCaseID == nil after DirName has no non-empty strip;
+				// use two trials where SourceCaseID is explicitly nil/blank via empty DirName + blank task_name.
+				{
+					DirName: "",
+					RelPath: "unnamed-1",
+					Result:  mustJSON(`{"task_name":"   ","agent_info":{"name":"a","model_info":{"name":"m1"}}}`),
+				},
+				{
+					DirName:    "",
+					RelPath:    "unnamed-2",
+					Result:     mustJSON(`{"task_name":"","agent_info":{"name":"a","model_info":{"name":"m1"}}}`),
+					Trajectory: mustJSON(`{"steps":[{"step_id":1,"source":"user","message":"Unnamed prompt"}]}`),
+				},
+				// Two distinct non-empty checksums + two empty-checksum trials under same task_name.
+				{
+					DirName: "multi-ver__001",
+					RelPath: "multi-ver__001",
+					Result:  mustJSON(`{"task_name":"multi-ver","task_checksum":"v1","instruction":"V1 prompt","agent_info":{"name":"a","model_info":{"name":"m1"}}}`),
+				},
+				{
+					DirName: "multi-ver__002",
+					RelPath: "multi-ver__002",
+					Result:  mustJSON(`{"task_name":"multi-ver","task_checksum":"v2","instruction":"V2 prompt","agent_info":{"name":"a","model_info":{"name":"m1"}}}`),
+				},
+				{
+					DirName: "multi-ver__003",
+					RelPath: "multi-ver__003",
+					Result:  mustJSON(`{"task_name":"multi-ver","agent_info":{"name":"a","model_info":{"name":"m1"}}}`),
+				},
+				{
+					DirName:    "multi-ver__004",
+					RelPath:    "multi-ver__004",
+					Result:     mustJSON(`{"task_name":"multi-ver","agent_info":{"name":"a","model_info":{"name":"m1"}}}`),
+					Trajectory: mustJSON(`{"steps":[{"step_id":1,"source":"user","message":"Unversioned fallback prompt"}]}`),
+				},
+			},
+		}, nil)
+		require.NoError(t, err)
+		require.Len(t, batches, 1)
+		res := batches[0].Results
+		require.Len(t, res, 6)
+
+		// Blank/nil SourceCaseID trials did not merge.
+		assert.False(t, res[0].Case.Input.IsRecorded())
+		assert.True(t, res[1].Case.Input.IsRecorded())
+
+		// v1, v2, and unversioned (003 + 004 merged) keep their respective inputs.
+		v1ID, err := evals.CaseID(res[2].Case.SourceCaseID, res[2].Case.Input, res[2].Case.Target)
+		require.NoError(t, err)
+		v2ID, err := evals.CaseID(res[3].Case.SourceCaseID, res[3].Case.Input, res[3].Case.Target)
+		require.NoError(t, err)
+		unv3ID, err := evals.CaseID(res[4].Case.SourceCaseID, res[4].Case.Input, res[4].Case.Target)
+		require.NoError(t, err)
+		unv4ID, err := evals.CaseID(res[5].Case.SourceCaseID, res[5].Case.Input, res[5].Case.Target)
+		require.NoError(t, err)
+		assert.NotEqual(t, v1ID, v2ID)
+		assert.Equal(t, unv3ID, unv4ID)
+		assert.NotEqual(t, unv3ID, v1ID)
+		assert.NotEqual(t, unv3ID, v2ID)
+	})
 }

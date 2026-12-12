@@ -657,7 +657,6 @@ func reconcileHarborCaseRecords(records []*harborCaseRecord) {
 		var canonicalName *string
 		var firstNonMapMeta Value
 		mergedMeta := map[string]Value{}
-		sawMapMeta := false
 
 		for _, m := range members {
 			c := m.caseInput
@@ -671,11 +670,10 @@ func reconcileHarborCaseRecords(records []*harborCaseRecord) {
 			if !canonicalTarget.IsRecorded() && c.Target.IsRecorded() {
 				canonicalTarget = c.Target
 			}
-			if canonicalName == nil && CleanOptionalID(c.Name) != nil {
-				canonicalName = c.Name
+			if canonicalName == nil {
+				canonicalName = CleanOptionalID(c.Name)
 			}
 			if c.Metadata.Kind() == KindMap {
-				sawMapMeta = true
 				if metaMap, ok := c.Metadata.AsMap(); ok {
 					for _, mk := range sortedMapKeys(metaMap) {
 						val := metaMap[mk]
@@ -698,13 +696,15 @@ func reconcileHarborCaseRecords(records []*harborCaseRecord) {
 		}
 
 		canonicalMeta := Unrecorded()
-		if sawMapMeta {
+		if len(mergedMeta) > 0 {
 			canonicalMeta = MapValue(mergedMeta)
 		} else if firstNonMapMeta.IsRecorded() {
 			canonicalMeta = firstNonMapMeta
 		}
 
+		cleanID := key.sourceCaseID
 		for _, m := range members {
+			m.caseInput.SourceCaseID = &cleanID
 			m.caseInput.Input = canonicalInput
 			m.caseInput.Target = canonicalTarget
 			m.caseInput.Name = canonicalName
