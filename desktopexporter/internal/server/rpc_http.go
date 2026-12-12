@@ -54,7 +54,7 @@ func (s *Server) rpcHandler(writer http.ResponseWriter, request *http.Request) {
 	rpcRequest, rawID, decodeErr := decodeJSONRPCRequest(body)
 	if decodeErr != nil {
 		rpcError = decodeErr
-		responseBytes = s.sendJSONRPCResponse(ctx, writer, nil, nil, rpcError)
+		responseBytes = s.sendJSONRPCResponse(ctx, writer, rawID, nil, rpcError)
 		return
 	}
 
@@ -72,14 +72,67 @@ func (s *Server) rpcHandler(writer http.ResponseWriter, request *http.Request) {
 	responseBytes = s.sendJSONRPCResponse(ctx, writer, rawID, result, nil)
 }
 
+var (
+	errJSONSyntax   = errors.New("invalid JSON syntax")
+	errJSONTrailing = errors.New("unexpected trailing JSON value")
+)
+
+// scanJSONObject decodes a single top-level JSON object in one token pass,
+// recording exact-case keys and any duplicate keys without silent overwrites.
+func scanJSONObject(trimmed []byte) (map[string]json.RawMessage, map[string]bool, error) {
+	dec := json.NewDecoder(bytes.NewReader(trimmed))
+	dec.UseNumber()
+	tok, err := dec.Token()
+	if err != nil {
+		return nil, nil, errJSONSyntax
+	}
+	if delim, ok := tok.(json.Delim); !ok || delim != '{' {
+		return nil, nil, errJSONSyntax
+	}
+	fields := make(map[string]json.RawMessage)
+	var duplicates map[string]bool
+	for dec.More() {
+		keyTok, err := dec.Token()
+		if err != nil {
+			return nil, nil, errJSONSyntax
+		}
+		key, ok := keyTok.(string)
+		if !ok {
+			return nil, nil, errJSONSyntax
+		}
+		var val json.RawMessage
+		if err := dec.Decode(&val); err != nil {
+			return nil, nil, errJSONSyntax
+		}
+		if _, exists := fields[key]; exists {
+			if duplicates == nil {
+				duplicates = make(map[string]bool)
+			}
+			duplicates[key] = true
+		}
+		fields[key] = val
+	}
+	endTok, err := dec.Token()
+	if err != nil {
+		return nil, nil, errJSONSyntax
+	}
+	if delim, ok := endTok.(json.Delim); !ok || delim != '}' {
+		return nil, nil, errJSONSyntax
+	}
+	if _, err := dec.Token(); err != io.EOF {
+		return nil, nil, errJSONTrailing
+	}
+	return fields, duplicates, nil
+}
+
 func decodeJSONRPCRequest(body []byte) (*jsonrpc2.Request, json.RawMessage, error) {
 	trimmed := bytes.TrimSpace(body)
 	if len(trimmed) == 0 {
 		return nil, nil, jsonrpc2.ErrParse
 	}
-	dec := json.NewDecoder(bytes.NewReader(trimmed))
-	dec.UseNumber()
 	if trimmed[0] != '{' {
+		dec := json.NewDecoder(bytes.NewReader(trimmed))
+		dec.UseNumber()
 		var value any
 		if err := dec.Decode(&value); err != nil {
 			return nil, nil, jsonrpc2.ErrParse
@@ -90,36 +143,68 @@ func decodeJSONRPCRequest(body []byte) (*jsonrpc2.Request, json.RawMessage, erro
 		}
 		return nil, nil, jsonrpc2.ErrInvalidRequest
 	}
-	var env struct {
-		JSONRPC any             `json:"jsonrpc"`
-		ID      json.RawMessage `json:"id"`
-		Method  any             `json:"method"`
-		Params  json.RawMessage `json:"params"`
-	}
-	if err := dec.Decode(&env); err != nil {
+
+	fields, duplicates, err := scanJSONObject(trimmed)
+	if err != nil {
 		return nil, nil, jsonrpc2.ErrParse
 	}
-	var trailing any
-	if err := dec.Decode(&trailing); err != io.EOF {
-		return nil, nil, jsonrpc2.ErrParse
-	}
-	if version, ok := env.JSONRPC.(string); !ok || version != "2.0" {
+
+	// Validate "id" before other envelope checks so valid request IDs
+	// (including integers above 2^53) echo back on -32600 error responses.
+	if duplicates["id"] {
 		return nil, nil, jsonrpc2.ErrInvalidRequest
 	}
-	method, ok := env.Method.(string)
-	if !ok || method == "" {
+	rawIDField, hasID := fields["id"]
+	if !hasID {
 		return nil, nil, jsonrpc2.ErrInvalidRequest
 	}
-	idTrimmed := bytes.TrimSpace(env.ID)
+	reqID, rawID, ok := parseJSONRPCID(rawIDField)
+	if !ok {
+		return nil, nil, jsonrpc2.ErrInvalidRequest
+	}
+
+	if len(duplicates) > 0 {
+		return nil, rawID, jsonrpc2.ErrInvalidRequest
+	}
+	for key := range fields {
+		switch key {
+		case "jsonrpc", "id", "method", "params":
+		default:
+			return nil, rawID, jsonrpc2.ErrInvalidRequest
+		}
+	}
+
+	var version string
+	if rawVersion, ok := fields["jsonrpc"]; !ok || json.Unmarshal(rawVersion, &version) != nil || version != "2.0" {
+		return nil, rawID, jsonrpc2.ErrInvalidRequest
+	}
+	var method string
+	if rawMethod, ok := fields["method"]; !ok || json.Unmarshal(rawMethod, &method) != nil || method == "" {
+		return nil, rawID, jsonrpc2.ErrInvalidRequest
+	}
+
+	return &jsonrpc2.Request{
+		ID:     reqID,
+		Method: method,
+		Params: fields["params"],
+	}, rawID, nil
+}
+
+// parseJSONRPCID validates a non-null JSON-RPC request ID (string or integer)
+// and returns the jsonrpc2.ID for dispatch alongside the exact raw JSON token.
+// rawID bypasses jsonrpc2.ID on the response path because jsonrpc2.ID only
+// supports int64 and string, which would turn uint64 IDs above MaxInt64 into strings.
+func parseJSONRPCID(raw json.RawMessage) (jsonrpc2.ID, json.RawMessage, bool) {
+	idTrimmed := bytes.TrimSpace(raw)
 	if len(idTrimmed) == 0 || bytes.Equal(idTrimmed, []byte("null")) {
-		return nil, nil, jsonrpc2.ErrInvalidRequest
+		return jsonrpc2.ID{}, nil, false
 	}
 	var reqID jsonrpc2.ID
 	switch {
 	case idTrimmed[0] == '"':
 		var strID string
 		if err := json.Unmarshal(idTrimmed, &strID); err != nil {
-			return nil, nil, jsonrpc2.ErrInvalidRequest
+			return jsonrpc2.ID{}, nil, false
 		}
 		reqID = jsonrpc2.StringID(strID)
 	case isJSONIntegerID(idTrimmed):
@@ -129,16 +214,13 @@ func decodeJSONRPCRequest(body []byte) (*jsonrpc2.Request, json.RawMessage, erro
 			reqID = jsonrpc2.StringID(string(idTrimmed))
 		}
 	default:
-		return nil, nil, jsonrpc2.ErrInvalidRequest
+		return jsonrpc2.ID{}, nil, false
 	}
-	rawID := json.RawMessage(append([]byte(nil), idTrimmed...))
-	return &jsonrpc2.Request{
-		ID:     reqID,
-		Method: method,
-		Params: env.Params,
-	}, rawID, nil
+	return reqID, json.RawMessage(append([]byte(nil), idTrimmed...)), true
 }
 
+// isJSONIntegerID caps token length at 256 bytes to reject oversized numeric
+// IDs before allocation or string storage in jsonrpc2.ID.
 func isJSONIntegerID(raw []byte) bool {
 	if len(raw) == 0 || len(raw) > 256 {
 		return false
@@ -189,8 +271,14 @@ func (s *Server) sendJSONRPCResponse(ctx context.Context, writer http.ResponseWr
 	// measured separately.
 	endEncode := s.tel.RPCEncode(ctx)
 	bytes, err := jsonrpc2.EncodeMessage(response)
-	if err == nil && len(rawID) > 0 {
-		bytes, err = attachResponseID(bytes, rawID)
+	if err == nil {
+		id := rawID
+		if len(id) == 0 && rpcError != nil {
+			id = json.RawMessage("null")
+		}
+		if len(id) > 0 {
+			bytes, err = attachResponseID(bytes, id)
+		}
 	}
 	endEncode(err)
 	if err != nil {

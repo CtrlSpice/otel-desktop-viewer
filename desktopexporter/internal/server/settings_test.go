@@ -125,6 +125,8 @@ func TestSettingsEndpointErrors(t *testing.T) {
 		`{"DBMAXMEMORY":"512MB"}`,
 		`{"dbmaxmemory":"512MB"}`,
 		`{"BROWSERPORT":8081}`,
+		`{"host":"localhost","host":"0.0.0.0"}`,
+		`{"browserPort":8001,"browserPort":8002}`,
 		`{"httpPort":0}`,
 		`{"httpPort":4317}`,
 		`{"dbMaxSize":"lots"}`,

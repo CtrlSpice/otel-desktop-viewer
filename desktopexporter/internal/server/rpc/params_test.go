@@ -4,8 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"os"
-	"regexp"
 	"testing"
 
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/search"
@@ -132,7 +130,7 @@ func TestPositionalParamsPassThroughUntouched(t *testing.T) {
 	}
 }
 
-// TestEveryMethodHasParamNames catches a method added to the dispatcher
+// TestEveryMethodHasParamNames catches a method added to either dispatch table
 // without a name list, which would otherwise fail only when somebody first
 // tried to call it by name.
 func TestEveryMethodHasParamNames(t *testing.T) {
@@ -150,28 +148,24 @@ func TestEveryMethodHasParamNames(t *testing.T) {
 		"deleteSpansByTraceID":          true,
 		"deleteLogsByRefs":              true,
 	}
-	for _, m := range dispatchedMethods() {
+	for m := range rpcDispatch {
 		if unnamed[m] {
 			continue
 		}
 		_, ok := MethodParamNames[m]
-		require.True(t, ok, "method %q has no entry in MethodParamNames", m)
+		require.True(t, ok, "RPC method %q has no entry in MethodParamNames", m)
 	}
-}
-
-// dispatchedMethods reads the method names out of Handle's switch in the
-// source, so the coverage test above cannot be satisfied by a hand-copied
-// list that quietly falls behind the dispatcher.
-func dispatchedMethods() []string {
-	src, err := os.ReadFile("handler.go")
-	if err != nil {
-		panic(err)
+	for m := range arrowDispatch {
+		paramMethod := m
+		if m == "getSpanLogs" {
+			paramMethod = "getSpan"
+		}
+		if unnamed[paramMethod] {
+			continue
+		}
+		_, ok := MethodParamNames[paramMethod]
+		require.True(t, ok, "Arrow method %q (params %q) has no entry in MethodParamNames", m, paramMethod)
 	}
-	var out []string
-	for _, m := range regexp.MustCompile(`case "([a-zA-Z.]+)":`).FindAllSubmatch(src, -1) {
-		out = append(out, string(m[1]))
-	}
-	return out
 }
 
 // TestVariadicMethodsRefuseNamedParams pins the exception, because it is the
@@ -445,25 +439,4 @@ func TestSearchLogPageParams(t *testing.T) {
 		_, err := handler.Handle(context.Background(), createRequest("searchLogPage", params))
 		require.ErrorIs(t, err, jsonrpc2.ErrInvalidParams)
 	}
-}
-
-func TestKnownMethodSetsMatchDispatchSwitches(t *testing.T) {
-	dispatched := dispatchedMethods()
-	require.Len(t, knownRPCMethods, len(dispatched))
-	for _, m := range dispatched {
-		_, ok := knownRPCMethods[m]
-		require.True(t, ok, "missing %q in knownRPCMethods", m)
-	}
-
-	arrowSrc, err := os.ReadFile("arrow.go")
-	require.NoError(t, err)
-	arrowDispatched := map[string]struct{}{}
-	caseLine := regexp.MustCompile(`case ("[^"]+"(?:,\s*"[^"]+")*):`)
-	methodLit := regexp.MustCompile(`"([a-zA-Z]+)"`)
-	for _, match := range caseLine.FindAllStringSubmatch(string(arrowSrc), -1) {
-		for _, lit := range methodLit.FindAllStringSubmatch(match[1], -1) {
-			arrowDispatched[lit[1]] = struct{}{}
-		}
-	}
-	require.Equal(t, arrowDispatched, knownArrowMethods)
 }

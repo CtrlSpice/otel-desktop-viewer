@@ -75,6 +75,9 @@ func newSpanDedupePlan(ctx context.Context, conn driver.Conn, keys []spanKey) (*
 	}, nil
 }
 
+// nextRoundSkip returns the per-ordinal skip map and active head ordinals
+// for the next bisection pass. Prior rejections, committed ordinals, and
+// trailing contenders in each (traceID, spanID) queue are skipped.
 func (p *spanDedupePlan) nextRoundSkip() (map[int]error, map[int]struct{}) {
 	skip := make(map[int]error, len(p.rejected)+len(p.committed))
 	maps.Copy(skip, p.rejected)
@@ -92,6 +95,9 @@ func (p *spanDedupePlan) nextRoundSkip() (map[int]error, map[int]struct{}) {
 	return skip, activeOrdinals
 }
 
+// applyRound updates contender state after one bisection pass. When writeErr is
+// non-nil it records only active-head rejections, and when a pass commits it
+// promotes the next contender for failed heads or retires succeeded keys.
 func (p *spanDedupePlan) applyRound(roundRejected ingest.Rejected, activeOrdinals map[int]struct{}, writeErr error) {
 	failedActive := map[int]error{}
 	for _, item := range roundRejected.Items {

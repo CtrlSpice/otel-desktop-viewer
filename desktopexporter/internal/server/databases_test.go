@@ -168,7 +168,9 @@ func TestDatabaseEndpointErrors(t *testing.T) {
 	}{
 		{http.MethodPost, "/api/databases", `{"NAME":"alias.duckdb"}`},
 		{http.MethodPost, "/api/databases", `{"name":"a.duckdb","NAME":"b.duckdb"}`},
+		{http.MethodPost, "/api/databases", `{"name":"a.duckdb","name":"b.duckdb"}`},
 		{http.MethodPut, "/api/databases/active", `{"Name":"alias.duckdb"}`},
+		{http.MethodPut, "/api/databases/active", `{"name":"a.duckdb","name":"b.duckdb"}`},
 	} {
 		resp := doReq(managedSrv, tc.method, tc.path, tc.body)
 		require.Equal(t, http.StatusBadRequest, resp.Code, "%s %s %s", tc.method, tc.path, tc.body)

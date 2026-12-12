@@ -1045,4 +1045,21 @@ func TestBuildOperatorCondition_NegativeZeroTimestampEqualityAndIN(t *testing.T)
 			assert.Equal(t, []NamedParam{{"value_0", []uint64{0}}}, params)
 		})
 	}
+
+	params := []NamedParam{}
+	cond, err := BuildOperatorCondition(Timestamp("s.start_time"), &Query{
+		FieldOperator: "NOT IN",
+		Value:         `["0","18446744073709551615","8.0"]`,
+	}, &params)
+	require.NoError(t, err)
+	assert.Equal(t, "s.start_time not in cast($1 as ubigint[])", cond)
+	assert.Equal(t, []NamedParam{{"value_0", []uint64{0, math.MaxUint64, 8}}}, params)
+
+	for _, invalid := range []string{`["-1"]`, `["18446744073709551616"]`, `["8.5"]`} {
+		_, err := BuildOperatorCondition(Timestamp("s.start_time"), &Query{
+			FieldOperator: "IN",
+			Value:         invalid,
+		}, new([]NamedParam))
+		assert.ErrorIs(t, err, ErrInvalidQuery, invalid)
+	}
 }

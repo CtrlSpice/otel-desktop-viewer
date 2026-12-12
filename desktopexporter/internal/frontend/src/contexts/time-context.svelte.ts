@@ -345,7 +345,7 @@ function createTimeContext(): TimeContext {
     const prevLatestDataMs = latestDataMs
     const prevPresetAnchor = presetAnchor
     const candidateMs =
-      latestNs === null || latestNs <= 0n
+      latestNs === null || latestNs < 0n
         ? null
         : Number((latestNs + 999_999n) / 1_000_000n)
     const nextMs = isDateTimestamp(candidateMs) ? candidateMs : null

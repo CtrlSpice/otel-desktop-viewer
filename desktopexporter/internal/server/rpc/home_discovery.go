@@ -51,17 +51,6 @@ type homeValuePage struct {
 	Truncated    bool             `json:"truncated"`
 }
 
-func homeDiscoveryOptions(raw json.RawMessage) (discoveryOptions, bool, error) {
-	options, err := decodeDiscoveryOptions(raw)
-	if err != nil {
-		return discoveryOptions{}, false, err
-	}
-	if options.Kind != "home-values" && options.Kind != "home-value" {
-		return options, false, nil
-	}
-	return options, true, nil
-}
-
 // References retain exact native bytes independently of the representative's
 // source record. Retention/deletion cannot silently change Copy. This bounded,
 // handler-owned LRU is also scoped to the current database handle. Evicted refs
@@ -222,22 +211,15 @@ func homeValuesPlan(options discoveryOptions) (*discoveryPlan, error) {
 	if err := validateDiscoveryStructFields(options); err != nil {
 		return nil, err
 	}
-	limit := uint64(25)
-	if options.Limit != nil {
-		limit = *options.Limit
-	}
-	if options.Key == nil || limit > 100 || options.Offset > 1_000_000_000 ||
-		(options.SortBy != "" && options.SortBy != "name" && options.SortBy != "frequency") ||
-		(options.SortDirection != "" && options.SortDirection != "asc" && options.SortDirection != "desc") {
+	if options.Key == nil {
 		return nil, jsonrpc2.ErrInvalidParams
 	}
-	for _, bound := range []*string{options.StartTime, options.EndTime} {
-		if bound != nil {
-			if _, err := strconv.ParseUint(*bound, 10, 64); err != nil {
-				return nil, jsonrpc2.ErrInvalidParams
-			}
-		}
+	rangeAndSort, err := parseDiscoveryRangeAndSort(options, 25, 0, 100)
+	if err != nil {
+		return nil, err
 	}
+	limit := rangeAndSort.limit
+	direction := rangeAndSort.sortDirection
 	if options.Queries == nil {
 		options.Queries = &discoveryQueries{}
 	}
@@ -296,10 +278,6 @@ func homeValuesPlan(options discoveryOptions) (*discoveryPlan, error) {
 	counts := `json_object('traces', coalesce(sum(n) filter (where signal='traces'),0)::ubigint,
         'metrics', coalesce(sum(n) filter (where signal='metrics'),0)::ubigint,
         'logs', coalesce(sum(n) filter (where signal='logs'),0)::ubigint)`
-	direction := "desc"
-	if options.SortDirection == "asc" || (options.SortDirection == "" && options.SortBy == "name") {
-		direction = "asc"
-	}
 	order := "count " + direction
 	locale := options.Locale
 	if locale == "" {

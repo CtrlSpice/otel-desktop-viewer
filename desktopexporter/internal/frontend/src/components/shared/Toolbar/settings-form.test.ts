@@ -303,6 +303,22 @@ describe('settings-form', () => {
         selfTelemetryEndpoint: 'http://localhost:4327/v1/traces',
       }).selfTelemetryEndpoint
     ).toBeDefined()
+    for (const rawPathUrl of [
+      'http://x/.',
+      'http://x/..',
+      'http://x/./',
+      'http://x/a/..',
+      'http://x//',
+    ]) {
+      expect(
+        validateSettingsDraft({
+          ...base,
+          selfTelemetryEnabled: true,
+          selfTelemetryEndpoint: rawPathUrl,
+        }).selfTelemetryEndpoint,
+        rawPathUrl
+      ).toBe('Endpoint URL cannot include a path.')
+    }
     expect(
       validateSettingsDraft({
         ...base,

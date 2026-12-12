@@ -64,8 +64,8 @@
     gappedLineClips,
     insideLineGapAtX,
     LINE_POINT_HIT_RADIUS,
-    normalizedLinearScale,
   } from '@/features/metrics/Charts/gapped-line'
+  import { normalizedLinearScale } from '@/features/metrics/Charts/normalized-linear-scale'
   import {
     hoveredPointAtPointer,
     nearestPointAt,

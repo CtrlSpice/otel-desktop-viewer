@@ -201,6 +201,11 @@ export class ArrowCell {
   }
 }
 
+/**
+ * Verify that an Arrow IPC stream starts with a bodyless Schema, contains only
+ * Schema, RecordBatch, or DictionaryBatch messages with intact headers and
+ * bounds, and ends at an explicit EOS marker without trailing bytes.
+ */
 function validateArrowIPCStream(bytes: Uint8Array): void {
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength)
   let offset = 0
@@ -232,17 +237,24 @@ function validateArrowIPCStream(bytes: Uint8Array): void {
     }
     const message = Message.decode(bytes.subarray(offset, offset + metaLen))
     offset += metaLen
-    if (message.headerType === MessageHeader.Schema) {
-      seenSchema = true
-    } else if (!seenSchema) {
-      throw new Error('Arrow response is missing schema')
-    }
     const bodyLength = message.bodyLength
-    if (
-      !Number.isSafeInteger(bodyLength) ||
-      bodyLength < 0 ||
-      offset + bodyLength > bytes.byteLength
+    if (message.headerType === MessageHeader.Schema) {
+      if (bodyLength !== 0) {
+        throw new Error('Incomplete Arrow response')
+      }
+      seenSchema = true
+    } else if (
+      message.headerType === MessageHeader.RecordBatch ||
+      message.headerType === MessageHeader.DictionaryBatch
     ) {
+      if (!seenSchema) {
+        throw new Error('Arrow response is missing schema')
+      }
+    } else {
+      throw new Error('Unsupported Arrow message header')
+    }
+    message.header()
+    if (bodyLength < 0 || offset + bodyLength > bytes.byteLength) {
       throw new Error('Incomplete Arrow response')
     }
     offset += bodyLength

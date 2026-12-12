@@ -312,6 +312,127 @@ func escapeLikePattern(value string) string {
 	return likeEscaper.Replace(value)
 }
 
+func applyConditionTemplate(expression, operatorString string) string {
+	const condToken = "{COND}"
+	if strings.Contains(expression, condToken) {
+		return strings.ReplaceAll(expression, condToken, operatorString)
+	}
+	return expression + " " + operatorString
+}
+
+func normalizeScalarOperand(mode OperandMode, operator, value string) (any, error) {
+	switch mode {
+	case WireIDOperand:
+		return normalizeWireIDValue(value), nil
+	case NativeSignedIntegerOperand, AttributeSignedIntegerOperand:
+		normalized, err := normalizeExactSignedInteger(value)
+		if err != nil {
+			return nil, err
+		}
+		parsed, _ := strconv.ParseInt(normalized, 10, 64)
+		return parsed, nil
+	case AttributeDoubleOperand:
+		return normalizeAttributeDouble(value)
+	case TimestampOperand:
+		normalized, err := normalizeNativeUnsignedInteger(value)
+		if err != nil {
+			return nil, err
+		}
+		parsed, _ := strconv.ParseUint(normalized, 10, 64)
+		return unsignedScalar(parsed), nil
+	case DurationOperand:
+		normalized, err := NormalizeDuration(value)
+		if err != nil {
+			return nil, err
+		}
+		parsed, _ := strconv.ParseInt(normalized, 10, 64)
+		return parsed, nil
+	case BooleanOperand:
+		if operator != "=" && operator != "!=" {
+			return nil, fmt.Errorf("unsupported operator %s for boolean attribute: %w", operator, ErrInvalidQuery)
+		}
+		return normalizeBoolean(value)
+	default:
+		return value, nil
+	}
+}
+
+func parseInt64List(values []any) ([]any, error) {
+	parsed := make([]any, len(values))
+	for i, value := range values {
+		integer, err := strconv.ParseInt(value.(string), 10, 64)
+		if err != nil {
+			return nil, fmt.Errorf("integer list element %d: %w: %w", i+1, err, ErrInvalidQuery)
+		}
+		parsed[i] = integer
+	}
+	return parsed, nil
+}
+
+func buildMembershipCondition(resolved ResolvedExpression, operator, rawValue, paramName string, params *[]NamedParam) (string, error) {
+	values, err := ParseArrayValue(rawValue)
+	if err != nil {
+		return "", err
+	}
+	if len(values) == 0 {
+		return "", fmt.Errorf("IN/NOT IN requires at least one value: %w", ErrInvalidQuery)
+	}
+
+	var bound any = values
+	var castType string
+	switch resolved.OperandMode {
+	case NativeSignedIntegerOperand, AttributeSignedIntegerOperand:
+		values, err = NormalizeNativeIntegerList(values)
+		if err != nil {
+			return "", err
+		}
+		bound, err = parseInt64List(values)
+		if err != nil {
+			return "", err
+		}
+		castType = "bigint[]"
+	case DurationOperand:
+		values, err = NormalizeDurationList(values)
+		if err != nil {
+			return "", err
+		}
+		bound, err = parseInt64List(values)
+		if err != nil {
+			return "", err
+		}
+		castType = "bigint[]"
+	case AttributeDoubleOperand:
+		bound, err = normalizeAttributeDoubleList(values)
+		if err != nil {
+			return "", err
+		}
+		castType = "double[]"
+	case TimestampOperand:
+		bound, err = NormalizeTimestampList(values)
+		if err != nil {
+			return "", err
+		}
+		castType = "ubigint[]"
+	case WireIDOperand:
+		for i, v := range values {
+			values[i] = normalizeWireIDValue(v.(string))
+		}
+		bound = values
+	case BooleanOperand:
+		bound, err = normalizeBooleanList(values)
+		if err != nil {
+			return "", err
+		}
+	}
+
+	parameter := Parameter(len(*params), bound)
+	*params = append(*params, NamedParam{paramName, bound})
+	if castType != "" {
+		return fmt.Sprintf("%s cast(%s as %s)", strings.ToLower(operator), parameter, castType), nil
+	}
+	return strings.ToLower(operator) + " " + parameter, nil
+}
+
 // BuildOperatorCondition builds SQL condition for a specific operator.
 func BuildOperatorCondition(resolved ResolvedExpression, query *Query, params *[]NamedParam) (string, error) {
 	if query == nil {
@@ -334,68 +455,34 @@ func BuildOperatorCondition(resolved ResolvedExpression, query *Query, params *[
 	}
 
 	expression := resolved.SQL
-
 	operator := query.FieldOperator
 	value := query.Value
 
-	const condToken = "{COND}"
-	hasPlaceholder := strings.Contains(expression, condToken)
-	var operatorString string
-
-	// Null checks are explicit operators; the literal string "NULL" remains a
+	// Null checks are explicit operators. The literal string "NULL" remains a
 	// searchable value.
 	if operator == "IS NULL" || operator == "IS NOT NULL" {
-		if hasPlaceholder {
-			return strings.ReplaceAll(expression, condToken, strings.ToLower(operator)), nil
-		}
-		return expression + " " + strings.ToLower(operator), nil
-	}
-
-	if resolved.OperandMode == WireIDOperand {
-		value = normalizeWireIDValue(value)
+		return applyConditionTemplate(expression, strings.ToLower(operator)), nil
 	}
 
 	paramName := fmt.Sprintf("value_%d", len(*params))
+	if operator == "IN" || operator == "NOT IN" {
+		operatorString, err := buildMembershipCondition(resolved, operator, value, paramName, params)
+		if err != nil {
+			return "", err
+		}
+		return applyConditionTemplate(expression, operatorString), nil
+	}
 
-	var bindValue any = value
-	if (resolved.OperandMode == NativeSignedIntegerOperand || resolved.OperandMode == AttributeSignedIntegerOperand) &&
-		operator != "IN" && operator != "NOT IN" {
-		normalized, err := normalizeExactSignedInteger(value)
-		if err != nil {
-			return "", err
-		}
-		bindValue, _ = strconv.ParseInt(normalized, 10, 64)
-	} else if resolved.OperandMode == AttributeDoubleOperand && operator != "IN" && operator != "NOT IN" {
-		parsed, err := normalizeAttributeDouble(value)
-		if err != nil {
-			return "", err
-		}
-		bindValue = parsed
-	} else if resolved.OperandMode == TimestampOperand && operator != "IN" && operator != "NOT IN" {
-		normalized, err := normalizeNativeUnsignedInteger(value)
-		if err != nil {
-			return "", err
-		}
-		parsed, _ := strconv.ParseUint(normalized, 10, 64)
-		bindValue = unsignedScalar(parsed)
-	} else if resolved.OperandMode == DurationOperand && operator != "IN" && operator != "NOT IN" {
-		normalized, err := NormalizeDuration(value)
-		if err != nil {
-			return "", err
-		}
-		bindValue, _ = strconv.ParseInt(normalized, 10, 64)
-	} else if resolved.OperandMode == BooleanOperand && operator != "IN" && operator != "NOT IN" {
-		if operator != "=" && operator != "!=" {
-			return "", fmt.Errorf("unsupported operator %s for boolean attribute: %w", operator, ErrInvalidQuery)
-		}
-		normalized, err := normalizeBoolean(value)
-		if err != nil {
-			return "", err
-		}
-		bindValue = normalized
+	bindValue, err := normalizeScalarOperand(resolved.OperandMode, operator, value)
+	if err != nil {
+		return "", err
+	}
+	if resolved.OperandMode == WireIDOperand {
+		value = bindValue.(string)
 	}
 
 	parameter := Parameter(len(*params), bindValue)
+	var operatorString string
 	switch operator {
 	case "=", "!=", ">", ">=", "<", "<=":
 		*params = append(*params, NamedParam{paramName, bindValue})
@@ -408,8 +495,8 @@ func BuildOperatorCondition(resolved ResolvedExpression, query *Query, params *[
 		}
 		*params = append(*params, NamedParam{paramName, bindValue})
 		target := expression
-		if hasPlaceholder {
-			target = strings.TrimSpace(strings.ReplaceAll(expression, condToken, ""))
+		if strings.Contains(expression, "{COND}") {
+			target = strings.TrimSpace(strings.ReplaceAll(expression, "{COND}", ""))
 		}
 		prefix := ""
 		if operator == "NOT REGEXP" {
@@ -431,75 +518,27 @@ func BuildOperatorCondition(resolved ResolvedExpression, query *Query, params *[
 	case "$":
 		*params = append(*params, NamedParam{paramName, "%" + escapeLikePattern(value)})
 		operatorString = "like " + parameter + ` escape '\'`
-	case "IN", "NOT IN":
-		values, err := ParseArrayValue(value)
-		if err != nil {
-			return "", err
-		}
-		if len(values) == 0 {
-			return "", fmt.Errorf("IN/NOT IN requires at least one value: %w", ErrInvalidQuery)
-		}
-		if resolved.OperandMode == NativeSignedIntegerOperand || resolved.OperandMode == AttributeSignedIntegerOperand {
-			values, err = NormalizeNativeIntegerList(values)
-			if err != nil {
-				return "", err
-			}
-		} else if resolved.OperandMode == AttributeDoubleOperand {
-			values, err = normalizeAttributeDoubleList(values)
-			if err != nil {
-				return "", err
-			}
-		} else if resolved.OperandMode == TimestampOperand {
-			timestampValues, timestampErr := NormalizeTimestampList(values)
-			err = timestampErr
-			if err != nil {
-				return "", err
-			}
-			*params = append(*params, NamedParam{paramName, timestampValues})
-			operatorString = fmt.Sprintf("%s cast(%s as ubigint[])", strings.ToLower(operator), parameter)
-			break
-		} else if resolved.OperandMode == DurationOperand {
-			values, err = NormalizeDurationList(values)
-			if err != nil {
-				return "", err
-			}
-		} else if resolved.OperandMode == WireIDOperand {
-			for i, value := range values {
-				values[i] = normalizeWireIDValue(value.(string))
-			}
-		} else if resolved.OperandMode == BooleanOperand {
-			values, err = normalizeBooleanList(values)
-			if err != nil {
-				return "", err
-			}
-		}
-		if resolved.OperandMode == NativeSignedIntegerOperand || resolved.OperandMode == AttributeSignedIntegerOperand || resolved.OperandMode == DurationOperand {
-			for i, value := range values {
-				integer, err := strconv.ParseInt(value.(string), 10, 64)
-				if err != nil {
-					return "", fmt.Errorf("integer list element %d: %w: %w", i+1, err, ErrInvalidQuery)
-				}
-				values[i] = integer
-			}
-		}
-		*params = append(*params, NamedParam{paramName, values})
-		if resolved.OperandMode == TimestampOperand {
-			operatorString = fmt.Sprintf("%s cast(%s as ubigint[])", strings.ToLower(operator), parameter)
-		} else if resolved.OperandMode == NativeSignedIntegerOperand || resolved.OperandMode == AttributeSignedIntegerOperand || resolved.OperandMode == DurationOperand {
-			operatorString = fmt.Sprintf("%s cast(%s as bigint[])", strings.ToLower(operator), parameter)
-		} else if resolved.OperandMode == AttributeDoubleOperand {
-			operatorString = fmt.Sprintf("%s cast(%s as double[])", strings.ToLower(operator), parameter)
-		} else {
-			operatorString = strings.ToLower(operator) + " " + parameter
-		}
 	default:
 		return "", fmt.Errorf("unsupported operator %s: %w", operator, ErrInvalidQuery)
 	}
 
-	if hasPlaceholder {
-		return strings.ReplaceAll(expression, condToken, operatorString), nil
+	return applyConditionTemplate(expression, operatorString), nil
+}
+
+func normalizeList[T any](values []any, label string, parse func(string) (T, error)) ([]T, error) {
+	normalized := make([]T, len(values))
+	for i, value := range values {
+		text, ok := value.(string)
+		if !ok {
+			return nil, fmt.Errorf("%s list element %d is invalid: %w", label, i+1, ErrInvalidQuery)
+		}
+		parsed, err := parse(text)
+		if err != nil {
+			return nil, fmt.Errorf("%s list element %d: %w", label, i+1, err)
+		}
+		normalized[i] = parsed
 	}
-	return expression + " " + operatorString, nil
+	return normalized, nil
 }
 
 func normalizeAttributeDouble(value string) (float64, error) {
@@ -520,19 +559,9 @@ func normalizeAttributeDouble(value string) (float64, error) {
 }
 
 func normalizeAttributeDoubleList(values []any) ([]any, error) {
-	normalized := make([]any, len(values))
-	for i, value := range values {
-		text, ok := value.(string)
-		if !ok {
-			return nil, fmt.Errorf("double list element %d is invalid: %w", i+1, ErrInvalidQuery)
-		}
-		parsed, err := normalizeAttributeDouble(text)
-		if err != nil {
-			return nil, fmt.Errorf("double list element %d: %w", i+1, err)
-		}
-		normalized[i] = parsed
-	}
-	return normalized, nil
+	return normalizeList(values, "double", func(text string) (any, error) {
+		return normalizeAttributeDouble(text)
+	})
 }
 
 func normalizeBoolean(value string) (string, error) {
@@ -547,19 +576,9 @@ func normalizeBoolean(value string) (string, error) {
 }
 
 func normalizeBooleanList(values []any) ([]any, error) {
-	normalized := make([]any, len(values))
-	for i, value := range values {
-		text, ok := value.(string)
-		if !ok {
-			return nil, fmt.Errorf("boolean list element %d is invalid: %w", i+1, ErrInvalidQuery)
-		}
-		parsed, err := normalizeBoolean(text)
-		if err != nil {
-			return nil, fmt.Errorf("boolean list element %d: %w", i+1, err)
-		}
-		normalized[i] = parsed
-	}
-	return normalized, nil
+	return normalizeList(values, "boolean", func(text string) (any, error) {
+		return normalizeBoolean(text)
+	})
 }
 
 var durationUnits = map[string]*big.Int{
@@ -615,50 +634,33 @@ func NormalizeDuration(value string) (string, error) {
 }
 
 func NormalizeDurationList(values []any) ([]any, error) {
-	normalized := make([]any, len(values))
-	for i, value := range values {
-		text, ok := value.(string)
-		if !ok {
-			return nil, fmt.Errorf("duration list element %d is invalid: %w", i+1, ErrInvalidQuery)
-		}
-		value, err := NormalizeDuration(text)
-		if err != nil {
-			return nil, fmt.Errorf("duration list element %d: %w", i+1, err)
-		}
-		normalized[i] = value
-	}
-	return normalized, nil
+	return normalizeList(values, "duration", func(text string) (any, error) {
+		return NormalizeDuration(text)
+	})
 }
 
 // NormalizeNativeIntegerList accepts decimal numeric spellings whose value is
 // an exactly representable signed int64 without expanding exponent notation.
 func NormalizeNativeIntegerList(values []any) ([]any, error) {
-	normalized := make([]any, len(values))
-	for i, value := range values {
-		text, ok := value.(string)
-		if !ok {
-			return nil, fmt.Errorf("integer list element %d is invalid: %w", i+1, ErrInvalidQuery)
-		}
-		value, err := normalizeExactSignedInteger(text)
-		if err != nil {
-			return nil, fmt.Errorf("integer list element %d: %w", i+1, err)
-		}
-		normalized[i] = value
-	}
-	return normalized, nil
+	return normalizeList(values, "integer", func(text string) (any, error) {
+		return normalizeExactSignedInteger(text)
+	})
 }
 
-func normalizeExactSignedInteger(text string) (string, error) {
+func parseScaledDecimalBigInt(text, label string, allowNegative bool, maxDigits int64) (*big.Int, error) {
 	if text == "" || len(text) > 256 {
-		return "", fmt.Errorf("integer %q is invalid: %w", text, ErrInvalidQuery)
+		return nil, fmt.Errorf("%s %q is invalid: %w", label, text, ErrInvalidQuery)
 	}
 	matches := numericInteger.FindStringSubmatch(text)
 	if matches == nil {
-		return "", fmt.Errorf("integer %q is not a decimal number: %w", text, ErrInvalidQuery)
+		return nil, fmt.Errorf("%s %q is not a decimal number: %w", label, text, ErrInvalidQuery)
 	}
 	digits := strings.TrimLeft(matches[2]+matches[3]+matches[4], "0")
 	if digits == "" {
-		return "0", nil
+		return big.NewInt(0), nil
+	}
+	if !allowNegative && matches[1] == "-" {
+		return nil, fmt.Errorf("%s %q is not an unsigned decimal number: %w", label, text, ErrInvalidQuery)
 	}
 	exponentText := matches[5]
 	if exponentText == "" {
@@ -666,29 +668,37 @@ func normalizeExactSignedInteger(text string) (string, error) {
 	}
 	exponent, ok := new(big.Int).SetString(exponentText, 10)
 	if !ok {
-		return "", fmt.Errorf("integer %q is not a decimal number: %w", text, ErrInvalidQuery)
+		return nil, fmt.Errorf("%s %q is not a decimal number: %w", label, text, ErrInvalidQuery)
 	}
 	scale := exponent.Sub(exponent, big.NewInt(int64(len(matches[3]+matches[4]))))
 	var integerText string
 	if scale.Sign() >= 0 {
-		if new(big.Int).Add(big.NewInt(int64(len(digits))), scale).Cmp(big.NewInt(19)) > 0 {
-			return "", fmt.Errorf("integer %q is not an exact signed integer: %w", text, ErrInvalidQuery)
+		if new(big.Int).Add(big.NewInt(int64(len(digits))), scale).Cmp(big.NewInt(maxDigits)) > 0 {
+			return nil, fmt.Errorf("%s %q exceeds %d-digit range: %w", label, text, maxDigits, ErrInvalidQuery)
 		}
 		integerText = digits + strings.Repeat("0", int(scale.Int64()))
 	} else {
 		shift := new(big.Int).Neg(scale)
 		trailingZeros := len(digits) - len(strings.TrimRight(digits, "0"))
 		if shift.Cmp(big.NewInt(int64(trailingZeros))) > 0 {
-			return "", fmt.Errorf("integer %q is not an exact signed integer: %w", text, ErrInvalidQuery)
+			return nil, fmt.Errorf("%s %q is not an exact integer: %w", label, text, ErrInvalidQuery)
 		}
 		integerText = digits[:len(digits)-int(shift.Int64())]
 	}
 	integer, ok := new(big.Int).SetString(integerText, 10)
 	if !ok {
-		return "", fmt.Errorf("integer %q is not an exact signed integer: %w", text, ErrInvalidQuery)
+		return nil, fmt.Errorf("%s %q is not an exact integer: %w", label, text, ErrInvalidQuery)
 	}
 	if matches[1] == "-" {
 		integer.Neg(integer)
+	}
+	return integer, nil
+}
+
+func normalizeExactSignedInteger(text string) (string, error) {
+	integer, err := parseScaledDecimalBigInt(text, "integer", true, 19)
+	if err != nil {
+		return "", err
 	}
 	if !integer.IsInt64() {
 		return "", fmt.Errorf("integer %q is not an exact signed integer: %w", text, ErrInvalidQuery)
@@ -697,64 +707,24 @@ func normalizeExactSignedInteger(text string) (string, error) {
 }
 
 func normalizeNativeUnsignedInteger(value string) (string, error) {
-	if value == "" || len(value) > 256 {
-		return "", fmt.Errorf("timestamp %q is invalid: %w", value, ErrInvalidQuery)
+	integer, err := parseScaledDecimalBigInt(value, "timestamp", false, 20)
+	if err != nil {
+		return "", err
 	}
-	matches := numericInteger.FindStringSubmatch(value)
-	if matches == nil {
-		return "", fmt.Errorf("timestamp %q is not an unsigned decimal number: %w", value, ErrInvalidQuery)
-	}
-	digits := strings.TrimLeft(matches[2]+matches[3]+matches[4], "0")
-	if digits == "" {
-		return "0", nil
-	}
-	if matches[1] == "-" {
-		return "", fmt.Errorf("timestamp %q is not an unsigned decimal number: %w", value, ErrInvalidQuery)
-	}
-	exponentText := matches[5]
-	if exponentText == "" {
-		exponentText = "0"
-	}
-	exponent, ok := new(big.Int).SetString(exponentText, 10)
-	if !ok {
-		return "", fmt.Errorf("timestamp %q is not an unsigned decimal number: %w", value, ErrInvalidQuery)
-	}
-	scale := exponent.Sub(exponent, big.NewInt(int64(len(matches[3]+matches[4]))))
-	var integerText string
-	if scale.Sign() >= 0 {
-		if new(big.Int).Add(big.NewInt(int64(len(digits))), scale).Cmp(big.NewInt(20)) > 0 {
-			return "", fmt.Errorf("timestamp %q exceeds uint64: %w", value, ErrInvalidQuery)
-		}
-		integerText = digits + strings.Repeat("0", int(scale.Int64()))
-	} else {
-		shift := new(big.Int).Neg(scale)
-		trailingZeros := len(digits) - len(strings.TrimRight(digits, "0"))
-		if shift.Cmp(big.NewInt(int64(trailingZeros))) > 0 {
-			return "", fmt.Errorf("timestamp %q is not an exact unsigned integer: %w", value, ErrInvalidQuery)
-		}
-		integerText = digits[:len(digits)-int(shift.Int64())]
-	}
-	integer, ok := new(big.Int).SetString(integerText, 10)
-	if !ok || !integer.IsUint64() {
+	if !integer.IsUint64() {
 		return "", fmt.Errorf("timestamp %q exceeds uint64: %w", value, ErrInvalidQuery)
 	}
 	return integer.String(), nil
 }
 
 func NormalizeTimestampList(values []any) ([]uint64, error) {
-	normalized := make([]uint64, len(values))
-	for i, value := range values {
-		text, ok := value.(string)
-		if !ok {
-			return nil, fmt.Errorf("timestamp list element %d is invalid: %w", i+1, ErrInvalidQuery)
-		}
-		text, err := normalizeNativeUnsignedInteger(text)
+	return normalizeList(values, "timestamp", func(text string) (uint64, error) {
+		normalized, err := normalizeNativeUnsignedInteger(text)
 		if err != nil {
-			return nil, fmt.Errorf("timestamp list element %d: %w", i+1, err)
+			return 0, err
 		}
-		normalized[i], _ = strconv.ParseUint(text, 10, 64)
-	}
-	return normalized, nil
+		return strconv.ParseUint(normalized, 10, 64)
+	})
 }
 
 // ParseArrayValue parses the JSON string array sent over the query wire format.

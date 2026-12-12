@@ -820,6 +820,31 @@ describe('time context presetAnchor and latestDataMs', () => {
     expect(context.selection).toEqual({ type: 'preset', durationMs: 300_000 })
   })
 
+  it('auto-anchors epoch-0 datasets cleanly to latestDataMs 0', async () => {
+    vi.useFakeTimers()
+    const now = new Date('2026-12-03T12:00:00Z').getTime()
+    vi.setSystemTime(now)
+    setTestUrl('/traces')
+    const context = renderProbe()
+
+    context.setLatestDataNs(0n)
+    await tick()
+
+    expect(context.latestDataMs).toBe(0)
+    expect(context.presetAnchor).toBe('latest')
+    expect(
+      selectionToQueryRangeNs(context.selection, now, {
+        presetAnchor: context.presetAnchor,
+        latestDataMs: context.latestDataMs,
+      })
+    ).toEqual({ startTime: 0n, endTime: 0n })
+
+    context.setLatestDataNs(-1n)
+    await tick()
+    expect(context.latestDataMs).toBeNull()
+    expect(context.presetAnchor).toBe('now')
+  })
+
   it('clamps synced URL bounds to 0 when latest preset anchors near epoch', async () => {
     vi.useFakeTimers()
     const now = new Date('2026-12-03T12:00:00Z').getTime()

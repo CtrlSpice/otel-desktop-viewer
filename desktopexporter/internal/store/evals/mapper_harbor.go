@@ -1234,41 +1234,6 @@ func parseATIFSingleObservation(v Value) atifObservationResult {
 	}
 }
 
-func optNonEmpty(s string) *string {
-	t := strings.TrimSpace(s)
-	if t == "" {
-		return nil
-	}
-	return &t
-}
-
-func firstPresent(vals ...Value) Value {
-	for _, v := range vals {
-		if v.IsRecorded() {
-			return v
-		}
-	}
-	return Unrecorded()
-}
-
-func firstRecorded(vals ...Value) Value {
-	for _, v := range vals {
-		if v.IsRecorded() && v.Kind() != KindNull {
-			return v
-		}
-	}
-	return Unrecorded()
-}
-
-func firstString(vals ...Value) *string {
-	for _, v := range vals {
-		if s := OptString(v); s != nil {
-			return s
-		}
-	}
-	return nil
-}
-
 func firstUint64(vals ...Value) *uint64 {
 	for _, v := range vals {
 		if u := OptUint64(v); u != nil {

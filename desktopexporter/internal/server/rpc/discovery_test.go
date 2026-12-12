@@ -10,6 +10,7 @@ import (
 	"math"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"strconv"
 	"strings"
 	"testing"
@@ -1116,9 +1117,7 @@ func TestDiscoveryPlansSeparateSQLFromValues(t *testing.T) {
 						options.Locale, options.ValueKind, options.SortBy = value, value, "name"
 						plan, err = homeValuesPlan(options)
 					} else {
-						raw, marshalErr := json.Marshal([]discoveryOptions{options})
-						require.NoError(t, marshalErr)
-						plan, err = discoveryPlanFor(raw, native)
+						plan, err = discoveryPlanFor(options, native)
 					}
 					require.NoError(t, err)
 					require.NotContains(t, plan.statement, value)
@@ -1165,6 +1164,8 @@ func TestDiscoveryRejectsDisallowedModeSpecificFieldsWithInvalidParams(t *testin
 		{"home-value rejects queries", map[string]any{"kind": "home-value", "valueRef": "r1", "queries": nil}},
 		{"home-value rejects empty valueRef", map[string]any{"kind": "home-value", "valueRef": ""}},
 		{"case-folded key rejected", map[string]any{"kind": "services", "Signal": "traces"}},
+		{"case-folded queries key rejected", map[string]any{"kind": "services", "queries": map[string]any{"TRACES": false}}},
+		{"unknown queries key rejected", map[string]any{"kind": "services", "queries": map[string]any{"spans": false}}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1177,5 +1178,42 @@ func TestDiscoveryRejectsDisallowedModeSpecificFieldsWithInvalidParams(t *testin
 			mux.ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/api/data/discoverTelemetry", strings.NewReader(string(wire))))
 			require.Equal(t, http.StatusBadRequest, w.Code, w.Body.String())
 		})
+	}
+
+	for _, rawBody := range []string{
+		`{"options":{"kind":"services","queries":{"TRACES":false}}}`,
+		`{"options":{"kind":"services","queries":{"traces":false,"traces":true}}}`,
+		`{"options":{"kind":"services","queries":{"traces":false,"TRACES":false}}}`,
+		`{"options":{"kind":"services","limit":1,"limit":2}}`,
+	} {
+		t.Run("raw/"+rawBody, func(t *testing.T) {
+			_, err := h.Handle(t.Context(), &jsonrpc2.Request{
+				Method: "discoverTelemetry",
+				Params: json.RawMessage(rawBody),
+				ID:     jsonrpc2.Int64ID(1),
+			})
+			require.ErrorIs(t, err, jsonrpc2.ErrInvalidParams)
+
+			w := httptest.NewRecorder()
+			mux.ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/api/data/discoverTelemetry", strings.NewReader(rawBody)))
+			require.Equal(t, http.StatusBadRequest, w.Code, w.Body.String())
+		})
+	}
+}
+
+func TestDiscoveryOptionChecksCoverAllStructFields(t *testing.T) {
+	checked := make(map[string]bool, len(discoveryOptionChecks))
+	for _, check := range discoveryOptionChecks {
+		require.False(t, checked[check.field], "duplicate discoveryOptionChecks entry %q", check.field)
+		checked[check.field] = true
+	}
+
+	typ := reflect.TypeOf(discoveryOptions{})
+	for i := range typ.NumField() {
+		name, _, _ := strings.Cut(typ.Field(i).Tag.Get("json"), ",")
+		if name == "kind" {
+			continue
+		}
+		require.True(t, checked[name], "discoveryOptions field %q missing from discoveryOptionChecks", name)
 	}
 }

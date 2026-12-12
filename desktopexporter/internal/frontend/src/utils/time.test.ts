@@ -3,6 +3,7 @@ import type { TraceSummary } from '@/types/api-types'
 import {
   formatDateTime,
   formatDateTimeMs,
+  formatDateTimeParts,
   formatDateTimeRangeLabel,
   formatDuration,
   formatDurationParts,
@@ -682,6 +683,72 @@ describe('named timezone support', () => {
     expect(parseDateTimeInTimezone(nyEditable, newYork)).toEqual({
       success: true,
       timestamp: nyYearZeroMs,
+    })
+
+    const nyCrossingYearZeroEditable = formatEditableDateTime(
+      yearZeroMs,
+      newYork
+    )
+    expect(nyCrossingYearZeroEditable.startsWith('-0001-12-31T')).toBe(true)
+    expect(
+      parseDateTimeInTimezone(nyCrossingYearZeroEditable, newYork)
+    ).toEqual({
+      success: true,
+      timestamp: yearZeroMs,
+    })
+  })
+
+  it('round-trips BC negative years and 5-digit ISO years without falling back to AD', () => {
+    const twoBcMs = Date.parse('-000001-06-15T12:00:00.000Z')
+    expect(formatEditableDateTime(twoBcMs, 'UTC')).toBe(
+      '-0001-06-15T12:00:00.000Z'
+    )
+    expect(formatDateTimeParts(twoBcMs, 'UTC')).toEqual({
+      date: '-0001-06-15',
+      time: '12:00:00.000',
+      timezone: 'UTC',
+    })
+    expect(parseDateTimeInTimezone('-0001-06-15T12:00:00.000Z', 'UTC')).toEqual(
+      {
+        success: true,
+        timestamp: twoBcMs,
+      }
+    )
+
+    const nyTwoBcEditable = formatEditableDateTime(twoBcMs, newYork)
+    expect(nyTwoBcEditable.startsWith('-0001-06-15T')).toBe(true)
+    expect(parseDateTimeInTimezone(nyTwoBcEditable, newYork)).toEqual({
+      success: true,
+      timestamp: twoBcMs,
+    })
+
+    const yearTenThousandMs = Date.parse('+010000-01-01T00:00:00.000Z')
+    expect(formatEditableDateTime(yearTenThousandMs, 'UTC')).toBe(
+      '10000-01-01T00:00:00.000Z'
+    )
+    expect(formatDateTimeParts(yearTenThousandMs, 'UTC')).toEqual({
+      date: '10000-01-01',
+      time: '00:00:00.000',
+      timezone: 'UTC',
+    })
+    expect(parseDateTimeInTimezone('10000-01-01T00:00:00.000Z', 'UTC')).toEqual(
+      {
+        success: true,
+        timestamp: yearTenThousandMs,
+      }
+    )
+    expect(
+      parseDateTimeInTimezone('+10000-01-01T00:00:00.000Z', 'UTC')
+    ).toEqual({
+      success: true,
+      timestamp: yearTenThousandMs,
+    })
+
+    expect(
+      parseDateTimeInTimezone('300000-01-01T00:00:00.000Z', 'UTC')
+    ).toEqual({
+      success: false,
+      error: 'Invalid time format',
     })
   })
 })

@@ -41,6 +41,16 @@ func (h *Handler) getMetricSeries(ctx context.Context, req *jsonrpc2.Request) (a
 	})
 }
 
+func (h *Handler) getMetricSeriesOrder(ctx context.Context, req *jsonrpc2.Request) (any, error) {
+	args, err := parseMetricSeriesOrderParams(req.Params)
+	if err != nil {
+		return nil, err
+	}
+	return handlerRead(ctx, h, func(db *sql.DB) (json.RawMessage, error) {
+		return metrics.GetMetricSeriesOrder(ctx, db, args.metricRef, args.timeRange, args.seriesRefs, args.key, args.descending)
+	})
+}
+
 func (h *Handler) getMetricView(ctx context.Context, req *jsonrpc2.Request) (any, error) {
 	args, err := parseGetMetricViewParams(req.Params, false)
 	if err != nil {

@@ -85,19 +85,24 @@ func decodeStrictJSONObject(w http.ResponseWriter, r *http.Request, target any) 
 		http.Error(w, "Request body must be a JSON object", http.StatusBadRequest)
 		return false
 	}
-	decoder := json.NewDecoder(bytes.NewReader(trimmed))
-	decoder.DisallowUnknownFields()
-	if err := decoder.Decode(target); err != nil {
+	// encoding/json matches struct fields case-insensitively and overwrites
+	// duplicate keys. Scan top-level tokens first to reject both.
+	rawFields, duplicates, scanErr := scanJSONObject(trimmed)
+	if scanErr != nil {
+		if errors.Is(scanErr, errJSONTrailing) {
+			http.Error(w, "Unexpected trailing JSON value", http.StatusBadRequest)
+		} else {
+			http.Error(w, "Invalid JSON payload", http.StatusBadRequest)
+		}
+		return false
+	}
+	if len(duplicates) > 0 || !hasExactStructJSONKeys(rawFields, target) {
 		http.Error(w, "Invalid JSON payload", http.StatusBadRequest)
 		return false
 	}
-	var trailing any
-	if err := decoder.Decode(&trailing); err != io.EOF {
-		http.Error(w, "Unexpected trailing JSON value", http.StatusBadRequest)
-		return false
-	}
-	var rawFields map[string]json.RawMessage
-	if err := json.Unmarshal(trimmed, &rawFields); err != nil || !hasExactStructJSONKeys(rawFields, target) {
+	decoder := json.NewDecoder(bytes.NewReader(trimmed))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(target); err != nil {
 		http.Error(w, "Invalid JSON payload", http.StatusBadRequest)
 		return false
 	}

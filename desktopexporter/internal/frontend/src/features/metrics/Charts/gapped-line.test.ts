@@ -5,9 +5,9 @@ import {
   gappedLinePath,
   insideLineGap,
   insideLineGapAtX,
-  normalizedLinearScale,
   pointWithinHitRadius,
 } from './gapped-line'
+import { normalizedLinearScale } from './normalized-linear-scale'
 
 const x = (date: Date) => date.getTime()
 const y = (value: number) => value

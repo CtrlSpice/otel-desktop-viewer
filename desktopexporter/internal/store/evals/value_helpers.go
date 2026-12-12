@@ -404,3 +404,44 @@ func ComputeDuration(start, end *uint64) *uint64 {
 	d := *end - *start
 	return &d
 }
+
+// optNonEmpty returns a pointer to the trimmed string, or nil when s is blank.
+func optNonEmpty(s string) *string {
+	t := strings.TrimSpace(s)
+	if t == "" {
+		return nil
+	}
+	return &t
+}
+
+// firstPresent returns the first recorded Value in vals, preserving an explicit
+// KindNull rather than falling through to later candidates.
+func firstPresent(vals ...Value) Value {
+	for _, v := range vals {
+		if v.IsRecorded() {
+			return v
+		}
+	}
+	return Unrecorded()
+}
+
+// firstRecorded returns the first recorded non-null Value in vals, skipping
+// KindNull entries so later fallbacks still apply.
+func firstRecorded(vals ...Value) Value {
+	for _, v := range vals {
+		if v.IsRecorded() && v.Kind() != KindNull {
+			return v
+		}
+	}
+	return Unrecorded()
+}
+
+// firstString returns the first non-empty trimmed string extracted from vals.
+func firstString(vals ...Value) *string {
+	for _, v := range vals {
+		if s := OptString(v); s != nil {
+			return s
+		}
+	}
+	return nil
+}
