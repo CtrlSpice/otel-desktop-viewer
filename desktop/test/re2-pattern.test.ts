@@ -4,15 +4,15 @@ import path from 'node:path'
 import test from 'node:test'
 import { validateGoRe2Pattern } from '../src/re2-pattern.ts'
 
-test('desktop/src/re2-pattern.ts stays byte-for-byte identical to frontend copy', () => {
+test('desktop/src/re2-pattern.ts stays identical to frontend copy', () => {
   const desktopFile = path.resolve(import.meta.dirname, '../src/re2-pattern.ts')
   const frontendFile = path.resolve(
     import.meta.dirname,
     '../../desktopexporter/internal/frontend/src/components/shared/Toolbar/re2-pattern.ts'
   )
   assert.equal(
-    readFileSync(desktopFile, 'utf8'),
-    readFileSync(frontendFile, 'utf8')
+    readFileSync(desktopFile, 'utf8').replace(/\r\n/g, '\n'),
+    readFileSync(frontendFile, 'utf8').replace(/\r\n/g, '\n')
   )
 })
 

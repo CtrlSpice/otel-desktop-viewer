@@ -184,8 +184,16 @@ func createDatabaseHandles(ctx context.Context, targetPath string, memoryCapByte
 		}
 		return databaseHandles{}, nil, false, fmt.Errorf("publish new database: %w", err)
 	}
+	publishedInfo, err := os.Lstat(targetPath)
+	if err != nil {
+		return databaseHandles{}, nil, false, fmt.Errorf("inspect published database: %w", err)
+	}
+	// Compare while tempPath still exists so Windows initializes lazy file IDs on both FileInfo values.
+	if !publishedInfo.Mode().IsRegular() || !os.SameFile(createdInfo, publishedInfo) {
+		return databaseHandles{}, nil, false, fmt.Errorf("%w: %s", ErrDatabaseAlreadyExists, filepath.Base(targetPath))
+	}
 	if err := checkCreateSidecarsAbsent(targetPath); err != nil {
-		if sameOwnedFile(targetPath, createdInfo) {
+		if sameOwnedFile(targetPath, publishedInfo) {
 			_ = os.Remove(targetPath)
 		}
 		return databaseHandles{}, nil, false, err
@@ -194,14 +202,14 @@ func createDatabaseHandles(ctx context.Context, targetPath string, memoryCapByte
 
 	next, err := openDatabaseHandles(ctx, targetPath, memoryCapBytes, logger)
 	if err != nil {
-		removeOwnedDatabaseArtifacts(targetPath, createdInfo)
+		removeOwnedDatabaseArtifacts(targetPath, publishedInfo)
 		return databaseHandles{}, nil, false, err
 	}
-	if !sameOwnedFile(targetPath, createdInfo) {
+	if !sameOwnedFile(targetPath, publishedInfo) {
 		_ = next.closeAll()
 		return databaseHandles{}, nil, false, fmt.Errorf("%w: %s", ErrDatabaseAlreadyExists, filepath.Base(targetPath))
 	}
-	return next, createdInfo, true, nil
+	return next, publishedInfo, true, nil
 }
 
 func checkCreateTargetAbsent(targetPath string) error {

@@ -166,14 +166,14 @@ describe('validateGoRe2Pattern', () => {
     }
   })
 
-  it('stays byte-for-byte identical to desktop/src/re2-pattern.ts', () => {
+  it('stays identical to desktop/src/re2-pattern.ts', () => {
     const frontendFile = path.resolve(import.meta.dirname, 're2-pattern.ts')
     const desktopFile = path.resolve(
       import.meta.dirname,
       '../../../../../../../desktop/src/re2-pattern.ts'
     )
-    expect(readFileSync(frontendFile, 'utf8')).toBe(
-      readFileSync(desktopFile, 'utf8')
+    expect(readFileSync(frontendFile, 'utf8').replace(/\r\n/g, '\n')).toBe(
+      readFileSync(desktopFile, 'utf8').replace(/\r\n/g, '\n')
     )
   })
 })
