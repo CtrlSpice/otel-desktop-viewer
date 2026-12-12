@@ -92,32 +92,18 @@ func (s *Store) switchDatabase(ctx context.Context, targetPath string, create bo
 			zap.Error(err))
 	}
 
+	var (
+		next         databaseHandles
+		createdInfo  os.FileInfo
+		createdOwned bool
+		err          error
+	)
 	if create {
-		if beforeCreateOpenHook != nil {
-			beforeCreateOpenHook()
-		}
-		// Re-check immediately before opening so a file created by another
-		// process during checkpoint/close is rejected without unlinking it.
-		if err := checkCreateTargetAbsent(targetPath); err != nil {
-			if restoreErr := s.restorePrevious(oldPath, oldCommits, oldRev); restoreErr != nil {
-				return errors.Join(err, restoreErr)
-			}
-			return err
-		}
-		if beforeCreateConnectorHook != nil {
-			beforeCreateConnectorHook()
-		}
+		next, createdInfo, createdOwned, err = createDatabaseHandles(ctx, targetPath, s.memoryCapBytes, s.logger)
+	} else {
+		next, err = openDatabaseHandles(ctx, targetPath, s.memoryCapBytes, s.logger)
 	}
-
-	next, opened, err := openDatabaseHandles(ctx, targetPath, s.memoryCapBytes, s.logger)
 	if err != nil {
-		// Only remove artifacts when we verified the destination was absent
-		// right before open AND DuckDB actually acquired/created it. If
-		// NewConnector failed (e.g. another process raced and locked the file),
-		// never unlink the destination.
-		if create && opened {
-			removeDatabaseArtifacts(targetPath)
-		}
 		if restoreErr := s.restorePrevious(oldPath, oldCommits, oldRev); restoreErr != nil {
 			return errors.Join(err, restoreErr)
 		}
@@ -127,8 +113,8 @@ func (s *Store) switchDatabase(ctx context.Context, targetPath string, create bo
 	if onActivated != nil {
 		if err := onActivated(); err != nil {
 			_ = next.closeAll()
-			if create && opened {
-				removeDatabaseArtifacts(targetPath)
+			if create && createdOwned {
+				removeOwnedDatabaseArtifacts(targetPath, createdInfo)
 			}
 			if restoreErr := s.restorePrevious(oldPath, oldCommits, oldRev); restoreErr != nil {
 				return errors.Join(err, restoreErr)
@@ -151,8 +137,91 @@ var (
 	beforeCreateConnectorHook func()
 )
 
+// createDatabaseHandles initializes a staged capture in a private directory and
+// publishes it with os.Link so an existing or racing target is never adopted
+// or overwritten, and rollback deletes only the proven owned inode.
+func createDatabaseHandles(ctx context.Context, targetPath string, memoryCapBytes int64, logger *zap.Logger) (databaseHandles, os.FileInfo, bool, error) {
+	if beforeCreateOpenHook != nil {
+		beforeCreateOpenHook()
+	}
+	if err := checkCreateTargetAbsent(targetPath); err != nil {
+		return databaseHandles{}, nil, false, err
+	}
+
+	tmpDir, err := os.MkdirTemp(filepath.Dir(targetPath), ".create-*")
+	if err != nil {
+		return databaseHandles{}, nil, false, fmt.Errorf("create staging directory: %w", err)
+	}
+	defer os.RemoveAll(tmpDir)
+
+	tempPath := filepath.Join(tmpDir, "create.duckdb")
+	staged, err := openDatabaseHandles(ctx, tempPath, memoryCapBytes, logger)
+	if err != nil {
+		return databaseHandles{}, nil, false, err
+	}
+	if _, err := staged.db.ExecContext(context.Background(), "checkpoint"); err != nil {
+		_ = staged.closeAll()
+		return databaseHandles{}, nil, false, fmt.Errorf("checkpoint staged database: %w", err)
+	}
+	if err := staged.closeAll(); err != nil {
+		return databaseHandles{}, nil, false, fmt.Errorf("close staged database: %w", err)
+	}
+
+	createdInfo, err := os.Lstat(tempPath)
+	if err != nil {
+		return databaseHandles{}, nil, false, fmt.Errorf("inspect staged database: %w", err)
+	}
+
+	if beforeCreateConnectorHook != nil {
+		beforeCreateConnectorHook()
+	}
+	if err := checkCreateSidecarsAbsent(targetPath); err != nil {
+		return databaseHandles{}, nil, false, err
+	}
+	if err := os.Link(tempPath, targetPath); err != nil {
+		if errors.Is(err, os.ErrExist) {
+			return databaseHandles{}, nil, false, fmt.Errorf("%w: %s", ErrDatabaseAlreadyExists, filepath.Base(targetPath))
+		}
+		return databaseHandles{}, nil, false, fmt.Errorf("publish new database: %w", err)
+	}
+	publishedInfo, err := os.Lstat(targetPath)
+	if err != nil {
+		return databaseHandles{}, nil, false, fmt.Errorf("inspect published database: %w", err)
+	}
+	// Compare while tempPath still exists so Windows initializes lazy file IDs on both FileInfo values.
+	if !publishedInfo.Mode().IsRegular() || !os.SameFile(createdInfo, publishedInfo) {
+		return databaseHandles{}, nil, false, fmt.Errorf("%w: %s", ErrDatabaseAlreadyExists, filepath.Base(targetPath))
+	}
+	if err := checkCreateSidecarsAbsent(targetPath); err != nil {
+		if sameOwnedFile(targetPath, publishedInfo) {
+			_ = os.Remove(targetPath)
+		}
+		return databaseHandles{}, nil, false, err
+	}
+	_ = os.RemoveAll(tmpDir)
+
+	next, err := openDatabaseHandles(ctx, targetPath, memoryCapBytes, logger)
+	if err != nil {
+		removeOwnedDatabaseArtifacts(targetPath, publishedInfo)
+		return databaseHandles{}, nil, false, err
+	}
+	if !sameOwnedFile(targetPath, publishedInfo) {
+		_ = next.closeAll()
+		return databaseHandles{}, nil, false, fmt.Errorf("%w: %s", ErrDatabaseAlreadyExists, filepath.Base(targetPath))
+	}
+	return next, publishedInfo, true, nil
+}
+
 func checkCreateTargetAbsent(targetPath string) error {
-	for _, candidate := range []string{targetPath, targetPath + ".wal", targetPath + ".tmp"} {
+	return checkCreatePathsAbsent(targetPath, targetPath+".wal", targetPath+".tmp")
+}
+
+func checkCreateSidecarsAbsent(targetPath string) error {
+	return checkCreatePathsAbsent(targetPath+".wal", targetPath+".tmp")
+}
+
+func checkCreatePathsAbsent(paths ...string) error {
+	for _, candidate := range paths {
 		_, err := os.Lstat(candidate)
 		if err == nil {
 			return fmt.Errorf("%w: %s", ErrDatabaseAlreadyExists, filepath.Base(candidate))
@@ -165,7 +234,7 @@ func checkCreateTargetAbsent(targetPath string) error {
 }
 
 func (s *Store) restorePrevious(oldPath string, oldCommits *commitbridge.Observer, oldRev uint64) error {
-	restored, _, err := openDatabaseHandles(context.Background(), oldPath, s.memoryCapBytes, s.logger)
+	restored, err := openDatabaseHandles(context.Background(), oldPath, s.memoryCapBytes, s.logger)
 	if err != nil {
 		s.closed = true
 		if oldCommits != nil {
@@ -183,18 +252,41 @@ func (s *Store) restorePrevious(oldPath string, oldCommits *commitbridge.Observe
 }
 
 func sameFilePath(a, b string) bool {
-	if a == b {
+	cleanA := filepath.Clean(a)
+	cleanB := filepath.Clean(b)
+	if cleanA == cleanB {
 		return true
 	}
-	ai, err := os.Stat(a)
+	// Distinct filenames (such as a hard link alias) must switch paths so the
+	// live Store.DBPath and session metadata never diverge.
+	if filepath.Base(cleanA) != filepath.Base(cleanB) {
+		return false
+	}
+	dirA, errA := filepath.EvalSymlinks(filepath.Dir(cleanA))
+	dirB, errB := filepath.EvalSymlinks(filepath.Dir(cleanB))
+	if errA != nil || errB != nil || dirA != dirB {
+		return false
+	}
+	ai, err := os.Stat(cleanA)
 	if err != nil {
 		return false
 	}
-	bi, err := os.Stat(b)
+	bi, err := os.Stat(cleanB)
 	return err == nil && os.SameFile(ai, bi)
 }
 
-func removeDatabaseArtifacts(dbPath string) {
+func sameOwnedFile(dbPath string, createdInfo os.FileInfo) bool {
+	if createdInfo == nil {
+		return false
+	}
+	info, err := os.Lstat(dbPath)
+	return err == nil && info.Mode().IsRegular() && os.SameFile(createdInfo, info)
+}
+
+func removeOwnedDatabaseArtifacts(dbPath string, createdInfo os.FileInfo) {
+	if !sameOwnedFile(dbPath, createdInfo) {
+		return
+	}
 	_ = os.Remove(dbPath)
 	_ = os.Remove(dbPath + ".wal")
 	_ = os.RemoveAll(dbPath + ".tmp")

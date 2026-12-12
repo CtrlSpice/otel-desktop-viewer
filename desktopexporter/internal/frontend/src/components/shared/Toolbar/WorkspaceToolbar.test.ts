@@ -143,4 +143,32 @@ describe('WorkspaceToolbar', () => {
     expect(button?.closest('[style*="display: none"]')).not.toBeNull()
     expect(button).not.toBeVisible()
   })
+
+  it('keeps Live active across empty stats polls before historical data arrives', async () => {
+    let timeContext: TimeContext | undefined
+    renderWithContexts(
+      WorkspaceToolbar,
+      { search, onRefresh: () => {} },
+      {
+        onTimeContext: context => {
+          timeContext = context
+        },
+      }
+    )
+    if (!timeContext) throw new Error('Expected TimeContext')
+
+    const live = screen.getByRole('button', { name: 'Live' })
+    await userEvent.click(live)
+    expect(live).toHaveAttribute('aria-pressed', 'true')
+
+    timeContext.setLatestDataNs(null)
+    await tick()
+
+    const historicalNs = BigInt(Date.now() - 6 * 86_400_000) * 1_000_000n
+    timeContext.setLatestDataNs(historicalNs)
+    await tick()
+
+    expect(timeContext.presetAnchor).toBe('now')
+    expect(live).toHaveAttribute('aria-pressed', 'true')
+  })
 })

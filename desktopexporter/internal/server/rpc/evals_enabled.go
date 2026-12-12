@@ -62,6 +62,30 @@ func init() {
 	MethodParamNames["setEvalNote"] = []string{"scopeKind", "evaluation", "scopeKey", "note"}
 	MethodParamNames["listEvalTags"] = []string{"evaluation"}
 	MethodParamNames["deleteEvalRun"] = []string{"runID"}
+
+	rpcDispatch["getEvalAttributeDefinitions"] = (*Handler).getEvalAttributeDefinitions
+	rpcDispatch["searchEvalRunSummaries"] = (*Handler).searchEvalRunSummaries
+	rpcDispatch["getEvalRunView"] = (*Handler).getEvalRunView
+	rpcDispatch["getEvalCase"] = (*Handler).getEvalCase
+	rpcDispatch["getEvalStep"] = (*Handler).getEvalStep
+	rpcDispatch["getEvalDatasetOverview"] = (*Handler).getEvalDatasetOverview
+	rpcDispatch["getEvalDatasetCaseOutcomes"] = (*Handler).getEvalDatasetCaseOutcomes
+	rpcDispatch["getEvalStepErrorFacets"] = (*Handler).getEvalStepErrorFacets
+	rpcDispatch["addEvalTag"] = (*Handler).addEvalTag
+	rpcDispatch["removeEvalTag"] = (*Handler).removeEvalTag
+	rpcDispatch["setEvalNote"] = (*Handler).setEvalNote
+	rpcDispatch["listEvalTags"] = (*Handler).listEvalTags
+	rpcDispatch["deleteEvalRun"] = (*Handler).deleteEvalRun
+	rpcDispatch["clearEvals"] = (*Handler).clearEvals
+
+	arrowDispatch["getEvalAttributeDefinitions"] = (*Handler).arrowEvalAttributeDefinitions
+	arrowDispatch["searchEvalRunSummaries"] = (*Handler).arrowSearchEvalRunSummaries
+	arrowDispatch["getEvalRunView"] = (*Handler).arrowEvalRunView
+	arrowDispatch["getEvalCase"] = (*Handler).arrowEvalCase
+	arrowDispatch["getEvalStep"] = (*Handler).arrowEvalStep
+	arrowDispatch["getEvalDatasetOverview"] = (*Handler).arrowEvalDatasetOverview
+	arrowDispatch["getEvalDatasetCaseOutcomes"] = (*Handler).arrowEvalDatasetCaseOutcomes
+	arrowDispatch["getEvalStepErrorFacets"] = (*Handler).arrowEvalStepErrorFacets
 }
 
 func appendEvalArrowErrors(badRequest, notFound []error) ([]error, []error) {
@@ -115,153 +139,99 @@ func mapEvalStoreError(err error) error {
 	}
 }
 
-func (h *Handler) handleEvals(ctx context.Context, req *jsonrpc2.Request) (any, bool, error) {
-	switch req.Method {
-	case "getEvalAttributeDefinitions":
-		res, err := h.getEvalAttributeDefinitions(ctx, req)
-		return res, true, err
-	case "searchEvalRunSummaries":
-		res, err := h.searchEvalRunSummaries(ctx, req)
-		return res, true, err
-	case "getEvalRunView":
-		res, err := h.getEvalRunView(ctx, req)
-		return res, true, err
-	case "getEvalCase":
-		res, err := h.getEvalCase(ctx, req)
-		return res, true, err
-	case "getEvalStep":
-		res, err := h.getEvalStep(ctx, req)
-		return res, true, err
-	case "getEvalDatasetOverview":
-		res, err := h.getEvalDatasetOverview(ctx, req)
-		return res, true, err
-	case "getEvalDatasetCaseOutcomes":
-		res, err := h.getEvalDatasetCaseOutcomes(ctx, req)
-		return res, true, err
-	case "getEvalStepErrorFacets":
-		res, err := h.getEvalStepErrorFacets(ctx, req)
-		return res, true, err
-	case "addEvalTag":
-		res, err := h.addEvalTag(ctx, req)
-		return res, true, err
-	case "removeEvalTag":
-		res, err := h.removeEvalTag(ctx, req)
-		return res, true, err
-	case "setEvalNote":
-		res, err := h.setEvalNote(ctx, req)
-		return res, true, err
-	case "listEvalTags":
-		res, err := h.listEvalTags(ctx, req)
-		return res, true, err
-	case "deleteEvalRun":
-		res, err := h.deleteEvalRun(ctx, req)
-		return res, true, err
-	case "clearEvals":
-		res, err := h.clearEvals(ctx, req)
-		return res, true, err
-	default:
-		return nil, false, nil
+func (h *Handler) arrowEvalAttributeDefinitions(ctx context.Context, params json.RawMessage) (*arrowread.Result, error) {
+	if err := validateNoParams(params); err != nil {
+		return nil, jsonrpc2.ErrInvalidParams
 	}
+	query, args, err := searchindex.DefinitionsArrowSQL("experiment", "")
+	if err != nil {
+		return nil, err
+	}
+	return h.arrowRead(ctx, func(db *sql.DB) (*arrowread.Result, error) {
+		return arrowread.Read(ctx, db, query, args...)
+	})
 }
 
-// A map rather than a switch avoids matching Arrow-only cases as extra RPC
-// method names in OpenRPC and parameter coverage checks.
-func (h *Handler) readArrowEvals(ctx context.Context, method string, params json.RawMessage) (*arrowread.Result, bool, error) {
-	readers := map[string]func(context.Context, json.RawMessage) (*arrowread.Result, error){
-		"getEvalAttributeDefinitions": func(ctx context.Context, params json.RawMessage) (*arrowread.Result, error) {
-			if err := validateNoParams(params); err != nil {
-				return nil, jsonrpc2.ErrInvalidParams
-			}
-			query, args, err := searchindex.DefinitionsArrowSQL("experiment", "")
-			if err != nil {
-				return nil, err
-			}
-			return h.arrowRead(ctx, func(db *sql.DB) (*arrowread.Result, error) {
-				return arrowread.Read(ctx, db, query, args...)
-			})
-		},
-		"searchEvalRunSummaries": func(ctx context.Context, params json.RawMessage) (*arrowread.Result, error) {
-			opts, err := parseSearchEvalRunSummariesParams(params)
-			if err != nil {
-				return nil, err
-			}
-			return h.arrowRead(ctx, func(db *sql.DB) (*arrowread.Result, error) {
-				return evals.SearchRunSummariesArrow(ctx, db, opts)
-			})
-		},
-		"getEvalRunView": func(ctx context.Context, params json.RawMessage) (*arrowread.Result, error) {
-			runID, query, err := parseGetEvalRunViewParams(params)
-			if err != nil {
-				return nil, err
-			}
-			return h.arrowRead(ctx, func(db *sql.DB) (*arrowread.Result, error) {
-				return evals.GetRunViewArrow(ctx, db, runID, query)
-			})
-		},
-		"getEvalCase": func(ctx context.Context, params json.RawMessage) (*arrowread.Result, error) {
-			runIDs, caseID, err := parseGetEvalCaseParams(params)
-			if err != nil {
-				return nil, err
-			}
-			return h.arrowRead(ctx, func(db *sql.DB) (*arrowread.Result, error) {
-				return evals.GetCaseArrow(ctx, db, runIDs, caseID)
-			})
-		},
-		"getEvalStep": func(ctx context.Context, params json.RawMessage) (*arrowread.Result, error) {
-			arrowParams, err := decodePositionalParams(params, 1, 2)
-			if err != nil {
-				return nil, err
-			}
-			stepID, err := parseIDParam(arrowParams[0], ErrInvalidEvalStepID, normalizeUUID)
-			if err != nil {
-				return nil, err
-			}
-			var runID *string
-			if len(arrowParams) == 2 && arrowParams[1] != nil {
-				id, runErr := parseIDParam(arrowParams[1], ErrInvalidEvalRunID, normalizeUUID)
-				if runErr != nil {
-					return nil, runErr
-				}
-				runID = &id
-			}
-			return h.arrowRead(ctx, func(db *sql.DB) (*arrowread.Result, error) {
-				return evals.GetStepArrow(ctx, db, stepID, runID)
-			})
-		},
-		"getEvalDatasetOverview": func(ctx context.Context, params json.RawMessage) (*arrowread.Result, error) {
-			opts, err := parseGetEvalDatasetOverviewParams(params)
-			if err != nil {
-				return nil, err
-			}
-			return h.arrowRead(ctx, func(db *sql.DB) (*arrowread.Result, error) {
-				return evals.GetDatasetOverviewArrow(ctx, db, opts)
-			})
-		},
-		"getEvalDatasetCaseOutcomes": func(ctx context.Context, params json.RawMessage) (*arrowread.Result, error) {
-			opts, err := parseGetEvalDatasetCaseOutcomesParams(params)
-			if err != nil {
-				return nil, err
-			}
-			return h.arrowRead(ctx, func(db *sql.DB) (*arrowread.Result, error) {
-				return evals.GetDatasetCaseOutcomesArrow(ctx, db, opts)
-			})
-		},
-		"getEvalStepErrorFacets": func(ctx context.Context, params json.RawMessage) (*arrowread.Result, error) {
-			opts, err := parseGetEvalStepErrorFacetsParams(params)
-			if err != nil {
-				return nil, err
-			}
-			return h.arrowRead(ctx, func(db *sql.DB) (*arrowread.Result, error) {
-				return evals.GetStepErrorFacetsArrow(ctx, db, opts)
-			})
-		},
+func (h *Handler) arrowSearchEvalRunSummaries(ctx context.Context, params json.RawMessage) (*arrowread.Result, error) {
+	opts, err := parseSearchEvalRunSummariesParams(params)
+	if err != nil {
+		return nil, err
 	}
-	read, ok := readers[method]
-	if !ok {
-		return nil, false, nil
+	return h.arrowRead(ctx, func(db *sql.DB) (*arrowread.Result, error) {
+		return evals.SearchRunSummariesArrow(ctx, db, opts)
+	})
+}
+
+func (h *Handler) arrowEvalRunView(ctx context.Context, params json.RawMessage) (*arrowread.Result, error) {
+	runID, query, err := parseGetEvalRunViewParams(params)
+	if err != nil {
+		return nil, err
 	}
-	res, err := read(ctx, params)
-	return res, true, err
+	return h.arrowRead(ctx, func(db *sql.DB) (*arrowread.Result, error) {
+		return evals.GetRunViewArrow(ctx, db, runID, query)
+	})
+}
+
+func (h *Handler) arrowEvalCase(ctx context.Context, params json.RawMessage) (*arrowread.Result, error) {
+	runIDs, caseID, err := parseGetEvalCaseParams(params)
+	if err != nil {
+		return nil, err
+	}
+	return h.arrowRead(ctx, func(db *sql.DB) (*arrowread.Result, error) {
+		return evals.GetCaseArrow(ctx, db, runIDs, caseID)
+	})
+}
+
+func (h *Handler) arrowEvalStep(ctx context.Context, params json.RawMessage) (*arrowread.Result, error) {
+	arrowParams, err := decodePositionalParams(params, 1, 2)
+	if err != nil {
+		return nil, err
+	}
+	stepID, err := parseIDParam(arrowParams[0], ErrInvalidEvalStepID, normalizeUUID)
+	if err != nil {
+		return nil, err
+	}
+	var runID *string
+	if len(arrowParams) == 2 && arrowParams[1] != nil {
+		id, runErr := parseIDParam(arrowParams[1], ErrInvalidEvalRunID, normalizeUUID)
+		if runErr != nil {
+			return nil, runErr
+		}
+		runID = &id
+	}
+	return h.arrowRead(ctx, func(db *sql.DB) (*arrowread.Result, error) {
+		return evals.GetStepArrow(ctx, db, stepID, runID)
+	})
+}
+
+func (h *Handler) arrowEvalDatasetOverview(ctx context.Context, params json.RawMessage) (*arrowread.Result, error) {
+	opts, err := parseGetEvalDatasetOverviewParams(params)
+	if err != nil {
+		return nil, err
+	}
+	return h.arrowRead(ctx, func(db *sql.DB) (*arrowread.Result, error) {
+		return evals.GetDatasetOverviewArrow(ctx, db, opts)
+	})
+}
+
+func (h *Handler) arrowEvalDatasetCaseOutcomes(ctx context.Context, params json.RawMessage) (*arrowread.Result, error) {
+	opts, err := parseGetEvalDatasetCaseOutcomesParams(params)
+	if err != nil {
+		return nil, err
+	}
+	return h.arrowRead(ctx, func(db *sql.DB) (*arrowread.Result, error) {
+		return evals.GetDatasetCaseOutcomesArrow(ctx, db, opts)
+	})
+}
+
+func (h *Handler) arrowEvalStepErrorFacets(ctx context.Context, params json.RawMessage) (*arrowread.Result, error) {
+	opts, err := parseGetEvalStepErrorFacetsParams(params)
+	if err != nil {
+		return nil, err
+	}
+	return h.arrowRead(ctx, func(db *sql.DB) (*arrowread.Result, error) {
+		return evals.GetStepErrorFacetsArrow(ctx, db, opts)
+	})
 }
 
 func (h *Handler) getEvalAttributeDefinitions(ctx context.Context, req *jsonrpc2.Request) (any, error) {
@@ -798,5 +768,5 @@ func (h *Handler) clearEvals(ctx context.Context, req *jsonrpc2.Request) (any, e
 	if err := validateNoParams(req.Params); err != nil {
 		return nil, jsonrpc2.ErrInvalidParams
 	}
-	return h.clearSignal(ctx, evals.Clear, "Evals cleared successfully")
+	return h.clearSignal(ctx, req, evals.Clear, "Evals cleared successfully")
 }

@@ -31,7 +31,7 @@ with {{if .CTEs}}{{.CTEs}},
 				max(d.timestamp) as last_dp_ts,
 				count(distinct d.series_id) as series_count,
 				count(*) as datapoint_count,
-				arg_max(coalesce(d.double_value, d.int_value), d.timestamp) filter (where fm.metric_type in ('Gauge', 'Sum')) as last_value
+				last(coalesce(d.double_value, d.int_value) order by d.timestamp, d.id) filter (where fm.metric_type in ('Gauge', 'Sum') and (d.double_value is not null or d.int_value is not null) and d.timestamp is not null) as last_value
 			from metric_points d
 			inner join candidate_metrics fm on d.metric_id = fm.id
 			{{.DatapointWhere}}

@@ -554,3 +554,56 @@ func TestAttributeMethodsAcceptNoParams(t *testing.T) {
 		})
 	}
 }
+
+func TestZeroArgMethodsRejectUnexpectedParamsWithoutMutatingStore(t *testing.T) {
+	handler := setupHandlerWithData(t)
+	require.NoError(t, handler.store.WithConn(func(conn driver.Conn) error {
+		return metrics.Ingest(context.Background(), conn, buildTestMetrics())
+	}))
+
+	countRows := func(table string) int {
+		var count int
+		require.NoError(t, handler.store.WithDBRead(func(db *sql.DB) error {
+			return db.QueryRowContext(context.Background(), "select count(*) from "+table).Scan(&count)
+		}))
+		return count
+	}
+
+	for _, method := range []string{"clearTraces", "clearLogs", "clearMetrics", "getStats"} {
+		for _, badParams := range []any{
+			[]any{"one-record"},
+			[]any{nil},
+			map[string]any{"extra": 1},
+			"unexpected",
+		} {
+			result, err := handler.Handle(context.Background(), createRequest(method, badParams))
+			assert.Nil(t, result, "%s with %#v", method, badParams)
+			assert.ErrorIs(t, err, jsonrpc2.ErrInvalidParams, "%s with %#v", method, badParams)
+		}
+	}
+
+	assert.Equal(t, 1, countRows("spans"))
+	assert.Equal(t, 1, countRows("logs"))
+	assert.Equal(t, 1, countRows("metric_records"))
+
+	for _, method := range []string{"getStats", "clearTraces", "clearLogs", "clearMetrics"} {
+		for _, emptyParams := range []any{nil, []any{}, map[string]any{}} {
+			if method != "getStats" && emptyParams != nil {
+				continue
+			}
+			result, err := handler.Handle(context.Background(), createRequest(method, emptyParams))
+			require.NoError(t, err, "%s with %#v", method, emptyParams)
+			assert.NotNil(t, result)
+		}
+	}
+	assert.Equal(t, 0, countRows("spans"))
+	assert.Equal(t, 0, countRows("logs"))
+	assert.Equal(t, 0, countRows("metric_records"))
+}
+
+func TestUnknownRPCMethodWithNamedParamsReturnsMethodNotFound(t *testing.T) {
+	h := setupHandler(t)
+	result, err := h.Handle(context.Background(), createRequest("nonexistentMethod", map[string]any{"foo": "bar"}))
+	assert.Nil(t, result)
+	assert.ErrorIs(t, err, jsonrpc2.ErrMethodNotFound)
+}

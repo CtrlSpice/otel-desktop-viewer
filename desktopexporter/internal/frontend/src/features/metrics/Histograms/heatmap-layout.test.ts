@@ -65,6 +65,26 @@ describe('computeHeatmapLayout', () => {
     expect(heatmapNeedsHorizontalScroll(layout, 800)).toBe(false)
   })
 
+  it('ignores floating-point round-off when all columns fit exactly', () => {
+    for (const opts of [
+      { containerWidth: 89, plotInsetX: 0, columnCount: 11 },
+      { containerWidth: 250, plotInsetX: 72, columnCount: 11 },
+    ]) {
+      const layout = computeHeatmapLayout(opts)
+      expect(layout.chartWidth).toBeGreaterThan(opts.containerWidth)
+      expect(heatmapNeedsHorizontalScroll(layout, opts.containerWidth)).toBe(
+        false
+      )
+    }
+
+    const overflowing = computeHeatmapLayout({
+      containerWidth: 230,
+      plotInsetX: insetX,
+      columnCount: 11,
+    })
+    expect(heatmapNeedsHorizontalScroll(overflowing, 230)).toBe(true)
+  })
+
   it('caps plot height to the global max', () => {
     expect(
       computeHeatmapPlotHeight({

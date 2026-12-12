@@ -49,7 +49,7 @@ func GetStats(ctx context.Context, db *sql.DB, sizeBytes int64, maxSizeBytes int
 			'logs', (select json_object(
 				'logCount',     count(*),
 				'errorCount',   count(*) filter (where severity_number >= 17),
-				'lastReceived', cast(coalesce(max(nullif(timestamp, 0)), max(observed_timestamp)) as varchar)
+				'lastReceived', cast(max(coalesce(nullif(timestamp, 0), observed_timestamp)) as varchar)
 			) from logs),
 			'metrics', (select json_object(
 				-- metric_records includes Metrics with no datapoints.

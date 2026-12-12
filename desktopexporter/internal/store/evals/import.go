@@ -6,7 +6,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -266,17 +265,12 @@ func dispatchFormatImport(
 		if err != nil {
 			return err
 		}
-		var prefix [64]byte
-		n, readErr := io.ReadFull(f, prefix[:])
+		isArray, peekErr := peekJSONRootIsArray(f, maxSingleJSONFileBytes)
 		_ = f.Close()
-		if readErr != nil && !errors.Is(readErr, io.EOF) && !errors.Is(readErr, io.ErrUnexpectedEOF) {
-			return fmt.Errorf("%w: %w", ErrInvalidContainer, readErr)
+		if peekErr != nil {
+			return peekErr
 		}
-		trimmed := stripUTF8BOM(prefix[:n])
-		for len(trimmed) > 0 && (trimmed[0] == ' ' || trimmed[0] == '\t' || trimmed[0] == '\r' || trimmed[0] == '\n') {
-			trimmed = trimmed[1:]
-		}
-		if len(trimmed) > 0 && trimmed[0] == '[' {
+		if isArray {
 			return streamGenericJSONArray(ctx, rawPath, stem, sourcePath, emit)
 		}
 		raw, _, err := readRegularFileBounded(rawPath, maxSingleJSONFileBytes)

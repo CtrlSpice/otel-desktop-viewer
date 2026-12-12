@@ -118,8 +118,8 @@ func (h *Handler) getTraceLogSummaries(ctx context.Context, req *jsonrpc2.Reques
 	})
 }
 
-func (h *Handler) clearLogs(ctx context.Context) (any, error) {
-	return h.clearSignal(ctx, logs.Clear, "Logs cleared successfully")
+func (h *Handler) clearLogs(ctx context.Context, req *jsonrpc2.Request) (any, error) {
+	return h.clearSignal(ctx, req, logs.Clear, "Logs cleared successfully")
 }
 
 // getLog returns the full LogData for a single log row identified by

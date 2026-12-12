@@ -287,11 +287,13 @@ func mapTabularRow(row Value, defaultOrd uint64, defaults tabularExpGroupKey, de
 		SourceCaseID: sourceCaseID,
 		Ordinal:      caseOrd,
 		Name:         firstString(row.Field("case_name"), nestedCase.Field("name")),
-		Input: firstRecorded(
+		// Use firstPresent for Input and Target so an explicit JSON null is preserved
+		// instead of falling back, while firstRecorded skips null for Metadata.
+		Input: firstPresent(
 			row.Field("input", "prompt", "question", "messages", "query"),
 			nestedCase.Field("input"),
 		),
-		Target: firstRecorded(
+		Target: firstPresent(
 			row.Field("target", "expected", "ground_truth", "reference", "ideal"),
 			nestedCase.Field("target"),
 		),

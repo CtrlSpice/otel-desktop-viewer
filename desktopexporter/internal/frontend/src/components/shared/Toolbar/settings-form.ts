@@ -401,6 +401,7 @@ function validateEndpoint(raw: string): string | undefined {
     }
     const afterScheme = trimmed.slice(trimmed.indexOf('://') + 3)
     const authority = afterScheme.split(/[/?#]/, 1)[0] ?? ''
+    const rawPath = afterScheme.slice(authority.length)
     if (
       authority.includes('@') ||
       parsed.username ||
@@ -411,7 +412,10 @@ function validateEndpoint(raw: string): string | undefined {
     ) {
       return 'Endpoint cannot include credentials, query parameters, or fragments.'
     }
-    if (parsed.pathname !== '' && parsed.pathname !== '/') {
+    if (
+      (rawPath !== '' && rawPath !== '/') ||
+      (parsed.pathname !== '' && parsed.pathname !== '/')
+    ) {
       return 'Endpoint URL cannot include a path.'
     }
     if (authority.endsWith(':')) {

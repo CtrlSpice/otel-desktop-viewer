@@ -7,6 +7,8 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"reflect"
+	"strings"
 	"unicode/utf8"
 
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/server/rpc"
@@ -83,16 +85,60 @@ func decodeStrictJSONObject(w http.ResponseWriter, r *http.Request, target any) 
 		http.Error(w, "Request body must be a JSON object", http.StatusBadRequest)
 		return false
 	}
+	// encoding/json matches struct fields case-insensitively and overwrites
+	// duplicate keys. Scan top-level tokens first to reject both.
+	rawFields, duplicates, scanErr := scanJSONObject(trimmed)
+	if scanErr != nil {
+		if errors.Is(scanErr, errJSONTrailing) {
+			http.Error(w, "Unexpected trailing JSON value", http.StatusBadRequest)
+		} else {
+			http.Error(w, "Invalid JSON payload", http.StatusBadRequest)
+		}
+		return false
+	}
+	if len(duplicates) > 0 || !hasExactStructJSONKeys(rawFields, target) {
+		http.Error(w, "Invalid JSON payload", http.StatusBadRequest)
+		return false
+	}
 	decoder := json.NewDecoder(bytes.NewReader(trimmed))
 	decoder.DisallowUnknownFields()
 	if err := decoder.Decode(target); err != nil {
 		http.Error(w, "Invalid JSON payload", http.StatusBadRequest)
 		return false
 	}
-	var trailing any
-	if err := decoder.Decode(&trailing); err != io.EOF {
-		http.Error(w, "Unexpected trailing JSON value", http.StatusBadRequest)
+	return true
+}
+
+func hasExactStructJSONKeys(rawFields map[string]json.RawMessage, target any) bool {
+	val := reflect.ValueOf(target)
+	if val.Kind() != reflect.Pointer || val.IsNil() {
 		return false
+	}
+	elem := val.Elem()
+	if elem.Kind() != reflect.Struct {
+		return false
+	}
+	typ := elem.Type()
+	allowed := make(map[string]struct{}, typ.NumField())
+	for i := range typ.NumField() {
+		field := typ.Field(i)
+		if !field.IsExported() {
+			continue
+		}
+		tag := field.Tag.Get("json")
+		if tag == "-" {
+			continue
+		}
+		name, _, _ := strings.Cut(tag, ",")
+		if name == "" {
+			name = field.Name
+		}
+		allowed[name] = struct{}{}
+	}
+	for key := range rawFields {
+		if _, ok := allowed[key]; !ok {
+			return false
+		}
 	}
 	return true
 }

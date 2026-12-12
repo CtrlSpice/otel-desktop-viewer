@@ -26,7 +26,15 @@ export type WallClockDisambiguation = 'reject' | 'earlier' | 'later'
 
 const zonedPartsFormatters = new Map<string, Intl.DateTimeFormat>()
 const EXPLICIT_OFFSET_DATE_TIME =
-  /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,3}))?(Z|[+-](?:\d{2}:\d{2}(?::\d{2})?|\d{4}(?:\d{2})?))$/i
+  /^([+-]?\d{4,})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,3}))?(Z|[+-](?:\d{2}:\d{2}(?::\d{2})?|\d{4}(?:\d{2})?))$/i
+
+function pad(value: number, width = 2): string {
+  return String(value).padStart(width, '0')
+}
+
+function formatYear(year: number): string {
+  return year < 0 ? `-${pad(-year, 4)}` : pad(year, 4)
+}
 
 /** Validate an IANA name and return the runtime's canonical spelling. */
 export function normalizeTimezone(value: string): Timezone | null {
@@ -74,6 +82,7 @@ function zonedPartsFormatter(timezone: string): Intl.DateTimeFormat {
   if (!formatter) {
     formatter = new Intl.DateTimeFormat('en-CA', {
       timeZone: timezone,
+      era: 'short',
       year: 'numeric',
       month: '2-digit',
       day: '2-digit',
@@ -98,14 +107,18 @@ type WallClock = {
 }
 
 function wallClockAt(timestamp: number, timezone: string): WallClock {
+  const parts = zonedPartsFormatter(timezone).formatToParts(new Date(timestamp))
   const values = new Map(
-    zonedPartsFormatter(timezone)
-      .formatToParts(new Date(timestamp))
-      .filter(part => part.type !== 'literal')
+    parts
+      .filter(part => part.type !== 'literal' && part.type !== 'era')
       .map(part => [part.type, Number(part.value)])
   )
+  const era = parts.find(part => part.type === 'era')?.value
+  const rawYear = values.get('year') ?? 0
+  // Intl emits proleptic Gregorian years with era (1 BC = ISO 0000, 2 BC = -0001).
+  const year = era === 'BC' || era === 'BCE' ? 1 - rawYear : rawYear
   return {
-    year: values.get('year') ?? 0,
+    year,
     month: values.get('month') ?? 0,
     day: values.get('day') ?? 0,
     hour: values.get('hour') ?? 0,
@@ -185,8 +198,9 @@ function parseExplicitOffsetDateTime(
   if (!match) return { matched: false }
 
   const [, year, month, day, hour, minute, second, fraction = '', zone] = match
+  const parsedYear = Number(year)
   const wall: WallClock = {
-    year: Number(year),
+    year: parsedYear === 0 ? 0 : parsedYear,
     month: Number(month),
     day: Number(day),
     hour: Number(hour),
@@ -195,6 +209,9 @@ function parseExplicitOffsetDateTime(
     millisecond: Number(fraction.padEnd(3, '0')),
   }
   const naive = wallClockEpoch(wall)
+  if (!Number.isFinite(naive)) {
+    return { matched: true, timestamp: null }
+  }
   const utcWall = wallClockAt(naive, 'UTC')
   const offsetDigits =
     zone.toUpperCase() === 'Z' ? '' : zone.slice(1).replaceAll(':', '')
@@ -217,9 +234,13 @@ function parseExplicitOffsetDateTime(
       ? 0
       : (zone.startsWith('-') ? -1 : 1) *
         (offsetParts[0] * 3600 + offsetParts[1] * 60 + offsetParts[2])
+  const timestamp = naive - offsetSeconds * 1000
+  if (!isDateTimestamp(timestamp)) {
+    return { matched: true, timestamp: null }
+  }
   return {
     matched: true,
-    timestamp: naive - offsetSeconds * 1000,
+    timestamp,
   }
 }
 
@@ -310,14 +331,13 @@ export function formatEditableDateTime(
   const offsetHours = Math.floor(absoluteOffset / 3600)
   const offsetMinutes = Math.floor((absoluteOffset % 3600) / 60)
   const offsetRemainderSeconds = absoluteOffset % 60
-  const pad = (value: number, width = 2) => String(value).padStart(width, '0')
   const offset =
     offsetSeconds === 0
       ? 'Z'
       : `${sign}${pad(offsetHours)}:${pad(offsetMinutes)}${
           offsetRemainderSeconds ? `:${pad(offsetRemainderSeconds)}` : ''
         }`
-  return `${pad(wall.year, 4)}-${pad(wall.month)}-${pad(wall.day)}T${pad(
+  return `${formatYear(wall.year)}-${pad(wall.month)}-${pad(wall.day)}T${pad(
     wall.hour
   )}:${pad(wall.minute)}:${pad(wall.second)}.${pad(wall.millisecond, 3)}${offset}`
 }
@@ -386,9 +406,8 @@ export function formatDateTimeMs(
 export function formatDateTimeParts(ms: number, timezone: Timezone) {
   const date = new Date(ms)
   const wall = wallClockAt(date.getTime(), resolveTimezoneName(timezone))
-  const pad = (value: number, width = 2) => String(value).padStart(width, '0')
   return {
-    date: `${pad(wall.year, 4)}-${pad(wall.month)}-${pad(wall.day)}`,
+    date: `${formatYear(wall.year)}-${pad(wall.month)}-${pad(wall.day)}`,
     time: `${pad(wall.hour)}:${pad(wall.minute)}:${pad(wall.second)}.${pad(wall.millisecond, 3)}`,
     timezone: formatTimezoneLabel(timezone, date),
   }
@@ -411,7 +430,8 @@ export function formatTimestamp(
   timezone: Timezone,
   resolution: TimestampResolution = 'nanoseconds'
 ): string {
-  let epochMs = Number(ns / 1_000_000n)
+  const remMs = ns % 1_000_000n
+  const epochMs = Number(remMs < 0n ? ns / 1_000_000n - 1n : ns / 1_000_000n)
   let fractionalNs = ((ns % 1_000_000_000n) + 1_000_000_000n) % 1_000_000_000n
   let fractional = fractionalNs.toString().padStart(9, '0')
   let date = new Date(epochMs)
@@ -501,7 +521,8 @@ export function traceSummaryDurationNs(
 const DURATION_UNITS = new Map<string, bigint>([
   ['ns', 1n],
   ['us', 1_000n],
-  ['µs', 1_000n],
+  ['\u00B5s', 1_000n],
+  ['\u03BCs', 1_000n],
   ['ms', 1_000_000n],
   ['s', 1_000_000_000n],
   ['m', 60_000_000_000n],
@@ -509,7 +530,7 @@ const DURATION_UNITS = new Map<string, bigint>([
   ['h', 3_600_000_000_000n],
 ])
 
-const DURATION_RE = /^(\d+(?:\.\d+)?)\s*([a-zµ]+)$/i
+const DURATION_RE = /^(\d+(?:\.\d+)?)\s*([a-z\u00B5\u03BC]+)$/i
 
 /**
  * Parse a human-readable duration string into nanoseconds.

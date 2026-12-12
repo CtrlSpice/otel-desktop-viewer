@@ -21,11 +21,11 @@ import (
 func InTransaction(ctx context.Context, conn driver.Conn, fn func() error) (err error) {
 	exec, ok := conn.(driver.ExecerContext)
 	if !ok {
-		return fmt.Errorf("InTransaction: %w: connection cannot execute statements", ErrIngestInternal)
+		return fmt.Errorf("InTransaction: %w: %w: connection cannot execute statements", ErrIngestInternal, ErrNotRowFault)
 	}
 
-	if _, err := exec.ExecContext(ctx, "begin transaction", nil); err != nil {
-		return fmt.Errorf("InTransaction: %w: begin: %w", ErrIngestInternal, err)
+	if _, beginErr := exec.ExecContext(ctx, "begin transaction", nil); beginErr != nil {
+		return fmt.Errorf("InTransaction: %w: %w: begin: %w", ErrIngestInternal, ErrNotRowFault, beginErr)
 	}
 
 	// Closing ignores cancellation at both ends. Ingest owns one connection for
@@ -33,22 +33,30 @@ func InTransaction(ctx context.Context, conn driver.Conn, fn func() error) (err 
 	// batch with "cannot start a transaction within a transaction" -- and that
 	// begin returns before reaching any rollback, so nothing recovers it.
 	closeCtx := context.WithoutCancel(ctx)
+	ok = false
 
 	defer func() {
-		if err != nil {
+		if !ok {
 			if _, rbErr := exec.ExecContext(closeCtx, "rollback", nil); rbErr != nil {
-				err = errors.Join(err, fmt.Errorf("InTransaction: rollback: %w", rbErr))
+				rbWrapped := fmt.Errorf("InTransaction: %w: rollback: %w", ErrNotRowFault, rbErr)
+				if err != nil {
+					err = errors.Join(err, rbWrapped)
+				} else {
+					err = rbWrapped
+				}
 			}
 			return
 		}
 		if _, cErr := exec.ExecContext(closeCtx, "commit", nil); cErr != nil {
-			err = fmt.Errorf("InTransaction: %w: commit: %w", ErrIngestInternal, cErr)
+			err = fmt.Errorf("InTransaction: %w: %w: commit: %w", ErrIngestInternal, ErrNotRowFault, cErr)
 			// Harmless if the failed commit already closed it, essential if not.
 			if _, rbErr := exec.ExecContext(closeCtx, "rollback", nil); rbErr != nil {
-				err = errors.Join(err, fmt.Errorf("InTransaction: rollback after failed commit: %w", rbErr))
+				err = errors.Join(err, fmt.Errorf("InTransaction: %w: rollback after failed commit: %w", ErrNotRowFault, rbErr))
 			}
 		}
 	}()
 
-	return fn()
+	err = fn()
+	ok = err == nil
+	return err
 }

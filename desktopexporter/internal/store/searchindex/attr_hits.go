@@ -241,8 +241,10 @@ func appendPathsFilter(ownerClause, pathJSON, kind string, params *[]search.Name
 
 func scalarValueExpr(kind string) (search.ResolvedExpression, bool) {
 	switch kind {
-	case "string", "bool", "empty":
+	case "string", "empty":
 		return search.ResolvedExpression{SQL: "v.value", OperandMode: search.TextOperand}, true
+	case "bool":
+		return search.ResolvedExpression{SQL: "v.value", OperandMode: search.BooleanOperand}, true
 	case "int64":
 		return search.ResolvedExpression{SQL: "try_cast(v.value as bigint)", OperandMode: search.AttributeSignedIntegerOperand}, true
 	case "double":
@@ -425,9 +427,7 @@ func compileMultiOwnedCatalogueAttr(signal string, owners []string, rawOwnerLabe
 	if err := validateOperatorAndValue(kind, mode, q, params); err != nil {
 		return planNode{}, err
 	}
-	if op == "IS NULL" {
-		// For non-context attribute owners (MissingIsNull == false), PresentSQL requires
-		// an existing key and non-empty scalar/document expression is never SQL NULL.
+	if op == "IS NULL" && (len(owners) > 1 || len(field.UnscopedPath()) > 0) {
 		return makePlanConst(false), nil
 	}
 
@@ -473,6 +473,12 @@ func compileMultiOwnedCatalogueAttr(signal string, owners []string, rawOwnerLabe
 		(kind == "double" && isNumericDoubleOp(op))
 
 	switch {
+	case op == "IS NULL":
+		signalParam := addParam(params, "attr_signal", signal)
+		ownerParam := addParam(params, "attr_owner", owners[0])
+		hitSQL = "select o.id from search_owners o where o.signal = " + signalParam + " and o.owner = " + ownerParam +
+			" and not exists (select 1 from search_postings sp where sp.owner_id = o.id and sp.path_id in (select id from " + pathsCTE + "))"
+
 	case op == "IS NOT NULL":
 		whereClause := ""
 		if pathFilter != "true" {

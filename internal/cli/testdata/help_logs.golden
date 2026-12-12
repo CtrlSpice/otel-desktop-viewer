@@ -1,4 +1,4 @@
-🪵 Search existing log summaries in the running viewer. The default window is the last hour; output uses aligned columns unless --json is set.
+🪵 Search existing log summaries in the running viewer. The default window is the last hour; output uses aligned columns unless --json is set. Use query when you need status, text, or attribute filtering.
 
 USAGE
   otel-desktop-viewer logs [flags]

@@ -4,8 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"os"
-	"regexp"
 	"testing"
 
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/features"
@@ -133,7 +131,7 @@ func TestPositionalParamsPassThroughUntouched(t *testing.T) {
 	}
 }
 
-// TestEveryMethodHasParamNames catches a method added to the dispatcher
+// TestEveryMethodHasParamNames catches a method added to either dispatch table
 // without a name list, which would otherwise fail only when somebody first
 // tried to call it by name.
 func TestEveryMethodHasParamNames(t *testing.T) {
@@ -153,35 +151,28 @@ func TestEveryMethodHasParamNames(t *testing.T) {
 		"getEvalAttributeDefinitions":   true,
 		"clearEvals":                    true,
 	}
-	for _, m := range dispatchedMethods() {
+	for m := range rpcDispatch {
 		if unnamed[m] {
 			continue
 		}
 		_, ok := MethodParamNames[m]
-		require.True(t, ok, "method %q has no entry in MethodParamNames", m)
+		require.True(t, ok, "RPC method %q has no entry in MethodParamNames", m)
 	}
-}
-
-// dispatchedMethods reads the method names out of Handle's switch in the
-// source, so the coverage test above cannot be satisfied by a hand-copied
-// list that quietly falls behind the dispatcher.
-func dispatchedMethods() []string {
-	files := []string{"handler.go"}
-	if features.EvalsBuilt {
-		files = append(files, "evals_enabled.go")
-	}
-	var out []string
-	re := regexp.MustCompile(`case "([a-zA-Z.]+)":`)
-	for _, file := range files {
-		src, err := os.ReadFile(file)
-		if err != nil {
-			panic(err)
+	for m := range arrowDispatch {
+		paramMethod := m
+		if m == "getSpanLogs" {
+			paramMethod = "getSpan"
 		}
-		for _, m := range re.FindAllSubmatch(src, -1) {
-			out = append(out, string(m[1]))
+		if unnamed[paramMethod] {
+			continue
 		}
+		_, ok := MethodParamNames[paramMethod]
+		require.True(t, ok, "Arrow method %q (params %q) has no entry in MethodParamNames", m, paramMethod)
 	}
-	return out
+	_, hasEvalsRPC := rpcDispatch["searchEvalRunSummaries"]
+	_, hasEvalsArrow := arrowDispatch["searchEvalRunSummaries"]
+	assert.Equal(t, features.EvalsBuilt, hasEvalsRPC)
+	assert.Equal(t, features.EvalsBuilt, hasEvalsArrow)
 }
 
 // TestVariadicMethodsRefuseNamedParams pins the exception, because it is the

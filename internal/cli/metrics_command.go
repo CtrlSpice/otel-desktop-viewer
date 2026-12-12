@@ -31,7 +31,8 @@ func newMetricsCommand(client *http.Client, now func() time.Time) *cobra.Command
 		Short: "📈 Search metrics in a running viewer",
 		Long: "📈 Search existing metric summaries in the running viewer. " +
 			"The default window is the last hour; output uses aligned columns unless --json is set. " +
-			"Use metricRef to inspect or export a Metric.",
+			"Use metricRef to inspect or export a Metric. " +
+			"Use query when you need status, text, or attribute filtering.",
 		Example: "  otel-desktop-viewer metrics\n" +
 			"  otel-desktop-viewer metrics --service checkout --since 30m\n" +
 			"  otel-desktop-viewer metrics --start 2026-10-02T08:00:00Z --end 2026-10-02T09:00:00Z --json",

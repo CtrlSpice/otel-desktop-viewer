@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"io"
 	"strconv"
 	"strings"
 
@@ -21,24 +22,24 @@ import (
 
 type discoveryOptions struct {
 	Kind            string            `json:"kind"`
-	Signal          string            `json:"signal"`
-	OwnerType       string            `json:"ownerType"`
-	ServiceName     *string           `json:"serviceName"`
-	Namespace       *string           `json:"namespace"`
-	ServiceIdentity *string           `json:"serviceIdentity"`
-	TargetIdentity  *string           `json:"targetIdentity"`
-	Key             *string           `json:"key"`
-	StartTime       *string           `json:"startTime"`
-	EndTime         *string           `json:"endTime"`
-	Limit           *uint64           `json:"limit"`
-	Offset          uint64            `json:"offset"`
-	Term            string            `json:"term"`
-	SortBy          string            `json:"sortBy"`
-	SortDirection   string            `json:"sortDirection"`
-	Queries         *discoveryQueries `json:"queries"`
-	ValueKind       string            `json:"valueKind"`
-	ValueRef        string            `json:"valueRef"`
-	Locale          string            `json:"locale"`
+	Signal          string            `json:"signal,omitempty"`
+	OwnerType       string            `json:"ownerType,omitempty"`
+	ServiceName     *string           `json:"serviceName,omitempty"`
+	Namespace       *string           `json:"namespace,omitempty"`
+	ServiceIdentity *string           `json:"serviceIdentity,omitempty"`
+	TargetIdentity  *string           `json:"targetIdentity,omitempty"`
+	Key             *string           `json:"key,omitempty"`
+	StartTime       *string           `json:"startTime,omitempty"`
+	EndTime         *string           `json:"endTime,omitempty"`
+	Limit           *uint64           `json:"limit,omitempty"`
+	Offset          uint64            `json:"offset,omitempty"`
+	Term            string            `json:"term,omitempty"`
+	SortBy          string            `json:"sortBy,omitempty"`
+	SortDirection   string            `json:"sortDirection,omitempty"`
+	Queries         *discoveryQueries `json:"queries,omitempty"`
+	ValueKind       string            `json:"valueKind,omitempty"`
+	ValueRef        string            `json:"valueRef,omitempty"`
+	Locale          string            `json:"locale,omitempty"`
 }
 
 // A false predicate excludes a signal whose fields cannot satisfy the Home query.
@@ -50,12 +51,14 @@ type discoveryQueries struct {
 }
 
 func (h *Handler) discoverTelemetry(ctx context.Context, req *jsonrpc2.Request) (any, error) {
-	if options, home, err := homeDiscoveryOptions(req.Params); err != nil {
+	options, err := decodeDiscoveryOptions(req.Params)
+	if err != nil {
 		return nil, err
-	} else if home {
+	}
+	if isHomeDiscoveryKind(options.Kind) {
 		return h.discoverHomeValues(ctx, options)
 	}
-	plan, err := discoveryPlanFor(req.Params, false)
+	plan, err := discoveryPlanFor(options, false)
 	if err != nil {
 		return nil, err
 	}
@@ -64,6 +67,10 @@ func (h *Handler) discoverTelemetry(ctx context.Context, req *jsonrpc2.Request) 
 		err := db.QueryRowContext(ctx, plan.statement, plan.args...).Scan(&result)
 		return result, err
 	})
+}
+
+func isHomeDiscoveryKind(kind string) bool {
+	return kind == "home-values" || kind == "home-value"
 }
 
 type discoveryPlan struct {
@@ -97,36 +104,203 @@ func (h *Handler) getServiceCount(ctx context.Context, req *jsonrpc2.Request) (a
 	})
 }
 
-func discoveryPlanFor(raw json.RawMessage, native bool) (*discoveryPlan, error) {
-	var params []json.RawMessage
-	if err := json.Unmarshal(raw, &params); err != nil || len(params) != 1 || bytes.Equal(bytes.TrimSpace(params[0]), []byte("null")) {
+func discoveryKeySet(keys ...string) map[string]struct{} {
+	out := make(map[string]struct{}, len(keys))
+	for _, k := range keys {
+		out[k] = struct{}{}
+	}
+	return out
+}
+
+var allowedDiscoveryFields = map[string]map[string]struct{}{
+	"services":         discoveryKeySet("kind", "startTime", "endTime", "limit", "offset", "term", "serviceName", "namespace", "serviceIdentity", "queries"),
+	"connections":      discoveryKeySet("kind", "serviceIdentity", "startTime", "endTime", "limit", "offset", "term", "queries"),
+	"connection-spans": discoveryKeySet("kind", "serviceIdentity", "targetIdentity", "startTime", "endTime", "limit", "offset", "term", "queries"),
+	"keys":             discoveryKeySet("kind", "signal", "ownerType", "startTime", "endTime", "limit", "offset", "term", "serviceName", "namespace", "serviceIdentity", "queries"),
+	"values":           discoveryKeySet("kind", "signal", "ownerType", "key", "startTime", "endTime", "limit", "offset", "term", "serviceName", "namespace", "serviceIdentity", "queries", "sortBy", "sortDirection"),
+	"home-values":      discoveryKeySet("kind", "ownerType", "key", "startTime", "endTime", "limit", "offset", "term", "serviceName", "namespace", "serviceIdentity", "queries", "sortBy", "sortDirection", "valueKind", "locale"),
+	"home-value":       discoveryKeySet("kind", "valueRef"),
+}
+
+var allowedDiscoveryQueries = discoveryKeySet("traces", "logs", "metrics")
+
+// scanExactObjectFields decodes a single JSON object and rejects duplicate keys
+// or trailing tokens so case-folded or repeated keys cannot overwrite silently.
+func scanExactObjectFields(trimmed []byte) (map[string]json.RawMessage, error) {
+	dec := json.NewDecoder(bytes.NewReader(trimmed))
+	dec.UseNumber()
+	tok, err := dec.Token()
+	if err != nil {
 		return nil, jsonrpc2.ErrInvalidParams
+	}
+	if delim, ok := tok.(json.Delim); !ok || delim != '{' {
+		return nil, jsonrpc2.ErrInvalidParams
+	}
+	fields := make(map[string]json.RawMessage)
+	for dec.More() {
+		keyTok, err := dec.Token()
+		if err != nil {
+			return nil, jsonrpc2.ErrInvalidParams
+		}
+		key, ok := keyTok.(string)
+		if !ok {
+			return nil, jsonrpc2.ErrInvalidParams
+		}
+		if _, exists := fields[key]; exists {
+			return nil, jsonrpc2.ErrInvalidParams
+		}
+		var val json.RawMessage
+		if err := dec.Decode(&val); err != nil {
+			return nil, jsonrpc2.ErrInvalidParams
+		}
+		fields[key] = val
+	}
+	endTok, err := dec.Token()
+	if err != nil {
+		return nil, jsonrpc2.ErrInvalidParams
+	}
+	if delim, ok := endTok.(json.Delim); !ok || delim != '}' {
+		return nil, jsonrpc2.ErrInvalidParams
+	}
+	if _, err := dec.Token(); err != io.EOF {
+		return nil, jsonrpc2.ErrInvalidParams
+	}
+	return fields, nil
+}
+
+func decodeDiscoveryOptions(raw json.RawMessage) (discoveryOptions, error) {
+	var params []json.RawMessage
+	if err := json.Unmarshal(raw, &params); err != nil || len(params) != 1 {
+		return discoveryOptions{}, jsonrpc2.ErrInvalidParams
+	}
+	trimmed := bytes.TrimSpace(params[0])
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		return discoveryOptions{}, jsonrpc2.ErrInvalidParams
+	}
+	rawFields, err := scanExactObjectFields(trimmed)
+	if err != nil {
+		return discoveryOptions{}, err
 	}
 	var options discoveryOptions
-	decoder := json.NewDecoder(bytes.NewReader(params[0]))
+	decoder := json.NewDecoder(bytes.NewReader(trimmed))
 	decoder.DisallowUnknownFields()
 	if err := decoder.Decode(&options); err != nil {
-		return nil, jsonrpc2.ErrInvalidParams
+		return discoveryOptions{}, jsonrpc2.ErrInvalidParams
 	}
+	allowed, knownKind := allowedDiscoveryFields[options.Kind]
+	if !knownKind {
+		return discoveryOptions{}, jsonrpc2.ErrInvalidParams
+	}
+	for field := range rawFields {
+		if _, ok := allowed[field]; !ok {
+			return discoveryOptions{}, fmt.Errorf("option %q is not valid for kind %q: %w", field, options.Kind, jsonrpc2.ErrInvalidParams)
+		}
+	}
+	if rawQueries, ok := rawFields["queries"]; ok {
+		trimmedQueries := bytes.TrimSpace(rawQueries)
+		if len(trimmedQueries) > 0 && !bytes.Equal(trimmedQueries, []byte("null")) {
+			queryFields, err := scanExactObjectFields(trimmedQueries)
+			if err != nil {
+				return discoveryOptions{}, err
+			}
+			for field := range queryFields {
+				if _, ok := allowedDiscoveryQueries[field]; !ok {
+					return discoveryOptions{}, fmt.Errorf("queries key %q is not valid: %w", field, jsonrpc2.ErrInvalidParams)
+				}
+			}
+		}
+	}
+	if err := validateDiscoveryStructFields(options); err != nil {
+		return discoveryOptions{}, err
+	}
+	return options, nil
+}
+
+var discoveryOptionChecks = []struct {
+	field string
+	isSet func(discoveryOptions) bool
+}{
+	{"signal", func(o discoveryOptions) bool { return o.Signal != "" }},
+	{"ownerType", func(o discoveryOptions) bool { return o.OwnerType != "" }},
+	{"serviceName", func(o discoveryOptions) bool { return o.ServiceName != nil }},
+	{"namespace", func(o discoveryOptions) bool { return o.Namespace != nil }},
+	{"serviceIdentity", func(o discoveryOptions) bool { return o.ServiceIdentity != nil }},
+	{"targetIdentity", func(o discoveryOptions) bool { return o.TargetIdentity != nil }},
+	{"key", func(o discoveryOptions) bool { return o.Key != nil }},
+	{"startTime", func(o discoveryOptions) bool { return o.StartTime != nil }},
+	{"endTime", func(o discoveryOptions) bool { return o.EndTime != nil }},
+	{"limit", func(o discoveryOptions) bool { return o.Limit != nil }},
+	{"offset", func(o discoveryOptions) bool { return o.Offset != 0 }},
+	{"term", func(o discoveryOptions) bool { return o.Term != "" }},
+	{"sortBy", func(o discoveryOptions) bool { return o.SortBy != "" }},
+	{"sortDirection", func(o discoveryOptions) bool { return o.SortDirection != "" }},
+	{"queries", func(o discoveryOptions) bool { return o.Queries != nil }},
+	{"valueKind", func(o discoveryOptions) bool { return o.ValueKind != "" }},
+	{"valueRef", func(o discoveryOptions) bool { return o.ValueRef != "" }},
+	{"locale", func(o discoveryOptions) bool { return o.Locale != "" }},
+}
+
+func validateDiscoveryStructFields(options discoveryOptions) error {
+	allowed, ok := allowedDiscoveryFields[options.Kind]
+	if !ok {
+		return jsonrpc2.ErrInvalidParams
+	}
+	for _, check := range discoveryOptionChecks {
+		if check.isSet(options) {
+			if _, permitted := allowed[check.field]; !permitted {
+				return jsonrpc2.ErrInvalidParams
+			}
+		}
+	}
+	if options.Kind == "home-value" && options.ValueRef == "" {
+		return jsonrpc2.ErrInvalidParams
+	}
+	return nil
+}
+
+type discoveryRangeAndSort struct {
+	limit         uint64
+	sortDirection string
+}
+
+func parseDiscoveryRangeAndSort(options discoveryOptions, defaultLimit, minLimit, maxLimit uint64) (discoveryRangeAndSort, error) {
 	if (options.SortBy != "" && options.SortBy != "name" && options.SortBy != "frequency") ||
-		(options.SortDirection != "" && options.SortDirection != "asc" && options.SortDirection != "desc") ||
-		(options.Kind != "values" && (options.SortBy != "" || options.SortDirection != "")) {
-		return nil, jsonrpc2.ErrInvalidParams
+		(options.SortDirection != "" && options.SortDirection != "asc" && options.SortDirection != "desc") {
+		return discoveryRangeAndSort{}, jsonrpc2.ErrInvalidParams
 	}
 	for _, bound := range []*string{options.StartTime, options.EndTime} {
 		if bound != nil {
 			if _, err := strconv.ParseUint(*bound, 10, 64); err != nil {
-				return nil, jsonrpc2.ErrInvalidParams
+				return discoveryRangeAndSort{}, jsonrpc2.ErrInvalidParams
 			}
 		}
 	}
-	limit := uint64(100)
+	limit := defaultLimit
 	if options.Limit != nil {
 		limit = *options.Limit
 	}
-	if limit < 1 || limit > 500 || options.Offset > 1_000_000_000 {
+	if limit < minLimit || limit > maxLimit || options.Offset > 1_000_000_000 {
+		return discoveryRangeAndSort{}, jsonrpc2.ErrInvalidParams
+	}
+	direction := "desc"
+	if options.SortDirection == "asc" || (options.SortDirection == "" && options.SortBy == "name") {
+		direction = "asc"
+	}
+	return discoveryRangeAndSort{limit: limit, sortDirection: direction}, nil
+}
+
+func discoveryPlanFor(options discoveryOptions, native bool) (*discoveryPlan, error) {
+	if err := validateDiscoveryStructFields(options); err != nil {
+		return nil, err
+	}
+	if isHomeDiscoveryKind(options.Kind) {
 		return nil, jsonrpc2.ErrInvalidParams
 	}
+	rangeAndSort, err := parseDiscoveryRangeAndSort(options, 100, 1, 500)
+	if err != nil {
+		return nil, err
+	}
+	limit := rangeAndSort.limit
 	query := discovery.Query{StartTime: options.StartTime, EndTime: options.EndTime, ServiceName: options.ServiceName, Namespace: options.Namespace, ServiceIdentity: options.ServiceIdentity, Native: native}
 	if options.Kind == "connections" || options.Kind == "connection-spans" {
 		if options.ServiceIdentity == nil || (options.Kind == "connection-spans" && options.TargetIdentity == nil) {
@@ -193,15 +367,11 @@ func discoveryPlanFor(raw json.RawMessage, native bool) (*discoveryPlan, error) 
 			search = "json_extract(entry, '$.value')::varchar"
 			order = "json_extract(entry, '$.count')::ubigint desc, json_extract(entry, '$.value')::varchar"
 			if options.SortBy != "" || options.SortDirection != "" {
-				direction := "desc"
-				if options.SortDirection == "asc" || (options.SortDirection == "" && options.SortBy == "name") {
-					direction = "asc"
-				}
 				field := "json_extract(entry, '$.count')::ubigint"
 				if options.SortBy == "name" {
 					field = "coalesce(json_extract_string(entry, '$.value.value'), json_extract(entry, '$.value')::varchar)"
 				}
-				order = field + " " + direction + ", json_extract(entry, '$.value')::varchar"
+				order = field + " " + rangeAndSort.sortDirection + ", json_extract(entry, '$.value')::varchar"
 			}
 		}
 	default:
@@ -233,15 +403,11 @@ func discoveryPlanFor(raw json.RawMessage, native bool) (*discoveryPlan, error) 
 			search = "entry.identity"
 			order = "entry.count desc,entry.identity"
 			if options.SortBy != "" || options.SortDirection != "" {
-				direction := "desc"
-				if options.SortDirection == "asc" || (options.SortDirection == "" && options.SortBy == "name") {
-					direction = "asc"
-				}
 				field := "entry.count"
 				if options.SortBy == "name" {
 					field = "coalesce(json_extract_string(entry.identity, '$.value'), entry.identity)"
 				}
-				order = field + " " + direction + ",entry.identity"
+				order = field + " " + rangeAndSort.sortDirection + ",entry.identity"
 			}
 		}
 	}

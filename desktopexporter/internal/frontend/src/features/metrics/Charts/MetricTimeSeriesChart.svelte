@@ -65,6 +65,7 @@
     insideLineGapAtX,
     LINE_POINT_HIT_RADIUS,
   } from '@/features/metrics/Charts/gapped-line'
+  import { normalizedLinearScale } from '@/features/metrics/Charts/normalized-linear-scale'
   import {
     hoveredPointAtPointer,
     nearestPointAt,
@@ -196,6 +197,7 @@
 
   /* One scale template per chart; LineChart copies it before use. */
   const xScale = scaleTime()
+  const yScale = normalizedLinearScale()
 
   /* Stable identity avoids invalidating the tooltip context. */
   const tooltipContext = { mode: 'bisect-x' } as const
@@ -656,9 +658,10 @@
         .ticks?.(Math.round(lineChartContext.height / 50))
         .filter(
           (value: number) =>
-            value !== 0 ||
-            lineChartContext!.yScale(0) !==
-              Math.max(...lineChartContext!.yRange)
+            Number.isFinite(value) &&
+            (value !== 0 ||
+              lineChartContext!.yScale(0) !==
+                Math.max(...lineChartContext!.yRange))
         ),
     },
   })
@@ -1084,6 +1087,7 @@
           x="date"
           y="value"
           {xScale}
+          {yScale}
           yNice
           padding={chartPadding}
           {tooltipContext}

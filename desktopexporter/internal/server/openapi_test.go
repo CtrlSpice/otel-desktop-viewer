@@ -11,6 +11,7 @@ import (
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/server/apidoc"
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/server/rpc"
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/storetest"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/zap"
 )
@@ -156,4 +157,8 @@ func TestOpenAPIBundleAndIndividualOperations(t *testing.T) {
 			})
 		}
 	}
+
+	rpcResponses := bundle["paths"].(map[string]any)["/rpc"].(map[string]any)["post"].(map[string]any)["responses"].(map[string]any)
+	require.Contains(t, rpcResponses, "403")
+	assert.Contains(t, rpcResponses["403"].(map[string]any)["content"], "text/plain")
 }

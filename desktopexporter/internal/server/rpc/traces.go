@@ -326,8 +326,8 @@ func parseSpanIDParam(value any) (string, uint64, error) {
 	return strings.ToLower(text), parsed, nil
 }
 
-func (h *Handler) clearTraces(ctx context.Context) (any, error) {
-	return h.clearSignal(ctx, spans.Clear, "Traces cleared successfully")
+func (h *Handler) clearTraces(ctx context.Context, req *jsonrpc2.Request) (any, error) {
+	return h.clearSignal(ctx, req, spans.Clear, "Traces cleared successfully")
 }
 
 // deleteSpansByTraceID deletes all spans for one or more traces.

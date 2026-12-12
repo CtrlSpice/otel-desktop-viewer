@@ -527,4 +527,35 @@ func TestFormatByteLimit(t *testing.T) {
 	assert.Equal(t, "1GB", FormatByteLimit(1<<30))
 	assert.Equal(t, "1536MB", FormatByteLimit(1536<<20))
 	assert.Equal(t, "8GB", FormatByteLimit(8<<30))
+
+	maxFormatted := FormatByteLimit(math.MaxInt64)
+	assert.Equal(t, "8796093022207MB", maxFormatted)
+	parsedMax, err := ParseByteSize(maxFormatted)
+	require.NoError(t, err)
+	assert.Greater(t, parsedMax, int64(0))
+	assert.LessOrEqual(t, parsedMax, int64(math.MaxInt64))
+}
+
+func TestSaveFileEnforcesMaxSettingsFileBytesBeforeWrite(t *testing.T) {
+	dir := t.TempDir()
+	path := FilePath(dir)
+
+	initial := FileValues{DBMaxMemory: strPtr("512MB")}
+	require.NoError(t, SaveFile(path, initial))
+
+	padded := strings.Repeat("0", MaxSettingsFileBytes) + "1GB"
+	err := SaveFile(path, FileValues{DBMaxMemory: strPtr(padded)})
+	require.ErrorIs(t, err, ErrSettingsFile)
+	require.ErrorIs(t, err, ErrInvalidSettings)
+
+	reloaded, loadErr := LoadFile(path)
+	require.NoError(t, loadErr)
+	assert.Equal(t, initial, reloaded, "oversized save must not corrupt or replace existing file")
+
+	// A missing target path must not even create parent directories when encoded size exceeds the cap.
+	freshPath := FilePath(t.TempDir())
+	err = SaveFile(freshPath, FileValues{DBMaxMemory: strPtr(padded)})
+	require.ErrorIs(t, err, ErrSettingsFile)
+	_, statErr := os.Stat(filepath.Dir(freshPath))
+	assert.ErrorIs(t, statErr, os.ErrNotExist)
 }

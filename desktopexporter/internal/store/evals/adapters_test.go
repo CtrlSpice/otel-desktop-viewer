@@ -1435,6 +1435,63 @@ func TestSecurityAndCorrectnessRegressions(t *testing.T) {
 		assert.Equal(t, 2, sumEnv.WrittenResults)
 		assert.Equal(t, 2, queryCount(t, st, `select count(*) from eval_experiments where config is not null and metadata is not null and cost is null`))
 	})
+
+	t.Run("H12 promptfoo ignores high-bit promptIdx without signed int panic", func(t *testing.T) {
+		t.Parallel()
+		doc, err := evals.DecodeJSONValue([]byte(`{
+			"evalId": "pf-high-idx",
+			"prompts": [{"id": "p0", "raw": "hello"}],
+			"results": [{
+				"id": "r1",
+				"promptIdx": 18446744073709551615,
+				"vars": {"x": "1"},
+				"response": {"output": "ok"}
+			}]
+		}`))
+		require.NoError(t, err)
+		batches, err := evals.MapPromptfooDocument(doc, "pf", nil, 100)
+		require.NoError(t, err)
+		require.Len(t, batches, 1)
+		require.Len(t, batches[0].Results, 1)
+	})
+
+	t.Run("M20 generic JSON array with >64 bytes leading whitespace streams properly", func(t *testing.T) {
+		t.Parallel()
+		st := newEvalTestStore(t)
+		p := filepath.Join(t.TempDir(), "padded-array.json")
+		bom := "\xef\xbb\xbf"
+		ws := strings.Repeat(" \t\r\n", 40) // 160 bytes of leading whitespace
+		body := bom + ws + `[{"case_id":"c1","input":"2+2","output":"4","score":1.0}]`
+		require.NoError(t, os.WriteFile(p, []byte(body), 0o600))
+
+		format, err := evals.DetectPathFormat(ctx, p)
+		require.NoError(t, err)
+		assert.Equal(t, evals.FormatGenericJSON, format)
+
+		sum, err := evals.ImportPath(ctx, st, p, nil, evals.ImportOptions{})
+		require.NoError(t, err)
+		assert.Equal(t, 1, sum.Experiments)
+		assert.Equal(t, 1, sum.WrittenResults)
+	})
+
+	t.Run("M21 tabular cases and rows compute identical CaseID on explicit target null", func(t *testing.T) {
+		t.Parallel()
+		st := newEvalTestStore(t)
+		p := filepath.Join(t.TempDir(), "null-target.json")
+		require.NoError(t, os.WriteFile(p, []byte(`{
+			"evaluation": "null-target-suite",
+			"cases": [{"id": "c1", "input": "q1", "target": null}],
+			"results": [
+				{"result_id": "r1", "case_id": "c1", "input": "q1", "target": null, "output": "ok", "score": 1.0},
+				{"result_id": "r2", "case_id": "c1", "case": {"input": "q1", "target": null}, "output": "ok2", "score": 0.5}
+			]
+		}`), 0o600))
+		sum, err := evals.ImportPath(ctx, st, p, nil, evals.ImportOptions{})
+		require.NoError(t, err)
+		assert.Equal(t, 2, sum.WrittenResults)
+		assert.Equal(t, 1, queryCount(t, st, `select count(*) from eval_cases`))
+		assert.Equal(t, 2, queryCount(t, st, `select count(*) from eval_results r join eval_cases c on r.experiment_id = c.experiment_id and r.case_id = c.id`))
+	})
 }
 
 func TestPromptfooLargePromptIdxAndAssertionFailureClassification(t *testing.T) {

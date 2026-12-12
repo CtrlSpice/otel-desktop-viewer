@@ -7,7 +7,6 @@ import (
 
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store"
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/ingest"
-	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/metrics"
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/stats"
 	"go.uber.org/zap"
 	"golang.org/x/exp/jsonrpc2"
@@ -94,7 +93,59 @@ func handlerSnapshotRead[T any](ctx context.Context, h *Handler, fn func(tx *sql
 	return result, nil
 }
 
+type rpcMethodHandler func(*Handler, context.Context, *jsonrpc2.Request) (any, error)
+
+var rpcDispatch = map[string]rpcMethodHandler{
+	"getServiceCount":                       (*Handler).getServiceCount,
+	"getServiceLabels":                      (*Handler).getServiceLabels,
+	"rpc.discover":                          (*Handler).rpcDiscover,
+	"searchTraceSummaries":                  (*Handler).searchTraceSummaries,
+	"getTraceView":                          (*Handler).getTraceView,
+	"getTraceOverview":                      (*Handler).getTraceOverview,
+	"getSpan":                               (*Handler).getSpan,
+	"searchLogSummaries":                    (*Handler).searchLogSummaries,
+	"searchLogPage":                         (*Handler).searchLogPage,
+	"getLogErrorNavigation":                 (*Handler).getLogErrorNavigation,
+	"getTraceLogSummaries":                  (*Handler).getTraceLogSummaries,
+	"getLog":                                (*Handler).getLog,
+	"searchMetricSummaries":                 (*Handler).searchMetricSummaries,
+	"getMetric":                             (*Handler).getMetric,
+	"getMetricSeries":                       (*Handler).getMetricSeries,
+	"getMetricSeriesOrder":                  (*Handler).getMetricSeriesOrder,
+	"getMetricView":                         (*Handler).getMetricView,
+	"getMetricAggregateView":                (*Handler).getMetricAggregateView,
+	"clearTraces":                           (*Handler).clearTraces,
+	"clearLogs":                             (*Handler).clearLogs,
+	"clearMetrics":                          (*Handler).clearMetrics,
+	"deleteMetric":                          (*Handler).deleteMetric,
+	"deleteSpansByTraceID":                  (*Handler).deleteSpansByTraceID,
+	"deleteLogsByRefs":                      (*Handler).deleteLogsByRefs,
+	"getTraceAttributeDefinitions":          (*Handler).getTraceAttributeDefinitions,
+	"getLogAttributeDefinitions":            (*Handler).getLogAttributeDefinitions,
+	"getMetricAttributeDefinitions":         (*Handler).getMetricAttributeDefinitions,
+	"getFieldValueCompletions":              (*Handler).getFieldValueCompletions,
+	"searchAttributeMatches":                (*Handler).searchAttributeMatches,
+	"getTraceAttributeDefinitionsByTraceID": (*Handler).getTraceAttributeDefinitionsByTraceID,
+	"getStats":                              (*Handler).getStats,
+	"discoverTelemetry":                     (*Handler).discoverTelemetry,
+	"getTraceSpanCount":                     (*Handler).getTraceSpanCount,
+	"query":                                 (*Handler).query,
+}
+
+// RPCMethods returns the registered JSON-RPC method names.
+func RPCMethods() []string {
+	methods := make([]string, 0, len(rpcDispatch))
+	for method := range rpcDispatch {
+		methods = append(methods, method)
+	}
+	return methods
+}
+
 func (h *Handler) Handle(ctx context.Context, req *jsonrpc2.Request) (any, error) {
+	dispatch, ok := rpcDispatch[req.Method]
+	if !ok {
+		return nil, jsonrpc2.ErrMethodNotFound
+	}
 	// Object params are rewritten into the positional array every handler
 	// below already reads, so named and positional calls share one code path
 	// and cannot drift apart. Array params pass through untouched.
@@ -103,101 +154,28 @@ func (h *Handler) Handle(ctx context.Context, req *jsonrpc2.Request) (any, error
 		return nil, err
 	}
 	req.Params = normalized
+	return dispatch(h, ctx, req)
+}
 
-	switch req.Method {
-	case "getServiceCount":
-		return h.getServiceCount(ctx, req)
-	case "getServiceLabels":
-		return h.getServiceLabels(ctx, req)
-	case "rpc.discover":
-		if err := validateNoParams(req.Params); err != nil {
-			return nil, err
-		}
-		if h.discover == nil {
-			return nil, jsonrpc2.ErrMethodNotFound
-		}
-		return h.discover(), nil
-	case "searchTraceSummaries":
-		return h.searchTraceSummaries(ctx, req)
-	case "getTraceView":
-		return h.getTraceView(ctx, req)
-	case "getTraceOverview":
-		return h.getTraceOverview(ctx, req)
-	case "getSpan":
-		return h.getSpan(ctx, req)
-	case "searchLogSummaries":
-		return h.searchLogSummaries(ctx, req)
-	case "searchLogPage":
-		return h.searchLogPage(ctx, req)
-	case "getLogErrorNavigation":
-		return h.getLogErrorNavigation(ctx, req)
-	case "getTraceLogSummaries":
-		return h.getTraceLogSummaries(ctx, req)
-	case "getLog":
-		return h.getLog(ctx, req)
-	case "searchMetricSummaries":
-		return h.searchMetricSummaries(ctx, req)
-	case "getMetric":
-		return h.getMetric(ctx, req)
-	case "getMetricSeries":
-		return h.getMetricSeries(ctx, req)
-	case "getMetricSeriesOrder":
-		args, err := parseMetricSeriesOrderParams(req.Params)
-		if err != nil {
-			return nil, err
-		}
-		return handlerRead(ctx, h, func(db *sql.DB) (json.RawMessage, error) {
-			return metrics.GetMetricSeriesOrder(ctx, db, args.metricRef, args.timeRange, args.seriesRefs, args.key, args.descending)
-		})
-	case "getMetricView":
-		return h.getMetricView(ctx, req)
-	case "getMetricAggregateView":
-		return h.getMetricAggregateView(ctx, req)
-	case "clearTraces":
-		return h.clearTraces(ctx)
-	case "clearLogs":
-		return h.clearLogs(ctx)
-	case "clearMetrics":
-		return h.clearMetrics(ctx)
-	case "deleteMetric":
-		return h.deleteMetric(ctx, req)
-	case "deleteSpansByTraceID":
-		return h.deleteSpansByTraceID(ctx, req)
-	case "deleteLogsByRefs":
-		return h.deleteLogsByRefs(ctx, req)
-	case "getTraceAttributeDefinitions":
-		return h.getTraceAttributeDefinitions(ctx, req)
-	case "getLogAttributeDefinitions":
-		return h.getLogAttributeDefinitions(ctx, req)
-	case "getMetricAttributeDefinitions":
-		return h.getMetricAttributeDefinitions(ctx, req)
-	case "getFieldValueCompletions":
-		return h.getFieldValueCompletions(ctx, req)
-	case "searchAttributeMatches":
-		return h.searchAttributeMatches(ctx, req)
-	case "getTraceAttributeDefinitionsByTraceID":
-		return h.getTraceAttributeDefinitionsByTraceID(ctx, req)
-	case "getStats":
-		return h.getStats(ctx)
-	case "discoverTelemetry":
-		return h.discoverTelemetry(ctx, req)
-	case "getTraceSpanCount":
-		return h.getTraceSpanCount(ctx, req)
-	case "query":
-		return h.query(ctx, req)
-	default:
-		if result, handled, err := h.handleEvals(ctx, req); handled {
-			return result, err
-		}
+func (h *Handler) rpcDiscover(_ context.Context, req *jsonrpc2.Request) (any, error) {
+	if err := validateNoParams(req.Params); err != nil {
+		return nil, err
+	}
+	if h.discover == nil {
 		return nil, jsonrpc2.ErrMethodNotFound
 	}
+	return h.discover(), nil
 }
 
 func (h *Handler) clearSignal(
 	ctx context.Context,
+	req *jsonrpc2.Request,
 	clear func(context.Context, *sql.DB) error,
 	successMessage string,
 ) (any, error) {
+	if err := validateNoParams(req.Params); err != nil {
+		return nil, err
+	}
 	// Clear removes owning rows and their search catalogue atomically.
 	err := h.store.WithDBWrite(func(db *sql.DB) error {
 		return clear(ctx, db)
@@ -208,7 +186,10 @@ func (h *Handler) clearSignal(
 	return successMessage, nil
 }
 
-func (h *Handler) getStats(ctx context.Context) (any, error) {
+func (h *Handler) getStats(ctx context.Context, req *jsonrpc2.Request) (any, error) {
+	if err := validateNoParams(req.Params); err != nil {
+		return nil, err
+	}
 	retentionCap := h.store.RetentionCap()
 
 	return handlerRead(ctx, h, func(db *sql.DB) (json.RawMessage, error) {

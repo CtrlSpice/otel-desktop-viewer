@@ -1,4 +1,7 @@
 import assert from 'node:assert/strict'
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import os from 'node:os'
+import path from 'node:path'
 import test from 'node:test'
 import {
   DEFAULT_STARTUP_PORTS,
@@ -7,6 +10,7 @@ import {
   mergeStartupPortsIntoSettingsJson,
   parseSavedStartupPorts,
   parseStartupPortsPayload,
+  saveStartupPortsSnapshot,
   validateStartupPorts,
 } from '../src/recovery-settings.ts'
 
@@ -152,6 +156,9 @@ test('mergeStartupPortsIntoSettingsJson preserves valid fields and drops invalid
           '  (?i)^customer_id$  ',
           '(?i)^customer_id$',
           '(?P<id>secret_[0-9]+)',
+          '\\10',
+          '\\377',
+          '\\p{Han}',
           '.*',
         ],
         blockedValues: [
@@ -159,6 +166,14 @@ test('mergeStartupPortsIntoSettingsJson preserves valid fields and drops invalid
           '(?U:BEGIN.+END)',
           '\\x{41}+',
           '\\QC:\\Users\\moya\\E',
+          '\\P{Latin}',
+          '\\p{Old_Italic}',
+          '\\p{Old-Italic}',
+          '\\p{Old Italic}',
+          '\\p{Common}',
+          '\\p{Inherited}',
+          '\\pl',
+          '[\\10-\\20]',
           '\\b',
         ],
       }),
@@ -169,12 +184,26 @@ test('mergeStartupPortsIntoSettingsJson preserves valid fields and drops invalid
     host: '2001:0db8::1',
     dbMaxSize: '104857600',
     selfTelemetryEndpoint: 'otel_collector:4318',
-    blockedKeyPatterns: ['(?i)^customer_id$', '(?P<id>secret_[0-9]+)'],
+    blockedKeyPatterns: [
+      '(?i)^customer_id$',
+      '(?P<id>secret_[0-9]+)',
+      '\\10',
+      '\\377',
+      '\\p{Han}',
+    ],
     blockedValues: [
       '/Users/moya',
       '(?U:BEGIN.+END)',
       '\\x{41}+',
       '\\QC:\\Users\\moya\\E',
+      '\\P{Latin}',
+      '\\p{Old_Italic}',
+      '\\p{Old-Italic}',
+      '\\p{Old Italic}',
+      '\\p{Common}',
+      '\\p{Inherited}',
+      '\\pl',
+      '[\\10-\\20]',
     ],
     browserPort: 8099,
     httpPort: 14318,
@@ -193,11 +222,24 @@ test('mergeStartupPortsIntoSettingsJson preserves valid fields and drops invalid
     { dbMaxMemory: '1.5GB' },
     { dbMaxMemory: '9999999999TB' },
     { selfTelemetryEndpoint: 'http://localhost:4318/v1/traces' },
+    { selfTelemetryEndpoint: 'http://x/.' },
+    { selfTelemetryEndpoint: 'http://x/..' },
+    { selfTelemetryEndpoint: 'http://x/./' },
+    { selfTelemetryEndpoint: 'http://x/a/..' },
+    { selfTelemetryEndpoint: 'http://x//' },
     { selfTelemetryEndpoint: 'localhost:0' },
     { selfTelemetryEndpoint: 'http://user:pass@localhost:4318' },
     { selfTelemetryEndpoint: 'http://localhost:' },
     { blockedKeyPatterns: ['.*'] },
+    { blockedKeyPatterns: ['\\1'] },
+    { blockedKeyPatterns: ['\\7'] },
+    { blockedKeyPatterns: ['\\18'] },
+    { blockedKeyPatterns: ['[\\1]'] },
     { blockedValues: ['(unclosed'] },
+    { blockedValues: ['\\p{Emoji}'] },
+    { blockedValues: ['\\p{White_Space}'] },
+    { blockedValues: ['\\p{Script=Han}'] },
+    { blockedValues: ['\\p{Hani}'] },
   ]) {
     const cleaned = JSON.parse(
       mergeStartupPortsIntoSettingsJson(JSON.stringify(invalidCase), {
@@ -288,4 +330,90 @@ test('isAuthorizedRecoverySender allows only the bundled recovery window main fr
     }),
     false
   )
+})
+
+test('saveStartupPortsSnapshot propagates non-ENOENT read errors without wiping saved settings', async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'otel-recovery-test-'))
+  const settingsPath = path.join(dir, 'settings.json')
+  const initialContent = `${JSON.stringify(
+    {
+      browserPort: 8000,
+      dbMaxMemory: '4GB',
+      blockedKeyPatterns: ['\\10'],
+      blockedValues: ['\\p{Han}'],
+    },
+    null,
+    2
+  )}\n`
+  await writeFile(settingsPath, initialContent, 'utf8')
+
+  try {
+    let writeCalls = 0
+    await assert.rejects(
+      saveStartupPortsSnapshot(
+        {
+          read: () =>
+            Promise.reject(
+              Object.assign(new Error('i/o error'), { code: 'EIO' })
+            ),
+          write: async bytes => {
+            writeCalls += 1
+            await writeFile(settingsPath, bytes)
+          },
+        },
+        { browserPort: 8099, httpPort: 14318, grpcPort: 14317 }
+      ),
+      /i\/o error/
+    )
+    assert.equal(writeCalls, 0)
+    assert.equal(await readFile(settingsPath, 'utf8'), initialContent)
+
+    const saved = await saveStartupPortsSnapshot(
+      {
+        read: () => readFile(settingsPath),
+        write: bytes => writeFile(settingsPath, bytes),
+      },
+      { browserPort: 8099, httpPort: 14318, grpcPort: 14317 }
+    )
+    assert.equal(saved, true)
+    assert.deepEqual(JSON.parse(await readFile(settingsPath, 'utf8')), {
+      browserPort: 8099,
+      httpPort: 14318,
+      grpcPort: 14317,
+      dbMaxMemory: '4GB',
+      blockedKeyPatterns: ['\\10'],
+      blockedValues: ['\\p{Han}'],
+    })
+
+    const missingPath = path.join(dir, 'missing-settings.json')
+    const created = await saveStartupPortsSnapshot(
+      {
+        read: () => readFile(missingPath),
+        write: bytes => writeFile(missingPath, bytes),
+      },
+      { browserPort: 8100, httpPort: 14328, grpcPort: 14327 }
+    )
+    assert.equal(created, true)
+    assert.deepEqual(JSON.parse(await readFile(missingPath, 'utf8')), {
+      browserPort: 8100,
+      httpPort: 14328,
+      grpcPort: 14327,
+    })
+
+    let abortedWrites = 0
+    const aborted = await saveStartupPortsSnapshot(
+      {
+        read: () => readFile(settingsPath),
+        write: async () => {
+          abortedWrites += 1
+        },
+        isAborted: () => true,
+      },
+      { browserPort: 8101, httpPort: 14338, grpcPort: 14337 }
+    )
+    assert.equal(aborted, false)
+    assert.equal(abortedWrites, 0)
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
 })

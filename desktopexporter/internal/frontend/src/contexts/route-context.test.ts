@@ -45,6 +45,15 @@ describe('route context', () => {
     await tick()
     expect(reportedQuery()).toEqual({})
   })
+
+  it('initializes cleanly on malformed percent-encoded signal paths', async () => {
+    setTestUrl('/traces/%')
+    renderWithContexts(RouteProbe)
+    expect(reportedPath()).toBe('/traces/%')
+    navigate('/logs/%E0%A4%A')
+    await tick()
+    expect(reportedPath()).toBe('/logs/%E0%A4%A')
+  })
 })
 
 describe('route context history semantics', () => {

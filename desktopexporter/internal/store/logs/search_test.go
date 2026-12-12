@@ -525,9 +525,11 @@ func TestRegexpSearchExecutes(t *testing.T) {
 		return out
 	}
 
-	// ~ is a full match, so the pattern spans the whole body.
+	// regexp_full_match requires the pattern to span the entire value.
 	assert.Len(t, run("REGEXP", "checkout.*"), 1)
 	assert.Len(t, run("NOT REGEXP", "checkout.*"), 1)
+	assert.Len(t, run("REGEXP", "checkout"), 0)
+	assert.Len(t, run("NOT REGEXP", "checkout"), 2)
 	assert.Len(t, run("REGEXP", ".*"), 2)
 	assert.Len(t, run("LIKE", "checkout%"), 1)
 	assert.Len(t, run("NOT LIKE", "checkout%"), 1)
@@ -790,7 +792,7 @@ func TestLogCatalogueAttributeAndServiceIdentityOperators(t *testing.T) {
 		{"log attr !=", search.QueryNode{Type: "condition", Query: &search.Query{Field: &search.FieldDefinition{Name: "method", SearchScope: "attribute", AttributeScope: "log", Type: "string"}, FieldOperator: "!=", Value: "GET"}}, []string{"log-b"}},
 		{"log attr NOT CONTAINS", search.QueryNode{Type: "condition", Query: &search.Query{Field: &search.FieldDefinition{Name: "method", SearchScope: "attribute", AttributeScope: "log", Type: "string"}, FieldOperator: "NOT CONTAINS", Value: "OS"}}, []string{"log-a"}},
 		{"log attr NOT IN", search.QueryNode{Type: "condition", Query: &search.Query{Field: &search.FieldDefinition{Name: "method", SearchScope: "attribute", AttributeScope: "log", Type: "string"}, FieldOperator: "NOT IN", Value: `["GET"]`}}, []string{"log-b"}},
-		{"log attr IS NULL false", search.QueryNode{Type: "condition", Query: &search.Query{Field: &search.FieldDefinition{Name: "method", SearchScope: "attribute", AttributeScope: "log", Type: "string"}, FieldOperator: "IS NULL", Value: ""}}, []string{}},
+		{"log attr IS NULL", search.QueryNode{Type: "condition", Query: &search.Query{Field: &search.FieldDefinition{Name: "method", SearchScope: "attribute", AttributeScope: "log", Type: "string"}, FieldOperator: "IS NULL", Value: ""}}, []string{"log-c"}},
 		{"log attr IS NOT NULL", search.QueryNode{Type: "condition", Query: &search.Query{Field: &search.FieldDefinition{Name: "method", SearchScope: "attribute", AttributeScope: "log", Type: "string"}, FieldOperator: "IS NOT NULL", Value: ""}}, []string{"log-a", "log-b"}},
 		{"resource attr IS NULL", search.QueryNode{Type: "condition", Query: &search.Query{Field: &search.FieldDefinition{Name: "env", SearchScope: "attribute", AttributeScope: "resource", Type: "string"}, FieldOperator: "IS NULL", Value: ""}}, []string{"log-b"}},
 		{"double -0 equals 0", search.QueryNode{Type: "condition", Query: &search.Query{Field: &search.FieldDefinition{Name: "score", SearchScope: "attribute", AttributeScope: "log", Type: "float64"}, FieldOperator: "=", Value: "0"}}, []string{"log-a"}},
@@ -822,4 +824,133 @@ func TestLogCatalogueAttributeAndServiceIdentityOperators(t *testing.T) {
 			require.ElementsMatch(t, tc.want, evalNames(&tc.q))
 		})
 	}
+}
+
+func TestSearchLogsRegexpUsesFullStringMatchOnAttributes(t *testing.T) {
+	t.Parallel()
+	s, ctx := storetest.New(t)
+	ld := plog.NewLogs()
+	lr := ld.ResourceLogs().AppendEmpty().ScopeLogs().AppendEmpty().LogRecords().AppendEmpty()
+	lr.SetTimestamp(pcommon.Timestamp(100))
+	lr.Attributes().PutStr("s", "ab")
+	require.NoError(t, s.WithConn(func(conn driver.Conn) error {
+		return logs.Ingest(ctx, conn, ld)
+	}))
+
+	runAttr := func(operator, pattern string) []any {
+		tree := &search.QueryNode{
+			Type: "condition",
+			Query: &search.Query{
+				Field: &search.FieldDefinition{
+					Owner: "log",
+					Path:  []any{"attributes", "s"},
+					Type:  "string",
+				},
+				FieldOperator: operator,
+				Value:         pattern,
+			},
+		}
+		raw, err := storetest.Read(s, func(db *sql.DB) (json.RawMessage, error) {
+			return logs.Search(ctx, db, store.BoundedTimeRange(0, 200), tree)
+		})
+		require.NoError(t, err)
+		var out []any
+		require.NoError(t, json.Unmarshal(raw, &out))
+		return out
+	}
+
+	assert.Empty(t, runAttr("REGEXP", "a"))
+	assert.Len(t, runAttr("NOT REGEXP", "a"), 1)
+	assert.Len(t, runAttr("REGEXP", "ab"), 1)
+	assert.Empty(t, runAttr("NOT REGEXP", "ab"))
+}
+
+func TestSearchLogsHardeningLikeRegexpAndBooleanCasing(t *testing.T) {
+	t.Parallel()
+	s, ctx := storetest.New(t)
+	ld := plog.NewLogs()
+	scope := ld.ResourceLogs().AppendEmpty().ScopeLogs().AppendEmpty().LogRecords()
+
+	lit := scope.AppendEmpty()
+	lit.SetTimestamp(100)
+	lit.Body().SetStr(`100%_a\b`)
+	lit.Attributes().PutBool("flag", true)
+	lit.Attributes().PutEmptySlice("flags").AppendEmpty().SetBool(true)
+
+	wild := scope.AppendEmpty()
+	wild.SetTimestamp(100)
+	wild.Body().SetStr(`100X1a\b`)
+	wild.Attributes().PutBool("flag", false)
+	wild.Attributes().PutEmptySlice("flags").AppendEmpty().SetBool(false)
+
+	require.NoError(t, s.WithConn(func(conn driver.Conn) error { return logs.Ingest(ctx, conn, ld) }))
+
+	run := func(query *search.QueryNode) ([]string, error) {
+		raw, err := storetest.Read(s, func(db *sql.DB) (json.RawMessage, error) {
+			return logs.Search(ctx, db, store.BoundedTimeRange(0, 200), query)
+		})
+		if err != nil {
+			return nil, err
+		}
+		var rows []struct {
+			BodyPreview string `json:"bodyPreview"`
+		}
+		if err := json.Unmarshal(raw, &rows); err != nil {
+			return nil, err
+		}
+		out := make([]string, len(rows))
+		for i, r := range rows {
+			out[i] = r.BodyPreview
+		}
+		return out, nil
+	}
+
+	for _, tc := range []struct {
+		op   string
+		want []string
+	}{
+		{"CONTAINS", []string{`100%_a\b`}},
+		{"NOT CONTAINS", []string{`100X1a\b`}},
+		{"^", []string{`100%_a\b`}},
+		{"$", []string{`100%_a\b`}},
+	} {
+		got, err := run(&search.QueryNode{Type: "condition", Query: &search.Query{
+			Field:         &search.FieldDefinition{Name: "body", SearchScope: "field"},
+			FieldOperator: tc.op,
+			Value:         `100%_a\b`,
+		}})
+		require.NoError(t, err, tc.op)
+		assert.Equal(t, tc.want, got, tc.op)
+	}
+
+	_, err := run(&search.QueryNode{Type: "condition", Query: &search.Query{
+		Field:         &search.FieldDefinition{Name: "body", SearchScope: "field"},
+		FieldOperator: "NOT REGEXP",
+		Value:         "(",
+	}})
+	require.ErrorIs(t, err, search.ErrInvalidQuery)
+
+	got, err := run(&search.QueryNode{Type: "condition", Query: &search.Query{
+		Field:         &search.FieldDefinition{Owner: "log", Path: []any{"attributes", "flag"}, Type: "boolean"},
+		FieldOperator: "=",
+		Value:         "TRUE",
+	}})
+	require.NoError(t, err)
+	assert.Equal(t, []string{`100%_a\b`}, got)
+
+	gotIn, err := run(&search.QueryNode{Type: "condition", Query: &search.Query{
+		Field:         &search.FieldDefinition{Owner: "log", Path: []any{"attributes", "flag"}, Type: "boolean"},
+		FieldOperator: "IN",
+		Value:         `["False"]`,
+	}})
+	require.NoError(t, err)
+	assert.Equal(t, []string{`100X1a\b`}, gotIn)
+
+	gotArr, err := run(&search.QueryNode{Type: "condition", Query: &search.Query{
+		Field:         &search.FieldDefinition{Owner: "log", Path: []any{"attributes", "flags"}, Type: "boolean[]"},
+		FieldOperator: "CONTAINS",
+		Value:         "TRUE",
+	}})
+	require.NoError(t, err)
+	assert.Equal(t, []string{`100%_a\b`}, gotArr)
 }

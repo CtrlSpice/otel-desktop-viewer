@@ -827,6 +827,57 @@ describe('MetricTimeSeriesChart keyboard model', () => {
       document.querySelector('.metric-time-series-chart__selection-legend')
     ).toBeNull()
   })
+
+  it('renders extreme finite gauge ranges [-1e308, 1e308] without NaN paths or NaN y-axis labels', async () => {
+    const datapoints = [-1e308, 0, 1e308].map((value, index) =>
+      gaugeDatapoint(
+        `extreme-${index}`,
+        BASE_NS + BigInt(index) * 1_000_000_000n,
+        value
+      )
+    )
+    renderChart(
+      MetricTimeSeriesChart,
+      {
+        timeseries: [
+          {
+            key: 'series-a',
+            label: 'Series A',
+            points: datapoints.map(point => ({
+              date: new Date(point.timestampMs),
+              value: point.doubleValue,
+              timestampNs: point.timestamp,
+              sourceDatapointID: point.id,
+            })),
+          },
+        ],
+        colorByKey: new Map([['series-a', '#123456']]),
+      },
+      metricWithDatapoints('Gauge', datapoints)
+    )
+    await tick()
+
+    const path = document.querySelector('path[data-series-key="series-a"]')!
+    const d = path.getAttribute('d')!
+    expect(d).toBeTruthy()
+    expect(d).not.toContain('NaN')
+    expect(d).not.toContain('Infinity')
+    const vertices = [...d.matchAll(/[ML](-?[\d.]+),(-?[\d.]+)/g)].map(
+      match => [Number(match[1]), Number(match[2])]
+    )
+    expect(vertices).toHaveLength(3)
+    expect(vertices[0]![1]).toBeGreaterThan(vertices[1]![1])
+    expect(vertices[1]![1]).toBeGreaterThan(vertices[2]![1])
+
+    const yTickLabels = [
+      ...document.querySelectorAll('.placement-left .lc-axis-tick-label'),
+    ].map(label => label.textContent?.trim() ?? '')
+    expect(yTickLabels.length).toBeGreaterThan(0)
+    expect(
+      yTickLabels.every(text => text !== '' && !text.includes('NaN'))
+    ).toBe(true)
+    expect(yTickLabels).toContain('0')
+  })
 })
 
 describe('HistogramChart keyboard model', () => {

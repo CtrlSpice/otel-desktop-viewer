@@ -9,7 +9,6 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
-	"os"
 	"regexp"
 	"strings"
 	"testing"
@@ -104,26 +103,6 @@ func createRPCRequest(method string, params any) *jsonrpc2.Request {
 		ID:     jsonrpc2.Int64ID(1),
 	}
 }
-
-func dispatchedRPCMethods() []string {
-	files := []string{"rpc/handler.go"}
-	if features.EvalsBuilt {
-		files = append(files, "rpc/evals_enabled.go")
-	}
-	var out []string
-	re := regexp.MustCompile(`case "([a-zA-Z.]+)":`)
-	for _, file := range files {
-		src, err := os.ReadFile(file)
-		if err != nil {
-			panic(err)
-		}
-		for _, m := range re.FindAllSubmatch(src, -1) {
-			out = append(out, string(m[1]))
-		}
-	}
-	return out
-}
-
 func TestOpenRPCHTTPAndRPCDiscovery(t *testing.T) {
 	s, err := NewServer("localhost:0", 0, nil, zap.NewNop(), nil)
 	require.NoError(t, err)
@@ -418,7 +397,7 @@ func TestOpenRPCMethodsParametersAndRequirednessMatchHandlers(t *testing.T) {
 			assert.NotEmpty(t, method.Result.Schema)
 		})
 	}
-	assert.ElementsMatch(t, dispatchedRPCMethods(), names)
+	assert.ElementsMatch(t, rpc.RPCMethods(), names)
 	assert.Len(t, names, len(mapMethodNames(methods)))
 	for _, method := range methods {
 		rawMethod, mErr := json.Marshal(method)
@@ -674,7 +653,7 @@ func TestOpenRPCCapsAndQueryValidation(t *testing.T) {
 	// 1. Over-64 columns rejected on both getTraceView and searchLogPage.
 	tooManyCols := make([]map[string]any, 65)
 	for i := range tooManyCols {
-		tooManyCols[i] = map[string]any{"source": "span", "kind": "field", "key": "name"}
+		tooManyCols[i] = map[string]any{"source": "span", "key": "name"}
 	}
 	_, err := handler.Handle(context.Background(), createRPCRequest("getTraceView", []any{testOpenRPCTraceID, nil, nil, tooManyCols}))
 	require.ErrorIs(t, err, jsonrpc2.ErrInvalidParams)
@@ -721,4 +700,70 @@ func TestOpenRPCCapsAndQueryValidation(t *testing.T) {
 	}
 	_, err = handler.Handle(context.Background(), createRPCRequest("searchTraceSummaries", []any{nil, nil, deep}))
 	require.ErrorIs(t, err, rpc.ErrInvalidQuery)
+}
+
+func TestOpenRPCSplitsTraceColumnFromLogColumn(t *testing.T) {
+	doc := apidoc.OpenRPCDocument()
+	schemas := doc["components"].(map[string]any)["schemas"].(map[string]any)
+	traceCol, hasTraceCol := schemas["TraceColumn"].(map[string]any)
+	require.True(t, hasTraceCol)
+	traceProps := traceCol["properties"].(map[string]any)
+	assert.Equal(t, []string{"span", "resource", "scope"}, traceProps["source"].(map[string]any)["enum"])
+	assert.NotContains(t, traceProps, "kind")
+	assert.Equal(t, []string{"source", "key"}, traceCol["required"])
+
+	byMethod := map[string]apidoc.RPCMethodDescription{}
+	for _, m := range doc["methods"].([]apidoc.RPCMethodDescription) {
+		byMethod[m.Name] = m
+	}
+
+	columnRef := func(methodName string) string {
+		for _, p := range byMethod[methodName].Params {
+			if p.Name == "columns" {
+				arr := p.Schema["anyOf"].([]any)[0].(map[string]any)
+				return arr["items"].(map[string]any)["$ref"].(string)
+			}
+		}
+		t.Fatalf("method %s missing columns param", methodName)
+		return ""
+	}
+	assert.Equal(t, "#/components/schemas/TraceColumn", columnRef("getTraceView"))
+	assert.Equal(t, "#/components/schemas/LogColumn", columnRef("searchLogPage"))
+}
+
+func TestGetStatsLogLastReceivedMatchesPerRecordObservedFallback(t *testing.T) {
+	doc := apidoc.OpenRPCDocument()
+	var getStatsDesc string
+	for _, m := range doc["methods"].([]apidoc.RPCMethodDescription) {
+		if m.Name == "getStats" {
+			getStatsDesc = m.Description
+			break
+		}
+	}
+	require.NotEmpty(t, getStatsDesc)
+	assert.Contains(t, getStatsDesc, "per-record timestamp, falling back to observedTimestamp when timestamp is zero")
+	assert.NotContains(t, getStatsDesc, "only if all timestamps are zero")
+
+	h, st := newRPCTestHandler(t)
+	ld := plog.NewLogs()
+	recs := ld.ResourceLogs().AppendEmpty().ScopeLogs().AppendEmpty().LogRecords()
+	withTS := recs.AppendEmpty()
+	withTS.SetTimestamp(100)
+	withTS.SetObservedTimestamp(100)
+	zeroTS := recs.AppendEmpty()
+	zeroTS.SetTimestamp(0)
+	zeroTS.SetObservedTimestamp(500)
+	require.NoError(t, st.WithConn(func(conn driver.Conn) error {
+		return logs.Ingest(t.Context(), conn, ld)
+	}))
+
+	res, err := h.Handle(t.Context(), createRPCRequest("getStats", nil))
+	require.NoError(t, err)
+	var stats struct {
+		Logs struct {
+			LastReceived string `json:"lastReceived"`
+		} `json:"logs"`
+	}
+	require.NoError(t, json.Unmarshal(res.(json.RawMessage), &stats))
+	assert.Equal(t, "500", stats.Logs.LastReceived)
 }

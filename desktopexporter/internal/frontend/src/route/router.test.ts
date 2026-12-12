@@ -218,6 +218,12 @@ describe('signalIdFromPath', () => {
   it('takes only the first path segment after the signal prefix', () => {
     expect(signalIdFromPath('traces', '/traces/abc/extra')).toBe('abc')
   })
+
+  it('returns null instead of throwing URIError on malformed percent-encoding', () => {
+    expect(signalIdFromPath('traces', '/traces/%')).toBeNull()
+    expect(signalIdFromPath('logs', '/logs/%E0%A4%A')).toBeNull()
+    expect(signalIdFromPath('metrics', '/metrics/%ZZ')).toBeNull()
+  })
 })
 
 describe('sessionSwitchHref', () => {

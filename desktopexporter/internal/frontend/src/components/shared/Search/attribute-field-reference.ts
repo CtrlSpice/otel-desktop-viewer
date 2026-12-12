@@ -155,13 +155,17 @@ export function parseAttributeFieldReference(
   signal?: SearchSignal,
   inferredKind = 'string'
 ): AttributeField | null {
-  const match = /^(?:(\w+)\.)?(attributes|body|metadata)(.*)$/.exec(text.trim())
+  const match = /^(?:(\w+)\.)?(attributes|body|metadata)(.*)$/s.exec(
+    text.trim()
+  )
   if (!match) return null
   let rest = match[3]
   const path: (string | number)[] = [match[2]]
   while (rest.trimStart().startsWith('[')) {
     const part =
-      /^\s*\[\s*('(?:''|\\.|[^'\\])*'|"(?:""|\\.|[^"\\])*"|\d+)\s*\]/.exec(rest)
+      /^\s*\[\s*('(?:''|\\.|[^'\\])*'|"(?:""|\\.|[^"\\])*"|\d+)\s*\]/s.exec(
+        rest
+      )
     if (!part) return null
     if (/^\d+$/.test(part[1])) {
       const index = Number(part[1])
@@ -171,7 +175,7 @@ export function parseAttributeFieldReference(
     } else path.push(unquoteQueryString(part[1]))
     rest = rest.slice(part[0].length)
   }
-  const annotation = /^\s*::\s*([a-zA-Z0-9]+)\s*$/.exec(rest)
+  const annotation = /^\s*::\s*([a-zA-Z0-9]+)\s*$/s.exec(rest)
   if (rest.trim() && !annotation) return null
   const kind = annotation
     ? KINDS_BY_SQL_TYPE.get(annotation[1].toLowerCase())
