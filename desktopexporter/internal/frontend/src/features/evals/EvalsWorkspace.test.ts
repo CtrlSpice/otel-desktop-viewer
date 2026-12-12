@@ -3,13 +3,13 @@ import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { fireEvent, screen, waitFor, within } from '@testing-library/svelte'
 import EvalsWorkspace from './EvalsWorkspace.svelte'
 import EvalRunCard from './EvalRunCard.svelte'
-import EvalRunTree from './EvalRunTree.svelte'
+import EvalRunTree, { MAX_EXPAND_ALL_STEPS } from './EvalRunTree.svelte'
 import { renderWithContexts, setTestUrl } from '@/test/render-helpers'
 import { JsonRpcError } from '@/services/service-error'
 import { graphColorOverrides } from '@/state/graph-color-overrides.svelte'
 import { clearEvalTelemetryCache } from './eval-telemetry-links'
 import { EVAL_COLOR_SCOPE } from './eval-compare'
-import { EVAL_OVERVIEW_METRIC_HELP } from './eval-overview'
+import { EVAL_OVERVIEW_METRIC_HELP, MAX_COMPARE_RUNS } from './eval-overview'
 import type { SpanTiming, TraceSummary } from '@/types/api-types'
 import type {
   EvalCase,
@@ -889,6 +889,50 @@ describe('EvalRunCard', () => {
     ).toBeVisible()
     expect(document.querySelector('.eval-run-card--dimmed')).toBeNull()
     incompatibleSingleCard.unmount()
+
+    const onToggleLimit = vi.fn()
+    const limitBlockedCard = renderWithContexts(EvalRunCard, {
+      run: scored,
+      compareMode: true,
+      comparable: true,
+      checked: false,
+      compareLimitReached: true,
+      onToggleCompare: onToggleLimit,
+    })
+    const limitCheckbox = screen.getByRole('checkbox', {
+      name: 'Compare gpt-5 + desktop-viewer',
+    })
+    expect(limitCheckbox).toBeDisabled()
+    expect(limitCheckbox.closest('.eval-run-card__checkbox')).toHaveAttribute(
+      'title',
+      'Compare limit reached (6 runs)'
+    )
+    expect(limitCheckbox.closest('.selection-checkbox')).not.toHaveClass(
+      'selection-checkbox--colored'
+    )
+    await fireEvent.click(limitCheckbox)
+    await fireEvent.click(
+      screen.getByRole('button', { name: /^gpt-5 \+ desktop-viewer / })
+    )
+    expect(onToggleLimit).not.toHaveBeenCalled()
+    limitBlockedCard.unmount()
+
+    const checkedAtLimitCard = renderWithContexts(EvalRunCard, {
+      run: scored,
+      compareMode: true,
+      comparable: true,
+      checked: true,
+      compareLimitReached: true,
+      runColor: '#4b7535',
+      onToggleCompare: onToggleLimit,
+    })
+    const checkedLimitBox = screen.getByRole('checkbox', {
+      name: 'Compare gpt-5 + desktop-viewer',
+    })
+    expect(checkedLimitBox).not.toBeDisabled()
+    await fireEvent.click(checkedLimitBox)
+    expect(onToggleLimit).toHaveBeenCalledWith(scored.id)
+    checkedAtLimitCard.unmount()
   })
 })
 
@@ -1277,7 +1321,7 @@ describe('EvalsWorkspace and EvalRunTree', () => {
     ).toBeNull()
     await fireEvent.click(
       within(filterPopover).getByRole('button', {
-        name: 'Dataset orca-bench-rca',
+        name: 'Dataset orca-bench-rca [1]',
       })
     )
     await fireEvent.click(
@@ -2774,12 +2818,29 @@ describe('EvalsWorkspace and EvalRunTree', () => {
       ).toBeVisible()
     })
 
-    // Start Expand all batch step hydration so a getEvalCase request is pending.
+    // Expand all cases opens Level 1 per-run rows without starting bulk step hydration.
+    abortedBatchSignal = undefined
+    getEvalCase.mockClear()
     const compareRegion = screen.getByRole('region', {
       name: 'Evaluation comparison',
     })
     await fireEvent.click(
-      within(compareRegion).getByRole('button', { name: 'Expand all' })
+      within(compareRegion).getByRole('button', { name: 'Expand all cases' })
+    )
+    expect(getEvalCase).not.toHaveBeenCalled()
+    expect(abortedBatchSignal).toBeUndefined()
+
+    // Expanding a single-run row in Compare starts a pending step hydration request.
+    const compareGrid = screen.getByRole('treegrid', {
+      name: 'Evaluation run comparison',
+    })
+    const gpt5CompareRow = compareGrid.querySelector(
+      'tr[data-eval-compare-row-id="run:case-checkout:run-gpt5"]'
+    ) as HTMLElement
+    await fireEvent.click(
+      within(gpt5CompareRow).getByRole('button', {
+        name: 'Expand gpt-5 + desktop-viewer, 3 steps',
+      })
     )
     await waitFor(() => {
       expect(abortedBatchSignal).toBeDefined()
@@ -3921,8 +3982,74 @@ describe('EvalsWorkspace and EvalRunTree', () => {
       })
     ).toBeInTheDocument()
 
+    expect(
+      overviewRegion.querySelector('.overview-section__summary')
+    ).toBeNull()
+    const paretoLayout = overviewRegion.querySelector(
+      '.eval-pareto-chart__layout'
+    )
+    const paretoMain = overviewRegion.querySelector('.eval-pareto-chart__main')
+    const paretoAside = overviewRegion.querySelector(
+      '.eval-pareto-chart__aside'
+    )
+    const paretoLegend = overviewRegion.querySelector(
+      '.eval-pareto-chart__legend'
+    )
+    const paretoXControl = overviewRegion.querySelector(
+      '.eval-pareto-chart__x-control'
+    )
+    expect(paretoLayout).not.toBeNull()
+    expect(paretoMain).not.toBeNull()
+    expect(paretoAside).not.toBeNull()
+    expect(paretoLegend).not.toBeNull()
+    expect(paretoXControl).not.toBeNull()
+    expect(
+      Boolean(
+        paretoMain!.compareDocumentPosition(paretoAside!) &
+        Node.DOCUMENT_POSITION_FOLLOWING
+      )
+    ).toBe(true)
+    expect(
+      Boolean(
+        paretoLegend!.compareDocumentPosition(paretoXControl!) &
+        Node.DOCUMENT_POSITION_FOLLOWING
+      )
+    ).toBe(true)
+    expect(overviewRegion.querySelectorAll('.eval-pareto-label')).toHaveLength(
+      0
+    )
+    const frontierHits = overviewRegion.querySelectorAll(
+      '.eval-pareto-dot__hit[data-pareto="true"]'
+    )
+    expect(frontierHits.length).toBeGreaterThanOrEqual(1)
+    expect(
+      overviewRegion.querySelectorAll('.eval-pareto-dot__halo')
+    ).toHaveLength(frontierHits.length)
+    const summaryList = paretoLegend!.querySelector(
+      'dl[aria-label="Dataset summary"]'
+    )
+    expect(summaryList).not.toBeNull()
+    const summaryRows = overviewRegion.querySelectorAll(
+      '.eval-overview-summary__row'
+    )
+    expect(summaryRows).toHaveLength(4)
+    for (const row of summaryRows) {
+      const key = row.querySelector('.eval-overview-summary__key')
+      const val = row.querySelector('.eval-overview-summary__value')
+      expect(key).not.toBeNull()
+      expect(val).not.toBeNull()
+      expect(
+        Boolean(
+          key!.compareDocumentPosition(val!) & Node.DOCUMENT_POSITION_FOLLOWING
+        )
+      ).toBe(true)
+    }
+
     const mainRegion = document.querySelector('.page-layout__region')!
-    const drawerSide = document.querySelector('.drawer-side')!
+    const drawerSide = document.querySelector<HTMLElement>('.drawer-side')!
+    expect(
+      within(drawerSide).queryByRole('button', { name: 'Clear comparison' })
+    ).toBeNull()
     expect(overviewRegion.closest('.workspace-shell__overview')).not.toBeNull()
     expect(mainRegion).not.toContainElement(overviewRegion)
     expect(drawerSide).not.toContainElement(overviewRegion)
@@ -3955,6 +4082,62 @@ describe('EvalsWorkspace and EvalRunTree', () => {
     expect(
       overviewRegion.querySelectorAll('.eval-pareto-plot .lc-grid-y-rule')
     ).toHaveLength(2)
+
+    // Scatter hover draws crosshairs, dims non-hovered dots, shows LayerChart tooltip, and syncs card hover.
+    await waitFor(() => {
+      expect(overviewRegion.querySelector('.lc-brush-context')).not.toBeNull()
+    })
+    const plotHost = overviewRegion.querySelector<HTMLElement>(
+      '.eval-pareto-chart__plot-host'
+    )!
+    const claudeHitInitial = overviewRegion.querySelector<Element>(
+      `[data-scatter-run-id="${claudeOverviewRun.id}"]`
+    )!
+    const gpt5HitInitial = overviewRegion.querySelector<Element>(
+      `[data-scatter-run-id="${gpt5OverviewRun.id}"]`
+    )!
+    const haikuHitInitial = overviewRegion.querySelector<Element>(
+      `[data-scatter-run-id="${cheapRun.id}"]`
+    )!
+    await fireEvent.pointerMove(claudeHitInitial)
+    expect(claudeHitInitial).toHaveAttribute('data-hovered', 'true')
+    expect(
+      overviewRegion.querySelector(
+        `.eval-pareto-crosshair[data-crosshair-run-id="${claudeOverviewRun.id}"]`
+      )
+    ).not.toBeNull()
+    expect(
+      overviewRegion.querySelectorAll('.eval-pareto-crosshair__line')
+    ).toHaveLength(2)
+    expect(gpt5HitInitial).toHaveAttribute('data-dimmed', 'true')
+    expect(haikuHitInitial).toHaveAttribute('data-dimmed', 'true')
+    const hoverCard = document.querySelector('.chart-hover-card')
+    expect(hoverCard).not.toBeNull()
+    expect(hoverCard).toHaveTextContent(claudeOverviewRun.name)
+    expect(hoverCard).toHaveTextContent('Pass^k')
+    expect(hoverCard).toHaveTextContent('Cost')
+    const claudeCard = document.querySelector<HTMLElement>(
+      `[data-run-id="${claudeOverviewRun.id}"]`
+    )!
+    expect(claudeCard).toHaveAttribute('data-hovered', 'true')
+    await fireEvent.pointerLeave(plotHost)
+    expect(overviewRegion.querySelector('.eval-pareto-crosshair')).toBeNull()
+    expect(claudeCard).not.toHaveAttribute('data-hovered')
+
+    // Hovering a run card in the left list lights up its matching dot and crosshairs on the scatter.
+    const gpt5Card = document.querySelector<HTMLElement>(
+      `[data-run-id="${gpt5OverviewRun.id}"]`
+    )!
+    await fireEvent.pointerEnter(gpt5Card)
+    expect(gpt5Card).toHaveAttribute('data-hovered', 'true')
+    expect(gpt5HitInitial).toHaveAttribute('data-hovered', 'true')
+    expect(
+      overviewRegion.querySelector(
+        `.eval-pareto-crosshair[data-crosshair-run-id="${gpt5OverviewRun.id}"]`
+      )
+    ).not.toBeNull()
+    await fireEvent.pointerLeave(gpt5Card)
+    expect(overviewRegion.querySelector('.eval-pareto-crosshair')).toBeNull()
 
     // Spread of $12.5 / $0.25 = 50 >= 5 auto-defaults X scale to Log ("Cost (USD) · log") and switches to Linear inside the same popover.
     expect(screen.queryByRole('group', { name: 'X-axis scale' })).toBeNull()
@@ -4074,6 +4257,11 @@ describe('EvalsWorkspace and EvalRunTree', () => {
       name: 'Exit compare mode',
     })
     expect(scatterExitPill).toHaveTextContent('2 runs')
+    const drawerClearCompare = within(drawerSide).getByRole('button', {
+      name: 'Clear comparison',
+    })
+    expect(drawerClearCompare).toBeVisible()
+    expect(drawerClearCompare).toHaveTextContent('Clear')
     const compareGrid = screen.getByRole('treegrid', {
       name: 'Evaluation run comparison',
     })
@@ -4112,7 +4300,34 @@ describe('EvalsWorkspace and EvalRunTree', () => {
         screen.queryByRole('region', { name: 'Evaluation comparison' })
       ).not.toBeInTheDocument()
       expect(dotClaude).toHaveAttribute('data-active', 'true')
+      expect(
+        within(drawerSide).queryByRole('button', { name: 'Clear comparison' })
+      ).toBeNull()
     })
+
+    // Re-enter Compare and exit immediately via the Evals drawer header Clear button.
+    await fireEvent.click(dotGpt5, { shiftKey: true })
+    await waitFor(() => {
+      expect(
+        within(drawerSide).getByRole('button', { name: 'Clear comparison' })
+      ).toBeVisible()
+    })
+    await fireEvent.click(
+      within(drawerSide).getByRole('button', { name: 'Clear comparison' })
+    )
+    await waitFor(() => {
+      expect(
+        screen.queryByRole('region', { name: 'Evaluation comparison' })
+      ).not.toBeInTheDocument()
+      expect(
+        within(drawerSide).queryByRole('button', { name: 'Clear comparison' })
+      ).toBeNull()
+      expect(
+        within(drawerSide).queryAllByRole('checkbox', { checked: true })
+      ).toHaveLength(0)
+      expect(within(claudeCard).queryByRole('checkbox')).toBeNull()
+    })
+    expect(getEvalDatasetOverview).toHaveBeenCalledTimes(1)
 
     view.unmount()
   })
@@ -4915,7 +5130,7 @@ describe('EvalsWorkspace and EvalRunTree', () => {
     const drawerPopover = screen.getByRole('group', { name: 'Filters options' })
     await fireEvent.click(
       within(drawerPopover).getByRole('button', {
-        name: 'Dataset cybench-summary',
+        name: 'Dataset cybench-summary [1]',
       })
     )
     await fireEvent.click(
@@ -5434,5 +5649,467 @@ describe('EvalsWorkspace and EvalRunTree', () => {
     expect(noteInput.value).toBe('Unsaved local draft')
 
     view.unmount()
+  })
+
+  it('caps Compare mode at MAX_COMPARE_RUNS (6) across run cards and scatter dots and re-enables on uncheck', async () => {
+    expect(MAX_COMPARE_RUNS).toBe(6)
+    setTestUrl('/evals/run-1')
+    const baseDetail = makeGpt5Detail()
+    const summaries: EvalRunSummary[] = Array.from({ length: 7 }, (_, i) => ({
+      ...makeSummaryRuns()[0]!,
+      id: `run-${i + 1}`,
+      name: `candidate-${i + 1}`,
+      model: `model-${i + 1}`,
+      cost: 0.1 * (i + 1),
+      passPowK: 0.3 + i * 0.08,
+      passAt1: 0.4 + i * 0.08,
+      passAtK: 0.5 + i * 0.07,
+      observedTimestamp: 1_700_000_200_000_000_000n - BigInt(i * 1_000_000),
+      startTime: 1_700_000_100_000_000_000n - BigInt(i * 1_000_000),
+    }))
+    const allIDs = summaries.map(r => r.id)
+    const details = new Map<string, EvalRunDetail>(
+      summaries.map(s => [
+        s.id,
+        {
+          ...baseDetail,
+          ...s,
+          comparableRunIDs: allIDs.filter(id => id !== s.id),
+        },
+      ])
+    )
+
+    listEvalRuns.mockResolvedValue(summaries)
+    getEvalDatasetOverview.mockResolvedValue({
+      summary: {
+        runCount: 7,
+        modelCount: 7,
+        distinctCaseCount: 2,
+        totalResultCount: 14,
+        partialRepeatRunCount: 0,
+        ungradedResultCount: 0,
+        errorResultCount: 0,
+        storedCostRunCount: 7,
+        computedCostRunCount: 0,
+        storedDurationRunCount: 7,
+        computedDurationRunCount: 0,
+        meanPassAt1: 0.64,
+        meanPassPowK: 0.54,
+        meanPassAtK: 0.71,
+        medianRunCost: 0.4,
+        costCurrency: 'USD',
+        medianRunDuration: 198_000_000_000n,
+      },
+      cases: [],
+    })
+    getEvalRun.mockImplementation(async (id: string) =>
+      stripRunToView(details.get(id) ?? details.get('run-1')!)
+    )
+    getEvalCase.mockImplementation(
+      async (runIDs: readonly string[], caseID: string) =>
+        buildCaseDetailFromRuns([...details.values()], runIDs, caseID)
+    )
+
+    const view = renderWithContexts(EvalsWorkspace)
+    await waitFor(() => {
+      expect(
+        screen.getByRole('region', { name: 'Evaluation results' })
+      ).toBeVisible()
+    })
+
+    // Enter Compare via candidate-2, then check candidate-3..6 (6 runs total).
+    for (let idx = 2; idx <= 6; idx++) {
+      await fireEvent.click(
+        screen.getByRole('checkbox', { name: `Compare candidate-${idx}` })
+      )
+      await waitFor(() => {
+        expect(
+          screen.getByRole('button', { name: 'Exit compare mode' })
+        ).toHaveTextContent(`${idx} runs`)
+      })
+    }
+
+    // 7th comparable card checkbox is disabled with clear limit tooltip, while checked runs stay uncheckable.
+    const seventhCheckbox = screen.getByRole('checkbox', {
+      name: 'Compare candidate-7',
+    })
+    expect(seventhCheckbox).toBeDisabled()
+    expect(seventhCheckbox.closest('.eval-run-card__checkbox')).toHaveAttribute(
+      'title',
+      'Compare limit reached (6 runs)'
+    )
+    const sixthCheckbox = screen.getByRole('checkbox', {
+      name: 'Compare candidate-6',
+    })
+    expect(sixthCheckbox).not.toBeDisabled()
+    expect(sixthCheckbox).toBeChecked()
+
+    // Open Overview scatter and click the 7th dot -> cap remains 6 runs.
+    await fireEvent.click(screen.getByRole('button', { name: 'Overview' }))
+    const overviewRegion = await screen.findByRole('region', {
+      name: 'Dataset overview',
+    })
+    let seventhDot: Element | null = null
+    await waitFor(() => {
+      seventhDot = overviewRegion.querySelector('[data-scatter-run-id="run-7"]')
+      expect(seventhDot).not.toBeNull()
+    })
+    await fireEvent.click(seventhDot!)
+    expect(
+      screen.getByRole('button', { name: 'Exit compare mode' })
+    ).toHaveTextContent('6 runs')
+
+    // Unchecking candidate-6 drops to 5 runs and immediately re-enables candidate-7.
+    await fireEvent.click(sixthCheckbox)
+    await waitFor(() => {
+      expect(
+        screen.getByRole('button', { name: 'Exit compare mode' })
+      ).toHaveTextContent('5 runs')
+      expect(seventhCheckbox).not.toBeDisabled()
+    })
+
+    view.unmount()
+  })
+
+  it('guards Single-Run Expand all above 500 steps while preserving individual expansion, Collapse all, and filtered re-enabling', async () => {
+    expect(MAX_EXPAND_ALL_STEPS).toBe(500)
+    const baseRun = makeGpt5Detail()
+    const makeUnhydratedCase = (
+      id: string,
+      stepCount: number,
+      matched: boolean
+    ): EvalCase => ({
+      ...baseRun.cases[0]!,
+      id,
+      sourceCaseID: id,
+      name: `case-${id}`,
+      matched,
+      results: [
+        {
+          ...baseRun.cases[0]!.results[0]!,
+          id: `res-${id}`,
+          caseID: id,
+          stepCount,
+          steps: [],
+        },
+      ],
+    })
+
+    const blockedRun: EvalRunDetail = {
+      ...baseRun,
+      cases: [
+        makeUnhydratedCase('c-300', 300, true),
+        makeUnhydratedCase('c-201', 201, false),
+      ],
+    }
+
+    const onRequestCaseSteps = vi.fn()
+    const onExpandAllSteps = vi.fn()
+    const onCollapseAllSteps = vi.fn()
+
+    const view = renderWithContexts(EvalRunTree, {
+      run: blockedRun,
+      hasActiveSearch: false,
+      onRequestCaseSteps,
+      onExpandAllSteps,
+      onCollapseAllSteps,
+    })
+
+    const expandAllBtn = screen.getByRole('button', { name: 'Expand all' })
+    const collapseAllBtn = screen.getByRole('button', { name: 'Collapse all' })
+    expect(expandAllBtn).toBeDisabled()
+    expect(expandAllBtn).toHaveAttribute(
+      'data-tip',
+      'Filter to 500 or fewer steps to expand all'
+    )
+    expect(collapseAllBtn).not.toBeDisabled()
+
+    await fireEvent.click(expandAllBtn)
+    expect(onExpandAllSteps).not.toHaveBeenCalled()
+
+    // Individual case expansion remains enabled and hydrates that single case.
+    const grid = screen.getByRole('treegrid')
+    const firstCaseRow = grid.querySelector(
+      'tr[data-eval-row-id="case:c-300"]'
+    ) as HTMLElement
+    await fireEvent.click(
+      within(firstCaseRow).getByRole('button', {
+        name: 'Expand case-c-300, 300 steps',
+      })
+    )
+    expect(onRequestCaseSteps).toHaveBeenCalledWith(blockedRun.id, 'c-300')
+
+    // Filtering via search to <= 500 steps (300 matched steps) re-enables Expand all.
+    await view.rerender({
+      component: EvalRunTree,
+      componentProps: {
+        run: blockedRun,
+        hasActiveSearch: true,
+        onRequestCaseSteps,
+        onExpandAllSteps,
+        onCollapseAllSteps,
+      },
+    })
+    expect(expandAllBtn).not.toBeDisabled()
+    expect(expandAllBtn).toHaveAttribute('data-tip', 'Expand all')
+    await fireEvent.click(expandAllBtn)
+    expect(onExpandAllSteps).toHaveBeenCalledWith(blockedRun.id, ['c-300'])
+
+    // Exact 500 steps is allowed; 501 steps is blocked.
+    const exactBoundaryRun: EvalRunDetail = {
+      ...baseRun,
+      cases: [
+        makeUnhydratedCase('c-a', 250, true),
+        makeUnhydratedCase('c-b', 250, true),
+      ],
+    }
+    await view.rerender({
+      component: EvalRunTree,
+      componentProps: {
+        run: exactBoundaryRun,
+        hasActiveSearch: false,
+        onRequestCaseSteps,
+        onExpandAllSteps,
+        onCollapseAllSteps,
+      },
+    })
+    expect(expandAllBtn).not.toBeDisabled()
+
+    view.unmount()
+  })
+
+  it('filters drawer list and Overview Pareto scatter by Dataset [count], Model, Agent, Source, and Local tags with Apply and Clear', async () => {
+    setTestUrl('/evals/r-1')
+    const baseSummary = makeSummaryRuns()[0]!
+    const run1: EvalRunSummary = {
+      ...baseSummary,
+      id: 'r-1',
+      dataset: 'orca-bench-rca',
+      name: 'run-one',
+      model: 'gpt-5',
+      agent: 'codex-cli',
+      source: 'harbor',
+      cost: 0.2,
+      passPowK: 0.8,
+      passAt1: 0.85,
+      passAtK: 0.9,
+      localTags: ['baseline'],
+      localNote: 'Healthy run',
+    }
+    const run2: EvalRunSummary = {
+      ...baseSummary,
+      id: 'r-2',
+      dataset: 'orca-bench-rca',
+      name: 'run-two',
+      model: 'claude-sonnet',
+      agent: 'claude-code',
+      source: 'harbor',
+      cost: 0.4,
+      passPowK: 0.6,
+      passAt1: 0.65,
+      passAtK: 0.75,
+      localTags: ['flaky'],
+      localNote: null,
+    }
+    const run3: EvalRunSummary = {
+      ...baseSummary,
+      id: 'r-3',
+      dataset: 'orca-bench-rca',
+      name: 'run-three',
+      model: 'claude-sonnet',
+      agent: 'codex-cli',
+      source: 'parquet',
+      cost: 0.6,
+      passPowK: 0.4,
+      passAt1: 0.5,
+      passAtK: 0.6,
+      localTags: [],
+      localNote: 'Note only',
+    }
+    // Add 5 more models (> 6 distinct models) to verify ListFilter search input appears on Model.
+    const extraModelRuns: EvalRunSummary[] = Array.from(
+      { length: 5 },
+      (_, idx) => ({
+        ...baseSummary,
+        id: `r-extra-${idx}`,
+        dataset: 'cybench',
+        name: `extra-${idx}`,
+        model: `extra-model-${idx}`,
+        agent: 'codex-cli',
+        source: 'harbor',
+        cost: 0.8 + idx * 0.1,
+        passPowK: 0.3 + idx * 0.05,
+        passAt1: 0.4 + idx * 0.05,
+        passAtK: 0.5 + idx * 0.05,
+      })
+    )
+
+    const allSummaries = [run1, run2, run3, ...extraModelRuns]
+    const baseDetail = makeGpt5Detail()
+    listEvalRuns.mockResolvedValue(allSummaries)
+    getEvalDatasetOverview.mockResolvedValue({
+      summary: {
+        runCount: 3,
+        modelCount: 2,
+        distinctCaseCount: 2,
+        totalResultCount: 6,
+        partialRepeatRunCount: 0,
+        ungradedResultCount: 0,
+        errorResultCount: 0,
+        storedCostRunCount: 3,
+        computedCostRunCount: 0,
+        storedDurationRunCount: 3,
+        computedDurationRunCount: 0,
+        meanPassAt1: 0.67,
+        meanPassPowK: 0.6,
+        meanPassAtK: 0.75,
+        medianRunCost: 0.4,
+        costCurrency: 'USD',
+        medianRunDuration: 198_000_000_000n,
+      },
+      cases: [],
+    })
+    getEvalRun.mockImplementation(async (id: string) => ({
+      ...baseDetail,
+      ...(allSummaries.find(r => r.id === id) ?? run1),
+    }))
+    getEvalCase.mockImplementation(
+      async (runIDs: readonly string[], caseID: string) =>
+        buildCaseDetailFromRuns([baseDetail], runIDs, caseID)
+    )
+
+    const view = renderWithContexts(EvalsWorkspace)
+    await waitFor(() => {
+      expect(
+        screen.getByRole('region', { name: 'Evaluation results' })
+      ).toBeVisible()
+    })
+
+    // Open Overview so we verify Pareto scatter updates alongside the drawer list.
+    await fireEvent.click(screen.getByRole('button', { name: 'Overview' }))
+    const overviewRegion = await screen.findByRole('region', {
+      name: 'Dataset overview',
+    })
+    await waitFor(() => {
+      expect(
+        overviewRegion.querySelectorAll('.eval-pareto-dot__hit')
+      ).toHaveLength(3)
+    })
+
+    // Open drawer Filters popover and verify all sections, [count]s, and > 6 Model ListFilter.
+    await fireEvent.click(screen.getByRole('button', { name: 'Filters' }))
+    const filterPopover = screen.getByRole('group', { name: 'Filters options' })
+    expect(
+      within(filterPopover).getByRole('button', {
+        name: 'Dataset orca-bench-rca [3]',
+      })
+    ).toBeVisible()
+    expect(
+      within(filterPopover).getByRole('button', { name: 'Dataset cybench [5]' })
+    ).toBeVisible()
+    expect(
+      within(filterPopover).getByRole('button', { name: 'Find models' })
+    ).toBeVisible()
+    expect(
+      within(filterPopover).getByRole('button', {
+        name: 'Model claude-sonnet [2]',
+      })
+    ).toBeVisible()
+    expect(
+      within(filterPopover).getByRole('button', { name: 'Model gpt-5 [1]' })
+    ).toBeVisible()
+    expect(
+      within(filterPopover).getByRole('button', {
+        name: 'Agent codex-cli [7]',
+      })
+    ).toBeVisible()
+    expect(
+      within(filterPopover).getByRole('button', { name: 'Source harbor [7]' })
+    ).toBeVisible()
+    expect(
+      within(filterPopover).getByRole('button', { name: 'Source parquet [1]' })
+    ).toBeVisible()
+    expect(
+      within(filterPopover).getByRole('button', {
+        name: 'Local tag baseline [1]',
+      })
+    ).toBeVisible()
+    expect(
+      within(filterPopover).getByRole('button', { name: 'Has note [2]' })
+    ).toBeVisible()
+
+    // Select Model: gpt-5 OR claude-sonnet, AND Source: harbor, AND Local tags: has note -> matches only r-1!
+    await fireEvent.click(
+      within(filterPopover).getByRole('button', { name: 'Model gpt-5 [1]' })
+    )
+    await fireEvent.click(
+      within(filterPopover).getByRole('button', {
+        name: 'Model claude-sonnet [2]',
+      })
+    )
+    await fireEvent.click(
+      within(filterPopover).getByRole('button', { name: 'Source harbor [7]' })
+    )
+    await fireEvent.click(
+      within(filterPopover).getByRole('button', { name: 'Has note [2]' })
+    )
+
+    // Draft filters do not apply until Apply is clicked.
+    expect(document.querySelectorAll('.eval-run-card')).toHaveLength(8)
+
+    await fireEvent.click(
+      within(filterPopover).getByRole('button', { name: 'Apply' })
+    )
+
+    await waitFor(() => {
+      expect(screen.getByRole('button', { name: 'Filters [4]' })).toBeVisible()
+      const cards = [...document.querySelectorAll('.eval-run-card')].map(el =>
+        el.getAttribute('data-run-id')
+      )
+      expect(cards).toEqual(['r-1'])
+      expect(
+        overviewRegion.querySelectorAll('.eval-pareto-dot__hit')
+      ).toHaveLength(1)
+    })
+
+    // Instant Clear clears all run-summary filters and closes popover.
+    await fireEvent.click(screen.getByRole('button', { name: 'Filters [4]' }))
+    await fireEvent.click(
+      within(filterPopover).getByRole('button', { name: 'Clear filters' })
+    )
+    await waitFor(() => {
+      expect(screen.getByRole('button', { name: 'Filters' })).toBeVisible()
+      expect(document.querySelectorAll('.eval-run-card')).toHaveLength(8)
+      expect(
+        overviewRegion.querySelectorAll('.eval-pareto-dot__hit')
+      ).toHaveLength(3)
+    })
+
+    view.unmount()
+
+    // Single-source runs without models/agents/local annotations omit Model, Agent, Source, and Local tags sections cleanly.
+    const minimalRun: EvalRunSummary = {
+      ...baseSummary,
+      id: 'r-minimal',
+      name: 'minimal-run',
+      model: null,
+      agent: null,
+      source: 'harbor',
+      localTags: [],
+      localNote: null,
+    }
+    listEvalRuns.mockResolvedValue([minimalRun])
+    getEvalRun.mockResolvedValue({ ...baseDetail, ...minimalRun })
+    const minimalView = renderWithContexts(EvalsWorkspace)
+    await waitFor(() => {
+      expect(screen.getByRole('button', { name: 'Filters' })).toBeVisible()
+    })
+    await fireEvent.click(screen.getByRole('button', { name: 'Filters' }))
+    const minPopover = screen.getByRole('group', { name: 'Filters options' })
+    expect(within(minPopover).queryByText('Model')).toBeNull()
+    expect(within(minPopover).queryByText('Agent')).toBeNull()
+    expect(within(minPopover).queryByText('Source')).toBeNull()
+    expect(within(minPopover).queryByText('Local tags')).toBeNull()
+    minimalView.unmount()
   })
 })

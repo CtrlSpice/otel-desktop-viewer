@@ -40,6 +40,7 @@ import {
 } from './eval-steps'
 import {
   EMPTY_GRADER_CELL,
+  MAX_EXPAND_ALL_STEPS,
   buildEvalColumnCatalog,
   buildEvalTreeRows,
   buildTreeConnectorMeta,
@@ -49,6 +50,7 @@ import {
   computeEvalRunFooterTotals,
   computeResultGraderCell,
   computeTreeAriaPositions,
+  countCasesSteps,
   defaultEvalTreeSort,
   evalTreeRowDotColor,
   expandableTreeKeys,
@@ -67,6 +69,11 @@ import {
   normalizeEvalNoteDraft,
   normalizeEvalTagDraft,
 } from './eval-annotations'
+import {
+  collectEvalRunSummaryFacets,
+  filterEvalRunSummaries,
+  mergeSelectedRunFacetCounts,
+} from './eval-run-filters'
 import { resolveEvalSelection } from './Detail/eval-details'
 
 function makeGrade(overrides: Partial<EvalGrade> = {}): EvalGrade {
@@ -2272,5 +2279,129 @@ describe('eval-tree safety, disambiguation, and colon-encoded keys', () => {
     const treeRows = buildEvalTreeRows(run, cases, new Set())
     expect(treeRows[0]?.kind).toBe('case')
     expect(treeRows[0]?.localTags).toEqual(['flaky', 'network'])
+  })
+
+  it('counts steps across cases for Expand all guard and collects/filters run summary facets with OR-within and AND-across semantics', () => {
+    expect(MAX_EXPAND_ALL_STEPS).toBe(500)
+    expect(
+      countCasesSteps([
+        makeCase({
+          id: 'c-unhydrated',
+          results: [
+            makeResult({ id: 'r1', stepCount: 300, steps: [] }),
+            makeResult({ id: 'r2', stepCount: 201, steps: [] }),
+          ],
+        }),
+        makeCase({
+          id: 'c-hydrated',
+          results: [
+            makeResult({
+              id: 'r3',
+              steps: [makeStep({ id: 's1' }), makeStep({ id: 's2' })],
+            }),
+          ],
+        }),
+      ])
+    ).toBe(503)
+
+    const runA = makeSummary({
+      id: 'r-a',
+      dataset: 'orca',
+      model: 'gpt-5',
+      agent: 'codex-cli',
+      source: 'harbor',
+      localTags: ['baseline', 'verified'],
+      localNote: 'Primary run',
+    })
+    const runB = makeSummary({
+      id: 'r-b',
+      dataset: 'orca',
+      model: 'claude-sonnet',
+      agent: 'codex-cli',
+      source: 'harbor',
+      localTags: ['flaky'],
+      localNote: '   ',
+    })
+    const runC = makeSummary({
+      id: 'r-c',
+      dataset: 'cybench',
+      model: 'claude-sonnet',
+      agent: 'claude-code',
+      source: 'parquet',
+      localTags: [],
+      localNote: 'Missing tool spans',
+    })
+    const runD = makeSummary({
+      id: 'r-d',
+      dataset: 'cybench',
+      model: ' ',
+      agent: null,
+      source: 'parquet',
+      taggedCaseCount: 3,
+    })
+
+    const facets = collectEvalRunSummaryFacets([runA, runB, runC, runD])
+    expect(facets.datasetCounts.get('orca')).toBe(2)
+    expect(facets.datasetCounts.get('cybench')).toBe(2)
+    expect(facets.models).toEqual([
+      { value: 'claude-sonnet', count: 2 },
+      { value: 'gpt-5', count: 1 },
+    ])
+    expect(facets.agents).toEqual([
+      { value: 'codex-cli', count: 2 },
+      { value: 'claude-code', count: 1 },
+    ])
+    expect(facets.sources).toEqual([
+      { value: 'harbor', count: 2 },
+      { value: 'parquet', count: 2 },
+    ])
+    expect(facets.localTags.hasAnyAnnotations).toBe(true)
+    expect(facets.localTags.hasNoteCount).toBe(2)
+    expect(facets.localTags.tags).toEqual([
+      { tag: 'baseline', count: 1 },
+      { tag: 'flaky', count: 1 },
+      { tag: 'verified', count: 1 },
+    ])
+
+    expect(
+      mergeSelectedRunFacetCounts(facets.models, new Set(['missing-model']))
+    ).toEqual([
+      { value: 'claude-sonnet', count: 2 },
+      { value: 'gpt-5', count: 1 },
+      { value: 'missing-model', count: 0 },
+    ])
+
+    // OR within Model (gpt-5 OR claude-sonnet), AND with Agent (codex-cli) -> runA, runB
+    expect(
+      filterEvalRunSummaries([runA, runB, runC, runD], {
+        models: new Set(['gpt-5', 'claude-sonnet']),
+        agents: new Set(['codex-cli']),
+        sources: new Set(),
+        localTags: new Set(),
+        hasNote: false,
+      }).map(r => r.id)
+    ).toEqual(['r-a', 'r-b'])
+
+    // OR within Local tags (flaky OR hasNote) -> runA (has note), runB (flaky), runC (has note)
+    expect(
+      filterEvalRunSummaries([runA, runB, runC, runD], {
+        models: new Set(),
+        agents: new Set(),
+        sources: new Set(),
+        localTags: new Set(['flaky']),
+        hasNote: true,
+      }).map(r => r.id)
+    ).toEqual(['r-a', 'r-b', 'r-c'])
+
+    // AND across Source (parquet) and hasNote -> runC only
+    expect(
+      filterEvalRunSummaries([runA, runB, runC, runD], {
+        models: new Set(),
+        agents: new Set(),
+        sources: new Set(['parquet']),
+        localTags: new Set(),
+        hasNote: true,
+      }).map(r => r.id)
+    ).toEqual(['r-c'])
   })
 })

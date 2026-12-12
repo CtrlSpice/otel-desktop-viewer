@@ -1,5 +1,6 @@
 import { routeTelemetry } from './telemetry-fixtures'
 import { expect, test } from './test-fixtures'
+import { themeRgb } from './theme-colours'
 
 test('renders collapsible Pareto overview with log X-axis, 2D brush-to-compare, Compare Pass^k/Pass@1 columns, and non-clipped 239 hubs', async ({
   page,
@@ -666,28 +667,128 @@ test('renders collapsible Pareto overview with log X-axis, 2D brush-to-compare, 
   await expect(overviewSection).toContainText('Runs · 2 cases')
   await expect(overviewSection).toContainText('3')
   await expect(overviewSection).not.toContainText('Models')
-  const overviewSideGeom = await overviewSection.evaluate(section => {
-    const chartRect = section
-      .querySelector('.overview-section__chart')!
-      .getBoundingClientRect()
-    const summaryEl = section.querySelector('.overview-section__summary')!
-    const summaryRect = summaryEl.getBoundingClientRect()
-    const dl = summaryEl.querySelector('.eval-overview-summary')!
-    const firstRow = dl.querySelector('.eval-overview-summary__row')!
-    const firstDt = firstRow.querySelector('dt')!.getBoundingClientRect()
-    const firstDd = firstRow.querySelector('dd')!.getBoundingClientRect()
+  await expect(
+    overviewSection.locator('.overview-section__summary')
+  ).toHaveCount(0)
+  const overviewStripGeom = await overviewSection.evaluate(section => {
+    const layoutEl = section.querySelector('.eval-pareto-chart__layout')!
+    const mainEl = section.querySelector('.eval-pareto-chart__main')!
+    const asideEl = section.querySelector('.eval-pareto-chart__aside')!
+    const legendEl = section.querySelector('.eval-pareto-chart__legend')!
+    const yCtrlEl = section.querySelector('.eval-pareto-chart__y-control')!
+    const xCtrlEl = section.querySelector('.eval-pareto-chart__x-control')!
+    const dl = legendEl.querySelector('.eval-overview-summary')!
+    const rows = [...dl.querySelectorAll('.eval-overview-summary__row')]
+    const firstRow = rows[0]!
+    const firstDtEl = firstRow.querySelector('dt')!
+    const firstDdEl = firstRow.querySelector('dd')!
+    const firstDt = firstDtEl.getBoundingClientRect()
+    const firstDd = firstDdEl.getBoundingClientRect()
+    const firstDtStyle = getComputedStyle(firstDtEl)
+    const firstDdStyle = getComputedStyle(firstDdEl)
+    const secondRowBefore = rows[1]!.getBoundingClientRect()
+    const mainRect = mainEl.getBoundingClientRect()
+    const asideRect = asideEl.getBoundingClientRect()
+    const legendRect = legendEl.getBoundingClientRect()
+    const yCtrlRect = yCtrlEl.getBoundingClientRect()
+    const xCtrlRect = xCtrlEl.getBoundingClientRect()
+    const ddRights = rows.map(
+      row => row.querySelector('dd')!.getBoundingClientRect().right
+    )
     return {
-      summaryRight: summaryRect.right,
-      chartLeft: chartRect.left,
-      cols: getComputedStyle(dl).gridTemplateColumns.trim().split(/\s+/).length,
-      labelAboveValue: firstDt.bottom <= firstDd.top + 1,
+      theme: document.documentElement.getAttribute('data-theme') ?? '',
+      layoutDisplay: getComputedStyle(layoutEl).display,
+      dlDisplay: getComputedStyle(dl).display,
+      dlDirection: getComputedStyle(dl).flexDirection,
+      mainRight: mainRect.right,
+      asideLeft: asideRect.left,
+      asideWidth: asideRect.width,
+      legendTop: legendRect.top,
+      legendBottom: legendRect.bottom,
+      yCtrlTop: yCtrlRect.top,
+      xCtrlTop: xCtrlRect.top,
+      rowCount: rows.length,
+      rowTops: rows.map(row => row.getBoundingClientRect().top),
+      dtRight: firstDt.right,
+      ddLeft: firstDd.left,
+      dtBottom: firstDt.bottom,
+      ddTop: firstDd.top,
+      dtTop: firstDt.top,
+      ddBottom: firstDd.bottom,
+      ddRights,
+      dtColor: firstDtStyle.color,
+      dtFontWeight: firstDtStyle.fontWeight,
+      ddColor: firstDdStyle.color,
+      secondRowLeftBefore: secondRowBefore.left,
+      firstDdRightBefore: firstDd.right,
     }
   })
-  expect(overviewSideGeom.chartLeft).toBeGreaterThanOrEqual(
-    overviewSideGeom.summaryRight
+  expect(overviewStripGeom.layoutDisplay).toBe('flex')
+  expect(overviewStripGeom.dlDisplay).toBe('flex')
+  expect(overviewStripGeom.dlDirection).toBe('column')
+  expect(overviewStripGeom.asideLeft).toBeGreaterThanOrEqual(
+    overviewStripGeom.mainRight - 1
   )
-  expect(overviewSideGeom.cols).toBe(2)
-  expect(overviewSideGeom.labelAboveValue).toBe(true)
+  expect(overviewStripGeom.asideWidth).toBeGreaterThanOrEqual(200)
+  expect(overviewStripGeom.asideWidth).toBeLessThanOrEqual(245)
+  expect(
+    Math.abs(overviewStripGeom.legendTop - overviewStripGeom.yCtrlTop)
+  ).toBeLessThanOrEqual(2)
+  expect(overviewStripGeom.legendBottom).toBeLessThan(
+    overviewStripGeom.xCtrlTop
+  )
+  expect(overviewStripGeom.rowCount).toBe(4)
+  for (let i = 1; i < overviewStripGeom.rowTops.length; i++) {
+    expect(overviewStripGeom.rowTops[i]!).toBeGreaterThan(
+      overviewStripGeom.rowTops[i - 1]!
+    )
+  }
+  for (const right of overviewStripGeom.ddRights) {
+    expect(
+      Math.abs(right - overviewStripGeom.ddRights[0]!)
+    ).toBeLessThanOrEqual(1)
+  }
+  expect(overviewStripGeom.ddLeft).toBeGreaterThan(overviewStripGeom.dtRight)
+  expect(overviewStripGeom.dtBottom).toBeGreaterThan(overviewStripGeom.ddTop)
+  expect(overviewStripGeom.ddBottom).toBeGreaterThan(overviewStripGeom.dtTop)
+  expect(overviewStripGeom.dtFontWeight).toBe('400')
+  expect(overviewStripGeom.dtColor).toBe(
+    themeRgb(overviewStripGeom.theme, 'subtle')
+  )
+  expect(overviewStripGeom.dtColor).not.toBe(
+    themeRgb(overviewStripGeom.theme, 'primary')
+  )
+  expect(overviewStripGeom.ddColor).toBe(
+    themeRgb(overviewStripGeom.theme, 'text')
+  )
+
+  // Hovering Average Pass^k reveals the inline ? explainer without shifting adjacent metrics or right-aligned values.
+  const firstSummaryRow = overviewSection
+    .locator('.eval-overview-summary__row')
+    .first()
+  const explainPassPowK = overviewSection.getByRole('button', {
+    name: 'Explain Average Pass^k',
+  })
+  await expect(explainPassPowK).toHaveCSS('opacity', '0')
+  await firstSummaryRow.hover()
+  await expect(explainPassPowK).toHaveCSS('opacity', '1')
+  const legendAfterHover = await overviewSection.evaluate(section => {
+    const rows = section.querySelectorAll('.eval-overview-summary__row')
+    return {
+      secondRowLeft: rows[1]!.getBoundingClientRect().left,
+      firstDdRight: rows[0]!.querySelector('dd')!.getBoundingClientRect().right,
+    }
+  })
+  expect(
+    Math.abs(
+      legendAfterHover.secondRowLeft - overviewStripGeom.secondRowLeftBefore
+    )
+  ).toBeLessThanOrEqual(0.5)
+  expect(
+    Math.abs(
+      legendAfterHover.firstDdRight - overviewStripGeom.firstDdRightBefore
+    )
+  ).toBeLessThanOrEqual(0.5)
 
   const layoutGeom = await page.evaluate(() => {
     const overviewEl = document.querySelector(
@@ -709,6 +810,7 @@ test('renders collapsible Pareto overview with log X-axis, 2D brush-to-compare, 
       overviewRight: overview.right,
       overviewTop: overview.top,
       overviewBottom: overview.bottom,
+      overviewHeight: overview.height,
       borderRadius: overviewStyle.borderTopLeftRadius,
       borderBottomWidth: overviewStyle.borderBottomWidth,
       headerBottom: header.bottom,
@@ -720,6 +822,8 @@ test('renders collapsible Pareto overview with log X-axis, 2D brush-to-compare, 
   })
   expect(layoutGeom.borderRadius).toBe('0px')
   expect(layoutGeom.borderBottomWidth).toBe('0px')
+  expect(layoutGeom.overviewHeight).toBeGreaterThanOrEqual(180)
+  expect(layoutGeom.overviewHeight).toBeLessThanOrEqual(200)
   expect(layoutGeom.overviewTop).toBeGreaterThanOrEqual(
     layoutGeom.headerBottom - 1
   )
@@ -733,6 +837,30 @@ test('renders collapsible Pareto overview with log X-axis, 2D brush-to-compare, 
   expect(layoutGeom.overviewRight).toBeGreaterThanOrEqual(
     layoutGeom.regionRight - 2
   )
+
+  // Collapsing and reopening the left sidebar preserves full-width Overview alignment.
+  await topNavHeader.getByRole('button', { name: 'Collapse sidebar' }).click()
+  const collapsedGeom = await page.evaluate(() => {
+    const overview = document
+      .querySelector('[aria-label="Dataset overview"]')!
+      .getBoundingClientRect()
+    const header = document
+      .querySelector('.workspace-toolbar-header')!
+      .getBoundingClientRect()
+    return {
+      overviewLeft: overview.left,
+      overviewRight: overview.right,
+      headerLeft: header.left,
+      headerRight: header.right,
+    }
+  })
+  expect(
+    Math.abs(collapsedGeom.overviewLeft - collapsedGeom.headerLeft)
+  ).toBeLessThanOrEqual(1)
+  expect(
+    Math.abs(collapsedGeom.overviewRight - collapsedGeom.headerRight)
+  ).toBeLessThanOrEqual(1)
+  await topNavHeader.getByRole('button', { name: 'Open sidebar' }).click()
 
   // Hit-target circles have computed stroke === 'none' (no accidental giant rings),
   // grid lines are crisp 1px hairlines, and y = 0 draws no line across the rounded MetricAxes corner.
@@ -790,8 +918,8 @@ test('renders collapsible Pareto overview with log X-axis, 2D brush-to-compare, 
     }
   })
   expect(paretoGridGeom.gridCount).toBe(2)
-  expect(paretoGridGeom.axesHeight).toBeGreaterThanOrEqual(90)
-  expect(paretoGridGeom.axesHeight).toBeLessThanOrEqual(102)
+  expect(paretoGridGeom.axesHeight).toBeGreaterThanOrEqual(134)
+  expect(paretoGridGeom.axesHeight).toBeLessThanOrEqual(144)
   expect(
     Math.abs(paretoGridGeom.yCtrlTextLeft - paretoGridGeom.axesLeft)
   ).toBeLessThanOrEqual(3)
@@ -824,6 +952,57 @@ test('renders collapsible Pareto overview with log X-axis, 2D brush-to-compare, 
   expect(
     paretoGridGeom.ticks[paretoGridGeom.ticks.length - 1]!.right
   ).toBeLessThan(paretoGridGeom.xCtrlLeft - 2)
+  expect(overviewSection.locator('.eval-pareto-label')).toHaveCount(0)
+  const frontierHalos = overviewSection.locator('.eval-pareto-dot__halo')
+  expect(await frontierHalos.count()).toBeGreaterThanOrEqual(1)
+
+  // Hovering within 26px near a scatter dot snaps hover, draws X/Y crosshairs, dims non-hovered dots to 0.35, shows LayerChart tooltip, and highlights the left run card.
+  const dotBInitialBox = (await overviewSection
+    .locator(`.eval-pareto-dot__hit[data-scatter-run-id="${runBID}"]`)
+    .boundingBox())!
+  await page.mouse.move(
+    dotBInitialBox.x + dotBInitialBox.width / 2 + 12,
+    dotBInitialBox.y + dotBInitialBox.height / 2 + 8
+  )
+  await expect(
+    overviewSection.locator(
+      `.eval-pareto-dot__hit[data-scatter-run-id="${runBID}"]`
+    )
+  ).toHaveAttribute('data-hovered', 'true')
+  const midCrosshair = overviewSection.locator(
+    `.eval-pareto-crosshair[data-crosshair-run-id="${runBID}"]`
+  )
+  await expect(midCrosshair).toBeVisible()
+  await expect(
+    midCrosshair.locator('.eval-pareto-crosshair__line')
+  ).toHaveCount(2)
+  await expect(
+    overviewSection.locator('.eval-pareto-dot[data-dimmed="true"]').first()
+  ).toHaveCSS('opacity', '0.35')
+  const scatterHoverCard = page.locator('.chart-hover-card')
+  await expect(scatterHoverCard).toBeVisible()
+  await expect(scatterHoverCard).toContainText('mid-run')
+  await expect(scatterHoverCard).toContainText('Pass^k')
+  await expect(scatterHoverCard).toContainText('$1.20')
+  await expect(page.locator(`[data-run-id="${runBID}"]`)).toHaveAttribute(
+    'data-hovered',
+    'true'
+  )
+
+  // Hovering a run card in the left list lights up its matching dot and crosshairs on the scatter.
+  await page.locator(`[data-run-id="${runCID}"]`).hover()
+  await expect(
+    overviewSection.locator(
+      `.eval-pareto-dot__hit[data-scatter-run-id="${runCID}"]`
+    )
+  ).toHaveAttribute('data-hovered', 'true')
+  await expect(
+    overviewSection.locator(
+      `.eval-pareto-crosshair[data-crosshair-run-id="${runCID}"]`
+    )
+  ).toBeVisible()
+  await page.mouse.move(10, 10)
+  await expect(overviewSection.locator('.eval-pareto-crosshair')).toHaveCount(0)
 
   // X-axis popover lists Cost (USD), Tokens, and Duration plus Scale: Log / Linear.
   await paretoXTrigger.click()
@@ -939,6 +1118,19 @@ test('renders collapsible Pareto overview with log X-axis, 2D brush-to-compare, 
     name: 'Exit compare mode',
   })
   await expect(compareExitPill).toHaveText(/2 runs/)
+  await compareExitPill.hover()
+  await expect(page.locator('#madoromi-floating-tooltip')).toContainText(
+    'Clear comparison'
+  )
+  const drawerClearBtn = drawerHeader.getByRole('button', {
+    name: 'Clear comparison',
+  })
+  await expect(drawerClearBtn).toBeVisible()
+  await expect(drawerClearBtn).toHaveText('Clear')
+  await drawerClearBtn.hover()
+  await expect(page.locator('#madoromi-floating-tooltip')).toContainText(
+    'Exit compare mode'
+  )
 
   // Hovering a checked target card reveals Set as base and swaps base without unchecking.
   const heavyRunCard = page.locator(`[data-run-id="${runCID}"]`)
@@ -1013,7 +1205,17 @@ test('renders collapsible Pareto overview with log X-axis, 2D brush-to-compare, 
   await expect(compareGrid).toBeVisible()
   await expect(compareExitPill).toHaveText(/2 runs/)
 
-  // Clicking the header 2 runs pill exits Compare cleanly back to single-run view on heavy-run.
+  // Clicking Clear in the Evals drawer header exits Compare cleanly in one click and unchecks all compared runs.
+  await expect(drawerClearBtn).toBeVisible()
+  await drawerClearBtn.click()
+  await expect(compareHeader).toHaveCount(0)
+  await expect(drawerClearBtn).toHaveCount(0)
+  await expect(heavyRunCard.getByRole('checkbox')).toHaveCount(0)
+
+  // Re-enter Compare and verify clicking the middle header 2 runs pill also exits cleanly back to heavy-run.
+  await midRunCard.hover()
+  await midRunCard.getByRole('checkbox', { name: 'Compare mid-run' }).click()
+  await expect(compareExitPill).toHaveText(/2 runs/)
   await compareExitPill.click()
   await expect(compareHeader).toHaveCount(0)
   await expect(
@@ -1350,4 +1552,800 @@ test('2D brush enters Compare on trimmed linear cost from overhanging 100% dots 
   await expect(
     page.locator(`[data-run-id="${run2ID}"]`).getByRole('checkbox')
   ).toBeChecked()
+})
+
+test('preserves Pareto SVG DOM identity across clicks without unfold blink or extra RPCs, seats $0 inset, and wraps below 48rem', async ({
+  page,
+}) => {
+  test.skip(process.env.EVALS !== '1', 'Requires EVALS=1 build')
+  await page.route('**/api/features', route =>
+    route.fulfill({ json: { evals: { enabled: true } } })
+  )
+
+  const run1ID = '0195a300-0000-7000-8000-000000000001'
+  const run2ID = '0195a300-0000-7000-8000-000000000002'
+  const run3ID = '0195a300-0000-7000-8000-000000000003'
+  let overviewRpcCalls = 0
+
+  const makeSummary = (opts: {
+    id: string
+    name: string
+    cost: number
+    passRate: number
+    passedCount: number
+  }) => ({
+    id: opts.id,
+    evaluation: 'stability-suite',
+    name: opts.name,
+    source: 'harbor',
+    model: opts.name,
+    agent: 'codex-cli',
+    observedTimestamp: 1_700_000_200_000_000_000n,
+    startTime: 1_700_000_100_000_000_000n,
+    endTime: 1_700_000_152_000_000_000n,
+    duration: 52_000_000_000n,
+    totalCost: opts.cost,
+    costCurrency: 'USD',
+    caseCount: 2,
+    resultCount: 2,
+    repeatCount: 1,
+    minRepeats: 1,
+    maxRepeats: 1,
+    repeatScope: 'uniform' as const,
+    passedCount: opts.passedCount,
+    failedCount: 2 - opts.passedCount,
+    hasPassRule: true,
+    hasError: opts.passedCount < 2,
+    passAt1: opts.passRate,
+    passPowK: opts.passRate,
+    passAtK: opts.passRate,
+    primaryMetricName: 'reward',
+    primaryMetricMean: opts.passRate,
+    toolCallCount: 1,
+    hasToolError: false,
+  })
+
+  const summaries = [
+    makeSummary({
+      id: run1ID,
+      name: 'zero-cost-run',
+      cost: 0,
+      passRate: 0.5,
+      passedCount: 1,
+    }),
+    makeSummary({
+      id: run2ID,
+      name: 'mid-cost-run',
+      cost: 0.05,
+      passRate: 1.0,
+      passedCount: 2,
+    }),
+    makeSummary({
+      id: run3ID,
+      name: 'high-cost-run',
+      cost: 0.12,
+      passRate: 0.5,
+      passedCount: 1,
+    }),
+  ]
+
+  const buildView = (summary: (typeof summaries)[number]) => {
+    const cID = `${summary.id}-c1`
+    const rID = `${summary.id}-r1`
+    return {
+      run: summary,
+      comparableRunIDs: summaries.flatMap(s =>
+        s.id !== summary.id ? [s.id] : []
+      ),
+      graders: ['reward'],
+      cases: [
+        {
+          id: cID,
+          sourceCaseID: 'shared-case-1',
+          ordinal: 0,
+          name: 'verify-chart-stability',
+          matched: true,
+          hasInput: true,
+          inputPreview: 'Inspect chart stability',
+          hasError: false,
+          toolCallCount: 1,
+          hasToolError: false,
+        },
+      ],
+      results: [
+        {
+          id: rID,
+          caseID: cID,
+          repeatIndex: 0,
+          ordinal: 0,
+          status: 'passed',
+          hasError: false,
+          duration: 12_000_000_000n,
+          totalTokens: 1200n,
+          cost: summary.totalCost,
+          costCurrency: 'USD',
+          stepCount: 1,
+          toolCallCount: 1,
+          hasToolError: false,
+        },
+      ],
+      grades: [
+        {
+          id: `${summary.id}-g1`,
+          resultID: rID,
+          caseID: cID,
+          name: 'reward',
+          score: 1,
+          passed: true,
+        },
+      ],
+      steps: [
+        {
+          id: `${summary.id}-s1`,
+          resultID: rID,
+          caseID: cID,
+          ordinal: 0,
+          kind: 'tool' as const,
+          name: 'inspect_step',
+          status: 'ok',
+          hasError: false,
+          startTime: 1_700_000_100_000_000_000n,
+          endTime: 1_700_000_101_000_000_000n,
+          duration: 1_000_000_000n,
+          totalTokens: 400n,
+          inputTokens: 300n,
+          outputTokens: 100n,
+          cost: 0.01,
+          costCurrency: 'USD',
+          toolCallCount: 1,
+        },
+      ],
+    }
+  }
+
+  const views = new Map(summaries.map(s => [s.id, buildView(s)]))
+
+  await routeTelemetry(page, route => {
+    const req = route.request().postDataJSON()
+    if (req.method === 'getStats') {
+      return route.fulfill({
+        json: {
+          result: {
+            storage: { sizeBytes: 1024, maxSizeBytes: 2_000_000_000 },
+            traces: {
+              traceCount: 0,
+              spanCount: 0,
+              serviceCount: 0,
+              errorCount: 0,
+              lastReceived: null,
+            },
+            logs: { logCount: 0, errorCount: 0, lastReceived: null },
+            metrics: { metricCount: 0, dataPointCount: 0, lastReceived: null },
+            rejections: [],
+          },
+        },
+      })
+    }
+    if (req.method === 'getEvalAttributeDefinitions') {
+      return route.fulfill({ json: { result: [] } })
+    }
+    if (req.method === 'searchEvalRunSummaries') {
+      return route.fulfill({ json: { result: summaries } })
+    }
+    if (req.method === 'getEvalRunView') {
+      const requestedID = String(req.params?.runID ?? run1ID)
+      return route.fulfill({
+        json: { result: views.get(requestedID) ?? views.get(run1ID) },
+      })
+    }
+    if (req.method === 'getEvalStepErrorFacets') {
+      return route.fulfill({
+        json: {
+          result: {
+            totalFailingSteps: 0,
+            totalAffectedCases: 0,
+            toolFacets: [],
+            errorPatterns: [],
+            matches: [],
+          },
+        },
+      })
+    }
+    if (req.method === 'getEvalCase') {
+      const requestedRunIDs: string[] = Array.isArray(req.params?.runIDs)
+        ? req.params.runIDs.map((v: unknown) => String(v))
+        : [String(req.params?.runID ?? run1ID)]
+      const activeView = views.get(requestedRunIDs[0]!) ?? views.get(run1ID)!
+      return route.fulfill({
+        json: {
+          result: {
+            case: activeView.cases[0]!,
+            runs: activeView.cases.map(() => ({
+              runID: activeView.run.id,
+              evaluation: activeView.run.evaluation,
+              name: activeView.run.name,
+              source: activeView.run.source,
+              model: activeView.run.model,
+              agent: activeView.run.agent,
+              observedTimestamp: activeView.run.observedTimestamp,
+              caseFound: true,
+              caseID: activeView.cases[0]!.id,
+              caseOrdinal: 0,
+              caseName: activeView.cases[0]!.name,
+              hasError: false,
+              toolCallCount: 1,
+              hasToolError: false,
+            })),
+            results: [{ ...activeView.results[0]!, runID: activeView.run.id }],
+            grades: [{ ...activeView.grades[0]!, runID: activeView.run.id }],
+            steps: [{ ...activeView.steps[0]!, runID: activeView.run.id }],
+          },
+        },
+      })
+    }
+    if (req.method === 'getEvalDatasetOverview') {
+      overviewRpcCalls += 1
+      return route.fulfill({
+        json: {
+          result: {
+            summary: {
+              runCount: 3,
+              modelCount: 3,
+              distinctCaseCount: 2,
+              totalResultCount: 6,
+              partialRepeatRunCount: 0,
+              ungradedResultCount: 0,
+              errorResultCount: 0,
+              storedCostRunCount: 3,
+              computedCostRunCount: 0,
+              storedDurationRunCount: 3,
+              computedDurationRunCount: 0,
+              meanPassAt1: 0.667,
+              meanPassPowK: 0.667,
+              meanPassAtK: 0.667,
+              medianRunCost: 0.05,
+              costCurrency: 'USD',
+              medianRunDuration: 52_000_000_000n,
+            },
+            cases: [],
+          },
+        },
+      })
+    }
+    return route.fulfill({ json: { result: [] } })
+  })
+
+  await page.setViewportSize({ width: 1440, height: 900 })
+  await page.goto(`/evals/${run1ID}?time=all`)
+  await expect(
+    page.getByRole('treegrid', { name: 'zero-cost-run test cases' })
+  ).toBeVisible()
+
+  await page.getByRole('button', { name: 'Overview' }).click()
+  const overview = page.getByRole('region', { name: 'Dataset overview' })
+  await expect(overview).toBeVisible()
+  await expect(overview.locator('.lc-brush-context')).toBeVisible()
+  await expect(overview.locator('.eval-pareto-dot__hit')).toHaveCount(3)
+  expect(overviewRpcCalls).toBe(1)
+
+  // $0 dot sits cleanly to the right of the left Y-axis spine (10px inset) rather than clipped by the border.
+  const zeroDotInset = await overview.evaluate(root => {
+    const axesLeft = root
+      .querySelector('.metric-axes')!
+      .getBoundingClientRect().left
+    const hitRect = root
+      .querySelector(
+        '.eval-pareto-dot__hit[data-scatter-run-id="0195a300-0000-7000-8000-000000000001"]'
+      )!
+      .getBoundingClientRect()
+    return {
+      axesLeft,
+      dotCenterX: hitRect.left + hitRect.width / 2,
+    }
+  })
+  expect(
+    zeroDotInset.dotCenterX - zeroDotInset.axesLeft
+  ).toBeGreaterThanOrEqual(7)
+
+  // Install DOM sentinel on the Pareto scatter SVG and an animationstart listener for overview-unfold.
+  await page.evaluate(() => {
+    const svg = document.querySelector('.eval-pareto-chart__plot-host svg')
+    const unfoldTarget =
+      document.querySelector<HTMLElement>('.overview-section')
+    if (!svg || !unfoldTarget) return
+    svg.setAttribute('data-sentinel', 'alive')
+    unfoldTarget.dataset.unfoldReplays = '0'
+    unfoldTarget.addEventListener('animationstart', event => {
+      if (
+        event instanceof AnimationEvent &&
+        event.animationName.includes('overview-unfold')
+      ) {
+        const nextCount =
+          Number.parseInt(unfoldTarget.dataset.unfoldReplays ?? '0', 10) + 1
+        unfoldTarget.dataset.unfoldReplays = String(nextCount)
+      }
+    })
+  })
+
+  // Click another run card, a test case row, a step row, and enter/exit Compare mode via checkbox & Clear.
+  await page
+    .locator(`[data-run-id="${run2ID}"]`)
+    .getByRole('button', {
+      name: /^mid-cost-run /,
+    })
+    .click()
+  await expect(
+    page.getByRole('treegrid', { name: 'mid-cost-run test cases' })
+  ).toBeVisible()
+
+  const run2Grid = page.getByRole('treegrid', {
+    name: 'mid-cost-run test cases',
+  })
+  await run2Grid.getByText('verify-chart-stability').first().click()
+  await run2Grid.getByText('inspect_step').first().click()
+  await page.waitForTimeout(220)
+
+  const highRunCard = page.locator(`[data-run-id="${run3ID}"]`)
+  await highRunCard.hover()
+  await highRunCard
+    .getByRole('checkbox', { name: 'Compare high-cost-run' })
+    .click()
+  await expect(
+    page.getByRole('treegrid', { name: 'Evaluation run comparison' })
+  ).toBeVisible()
+  await page.getByRole('button', { name: 'Clear comparison' }).click()
+  await expect(
+    page.getByRole('treegrid', { name: 'Evaluation run comparison' })
+  ).toHaveCount(0)
+  await page.waitForTimeout(220)
+
+  const stability = await page.evaluate(() => {
+    const svg = document.querySelector('.eval-pareto-chart__plot-host svg')
+    const unfoldTarget =
+      document.querySelector<HTMLElement>('.overview-section')
+    return {
+      sameSvgNode: svg?.getAttribute('data-sentinel') === 'alive',
+      unfoldReplayCount: Number.parseInt(
+        unfoldTarget?.dataset.unfoldReplays ?? '-1',
+        10
+      ),
+    }
+  })
+  expect(stability.sameSvgNode).toBe(true)
+  expect(stability.unfoldReplayCount).toBe(0)
+  expect(overviewRpcCalls).toBe(1)
+
+  // Narrow viewport (< 48rem) wraps legend and X control cleanly underneath the plot with zero horizontal overflow.
+  await page.setViewportSize({ width: 700, height: 900 })
+  await page.waitForTimeout(100)
+  const narrowGeom = await overview.evaluate(root => {
+    const main = root
+      .querySelector('.eval-pareto-chart__main')!
+      .getBoundingClientRect()
+    const aside = root
+      .querySelector('.eval-pareto-chart__aside')!
+      .getBoundingClientRect()
+    return {
+      mainBottom: main.bottom,
+      asideTop: aside.top,
+      docScrollWidth: document.documentElement.scrollWidth,
+      windowWidth: window.innerWidth,
+    }
+  })
+  expect(narrowGeom.asideTop).toBeGreaterThanOrEqual(narrowGeom.mainBottom - 1)
+  expect(narrowGeom.docScrollWidth).toBeLessThanOrEqual(
+    narrowGeom.windowWidth + 1
+  )
+})
+
+test('enforces 6-run Compare cap, Expand all memory guards in Single-Run and Compare, and Model/Agent/Source/Local tags drawer filters', async ({
+  page,
+}) => {
+  test.skip(process.env.EVALS !== '1', 'Requires EVALS=1 build')
+  await page.route('**/api/features', route =>
+    route.fulfill({ json: { evals: { enabled: true } } })
+  )
+
+  const runIDs = Array.from(
+    { length: 7 },
+    (_, idx) => `0195a400-0000-7000-8000-00000000000${idx + 1}`
+  )
+  const summaries = runIDs.map((id, idx) => ({
+    id,
+    evaluation: 'guardrails-suite',
+    name: `run-${idx + 1}`,
+    source: idx % 2 === 0 ? 'harbor' : 'parquet',
+    model: idx < 2 ? 'gpt-5' : idx < 4 ? 'claude-sonnet' : `model-${idx + 1}`,
+    agent: idx === 0 ? 'codex-cli' : 'claude-code',
+    observedTimestamp: 1_700_000_200_000_000_000n - BigInt(idx * 1_000_000),
+    startTime: 1_700_000_100_000_000_000n - BigInt(idx * 1_000_000),
+    endTime: 1_700_000_150_000_000_000n,
+    duration: 50_000_000_000n,
+    totalCost: 0.1 * (idx + 1),
+    costCurrency: 'USD',
+    caseCount: 2,
+    resultCount: 2,
+    repeatCount: 1,
+    minRepeats: 1,
+    maxRepeats: 1,
+    repeatScope: 'uniform' as const,
+    passedCount: 1,
+    failedCount: 1,
+    hasPassRule: true,
+    hasError: false,
+    passAt1: 0.5,
+    passPowK: 0.5,
+    passAtK: 0.5,
+    primaryMetricName: 'reward',
+    primaryMetricMean: 0.5,
+    toolCallCount: 2,
+    hasToolError: false,
+    localTags: idx === 0 ? ['baseline'] : idx === 2 ? ['flaky'] : [],
+    localNote: idx === 0 ? 'Primary reference run' : null,
+  }))
+
+  const buildRunView = (summary: (typeof summaries)[number]) => {
+    const c1ID = `${summary.id}-c1`
+    const c2ID = `${summary.id}-c2`
+    const r1ID = `${summary.id}-r1`
+    const r2ID = `${summary.id}-r2`
+    return {
+      run: summary,
+      comparableRunIDs: runIDs.filter(id => id !== summary.id),
+      graders: ['reward'],
+      cases: [
+        {
+          id: c1ID,
+          sourceCaseID: 'guard-case-1',
+          ordinal: 0,
+          name: 'heavy-300-case',
+          matched: true,
+          hasInput: true,
+          inputPreview: 'Case with 300 steps',
+          hasError: false,
+          toolCallCount: 1,
+          hasToolError: false,
+        },
+        {
+          id: c2ID,
+          sourceCaseID: 'guard-case-2',
+          ordinal: 1,
+          name: 'heavy-201-case',
+          matched: true,
+          hasInput: true,
+          inputPreview: 'Case with 201 steps',
+          hasError: true,
+          toolCallCount: 1,
+          hasToolError: false,
+        },
+      ],
+      results: [
+        {
+          id: r1ID,
+          caseID: c1ID,
+          repeatIndex: 0,
+          ordinal: 0,
+          status: 'passed',
+          hasError: false,
+          stepCount: 300,
+          toolCallCount: 1,
+          hasToolError: false,
+        },
+        {
+          id: r2ID,
+          caseID: c2ID,
+          repeatIndex: 0,
+          ordinal: 0,
+          status: 'failed',
+          hasError: true,
+          stepCount: 201,
+          toolCallCount: 1,
+          hasToolError: false,
+        },
+      ],
+      grades: [
+        {
+          id: `${summary.id}-g1`,
+          resultID: r1ID,
+          caseID: c1ID,
+          name: 'reward',
+          score: 1,
+          passed: true,
+        },
+        {
+          id: `${summary.id}-g2`,
+          resultID: r2ID,
+          caseID: c2ID,
+          name: 'reward',
+          score: 0,
+          passed: false,
+        },
+      ],
+      steps: [],
+    }
+  }
+
+  const views = new Map(summaries.map(s => [s.id, buildRunView(s)]))
+  const singleStepHydrationRequests: string[] = []
+
+  await routeTelemetry(page, route => {
+    const req = route.request().postDataJSON()
+    if (req.method === 'getStats') {
+      return route.fulfill({
+        json: {
+          result: {
+            storage: { sizeBytes: 1024, maxSizeBytes: 2_000_000_000 },
+            traces: {
+              traceCount: 0,
+              spanCount: 0,
+              serviceCount: 0,
+              errorCount: 0,
+              lastReceived: null,
+            },
+            logs: { logCount: 0, errorCount: 0, lastReceived: null },
+            metrics: { metricCount: 0, dataPointCount: 0, lastReceived: null },
+            rejections: [],
+          },
+        },
+      })
+    }
+    if (req.method === 'getEvalAttributeDefinitions') {
+      return route.fulfill({ json: { result: [] } })
+    }
+    if (req.method === 'searchEvalRunSummaries') {
+      return route.fulfill({ json: { result: summaries } })
+    }
+    if (req.method === 'getEvalRunView') {
+      const requestedID = String(req.params?.runID ?? runIDs[0]!)
+      return route.fulfill({
+        json: { result: views.get(requestedID) ?? views.get(runIDs[0]!) },
+      })
+    }
+    if (req.method === 'getEvalStepErrorFacets') {
+      return route.fulfill({
+        json: {
+          result: {
+            totalFailingSteps: 0,
+            totalAffectedCases: 0,
+            toolFacets: [],
+            errorPatterns: [],
+            matches: [],
+          },
+        },
+      })
+    }
+    if (req.method === 'getEvalCase') {
+      const requestedRunIDs: string[] = Array.isArray(req.params?.runIDs)
+        ? req.params.runIDs.map((v: unknown) => String(v))
+        : [String(req.params?.runID ?? runIDs[0]!)]
+      const requestedCaseKey = String(req.params?.caseID ?? `${runIDs[0]!}-c1`)
+      if (requestedRunIDs.length === 1) {
+        singleStepHydrationRequests.push(
+          `${requestedRunIDs[0]}:${requestedCaseKey}`
+        )
+      }
+      const activeViews = requestedRunIDs.flatMap(id => {
+        const found = views.get(id)
+        return found ? [found] : []
+      })
+      const primaryView = activeViews[0] ?? views.get(runIDs[0]!)!
+      const primaryCase =
+        primaryView.cases.find(
+          c => c.id === requestedCaseKey || c.sourceCaseID === requestedCaseKey
+        ) ?? primaryView.cases[0]!
+      const matchKey = primaryCase.sourceCaseID ?? primaryCase.id
+      const runsPayload = []
+      const resultsPayload = []
+      const gradesPayload = []
+      const stepsPayload = []
+      for (const view of activeViews) {
+        const cMatch =
+          view.cases.find(
+            c =>
+              (c.sourceCaseID ?? c.id) === matchKey || c.id === requestedCaseKey
+          ) ?? view.cases[0]!
+        runsPayload.push({
+          runID: view.run.id,
+          evaluation: view.run.evaluation,
+          name: view.run.name,
+          source: view.run.source,
+          model: view.run.model,
+          agent: view.run.agent,
+          observedTimestamp: view.run.observedTimestamp,
+          caseFound: true,
+          caseID: cMatch.id,
+          caseOrdinal: cMatch.ordinal,
+          caseName: cMatch.name,
+          hasError: cMatch.hasError,
+          toolCallCount: cMatch.toolCallCount,
+          hasToolError: cMatch.hasToolError,
+        })
+        for (const r of view.results) {
+          if (r.caseID === cMatch.id) {
+            resultsPayload.push({ ...r, runID: view.run.id })
+          }
+        }
+        for (const g of view.grades) {
+          if (g.caseID === cMatch.id) {
+            gradesPayload.push({ ...g, runID: view.run.id })
+          }
+        }
+        const firstRes = view.results.find(r => r.caseID === cMatch.id)
+        if (firstRes) {
+          const stepCount = firstRes.stepCount
+          for (let sIdx = 0; sIdx < stepCount; sIdx++) {
+            stepsPayload.push({
+              id: `${view.run.id}-${cMatch.id}-s-${sIdx}`,
+              runID: view.run.id,
+              resultID: firstRes.id,
+              caseID: cMatch.id,
+              ordinal: sIdx,
+              kind: 'tool',
+              name: `step_${sIdx}`,
+              status: 'ok',
+              hasError: false,
+              toolCallCount: 0,
+            })
+          }
+        }
+      }
+      return route.fulfill({
+        json: {
+          result: {
+            case: primaryCase,
+            runs: runsPayload,
+            results: resultsPayload,
+            grades: gradesPayload,
+            steps: stepsPayload,
+          },
+        },
+      })
+    }
+    if (req.method === 'getEvalDatasetOverview') {
+      return route.fulfill({
+        json: {
+          result: {
+            summary: {
+              runCount: 7,
+              modelCount: 5,
+              distinctCaseCount: 2,
+              totalResultCount: 14,
+              partialRepeatRunCount: 0,
+              ungradedResultCount: 0,
+              errorResultCount: 7,
+              storedCostRunCount: 7,
+              computedCostRunCount: 0,
+              storedDurationRunCount: 7,
+              computedDurationRunCount: 0,
+              meanPassAt1: 0.5,
+              meanPassPowK: 0.5,
+              meanPassAtK: 0.5,
+              medianRunCost: 0.4,
+              costCurrency: 'USD',
+              medianRunDuration: 50_000_000_000n,
+            },
+            cases: [],
+          },
+        },
+      })
+    }
+    return route.fulfill({ json: { result: [] } })
+  })
+
+  await page.setViewportSize({ width: 1440, height: 900 })
+  await page.goto(`/evals/${runIDs[0]!}`)
+  const singleHeader = page.getByRole('region', { name: 'Evaluation results' })
+  await expect(singleHeader).toBeVisible()
+
+  // Single-Run > 500 steps disables Expand all with guard tooltip while Collapse all and single-case expansion stay enabled.
+  const singleExpandAll = singleHeader.getByRole('button', {
+    name: 'Expand all',
+  })
+  const singleCollapseAll = singleHeader.getByRole('button', {
+    name: 'Collapse all',
+  })
+  await expect(singleExpandAll).toBeDisabled()
+  await expect(singleExpandAll).toHaveAttribute(
+    'data-tip',
+    'Filter to 500 or fewer steps to expand all'
+  )
+  await expect(singleCollapseAll).toBeEnabled()
+
+  const singleGrid = page.getByRole('treegrid', { name: 'run-1 test cases' })
+  await singleGrid
+    .locator(`tr[data-eval-row-id="case:${runIDs[0]!}-c2"]`)
+    .getByRole('button', { name: 'Expand heavy-201-case, 201 steps' })
+    .click()
+  await expect(
+    singleGrid.locator(
+      `tr[data-eval-row-id="case:${runIDs[0]!}-c2:step:${runIDs[0]!}-${runIDs[0]!}-c2-s-0"]`
+    )
+  ).toBeVisible()
+
+  // Drawer run-summary filters: Dataset [count], Model, Agent, Source, Local tags -> filters both drawer & Overview Pareto scatter.
+  await page.getByRole('button', { name: 'Overview' }).click()
+  const overview = page.getByRole('region', { name: 'Dataset overview' })
+  await expect(overview.locator('.eval-pareto-dot__hit')).toHaveCount(7)
+
+  const drawerHeader = page.getByRole('region', { name: 'Evals list header' })
+  await drawerHeader.getByRole('button', { name: 'Filters' }).click()
+  const filterPopover = page.getByRole('group', { name: 'Filters options' })
+  await expect(
+    filterPopover.getByRole('button', { name: 'Dataset guardrails-suite [7]' })
+  ).toBeVisible()
+  await filterPopover.getByRole('button', { name: 'Model gpt-5 [2]' }).click()
+  await filterPopover
+    .getByRole('button', { name: 'Agent codex-cli [1]' })
+    .click()
+  await filterPopover.getByRole('button', { name: 'Source harbor [4]' }).click()
+  await filterPopover.getByRole('button', { name: 'Has note [1]' }).click()
+  await filterPopover.getByRole('button', { name: 'Apply' }).click()
+
+  await expect(
+    drawerHeader.getByRole('button', { name: 'Filters [4]' })
+  ).toBeVisible()
+  await expect(page.locator('.eval-run-card')).toHaveCount(1)
+  await expect(overview.locator('.eval-pareto-dot__hit')).toHaveCount(1)
+
+  await drawerHeader.getByRole('button', { name: 'Filters [4]' }).click()
+  await filterPopover.getByRole('button', { name: 'Clear filters' }).click()
+  await expect(page.locator('.eval-run-card')).toHaveCount(7)
+  await expect(overview.locator('.eval-pareto-dot__hit')).toHaveCount(7)
+
+  // Enter Compare and select 5 targets (6 runs total) -> 7th checkbox disables with "Compare limit reached (6 runs)".
+  for (let idx = 1; idx < 6; idx++) {
+    const card = page.locator(`[data-run-id="${runIDs[idx]!}"]`)
+    await card.hover()
+    await card.getByRole('checkbox', { name: `Compare run-${idx + 1}` }).click()
+  }
+
+  const compareHeader = page.getByRole('region', {
+    name: 'Evaluation comparison',
+  })
+  await expect(
+    compareHeader.getByRole('button', { name: 'Exit compare mode' })
+  ).toHaveText(/6 runs/)
+
+  const seventhCard = page.locator(`[data-run-id="${runIDs[6]!}"]`)
+  const seventhCheckbox = seventhCard.getByRole('checkbox', {
+    name: 'Compare run-7',
+  })
+  await expect(seventhCheckbox).toBeDisabled()
+  await expect(seventhCard.locator('.eval-run-card__checkbox')).toHaveAttribute(
+    'title',
+    'Compare limit reached (6 runs)'
+  )
+
+  const sixthCard = page.locator(`[data-run-id="${runIDs[5]!}"]`)
+  const sixthCheckbox = sixthCard.getByRole('checkbox', {
+    name: 'Compare run-6',
+  })
+  await expect(sixthCheckbox).toBeEnabled()
+  await sixthCheckbox.click()
+  await expect(
+    compareHeader.getByRole('button', { name: 'Exit compare mode' })
+  ).toHaveText(/5 runs/)
+  await expect(seventhCheckbox).toBeEnabled()
+
+  // Compare Collapse all & Expand all cases only opens Level 1 per-run rows without bulk getEvalCase step fetches.
+  singleStepHydrationRequests.length = 0
+  await compareHeader.getByRole('button', { name: 'Collapse all' }).click()
+  const compareGrid = page.getByRole('treegrid', {
+    name: 'Evaluation run comparison',
+  })
+  await expect(
+    compareGrid.locator('tr[data-eval-compare-row-id^="run:"]')
+  ).toHaveCount(0)
+
+  const compareExpandAll = compareHeader.getByRole('button', {
+    name: 'Expand all cases',
+  })
+  await expect(compareExpandAll).toHaveAttribute('data-tip', 'Expand all cases')
+  await compareExpandAll.click()
+  await expect(
+    compareGrid.locator(
+      `tr[data-eval-compare-row-id="run:${runIDs[0]!}-c1:${runIDs[0]!}"]`
+    )
+  ).toBeVisible()
+  expect(singleStepHydrationRequests).toHaveLength(0)
 })

@@ -203,10 +203,22 @@ export function parseEvalToggleKey(key: string): {
   return null
 }
 
+export const MAX_EXPAND_ALL_STEPS = 500
+
 export function resultStepCount(
   res: Pick<EvalResult, 'steps' | 'stepCount'>
 ): number {
   return res.steps.length > 0 ? res.steps.length : (res.stepCount ?? 0)
+}
+
+export function countCasesSteps(cases: readonly EvalCase[]): number {
+  let total = 0
+  for (const tc of cases) {
+    for (const res of tc.results) {
+      total += res.stepCount ?? res.steps.length
+    }
+  }
+  return total
 }
 
 export function caseDisplayName(tc: EvalCase, index: number): string {

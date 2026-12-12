@@ -1,3 +1,7 @@
+<script module lang="ts">
+  export { MAX_EXPAND_ALL_STEPS } from './eval-tree'
+</script>
+
 <script lang="ts">
   import { tick, untrack } from 'svelte'
   import { SvelteSet } from 'svelte/reactivity'
@@ -56,11 +60,13 @@
   import { floatingTooltip } from './floating-tooltip'
   import './eval-steps.css'
   import {
+    MAX_EXPAND_ALL_STEPS,
     buildEvalColumnCatalog,
     buildEvalTreeRows,
     columnOptionsForPicker,
     computeEvalRunFooterTotals,
     computeTreeAriaPositions,
+    countCasesSteps,
     defaultEvalTreeSort,
     EMPTY_TEXT_CELL,
     evalCaseRowID,
@@ -515,6 +521,8 @@
   let expandableKeys = $derived(
     expandableTreeKeys({ ...run, cases: matchedCases })
   )
+  let matchedStepCount = $derived(countCasesSteps(matchedCases))
+  let expandAllBlocked = $derived(matchedStepCount > MAX_EXPAND_ALL_STEPS)
   let hasExtraCaseFilters = $derived(
     selectedLocalTags.size > 0 ||
       filterHasNote ||
@@ -647,6 +655,7 @@
   }
 
   function setAllCollapsed(collapse: boolean) {
+    if (!collapse && expandAllBlocked) return
     collapsedKeys.clear()
     if (collapse) {
       for (const key of expandableKeys) {
@@ -1282,9 +1291,11 @@
           type="button"
           class="btn btn-xs chart-header-control tooltip tooltip-left"
           onclick={() => setAllCollapsed(false)}
-          disabled={expandableKeys.length === 0}
+          disabled={expandableKeys.length === 0 || expandAllBlocked}
           aria-label="Expand all"
-          data-tip="Expand all"
+          data-tip={expandAllBlocked
+            ? `Filter to ${MAX_EXPAND_ALL_STEPS} or fewer steps to expand all`
+            : 'Expand all'}
         >
           <HugeiconsIcon
             icon={UnfoldMoreIcon}

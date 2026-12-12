@@ -19,6 +19,7 @@
     hasNonEmptyLocalNote,
     runSummaryHasLocalAnnotations,
   } from './eval-annotations'
+  import { MAX_COMPARE_RUNS } from './eval-overview'
   import { themeSignal } from '@/state/theme.svelte'
   import './eval-steps.css'
 
@@ -26,34 +27,42 @@
     run: EvalRunSummary
     displayName?: string
     selected?: boolean
+    hovered?: boolean
     compareMode?: boolean
     isBase?: boolean
     canUncheckBase?: boolean
     comparable?: boolean
     checked?: boolean
+    compareLimitReached?: boolean
     runColor?: string
     matchingCaseCount?: number
     onclick?: (id: string) => void
     onStartCompare?: (runID: string) => void
     onToggleCompare?: (id: string) => void
     onSetBase?: (id: string) => void
+    onpointerenter?: (id: string) => void
+    onpointerleave?: (id: string) => void
   }
 
   let {
     run,
     displayName,
     selected = false,
+    hovered = false,
     compareMode = false,
     isBase = false,
     canUncheckBase = false,
     comparable = true,
     checked = false,
+    compareLimitReached = false,
     runColor,
     matchingCaseCount,
     onclick,
     onStartCompare,
     onToggleCompare,
     onSetBase,
+    onpointerenter,
+    onpointerleave,
   }: Props = $props()
 
   let dot = $derived(evalCardDot(run))
@@ -79,6 +88,10 @@
     return parts.join(' ')
   })
   let nonComparable = $derived(compareMode && !isBase && !comparable)
+  let compareDisabledByLimit = $derived(
+    compareMode && !isBase && !checked && comparable && compareLimitReached
+  )
+  const compareLimitTooltip = `Compare limit reached (${MAX_COMPARE_RUNS} runs)`
   let hasMetaRow = $derived(
     nonComparable || matchingCaseCount !== undefined || hasAnnotations
   )
@@ -89,7 +102,13 @@
 
   function handleCardClick(id: string) {
     if (compareMode) {
-      if ((isBase && !canUncheckBase) || nonComparable) return
+      if (
+        (isBase && !canUncheckBase) ||
+        nonComparable ||
+        compareDisabledByLimit
+      ) {
+        return
+      }
       onToggleCompare?.(id)
       return
     }
@@ -138,7 +157,9 @@
             : 'Active base run'
           : nonComparable
             ? 'No shared test cases'
-            : `Compare ${resolvedName}`}
+            : compareDisabledByLimit
+              ? compareLimitTooltip
+              : `Compare ${resolvedName}`}
       >
         <Checkbox
           label={isBase
@@ -147,10 +168,18 @@
               ? `${resolvedName} (no shared test cases)`
               : `Compare ${resolvedName}`}
           checked={isBase || checked}
-          disabled={(isBase && !canUncheckBase) || nonComparable}
-          color={nonComparable ? undefined : effectiveColor}
+          disabled={(isBase && !canUncheckBase) ||
+            nonComparable ||
+            compareDisabledByLimit}
+          color={nonComparable || compareDisabledByLimit
+            ? undefined
+            : effectiveColor}
           onchange={() => {
-            if ((!isBase || canUncheckBase) && !nonComparable) {
+            if (
+              (!isBase || canUncheckBase) &&
+              !nonComparable &&
+              !compareDisabledByLimit
+            ) {
               onToggleCompare?.(run.id)
             }
           }}
@@ -251,10 +280,15 @@
   </button>
 {/snippet}
 
+<!-- Passive hover wrapper complements SignalCard's interactive button -->
+<!-- svelte-ignore a11y_no_static_element_interactions -->
 <div
   class="eval-run-card"
   class:eval-run-card--dimmed={nonComparable}
   data-run-id={run.id}
+  data-hovered={hovered ? 'true' : undefined}
+  onpointerenter={() => onpointerenter?.(run.id)}
+  onpointerleave={() => onpointerleave?.(run.id)}
 >
   <SignalCard
     id={run.id}
@@ -310,6 +344,10 @@
 
   .eval-run-card {
     @apply min-w-0;
+  }
+
+  .eval-run-card[data-hovered='true'] :global(.signal-row:not(:disabled)) {
+    --item-state-bg: var(--item-hover-bg);
   }
 
   .eval-run-card--dimmed :global(.signal-row__title),

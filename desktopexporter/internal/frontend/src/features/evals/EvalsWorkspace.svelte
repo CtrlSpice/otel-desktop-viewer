@@ -258,6 +258,7 @@
     ChartScatterIcon,
     FilterIcon,
     HelpCircleIcon,
+    Tag01Icon,
   } from '@hugeicons/core-free-icons'
   import IconButton from '@/components/shared/IconButton.svelte'
   import PageLayout from '@/components/shared/Layout/PageLayout.svelte'
@@ -281,6 +282,7 @@
     type EvalDetailSelection,
   } from '@/features/evals/Detail/eval-details'
   import EvalParetoChart from './EvalParetoChart.svelte'
+  import EvalDrawerFacetSection from './EvalDrawerFacetSection.svelte'
   import EvalRunCard from './EvalRunCard.svelte'
   import EvalRunTree from './EvalRunTree.svelte'
   import EvalCompareTree from './EvalCompareTree.svelte'
@@ -336,6 +338,14 @@
     type EvalTagSuggestion,
   } from './eval-annotations'
   import { floatingTooltip } from './floating-tooltip'
+  import {
+    collectEvalRunSummaryFacets,
+    filterEvalRunSummaries,
+    hasActiveRunSummaryFilters,
+    mergeSelectedRunFacetCounts,
+    mergeSelectedRunTagFacets,
+    type EvalRunSummaryFilterCriteria,
+  } from './eval-run-filters'
   import {
     MAX_COMPARE_RUNS,
     buildEvalOverviewSummaryRows,
@@ -641,6 +651,8 @@
   let draftDrawerQuery = $state('')
   let drawerToolSearch = $state('')
   let drawerPatternSearch = $state('')
+  let drawerLocalTagSearch = $state('')
+  let drawerFilterOpenNonce = $state(0)
   let lastTreeFacetReqKey = ''
   let lastTreeFacetRunRef: EvalRunDetail | null = null
   let activePayloadReadKey = $state<string | null>(null)
@@ -656,6 +668,8 @@
   let selectedTreeRowID = $state<string | null>(null)
   let compareMode = $state(false)
   let compareTargetIDs = $state<string[]>([])
+  let hoveredRunID = $state<string | null>(null)
+  const EMPTY_COMPARE_RUN_IDS: readonly string[] = []
   let selectedCompareRowID = $state<string | null>(null)
   let overviewOpen = $state(false)
   let paretoYMetric = $state<EvalOverviewYMetric>('passPowK')
@@ -676,6 +690,16 @@
   const selectedDatasets = new SvelteSet<string>()
   const draftDatasets = new SvelteSet<string>()
   const knownDatasets = new SvelteSet<string>()
+  const selectedModels = new SvelteSet<string>()
+  const draftModels = new SvelteSet<string>()
+  const selectedAgents = new SvelteSet<string>()
+  const draftAgents = new SvelteSet<string>()
+  const selectedSources = new SvelteSet<string>()
+  const draftSources = new SvelteSet<string>()
+  const selectedRunLocalTags = new SvelteSet<string>()
+  const draftRunLocalTags = new SvelteSet<string>()
+  let filterRunHasNote = $state(false)
+  let draftRunHasNote = $state(false)
 
   let hydratedDetailsByID = $derived.by(
     (): ReadonlyMap<string, EvalRunDetail> => {
@@ -691,18 +715,47 @@
     }
   )
 
+  function sameStringList(
+    left: readonly string[],
+    right: readonly string[]
+  ): boolean {
+    if (left.length !== right.length) return false
+    for (let i = 0; i < right.length; i += 1) {
+      if (left[i] !== right[i]) return false
+    }
+    return true
+  }
+
   let rawRuns = $derived(listRead.data ?? [])
 
   let runs = $derived(
-    applyAnnotationOverlayToRunSummaries(
-      rawRuns,
-      hydratedDetailsByID,
-      annotationOverlays
-    )
+    annotationOverlays.size === 0
+      ? rawRuns
+      : applyAnnotationOverlayToRunSummaries(
+          rawRuns,
+          hydratedDetailsByID,
+          annotationOverlays
+        )
   )
 
+  let rawRunFacets = $derived(collectEvalRunSummaryFacets(runs))
+
+  let runSummaryCriteria = $derived<EvalRunSummaryFilterCriteria>({
+    models: selectedModels,
+    agents: selectedAgents,
+    sources: selectedSources,
+    localTags: selectedRunLocalTags,
+    hasNote: filterRunHasNote,
+  })
+
+  let hasRunSummaryFilters = $derived(
+    hasActiveRunSummaryFilters(runSummaryCriteria)
+  )
+
+  let filteredRuns = $derived(filterEvalRunSummaries(runs, runSummaryCriteria))
+
   let sortedRuns = $derived(
-    [...runs].sort((left, right) =>
+    filteredRuns.sort((left, right) =>
       compareEvalRuns(left, right, sortColumn, sortDirection)
     )
   )
@@ -745,18 +798,49 @@
     return sortedRuns[0]?.dataset.trim() ?? null
   })
 
-  let overviewDatasetScope = $derived(
-    resolveOverviewDatasetScope(
+  let prevOverviewDatasetScope: ReturnType<
+    typeof resolveOverviewDatasetScope
+  > | null = null
+  let overviewDatasetScope = $derived.by(() => {
+    const next = resolveOverviewDatasetScope(
       sortedRuns,
       [...selectedDatasets],
       activeDatasetForOverview
     )
-  )
+    if (
+      prevOverviewDatasetScope &&
+      prevOverviewDatasetScope.title === next.title &&
+      sameStringList(
+        prevOverviewDatasetScope.activeDatasets,
+        next.activeDatasets
+      ) &&
+      sameStringList(
+        prevOverviewDatasetScope.availableSwitchDatasets,
+        next.availableSwitchDatasets
+      )
+    ) {
+      return prevOverviewDatasetScope
+    }
+    prevOverviewDatasetScope = next
+    return next
+  })
 
+  let prevOverviewRuns: readonly EvalRunSummary[] | null = null
   let overviewRuns = $derived.by(() => {
     const scope = new Set(overviewDatasetScope.activeDatasets)
-    if (scope.size === 0) return sortedRuns
-    return sortedRuns.filter(run => scope.has(run.dataset.trim()))
+    const next =
+      scope.size === 0
+        ? sortedRuns
+        : sortedRuns.filter(run => scope.has(run.dataset.trim()))
+    if (
+      prevOverviewRuns &&
+      prevOverviewRuns.length === next.length &&
+      prevOverviewRuns.every((run, idx) => run === next[idx])
+    ) {
+      return prevOverviewRuns
+    }
+    prevOverviewRuns = next
+    return next
   })
 
   let selectedIndex = $derived(
@@ -780,6 +864,7 @@
 
   let comparableSet = $derived(new Set(displayedRun?.comparableRunIDs ?? []))
 
+  let prevColorOrderRunIDs: readonly string[] | null = null
   let colorOrderRunIDs = $derived.by(() => {
     const ids = new Set<string>()
     for (const run of runs) {
@@ -789,9 +874,15 @@
     for (const id of compareTargetIDs) {
       ids.add(id)
     }
-    return [...ids].sort((a, b) => a.localeCompare(b))
+    const next = [...ids].sort((a, b) => a.localeCompare(b))
+    if (prevColorOrderRunIDs && sameStringList(prevColorOrderRunIDs, next)) {
+      return prevColorOrderRunIDs
+    }
+    prevColorOrderRunIDs = next
+    return next
   })
 
+  let prevResolvedRunColors: ReadonlyMap<string, string> | null = null
   let resolvedRunColors = $derived.by(() => {
     const theme = themeSignal.value
     const overrides = new Map<string, string>()
@@ -799,7 +890,41 @@
       const override = graphColorOverrides.get(EVAL_COLOR_SCOPE, id)
       if (override) overrides.set(id, override.color)
     }
-    return assignEvalRunColors(colorOrderRunIDs, theme, overrides)
+    const next = assignEvalRunColors(colorOrderRunIDs, theme, overrides)
+    if (
+      prevResolvedRunColors &&
+      prevResolvedRunColors.size === next.size &&
+      [...next].every(([id, color]) => prevResolvedRunColors?.get(id) === color)
+    ) {
+      return prevResolvedRunColors
+    }
+    prevResolvedRunColors = next
+    return next
+  })
+
+  let prevParetoComparedRunIDs: readonly string[] | null = null
+  let paretoComparedRunIDs = $derived.by((): readonly string[] => {
+    if (!compareMode || !displayedRun) {
+      return EMPTY_COMPARE_RUN_IDS
+    }
+    const next = [displayedRun.id, ...compareTargetIDs]
+    if (
+      prevParetoComparedRunIDs &&
+      sameStringList(prevParetoComparedRunIDs, next)
+    ) {
+      return prevParetoComparedRunIDs
+    }
+    prevParetoComparedRunIDs = next
+    return next
+  })
+
+  $effect(() => {
+    if (
+      hoveredRunID !== null &&
+      !sortedRuns.some(run => run.id === hoveredRunID)
+    ) {
+      hoveredRunID = null
+    }
   })
 
   let effectiveParetoXMetric = $derived(
@@ -2397,23 +2522,41 @@
     sortDirection = direction
   }
 
-  function syncDraftFromSelected() {
-    draftDatasets.clear()
-    for (const ds of selectedDatasets) {
-      draftDatasets.add(ds)
+  function copyStringSet(
+    source: ReadonlySet<string>,
+    target: SvelteSet<string>
+  ) {
+    target.clear()
+    for (const value of source) {
+      target.add(value)
     }
+  }
+
+  function toggleStringSet(target: SvelteSet<string>, value: string) {
+    if (target.has(value)) target.delete(value)
+    else target.add(value)
+  }
+
+  function syncDraftFromSelected() {
+    copyStringSet(selectedDatasets, draftDatasets)
+    copyStringSet(selectedModels, draftModels)
+    copyStringSet(selectedAgents, draftAgents)
+    copyStringSet(selectedSources, draftSources)
+    copyStringSet(selectedRunLocalTags, draftRunLocalTags)
+    draftRunHasNote = filterRunHasNote
     draftDrawerQuery = searchEditorText
     drawerToolSearch = ''
     drawerPatternSearch = ''
-  }
-
-  function toggleDraftDataset(dataset: string) {
-    if (draftDatasets.has(dataset)) draftDatasets.delete(dataset)
-    else draftDatasets.add(dataset)
+    drawerLocalTagSearch = ''
   }
 
   function clearDraftDatasets() {
     draftDatasets.clear()
+    draftModels.clear()
+    draftAgents.clear()
+    draftSources.clear()
+    draftRunLocalTags.clear()
+    draftRunHasNote = false
     const hasAppliedStepFilters =
       drawerFilterState.tool.values.length > 0 ||
       drawerFilterState.toolKind.values.length > 0 ||
@@ -2444,10 +2587,12 @@
     const queryChanged =
       draftDrawerQuery !== searchEditorText &&
       Boolean(searchEditorAPI?.setQuery)
-    selectedDatasets.clear()
-    for (const ds of draftDatasets) {
-      selectedDatasets.add(ds)
-    }
+    copyStringSet(draftDatasets, selectedDatasets)
+    copyStringSet(draftModels, selectedModels)
+    copyStringSet(draftAgents, selectedAgents)
+    copyStringSet(draftSources, selectedSources)
+    copyStringSet(draftRunLocalTags, selectedRunLocalTags)
+    filterRunHasNote = draftRunHasNote
     if (queryChanged) {
       searchEditorAPI?.setQuery?.(draftDrawerQuery)
       return
@@ -2456,6 +2601,44 @@
       void loadRuns()
     }
   }
+
+  let drawerModelOptions = $derived(
+    mergeSelectedRunFacetCounts(rawRunFacets.models, draftModels)
+  )
+  let drawerAgentOptions = $derived(
+    mergeSelectedRunFacetCounts(rawRunFacets.agents, draftAgents)
+  )
+  let drawerSourceOptions = $derived(
+    mergeSelectedRunFacetCounts(rawRunFacets.sources, draftSources)
+  )
+  let showDrawerSourceSection = $derived(
+    rawRunFacets.sources.length > 1 || draftSources.size > 0
+  )
+  let drawerRunLocalTagItems = $derived(
+    mergeSelectedRunTagFacets(rawRunFacets.localTags.tags, draftRunLocalTags)
+  )
+  let showDrawerRunHasNote = $derived(
+    rawRunFacets.localTags.hasNoteCount > 0 || draftRunHasNote
+  )
+  let showDrawerRunLocalTagSection = $derived(
+    rawRunFacets.localTags.hasAnyAnnotations ||
+      draftRunLocalTags.size > 0 ||
+      draftRunHasNote
+  )
+  let drawerRunLocalTagOptionCount = $derived(
+    drawerRunLocalTagItems.length + (showDrawerRunHasNote ? 1 : 0)
+  )
+  let drawerLocalTagQuery = $derived(drawerLocalTagSearch.trim().toLowerCase())
+  let visibleDrawerRunLocalTags = $derived.by(() => {
+    if (!drawerLocalTagQuery) return drawerRunLocalTagItems
+    return drawerRunLocalTagItems.filter(item =>
+      item.tag.toLowerCase().includes(drawerLocalTagQuery)
+    )
+  })
+  let visibleDrawerRunHasNote = $derived(
+    showDrawerRunHasNote &&
+      (!drawerLocalTagQuery || 'has note'.includes(drawerLocalTagQuery))
+  )
 
   let drawerFilterState = $derived(
     readEvalDrawerStepErrorFilters(
@@ -2910,29 +3093,39 @@
     {#each overviewSummaryRows as row (row.key)}
       <div class="eval-overview-summary__row">
         <dt class="eval-overview-summary__key">
-          <span class="inline-flex items-center gap-1">
-            <span>{row.label}</span>
-            {#if row.helpText}
-              <button
-                type="button"
-                class="eval-overview-summary__help"
-                aria-label={`Explain ${row.label}`}
-                use:floatingTooltip={row.helpText}
-              >
-                <HugeiconsIcon
-                  icon={HelpCircleIcon}
-                  size={12}
-                  strokeWidth={1.6}
-                  aria-hidden="true"
-                />
-              </button>
-            {/if}
-          </span>
+          <span>{row.label}</span>
+          {#if row.helpText}
+            <button
+              type="button"
+              class="eval-overview-summary__help"
+              aria-label={`Explain ${row.label}`}
+              use:floatingTooltip={row.helpText}
+            >
+              <HugeiconsIcon
+                icon={HelpCircleIcon}
+                size={12}
+                strokeWidth={1.6}
+                aria-hidden="true"
+              />
+            </button>
+          {/if}
         </dt>
         <dd class="eval-overview-summary__value">{row.value}</dd>
       </div>
     {/each}
   </dl>
+{/snippet}
+
+{#snippet evalDrawerTitleAction()}
+  <button
+    type="button"
+    class="btn btn-ghost btn-sm text-sm font-normal text-primary"
+    aria-label="Clear comparison"
+    use:floatingTooltip={'Exit compare mode'}
+    onclick={exitCompareMode}
+  >
+    Clear
+  </button>
 {/snippet}
 
 {#snippet evalOverview()}
@@ -2941,7 +3134,6 @@
       sortedRuns.length > 0 &&
       !(listRead.error && runs.length === 0)}
     ariaLabel="Dataset overview"
-    summary={overviewSummaryRows.length > 0 ? evalOverviewSummary : undefined}
   >
     <EvalParetoChart
       scatter={paretoScatter}
@@ -2950,9 +3142,9 @@
       xScaleMode={paretoXScaleOverrides[effectiveParetoXMetric]}
       {compareMode}
       activeRunID={selectedRunID}
-      comparedRunIDs={compareMode && effectiveRun
-        ? [effectiveRun.id, ...compareTargetIDs]
-        : []}
+      comparedRunIDs={paretoComparedRunIDs}
+      {hoveredRunID}
+      legend={overviewSummaryRows.length > 0 ? evalOverviewSummary : undefined}
       onChangeYMetric={next => (paretoYMetric = next)}
       onChangeXMetric={next => (paretoXMetricOverride = next)}
       onChangeXScaleMode={next => {
@@ -2965,8 +3157,50 @@
       onStartCompareRun={handleStartCompareWithRun}
       onToggleCompareRun={toggleCompareRun}
       onAddCompareRuns={addBrushedCompareRuns}
+      onHoverRunChange={next => (hoveredRunID = next)}
     />
   </OverviewSection>
+{/snippet}
+
+{#snippet drawerRunLocalTagOptions(
+  tags: typeof drawerRunLocalTagItems,
+  includeHasNote: boolean,
+  showEmptyHint: boolean
+)}
+  <div class="filter-options" role="group" aria-label="Local tags options">
+    {#each tags as facet (facet.tag)}
+      <FilterOption
+        label={`Local tag ${facet.tag} [${facet.count}]`}
+        selected={draftRunLocalTags.has(facet.tag)}
+        onclick={() => toggleStringSet(draftRunLocalTags, facet.tag)}
+      >
+        <HugeiconsIcon
+          icon={Tag01Icon}
+          size={14}
+          strokeWidth={1.6}
+          class="shrink-0 text-subtle"
+          aria-hidden="true"
+        />
+        <span class="min-w-0 truncate">{facet.tag}</span>
+        <span class="shrink-0 tabular-nums text-subtle">[{facet.count}]</span>
+      </FilterOption>
+    {/each}
+    {#if includeHasNote}
+      <FilterOption
+        label={`Has note [${rawRunFacets.localTags.hasNoteCount}]`}
+        selected={draftRunHasNote}
+        onclick={() => (draftRunHasNote = !draftRunHasNote)}
+      >
+        <span class="min-w-0 truncate text-subtle">has note</span>
+        <span class="shrink-0 tabular-nums text-subtle">
+          [{rawRunFacets.localTags.hasNoteCount}]
+        </span>
+      </FilterOption>
+    {/if}
+    {#if showEmptyHint && tags.length === 0 && !includeHasNote}
+      <p class="filter-hint">No matching local tags.</p>
+    {/if}
+  </div>
 {/snippet}
 
 {#snippet evalPageFooter()}
@@ -2992,8 +3226,9 @@
   drawerID="signal-drawer"
   drawerLabel="Evals"
   drawerEmptyHint={selectedDatasets.size > 0 ||
+  hasRunSummaryFilters ||
   Boolean(submittedRequest?.predicate)
-    ? 'Try adjusting your search or dataset filter.'
+    ? 'Try adjusting your search or filters.'
     : 'Import an evaluation directory or file to get started.'}
   itemKey={run => run.id}
   sortKey={`${sortColumn}:${sortDirection}`}
@@ -3003,6 +3238,7 @@
   {loadingRequestKey}
   hideTimeFilter={true}
   navigationLeadingAfter={evalNavLeadingAfter}
+  drawerTitleAction={compareMode ? evalDrawerTitleAction : undefined}
   overview={evalOverview}
   pageFooter={evalPageFooter}
 >
@@ -3033,6 +3269,11 @@
       {#snippet filters()}
         {@const activeDrawerCount =
           selectedDatasets.size +
+          selectedModels.size +
+          selectedAgents.size +
+          selectedSources.size +
+          selectedRunLocalTags.size +
+          (filterRunHasNote ? 1 : 0) +
           drawerFilterState.tool.values.length +
           drawerFilterState.toolKind.values.length +
           drawerFilterState.errorPattern.values.length}
@@ -3043,11 +3284,21 @@
           drawerFilterState.errorPattern.custom}
         {@const draftDrawerEmpty =
           draftDatasets.size === 0 &&
+          draftModels.size === 0 &&
+          draftAgents.size === 0 &&
+          draftSources.size === 0 &&
+          draftRunLocalTags.size === 0 &&
+          !draftRunHasNote &&
           draftDrawerState.tool.values.length === 0 &&
           draftDrawerState.toolKind.values.length === 0 &&
           draftDrawerState.errorPattern.values.length === 0}
         {@const draftDrawerUnchanged =
           setsEqual(draftDatasets, selectedDatasets) &&
+          setsEqual(draftModels, selectedModels) &&
+          setsEqual(draftAgents, selectedAgents) &&
+          setsEqual(draftSources, selectedSources) &&
+          setsEqual(draftRunLocalTags, selectedRunLocalTags) &&
+          draftRunHasNote === filterRunHasNote &&
           draftDrawerQuery === searchEditorText}
         <FilterPopover
           label="Filters"
@@ -3061,6 +3312,7 @@
             if (open) {
               syncDraftFromSelected()
               datasetSearch = ''
+              drawerFilterOpenNonce++
             }
           }}
         >
@@ -3137,13 +3389,18 @@
                 aria-label="Dataset options"
               >
                 {#each visibleDatasets as dataset (dataset)}
+                  {@const datasetCount =
+                    rawRunFacets.datasetCounts.get(dataset) ?? 0}
                   <FilterOption
-                    label={`Dataset ${dataset}`}
+                    label={`Dataset ${dataset} [${datasetCount}]`}
                     selected={draftDatasets.has(dataset)}
-                    onclick={() => toggleDraftDataset(dataset)}
+                    onclick={() => toggleStringSet(draftDatasets, dataset)}
                   >
                     <span class="min-w-0 truncate" title={dataset}>
                       {dataset}
+                    </span>
+                    <span class="shrink-0 tabular-nums text-subtle">
+                      [{datasetCount}]
                     </span>
                   </FilterOption>
                 {:else}
@@ -3156,6 +3413,86 @@
               </div>
             {/snippet}
           </ListFilter>
+
+          {#if drawerModelOptions.length > 0}
+            <span class="separator" aria-hidden="true"></span>
+            <EvalDrawerFacetSection
+              label="Model"
+              searchLabel="Find models"
+              searchPlaceholder="Find models…"
+              emptyText="No matching models."
+              options={drawerModelOptions}
+              selected={draftModels}
+              resetNonce={drawerFilterOpenNonce}
+              onToggle={value => toggleStringSet(draftModels, value)}
+            />
+          {/if}
+
+          {#if drawerAgentOptions.length > 0}
+            <span class="separator" aria-hidden="true"></span>
+            <EvalDrawerFacetSection
+              label="Agent"
+              searchLabel="Find agents"
+              searchPlaceholder="Find agents…"
+              emptyText="No matching agents."
+              options={drawerAgentOptions}
+              selected={draftAgents}
+              resetNonce={drawerFilterOpenNonce}
+              onToggle={value => toggleStringSet(draftAgents, value)}
+            />
+          {/if}
+
+          {#if showDrawerSourceSection}
+            <span class="separator" aria-hidden="true"></span>
+            <EvalDrawerFacetSection
+              label="Source"
+              searchLabel="Find sources"
+              searchPlaceholder="Find sources…"
+              emptyText="No matching sources."
+              options={drawerSourceOptions}
+              selected={draftSources}
+              resetNonce={drawerFilterOpenNonce}
+              onToggle={value => toggleStringSet(draftSources, value)}
+            />
+          {/if}
+
+          {#if showDrawerRunLocalTagSection}
+            <span class="separator" aria-hidden="true"></span>
+            {#if drawerRunLocalTagOptionCount > 6}
+              <ListFilter
+                label="Find local tags"
+                placeholder="Find tags…"
+                bind:value={drawerLocalTagSearch}
+              >
+                {#snippet children(filterToggle, filterField)}
+                  <FieldGroup label="Local tags" bare>
+                    {#snippet headerAction()}
+                      <span class="min-w-0 flex-1">Local tags</span>
+                      {@render filterToggle()}
+                    {/snippet}
+                    {@render filterField()}
+                    {@render drawerRunLocalTagOptions(
+                      visibleDrawerRunLocalTags,
+                      visibleDrawerRunHasNote,
+                      true
+                    )}
+                  </FieldGroup>
+                {/snippet}
+              </ListFilter>
+            {:else}
+              <FieldGroup label="Local tags" bare>
+                {@render drawerRunLocalTagOptions(
+                  drawerRunLocalTagItems,
+                  showDrawerRunHasNote,
+                  false
+                )}
+              </FieldGroup>
+            {/if}
+          {/if}
+
+          {#if drawerToolFacets.length > 0 || drawerPatternFacets.length > 0}
+            <span class="separator" aria-hidden="true"></span>
+          {/if}
 
           {#if drawerToolFacets.length > 0}
             {#if drawerToolFacets.length > 6}
@@ -3344,6 +3681,9 @@
         comparableSet.has(run.id)}
       checked={compareMode &&
         (displayedRun?.id === run.id || compareTargetIDs.includes(run.id))}
+      compareLimitReached={compareMode &&
+        1 + compareTargetIDs.length >= MAX_COMPARE_RUNS}
+      hovered={hoveredRunID === run.id}
       runColor={resolvedRunColors.get(run.id)}
       matchingCaseCount={hasActiveSearch
         ? matchingCaseCountByRunID.get(run.id)
@@ -3354,6 +3694,10 @@
         : undefined}
       onToggleCompare={toggleCompareRun}
       onSetBase={handleSetCompareBase}
+      onpointerenter={() => (hoveredRunID = run.id)}
+      onpointerleave={() => {
+        if (hoveredRunID === run.id) hoveredRunID = null
+      }}
     />
   {/snippet}
 
@@ -3458,8 +3802,10 @@
           {:else if !listRead.pending && sortedRuns.length === 0}
             <div class="p-6 text-sm text-subtle">
               <p>
-                {selectedDatasets.size > 0 || submittedRequest?.predicate
-                  ? 'No runs match the current search or dataset filter.'
+                {selectedDatasets.size > 0 ||
+                hasRunSummaryFilters ||
+                submittedRequest?.predicate
+                  ? 'No runs match the current search or filters.'
                   : 'No evaluations imported yet.'}
               </p>
             </div>
@@ -3567,19 +3913,16 @@
   }
 
   .eval-overview-summary {
-    @apply m-0 grid;
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-    column-gap: 1.25rem;
-    row-gap: 0.75rem;
+    @apply m-0 flex flex-col gap-1.5;
   }
 
   .eval-overview-summary__row {
-    @apply flex min-w-0 flex-col gap-0.5;
+    @apply flex min-w-0 items-baseline justify-between gap-3;
   }
 
   .eval-overview-summary__key {
-    @apply min-w-0 text-xs leading-snug font-normal whitespace-nowrap;
-    color: var(--color-primary);
+    @apply inline-flex min-w-0 items-center gap-1 text-sm leading-snug font-normal whitespace-nowrap;
+    color: var(--color-subtle);
   }
 
   .eval-overview-summary__help {
@@ -3616,7 +3959,7 @@
   }
 
   .eval-overview-summary__value {
-    @apply m-0 truncate text-left text-lg leading-tight font-normal tabular-nums;
+    @apply m-0 shrink-0 text-right text-sm leading-snug font-normal whitespace-nowrap tabular-nums;
     color: var(--color-base-content);
   }
 </style>

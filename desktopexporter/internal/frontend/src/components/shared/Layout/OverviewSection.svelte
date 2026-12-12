@@ -41,8 +41,8 @@
   .overview-section {
     @apply shrink-0 rounded-none border-0 bg-base-100;
     padding-inline: var(--layout-gap);
-    padding-top: 0.125rem;
-    padding-bottom: 0.5rem;
+    padding-top: 0;
+    padding-bottom: 0.125rem;
     animation: overview-unfold 160ms var(--panel-motion-easing);
   }
 
@@ -57,10 +57,6 @@
     }
   }
 
-  :global(.page-layout--routing) .overview-section {
-    animation: none;
-  }
-
   @media (prefers-reduced-motion: reduce) {
     .overview-section {
       animation: none;
@@ -68,24 +64,14 @@
   }
 
   .overview-section__grid {
-    @apply flex items-stretch gap-5;
+    @apply flex w-full min-w-0 flex-col gap-1.5;
   }
 
   .overview-section__summary {
-    @apply flex w-64 shrink-0 flex-col justify-center;
+    @apply w-full min-w-0;
   }
 
   .overview-section__chart {
-    @apply min-w-0 flex-1;
-  }
-
-  @media (max-width: 40rem) {
-    .overview-section__grid {
-      @apply flex-col gap-3;
-    }
-
-    .overview-section__summary {
-      @apply w-full;
-    }
+    @apply w-full min-w-0;
   }
 </style>

@@ -2244,4 +2244,652 @@ describe('EvalCompareDetails', () => {
 
     view.unmount()
   })
+
+  it('auto-enables inline output diff on overlapping text, renders base cleanly, preserves canonical copy, and resets manual override on case or base switch', async () => {
+    const baseRun = makeRun('run-base', 'gpt-5', [
+      makeCase({
+        id: 'case-overlap',
+        sourceCaseID: 'case-overlap',
+        name: 'overlap-case',
+        ordinal: 0,
+        results: [
+          makeResult({
+            id: 'res-b-1',
+            caseID: 'case-overlap',
+            output: {
+              kind: 'string',
+              value: 'Check connection pool metrics and restart checkout-api.',
+            },
+          }),
+        ],
+      }),
+      makeCase({
+        id: 'case-unrelated',
+        sourceCaseID: 'case-unrelated',
+        name: 'unrelated-case',
+        ordinal: 1,
+        results: [
+          makeResult({
+            id: 'res-b-2',
+            caseID: 'case-unrelated',
+            output: {
+              kind: 'string',
+              value:
+                'Python emphasizes readability through clear indentation and dynamic typing.',
+            },
+          }),
+        ],
+      }),
+    ])
+
+    const targetRun = makeRun('run-target', 'claude-sonnet', [
+      makeCase({
+        id: 'case-overlap',
+        sourceCaseID: 'case-overlap',
+        name: 'overlap-case',
+        ordinal: 0,
+        results: [
+          makeResult({
+            id: 'res-t-1',
+            caseID: 'case-overlap',
+            output: {
+              kind: 'string',
+              value: 'Check connection pool metrics and scale checkout-db.',
+            },
+          }),
+        ],
+      }),
+      makeCase({
+        id: 'case-unrelated',
+        sourceCaseID: 'case-unrelated',
+        name: 'unrelated-case',
+        ordinal: 1,
+        results: [
+          makeResult({
+            id: 'res-t-2',
+            caseID: 'case-unrelated',
+            output: {
+              kind: 'string',
+              value:
+                'HTTP/2 multiplexes binary frames over a single TCP stream.',
+            },
+          }),
+        ],
+      }),
+    ])
+
+    const modelFromBase = buildEvalComparison(baseRun, [targetRun])
+    const modelFromTargetAsBase = buildEvalComparison(targetRun, [baseRun])
+    const runColors = new Map([
+      ['run-base', '#68a5d5'],
+      ['run-target', '#f0a65b'],
+    ])
+
+    const view = renderWithContexts(EvalCompareDetails, {
+      model: modelFromBase,
+      row: modelFromBase.rows[0]!,
+      runColors,
+    })
+
+    const outputGroup = screen.getByRole('group', { name: 'output comparison' })
+    const diffBtn = within(outputGroup).getByRole('button', { name: 'Diff' })
+    expect(diffBtn).toHaveAttribute('aria-pressed', 'true')
+
+    const cards = outputGroup.querySelectorAll<HTMLElement>(
+      '.stacked-output-card'
+    )
+    expect(cards).toHaveLength(2)
+    const baseCard = cards[0]!
+    const targetCard = cards[1]!
+
+    // Base card stays reference AttributeValueView without <del>/<ins>
+    expect(baseCard.querySelector('del')).toBeNull()
+    expect(baseCard.querySelector('ins')).toBeNull()
+    expect(
+      within(baseCard).getByText(
+        'Check connection pool metrics and restart checkout-api.'
+      )
+    ).toBeVisible()
+
+    // Target card shows quiet inline <del> and <ins> segments
+    const delText = Array.from(targetCard.querySelectorAll('del')).map(
+      el => el.textContent
+    )
+    const insText = Array.from(targetCard.querySelectorAll('ins')).map(
+      el => el.textContent
+    )
+    expect(delText).toEqual(['restart', 'api'])
+    expect(insText).toEqual(['scale', 'db'])
+
+    // Copy actions stay bound to canonical telemetry outputs even when Diff is ON
+    await fireEvent.click(
+      within(targetCard).getByRole('button', {
+        name: 'Copy claude-sonnet output',
+      })
+    )
+    await waitFor(() => {
+      expect(copyText).toHaveBeenCalledWith(
+        'Check connection pool metrics and scale checkout-db.'
+      )
+    })
+
+    copyText.mockClear()
+    await fireEvent.click(
+      within(outputGroup).getByRole('button', { name: 'Copy compared outputs' })
+    )
+    await waitFor(() => {
+      expect(copyText).toHaveBeenCalledWith(
+        'gpt-5: Check connection pool metrics and restart checkout-api.\n\nclaude-sonnet: Check connection pool metrics and scale checkout-db.'
+      )
+    })
+
+    // Manual OFF override switches target card back to plain AttributeValueView
+    await fireEvent.click(diffBtn)
+    expect(diffBtn).toHaveAttribute('aria-pressed', 'false')
+    expect(targetCard.querySelector('del')).toBeNull()
+    expect(
+      within(targetCard).getByText(
+        'Check connection pool metrics and scale checkout-db.'
+      )
+    ).toBeVisible()
+
+    // Switching to an unrelated-prose case resets manual override and auto-disables Diff
+    await view.rerender({
+      component: EvalCompareDetails,
+      componentProps: {
+        model: modelFromBase,
+        row: modelFromBase.rows[1]!,
+        runColors,
+      },
+    })
+    const unrelatedDiffBtn = within(
+      screen.getByRole('group', { name: 'output comparison' })
+    ).getByRole('button', { name: 'Diff' })
+    expect(unrelatedDiffBtn).toHaveAttribute('aria-pressed', 'false')
+
+    // Manual ON on low-overlap case shows muted skip note + plain output
+    await fireEvent.click(unrelatedDiffBtn)
+    expect(unrelatedDiffBtn).toHaveAttribute('aria-pressed', 'true')
+    expect(
+      screen.getByText('Diff skipped: outputs differ completely')
+    ).toBeVisible()
+    expect(
+      screen.getByText(
+        'HTTP/2 multiplexes binary frames over a single TCP stream.'
+      )
+    ).toBeVisible()
+
+    // Switching base run resets manual override back to auto behavior
+    await view.rerender({
+      component: EvalCompareDetails,
+      componentProps: {
+        model: modelFromTargetAsBase,
+        row: modelFromTargetAsBase.rows[1]!,
+        runColors,
+      },
+    })
+    expect(
+      within(
+        screen.getByRole('group', { name: 'output comparison' })
+      ).getByRole('button', { name: 'Diff' })
+    ).toHaveAttribute('aria-pressed', 'false')
+    expect(
+      screen.queryByText('Diff skipped: outputs differ completely')
+    ).toBeNull()
+
+    view.unmount()
+  })
+
+  it('diffs key-sorted JSON without fake key-order noise and hides Diff when base or candidate output is absent', async () => {
+    const baseRun = makeRun('run-base', 'gpt-5', [
+      makeCase({
+        id: 'case-json-same',
+        sourceCaseID: 'case-json-same',
+        ordinal: 0,
+        results: [
+          makeResult({
+            id: 'res-js-b',
+            caseID: 'case-json-same',
+            output: {
+              kind: 'map',
+              value: [
+                { key: 'z', value: { kind: 'int64', value: 1n } },
+                { key: 'a', value: { kind: 'string', value: 'ok' } },
+              ],
+            },
+          }),
+        ],
+      }),
+      makeCase({
+        id: 'case-json-edit',
+        sourceCaseID: 'case-json-edit',
+        ordinal: 1,
+        results: [
+          makeResult({
+            id: 'res-je-b',
+            caseID: 'case-json-edit',
+            output: {
+              kind: 'string',
+              value: '{"service":"checkout-api","status":500}',
+            },
+          }),
+        ],
+      }),
+      makeCase({
+        id: 'case-no-base-out',
+        sourceCaseID: 'case-no-base-out',
+        ordinal: 2,
+        results: [
+          makeResult({
+            id: 'res-nb-b',
+            caseID: 'case-no-base-out',
+            output: null,
+          }),
+        ],
+      }),
+    ])
+
+    const targetRun = makeRun('run-target', 'claude-sonnet', [
+      makeCase({
+        id: 'case-json-same',
+        sourceCaseID: 'case-json-same',
+        ordinal: 0,
+        results: [
+          makeResult({
+            id: 'res-js-t',
+            caseID: 'case-json-same',
+            output: { kind: 'string', value: '{"a":"ok","z":1}' },
+          }),
+        ],
+      }),
+      makeCase({
+        id: 'case-json-edit',
+        sourceCaseID: 'case-json-edit',
+        ordinal: 1,
+        results: [
+          makeResult({
+            id: 'res-je-t',
+            caseID: 'case-json-edit',
+            output: {
+              kind: 'string',
+              value: '{"status":503,"service":"checkout-api"}',
+            },
+          }),
+        ],
+      }),
+      makeCase({
+        id: 'case-no-base-out',
+        sourceCaseID: 'case-no-base-out',
+        ordinal: 2,
+        results: [
+          makeResult({
+            id: 'res-nb-t',
+            caseID: 'case-no-base-out',
+            output: { kind: 'string', value: 'only candidate produced output' },
+          }),
+        ],
+      }),
+    ])
+
+    const model = buildEvalComparison(baseRun, [targetRun])
+    const runColors = new Map([
+      ['run-base', '#68a5d5'],
+      ['run-target', '#f0a65b'],
+    ])
+
+    // Identical after key sorting -> Diff starts OFF, shows Identical to base when toggled ON
+    const view = renderWithContexts(EvalCompareDetails, {
+      model,
+      row: model.rows[0]!,
+      runColors,
+    })
+    const diffBtnSame = screen.getByRole('button', { name: 'Diff' })
+    expect(diffBtnSame).toHaveAttribute('aria-pressed', 'false')
+    await fireEvent.click(diffBtnSame)
+    expect(screen.getByText('Identical to base')).toBeVisible()
+
+    // Reordered keys + single changed value -> Diff auto-ON, highlights only 500 -> 503
+    await view.rerender({
+      component: EvalCompareDetails,
+      componentProps: {
+        model,
+        row: model.rows[1]!,
+        runColors,
+      },
+    })
+    const outputGroup = screen.getByRole('group', { name: 'output comparison' })
+    expect(
+      within(outputGroup).getByRole('button', { name: 'Diff' })
+    ).toHaveAttribute('aria-pressed', 'true')
+    const targetCard = outputGroup.querySelectorAll<HTMLElement>(
+      '.stacked-output-card'
+    )[1]!
+    expect(
+      Array.from(targetCard.querySelectorAll('del')).map(el => el.textContent)
+    ).toEqual(['500'])
+    expect(
+      Array.from(targetCard.querySelectorAll('ins')).map(el => el.textContent)
+    ).toEqual(['503'])
+
+    // No base output -> Diff button omitted
+    await view.rerender({
+      component: EvalCompareDetails,
+      componentProps: {
+        model,
+        row: model.rows[2]!,
+        runColors,
+      },
+    })
+    expect(
+      within(
+        screen.getByRole('group', { name: 'output comparison' })
+      ).queryByRole('button', { name: 'Diff' })
+    ).toBeNull()
+
+    view.unmount()
+  })
+
+  it('pairs k=3 multi-trial outputs by qualifier, handles too-large fallback, and supports expandable long diffs', async () => {
+    const style = document.createElement('div').style
+    style.lineHeight = '21px'
+    const getComputedStyleSpy = vi
+      .spyOn(window, 'getComputedStyle')
+      .mockReturnValue(style)
+    const scrollHeightSpy = vi
+      .spyOn(HTMLElement.prototype, 'scrollHeight', 'get')
+      .mockReturnValue(240)
+
+    try {
+      const longBase = Array.from({ length: 1600 }, (_, i) => `tok${i}`).join(
+        ' '
+      )
+      const longEdited = Array.from({ length: 1600 }, (_, i) =>
+        i === 1599 ? 'edited_tok' : `tok${i}`
+      ).join(' ')
+
+      const baseRun = makeRun('run-base', 'gpt-5', [
+        makeCase({
+          id: 'case-k3',
+          sourceCaseID: 'case-k3',
+          ordinal: 0,
+          results: [
+            makeResult({
+              id: 'b-1',
+              caseID: 'case-k3',
+              repeatIndex: 0,
+              output: { kind: 'string', value: 'Check service A and B' },
+            }),
+            makeResult({
+              id: 'b-2',
+              caseID: 'case-k3',
+              repeatIndex: 1,
+              output: { kind: 'string', value: 'Exact matching trial' },
+            }),
+            makeResult({
+              id: 'b-3',
+              caseID: 'case-k3',
+              repeatIndex: 2,
+              output: {
+                kind: 'string',
+                value: 'Kubernetes pod evicted due to memory pressure',
+              },
+            }),
+          ],
+        }),
+        makeCase({
+          id: 'case-large',
+          sourceCaseID: 'case-large',
+          ordinal: 1,
+          results: [
+            makeResult({
+              id: 'b-large',
+              caseID: 'case-large',
+              output: { kind: 'string', value: longBase },
+            }),
+          ],
+        }),
+      ])
+
+      const targetRun = makeRun('run-target', 'claude-sonnet', [
+        makeCase({
+          id: 'case-k3',
+          sourceCaseID: 'case-k3',
+          ordinal: 0,
+          results: [
+            makeResult({
+              id: 't-1',
+              caseID: 'case-k3',
+              repeatIndex: 0,
+              output: { kind: 'string', value: 'Check service A and C' },
+            }),
+            makeResult({
+              id: 't-2',
+              caseID: 'case-k3',
+              repeatIndex: 1,
+              output: { kind: 'string', value: 'Exact matching trial' },
+            }),
+            makeResult({
+              id: 't-3',
+              caseID: 'case-k3',
+              repeatIndex: 2,
+              output: {
+                kind: 'string',
+                value: 'Grid columns align items vertically in CSS',
+              },
+            }),
+          ],
+        }),
+        makeCase({
+          id: 'case-large',
+          sourceCaseID: 'case-large',
+          ordinal: 1,
+          results: [
+            makeResult({
+              id: 't-large',
+              caseID: 'case-large',
+              output: { kind: 'string', value: longEdited },
+            }),
+          ],
+        }),
+      ])
+
+      const model = buildEvalComparison(baseRun, [targetRun])
+      const runColors = new Map([
+        ['run-base', '#68a5d5'],
+        ['run-target', '#f0a65b'],
+      ])
+
+      const view = renderWithContexts(EvalCompareDetails, {
+        model,
+        row: model.rows[0]!,
+        runColors,
+      })
+
+      const outputGroup = screen.getByRole('group', {
+        name: 'output comparison',
+      })
+      expect(
+        within(outputGroup).getByRole('button', { name: 'Diff' })
+      ).toHaveAttribute('aria-pressed', 'true')
+
+      const targetCard = outputGroup.querySelectorAll<HTMLElement>(
+        '.stacked-output-card'
+      )[1]!
+      expect(
+        Array.from(targetCard.querySelectorAll('del')).map(el => el.textContent)
+      ).toEqual(['B'])
+      expect(
+        Array.from(targetCard.querySelectorAll('ins')).map(el => el.textContent)
+      ).toEqual(['C'])
+      expect(within(targetCard).getByText('Identical to base')).toBeVisible()
+      expect(
+        within(targetCard).getByText('Diff skipped: outputs differ completely')
+      ).toBeVisible()
+      expect(
+        within(targetCard).getByText(
+          'Grid columns align items vertically in CSS'
+        )
+      ).toBeVisible()
+
+      // Long inline diff uses ExpandableValue Show more / Show less
+      const showMoreBtn = within(targetCard).getByRole('button', {
+        name: 'Show more',
+      })
+      expect(showMoreBtn).toHaveAttribute('aria-expanded', 'false')
+      await fireEvent.click(showMoreBtn)
+      expect(
+        within(targetCard).getByRole('button', { name: 'Show less' })
+      ).toHaveAttribute('aria-expanded', 'true')
+
+      // Token-cap case (>1500 tokens): Diff starts OFF and manual ON shows too-large skip note
+      await view.rerender({
+        component: EvalCompareDetails,
+        componentProps: {
+          model,
+          row: model.rows[1]!,
+          runColors,
+        },
+      })
+      const largeDiffBtn = within(
+        screen.getByRole('group', { name: 'output comparison' })
+      ).getByRole('button', { name: 'Diff' })
+      expect(largeDiffBtn).toHaveAttribute('aria-pressed', 'false')
+
+      await fireEvent.click(largeDiffBtn)
+      expect(largeDiffBtn).toHaveAttribute('aria-pressed', 'true')
+      expect(screen.getByText('Diff skipped: output too large')).toBeVisible()
+      expect(screen.getByText(longEdited)).toBeVisible()
+
+      view.unmount()
+    } finally {
+      getComputedStyleSpy.mockRestore()
+      scrollHeightSpy.mockRestore()
+    }
+  })
+
+  it('handles 3-run comparisons with mixed identical and diff cards and preserves multiline whitespace without injection', () => {
+    const baseText = 'Line 1: check pool\n  Line 2: restart api'
+    const editedText = 'Line 1: check metrics\n  Line 2: restart api'
+    const baseRun = makeRun('run-base', 'gpt-5', [
+      makeCase({
+        results: [
+          makeResult({
+            id: 'r-b',
+            output: { kind: 'string', value: baseText },
+          }),
+        ],
+      }),
+    ])
+    const identicalRun = makeRun('run-same', 'o3-mini', [
+      makeCase({
+        results: [
+          makeResult({
+            id: 'r-s',
+            output: { kind: 'string', value: baseText },
+          }),
+        ],
+      }),
+    ])
+    const editedRun = makeRun('run-edit', 'claude-sonnet', [
+      makeCase({
+        results: [
+          makeResult({
+            id: 'r-e',
+            output: { kind: 'string', value: editedText },
+          }),
+        ],
+      }),
+    ])
+
+    const model = buildEvalComparison(baseRun, [identicalRun, editedRun])
+    renderWithContexts(EvalCompareDetails, {
+      model,
+      row: model.rows[0]!,
+      runColors: new Map([
+        ['run-base', '#68a5d5'],
+        ['run-same', '#8bd3b3'],
+        ['run-edit', '#f0a65b'],
+      ]),
+    })
+
+    const outputGroup = screen.getByRole('group', { name: 'output comparison' })
+    expect(
+      within(outputGroup).getByRole('button', { name: 'Diff' })
+    ).toHaveAttribute('aria-pressed', 'true')
+
+    const cards = outputGroup.querySelectorAll<HTMLElement>(
+      '.stacked-output-card'
+    )
+    expect(cards).toHaveLength(3)
+    expect(within(cards[1]!).getByText('Identical to base')).toBeVisible()
+
+    const editedCard = cards[2]!
+    expect(
+      Array.from(editedCard.querySelectorAll('del')).map(el => el.textContent)
+    ).toEqual(['pool'])
+    expect(
+      Array.from(editedCard.querySelectorAll('ins')).map(el => el.textContent)
+    ).toEqual(['metrics'])
+    const diffContent = editedCard.querySelector('.detail-pair__content')
+    expect(diffContent?.textContent).toBe(
+      'Line 1: check poolmetrics\n  Line 2: restart api'
+    )
+  })
+
+  it('keeps CompareStepTintedCard lead, body, and aside in 3 direct grid children when trialLabel is set', () => {
+    const withTrial = renderWithContexts(CompareStepTintedCard, {
+      runName: 'gpt-5',
+      trialLabel: '#1',
+      isBase: true,
+      color: '#68a5d5',
+      fieldName: 'output',
+      path: 'trial-output',
+      value: { kind: 'string', value: 'trial response' },
+    })
+
+    const cardWithTrial = withTrial.container.querySelector<HTMLElement>(
+      '.compare-step-tinted-card'
+    )
+    expect(cardWithTrial).not.toBeNull()
+    const directChildren = Array.from(cardWithTrial!.children)
+    expect(directChildren).toHaveLength(3)
+    expect(directChildren[0]).toHaveClass('compare-step-tinted-card__lead')
+    expect(directChildren[1]).toHaveClass('compare-step-tinted-card__body')
+    expect(directChildren[2]).toHaveClass('compare-step-tinted-card__aside')
+
+    const lead = cardWithTrial!.querySelector<HTMLElement>(
+      '.compare-step-tinted-card__lead'
+    )!
+    expect(lead.querySelector('.compare-step-tinted-card__dot')).not.toBeNull()
+    expect(within(lead).getByText('#1')).toBeVisible()
+
+    const body = cardWithTrial!.querySelector<HTMLElement>(
+      '.compare-step-tinted-card__body'
+    )!
+    expect(within(body).getByText('trial response')).toBeVisible()
+
+    const aside = cardWithTrial!.querySelector<HTMLElement>(
+      '.compare-step-tinted-card__aside'
+    )!
+    expect(within(aside).getByText('base')).toBeVisible()
+    expect(
+      aside.querySelector('.compare-step-tinted-card__copy')
+    ).not.toBeNull()
+    withTrial.unmount()
+
+    const withoutTrial = renderWithContexts(CompareStepTintedCard, {
+      runName: 'gpt-5',
+      trialLabel: null,
+      isBase: false,
+      color: '#68a5d5',
+      fieldName: 'output',
+      path: 'plain-output',
+      value: { kind: 'string', value: 'plain response' },
+    })
+    const cardWithoutTrial = withoutTrial.container.querySelector<HTMLElement>(
+      '.compare-step-tinted-card'
+    )
+    expect(Array.from(cardWithoutTrial!.children)).toHaveLength(3)
+    withoutTrial.unmount()
+  })
 })

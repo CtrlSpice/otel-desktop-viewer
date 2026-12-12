@@ -34,7 +34,7 @@ describe('OverviewSection', () => {
     expect(region.querySelector('.overview-section__summary')).toBeNull()
   })
 
-  it('renders optional summary column to the left of chart area without card borders', () => {
+  it('renders optional summary strip stacked above full-width chart area without card borders', () => {
     renderWithContexts(OverviewSection, {
       open: true,
       ariaLabel: 'Dataset overview',
@@ -43,8 +43,10 @@ describe('OverviewSection', () => {
     })
 
     const region = screen.getByRole('region', { name: 'Dataset overview' })
+    const grid = region.querySelector('.overview-section__grid')
     const summarySlot = region.querySelector('.overview-section__summary')
     const chartSlot = region.querySelector('.overview-section__chart')
+    expect(grid).not.toBeNull()
     expect(summarySlot).not.toBeNull()
     expect(chartSlot).not.toBeNull()
     expect(summarySlot).toHaveTextContent('Runs 73')

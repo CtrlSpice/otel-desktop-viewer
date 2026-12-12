@@ -1,10 +1,9 @@
 <script lang="ts">
+  import { onDestroy, type Snippet } from 'svelte'
   import { scaleLinear, scaleSymlog } from 'd3-scale'
   import { curveStepAfter } from 'd3-shape'
   import { ScatterChart, Spline, Tooltip, type ChartState } from 'layerchart'
   import ChartAxisControl, {
-    estimateChartAxisControlWidth,
-    measureAxisControlWidth,
     type ChartAxisOption,
   } from '@/components/shared/Charts/ChartAxisControl.svelte'
   import MetricChartPlot from '@/features/metrics/Charts/MetricChartPlot.svelte'
@@ -17,7 +16,6 @@
   import { formatEvalCost, formatEvalTokens } from './eval-format'
   import {
     EVAL_OVERVIEW_Y_OPTIONS,
-    computeParetoLabelLayout,
     computeParetoLinearTicks,
     computeParetoLogTicks,
     computeParetoXDomain,
@@ -54,6 +52,8 @@
     compareMode?: boolean
     activeRunID?: string | null
     comparedRunIDs?: readonly string[]
+    hoveredRunID?: string | null
+    legend?: Snippet
     onChangeYMetric: (next: EvalOverviewYMetric) => void
     onChangeXMetric: (next: EvalOverviewXMetric) => void
     onChangeXScaleMode?: (next: EvalOverviewXScaleMode) => void
@@ -61,12 +61,21 @@
     onStartCompareRun?: (runID: string) => void
     onToggleCompareRun?: (runID: string) => void
     onAddCompareRuns?: (runIDs: readonly string[]) => void
+    onHoverRunChange?: (runID: string | null) => void
   }
 
-  const PLOT_HEIGHT = 160
+  const PLOT_HEIGHT = 190
   const DEFAULT_PLOT_WIDTH = 640
-  const BASE_PLOT_PADDING = { top: 36, bottom: 28, left: 48 }
+  const PLOT_PADDING = { top: 30, bottom: 24, left: 48, right: 12 }
+  const PLOT_LEFT_INSET_PX = 10
+  const HOVER_SNAP_RADIUS_PX = 26
   const MIN_BRUSH_DRAG_PX = 4
+  const Y_DOMAIN: [number, number] = [0, 100]
+  const GRID_Y_TICKS = [50, 100] as const
+  const Y_SCALE = scaleLinear()
+  const LINEAR_X_SCALE = scaleLinear()
+  const TOOLTIP_CONTEXT_CONFIG = { mode: 'manual' as const }
+  const BRUSH_CLASSES = { range: 'eval-pareto-brush-range' }
 
   let {
     scatter,
@@ -76,6 +85,8 @@
     compareMode = false,
     activeRunID = null,
     comparedRunIDs = [],
+    hoveredRunID: externalHoveredRunID = null,
+    legend,
     onChangeYMetric,
     onChangeXMetric,
     onChangeXScaleMode,
@@ -83,13 +94,15 @@
     onStartCompareRun,
     onToggleCompareRun,
     onAddCompareRuns,
+    onHoverRunChange,
   }: Props = $props()
 
   let parentWidth = $state(0)
-  let xControlWidth = $state(0)
   let plotHostEl = $state<HTMLDivElement | undefined>(undefined)
   let chartContext = $state<ChartState<ParetoPoint> | undefined>(undefined)
   let brushedRunIDs = $state<Set<string>>(new Set())
+  let localHoveredRunID = $state<string | null>(null)
+  let isBrushing = $state(false)
 
   let pendingDotPress: PendingDotPress | null = null
   let pointerMovedBeyondTap = false
@@ -98,7 +111,7 @@
 
   let comparedSet = $derived(new Set(comparedRunIDs))
   let plotWidth = $derived(
-    parentWidth > 0 ? Math.max(280, parentWidth) : DEFAULT_PLOT_WIDTH
+    parentWidth > 0 ? Math.max(200, parentWidth) : DEFAULT_PLOT_WIDTH
   )
   let xValues = $derived(scatter.points.map(pt => pt.x))
   let effectiveXScaleMode = $derived<EvalOverviewXScaleMode>(
@@ -109,24 +122,11 @@
       ? `${scatter.xAxisLabel} · log`
       : scatter.xAxisLabel
   )
-  let resolvedXControlWidth = $derived(
-    xControlWidth > 0
-      ? xControlWidth
-      : estimateChartAxisControlWidth(xAxisControlLabel, true)
-  )
-  let plotRightPadding = $derived.by(() => {
-    const maxAllowed = Math.max(88, Math.floor(plotWidth * 0.45))
-    return Math.min(maxAllowed, Math.max(88, resolvedXControlWidth + 16))
-  })
-  let plotPadding = $derived({
-    ...BASE_PLOT_PADDING,
-    right: plotRightPadding,
-  })
   let innerWidth = $derived(
-    Math.max(80, plotWidth - plotPadding.left - plotPadding.right)
+    Math.max(80, plotWidth - PLOT_PADDING.left - PLOT_PADDING.right)
   )
   let innerHeight = $derived(
-    Math.max(80, PLOT_HEIGHT - plotPadding.top - plotPadding.bottom)
+    Math.max(80, PLOT_HEIGHT - PLOT_PADDING.top - PLOT_PADDING.bottom)
   )
 
   let maxPlotX = $derived.by(() => {
@@ -168,19 +168,64 @@
         }
       : undefined
   )
+  function sameNumberArray(
+    left: readonly number[] | null,
+    right: readonly number[]
+  ): boolean {
+    if (!left || left.length !== right.length) return false
+    for (let i = 0; i < right.length; i += 1) {
+      if (left[i] !== right[i]) return false
+    }
+    return true
+  }
+
   let symlogConstant = $derived(
     resolveSymlogConstant(xValues, xMetric, scatter.durationUnit)
   )
-  let activeXScale = $derived(
-    effectiveXScaleMode === 'log'
-      ? scaleSymlog().constant(symlogConstant)
-      : scaleLinear()
-  )
-  let linearYScale = $derived(scaleLinear())
 
-  let xDomain = $derived.by((): [number, number] =>
-    computeParetoXDomain(xValues, effectiveXScaleMode)
-  )
+  let prevSymlogScale: ReturnType<typeof scaleSymlog> | null = null
+  let prevSymlogConstant: number | null = null
+  let activeXScale = $derived.by(() => {
+    if (effectiveXScaleMode === 'linear') {
+      return LINEAR_X_SCALE
+    }
+    if (prevSymlogScale && prevSymlogConstant === symlogConstant) {
+      return prevSymlogScale
+    }
+    prevSymlogConstant = symlogConstant
+    prevSymlogScale = scaleSymlog().constant(symlogConstant)
+    return prevSymlogScale
+  })
+
+  let prevXDomain: [number, number] | null = null
+  let xDomain = $derived.by((): [number, number] => {
+    const next = computeParetoXDomain(xValues, effectiveXScaleMode)
+    if (
+      prevXDomain &&
+      prevXDomain[0] === next[0] &&
+      prevXDomain[1] === next[1]
+    ) {
+      return prevXDomain
+    }
+    prevXDomain = next
+    return next
+  })
+
+  let prevXRange: [number, number] | null = null
+  let xRange = $derived.by((): [number, number] => {
+    const end = Math.max(PLOT_LEFT_INSET_PX + 1, innerWidth)
+    if (
+      prevXRange &&
+      prevXRange[0] === PLOT_LEFT_INSET_PX &&
+      prevXRange[1] === end
+    ) {
+      return prevXRange
+    }
+    prevXRange = [PLOT_LEFT_INSET_PX, end]
+    return prevXRange
+  })
+
+  let tickSpanWidth = $derived(Math.max(80, innerWidth - PLOT_LEFT_INSET_PX))
 
   let logXTicks = $derived(
     effectiveXScaleMode === 'log'
@@ -191,24 +236,33 @@
           xMetric,
           scatter.currencyMode,
           scatter.durationUnit,
-          innerWidth,
+          tickSpanWidth,
           xDomain[0]
         )
       : null
   )
 
-  let visibleXTicks = $derived(
-    logXTicks ??
+  let prevVisibleXTicks: number[] | null = null
+  let visibleXTicks = $derived.by(() => {
+    const next =
+      logXTicks ??
       computeParetoLinearTicks(
         xDomain,
         xMetric,
         scatter.currencyMode,
         scatter.durationUnit,
-        innerWidth
+        tickSpanWidth
       )
-  )
+    if (sameNumberArray(prevVisibleXTicks, next)) {
+      return prevVisibleXTicks ?? next
+    }
+    prevVisibleXTicks = next
+    return next
+  })
 
-  let hoveredRunID = $derived(chartContext?.tooltip.data?.runID ?? null)
+  let effectiveHoveredRunID = $derived(
+    isBrushing ? null : (localHoveredRunID ?? externalHoveredRunID)
+  )
 
   let tooltipPointByID = $derived.by(() => {
     const map = new Map<string, ParetoPoint>()
@@ -217,6 +271,101 @@
     }
     return map
   })
+
+  let activeHoverPoint = $derived.by((): ParetoPoint | null => {
+    if (!effectiveHoveredRunID) return null
+    return tooltipPointByID.get(effectiveHoveredRunID) ?? null
+  })
+
+  let scatterTooltipPoint = $derived.by((): ParetoPoint | null => {
+    if (isBrushing || !localHoveredRunID) return null
+    return tooltipPointByID.get(localHoveredRunID) ?? null
+  })
+
+  let crosshairPoint = $derived(activeHoverPoint)
+
+  function setLocalHoveredRunID(nextRunID: string | null) {
+    if (localHoveredRunID === nextRunID) return
+    localHoveredRunID = nextRunID
+    onHoverRunChange?.(nextRunID)
+  }
+
+  $effect(() => {
+    if (
+      localHoveredRunID !== null &&
+      !tooltipPointByID.has(localHoveredRunID)
+    ) {
+      setLocalHoveredRunID(null)
+    }
+  })
+
+  onDestroy(() => {
+    if (localHoveredRunID !== null) {
+      onHoverRunChange?.(null)
+    }
+  })
+
+  function handlePlotPointerMove(event: PointerEvent) {
+    if (
+      isBrushing ||
+      brushGestureStarted ||
+      chartContext?.brushState?.active ||
+      (event.buttons & 1) !== 0
+    ) {
+      setLocalHoveredRunID(null)
+      return
+    }
+    const xScale = chartContext?.xScale
+    const yScale = chartContext?.yScale
+    if (!plotHostEl || !xScale || !yScale) {
+      setLocalHoveredRunID(null)
+      return
+    }
+    const rect = plotHostEl.getBoundingClientRect()
+    if (rect.width <= 0 || rect.height <= 0) {
+      const target = event.target
+      if (target instanceof Element) {
+        const hitEl = target.closest('[data-scatter-run-id]')
+        if (hitEl instanceof SVGElement) {
+          const hitRunID = hitEl.dataset.scatterRunId ?? null
+          if (hitRunID && tooltipPointByID.has(hitRunID)) {
+            setLocalHoveredRunID(hitRunID)
+            return
+          }
+        }
+      }
+      setLocalHoveredRunID(null)
+      return
+    }
+    const pointerX = event.clientX - rect.left - PLOT_PADDING.left
+    const pointerY = event.clientY - rect.top - PLOT_PADDING.top
+    let bestRunID: string | null = null
+    let bestDistance = HOVER_SNAP_RADIUS_PX
+    for (const pt of scatter.points) {
+      const pxX = Number(xScale(pt.x))
+      const pxY = Number(yScale(pt.y))
+      if (!Number.isFinite(pxX) || !Number.isFinite(pxY)) continue
+      const distance = Math.hypot(pxX - pointerX, pxY - pointerY)
+      if (distance <= bestDistance) {
+        bestDistance = distance
+        bestRunID = pt.runID
+      }
+    }
+    setLocalHoveredRunID(bestRunID)
+  }
+
+  function handlePlotPointerLeave() {
+    setLocalHoveredRunID(null)
+  }
+
+  const Y_AXIS_CONFIG = {
+    label: '',
+    rule: false as const,
+    tickLength: 0,
+    ticks: [0, 50, 100],
+    tickLabelProps: { dx: -8, textAnchor: 'end' as const },
+    format: (value: number) => `${value}%`,
+  }
 
   let chartAxes = $derived({
     xAxis: {
@@ -232,17 +381,7 @@
           scatter.durationUnit
         ),
     },
-    yAxis: {
-      label: '',
-      rule: false as const,
-      tickLength: 0,
-      ticks: [0, 50, 100],
-      tickLabelProps: { dx: -8, textAnchor: 'end' as const },
-      format: (value: number) => `${value}%`,
-    },
-    grid: {
-      yTicks: [50, 100],
-    },
+    yAxis: Y_AXIS_CONFIG,
   })
 
   let keyboardRunIDs = $derived.by(() => {
@@ -358,12 +497,12 @@
     const rect = plotHostEl.getBoundingClientRect()
     if (rect.width <= 0 || rect.height <= 0) return null
     const localX = clampNumber(
-      clientX - rect.left - plotPadding.left,
+      clientX - rect.left - PLOT_PADDING.left,
       0,
       innerWidth
     )
     const localY = clampNumber(
-      clientY - rect.top - plotPadding.top,
+      clientY - rect.top - PLOT_PADDING.top,
       0,
       innerHeight
     )
@@ -418,6 +557,8 @@
         return
       }
       edgeBrushActive = true
+      isBrushing = true
+      setLocalHoveredRunID(null)
       brush.setRange(startPlotValue, curPlotValue)
       handleBrushChange(brush)
     }
@@ -429,6 +570,7 @@
       cleanup()
       if (edgeBrushActive) {
         edgeBrushActive = false
+        isBrushing = false
         const brush = chartContext?.brushState
         if (brush) {
           handleBrushEnd(brush)
@@ -459,6 +601,7 @@
       cleanup()
       if (edgeBrushActive) {
         edgeBrushActive = false
+        isBrushing = false
         brushedRunIDs = new Set()
         pointerMovedBeyondTap = false
         chartContext?.brushState?.reset()
@@ -544,6 +687,8 @@
 
   function handleBrushStart() {
     brushGestureStarted = true
+    isBrushing = true
+    setLocalHoveredRunID(null)
     pointerMovedBeyondTap = false
     brushedRunIDs = new Set()
   }
@@ -564,6 +709,7 @@
     pendingDotPress = null
     const wasDragGesture = pointerMovedBeyondTap
     brushGestureStarted = false
+    isBrushing = false
 
     if (isMeaningfulBrushDrag(brush)) {
       const matched = collectBrushedRunIDs(brush)
@@ -588,6 +734,19 @@
     }
   }
 
+  type ParetoBrushEvent = {
+    readonly brush: ParetoBrushState
+  }
+
+  const BRUSH_CONFIG = {
+    axis: 'both' as const,
+    zoomOnBrush: false,
+    classes: BRUSH_CLASSES,
+    onBrushStart: () => handleBrushStart(),
+    onChange: (event: ParetoBrushEvent) => handleBrushChange(event.brush),
+    onBrushEnd: (event: ParetoBrushEvent) => handleBrushEnd(event.brush),
+  }
+
   let omittedSummaryText = $derived.by(() => {
     if (scatter.omittedCount <= 0) return ''
     if (scatter.hasMixedCurrencies && xMetric === 'cost') {
@@ -599,306 +758,359 @@
 </script>
 
 <section class="eval-pareto-chart" aria-label="Pareto scatter overview">
-  <div class="eval-pareto-chart__canvas" bind:clientWidth={parentWidth}>
-    <div
-      class="eval-pareto-chart__y-control"
-      style:top="{plotPadding.top - 24 - 8}px"
-      style:left="{scatter.hasRepeats
-        ? Math.max(0, plotPadding.left - 8)
-        : plotPadding.left}px"
-    >
-      <ChartAxisControl
-        label={scatter.yAxisLabel}
-        value={yMetric}
-        options={yAxisOptions}
-        anchor="inward"
-        menuMinWidth="12rem"
-        onChange={onChangeYMetric}
-      />
-    </div>
-
-    {#if omittedSummaryText}
-      <div class="eval-pareto-chart__status text-xs text-subtle">
-        <span>{omittedSummaryText}</span>
+  <div class="eval-pareto-chart__layout">
+    <div class="eval-pareto-chart__main" bind:clientWidth={parentWidth}>
+      <div
+        class="eval-pareto-chart__y-control"
+        style:top="{PLOT_PADDING.top - 24 - 6}px"
+        style:left="{scatter.hasRepeats
+          ? Math.max(0, PLOT_PADDING.left - 8)
+          : PLOT_PADDING.left}px"
+      >
+        <ChartAxisControl
+          label={scatter.yAxisLabel}
+          value={yMetric}
+          options={yAxisOptions}
+          anchor="inward"
+          menuMinWidth="12rem"
+          onChange={onChangeYMetric}
+        />
       </div>
-    {/if}
 
-    {#if scatter.points.length === 0}
-      <div class="eval-pareto-chart__empty">
-        {#if scatter.hasMixedCurrencies && xMetric === 'cost'}
-          <p class="text-sm text-subtle">
-            Runs use mixed cost currencies. Switch the X axis to Duration to
-            compare timing across currencies.
-          </p>
-        {:else}
-          <p class="text-sm text-subtle">
-            No graded runs have {xMetric === 'cost'
-              ? 'cost'
-              : xMetric === 'tokens'
-                ? 'token'
-                : 'duration'} metrics to plot yet.
-          </p>
-        {/if}
-      </div>
-    {:else}
-      <div class="eval-pareto-chart__host chart-keyboard-surface-host">
-        <div
-          bind:this={plotHostEl}
-          class="eval-pareto-chart__plot-host"
-          style:height="{PLOT_HEIGHT}px"
-          style:width="{plotWidth}px"
-        >
-          <MetricChartPlot
-            class="eval-pareto-plot"
-            height={PLOT_HEIGHT}
-            width={plotWidth}
-            padding={plotPadding}
+      {#if omittedSummaryText}
+        <div class="eval-pareto-chart__status text-xs text-subtle">
+          <span>{omittedSummaryText}</span>
+        </div>
+      {/if}
+
+      {#if scatter.points.length === 0}
+        <div class="eval-pareto-chart__empty">
+          {#if scatter.hasMixedCurrencies && xMetric === 'cost'}
+            <p class="text-sm text-subtle">
+              Runs use mixed cost currencies. Switch the X axis to Duration to
+              compare timing across currencies.
+            </p>
+          {:else}
+            <p class="text-sm text-subtle">
+              No graded runs have {xMetric === 'cost'
+                ? 'cost'
+                : xMetric === 'tokens'
+                  ? 'token'
+                  : 'duration'} metrics to plot yet.
+            </p>
+          {/if}
+        </div>
+      {:else}
+        <div class="eval-pareto-chart__host chart-keyboard-surface-host">
+          <!-- Pointer snap complements ChartKeyboardSurface focus/arrow navigation -->
+          <!-- svelte-ignore a11y_no_static_element_interactions -->
+          <div
+            bind:this={plotHostEl}
+            class="eval-pareto-chart__plot-host"
+            style:height="{PLOT_HEIGHT}px"
+            style:width="{plotWidth}px"
+            onpointermove={handlePlotPointerMove}
+            onpointerleave={handlePlotPointerLeave}
           >
-            <ScatterChart
-              bind:context={chartContext}
-              width={plotWidth}
+            <MetricChartPlot
+              class="eval-pareto-plot"
               height={PLOT_HEIGHT}
-              data={[...scatter.points]}
-              x="x"
-              y="y"
-              xScale={activeXScale}
-              yScale={linearYScale}
-              {xDomain}
-              yDomain={[0, 100]}
-              padding={plotPadding}
-              tooltipContext
-              highlight={false}
-              brush={{
-                axis: 'both',
-                zoomOnBrush: false,
-                classes: { range: 'eval-pareto-brush-range' },
-                onBrushStart: () => handleBrushStart(),
-                onChange: ({ brush }) => handleBrushChange(brush),
-                onBrushEnd: ({ brush }) => handleBrushEnd(brush),
-              }}
-              grid={{
-                x: false,
-                y: { strokeWidth: 1, class: 'eval-chart-grid-line' },
-              }}
-              rule={false}
-              props={chartAxes}
+              width={plotWidth}
+              padding={PLOT_PADDING}
             >
-              {#snippet marks()}
-                {#if scatter.frontierLine.length >= 2}
-                  <Spline
-                    data={[...scatter.frontierLine]}
-                    x="x"
-                    y="y"
-                    curve={curveStepAfter}
-                    class="eval-pareto-frontier-halo"
-                  />
-                  <Spline
-                    data={[...scatter.frontierLine]}
-                    x="x"
-                    y="y"
-                    curve={curveStepAfter}
-                    class="eval-pareto-frontier-line"
-                  />
-                {/if}
-              {/snippet}
+              <ScatterChart
+                bind:context={chartContext}
+                width={plotWidth}
+                height={PLOT_HEIGHT}
+                data={scatter.points}
+                x="x"
+                y="y"
+                xScale={activeXScale}
+                yScale={Y_SCALE}
+                {xDomain}
+                yDomain={Y_DOMAIN}
+                {xRange}
+                padding={PLOT_PADDING}
+                tooltipContext={TOOLTIP_CONTEXT_CONFIG}
+                highlight={false}
+                brush={BRUSH_CONFIG}
+                rule={false}
+                props={chartAxes}
+              >
+                {#snippet grid({ context })}
+                  <g class="lc-grid-group" aria-hidden="true">
+                    {#each GRID_Y_TICKS as tick (tick)}
+                      {@const y = context.yScale(tick)}
+                      <line
+                        x1={0}
+                        x2={context.width}
+                        y1={y}
+                        y2={y}
+                        class="lc-grid-y-rule eval-chart-grid-line"
+                      />
+                    {/each}
+                  </g>
+                {/snippet}
 
-              {#snippet points({ context })}
-                {@const positioned = scatter.points.map(pt => ({
-                  point: pt,
-                  runID: pt.runID,
-                  label: pt.label,
-                  isFrontier: pt.isFrontier,
-                  xPx: context.xScale(pt.x),
-                  yPx: context.yScale(pt.y),
-                }))}
-                {@const labels = computeParetoLabelLayout({
-                  points: positioned,
-                  width: innerWidth,
-                  height: innerHeight,
-                })}
+                {#snippet marks()}
+                  {#if scatter.frontierLine.length >= 2}
+                    <Spline
+                      data={scatter.frontierLine}
+                      x="x"
+                      y="y"
+                      curve={curveStepAfter}
+                      class="eval-pareto-frontier-halo"
+                    />
+                    <Spline
+                      data={scatter.frontierLine}
+                      x="x"
+                      y="y"
+                      curve={curveStepAfter}
+                      class="eval-pareto-frontier-line"
+                    />
+                  {/if}
+                {/snippet}
 
-                <g class="eval-pareto-dots">
-                  {#each positioned as item (item.runID)}
-                    {@const isHighlighted = compareMode
-                      ? comparedSet.has(item.runID)
-                      : activeRunID === item.runID}
-                    {@const isBrushed = brushedRunIDs.has(item.runID)}
-                    {@const isActive =
-                      hoveredRunID === item.runID ||
-                      (keyboardFocused && keyboardPoint?.runID === item.runID)}
-                    {@const radius = item.point.isFrontier ? 5.5 : 4.5}
-                    {#if isBrushed}
-                      <circle
-                        cx={item.xPx}
-                        cy={item.yPx}
-                        r={radius + 4}
-                        fill="none"
-                        stroke="var(--color-primary)"
-                        stroke-width="2"
-                        stroke-opacity="0.95"
-                        class="eval-pareto-dot__ring"
-                      />
-                    {:else if isHighlighted}
-                      <circle
-                        cx={item.xPx}
-                        cy={item.yPx}
-                        r={radius + 3.5}
-                        fill="none"
-                        stroke={item.point.color}
-                        stroke-width="1.5"
-                        stroke-opacity="0.88"
-                        class="eval-pareto-dot__ring"
-                      />
-                    {:else if isActive}
-                      <circle
-                        cx={item.xPx}
-                        cy={item.yPx}
-                        r={radius + 3.5}
-                        fill="none"
-                        stroke={item.point.color}
-                        stroke-width="1.25"
-                        stroke-opacity="0.45"
-                        class="eval-pareto-dot__ring"
-                      />
+                {#snippet points({ context })}
+                  {@const hasHoverFocus = activeHoverPoint !== null}
+                  {#if crosshairPoint}
+                    {@const cx = context.xScale(crosshairPoint.x)}
+                    {@const cy = context.yScale(crosshairPoint.y)}
+                    {#if Number.isFinite(cx) && Number.isFinite(cy)}
+                      <g
+                        class="eval-pareto-crosshair"
+                        data-crosshair-run-id={crosshairPoint.runID}
+                        aria-hidden="true"
+                      >
+                        <line
+                          x1={0}
+                          x2={context.width}
+                          y1={cy}
+                          y2={cy}
+                          class="eval-pareto-crosshair__line eval-pareto-crosshair__line--x"
+                        />
+                        <line
+                          x1={cx}
+                          x2={cx}
+                          y1={0}
+                          y2={context.height}
+                          class="eval-pareto-crosshair__line eval-pareto-crosshair__line--y"
+                        />
+                      </g>
                     {/if}
-                    <circle
-                      cx={item.xPx}
-                      cy={item.yPx}
-                      r={isActive || isBrushed ? radius + 1 : radius}
-                      fill={item.point.color}
-                      stroke="var(--color-base-100)"
-                      stroke-width="1.5"
-                      class="eval-pareto-dot"
-                    />
-                    <!-- Pointer hit target complements ChartKeyboardSurface navigation -->
-                    <!-- svelte-ignore a11y_click_events_have_key_events -->
-                    <!-- svelte-ignore a11y_no_static_element_interactions -->
-                    <circle
-                      cx={item.xPx}
-                      cy={item.yPx}
-                      r={14}
-                      fill="transparent"
-                      stroke="none"
-                      class="eval-pareto-dot__hit"
-                      data-scatter-run-id={item.runID}
-                      data-active={isHighlighted ? 'true' : undefined}
-                      data-brushed={isBrushed ? 'true' : undefined}
-                      data-pareto={item.isFrontier ? 'true' : undefined}
-                      use:dotPointer={item.runID}
-                      onclick={event => handlePointClick(item.runID, event)}
-                    />
-                  {/each}
-                </g>
+                  {/if}
 
-                <g class="eval-pareto-labels" aria-hidden="true">
-                  {#each labels as item (item.runID)}
-                    <text
-                      x={item.x}
-                      y={item.y}
-                      text-anchor={item.textAnchor}
-                      class="eval-pareto-label"
-                    >
-                      {item.label}
-                    </text>
-                  {/each}
-                </g>
-              {/snippet}
+                  <g class="eval-pareto-dots">
+                    {#each scatter.points as pt (pt.runID)}
+                      {@const xPx = context.xScale(pt.x)}
+                      {@const yPx = context.yScale(pt.y)}
+                      {@const isCompared =
+                        compareMode && comparedSet.has(pt.runID)}
+                      {@const isHighlighted = compareMode
+                        ? isCompared
+                        : activeRunID === pt.runID}
+                      {@const isBrushed = brushedRunIDs.has(pt.runID)}
+                      {@const isHovered = activeHoverPoint?.runID === pt.runID}
+                      {@const isActive =
+                        isHovered ||
+                        (keyboardFocused && keyboardPoint?.runID === pt.runID)}
+                      {@const isDimmed =
+                        hasHoverFocus &&
+                        activeHoverPoint?.runID !== pt.runID &&
+                        !isCompared}
+                      {@const radius = pt.isFrontier ? 5.5 : 4.5}
+                      {#if pt.isFrontier}
+                        <circle
+                          cx={xPx}
+                          cy={yPx}
+                          r={radius + 2.5}
+                          fill="none"
+                          stroke={pt.color}
+                          stroke-width="1.25"
+                          stroke-opacity={isBrushed || isActive || isHighlighted
+                            ? 0.28
+                            : 0.36}
+                          class="eval-pareto-dot__halo"
+                          data-dimmed={isDimmed ? 'true' : undefined}
+                        />
+                      {/if}
+                      {#if isBrushed}
+                        <circle
+                          cx={xPx}
+                          cy={yPx}
+                          r={radius + 4}
+                          fill="none"
+                          stroke="var(--color-primary)"
+                          stroke-width="2"
+                          stroke-opacity="0.95"
+                          class="eval-pareto-dot__ring"
+                          data-dimmed={isDimmed ? 'true' : undefined}
+                        />
+                      {:else if isActive}
+                        <circle
+                          cx={xPx}
+                          cy={yPx}
+                          r={radius + 4.25}
+                          fill="none"
+                          stroke={pt.color}
+                          stroke-width="1.75"
+                          stroke-opacity="0.92"
+                          class="eval-pareto-dot__ring"
+                          data-dimmed={isDimmed ? 'true' : undefined}
+                        />
+                      {:else if isHighlighted}
+                        <circle
+                          cx={xPx}
+                          cy={yPx}
+                          r={radius + 4.25}
+                          fill="none"
+                          stroke={pt.color}
+                          stroke-width="1.5"
+                          stroke-opacity="0.88"
+                          class="eval-pareto-dot__ring"
+                          data-dimmed={isDimmed ? 'true' : undefined}
+                        />
+                      {/if}
+                      <circle
+                        cx={xPx}
+                        cy={yPx}
+                        r={isActive || isBrushed ? radius + 1 : radius}
+                        fill={pt.color}
+                        stroke="var(--color-base-100)"
+                        stroke-width="1.5"
+                        class="eval-pareto-dot"
+                        data-hovered={isHovered ? 'true' : undefined}
+                        data-dimmed={isDimmed ? 'true' : undefined}
+                      />
+                      <!-- Pointer hit target complements ChartKeyboardSurface navigation -->
+                      <!-- svelte-ignore a11y_click_events_have_key_events -->
+                      <!-- svelte-ignore a11y_no_static_element_interactions -->
+                      <circle
+                        cx={xPx}
+                        cy={yPx}
+                        r={14}
+                        fill="transparent"
+                        stroke="none"
+                        class="eval-pareto-dot__hit"
+                        data-scatter-run-id={pt.runID}
+                        data-active={isHighlighted ? 'true' : undefined}
+                        data-hovered={isHovered ? 'true' : undefined}
+                        data-dimmed={isDimmed ? 'true' : undefined}
+                        data-brushed={isBrushed ? 'true' : undefined}
+                        data-pareto={pt.isFrontier ? 'true' : undefined}
+                        use:dotPointer={pt.runID}
+                        onclick={event => handlePointClick(pt.runID, event)}
+                      />
+                    {/each}
+                  </g>
+                {/snippet}
 
-              {#snippet tooltip({ context })}
-                {@const pt = hoveredRunID
-                  ? (tooltipPointByID.get(hoveredRunID) ?? null)
-                  : null}
-                <Tooltip.Root {context} class="chart-hover-card">
-                  {#snippet children()}
-                    {#if pt}
-                      <Tooltip.Header value={pt.label} />
-                      <Tooltip.List>
-                        {#if scatter.hasRepeats}
-                          <Tooltip.Item
-                            label="Pass^k"
-                            value={pt.passPowK !== null
-                              ? `${formatOverviewPercent(pt.passPowK)}${pt.repeatBadge ? ` (${pt.repeatBadge})` : ''}`
-                              : ''}
-                            color={pt.color}
-                            valueAlign="right"
-                          />
-                          {#if pt.passAt1 !== null}
+                {#snippet tooltip({ context })}
+                  {@const pt = scatterTooltipPoint}
+                  <Tooltip.Root
+                    {context}
+                    data={pt ?? undefined}
+                    x="data"
+                    y="data"
+                    xOffset={12}
+                    yOffset={12}
+                    contained="window"
+                    class="chart-hover-card"
+                  >
+                    {#snippet children()}
+                      {#if pt}
+                        <Tooltip.Header value={pt.label} />
+                        <Tooltip.List>
+                          {#if scatter.hasRepeats}
                             <Tooltip.Item
-                              label="Pass@1"
-                              value={formatOverviewPercent(pt.passAt1)}
+                              label="Pass^k"
+                              value={pt.passPowK !== null
+                                ? `${formatOverviewPercent(pt.passPowK)}${pt.repeatBadge ? ` (${pt.repeatBadge})` : ''}`
+                                : ''}
+                              color={pt.color}
+                              valueAlign="right"
+                            />
+                            {#if pt.passAt1 !== null}
+                              <Tooltip.Item
+                                label="Pass@1"
+                                value={formatOverviewPercent(pt.passAt1)}
+                                valueAlign="right"
+                              />
+                            {/if}
+                          {:else}
+                            <Tooltip.Item
+                              label="Pass rate"
+                              value={formatOverviewPercent(pt.yRatio)}
+                              color={pt.color}
                               valueAlign="right"
                             />
                           {/if}
-                        {:else}
-                          <Tooltip.Item
-                            label="Pass rate"
-                            value={formatOverviewPercent(pt.yRatio)}
-                            color={pt.color}
-                            valueAlign="right"
-                          />
-                        {/if}
-                        {#if pt.cost !== null}
-                          <Tooltip.Item
-                            label="Cost"
-                            value={formatEvalCost(
-                              pt.cost,
-                              pt.costCurrency,
-                              scatter.currencyMode
-                            )}
-                            valueAlign="right"
-                          />
-                        {/if}
-                        {#if pt.totalTokens !== null}
-                          <Tooltip.Item
-                            label="Tokens"
-                            value={formatEvalTokens(pt.totalTokens)}
-                            valueAlign="right"
-                          />
-                        {/if}
-                        {#if pt.duration !== null}
-                          <Tooltip.Item
-                            label="Duration"
-                            value={formatOverviewDuration(pt.duration)}
-                            valueAlign="right"
-                          />
-                        {/if}
-                      </Tooltip.List>
-                    {/if}
-                  {/snippet}
-                </Tooltip.Root>
-              {/snippet}
-            </ScatterChart>
-          </MetricChartPlot>
+                          {#if pt.cost !== null}
+                            <Tooltip.Item
+                              label="Cost"
+                              value={formatEvalCost(
+                                pt.cost,
+                                pt.costCurrency,
+                                scatter.currencyMode
+                              )}
+                              valueAlign="right"
+                            />
+                          {/if}
+                          {#if pt.totalTokens !== null}
+                            <Tooltip.Item
+                              label="Tokens"
+                              value={formatEvalTokens(pt.totalTokens)}
+                              valueAlign="right"
+                            />
+                          {/if}
+                          {#if pt.duration !== null}
+                            <Tooltip.Item
+                              label="Duration"
+                              value={formatOverviewDuration(pt.duration)}
+                              valueAlign="right"
+                            />
+                          {/if}
+                        </Tooltip.List>
+                      {/if}
+                    {/snippet}
+                  </Tooltip.Root>
+                {/snippet}
+              </ScatterChart>
+            </MetricChartPlot>
+          </div>
+          <ChartKeyboardSurface
+            id="eval-pareto-scatter"
+            label={`Pareto scatter plotting ${scatter.yAxisLabel} versus ${scatter.xAxisLabel}`}
+            instructions="Use Left and Right arrows to step across runs. Press Enter or Space to open a run, or Shift plus Enter to compare it with the open run."
+            readout={keyboardReadout}
+            shortcuts={keyboardShortcuts}
+            onKeydown={handleChartKeydown}
+            onFocusChange={keyboardNavigation.setFocused}
+          />
         </div>
-        <ChartKeyboardSurface
-          id="eval-pareto-scatter"
-          label={`Pareto scatter plotting ${scatter.yAxisLabel} versus ${scatter.xAxisLabel}`}
-          instructions="Use Left and Right arrows to step across runs. Press Enter or Space to open a run, or Shift plus Enter to compare it with the open run."
-          readout={keyboardReadout}
-          shortcuts={keyboardShortcuts}
-          onKeydown={handleChartKeydown}
-          onFocusChange={keyboardNavigation.setFocused}
+      {/if}
+    </div>
+
+    <div class="eval-pareto-chart__aside">
+      {#if legend}
+        <div class="eval-pareto-chart__legend">
+          {@render legend()}
+        </div>
+      {:else}
+        <div class="eval-pareto-chart__legend-spacer" aria-hidden="true"></div>
+      {/if}
+
+      <div class="eval-pareto-chart__x-control">
+        <ChartAxisControl
+          label={xAxisControlLabel}
+          value={xMetric}
+          options={xAxisOptions}
+          secondaryGroup={xAxisScaleGroup}
+          anchor="inward"
+          menuMinWidth="12rem"
+          onChange={onChangeXMetric}
         />
       </div>
-    {/if}
-
-    <div
-      class="eval-pareto-chart__x-control"
-      use:measureAxisControlWidth={width => {
-        xControlWidth = width
-      }}
-      style:top="{PLOT_HEIGHT - plotPadding.bottom}px"
-      style:left="{plotWidth - plotPadding.right + 8}px"
-    >
-      <ChartAxisControl
-        label={xAxisControlLabel}
-        value={xMetric}
-        options={xAxisOptions}
-        secondaryGroup={xAxisScaleGroup}
-        anchor="below-end"
-        menuMinWidth="12rem"
-        onChange={onChangeXMetric}
-      />
     </div>
   </div>
 </section>
@@ -907,11 +1119,29 @@
   @reference "../../app.css";
 
   .eval-pareto-chart {
-    @apply relative w-full px-1 pt-0.5 pb-0.5;
+    @apply relative w-full px-0 pt-0 pb-0;
   }
 
-  .eval-pareto-chart__canvas {
-    @apply relative w-full rounded-xl bg-base-100;
+  .eval-pareto-chart__layout {
+    @apply flex items-stretch gap-4 rounded-xl bg-base-100;
+  }
+
+  .eval-pareto-chart__main {
+    @apply relative min-w-0 flex-1;
+  }
+
+  .eval-pareto-chart__aside {
+    @apply flex shrink-0 flex-col justify-between gap-2;
+    width: 14rem;
+    padding-bottom: 0.75rem;
+  }
+
+  .eval-pareto-chart__legend {
+    @apply w-full min-w-0;
+  }
+
+  .eval-pareto-chart__legend-spacer {
+    @apply flex-1;
   }
 
   .eval-pareto-chart__y-control {
@@ -921,12 +1151,11 @@
   .eval-pareto-chart__status {
     @apply pointer-events-none absolute z-[2] max-w-[45%] truncate;
     top: 4px;
-    right: 8px;
+    right: 12px;
   }
 
   .eval-pareto-chart__x-control {
-    @apply absolute z-[2];
-    transform: translateY(-50%);
+    @apply relative z-[2] shrink-0 self-start;
   }
 
   .eval-pareto-chart__host {
@@ -939,7 +1168,18 @@
 
   .eval-pareto-chart__empty {
     @apply flex items-center justify-center px-6 py-6 text-center;
-    min-height: 160px;
+    min-height: 190px;
+  }
+
+  @media (max-width: 48rem) {
+    .eval-pareto-chart__layout {
+      @apply flex-col gap-3;
+    }
+
+    .eval-pareto-chart__aside {
+      width: 100%;
+      padding-bottom: 0;
+    }
   }
 
   .eval-pareto-chart__plot-host :global(.lc-grid-y-rule),
@@ -976,28 +1216,39 @@
     pointer-events: none;
   }
 
-  .eval-pareto-dot {
+  .eval-pareto-crosshair {
     pointer-events: none;
-    transition: r 120ms ease;
   }
 
+  .eval-pareto-crosshair__line {
+    stroke: var(--color-highlight-med);
+    stroke-width: 1;
+    stroke-dasharray: 3 3;
+    vector-effect: non-scaling-stroke;
+  }
+
+  .eval-pareto-dot {
+    pointer-events: none;
+    transition:
+      r 120ms ease,
+      opacity 120ms ease;
+  }
+
+  .eval-pareto-dot__halo,
   .eval-pareto-dot__ring {
     pointer-events: none;
+    transition: opacity 120ms ease;
+  }
+
+  .eval-pareto-dot[data-dimmed='true'],
+  .eval-pareto-dot__halo[data-dimmed='true'],
+  .eval-pareto-dot__ring[data-dimmed='true'] {
+    opacity: 0.35;
   }
 
   .eval-pareto-dot__hit {
     cursor: pointer;
     stroke: none;
     stroke-width: 0;
-  }
-
-  .eval-pareto-label {
-    font-size: 0.72rem;
-    fill: var(--color-subtle);
-    paint-order: stroke;
-    stroke: var(--color-base-100);
-    stroke-width: 3px;
-    stroke-linejoin: round;
-    pointer-events: none;
   }
 </style>

@@ -648,23 +648,6 @@
 
   function expandAll() {
     collapsedCaseKeys.clear()
-    expandedStepRunKeys.clear()
-    collapsedStepKeys.clear()
-    for (const key of expandableStepKeys) {
-      expandedStepRunKeys.add(key)
-    }
-    const pairs: { readonly runID: string; readonly caseID: string }[] = []
-    for (const row of sortedVisibleCases) {
-      for (const run of model.runs) {
-        const entry = row.entriesByRunID.get(run.id)
-        if (entry && entryNeedsStepHydration(entry)) {
-          pairs.push({ runID: run.id, caseID: entry.evalCase.id })
-        }
-      }
-    }
-    if (pairs.length > 0) {
-      onExpandAllSteps?.(pairs)
-    }
   }
 
   function syncCompareFilterSelection() {
@@ -982,7 +965,7 @@
           type="button"
           class="eval-compare-tree__exit-pill"
           aria-label="Exit compare mode"
-          title="Exit compare"
+          use:floatingTooltip={'Clear comparison'}
           onclick={onExitCompare}
         >
           <span class="tabular-nums">
@@ -1292,10 +1275,9 @@
             type="button"
             class="btn btn-xs chart-header-control tooltip tooltip-left"
             onclick={expandAll}
-            disabled={expandableCaseKeys.length === 0 &&
-              expandableStepKeys.length === 0}
-            aria-label="Expand all"
-            data-tip="Expand all"
+            disabled={expandableCaseKeys.length === 0}
+            aria-label="Expand all cases"
+            data-tip="Expand all cases"
           >
             <HugeiconsIcon
               icon={UnfoldMoreIcon}
@@ -1790,7 +1772,7 @@
     @apply inline-flex h-6 shrink-0 cursor-pointer items-center gap-1 rounded-md border-0 px-2 text-xs font-normal whitespace-nowrap transition-colors;
     background-color: color-mix(
       in oklab,
-      var(--color-base-content) 7%,
+      var(--color-base-content) 8%,
       transparent
     );
     color: var(--color-subtle);
@@ -1798,11 +1780,7 @@
 
   .eval-compare-tree__exit-pill:hover,
   .eval-compare-tree__exit-pill:focus-visible {
-    background-color: color-mix(
-      in oklab,
-      var(--color-base-content) 12%,
-      transparent
-    );
+    background-color: var(--color-highlight-med);
     color: var(--color-base-content);
   }
 

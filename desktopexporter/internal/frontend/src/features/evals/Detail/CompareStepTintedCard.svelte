@@ -98,14 +98,16 @@
   style:--run-color={color}
   use:floatingTooltip={isBase ? `${runName} · base` : runName}
 >
-  <span
-    class="eval-dot compare-step-tinted-card__dot"
-    style:background-color={color}
-    aria-hidden="true"
-  ></span>
-  {#if trialLabel}
-    <span class="shrink-0 text-xs text-subtle tabular-nums">{trialLabel}</span>
-  {/if}
+  <span class="compare-step-tinted-card__lead">
+    <span
+      class="eval-dot compare-step-tinted-card__dot"
+      style:background-color={color}
+      aria-hidden="true"
+    ></span>
+    {#if trialLabel}
+      <span class="compare-step-tinted-card__trial">{trialLabel}</span>
+    {/if}
+  </span>
   <div class="compare-step-tinted-card__body">
     <span class="sr-only">
       {runName}{isBase ? ' (base)' : ''}:{' '}
@@ -225,7 +227,7 @@
     );
     padding: 0.4375rem 0.625rem;
     display: grid;
-    grid-template-columns: 0.5rem minmax(0, 1fr) auto;
+    grid-template-columns: auto minmax(0, 1fr) auto;
     column-gap: 0.5rem;
     align-items: start;
     transition: background-color var(--motion-feedback-duration)
@@ -249,8 +251,19 @@
     background: var(--item-hover-bg);
   }
 
+  .compare-step-tinted-card__lead {
+    @apply flex items-center text-sm;
+    gap: 0.375rem;
+    line-height: 1.5;
+    min-height: 1lh;
+  }
+
   .compare-step-tinted-card__dot {
-    margin-top: calc((1lh - 0.5rem) / 2);
+    @apply shrink-0;
+  }
+
+  .compare-step-tinted-card__trial {
+    @apply shrink-0 text-xs text-subtle tabular-nums;
   }
 
   .compare-step-tinted-card__body {

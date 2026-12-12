@@ -397,7 +397,7 @@ describe('EvalCompareTree', () => {
       within(header).getByRole('button', { name: 'Collapse all' })
     ).toBeVisible()
     expect(
-      within(header).getByRole('button', { name: 'Expand all' })
+      within(header).getByRole('button', { name: 'Expand all cases' })
     ).toBeVisible()
 
     // Columns picker button does NOT show [5] count.
@@ -948,26 +948,50 @@ describe('EvalCompareTree', () => {
     const grid = screen.getByRole('treegrid', {
       name: 'Evaluation run comparison',
     })
-    const targetRow = grid.querySelector(
+    await fireEvent.click(screen.getByRole('button', { name: 'Collapse all' }))
+    expect(onCollapseAllSteps).toHaveBeenCalledTimes(1)
+    expect(
+      grid.querySelector(
+        'tr[data-eval-compare-row-id="run:uuid-base-1:run-target"]'
+      )
+    ).toBeNull()
+
+    // Expand all cases opens Level 1 per-run rows ONLY without triggering bulk step hydration.
+    const expandAllCasesBtn = screen.getByRole('button', {
+      name: 'Expand all cases',
+    })
+    expect(expandAllCasesBtn).toHaveAttribute('data-tip', 'Expand all cases')
+    await fireEvent.click(expandAllCasesBtn)
+    expect(onExpandAllSteps).not.toHaveBeenCalled()
+    expect(
+      grid.querySelector(
+        'tr[data-eval-compare-row-id="run:uuid-base-1:run-base"]'
+      )
+    ).not.toBeNull()
+    expect(
+      grid.querySelector(
+        'tr[data-eval-compare-row-id="run:uuid-base-1:run-target"]'
+      )
+    ).not.toBeNull()
+    expect(
+      grid.querySelectorAll('tr[data-eval-compare-row-id*=":step:"]')
+    ).toHaveLength(0)
+
+    const targetRowAfterExpand = grid.querySelector(
       'tr[data-eval-compare-row-id="run:uuid-base-1:run-target"]'
     )!
-    const stepToggle = within(targetRow as HTMLElement).getByRole('button', {
-      name: 'Expand deepseek, 7 steps',
-    })
+    const stepToggle = within(targetRowAfterExpand as HTMLElement).getByRole(
+      'button',
+      { name: 'Expand deepseek, 7 steps' }
+    )
     await fireEvent.click(stepToggle)
     expect(onRequestCaseSteps).toHaveBeenCalledWith(
       'run-target',
       'uuid-target-1'
     )
 
-    await fireEvent.click(screen.getByRole('button', { name: 'Expand all' }))
-    expect(onExpandAllSteps).toHaveBeenCalledWith([
-      { runID: 'run-base', caseID: 'uuid-base-1' },
-      { runID: 'run-target', caseID: 'uuid-target-1' },
-    ])
-
     await fireEvent.click(screen.getByRole('button', { name: 'Collapse all' }))
-    expect(onCollapseAllSteps).toHaveBeenCalled()
+    expect(onCollapseAllSteps).toHaveBeenCalledTimes(2)
   })
 
   it('filters multi-run comparisons with the non-overlapping Outcomes popover, emits step jumps on barcode pill clicks, and expands/collapses nested step branches', async () => {

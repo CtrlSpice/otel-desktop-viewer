@@ -8,6 +8,7 @@ import { evalCardBadgeText, evalCardBadgeTitle } from './eval-format'
 import {
   EVAL_OVERVIEW_METRIC_HELP,
   EVAL_OVERVIEW_Y_OPTIONS,
+  MAX_COMPARE_RUNS,
   buildEvalOverviewSummaryRows,
   buildParetoScatterData,
   computeParetoFrontier,
@@ -649,7 +650,8 @@ describe('eval-overview', () => {
       })
     ).toEqual({ kind: 'none' })
 
-    // Single-Run: caps selected runs at 64 total (1 base + 63 targets).
+    // Single-Run: caps selected runs at MAX_COMPARE_RUNS (6 total = 1 base + 5 targets).
+    expect(MAX_COMPARE_RUNS).toBe(6)
     const cappedLaunch = resolveBrushedCompareSelection({
       brushedRunIDs: sameDatasetRuns.map(r => r.id),
       runs: allRuns,
@@ -662,10 +664,10 @@ describe('eval-overview', () => {
     })
     expect(cappedLaunch.kind).toBe('launch')
     if (cappedLaunch.kind === 'launch') {
-      expect(1 + cappedLaunch.targetRunIDs.length).toBe(64)
+      expect(1 + cappedLaunch.targetRunIDs.length).toBe(6)
     }
 
-    // Compare mode: adds comparable targets while skipping duplicates, uncomparable runs, and respecting 64 cap.
+    // Compare mode: adds comparable targets while skipping duplicates, uncomparable runs, and respecting 6 cap.
     const added = resolveBrushedCompareSelection({
       brushedRunIDs: ['run-1', 'run-2', 'run-3', 'run-4'],
       runs: allRuns,
@@ -680,6 +682,50 @@ describe('eval-overview', () => {
       kind: 'add-targets',
       addedRunIDs: ['run-3'],
     })
+
+    // Compare mode: brushing more runs when already at 5 runs adds only 1 to cap at 6, and brushing at 6 is a no-op.
+    const partialCap = resolveBrushedCompareSelection({
+      brushedRunIDs: ['run-6', 'run-7', 'run-8'],
+      runs: allRuns,
+      compareMode: true,
+      baseRunID: 'run-1',
+      targetRunIDs: ['run-2', 'run-3', 'run-4', 'run-5'],
+      comparableRunIDs: [
+        'run-2',
+        'run-3',
+        'run-4',
+        'run-5',
+        'run-6',
+        'run-7',
+        'run-8',
+      ],
+      enforceComparableList: true,
+      activeRunID: 'run-1',
+    })
+    expect(partialCap).toEqual({
+      kind: 'add-targets',
+      addedRunIDs: ['run-6'],
+    })
+
+    expect(
+      resolveBrushedCompareSelection({
+        brushedRunIDs: ['run-7', 'run-8'],
+        runs: allRuns,
+        compareMode: true,
+        baseRunID: 'run-1',
+        targetRunIDs: ['run-2', 'run-3', 'run-4', 'run-5', 'run-6'],
+        comparableRunIDs: [
+          'run-2',
+          'run-3',
+          'run-4',
+          'run-5',
+          'run-6',
+          'run-7',
+        ],
+        enforceComparableList: true,
+        activeRunID: 'run-1',
+      })
+    ).toEqual({ kind: 'none' })
   })
 
   it('trims dead zero gaps on linear and log Pareto X domains when points stay far above zero', () => {

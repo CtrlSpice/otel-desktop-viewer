@@ -62,6 +62,12 @@
     isPresentAttributeValue,
     type EvalCompareMetadataGroup,
   } from './eval-details'
+  import EvalInlineDiff from './EvalInlineDiff.svelte'
+  import {
+    diffOutputValues,
+    findMatchingBaseOutput,
+    type StructuredOutputDiffResult,
+  } from './eval-diff'
   import { floatingTooltip } from '../floating-tooltip'
 
   type CompareDetailState = {
@@ -280,6 +286,63 @@
         .join('\n\n')
     }
   })
+
+  let baseOutputItems = $derived.by(() => {
+    const baseItem = outputEntries.find(item => item.isBase)
+    return baseItem ? baseItem.entry.outputs : []
+  })
+
+  let outputDiffs = $derived.by(() => {
+    const byKey = new Map<string, StructuredOutputDiffResult>()
+    if (baseOutputItems.length === 0) {
+      return {
+        byKey,
+        hasComparablePairs: false,
+        hasAutoDiff: false,
+      }
+    }
+    let hasComparablePairs = false
+    let hasAutoDiff = false
+    for (const item of outputEntries) {
+      if (item.isBase) continue
+      for (const outItem of item.entry.outputs) {
+        const basePair = findMatchingBaseOutput(baseOutputItems, outItem)
+        if (!basePair) continue
+        hasComparablePairs = true
+        const result = diffOutputValues(basePair.value, outItem.value)
+        byKey.set(`${item.runID}\0${outItem.id}`, result)
+        if (result.kind === 'diff') {
+          hasAutoDiff = true
+        }
+      }
+    }
+    return {
+      byKey,
+      hasComparablePairs,
+      hasAutoDiff,
+    }
+  })
+
+  let manualDiffOverride = $state<boolean | null>(null)
+  let lastDiffScopeKey = $state<string | null>(null)
+
+  const diffScopeKey = $derived(
+    displayedState
+      ? `${displayedState.model.baseRun.id}\0${displayedState.row.caseID}\0${displayedState.row.compareKey}`
+      : null
+  )
+
+  $effect.pre(() => {
+    if (diffScopeKey !== lastDiffScopeKey) {
+      lastDiffScopeKey = diffScopeKey
+      manualDiffOverride = null
+    }
+  })
+
+  const canToggleOutputDiff = $derived(outputDiffs.hasComparablePairs)
+  const outputDiffEnabled = $derived(
+    canToggleOutputDiff && (manualDiffOverride ?? outputDiffs.hasAutoDiff)
+  )
 
   type CompareCaseAttributeEntry = {
     readonly runID: string
@@ -816,12 +879,30 @@
                   <div class="detail-property__heading">
                     <span class="detail-property__key">output</span>
                   </div>
-                  <ValueCopyButton
-                    label="compared outputs"
-                    tooltip="Copy compared outputs"
-                    loadText={loadAllOutputsText}
-                    sourceKey={active}
-                  />
+                  <div class="output-header-actions">
+                    {#if canToggleOutputDiff}
+                      <button
+                        type="button"
+                        class="output-diff-toggle tooltip tooltip-left"
+                        class:output-diff-toggle--active={outputDiffEnabled}
+                        aria-pressed={outputDiffEnabled}
+                        data-tip={outputDiffEnabled
+                          ? 'Hide inline output diff'
+                          : 'Show inline output diff'}
+                        onclick={() => {
+                          manualDiffOverride = !outputDiffEnabled
+                        }}
+                      >
+                        Diff
+                      </button>
+                    {/if}
+                    <ValueCopyButton
+                      label="compared outputs"
+                      tooltip="Copy compared outputs"
+                      loadText={loadAllOutputsText}
+                      sourceKey={active}
+                    />
+                  </div>
                 </div>
                 <div class="stacked-outputs">
                   {#each outputEntries as item (item.runID)}
@@ -862,15 +943,42 @@
                       </div>
                       <div class="stacked-output-card__body">
                         {#each item.entry.outputs as outItem (outItem.id)}
+                          {@const diffResult =
+                            outputDiffEnabled && !item.isBase
+                              ? outputDiffs.byKey.get(
+                                  `${item.runID}\0${outItem.id}`
+                                )
+                              : undefined}
                           {#if outItem.qualifier}
                             <div class="text-xs text-subtle">
                               {outItem.qualifier}
                             </div>
                           {/if}
-                          <AttributeValueView
-                            value={outItem.value}
-                            path={`output-${item.runID}-${outItem.id}`}
-                          />
+                          {#if diffResult?.kind === 'identical'}
+                            <div class="eval-output-diff-note">
+                              Identical to base
+                            </div>
+                          {:else if diffResult?.kind === 'diff'}
+                            <EvalInlineDiff
+                              segments={diffResult.segments}
+                              mono={diffResult.isStructured}
+                              identity={`${encodeURIComponent(active.model.baseRun.id)}:${encodeURIComponent(item.runID)}:${encodeURIComponent(active.row.caseID)}:${encodeURIComponent(outItem.id)}`}
+                            />
+                          {:else}
+                            {#if diffResult?.kind === 'low-overlap'}
+                              <div class="eval-output-diff-note">
+                                Diff skipped: outputs differ completely
+                              </div>
+                            {:else if diffResult?.kind === 'too-large'}
+                              <div class="eval-output-diff-note">
+                                Diff skipped: output too large
+                              </div>
+                            {/if}
+                            <AttributeValueView
+                              value={outItem.value}
+                              path={`output-${item.runID}-${outItem.id}`}
+                            />
+                          {/if}
                         {/each}
                       </div>
                     </div>
@@ -1187,6 +1295,49 @@
 
   .detail-property__header > :global(.value-copy) {
     @apply ml-auto size-5 shrink-0 self-start;
+  }
+
+  .output-header-actions {
+    @apply ml-auto flex shrink-0 items-center gap-1 self-start;
+  }
+
+  .output-header-actions :global(.value-copy) {
+    @apply size-5 shrink-0;
+  }
+
+  .output-diff-toggle {
+    @apply inline-flex h-5 cursor-pointer items-center justify-center rounded-md border-0 bg-transparent px-1.5 font-sans text-xs font-normal;
+    color: var(--color-subtle);
+    transition:
+      background-color var(--motion-feedback-duration)
+        var(--motion-settle-easing),
+      color var(--motion-feedback-duration) var(--motion-settle-easing);
+  }
+
+  .output-diff-toggle:hover {
+    background-color: var(--item-hover-bg);
+    color: var(--color-base-content);
+  }
+
+  .output-diff-toggle--active,
+  .output-diff-toggle[aria-pressed='true'] {
+    background-color: var(--item-selected-bg);
+    color: var(--color-base-content);
+  }
+
+  .output-diff-toggle--active:hover,
+  .output-diff-toggle[aria-pressed='true']:hover {
+    background-color: var(--item-hover-bg);
+  }
+
+  .output-diff-toggle:focus-visible {
+    outline: var(--focus-ring-width) solid var(--focus-ring-color);
+    outline-offset: var(--focus-ring-offset);
+  }
+
+  .eval-output-diff-note {
+    @apply text-xs text-subtle;
+    line-height: 1.5;
   }
 
   .detail-property__heading {

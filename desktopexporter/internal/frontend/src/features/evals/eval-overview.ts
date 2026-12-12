@@ -997,7 +997,7 @@ export function formatOutcomeVerdict(outcome: {
 export type EvalOverviewXScaleMode = 'linear' | 'log'
 
 const PARETO_LOG_SPREAD_THRESHOLD = 5
-export const MAX_COMPARE_RUNS = 64
+export const MAX_COMPARE_RUNS = 6
 
 export function computePositiveMedian(
   values: readonly number[]
