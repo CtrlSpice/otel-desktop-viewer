@@ -20,8 +20,8 @@
   import { floatingTooltip } from '@/components/shared/utils/floating-tooltip'
 
   type Props = {
-    traceID: string
-    spanID?: string | null
+    traceId: string
+    spanId?: string | null
     variant: 'icon' | 'named'
     showLogs?: boolean
   }
@@ -30,12 +30,12 @@
     readonly key: string
   }
 
-  let { traceID, spanID = null, variant, showLogs = true }: Props = $props()
+  let { traceId, spanId = null, variant, showLogs = true }: Props = $props()
 
-  const normalizedTraceID = $derived(traceID.trim())
-  const normalizedSpanID = $derived(spanID?.trim() || null)
+  const normalizedTraceId = $derived(traceId.trim())
+  const normalizedSpanId = $derived(spanId?.trim() || null)
   const refKey = $derived(
-    telemetryCacheKey(normalizedTraceID, normalizedSpanID)
+    telemetryCacheKey(normalizedTraceId, normalizedSpanId)
   )
   let checked = $state<TelemetryChecked | null>(null)
   const reference = createRead<TelemetryCheckResult>()
@@ -43,13 +43,13 @@
     !reference.pending && checked?.key === refKey ? checked : null
   )
   const patch = $derived(
-    normalizedSpanID ? { [SPAN_PARAM]: normalizedSpanID } : undefined
+    normalizedSpanId ? { [SPAN_PARAM]: normalizedSpanId } : undefined
   )
   const traceOnlyHref = $derived(
-    normalizedTraceID ? itemHref('traces', normalizedTraceID) : undefined
+    normalizedTraceId ? itemHref('traces', normalizedTraceId) : undefined
   )
   const spanOrTraceHref = $derived(
-    normalizedTraceID ? itemHref('traces', normalizedTraceID, patch) : undefined
+    normalizedTraceId ? itemHref('traces', normalizedTraceId, patch) : undefined
   )
 
   const resolvedSpanName = $derived(
@@ -68,28 +68,28 @@
     resolvedSpanName ??
       (currentCheck?.traceSummary
         ? resolvedTraceName
-        : normalizedSpanID
+        : normalizedSpanId
           ? 'Open span'
           : 'Open trace')
   )
   const baseAriaLabel = $derived(
-    normalizedSpanID
-      ? `Open span ${normalizedSpanID} in trace ${normalizedTraceID}`
-      : `Open trace ${normalizedTraceID}`
+    normalizedSpanId
+      ? `Open span ${normalizedSpanId} in trace ${normalizedTraceId}`
+      : `Open trace ${normalizedTraceId}`
   )
   const linkAriaLabel = $derived(
     variant === 'named' && !baseAriaLabel.includes(resolvedName)
       ? `${resolvedName}: ${baseAriaLabel}`
       : baseAriaLabel
   )
-  const traceOnlyAriaLabel = $derived(`Open trace ${normalizedTraceID}`)
+  const traceOnlyAriaLabel = $derived(`Open trace ${normalizedTraceId}`)
   const spanMissingNamedAriaLabel = $derived(
     traceOnlyAriaLabel.includes(resolvedTraceName)
       ? traceOnlyAriaLabel
       : `${resolvedTraceName}: ${traceOnlyAriaLabel}`
   )
   const linkTooltip = $derived(
-    normalizedSpanID
+    normalizedSpanId
       ? currentCheck?.spanTiming
         ? `Open span · ${resolvedName}`
         : 'Open span in trace'
@@ -100,36 +100,36 @@
 
   const hasCorrelatedLogs = $derived(
     showLogs &&
-      Boolean(normalizedTraceID) &&
+      Boolean(normalizedTraceId) &&
       currentCheck !== null &&
       currentCheck.logCount > 0
   )
   const logsHref = $derived(
     hasCorrelatedLogs && currentCheck
       ? correlatedLogsHref(
-          normalizedTraceID,
-          normalizedSpanID,
+          normalizedTraceId,
+          normalizedSpanId,
           currentCheck.firstLogRef
         )
       : undefined
   )
   const logsAriaLabel = $derived.by(() => {
     const count = currentCheck?.logCount ?? 0
-    const scope = normalizedSpanID ? 'span' : 'trace'
+    const scope = normalizedSpanId ? 'span' : 'trace'
     const noun = count === 1 ? 'log' : 'logs'
-    return `Open ${count} ${scope} ${noun} for trace ${normalizedTraceID}`
+    return `Open ${count} ${scope} ${noun} for trace ${normalizedTraceId}`
   })
   const logsTooltip = $derived.by(() => {
     const count = currentCheck?.logCount ?? 0
-    const scope = normalizedSpanID ? 'span' : 'trace'
+    const scope = normalizedSpanId ? 'span' : 'trace'
     const noun = count === 1 ? 'log' : 'logs'
     return `Open ${count} ${scope} ${noun}`
   })
   const logIconSize = $derived(variant === 'icon' ? 14 : 13)
 
   $effect(() => {
-    const id = normalizedTraceID
-    const linkedSpanID = normalizedSpanID
+    const id = normalizedTraceId
+    const linkedSpanId = normalizedSpanId
     const key = refKey
     const includeLogs = showLogs
     checked = null
@@ -138,7 +138,7 @@
       return
     }
     void reference.load(
-      signal => resolveTelemetryInfo(id, linkedSpanID, signal, includeLogs),
+      signal => resolveTelemetryInfo(id, linkedSpanId, signal, includeLogs),
       result => {
         checked = { key, ...result }
       }
@@ -148,15 +148,15 @@
 
   function openTrace(
     event: MouseEvent,
-    selectSpan = Boolean(normalizedSpanID)
+    selectSpan = Boolean(normalizedSpanId)
   ) {
-    if (!normalizedTraceID || !isPlainLeftClick(event)) return
+    if (!normalizedTraceId || !isPlainLeftClick(event)) return
     event.preventDefault()
     event.stopPropagation()
     detailPanel.reveal()
     navigateToItem(
       'traces',
-      normalizedTraceID,
+      normalizedTraceId,
       'push',
       selectSpan ? patch : undefined
     )
@@ -171,7 +171,7 @@
   }
 </script>
 
-{#if normalizedTraceID}
+{#if normalizedTraceId}
   <span class="step-telemetry-links">
     {#if currentCheck?.traceMissing}
       {#if variant === 'icon'}
@@ -210,7 +210,7 @@
         <a
           class="step-trace-link step-trace-link--icon"
           href={traceOnlyHref}
-          aria-label={`Open trace ${normalizedTraceID} (span unavailable)`}
+          aria-label={`Open trace ${normalizedTraceId} (span unavailable)`}
           use:floatingTooltip={`Open trace · ${resolvedTraceName} (span unavailable)`}
           onclick={event => openTrace(event, false)}
         >
@@ -251,7 +251,7 @@
         href={spanOrTraceHref}
         aria-label={linkAriaLabel}
         use:floatingTooltip={linkTooltip}
-        onclick={event => openTrace(event, Boolean(normalizedSpanID))}
+        onclick={event => openTrace(event, Boolean(normalizedSpanId))}
       >
         <HugeiconsIcon
           icon={BarChartHorizontalIcon}
@@ -266,7 +266,7 @@
         href={spanOrTraceHref}
         aria-label={linkAriaLabel}
         use:floatingTooltip={linkTooltip}
-        onclick={event => openTrace(event, Boolean(normalizedSpanID))}
+        onclick={event => openTrace(event, Boolean(normalizedSpanId))}
       >
         <HugeiconsIcon
           icon={BarChartHorizontalIcon}

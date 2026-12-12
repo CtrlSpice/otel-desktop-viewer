@@ -52,7 +52,7 @@ vi.mock('@/services/telemetry-service', async importOriginal => {
 })
 
 const defaultTraceSummary: TraceSummary = {
-  traceID: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+  traceId: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
   hasRootSpan: true,
   rootSpan: { name: 'GET /eval', serviceName: 'api' },
   startTime: 1_700_000_000_000_000_000n,
@@ -62,8 +62,8 @@ const defaultTraceSummary: TraceSummary = {
 }
 
 const defaultSpanTiming: SpanTiming = {
-  traceID: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
-  spanID: '2222222222222222',
+  traceId: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+  spanId: '2222222222222222',
   name: 'agent.run',
   serviceName: 'api',
   startTime: 1_700_000_000_000_000_000n,
@@ -91,8 +91,8 @@ function makeGrade(overrides: Partial<EvalGrade> = {}): EvalGrade {
     passed: true,
     score: 1,
     explanation: 'Correctly identified pool exhaustion.',
-    traceID: null,
-    spanID: null,
+    traceId: null,
+    spanId: null,
     observedTimestamp: null,
     extras: null,
     ...overrides,
@@ -120,8 +120,8 @@ function makeStep(overrides: Partial<EvalStep> = {}): EvalStep {
     totalTokens: null,
     cost: null,
     costCurrency: null,
-    traceID: null,
-    spanID: null,
+    traceId: null,
+    spanId: null,
     extras: null,
     ...overrides,
   }
@@ -147,8 +147,8 @@ function makeResult(overrides: Partial<EvalResult> = {}): EvalResult {
     totalTokens: 1_200n,
     cost: 0.024,
     costCurrency: 'USD',
-    traceID: '11111111111111111111111111111111',
-    spanID: '2222222222222222',
+    traceId: '11111111111111111111111111111111',
+    spanId: '2222222222222222',
     extras: null,
     toolCallCount: 1,
     hasToolError: false,
@@ -210,8 +210,8 @@ function makeRun(
     toolCallCount: 1,
     hasToolError: false,
     primaryMetric: { name: 'reward', meanScore: 1 },
-    traceID: null,
-    spanID: null,
+    traceId: null,
+    spanId: null,
     config: null,
     metadata: null,
     graders: ['reward'],
@@ -228,7 +228,7 @@ describe('EvalCompareDetails', () => {
         results: [
           makeResult({
             id: 'res-base',
-            traceID: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+            traceId: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
             steps: [makeStep({ id: 's-base', name: 'read_metrics' })],
           }),
         ],
@@ -254,7 +254,7 @@ describe('EvalCompareDetails', () => {
               outputTokens: 450n,
               totalTokens: 1_650n,
               cost: 0.039,
-              traceID: 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb',
+              traceId: 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb',
               grades: [
                 makeGrade({
                   id: 'g-t1',
@@ -635,8 +635,8 @@ describe('EvalCompareDetails', () => {
           results: [
             makeResult({
               id: 'res-base',
-              traceID: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
-              spanID: '2222222222222222',
+              traceId: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+              spanId: '2222222222222222',
               steps: [makeStep({ id: 's-b', name: 'read_metrics' })],
             }),
           ],
@@ -653,8 +653,8 @@ describe('EvalCompareDetails', () => {
           results: [
             makeResult({
               id: 'res-target',
-              traceID: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
-              spanID: '2222222222222222',
+              traceId: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+              spanId: '2222222222222222',
               steps: [makeStep({ id: 's-t', name: 'query_logs' })],
             }),
           ],
@@ -819,20 +819,20 @@ describe('EvalCompareDetails', () => {
         makeCase({
           results: [
             makeResult({
-              traceID: null,
+              traceId: null,
               steps: [makeStep({ id: 's-ok', hasError: false })],
             }),
           ],
         }),
       ],
-      { traceID: 'dddddddddddddddddddddddddddddddd' }
+      { traceId: 'dddddddddddddddddddddddddddddddd' }
     )
     const targetRun = makeRun('run-target', 'claude-sonnet', [
       makeCase({
         results: [
           makeResult({
             id: 'r-t',
-            traceID: 'eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee',
+            traceId: 'eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee',
             steps: [makeStep({ id: 's-ok-2', hasError: false })],
           }),
         ],
@@ -884,7 +884,7 @@ describe('EvalCompareDetails', () => {
               id: 'res-base',
               hasError: true,
               errorMessage: 'base timeout',
-              traceID: null,
+              traceId: null,
               steps: [makeStep({ id: 's-b', name: 'base_step' })],
             }),
           ],
@@ -892,7 +892,7 @@ describe('EvalCompareDetails', () => {
       ],
       {
         model: 'anthropic-claude-4.6-sonnet',
-        traceID: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+        traceId: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
       }
     )
     const targetRun = makeRun(
@@ -907,7 +907,7 @@ describe('EvalCompareDetails', () => {
               id: 'res-cand',
               hasError: true,
               errorMessage: 'target timeout',
-              traceID: 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb',
+              traceId: 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb',
               steps: [makeStep({ id: 's-t', name: 'target_step' })],
             }),
           ],
@@ -925,7 +925,7 @@ describe('EvalCompareDetails', () => {
           results: [
             makeResult({
               id: 'res-same',
-              traceID: 'cccccccccccccccccccccccccccccccc',
+              traceId: 'cccccccccccccccccccccccccccccccc',
               steps: [],
             }),
           ],
@@ -1557,8 +1557,8 @@ describe('EvalCompareDetails', () => {
                     outputTokens: 100n,
                     totalTokens: 500n,
                     cost: 0.01,
-                    traceID: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
-                    spanID: '1111111111111111',
+                    traceId: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+                    spanId: '1111111111111111',
                   }),
                   makeStep({
                     id: 'b-s2',
@@ -1614,8 +1614,8 @@ describe('EvalCompareDetails', () => {
                     outputTokens: 200n,
                     totalTokens: 800n,
                     cost: 0.02,
-                    traceID: 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb',
-                    spanID: '2222222222222222',
+                    traceId: 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb',
+                    spanId: '2222222222222222',
                   }),
                   makeStep({
                     id: 't-s2',
@@ -1683,7 +1683,7 @@ describe('EvalCompareDetails', () => {
         name: 'step',
       })
       expect(stepGroup).toHaveTextContent('reason')
-      // Differing traceID/spanID pairs prevent collapsing identical tool/model names into one shared step row.
+      // Differing traceId/spanId pairs prevent collapsing identical tool/model names into one shared step row.
       expect(within(stepGroup).getByText('· base')).toBeVisible()
       const baseStepLink = within(stepGroup).getByRole('link', {
         name: /Open span 1111111111111111 in trace aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa$/,
@@ -1792,13 +1792,13 @@ describe('EvalCompareDetails', () => {
     getSpanTimings.mockResolvedValue([
       {
         ...defaultSpanTiming,
-        traceID: sharedTrace,
-        spanID: sharedSpan,
+        traceId: sharedTrace,
+        spanId: sharedSpan,
       },
     ])
     getTraceSummary.mockResolvedValue({
       ...defaultTraceSummary,
-      traceID: sharedTrace,
+      traceId: sharedTrace,
     })
 
     const baseRun = makeRun('run-base', 'gpt-5', [
@@ -1812,8 +1812,8 @@ describe('EvalCompareDetails', () => {
                 ordinal: 0,
                 kind: 'tool',
                 name: 'bash_command',
-                traceID: sharedTrace,
-                spanID: sharedSpan,
+                traceId: sharedTrace,
+                spanId: sharedSpan,
               }),
             ],
           }),
@@ -1831,8 +1831,8 @@ describe('EvalCompareDetails', () => {
                 ordinal: 0,
                 kind: 'tool',
                 name: 'bash_command',
-                traceID: sharedTrace,
-                spanID: sharedSpan,
+                traceId: sharedTrace,
+                spanId: sharedSpan,
               }),
             ],
           }),
@@ -1918,9 +1918,9 @@ describe('EvalCompareDetails', () => {
       eventName: '',
     }
     getSpanTimings.mockResolvedValue([defaultSpanTiming])
-    getSpanLogs.mockImplementation(async (traceID: string, spanID: string) =>
-      traceID === 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa' &&
-      spanID === '2222222222222222'
+    getSpanLogs.mockImplementation(async (traceId: string, spanId: string) =>
+      traceId === 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa' &&
+      spanId === '2222222222222222'
         ? [gradeLog]
         : []
     )
@@ -1935,8 +1935,8 @@ describe('EvalCompareDetails', () => {
               makeGrade({
                 id: 'g-linked',
                 name: 'reward',
-                traceID: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
-                spanID: '2222222222222222',
+                traceId: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+                spanId: '2222222222222222',
               }),
             ],
           }),
@@ -1952,8 +1952,8 @@ describe('EvalCompareDetails', () => {
               makeGrade({
                 id: 'g-orphan',
                 name: 'reward',
-                traceID: null,
-                spanID: 'orphan-grade-span',
+                traceId: null,
+                spanId: 'orphan-grade-span',
               }),
             ],
           }),
@@ -1992,7 +1992,7 @@ describe('EvalCompareDetails', () => {
     )
     expect(logIconUrl.pathname).toBe('/logs/log-grade-1')
     expect(logIconUrl.searchParams.get('q')).toBe(
-      'traceID = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" AND spanID = "2222222222222222"'
+      'traceId = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" AND spanId = "2222222222222222"'
     )
     expect(screen.queryByTitle('orphan-grade-span')).toBeNull()
     view.unmount()
@@ -2011,8 +2011,8 @@ describe('EvalCompareDetails', () => {
               makeGrade({
                 id: 'g-missing',
                 name: 'reward',
-                traceID: 'ffffffffffffffffffffffffffffffff',
-                spanID: '9999999999999999',
+                traceId: 'ffffffffffffffffffffffffffffffff',
+                spanId: '9999999999999999',
               }),
             ],
           }),

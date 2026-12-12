@@ -45,8 +45,8 @@ export const edge = (spanCount = 1, target = worker): ServiceConnection => ({
   errorSpanCount: 0,
 })
 export const evidence = (name: string, digit = '2'): ServiceConnectionSpan => ({
-  traceID: '1'.repeat(32),
-  spanID: digit.repeat(16),
+  traceId: '1'.repeat(32),
+  spanId: digit.repeat(16),
   name,
   startTime: '1000000000',
   endTime: '1000000100',

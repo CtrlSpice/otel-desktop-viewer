@@ -451,7 +451,7 @@ describe('request parameters', () => {
     [
       'getTraceLogSummaries',
       () => telemetryAPI.getTraceLogSummaries('abc'),
-      { traceID: 'abc' },
+      { traceId: 'abc' },
     ],
     [
       'deleteMetric',
@@ -656,10 +656,10 @@ describe('request parameters', () => {
     }
   )
 
-  it('getTraceView sends its traceID by name', async () => {
+  it('getTraceView sends its traceId by name', async () => {
     const sent = captureRequest()
     await telemetryAPI.getTraceView('abc123').catch(() => {})
-    expect(sent().params).toEqual({ traceID: 'abc123' })
+    expect(sent().params).toEqual({ traceId: 'abc123' })
   })
 
   it('omits query entirely when no query tree is supplied', async () => {

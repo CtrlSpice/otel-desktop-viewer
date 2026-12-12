@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { ancestorIdsOf, keyboardAnchorSpanID } from './waterfall-reveal'
+import { ancestorIdsOf, keyboardAnchorSpanId } from './waterfall-reveal'
 
 describe('ancestorIdsOf', () => {
   it('returns ancestors from immediate parent to root', () => {
@@ -21,7 +21,7 @@ describe('ancestorIdsOf', () => {
 })
 
 describe('ancestorIdsOf with parent cycles', () => {
-  // parentSpanID is reported data, not verified structure. A salvaged trace
+  // parentSpanId is reported data, not verified structure. A salvaged trace
   // can put two spans in each other's ancestry; the walk must terminate and
   // return the chain up to the first repeat, not hang the main thread.
   it('terminates on a two-span cycle and reports the single honest step', () => {
@@ -58,7 +58,7 @@ describe('ancestorIdsOf with parent cycles', () => {
   })
 })
 
-describe('keyboardAnchorSpanID', () => {
+describe('keyboardAnchorSpanId', () => {
   const parentOf = new Map<string, string | null>([
     ['d', 'c'],
     ['c', 'b'],
@@ -67,22 +67,22 @@ describe('keyboardAnchorSpanID', () => {
   ])
 
   it('uses the first visible span before a span is selected', () => {
-    expect(keyboardAnchorSpanID(null, ['a', 'b', 'c', 'd'], parentOf)).toBe('a')
+    expect(keyboardAnchorSpanId(null, ['a', 'b', 'c', 'd'], parentOf)).toBe('a')
   })
 
   it('uses the selected span when it is visible', () => {
-    expect(keyboardAnchorSpanID('c', ['a', 'b', 'c', 'd'], parentOf)).toBe('c')
+    expect(keyboardAnchorSpanId('c', ['a', 'b', 'c', 'd'], parentOf)).toBe('c')
   })
 
   it('uses the nearest visible ancestor of a hidden selection', () => {
-    expect(keyboardAnchorSpanID('d', ['a', 'b'], parentOf)).toBe('b')
+    expect(keyboardAnchorSpanId('d', ['a', 'b'], parentOf)).toBe('b')
   })
 
   it('falls back to the first visible span for an unknown selection', () => {
-    expect(keyboardAnchorSpanID('unknown', ['a', 'b'], parentOf)).toBe('a')
+    expect(keyboardAnchorSpanId('unknown', ['a', 'b'], parentOf)).toBe('a')
   })
 
   it('returns null when no spans are visible', () => {
-    expect(keyboardAnchorSpanID('d', [], parentOf)).toBeNull()
+    expect(keyboardAnchorSpanId('d', [], parentOf)).toBeNull()
   })
 })

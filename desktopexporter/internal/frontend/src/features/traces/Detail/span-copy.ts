@@ -1,10 +1,10 @@
 import type { SpanData } from '@/types/api-types'
 import { readOTLPURL } from '@/services/files/export-service'
 
-type SpanIdentity = Pick<SpanData, 'traceID' | 'spanID'>
+type SpanIdentity = Pick<SpanData, 'traceId' | 'spanId'>
 
 export function spanExportURL(span: SpanIdentity): string {
-  return `/export/traces/${encodeURIComponent(span.traceID)}?spanId=${encodeURIComponent(span.spanID)}`
+  return `/export/traces/${encodeURIComponent(span.traceId)}?spanId=${encodeURIComponent(span.spanId)}`
 }
 
 /** Read the same complete OTLP text as Download, without parsing numeric values

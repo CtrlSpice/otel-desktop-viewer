@@ -1169,7 +1169,7 @@
     const first = compareTraceItems[0]!.ref
     return compareTraceItems.every(
       item =>
-        item.ref.traceID === first.traceID && item.ref.spanID === first.spanID
+        item.ref.traceId === first.traceId && item.ref.spanId === first.spanId
     )
       ? first
       : null
@@ -1373,8 +1373,8 @@
                       <span class="ml-auto shrink-0">
                         <StepTraceLink
                           variant="named"
-                          traceID={compareSharedTrace.traceID}
-                          spanID={compareSharedTrace.spanID}
+                          traceId={compareSharedTrace.traceId}
+                          spanId={compareSharedTrace.spanId}
                         />
                       </span>
                     {/if}
@@ -1455,8 +1455,8 @@
                               <span class="ml-auto shrink-0">
                                 <StepTraceLink
                                   variant="named"
-                                  traceID={stepTrace.traceID}
-                                  spanID={stepTrace.spanID}
+                                  traceId={stepTrace.traceId}
+                                  spanId={stepTrace.spanId}
                                 />
                               </span>
                             {/if}
@@ -1670,8 +1670,8 @@
                     <span class="ml-auto shrink-0">
                       <StepTraceLink
                         variant="named"
-                        traceID={stepTraceRef.traceID}
-                        spanID={stepTraceRef.spanID}
+                        traceId={stepTraceRef.traceId}
+                        spanId={stepTraceRef.spanId}
                       />
                     </span>
                   {/if}

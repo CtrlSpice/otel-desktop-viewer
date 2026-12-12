@@ -325,8 +325,8 @@ func TestMetricSuite(t *testing.T) {
 		assert.Equal(t, "Double", ex["valueType"], "exemplar value type")
 		assert.Equal(t, 1000.0, ex["doubleValue"], "exemplar double value")
 		assert.Nil(t, ex["intValue"], "a double exemplar has no integer arm")
-		assert.NotEmpty(t, ex["traceID"], "exemplar traceID")
-		assert.NotEmpty(t, ex["spanID"], "exemplar spanID")
+		assert.NotEmpty(t, ex["traceId"], "exemplar traceId")
+		assert.NotEmpty(t, ex["spanId"], "exemplar spanId")
 	})
 
 	t.Run("QueryByServiceName", func(t *testing.T) {

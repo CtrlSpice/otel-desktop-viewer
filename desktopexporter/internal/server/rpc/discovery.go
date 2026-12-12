@@ -340,7 +340,7 @@ func discoveryPlanFor(options discoveryOptions, native bool) (*discoveryPlan, er
 	case "connection-spans":
 		statement = builder.ServiceConnectionSpans(query, *options.TargetIdentity)
 		search = "json_extract_string(entry, '$.name')"
-		order = "json_extract_string(entry, '$.startTime')::ubigint, json_extract_string(entry, '$.traceID'), json_extract_string(entry, '$.spanID')"
+		order = "json_extract_string(entry, '$.startTime')::ubigint, json_extract_string(entry, '$.traceId'), json_extract_string(entry, '$.spanId')"
 	case "services":
 		statement = builder.Services(query)
 		search = "concat(json_extract_string(entry, '$.serviceNamespace'), ' ', json_extract_string(entry, '$.serviceName'))"
@@ -395,7 +395,7 @@ func discoveryPlanFor(options discoveryOptions, native bool) (*discoveryPlan, er
 			order = "entry.source.serviceIdentity,entry.target.serviceIdentity"
 		case "connection-spans":
 			search = "entry.name"
-			order = "entry.startTime,entry.traceID,entry.spanID"
+			order = "entry.startTime,entry.traceId,entry.spanId"
 		case "keys":
 			search = "entry.key"
 			order = "entry.key,entry.kind"

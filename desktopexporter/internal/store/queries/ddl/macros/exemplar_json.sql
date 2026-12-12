@@ -10,8 +10,8 @@ create or replace macro exemplar_json(e, attributes) as (
 			end,
 			'doubleValue', double_wire_json(e.double_value),
 			'intValue', e.int_value::varchar,
-			'traceID', trace_id_wire(e.trace_id),
-			'spanID', span_id_wire(e.span_id),
+			'traceId', trace_id_wire(e.trace_id),
+			'spanId', span_id_wire(e.span_id),
 			'filteredAttributes', attributes
 		)
 	)

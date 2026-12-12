@@ -18,8 +18,8 @@ Client commands connect to a running viewer via `--endpoint` (default `http://lo
 | --- | --- |
 | `stats` | Show stored record counts, storage usage, latest timestamps, and rejections. |
 | `services` | List services and telemetry counts (`services connections <service-identity>` shows parent-child edges). |
-| `traces`, `logs`, `metrics` | Search stored summaries (default last hour from `now`, 25 rows). Supports `--anchor latest`, `--all-time`, `--start`, `--end`, `--service`, `--limit`, and `--json`. |
-| `trace`, `span`, `log`, `metric` | Inspect one record by ID or ref (`metric` also supports `--series`, `--view`, and `--aggregate`). |
+| `traces`, `logs`, `metrics` | Search stored summaries (default last hour from `now`, 25 rows). Supports `--anchor latest`, `--all-time`, `--start`, `--end`, `--service`, `--limit`, and `--json`, plus `--status-code` and `--min-duration` on `traces`, `--severity` and `--body` on `logs`, and `--name` on `metrics`. |
+| `trace`, `span`, `log`, `metric` | Inspect one record by ID or ref (`metric` accepts a metric name or `metricRef` and also supports `--series`, `--view`, `--aggregate`, `--where`, `--by`, `--quantiles`, `--buckets`, and `--all-time`). |
 | `attributes keys`, `attributes values <key>` | List distinct attribute keys and types, or count typed values for one key. |
 | `query <sql>` | Run a read-only DuckDB SQL query against stored telemetry tables. |
 | `export <signal> <id>` | Write one complete stored `trace`, `log`, or `metric` as OTLP JSON to stdout. |
@@ -39,7 +39,7 @@ For agent workflows and SQL examples, see the [Agent guide](../skills/otel-deskt
 | `--grpc <port>` | `4317` | OTLP gRPC receiver port. |
 | `--open-browser=<bool>` | `true` | Open the web UI after startup. `--open-browser=false` leaves it available without opening a browser. |
 
-Application exporters use the OTLP addresses; see [SDK configuration](sdk-configuration.md).
+Application exporters use the OTLP addresses. See [SDK configuration](sdk-configuration.md).
 Client commands use `--endpoint` with the viewer HTTP address.
 
 ## Choose storage and retention
@@ -47,7 +47,7 @@ Client commands use `--endpoint` with the viewer HTTP address.
 | Option | Default | Behaviour |
 | --- | --- | --- |
 | `--db <path>` | Omitted | Open a specific DuckDB file outside managed sessions. Without this option, the viewer persists managed sessions in your OS app-data directory (starting with `current.duckdb`). |
-| `--db-max-size <size>` | `2GB` | Set the size threshold for automatic deletion of the oldest telemetry; `0` disables automatic deletion. |
+| `--db-max-size <size>` | `2GB` | Set the size threshold for automatic deletion of the oldest telemetry, or `0` to disable automatic deletion. |
 | `--db-max-memory <size>` | 25% of host RAM (`1GB` to `8GB`) | Cap DuckDB working memory for queries and ingestion, minimum `128MB` (falls back to `2GB` if host RAM cannot be queried). |
 
 To save telemetry with a custom threshold:
@@ -61,7 +61,7 @@ working directory. See [Database upgrades](database-upgrades.md) before opening
 the file with a different viewer version.
 
 Sizes accept non-negative whole numbers with optional, case-insensitive `B`,
-`KB`, `MB`, `GB` or `TB` suffixes. Units use powers of 1024; a bare number means bytes.
+`KB`, `MB`, `GB` or `TB` suffixes. Units use powers of 1024, and a bare number means bytes.
 
 With a nonzero threshold, the viewer checks store size every 30 seconds. Usage can
 exceed the threshold. The `--db-max-size` measurement covers telemetry storage on
@@ -86,7 +86,7 @@ In another terminal, start the viewer to observe:
 otel-desktop-viewer --self-telemetry-endpoint http://localhost:4327
 ```
 
-The monitoring UI is at `http://localhost:8001`; the observed viewer's UI is at
+The monitoring UI is at `http://localhost:8001`, and the observed viewer's UI is at
 `http://localhost:8000`. Stop the observed viewer and wait for it to exit before
 stopping the monitoring viewer.
 

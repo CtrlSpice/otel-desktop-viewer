@@ -60,7 +60,7 @@ selects the viewer HTTP address. JSON is the only file export format.
 The HTTP routes are:
 
 ```text
-GET /export/traces/{traceID}
+GET /export/traces/{traceId}
 GET /export/logs/{logRef}
 GET /export/metrics/{metricRef}
 ```
@@ -105,7 +105,7 @@ with either selector; membership is still checked.
 ### HTTP responses
 
 Downloads use `application/json`, `Cache-Control: no-store` and attachment names
-`trace-{traceID}.json`, `log-{logRef}.json` or `metric-{metricRef}.json`.
+`trace-{traceId}.json`, `log-{logRef}.json` or `metric-{metricRef}.json`.
 Selected downloads append selector names and normalized IDs. HEAD and byte
 ranges describe the requested representation. `?format=json` is accepted.
 

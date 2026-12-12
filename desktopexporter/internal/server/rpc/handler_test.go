@@ -151,7 +151,7 @@ func TestSearchHandlersAcceptNullableBoundsPositionallyAndByName(t *testing.T) {
 			var got []map[string]any
 			require.NoError(t, json.Unmarshal(raw, &got))
 			require.Len(t, got, 1)
-			require.Equal(t, testTraceIDHex, got[0]["traceID"])
+			require.Equal(t, testTraceIDHex, got[0]["traceId"])
 		}},
 		{"searchLogSummaries", func(t *testing.T, raw json.RawMessage) {
 			var got []map[string]any

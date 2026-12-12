@@ -1557,8 +1557,8 @@
                     <span class="ml-1 inline-flex shrink-0 items-center">
                       <StepTraceLink
                         variant="icon"
-                        traceID={row.traceRef.traceID}
-                        spanID={row.traceRef.spanID}
+                        traceId={row.traceRef.traceId}
+                        spanId={row.traceRef.spanId}
                       />
                     </span>
                   {/if}

@@ -205,7 +205,7 @@
   })
   function cardID(card: ServiceTelemetryCard) {
     return card.signal === 'traces'
-      ? card.trace.traceID
+      ? card.trace.traceId
       : card.signal === 'logs'
         ? card.log.logRef
         : card.metric.metricRef
@@ -302,9 +302,9 @@
               trace={card.trace}
               href={itemHref(
                 'traces',
-                card.trace.traceID,
+                card.trace.traceId,
                 {
-                  span: card.trace.matchedSpans?.[0]?.spanID,
+                  span: card.trace.matchedSpans?.[0]?.spanId,
                 },
                 active.query
               )}

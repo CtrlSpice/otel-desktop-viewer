@@ -46,8 +46,8 @@ function makeGrade(overrides: Partial<EvalGrade> = {}): EvalGrade {
     passed: true,
     score: 1,
     explanation: 'Matched expected root cause.',
-    traceID: null,
-    spanID: null,
+    traceId: null,
+    spanId: null,
     observedTimestamp: null,
     extras: null,
     ...overrides,
@@ -75,8 +75,8 @@ function makeStep(overrides: Partial<EvalStep> = {}): EvalStep {
     totalTokens: null,
     cost: null,
     costCurrency: null,
-    traceID: null,
-    spanID: null,
+    traceId: null,
+    spanId: null,
     extras: null,
     ...overrides,
   }
@@ -102,8 +102,8 @@ function makeResult(overrides: Partial<EvalResult> = {}): EvalResult {
     totalTokens: 1_400n,
     cost: 0.0042,
     costCurrency: 'USD',
-    traceID: '231d601694b04e819a2f44b1c08a0943',
-    spanID: null,
+    traceId: '231d601694b04e819a2f44b1c08a0943',
+    spanId: null,
     extras: null,
     toolCallCount: 2,
     hasToolError: false,
@@ -160,8 +160,8 @@ function makeRun(overrides: Partial<EvalRunDetail> = {}): EvalRunDetail {
     toolCallCount: 3,
     hasToolError: false,
     primaryMetric: { name: 'reward', meanScore: 1 },
-    traceID: null,
-    spanID: null,
+    traceId: null,
+    spanId: null,
     config: null,
     metadata: null,
     graders: ['reward', 'policy_citation'],
@@ -349,7 +349,7 @@ describe('eval-compare pure comparison helpers', () => {
               duration: 1_840_000_000n,
               totalTokens: 2_100n,
               cost: 0.0089,
-              traceID: '8f4a19b2e0714c339b85021a7d1e4012',
+              traceId: '8f4a19b2e0714c339b85021a7d1e4012',
               toolCallCount: 4,
               grades: [
                 makeGrade({
@@ -421,7 +421,7 @@ describe('eval-compare pure comparison helpers', () => {
     expect(targetEntry.errorMessages).toEqual([
       'Agent exceeded max_turns limit',
     ])
-    expect(targetEntry.traceID).toBe('8f4a19b2e0714c339b85021a7d1e4012')
+    expect(targetEntry.traceId).toBe('8f4a19b2e0714c339b85021a7d1e4012')
 
     const sorted = sortCompareRows(model.rows, baseRun.id, defaultCompareSort())
     expect(sorted.map(r => r.caseID)).toEqual(['case-refund', 'case-ship'])
@@ -442,7 +442,7 @@ describe('eval-compare pure comparison helpers', () => {
 
   it('computes 6-column comparison cells, real column counts, visible totals, and Depth 1/2 EvalDetails selection without experiment trace fallback', () => {
     const baseRun = makeRun({
-      traceID: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+      traceId: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
       cases: [
         makeCase({
           id: 'c-1',
@@ -459,7 +459,7 @@ describe('eval-compare pure comparison helpers', () => {
             makeResult({
               id: 'r-b-1',
               caseID: 'c-1',
-              traceID: null,
+              traceId: null,
               duration: 1_000_000_000n,
               totalTokens: 1_000n,
               cost: 0.02,
@@ -486,7 +486,7 @@ describe('eval-compare pure comparison helpers', () => {
             makeResult({
               id: 'r-b-2',
               caseID: 'c-2',
-              traceID: 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb',
+              traceId: 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb',
               duration: 2_000_000_000n,
               totalTokens: 2_000n,
               cost: 0.04,
@@ -513,7 +513,7 @@ describe('eval-compare pure comparison helpers', () => {
             makeResult({
               id: 'r-t-1',
               caseID: 'c-1',
-              traceID: null,
+              traceId: null,
               duration: 1_500_000_000n,
               totalTokens: 1_500n,
               cost: 0.03,
@@ -540,7 +540,7 @@ describe('eval-compare pure comparison helpers', () => {
             makeResult({
               id: 'r-t-2',
               caseID: 'c-2',
-              traceID: null,
+              traceId: null,
               duration: 2_000_000_000n,
               totalTokens: 2_000n,
               cost: 0.04,
@@ -556,9 +556,9 @@ describe('eval-compare pure comparison helpers', () => {
 
     const model = buildEvalComparison(baseRun, [targetRun])
 
-    // Result-level traceID stays null instead of silently inheriting baseRun.traceID.
-    expect(model.rows[0].entriesByRunID.get('run-base')?.traceID).toBeNull()
-    expect(model.rows[1].entriesByRunID.get('run-base')?.traceID).toBe(
+    // Result-level traceId stays null instead of silently inheriting baseRun.traceId.
+    expect(model.rows[0].entriesByRunID.get('run-base')?.traceId).toBeNull()
+    expect(model.rows[1].entriesByRunID.get('run-base')?.traceId).toBe(
       'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb'
     )
 
@@ -601,16 +601,16 @@ describe('eval-compare pure comparison helpers', () => {
     // Depth 1 and Depth 2 rows resolve to EvalDetails selections and expose strictly step-owned traceRefs.
     const linkedTargetRun: EvalRunDetail = {
       ...targetRun,
-      traceID: 'dddddddddddddddddddddddddddddddd',
-      spanID: '4444444444444444',
+      traceId: 'dddddddddddddddddddddddddddddddd',
+      spanId: '4444444444444444',
       cases: [
         {
           ...targetRun.cases[0]!,
           results: [
             {
               ...targetRun.cases[0]!.results[0]!,
-              traceID: 'eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee',
-              spanID: '5555555555555555',
+              traceId: 'eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee',
+              spanId: '5555555555555555',
               steps: [
                 targetRun.cases[0]!.results[0]!.steps[0]!,
                 makeStep({
@@ -618,8 +618,8 @@ describe('eval-compare pure comparison helpers', () => {
                   ordinal: 1,
                   kind: 'tool',
                   name: 'read_trace',
-                  traceID: 'ffffffffffffffffffffffffffffffff',
-                  spanID: '6666666666666666',
+                  traceId: 'ffffffffffffffffffffffffffffffff',
+                  spanId: '6666666666666666',
                 }),
               ],
             },
@@ -639,8 +639,8 @@ describe('eval-compare pure comparison helpers', () => {
     expect(treeRows.find(r => r.id === 'case:c-1')?.traceRef).toBeNull()
     expect(treeRows.find(r => r.id === 'run:c-1:run-target')?.traceRef).toEqual(
       {
-        traceID: 'eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee',
-        spanID: '5555555555555555',
+        traceId: 'eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee',
+        spanId: '5555555555555555',
       }
     )
     expect(
@@ -652,8 +652,8 @@ describe('eval-compare pure comparison helpers', () => {
         r => r.id === 'run:c-1:run-target:res:r-t-1:step:s-t-linked'
       )?.traceRef
     ).toEqual({
-      traceID: 'ffffffffffffffffffffffffffffffff',
-      spanID: '6666666666666666',
+      traceId: 'ffffffffffffffffffffffffffffffff',
+      spanId: '6666666666666666',
     })
 
     const depth1Sel = resolveCompareSelection(model, 'run:c-1:run-target')
@@ -1632,7 +1632,7 @@ describe('eval-compare pure comparison helpers', () => {
     ).toEqual(['c-mixed-pass', 'c-worst', 'c-best'])
   })
 
-  it('pairs result (traceID, spanID) atomically without orphan or cross-result mixing and folds healthy streaks without child dots', () => {
+  it('pairs result (traceId, spanId) atomically without orphan or cross-result mixing and folds healthy streaks without child dots', () => {
     const healthyTurn = (idx: number): EvalStep[] => [
       makeStep({
         id: `hs-m-${idx}`,
@@ -1662,22 +1662,22 @@ describe('eval-compare pure comparison helpers', () => {
             makeResult({
               id: 'res-orphan',
               caseID: 'case-atomic',
-              traceID: null,
-              spanID: 'orphan-span-from-r0',
+              traceId: null,
+              spanId: 'orphan-span-from-r0',
               steps: [],
             }),
             makeResult({
               id: 'res-first-valid',
               caseID: 'case-atomic',
-              traceID: '11111111111111111111111111111111',
-              spanID: null,
+              traceId: '11111111111111111111111111111111',
+              spanId: null,
               steps: [],
             }),
             makeResult({
               id: 'res-second-valid',
               caseID: 'case-atomic',
-              traceID: '22222222222222222222222222222222',
-              spanID: 'span-from-r2',
+              traceId: '22222222222222222222222222222222',
+              spanId: 'span-from-r2',
               steps: [],
             }),
           ],
@@ -1689,8 +1689,8 @@ describe('eval-compare pure comparison helpers', () => {
             makeResult({
               id: 'res-orphan-only',
               caseID: 'case-orphan-only',
-              traceID: null,
-              spanID: 'orphan-only-span',
+              traceId: null,
+              spanId: 'orphan-only-span',
               duration: 786_000_000_000n,
               steps: [...healthyTurn(0), ...healthyTurn(1)],
             }),
@@ -1709,8 +1709,8 @@ describe('eval-compare pure comparison helpers', () => {
             makeResult({
               id: 'res-t-1',
               caseID: 'case-atomic',
-              traceID: '33333333333333333333333333333333',
-              spanID: 'span-from-target',
+              traceId: '33333333333333333333333333333333',
+              spanId: 'span-from-target',
               steps: [],
             }),
           ],
@@ -1722,8 +1722,8 @@ describe('eval-compare pure comparison helpers', () => {
             makeResult({
               id: 'res-t-2',
               caseID: 'case-orphan-only',
-              traceID: null,
-              spanID: null,
+              traceId: null,
+              spanId: null,
               steps: [makeStep({ id: 't-step', hasError: true })],
             }),
           ],
@@ -1733,31 +1733,31 @@ describe('eval-compare pure comparison helpers', () => {
 
     const model = buildEvalComparison(baseRun, [targetRun])
     const atomicBase = model.rows[0]!.entriesByRunID.get('run-base')!
-    // Never grabs orphan span from res 0 or span from res 2 when res 1 owns the first valid traceID.
-    expect(atomicBase.traceID).toBe('11111111111111111111111111111111')
-    expect(atomicBase.spanID).toBeNull()
+    // Never grabs orphan span from res 0 or span from res 2 when res 1 owns the first valid traceId.
+    expect(atomicBase.traceId).toBe('11111111111111111111111111111111')
+    expect(atomicBase.spanId).toBeNull()
     expect(atomicBase.traceRefs).toEqual([
       {
         resultID: 'res-first-valid',
         qualifier: '#2',
-        traceID: '11111111111111111111111111111111',
-        spanID: null,
+        traceId: '11111111111111111111111111111111',
+        spanId: null,
       },
       {
         resultID: 'res-second-valid',
         qualifier: '#3',
-        traceID: '22222222222222222222222222222222',
-        spanID: 'span-from-r2',
+        traceId: '22222222222222222222222222222222',
+        spanId: 'span-from-r2',
       },
     ])
 
     const atomicTarget = model.rows[0]!.entriesByRunID.get('run-target')!
-    expect(atomicTarget.traceID).toBe('33333333333333333333333333333333')
-    expect(atomicTarget.spanID).toBe('span-from-target')
+    expect(atomicTarget.traceId).toBe('33333333333333333333333333333333')
+    expect(atomicTarget.spanId).toBe('span-from-target')
 
     const orphanBase = model.rows[1]!.entriesByRunID.get('run-base')!
-    expect(orphanBase.traceID).toBeNull()
-    expect(orphanBase.spanID).toBeNull()
+    expect(orphanBase.traceId).toBeNull()
+    expect(orphanBase.spanId).toBeNull()
     expect(orphanBase.durationText).toBe('13.1 minutes')
 
     const treeRows = buildEvalCompareTreeRows(

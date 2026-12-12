@@ -202,8 +202,8 @@ func buildSearchRunSummariesPlan(ctx context.Context, db *sql.DB, opts SearchRun
 		passed := sg.g.passed,
 		score := sg.g.score,
 		explanation := sg.g.explanation,
-		traceID := trace_id_wire(sg.g.trace_id),
-		spanID := case when sg.g.span_id is null then null else span_id_wire(sg.g.span_id) end,
+		traceId := trace_id_wire(sg.g.trace_id),
+		spanId := case when sg.g.span_id is null then null else span_id_wire(sg.g.span_id) end,
 		observedTimestamp := sg.g.observed_timestamp,
 		extras := sg.g.extras
 	)`
@@ -217,8 +217,8 @@ func buildSearchRunSummariesPlan(ctx context.Context, db *sql.DB, opts SearchRun
 			'passed', sg.g.passed,
 			'score', double_wire_json(sg.g.score),
 			'explanation', sg.g.explanation,
-			'traceID', trace_id_wire(sg.g.trace_id),
-			'spanID', case when sg.g.span_id is null then null else span_id_wire(sg.g.span_id) end,
+			'traceId', trace_id_wire(sg.g.trace_id),
+			'spanId', case when sg.g.span_id is null then null else span_id_wire(sg.g.span_id) end,
 			'observedTimestamp', sg.g.observed_timestamp::varchar,
 			'extras', case when sg.g.extras is null then null else otel_value_json(sg.g.extras) end
 		)`
@@ -1069,8 +1069,8 @@ func buildRunViewSQL(arrow bool, matchCTEs []string, matchPredicate, literalMatc
 				totalTokens := ` + alias + `.effective_total_tokens,
 				cost := ` + alias + `.cost,
 				costCurrency := ` + alias + `.cost_currency,
-				traceID := ` + alias + `.trace_id,
-				spanID := ` + alias + `.span_id,
+				traceId := ` + alias + `.trace_id,
+				spanId := ` + alias + `.span_id,
 				stepCount := coalesce(sr.step_count, 0)::bigint,
 				toolCallCount := coalesce(sr.tool_call_count, 0)::bigint,
 				hasToolError := coalesce(sr.has_tool_error, false)
@@ -1096,8 +1096,8 @@ func buildRunViewSQL(arrow bool, matchCTEs []string, matchPredicate, literalMatc
 			'totalTokens', ` + alias + `.effective_total_tokens::varchar,
 			'cost', double_wire_json(` + alias + `.cost),
 			'costCurrency', ` + alias + `.cost_currency,
-			'traceID', ` + alias + `.trace_id,
-			'spanID', ` + alias + `.span_id,
+			'traceId', ` + alias + `.trace_id,
+			'spanId', ` + alias + `.span_id,
 			'stepCount', coalesce(sr.step_count, 0)::bigint,
 			'toolCallCount', coalesce(sr.tool_call_count, 0)::bigint,
 			'hasToolError', coalesce(sr.has_tool_error, false)
@@ -1177,8 +1177,8 @@ func buildRunViewSQL(arrow bool, matchCTEs []string, matchPredicate, literalMatc
 		passed := sg.g.passed,
 		score := sg.g.score,
 		explanation := sg.g.explanation,
-		traceID := trace_id_wire(sg.g.trace_id),
-		spanID := case when sg.g.span_id is null then null else span_id_wire(sg.g.span_id) end,
+		traceId := trace_id_wire(sg.g.trace_id),
+		spanId := case when sg.g.span_id is null then null else span_id_wire(sg.g.span_id) end,
 		observedTimestamp := sg.g.observed_timestamp,
 		extras := sg.g.extras
 	)`
@@ -1192,8 +1192,8 @@ func buildRunViewSQL(arrow bool, matchCTEs []string, matchPredicate, literalMatc
 			'passed', sg.g.passed,
 			'score', double_wire_json(sg.g.score),
 			'explanation', sg.g.explanation,
-			'traceID', trace_id_wire(sg.g.trace_id),
-			'spanID', case when sg.g.span_id is null then null else span_id_wire(sg.g.span_id) end,
+			'traceId', trace_id_wire(sg.g.trace_id),
+			'spanId', case when sg.g.span_id is null then null else span_id_wire(sg.g.span_id) end,
 			'observedTimestamp', sg.g.observed_timestamp::varchar,
 			'extras', case when sg.g.extras is null then null else otel_value_json(sg.g.extras) end
 		)`
@@ -1582,8 +1582,8 @@ func buildRunViewSQL(arrow bool, matchCTEs []string, matchPredicate, literalMatc
 			model := h.model,
 			agent := h.agent,
 			promptVariant := h.prompt_variant,
-			traceID := h.trace_id,
-			spanID := h.span_id,
+			traceId := h.trace_id,
+			spanId := h.span_id,
 			observedTimestamp := h.observed_timestamp,
 			startTime := h.start_time,
 			endTime := h.end_time,
@@ -1696,8 +1696,8 @@ func buildRunViewSQL(arrow bool, matchCTEs []string, matchPredicate, literalMatc
 			'model', h.model,
 			'agent', h.agent,
 			'promptVariant', h.prompt_variant,
-			'traceID', h.trace_id,
-			'spanID', h.span_id,
+			'traceId', h.trace_id,
+			'spanId', h.span_id,
 			'observedTimestamp', h.observed_timestamp::varchar,
 			'startTime', h.start_time::varchar,
 			'endTime', h.end_time::varchar,
@@ -2404,8 +2404,8 @@ func buildGetCaseSQL(arrow bool) string {
 			endTime := le.end_time,
 			duration := le.duration,
 			costCurrency := nullif(trim(le.cost_currency), ''),
-			traceID := trace_id_wire(le.trace_id),
-			spanID := case when le.span_id is null then null else span_id_wire(le.span_id) end,
+			traceId := trace_id_wire(le.trace_id),
+			spanId := case when le.span_id is null then null else span_id_wire(le.span_id) end,
 			config := le.config,
 			metadata := le.metadata,
 			caseFound := (mc.id is not null),
@@ -2440,8 +2440,8 @@ func buildGetCaseSQL(arrow bool) string {
 			totalTokens := cr.effective_total_tokens,
 			cost := cr.cost,
 			costCurrency := cr.cost_currency,
-			traceID := cr.trace_id,
-			spanID := cr.span_id,
+			traceId := cr.trace_id,
+			spanId := cr.span_id,
 			output := cr.output,
 			extras := cr.extras,
 			toolCallCount := coalesce(sr.tool_call_count, 0)::bigint,
@@ -2461,8 +2461,8 @@ func buildGetCaseSQL(arrow bool) string {
 			passed := g.passed,
 			score := g.score,
 			explanation := g.explanation,
-			traceID := g.trace_id,
-			spanID := g.span_id,
+			traceId := g.trace_id,
+			spanId := g.span_id,
 			observedTimestamp := g.observed_timestamp,
 			extras := g.extras
 		) order by g.run_ord asc, g.received_order asc, g.grade_ord asc), [])
@@ -2494,8 +2494,8 @@ func buildGetCaseSQL(arrow bool) string {
 			totalTokens := st.effective_total_tokens,
 			cost := st.cost,
 			costCurrency := st.cost_currency,
-			traceID := st.trace_id,
-			spanID := st.span_id,
+			traceId := st.trace_id,
+			spanId := st.span_id,
 			toolCallCount := st.tool_call_count
 		) order by st.run_ord asc, st.result_id::varchar asc, st.sort_path asc), [])
 			from flattened_case_steps st) as steps
@@ -2544,8 +2544,8 @@ func buildGetCaseSQL(arrow bool) string {
 			'endTime', le.end_time::varchar,
 			'duration', le.duration::varchar,
 			'costCurrency', nullif(trim(le.cost_currency), ''),
-			'traceID', trace_id_wire(le.trace_id),
-			'spanID', case when le.span_id is null then null else span_id_wire(le.span_id) end,
+			'traceId', trace_id_wire(le.trace_id),
+			'spanId', case when le.span_id is null then null else span_id_wire(le.span_id) end,
 			'config', case when le.config is null then null else otel_value_json(le.config) end,
 			'metadata', case when le.metadata is null then null else otel_value_json(le.metadata) end,
 			'caseFound', (mc.id is not null),
@@ -2580,8 +2580,8 @@ func buildGetCaseSQL(arrow bool) string {
 			'totalTokens', cr.effective_total_tokens::varchar,
 			'cost', double_wire_json(cr.cost),
 			'costCurrency', cr.cost_currency,
-			'traceID', cr.trace_id,
-			'spanID', cr.span_id,
+			'traceId', cr.trace_id,
+			'spanId', cr.span_id,
 			'output', case when cr.output is null then null else otel_value_json(cr.output) end,
 			'extras', case when cr.extras is null then null else otel_value_json(cr.extras) end,
 			'toolCallCount', coalesce(sr.tool_call_count, 0)::bigint,
@@ -2601,8 +2601,8 @@ func buildGetCaseSQL(arrow bool) string {
 			'passed', g.passed,
 			'score', double_wire_json(g.score),
 			'explanation', g.explanation,
-			'traceID', g.trace_id,
-			'spanID', g.span_id,
+			'traceId', g.trace_id,
+			'spanId', g.span_id,
 			'observedTimestamp', g.observed_timestamp::varchar,
 			'extras', case when g.extras is null then null else otel_value_json(g.extras) end
 		) order by g.run_ord asc, g.received_order asc, g.grade_ord asc))
@@ -2634,8 +2634,8 @@ func buildGetCaseSQL(arrow bool) string {
 			'totalTokens', st.effective_total_tokens::varchar,
 			'cost', double_wire_json(st.cost),
 			'costCurrency', st.cost_currency,
-			'traceID', st.trace_id,
-			'spanID', st.span_id,
+			'traceId', st.trace_id,
+			'spanId', st.span_id,
 			'toolCallCount', st.tool_call_count
 		) order by st.run_ord asc, st.result_id::varchar asc, st.sort_path asc))
 			from flattened_case_steps st), json('[]'))
@@ -3040,8 +3040,8 @@ func buildGetStepSQL(arrow bool) string {
 		       effective_total_tokens as totalTokens,
 		       cost as cost,
 		       cost_currency as costCurrency,
-		       trace_id as traceID,
-		       span_id as spanID,
+		       trace_id as traceId,
+		       span_id as spanId,
 		       input as input,
 		       output as output,
 		       extras as extras
@@ -3072,8 +3072,8 @@ func buildGetStepSQL(arrow bool) string {
 		'totalTokens', effective_total_tokens::varchar,
 		'cost', double_wire_json(cost),
 		'costCurrency', cost_currency,
-		'traceID', trace_id,
-		'spanID', span_id,
+		'traceId', trace_id,
+		'spanId', span_id,
 		'input', case when input is null then null else otel_value_json(input) end,
 		'output', case when output is null then null else otel_value_json(output) end,
 		'extras', case when extras is null then null else otel_value_json(extras) end

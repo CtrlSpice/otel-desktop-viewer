@@ -430,8 +430,8 @@ func buildStepErrorFacetsPlan(ctx context.Context, db *sql.DB, opts StepErrorFac
 		           caseCount := tf.case_count,
 		           runCount := tf.run_count,
 		           tracedStepCount := tf.traced_step_count,
-		           sampleTraceID := tf.sample_trace_id,
-		           sampleSpanID := tf.sample_span_id
+		           sampleTraceId := tf.sample_trace_id,
+		           sampleSpanId := tf.sample_span_id
 		       ) order by ` + toolOrderSQL + `), []) from tool_facets tf) as toolFacets,
 		       (select coalesce(list(struct_pack(
 		           patternKey := ep.pattern_key,
@@ -443,8 +443,8 @@ func buildStepErrorFacetsPlan(ctx context.Context, db *sql.DB, opts StepErrorFac
 		           caseCount := ep.case_count,
 		           runCount := ep.run_count,
 		           tracedStepCount := ep.traced_step_count,
-		           sampleTraceID := ep.sample_trace_id,
-		           sampleSpanID := ep.sample_span_id
+		           sampleTraceId := ep.sample_trace_id,
+		           sampleSpanId := ep.sample_span_id
 		       ) order by ` + patternOrderSQL + `), []) from error_patterns ep) as errorPatterns,
 		       (select coalesce(list(struct_pack(
 		           runID := sm.run_id,
@@ -457,8 +457,8 @@ func buildStepErrorFacetsPlan(ctx context.Context, db *sql.DB, opts StepErrorFac
 		           hitCount := sm.hit_count,
 		           firstStepID := sm.first_step_id,
 		           firstStepOrder := sm.first_step_order,
-		           firstTraceID := sm.first_trace_id,
-		           firstSpanID := sm.first_span_id
+		           firstTraceId := sm.first_trace_id,
+		           firstSpanId := sm.first_span_id
 		       ) order by ` + matchOrderSQL + `), []) from step_matches sm) as matches`)
 		return sqlBuf.String(), plan.args, nil
 	}
@@ -476,8 +476,8 @@ func buildStepErrorFacetsPlan(ctx context.Context, db *sql.DB, opts StepErrorFac
 			'caseCount', tf.case_count,
 			'runCount', tf.run_count,
 			'tracedStepCount', tf.traced_step_count,
-			'sampleTraceID', tf.sample_trace_id,
-			'sampleSpanID', tf.sample_span_id
+			'sampleTraceId', tf.sample_trace_id,
+			'sampleSpanId', tf.sample_span_id
 		) order by ` + toolOrderSQL + `)) from tool_facets tf), json('[]')),
 		'errorPatterns', coalesce((select to_json(list(json_object(
 			'patternKey', ep.pattern_key,
@@ -489,8 +489,8 @@ func buildStepErrorFacetsPlan(ctx context.Context, db *sql.DB, opts StepErrorFac
 			'caseCount', ep.case_count,
 			'runCount', ep.run_count,
 			'tracedStepCount', ep.traced_step_count,
-			'sampleTraceID', ep.sample_trace_id,
-			'sampleSpanID', ep.sample_span_id
+			'sampleTraceId', ep.sample_trace_id,
+			'sampleSpanId', ep.sample_span_id
 		) order by ` + patternOrderSQL + `)) from error_patterns ep), json('[]')),
 		'matches', coalesce((select to_json(list(json_object(
 			'runID', sm.run_id,
@@ -503,8 +503,8 @@ func buildStepErrorFacetsPlan(ctx context.Context, db *sql.DB, opts StepErrorFac
 			'hitCount', sm.hit_count,
 			'firstStepID', sm.first_step_id,
 			'firstStepOrder', sm.first_step_order,
-			'firstTraceID', sm.first_trace_id,
-			'firstSpanID', sm.first_span_id
+			'firstTraceId', sm.first_trace_id,
+			'firstSpanId', sm.first_span_id
 		) order by ` + matchOrderSQL + `)) from step_matches sm), json('[]'))
 	)::varchar`)
 	return sqlBuf.String(), plan.args, nil

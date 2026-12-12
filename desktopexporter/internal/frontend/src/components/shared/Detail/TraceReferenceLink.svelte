@@ -11,12 +11,12 @@
   } from '@/route'
   import { detailPanel } from '@/state/detail-panel.svelte'
 
-  let { traceID, spanID = null }: { traceID: string; spanID?: string | null } =
+  let { traceId, spanId = null }: { traceId: string; spanId?: string | null } =
     $props()
 
-  const normalizedTraceID = $derived(traceID.trim())
-  const normalizedSpanID = $derived(spanID?.trim() || null)
-  const refKey = $derived(`${normalizedTraceID}\0${normalizedSpanID ?? ''}`)
+  const normalizedTraceId = $derived(traceId.trim())
+  const normalizedSpanId = $derived(spanId?.trim() || null)
+  const refKey = $derived(`${normalizedTraceId}\0${normalizedSpanId ?? ''}`)
   let checked = $state<{
     key: string
     traceMissing: boolean
@@ -30,18 +30,18 @@
     !reference.pending && checked?.key === refKey ? checked : null
   )
   const patch = $derived(
-    normalizedSpanID ? { [SPAN_PARAM]: normalizedSpanID } : undefined
+    normalizedSpanId ? { [SPAN_PARAM]: normalizedSpanId } : undefined
   )
   const traceOnlyHref = $derived(
-    normalizedTraceID ? itemHref('traces', normalizedTraceID) : undefined
+    normalizedTraceId ? itemHref('traces', normalizedTraceId) : undefined
   )
   const spanOrTraceHref = $derived(
-    normalizedTraceID ? itemHref('traces', normalizedTraceID, patch) : undefined
+    normalizedTraceId ? itemHref('traces', normalizedTraceId, patch) : undefined
   )
 
   $effect(() => {
-    const id = normalizedTraceID
-    const linkedSpanID = normalizedSpanID
+    const id = normalizedTraceId
+    const linkedSpanId = normalizedSpanId
     const key = refKey
     checked = null
     if (!id) {
@@ -50,9 +50,9 @@
     }
     void reference.load(
       async signal => {
-        if (linkedSpanID) {
+        if (linkedSpanId) {
           const spans = await telemetryAPI.getSpanTimings(
-            [{ traceID: id, spanID: linkedSpanID }],
+            [{ traceId: id, spanId: linkedSpanId }],
             signal
           )
           signal.throwIfAborted()
@@ -80,43 +80,43 @@
     return () => reference.cancel()
   })
 
-  function open(event: MouseEvent, selectSpan = Boolean(normalizedSpanID)) {
-    if (!normalizedTraceID || !isPlainLeftClick(event)) return
+  function open(event: MouseEvent, selectSpan = Boolean(normalizedSpanId)) {
+    if (!normalizedTraceId || !isPlainLeftClick(event)) return
     event.preventDefault()
     detailPanel.reveal()
     navigateToItem(
       'traces',
-      normalizedTraceID,
+      normalizedTraceId,
       'push',
       selectSpan ? patch : undefined
     )
   }
 </script>
 
-{#if currentCheck?.traceMissing && normalizedTraceID}
+{#if currentCheck?.traceMissing && normalizedTraceId}
   <UnavailableTelemetryReference
-    traceID={normalizedTraceID}
-    spanID={normalizedSpanID}
+    traceId={normalizedTraceId}
+    spanId={normalizedSpanId}
   />
-{:else if currentCheck?.spanMissing && normalizedTraceID}
+{:else if currentCheck?.spanMissing && normalizedTraceId}
   <UnavailableTelemetryReference
-    traceID={normalizedTraceID}
-    spanID={normalizedSpanID}
+    traceId={normalizedTraceId}
+    spanId={normalizedSpanId}
     traceHref={traceOnlyHref}
     onopen={event => open(event, false)}
   />
-{:else if normalizedTraceID}
+{:else if normalizedTraceId}
   <a
     class="eval-trace-link inline-flex min-w-0 max-w-full flex-wrap items-center gap-2 hover:underline focus-visible:underline"
     href={spanOrTraceHref}
-    aria-label={normalizedSpanID
-      ? `Open span ${normalizedSpanID} in trace ${normalizedTraceID}`
-      : `Open trace ${normalizedTraceID}`}
-    onclick={event => open(event, Boolean(normalizedSpanID))}
+    aria-label={normalizedSpanId
+      ? `Open span ${normalizedSpanId} in trace ${normalizedTraceId}`
+      : `Open trace ${normalizedTraceId}`}
+    onclick={event => open(event, Boolean(normalizedSpanId))}
   >
-    <Identifier value={normalizedTraceID} />
-    {#if normalizedSpanID}
-      <Identifier value={normalizedSpanID} />
+    <Identifier value={normalizedTraceId} />
+    {#if normalizedSpanId}
+      <Identifier value={normalizedSpanId} />
     {/if}
   </a>
 {/if}

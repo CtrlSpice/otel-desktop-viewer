@@ -404,8 +404,8 @@ func TestGetStats_CarriesRejections(t *testing.T) {
 			Kind        string `json:"kind"`
 			Occurrences int    `json:"occurrences"`
 			Samples     []struct {
-				TraceID string `json:"traceID"`
-				SpanID  string `json:"spanID"`
+				TraceID string `json:"traceId"`
+				SpanID  string `json:"spanId"`
 			} `json:"samples"`
 			FirstSeen string `json:"firstSeen"`
 			LastSeen  string `json:"lastSeen"`

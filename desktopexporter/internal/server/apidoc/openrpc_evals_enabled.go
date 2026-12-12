@@ -25,8 +25,8 @@ func registerEvalRPCSchemas(schemas map[string]any) {
 		"passed":            nullableBoolean,
 		"score":             nullableDouble,
 		"explanation":       nullableText,
-		"traceID":           nullableText,
-		"spanID":            nullableText,
+		"traceId":           nullableText,
+		"spanId":            nullableText,
 		"observedTimestamp": nullableDecimal,
 		"extras":            nullableValue,
 	})
@@ -104,8 +104,8 @@ func registerEvalRPCSchemas(schemas map[string]any) {
 	schemas["EvalRunSummaries"] = rpcArray(rpcSchemaRef("EvalRunSummary"))
 
 	viewRunFields := map[string]any{
-		"traceID": nullableText,
-		"spanID":  nullableText,
+		"traceId": nullableText,
+		"spanId":  nullableText,
 	}
 	for k, v := range runSummaryFields {
 		viewRunFields[k] = v
@@ -147,8 +147,8 @@ func registerEvalRPCSchemas(schemas map[string]any) {
 		"totalTokens":       nullableDecimal,
 		"cost":              nullableDouble,
 		"costCurrency":      nullableText,
-		"traceID":           nullableText,
-		"spanID":            nullableText,
+		"traceId":           nullableText,
+		"spanId":            nullableText,
 		"stepCount":         integer,
 		"toolCallCount":     integer,
 		"hasToolError":      boolean,
@@ -220,8 +220,8 @@ func registerEvalRPCSchemas(schemas map[string]any) {
 			"endTime":           nullableDecimal,
 			"duration":          nullableDecimal,
 			"costCurrency":      nullableText,
-			"traceID":           nullableText,
-			"spanID":            nullableText,
+			"traceId":           nullableText,
+			"spanId":            nullableText,
 			"config":            nullableValue,
 			"metadata":          nullableValue,
 			"caseFound":         boolean,
@@ -253,8 +253,8 @@ func registerEvalRPCSchemas(schemas map[string]any) {
 			"totalTokens":       nullableDecimal,
 			"cost":              nullableDouble,
 			"costCurrency":      nullableText,
-			"traceID":           nullableText,
-			"spanID":            nullableText,
+			"traceId":           nullableText,
+			"spanId":            nullableText,
 			"output":            nullableValue,
 			"extras":            nullableValue,
 			"toolCallCount":     integer,
@@ -272,8 +272,8 @@ func registerEvalRPCSchemas(schemas map[string]any) {
 			"passed":            nullableBoolean,
 			"score":             nullableDouble,
 			"explanation":       nullableText,
-			"traceID":           nullableText,
-			"spanID":            nullableText,
+			"traceId":           nullableText,
+			"spanId":            nullableText,
 			"observedTimestamp": nullableDecimal,
 			"extras":            nullableValue,
 		})),
@@ -304,8 +304,8 @@ func registerEvalRPCSchemas(schemas map[string]any) {
 			"totalTokens":       nullableDecimal,
 			"cost":              nullableDouble,
 			"costCurrency":      nullableText,
-			"traceID":           nullableText,
-			"spanID":            nullableText,
+			"traceId":           nullableText,
+			"spanId":            nullableText,
 			"toolCallCount":     integer,
 		})),
 	})
@@ -334,8 +334,8 @@ func registerEvalRPCSchemas(schemas map[string]any) {
 		"totalTokens":       nullableDecimal,
 		"cost":              nullableDouble,
 		"costCurrency":      nullableText,
-		"traceID":           nullableText,
-		"spanID":            nullableText,
+		"traceId":           nullableText,
+		"spanId":            nullableText,
 		"input":             nullableValue,
 		"output":            nullableValue,
 		"extras":            nullableValue,
@@ -446,8 +446,8 @@ func registerEvalRPCSchemas(schemas map[string]any) {
 		"caseCount":       integer,
 		"runCount":        integer,
 		"tracedStepCount": integer,
-		"sampleTraceID":   nullableText,
-		"sampleSpanID":    nullableText,
+		"sampleTraceId":   nullableText,
+		"sampleSpanId":    nullableText,
 	})
 
 	schemas["EvalErrorPatternFacet"] = rpcRecord(map[string]any{
@@ -460,8 +460,8 @@ func registerEvalRPCSchemas(schemas map[string]any) {
 		"caseCount":         integer,
 		"runCount":          integer,
 		"tracedStepCount":   integer,
-		"sampleTraceID":     nullableText,
-		"sampleSpanID":      nullableText,
+		"sampleTraceId":     nullableText,
+		"sampleSpanId":      nullableText,
 	})
 
 	schemas["EvalStepErrorMatch"] = rpcRecord(map[string]any{
@@ -475,8 +475,8 @@ func registerEvalRPCSchemas(schemas map[string]any) {
 		"hitCount":       integer,
 		"firstStepID":    text,
 		"firstStepOrder": integer,
-		"firstTraceID":   nullableText,
-		"firstSpanID":    nullableText,
+		"firstTraceId":   nullableText,
+		"firstSpanId":    nullableText,
 	})
 
 	schemas["EvalStepErrorFacets"] = rpcRecord(map[string]any{

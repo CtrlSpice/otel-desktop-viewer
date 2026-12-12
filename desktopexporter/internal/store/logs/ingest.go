@@ -154,7 +154,7 @@ func appendPass(
 				if spanID != nil {
 					spanWireID = log.SpanID().String()
 				}
-				if err := o.AddStrings(map[string]any{"traceID": traceWireID, "spanID": spanWireID, "severityText": log.SeverityText(), "severityNumber": fmt.Sprint(int32(log.SeverityNumber())), "eventName": log.EventName()}); err != nil {
+				if err := o.AddStrings(map[string]any{"traceId": traceWireID, "spanId": spanWireID, "severityText": log.SeverityText(), "severityNumber": fmt.Sprint(int32(log.SeverityNumber())), "eventName": log.EventName()}); err != nil {
 					return fmt.Errorf("%w: %w", ingest.ErrNotRowFault, err)
 				}
 				catalogue.Add(o)

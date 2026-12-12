@@ -360,7 +360,7 @@ func TestSpanChildSearchModes(t *testing.T) {
 		Value:         "boom",
 	}}
 	linkTrace := search.QueryNode{Type: "condition", Query: &search.Query{
-		Field:         &search.FieldDefinition{Name: "link.traceID", SearchScope: "field"},
+		Field:         &search.FieldDefinition{Name: "link.traceId", SearchScope: "field"},
 		FieldOperator: "=",
 		Value:         "00000000000000000000000000000001",
 	}}

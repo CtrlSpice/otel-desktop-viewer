@@ -141,8 +141,8 @@ const connection = (spanCount = 1, target = 'worker'): ServiceConnection => ({
   errorSpanCount: 0,
 })
 const connectedSpan = (name: string, digit = '2'): ServiceConnectionSpan => ({
-  traceID: '1'.repeat(32),
-  spanID: digit.repeat(16),
+  traceId: '1'.repeat(32),
+  spanId: digit.repeat(16),
   name,
   startTime: '1000000000',
   endTime: '1000000100',
@@ -936,8 +936,8 @@ test('service cards are unique graph nodes with standalone services, stable insp
           truncated = offset === 0
           items = [
             {
-              traceID: '1'.repeat(32),
-              spanID: (offset === 0 ? '2' : '3').repeat(16),
+              traceId: '1'.repeat(32),
+              spanId: (offset === 0 ? '2' : '3').repeat(16),
               name: offset === 0 ? 'received child' : 'next child',
               startTime: '100',
               endTime: '200',

@@ -196,11 +196,11 @@ function readGrade(
     get explanation() {
       return includeFull ? nullableText(frame.cell('explanation', row)) : null
     },
-    get traceID() {
-      return includeFull ? nullableText(frame.cell('traceID', row)) : null
+    get traceId() {
+      return includeFull ? nullableText(frame.cell('traceId', row)) : null
     },
-    get spanID() {
-      return includeFull ? nullableText(frame.cell('spanID', row)) : null
+    get spanId() {
+      return includeFull ? nullableText(frame.cell('spanId', row)) : null
     },
     get observedTimestamp() {
       return includeFull
@@ -320,11 +320,11 @@ function readStep(
     get costCurrency() {
       return nullableText(frame.cell('costCurrency', row))
     },
-    get traceID() {
-      return hasTimestamps ? nullableText(frame.cell('traceID', row)) : null
+    get traceId() {
+      return hasTimestamps ? nullableText(frame.cell('traceId', row)) : null
     },
-    get spanID() {
-      return hasTimestamps ? nullableText(frame.cell('spanID', row)) : null
+    get spanId() {
+      return hasTimestamps ? nullableText(frame.cell('spanId', row)) : null
     },
     get extras() {
       return hasPayloads ? optionalVariant(frame.cell('extras', row)) : null
@@ -404,11 +404,11 @@ function readResult(
     get costCurrency() {
       return nullableText(frame.cell('costCurrency', row))
     },
-    get traceID() {
-      return nullableText(frame.cell('traceID', row))
+    get traceId() {
+      return nullableText(frame.cell('traceId', row))
     },
-    get spanID() {
-      return nullableText(frame.cell('spanID', row))
+    get spanId() {
+      return nullableText(frame.cell('spanId', row))
     },
     get extras() {
       return includePayloads ? optionalVariant(frame.cell('extras', row)) : null
@@ -816,8 +816,8 @@ export function evalRunView(frame: ArrowFrame): EvalRunDetail {
     localNote: summary.localNote,
     taggedCaseCount: summary.taggedCaseCount,
     availableLocalTags: summary.availableLocalTags,
-    traceID: nullableText(runFrame.cell('traceID', 0)),
-    spanID: nullableText(runFrame.cell('spanID', 0)),
+    traceId: nullableText(runFrame.cell('traceId', 0)),
+    spanId: nullableText(runFrame.cell('spanId', 0)),
     config: null,
     metadata: null,
     graders: textList(frame.cell('graders', 0)),
@@ -871,8 +871,8 @@ export function evalCaseDetail(frame: ArrowFrame): EvalCaseDetail {
         endTime: nullableInteger(rFrame.cell('endTime', row)),
         duration: nullableInteger(rFrame.cell('duration', row)),
         costCurrency: nullableText(rFrame.cell('costCurrency', row)),
-        traceID: nullableText(rFrame.cell('traceID', row)),
-        spanID: nullableText(rFrame.cell('spanID', row)),
+        traceId: nullableText(rFrame.cell('traceId', row)),
+        spanId: nullableText(rFrame.cell('spanId', row)),
         config: optionalVariant(rFrame.cell('config', row)),
         metadata: optionalVariant(rFrame.cell('metadata', row)),
         caseFound: boolean(rFrame.cell('caseFound', row)),
@@ -1245,11 +1245,11 @@ function readToolErrorFacet(
     get tracedStepCount() {
       return number(tFrame.cell('tracedStepCount', row))
     },
-    get sampleTraceID() {
-      return nullableText(tFrame.cell('sampleTraceID', row))
+    get sampleTraceId() {
+      return nullableText(tFrame.cell('sampleTraceId', row))
     },
-    get sampleSpanID() {
-      return nullableText(tFrame.cell('sampleSpanID', row))
+    get sampleSpanId() {
+      return nullableText(tFrame.cell('sampleSpanId', row))
     },
   })
 }
@@ -1286,11 +1286,11 @@ function readErrorPatternFacet(
     get tracedStepCount() {
       return number(pFrame.cell('tracedStepCount', row))
     },
-    get sampleTraceID() {
-      return nullableText(pFrame.cell('sampleTraceID', row))
+    get sampleTraceId() {
+      return nullableText(pFrame.cell('sampleTraceId', row))
     },
-    get sampleSpanID() {
-      return nullableText(pFrame.cell('sampleSpanID', row))
+    get sampleSpanId() {
+      return nullableText(pFrame.cell('sampleSpanId', row))
     },
   })
 }
@@ -1330,11 +1330,11 @@ function readStepErrorMatch(
     get firstStepOrder() {
       return number(mFrame.cell('firstStepOrder', row))
     },
-    get firstTraceID() {
-      return nullableText(mFrame.cell('firstTraceID', row))
+    get firstTraceId() {
+      return nullableText(mFrame.cell('firstTraceId', row))
     },
-    get firstSpanID() {
-      return nullableText(mFrame.cell('firstSpanID', row))
+    get firstSpanId() {
+      return nullableText(mFrame.cell('firstSpanId', row))
     },
   })
 }

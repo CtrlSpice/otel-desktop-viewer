@@ -74,10 +74,10 @@ export function buildWaterfallRows(
   spans: SpanNode[],
   bounds: TraceBounds,
   theme: string,
-  logsBySpanID: ReadonlyMap<string, TraceLogSummary[]> = new Map(),
-  focusedSpanID?: string
+  logsBySpanId: ReadonlyMap<string, TraceLogSummary[]> = new Map(),
+  focusedSpanId?: string
 ): WaterfallRowData[] {
-  const treeMeta = computeTreeMeta(spans, focusedSpanID)
+  const treeMeta = computeTreeMeta(spans, focusedSpanId)
   const services = spans.map(
     node => getServiceName(node.spanData.resource) ?? ''
   )
@@ -112,7 +112,7 @@ export function buildWaterfallRows(
       tree: treeMeta[i]!,
       records: recordsForSpan(
         node,
-        logsBySpanID.get(node.spanData.spanID) ?? []
+        logsBySpanId.get(node.spanData.spanId) ?? []
       ),
     }
   })

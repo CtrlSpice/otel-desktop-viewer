@@ -212,7 +212,7 @@ func TestRPCConsumersPreserveFidelityAndRejectInvalidEnvelopes(t *testing.T) {
 	})
 
 	t.Run("span consumer rejects trailing JSON", func(t *testing.T) {
-		trailing := staticRPCServer(t, `{"jsonrpc":"2.0","id":1,"result":{"status":"notFound","spanID":"000000000000002a","traceID":null}} {}`)
+		trailing := staticRPCServer(t, `{"jsonrpc":"2.0","id":1,"result":{"status":"notFound","spanId":"000000000000002a","traceId":null}} {}`)
 		_, _, err := execCLI(t, cliOptions{client: trailing.Client()}, "span", "000000000000002a", "--endpoint", trailing.URL)
 		require.ErrorContains(t, err, "additional JSON value")
 	})

@@ -99,15 +99,15 @@ func TestSearchTraceSummariesPublicRPCReturnsWholeTraceAndMatchedSpans(t *testin
 	}
 	require.NoError(t, json.NewDecoder(response.Body).Decode(&rpcResponse))
 	var summaries []struct {
-		TraceID      string `json:"traceID"`
+		TraceID      string `json:"traceId"`
 		HasRootSpan  bool   `json:"hasRootSpan"`
 		StartTime    string `json:"startTime"`
 		DurationNs   string `json:"durationNs"`
 		SpanCount    int    `json:"spanCount"`
 		ErrorCount   int    `json:"errorCount"`
 		MatchedSpans []struct {
-			TraceID string `json:"traceID"`
-			SpanID  string `json:"spanID"`
+			TraceID string `json:"traceId"`
+			SpanID  string `json:"spanId"`
 		} `json:"matchedSpans"`
 	}
 	require.NoError(t, json.Unmarshal(rpcResponse.Result, &summaries))

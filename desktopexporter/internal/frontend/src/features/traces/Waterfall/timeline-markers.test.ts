@@ -28,10 +28,10 @@ function span(id = 'span-1'): SpanNode {
     depth: 0,
     matched: true,
     spanData: {
-      traceID: 'trace-1',
+      traceId: 'trace-1',
       traceState: '',
-      spanID: id,
-      parentSpanID: null,
+      spanId: id,
+      parentSpanId: null,
       flags: 0,
       name: id,
       kindCode: 1,
@@ -60,13 +60,13 @@ function span(id = 'span-1'): SpanNode {
 
 function log(
   id: string,
-  spanID: string | null,
+  spanId: string | null,
   timestamp: bigint,
   severityNumber = 9
 ): TraceLogSummary {
   return {
     logRef: id,
-    spanID,
+    spanId,
     timestamp,
     severityText: '',
     severityNumber,
@@ -254,7 +254,7 @@ describe('timeline marker ownership and colour', () => {
       ],
       [span()]
     )
-    expect(result.bySpanID.get('span-1')?.map(item => item.logRef)).toEqual([
+    expect(result.bySpanId.get('span-1')?.map(item => item.logRef)).toEqual([
       'owned',
     ])
     expect(result.unmatched.map(item => item.logRef)).toEqual([

@@ -26,11 +26,11 @@ func TestNamedParamsMatchPositional(t *testing.T) {
 		{"searchTraceSummaries",
 			`{"startTime":"1","endTime":"2"}`, `["1","2"]`},
 		{"getTraceView",
-			`{"traceID":"abc"}`, `["abc"]`},
+			`{"traceId":"abc"}`, `["abc"]`},
 		{"getLog",
 			`{"logRef":"L1"}`, `["L1"]`},
 		{"getSpan",
-			`{"limit":25,"traceID":"T1","spanID":"S1"}`, `["S1","T1",25]`},
+			`{"limit":25,"traceId":"T1","spanId":"S1"}`, `["S1","T1",25]`},
 		{"searchAttributeMatches",
 			`{"term":"http"}`, `["http"]`},
 		{"query",
@@ -187,7 +187,7 @@ func TestVariadicMethodsRefuseNamedParams(t *testing.T) {
 		"deleteSpansByTraceID", "deleteLogsByRefs",
 	} {
 		t.Run(method, func(t *testing.T) {
-			_, err := normalizeParams(method, json.RawMessage(`{"traceIDs":["a","b"]}`))
+			_, err := normalizeParams(method, json.RawMessage(`{"traceIds":["a","b"]}`))
 			require.Error(t, err)
 			require.ErrorIs(t, err, jsonrpc2.ErrInvalidParams)
 			require.Contains(t, err.Error(), "named parameters")

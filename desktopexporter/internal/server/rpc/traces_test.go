@@ -53,17 +53,17 @@ func TestSearchTraceSummaries(t *testing.T) {
 		var summaries []map[string]any
 		assert.NoError(t, json.Unmarshal(raw, &summaries))
 		require.Len(t, summaries, 1, "searchTraceSummaries should return the ingested trace")
-		assert.Equal(t, testTraceIDHex, summaries[0]["traceID"])
+		assert.Equal(t, testTraceIDHex, summaries[0]["traceId"])
 	})
 
-	t.Run("Garbage traceID in query tree", func(t *testing.T) {
+	t.Run("Garbage traceId in query tree", func(t *testing.T) {
 		handler := setupHandlerWithData(t)
 
 		query := map[string]any{
 			"id":   "q-garbage",
 			"type": "condition",
 			"query": map[string]any{
-				"field":         map[string]any{"name": "traceID", "searchScope": "field"},
+				"field":         map[string]any{"name": "traceId", "searchScope": "field"},
 				"fieldOperator": "=",
 				"value":         "not-a-trace",
 			},
@@ -101,7 +101,7 @@ func TestGetTraceView(t *testing.T) {
 	handler := setupHandlerWithData(t)
 	t.Run("Selected spans", func(t *testing.T) {
 		result, err := handler.Handle(context.Background(), createRequest("getTraceView", map[string]any{
-			"traceID": testTraceIDHex, "spanIDs": []string{"ffffffffffffffff"},
+			"traceId": testTraceIDHex, "spanIds": []string{"ffffffffffffffff"},
 		}))
 		require.NoError(t, err)
 		var trace map[string]any
@@ -110,7 +110,7 @@ func TestGetTraceView(t *testing.T) {
 	})
 	t.Run("Reject invalid selections", func(t *testing.T) {
 		for _, ids := range []any{[]string{}, []string{"bad"}, "0000000000000001", make([]string, 257)} {
-			_, err := handler.Handle(context.Background(), createRequest("getTraceView", map[string]any{"traceID": testTraceIDHex, "spanIDs": ids}))
+			_, err := handler.Handle(context.Background(), createRequest("getTraceView", map[string]any{"traceId": testTraceIDHex, "spanIds": ids}))
 			require.Error(t, err)
 		}
 	})
@@ -124,7 +124,7 @@ func TestGetTraceView(t *testing.T) {
 		assert.True(t, ok, "Expected json.RawMessage, got %T", result)
 		var trace map[string]any
 		assert.NoError(t, json.Unmarshal(raw, &trace))
-		assert.Equal(t, testTraceIDHex, trace["traceID"])
+		assert.Equal(t, testTraceIDHex, trace["traceId"])
 		spans, _ := trace["spans"].([]any)
 		assert.Len(t, spans, 1)
 	})
@@ -160,7 +160,7 @@ func TestClearTraces(t *testing.T) {
 
 func TestGetTraceReturnsOnlyCompactOverviewFields(t *testing.T) {
 	handler := setupHandlerWithData(t)
-	result, err := handler.Handle(context.Background(), createRequest("getTraceOverview", map[string]any{"traceID": testTraceIDHex}))
+	result, err := handler.Handle(context.Background(), createRequest("getTraceOverview", map[string]any{"traceId": testTraceIDHex}))
 	require.NoError(t, err)
 	overview, ok := result.(compactTraceResult)
 	require.True(t, ok, "expected compactTraceResult, got %T", result)
@@ -180,12 +180,12 @@ func TestGetTraceReturnsOnlyCompactOverviewFields(t *testing.T) {
 	var shape map[string]any
 	require.NoError(t, json.Unmarshal(encoded, &shape))
 	require.ElementsMatch(t, []string{"trace", "spans", "logs"}, serverMapKeys(shape))
-	require.ElementsMatch(t, []string{"traceID", "spanCount", "logCount", "startTime", "durationNs"}, serverMapKeys(shape["trace"].(map[string]any)))
-	require.ElementsMatch(t, []string{"spanID", "parentSpanID", "service", "name", "startOffsetNs", "durationNs"}, serverMapKeys(shape["spans"].([]any)[0].(map[string]any)))
-	require.ElementsMatch(t, []string{"timestamp", "spanID", "severity", "service", "eventName", "body"}, serverMapKeys(shape["logs"].([]any)[0].(map[string]any)))
+	require.ElementsMatch(t, []string{"traceId", "spanCount", "logCount", "startTime", "durationNs"}, serverMapKeys(shape["trace"].(map[string]any)))
+	require.ElementsMatch(t, []string{"spanId", "parentSpanId", "service", "name", "startOffsetNs", "durationNs"}, serverMapKeys(shape["spans"].([]any)[0].(map[string]any)))
+	require.ElementsMatch(t, []string{"timestamp", "spanId", "severity", "service", "eventName", "body"}, serverMapKeys(shape["logs"].([]any)[0].(map[string]any)))
 	require.NotContains(t, string(encoded), "attributes")
 	require.NotContains(t, string(encoded), "severityNumber")
-	require.NotContains(t, string(encoded), "schemaURL")
+	require.NotContains(t, string(encoded), "schemaUrl")
 }
 
 func TestGetTraceComputesExactUnsignedTimingAndStableOrder(t *testing.T) {
@@ -247,8 +247,8 @@ func TestGetTraceValidatesIDAndContext(t *testing.T) {
 
 func TestCompactTraceLogsPreservesNullAndDanglingSpanIDs(t *testing.T) {
 	logs, err := compactTraceLogs(json.RawMessage(`[
-		{"timestamp":"18446744073709551615","spanID":null,"severityText":"","severityNumber":9,"serviceName":"api","eventName":"","bodyPreview":"preview"},
-		{"timestamp":"18446744073709551614","spanID":"ffffffffffffffff","severityText":"CUSTOM","severityNumber":0,"serviceName":"worker","eventName":"retry","bodyPreview":"dangling"}
+		{"timestamp":"18446744073709551615","spanId":null,"severityText":"","severityNumber":9,"serviceName":"api","eventName":"","bodyPreview":"preview"},
+		{"timestamp":"18446744073709551614","spanId":"ffffffffffffffff","severityText":"CUSTOM","severityNumber":0,"serviceName":"worker","eventName":"retry","bodyPreview":"dangling"}
 	]`))
 	require.NoError(t, err)
 	require.Len(t, logs, 2)
@@ -299,13 +299,13 @@ func TestGetSpanResolutionNeverGuesses(t *testing.T) {
 		return spans.Ingest(context.Background(), conn, data)
 	}))
 
-	result, err := handler.Handle(context.Background(), createRequest("getSpan", map[string]any{"spanID": "000000000000002A"}))
+	result, err := handler.Handle(context.Background(), createRequest("getSpan", map[string]any{"spanId": "000000000000002A"}))
 	require.NoError(t, err)
 	ambiguous := result.(spanAmbiguousResult)
 	require.EqualValues(t, 4, ambiguous.MatchCount)
 	var summaries []struct {
-		TraceID string `json:"traceID"`
-		SpanID  string `json:"spanID"`
+		TraceID string `json:"traceId"`
+		SpanID  string `json:"spanId"`
 		Name    string `json:"name"`
 	}
 	require.NoError(t, json.Unmarshal(ambiguous.Summaries, &summaries))
@@ -369,7 +369,7 @@ func TestGetSpanAmbiguityUsesLookaheadAndExactCount(t *testing.T) {
 	}))
 
 	result, err := handler.Handle(context.Background(), createRequest("getSpan", map[string]any{
-		"spanID": "000000000000002a", "limit": 29,
+		"spanId": "000000000000002a", "limit": 29,
 	}))
 	require.NoError(t, err)
 	ambiguous := result.(spanAmbiguousResult)
@@ -378,13 +378,13 @@ func TestGetSpanAmbiguityUsesLookaheadAndExactCount(t *testing.T) {
 	var summaries []map[string]any
 	require.NoError(t, json.Unmarshal(ambiguous.Summaries, &summaries))
 	require.Len(t, summaries, 29)
-	require.Equal(t, "0000000000000000000000000000001e", summaries[0]["traceID"])
-	require.Equal(t, "00000000000000000000000000000002", summaries[28]["traceID"])
+	require.Equal(t, "0000000000000000000000000000001e", summaries[0]["traceId"])
+	require.Equal(t, "00000000000000000000000000000002", summaries[28]["traceId"])
 }
 
 func TestGetSpanNotFoundValidationAndCancellation(t *testing.T) {
 	handler := setupHandler(t)
-	result, err := handler.Handle(context.Background(), createRequest("getSpan", map[string]any{"spanID": "0000000000000000"}))
+	result, err := handler.Handle(context.Background(), createRequest("getSpan", map[string]any{"spanId": "0000000000000000"}))
 	require.NoError(t, err)
 	missing := result.(spanNotFoundResult)
 	require.Nil(t, missing.TraceID)
@@ -393,7 +393,7 @@ func TestGetSpanNotFoundValidationAndCancellation(t *testing.T) {
 	for _, params := range []any{
 		[]any{}, []any{"0"}, []any{"000000000000000g"}, []any{42}, []any{"0000000000000001", "bad-trace"},
 		[]any{"0000000000000001", nil, 0}, []any{"0000000000000001", nil, math.MaxInt64},
-		map[string]any{"spanID": "0000000000000001", "unknown": "x"},
+		map[string]any{"spanId": "0000000000000001", "unknown": "x"},
 	} {
 		result, err = handler.Handle(context.Background(), createRequest("getSpan", params))
 		require.Nil(t, result)
@@ -472,7 +472,7 @@ func TestGetSpanReturnsFullExactDetailAndOnlyCompositeLogs(t *testing.T) {
 	}))
 
 	result, err := handler.Handle(context.Background(), createRequest("getSpan", map[string]any{
-		"spanID": "0000000000000009", "traceID": "00000000000000000000000000000007",
+		"spanId": "0000000000000009", "traceId": "00000000000000000000000000000007",
 	}))
 	require.NoError(t, err)
 	found := result.(spanFoundResult)
@@ -482,10 +482,10 @@ func TestGetSpanReturnsFullExactDetailAndOnlyCompositeLogs(t *testing.T) {
 	for _, want := range []string{
 		`"startTime":"18446744073709551605"`, `"endTime":"18446744073709551615"`,
 		`"value":"9223372036854775807"`, `"value":"0x8000000000000000"`, `"value":"0x7ff0000000000000"`,
-		`"traceID":null`, `"spanID":null`, `"flags":4294967295`, `"kindCode":2`, `"statusCodeValue":2`,
+		`"traceId":null`, `"spanId":null`, `"flags":4294967295`, `"kindCode":2`, `"statusCodeValue":2`,
 		`"droppedAttributesCount":12`, `"droppedEventsCount":13`, `"droppedLinksCount":14`,
-		`"resourceSchemaURL":"resource-schema"`, `"scopeSchemaURL":"scope-schema"`,
-		`"resourceSchemaURL":"log-resource-schema"`, `"scopeSchemaURL":"log-scope-schema"`, `"trace-7"`,
+		`"resourceSchemaUrl":"resource-schema"`, `"scopeSchemaUrl":"scope-schema"`,
+		`"resourceSchemaUrl":"log-resource-schema"`, `"scopeSchemaUrl":"log-scope-schema"`, `"trace-7"`,
 	} {
 		require.Contains(t, text, want)
 	}
@@ -655,7 +655,7 @@ func TestTraceWaterfallAndExactDetails(t *testing.T) {
 		s.Links().AppendEmpty().Attributes().PutStr("link.detail", "complete")
 	}
 	require.NoError(t, h.store.WithConn(func(conn driver.Conn) error { return spans.Ingest(t.Context(), conn, data) }))
-	trace := readArrowDataset(t, h, "getTraceView", `{"traceID":"`+testTraceIDHex+`","columns":[{"source":"span","key":"deep"}]}`)
+	trace := readArrowDataset(t, h, "getTraceView", `{"traceId":"`+testTraceIDHex+`","columns":[{"source":"span","key":"deep"}]}`)
 	rows := traceRows(t, trace)
 	require.Equal(t, 1, rows.Len())
 	span := traceStructField(t, rows, "spanData").(*array.Struct)
@@ -681,7 +681,7 @@ func TestTraceWaterfallAndExactDetails(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, value, field.Value.Value())
 	}
-	previews := readArrowDataset(t, h, "getTraceColumnPreviews", `{"traceID":"`+testTraceIDHex+`","columns":[{"source":"span","key":"deep"},{"source":"span","key":"missing"}]}`)
+	previews := readArrowDataset(t, h, "getTraceColumnPreviews", `{"traceId":"`+testTraceIDHex+`","columns":[{"source":"span","key":"deep"},{"source":"span","key":"missing"}]}`)
 	require.Equal(t, int64(2), previews.NumRows())
 	values := previews.Column(previews.Schema().FieldIndices("values")[0]).(*array.List)
 	texts := traceStructField(t, values.ListValues().(*array.Struct), "preview").(*array.String)
@@ -690,10 +690,10 @@ func TestTraceWaterfallAndExactDetails(t *testing.T) {
 	start, end := values.ValueOffsets(1)
 	require.Equal(t, start, end, "missing is not received null")
 	for _, id := range []string{testTraceIDHex, "00000000000000000000000000000002"} {
-		params, err := json.Marshal(map[string]any{"traceID": id, "spanID": "0000000000000001"})
+		params, err := json.Marshal(map[string]any{"traceId": id, "spanId": "0000000000000001"})
 		require.NoError(t, err)
 		detail := readArrowDataset(t, h, "getSpan", string(params))
-		require.Equal(t, id, detail.Column(detail.Schema().FieldIndices("traceID")[0]).(*array.String).Value(0))
+		require.Equal(t, id, detail.Column(detail.Schema().FieldIndices("traceId")[0]).(*array.String).Value(0))
 		full := traceStructField(t, traceRows(t, detail), "spanData").(*array.Struct)
 		require.Equal(t, 1, traceStructField(t, full, "links").(*array.List).ListValues().Len())
 		attrs := readArrowVariant(t, traceStructField(t, full, "attributes"), 0).Value().(pv.ObjectValue)
@@ -727,7 +727,7 @@ func TestTraceWaterfallAndExactDetails(t *testing.T) {
 	child.SetEndTimestamp(175)
 	child.Attributes().PutStr("new.span.key", "received later")
 	require.NoError(t, h.store.WithConn(func(conn driver.Conn) error { return spans.Ingest(t.Context(), conn, added) }))
-	refreshed := readArrowDataset(t, h, "getTraceView", `{"traceID":"`+testTraceIDHex+`"}`)
+	refreshed := readArrowDataset(t, h, "getTraceView", `{"traceId":"`+testTraceIDHex+`"}`)
 	require.Equal(t, 2, traceRows(t, refreshed).Len())
 	catalogue := refreshed.Column(refreshed.Schema().FieldIndices("availableColumns")[0]).(*array.List).ListValues().(*array.Struct)
 	newKeys := traceStructField(t, catalogue, "key").(*array.String)
@@ -736,7 +736,7 @@ func TestTraceWaterfallAndExactDetails(t *testing.T) {
 		retained = append(retained, newKeys.Value(i))
 	}
 	require.Subset(t, retained, []string{"deep", "unselected.resource", "new.resource.key", "new.scope.key", "new.span.key"})
-	missing, err := h.readArrow(t.Context(), "getSpan", json.RawMessage(`{"traceID":"00000000000000000000000000000002","spanID":"0000000000000002"}`))
+	missing, err := h.readArrow(t.Context(), "getSpan", json.RawMessage(`{"traceId":"00000000000000000000000000000002","spanId":"0000000000000002"}`))
 	require.NoError(t, err)
 	defer missing.Close()
 	require.Zero(t, missing.NumRows(), "a matching span ID in another trace is not this record")

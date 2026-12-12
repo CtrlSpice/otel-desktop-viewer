@@ -161,7 +161,7 @@ describe('arrow-evals decoders', () => {
         primaryMetricMean: 1,
         toolCallCount: 1,
         hasToolError: false,
-        traceID: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+        traceId: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
       },
       comparableRunIDs: ['22222222-2222-2222-2222-222222222222'],
       graders: ['reward'],
@@ -242,7 +242,7 @@ describe('arrow-evals decoders', () => {
       '22222222-2222-2222-2222-222222222222',
     ])
     expect(detail.graders).toEqual(['reward'])
-    expect(detail.traceID).toBe('aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa')
+    expect(detail.traceId).toBe('aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa')
     expect(detail.cases).toHaveLength(1)
     expect(detail.cases[0]).toMatchObject({
       id: 'case-1',
@@ -301,7 +301,7 @@ describe('arrow-evals decoders', () => {
           name: 'sonnet',
           source: 'harbor',
           observedTimestamp: 1_700_000_000n,
-          traceID: 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb',
+          traceId: 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb',
           caseFound: true,
           caseOrdinal: 0,
           caseName: 'checkout-500',
@@ -779,8 +779,8 @@ describe('arrow-evals decoders', () => {
           caseCount: 2,
           runCount: 1,
           tracedStepCount: 1,
-          sampleTraceID: 'trace-1',
-          sampleSpanID: 'span-1',
+          sampleTraceId: 'trace-1',
+          sampleSpanId: 'span-1',
         },
         {
           kind: 'model',
@@ -791,8 +791,8 @@ describe('arrow-evals decoders', () => {
           caseCount: 1,
           runCount: 1,
           tracedStepCount: 0,
-          sampleTraceID: null,
-          sampleSpanID: null,
+          sampleTraceId: null,
+          sampleSpanId: null,
         },
       ],
       errorPatterns: [
@@ -807,8 +807,8 @@ describe('arrow-evals decoders', () => {
           caseCount: 2,
           runCount: 1,
           tracedStepCount: 1,
-          sampleTraceID: 'trace-1',
-          sampleSpanID: 'span-1',
+          sampleTraceId: 'trace-1',
+          sampleSpanId: 'span-1',
         },
       ],
       matches: [
@@ -823,8 +823,8 @@ describe('arrow-evals decoders', () => {
           hitCount: 2,
           firstStepID: 'step-2',
           firstStepOrder: 2,
-          firstTraceID: 'trace-1',
-          firstSpanID: 'span-1',
+          firstTraceId: 'trace-1',
+          firstSpanId: 'span-1',
         },
       ],
     })
@@ -841,8 +841,8 @@ describe('arrow-evals decoders', () => {
       caseCount: 2,
       runCount: 1,
       tracedStepCount: 1,
-      sampleTraceID: 'trace-1',
-      sampleSpanID: 'span-1',
+      sampleTraceId: 'trace-1',
+      sampleSpanId: 'span-1',
     })
     expect(facets.toolFacets[1]).toMatchObject({
       kind: 'model',
@@ -869,8 +869,8 @@ describe('arrow-evals decoders', () => {
       hitCount: 2,
       firstStepID: 'step-2',
       firstStepOrder: 2,
-      firstTraceID: 'trace-1',
-      firstSpanID: 'span-1',
+      firstTraceId: 'trace-1',
+      firstSpanId: 'span-1',
     })
 
     const emptyFacets = evalStepErrorFacets(

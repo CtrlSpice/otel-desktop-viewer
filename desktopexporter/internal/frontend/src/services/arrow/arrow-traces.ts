@@ -91,12 +91,12 @@ function eventData(frame: ArrowFrame, row: number): EventData {
 
 function linkData(frame: ArrowFrame, row: number): LinkData {
   return cachedView({
-    get traceID() {
-      const cell = frame.cell('traceID', row)
+    get traceId() {
+      const cell = frame.cell('traceId', row)
       return cell.isNull ? null : cell.text()
     },
-    get spanID() {
-      const cell = frame.cell('spanID', row)
+    get spanId() {
+      const cell = frame.cell('spanId', row)
       return cell.isNull ? null : cell.text()
     },
     get traceState() {
@@ -131,7 +131,7 @@ function linkData(frame: ArrowFrame, row: number): LinkData {
 
 /** Native timestamps stay absolute; resource/scope references share lazy views. */
 export function traceData(frame: ArrowFrame): TraceData {
-  const traceID = frame.cell('traceID', 0).text()
+  const traceId = frame.cell('traceId', 0).text()
   const resources = rowViews(
     new ArrowFrame(frame.cell('resources', 0).list()),
     resourceData
@@ -145,15 +145,15 @@ export function traceData(frame: ArrowFrame): TraceData {
     (nodes, row): SpanNode => {
       const data = nodes.cell('spanData', row).struct()
       const spanData: SpanData = cachedView({
-        traceID,
+        traceId,
         get traceState() {
           return text(data, 0, 'traceState')
         },
-        get spanID() {
-          return data.cell('spanID', 0).text()
+        get spanId() {
+          return data.cell('spanId', 0).text()
         },
-        get parentSpanID() {
-          const cell = data.cell('parentSpanID', 0)
+        get parentSpanId() {
+          const cell = data.cell('parentSpanId', 0)
           return cell.isNull ? null : cell.text()
         },
         get flags() {
@@ -202,13 +202,13 @@ export function traceData(frame: ArrowFrame): TraceData {
         get resource() {
           return resources[data.cell('r', 0).number() - 1]!
         },
-        get resourceSchemaURL() {
+        get resourceSchemaUrl() {
           const owners = new ArrowFrame(frame.cell('resources', 0).list())
           return owners.has('schemaUrl')
             ? text(owners, data.cell('r', 0).number() - 1, 'schemaUrl')
             : ''
         },
-        get scopeSchemaURL() {
+        get scopeSchemaUrl() {
           const owners = new ArrowFrame(frame.cell('scopes', 0).list())
           return owners.has('schemaUrl')
             ? text(owners, data.cell('s', 0).number() - 1, 'schemaUrl')
@@ -254,7 +254,7 @@ export function traceData(frame: ArrowFrame): TraceData {
     }
   )
   return {
-    traceID,
+    traceId,
     get unplacedSpanCount() {
       return frame.cell('unplacedSpanCount', 0).number()
     },
@@ -264,7 +264,7 @@ export function traceData(frame: ArrowFrame): TraceData {
 
 /** Tree-only views retain native nested buffers; no full span objects are fabricated. */
 export function traceWaterfallData(frame: ArrowFrame): TraceWaterfallData {
-  const traceID = frame.cell('traceID', 0).text()
+  const traceId = frame.cell('traceId', 0).text()
   const resources = new ArrowFrame(frame.cell('resources', 0).list())
   const scopes = new ArrowFrame(frame.cell('scopes', 0).list())
   const resourceViews = rowViews(resources, (f, i) => ({
@@ -278,7 +278,7 @@ export function traceWaterfallData(frame: ArrowFrame): TraceWaterfallData {
   }))
   const nodes = new ArrowFrame(frame.cell('spans', 0).list())
   return {
-    traceID,
+    traceId,
     unplacedSpanCount: frame.cell('unplacedSpanCount', 0).number(),
     availableColumns: rowViews(
       new ArrowFrame(frame.cell('availableColumns', 0).list()),
@@ -295,11 +295,11 @@ export function traceWaterfallData(frame: ArrowFrame): TraceWaterfallData {
       const kindCode = data.cell('kindCode', 0).number()
       const statusCodeValue = data.cell('statusCodeValue', 0).number()
       const spanData: WaterfallSpanData = {
-        traceID,
-        spanID: text(data, 0, 'spanID'),
-        parentSpanID: data.cell('parentSpanID', 0).isNull
+        traceId,
+        spanId: text(data, 0, 'spanId'),
+        parentSpanId: data.cell('parentSpanId', 0).isNull
           ? null
-          : text(data, 0, 'parentSpanID'),
+          : text(data, 0, 'parentSpanId'),
         name: text(data, 0, 'name'),
         get traceState() {
           return text(data, 0, 'traceState')
@@ -347,7 +347,7 @@ export function traceWaterfallData(frame: ArrowFrame): TraceWaterfallData {
           ? rowViews(
               new ArrowFrame(data.cell('columnValues', 0).list()),
               (c, row) => ({
-                spanID: text(data, 0, 'spanID'),
+                spanId: text(data, 0, 'spanId'),
                 source: columnSource(text(c, row, 'source')),
                 key: text(c, row, 'key'),
                 values: rowViews(
@@ -377,7 +377,7 @@ export function traceWaterfallData(frame: ArrowFrame): TraceWaterfallData {
 
 export function traceColumnPreviews(frame: ArrowFrame): TraceColumnPreview[] {
   return rowViews(frame, (f, i) => ({
-    spanID: text(f, i, 'spanID'),
+    spanId: text(f, i, 'spanId'),
     source: columnSource(text(f, i, 'source')),
     key: text(f, i, 'key'),
     values: rowViews(new ArrowFrame(f.cell('values', i).list()), (v, j) => ({

@@ -21,11 +21,11 @@ export function createRouteContext(): RouteContext {
   const queries = $state<Partial<Record<SignalName, string>>>({})
   const traceSelections: RouteContext['traceSelections'] = new Map()
   function remember(current: Route) {
-    const traceID = signalIdFromPath('traces', current.path)
-    if (traceID) {
+    const traceId = signalIdFromPath('traces', current.path)
+    if (traceId) {
       const { span, focus } = current.query
-      if (span || focus) traceSelections.set(traceID, { span, focus })
-      else traceSelections.delete(traceID)
+      if (span || focus) traceSelections.set(traceId, { span, focus })
+      else traceSelections.delete(traceId)
     }
     for (const signal of ['traces', 'metrics', 'logs'] as const) {
       if (

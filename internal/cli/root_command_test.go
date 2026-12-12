@@ -528,9 +528,9 @@ func TestSubcommandDefaultEndpointFromSavedSettings(t *testing.T) {
 				case "discoverTelemetry":
 					body = `{"jsonrpc":"2.0","id":1,"result":{"rows":[],"truncated":false}}`
 				case "getTraceOverview":
-					body = `{"jsonrpc":"2.0","id":1,"result":{"trace":{"traceID":"0123456789abcdef0123456789abcdef","spanCount":0,"logCount":0,"startTime":"0","durationNs":"0"},"spans":[],"logs":[]}}`
+					body = `{"jsonrpc":"2.0","id":1,"result":{"trace":{"traceId":"0123456789abcdef0123456789abcdef","spanCount":0,"logCount":0,"startTime":"0","durationNs":"0"},"spans":[],"logs":[]}}`
 				case "getSpan":
-					body = `{"jsonrpc":"2.0","id":1,"result":{"status":"notFound","spanID":"000000000000002a"}}`
+					body = `{"jsonrpc":"2.0","id":1,"result":{"status":"notFound","spanId":"000000000000002a"}}`
 				case "getEvalRunView":
 					body = `{"jsonrpc":"2.0","id":1,"result":{"run":{"id":"018f0000-0000-7000-8000-000000000001","evaluation":"ev","name":"nm","source":"src","observedTimestamp":"1","caseCount":0,"resultCount":0,"passedCount":0,"failedCount":0,"errorCount":0,"hasPassRule":false,"hasError":false,"toolCallCount":0,"hasToolError":false,"summaryGrades":[]},"comparableRunIDs":[],"graders":[],"cases":[],"results":[],"grades":[],"steps":[]}}`
 				case "getStats":

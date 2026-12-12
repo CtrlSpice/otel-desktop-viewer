@@ -65,9 +65,9 @@
     label,
     itemSnippet,
     // Default assumes items carry an `id` (logs, metrics); pages whose
-    // items key differently (traces: traceID) must pass itemKey.
+    // items key differently (traces: traceId) must pass itemKey.
     // SAFETY: Callers using the default itemKey contract provide items with an id;
-    // trace callers supply their traceID-specific itemKey instead.
+    // trace callers supply their traceId-specific itemKey instead.
     itemKey = (item: T) => (item as { id: string }).id,
     sortKey,
     onRefresh,

@@ -327,7 +327,7 @@ func TestBuildOperatorCondition(t *testing.T) {
 		{
 			name:        "wire ID field strips dashes and lowercases",
 			expression:  "replace(l.trace_id::varchar, '-', '')",
-			fieldName:   "traceID",
+			fieldName:   "traceId",
 			operator:    "=",
 			value:       "ABCD-0000-0000-0000-000000000001",
 			expectedSQL: "replace(l.trace_id::varchar, '-', '') = $3",
@@ -351,7 +351,7 @@ func TestBuildOperatorCondition(t *testing.T) {
 			}
 
 			resolved := Text(tt.expression)
-			if tt.fieldName == "traceID" {
+			if tt.fieldName == "traceId" {
 				resolved = WireID(tt.expression)
 			}
 			sql, err := BuildOperatorCondition(resolved, query, &params)

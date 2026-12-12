@@ -14,8 +14,8 @@ const logs: LogFixture[] = [firstID, secondID].map((logRef, index) => ({
   logRef,
   timestamp: index === 0 ? '0' : '1700000000123456789',
   observedTimestamp: '1700000000987654321',
-  traceID: null,
-  spanID: null,
+  traceId: null,
+  spanId: null,
   severityText: index === 0 ? 'ERROR' : 'INFO',
   severityNumber: index === 0 ? 17 : 9,
   body: { kind: 'string', value: `Full body ${index}: exact retained text` },
@@ -388,10 +388,10 @@ test('Details pins enriched trace context above scrolling fields', async ({
   // Finish the initial record load before replacing its RPC fixture and
   // reloading; otherwise this handler can also catch the old page's getLog.
   await expect(page.getByRole('table', { name: 'Log fields' })).toBeVisible()
-  const traceID = '00000000000000000000000000000011'
-  const spanID = '0000000000000001'
+  const traceId = '00000000000000000000000000000011'
+  const spanId = '0000000000000001'
   const traceData: TraceFixture = {
-    traceID,
+    traceId,
     traceStart: '1700000000000000000',
     unplacedSpanCount: 0,
     resources: { '0': { attributes: [], droppedAttributesCount: 0 } },
@@ -404,8 +404,8 @@ test('Details pins enriched trace context above scrolling fields', async ({
         matched: true,
         spanData: {
           traceState: '',
-          spanID,
-          parentSpanID: null,
+          spanId,
+          parentSpanId: null,
           flags: 0,
           name: 'POST /checkout',
           kindCode: 2,
@@ -436,7 +436,7 @@ test('Details pins enriched trace context above scrolling fields', async ({
         json: {
           jsonrpc: '2.0',
           id,
-          result: { ...logs[0]!, traceID, spanID },
+          result: { ...logs[0]!, traceId, spanId },
         },
       })
     }
@@ -445,7 +445,7 @@ test('Details pins enriched trace context above scrolling fields', async ({
       params.sql.includes('with requested(trace_id, span_id)')
     ) {
       associatedFetches++
-      expect(params.sql).toContain(spanID)
+      expect(params.sql).toContain(spanId)
       return route.fulfill({
         json: {
           jsonrpc: '2.0',
@@ -453,8 +453,8 @@ test('Details pins enriched trace context above scrolling fields', async ({
           result: {
             rows: [
               [
-                traceID,
-                spanID,
+                traceId,
+                spanId,
                 'POST /checkout',
                 'api',
                 '1700000000000000000',
@@ -474,7 +474,7 @@ test('Details pins enriched trace context above scrolling fields', async ({
           id,
           result: [
             {
-              traceID,
+              traceId,
               hasRootSpan: true,
               rootSpan: { name: 'POST /checkout', serviceName: 'api' },
               startTime: '1700000000000000000',
@@ -509,12 +509,12 @@ test('Details pins enriched trace context above scrolling fields', async ({
   const traceLink = panel
     .locator('[data-detail-section="log"] .detail-bubble__action')
     .getByRole('link', {
-      name: `Open span ${spanID} in trace ${traceID}`,
+      name: `Open span ${spanId} in trace ${traceId}`,
       exact: true,
     })
   await expect(traceLink).toHaveAttribute(
     'href',
-    `/traces/${traceID}?time=all&span=${spanID}`
+    `/traces/${traceId}?time=all&span=${spanId}`
   )
   expect(waterfallFetches).toBe(0)
   expect(associatedFetches).toBe(1)
@@ -576,8 +576,8 @@ test('Details pins enriched trace context above scrolling fields', async ({
     )
   }
   await traceLink.click()
-  await expect(page).toHaveURL(new RegExp(`/traces/${traceID}\\?`))
-  expect(new URL(page.url()).searchParams.get('span')).toBe(spanID)
+  await expect(page).toHaveURL(new RegExp(`/traces/${traceId}\\?`))
+  expect(new URL(page.url()).searchParams.get('span')).toBe(spanId)
   expect(new URL(page.url()).searchParams.get('time')).toBe('all')
   const counts = page
     .locator('.signal-row .badge-count')
@@ -1816,7 +1816,7 @@ test('discovered columns retain typed values, provenance, drafts and saved selec
   ]
   const detail: LogFixture = {
     ...logs[0]!,
-    resourceSchemaURL: 'https://example.test/schema',
+    resourceSchemaUrl: 'https://example.test/schema',
     attributes: values
       .filter(
         entry =>

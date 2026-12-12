@@ -37,12 +37,12 @@ export const logAPI = {
   },
 
   getTraceLogSummaries: async (
-    traceID: string,
+    traceId: string,
     signal?: AbortSignal
   ): Promise<TraceLogSummary[]> => {
     const rawData = await callArrow(
       'getTraceLogSummaries',
-      named({ traceID }),
+      named({ traceId }),
       signal
     )
     return rowViews(rawData, traceLogSummary)
@@ -50,13 +50,13 @@ export const logAPI = {
 
   /** Full logs for one exact received trace/span pair. No trace-wide association. */
   getSpanLogs: async (
-    traceID: string,
-    spanID: string,
+    traceId: string,
+    spanId: string,
     signal?: AbortSignal
   ): Promise<LogData[]> => {
     const result = await callArrow(
       'getSpanLogs',
-      named({ traceID, spanID }),
+      named({ traceId, spanId }),
       signal
     )
     return rowViews(result, logData)

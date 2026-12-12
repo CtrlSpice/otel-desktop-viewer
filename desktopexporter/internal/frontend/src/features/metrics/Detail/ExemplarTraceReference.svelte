@@ -13,7 +13,7 @@
   import type { Exemplar } from '@/types/api-types'
 
   let { exemplar }: { exemplar: Exemplar } = $props()
-  const refKey = $derived(`${exemplar.traceID ?? ''}\0${exemplar.spanID ?? ''}`)
+  const refKey = $derived(`${exemplar.traceId ?? ''}\0${exemplar.spanId ?? ''}`)
   let checked = $state<{
     key: string
     traceMissing: boolean
@@ -27,28 +27,28 @@
     !reference.pending && checked?.key === refKey ? checked : null
   )
   const patch = $derived(
-    exemplar.spanID ? { [SPAN_PARAM]: exemplar.spanID } : undefined
+    exemplar.spanId ? { [SPAN_PARAM]: exemplar.spanId } : undefined
   )
   const traceOnlyHref = $derived(
-    exemplar.traceID ? itemHref('traces', exemplar.traceID) : undefined
+    exemplar.traceId ? itemHref('traces', exemplar.traceId) : undefined
   )
   const href = $derived(
-    exemplar.traceID ? itemHref('traces', exemplar.traceID, patch) : undefined
+    exemplar.traceId ? itemHref('traces', exemplar.traceId, patch) : undefined
   )
 
   $effect(() => {
-    const { traceID, spanID } = exemplar
+    const { traceId, spanId } = exemplar
     const key = refKey
     checked = null
-    if (!traceID) {
+    if (!traceId) {
       reference.cancel()
       return
     }
     void reference.load(
       async signal => {
-        if (spanID) {
+        if (spanId) {
           const spans = await telemetryAPI.getSpanTimings(
-            [{ traceID, spanID }],
+            [{ traceId, spanId }],
             signal
           )
           signal.throwIfAborted()
@@ -56,7 +56,7 @@
             return { traceMissing: false, spanMissing: false }
           }
           const traceSummary = await telemetryAPI.getTraceSummary(
-            traceID,
+            traceId,
             signal
           )
           signal.throwIfAborted()
@@ -65,7 +65,7 @@
             spanMissing: traceSummary !== null,
           }
         }
-        const traceSummary = await telemetryAPI.getTraceSummary(traceID, signal)
+        const traceSummary = await telemetryAPI.getTraceSummary(traceId, signal)
         signal.throwIfAborted()
         return {
           traceMissing: traceSummary === null,
@@ -79,52 +79,52 @@
     return () => reference.cancel()
   })
 
-  function open(event: MouseEvent, selectSpan = Boolean(exemplar.spanID)) {
-    if (!exemplar.traceID || !isPlainLeftClick(event)) return
+  function open(event: MouseEvent, selectSpan = Boolean(exemplar.spanId)) {
+    if (!exemplar.traceId || !isPlainLeftClick(event)) return
     event.preventDefault()
     detailPanel.reveal()
     navigateToItem(
       'traces',
-      exemplar.traceID,
+      exemplar.traceId,
       'push',
       selectSpan ? patch : undefined
     )
   }
 </script>
 
-{#if currentCheck?.traceMissing && exemplar.traceID}
+{#if currentCheck?.traceMissing && exemplar.traceId}
   <UnavailableTelemetryReference
-    traceID={exemplar.traceID}
-    spanID={exemplar.spanID}
+    traceId={exemplar.traceId}
+    spanId={exemplar.spanId}
   />
-{:else if currentCheck?.spanMissing && exemplar.traceID}
+{:else if currentCheck?.spanMissing && exemplar.traceId}
   <UnavailableTelemetryReference
-    traceID={exemplar.traceID}
-    spanID={exemplar.spanID}
+    traceId={exemplar.traceId}
+    spanId={exemplar.spanId}
     traceHref={traceOnlyHref}
     onopen={event => open(event, false)}
   />
 {:else}
-  {#if exemplar.traceID}
+  {#if exemplar.traceId}
     <a
       class="link font-sans text-sm text-base-content"
       {href}
-      onclick={event => open(event, Boolean(exemplar.spanID))}
+      onclick={event => open(event, Boolean(exemplar.spanId))}
     >
-      trace: <Identifier value={exemplar.traceID} />
+      trace: <Identifier value={exemplar.traceId} />
     </a>
   {/if}
-  {#if exemplar.spanID && exemplar.traceID}
+  {#if exemplar.spanId && exemplar.traceId}
     <a
       class="link font-sans text-sm text-base-content"
       {href}
-      onclick={event => open(event, Boolean(exemplar.spanID))}
+      onclick={event => open(event, Boolean(exemplar.spanId))}
     >
-      span: <Identifier value={exemplar.spanID} />
+      span: <Identifier value={exemplar.spanId} />
     </a>
-  {:else if exemplar.spanID}
+  {:else if exemplar.spanId}
     <span class="font-sans text-sm text-base-content">
-      span: <Identifier value={exemplar.spanID} />
+      span: <Identifier value={exemplar.spanId} />
     </span>
   {/if}
 {/if}

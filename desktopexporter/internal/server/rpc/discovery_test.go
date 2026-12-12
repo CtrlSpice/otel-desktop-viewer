@@ -976,7 +976,7 @@ func TestServiceMapConnections(t *testing.T) {
 	delete(options, "term")
 	children := read(map[string]any{"kind": "connection-spans", "serviceIdentity": identity, "targetIdentity": workerIdentity})
 	require.Len(t, children.Rows, 3)
-	require.Contains(t, string(children.Rows[0][0]), `"spanID":"0200000000000000"`)
+	require.Contains(t, string(children.Rows[0][0]), `"spanId":"0200000000000000"`)
 	evidence := map[string]any{"kind": "connection-spans", "serviceIdentity": identity, "targetIdentity": workerIdentity, "limit": 1, "offset": 1}
 	require.Equal(t, children.Rows[1:2], read(evidence).Rows)
 	require.True(t, read(evidence).Truncated)
@@ -1048,7 +1048,7 @@ func TestDiscoverySQLInputBoundaries(t *testing.T) {
 	}}))
 	require.Error(t, err)
 	for _, method := range []string{"getTraceView", "getTraceColumnPreviews"} {
-		wire, err := json.Marshal(map[string]any{"traceID": traceID, "columns": []map[string]string{{"source": "span", "key": hostile}}})
+		wire, err := json.Marshal(map[string]any{"traceId": traceID, "columns": []map[string]string{{"source": "span", "key": hostile}}})
 		require.NoError(t, err)
 		readArrowDataset(t, h, method, string(wire))
 	}
@@ -1062,8 +1062,8 @@ func TestDiscoverySQLInputBoundaries(t *testing.T) {
 		params map[string]any
 	}{
 		{"discoverTelemetry", map[string]any{"options": map[string]any{"kind": "keys", "signal": "traces", "ownerType": "event", "startTime": "0' OR true --"}}},
-		{"getTraceView", map[string]any{"traceID": traceID, "columns": []map[string]string{{"source": hostile, "key": hostile}}}},
-		{"getTraceColumnPreviews", map[string]any{"traceID": traceID, "columns": []map[string]string{{"source": hostile, "key": hostile}}}},
+		{"getTraceView", map[string]any{"traceId": traceID, "columns": []map[string]string{{"source": hostile, "key": hostile}}}},
+		{"getTraceColumnPreviews", map[string]any{"traceId": traceID, "columns": []map[string]string{{"source": hostile, "key": hostile}}}},
 		{"searchTraceSummaries", map[string]any{"startTime": nil, "endTime": nil, "sort": map[string]string{"field": "duration", "direction": "desc; DROP TABLE spans"}}},
 		{"searchLogPage", map[string]any{"startTime": nil, "endTime": nil, "columns": []map[string]string{{"source": hostile, "kind": "attribute", "key": hostile}}}},
 	} {

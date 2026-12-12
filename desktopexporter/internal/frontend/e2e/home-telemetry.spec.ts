@@ -11,9 +11,9 @@ test('service inspection scopes the counted Telemetry tabs with independent 25-c
     { kind: 'string', value: 'checkout' },
     { kind: 'int64', value: '7' },
   ])
-  const traceID = '11111111111111111111111111111111'
-  const spanID = '0000000000000001'
-  const otherSpanID = '0000000000000002'
+  const traceId = '11111111111111111111111111111111'
+  const spanId = '0000000000000001'
+  const otherSpanId = '0000000000000002'
   const requests: { method: string; params: Record<string, unknown> }[] = []
   await page.addInitScript(() => {
     localStorage.setItem('signal-drawer:open', 'true')
@@ -74,16 +74,16 @@ test('service inspection scopes the counted Telemetry tabs with independent 25-c
       if (method === 'searchTraceSummaries')
         return [
           {
-            traceID,
+            traceId,
             hasRootSpan: true,
             rootSpan: { name: 'checkout request', serviceName: 'checkout' },
             startTime: '1792692000000000000',
             durationNs: '10000000',
             spanCount: 100,
             errorCount: 0,
-            matchedSpans: [spanID, otherSpanID].map(spanID => ({
-              traceID,
-              spanID,
+            matchedSpans: [spanId, otherSpanId].map(id => ({
+              traceId,
+              spanId: id,
             })),
           },
         ]
@@ -231,8 +231,8 @@ test('service inspection scopes the counted Telemetry tabs with independent 25-c
   await selectSignal('traces')
   const link = traces.getByRole('link')
   const href = new URL((await link.getAttribute('href'))!, page.url())
-  expect(href.pathname).toBe(`/traces/${traceID}`)
-  expect(href.searchParams.get('span')).toBe(spanID)
+  expect(href.pathname).toBe(`/traces/${traceId}`)
+  expect(href.searchParams.get('span')).toBe(spanId)
   expect(href.searchParams.get('q')).toBeNull()
   expect(href.searchParams.get('time')).toBe('all')
   const queries = requests.filter(

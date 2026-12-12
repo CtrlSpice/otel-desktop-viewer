@@ -91,10 +91,10 @@ const FIELD_CELLS: Record<
     }),
     'status.code': span => enumCell(span.statusCodeValue, span.statusCode),
     'status.message': span => scalarCell(span.statusMessage),
-    traceId: span => scalarCell(span.traceID),
+    traceId: span => scalarCell(span.traceId),
     traceState: span => scalarCell(span.traceState),
-    spanId: span => scalarCell(span.spanID),
-    parentSpanId: span => scalarCell(span.parentSpanID),
+    spanId: span => scalarCell(span.spanId),
+    parentSpanId: span => scalarCell(span.parentSpanId),
     flags: span => scalarCell(span.flags, true),
     droppedAttributesCount: span =>
       scalarCell(span.droppedAttributesCount, true),

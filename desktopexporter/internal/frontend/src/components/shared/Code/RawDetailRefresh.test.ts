@@ -19,9 +19,9 @@ afterEach(() => {
 const resource = { attributes: [], droppedAttributesCount: 0 }
 const scope = { ...resource, name: '', version: '' }
 const span: SpanData = {
-  traceID: 'trace',
-  spanID: 'span',
-  parentSpanID: null,
+  traceId: 'trace',
+  spanId: 'span',
+  parentSpanId: null,
   name: 'span',
   flags: 0,
   kind: 'Internal',
@@ -52,8 +52,8 @@ const log: LogData = {
   logRef: 'log',
   timestamp: 1n,
   observedTimestamp: 1n,
-  traceID: null,
-  spanID: null,
+  traceId: null,
+  spanId: null,
   severityText: 'INFO',
   severityNumber: 9,
   body: { kind: 'string', value: 'old' },
@@ -66,7 +66,7 @@ const log: LogData = {
 }
 const correlated: TraceLogSummary = {
   logRef: 'correlated',
-  spanID: 'span',
+  spanId: 'span',
   timestamp: 1n,
   severityText: 'INFO',
   severityNumber: 9,
@@ -188,7 +188,7 @@ describe('raw Details response invalidation', () => {
           componentProps: {
             span: {
               ...span,
-              spanID: 'next',
+              spanId: 'next',
               events: [
                 {
                   name: 'new-span-event',

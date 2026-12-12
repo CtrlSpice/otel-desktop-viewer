@@ -788,9 +788,9 @@ func formatMetricDetail(raw json.RawMessage, seriesSelected bool) (string, error
 	}
 	output := "METRIC\n" + detailTable(fields, [][]any{detailFieldValues(document, fields)}) +
 		"\nMETADATA\n" + formatDetailAttributes(document["metadata"].([]any)) +
-		"\nRESOURCE\n" + detailTable([]string{"schemaURL", "droppedAttributesCount"}, [][]any{{resource["schemaUrl"], resource["droppedAttributesCount"]}}) +
+		"\nRESOURCE\n" + detailTable([]string{"schemaUrl", "droppedAttributesCount"}, [][]any{{resource["schemaUrl"], resource["droppedAttributesCount"]}}) +
 		"\nRESOURCE ATTRIBUTES\n" + formatDetailAttributes(resource["attributes"].([]any)) +
-		"\nSCOPE\n" + detailTable([]string{"name", "version", "schemaURL", "droppedAttributesCount"}, [][]any{{scope["name"], scope["version"], scope["schemaUrl"], scope["droppedAttributesCount"]}}) +
+		"\nSCOPE\n" + detailTable([]string{"name", "version", "schemaUrl", "droppedAttributesCount"}, [][]any{{scope["name"], scope["version"], scope["schemaUrl"], scope["droppedAttributesCount"]}}) +
 		"\nSCOPE ATTRIBUTES\n" + formatDetailAttributes(scope["attributes"].([]any))
 	if !seriesSelected {
 		columns := []string{"seriesRef", "attributes", "datapointCount", "firstDatapointTimestamp", "lastDatapointTimestamp"}

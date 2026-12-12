@@ -45,8 +45,8 @@ function makeDatapoint(overrides: Partial<SumDataPoint> = {}): SumDataPoint {
         doubleValue: 42,
         intValue: null,
         timestamp: 1_700_000_000_000_000_000n,
-        traceID: 'trace-ex',
-        spanID: 'span-ex',
+        traceId: 'trace-ex',
+        spanId: 'span-ex',
         filteredAttributes: [],
       },
     ],
@@ -529,8 +529,8 @@ describe('SeriesDatapointList pagination and keyboard access', () => {
               doubleValue: null,
               intValue: 9_223_372_036_854_775_807n,
               timestamp: 1_700_000_000_000_000_000n,
-              traceID: null,
-              spanID: null,
+              traceId: null,
+              spanId: null,
               filteredAttributes: [],
             },
             {
@@ -538,8 +538,8 @@ describe('SeriesDatapointList pagination and keyboard access', () => {
               doubleValue: null,
               intValue: null,
               timestamp: 1_700_000_000_000_000_001n,
-              traceID: null,
-              spanID: null,
+              traceId: null,
+              spanId: null,
               filteredAttributes: [],
             },
           ],
@@ -631,15 +631,15 @@ describe('SeriesDatapointList exemplar trace correlation', () => {
 
   it.each([null, 'B'.repeat(16)])(
     'renders zero links when the referenced trace is missing without changing exemplar evidence (span: %s)',
-    async spanID => {
+    async spanId => {
       getSpanTimings.mockResolvedValue([])
       getTraceSummary.mockResolvedValue(null)
       const dp = makeDatapoint()
       dp.exemplars = [
         {
           ...dp.exemplars[0]!,
-          traceID: 'A'.repeat(32),
-          spanID,
+          traceId: 'A'.repeat(32),
+          spanId,
           filteredAttributes: [
             { key: 'sample', value: { kind: 'string', value: 'recorded' } },
           ],
@@ -654,17 +654,17 @@ describe('SeriesDatapointList exemplar trace correlation', () => {
       expect(screen.getByText(/^time:/)).toBeVisible()
       expect(screen.getByText('sample: recorded')).toBeVisible()
       expect(screen.getByTitle('A'.repeat(32))).toBeVisible()
-      if (spanID) expect(screen.getByTitle(spanID)).toBeVisible()
+      if (spanId) expect(screen.getByTitle(spanId)).toBeVisible()
       expect(screen.queryAllByRole('link')).toHaveLength(0)
     }
   )
 
   it('links only the trace ID without span param when an exemplar span is missing from a stored trace', async () => {
-    const traceID = 'A'.repeat(32)
-    const spanID = 'B'.repeat(16)
+    const traceId = 'A'.repeat(32)
+    const spanId = 'B'.repeat(16)
     getSpanTimings.mockResolvedValue([])
     getTraceSummary.mockResolvedValue({
-      traceID,
+      traceId,
       hasRootSpan: true,
       rootSpan: { name: 'GET /items', serviceName: 'api' },
       startTime: 1_700_000_000_000_000_000n,
@@ -676,8 +676,8 @@ describe('SeriesDatapointList exemplar trace correlation', () => {
     dp.exemplars = [
       {
         ...dp.exemplars[0]!,
-        traceID,
-        spanID,
+        traceId,
+        spanId,
       },
     ]
     renderWithContexts(SeriesDatapointListHarness, {
@@ -687,17 +687,17 @@ describe('SeriesDatapointList exemplar trace correlation', () => {
     await screen.findByText('(unavailable)')
     expect(screen.queryByRole('link', { name: /^Open span/ })).toBeNull()
     const traceLink = screen.getByRole('link', {
-      name: `Open trace ${traceID}`,
+      name: `Open trace ${traceId}`,
     })
     expect(screen.getAllByRole('link')).toHaveLength(1)
     expect(traceLink).toHaveAttribute(
       'href',
-      `/traces/${traceID}?start=0&end=1`
+      `/traces/${traceId}?start=0&end=1`
     )
-    expect(screen.getByTitle(spanID).closest('a')).toBeNull()
+    expect(screen.getByTitle(spanId).closest('a')).toBeNull()
 
     await userEvent.click(traceLink)
-    expect(window.location.pathname).toBe(`/traces/${traceID}`)
+    expect(window.location.pathname).toBe(`/traces/${traceId}`)
     expect(window.location.search).toBe('?start=0&end=1')
   })
 
@@ -744,8 +744,8 @@ describe('SeriesDatapointList exemplar trace correlation', () => {
   it('refreshes the reference in place when refreshed exemplar data arrives', async () => {
     getSpanTimings.mockResolvedValueOnce([]).mockResolvedValueOnce([
       {
-        traceID: 'trace-ex',
-        spanID: 'span-ex',
+        traceId: 'trace-ex',
+        spanId: 'span-ex',
         name: 'Arrived span',
         serviceName: 'worker',
         startTime: 0n,

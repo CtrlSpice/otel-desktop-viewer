@@ -2,13 +2,13 @@
   import TelemetryIconLink from '@/components/shared/Detail/TelemetryIconLink.svelte'
 
   type Props = {
-    traceID: string
-    spanID?: string | null
+    traceId: string
+    spanId?: string | null
     variant: 'icon' | 'named'
     showLogs?: boolean
   }
 
-  let { traceID, spanID = null, variant, showLogs = true }: Props = $props()
+  let { traceId, spanId = null, variant, showLogs = true }: Props = $props()
 </script>
 
-<TelemetryIconLink {traceID} {spanID} {variant} {showLogs} />
+<TelemetryIconLink {traceId} {spanId} {variant} {showLogs} />

@@ -36,29 +36,29 @@
   }
 
   function linkLabel(link: LinkData): string {
-    if (!link.summary) return link.traceID ?? 'Invalid link target'
+    if (!link.summary) return link.traceId ?? 'Invalid link target'
     const { target } = link.summary
     return target
       ? spanLabel(
           target.name,
           target.serviceName,
-          link.spanID ?? 'Unnamed span'
+          link.spanId ?? 'Unnamed span'
         )
-      : link.spanID && link.traceID
-        ? `${link.traceID} / ${link.spanID}`
+      : link.spanId && link.traceId
+        ? `${link.traceId} / ${link.spanId}`
         : 'Invalid link target'
   }
 
   function spanPatch(link: LinkData) {
-    return link.spanID ? { [SPAN_PARAM]: link.spanID } : undefined
+    return link.spanId ? { [SPAN_PARAM]: link.spanId } : undefined
   }
 
   function goToLink(e: MouseEvent, link: LinkData) {
     if (!isPlainLeftClick(e)) return
     e.preventDefault()
-    if (!link.traceID) return
+    if (!link.traceId) return
     detailPanel.reveal()
-    navigateToItem('traces', link.traceID, 'push', spanPatch(link))
+    navigateToItem('traces', link.traceId, 'push', spanPatch(link))
   }
 </script>
 
@@ -74,29 +74,29 @@
 
 {#each links as link, index (index)}
   {@const patch = spanPatch(link)}
-  {@const href = link.traceID ? itemHref('traces', link.traceID, patch) : null}
-  {@const invalid = !link.traceID || !link.spanID}
+  {@const href = link.traceId ? itemHref('traces', link.traceId, patch) : null}
+  {@const invalid = !link.traceId || !link.spanId}
   <DisclosureSignalCard
-    identity={JSON.stringify([spanKey, index, link.traceID, link.spanID])}
+    identity={JSON.stringify([spanKey, index, link.traceId, link.spanId])}
     wrapTitle
     title={linkLabel(link)}
-    description={link.summary ? undefined : (link.spanID ?? 'Missing span ID')}
-    descriptionIsID={!link.summary && !!link.spanID}
+    description={link.summary ? undefined : (link.spanId ?? 'Missing span ID')}
+    descriptionIsID={!link.summary && !!link.spanId}
   >
     {#snippet titleContent()}
       {#if !link.summary}
-        {#if link.traceID}<Identifier value={link.traceID} />{:else}Invalid link
+        {#if link.traceId}<Identifier value={link.traceId} />{:else}Invalid link
           target{/if}
       {:else if link.summary.target}
         {#if link.summary.target.name.trim()}{link.summary.target.name.trim()}
-        {:else if link.spanID}<Identifier value={link.spanID} />{:else}Unnamed
+        {:else if link.spanId}<Identifier value={link.spanId} />{:else}Unnamed
           span{/if}
         {#if link.summary.target.serviceName.trim()}
           ({link.summary.target.serviceName.trim()}){/if}
-      {:else if link.spanID && link.traceID}
+      {:else if link.spanId && link.traceId}
         <UnavailableTelemetryReference
-          traceID={link.traceID}
-          spanID={link.spanID}
+          traceId={link.traceId}
+          spanId={link.spanId}
         />
       {:else}Invalid link target{/if}
       <span class="text-sm text-subtle">{' · Link'}</span>
@@ -107,13 +107,13 @@
     {/snippet}
     <table
       class="detail-fields w-full"
-      aria-label="Link {link.traceID ?? 'invalid target'}"
+      aria-label="Link {link.traceId ?? 'invalid target'}"
     >
       <tbody>
         <SpanField
           fieldName="traceId"
           fieldType="bytes | null"
-          fieldValue={link.traceID ?? 'null'}
+          fieldValue={link.traceId ?? 'null'}
         >
           {#snippet value()}
             {#if href}
@@ -122,7 +122,7 @@
                 {href}
                 onclick={e => goToLink(e, link)}
               >
-                <Identifier value={link.traceID!} />
+                <Identifier value={link.traceId!} />
               </a>
             {:else}
               <span class="detail-cell__value">null</span>
@@ -132,21 +132,21 @@
         <SpanField
           fieldName="spanId"
           fieldType="bytes | null"
-          fieldValue={link.spanID ?? 'null'}
+          fieldValue={link.spanId ?? 'null'}
         >
           {#snippet value()}
-            {#if href && link.spanID}
+            {#if href && link.spanId}
               <a
                 class="detail-cell__value link link-primary"
                 {href}
                 onclick={e => goToLink(e, link)}
               >
-                <Identifier value={link.spanID} />
+                <Identifier value={link.spanId} />
               </a>
             {:else}
               <span class="detail-cell__value">
-                {#if link.spanID}<Identifier
-                    value={link.spanID}
+                {#if link.spanId}<Identifier
+                    value={link.spanId}
                   />{:else}null{/if}
               </span>
             {/if}

@@ -675,8 +675,8 @@
                         {#if grader.traceRef}
                           <StepTraceLink
                             variant="icon"
-                            traceID={grader.traceRef.traceID}
-                            spanID={grader.traceRef.spanID}
+                            traceId={grader.traceRef.traceId}
+                            spanId={grader.traceRef.spanId}
                           />
                         {/if}
                       </span>

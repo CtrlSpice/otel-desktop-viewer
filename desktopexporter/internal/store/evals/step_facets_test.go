@@ -35,8 +35,8 @@ type stepErrorFacetsJSONDoc struct {
 		CaseCount       int64   `json:"caseCount"`
 		RunCount        int64   `json:"runCount"`
 		TracedStepCount int64   `json:"tracedStepCount"`
-		SampleTraceID   *string `json:"sampleTraceID"`
-		SampleSpanID    *string `json:"sampleSpanID"`
+		SampleTraceID   *string `json:"sampleTraceId"`
+		SampleSpanID    *string `json:"sampleSpanId"`
 	} `json:"toolFacets"`
 	ErrorPatterns []struct {
 		PatternKey        string  `json:"patternKey"`
@@ -48,8 +48,8 @@ type stepErrorFacetsJSONDoc struct {
 		CaseCount         int64   `json:"caseCount"`
 		RunCount          int64   `json:"runCount"`
 		TracedStepCount   int64   `json:"tracedStepCount"`
-		SampleTraceID     *string `json:"sampleTraceID"`
-		SampleSpanID      *string `json:"sampleSpanID"`
+		SampleTraceID     *string `json:"sampleTraceId"`
+		SampleSpanID      *string `json:"sampleSpanId"`
 	} `json:"errorPatterns"`
 	Matches []struct {
 		RunID          string  `json:"runID"`
@@ -62,8 +62,8 @@ type stepErrorFacetsJSONDoc struct {
 		HitCount       int64   `json:"hitCount"`
 		FirstStepID    string  `json:"firstStepID"`
 		FirstStepOrder int64   `json:"firstStepOrder"`
-		FirstTraceID   *string `json:"firstTraceID"`
-		FirstSpanID    *string `json:"firstSpanID"`
+		FirstTraceID   *string `json:"firstTraceId"`
+		FirstSpanID    *string `json:"firstSpanId"`
 	} `json:"matches"`
 }
 
@@ -369,7 +369,7 @@ func TestStepErrorFacetsSingleCompareAndDatasetScope(t *testing.T) {
 		assert.Equal(t, int64(1), compareDoc.ToolFacets[0].CaseCount)
 		assert.Equal(t, int64(2), compareDoc.ToolFacets[0].RunCount)
 		assert.Equal(t, int64(2), compareDoc.ToolFacets[0].TracedStepCount)
-		// Shortest/earliest run1 step wins sampleTraceID.
+		// Shortest/earliest run1 step wins sampleTraceId.
 		require.NotNil(t, compareDoc.ToolFacets[0].SampleTraceID)
 		assert.Equal(t, traceA, *compareDoc.ToolFacets[0].SampleTraceID)
 		require.Len(t, compareDoc.Matches, 4)

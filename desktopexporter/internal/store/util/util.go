@@ -131,7 +131,7 @@ func SpanIDWire(id uint64) string {
 	return fmt.Sprintf("%016x", id)
 }
 
-// CamelToSnake converts camelCase or PascalCase to snake_case (e.g. traceID -> trace_id).
+// CamelToSnake converts camelCase or PascalCase to snake_case (e.g. traceId -> trace_id).
 func CamelToSnake(s string) string {
 	if s == "" {
 		return s

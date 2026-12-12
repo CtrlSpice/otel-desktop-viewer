@@ -34,28 +34,28 @@ const completedCache = new Map<string, CachedEntry>()
 const inFlightCache = new Map<string, InFlightEntry>()
 
 export function telemetryCacheKey(
-  traceID: string,
-  spanID: string | null
+  traceId: string,
+  spanId: string | null
 ): string {
-  const normalizedTrace = traceID.trim()
-  const normalizedSpan = spanID?.trim() || ''
+  const normalizedTrace = traceId.trim()
+  const normalizedSpan = spanId?.trim() || ''
   return `${normalizedTrace}\0${normalizedSpan}`
 }
 
 export function buildCorrelatedLogsQuery(
-  traceID: string,
-  spanID: string | null
+  traceId: string,
+  spanId: string | null
 ): string {
-  const normalizedTrace = traceID.trim()
-  const normalizedSpan = spanID?.trim() || null
+  const normalizedTrace = traceId.trim()
+  const normalizedSpan = spanId?.trim() || null
   return normalizedSpan
-    ? `traceID = ${JSON.stringify(normalizedTrace)} AND spanID = ${JSON.stringify(normalizedSpan)}`
-    : `traceID = ${JSON.stringify(normalizedTrace)}`
+    ? `traceId = ${JSON.stringify(normalizedTrace)} AND spanId = ${JSON.stringify(normalizedSpan)}`
+    : `traceId = ${JSON.stringify(normalizedTrace)}`
 }
 
 export function correlatedLogsHref(
-  traceID: string,
-  spanID: string | null,
+  traceId: string,
+  spanId: string | null,
   firstLogRef: string | null
 ): string {
   const currentQuery = readRoute().query
@@ -65,7 +65,7 @@ export function correlatedLogsHref(
     ...EVAL_ITEM_QUERY_PARAMS,
   ])
   const nextQuery = withQueryPatch(stripped, {
-    q: buildCorrelatedLogsQuery(traceID, spanID),
+    q: buildCorrelatedLogsQuery(traceId, spanId),
   })
   return firstLogRef
     ? itemHref('logs', firstLogRef, undefined, nextQuery)
@@ -124,8 +124,8 @@ function awaitWithSignal<T>(
 }
 
 async function lookupTraceAndSpan(
-  traceID: string,
-  spanID: string | null,
+  traceId: string,
+  spanId: string | null,
   signal: AbortSignal
 ): Promise<{
   readonly spanTiming: SpanTiming | null
@@ -133,14 +133,14 @@ async function lookupTraceAndSpan(
   readonly traceMissing: boolean
   readonly spanMissing: boolean
 }> {
-  if (spanID) {
+  if (spanId) {
     const spans = await telemetryAPI.getSpanTimings(
-      [{ traceID, spanID }],
+      [{ traceId, spanId }],
       signal
     )
     signal.throwIfAborted()
     const matched =
-      spans.find(s => s.traceID === traceID && s.spanID === spanID) ??
+      spans.find(s => s.traceId === traceId && s.spanId === spanId) ??
       spans[0] ??
       null
     if (matched) {
@@ -151,7 +151,7 @@ async function lookupTraceAndSpan(
         spanMissing: false,
       }
     }
-    const traceSummary = await telemetryAPI.getTraceSummary(traceID, signal)
+    const traceSummary = await telemetryAPI.getTraceSummary(traceId, signal)
     signal.throwIfAborted()
     return {
       spanTiming: null,
@@ -161,7 +161,7 @@ async function lookupTraceAndSpan(
     }
   }
 
-  const traceSummary = await telemetryAPI.getTraceSummary(traceID, signal)
+  const traceSummary = await telemetryAPI.getTraceSummary(traceId, signal)
   signal.throwIfAborted()
   return {
     spanTiming: null,
@@ -172,16 +172,16 @@ async function lookupTraceAndSpan(
 }
 
 async function lookupCorrelatedLogs(
-  traceID: string,
-  spanID: string | null,
+  traceId: string,
+  spanId: string | null,
   signal: AbortSignal
 ): Promise<{
   readonly logCount: number
   readonly firstLogRef: string | null
 }> {
   try {
-    if (spanID) {
-      const logs = await telemetryAPI.getSpanLogs(traceID, spanID, signal)
+    if (spanId) {
+      const logs = await telemetryAPI.getSpanLogs(traceId, spanId, signal)
       if (!Array.isArray(logs) || logs.length === 0) {
         return { logCount: 0, firstLogRef: null }
       }
@@ -190,7 +190,7 @@ async function lookupCorrelatedLogs(
         firstLogRef: logs[0]?.logRef ?? null,
       }
     }
-    const logs = await telemetryAPI.getTraceLogSummaries(traceID, signal)
+    const logs = await telemetryAPI.getTraceLogSummaries(traceId, signal)
     if (!Array.isArray(logs) || logs.length === 0) {
       return { logCount: 0, firstLogRef: null }
     }
@@ -204,8 +204,8 @@ async function lookupCorrelatedLogs(
 }
 
 async function fetchTelemetryInfo(
-  traceID: string,
-  spanID: string | null,
+  traceId: string,
+  spanId: string | null,
   includeLogs: boolean,
   cachedTraceOnly: CachedEntry | undefined,
   signal: AbortSignal
@@ -217,9 +217,9 @@ async function fetchTelemetryInfo(
         traceMissing: cachedTraceOnly.traceMissing,
         spanMissing: cachedTraceOnly.spanMissing,
       })
-    : lookupTraceAndSpan(traceID, spanID, signal)
+    : lookupTraceAndSpan(traceId, spanId, signal)
   const logsPromise = includeLogs
-    ? lookupCorrelatedLogs(traceID, spanID, signal)
+    ? lookupCorrelatedLogs(traceId, spanId, signal)
     : Promise.resolve({ logCount: 0, firstLogRef: null })
   const [traceResult, logResult] = await Promise.all([
     tracePromise,
@@ -234,13 +234,13 @@ async function fetchTelemetryInfo(
 }
 
 export async function resolveTelemetryInfo(
-  traceID: string,
-  spanID: string | null,
+  traceId: string,
+  spanId: string | null,
   signal: AbortSignal,
   includeLogs = true
 ): Promise<TelemetryCheckResult> {
-  const normalizedTrace = traceID.trim()
-  const normalizedSpan = spanID?.trim() || null
+  const normalizedTrace = traceId.trim()
+  const normalizedSpan = spanId?.trim() || null
   const key = telemetryCacheKey(normalizedTrace, normalizedSpan)
 
   const cached = completedCache.get(key)

@@ -35,9 +35,9 @@ describe('waterfall projection columns', () => {
 
   it('distinguishes pending, missing, received null and numeric previews', () => {
     const span: WaterfallSpanData = {
-      traceID: 'trace',
-      spanID: 'span',
-      parentSpanID: null,
+      traceId: 'trace',
+      spanId: 'span',
+      parentSpanId: null,
       traceState: '',
       name: 'name',
       flags: 0,
@@ -58,7 +58,7 @@ describe('waterfall projection columns', () => {
     }
     const column = { source: 'span' as const, key: 'value' }
     expect(columnCell(span, column).title).toBe('Loading column preview')
-    span.columnValues.push({ ...column, spanID: 'one', values: [] })
+    span.columnValues.push({ ...column, spanId: 'one', values: [] })
     expect(columnCell(span, column).missing).toBe(true)
     span.columnValues[0].values = [{ valueType: 'empty', preview: 'null' }]
     expect(columnCell(span, column)).toMatchObject({

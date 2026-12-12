@@ -303,8 +303,8 @@ export type EvalCompareOutputItem = {
 export type EvalCompareTraceRef = {
   readonly resultID: string
   readonly qualifier: string | null
-  readonly traceID: string
-  readonly spanID: string | null
+  readonly traceId: string
+  readonly spanId: string | null
 }
 
 export type EvalCompareCaseEntry = {
@@ -334,8 +334,8 @@ export type EvalCompareCaseEntry = {
   readonly costCurrency: string | null
   readonly costText: string | null
   readonly traceRefs: readonly EvalCompareTraceRef[]
-  readonly traceID: string | null
-  readonly spanID: string | null
+  readonly traceId: string | null
+  readonly spanId: string | null
 }
 
 export type EvalCompareRow = {
@@ -670,7 +670,7 @@ function extractGraderTraceRef(
     const grade = res.grades.find(g => g.name === graderName)
     const ref = atomicTraceRef(grade)
     if (ref) {
-      unique.set(`${ref.traceID}\0${ref.spanID ?? ''}`, ref)
+      unique.set(`${ref.traceId}\0${ref.spanId ?? ''}`, ref)
     }
   }
   return unique.size === 1 ? ([...unique.values()][0] ?? null) : null
@@ -752,8 +752,8 @@ function collectCaseTraceRefs(
     out.push({
       resultID: res.id,
       qualifier: hasRepeats ? `#${(res.repeatIndex ?? idx) + 1}` : null,
-      traceID: ref.traceID,
-      spanID: ref.spanID,
+      traceId: ref.traceId,
+      spanId: ref.spanId,
     })
   }
   return out
@@ -936,8 +936,8 @@ function buildCaseEntry(
         ? formatEvalCost(costData.cost, costCurrency, currencyMode) || null
         : null,
     traceRefs,
-    traceID: primaryTraceRef?.traceID ?? null,
-    spanID: primaryTraceRef?.spanID ?? null,
+    traceId: primaryTraceRef?.traceId ?? null,
+    spanId: primaryTraceRef?.spanId ?? null,
   }
 }
 
@@ -2593,8 +2593,8 @@ export function buildEvalCompareTreeRows(
         traceRef:
           entry.traceRefs.length === 1
             ? {
-                traceID: entry.traceRefs[0]!.traceID,
-                spanID: entry.traceRefs[0]!.spanID,
+                traceId: entry.traceRefs[0]!.traceId,
+                spanId: entry.traceRefs[0]!.spanId,
               }
             : null,
         durationCell: {

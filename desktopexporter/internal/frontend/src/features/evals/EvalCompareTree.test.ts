@@ -39,7 +39,7 @@ vi.mock('@/services/telemetry-service', async importOriginal => {
 })
 
 const defaultTraceSummary: TraceSummary = {
-  traceID: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+  traceId: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
   hasRootSpan: true,
   rootSpan: { name: 'GET /eval', serviceName: 'api' },
   startTime: 1_700_000_000_000_000_000n,
@@ -49,8 +49,8 @@ const defaultTraceSummary: TraceSummary = {
 }
 
 const defaultSpanTiming: SpanTiming = {
-  traceID: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
-  spanID: '1111111111111111',
+  traceId: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+  spanId: '1111111111111111',
   name: 'agent.run',
   serviceName: 'api',
   startTime: 1_700_000_000_000_000_000n,
@@ -76,8 +76,8 @@ function makeGrade(overrides: Partial<EvalGrade> = {}): EvalGrade {
     passed: true,
     score: 1,
     explanation: 'Matched expected root cause.',
-    traceID: null,
-    spanID: null,
+    traceId: null,
+    spanId: null,
     observedTimestamp: null,
     extras: null,
     ...overrides,
@@ -105,8 +105,8 @@ function makeStep(overrides: Partial<EvalStep> = {}): EvalStep {
     totalTokens: null,
     cost: null,
     costCurrency: null,
-    traceID: null,
-    spanID: null,
+    traceId: null,
+    spanId: null,
     extras: null,
     ...overrides,
   }
@@ -132,8 +132,8 @@ function makeResult(overrides: Partial<EvalResult> = {}): EvalResult {
     totalTokens: 1_000n,
     cost: 0.02,
     costCurrency: 'USD',
-    traceID: '0123456789abcdef0123456789abcdef',
-    spanID: '0123456789abcdef',
+    traceId: '0123456789abcdef0123456789abcdef',
+    spanId: '0123456789abcdef',
     extras: null,
     toolCallCount: 1,
     hasToolError: false,
@@ -195,8 +195,8 @@ function makeRun(
     toolCallCount: 1,
     hasToolError: false,
     primaryMetric: { name: 'reward', meanScore: 0.9 },
-    traceID: null,
-    spanID: null,
+    traceId: null,
+    spanId: null,
     config: null,
     metadata: null,
     graders: ['reward', 'accuracy'],
@@ -1749,20 +1749,20 @@ describe('EvalCompareTree', () => {
     ).toBe('[2 to 1 pass]')
   })
 
-  it('renders compact TraceReferenceLinks in expanded step rows when step traceID is stored and keeps unlinked steps blank', async () => {
+  it('renders compact TraceReferenceLinks in expanded step rows when step traceId is stored and keeps unlinked steps blank', async () => {
     const linkedTrace = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'
     const linkedSpan = '1111111111111111'
     const missingTrace = 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb'
     const missingSpan = '2222222222222222'
 
     getSpanTimings.mockImplementation(
-      async (refs: ReadonlyArray<{ traceID: string; spanID: string }>) =>
-        refs.some(r => r.traceID === linkedTrace && r.spanID === linkedSpan)
+      async (refs: ReadonlyArray<{ traceId: string; spanId: string }>) =>
+        refs.some(r => r.traceId === linkedTrace && r.spanId === linkedSpan)
           ? [defaultSpanTiming]
           : []
     )
-    getTraceSummary.mockImplementation(async (traceID: string) =>
-      traceID === linkedTrace ? defaultTraceSummary : null
+    getTraceSummary.mockImplementation(async (traceId: string) =>
+      traceId === linkedTrace ? defaultTraceSummary : null
     )
 
     const baseRun = makeRun(
@@ -1775,32 +1775,32 @@ describe('EvalCompareTree', () => {
           results: [
             makeResult({
               id: 'res-base',
-              traceID: 'cccccccccccccccccccccccccccccccc',
-              spanID: '3333333333333333',
+              traceId: 'cccccccccccccccccccccccccccccccc',
+              spanId: '3333333333333333',
               steps: [
                 makeStep({
                   id: 's-b-1',
                   ordinal: 0,
                   kind: 'tool',
                   name: 'linked_step',
-                  traceID: linkedTrace,
-                  spanID: linkedSpan,
+                  traceId: linkedTrace,
+                  spanId: linkedSpan,
                 }),
                 makeStep({
                   id: 's-b-2',
                   ordinal: 1,
                   kind: 'model',
                   name: 'unlinked_step',
-                  traceID: null,
-                  spanID: null,
+                  traceId: null,
+                  spanId: null,
                 }),
                 makeStep({
                   id: 's-b-3',
                   ordinal: 2,
                   kind: 'tool',
                   name: 'missing_trace_step',
-                  traceID: missingTrace,
-                  spanID: missingSpan,
+                  traceId: missingTrace,
+                  spanId: missingSpan,
                 }),
               ],
             }),
@@ -1808,8 +1808,8 @@ describe('EvalCompareTree', () => {
         }),
       ],
       {
-        traceID: 'dddddddddddddddddddddddddddddddd',
-        spanID: '4444444444444444',
+        traceId: 'dddddddddddddddddddddddddddddddd',
+        spanId: '4444444444444444',
       }
     )
     const targetRun = makeRun('run-target', 'claude-sonnet', [
@@ -1882,7 +1882,7 @@ describe('EvalCompareTree', () => {
     expect(stepLink.textContent?.trim()).toBe('')
     expect(linkedRow.querySelectorAll('td')[1]?.textContent?.trim()).toBe('')
 
-    // Unlinked step has no link in Test case and leaves Steps blank even though result & run carry traceIDs.
+    // Unlinked step has no link in Test case and leaves Steps blank even though result & run carry traceIds.
     expect(
       within(
         unlinkedRow.querySelectorAll('td')[0] as HTMLElement
@@ -2185,8 +2185,8 @@ describe('EvalCompareTree', () => {
       caseCount: i === 0 ? 2 : 1,
       runCount: 2,
       tracedStepCount: 1,
-      sampleTraceID: 'trace-1',
-      sampleSpanID: 'span-1',
+      sampleTraceId: 'trace-1',
+      sampleSpanId: 'span-1',
     }))
 
     const facets: EvalStepErrorFacets = {
@@ -2204,8 +2204,8 @@ describe('EvalCompareTree', () => {
           caseCount: 1,
           runCount: 1,
           tracedStepCount: 1,
-          sampleTraceID: null,
-          sampleSpanID: null,
+          sampleTraceId: null,
+          sampleSpanId: null,
         },
         {
           patternKey: 'pat-429',
@@ -2217,8 +2217,8 @@ describe('EvalCompareTree', () => {
           caseCount: 1,
           runCount: 2,
           tracedStepCount: 0,
-          sampleTraceID: null,
-          sampleSpanID: null,
+          sampleTraceId: null,
+          sampleSpanId: null,
         },
       ],
       matches: [
@@ -2233,8 +2233,8 @@ describe('EvalCompareTree', () => {
           hitCount: 1,
           firstStepID: 'bs-1',
           firstStepOrder: 0,
-          firstTraceID: null,
-          firstSpanID: null,
+          firstTraceId: null,
+          firstSpanId: null,
         },
         {
           runID: 'run-target',
@@ -2247,8 +2247,8 @@ describe('EvalCompareTree', () => {
           hitCount: 1,
           firstStepID: 'ts-1',
           firstStepOrder: 2,
-          firstTraceID: null,
-          firstSpanID: null,
+          firstTraceId: null,
+          firstSpanId: null,
         },
         {
           runID: 'run-target',
@@ -2261,8 +2261,8 @@ describe('EvalCompareTree', () => {
           hitCount: 1,
           firstStepID: 'ts-2',
           firstStepOrder: 1,
-          firstTraceID: null,
-          firstSpanID: null,
+          firstTraceId: null,
+          firstSpanId: null,
         },
       ],
     }

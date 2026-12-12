@@ -86,8 +86,8 @@ function makeGrade(overrides: Partial<EvalGrade> = {}): EvalGrade {
     passed: true,
     score: 1,
     explanation: null,
-    traceID: null,
-    spanID: null,
+    traceId: null,
+    spanId: null,
     observedTimestamp: null,
     extras: null,
     ...overrides,
@@ -115,8 +115,8 @@ function makeStep(overrides: Partial<EvalStep> = {}): EvalStep {
     totalTokens: null,
     cost: null,
     costCurrency: null,
-    traceID: null,
-    spanID: null,
+    traceId: null,
+    spanId: null,
     extras: null,
     ...overrides,
   }
@@ -142,8 +142,8 @@ function makeResult(overrides: Partial<EvalResult> = {}): EvalResult {
     totalTokens: 21_400n,
     cost: 0.12,
     costCurrency: 'USD',
-    traceID: null,
-    spanID: null,
+    traceId: null,
+    spanId: null,
     extras: null,
     toolCallCount: 0,
     hasToolError: false,
@@ -670,8 +670,8 @@ describe('eval-tree unified outline tree calculations', () => {
       toolCallCount: 4,
       hasToolError: true,
     }),
-    traceID: null,
-    spanID: null,
+    traceId: null,
+    spanId: null,
     config: null,
     metadata: null,
     graders: ['reward'],
@@ -873,35 +873,35 @@ describe('eval-tree unified outline tree calculations', () => {
       defaultWidth: 136,
     })
 
-    // Expanded step rows keep atomic step traceRef only, never inheriting run/result traceIDs.
+    // Expanded step rows keep atomic step traceRef only, never inheriting run/result traceIds.
     const tracedRun: EvalRunDetail = {
       ...runDetail,
-      traceID: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
-      spanID: '1111111111111111',
+      traceId: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+      spanId: '1111111111111111',
       cases: [
         makeCase({
           id: 'c-step-trace',
           results: [
             makeResult({
               id: 'r-step-trace',
-              traceID: 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb',
-              spanID: '2222222222222222',
+              traceId: 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb',
+              spanId: '2222222222222222',
               steps: [
                 makeStep({
                   id: 's-linked',
                   ordinal: 0,
                   kind: 'tool',
                   name: 'query_logs',
-                  traceID: 'cccccccccccccccccccccccccccccccc',
-                  spanID: '3333333333333333',
+                  traceId: 'cccccccccccccccccccccccccccccccc',
+                  spanId: '3333333333333333',
                 }),
                 makeStep({
                   id: 's-unlinked',
                   ordinal: 1,
                   kind: 'model',
                   name: 'reason',
-                  traceID: null,
-                  spanID: 'orphan-span',
+                  traceId: null,
+                  spanId: 'orphan-span',
                 }),
               ],
             }),
@@ -913,14 +913,14 @@ describe('eval-tree unified outline tree calculations', () => {
     expect(
       tracedRows.find(r => r.id === 'case:c-step-trace')?.traceRef
     ).toEqual({
-      traceID: 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb',
-      spanID: '2222222222222222',
+      traceId: 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb',
+      spanId: '2222222222222222',
     })
     expect(
       tracedRows.find(r => r.id === 'case:c-step-trace:step:s-linked')?.traceRef
     ).toEqual({
-      traceID: 'cccccccccccccccccccccccccccccccc',
-      spanID: '3333333333333333',
+      traceId: 'cccccccccccccccccccccccccccccccc',
+      spanId: '3333333333333333',
     })
     expect(
       tracedRows.find(r => r.id === 'case:c-step-trace:step:s-unlinked')
@@ -1496,8 +1496,8 @@ describe('eval-tree safety, disambiguation, and colon-encoded keys', () => {
       toolCallCount: 3,
       hasToolError: true,
       primaryMetric: { name: 'reward', meanScore: 0.5 },
-      traceID: null,
-      spanID: null,
+      traceId: null,
+      spanId: null,
       config: null,
       metadata: null,
       graders: ['reward'],
@@ -1615,8 +1615,8 @@ describe('eval-tree safety, disambiguation, and colon-encoded keys', () => {
         toolCallCount: 0,
         hasToolError: false,
         primaryMetric: null,
-        traceID: null,
-        spanID: null,
+        traceId: null,
+        spanId: null,
         config: null,
         metadata: null,
         graders: ['accuracy'],
@@ -1839,8 +1839,8 @@ describe('eval-tree safety, disambiguation, and colon-encoded keys', () => {
         toolCallCount: 1,
         hasToolError: false,
       }),
-      traceID: null,
-      spanID: null,
+      traceId: null,
+      spanId: null,
       config: null,
       metadata: null,
       graders: ['reward'],
@@ -2045,8 +2045,8 @@ describe('eval-tree safety, disambiguation, and colon-encoded keys', () => {
         hasPassRule: false,
         hasError: true,
       }),
-      traceID: null,
-      spanID: null,
+      traceId: null,
+      spanId: null,
       config: null,
       metadata: null,
       graders: ['accuracy'],
@@ -2201,8 +2201,8 @@ describe('eval-tree safety, disambiguation, and colon-encoded keys', () => {
         passedCount: 1,
         failedCount: 2,
       }),
-      traceID: null,
-      spanID: null,
+      traceId: null,
+      spanId: null,
       config: null,
       metadata: {
         kind: 'map',

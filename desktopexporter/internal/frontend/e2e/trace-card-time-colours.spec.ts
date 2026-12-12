@@ -4,15 +4,15 @@ import type { Page } from '@playwright/test'
 import type { TraceFixture } from '../src/test/fixtures/telemetry-fixture-types'
 import { THEMES, themeRgb } from './theme-colours'
 
-const traceIDs = ['a'.repeat(32), 'b'.repeat(32)]
-const spanIDs = ['1', '2', '3', '4', '5'].map(id => id.repeat(16))
+const traceIds = ['a'.repeat(32), 'b'.repeat(32)]
+const spanIds = ['1', '2', '3', '4', '5'].map(id => id.repeat(16))
 const timestamp =
   BigInt(Date.parse('2026-10-24T12:00:00Z')) * 1_000_000n + 123_456_789n
 
 function traceFixture(index: number): TraceFixture {
   const services = ['checkout', 'database']
   return {
-    traceID: traceIDs[index]!,
+    traceId: traceIds[index]!,
     traceStart: timestamp.toString(),
     unplacedSpanCount: 0,
     resources: Object.fromEntries(
@@ -34,12 +34,12 @@ function traceFixture(index: number): TraceFixture {
         droppedAttributesCount: 0,
       },
     },
-    spans: spanIDs.map((spanID, row) => ({
+    spans: spanIds.map((spanId, row) => ({
       depth: row === 0 ? 0 : 1,
       matched: row !== 4,
       spanData: {
-        spanID,
-        parentSpanID: row === 0 ? null : spanIDs[0]!,
+        spanId,
+        parentSpanId: row === 0 ? null : spanIds[0]!,
         name: [
           'Checkout',
           'database.query',
@@ -84,10 +84,10 @@ async function intercept(page: Page) {
     const { id, method, params } = route.request().postDataJSON()
     const result =
       method === 'getTraceView'
-        ? traceFixture(traceIDs.indexOf(params.traceID))
+        ? traceFixture(traceIds.indexOf(params.traceId))
         : method === 'searchTraceSummaries'
-          ? traceIDs.map((traceID, index) => ({
-              traceID,
+          ? traceIds.map((traceId, index) => ({
+              traceId,
               hasRootSpan: true,
               rootSpan: {
                 name:
@@ -145,16 +145,16 @@ test.beforeEach(async ({ page }) => {
 test('single-service waterfall dots and bars use span names while the singleton summary stays service-coloured', async ({
   page,
 }) => {
-  await page.goto(`/traces/${traceIDs[0]}?span=${spanIDs[0]}&time=all`)
+  await page.goto(`/traces/${traceIds[0]}?span=${spanIds[0]}&time=all`)
   const card = page.getByRole('button', { name: /^Single-service trace/ })
   const summary = card.locator('.breakdown-segment__fill')
   await expect(summary).toHaveCount(1)
   const summaryColour = await summary.evaluate(
     element => getComputedStyle(element).backgroundColor
   )
-  const root = page.locator(`tr[data-span-id="${spanIDs[0]}"]`)
-  const operation = page.locator(`tr[data-span-id="${spanIDs[1]}"]`)
-  const repeated = page.locator(`tr[data-span-id="${spanIDs[2]}"]`)
+  const root = page.locator(`tr[data-span-id="${spanIds[0]}"]`)
+  const operation = page.locator(`tr[data-span-id="${spanIds[1]}"]`)
+  const repeated = page.locator(`tr[data-span-id="${spanIds[2]}"]`)
   await expect(root).toBeVisible()
   const rootColour = await root
     .locator('.span-bar')
@@ -201,8 +201,8 @@ test('single-service waterfall dots and bars use span names while the singleton 
       )
       await expect(row.locator('.span-bar')).toHaveCSS('opacity', '1')
     }
-    for (const spanID of spanIDs.slice(3)) {
-      const row = page.locator(`tr[data-span-id="${spanID}"]`)
+    for (const spanId of spanIds.slice(3)) {
+      const row = page.locator(`tr[data-span-id="${spanId}"]`)
       await expect(row.locator('.gutter__dot')).toHaveCSS(
         'background-color',
         themeRgb(theme.id, 'error')
@@ -248,27 +248,27 @@ test('single-service waterfall dots and bars use span names while the singleton 
 test('multi-service waterfall colours stay service-based even when the other service is unmatched or collapsed', async ({
   page,
 }) => {
-  await page.goto(`/traces/${traceIDs[1]}?span=${spanIDs[0]}&time=all`)
+  await page.goto(`/traces/${traceIds[1]}?span=${spanIds[0]}&time=all`)
   const card = page.getByRole('button', { name: /^Multi-service trace/ })
   const summary = card.locator('.breakdown-segment__fill').first()
   await expect(summary).toBeVisible()
   const serviceColour = await summary.evaluate(
     element => getComputedStyle(element).backgroundColor
   )
-  const root = page.locator(`tr[data-span-id="${spanIDs[0]}"]`)
-  for (const spanID of spanIDs.slice(0, 3)) {
-    const row = page.locator(`tr[data-span-id="${spanID}"]`)
+  const root = page.locator(`tr[data-span-id="${spanIds[0]}"]`)
+  for (const spanId of spanIds.slice(0, 3)) {
+    const row = page.locator(`tr[data-span-id="${spanId}"]`)
     await expect(row.locator('.span-bar')).toHaveCSS(
       'background-color',
       serviceColour
     )
     await expect(row.locator('.gutter__dot')).toHaveCSS(
-      spanID === spanIDs[0] ? 'border-top-color' : 'background-color',
+      spanId === spanIds[0] ? 'border-top-color' : 'background-color',
       serviceColour
     )
   }
   await root.locator('.waterfall-row__tree-toggle').click()
-  await expect(page.locator(`tr[data-span-id="${spanIDs[1]}"]`)).toBeHidden()
+  await expect(page.locator(`tr[data-span-id="${spanIds[1]}"]`)).toBeHidden()
   await expect(root.locator('.span-bar')).toHaveCSS(
     'background-color',
     serviceColour
@@ -278,7 +278,7 @@ test('multi-service waterfall colours stay service-based even when the other ser
 test('relative Start and long Duration share one readable row and keep the exact timestamp', async ({
   page,
 }) => {
-  await page.goto(`/traces/${traceIDs[0]}?span=${spanIDs[0]}&time=all`)
+  await page.goto(`/traces/${traceIds[0]}?span=${spanIds[0]}&time=all`)
   const card = page.getByRole('button', { name: /^Single-service trace/ })
   const date = card.locator('.signal-date')
   await expect(date).toHaveText('Start: 5 minutes ago')

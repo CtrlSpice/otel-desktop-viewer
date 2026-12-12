@@ -10,22 +10,22 @@ const collapsedByTrace = new SvelteMap<string, ReadonlySet<string>>()
 
 const EMPTY: ReadonlySet<string> = new Set()
 
-export function collapsedForTrace(traceID: string): ReadonlySet<string> {
-  return collapsedByTrace.get(traceID) ?? EMPTY
+export function collapsedForTrace(traceId: string): ReadonlySet<string> {
+  return collapsedByTrace.get(traceId) ?? EMPTY
 }
 
 export function setCollapsedForTrace(
-  traceID: string,
+  traceId: string,
   next: ReadonlySet<string>
 ): void {
-  if (!collapsedByTrace.has(traceID)) {
+  if (!collapsedByTrace.has(traceId)) {
     while (collapsedByTrace.size >= MAX_TRACKED_TRACES) {
       const oldest = collapsedByTrace.keys().next().value
       if (oldest === undefined) break
       collapsedByTrace.delete(oldest)
     }
   }
-  collapsedByTrace.set(traceID, next)
+  collapsedByTrace.set(traceId, next)
 }
 
 /** Tests share module state; each starts from an empty store. */

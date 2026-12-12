@@ -45,21 +45,21 @@ function ancestorContinuationFlags(spans: DepthList, i: number): boolean[] {
 export function computeTreeMeta(
   spans: readonly {
     depth: number
-    spanData: Pick<SpanData, 'spanID' | 'parentSpanID'>
+    spanData: Pick<SpanData, 'spanId' | 'parentSpanId'>
   }[],
-  focusedSpanID?: string
+  focusedSpanId?: string
 ): TreeConnectorMeta[] {
   const counts = childrenCounts(spans)
   const parents: string[] = []
   return spans.map((span, i) => {
     const parent = span.depth > 0 ? parents[span.depth - 1] : null
-    parents[span.depth] = span.spanData.spanID
+    parents[span.depth] = span.spanData.spanId
     parents.length = span.depth + 1
     return {
       childrenCount: counts[i],
       brokenParent:
-        span.spanData.spanID !== focusedSpanID &&
-        (span.spanData.parentSpanID ?? null) !== (parent ?? null),
+        span.spanData.spanId !== focusedSpanId &&
+        (span.spanData.parentSpanId ?? null) !== (parent ?? null),
       isLastChild: spans[i].depth === 0 ? false : isLastChild(spans, i),
       ancestorHasNextSibling:
         spans[i].depth === 0 ? [] : ancestorContinuationFlags(spans, i),
@@ -68,8 +68,8 @@ export function computeTreeMeta(
 }
 
 export interface StructuralMaps {
-  parentBySpanID: Map<string, string | null>
-  childrenBySpanID: Map<string, string[]>
+  parentBySpanId: Map<string, string | null>
+  childrenBySpanId: Map<string, string[]>
 }
 
 export function isErrorSpan(span: SpanData): boolean {
@@ -80,51 +80,51 @@ export function isErrorSpan(span: SpanData): boolean {
 
 /**
  * Parent/child maps of the *rendered* tree, reconstructed from row order and
- * depth -- the structure the server actually built -- rather than from
- * parentSpanID, which is reported data.
+ * depth, reflecting the structure the server actually built rather than
+ * parentSpanId, which is reported data.
  *
- * The two agree on healthy traces and diverge exactly where it matters: a
- * promoted orphan's parentSpanID names a span that is not in the response,
- * and a salvaged cycle's members name each other, so a parentSpanID-based
- * map makes them mutually collapsible -- collapse-all hid both and the whole
- * salvaged tree vanished. Structurally, every depth-0 row is a root: real
- * root, orphan, or cycle entry alike. Collapse-all collapses down to them,
- * never past them.
+ * The two agree on healthy traces and diverge where it matters: a
+ * promoted orphan's parentSpanId names a span that is not in the response,
+ * and a salvaged cycle's members name each other, so a parentSpanId-based
+ * map makes them mutually collapsible, which caused collapse-all to hide both
+ * and vanish the whole salvaged tree. Structurally, every depth-0 row is a
+ * root, whether real root, orphan, or cycle entry. Collapse-all collapses
+ * down to them, never past them.
  */
 export function buildStructuralMaps(
-  spans: readonly { spanData: { spanID: string }; depth: number }[]
+  spans: readonly { spanData: { spanId: string }; depth: number }[]
 ): StructuralMaps {
-  const parentBySpanID = new Map<string, string | null>()
-  const childrenBySpanID = new Map<string, string[]>()
+  const parentBySpanId = new Map<string, string | null>()
+  const childrenBySpanId = new Map<string, string[]>()
   // stack[d] holds the most recent row seen at depth d; a row's structural
   // parent is the nearest preceding row one level up.
   const stack: string[] = []
   for (const n of spans) {
-    const id = n.spanData.spanID
+    const id = n.spanData.spanId
     const depth = Math.max(0, n.depth)
     const parent = depth === 0 ? null : (stack[depth - 1] ?? null)
-    parentBySpanID.set(id, parent)
+    parentBySpanId.set(id, parent)
     if (parent !== null) {
-      const list = childrenBySpanID.get(parent)
+      const list = childrenBySpanId.get(parent)
       if (list) list.push(id)
-      else childrenBySpanID.set(parent, [id])
+      else childrenBySpanId.set(parent, [id])
     }
     stack[depth] = id
     stack.length = depth + 1
   }
-  return { parentBySpanID, childrenBySpanID }
+  return { parentBySpanId, childrenBySpanId }
 }
 
-export function buildChildrenBySpanID(
+export function buildChildrenBySpanId(
   spans: readonly SpanNode[]
 ): Map<string, string[]> {
   const map = new Map<string, string[]>()
   for (const n of spans) {
-    const pid = n.spanData.parentSpanID
+    const pid = n.spanData.parentSpanId
     if (!pid) continue
     const list = map.get(pid)
-    if (list) list.push(n.spanData.spanID)
-    else map.set(pid, [n.spanData.spanID])
+    if (list) list.push(n.spanData.spanId)
+    else map.set(pid, [n.spanData.spanId])
   }
   return map
 }
@@ -135,7 +135,7 @@ function hasRelevantDescendant(
   relevant: ReadonlySet<string>
 ): boolean {
   // Iterative DFS keeps deep acyclic traces off the call stack while the seen
-  // set preserves termination when reported parentSpanID links form cycles.
+  // set preserves termination when reported parentSpanId links form cycles.
   const seen = new Set<string>([sid])
   const stack: string[] = [sid]
   while (stack.length > 0) {
@@ -157,19 +157,19 @@ export function computeSearchCollapsedParents(
   spans: readonly SpanNode[],
   matchedIDs: ReadonlySet<string>,
   ancestorsOfMatched: ReadonlySet<string>,
-  childrenBySpanID: ReadonlyMap<string, readonly string[]>
+  childrenBySpanId: ReadonlyMap<string, readonly string[]>
 ): Set<string> {
   const relevant = new Set([...matchedIDs, ...ancestorsOfMatched])
   const toCollapse = new Set<string>()
   for (const node of spans) {
-    const sid = node.spanData.spanID
-    const hasKids = (childrenBySpanID.get(sid)?.length ?? 0) > 0
+    const sid = node.spanData.spanId
+    const hasKids = (childrenBySpanId.get(sid)?.length ?? 0) > 0
     if (!hasKids) continue
     if (!relevant.has(sid)) {
       toCollapse.add(sid)
     } else if (
       matchedIDs.has(sid) &&
-      !hasRelevantDescendant(sid, childrenBySpanID, relevant)
+      !hasRelevantDescendant(sid, childrenBySpanId, relevant)
     ) {
       toCollapse.add(sid)
     }
@@ -178,7 +178,7 @@ export function computeSearchCollapsedParents(
 }
 
 export function spanSubtree(nodes: SpanNode[], id: string) {
-  const index = nodes.findIndex(node => node.spanData.spanID === id)
+  const index = nodes.findIndex(node => node.spanData.spanId === id)
   if (index < 0) return null
   const root = nodes[index]
   if (root.depth <= 0) return null

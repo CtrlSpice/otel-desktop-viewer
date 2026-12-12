@@ -288,11 +288,11 @@ func renderTraceSummariesWith(cteSQL, eligibilityWhere, queryWhere string, args 
 	matchProjection := ""
 	if hasSearch {
 		identity := `json_object(
-				'traceID', replace(trace_id::varchar, '-', ''),
-				'spanID', span_id_wire(span_id)
+				'traceId', replace(trace_id::varchar, '-', ''),
+				'spanId', span_id_wire(span_id)
 			)`
 		if native {
-			identity = `struct_pack(traceID := trace_id_wire(trace_id), spanID := span_id_wire(span_id))`
+			identity = `struct_pack(traceId := trace_id_wire(trace_id), spanId := span_id_wire(span_id))`
 		}
 		if materializeMatches {
 			matchCTEs = fmt.Sprintf(`
@@ -489,10 +489,7 @@ const spanSearchFrom = `from spans s`
 
 var spanColumns = map[string]struct{}{
 	"flags":                    {},
-	"trace_id":                 {},
 	"trace_state":              {},
-	"span_id":                  {},
-	"parent_span_id":           {},
 	"name":                     {},
 	"kind":                     {},
 	"start_time":               {},
@@ -527,9 +524,6 @@ var eventColumns = map[string]struct{}{
 var linkColumns = map[string]struct{}{
 	"flags":                    {},
 	"id":                       {},
-	"span_id":                  {},
-	"linked_trace_id":          {},
-	"linked_span_id":           {},
 	"trace_state":              {},
 	"dropped_attributes_count": {},
 }
@@ -590,47 +584,35 @@ func mapTraceFieldExpression(field *search.FieldDefinition) (search.ResolvedExpr
 		return search.Text(expr), nil
 	}
 	if col, found := strings.CutPrefix(field.Name, "link."); found {
-		snake := util.CamelToSnake(col)
-		// The served link JSON calls the linked target "spanID" and
-		// "traceID" (OTLP wire shape); the owning span is implicit in where
-		// the link appears. Alias both wire names to the linked_ columns so
-		// searching what the UI displays actually matches.
-		switch snake {
-		case "span_id":
-			snake = "linked_span_id"
-		case "trace_id":
-			snake = "linked_trace_id"
+		// The served link JSON calls the linked target "spanId" and
+		// "traceId" (OTLP wire shape). The owning span is implicit in where
+		// the link appears. Compare IDs in wire form so malformed input
+		// matches nothing instead of being cast to the native integer type.
+		switch col {
+		case "traceId":
+			return search.WireID("replace(l.linked_trace_id::varchar, '-', '')"), nil
+		case "spanId":
+			return search.WireID("span_id_wire(l.linked_span_id)"), nil
 		}
+		snake := util.CamelToSnake(col)
 		if err := util.ValidateColumnName(snake, linkColumns); err != nil {
 			return search.ResolvedExpression{}, fmt.Errorf("link field %q: %w: %w", field.Name, err, ErrInvalidTraceQuery)
 		}
-		colExpr := "l." + snake
-		// Compare IDs in wire form so malformed input matches nothing instead
-		// of being cast to the native integer type.
-		switch snake {
-		case "linked_span_id":
-			colExpr = "span_id_wire(l." + snake + ")"
-		case "linked_trace_id":
-			colExpr = "replace(l.linked_trace_id::varchar, '-', '')"
-		}
-		expr := colExpr
+		expr := "l." + snake
 		if col == "flags" || col == "droppedAttributesCount" {
 			return search.NativeInteger(expr), nil
-		}
-		if snake == "linked_span_id" || snake == "linked_trace_id" {
-			return search.WireID(expr), nil
 		}
 		return search.Text(expr), nil
 	}
 	if field.Name == "duration" {
 		return search.Duration("(s.end_time::hugeint - s.start_time::hugeint)"), nil
 	}
-	if field.Name == "spanID" || field.Name == "parentSpanID" {
+	if field.Name == "spanId" || field.Name == "parentSpanId" {
 		col := util.CamelToSnake(field.Name)
 		return search.WireID("span_id_wire(s." + col + ")"), nil
 	}
-	if field.Name == "traceID" {
-		// Wire-form comparison, same reasoning as the link.traceID branch.
+	if field.Name == "traceId" {
+		// Wire-form comparison, same reasoning as the link.traceId branch.
 		return search.WireID("replace(s.trace_id::varchar, '-', '')"), nil
 	}
 	// Keep established readable enum fields searchable while the database owns

@@ -370,13 +370,13 @@ func TestOpenRPCMethodsParametersAndRequirednessMatchHandlers(t *testing.T) {
 				} else {
 					require.False(t, optional, "required params must precede optional params")
 					switch param.Name {
-					case "traceID", "logRef", "metricRef", "seriesRef", "runID", "stepID":
+					case "traceId", "logRef", "metricRef", "seriesRef", "runID", "stepID":
 						required = append(required, "00000000000000000000000000000001")
 					case "runIDs":
 						required = append(required, []string{"00000000000000000000000000000001"})
 					case "caseID":
 						required = append(required, "case-1")
-					case "spanID":
+					case "spanId":
 						required = append(required, "0000000000000001")
 					default:
 						required = append(required, nil)

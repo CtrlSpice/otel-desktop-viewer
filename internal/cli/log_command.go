@@ -71,12 +71,12 @@ func formatLogDetail(raw json.RawMessage) (string, error) {
 	resource := document["resource"].(map[string]any)
 	scope := document["scope"].(map[string]any)
 	body := detailValueDocument(document["body"])
-	fields := []string{"logRef", "timestamp", "observedTimestamp", "traceID", "spanID", "severityText", "severityNumber", "flags", "eventName", "droppedAttributesCount"}
+	fields := []string{"logRef", "timestamp", "observedTimestamp", "traceId", "spanId", "severityText", "severityNumber", "flags", "eventName", "droppedAttributesCount"}
 	return "LOG\n" + detailTable(fields, [][]any{detailFieldValues(document, fields)}) +
 		"\nBODY\n" + detailTable([]string{"kind", "value"}, [][]any{{body["kind"], formatQueryValue(body["value"])}}) +
-		"\nRESOURCE\n" + detailTable([]string{"schemaURL", "droppedAttributesCount"}, [][]any{{document["resourceSchemaURL"], resource["droppedAttributesCount"]}}) +
+		"\nRESOURCE\n" + detailTable([]string{"schemaUrl", "droppedAttributesCount"}, [][]any{{document["resourceSchemaUrl"], resource["droppedAttributesCount"]}}) +
 		"\nRESOURCE ATTRIBUTES\n" + formatDetailAttributes(resource["attributes"].([]any)) +
-		"\nSCOPE\n" + detailTable([]string{"name", "version", "schemaURL", "droppedAttributesCount"}, [][]any{{scope["name"], scope["version"], document["scopeSchemaURL"], scope["droppedAttributesCount"]}}) +
+		"\nSCOPE\n" + detailTable([]string{"name", "version", "schemaUrl", "droppedAttributesCount"}, [][]any{{scope["name"], scope["version"], document["scopeSchemaUrl"], scope["droppedAttributesCount"]}}) +
 		"\nSCOPE ATTRIBUTES\n" + formatDetailAttributes(scope["attributes"].([]any)) +
 		"\nLOG ATTRIBUTES\n" + formatDetailAttributes(document["attributes"].([]any)), nil
 }

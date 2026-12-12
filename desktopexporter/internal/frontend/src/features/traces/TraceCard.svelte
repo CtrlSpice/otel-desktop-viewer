@@ -69,7 +69,7 @@
 {/snippet}
 
 <SignalCard
-  id={trace.traceID}
+  id={trace.traceId}
   {selected}
   title={titleLabel}
   subtitle={serviceLabel}

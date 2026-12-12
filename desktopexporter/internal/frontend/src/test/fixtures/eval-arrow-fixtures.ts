@@ -433,8 +433,8 @@ function buildSummaryGradeList(
     new Field('passed', new Bool(), true),
     new Field('score', new Float64(), true),
     new Field('explanation', new Utf8(), true),
-    new Field('traceID', new Utf8(), true),
-    new Field('spanID', new Utf8(), true),
+    new Field('traceId', new Utf8(), true),
+    new Field('spanId', new Utf8(), true),
     new Field('observedTimestamp', new Uint64(), true),
     variantField('extras', true),
   ]
@@ -874,7 +874,7 @@ export function evalRunSummariesTable(rows: readonly EvalSummarySeed[]): Table {
 }
 
 export function evalRunViewTable(seed: {
-  run: EvalSummarySeed & { traceID?: string | null; spanID?: string | null }
+  run: EvalSummarySeed & { traceId?: string | null; spanId?: string | null }
   comparableRunIDs: readonly string[]
   graders: readonly string[]
   cases: readonly {
@@ -919,8 +919,8 @@ export function evalRunViewTable(seed: {
     totalTokens?: bigint | null
     cost?: number | null
     costCurrency?: string | null
-    traceID?: string | null
-    spanID?: string | null
+    traceId?: string | null
+    spanId?: string | null
     stepCount?: number
     toolCallCount: number
     hasToolError: boolean
@@ -963,8 +963,8 @@ export function evalRunViewTable(seed: {
   }))
   const runStruct = singleRowStruct('run', [
     ...summaryColumns,
-    col('traceID', [seed.run.traceID ?? null], new Utf8()),
-    col('spanID', [seed.run.spanID ?? null], new Utf8()),
+    col('traceId', [seed.run.traceId ?? null], new Utf8()),
+    col('spanId', [seed.run.spanId ?? null], new Utf8()),
   ])
 
   const casesCol = structListFromColumns('cases', seed.cases.length, [
@@ -1157,13 +1157,13 @@ export function evalRunViewTable(seed: {
       new Utf8()
     ),
     col(
-      'traceID',
-      seed.results.map(r => r.traceID ?? null),
+      'traceId',
+      seed.results.map(r => r.traceId ?? null),
       new Utf8()
     ),
     col(
-      'spanID',
-      seed.results.map(r => r.spanID ?? null),
+      'spanId',
+      seed.results.map(r => r.spanId ?? null),
       new Utf8()
     ),
     col(
@@ -1384,8 +1384,8 @@ export function evalCaseDetailTable(seed: {
     endTime?: bigint | null
     duration?: bigint | null
     costCurrency?: string | null
-    traceID?: string | null
-    spanID?: string | null
+    traceId?: string | null
+    spanId?: string | null
     config?: AttributeFixture | null
     metadata?: AttributeFixture | null
     caseFound: boolean
@@ -1417,8 +1417,8 @@ export function evalCaseDetailTable(seed: {
     totalTokens?: bigint | null
     cost?: number | null
     costCurrency?: string | null
-    traceID?: string | null
-    spanID?: string | null
+    traceId?: string | null
+    spanId?: string | null
     output?: AttributeFixture | null
     extras?: AttributeFixture | null
     toolCallCount: number
@@ -1436,8 +1436,8 @@ export function evalCaseDetailTable(seed: {
     passed: boolean | null
     score: number | null
     explanation?: string | null
-    traceID?: string | null
-    spanID?: string | null
+    traceId?: string | null
+    spanId?: string | null
     observedTimestamp?: bigint | null
     extras?: AttributeFixture | null
   }[]
@@ -1468,8 +1468,8 @@ export function evalCaseDetailTable(seed: {
     totalTokens?: bigint | null
     cost?: number | null
     costCurrency?: string | null
-    traceID?: string | null
-    spanID?: string | null
+    traceId?: string | null
+    spanId?: string | null
     toolCallCount: number
   }[]
 }): Table {
@@ -1576,13 +1576,13 @@ export function evalCaseDetailTable(seed: {
       new Utf8()
     ),
     col(
-      'traceID',
-      seed.runs.map(r => r.traceID ?? null),
+      'traceId',
+      seed.runs.map(r => r.traceId ?? null),
       new Utf8()
     ),
     col(
-      'spanID',
-      seed.runs.map(r => r.spanID ?? null),
+      'spanId',
+      seed.runs.map(r => r.spanId ?? null),
       new Utf8()
     ),
     buildVariantFieldAndData(
@@ -1750,13 +1750,13 @@ export function evalCaseDetailTable(seed: {
       new Utf8()
     ),
     col(
-      'traceID',
-      seed.results.map(r => r.traceID ?? null),
+      'traceId',
+      seed.results.map(r => r.traceId ?? null),
       new Utf8()
     ),
     col(
-      'spanID',
-      seed.results.map(r => r.spanID ?? null),
+      'spanId',
+      seed.results.map(r => r.spanId ?? null),
       new Utf8()
     ),
     buildVariantFieldAndData(
@@ -1843,13 +1843,13 @@ export function evalCaseDetailTable(seed: {
       new Utf8()
     ),
     col(
-      'traceID',
-      seed.grades.map(g => g.traceID ?? null),
+      'traceId',
+      seed.grades.map(g => g.traceId ?? null),
       new Utf8()
     ),
     col(
-      'spanID',
-      seed.grades.map(g => g.spanID ?? null),
+      'spanId',
+      seed.grades.map(g => g.spanId ?? null),
       new Utf8()
     ),
     col(
@@ -2005,13 +2005,13 @@ export function evalCaseDetailTable(seed: {
       new Utf8()
     ),
     col(
-      'traceID',
-      seed.steps.map(s => s.traceID ?? null),
+      'traceId',
+      seed.steps.map(s => s.traceId ?? null),
       new Utf8()
     ),
     col(
-      'spanID',
-      seed.steps.map(s => s.spanID ?? null),
+      'spanId',
+      seed.steps.map(s => s.spanId ?? null),
       new Utf8()
     ),
     col(
@@ -2058,8 +2058,8 @@ export function evalStepDetailTable(seed: {
   totalTokens?: bigint | null
   cost?: number | null
   costCurrency?: string | null
-  traceID?: string | null
-  spanID?: string | null
+  traceId?: string | null
+  spanId?: string | null
   input?: AttributeFixture | null
   output?: AttributeFixture | null
   extras?: AttributeFixture | null
@@ -2098,8 +2098,8 @@ export function evalStepDetailTable(seed: {
     col('totalTokens', [seed.totalTokens ?? null], new Uint64()),
     col('cost', [seed.cost ?? null], new Float64()),
     col('costCurrency', [seed.costCurrency ?? null], new Utf8()),
-    col('traceID', [seed.traceID ?? null], new Utf8()),
-    col('spanID', [seed.spanID ?? null], new Utf8()),
+    col('traceId', [seed.traceId ?? null], new Utf8()),
+    col('spanId', [seed.spanId ?? null], new Utf8()),
     buildVariantFieldAndData('input', [seed.input ?? null]),
     buildVariantFieldAndData('output', [seed.output ?? null]),
     buildVariantFieldAndData('extras', [seed.extras ?? null]),
@@ -2543,8 +2543,8 @@ export type EvalToolErrorFacetSeed = {
   readonly caseCount?: number
   readonly runCount?: number
   readonly tracedStepCount?: number
-  readonly sampleTraceID?: string | null
-  readonly sampleSpanID?: string | null
+  readonly sampleTraceId?: string | null
+  readonly sampleSpanId?: string | null
 }
 
 export type EvalErrorPatternFacetSeed = {
@@ -2557,8 +2557,8 @@ export type EvalErrorPatternFacetSeed = {
   readonly caseCount?: number
   readonly runCount?: number
   readonly tracedStepCount?: number
-  readonly sampleTraceID?: string | null
-  readonly sampleSpanID?: string | null
+  readonly sampleTraceId?: string | null
+  readonly sampleSpanId?: string | null
 }
 
 export type EvalStepErrorMatchSeed = {
@@ -2572,8 +2572,8 @@ export type EvalStepErrorMatchSeed = {
   readonly hitCount?: number
   readonly firstStepID: string
   readonly firstStepOrder?: number
-  readonly firstTraceID?: string | null
-  readonly firstSpanID?: string | null
+  readonly firstTraceId?: string | null
+  readonly firstSpanId?: string | null
 }
 
 export type EvalStepErrorFacetsSeed = {
@@ -2647,13 +2647,13 @@ export function evalStepErrorFacetsTable(
       false
     ),
     col(
-      'sampleTraceID',
-      toolFacets.map(f => f.sampleTraceID ?? null),
+      'sampleTraceId',
+      toolFacets.map(f => f.sampleTraceId ?? null),
       new Utf8()
     ),
     col(
-      'sampleSpanID',
-      toolFacets.map(f => f.sampleSpanID ?? null),
+      'sampleSpanId',
+      toolFacets.map(f => f.sampleSpanId ?? null),
       new Utf8()
     ),
   ])
@@ -2716,13 +2716,13 @@ export function evalStepErrorFacetsTable(
         false
       ),
       col(
-        'sampleTraceID',
-        errorPatterns.map(p => p.sampleTraceID ?? null),
+        'sampleTraceId',
+        errorPatterns.map(p => p.sampleTraceId ?? null),
         new Utf8()
       ),
       col(
-        'sampleSpanID',
-        errorPatterns.map(p => p.sampleSpanID ?? null),
+        'sampleSpanId',
+        errorPatterns.map(p => p.sampleSpanId ?? null),
         new Utf8()
       ),
     ]
@@ -2790,13 +2790,13 @@ export function evalStepErrorFacetsTable(
       false
     ),
     col(
-      'firstTraceID',
-      matches.map(m => m.firstTraceID ?? null),
+      'firstTraceId',
+      matches.map(m => m.firstTraceId ?? null),
       new Utf8()
     ),
     col(
-      'firstSpanID',
-      matches.map(m => m.firstSpanID ?? null),
+      'firstSpanId',
+      matches.map(m => m.firstSpanId ?? null),
       new Utf8()
     ),
   ])

@@ -53,14 +53,14 @@ func TestSearchLogSummaries(t *testing.T) {
 		assert.Equal(t, map[string]any{"kind": "string", "value": "test log message"}, full["body"])
 	})
 
-	t.Run("Garbage spanID in query tree", func(t *testing.T) {
+	t.Run("Garbage spanId in query tree", func(t *testing.T) {
 		handler := setupHandlerWithData(t)
 
 		query := map[string]any{
 			"id":   "q-garbage",
 			"type": "condition",
 			"query": map[string]any{
-				"field":         map[string]any{"name": "spanID", "searchScope": "field"},
+				"field":         map[string]any{"name": "spanId", "searchScope": "field"},
 				"fieldOperator": "=",
 				"value":         "zz-definitely-not-hex",
 			},
@@ -99,13 +99,13 @@ func TestGetTraceLogSummaries(t *testing.T) {
 		handler := setupHandlerWithData(t)
 
 		result, err := handler.Handle(context.Background(), createRequest("getTraceLogSummaries", map[string]any{
-			"traceID": testTraceIDHex,
+			"traceId": testTraceIDHex,
 		}))
 		require.NoError(t, err)
 		var entries []map[string]any
 		require.NoError(t, json.Unmarshal(result.(json.RawMessage), &entries))
 		require.Len(t, entries, 1)
-		require.Equal(t, "0000000000000001", entries[0]["spanID"])
+		require.Equal(t, "0000000000000001", entries[0]["spanId"])
 		require.Equal(t, "request.failed", entries[0]["eventName"])
 		require.Equal(t, "test log message", entries[0]["bodyPreview"])
 		require.NotContains(t, entries[0], "body")

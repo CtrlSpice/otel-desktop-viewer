@@ -5,11 +5,11 @@ import { expect, test } from './test-fixtures'
 import { THEMES, themeRgb } from './theme-colours'
 import type { TraceFixture } from '../src/test/fixtures/telemetry-fixture-types'
 
-const traceID = '12345678901234567890123456789012'
+const traceId = '12345678901234567890123456789012'
 const rootID = '1111111111111111'
 const selectedID = '2222222222222222'
 const trace: TraceFixture = {
-  traceID,
+  traceId,
   traceStart: '1700000000123456789',
   resources: {
     0: {
@@ -28,12 +28,12 @@ const trace: TraceFixture = {
     },
   },
   unplacedSpanCount: 0,
-  spans: [rootID, selectedID].map((spanID, index) => ({
+  spans: [rootID, selectedID].map((spanId, index) => ({
     depth: index,
     matched: true,
     spanData: {
-      spanID,
-      parentSpanID: index === 0 ? null : rootID,
+      spanId,
+      parentSpanId: index === 0 ? null : rootID,
       name: index === 0 ? 'other span' : 'selected span',
       traceState: '',
       flags: 1,
@@ -89,7 +89,7 @@ test('trace selection retains the displayed record and delays feedback until its
     localStorage.setItem('signal-detail:open', 'true')
   )
   const next = structuredClone(trace)
-  next.traceID = 'abcdefabcdefabcdefabcdefabcdefab'
+  next.traceId = 'abcdefabcdefabcdefabcdefabcdefab'
   next.spans[0]!.spanData.name = 'replacement trace'
   const releases: (() => Promise<void>)[] = []
   const copied: string[] = []
@@ -104,12 +104,12 @@ test('trace selection retains the displayed record and delays feedback until its
     const { id, method, params } = route.request().postDataJSON()
     const result =
       method === 'getTraceView'
-        ? params.traceID === next.traceID
+        ? params.traceId === next.traceId
           ? next
           : trace
         : method === 'searchTraceSummaries'
           ? [trace, next].map(item => ({
-              traceID: item.traceID,
+              traceId: item.traceId,
               hasRootSpan: true,
               rootSpan: {
                 serviceName: 'checkout',
@@ -144,13 +144,13 @@ test('trace selection retains the displayed record and delays feedback until its
       route.fulfill({ json: { jsonrpc: '2.0', id, result } })
     if (
       method === 'getTraceView' &&
-      params.traceID === next.traceID &&
+      params.traceId === next.traceId &&
       route.originalRequest().url().endsWith('/api/data/getTraceView')
     )
       releases.push(fulfill)
     else await fulfill()
   })
-  await page.goto(`/traces/${traceID}?span=${selectedID}&time=all`)
+  await page.goto(`/traces/${traceId}?span=${selectedID}&time=all`)
   const fields = page.getByRole('table', { name: 'Span fields' })
   await expect(fields.locator('[data-field="name"]').first()).toContainText(
     'selected span'
@@ -176,14 +176,14 @@ test('trace selection retains the displayed record and delays feedback until its
     'selected span'
   )
   await expect(fields.locator('[data-field="traceId"]')).toContainText(
-    traceID.slice(0, 8)
+    traceId.slice(0, 8)
   )
   await expect(page.getByText('Loading selected span…')).toHaveCount(0)
   await expect(page.getByText('Loading selected trace…')).toHaveCount(0)
   await page.getByRole('button', { name: 'Copy span', exact: true }).click()
   await expect
     .poll(() => copied)
-    .toEqual([`/export/traces/${traceID}?spanId=${selectedID}`])
+    .toEqual([`/export/traces/${traceId}?spanId=${selectedID}`])
   await page.clock.runFor(199)
   await expect(page.getByText('Loading selected trace…')).toHaveCount(0)
   await page.clock.runFor(1)
@@ -201,7 +201,7 @@ test('trace selection retains the displayed record and delays feedback until its
   await page.getByRole('button', { name: 'Copy span', exact: true }).click()
   await expect
     .poll(() => copied.at(-1))
-    .toBe(`/export/traces/${next.traceID}?spanId=${rootID}`)
+    .toBe(`/export/traces/${next.traceId}?spanId=${rootID}`)
   expect(
     await nodes.evaluate(original => original.every(node => node?.isConnected))
   ).toBe(true)
@@ -223,7 +223,7 @@ test('waterfall column groups toggle together without changing span selection', 
             : method === 'searchTraceSummaries'
               ? [
                   {
-                    traceID,
+                    traceId,
                     hasRootSpan: true,
                     rootSpan: { serviceName: 'checkout', name: 'other span' },
                     startTime: trace.traceStart,
@@ -256,7 +256,7 @@ test('waterfall column groups toggle together without changing span selection', 
       },
     })
   })
-  await page.goto(`/traces/${traceID}?span=${selectedID}&time=all`)
+  await page.goto(`/traces/${traceId}?span=${selectedID}&time=all`)
   await page.getByRole('button', { name: 'Columns', exact: true }).click()
   const picker = page.getByRole('group', { name: 'Waterfall columns' })
   const search = picker.getByRole('searchbox', { name: 'Find columns' })
@@ -295,8 +295,8 @@ test('full gutter toggles its row with pointer and keyboard without selecting it
         depth: 2,
         spanData: {
           ...trace.spans[1].spanData,
-          spanID: leafID,
-          parentSpanID: selectedID,
+          spanId: leafID,
+          parentSpanId: selectedID,
           name: 'leaf',
         },
       },
@@ -310,7 +310,7 @@ test('full gutter toggles its row with pointer and keyboard without selecting it
         : method === 'searchTraceSummaries'
           ? [
               {
-                traceID,
+                traceId,
                 hasRootSpan: true,
                 rootSpan: { serviceName: 'checkout', name: 'other span' },
                 startTime: trace.traceStart,
@@ -342,7 +342,7 @@ test('full gutter toggles its row with pointer and keyboard without selecting it
               : []
     await route.fulfill({ json: { jsonrpc: '2.0', id, result } })
   })
-  await page.goto(`/traces/${traceID}?span=${rootID}&time=all`)
+  await page.goto(`/traces/${traceId}?span=${rootID}&time=all`)
   const root = page.locator(`.waterfall-row[data-span-id="${rootID}"]`)
   const branch = page.locator(`.waterfall-row[data-span-id="${selectedID}"]`)
   const leaf = page.locator(`.waterfall-row[data-span-id="${leafID}"]`)
@@ -416,7 +416,7 @@ for (const { id: theme } of THEMES) {
       const statusTrace: TraceFixture = {
         ...trace,
         spans: trace.spans.map(node =>
-          node.spanData.spanID === selectedID
+          node.spanData.spanId === selectedID
             ? {
                 ...node,
                 spanData: {
@@ -442,7 +442,7 @@ for (const { id: theme } of THEMES) {
           : request.method === 'searchTraceSummaries'
             ? [
                 {
-                  traceID,
+                  traceId,
                   hasRootSpan: true,
                   rootSpan: { serviceName: 'checkout', name: 'other span' },
                   startTime: trace.traceStart,
@@ -476,7 +476,7 @@ for (const { id: theme } of THEMES) {
     })
     for (const code of [2, 0, 1, 99]) {
       statusCodeValue = code
-      await page.goto(`/traces/${traceID}?span=${selectedID}`)
+      await page.goto(`/traces/${traceId}?span=${selectedID}`)
       const detail = page.getByRole('region', {
         name: 'Span details',
         exact: true,
@@ -520,18 +520,18 @@ for (const { id: theme } of THEMES) {
 
 async function setupWaterfallColumnsPage(page: Page) {
   await page.setViewportSize({ width: 1920, height: 1100 })
-  const nextTraceID = 'abcdefabcdefabcdefabcdefabcdefab'
+  const nextTraceId = 'abcdefabcdefabcdefabcdefabcdefab'
   await routeTelemetry(page, async route => {
     const request = route.request().postDataJSON() as {
       id: number
       method: string
     }
-    const nextTrace = page.url().includes(nextTraceID)
+    const nextTrace = page.url().includes(nextTraceId)
     const result =
       request.method === 'getTraceView'
         ? {
             ...trace,
-            traceID: nextTrace ? nextTraceID : traceID,
+            traceId: nextTrace ? nextTraceId : traceId,
             spans: trace.spans.map(node => ({
               ...node,
               spanData: {
@@ -552,8 +552,8 @@ async function setupWaterfallColumnsPage(page: Page) {
             })),
           }
         : request.method === 'searchTraceSummaries'
-          ? [traceID, nextTraceID].map(id => ({
-              traceID: id,
+          ? [traceId, nextTraceId].map(id => ({
+              traceId: id,
               hasRootSpan: true,
               rootSpan: { serviceName: 'checkout', name: 'other span' },
               startTime: trace.traceStart,
@@ -584,14 +584,14 @@ async function setupWaterfallColumnsPage(page: Page) {
               : []
     await route.fulfill({ json: { jsonrpc: '2.0', id: request.id, result } })
   })
-  return nextTraceID
+  return nextTraceId
 }
 
 test('Waterfall columns persist across traces and align through resizing and overflow', async ({
   page,
 }) => {
-  const nextTraceID = await setupWaterfallColumnsPage(page)
-  await page.goto(`/traces/${traceID}?span=${selectedID}`)
+  const nextTraceId = await setupWaterfallColumnsPage(page)
+  await page.goto(`/traces/${traceId}?span=${selectedID}`)
   await expect(
     page.getByRole('columnheader', { name: 'Span name', exact: true })
   ).toBeVisible()
@@ -673,7 +673,7 @@ test('Waterfall columns persist across traces and align through resizing and ove
   await expect
     .poll(async () => Math.abs((await header.boundingBox())!.width - resized))
     .toBeLessThan(2)
-  await page.goto(`/traces/${nextTraceID}?span=${selectedID}`)
+  await page.goto(`/traces/${nextTraceId}?span=${selectedID}`)
   await expect(cell).toHaveText('—')
   await page.getByRole('button', { name: 'Columns', exact: true }).click()
   await expect(
@@ -730,7 +730,7 @@ test('Waterfall separates built-in span fields from same-name attributes and tru
   page,
 }) => {
   await setupWaterfallColumnsPage(page)
-  await page.goto(`/traces/${traceID}?span=${selectedID}`)
+  await page.goto(`/traces/${traceId}?span=${selectedID}`)
   const row = page.locator(`.waterfall-row[data-span-id="${selectedID}"]`)
   const details = page.getByRole('region', {
     name: 'Span details',
@@ -790,7 +790,7 @@ test('Waterfall separates built-in span fields from same-name attributes and tru
   }
   await page.keyboard.press('Escape')
   for (const [key, value] of [
-    ['traceId', traceID],
+    ['traceId', traceId],
     ['spanId', selectedID],
     ['parentSpanId', rootID],
   ]) {
@@ -827,7 +827,7 @@ test('selected-span Copy and Download preserve schema URLs and exact numeric tex
     "scopeSpans":[{
       "schemaUrl":"https://opentelemetry.io/schemas/1.22.0",
       "scope":{"name":"instrumentation","version":"1.2"},
-      "spans":[{"traceId":"${traceID}","spanId":"${selectedID}",
+      "spans":[{"traceId":"${traceId}","spanId":"${selectedID}",
         "name":"selected span","startTimeUnixNano":"1700000000123456789",
         "attributes":[
           {"key":"zero","value":{"doubleValue":-0.0}},
@@ -837,7 +837,7 @@ test('selected-span Copy and Download preserve schema URLs and exact numeric tex
       }]
     }]
   }]}\n`
-  const exportURL = `/export/traces/${traceID}?spanId=${selectedID}`
+  const exportURL = `/export/traces/${traceId}?spanId=${selectedID}`
   let exportRequests = 0
   await page.route(`**${exportURL}`, route => {
     exportRequests++
@@ -856,7 +856,7 @@ test('selected-span Copy and Download preserve schema URLs and exact numeric tex
         : method === 'searchTraceSummaries'
           ? [
               {
-                traceID,
+                traceId,
                 hasRootSpan: true,
                 rootSpan: { serviceName: 'checkout', name: 'other span' },
                 startTime: trace.traceStart,
@@ -894,7 +894,7 @@ test('selected-span Copy and Download preserve schema URLs and exact numeric tex
       },
     })
   })
-  await page.goto(`/traces/${traceID}?span=${selectedID}&time=all`)
+  await page.goto(`/traces/${traceId}?span=${selectedID}&time=all`)
   const detail = page.getByRole('region', { name: 'Span details', exact: true })
   const copy = detail.getByRole('button', { name: 'Copy span', exact: true })
   await expect(copy).toBeVisible()
@@ -945,7 +945,7 @@ test('Copy span shares the section heading row and copies only the selected span
       "schemaUrl":"https://opentelemetry.io/schemas/1.22.0",
       "scope":{"name":"instrumentation","version":"1.2"},
       "spans":[{
-        "traceId":"${traceID}","spanId":"${selectedID}","parentSpanId":"${rootID}",
+        "traceId":"${traceId}","spanId":"${selectedID}","parentSpanId":"${rootID}",
         "name":"selected span","startTimeUnixNano":"1700000000123456789",
         "attributes":[
           {"key":"sequence","value":{"intValue":"9223372036854775807"}},
@@ -960,7 +960,7 @@ test('Copy span shares the section heading row and copies only the selected span
       }]
     }]
   }]}\n`
-  await page.route(`**/export/traces/${traceID}?spanId=${selectedID}`, route =>
+  await page.route(`**/export/traces/${traceId}?spanId=${selectedID}`, route =>
     route.fulfill({
       body: selectedExport,
       contentType: 'application/json',
@@ -978,7 +978,7 @@ test('Copy span shares the section heading row and copies only the selected span
         : request.method === 'searchTraceSummaries'
           ? [
               {
-                traceID,
+                traceId,
                 hasRootSpan: true,
                 rootSpan: { serviceName: 'checkout', name: 'other span' },
                 startTime: trace.traceStart,
@@ -1010,7 +1010,7 @@ test('Copy span shares the section heading row and copies only the selected span
               : []
     await route.fulfill({ json: { jsonrpc: '2.0', id: request.id, result } })
   })
-  await page.goto(`/traces/${traceID}?span=${selectedID}`)
+  await page.goto(`/traces/${traceId}?span=${selectedID}`)
   const hoveredRow = page.locator(`.waterfall-row[data-span-id="${rootID}"]`)
   await hoveredRow.hover()
   await expect(hoveredRow).toHaveCSS('border-radius', '12px')
@@ -1070,7 +1070,7 @@ test('Copy span shares the section heading row and copies only the selected span
   const fields = detail.getByRole('table', { name: 'Span fields' })
   const originalURL = page.url()
   for (const [fieldName, full, compact] of [
-    ['traceId', traceID, '12345678…56789012'],
+    ['traceId', traceId, '12345678…56789012'],
     ['spanId', selectedID, '2222…2222'],
     ['parentSpanId', rootID, '1111…1111'],
   ]) {
