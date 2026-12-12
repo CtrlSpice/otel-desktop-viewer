@@ -248,3 +248,28 @@ func TestEventSpanIDIsRejectedInsteadOfFailingListFilter(t *testing.T) {
 	_, _, err := searchTraceSummariesSQL(store.TimeRange{}, criteria, search.ResultOptions{})
 	require.ErrorIs(t, err, ErrInvalidTraceQuery)
 }
+
+func TestServiceIdentityRegexpSQL(t *testing.T) {
+	t.Parallel()
+	for _, fieldName := range []string{"serviceIdentity", "resource.serviceIdentity"} {
+		for _, op := range []string{"REGEXP", "NOT REGEXP"} {
+			criteria := map[string]any{
+				"id":   "n1",
+				"type": "condition",
+				"query": map[string]any{
+					"field":         map[string]any{"name": fieldName, "searchScope": "field"},
+					"fieldOperator": op,
+					"value":         "abc.*",
+				},
+			}
+			query, args, err := searchTraceSummariesSQL(store.TimeRange{}, criteria, search.ResultOptions{})
+			require.NoError(t, err)
+			wantMatch := "regexp_full_match(sr.service_ref, $1)"
+			if op == "NOT REGEXP" {
+				wantMatch = "not " + wantMatch
+			}
+			require.Contains(t, query, "s.resource.id in (select sr.resource_id from search_service_resources sr where "+wantMatch+")")
+			require.Equal(t, []any{"abc.*"}, args)
+		}
+	}
+}

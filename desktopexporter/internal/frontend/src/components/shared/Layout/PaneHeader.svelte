@@ -110,6 +110,10 @@
   type TitleProps = CommonProps & {
     mode: 'title'
     title: string
+    /** Optional content rendered directly after the title without a forced separator dot. */
+    titleTrailing?: Snippet
+    /** Optional action rendered directly beside the title row, outside title clipping. */
+    titleAction?: Snippet
     /** Optional full-width second row rendered inside the header pill. */
     subrow?: Snippet
     /** Optional service name shown as "(service)" after the title. */
@@ -398,6 +402,9 @@
         <span class="pane-header__title" title={props.title}>
           {props.title}
         </span>
+        {#if props.mode === 'title' && props.titleTrailing}
+          {@render props.titleTrailing()}
+        {/if}
         {#if props.subtitle?.trim()}
           <span class="pane-header__separator" aria-hidden="true">·</span>
           <span class="pane-header__subtitle" title={props.subtitle.trim()}>
@@ -409,6 +416,11 @@
           {@render badgeBlock(props.badges, props.badge)}
         {/if}
       </div>
+      {#if props.mode === 'title' && props.titleAction}
+        <div class="header-controls pane-header__title-action">
+          {@render props.titleAction()}
+        </div>
+      {/if}
     </div>
     {#if props.mode === 'title-tabs'}
       {@render metaRow(false)}
@@ -564,7 +576,11 @@
   }
 
   .pane-header__title-row {
-    @apply flex min-w-0 flex-1 flex-nowrap items-center gap-2 overflow-hidden;
+    @apply flex min-w-0 flex-initial flex-nowrap items-center gap-2 overflow-hidden;
+  }
+
+  .pane-header__title-action {
+    @apply flex shrink-0 items-center;
   }
 
   .pane-header__title {
@@ -625,5 +641,24 @@
   .pane-header__separator {
     @apply shrink-0 text-base;
     color: var(--color-subtle);
+  }
+
+  @container header (width < 34rem) {
+    .pane-header__top {
+      min-width: 0;
+      gap: 0.375rem;
+    }
+
+    .pane-header__title-row {
+      gap: 0.375rem;
+    }
+
+    .pane-header__meta-row {
+      gap: 0.25rem;
+    }
+
+    .pane-header__meta-controls {
+      gap: var(--control-icon-gap);
+    }
   }
 </style>

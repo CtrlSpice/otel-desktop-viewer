@@ -166,6 +166,14 @@ func TestBuildOperatorCondition(t *testing.T) {
 			expectedParams: []NamedParam{{"value_2", "%test%"}},
 		},
 		{
+			name:           "contains escapes LIKE wildcards and backslash",
+			expression:     "Name",
+			operator:       "CONTAINS",
+			value:          `100%_a\b`,
+			expectedSQL:    `Name like $3 escape '\'`,
+			expectedParams: []NamedParam{{"value_2", `%100\%\_a\\b%`}},
+		},
+		{
 			name:           "IN operator",
 			expression:     "Name",
 			operator:       "IN",
@@ -260,6 +268,20 @@ func TestBuildOperatorCondition(t *testing.T) {
 			expression: "Name",
 			operator:   "UNSUPPORTED",
 			value:      "test",
+			wantErr:    true,
+		},
+		{
+			name:       "invalid REGEXP rejects as invalid query",
+			expression: "Name",
+			operator:   "REGEXP",
+			value:      "[unclosed",
+			wantErr:    true,
+		},
+		{
+			name:       "invalid NOT REGEXP rejects as invalid query",
+			expression: "Name",
+			operator:   "NOT REGEXP",
+			value:      "(unclosed",
 			wantErr:    true,
 		},
 		{
@@ -911,6 +933,74 @@ func TestTimePredicateShapes(t *testing.T) {
 	}
 }
 
+func TestValidateQueryTreeDepthAndNodeCaps(t *testing.T) {
+	// Depth 33 exceeds MaxQueryTreeDepth (32).
+	deep := QueryNode{Type: "text", Query: &Query{FieldOperator: "CONTAINS", Value: "leaf"}}
+	for range MaxQueryTreeDepth {
+		deep = QueryNode{
+			Type:  "group",
+			Group: &QueryGroup{LogicalOperator: "AND", Children: []QueryNode{deep}},
+		}
+	}
+	err := ValidateQueryTree(&deep)
+	require.ErrorIs(t, err, ErrInvalidQuery)
+
+	// Flat group with >128 leaves exceeds MaxQueryTreeNodes (128).
+	wide := QueryNode{
+		Type:  "group",
+		Group: &QueryGroup{LogicalOperator: "OR", Children: make([]QueryNode, MaxQueryTreeNodes)},
+	}
+	for i := range wide.Group.Children {
+		wide.Group.Children[i] = QueryNode{Type: "text", Query: &Query{FieldOperator: "CONTAINS", Value: "x"}}
+	}
+	err = ValidateQueryTree(&wide)
+	require.ErrorIs(t, err, ErrInvalidQuery)
+}
+
+func TestBuildOperatorCondition_BooleanOperand(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		op       string
+		value    string
+		wantSQL  string
+		wantArgs []NamedParam
+	}{
+		{"lowercase true", "=", "true", "g.passed = $1", []NamedParam{{"value_0", true}}},
+		{"uppercase TRUE", "=", "TRUE", "g.passed = $1", []NamedParam{{"value_0", true}}},
+		{"mixed False", "=", "False", "g.passed = $1", []NamedParam{{"value_0", false}}},
+		{"not equals true", "!=", "true", "g.passed != $1", []NamedParam{{"value_0", true}}},
+		{"IN list", "IN", `["true","False"]`, "g.passed in cast($1 as boolean[])", []NamedParam{{"value_0", []any{true, false}}}},
+		{"NOT IN list", "NOT IN", `["TRUE"]`, "g.passed not in cast($1 as boolean[])", []NamedParam{{"value_0", []any{true}}}},
+		{"IS NULL", "IS NULL", "", "g.passed is null", nil},
+		{"IS NOT NULL", "IS NOT NULL", "", "g.passed is not null", nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var params []NamedParam
+			sql, err := BuildOperatorCondition(Boolean("g.passed"), &Query{FieldOperator: tc.op, Value: tc.value}, &params)
+			require.NoError(t, err)
+			assert.Equal(t, tc.wantSQL, sql)
+			assert.Equal(t, tc.wantArgs, params)
+		})
+	}
+
+	for _, tc := range []struct {
+		name  string
+		op    string
+		value string
+	}{
+		{"invalid scalar", "=", "maybe"},
+		{"empty scalar", "=", ""},
+		{"invalid list element", "IN", `["true","maybe"]`},
+		{"unsupported operator", ">", "true"},
+		{"unsupported text operator", "CONTAINS", "true"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := BuildOperatorCondition(Boolean("g.passed"), &Query{FieldOperator: tc.op, Value: tc.value}, &[]NamedParam{})
+			assert.ErrorIs(t, err, ErrInvalidQuery)
+		})
+	}
+}
+
 func TestBuildOperatorCondition_EscapesLikeMetacharacters(t *testing.T) {
 	for _, tc := range []struct {
 		operator string
@@ -1061,5 +1151,63 @@ func TestBuildOperatorCondition_NegativeZeroTimestampEqualityAndIN(t *testing.T)
 			Value:         invalid,
 		}, new([]NamedParam))
 		assert.ErrorIs(t, err, ErrInvalidQuery, invalid)
+	}
+}
+
+func TestBuildOperatorCondition_PredicateTemplateWithRegexp(t *testing.T) {
+	resolved := ResolvedExpression{
+		SQL:               "sr.service_ref",
+		PredicateTemplate: "s.resource.id in (select sr.resource_id from search_service_resources sr where {PRED})",
+		NullSQL:           "(s.resource.id is null or s.resource.id not in (select sr.resource_id from search_service_resources sr where sr.resource_id is not null))",
+		NotNullSQL:        "s.resource.id in (select sr.resource_id from search_service_resources sr where sr.service_ref is not null)",
+		OperandMode:       TextOperand,
+	}
+
+	for _, tc := range []struct {
+		name     string
+		op       string
+		value    string
+		wantSQL  string
+		wantArgs []NamedParam
+	}{
+		{
+			name:     "equals",
+			op:       "=",
+			value:    "abc",
+			wantSQL:  "s.resource.id in (select sr.resource_id from search_service_resources sr where sr.service_ref = $1)",
+			wantArgs: []NamedParam{{"value_0", "abc"}},
+		},
+		{
+			name:     "REGEXP",
+			op:       "REGEXP",
+			value:    "abc.*",
+			wantSQL:  "s.resource.id in (select sr.resource_id from search_service_resources sr where regexp_full_match(sr.service_ref, $1))",
+			wantArgs: []NamedParam{{"value_0", "abc.*"}},
+		},
+		{
+			name:     "NOT REGEXP",
+			op:       "NOT REGEXP",
+			value:    "abc.*",
+			wantSQL:  "s.resource.id in (select sr.resource_id from search_service_resources sr where not regexp_full_match(sr.service_ref, $1))",
+			wantArgs: []NamedParam{{"value_0", "abc.*"}},
+		},
+		{
+			name:    "IS NULL",
+			op:      "IS NULL",
+			wantSQL: resolved.NullSQL,
+		},
+		{
+			name:    "IS NOT NULL",
+			op:      "IS NOT NULL",
+			wantSQL: resolved.NotNullSQL,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var params []NamedParam
+			gotSQL, err := BuildOperatorCondition(resolved, &Query{FieldOperator: tc.op, Value: tc.value}, &params)
+			require.NoError(t, err)
+			assert.Equal(t, tc.wantSQL, gotSQL)
+			assert.Equal(t, tc.wantArgs, params)
+		})
 	}
 }

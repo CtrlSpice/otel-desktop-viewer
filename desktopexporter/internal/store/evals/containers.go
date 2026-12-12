@@ -38,6 +38,11 @@ const (
 	maxArchiveTotalBytes           int64  = 512 << 20
 	maxHarborVisitedNodes          int    = 50_000
 	maxHarborArtifactBytes         int64  = 64 << 20
+	maxHarborTotalArtifactBytes    int64  = 512 << 20
+	maxHarborBatchRawBytes         int64  = 16 << 20
+	maxHarborBatchDecodedBytes     int64  = 64 << 20
+	maxHarborTrialDecodedBytes     int64  = 256 << 20
+	maxHarborTrialBatchCount       int    = 64
 	maxSingleJSONFileBytes         int64  = 256 << 20
 	maxJSONLLineBytes              int    = 64 << 20
 	maxParquetUncompressedBytes    int64  = 1 << 30
@@ -282,15 +287,16 @@ func (e errReader) Read([]byte) (int, error) { return 0, e.err }
 
 // HarborTrialFiles holds the raw decoded contents read from one Harbor trial folder.
 type HarborTrialFiles struct {
-	DirName        string
-	RelPath        string
-	ObservedNanos  uint64
-	Config         Value
-	Result         Value
-	Trajectory     Value
-	RewardJSON     Value
-	RewardText     *string
-	RowDecodeError error
+	DirName              string
+	RelPath              string
+	ObservedNanos        uint64
+	Config               Value
+	Result               Value
+	Trajectory           Value
+	SubagentTrajectories map[string]Value
+	RewardJSON           Value
+	RewardText           *string
+	RowDecodeError       error
 }
 
 // HarborJobBundle holds the raw decoded contents of a Harbor single-trial or multi-trial folder.
@@ -313,9 +319,122 @@ func isHarborTrialDir(entries map[string]bool) bool {
 	return false
 }
 
-// readHarborBundles walks a local Harbor single-trial folder, job folder, or parent --jobs-dir
-// without following symlinks and returns one HarborJobBundle per discovered job (or trial).
-func readHarborBundles(ctx context.Context, rawRoot string) ([]HarborJobBundle, error) {
+type harborLimits struct {
+	maxTotalRaw     int64
+	maxArtifactRaw  int64
+	maxBatchRaw     int64
+	maxBatchDecoded int64
+	maxTrialDecoded int64
+	maxBatchTrials  int
+}
+
+func defaultHarborLimits() harborLimits {
+	return harborLimits{
+		maxTotalRaw:     maxHarborTotalArtifactBytes,
+		maxArtifactRaw:  maxHarborArtifactBytes,
+		maxBatchRaw:     maxHarborBatchRawBytes,
+		maxBatchDecoded: maxHarborBatchDecodedBytes,
+		maxTrialDecoded: maxHarborTrialDecodedBytes,
+		maxBatchTrials:  maxHarborTrialBatchCount,
+	}
+}
+
+type harborReadTracker struct {
+	limits     harborLimits
+	countedRaw map[string]int64
+	totalRaw   int64
+}
+
+func newHarborReadTracker(limits harborLimits) *harborReadTracker {
+	return &harborReadTracker{
+		limits:     limits,
+		countedRaw: map[string]int64{},
+	}
+}
+
+var errHarborBudgetExceeded = errors.New("harbor byte budget exceeded")
+
+func (t *harborReadTracker) accountRawFile(filePath string, size int64) error {
+	if _, seen := t.countedRaw[filePath]; seen {
+		return nil
+	}
+	if t.limits.maxArtifactRaw > 0 && size > t.limits.maxArtifactRaw {
+		return fmt.Errorf("%w: %q exceeds %d bytes", ErrInvalidContainer, filePath, t.limits.maxArtifactRaw)
+	}
+	if t.limits.maxTotalRaw > 0 && size > t.limits.maxTotalRaw-t.totalRaw {
+		return fmt.Errorf("%w: %w: Harbor directory exceeds cumulative %d-byte artifact limit", ErrInvalidContainer, errHarborBudgetExceeded, t.limits.maxTotalRaw)
+	}
+	t.countedRaw[filePath] = size
+	t.totalRaw += size
+	return nil
+}
+
+func (t *harborReadTracker) readJSON(filePath string) (Value, os.FileInfo, int64, int64, error) {
+	f, info, absPath, err := openRegularFile(filePath)
+	if err != nil {
+		return Unrecorded(), nil, 0, 0, err
+	}
+	_ = f.Close()
+	if err := t.accountRawFile(absPath, info.Size()); err != nil {
+		return Unrecorded(), nil, 0, 0, err
+	}
+	capBytes := t.limits.maxArtifactRaw
+	if capBytes <= 0 {
+		capBytes = maxHarborArtifactBytes
+	}
+	raw, info, err := readRegularFileBounded(absPath, capBytes)
+	if err != nil {
+		return Unrecorded(), nil, 0, 0, err
+	}
+	val, decErr := DecodeJSONValue(raw)
+	rawBytes := int64(len(raw))
+	raw = nil
+	if decErr != nil {
+		return Unrecorded(), nil, 0, 0, decErr
+	}
+	decodedBytes := approxDecodedValueBytes(val)
+	if t.limits.maxTrialDecoded > 0 && decodedBytes > t.limits.maxTrialDecoded {
+		return Unrecorded(), nil, 0, 0, fmt.Errorf("%w: %w: decoded Harbor artifact %q exceeds %d bytes", ErrInvalidContainer, errHarborBudgetExceeded, filePath, t.limits.maxTrialDecoded)
+	}
+	return val, info, rawBytes, decodedBytes, nil
+}
+
+func (t *harborReadTracker) readText(filePath string) (string, os.FileInfo, int64, error) {
+	f, info, absPath, err := openRegularFile(filePath)
+	if err != nil {
+		return "", nil, 0, err
+	}
+	_ = f.Close()
+	if err := t.accountRawFile(absPath, info.Size()); err != nil {
+		return "", nil, 0, err
+	}
+	capBytes := t.limits.maxArtifactRaw
+	if capBytes <= 0 {
+		capBytes = maxHarborArtifactBytes
+	}
+	raw, info, err := readRegularFileBounded(absPath, capBytes)
+	if err != nil {
+		return "", nil, 0, err
+	}
+	return strings.TrimSpace(string(raw)), info, int64(len(raw)), nil
+}
+
+type harborJobSpec struct {
+	relDir       string
+	trialRelDirs []string
+}
+
+type harborTreePlan struct {
+	rawRoot         string
+	absRoot         string
+	rootInfo        os.FileInfo
+	dirFiles        map[string]map[string]bool
+	dirModTimes     map[string]time.Time
+	singleRootTrial bool
+	jobs            []harborJobSpec
+}
+
+func planHarborTree(ctx context.Context, rawRoot string) (*harborTreePlan, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -411,7 +530,6 @@ func readHarborBundles(ctx context.Context, rawRoot string) ([]HarborJobBundle, 
 		return nil, err
 	}
 
-	// Identify candidate trial directories.
 	var trialDirs []string
 	for relDir, files := range dirFiles {
 		if relDir == "." {
@@ -425,7 +543,6 @@ func readHarborBundles(ctx context.Context, rawRoot string) ([]HarborJobBundle, 
 			trialDirs = append(trialDirs, relDir)
 		}
 	}
-	// Filter out ancestor job directories that also carry a job-level result.json above child trial directories.
 	sort.Strings(trialDirs)
 	filteredTrials := make([]string, 0, len(trialDirs))
 	for _, candidate := range trialDirs {
@@ -442,86 +559,29 @@ func readHarborBundles(ctx context.Context, rawRoot string) ([]HarborJobBundle, 
 		}
 	}
 
+	plan := &harborTreePlan{
+		rawRoot:     rawRoot,
+		absRoot:     absRoot,
+		rootInfo:    rootInfo,
+		dirFiles:    dirFiles,
+		dirModTimes: dirModTimes,
+	}
+
 	if len(filteredTrials) == 0 {
 		rootEntries := dirFiles["."]
 		if !rootEntries["result.json"] && !isHarborTrialDir(rootEntries) {
 			return nil, fmt.Errorf("%w: directory %q contains no Harbor trial or job files", ErrInvalidContainer, rawRoot)
 		}
-		trial, err := loadHarborTrialFiles(ctx, absRoot, ".", filepath.Base(absRoot), rootEntries, dirModTimes["."])
-		if err != nil {
-			return nil, err
-		}
-		if trial.RowDecodeError != nil {
-			return nil, fmt.Errorf("%w: %w", ErrInvalidContainer, trial.RowDecodeError)
-		}
-		if !looksLikeHarborTrial(trial) {
-			return nil, fmt.Errorf("%w: directory %q does not match Harbor trial structure", ErrInvalidContainer, rawRoot)
-		}
-		return []HarborJobBundle{{
-			RootName:      filepath.Base(absRoot),
-			RootPath:      absRoot,
-			ObservedNanos: modTimeNanos(rootInfo.ModTime()),
-			Trials:        []HarborTrialFiles{trial},
-		}}, nil
-	}
-
-	loadJobBundleAt := func(jobRelDir string, jobTrials []string) (HarborJobBundle, error) {
-		jobAbs := absRoot
-		rootName := filepath.Base(absRoot)
-		if jobRelDir != "." {
-			jobAbs = filepath.Join(absRoot, filepath.FromSlash(jobRelDir))
-			rootName = path.Base(jobRelDir)
-		}
-		b := HarborJobBundle{
-			RootName:      rootName,
-			RootPath:      jobAbs,
-			ObservedNanos: modTimeNanos(dirModTimes[jobRelDir]),
-		}
-		if b.ObservedNanos == 0 {
-			b.ObservedNanos = modTimeNanos(rootInfo.ModTime())
-		}
-		entries := dirFiles[jobRelDir]
-		if entries["config.json"] {
-			val, _, cErr := readJSONFileValue(filepath.Join(jobAbs, "config.json"))
-			if cErr != nil {
-				return HarborJobBundle{}, fmt.Errorf("%w: job config.json: %w", ErrInvalidContainer, cErr)
-			}
-			b.JobConfig = val
-		}
-		if entries["result.json"] {
-			val, info, rErr := readJSONFileValue(filepath.Join(jobAbs, "result.json"))
-			if rErr != nil {
-				return HarborJobBundle{}, fmt.Errorf("%w: job result.json: %w", ErrInvalidContainer, rErr)
-			}
-			b.JobResult = val
-			b.ObservedNanos = modTimeNanos(info.ModTime())
-		}
-		b.Trials = make([]HarborTrialFiles, 0, len(jobTrials))
-		for _, relDir := range jobTrials {
-			fullDir := filepath.Join(absRoot, filepath.FromSlash(relDir))
-			relWithinJob := relDir
-			if jobRelDir != "." && strings.HasPrefix(relDir, jobRelDir+"/") {
-				relWithinJob = strings.TrimPrefix(relDir, jobRelDir+"/")
-			}
-			trial, tErr := loadHarborTrialFiles(ctx, fullDir, relWithinJob, path.Base(relDir), dirFiles[relDir], dirModTimes[relDir])
-			if tErr != nil {
-				return HarborJobBundle{}, tErr
-			}
-			b.Trials = append(b.Trials, trial)
-		}
-		return b, nil
+		plan.singleRootTrial = true
+		return plan, nil
 	}
 
 	rootEntries := dirFiles["."]
 	if rootEntries["config.json"] || rootEntries["result.json"] {
-		b, err := loadJobBundleAt(".", filteredTrials)
-		if err != nil {
-			return nil, err
-		}
-		return []HarborJobBundle{b}, nil
+		plan.jobs = []harborJobSpec{{relDir: ".", trialRelDirs: filteredTrials}}
+		return plan, nil
 	}
 
-	// Support nested --jobs-dir layouts (<root>/<job-dir>/{config.json,result.json,<trial>/...}).
 	var jobOrder []string
 	trialsByJob := map[string][]string{}
 	allHaveNestedJobDir := true
@@ -548,41 +608,471 @@ func readHarborBundles(ctx context.Context, rawRoot string) ([]HarborJobBundle, 
 	}
 
 	if allHaveNestedJobDir && anyParentHasJobMeta {
-		bundles := make([]HarborJobBundle, 0, len(jobOrder))
+		plan.jobs = make([]harborJobSpec, 0, len(jobOrder))
 		for _, jobRel := range jobOrder {
-			b, err := loadJobBundleAt(jobRel, trialsByJob[jobRel])
-			if err != nil {
-				return nil, err
-			}
-			bundles = append(bundles, b)
+			plan.jobs = append(plan.jobs, harborJobSpec{relDir: jobRel, trialRelDirs: trialsByJob[jobRel]})
 		}
-		return bundles, nil
+		return plan, nil
 	}
 
-	b, err := loadJobBundleAt(".", filteredTrials)
-	if err != nil {
-		return nil, err
-	}
-	return []HarborJobBundle{b}, nil
+	plan.jobs = []harborJobSpec{{relDir: ".", trialRelDirs: filteredTrials}}
+	return plan, nil
 }
 
-func loadHarborTrialFiles(ctx context.Context, fullDir, relDir, dirName string, entries map[string]bool, dirMod time.Time) (HarborTrialFiles, error) {
+func streamHarborDir(
+	ctx context.Context,
+	rawRoot string,
+	stem string,
+	explicitDisplay string,
+	sourcePath *string,
+	emit func(ExperimentBatch) error,
+) error {
+	return streamHarborDirWithLimits(ctx, rawRoot, stem, explicitDisplay, sourcePath, defaultHarborLimits(), emit)
+}
+
+func streamHarborDirWithLimits(
+	ctx context.Context,
+	rawRoot string,
+	stem string,
+	explicitDisplay string,
+	sourcePath *string,
+	limits harborLimits,
+	emit func(ExperimentBatch) error,
+) error {
+	plan, err := planHarborTree(ctx, rawRoot)
+	if err != nil {
+		return err
+	}
+	tracker := newHarborReadTracker(limits)
+
+	if plan.singleRootTrial {
+		trial, _, _, tErr := loadHarborTrialFilesBounded(ctx, plan.absRoot, ".", filepath.Base(plan.absRoot), plan.dirFiles["."], plan.dirModTimes["."], tracker)
+		if tErr != nil {
+			return tErr
+		}
+		if trial.RowDecodeError != nil {
+			return fmt.Errorf("%w: %w", ErrInvalidContainer, trial.RowDecodeError)
+		}
+		if !looksLikeHarborTrial(trial) {
+			return fmt.Errorf("%w: directory %q does not match Harbor trial structure", ErrInvalidContainer, rawRoot)
+		}
+		rootName := filepath.Base(plan.absRoot)
+		if explicitDisplay != "" || strings.TrimSpace(rootName) == "" {
+			rootName = stem
+		}
+		batches, mapErr := MapHarborBundle(HarborJobBundle{
+			RootName:      rootName,
+			RootPath:      plan.absRoot,
+			ObservedNanos: modTimeNanos(plan.rootInfo.ModTime()),
+			Trials:        []HarborTrialFiles{trial},
+		}, sourcePath)
+		if mapErr != nil {
+			return mapErr
+		}
+		for _, b := range batches {
+			if err := emit(b); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+
+	multiJob := len(plan.jobs) > 1
+	for _, job := range plan.jobs {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if err := streamHarborJob(ctx, plan, job, multiJob, stem, explicitDisplay, sourcePath, tracker, emit); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func streamHarborJob(
+	ctx context.Context,
+	plan *harborTreePlan,
+	job harborJobSpec,
+	multiJob bool,
+	stem string,
+	explicitDisplay string,
+	sourcePath *string,
+	tracker *harborReadTracker,
+	emit func(ExperimentBatch) error,
+) error {
+	jobAbs := plan.absRoot
+	rootName := filepath.Base(plan.absRoot)
+	if job.relDir != "." {
+		jobAbs = filepath.Join(plan.absRoot, filepath.FromSlash(job.relDir))
+		rootName = path.Base(job.relDir)
+	}
+	if !multiJob && (explicitDisplay != "" || strings.TrimSpace(rootName) == "") {
+		rootName = stem
+	}
+
+	header := HarborJobBundle{
+		RootName:      rootName,
+		RootPath:      jobAbs,
+		ObservedNanos: modTimeNanos(plan.dirModTimes[job.relDir]),
+	}
+	if header.ObservedNanos == 0 {
+		header.ObservedNanos = modTimeNanos(plan.rootInfo.ModTime())
+	}
+	entries := plan.dirFiles[job.relDir]
+	if entries["config.json"] {
+		val, _, _, _, cErr := tracker.readJSON(filepath.Join(jobAbs, "config.json"))
+		if cErr != nil {
+			return fmt.Errorf("%w: job config.json: %w", ErrInvalidContainer, cErr)
+		}
+		header.JobConfig = val
+	}
+	if entries["result.json"] {
+		val, info, _, _, rErr := tracker.readJSON(filepath.Join(jobAbs, "result.json"))
+		if rErr != nil {
+			return fmt.Errorf("%w: job result.json: %w", ErrInvalidContainer, rErr)
+		}
+		header.JobResult = val
+		header.ObservedNanos = modTimeNanos(info.ModTime())
+	}
+
+	if len(job.trialRelDirs) <= 1 {
+		for _, relDir := range job.trialRelDirs {
+			fullDir := filepath.Join(plan.absRoot, filepath.FromSlash(relDir))
+			relWithinJob := relDir
+			if job.relDir != "." && strings.HasPrefix(relDir, job.relDir+"/") {
+				relWithinJob = strings.TrimPrefix(relDir, job.relDir+"/")
+			}
+			trial, _, _, tErr := loadHarborTrialFilesBounded(ctx, fullDir, relWithinJob, path.Base(relDir), plan.dirFiles[relDir], plan.dirModTimes[relDir], tracker)
+			if tErr != nil {
+				return tErr
+			}
+			header.Trials = append(header.Trials, trial)
+		}
+		if len(header.Trials) == 1 && header.Trials[0].RowDecodeError != nil && !header.JobConfig.IsRecorded() && !header.JobResult.IsRecorded() {
+			return fmt.Errorf("%w: %w", ErrInvalidContainer, header.Trials[0].RowDecodeError)
+		}
+		batches, mapErr := MapHarborBundle(header, sourcePath)
+		if mapErr != nil {
+			return mapErr
+		}
+		for _, b := range batches {
+			if err := emit(b); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+
+	evaluation := extractHarborEvaluation(header)
+	baseName := extractHarborJobName(header, "")
+	jobEvalID := extractHarborJobID(header)
+	jobConfig := header.JobConfig
+	jobMeta := extractHarborJobMetadata(header.JobResult)
+	jobStart, jobEnd, jobDur := extractHarborTiming(header.JobResult)
+	jobSummaryGrades := extractHarborSummaryGrades(header.JobResult)
+	jobDefaultAgent, jobDefaultModel := extractHarborAgentModel(header.JobResult, header.JobConfig, Unrecorded())
+
+	type trialProbe struct {
+		relDir       string
+		relWithinJob string
+		group        harborGroupKey
+		obs          uint64
+		start        *uint64
+		end          *uint64
+		origIdx      int
+		probeErr     error
+	}
+
+	var groupOrder []harborGroupKey
+	grouped := map[harborGroupKey][]trialProbe{}
+	var failedProbes []trialProbe
+
+	// Probe trial metadata without retaining decoded Value trees across trials.
+	for idx, relDir := range job.trialRelDirs {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		fullDir := filepath.Join(plan.absRoot, filepath.FromSlash(relDir))
+		relWithinJob := relDir
+		if job.relDir != "." && strings.HasPrefix(relDir, job.relDir+"/") {
+			relWithinJob = strings.TrimPrefix(relDir, job.relDir+"/")
+		}
+		tEntries := plan.dirFiles[relDir]
+		obs := modTimeNanos(plan.dirModTimes[relDir])
+
+		var cfgVal, resVal, trajVal Value
+		var probeErr error
+		if tEntries["config.json"] {
+			val, info, _, _, rErr := tracker.readJSON(filepath.Join(fullDir, "config.json"))
+			if rErr != nil {
+				probeErr = rErr
+			} else {
+				cfgVal = val
+				if ts := modTimeNanos(info.ModTime()); ts > obs {
+					obs = ts
+				}
+			}
+		}
+		if probeErr == nil && tEntries["result.json"] {
+			val, info, _, _, rErr := tracker.readJSON(filepath.Join(fullDir, "result.json"))
+			if rErr != nil {
+				probeErr = rErr
+			} else {
+				resVal = val
+				if ts := modTimeNanos(info.ModTime()); ts > obs {
+					obs = ts
+				}
+			}
+		}
+
+		if probeErr != nil {
+			if errors.Is(probeErr, errHarborBudgetExceeded) {
+				return probeErr
+			}
+			failedProbes = append(failedProbes, trialProbe{
+				relDir:       relDir,
+				relWithinJob: relWithinJob,
+				obs:          obs,
+				origIdx:      idx,
+				probeErr:     probeErr,
+			})
+			continue
+		}
+
+		agent, model := extractHarborAgentModel(resVal, cfgVal, Unrecorded())
+		if agent == "" || model == "" || evaluation == "" {
+			for _, trajCandidate := range []string{"trajectory.json", "agent/trajectory.json", "trajectories/trajectory.json"} {
+				if tEntries[trajCandidate] {
+					val, info, _, _, rErr := tracker.readJSON(filepath.Join(fullDir, filepath.FromSlash(trajCandidate)))
+					if rErr != nil {
+						if errors.Is(rErr, errHarborBudgetExceeded) {
+							return rErr
+						}
+						if agent == "" && model == "" {
+							probeErr = rErr
+						}
+					} else {
+						trajVal = val
+						if ts := modTimeNanos(info.ModTime()); ts > obs {
+							obs = ts
+						}
+					}
+					break
+				}
+			}
+			if probeErr != nil {
+				failedProbes = append(failedProbes, trialProbe{
+					relDir:       relDir,
+					relWithinJob: relWithinJob,
+					obs:          obs,
+					origIdx:      idx,
+					probeErr:     probeErr,
+				})
+				continue
+			}
+			if agent == "" || model == "" {
+				agent, model = extractHarborAgentModel(resVal, cfgVal, trajVal)
+			}
+		}
+		if evaluation == "" {
+			for _, src := range []Value{cfgVal, resVal, trajVal.Field("extra", "metadata")} {
+				if ds := extractDatasetName(src); ds != "" {
+					evaluation = ds
+					break
+				}
+			}
+		}
+
+		if agent == "" {
+			agent = jobDefaultAgent
+		}
+		if model == "" {
+			model = jobDefaultModel
+		}
+		start, end, _ := extractHarborTiming(resVal)
+		key := harborGroupKey{agent: agent, model: model}
+		if _, exists := grouped[key]; !exists {
+			groupOrder = append(groupOrder, key)
+		}
+		grouped[key] = append(grouped[key], trialProbe{
+			relDir:       relDir,
+			relWithinJob: relWithinJob,
+			group:        key,
+			obs:          obs,
+			start:        start,
+			end:          end,
+			origIdx:      idx,
+		})
+	}
+
+	if len(failedProbes) > 0 {
+		if len(groupOrder) == 0 {
+			return fmt.Errorf("%w: %w", ErrInvalidContainer, failedProbes[0].probeErr)
+		}
+		targetKey := groupOrder[0]
+		for _, fp := range failedProbes {
+			fp.group = targetKey
+			grouped[targetKey] = append(grouped[targetKey], fp)
+		}
+		sort.Slice(grouped[targetKey], func(i, j int) bool {
+			return grouped[targetKey][i].origIdx < grouped[targetKey][j].origIdx
+		})
+	}
+
+	if evaluation == "" {
+		if strings.TrimSpace(rootName) != "" {
+			evaluation = strings.TrimSpace(rootName)
+		} else {
+			evaluation = "harbor"
+		}
+	}
+	if baseName == "" {
+		baseName = evaluation
+	}
+
+	multiGroup := len(groupOrder) > 1
+	batchTrialCap := tracker.limits.maxBatchTrials
+	if batchTrialCap <= 0 {
+		batchTrialCap = maxHarborTrialBatchCount
+	}
+
+	for _, key := range groupOrder {
+		probes := grouped[key]
+		expName := baseName
+		if multiGroup {
+			suffix := strings.TrimSpace(strings.Trim(key.agent+"/"+key.model, "/"))
+			if suffix != "" {
+				expName = baseName + " (" + suffix + ")"
+			}
+		}
+
+		groupObs := header.ObservedNanos
+		var minStart, maxEnd *uint64
+		for _, tp := range probes {
+			if tp.obs > groupObs {
+				groupObs = tp.obs
+			}
+			if tp.start != nil && (minStart == nil || *tp.start < *minStart) {
+				v := *tp.start
+				minStart = &v
+			}
+			if tp.end != nil && (maxEnd == nil || *tp.end > *maxEnd) {
+				v := *tp.end
+				maxEnd = &v
+			}
+		}
+		start := jobStart
+		if start == nil {
+			start = minStart
+		}
+		end := jobEnd
+		if end == nil {
+			end = maxEnd
+		}
+		dur := jobDur
+		if dur == nil {
+			dur = ComputeDuration(start, end)
+		}
+
+		firstChunk := true
+		chunkResults := make([]ResultInput, 0, min(batchTrialCap, len(probes)))
+		var chunkRawBytes, chunkDecodedBytes int64
+
+		flushChunk := func() error {
+			if len(chunkResults) == 0 {
+				return nil
+			}
+			exp := ExperimentBatch{
+				Evaluation:        evaluation,
+				Name:              expName,
+				Source:            "harbor",
+				SourceEvalID:      jobEvalID,
+				SourcePath:        sourcePath,
+				Model:             optNonEmpty(key.model),
+				Agent:             optNonEmpty(key.agent),
+				ObservedTimestamp: groupObs,
+				Results:           chunkResults,
+			}
+			if firstChunk {
+				exp.Config = jobConfig
+				exp.Metadata = jobMeta
+				exp.StartTime = start
+				exp.EndTime = end
+				exp.Duration = dur
+				if !multiGroup {
+					exp.SummaryGrades = jobSummaryGrades
+					applyHarborHeaderTotals(&exp, header.JobResult)
+				}
+				firstChunk = false
+			}
+			chunkResults = make([]ResultInput, 0, min(batchTrialCap, len(probes)))
+			chunkRawBytes = 0
+			chunkDecodedBytes = 0
+			return emit(exp)
+		}
+
+		for idx, tp := range probes {
+			if tp.probeErr != nil {
+				if len(chunkResults) > 0 && len(chunkResults) >= batchTrialCap {
+					if err := flushChunk(); err != nil {
+						return err
+					}
+				}
+				ord := uint64(idx)
+				chunkResults = append(chunkResults, ResultInput{Ordinal: &ord, RowError: tp.probeErr})
+				continue
+			}
+			fullDir := filepath.Join(plan.absRoot, filepath.FromSlash(tp.relDir))
+			trial, rawB, decB, tErr := loadHarborTrialFilesBounded(ctx, fullDir, tp.relWithinJob, path.Base(tp.relDir), plan.dirFiles[tp.relDir], plan.dirModTimes[tp.relDir], tracker)
+			if tErr != nil {
+				return tErr
+			}
+			if len(chunkResults) > 0 && (len(chunkResults) >= batchTrialCap ||
+				(tracker.limits.maxBatchRaw > 0 && chunkRawBytes+rawB > tracker.limits.maxBatchRaw) ||
+				(tracker.limits.maxBatchDecoded > 0 && chunkDecodedBytes+decB > tracker.limits.maxBatchDecoded)) {
+				if err := flushChunk(); err != nil {
+					return err
+				}
+			}
+			chunkRawBytes += rawB
+			chunkDecodedBytes += decB
+			if trial.RowDecodeError != nil {
+				ord := uint64(idx)
+				chunkResults = append(chunkResults, ResultInput{Ordinal: &ord, RowError: trial.RowDecodeError})
+				continue
+			}
+			chunkResults = append(chunkResults, mapHarborTrial(trial, uint64(idx)))
+		}
+		if err := flushChunk(); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func loadHarborTrialFilesBounded(ctx context.Context, fullDir, relDir, dirName string, entries map[string]bool, dirMod time.Time, tracker *harborReadTracker) (HarborTrialFiles, int64, int64, error) {
 	if err := ctx.Err(); err != nil {
-		return HarborTrialFiles{}, err
+		return HarborTrialFiles{}, 0, 0, err
 	}
 	trial := HarborTrialFiles{
 		DirName:       dirName,
 		RelPath:       relDir,
 		ObservedNanos: modTimeNanos(dirMod),
 	}
+	var rawTotal, decTotal int64
 	readOptJSON := func(relFile string) (Value, error) {
 		if !entries[relFile] {
 			return Unrecorded(), nil
 		}
 		p := filepath.Join(fullDir, filepath.FromSlash(relFile))
-		v, info, err := readJSONFileValue(p)
+		v, info, rawB, decB, err := tracker.readJSON(p)
 		if err != nil {
 			return Unrecorded(), err
+		}
+		rawTotal += rawB
+		decTotal += decB
+		if tracker.limits.maxTrialDecoded > 0 && decTotal > tracker.limits.maxTrialDecoded {
+			return Unrecorded(), fmt.Errorf("%w: %w: decoded Harbor trial %q exceeds %d bytes", ErrInvalidContainer, errHarborBudgetExceeded, relDir, tracker.limits.maxTrialDecoded)
 		}
 		if ts := modTimeNanos(info.ModTime()); ts > trial.ObservedNanos {
 			trial.ObservedNanos = ts
@@ -592,59 +1082,231 @@ func loadHarborTrialFiles(ctx context.Context, fullDir, relDir, dirName string, 
 
 	var err error
 	if trial.Config, err = readOptJSON("config.json"); err != nil {
+		if errors.Is(err, errHarborBudgetExceeded) {
+			return HarborTrialFiles{}, 0, 0, err
+		}
 		trial.RowDecodeError = fmt.Errorf("%s/config.json: %w", relDir, err)
-		return trial, nil
+		return trial, rawTotal, decTotal, nil
 	}
 	if trial.Result, err = readOptJSON("result.json"); err != nil {
+		if errors.Is(err, errHarborBudgetExceeded) {
+			return HarborTrialFiles{}, 0, 0, err
+		}
 		trial.RowDecodeError = fmt.Errorf("%s/result.json: %w", relDir, err)
-		return trial, nil
+		return trial, rawTotal, decTotal, nil
 	}
+	var trajCandidateDir string
 	for _, trajCandidate := range []string{"trajectory.json", "agent/trajectory.json", "trajectories/trajectory.json"} {
 		if entries[trajCandidate] {
 			if trial.Trajectory, err = readOptJSON(trajCandidate); err != nil {
+				if errors.Is(err, errHarborBudgetExceeded) {
+					return HarborTrialFiles{}, 0, 0, err
+				}
 				trial.RowDecodeError = fmt.Errorf("%s/%s: %w", relDir, trajCandidate, err)
-				return trial, nil
+				return trial, rawTotal, decTotal, nil
 			}
+			trajCandidateDir = path.Dir(trajCandidate)
 			break
+		}
+	}
+	if trial.Trajectory.IsRecorded() {
+		subTrajs, subErr := loadHarborSubagentTrajectories(ctx, fullDir, trajCandidateDir, trial.Trajectory, &rawTotal, &decTotal, tracker)
+		if subErr != nil {
+			if errors.Is(subErr, errHarborBudgetExceeded) {
+				return HarborTrialFiles{}, 0, 0, subErr
+			}
+			trial.RowDecodeError = fmt.Errorf("%s subagent trajectory: %w", relDir, subErr)
+			return trial, rawTotal, decTotal, nil
+		}
+		if len(subTrajs) > 0 {
+			trial.SubagentTrajectories = subTrajs
 		}
 	}
 	for _, rewJSON := range []string{"verifier/reward.json", "reward.json"} {
 		if entries[rewJSON] {
 			if trial.RewardJSON, err = readOptJSON(rewJSON); err != nil {
+				if errors.Is(err, errHarborBudgetExceeded) {
+					return HarborTrialFiles{}, 0, 0, err
+				}
 				trial.RowDecodeError = fmt.Errorf("%s/%s: %w", relDir, rewJSON, err)
-				return trial, nil
+				return trial, rawTotal, decTotal, nil
 			}
 			break
 		}
 	}
 	for _, rewTxt := range []string{"verifier/reward.txt", "reward.txt"} {
 		if entries[rewTxt] {
-			raw, info, readErr := readRegularFileBounded(filepath.Join(fullDir, filepath.FromSlash(rewTxt)), maxHarborArtifactBytes)
+			txt, info, rawB, readErr := tracker.readText(filepath.Join(fullDir, filepath.FromSlash(rewTxt)))
 			if readErr != nil {
+				if errors.Is(readErr, errHarborBudgetExceeded) {
+					return HarborTrialFiles{}, 0, 0, readErr
+				}
 				trial.RowDecodeError = fmt.Errorf("%s/%s: %w", relDir, rewTxt, readErr)
-				return trial, nil
+				return trial, rawTotal, decTotal, nil
 			}
+			rawTotal += rawB
+			decTotal += int64(len(txt))
 			if ts := modTimeNanos(info.ModTime()); ts > trial.ObservedNanos {
 				trial.ObservedNanos = ts
 			}
-			txt := strings.TrimSpace(string(raw))
 			trial.RewardText = &txt
 			break
 		}
 	}
-	return trial, nil
+	return trial, rawTotal, decTotal, nil
 }
 
-func readJSONFileValue(filePath string) (Value, os.FileInfo, error) {
-	raw, info, err := readRegularFileBounded(filePath, maxHarborArtifactBytes)
-	if err != nil {
-		return Unrecorded(), nil, err
+const maxHarborSubagentLoadDepth = 8
+
+func collectATIFSubagentTrajectoryPaths(v Value) []string {
+	var out []string
+	var walk func(cur Value)
+	walk = func(cur Value) {
+		switch cur.Kind() {
+		case KindMap:
+			m, _ := cur.AsMap()
+			if ref, ok := m["subagent_trajectory_ref"]; ok {
+				appendRef := func(item Value) {
+					if p := OptString(item.Field("trajectory_path", "path")); p != nil {
+						out = append(out, *p)
+					}
+				}
+				switch ref.Kind() {
+				case KindMap:
+					appendRef(ref)
+				case KindArray:
+					if items, ok := ref.AsArray(); ok {
+						for _, item := range items {
+							appendRef(item)
+						}
+					}
+				}
+			}
+			for _, child := range m {
+				walk(child)
+			}
+		case KindArray:
+			items, _ := cur.AsArray()
+			for _, item := range items {
+				walk(item)
+			}
+		}
 	}
-	val, err := DecodeJSONValue(raw)
-	if err != nil {
-		return Unrecorded(), nil, err
+	walk(v)
+	return out
+}
+
+func sanitizeHarborSubagentRelPath(raw string) (string, bool) {
+	slashed := strings.TrimSpace(strings.ReplaceAll(raw, "\\", "/"))
+	if slashed == "" || strings.HasPrefix(slashed, "/") || filepath.IsAbs(raw) {
+		return "", false
 	}
-	return val, info, nil
+	cleaned := path.Clean(slashed)
+	if cleaned == "." || cleaned == ".." || strings.HasPrefix(cleaned, "../") || strings.HasPrefix(cleaned, "/") {
+		return "", false
+	}
+	for _, seg := range strings.Split(cleaned, "/") {
+		if seg == "" || seg == "." || seg == ".." || strings.HasPrefix(seg, ".") {
+			return "", false
+		}
+	}
+	return cleaned, true
+}
+
+func checkSymlinkFreeSubpath(baseDir, relPath string) (string, os.FileInfo, error) {
+	cur := baseDir
+	parts := strings.Split(relPath, "/")
+	for i, part := range parts {
+		cur = filepath.Join(cur, part)
+		info, err := os.Lstat(cur)
+		if err != nil {
+			return "", nil, err
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			return "", nil, fmt.Errorf("%w: symlink %q is not allowed", ErrInvalidContainer, relPath)
+		}
+		if i < len(parts)-1 && !info.IsDir() {
+			return "", nil, fs.ErrNotExist
+		}
+		if i == len(parts)-1 {
+			if !info.Mode().IsRegular() {
+				return "", nil, fs.ErrNotExist
+			}
+			return cur, info, nil
+		}
+	}
+	return "", nil, fs.ErrNotExist
+}
+
+func loadHarborSubagentTrajectories(
+	ctx context.Context,
+	fullDir string,
+	trajDir string,
+	rootTraj Value,
+	rawTotal *int64,
+	decTotal *int64,
+	tracker *harborReadTracker,
+) (map[string]Value, error) {
+	out := map[string]Value{}
+	visited := map[string]bool{}
+
+	var loadNested func(traj Value, baseSubDir string, depth int) error
+	loadNested = func(traj Value, baseSubDir string, depth int) error {
+		if depth >= maxHarborSubagentLoadDepth {
+			return nil
+		}
+		for _, rawPath := range collectATIFSubagentTrajectoryPaths(traj) {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			cleaned, ok := sanitizeHarborSubagentRelPath(rawPath)
+			if !ok {
+				continue
+			}
+			candidates := []string{cleaned}
+			if baseSubDir != "" && baseSubDir != "." {
+				alt := path.Clean(baseSubDir + "/" + cleaned)
+				if alt != cleaned {
+					candidates = append(candidates, alt)
+				}
+			}
+			for _, cand := range candidates {
+				if visited[cand] {
+					break
+				}
+				fullPath, _, err := checkSymlinkFreeSubpath(fullDir, cand)
+				if err != nil {
+					if errors.Is(err, fs.ErrNotExist) {
+						continue
+					}
+					return err
+				}
+				visited[cand] = true
+				val, _, rawB, decB, readErr := tracker.readJSON(fullPath)
+				if readErr != nil {
+					return readErr
+				}
+				*rawTotal += rawB
+				*decTotal += decB
+				if tracker.limits.maxTrialDecoded > 0 && *decTotal > tracker.limits.maxTrialDecoded {
+					return fmt.Errorf("%w: %w: decoded Harbor trial exceeds %d bytes", ErrInvalidContainer, errHarborBudgetExceeded, tracker.limits.maxTrialDecoded)
+				}
+				out[rawPath] = val
+				out[cleaned] = val
+				out[cand] = val
+				if err := loadNested(val, path.Dir(cand), depth+1); err != nil {
+					return err
+				}
+				break
+			}
+		}
+		return nil
+	}
+
+	if err := loadNested(rootTraj, trajDir, 0); err != nil {
+		return nil, err
+	}
+	return out, nil
 }
 
 func modTimeNanos(t time.Time) uint64 {
@@ -1052,6 +1714,24 @@ func arrowFieldValueAt(field arrow.Field, col arrow.Array, idx int) (Value, erro
 	if extName, ok := field.Metadata.GetValue("ARROW:extension:name"); ok && extName == "arrow.parquet.variant" {
 		return decodeArrowVariantCell(col, idx)
 	}
+	durCol := col
+	durIdx := idx
+	if dict, isDict := col.(*array.Dictionary); isDict {
+		durCol = dict.Dictionary()
+		durIdx = dict.GetValueIndex(idx)
+	}
+	if durArr, ok := durCol.(*array.Duration); ok && !durCol.IsNull(durIdx) {
+		dt, hasDT := durArr.DataType().(*arrow.DurationType)
+		if hasDT {
+			raw := int64(durArr.Value(durIdx))
+			switch field.Name {
+			case "duration_ms", "latency_ms":
+				return arrowDurationScaledValue(raw, dt.Unit, arrow.Millisecond)
+			case "duration_s", "duration_sec":
+				return arrowDurationScaledValue(raw, dt.Unit, arrow.Second)
+			}
+		}
+	}
 	return arrowValueAt(col, idx)
 }
 
@@ -1202,7 +1882,11 @@ func arrowValueAt(col arrow.Array, idx int) (Value, error) {
 		}
 		return StringValue(toTime(arr.Value(idx)).UTC().Format(time.RFC3339Nano)), nil
 	case *array.Duration:
-		return Int64Value(int64(arr.Value(idx))), nil
+		dt, ok := arr.DataType().(*arrow.DurationType)
+		if !ok {
+			return Int64Value(int64(arr.Value(idx))), nil
+		}
+		return arrowDurationToNanosValue(int64(arr.Value(idx)), dt.Unit)
 	case *array.List:
 		start, end := arr.ValueOffsets(idx)
 		return arrowSliceValues(arr.ListValues(), int(start), int(end))
@@ -1265,6 +1949,77 @@ func arrowSliceValues(values arrow.Array, start, end int) (Value, error) {
 		items = append(items, v)
 	}
 	return ArrayValue(items...), nil
+}
+
+func arrowDurationUnitNanos(unit arrow.TimeUnit) (int64, error) {
+	switch unit {
+	case arrow.Second:
+		return 1_000_000_000, nil
+	case arrow.Millisecond:
+		return 1_000_000, nil
+	case arrow.Microsecond:
+		return 1_000, nil
+	case arrow.Nanosecond:
+		return 1, nil
+	default:
+		return 0, fmt.Errorf("unsupported Arrow duration unit %v", unit)
+	}
+}
+
+func arrowDurationToNanosValue(raw int64, unit arrow.TimeUnit) (Value, error) {
+	mult, err := arrowDurationUnitNanos(unit)
+	if err != nil {
+		return Unrecorded(), err
+	}
+	if mult == 1 {
+		return Int64Value(raw), nil
+	}
+	if raw >= 0 {
+		u := uint64(raw)
+		um := uint64(mult)
+		if u > math.MaxUint64/um {
+			return Unrecorded(), fmt.Errorf("duration %d (%s) overflows uint64 nanoseconds", raw, unit)
+		}
+		return Uint64Value(u * um), nil
+	}
+	if raw < math.MinInt64/mult {
+		return Unrecorded(), fmt.Errorf("duration %d (%s) overflows int64 nanoseconds", raw, unit)
+	}
+	return Int64Value(raw * mult), nil
+}
+
+func arrowDurationScaledValue(raw int64, fromUnit, toUnit arrow.TimeUnit) (Value, error) {
+	fromNanos, err := arrowDurationUnitNanos(fromUnit)
+	if err != nil {
+		return Unrecorded(), err
+	}
+	toNanos, err := arrowDurationUnitNanos(toUnit)
+	if err != nil {
+		return Unrecorded(), err
+	}
+	if fromNanos == toNanos {
+		return Int64Value(raw), nil
+	}
+	if fromNanos > toNanos {
+		factor := fromNanos / toNanos
+		if raw >= 0 {
+			u := uint64(raw)
+			uf := uint64(factor)
+			if u > math.MaxUint64/uf {
+				return Unrecorded(), fmt.Errorf("duration %d (%s) overflows uint64 %s", raw, fromUnit, toUnit)
+			}
+			return Uint64Value(u * uf), nil
+		}
+		if raw < math.MinInt64/factor {
+			return Unrecorded(), fmt.Errorf("duration %d (%s) overflows int64 %s", raw, fromUnit, toUnit)
+		}
+		return Int64Value(raw * factor), nil
+	}
+	divisor := toNanos / fromNanos
+	if raw%divisor == 0 {
+		return Int64Value(raw / divisor), nil
+	}
+	return Float64Value(float64(raw) / float64(divisor)), nil
 }
 
 // streamJSONArrayElements streams top-level JSON array items in bounded chunks.

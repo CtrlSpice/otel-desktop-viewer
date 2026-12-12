@@ -10,6 +10,7 @@ import (
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/nested"
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/queries"
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/search"
+	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/searchindex"
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/util"
 )
 
@@ -202,15 +203,29 @@ func traceQueryColumns(name queries.Name, traceID string, criteria any, native, 
 	matchedJoin := ""
 	matchedExpr := "true"
 	if searchTree != nil {
-		if cteSQL != "" {
-			cteSQL += "\n\t\t\t"
-		}
-		matchedCTE = fmt.Sprintf(`,
+		if searchindex.NeedsTraceBatchVerify(searchTree) || searchindex.IsSinglePositiveTextWord(searchTree) {
+			matCTE := `trace_matched_spans as materialized (select s.* from spans s where s.trace_id = try_cast($1 as uuid))`
+			prefix := "with " + matCTE + "\n\t\t\t"
+			if cteSQL != "" {
+				prefix = cteSQL + ",\n\t\t\t" + matCTE + "\n\t\t\t"
+			}
+			matchedCTE = fmt.Sprintf(`,
+		matched_spans as (
+			%sselect s.span_id
+			from trace_matched_spans s
+			where %s
+		)`, prefix, whereClause)
+		} else {
+			if cteSQL != "" {
+				cteSQL += "\n\t\t\t"
+			}
+			matchedCTE = fmt.Sprintf(`,
 		matched_spans as (
 			%sselect s.span_id
 			%s
 			where %s
 		)`, cteSQL, spanSearchFrom, whereClause)
+		}
 		matchedJoin = "left join matched_spans ms on ts.span_id = ms.span_id"
 		matchedExpr = "case when ms.span_id is not null then true else false end"
 	}

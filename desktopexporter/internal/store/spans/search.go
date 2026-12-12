@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/arrowread"
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/queries"
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/search"
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/searchindex"
@@ -30,9 +31,12 @@ func SearchTraceSummariesWithOptions(ctx context.Context, db *sql.DB, timeRange 
 }
 
 func searchTraceSummaries(ctx context.Context, db *sql.DB, timeRange timerange.TimeRange, criteria any, options search.ResultOptions) (json.RawMessage, error) {
-	finalQuery, args, err := searchTraceSummariesSQL(timeRange, criteria, options)
+	finalQuery, args, empty, err := prepareTraceSummariesQuery(ctx, db, timeRange, criteria, options, false)
 	if err != nil {
 		return nil, err
+	}
+	if empty {
+		return json.RawMessage("[]"), nil
 	}
 
 	var raw []byte
@@ -43,6 +47,182 @@ func searchTraceSummaries(ctx context.Context, db *sql.DB, timeRange timerange.T
 		return json.RawMessage("[]"), nil
 	}
 	return json.RawMessage(raw), nil
+}
+
+func searchTraceSummariesArrow(ctx context.Context, db *sql.DB, timeRange timerange.TimeRange, criteria any, options search.ResultOptions) (*arrowread.Result, error) {
+	finalQuery, args, _, err := prepareTraceSummariesQuery(ctx, db, timeRange, criteria, options, true)
+	if err != nil {
+		return nil, err
+	}
+	return arrowread.Read(ctx, db, finalQuery, args...)
+}
+
+func prepareTraceSummariesQuery(ctx context.Context, db *sql.DB, timeRange timerange.TimeRange, criteria any, options search.ResultOptions, native bool) (string, []any, bool, error) {
+	var searchTree *search.QueryNode
+	if criteria != nil {
+		var err error
+		searchTree, err = search.ParseQueryTree(criteria)
+		if err != nil {
+			return "", nil, false, fmt.Errorf("SearchTraceSummaries: %w: %w", ErrInvalidTraceQuery, err)
+		}
+	}
+	if options.Limit != nil && searchindex.NeedsTraceBatchVerify(searchTree) {
+		if *options.Limit < 1 {
+			return "", nil, false, fmt.Errorf("SearchTraceSummaries: limit must be positive: %w", ErrInvalidTraceLimit)
+		}
+		winningIDs, err := findVerifiedTraceIDs(ctx, db, timeRange, searchTree, options)
+		if err != nil {
+			return "", nil, false, err
+		}
+		query, args, err := verifiedTraceSummariesSQL(searchTree, options, winningIDs, native)
+		if err != nil {
+			return "", nil, false, err
+		}
+		return query, args, len(winningIDs) == 0, nil
+	}
+	query, args, err := renderTraceSummariesSQL(searchTree, timeRange, options, native)
+	return query, args, false, err
+}
+
+func findVerifiedTraceIDs(ctx context.Context, db *sql.DB, timeRange timerange.TimeRange, searchTree *search.QueryNode, options search.ResultOptions) ([]string, error) {
+	orderBy, err := traceSummaryOrderBy(options.Sort)
+	if err != nil {
+		return nil, err
+	}
+	timeCondition, timeParams := search.TimePredicate("s.start_time", timeRange.Start, timeRange.End)
+	pfCTEs, pfWhere, pfArgs, err := searchindex.BuildSearchSQLWithOptions(searchTree, traceFieldMapper(), timeCondition, timeParams, "span", spanDocumentScope, nil, searchindex.SearchOptions{RootPrefilterOnly: true})
+	if err != nil {
+		return nil, fmt.Errorf("SearchTraceSummaries: %w: %w", ErrInvalidTraceQuery, err)
+	}
+	exCTEs, exWhere, exArgs, err := searchindex.BuildSearchSQL(searchTree, traceFieldMapper(), timeCondition, timeParams, "span", spanDocumentScope)
+	if err != nil {
+		return nil, fmt.Errorf("SearchTraceSummaries: %w: %w", ErrInvalidTraceQuery, err)
+	}
+
+	pfPrefix := "with "
+	if pfCTEs != "" {
+		pfPrefix = pfCTEs + ",\n\t\t"
+	}
+	candLimitParam := fmt.Sprintf("$%d", len(pfArgs)+1)
+	candOffsetParam := fmt.Sprintf("$%d", len(pfArgs)+2)
+	candSQL := pfPrefix + `eligible_spans as materialized (
+			select distinct s.trace_id
+			` + spanSearchFrom + `
+			where ` + pfWhere + `
+		),
+		trace_summaries as (
+			select distinct on (s.trace_id)
+				s.trace_id,
+				case when s.parent_span_id is null then nullif(s.service_name, '') end as service_name,
+				case when s.parent_span_id is null then s.name end as root_name,
+				min(s.start_time) over (partition by s.trace_id) as trace_start_time,
+				max(s.end_time) over (partition by s.trace_id) as trace_end_time,
+				count(*) over (partition by s.trace_id) as span_count,
+				count(case when s.status_code = 2 then 1 end) over (partition by s.trace_id) as error_count
+			from spans s
+			join eligible_spans selected on selected.trace_id = s.trace_id
+			order by
+				s.trace_id,
+				case when s.parent_span_id is null then 0 else 1 end
+		)
+		select trace_id::varchar
+		from trace_summaries
+		order by ` + orderBy + `
+		limit ` + candLimitParam + ` offset ` + candOffsetParam
+
+	batchParam := fmt.Sprintf("$%d", len(exArgs)+1)
+	batchCTE := "verify_batch_spans as materialized (select s.* from spans s where s.trace_id in (select id from uuid_list(" + batchParam + ")))"
+	verifyPrefix := "with " + batchCTE + " "
+	if exCTEs != "" {
+		verifyPrefix = exCTEs + ", " + batchCTE + " "
+	}
+	verifySQL := verifyPrefix + `select distinct s.trace_id::varchar from verify_batch_spans s where (` + exWhere + `)`
+
+	target := *options.Limit
+	batchSize := max(int64(256), target*2)
+	var offset int64
+	winning := make([]string, 0, target)
+
+	for int64(len(winning)) < target {
+		cArgs := append(append([]any(nil), pfArgs...), batchSize, offset)
+		rows, qErr := db.QueryContext(ctx, candSQL, cArgs...)
+		if qErr != nil {
+			return nil, fmt.Errorf("SearchTraceSummaries: %w: %w", ErrSpansStoreInternal, qErr)
+		}
+		var batch []string
+		for rows.Next() {
+			var id string
+			if sErr := rows.Scan(&id); sErr != nil {
+				_ = rows.Close()
+				return nil, fmt.Errorf("SearchTraceSummaries: %w: %w", ErrSpansStoreInternal, sErr)
+			}
+			batch = append(batch, id)
+		}
+		if rErr := rows.Err(); rErr != nil {
+			_ = rows.Close()
+			return nil, fmt.Errorf("SearchTraceSummaries: %w: %w", ErrSpansStoreInternal, rErr)
+		}
+		if cErr := rows.Close(); cErr != nil {
+			return nil, fmt.Errorf("SearchTraceSummaries: %w: %w", ErrSpansStoreInternal, cErr)
+		}
+		if len(batch) == 0 {
+			break
+		}
+
+		vArgs := append(append([]any(nil), exArgs...), batch)
+		vRows, vErr := db.QueryContext(ctx, verifySQL, vArgs...)
+		if vErr != nil {
+			return nil, fmt.Errorf("SearchTraceSummaries: %w: %w", ErrSpansStoreInternal, vErr)
+		}
+		verified := make(map[string]bool, len(batch))
+		for vRows.Next() {
+			var id string
+			if sErr := vRows.Scan(&id); sErr != nil {
+				_ = vRows.Close()
+				return nil, fmt.Errorf("SearchTraceSummaries: %w: %w", ErrSpansStoreInternal, sErr)
+			}
+			verified[id] = true
+		}
+		if rErr := vRows.Err(); rErr != nil {
+			_ = vRows.Close()
+			return nil, fmt.Errorf("SearchTraceSummaries: %w: %w", ErrSpansStoreInternal, rErr)
+		}
+		if cErr := vRows.Close(); cErr != nil {
+			return nil, fmt.Errorf("SearchTraceSummaries: %w: %w", ErrSpansStoreInternal, cErr)
+		}
+		for _, id := range batch {
+			if verified[id] {
+				winning = append(winning, id)
+				if int64(len(winning)) >= target {
+					break
+				}
+			}
+		}
+		if int64(len(batch)) < batchSize {
+			break
+		}
+		offset += int64(len(batch))
+		batchSize = min(batchSize*4, 16_384)
+	}
+	return winning, nil
+}
+
+func verifiedTraceSummariesSQL(searchTree *search.QueryNode, options search.ResultOptions, winningIDs []string, native bool) (string, []any, error) {
+	orderBy, err := traceSummaryOrderBy(options.Sort)
+	if err != nil {
+		return "", nil, err
+	}
+	cteSQL, _, queryWhere, args, err := buildTraceSQL(searchTree, timerange.TimeRange{})
+	if err != nil {
+		return "", nil, fmt.Errorf("SearchTraceSummaries: %w: %w", ErrInvalidTraceQuery, err)
+	}
+	eligibilityWhere := "false"
+	if len(winningIDs) > 0 {
+		args = append(args, winningIDs)
+		eligibilityWhere = fmt.Sprintf("s.trace_id in (select id from uuid_list($%d))", len(args))
+	}
+	materializeMatches := searchindex.NeedsTraceBatchVerify(searchTree) || searchindex.IsSinglePositiveTextWord(searchTree)
+	return renderTraceSummariesWith(cteSQL, eligibilityWhere, queryWhere, args, searchTree != nil, materializeMatches, orderBy, "", native)
 }
 
 // searchTraceSummariesSQL renders the trace-summary query and its bound arguments.
@@ -61,7 +241,10 @@ func traceSummariesSQL(timeRange timerange.TimeRange, criteria any, options sear
 			return "", nil, fmt.Errorf("SearchTraceSummaries: %w: %w", ErrInvalidTraceQuery, err)
 		}
 	}
+	return renderTraceSummariesSQL(searchTree, timeRange, options, native)
+}
 
+func renderTraceSummariesSQL(searchTree *search.QueryNode, timeRange timerange.TimeRange, options search.ResultOptions, native bool) (string, []any, error) {
 	cteSQL, eligibilityWhere, queryWhere, args, err := buildTraceSQL(searchTree, timeRange)
 	if err != nil {
 		return "", nil, fmt.Errorf("SearchTraceSummaries: %w: %w", ErrInvalidTraceQuery, err)
@@ -88,14 +271,22 @@ func traceSummariesSQL(timeRange timerange.TimeRange, criteria any, options sear
 		if *options.Limit < 1 {
 			return "", nil, fmt.Errorf("SearchTraceSummaries: limit must be positive: %w", ErrInvalidTraceLimit)
 		}
-		limitClause = "\n\t\t\tlimit ?"
 		args = append(args, *options.Limit)
+		if searchTree != nil {
+			limitClause = fmt.Sprintf("\n\t\t\tlimit $%d", len(args))
+		} else {
+			limitClause = "\n\t\t\tlimit ?"
+		}
 	}
+	materializeMatches := searchindex.NeedsTraceBatchVerify(searchTree) || searchindex.IsSinglePositiveTextWord(searchTree)
+	return renderTraceSummariesWith(cteSQL, eligibilityWhere, queryWhere, args, searchTree != nil, materializeMatches, orderBy, limitClause, native)
+}
 
+func renderTraceSummariesWith(cteSQL, eligibilityWhere, queryWhere string, args []any, hasSearch, materializeMatches bool, orderBy, limitClause string, native bool) (string, []any, error) {
 	matchCTEs := ""
 	matchJoin := ""
 	matchProjection := ""
-	if searchTree != nil {
+	if hasSearch {
 		identity := `json_object(
 				'traceID', replace(trace_id::varchar, '-', ''),
 				'spanID', span_id_wire(span_id)
@@ -103,7 +294,25 @@ func traceSummariesSQL(timeRange timerange.TimeRange, criteria any, options sear
 		if native {
 			identity = `struct_pack(traceID := trace_id_wire(trace_id), spanID := span_id_wire(span_id))`
 		}
-		matchCTEs = fmt.Sprintf(`
+		if materializeMatches {
+			matchCTEs = fmt.Sprintf(`
+		query_matches_spans as materialized (
+			select s.*
+			%s
+			join selected_summaries selected on selected.trace_id = s.trace_id
+		),
+		query_matches as materialized (
+			select distinct s.trace_id, s.span_id, s.start_time
+			from query_matches_spans s
+			where %s
+		),
+		matched_span_lists as (
+			select trace_id as matched_trace_id, list(%s order by start_time, span_id) as matched_spans
+			from query_matches
+			group by trace_id
+		),`, spanSearchFrom, queryWhere, identity)
+		} else {
+			matchCTEs = fmt.Sprintf(`
 		query_matches as materialized (
 			select distinct s.trace_id, s.span_id, s.start_time
 			%s
@@ -115,6 +324,7 @@ func traceSummariesSQL(timeRange timerange.TimeRange, criteria any, options sear
 			from query_matches
 			group by trace_id
 		),`, spanSearchFrom, queryWhere, identity)
+		}
 		matchJoin = "\n\t\tjoin matched_span_lists matches on matches.matched_trace_id = sub.trace_id"
 		matchProjection = ",\n\t\t\t'matchedSpans', to_json(matches.matched_spans)"
 	}
@@ -209,6 +419,14 @@ func traceAttributeKeys(ctx context.Context, db *sql.DB) (json.RawMessage, error
 
 func buildTraceSQL(queryNode *search.QueryNode, timeRange timerange.TimeRange) (cteSQL string, eligibilityWhere string, queryWhere string, args []any, err error) {
 	timeCondition, timeParams := search.TimePredicate("s.start_time", timeRange.Start, timeRange.End)
+	if searchindex.IsSinglePositiveTextWord(queryNode) {
+		cteSQL, eligibilityWhere, args, err = searchindex.BuildSearchSQLWithOptions(queryNode, traceFieldMapper(), timeCondition, timeParams, "span", spanDocumentScope, nil, searchindex.SearchOptions{TraceLevelEligibility: true})
+		if err != nil {
+			return "", "", "", nil, err
+		}
+		queryWhere, args, err = searchindex.AppendSingleWordSpanVerifySQL(queryNode, args, "search_postings_hits")
+		return cteSQL, eligibilityWhere, queryWhere, args, err
+	}
 	cteSQL, eligibilityWhere, args, err = searchindex.BuildSearchSQL(queryNode, traceFieldMapper(), timeCondition, timeParams, "span", spanDocumentScope)
 	if err != nil || queryNode == nil {
 		return cteSQL, eligibilityWhere, "", args, err
@@ -260,7 +478,7 @@ func buildSpanSQL(queryNode *search.QueryNode, traceID string) (cteSQL string, w
 		{Name: "trace_id", Value: traceID},
 	}
 
-	return searchindex.BuildSearchSQL(queryNode, traceFieldMapper(), "s.trace_id = try_cast($1 as uuid)", params, "span", spanDocumentScope)
+	return searchindex.BuildSearchSQLWithOptions(queryNode, traceFieldMapper(), "s.trace_id = try_cast($1 as uuid)", params, "span", spanDocumentScope, nil, searchindex.SearchOptions{SkipAttributeCatalogue: true})
 }
 
 const spanDocumentScope = "try_cast(split_part(search_record.root_key,':',1) as uuid)=s.trace_id and try_cast('0x'||split_part(search_record.root_key,':',2) as ubigint)=s.span_id"
@@ -328,7 +546,14 @@ func traceFieldMapper() search.FieldMapper {
 
 func mapTraceFieldExpression(field *search.FieldDefinition) (search.ResolvedExpression, error) {
 	if field.Name == "serviceIdentity" || field.Name == "resource.serviceIdentity" {
-		return search.Text(discovery.ServiceIdentity("s.resource")), nil
+		tmpl, target, nullExpr, notNullExpr := discovery.ServiceIdentityExpr("s.resource.id")
+		return search.ResolvedExpression{
+			SQL:               target,
+			PredicateTemplate: tmpl,
+			NullSQL:           nullExpr,
+			NotNullSQL:        notNullExpr,
+			OperandMode:       search.TextOperand,
+		}, nil
 	}
 	if resourceField, found := strings.CutPrefix(field.Name, "resource."); found {
 		col := util.CamelToSnake(resourceField)
@@ -426,20 +651,20 @@ func mapTraceFieldExpression(field *search.FieldDefinition) (search.ResolvedExpr
 	case "statusCodeValue":
 		return search.NativeInteger("s.status_code"), nil
 	}
-	if len(field.Name) > 0 {
-		col := util.CamelToSnake(field.Name)
-		if err := util.ValidateColumnName(col, spanColumns); err != nil {
-			return search.ResolvedExpression{}, fmt.Errorf("trace field %q: %w: %w", field.Name, err, ErrInvalidTraceQuery)
-		}
-		expr := "s." + col
-		switch field.Name {
-		case "startTime", "endTime":
-			return search.Timestamp(expr), nil
-		case "flags", "droppedAttributesCount", "droppedEventsCount", "droppedLinksCount":
-			return search.NativeInteger(expr), nil
-		default:
-			return search.Text(expr), nil
-		}
+	if field.Name == "" {
+		return search.ResolvedExpression{}, fmt.Errorf("empty field name: %w", ErrInvalidTraceQuery)
 	}
-	return search.Text(field.Name), nil
+	col := util.CamelToSnake(field.Name)
+	if err := util.ValidateColumnName(col, spanColumns); err != nil {
+		return search.ResolvedExpression{}, fmt.Errorf("trace field %q: %w: %w", field.Name, err, ErrInvalidTraceQuery)
+	}
+	expr := "s." + col
+	switch field.Name {
+	case "startTime", "endTime":
+		return search.Timestamp(expr), nil
+	case "flags", "droppedAttributesCount", "droppedEventsCount", "droppedLinksCount":
+		return search.NativeInteger(expr), nil
+	default:
+		return search.Text(expr), nil
+	}
 }

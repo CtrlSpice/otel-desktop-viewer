@@ -630,7 +630,7 @@ describe('SeriesDatapointList exemplar trace correlation', () => {
   })
 
   it.each([null, 'B'.repeat(16)])(
-    'compacts confirmed missing references without changing exemplar evidence (span: %s)',
+    'renders zero links when the referenced trace is missing without changing exemplar evidence (span: %s)',
     async spanID => {
       getSpanTimings.mockResolvedValue([])
       getTraceSummary.mockResolvedValue(null)
@@ -655,13 +655,51 @@ describe('SeriesDatapointList exemplar trace correlation', () => {
       expect(screen.getByText('sample: recorded')).toBeVisible()
       expect(screen.getByTitle('A'.repeat(32))).toBeVisible()
       if (spanID) expect(screen.getByTitle(spanID)).toBeVisible()
-      else expect(screen.queryByRole('link', { name: /^Open span/ })).toBeNull()
-      expect(screen.getByRole('link', { name: /^Open trace/ })).toHaveAttribute(
-        'href',
-        `/traces/${'A'.repeat(32)}?start=0&end=1${spanID ? `&span=${spanID}` : ''}`
-      )
+      expect(screen.queryAllByRole('link')).toHaveLength(0)
     }
   )
+
+  it('links only the trace ID without span param when an exemplar span is missing from a stored trace', async () => {
+    const traceID = 'A'.repeat(32)
+    const spanID = 'B'.repeat(16)
+    getSpanTimings.mockResolvedValue([])
+    getTraceSummary.mockResolvedValue({
+      traceID,
+      hasRootSpan: true,
+      rootSpan: { name: 'GET /items', serviceName: 'api' },
+      startTime: 1_700_000_000_000_000_000n,
+      durationNs: 100_000_000n,
+      spanCount: 2,
+      errorCount: 0,
+    })
+    const dp = makeDatapoint()
+    dp.exemplars = [
+      {
+        ...dp.exemplars[0]!,
+        traceID,
+        spanID,
+      },
+    ]
+    renderWithContexts(SeriesDatapointListHarness, {
+      datapoints: [dp],
+      expandDatapointID: dp.id,
+    })
+    await screen.findByText('(unavailable)')
+    expect(screen.queryByRole('link', { name: /^Open span/ })).toBeNull()
+    const traceLink = screen.getByRole('link', {
+      name: `Open trace ${traceID}`,
+    })
+    expect(screen.getAllByRole('link')).toHaveLength(1)
+    expect(traceLink).toHaveAttribute(
+      'href',
+      `/traces/${traceID}?start=0&end=1`
+    )
+    expect(screen.getByTitle(spanID).closest('a')).toBeNull()
+
+    await userEvent.click(traceLink)
+    expect(window.location.pathname).toBe(`/traces/${traceID}`)
+    expect(window.location.search).toBe('?start=0&end=1')
+  })
 
   it('does not mark pending or failed exemplar lookups unavailable', async () => {
     let fail!: (reason: Error) => void
@@ -670,13 +708,34 @@ describe('SeriesDatapointList exemplar trace correlation', () => {
         fail = reject
       })
     )
-    renderWithContexts(SeriesDatapointListHarness, {
+    const view = renderWithContexts(SeriesDatapointListHarness, {
       datapoints: [makeDatapoint()],
       expandDatapointID: 'dp-1',
     })
     await waitFor(() => expect(getSpanTimings).toHaveBeenCalledOnce())
     expect(screen.queryByText('(unavailable)')).toBeNull()
     fail(new Error('offline'))
+    await tick()
+    expect(screen.queryByText('(unavailable)')).toBeNull()
+    expect(screen.getByRole('link', { name: 'span: span-ex' })).toBeVisible()
+
+    getSpanTimings.mockResolvedValue([])
+    let failSummary!: (reason: Error) => void
+    getTraceSummary.mockReturnValue(
+      new Promise((_resolve, reject) => {
+        failSummary = reject
+      })
+    )
+    const dp = makeDatapoint()
+    await view.rerender({
+      componentProps: {
+        datapoints: [{ ...dp, exemplars: dp.exemplars.map(ex => ({ ...ex })) }],
+        expandDatapointID: dp.id,
+      },
+    })
+    await waitFor(() => expect(getTraceSummary).toHaveBeenCalledOnce())
+    expect(screen.queryByText('(unavailable)')).toBeNull()
+    failSummary(new Error('offline'))
     await tick()
     expect(screen.queryByText('(unavailable)')).toBeNull()
     expect(screen.getByRole('link', { name: 'span: span-ex' })).toBeVisible()
@@ -694,6 +753,7 @@ describe('SeriesDatapointList exemplar trace correlation', () => {
         statusCodeValue: 0,
       } satisfies SpanTiming,
     ])
+    getTraceSummary.mockResolvedValueOnce(null)
     const dp = makeDatapoint()
     const view = renderWithContexts(SeriesDatapointListHarness, {
       datapoints: [dp],

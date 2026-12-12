@@ -52,23 +52,20 @@ func newServicesCommand(client *http.Client, now func() time.Time) *cobra.Comman
 	cmd := &cobra.Command{
 		Use:   "services",
 		Short: "🛎️ Discover services and their telemetry counts",
-		Long: "Discover services with spans, logs or Metric datapoints in a running viewer. " +
-			"Group by exact typed service.namespace and service.name values, ordered by namespace then name and typed identity. " +
-			"Show distinct trace, span/error-span, log/error-log and Metric/datapoint/exemplar counts, plus lastSeen in Unix nanoseconds. " +
-			"JSON includes log severity bands; errorLogCount includes Error and Fatal. Exemplars belong to datapoints in the selected window. " +
-			"Counts describe stored telemetry, not requests or service health. Defaults to the last hour and 25 services. " +
-			"--service matches an exact name across namespaces. Pass serviceIdentity to services connections for incoming and outgoing connections. --json includes window bounds and truncation.",
+		Long: "🛎️ Discover services with stored spans, logs, or Metric datapoints, grouped by typed namespace and name. " +
+			"Defaults to the last hour and 25 services. Pass serviceIdentity to services connections to inspect edges.",
 		Example: "  otel-desktop-viewer services\n" +
 			"  otel-desktop-viewer services --service checkout --since 30m\n" +
 			"  otel-desktop-viewer services --start 2026-10-02T08:00:00Z --end 2026-10-02T09:00:00Z --json",
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			cmd.SilenceUsage, cmd.SilenceErrors = true, true
-			query, err := resolveTelemetrySearch(options, cmd.Flags().Changed("since"), now())
+			endpoint := resolveCommandEndpoint(cmd, options.Endpoint)
+			window, err := resolveTelemetryWindowForCommand(cmd.Context(), client, endpoint, options, telemetryWindowFlagsFromCommand(cmd, false), now(), latestScopeAllTelemetry)
 			if err != nil {
 				return err
 			}
-			_, result, err := requestQuery(cmd.Context(), client, resolveCommandEndpoint(cmd, options.Endpoint), servicesSQL(query), uint64(query.Limit))
+			_, result, err := requestQuery(cmd.Context(), client, endpoint, servicesSQL(window.Query), uint64(window.Query.Limit))
 			if err != nil {
 				return err
 			}
@@ -87,16 +84,20 @@ func newServicesCommand(client *http.Client, now func() time.Time) *cobra.Comman
 				}
 				services = append(services, summary)
 			}
-			return writeServicesResult(cmd.OutOrStdout(), servicesResult{
-				StartTime: query.StartTime, EndTime: query.EndTime,
+			if err := writeServicesResult(cmd.OutOrStdout(), servicesResult{
+				StartTime: window.Query.StartTime, EndTime: window.Query.EndTime,
 				Services: services, Truncated: result.Truncated,
-			}, jsonOutput)
+			}, jsonOutput); err != nil {
+				return err
+			}
+			maybeWriteEmptyWindowHint(cmd, client, endpoint, options, window, len(services), latestScopeAllTelemetry, options.Service != "")
+			return nil
 		},
 	}
 	addTelemetrySearchFlags(cmd, &options, &jsonOutput)
-	cmd.Flags().Lookup("service").Usage = "Only services with this exact name, across namespaces"
+	cmd.Flags().Lookup("service").Usage = "Exact service name across namespaces"
 	cmd.Flags().Lookup("limit").Usage = "Maximum services to return"
-	cmd.Flags().Lookup("json").Usage = "Emit JSON with window bounds and truncation instead of columns"
+	cmd.Flags().Lookup("json").Usage = "Emit JSON with window bounds"
 	cmd.AddCommand(newServiceConnectionsCommand(client, now))
 	return cmd
 }

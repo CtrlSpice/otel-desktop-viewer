@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/features"
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/server/apidoc"
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/server/rpc"
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store"
@@ -102,7 +103,6 @@ func createRPCRequest(method string, params any) *jsonrpc2.Request {
 		ID:     jsonrpc2.Int64ID(1),
 	}
 }
-
 func TestOpenRPCHTTPAndRPCDiscovery(t *testing.T) {
 	s, err := NewServer("localhost:0", 0, nil, zap.NewNop(), nil)
 	require.NoError(t, err)
@@ -370,8 +370,12 @@ func TestOpenRPCMethodsParametersAndRequirednessMatchHandlers(t *testing.T) {
 				} else {
 					require.False(t, optional, "required params must precede optional params")
 					switch param.Name {
-					case "traceID", "logRef", "metricRef", "seriesRef":
+					case "traceID", "logRef", "metricRef", "seriesRef", "runID", "stepID":
 						required = append(required, "00000000000000000000000000000001")
+					case "runIDs":
+						required = append(required, []string{"00000000000000000000000000000001"})
+					case "caseID":
+						required = append(required, "case-1")
 					case "spanID":
 						required = append(required, "0000000000000001")
 					default:
@@ -395,9 +399,18 @@ func TestOpenRPCMethodsParametersAndRequirednessMatchHandlers(t *testing.T) {
 	}
 	assert.ElementsMatch(t, rpc.RPCMethods(), names)
 	assert.Len(t, names, len(mapMethodNames(methods)))
+	for _, method := range methods {
+		rawMethod, mErr := json.Marshal(method)
+		require.NoError(t, mErr)
+		var methodObj map[string]any
+		require.NoError(t, json.Unmarshal(rawMethod, &methodObj))
+		assert.NotContains(t, methodObj, "tags")
+	}
 	encoded, err := json.Marshal(document)
 	require.NoError(t, err)
-	assert.NotContains(t, string(encoded), `"tags"`)
+	if !features.EvalsBuilt {
+		assert.NotContains(t, string(encoded), `"tags"`)
+	}
 	assert.Equal(t, 1, strings.Count(string(encoded), "Methods ending in View return UI-shaped data intended for rendering in the viewer."))
 }
 
@@ -630,6 +643,63 @@ func TestOpenRPCExactTimeInputs(t *testing.T) {
 	encoded, err := json.Marshal(apidoc.OpenRPCDocument())
 	require.NoError(t, err)
 	assert.True(t, bytes.Contains(encoded, []byte(`"maximum":18446744073709551615`)))
+}
+
+func TestOpenRPCCapsAndQueryValidation(t *testing.T) {
+	handler, _ := newRPCTestHandler(t)
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST /api/data/{method}", handler.ServeArrow)
+
+	// 1. Over-64 columns rejected on both getTraceView and searchLogPage.
+	tooManyCols := make([]map[string]any, 65)
+	for i := range tooManyCols {
+		tooManyCols[i] = map[string]any{"source": "span", "key": "name"}
+	}
+	_, err := handler.Handle(context.Background(), createRPCRequest("getTraceView", []any{testOpenRPCTraceID, nil, nil, tooManyCols}))
+	require.ErrorIs(t, err, jsonrpc2.ErrInvalidParams)
+
+	tooManyLogCols := make([]map[string]any, 65)
+	for i := range tooManyLogCols {
+		tooManyLogCols[i] = map[string]any{"source": "log", "kind": "field", "key": "severityText"}
+	}
+	_, err = handler.Handle(context.Background(), createRPCRequest("searchLogPage", []any{nil, nil, nil, nil, nil, 10, 0, tooManyLogCols}))
+	require.ErrorIs(t, err, jsonrpc2.ErrInvalidParams)
+
+	traceArrowParams, err := json.Marshal([]any{testOpenRPCTraceID, nil, nil, tooManyCols})
+	require.NoError(t, err)
+	wCols := httptest.NewRecorder()
+	mux.ServeHTTP(wCols, httptest.NewRequest(http.MethodPost, "/api/data/getTraceView", bytes.NewReader(traceArrowParams)))
+	require.Equal(t, http.StatusBadRequest, wCols.Code)
+
+	// 2. Invalid REGEXP and overly deep query trees return ErrInvalidQuery (-32007) / HTTP 400.
+	badRegexpQuery := map[string]any{
+		"id":   "root",
+		"type": "condition",
+		"query": map[string]any{
+			"field":         map[string]any{"owner": "span", "path": []any{"name"}, "searchScope": "field", "type": "string"},
+			"fieldOperator": "REGEXP",
+			"value":         "[",
+		},
+	}
+	_, err = handler.Handle(context.Background(), createRPCRequest("searchTraceSummaries", []any{nil, nil, badRegexpQuery}))
+	require.ErrorIs(t, err, rpc.ErrInvalidQuery)
+
+	badRegexArrow, err := json.Marshal([]any{nil, nil, badRegexpQuery})
+	require.NoError(t, err)
+	wRegex := httptest.NewRecorder()
+	mux.ServeHTTP(wRegex, httptest.NewRequest(http.MethodPost, "/api/data/searchTraceSummaries", bytes.NewReader(badRegexArrow)))
+	require.Equal(t, http.StatusBadRequest, wRegex.Code)
+
+	deep := map[string]any{"id": "leaf", "type": "text", "query": map[string]any{"fieldOperator": "CONTAINS", "value": "x"}}
+	for i := 0; i < 35; i++ {
+		deep = map[string]any{
+			"id":    "g",
+			"type":  "group",
+			"group": map[string]any{"logicalOperator": "AND", "children": []any{deep}},
+		}
+	}
+	_, err = handler.Handle(context.Background(), createRPCRequest("searchTraceSummaries", []any{nil, nil, deep}))
+	require.ErrorIs(t, err, rpc.ErrInvalidQuery)
 }
 
 func TestOpenRPCSplitsTraceColumnFromLogColumn(t *testing.T) {

@@ -131,7 +131,7 @@ func TestReceivedMetricCatalogueOwnershipAndLifecycle(t *testing.T) {
 		require.Zero(t, matches(t, db, condition("metric", "metadata", "revision", "old")))
 		require.Equal(t, 1, scalar(t, db, `select count(*) from search_owners where owner='resource'`))
 		require.NoError(t, metrics.Clear(t.Context(), db))
-		for _, table := range []string{"metric_records", "search_owners", "search_paths", "search_values", "search_postings"} {
+		for _, table := range []string{"metric_records", "search_owners", "search_paths", "search_values", "search_postings", "search_tokens", "search_token_postings"} {
 			require.Zero(t, scalar(t, db, "select count(*) from "+table), table)
 		}
 		return nil

@@ -24,8 +24,9 @@ export const SIGNAL_ITEM_QUERY_PARAMS = [
 
 export type SignalItemQueryParam = (typeof SIGNAL_ITEM_QUERY_PARAMS)[number]
 
-/** Query keys scoped to a selected eval experiment, result, or row (including legacy aliases). */
+/** Query keys scoped to a selected eval experiment, compare selection, result, or row (including legacy aliases). */
 export const EVAL_ITEM_QUERY_PARAMS = [
+  'compare',
   'experiment',
   'result',
   'row',

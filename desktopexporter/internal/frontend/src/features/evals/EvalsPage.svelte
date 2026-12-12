@@ -24,7 +24,7 @@
       items={[]}
       selectedID={null}
       drawerID="signal-drawer"
-      drawerLabel="Evaluations"
+      drawerLabel="Evals"
       mainSurface="base"
       loading
     >
@@ -43,10 +43,10 @@
       items={[]}
       selectedID={null}
       drawerID="signal-drawer"
-      drawerLabel="Evaluations"
+      drawerLabel="Evals"
       mainSurface="base"
     >
-      {#snippet main()}<p class="p-6 text-sm text-papaya" role="alert">
+      {#snippet main()}<p class="p-6 text-sm text-error" role="alert">
           Could not load Evals. Reload the page to try again.
         </p>{/snippet}
       {#snippet detail()}<EvalDetailPlaceholder />{/snippet}

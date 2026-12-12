@@ -1239,6 +1239,189 @@ func TestMetricSeriesOrderExactValuesAndNumbersFirst(t *testing.T) {
 	}
 }
 
+func TestMetricDatapointAndServiceIdentityCatalogueQueries(t *testing.T) {
+	t.Parallel()
+	s, ctx := storetest.New(t)
+	base := time.Now().Add(-time.Minute)
+
+	makeMetric := func(svc, ns, name string, dpAttrVal any, includeContainer bool) pmetric.Metrics {
+		m := pmetric.NewMetrics()
+		rm := m.ResourceMetrics().AppendEmpty()
+		rm.Resource().Attributes().PutStr("service.name", svc)
+		if ns != "" {
+			rm.Resource().Attributes().PutStr("service.namespace", ns)
+		}
+		if includeContainer {
+			rm.Resource().Attributes().PutStr("env", "prod")
+		}
+		metric := rm.ScopeMetrics().AppendEmpty().Metrics().AppendEmpty()
+		metric.SetName(name)
+		dp := metric.SetEmptyGauge().DataPoints().AppendEmpty()
+		dp.SetTimestamp(pcommon.Timestamp(base.UnixNano()))
+		dp.SetIntValue(1)
+		if dpAttrVal != nil {
+			require.NoError(t, dp.Attributes().PutEmpty("val").FromRaw(dpAttrVal))
+		}
+		if includeContainer {
+			dp.Attributes().PutStr("container_name", "accounting")
+		}
+		return m
+	}
+
+	require.NoError(t, s.WithConn(func(conn driver.Conn) error {
+		for _, batch := range []pmetric.Metrics{
+			makeMetric("frontend", "prod", "m.zero", -0.0, true),
+			makeMetric("frontend", "staging", "m.arr", []any{"x", "y"}, false),
+			makeMetric("backend", "", "m.missing", nil, false),
+		} {
+			if err := metrics.Ingest(ctx, conn, batch); err != nil {
+				return err
+			}
+		}
+		return nil
+	}))
+
+	var frontendProdRef, frontendStagingRef string
+	require.NoError(t, s.WithDBRead(func(db *sql.DB) error {
+		if err := db.QueryRowContext(ctx, `select ref from search_services where name='frontend' and namespace='prod'`).Scan(&frontendProdRef); err != nil {
+			return err
+		}
+		return db.QueryRowContext(ctx, `select ref from search_services where name='frontend' and namespace='staging'`).Scan(&frontendStagingRef)
+	}))
+
+	end := time.Now().UnixNano() + int64(time.Hour)
+	runNames := func(q *search.QueryNode) []string {
+		t.Helper()
+		raw, err := storetest.Read(s, func(db *sql.DB) (json.RawMessage, error) {
+			return metrics.SearchSummaries(ctx, db, store.BoundedTimeRange(0, end), q)
+		})
+		require.NoError(t, err)
+		var out []struct {
+			Name string `json:"name"`
+		}
+		require.NoError(t, json.Unmarshal(raw, &out))
+		names := make([]string, len(out))
+		for i, item := range out {
+			names[i] = item.Name
+		}
+		return names
+	}
+
+	for _, tc := range []struct {
+		name string
+		q    search.QueryNode
+		want []string
+	}{
+		{"datapoint container =", search.QueryNode{Type: "condition", Query: &search.Query{Field: &search.FieldDefinition{Name: "container_name", SearchScope: "attribute", AttributeScope: "datapoint", Type: "string"}, FieldOperator: "=", Value: "accounting"}}, []string{"m.zero"}},
+		{"datapoint double -0 equals 0", search.QueryNode{Type: "condition", Query: &search.Query{Field: &search.FieldDefinition{Name: "val", SearchScope: "attribute", AttributeScope: "datapoint", Type: "float64"}, FieldOperator: "=", Value: "0"}}, []string{"m.zero"}},
+		{"datapoint array CONTAINS", search.QueryNode{Type: "condition", Query: &search.Query{Field: &search.FieldDefinition{Owner: "datapoint", Path: []any{"attributes", "val"}, Type: "string[]"}, FieldOperator: "CONTAINS", Value: "y"}}, []string{"m.arr"}},
+		{"unscoped string =", search.QueryNode{Type: "condition", Query: &search.Query{Field: &search.FieldDefinition{Path: []any{"attributes", "container_name"}, Type: "string"}, FieldOperator: "=", Value: "accounting"}}, []string{"m.zero"}},
+		{"resource env IS NULL", search.QueryNode{Type: "condition", Query: &search.Query{Field: &search.FieldDefinition{Name: "env", SearchScope: "attribute", AttributeScope: "resource", Type: "string"}, FieldOperator: "IS NULL", Value: ""}}, []string{"m.arr", "m.missing"}},
+		{"serviceIdentity =", search.QueryNode{Type: "condition", Query: &search.Query{Field: &search.FieldDefinition{Name: "serviceIdentity", SearchScope: "field"}, FieldOperator: "=", Value: frontendProdRef}}, []string{"m.zero"}},
+		{"serviceIdentity !=", search.QueryNode{Type: "condition", Query: &search.Query{Field: &search.FieldDefinition{Name: "serviceIdentity", SearchScope: "field"}, FieldOperator: "!=", Value: frontendStagingRef}}, []string{"m.zero", "m.missing"}},
+		{"serviceIdentity REGEXP", search.QueryNode{Type: "condition", Query: &search.Query{Field: &search.FieldDefinition{Name: "serviceIdentity", SearchScope: "field"}, FieldOperator: "REGEXP", Value: frontendProdRef[:16] + ".*"}}, []string{"m.zero"}},
+		{"serviceIdentity NOT REGEXP", search.QueryNode{Type: "condition", Query: &search.Query{Field: &search.FieldDefinition{Name: "serviceIdentity", SearchScope: "field"}, FieldOperator: "NOT REGEXP", Value: frontendStagingRef[:16] + ".*"}}, []string{"m.zero", "m.missing"}},
+		{"serviceIdentity REGEXP partial", search.QueryNode{Type: "condition", Query: &search.Query{Field: &search.FieldDefinition{Name: "serviceIdentity", SearchScope: "field"}, FieldOperator: "REGEXP", Value: frontendProdRef[:16]}}, []string{}},
+		{"serviceIdentity NOT REGEXP partial", search.QueryNode{Type: "condition", Query: &search.Query{Field: &search.FieldDefinition{Name: "serviceIdentity", SearchScope: "field"}, FieldOperator: "NOT REGEXP", Value: frontendProdRef[:16]}}, []string{"m.zero", "m.arr", "m.missing"}},
+		{"resource.serviceIdentity REGEXP", search.QueryNode{Type: "condition", Query: &search.Query{Field: &search.FieldDefinition{Name: "resource.serviceIdentity", SearchScope: "field"}, FieldOperator: "REGEXP", Value: frontendProdRef[:16] + ".*"}}, []string{"m.zero"}},
+		{"resource.serviceIdentity NOT REGEXP", search.QueryNode{Type: "condition", Query: &search.Query{Field: &search.FieldDefinition{Name: "resource.serviceIdentity", SearchScope: "field"}, FieldOperator: "NOT REGEXP", Value: frontendStagingRef[:16] + ".*"}}, []string{"m.zero", "m.missing"}},
+		{"serviceIdentity IS NULL", search.QueryNode{Type: "condition", Query: &search.Query{Field: &search.FieldDefinition{Name: "serviceIdentity", SearchScope: "field"}, FieldOperator: "IS NULL", Value: ""}}, []string{}},
+		{"serviceIdentity IS NOT NULL", search.QueryNode{Type: "condition", Query: &search.Query{Field: &search.FieldDefinition{Name: "serviceIdentity", SearchScope: "field"}, FieldOperator: "IS NOT NULL", Value: ""}}, []string{"m.zero", "m.arr", "m.missing"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			require.ElementsMatch(t, tc.want, runNames(&tc.q))
+		})
+	}
+}
+
+func TestMetricSearchMatchesOlderRecordResourceSchemaURL(t *testing.T) {
+	t.Parallel()
+	s, ctx := storetest.New(t)
+	base := time.Now().Add(-time.Minute)
+
+	ingestWithSchema := func(schemaURL string, offset time.Duration) {
+		m := pmetric.NewMetrics()
+		rm := m.ResourceMetrics().AppendEmpty()
+		rm.SetSchemaUrl(schemaURL)
+		rm.Resource().Attributes().PutStr("service.name", "schema-svc")
+		metric := rm.ScopeMetrics().AppendEmpty().Metrics().AppendEmpty()
+		metric.SetName("schema.metric")
+		dp := metric.SetEmptyGauge().DataPoints().AppendEmpty()
+		dp.SetTimestamp(pcommon.Timestamp(base.Add(offset).UnixNano()))
+		dp.SetIntValue(1)
+		require.NoError(t, s.WithConn(func(conn driver.Conn) error {
+			return metrics.Ingest(ctx, conn, m)
+		}))
+	}
+
+	ingestWithSchema("https://oldschema.example/v1", 0)
+	ingestWithSchema("https://newschema.example/v2", time.Second)
+
+	end := time.Now().UnixNano() + int64(time.Hour)
+	q := &search.QueryNode{Type: "text", Query: &search.Query{FieldOperator: "CONTAINS", Value: "oldschema"}}
+	raw, err := storetest.Read(s, func(db *sql.DB) (json.RawMessage, error) {
+		return metrics.SearchSummaries(ctx, db, store.BoundedTimeRange(0, end), q)
+	})
+	require.NoError(t, err)
+	var out []struct {
+		Name string `json:"name"`
+	}
+	require.NoError(t, json.Unmarshal(raw, &out))
+	require.Len(t, out, 1)
+	require.Equal(t, "schema.metric", out[0].Name)
+
+	// AND preserves multi-word NOT CONTAINS negation on metrics.
+	negKeep := &search.QueryNode{
+		Type: "group",
+		Group: &search.QueryGroup{
+			LogicalOperator: "AND",
+			Children: []search.QueryNode{
+				{
+					Type: "condition",
+					Query: &search.Query{
+						Field:         &search.FieldDefinition{Name: "name", SearchScope: "field", Type: "string"},
+						FieldOperator: "=",
+						Value:         "schema.metric",
+					},
+				},
+				{Type: "text", Query: &search.Query{FieldOperator: "NOT CONTAINS", Value: "schema missingtoken"}},
+			},
+		},
+	}
+	negKeepRaw, err := storetest.Read(s, func(db *sql.DB) (json.RawMessage, error) {
+		return metrics.SearchSummaries(ctx, db, store.BoundedTimeRange(0, end), negKeep)
+	})
+	require.NoError(t, err)
+	out = nil
+	require.NoError(t, json.Unmarshal(negKeepRaw, &out))
+	require.Len(t, out, 1)
+
+	negDrop := &search.QueryNode{
+		Type: "group",
+		Group: &search.QueryGroup{
+			LogicalOperator: "AND",
+			Children: []search.QueryNode{
+				{
+					Type: "condition",
+					Query: &search.Query{
+						Field:         &search.FieldDefinition{Name: "name", SearchScope: "field", Type: "string"},
+						FieldOperator: "=",
+						Value:         "schema.metric",
+					},
+				},
+				{Type: "text", Query: &search.Query{FieldOperator: "NOT CONTAINS", Value: "schema newschema"}},
+			},
+		},
+	}
+	negDropRaw, err := storetest.Read(s, func(db *sql.DB) (json.RawMessage, error) {
+		return metrics.SearchSummaries(ctx, db, store.BoundedTimeRange(0, end), negDrop)
+	})
+	require.NoError(t, err)
+	out = nil
+	require.NoError(t, json.Unmarshal(negDropRaw, &out))
+	require.Empty(t, out)
+}
+
 func TestSearchMetricsHardeningLikeRegexpBooleanAndNegativeZeroLastValue(t *testing.T) {
 	t.Parallel()
 	s, ctx := storetest.New(t)

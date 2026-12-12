@@ -131,6 +131,49 @@ func TestParseEvalImportHTTPResponseValidatesRequiredFields(t *testing.T) {
 	}
 }
 
+func TestParseEvalImportHTTPResponseCountsPartialAcceptance(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name         string
+		body         string
+		wantAccepted int
+		wantIssues   []string
+	}{
+		{
+			name:         "written records positive with row issues counts request as accepted",
+			body:         `{"format":"generic_jsonl","experiments":1,"writtenRecords":2,"writtenResults":0,"skippedUnchanged":0,"rejectedResults":1,"issues":["Rejected 1 evaluation result rows"]}`,
+			wantAccepted: 1,
+			wantIssues:   []string{"Rejected 1 evaluation result rows"},
+		},
+		{
+			name:         "written results positive with row issues counts request as accepted",
+			body:         `{"format":"generic_jsonl","experiments":1,"writtenRecords":0,"writtenResults":1,"skippedUnchanged":0,"rejectedResults":1,"issues":["Rejected 1 evaluation result rows"]}`,
+			wantAccepted: 1,
+			wantIssues:   []string{"Rejected 1 evaluation result rows"},
+		},
+		{
+			name:         "nothing written with row issues reports zero accepted requests",
+			body:         `{"format":"generic_jsonl","experiments":0,"writtenRecords":0,"writtenResults":0,"skippedUnchanged":0,"rejectedResults":2,"issues":["Rejected 2 evaluation result rows"]}`,
+			wantAccepted: 0,
+			wantIssues:   []string{"Rejected 2 evaluation result rows"},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			resp := &http.Response{
+				StatusCode: http.StatusOK,
+				Status:     "200 OK",
+				Body:       io.NopCloser(strings.NewReader(tc.body)),
+			}
+			accepted, issues, err := parseEvalImportHTTPResponse(resp)
+			require.NoError(t, err)
+			assert.Equal(t, tc.wantAccepted, accepted)
+			assert.Equal(t, tc.wantIssues, issues)
+		})
+	}
+}
+
 type endlessTokenReader struct {
 	prefix []byte
 	fill   byte
@@ -182,4 +225,73 @@ func TestIsEvalsJSONStreamBoundedStopsOnOversizedFirstToken(t *testing.T) {
 	isValidEvals, err := isEvalsJSONStreamBounded(t.Context(), evalsStream, capBytes)
 	require.NoError(t, err)
 	assert.True(t, isValidEvals)
+}
+
+func TestCLIRoutesATIFAndHarborTrialJSONWithoutFalsePositiveOnOTLP(t *testing.T) {
+	t.Parallel()
+	viewer, _ := startCLIImportIntegration(t)
+	tmp := t.TempDir()
+
+	// 1. ATIF Harbor trajectory JSON without schema_version or trajectory_id (session_id + agent + steps).
+	atifPath := filepath.Join(tmp, "atif-traj.json")
+	require.NoError(t, os.WriteFile(atifPath, []byte(`{
+		"session_id": "atif-sess-1",
+		"agent": {"name": "codex", "model_name": "gpt-5"},
+		"steps": [
+			{"step_id": 1, "source": "user", "message": "fix lint"},
+			{"step_id": 2, "source": "agent", "message": "done"}
+		]
+	}`), 0o600))
+
+	// 2. Harbor trial JSON without schema_version / task_name (trial_name + agent_info) is classified as Evals by CLI.
+	isTrialEvals, err := isEvalsJSONStreamBounded(t.Context(), strings.NewReader(`{
+		"trial_name": "cli-trial__001",
+		"agent_info": {"name": "claude-code", "model_info": {"name": "claude-4"}}
+	}`), 1<<20)
+	require.NoError(t, err)
+	assert.True(t, isTrialEvals)
+
+	// 2b. Harbor trial result JSON (task_name + trial_name + agent_info) routes through CLI to /api/evals/import and imports.
+	trialPath := filepath.Join(tmp, "trial-only.json")
+	require.NoError(t, os.WriteFile(trialPath, []byte(`{
+		"task_name": "cli-task",
+		"trial_name": "cli-trial__001",
+		"agent_info": {"name": "claude-code", "model_info": {"name": "claude-4"}},
+		"started_at": "2026-05-01T10:00:00Z",
+		"finished_at": "2026-05-01T10:00:05Z"
+	}`), 0o600))
+
+	output := runImportIntegrationCLI(t, viewer, atifPath, trialPath)
+	assert.Contains(t, output, "Received")
+
+	_, expRes, err := requestQuery(t.Context(), http.DefaultClient, viewer, "select count(*)::varchar from eval_experiments where source = 'harbor'", 1)
+	require.NoError(t, err)
+	assert.Equal(t, "2", expRes.Rows[0][0])
+
+	_, stepRes, err := requestQuery(t.Context(), http.DefaultClient, viewer, "select count(*)::varchar from eval_steps", 1)
+	require.NoError(t, err)
+	assert.Equal(t, "1", stepRes.Rows[0][0])
+
+	// 3. OTLP JSON files never false-positive as Evals even if extra fields overlap.
+	for _, otlpJSON := range []string{
+		`{"resourceSpans":[]}`,
+		`{"resourceLogs":[]}`,
+		`{"resourceMetrics":[]}`,
+		`{"session_id":"s1","agent":{"name":"x"},"steps":[],"resourceSpans":[]}`,
+	} {
+		got, scanErr := isEvalsJSONStreamBounded(t.Context(), strings.NewReader(otlpJSON), 1<<20)
+		require.NoError(t, scanErr)
+		assert.False(t, got, "OTLP JSON %s must not route to Evals", otlpJSON)
+	}
+
+	// 4. Non-eval JSON without session_id+agent+steps stays non-eval.
+	for _, nonEvalJSON := range []string{
+		`{"id":1,"username":"alice"}`,
+		`{"session_id":"only-session"}`,
+		`{"session_id":null,"agent":{"name":"x"},"steps":[]}`,
+	} {
+		got, scanErr := isEvalsJSONStreamBounded(t.Context(), strings.NewReader(nonEvalJSON), 1<<20)
+		require.NoError(t, scanErr)
+		assert.False(t, got, "non-eval JSON %s must not route to Evals", nonEvalJSON)
+	}
 }

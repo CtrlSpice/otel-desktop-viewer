@@ -265,6 +265,17 @@ describe('sessionSwitchHref', () => {
     ).toBe('/evals?preview=examples')
   })
 
+  it('strips eval item params including compare when building signal links', () => {
+    expect(
+      signalHref('traces', {
+        start: '10',
+        end: '20',
+        compare: 'r2,r3',
+        experiment: 'e1',
+      })
+    ).toBe('/traces?start=10&end=20')
+  })
+
   it('normalizes home and unknown routes', () => {
     expect(
       sessionSwitchHref(parseRoute('/?q=checkout&time=all&span=stale'))

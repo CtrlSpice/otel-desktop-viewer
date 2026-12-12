@@ -13,9 +13,10 @@ import (
 // Batch contains only rows selected by one native append pass. A failed pass
 // discards it; Write runs after the final appender close in that transaction.
 type Batch struct {
-	stream   *streamCatalogue
-	contexts map[string]bool
-	services []serviceResource
+	stream    *streamCatalogue
+	streamErr error
+	contexts  map[string]bool
+	services  []serviceResource
 }
 
 func (o *Object) AddNative(root string, raw []byte) error {

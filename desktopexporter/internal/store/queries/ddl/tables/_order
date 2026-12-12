@@ -16,3 +16,4 @@ exemplars.sql
 ingest_rejections.sql
 eval_records.sql
 search_catalogue.sql
+eval_annotations.sql

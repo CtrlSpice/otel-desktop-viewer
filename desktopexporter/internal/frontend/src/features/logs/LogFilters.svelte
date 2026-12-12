@@ -57,13 +57,26 @@
     const next = setLogFilter(draftQuery, fields, kind, values)
     if (next !== null) draftQuery = next
   }
-  function clearFilters() {
-    let next = draftQuery
-    for (const kind of ['service', 'severity'] as const) {
-      if (!filters[kind].custom)
-        next = setLogFilter(next, fields, kind, []) ?? next
+  function clearFilters(close: () => void) {
+    const appliedCount =
+      appliedFilters.service.values.length +
+      appliedFilters.severity.values.length
+    let next = query
+    if (appliedCount > 0) {
+      for (const kind of ['service', 'severity'] as const) {
+        if (
+          !appliedFilters[kind].custom &&
+          appliedFilters[kind].values.length > 0
+        ) {
+          next = setLogFilter(next, fields, kind, []) ?? next
+        }
+      }
     }
     draftQuery = next
+    if (next !== query && filters.editable) {
+      editor?.setQuery?.(next)
+    }
+    close()
   }
 </script>
 
@@ -95,10 +108,13 @@
       type="button"
       class="btn btn-ghost btn-sm text-sm font-normal"
       aria-label="Clear filters"
-      disabled={filters.service.values.length +
-        filters.severity.values.length ===
-        0}
-      onclick={clearFilters}
+      disabled={!filters.editable ||
+        !editor?.setQuery ||
+        (filters.service.values.length + filters.severity.values.length === 0 &&
+          appliedFilters.service.values.length +
+            appliedFilters.severity.values.length ===
+            0)}
+      onclick={() => clearFilters(close)}
     >
       Clear
     </button>

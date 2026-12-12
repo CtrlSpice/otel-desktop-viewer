@@ -76,10 +76,20 @@
     draftQuery =
       setListFilter(draftQuery, fields, kind, values, signal) ?? draftQuery
   }
-  function clear() {
-    for (const kind of kinds)
-      draftQuery =
-        setListFilter(draftQuery, fields, kind, [], signal) ?? draftQuery
+  function clear(close: () => void) {
+    let next = query
+    if (count > 0) {
+      for (const kind of kinds) {
+        if (!applied[kind].custom && applied[kind].values.length > 0) {
+          next = setListFilter(next, fields, kind, [], signal) ?? next
+        }
+      }
+    }
+    draftQuery = next
+    if (next !== query && filters.editable) {
+      editor?.setQuery?.(next)
+    }
+    close()
   }
 </script>
 
@@ -109,8 +119,10 @@
       type="button"
       class="btn btn-ghost btn-sm text-sm font-normal"
       aria-label="Clear filters"
-      disabled={!kinds.some(kind => filters[kind].values.length > 0)}
-      onclick={clear}
+      disabled={!filters.editable ||
+        !editor?.setQuery ||
+        (kinds.every(kind => filters[kind].values.length === 0) && count === 0)}
+      onclick={() => clear(close)}
     >
       Clear
     </button>

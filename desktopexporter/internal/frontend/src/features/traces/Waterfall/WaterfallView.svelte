@@ -165,14 +165,6 @@
   let rowIndexBySpanID = $derived(
     new Map(rows.map((row, index) => [row.spanNode.spanData.spanID, index + 1]))
   )
-  const countDigits = $derived(
-    String(
-      rows.reduce(
-        (maximum, row) => Math.max(maximum, row.tree.childrenCount),
-        1
-      )
-    ).length
-  )
 
   let headerName = $derived.by(() => {
     if (spans.length === 0) return 'Trace'
@@ -238,13 +230,21 @@
   import type { DragHandle } from '@/components/shared/utils/drag'
   import { resizeRowHover } from '@/components/shared/Tables/resize-row-hover'
 
+  let maxTreeDepth = $derived(
+    Math.min(
+      10,
+      rows.reduce((max, row) => Math.max(max, row.spanNode.depth), 0)
+    )
+  )
+  let spanMinWidth = $derived(Math.max(140, (maxTreeDepth + 1) * 22 + 96))
+
   let selectedColumns = $state(loadColumns())
   let availableColumns = $derived(
     columnOptions(spans, selectedColumns, columnCatalogue)
   )
   $effect(() => onColumnsChange?.(selectedColumns))
   let wfCols = $derived([
-    flex('span', 140, 2),
+    flex('span', spanMinWidth, 2),
     ...selectedColumns.map(column =>
       flex(columnID(column), columnMinimumWidth(column), 1)
     ),
@@ -264,7 +264,8 @@
     stored: ColumnWidths,
     specs = wfCols
   ): ColumnWidths {
-    const width = Math.max(576, containerPx)
+    const minSpecsWidth = specs.reduce((sum, spec) => sum + spec.min, 0)
+    const width = Math.max(576, containerPx, minSpecsWidth)
     const widths = {
       ...Object.fromEntries(specs.map(column => [column.id, column.min])),
       ...stored,
@@ -435,7 +436,12 @@
       scrollContainerW = w
       queueStickyUpdate()
       if (activeResizeCol === null) {
-        colWidths = fitWidths(wfCols, colWidths, Math.max(576, w))
+        const minSpecsWidth = wfCols.reduce((sum, spec) => sum + spec.min, 0)
+        colWidths = fitWidths(
+          wfCols,
+          colWidths,
+          Math.max(576, w, minSpecsWidth)
+        )
       }
     })
     ro.observe(container)
@@ -945,7 +951,6 @@
 <div
   class="waterfall-view"
   data-unmatched-log-count={logPartition.unmatched.length}
-  style:--tree-count-width={`max(var(--waterfall-gutter-col), calc(${countDigits + 2}ch + 0.5rem))`}
 >
   {#snippet subtreeBreadcrumb()}
     {#if subtree}

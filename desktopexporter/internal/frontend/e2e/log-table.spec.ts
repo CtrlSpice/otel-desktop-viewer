@@ -114,7 +114,9 @@ test('Live and reconnect refresh a selected log without replacing its inspector 
   const detail = page.getByRole('table', { name: 'Log fields' })
   await expect(detail).toContainText('Full body 0: exact retained text')
   const nodes = await page.evaluateHandle(() => [
-    document.querySelector('.log-detail-panel > .pane-header'),
+    document.querySelector(
+      '.log-detail-panel [data-detail-section="log"] .detail-bubble__heading'
+    ),
     document.querySelector('.log-detail-panel__scroll'),
     document.querySelector('[aria-label="Log fields"]'),
   ])
@@ -183,7 +185,9 @@ test('log selection retains the inspector, delays loading feedback and rejects s
   const detail = page.getByRole('table', { name: 'Log fields' })
   await expect(detail).toContainText('Full body 0: exact retained text')
   const nodes = await page.evaluateHandle(() => [
-    document.querySelector('.log-detail-panel > .pane-header'),
+    document.querySelector(
+      '.log-detail-panel [data-detail-section="log"] .detail-bubble__heading'
+    ),
     document.querySelector('.log-detail-panel__scroll'),
     document.querySelector('[aria-label="Log fields"]'),
   ])
@@ -207,9 +211,11 @@ test('log selection retains the inspector, delays loading feedback and rejects s
   // A pointer selection starts its request without advancing the debounce clock.
   await expect.poll(() => pending.length).toBe(1)
   await expect(detail).toContainText('Full body 0: exact retained text')
-  await expect(page.locator('.log-detail-panel > .pane-header')).toContainText(
-    'Log'
-  )
+  await expect(
+    page.locator(
+      '.log-detail-panel [data-detail-section="log"] .detail-bubble__heading'
+    )
+  ).toContainText('Log')
   await expect(page.getByText('Loading selected log…')).toHaveCount(0)
   await page.clock.runFor(199)
   await expect(page.getByText('Loading selected log…')).toHaveCount(0)
@@ -495,49 +501,41 @@ test('Details pins enriched trace context above scrolling fields', async ({
   await page.reload()
   const panel = page.locator('.log-detail-panel')
   const headings = panel.locator('summary.detail-bubble__heading')
-  await expect(headings).toHaveCount(0)
-  const trace = panel.getByRole('region', { name: 'Trace context' })
-  const card = trace.getByText('POST /checkout', { exact: true })
-  await expect(card).toBeVisible()
-  await expect(trace.locator('.signal-row')).toHaveCount(0)
+  await expect(headings).toHaveCount(1)
+  await expect(headings.first()).toContainText('Log')
   await expect(
-    trace.getByRole('link', {
+    panel.getByRole('region', { name: 'Trace context' })
+  ).toHaveCount(0)
+  const traceLink = panel
+    .locator('[data-detail-section="log"] .detail-bubble__action')
+    .getByRole('link', {
       name: `Open span ${spanID} in trace ${traceID}`,
       exact: true,
     })
-  ).toHaveAttribute('href', `/traces/${traceID}?time=all&span=${spanID}`)
+  await expect(traceLink).toHaveAttribute(
+    'href',
+    `/traces/${traceID}?time=all&span=${spanID}`
+  )
   expect(waterfallFetches).toBe(0)
   expect(associatedFetches).toBe(1)
-  expect(await trace.evaluate(element => element.closest('details'))).toBeNull()
-  expect(
-    await trace.evaluate(element => {
-      const fields = element
-        .closest('.log-detail-panel')!
-        .querySelector('table[aria-label="Log fields"]')!
-      return !!(
-        element.compareDocumentPosition(fields) &
-        Node.DOCUMENT_POSITION_FOLLOWING
-      )
-    })
-  ).toBe(true)
-  const pinnedY = (await card.boundingBox())!.y
+  const pinnedY = (await headings.first().boundingBox())!.y
   const scroll = panel.locator('.log-detail-panel__scroll')
   await scroll.evaluate(element => (element.scrollTop = element.scrollHeight))
   expect(await scroll.evaluate(element => element.scrollTop)).toBeGreaterThan(0)
-  expect((await card.boundingBox())!.y).toBeCloseTo(pinnedY, 0)
+  expect((await headings.first().boundingBox())!.y).toBeCloseTo(pinnedY, 0)
   await expect(panel.locator('table [data-field="traceId"]')).toHaveCount(0)
   await panel.getByRole('tab', { name: 'JSON', exact: true }).click()
-  await expect(card).toBeVisible()
+  await expect(traceLink).toBeVisible()
   await panel.getByRole('tab', { name: 'Properties', exact: true }).click()
   await expect(panel.getByRole('table', { name: 'Log fields' })).toBeVisible()
-  await expect(card).toBeVisible()
+  await expect(traceLink).toBeVisible()
   const exportButton = panel.getByRole('button', { name: 'Download log' })
-  const header = panel.getByRole('region', { name: 'Log record' })
-  const tabs = header.getByRole('tablist', { name: 'Detail view' })
+  const logSection = panel.locator('[data-detail-section="log"]')
+  const header = logSection.locator('.detail-bubble__heading')
+  const tabs = logSection.getByRole('tablist', { name: 'Detail view' })
   await expect(tabs).toBeVisible()
-  await expect(header.getByLabel('Log timestamp')).toHaveCount(0)
+  await expect(logSection.getByLabel('Log timestamp')).toHaveCount(0)
   await expect(header.locator('.badge')).toHaveCount(0)
-  await expect(header.locator('.pane-header__meta-row')).toHaveCount(1)
   const tabsBounds = (await tabs.boundingBox())!
   const headerBounds = (await header.boundingBox())!
   const exportBounds = (await exportButton.boundingBox())!
@@ -549,8 +547,8 @@ test('Details pins enriched trace context above scrolling fields', async ({
   ).toHaveCount(0)
   await expect(exportButton).toHaveClass(/header-icon-button/)
   await expect(exportButton).toHaveText('')
-  const titleBounds = (await panel
-    .locator('.pane-header__title')
+  const titleBounds = (await header
+    .locator('.detail-bubble__title-row')
     .boundingBox())!
   expect(exportBounds.x).toBeGreaterThanOrEqual(tabsBounds.x + tabsBounds.width)
   expect(tabsBounds.y + tabsBounds.height / 2).toBeCloseTo(
@@ -577,12 +575,7 @@ test('Details pins enriched trace context above scrolling fields', async ({
       errorColour
     )
   }
-  await trace
-    .getByRole('link', {
-      name: `Open span ${spanID} in trace ${traceID}`,
-      exact: true,
-    })
-    .click()
+  await traceLink.click()
   await expect(page).toHaveURL(new RegExp(`/traces/${traceID}\\?`))
   expect(new URL(page.url()).searchParams.get('span')).toBe(spanID)
   expect(new URL(page.url()).searchParams.get('time')).toBe('all')
@@ -666,7 +659,7 @@ test('header Copy log preserves exact export text with pointer and Enter', async
     expect(route.request().method()).toBe('GET')
     return route.fulfill({ contentType: 'application/json', body: source })
   })
-  const header = page.getByRole('region', { name: 'Log record', exact: true })
+  const header = page.locator('[data-detail-section="log"]')
   const copy = header.getByRole('button', { name: 'Copy log', exact: true })
   await expect(copy).toBeVisible()
   await expect(
@@ -687,7 +680,9 @@ test('header Copy log preserves exact export text with pointer and Enter', async
     await expect
       .poll(() => page.evaluate(() => navigator.clipboard.readText()))
       .toBe(source)
-    await expect(header.getByRole('status')).toHaveText('Copied log.')
+    await expect(
+      header.locator('.detail-bubble__action').getByRole('status')
+    ).toHaveText('Copied log.')
     await expect(copy).toHaveAttribute('aria-busy', 'false')
     await expect(copy).toBeFocused()
     await expect(page).toHaveURL(`/logs/${firstID}?time=all`)
@@ -759,7 +754,7 @@ test('a delayed old-log Copy response cannot overwrite the newly selected log cl
       aborted: () => signal?.aborted,
     }
   }, `/export/logs/${firstID}`)
-  const header = page.getByRole('region', { name: 'Log record', exact: true })
+  const header = page.locator('[data-detail-section="log"]')
   const copy = header.getByRole('button', { name: 'Copy log', exact: true })
   try {
     await copy.press('Enter')
@@ -791,7 +786,9 @@ test('a delayed old-log Copy response cannot overwrite the newly selected log cl
     expect(await page.evaluate(() => navigator.clipboard.readText())).toBe(
       logCopyFixture(secondID)
     )
-    await expect(header.getByRole('status')).toHaveText('Copied log.')
+    await expect(
+      header.locator('.detail-bubble__action').getByRole('status')
+    ).toHaveText('Copied log.')
     await expect(page).toHaveURL(`/logs/${secondID}?time=all`)
     expect(requests).toEqual([
       `/export/logs/${firstID}`,
@@ -958,7 +955,7 @@ test('Raw JSON folding uses waterfall-style icon controls on the top line', asyn
     await expect(button.locator('svg')).toBeVisible()
   }
   const headerBounds = (await page
-    .getByRole('region', { name: 'Log record', exact: true })
+    .locator('[data-detail-section="log"] .detail-bubble__heading')
     .boundingBox())!
   const groupBounds = (await folding.boundingBox())!
   const toolbarBounds = (await inspector
@@ -1310,7 +1307,7 @@ test('embedded JSON previews are coloured and Details wraps at keys with working
       body: route.request().method() === 'HEAD' ? '' : raw,
     })
   )
-  const header = page.getByRole('region', { name: 'Log record', exact: true })
+  const header = page.locator('[data-detail-section="log"]')
   const jsonStatus = page
     .getByRole('region', { name: 'Raw JSON inspector' })
     .getByRole('status', {
@@ -1318,8 +1315,8 @@ test('embedded JSON previews are coloured and Details wraps at keys with working
     })
   await header.getByRole('tab', { name: 'JSON', exact: true }).click()
   await expect(jsonStatus).toHaveText(/^OTLP JSON · /)
-  await expect(header.locator('.pane-header__title-row')).toHaveText('Log')
-  await expect(header.locator('.pane-header__title-row')).not.toContainText(
+  await expect(header.locator('.detail-bubble__title-row')).toHaveText('Log')
+  await expect(header.locator('.detail-bubble__title-row')).not.toContainText(
     'OTLP JSON'
   )
   await expect(page.locator('.raw-inspector__controls')).toContainText(
@@ -1968,8 +1965,7 @@ test('toolbar filters draft service and severity selections and search once on A
     exact: true,
   })
   const filtersToggle = page.getByRole('button', {
-    name: 'Filters',
-    exact: true,
+    name: /^Filters/,
   })
   let searches = 0
   page.on('request', request => {
@@ -2020,16 +2016,17 @@ test('toolbar filters draft service and severity selections and search once on A
   await filtersToggle.click()
   await expect(service).toHaveAttribute('aria-pressed', 'true')
   await page.getByRole('button', { name: 'Clear filters', exact: true }).click()
-  await expect(service).toHaveAttribute('aria-pressed', 'false')
-  await expect(error).toHaveAttribute('aria-pressed', 'false')
-  await page.keyboard.press('Escape')
-  await filtersToggle.click()
-  await expect(service).toHaveAttribute('aria-pressed', 'true')
-  expect(searches).toBe(1)
+  await expect(filtersToggle).toHaveAttribute('aria-expanded', 'false')
+  await expect(filtersToggle).toBeFocused()
+  await expect.poll(() => searches).toBe(2)
+  await expect(editor.locator('.cm-placeholder')).toBeVisible()
   await editor.click()
   await editor.fill('severityNumber =')
   await filtersToggle.click()
   await expect(error).toBeDisabled()
+  await expect(
+    page.getByRole('button', { name: 'Clear filters', exact: true })
+  ).toBeDisabled()
   await expect(editor).toHaveText('severityNumber =')
   await editor.click()
   await editor.fill('')

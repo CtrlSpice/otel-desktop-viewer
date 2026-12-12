@@ -140,7 +140,7 @@ it('keeps chart selection and native disclosures independent', async () => {
     detailPanel.setOpen(true)
     await tick()
     expect(series.open).toBe(false)
-    expect(fields.open).toBe(true)
+    expect(fields.open).toBe(false)
     detailPanel.setOpen(false)
     await view.rerender({
       componentProps: { metric: { ...metric }, showDetail: true },

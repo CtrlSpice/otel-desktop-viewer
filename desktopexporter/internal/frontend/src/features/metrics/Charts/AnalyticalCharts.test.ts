@@ -915,6 +915,15 @@ describe('HistogramChart keyboard model', () => {
     expect(
       document.querySelector('.metric-histogram-bar-chart__value-pin-legend')
     ).toHaveTextContent(/count\s*3/)
+    const pinHighlight = document.querySelector('.value-bucket-pin-highlight')!
+    const firstBar = document.querySelector('.histogram-bar')!
+    expect(pinHighlight).not.toBeNull()
+    expect(
+      Boolean(
+        pinHighlight.compareDocumentPosition(firstBar) &
+        Node.DOCUMENT_POSITION_FOLLOWING
+      )
+    ).toBe(true)
     unmount()
 
     const catchAll = histogramDatapoint('catch-all', [], [7])
@@ -1303,6 +1312,27 @@ describe('HistogramHeatmap keyboard model', () => {
         cursor.getAttribute(attribute)
       )
     expect(selected.closest('[clip-path]')).toBeNull()
+    const colHighlight = document.querySelector(
+      '.heatmap-column-tracks .value-bucket-pin-highlight'
+    )!
+    const blobsGroup = document.querySelector('.heatmap-blobs')!
+    expect(colHighlight).not.toBeNull()
+    expect(
+      Boolean(
+        colHighlight.compareDocumentPosition(blobsGroup) &
+        Node.DOCUMENT_POSITION_FOLLOWING
+      )
+    ).toBe(true)
+    expect(
+      document.querySelector('.heatmap-cell-selected-frame')
+    ).not.toBeNull()
+    for (const cell of document.querySelectorAll(
+      '.heatmap-blobs .heatmap-cell'
+    )) {
+      const fill = cell.getAttribute('fill')
+      expect(fill).toBeTruthy()
+      expect(fill).not.toBe('var(--item-state-bg)')
+    }
     await fireEvent.blur(surface)
     expect(document.querySelector('.chart-keyboard-cursor-cell')).toBeNull()
     expect(selected).toBeInTheDocument()

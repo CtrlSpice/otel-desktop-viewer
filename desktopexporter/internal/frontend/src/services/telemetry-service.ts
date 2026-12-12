@@ -13,6 +13,7 @@ import { callAppAPI, callRPC } from './telemetry-request'
 import { traceAPI } from './signals/trace-service'
 import { logAPI } from './signals/log-service'
 import { metricAPI } from './signals/metric-service'
+import { evalAPI } from './signals/eval-service'
 import { discoveryAPI } from './discovery/discovery-service'
 import { attributeSearchAPI } from './discovery/attribute-search-service'
 export { JsonRpcError } from './service-error'
@@ -211,10 +212,31 @@ function validateDatabaseList(list: DatabaseList): DatabaseList {
   return list
 }
 
+const evalDisabled = (): Promise<never> =>
+  Promise.reject(new Error('Evaluations are disabled in this build'))
+
+const DISABLED_EVAL_API: typeof evalAPI = {
+  getEvalAttributeDefinitions: evalDisabled,
+  listEvalRuns: evalDisabled,
+  getEvalRun: evalDisabled,
+  getEvalCase: evalDisabled,
+  getEvalStep: evalDisabled,
+  getEvalDatasetOverview: evalDisabled,
+  getEvalDatasetCaseOutcomes: evalDisabled,
+  getEvalStepErrorFacets: evalDisabled,
+  addEvalTag: evalDisabled,
+  removeEvalTag: evalDisabled,
+  setEvalNote: evalDisabled,
+  listEvalTags: evalDisabled,
+  deleteEvalRun: evalDisabled,
+  clearEvals: evalDisabled,
+}
+
 export let telemetryAPI = {
   ...traceAPI,
   ...logAPI,
   ...metricAPI,
+  ...(__EVALS_BUILT__ || __VITEST__ ? evalAPI : DISABLED_EVAL_API),
   ...discoveryAPI,
   ...attributeSearchAPI,
   // Managed database sessions

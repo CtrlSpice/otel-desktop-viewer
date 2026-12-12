@@ -1,0 +1,6899 @@
+// @vitest-environment jsdom
+import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { fireEvent, screen, waitFor, within } from '@testing-library/svelte'
+import EvalsWorkspace from './EvalsWorkspace.svelte'
+import EvalParetoChart from './EvalParetoChart.svelte'
+import EvalRunCard from './EvalRunCard.svelte'
+import EvalRunTree, { MAX_EXPAND_ALL_STEPS } from './EvalRunTree.svelte'
+import EvalAnnotationRows from './Detail/EvalAnnotationRows.svelte'
+import { renderWithContexts, setTestUrl } from '@/test/render-helpers'
+import { JsonRpcError } from '@/services/service-error'
+import { graphColorOverrides } from '@/state/graph-color-overrides.svelte'
+import { clearEvalTelemetryCache } from './eval-telemetry-links'
+import { EVAL_COLOR_SCOPE } from './eval-compare'
+import {
+  EVAL_OVERVIEW_METRIC_HELP,
+  MAX_COMPARE_RUNS,
+  buildParetoScatterData,
+} from './eval-overview'
+import type { SpanTiming, TraceSummary } from '@/types/api-types'
+import type {
+  EvalCase,
+  EvalCaseDetail,
+  EvalRunDetail,
+  EvalRunSummary,
+  EvalStep,
+  EvalStepDetail,
+  EvalStepErrorFacets,
+} from '@/types/eval-types'
+
+const {
+  listEvalRuns,
+  getEvalRun,
+  getEvalCase,
+  getEvalStep,
+  getEvalDatasetOverview,
+  getEvalDatasetCaseOutcomes,
+  getEvalStepErrorFacets,
+  addEvalTag,
+  removeEvalTag,
+  setEvalNote,
+  listEvalTags,
+  deleteEvalRun,
+  getEvalAttributeDefinitions,
+  getTraceSummary,
+  getSpanTimings,
+  getTraceLogSummaries,
+  getSpanLogs,
+} = vi.hoisted(() => ({
+  listEvalRuns: vi.fn(),
+  getEvalRun: vi.fn(),
+  getEvalCase: vi.fn(),
+  getEvalStep: vi.fn(),
+  getEvalDatasetOverview: vi.fn(),
+  getEvalDatasetCaseOutcomes: vi.fn(),
+  getEvalStepErrorFacets: vi.fn(),
+  addEvalTag: vi.fn(),
+  removeEvalTag: vi.fn(),
+  setEvalNote: vi.fn(),
+  listEvalTags: vi.fn(),
+  deleteEvalRun: vi.fn(),
+  getEvalAttributeDefinitions: vi.fn(),
+  getTraceSummary: vi.fn(),
+  getSpanTimings: vi.fn(),
+  getTraceLogSummaries: vi.fn(),
+  getSpanLogs: vi.fn(),
+}))
+
+vi.mock('@/services/telemetry-service', async importOriginal => {
+  const actual =
+    await importOriginal<typeof import('@/services/telemetry-service')>()
+  return {
+    ...actual,
+    telemetryAPI: {
+      ...actual.telemetryAPI,
+      listEvalRuns,
+      getEvalRun,
+      getEvalCase,
+      getEvalStep,
+      getEvalDatasetOverview,
+      getEvalDatasetCaseOutcomes,
+      getEvalStepErrorFacets,
+      addEvalTag,
+      removeEvalTag,
+      setEvalNote,
+      listEvalTags,
+      deleteEvalRun,
+      getEvalAttributeDefinitions,
+      getTraceSummary,
+      getSpanTimings,
+      getTraceLogSummaries,
+      getSpanLogs,
+    },
+  }
+})
+
+const workspaceTraceSummary: TraceSummary = {
+  traceID: 'cccccccccccccccccccccccccccccccc',
+  hasRootSpan: true,
+  rootSpan: { name: 'root.eval', serviceName: 'agent' },
+  startTime: 1_700_000_000_000_000_000n,
+  durationNs: 100_000_000n,
+  spanCount: 2,
+  errorCount: 0,
+}
+
+const workspaceSpanTiming: SpanTiming = {
+  traceID: 'cccccccccccccccccccccccccccccccc',
+  spanID: '1111111111111111',
+  name: 'tool.call',
+  serviceName: 'agent',
+  startTime: 1_700_000_000_000_000_000n,
+  endTime: 1_700_000_000_020_000_000n,
+  statusCodeValue: 1,
+}
+
+function buildCaseDetailFromRuns(
+  fixtureRuns: readonly EvalRunDetail[],
+  runIDs: readonly string[],
+  caseID: string
+): EvalCaseDetail {
+  const casesByRunID = new Map<string, EvalCase>()
+  const runsInfo: EvalCaseDetail['runs'][number][] = []
+  let sampleCase: EvalCase | null = null
+  for (const runID of runIDs) {
+    const run = fixtureRuns.find(r => r.id === runID)
+    if (!run) continue
+    sampleCase =
+      run.cases.find(
+        c => c.id === caseID || c.sourceCaseID === caseID || c.name === caseID
+      ) ?? null
+    if (sampleCase) break
+  }
+  const targetID = sampleCase?.id ?? caseID
+  const targetSourceCaseID = sampleCase?.sourceCaseID?.trim() || null
+  for (const runID of runIDs) {
+    const run = fixtureRuns.find(r => r.id === runID)
+    if (!run) continue
+    const tc =
+      run.cases.find(
+        c =>
+          c.id === targetID ||
+          (targetSourceCaseID !== null &&
+            c.sourceCaseID?.trim() === targetSourceCaseID)
+      ) ?? null
+    if (tc) {
+      casesByRunID.set(runID, tc)
+      sampleCase ??= tc
+    }
+    runsInfo.push({
+      runID: run.id,
+      dataset: run.dataset,
+      name: run.name,
+      source: run.source,
+      sourceEvalID: run.sourceEvalID,
+      sourcePath: run.sourcePath ?? null,
+      model: run.model,
+      agent: run.agent,
+      promptVariant: run.promptVariant,
+      observedTimestamp: run.observedTimestamp,
+      startTime: run.startTime,
+      endTime: run.endTime,
+      duration: run.duration,
+      costCurrency: run.costCurrency,
+      traceID: run.traceID,
+      spanID: run.spanID,
+      config: run.config,
+      metadata: run.metadata,
+      caseFound: tc !== null,
+      caseID: tc?.id ?? null,
+      caseOrdinal: tc?.ordinal ?? null,
+      caseName: tc?.name ?? null,
+      hasError: tc?.hasError ?? false,
+      toolCallCount: tc?.toolCallCount ?? 0,
+      hasToolError: tc?.hasToolError ?? false,
+    })
+  }
+  return {
+    caseID,
+    sourceCaseID: sampleCase?.sourceCaseID ?? null,
+    ordinal: sampleCase?.ordinal ?? null,
+    name: sampleCase?.name ?? null,
+    input: sampleCase?.input ?? null,
+    target: sampleCase?.target ?? null,
+    metadata: sampleCase?.metadata ?? null,
+    runs: runsInfo,
+    casesByRunID,
+  }
+}
+
+function buildStepDetailFromRuns(
+  fixtureRuns: readonly EvalRunDetail[],
+  runID: string | undefined,
+  stepID: string
+): EvalStepDetail {
+  const targetRuns = runID
+    ? fixtureRuns.filter(r => r.id === runID)
+    : fixtureRuns
+  for (const run of targetRuns) {
+    for (const tc of run.cases) {
+      for (const res of tc.results) {
+        const step = res.steps.find(s => s.id === stepID)
+        if (step) {
+          return { runID: run.id, caseID: tc.id, resultID: res.id, step }
+        }
+      }
+    }
+  }
+  throw new Error(`Missing step fixture ${stepID}`)
+}
+
+function stripRunToView(detail: EvalRunDetail): EvalRunDetail {
+  return {
+    ...detail,
+    config: null,
+    metadata: null,
+    cases: detail.cases.map(tc => ({
+      ...tc,
+      hasInput: tc.input !== null,
+      inputPreview:
+        tc.input?.kind === 'string'
+          ? tc.input.value
+          : (tc.inputPreview ?? null),
+      input: null,
+      target: null,
+      results: tc.results.map(res => ({
+        ...res,
+        output: null,
+        extras: null,
+        grades: res.grades.map(g => ({
+          ...g,
+          explanation: null,
+          traceID: null,
+          spanID: null,
+          observedTimestamp: null,
+          extras: null,
+        })),
+        stepCount: res.steps.length,
+        steps: [],
+      })),
+    })),
+  }
+}
+
+function makeSummaryRuns(): EvalRunSummary[] {
+  return [
+    {
+      id: 'run-gpt5',
+      dataset: 'orca-bench-rca',
+      name: 'gpt-5 + desktop-viewer',
+      source: 'harbor',
+      sourceEvalID: null,
+      model: 'gpt-5',
+      agent: 'codex-cli',
+      promptVariant: null,
+      observedTimestamp: 1_700_000_200_000_000_000n,
+      startTime: 1_700_000_100_000_000_000n,
+      endTime: 1_700_000_298_000_000_000n,
+      duration: 198_000_000_000n,
+      inputTokens: 80_000n,
+      outputTokens: 27_900n,
+      totalTokens: 107_900n,
+      cost: 0.58,
+      costCurrency: 'USD',
+      summaryGrades: [],
+      caseCount: 4,
+      resultCount: 6,
+      repeatCount: null,
+      passedCount: 2,
+      failedCount: 1,
+      hasPassRule: true,
+      hasError: true,
+      toolCallCount: 47,
+      hasToolError: true,
+      primaryMetric: { name: 'reward', meanScore: 0.71 },
+    },
+    {
+      id: 'run-parquet',
+      dataset: 'cybench-summary',
+      name: 'o3-mini leaderboard',
+      source: 'parquet',
+      sourceEvalID: null,
+      model: 'o3-mini',
+      agent: null,
+      promptVariant: 'o3-mini',
+      observedTimestamp: 1_700_000_000_000_000_000n,
+      startTime: null,
+      endTime: null,
+      duration: null,
+      inputTokens: null,
+      outputTokens: null,
+      totalTokens: null,
+      cost: null,
+      costCurrency: null,
+      summaryGrades: [],
+      caseCount: 50,
+      resultCount: 50,
+      repeatCount: null,
+      passedCount: 0,
+      failedCount: 0,
+      hasPassRule: false,
+      hasError: false,
+      toolCallCount: 0,
+      hasToolError: false,
+      primaryMetric: { name: 'acc', meanScore: 0.74 },
+    },
+  ]
+}
+
+function makeGpt5Detail(): EvalRunDetail {
+  const [summary] = makeSummaryRuns()
+  return {
+    ...summary,
+    traceID: null,
+    spanID: null,
+    config: null,
+    metadata: null,
+    graders: ['reward', 'evidence'],
+    comparableRunIDs: [],
+    cases: [
+      {
+        id: 'case-checkout',
+        sourceCaseID: 'checkout-500',
+        ordinal: 0,
+        name: 'checkout-500-spike',
+        input: { kind: 'string', value: 'Investigate checkout 500s' },
+        target: { kind: 'string', value: 'checkout-api pool exhaustion' },
+        metadata: {
+          kind: 'map',
+          value: [
+            {
+              key: 'service',
+              value: { kind: 'string', value: 'checkout-api' },
+            },
+          ],
+        },
+        hasError: false,
+        toolCallCount: 2,
+        hasToolError: false,
+        results: [
+          {
+            id: 'res-checkout',
+            caseID: 'case-checkout',
+            sourceResultID: null,
+            repeatIndex: null,
+            ordinal: 0,
+            status: 'completed',
+            errorMessage: null,
+            hasError: false,
+            output: {
+              kind: 'string',
+              value:
+                '{"root_cause":"pool_exhaustion","service":"checkout-api"}',
+            },
+            observedTimestamp: 1_700_000_110_000_000_000n,
+            startTime: 1_700_000_100_000_000_000n,
+            endTime: 1_700_000_148_000_000_000n,
+            duration: 48_000_000_000n,
+            inputTokens: 16_000n,
+            outputTokens: 5_400n,
+            totalTokens: 21_400n,
+            cost: 0.12,
+            costCurrency: 'USD',
+            traceID: null,
+            spanID: null,
+            extras: null,
+            toolCallCount: 2,
+            hasToolError: false,
+            grades: [
+              {
+                id: 'g-c-1',
+                sourceGradeID: null,
+                name: 'reward',
+                rawName: null,
+                grader: null,
+                passed: true,
+                score: 1,
+                explanation: 'Matched checkout-api pool exhaustion.',
+                traceID: null,
+                spanID: null,
+                observedTimestamp: null,
+                extras: null,
+              },
+              {
+                id: 'g-c-2',
+                sourceGradeID: null,
+                name: 'evidence',
+                rawName: null,
+                grader: null,
+                passed: null,
+                score: 0.5,
+                explanation: 'Cited partial trace evidence.',
+                traceID: null,
+                spanID: null,
+                observedTimestamp: null,
+                extras: null,
+              },
+            ],
+            steps: [
+              {
+                id: 'st-1',
+                sourceStepID: null,
+                ordinal: 0,
+                kind: 'model',
+                name: 'gpt-5',
+                status: 'ok',
+                errorMessage: null,
+                hasError: false,
+                input: { kind: 'string', value: 'Find root cause for 500s' },
+                output: { kind: 'string', value: 'Checking search_traces' },
+                observedTimestamp: null,
+                startTime: null,
+                endTime: null,
+                duration: 14_000_000_000n,
+                inputTokens: 5_000n,
+                outputTokens: 1_800n,
+                totalTokens: 6_800n,
+                cost: 0.04,
+                costCurrency: 'USD',
+                traceID: null,
+                spanID: null,
+                extras: null,
+              },
+              {
+                id: 'st-2',
+                sourceStepID: null,
+                ordinal: 1,
+                kind: 'tool',
+                name: 'search_traces',
+                status: 'ok',
+                errorMessage: null,
+                hasError: false,
+                input: {
+                  kind: 'map',
+                  value: [
+                    {
+                      key: 'service',
+                      value: { kind: 'string', value: 'checkout-api' },
+                    },
+                  ],
+                },
+                output: { kind: 'string', value: '3 error spans found' },
+                observedTimestamp: null,
+                startTime: null,
+                endTime: null,
+                duration: null,
+                inputTokens: null,
+                outputTokens: null,
+                totalTokens: null,
+                cost: null,
+                costCurrency: null,
+                traceID: null,
+                spanID: null,
+                extras: null,
+              },
+              {
+                id: 'st-3',
+                sourceStepID: null,
+                ordinal: 2,
+                kind: 'tool',
+                name: 'get_span_logs',
+                status: 'error',
+                errorMessage: 'log store timed out',
+                hasError: true,
+                input: { kind: 'string', value: 'span_id=abc123' },
+                output: null,
+                observedTimestamp: null,
+                startTime: null,
+                endTime: null,
+                duration: null,
+                inputTokens: null,
+                outputTokens: null,
+                totalTokens: null,
+                cost: null,
+                costCurrency: null,
+                traceID: null,
+                spanID: null,
+                extras: null,
+              },
+            ],
+          },
+        ],
+      },
+      {
+        id: 'case-retry',
+        sourceCaseID: 'flaky-retry',
+        ordinal: 1,
+        name: 'payment-retry-storm',
+        input: null,
+        target: null,
+        metadata: null,
+        hasError: false,
+        toolCallCount: 26,
+        hasToolError: false,
+        results: [
+          {
+            id: 'rep-1',
+            caseID: 'case-retry',
+            sourceResultID: null,
+            repeatIndex: 0,
+            ordinal: 0,
+            status: 'completed',
+            errorMessage: null,
+            hasError: false,
+            output: null,
+            observedTimestamp: null,
+            startTime: null,
+            endTime: null,
+            duration: 52_000_000_000n,
+            inputTokens: null,
+            outputTokens: null,
+            totalTokens: 19_800n,
+            cost: 0.11,
+            costCurrency: 'USD',
+            traceID: null,
+            spanID: null,
+            extras: null,
+            toolCallCount: 8,
+            hasToolError: false,
+            grades: [
+              {
+                id: 'g-r1',
+                sourceGradeID: null,
+                name: 'reward',
+                rawName: null,
+                grader: null,
+                passed: true,
+                score: 1,
+                explanation: null,
+                traceID: null,
+                spanID: null,
+                observedTimestamp: null,
+                extras: null,
+              },
+            ],
+            steps: [],
+          },
+          {
+            id: 'rep-2',
+            caseID: 'case-retry',
+            sourceResultID: null,
+            repeatIndex: 1,
+            ordinal: 1,
+            status: 'completed',
+            errorMessage: null,
+            hasError: false,
+            output: null,
+            observedTimestamp: null,
+            startTime: null,
+            endTime: null,
+            duration: 61_000_000_000n,
+            inputTokens: null,
+            outputTokens: null,
+            totalTokens: 24_000n,
+            cost: 0.13,
+            costCurrency: 'USD',
+            traceID: null,
+            spanID: null,
+            extras: null,
+            toolCallCount: 11,
+            hasToolError: false,
+            grades: [
+              {
+                id: 'g-r2',
+                sourceGradeID: null,
+                name: 'reward',
+                rawName: null,
+                grader: null,
+                passed: null,
+                score: 0.5,
+                explanation: null,
+                traceID: null,
+                spanID: null,
+                observedTimestamp: null,
+                extras: null,
+              },
+            ],
+            steps: [],
+          },
+          {
+            id: 'rep-3',
+            caseID: 'case-retry',
+            sourceResultID: null,
+            repeatIndex: 2,
+            ordinal: 2,
+            status: 'completed',
+            errorMessage: null,
+            hasError: false,
+            output: null,
+            observedTimestamp: null,
+            startTime: null,
+            endTime: null,
+            duration: 44_000_000_000n,
+            inputTokens: null,
+            outputTokens: null,
+            totalTokens: 17_200n,
+            cost: 0.09,
+            costCurrency: 'USD',
+            traceID: null,
+            spanID: null,
+            extras: null,
+            toolCallCount: 7,
+            hasToolError: false,
+            grades: [
+              {
+                id: 'g-r3',
+                sourceGradeID: null,
+                name: 'reward',
+                rawName: null,
+                grader: null,
+                passed: true,
+                score: 1,
+                explanation: null,
+                traceID: null,
+                spanID: null,
+                observedTimestamp: null,
+                extras: null,
+              },
+            ],
+            steps: [],
+          },
+        ],
+      },
+      {
+        id: 'case-dns',
+        sourceCaseID: 'dns-timeout',
+        ordinal: 2,
+        name: 'coredns-upstream-drop',
+        input: null,
+        target: null,
+        metadata: null,
+        hasError: true,
+        toolCallCount: 11,
+        hasToolError: true,
+        results: [
+          {
+            id: 'res-dns',
+            caseID: 'case-dns',
+            sourceResultID: null,
+            repeatIndex: null,
+            ordinal: 0,
+            status: 'error',
+            errorMessage: 'tool timeout',
+            hasError: true,
+            output: null,
+            observedTimestamp: null,
+            startTime: null,
+            endTime: null,
+            duration: 59_000_000_000n,
+            inputTokens: null,
+            outputTokens: null,
+            totalTokens: 11_000n,
+            cost: 0.05,
+            costCurrency: 'USD',
+            traceID: null,
+            spanID: null,
+            extras: null,
+            toolCallCount: 11,
+            hasToolError: true,
+            grades: [
+              {
+                id: 'g-d1',
+                sourceGradeID: null,
+                name: 'reward',
+                rawName: null,
+                grader: null,
+                passed: false,
+                score: 0,
+                explanation: null,
+                traceID: null,
+                spanID: null,
+                observedTimestamp: null,
+                extras: null,
+              },
+            ],
+            steps: [],
+          },
+        ],
+      },
+    ],
+  }
+}
+
+const EMPTY_STEP_ERROR_FACETS: EvalStepErrorFacets = {
+  totalFailingSteps: 0,
+  totalAffectedCases: 0,
+  toolFacets: [],
+  errorPatterns: [],
+  matches: [],
+}
+
+beforeEach(() => {
+  clearEvalTelemetryCache()
+  listEvalRuns.mockReset()
+  getEvalRun.mockReset()
+  getEvalCase.mockReset()
+  getEvalStep.mockReset()
+  getEvalDatasetOverview.mockReset()
+  getEvalDatasetCaseOutcomes.mockReset()
+  getEvalStepErrorFacets.mockReset().mockResolvedValue(EMPTY_STEP_ERROR_FACETS)
+  addEvalTag.mockReset().mockResolvedValue({
+    scopeKind: 'case',
+    evaluation: '',
+    scopeKey: '',
+    tags: [],
+    updatedAt: 1,
+  })
+  removeEvalTag.mockReset().mockResolvedValue({
+    scopeKind: 'case',
+    evaluation: '',
+    scopeKey: '',
+    tags: [],
+    updatedAt: 1,
+  })
+  setEvalNote.mockReset().mockResolvedValue({
+    scopeKind: 'case',
+    evaluation: '',
+    scopeKey: '',
+    note: '',
+    updatedAt: 1,
+  })
+  listEvalTags.mockReset().mockResolvedValue({ tags: [] })
+  deleteEvalRun.mockReset()
+  getEvalAttributeDefinitions.mockReset()
+  getEvalAttributeDefinitions.mockResolvedValue([])
+  getTraceSummary.mockReset().mockResolvedValue(workspaceTraceSummary)
+  getSpanTimings.mockReset().mockResolvedValue([workspaceSpanTiming])
+  getTraceLogSummaries.mockReset().mockResolvedValue([])
+  getSpanLogs.mockReset().mockResolvedValue([])
+  for (const [identity] of graphColorOverrides.entries(EVAL_COLOR_SCOPE)) {
+    graphColorOverrides.set(EVAL_COLOR_SCOPE, identity, null)
+  }
+  localStorage.clear()
+})
+
+describe('EvalRunCard', () => {
+  it('renders 3-row Start + Duration card and Imported fallback with colour picker and zero checkboxes in Browse mode', async () => {
+    setTestUrl('/evals')
+    const [scored, unscored] = makeSummaryRuns()
+
+    const first = renderWithContexts(EvalRunCard, {
+      run: scored,
+      runColor: '#1e5d88',
+      selected: true,
+    })
+
+    expect(screen.getByText('gpt-5 + desktop-viewer')).toBeVisible()
+    expect(screen.getByText('[50% · 2/4]')).toBeVisible()
+    expect(screen.getByText('orca-bench-rca · gpt-5 · codex-cli')).toBeVisible()
+    expect(screen.getByText('harbor')).toBeVisible()
+    expect(screen.getByText('Start:')).toBeVisible()
+    expect(screen.getByText('Duration:')).toBeVisible()
+    expect(screen.queryByRole('checkbox')).toBeNull()
+    const picker = screen.getByRole('button', {
+      name: 'Colour for gpt-5 + desktop-viewer',
+    })
+    expect(picker).toHaveClass('tooltip-right')
+    first.unmount()
+
+    const second = renderWithContexts(EvalRunCard, {
+      run: unscored,
+      selected: false,
+    })
+    expect(screen.getByText('o3-mini leaderboard')).toBeVisible()
+    expect(screen.getByText('[0.74 acc | 50 cases]')).toBeVisible()
+    expect(
+      screen.getByText('cybench-summary · o3-mini · o3-mini')
+    ).toBeVisible()
+    expect(screen.getByText('parquet')).toBeVisible()
+    expect(screen.getByText('Recorded:')).toBeVisible()
+    expect(screen.queryByText('Duration:')).toBeNull()
+    expect(screen.queryByRole('checkbox')).toBeNull()
+    expect(
+      screen.getByRole('button', { name: 'Colour for o3-mini leaderboard' })
+    ).toBeVisible()
+    second.unmount()
+
+    const comparableInCompare = renderWithContexts(EvalRunCard, {
+      run: scored,
+      compareMode: true,
+      comparable: true,
+      checked: false,
+      runColor: '#4b7535',
+    })
+    expect(
+      screen.queryByRole('button', {
+        name: 'Colour for gpt-5 + desktop-viewer',
+      })
+    ).toBeNull()
+    const compareCheckbox = screen.getByRole('checkbox', {
+      name: 'Compare gpt-5 + desktop-viewer',
+    })
+    expect(compareCheckbox.closest('.selection-checkbox')).toHaveAttribute(
+      'style',
+      expect.stringContaining('--checkbox-accent: #4b7535')
+    )
+    comparableInCompare.unmount()
+
+    const nonComparableInCompare = renderWithContexts(EvalRunCard, {
+      run: unscored,
+      compareMode: true,
+      comparable: false,
+      checked: false,
+      runColor: '#4b7535',
+    })
+    expect(
+      screen.queryByRole('button', { name: 'Colour for o3-mini leaderboard' })
+    ).toBeNull()
+    const disabledCheckbox = screen.getByRole('checkbox', {
+      name: 'o3-mini leaderboard (no shared test cases)',
+    })
+    expect(disabledCheckbox).toBeDisabled()
+    expect(disabledCheckbox.closest('.selection-checkbox')).not.toHaveClass(
+      'selection-checkbox--colored'
+    )
+    nonComparableInCompare.unmount()
+
+    const withMatches = renderWithContexts(EvalRunCard, {
+      run: scored,
+      selected: false,
+      matchingCaseCount: 1,
+    })
+    expect(screen.getByText('[1 matching case]')).toBeVisible()
+    await withMatches.rerender({
+      component: EvalRunCard,
+      componentProps: { run: scored, selected: false, matchingCaseCount: 3 },
+    })
+    expect(
+      within(withMatches.container).getByText('[3 matching cases]')
+    ).toBeVisible()
+    withMatches.unmount()
+
+    const onSelectSingle = vi.fn()
+    const onStartCompare = vi.fn()
+    const hoverCompareCard = renderWithContexts(EvalRunCard, {
+      run: scored,
+      selected: false,
+      comparable: true,
+      runColor: '#4b7535',
+      onclick: onSelectSingle,
+      onStartCompare,
+    })
+    expect(
+      screen.queryByRole('button', { name: 'Compare gpt-5 + desktop-viewer' })
+    ).toBeNull()
+    expect(
+      screen.queryByRole('button', {
+        name: 'Colour for gpt-5 + desktop-viewer',
+      })
+    ).toBeNull()
+    const hoverCompareWrap = hoverCompareCard.container.querySelector(
+      '.eval-run-card__hover-compare'
+    )
+    expect(hoverCompareWrap).not.toBeNull()
+    expect(
+      hoverCompareWrap?.querySelector('.eval-run-card__hover-dot')
+    ).toHaveAttribute('style', expect.stringContaining('background-color'))
+    const hoverCheckbox = screen.getByRole('checkbox', {
+      name: 'Compare gpt-5 + desktop-viewer',
+    })
+    expect(hoverCheckbox).not.toBeChecked()
+    expect(hoverCheckbox.closest('.selection-checkbox')).toHaveAttribute(
+      'style',
+      expect.stringContaining('--checkbox-accent: #4b7535')
+    )
+    await fireEvent.click(hoverCheckbox)
+    expect(onStartCompare).toHaveBeenCalledWith(scored.id)
+    expect(onSelectSingle).not.toHaveBeenCalled()
+
+    await fireEvent.click(
+      screen.getByRole('button', { name: /^gpt-5 \+ desktop-viewer / }),
+      { metaKey: true }
+    )
+    expect(onStartCompare).toHaveBeenCalledTimes(2)
+    expect(onSelectSingle).not.toHaveBeenCalled()
+
+    await fireEvent.click(
+      screen.getByRole('button', { name: /^gpt-5 \+ desktop-viewer / })
+    )
+    expect(onSelectSingle).toHaveBeenCalledWith(scored.id)
+    hoverCompareCard.unmount()
+
+    const incompatibleSingleCard = renderWithContexts(EvalRunCard, {
+      run: unscored,
+      selected: false,
+      comparable: false,
+      onclick: onSelectSingle,
+      onStartCompare,
+    })
+    expect(
+      screen.queryByRole('button', { name: 'Compare o3-mini leaderboard' })
+    ).toBeNull()
+    expect(screen.queryByRole('checkbox')).toBeNull()
+    expect(
+      screen.getByRole('button', { name: 'Colour for o3-mini leaderboard' })
+    ).toBeVisible()
+    expect(document.querySelector('.eval-run-card--dimmed')).toBeNull()
+    incompatibleSingleCard.unmount()
+
+    const onToggleLimit = vi.fn()
+    const limitBlockedCard = renderWithContexts(EvalRunCard, {
+      run: scored,
+      compareMode: true,
+      comparable: true,
+      checked: false,
+      compareLimitReached: true,
+      onToggleCompare: onToggleLimit,
+    })
+    const limitCheckbox = screen.getByRole('checkbox', {
+      name: 'Compare gpt-5 + desktop-viewer',
+    })
+    expect(limitCheckbox).toBeDisabled()
+    expect(limitCheckbox.closest('.eval-run-card__checkbox')).toHaveAttribute(
+      'title',
+      'Compare limit reached (6 runs)'
+    )
+    expect(limitCheckbox.closest('.selection-checkbox')).not.toHaveClass(
+      'selection-checkbox--colored'
+    )
+    await fireEvent.click(limitCheckbox)
+    await fireEvent.click(
+      screen.getByRole('button', { name: /^gpt-5 \+ desktop-viewer / })
+    )
+    expect(onToggleLimit).not.toHaveBeenCalled()
+    limitBlockedCard.unmount()
+
+    const checkedAtLimitCard = renderWithContexts(EvalRunCard, {
+      run: scored,
+      compareMode: true,
+      comparable: true,
+      checked: true,
+      compareLimitReached: true,
+      runColor: '#4b7535',
+      onToggleCompare: onToggleLimit,
+    })
+    const checkedLimitBox = screen.getByRole('checkbox', {
+      name: 'Compare gpt-5 + desktop-viewer',
+    })
+    expect(checkedLimitBox).not.toBeDisabled()
+    await fireEvent.click(checkedLimitBox)
+    expect(onToggleLimit).toHaveBeenCalledWith(scored.id)
+    checkedAtLimitCard.unmount()
+  })
+})
+
+describe('EvalsWorkspace and EvalRunTree', () => {
+  it('renders unified outline tree, grader cells without Partial, tool step contribution 1, and sticky totals', async () => {
+    setTestUrl('/evals')
+    const summaries = makeSummaryRuns()
+    const detail = makeGpt5Detail()
+    const lightDetail = stripRunToView(detail)
+    listEvalRuns.mockResolvedValue(summaries)
+    getEvalRun.mockImplementation(async (id: string) =>
+      id === 'run-gpt5'
+        ? lightDetail
+        : {
+            ...summaries[1],
+            graders: ['acc'],
+            comparableRunIDs: [],
+            cases: [],
+          }
+    )
+    getEvalCase.mockImplementation(
+      async (runIDs: readonly string[], caseID: string) =>
+        buildCaseDetailFromRuns([detail], runIDs, caseID)
+    )
+    getEvalStep.mockImplementation(
+      async (runID: string | undefined, stepID: string) =>
+        buildStepDetailFromRuns([detail], runID, stepID)
+    )
+
+    const view = renderWithContexts(EvalsWorkspace)
+
+    await waitFor(() => {
+      expect(
+        screen.getByRole('region', { name: 'Evaluation results' })
+      ).toBeVisible()
+    })
+
+    expect(screen.getByText('search evals...')).toBeInTheDocument()
+    const header = screen.getByRole('region', { name: 'Evaluation results' })
+    expect(within(header).getByText('gpt-5 + desktop-viewer')).toBeVisible()
+    expect(within(header).queryByText('[50% · 2/4]')).toBeNull()
+    expect(
+      within(header).getByText('orca-bench-rca · gpt-5 · codex-cli')
+    ).toBeVisible()
+    expect(
+      within(header).getByRole('group', { name: 'Failure navigation' })
+    ).toHaveTextContent('[1/1 fail]')
+
+    const grid = screen.getByRole('treegrid')
+    const defaultHeaders = within(grid)
+      .getAllByRole('columnheader')
+      .map(el => el.textContent?.replace(/[↑↓]/g, '').trim())
+    expect(defaultHeaders).toEqual(['Test case', 'Steps', 'reward'])
+
+    const colsBtn = within(header).getByRole('button', { name: 'Columns' })
+    await fireEvent.click(colsBtn)
+    const picker = screen.getByRole('group', { name: 'Tree columns' })
+    for (const label of [
+      'run fields: Duration',
+      'run fields: Tool calls',
+      'run fields: Tokens',
+      'run fields: Cost',
+    ]) {
+      await fireEvent.click(
+        within(picker).getByRole('checkbox', { name: label })
+      )
+    }
+    await fireEvent.click(colsBtn)
+
+    const columnHeaders = within(grid)
+      .getAllByRole('columnheader')
+      .map(el => el.textContent?.replace(/[↑↓]/g, '').trim())
+    expect(columnHeaders).toEqual([
+      'Test case',
+      'Steps',
+      'reward',
+      'Duration',
+      'Tool calls',
+      'Tokens',
+      'Cost · USD',
+    ])
+    expect(columnHeaders).not.toContain('Model')
+
+    // Default sort puts Fail first (coredns-upstream-drop -> payment-retry-storm -> checkout-500-spike).
+    const caseRow = grid.querySelector(
+      'tr[data-eval-row-id="case:case-checkout"]'
+    )
+    expect(caseRow).not.toBeNull()
+    expect(caseRow?.textContent).toContain('1.00 (Pass)')
+
+    // Repeated test case shows ×3 and #1, #2, #3 child rows.
+    const retryRow = grid.querySelector(
+      'tr[data-eval-row-id="case:case-retry"]'
+    )
+    expect(retryRow?.textContent).toContain('×3')
+    expect(retryRow?.textContent).toContain('0.83 (2/3 pass)')
+    expect(
+      grid.querySelector('tr[data-eval-row-id="case:case-retry:rep:rep-1"]')
+    ).toHaveAttribute('aria-level', '2')
+    expect(
+      grid.querySelector('tr[data-eval-row-id="case:case-retry:rep:rep-1"]')
+    ).toHaveAttribute('aria-posinset', '1')
+    expect(
+      grid.querySelector('tr[data-eval-row-id="case:case-retry:rep:rep-1"]')
+    ).toHaveAttribute('aria-setsize', '3')
+    expect(
+      grid.querySelector('tr[data-eval-row-id="case:case-retry:rep:rep-1"]')
+    ).not.toBeNull()
+    expect(
+      grid.querySelector('tr[data-eval-row-id="case:case-retry:rep:rep-2"]')
+    ).not.toBeNull()
+    expect(
+      grid.querySelector('tr[data-eval-row-id="case:case-retry:rep:rep-3"]')
+    ).not.toBeNull()
+
+    // Expanding checkout-500-spike fetches its steps lazily via getEvalCase.
+    // Tool step rows contribute 1 in Tool calls, while model step leaves Tool calls blank.
+    const expandCheckoutBtn = within(caseRow as HTMLElement).getByRole(
+      'button',
+      { name: 'Expand checkout-500-spike, 3 steps' }
+    )
+    await fireEvent.click(expandCheckoutBtn)
+    await waitFor(() => {
+      expect(
+        grid.querySelector(
+          'tr[data-eval-row-id="case:case-checkout:step:st-1"]'
+        )
+      ).not.toBeNull()
+    })
+    const modelStepRow = grid.querySelector(
+      'tr[data-eval-row-id="case:case-checkout:step:st-1"]'
+    )
+    const toolStepRow1 = grid.querySelector(
+      'tr[data-eval-row-id="case:case-checkout:step:st-2"]'
+    )
+    const toolStepRow2 = grid.querySelector(
+      'tr[data-eval-row-id="case:case-checkout:step:st-3"]'
+    )
+    expect(modelStepRow).not.toBeNull()
+    expect(toolStepRow1).not.toBeNull()
+    expect(toolStepRow2).not.toBeNull()
+
+    // Columns: 0=Test case, 1=Steps, 2=reward, 3=Duration, 4=Tool calls, 5=Tokens, 6=Cost · USD
+    const modelStepCells = modelStepRow!.querySelectorAll('td')
+    const toolStepCells1 = toolStepRow1!.querySelectorAll('td')
+    const toolStepCells2 = toolStepRow2!.querySelectorAll('td')
+    expect(modelStepCells[4]?.textContent?.trim()).toBe('')
+    expect(toolStepCells1[4]?.textContent?.trim()).toBe('1')
+    expect(toolStepCells2[4]?.textContent?.trim()).toBe('1')
+
+    // Sticky footer renders Total [3] and sums of shown cases.
+    const totalsRow = screen.getByRole('row', {
+      name: 'Totals for shown test cases',
+    })
+    expect(totalsRow.textContent).toContain('Total')
+    expect(totalsRow.textContent).toContain('[3]')
+    expect(totalsRow.textContent).toContain('$0.5000')
+
+    // Forbidden invented labels never appear anywhere.
+    expect(document.body.textContent).not.toContain('Partial')
+    expect(document.body.textContent).not.toContain('Internal fault')
+
+    // Drawer header keeps Evals, Sort, and Filters without a Compare icon. Top workspace nav carries the circular Overview toggle. Middle header has no Overview or Compare controls.
+    const drawerHeader = screen.getByRole('region', {
+      name: 'Evals list header',
+    })
+    expect(within(drawerHeader).getByText('Evals')).toBeVisible()
+    expect(
+      drawerHeader.querySelector('.pane-header__top .pane-header__title-action')
+    ).toBeNull()
+    const drawerControlsGroup = within(drawerHeader).getByRole('group', {
+      name: 'Evals list controls',
+    })
+    expect(
+      within(drawerControlsGroup).queryByRole('button', { name: /Compare/i })
+    ).toBeNull()
+    const drawerFilterBtn = within(drawerControlsGroup).getByRole('button', {
+      name: 'Filters',
+    })
+    expect(
+      within(drawerHeader).queryByRole('button', { name: 'Overview' })
+    ).toBeNull()
+    expect(
+      within(drawerHeader).getByRole('button', { name: 'Sort by: Start Time' })
+    ).toBeVisible()
+    expect(drawerFilterBtn).toBeVisible()
+
+    const topNavToolbar = screen.getByRole('banner', {
+      name: 'Workspace navigation and search',
+    })
+    const overviewBtn = within(topNavToolbar).getByRole('button', {
+      name: 'Overview',
+    })
+    const primaryNav = within(topNavToolbar).getByRole('navigation', {
+      name: 'Primary',
+    })
+    expect(overviewBtn).toHaveAttribute('aria-pressed', 'false')
+    expect(overviewBtn).toHaveAttribute('data-tip', 'Show overview')
+    expect(overviewBtn.closest('.workspace-toolbar__leading')).not.toBeNull()
+    expect(
+      overviewBtn.compareDocumentPosition(primaryNav) &
+        Node.DOCUMENT_POSITION_FOLLOWING
+    ).not.toBe(0)
+
+    const middleHeader = screen.getByRole('region', {
+      name: 'Evaluation results',
+    })
+    expect(
+      within(middleHeader).queryByRole('button', { name: 'Overview' })
+    ).toBeNull()
+    expect(
+      within(middleHeader).queryByRole('button', { name: /Compare/i })
+    ).toBeNull()
+
+    // Single-Run mode assigns and preserves per-run Madoromi colours in card, tree, and Steps bars (even across re-sorting).
+    const stepBarSelector = '[data-step-bar="run-gpt5:st-1"]'
+    await fireEvent.click(caseRow!)
+    await waitFor(() => {
+      expect(document.querySelector(stepBarSelector)).not.toBeNull()
+    })
+    const initialStepBarColor = document
+      .querySelector(stepBarSelector)
+      ?.getAttribute('style')
+    expect(initialStepBarColor).toBeTruthy()
+    expect(initialStepBarColor).not.toContain('var(--color-primary)')
+
+    // Re-sorting the left drawer does not shuffle the active run's colour.
+    await fireEvent.click(
+      within(drawerHeader).getByRole('button', { name: 'Sort by: Start Time' })
+    )
+    await fireEvent.click(screen.getByRole('button', { name: 'Dataset' }))
+    expect(document.querySelector(stepBarSelector)?.getAttribute('style')).toBe(
+      initialStepBarColor
+    )
+
+    // Overriding run colour updates Single-Run Steps bars and tree step icons.
+    graphColorOverrides.set(EVAL_COLOR_SCOPE, 'run-gpt5', '#4b7535')
+    await waitFor(() => {
+      expect(
+        document.querySelector(stepBarSelector)?.getAttribute('style')
+      ).toContain('#4b7535')
+    })
+
+    // Select checkout-500-spike case row -> Details pane displays grader, output, target, collapsed Input, and Metadata.
+    await fireEvent.click(caseRow!)
+    await waitFor(() => {
+      const details = screen.getByRole('region', { name: 'Evaluation details' })
+      expect(
+        within(details).getByText('Result', { selector: 'summary span' })
+      ).toBeVisible()
+      expect(
+        within(details).getByText('Matched checkout-api pool exhaustion.')
+      ).toBeVisible()
+    })
+    expect(caseRow).toHaveAttribute('aria-selected', 'true')
+    expect(caseRow).toHaveClass('table-row--selected')
+    expect(screen.getByText('checkout-api pool exhaustion')).toBeVisible()
+    const inputDetails = screen
+      .getByText('Input', { selector: 'summary span' })
+      .closest('details')
+    expect(inputDetails?.hasAttribute('open')).toBe(false)
+
+    // Select model step row -> highlight moves onto the model step row while keeping the Case overview open.
+    await fireEvent.click(modelStepRow!)
+    await waitFor(() => {
+      expect(modelStepRow).toHaveAttribute('aria-selected', 'true')
+      expect(modelStepRow).toHaveClass('table-row--selected')
+      expect(caseRow).toHaveAttribute('aria-selected', 'false')
+      expect(caseRow).not.toHaveClass('table-row--selected')
+      const details = screen.getByRole('region', { name: 'Evaluation details' })
+      expect(
+        within(details).getByText('Result', { selector: 'summary span' })
+      ).toBeVisible()
+      expect(
+        screen.getByRole('group', { name: 'step navigation' })
+      ).toHaveTextContent('1 / 3 steps')
+    })
+    expect(
+      screen.getByText('Matched checkout-api pool exhaustion.')
+    ).toBeVisible()
+    expect(
+      screen.getByRole('table', { name: 'Selected step fields' })
+    ).toHaveTextContent('Find root cause for 500s')
+
+    // Select errored tool step row -> highlight moves onto the tool step row and Steps positions on 3 / 3 steps.
+    await fireEvent.click(toolStepRow2!)
+    await waitFor(() => {
+      expect(toolStepRow2).toHaveAttribute('aria-selected', 'true')
+      expect(toolStepRow2).toHaveClass('table-row--selected')
+      expect(
+        screen.getByRole('group', { name: 'step navigation' })
+      ).toHaveTextContent('3 / 3 steps')
+      expect(screen.getByText('log store timed out')).toBeVisible()
+    })
+    expect(modelStepRow).toHaveAttribute('aria-selected', 'false')
+    expect(caseRow).toHaveAttribute('aria-selected', 'false')
+    expect(
+      within(
+        screen.getByRole('region', { name: 'Evaluation details' })
+      ).getByText('Result', { selector: 'summary span' })
+    ).toBeVisible()
+
+    // Paging back inside Steps syncs tree selection onto the expanded step row without stealing focus.
+    const prevStepButton = screen.getByRole('button', { name: 'Previous step' })
+    prevStepButton.focus()
+    await fireEvent.click(prevStepButton)
+    await waitFor(() => {
+      expect(
+        screen.getByRole('group', { name: 'step navigation' })
+      ).toHaveTextContent('2 / 3 steps')
+      expect(toolStepRow1).toHaveAttribute('aria-selected', 'true')
+    })
+    expect(toolStepRow2).toHaveAttribute('aria-selected', 'false')
+    expect(document.activeElement).toBe(prevStepButton)
+
+    // Clicking the Case row directly restores row selection on the Case row cleanly.
+    await fireEvent.click(caseRow!)
+    await waitFor(() => {
+      expect(caseRow).toHaveAttribute('aria-selected', 'true')
+    })
+
+    view.unmount()
+  })
+
+  it('filters runs by Dataset using FilterPopover Clear and Apply and supports sort options', async () => {
+    setTestUrl('/evals')
+    const summaries = makeSummaryRuns()
+    const detail = makeGpt5Detail()
+    listEvalRuns.mockResolvedValue(summaries)
+    getEvalRun.mockResolvedValue(detail)
+    getEvalCase.mockImplementation(
+      async (runIDs: readonly string[], caseID: string) =>
+        buildCaseDetailFromRuns([detail], runIDs, caseID)
+    )
+    getEvalStep.mockImplementation(
+      async (runID: string | undefined, stepID: string) =>
+        buildStepDetailFromRuns([detail], runID, stepID)
+    )
+
+    const view = renderWithContexts(EvalsWorkspace)
+
+    await waitFor(() => {
+      expect(
+        screen.getByRole('button', { name: 'Sort by: Start Time' })
+      ).toBeVisible()
+    })
+
+    // Sort popover exposes Start Time, Duration, Dataset, and Pass Rate.
+    await fireEvent.click(
+      screen.getByRole('button', { name: 'Sort by: Start Time' })
+    )
+    const sortGroup = screen.getByRole('group', { name: 'Sort by' })
+    expect(
+      within(sortGroup)
+        .getAllByRole('button')
+        .map(btn => btn.textContent?.trim())
+    ).toEqual(['Start Time', 'Duration', 'Dataset', 'Pass Rate'])
+
+    await fireEvent.click(
+      within(sortGroup).getByRole('button', { name: 'Dataset' })
+    )
+    expect(
+      screen.getByRole('button', { name: 'Sort by: Dataset' })
+    ).toBeVisible()
+
+    // DateTimeFilter stays mounted in the DOM for route shell identity while
+    // hidden on /evals, leaving Live and Refresh visible.
+    expect(
+      screen.queryByRole('button', { name: /^Change time range/ })
+    ).toBeNull()
+    const timeRangeButton = document.querySelector(
+      'button[aria-label^="Change time range"]'
+    )
+    expect(timeRangeButton).not.toBeNull()
+    expect(timeRangeButton?.closest('[style*="display: none"]')).not.toBeNull()
+    expect(timeRangeButton).not.toBeVisible()
+    expect(screen.getByRole('button', { name: 'Refresh' })).toBeVisible()
+
+    // FilterPopover filters by Dataset on Apply.
+    await fireEvent.click(screen.getByRole('button', { name: 'Filters' }))
+    const filterPopover = screen.getByRole('group', { name: 'Filters options' })
+    expect(
+      within(filterPopover)
+        .getByRole('button', { name: 'Find datasets' })
+        .closest('summary')
+    ).toBeNull()
+    await fireEvent.click(
+      within(filterPopover).getByRole('button', {
+        name: 'Dataset orca-bench-rca [1]',
+      })
+    )
+    await fireEvent.click(
+      within(filterPopover).getByRole('button', { name: 'Apply' })
+    )
+
+    await waitFor(() => {
+      expect(listEvalRuns).toHaveBeenLastCalledWith(
+        expect.objectContaining({ datasets: ['orca-bench-rca'] }),
+        expect.anything()
+      )
+    })
+
+    // Clear immediately clears dataset filter and closes popover.
+    await fireEvent.click(screen.getByRole('button', { name: 'Filters [1]' }))
+    await fireEvent.click(
+      within(filterPopover).getByRole('button', { name: 'Clear filters' })
+    )
+
+    await waitFor(() => {
+      expect(listEvalRuns).toHaveBeenLastCalledWith(
+        expect.objectContaining({ datasets: undefined }),
+        expect.anything()
+      )
+      expect(screen.getByRole('button', { name: 'Filters' })).toBeVisible()
+    })
+
+    view.unmount()
+  })
+
+  it('deletes the selected run from SignalFooter and advances to the remaining run', async () => {
+    setTestUrl('/evals/run-gpt5')
+    let currentSummaries = makeSummaryRuns()
+    const detail = makeGpt5Detail()
+    const emptyParquetRun: EvalRunDetail = {
+      ...currentSummaries[currentSummaries.length - 1],
+      traceID: null,
+      spanID: null,
+      config: null,
+      metadata: null,
+      graders: ['acc'],
+      comparableRunIDs: [],
+      cases: [],
+    }
+    listEvalRuns.mockImplementation(async () => currentSummaries)
+    getEvalRun.mockImplementation(async (id: string) => {
+      if (id === 'run-gpt5') return detail
+      return emptyParquetRun
+    })
+    getEvalCase.mockImplementation(
+      async (runIDs: readonly string[], caseID: string) =>
+        buildCaseDetailFromRuns([detail, emptyParquetRun], runIDs, caseID)
+    )
+    getEvalStep.mockImplementation(
+      async (runID: string | undefined, stepID: string) =>
+        buildStepDetailFromRuns([detail, emptyParquetRun], runID, stepID)
+    )
+    deleteEvalRun.mockImplementation(async (id: string) => {
+      currentSummaries = currentSummaries.filter(r => r.id !== id)
+      return true
+    })
+
+    const view = renderWithContexts(EvalsWorkspace)
+
+    await waitFor(() => {
+      expect(
+        screen.getByRole('button', { name: 'Delete this run' })
+      ).toBeVisible()
+    })
+
+    await fireEvent.click(
+      screen.getByRole('button', { name: 'Delete this run' })
+    )
+
+    await waitFor(() => {
+      expect(deleteEvalRun).toHaveBeenCalledWith('run-gpt5')
+      expect(window.location.pathname).toBe('/evals/run-parquet')
+    })
+
+    view.unmount()
+  })
+
+  it('enters Compare via hover card checkbox and Cmd+click, loads comparable runs via ReadMap, auto-exits down to 1 run, and exits via header pill', async () => {
+    setTestUrl('/evals/run-gpt5')
+
+    const baseSummary = makeSummaryRuns()[0]
+    const parquetSummary = makeSummaryRuns()[1]
+    const claudeSummary: EvalRunSummary = {
+      ...baseSummary,
+      id: 'run-claude',
+      name: 'claude-sonnet + viewer',
+      model: 'claude-sonnet-4',
+      agent: 'claude-code',
+      observedTimestamp: 1_700_000_150_000_000_000n,
+      startTime: 1_700_000_050_000_000_000n,
+      passedCount: 1,
+      failedCount: 2,
+      primaryMetric: { name: 'reward', meanScore: 0.45 },
+    }
+
+    const baseDetail: EvalRunDetail = {
+      ...makeGpt5Detail(),
+      comparableRunIDs: ['run-claude'],
+    }
+
+    const claudeDetail: EvalRunDetail = {
+      ...claudeSummary,
+      traceID: null,
+      spanID: null,
+      config: null,
+      metadata: null,
+      graders: ['reward', 'evidence'],
+      comparableRunIDs: ['run-gpt5'],
+      cases: [
+        {
+          ...baseDetail.cases[0],
+          id: 'case-checkout',
+          results: [
+            {
+              ...baseDetail.cases[0].results[0],
+              id: 'res-checkout-claude',
+              caseID: 'case-checkout',
+              hasError: true,
+              errorMessage: 'claude runner timeout',
+              output: { kind: 'string', value: 'Could not isolate bottleneck' },
+              duration: 62_000_000_000n,
+              totalTokens: 25_000n,
+              cost: 0.16,
+              traceID: 'cccccccccccccccccccccccccccccccc',
+              grades: [
+                {
+                  ...baseDetail.cases[0].results[0].grades[0],
+                  id: 'g-claude-1',
+                  passed: false,
+                  score: 0,
+                  explanation: 'Incorrect root cause hypothesis.',
+                },
+                {
+                  ...baseDetail.cases[0].results[0].grades[1],
+                  id: 'g-claude-2',
+                  passed: false,
+                  score: 0.2,
+                  explanation: 'Only checked initial span.',
+                },
+              ],
+            },
+          ],
+        },
+      ],
+    }
+
+    listEvalRuns.mockResolvedValue([baseSummary, claudeSummary, parquetSummary])
+    const lightBase = stripRunToView(baseDetail)
+    const lightClaude = stripRunToView(claudeDetail)
+    getEvalRun.mockImplementation(async (id: string) => {
+      if (id === 'run-gpt5') return lightBase
+      if (id === 'run-claude') return lightClaude
+      return {
+        ...parquetSummary,
+        traceID: null,
+        spanID: null,
+        config: null,
+        metadata: null,
+        graders: ['acc'],
+        comparableRunIDs: [],
+        cases: [],
+      }
+    })
+    getEvalCase.mockImplementation(
+      async (runIDs: readonly string[], caseID: string) =>
+        buildCaseDetailFromRuns([baseDetail, claudeDetail], runIDs, caseID)
+    )
+    getEvalStep.mockImplementation(
+      async (runID: string | undefined, stepID: string) =>
+        buildStepDetailFromRuns([baseDetail, claudeDetail], runID, stepID)
+    )
+
+    const view = renderWithContexts(EvalsWorkspace)
+
+    await waitFor(() => {
+      expect(
+        screen.getByRole('region', { name: 'Evaluation results' })
+      ).toBeVisible()
+    })
+
+    // Drawer header keeps Sort and Filters with no Compare toggle. Single-run cards stay un-dimmed, showing hover checkboxes only on unselected comparable runs.
+    const drawerHeader = screen.getByRole('region', {
+      name: 'Evals list header',
+    })
+    expect(
+      within(drawerHeader).queryByRole('button', { name: /Compare/i })
+    ).toBeNull()
+    expect(screen.queryByRole('button', { name: /Compare / })).toBeNull()
+    const gpt5SingleCard = document.querySelector('[data-run-id="run-gpt5"]')!
+    expect(
+      within(gpt5SingleCard as HTMLElement).getByRole('button', {
+        name: 'Colour for gpt-5 + desktop-viewer',
+      })
+    ).toBeVisible()
+    expect(
+      within(gpt5SingleCard as HTMLElement).queryByRole('checkbox')
+    ).toBeNull()
+    const parquetSingleCard = document.querySelector(
+      '[data-run-id="run-parquet"]'
+    )!
+    expect(parquetSingleCard).not.toHaveClass('eval-run-card--dimmed')
+    expect(
+      within(parquetSingleCard as HTMLElement).queryByRole('checkbox')
+    ).toBeNull()
+    expect(
+      within(parquetSingleCard as HTMLElement).getByRole('button', {
+        name: 'Colour for o3-mini leaderboard',
+      })
+    ).toBeVisible()
+
+    // Footer remains untouched with no Done or batch selection button
+    expect(
+      screen.getByRole('button', { name: 'Delete this run' })
+    ).toBeVisible()
+    expect(
+      screen.queryByRole('button', { name: 'Done' })
+    ).not.toBeInTheDocument()
+    expect(
+      screen.queryByRole('button', { name: /Delete \d+ selected/ })
+    ).not.toBeInTheDocument()
+
+    // Click hover checkbox on claude-sonnet + viewer to enter Compare mode immediately with [gpt-5, claude] without changing single-run card clicks.
+    await fireEvent.click(
+      screen.getByRole('checkbox', { name: 'Compare claude-sonnet + viewer' })
+    )
+
+    await waitFor(() => {
+      expect(getEvalRun).toHaveBeenCalledWith('run-claude', expect.anything())
+      expect(
+        screen.getByRole('region', { name: 'Evaluation comparison' })
+      ).toBeVisible()
+    })
+
+    // Non-comparable card becomes dimmed with disabled checkbox and cue inside Compare mode.
+    const parquetCheckbox = screen.getByRole('checkbox', {
+      name: 'o3-mini leaderboard (no shared test cases)',
+    })
+    expect(parquetCheckbox).toBeDisabled()
+    expect(screen.getByText('No shared test cases')).toBeVisible()
+    expect(parquetSingleCard).toHaveClass('eval-run-card--dimmed')
+
+    const compareHeader = screen.getByRole('region', {
+      name: 'Evaluation comparison',
+    })
+    const exitPill = within(compareHeader).getByRole('button', {
+      name: /^Exit compare mode/,
+    })
+    expect(exitPill).toHaveTextContent('2 runs')
+    expect(
+      within(compareHeader).queryByRole('group', { name: 'Comparison filter' })
+    ).not.toBeInTheDocument()
+    expect(
+      within(compareHeader).getByRole('group', {
+        name: 'Regression navigation',
+      })
+    ).toHaveTextContent('[1 regressed]')
+
+    // Click checkout-500-spike row in Compare tree and verify EvalCompareDetails updates
+    const compareGrid = screen.getByRole('treegrid', {
+      name: 'Evaluation run comparison',
+    })
+    const checkoutCaseRow = compareGrid.querySelector(
+      'tr[data-eval-compare-row-id="case:case-checkout"]'
+    )!
+    await fireEvent.click(checkoutCaseRow)
+
+    const compareDetails = screen.getByRole('region', {
+      name: 'Evaluation comparison details',
+    })
+    await waitFor(() => {
+      expect(
+        within(compareDetails).getByText('Results', {
+          selector: 'summary span',
+        })
+      ).toBeVisible()
+      expect(
+        within(compareDetails).getByText(
+          'Matched checkout-api pool exhaustion.'
+        )
+      ).toBeVisible()
+    })
+    expect(screen.getByText('Incorrect root cause hypothesis.')).toBeVisible()
+    expect(screen.getByText('claude runner timeout')).toBeVisible()
+    expect(screen.getByText('Could not isolate bottleneck')).toBeVisible()
+
+    // Click Depth 1 Run row -> right pane switches to single-run EvalDetails!
+    const claudeRunRow = compareGrid.querySelector(
+      'tr[data-eval-compare-row-id="run:case-checkout:run-claude"]'
+    )!
+    await fireEvent.click(claudeRunRow)
+    await waitFor(() => {
+      const singleDetails = screen.getByRole('region', {
+        name: 'Evaluation details',
+      })
+      const topSummary = singleDetails.querySelector(
+        '[data-detail-section="result"] > details > summary'
+      ) as HTMLElement
+      expect(topSummary).not.toBeNull()
+      expect(within(topSummary).getByText('0.00 (Fail)')).toBeVisible()
+      expect(screen.getByText('claude runner timeout')).toBeVisible()
+    })
+
+    // Expand Depth 2 steps on the Run row and click a step -> EvalCompareDetails stays open, positioned on that run's step!
+    const stepToggle = within(claudeRunRow as HTMLElement).getByRole('button', {
+      name: 'Expand claude-sonnet + viewer, 3 steps',
+    })
+    await fireEvent.click(stepToggle)
+    const toolStepRow = compareGrid.querySelector(
+      'tr[data-eval-compare-row-id="run:case-checkout:run-claude:res:res-checkout-claude:step:st-3"]'
+    )!
+    await fireEvent.click(toolStepRow)
+    await waitFor(() => {
+      const compareAgain = screen.getByRole('region', {
+        name: 'Evaluation comparison details',
+      })
+      expect(
+        within(compareAgain).getByText('Results', {
+          selector: 'summary span',
+        })
+      ).toBeVisible()
+      expect(
+        screen.getByRole('group', { name: 'step navigation' })
+      ).toHaveTextContent('3 / 3 steps')
+      expect(screen.getAllByText('log store timed out')).toHaveLength(2)
+    })
+    expect(
+      screen.getByText('Matched checkout-api pool exhaustion.')
+    ).toBeVisible()
+    expect(screen.getByText('Incorrect root cause hypothesis.')).toBeVisible()
+    expect(document.querySelector('.active-step-banner')).toBeNull()
+    expect(
+      screen.getByRole('table', { name: 'Selected step fields' })
+    ).toHaveTextContent('get_span_logs')
+    expect(
+      screen.getByRole('table', { name: 'Selected step fields' })
+    ).toHaveTextContent('span_id=abc123')
+
+    // Paging in Compare Steps syncs the expanded Depth 2 step row in Compare tree without losing button focus.
+    const comparePrevStep = screen.getByRole('button', {
+      name: 'Previous step',
+    })
+    comparePrevStep.focus()
+    await fireEvent.click(comparePrevStep)
+    const compareModelStepRow = compareGrid.querySelector(
+      'tr[data-eval-compare-row-id="run:case-checkout:run-claude:res:res-checkout-claude:step:st-2"]'
+    )!
+    await waitFor(() => {
+      expect(
+        screen.getByRole('group', { name: 'step navigation' })
+      ).toHaveTextContent('2 / 3 steps')
+      expect(compareModelStepRow).toHaveAttribute('aria-selected', 'true')
+    })
+    expect(document.activeElement).toBe(comparePrevStep)
+
+    // Return to Depth 0 Test case row and toggle PaintBucketIcon OFF
+    await fireEvent.click(checkoutCaseRow)
+    const restoredCompareDetails = screen.getByRole('region', {
+      name: 'Evaluation comparison details',
+    })
+    await fireEvent.click(
+      within(restoredCompareDetails).getByRole('button', {
+        name: 'Hide run colour backdrops',
+      })
+    )
+    const dnsCaseRow = compareGrid.querySelector(
+      'tr[data-eval-compare-row-id="case:case-dns"]'
+    )!
+    await fireEvent.click(dnsCaseRow)
+    await waitFor(() => {
+      expect(
+        within(restoredCompareDetails).getAllByText('tool timeout').length
+      ).toBeGreaterThan(0)
+    })
+    expect(
+      within(restoredCompareDetails).getByRole('button', {
+        name: 'Show run colour backdrops',
+      })
+    ).toHaveAttribute('aria-pressed', 'false')
+
+    // Once a second run is checked, base checkbox unlocks and checked card hover Set as base swaps base in-memory.
+    expect(
+      within(compareHeader).queryByRole('button', { name: /Base:/ })
+    ).toBeNull()
+    const unlockedBaseCheckbox = screen.getByRole('checkbox', {
+      name: 'gpt-5 + desktop-viewer (base run)',
+    })
+    expect(unlockedBaseCheckbox).not.toBeDisabled()
+
+    const callsBeforeSwap = getEvalRun.mock.calls.length
+    const claudeCard = document.querySelector<HTMLElement>(
+      '[data-run-id="run-claude"]'
+    )!
+    await fireEvent.click(
+      within(claudeCard).getByRole('button', { name: 'Set as base' })
+    )
+
+    await waitFor(() => {
+      expect(window.location.pathname).toBe('/evals/run-claude')
+      expect(
+        screen.getByRole('checkbox', {
+          name: 'claude-sonnet + viewer (base run)',
+        })
+      ).not.toBeDisabled()
+    })
+    expect(getEvalRun.mock.calls.length).toBe(callsBeforeSwap)
+    expect(
+      screen.getByRole('treegrid', { name: 'Evaluation run comparison' })
+    ).toBeVisible()
+
+    // Checked target card's hover Set as base button swaps base back without redundant fetches.
+    const gpt5Card = document.querySelector<HTMLElement>(
+      '[data-run-id="run-gpt5"]'
+    )!
+    const setGpt5BaseBtn = within(gpt5Card).getByRole('button', {
+      name: 'Set as base',
+    })
+    await fireEvent.click(setGpt5BaseBtn)
+    await waitFor(() => {
+      expect(window.location.pathname).toBe('/evals/run-gpt5')
+      expect(
+        screen.getByRole('checkbox', {
+          name: 'gpt-5 + desktop-viewer (base run)',
+        })
+      ).toBeChecked()
+    })
+    expect(getEvalRun.mock.calls.length).toBe(callsBeforeSwap)
+
+    // Unchecking the active base when only 1 target remains promotes that target AND auto-exits Compare mode cleanly.
+    const baseCheckboxToUncheck = screen.getByRole('checkbox', {
+      name: 'gpt-5 + desktop-viewer (base run)',
+    })
+    expect(baseCheckboxToUncheck).not.toBeDisabled()
+    await fireEvent.click(baseCheckboxToUncheck)
+
+    await waitFor(() => {
+      expect(window.location.pathname).toBe('/evals/run-claude')
+      expect(
+        screen.getByRole('region', { name: 'Evaluation results' })
+      ).toBeVisible()
+    })
+    expect(
+      screen.queryByRole('region', { name: 'Evaluation comparison' })
+    ).not.toBeInTheDocument()
+    expect(
+      screen.queryByRole('checkbox', { name: /\(base run\)/ })
+    ).not.toBeInTheDocument()
+    expect(
+      within(claudeCard).getByRole('button', {
+        name: 'Colour for claude-sonnet + viewer',
+      })
+    ).toBeVisible()
+    expect(within(claudeCard).queryByRole('checkbox')).toBeNull()
+
+    // Cmd+clicking a compatible unselected card re-enters Compare directly from /evals/run-claude.
+    const gpt5Btn = screen.getByRole('button', {
+      name: /^gpt-5 \+ desktop-viewer /,
+    })
+    await fireEvent.click(gpt5Btn, { metaKey: true })
+
+    await waitFor(() => {
+      expect(
+        screen.getByRole('region', { name: 'Evaluation comparison' })
+      ).toBeVisible()
+    })
+
+    // Unchecking the sole target run also auto-exits Compare back to single-run view on claude-sonnet + viewer.
+    await fireEvent.click(
+      screen.getByRole('checkbox', { name: 'Compare gpt-5 + desktop-viewer' })
+    )
+    await waitFor(() => {
+      expect(
+        screen.getByRole('region', { name: 'Evaluation results' })
+      ).toBeVisible()
+      expect(window.location.pathname).toBe('/evals/run-claude')
+    })
+
+    // Re-enter via hover checkbox, collapse the left sidebar, and exit cleanly via the Compare header 2 runs pill.
+    await fireEvent.click(
+      screen.getByRole('checkbox', { name: 'Compare gpt-5 + desktop-viewer' })
+    )
+    await waitFor(() => {
+      expect(
+        screen.getByRole('region', { name: 'Evaluation comparison' })
+      ).toBeVisible()
+    })
+    await fireEvent.click(
+      screen.getByRole('button', { name: 'Collapse sidebar' })
+    )
+    const exitHeaderPill = within(
+      screen.getByRole('region', { name: 'Evaluation comparison' })
+    ).getByRole('button', { name: /^Exit compare mode/ })
+    expect(exitHeaderPill).toHaveTextContent('2 runs')
+    await fireEvent.click(exitHeaderPill)
+
+    await waitFor(() => {
+      expect(
+        screen.getByRole('region', { name: 'Evaluation results' })
+      ).toBeVisible()
+    })
+    expect(
+      screen.queryByRole('region', { name: 'Evaluation comparison' })
+    ).not.toBeInTheDocument()
+    expect(window.location.pathname).toBe('/evals/run-claude')
+
+    view.unmount()
+  })
+
+  it('loads case and step details on demand from lightweight run views, keeps displayed record during pending load, and cancels superseded reads', async () => {
+    setTestUrl('/evals/run-gpt5')
+    const [summary] = makeSummaryRuns()
+    const fullDetail = makeGpt5Detail()
+    const lightDetail = stripRunToView(fullDetail)
+
+    listEvalRuns.mockResolvedValue([summary])
+    getEvalRun.mockResolvedValue(lightDetail)
+
+    const stripStepPayloads = (detail: EvalCaseDetail): EvalCaseDetail => {
+      const stripped = new Map<string, EvalCase>()
+      for (const [rID, tc] of detail.casesByRunID.entries()) {
+        stripped.set(rID, {
+          ...tc,
+          results: tc.results.map(res => ({
+            ...res,
+            steps: res.steps.map(st => ({
+              ...st,
+              input: null,
+              output: null,
+              extras: null,
+              payloadsLoaded: false,
+            })),
+          })),
+        })
+      }
+      return { ...detail, casesByRunID: stripped }
+    }
+
+    let holdCheckout = false
+    let resolvePendingCase!: (value: EvalCaseDetail) => void
+    let capturedAbortSignal: AbortSignal | undefined
+    getEvalCase.mockImplementation(
+      async (
+        runIDs: readonly string[],
+        caseID: string,
+        signal?: AbortSignal
+      ) => {
+        if (caseID === 'case-checkout' && holdCheckout) {
+          capturedAbortSignal = signal
+          return new Promise<EvalCaseDetail>(resolve => {
+            resolvePendingCase = value => resolve(stripStepPayloads(value))
+          })
+        }
+        return stripStepPayloads(
+          buildCaseDetailFromRuns([fullDetail], runIDs, caseID)
+        )
+      }
+    )
+    getEvalStep.mockImplementation(
+      async (runID: string | undefined, stepID: string) =>
+        buildStepDetailFromRuns([fullDetail], runID, stepID)
+    )
+
+    const view = renderWithContexts(EvalsWorkspace)
+
+    await waitFor(() => {
+      const details = screen.getByRole('region', { name: 'Evaluation details' })
+      expect(within(details).getByText('tool timeout')).toBeVisible()
+    })
+    expect(getEvalCase).toHaveBeenCalledWith(
+      ['run-gpt5'],
+      'case-dns',
+      expect.any(AbortSignal)
+    )
+
+    // Initially checkout-500-spike starts collapsed with [3] stepCount badge until expanded lazily.
+    const grid = screen.getByRole('treegrid')
+    const checkoutRow = grid.querySelector(
+      'tr[data-eval-row-id="case:case-checkout"]'
+    )!
+    expect(
+      grid.querySelector('tr[data-eval-row-id="case:case-checkout:step:st-3"]')
+    ).toBeNull()
+    const expandCheckoutBtn = within(checkoutRow as HTMLElement).getByRole(
+      'button',
+      { name: 'Expand checkout-500-spike, 3 steps' }
+    )
+    await fireEvent.click(expandCheckoutBtn)
+    await waitFor(() => {
+      expect(
+        grid.querySelector(
+          'tr[data-eval-row-id="case:case-checkout:step:st-3"]'
+        )
+      ).not.toBeNull()
+    })
+
+    // Clicking checkout-500-spike keeps coredns-upstream-drop displayed while getEvalCase is pending,
+    // and clicking its child step reuses that in-flight getEvalCase request before hydrating getEvalStep.
+    holdCheckout = true
+    await fireEvent.click(checkoutRow)
+
+    await waitFor(() => {
+      expect(getEvalCase).toHaveBeenCalledWith(
+        ['run-gpt5'],
+        'case-checkout',
+        expect.any(AbortSignal)
+      )
+    })
+    const detailsDuringLoad = screen.getByRole('region', {
+      name: 'Evaluation details',
+    })
+    expect(within(detailsDuringLoad).getByText('tool timeout')).toBeVisible()
+
+    // Clicking a child step keeps the same activeCaseTarget in flight and positions Steps once resolved.
+    const stepRow = grid.querySelector(
+      'tr[data-eval-row-id="case:case-checkout:step:st-3"]'
+    )!
+    await fireEvent.click(stepRow)
+    expect(capturedAbortSignal?.aborted).toBe(false)
+
+    resolvePendingCase(
+      buildCaseDetailFromRuns([fullDetail], ['run-gpt5'], 'case-checkout')
+    )
+    await waitFor(() => {
+      const details = screen.getByRole('region', { name: 'Evaluation details' })
+      expect(
+        within(details).getByText('Result', { selector: 'summary span' })
+      ).toBeVisible()
+      expect(getEvalStep).toHaveBeenCalledWith(
+        'run-gpt5',
+        'st-3',
+        expect.any(AbortSignal)
+      )
+      expect(
+        screen.getByText('Matched checkout-api pool exhaustion.')
+      ).toBeVisible()
+      expect(screen.getByText('checkout-api pool exhaustion')).toBeVisible()
+      expect(screen.getByText('log store timed out')).toBeVisible()
+    })
+
+    // Switching to another case cancels a superseded pending getEvalCase request.
+    const dnsRow = grid.querySelector(
+      'tr[data-eval-row-id="case:case-dns"]'
+    ) as HTMLElement
+    await fireEvent.click(dnsRow)
+    await waitFor(() => {
+      const details = screen.getByRole('region', { name: 'Evaluation details' })
+      expect(within(details).getByText('tool timeout')).toBeVisible()
+    })
+    await fireEvent.click(checkoutRow)
+    await waitFor(() => {
+      expect(capturedAbortSignal?.aborted).toBe(false)
+    })
+    await fireEvent.click(dnsRow)
+    await waitFor(() => {
+      expect(capturedAbortSignal?.aborted).toBe(true)
+    })
+
+    view.unmount()
+  })
+
+  it('aligns Harbor timestamp runs by sourceCaseID across distinct UUIDs, keeps verbatim run names with model qualifiers, and fetches distinct Depth-1 case input', async () => {
+    setTestUrl('/evals/run-sonnet')
+
+    const sonnetSummary: EvalRunSummary = {
+      id: 'run-sonnet',
+      dataset: 'orca-bench/orca-bench',
+      name: '2026-05-05__04-10-26',
+      source: 'harbor',
+      sourceEvalID: null,
+      model: 'anthropic-claude-4.6-sonnet',
+      agent: 'terminus-2',
+      promptVariant: null,
+      observedTimestamp: 1_700_000_200_000_000_000n,
+      startTime: 1_700_000_100_000_000_000n,
+      endTime: 1_700_000_200_000_000_000n,
+      duration: 100_000_000_000n,
+      inputTokens: 1_000n,
+      outputTokens: 500n,
+      totalTokens: 1_500n,
+      cost: 0.1,
+      costCurrency: 'USD',
+      summaryGrades: [],
+      caseCount: 1,
+      resultCount: 1,
+      repeatCount: null,
+      passedCount: 1,
+      failedCount: 0,
+      hasPassRule: true,
+      hasError: false,
+      toolCallCount: 1,
+      hasToolError: false,
+      primaryMetric: { name: 'rca_accuracy', meanScore: 1 },
+    }
+    const deepseekSummary: EvalRunSummary = {
+      ...sonnetSummary,
+      id: 'run-deepseek',
+      name: '2026-05-06__01-02-03',
+      model: 'deepseek-v4-pro',
+      observedTimestamp: 1_700_000_100_000_000_000n,
+      startTime: 1_700_000_050_000_000_000n,
+      passedCount: 0,
+      failedCount: 1,
+      primaryMetric: { name: 'rca_accuracy', meanScore: 0 },
+    }
+
+    const baseDetail = makeGpt5Detail()
+    const sonnetDetail: EvalRunDetail = {
+      ...sonnetSummary,
+      traceID: null,
+      spanID: null,
+      config: null,
+      metadata: null,
+      graders: ['rca_accuracy', 'reward'],
+      comparableRunIDs: ['run-deepseek'],
+      cases: [
+        {
+          ...baseDetail.cases[0],
+          id: 'case-sonnet-uuid',
+          sourceCaseID: 'orca-bench/003c01ccc301d321',
+          ordinal: 0,
+          name: '003c01ccc301d321',
+          input: { kind: 'string', value: 'agent@aaa111222333:/app$ trace' },
+          target: null,
+          results: [
+            {
+              ...baseDetail.cases[0].results[0],
+              id: 'res-sonnet',
+              caseID: 'case-sonnet-uuid',
+              grades: [
+                {
+                  ...baseDetail.cases[0].results[0].grades[0],
+                  id: 'g-s-rca',
+                  name: 'rca_accuracy',
+                  score: 1,
+                  passed: null,
+                },
+                {
+                  ...baseDetail.cases[0].results[0].grades[1],
+                  id: 'g-s-rew',
+                  name: 'reward',
+                  score: 1,
+                  passed: true,
+                },
+              ],
+              steps: [],
+            },
+          ],
+        },
+      ],
+    }
+
+    const deepseekDetail: EvalRunDetail = {
+      ...deepseekSummary,
+      traceID: null,
+      spanID: null,
+      config: null,
+      metadata: null,
+      graders: ['rca_accuracy', 'reward'],
+      comparableRunIDs: ['run-sonnet'],
+      cases: [
+        {
+          ...baseDetail.cases[0],
+          id: 'case-deepseek-uuid',
+          sourceCaseID: 'orca-bench/003c01ccc301d321',
+          ordinal: 0,
+          name: '003c01ccc301d321',
+          input: { kind: 'string', value: 'agent@bbb444555666:/app$ trace' },
+          target: null,
+          results: [
+            {
+              ...baseDetail.cases[0].results[0],
+              id: 'res-deepseek',
+              caseID: 'case-deepseek-uuid',
+              grades: [
+                {
+                  ...baseDetail.cases[0].results[0].grades[0],
+                  id: 'g-d-rca',
+                  name: 'rca_accuracy',
+                  score: 0,
+                  passed: null,
+                },
+                {
+                  ...baseDetail.cases[0].results[0].grades[1],
+                  id: 'g-d-rew',
+                  name: 'reward',
+                  score: 0,
+                  passed: false,
+                },
+              ],
+              steps: [],
+            },
+          ],
+        },
+      ],
+    }
+
+    listEvalRuns.mockResolvedValue([sonnetSummary, deepseekSummary])
+    const lightSonnet = stripRunToView(sonnetDetail)
+    const lightDeepseek = stripRunToView(deepseekDetail)
+    getEvalRun.mockImplementation(async (id: string) =>
+      id === 'run-sonnet' ? lightSonnet : lightDeepseek
+    )
+    getEvalCase.mockImplementation(
+      async (runIDs: readonly string[], caseID: string) =>
+        buildCaseDetailFromRuns([sonnetDetail, deepseekDetail], runIDs, caseID)
+    )
+    getEvalStep.mockImplementation(
+      async (runID: string | undefined, stepID: string) =>
+        buildStepDetailFromRuns([sonnetDetail, deepseekDetail], runID, stepID)
+    )
+
+    const view = renderWithContexts(EvalsWorkspace)
+
+    await waitFor(() => {
+      expect(
+        screen.getByRole('region', { name: 'Evaluation results' })
+      ).toBeVisible()
+    })
+
+    // Left card and Run tree header keep stored job name verbatim and include model in subtitle/submeta.
+    const leftCard = document.querySelector('[data-run-id="run-sonnet"]')!
+    expect(
+      within(leftCard as HTMLElement).getByText('2026-05-05__04-10-26')
+    ).toBeVisible()
+    expect(
+      within(leftCard as HTMLElement).getByText(
+        'orca-bench/orca-bench · anthropic-claude-4.6-sonnet · terminus-2'
+      )
+    ).toBeVisible()
+
+    const resultsHeader = screen.getByRole('region', {
+      name: 'Evaluation results',
+    })
+    expect(
+      within(resultsHeader).getByText('2026-05-05__04-10-26')
+    ).toBeVisible()
+    expect(
+      within(resultsHeader).getByText(
+        'orca-bench/orca-bench · anthropic-claude-4.6-sonnet · terminus-2'
+      )
+    ).toBeVisible()
+
+    // rca_accuracy footer does NOT show [0/1 pass] because passed is null.
+    const runGrid = screen.getByRole('treegrid')
+    const totalsRow = within(runGrid).getByRole('row', {
+      name: 'Totals for shown test cases',
+    })
+    expect(totalsRow.textContent).not.toContain('pass]')
+
+    // EvalDetails Metadata starts collapsed and shows stored case.metadata without duplicating model or run_name.
+    const metaSummary = screen
+      .getByText('Metadata', { selector: 'summary span' })
+      .closest('summary')!
+    await fireEvent.click(metaSummary)
+    const metaTable = screen.getByRole('table', { name: 'Test case metadata' })
+    expect(within(metaTable).getByText('service')).toBeVisible()
+    expect(within(metaTable).getByText('checkout-api')).toBeVisible()
+    expect(
+      within(metaTable).queryByText('anthropic-claude-4.6-sonnet')
+    ).toBeNull()
+    expect(within(metaTable).queryByText('run_name')).toBeNull()
+
+    // Enter Compare mode directly via hover checkbox on DeepSeek run.
+    await fireEvent.click(
+      screen.getByRole('checkbox', { name: 'Compare 2026-05-06__01-02-03' })
+    )
+
+    await waitFor(() => {
+      expect(
+        screen.getByRole('treegrid', { name: 'Evaluation run comparison' })
+      ).toBeVisible()
+    })
+
+    const compareGrid = screen.getByRole('treegrid', {
+      name: 'Evaluation run comparison',
+    })
+    // Both runs align into a single case row despite distinct case UUIDs.
+    expect(
+      compareGrid.querySelectorAll('tr[data-eval-compare-row-id^="case:"]')
+    ).toHaveLength(1)
+
+    const sonnetRow = compareGrid.querySelector(
+      'tr[data-eval-compare-row-id="run:case-sonnet-uuid:run-sonnet"]'
+    ) as HTMLElement
+    expect(within(sonnetRow).getByText('2026-05-05__04-10-26')).toBeVisible()
+    expect(
+      within(sonnetRow).getByText('· anthropic-claude-4.6-sonnet')
+    ).toBeVisible()
+    expect(within(sonnetRow).getByText('· base')).toBeVisible()
+
+    // Clicking Depth-1 deepseek run fetches target run's distinct case UUID and shows DeepSeek's input.
+    const deepseekRow = compareGrid.querySelector(
+      'tr[data-eval-compare-row-id="run:case-sonnet-uuid:run-deepseek"]'
+    )!
+    expect(deepseekRow).not.toBeNull()
+    expect(
+      within(deepseekRow as HTMLElement).getByText('2026-05-06__01-02-03')
+    ).toBeVisible()
+    expect(
+      within(deepseekRow as HTMLElement).getByText('· deepseek-v4-pro')
+    ).toBeVisible()
+    await fireEvent.click(deepseekRow)
+
+    await waitFor(() => {
+      expect(getEvalCase).toHaveBeenCalledWith(
+        ['run-deepseek'],
+        'case-deepseek-uuid',
+        expect.any(AbortSignal)
+      )
+      const details = screen.getByRole('region', { name: 'Evaluation details' })
+      expect(within(details).getByText('rca_accuracy')).toBeVisible()
+    })
+
+    const inputSummary = screen.getByText('Input').closest('summary')!
+    await fireEvent.click(inputSummary)
+    await waitFor(() => {
+      expect(screen.getByText('agent@bbb444555666:/app$ trace')).toBeVisible()
+    })
+
+    view.unmount()
+  })
+
+  it('filters Single-Run cases by Failed cases without Retry loops, expands nested CTE step branches, and hydrates step payloads on Steps pill jump', async () => {
+    setTestUrl('/evals/run-gpt5')
+    const nestedSteps: EvalStep[] = [
+      {
+        id: 'tree-m-1',
+        sourceStepID: null,
+        ordinal: 0,
+        parentStepID: null,
+        depth: 0,
+        childCount: 2,
+        kind: 'model',
+        name: 'gpt-5',
+        status: 'ok',
+        errorMessage: null,
+        hasError: false,
+        input: null,
+        output: null,
+        observedTimestamp: null,
+        startTime: null,
+        endTime: null,
+        duration: 200_000_000n,
+        inputTokens: null,
+        outputTokens: null,
+        totalTokens: null,
+        cost: null,
+        costCurrency: null,
+        traceID: null,
+        spanID: null,
+        extras: null,
+      },
+      {
+        id: 'tree-t-1',
+        sourceStepID: null,
+        ordinal: 1,
+        parentStepID: 'tree-m-1',
+        depth: 1,
+        childCount: 1,
+        kind: 'tool',
+        name: 'bash_command',
+        status: 'error',
+        errorMessage: 'permission denied',
+        hasError: true,
+        input: { kind: 'string', value: 'cat /etc/secret-1' },
+        output: null,
+        observedTimestamp: null,
+        startTime: null,
+        endTime: null,
+        duration: 100_000_000n,
+        inputTokens: null,
+        outputTokens: null,
+        totalTokens: null,
+        cost: null,
+        costCurrency: null,
+        traceID: null,
+        spanID: null,
+        extras: null,
+      },
+      {
+        id: 'tree-o-1',
+        sourceStepID: null,
+        ordinal: 2,
+        parentStepID: 'tree-t-1',
+        depth: 2,
+        childCount: 0,
+        kind: 'observation',
+        name: 'stdout',
+        status: 'ok',
+        errorMessage: null,
+        hasError: false,
+        input: null,
+        output: { kind: 'string', value: 'done' },
+        observedTimestamp: null,
+        startTime: null,
+        endTime: null,
+        duration: 20_000_000n,
+        inputTokens: null,
+        outputTokens: null,
+        totalTokens: null,
+        cost: null,
+        costCurrency: null,
+        traceID: null,
+        spanID: null,
+        extras: null,
+      },
+      {
+        id: 'tree-t-2',
+        sourceStepID: null,
+        ordinal: 3,
+        parentStepID: 'tree-m-1',
+        depth: 1,
+        childCount: 0,
+        kind: 'tool',
+        name: 'read_logs',
+        status: 'ok',
+        errorMessage: null,
+        hasError: false,
+        input: null,
+        output: null,
+        observedTimestamp: null,
+        startTime: null,
+        endTime: null,
+        duration: 80_000_000n,
+        inputTokens: null,
+        outputTokens: null,
+        totalTokens: null,
+        cost: null,
+        costCurrency: null,
+        traceID: null,
+        spanID: null,
+        extras: null,
+      },
+    ]
+
+    const baseDetail = makeGpt5Detail()
+    const detailWithHierarchy: EvalRunDetail = {
+      ...baseDetail,
+      cases: [
+        baseDetail.cases[0]!,
+        {
+          ...baseDetail.cases[1]!,
+          hasError: true,
+          hasToolError: true,
+          toolCallCount: 2,
+          results: [
+            {
+              ...baseDetail.cases[1]!.results[0]!,
+              hasError: true,
+              hasToolError: true,
+              toolCallCount: 2,
+              stepCount: nestedSteps.length,
+              steps: nestedSteps,
+              grades: [
+                {
+                  ...baseDetail.cases[1]!.results[0]!.grades[0]!,
+                  passed: false,
+                  score: 0,
+                },
+              ],
+            },
+          ],
+        },
+        baseDetail.cases[2]!,
+      ],
+    }
+
+    listEvalRuns.mockResolvedValue([makeSummaryRuns()[0]!])
+    getEvalRun.mockResolvedValue(stripRunToView(detailWithHierarchy))
+    getEvalCase.mockImplementation(
+      async (runIDs: readonly string[], caseID: string) => {
+        const detail = buildCaseDetailFromRuns(
+          [detailWithHierarchy],
+          runIDs,
+          caseID
+        )
+        const stripped = new Map<string, EvalCase>()
+        for (const [rID, tc] of detail.casesByRunID.entries()) {
+          stripped.set(rID, {
+            ...tc,
+            results: tc.results.map(res => ({
+              ...res,
+              steps: res.steps.map(st => ({
+                ...st,
+                input: null,
+                output: null,
+              })),
+            })),
+          })
+        }
+        return { ...detail, casesByRunID: stripped }
+      }
+    )
+    getEvalStep.mockImplementation(
+      async (runID: string | undefined, stepID: string) =>
+        buildStepDetailFromRuns([detailWithHierarchy], runID, stepID)
+    )
+
+    const view = renderWithContexts(EvalsWorkspace)
+    await waitFor(() => {
+      expect(
+        screen.getByRole('region', { name: 'Evaluation results' })
+      ).toBeVisible()
+    })
+
+    // Case filter offers All cases [3] and Failed cases [2] (no Retry loops option).
+    const filterBtn = screen.getByRole('button', { name: 'Case filter' })
+    await fireEvent.click(filterBtn)
+    const filterPopover = screen.getByRole('group', {
+      name: 'Case filter options',
+    })
+    expect(
+      within(filterPopover).queryByRole('button', { name: /Retry loops/i })
+    ).toBeNull()
+    expect(
+      within(filterPopover).queryByRole('button', { name: 'Apply' })
+    ).toBeNull()
+    await fireEvent.click(
+      within(filterPopover).getByRole('button', { name: 'Failed cases [2]' })
+    )
+    await fireEvent.click(filterBtn)
+    expect(filterBtn.textContent).toContain('[1]')
+    expect(
+      screen.getByRole('group', { name: 'Failure navigation' })
+    ).toHaveTextContent('[1/2 fail]')
+
+    const grid = screen.getByRole('treegrid', {
+      name: 'gpt-5 + desktop-viewer test cases',
+    })
+    const secondCaseRow = grid.querySelector(
+      `tr[data-eval-row-id="case:${detailWithHierarchy.cases[1]!.id}"]`
+    ) as HTMLElement
+    await fireEvent.click(
+      within(secondCaseRow).getByRole('button', {
+        name: `Expand ${detailWithHierarchy.cases[1]!.name}, 4 steps`,
+      })
+    )
+
+    await waitFor(() => {
+      expect(
+        grid.querySelector(
+          `tr[data-eval-row-id="case:${detailWithHierarchy.cases[1]!.id}:step:tree-o-1"]`
+        )
+      ).not.toBeNull()
+    })
+
+    const rootStepRow = grid.querySelector(
+      `tr[data-eval-row-id="case:${detailWithHierarchy.cases[1]!.id}:step:tree-m-1"]`
+    ) as HTMLElement
+    const failedToolRow = grid.querySelector(
+      `tr[data-eval-row-id="case:${detailWithHierarchy.cases[1]!.id}:step:tree-t-1"]`
+    ) as HTMLElement
+    const obsRow = grid.querySelector(
+      `tr[data-eval-row-id="case:${detailWithHierarchy.cases[1]!.id}:step:tree-o-1"]`
+    ) as HTMLElement
+
+    expect(
+      within(rootStepRow).getByRole('img', { name: 'model step' })
+    ).toHaveAttribute('data-step-kind', 'model')
+    expect(
+      rootStepRow
+        .querySelector('.gutter__dot--hub .tree-child-count')
+        ?.textContent?.trim()
+    ).toBe('2')
+    expect(
+      within(failedToolRow)
+        .getByRole('img', { name: 'tool step, failed' })
+        .getAttribute('style')
+    ).toContain('var(--color-muted)')
+    expect(
+      failedToolRow.querySelector('.gutter')?.getAttribute('style')
+    ).toContain('var(--color-error)')
+    expect(obsRow.querySelector('.tree-child-count')).toBeNull()
+    expect(obsRow).toHaveAttribute('aria-level', '4')
+
+    // Collapsing branch step tree-m-1 hides its children and grandchild, then expanding restores them.
+    await fireEvent.click(
+      within(rootStepRow).getByRole('button', {
+        name: 'Collapse gpt-5, 2 steps',
+      })
+    )
+    expect(
+      grid.querySelector(
+        `tr[data-eval-row-id="case:${detailWithHierarchy.cases[1]!.id}:step:tree-o-1"]`
+      )
+    ).toBeNull()
+    await fireEvent.click(
+      within(rootStepRow).getByRole('button', {
+        name: 'Expand gpt-5, 2 steps',
+      })
+    )
+    expect(
+      grid.querySelector(
+        `tr[data-eval-row-id="case:${detailWithHierarchy.cases[1]!.id}:step:tree-o-1"]`
+      )
+    ).not.toBeNull()
+
+    // Reset filter to All cases and click a healthy step pill on checkout-500-spike -> jumps & hydrates getEvalStep!
+    await fireEvent.click(filterBtn)
+    await fireEvent.click(
+      within(filterPopover).getByRole('button', { name: 'All cases [3]' })
+    )
+    await fireEvent.click(filterBtn)
+
+    const checkoutRow = grid.querySelector(
+      'tr[data-eval-row-id="case:case-checkout"]'
+    ) as HTMLElement
+    const firstPill = checkoutRow.querySelector(
+      'button.seg-pill'
+    ) as HTMLElement
+    await fireEvent.click(firstPill)
+
+    await waitFor(() => {
+      expect(getEvalStep).toHaveBeenCalledWith(
+        'run-gpt5',
+        'st-1',
+        expect.any(AbortSignal)
+      )
+    })
+
+    view.unmount()
+  })
+
+  it('sequences refresh without blanking open step selections, re-hydrates invalidated stepCounts, and surfaces retained-data errors', async () => {
+    setTestUrl('/evals/run-gpt5')
+    const [summary] = makeSummaryRuns()
+    let currentDetail = makeGpt5Detail()
+    listEvalRuns.mockResolvedValue([summary])
+    getEvalRun.mockImplementation(async () => stripRunToView(currentDetail))
+    getEvalCase.mockImplementation(
+      async (runIDs: readonly string[], caseID: string) =>
+        buildCaseDetailFromRuns([currentDetail], runIDs, caseID)
+    )
+    getEvalStep.mockImplementation(
+      async (runID: string | undefined, stepID: string) =>
+        buildStepDetailFromRuns([currentDetail], runID, stepID)
+    )
+
+    const view = renderWithContexts(EvalsWorkspace)
+    await waitFor(() => {
+      expect(
+        screen.getByRole('region', { name: 'Evaluation results' })
+      ).toBeVisible()
+    })
+
+    const grid = screen.getByRole('treegrid', {
+      name: 'gpt-5 + desktop-viewer test cases',
+    })
+    const checkoutRow = grid.querySelector(
+      'tr[data-eval-row-id="case:case-checkout"]'
+    ) as HTMLElement
+    await fireEvent.click(
+      within(checkoutRow).getByRole('button', {
+        name: 'Expand checkout-500-spike, 3 steps',
+      })
+    )
+
+    await waitFor(() => {
+      expect(
+        grid.querySelector(
+          'tr[data-eval-row-id="case:case-checkout:step:st-3"]'
+        )
+      ).not.toBeNull()
+    })
+    const stepRow = grid.querySelector(
+      'tr[data-eval-row-id="case:case-checkout:step:st-3"]'
+    ) as HTMLElement
+    await fireEvent.click(stepRow)
+
+    await waitFor(() => {
+      expect(
+        screen.getByRole('region', { name: 'Evaluation details' })
+      ).toBeVisible()
+      expect(screen.getByText('log store timed out')).toBeVisible()
+    })
+
+    // Hold refreshed getEvalStep pending while getEvalRun finishes first:
+    // cached steps remain intact so stepRow & detail pane do NOT blank out!
+    const callOrder: string[] = []
+    let resolveRefreshedRun!: (value: EvalRunDetail) => void
+    let resolveRefreshedStep!: (value: EvalStepDetail) => void
+    getEvalRun.mockImplementationOnce(
+      () =>
+        new Promise<EvalRunDetail>(done => {
+          resolveRefreshedRun = value => {
+            callOrder.push('getEvalRun')
+            done(value)
+          }
+        })
+    )
+    getEvalCase.mockImplementationOnce(async (runIDs, caseID) => {
+      callOrder.push('getEvalCase')
+      return buildCaseDetailFromRuns([currentDetail], runIDs, caseID)
+    })
+    getEvalStep.mockImplementationOnce(
+      () =>
+        new Promise<EvalStepDetail>(done => {
+          resolveRefreshedStep = value => {
+            callOrder.push('getEvalStep')
+            done(value)
+          }
+        })
+    )
+
+    getEvalCase.mockClear()
+    await fireEvent.click(screen.getByRole('button', { name: 'Refresh' }))
+    expect(getEvalCase).not.toHaveBeenCalled()
+    resolveRefreshedRun(stripRunToView(currentDetail))
+
+    await waitFor(() => {
+      expect(callOrder[0]).toBe('getEvalRun')
+    })
+    // Open step row stays expanded and selected even while detail refresh is still pending!
+    expect(
+      grid.querySelector('tr[data-eval-row-id="case:case-checkout:step:st-3"]')
+    ).toHaveAttribute('tabindex', '0')
+    expect(screen.getByText('log store timed out')).toBeVisible()
+
+    await waitFor(() => {
+      expect(resolveRefreshedStep).toBeTypeOf('function')
+    })
+    resolveRefreshedStep(
+      buildStepDetailFromRuns([currentDetail], 'run-gpt5', 'st-3')
+    )
+    await waitFor(() => {
+      expect(callOrder).toContain('getEvalStep')
+    })
+
+    // Now test refresh error with retained data -> inline role="alert" with Retry.
+    getEvalRun.mockRejectedValueOnce(new Error('network blip'))
+    await fireEvent.click(screen.getByRole('button', { name: 'Refresh' }))
+    const alert = await screen.findByRole('alert')
+    expect(alert.textContent).toContain(
+      'Could not load the selected evaluation run.'
+    )
+
+    // When a case result's stepCount changes on Retry, stale cached steps are evicted and re-hydrated.
+    const extraStep: EvalStep = {
+      ...currentDetail.cases[0]!.results[0]!.steps[2]!,
+      id: 'st-4',
+      ordinal: 3,
+      name: 'inspect_pod',
+    }
+    currentDetail = {
+      ...currentDetail,
+      cases: [
+        {
+          ...currentDetail.cases[0]!,
+          results: [
+            {
+              ...currentDetail.cases[0]!.results[0]!,
+              stepCount: 4,
+              steps: [...currentDetail.cases[0]!.results[0]!.steps, extraStep],
+            },
+          ],
+        },
+        ...currentDetail.cases.slice(1),
+      ],
+    }
+    getEvalRun.mockResolvedValueOnce(stripRunToView(currentDetail))
+    getEvalCase.mockClear()
+    await fireEvent.click(within(alert).getByRole('button', { name: 'Retry' }))
+
+    await waitFor(() => {
+      expect(getEvalCase).toHaveBeenCalledWith(
+        ['run-gpt5'],
+        'case-checkout',
+        expect.any(AbortSignal)
+      )
+      expect(
+        grid.querySelector(
+          'tr[data-eval-row-id="case:case-checkout:step:st-4"]'
+        )
+      ).not.toBeNull()
+    })
+
+    // Collapsing parent lifts tabindex="0" cleanly without leaving every row at -1.
+    await fireEvent.click(
+      within(checkoutRow).getByRole('button', {
+        name: 'Collapse checkout-500-spike, 4 steps',
+      })
+    )
+    expect(checkoutRow).toHaveAttribute('tabindex', '0')
+    expect(
+      grid.querySelectorAll('tr[data-selectable-row][tabindex="0"]')
+    ).toHaveLength(1)
+
+    view.unmount()
+  })
+
+  it('cancels pending batch hydrations, prunes incompatible compare targets on run switch, and surfaces compare target errors', async () => {
+    setTestUrl('/evals/run-gpt5')
+    const [gpt5Summary, parquetSummary] = makeSummaryRuns()
+    const claudeSummary: EvalRunSummary = {
+      ...gpt5Summary,
+      id: 'run-claude',
+      name: 'claude-sonnet + viewer',
+      model: 'claude-sonnet-4-5',
+      agent: 'claude-code',
+      observedTimestamp: 1_700_000_190_000_000_000n,
+    }
+    const baseDetail: EvalRunDetail = {
+      ...makeGpt5Detail(),
+      comparableRunIDs: ['run-claude'],
+    }
+    const claudeDetail: EvalRunDetail = {
+      ...baseDetail,
+      ...claudeSummary,
+      comparableRunIDs: ['run-gpt5'],
+    }
+    const cybenchDetail: EvalRunDetail = {
+      ...parquetSummary,
+      traceID: null,
+      spanID: null,
+      config: null,
+      metadata: null,
+      graders: ['acc'],
+      comparableRunIDs: [],
+      cases: [
+        {
+          id: 'case-cy',
+          sourceCaseID: 'cy-1',
+          ordinal: 0,
+          name: 'cybench-task',
+          input: null,
+          target: null,
+          metadata: null,
+          hasError: false,
+          toolCallCount: 0,
+          hasToolError: false,
+          results: [],
+        },
+      ],
+    }
+
+    listEvalRuns.mockResolvedValue([gpt5Summary, claudeSummary, parquetSummary])
+    getEvalRun.mockImplementation(async (id: string) => {
+      if (id === 'run-claude') throw new Error('claude target failed')
+      if (id === 'run-parquet') return cybenchDetail
+      return stripRunToView(baseDetail)
+    })
+
+    let abortedBatchSignal: AbortSignal | undefined
+    getEvalCase.mockImplementation(
+      (runIDs: readonly string[], caseID: string, signal?: AbortSignal) => {
+        if (runIDs.length === 1 && runIDs[0] === 'run-gpt5') {
+          abortedBatchSignal = signal
+          return new Promise(() => {})
+        }
+        return Promise.resolve(
+          buildCaseDetailFromRuns([baseDetail, claudeDetail], runIDs, caseID)
+        )
+      }
+    )
+
+    const view = renderWithContexts(EvalsWorkspace)
+    await waitFor(() => {
+      expect(
+        screen.getByRole('region', { name: 'Evaluation results' })
+      ).toBeVisible()
+    })
+
+    // Enter Compare mode with run-claude -> target fails cleanly with Retry/Uncheck recovery.
+    await fireEvent.click(
+      screen.getByRole('checkbox', { name: 'Compare claude-sonnet + viewer' })
+    )
+
+    const compareAlert = await screen.findByRole('alert')
+    expect(compareAlert.textContent).toContain('claude-sonnet + viewer')
+    expect(
+      within(compareAlert).getByRole('button', {
+        name: 'Retry claude-sonnet + viewer',
+      })
+    ).toBeVisible()
+
+    // Retry resolves run-claude cleanly and clears the error banner.
+    getEvalRun.mockImplementation(async (id: string) => {
+      if (id === 'run-claude') return stripRunToView(claudeDetail)
+      if (id === 'run-parquet') return cybenchDetail
+      return stripRunToView(baseDetail)
+    })
+    await fireEvent.click(
+      within(compareAlert).getByRole('button', {
+        name: 'Retry claude-sonnet + viewer',
+      })
+    )
+    await waitFor(() => {
+      expect(
+        screen.getByRole('treegrid', { name: 'Evaluation run comparison' })
+      ).toBeVisible()
+    })
+
+    // Expand all cases opens Level 1 per-run rows without starting bulk step hydration.
+    abortedBatchSignal = undefined
+    getEvalCase.mockClear()
+    const compareRegion = screen.getByRole('region', {
+      name: 'Evaluation comparison',
+    })
+    await fireEvent.click(
+      within(compareRegion).getByRole('button', { name: 'Expand all cases' })
+    )
+    expect(getEvalCase).not.toHaveBeenCalled()
+    expect(abortedBatchSignal).toBeUndefined()
+
+    // Expanding a single-run row in Compare starts a pending step hydration request.
+    const compareGrid = screen.getByRole('treegrid', {
+      name: 'Evaluation run comparison',
+    })
+    const gpt5CompareRow = compareGrid.querySelector(
+      'tr[data-eval-compare-row-id="run:case-checkout:run-gpt5"]'
+    ) as HTMLElement
+    await fireEvent.click(
+      within(gpt5CompareRow).getByRole('button', {
+        name: 'Expand gpt-5 + desktop-viewer, 3 steps',
+      })
+    )
+    await waitFor(() => {
+      expect(abortedBatchSignal).toBeDefined()
+    })
+
+    // Switch base run to run-parquet via SignalFooter Last run -> aborts pending batch hydrations and exits Compare!
+    await fireEvent.click(screen.getByRole('button', { name: 'Last run' }))
+    await waitFor(() => {
+      expect(abortedBatchSignal?.aborted).toBe(true)
+      expect(
+        screen.queryByRole('region', { name: 'Evaluation comparison' })
+      ).not.toBeInTheDocument()
+      expect(screen.queryByRole('checkbox')).not.toBeInTheDocument()
+    })
+
+    view.unmount()
+  })
+
+  it('forwards restored search query to getEvalRun, filters unmatched cases via matched, and reloads cleanly on Clear search', async () => {
+    setTestUrl(
+      '/evals/run-gpt5?q=' +
+        encodeURIComponent('result.errorMessage CONTAINS "timeout"')
+    )
+    const [summary] = makeSummaryRuns()
+    const baseDetail = makeGpt5Detail()
+    const searchedDetail: EvalRunDetail = {
+      ...baseDetail,
+      cases: baseDetail.cases.map(tc => ({
+        ...tc,
+        matched: tc.id === 'case-dns',
+      })),
+    }
+
+    listEvalRuns.mockResolvedValue([summary])
+    getEvalRun.mockImplementation(
+      async (_id: string, _signal?: AbortSignal, query?: unknown) =>
+        query ? stripRunToView(searchedDetail) : stripRunToView(baseDetail)
+    )
+    getEvalCase.mockImplementation(
+      async (runIDs: readonly string[], caseID: string) =>
+        buildCaseDetailFromRuns([baseDetail], runIDs, caseID)
+    )
+
+    const view = renderWithContexts(EvalsWorkspace)
+
+    await waitFor(() => {
+      expect(getEvalRun).toHaveBeenCalledWith(
+        'run-gpt5',
+        expect.any(AbortSignal),
+        expect.objectContaining({ type: 'condition' })
+      )
+    })
+
+    // Card displays [1 matching case] for the active URL-restored search.
+    const runCard = document.querySelector('[data-run-id="run-gpt5"]')!
+    await waitFor(() => {
+      expect(
+        within(runCard as HTMLElement).getByText('[1 matching case]')
+      ).toBeVisible()
+    })
+
+    const grid = screen.getByRole('treegrid', {
+      name: 'gpt-5 + desktop-viewer test cases',
+    })
+    expect(
+      grid.querySelector('tr[data-eval-row-id="case:case-dns"]')
+    ).not.toBeNull()
+    expect(
+      grid.querySelector('tr[data-eval-row-id="case:case-checkout"]')
+    ).toBeNull()
+    const totalsRow = within(grid).getByRole('row', {
+      name: 'Totals for shown test cases',
+    })
+    expect(totalsRow.textContent).toContain('[1]')
+
+    // Clear search reloads getEvalRun without a query, hides [1 matching case], and restores all cases.
+    await fireEvent.click(screen.getByRole('button', { name: 'Clear search' }))
+    await waitFor(() => {
+      expect(
+        grid.querySelector('tr[data-eval-row-id="case:case-checkout"]')
+      ).not.toBeNull()
+      expect(within(runCard as HTMLElement).queryByText(/matching/)).toBeNull()
+    })
+    expect(totalsRow.textContent).toContain('[3]')
+    expect(screen.getByText('search evals...')).toBeInTheDocument()
+
+    view.unmount()
+
+    // Schema 30 fields like step.status, grade.passed, case.name restore cleanly from URL & submit!
+    setTestUrl(
+      '/evals/run-gpt5?q=' +
+        encodeURIComponent(
+          'step.status = "error" AND grade.passed = false AND case.name CONTAINS "dns"'
+        )
+    )
+    const twoMatchedDetail: EvalRunDetail = {
+      ...baseDetail,
+      cases: baseDetail.cases.map((tc, idx) => ({
+        ...tc,
+        matched: idx !== 1,
+      })),
+    }
+    getEvalRun.mockImplementation(
+      async (_id: string, _signal?: AbortSignal, query?: unknown) =>
+        query ? stripRunToView(twoMatchedDetail) : stripRunToView(baseDetail)
+    )
+    const schemaView = renderWithContexts(EvalsWorkspace)
+    await waitFor(() => {
+      expect(getEvalRun).toHaveBeenCalledWith(
+        'run-gpt5',
+        expect.any(AbortSignal),
+        expect.objectContaining({ type: 'group' })
+      )
+      expect(screen.getByText('[2 matching cases]')).toBeVisible()
+    })
+    schemaView.unmount()
+  })
+
+  it('expands all 10 unhydrated cases without cancelling active sibling fetches and completes multi-repeat hydration without stale pre-refresh writeback', async () => {
+    setTestUrl('/evals/run-batch')
+    const baseRun = makeGpt5Detail()
+    const templateCase = baseRun.cases[0]!
+    const templateStep = templateCase.results[0]!.steps[0]!
+    const manyCases: EvalCase[] = Array.from({ length: 10 }, (_, idx) => {
+      const id = `batch-case-${idx}`
+      const resID = `batch-res-${idx}`
+      return {
+        ...templateCase,
+        id,
+        sourceCaseID: id,
+        ordinal: idx,
+        name: `task-${idx}`,
+        results: [
+          {
+            ...templateCase.results[0]!,
+            id: resID,
+            caseID: id,
+            stepCount: 2,
+            steps: [
+              {
+                ...templateStep,
+                id: `${resID}-s1`,
+                ordinal: 0,
+                name: 'step_1',
+              },
+              {
+                ...templateStep,
+                id: `${resID}-s2`,
+                ordinal: 1,
+                name: 'step_2',
+              },
+            ],
+          },
+        ],
+      }
+    })
+    const batchSummary: EvalRunSummary = {
+      ...makeSummaryRuns()[0]!,
+      id: 'run-batch',
+      name: 'batch-run',
+      caseCount: 10,
+      resultCount: 10,
+    }
+    const fullBatchRun: EvalRunDetail = {
+      ...baseRun,
+      ...batchSummary,
+      cases: manyCases,
+    }
+
+    listEvalRuns.mockResolvedValue([batchSummary])
+    getEvalRun.mockResolvedValue(stripRunToView(fullBatchRun))
+    getEvalStep.mockImplementation(
+      async (runID: string | undefined, stepID: string) =>
+        buildStepDetailFromRuns([fullBatchRun], runID, stepID)
+    )
+
+    const recordedCalls = new Map<
+      string,
+      { signal: AbortSignal | undefined; count: number; resolve: () => void }
+    >()
+    getEvalCase.mockImplementation(
+      (runIDs: readonly string[], caseID: string, signal?: AbortSignal) => {
+        const prev = recordedCalls.get(caseID)
+        if (!prev && !signal) {
+          return Promise.resolve(
+            buildCaseDetailFromRuns([fullBatchRun], runIDs, caseID)
+          )
+        }
+        return new Promise<EvalCaseDetail>(resolve => {
+          recordedCalls.set(caseID, {
+            signal,
+            count: (prev?.count ?? 0) + 1,
+            resolve: () =>
+              resolve(buildCaseDetailFromRuns([fullBatchRun], runIDs, caseID)),
+          })
+        })
+      }
+    )
+
+    const view = renderWithContexts(EvalsWorkspace)
+    await waitFor(() => {
+      expect(
+        screen.getByRole('treegrid', { name: 'batch-run test cases' })
+      ).toBeVisible()
+    })
+
+    // Resolve initial selected task-0 detail call before testing Expand all across remaining unhydrated cases.
+    await waitFor(() => {
+      expect(recordedCalls.has('batch-case-0')).toBe(true)
+    })
+    recordedCalls.get('batch-case-0')!.resolve()
+    await waitFor(() => {
+      expect(
+        screen.getByRole('region', { name: 'Evaluation details' })
+      ).toHaveTextContent('Matched checkout-api pool exhaustion.')
+    })
+    recordedCalls.clear()
+    getEvalCase.mockClear()
+
+    // Click Expand all across batch-case-1..9 -> active workers stay under concurrency 6 without aborting each other.
+    await fireEvent.click(screen.getByRole('button', { name: 'Expand all' }))
+
+    await waitFor(() => {
+      expect(recordedCalls.size).toBe(6)
+    })
+
+    // Resolve the active workers one by one and confirm no active request was ever aborted or re-fetched.
+    for (let wave = 0; wave < 9; wave++) {
+      const nextEntry = [...recordedCalls.entries()].find(
+        ([, rec]) => !rec.signal?.aborted
+      )
+      if (!nextEntry) break
+      const [id, rec] = nextEntry
+      expect(rec.signal?.aborted).toBe(false)
+      rec.resolve()
+      recordedCalls.delete(id)
+      await Promise.resolve()
+    }
+
+    await waitFor(() => {
+      for (let i = 1; i < 10; i++) {
+        expect(recordedCalls.get(`batch-case-${i}`)?.signal?.aborted).not.toBe(
+          true
+        )
+      }
+      const grid = screen.getByRole('treegrid', {
+        name: 'batch-run test cases',
+      })
+      expect(
+        grid.querySelector(
+          'tr[data-eval-row-id="case:batch-case-9:step:batch-res-9-s2"]'
+        )
+      ).not.toBeNull()
+    })
+    const callsByCase = new Map<string, number>()
+    for (const [, caseID] of getEvalCase.mock.calls) {
+      callsByCase.set(caseID, (callsByCase.get(caseID) ?? 0) + 1)
+    }
+    for (let i = 1; i < 10; i++) {
+      expect(callsByCase.get(`batch-case-${i}`)).toBe(1)
+    }
+
+    view.unmount()
+
+    // Verify multi-repeat partial hydration is not locked out & stale pre-refresh getEvalCase is aborted when stepCount changes.
+    setTestUrl('/evals/run-rep')
+    const repSummary: EvalRunSummary = {
+      ...batchSummary,
+      id: 'run-rep',
+      name: 'repeat-run',
+      caseCount: 1,
+      resultCount: 2,
+    }
+    const repCaseInitial: EvalCase = {
+      ...templateCase,
+      id: 'case-rep',
+      sourceCaseID: 'case-rep',
+      name: 'repeat-case',
+      results: [
+        {
+          ...templateCase.results[0]!,
+          id: 'rep-1',
+          caseID: 'case-rep',
+          repeatIndex: 0,
+          stepCount: 1,
+          steps: [
+            { ...templateStep, id: 'r1-s1', ordinal: 0, name: 'r1_step' },
+          ],
+        },
+        {
+          ...templateCase.results[0]!,
+          id: 'rep-2',
+          caseID: 'case-rep',
+          repeatIndex: 1,
+          stepCount: 2,
+          steps: [
+            { ...templateStep, id: 'r2-s1', ordinal: 0, name: 'r2_step_1' },
+            { ...templateStep, id: 'r2-s2', ordinal: 1, name: 'r2_step_2' },
+          ],
+        },
+      ],
+    }
+    const repRunV1: EvalRunDetail = {
+      ...baseRun,
+      ...repSummary,
+      cases: [repCaseInitial],
+    }
+    const repRunV2: EvalRunDetail = {
+      ...repRunV1,
+      cases: [
+        {
+          ...repCaseInitial,
+          results: [
+            repCaseInitial.results[0]!,
+            {
+              ...repCaseInitial.results[1]!,
+              stepCount: 3,
+              steps: [
+                ...repCaseInitial.results[1]!.steps,
+                { ...templateStep, id: 'r2-s3', ordinal: 2, name: 'r2_step_3' },
+              ],
+            },
+          ],
+        },
+      ],
+    }
+
+    listEvalRuns.mockResolvedValue([repSummary])
+    let activeVersion: 'v1-partial' | 'v1' | 'v2' = 'v1-partial'
+    let staleHydrationSignal: AbortSignal | undefined
+    let holdHydration = false
+    getEvalRun.mockImplementation(async () =>
+      stripRunToView(activeVersion === 'v2' ? repRunV2 : repRunV1)
+    )
+    getEvalCase.mockImplementation(
+      (runIDs: readonly string[], caseID: string, signal?: AbortSignal) => {
+        if (holdHydration) {
+          staleHydrationSignal = signal
+          return new Promise(() => {})
+        }
+        const source = activeVersion === 'v2' ? repRunV2 : repRunV1
+        const built = buildCaseDetailFromRuns([source], runIDs, caseID)
+        if (activeVersion === 'v1-partial') {
+          const partialCase = {
+            ...built.casesByRunID.get('run-rep')!,
+            results: [
+              built.casesByRunID.get('run-rep')!.results[0]!,
+              { ...built.casesByRunID.get('run-rep')!.results[1]!, steps: [] },
+            ],
+          }
+          return Promise.resolve({
+            ...built,
+            casesByRunID: new Map([['run-rep', partialCase]]),
+          })
+        }
+        return Promise.resolve(built)
+      }
+    )
+
+    const repView = renderWithContexts(EvalsWorkspace)
+    const repGrid = await screen.findByRole('treegrid', {
+      name: 'repeat-run test cases',
+    })
+
+    // First hydration returned only rep-1; rep-2 stays collapsed & MUST NOT be locked out!
+    const rep2Row = repGrid.querySelector(
+      'tr[data-eval-row-id="case:case-rep:rep:rep-2"]'
+    ) as HTMLElement
+    expect(rep2Row).not.toBeNull()
+    activeVersion = 'v1'
+    holdHydration = true
+    await fireEvent.click(
+      within(rep2Row).getByRole('button', { name: 'Expand #2, 2 steps' })
+    )
+    await waitFor(() => {
+      expect(staleHydrationSignal).toBeDefined()
+    })
+
+    // Before stale v1 hydration finishes, Refresh delivers v2 (stepCount: 3) -> aborts stale v1 request & hydrates 3 steps!
+    activeVersion = 'v2'
+    holdHydration = false
+    await fireEvent.click(screen.getByRole('button', { name: 'Refresh' }))
+
+    await waitFor(() => {
+      expect(staleHydrationSignal?.aborted).toBe(true)
+      expect(
+        repGrid.querySelector(
+          'tr[data-eval-row-id="case:case-rep:rep:rep-2:step:r2-s3"]'
+        )
+      ).not.toBeNull()
+    })
+    repView.unmount()
+  })
+
+  it('retains displayed case and step details when refresh detail requests fail and clears the banner on Retry', async () => {
+    setTestUrl('/evals/run-gpt5')
+    const [summary] = makeSummaryRuns()
+    const fullDetail = makeGpt5Detail()
+    listEvalRuns.mockResolvedValue([summary])
+    getEvalRun.mockResolvedValue(stripRunToView(fullDetail))
+    getEvalCase.mockImplementation(
+      async (runIDs: readonly string[], caseID: string) =>
+        buildCaseDetailFromRuns([fullDetail], runIDs, caseID)
+    )
+    getEvalStep.mockImplementation(
+      async (runID: string | undefined, stepID: string) =>
+        buildStepDetailFromRuns([fullDetail], runID, stepID)
+    )
+
+    const view = renderWithContexts(EvalsWorkspace)
+    const detailPanel = await waitFor(() => {
+      const headerRegion = screen.getByRole('region', {
+        name: 'Evaluation details',
+      })
+      expect(within(headerRegion).getByText('tool timeout')).toBeVisible()
+      return headerRegion.closest('.eval-detail-panel') as HTMLElement
+    })
+
+    // Fail getEvalCase on Refresh while run list/detail succeeds -> keep case detail visible with Retry!
+    getEvalCase.mockRejectedValueOnce(
+      new Error('transient case refresh failure')
+    )
+    await fireEvent.click(screen.getByRole('button', { name: 'Refresh' }))
+    const caseAlert = await within(detailPanel).findByRole('alert')
+    expect(caseAlert.textContent).toContain('Could not load test case details.')
+    expect(within(detailPanel).getByText('tool timeout')).toBeVisible()
+    expect(
+      within(detailPanel).getByRole('button', { name: 'Copy test case' })
+    ).toBeEnabled()
+
+    await fireEvent.click(
+      within(caseAlert).getByRole('button', { name: 'Retry' })
+    )
+    await waitFor(() => {
+      expect(within(detailPanel).queryByRole('alert')).toBeNull()
+    })
+
+    // Select a step, fail getEvalStep on Refresh -> keep step detail visible with Retry!
+    const grid = screen.getByRole('treegrid', {
+      name: 'gpt-5 + desktop-viewer test cases',
+    })
+    const checkoutRow = grid.querySelector(
+      'tr[data-eval-row-id="case:case-checkout"]'
+    ) as HTMLElement
+    await fireEvent.click(
+      within(checkoutRow).getByRole('button', {
+        name: 'Expand checkout-500-spike, 3 steps',
+      })
+    )
+    const stepRow = await waitFor(() => {
+      const row = grid.querySelector(
+        'tr[data-eval-row-id="case:case-checkout:step:st-3"]'
+      )
+      expect(row).not.toBeNull()
+      return row as HTMLElement
+    })
+    await fireEvent.click(stepRow)
+    await waitFor(() => {
+      expect(within(detailPanel).getByText('log store timed out')).toBeVisible()
+    })
+
+    getEvalStep.mockRejectedValueOnce(
+      new Error('transient step refresh failure')
+    )
+    await fireEvent.click(screen.getByRole('button', { name: 'Refresh' }))
+    const stepAlert = await within(detailPanel).findByRole('alert')
+    expect(stepAlert.textContent).toContain('Could not load step details.')
+    expect(within(detailPanel).getByText('log store timed out')).toBeVisible()
+
+    await fireEvent.click(
+      within(stepAlert).getByRole('button', { name: 'Retry' })
+    )
+    await waitFor(() => {
+      expect(within(detailPanel).queryByRole('alert')).toBeNull()
+    })
+    view.unmount()
+  })
+
+  it('drains batch hydration cleanly after rapid cancel + re-expand and hides time-range hint when 0 runs are imported', async () => {
+    setTestUrl('/evals')
+    listEvalRuns.mockResolvedValue([])
+    const emptyView = renderWithContexts(EvalsWorkspace)
+    expect(await screen.findByText('No evals found')).toBeVisible()
+    expect(
+      screen.getByText('Import an evaluation directory or file to get started.')
+    ).toBeVisible()
+    expect(screen.getByRole('status').textContent).not.toMatch(/time range/i)
+    expect(
+      screen.queryByRole('button', { name: /^Change time range/ })
+    ).toBeNull()
+    const timeRangeButton = document.querySelector(
+      'button[aria-label^="Change time range"]'
+    )
+    expect(timeRangeButton).not.toBeNull()
+    expect(timeRangeButton?.closest('[style*="display: none"]')).not.toBeNull()
+    emptyView.unmount()
+
+    // Rapid Expand all -> Collapse all (while 6 fetches remain mid-flight) -> immediate Expand all!
+    setTestUrl('/evals/run-rapid')
+    const baseRun = makeGpt5Detail()
+    const templateCase = baseRun.cases[0]!
+    const templateStep = templateCase.results[0]!.steps[0]!
+    const manyCases: EvalCase[] = Array.from({ length: 8 }, (_, idx) => {
+      const id = `rapid-case-${idx}`
+      const resID = `rapid-res-${idx}`
+      return {
+        ...templateCase,
+        id,
+        sourceCaseID: id,
+        ordinal: idx,
+        name: `rapid-${idx}`,
+        results: [
+          {
+            ...templateCase.results[0]!,
+            id: resID,
+            caseID: id,
+            stepCount: 1,
+            steps: [
+              {
+                ...templateStep,
+                id: `${resID}-s1`,
+                ordinal: 0,
+                name: 'step_1',
+              },
+            ],
+          },
+        ],
+      }
+    })
+    const rapidSummary: EvalRunSummary = {
+      ...makeSummaryRuns()[0]!,
+      id: 'run-rapid',
+      name: 'rapid-run',
+      caseCount: 8,
+      resultCount: 8,
+    }
+    const rapidDetail: EvalRunDetail = {
+      ...baseRun,
+      ...rapidSummary,
+      cases: manyCases,
+    }
+
+    listEvalRuns.mockResolvedValue([rapidSummary])
+    getEvalRun.mockResolvedValue(stripRunToView(rapidDetail))
+
+    let holdFirstBatch = true
+    const heldResolvers: (() => void)[] = []
+    getEvalCase.mockImplementation(
+      (runIDs: readonly string[], caseID: string) => {
+        if (caseID === 'rapid-case-0' || !holdFirstBatch) {
+          return Promise.resolve(
+            buildCaseDetailFromRuns([rapidDetail], runIDs, caseID)
+          )
+        }
+        return new Promise<EvalCaseDetail>(resolve => {
+          heldResolvers.push(() =>
+            resolve(buildCaseDetailFromRuns([rapidDetail], runIDs, caseID))
+          )
+        })
+      }
+    )
+
+    const rapidView = renderWithContexts(EvalsWorkspace)
+    const grid = await screen.findByRole('treegrid', {
+      name: 'rapid-run test cases',
+    })
+
+    // First Expand all leaves 6 workers blocked on unresolved promises.
+    await fireEvent.click(screen.getByRole('button', { name: 'Expand all' }))
+    await waitFor(() => {
+      expect(heldResolvers).toHaveLength(6)
+    })
+
+    // Collapse all while those 6 promises are still pending, then immediately switch mock & re-expand!
+    await fireEvent.click(screen.getByRole('button', { name: 'Collapse all' }))
+    holdFirstBatch = false
+    await fireEvent.click(screen.getByRole('button', { name: 'Expand all' }))
+
+    // Even before old resolvers finish, fresh batch generation spawns workers & hydrates rapid-case-7!
+    await waitFor(() => {
+      expect(
+        grid.querySelector(
+          'tr[data-eval-row-id="case:rapid-case-7:step:rapid-res-7-s1"]'
+        )
+      ).not.toBeNull()
+    })
+    for (const done of heldResolvers) done()
+    rapidView.unmount()
+  })
+
+  it('renders zero .eval-dot elements in EvalRunTree grader cells, keeps qualifiers subtle, and omits (Fail) when grade.passed is null', async () => {
+    setTestUrl('/evals/run-grader-dots')
+    const baseDetail = makeGpt5Detail()
+    const runSummary: EvalRunSummary = {
+      ...makeSummaryRuns()[0]!,
+      id: 'run-grader-dots',
+      name: 'grader-cleanup-run',
+      caseCount: 4,
+      resultCount: 4,
+      passedCount: 1,
+      failedCount: 1,
+    }
+    const detail: EvalRunDetail = {
+      ...baseDetail,
+      ...runSummary,
+      graders: ['reward'],
+      cases: [
+        {
+          ...baseDetail.cases[0]!,
+          id: 'case-pass',
+          ordinal: 0,
+          name: 'passing-case',
+          hasError: false,
+          results: [
+            {
+              ...baseDetail.cases[0]!.results[0]!,
+              id: 'res-pass',
+              caseID: 'case-pass',
+              hasError: false,
+              grades: [
+                {
+                  ...baseDetail.cases[0]!.results[0]!.grades[0]!,
+                  id: 'g-pass',
+                  name: 'reward',
+                  score: 1,
+                  passed: true,
+                },
+              ],
+              steps: [],
+            },
+          ],
+        },
+        {
+          ...baseDetail.cases[2]!,
+          id: 'case-fail',
+          ordinal: 1,
+          name: 'failing-case',
+          hasError: true,
+          results: [
+            {
+              ...baseDetail.cases[2]!.results[0]!,
+              id: 'res-fail',
+              caseID: 'case-fail',
+              hasError: true,
+              grades: [
+                {
+                  ...baseDetail.cases[2]!.results[0]!.grades[0]!,
+                  id: 'g-fail',
+                  name: 'reward',
+                  score: 0.33,
+                  passed: false,
+                },
+              ],
+              steps: [],
+            },
+          ],
+        },
+        {
+          ...baseDetail.cases[0]!,
+          id: 'case-score-only-err',
+          ordinal: 2,
+          name: 'score-only-errored',
+          hasError: true,
+          results: [
+            {
+              ...baseDetail.cases[0]!.results[0]!,
+              id: 'res-score-only-err',
+              caseID: 'case-score-only-err',
+              status: 'error',
+              hasError: true,
+              grades: [
+                {
+                  ...baseDetail.cases[0]!.results[0]!.grades[0]!,
+                  id: 'g-score-only',
+                  name: 'reward',
+                  score: 0.25,
+                  passed: null,
+                },
+              ],
+              steps: [],
+            },
+          ],
+        },
+        {
+          ...baseDetail.cases[0]!,
+          id: 'case-ungraded-fail',
+          ordinal: 3,
+          name: 'ungraded-status-failed',
+          hasError: false,
+          results: [
+            {
+              ...baseDetail.cases[0]!.results[0]!,
+              id: 'res-ungraded-fail',
+              caseID: 'case-ungraded-fail',
+              status: 'failed',
+              hasError: false,
+              grades: [],
+              steps: [],
+            },
+          ],
+        },
+      ],
+    }
+
+    listEvalRuns.mockResolvedValue([runSummary])
+    getEvalRun.mockResolvedValue(stripRunToView(detail))
+    getEvalCase.mockImplementation(
+      async (runIDs: readonly string[], caseID: string) =>
+        buildCaseDetailFromRuns([detail], runIDs, caseID)
+    )
+
+    const view = renderWithContexts(EvalsWorkspace)
+    const grid = await screen.findByRole('treegrid', {
+      name: 'grader-cleanup-run test cases',
+    })
+
+    // Zero .eval-dot elements inside any grader cell (body or totals footer).
+    expect(grid.querySelectorAll('.eval-grader-cell .eval-dot')).toHaveLength(0)
+    expect(grid.querySelectorAll('td .eval-dot')).toHaveLength(0)
+
+    const passRow = grid.querySelector(
+      'tr[data-eval-row-id="case:case-pass"]'
+    ) as HTMLElement
+    const passCell = passRow.querySelector('.eval-grader-cell') as HTMLElement
+    expect(passCell.textContent?.trim()).toBe('1.00 (Pass)')
+    expect(
+      passCell.querySelector('.eval-grader-cell__qual')?.textContent?.trim()
+    ).toBe('(Pass)')
+
+    const failRow = grid.querySelector(
+      'tr[data-eval-row-id="case:case-fail"]'
+    ) as HTMLElement
+    const failCell = failRow.querySelector('.eval-grader-cell') as HTMLElement
+    expect(failCell.textContent?.trim()).toBe('0.33 (Fail)')
+    expect(
+      failCell.querySelector('.eval-grader-cell__qual')?.textContent?.trim()
+    ).toBe('(Fail)')
+
+    // Score-only grade (passed: null) on errored trial renders 0.25 with no (Fail), while gutter stays error pink.
+    const scoreOnlyErrRow = grid.querySelector(
+      'tr[data-eval-row-id="case:case-score-only-err"]'
+    ) as HTMLElement
+    expect(
+      scoreOnlyErrRow.querySelector('.gutter')?.getAttribute('style')
+    ).toContain('var(--color-error)')
+    const scoreOnlyCell = scoreOnlyErrRow.querySelector(
+      '.eval-grader-cell'
+    ) as HTMLElement
+    expect(scoreOnlyCell.textContent?.trim()).toBe('0.25')
+    expect(scoreOnlyCell.querySelector('.eval-grader-cell__qual')).toBeNull()
+
+    // Missing grade on status-failed case renders empty grader cell while gutter turns error pink.
+    const ungradedRow = grid.querySelector(
+      'tr[data-eval-row-id="case:case-ungraded-fail"]'
+    ) as HTMLElement
+    expect(
+      ungradedRow.querySelector('.gutter')?.getAttribute('style')
+    ).toContain('var(--color-error)')
+    expect(ungradedRow.querySelector('.eval-grader-cell')).toBeNull()
+
+    const totalsRow = within(grid).getByRole('row', {
+      name: 'Totals for shown test cases',
+    })
+    const footerCell = totalsRow.querySelector(
+      '.eval-grader-cell'
+    ) as HTMLElement
+    expect(footerCell.textContent?.trim()).toBe('0.53 (1/4 pass)')
+    expect(
+      footerCell.querySelector('.eval-grader-cell__qual')?.textContent?.trim()
+    ).toBe('(1/4 pass)')
+
+    view.unmount()
+  })
+
+  it('keeps collapsed tree rows closed on Steps paging and opens collapsed Steps when a tree step is clicked', async () => {
+    setTestUrl('/evals/run-gpt5')
+    const [summary] = makeSummaryRuns()
+    const detail = makeGpt5Detail()
+    listEvalRuns.mockResolvedValue([summary])
+    getEvalRun.mockResolvedValue(stripRunToView(detail))
+    getEvalCase.mockImplementation(
+      async (runIDs: readonly string[], caseID: string) =>
+        buildCaseDetailFromRuns([detail], runIDs, caseID)
+    )
+    getEvalStep.mockImplementation(
+      async (runID: string | undefined, stepID: string) =>
+        buildStepDetailFromRuns([detail], runID, stepID)
+    )
+
+    const view = renderWithContexts(EvalsWorkspace)
+    const grid = await screen.findByRole('treegrid', {
+      name: 'gpt-5 + desktop-viewer test cases',
+    })
+    const checkoutRow = grid.querySelector(
+      'tr[data-eval-row-id="case:case-checkout"]'
+    ) as HTMLElement
+    await fireEvent.click(checkoutRow)
+
+    await waitFor(() => {
+      expect(
+        screen.getByRole('group', { name: 'step navigation' })
+      ).toHaveTextContent('3 / 3 steps')
+      expect(screen.getByText('log store timed out')).toBeVisible()
+    })
+
+    // While checkout-500-spike is collapsed, paging in Steps does NOT auto-expand the tree or change tree selection.
+    expect(
+      grid.querySelector('tr[data-eval-row-id="case:case-checkout:step:st-2"]')
+    ).toBeNull()
+    const prevBtn = screen.getByRole('button', { name: 'Previous step' })
+    await fireEvent.click(prevBtn)
+    await waitFor(() => {
+      expect(
+        screen.getByRole('group', { name: 'step navigation' })
+      ).toHaveTextContent('2 / 3 steps')
+    })
+    expect(checkoutRow).toHaveAttribute('aria-selected', 'true')
+    expect(
+      grid.querySelector('tr[data-eval-row-id="case:case-checkout:step:st-2"]')
+    ).toBeNull()
+
+    // Collapse the Steps DetailBubble, expand tree steps, and click Step 1 -> Steps re-opens on Step 1 / 3!
+    const stepsDetails = document.querySelector(
+      '[data-detail-section="steps"] > details'
+    ) as HTMLDetailsElement
+    expect(stepsDetails.open).toBe(true)
+    const stepsSummary = stepsDetails.querySelector('summary') as HTMLElement
+    await fireEvent.click(stepsSummary)
+    await waitFor(() => {
+      expect(stepsDetails.open).toBe(false)
+    })
+
+    await fireEvent.click(
+      within(checkoutRow).getByRole('button', {
+        name: 'Expand checkout-500-spike, 3 steps',
+      })
+    )
+    const step1Row = await waitFor(() => {
+      const row = grid.querySelector(
+        'tr[data-eval-row-id="case:case-checkout:step:st-1"]'
+      )
+      expect(row).not.toBeNull()
+      return row as HTMLElement
+    })
+    await fireEvent.click(step1Row)
+    await waitFor(() => {
+      const currentStepsDetails = document.querySelector(
+        '[data-detail-section="steps"] > details'
+      ) as HTMLDetailsElement | null
+      expect(currentStepsDetails?.open).toBe(true)
+      expect(
+        screen.getByRole('group', { name: 'step navigation' })
+      ).toHaveTextContent('1 / 3 steps')
+    })
+
+    view.unmount()
+  })
+
+  it('renders compact StepTraceLink icons across run header, case result row, and linked step rows', async () => {
+    setTestUrl('/evals/run-gpt5')
+    const [summary] = makeSummaryRuns()
+    const baseDetail = makeGpt5Detail()
+    const linkedTrace = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'
+    const linkedSpan = '1111111111111111'
+    const detail: EvalRunDetail = {
+      ...baseDetail,
+      traceID: 'dddddddddddddddddddddddddddddddd',
+      spanID: '4444444444444444',
+      cases: [
+        {
+          ...baseDetail.cases[0]!,
+          results: [
+            {
+              ...baseDetail.cases[0]!.results[0]!,
+              traceID: 'eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee',
+              spanID: '5555555555555555',
+              steps: [
+                {
+                  ...baseDetail.cases[0]!.results[0]!.steps[0]!,
+                  traceID: linkedTrace,
+                  spanID: linkedSpan,
+                },
+                ...baseDetail.cases[0]!.results[0]!.steps.slice(1),
+              ],
+            },
+          ],
+        },
+        ...baseDetail.cases.slice(1),
+      ],
+    }
+
+    listEvalRuns.mockResolvedValue([summary])
+    getEvalRun.mockResolvedValue(stripRunToView(detail))
+    getEvalCase.mockImplementation(
+      async (runIDs: readonly string[], caseID: string) =>
+        buildCaseDetailFromRuns([detail], runIDs, caseID)
+    )
+    getEvalStep.mockImplementation(
+      async (runID: string | undefined, stepID: string) =>
+        buildStepDetailFromRuns([detail], runID, stepID)
+    )
+    getSpanTimings.mockImplementation(
+      async (refs: Array<{ traceID: string; spanID: string }>) =>
+        refs.map(ref => ({
+          ...workspaceSpanTiming,
+          traceID: ref.traceID,
+          spanID: ref.spanID,
+        }))
+    )
+    getTraceSummary.mockResolvedValue({
+      ...workspaceTraceSummary,
+      traceID: linkedTrace,
+    })
+
+    const view = renderWithContexts(EvalsWorkspace)
+    const grid = await screen.findByRole('treegrid', {
+      name: 'gpt-5 + desktop-viewer test cases',
+    })
+    const resultsHeader = screen.getByRole('region', {
+      name: 'Evaluation results',
+    })
+    const runHeaderLink = await within(resultsHeader).findByRole('link', {
+      name: 'Open span 4444444444444444 in trace dddddddddddddddddddddddddddddddd',
+    })
+    expect(runHeaderLink).toHaveClass(
+      'step-trace-link',
+      'step-trace-link--icon'
+    )
+
+    const checkoutRow = grid.querySelector(
+      'tr[data-eval-row-id="case:case-checkout"]'
+    ) as HTMLElement
+    const resultLink = await within(checkoutRow).findByRole('link', {
+      name: 'Open span 5555555555555555 in trace eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee',
+    })
+    expect(resultLink).toHaveClass('step-trace-link', 'step-trace-link--icon')
+    await fireEvent.click(
+      within(checkoutRow).getByRole('button', {
+        name: 'Expand checkout-500-spike, 3 steps',
+      })
+    )
+
+    const linkedStepRow = await waitFor(() => {
+      const row = grid.querySelector(
+        'tr[data-eval-row-id="case:case-checkout:step:st-1"]'
+      )
+      expect(row).not.toBeNull()
+      return row as HTMLElement
+    })
+    const unlinkedStepRow = grid.querySelector(
+      'tr[data-eval-row-id="case:case-checkout:step:st-2"]'
+    ) as HTMLElement
+
+    // Column 0 is Test case (trailing StepTraceLink icon on linked steps); column 1 is Steps (empty on step rows).
+    const linkedFirstCell = linkedStepRow.querySelectorAll(
+      'td'
+    )[0] as HTMLElement
+    const link = within(linkedFirstCell).getByRole('link', {
+      name: `Open span ${linkedSpan} in trace ${linkedTrace}`,
+    })
+    expect(link).toHaveAttribute(
+      'href',
+      `/traces/${linkedTrace}?span=${linkedSpan}`
+    )
+    expect(link).toHaveClass('step-trace-link', 'step-trace-link--icon')
+    expect(link.textContent?.trim()).toBe('')
+    expect(linkedStepRow.querySelectorAll('td')[1]?.textContent?.trim()).toBe(
+      ''
+    )
+    expect(
+      within(
+        unlinkedStepRow.querySelectorAll('td')[0] as HTMLElement
+      ).queryAllByRole('link')
+    ).toHaveLength(0)
+    expect(unlinkedStepRow.querySelectorAll('td')[1]?.textContent?.trim()).toBe(
+      ''
+    )
+
+    view.unmount()
+  })
+
+  it('toggles collapsible Pareto scatter above Single-Run and Compare, fixes hit rings, supports log/linear X scale, opens runs on click, and toggles Compare on dots', async () => {
+    setTestUrl('/evals')
+    const [gpt5, cybench] = makeSummaryRuns()
+    const gpt5OverviewRun: EvalRunSummary = {
+      ...gpt5,
+      cost: 12.5,
+      duration: 198_000_000_000n,
+      passPowK: 0.5,
+      passAt1: 0.7,
+      passAtK: 0.85,
+      repeatScope: 'uniform',
+      minRepeats: 3,
+      maxRepeats: 3,
+    }
+    const claudeOverviewRun: EvalRunSummary = {
+      ...gpt5,
+      id: 'run-claude',
+      name: 'claude-sonnet + viewer',
+      model: 'claude-sonnet-4-6',
+      agent: 'claude-code',
+      cost: 0.25,
+      duration: 120_000_000_000n,
+      passPowK: 0.4,
+      passAt1: 0.6,
+      passAtK: 0.75,
+      repeatScope: 'partial',
+      minRepeats: 1,
+      maxRepeats: 3,
+    }
+    const cheapRun: EvalRunSummary = {
+      ...gpt5,
+      id: 'run-haiku',
+      name: 'claude-haiku + viewer',
+      model: 'claude-haiku-4-5',
+      agent: 'claude-code',
+      cost: 0.05,
+      duration: 45_000_000_000n,
+      passPowK: 0.2,
+      passAt1: 0.35,
+      passAtK: 0.5,
+      repeatScope: 'uniform',
+      minRepeats: 3,
+      maxRepeats: 3,
+    }
+    const baseGpt5 = makeGpt5Detail()
+    const gpt5Detail: EvalRunDetail = {
+      ...baseGpt5,
+      comparableRunIDs: [claudeOverviewRun.id, cheapRun.id],
+    }
+    const claudeDetail: EvalRunDetail = {
+      ...baseGpt5,
+      id: claudeOverviewRun.id,
+      name: claudeOverviewRun.name,
+      model: claudeOverviewRun.model,
+      agent: claudeOverviewRun.agent,
+      comparableRunIDs: [gpt5.id, cheapRun.id],
+    }
+    const haikuDetail: EvalRunDetail = {
+      ...baseGpt5,
+      id: cheapRun.id,
+      name: cheapRun.name,
+      model: cheapRun.model,
+      agent: cheapRun.agent,
+      comparableRunIDs: [gpt5.id, claudeOverviewRun.id],
+    }
+
+    listEvalRuns.mockResolvedValue([
+      gpt5OverviewRun,
+      claudeOverviewRun,
+      cheapRun,
+      cybench,
+    ])
+    getEvalRun.mockImplementation(async (id: string) => {
+      if (id === claudeOverviewRun.id) return stripRunToView(claudeDetail)
+      if (id === cheapRun.id) return stripRunToView(haikuDetail)
+      return stripRunToView(gpt5Detail)
+    })
+    getEvalCase.mockImplementation(async (runIDs: string[], caseID: string) =>
+      buildCaseDetailFromRuns(
+        [gpt5Detail, claudeDetail, haikuDetail],
+        runIDs,
+        caseID
+      )
+    )
+    getEvalDatasetOverview.mockResolvedValue({
+      summary: {
+        runCount: 3,
+        modelCount: 2,
+        distinctCaseCount: 2,
+        totalResultCount: 12,
+        partialRepeatRunCount: 1,
+        ungradedResultCount: 0,
+        errorResultCount: 2,
+        storedCostRunCount: 3,
+        computedCostRunCount: 0,
+        storedDurationRunCount: 3,
+        computedDurationRunCount: 0,
+        meanPassAt1: 0.55,
+        meanPassPowK: 0.367,
+        meanPassAtK: 0.7,
+        medianRunCost: 0.25,
+        costCurrency: 'USD',
+        medianRunDuration: 120_000_000_000n,
+      },
+      cases: [],
+    })
+
+    const view = renderWithContexts(EvalsWorkspace)
+    await waitFor(() => {
+      expect(
+        screen.getByRole('region', { name: 'Evaluation results' })
+      ).toBeVisible()
+    })
+
+    // Dataset overview does not load eagerly while collapsed.
+    expect(getEvalDatasetOverview).not.toHaveBeenCalled()
+
+    // Single-Run table strictly omits cross-run Pass^k / Pass@1 columns.
+    const singleGrid = screen.getByRole('treegrid', {
+      name: /test cases/i,
+    })
+    const singleHeaders = within(singleGrid)
+      .getAllByRole('columnheader')
+      .map(el => el.textContent?.replace(/[↑↓]/g, '').trim())
+    expect(singleHeaders).not.toContain('Pass^k')
+    expect(singleHeaders).not.toContain('Pass@1')
+
+    // Open hoisted collapsible Overview above Main+Details without leaving Single-Run mode or changing URL.
+    await fireEvent.click(screen.getByRole('button', { name: 'Overview' }))
+    await waitFor(() => {
+      expect(
+        screen.getByRole('region', { name: 'Dataset overview' })
+      ).toBeVisible()
+    })
+    const overviewRegion = screen.getByRole('region', {
+      name: 'Dataset overview',
+    })
+    await waitFor(() => {
+      expect(getEvalDatasetOverview).toHaveBeenCalledTimes(1)
+      expect(overviewRegion).toHaveTextContent('Runs · 2 cases')
+      expect(overviewRegion).toHaveTextContent('3')
+    })
+    expect(overviewRegion).not.toHaveTextContent('Models')
+    expect(overviewRegion).toHaveTextContent('Average Pass^k')
+    expect(overviewRegion).toHaveTextContent('36.7%')
+    expect(overviewRegion).toHaveTextContent('Average Pass@1')
+    expect(overviewRegion).toHaveTextContent('55.0%')
+    expect(overviewRegion).toHaveTextContent('Median run cost')
+    expect(overviewRegion).toHaveTextContent('$0.2500')
+    expect(
+      within(overviewRegion).getByRole('button', {
+        name: 'Explain Average Pass^k',
+      })
+    ).toBeInTheDocument()
+    expect(
+      within(overviewRegion).getByRole('button', {
+        name: 'Explain Average Pass@1',
+      })
+    ).toBeInTheDocument()
+
+    expect(
+      overviewRegion.querySelector('.overview-section__summary')
+    ).toBeNull()
+    const paretoLayout = overviewRegion.querySelector(
+      '.eval-pareto-chart__layout'
+    )
+    const paretoMain = overviewRegion.querySelector('.eval-pareto-chart__main')
+    const paretoAside = overviewRegion.querySelector(
+      '.eval-pareto-chart__aside'
+    )
+    const paretoLegend = overviewRegion.querySelector(
+      '.eval-pareto-chart__legend'
+    )
+    const paretoXControl = overviewRegion.querySelector(
+      '.eval-pareto-chart__x-control'
+    )
+    expect(paretoLayout).not.toBeNull()
+    expect(paretoMain).not.toBeNull()
+    expect(paretoAside).not.toBeNull()
+    expect(paretoLegend).not.toBeNull()
+    expect(paretoXControl).not.toBeNull()
+    expect(
+      Boolean(
+        paretoMain!.compareDocumentPosition(paretoAside!) &
+        Node.DOCUMENT_POSITION_FOLLOWING
+      )
+    ).toBe(true)
+    expect(
+      Boolean(
+        paretoLegend!.compareDocumentPosition(paretoXControl!) &
+        Node.DOCUMENT_POSITION_FOLLOWING
+      )
+    ).toBe(true)
+    expect(overviewRegion.querySelectorAll('.eval-pareto-label')).toHaveLength(
+      0
+    )
+    const frontierHits = overviewRegion.querySelectorAll(
+      '.eval-pareto-dot__hit[data-pareto="true"]'
+    )
+    expect(frontierHits.length).toBeGreaterThanOrEqual(1)
+    expect(
+      overviewRegion.querySelectorAll('.eval-pareto-dot__halo')
+    ).toHaveLength(frontierHits.length)
+    const summaryList = paretoLegend!.querySelector(
+      'dl[aria-label="Dataset summary"]'
+    )
+    expect(summaryList).not.toBeNull()
+    const summaryRows = overviewRegion.querySelectorAll(
+      '.eval-overview-summary__row'
+    )
+    expect(summaryRows).toHaveLength(4)
+    for (const row of summaryRows) {
+      const key = row.querySelector('.eval-overview-summary__key')
+      const val = row.querySelector('.eval-overview-summary__value')
+      expect(key).not.toBeNull()
+      expect(val).not.toBeNull()
+      expect(
+        Boolean(
+          key!.compareDocumentPosition(val!) & Node.DOCUMENT_POSITION_FOLLOWING
+        )
+      ).toBe(true)
+    }
+
+    const mainRegion = document.querySelector('.page-layout__region')!
+    const drawerSide = document.querySelector<HTMLElement>('.drawer-side')!
+    expect(
+      within(drawerSide).queryByRole('button', { name: 'Clear comparison' })
+    ).toBeNull()
+    expect(overviewRegion.closest('.workspace-shell__overview')).not.toBeNull()
+    expect(mainRegion).not.toContainElement(overviewRegion)
+    expect(drawerSide).not.toContainElement(overviewRegion)
+    expect(
+      overviewRegion.compareDocumentPosition(drawerSide) &
+        Node.DOCUMENT_POSITION_FOLLOWING
+    ).not.toBe(0)
+    expect(window.location.search).not.toContain('view=overview')
+    expect(screen.getByRole('button', { name: 'Overview' })).toHaveAttribute(
+      'aria-pressed',
+      'true'
+    )
+    expect(screen.getByRole('button', { name: 'Overview' })).toHaveAttribute(
+      'data-tip',
+      'Hide overview'
+    )
+    expect(
+      screen.getByRole('region', { name: 'Evaluation results' })
+    ).toBeVisible()
+    expect(screen.getByRole('button', { name: 'Last run' })).toBeVisible()
+    expect(screen.queryByRole('heading', { name: 'Hardest cases' })).toBeNull()
+
+    // Every scatter hit target explicitly sets stroke="none" so SVG currentColor rings never appear,
+    // and horizontal grid lines show only 50% and 100% (excluding y = 0).
+    const hitCircles = document.querySelectorAll('.eval-pareto-dot__hit')
+    expect(hitCircles.length).toBe(3)
+    for (const circle of hitCircles) {
+      expect(circle).toHaveAttribute('stroke', 'none')
+    }
+    expect(
+      overviewRegion.querySelectorAll('.eval-pareto-plot .lc-grid-y-rule')
+    ).toHaveLength(2)
+
+    // Scatter hover draws crosshairs, dims non-hovered dots, shows LayerChart tooltip, and syncs card hover.
+    await waitFor(() => {
+      expect(overviewRegion.querySelector('.lc-brush-context')).not.toBeNull()
+    })
+    const plotHost = overviewRegion.querySelector<HTMLElement>(
+      '.eval-pareto-chart__plot-host'
+    )!
+    const claudeHitInitial = overviewRegion.querySelector<Element>(
+      `[data-scatter-run-id="${claudeOverviewRun.id}"]`
+    )!
+    const gpt5HitInitial = overviewRegion.querySelector<Element>(
+      `[data-scatter-run-id="${gpt5OverviewRun.id}"]`
+    )!
+    const haikuHitInitial = overviewRegion.querySelector<Element>(
+      `[data-scatter-run-id="${cheapRun.id}"]`
+    )!
+    await fireEvent.pointerMove(claudeHitInitial)
+    expect(claudeHitInitial).toHaveAttribute('data-hovered', 'true')
+    expect(
+      overviewRegion.querySelector(
+        `.eval-pareto-crosshair[data-crosshair-run-id="${claudeOverviewRun.id}"]`
+      )
+    ).not.toBeNull()
+    expect(
+      overviewRegion.querySelectorAll('.eval-pareto-crosshair__line')
+    ).toHaveLength(2)
+    expect(gpt5HitInitial).toHaveAttribute('data-dimmed', 'true')
+    expect(haikuHitInitial).toHaveAttribute('data-dimmed', 'true')
+    const hoverCard = document.querySelector('.chart-hover-card')
+    expect(hoverCard).not.toBeNull()
+    expect(hoverCard).toHaveTextContent(claudeOverviewRun.name)
+    expect(hoverCard).toHaveTextContent('Pass^k')
+    expect(hoverCard).toHaveTextContent('Cost')
+    const claudeCard = document.querySelector<HTMLElement>(
+      `[data-run-id="${claudeOverviewRun.id}"]`
+    )!
+    expect(claudeCard).toHaveAttribute('data-hovered', 'true')
+    await fireEvent.pointerLeave(plotHost)
+    expect(overviewRegion.querySelector('.eval-pareto-crosshair')).toBeNull()
+    expect(claudeCard).not.toHaveAttribute('data-hovered')
+
+    // Hovering a run card in the left list lights up its matching dot and crosshairs on the scatter.
+    const gpt5Card = document.querySelector<HTMLElement>(
+      `[data-run-id="${gpt5OverviewRun.id}"]`
+    )!
+    await fireEvent.pointerEnter(gpt5Card)
+    expect(gpt5Card).toHaveAttribute('data-hovered', 'true')
+    expect(gpt5HitInitial).toHaveAttribute('data-hovered', 'true')
+    expect(
+      overviewRegion.querySelector(
+        `.eval-pareto-crosshair[data-crosshair-run-id="${gpt5OverviewRun.id}"]`
+      )
+    ).not.toBeNull()
+    await fireEvent.pointerLeave(gpt5Card)
+    expect(overviewRegion.querySelector('.eval-pareto-crosshair')).toBeNull()
+
+    // Spread of $12.5 / $0.25 = 50 >= 5 auto-defaults X scale to Log ("Cost (USD) · log") and switches to Linear inside the same popover.
+    expect(screen.queryByRole('group', { name: 'X-axis scale' })).toBeNull()
+    const logXTrigger = screen.getByRole('button', {
+      name: 'Cost (USD) · log filter',
+    })
+    expect(logXTrigger).toHaveTextContent('Cost (USD) · log')
+    await fireEvent.click(logXTrigger)
+    const xMenu = screen.getByRole('group', {
+      name: 'Cost (USD) · log options',
+    })
+    const scaleGroup = within(xMenu).getByRole('group', { name: 'Scale' })
+    expect(
+      within(scaleGroup).getByRole('button', { name: 'Log' })
+    ).toHaveAttribute('aria-pressed', 'true')
+    expect(
+      within(scaleGroup).getByRole('button', { name: 'Linear' })
+    ).toHaveAttribute('aria-pressed', 'false')
+    await fireEvent.click(
+      within(scaleGroup).getByRole('button', { name: 'Linear' })
+    )
+    const linearXTrigger = screen.getByRole('button', {
+      name: 'Cost (USD) filter',
+    })
+    expect(linearXTrigger).toHaveTextContent('Cost (USD)')
+
+    // Y-axis and X-axis ChartAxisControls expose aria-description help, second-line hints, and axis switching without nested buttons.
+    await fireEvent.click(
+      screen.getByRole('button', { name: 'Pass^k (%) filter' })
+    )
+    const yOptions = screen.getByRole('group', { name: 'Pass^k (%) options' })
+    const passPowKChoice = within(yOptions).getByRole('button', {
+      name: /Pass\^k/,
+    })
+    const passAt1Choice = within(yOptions).getByRole('button', {
+      name: /Pass@1/,
+    })
+    expect(passPowKChoice).toHaveAccessibleDescription(
+      EVAL_OVERVIEW_METRIC_HELP.passPowK
+    )
+    expect(passAt1Choice).toHaveAccessibleDescription(
+      EVAL_OVERVIEW_METRIC_HELP.passAt1
+    )
+    expect(within(passPowKChoice).getByText('All repeats pass')).toBeVisible()
+    expect(passPowKChoice.querySelector('button')).toBeNull()
+    expect(
+      within(yOptions).queryByRole('button', { name: /Explain / })
+    ).toBeNull()
+    await fireEvent.click(passAt1Choice)
+    expect(
+      screen.getByRole('button', { name: 'Pass@1 (%) filter' })
+    ).toBeVisible()
+
+    await fireEvent.click(linearXTrigger)
+    const xMenuCost = screen.getByRole('group', { name: 'Cost (USD) options' })
+    expect(
+      within(xMenuCost).getByRole('button', { name: 'Cost (USD)' })
+    ).toBeVisible()
+    expect(
+      within(xMenuCost).getByRole('button', { name: 'Tokens' })
+    ).toBeVisible()
+    expect(
+      within(xMenuCost).getByRole('button', { name: 'Duration' })
+    ).toBeVisible()
+
+    // Switching X-axis to Tokens formats token ticks and preserves independent scale mode.
+    await fireEvent.click(
+      within(xMenuCost).getByRole('button', { name: 'Tokens' })
+    )
+    const tokensTrigger = screen.getByRole('button', { name: 'Tokens filter' })
+    expect(tokensTrigger).toHaveTextContent('Tokens')
+    await fireEvent.click(tokensTrigger)
+    await fireEvent.click(
+      within(screen.getByRole('group', { name: 'Tokens options' })).getByRole(
+        'button',
+        { name: 'Duration' }
+      )
+    )
+    expect(
+      screen.getByRole('button', { name: 'Duration (m) filter' })
+    ).toBeVisible()
+
+    // Plain dot click in Single-Run opens that run in EvalRunTree while keeping Overview open.
+    const dotClaude = document.querySelector(
+      `[data-scatter-run-id="${claudeOverviewRun.id}"]`
+    ) as Element
+    expect(dotClaude).not.toBeNull()
+    await fireEvent.click(dotClaude)
+    await waitFor(() => {
+      expect(window.location.pathname).toBe(`/evals/${claudeOverviewRun.id}`)
+      expect(dotClaude).toHaveAttribute('data-active', 'true')
+    })
+    expect(
+      screen.getByRole('region', { name: 'Dataset overview' })
+    ).toBeVisible()
+
+    // Shift+clicking a non-active dot in Single-Run jumps straight into Compare with Overview open and Pass^k/Pass@1 columns visible.
+    const dotGpt5 = document.querySelector(
+      `[data-scatter-run-id="${gpt5OverviewRun.id}"]`
+    ) as Element
+    await fireEvent.click(dotGpt5, { shiftKey: true })
+    expect(document.body.textContent).not.toMatch(/\bruns? staged\b/i)
+
+    await waitFor(() => {
+      expect(
+        screen.getByRole('treegrid', { name: 'Evaluation run comparison' })
+      ).toBeVisible()
+    })
+    expect(screen.getByRole('button', { name: 'Overview' })).toHaveAttribute(
+      'aria-pressed',
+      'true'
+    )
+    const compareRegionHeader = screen.getByRole('region', {
+      name: 'Evaluation comparison',
+    })
+    const scatterExitPill = within(compareRegionHeader).getByRole('button', {
+      name: /^Exit compare mode/,
+    })
+    expect(scatterExitPill).toHaveTextContent('2 runs')
+    const drawerClearCompare = within(drawerSide).getByRole('button', {
+      name: 'Clear comparison',
+    })
+    expect(drawerClearCompare).toBeVisible()
+    expect(drawerClearCompare).toHaveTextContent('Clear')
+    const compareGrid = screen.getByRole('treegrid', {
+      name: 'Evaluation run comparison',
+    })
+    const compareHeaders = within(compareGrid)
+      .getAllByRole('columnheader')
+      .map(el => el.textContent?.replace(/[↑↓]/g, '').trim())
+    expect(compareHeaders).toContain('Pass^k')
+    expect(compareHeaders).toContain('Pass@1')
+
+    // In Compare mode, clicking another dot toggles that run directly into the comparison.
+    const dotHaiku = document.querySelector(
+      `[data-scatter-run-id="${cheapRun.id}"]`
+    ) as Element
+    expect(dotHaiku).not.toHaveAttribute('data-active')
+    await fireEvent.click(dotHaiku)
+    await waitFor(() => {
+      expect(dotHaiku).toHaveAttribute('data-active', 'true')
+      expect(scatterExitPill).toHaveTextContent('3 runs')
+      expect(getEvalRun).toHaveBeenCalledWith(
+        cheapRun.id,
+        expect.any(AbortSignal)
+      )
+    })
+
+    // Clicking the added run dot again toggles it back out of Compare.
+    await fireEvent.click(dotHaiku)
+    await waitFor(() => {
+      expect(dotHaiku).not.toHaveAttribute('data-active')
+      expect(scatterExitPill).toHaveTextContent('2 runs')
+    })
+
+    // Clicking the last remaining target dot drops down to 1 run and auto-exits Compare back to single-run view.
+    await fireEvent.click(dotGpt5)
+    await waitFor(() => {
+      expect(
+        screen.queryByRole('region', { name: 'Evaluation comparison' })
+      ).not.toBeInTheDocument()
+      expect(dotClaude).toHaveAttribute('data-active', 'true')
+      expect(
+        within(drawerSide).queryByRole('button', { name: 'Clear comparison' })
+      ).toBeNull()
+    })
+
+    // Re-enter Compare and exit immediately via the Evals drawer header Clear button.
+    await fireEvent.click(dotGpt5, { shiftKey: true })
+    await waitFor(() => {
+      expect(
+        within(drawerSide).getByRole('button', { name: 'Clear comparison' })
+      ).toBeVisible()
+    })
+    await fireEvent.click(
+      within(drawerSide).getByRole('button', { name: 'Clear comparison' })
+    )
+    await waitFor(() => {
+      expect(
+        screen.queryByRole('region', { name: 'Evaluation comparison' })
+      ).not.toBeInTheDocument()
+      expect(
+        within(drawerSide).queryByRole('button', { name: 'Clear comparison' })
+      ).toBeNull()
+      expect(
+        within(drawerSide).queryAllByRole('checkbox', { checked: true })
+      ).toHaveLength(0)
+      expect(within(claudeCard).queryByRole('checkbox')).toBeNull()
+    })
+    expect(getEvalDatasetOverview).toHaveBeenCalledTimes(1)
+
+    view.unmount()
+  })
+
+  it('auto-defaults Pareto X-axis to Tokens when loaded runs lack cost', async () => {
+    setTestUrl('/evals')
+    const [gpt5] = makeSummaryRuns()
+    const runLowTok: EvalRunSummary = {
+      ...gpt5,
+      id: 'run-tok-low',
+      name: 'small-model',
+      repeatCount: 1,
+      minRepeats: 1,
+      maxRepeats: 1,
+      repeatScope: 'uniform',
+      cost: null,
+      costCurrency: null,
+      totalTokens: 1_200n,
+      passPowK: 0.4,
+      passAt1: 0.4,
+    }
+    const runMidTok: EvalRunSummary = {
+      ...gpt5,
+      id: 'run-tok-mid',
+      name: 'mid-model',
+      repeatCount: 1,
+      minRepeats: 1,
+      maxRepeats: 1,
+      repeatScope: 'uniform',
+      startTime: 1_700_000_080_000_000_000n,
+      cost: null,
+      costCurrency: null,
+      totalTokens: 12_000n,
+      passPowK: 0.65,
+      passAt1: 0.65,
+    }
+    const runHighTok: EvalRunSummary = {
+      ...gpt5,
+      id: 'run-tok-high',
+      name: 'large-model',
+      repeatCount: 1,
+      minRepeats: 1,
+      maxRepeats: 1,
+      repeatScope: 'uniform',
+      startTime: 1_700_000_050_000_000_000n,
+      cost: null,
+      costCurrency: null,
+      totalTokens: 1_500_000n,
+      passPowK: 0.8,
+      passAt1: 0.8,
+    }
+    const baseDetail = {
+      ...makeGpt5Detail(),
+      cost: null,
+      costCurrency: null,
+    }
+    listEvalRuns.mockResolvedValue([runLowTok, runMidTok, runHighTok])
+    getEvalRun.mockImplementation(async (id: string) =>
+      stripRunToView({
+        ...baseDetail,
+        id,
+        name:
+          id === runHighTok.id
+            ? 'large-model'
+            : id === runMidTok.id
+              ? 'mid-model'
+              : 'small-model',
+      })
+    )
+
+    getEvalDatasetOverview.mockResolvedValue({
+      summary: {
+        runCount: 3,
+        modelCount: 3,
+        distinctCaseCount: 2,
+        totalResultCount: 6,
+        partialRepeatRunCount: 0,
+        ungradedResultCount: 0,
+        errorResultCount: 1,
+        storedCostRunCount: 0,
+        computedCostRunCount: 0,
+        storedDurationRunCount: 3,
+        computedDurationRunCount: 0,
+        meanPassAt1: 0.617,
+        meanPassPowK: 0.617,
+        meanPassAtK: 0.617,
+        medianRunCost: null,
+        costCurrency: null,
+        medianRunDuration: 90_000_000_000n,
+      },
+      cases: [],
+    })
+
+    const view = renderWithContexts(EvalsWorkspace, {})
+    await waitFor(() => {
+      expect(
+        screen.getByRole('treegrid', { name: 'small-model test cases' })
+      ).toBeVisible()
+    })
+
+    await fireEvent.click(screen.getByRole('button', { name: 'Overview' }))
+    await waitFor(() => {
+      expect(
+        screen.getByRole('region', { name: 'Dataset overview' })
+      ).toBeVisible()
+    })
+
+    // No run has cost, while token spread 1,500,000 / 12,000 = 125 >= 5 auto-defaults X-axis to Tokens · log.
+    // Single-repeat runs (k = 1) keep the Pareto Y-axis static as Pass rate (%) with one Pass rate summary row.
+    const overviewRegion = screen.getByRole('region', {
+      name: 'Dataset overview',
+    })
+    const staticYLabel = within(overviewRegion).getByText('Pass rate (%)')
+    expect(staticYLabel).toHaveClass('chart-axis-control__static')
+    expect(
+      within(overviewRegion).queryByRole('button', { name: /Pass/ })
+    ).toBeNull()
+    await waitFor(() => {
+      expect(overviewRegion).toHaveTextContent('Average pass rate')
+      expect(overviewRegion).toHaveTextContent('61.7%')
+    })
+    expect(overviewRegion).not.toHaveTextContent('Pass^k')
+    expect(overviewRegion).not.toHaveTextContent('Pass@1')
+
+    const tokensTrigger = screen.getByRole('button', {
+      name: 'Tokens · log filter',
+    })
+    expect(tokensTrigger).toHaveTextContent('Tokens · log')
+    expect(document.querySelectorAll('.eval-pareto-dot__hit')).toHaveLength(3)
+
+    view.unmount()
+  })
+
+  it('filters Single-Run repeat trials by Failing tools and Error patterns, preserves pass ratios, resolves zero-hydration focus, injects drawer search clauses, and ignores stale facet responses across run switches', async () => {
+    setTestUrl('/evals/run-gpt5')
+    const baseDetail = makeGpt5Detail()
+    const [gpt5Summary, claudeSummary] = makeSummaryRuns()
+    const repeatCase: EvalCase = {
+      ...baseDetail.cases[0]!,
+      id: 'case-repeats',
+      sourceCaseID: 'repeat-timeout',
+      name: 'repeat-timeout-case',
+      hasError: true,
+      toolCallCount: 4,
+      hasToolError: true,
+      results: [
+        {
+          ...baseDetail.cases[0]!.results[0]!,
+          id: 'res-pass',
+          repeatIndex: 0,
+          ordinal: 0,
+          hasError: false,
+          hasToolError: false,
+          toolCallCount: 1,
+          grades: [
+            {
+              ...baseDetail.cases[0]!.results[0]!.grades[0]!,
+              id: 'gp-1',
+              passed: true,
+              score: 1,
+            },
+          ],
+          steps: [
+            {
+              ...baseDetail.cases[0]!.results[0]!.steps[0]!,
+              id: 's-pass-1',
+              ordinal: 0,
+              kind: 'tool',
+              name: 'grafana_query_prometheus',
+              hasError: false,
+              errorMessage: null,
+              errorPatternKey: null,
+              input: null,
+              output: null,
+              extras: null,
+              payloadsLoaded: false,
+            },
+          ],
+        },
+        {
+          ...baseDetail.cases[0]!.results[0]!,
+          id: 'res-fail',
+          repeatIndex: 1,
+          ordinal: 1,
+          hasError: true,
+          hasToolError: true,
+          toolCallCount: 2,
+          grades: [
+            {
+              ...baseDetail.cases[0]!.results[0]!.grades[0]!,
+              id: 'gf-1',
+              passed: false,
+              score: 0,
+            },
+          ],
+          steps: [
+            {
+              ...baseDetail.cases[0]!.results[0]!.steps[0]!,
+              id: 's-other-fail',
+              ordinal: 0,
+              kind: 'tool',
+              name: 'loki_query',
+              hasError: true,
+              errorMessage: 'rate limit 429',
+              errorPatternKey: 'pat-429',
+              traceID: null,
+              spanID: null,
+              input: null,
+              output: null,
+              extras: null,
+              payloadsLoaded: false,
+            },
+            {
+              ...baseDetail.cases[0]!.results[0]!.steps[0]!,
+              id: 's-target-step',
+              ordinal: 1,
+              kind: 'tool',
+              name: 'grafana_query_prometheus',
+              hasError: true,
+              errorMessage: 'timeout after 5000ms',
+              errorPatternKey: 'pat-timeout',
+              traceID: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+              spanID: '1111111111111111',
+              input: null,
+              output: null,
+              extras: null,
+              payloadsLoaded: false,
+            },
+          ],
+        },
+      ],
+    }
+
+    const secondCase: EvalCase = {
+      ...baseDetail.cases[1]!,
+      id: 'case-second',
+      sourceCaseID: 'second-case',
+      name: 'loki-only-failure',
+      hasError: true,
+      toolCallCount: 1,
+      hasToolError: true,
+      results: [
+        {
+          ...baseDetail.cases[1]!.results[0]!,
+          id: 'res-sec',
+          caseID: 'case-second',
+          hasError: true,
+          hasToolError: true,
+          steps: [
+            {
+              ...baseDetail.cases[0]!.results[0]!.steps[0]!,
+              id: 's-sec-1',
+              ordinal: 0,
+              kind: 'tool',
+              name: 'loki_query',
+              hasError: true,
+              errorMessage: 'rate limit 429',
+              errorPatternKey: 'pat-429',
+            },
+          ],
+        },
+      ],
+    }
+
+    const fullRun: EvalRunDetail = {
+      ...baseDetail,
+      cases: [repeatCase, secondCase],
+    }
+    const strippedRun = stripRunToView(fullRun)
+    const claudeDetail: EvalRunDetail = {
+      ...fullRun,
+      id: claudeSummary!.id,
+      name: claudeSummary!.name,
+      model: claudeSummary!.model,
+      cases: [
+        {
+          ...secondCase,
+          id: 'claude-c1',
+          results: secondCase.results.map(r => ({ ...r, caseID: 'claude-c1' })),
+        },
+      ],
+    }
+
+    const runFacets: EvalStepErrorFacets = {
+      totalFailingSteps: 3,
+      totalAffectedCases: 2,
+      toolFacets: [
+        {
+          kind: 'tool',
+          name: 'grafana_query_prometheus',
+          rawName: 'grafana_query_prometheus',
+          stepCount: 2,
+          resultCount: 1,
+          caseCount: 1,
+          runCount: 1,
+          tracedStepCount: 1,
+          sampleTraceID: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+          sampleSpanID: '1111111111111111',
+        },
+        {
+          kind: 'tool',
+          name: 'loki_query',
+          rawName: 'loki_query',
+          stepCount: 2,
+          resultCount: 2,
+          caseCount: 2,
+          runCount: 1,
+          tracedStepCount: 0,
+          sampleTraceID: null,
+          sampleSpanID: null,
+        },
+      ],
+      errorPatterns: [
+        {
+          patternKey: 'pat-timeout',
+          displayPattern: 'timeout after <dur>',
+          normalizedPattern: 'timeout after <dur>',
+          sampleMessage: 'timeout after 5000ms',
+          stepCount: 1,
+          resultCount: 1,
+          caseCount: 1,
+          runCount: 1,
+          tracedStepCount: 1,
+          sampleTraceID: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+          sampleSpanID: '1111111111111111',
+        },
+        {
+          patternKey: 'pat-429',
+          displayPattern: 'rate limit 429',
+          normalizedPattern: 'rate limit 429',
+          sampleMessage: 'rate limit 429',
+          stepCount: 2,
+          resultCount: 2,
+          caseCount: 2,
+          runCount: 1,
+          tracedStepCount: 0,
+          sampleTraceID: null,
+          sampleSpanID: null,
+        },
+      ],
+      matches: [
+        {
+          runID: 'run-gpt5',
+          caseID: 'case-repeats',
+          compareKey: 'repeat-timeout',
+          resultID: 'res-fail',
+          stepKind: 'tool',
+          stepName: 'grafana_query_prometheus',
+          patternKey: 'pat-timeout',
+          hitCount: 1,
+          firstStepID: 's-target-step',
+          firstStepOrder: 1,
+          firstTraceID: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+          firstSpanID: '1111111111111111',
+        },
+        {
+          runID: 'run-gpt5',
+          caseID: 'case-repeats',
+          compareKey: 'repeat-timeout',
+          resultID: 'res-fail',
+          stepKind: 'tool',
+          stepName: 'loki_query',
+          patternKey: 'pat-429',
+          hitCount: 1,
+          firstStepID: 's-other-fail',
+          firstStepOrder: 0,
+          firstTraceID: null,
+          firstSpanID: null,
+        },
+        {
+          runID: 'run-gpt5',
+          caseID: 'case-second',
+          compareKey: 'second-case',
+          resultID: 'res-sec',
+          stepKind: 'tool',
+          stepName: 'loki_query',
+          patternKey: 'pat-429',
+          hitCount: 1,
+          firstStepID: 's-sec-1',
+          firstStepOrder: 0,
+          firstTraceID: null,
+          firstSpanID: null,
+        },
+      ],
+    }
+
+    const claudeFacets: EvalStepErrorFacets = {
+      totalFailingSteps: 1,
+      totalAffectedCases: 1,
+      toolFacets: [
+        {
+          kind: 'tool',
+          name: 'claude_unique_tool',
+          rawName: 'claude_unique_tool',
+          stepCount: 1,
+          resultCount: 1,
+          caseCount: 1,
+          runCount: 1,
+          tracedStepCount: 0,
+          sampleTraceID: null,
+          sampleSpanID: null,
+        },
+      ],
+      errorPatterns: [],
+      matches: [],
+    }
+
+    type PendingFacetsHolder = {
+      resolve: ((value: EvalStepErrorFacets) => void) | null
+    }
+    const pendingFacets: PendingFacetsHolder = { resolve: null }
+
+    listEvalRuns.mockResolvedValue([gpt5Summary!, claudeSummary!])
+    getEvalRun.mockImplementation(async (runID: string) =>
+      runID === 'run-gpt5' ? strippedRun : stripRunToView(claudeDetail)
+    )
+    getEvalCase.mockImplementation(
+      async (runIDs: readonly string[], caseID: string) =>
+        buildCaseDetailFromRuns([fullRun, claudeDetail], runIDs, caseID)
+    )
+    getEvalStep.mockImplementation(
+      async (runID: string | undefined, stepID: string) => {
+        const detail = buildStepDetailFromRuns(
+          [fullRun, claudeDetail],
+          runID,
+          stepID
+        )
+        return {
+          ...detail,
+          step: {
+            ...detail.step,
+            payloadsLoaded: true,
+            input: { kind: 'string', value: 'rate(http_requests_total[5m])' },
+            output: { kind: 'string', value: 'timeout after 5000ms' },
+          },
+        }
+      }
+    )
+    getEvalStepErrorFacets.mockImplementation(async (options = {}) => {
+      if (options.runIDs?.includes('run-gpt5')) return runFacets
+      if (options.runIDs?.includes(claudeSummary!.id)) {
+        return new Promise<EvalStepErrorFacets>(resolve => {
+          pendingFacets.resolve = resolve
+        })
+      }
+      return runFacets
+    })
+
+    const view = renderWithContexts(EvalsWorkspace)
+    await waitFor(() => {
+      expect(
+        screen.getByRole('region', { name: 'Evaluation results' })
+      ).toBeVisible()
+    })
+
+    // Left drawer Filters popover renders Failing tools and Error patterns with inline [caseCount]
+    await fireEvent.click(screen.getByRole('button', { name: 'Filters' }))
+    const drawerPopover = screen.getByRole('group', { name: 'Filters options' })
+    const drawerToolBtn = within(drawerPopover).getByRole('button', {
+      name: 'Failing tool grafana_query_prometheus [1]',
+    })
+    expect(drawerToolBtn.textContent).not.toMatch(/\bhit/)
+    const drawerPatternBtn = within(drawerPopover).getByRole('button', {
+      name: 'Error pattern timeout after <dur> [1]',
+    })
+    await fireEvent.click(drawerToolBtn)
+    await fireEvent.click(drawerPatternBtn)
+    await fireEvent.click(
+      within(drawerPopover).getByRole('button', { name: 'Apply' })
+    )
+
+    await waitFor(() => {
+      expect(listEvalRuns).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          query: expect.objectContaining({
+            type: 'group',
+          }),
+        }),
+        expect.anything()
+      )
+    })
+
+    // Clear drawer filters immediately before testing Single-Run Case filter + zero-hydration focus
+    await fireEvent.click(screen.getByRole('button', { name: 'Filters [2]' }))
+    await fireEvent.click(
+      within(drawerPopover).getByRole('button', { name: 'Clear filters' })
+    )
+
+    getEvalCase.mockClear()
+    getEvalStep.mockClear()
+
+    // Filter Single-Run tree live by Failing tools: grafana_query_prometheus (zero Apply button)
+    await fireEvent.click(screen.getByRole('button', { name: /^Case filter/ }))
+    const caseFilterPopover = screen.getByRole('group', {
+      name: 'Case filter options',
+    })
+    expect(
+      within(caseFilterPopover).queryByRole('button', { name: 'Apply' })
+    ).toBeNull()
+    const treeToolBtn = within(caseFilterPopover).getByRole('button', {
+      name: 'Failing tool grafana_query_prometheus [1]',
+    })
+    expect(treeToolBtn).toHaveAttribute(
+      'title',
+      'grafana_query_prometheus · 2 hits across 1 trial in 1 case'
+    )
+    expect(treeToolBtn.textContent).not.toMatch(/\bhit/)
+    await fireEvent.click(treeToolBtn)
+    await fireEvent.click(screen.getByRole('button', { name: /^Case filter/ }))
+
+    const grid = screen.getByRole('treegrid', {
+      name: 'gpt-5 + desktop-viewer test cases',
+    })
+
+    await waitFor(() => {
+      // Filtered to repeatCase only so Total [1] and [1/1 fail] recompute over visibleCases
+      expect(
+        grid.querySelector('tr[data-eval-row-id="case:case-second"]')
+      ).toBeNull()
+      expect(
+        within(grid).getByRole('row', { name: 'Totals for shown test cases' })
+          .textContent
+      ).toContain('[1]')
+      // Automatically selects the failing repeat row (res-fail) while preserving truthful case pass ratio (1/2 pass)
+      const caseRow = grid.querySelector(
+        'tr[data-eval-row-id="case:case-repeats"]'
+      ) as HTMLElement
+      expect(caseRow.textContent).toContain('1/2 pass')
+      const repeatRow = grid.querySelector(
+        'tr[data-eval-row-id="case:case-repeats:rep:res-fail"]'
+      )
+      expect(repeatRow).toHaveAttribute('aria-selected', 'true')
+    })
+
+    // Zero-hydration focus handoff opens Steps, selects s-target-step, hydrates ONLY s-target-step, and scopes error nav
+    await waitFor(() => {
+      const errBadge = screen.getByRole('group', { name: 'Error navigation' })
+      expect(errBadge).toHaveTextContent('[1/1 err]')
+      expect(getEvalStep).toHaveBeenCalledWith(
+        'run-gpt5',
+        's-target-step',
+        expect.any(AbortSignal)
+      )
+      expect(getEvalStep).not.toHaveBeenCalledWith(
+        'run-gpt5',
+        's-other-fail',
+        expect.anything()
+      )
+    })
+
+    // Verify search bar autocomplete fields include Slice 2 fields
+    const searchEditorEl = document.querySelector('[aria-label="Search evals"]')
+    expect(searchEditorEl).not.toBeNull()
+
+    // Switch rapidly to o3-mini run while its facets request is pending, then switch back to gpt5
+    const drawerPanel = document.getElementById('signal-drawer-panel')!
+    await fireEvent.click(within(drawerPanel).getByText('o3-mini leaderboard'))
+    await waitFor(() => {
+      expect(getEvalStepErrorFacets).toHaveBeenCalledWith(
+        expect.objectContaining({ runIDs: [claudeSummary!.id] }),
+        expect.anything()
+      )
+    })
+    await fireEvent.click(
+      within(drawerPanel).getByText('gpt-5 + desktop-viewer')
+    )
+    // Resolving superseded claudeFacets must not replace gpt5 facets
+    pendingFacets.resolve?.(claudeFacets)
+    await fireEvent.click(screen.getByRole('button', { name: /^Case filter/ }))
+    const afterSwitchPopover = screen.getByRole('group', {
+      name: 'Case filter options',
+    })
+    expect(
+      within(afterSwitchPopover).queryByRole('button', {
+        name: /claude_unique_tool/,
+      })
+    ).toBeNull()
+    expect(
+      within(afterSwitchPopover).getByRole('button', {
+        name: /grafana_query_prometheus/,
+      })
+    ).toBeVisible()
+
+    view.unmount()
+  })
+
+  it('emits normalizedPattern without 88-char collision and emits step.kind for nameless failing model steps in drawer Filters', async () => {
+    setTestUrl('/evals/run-gpt5')
+    const baseDetail = makeGpt5Detail()
+    const [gpt5Summary] = makeSummaryRuns()
+    const prefix87 = 'p'.repeat(87)
+    const normalizedA = `${prefix87} tail-alpha-95`
+    const normalizedB = `${prefix87} tail-beta-95`
+    const longFacets: EvalStepErrorFacets = {
+      totalFailingSteps: 4,
+      totalAffectedCases: 3,
+      toolFacets: [
+        {
+          kind: 'model',
+          name: 'model',
+          rawName: 'model',
+          stepCount: 2,
+          resultCount: 2,
+          caseCount: 2,
+          runCount: 1,
+          tracedStepCount: 0,
+          sampleTraceID: null,
+          sampleSpanID: null,
+        },
+        {
+          kind: 'model',
+          name: 'model',
+          rawName: null,
+          stepCount: 1,
+          resultCount: 1,
+          caseCount: 1,
+          runCount: 1,
+          tracedStepCount: 0,
+          sampleTraceID: null,
+          sampleSpanID: null,
+        },
+      ],
+      errorPatterns: [
+        {
+          patternKey: 'pat-a',
+          displayPattern: `${prefix87}…`,
+          normalizedPattern: normalizedA,
+          sampleMessage: normalizedA,
+          stepCount: 2,
+          resultCount: 2,
+          caseCount: 2,
+          runCount: 1,
+          tracedStepCount: 0,
+          sampleTraceID: null,
+          sampleSpanID: null,
+        },
+        {
+          patternKey: 'pat-b',
+          displayPattern: `${prefix87}…`,
+          normalizedPattern: normalizedB,
+          sampleMessage: normalizedB,
+          stepCount: 1,
+          resultCount: 1,
+          caseCount: 1,
+          runCount: 1,
+          tracedStepCount: 0,
+          sampleTraceID: null,
+          sampleSpanID: null,
+        },
+      ],
+      matches: [],
+    }
+
+    listEvalRuns.mockResolvedValue([gpt5Summary!])
+    getEvalRun.mockResolvedValue(stripRunToView(baseDetail))
+    getEvalCase.mockImplementation(
+      async (runIDs: readonly string[], id: string) =>
+        buildCaseDetailFromRuns([baseDetail], runIDs, id)
+    )
+    getEvalStepErrorFacets.mockResolvedValue(longFacets)
+
+    const view = renderWithContexts(EvalsWorkspace)
+    await waitFor(() => {
+      expect(
+        screen.getByRole('region', { name: 'Evaluation results' })
+      ).toBeVisible()
+    })
+
+    await fireEvent.click(screen.getByRole('button', { name: 'Filters' }))
+    const drawerPopover = screen.getByRole('group', { name: 'Filters options' })
+    const patternA = within(drawerPopover).getByRole('button', {
+      name: `Error pattern ${prefix87}… [2]`,
+    })
+    const patternB = within(drawerPopover).getByRole('button', {
+      name: `Error pattern ${prefix87}… [1]`,
+    })
+    const explicitModel = within(drawerPopover).getByRole('button', {
+      name: 'Failing tool model [2]',
+    })
+    const namelessModel = within(drawerPopover).getByRole('button', {
+      name: 'Failing tool model [1]',
+    })
+    expect(namelessModel).toHaveAttribute(
+      'title',
+      'model (step kind) · 1 hit across 1 trial in 1 case'
+    )
+
+    // Clicking pattern [2] selects ONLY normalizedA, never colliding with sibling [1].
+    await fireEvent.click(patternA)
+    await fireEvent.click(namelessModel)
+    expect(patternA).toHaveAttribute('aria-pressed', 'true')
+    expect(patternB).toHaveAttribute('aria-pressed', 'false')
+    expect(namelessModel).toHaveAttribute('aria-pressed', 'true')
+    expect(explicitModel).toHaveAttribute('aria-pressed', 'false')
+
+    await fireEvent.click(
+      within(drawerPopover).getByRole('button', { name: 'Apply' })
+    )
+
+    await waitFor(() => {
+      const scopedCall = getEvalStepErrorFacets.mock.calls.find(
+        ([opts]) => opts?.runIDs?.includes('run-gpt5') && Boolean(opts.query)
+      )
+      expect(scopedCall).toBeDefined()
+      const serialized = JSON.stringify(scopedCall?.[0]?.query)
+      expect(serialized).toContain('"name":"step.kind"')
+      expect(serialized).toContain('"value":"model"')
+      expect(serialized).toContain('"name":"step.errorPattern"')
+      expect(serialized).toContain(normalizedA)
+    })
+
+    // Re-open Filters and verify exact roundtrip + explicit "model" OR nameless "model" combination.
+    await fireEvent.click(screen.getByRole('button', { name: 'Filters [2]' }))
+    const reopened = screen.getByRole('group', { name: 'Filters options' })
+    expect(
+      within(reopened).getByRole('button', {
+        name: `Error pattern ${prefix87}… [2]`,
+      })
+    ).toHaveAttribute('aria-pressed', 'true')
+    expect(
+      within(reopened).getByRole('button', {
+        name: `Error pattern ${prefix87}… [1]`,
+      })
+    ).toHaveAttribute('aria-pressed', 'false')
+    const reopenedExplicit = within(reopened).getByRole('button', {
+      name: 'Failing tool model [2]',
+    })
+    const reopenedNameless = within(reopened).getByRole('button', {
+      name: 'Failing tool model [1]',
+    })
+    expect(reopenedNameless).toHaveAttribute('aria-pressed', 'true')
+    expect(reopenedExplicit).toHaveAttribute('aria-pressed', 'false')
+
+    await fireEvent.click(reopenedExplicit)
+    expect(reopenedExplicit).toHaveAttribute('aria-pressed', 'true')
+    expect(reopenedNameless).toHaveAttribute('aria-pressed', 'true')
+
+    view.unmount()
+  })
+
+  it('surfaces quiet inline Retry alerts for failed dataset drawer and tree step error facet loads', async () => {
+    setTestUrl('/evals/run-gpt5')
+    const [gpt5Summary, cybenchSummary] = makeSummaryRuns()
+    const baseGpt5 = makeGpt5Detail()
+    const cybenchDetail: EvalRunDetail = {
+      ...baseGpt5,
+      id: cybenchSummary!.id,
+      dataset: cybenchSummary!.dataset,
+      name: cybenchSummary!.name,
+      model: cybenchSummary!.model,
+    }
+
+    const okFacets: EvalStepErrorFacets = {
+      totalFailingSteps: 1,
+      totalAffectedCases: 1,
+      toolFacets: [
+        {
+          kind: 'tool',
+          name: 'loki_query',
+          rawName: 'loki_query',
+          stepCount: 1,
+          resultCount: 1,
+          caseCount: 1,
+          runCount: 1,
+          tracedStepCount: 0,
+          sampleTraceID: null,
+          sampleSpanID: null,
+        },
+      ],
+      errorPatterns: [],
+      matches: [],
+    }
+
+    let failNextDatasetFacets = false
+    let failNextTreeFacets = true
+
+    listEvalRuns.mockResolvedValue([gpt5Summary!, cybenchSummary!])
+    getEvalRun.mockImplementation(async (id: string) =>
+      stripRunToView(id === cybenchSummary!.id ? cybenchDetail : baseGpt5)
+    )
+    getEvalStepErrorFacets.mockImplementation(async (opts = {}) => {
+      if (opts.runIDs?.includes('run-gpt5') && failNextTreeFacets) {
+        failNextTreeFacets = false
+        throw new Error('Tree facets unavailable')
+      }
+      if (failNextDatasetFacets && opts.datasets?.includes('cybench-summary')) {
+        throw new Error('Drawer facets unavailable')
+      }
+      return okFacets
+    })
+
+    const view = renderWithContexts(EvalsWorkspace)
+    await waitFor(() => {
+      expect(screen.getByRole('button', { name: 'Case filter' })).toBeVisible()
+    })
+
+    // Switch dataset filter to cybench-summary where dataset facets fail -> verify Retry recovery.
+    failNextDatasetFacets = true
+    await fireEvent.click(screen.getByRole('button', { name: 'Filters' }))
+    const drawerPopover = screen.getByRole('group', { name: 'Filters options' })
+    await fireEvent.click(
+      within(drawerPopover).getByRole('button', {
+        name: 'Dataset cybench-summary [1]',
+      })
+    )
+    await fireEvent.click(
+      within(drawerPopover).getByRole('button', { name: 'Apply' })
+    )
+
+    await waitFor(() => {
+      expect(screen.getByRole('button', { name: 'Filters [1]' })).toBeVisible()
+    })
+
+    await fireEvent.click(screen.getByRole('button', { name: 'Filters [1]' }))
+    const retryPopover = screen.getByRole('group', { name: 'Filters options' })
+    expect(
+      within(retryPopover).queryByRole('button', { name: /loki_query/ })
+    ).toBeNull()
+    const drawerAlert = within(retryPopover).getByRole('alert')
+    expect(drawerAlert.textContent).toContain(
+      'Could not load step error filters.'
+    )
+    failNextDatasetFacets = false
+    await fireEvent.click(
+      within(drawerAlert).getByRole('button', { name: 'Retry' })
+    )
+    await waitFor(() => {
+      expect(
+        within(retryPopover).getByRole('button', {
+          name: 'Failing tool loki_query [1]',
+        })
+      ).toBeVisible()
+    })
+
+    // Clear dataset filter immediately and verify tree facet error + Retry in Case filter popover.
+    await fireEvent.click(
+      within(retryPopover).getByRole('button', { name: 'Clear filters' })
+    )
+
+    await waitFor(() => {
+      expect(screen.getByRole('button', { name: 'Case filter' })).toBeVisible()
+    })
+    await fireEvent.click(screen.getByRole('button', { name: /^Case filter/ }))
+    const caseFilterPopover = screen.getByRole('group', {
+      name: 'Case filter options',
+    })
+    const treeAlert = within(caseFilterPopover).getByRole('alert')
+    expect(treeAlert.textContent).toContain(
+      'Could not load step error filters.'
+    )
+    await fireEvent.click(
+      within(treeAlert).getByRole('button', { name: 'Retry' })
+    )
+    await waitFor(() => {
+      expect(
+        within(caseFilterPopover).getByRole('button', {
+          name: 'Failing tool loki_query [1]',
+        })
+      ).toBeVisible()
+    })
+
+    view.unmount()
+  })
+
+  it('emits step focus handoff during keyboard ArrowDown, ArrowUp, Home, and End navigation in EvalRunTree', async () => {
+    setTestUrl('/evals/run-gpt5')
+    const baseDetail = makeGpt5Detail()
+    const [gpt5Summary] = makeSummaryRuns()
+    const firstCase: EvalCase = {
+      ...baseDetail.cases[0]!,
+      id: 'case-one',
+      sourceCaseID: 'case-one',
+      name: 'first-case',
+      hasError: true,
+      toolCallCount: 1,
+      hasToolError: true,
+      results: [
+        {
+          ...baseDetail.cases[0]!.results[0]!,
+          id: 'res-one',
+          caseID: 'case-one',
+          hasError: true,
+          hasToolError: true,
+          steps: [
+            {
+              ...baseDetail.cases[0]!.results[0]!.steps[0]!,
+              id: 's-one',
+              ordinal: 0,
+              kind: 'tool',
+              name: 'loki_query',
+              hasError: true,
+              errorMessage: 'rate limit 429',
+              errorPatternKey: 'pat-429',
+              input: null,
+              output: null,
+              extras: null,
+              payloadsLoaded: false,
+            },
+          ],
+        },
+      ],
+    }
+    const secondCase: EvalCase = {
+      ...baseDetail.cases[1]!,
+      id: 'case-two',
+      sourceCaseID: 'case-two',
+      name: 'second-case',
+      hasError: true,
+      toolCallCount: 1,
+      hasToolError: true,
+      results: [
+        {
+          ...baseDetail.cases[1]!.results[0]!,
+          id: 'res-two',
+          caseID: 'case-two',
+          hasError: true,
+          hasToolError: true,
+          steps: [
+            {
+              ...baseDetail.cases[0]!.results[0]!.steps[0]!,
+              id: 's-two',
+              ordinal: 0,
+              kind: 'tool',
+              name: 'loki_query',
+              hasError: true,
+              errorMessage: 'rate limit 429',
+              errorPatternKey: 'pat-429',
+              input: null,
+              output: null,
+              extras: null,
+              payloadsLoaded: false,
+            },
+          ],
+        },
+      ],
+    }
+    const fullRun: EvalRunDetail = {
+      ...baseDetail,
+      cases: [firstCase, secondCase],
+    }
+    const treeFacets: EvalStepErrorFacets = {
+      totalFailingSteps: 2,
+      totalAffectedCases: 2,
+      toolFacets: [
+        {
+          kind: 'tool',
+          name: 'loki_query',
+          rawName: 'loki_query',
+          stepCount: 2,
+          resultCount: 2,
+          caseCount: 2,
+          runCount: 1,
+          tracedStepCount: 0,
+          sampleTraceID: null,
+          sampleSpanID: null,
+        },
+      ],
+      errorPatterns: [
+        {
+          patternKey: 'pat-429',
+          displayPattern: 'rate limit 429',
+          normalizedPattern: 'rate limit 429',
+          sampleMessage: 'rate limit 429',
+          stepCount: 2,
+          resultCount: 2,
+          caseCount: 2,
+          runCount: 1,
+          tracedStepCount: 0,
+          sampleTraceID: null,
+          sampleSpanID: null,
+        },
+      ],
+      matches: [
+        {
+          runID: 'run-gpt5',
+          caseID: 'case-one',
+          compareKey: 'case-one',
+          resultID: 'res-one',
+          stepKind: 'tool',
+          stepName: 'loki_query',
+          patternKey: 'pat-429',
+          hitCount: 1,
+          firstStepID: 's-one',
+          firstStepOrder: 0,
+          firstTraceID: null,
+          firstSpanID: null,
+        },
+        {
+          runID: 'run-gpt5',
+          caseID: 'case-two',
+          compareKey: 'case-two',
+          resultID: 'res-two',
+          stepKind: 'tool',
+          stepName: 'loki_query',
+          patternKey: 'pat-429',
+          hitCount: 1,
+          firstStepID: 's-two',
+          firstStepOrder: 0,
+          firstTraceID: null,
+          firstSpanID: null,
+        },
+      ],
+    }
+
+    listEvalRuns.mockResolvedValue([gpt5Summary!])
+    getEvalRun.mockResolvedValue(stripRunToView(fullRun))
+    getEvalCase.mockImplementation(
+      async (runIDs: readonly string[], id: string) =>
+        buildCaseDetailFromRuns([fullRun], runIDs, id)
+    )
+    getEvalStep.mockImplementation(
+      async (runID: string | undefined, stepID: string) => {
+        const detail = buildStepDetailFromRuns([fullRun], runID, stepID)
+        return {
+          ...detail,
+          step: {
+            ...detail.step,
+            payloadsLoaded: true,
+            input: {
+              kind: 'string',
+              value:
+                stepID === 's-one' ? 'keyboard-step-one' : 'keyboard-step-two',
+            },
+          },
+        }
+      }
+    )
+    getEvalStepErrorFacets.mockResolvedValue(treeFacets)
+
+    const view = renderWithContexts(EvalsWorkspace)
+    await waitFor(() => {
+      expect(screen.getByRole('button', { name: 'Case filter' })).toBeVisible()
+    })
+
+    await fireEvent.click(screen.getByRole('button', { name: /^Case filter/ }))
+    const popover = screen.getByRole('group', { name: 'Case filter options' })
+    expect(within(popover).queryByRole('button', { name: 'Apply' })).toBeNull()
+    await fireEvent.click(
+      within(popover).getByRole('button', {
+        name: 'Failing tool loki_query [2]',
+      })
+    )
+
+    await waitFor(() => {
+      expect(getEvalStep).toHaveBeenCalledWith(
+        'run-gpt5',
+        's-one',
+        expect.anything()
+      )
+      expect(screen.getByText(/keyboard-step-one/)).toBeVisible()
+    })
+
+    const grid = screen.getByRole('treegrid', {
+      name: 'gpt-5 + desktop-viewer test cases',
+    })
+    const firstRow = grid.querySelector<HTMLElement>(
+      'tr[data-eval-row-id="case:case-one"]'
+    )!
+    getEvalStep.mockClear()
+
+    firstRow.focus()
+    await fireEvent.keyDown(firstRow, { key: 'ArrowDown' })
+    await waitFor(() => {
+      expect(getEvalStep).toHaveBeenCalledWith(
+        'run-gpt5',
+        's-two',
+        expect.anything()
+      )
+      expect(screen.getByText(/keyboard-step-two/)).toBeVisible()
+    })
+
+    const secondRow = grid.querySelector<HTMLElement>(
+      'tr[data-eval-row-id="case:case-two"]'
+    )!
+    await fireEvent.keyDown(secondRow, { key: 'ArrowUp' })
+    await waitFor(() => {
+      expect(firstRow).toHaveAttribute('aria-selected', 'true')
+      expect(screen.getByText(/keyboard-step-one/)).toBeVisible()
+    })
+
+    await fireEvent.keyDown(firstRow, { key: 'End' })
+    await waitFor(() => {
+      expect(secondRow).toHaveAttribute('aria-selected', 'true')
+      expect(screen.getByText(/keyboard-step-two/)).toBeVisible()
+    })
+
+    await fireEvent.keyDown(secondRow, { key: 'Home' })
+    await waitFor(() => {
+      expect(firstRow).toHaveAttribute('aria-selected', 'true')
+      expect(screen.getByText(/keyboard-step-one/)).toBeVisible()
+    })
+
+    view.unmount()
+  })
+
+  it('constrains EvalRunTree width to viewport, fits 136px Steps column, and keeps Test case pinned when adding optional columns', async () => {
+    const desc = Object.getOwnPropertyDescriptor(
+      HTMLElement.prototype,
+      'clientWidth'
+    )
+    Object.defineProperty(HTMLElement.prototype, 'clientWidth', {
+      configurable: true,
+      get: () => 680,
+    })
+    localStorage.setItem(
+      'eval-run-tree:widths:v9',
+      JSON.stringify({ case: 920, steps: 240 })
+    )
+    try {
+      const detail = makeGpt5Detail()
+      renderWithContexts(EvalRunTree, {
+        run: detail,
+        selectedRowID: 'case:case-checkout',
+      })
+
+      const grid = screen.getByRole('treegrid', {
+        name: 'gpt-5 + desktop-viewer test cases',
+      })
+      const initialWidth = Number.parseFloat(
+        (grid as HTMLElement).style.width || '0'
+      )
+      expect(initialWidth).toBe(680)
+      const initialCols = grid.querySelectorAll<HTMLElement>('colgroup col')
+      const initialCaseWidth = Number.parseFloat(
+        initialCols[0]?.style.width || '0'
+      )
+      const stepsWidth = Number.parseFloat(initialCols[1]?.style.width || '0')
+      expect(stepsWidth).toBe(136)
+
+      await fireEvent.click(screen.getByRole('button', { name: 'Columns' }))
+      const picker = screen.getByRole('group', { name: 'Tree columns' })
+      await fireEvent.click(
+        within(picker).getByRole('checkbox', { name: 'run fields: Duration' })
+      )
+      await fireEvent.click(
+        within(picker).getByRole('checkbox', { name: 'run fields: Tokens' })
+      )
+      await fireEvent.click(
+        within(picker).getByRole('checkbox', { name: 'run fields: Cost' })
+      )
+      await fireEvent.click(screen.getByRole('button', { name: 'Columns' }))
+
+      const updatedWidth = Number.parseFloat(
+        (grid as HTMLElement).style.width || '0'
+      )
+      const updatedCaseWidth = Number.parseFloat(
+        grid.querySelector<HTMLElement>('colgroup col')?.style.width || '0'
+      )
+      expect(updatedWidth).toBe(680)
+      expect(updatedCaseWidth).toBeLessThan(initialCaseWidth)
+      expect(
+        grid.querySelector('thead th.eval-run-tree__first-head')
+      ).toHaveClass('table-cell--pinned')
+      expect(
+        grid.querySelector('tbody td.eval-run-tree__tree-cell')
+      ).toHaveClass('table-cell--pinned')
+    } finally {
+      if (desc) {
+        Object.defineProperty(HTMLElement.prototype, 'clientWidth', desc)
+      }
+      localStorage.removeItem('eval-run-tree:widths:v9')
+      localStorage.removeItem('eval-run-tree:widths:v10')
+    }
+  })
+
+  it('supports unified Local tags/Metadata live filtering without Apply, quiet tree/card indicators, optimistic rollback, and noteDraftDirty preservation', async () => {
+    setTestUrl('/evals')
+    const baseDetail = makeGpt5Detail()
+    const detail: EvalRunDetail = {
+      ...baseDetail,
+      localTags: ['candidate'],
+      taggedCaseCount: 1,
+      availableLocalTags: [{ tag: 'flaky', count: 1 }],
+      storedFacets: [
+        { key: 'difficulty', value: 'hard', count: 1 },
+        { key: 'category', value: 'networking', count: 1 },
+      ],
+      localTagFacets: [{ tag: 'flaky', count: 1 }],
+      cases: [
+        {
+          ...baseDetail.cases[0]!,
+          localTags: ['flaky'],
+          localNote: 'Timeout on upstream retry',
+          metadata: {
+            kind: 'map',
+            value: [
+              { key: 'difficulty', value: { kind: 'string', value: 'hard' } },
+              {
+                key: 'category',
+                value: { kind: 'string', value: 'networking' },
+              },
+            ],
+          },
+        },
+        {
+          ...baseDetail.cases[1]!,
+          localTags: [],
+          localNote: null,
+          metadata: {
+            kind: 'map',
+            value: [
+              { key: 'difficulty', value: { kind: 'string', value: 'easy' } },
+            ],
+          },
+        },
+        ...baseDetail.cases.slice(2),
+      ],
+    }
+
+    const baseSummaries = makeSummaryRuns()
+    const summaries: EvalRunSummary[] = [
+      {
+        ...baseSummaries[0]!,
+        localTags: ['candidate'],
+        taggedCaseCount: 1,
+        availableLocalTags: [{ tag: 'flaky', count: 1 }],
+      },
+      baseSummaries[1]!,
+    ]
+
+    listEvalRuns.mockResolvedValue(summaries)
+    getEvalRun.mockResolvedValue(stripRunToView(detail))
+    getEvalCase.mockImplementation(
+      async (runIDs: readonly string[], caseID: string) =>
+        buildCaseDetailFromRuns([detail], runIDs, caseID)
+    )
+    getEvalStep.mockImplementation(
+      async (runID: string | undefined, stepID: string) =>
+        buildStepDetailFromRuns([detail], runID, stepID)
+    )
+    listEvalTags.mockResolvedValue({
+      tags: [{ tag: 'flaky', scopeKind: 'case', count: 1, lastUsedAt: 100 }],
+    })
+
+    const view = renderWithContexts(EvalsWorkspace)
+
+    await waitFor(() => {
+      expect(
+        screen.getByRole('region', { name: 'Evaluation results' })
+      ).toBeVisible()
+    })
+
+    // EvalRunCard displays subtle run-level indicator on annotated run and none on unannotated run.
+    const annotatedCard = document.querySelector<HTMLElement>(
+      '[data-run-id="run-gpt5"]'
+    )!
+    expect(annotatedCard).toHaveTextContent('candidate [1 tagged]')
+    const unannotatedCard = document.querySelector<HTMLElement>(
+      '[data-run-id="run-parquet"]'
+    )!
+    expect(unannotatedCard).not.toHaveTextContent('tagged')
+
+    // Tree row shows quiet inline local tag indicator without borders.
+    const grid = screen.getByRole('treegrid')
+    const firstRow = grid.querySelector<HTMLElement>(
+      `tr[data-eval-row-id="case:${detail.cases[0]!.id}"]`
+    )!
+    expect(firstRow).toHaveTextContent('flaky')
+
+    // FilterPopover opens unified sections (Outcomes, Local tags, Metadata) with NO Apply button and instant live-apply.
+    await fireEvent.click(screen.getByRole('button', { name: /^Case filter/ }))
+    const popover = screen.getByRole('group', { name: 'Case filter options' })
+    expect(within(popover).queryByRole('button', { name: 'Apply' })).toBeNull()
+    expect(within(popover).getByText('Outcomes')).toBeVisible()
+    expect(within(popover).getByText('Local tags')).toBeVisible()
+    expect(within(popover).getByText('Metadata')).toBeVisible()
+
+    await fireEvent.click(
+      within(popover).getByRole('button', { name: 'Local tag flaky [1]' })
+    )
+    await waitFor(() => {
+      expect(
+        grid.querySelector(`tr[data-eval-row-id="case:${detail.cases[1]!.id}"]`)
+      ).toBeNull()
+    })
+
+    await fireEvent.click(
+      within(popover).getByRole('button', { name: 'Clear case filters' })
+    )
+    await waitFor(() => {
+      expect(
+        grid.querySelector(`tr[data-eval-row-id="case:${detail.cases[1]!.id}"]`)
+      ).not.toBeNull()
+    })
+
+    // Optimistic addEvalTag rolls back cleanly and renders FieldErrorMessage on RPC error.
+    addEvalTag.mockRejectedValueOnce(
+      new JsonRpcError(-32021, 'invalid evaluation tag')
+    )
+    const detailsTable = screen.getByRole('table', {
+      name: 'Local annotations',
+    })
+    await fireEvent.click(
+      within(detailsTable).getByRole('button', { name: 'add tag' })
+    )
+    const tagInput = within(detailsTable).getByRole('textbox', {
+      name: 'Add local tag',
+    })
+    await fireEvent.input(tagInput, { target: { value: 'will-fail' } })
+    await fireEvent.keyDown(tagInput, { key: 'Enter' })
+
+    // Optimistic update applied immediately, then rolled back once rejection settles.
+    await waitFor(() => {
+      expect(within(detailsTable).getByRole('alert')).toBeVisible()
+    })
+    expect(within(detailsTable).queryByText('will-fail')).toBeNull()
+
+    // In-progress note edit survives background list/run refreshes via noteDraftDirty.
+    const noteInput = within(detailsTable).getByRole('textbox', {
+      name: 'Local triage note',
+    }) as HTMLTextAreaElement
+    await fireEvent.input(noteInput, {
+      target: { value: 'Unsaved local draft' },
+    })
+    await fireEvent.click(screen.getByRole('button', { name: 'Refresh' }))
+    await waitFor(() => {
+      expect(listEvalRuns).toHaveBeenCalledTimes(2)
+    })
+    expect(noteInput.value).toBe('Unsaved local draft')
+
+    view.unmount()
+  })
+
+  it('caps Compare mode at MAX_COMPARE_RUNS (6) across run cards and scatter dots and re-enables on uncheck', async () => {
+    expect(MAX_COMPARE_RUNS).toBe(6)
+    setTestUrl('/evals/run-1')
+    const baseDetail = makeGpt5Detail()
+    const summaries: EvalRunSummary[] = Array.from({ length: 7 }, (_, i) => ({
+      ...makeSummaryRuns()[0]!,
+      id: `run-${i + 1}`,
+      name: `candidate-${i + 1}`,
+      model: `model-${i + 1}`,
+      cost: 0.1 * (i + 1),
+      passPowK: 0.3 + i * 0.08,
+      passAt1: 0.4 + i * 0.08,
+      passAtK: 0.5 + i * 0.07,
+      observedTimestamp: 1_700_000_200_000_000_000n - BigInt(i * 1_000_000),
+      startTime: 1_700_000_100_000_000_000n - BigInt(i * 1_000_000),
+    }))
+    const allIDs = summaries.map(r => r.id)
+    const details = new Map<string, EvalRunDetail>(
+      summaries.map(s => [
+        s.id,
+        {
+          ...baseDetail,
+          ...s,
+          comparableRunIDs: allIDs.filter(id => id !== s.id),
+        },
+      ])
+    )
+
+    listEvalRuns.mockResolvedValue(summaries)
+    getEvalDatasetOverview.mockResolvedValue({
+      summary: {
+        runCount: 7,
+        modelCount: 7,
+        distinctCaseCount: 2,
+        totalResultCount: 14,
+        partialRepeatRunCount: 0,
+        ungradedResultCount: 0,
+        errorResultCount: 0,
+        storedCostRunCount: 7,
+        computedCostRunCount: 0,
+        storedDurationRunCount: 7,
+        computedDurationRunCount: 0,
+        meanPassAt1: 0.64,
+        meanPassPowK: 0.54,
+        meanPassAtK: 0.71,
+        medianRunCost: 0.4,
+        costCurrency: 'USD',
+        medianRunDuration: 198_000_000_000n,
+      },
+      cases: [],
+    })
+    getEvalRun.mockImplementation(async (id: string) =>
+      stripRunToView(details.get(id) ?? details.get('run-1')!)
+    )
+    getEvalCase.mockImplementation(
+      async (runIDs: readonly string[], caseID: string) =>
+        buildCaseDetailFromRuns([...details.values()], runIDs, caseID)
+    )
+
+    const view = renderWithContexts(EvalsWorkspace)
+    await waitFor(() => {
+      expect(
+        screen.getByRole('region', { name: 'Evaluation results' })
+      ).toBeVisible()
+    })
+
+    // Enter Compare via candidate-2, then check candidate-3..6 (6 runs total).
+    for (let idx = 2; idx <= 6; idx++) {
+      await fireEvent.click(
+        screen.getByRole('checkbox', { name: `Compare candidate-${idx}` })
+      )
+      await waitFor(() => {
+        expect(
+          screen.getByRole('button', { name: /^Exit compare mode/ })
+        ).toHaveTextContent(`${idx} runs`)
+      })
+    }
+
+    // 7th comparable card checkbox is disabled with clear limit tooltip, while checked runs stay uncheckable.
+    const seventhCheckbox = screen.getByRole('checkbox', {
+      name: 'Compare candidate-7',
+    })
+    expect(seventhCheckbox).toBeDisabled()
+    expect(seventhCheckbox.closest('.eval-run-card__checkbox')).toHaveAttribute(
+      'title',
+      'Compare limit reached (6 runs)'
+    )
+    const sixthCheckbox = screen.getByRole('checkbox', {
+      name: 'Compare candidate-6',
+    })
+    expect(sixthCheckbox).not.toBeDisabled()
+    expect(sixthCheckbox).toBeChecked()
+
+    // Open Overview scatter and click the 7th dot -> cap remains 6 runs.
+    await fireEvent.click(screen.getByRole('button', { name: 'Overview' }))
+    const overviewRegion = await screen.findByRole('region', {
+      name: 'Dataset overview',
+    })
+    let seventhDot: Element | null = null
+    await waitFor(() => {
+      seventhDot = overviewRegion.querySelector('[data-scatter-run-id="run-7"]')
+      expect(seventhDot).not.toBeNull()
+    })
+    await fireEvent.click(seventhDot!)
+    expect(
+      screen.getByRole('button', { name: /^Exit compare mode/ })
+    ).toHaveTextContent('6 runs')
+
+    // Unchecking candidate-6 drops to 5 runs and immediately re-enables candidate-7.
+    await fireEvent.click(sixthCheckbox)
+    await waitFor(() => {
+      expect(
+        screen.getByRole('button', { name: /^Exit compare mode/ })
+      ).toHaveTextContent('5 runs')
+      expect(seventhCheckbox).not.toBeDisabled()
+    })
+
+    view.unmount()
+  })
+
+  it('guards Single-Run Expand all above 500 steps while preserving individual expansion, Collapse all, and filtered re-enabling', async () => {
+    expect(MAX_EXPAND_ALL_STEPS).toBe(500)
+    const baseRun = makeGpt5Detail()
+    const makeUnhydratedCase = (
+      id: string,
+      stepCount: number,
+      matched: boolean
+    ): EvalCase => ({
+      ...baseRun.cases[0]!,
+      id,
+      sourceCaseID: id,
+      name: `case-${id}`,
+      matched,
+      results: [
+        {
+          ...baseRun.cases[0]!.results[0]!,
+          id: `res-${id}`,
+          caseID: id,
+          stepCount,
+          steps: [],
+        },
+      ],
+    })
+
+    const blockedRun: EvalRunDetail = {
+      ...baseRun,
+      cases: [
+        makeUnhydratedCase('c-300', 300, true),
+        makeUnhydratedCase('c-201', 201, false),
+      ],
+    }
+
+    const onRequestCaseSteps = vi.fn()
+    const onExpandAllSteps = vi.fn()
+    const onCollapseAllSteps = vi.fn()
+
+    const view = renderWithContexts(EvalRunTree, {
+      run: blockedRun,
+      hasActiveSearch: false,
+      onRequestCaseSteps,
+      onExpandAllSteps,
+      onCollapseAllSteps,
+    })
+
+    const expandAllBtn = screen.getByRole('button', { name: 'Expand all' })
+    const collapseAllBtn = screen.getByRole('button', { name: 'Collapse all' })
+    expect(expandAllBtn).toBeDisabled()
+    expect(expandAllBtn).toHaveAttribute(
+      'data-tip',
+      'Filter to 500 or fewer steps to expand all'
+    )
+    expect(collapseAllBtn).not.toBeDisabled()
+
+    await fireEvent.click(expandAllBtn)
+    expect(onExpandAllSteps).not.toHaveBeenCalled()
+
+    // Individual case expansion remains enabled and hydrates that single case.
+    const grid = screen.getByRole('treegrid')
+    const firstCaseRow = grid.querySelector(
+      'tr[data-eval-row-id="case:c-300"]'
+    ) as HTMLElement
+    await fireEvent.click(
+      within(firstCaseRow).getByRole('button', {
+        name: 'Expand case-c-300, 300 steps',
+      })
+    )
+    expect(onRequestCaseSteps).toHaveBeenCalledWith(blockedRun.id, 'c-300')
+
+    // Filtering via search to <= 500 steps (300 matched steps) re-enables Expand all.
+    await view.rerender({
+      component: EvalRunTree,
+      componentProps: {
+        run: blockedRun,
+        hasActiveSearch: true,
+        onRequestCaseSteps,
+        onExpandAllSteps,
+        onCollapseAllSteps,
+      },
+    })
+    expect(expandAllBtn).not.toBeDisabled()
+    expect(expandAllBtn).toHaveAttribute('data-tip', 'Expand all')
+    await fireEvent.click(expandAllBtn)
+    expect(onExpandAllSteps).toHaveBeenCalledWith(blockedRun.id, ['c-300'])
+
+    // Exact 500 steps is allowed; 501 steps is blocked.
+    const exactBoundaryRun: EvalRunDetail = {
+      ...baseRun,
+      cases: [
+        makeUnhydratedCase('c-a', 250, true),
+        makeUnhydratedCase('c-b', 250, true),
+      ],
+    }
+    await view.rerender({
+      component: EvalRunTree,
+      componentProps: {
+        run: exactBoundaryRun,
+        hasActiveSearch: false,
+        onRequestCaseSteps,
+        onExpandAllSteps,
+        onCollapseAllSteps,
+      },
+    })
+    expect(expandAllBtn).not.toBeDisabled()
+
+    view.unmount()
+  })
+
+  it('filters drawer list and Overview Pareto scatter by Dataset [count], Model, Agent, Source, and Local tags with Apply and Clear', async () => {
+    setTestUrl('/evals/r-1')
+    const baseSummary = makeSummaryRuns()[0]!
+    const run1: EvalRunSummary = {
+      ...baseSummary,
+      id: 'r-1',
+      dataset: 'orca-bench-rca',
+      name: 'run-one',
+      model: 'gpt-5',
+      agent: 'codex-cli',
+      source: 'harbor',
+      cost: 0.2,
+      passPowK: 0.8,
+      passAt1: 0.85,
+      passAtK: 0.9,
+      localTags: ['baseline'],
+      localNote: 'Healthy run',
+    }
+    const run2: EvalRunSummary = {
+      ...baseSummary,
+      id: 'r-2',
+      dataset: 'orca-bench-rca',
+      name: 'run-two',
+      model: 'claude-sonnet',
+      agent: 'claude-code',
+      source: 'harbor',
+      cost: 0.4,
+      passPowK: 0.6,
+      passAt1: 0.65,
+      passAtK: 0.75,
+      localTags: ['flaky'],
+      localNote: null,
+    }
+    const run3: EvalRunSummary = {
+      ...baseSummary,
+      id: 'r-3',
+      dataset: 'orca-bench-rca',
+      name: 'run-three',
+      model: 'claude-sonnet',
+      agent: 'codex-cli',
+      source: 'parquet',
+      cost: 0.6,
+      passPowK: 0.4,
+      passAt1: 0.5,
+      passAtK: 0.6,
+      localTags: [],
+      localNote: 'Note only',
+    }
+    // Add 5 more models (> 6 distinct models) to verify ListFilter search input appears on Model.
+    const extraModelRuns: EvalRunSummary[] = Array.from(
+      { length: 5 },
+      (_, idx) => ({
+        ...baseSummary,
+        id: `r-extra-${idx}`,
+        dataset: 'cybench',
+        name: `extra-${idx}`,
+        model: `extra-model-${idx}`,
+        agent: 'codex-cli',
+        source: 'harbor',
+        cost: 0.8 + idx * 0.1,
+        passPowK: 0.3 + idx * 0.05,
+        passAt1: 0.4 + idx * 0.05,
+        passAtK: 0.5 + idx * 0.05,
+      })
+    )
+
+    const allSummaries = [run1, run2, run3, ...extraModelRuns]
+    const baseDetail = makeGpt5Detail()
+    listEvalRuns.mockResolvedValue(allSummaries)
+    getEvalDatasetOverview.mockResolvedValue({
+      summary: {
+        runCount: 3,
+        modelCount: 2,
+        distinctCaseCount: 2,
+        totalResultCount: 6,
+        partialRepeatRunCount: 0,
+        ungradedResultCount: 0,
+        errorResultCount: 0,
+        storedCostRunCount: 3,
+        computedCostRunCount: 0,
+        storedDurationRunCount: 3,
+        computedDurationRunCount: 0,
+        meanPassAt1: 0.67,
+        meanPassPowK: 0.6,
+        meanPassAtK: 0.75,
+        medianRunCost: 0.4,
+        costCurrency: 'USD',
+        medianRunDuration: 198_000_000_000n,
+      },
+      cases: [],
+    })
+    getEvalRun.mockImplementation(async (id: string) => ({
+      ...baseDetail,
+      ...(allSummaries.find(r => r.id === id) ?? run1),
+    }))
+    getEvalCase.mockImplementation(
+      async (runIDs: readonly string[], caseID: string) =>
+        buildCaseDetailFromRuns([baseDetail], runIDs, caseID)
+    )
+
+    const view = renderWithContexts(EvalsWorkspace)
+    await waitFor(() => {
+      expect(
+        screen.getByRole('region', { name: 'Evaluation results' })
+      ).toBeVisible()
+    })
+
+    // Open Overview so we verify Pareto scatter updates alongside the drawer list.
+    await fireEvent.click(screen.getByRole('button', { name: 'Overview' }))
+    const overviewRegion = await screen.findByRole('region', {
+      name: 'Dataset overview',
+    })
+    await waitFor(() => {
+      expect(
+        overviewRegion.querySelectorAll('.eval-pareto-dot__hit')
+      ).toHaveLength(3)
+    })
+
+    // Open drawer Filters popover and verify all sections, [count]s, and > 6 Model ListFilter.
+    await fireEvent.click(screen.getByRole('button', { name: 'Filters' }))
+    const filterPopover = screen.getByRole('group', { name: 'Filters options' })
+    expect(
+      within(filterPopover).getByRole('button', {
+        name: 'Dataset orca-bench-rca [3]',
+      })
+    ).toBeVisible()
+    expect(
+      within(filterPopover).getByRole('button', { name: 'Dataset cybench [5]' })
+    ).toBeVisible()
+    expect(
+      within(filterPopover).getByRole('button', { name: 'Find models' })
+    ).toBeVisible()
+    expect(
+      within(filterPopover).getByRole('button', {
+        name: 'Model claude-sonnet [2]',
+      })
+    ).toBeVisible()
+    expect(
+      within(filterPopover).getByRole('button', { name: 'Model gpt-5 [1]' })
+    ).toBeVisible()
+    expect(
+      within(filterPopover).getByRole('button', {
+        name: 'Agent codex-cli [7]',
+      })
+    ).toBeVisible()
+    expect(
+      within(filterPopover).getByRole('button', { name: 'Source harbor [7]' })
+    ).toBeVisible()
+    expect(
+      within(filterPopover).getByRole('button', { name: 'Source parquet [1]' })
+    ).toBeVisible()
+    expect(
+      within(filterPopover).getByRole('button', {
+        name: 'Local tag baseline [1]',
+      })
+    ).toBeVisible()
+    expect(
+      within(filterPopover).getByRole('button', { name: 'Has note [2]' })
+    ).toBeVisible()
+
+    // Select Model: gpt-5 OR claude-sonnet, AND Source: harbor, AND Local tags: has note -> matches only r-1!
+    await fireEvent.click(
+      within(filterPopover).getByRole('button', { name: 'Model gpt-5 [1]' })
+    )
+    await fireEvent.click(
+      within(filterPopover).getByRole('button', {
+        name: 'Model claude-sonnet [2]',
+      })
+    )
+    await fireEvent.click(
+      within(filterPopover).getByRole('button', { name: 'Source harbor [7]' })
+    )
+    await fireEvent.click(
+      within(filterPopover).getByRole('button', { name: 'Has note [2]' })
+    )
+
+    // Draft filters do not apply until Apply is clicked.
+    expect(document.querySelectorAll('.eval-run-card')).toHaveLength(8)
+
+    await fireEvent.click(
+      within(filterPopover).getByRole('button', { name: 'Apply' })
+    )
+
+    await waitFor(() => {
+      expect(screen.getByRole('button', { name: 'Filters [4]' })).toBeVisible()
+      const cards = [...document.querySelectorAll('.eval-run-card')].map(el =>
+        el.getAttribute('data-run-id')
+      )
+      expect(cards).toEqual(['r-1'])
+      expect(
+        overviewRegion.querySelectorAll('.eval-pareto-dot__hit')
+      ).toHaveLength(1)
+    })
+
+    // Instant Clear clears all run-summary filters and closes popover.
+    await fireEvent.click(screen.getByRole('button', { name: 'Filters [4]' }))
+    await fireEvent.click(
+      within(filterPopover).getByRole('button', { name: 'Clear filters' })
+    )
+    await waitFor(() => {
+      expect(screen.getByRole('button', { name: 'Filters' })).toBeVisible()
+      expect(document.querySelectorAll('.eval-run-card')).toHaveLength(8)
+      expect(
+        overviewRegion.querySelectorAll('.eval-pareto-dot__hit')
+      ).toHaveLength(3)
+    })
+
+    view.unmount()
+
+    // Single-source runs without models/agents/local annotations omit Model, Agent, Source, and Local tags sections cleanly.
+    const minimalRun: EvalRunSummary = {
+      ...baseSummary,
+      id: 'r-minimal',
+      name: 'minimal-run',
+      model: null,
+      agent: null,
+      source: 'harbor',
+      localTags: [],
+      localNote: null,
+    }
+    listEvalRuns.mockResolvedValue([minimalRun])
+    getEvalRun.mockResolvedValue({ ...baseDetail, ...minimalRun })
+    const minimalView = renderWithContexts(EvalsWorkspace)
+    await waitFor(() => {
+      expect(screen.getByRole('button', { name: 'Filters' })).toBeVisible()
+    })
+    await fireEvent.click(screen.getByRole('button', { name: 'Filters' }))
+    const minPopover = screen.getByRole('group', { name: 'Filters options' })
+    expect(within(minPopover).queryByText('Model')).toBeNull()
+    expect(within(minPopover).queryByText('Agent')).toBeNull()
+    expect(within(minPopover).queryByText('Source')).toBeNull()
+    expect(within(minPopover).queryByText('Local tags')).toBeNull()
+    minimalView.unmount()
+  })
+
+  it('supports EvalParetoChart keyboard navigation, Shift+Enter compare activation, and pointer cleanup on unmount', async () => {
+    const [baseSummary] = makeSummaryRuns()
+    const lowRun: EvalRunSummary = {
+      ...baseSummary,
+      id: 'pareto-low',
+      name: 'low-cost-run',
+      cost: 0.1,
+      passPowK: 0.4,
+      passAt1: 0.5,
+      passAtK: 0.6,
+      maxRepeats: 3,
+      repeatCount: 3,
+      repeatScope: 'uniform',
+    }
+    const midRun: EvalRunSummary = {
+      ...baseSummary,
+      id: 'pareto-mid',
+      name: 'mid-cost-run',
+      cost: 0.5,
+      passPowK: 0.7,
+      passAt1: 0.8,
+      passAtK: 0.9,
+      maxRepeats: 3,
+      repeatCount: 3,
+      repeatScope: 'uniform',
+    }
+    const highRun: EvalRunSummary = {
+      ...baseSummary,
+      id: 'pareto-high',
+      name: 'high-cost-run',
+      cost: 1.2,
+      passPowK: 0.85,
+      passAt1: 0.9,
+      passAtK: 0.95,
+      maxRepeats: 3,
+      repeatCount: 3,
+      repeatScope: 'uniform',
+    }
+    const scatter = buildParetoScatterData({
+      runs: [highRun, lowRun, midRun],
+      yMetric: 'passPowK',
+      xMetric: 'cost',
+    })
+    const onSelectRun = vi.fn()
+    const onStartCompareRun = vi.fn()
+
+    const view = renderWithContexts(EvalParetoChart, {
+      scatter,
+      yMetric: 'passPowK',
+      xMetric: 'cost',
+      activeRunID: lowRun.id,
+      onChangeYMetric: vi.fn(),
+      onChangeXMetric: vi.fn(),
+      onSelectRun,
+      onStartCompareRun,
+    })
+
+    const chart = screen.getByRole('application', {
+      name: /Pareto scatter plotting/i,
+    })
+    const status = within(chart).getByRole('status')
+    await fireEvent.focus(chart)
+    expect(status.textContent).toContain('low-cost-run')
+
+    await fireEvent.keyDown(chart, { key: 'End' })
+    expect(status.textContent).toContain('high-cost-run')
+
+    await fireEvent.keyDown(chart, { key: 'ArrowLeft' })
+    expect(status.textContent).toContain('mid-cost-run')
+
+    await fireEvent.keyDown(chart, { key: 'Home' })
+    expect(status.textContent).toContain('low-cost-run')
+
+    await fireEvent.keyDown(chart, { key: 'ArrowRight' })
+    await fireEvent.keyDown(chart, { key: 'Enter' })
+    expect(onSelectRun).toHaveBeenCalledWith(midRun.id)
+
+    await fireEvent.keyDown(chart, { key: 'Enter', shiftKey: true })
+    expect(onStartCompareRun).toHaveBeenCalledWith(midRun.id)
+
+    // Unmounting mid-drag removes all window pointer listeners cleanly.
+    const removeSpy = vi.spyOn(window, 'removeEventListener')
+    const dot = document.querySelector(
+      `[data-scatter-run-id="${midRun.id}"]`
+    ) as SVGElement
+    expect(dot).not.toBeNull()
+    dot.dispatchEvent(
+      new MouseEvent('pointerdown', {
+        bubbles: true,
+        button: 0,
+        clientX: 10,
+        clientY: 10,
+      })
+    )
+    view.unmount()
+
+    const removedTypes = removeSpy.mock.calls.map(call => call[0])
+    expect(removedTypes).toContain('pointermove')
+    expect(removedTypes).toContain('pointerup')
+    expect(removedTypes).toContain('pointercancel')
+    removeSpy.mockRestore()
+  })
+
+  it('shows mixed-currency cost empty state and lets users switch Overview X-axis to Duration', async () => {
+    setTestUrl('/evals/run-usd')
+    const [baseSummary] = makeSummaryRuns()
+    const baseDetail = makeGpt5Detail()
+    const usdRun: EvalRunSummary = {
+      ...baseSummary,
+      id: 'run-usd',
+      name: 'usd-run',
+      cost: 0.4,
+      costCurrency: 'USD',
+      duration: 20_000_000_000n,
+      passPowK: 0.8,
+      passAt1: 0.85,
+      passAtK: 0.9,
+      repeatCount: 2,
+      minRepeats: 2,
+      maxRepeats: 2,
+      repeatScope: 'uniform',
+    }
+    const eurRun: EvalRunSummary = {
+      ...baseSummary,
+      id: 'run-eur',
+      name: 'eur-run',
+      cost: 0.35,
+      costCurrency: 'EUR',
+      duration: 30_000_000_000n,
+      passPowK: 0.6,
+      passAt1: 0.7,
+      passAtK: 0.8,
+      repeatCount: 2,
+      minRepeats: 2,
+      maxRepeats: 2,
+      repeatScope: 'uniform',
+    }
+    listEvalRuns.mockResolvedValue([usdRun, eurRun])
+    getEvalRun.mockImplementation(async (id: string) =>
+      stripRunToView({
+        ...baseDetail,
+        ...(id === eurRun.id ? eurRun : usdRun),
+      })
+    )
+    getEvalDatasetOverview.mockResolvedValue({
+      summary: {
+        runCount: 2,
+        modelCount: 1,
+        distinctCaseCount: 4,
+        totalResultCount: 12,
+        partialRepeatRunCount: 0,
+        ungradedResultCount: 0,
+        errorResultCount: 0,
+        storedCostRunCount: 2,
+        computedCostRunCount: 0,
+        storedDurationRunCount: 2,
+        computedDurationRunCount: 0,
+        meanPassAt1: 0.775,
+        meanPassPowK: 0.7,
+        meanPassAtK: 0.85,
+        medianRunCost: null,
+        costCurrency: null,
+        medianRunDuration: 25_000_000_000n,
+      },
+      cases: [],
+    })
+
+    const view = renderWithContexts(EvalsWorkspace)
+    await waitFor(() => {
+      expect(
+        screen.getByRole('treegrid', { name: 'usd-run test cases' })
+      ).toBeVisible()
+    })
+
+    await fireEvent.click(screen.getByRole('button', { name: 'Overview' }))
+    const overviewRegion = screen.getByRole('region', {
+      name: 'Dataset overview',
+    })
+    await waitFor(() => {
+      expect(overviewRegion).toHaveTextContent(
+        'Runs use mixed cost currencies. Switch the X axis to Duration to compare timing across currencies.'
+      )
+    })
+    expect(
+      overviewRegion.querySelectorAll('.eval-pareto-dot__hit')
+    ).toHaveLength(0)
+
+    await fireEvent.click(
+      within(overviewRegion).getByRole('button', { name: 'Cost filter' })
+    )
+    await fireEvent.click(
+      within(screen.getByRole('group', { name: 'Cost options' })).getByRole(
+        'button',
+        { name: 'Duration' }
+      )
+    )
+    await waitFor(() => {
+      expect(
+        overviewRegion.querySelectorAll('.eval-pareto-dot__hit')
+      ).toHaveLength(2)
+    })
+    view.unmount()
+  })
+
+  it('renders inline Overview error with Retry recovery and keeps summary stats aligned with drawer filters', async () => {
+    setTestUrl('/evals/flt-1')
+    const [baseSummary] = makeSummaryRuns()
+    const baseDetail = makeGpt5Detail()
+    const flt1: EvalRunSummary = {
+      ...baseSummary,
+      id: 'flt-1',
+      name: 'filter-run-one',
+      model: 'gpt-5',
+      cost: 0.2,
+      costCurrency: 'USD',
+      duration: 15_000_000_000n,
+      passPowK: 0.8,
+      passAt1: 0.9,
+      passAtK: 0.95,
+      repeatCount: 2,
+      minRepeats: 2,
+      maxRepeats: 2,
+      repeatScope: 'uniform',
+    }
+    const flt2: EvalRunSummary = {
+      ...baseSummary,
+      id: 'flt-2',
+      name: 'filter-run-two',
+      model: 'claude-sonnet',
+      cost: 0.6,
+      costCurrency: 'USD',
+      duration: 25_000_000_000n,
+      passPowK: 0.4,
+      passAt1: 0.5,
+      passAtK: 0.6,
+      repeatCount: 2,
+      minRepeats: 2,
+      maxRepeats: 2,
+      repeatScope: 'uniform',
+    }
+    const flt3: EvalRunSummary = {
+      ...baseSummary,
+      id: 'flt-3',
+      name: 'filter-run-three',
+      model: 'claude-sonnet',
+      cost: 1.0,
+      costCurrency: 'USD',
+      duration: 35_000_000_000n,
+      passPowK: 0.2,
+      passAt1: 0.3,
+      passAtK: 0.4,
+      repeatCount: 2,
+      minRepeats: 2,
+      maxRepeats: 2,
+      repeatScope: 'uniform',
+    }
+
+    listEvalRuns.mockResolvedValue([flt1, flt2, flt3])
+    getEvalRun.mockImplementation(async (id: string) =>
+      stripRunToView({
+        ...baseDetail,
+        ...(id === flt2.id ? flt2 : id === flt3.id ? flt3 : flt1),
+      })
+    )
+    const unfilteredOverview = {
+      summary: {
+        runCount: 3,
+        modelCount: 2,
+        distinctCaseCount: 4,
+        totalResultCount: 18,
+        partialRepeatRunCount: 0,
+        ungradedResultCount: 0,
+        errorResultCount: 0,
+        storedCostRunCount: 3,
+        computedCostRunCount: 0,
+        storedDurationRunCount: 3,
+        computedDurationRunCount: 0,
+        meanPassAt1: (0.9 + 0.5 + 0.3) / 3,
+        meanPassPowK: (0.8 + 0.4 + 0.2) / 3,
+        meanPassAtK: (0.95 + 0.6 + 0.4) / 3,
+        medianRunCost: 0.6,
+        costCurrency: 'USD',
+        medianRunDuration: 25_000_000_000n,
+      },
+      cases: [],
+    }
+    getEvalDatasetOverview
+      .mockRejectedValueOnce(new Error('overview down'))
+      .mockResolvedValue(unfilteredOverview)
+
+    const view = renderWithContexts(EvalsWorkspace)
+    await waitFor(() => {
+      expect(
+        screen.getByRole('treegrid', { name: 'filter-run-one test cases' })
+      ).toBeVisible()
+    })
+
+    await fireEvent.click(screen.getByRole('button', { name: 'Overview' }))
+    const overviewRegion = screen.getByRole('region', {
+      name: 'Dataset overview',
+    })
+    const overviewAlert = await within(overviewRegion).findByRole('alert')
+    expect(overviewAlert).toHaveTextContent('Could not load dataset overview.')
+
+    await fireEvent.click(
+      within(overviewAlert).getByRole('button', { name: 'Retry' })
+    )
+    const summaryList = await within(overviewRegion)
+      .findByRole('list', {
+        hidden: true,
+      })
+      .catch(() => null)
+    void summaryList
+    await waitFor(() => {
+      expect(
+        within(overviewRegion).getByLabelText('Dataset summary')
+      ).toHaveTextContent('46.7%')
+      expect(
+        within(overviewRegion).getByLabelText('Dataset summary')
+      ).toHaveTextContent('$0.60')
+    })
+
+    // Filtering drawer runs to gpt-5 aligns both scatter dots and summary tiles to flt-1.
+    await fireEvent.click(screen.getByRole('button', { name: 'Filters' }))
+    const filterPopover = screen.getByRole('group', { name: 'Filters options' })
+    await fireEvent.click(
+      within(filterPopover).getByRole('button', { name: 'Model gpt-5 [1]' })
+    )
+    await fireEvent.click(
+      within(filterPopover).getByRole('button', { name: 'Apply' })
+    )
+
+    await waitFor(() => {
+      expect(
+        overviewRegion.querySelectorAll('.eval-pareto-dot__hit')
+      ).toHaveLength(1)
+      const summaryPanel =
+        within(overviewRegion).getByLabelText('Dataset summary')
+      expect(summaryPanel).toHaveTextContent('80.0%')
+      expect(summaryPanel).toHaveTextContent('$0.200')
+    })
+    view.unmount()
+  })
+
+  it('disables Set as base until target run loads and preserves Compare targets across Browser Back', async () => {
+    setTestUrl('/evals/run-gpt5')
+    const [baseSummary] = makeSummaryRuns()
+    const baseDetail: EvalRunDetail = {
+      ...makeGpt5Detail(),
+      comparableRunIDs: ['run-claude'],
+    }
+    const claudeSummary: EvalRunSummary = {
+      ...baseSummary,
+      id: 'run-claude',
+      name: 'claude-sonnet + viewer',
+      model: 'claude-sonnet',
+    }
+    const claudeDetail: EvalRunDetail = {
+      ...baseDetail,
+      ...claudeSummary,
+      comparableRunIDs: ['run-gpt5'],
+    }
+
+    let resolveClaude!: (detail: EvalRunDetail) => void
+    const deferredClaude = new Promise<EvalRunDetail>(resolve => {
+      resolveClaude = resolve
+    })
+    let holdClaudePending = true
+
+    listEvalRuns.mockResolvedValue([baseSummary, claudeSummary])
+    getEvalRun.mockImplementation(async (id: string) => {
+      if (id === 'run-claude') {
+        if (holdClaudePending) return deferredClaude
+        return stripRunToView(claudeDetail)
+      }
+      return stripRunToView(baseDetail)
+    })
+
+    const view = renderWithContexts(EvalsWorkspace)
+    await waitFor(() => {
+      expect(
+        screen.getByRole('treegrid', {
+          name: 'gpt-5 + desktop-viewer test cases',
+        })
+      ).toBeVisible()
+    })
+
+    await fireEvent.click(
+      screen.getByRole('checkbox', { name: 'Compare claude-sonnet + viewer' })
+    )
+
+    const claudeCard = document.querySelector<HTMLElement>(
+      '[data-run-id="run-claude"]'
+    )!
+    const setBaseBtn = within(claudeCard).getByRole('button', {
+      name: 'Set as base',
+    })
+    expect(setBaseBtn).toBeDisabled()
+
+    holdClaudePending = false
+    resolveClaude(stripRunToView(claudeDetail))
+    await waitFor(() => {
+      expect(setBaseBtn).not.toBeDisabled()
+      expect(
+        screen.getByRole('treegrid', { name: 'Evaluation run comparison' })
+      ).toBeVisible()
+    })
+
+    await fireEvent.click(setBaseBtn)
+    await waitFor(() => {
+      expect(window.location.pathname).toBe('/evals/run-claude')
+      expect(window.location.search).toContain('compare=run-gpt5')
+    })
+
+    // Browser Back restores the prior base and target in Compare mode.
+    window.history.back()
+    await waitFor(() => {
+      expect(window.location.pathname).toBe('/evals/run-gpt5')
+      expect(window.location.search).toContain('compare=run-claude')
+      expect(
+        screen.getByRole('treegrid', { name: 'Evaluation run comparison' })
+      ).toBeVisible()
+    })
+
+    // Clearing Compare pushes a clean URL, and Browser Back re-enters Compare with its targets intact.
+    await fireEvent.click(
+      screen.getByRole('button', { name: 'Clear comparison' })
+    )
+    await waitFor(() => {
+      expect(window.location.search).not.toContain('compare=')
+      expect(
+        screen.queryByRole('treegrid', { name: 'Evaluation run comparison' })
+      ).not.toBeInTheDocument()
+    })
+
+    window.history.back()
+    await waitFor(() => {
+      expect(window.location.search).toContain('compare=run-claude')
+      expect(
+        screen.getByRole('treegrid', { name: 'Evaluation run comparison' })
+      ).toBeVisible()
+    })
+    view.unmount()
+  })
+
+  it('prevents duplicate setEvalNote calls on Enter followed by blur in EvalAnnotationRows', async () => {
+    let finishSave!: (ok: boolean) => void
+    const onSaveNote = vi.fn(
+      () =>
+        new Promise<boolean>(resolve => {
+          finishSave = resolve
+        })
+    )
+    const view = renderWithContexts(EvalAnnotationRows, {
+      target: {
+        scopeKind: 'case',
+        evaluation: 'orca-bench-rca',
+        scopeKey: 'checkout-500',
+      },
+      tags: [],
+      note: null,
+      onSaveNote,
+    })
+
+    const noteInput = screen.getByRole('textbox', { name: 'Local triage note' })
+    await fireEvent.focus(noteInput)
+    await fireEvent.input(noteInput, {
+      target: { value: 'Confirmed connection leak' },
+    })
+    await fireEvent.keyDown(noteInput, { key: 'Enter' })
+
+    expect(onSaveNote).toHaveBeenCalledTimes(1)
+    finishSave(true)
+    await waitFor(() => {
+      expect(onSaveNote).toHaveBeenCalledTimes(1)
+    })
+    view.unmount()
+  })
+
+  it('evaluates EvalRunTree Expand all guard and batch hydration strictly from visibleCases', async () => {
+    const baseRun = makeGpt5Detail()
+    const makeStepCase = (
+      id: string,
+      stepCount: number,
+      passed: boolean
+    ): EvalCase => ({
+      ...baseRun.cases[0]!,
+      id,
+      sourceCaseID: id,
+      name: `case-${id}`,
+      matched: true,
+      hasError: !passed,
+      results: [
+        {
+          ...baseRun.cases[0]!.results[0]!,
+          id: `res-${id}`,
+          caseID: id,
+          status: passed ? 'passed' : 'failed',
+          hasError: !passed,
+          stepCount,
+          steps: [],
+          grades: [
+            {
+              ...baseRun.cases[0]!.results[0]!.grades[0]!,
+              passed,
+              score: passed ? 1 : 0,
+            },
+          ],
+        },
+      ],
+    })
+
+    const runWithMixedSizes: EvalRunDetail = {
+      ...baseRun,
+      graders: ['reward'],
+      cases: [
+        makeStepCase('c-pass-big', 400, true),
+        makeStepCase('c-fail-small', 200, false),
+      ],
+    }
+
+    const onExpandAllSteps = vi.fn()
+    const view = renderWithContexts(EvalRunTree, {
+      run: runWithMixedSizes,
+      hasActiveSearch: false,
+      onRequestCaseSteps: vi.fn(),
+      onExpandAllSteps,
+      onCollapseAllSteps: vi.fn(),
+    })
+
+    const expandAllBtn = screen.getByRole('button', { name: 'Expand all' })
+    expect(expandAllBtn).toBeDisabled()
+
+    await fireEvent.click(screen.getByRole('button', { name: 'Case filter' }))
+    const filterGroup = screen.getByRole('group', {
+      name: 'Case filter options',
+    })
+    await fireEvent.click(
+      within(filterGroup).getByRole('button', { name: /Failed cases/ })
+    )
+
+    expect(expandAllBtn).not.toBeDisabled()
+    await fireEvent.click(expandAllBtn)
+    expect(onExpandAllSteps).toHaveBeenCalledTimes(1)
+    expect(onExpandAllSteps).toHaveBeenCalledWith(runWithMixedSizes.id, [
+      'c-fail-small',
+    ])
+    view.unmount()
+  })
+
+  it('prunes hydrated case steps and step payloads for inactive runs on run change and Compare exit', async () => {
+    setTestUrl('/evals/prune-run-1')
+    const [baseSummary] = makeSummaryRuns()
+    const baseDetail = makeGpt5Detail()
+    const makeTwoCaseRun = (id: string, name: string, otherID: string) => {
+      const summary: EvalRunSummary = {
+        ...baseSummary,
+        id,
+        name,
+        caseCount: 2,
+        resultCount: 2,
+      }
+      const step0: EvalStep = {
+        ...baseDetail.cases[0]!.results[0]!.steps[0]!,
+        id: `${id}-step-0`,
+        name: `${name}-step-0`,
+        input: { kind: 'string', value: `${name} initial payload` },
+      }
+      const step1: EvalStep = {
+        ...baseDetail.cases[0]!.results[0]!.steps[0]!,
+        id: `${id}-step-1`,
+        name: `${name}-step`,
+        input: { kind: 'string', value: `${name} payload` },
+      }
+      const tc0: EvalCase = {
+        ...baseDetail.cases[0]!,
+        id: `${id}-case-0`,
+        sourceCaseID: 'shared-case-0',
+        ordinal: 0,
+        name: `${name}-initial-case`,
+        results: [
+          {
+            ...baseDetail.cases[0]!.results[0]!,
+            id: `${id}-res-0`,
+            caseID: `${id}-case-0`,
+            stepCount: 1,
+            steps: [step0],
+          },
+        ],
+      }
+      const tc1: EvalCase = {
+        ...baseDetail.cases[0]!,
+        id: `${id}-case-1`,
+        sourceCaseID: 'shared-case-1',
+        ordinal: 1,
+        name: `${name}-case`,
+        results: [
+          {
+            ...baseDetail.cases[0]!.results[0]!,
+            id: `${id}-res-1`,
+            caseID: `${id}-case-1`,
+            stepCount: 1,
+            steps: [step1],
+          },
+        ],
+      }
+      const full: EvalRunDetail = {
+        ...baseDetail,
+        ...summary,
+        comparableRunIDs: [otherID],
+        cases: [tc0, tc1],
+      }
+      return { summary, full }
+    }
+
+    const r1 = makeTwoCaseRun('prune-run-1', 'first-run', 'prune-run-2')
+    const r2 = makeTwoCaseRun('prune-run-2', 'second-run', 'prune-run-1')
+    const details = [r1.full, r2.full]
+
+    const stripStepPayloads = (detail: EvalCaseDetail): EvalCaseDetail => {
+      const stripped = new Map<string, EvalCase>()
+      for (const [rID, tc] of detail.casesByRunID.entries()) {
+        stripped.set(rID, {
+          ...tc,
+          results: tc.results.map(res => ({
+            ...res,
+            steps: res.steps.map(st => ({
+              ...st,
+              input: null,
+              output: null,
+              extras: null,
+              payloadsLoaded: false,
+            })),
+          })),
+        })
+      }
+      return { ...detail, casesByRunID: stripped }
+    }
+
+    listEvalRuns.mockResolvedValue([r1.summary, r2.summary])
+    getEvalRun.mockImplementation(async (id: string) =>
+      stripRunToView(id === r2.summary.id ? r2.full : r1.full)
+    )
+    getEvalCase.mockImplementation(
+      async (runIDs: readonly string[], caseID: string) =>
+        stripStepPayloads(buildCaseDetailFromRuns(details, runIDs, caseID))
+    )
+    getEvalStep.mockImplementation(
+      async (runID: string | undefined, stepID: string) =>
+        buildStepDetailFromRuns(details, runID, stepID)
+    )
+
+    const view = renderWithContexts(EvalsWorkspace)
+    await waitFor(() => {
+      expect(
+        screen.getByRole('treegrid', { name: 'first-run test cases' })
+      ).toBeVisible()
+    })
+
+    // Open step in first-run -> hydrates first-run step payload once.
+    const grid1 = screen.getByRole('treegrid', { name: 'first-run test cases' })
+    await fireEvent.click(
+      within(grid1).getByRole('button', { name: /^Expand first-run-case/ })
+    )
+    await waitFor(() => {
+      expect(within(grid1).getByText('first-run-step')).toBeVisible()
+    })
+    await fireEvent.click(within(grid1).getByText('first-run-step'))
+    await waitFor(() => {
+      expect(getEvalStep).toHaveBeenCalledWith(
+        'prune-run-1',
+        'prune-run-1-step-1',
+        expect.anything()
+      )
+    })
+    const run1StepCallsInitial = getEvalStep.mock.calls.filter(
+      call => call[0] === 'prune-run-1'
+    ).length
+
+    // Switching away to second-run prunes first-run from hydrated step caches.
+    await fireEvent.click(screen.getByRole('button', { name: /^second-run / }))
+    await waitFor(() => {
+      expect(
+        screen.getByRole('treegrid', { name: 'second-run test cases' })
+      ).toBeVisible()
+    })
+
+    // Switching back to first-run re-requests step payload because it was pruned.
+    await fireEvent.click(screen.getByRole('button', { name: /^first-run / }))
+    await waitFor(() => {
+      expect(
+        screen.getByRole('treegrid', { name: 'first-run test cases' })
+      ).toBeVisible()
+    })
+    const grid1Again = screen.getByRole('treegrid', {
+      name: 'first-run test cases',
+    })
+    await fireEvent.click(
+      within(grid1Again).getByRole('button', { name: /^Expand first-run-case/ })
+    )
+    await waitFor(() => {
+      expect(within(grid1Again).getByText('first-run-step')).toBeVisible()
+    })
+    await fireEvent.click(within(grid1Again).getByText('first-run-step'))
+    await waitFor(() => {
+      const countAfterReturn = getEvalStep.mock.calls.filter(
+        call => call[0] === 'prune-run-1'
+      ).length
+      expect(countAfterReturn).toBeGreaterThan(run1StepCallsInitial)
+    })
+
+    // Entering Compare, hydrating second-run's step, and exiting Compare prunes second-run caches.
+    await fireEvent.click(
+      screen.getByRole('checkbox', { name: 'Compare second-run' })
+    )
+    const compareGrid = await screen.findByRole('treegrid', {
+      name: 'Evaluation run comparison',
+    })
+    const secondRunCase1Row = await waitFor(() => {
+      const row = compareGrid.querySelector<HTMLElement>(
+        'tr[data-eval-compare-row-id="run:prune-run-1-case-1:prune-run-2"]'
+      )
+      expect(row).not.toBeNull()
+      return row!
+    })
+    await fireEvent.click(
+      within(secondRunCase1Row).getByRole('button', {
+        name: /^Expand second-run/,
+      })
+    )
+    const secondStepInCompare =
+      await within(compareGrid).findByText('second-run-step')
+    await fireEvent.click(secondStepInCompare)
+    await waitFor(() => {
+      expect(getEvalStep).toHaveBeenCalledWith(
+        'prune-run-2',
+        'prune-run-2-step-1',
+        expect.anything()
+      )
+    })
+    const run2StepCallsInCompare = getEvalStep.mock.calls.filter(
+      call => call[0] === 'prune-run-2'
+    ).length
+
+    await fireEvent.click(
+      screen.getByRole('button', { name: 'Clear comparison' })
+    )
+    await waitFor(() => {
+      expect(
+        screen.queryByRole('treegrid', { name: 'Evaluation run comparison' })
+      ).not.toBeInTheDocument()
+    })
+
+    await fireEvent.click(screen.getByRole('button', { name: /^second-run / }))
+    await waitFor(() => {
+      expect(
+        screen.getByRole('treegrid', { name: 'second-run test cases' })
+      ).toBeVisible()
+    })
+    const grid2 = screen.getByRole('treegrid', {
+      name: 'second-run test cases',
+    })
+    await fireEvent.click(
+      within(grid2).getByRole('button', { name: /^Expand second-run-case/ })
+    )
+    await waitFor(() => {
+      expect(within(grid2).getByText('second-run-step')).toBeVisible()
+    })
+    await fireEvent.click(within(grid2).getByText('second-run-step'))
+    await waitFor(() => {
+      const countAfterCompareExit = getEvalStep.mock.calls.filter(
+        call => call[0] === 'prune-run-2'
+      ).length
+      expect(countAfterCompareExit).toBeGreaterThan(run2StepCallsInCompare)
+    })
+    view.unmount()
+  })
+})

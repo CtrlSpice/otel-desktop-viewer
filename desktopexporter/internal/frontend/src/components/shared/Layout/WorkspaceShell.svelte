@@ -13,6 +13,7 @@
     items: T[]
     /** Keep the drawer blank on pages with no list yet (Home). */
     emptyDrawer?: boolean
+    drawerEmptyHint?: string
     selectedID: string | null
     drawerID: string
     /** Tooltip label on the collapsed open-drawer button. */
@@ -30,7 +31,9 @@
     loadingMessage?: string
     loadingRequestKey?: string
     drawerChromeToolbar?: Snippet
+    hideTimeFilter?: boolean
     drawerSearch?: Snippet
+    drawerTitleAction?: Snippet
     drawerControls?: Snippet
     drawerFooter?: Snippet
     /** Custom left-pane content, such as Home's welcome, import and services. */
@@ -42,6 +45,10 @@
     // ── Content slots ──────────────────────────────────────────────
     /** Primary view (waterfall, chart, logs table, home content). */
     main: Snippet
+    /** Optional navigation controls rendered right after the left sidebar toggle before primary tabs. */
+    navigationLeadingAfter?: Snippet
+    /** Optional collapsible overview shelf spanning full width below the header. */
+    overview?: Snippet
     /** Optional banner spanning List, Main and Details below navigation. */
     pageBanner?: Snippet
     /** Optional inspector pane. When present, content area becomes
@@ -80,6 +87,7 @@
     mainHeaderInert,
     items,
     emptyDrawer,
+    drawerEmptyHint,
     selectedID,
     drawerID,
     drawerLabel,
@@ -93,13 +101,17 @@
     loadingMessage,
     loadingRequestKey,
     drawerChromeToolbar,
+    hideTimeFilter,
     drawerSearch,
+    drawerTitleAction,
     drawerControls,
     drawerFooter,
     drawerContent,
     hideDrawer,
     revealDrawer,
     main,
+    navigationLeadingAfter,
+    overview,
     pageBanner,
     detail,
     pageFooter,
@@ -168,6 +180,7 @@
   <SignalListDrawer
     {items}
     {emptyDrawer}
+    emptyHint={drawerEmptyHint}
     {selectedID}
     {drawerID}
     label={drawerLabel}
@@ -179,11 +192,15 @@
     {refreshAsideTip}
     {loading}
     {drawerChromeToolbar}
+    {hideTimeFilter}
     {drawerSearch}
+    {drawerTitleAction}
     {drawerControls}
     {drawerContent}
     {hideDrawer}
     {revealDrawer}
+    {navigationLeadingAfter}
+    {overview}
     navigationTrailing={detail ? detailToggle : undefined}
     footer={drawerFooter}
     banner={pageBanner}

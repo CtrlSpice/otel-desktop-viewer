@@ -480,6 +480,41 @@
     return idx * columnPitch
   })
 
+  let hoveredColumnX = $derived.by(() => {
+    if (hoveredColumnKey === null) return null
+    const idx = timeDomain.indexOf(hoveredColumnKey)
+    if (idx < 0) return null
+    return idx * columnPitch
+  })
+
+  let hoveredCellGeom = $derived.by(() => {
+    if (
+      hoveredColumnX === null ||
+      hoveredColumnKey === null ||
+      hoveredBucketKey === null ||
+      keyboardRowHeight <= 0
+    ) {
+      return null
+    }
+    const rowIndex = bucketDomain.indexOf(hoveredBucketKey)
+    if (rowIndex < 0) return null
+    return {
+      columnKey: hoveredColumnKey,
+      bucketKey: hoveredBucketKey,
+      x: hoveredColumnX,
+      y: rowIndex * keyboardRowHeight,
+    }
+  })
+
+  let isHoveredSameAsSelected = $derived(
+    Boolean(
+      hoveredCellGeom &&
+      selectedCell &&
+      hoveredCellGeom.columnKey === selectedCell.columnKey &&
+      hoveredCellGeom.bucketKey === selectedCell.bucketKey
+    )
+  )
+
   let scrollLeft = $state(0)
   let selectionAnchor = $derived(
     selectedColumnX === null
@@ -618,7 +653,7 @@
 {#if timeDomain.length === 0 || bucketDomain.length === 0}
   <MetricChartEmpty {height} message="No bucket data in range" />
 {:else}
-  <div class="metric-heatmap-chart" style:height="{height}px">
+  <div class="metric-heatmap-chart metric-chart-view" style:height="{height}px">
     <div
       class="metric-heatmap-chart__plot chart-keyboard-surface-host"
       bind:clientWidth={containerWidth}
@@ -722,6 +757,47 @@
                   {/each}
                 </clipPath>
               </defs>
+              <g class="heatmap-column-tracks" aria-hidden="true">
+                {#if selectedColumnX !== null && maxPlotHeight > 0 && columnPitch > 0}
+                  <rect
+                    x={selectedColumnX}
+                    y={0}
+                    width={columnPitch}
+                    height={maxPlotHeight}
+                    rx={6}
+                    ry={6}
+                    class="value-bucket-pin-highlight"
+                  />
+                {/if}
+                {#if hoveredColumnX !== null && hoveredColumnKey !== selectedColumnKey && maxPlotHeight > 0 && columnPitch > 0}
+                  <rect
+                    x={hoveredColumnX}
+                    y={0}
+                    width={columnPitch}
+                    height={maxPlotHeight}
+                    rx={6}
+                    ry={6}
+                    class="histogram-hover-column"
+                  />
+                {/if}
+                {#if keyboardFocused && activeKeyboardCursor && maxPlotHeight > 0 && columnPitch > 0}
+                  {@const kcx =
+                    (activeKeyboardCursor.columnIndex + 0.5) * columnPitch}
+                  <g class="chart-keyboard-cursor-band" aria-hidden="true">
+                    <line
+                      x1={kcx}
+                      x2={kcx}
+                      y1={2}
+                      y2={maxPlotHeight}
+                      class="chart-keyboard-cursor-guide"
+                    />
+                    <polygon
+                      class="chart-keyboard-cursor-caret"
+                      points={`${kcx - 3.5},${maxPlotHeight + 6.5} ${kcx + 3.5},${maxPlotHeight + 6.5} ${kcx},${maxPlotHeight + 2}`}
+                    />
+                  </g>
+                {/if}
+              </g>
               <g
                 class="heatmap-blobs"
                 mask={`url(#${quantileChannelID})`}
@@ -752,9 +828,8 @@
                         y={cell.y}
                         width={columnPitch}
                         height={keyboardRowHeight}
-                        fill="var(--item-state-bg)"
-                        style:--item-idle-bg={contour.color}
-                        class="item-state heatmap-cell"
+                        fill={contour.color}
+                        class="heatmap-cell"
                         data-hovered={(cell.datum.columnKey ===
                           hoveredColumnKey &&
                           cell.datum.bucketKey === hoveredBucketKey) ||
@@ -777,8 +852,8 @@
                   y={selectedCell.rowIndex * keyboardRowHeight}
                   width={columnPitch}
                   height={keyboardRowHeight}
-                  fill="var(--item-state-bg)"
-                  class="item-state heatmap-cell"
+                  fill="transparent"
+                  class="heatmap-cell"
                   data-selected
                   data-hovered={(selectedCell.columnKey === hoveredColumnKey &&
                     selectedCell.bucketKey === hoveredBucketKey) ||
@@ -837,10 +912,55 @@
                   </g>
                 {/each}
               </g>
+              {#if hoveredCellGeom && !isHoveredSameAsSelected && columnPitch > 2 && keyboardRowHeight > 2}
+                <rect
+                  class="heatmap-cell-hover-frame"
+                  x={hoveredCellGeom.x + 0.75}
+                  y={hoveredCellGeom.y + 0.75}
+                  width={columnPitch - 1.5}
+                  height={keyboardRowHeight - 1.5}
+                  rx={2}
+                  ry={2}
+                />
+              {/if}
+              {#if selectedCell && selectedColumnX !== null && columnPitch > 3 && keyboardRowHeight > 3}
+                {@const selY = selectedCell.rowIndex * keyboardRowHeight}
+                <g class="heatmap-cell-selected-frame" aria-hidden="true">
+                  <rect
+                    class="heatmap-cell-selected-frame__inner"
+                    x={selectedColumnX + 1.5}
+                    y={selY + 1.5}
+                    width={columnPitch - 3}
+                    height={keyboardRowHeight - 3}
+                    rx={2}
+                    ry={2}
+                  />
+                  <rect
+                    class="heatmap-cell-selected-frame__outer"
+                    x={selectedColumnX + 0.5}
+                    y={selY + 0.5}
+                    width={columnPitch - 1}
+                    height={keyboardRowHeight - 1}
+                    rx={2.5}
+                    ry={2.5}
+                  />
+                </g>
+              {/if}
               {#if keyboardFocused && activeKeyboardCursor && keyboardRowHeight > 0}
+                {@const kX = activeKeyboardCursor.columnIndex * columnPitch}
+                {@const kY = activeKeyboardCursor.rowIndex * keyboardRowHeight}
+                {#if columnPitch > 2 && keyboardRowHeight > 2}
+                  <rect
+                    x={kX + 1}
+                    y={kY + 1}
+                    width={columnPitch - 2}
+                    height={keyboardRowHeight - 2}
+                    class="chart-keyboard-cursor-cell-halo"
+                  />
+                {/if}
                 <Rect
-                  x={activeKeyboardCursor.columnIndex * columnPitch}
-                  y={activeKeyboardCursor.rowIndex * keyboardRowHeight}
+                  x={kX}
+                  y={kY}
                   width={columnPitch}
                   height={keyboardRowHeight}
                   class="chart-keyboard-cursor-cell"
@@ -1086,6 +1206,31 @@
 
   .heatmap-cell {
     shape-rendering: crispEdges;
+    stroke: none;
+  }
+
+  .heatmap-cell-hover-frame {
+    fill: none;
+    stroke: var(--color-base-content);
+    stroke-opacity: 0.55;
+    stroke-width: 1.25;
+    pointer-events: none;
+  }
+
+  .heatmap-cell-selected-frame {
+    pointer-events: none;
+  }
+
+  .heatmap-cell-selected-frame__inner {
+    fill: none;
+    stroke: var(--color-base-100);
+    stroke-width: 2;
+  }
+
+  .heatmap-cell-selected-frame__outer {
+    fill: none;
+    stroke: var(--color-base-content);
+    stroke-width: 1.5;
   }
 
   /* Pointer affordance applies only when column selection is wired. */

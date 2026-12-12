@@ -61,7 +61,14 @@ export const OPERATORS = {
 export type Operator = (typeof OPERATORS)[keyof typeof OPERATORS]
 
 export type ValueOwner =
-  Exclude<AttributeScope, 'metadata'> | 'metric' | 'experiment' | 'result' | ''
+  | Exclude<AttributeScope, 'metadata'>
+  | 'metric'
+  | 'experiment'
+  | 'case'
+  | 'result'
+  | 'grade'
+  | 'step'
+  | ''
 export type ValuePath = readonly (string | number)[]
 
 export type FieldReference = {
@@ -99,8 +106,7 @@ export function builtinFieldReference(
     (prefix === 'resource' ||
       prefix === 'scope' ||
       prefix === 'event' ||
-      prefix === 'link' ||
-      prefix === 'result')
+      prefix === 'link')
   ) {
     return { owner: prefix, path: [name.slice(dot + 1)] }
   }

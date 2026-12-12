@@ -131,6 +131,19 @@ describe('WorkspaceToolbar', () => {
     })
   })
 
+  it('keeps DateTimeFilter mounted in the DOM when hideTimeFilter hides it', () => {
+    renderWithContexts(WorkspaceToolbar, { search, hideTimeFilter: true })
+    expect(
+      screen.queryByRole('button', { name: /^Change time range/ })
+    ).toBeNull()
+    const button = document.querySelector(
+      'button[aria-label^="Change time range"]'
+    )
+    expect(button).not.toBeNull()
+    expect(button?.closest('[style*="display: none"]')).not.toBeNull()
+    expect(button).not.toBeVisible()
+  })
+
   it('keeps Live active across empty stats polls before historical data arrives', async () => {
     let timeContext: TimeContext | undefined
     renderWithContexts(

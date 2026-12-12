@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
@@ -497,4 +499,140 @@ func TestDecodeConnectionPage(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, []json.RawMessage{}, entries)
 	require.False(t, truncated)
+}
+
+func TestServicesAndConnectionsAllTimeAnchorLatestAndEmptyHint(t *testing.T) {
+	t.Parallel()
+	endpoint, te, _, _ := startAttributeIntegration(t)
+	ctx := context.Background()
+
+	const histNs = uint64(1_577_836_800_000_000_000) // 2020-01-01T00:00:00Z
+	traces := ptrace.NewTraces()
+	for i, name := range []string{"checkout", "payments", "shipping"} {
+		rs := traces.ResourceSpans().AppendEmpty()
+		rs.Resource().Attributes().PutStr("service.name", name)
+		span := rs.ScopeSpans().AppendEmpty().Spans().AppendEmpty()
+		span.SetTraceID(pcommon.TraceID{14: 9, 15: 1})
+		span.SetSpanID(pcommon.SpanID{7: byte(i + 1)})
+		span.SetStartTimestamp(pcommon.Timestamp(histNs))
+		span.SetEndTimestamp(pcommon.Timestamp(histNs + 1000))
+		if i > 0 {
+			span.SetParentSpanID(pcommon.SpanID{7: 1})
+		}
+	}
+	require.NoError(t, te.ConsumeTraces(ctx, traces))
+
+	laterNow := time.Date(2026, 10, 2, 12, 0, 0, 0, time.UTC)
+
+	// 1. Default now-anchored services returns 0 rows and emits stderr hint, keeping --json stdout pure.
+	out, errOut, err := execCLI(t, cliOptions{now: fixedClock(laterNow)}, "services", "--endpoint", endpoint, "--json")
+	require.NoError(t, err)
+	var emptySvc servicesResult
+	require.NoError(t, json.Unmarshal([]byte(out), &emptySvc))
+	assert.Empty(t, emptySvc.Services)
+	assert.Equal(t, "Note: no records in the last 1h0m0s from now. Latest stored telemetry is 2020-01-01T00:00:00Z. Try --anchor latest or --all-time.\n", errOut)
+
+	// Filter-aware wording when --service is passed.
+	_, errOut, err = execCLI(t, cliOptions{now: fixedClock(laterNow)}, "services", "--service", "missing", "--endpoint", endpoint, "--json")
+	require.NoError(t, err)
+	assert.Equal(t, "Note: no matching records in the last 1h0m0s from now. Latest stored telemetry is 2020-01-01T00:00:00Z. Try --anchor latest or --all-time.\n", errOut)
+
+	// 2. services --all-time --limit 2 enforces limit and sets null bounds.
+	out, errOut, err = execCLI(t, cliOptions{now: fixedClock(laterNow)}, "services", "--endpoint", endpoint, "--all-time", "--limit", "2", "--json")
+	require.NoError(t, err)
+	assert.Empty(t, errOut)
+	var allTimeSvc servicesResult
+	require.NoError(t, json.Unmarshal([]byte(out), &allTimeSvc))
+	assert.Nil(t, allTimeSvc.StartTime)
+	assert.Nil(t, allTimeSvc.EndTime)
+	assert.True(t, allTimeSvc.Truncated)
+	require.Len(t, allTimeSvc.Services, 2)
+
+	// 3. services --anchor latest finds all 3 historical services.
+	out, errOut, err = execCLI(t, cliOptions{now: fixedClock(laterNow)}, "services", "--endpoint", endpoint, "--anchor", "latest", "--json")
+	require.NoError(t, err)
+	assert.Empty(t, errOut)
+	var latestSvc servicesResult
+	require.NoError(t, json.Unmarshal([]byte(out), &latestSvc))
+	require.Len(t, latestSvc.Services, 3)
+	checkoutIdentity := latestSvc.Services[0].ServiceIdentity
+
+	// 4. Default now-anchored connections emits filter-aware trace hint on stderr, keeping --json stdout pure.
+	out, errOut, err = execCLI(t, cliOptions{now: fixedClock(laterNow)}, "services", "connections", checkoutIdentity, "--endpoint", endpoint, "--json")
+	require.NoError(t, err)
+	assert.Contains(t, out, `"connections":[]`)
+	assert.Equal(t, "Note: no matching records in the last 1h0m0s from now. Latest stored trace telemetry is 2020-01-01T00:00:00Z. Try --anchor latest or --all-time.\n", errOut)
+
+	// 5. connections --all-time --limit 1 emits --offset 1 --all-time (not fabricated start/end).
+	page1, errOut, err := execCLI(t, cliOptions{now: fixedClock(laterNow)}, "services", "connections", checkoutIdentity, "--endpoint", endpoint, "--all-time", "--limit", "1")
+	require.NoError(t, err)
+	assert.Empty(t, errOut)
+	assert.Contains(t, page1, "[next page: use --offset 1 --all-time]")
+	assert.NotContains(t, page1, "--start")
+
+	page2, errOut, err := execCLI(t, cliOptions{now: fixedClock(laterNow)}, "services", "connections", checkoutIdentity, "--endpoint", endpoint, "--offset", "1", "--all-time", "--limit", "1")
+	require.NoError(t, err)
+	assert.Empty(t, errOut)
+	assert.NotContains(t, page2, "next page")
+	for _, targetName := range []string{"payments", "shipping"} {
+		assert.NotEqual(t, strings.Contains(page1, targetName), strings.Contains(page2, targetName))
+	}
+
+	// 6. connections --anchor latest --since 30m --limit 1 pins page 2 to resolved UTC start/end bounds.
+	latestPage1, errOut, err := execCLI(t, cliOptions{now: fixedClock(laterNow)}, "services", "connections", checkoutIdentity, "--endpoint", endpoint, "--anchor", "latest", "--since", "30m", "--limit", "1")
+	require.NoError(t, err)
+	assert.Empty(t, errOut)
+	assert.Contains(t, latestPage1, "[next page: use --offset 1 --start 2019-12-31T23:30:00Z --end 2020-01-01T00:00:00Z instead of relative time]")
+
+	// 7. Offline validation errors for services and services connections.
+	client := offlineHTTPClient(t)
+	for _, args := range [][]string{
+		{"services", "--anchor", "other"},
+		{"services", "--all-time", "--since", "1h"},
+		{"services", "--all-time", "--anchor", "latest"},
+		{"services", "--anchor", "latest", "--start", "2026-10-02T08:00:00Z"},
+		{"services", "connections", checkoutIdentity, "--anchor", "other"},
+		{"services", "connections", checkoutIdentity, "--all-time", "--anchor", "now"},
+		{"services", "connections", checkoutIdentity, "--anchor", "latest", "--limit", "501"},
+	} {
+		_, _, err := execCLI(t, cliOptions{client: client}, args...)
+		require.Error(t, err, "%v", args)
+	}
+
+	// 8. Empty-store fallback on --anchor latest when getStats returns null lastReceived, plus trace-only scoping on connections.
+	var seenMethod string
+	var seenParams map[string]any
+	var mockStats string
+	mockViewer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req rpcRequestEnvelope
+		require.NoError(t, json.NewDecoder(r.Body).Decode(&req))
+		if req.Method == "getStats" {
+			_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":1,"result":` + mockStats + `}`))
+			return
+		}
+		seenMethod = req.Method
+		if m, ok := req.Params.(map[string]any); ok {
+			seenParams = m
+		}
+		if req.Method == "discoverTelemetry" {
+			_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":1,"result":{"rows":[],"truncated":false}}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":1,"result":{"columns":[{"name":"entry","type":"JSON"}],"rows":[],"truncated":false}}`))
+	}))
+	defer mockViewer.Close()
+	mockStats = `{"storage":{"sizeBytes":0,"maxSizeBytes":0},"traces":{"traceCount":0,"spanCount":0,"serviceCount":0,"errorCount":0,"lastReceived":null},"logs":{"logCount":0,"errorCount":0,"lastReceived":null},"metrics":{"metricCount":0,"dataPointCount":0,"lastReceived":null},"rejections":[]}`
+	_, errOut, err = execCLI(t, cliOptions{client: mockViewer.Client(), now: fixedClock(laterNow)}, "services", "--endpoint", mockViewer.URL, "--anchor", "latest", "--json")
+	require.NoError(t, err)
+	assert.Empty(t, errOut)
+	assert.Equal(t, "query", seenMethod)
+
+	// connections --anchor latest must anchor on traces.lastReceived only, ignoring newer logs/metrics.
+	mockStats = `{"storage":{"sizeBytes":0,"maxSizeBytes":0},"traces":{"traceCount":1,"spanCount":1,"serviceCount":1,"errorCount":0,"lastReceived":"1577836800000000000"},"logs":{"logCount":1,"errorCount":0,"lastReceived":"1700000000000000000"},"metrics":{"metricCount":1,"dataPointCount":1,"lastReceived":"1700000000000000000"},"rejections":[]}`
+	_, errOut, err = execCLI(t, cliOptions{client: mockViewer.Client(), now: fixedClock(laterNow)}, "services", "connections", checkoutIdentity, "--endpoint", mockViewer.URL, "--anchor", "latest", "--since", "30m", "--json")
+	require.NoError(t, err)
+	assert.Empty(t, errOut)
+	assert.Equal(t, "discoverTelemetry", seenMethod)
+	opts := seenParams["options"].(map[string]any)
+	assert.Equal(t, "1577836800000000000", opts["endTime"])
 }

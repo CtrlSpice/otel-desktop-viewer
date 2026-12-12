@@ -8,7 +8,15 @@
     type ExportSignal,
   } from '@/services/files/export-service'
 
-  let { signal, id }: { signal: ExportSignal; id: string } = $props()
+  let {
+    signal,
+    id,
+    tooltipPlacement = 'bottom',
+  }: {
+    signal: ExportSignal
+    id: string
+    tooltipPlacement?: 'top' | 'bottom' | 'left' | 'right'
+  } = $props()
   const downloadRead = createRead<void>({
     group: null,
     errorMessage: 'Download failed',
@@ -31,6 +39,7 @@
 <IconButton
   onclick={download}
   label="Download {signal}"
+  {tooltipPlacement}
   aria-busy={pending}
   aria-disabled={pending}
   disabled={!id}

@@ -1,8 +1,12 @@
 import type { Action } from 'svelte/action'
 
-type Selection = { selected: boolean; onSelect: () => void }
+type Selection = {
+  selected: boolean
+  onSelect: () => void
+  arrowMove?: boolean
+}
 
-/** Row selection for a native table exposed as an ARIA grid. Native cell controls remain independent. */
+/** Row selection for a native table exposed as an ARIA grid or treegrid. Native cell controls remain independent. */
 export const selectableTableRow: Action<HTMLTableRowElement, Selection> = (
   row,
   selection
@@ -37,10 +41,11 @@ export const selectableTableRow: Action<HTMLTableRowElement, Selection> = (
       selection.onSelect()
       return
     }
+    if (selection.arrowMove === false) return
     if (!['ArrowUp', 'ArrowDown', 'Home', 'End'].includes(event.key)) return
     const rows = [
       ...(row
-        .closest('table[role="grid"]')
+        .closest('table[role="grid"], table[role="treegrid"]')
         ?.querySelectorAll<HTMLTableRowElement>('tr[data-selectable-row]') ??
         []),
     ].filter(item => !item.hidden)

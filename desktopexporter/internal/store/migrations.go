@@ -3,10 +3,12 @@ package store
 import (
 	"context"
 	"database/sql"
+	"database/sql/driver"
 	"fmt"
 	"path"
 	"strings"
 
+	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/ingest"
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/queries"
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/schema"
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/sqlfunctions"
@@ -72,48 +74,58 @@ func applySchema(ctx context.Context, db *sql.DB, current, target int, pending [
 		}()
 	}
 
-	tx, err := conn.BeginTx(ctx, nil)
-	if err != nil {
-		return fmt.Errorf("begin schema transaction: %w", err)
-	}
-	defer tx.Rollback()
-	for _, migration := range pending {
-		if _, err := tx.ExecContext(ctx, migration.SQL); err != nil {
-			return fmt.Errorf("migration %s (schema %d to %d): %w", migration.Name, migration.Version-1, migration.Version, err)
+	return conn.Raw(func(dc any) error {
+		rawConn, ok := dc.(driver.Conn)
+		if !ok {
+			return fmt.Errorf("schema connection does not implement driver.Conn")
 		}
-	}
+		if hasMigration030(pending) {
+			if err := ensureArrowExtensionLoaded(ctx, rawConn); err != nil {
+				return fmt.Errorf("load arrow bridge for migration 030: %w", err)
+			}
+			return applyChainWithMigration030(ctx, rawConn, current, target, pending, ddl)
+		}
+		return ingest.InTransaction(ctx, rawConn, func() error {
+			for _, migration := range pending {
+				if err := rawExec(ctx, rawConn, migration.SQL); err != nil {
+					return fmt.Errorf("migration %s (schema %d to %d): %w", migration.Name, migration.Version-1, migration.Version, err)
+				}
+			}
+			return applyDDLAndStamp(ctx, rawConn, current, target, ddl)
+		})
+	})
+}
+
+func applyDDLAndStamp(ctx context.Context, rawConn driver.Conn, current, target int, ddl []queries.Statement) error {
 	for _, stmt := range ddl {
 		// Type files are named after their types. Probe instead of swallowing a
 		// duplicate CREATE TYPE error, which would abort the transaction.
 		if strings.HasPrefix(stmt.Name, "types/") {
-			var exists bool
 			name := strings.TrimSuffix(path.Base(stmt.Name), ".sql")
-			if err := tx.QueryRowContext(ctx, `select exists(select 1 from duckdb_types()
-				where database_name = current_database() and schema_name = current_schema() and type_name = ?)`, name).Scan(&exists); err != nil {
+			exists, err := rawQueryBool(ctx, rawConn, `select exists(select 1 from duckdb_types()
+				where database_name = current_database() and schema_name = current_schema() and type_name = ?)`, name)
+			if err != nil {
 				return fmt.Errorf("inspect type %s: %w", stmt.Name, err)
 			}
 			if exists {
 				continue
 			}
 		}
-		if _, err := tx.ExecContext(ctx, stmt.SQL); err != nil {
+		if err := rawExec(ctx, rawConn, stmt.SQL); err != nil {
 			return fmt.Errorf("apply DDL %s: %w", stmt.Name, err)
 		}
 	}
 	if current == 0 {
-		if _, err := tx.ExecContext(ctx, schema.VersionTableQuery); err != nil {
+		if err := rawExec(ctx, rawConn, schema.VersionTableQuery); err != nil {
 			return fmt.Errorf("create schema metadata: %w", err)
 		}
-		if _, err := tx.ExecContext(ctx, schema.StampVersionQuery, target); err != nil {
+		if err := rawExec(ctx, rawConn, schema.StampVersionQuery, target); err != nil {
 			return fmt.Errorf("stamp schema version: %w", err)
 		}
 	} else if current != target {
-		if _, err := tx.ExecContext(ctx, `update schema_meta set version = ?`, target); err != nil {
+		if err := rawExec(ctx, rawConn, `update schema_meta set version = ?`, target); err != nil {
 			return fmt.Errorf("update schema version: %w", err)
 		}
 	}
-	if err := tx.Commit(); err != nil {
-		return fmt.Errorf("commit schema transaction: %w", err)
-	}
-	return nil
+	return ctx.Err()
 }

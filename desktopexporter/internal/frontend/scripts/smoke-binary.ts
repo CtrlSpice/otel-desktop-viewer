@@ -468,7 +468,7 @@ try {
       variant_typeof(attributes['smoke.text']) FROM spans`,
   })
   assert.deepEqual(stored.rows, [
-    [29, 'VARIANT', 'INT64', exactInteger, 'VARCHAR'],
+    [30, 'VARIANT', 'INT64', exactInteger, 'VARCHAR'],
   ])
   assert.equal(stored.truncated, false)
 

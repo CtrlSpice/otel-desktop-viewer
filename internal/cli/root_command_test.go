@@ -14,6 +14,7 @@ import (
 
 	"github.com/CtrlSpice/otel-desktop-viewer/internal/collector"
 	"github.com/CtrlSpice/otel-desktop-viewer/internal/settings"
+	"github.com/CtrlSpice/otel-desktop-viewer/skills"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.opentelemetry.io/collector/otelcol"
@@ -37,6 +38,7 @@ func TestCommandHelpSnapshotsGolden(t *testing.T) {
 		{name: "export_trace", args: []string{"export", "trace", "--help"}},
 		{name: "import", args: []string{"import", "--help"}},
 		{name: "settings", args: []string{"settings", "--help"}},
+		{name: "stats", args: []string{"stats", "--help"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			started := false
@@ -53,7 +55,23 @@ func TestCommandHelpSnapshotsGolden(t *testing.T) {
 			}
 			out, _, err := execCLI(t, opts, tc.args...)
 			require.NoError(t, err)
-			assertGolden(t, "help_"+tc.name, out)
+			if tc.name == "root" && cliEvalsBuilt {
+				assert.Contains(t, out, "evals")
+				assert.Contains(t, out, "eval ")
+				assert.Contains(t, out, "stats")
+				assert.Contains(t, out, "COMMANDS")
+				assert.Contains(t, out, "trace       🧵 Inspect one trace overview")
+				assert.Contains(t, out, "metric      📈 Inspect one Metric, its series datapoints, or computed views")
+				assert.Contains(t, out, "import      📥 Import OTLP JSON or Evals inputs into a running viewer")
+			} else if tc.name == "import" && cliEvalsBuilt {
+				assert.Contains(t, out, "import <path> [path...]")
+				assert.Contains(t, out, "Parquet")
+				assert.Contains(t, out, "Promptfoo")
+				assert.Contains(t, out, "Inspect")
+				assert.Contains(t, out, "Harbor")
+			} else {
+				assertGolden(t, "help_"+tc.name, out)
+			}
 			assert.False(t, started)
 		})
 	}
@@ -75,7 +93,14 @@ func TestSkillsCommandPrintsBundledGuide(t *testing.T) {
 
 	out, _, err := execCLI(t, cliOptions{client: offlineHTTPClient(t), mergeErr: true}, "skills")
 	require.NoError(t, err)
+	if cliEvalsBuilt {
+		assert.True(t, strings.HasPrefix(out, string(expected)))
+		assert.Contains(t, out, "otel-desktop-viewer evals\n")
+		assert.Equal(t, skills.Guide(), out)
+		return
+	}
 	assert.Equal(t, string(expected), out)
+	assert.NotContains(t, out, "evals")
 }
 
 func TestHiddenHelpCommandRemainsCallable(t *testing.T) {
@@ -379,7 +404,11 @@ func TestRootExposesOnlyViewerCommandsAndFlags(t *testing.T) {
 			names = append(names, child.Name())
 		}
 	}
-	assert.Equal(t, []string{"attributes", "export", "import", "log", "logs", "metric", "metrics", "query", "services", "settings", "skills", "span", "trace", "traces"}, names)
+	wantNames := []string{"attributes", "export", "import", "log", "logs", "metric", "metrics", "query", "services", "settings", "skills", "span", "stats", "trace", "traces"}
+	if cliEvalsBuilt {
+		wantNames = []string{"attributes", "eval", "evals", "export", "import", "log", "logs", "metric", "metrics", "query", "services", "settings", "skills", "span", "stats", "trace", "traces"}
+	}
+	assert.Equal(t, wantNames, names)
 	for _, forbidden := range []string{"config", "set", "feature-gates"} {
 		assert.Nil(t, cmd.Flags().Lookup(forbidden))
 	}
@@ -490,7 +519,7 @@ func TestSubcommandDefaultEndpointFromSavedSettings(t *testing.T) {
 			case strings.HasPrefix(r.URL.Path, "/v1/"):
 				body = `{}`
 			default:
-				var req queryRPCRequest
+				var req rpcRequestEnvelope
 				_ = decodeExactJSONFromReader(r.Body, &req)
 				switch req.Method {
 				case "query":
@@ -501,6 +530,10 @@ func TestSubcommandDefaultEndpointFromSavedSettings(t *testing.T) {
 					body = `{"jsonrpc":"2.0","id":1,"result":{"trace":{"traceID":"0123456789abcdef0123456789abcdef","spanCount":0,"logCount":0,"startTime":"0","durationNs":"0"},"spans":[],"logs":[]}}`
 				case "getSpan":
 					body = `{"jsonrpc":"2.0","id":1,"result":{"status":"notFound","spanID":"000000000000002a"}}`
+				case "getEvalRunView":
+					body = `{"jsonrpc":"2.0","id":1,"result":{"run":{"id":"018f0000-0000-7000-8000-000000000001","evaluation":"ev","name":"nm","source":"src","observedTimestamp":"1","caseCount":0,"resultCount":0,"passedCount":0,"failedCount":0,"errorCount":0,"hasPassRule":false,"hasError":false,"toolCallCount":0,"hasToolError":false,"summaryGrades":[]},"comparableRunIDs":[],"graders":[],"cases":[],"results":[],"grades":[],"steps":[]}}`
+				case "getStats":
+					body = `{"jsonrpc":"2.0","id":1,"result":{"storage":{"sizeBytes":0,"maxSizeBytes":0},"traces":{"traceCount":0,"spanCount":0,"serviceCount":0,"errorCount":0,"lastReceived":null},"logs":{"logCount":0,"errorCount":0,"lastReceived":null},"metrics":{"metricCount":0,"dataPointCount":0,"lastReceived":null},"rejections":[]}}`
 				default:
 					body = `{"jsonrpc":"2.0","id":1,"result":[]}`
 				}
@@ -530,6 +563,10 @@ func TestSubcommandDefaultEndpointFromSavedSettings(t *testing.T) {
 		{"export", "trace", "0123456789abcdef0123456789abcdef"},
 		{"import", importFile},
 		{"settings"},
+		{"stats"},
+	}
+	if cliEvalsBuilt {
+		subcommands = append(subcommands, []string{"evals"}, []string{"eval", "018f0000-0000-7000-8000-000000000001"})
 	}
 
 	t.Run("saved host and browserPort apply when --endpoint is omitted", func(t *testing.T) {

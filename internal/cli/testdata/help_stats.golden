@@ -1,0 +1,15 @@
+📊 Inspect stored record counts, storage usage, latest timestamps, and ingestion rejections in a running viewer. Use lastReceivedUTC with --start or --end, or pass --anchor latest to search commands.
+
+USAGE
+  otel-desktop-viewer stats [flags]
+
+EXAMPLES
+  otel-desktop-viewer stats
+  otel-desktop-viewer stats --endpoint http://localhost:8000 --json
+
+FLAGS
+      --endpoint string   Running viewer HTTP endpoint (default "http://localhost:8000")
+      --json              Emit the stats response as JSON instead of columns
+
+GLOBAL FLAGS
+  -h, --help   Help for this command

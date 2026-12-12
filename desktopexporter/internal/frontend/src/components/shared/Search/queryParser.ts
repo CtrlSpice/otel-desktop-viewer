@@ -139,6 +139,28 @@ function isExactUint64(value: string): boolean {
   return integer >= 0n && integer <= UINT64_MAX
 }
 
+function isDurationField(field: FieldDefinition): boolean {
+  const lower = field.name.toLowerCase()
+  return lower === 'duration' || lower.endsWith('.duration')
+}
+
+function isFiniteFloatLiteral(value: string): boolean {
+  if (
+    !value ||
+    value.length > 256 ||
+    !/^([+-]?)(?:(\d+)(?:\.(\d*))?|\.(\d+))(?:[eE]([+-]?\d+))?$/.test(value)
+  ) {
+    return false
+  }
+  return Number.isFinite(Number(value))
+}
+
+function normalizeBooleanLiteral(value: string): 'true' | 'false' | null {
+  const lower = value.toLowerCase()
+  if (lower === 'true' || lower === 'false') return lower
+  return null
+}
+
 interface WalkContext {
   input: string
   availableFields: FieldDefinition[]
@@ -538,86 +560,133 @@ function walkComparisonValue(
 
     if (
       !usesFieldToken(field) &&
-      (symbol === 'IN' || symbol === 'NOT IN') &&
-      (SIGNED_INTEGER_FIELDS.has(field.name.toLowerCase()) ||
-        TIMESTAMP_FIELDS.has(field.name.toLowerCase())) &&
-      valueNode.name === 'Array'
-    ) {
-      const timestamp = TIMESTAMP_FIELDS.has(field.name.toLowerCase())
-      const invalid = listItems?.find(item =>
-        timestamp ? !isExactUint64(item) : !isExactInt64(item)
-      )
-      if (invalid !== undefined) {
-        fail(
-          ctx,
-          valueNode.from,
-          valueNode.to,
-          `Integer list value '${invalid}' must be an exact ${timestamp ? 'unsigned' : 'signed'} 64-bit integer`
-        )
-      }
-    }
-
-    if (
-      !usesFieldToken(field) &&
-      operatorIsValid &&
-      valueNode.name !== 'Null' &&
-      !listItems &&
-      (SIGNED_INTEGER_FIELDS.has(field.name.toLowerCase()) ||
-        TIMESTAMP_FIELDS.has(field.name.toLowerCase()))
-    ) {
-      const timestamp = TIMESTAMP_FIELDS.has(field.name.toLowerCase())
-      const integer = parseExactInteger(value)
-      if (
-        integer === null ||
-        (timestamp
-          ? integer < 0n || integer > UINT64_MAX
-          : integer < INT64_MIN || integer > INT64_MAX)
-      ) {
-        fail(
-          ctx,
-          valueNode.from,
-          valueNode.to,
-          `Integer value '${value}' must be an exact ${timestamp ? 'unsigned' : 'signed'} 64-bit integer`
-        )
-        return null
-      }
-      value = integer.toString()
-    }
-
-    if (
-      !usesFieldToken(field) &&
-      field.name === 'duration' &&
       operatorIsValid &&
       valueNode.name !== 'Null'
     ) {
-      if (symbol === 'IN' || symbol === 'NOT IN') {
-        if (!listItems) return null
-        const result = normalizeDurationList(listItems)
-        if (!result.ok) {
-          const errorNode =
-            result.index === undefined
-              ? valueNode
-              : (listItemNodes[result.index] ?? valueNode)
-          fail(ctx, errorNode.from, errorNode.to, result.error)
-          return null
+      const lowerName = field.name.toLowerCase()
+      const timestamp = TIMESTAMP_FIELDS.has(lowerName)
+      if (isDurationField(field)) {
+        if (symbol === 'IN' || symbol === 'NOT IN') {
+          if (!listItems) return null
+          const result = normalizeDurationList(listItems)
+          if (!result.ok) {
+            const errorNode =
+              result.index === undefined
+                ? valueNode
+                : (listItemNodes[result.index] ?? valueNode)
+            fail(ctx, errorNode.from, errorNode.to, result.error)
+            return null
+          }
+          listItems = result.value
+        } else {
+          if (listItems) {
+            fail(
+              ctx,
+              valueNode.from,
+              valueNode.to,
+              `Invalid duration: "${text(ctx, valueNode)}". Try "1s", "500ms", "2m", etc.`
+            )
+            return null
+          }
+          const result = normalizeDuration(value)
+          if (!result.ok) {
+            fail(ctx, valueNode.from, valueNode.to, result.error)
+            return null
+          }
+          value = result.value
         }
-        listItems = result.value
-      } else {
+      } else if (
+        timestamp ||
+        field.type === 'int64' ||
+        SIGNED_INTEGER_FIELDS.has(lowerName)
+      ) {
+        if (
+          (symbol === 'IN' || symbol === 'NOT IN') &&
+          valueNode.name === 'Array'
+        ) {
+          const invalid = listItems?.find(item =>
+            timestamp ? !isExactUint64(item) : !isExactInt64(item)
+          )
+          if (invalid !== undefined) {
+            fail(
+              ctx,
+              valueNode.from,
+              valueNode.to,
+              `Integer list value '${invalid}' must be an exact ${timestamp ? 'unsigned' : 'signed'} 64-bit integer`
+            )
+          }
+        } else if (!listItems) {
+          const integer = parseExactInteger(value)
+          if (
+            integer === null ||
+            (timestamp
+              ? integer < 0n || integer > UINT64_MAX
+              : integer < INT64_MIN || integer > INT64_MAX)
+          ) {
+            fail(
+              ctx,
+              valueNode.from,
+              valueNode.to,
+              `Integer value '${value}' must be an exact ${timestamp ? 'unsigned' : 'signed'} 64-bit integer`
+            )
+            return null
+          }
+          value = integer.toString()
+        }
+      } else if (field.type === 'float64') {
         if (listItems) {
+          for (const [index, item] of listItems.entries()) {
+            if (!isFiniteFloatLiteral(item)) {
+              const errorNode = listItemNodes[index] ?? valueNode
+              fail(
+                ctx,
+                errorNode.from,
+                errorNode.to,
+                `Float list value '${item}' must be a finite number`
+              )
+              return null
+            }
+          }
+        } else if (!isFiniteFloatLiteral(value)) {
           fail(
             ctx,
             valueNode.from,
             valueNode.to,
-            `Invalid duration: "${text(ctx, valueNode)}". Try "1s", "500ms", "2m", etc.`
+            `Float value '${value}' must be a finite number`
           )
           return null
         }
-        const result = normalizeDuration(value)
-        if (!result.ok) {
-          fail(ctx, valueNode.from, valueNode.to, result.error)
-          return null
+      } else if (field.type === 'boolean') {
+        if (listItems) {
+          const normalizedList: string[] = []
+          for (const [index, item] of listItems.entries()) {
+            const normalized = normalizeBooleanLiteral(item)
+            if (!normalized) {
+              const errorNode = listItemNodes[index] ?? valueNode
+              fail(
+                ctx,
+                errorNode.from,
+                errorNode.to,
+                `Boolean list value '${item}' must be true or false`
+              )
+              return null
+            }
+            normalizedList.push(normalized)
+          }
+          listItems = normalizedList
+        } else {
+          const normalized = normalizeBooleanLiteral(value)
+          if (!normalized) {
+            fail(
+              ctx,
+              valueNode.from,
+              valueNode.to,
+              `Boolean value '${value}' must be true or false`
+            )
+            return null
+          }
+          value = normalized
         }
-        value = result.value
       }
     }
   }

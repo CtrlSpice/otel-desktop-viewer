@@ -88,31 +88,7 @@ var (
 		arrowField("extras", arrowBlob),
 	)
 
-	stepStruct = arrow.StructOf(
-		arrowField("id", arrowText),
-		arrowField("result_id", arrowText),
-		arrowField("case_id", arrowText),
-		arrowField("source_step_id", arrowText),
-		arrowField("ordinal", arrowU64),
-		arrowField("kind", arrowText),
-		arrowField("name", arrowText),
-		arrowField("status", arrowText),
-		arrowField("error_message", arrowText),
-		arrowField("input", arrowBlob),
-		arrowField("output", arrowBlob),
-		arrowField("observed_timestamp", arrowU64),
-		arrowField("start_time", arrowU64),
-		arrowField("end_time", arrowU64),
-		arrowField("duration", arrowU64),
-		arrowField("input_tokens", arrowU64),
-		arrowField("output_tokens", arrowU64),
-		arrowField("total_tokens", arrowU64),
-		arrowField("cost", arrowF64),
-		arrowField("cost_currency", arrowText),
-		arrowField("trace_id", arrowText),
-		arrowField("span_id", arrowU64),
-		arrowField("extras", arrowBlob),
-	)
+	arrowU32 = arrow.PrimitiveTypes.Uint32
 
 	evalRecordFields = []arrow.Field{
 		arrowField("id", arrowText),
@@ -142,11 +118,50 @@ var (
 		arrowField("cases", arrow.ListOf(caseStruct)),
 		arrowField("results", arrow.ListOf(resultStruct)),
 		arrowField("grades", arrow.ListOf(gradeStruct)),
-		arrowField("steps", arrow.ListOf(stepStruct)),
 	}
 
-	evalRecordSchema = arrow.NewSchema(evalRecordFields, nil)
-	insertEvalSQL    = buildInsertEvalSQL()
+	evalStepRowFields = []arrow.Field{
+		arrowField("id", arrowText),
+		arrowField("experiment_id", arrowText),
+		arrowField("result_id", arrowText),
+		arrowField("case_id", arrowText),
+		arrowField("source_step_id", arrowText),
+		arrowField("parent_step_id", arrowText),
+		arrowField("ordinal", arrowU64),
+		arrowField("step_order", arrowU32),
+		arrowField("kind", arrowText),
+		arrowField("name", arrowText),
+		arrowField("status", arrowText),
+		arrowField("error_message", arrowText),
+		arrowField("observed_timestamp", arrowU64),
+		arrowField("start_time", arrowU64),
+		arrowField("end_time", arrowU64),
+		arrowField("duration", arrowU64),
+		arrowField("input_tokens", arrowU64),
+		arrowField("output_tokens", arrowU64),
+		arrowField("cache_tokens", arrowU64),
+		arrowField("reasoning_tokens", arrowU64),
+		arrowField("total_tokens", arrowU64),
+		arrowField("cost", arrowF64),
+		arrowField("cost_currency", arrowText),
+		arrowField("trace_id", arrowText),
+		arrowField("span_id", arrowU64),
+	}
+
+	evalStepPayloadFields = []arrow.Field{
+		arrowField("experiment_id", arrowText),
+		arrowField("step_id", arrowText),
+		arrowField("input", arrowBlob),
+		arrowField("output", arrowBlob),
+		arrowField("extras", arrowBlob),
+	}
+
+	evalRecordSchema      = arrow.NewSchema(evalRecordFields, nil)
+	evalStepRowSchema     = arrow.NewSchema(evalStepRowFields, nil)
+	evalStepPayloadSchema = arrow.NewSchema(evalStepPayloadFields, nil)
+	insertEvalSQL         = buildInsertEvalSQL()
+	insertStepRowSQL      = buildInsertStepRowSQL()
+	insertStepPayloadSQL  = buildInsertStepPayloadSQL()
 )
 
 func buildInsertEvalSQL() string {
@@ -180,15 +195,35 @@ func buildInsertEvalSQL() string {
 			result_id := g.result_id::uuid,
 			case_id := g.case_id::uuid,
 			trace_id := g.trace_id::uuid,
-			extras := variant_bytes_to_variant(g.extras))) as grades,
-		list_transform(steps, lambda s: struct_update(s,
-			id := s.id::uuid,
-			result_id := s.result_id::uuid,
-			case_id := s.case_id::uuid,
-			input := variant_bytes_to_variant(s.input),
-			output := variant_bytes_to_variant(s.output),
-			trace_id := s.trace_id::uuid,
-			extras := variant_bytes_to_variant(s.extras))) as steps
+			extras := variant_bytes_to_variant(g.extras))) as grades
+	) from appended_data`
+}
+
+func buildInsertStepRowSQL() string {
+	cols := make([]string, len(evalStepRowFields))
+	for i, f := range evalStepRowFields {
+		cols[i] = f.Name
+	}
+	return `insert into eval_step_rows(` + strings.Join(cols, ",") + `) select * replace(
+		id::uuid as id,
+		experiment_id::uuid as experiment_id,
+		result_id::uuid as result_id,
+		case_id::uuid as case_id,
+		trace_id::uuid as trace_id
+	) from appended_data`
+}
+
+func buildInsertStepPayloadSQL() string {
+	cols := make([]string, len(evalStepPayloadFields))
+	for i, f := range evalStepPayloadFields {
+		cols[i] = f.Name
+	}
+	return `insert into eval_step_payloads(` + strings.Join(cols, ",") + `) select * replace(
+		experiment_id::uuid as experiment_id,
+		step_id::uuid as step_id,
+		variant_bytes_to_variant(input) as input,
+		variant_bytes_to_variant(output) as output,
+		variant_bytes_to_variant(extras) as extras
 	) from appended_data`
 }
 
@@ -306,9 +341,6 @@ func insertEvalRecord(ctx context.Context, conn driver.Conn, exp *preparedExperi
 	gradeList := b.Field(26).(*array.ListBuilder)
 	gradeList.Append(true)
 	gb := gradeList.ValueBuilder().(*array.StructBuilder)
-	stepList := b.Field(27).(*array.ListBuilder)
-	stepList.Append(true)
-	sb := stepList.ValueBuilder().(*array.StructBuilder)
 
 	for _, r := range results {
 		rb.Append(true)
@@ -349,36 +381,104 @@ func insertEvalRecord(ctx context.Context, conn driver.Conn, exp *preparedExperi
 			appendOptU64(gb.FieldBuilder(11).(*array.Uint64Builder), g.observedTimestamp)
 			appendOptVariant(gb.FieldBuilder(12).(*array.BinaryBuilder), g.extrasBytes)
 		}
-
-		for _, s := range r.steps {
-			sb.Append(true)
-			sb.FieldBuilder(0).(*array.StringBuilder).Append(ingest.FormatUUID(s.id))
-			sb.FieldBuilder(1).(*array.StringBuilder).Append(ingest.FormatUUID(r.id))
-			sb.FieldBuilder(2).(*array.StringBuilder).Append(ingest.FormatUUID(r.caseID))
-			appendOptStr(sb.FieldBuilder(3).(*array.StringBuilder), s.sourceStepID)
-			appendOptU64(sb.FieldBuilder(4).(*array.Uint64Builder), s.ordinal)
-			appendOptStr(sb.FieldBuilder(5).(*array.StringBuilder), s.kind)
-			appendOptStr(sb.FieldBuilder(6).(*array.StringBuilder), s.name)
-			appendOptStr(sb.FieldBuilder(7).(*array.StringBuilder), s.status)
-			appendOptStr(sb.FieldBuilder(8).(*array.StringBuilder), s.errorMessage)
-			appendOptVariant(sb.FieldBuilder(9).(*array.BinaryBuilder), s.inputBytes)
-			appendOptVariant(sb.FieldBuilder(10).(*array.BinaryBuilder), s.outputBytes)
-			appendOptU64(sb.FieldBuilder(11).(*array.Uint64Builder), s.observedTimestamp)
-			appendOptU64(sb.FieldBuilder(12).(*array.Uint64Builder), s.startTime)
-			appendOptU64(sb.FieldBuilder(13).(*array.Uint64Builder), s.endTime)
-			appendOptU64(sb.FieldBuilder(14).(*array.Uint64Builder), s.duration)
-			appendOptU64(sb.FieldBuilder(15).(*array.Uint64Builder), s.inputTokens)
-			appendOptU64(sb.FieldBuilder(16).(*array.Uint64Builder), s.outputTokens)
-			appendOptU64(sb.FieldBuilder(17).(*array.Uint64Builder), s.totalTokens)
-			appendOptF64(sb.FieldBuilder(18).(*array.Float64Builder), s.cost)
-			appendOptStr(sb.FieldBuilder(19).(*array.StringBuilder), s.costCurrency)
-			appendOptUUID(sb.FieldBuilder(20).(*array.StringBuilder), s.traceID)
-			appendOptU64(sb.FieldBuilder(21).(*array.Uint64Builder), s.spanID)
-			appendOptVariant(sb.FieldBuilder(22).(*array.BinaryBuilder), s.extrasBytes)
-		}
 	}
 
 	batch := b.NewRecordBatch()
 	defer batch.Release()
 	return arrowbridge.Insert(ctx, conn, insertEvalSQL, batch)
+}
+
+const stepInsertChunkSize = 16384
+
+func insertEvalSteps(ctx context.Context, conn driver.Conn, expID duckdb.UUID, results []preparedResult) error {
+	expStr := ingest.FormatUUID(expID)
+	alloc := arrowbridge.Allocator()
+	rowBuilder := array.NewRecordBuilder(alloc, evalStepRowSchema)
+	defer rowBuilder.Release()
+	payloadBuilder := array.NewRecordBuilder(alloc, evalStepPayloadSchema)
+	defer payloadBuilder.Release()
+
+	rowCount := 0
+	payloadCount := 0
+	flushRows := func() error {
+		if rowCount == 0 {
+			return nil
+		}
+		batch := rowBuilder.NewRecordBatch()
+		err := arrowbridge.Insert(ctx, conn, insertStepRowSQL, batch)
+		batch.Release()
+		rowCount = 0
+		return err
+	}
+	flushPayloads := func() error {
+		if payloadCount == 0 {
+			return nil
+		}
+		batch := payloadBuilder.NewRecordBatch()
+		err := arrowbridge.Insert(ctx, conn, insertStepPayloadSQL, batch)
+		batch.Release()
+		payloadCount = 0
+		return err
+	}
+
+	for _, r := range results {
+		if len(r.steps) == 0 {
+			continue
+		}
+		resStr := ingest.FormatUUID(r.id)
+		caseStr := ingest.FormatUUID(r.caseID)
+		for stepOrder, s := range r.steps {
+			stepStr := ingest.FormatUUID(s.id)
+			rowBuilder.Field(0).(*array.StringBuilder).Append(stepStr)
+			rowBuilder.Field(1).(*array.StringBuilder).Append(expStr)
+			rowBuilder.Field(2).(*array.StringBuilder).Append(resStr)
+			rowBuilder.Field(3).(*array.StringBuilder).Append(caseStr)
+			appendOptStr(rowBuilder.Field(4).(*array.StringBuilder), s.sourceStepID)
+			appendOptStr(rowBuilder.Field(5).(*array.StringBuilder), s.parentStepID)
+			appendOptU64(rowBuilder.Field(6).(*array.Uint64Builder), s.ordinal)
+			rowBuilder.Field(7).(*array.Uint32Builder).Append(uint32(stepOrder))
+			appendOptStr(rowBuilder.Field(8).(*array.StringBuilder), s.kind)
+			appendOptStr(rowBuilder.Field(9).(*array.StringBuilder), s.name)
+			appendOptStr(rowBuilder.Field(10).(*array.StringBuilder), s.status)
+			appendOptStr(rowBuilder.Field(11).(*array.StringBuilder), s.errorMessage)
+			appendOptU64(rowBuilder.Field(12).(*array.Uint64Builder), s.observedTimestamp)
+			appendOptU64(rowBuilder.Field(13).(*array.Uint64Builder), s.startTime)
+			appendOptU64(rowBuilder.Field(14).(*array.Uint64Builder), s.endTime)
+			appendOptU64(rowBuilder.Field(15).(*array.Uint64Builder), s.duration)
+			appendOptU64(rowBuilder.Field(16).(*array.Uint64Builder), s.inputTokens)
+			appendOptU64(rowBuilder.Field(17).(*array.Uint64Builder), s.outputTokens)
+			appendOptU64(rowBuilder.Field(18).(*array.Uint64Builder), s.cacheTokens)
+			appendOptU64(rowBuilder.Field(19).(*array.Uint64Builder), s.reasoningTokens)
+			appendOptU64(rowBuilder.Field(20).(*array.Uint64Builder), s.totalTokens)
+			appendOptF64(rowBuilder.Field(21).(*array.Float64Builder), s.cost)
+			appendOptStr(rowBuilder.Field(22).(*array.StringBuilder), s.costCurrency)
+			appendOptUUID(rowBuilder.Field(23).(*array.StringBuilder), s.traceID)
+			appendOptU64(rowBuilder.Field(24).(*array.Uint64Builder), s.spanID)
+			rowCount++
+			if rowCount >= stepInsertChunkSize {
+				if err := flushRows(); err != nil {
+					return err
+				}
+			}
+
+			if s.inputBytes != nil || s.outputBytes != nil || s.extrasBytes != nil {
+				payloadBuilder.Field(0).(*array.StringBuilder).Append(expStr)
+				payloadBuilder.Field(1).(*array.StringBuilder).Append(stepStr)
+				appendOptVariant(payloadBuilder.Field(2).(*array.BinaryBuilder), s.inputBytes)
+				appendOptVariant(payloadBuilder.Field(3).(*array.BinaryBuilder), s.outputBytes)
+				appendOptVariant(payloadBuilder.Field(4).(*array.BinaryBuilder), s.extrasBytes)
+				payloadCount++
+				if payloadCount >= stepInsertChunkSize {
+					if err := flushPayloads(); err != nil {
+						return err
+					}
+				}
+			}
+		}
+	}
+
+	if err := flushRows(); err != nil {
+		return err
+	}
+	return flushPayloads()
 }

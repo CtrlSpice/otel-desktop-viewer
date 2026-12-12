@@ -754,4 +754,21 @@ describe('SignalListDrawer drag to collapse and reopen', () => {
     await user.keyboard('{ArrowRight}')
     expect(localStorage.getItem(DRAWER_OPEN_KEY)).toBe('true')
   })
+
+  it('renders drawerTitleAction in the drawer header even without drawerControls', () => {
+    setTestUrl('/evals')
+    const drawerTitleAction = createRawSnippet(() => ({
+      render: () => '<button type="button">Compare runs</button>',
+    }))
+    renderDrawer({ label: 'Evals', drawerTitleAction })
+    const header = screen.getByRole('region', { name: 'Evals list header' })
+    const btn = screen.getByRole('button', { name: 'Compare runs' })
+    expect(header).toContainElement(btn)
+    expect(
+      header.querySelector('.pane-header__top .pane-header__title-action')
+    ).toContainElement(btn)
+    expect(
+      document.querySelector('.signal-drawer__body--after-controls')
+    ).not.toBeNull()
+  })
 })

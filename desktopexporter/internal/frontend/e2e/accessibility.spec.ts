@@ -1130,7 +1130,7 @@ test.describe('home page accessibility', () => {
       const detailHeadings = page.locator(
         '.detail-stack:visible > .detail-bubble > :is(details, section) > .detail-bubble__heading'
       )
-      await expect(detailHeadings).toHaveCount(3)
+      await expect(detailHeadings).toHaveCount(1)
       for (const heading of await detailHeadings.all()) {
         await expect(heading).toHaveCSS('background-color', panel)
         await expect(heading).toHaveCSS('font-weight', '400')
