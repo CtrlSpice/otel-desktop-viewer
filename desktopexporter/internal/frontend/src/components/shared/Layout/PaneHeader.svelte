@@ -642,4 +642,23 @@
     @apply shrink-0 text-base;
     color: var(--color-subtle);
   }
+
+  @container header (width < 34rem) {
+    .pane-header__top {
+      min-width: 0;
+      gap: 0.375rem;
+    }
+
+    .pane-header__title-row {
+      gap: 0.375rem;
+    }
+
+    .pane-header__meta-row {
+      gap: 0.25rem;
+    }
+
+    .pane-header__meta-controls {
+      gap: var(--control-icon-gap);
+    }
+  }
 </style>

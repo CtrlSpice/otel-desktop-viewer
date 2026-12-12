@@ -102,10 +102,10 @@
 <style lang="postcss">
   @reference "../../../app.css";
   .error-nav {
-    @apply inline-flex shrink-0 items-center gap-2 text-sm font-normal whitespace-nowrap tabular-nums text-base-content;
+    @apply inline-flex shrink-0 items-center gap-0 text-sm font-normal whitespace-nowrap tabular-nums text-base-content;
   }
   .error-nav__dot {
-    @apply size-2 shrink-0 rounded-full bg-error;
+    @apply mr-1.5 size-2 shrink-0 rounded-full bg-error;
   }
   .error-nav__position {
     color: var(--color-subtle);
@@ -117,5 +117,10 @@
   .error-nav__button:disabled {
     @apply cursor-default;
     color: color-mix(in oklab, currentColor 30%, transparent);
+  }
+  @container header (width < 34rem) {
+    .error-nav__button {
+      width: 1.75rem;
+    }
   }
 </style>

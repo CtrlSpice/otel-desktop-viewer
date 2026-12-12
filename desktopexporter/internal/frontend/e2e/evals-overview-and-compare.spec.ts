@@ -1110,6 +1110,7 @@ test('renders collapsible Pareto overview with log X-axis, 2D brush-to-compare, 
   // Compare header omits Base dropdown and exposes a quiet 2 runs exit pill.
   const compareHeader = page.getByRole('region', {
     name: 'Evaluation comparison',
+    exact: true,
   })
   await expect(
     compareHeader.getByRole('button', { name: /^Base:/ })
@@ -2301,6 +2302,7 @@ test('enforces 6-run Compare cap, Expand all memory guards in Single-Run and Com
 
   const compareHeader = page.getByRole('region', {
     name: 'Evaluation comparison',
+    exact: true,
   })
   await expect(
     compareHeader.getByRole('button', { name: 'Exit compare mode' })
@@ -2348,4 +2350,245 @@ test('enforces 6-run Compare cap, Expand all memory guards in Single-Run and Com
     )
   ).toBeVisible()
   expect(singleStepHydrationRequests).toHaveLength(0)
+})
+
+test('keeps 3-pane Compare middle header at 48px without overflow or clipped buttons at 1440x900', async ({
+  page,
+}) => {
+  test.skip(process.env.EVALS !== '1', 'Requires EVALS=1 build')
+  await page.route('**/api/features', route =>
+    route.fulfill({ json: { evals: { enabled: true } } })
+  )
+
+  const baseID = '0195a500-0000-7000-8000-000000000001'
+  const candID = '0195a500-0000-7000-8000-000000000002'
+  const caseCount = 8
+
+  const makeSummary = (id: string, name: string, passed: boolean) => ({
+    id,
+    evaluation: 'agent-benchmark-suite',
+    name,
+    source: 'harbor',
+    model: name,
+    agent: 'codex-cli',
+    observedTimestamp: 1_700_000_200_000_000_000n,
+    startTime: 1_700_000_100_000_000_000n,
+    endTime: 1_700_000_150_000_000_000n,
+    duration: 50_000_000_000n,
+    totalCost: 0.25,
+    costCurrency: 'USD',
+    caseCount,
+    resultCount: caseCount,
+    repeatCount: 1,
+    minRepeats: 1,
+    maxRepeats: 1,
+    repeatScope: 'uniform' as const,
+    passedCount: passed ? caseCount : 0,
+    failedCount: passed ? 0 : caseCount,
+    hasPassRule: true,
+    hasError: !passed,
+    passAt1: passed ? 1 : 0,
+    passPowK: passed ? 1 : 0,
+    passAtK: passed ? 1 : 0,
+    primaryMetricName: 'reward',
+    primaryMetricMean: passed ? 1 : 0,
+    toolCallCount: caseCount,
+    hasToolError: false,
+  })
+
+  const summaries = [
+    makeSummary(baseID, 'baseline-run', true),
+    makeSummary(candID, 'candidate-run', false),
+  ]
+
+  const buildView = (summary: (typeof summaries)[number], passed: boolean) => {
+    const cases = Array.from({ length: caseCount }, (_, idx) => ({
+      id: `${summary.id}-c${idx + 1}`,
+      sourceCaseID: `suite-case-${idx + 1}`,
+      ordinal: idx,
+      name: `case-${idx + 1}`,
+      matched: true,
+      hasInput: true,
+      inputPreview: `Inspect case ${idx + 1}`,
+      hasError: !passed,
+      toolCallCount: 1,
+      hasToolError: false,
+    }))
+    const results = cases.map(c => ({
+      id: `${c.id}-r1`,
+      caseID: c.id,
+      repeatIndex: 0,
+      ordinal: 0,
+      status: passed ? 'passed' : 'failed',
+      hasError: !passed,
+      stepCount: 1,
+      toolCallCount: 1,
+      hasToolError: false,
+    }))
+    const grades = results.map(r => ({
+      id: `${r.id}-g1`,
+      resultID: r.id,
+      caseID: r.caseID,
+      name: 'reward',
+      score: passed ? 1 : 0,
+      passed,
+    }))
+    return {
+      run: summary,
+      comparableRunIDs: summaries.flatMap(s =>
+        s.id !== summary.id ? [s.id] : []
+      ),
+      graders: ['reward'],
+      cases,
+      results,
+      grades,
+      steps: [],
+    }
+  }
+
+  const views = new Map([
+    [baseID, buildView(summaries[0]!, true)],
+    [candID, buildView(summaries[1]!, false)],
+  ])
+
+  await routeTelemetry(page, route => {
+    const req = route.request().postDataJSON()
+    if (req.method === 'getStats') {
+      return route.fulfill({
+        json: {
+          result: {
+            storage: { sizeBytes: 1024, maxSizeBytes: 2_000_000_000 },
+            traces: {
+              traceCount: 0,
+              spanCount: 0,
+              serviceCount: 0,
+              errorCount: 0,
+              lastReceived: null,
+            },
+            logs: { logCount: 0, errorCount: 0, lastReceived: null },
+            metrics: { metricCount: 0, dataPointCount: 0, lastReceived: null },
+            rejections: [],
+          },
+        },
+      })
+    }
+    if (req.method === 'getEvalAttributeDefinitions') {
+      return route.fulfill({ json: { result: [] } })
+    }
+    if (req.method === 'searchEvalRunSummaries') {
+      return route.fulfill({ json: { result: summaries } })
+    }
+    if (req.method === 'getEvalRunView') {
+      const requestedID = String(req.params?.runID ?? baseID)
+      return route.fulfill({
+        json: { result: views.get(requestedID) ?? views.get(baseID) },
+      })
+    }
+    if (req.method === 'getEvalStepErrorFacets') {
+      return route.fulfill({
+        json: {
+          result: {
+            totalFailingSteps: 0,
+            totalAffectedCases: 0,
+            toolFacets: [],
+            errorPatterns: [],
+            matches: [],
+          },
+        },
+      })
+    }
+    if (req.method === 'getEvalCase') {
+      const requestedRunIDs: string[] = Array.isArray(req.params?.runIDs)
+        ? req.params.runIDs.map((v: unknown) => String(v))
+        : [String(req.params?.runID ?? baseID)]
+      const activeViews = requestedRunIDs.flatMap(id => {
+        const found = views.get(id)
+        return found ? [found] : []
+      })
+      const primaryView = activeViews[0] ?? views.get(baseID)!
+      const primaryCase = primaryView.cases[0]!
+      return route.fulfill({
+        json: {
+          result: {
+            case: primaryCase,
+            runs: activeViews.map(view => ({
+              runID: view.run.id,
+              evaluation: view.run.evaluation,
+              name: view.run.name,
+              source: view.run.source,
+              model: view.run.model,
+              agent: view.run.agent,
+              observedTimestamp: view.run.observedTimestamp,
+              caseFound: true,
+              caseID: view.cases[0]!.id,
+              caseOrdinal: 0,
+              caseName: view.cases[0]!.name,
+              hasError: view.cases[0]!.hasError,
+              toolCallCount: 1,
+              hasToolError: false,
+            })),
+            results: activeViews.map(view => ({
+              ...view.results[0]!,
+              runID: view.run.id,
+            })),
+            grades: activeViews.map(view => ({
+              ...view.grades[0]!,
+              runID: view.run.id,
+            })),
+            steps: [],
+          },
+        },
+      })
+    }
+    return route.fulfill({ json: { result: [] } })
+  })
+
+  await page.setViewportSize({ width: 1440, height: 900 })
+  await page.goto(`/evals/${baseID}?time=all`)
+  await expect(
+    page.getByRole('treegrid', { name: 'baseline-run test cases' })
+  ).toBeVisible()
+
+  const candCard = page.locator(`[data-run-id="${candID}"]`)
+  await candCard.hover()
+  await candCard
+    .getByRole('checkbox', { name: 'Compare candidate-run' })
+    .click()
+
+  await expect(page.locator('#signal-drawer-panel')).toBeVisible()
+  await expect(page.locator('#signal-drawer-detail')).toBeVisible()
+
+  const compareHeader = page.getByRole('region', {
+    name: 'Evaluation comparison',
+    exact: true,
+  })
+  await expect(compareHeader).toBeVisible()
+  await expect(compareHeader).toContainText('[1/8 regressed]')
+  await expect(compareHeader).toHaveCSS('height', '48px')
+  await expect(compareHeader).not.toHaveClass(/pane-header--overflow/)
+  await expect(
+    compareHeader.locator(
+      '.pane-header__title-row [aria-label="Exit compare mode"]'
+    )
+  ).toHaveCount(0)
+
+  const headerBox = (await compareHeader.boundingBox())!
+  expect(headerBox.height).toBe(48)
+
+  const buttonNames = [
+    'Exit compare mode',
+    'Previous regression',
+    'Next regression',
+    'Outcomes',
+    'Collapse all',
+    'Expand all cases',
+    'Columns',
+  ]
+  for (const name of buttonNames) {
+    const button = compareHeader.getByRole('button', { name, exact: true })
+    await expect(button).toBeVisible()
+    const box = (await button.boundingBox())!
+    expect(box.x).toBeGreaterThanOrEqual(headerBox.x)
+    expect(box.x + box.width).toBeLessThanOrEqual(headerBox.x + headerBox.width)
+  }
 })

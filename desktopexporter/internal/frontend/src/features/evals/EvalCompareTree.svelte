@@ -958,7 +958,7 @@
       />
     {/snippet}
 
-    {#snippet titleTrailing()}
+    {#snippet titleAction()}
       {#if onExitCompare}
         {@const totalRunCount = 1 + targetRuns.length}
         <button
@@ -1769,7 +1769,7 @@
   }
 
   .eval-compare-tree__exit-pill {
-    @apply inline-flex h-6 shrink-0 cursor-pointer items-center gap-1 rounded-md border-0 px-2 text-xs font-normal whitespace-nowrap transition-colors;
+    @apply inline-flex h-6 shrink-0 cursor-pointer items-center gap-1 rounded-md border-0 px-1.5 text-xs font-normal whitespace-nowrap transition-colors;
     background-color: color-mix(
       in oklab,
       var(--color-base-content) 8%,
