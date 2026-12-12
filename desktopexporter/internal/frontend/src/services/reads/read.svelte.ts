@@ -130,6 +130,14 @@ export class Read<T> {
     })
   }
 
+  /** Immediately store a caller-supplied value, superseding any active load. */
+  seed(value: T) {
+    this.cancel()
+    if (this.#disposed) return
+    this.#error = null
+    this.#data = value
+  }
+
   clear() {
     this.cancel()
     this.#data = undefined

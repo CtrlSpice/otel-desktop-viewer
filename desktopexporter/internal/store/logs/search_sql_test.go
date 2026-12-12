@@ -17,8 +17,8 @@ func TestStaticLogFieldsResolveToScalarOperandModes(t *testing.T) {
 		"scope.droppedAttributesCount":    search.NativeSignedIntegerOperand,
 		"timestamp":                       search.TimestampOperand,
 		"observedTimestamp":               search.TimestampOperand,
-		"traceID":                         search.WireIDOperand,
-		"spanID":                          search.WireIDOperand,
+		"traceId":                         search.WireIDOperand,
+		"spanId":                          search.WireIDOperand,
 		"severityText":                    search.TextOperand,
 		"severityNumber":                  search.NativeSignedIntegerOperand,
 		"body":                            search.TextOperand,
@@ -90,4 +90,39 @@ func TestGetTraceLogSummariesSQLBindsTraceID(t *testing.T) {
 	require.Contains(t, query, "where l.trace_id = ?::uuid")
 	require.NotContains(t, query, " limit ")
 	require.NotContains(t, query, "attrs_json")
+}
+
+func TestLogServiceIdentityRegexpSQL(t *testing.T) {
+	t.Parallel()
+	for _, fieldName := range []string{"serviceIdentity", "resource.serviceIdentity"} {
+		for _, op := range []string{"REGEXP", "NOT REGEXP"} {
+			node := &search.QueryNode{
+				ID:   "n1",
+				Type: "condition",
+				Query: &search.Query{
+					Field:         &search.FieldDefinition{Name: fieldName, SearchScope: "field"},
+					FieldOperator: op,
+					Value:         "abc.*",
+				},
+			}
+			_, where, args, err := buildLogSQL(node, timerange.TimeRange{})
+			require.NoError(t, err)
+			wantMatch := "regexp_full_match(sr.service_ref, $1)"
+			if op == "NOT REGEXP" {
+				wantMatch = "not " + wantMatch
+			}
+			require.Contains(t, where, "l.resource.id in (select sr.resource_id from search_service_resources sr where "+wantMatch+")")
+			require.Equal(t, []any{"abc.*"}, args)
+		}
+	}
+}
+
+func TestLegacyLogSearchFieldsAreRejected(t *testing.T) {
+	t.Parallel()
+	for _, fieldName := range []string{"traceID", "spanID", "trace_id", "span_id"} {
+		t.Run(fieldName, func(t *testing.T) {
+			_, err := mapLogFieldExpression(&search.FieldDefinition{Name: fieldName, SearchScope: "field"})
+			require.ErrorIs(t, err, ErrInvalidLogQuery)
+		})
+	}
 }

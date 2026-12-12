@@ -63,7 +63,7 @@
     padding-inline: 0;
   }
   .table-sort--inline-direction.table-sort--right {
-    @apply justify-end;
+    @apply flex-row-reverse justify-start;
   }
   .table-sort--inline-direction .table-sort__direction {
     position: static;

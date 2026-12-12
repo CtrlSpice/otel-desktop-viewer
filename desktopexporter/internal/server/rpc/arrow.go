@@ -20,6 +20,8 @@ import (
 	"golang.org/x/exp/jsonrpc2"
 )
 
+const maxRequestColumns = 64
+
 // ServeArrow handles POST /api/data/{method}. Dataset requests contain only
 // parameters; the existing typed parameter parsers and store search compiler
 // are shared with RPC, and no submitted SQL is executed by this endpoint.
@@ -60,14 +62,21 @@ func (h *Handler) ServeArrow(w http.ResponseWriter, r *http.Request) {
 
 func writeArrowError(w http.ResponseWriter, err error) {
 	mapped, status := jsonrpc2.ErrInternal, http.StatusInternalServerError
-	for _, candidate := range []error{jsonrpc2.ErrParse, jsonrpc2.ErrInvalidParams,
-		ErrInvalidTraceID, ErrInvalidLogRef, ErrInvalidMetricRef, ErrInvalidQuery, ErrRequestCanceled} {
+	badRequest := []error{
+		jsonrpc2.ErrParse, jsonrpc2.ErrInvalidParams,
+		ErrInvalidTraceID, ErrInvalidLogRef, ErrInvalidMetricRef, ErrInvalidQuery, ErrRequestCanceled,
+	}
+	notFound := []error{
+		jsonrpc2.ErrMethodNotFound, ErrTraceNotFound, ErrLogsNotFound, ErrMetricNotFound, ErrHomeValueUnavailable,
+	}
+	badRequest, notFound = appendEvalArrowErrors(badRequest, notFound)
+	for _, candidate := range badRequest {
 		if errors.Is(err, candidate) {
 			mapped, status = candidate, http.StatusBadRequest
 			break
 		}
 	}
-	for _, candidate := range []error{jsonrpc2.ErrMethodNotFound, ErrTraceNotFound, ErrLogsNotFound, ErrMetricNotFound, ErrHomeValueUnavailable} {
+	for _, candidate := range notFound {
 		if errors.Is(err, candidate) {
 			mapped, status = candidate, http.StatusNotFound
 			break
@@ -296,6 +305,9 @@ func (h *Handler) arrowTraceColumnPreviews(ctx context.Context, params json.RawM
 	}
 	var columns []spans.WaterfallColumn
 	if err := json.Unmarshal(encoded, &columns); err != nil {
+		return nil, jsonrpc2.ErrInvalidParams
+	}
+	if len(columns) > maxRequestColumns {
 		return nil, jsonrpc2.ErrInvalidParams
 	}
 	if err := spans.ValidateWaterfallColumns(columns); err != nil {

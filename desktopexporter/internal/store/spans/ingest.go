@@ -182,7 +182,7 @@ func appendPass(
 				if parentSpanID != nil {
 					parentWireID = span.ParentSpanID().String()
 				}
-				if err := parent.AddStrings(map[string]any{"traceID": span.TraceID().String(), "spanID": span.SpanID().String(), "parentSpanID": parentWireID, "name": span.Name(), "statusMessage": span.Status().Message(), "traceState": span.TraceState().AsRaw(), "kind": kind, "status": status}); err != nil {
+				if err := parent.AddStrings(map[string]any{"traceId": span.TraceID().String(), "spanId": span.SpanID().String(), "parentSpanId": parentWireID, "name": span.Name(), "statusMessage": span.Status().Message(), "traceState": span.TraceState().AsRaw(), "kind": kind, "status": status}); err != nil {
 					return fmt.Errorf("%w: %w", ingest.ErrNotRowFault, err)
 				}
 				catalogue.Add(parent)
@@ -237,7 +237,7 @@ func appendPass(
 					if linkSpanID != nil {
 						spanWireID = link.SpanID().String()
 					}
-					if err := child.AddStrings(map[string]any{"traceID": traceWireID, "spanID": spanWireID, "traceState": link.TraceState().AsRaw()}); err != nil {
+					if err := child.AddStrings(map[string]any{"traceId": traceWireID, "spanId": spanWireID, "traceState": link.TraceState().AsRaw()}); err != nil {
 						return fmt.Errorf("%w: %w", ingest.ErrNotRowFault, err)
 					}
 					catalogue.Add(child)

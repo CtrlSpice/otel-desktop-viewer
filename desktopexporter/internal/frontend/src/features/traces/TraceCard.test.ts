@@ -14,7 +14,7 @@ import { renderWithContexts, setTestUrl } from '@/test/render-helpers'
 
 function makeTrace(overrides: Partial<TraceSummary> = {}): TraceSummary {
   return {
-    traceID: 'trace-1',
+    traceId: 'trace-1',
     hasRootSpan: true,
     rootSpan: { name: 'GET /api/orders', serviceName: 'orders-service' },
     startTime: 1_700_000_000_000_000_000n,
@@ -71,18 +71,18 @@ describe('TraceCard', () => {
   })
 
   it('keeps trace IDs out of the segment tooltip and preserves exact selection', async () => {
-    const traceID = '1234567890abcdef1234567890abcdef'
+    const traceId = '1234567890abcdef1234567890abcdef'
     const onclick = vi.fn()
-    renderCard({ trace: makeTrace({ traceID }), onclick })
+    renderCard({ trace: makeTrace({ traceId }), onclick })
     expect(document.querySelector('[role="tooltip"]')).toHaveTextContent(
       'orders-service [4]'
     )
     await userEvent.click(cardButton())
-    expect(onclick).toHaveBeenCalledWith(traceID)
-    expect(screen.queryByText(traceID)).not.toBeInTheDocument()
+    expect(onclick).toHaveBeenCalledWith(traceId)
+    expect(screen.queryByText(traceId)).not.toBeInTheDocument()
     expect(document.querySelector('.identifier, .ball-pit')).toBeNull()
     expect(document.querySelector('.signal-row__date')).not.toHaveTextContent(
-      traceID
+      traceId
     )
   })
 
@@ -180,7 +180,7 @@ describe('TraceCard', () => {
 
   it('calls onclick with the trace id when clicked', async () => {
     const onclick = vi.fn()
-    renderCard({ trace: makeTrace({ traceID: 'trace-42' }), onclick })
+    renderCard({ trace: makeTrace({ traceId: 'trace-42' }), onclick })
     await userEvent.click(cardButton())
     expect(onclick).toHaveBeenCalledWith('trace-42')
   })
@@ -188,7 +188,7 @@ describe('TraceCard', () => {
   it('calls onclick with the trace id on keyboard activation', async () => {
     const onclick = vi.fn()
     const user = userEvent.setup()
-    renderCard({ trace: makeTrace({ traceID: 'trace-42' }), onclick })
+    renderCard({ trace: makeTrace({ traceId: 'trace-42' }), onclick })
     cardButton().focus()
     await user.keyboard('{Enter}')
     expect(onclick).toHaveBeenCalledWith('trace-42')

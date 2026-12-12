@@ -53,7 +53,7 @@ describe('telemetryAPI.searchTraceSummaries', () => {
   it('reads native timestamps and computes exact durations', async () => {
     const summaries = [
       {
-        traceID: 'trace-1',
+        traceId: 'trace-1',
         hasRootSpan: true,
         rootSpan: { serviceName: 'checkout', name: 'GET /checkout' },
         startTime: 1700000000000000000n,
@@ -68,7 +68,7 @@ describe('telemetryAPI.searchTraceSummaries', () => {
       telemetryAPI.searchTraceSummaries(0n, 1n)
     ).resolves.toMatchObject([
       {
-        traceID: 'trace-1',
+        traceId: 'trace-1',
         startTime: 1700000000000000000n,
         durationNs: 12345n,
       },
@@ -78,14 +78,14 @@ describe('telemetryAPI.searchTraceSummaries', () => {
   it('preserves optional matching span identities', async () => {
     const matchedSpans = [
       {
-        traceID: '00000000000000000000000000000001',
-        spanID: '0000000000000002',
+        traceId: '00000000000000000000000000000001',
+        spanId: '0000000000000002',
       },
     ]
     stubArrowResult(
       traceSummaryTable([
         {
-          traceID: '00000000000000000000000000000001',
+          traceId: '00000000000000000000000000000001',
           hasRootSpan: true,
           rootSpan: { serviceName: 'service-a', name: 'root' },
           startTime: 1n,
@@ -95,7 +95,7 @@ describe('telemetryAPI.searchTraceSummaries', () => {
           matchedSpans,
         },
         {
-          traceID: '00000000000000000000000000000002',
+          traceId: '00000000000000000000000000000002',
           hasRootSpan: false,
           rootSpan: null,
           startTime: 2n,
@@ -116,7 +116,7 @@ describe('telemetryAPI.searchTraceSummaries', () => {
     stubArrowResult(
       traceSummaryTable([
         {
-          traceID: 'trace-1',
+          traceId: 'trace-1',
           hasRootSpan: false,
           rootSpan: null,
           startTime: 18446744073709551615n,
@@ -125,7 +125,7 @@ describe('telemetryAPI.searchTraceSummaries', () => {
           errorCount: 0,
         },
         {
-          traceID: 'trace-2',
+          traceId: 'trace-2',
           hasRootSpan: false,
           rootSpan: null,
           startTime: 16n,
@@ -155,16 +155,16 @@ describe('telemetryAPI.searchTraceSummaries', () => {
 
 describe('telemetryAPI.getSpanTimings', () => {
   const reference = {
-    traceID: '00000000000000000000000000000011',
-    spanID: 'ffffffffffffffff',
+    traceId: '00000000000000000000000000000011',
+    spanId: 'ffffffffffffffff',
   }
 
   it('reads exact span pairs without whole traces, preserves nanoseconds and deduplicates requests', async () => {
     stubRpcResult({
       rows: [
         [
-          reference.traceID,
-          reference.spanID,
+          reference.traceId,
+          reference.spanId,
           'question',
           'agent',
           '1700000000000000001',
@@ -200,7 +200,7 @@ describe('telemetryAPI.getSpanTimings', () => {
     stubRpcResult({ rows: [], truncated: false })
     const references = Array.from({ length: 65 }, (_, index) => ({
       ...reference,
-      traceID: (index + 1).toString(16).padStart(32, '0'),
+      traceId: (index + 1).toString(16).padStart(32, '0'),
     }))
     expect(await telemetryAPI.getSpanTimings(references)).toEqual([])
     expect(
@@ -216,7 +216,7 @@ describe('telemetryAPI.getSpanTimings', () => {
     stubRpcResult({ rows: [], truncated: false })
     await expect(
       telemetryAPI.getSpanTimings([
-        { ...reference, spanID: "'); DROP TABLE spans;--" },
+        { ...reference, spanId: "'); DROP TABLE spans;--" },
       ])
     ).rejects.toThrow('32-hex trace ID and a 16-hex span ID')
     expect(await telemetryAPI.getSpanTimings([])).toEqual([])
@@ -233,7 +233,7 @@ describe('telemetryAPI.getReferencedTraceViews', () => {
         if (!request.method)
           return arrowResponse(
             telemetryDataset('getTraceView', {
-              traceID: request.traceID,
+              traceId: request.traceId,
               traceStart: '0',
               resources: {},
               scopes: {},
@@ -253,7 +253,7 @@ describe('telemetryAPI.getReferencedTraceViews', () => {
                     truncated: false,
                   }
                 : {
-                    traceID: request.params.traceID,
+                    traceId: request.params.traceId,
                     traceStart: '0',
                     resources: {},
                     scopes: {},
@@ -264,21 +264,21 @@ describe('telemetryAPI.getReferencedTraceViews', () => {
         }
       })
     )
-    const traceID = 'a'.repeat(32)
+    const traceId = 'a'.repeat(32)
     const result = await telemetryAPI.getReferencedTraceViews([
-      { traceID },
-      { traceID, spanID: '1'.repeat(16) },
-      { traceID },
+      { traceId },
+      { traceId, spanId: '1'.repeat(16) },
+      { traceId },
     ])
-    expect(result.unavailableTraceIDs).toEqual([])
+    expect(result.unavailableTraceIds).toEqual([])
     const calls = vi
       .mocked(fetch)
       .mock.calls.map(([, init]) => JSON.parse(String(init!.body)))
     expect(calls).toHaveLength(2)
     expect(calls[0]).toMatchObject({ method: 'query', params: { limit: 257 } })
     expect(calls[1]).toMatchObject({
-      traceID,
-      spanIDs: ['1'.repeat(16), '2'.repeat(16)],
+      traceId,
+      spanIds: ['1'.repeat(16), '2'.repeat(16)],
     })
   })
 
@@ -289,10 +289,10 @@ describe('telemetryAPI.getReferencedTraceViews', () => {
       ]),
       truncated: false,
     })
-    const traceID = 'a'.repeat(32)
-    expect(await telemetryAPI.getReferencedTraceViews([{ traceID }])).toEqual({
+    const traceId = 'a'.repeat(32)
+    expect(await telemetryAPI.getReferencedTraceViews([{ traceId }])).toEqual({
       traces: [],
-      unavailableTraceIDs: [traceID],
+      unavailableTraceIds: [traceId],
     })
     expect(fetch).toHaveBeenCalledTimes(1)
   })
@@ -302,14 +302,14 @@ describe('telemetryAPI.getReferencedTraceViews', () => {
       'fetch',
       vi.fn().mockImplementation(async (_url, init: RequestInit) => {
         const request = JSON.parse(String(init.body))
-        if (request.traceID === 'b'.repeat(32))
+        if (request.traceId === 'b'.repeat(32))
           return Response.json(
             { code: -1, message: 'missing' },
             { status: 404 }
           )
         return arrowResponse(
           telemetryDataset('getTraceView', {
-            traceID: request.traceID,
+            traceId: request.traceId,
             traceStart: '0',
             resources: {},
             scopes: {},
@@ -319,28 +319,28 @@ describe('telemetryAPI.getReferencedTraceViews', () => {
         )
       })
     )
-    const reference = { traceID: 'a'.repeat(32), spanID: 'f'.repeat(16) }
+    const reference = { traceId: 'a'.repeat(32), spanId: 'f'.repeat(16) }
     const controller = new AbortController()
     const result = await telemetryAPI.getReferencedTraceViews(
-      [reference, reference, { ...reference, traceID: 'b'.repeat(32) }],
+      [reference, reference, { ...reference, traceId: 'b'.repeat(32) }],
       controller.signal
     )
-    expect(result.traces.map(trace => trace.traceID)).toEqual([
-      reference.traceID,
+    expect(result.traces.map(trace => trace.traceId)).toEqual([
+      reference.traceId,
     ])
-    expect(result.unavailableTraceIDs).toEqual(['b'.repeat(32)])
+    expect(result.unavailableTraceIds).toEqual(['b'.repeat(32)])
     expect(
       vi
         .mocked(fetch)
         .mock.calls.map(([, init]) => JSON.parse(String(init!.body)))
     ).toEqual([
       expect.objectContaining({
-        traceID: reference.traceID,
-        spanIDs: [reference.spanID],
+        traceId: reference.traceId,
+        spanIds: [reference.spanId],
       }),
       expect.objectContaining({
-        traceID: 'b'.repeat(32),
-        spanIDs: [reference.spanID],
+        traceId: 'b'.repeat(32),
+        spanIds: [reference.spanId],
       }),
     ])
     expect(
@@ -354,20 +354,20 @@ describe('telemetryAPI.getReferencedTraceViews', () => {
     stubRpcResult({})
     const result = await telemetryAPI.getReferencedTraceViews(
       Array.from({ length: 257 }, (_, id) => ({
-        traceID: 'a'.repeat(32),
-        spanID: id.toString(16).padStart(16, '0'),
+        traceId: 'a'.repeat(32),
+        spanId: id.toString(16).padStart(16, '0'),
       }))
     )
     expect(result).toEqual({
       traces: [],
-      unavailableTraceIDs: ['a'.repeat(32)],
+      unavailableTraceIds: ['a'.repeat(32)],
     })
     expect(await telemetryAPI.getReferencedTraceViews([])).toEqual({
       traces: [],
-      unavailableTraceIDs: [],
+      unavailableTraceIds: [],
     })
     await expect(
-      telemetryAPI.getReferencedTraceViews([{ traceID: 'bad', spanID: '1' }])
+      telemetryAPI.getReferencedTraceViews([{ traceId: 'bad', spanId: '1' }])
     ).rejects.toThrow('32-hex trace ID')
     expect(fetch).not.toHaveBeenCalled()
   })
@@ -378,7 +378,7 @@ describe('telemetryAPI.getTraceSummary', () => {
     stubArrowResult(
       traceSummaryTable([
         {
-          traceID: '00000000000000000000000000000011',
+          traceId: '00000000000000000000000000000011',
           hasRootSpan: true,
           rootSpan: { name: 'checkout', serviceName: 'api' },
           startTime: 1700000000000000001n,
@@ -406,7 +406,7 @@ describe('telemetryAPI.getTraceSummary', () => {
       query: {
         type: 'condition',
         query: {
-          field: { owner: 'span', path: ['traceID'] },
+          field: { owner: 'span', path: ['traceId'] },
           fieldOperator: '=',
           value: '00000000000000000000000000000011',
         },
@@ -424,7 +424,7 @@ describe('telemetryAPI.getTraceSummary', () => {
 
 describe('telemetryAPI.getTraceView rehydration', () => {
   const wire = {
-    traceID: 'abc123',
+    traceId: 'abc123',
     traceStart: '1700000000000000000',
     unplacedSpanCount: 0,
     resources: {
@@ -461,8 +461,8 @@ describe('telemetryAPI.getTraceView rehydration', () => {
       {
         spanData: {
           traceState: '',
-          spanID: 'aaaa',
-          parentSpanID: null,
+          spanId: 'aaaa',
+          parentSpanId: null,
           flags: 0,
           name: 'root',
           kindCode: 2,
@@ -480,8 +480,8 @@ describe('telemetryAPI.getTraceView rehydration', () => {
           ],
           links: [
             {
-              traceID: 'linked-trace',
-              spanID: 'linked-span',
+              traceId: 'linked-trace',
+              spanId: 'linked-span',
               traceState: '',
               flags: 0,
               droppedAttributesCount: 0,
@@ -506,8 +506,8 @@ describe('telemetryAPI.getTraceView rehydration', () => {
       {
         spanData: {
           traceState: '',
-          spanID: 'bbbb',
-          parentSpanID: 'aaaa',
+          spanId: 'bbbb',
+          parentSpanId: 'aaaa',
           flags: 0,
           name: 'child',
           kindCode: -1,
@@ -554,21 +554,21 @@ describe('telemetryAPI.getTraceView rehydration', () => {
   })
 
   it('rehydrates referenced spans with exact timing, ancestry and full shared Details payloads', async () => {
-    const traceID = 'a'.repeat(32)
-    const spanID = 'b'.repeat(16)
+    const traceId = 'a'.repeat(32)
+    const spanId = 'b'.repeat(16)
     stubTraceResult({
       ...wire,
-      traceID,
+      traceId,
       spans: [
-        { ...wire.spans[0], spanData: { ...wire.spans[0].spanData, spanID } },
+        { ...wire.spans[0], spanData: { ...wire.spans[0].spanData, spanId } },
       ],
     })
     const result = await telemetryAPI.getReferencedTraceViews([
-      { traceID, spanID },
+      { traceId, spanId },
     ])
     expect(result.traces[0]!.spans[0]!.spanData).toMatchObject({
-      traceID,
-      spanID,
+      traceId,
+      spanId,
       startTime: 1700000000000000000n,
       endTime: 1700000000005000000n,
       resource: {
@@ -584,8 +584,8 @@ describe('telemetryAPI.getTraceView rehydration', () => {
     stubArrowResult(telemetryDataset('getSpan', wire))
     const span = await telemetryAPI.getSpan('abc123', 'aaaa')
     expect(span?.links[0]).toMatchObject({
-      traceID: 'linked-trace',
-      spanID: 'linked-span',
+      traceId: 'linked-trace',
+      spanId: 'linked-span',
       attributes: [],
       summary: {
         target: { name: 'consume', serviceName: 'worker' },
@@ -622,11 +622,11 @@ describe('telemetryAPI.getTraceView rehydration', () => {
     expect(trace.spans[1].spanData.endTime).toBe(base + 1_203_000_000n)
   })
 
-  it('reattaches the traceID the wire format drops per span', async () => {
+  it('reattaches the traceId the wire format drops per span', async () => {
     const trace = await fetchTrace()
-    expect(trace.traceID).toBe('abc123')
+    expect(trace.traceId).toBe('abc123')
     for (const span of trace.spans) {
-      expect(span.spanData.traceID).toBe('abc123')
+      expect(span.spanData.traceId).toBe('abc123')
     }
   })
 
@@ -684,8 +684,8 @@ describe('telemetryAPI.getTraceView rehydration', () => {
         {
           spanData: {
             ...wire.spans[1].spanData,
-            spanID: 'cccc',
-            parentSpanID: 'dddd',
+            spanId: 'cccc',
+            parentSpanId: 'dddd',
           },
           depth: 0,
           matched: true,
@@ -695,8 +695,8 @@ describe('telemetryAPI.getTraceView rehydration', () => {
         {
           spanData: {
             ...wire.spans[1].spanData,
-            spanID: 'dddd',
-            parentSpanID: 'cccc',
+            spanId: 'dddd',
+            parentSpanId: 'cccc',
           },
           depth: 1,
           matched: true,
@@ -707,11 +707,11 @@ describe('telemetryAPI.getTraceView rehydration', () => {
     })
     const trace = await telemetryAPI.getTraceView('abc123')
 
-    const recovered = trace.spans.find(s => s.spanData.spanID === 'cccc')!
+    const recovered = trace.spans.find(s => s.spanData.spanId === 'cccc')!
     expect(recovered.salvaged).toBe(true)
     expect(recovered.cyclePoint).toBe(false)
 
-    const cyclePoint = trace.spans.find(s => s.spanData.spanID === 'dddd')!
+    const cyclePoint = trace.spans.find(s => s.spanData.spanId === 'dddd')!
     expect(cyclePoint.salvaged).toBe(true)
     expect(cyclePoint.cyclePoint).toBe(true)
 

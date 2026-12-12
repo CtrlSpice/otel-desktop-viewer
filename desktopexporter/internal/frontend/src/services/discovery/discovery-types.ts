@@ -77,8 +77,8 @@ export type ServiceConnection = {
 }
 
 export type ServiceConnectionSpan = {
-  traceID: string
-  spanID: string
+  traceId: string
+  spanId: string
   name: string
   startTime: string
   endTime: string

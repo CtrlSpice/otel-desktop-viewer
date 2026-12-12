@@ -20,16 +20,16 @@ describe('telemetryAPI.getLog', () => {
       value: 9_223_372_036_854_775_807n,
     })
     stubArrowResult(logDetailTable())
-    const traceID = 'a'.repeat(32)
-    const spanID = 'b'.repeat(16)
+    const traceId = 'a'.repeat(32)
+    const spanId = 'b'.repeat(16)
     const controller = new AbortController()
     expect(
-      (await telemetryAPI.getSpanLogs(traceID, spanID, controller.signal))[0]
+      (await telemetryAPI.getSpanLogs(traceId, spanId, controller.signal))[0]
         .body
     ).toEqual(log.body)
     const request = JSON.parse(String(vi.mocked(fetch).mock.calls[0][1]!.body))
     expect(vi.mocked(fetch).mock.calls[0][0]).toBe('/api/data/getSpanLogs')
-    expect(request).toEqual({ traceID, spanID })
+    expect(request).toEqual({ traceId, spanId })
     expect(vi.mocked(fetch).mock.calls[0][1]!.signal).toBe(controller.signal)
   })
 })
@@ -40,7 +40,7 @@ describe('telemetryAPI.getTraceLogSummaries', () => {
       {
         logRef: 'log-1',
         timestamp: 9_223_372_036_854_775_807n,
-        spanID: null,
+        spanId: null,
         severityText: 'INFO',
         severityNumber: 9,
         serviceName: 'checkout',

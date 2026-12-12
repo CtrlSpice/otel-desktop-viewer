@@ -46,7 +46,10 @@
     meta?: Snippet
     /** Independent control before the card's first heading, outside its button/link. */
     action?: Snippet
+    /** Independent control before the end badge, outside its button/link. */
+    trailingAction?: Snippet
     onclick?: (id: string) => void
+    onModifiedClick?: (id: string, event: MouseEvent) => void
     onkeydown?: (event: KeyboardEvent) => void
     /** Navigation cards retain native link and open-in-new-tab behaviour. */
     href?: string
@@ -82,11 +85,70 @@
     lead,
     meta,
     action,
+    trailingAction,
     onclick,
+    onModifiedClick,
     onkeydown,
     href,
     disabled = false,
   }: Props = $props()
+  let actionWidth = $state(0)
+  let badgeWidth = $state(0)
+  let trailingActionWidth = $state(0)
+  let trailingActionLeft = $state<number | null>(null)
+  let wrapperEl = $state<HTMLDivElement | null>(null)
+  let spacerEl = $state<HTMLSpanElement | null>(null)
+  let titleEl = $state<HTMLSpanElement | null>(null)
+  let badgeEl = $state<HTMLSpanElement | null>(null)
+
+  function syncTrailingActionPosition() {
+    if (!wrapperEl || !spacerEl) {
+      trailingActionLeft = null
+      return
+    }
+    const wrapperRect = wrapperEl.getBoundingClientRect()
+    if (wrapperRect.width <= 0) {
+      trailingActionLeft = null
+      return
+    }
+    const spacerRect = spacerEl.getBoundingClientRect()
+    const rawLeft = spacerRect.left - wrapperRect.left
+    const badgeLimit =
+      badgeEl && badgePlacement === 'end'
+        ? badgeEl.getBoundingClientRect().left - wrapperRect.left - 8
+        : wrapperRect.width - 12
+    const maxLeft = Math.max(0, badgeLimit - trailingActionWidth)
+    trailingActionLeft = Math.max(0, Math.min(rawLeft, maxLeft))
+  }
+
+  $effect(() => {
+    const wrapper = wrapperEl
+    const spacer = spacerEl
+    const titleNode = titleEl
+    const badgeNode = badgeEl
+    const currentTrailingWidth = trailingActionWidth
+    const currentBadgeWidth = badgeWidth
+    const hasTrailing = Boolean(trailingAction)
+    if (!wrapper || !spacer || !hasTrailing) {
+      trailingActionLeft = null
+      return
+    }
+    if (currentTrailingWidth >= 0 && currentBadgeWidth >= 0) {
+      syncTrailingActionPosition()
+    }
+    const observer = new ResizeObserver(syncTrailingActionPosition)
+    observer.observe(wrapper)
+    observer.observe(spacer)
+    if (titleNode) observer.observe(titleNode)
+    if (badgeNode) observer.observe(badgeNode)
+    wrapper.addEventListener('pointerenter', syncTrailingActionPosition)
+    wrapper.addEventListener('focusin', syncTrailingActionPosition)
+    return () => {
+      observer.disconnect()
+      wrapper.removeEventListener('pointerenter', syncTrailingActionPosition)
+      wrapper.removeEventListener('focusin', syncTrailingActionPosition)
+    }
+  })
 </script>
 
 {#snippet cardContent()}
@@ -97,11 +159,24 @@
       class:signal-row__header--wrap={wrapTitle}
       class:signal-row__header--action={Boolean(action)}
     >
-      {#if action}<span class="size-6 shrink-0" aria-hidden="true"></span>{/if}
+      {#if action}<span
+          class="h-6 shrink-0"
+          style:width={actionWidth ? `${actionWidth}px` : '1.5rem'}
+          aria-hidden="true"
+        ></span>{/if}
       <span class="signal-row__title-cluster" {title}>
-        <span class="signal-row__title">
+        <span class="signal-row__title" bind:this={titleEl}>
           {#if titleContent}{@render titleContent()}{:else}{title}{/if}
         </span>
+        {#if trailingAction}
+          <span
+            bind:this={spacerEl}
+            class="signal-row__trailing-spacer h-6 shrink-0"
+            style:--trailing-action-w="{trailingActionWidth}px"
+            ontransitionend={syncTrailingActionPosition}
+            aria-hidden="true"
+          ></span>
+        {/if}
         {#if badge && badgePlacement === 'inline'}
           <span class="flex shrink-0 items-center gap-2">
             {@render badge()}
@@ -109,7 +184,11 @@
         {/if}
       </span>
       {#if badge && badgePlacement === 'end'}
-        <span class="signal-row__badge">
+        <span
+          class="signal-row__badge"
+          bind:this={badgeEl}
+          bind:clientWidth={badgeWidth}
+        >
           {@render badge()}
         </span>
       {/if}
@@ -237,7 +316,16 @@
       {disabled}
       class="signal-row item-state {selected ? 'signal-row--selected' : ''}"
       data-selected={selected || undefined}
-      onclick={() => onclick?.(id)}
+      onclick={event => {
+        if (
+          onModifiedClick &&
+          (event.metaKey || event.ctrlKey || event.shiftKey)
+        ) {
+          onModifiedClick(id, event)
+          return
+        }
+        onclick?.(id)
+      }}
       {onkeydown}
       aria-pressed={expanded === undefined ? selected : undefined}
       aria-expanded={expanded}
@@ -248,10 +336,30 @@
   {/if}
 {/snippet}
 
-{#if action}
-  <div class="signal-card-with-action">
+{#if action || trailingAction}
+  <div class="signal-card-with-action" bind:this={wrapperEl}>
     {@render selectableCard()}
-    <div class="signal-card__action">{@render action()}</div>
+    {#if action}
+      <div class="signal-card__action" bind:clientWidth={actionWidth}>
+        {@render action()}
+      </div>
+    {/if}
+    {#if trailingAction}
+      <div
+        class="signal-card__trailing-action"
+        style:left={trailingActionLeft !== null
+          ? `${trailingActionLeft}px`
+          : undefined}
+        style:right={trailingActionLeft === null
+          ? badge && badgePlacement === 'end' && badgeWidth > 0
+            ? `calc(var(--pane-inline-inset) + ${badgeWidth + 8}px)`
+            : 'var(--pane-inline-inset)'
+          : undefined}
+        bind:clientWidth={trailingActionWidth}
+      >
+        {@render trailingAction()}
+      </div>
+    {/if}
   </div>
 {:else}
   {@render selectableCard()}
@@ -261,18 +369,44 @@
   @reference "../../../app.css";
 
   .signal-card-with-action {
+    position: relative;
     display: grid;
+    grid-template-columns: minmax(0, 1fr);
     min-width: 0;
   }
   .signal-card-with-action > .signal-row {
     grid-area: 1 / 1;
   }
   .signal-card__action {
-    @apply flex size-6 items-center justify-center;
+    @apply flex min-w-6 h-6 items-center justify-center;
     grid-area: 1 / 1;
     justify-self: start;
     align-self: start;
     margin: 0.625rem 0 0 var(--pane-inline-inset);
+  }
+  .signal-card__trailing-action {
+    @apply flex h-6 items-center justify-start;
+    position: absolute;
+    top: 0.625rem;
+    z-index: 1;
+    max-width: 100%;
+  }
+  .signal-row__trailing-spacer {
+    width: var(--trailing-action-w, 0px);
+  }
+  @media (hover: hover) {
+    .signal-row__trailing-spacer {
+      width: 0;
+      margin-left: calc(-1 * var(--header-gap));
+      transition:
+        width 120ms ease,
+        margin-left 120ms ease;
+    }
+    .signal-card-with-action:hover .signal-row__trailing-spacer,
+    .signal-card-with-action:focus-within .signal-row__trailing-spacer {
+      width: var(--trailing-action-w, 0px);
+      margin-left: 0;
+    }
   }
   .signal-card-with-action:hover > .signal-row:not(:disabled) {
     background-color: var(--color-highlight-low);

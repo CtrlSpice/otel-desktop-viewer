@@ -10,9 +10,9 @@ import { spanCopyJSON, spanExportURL } from './span-copy'
 
 function makeSpan(): SpanData {
   return {
-    traceID: '12345678901234567890123456789012',
-    spanID: '1234567890123456',
-    parentSpanID: null,
+    traceId: '12345678901234567890123456789012',
+    spanId: '1234567890123456',
+    parentSpanId: null,
     traceState: '',
     flags: 1,
     name: 'selected span',
@@ -92,10 +92,10 @@ describe('selected span JSON', () => {
     const span = makeSpan()
     await expect(spanCopyJSON(span, signal)).resolves.toBe(exported)
     expect(fetch).toHaveBeenCalledExactlyOnceWith(
-      `/export/traces/${span.traceID}?spanId=${span.spanID}`,
+      `/export/traces/${span.traceId}?spanId=${span.spanId}`,
       { signal, headers: { Accept: 'application/json' } }
     )
-    expect(spanExportURL({ traceID: 'trace/1', spanID: 'span&2' })).toBe(
+    expect(spanExportURL({ traceId: 'trace/1', spanId: 'span&2' })).toBe(
       '/export/traces/trace%2F1?spanId=span%262'
     )
   })
@@ -143,7 +143,7 @@ describe('Copy span action', () => {
     expect(disclosure.open).toBe(true)
     expect(screen.getByText('Copied span.')).toBeInTheDocument()
     await user.click(disclosure.querySelector('summary')!)
-    expect(disclosure.open).toBe(true)
+    expect(disclosure.open).toBe(false)
     expect(button.isConnected).toBe(true)
   })
 
@@ -175,7 +175,7 @@ describe('Copy span action', () => {
       else {
         await view.rerender({
           component: TraceDetailView,
-          componentProps: { span: { ...makeSpan(), spanID: 'next-span' } },
+          componentProps: { span: { ...makeSpan(), spanId: 'next-span' } },
         })
       }
       expect(signal.aborted).toBe(true)

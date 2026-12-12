@@ -6,10 +6,10 @@ create or replace macro span_data_json(
     ts, attrs, events, links, resource_seq, scope_seq, trace_start_ns
 ) as (
     json_object(
-        -- traceID is stored once at the response root.
+        -- traceId is stored once at the response root.
         'traceState', ts.trace_state,
-        'spanID', span_id_wire(ts.span_id),
-        'parentSpanID', case when ts.parent_span_id is not null then span_id_wire(ts.parent_span_id) end,
+        'spanId', span_id_wire(ts.span_id),
+        'parentSpanId', case when ts.parent_span_id is not null then span_id_wire(ts.parent_span_id) end,
         'flags', ts.flags,
         'name', ts.name,
 		-- kindCode is received int32; kind is a display label.

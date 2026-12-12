@@ -38,9 +38,9 @@ export const attributeSearchAPI = {
         signal
       )
       matches.push(
-        ...result.rows.map(([itemRef, spanIDs, count]) => ({
+        ...result.rows.map(([itemRef, spanIds, count]) => ({
           itemRef,
-          spanIDs,
+          spanIds,
           count,
         }))
       )

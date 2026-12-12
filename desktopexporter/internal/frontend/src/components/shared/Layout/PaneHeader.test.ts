@@ -187,4 +187,30 @@ describe('PaneHeader main pill', () => {
     await Promise.resolve()
     expect(region).toHaveClass('pane-header--overflow')
   })
+
+  it('places titleAction beside the title outside clipped title overflow while keeping metaRight aligned', () => {
+    const titleAction = createRawSnippet(() => ({
+      render: () => '<button type="button">Compare runs</button>',
+    }))
+    const metaRight = createRawSnippet(() => ({
+      render: () => '<button type="button">Filters</button>',
+    }))
+    const { container } = render(PaneHeader, {
+      mode: 'title',
+      title: 'Evals',
+      pill: true,
+      titleAction,
+      metaRight,
+    })
+    const top = container.querySelector('.pane-header__top')!
+    const titleRow = top.querySelector('.pane-header__title-row')!
+    const actionWrap = top.querySelector('.pane-header__title-action')!
+    const actionButton = screen.getByRole('button', { name: 'Compare runs' })
+    expect(titleRow).not.toContainElement(actionButton)
+    expect(actionWrap).toContainElement(actionButton)
+    expect(titleRow.nextElementSibling).toBe(actionWrap)
+    expect(
+      container.querySelector('.pane-header__meta-controls')
+    ).toContainElement(screen.getByRole('button', { name: 'Filters' }))
+  })
 })

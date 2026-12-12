@@ -20,7 +20,7 @@ var ErrInvalidImportTarget = errors.New("invalid import target")
 
 type ImportTarget struct {
 	ID     string `json:"id"`
-	SpanID string `json:"spanID,omitempty"`
+	SpanID string `json:"spanId,omitempty"`
 }
 
 // FindImportTarget looks up one received record without changing the database.

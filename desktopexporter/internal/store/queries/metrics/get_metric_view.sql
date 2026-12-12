@@ -286,26 +286,42 @@
 		-- in lambda expressions.
 		scalar_view_grid as (
 			-- Cap bucket count by reporting intervals, then select a ladder rung.
+			-- A one-bucket summary covers the whole inclusive window span.
 			-- A requested count of 0 must still produce NULL width.
-			select bucket_width_ns(rs.span_ns,
-				case when c.cadence_ns is null or c.cadence_ns <= 0
-					then {{bind "view_buckets"}}::bigint
-					else least({{bind "view_buckets"}}::bigint,
-					           greatest(1, (rs.span_ns // c.cadence_ns)::bigint))
-				end) as width_ns
+			select case
+				when {{bind "view_buckets"}}::bigint = 1 then
+					case
+						when rs.span_ns is not null and rs.span_ns > 1 then rs.span_ns
+						else bucket_width_ns(rs.span_ns, 1::bigint)
+					end
+				else bucket_width_ns(rs.span_ns,
+					case when c.cadence_ns is null or c.cadence_ns <= 0
+						then {{bind "view_buckets"}}::bigint
+						else least({{bind "view_buckets"}}::bigint,
+						           greatest(1, (rs.span_ns // c.cadence_ns)::bigint))
+					end)
+			end as width_ns
 			from reduction_span rs, series_cadence c
 		),
 		scalar_view_bucketed as (
 			select d.series_id, d.timestamp, d.id,
-				floor_div(d.timestamp::hugeint + d.tz_shift::hugeint,
-				          (select width_ns from scalar_view_grid))
-					::hugeint * (select width_ns from scalar_view_grid)::hugeint as bucket_local,
-				bucket_start_utc(
-					floor_div(d.timestamp::hugeint + d.tz_shift::hugeint,
-					          (select width_ns from scalar_view_grid))
-						::hugeint * (select width_ns from scalar_view_grid)::hugeint,
-					{{bind "tz_name"}}::varchar,
-					{{bind "tz_offset_ns"}}::bigint) as bucket_start,
+				case
+					when {{bind "view_buckets"}}::bigint = 1
+						then coalesce((select min_ts from data_extent), d.timestamp)::hugeint
+					else floor_div(d.timestamp::hugeint + d.tz_shift::hugeint,
+					               (select width_ns from scalar_view_grid))
+						::hugeint * (select width_ns from scalar_view_grid)::hugeint
+				end as bucket_local,
+				case
+					when {{bind "view_buckets"}}::bigint = 1
+						then coalesce((select min_ts from data_extent), d.timestamp)::hugeint
+					else bucket_start_utc(
+						floor_div(d.timestamp::hugeint + d.tz_shift::hugeint,
+						          (select width_ns from scalar_view_grid))
+							::hugeint * (select width_ns from scalar_view_grid)::hugeint,
+						{{bind "tz_name"}}::varchar,
+						{{bind "tz_offset_ns"}}::bigint)
+				end as bucket_start,
 				d.value,
 				coalesce(sd.delta_double, hugeint_to_double(sd.delta_int)) as delta,
 				sd.is_reset
@@ -324,6 +340,10 @@
 		-- Preserve interior gaps. Step in local time, convert each bucket to UTC,
 		-- and deduplicate skipped DST instants that map to one bucket.
 		scalar_view_spine as (
+			select e.series_id, e.first_bucket as bucket_start
+			from scalar_view_extent e
+			where {{bind "view_buckets"}}::bigint = 1
+			union all
 			select distinct series_id, bucket_start
 			from (
 				select e.series_id,
@@ -334,6 +354,7 @@
 						{{bind "tz_name"}}::varchar,
 						{{bind "tz_offset_ns"}}::bigint) as bucket_start
 				from scalar_view_extent e, scalar_view_grid g
+				where coalesce({{bind "view_buckets"}}::bigint, 0) <> 1
 			)
 		),
 		-- One row per (series, bucket). Empty Sum/Rate buckets draw zero; Average
@@ -345,6 +366,12 @@
 				-- Order additions, not just output rows. IDs resolve timestamp ties.
 				sum(b.value order by b.timestamp, b.id) as value_sum,
 				avg(b.value order by b.timestamp, b.id) as value_avg,
+				case
+					when (select metric_type = 'Sum' and aggregation_temporality = 1 from selected_metric)
+						then sum(b.value order by b.timestamp, b.id)
+					when (select metric_type = 'Sum' and aggregation_temporality = 2 from selected_metric)
+						then sum(b.delta order by b.timestamp, b.id)
+				end as increase,
 				sum(b.delta order by b.timestamp, b.id) / ((select width_ns from scalar_view_grid) / 1e9) as rate,
 				-- Mark any cumulative-counter reset within the bucket.
 				coalesce(bool_or(b.is_reset), false) as has_reset
@@ -385,6 +412,7 @@
 					'sampleCount', a.sample_count,
 					'sum', double_wire_json(a.value_sum),
 					'avg', double_wire_json(a.value_avg),
+					'increase', double_wire_json(a.increase),
 					'rate', double_wire_json(a.rate),
 					'slope', double_wire_json(sl.slope),
 					'hasReset', a.has_reset
@@ -413,6 +441,7 @@
 				sum(sample_count) as sample_count,
 				sum(value_sum order by series_id) as value_sum,
 				sum(value_sum order by series_id) / hugeint_to_double(nullif(sum(sample_count), 0)) as value_avg,
+				sum(increase order by series_id) as increase,
 				sum(rate order by series_id) as rate,
 				coalesce(bool_or(has_reset), false) as has_reset
 			from scalar_pool_rows
@@ -440,6 +469,7 @@
 					'sampleCount', a.sample_count,
 					'sum', double_wire_json(a.value_sum),
 					'avg', double_wire_json(a.value_avg),
+					'increase', double_wire_json(a.increase),
 					'rate', double_wire_json(a.rate),
 					'slope', double_wire_json(sl.slope),
 					'hasReset', a.has_reset
@@ -449,6 +479,7 @@
 					'sampleCount', a.sample_count,
 					'sum', double_wire_json(a.value_sum),
 					'avg', double_wire_json(a.value_avg),
+					'increase', double_wire_json(a.increase),
 					'rate', double_wire_json(a.rate),
 					'slope', double_wire_json(sl.slope),
 					'hasReset', a.has_reset

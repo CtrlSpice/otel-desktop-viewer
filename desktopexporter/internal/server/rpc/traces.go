@@ -62,7 +62,7 @@ func parseTraceViewParams(raw json.RawMessage) (*traceViewParams, error) {
 	if len(params) >= 3 && params[2] != nil {
 		values, ok := params[2].([]any)
 		if !ok || len(values) == 0 || len(values) > 256 {
-			return nil, fmt.Errorf("spanIDs requires 1 to 256 span IDs: %w", jsonrpc2.ErrInvalidParams)
+			return nil, fmt.Errorf("spanIds requires 1 to 256 span IDs: %w", jsonrpc2.ErrInvalidParams)
 		}
 		for _, value := range values {
 			_, id, err := parseSpanIDParam(value)
@@ -82,6 +82,9 @@ func parseTraceViewParams(raw json.RawMessage) (*traceViewParams, error) {
 		if err := json.Unmarshal(encoded, &columns); err != nil {
 			return nil, jsonrpc2.ErrInvalidParams
 		}
+		if len(columns) > maxRequestColumns {
+			return nil, fmt.Errorf("columns supports at most %d entries: %w", maxRequestColumns, jsonrpc2.ErrInvalidParams)
+		}
 		if err := spans.ValidateWaterfallColumns(columns); err != nil {
 			return nil, jsonrpc2.ErrInvalidParams
 		}
@@ -96,7 +99,7 @@ type compactTraceResult struct {
 }
 
 type compactTraceSummary struct {
-	TraceID    string `json:"traceID"`
+	TraceID    string `json:"traceId"`
 	SpanCount  int64  `json:"spanCount"`
 	LogCount   int    `json:"logCount"`
 	StartTime  string `json:"startTime"`
@@ -104,8 +107,8 @@ type compactTraceSummary struct {
 }
 
 type compactTraceSpan struct {
-	SpanID        string  `json:"spanID"`
-	ParentSpanID  *string `json:"parentSpanID"`
+	SpanID        string  `json:"spanId"`
+	ParentSpanID  *string `json:"parentSpanId"`
 	Service       string  `json:"service"`
 	Name          string  `json:"name"`
 	StartOffsetNs string  `json:"startOffsetNs"`
@@ -114,7 +117,7 @@ type compactTraceSpan struct {
 
 type traceLogSummary struct {
 	Timestamp      string      `json:"timestamp"`
-	SpanID         *string     `json:"spanID"`
+	SpanID         *string     `json:"spanId"`
 	SeverityText   string      `json:"severityText"`
 	SeverityNumber json.Number `json:"severityNumber"`
 	ServiceName    string      `json:"serviceName"`
@@ -124,7 +127,7 @@ type traceLogSummary struct {
 
 type compactTraceLog struct {
 	Timestamp string  `json:"timestamp"`
-	SpanID    *string `json:"spanID"`
+	SpanID    *string `json:"spanId"`
 	Severity  string  `json:"severity"`
 	Service   string  `json:"service"`
 	EventName string  `json:"eventName"`
@@ -209,13 +212,13 @@ func logSeverityLabel(text string, number json.Number) (string, error) {
 
 type spanNotFoundResult struct {
 	Status  string  `json:"status"`
-	SpanID  string  `json:"spanID"`
-	TraceID *string `json:"traceID"`
+	SpanID  string  `json:"spanId"`
+	TraceID *string `json:"traceId"`
 }
 
 type spanAmbiguousResult struct {
 	Status     string          `json:"status"`
-	SpanID     string          `json:"spanID"`
+	SpanID     string          `json:"spanId"`
 	MatchCount int64           `json:"matchCount"`
 	Summaries  json.RawMessage `json:"summaries"`
 	Truncated  bool            `json:"truncated"`
@@ -223,7 +226,7 @@ type spanAmbiguousResult struct {
 
 type spanFoundResult struct {
 	Status  string          `json:"status"`
-	TraceID string          `json:"traceID"`
+	TraceID string          `json:"traceId"`
 	Span    json.RawMessage `json:"span"`
 	Logs    json.RawMessage `json:"logs"`
 }
@@ -270,7 +273,7 @@ func (h *Handler) getSpan(ctx context.Context, req *jsonrpc2.Request) (any, erro
 				return spanNotFoundResult{Status: "notFound", SpanID: spanID}, nil
 			case 1:
 				var summary struct {
-					TraceID string `json:"traceID"`
+					TraceID string `json:"traceId"`
 				}
 				if len(rows) != 1 || json.Unmarshal(rows[0], &summary) != nil || summary.TraceID == "" {
 					return nil, errors.New("invalid span summary result")

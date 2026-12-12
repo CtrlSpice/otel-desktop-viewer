@@ -54,7 +54,7 @@ with
 			from service_parts group by trace_id
 		)
 		select cast(coalesce(to_json(list(json_object(
-			'traceID',      replace(sub.trace_id::varchar, '-', ''),
+			'traceId',      replace(sub.trace_id::varchar, '-', ''),
 			'hasRootSpan',  sub.has_root_span,
 			'rootSpan',     case when sub.has_root_span then json_object(
 				'serviceName', sub.service_name,

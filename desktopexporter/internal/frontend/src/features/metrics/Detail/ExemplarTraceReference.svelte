@@ -13,61 +13,118 @@
   import type { Exemplar } from '@/types/api-types'
 
   let { exemplar }: { exemplar: Exemplar } = $props()
-  let unavailable = $state(false)
-  const reference = createRead<boolean>()
+  const refKey = $derived(`${exemplar.traceId ?? ''}\0${exemplar.spanId ?? ''}`)
+  let checked = $state<{
+    key: string
+    traceMissing: boolean
+    spanMissing: boolean
+  } | null>(null)
+  const reference = createRead<{
+    traceMissing: boolean
+    spanMissing: boolean
+  }>()
+  const currentCheck = $derived(
+    !reference.pending && checked?.key === refKey ? checked : null
+  )
   const patch = $derived(
-    exemplar.spanID ? { [SPAN_PARAM]: exemplar.spanID } : undefined
+    exemplar.spanId ? { [SPAN_PARAM]: exemplar.spanId } : undefined
+  )
+  const traceOnlyHref = $derived(
+    exemplar.traceId ? itemHref('traces', exemplar.traceId) : undefined
   )
   const href = $derived(
-    exemplar.traceID ? itemHref('traces', exemplar.traceID, patch) : undefined
+    exemplar.traceId ? itemHref('traces', exemplar.traceId, patch) : undefined
   )
 
   $effect(() => {
-    const { traceID, spanID } = exemplar
-    unavailable = false
-    if (!traceID) return
+    const { traceId, spanId } = exemplar
+    const key = refKey
+    checked = null
+    if (!traceId) {
+      reference.cancel()
+      return
+    }
     void reference.load(
-      async signal =>
-        spanID
-          ? (await telemetryAPI.getSpanTimings([{ traceID, spanID }], signal))
-              .length === 0
-          : (await telemetryAPI.getTraceSummary(traceID, signal)) === null,
-      missing => {
-        unavailable = missing
+      async signal => {
+        if (spanId) {
+          const spans = await telemetryAPI.getSpanTimings(
+            [{ traceId, spanId }],
+            signal
+          )
+          signal.throwIfAborted()
+          if (spans.length > 0) {
+            return { traceMissing: false, spanMissing: false }
+          }
+          const traceSummary = await telemetryAPI.getTraceSummary(
+            traceId,
+            signal
+          )
+          signal.throwIfAborted()
+          return {
+            traceMissing: traceSummary === null,
+            spanMissing: traceSummary !== null,
+          }
+        }
+        const traceSummary = await telemetryAPI.getTraceSummary(traceId, signal)
+        signal.throwIfAborted()
+        return {
+          traceMissing: traceSummary === null,
+          spanMissing: false,
+        }
+      },
+      result => {
+        checked = { key, ...result }
       }
     )
     return () => reference.cancel()
   })
 
-  function open(event: MouseEvent) {
-    if (!exemplar.traceID || !isPlainLeftClick(event)) return
+  function open(event: MouseEvent, selectSpan = Boolean(exemplar.spanId)) {
+    if (!exemplar.traceId || !isPlainLeftClick(event)) return
     event.preventDefault()
     detailPanel.reveal()
-    navigateToItem('traces', exemplar.traceID, 'push', patch)
+    navigateToItem(
+      'traces',
+      exemplar.traceId,
+      'push',
+      selectSpan ? patch : undefined
+    )
   }
 </script>
 
-{#if unavailable && exemplar.traceID}
+{#if currentCheck?.traceMissing && exemplar.traceId}
   <UnavailableTelemetryReference
-    traceID={exemplar.traceID}
-    spanID={exemplar.spanID}
-    traceHref={href}
-    spanHref={exemplar.spanID ? href : undefined}
-    onopen={open}
+    traceId={exemplar.traceId}
+    spanId={exemplar.spanId}
+  />
+{:else if currentCheck?.spanMissing && exemplar.traceId}
+  <UnavailableTelemetryReference
+    traceId={exemplar.traceId}
+    spanId={exemplar.spanId}
+    traceHref={traceOnlyHref}
+    onopen={event => open(event, false)}
   />
 {:else}
-  {#if exemplar.traceID}
-    <a class="link font-sans text-sm text-base-content" {href} onclick={open}>
-      trace: <Identifier value={exemplar.traceID} />
+  {#if exemplar.traceId}
+    <a
+      class="link font-sans text-sm text-base-content"
+      {href}
+      onclick={event => open(event, Boolean(exemplar.spanId))}
+    >
+      trace: <Identifier value={exemplar.traceId} />
     </a>
   {/if}
-  {#if exemplar.spanID && exemplar.traceID}
-    <a class="link font-sans text-sm text-base-content" {href} onclick={open}>
-      span: <Identifier value={exemplar.spanID} />
+  {#if exemplar.spanId && exemplar.traceId}
+    <a
+      class="link font-sans text-sm text-base-content"
+      {href}
+      onclick={event => open(event, Boolean(exemplar.spanId))}
+    >
+      span: <Identifier value={exemplar.spanId} />
     </a>
-  {:else if exemplar.spanID}
+  {:else if exemplar.spanId}
     <span class="font-sans text-sm text-base-content">
-      span: <Identifier value={exemplar.spanID} />
+      span: <Identifier value={exemplar.spanId} />
     </span>
   {/if}
 {/if}

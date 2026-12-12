@@ -17,7 +17,12 @@ type WaterfallColumn struct {
 	Key    string `json:"key"`
 }
 
+const maxWaterfallColumns = 64
+
 func ValidateWaterfallColumns(columns []WaterfallColumn) error {
+	if len(columns) > maxWaterfallColumns {
+		return fmt.Errorf("columns supports at most %d entries: %w", maxWaterfallColumns, ErrInvalidTraceQuery)
+	}
 	for _, c := range columns {
 		if _, err := waterfallColumnOwner(c.Source, "s"); err != nil {
 			return err
@@ -67,15 +72,15 @@ func ColumnPreviewsArrow(ctx context.Context, db *sql.DB, traceID string, column
 		}
 		source, key := len(args)+1, len(args)+2
 		args = append(args, c.Source, c.Key)
-		parts = append(parts, fmt.Sprintf(`select span_id_wire(s.span_id) as spanID, $%d::varchar as source, $%d::varchar as key,
+		parts = append(parts, fmt.Sprintf(`select span_id_wire(s.span_id) as spanId, $%d::varchar as source, $%d::varchar as key,
 		otel_native_attribute_previews((variant_to_parquet_variant(variant_normalize(%s.attributes))::struct(metadata blob, value blob)).metadata, (variant_to_parquet_variant(variant_normalize(%s.attributes))::struct(metadata blob, value blob)).value, $%d::varchar) as "values"
 		from spans s where s.trace_id = try_cast($1 as uuid)`, source, key, prefix, prefix, key))
 	}
 	if len(parts) == 0 {
-		parts = append(parts, `select ''::varchar as spanID, ''::varchar as source, ''::varchar as key,
+		parts = append(parts, `select ''::varchar as spanId, ''::varchar as source, ''::varchar as key,
 		[]::struct(valueType varchar, preview varchar)[] as "values" where false and try_cast($1 as uuid) is not null`)
 	}
-	return arrowread.Read(ctx, db, "select * from ("+strings.Join(parts, " union all ")+") order by spanID, source, key", args...)
+	return arrowread.Read(ctx, db, "select * from ("+strings.Join(parts, " union all ")+") order by spanId, source, key", args...)
 }
 
 // GetArrow never resolves a span ID across traces.

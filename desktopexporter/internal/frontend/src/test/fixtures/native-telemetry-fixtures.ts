@@ -27,6 +27,15 @@ import {
   variantField,
   variantStorageType,
 } from './variant-fixtures'
+import {
+  evalCaseDetailTable,
+  evalDatasetCaseOutcomesTable,
+  evalDatasetOverviewTable,
+  evalRunSummariesTable,
+  evalRunViewTable,
+  evalStepDetailTable,
+  evalStepErrorFacetsTable,
+} from './eval-arrow-fixtures'
 
 type Value =
   | null
@@ -229,7 +238,7 @@ function logSummary(r: RecordFixture) {
     bodyPreview: r.bodyPreview ?? '',
     bodyType: r.bodyType ?? r.body?.kind ?? 'string',
   }
-  if (r.spanID !== undefined) Object.assign(result, { spanID: r.spanID })
+  if (r.spanId !== undefined) Object.assign(result, { spanId: r.spanId })
   if (r.columnValues)
     Object.assign(result, {
       columnValues: r.columnValues.map((c: RecordFixture) => ({
@@ -247,14 +256,20 @@ function log(r: RecordFixture) {
   return {
     ...logSummary(r),
     observedTimestamp: BigInt(r.observedTimestamp ?? 0),
-    traceID: r.traceID ?? null,
-    spanID: r.spanID ?? null,
+    traceId: r.traceId ?? null,
+    spanId: r.spanId ?? null,
     body: value(r.body),
     flags: r.flags ?? 0,
     droppedAttributesCount: r.droppedAttributesCount ?? 0,
     attributes: attrs(r.attributes),
-    resource: resource({ ...r.resource, schemaUrl: r.resourceSchemaURL }),
-    scope: scope({ ...r.scope, schemaUrl: r.scopeSchemaURL }),
+    resource: resource({
+      ...r.resource,
+      schemaUrl: r.resource?.schemaUrl ?? r.resourceSchemaUrl,
+    }),
+    scope: scope({
+      ...r.scope,
+      schemaUrl: r.scope?.schemaUrl ?? r.scopeSchemaUrl,
+    }),
   }
 }
 
@@ -268,6 +283,7 @@ export function telemetryDataset(method: string, result: any): Table {
     case 'getTraceAttributeDefinitions':
     case 'getLogAttributeDefinitions':
     case 'getMetricAttributeDefinitions':
+    case 'getEvalAttributeDefinitions':
     case 'searchAttributeMatches':
       rows = result.map((entry: RecordFixture) => {
         const row = {
@@ -414,7 +430,7 @@ export function telemetryDataset(method: string, result: any): Table {
     case 'searchTraceSummaries':
       rows = result.map((r: RecordFixture) => {
         const row = {
-          traceID: r.traceID,
+          traceId: r.traceId,
           hasRootSpan: r.hasRootSpan ?? Boolean(r.rootSpan),
           rootSpan: r.rootSpan ?? null,
           startTime: BigInt(r.startTime ?? 0),
@@ -459,6 +475,48 @@ export function telemetryDataset(method: string, result: any): Table {
       break
     case 'getSpanLogs':
       rows = (result.logs ?? []).map(log)
+      break
+    case 'searchEvalRunSummaries':
+      if (Array.isArray(result) && result.length > 0) {
+        return evalRunSummariesTable(result)
+      }
+      rows = []
+      break
+    case 'getEvalRunView':
+      if (result && typeof result === 'object' && !Array.isArray(result)) {
+        return evalRunViewTable(result)
+      }
+      rows = []
+      break
+    case 'getEvalCase':
+      if (result && typeof result === 'object' && !Array.isArray(result)) {
+        return evalCaseDetailTable(result)
+      }
+      rows = []
+      break
+    case 'getEvalStep':
+      if (result && typeof result === 'object' && !Array.isArray(result)) {
+        return evalStepDetailTable(result)
+      }
+      rows = []
+      break
+    case 'getEvalDatasetOverview':
+      if (result && typeof result === 'object' && !Array.isArray(result)) {
+        return evalDatasetOverviewTable(result)
+      }
+      rows = []
+      break
+    case 'getEvalDatasetCaseOutcomes':
+      if (result && typeof result === 'object' && !Array.isArray(result)) {
+        return evalDatasetCaseOutcomesTable(result)
+      }
+      rows = []
+      break
+    case 'getEvalStepErrorFacets':
+      if (result && typeof result === 'object' && !Array.isArray(result)) {
+        return evalStepErrorFacetsTable(result)
+      }
+      rows = []
       break
     default:
       throw new Error(`Missing native fixture projection for ${method}`)
@@ -548,7 +606,7 @@ function trace(data: TraceFixture) {
   const resourceEntries = Object.entries(data.resources)
   const scopeEntries = Object.entries(data.scopes)
   return {
-    traceID: data.traceID,
+    traceId: data.traceId,
     traceStart: BigInt(data.traceStart),
     unplacedSpanCount: BigInt(data.unplacedSpanCount),
     availableColumns: traceColumnCatalogue(data),

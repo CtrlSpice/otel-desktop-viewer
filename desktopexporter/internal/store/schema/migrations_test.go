@@ -1,6 +1,7 @@
 package schema
 
 import (
+	"strings"
 	"testing"
 	"testing/fstest"
 
@@ -8,10 +9,20 @@ import (
 )
 
 func TestShippedMigrationChain(t *testing.T) {
+	require.Equal(t, 30, Version)
 	migrations, err := Migrations()
 	require.NoError(t, err)
-	_, err = Plan(Baseline, Version, migrations)
+	steps, err := Plan(Baseline, Version, migrations)
 	require.NoError(t, err)
+	require.Len(t, steps, 3)
+	require.Equal(t, "030_token_search_and_flat_eval_steps.sql", steps[2].Name)
+	lowerSQL := strings.ToLower(steps[2].SQL)
+	require.Contains(t, lowerSQL, "create table if not exists eval_tags")
+	require.Contains(t, lowerSQL, "create table if not exists eval_notes")
+	require.NotContains(t, lowerSQL, "schema_meta")
+	for _, txWord := range []string{"begin", "commit", "rollback"} {
+		require.NotRegexp(t, `\b`+txWord+`\b`, lowerSQL)
+	}
 }
 
 func TestMigrationPlan(t *testing.T) {

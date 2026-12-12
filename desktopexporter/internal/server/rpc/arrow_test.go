@@ -88,7 +88,7 @@ func TestArrowAttributeDiscovery(t *testing.T) {
 	for _, method := range []string{"getTraceAttributeDefinitions", "getLogAttributeDefinitions", "getMetricAttributeDefinitions", "getTraceAttributeDefinitionsByTraceID"} {
 		params := map[string]any{}
 		if method == "getTraceAttributeDefinitionsByTraceID" {
-			params["traceID"] = testTraceIDHex
+			params["traceId"] = testTraceIDHex
 		}
 		raw, err := h.Handle(t.Context(), createRequest(method, params))
 		require.NoError(t, err)
@@ -229,7 +229,7 @@ func TestArrowDatasetReads(t *testing.T) {
 		t.Helper()
 		return readArrowDataset(t, h, method, params)
 	}
-	trace := read("getTraceView", `{"traceID":"`+testTraceIDHex+`"}`)
+	trace := read("getTraceView", `{"traceId":"`+testTraceIDHex+`"}`)
 	for _, completion := range []struct{ signal, field string }{{"traces", "name"}, {"logs", "eventName"}, {"metrics", "name"}, {"metrics", "unit"}} {
 		params := map[string]any{"signal": completion.signal, "field": completion.field, "term": "", "limit": 10}
 		legacy, err := h.Handle(t.Context(), createRequest("getFieldValueCompletions", params))
@@ -309,7 +309,7 @@ func TestArrowDatasetReads(t *testing.T) {
 			require.Len(t, record.Schema().FieldIndices("bodyType"), 1)
 		}
 	}
-	traceLogs := read("getTraceLogSummaries", `{"traceID":"`+testTraceIDHex+`"}`)
+	traceLogs := read("getTraceLogSummaries", `{"traceId":"`+testTraceIDHex+`"}`)
 	require.Empty(t, traceLogs.Schema().FieldIndices("body"))
 	require.Len(t, traceLogs.Schema().FieldIndices("bodyPreview"), 1)
 	page := read("searchLogPage", `{"startTime":null,"endTime":null,"pageSize":1,"offset":0,"columns":[{"source":"log","kind":"field","key":"flags"},{"source":"resource","kind":"attribute","key":"service.name"},{"source":"log","kind":"attribute","key":"missing"}]}`)

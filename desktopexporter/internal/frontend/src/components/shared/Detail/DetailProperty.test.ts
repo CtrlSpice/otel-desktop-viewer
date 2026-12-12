@@ -443,13 +443,13 @@ describe('DetailProperty copy controls', () => {
         },
       })
       await user.click(
-        screen.getByRole('button', { name: `Collapse all ${fieldName} JSON` })
+        screen.getByRole('button', { name: `Collapse ${fieldName}` })
       )
       expect(container.querySelector('.cm-editor')).toBeNull()
       expect(
         screen.getByRole('button', { name: `Expand ${fieldName}` })
       ).toHaveAttribute('aria-expanded', 'false')
-      expect(screen.queryByText('9223372036854775807')).toBeNull()
+      expect(screen.getByText('9223372036854775807')).not.toBeVisible()
       expect(copy).not.toHaveBeenCalled()
       await user.click(
         screen.getByRole('button', { name: `Copy ${fieldName}` })
@@ -571,5 +571,151 @@ describe('DetailProperty copy controls', () => {
     expect(screen.getByRole('button', { name: 'Copy name' })).not.toHaveClass(
       'value-copy--copied'
     )
+  })
+
+  it('clamps tall structured fields behind Show more / Show less only when clampStructured is enabled and resets on sourceKey change', async () => {
+    const user = userEvent.setup()
+    const scrollHeightSpy = vi
+      .spyOn(HTMLElement.prototype, 'scrollHeight', 'get')
+      .mockReturnValue(220)
+
+    try {
+      const longMap = {
+        kind: 'map' as const,
+        value: [
+          {
+            key: 'stdout',
+            value: { kind: 'string' as const, value: 'line 1\nline 2\nline 3' },
+          },
+          {
+            key: 'stderr',
+            value: { kind: 'string' as const, value: 'line 4\nline 5\nline 6' },
+          },
+        ],
+      }
+
+      const view = render(DetailProperty, {
+        fieldName: 'output',
+        fieldType: 'map',
+        typedValue: longMap,
+        clampStructured: true,
+        sourceKey: 'step-1',
+      })
+
+      const toggle = await screen.findByRole('button', { name: 'Show more' })
+      expect(toggle).toHaveAttribute('aria-expanded', 'false')
+      expect(
+        view.container.querySelector('.detail-property__structured--clamped')
+      ).not.toBeNull()
+
+      await user.click(toggle)
+      expect(screen.getByRole('button', { name: 'Show less' })).toHaveAttribute(
+        'aria-expanded',
+        'true'
+      )
+      expect(
+        view.container.querySelector('.detail-property__structured--clamped')
+      ).toBeNull()
+
+      await view.rerender({
+        fieldName: 'output',
+        fieldType: 'map',
+        typedValue: longMap,
+        clampStructured: true,
+        sourceKey: 'step-2',
+      })
+      expect(
+        await screen.findByRole('button', { name: 'Show more' })
+      ).toHaveAttribute('aria-expanded', 'false')
+      expect(
+        view.container.querySelector('.detail-property__structured--clamped')
+      ).not.toBeNull()
+
+      scrollHeightSpy.mockReturnValue(40)
+      await view.rerender({
+        fieldName: 'output',
+        fieldType: 'map',
+        typedValue: {
+          kind: 'map' as const,
+          value: [{ key: 'ok', value: { kind: 'bool' as const, value: true } }],
+        },
+        clampStructured: true,
+        sourceKey: 'step-3',
+      })
+      expect(screen.queryByRole('button', { name: 'Show more' })).toBeNull()
+    } finally {
+      scrollHeightSpy.mockRestore()
+    }
+  })
+
+  it('omits Collapse all and Expand all on flat 1-level JSON and renders size-5 folding controls only for nested structures', () => {
+    const flatMapResult = render(DetailProperty, {
+      fieldName: 'flat_map',
+      fieldType: 'map',
+      typedValue: {
+        kind: 'map',
+        value: [
+          {
+            key: 'query',
+            value: { kind: 'string', value: 'rate(http_requests[5m])' },
+          },
+          { key: 'limit', value: { kind: 'int64', value: 10n } },
+        ],
+      },
+    })
+    expect(
+      screen.queryByRole('group', { name: 'JSON folding for flat_map' })
+    ).toBeNull()
+    expect(
+      screen.queryByRole('button', { name: 'Collapse all flat_map JSON' })
+    ).toBeNull()
+    expect(
+      screen.queryByRole('button', { name: 'Expand all flat_map JSON' })
+    ).toBeNull()
+    flatMapResult.unmount()
+
+    const flatStringResult = render(DetailProperty, {
+      fieldName: 'flat_json',
+      fieldType: 'string',
+      fieldValue:
+        '{"command":"kubectl logs pod/web-1","pattern":"rate(foo[5m])"}',
+    })
+    expect(
+      screen.queryByRole('group', { name: 'JSON folding for flat_json' })
+    ).toBeNull()
+    flatStringResult.unmount()
+
+    const flatArrayResult = render(DetailProperty, {
+      fieldName: 'flat_array',
+      fieldType: 'array',
+      typedValue: {
+        kind: 'array',
+        value: [
+          { kind: 'string', value: 'alpha' },
+          { kind: 'string', value: 'beta' },
+        ],
+      },
+    })
+    expect(
+      screen.queryByRole('group', { name: 'JSON folding for flat_array' })
+    ).toBeNull()
+    flatArrayResult.unmount()
+
+    const nestedResult = render(DetailProperty, {
+      fieldName: 'nested_json',
+      fieldType: 'string',
+      fieldValue: '{"outer":{"inner":1}}',
+    })
+    const foldGroup = screen.getByRole('group', {
+      name: 'JSON folding for nested_json',
+    })
+    expect(foldGroup).toHaveClass('detail-property__folding')
+    expect(
+      screen.getByRole('button', { name: 'Collapse all nested_json JSON' })
+    ).toBeVisible()
+    expect(
+      screen.getByRole('button', { name: 'Expand all nested_json JSON' })
+    ).toBeVisible()
+    nestedResult.unmount()
   })
 })

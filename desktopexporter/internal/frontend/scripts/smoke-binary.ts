@@ -468,7 +468,7 @@ try {
       variant_typeof(attributes['smoke.text']) FROM spans`,
   })
   assert.deepEqual(stored.rows, [
-    [29, 'VARIANT', 'INT64', exactInteger, 'VARCHAR'],
+    [30, 'VARIANT', 'INT64', exactInteger, 'VARCHAR'],
   ])
   assert.equal(stored.truncated, false)
 
@@ -811,18 +811,18 @@ try {
       const beforeReads = reads.get(method) ?? 0
       const before = await rpc<StatsResponse>('getStats')
       const marker = `cli-import-${++sequence}`
-      const newSpanID = sequence.toString(16).padStart(16, '0')
+      const newSpanId = sequence.toString(16).padStart(16, '0')
       const traces = structuredClone(payloads.traces)
       traces.resourceSpans[0].scopeSpans[0].spans = [
         {
           ...span,
           traceId: sequence.toString(16).padStart(32, '0'),
-          spanId: newSpanID,
+          spanId: newSpanId,
           name: marker,
         },
         {
           ...span,
-          spanId: newSpanID,
+          spanId: newSpanId,
           parentSpanId: spanId,
           name: `${marker}-child`,
         },

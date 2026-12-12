@@ -41,24 +41,6 @@ function countRamp(theme: ThemeName, steps: number) {
   return countRamps[steps]![theme.endsWith('-hiru') ? 'day' : 'night']
 }
 
-// Chromium serializes OKLab mixes differently from hex colours. Resolve the
-// exact approved ramp through CSS, including the neutral Text interaction mix.
-async function mixedInkColours(page: Page, colours: string[], weight = 100) {
-  return page.evaluate(
-    ({ colours, weight }) => {
-      const probe = document.createElement('span')
-      document.body.append(probe)
-      const resolved = colours.map(colour => {
-        probe.style.color = `color-mix(in oklab, ${colour} ${weight}%, var(--color-base-content))`
-        return getComputedStyle(probe).color
-      })
-      probe.remove()
-      return resolved
-    },
-    { colours, weight }
-  )
-}
-
 const resource = {
   attributes: [
     {
@@ -2511,50 +2493,42 @@ test.describe('independent histogram aggregate loading', () => {
       const selected = page.locator('.heatmap-cell[data-selected]')
       await expect(selected).toHaveCount(1)
       await expect(selected).toBeVisible()
-      expect(await selected.boundingBox()).toEqual(bounds)
-      const state = () =>
-        selected.evaluate(cell => {
-          const styles = getComputedStyle(cell)
-          const probe = document.createElement('span')
-          document.body.append(probe)
-          probe.style.color = 'var(--item-selected-bg)'
-          const selected = getComputedStyle(probe).color
-          probe.style.color = 'var(--item-hover-bg)'
-          const hover = getComputedStyle(probe).color
-          probe.remove()
-          return {
-            fill: styles.fill,
-            selected,
-            hover,
-          }
-        })
-      await expect
-        .poll(async () => {
-          const s = await state()
-          return s.fill === s.selected
-        })
-        .toBe(true)
+      await expect(selected).toHaveCSS('fill', 'rgba(0, 0, 0, 0)')
+      await expect(selected).toHaveCSS('stroke', 'none')
+      const selectedBounds = (await selected.boundingBox())!
+      expect(Math.abs(selectedBounds.x - bounds.x)).toBeLessThanOrEqual(1)
+      expect(Math.abs(selectedBounds.y - bounds.y)).toBeLessThanOrEqual(1)
+      expect(Math.abs(selectedBounds.width - bounds.width)).toBeLessThanOrEqual(
+        2
+      )
+      expect(
+        Math.abs(selectedBounds.height - bounds.height)
+      ).toBeLessThanOrEqual(2)
+      const track = page.locator(
+        '.heatmap-column-tracks .value-bucket-pin-highlight'
+      )
+      const selectedFrame = page.locator('.heatmap-cell-selected-frame')
+      await expect(track).toBeVisible()
+      await expect(track).toHaveCSS('fill', themeRgb(theme, 'highlightMedium'))
+      await expect(track).toHaveCSS('fill-opacity', '1')
+      await expect(selectedFrame).toBeVisible()
       await page.mouse.move(bounds.x + bounds.width - 4, bounds.y + 4)
       await expect(page.locator('.heatmap-hover-cell')).toContainText(
         /count\s*0/
       )
-      await expect
-        .poll(async () => {
-          const s = await state()
-          return s.fill === s.hover
-        })
-        .toBe(true)
+      await expect(selected).toHaveAttribute('data-hovered', 'true')
+      await expect(track).toHaveCSS('fill', themeRgb(theme, 'highlightMedium'))
+      await expect(selectedFrame).toBeVisible()
       await page.mouse.move(0, 0)
-      await expect
-        .poll(async () => {
-          const s = await state()
-          return s.fill === s.selected
-        })
-        .toBe(true)
+      await expect(selected).not.toHaveAttribute('data-hovered')
+      await expect(track).toHaveCSS('fill', themeRgb(theme, 'highlightMedium'))
+      await expect(selectedFrame).toBeVisible()
       await page
         .getByRole('button', { name: 'Dismiss pinned bucket description' })
         .click()
       await expect(selected).toHaveCount(0)
+      await expect(track).toHaveCount(0)
+      await expect(selectedFrame).toHaveCount(0)
     })
   }
 
@@ -3181,7 +3155,10 @@ async function setupHistogramHighlightPage(
 for (const { id: theme } of THEMES) {
   const hoverColour = themeRgb(theme, 'highlightLow')
   const selectedColour = themeRgb(theme, 'highlightMedium')
-  const focusColour = accentRgb(theme)
+  const subtleColour = themeRgb(theme, 'subtle')
+  const textColour = themeRgb(theme, 'text')
+  const canvasColour = themeRgb(theme, 'canvas')
+  const hoverOpacity = theme.endsWith('-hiru') ? '0.68' : '0.65'
   for (const metricType of ['Histogram', 'ExponentialHistogram'] as const) {
     test(`${metricType} graph highlights use rounded neutral interaction roles in ${theme}`, async ({
       page,
@@ -3208,7 +3185,7 @@ for (const { id: theme } of THEMES) {
           'heatmap',
           '.heatmap-cell',
           '.heatmap-cell[data-hovered]',
-          '.heatmap-cell[data-selected]',
+          '.heatmap-column-tracks .value-bucket-pin-highlight',
           '.chart-keyboard-cursor-cell',
           'Histogram heatmap',
         ],
@@ -3290,15 +3267,23 @@ for (const { id: theme } of THEMES) {
         if (tab === 'heatmap') {
           await expect(mark).toHaveAttribute('data-hovered', 'true')
           await expect(mark).toHaveCSS('fill-opacity', '1')
+          await expect(mark).toHaveCSS('fill', dataFill)
           await expect(hover).toHaveCount(1)
-          await expect(
-            page.locator('.heatmap-hover-column, .heatmap-selection')
-          ).toHaveCount(0)
-          expect(await hover.boundingBox()).toEqual(box)
-          await expect(mark).toHaveCSS('fill', hoverColour)
+          const hoverColumn = page.locator(
+            '.heatmap-column-tracks .histogram-hover-column'
+          )
+          await expect(hoverColumn).toHaveCSS('fill', hoverColour)
+          await expect(hoverColumn).toHaveCSS('fill-opacity', hoverOpacity)
+          await expect(hoverColumn).toHaveCSS('rx', '8px')
+          const hoverFrame = page.locator('.heatmap-cell-hover-frame')
+          await expect(hoverFrame).toBeVisible()
+          const hoverFrameBox = (await hoverFrame.boundingBox())!
+          expect(Math.abs(hoverFrameBox.x - box.x)).toBeLessThanOrEqual(2)
+          expect(Math.abs(hoverFrameBox.y - box.y)).toBeLessThanOrEqual(2)
+          await expect(page.locator('.heatmap-selection')).toHaveCount(0)
         } else {
           await expect(hover).toHaveCSS('fill', hoverColour)
-          await expect(hover).toHaveCSS('fill-opacity', '0.45')
+          await expect(hover).toHaveCSS('fill-opacity', hoverOpacity)
           await expect(hover).toHaveCSS('stroke', 'none')
           await expect(hover).toHaveCSS('rx', '8px')
           await expect(hover).toHaveCSS('pointer-events', 'none')
@@ -3308,18 +3293,28 @@ for (const { id: theme } of THEMES) {
         await expect(selection).toBeVisible()
         if (tab === 'heatmap') {
           await expect(mark).toHaveAttribute('data-selected', 'true')
+          await expect(mark).toHaveCSS('fill', dataFill)
           await expect(selection).toHaveCount(1)
-          expect(await selection.boundingBox()).toEqual(box)
-          // Shared item states keep Low under the pointer, then restore Medium.
-          // The pinned readout can cover the centre; hover an exposed edge.
+          await expect(selection).toHaveCSS('fill', selectedColour)
+          await expect(selection).toHaveCSS('fill-opacity', '1')
+          await expect(selection).toHaveCSS('rx', '8px')
+          const selectedFrame = page.locator('.heatmap-cell-selected-frame')
+          await expect(selectedFrame).toBeVisible()
+          await expect(
+            selectedFrame.locator('.heatmap-cell-selected-frame__inner')
+          ).toHaveCSS('stroke', canvasColour)
+          await expect(
+            selectedFrame.locator('.heatmap-cell-selected-frame__outer')
+          ).toHaveCSS('stroke', textColour)
+          // Data cell colours stay unwashed when hovered over a pinned column.
           await page.mouse.move(box.x + box.width / 2, box.y + 8)
-          await expect(mark).toHaveCSS('fill', hoverColour)
+          await expect(mark).toHaveAttribute('data-hovered', 'true')
+          await expect(mark).toHaveCSS('fill', dataFill)
+          await expect(selection).toHaveCSS('fill', selectedColour)
           await page.mouse.move(0, 0)
-          await expect(mark).toHaveCSS('fill', selectedColour)
-          await page.mouse.move(box.x + box.width / 2, box.y + 8)
-          await expect(mark).toHaveCSS('fill', hoverColour)
-          await page.mouse.move(0, 0)
-          await expect(mark).toHaveCSS('fill', selectedColour)
+          await expect(mark).not.toHaveAttribute('data-hovered')
+          await expect(mark).toHaveCSS('fill', dataFill)
+          await expect(selection).toHaveCSS('fill', selectedColour)
           const card = page.locator('.metric-heatmap-chart .chart-sticky__card')
           await expect(card).toBeVisible()
           const cellDetails = card.locator('.heatmap-selected-cell')
@@ -3405,15 +3400,11 @@ for (const { id: theme } of THEMES) {
             .toBeLessThan(1)
         } else {
           await expect(selection).toHaveCSS('fill', selectedColour)
-          await expect(selection).toHaveCSS('stroke', selectedColour)
-          await expect(selection).toHaveCSS('fill-opacity', '0.55')
+          await expect(selection).toHaveCSS('stroke', 'none')
+          await expect(selection).toHaveCSS('fill-opacity', '1')
           await expect(selection).toHaveCSS('rx', '8px')
           await expect(selection).toHaveCSS('pointer-events', 'none')
-          await expect(mark).not.toHaveCSS('fill', dataFill)
-          await expect(mark).toHaveCSS(
-            'fill',
-            (await mixedInkColours(page, [ramp[0]!], 85))[0]!
-          )
+          await expect(mark).toHaveCSS('fill', dataFill)
         }
         const keyboard = page.getByRole('application', {
           name: chartLabel,
@@ -3421,11 +3412,26 @@ for (const { id: theme } of THEMES) {
         })
         await keyboard.focus()
         await keyboard.press('ArrowRight')
-        await expect(page.locator(keyboardSelector)).toHaveCSS(
-          'stroke',
-          focusColour
-        )
-        await expect(page.locator(keyboardSelector)).toHaveCSS('rx', '8px')
+        if (tab === 'heatmap') {
+          await expect(page.locator(keyboardSelector)).toHaveCSS(
+            'stroke',
+            textColour
+          )
+          await expect(page.locator(keyboardSelector)).toHaveCSS('rx', '2px')
+          await expect(page.locator(keyboardSelector)).toHaveCSS(
+            'stroke-dasharray',
+            '3px, 2px'
+          )
+        } else {
+          const cursorBand = page.locator(keyboardSelector)
+          await expect(cursorBand).toHaveCSS('pointer-events', 'none')
+          await expect(
+            cursorBand.locator('.chart-keyboard-cursor-guide')
+          ).toHaveCSS('stroke', subtleColour)
+          await expect(
+            cursorBand.locator('.chart-keyboard-cursor-caret')
+          ).toHaveCSS('fill', textColour)
+        }
         if (tab === 'heatmap') {
           await keyboard.press('Control+Home')
           await keyboard.press('Enter')
@@ -4683,10 +4689,6 @@ test('chart selection preserves section disclosure and the inspected series', as
     .click()
   await series.locator(':scope > summary').click()
   await expect(series).not.toHaveAttribute('open')
-  await fields
-    .locator(':scope > summary')
-    .getByText('Metric', { exact: true })
-    .click()
   await expect(fields).toHaveAttribute('open')
   const graph = page.getByRole('application', {
     name: 'Metric time series chart',
@@ -4701,14 +4703,27 @@ test('chart selection preserves section disclosure and the inspected series', as
   const selected = datapoints.locator(`[data-dp-id="${selectedID}"]`)
   await expect(selected).toHaveAttribute('aria-selected', 'true')
   await expect(selected).toBeInViewport()
-  // Metric remains primary; chart picks do not reopen other sections.
+  // Metric collapses while Datapoints is open; locking only applies to the sole open section.
+  await fields
+    .locator(':scope > summary')
+    .getByText('Metric', { exact: true })
+    .click()
+  await expect(fields).not.toHaveAttribute('open')
   await fields.locator(':scope > summary').press('Enter')
-  await fields.locator(':scope > summary').press('Space')
   await expect(fields).toHaveAttribute('open')
   await graph.focus()
   await graph.press('Enter')
   await expect(series).not.toHaveAttribute('open')
   await expect(selected).toBeInViewport()
+  await expect(fields).toHaveAttribute('open')
+  await datapoints.locator(':scope > summary').click()
+  await expect(datapoints).not.toHaveAttribute('open')
+  await expect(fields.locator(':scope > summary')).toHaveAttribute(
+    'aria-disabled',
+    'true'
+  )
+  await fields.locator(':scope > summary').press('Enter')
+  await fields.locator(':scope > summary').press('Space')
   await expect(fields).toHaveAttribute('open')
 })
 
@@ -5272,6 +5287,9 @@ test('Copy metric stays in its heading and copies exact OTLP only for the select
   expect(
     headingBox.x + headingBox.width - copyBox.x - copyBox.width
   ).toBeCloseTo(16, 0)
+  await heading.getByText('Metric', { exact: true }).click()
+  await expect(bubble.locator('details')).not.toHaveAttribute('open')
+  await expect(copy).toBeVisible()
   await heading.getByText('Metric', { exact: true }).click()
   await expect(bubble.locator('details')).toHaveAttribute('open')
   await expect(copy).toBeVisible()

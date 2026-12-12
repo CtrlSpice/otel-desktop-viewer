@@ -8,9 +8,9 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-const traceFixture = `{"trace":{"traceID":"0123456789abcdef0123456789abcdef","spanCount":2,"logCount":2,"startTime":"18446744073709551000","durationNs":"500"},"spans":[{"spanID":"0000000000000001","parentSpanID":null,"service":"checkout","name":"root","startOffsetNs":"0","durationNs":"500"},{"spanID":"0000000000000002","parentSpanID":"ffffffffffffffff","service":"worker","name":"dangling","startOffsetNs":"615","durationNs":"-5"}],"logs":[{"timestamp":"18446744073709551615","spanID":null,"severity":"INFO","service":"checkout","eventName":"","body":"{order: 42}"},{"timestamp":"18446744073709551614","spanID":"ffffffffffffffff","severity":"WARN","service":"worker","eventName":"retry","body":"detached link"}]}`
+const traceFixture = `{"trace":{"traceId":"0123456789abcdef0123456789abcdef","spanCount":2,"logCount":2,"startTime":"18446744073709551000","durationNs":"500"},"spans":[{"spanId":"0000000000000001","parentSpanId":null,"service":"checkout","name":"root","startOffsetNs":"0","durationNs":"500"},{"spanId":"0000000000000002","parentSpanId":"ffffffffffffffff","service":"worker","name":"dangling","startOffsetNs":"615","durationNs":"-5"}],"logs":[{"timestamp":"18446744073709551615","spanId":null,"severity":"INFO","service":"checkout","eventName":"","body":"{order: 42}"},{"timestamp":"18446744073709551614","spanId":"ffffffffffffffff","severity":"WARN","service":"worker","eventName":"retry","body":"detached link"}]}`
 
-var traceExpectedParams = map[string]any{"traceID": "0123456789abcdef0123456789abcdef"}
+var traceExpectedParams = map[string]any{"traceId": "0123456789abcdef0123456789abcdef"}
 
 func TestTraceCommandJSONPreservesExactResult(t *testing.T) {
 	server := rpcResultServer(t, "getTraceOverview", traceExpectedParams, json.RawMessage(traceFixture))
@@ -22,9 +22,9 @@ func TestTraceCommandJSONPreservesExactResult(t *testing.T) {
 	var result map[string]any
 	require.NoError(t, json.Unmarshal([]byte(out), &result))
 	require.ElementsMatch(t, []string{"trace", "spans", "logs"}, mapKeys(result))
-	require.ElementsMatch(t, []string{"traceID", "spanCount", "logCount", "startTime", "durationNs"}, mapKeys(result["trace"].(map[string]any)))
-	require.ElementsMatch(t, []string{"spanID", "parentSpanID", "service", "name", "startOffsetNs", "durationNs"}, mapKeys(result["spans"].([]any)[0].(map[string]any)))
-	require.ElementsMatch(t, []string{"timestamp", "spanID", "severity", "service", "eventName", "body"}, mapKeys(result["logs"].([]any)[0].(map[string]any)))
+	require.ElementsMatch(t, []string{"traceId", "spanCount", "logCount", "startTime", "durationNs"}, mapKeys(result["trace"].(map[string]any)))
+	require.ElementsMatch(t, []string{"spanId", "parentSpanId", "service", "name", "startOffsetNs", "durationNs"}, mapKeys(result["spans"].([]any)[0].(map[string]any)))
+	require.ElementsMatch(t, []string{"timestamp", "spanId", "severity", "service", "eventName", "body"}, mapKeys(result["logs"].([]any)[0].(map[string]any)))
 }
 
 func TestTraceCommandCompactOutputDocumentsDerivedValues(t *testing.T) {
@@ -35,7 +35,7 @@ func TestTraceCommandCompactOutputDocumentsDerivedValues(t *testing.T) {
 	for _, want := range []string{
 		"TRACE\n", "SPANS\n", "TRACE LOGS\n",
 		"18446744073709551000", "18446744073709551615",
-		"spanID            parentSpanID      service",
+		"spanId            parentSpanId      service",
 		"startOffsetNs", "durationNs", "NULL",
 	} {
 		require.Contains(t, out, want)

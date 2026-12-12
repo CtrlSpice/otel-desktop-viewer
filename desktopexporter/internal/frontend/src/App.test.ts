@@ -106,8 +106,8 @@ beforeEach(() => {
   openDatabase.mockResolvedValue({ managed: false, active: '', databases: [] })
   newDatabase.mockResolvedValue({ managed: false, active: '', databases: [] })
   searchTraceSummaries.mockResolvedValue([])
-  getTraceView.mockImplementation(async (traceID: string) => ({
-    traceID,
+  getTraceView.mockImplementation(async (traceId: string) => ({
+    traceId,
     spans: [],
     unplacedSpanCount: 0,
   }))
@@ -217,8 +217,8 @@ describe('App real-page composition', () => {
           occurrences: 2,
           samples: [
             {
-              traceID: '00000000000000000000000000000001',
-              spanID: '0000000000000001',
+              traceId: '00000000000000000000000000000001',
+              spanId: '0000000000000001',
             },
           ],
           firstSeen: timestamp,
@@ -804,8 +804,8 @@ describe('App real-page composition', () => {
       severityNumber: 9,
       bodyPreview: `entry ${index}`,
       bodyLength: 7,
-      traceID: '',
-      spanID: '',
+      traceId: '',
+      spanId: '',
       serviceName: 'checkout',
       scopeName: 'app',
       scopeVersion: '1.0.0',

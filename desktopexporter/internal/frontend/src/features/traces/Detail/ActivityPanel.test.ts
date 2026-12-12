@@ -20,7 +20,7 @@ const logs: TraceLogSummary[] = [
   {
     logRef: 'log-1',
     timestamp: 90n,
-    spanID: 'span-1',
+    spanId: 'span-1',
     severityText: 'WARN',
     severityNumber: 13,
     serviceName: 'checkout',
@@ -38,7 +38,7 @@ describe('ActivityPanel', () => {
     }
     const record: LogData = {
       ...summary,
-      traceID: 'trace-1',
+      traceId: 'trace-1',
       observedTimestamp: summary.timestamp,
       body: { kind: 'string', value: 'bash' },
       attributes: [
@@ -67,7 +67,7 @@ describe('ActivityPanel', () => {
       .spyOn(telemetryAPI, 'getSpanLogs')
       .mockResolvedValue([
         record,
-        { ...record, traceID: 'other-trace', attributes: [] },
+        { ...record, traceId: 'other-trace', attributes: [] },
       ])
     const { container } = renderWithContexts(ActivityPanel, {
       events: [],
@@ -78,7 +78,7 @@ describe('ActivityPanel', () => {
     const card = screen.getByRole('button')
     await waitFor(() =>
       expect(card.querySelector('.signal-row__title')).toHaveTextContent(
-        'bash · Log event · Pi'
+        /^bash\s*Log event\s*·\s*Pi$/
       )
     )
     expect(request).toHaveBeenCalledExactlyOnceWith(
@@ -122,7 +122,7 @@ describe('ActivityPanel', () => {
       screen
         .getByRole('region', { name: 'Log summary' })
         .querySelector('.signal-row__title')
-    ).toHaveTextContent(/^order.delayed · Log event$/)
+    ).toHaveTextContent(/^order\.delayed\s*Log event$/)
     expect(container.querySelectorAll('details, summary')).toHaveLength(0)
     expect(
       screen.getByRole('region', { name: 'Event cache.hit' }).parentElement

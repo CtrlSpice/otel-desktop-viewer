@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"math"
 	"net/http"
 	"net/http/httptest"
@@ -109,17 +110,17 @@ func TestDetailThroughProductionServer(t *testing.T) {
 			assert.Equal(t, string(want)+"\n", out)
 			var result map[string]any
 			require.NoError(t, json.Unmarshal([]byte(out), &result))
-			if result["traceID"] == nil {
+			if result["traceId"] == nil {
 				sawUncorrelated = true
-				assert.Nil(t, result["spanID"])
+				assert.Nil(t, result["spanId"])
 			} else {
 				sawCorrelated = true
-				assert.Equal(t, "0000000000000000000000000000002a", result["traceID"])
-				assert.Equal(t, "000000000000002b", result["spanID"])
+				assert.Equal(t, "0000000000000000000000000000002a", result["traceId"])
+				assert.Equal(t, "000000000000002b", result["spanId"])
 			}
 			out, err = runCLI(t, "log", ref, "--endpoint", endpoint)
 			require.NoError(t, err)
-			for _, text := range []string{"LOG\n", "BODY\n", "LOG ATTRIBUTES", "RESOURCE ATTRIBUTES", "SCOPE ATTRIBUTES", "resource-schema", "scope-schema", "logger", "v1", "18446744073709551615", "9223372036854775807", "-9223372036854775808", "8000000000000000", strings.Repeat("body", 200)} {
+			for _, text := range []string{"LOG\n", "BODY\n", "LOG ATTRIBUTES", "RESOURCE ATTRIBUTES", "SCOPE ATTRIBUTES", "traceId", "spanId", "schemaUrl", "resource-schema", "scope-schema", "logger", "v1", "18446744073709551615", "9223372036854775807", "-9223372036854775808", "8000000000000000", strings.Repeat("body", 200)} {
 				assert.Contains(t, out, text)
 			}
 			assert.NotContains(t, out, "\x1b")
@@ -223,7 +224,7 @@ func TestDetailThroughProductionServer(t *testing.T) {
 				require.NotEmpty(t, catalogue.Series)
 				table, err := runCLI(t, "metric", ref, "--endpoint", endpoint)
 				require.NoError(t, err)
-				for _, text := range []string{"METRIC\n", "METADATA\n", "metric-resource-schema", "metric-scope-schema", "SCOPE ATTRIBUTES", "9223372036854775807", "SERIES (", "seriesRef", "computed"} {
+				for _, text := range []string{"METRIC\n", "METADATA\n", "schemaUrl", "metric-resource-schema", "metric-scope-schema", "SCOPE ATTRIBUTES", "9223372036854775807", "SERIES (", "seriesRef", "computed"} {
 					assert.Contains(t, table, text)
 				}
 				for _, series := range catalogue.Series {
@@ -541,7 +542,12 @@ func TestDetailThroughProductionServer(t *testing.T) {
 					body["VALUE"] = body["value"]
 					delete(body, "value")
 				},
-				"missing traceID":           func(d map[string]any) { delete(d, "traceID") },
+				"missing traceId": func(d map[string]any) { delete(d, "traceId") },
+				"legacy traceID":  func(d map[string]any) { d["traceID"] = d["traceId"]; delete(d, "traceId") },
+				"legacy resourceSchemaURL": func(d map[string]any) {
+					d["resourceSchemaURL"] = d["resourceSchemaUrl"]
+					delete(d, "resourceSchemaUrl")
+				},
 				"null body":                 func(d map[string]any) { d["body"] = nil },
 				"empty body object":         func(d map[string]any) { d["body"] = map[string]any{} },
 				"wrong nested typed value":  func(d map[string]any) { d["body"] = map[string]any{"kind": "array", "value": []any{nil}} },
@@ -681,7 +687,11 @@ func TestDetailCommandRequestsValidationAndMissingRecords(t *testing.T) {
 				fmt.Fprint(w, `{"jsonrpc":"2.0","id":1,"error":{"code":-32003,"message":"Record not found"}}`)
 			}))
 			defer server.Close()
-			for _, args := range [][]string{{}, {"bad"}, {ref, "extra"}, {ref, "--limit", "1"}} {
+			invalidArgs := [][]string{{}, {ref, "extra"}, {ref, "--limit", "1"}}
+			if command == "log" {
+				invalidArgs = append(invalidArgs, []string{"bad"})
+			}
+			for _, args := range invalidArgs {
 				_, err := runCLI(t, append([]string{command, "--endpoint", server.URL}, args...)...)
 				require.Error(t, err)
 			}
@@ -698,16 +708,92 @@ func TestDetailCommandRequestsValidationAndMissingRecords(t *testing.T) {
 	}
 	client := offlineHTTPClient(t)
 	for _, args := range [][]string{
-		{ref, "--start", "2026-10-07T08:00:00Z"}, {ref, "--end", ""}, {ref, "--series", ""},
-		{ref, "--series", "bad"}, {ref, "--series", ref, "--start", "bad"},
+		{"  "},
+		{ref, "--service", ""},
+		{ref, "--all-time", "--start", "2026-10-07T08:00:00Z"},
+		{ref, "--all-time", "--end", "2026-10-07T09:00:00Z"},
+		{ref, "--end", ""},
+		{ref, "--series", ""},
+		{ref, "--series", "bad"},
+		{ref, "--series", ref, "--start", "bad"},
 		{ref, "--series", ref, "--start", ""},
 		{ref, "--series", ref, "--start", "1969-12-31T23:59:59Z"},
 		{ref, "--series", ref, "--end", "2554-07-21T23:34:33.709551616Z"},
 		{ref, "--series", ref, "--start", "2026-10-07T09:00:00Z", "--end", "2026-10-07T08:00:00Z"},
+		{ref, "--view", "--buckets", "-1"},
+		{ref, "--view", "--quantiles", "1.5"},
+		{ref, "--view", "--quantiles", "nan"},
+		{ref, "--view", "--quantiles", "0.5,"},
+		{ref, "--where", "noequals"},
+		{ref, "--where", "=value"},
+		{ref, "--where", "   =value"},
+		{ref, "--by", ""},
+		{ref, "--by", "a,,b"},
+		{ref, "--by", " , "},
+		{ref, "--where", "route=/orders", "--series", ref},
+		{ref, "--by", "route", "--series", ref},
 	} {
 		_, _, err := execCLI(t, cliOptions{client: client}, append([]string{"metric"}, args...)...)
 		require.Error(t, err, "%v", args)
 	}
+
+	for _, tc := range []struct {
+		args []string
+		want string
+	}{
+		{[]string{ref, "--service", ""}, "Try:"},
+		{[]string{ref, "--all-time", "--start", "2026-10-07T08:00:00Z"}, "Try:"},
+		{[]string{ref, "--series", ""}, "Try:"},
+		{[]string{ref, "--series", ref, "--start", "2026-10-07T09:00:00Z", "--end", "2026-10-07T08:00:00Z"}, "Try:"},
+		{[]string{ref, "--view", "--buckets", "-1"}, "Try:"},
+		{[]string{ref, "--view", "--quantiles", "1.5"}, "Try:"},
+		{[]string{ref, "--by", "a,,b"}, "Try:"},
+		{[]string{ref, "--where", "route=/orders", "--series", ref}, "Try:"},
+		{[]string{ref, "--by", "route", "--series", ref}, "Try:"},
+	} {
+		_, _, err := execCLI(t, cliOptions{client: client}, append([]string{"metric"}, tc.args...)...)
+		require.ErrorContains(t, err, tc.want, "%v", tc.args)
+		assert.NotContains(t, err.Error(), "\u2014", "%v", tc.args)
+		assert.NotContains(t, err.Error(), ";", "%v", tc.args)
+	}
+
+	// Auto-view flags (--start, --all-time, --quantiles, --buckets) route to getMetricView, and combined --view --aggregate routes to getMetricAggregateView.
+	var seenMethods []string
+	var seenStartNull []bool
+	viewServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Method string         `json:"method"`
+			Params map[string]any `json:"params"`
+		}
+		require.NoError(t, json.NewDecoder(r.Body).Decode(&req))
+		seenMethods = append(seenMethods, req.Method)
+		_, hasStart := req.Params["startTime"]
+		seenStartNull = append(seenStartNull, hasStart && req.Params["startTime"] == nil)
+		if req.Method == "getMetricAggregateView" {
+			_, _ = fmt.Fprint(w, `{"jsonrpc":"2.0","id":1,"result":{"aggregate":null,"scalarAggregate":{"all":[{"bucketStart":"100","sampleCount":1,"sum":50,"avg":25,"increase":50,"rate":5,"slope":5,"hasReset":false}],"selected":[{"bucketStart":"100","sampleCount":1,"sum":50,"avg":25,"increase":50,"rate":5,"slope":5,"hasReset":false}]}}}`)
+			return
+		}
+		_, _ = fmt.Fprint(w, `{"jsonrpc":"2.0","id":1,"result":{"metricRef":"`+ref+`","name":"req","unit":"1","metricType":"Sum","datapointCount":"1","lastSeenNs":"1","timeseries":[]}}`)
+	}))
+	defer viewServer.Close()
+
+	for _, args := range [][]string{
+		{ref, "--start", "2026-10-07T08:00:00Z"},
+		{ref, "--all-time"},
+		{ref, "--quantiles", "0.5"},
+		{ref, "--buckets", "5"},
+		{ref, "--view", "--aggregate"},
+	} {
+		_, err := runCLI(t, append([]string{"metric", "--endpoint", viewServer.URL, "--json"}, args...)...)
+		require.NoError(t, err, "%v", args)
+	}
+	assert.Equal(t, []string{"getMetricView", "getMetricView", "getMetricView", "getMetricView", "getMetricAggregateView"}, seenMethods)
+	assert.Equal(t, []bool{false, true, true, true, true}, seenStartNull)
+
+	aggTableOut, err := runCLI(t, "metric", ref, "--view", "--aggregate", "--endpoint", viewServer.URL)
+	require.NoError(t, err)
+	assert.Contains(t, aggTableOut, "SCALAR AGGREGATE")
+	assert.NotContains(t, aggTableOut, "SERIES (")
 }
 
 func TestDetailCommandJSONPreservesWireTokensAndErrors(t *testing.T) {
@@ -765,4 +851,687 @@ func addDetailAlias(t *testing.T, raw json.RawMessage, path []string, key string
 	encoded, err := json.Marshal(object)
 	require.NoError(t, err)
 	return encoded
+}
+
+func TestMetricViewFlagsThroughProductionServer(t *testing.T) {
+	t.Parallel()
+	endpoint, _, _, metricsExporter := startAttributeIntegration(t)
+	ctx := context.Background()
+
+	seenMetrics := rowIDSet(queryAllRows(t, endpoint, "select id::varchar from metrics"), 0)
+	data := pmetric.NewMetrics()
+	rm := data.ResourceMetrics().AppendEmpty()
+	rm.Resource().Attributes().PutStr("service.name", "cli-view-svc")
+	sm := rm.ScopeMetrics().AppendEmpty()
+
+	// Cumulative counter over two 10s intervals (10 -> 30 -> 60).
+	sumMetric := sm.Metrics().AppendEmpty()
+	sumMetric.SetName("cli.requests.total")
+	sumMetric.SetUnit("1")
+	sum := sumMetric.SetEmptySum()
+	sum.SetIsMonotonic(true)
+	sum.SetAggregationTemporality(pmetric.AggregationTemporalityCumulative)
+	const baseNs = uint64(1790000000_000000000)
+	for i, val := range []int64{10, 30, 60} {
+		dp := sum.DataPoints().AppendEmpty()
+		dp.SetStartTimestamp(pcommon.Timestamp(baseNs))
+		dp.SetTimestamp(pcommon.Timestamp(baseNs + uint64(i)*10_000_000_000))
+		dp.SetIntValue(val)
+		dp.Attributes().PutStr("route", "/orders")
+	}
+
+	// Delta explicit histogram across [0.1, 0.5, 1.0].
+	histMetric := sm.Metrics().AppendEmpty()
+	histMetric.SetName("cli.request.duration")
+	histMetric.SetUnit("s")
+	hist := histMetric.SetEmptyHistogram()
+	hist.SetAggregationTemporality(pmetric.AggregationTemporalityDelta)
+	dp := hist.DataPoints().AppendEmpty()
+	dp.SetStartTimestamp(pcommon.Timestamp(baseNs))
+	dp.SetTimestamp(pcommon.Timestamp(baseNs + 10_000_000_000))
+	dp.SetCount(10)
+	dp.SetSum(3.5)
+	dp.SetMin(0.05)
+	dp.SetMax(0.95)
+	dp.ExplicitBounds().FromRaw([]float64{0.1, 0.5, 1.0})
+	dp.BucketCounts().FromRaw([]uint64{2, 6, 2, 0})
+
+	require.NoError(t, metricsExporter.ConsumeMetrics(ctx, data))
+	refs := filterNewRows(queryAllRows(t, endpoint, "select id::varchar, name from metrics order by name"), 0, seenMetrics)
+	require.Len(t, refs, 2)
+	refByName := map[string]string{
+		refs[0][1].(string): refs[0][0].(string),
+		refs[1][1].(string): refs[1][0].(string),
+	}
+
+	sumRef := refByName["cli.requests.total"]
+	histRef := refByName["cli.request.duration"]
+
+	// --view on scalar counter returns stats, rateStats, views, and scalarAggregate.
+	viewJSON, err := runCLI(t, "metric", sumRef, "--view", "--buckets", "2", "--start", "2026-09-21T14:13:20Z", "--end", "2026-09-21T14:13:45Z", "--endpoint", endpoint, "--json")
+	require.NoError(t, err)
+	var sumView map[string]any
+	require.NoError(t, json.Unmarshal([]byte(viewJSON), &sumView))
+	assert.Equal(t, "cli.requests.total", sumView["name"])
+	tsList := sumView["timeseries"].([]any)
+	require.Len(t, tsList, 1)
+	seriesObj := tsList[0].(map[string]any)
+	assert.NotNil(t, seriesObj["stats"])
+	assert.NotNil(t, seriesObj["rateStats"])
+
+	viewTable, err := runCLI(t, "metric", sumRef, "--view", "--endpoint", endpoint)
+	require.NoError(t, err)
+	assert.Contains(t, viewTable, "SERIES (1)")
+	assert.Contains(t, viewTable, "rateAvg")
+	assert.Contains(t, viewTable, "SCALAR AGGREGATE")
+	assert.Contains(t, viewTable, "increase")
+	assert.Contains(t, viewTable, "50")
+	aggIdx := strings.Index(viewTable, "SCALAR AGGREGATE")
+	seriesIdx := strings.Index(viewTable, "SERIES (1)")
+	seriesViewsIdx := strings.Index(viewTable, "SERIES VIEWS")
+	require.NotEqual(t, -1, aggIdx)
+	require.NotEqual(t, -1, seriesIdx)
+	require.NotEqual(t, -1, seriesViewsIdx)
+	assert.Less(t, aggIdx, seriesIdx, "SCALAR AGGREGATE must appear before SERIES")
+	assert.Less(t, aggIdx, seriesViewsIdx, "SCALAR AGGREGATE must appear before SERIES VIEWS")
+
+	sumAggJSON, err := runCLI(t, "metric", sumRef, "--aggregate", "--endpoint", endpoint, "--json")
+	require.NoError(t, err)
+	var sumAggDoc map[string]any
+	require.NoError(t, json.Unmarshal([]byte(sumAggJSON), &sumAggDoc))
+	sumAggBuckets := sumAggDoc["scalarAggregate"].(map[string]any)["all"].([]any)
+	require.Len(t, sumAggBuckets, 1)
+	assert.InDelta(t, 50.0, sumAggBuckets[0].(map[string]any)["increase"].(float64), 1e-9)
+
+	sumAggTable, err := runCLI(t, "metric", sumRef, "--aggregate", "--endpoint", endpoint)
+	require.NoError(t, err)
+	assert.Contains(t, sumAggTable, "SCALAR AGGREGATE")
+	assert.Contains(t, sumAggTable, "increase")
+	assert.Contains(t, sumAggTable, "50")
+
+	bothAggTable, err := runCLI(t, "metric", sumRef, "--view", "--aggregate", "--endpoint", endpoint)
+	require.NoError(t, err)
+	assert.Contains(t, bothAggTable, "SCALAR AGGREGATE")
+	assert.NotContains(t, bothAggTable, "SERIES (")
+
+	// --aggregate --quantiles on histogram computes interpolated quantiles without raw series metadata.
+	aggJSON, err := runCLI(t, "metric", histRef, "--aggregate", "--quantiles", "0.5,0.9", "--endpoint", endpoint, "--json")
+	require.NoError(t, err)
+	var aggDoc map[string]any
+	require.NoError(t, json.Unmarshal([]byte(aggJSON), &aggDoc))
+	assert.NotContains(t, aggDoc, "timeseries")
+	aggBuckets := aggDoc["aggregate"].([]any)
+	require.Len(t, aggBuckets, 1)
+	quantiles := aggBuckets[0].(map[string]any)["quantiles"].(map[string]any)
+	assert.Len(t, quantiles, 2)
+	assert.InDelta(t, 0.3, quantiles["0.5"].(float64), 0.05)
+	assert.InDelta(t, 0.75, quantiles["0.9"].(float64), 0.05)
+	assert.NotContains(t, quantiles, "0.95")
+	assert.NotContains(t, quantiles, "0.99")
+
+	// --aggregate and --view without --quantiles default to 0.5, 0.95, and 0.99.
+	defaultAggJSON, err := runCLI(t, "metric", histRef, "--aggregate", "--endpoint", endpoint, "--json")
+	require.NoError(t, err)
+	var defaultAggDoc map[string]any
+	require.NoError(t, json.Unmarshal([]byte(defaultAggJSON), &defaultAggDoc))
+	defaultAggBuckets := defaultAggDoc["aggregate"].([]any)
+	require.Len(t, defaultAggBuckets, 1)
+	defaultAggQuantiles := defaultAggBuckets[0].(map[string]any)["quantiles"].(map[string]any)
+	assert.Len(t, defaultAggQuantiles, 3)
+	for _, q := range []string{"0.5", "0.95", "0.99"} {
+		assert.Contains(t, defaultAggQuantiles, q)
+	}
+
+	defaultViewJSON, err := runCLI(t, "metric", histRef, "--view", "--endpoint", endpoint, "--json")
+	require.NoError(t, err)
+	var defaultViewDoc map[string]any
+	require.NoError(t, json.Unmarshal([]byte(defaultViewJSON), &defaultViewDoc))
+	viewAggBuckets := defaultViewDoc["aggregate"].([]any)
+	require.Len(t, viewAggBuckets, 1)
+	viewAggQuantiles := viewAggBuckets[0].(map[string]any)["quantiles"].(map[string]any)
+	assert.Len(t, viewAggQuantiles, 3)
+	viewSeries := defaultViewDoc["timeseries"].([]any)
+	require.Len(t, viewSeries, 1)
+	viewDPs := viewSeries[0].(map[string]any)["datapoints"].([]any)
+	require.Len(t, viewDPs, 1)
+	viewDPQuantiles := viewDPs[0].(map[string]any)["quantiles"].(map[string]any)
+	assert.Len(t, viewDPQuantiles, 3)
+	for _, q := range []string{"0.5", "0.95", "0.99"} {
+		assert.Contains(t, viewAggQuantiles, q)
+		assert.Contains(t, viewDPQuantiles, q)
+	}
+
+	aggTable, err := runCLI(t, "metric", histRef, "--aggregate", "--quantiles", "0.5,0.9", "--endpoint", endpoint)
+	require.NoError(t, err)
+	assert.Contains(t, aggTable, "HISTOGRAM AGGREGATE")
+	assert.Contains(t, aggTable, "0.5")
+	assert.Contains(t, aggTable, "0.9")
+
+	viewHistTable, err := runCLI(t, "metric", histRef, "--view", "--endpoint", endpoint)
+	require.NoError(t, err)
+	assert.Contains(t, viewHistTable, "SERIES BUCKETS")
+	assert.Contains(t, viewHistTable, "HISTOGRAM AGGREGATE")
+	assert.Contains(t, viewHistTable, "0.5")
+	assert.Contains(t, viewHistTable, "0.95")
+	assert.Contains(t, viewHistTable, "0.99")
+
+	// Metric name resolution works with --all-time and --quantiles without copying UUIDs.
+	byNameOut, err := runCLI(t, "metric", "cli.requests.total", "--all-time", "--endpoint", endpoint)
+	require.NoError(t, err)
+	assert.Contains(t, byNameOut, "cli.requests.total")
+	assert.Contains(t, byNameOut, "SCALAR AGGREGATE")
+
+	_, err = runCLI(t, "metric", "no.such.metric", "--endpoint", endpoint)
+	require.ErrorContains(t, err, `metric "no.such.metric" not found`)
+
+	// Ambiguous metric names across multiple services require --service or metricRef.
+	dupData := pmetric.NewMetrics()
+	dupRM := dupData.ResourceMetrics().AppendEmpty()
+	dupRM.Resource().Attributes().PutStr("service.name", "cli-view-other")
+	dupM := dupRM.ScopeMetrics().AppendEmpty().Metrics().AppendEmpty()
+	dupM.SetName("cli.requests.total")
+	dupDP := dupM.SetEmptyGauge().DataPoints().AppendEmpty()
+	dupDP.SetTimestamp(pcommon.Timestamp(baseNs))
+	dupDP.SetIntValue(1)
+	require.NoError(t, metricsExporter.ConsumeMetrics(ctx, dupData))
+
+	_, err = runCLI(t, "metric", "cli.requests.total", "--endpoint", endpoint)
+	require.ErrorContains(t, err, "matches multiple metrics")
+	require.ErrorContains(t, err, "cli-view-svc")
+	require.ErrorContains(t, err, "cli-view-other")
+
+	disambigOut, err := runCLI(t, "metric", "cli.requests.total", "--service", "cli-view-other", "--endpoint", endpoint)
+	require.NoError(t, err)
+	assert.Contains(t, disambigOut, "cli.requests.total")
+
+	// Same-service descriptor collisions (for example differing unit) also report multiple metrics.
+	sameSvcData := pmetric.NewMetrics()
+	sameSvcRM := sameSvcData.ResourceMetrics().AppendEmpty()
+	sameSvcRM.Resource().Attributes().PutStr("service.name", "cli-view-other")
+	sameSvcM := sameSvcRM.ScopeMetrics().AppendEmpty().Metrics().AppendEmpty()
+	sameSvcM.SetName("cli.requests.total")
+	sameSvcM.SetUnit("ms")
+	sameSvcDP := sameSvcM.SetEmptyGauge().DataPoints().AppendEmpty()
+	sameSvcDP.SetTimestamp(pcommon.Timestamp(baseNs))
+	sameSvcDP.SetIntValue(2)
+	require.NoError(t, metricsExporter.ConsumeMetrics(ctx, sameSvcData))
+
+	_, err = runCLI(t, "metric", "cli.requests.total", "--service", "cli-view-other", "--endpoint", endpoint)
+	require.ErrorContains(t, err, "matches multiple metrics")
+}
+
+func TestMetricWhereAndByThroughProductionServer(t *testing.T) {
+	t.Parallel()
+	endpoint, _, _, metricsExporter := startAttributeIntegration(t)
+	ctx := context.Background()
+
+	seenMetrics := rowIDSet(queryAllRows(t, endpoint, "select id::varchar from metrics"), 0)
+	data := pmetric.NewMetrics()
+	rm := data.ResourceMetrics().AppendEmpty()
+	rm.Resource().Attributes().PutStr("service.name", "cli-where-by-svc")
+	sm := rm.ScopeMetrics().AppendEmpty()
+
+	const baseNs = uint64(1790001000_000000000)
+
+	// Multi-series cumulative counter exercising string, int64, double, bool, and absent keys.
+	sumMetric := sm.Metrics().AppendEmpty()
+	sumMetric.SetName("cli.multi.requests.total")
+	sumMetric.SetUnit("1")
+	sum := sumMetric.SetEmptySum()
+	sum.SetIsMonotonic(true)
+	sum.SetAggregationTemporality(pmetric.AggregationTemporalityCumulative)
+	addCounter := func(values []int64, route string, hasRoute bool, method string, status int64, retry bool, weight float64) {
+		for i, val := range values {
+			dp := sum.DataPoints().AppendEmpty()
+			dp.SetStartTimestamp(pcommon.Timestamp(baseNs))
+			dp.SetTimestamp(pcommon.Timestamp(baseNs + uint64(i)*10_000_000_000))
+			dp.SetIntValue(val)
+			if hasRoute {
+				dp.Attributes().PutStr("route", route)
+			}
+			dp.Attributes().PutStr("method", method)
+			dp.Attributes().PutInt("status", status)
+			dp.Attributes().PutBool("retry", retry)
+			dp.Attributes().PutDouble("weight", weight)
+		}
+	}
+	addCounter([]int64{10, 30, 60}, "/orders", true, "POST", 200, false, 1.5)
+	addCounter([]int64{5, 15}, "/orders", true, "GET", 200, false, 1.5)
+	addCounter([]int64{1, 21}, "/cart", true, "GET", 500, true, 2.5)
+	addCounter([]int64{2, 6}, "", false, "HEAD", 204, false, 0.5)
+
+	// Multi-series delta explicit histogram across [0.1, 0.5, 1.0].
+	histMetric := sm.Metrics().AppendEmpty()
+	histMetric.SetName("cli.multi.duration")
+	histMetric.SetUnit("s")
+	hist := histMetric.SetEmptyHistogram()
+	hist.SetAggregationTemporality(pmetric.AggregationTemporalityDelta)
+	addHist := func(offsetSec uint64, route string, count uint64, sumVal float64, counts []uint64) {
+		dp := hist.DataPoints().AppendEmpty()
+		dp.SetStartTimestamp(pcommon.Timestamp(baseNs))
+		dp.SetTimestamp(pcommon.Timestamp(baseNs + offsetSec*10_000_000_000))
+		dp.SetCount(count)
+		dp.SetSum(sumVal)
+		dp.SetMin(0.05)
+		dp.SetMax(0.95)
+		dp.ExplicitBounds().FromRaw([]float64{0.1, 0.5, 1.0})
+		dp.BucketCounts().FromRaw(counts)
+		dp.Attributes().PutStr("route", route)
+	}
+	addHist(1, "/orders", 10, 3.5, []uint64{2, 6, 2, 0})
+	addHist(2, "/orders", 10, 4.0, []uint64{2, 6, 2, 0})
+	addHist(1, "/cart", 4, 2.5, []uint64{0, 1, 3, 0})
+
+	require.NoError(t, metricsExporter.ConsumeMetrics(ctx, data))
+	refs := filterNewRows(queryAllRows(t, endpoint, "select id::varchar, name from metrics order by name"), 0, seenMetrics)
+	require.Len(t, refs, 2)
+	refByName := map[string]string{
+		refs[0][1].(string): refs[0][0].(string),
+		refs[1][1].(string): refs[1][0].(string),
+	}
+	sumRef := refByName["cli.multi.requests.total"]
+	histRef := refByName["cli.multi.duration"]
+
+	// --where filters series cleanly and uses selectedOnly for SCALAR AGGREGATE.
+	whereViewTable, err := runCLI(t, "metric", sumRef, "--where", "route=/orders", "--endpoint", endpoint)
+	require.NoError(t, err)
+	assert.Contains(t, whereViewTable, "SERIES (2)")
+	assert.Contains(t, whereViewTable, "SCALAR AGGREGATE")
+	assert.Contains(t, whereViewTable, "60")
+	assert.Less(t, strings.Index(whereViewTable, "SCALAR AGGREGATE"), strings.Index(whereViewTable, "SERIES (2)"))
+
+	// Repeatable --where and scalar int64/bool/double extraction.
+	whereFilteredAggJSON, err := runCLI(t, "metric", sumRef, "--where", "status=500", "--where", "retry=true", "--where", "weight=2.5", "--aggregate", "--endpoint", endpoint, "--json")
+	require.NoError(t, err)
+	var filteredAggDoc map[string]any
+	require.NoError(t, json.Unmarshal([]byte(whereFilteredAggJSON), &filteredAggDoc))
+	selectedBuckets := filteredAggDoc["scalarAggregate"].(map[string]any)["selected"].([]any)
+	require.Len(t, selectedBuckets, 1)
+	assert.InDelta(t, 20.0, selectedBuckets[0].(map[string]any)["increase"].(float64), 1e-9)
+
+	// Unmatched --where returns semantic error listing available attribute keys and matching key values.
+	_, err = runCLI(t, "metric", sumRef, "--where", "route=/missing", "--endpoint", endpoint)
+	require.ErrorContains(t, err, `no series match route=/missing on metric "cli.multi.requests.total"`)
+	require.ErrorContains(t, err, "Available series attribute keys:")
+	require.ErrorContains(t, err, "Available values for route: /cart, /orders")
+	for _, key := range []string{"method", "retry", "route", "status", "weight"} {
+		require.ErrorContains(t, err, key)
+	}
+
+	// --by on scalar counters renders grouped table and JSON with increase and rate.
+	byScalarTable, err := runCLI(t, "metric", sumRef, "--by", "route", "--endpoint", endpoint)
+	require.NoError(t, err)
+	assert.Contains(t, byScalarTable, "GROUPED AGGREGATE (by route)")
+	for _, col := range []string{"group", "series", "sampleCount", "sum", "avg", "increase", "rate", "hasReset"} {
+		assert.Contains(t, byScalarTable, col)
+	}
+	absentPos := strings.Index(byScalarTable, "route=(absent)")
+	cartPos := strings.Index(byScalarTable, "route=/cart")
+	ordersPos := strings.Index(byScalarTable, "route=/orders")
+	require.NotEqual(t, -1, absentPos)
+	require.NotEqual(t, -1, cartPos)
+	require.NotEqual(t, -1, ordersPos)
+	assert.Less(t, absentPos, cartPos, "groups must be sorted deterministically")
+	assert.Less(t, cartPos, ordersPos, "groups must be sorted deterministically")
+
+	// Multi-bucket --by includes bucketStart column.
+	byMultiBucketTable, err := runCLI(t, "metric", sumRef, "--by", "route", "--buckets", "2", "--endpoint", endpoint)
+	require.NoError(t, err)
+	assert.Contains(t, byMultiBucketTable, "GROUPED AGGREGATE (by route)")
+	assert.Contains(t, byMultiBucketTable, "bucketStart")
+
+	// --where + --by combined with multiple keys and --json.
+	byScalarJSON, err := runCLI(t, "metric", sumRef, "--where", "route=/orders", "--by", "route, method, route", "--endpoint", endpoint, "--json")
+	require.NoError(t, err)
+	var groupedScalar struct {
+		MetricRef string   `json:"metricRef"`
+		GroupBy   []string `json:"groupBy"`
+		Groups    []struct {
+			Group           string `json:"group"`
+			SeriesCount     int    `json:"seriesCount"`
+			Aggregate       any    `json:"aggregate"`
+			ScalarAggregate struct {
+				Selected []struct {
+					Increase float64 `json:"increase"`
+					Rate     float64 `json:"rate"`
+				} `json:"selected"`
+			} `json:"scalarAggregate"`
+		} `json:"groups"`
+	}
+	require.NoError(t, json.Unmarshal([]byte(byScalarJSON), &groupedScalar))
+	assert.Equal(t, sumRef, groupedScalar.MetricRef)
+	assert.Equal(t, []string{"route", "method"}, groupedScalar.GroupBy)
+	require.Len(t, groupedScalar.Groups, 2)
+	assert.Equal(t, "route=/orders, method=GET", groupedScalar.Groups[0].Group)
+	assert.Equal(t, 1, groupedScalar.Groups[0].SeriesCount)
+	require.Len(t, groupedScalar.Groups[0].ScalarAggregate.Selected, 1)
+	assert.InDelta(t, 10.0, groupedScalar.Groups[0].ScalarAggregate.Selected[0].Increase, 1e-9)
+	assert.Positive(t, groupedScalar.Groups[0].ScalarAggregate.Selected[0].Rate)
+	assert.Equal(t, "route=/orders, method=POST", groupedScalar.Groups[1].Group)
+	assert.Equal(t, 1, groupedScalar.Groups[1].SeriesCount)
+	require.Len(t, groupedScalar.Groups[1].ScalarAggregate.Selected, 1)
+	assert.InDelta(t, 50.0, groupedScalar.Groups[1].ScalarAggregate.Selected[0].Increase, 1e-9)
+	assert.Positive(t, groupedScalar.Groups[1].ScalarAggregate.Selected[0].Rate)
+
+	// --by on histogram with --quantiles renders table and JSON per group.
+	byHistTable, err := runCLI(t, "metric", histRef, "--by", "route", "--quantiles", "0.5,0.9", "--endpoint", endpoint)
+	require.NoError(t, err)
+	assert.Contains(t, byHistTable, "GROUPED AGGREGATE (by route)")
+	for _, col := range []string{"group", "series", "count", "sum", "min", "max", "q0.5", "q0.9"} {
+		assert.Contains(t, byHistTable, col)
+	}
+	assert.Contains(t, byHistTable, "route=/cart")
+	assert.Contains(t, byHistTable, "route=/orders")
+
+	byHistJSON, err := runCLI(t, "metric", histRef, "--by", "route", "--quantiles", "0.5,0.9", "--endpoint", endpoint, "--json")
+	require.NoError(t, err)
+	var groupedHist struct {
+		MetricRef string   `json:"metricRef"`
+		GroupBy   []string `json:"groupBy"`
+		Groups    []struct {
+			Group       string `json:"group"`
+			SeriesCount int    `json:"seriesCount"`
+			Aggregate   []struct {
+				Count     int64              `json:"count"`
+				Sum       float64            `json:"sum"`
+				Quantiles map[string]float64 `json:"quantiles"`
+			} `json:"aggregate"`
+		} `json:"groups"`
+	}
+	require.NoError(t, json.Unmarshal([]byte(byHistJSON), &groupedHist))
+	assert.Equal(t, histRef, groupedHist.MetricRef)
+	assert.Equal(t, []string{"route"}, groupedHist.GroupBy)
+	require.Len(t, groupedHist.Groups, 2)
+	assert.Equal(t, "route=/cart", groupedHist.Groups[0].Group)
+	require.Len(t, groupedHist.Groups[0].Aggregate, 1)
+	assert.Equal(t, int64(4), groupedHist.Groups[0].Aggregate[0].Count)
+	assert.InDelta(t, 2.5, groupedHist.Groups[0].Aggregate[0].Sum, 1e-9)
+	assert.Len(t, groupedHist.Groups[0].Aggregate[0].Quantiles, 2)
+	assert.InDelta(t, 0.633, groupedHist.Groups[0].Aggregate[0].Quantiles["0.5"], 0.05)
+	assert.InDelta(t, 0.933, groupedHist.Groups[0].Aggregate[0].Quantiles["0.9"], 0.05)
+	assert.NotContains(t, groupedHist.Groups[0].Aggregate[0].Quantiles, "0.95")
+	assert.NotContains(t, groupedHist.Groups[0].Aggregate[0].Quantiles, "0.99")
+	assert.Equal(t, "route=/orders", groupedHist.Groups[1].Group)
+	require.Len(t, groupedHist.Groups[1].Aggregate, 1)
+	assert.Equal(t, int64(20), groupedHist.Groups[1].Aggregate[0].Count)
+	assert.InDelta(t, 7.5, groupedHist.Groups[1].Aggregate[0].Sum, 1e-9)
+	assert.Len(t, groupedHist.Groups[1].Aggregate[0].Quantiles, 2)
+	assert.InDelta(t, 0.3, groupedHist.Groups[1].Aggregate[0].Quantiles["0.5"], 0.05)
+	assert.InDelta(t, 0.75, groupedHist.Groups[1].Aggregate[0].Quantiles["0.9"], 0.05)
+	assert.NotContains(t, groupedHist.Groups[1].Aggregate[0].Quantiles, "0.95")
+	assert.NotContains(t, groupedHist.Groups[1].Aggregate[0].Quantiles, "0.99")
+
+	// --by on histogram without --quantiles defaults to 0.5, 0.95, and 0.99.
+	byHistDefaultTable, err := runCLI(t, "metric", histRef, "--by", "route", "--endpoint", endpoint)
+	require.NoError(t, err)
+	for _, col := range []string{"q0.5", "q0.95", "q0.99"} {
+		assert.Contains(t, byHistDefaultTable, col)
+	}
+	byHistDefaultJSON, err := runCLI(t, "metric", histRef, "--by", "route", "--endpoint", endpoint, "--json")
+	require.NoError(t, err)
+	var groupedHistDefault struct {
+		Groups []struct {
+			Group     string `json:"group"`
+			Aggregate []struct {
+				Quantiles map[string]float64 `json:"quantiles"`
+			} `json:"aggregate"`
+		} `json:"groups"`
+	}
+	require.NoError(t, json.Unmarshal([]byte(byHistDefaultJSON), &groupedHistDefault))
+	require.Len(t, groupedHistDefault.Groups, 2)
+	for _, g := range groupedHistDefault.Groups {
+		require.Len(t, g.Aggregate, 1)
+		assert.Len(t, g.Aggregate[0].Quantiles, 3)
+		for _, q := range []string{"0.5", "0.95", "0.99"} {
+			assert.Contains(t, g.Aggregate[0].Quantiles, q)
+		}
+	}
+}
+
+func TestMetricIncreaseTemporalityThroughProductionServer(t *testing.T) {
+	t.Parallel()
+	endpoint, _, _, metricsExporter := startAttributeIntegration(t)
+	ctx := context.Background()
+
+	seenMetrics := rowIDSet(queryAllRows(t, endpoint, "select id::varchar from metrics"), 0)
+	data := pmetric.NewMetrics()
+	rm := data.ResourceMetrics().AppendEmpty()
+	rm.Resource().Attributes().PutStr("service.name", "cli-temporality-svc")
+	sm := rm.ScopeMetrics().AppendEmpty()
+
+	const baseNs = uint64(1790002000_000000000)
+
+	deltaMetric := sm.Metrics().AppendEmpty()
+	deltaMetric.SetName("cli.delta.requests")
+	deltaMetric.SetUnit("1")
+	deltaSum := deltaMetric.SetEmptySum()
+	deltaSum.SetIsMonotonic(true)
+	deltaSum.SetAggregationTemporality(pmetric.AggregationTemporalityDelta)
+	for i, val := range []int64{10, 25, 15} {
+		dp := deltaSum.DataPoints().AppendEmpty()
+		dp.SetStartTimestamp(pcommon.Timestamp(baseNs + uint64(i)*10_000_000_000))
+		dp.SetTimestamp(pcommon.Timestamp(baseNs + uint64(i+1)*10_000_000_000))
+		dp.SetIntValue(val)
+	}
+
+	gaugeMetric := sm.Metrics().AppendEmpty()
+	gaugeMetric.SetName("cli.gauge.active")
+	gaugeMetric.SetUnit("1")
+	gauge := gaugeMetric.SetEmptyGauge()
+	for i, val := range []int64{10, 30} {
+		dp := gauge.DataPoints().AppendEmpty()
+		dp.SetTimestamp(pcommon.Timestamp(baseNs + uint64(i)*10_000_000_000))
+		dp.SetIntValue(val)
+	}
+
+	require.NoError(t, metricsExporter.ConsumeMetrics(ctx, data))
+	refs := filterNewRows(queryAllRows(t, endpoint, "select id::varchar, name from metrics order by name"), 0, seenMetrics)
+	require.Len(t, refs, 2)
+	refByName := map[string]string{
+		refs[0][1].(string): refs[0][0].(string),
+		refs[1][1].(string): refs[1][0].(string),
+	}
+
+	deltaAggRaw, err := runCLI(t, "metric", refByName["cli.delta.requests"], "--aggregate", "--endpoint", endpoint, "--json")
+	require.NoError(t, err)
+	var deltaAggDoc map[string]any
+	require.NoError(t, json.Unmarshal([]byte(deltaAggRaw), &deltaAggDoc))
+	deltaBuckets := deltaAggDoc["scalarAggregate"].(map[string]any)["all"].([]any)
+	require.Len(t, deltaBuckets, 1)
+	assert.InDelta(t, 50.0, deltaBuckets[0].(map[string]any)["increase"].(float64), 1e-9)
+
+	deltaViewRaw, err := runCLI(t, "metric", refByName["cli.delta.requests"], "--view", "--endpoint", endpoint, "--json")
+	require.NoError(t, err)
+	var deltaViewDoc map[string]any
+	require.NoError(t, json.Unmarshal([]byte(deltaViewRaw), &deltaViewDoc))
+	deltaSeries := deltaViewDoc["timeseries"].([]any)
+	require.Len(t, deltaSeries, 1)
+	deltaSeriesViews := deltaSeries[0].(map[string]any)["views"].([]any)
+	require.Len(t, deltaSeriesViews, 1)
+	assert.InDelta(t, 50.0, deltaSeriesViews[0].(map[string]any)["increase"].(float64), 1e-9)
+
+	gaugeAggRaw, err := runCLI(t, "metric", refByName["cli.gauge.active"], "--aggregate", "--endpoint", endpoint, "--json")
+	require.NoError(t, err)
+	var gaugeAggDoc map[string]any
+	require.NoError(t, json.Unmarshal([]byte(gaugeAggRaw), &gaugeAggDoc))
+	gaugeBuckets := gaugeAggDoc["scalarAggregate"].(map[string]any)["all"].([]any)
+	require.Len(t, gaugeBuckets, 1)
+	gaugeAggBucket := gaugeBuckets[0].(map[string]any)
+	aggIncrease, hasAggIncrease := gaugeAggBucket["increase"]
+	assert.True(t, hasAggIncrease)
+	assert.Nil(t, aggIncrease)
+
+	gaugeViewRaw, err := runCLI(t, "metric", refByName["cli.gauge.active"], "--view", "--endpoint", endpoint, "--json")
+	require.NoError(t, err)
+	var gaugeViewDoc map[string]any
+	require.NoError(t, json.Unmarshal([]byte(gaugeViewRaw), &gaugeViewDoc))
+	gaugeSeries := gaugeViewDoc["timeseries"].([]any)
+	require.Len(t, gaugeSeries, 1)
+	gaugeSeriesViews := gaugeSeries[0].(map[string]any)["views"].([]any)
+	require.Len(t, gaugeSeriesViews, 1)
+	gaugeViewBucket := gaugeSeriesViews[0].(map[string]any)
+	viewIncrease, hasViewIncrease := gaugeViewBucket["increase"]
+	assert.True(t, hasViewIncrease)
+	assert.Nil(t, viewIncrease)
+}
+
+func TestMetricGroupByCapAndFallbackExtraction(t *testing.T) {
+	const metricRef = "018f0000-0000-7000-8000-000000000001"
+	series := make([]any, 0, 51)
+	for i := 0; i < 51; i++ {
+		series = append(series, map[string]any{
+			"seriesRef": fmt.Sprintf("018f0000-0000-7000-8000-%012x", i+1),
+			"attributes": []any{
+				map[string]any{"key": "tenant", "value": map[string]any{"kind": "string", "value": fmt.Sprintf("t-%02d", i)}},
+				map[string]any{"key": "meta", "value": map[string]any{"kind": "array", "value": []any{map[string]any{"kind": "int64", "value": "1"}}}},
+			},
+			"datapointCount":          "1",
+			"firstDatapointTimestamp": "100",
+			"lastDatapointTimestamp":  "100",
+		})
+	}
+	getMetricBody, err := json.Marshal(map[string]any{
+		"metricRef":  metricRef,
+		"name":       "many.series",
+		"metricType": "Sum",
+		"series":     series,
+	})
+	require.NoError(t, err)
+
+	client := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		var req queryRPCRequest
+		require.NoError(t, json.NewDecoder(r.Body).Decode(&req))
+		var result any
+		switch req.Method {
+		case "getMetric":
+			result = json.RawMessage(getMetricBody)
+		case "getMetricAggregateView":
+			result = map[string]any{
+				"aggregate": nil,
+				"scalarAggregate": map[string]any{
+					"selected": []any{map[string]any{
+						"bucketStart": "100", "sampleCount": 1, "sum": 1, "avg": 1, "increase": 1, "rate": 1, "slope": nil, "hasReset": false,
+					}},
+					"all": []any{},
+				},
+			}
+		default:
+			t.Fatalf("unexpected RPC method %s", req.Method)
+		}
+		payload, err := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": 1, "result": result})
+		require.NoError(t, err)
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Status:     "200 OK",
+			Header:     http.Header{"Content-Type": []string{"application/json"}},
+			Body:       io.NopCloser(strings.NewReader(string(payload))),
+		}, nil
+	})}
+
+	_, _, err = execCLI(t, cliOptions{client: client}, "metric", metricRef, "--by", "tenant", "--endpoint", "http://viewer.test")
+	require.ErrorContains(t, err, "matched 51 groups (max 50)")
+	require.ErrorContains(t, err, "--where")
+	require.ErrorContains(t, err, "query")
+
+	out, _, err := execCLI(t, cliOptions{client: client}, "metric", metricRef, "--where", "tenant=t-00", "--by", "tenant,meta", "--endpoint", "http://viewer.test")
+	require.NoError(t, err)
+	assert.Contains(t, out, "GROUPED AGGREGATE (by tenant, meta)")
+	assert.Contains(t, out, `tenant=t-00, meta={"kind":"array","value":[{"kind":"int64","value":"1"}]}`)
+}
+
+func TestFormatMetricViewResultCapsPerSeriesBucketTables(t *testing.T) {
+	const metricRef = "018f0000-0000-7000-8000-000000000001"
+	buildViewPayload := func(metricType string, count int) json.RawMessage {
+		timeseries := make([]any, 0, count)
+		for i := 0; i < count; i++ {
+			ref := fmt.Sprintf("018f0000-0000-7000-8000-%012x", i+1)
+			entry := map[string]any{
+				"seriesRef":      ref,
+				"datapointCount": 1,
+				"stats":          map[string]any{"count": 1, "min": 1, "avg": 1, "max": 1, "sum": 1},
+				"rateStats":      map[string]any{"min": 0, "avg": 0, "max": 0},
+				"labelPreviews":  []any{},
+			}
+			if metricType == "Histogram" {
+				entry["datapoints"] = []any{map[string]any{
+					"timestamp": "100", "count": 1, "sum": 1, "min": 1, "max": 1, "quantiles": map[string]any{},
+				}}
+			} else {
+				entry["views"] = []any{map[string]any{
+					"bucketStart": "100", "sampleCount": 1, "sum": 1, "avg": 1, "increase": 1, "rate": 0, "slope": nil, "hasReset": false,
+				}}
+			}
+			timeseries = append(timeseries, entry)
+		}
+		raw, err := json.Marshal(map[string]any{
+			"metricRef":      metricRef,
+			"name":           "req.count",
+			"unit":           "1",
+			"metricType":     metricType,
+			"datapointCount": strconv.Itoa(count),
+			"lastSeenNs":     "100",
+			"timeseries":     timeseries,
+		})
+		require.NoError(t, err)
+		return raw
+	}
+
+	out10, err := formatMetricViewResult(buildViewPayload("Sum", 10), false)
+	require.NoError(t, err)
+	assert.Contains(t, out10, "SERIES (10)")
+	assert.Equal(t, 10, strings.Count(out10, "SERIES VIEWS ("))
+	assert.NotContains(t, out10, "omitted")
+
+	out12, err := formatMetricViewResult(buildViewPayload("Sum", 12), false)
+	require.NoError(t, err)
+	assert.Contains(t, out12, "SERIES (12)")
+	assert.Contains(t, out12, "018f0000-0000-7000-8000-00000000000c")
+	assert.Equal(t, 10, strings.Count(out12, "SERIES VIEWS ("))
+	assert.Contains(t, out12, "SERIES VIEWS (018f0000-0000-7000-8000-00000000000a)")
+	assert.NotContains(t, out12, "SERIES VIEWS (018f0000-0000-7000-8000-00000000000b)")
+	assert.Contains(t, out12, "\n[2 more per-series bucket tables omitted. Filter with --where, group with --by, or pass --series <ref>]\n")
+
+	hist11, err := formatMetricViewResult(buildViewPayload("Histogram", 11), false)
+	require.NoError(t, err)
+	assert.Contains(t, hist11, "SERIES (11)")
+	assert.Equal(t, 10, strings.Count(hist11, "SERIES BUCKETS ("))
+	assert.Contains(t, hist11, "\n[1 more per-series bucket tables omitted. Filter with --where, group with --by, or pass --series <ref>]\n")
+}
+
+func TestNoMatchingSeriesErrorAvailableValues(t *testing.T) {
+	catalog := metricCatalog{
+		Name:          "http.server.duration",
+		AvailableKeys: []string{"method", "route"},
+		Series: []metricSeriesEntry{
+			{SeriesRef: "s1", Attrs: map[string]string{"method": "GET", "route": "/z"}},
+			{SeriesRef: "s2", Attrs: map[string]string{"method": "POST", "route": "/a"}},
+			{SeriesRef: "s3", Attrs: map[string]string{"method": "GET", "route": ""}},
+			{SeriesRef: "s4", Attrs: map[string]string{"method": "GET"}},
+		},
+	}
+
+	err := noMatchingSeriesError([]metricWhereCondition{{Key: "unknown", Value: "1"}, {Key: "route", Value: "/missing"}}, catalog, "http.server.duration")
+	require.ErrorContains(t, err, "Available values for route: /a, /z.")
+
+	errMatchedFirst := noMatchingSeriesError([]metricWhereCondition{{Key: "method", Value: "GET"}, {Key: "route", Value: "/missing"}}, catalog, "http.server.duration")
+	require.ErrorContains(t, errMatchedFirst, "Available values for route: /a, /z.")
+
+	errUnknownOnly := noMatchingSeriesError([]metricWhereCondition{{Key: "unknown", Value: "1"}}, catalog, "http.server.duration")
+	assert.NotContains(t, errUnknownOnly.Error(), "Available values for")
+
+	manySeries := make([]metricSeriesEntry, 0, 10)
+	for i := 10; i >= 1; i-- {
+		manySeries = append(manySeries, metricSeriesEntry{
+			SeriesRef: fmt.Sprintf("s%02d", i),
+			Attrs:     map[string]string{"tenant": fmt.Sprintf("t-%02d", i)},
+		})
+	}
+	manyCatalog := metricCatalog{
+		Name:          "tenant.requests",
+		AvailableKeys: []string{"tenant"},
+		Series:        manySeries,
+	}
+	errCapped := noMatchingSeriesError([]metricWhereCondition{{Key: "tenant", Value: "missing"}}, manyCatalog, "tenant.requests")
+	require.ErrorContains(t, errCapped, "Available values for tenant: t-01, t-02, t-03, t-04, t-05, t-06, t-07, t-08, ...")
+	assert.NotContains(t, errCapped.Error(), "t-09")
 }

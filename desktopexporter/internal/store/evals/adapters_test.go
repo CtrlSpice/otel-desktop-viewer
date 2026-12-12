@@ -1276,6 +1276,40 @@ func TestSecurityAndCorrectnessRegressions(t *testing.T) {
 		require.NoError(t, err)
 		assert.Equal(t, 2, sumChunked.Experiments)
 		assert.Equal(t, 520, sumChunked.WrittenResults)
+
+		// Multi-model Promptfoo JSONL with a trailing corrupt line on chunk 2 must attach the rejection
+		// to an existing group without inventing a 3rd empty experiment.
+		var trailingFaultJL bytes.Buffer
+		for i := range 512 {
+			fmt.Fprintf(&trailingFaultJL, `{"provider":"openai:gpt-4o","prompt":"p","vars":{"i":%d},"response":{"output":"ok"},"score":1}`+"\n", i)
+		}
+		trailingFaultJL.WriteString(`{"provider":"anthropic:claude-4","prompt":"p","vars":{"i":512},"response":{"output":"ok"},"score":1}` + "\n")
+		trailingFaultJL.WriteString(`{corrupt-trailing-line` + "\n")
+		trailingFaultPath := filepath.Join(t.TempDir(), "chunked-pf-trailing-fault.jsonl")
+		require.NoError(t, os.WriteFile(trailingFaultPath, trailingFaultJL.Bytes(), 0o600))
+
+		stTrailing := newEvalTestStore(t)
+		sumTrailing, err := evals.ImportPath(ctx, stTrailing, trailingFaultPath, nil, evals.ImportOptions{})
+		require.NoError(t, err)
+		assert.Equal(t, 2, sumTrailing.Experiments)
+		assert.Equal(t, 513, sumTrailing.WrittenResults)
+		assert.Equal(t, 1, sumTrailing.RejectedResults)
+		assert.Equal(t, 2, queryCount(t, stTrailing, `select count(*) from eval_experiments`))
+		assert.Equal(t, 1, queryCount(t, stTrailing, `select coalesce(sum(occurrences), 0)::integer from ingest_rejections where signal = 'evals' and kind = 'eval_refused'`))
+
+		// JSONL where every row fails validation or JSON parsing writes 0 experiments and records rejections.
+		allFailedJL := filepath.Join(t.TempDir(), "all-failed.jsonl")
+		require.NoError(t, os.WriteFile(allFailedJL, []byte(
+			`{"case_id":"bad-only","input":"x","output":"y","trace_id":"not-a-valid-uuid"}`+"\n"+
+				`{corrupt-second-line`+"\n",
+		), 0o600))
+		sumAllBad, err := evals.ImportPath(ctx, stTrailing, allFailedJL, nil, evals.ImportOptions{})
+		require.NoError(t, err)
+		assert.Equal(t, 0, sumAllBad.Experiments)
+		assert.Equal(t, 0, sumAllBad.WrittenResults)
+		assert.Equal(t, 2, sumAllBad.RejectedResults)
+		assert.Equal(t, 2, queryCount(t, stTrailing, `select count(*) from eval_experiments`))
+		assert.Equal(t, 3, queryCount(t, stTrailing, `select coalesce(sum(occurrences), 0)::integer from ingest_rejections where signal = 'evals' and kind = 'eval_refused'`))
 	})
 
 	t.Run("Harbor nested jobs-dir, summary grades without trial counts, NaN guard, and separate cache_tokens vs metadata", func(t *testing.T) {
@@ -1457,5 +1491,1363 @@ func TestSecurityAndCorrectnessRegressions(t *testing.T) {
 		assert.Equal(t, 2, sum.WrittenResults)
 		assert.Equal(t, 1, queryCount(t, st, `select count(*) from eval_cases`))
 		assert.Equal(t, 2, queryCount(t, st, `select count(*) from eval_results r join eval_cases c on r.experiment_id = c.experiment_id and r.case_id = c.id`))
+	})
+}
+
+func TestPromptfooLargePromptIdxAndAssertionFailureClassification(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	t.Run("promptIdx above MaxInt64 never wraps negative or panics", func(t *testing.T) {
+		t.Parallel()
+		st := newEvalTestStore(t)
+
+		rawDoc, err := evals.DecodeJSONValue([]byte(`{
+			"evalId": "pf-uint64-idx",
+			"prompts": [
+				{"id": "p-alpha", "label": "alpha", "provider": "openai:gpt-4o"}
+			],
+			"results": {
+				"version": 3,
+				"results": [
+					{
+						"id": "r-max-u64",
+						"promptIdx": 18446744073709551615,
+						"promptId": "p-alpha",
+						"testIdx": 0,
+						"vars": {"q": "hi"},
+						"response": {"output": "hello"},
+						"success": true
+					},
+					{
+						"id": "r-high-u64-no-id",
+						"promptIdx": 9223372036854775808,
+						"testIdx": 1,
+						"provider": {"id": "openai:gpt-4o"},
+						"vars": {"q": "bye"},
+						"response": {"output": "goodbye"},
+						"success": true
+					}
+				]
+			}
+		}`))
+		require.NoError(t, err)
+
+		batches, err := evals.MapPromptfooDocument(rawDoc, "pf-uint64", nil, 1_700_000_000_000_000_000)
+		require.NoError(t, err)
+		require.Len(t, batches, 2)
+
+		// Also verify empty prompts slice does not panic with promptIdx > MaxInt64.
+		emptyPromptDoc, err := evals.DecodeJSONValue([]byte(`{
+			"evalId": "pf-uint64-empty-prompts",
+			"results": [{
+				"id": "r-empty",
+				"promptIdx": 18446744073709551615,
+				"provider": "openai:gpt-4o",
+				"vars": {"q": "ok"},
+				"response": {"output": "ok"},
+				"success": true
+			}]
+		}`))
+		require.NoError(t, err)
+		emptyBatches, err := evals.MapPromptfooDocument(emptyPromptDoc, "pf-uint64-empty", nil, 1_700_000_000_000_000_000)
+		require.NoError(t, err)
+		require.Len(t, emptyBatches, 1)
+
+		for _, b := range batches {
+			_, inErr := evals.IngestExperiment(ctx, st, b, nil)
+			require.NoError(t, inErr)
+		}
+		assert.Equal(t, 2, queryCount(t, st, `select count(*) from eval_results`))
+	})
+
+	t.Run("Promptfoo failureReason 1 assertion mismatch stays failed without inflating error count", func(t *testing.T) {
+		t.Parallel()
+		st := newEvalTestStore(t)
+
+		p := filepath.Join(t.TempDir(), "promptfoo-assert-fail.json")
+		require.NoError(t, os.WriteFile(p, []byte(`{
+			"evalId": "pf-assert-vs-err",
+			"config": {"description": "Assertion Error Split"},
+			"results": {
+				"version": 3,
+				"results": [
+					{
+						"id": "assert-no-reason",
+						"testIdx": 0,
+						"provider": {"id": "openai:gpt-4o"},
+						"vars": {"q": "capital of France"},
+						"response": {"output": "Lyon"},
+						"error": "Expected output to contain Paris",
+						"failureReason": 1,
+						"success": false,
+						"score": 0,
+						"gradingResult": {"pass": false, "score": 0}
+					},
+					{
+						"id": "assert-with-reason",
+						"testIdx": 1,
+						"provider": {"id": "openai:gpt-4o"},
+						"vars": {"q": "2+2"},
+						"response": {"output": "5"},
+						"error": "Assertion mismatch: expected 4",
+						"failureReason": 1,
+						"success": false,
+						"score": 0,
+						"gradingResult": {"pass": false, "score": 0, "reason": "Wrong sum"}
+					},
+					{
+						"id": "assert-no-grade",
+						"testIdx": 2,
+						"provider": {"id": "openai:gpt-4o"},
+						"vars": {"q": "3+3"},
+						"response": {"output": "7"},
+						"error": "Expected 6",
+						"failureReason": 1
+					},
+					{
+						"id": "exec-error",
+						"testIdx": 3,
+						"provider": {"id": "openai:gpt-4o"},
+						"vars": {"q": "4+4"},
+						"error": "HTTP 500 upstream timeout",
+						"failureReason": 2,
+						"success": false
+					}
+				]
+			}
+		}`), 0o600))
+
+		sum, err := evals.ImportPath(ctx, st, p, nil, evals.ImportOptions{})
+		require.NoError(t, err)
+		assert.Equal(t, 1, sum.Experiments)
+		assert.Equal(t, 4, sum.WrittenResults)
+
+		runs, err := evals.ListRuns(ctx, st, evals.ListRunsOptions{})
+		require.NoError(t, err)
+		require.Len(t, runs, 1)
+		assert.True(t, runs[0].HasError, "exec-error row should still set HasError")
+
+		detail, err := evals.GetRun(ctx, st, runs[0].ID)
+		require.NoError(t, err)
+		byResultID := map[string]evals.ResultDetail{}
+		for _, c := range detail.Cases {
+			for _, r := range c.Results {
+				if r.SourceResultID != nil {
+					byResultID[*r.SourceResultID] = r
+				}
+			}
+		}
+
+		rNoReason := byResultID["assert-no-reason"]
+		require.NotNil(t, rNoReason.Status)
+		assert.Equal(t, "failed", *rNoReason.Status)
+		assert.False(t, rNoReason.HasError)
+		assert.Nil(t, rNoReason.ErrorMessage)
+		require.Len(t, rNoReason.Grades, 1)
+		require.NotNil(t, rNoReason.Grades[0].Explanation)
+		assert.Equal(t, "Expected output to contain Paris", *rNoReason.Grades[0].Explanation)
+
+		rWithReason := byResultID["assert-with-reason"]
+		require.NotNil(t, rWithReason.Status)
+		assert.Equal(t, "failed", *rWithReason.Status)
+		assert.False(t, rWithReason.HasError)
+		assert.Nil(t, rWithReason.ErrorMessage)
+		require.Len(t, rWithReason.Grades, 1)
+		require.NotNil(t, rWithReason.Grades[0].Explanation)
+		assert.Equal(t, "Wrong sum", *rWithReason.Grades[0].Explanation)
+		assert.Contains(t, string(rWithReason.Extras), "Assertion mismatch: expected 4")
+
+		rNoGrade := byResultID["assert-no-grade"]
+		require.NotNil(t, rNoGrade.Status)
+		assert.Equal(t, "failed", *rNoGrade.Status)
+		assert.False(t, rNoGrade.HasError)
+		assert.Nil(t, rNoGrade.ErrorMessage)
+		assert.Contains(t, string(rNoGrade.Extras), "Expected 6")
+
+		rExecErr := byResultID["exec-error"]
+		require.NotNil(t, rExecErr.Status)
+		assert.Equal(t, "error", *rExecErr.Status)
+		assert.True(t, rExecErr.HasError)
+		require.NotNil(t, rExecErr.ErrorMessage)
+		assert.Equal(t, "HTTP 500 upstream timeout", *rExecErr.ErrorMessage)
+
+		// Verify SearchRunSummariesJSON counts only exec-error (errorCount == 1), not the 3 assertion failures.
+		require.NoError(t, st.WithDBRead(func(db *sql.DB) error {
+			raw, qErr := evals.SearchRunSummariesJSON(ctx, db, evals.SearchRunSummariesOptions{})
+			require.NoError(t, qErr)
+			var summaries []map[string]any
+			require.NoError(t, json.Unmarshal(raw, &summaries))
+			require.Len(t, summaries, 1)
+			assert.EqualValues(t, 1, summaries[0]["errorCount"])
+			assert.EqualValues(t, 4, summaries[0]["failedCount"])
+			return nil
+		}))
+	})
+}
+
+func TestInspectMapperSaturatingUint64Additions(t *testing.T) {
+	t.Parallel()
+
+	doc, err := evals.DecodeJSONValue([]byte(fmt.Sprintf(`{
+		"version": 2,
+		"eval": {"eval_id": "ins-sat-1", "task": "sat-task", "model": "openai/gpt-4.1"},
+		"stats": {
+			"model_usage": {
+				"model-a": {"input_tokens": %d, "output_tokens": %d, "total_tokens": %d},
+				"model-b": {"input_tokens": 100, "output_tokens": 200, "total_tokens": 300}
+			}
+		},
+		"samples": [
+			{
+				"id": 1,
+				"epoch": 1,
+				"input": "hello",
+				"output": {"completion": "world"},
+				"model_usage": {
+					"model-a": {"input_tokens": %d, "output_tokens": %d, "total_tokens": %d},
+					"model-b": {"input_tokens": 50, "output_tokens": 50, "total_tokens": 100}
+				},
+				"events": [
+					{
+						"event": "model",
+						"model": "openai/gpt-4.1",
+						"timestamp": %d,
+						"working_time": 10.0,
+						"output": {"completion": "world"}
+					}
+				]
+			}
+		]
+	}`, uint64(math.MaxUint64-5), uint64(math.MaxUint64-5), uint64(math.MaxUint64-5),
+		uint64(math.MaxUint64-5), uint64(math.MaxUint64-5), uint64(math.MaxUint64-5),
+		uint64(math.MaxUint64-100))))
+	require.NoError(t, err)
+
+	batch, err := evals.MapInspectDocument(doc, "sat", nil, 1_700_000_000_000_000_000)
+	require.NoError(t, err)
+
+	require.NotNil(t, batch.InputTokens)
+	require.NotNil(t, batch.OutputTokens)
+	require.NotNil(t, batch.TotalTokens)
+	assert.Equal(t, uint64(math.MaxUint64), *batch.InputTokens)
+	assert.Equal(t, uint64(math.MaxUint64), *batch.OutputTokens)
+	assert.Equal(t, uint64(math.MaxUint64), *batch.TotalTokens)
+
+	require.Len(t, batch.Results, 1)
+	res := batch.Results[0]
+	require.NotNil(t, res.InputTokens)
+	require.NotNil(t, res.OutputTokens)
+	require.NotNil(t, res.TotalTokens)
+	assert.Equal(t, uint64(math.MaxUint64), *res.InputTokens)
+	assert.Equal(t, uint64(math.MaxUint64), *res.OutputTokens)
+	assert.Equal(t, uint64(math.MaxUint64), *res.TotalTokens)
+
+	require.Len(t, res.Steps, 1)
+	step := res.Steps[0]
+	require.NotNil(t, step.StartTime)
+	require.NotNil(t, step.EndTime)
+	assert.Equal(t, uint64(math.MaxUint64), *step.EndTime)
+	assert.GreaterOrEqual(t, *step.EndTime, *step.StartTime)
+}
+
+func TestHarborATIFStepHierarchyAndSubagents(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	st := newEvalTestStore(t)
+
+	trialDir := filepath.Join(t.TempDir(), "cpu-spike__trial01")
+	require.NoError(t, os.MkdirAll(filepath.Join(trialDir, "agent"), 0o755))
+	require.NoError(t, os.MkdirAll(filepath.Join(trialDir, "verifier"), 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(trialDir, "result.json"), []byte(`{
+		"id": "trial-hier-01",
+		"task_name": "cpu-spike",
+		"trial_name": "cpu-spike__trial01",
+		"agent_info": {"name": "orca-agent", "model_info": {"name": "glm-5"}}
+	}`), 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(trialDir, "verifier", "reward.txt"), []byte("1.0\n"), 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(trialDir, "agent", "subagent_metrics.json"), []byte(`{
+		"schema_version": "ATIF-v1.6",
+		"trajectory_id": "sub-traj-metrics",
+		"session_id": "sub-metrics",
+		"agent": {"name": "metrics-subagent", "model_name": "glm-5-mini"},
+		"steps": [
+			{
+				"step_id": 1,
+				"timestamp": "2026-05-01T10:00:05Z",
+				"source": "agent",
+				"model_name": "glm-5-mini",
+				"tool_calls": [
+					{"tool_call_id": "call_1", "function_name": "promql_query", "arguments": {"q": "rate(cpu[5m])"}}
+				],
+				"observation": {
+					"results": [
+						{"source_call_id": "call_1", "content": "0.95", "exit_code": 0}
+					]
+				}
+			}
+		]
+	}`), 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(trialDir, "agent", "trajectory.json"), []byte(`{
+		"schema_version": "ATIF-v1.6",
+		"trajectory_id": "traj-hier-01",
+		"agent": {"name": "orca-agent", "model_name": "glm-5"},
+		"steps": [
+			{"step_id": 1, "source": "user", "message": "Diagnose CPU spike"},
+			{
+				"step_id": 2,
+				"timestamp": "2026-05-01T10:00:02Z",
+				"source": "agent",
+				"model_name": "glm-5",
+				"message": "Inspecting host and metrics",
+				"tool_calls": [
+					{"tool_call_id": "call_1", "function_name": "bash_command", "arguments": {"cmd": "top -b -n1"}},
+					{"tool_call_id": "call_2", "function_name": "query_metrics", "arguments": {"service": "checkout"}}
+				],
+				"observation": {
+					"results": [
+						{"source_call_id": "call_1", "content": "pid 42 99%", "exit_code": 0},
+						{
+							"source_call_id": "call_2",
+							"content": "delegated metrics scan",
+							"exit_code": 0,
+							"subagent_trajectory_ref": {
+								"session_id": "sub-metrics",
+								"trajectory_path": "subagent_metrics.json"
+							}
+						}
+					]
+				}
+			},
+			{
+				"timestamp": "2026-05-01T10:00:08Z",
+				"source": "agent",
+				"model_name": "glm-5",
+				"tool_calls": [
+					{"tool_call_id": "call_3", "function_name": "read_file", "arguments": {"path": "/app/main.go"}}
+				],
+				"observation": {
+					"results": [
+						{"source_call_id": "call_3", "content": "func spin() {}"}
+					]
+				}
+			},
+			{
+				"step_id": 4,
+				"timestamp": "2026-05-01T10:00:09Z",
+				"source": "environment",
+				"name": "extra_env_note",
+				"tool_call_id": "call_3",
+				"content": "profiler snapshot saved"
+			}
+		]
+	}`), 0o600))
+
+	sum, err := evals.ImportPath(ctx, st, trialDir, nil, evals.ImportOptions{})
+	require.NoError(t, err)
+	assert.Equal(t, 1, sum.Experiments)
+	assert.Equal(t, 1, sum.WrittenResults)
+
+	runs, err := evals.ListRuns(ctx, st, evals.ListRunsOptions{})
+	require.NoError(t, err)
+	require.Len(t, runs, 1)
+
+	detail, err := evals.GetRun(ctx, st, runs[0].ID)
+	require.NoError(t, err)
+	require.Len(t, detail.Cases, 1)
+	require.Len(t, detail.Cases[0].Results, 1)
+	steps := detail.Cases[0].Results[0].Steps
+	require.Len(t, steps, 8)
+
+	// Step 0: model glm-5 (depth 0, childCount 2: bash_command + query_metrics).
+	assert.Equal(t, "model", *steps[0].Kind)
+	assert.Equal(t, "glm-5", *steps[0].Name)
+	assert.Nil(t, steps[0].ParentStepID)
+	assert.Equal(t, 0, steps[0].Depth)
+	assert.Equal(t, 2, steps[0].ChildCount)
+
+	// Step 1: tool bash_command (depth 1, parent Step 0).
+	assert.Equal(t, "tool", *steps[1].Kind)
+	assert.Equal(t, "bash_command", *steps[1].Name)
+	require.NotNil(t, steps[1].ParentStepID)
+	assert.Equal(t, steps[0].ID, *steps[1].ParentStepID)
+	assert.Equal(t, 1, steps[1].Depth)
+	assert.Equal(t, 0, steps[1].ChildCount)
+
+	// Step 2: tool query_metrics (depth 1, parent Step 0, childCount 1 subagent model turn).
+	assert.Equal(t, "tool", *steps[2].Kind)
+	assert.Equal(t, "query_metrics", *steps[2].Name)
+	require.NotNil(t, steps[2].ParentStepID)
+	assert.Equal(t, steps[0].ID, *steps[2].ParentStepID)
+	assert.Equal(t, 1, steps[2].Depth)
+	assert.Equal(t, 1, steps[2].ChildCount)
+
+	// Step 3: subagent model glm-5-mini (depth 2, parent Step 2, childCount 1).
+	assert.Equal(t, "model", *steps[3].Kind)
+	assert.Equal(t, "glm-5-mini", *steps[3].Name)
+	require.NotNil(t, steps[3].ParentStepID)
+	assert.Equal(t, steps[2].ID, *steps[3].ParentStepID)
+	assert.Equal(t, 2, steps[3].Depth)
+	assert.Equal(t, 1, steps[3].ChildCount)
+
+	// Step 4: subagent tool promql_query (depth 3, parent Step 3).
+	assert.Equal(t, "tool", *steps[4].Kind)
+	assert.Equal(t, "promql_query", *steps[4].Name)
+	require.NotNil(t, steps[4].ParentStepID)
+	assert.Equal(t, steps[3].ID, *steps[4].ParentStepID)
+	assert.Equal(t, 3, steps[4].Depth)
+	assert.Equal(t, 0, steps[4].ChildCount)
+
+	// Step 5: pure tool-call model turn without step_id/message/reasoning/metrics still emitted.
+	assert.Equal(t, "model", *steps[5].Kind)
+	assert.Equal(t, "glm-5", *steps[5].Name)
+	assert.Nil(t, steps[5].SourceStepID)
+	assert.Nil(t, steps[5].ParentStepID)
+	assert.Equal(t, 0, steps[5].Depth)
+	assert.Equal(t, 1, steps[5].ChildCount)
+
+	// Step 6: tool read_file (depth 1, parent Step 5, childCount 1 extra observation).
+	assert.Equal(t, "tool", *steps[6].Kind)
+	assert.Equal(t, "read_file", *steps[6].Name)
+	require.NotNil(t, steps[6].ParentStepID)
+	assert.Equal(t, steps[5].ID, *steps[6].ParentStepID)
+	assert.Equal(t, 1, steps[6].Depth)
+	assert.Equal(t, 1, steps[6].ChildCount)
+
+	// Step 7: unconsumed standalone observation linked to tool read_file (depth 2, parent Step 6).
+	assert.Equal(t, "observation", *steps[7].Kind)
+	assert.Equal(t, "extra_env_note", *steps[7].Name)
+	require.NotNil(t, steps[7].ParentStepID)
+	assert.Equal(t, steps[6].ID, *steps[7].ParentStepID)
+	assert.Equal(t, 2, steps[7].Depth)
+	assert.Equal(t, 0, steps[7].ChildCount)
+
+	// Also verify GetCaseJSON returns identical flattened tree order, depth, and childCount.
+	require.NoError(t, st.WithDBRead(func(db *sql.DB) error {
+		caseRaw, jErr := evals.GetCaseJSON(ctx, db, []string{runs[0].ID}, "cpu-spike")
+		require.NoError(t, jErr)
+		var caseDoc struct {
+			Steps []evals.StepDetail `json:"steps"`
+		}
+		require.NoError(t, json.Unmarshal(caseRaw, &caseDoc))
+		require.Len(t, caseDoc.Steps, 8)
+		for i := range steps {
+			assert.Equal(t, steps[i].ID, caseDoc.Steps[i].ID)
+			assert.Equal(t, steps[i].ParentStepID, caseDoc.Steps[i].ParentStepID)
+			assert.Equal(t, steps[i].Depth, caseDoc.Steps[i].Depth)
+			assert.Equal(t, steps[i].ChildCount, caseDoc.Steps[i].ChildCount)
+		}
+		return nil
+	}))
+}
+
+func TestInspectStepHierarchyEventsAndMessagesFallback(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	st := newEvalTestStore(t)
+
+	archivePath := filepath.Join(t.TempDir(), "2026-05-03_hier-eval_run88.eval")
+	var archiveBuf bytes.Buffer
+	zw := zip.NewWriter(&archiveBuf)
+	writeZipEntry(t, zw, "header.json", zip.Deflate, []byte(`{
+		"version": 2,
+		"status": "success",
+		"eval": {"eval_id": "inspect-hier-88", "task": "hier-eval", "model": "openai/gpt-4.1"}
+	}`))
+	writeZipEntry(t, zw, "samples/1_epoch_1.json", zip.Deflate, []byte(`{
+		"id": "events-hier",
+		"epoch": 1,
+		"uuid": "samp-events-1",
+		"input": "Inspect events hierarchy",
+		"output": {"completion": "done"},
+		"events": [
+			{"event": "span_begin", "id": "span-root", "name": "solver_loop", "type": "solver", "timestamp": "2026-05-03T08:00:00Z"},
+			{"event": "subtask", "id": "sub-1", "span_id": "span-root", "name": "diagnose", "type": "subtask", "input": {"k": "v"}, "result": "ok", "timestamp": "2026-05-03T08:00:01Z"},
+			{
+				"event": "model",
+				"model": "openai/gpt-4.1",
+				"span_id": "sub-1",
+				"timestamp": "2026-05-03T08:00:02Z",
+				"working_time": 0.4,
+				"output": {
+					"choices": [
+						{
+							"message": {
+								"role": "assistant",
+								"tool_calls": [
+									{"id": "tc-1", "function": "search_logs"},
+									{"id": "tc-2", "function": "read_metric"}
+								]
+							}
+						}
+					]
+				}
+			},
+			{"event": "tool", "id": "tc-1", "span_id": "sub-1", "function": "search_logs", "arguments": {"q": "oom"}, "result": "found", "timestamp": "2026-05-03T08:00:03Z"},
+			{"event": "tool", "id": "tc-2", "span_id": "sub-1", "function": "read_metric", "arguments": {"m": "rss"}, "result": "4GB", "timestamp": "2026-05-03T08:00:04Z"},
+			{"event": "tool", "id": "tc-span-only", "span_id": "span-root", "function": "cleanup", "arguments": {}, "result": "cleaned", "timestamp": "2026-05-03T08:00:05Z"},
+			{"event": "span_end", "id": "span-root", "timestamp": "2026-05-03T08:00:06Z"}
+		]
+	}`))
+	writeZipEntry(t, zw, "samples/2_epoch_1.json", zip.Deflate, []byte(`{
+		"id": "messages-fallback",
+		"epoch": 1,
+		"uuid": "samp-msgs-2",
+		"input": "Messages fallback hierarchy",
+		"output": {"completion": "ok"},
+		"messages": [
+			{"role": "user", "content": "Check status"},
+			{
+				"role": "assistant",
+				"model": "openai/gpt-4.1",
+				"tool_calls": [
+					{"id": "mcall-1", "function": {"name": "status_tool", "arguments": {"env": "prod"}}},
+					{"id": "mcall-2", "function": {"name": "diff_tool", "arguments": {"ref": "HEAD"}}}
+				]
+			},
+			{"role": "tool", "tool_call_id": "mcall-1", "content": "degraded"},
+			{"role": "tool", "tool_call_id": "mcall-2", "content": "no diff"}
+		]
+	}`))
+	require.NoError(t, zw.Close())
+	require.NoError(t, os.WriteFile(archivePath, archiveBuf.Bytes(), 0o600))
+
+	sum, err := evals.ImportPath(ctx, st, archivePath, nil, evals.ImportOptions{})
+	require.NoError(t, err)
+	assert.Equal(t, 2, sum.WrittenResults)
+
+	runs, err := evals.ListRuns(ctx, st, evals.ListRunsOptions{})
+	require.NoError(t, err)
+	require.Len(t, runs, 1)
+
+	detail, err := evals.GetRun(ctx, st, runs[0].ID)
+	require.NoError(t, err)
+	require.Len(t, detail.Cases, 2)
+
+	byCase := map[string]evals.CaseDetail{}
+	for _, c := range detail.Cases {
+		byCase[*c.SourceCaseID] = c
+	}
+
+	evSteps := byCase["events-hier"].Results[0].Steps
+	require.Len(t, evSteps, 6)
+	// span-root (depth 0, children: sub-1 + tc-span-only = 2)
+	assert.Equal(t, "span", *evSteps[0].Kind)
+	assert.Equal(t, "solver_loop", *evSteps[0].Name)
+	assert.Equal(t, 0, evSteps[0].Depth)
+	assert.Equal(t, 2, evSteps[0].ChildCount)
+	require.NotNil(t, evSteps[0].Duration)
+	assert.Equal(t, "6000000000", *evSteps[0].Duration)
+
+	// sub-1 (depth 1 under span-root, childCount 1: model)
+	assert.Equal(t, "subtask", *evSteps[1].Kind)
+	require.NotNil(t, evSteps[1].ParentStepID)
+	assert.Equal(t, evSteps[0].ID, *evSteps[1].ParentStepID)
+	assert.Equal(t, 1, evSteps[1].Depth)
+	assert.Equal(t, 1, evSteps[1].ChildCount)
+
+	// model (depth 2 under sub-1, childCount 2: tc-1 + tc-2)
+	assert.Equal(t, "model", *evSteps[2].Kind)
+	assert.Nil(t, evSteps[2].SourceStepID)
+	require.NotNil(t, evSteps[2].ParentStepID)
+	assert.Equal(t, evSteps[1].ID, *evSteps[2].ParentStepID)
+	assert.Equal(t, 2, evSteps[2].Depth)
+	assert.Equal(t, 2, evSteps[2].ChildCount)
+
+	// tc-1, tc-2 (depth 3 under model)
+	assert.Equal(t, "search_logs", *evSteps[3].Name)
+	require.NotNil(t, evSteps[3].ParentStepID)
+	assert.Equal(t, evSteps[2].ID, *evSteps[3].ParentStepID)
+	assert.Equal(t, 3, evSteps[3].Depth)
+	assert.Equal(t, "read_metric", *evSteps[4].Name)
+	require.NotNil(t, evSteps[4].ParentStepID)
+	assert.Equal(t, evSteps[2].ID, *evSteps[4].ParentStepID)
+	assert.Equal(t, 3, evSteps[4].Depth)
+
+	// tc-span-only (depth 1 directly under span-root)
+	assert.Equal(t, "cleanup", *evSteps[5].Name)
+	require.NotNil(t, evSteps[5].ParentStepID)
+	assert.Equal(t, evSteps[0].ID, *evSteps[5].ParentStepID)
+	assert.Equal(t, 1, evSteps[5].Depth)
+
+	// Sample 2: messages[] fallback with content-less assistant turn.
+	msgSteps := byCase["messages-fallback"].Results[0].Steps
+	require.Len(t, msgSteps, 3)
+	assert.Equal(t, "model", *msgSteps[0].Kind)
+	assert.Nil(t, msgSteps[0].SourceStepID)
+	assert.Equal(t, 0, msgSteps[0].Depth)
+	assert.Equal(t, 2, msgSteps[0].ChildCount)
+	for _, childIdx := range []int{1, 2} {
+		assert.Equal(t, "tool", *msgSteps[childIdx].Kind)
+		require.NotNil(t, msgSteps[childIdx].ParentStepID)
+		assert.Equal(t, msgSteps[0].ID, *msgSteps[childIdx].ParentStepID)
+		assert.Equal(t, 1, msgSteps[childIdx].Depth)
+		assert.Equal(t, 0, msgSteps[childIdx].ChildCount)
+	}
+}
+
+func TestPromptfooAndTabularStepParentHierarchy(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	st := newEvalTestStore(t)
+
+	// 1. Promptfoo v3 JSON with explicit toolCalls parentStepID AND multi-turn messages.
+	pfPath := filepath.Join(t.TempDir(), "promptfoo-hier.json")
+	require.NoError(t, os.WriteFile(pfPath, []byte(`{
+		"evalId": "pf-hier-1",
+		"results": {
+			"version": 3,
+			"results": [
+				{
+					"id": "pf-turns",
+					"testIdx": 0,
+					"promptIdx": 0,
+					"provider": {"id": "openai:gpt-4.1"},
+					"vars": {"q": "latency"},
+					"response": {
+						"output": "done",
+						"messages": [
+							{"role": "user", "content": "Check latency"},
+							{
+								"role": "assistant",
+								"toolCalls": [
+									{"id": "pcall-1", "name": "query_p99", "arguments": {"svc": "api"}}
+								]
+							},
+							{"role": "tool", "tool_call_id": "pcall-1", "content": "420ms"}
+						]
+					},
+					"success": true
+				},
+				{
+					"id": "pf-explicit",
+					"testIdx": 1,
+					"promptIdx": 0,
+					"provider": {"id": "openai:gpt-4.1"},
+					"vars": {"q": "cache"},
+					"response": {
+						"output": "ok",
+						"toolCalls": [
+							{"id": "root-call", "name": "outer"},
+							{"id": "child-call", "parentStepID": "root-call", "name": "inner"}
+						]
+					},
+					"success": true
+				}
+			]
+		}
+	}`), 0o600))
+
+	sumPF, err := evals.ImportPath(ctx, st, pfPath, nil, evals.ImportOptions{})
+	require.NoError(t, err)
+	assert.Equal(t, 2, sumPF.WrittenResults)
+
+	// 2. Tabular JSONL with sibling parent_step_id references (including forward child-before-parent).
+	tabPath := filepath.Join(t.TempDir(), "tabular-hier.jsonl")
+	require.NoError(t, os.WriteFile(tabPath, []byte(
+		`{"source_case_id":"tab-case-1","source_result_id":"tab-res-1","input":"check tree","output":"ok","steps":[{"source_step_id":"child-early","parent_step_id":"turn-root","kind":"tool","name":"earlier_listed_child"},{"source_step_id":"turn-root","kind":"model","name":"gpt-5"},{"source_step_id":"child-late","parent_id":"turn-root","kind":"tool","name":"later_listed_child"}]}`+"\n",
+	), 0o600))
+
+	sumTab, err := evals.ImportPath(ctx, st, tabPath, nil, evals.ImportOptions{})
+	require.NoError(t, err)
+	assert.Equal(t, 1, sumTab.WrittenResults)
+
+	runs, err := evals.ListRuns(ctx, st, evals.ListRunsOptions{})
+	require.NoError(t, err)
+	require.Len(t, runs, 2)
+
+	for _, r := range runs {
+		detail, gErr := evals.GetRun(ctx, st, r.ID)
+		require.NoError(t, gErr)
+		if r.Source == "promptfoo" {
+			turnSteps := detail.Cases[0].Results[0].Steps
+			require.Len(t, turnSteps, 2)
+			assert.Equal(t, "model", *turnSteps[0].Kind)
+			assert.Equal(t, 0, turnSteps[0].Depth)
+			assert.Equal(t, 1, turnSteps[0].ChildCount)
+			assert.Equal(t, "tool", *turnSteps[1].Kind)
+			assert.Equal(t, turnSteps[0].ID, *turnSteps[1].ParentStepID)
+			assert.Equal(t, 1, turnSteps[1].Depth)
+
+			expSteps := detail.Cases[1].Results[0].Steps
+			require.Len(t, expSteps, 2)
+			assert.Equal(t, "outer", *expSteps[0].Name)
+			assert.Equal(t, 0, expSteps[0].Depth)
+			assert.Equal(t, 1, expSteps[0].ChildCount)
+			assert.Equal(t, "inner", *expSteps[1].Name)
+			assert.Equal(t, expSteps[0].ID, *expSteps[1].ParentStepID)
+			assert.Equal(t, 1, expSteps[1].Depth)
+			continue
+		}
+
+		// Tabular DFS flattened order: turn-root (depth 0, childCount 2), child-early (depth 1), child-late (depth 1).
+		tabSteps := detail.Cases[0].Results[0].Steps
+		require.Len(t, tabSteps, 3)
+		assert.Equal(t, "turn-root", *tabSteps[0].SourceStepID)
+		assert.Equal(t, 0, tabSteps[0].Depth)
+		assert.Equal(t, 2, tabSteps[0].ChildCount)
+		assert.Equal(t, "child-early", *tabSteps[1].SourceStepID)
+		assert.Equal(t, tabSteps[0].ID, *tabSteps[1].ParentStepID)
+		assert.Equal(t, 1, tabSteps[1].Depth)
+		assert.Equal(t, "child-late", *tabSteps[2].SourceStepID)
+		assert.Equal(t, tabSteps[0].ID, *tabSteps[2].ParentStepID)
+		assert.Equal(t, 1, tabSteps[2].Depth)
+	}
+}
+
+func TestHarborBundleAndImportCaseReconciliation(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	t.Run("mixed succeeded ATIF trajectory and errored no-trajectory repeat unify into one Case", func(t *testing.T) {
+		t.Parallel()
+		st := newEvalTestStore(t)
+
+		jobDir := filepath.Join(t.TempDir(), "mixed-job")
+		require.NoError(t, os.MkdirAll(jobDir, 0o755))
+		require.NoError(t, os.WriteFile(filepath.Join(jobDir, "config.json"), []byte(`{
+			"job_name": "mixed-case-id-job",
+			"dataset_name": "o11y-bench",
+			"agents": [{"name": "opencode", "model_name": "opencode-go/kimi-k3"}]
+		}`), 0o600))
+
+		// Errored repeat sorts before succeeded repeat and has no trajectory.json.
+		errDir := filepath.Join(jobDir, "cache-incident__aaa")
+		okDir := filepath.Join(jobDir, "cache-incident__bbb")
+		require.NoError(t, os.MkdirAll(errDir, 0o755))
+		require.NoError(t, os.MkdirAll(filepath.Join(okDir, "agent"), 0o755))
+		require.NoError(t, os.MkdirAll(filepath.Join(okDir, "verifier"), 0o755))
+
+		require.NoError(t, os.WriteFile(filepath.Join(errDir, "result.json"), []byte(`{
+			"id": "trial-err-1",
+			"task_name": "cache-incident",
+			"trial_name": "cache-incident__aaa",
+			"task_checksum": "chk-cache-1",
+			"exception_info": {"exception_type": "NonZeroAgentExitCodeError", "exception_message": "out of credits"}
+		}`), 0o600))
+		require.NoError(t, os.WriteFile(filepath.Join(okDir, "result.json"), []byte(`{
+			"id": "trial-ok-2",
+			"task_name": "cache-incident",
+			"trial_name": "cache-incident__bbb",
+			"task_checksum": "chk-cache-1",
+			"verifier_result": {"rewards": {"reward": 1.0}}
+		}`), 0o600))
+		require.NoError(t, os.WriteFile(filepath.Join(okDir, "agent", "trajectory.json"), []byte(`{
+			"schema_version": "ATIF-v1.7",
+			"session_id": "ses-ok-2",
+			"steps": [{"step_id": 1, "source": "user", "message": "Investigate cache refresh incident"}]
+		}`), 0o600))
+
+		sum, err := evals.ImportPath(ctx, st, jobDir, nil, evals.ImportOptions{})
+		require.NoError(t, err)
+		assert.Equal(t, 1, sum.Experiments)
+		assert.Equal(t, 2, sum.WrittenResults)
+		assert.Equal(t, 1, queryCount(t, st, `select count(*) from eval_cases`))
+		assert.Equal(t, 2, queryCount(t, st, `
+			select count(*)
+			from eval_results r
+			join eval_cases c on c.experiment_id = r.experiment_id and c.id = r.case_id
+			where c.source_case_id = 'cache-incident'
+		`))
+
+		require.NoError(t, st.WithDBRead(func(db *sql.DB) error {
+			var inputText string
+			require.NoError(t, db.QueryRowContext(ctx, `select input::varchar from eval_cases limit 1`).Scan(&inputText))
+			assert.Equal(t, "Investigate cache refresh incident", inputText)
+			return nil
+		}))
+
+		// Also verify direct MapHarborBundle produces identical Case inputs across both trials.
+		errRes, decErr := evals.DecodeJSONValue([]byte(`{
+			"id": "trial-err-1",
+			"task_name": "cache-incident",
+			"trial_name": "cache-incident__aaa",
+			"task_checksum": "chk-cache-1",
+			"exception_info": {"exception_type": "NonZeroAgentExitCodeError", "exception_message": "out of credits"}
+		}`))
+		require.NoError(t, decErr)
+		okRes, decErr := evals.DecodeJSONValue([]byte(`{
+			"id": "trial-ok-2",
+			"task_name": "cache-incident",
+			"trial_name": "cache-incident__bbb",
+			"task_checksum": "chk-cache-1"
+		}`))
+		require.NoError(t, decErr)
+		okTraj, decErr := evals.DecodeJSONValue([]byte(`{
+			"steps": [{"step_id": 1, "source": "user", "message": "Investigate cache refresh incident"}]
+		}`))
+		require.NoError(t, decErr)
+
+		batches, mapErr := evals.MapHarborBundle(evals.HarborJobBundle{
+			RootName: "mixed-job",
+			Trials: []evals.HarborTrialFiles{
+				{DirName: "cache-incident__aaa", RelPath: "cache-incident__aaa", Result: errRes},
+				{DirName: "cache-incident__bbb", RelPath: "cache-incident__bbb", Result: okRes, Trajectory: okTraj},
+			},
+		}, nil)
+		require.NoError(t, mapErr)
+		require.Len(t, batches, 1)
+		require.Len(t, batches[0].Results, 2)
+		id0, idErr0 := evals.CaseID(batches[0].Results[0].Case.SourceCaseID, batches[0].Results[0].Case.Input, batches[0].Results[0].Case.Target)
+		require.NoError(t, idErr0)
+		id1, idErr1 := evals.CaseID(batches[0].Results[1].Case.SourceCaseID, batches[0].Results[1].Case.Input, batches[0].Results[1].Case.Target)
+		require.NoError(t, idErr1)
+		assert.Equal(t, id0, id1)
+		gotInput, ok := batches[0].Results[0].Case.Input.AsString()
+		require.True(t, ok)
+		assert.Equal(t, "Investigate cache refresh incident", gotInput)
+	})
+
+	t.Run("two succeeded repeats with differing ATIF prompts unify deterministically with merged metadata", func(t *testing.T) {
+		t.Parallel()
+		st := newEvalTestStore(t)
+
+		jobDir := filepath.Join(t.TempDir(), "diff-prompt-job")
+		require.NoError(t, os.MkdirAll(jobDir, 0o755))
+		require.NoError(t, os.WriteFile(filepath.Join(jobDir, "config.json"), []byte(`{
+			"job_name": "diff-prompt-job",
+			"dataset_name": "o11y-bench",
+			"agents": [{"name": "opencode", "model_name": "opencode-go/kimi-k3"}]
+		}`), 0o600))
+
+		t1 := filepath.Join(jobDir, "slow-traces__001")
+		t2 := filepath.Join(jobDir, "slow-traces__002")
+		require.NoError(t, os.MkdirAll(filepath.Join(t1, "agent"), 0o755))
+		require.NoError(t, os.MkdirAll(filepath.Join(t2, "agent"), 0o755))
+
+		require.NoError(t, os.WriteFile(filepath.Join(t1, "result.json"), []byte(`{
+			"id": "st-1",
+			"task_name": "slow-traces",
+			"trial_name": "slow-traces__001",
+			"difficulty": "hard"
+		}`), 0o600))
+		require.NoError(t, os.WriteFile(filepath.Join(t1, "agent", "trajectory.json"), []byte(`{
+			"steps": [{"step_id": 1, "source": "user", "message": "Current time: 2026-10-20T00:00:00Z\nFind slow traces"}]
+		}`), 0o600))
+
+		require.NoError(t, os.WriteFile(filepath.Join(t2, "result.json"), []byte(`{
+			"id": "st-2",
+			"task_name": "slow-traces",
+			"trial_name": "slow-traces__002",
+			"difficulty": "easy",
+			"category": "traces",
+			"target": "checkout-db"
+		}`), 0o600))
+		require.NoError(t, os.WriteFile(filepath.Join(t2, "agent", "trajectory.json"), []byte(`{
+			"steps": [{"step_id": 1, "source": "user", "message": "Current time: 2026-10-20T00:05:00Z\nFind slow traces"}]
+		}`), 0o600))
+
+		sum, err := evals.ImportPath(ctx, st, jobDir, nil, evals.ImportOptions{})
+		require.NoError(t, err)
+		assert.Equal(t, 2, sum.WrittenResults)
+		assert.Equal(t, 1, queryCount(t, st, `select count(*) from eval_cases`))
+		assert.Equal(t, 2, queryCount(t, st, `
+			select count(*)
+			from eval_results r
+			join eval_cases c on c.experiment_id = r.experiment_id and c.id = r.case_id
+			where c.source_case_id = 'slow-traces'
+		`))
+
+		require.NoError(t, st.WithDBRead(func(db *sql.DB) error {
+			var inputText, targetText, diffMeta, catMeta string
+			require.NoError(t, db.QueryRowContext(ctx, `
+				select input::varchar, target::varchar, metadata['difficulty']::varchar, metadata['category']::varchar
+				from eval_cases
+				where source_case_id = 'slow-traces'
+			`).Scan(&inputText, &targetText, &diffMeta, &catMeta))
+			assert.Equal(t, "Current time: 2026-10-20T00:00:00Z\nFind slow traces", inputText)
+			assert.Equal(t, "checkout-db", targetText)
+			assert.Equal(t, "hard", diffMeta)
+			assert.Equal(t, "traces", catMeta)
+			return nil
+		}))
+	})
+
+	t.Run("explicit result or config instruction takes precedence over ATIF user prompt", func(t *testing.T) {
+		t.Parallel()
+		st := newEvalTestStore(t)
+
+		jobDir := filepath.Join(t.TempDir(), "explicit-instr-job")
+		require.NoError(t, os.MkdirAll(jobDir, 0o755))
+		require.NoError(t, os.WriteFile(filepath.Join(jobDir, "config.json"), []byte(`{
+			"job_name": "explicit-instr-job",
+			"dataset_name": "o11y-bench",
+			"agents": [{"name": "opencode", "model_name": "opencode-go/kimi-k3"}]
+		}`), 0o600))
+
+		tTrajOnly := filepath.Join(jobDir, "triage__001")
+		tResInstr := filepath.Join(jobDir, "triage__002")
+		tCfgInstr := filepath.Join(jobDir, "triage__003")
+		require.NoError(t, os.MkdirAll(filepath.Join(tTrajOnly, "agent"), 0o755))
+		require.NoError(t, os.MkdirAll(filepath.Join(tResInstr, "agent"), 0o755))
+		require.NoError(t, os.MkdirAll(tCfgInstr, 0o755))
+
+		// First sorted trial only has ATIF trajectory prompt.
+		require.NoError(t, os.WriteFile(filepath.Join(tTrajOnly, "result.json"), []byte(`{
+			"id": "tr-1",
+			"task_name": "triage",
+			"trial_name": "triage__001"
+		}`), 0o600))
+		require.NoError(t, os.WriteFile(filepath.Join(tTrajOnly, "agent", "trajectory.json"), []byte(`{
+			"steps": [{"step_id": 1, "source": "user", "message": "Wrapped ATIF prompt"}]
+		}`), 0o600))
+
+		// Second trial has explicit result.json instruction and ATIF trajectory prompt.
+		require.NoError(t, os.WriteFile(filepath.Join(tResInstr, "result.json"), []byte(`{
+			"id": "tr-2",
+			"task_name": "triage",
+			"trial_name": "triage__002",
+			"instruction": "Canonical explicit instruction"
+		}`), 0o600))
+		require.NoError(t, os.WriteFile(filepath.Join(tResInstr, "agent", "trajectory.json"), []byte(`{
+			"steps": [{"step_id": 1, "source": "user", "message": "Ignored ATIF prompt"}]
+		}`), 0o600))
+
+		// Third trial has config.json instruction.
+		require.NoError(t, os.WriteFile(filepath.Join(tCfgInstr, "config.json"), []byte(`{
+			"instruction": "Later config instruction"
+		}`), 0o600))
+		require.NoError(t, os.WriteFile(filepath.Join(tCfgInstr, "result.json"), []byte(`{
+			"id": "tr-3",
+			"task_name": "triage",
+			"trial_name": "triage__003"
+		}`), 0o600))
+
+		sum, err := evals.ImportPath(ctx, st, jobDir, nil, evals.ImportOptions{})
+		require.NoError(t, err)
+		assert.Equal(t, 3, sum.WrittenResults)
+		assert.Equal(t, 1, queryCount(t, st, `select count(*) from eval_cases`))
+
+		require.NoError(t, st.WithDBRead(func(db *sql.DB) error {
+			var inputText string
+			require.NoError(t, db.QueryRowContext(ctx, `select input::varchar from eval_cases where source_case_id = 'triage'`).Scan(&inputText))
+			assert.Equal(t, "Canonical explicit instruction", inputText)
+			return nil
+		}))
+	})
+
+	t.Run("distinct non-empty task_checksum values stay separate while missing checksum joins sibling", func(t *testing.T) {
+		t.Parallel()
+		st := newEvalTestStore(t)
+
+		jobDir := filepath.Join(t.TempDir(), "checksum-job")
+		require.NoError(t, os.MkdirAll(jobDir, 0o755))
+		require.NoError(t, os.WriteFile(filepath.Join(jobDir, "config.json"), []byte(`{
+			"job_name": "checksum-job",
+			"dataset_name": "o11y-bench",
+			"agents": [{"name": "opencode", "model_name": "opencode-go/kimi-k3"}]
+		}`), 0o600))
+
+		// Same task_name with two different non-empty checksums must remain 2 distinct Cases.
+		v1Dir := filepath.Join(jobDir, "versioned-task__v1")
+		v2Dir := filepath.Join(jobDir, "versioned-task__v2")
+		require.NoError(t, os.MkdirAll(v1Dir, 0o755))
+		require.NoError(t, os.MkdirAll(v2Dir, 0o755))
+		require.NoError(t, os.WriteFile(filepath.Join(v1Dir, "result.json"), []byte(`{
+			"id": "vt-1",
+			"task_name": "versioned-task",
+			"trial_name": "versioned-task__v1",
+			"task_checksum": "sha256-aaa",
+			"instruction": "Task v1"
+		}`), 0o600))
+		require.NoError(t, os.WriteFile(filepath.Join(v2Dir, "result.json"), []byte(`{
+			"id": "vt-2",
+			"task_name": "versioned-task",
+			"trial_name": "versioned-task__v2",
+			"task_checksum": "sha256-bbb",
+			"instruction": "Task v2"
+		}`), 0o600))
+
+		// Same task_name with 1 non-empty checksum and 1 missing checksum must unify into 1 Case.
+		m1Dir := filepath.Join(jobDir, "missing-cksum__001")
+		m2Dir := filepath.Join(jobDir, "missing-cksum__002")
+		require.NoError(t, os.MkdirAll(m1Dir, 0o755))
+		require.NoError(t, os.MkdirAll(filepath.Join(m2Dir, "agent"), 0o755))
+		require.NoError(t, os.WriteFile(filepath.Join(m1Dir, "result.json"), []byte(`{
+			"id": "mc-1",
+			"task_name": "missing-cksum",
+			"trial_name": "missing-cksum__001",
+			"exception_info": {"exception_type": "TimeoutError", "exception_message": "timed out"}
+		}`), 0o600))
+		require.NoError(t, os.WriteFile(filepath.Join(m2Dir, "result.json"), []byte(`{
+			"id": "mc-2",
+			"task_name": "missing-cksum",
+			"trial_name": "missing-cksum__002",
+			"task_checksum": "sha256-only"
+		}`), 0o600))
+		require.NoError(t, os.WriteFile(filepath.Join(m2Dir, "agent", "trajectory.json"), []byte(`{
+			"steps": [{"step_id": 1, "source": "user", "message": "Missing checksum prompt"}]
+		}`), 0o600))
+
+		sum, err := evals.ImportPath(ctx, st, jobDir, nil, evals.ImportOptions{})
+		require.NoError(t, err)
+		assert.Equal(t, 4, sum.WrittenResults)
+		assert.Equal(t, 2, queryCount(t, st, `select count(*) from eval_cases where source_case_id = 'versioned-task'`))
+		assert.Equal(t, 1, queryCount(t, st, `select count(*) from eval_cases where source_case_id = 'missing-cksum'`))
+		assert.Equal(t, 2, queryCount(t, st, `
+			select count(*)
+			from eval_results r
+			join eval_cases c on c.experiment_id = r.experiment_id and c.id = r.case_id
+			where c.source_case_id = 'missing-cksum'
+		`))
+	})
+
+	t.Run("multi-model Harbor bundle reconciles CaseID across models and 64-trial chunk boundaries", func(t *testing.T) {
+		t.Parallel()
+		st := newEvalTestStore(t)
+
+		jobDir := filepath.Join(t.TempDir(), "multimodel-chunked-job")
+		require.NoError(t, os.MkdirAll(jobDir, 0o755))
+		require.NoError(t, os.WriteFile(filepath.Join(jobDir, "config.json"), []byte(`{
+			"job_name": "multimodel-chunked-job",
+			"dataset_name": "o11y-bench"
+		}`), 0o600))
+
+		// First trial in model-a errors with no trajectory and lands in chunk 0.
+		errDir := filepath.Join(jobDir, "000_chunk-split__err")
+		require.NoError(t, os.MkdirAll(errDir, 0o755))
+		require.NoError(t, os.WriteFile(filepath.Join(errDir, "result.json"), []byte(`{
+			"id": "cs-err",
+			"task_name": "chunk-split",
+			"trial_name": "000_chunk-split__err",
+			"agent_info": {"name": "opencode", "model_info": {"name": "model-a"}},
+			"exception_info": {"exception_type": "QuotaError", "exception_message": "limit"}
+		}`), 0o600))
+
+		// 64 filler trials in model-a push the next chunk-split repeat in model-a past chunk size 64.
+		for i := 1; i <= 64; i++ {
+			fillerDir := filepath.Join(jobDir, fmt.Sprintf("0%02d_filler-%02d__ok", i, i))
+			require.NoError(t, os.MkdirAll(fillerDir, 0o755))
+			require.NoError(t, os.WriteFile(filepath.Join(fillerDir, "result.json"), []byte(fmt.Sprintf(`{
+				"id": "fill-%d",
+				"task_name": "filler-%02d",
+				"trial_name": "0%02d_filler-%02d__ok",
+				"instruction": "Filler prompt %d",
+				"agent_info": {"name": "opencode", "model_info": {"name": "model-a"}}
+			}`, i, i, i, i, i)), 0o600))
+		}
+
+		// Repeat 2 of chunk-split in model-a lands in chunk 1 (>=64) and carries the trajectory.
+		okModelADir := filepath.Join(jobDir, "099_chunk-split__ok_a")
+		require.NoError(t, os.MkdirAll(filepath.Join(okModelADir, "agent"), 0o755))
+		require.NoError(t, os.WriteFile(filepath.Join(okModelADir, "result.json"), []byte(`{
+			"id": "cs-ok-a",
+			"task_name": "chunk-split",
+			"trial_name": "099_chunk-split__ok_a",
+			"agent_info": {"name": "opencode", "model_info": {"name": "model-a"}}
+		}`), 0o600))
+		require.NoError(t, os.WriteFile(filepath.Join(okModelADir, "agent", "trajectory.json"), []byte(`{
+			"steps": [{"step_id": 1, "source": "user", "message": "Chunk boundary prompt"}]
+		}`), 0o600))
+
+		// model-b only has an errored trial for chunk-split with no trajectory.
+		errModelBDir := filepath.Join(jobDir, "100_chunk-split__err_b")
+		require.NoError(t, os.MkdirAll(errModelBDir, 0o755))
+		require.NoError(t, os.WriteFile(filepath.Join(errModelBDir, "result.json"), []byte(`{
+			"id": "cs-err-b",
+			"task_name": "chunk-split",
+			"trial_name": "100_chunk-split__err_b",
+			"agent_info": {"name": "opencode", "model_info": {"name": "model-b"}},
+			"exception_info": {"exception_type": "QuotaError", "exception_message": "limit"}
+		}`), 0o600))
+
+		sum, err := evals.ImportPath(ctx, st, jobDir, nil, evals.ImportOptions{})
+		require.NoError(t, err)
+		assert.Equal(t, 2, sum.Experiments)
+		assert.Equal(t, 67, sum.WrittenResults)
+
+		// Each model has 1 Case row for chunk-split, and both share the exact same CaseID and prompt.
+		assert.Equal(t, 2, queryCount(t, st, `select count(*) from eval_cases where source_case_id = 'chunk-split'`))
+		assert.Equal(t, 1, queryCount(t, st, `select count(distinct id) from eval_cases where source_case_id = 'chunk-split'`))
+		assert.Equal(t, 3, queryCount(t, st, `
+			select count(*)
+			from eval_results r
+			join eval_cases c on c.experiment_id = r.experiment_id and c.id = r.case_id
+			where c.source_case_id = 'chunk-split'
+		`))
+		require.NoError(t, st.WithDBRead(func(db *sql.DB) error {
+			rows, qErr := db.QueryContext(ctx, `select input::varchar from eval_cases where source_case_id = 'chunk-split'`)
+			require.NoError(t, qErr)
+			defer rows.Close()
+			var inputs []string
+			for rows.Next() {
+				var s string
+				require.NoError(t, rows.Scan(&s))
+				inputs = append(inputs, s)
+			}
+			require.NoError(t, rows.Err())
+			assert.Equal(t, []string{"Chunk boundary prompt", "Chunk boundary prompt"}, inputs)
+			return nil
+		}))
+	})
+
+	t.Run("direct MapHarborBundle covers differing prompts explicit config checksums multi-model and row errors", func(t *testing.T) {
+		t.Parallel()
+		mustJSON := func(raw string) evals.Value {
+			v, decErr := evals.DecodeJSONValue([]byte(raw))
+			require.NoError(t, decErr)
+			return v
+		}
+
+		// 1. Multi-model MapHarborBundle + explicit config instruction on later trial + checksum split + RowDecodeError skipped.
+		batches, err := evals.MapHarborBundle(evals.HarborJobBundle{
+			RootName: "direct-bundle",
+			Trials: []evals.HarborTrialFiles{
+				{
+					DirName: "row-err-task__001",
+					RelPath: "row-err-task__001",
+					Result:  mustJSON(`{"task_name":"row-err-task","agent_info":{"name":"a","model_info":{"name":"m1"}}}`),
+				},
+				// RowDecodeError trial with trajectory must NOT leak into reconciliation.
+				{
+					DirName:        "row-err__002",
+					RelPath:        "row-err__002",
+					Result:         mustJSON(`{"task_name":"row-err-task"}`),
+					Trajectory:     mustJSON(`{"steps":[{"step_id":1,"source":"user","message":"Corrupt trial prompt"}]}`),
+					RowDecodeError: assert.AnError,
+				},
+				// Multi-model: m1 errors with no trajectory, m2 succeeds with ATIF trajectory.
+				{
+					DirName: "shared-mm__001",
+					RelPath: "shared-mm__001",
+					Result:  mustJSON(`{"task_name":"shared-mm","agent_info":{"name":"a","model_info":{"name":"m1"}}}`),
+				},
+				{
+					DirName:    "shared-mm__002",
+					RelPath:    "shared-mm__002",
+					Result:     mustJSON(`{"task_name":"shared-mm","agent_info":{"name":"a","model_info":{"name":"m2"}}}`),
+					Trajectory: mustJSON(`{"steps":[{"step_id":1,"source":"user","message":"Shared prompt"}]}`),
+				},
+				// Explicit config instruction on later trial overrides earlier ATIF prompt.
+				{
+					DirName:    "cfg-wins__001",
+					RelPath:    "cfg-wins__001",
+					Result:     mustJSON(`{"task_name":"cfg-wins","agent_info":{"name":"a","model_info":{"name":"m1"}}}`),
+					Trajectory: mustJSON(`{"steps":[{"step_id":1,"source":"user","message":"ATIF prompt"}]}`),
+				},
+				{
+					DirName: "cfg-wins__002",
+					RelPath: "cfg-wins__002",
+					Config:  mustJSON(`{"instruction":"Config prompt wins"}`),
+					Result:  mustJSON(`{"task_name":"cfg-wins","agent_info":{"name":"a","model_info":{"name":"m1"}}}`),
+				},
+				// Distinct checksums stay distinct.
+				{
+					DirName: "ver__001",
+					RelPath: "ver__001",
+					Result:  mustJSON(`{"task_name":"ver","task_checksum":"c1","instruction":"V1","agent_info":{"name":"a","model_info":{"name":"m1"}}}`),
+				},
+				{
+					DirName: "ver__002",
+					RelPath: "ver__002",
+					Result:  mustJSON(`{"task_name":"ver","task_checksum":"c2","instruction":"V2","agent_info":{"name":"a","model_info":{"name":"m1"}}}`),
+				},
+			},
+		}, nil)
+		require.NoError(t, err)
+		require.Len(t, batches, 2)
+
+		byModel := map[string]evals.ExperimentBatch{}
+		for _, b := range batches {
+			require.NotNil(t, b.Model)
+			byModel[*b.Model] = b
+		}
+		m1 := byModel["m1"]
+		m2 := byModel["m2"]
+
+		// RowDecodeError trial stayed as RowError and its prompt did not leak to row-err-task__001.
+		assert.False(t, m1.Results[0].Case.Input.IsRecorded())
+		require.NotNil(t, m1.Results[1].RowError)
+
+		// Multi-model shared-mm produces identical CaseID and Input across m1 and m2.
+		mmCaseM1 := m1.Results[2].Case
+		mmCaseM2 := m2.Results[0].Case
+		assert.Equal(t, mmCaseM2.Input, mmCaseM1.Input)
+		idM1, err1 := evals.CaseID(mmCaseM1.SourceCaseID, mmCaseM1.Input, mmCaseM1.Target)
+		require.NoError(t, err1)
+		idM2, err2 := evals.CaseID(mmCaseM2.SourceCaseID, mmCaseM2.Input, mmCaseM2.Target)
+		require.NoError(t, err2)
+		assert.Equal(t, idM2, idM1)
+
+		// Config prompt wins over earlier ATIF prompt.
+		gotCfg, ok := m1.Results[3].Case.Input.AsString()
+		require.True(t, ok)
+		assert.Equal(t, "Config prompt wins", gotCfg)
+		assert.Equal(t, m1.Results[3].Case.Input, m1.Results[4].Case.Input)
+
+		// Distinct checksums keep distinct Inputs and CaseIDs.
+		v1ID, v1Err := evals.CaseID(m1.Results[5].Case.SourceCaseID, m1.Results[5].Case.Input, m1.Results[5].Case.Target)
+		require.NoError(t, v1Err)
+		v2ID, v2Err := evals.CaseID(m1.Results[6].Case.SourceCaseID, m1.Results[6].Case.Input, m1.Results[6].Case.Target)
+		require.NoError(t, v2Err)
+		assert.NotEqual(t, v1ID, v2ID)
+	})
+
+	t.Run("ImportPath preserves trajectory.extra.metadata when explicit instruction exists and isolates Pass 2 RowDecodeError trials", func(t *testing.T) {
+		t.Parallel()
+		st := newEvalTestStore(t)
+		jobDir := filepath.Join(t.TempDir(), "streaming-parity-job")
+		require.NoError(t, os.MkdirAll(jobDir, 0o755))
+		require.NoError(t, os.WriteFile(filepath.Join(jobDir, "config.json"), []byte(`{"job_name": "streaming-parity-job"}`), 0o600))
+
+		// Two repeats with explicit instruction AND trajectory.extra.metadata must retain metadata across Pass 1 + Pass 2.
+		for _, spec := range []struct {
+			dir  string
+			id   string
+			meta string
+		}{
+			{
+				dir:  "explicit-meta__001",
+				id:   "em-1",
+				meta: `{"difficulty":"hard","tags":["traces"]}`,
+			},
+			{
+				dir:  "explicit-meta__002",
+				id:   "em-2",
+				meta: `{"category":"latency","tags":["ignored-dup"]}`,
+			},
+		} {
+			d := filepath.Join(jobDir, spec.dir, "agent")
+			require.NoError(t, os.MkdirAll(d, 0o755))
+			require.NoError(t, os.WriteFile(filepath.Join(jobDir, spec.dir, "result.json"), []byte(`{
+				"id": "`+spec.id+`",
+				"task_name": "explicit-meta",
+				"instruction": "Explicit prompt from result",
+				"agent_info": {"name": "opencode", "model_info": {"name": "gpt-6"}}
+			}`), 0o600))
+			require.NoError(t, os.WriteFile(filepath.Join(d, "trajectory.json"), []byte(`{
+				"extra": `+spec.meta+`,
+				"steps": [{"step_id": 1, "source": "user", "message": "Ignored trajectory prompt"}]
+			}`), 0o600))
+		}
+
+		// Valid repeat paired with two corrupt siblings:
+		// 1) corrupt trajectory.json even when agent/model exist in result.json
+		// 2) corrupt verifier/reward.json with explicit instruction + conflicting task_checksum
+		validDir := filepath.Join(jobDir, "poison-guard__001")
+		require.NoError(t, os.MkdirAll(validDir, 0o755))
+		require.NoError(t, os.WriteFile(filepath.Join(validDir, "result.json"), []byte(`{
+			"id": "pg-valid",
+			"task_name": "poison-guard",
+			"task_checksum": "sha-good",
+			"agent_info": {"name": "opencode", "model_info": {"name": "gpt-6"}}
+		}`), 0o600))
+
+		badTrajDir := filepath.Join(jobDir, "poison-guard__002", "agent")
+		require.NoError(t, os.MkdirAll(badTrajDir, 0o755))
+		require.NoError(t, os.WriteFile(filepath.Join(jobDir, "poison-guard__002", "result.json"), []byte(`{
+			"id": "pg-bad-traj",
+			"task_name": "poison-guard",
+			"instruction": "Corrupt traj instruction must not leak",
+			"agent_info": {"name": "opencode", "model_info": {"name": "gpt-6"}}
+		}`), 0o600))
+		require.NoError(t, os.WriteFile(filepath.Join(badTrajDir, "trajectory.json"), []byte(`{not-valid-json`), 0o600))
+
+		badRewardDir := filepath.Join(jobDir, "poison-guard__003", "verifier")
+		require.NoError(t, os.MkdirAll(badRewardDir, 0o755))
+		require.NoError(t, os.WriteFile(filepath.Join(jobDir, "poison-guard__003", "result.json"), []byte(`{
+			"id": "pg-bad-reward",
+			"task_name": "poison-guard",
+			"task_checksum": "sha-corrupt",
+			"instruction": "Corrupt reward instruction must not leak",
+			"agent_info": {"name": "opencode", "model_info": {"name": "gpt-6"}}
+		}`), 0o600))
+		require.NoError(t, os.WriteFile(filepath.Join(badRewardDir, "reward.json"), []byte(`{broken-reward-json`), 0o600))
+
+		sum, err := evals.ImportPath(ctx, st, jobDir, nil, evals.ImportOptions{})
+		require.NoError(t, err)
+		assert.Equal(t, 1, sum.Experiments)
+		assert.Equal(t, 3, sum.WrittenResults)
+		assert.Equal(t, 2, sum.RejectedResults)
+
+		assert.Equal(t, 1, queryCount(t, st, `select count(*) from eval_cases where source_case_id = 'explicit-meta'`))
+		assert.Equal(t, 1, queryCount(t, st, `select count(*) from eval_cases where source_case_id = 'poison-guard'`))
+
+		require.NoError(t, st.WithDBRead(func(db *sql.DB) error {
+			var metaText, inputText sql.NullString
+			err := db.QueryRowContext(ctx, `select metadata::varchar, input::varchar from eval_cases where source_case_id = 'explicit-meta'`).Scan(&metaText, &inputText)
+			require.NoError(t, err)
+			require.True(t, metaText.Valid)
+			assert.Equal(t, "{'category': latency, 'difficulty': hard, 'tags': [traces]}", metaText.String)
+			assert.Equal(t, "Explicit prompt from result", inputText.String)
+
+			var poisonInput sql.NullString
+			err = db.QueryRowContext(ctx, `select input::varchar from eval_cases where source_case_id = 'poison-guard'`).Scan(&poisonInput)
+			require.NoError(t, err)
+			assert.False(t, poisonInput.Valid)
+			return nil
+		}))
+	})
+
+	t.Run("nil/blank SourceCaseID stays separate and mixed checksum + empty-checksum trials stay properly grouped", func(t *testing.T) {
+		t.Parallel()
+		mustJSON := func(raw string) evals.Value {
+			v, decErr := evals.DecodeJSONValue([]byte(raw))
+			require.NoError(t, decErr)
+			return v
+		}
+
+		batches, err := evals.MapHarborBundle(evals.HarborJobBundle{
+			RootName: "mixed-checksum-bundle",
+			Trials: []evals.HarborTrialFiles{
+				// Blank task_name results in SourceCaseID == nil after DirName has no non-empty strip;
+				// use two trials where SourceCaseID is explicitly nil/blank via empty DirName + blank task_name.
+				{
+					DirName: "",
+					RelPath: "unnamed-1",
+					Result:  mustJSON(`{"task_name":"   ","agent_info":{"name":"a","model_info":{"name":"m1"}}}`),
+				},
+				{
+					DirName:    "",
+					RelPath:    "unnamed-2",
+					Result:     mustJSON(`{"task_name":"","agent_info":{"name":"a","model_info":{"name":"m1"}}}`),
+					Trajectory: mustJSON(`{"steps":[{"step_id":1,"source":"user","message":"Unnamed prompt"}]}`),
+				},
+				// Two distinct non-empty checksums + two empty-checksum trials under same task_name.
+				{
+					DirName: "multi-ver__001",
+					RelPath: "multi-ver__001",
+					Result:  mustJSON(`{"task_name":"multi-ver","task_checksum":"v1","instruction":"V1 prompt","agent_info":{"name":"a","model_info":{"name":"m1"}}}`),
+				},
+				{
+					DirName: "multi-ver__002",
+					RelPath: "multi-ver__002",
+					Result:  mustJSON(`{"task_name":"multi-ver","task_checksum":"v2","instruction":"V2 prompt","agent_info":{"name":"a","model_info":{"name":"m1"}}}`),
+				},
+				{
+					DirName: "multi-ver__003",
+					RelPath: "multi-ver__003",
+					Result:  mustJSON(`{"task_name":"multi-ver","agent_info":{"name":"a","model_info":{"name":"m1"}}}`),
+				},
+				{
+					DirName:    "multi-ver__004",
+					RelPath:    "multi-ver__004",
+					Result:     mustJSON(`{"task_name":"multi-ver","agent_info":{"name":"a","model_info":{"name":"m1"}}}`),
+					Trajectory: mustJSON(`{"steps":[{"step_id":1,"source":"user","message":"Unversioned fallback prompt"}]}`),
+				},
+			},
+		}, nil)
+		require.NoError(t, err)
+		require.Len(t, batches, 1)
+		res := batches[0].Results
+		require.Len(t, res, 6)
+
+		// Blank/nil SourceCaseID trials did not merge.
+		assert.False(t, res[0].Case.Input.IsRecorded())
+		assert.True(t, res[1].Case.Input.IsRecorded())
+
+		// v1, v2, and unversioned (003 + 004 merged) keep their respective inputs.
+		v1ID, err := evals.CaseID(res[2].Case.SourceCaseID, res[2].Case.Input, res[2].Case.Target)
+		require.NoError(t, err)
+		v2ID, err := evals.CaseID(res[3].Case.SourceCaseID, res[3].Case.Input, res[3].Case.Target)
+		require.NoError(t, err)
+		unv3ID, err := evals.CaseID(res[4].Case.SourceCaseID, res[4].Case.Input, res[4].Case.Target)
+		require.NoError(t, err)
+		unv4ID, err := evals.CaseID(res[5].Case.SourceCaseID, res[5].Case.Input, res[5].Case.Target)
+		require.NoError(t, err)
+		assert.NotEqual(t, v1ID, v2ID)
+		assert.Equal(t, unv3ID, unv4ID)
+		assert.NotEqual(t, unv3ID, v1ID)
+		assert.NotEqual(t, unv3ID, v2ID)
 	})
 }

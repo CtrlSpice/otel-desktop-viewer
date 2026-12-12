@@ -21,10 +21,10 @@ func TestStaticTraceFieldsResolveToScalarOperandModes(t *testing.T) {
 		"scope.name":                      search.TextOperand,
 		"scope.version":                   search.TextOperand,
 		"scope.droppedAttributesCount":    search.NativeSignedIntegerOperand,
-		"traceID":                         search.WireIDOperand,
+		"traceId":                         search.WireIDOperand,
 		"traceState":                      search.TextOperand,
-		"spanID":                          search.WireIDOperand,
-		"parentSpanID":                    search.WireIDOperand,
+		"spanId":                          search.WireIDOperand,
+		"parentSpanId":                    search.WireIDOperand,
 		"name":                            search.TextOperand,
 		"kind":                            search.TextOperand,
 		"kindCode":                        search.NativeSignedIntegerOperand,
@@ -42,8 +42,8 @@ func TestStaticTraceFieldsResolveToScalarOperandModes(t *testing.T) {
 		"event.droppedAttributesCount":    search.NativeSignedIntegerOperand,
 		"flags":                           search.NativeSignedIntegerOperand,
 		"link.flags":                      search.NativeSignedIntegerOperand,
-		"link.traceID":                    search.WireIDOperand,
-		"link.spanID":                     search.WireIDOperand,
+		"link.traceId":                    search.WireIDOperand,
+		"link.spanId":                     search.WireIDOperand,
 		"link.traceState":                 search.TextOperand,
 		"link.droppedAttributesCount":     search.NativeSignedIntegerOperand,
 	}
@@ -247,4 +247,56 @@ func TestEventSpanIDIsRejectedInsteadOfFailingListFilter(t *testing.T) {
 	}
 	_, _, err := searchTraceSummariesSQL(store.TimeRange{}, criteria, search.ResultOptions{})
 	require.ErrorIs(t, err, ErrInvalidTraceQuery)
+}
+
+func TestLegacyTraceAndSpanSearchFieldsAreRejected(t *testing.T) {
+	t.Parallel()
+	for _, fieldName := range []string{
+		"traceID", "spanID", "parentSpanID",
+		"trace_id", "span_id", "parent_span_id",
+		"link.traceID", "link.spanID", "link.linkedTraceId", "link.linkedSpanId",
+		"link.trace_id", "link.span_id", "link.linked_trace_id", "link.linked_span_id",
+	} {
+		t.Run(fieldName, func(t *testing.T) {
+			criteria := map[string]any{
+				"id":   "n1",
+				"type": "condition",
+				"query": map[string]any{
+					"field": map[string]any{
+						"name":        fieldName,
+						"searchScope": "field",
+					},
+					"fieldOperator": "=",
+					"value":         "0000000000000001",
+				},
+			}
+			_, _, err := searchTraceSummariesSQL(store.TimeRange{}, criteria, search.ResultOptions{})
+			require.ErrorIs(t, err, ErrInvalidTraceQuery)
+		})
+	}
+}
+
+func TestServiceIdentityRegexpSQL(t *testing.T) {
+	t.Parallel()
+	for _, fieldName := range []string{"serviceIdentity", "resource.serviceIdentity"} {
+		for _, op := range []string{"REGEXP", "NOT REGEXP"} {
+			criteria := map[string]any{
+				"id":   "n1",
+				"type": "condition",
+				"query": map[string]any{
+					"field":         map[string]any{"name": fieldName, "searchScope": "field"},
+					"fieldOperator": op,
+					"value":         "abc.*",
+				},
+			}
+			query, args, err := searchTraceSummariesSQL(store.TimeRange{}, criteria, search.ResultOptions{})
+			require.NoError(t, err)
+			wantMatch := "regexp_full_match(sr.service_ref, $1)"
+			if op == "NOT REGEXP" {
+				wantMatch = "not " + wantMatch
+			}
+			require.Contains(t, query, "s.resource.id in (select sr.resource_id from search_service_resources sr where "+wantMatch+")")
+			require.Equal(t, []any{"abc.*"}, args)
+		}
+	}
 }

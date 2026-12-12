@@ -14,7 +14,7 @@ function tracePreviews(result: TraceFixture, columns: TraceColumn[]) {
   return full.spans.flatMap(({ spanData: span }) =>
     columns.map(column => ({
       ...column,
-      spanID: span.spanID,
+      spanId: span.spanId,
       values: (column.source === 'span'
         ? span.attributes
         : span[column.source].attributes
@@ -82,7 +82,7 @@ export async function routeTelemetry(
             ...result,
             spans: result.spans.filter(
               (node: TraceFixture['spans'][number]) =>
-                node.spanData.spanID === params.spanID
+                node.spanData.spanId === params.spanId
             ),
           }
         } else if (nativeMethod === 'getTraceColumnPreviews') {
@@ -96,7 +96,7 @@ export async function routeTelemetry(
               spanData: {
                 ...node.spanData,
                 columnValues: previews.filter(
-                  cell => cell.spanID === node.spanData.spanID
+                  cell => cell.spanId === node.spanData.spanId
                 ),
               },
             })),

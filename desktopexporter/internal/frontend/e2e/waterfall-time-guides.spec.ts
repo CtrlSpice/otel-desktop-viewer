@@ -2,10 +2,10 @@ import { routeTelemetry } from './telemetry-fixtures'
 import { expect, test } from './test-fixtures'
 import type { TraceFixture } from '../src/test/fixtures/telemetry-fixture-types'
 
-const traceID = 'faca0000000000000000000000000001'
-const spanID = 'faca000000000002'
+const traceId = 'faca0000000000000000000000000001'
+const spanId = 'faca000000000002'
 const trace: TraceFixture = {
-  traceID,
+  traceId,
   traceStart: '1700000000000000000',
   unplacedSpanCount: 0,
   resources: {
@@ -19,8 +19,8 @@ const trace: TraceFixture = {
       depth: 0,
       matched: true,
       spanData: {
-        spanID,
-        parentSpanID: null,
+        spanId,
+        parentSpanId: null,
         name: '800ms span',
         traceState: '',
         flags: 1,
@@ -60,7 +60,7 @@ test('every labelled waterfall tick has an unclipped guide, including the end', 
             : method === 'searchTraceSummaries'
               ? [
                   {
-                    traceID,
+                    traceId,
                     hasRootSpan: true,
                     rootSpan: { serviceName: '', name: '800ms span' },
                     startTime: trace.traceStart,
@@ -93,7 +93,7 @@ test('every labelled waterfall tick has an unclipped guide, including the end', 
       },
     })
   })
-  await page.goto(`/traces/${traceID}?span=${spanID}&time=all`)
+  await page.goto(`/traces/${traceId}?span=${spanId}&time=all`)
   const ticks = page.locator(
     'th.waterfall-time-axis-header__th-ruler .waterfall-time-ruler__tick'
   )

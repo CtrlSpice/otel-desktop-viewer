@@ -63,12 +63,14 @@ Each record keeps its received Resource (telemetry source) and Scope
 | `metric_records` | Received Metric descriptors, metadata, Resource and Scope. |
 | `metric_points` | Flat Metric datapoints linked to their received record and logical Metric. |
 | `exemplars` | Flat Metric exemplars linked to their datapoint and logical Metric. |
-| `eval_records` | Received Evaluation Experiment batches with nested Cases, Results, Grades and Steps. |
+| `eval_records` | Received Evaluation Experiment batches with summary grades, Cases, Results and Grades. |
+| `eval_step_rows` | Flat Evaluation Step scalar rows linked to their Experiment, Case and Result. |
+| `eval_step_payloads` | On-demand `VARIANT` payloads (`input`, `output`, `extras`) for Evaluation Steps. |
 
 Views expose children, series and latest revisions as `events`, `links`, `metrics`, `metric_series`, `metric_datapoints`, `eval_experiments`, `eval_cases`, `eval_results`, `eval_grades` and `eval_steps`.
 Definitions are in [`queries/ddl`](../desktopexporter/internal/store/queries/ddl/).
 
-Span lookup needs received `traceID` and `spanID`. References can point to spans
+Span lookup needs received `traceId` and `spanId`. References can point to spans
 that have not arrived or are no longer stored. Logs, metrics, series and
 datapoints have opaque, viewer-generated identifiers.
 
@@ -141,9 +143,7 @@ DuckDB filters and reduces data before sending it to the frontend.
   trees into SQL. Conditions keep the attribute owner, exact key and type.
   Two event conditions joined by AND must match one event; conditions on its
   span's Resource can match alongside them.
-- [`store/searchindex`](../desktopexporter/internal/store/searchindex/) records
-  values by owner, nested path and type for search and autocomplete. It updates
-  in ingestion, deletion and retention transactions.
+- [`store/searchindex`](../desktopexporter/internal/store/searchindex/) records structured attribute discovery metadata in `search_paths`, `search_values` and `search_postings`, and untargeted word-and-trigram tokens in `search_tokens` and `search_token_postings`. It updates in ingestion, deletion and retention transactions.
 - DuckDB computes metric reductions, histogram merges, rates and quantiles.
   [Metric charts](metric-charts.md) defines the calculations and precision.
 
@@ -192,7 +192,8 @@ The server delegates protocol and settings work across these packages:
   private app-data directory. Saved changes take effect after restarting the
   viewer.
 - [`server/apidoc`](../desktopexporter/internal/server/apidoc/) builds and
-  serves `/openrpc.json`, `/openapi.json`, and `/llms.txt`.
+  serves `/openrpc.json`, `/openrpc/index.json`, `/openrpc/{method}.json`,
+  `/openapi.json`, `/openapi/{operationId}.json`, and `/llms.txt`.
 - [`evals_enabled.go`](../desktopexporter/internal/server/evals_enabled.go) and
   [`store/evals`](../desktopexporter/internal/store/evals/) own the experimental
   `/evals` route, `eval_records` ingestion and read-only SQLite access when built
@@ -210,7 +211,11 @@ The server delegates protocol and settings work across these packages:
 | `GET /` | Frontend files, with fallback for client-side routes. |
 
 Arrow requests contain parameters directly; RPC requests use a JSON-RPC envelope.
-Both share parameter validation and query builders.
+Both share parameter validation and query builders. DuckDB tables and views use
+`snake_case` (`trace_id`, `span_id`, `schema_url`), Go symbols keep Go
+initialisms (`TraceID`, `SpanID`, `SchemaURL`), and wire JSON, Arrow, CLI output,
+and search fields use OTLP camelCase (`traceId`, `spanId`, `parentSpanId`,
+`schemaUrl`).
 
 - **Arrow** carries frontend lists, details, charts and most discovery.
   `arrowbridge` reads native DuckDB batches;
@@ -229,8 +234,9 @@ Both share parameter validation and query builders.
 - **OTLP JSON** reconstructs records with their Resource and Scope, subject to
   [reconstruction limits](telemetry-files.md#reconstruction-limits).
 
-API contracts are served at `/openrpc.json` and `/openapi.json`, including
-numeric representations and the remaining HTTP routes.
+API contracts are served at `/openrpc.json`, `/openrpc/index.json`,
+`/openrpc/{method}.json`, `/openapi.json`, and `/openapi/{operationId}.json`,
+including numeric representations and the remaining HTTP routes.
 
 ## Frontend
 
@@ -245,6 +251,9 @@ Request groups live in [`trace-service.ts`](../desktopexporter/internal/frontend
 [`attribute-search-service.ts`](../desktopexporter/internal/frontend/src/services/discovery/attribute-search-service.ts).
 [`telemetry-request.ts`](../desktopexporter/internal/frontend/src/services/telemetry-request.ts)
 shares request encoding, RPC/Arrow wrappers and cancellation handling.
+[`services/reads/`](../desktopexporter/internal/frontend/src/services/reads/)
+provides `Read`, `ReadGroup`, and `ReadMap` for cancellation, late responses,
+and keeping displayed records bound during refreshes.
 
 - One `WorkspaceShell` keeps pane containers mounted across routes.
   [`PageLayout`](../desktopexporter/internal/frontend/src/components/shared/Layout/PageLayout.svelte)

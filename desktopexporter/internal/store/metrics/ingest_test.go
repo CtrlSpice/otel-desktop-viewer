@@ -611,7 +611,7 @@ func TestExemplarSpanIDsRoundTripAndEmptyIsNull(t *testing.T) {
 	byValue := make(map[float64]any, len(exemplars))
 	for _, raw := range exemplars {
 		ex := raw.(map[string]any)
-		byValue[ex["doubleValue"].(float64)] = ex["spanID"]
+		byValue[ex["doubleValue"].(float64)] = ex["spanId"]
 	}
 	require.Equal(t, "0000000000000001", byValue[1])
 	require.Equal(t, "8000000000000000", byValue[2])

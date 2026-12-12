@@ -333,3 +333,43 @@ export function attributeValueCopy(value: AttributeValue): string {
   if (value.kind === 'string' || value.kind === 'bytes') return value.value
   return attributeValueText(value, false)
 }
+
+function isNestedAttrContainer(v: AttributeValue): boolean {
+  if (v.kind === 'map' || v.kind === 'array') return true
+  if (v.kind === 'string') {
+    const trimmed = v.value.trim()
+    if (
+      (trimmed.startsWith('{') || trimmed.startsWith('[')) &&
+      jsonContainerTokens(trimmed, true) !== null
+    ) {
+      return true
+    }
+  }
+  return false
+}
+
+/** Return true only when JSON/native structures contain at least one nested container beyond depth 1. */
+export function hasFoldableJsonChildren(
+  typedValue: AttributeValue | undefined,
+  structuredText: string | undefined
+): boolean {
+  if (typedValue?.kind === 'map') {
+    return typedValue.value.some(entry => isNestedAttrContainer(entry.value))
+  }
+  if (typedValue?.kind === 'array') {
+    return typedValue.value.some(item => isNestedAttrContainer(item))
+  }
+  if (structuredText !== undefined) {
+    let depth = 0
+    for (const match of structuredText.matchAll(/"(?:[^"\\]|\\.)*"|[{}[\]]/g)) {
+      const token = match[0]
+      if (token === '{' || token === '[') {
+        depth++
+        if (depth >= 2) return true
+      } else if (token === '}' || token === ']') {
+        depth--
+      }
+    }
+  }
+  return false
+}

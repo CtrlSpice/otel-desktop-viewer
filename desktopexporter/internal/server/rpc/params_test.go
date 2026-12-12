@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"testing"
 
+	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/features"
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/search"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -25,11 +26,11 @@ func TestNamedParamsMatchPositional(t *testing.T) {
 		{"searchTraceSummaries",
 			`{"startTime":"1","endTime":"2"}`, `["1","2"]`},
 		{"getTraceView",
-			`{"traceID":"abc"}`, `["abc"]`},
+			`{"traceId":"abc"}`, `["abc"]`},
 		{"getLog",
 			`{"logRef":"L1"}`, `["L1"]`},
 		{"getSpan",
-			`{"limit":25,"traceID":"T1","spanID":"S1"}`, `["S1","T1",25]`},
+			`{"limit":25,"traceId":"T1","spanId":"S1"}`, `["S1","T1",25]`},
 		{"searchAttributeMatches",
 			`{"term":"http"}`, `["http"]`},
 		{"query",
@@ -147,6 +148,8 @@ func TestEveryMethodHasParamNames(t *testing.T) {
 		"getMetricAttributeDefinitions": true,
 		"deleteSpansByTraceID":          true,
 		"deleteLogsByRefs":              true,
+		"getEvalAttributeDefinitions":   true,
+		"clearEvals":                    true,
 	}
 	for m := range rpcDispatch {
 		if unnamed[m] {
@@ -166,6 +169,10 @@ func TestEveryMethodHasParamNames(t *testing.T) {
 		_, ok := MethodParamNames[paramMethod]
 		require.True(t, ok, "Arrow method %q (params %q) has no entry in MethodParamNames", m, paramMethod)
 	}
+	_, hasEvalsRPC := rpcDispatch["searchEvalRunSummaries"]
+	_, hasEvalsArrow := arrowDispatch["searchEvalRunSummaries"]
+	assert.Equal(t, features.EvalsBuilt, hasEvalsRPC)
+	assert.Equal(t, features.EvalsBuilt, hasEvalsArrow)
 }
 
 // TestVariadicMethodsRefuseNamedParams pins the exception, because it is the
@@ -180,7 +187,7 @@ func TestVariadicMethodsRefuseNamedParams(t *testing.T) {
 		"deleteSpansByTraceID", "deleteLogsByRefs",
 	} {
 		t.Run(method, func(t *testing.T) {
-			_, err := normalizeParams(method, json.RawMessage(`{"traceIDs":["a","b"]}`))
+			_, err := normalizeParams(method, json.RawMessage(`{"traceIds":["a","b"]}`))
 			require.Error(t, err)
 			require.ErrorIs(t, err, jsonrpc2.ErrInvalidParams)
 			require.Contains(t, err.Error(), "named parameters")

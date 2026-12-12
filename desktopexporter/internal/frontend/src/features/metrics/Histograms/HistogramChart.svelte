@@ -694,11 +694,67 @@
               padding={chartPadding}
               bandPadding={0.2}
               tooltipContext
-              highlight={{ area: { class: 'histogram-hover-column' } }}
+              highlight={false}
               props={chartAxes}
             >
               {#snippet grid()}{''}{/snippet}
               {#snippet marks()}
+                {#if chartContext}
+                  {@const xs = histogramBandScale(chartContext)}
+                  {@const step = xs.step()}
+                  {@const outer = (xs.padding() * step) / 2}
+                  {@const yTop = Math.min(
+                    chartContext.yRange[0],
+                    chartContext.yRange[1]
+                  )}
+                  {@const yBot = Math.max(
+                    chartContext.yRange[0],
+                    chartContext.yRange[1]
+                  )}
+                  {#if pinnedBucket}
+                    {@const px0 = xs(pinnedBucket.key)}
+                    {#if px0 != null}
+                      <Rect
+                        x={px0 - outer}
+                        y={yTop}
+                        width={step}
+                        height={Math.abs(yBot - yTop)}
+                        class="value-bucket-pin-highlight"
+                      />
+                    {/if}
+                  {/if}
+                  {#if hoveredBucketKey != null && hoveredBucketKey !== pinnedBucketKey}
+                    {@const hx0 = xs(String(hoveredBucketKey))}
+                    {#if hx0 != null}
+                      <Rect
+                        x={hx0 - outer}
+                        y={yTop}
+                        width={step}
+                        height={Math.abs(yBot - yTop)}
+                        class="histogram-hover-column"
+                      />
+                    {/if}
+                  {/if}
+                  {#if keyboardFocused && keyboardBucket}
+                    {@const kx0 = xs(keyboardBucket.key)}
+                    {#if kx0 != null}
+                      {@const cx = kx0 + xs.bandwidth() / 2}
+                      <g class="chart-keyboard-cursor-band" aria-hidden="true">
+                        <line
+                          x1={cx}
+                          x2={cx}
+                          y1={yTop + 2}
+                          y2={yBot}
+                          class="chart-keyboard-cursor-guide"
+                        />
+                        <polygon
+                          class="chart-keyboard-cursor-caret"
+                          points={`${cx - 3.5},${yBot + 6.5} ${cx + 3.5},${yBot + 6.5} ${cx},${yBot + 2}`}
+                        />
+                      </g>
+                    {/if}
+                  {/if}
+                {/if}
                 {#each barGeometry as bar (bar.bucket.key)}
                   <g
                     class="histogram-bar"
@@ -707,9 +763,10 @@
                     )}
                     class:histogram-bar--active={bar.bucket.key ===
                       hoveredBucketKey ||
-                      bar.bucket.key === pinnedBucketKey ||
                       (keyboardFocused &&
                         bar.bucket.key === keyboardBucket?.key)}
+                    class:histogram-bar--pinned={bar.bucket.key ===
+                      pinnedBucketKey}
                   >
                     <rect
                       class="lc-bars-bar histogram-bar__fill"
@@ -765,30 +822,6 @@
                 {@const bw = xs.bandwidth()}
                 {@const yTop = context.yRange[1]}
                 {@const yBot = context.yRange[0]}
-                {#if pinnedBucket}
-                  {@const step = xs.step()}
-                  {@const outer = (xs.padding() * step) / 2}
-                  {@const x0 = xs(pinnedBucket.key)}
-                  <Rect
-                    x={x0 != null ? x0 - outer : 0}
-                    y={Math.min(yTop, yBot)}
-                    width={step}
-                    height={Math.abs(yBot - yTop)}
-                    class="value-bucket-pin-highlight"
-                  />
-                {/if}
-                {#if keyboardFocused && keyboardBucket}
-                  {@const keyboardStep = xs.step()}
-                  {@const keyboardOuter = (xs.padding() * keyboardStep) / 2}
-                  {@const keyboardX = xs(keyboardBucket.key)}
-                  <Rect
-                    x={keyboardX != null ? keyboardX - keyboardOuter : 0}
-                    y={Math.min(yTop, yBot)}
-                    width={keyboardStep}
-                    height={Math.abs(yBot - yTop)}
-                    class="chart-keyboard-cursor-band"
-                  />
-                {/if}
                 {#each quantileMarks as m (m.key)}
                   {@const x0 = xs(buckets[m.bucketIndex].key) ?? 0}
                   {@const px = x0 + bw * m.fraction}
@@ -964,16 +997,17 @@
     stroke-width: 1;
   }
 
-  .histogram-bar--active .histogram-bar__fill {
-    fill: color-mix(
-      in oklab,
-      var(--histogram-bar-color) 85%,
-      var(--color-base-content)
-    );
+  .histogram-bar--active .histogram-bar__liner {
+    stroke-opacity: 0.72;
   }
 
-  .histogram-bar--active .histogram-bar__liner {
-    stroke-opacity: 0.75;
+  .histogram-bar--pinned .histogram-bar__liner {
+    stroke: color-mix(
+      in oklab,
+      var(--histogram-bar-color) 42%,
+      var(--color-base-content)
+    );
+    stroke-opacity: 0.88;
   }
 
   .metric-histogram-bar-chart__value-pin-legend

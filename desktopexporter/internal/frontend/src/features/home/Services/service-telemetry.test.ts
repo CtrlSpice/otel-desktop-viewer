@@ -34,16 +34,16 @@ const service: ServiceSummary = {
 
 it('combines typed service identity with the submitted search and preserves whole trace summaries and nanosecond bounds', async () => {
   const trace: TraceSummary = {
-    traceID: 'trace',
+    traceId: 'trace',
     hasRootSpan: true,
     rootSpan: { name: 'root', serviceName: 'upstream' },
     startTime: 1n,
     durationNs: 9n,
     spanCount: 10,
     errorCount: 2,
-    matchedSpans: ['matches', 'wrong-value'].map(spanID => ({
-      traceID: 'trace',
-      spanID,
+    matchedSpans: ['matches', 'wrong-value'].map(spanId => ({
+      traceId: 'trace',
+      spanId,
     })),
   }
   const search = vi

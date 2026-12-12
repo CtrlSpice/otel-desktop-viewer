@@ -292,8 +292,8 @@
 
   .waterfall-time-axis-header__th-span {
     padding-left: calc(
-      0.5rem + var(--tree-count-width) + var(--waterfall-gutter-col) +
-        var(--waterfall-gutter-tail) + 0.25rem
+      0.5rem + var(--waterfall-gutter-col) + var(--waterfall-gutter-tail) +
+        0.25rem
     );
   }
 

@@ -49,6 +49,7 @@
     stableColumns = [],
     constrainToViewport = false,
     selectable = false,
+    tableRole = 'grid',
   }: {
     columns: ResizableTableColumn[]
     storageKey: string
@@ -63,6 +64,7 @@
     constrainToViewport?: boolean
     /** Rows use selectableTableRow for pointer and keyboard selection. */
     selectable?: boolean
+    tableRole?: 'grid' | 'treegrid'
   } = $props()
   let viewportWidth = $state(0)
   let viewportHeight = $state(0)
@@ -290,7 +292,7 @@
     aria-label={`${caption} table viewport`}
   >
     <table
-      role={selectable ? 'grid' : undefined}
+      role={selectable ? tableRole : undefined}
       class="table resizable-table__table"
       style:width="{tableWidth}px"
       bind:offsetHeight={tableHeight}

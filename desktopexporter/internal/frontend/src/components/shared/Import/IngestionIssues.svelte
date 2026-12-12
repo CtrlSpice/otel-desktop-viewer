@@ -103,14 +103,14 @@
                 >
                   {#snippet value()}
                     <span class="issues-samples">
-                      {#each group.samples as sample (sample.traceID + sample.spanID)}
+                      {#each group.samples as sample (sample.traceId + sample.spanId)}
                         <a
                           class="issues-sample-link link text-sm"
-                          href={itemHref('traces', sample.traceID, {
-                            [SPAN_PARAM]: sample.spanID,
+                          href={itemHref('traces', sample.traceId, {
+                            [SPAN_PARAM]: sample.spanId,
                           })}
                         >
-                          <Identifier value={sample.spanID} />
+                          <Identifier value={sample.spanId} />
                         </a>
                       {/each}
                     </span>

@@ -4,6 +4,8 @@
   import SignalBadges from '@/components/shared/Cards/SignalBadges.svelte'
   import SignalDate from '@/components/shared/Cards/SignalDate.svelte'
   import ServiceDot from '@/components/shared/Visuals/ServiceDot.svelte'
+  import { LogIcon } from '@/icons'
+  import { floatingTooltip } from '@/components/shared/utils/floating-tooltip'
 
   type Props = {
     log: LogSummary
@@ -58,11 +60,16 @@
     >
       <ServiceDot service={log.serviceName ?? ''} />
       <span class="truncate">{displayTitle}</span>
-      {#if showLogBadge}<span class="shrink-0 text-sm text-secondary">
-          <span class="text-subtle" aria-hidden="true">{'· '}</span><span>
-            {activity && log.eventName ? 'Log event' : 'Log'}
-          </span>
-        </span>{/if}
+      {#if showLogBadge}
+        {@const badgeLabel = activity && log.eventName ? 'Log event' : 'Log'}
+        <span
+          class="inline-flex shrink-0 items-center text-muted"
+          use:floatingTooltip={badgeLabel}
+        >
+          <LogIcon width={14} height={14} aria-hidden="true" />
+          <span class="sr-only">{badgeLabel}</span>
+        </span>
+      {/if}
       {#if activity?.source}
         <span class="shrink-0 text-sm text-subtle" aria-hidden="true">·</span>
         <span

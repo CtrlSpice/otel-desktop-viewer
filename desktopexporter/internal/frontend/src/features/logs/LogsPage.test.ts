@@ -53,8 +53,8 @@ function makeLogData(body: string): LogData {
     logRef: 'log-1',
     timestamp: 1_700_000_000_000_000_000n,
     observedTimestamp: 1_700_000_000_000_000_000n,
-    traceID: null,
-    spanID: null,
+    traceId: null,
+    spanId: null,
     severityText: 'ERROR',
     severityNumber: 17,
     body: { kind: 'string', value: body },
@@ -288,7 +288,7 @@ describe('LogsPage direct selection outside the list range', () => {
     }
     expect(table).not.toHaveTextContent('resource.service.name')
     expect(log.resource.attributes[0]!.key).toBe('service.name')
-    expect(table.closest('details')).toBeNull()
+    expect(table.closest('details')?.open).toBe(true)
     expect(screen.queryByText('Resource', { selector: 'summary' })).toBeNull()
     expect(screen.queryByText('Scope', { selector: 'summary' })).toBeNull()
   })

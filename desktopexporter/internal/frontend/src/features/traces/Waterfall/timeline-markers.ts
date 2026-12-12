@@ -40,7 +40,7 @@ export type TimelineMarker = {
 }
 
 export type PartitionedTraceLogs = {
-  bySpanID: Map<string, TraceLogSummary[]>
+  bySpanId: Map<string, TraceLogSummary[]>
   unmatched: TraceLogSummary[]
 }
 
@@ -48,30 +48,30 @@ export function partitionTraceLogs(
   logs: readonly TraceLogSummary[],
   spans: readonly SpanNode[]
 ): PartitionedTraceLogs {
-  const spanIDs = new Set(spans.map(node => node.spanData.spanID))
-  const bySpanID = new Map<string, TraceLogSummary[]>()
+  const spanIds = new Set(spans.map(node => node.spanData.spanId))
+  const bySpanId = new Map<string, TraceLogSummary[]>()
   const unmatched: TraceLogSummary[] = []
   for (const log of logs) {
-    if (log.spanID === null || !spanIDs.has(log.spanID)) {
+    if (log.spanId === null || !spanIds.has(log.spanId)) {
       unmatched.push(log)
       continue
     }
-    const owned = bySpanID.get(log.spanID) ?? []
+    const owned = bySpanId.get(log.spanId) ?? []
     owned.push(log)
-    bySpanID.set(log.spanID, owned)
+    bySpanId.set(log.spanId, owned)
   }
-  return { bySpanID, unmatched }
+  return { bySpanId, unmatched }
 }
 
 export function recordsForSpan(
   span: SpanNode,
   logs: readonly TraceLogSummary[]
 ): TimelineRecord[] {
-  const spanID = span.spanData.spanID
+  const spanId = span.spanData.spanId
   const events: TimelineRecord[] = span.spanData.events.map(
     (event, eventIndex) => ({
       kind: 'event',
-      id: `event:${spanID}:${eventIndex}`,
+      id: `event:${spanId}:${eventIndex}`,
       timestamp: event.timestamp,
       eventIndex,
       event,

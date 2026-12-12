@@ -9,9 +9,9 @@ with matches as materialized (
 	limit ?
 )
 select cast(coalesce(to_json(list(json_object(
-	'traceID', trace_id_wire(trace_id),
-	'spanID', span_id_wire(span_id),
-	'parentSpanID', span_id_wire(parent_span_id),
+	'traceId', trace_id_wire(trace_id),
+	'spanId', span_id_wire(span_id),
+	'parentSpanId', span_id_wire(parent_span_id),
 	'service', service_name,
 	'name', name,
 	'startTime', start_time::varchar,

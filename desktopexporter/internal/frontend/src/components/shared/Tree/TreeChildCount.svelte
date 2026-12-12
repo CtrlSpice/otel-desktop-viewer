@@ -11,14 +11,15 @@
   aria-hidden="true"
   {title}
 >
-  [{count}]
+  {count}
 </span>
 
 <style lang="postcss">
   @reference "../../../app.css";
   .tree-child-count {
     @apply text-center font-normal tracking-normal whitespace-nowrap;
-    color: var(--color-subtle);
-    font-size: var(--text-sm);
+    color: var(--color-base-content);
+    font-size: 0.6875rem;
+    line-height: 1;
   }
 </style>

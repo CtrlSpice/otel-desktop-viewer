@@ -203,7 +203,7 @@ func TestSearchLogPageSortsSeverityNumerically(t *testing.T) {
 type traceLogSummaryJSON struct {
 	LogRef         string  `json:"logRef"`
 	Timestamp      string  `json:"timestamp"`
-	SpanID         *string `json:"spanID"`
+	SpanID         *string `json:"spanId"`
 	SeverityText   string  `json:"severityText"`
 	SeverityNumber int32   `json:"severityNumber"`
 	ServiceName    string  `json:"serviceName"`
@@ -315,12 +315,12 @@ func TestGetTraceLogSummariesPreservesTraceScopedRowsAndOrder(t *testing.T) {
 	require.NoError(t, json.Unmarshal(raw, &shape))
 	for _, entry := range shape {
 		require.Len(t, entry, 8)
-		for _, key := range []string{"logRef", "timestamp", "spanID", "severityText", "severityNumber", "serviceName", "eventName", "bodyPreview"} {
+		for _, key := range []string{"logRef", "timestamp", "spanId", "severityText", "severityNumber", "serviceName", "eventName", "bodyPreview"} {
 			require.Contains(t, entry, key)
 		}
 		require.NotContains(t, entry, "body")
 		require.NotContains(t, entry, "attributes")
-		require.NotContains(t, entry, "traceID")
+		require.NotContains(t, entry, "traceId")
 	}
 
 	empty, err := storetest.Read(s, func(db *sql.DB) (json.RawMessage, error) {
@@ -422,8 +422,8 @@ func TestLogScalarMembershipExecution(t *testing.T) {
 	}{
 		{"text IN", &search.FieldDefinition{Name: "severityText", SearchScope: "field"}, "IN", `["ERROR"]`, 1},
 		{"native integer NOT IN", &search.FieldDefinition{Name: "severityNumber", SearchScope: "field"}, "NOT IN", `["17"]`, 2},
-		{"wire ID IN", &search.FieldDefinition{Name: "traceID", SearchScope: "field"}, "IN", `["00000000-0000-0000-0000-000000000099"]`, 3},
-		{"malformed wire ID", &search.FieldDefinition{Name: "traceID", SearchScope: "field"}, "IN", `["not-a-trace"]`, 0},
+		{"wire ID IN", &search.FieldDefinition{Name: "traceId", SearchScope: "field"}, "IN", `["00000000-0000-0000-0000-000000000099"]`, 3},
+		{"malformed wire ID", &search.FieldDefinition{Name: "traceId", SearchScope: "field"}, "IN", `["not-a-trace"]`, 0},
 		{"hostile text remains data", &search.FieldDefinition{Name: "severityText", SearchScope: "field"}, "IN", `["ERROR') OR TRUE --"]`, 0},
 		{"string kind", &search.FieldDefinition{Name: "same.key", SearchScope: "attribute", AttributeScope: "log", Type: "string"}, "IN", `["42"]`, 1},
 		{"integer kind remains text-bound", &search.FieldDefinition{Name: "same.key", SearchScope: "attribute", AttributeScope: "log", Type: "int64"}, "IN", `["42"]`, 1},
@@ -439,6 +439,13 @@ func TestLogScalarMembershipExecution(t *testing.T) {
 		Name: "received.array", SearchScope: "attribute", AttributeScope: "log", Type: "array",
 	}, "IN", `["value"]`)
 	assert.ErrorIs(t, err, search.ErrInvalidQuery)
+
+	for _, legacyName := range []string{"traceID", "spanID", "trace_id", "span_id"} {
+		_, err := searchCount(&search.FieldDefinition{
+			Name: legacyName, SearchScope: "field",
+		}, "=", "0000000000000001")
+		assert.ErrorIs(t, err, logs.ErrInvalidLogQuery, "legacy field %q", legacyName)
+	}
 }
 
 func TestNativeArrayAndBodyPredicates(t *testing.T) {
@@ -716,6 +723,120 @@ func TestLogTimePredicateNullHandling(t *testing.T) {
 		bodies[i] = row.BodyPreview
 	}
 	assert.ElementsMatch(t, []string{"null-ts-in-window", "zero-ts-in-window", "in-window-null-obs"}, bodies)
+}
+
+func TestLogCatalogueAttributeAndServiceIdentityOperators(t *testing.T) {
+	t.Parallel()
+	s, ctx := storetest.New(t)
+	ld := plog.NewLogs()
+
+	addLog := func(svc, ns, eventName string, setup func(rl plog.ResourceLogs, lr plog.LogRecord)) {
+		rl := ld.ResourceLogs().AppendEmpty()
+		rl.Resource().Attributes().PutStr("service.name", svc)
+		if ns != "" {
+			rl.Resource().Attributes().PutStr("service.namespace", ns)
+		}
+		lr := rl.ScopeLogs().AppendEmpty().LogRecords().AppendEmpty()
+		lr.SetTimestamp(1000)
+		lr.SetEventName(eventName)
+		setup(rl, lr)
+	}
+
+	addLog("api", "prod", "log-a", func(rl plog.ResourceLogs, lr plog.LogRecord) {
+		rl.Resource().Attributes().PutStr("env", "prod")
+		lr.Attributes().PutStr("method", "GET")
+		lr.Attributes().PutDouble("score", -0.0)
+		lr.Attributes().PutBool("flag", true)
+		lr.Attributes().PutEmpty("nilval")
+		tags := lr.Attributes().PutEmptySlice("tags")
+		tags.AppendEmpty().SetStr("fast")
+		body := lr.Body().SetEmptyMap()
+		body.PutEmptySlice("items").AppendEmpty().SetEmptyMap().PutStr("code", "ok")
+	})
+	addLog("api", "staging", "log-b", func(rl plog.ResourceLogs, lr plog.LogRecord) {
+		lr.Attributes().PutStr("method", "POST")
+		lr.Attributes().PutDouble("score", 2.5)
+		lr.Attributes().PutBool("flag", false)
+		lr.Attributes().PutEmptySlice("tags").AppendEmpty().SetStr("slow")
+	})
+	addLog("worker", "", "log-c", func(rl plog.ResourceLogs, lr plog.LogRecord) {
+		rl.Resource().Attributes().PutStr("env", "dev")
+	})
+
+	require.NoError(t, s.WithConn(func(conn driver.Conn) error { return logs.Ingest(ctx, conn, ld) }))
+
+	var apiProdRef, apiStagingRef string
+	require.NoError(t, s.WithDBRead(func(db *sql.DB) error {
+		if err := db.QueryRowContext(ctx, `select ref from search_services where name='api' and namespace='prod'`).Scan(&apiProdRef); err != nil {
+			return err
+		}
+		return db.QueryRowContext(ctx, `select ref from search_services where name='api' and namespace='staging'`).Scan(&apiStagingRef)
+	}))
+
+	evalNames := func(q *search.QueryNode) []string {
+		t.Helper()
+		raw, err := storetest.Read(s, func(db *sql.DB) (json.RawMessage, error) {
+			return logs.Search(ctx, db, store.BoundedTimeRange(0, 5000), q)
+		})
+		require.NoError(t, err)
+		var out []struct {
+			EventName string `json:"eventName"`
+		}
+		require.NoError(t, json.Unmarshal(raw, &out))
+		names := make([]string, len(out))
+		for i, r := range out {
+			names[i] = r.EventName
+		}
+		return names
+	}
+
+	for _, tc := range []struct {
+		name string
+		q    search.QueryNode
+		want []string
+	}{
+		{"log attr =", search.QueryNode{Type: "condition", Query: &search.Query{Field: &search.FieldDefinition{Name: "method", SearchScope: "attribute", AttributeScope: "log", Type: "string"}, FieldOperator: "=", Value: "GET"}}, []string{"log-a"}},
+		{"log attr !=", search.QueryNode{Type: "condition", Query: &search.Query{Field: &search.FieldDefinition{Name: "method", SearchScope: "attribute", AttributeScope: "log", Type: "string"}, FieldOperator: "!=", Value: "GET"}}, []string{"log-b"}},
+		{"log attr NOT CONTAINS", search.QueryNode{Type: "condition", Query: &search.Query{Field: &search.FieldDefinition{Name: "method", SearchScope: "attribute", AttributeScope: "log", Type: "string"}, FieldOperator: "NOT CONTAINS", Value: "OS"}}, []string{"log-a"}},
+		{"log attr NOT IN", search.QueryNode{Type: "condition", Query: &search.Query{Field: &search.FieldDefinition{Name: "method", SearchScope: "attribute", AttributeScope: "log", Type: "string"}, FieldOperator: "NOT IN", Value: `["GET"]`}}, []string{"log-b"}},
+		{"log attr IS NULL", search.QueryNode{Type: "condition", Query: &search.Query{Field: &search.FieldDefinition{Name: "method", SearchScope: "attribute", AttributeScope: "log", Type: "string"}, FieldOperator: "IS NULL", Value: ""}}, []string{"log-c"}},
+		{"log attr IS NOT NULL", search.QueryNode{Type: "condition", Query: &search.Query{Field: &search.FieldDefinition{Name: "method", SearchScope: "attribute", AttributeScope: "log", Type: "string"}, FieldOperator: "IS NOT NULL", Value: ""}}, []string{"log-a", "log-b"}},
+		{"resource attr IS NULL", search.QueryNode{Type: "condition", Query: &search.Query{Field: &search.FieldDefinition{Name: "env", SearchScope: "attribute", AttributeScope: "resource", Type: "string"}, FieldOperator: "IS NULL", Value: ""}}, []string{"log-b"}},
+		{"double -0 equals 0", search.QueryNode{Type: "condition", Query: &search.Query{Field: &search.FieldDefinition{Name: "score", SearchScope: "attribute", AttributeScope: "log", Type: "float64"}, FieldOperator: "=", Value: "0"}}, []string{"log-a"}},
+		{"double < 1", search.QueryNode{Type: "condition", Query: &search.Query{Field: &search.FieldDefinition{Name: "score", SearchScope: "attribute", AttributeScope: "log", Type: "float64"}, FieldOperator: "<", Value: "1"}}, []string{"log-a"}},
+		{"empty attr =", search.QueryNode{Type: "condition", Query: &search.Query{Field: &search.FieldDefinition{Name: "nilval", SearchScope: "attribute", AttributeScope: "log", Type: "empty"}, FieldOperator: "=", Value: "null"}}, []string{"log-a"}},
+		{"array CONTAINS", search.QueryNode{Type: "condition", Query: &search.Query{Field: &search.FieldDefinition{Owner: "log", Path: []any{"attributes", "tags"}, Type: "string[]"}, FieldOperator: "CONTAINS", Value: "fast"}}, []string{"log-a"}},
+		{"nested log body path", search.QueryNode{Type: "condition", Query: &search.Query{Field: &search.FieldDefinition{Owner: "log", Path: []any{"body", "items", 0, "code"}, Type: "string"}, FieldOperator: "=", Value: "ok"}}, []string{"log-a"}},
+		{"untyped scalar =", search.QueryNode{Type: "condition", Query: &search.Query{Field: &search.FieldDefinition{Owner: "log", Path: []any{"attributes", "flag"}, Type: ""}, FieldOperator: "=", Value: "true"}}, []string{"log-a"}},
+		{"serviceIdentity =", search.QueryNode{Type: "condition", Query: &search.Query{Field: &search.FieldDefinition{Name: "serviceIdentity", SearchScope: "field"}, FieldOperator: "=", Value: apiProdRef}}, []string{"log-a"}},
+		{"serviceIdentity !=", search.QueryNode{Type: "condition", Query: &search.Query{Field: &search.FieldDefinition{Name: "serviceIdentity", SearchScope: "field"}, FieldOperator: "!=", Value: apiStagingRef}}, []string{"log-a", "log-c"}},
+		{"serviceIdentity REGEXP", search.QueryNode{Type: "condition", Query: &search.Query{Field: &search.FieldDefinition{Name: "serviceIdentity", SearchScope: "field"}, FieldOperator: "REGEXP", Value: apiProdRef[:16] + ".*"}}, []string{"log-a"}},
+		{"serviceIdentity NOT REGEXP", search.QueryNode{Type: "condition", Query: &search.Query{Field: &search.FieldDefinition{Name: "serviceIdentity", SearchScope: "field"}, FieldOperator: "NOT REGEXP", Value: apiStagingRef[:16] + ".*"}}, []string{"log-a", "log-c"}},
+		{"serviceIdentity REGEXP partial", search.QueryNode{Type: "condition", Query: &search.Query{Field: &search.FieldDefinition{Name: "serviceIdentity", SearchScope: "field"}, FieldOperator: "REGEXP", Value: apiProdRef[:16]}}, []string{}},
+		{"serviceIdentity NOT REGEXP partial", search.QueryNode{Type: "condition", Query: &search.Query{Field: &search.FieldDefinition{Name: "serviceIdentity", SearchScope: "field"}, FieldOperator: "NOT REGEXP", Value: apiProdRef[:16]}}, []string{"log-a", "log-b", "log-c"}},
+		{"resource.serviceIdentity REGEXP", search.QueryNode{Type: "condition", Query: &search.Query{Field: &search.FieldDefinition{Name: "resource.serviceIdentity", SearchScope: "field"}, FieldOperator: "REGEXP", Value: apiProdRef[:16] + ".*"}}, []string{"log-a"}},
+		{"resource.serviceIdentity NOT REGEXP", search.QueryNode{Type: "condition", Query: &search.Query{Field: &search.FieldDefinition{Name: "resource.serviceIdentity", SearchScope: "field"}, FieldOperator: "NOT REGEXP", Value: apiStagingRef[:16] + ".*"}}, []string{"log-a", "log-c"}},
+		{"serviceIdentity IS NULL", search.QueryNode{Type: "condition", Query: &search.Query{Field: &search.FieldDefinition{Name: "serviceIdentity", SearchScope: "field"}, FieldOperator: "IS NULL", Value: ""}}, []string{}},
+		{"serviceIdentity IS NOT NULL", search.QueryNode{Type: "condition", Query: &search.Query{Field: &search.FieldDefinition{Name: "serviceIdentity", SearchScope: "field"}, FieldOperator: "IS NOT NULL", Value: ""}}, []string{"log-a", "log-b", "log-c"}},
+		{
+			"AND preserves multi-word NOT CONTAINS negation",
+			search.QueryNode{
+				Type: "group",
+				Group: &search.QueryGroup{
+					LogicalOperator: "AND",
+					Children: []search.QueryNode{
+						{Type: "condition", Query: &search.Query{Field: &search.FieldDefinition{Name: "serviceIdentity", SearchScope: "field"}, FieldOperator: "=", Value: apiProdRef}},
+						{Type: "text", Query: &search.Query{FieldOperator: "NOT CONTAINS", Value: "alpha beta"}},
+					},
+				},
+			},
+			[]string{"log-a"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			require.ElementsMatch(t, tc.want, evalNames(&tc.q))
+		})
+	}
 }
 
 func TestSearchLogsRegexpUsesFullStringMatchOnAttributes(t *testing.T) {

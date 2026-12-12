@@ -66,14 +66,14 @@
   )
 </script>
 
-<div class="sticky-ancestor-row-shell" data-sticky-span={span.spanID}>
+<div class="sticky-ancestor-row-shell" data-sticky-span={span.spanId}>
   <button
     type="button"
     class="sticky-ancestor-row item-state"
     class:table-row--selected={selected}
     aria-label="Go to ancestor {span.name}, level {row.spanNode.depth + 1}"
     aria-current={selected ? 'true' : undefined}
-    title="Go to {span.name} · {span.spanID}"
+    title="Go to {span.name} · {span.spanId}"
     style:grid-template-columns={columns}
     onclick={onSelect}
   >

@@ -186,11 +186,11 @@ func detailScopeFields(value any) bool {
 func validateLogDetail(document map[string]any) error {
 	return checkDetailFields(document, map[string]func(any) bool{
 		"logRef": detailRef, "timestamp": detailUintText, "observedTimestamp": detailUintText,
-		"traceID": detailTraceID, "spanID": detailSpanID,
+		"traceId": detailTraceID, "spanId": detailSpanID,
 		"severityText": detailString, "severityNumber": detailIntNumber,
 		"body": detailValue, "flags": detailUintNumber, "eventName": detailString,
 		"droppedAttributesCount": detailUintNumber, "attributes": detailAttributes,
-		"resourceSchemaURL": detailString, "scopeSchemaURL": detailString,
+		"resourceSchemaUrl": detailString, "scopeSchemaUrl": detailString,
 		"resource": detailResourceFields, "scope": detailScopeFields,
 	})
 }
@@ -219,7 +219,7 @@ func detailNumberArms(value any) bool {
 
 func detailExemplar(value any) bool {
 	return detailNumberArms(value) && checkDetailFields(value, map[string]func(any) bool{
-		"timestamp": detailUintText, "traceID": detailTraceID, "spanID": detailSpanID,
+		"timestamp": detailUintText, "traceId": detailTraceID, "spanId": detailSpanID,
 		"filteredAttributes": detailAttributes,
 	}) == nil
 }

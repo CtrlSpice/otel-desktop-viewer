@@ -60,7 +60,7 @@ func parseLogPageParams(raw json.RawMessage) (*logPageParams, error) {
 	var columns []logs.Column
 	if len(values) > 7 && values[7] != nil {
 		list, ok := values[7].([]any)
-		if !ok {
+		if !ok || len(list) > maxRequestColumns {
 			return nil, jsonrpc2.ErrInvalidParams
 		}
 		for _, value := range list {

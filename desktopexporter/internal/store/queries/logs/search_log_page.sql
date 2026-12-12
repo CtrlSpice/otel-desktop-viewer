@@ -1,13 +1,17 @@
 {{if .CTEs}}{{.CTEs}},{{else}}with{{end}}
-filtered as (
-    select l.* {{.From}}
-    where {{.Where}}
-    order by {{.Order}}{{.Limit}}
+filtered as materialized (
+    select l.id, l.timestamp, l.observed_timestamp, l.severity_number, l.service_name, l.event_name{{if .BodySort}}, l.body{{end}} {{.From}}
+    where {{.Where}}{{if .Limit}}
+    order by {{.Order}}{{.Limit}}{{end}}
 ),
-page as (
-    select l.* from filtered l
+page_ids as (
+    select l.id from filtered l
     order by {{.Order}}
     limit ? offset ?
+),
+page as (
+    select l.* from page_ids p
+    join logs l on l.id = p.id
 ){{if .Columns}}, page_columns as (
     select l.*, [{{.NativeColumns}}] as column_values from page l
 ){{end}}{{if arrow}}

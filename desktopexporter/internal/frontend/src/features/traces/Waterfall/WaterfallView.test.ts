@@ -147,7 +147,7 @@ const ALL_IDS = ['a', 'b', 'c', 'd', 'e', 'f']
 function renderTree(overrides: Record<string, unknown> = {}) {
   return renderWithContexts(WaterfallView, {
     spans: deepTree(),
-    selectedSpanID: null,
+    selectedSpanId: null,
     onSelectSpan: vi.fn(),
     onSelectTimelineRecord: vi.fn(),
     ...overrides,
@@ -261,26 +261,26 @@ describe('WaterfallView error navigation', () => {
     expect(onSelectSpan).toHaveBeenLastCalledWith('error-1')
 
     await view.rerender({
-      componentProps: { spans, selectedSpanID: 'error-1', onSelectSpan },
+      componentProps: { spans, selectedSpanId: 'error-1', onSelectSpan },
     })
     expect(badge).toHaveTextContent(/^\[1\/2 err\]$/)
     buttonByLabel('Next error').click()
     expect(onSelectSpan).toHaveBeenLastCalledWith('error-2')
 
     await view.rerender({
-      componentProps: { spans, selectedSpanID: 'error-2', onSelectSpan },
+      componentProps: { spans, selectedSpanId: 'error-2', onSelectSpan },
     })
     expect(badge).toHaveTextContent(/^\[2\/2 err\]$/)
     buttonByLabel('Previous error').click()
     expect(onSelectSpan).toHaveBeenLastCalledWith('error-1')
 
     await view.rerender({
-      componentProps: { spans, selectedSpanID: 'error-1', onSelectSpan },
+      componentProps: { spans, selectedSpanId: 'error-1', onSelectSpan },
     })
     expect(badge).toHaveTextContent(/^\[1\/2 err\]$/)
-    for (const selectedSpanID of ['healthy-middle', 'exception-only', null]) {
+    for (const selectedSpanId of ['healthy-middle', 'exception-only', null]) {
       await view.rerender({
-        componentProps: { spans, selectedSpanID, onSelectSpan },
+        componentProps: { spans, selectedSpanId, onSelectSpan },
       })
       expect(badge).toHaveTextContent(/^\[2 err\]$/)
     }
@@ -291,7 +291,7 @@ describe('WaterfallView error navigation', () => {
     const onSelectSpan = vi.fn()
     const view = renderTree({
       spans,
-      selectedSpanID: 'healthy-middle',
+      selectedSpanId: 'healthy-middle',
       onSelectSpan,
     })
     await tick()
@@ -304,7 +304,7 @@ describe('WaterfallView error navigation', () => {
 
     onSelectSpan.mockClear()
     await view.rerender({
-      componentProps: { spans, selectedSpanID: null, onSelectSpan },
+      componentProps: { spans, selectedSpanId: null, onSelectSpan },
     })
     expect(buttonByLabel('Previous error')).toBeDisabled()
     buttonByLabel('Next error').click()
@@ -316,7 +316,7 @@ describe('WaterfallView error navigation', () => {
     const onSelectSpan = vi.fn()
     const view = renderTree({
       spans,
-      selectedSpanID: 'error-1',
+      selectedSpanId: 'error-1',
       onSelectSpan,
     })
     await tick()
@@ -327,7 +327,7 @@ describe('WaterfallView error navigation', () => {
     expect(onSelectSpan).not.toHaveBeenCalled()
 
     await view.rerender({
-      componentProps: { spans, selectedSpanID: 'error-2', onSelectSpan },
+      componentProps: { spans, selectedSpanId: 'error-2', onSelectSpan },
     })
     const next = buttonByLabel('Next error')
     expect(next).toBeDisabled()
@@ -341,7 +341,7 @@ describe('WaterfallView error navigation', () => {
     await view.rerender({
       componentProps: {
         spans: healthySpans,
-        selectedSpanID: null,
+        selectedSpanId: null,
         onSelectSpan,
       },
     })
@@ -358,7 +358,7 @@ describe('WaterfallView error navigation', () => {
     const onSelectSpan = vi.fn()
     renderTree({
       spans,
-      selectedSpanID: 'error-1',
+      selectedSpanId: 'error-1',
       onSelectSpan,
     })
     await tick()
@@ -377,7 +377,7 @@ describe('WaterfallView error navigation', () => {
     const onSelectSpan = vi.fn()
     const view = renderTree({
       spans,
-      selectedSpanID: 'b',
+      selectedSpanId: 'b',
       onSelectSpan,
     })
     await tick()
@@ -388,7 +388,7 @@ describe('WaterfallView error navigation', () => {
     expect(onSelectSpan).toHaveBeenCalledWith('f')
 
     await view.rerender({
-      componentProps: { spans, selectedSpanID: 'f', onSelectSpan },
+      componentProps: { spans, selectedSpanId: 'f', onSelectSpan },
     })
     await waitFor(() => expect(scrollMock).toHaveBeenCalled())
     expect(rowIDs()).toEqual(['a', 'b', 'c'])
@@ -401,7 +401,7 @@ describe('WaterfallView scroll to top', () => {
   it('scrolls without changing selection or collapsed branches and retains keyboard focus', async () => {
     resetCollapseStoreForTests()
     const onSelectSpan = vi.fn()
-    const view = renderTree({ selectedSpanID: 'b', onSelectSpan })
+    const view = renderTree({ selectedSpanId: 'b', onSelectSpan })
     await tick()
     await collapseRow('c')
     const visible = rowIDs()
@@ -461,7 +461,7 @@ describe('WaterfallView collapse ownership', () => {
     await rerender({
       componentProps: {
         spans: deepTree(),
-        selectedSpanID: null,
+        selectedSpanId: null,
         onSelectSpan: vi.fn(),
       },
     })
@@ -486,7 +486,7 @@ describe('WaterfallView collapse ownership', () => {
   // The rule the reveal must obey: if the reader closed the branch, the
   // selection living inside it is not a reason to open it again.
   it('does not reopen a collapsed branch that contains the selection', async () => {
-    const { rerender } = renderTree({ selectedSpanID: 'f' })
+    const { rerender } = renderTree({ selectedSpanId: 'f' })
     await waitFor(() => {
       expect(document.querySelector('tr[data-span-id="f"]')).toBeInTheDocument()
     })
@@ -497,7 +497,7 @@ describe('WaterfallView collapse ownership', () => {
     await rerender({
       componentProps: {
         spans: deepTree(),
-        selectedSpanID: 'f',
+        selectedSpanId: 'f',
         onSelectSpan: vi.fn(),
       },
     })
@@ -516,7 +516,7 @@ describe('WaterfallView collapse ownership', () => {
     await rerender({
       componentProps: {
         spans: deepTree(),
-        selectedSpanID: 'f',
+        selectedSpanId: 'f',
         onSelectSpan: vi.fn(),
       },
     })
@@ -581,12 +581,12 @@ describe('WaterfallView collapse ownership', () => {
     // and unrelated branches fold away.
     const searched = deepTree().map(n => ({
       ...n,
-      matched: n.spanData.spanID === 'c',
+      matched: n.spanData.spanId === 'c',
     }))
     await rerender({
       componentProps: {
         spans: searched,
-        selectedSpanID: null,
+        selectedSpanId: null,
         searchActive: true,
         onSelectSpan: vi.fn(),
       },
@@ -604,7 +604,7 @@ describe('WaterfallView collapse ownership', () => {
     await rerender({
       componentProps: {
         spans: deepTree(),
-        selectedSpanID: null,
+        selectedSpanId: null,
         searchActive: false,
         onSelectSpan: vi.fn(),
       },
@@ -636,7 +636,7 @@ describe('WaterfallView collapse ownership', () => {
     await rerender({
       componentProps: {
         spans: deepTree(),
-        selectedSpanID: 'f',
+        selectedSpanId: 'f',
         onSelectSpan: vi.fn(),
       },
     })
@@ -681,13 +681,13 @@ describe('WaterfallView error navigation, vim brackets', () => {
     expect(onSelectSpan).toHaveBeenLastCalledWith('error-1')
 
     await view.rerender({
-      componentProps: { spans, selectedSpanID: 'error-1', onSelectSpan },
+      componentProps: { spans, selectedSpanId: 'error-1', onSelectSpan },
     })
     press(']')
     expect(onSelectSpan).toHaveBeenLastCalledWith('error-2')
 
     await view.rerender({
-      componentProps: { spans, selectedSpanID: 'error-2', onSelectSpan },
+      componentProps: { spans, selectedSpanId: 'error-2', onSelectSpan },
     })
     press('[')
     expect(onSelectSpan).toHaveBeenLastCalledWith('error-1')
@@ -696,7 +696,7 @@ describe('WaterfallView error navigation, vim brackets', () => {
   it('refuses to wrap at either end, like the chevrons', async () => {
     const spans = navigationSpans()
     const onSelectSpan = vi.fn()
-    renderTree({ spans, onSelectSpan, selectedSpanID: 'error-2' })
+    renderTree({ spans, onSelectSpan, selectedSpanId: 'error-2' })
     await tick()
 
     press(']')
@@ -727,11 +727,11 @@ describe('WaterfallView subtree focus', () => {
       spanNode('other', null, 0),
     ]
     const onSelectSpan = (
-      selectedSpanID: string,
-      focusedSpanID?: string | null
+      selectedSpanId: string,
+      focusedSpanId?: string | null
     ) => {
       void view.rerender({
-        componentProps: { spans, selectedSpanID, focusedSpanID, onSelectSpan },
+        componentProps: { spans, selectedSpanId, focusedSpanId, onSelectSpan },
       })
     }
     const view = renderTree({ spans, onSelectSpan })
@@ -799,7 +799,7 @@ describe('WaterfallView subtree focus', () => {
       screen.getByRole('button', { name: 'Focus on c subtree' })
     )
     await view.rerender({
-      componentProps: { spans, selectedSpanID: 'other', onSelectSpan: vi.fn() },
+      componentProps: { spans, selectedSpanId: 'other', onSelectSpan: vi.fn() },
     })
     await waitFor(() => expect(rowIDs()).toEqual(original))
   })
@@ -903,7 +903,7 @@ describe('WaterfallView row keyboard navigation', () => {
   })
 
   it('enters through the selected span when it is visible', async () => {
-    renderTree({ selectedSpanID: 'c' })
+    renderTree({ selectedSpanId: 'c' })
     await tick()
 
     expect(spanRow('a')).toHaveAttribute('tabindex', '-1')
@@ -932,34 +932,34 @@ describe('WaterfallView row keyboard navigation', () => {
   })
 
   it('leaves selected trace-ID text available to native copy shortcuts', async () => {
-    const traceID = '0123456789abcdef0123456789abcdef'
+    const traceId = '0123456789abcdef0123456789abcdef'
     const onSelectSpan = vi.fn()
     const spans = deepTree()
-    spans[0]!.spanData.traceID = traceID
-    spans[0]!.spanData.name = traceID
-    renderTree({ spans, selectedSpanID: 'a', onSelectSpan })
+    spans[0]!.spanData.traceId = traceId
+    spans[0]!.spanData.name = traceId
+    renderTree({ spans, selectedSpanId: 'a', onSelectSpan })
     await tick()
 
     const first = spanRow('a')
     first.focus()
-    const traceIDText = first.querySelector<HTMLElement>(
+    const traceIdText = first.querySelector<HTMLElement>(
       '.waterfall-row__title .table-value-cell__inspect'
     )
-    expect(traceIDText).toHaveTextContent(traceID)
+    expect(traceIdText).toHaveTextContent(traceId)
     const selection = window.getSelection()!
     const range = document.createRange()
-    range.selectNodeContents(traceIDText!)
+    range.selectNodeContents(traceIdText!)
     selection.removeAllRanges()
     selection.addRange(range)
 
-    expect(selection.toString()).toBe(traceID)
+    expect(selection.toString()).toBe(traceId)
     for (const [key, modifiers] of [
       ['c', { metaKey: true }],
       ['c', { ctrlKey: true }],
     ] as const) {
-      const event = keydown(traceIDText!, key, modifiers)
+      const event = keydown(traceIdText!, key, modifiers)
       expect(event.defaultPrevented).toBe(false)
-      expect(selection.toString()).toBe(traceID)
+      expect(selection.toString()).toBe(traceId)
       expect(first).toHaveFocus()
     }
     expect(onSelectSpan).not.toHaveBeenCalled()
@@ -1073,7 +1073,7 @@ describe('WaterfallView column separators', () => {
   it('nudges through the shared cascade and persists each keyboard change', async () => {
     localStorage.setItem(
       'waterfall-column-widths',
-      JSON.stringify({ span: 200, [SERVICE_COLUMN_ID]: 100, timeline: 500 })
+      JSON.stringify({ span: 300, [SERVICE_COLUMN_ID]: 100, timeline: 400 })
     )
     renderTree()
     await tick()
@@ -1102,8 +1102,8 @@ describe('WaterfallView column separators', () => {
   })
 
   it.each([
-    { span: 200, service: 200, timeline: 400 },
-    { span: 200, service: 300, [SERVICE_COLUMN_ID]: 200, timeline: 400 },
+    { span: 240, service: 200, timeline: 360 },
+    { span: 240, service: 300, [SERVICE_COLUMN_ID]: 200, timeline: 360 },
   ])(
     'preserves upgraded service widths without overriding newer widths: %j',
     async stored => {
@@ -1112,14 +1112,14 @@ describe('WaterfallView column separators', () => {
       renderTree()
       await tick()
 
-      expect(Number.parseFloat(separators()[0]!.style.left)).toBe(200)
-      expect(Number.parseFloat(separators()[1]!.style.left)).toBe(400)
+      expect(Number.parseFloat(separators()[0]!.style.left)).toBe(240)
+      expect(Number.parseFloat(separators()[1]!.style.left)).toBe(440)
       press(separators()[0]!, 'ArrowRight')
       await tick()
       expect(readPersistedColumnWidths()).toEqual({
-        span: 216,
+        span: 256,
         [SERVICE_COLUMN_ID]: 184,
-        timeline: 400,
+        timeline: 360,
       })
     }
   )
@@ -1173,8 +1173,8 @@ describe('WaterfallView column separators', () => {
     expect(() => renderTree()).not.toThrow()
     await tick()
 
-    expect(Number.parseFloat(separators()[0]!.style.left)).toBe(140)
-    expect(Number.parseFloat(separators()[1]!.style.left)).toBe(240)
+    expect(Number.parseFloat(separators()[0]!.style.left)).toBe(228)
+    expect(Number.parseFloat(separators()[1]!.style.left)).toBe(328)
   })
 
   it('rejects extreme finite widths before layout arithmetic overflows', async () => {
@@ -1217,7 +1217,7 @@ describe('WaterfallView column separators', () => {
 describe('WaterfallView virtual row identity', () => {
   it('keeps focus on the same span when rows reorder', async () => {
     const spans = navigationSpans()
-    const view = renderTree({ spans, selectedSpanID: 'error-1' })
+    const view = renderTree({ spans, selectedSpanId: 'error-1' })
     await tick()
 
     const focused = document.querySelector<HTMLElement>(
@@ -1228,7 +1228,7 @@ describe('WaterfallView virtual row identity', () => {
     await view.rerender({
       componentProps: {
         spans: [...spans].reverse(),
-        selectedSpanID: 'error-1',
+        selectedSpanId: 'error-1',
         onSelectSpan: vi.fn(),
       },
     })

@@ -1,5 +1,5 @@
 <script lang="ts">
-  import type { Snippet } from 'svelte'
+  import { untrack, type Snippet } from 'svelte'
   import type { AttributeValue } from '@/types/api-types'
   import ExpandableValue from './ExpandableValue.svelte'
   import Identifier from '../Identifier.svelte'
@@ -14,8 +14,17 @@
     valuePresentationKey,
   } from '@/state/value-presentation.svelte'
   import { HugeiconsIcon } from '@hugeicons/svelte'
-  import { UnfoldLessIcon, UnfoldMoreIcon } from '@hugeicons/core-free-icons'
-  import { attributeValueCopy, structuredValueText } from './detail-value'
+  import {
+    HelpCircleIcon,
+    UnfoldLessIcon,
+    UnfoldMoreIcon,
+  } from '@hugeicons/core-free-icons'
+  import { floatingTooltip } from '../utils/floating-tooltip'
+  import {
+    attributeValueCopy,
+    hasFoldableJsonChildren,
+    structuredValueText,
+  } from './detail-value'
 
   let {
     fieldName,
@@ -33,10 +42,12 @@
     timestampLabel,
     qualifier,
     origin,
+    labelTooltip,
     multiline = false,
     hidden = false,
     nested = false,
     showType = true,
+    clampStructured = false,
     defectLabel,
     colspan = 1,
     identifier = false,
@@ -61,10 +72,12 @@
     /** Subtle source context shown as `field · qualifier · type`. */
     qualifier?: string
     origin?: string
+    labelTooltip?: string
     multiline?: boolean
     hidden?: boolean
     nested?: boolean
     showType?: boolean
+    clampStructured?: boolean
     defectLabel?: string
     colspan?: number
     identifier?: boolean
@@ -123,6 +136,56 @@
   const showShell = $derived(
     shellText !== undefined && valuePresentation.isShell(presentationKey)
   )
+
+  const canFoldStructured = $derived(
+    (nativeContainer !== undefined || structuredText !== undefined) &&
+      !showShell &&
+      hasFoldableJsonChildren(nativeContainer ?? typedValue, structuredText)
+  )
+
+  const structuredContentID = $props.id()
+  const structuredResetKey = $derived(
+    sourceKey ?? typedValue ?? jsonText ?? fieldValue
+  )
+  let structuredExpanded = $state(false)
+  let structuredClipped = $state(false)
+  let structuredWrapEl = $state<HTMLElement | null>(null)
+
+  $effect(() => {
+    void structuredResetKey
+    structuredExpanded = false
+  })
+
+  $effect(() => {
+    void structuredResetKey
+    const active =
+      clampStructured &&
+      !showShell &&
+      (nativeContainer !== undefined || structuredText !== undefined)
+    if (!active) {
+      structuredClipped = false
+      return
+    }
+    const node = structuredWrapEl
+    if (!node) return
+    const measure = () => {
+      if (untrack(() => structuredExpanded)) return
+      structuredClipped = node.scrollHeight > 84
+    }
+    measure()
+    const ro = new ResizeObserver(measure)
+    ro.observe(node)
+    const mutations = new MutationObserver(measure)
+    mutations.observe(node, {
+      childList: true,
+      subtree: true,
+      characterData: true,
+    })
+    return () => {
+      ro.disconnect()
+      mutations.disconnect()
+    }
+  })
 </script>
 
 {#snippet header()}
@@ -143,8 +206,18 @@
         >
           {origin}
         </span>{/if}
+      {#if labelTooltip}
+        <button
+          type="button"
+          class="detail-property__help"
+          aria-label={`Explain ${fieldName}`}
+          use:floatingTooltip={labelTooltip}
+        >
+          <HugeiconsIcon icon={HelpCircleIcon} size={12} strokeWidth={1.6} />
+        </button>
+      {/if}
     </div>
-    {#if (nativeContainer || structuredText !== undefined) && !showShell}
+    {#if canFoldStructured}
       <div
         class="detail-property__folding"
         role="group"
@@ -169,7 +242,10 @@
           class="header-icon-button tooltip tooltip-left"
           aria-label={`Expand all ${fieldName} JSON`}
           data-tip="Expand all"
-          onclick={() => editor?.expandAll()}
+          onclick={() => {
+            if (clampStructured) structuredExpanded = true
+            editor?.expandAll()
+          }}
         >
           <HugeiconsIcon
             icon={UnfoldMoreIcon}
@@ -187,6 +263,19 @@
       contextual
     />
   </div>
+{/snippet}
+
+{#snippet structuredBody()}
+  {#if nativeContainer}
+    <NativeValue value={nativeContainer} label={fieldName} bind:this={editor} />
+  {:else if structuredText !== undefined}
+    <JsonEditor
+      text={structuredText}
+      label={`JSON value of ${fieldName}`}
+      defaultOpenDepth={1}
+      bind:this={editor}
+    />
+  {/if}
 {/snippet}
 
 {#if !hidden}
@@ -212,19 +301,34 @@
           {/if}
           {#if showShell && shellText !== undefined}
             <ShellValue text={shellText} label={fieldName} />
-          {:else if nativeContainer}
-            <NativeValue
-              value={nativeContainer}
-              label={fieldName}
-              bind:this={editor}
-            />
-          {:else if structuredText !== undefined}
-            <JsonEditor
-              text={structuredText}
-              label={`JSON value of ${fieldName}`}
-              defaultOpenDepth={1}
-              bind:this={editor}
-            />
+          {:else if nativeContainer || structuredText !== undefined}
+            {#if clampStructured}
+              <div class="detail-pair">
+                <div
+                  id={structuredContentID}
+                  bind:this={structuredWrapEl}
+                  class:detail-property__structured--clamped={!structuredExpanded &&
+                    structuredClipped}
+                >
+                  {@render structuredBody()}
+                </div>
+                {#if structuredClipped}
+                  <div class="detail-pair__disclosure">
+                    <button
+                      type="button"
+                      class="detail-pair__toggle"
+                      onclick={() => (structuredExpanded = !structuredExpanded)}
+                      aria-controls={structuredContentID}
+                      aria-expanded={structuredExpanded}
+                    >
+                      {structuredExpanded ? 'Show less' : 'Show more'}
+                    </button>
+                  </div>
+                {/if}
+              </div>
+            {:else}
+              {@render structuredBody()}
+            {/if}
           {:else}
             <ExpandableValue
               value={fieldValue}
@@ -300,12 +404,34 @@
   .detail-property__folding {
     @apply ml-auto flex shrink-0 self-start gap-1;
   }
+  .detail-property__folding > :global(.header-icon-button) {
+    @apply size-5;
+  }
   .detail-property__folding + :global(.value-copy) {
-    margin-left: 0;
+    margin-left: -0.25rem;
+  }
+  @media (hover: hover) and (pointer: fine) {
+    .detail-property__folding {
+      opacity: 0;
+    }
+    .detail-property__card:hover .detail-property__folding,
+    .detail-property__card:focus-within .detail-property__folding {
+      opacity: 1;
+    }
   }
   .detail-property__heading {
     min-width: 0;
     overflow-wrap: anywhere;
+  }
+  .detail-property__help {
+    @apply ml-1 inline-flex size-3.5 cursor-help items-center justify-center rounded-full align-middle transition-colors;
+    color: var(--color-subtle);
+    opacity: 0.72;
+  }
+  .detail-property__help:hover,
+  .detail-property__help:focus-visible {
+    color: var(--color-base-content);
+    opacity: 1;
   }
   .detail-property__key {
     @apply min-w-0 font-sans text-xs;
@@ -352,5 +478,29 @@
     @apply min-w-0 font-sans text-xs;
     color: var(--color-base-content);
     overflow-wrap: anywhere;
+  }
+
+  .detail-pair {
+    @apply flex min-w-0 flex-col items-stretch gap-0.5;
+  }
+
+  .detail-property__structured--clamped {
+    max-height: 4.25rem;
+    overflow: hidden;
+  }
+
+  .detail-pair__disclosure {
+    @apply flex items-baseline gap-1;
+    white-space: normal;
+    color: var(--color-subtle);
+  }
+
+  .detail-pair__toggle {
+    @apply shrink-0 cursor-pointer text-xs underline decoration-dotted underline-offset-2;
+    color: var(--color-subtle);
+  }
+
+  .detail-pair__toggle:hover {
+    @apply text-base-content;
   }
 </style>

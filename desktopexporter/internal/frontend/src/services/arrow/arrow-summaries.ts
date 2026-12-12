@@ -51,8 +51,8 @@ function attributeKind(
 
 export function traceSummary(frame: ArrowFrame, row: number): TraceSummary {
   return cachedView({
-    get traceID() {
-      return frame.cell('traceID', row).text()
+    get traceId() {
+      return frame.cell('traceId', row).text()
     },
     get hasRootSpan() {
       return frame.cell('hasRootSpan', row).boolean()
@@ -111,11 +111,11 @@ export function traceSummary(frame: ArrowFrame, row: number): TraceSummary {
       if (cell.isNull) return undefined
       return rowViews(new ArrowFrame(cell.list()), (matches, i) =>
         cachedView({
-          get traceID() {
-            return matches.cell('traceID', i).text()
+          get traceId() {
+            return matches.cell('traceId', i).text()
           },
-          get spanID() {
-            return matches.cell('spanID', i).text()
+          get spanId() {
+            return matches.cell('spanId', i).text()
           },
         })
       )
@@ -157,14 +157,14 @@ export function traceLogSummary(
   row: number
 ): TraceLogSummary {
   // SAFETY: Copying every LogSummary property descriptor supplies all summary
-  // fields; the target supplies the required eventName and nullable spanID.
+  // fields; the target supplies the required eventName and nullable spanId.
   return Object.defineProperties(
     cachedView({
       get eventName() {
         return text(frame, row, 'eventName')
       },
-      get spanID() {
-        return nullableText(frame, row, 'spanID')
+      get spanId() {
+        return nullableText(frame, row, 'spanId')
       },
     }),
     Object.getOwnPropertyDescriptors(logSummary(frame, row))
@@ -216,11 +216,11 @@ export function logData(frame: ArrowFrame, row: number): LogData {
     get observedTimestamp() {
       return frame.cell('observedTimestamp', row).integer()
     },
-    get traceID() {
-      return nullableText(frame, row, 'traceID')
+    get traceId() {
+      return nullableText(frame, row, 'traceId')
     },
-    get spanID() {
-      return nullableText(frame, row, 'spanID')
+    get spanId() {
+      return nullableText(frame, row, 'spanId')
     },
     get severityText() {
       return text(frame, row, 'severityText')
@@ -245,10 +245,10 @@ export function logData(frame: ArrowFrame, row: number): LogData {
     },
     resource: resourceData(resource, 0),
     scope: scopeData(scope, 0),
-    get resourceSchemaURL() {
+    get resourceSchemaUrl() {
       return text(resource, 0, 'schemaUrl')
     },
-    get scopeSchemaURL() {
+    get scopeSchemaUrl() {
       return text(scope, 0, 'schemaUrl')
     },
   })

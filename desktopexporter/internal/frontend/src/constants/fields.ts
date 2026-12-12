@@ -91,7 +91,7 @@ export function getStaticFieldsForSearch(
 // Span/Trace fields
 export const SPAN_FIELDS: FieldDefinition[] = withScalarMembership('span', [
   {
-    name: 'traceID',
+    name: 'traceId',
     type: 'string',
     operators: [OPERATORS.EQUALS, OPERATORS.NOT_EQUALS],
     description: 'Unique identifier for the trace',
@@ -103,13 +103,13 @@ export const SPAN_FIELDS: FieldDefinition[] = withScalarMembership('span', [
     description: 'W3C trace state',
   },
   {
-    name: 'spanID',
+    name: 'spanId',
     type: 'string',
     operators: [OPERATORS.EQUALS, OPERATORS.NOT_EQUALS],
     description: 'Unique identifier for the span',
   },
   {
-    name: 'parentSpanID',
+    name: 'parentSpanId',
     type: 'string',
     operators: [OPERATORS.EQUALS, OPERATORS.NOT_EQUALS],
     description: 'ID of the parent span',
@@ -302,13 +302,13 @@ export const SPAN_FIELDS: FieldDefinition[] = withScalarMembership('span', [
     description: 'W3C trace flags for the linked context',
   },
   {
-    name: 'link.traceID',
+    name: 'link.traceId',
     type: 'string',
     operators: [OPERATORS.EQUALS, OPERATORS.NOT_EQUALS],
     description: 'Trace ID of linked spans',
   },
   {
-    name: 'link.spanID',
+    name: 'link.spanId',
     type: 'string',
     operators: [OPERATORS.EQUALS, OPERATORS.NOT_EQUALS],
     description: 'Span ID of linked spans',
@@ -366,13 +366,13 @@ export const LOG_FIELDS: FieldDefinition[] = withScalarMembership('log', [
     description: 'Timestamp when the log was observed in nanoseconds',
   },
   {
-    name: 'traceID',
+    name: 'traceId',
     type: 'string',
     operators: [OPERATORS.EQUALS, OPERATORS.NOT_EQUALS],
     description: 'Trace ID associated with this log',
   },
   {
-    name: 'spanID',
+    name: 'spanId',
     type: 'string',
     operators: [OPERATORS.EQUALS, OPERATORS.NOT_EQUALS],
     description: 'Span ID associated with this log',

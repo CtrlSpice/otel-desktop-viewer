@@ -8,8 +8,8 @@ import { renderWithContexts, setTestUrl } from '@/test/render-helpers'
 
 function makeLink(overrides: Partial<LinkData> = {}): LinkData {
   return {
-    traceID: 'linked-trace',
-    spanID: 'linked-span',
+    traceId: 'linked-trace',
+    spanId: 'linked-span',
     traceState: '',
     attributes: [],
     droppedAttributesCount: 0,
@@ -79,7 +79,7 @@ describe('LinksPanel trace correlation', () => {
     renderWithContexts(LinksPanel, {
       links: [
         makeLink({
-          traceID: null,
+          traceId: null,
           summary: {
             target: null,
           },
@@ -148,7 +148,7 @@ describe('LinksPanel trace correlation', () => {
 
   it('keeps an invalid link without inventing zero IDs or navigation', () => {
     renderWithContexts(LinksPanel, {
-      links: [makeLink({ traceID: null, spanID: null })],
+      links: [makeLink({ traceId: null, spanId: null })],
     })
 
     expect(screen.getByText('Invalid link target')).toBeInTheDocument()
@@ -161,7 +161,7 @@ describe('LinksPanel trace correlation', () => {
 
   it('links only the trace when the linked span ID is missing', async () => {
     renderWithContexts(LinksPanel, {
-      links: [makeLink({ spanID: null })],
+      links: [makeLink({ spanId: null })],
     })
 
     await userEvent.click(screen.getByRole('button', { expanded: false }))
@@ -174,7 +174,7 @@ describe('LinksPanel trace correlation', () => {
 
   it('opens link cards independently without navigating from their summaries', async () => {
     renderWithContexts(LinksPanel, {
-      links: [makeLink(), makeLink({ traceID: 'another-trace' })],
+      links: [makeLink(), makeLink({ traceId: 'another-trace' })],
     })
     const cards = screen.getAllByRole('button', { expanded: false })
     await userEvent.click(cards[0]!)
@@ -191,8 +191,8 @@ describe('LinksPanel trace correlation', () => {
     const user = userEvent.setup()
     const copy = vi.spyOn(navigator.clipboard, 'writeText').mockResolvedValue()
     const link = makeLink({
-      traceID: 'A'.repeat(32),
-      spanID: 'B'.repeat(16),
+      traceId: 'A'.repeat(32),
+      spanId: 'B'.repeat(16),
       traceState: 'vendor=recorded',
       summary: { target: null },
     })
@@ -201,10 +201,10 @@ describe('LinksPanel trace correlation', () => {
     expect(card).toHaveTextContent('(unavailable)')
     await user.click(card)
     await user.click(screen.getByRole('button', { name: 'Copy spanId' }))
-    expect(copy).toHaveBeenCalledWith(link.spanID)
-    expect(screen.getByRole('link', { name: link.spanID! })).toHaveAttribute(
+    expect(copy).toHaveBeenCalledWith(link.spanId)
+    expect(screen.getByRole('link', { name: link.spanId! })).toHaveAttribute(
       'href',
-      `/traces/${link.traceID}?start=0&end=1&span=${link.spanID}`
+      `/traces/${link.traceId}?start=0&end=1&span=${link.spanId}`
     )
     await view.rerender({
       componentProps: {
@@ -222,7 +222,7 @@ describe('LinksPanel trace correlation', () => {
     expect(card).toHaveTextContent('Arrived target (worker)')
     expect(screen.queryByText('(unavailable)')).toBeNull()
     expect(screen.getByText('vendor=recorded')).toBeVisible()
-    expect(screen.getByRole('link', { name: link.spanID! })).toBeVisible()
+    expect(screen.getByRole('link', { name: link.spanId! })).toBeVisible()
     copy.mockRestore()
   })
 })

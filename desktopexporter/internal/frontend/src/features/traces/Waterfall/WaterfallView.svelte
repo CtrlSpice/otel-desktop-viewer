@@ -45,7 +45,7 @@
     buildStructuralMaps,
     spanSubtree,
   } from './waterfall-tree'
-  import { ancestorIdsOf, keyboardAnchorSpanID } from './waterfall-reveal'
+  import { ancestorIdsOf, keyboardAnchorSpanId } from './waterfall-reveal'
   import {
     collapsedForTrace,
     setCollapsedForTrace,
@@ -62,11 +62,11 @@
   const GRID_PAGE_STEP = 8
 
   /** Walk ancestors via the parent map; true if any ancestor is in the collapsed set. */
-  // Iterative with a visited set, because parentSpanID is reported data, not
+  // Iterative with a visited set, because parentSpanId is reported data, not
   // verified structure: a salvaged trace (see cyclePoint) can make two spans
-  // each other's ancestor, and this runs for every span on every render --
-  // the recursive version overflowed the stack the moment a cycle trace
-  // loaded, before any interaction at all.
+  // each other's ancestor, and this runs for every span on every render. The
+  // recursive version overflowed the stack the moment a cycle trace loaded,
+  // before any interaction at all.
   function hasCollapsedAncestor(
     id: string,
     parentOf: Map<string, string | null>,
@@ -83,16 +83,16 @@
   }
 
   function rowVisibilityMap(
-    spans: readonly { spanData: { spanID: string } }[],
-    parentBySpanID: Map<string, string | null>,
+    spans: readonly { spanData: { spanId: string } }[],
+    parentBySpanId: Map<string, string | null>,
     collapsedParents: ReadonlySet<string>
   ): Map<string, boolean> {
     return new Map(
       spans.map(n => [
-        n.spanData.spanID,
+        n.spanData.spanId,
         !hasCollapsedAncestor(
-          n.spanData.spanID,
-          parentBySpanID,
+          n.spanData.spanId,
+          parentBySpanId,
           collapsedParents
         ),
       ])
@@ -102,27 +102,27 @@
   type Props = {
     spans: SpanNode[]
     /** Retained trace identity, including when no spans can be placed in the view. */
-    traceID?: string
+    traceId?: string
     logs?: TraceLogSummary[]
     columnCatalogue?: TraceColumnOption[]
     onColumnsChange?: (columns: WaterfallColumn[]) => void
-    focusedSpanID?: string | null
-    selectedSpanID: string | null
+    focusedSpanId?: string | null
+    selectedSpanId: string | null
     searchActive?: boolean
-    onSelectSpan: (spanID: string, focus?: string | null) => void
-    onInspectColumn?: (spanID: string, column: WaterfallColumn) => void
-    onSelectTimelineRecord: (spanID: string, record: TimelineRecord) => void
+    onSelectSpan: (spanId: string, focus?: string | null) => void
+    onInspectColumn?: (spanId: string, column: WaterfallColumn) => void
+    onSelectTimelineRecord: (spanId: string, record: TimelineRecord) => void
     footer?: Snippet
   }
 
   let {
     spans: traceSpans,
-    traceID: providedTraceID,
+    traceId: providedTraceId,
     logs = [],
     columnCatalogue,
     onColumnsChange,
-    selectedSpanID,
-    focusedSpanID,
+    selectedSpanId,
+    focusedSpanId,
     searchActive = false,
     onSelectSpan,
     onInspectColumn,
@@ -130,19 +130,19 @@
     footer,
   }: Props = $props()
 
-  let traceID = $derived(
-    providedTraceID ?? traceSpans[0]?.spanData.traceID ?? ''
+  let traceId = $derived(
+    providedTraceId ?? traceSpans[0]?.spanData.traceId ?? ''
   )
   let subtree = $derived(
-    focusedSpanID ? spanSubtree(traceSpans, focusedSpanID) : null
+    focusedSpanId ? spanSubtree(traceSpans, focusedSpanId) : null
   )
   let spans = $derived(subtree?.spans ?? traceSpans)
   let collapseKey = $derived(
-    subtree ? `${traceID}/${subtree.root.spanData.spanID}` : traceID
+    subtree ? `${traceId}/${subtree.root.spanData.spanId}` : traceId
   )
 
   async function focusSubtree(id: string | null) {
-    const selected = id ?? selectedSpanID ?? subtree?.root.spanData.spanID
+    const selected = id ?? selectedSpanId ?? subtree?.root.spanData.spanId
     if (selected) {
       onSelectSpan(selected, id)
       await tick()
@@ -158,20 +158,12 @@
       spans,
       bounds,
       themeSignal.value,
-      logPartition.bySpanID,
-      subtree?.root.spanData.spanID
+      logPartition.bySpanId,
+      subtree?.root.spanData.spanId
     )
   )
-  let rowIndexBySpanID = $derived(
-    new Map(rows.map((row, index) => [row.spanNode.spanData.spanID, index + 1]))
-  )
-  const countDigits = $derived(
-    String(
-      rows.reduce(
-        (maximum, row) => Math.max(maximum, row.tree.childrenCount),
-        1
-      )
-    ).length
+  let rowIndexBySpanId = $derived(
+    new Map(rows.map((row, index) => [row.spanNode.spanData.spanId, index + 1]))
   )
 
   let headerName = $derived.by(() => {
@@ -191,39 +183,39 @@
   )
   let headerErrorCount = $derived(errorSpans.length)
   let selectedErrorIndex = $derived(
-    errorSpans.findIndex(node => node.spanData.spanID === selectedSpanID)
+    errorSpans.findIndex(node => node.spanData.spanId === selectedSpanId)
   )
 
   let selectedSpanIndex = $derived(
-    selectedSpanID === null
+    selectedSpanId === null
       ? -1
-      : spans.findIndex(node => node.spanData.spanID === selectedSpanID)
+      : spans.findIndex(node => node.spanData.spanId === selectedSpanId)
   )
 
-  let previousErrorSpanID = $derived.by(() => {
+  let previousErrorSpanId = $derived.by(() => {
     if (selectedSpanIndex < 0) return null
     return (
       spans
         .slice(0, selectedSpanIndex)
         .findLast(node => node.spanData.statusCodeValue === 2)?.spanData
-        .spanID ?? null
+        .spanId ?? null
     )
   })
 
-  let nextErrorSpanID = $derived.by(() => {
+  let nextErrorSpanId = $derived.by(() => {
     const startIndex = selectedSpanIndex < 0 ? 0 : selectedSpanIndex + 1
     return (
       spans.slice(startIndex).find(node => node.spanData.statusCodeValue === 2)
-        ?.spanData.spanID ?? null
+        ?.spanData.spanId ?? null
     )
   })
 
   function selectPreviousError() {
-    if (previousErrorSpanID) onSelectSpan(previousErrorSpanID)
+    if (previousErrorSpanId) onSelectSpan(previousErrorSpanId)
   }
 
   function selectNextError() {
-    if (nextErrorSpanID) onSelectSpan(nextErrorSpanID)
+    if (nextErrorSpanId) onSelectSpan(nextErrorSpanId)
   }
 
   import {
@@ -238,13 +230,21 @@
   import type { DragHandle } from '@/components/shared/utils/drag'
   import { resizeRowHover } from '@/components/shared/Tables/resize-row-hover'
 
+  let maxTreeDepth = $derived(
+    Math.min(
+      10,
+      rows.reduce((max, row) => Math.max(max, row.spanNode.depth), 0)
+    )
+  )
+  let spanMinWidth = $derived(Math.max(140, (maxTreeDepth + 1) * 22 + 96))
+
   let selectedColumns = $state(loadColumns())
   let availableColumns = $derived(
     columnOptions(spans, selectedColumns, columnCatalogue)
   )
   $effect(() => onColumnsChange?.(selectedColumns))
   let wfCols = $derived([
-    flex('span', 140, 2),
+    flex('span', spanMinWidth, 2),
     ...selectedColumns.map(column =>
       flex(columnID(column), columnMinimumWidth(column), 1)
     ),
@@ -264,7 +264,8 @@
     stored: ColumnWidths,
     specs = wfCols
   ): ColumnWidths {
-    const width = Math.max(576, containerPx)
+    const minSpecsWidth = specs.reduce((sum, spec) => sum + spec.min, 0)
+    const width = Math.max(576, containerPx, minSpecsWidth)
     const widths = {
       ...Object.fromEntries(specs.map(column => [column.id, column.min])),
       ...stored,
@@ -435,7 +436,12 @@
       scrollContainerW = w
       queueStickyUpdate()
       if (activeResizeCol === null) {
-        colWidths = fitWidths(wfCols, colWidths, Math.max(576, w))
+        const minSpecsWidth = wfCols.reduce((sum, spec) => sum + spec.min, 0)
+        colWidths = fitWidths(
+          wfCols,
+          colWidths,
+          Math.max(576, w, minSpecsWidth)
+        )
       }
     })
     ro.observe(container)
@@ -487,14 +493,14 @@
   const timeAxis = $derived(waterfallTimeAxis(bounds.duration, targetTickCount))
 
   let matchedIDs = $derived(
-    new Set(spans.filter(n => n.matched).map(n => n.spanData.spanID))
+    new Set(spans.filter(n => n.matched).map(n => n.spanData.spanId))
   )
 
-  // Structural, not parentSpanID-based: collapse, visibility and reveal all
+  // Structural, not parentSpanId-based: collapse, visibility and reveal all
   // operate on the tree as rendered, so orphans and salvaged cycle entries at
   // depth 0 behave as roots instead of being hidden by their own "children".
   let structuralMaps = $derived(buildStructuralMaps(spans))
-  let parentBySpanID = $derived(structuralMaps.parentBySpanID)
+  let parentBySpanId = $derived(structuralMaps.parentBySpanId)
 
   function computeAncestorsOfMatched(
     matched: Set<string>,
@@ -512,7 +518,7 @@
   }
 
   let ancestorsOfMatched = $derived(
-    computeAncestorsOfMatched(matchedIDs, parentBySpanID)
+    computeAncestorsOfMatched(matchedIDs, parentBySpanId)
   )
 
   /**
@@ -528,7 +534,7 @@
           spans,
           matchedIDs,
           ancestorsOfMatched,
-          childrenBySpanID
+          childrenBySpanId
         )
       : null
   )
@@ -549,29 +555,29 @@
     return out
   })
 
-  let rowVisibilityBySpanID = $derived(
-    rowVisibilityMap(spans, parentBySpanID, effectiveCollapsed)
+  let rowVisibilityBySpanId = $derived(
+    rowVisibilityMap(spans, parentBySpanId, effectiveCollapsed)
   )
 
-  async function toggleCollapse(spanID: string) {
+  async function toggleCollapse(spanId: string) {
     if (searchCollapsedParents) {
       const next = new Map(searchOverrides)
-      next.set(spanID, !effectiveCollapsed.has(spanID))
+      next.set(spanId, !effectiveCollapsed.has(spanId))
       searchOverrides = next
     } else {
       const next = new Set(userCollapsed)
-      if (!next.delete(spanID)) next.add(spanID)
+      if (!next.delete(spanId)) next.add(spanId)
       setCollapsedForTrace(collapseKey, next)
     }
     await clampScroll()
   }
 
   /** Every parent that has children, for collapse-all. */
-  let collapsibleSpanIDs = $derived.by(() => {
+  let collapsibleSpanIds = $derived.by(() => {
     const out: string[] = []
     for (const node of spans) {
-      const id = node.spanData.spanID
-      if ((childrenBySpanID.get(id)?.length ?? 0) > 0) out.push(id)
+      const id = node.spanData.spanId
+      if ((childrenBySpanId.get(id)?.length ?? 0) > 0) out.push(id)
     }
     return out
   })
@@ -580,27 +586,27 @@
   function setAll(collapsed: boolean) {
     if (searchCollapsedParents) {
       const next = new Map<string, boolean>()
-      for (const id of collapsibleSpanIDs) next.set(id, collapsed)
+      for (const id of collapsibleSpanIds) next.set(id, collapsed)
       searchOverrides = next
     } else {
       setCollapsedForTrace(
         collapseKey,
-        collapsed ? new Set(collapsibleSpanIDs) : new Set()
+        collapsed ? new Set(collapsibleSpanIds) : new Set()
       )
     }
     void clampScroll()
   }
 
-  let childrenBySpanID = $derived(structuralMaps.childrenBySpanID)
+  let childrenBySpanId = $derived(structuralMaps.childrenBySpanId)
 
   let visibleRows = $derived.by(() =>
     rows.filter(
-      row => rowVisibilityBySpanID.get(row.spanNode.spanData.spanID) ?? true
+      row => rowVisibilityBySpanId.get(row.spanNode.spanData.spanId) ?? true
     )
   )
 
-  let rowBySpanID = $derived.by(
-    () => new Map(rows.map(row => [row.spanNode.spanData.spanID, row]))
+  let rowBySpanId = $derived.by(
+    () => new Map(rows.map(row => [row.spanNode.spanData.spanId, row]))
   )
 
   const stickyTree = $derived(
@@ -632,7 +638,7 @@
       gridHostEl?.contains(active) &&
       !stickyAncestors(stickyTree, viewport.scrollTop, height, maxHeight).some(
         ancestor =>
-          visibleRows[ancestor.index]?.spanNode.spanData.spanID ===
+          visibleRows[ancestor.index]?.spanNode.spanData.spanId ===
           active.dataset.stickySpan
       )
     ) {
@@ -680,10 +686,10 @@
   }
 
   let keyboardAnchorID = $derived(
-    keyboardAnchorSpanID(
-      selectedSpanID,
-      visibleRows.map(row => row.spanNode.spanData.spanID),
-      parentBySpanID
+    keyboardAnchorSpanId(
+      selectedSpanId,
+      visibleRows.map(row => row.spanNode.spanData.spanId),
+      parentBySpanId
     )
   )
 
@@ -724,18 +730,18 @@
     })
   }
 
-  function visibleRowIndex(spanID: string): number {
-    return visibleRows.findIndex(row => row.spanNode.spanData.spanID === spanID)
+  function visibleRowIndex(spanId: string): number {
+    return visibleRows.findIndex(row => row.spanNode.spanData.spanId === spanId)
   }
 
   // Preserve collapsed branches; scroll hidden selections to a visible ancestor.
   async function revealAndScrollToSpan(
-    spanID: string,
+    spanId: string,
     smoothScroll = false
   ): Promise<void> {
-    let idx = visibleRowIndex(spanID)
+    let idx = visibleRowIndex(spanId)
     if (idx < 0) {
-      for (const aid of ancestorIdsOf(spanID, parentBySpanID)) {
+      for (const aid of ancestorIdsOf(spanId, parentBySpanId)) {
         idx = visibleRowIndex(aid)
         if (idx >= 0) break
       }
@@ -753,11 +759,11 @@
       '.waterfall-vlist-viewport'
     )
     const row = viewport?.querySelector<HTMLElement>(
-      `tr[data-span-id="${escapeForSelector(spanID)}"]`
+      `tr[data-span-id="${escapeForSelector(spanId)}"]`
     )
     if (viewport && row) {
       const padding = Math.min(
-        ancestorIdsOf(spanID, parentBySpanID).length * stickyRowHeight,
+        ancestorIdsOf(spanId, parentBySpanId).length * stickyRowHeight,
         stickyMaxHeight
       )
       const top =
@@ -769,7 +775,7 @@
   }
 
   $effect(() => {
-    const id = selectedSpanID
+    const id = selectedSpanId
     if (!vlistRef || !id) return
     if (id === lastScrolledSelection) return
     lastScrolledSelection = id
@@ -777,7 +783,7 @@
   })
 
   $effect(() => {
-    if (!selectedSpanID) lastScrolledSelection = null
+    if (!selectedSpanId) lastScrolledSelection = null
   })
 
   let gridHostEl = $state<HTMLDivElement | null>(null)
@@ -809,11 +815,11 @@
     })
   })
 
-  async function focusRowTr(spanID: string) {
+  async function focusRowTr(spanId: string) {
     await tick()
     await activeScroll
     await tick()
-    const safe = escapeForSelector(spanID)
+    const safe = escapeForSelector(spanId)
     scrollContainerEl
       ?.querySelector<HTMLTableRowElement>(`tr[data-span-id="${safe}"]`)
       ?.focus()
@@ -830,7 +836,7 @@
   function navigateVisibleRow(nextIdx: number) {
     const row = visibleRows[nextIdx]
     if (!row) return
-    const id = row.spanNode.spanData.spanID
+    const id = row.spanNode.spanData.spanId
     onSelectSpan(id)
     void focusRowTr(id)
   }
@@ -838,7 +844,7 @@
   function handleTreeKeys(e: KeyboardEvent, currentID: string | null): boolean {
     if (!currentID) return false
 
-    const row = rowBySpanID.get(currentID)
+    const row = rowBySpanId.get(currentID)
     const hasChildren = (row?.tree.childrenCount ?? 0) > 0
 
     if (e.key === 'ArrowRight' || e.key === 'l') {
@@ -853,7 +859,7 @@
       if (hasChildren && !effectiveCollapsed.has(currentID)) {
         toggleCollapse(currentID)
       } else {
-        const parentID = parentBySpanID.get(currentID) ?? null
+        const parentID = parentBySpanId.get(currentID) ?? null
         if (parentID) {
           onSelectSpan(parentID)
           void focusRowTr(parentID)
@@ -883,10 +889,10 @@
         ?.closest<HTMLTableRowElement>('tr[data-span-id]')
         ?.getAttribute('data-span-id') ?? null
 
-    if (handleTreeKeys(e, focusedID ?? selectedSpanID)) return
+    if (handleTreeKeys(e, focusedID ?? selectedSpanId)) return
 
     if (e.key === 'Enter' || e.key === ' ') {
-      const id = focusedID ?? selectedSpanID
+      const id = focusedID ?? selectedSpanId
       if (id) {
         e.preventDefault()
         onSelectSpan(id)
@@ -900,7 +906,7 @@
     // Same anchor as the badge (the selection), same nearest-directional
     // behaviour, same refusal to wrap.
     if (e.key === '[' || e.key === ']') {
-      const id = e.key === ']' ? nextErrorSpanID : previousErrorSpanID
+      const id = e.key === ']' ? nextErrorSpanId : previousErrorSpanId
       if (id) {
         e.preventDefault()
         onSelectSpan(id)
@@ -917,8 +923,8 @@
     const currentIdx =
       focusedID != null
         ? visibleRowIndex(focusedID)
-        : selectedSpanID
-          ? visibleRowIndex(selectedSpanID)
+        : selectedSpanId
+          ? visibleRowIndex(selectedSpanId)
           : -1
 
     if (currentIdx < 0) {
@@ -945,7 +951,6 @@
 <div
   class="waterfall-view"
   data-unmatched-log-count={logPartition.unmatched.length}
-  style:--tree-count-width={`max(var(--waterfall-gutter-col), calc(${countDigits + 2}ch + 0.5rem))`}
 >
   {#snippet subtreeBreadcrumb()}
     {#if subtree}
@@ -972,8 +977,8 @@
         <ErrorNavigationBadge
           count={headerErrorCount}
           index={selectedErrorIndex >= 0 ? selectedErrorIndex + 1 : null}
-          previous={previousErrorSpanID !== null}
-          next={nextErrorSpanID !== null}
+          previous={previousErrorSpanId !== null}
+          next={nextErrorSpanId !== null}
           onPrevious={selectPreviousError}
           onNext={selectNextError}
         />
@@ -989,7 +994,7 @@
           type="button"
           class="btn btn-xs chart-header-control tooltip tooltip-left"
           onclick={() => setAll(true)}
-          disabled={collapsibleSpanIDs.length === 0}
+          disabled={collapsibleSpanIds.length === 0}
           aria-label="Collapse all spans"
           data-tip="Collapse all spans"
         >
@@ -1005,7 +1010,7 @@
           type="button"
           class="btn btn-xs chart-header-control tooltip tooltip-left"
           onclick={() => setAll(false)}
-          disabled={collapsibleSpanIDs.length === 0}
+          disabled={collapsibleSpanIds.length === 0}
           aria-label="Expand all spans"
           data-tip="Expand all spans"
         >
@@ -1023,8 +1028,8 @@
         selected={selectedColumns}
         onchange={setColumns}
       />
-      {#key traceID}
-        <ExportButton signal="trace" id={traceID} />
+      {#key traceId}
+        <ExportButton signal="trace" id={traceId} />
       {/key}
     {/snippet}
   </PaneHeader>
@@ -1089,13 +1094,13 @@
               style:--sticky-row-height="{stickyRowHeight}px"
             >
               <ol>
-                {#each pinnedAncestors as ancestor (visibleRows[ancestor.index].spanNode.spanData.spanID)}
+                {#each pinnedAncestors as ancestor (visibleRows[ancestor.index].spanNode.spanData.spanId)}
                   {@const row = visibleRows[ancestor.index]}
-                  {@const sid = row.spanNode.spanData.spanID}
+                  {@const sid = row.spanNode.spanData.spanId}
                   <li>
                     <StickyAncestorRow
                       {row}
-                      selected={sid === selectedSpanID}
+                      selected={sid === selectedSpanId}
                       {spanColWidth}
                       {optionalColumns}
                       {timeAxis}
@@ -1117,7 +1122,7 @@
             items={visibleRows}
             defaultEstimatedItemHeight={WATERFALL_ROW_HEIGHT_PX}
             bufferSize={12}
-            itemKey={row => row.spanNode.spanData.spanID}
+            itemKey={row => row.spanNode.spanData.spanId}
             containerClass="waterfall-vlist"
             viewportClass="waterfall-vlist-viewport"
             viewportLabel="Span waterfall rows"
@@ -1125,24 +1130,24 @@
             onRangeChange={queueStickyUpdate}
           >
             {#snippet renderItem(row, index)}
-              {@const sid = row.spanNode.spanData.spanID}
+              {@const sid = row.spanNode.spanData.spanId}
               <WaterfallRow
                 {row}
-                selected={sid === selectedSpanID}
+                selected={sid === selectedSpanId}
                 tabbable={sid === keyboardAnchorID}
                 visible={true}
                 subtreeCollapsed={effectiveCollapsed.has(sid)}
-                rowIndex={rowIndexBySpanID.get(sid) ?? index + 1}
+                rowIndex={rowIndexBySpanId.get(sid) ?? index + 1}
                 matched={searchActive && matchedIDs.has(sid)}
                 matchBefore={searchActive &&
                   !!visibleRows[index - 1] &&
                   matchedIDs.has(
-                    visibleRows[index - 1]!.spanNode.spanData.spanID
+                    visibleRows[index - 1]!.spanNode.spanData.spanId
                   )}
                 matchAfter={searchActive &&
                   !!visibleRows[index + 1] &&
                   matchedIDs.has(
-                    visibleRows[index + 1]!.spanNode.spanData.spanID
+                    visibleRows[index + 1]!.spanNode.spanData.spanId
                   )}
                 {spanColWidth}
                 {optionalColumns}

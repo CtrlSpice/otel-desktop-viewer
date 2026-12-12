@@ -1,4 +1,4 @@
-🦆 Run one read-only DuckDB query against the existing viewer process. Results use aligned columns by default; --json emits the JSON result.
+🦆 Run one read-only DuckDB query against the existing viewer process. Timestamps are ubigint nanoseconds (use epoch_ns(timestamptz '...')::ubigint), and VARIANT columns like attributes or log bodies decode with otel_value_text(col). Results use aligned columns by default, or pass --json for JSON.
 
 USAGE
   otel-desktop-viewer query <sql> [flags]
@@ -6,8 +6,8 @@ USAGE
 EXAMPLES
   otel-desktop-viewer query 'show tables'
   otel-desktop-viewer query 'describe spans'
-  otel-desktop-viewer query 'select service_name, count(*) from spans group by service_name' --limit 50
-  otel-desktop-viewer query 'select count(*) from logs' --json
+  otel-desktop-viewer query "select service_name, count(*) from spans where start_time >= epoch_ns(timestamptz '2026-10-02T08:00:00Z')::ubigint group by service_name" --limit 50
+  otel-desktop-viewer query "select otel_value_text(body) from logs where otel_value_text(attributes['http.method']) = 'GET'" --json
 
 FLAGS
       --endpoint string   Running viewer HTTP endpoint (default "http://localhost:8000")

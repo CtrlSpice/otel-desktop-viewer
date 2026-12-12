@@ -153,6 +153,7 @@ func logResultsSQL(timeRange timerange.TimeRange, criteria any, options search.R
 		Where:         whereClause,
 		Order:         orderBy,
 		Limit:         limitClause,
+		BodySort:      options.Sort != nil && options.Sort.Field == "body",
 		Columns:       page != nil && len(page.Columns) > 0,
 		NativeColumns: nativeColumns,
 	})
@@ -239,8 +240,6 @@ var logColumns = map[string]struct{}{
 	"id":                       {},
 	"timestamp":                {},
 	"observed_timestamp":       {},
-	"trace_id":                 {},
-	"span_id":                  {},
 	"severity_text":            {},
 	"severity_number":          {},
 	"body":                     {},
@@ -260,23 +259,30 @@ func logFieldMapper() search.FieldMapper {
 
 func mapLogFieldExpression(field *search.FieldDefinition) (search.ResolvedExpression, error) {
 	if field.Name == "serviceIdentity" || field.Name == "resource.serviceIdentity" {
-		return search.Text(discovery.ServiceIdentity("l.resource")), nil
+		tmpl, target, nullExpr, notNullExpr := discovery.ServiceIdentityExpr("l.resource.id")
+		return search.ResolvedExpression{
+			SQL:               target,
+			PredicateTemplate: tmpl,
+			NullSQL:           nullExpr,
+			NotNullSQL:        notNullExpr,
+			OperandMode:       search.TextOperand,
+		}, nil
 	}
 	name := field.Name
 	if name == "" {
 		return search.ResolvedExpression{}, fmt.Errorf("empty field name: %w", ErrInvalidLogQuery)
 	}
 	switch name {
-	case "traceID", "traceId":
+	case "traceId":
 		// Compare in wire form (dash-less 32-hex) like the global mapper:
 		// a raw uuid-column comparison errors on malformed input and LIKE
 		// operators would match against the dashed internal form. Values
 		// are dash-stripped and lowercased by the search package.
 		return search.WireID("replace(l.trace_id::varchar, '-', '')"), nil
-	case "spanID", "spanId":
+	case "spanId":
 		// Span IDs are served as 16-char hex (OTLP wire form), which does
 		// NOT cast to uuid. Convert the column to wire form instead, same
-		// as the trace-search spanID branch, so pasted IDs compare as
+		// as the trace-search spanId branch, so pasted IDs compare as
 		// strings and typos match nothing rather than erroring.
 		return search.WireID("span_id_wire(l.span_id)"), nil
 	case "severityText":
@@ -322,6 +328,7 @@ type searchLogSummariesParams struct {
 	Where         string
 	Order         string
 	Limit         string
+	BodySort      bool
 	Columns       bool
 	NativeColumns string
 }

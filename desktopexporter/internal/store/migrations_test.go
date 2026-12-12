@@ -9,16 +9,25 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
+	"unicode/utf8"
 
+	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/logs"
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/metrics"
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/queries"
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/schema"
+	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/search"
+	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/searchindex"
+	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/spans"
+	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/sqlfunctions"
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/stats"
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/timerange"
 	"github.com/stretchr/testify/require"
 	"go.opentelemetry.io/collector/pdata/pcommon"
+	"go.opentelemetry.io/collector/pdata/plog"
 	"go.opentelemetry.io/collector/pdata/pmetric"
+	"go.opentelemetry.io/collector/pdata/ptrace"
 	"go.uber.org/zap"
 )
 
@@ -32,9 +41,9 @@ func fixtureMigrations(t *testing.T) ([]schema.Migration, int) {
 	v2 := schema.Version + 2
 	chain := append([]schema.Migration{}, shipped...)
 	chain = append(chain,
-		schema.Migration{Version: v1, Name: "030_copy.sql", SQL: `create table migration_samples as
+		schema.Migration{Version: v1, Name: "031_copy.sql", SQL: `create table migration_samples as
 			select span_id, name, attributes from spans`},
-		schema.Migration{Version: v2, Name: "031_label.sql", SQL: `alter table migration_samples rename name to label;
+		schema.Migration{Version: v2, Name: "032_label.sql", SQL: `alter table migration_samples rename name to label;
 			update migration_samples set label = upper(label);
 			create index migration_samples_label on migration_samples(label)`},
 	)
@@ -77,6 +86,57 @@ func telemetrySnapshot(t *testing.T, db *sql.DB) []string {
 	return snapshots
 }
 
+func rewindCatalogueAndTokenIndexToV29(t *testing.T, db *sql.DB) {
+	t.Helper()
+	_, err := db.Exec(`
+		drop table if exists search_token_postings;
+		drop table if exists search_tokens;
+		drop sequence if exists search_token_ids;
+	`)
+	require.NoError(t, err)
+}
+
+func rewindEvalStepsToV29(t *testing.T, db *sql.DB) {
+	t.Helper()
+	_, err := db.Exec(`
+		drop view if exists eval_steps;
+		drop view if exists eval_grades;
+		drop view if exists eval_results;
+		drop view if exists eval_cases;
+		drop view if exists eval_experiments;
+		drop table if exists eval_notes;
+		drop table if exists eval_tags;
+		drop table if exists eval_step_payloads;
+		drop table if exists eval_step_rows;
+
+		alter table eval_records add column steps struct(
+			id uuid,
+			result_id uuid,
+			case_id uuid,
+			source_step_id varchar,
+			ordinal ubigint,
+			kind varchar,
+			name varchar,
+			status varchar,
+			error_message varchar,
+			input variant,
+			output variant,
+			observed_timestamp ubigint,
+			start_time ubigint,
+			end_time ubigint,
+			duration ubigint,
+			input_tokens ubigint,
+			output_tokens ubigint,
+			total_tokens ubigint,
+			cost double,
+			cost_currency varchar,
+			trace_id uuid,
+			span_id ubigint,
+			extras variant
+		)[] not null default [];
+	`)
+	require.NoError(t, err)
+}
 func rewindMetricsToV28(t *testing.T, db *sql.DB) {
 	t.Helper()
 	_, err := db.Exec(`
@@ -181,16 +241,18 @@ func TestMigration028UpgradesBaselineStore(t *testing.T) {
 			 'resource:66666666-6666-6666-6666-666666666666', 'scope:55555555-5555-5555-5555-555555555555', 'fp-user-log');
 		insert into search_services values ('svc-user-otlp', 'checkout-api', '', 'string', 'string', 'checkout-api', '');
 		insert into search_service_resources values ('66666666-6666-6666-6666-666666666666'::uuid, 'svc-user-otlp');
-		insert into search_paths (identity, owner, path, kind, key, key_text, attribute_scope, is_attribute)
-			values ('user-log-path', 'log', '["body"]'::json, 'string', 'body', '', 'log', false);
-		insert into search_values (identity, kind, value)
-			values ('user-log-val', 'string', 'user-otlp-token');
+		insert into search_paths (identity, owner, path, kind, key, key_text, attribute_scope, is_attribute) values
+			('user-log-path', 'log', '["body"]'::json, 'string', 'body', '', 'log', false),
+			('user-log-attr-path', 'log', '["attributes","env"]'::json, 'string', 'env', 'env', 'log', true);
+		insert into search_values (identity, kind, value) values
+			('user-log-val', 'string', 'user-otlp-token'),
+			('user-log-attr-val', 'string', 'prod-env-token');
 		insert into search_postings (owner_id, path_id, value_id)
 			select o.id, p.id, v.id
 			from search_owners o, search_paths p, search_values v
 			where o.ref = 'log:log:77777777-7777-7777-7777-777777777777'
-			  and p.identity = 'user-log-path'
-			  and v.identity = 'user-log-val';
+			  and ((p.identity = 'user-log-path' and v.identity = 'user-log-val')
+			    or (p.identity = 'user-log-attr-path' and v.identity = 'user-log-attr-val'));
 	`)
 	require.NoError(t, err)
 	before := telemetrySnapshot(t, db)
@@ -199,12 +261,17 @@ func TestMigration028UpgradesBaselineStore(t *testing.T) {
 	// all ten legacy Evals cache tables, both legacy indexes, nested metric_records, a synthetic
 	// viewer.eval.import.v1 wrapper log referenced by eval_evidence, and experiment search postings.
 	rewindMetricsToV28(t, db)
+	rewindCatalogueAndTokenIndexToV29(t, db)
 	_, err = db.Exec(`
 		drop view if exists eval_steps;
 		drop view if exists eval_grades;
 		drop view if exists eval_results;
 		drop view if exists eval_cases;
 		drop view if exists eval_experiments;
+		drop table if exists eval_notes;
+		drop table if exists eval_tags;
+		drop table if exists eval_step_payloads;
+		drop table if exists eval_step_rows;
 		drop table if exists eval_records;
 		drop sequence if exists eval_record_order;
 
@@ -304,7 +371,7 @@ func TestMigration028UpgradesBaselineStore(t *testing.T) {
 
 	var version, retiredTables, legacyIndexes, legacyOwners, legacyValues int
 	var wrapperLogs, wrapperOwners, wrapperServices, wrapperValues int
-	var userLogs, userOwners, userServices, userValues int
+	var userLogs, userOwners, userServices, userValues, userAttrValues, userTokens, userTokenPostings int
 	require.NoError(t, reopened.QueryRow(schema.ReadVersionQuery).Scan(&version))
 	require.Equal(t, schema.Version, version)
 	require.NoError(t, reopened.QueryRow(`select count(*) from duckdb_tables()
@@ -337,7 +404,15 @@ func TestMigration028UpgradesBaselineStore(t *testing.T) {
 	require.NoError(t, reopened.QueryRow(`select count(*) from search_services where ref = 'svc-user-otlp'`).Scan(&userServices))
 	require.Equal(t, 1, userServices)
 	require.NoError(t, reopened.QueryRow(`select count(*) from search_values where identity = 'user-log-val'`).Scan(&userValues))
-	require.Equal(t, 1, userValues)
+	require.Zero(t, userValues, "non-attribute log prose must be reclaimed from search_values")
+	require.NoError(t, reopened.QueryRow(`select count(*) from search_values where identity = 'user-log-attr-val'`).Scan(&userAttrValues))
+	require.Equal(t, 1, userAttrValues, "structured attributes remain in search_values")
+	require.NoError(t, reopened.QueryRow(`select count(*) from search_tokens where token in ('user-otlp-token', 'prod-env-token')`).Scan(&userTokens))
+	require.Equal(t, 2, userTokens)
+	require.NoError(t, reopened.QueryRow(`select count(*) from search_token_postings tp
+		where tp.root_id = '77777777-7777-7777-7777-777777777777'::uuid
+		  and tp.signal = 3::utinyint`).Scan(&userTokenPostings))
+	require.GreaterOrEqual(t, userTokenPostings, 2)
 
 	// Reopening an already-upgraded store must not replay migrations or fail.
 	require.NoError(t, reopened.Close())
@@ -352,6 +427,8 @@ func TestMigration028UpgradesBaselineStore(t *testing.T) {
 	for _, query := range []string{
 		`select to_json(list(struct_pack(t:=table_name, c:=column_name, ty:=data_type, n:=is_nullable, d:=column_default)
 			order by table_name, column_index))::varchar from duckdb_columns() where schema_name = 'main'`,
+		`select to_json(list(struct_pack(t:=table_name, ty:=constraint_type, text:=constraint_text)
+			order by table_name, constraint_index))::varchar from duckdb_constraints() where schema_name = 'main'`,
 		`select to_json(list(struct_pack(v:=view_name, s:=sql) order by view_name))::varchar
 			from duckdb_views() where schema_name = 'main' and not internal and view_name not like 'eval_%'`,
 		`select to_json(list(sql order by index_name))::varchar from duckdb_indexes() where schema_name = 'main'`,
@@ -419,7 +496,7 @@ func TestMigrationFailuresRollBackWholeChain(t *testing.T) {
 				chain[len(chain)-1].SQL = `update spans set name = 'lost'; create table partial_result(id int);
 					select * from missing_migration_input`
 				_, err = initializeSchema(context.Background(), db, "fixture.db", zap.NewNop(), target, chain)
-				require.ErrorContains(t, err, "031_label.sql")
+				require.ErrorContains(t, err, "032_label.sql")
 				require.ErrorIs(t, err, ErrStoreInitFailed)
 			} else if failure == "current DDL" {
 				pending, planErr := schema.Plan(schema.Version, target, chain)
@@ -622,10 +699,12 @@ func TestMigration029FlattensMetricPointsAndPreservesOTLP(t *testing.T) {
 	require.Len(t, metricIDs, 5)
 	require.NoError(t, s.Close())
 
-	// Rewind to schema 28 (nested metric_records.datapoints, exemplars view, no metric_points).
+	// Rewind to schema 28 (nested metric_records.datapoints, nested eval_records.steps, no search_tokens).
 	db := openMigrationDB(t, path)
 	beforeSnapshot := telemetrySnapshot(t, db)
 	rewindMetricsToV28(t, db)
+	rewindEvalStepsToV29(t, db)
+	rewindCatalogueAndTokenIndexToV29(t, db)
 	_, err := db.Exec(`update schema_meta set version = 28`)
 	require.NoError(t, err)
 	require.NoError(t, db.Close())
@@ -667,6 +746,8 @@ func TestMigration029FlattensMetricPointsAndPreservesOTLP(t *testing.T) {
 	for _, query := range []string{
 		`select to_json(list(struct_pack(t:=table_name, c:=column_name, ty:=data_type, n:=is_nullable, d:=column_default)
 			order by table_name, column_index))::varchar from duckdb_columns() where schema_name = 'main'`,
+		`select to_json(list(struct_pack(t:=table_name, ty:=constraint_type, text:=constraint_text)
+			order by table_name, constraint_index))::varchar from duckdb_constraints() where schema_name = 'main'`,
 		`select to_json(list(struct_pack(v:=view_name, s:=sql) order by view_name))::varchar
 			from duckdb_views() where schema_name = 'main' and not internal and view_name not like 'eval_%'`,
 		`select to_json(list(sql order by index_name))::varchar from duckdb_indexes() where schema_name = 'main'`,
@@ -678,4 +759,445 @@ func TestMigration029FlattensMetricPointsAndPreservesOTLP(t *testing.T) {
 		require.NoError(t, afterOpen.QueryRow(query).Scan(&actual))
 		require.JSONEq(t, expected, actual)
 	}
+}
+
+func TestMigration030SplitsEvalStepsAndBuildsTokenSearch(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "v29.db")
+	s := newFileStore(t, path)
+
+	// Seed real OTLP traces, logs, and metrics (including non-attribute text,
+	// structured attributes, short 2-byte tokens, UTF-8, and >256-byte tokens).
+	td := ptrace.NewTraces()
+	rs := td.ResourceSpans().AppendEmpty()
+	rs.Resource().Attributes().PutStr("service.name", "orders-api")
+	sp := rs.ScopeSpans().AppendEmpty().Spans().AppendEmpty()
+	sp.SetTraceID(pcommon.TraceID{15: 9})
+	sp.SetSpanID(pcommon.SpanID{7: 9})
+	sp.SetName("checkout /api/v1/payment-retry?id=42 café 雪")
+	sp.Attributes().PutStr("http.route", "/api/v1/payment-retry")
+	require.NoError(t, s.WithConn(func(conn driver.Conn) error { return spans.Ingest(t.Context(), conn, td) }))
+
+	longCJK := strings.Repeat("雪", 100)
+	longASCII := strings.Repeat("a", 300)
+	ld := plog.NewLogs()
+	lr := ld.ResourceLogs().AppendEmpty().ScopeLogs().AppendEmpty().LogRecords().AppendEmpty()
+	lr.Body().SetStr("db ok " + longCJK + " " + longASCII)
+	lr.Attributes().PutStr("db.system", "postgres")
+	require.NoError(t, s.WithConn(func(conn driver.Conn) error { return logs.Ingest(t.Context(), conn, ld) }))
+
+	md := pmetric.NewMetrics()
+	mm := md.ResourceMetrics().AppendEmpty().ScopeMetrics().AppendEmpty().Metrics().AppendEmpty()
+	mm.SetName("rpc.duration")
+	mm.SetDescription("metricprose")
+	dp := mm.SetEmptyGauge().DataPoints().AppendEmpty()
+	dp.SetTimestamp(1000)
+	dp.SetIntValue(1)
+	dp.Attributes().PutStr("endpoint", "/charge")
+	require.NoError(t, s.WithConn(func(conn driver.Conn) error { return metrics.Ingest(t.Context(), conn, md) }))
+	require.NoError(t, s.Close())
+
+	// Rewind to authentic v29 state: legacy nested eval_records.steps with a superseded
+	// revision, null-payload step, and pre-extracted step extras, plus v29 search_paths/values/postings
+	// containing both is_attribute=true and is_attribute=false entries (and no search_tokens).
+	db := openMigrationDB(t, path)
+	rewindEvalStepsToV29(t, db)
+	rewindCatalogueAndTokenIndexToV29(t, db)
+
+	const (
+		expID      = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"
+		recOldID   = "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbb1"
+		recNewID   = "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbb2"
+		caseID     = "cccccccc-cccc-cccc-cccc-cccccccccccc"
+		resOldID   = "dddddddd-dddd-dddd-dddd-ddddddddddd1"
+		resKeepID  = "dddddddd-dddd-dddd-dddd-ddddddddddd2"
+		stepKeep1  = "eeeeeeee-eeee-eeee-eeee-eeeeeeeeeee1"
+		stepKeep2  = "eeeeeeee-eeee-eeee-eeee-eeeeeeeeeee2"
+		stepStale  = "eeeeeeee-eeee-eeee-eeee-eeeeeeeeeee3"
+		stepWinNew = "eeeeeeee-eeee-eeee-eeee-eeeeeeeeeee4"
+	)
+
+	_, err := db.Exec(fmt.Sprintf(`
+		insert into eval_records (
+			id, record_id, evaluation, name, source, observed_timestamp, cases, results, steps
+		) values (
+			'%s'::uuid, '%s'::uuid, 'mig-bench', 'run-1', 'harbor', 100,
+			[{'id': '%s'::uuid, 'source_case_id': 'c-1', 'ordinal': 0, 'name': 'Case 1', 'input': 'in'::variant, 'target': null::variant, 'metadata': '{}'::json::variant}],
+			[
+				{'id': '%s'::uuid, 'case_id': '%s'::uuid, 'source_result_id': 'r-1', 'repeat_index': 0, 'ordinal': 0, 'status': 'fail', 'error_message': null, 'output': null::variant, 'observed_timestamp': 100, 'start_time': null, 'end_time': null, 'duration': null, 'input_tokens': null, 'output_tokens': null, 'total_tokens': null, 'cost': null, 'cost_currency': null, 'trace_id': null, 'span_id': null, 'extras': null::variant},
+				{'id': '%s'::uuid, 'case_id': '%s'::uuid, 'source_result_id': 'r-2', 'repeat_index': 1, 'ordinal': 1, 'status': 'pass', 'error_message': null, 'output': 'ok'::variant, 'observed_timestamp': 100, 'start_time': null, 'end_time': null, 'duration': null, 'input_tokens': null, 'output_tokens': null, 'total_tokens': null, 'cost': null, 'cost_currency': null, 'trace_id': null, 'span_id': null, 'extras': null::variant}
+			],
+			[
+				{'id': '%s'::uuid, 'result_id': '%s'::uuid, 'case_id': '%s'::uuid, 'source_step_id': 's-old', 'ordinal': 0, 'kind': 'llm', 'name': 'stale', 'status': 'ok', 'error_message': null, 'input': 'stale'::variant, 'output': null::variant, 'observed_timestamp': 100, 'start_time': null, 'end_time': null, 'duration': null, 'input_tokens': 1, 'output_tokens': 2, 'total_tokens': 3, 'cost': null, 'cost_currency': null, 'trace_id': null, 'span_id': null, 'extras': null::variant},
+				{'id': '%s'::uuid, 'result_id': '%s'::uuid, 'case_id': '%s'::uuid, 'source_step_id': 's-1', 'ordinal': 0, 'kind': 'llm', 'name': 'turn-1', 'status': 'ok', 'error_message': null, 'input': '{"msg":"hi"}'::json::variant, 'output': 'reply'::variant, 'observed_timestamp': 100, 'start_time': null, 'end_time': null, 'duration': null, 'input_tokens': 10, 'output_tokens': 5, 'total_tokens': 15, 'cost': null, 'cost_currency': null, 'trace_id': null, 'span_id': null, 'extras': '{"parent_step_id":"root-0","cached_tokens":7,"reasoning_tokens":3}'::json::variant},
+				{'id': '%s'::uuid, 'result_id': '%s'::uuid, 'case_id': '%s'::uuid, 'source_step_id': 's-2', 'ordinal': 1, 'kind': 'tool', 'name': 'empty-payload', 'status': 'ok', 'error_message': null, 'input': null::variant, 'output': null::variant, 'observed_timestamp': 101, 'start_time': null, 'end_time': null, 'duration': null, 'input_tokens': null, 'output_tokens': null, 'total_tokens': null, 'cost': null, 'cost_currency': null, 'trace_id': null, 'span_id': null, 'extras': null::variant}
+			]
+		), (
+			'%s'::uuid, '%s'::uuid, 'mig-bench', 'run-1', 'harbor', 200,
+			[],
+			[
+				{'id': '%s'::uuid, 'case_id': '%s'::uuid, 'source_result_id': 'r-1', 'repeat_index': 0, 'ordinal': 0, 'status': 'pass', 'error_message': null, 'output': 'fixed'::variant, 'observed_timestamp': 200, 'start_time': null, 'end_time': null, 'duration': null, 'input_tokens': null, 'output_tokens': null, 'total_tokens': null, 'cost': null, 'cost_currency': null, 'trace_id': null, 'span_id': null, 'extras': null::variant}
+			],
+			[
+				{'id': '%s'::uuid, 'result_id': '%s'::uuid, 'case_id': '%s'::uuid, 'source_step_id': 's-win', 'ordinal': 0, 'kind': 'tool', 'name': 'winner', 'status': 'ok', 'error_message': null, 'input': null::variant, 'output': 'done'::variant, 'observed_timestamp': 200, 'start_time': null, 'end_time': null, 'duration': null, 'input_tokens': null, 'output_tokens': null, 'total_tokens': null, 'cost': null, 'cost_currency': null, 'trace_id': null, 'span_id': null, 'extras': null::variant}
+			]
+		);
+
+		insert into search_owners (ref, signal, owner, root_key, record_key, fingerprint) values
+			('experiment:experiment:%s', 'experiment', 'experiment', '%s', '%s', 'fp-exp'),
+			('experiment:step:%s', 'experiment', 'step', '%s', '%s', 'fp-step');
+		insert into search_paths (identity, owner, path, kind, key, key_text, attribute_scope, is_attribute) values
+			('v29-span-name', 'span', '["name"]'::json, 'string', 'name', '', 'span', false),
+			('v29-log-body', 'log', '["body"]'::json, 'string', 'body', '', 'log', false),
+			('v29-metric-desc', 'metric', '["description"]'::json, 'string', 'description', '', 'metric', false),
+			('v29-step-out', 'step', '["output"]'::json, 'string', 'output', '', 'step', false);
+	`,
+		expID, recOldID, caseID,
+		resOldID, caseID, resKeepID, caseID,
+		stepStale, resOldID, caseID,
+		stepKeep1, resKeepID, caseID,
+		stepKeep2, resKeepID, caseID,
+		expID, recNewID,
+		resOldID, caseID,
+		stepWinNew, resOldID, caseID,
+		expID, expID, expID,
+		stepWinNew, expID, stepWinNew,
+	))
+	require.NoError(t, err)
+	_, err = db.Exec(`insert into search_values (identity, kind, value) values
+		('v29-span-val', 'string', 'checkout /api/v1/payment-retry?id=42 café 雪'),
+		('v29-log-val', 'string', ?),
+		('v29-metric-val', 'string', 'metricprose'),
+		('v29-step-val', 'string', 'stepwinprose')`, "db ok "+longCJK+" "+longASCII)
+	require.NoError(t, err)
+	_, err = db.Exec(fmt.Sprintf(`insert into search_postings
+		select o.id, p.id, v.id from search_owners o, search_paths p, search_values v
+		where o.signal = 'span' and o.owner = 'span' and p.identity = 'v29-span-name' and v.identity = 'v29-span-val'
+		union all
+		select o.id, p.id, v.id from search_owners o, search_paths p, search_values v
+		where o.signal = 'log' and p.identity = 'v29-log-body' and v.identity = 'v29-log-val'
+		union all
+		select o.id, p.id, v.id from search_owners o, search_paths p, search_values v
+		where o.signal = 'metric' and o.owner = 'metric' and p.identity = 'v29-metric-desc' and v.identity = 'v29-metric-val'
+		union all
+		select o.id, p.id, v.id from search_owners o, search_paths p, search_values v
+		where o.ref = 'experiment:step:%s' and p.identity = 'v29-step-out' and v.identity = 'v29-step-val';
+		update schema_meta set version = 29;`, stepWinNew))
+	require.NoError(t, err)
+	require.NoError(t, db.Close())
+
+	// Upgrade v29 -> v30.
+	var preAnnotationTables int
+	preCheckDB := openMigrationDB(t, path)
+	require.NoError(t, preCheckDB.QueryRow(`select count(*) from duckdb_tables()
+		where schema_name = 'main' and table_name in ('eval_tags', 'eval_notes')`).Scan(&preAnnotationTables))
+	require.Zero(t, preAnnotationTables)
+	require.NoError(t, preCheckDB.Close())
+
+	upgraded := newFileStore(t, path)
+	require.Equal(t, SchemaOK, upgraded.SchemaCompatibility())
+
+	require.NoError(t, upgraded.WithDBRead(func(db *sql.DB) error {
+		var version int
+		require.NoError(t, db.QueryRow(schema.ReadVersionQuery).Scan(&version))
+		require.Equal(t, 30, version)
+
+		var annotationTables int
+		require.NoError(t, db.QueryRow(`select count(*) from duckdb_tables()
+			where schema_name = 'main' and table_name in ('eval_tags', 'eval_notes')`).Scan(&annotationTables))
+		require.Equal(t, 2, annotationTables)
+
+		// Verify split eval_step_rows + eval_step_payloads preserved only winning result steps.
+		var rowCount, payloadCount int
+		require.NoError(t, db.QueryRow(`select count(*) from eval_step_rows`).Scan(&rowCount))
+		require.Equal(t, 3, rowCount, "superseded r-1 step s-old must be omitted")
+		require.NoError(t, db.QueryRow(`select count(*) from eval_step_payloads`).Scan(&payloadCount))
+		require.Equal(t, 2, payloadCount, "all-null payload step s-2 must not emit a payload row")
+
+		var parentID sql.NullString
+		var cacheTok, reasonTok sql.NullInt64
+		require.NoError(t, db.QueryRow(`select parent_step_id, cache_tokens, reasoning_tokens from eval_step_rows where id = ?::uuid`, stepKeep1).Scan(&parentID, &cacheTok, &reasonTok))
+		require.Equal(t, "root-0", parentID.String)
+		require.Equal(t, int64(7), cacheTok.Int64)
+		require.Equal(t, int64(3), reasonTok.Int64)
+
+		var viewOut string
+		require.NoError(t, db.QueryRow(`select output::varchar from eval_steps where id = ?::uuid`, stepWinNew).Scan(&viewOut))
+		require.Equal(t, "done", viewOut)
+
+		// Verify non-attribute prose was reclaimed while attributes survived.
+		var nonAttrPaths, nonAttrVals, remainingAttrVals int
+		require.NoError(t, db.QueryRow(`select count(*) from search_paths where not is_attribute`).Scan(&nonAttrPaths))
+		require.Zero(t, nonAttrPaths)
+		require.NoError(t, db.QueryRow(`select count(*) from search_values where identity in ('v29-span-val','v29-log-val','v29-metric-val','v29-step-val')`).Scan(&nonAttrVals))
+		require.Zero(t, nonAttrVals)
+		require.NoError(t, db.QueryRow(`select count(*) from search_values where value = '/api/v1/payment-retry'`).Scan(&remainingAttrVals))
+		require.Equal(t, 1, remainingAttrVals)
+
+		// Verify token metadata parity with Go ComputeTokenMeta and valid UTF-8 <= 256 bytes.
+		rows, qErr := db.Query(`select token, token_hash, token_len, sig0, sig1, sig2, sig3 from search_tokens`)
+		require.NoError(t, qErr)
+		defer rows.Close()
+		var maxTokenID int64
+		require.NoError(t, db.QueryRow(`select max(id) from search_tokens`).Scan(&maxTokenID))
+		require.Positive(t, maxTokenID)
+		for rows.Next() {
+			var got searchindex.TokenMeta
+			require.NoError(t, rows.Scan(&got.Token, &got.Hash, &got.Len, &got.Sig0, &got.Sig1, &got.Sig2, &got.Sig3))
+			require.LessOrEqual(t, int(got.Len), searchindex.MaxTokenBytes)
+			require.True(t, utf8.ValidString(got.Token))
+			require.Equal(t, searchindex.ComputeTokenMeta(got.Token), got, "migrated token %q mismatch", got.Token)
+		}
+		require.NoError(t, rows.Err())
+
+		// Verify zero duplicate postings in search_token_postings.
+		var dupTokenPostings int
+		require.NoError(t, db.QueryRow(`select count(*) from (select signal, root_id, token_id from search_token_postings group by all having count(*) > 1)`).Scan(&dupTokenPostings))
+		require.Zero(t, dupTokenPostings)
+
+		// Verify untargeted trigram, short exact, and UTF-8 search on all migrated signals.
+		checkSearch := func(sig, term string, want int) {
+			node := &search.QueryNode{Type: "text", Query: &search.Query{FieldOperator: "CONTAINS", Value: term}}
+			var raw json.RawMessage
+			var sErr error
+			switch sig {
+			case "span":
+				raw, sErr = spans.SearchTraceSummaries(t.Context(), db, timerange.TimeRange{}, node)
+			case "log":
+				raw, sErr = logs.Search(t.Context(), db, timerange.TimeRange{}, node)
+			case "metric":
+				raw, sErr = metrics.SearchSummaries(t.Context(), db, timerange.TimeRange{}, node)
+			}
+			require.NoError(t, sErr)
+			var out []json.RawMessage
+			require.NoError(t, json.Unmarshal(raw, &out))
+			require.Len(t, out, want, "signal=%s term=%q", sig, term)
+		}
+		checkSearch("span", "payment", 1)
+		checkSearch("span", "paym", 1)
+		checkSearch("span", "café", 1)
+		checkSearch("span", "雪", 1)
+		checkSearch("log", "db", 1)
+		checkSearch("log", "d", 0)
+		checkSearch("metric", "metricprose", 1)
+		checkSearch("metric", "charge", 1)
+
+		var stepHit int
+		cte, where, sArgs, bErr := searchindex.BuildSearchSQL(
+			&search.QueryNode{Type: "text", Query: &search.Query{FieldOperator: "CONTAINS", Value: "stepwin"}},
+			nil, "true", nil, "experiment", "search_record.root_key = e.id::varchar",
+		)
+		require.NoError(t, bErr)
+		require.NoError(t, db.QueryRow(cte+` select count(*) from eval_experiments e where `+where, sArgs...).Scan(&stepHit))
+		require.Equal(t, 1, stepHit)
+		return nil
+	}))
+
+	// New ingestion after migration must continue issuing strictly higher token IDs without collision.
+	var prevMaxTokID int64
+	require.NoError(t, upgraded.WithDBRead(func(db *sql.DB) error {
+		return db.QueryRow(`select max(id) from search_tokens`).Scan(&prevMaxTokID)
+	}))
+	newLog := plog.NewLogs()
+	newLog.ResourceLogs().AppendEmpty().ScopeLogs().AppendEmpty().LogRecords().AppendEmpty().Body().SetStr("postmigrationword")
+	require.NoError(t, upgraded.WithConn(func(conn driver.Conn) error { return logs.Ingest(t.Context(), conn, newLog) }))
+	require.NoError(t, upgraded.WithDBRead(func(db *sql.DB) error {
+		var newID int64
+		require.NoError(t, db.QueryRow(`select id from search_tokens where token = 'postmigrationword'`).Scan(&newID))
+		require.Greater(t, newID, prevMaxTokID)
+		return nil
+	}))
+	require.NoError(t, upgraded.Close())
+
+	// Reopening upgraded DB must succeed without replaying migrations.
+	reopened := newFileStore(t, path)
+	require.NoError(t, reopened.Close())
+
+	// Schema equivalence check vs fresh v30.
+	freshPath := filepath.Join(t.TempDir(), "fresh30.db")
+	fresh := newFileStore(t, freshPath)
+	require.NoError(t, fresh.Close())
+	freshOpen := openMigrationDB(t, freshPath)
+	afterOpen := openMigrationDB(t, path)
+	for _, query := range []string{
+		`select to_json(list(struct_pack(t:=table_name, c:=column_name, ty:=data_type, n:=is_nullable, d:=column_default)
+			order by table_name, column_index))::varchar from duckdb_columns() where schema_name = 'main'`,
+		`select to_json(list(struct_pack(t:=table_name, ty:=constraint_type, text:=constraint_text)
+			order by table_name, constraint_index))::varchar from duckdb_constraints() where schema_name = 'main'`,
+		`select to_json(list(struct_pack(v:=view_name, s:=sql) order by view_name))::varchar
+			from duckdb_views() where schema_name = 'main' and not internal and view_name not like 'eval_%'`,
+		`select to_json(list(sql order by index_name))::varchar from duckdb_indexes() where schema_name = 'main'`,
+		`select to_json(list(struct_pack(n:=type_name, l:=logical_type) order by type_name))::varchar
+			from duckdb_types() where schema_name = 'main' and not internal`,
+	} {
+		var expected, actual string
+		require.NoError(t, freshOpen.QueryRow(query).Scan(&expected))
+		require.NoError(t, afterOpen.QueryRow(query).Scan(&actual))
+		require.JSONEq(t, expected, actual)
+	}
+}
+
+func TestMigration030IntermediateTargetDefersFinalDDLAndRecoversMidReclaim(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "v29_multi_hop.db")
+	s := newFileStore(t, path)
+	td := ptrace.NewTraces()
+	sp := td.ResourceSpans().AppendEmpty().ScopeSpans().AppendEmpty().Spans().AppendEmpty()
+	sp.SetTraceID(pcommon.TraceID{15: 1})
+	sp.SetSpanID(pcommon.SpanID{7: 1})
+	sp.SetName("intermediate-span-hit")
+	require.NoError(t, s.WithConn(func(conn driver.Conn) error { return spans.Ingest(t.Context(), conn, td) }))
+	require.NoError(t, s.Close())
+
+	// 1. Rewind to v29 and apply a multi-hop chain (v29 -> v30 -> synthetic v31) whose final DDL
+	// depends on a table created by v31. Migration 030 must not apply final DDL prematurely.
+	db := openMigrationDB(t, path)
+	rewindEvalStepsToV29(t, db)
+	rewindCatalogueAndTokenIndexToV29(t, db)
+	_, err := db.Exec(`
+		insert into search_paths (identity, owner, path, kind, key, key_text, attribute_scope, is_attribute)
+		values ('v29-span-name', 'span', '["name"]'::json, 'string', 'name', '', 'span', false);
+		insert into search_values (identity, kind, value)
+		values ('v29-span-val', 'string', 'intermediate-span-hit');
+		insert into search_postings
+		select o.id, p.id, v.id from search_owners o, search_paths p, search_values v
+		where o.signal = 'span' and o.owner = 'span' and p.identity = 'v29-span-name' and v.identity = 'v29-span-val';
+		update schema_meta set version = 29;
+	`)
+	require.NoError(t, err)
+
+	shipped, err := schema.Migrations()
+	require.NoError(t, err)
+	vNext := schema.Version + 1
+	multiChain := append([]schema.Migration{}, shipped...)
+	multiChain = append(multiChain, schema.Migration{
+		Version: vNext,
+		Name:    "031_create_prereq.sql",
+		SQL:     `create table mig31_prereq (id integer);`,
+	})
+	pending, err := schema.Plan(29, vNext, multiChain)
+	require.NoError(t, err)
+	ddl := append(queries.Types(), queries.Tables()...)
+	ddl = append(ddl, queries.Indexes()...)
+	ddl = append(ddl, queries.Macros()...)
+	ddl = append(ddl, queries.Statement{
+		Name: "tables/post_031_view.sql",
+		SQL:  `create or replace view post_031_view as select id from mig31_prereq;`,
+	})
+	require.NoError(t, sqlfunctions.Register(t.Context(), db))
+	require.NoError(t, applySchema(t.Context(), db, 29, vNext, pending, ddl))
+
+	var stamped int
+	require.NoError(t, db.QueryRow(schema.ReadVersionQuery).Scan(&stamped))
+	require.Equal(t, vNext, stamped)
+
+	// 2. Simulate a crash right before the values reclaim stage on a v29->v30 resume.
+	// search_tokens / search_token_postings are populated, non-attr search_paths & postings were dropped,
+	// orphaned search_values still remain, eval_records.steps still exists, and _mig30_reclaim_started = 'values'.
+	_, err = db.Exec(`
+		drop view if exists post_031_view;
+		drop table if exists mig31_prereq;
+		alter table eval_records add column steps struct(id uuid)[];
+		insert into search_values (identity, kind, value) values ('v30-orphan-val', 'string', 'should-be-reclaimed');
+		create table _mig30_reclaim_started (stage varchar not null);
+		insert into _mig30_reclaim_started values ('values');
+		update schema_meta set version = 29;
+	`)
+	require.NoError(t, err)
+	require.NoError(t, db.Close())
+
+	resumed := newFileStore(t, path)
+	require.Equal(t, SchemaOK, resumed.SchemaCompatibility())
+	require.NoError(t, resumed.WithDBRead(func(rdb *sql.DB) error {
+		var ver, orphans, hasMarker, stepsCol int
+		require.NoError(t, rdb.QueryRow(schema.ReadVersionQuery).Scan(&ver))
+		require.Equal(t, 30, ver)
+		require.NoError(t, rdb.QueryRow(`select count(*) from search_values where identity = 'v30-orphan-val'`).Scan(&orphans))
+		require.Zero(t, orphans)
+		require.NoError(t, rdb.QueryRow(`select count(*) from duckdb_tables() where table_name = '_mig30_reclaim_started'`).Scan(&hasMarker))
+		require.Zero(t, hasMarker)
+		require.NoError(t, rdb.QueryRow(`select count(*) from duckdb_columns() where table_name = 'eval_records' and column_name = 'steps'`).Scan(&stepsCol))
+		require.Zero(t, stepsCol)
+
+		// Resumed migration must preserve already-populated token postings from Stage 1-4.
+		raw, sErr := spans.SearchTraceSummaries(t.Context(), rdb, timerange.TimeRange{}, &search.QueryNode{
+			Type:  "text",
+			Query: &search.Query{FieldOperator: "CONTAINS", Value: "intermediate-span-hit"},
+		})
+		require.NoError(t, sErr)
+		var hits []json.RawMessage
+		require.NoError(t, json.Unmarshal(raw, &hits))
+		require.Len(t, hits, 1)
+		return nil
+	}))
+	require.NoError(t, resumed.Close())
+}
+
+func TestMigration030PreserveInsertionOrderAndByteBoundedTextBatch(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "v29_order_and_bytes.db")
+	s := newFileStore(t, path)
+	require.NoError(t, s.Close())
+
+	db := openMigrationDB(t, path)
+	defer db.Close()
+	rewindEvalStepsToV29(t, db)
+	rewindCatalogueAndTokenIndexToV29(t, db)
+	_, err := db.Exec(`
+		insert into search_values (identity, kind, value) values
+			('b-1', 'string', 'alpha_first_value'),
+			('b-2', 'string', 'beta_second_value_padding_beyond_thirty_two_bytes'),
+			('b-3', 'string', 'gamma_third'),
+			('b-4', 'string', 'delta_fourth_value');
+		update schema_meta set version = 29;
+	`)
+	require.NoError(t, err)
+
+	conn, err := db.Conn(t.Context())
+	require.NoError(t, err)
+	defer conn.Close()
+
+	// Exercise backfillSearchValueTokens030 directly with a tight byte cap (32 B) to verify cursor resumption.
+	var seenBatches [][]string
+	require.NoError(t, conn.Raw(func(dc any) error {
+		return backfillSearchValueTokens030(t.Context(), dc.(driver.Conn), 32, func(batch []string) error {
+			cp := append([]string(nil), batch...)
+			seenBatches = append(seenBatches, cp)
+			return nil
+		})
+	}))
+	var seenFlat []string
+	for _, b := range seenBatches {
+		seenFlat = append(seenFlat, b...)
+	}
+	require.Greater(t, len(seenBatches), 1, "byte cap must split values across multiple sub-batches")
+	require.Equal(t, []string{
+		"alpha_first_value",
+		"beta_second_value_padding_beyond_thirty_two_bytes",
+		"gamma_third",
+		"delta_fourth_value",
+	}, seenFlat)
+
+	// Verify preserve_insertion_order stays false through Migration 030 reclamation into vNext and resets afterward.
+	shipped, err := schema.Migrations()
+	require.NoError(t, err)
+	vNext := schema.Version + 1
+	multiChain := append([]schema.Migration{}, shipped...)
+	multiChain = append(multiChain, schema.Migration{
+		Version: vNext,
+		Name:    "031_record_insertion_order.sql",
+		SQL:     `create table mig31_order as select current_setting('preserve_insertion_order') as val;`,
+	})
+	pending, err := schema.Plan(29, vNext, multiChain)
+	require.NoError(t, err)
+	ddl := append(queries.Types(), queries.Tables()...)
+	ddl = append(ddl, queries.Indexes()...)
+	ddl = append(ddl, queries.Macros()...)
+	require.NoError(t, sqlfunctions.Register(t.Context(), db))
+	require.NoError(t, applySchema(t.Context(), db, 29, vNext, pending, ddl))
+
+	var duringMig31 bool
+	require.NoError(t, db.QueryRow(`select val from mig31_order`).Scan(&duringMig31))
+	require.False(t, duringMig31, "preserve_insertion_order must stay false after backfillTokenPostings030 until applySchema finishes")
+
+	var afterApply bool
+	require.NoError(t, db.QueryRow(`select current_setting('preserve_insertion_order')`).Scan(&afterApply))
+	require.True(t, afterApply, "applySchema must reset preserve_insertion_order after migrations complete")
 }

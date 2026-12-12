@@ -24,19 +24,19 @@ export function arrowResponse(table: Table): Response {
 
 export function traceSummaryTable(
   rows: {
-    traceID: string
+    traceId: string
     startTime: bigint
     endTime: bigint | null
     hasRootSpan?: boolean
     rootSpan?: { name: string; serviceName: string } | null
     spanCount?: number
     errorCount?: number
-    matchedSpans?: { traceID: string; spanID: string }[] | null
+    matchedSpans?: { traceId: string; spanId: string }[] | null
   }[]
 ): Table {
   const table = new Table({
-    traceID: vectorFromArray(
-      rows.map(r => r.traceID),
+    traceId: vectorFromArray(
+      rows.map(r => r.traceId),
       new Utf8()
     ),
     startTime: vectorFromArray(
@@ -90,8 +90,8 @@ export function traceSummaryTable(
             new Field(
               'item',
               new Struct([
-                new Field('traceID', new Utf8()),
-                new Field('spanID', new Utf8()),
+                new Field('traceId', new Utf8()),
+                new Field('spanId', new Utf8()),
               ])
             )
           )
@@ -105,7 +105,7 @@ export function logSummaryTable(): Table {
   return new Table({
     logRef: vectorFromArray(['log-1'], new Utf8()),
     timestamp: vectorFromArray([9223372036854775807n], new Uint64()),
-    spanID: vectorFromArray([null], new Utf8()),
+    spanId: vectorFromArray([null], new Utf8()),
     severityText: vectorFromArray(['INFO'], new Utf8()),
     severityNumber: vectorFromArray([9], new Int32()),
     serviceName: vectorFromArray(['checkout'], new Utf8()),
@@ -135,8 +135,8 @@ export function logDetailTable(): Table {
     logRef: vectorFromArray(['log-1'], new Utf8()),
     timestamp: vectorFromArray([100n], new Uint64()),
     observedTimestamp: vectorFromArray([101n], new Uint64()),
-    traceID: vectorFromArray([null], new Utf8()),
-    spanID: vectorFromArray([null], new Utf8()),
+    traceId: vectorFromArray([null], new Utf8()),
+    spanId: vectorFromArray([null], new Utf8()),
     severityText: vectorFromArray(['INFO'], new Utf8()),
     severityNumber: vectorFromArray([9], new Int32()),
     eventName: vectorFromArray([''], new Utf8()),

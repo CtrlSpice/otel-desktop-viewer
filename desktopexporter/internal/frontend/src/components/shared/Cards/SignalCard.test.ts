@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { describe, expect, it, vi } from 'vitest'
 import { createRawSnippet } from 'svelte'
-import { render, screen } from '@testing-library/svelte'
+import { fireEvent, render, screen } from '@testing-library/svelte'
 import userEvent from '@testing-library/user-event'
 import SignalCard from './SignalCard.svelte'
 
@@ -67,5 +67,17 @@ describe('SignalCard', () => {
     })
     await userEvent.click(screen.getByRole('button'))
     expect(onclick).toHaveBeenCalledWith('row-99')
+  })
+
+  it('calls onModifiedClick for modifier-clicks while leaving plain onclick single-arg', async () => {
+    const onclick = vi.fn()
+    const onModifiedClick = vi.fn()
+    render(SignalCard, {
+      props: { id: 'row-99', title: 'Row title', onclick, onModifiedClick },
+    })
+    await fireEvent.click(screen.getByRole('button'), { metaKey: true })
+    expect(onModifiedClick).toHaveBeenCalledTimes(1)
+    expect(onModifiedClick.mock.calls[0]?.[0]).toBe('row-99')
+    expect(onclick).not.toHaveBeenCalled()
   })
 })

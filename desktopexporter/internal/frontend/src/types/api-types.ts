@@ -5,8 +5,8 @@ export type RootSpan = {
 
 /** Lightweight timing projection for an exact stored trace/span pair. */
 export type SpanTiming = {
-  traceID: string
-  spanID: string
+  traceId: string
+  spanId: string
   name: string
   serviceName: string
   startTime: bigint
@@ -15,8 +15,8 @@ export type SpanTiming = {
 }
 
 export type MatchedSpan = {
-  traceID: string
-  spanID: string
+  traceId: string
+  spanId: string
 }
 
 /** Bounded display composition. `key` retains identity; `label` is a display preview. */
@@ -28,7 +28,7 @@ export type SummaryBreakdownPart = {
 }
 
 export type TraceSummary = {
-  traceID: string
+  traceId: string
   // hasRootSpan makes the orphaned-trace state explicit so callers
   // don't have to infer it from a null rootSpan.
   hasRootSpan: boolean
@@ -46,7 +46,7 @@ export type TraceSummary = {
 }
 
 export type TraceData = {
-  traceID: string
+  traceId: string
   /**
    * Spans in the trace that could not be placed under any root, and so are
    * missing from `spans`. Normally 0; non-zero means malformed parent links
@@ -67,10 +67,10 @@ export type SpanNode = {
 }
 
 export type SpanData = {
-  traceID: string
+  traceId: string
   traceState: string
-  spanID: string
-  parentSpanID: string | null
+  spanId: string
+  parentSpanId: string | null
   /** W3C trace flags, plus whether the parent context was remote. */
   flags: number
 
@@ -97,14 +97,14 @@ export type SpanData = {
   /** Readable label derived from statusCodeValue by SQL. */
   statusCode: string
   statusMessage: string
-  resourceSchemaURL?: string
-  scopeSchemaURL?: string
+  resourceSchemaUrl?: string
+  scopeSchemaUrl?: string
 }
 
 export type TraceColumn = { source: 'span' | 'resource' | 'scope'; key: string }
 export type TraceColumnOption = TraceColumn & { count: number }
 export type TraceColumnPreview = TraceColumn & {
-  spanID: string
+  spanId: string
   values: { valueType: AttributeValue['kind']; preview: string }[]
 }
 
@@ -185,8 +185,8 @@ export type EventData = {
 }
 
 export type LinkData = {
-  traceID: string | null
-  spanID: string | null
+  traceId: string | null
+  spanId: string | null
   traceState: string
   attributes: Attributes
   droppedAttributesCount: number
@@ -200,8 +200,8 @@ export type LogData = {
   logRef: string
   timestamp: bigint
   observedTimestamp: bigint
-  traceID: string | null
-  spanID: string | null
+  traceId: string | null
+  spanId: string | null
   severityText: string
   severityNumber: number
   body: AttributeValue
@@ -211,8 +211,8 @@ export type LogData = {
   droppedAttributesCount: number
   flags: number
   eventName: string
-  resourceSchemaURL?: string
-  scopeSchemaURL?: string
+  resourceSchemaUrl?: string
+  scopeSchemaUrl?: string
 }
 
 // LogSummary is the lightweight card-shaped projection returned by
@@ -228,7 +228,7 @@ export type LogData = {
 // separately; consumers that need both fall back to the detail row.
 //
 // `bodyPreview` is bounded display text: abbreviated strings or a typed summary.
-// Full body, traceID, and spanID are available on LogData
+// Full body, traceId, and spanId are available on LogData
 // (fetched on demand for the detail pane).
 export type LogSummary = {
   logRef: string
@@ -264,7 +264,7 @@ export type LogErrorNavigation = {
 
 /** Complete trace-scoped log projection used for span correlation. */
 export type TraceLogSummary = LogSummary & {
-  spanID: string | null
+  spanId: string | null
   eventName: string
 }
 
@@ -275,8 +275,8 @@ export type MetricType =
 type ExemplarBase = {
   timestamp: bigint
   filteredAttributes: Attributes
-  traceID: string | null
-  spanID: string | null
+  traceId: string | null
+  spanId: string | null
 }
 
 export type Exemplar = ExemplarBase &
@@ -714,7 +714,7 @@ export type Rejection = {
   occurrences: number
   /** Most recently refused spans, newest first, wire form, bounded. Empty
    * when nothing in the store represents the refused rows. */
-  samples: { traceID: string; spanID: string }[]
+  samples: { traceId: string; spanId: string }[]
   firstSeen: bigint | null
   lastSeen: bigint | null
 }

@@ -117,7 +117,7 @@
   class:waterfall-row--matched={matched}
   class:waterfall-row--joined-before={matched && matchBefore}
   class:waterfall-row--joined-after={matched && matchAfter}
-  data-span-id={span.spanID}
+  data-span-id={span.spanId}
   style:visibility={visible ? 'visible' : 'collapse'}
   tabindex={tabbable && visible ? 0 : -1}
   onclick={() => {

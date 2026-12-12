@@ -226,14 +226,14 @@
         Retry
       </button>
     {/each}
-    {#each spans as span (`${span.traceID}:${span.spanID}`)}
+    {#each spans as span (`${span.traceId}:${span.spanId}`)}
       <SignalCard
-        id={`${span.traceID}:${span.spanID}`}
+        id={`${span.traceId}:${span.spanId}`}
         title={span.name}
         href={itemHref(
           'traces',
-          span.traceID,
-          { span: span.spanID },
+          span.traceId,
+          { span: span.spanId },
           evidenceQuery
         )}
       >

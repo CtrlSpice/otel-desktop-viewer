@@ -1,8 +1,8 @@
 {{if .CTEs}}{{.CTEs}},{{else}}with{{end}}
 filtered as (
-    select l.* {{.From}}
-    where {{.Where}}
-    order by {{.Order}}{{.Limit}}
+    select l.id, l.timestamp, l.observed_timestamp, l.severity_number, l.service_name, l.event_name{{if .BodySort}}, l.body{{end}} {{.From}}
+    where {{.Where}}{{if .Limit}}
+    order by {{.Order}}{{.Limit}}{{end}}
 ),
 ranked as (
     select l.id, l.severity_number,

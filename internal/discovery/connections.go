@@ -51,7 +51,7 @@ func (b *Builder) ServiceConnectionSpans(query Query, targetIdentity string) str
 	if query.Native {
 		start, end = "start_time", "end_time"
 	}
-	entry := object(query, "traceID", "replace(trace_id::varchar, '-', '')", "spanID", "lower(lpad(hex(span_id),16,'0'))", "name", "name", "startTime", start, "endTime", end, "statusCode", "status_code")
+	entry := object(query, "traceId", "replace(trace_id::varchar, '-', '')", "spanId", "lower(lpad(hex(span_id),16,'0'))", "name", "name", "startTime", start, "endTime", end, "statusCode", "status_code")
 	return b.connectionRecords(query) + `select ` + entry + ` as entry
 from connections where source = ` + b.Bind(*query.ServiceIdentity) + ` and target = ` + b.Bind(targetIdentity)
 }

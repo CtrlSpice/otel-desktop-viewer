@@ -105,7 +105,13 @@ export default defineConfig({
             if (output.type !== 'chunk') continue
             for (const [id, module] of Object.entries(output.modules)) {
               if (module.renderedLength === 0) continue
-              if (/\/src\/features\/evals\//.test(id.replaceAll('\\', '/')))
+              const normalized = id.replaceAll('\\', '/')
+              if (
+                normalized.includes('/src/features/evals/') ||
+                normalized.endsWith('/src/services/signals/eval-service.ts') ||
+                normalized.endsWith('/src/services/arrow/arrow-evals.ts') ||
+                normalized.endsWith('/src/services/files/evals-file-import.ts')
+              )
                 this.error(`Public build contains an Evals module: ${id}`)
             }
           }
@@ -118,7 +124,10 @@ export default defineConfig({
       },
     },
   ],
-  define: { __EVALS_BUILT__: evalsBuilt },
+  define: {
+    __EVALS_BUILT__: evalsBuilt,
+    __VITEST__: Boolean(process.env.VITEST),
+  },
   cacheDir:
     process.env.VIEWER_VITE_CACHE_DIR ||
     `node_modules/.vite${evalsBuilt ? '-evals' : ''}`,

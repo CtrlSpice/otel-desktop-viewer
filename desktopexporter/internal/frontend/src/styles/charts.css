@@ -49,7 +49,8 @@
   :where(
     .chart-keyboard-cursor,
     .chart-keyboard-cursor-band,
-    .chart-keyboard-cursor-cell
+    .chart-keyboard-cursor-cell,
+    .chart-keyboard-cursor-cell-halo
   ) {
   opacity: 0;
   pointer-events: none;
@@ -58,14 +59,15 @@
   :where(
     .chart-keyboard-cursor,
     .chart-keyboard-cursor-band,
-    .chart-keyboard-cursor-cell
+    .chart-keyboard-cursor-cell,
+    .chart-keyboard-cursor-cell-halo
   ) {
   opacity: 1;
 }
 .metric-chart-view :where(.chart-keyboard-cursor-rule) {
-  stroke: var(--color-primary);
-  stroke-width: 1.5;
-  stroke-dasharray: 3 3;
+  stroke: var(--color-subtle);
+  stroke-width: 1.25;
+  stroke-dasharray: 2 2;
   pointer-events: none;
 }
 .metric-chart-view :where(.chart-keyboard-cursor-point) {
@@ -73,13 +75,36 @@
   stroke-width: 2;
   pointer-events: none;
 }
-.metric-chart-view
-  :where(.chart-keyboard-cursor-band, .chart-keyboard-cursor-cell) {
-  fill: color-mix(in oklab, var(--color-primary) 12%, transparent);
-  stroke: var(--color-primary);
+.metric-chart-view :where(.chart-keyboard-cursor-band) {
+  pointer-events: none;
+}
+.metric-chart-view :where(.chart-keyboard-cursor-guide) {
+  stroke: var(--color-subtle);
+  stroke-width: 1.25;
+  stroke-dasharray: 2 2;
+  stroke-opacity: 0.9;
+  pointer-events: none;
+}
+.metric-chart-view :where(.chart-keyboard-cursor-caret) {
+  fill: var(--color-base-content);
+  stroke: none;
+  pointer-events: none;
+}
+.metric-chart-view :where(.chart-keyboard-cursor-cell-halo) {
+  fill: none;
+  stroke: var(--color-base-100);
   stroke-width: 2;
-  rx: var(--radius-selector);
-  ry: var(--radius-selector);
+  rx: 2;
+  ry: 2;
+  pointer-events: none;
+}
+.metric-chart-view :where(.chart-keyboard-cursor-cell) {
+  fill: none;
+  stroke: var(--color-base-content);
+  stroke-width: 1.25;
+  stroke-dasharray: 3 2;
+  rx: 2;
+  ry: 2;
   pointer-events: none;
 }
 
@@ -109,20 +134,24 @@
   stroke-width: 1.5;
 }
 
-/* Translucent interaction washes preserve the underlying data colours. */
+/* Background column tracks sit behind marks so data colours stay unwashed. */
 .metric-chart-view :where(.histogram-hover-column) {
-  fill: var(--item-hover-bg);
-  fill-opacity: 0.45;
+  fill: var(--color-highlight-low);
+  fill-opacity: 0.65;
   stroke: none;
   rx: var(--radius-selector);
   ry: var(--radius-selector);
   pointer-events: none;
 }
+html[data-color-scheme='light']
+  .metric-chart-view
+  :where(.histogram-hover-column) {
+  fill-opacity: 0.68;
+}
 .metric-chart-view :where(.value-bucket-pin-highlight) {
-  fill: var(--item-selected-bg);
-  fill-opacity: 0.55;
-  stroke: var(--item-selected-bg);
-  stroke-width: 1;
+  fill: var(--color-highlight-med);
+  fill-opacity: 1;
+  stroke: none;
   rx: var(--radius-selector);
   ry: var(--radius-selector);
   pointer-events: none;

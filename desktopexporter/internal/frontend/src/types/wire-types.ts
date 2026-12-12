@@ -19,7 +19,7 @@ export type JsonStats = {
     signal: 'traces' | 'logs' | 'metrics' | 'evals'
     kind: string
     occurrences: number
-    samples: { traceID: string; spanID: string }[]
+    samples: { traceId: string; spanId: string }[]
     firstSeen: string
     lastSeen: string
   }[]
