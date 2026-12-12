@@ -164,8 +164,8 @@ func newRootCommandWithDefaults(
 	root.Flags().IntVar(&options.GRPCPort, "grpc", options.GRPCPort, "OTLP gRPC port")
 	root.Flags().IntVar(&options.BrowserPort, "browser-port", options.BrowserPort, "Viewer HTTP port")
 	root.Flags().BoolVar(&openBrowser, "open-browser", openBrowser, "Open viewer after startup")
-	root.Flags().StringVar(&options.DB, "db", "", "DuckDB file path; omit for managed sessions")
-	root.Flags().StringVar(&options.DBMaxSize, "db-max-size", "", "Maximum telemetry-store size (defaults to 2GB; 0 disables pruning)")
+	root.Flags().StringVar(&options.DB, "db", "", "DuckDB file path (omit for managed sessions)")
+	root.Flags().StringVar(&options.DBMaxSize, "db-max-size", "", "Maximum telemetry-store size (default 2GB, 0 disables pruning)")
 	root.Flags().StringVar(
 		&options.DBMaxMemory,
 		"db-max-memory",
@@ -341,32 +341,17 @@ USAGE
   %s <command> [flags]
 
 COMMANDS
-  skills      🧠 Print the agent usage guide
-  stats       📊 Inspect stored record counts and latest timestamps
-  logs        🪵 Search logs in a running viewer
-  log         🪵 Inspect one complete log
-  metrics     📈 Search metrics in a running viewer
-  metric      📈 Inspect one Metric or its series datapoints
 `, cmd.CommandPath(), cmd.CommandPath(), cmd.CommandPath())
-	writeEvalsRootHelpLines(writer)
-	_, _ = fmt.Fprintf(writer, `  traces      🧵 Search traces in a running viewer
-  trace       🧵 Inspect one complete trace
-  span        🧵 Inspect one span
-  attributes  🏷️ Discover attribute keys and values
-  services    🛎️ Discover services and their telemetry counts
-  query       🦆 Run SQL against a running viewer
-  export      📤 Export stored telemetry as OTLP JSON
-  import      📥 Import OTLP JSON files into a running viewer
-  settings    ⚙️ Inspect or update viewer settings
-
+	writeRootCommandsHelpTo(cmd, writer)
+	_, _ = fmt.Fprintf(writer, `
 VIEWER FLAGS
       --host string                         Address used by viewer/OTLP receivers (default "localhost")
       --http int                            OTLP HTTP port (default 4318)
       --grpc int                            OTLP gRPC port (default 4317)
       --browser-port int                    Viewer HTTP port (default 8000)
       --open-browser                        Open viewer after startup (default true)
-      --db string                           DuckDB file path; omit for managed sessions
-      --db-max-size string                  Maximum telemetry-store size (defaults to 2GB; 0 disables pruning)
+      --db string                           DuckDB file path (omit for managed sessions)
+      --db-max-size string                  Maximum telemetry-store size (default 2GB, 0 disables pruning)
       --db-max-memory string                %s
       --self-telemetry-endpoint string      Export the viewer's own traces and metrics to this OTLP/gRPC endpoint
       --redact-key-pattern stringArray      Additional key regex whose value is masked (repeatable)
@@ -376,6 +361,35 @@ GLOBAL FLAGS
   -h, --help      Help for this command
   -v, --version   Version for %s
 `, dbMaxMemoryHelp, cmd.CommandPath())
+}
+
+func writeRootCommandsHelpTo(cmd *cobra.Command, writer io.Writer) {
+	byName := make(map[string]*cobra.Command)
+	for _, child := range cmd.Commands() {
+		if !child.Hidden {
+			byName[child.Name()] = child
+		}
+	}
+	order := []string{
+		"skills", "stats",
+		"logs", "log",
+		"metrics", "metric",
+		"evals", "eval",
+		"traces", "trace", "span",
+		"attributes", "services", "query", "export", "import", "settings",
+	}
+	seen := make(map[string]bool, len(order))
+	for _, name := range order {
+		if child, ok := byName[name]; ok {
+			_, _ = fmt.Fprintf(writer, "  %-11s %s\n", child.Name(), child.Short)
+			seen[name] = true
+		}
+	}
+	for _, child := range cmd.Commands() {
+		if !child.Hidden && !seen[child.Name()] {
+			_, _ = fmt.Fprintf(writer, "  %-11s %s\n", child.Name(), child.Short)
+		}
+	}
 }
 
 func writeCommandHelp(cmd *cobra.Command, _ []string) {

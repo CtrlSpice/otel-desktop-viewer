@@ -124,13 +124,8 @@ func newAttributeValuesCommand(client *http.Client, now func() time.Time) *cobra
 	cmd := &cobra.Command{
 		Use:   "values <key>",
 		Short: "🏷️ Count exact typed values for one attribute key",
-		Long: "🏷️ Rank attribute values by distinct telemetry-record count: spans, logs and Metric datapoints across the selected locations. " +
-			"Events/links count their owning spans; exemplars and Metric metadata count associated datapoints. Events and exemplars use their own timestamps; other owners use the counted record's time. Service filters follow the associated record. " +
-			"Resource/scope values count referencing records, not distinct resources/scopes. The denominator is matching records whose selected owner carries the key, before the result limit. " +
-			"A histogram datapoint counts once, not by its observation count. Kinds stay distinct. Searches all signals and owners in the last hour and returns up to 25 values. " +
-			"Columns show value, kind, count, percentage and owner locations; --json retains the tagged value, owner location, count, denominator and relative frequency. " +
-			"A record with multiple values for the key contributes once to each value and once to the denominator, so percentages may sum above 100%. " +
-			"Use query to find records carrying a selected typed value, then trace or span to inspect them; skills includes a checked SQL example.",
+		Long: "🏷️ Rank distinct typed values for one attribute key by matching record count across selected signals and owners. " +
+			"Defaults to the last hour and up to 25 values, with --json keeping tagged values and counts.",
 		Example: "  otel-desktop-viewer attributes values http.method\n" +
 			"  otel-desktop-viewer attributes values http.method --service checkout --limit 10 --json\n" +
 			"  otel-desktop-viewer attributes values region --signal metrics --owner-type resource --json",
@@ -188,9 +183,8 @@ func newAttributeValuesCommand(client *http.Client, now func() time.Time) *cobra
 
 func addAttributeFlags(cmd *cobra.Command, options *telemetrySearchOptions, signal, ownerType *string, jsonOutput *bool) {
 	addTelemetrySearchFlags(cmd, options, jsonOutput)
-	cmd.Flags().Lookup("limit").Usage = "Maximum rows to return"
 	cmd.Flags().Lookup("service").Usage = "Only records for this service"
-	cmd.Flags().Lookup("json").Usage = "Emit exact JSON with truncation instead of columns"
+	cmd.Flags().Lookup("json").Usage = "Emit JSON with truncation"
 	cmd.Flags().StringVar(signal, "signal", "", "Limit to one signal: traces, logs or metrics")
 	cmd.Flags().StringVar(ownerType, "owner-type", "", "Limit to one owner: span/event/link (traces), log (logs), datapoint/exemplar/metadata (metrics), resource or scope")
 }

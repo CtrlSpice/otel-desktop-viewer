@@ -217,6 +217,9 @@ func TestImportCommandPortDiscoveryTablesAndFilePreservation(t *testing.T) {
 			require.Contains(t, help, "COMMANDS")
 			require.Contains(t, help, "evals")
 			require.Contains(t, help, "eval ")
+		} else if tc.golden == "help_import" && cliEvalsBuilt {
+			require.Contains(t, help, "import <path> [path...]")
+			require.Contains(t, help, "Harbor")
 		} else {
 			assertGolden(t, tc.golden, help)
 		}

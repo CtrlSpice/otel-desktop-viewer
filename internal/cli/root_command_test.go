@@ -60,6 +60,15 @@ func TestCommandHelpSnapshotsGolden(t *testing.T) {
 				assert.Contains(t, out, "eval ")
 				assert.Contains(t, out, "stats")
 				assert.Contains(t, out, "COMMANDS")
+				assert.Contains(t, out, "trace       🧵 Inspect one trace overview")
+				assert.Contains(t, out, "metric      📈 Inspect one Metric, its series datapoints, or computed views")
+				assert.Contains(t, out, "import      📥 Import OTLP JSON or Evals inputs into a running viewer")
+			} else if tc.name == "import" && cliEvalsBuilt {
+				assert.Contains(t, out, "import <path> [path...]")
+				assert.Contains(t, out, "Parquet")
+				assert.Contains(t, out, "Promptfoo")
+				assert.Contains(t, out, "Inspect")
+				assert.Contains(t, out, "Harbor")
 			} else {
 				assertGolden(t, "help_"+tc.name, out)
 			}
@@ -86,11 +95,12 @@ func TestSkillsCommandPrintsBundledGuide(t *testing.T) {
 	require.NoError(t, err)
 	if cliEvalsBuilt {
 		assert.True(t, strings.HasPrefix(out, string(expected)))
-		assert.Contains(t, out, "otel-desktop-viewer evals")
+		assert.Contains(t, out, "otel-desktop-viewer evals\n")
 		assert.Equal(t, skills.Guide(), out)
 		return
 	}
 	assert.Equal(t, string(expected), out)
+	assert.NotContains(t, out, "evals")
 }
 
 func TestHiddenHelpCommandRemainsCallable(t *testing.T) {

@@ -19,14 +19,10 @@ import (
 func newImportCommand(client *http.Client) *cobra.Command {
 	var endpoint string
 	cmd := &cobra.Command{
-		Use: "import <file> [file...]", Short: "📥 Import OTLP JSON files into a running viewer",
-		Long: "📥 Import JSON or JSONL files into an existing viewer through its OTLP HTTP receiver. " +
-			"Validates each complete file before sending, preserves telemetry bytes, and splits requests at 20 MiB. " +
-			"Files and requests are sent sequentially; later files continue after a failure. " +
-			"Profiles support is coming soon.",
-		Example: "  otel-desktop-viewer import checkout-017.json --endpoint http://localhost:8000\n" +
-			"  otel-desktop-viewer import traces.json logs.json metrics.jsonl",
-		Args: cobra.MinimumNArgs(1), SilenceUsage: true, SilenceErrors: true,
+		Use: importCommandUse, Short: importCommandShort,
+		Long:    importCommandLong,
+		Example: importCommandExample,
+		Args:    cobra.MinimumNArgs(1), SilenceUsage: true, SilenceErrors: true,
 		RunE: func(cmd *cobra.Command, files []string) error {
 			resolvedEndpoint := resolveCommandEndpoint(cmd, endpoint)
 			var rows [][]any
@@ -61,7 +57,7 @@ func newImportCommand(client *http.Client) *cobra.Command {
 			return nil
 		},
 	}
-	cmd.Flags().StringVar(&endpoint, "endpoint", defaultViewerEndpoint, "Running viewer HTTP endpoint")
+	cmd.Flags().StringVar(&endpoint, "endpoint", defaultViewerEndpoint, "Viewer HTTP URL")
 	return cmd
 }
 

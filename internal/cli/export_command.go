@@ -17,8 +17,7 @@ func newExportCommand(client *http.Client) *cobra.Command {
 		SilenceUsage:  true,
 		SilenceErrors: true,
 		Use:           "export", Short: "📤 Export stored telemetry as OTLP JSON",
-		Long: "📤 Export one complete retained trace, log record, or Metric from a running viewer. " +
-			"Exact JSON bytes are written to stdout for redirection to a file.",
+		Long: "📤 Export one complete retained trace, log, or Metric as OTLP JSON to stdout.",
 	}
 	for _, signal := range []string{"trace", "log", "metric"} {
 		var endpoint string
@@ -26,9 +25,8 @@ func newExportCommand(client *http.Client) *cobra.Command {
 			SilenceUsage:  true,
 			SilenceErrors: true,
 			Use:           signal + " <id>", Short: "📤 Export one stored " + signal,
-			Long: "📤 Export one complete stored " + signal + " as OTLP JSON. Includes resource/scope context and all retained members, " +
-				"regardless of the current search or time window. " +
-				"Writes exact response bytes without a trailing newline; redirect stdout to save a file.",
+			Long: "📤 Export one complete stored " + signal + " as OTLP JSON, including resource and scope context. " +
+				"Redirect stdout to save a file.",
 			Example: "  otel-desktop-viewer export " + signal + " <id> > " + signal + ".json",
 			Args:    cobra.ExactArgs(1),
 			RunE: func(cmd *cobra.Command, args []string) error {
@@ -73,7 +71,7 @@ func newExportCommand(client *http.Client) *cobra.Command {
 				return err
 			},
 		}
-		child.Flags().StringVar(&endpoint, "endpoint", defaultViewerEndpoint, "Running viewer HTTP endpoint")
+		child.Flags().StringVar(&endpoint, "endpoint", defaultViewerEndpoint, "Viewer HTTP URL")
 		cmd.AddCommand(child)
 	}
 	return cmd

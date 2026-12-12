@@ -45,11 +45,6 @@ var evalRunSummaryFields = []string{
 	"duration",
 }
 
-func writeEvalsRootHelpLines(writer io.Writer) {
-	_, _ = io.WriteString(writer, "  evals       🧪 Search evaluation runs in a running viewer\n")
-	_, _ = io.WriteString(writer, "  eval        🧪 Inspect, compare, or delete evaluation runs, cases, and steps\n")
-}
-
 func evalsCommands(client *http.Client, now func() time.Time) []*cobra.Command {
 	return []*cobra.Command{
 		newEvalsCommand(client, now),
@@ -157,50 +152,47 @@ func parseEvalSortFlag(raw string) (map[string]any, error) {
 	}, nil
 }
 
+func addEvalWindowFilterFlags(cmd *cobra.Command, options *telemetrySearchOptions, queryFlag *string, datasets *[]string) {
+	cmd.Flags().StringVar(&options.Endpoint, "endpoint", defaultViewerEndpoint, "Viewer HTTP URL")
+	cmd.Flags().DurationVar(&options.Since, "since", 0, "Lookback window (e.g. 30m, 6h)")
+	cmd.Flags().StringVar(&options.Start, "start", "", "Inclusive RFC3339 start time")
+	cmd.Flags().StringVar(&options.End, "end", "", "Inclusive RFC3339 end time")
+	cmd.Flags().BoolVar(&options.AllTime, "all-time", false, "Search all stored time")
+	cmd.Flags().StringVar(&options.Anchor, "anchor", telemetryDefaultAnchor, "Anchor for --since: now or latest")
+	cmd.Flags().StringVar(queryFlag, "query", "", "Filter text or SearchQuery JSON")
+	cmd.Flags().StringArrayVar(datasets, "dataset", nil, "Exact dataset filter (repeatable)")
+}
+
+func addEvalAnnotationFlags(cmd *cobra.Command, endpoint, runFlag, dataset, caseFlag *string, jsonOutput *bool) {
+	cmd.Flags().StringVar(endpoint, "endpoint", defaultViewerEndpoint, "Viewer HTTP URL")
+	cmd.Flags().StringVar(runFlag, "run", "", "Run UUID to annotate")
+	cmd.Flags().StringVar(dataset, "dataset", "", "Dataset name (required with --case)")
+	cmd.Flags().StringVar(caseFlag, "case", "", "Canonical case key to annotate")
+	cmd.Flags().BoolVar(jsonOutput, "json", false, "Emit JSON")
+}
+
 func newEvalsCommand(client *http.Client, now func() time.Time) *cobra.Command {
 	var (
-		endpoint   string
-		since      time.Duration
-		start      string
-		end        string
-		allTime    bool
-		anchor     string
+		options    telemetrySearchOptions
 		queryFlag  string
 		datasets   []string
 		sortFlag   string
-		limit      int64
 		jsonOutput bool
 	)
 
 	cmd := &cobra.Command{
 		Use:   "evals",
 		Short: "🧪 Search evaluation runs in a running viewer",
-		Long: "🧪 Search stored evaluation runs in the running viewer. " +
-			"All times are returned unless --since, --start, or --end is provided. " +
-			"Use --anchor latest with --since to look back from the latest stored timestamp. " +
-			"--query accepts either a plain text search term or a JSON SearchQuery predicate.",
+		Long: "🧪 Search stored evaluation runs (all stored time by default). " +
+			"Filter with --dataset, --query (text or SearchQuery JSON), or time flags.",
 		Example: "  otel-desktop-viewer evals\n" +
 			"  otel-desktop-viewer evals --dataset orca-bench --query sonnet --limit 10\n" +
-			"  otel-desktop-viewer evals --sort passPowK:desc --json\n" +
-			"  otel-desktop-viewer evals overview --dataset orca-bench\n" +
-			"  otel-desktop-viewer evals errors --dataset orca-bench\n" +
-			"  otel-desktop-viewer evals tags --dataset orca-bench\n" +
-			"  otel-desktop-viewer evals tag add flaky --dataset orca-bench --case oom-task\n" +
-			"  otel-desktop-viewer evals note \"Check grader timeout\" --run <run-id>",
+			"  otel-desktop-viewer evals --sort passPowK:desc --json",
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			cmd.SilenceUsage = true
 			cmd.SilenceErrors = true
 
-			options := telemetrySearchOptions{
-				Endpoint: endpoint,
-				Since:    since,
-				Start:    start,
-				End:      end,
-				AllTime:  allTime,
-				Anchor:   anchor,
-				Limit:    limit,
-			}
 			flags := telemetryWindowFlagsFromCommand(cmd, true)
 			if _, err := validateTelemetryWindowOptions(options, flags); err != nil {
 				return err
@@ -214,7 +206,7 @@ func newEvalsCommand(client *http.Client, now func() time.Time) *cobra.Command {
 				return err
 			}
 
-			resolvedEndpoint := resolveCommandEndpoint(cmd, endpoint)
+			resolvedEndpoint := resolveCommandEndpoint(cmd, options.Endpoint)
 			window, err := resolveTelemetryWindowForCommand(cmd.Context(), client, resolvedEndpoint, options, flags, now(), latestScopeEvals)
 			if err != nil {
 				return err
@@ -224,7 +216,7 @@ func newEvalsCommand(client *http.Client, now func() time.Time) *cobra.Command {
 				"startTime": window.Query.StartTime,
 				"endTime":   window.Query.EndTime,
 				"query":     queryNode,
-				"limit":     limit + 1,
+				"limit":     options.Limit + 1,
 			}
 			if len(datasets) > 0 {
 				params["datasets"] = datasets
@@ -241,9 +233,9 @@ func newEvalsCommand(client *http.Client, now func() time.Time) *cobra.Command {
 			if err := json.Unmarshal(raw, &summaries); err != nil {
 				return fmt.Errorf("decode viewer searchEvalRunSummaries result: %w", err)
 			}
-			truncated := int64(len(summaries)) > limit
+			truncated := int64(len(summaries)) > options.Limit
 			if truncated {
-				summaries = summaries[:limit]
+				summaries = summaries[:options.Limit]
 			}
 			if summaries == nil {
 				summaries = []json.RawMessage{}
@@ -264,17 +256,10 @@ func newEvalsCommand(client *http.Client, now func() time.Time) *cobra.Command {
 		},
 	}
 
-	cmd.Flags().StringVar(&endpoint, "endpoint", defaultViewerEndpoint, "Running viewer HTTP endpoint")
-	cmd.Flags().DurationVar(&since, "since", 0, "Optional relative lookback window (for example 30m, 6h, or 24h)")
-	cmd.Flags().StringVar(&start, "start", "", "Optional inclusive RFC3339 start time")
-	cmd.Flags().StringVar(&end, "end", "", "Optional inclusive RFC3339 end time")
-	cmd.Flags().BoolVar(&allTime, "all-time", false, "Include all stored time without window bounds")
-	cmd.Flags().StringVar(&anchor, "anchor", telemetryDefaultAnchor, "Reference point for --since: now or latest")
-	cmd.Flags().StringVar(&queryFlag, "query", "", "Filter text or JSON SearchQuery predicate")
-	cmd.Flags().StringArrayVar(&datasets, "dataset", nil, "Exact dataset filter (repeatable)")
-	cmd.Flags().StringVar(&sortFlag, "sort", "", "Optional sort as field or field:asc|desc (for example passPowK:desc)")
-	cmd.Flags().Int64Var(&limit, "limit", telemetryDefaultLimit, "Maximum run summaries to return")
-	cmd.Flags().BoolVar(&jsonOutput, "json", false, "Emit matching run summaries as JSON instead of columns")
+	addEvalWindowFilterFlags(cmd, &options, &queryFlag, &datasets)
+	cmd.Flags().StringVar(&sortFlag, "sort", "", "Sort as field or field:asc|desc (e.g. passPowK:desc)")
+	cmd.Flags().Int64Var(&options.Limit, "limit", telemetryDefaultLimit, "Maximum rows to return")
+	cmd.Flags().BoolVar(&jsonOutput, "json", false, "Emit JSON")
 	cmd.AddCommand(newEvalsOverviewCommand(client, now))
 	cmd.AddCommand(newEvalsErrorsCommand(client, now))
 	cmd.AddCommand(newEvalsTagsCommand(client))
@@ -285,26 +270,20 @@ func newEvalsCommand(client *http.Client, now func() time.Time) *cobra.Command {
 
 func newEvalsOverviewCommand(client *http.Client, now func() time.Time) *cobra.Command {
 	var (
-		endpoint   string
-		since      time.Duration
-		start      string
-		end        string
-		allTime    bool
-		anchor     string
+		options    telemetrySearchOptions
 		queryFlag  string
 		datasets   []string
 		minRuns    int64
 		sortFlag   string
 		caseSel    string
-		limit      int64
 		jsonOutput bool
 	)
 
 	cmd := &cobra.Command{
 		Use:   "overview",
 		Short: "🧪 Summarize evaluation runs and hardest cases across matching runs",
-		Long: "🧪 Aggregate Pass@1, Pass^k, and Pass@k rollups and rank hardest cases across matching evaluation runs, " +
-			"or inspect every run's outcome for one canonical case key via --case.",
+		Long: "🧪 Aggregate Pass@1, Pass^k, and Pass@k rollups and rank hardest cases across matching runs, " +
+			"or inspect one case across runs with --case.",
 		Example: "  otel-desktop-viewer evals overview\n" +
 			"  otel-desktop-viewer evals overview --dataset orca-bench --min-runs 2 --sort passPowK:asc\n" +
 			"  otel-desktop-viewer evals overview --dataset orca-bench --case oom-task --json",
@@ -313,15 +292,6 @@ func newEvalsOverviewCommand(client *http.Client, now func() time.Time) *cobra.C
 			cmd.SilenceUsage = true
 			cmd.SilenceErrors = true
 
-			options := telemetrySearchOptions{
-				Endpoint: endpoint,
-				Since:    since,
-				Start:    start,
-				End:      end,
-				AllTime:  allTime,
-				Anchor:   anchor,
-				Limit:    limit,
-			}
 			flags := telemetryWindowFlagsFromCommand(cmd, true)
 			if _, err := validateTelemetryWindowOptions(options, flags); err != nil {
 				return err
@@ -342,7 +312,7 @@ func newEvalsOverviewCommand(client *http.Client, now func() time.Time) *cobra.C
 				return err
 			}
 
-			resolvedEndpoint := resolveCommandEndpoint(cmd, endpoint)
+			resolvedEndpoint := resolveCommandEndpoint(cmd, options.Endpoint)
 			window, err := resolveTelemetryWindowForCommand(cmd.Context(), client, resolvedEndpoint, options, flags, now(), latestScopeEvals)
 			if err != nil {
 				return err
@@ -350,25 +320,18 @@ func newEvalsOverviewCommand(client *http.Client, now func() time.Time) *cobra.C
 
 			hasFilter := len(datasets) > 0 || strings.TrimSpace(queryFlag) != ""
 			if caseKey != "" {
-				return runEvalsOverviewCaseCommand(cmd, client, resolvedEndpoint, window, datasets, queryNode, caseKey, limit, jsonOutput)
+				return runEvalsOverviewCaseCommand(cmd, client, resolvedEndpoint, window, datasets, queryNode, caseKey, options.Limit, jsonOutput)
 			}
-			return runEvalsOverviewSummaryCommand(cmd, client, resolvedEndpoint, options, window, datasets, queryNode, minRuns, sortSpec, limit, hasFilter, jsonOutput)
+			return runEvalsOverviewSummaryCommand(cmd, client, resolvedEndpoint, options, window, datasets, queryNode, minRuns, sortSpec, options.Limit, hasFilter, jsonOutput)
 		},
 	}
 
-	cmd.Flags().StringVar(&endpoint, "endpoint", defaultViewerEndpoint, "Running viewer HTTP endpoint")
-	cmd.Flags().DurationVar(&since, "since", 0, "Optional relative lookback window (for example 30m, 6h, or 24h)")
-	cmd.Flags().StringVar(&start, "start", "", "Optional inclusive RFC3339 start time")
-	cmd.Flags().StringVar(&end, "end", "", "Optional inclusive RFC3339 end time")
-	cmd.Flags().BoolVar(&allTime, "all-time", false, "Include all stored time without window bounds")
-	cmd.Flags().StringVar(&anchor, "anchor", telemetryDefaultAnchor, "Reference point for --since: now or latest")
-	cmd.Flags().StringVar(&queryFlag, "query", "", "Filter text or JSON SearchQuery predicate")
-	cmd.Flags().StringArrayVar(&datasets, "dataset", nil, "Exact dataset filter (repeatable)")
-	cmd.Flags().Int64Var(&minRuns, "min-runs", 1, "Minimum runs covering a case to include in hardest cases")
-	cmd.Flags().StringVar(&sortFlag, "sort", "", "Optional hardest-cases sort as field or field:asc|desc (for example passPowK:asc)")
+	addEvalWindowFilterFlags(cmd, &options, &queryFlag, &datasets)
+	cmd.Flags().Int64Var(&minRuns, "min-runs", 1, "Minimum runs covering a case")
+	cmd.Flags().StringVar(&sortFlag, "sort", "", "Hardest-cases sort (e.g. passPowK:asc)")
 	cmd.Flags().StringVar(&caseSel, "case", "", "Inspect cross-run outcomes for one canonical case key")
-	cmd.Flags().Int64Var(&limit, "limit", telemetryDefaultLimit, "Maximum hardest cases or outcomes to return")
-	cmd.Flags().BoolVar(&jsonOutput, "json", false, "Emit the JSON response instead of formatted sections")
+	cmd.Flags().Int64Var(&options.Limit, "limit", telemetryDefaultLimit, "Maximum rows to return")
+	cmd.Flags().BoolVar(&jsonOutput, "json", false, "Emit JSON")
 	return cmd
 }
 
@@ -513,23 +476,17 @@ func newEvalsErrorsCommand(client *http.Client, now func() time.Time) *cobra.Com
 	const maxRunIDs = 64
 
 	var (
-		endpoint   string
-		since      time.Duration
-		start      string
-		end        string
-		allTime    bool
-		anchor     string
+		options    telemetrySearchOptions
 		queryFlag  string
 		datasets   []string
-		limit      int64
 		jsonOutput bool
 	)
 
 	cmd := &cobra.Command{
 		Use:   "errors [run-id...]",
 		Short: "🧪 Aggregate failing tools and normalized error patterns",
-		Long: "🧪 Aggregate failing tools and normalized error patterns over scalar step rows without reading payloads. " +
-			"Pass 1 to 64 run IDs to include matching step hits, or pass --dataset, --query, and time flags to scope across runs.",
+		Long: "🧪 Aggregate failing tools and normalized error patterns across step rows. " +
+			"Pass 1 to 64 run IDs to include step hits, or scope runs with --dataset, --query, and time flags.",
 		Example: "  otel-desktop-viewer evals errors --dataset orca-bench\n" +
 			"  otel-desktop-viewer evals errors --dataset orca-bench --since 24h --anchor latest\n" +
 			"  otel-desktop-viewer evals errors 018f0000-0000-7000-8000-000000000001\n" +
@@ -539,14 +496,14 @@ func newEvalsErrorsCommand(client *http.Client, now func() time.Time) *cobra.Com
 			cmd.SilenceUsage = true
 			cmd.SilenceErrors = true
 
-			if limit < 1 || limit > maxLimit {
+			if options.Limit < 1 || options.Limit > maxLimit {
 				return fmt.Errorf("--limit must be between 1 and %d", maxLimit)
 			}
 			if len(args) > maxRunIDs {
 				return fmt.Errorf("accepts at most %d run IDs", maxRunIDs)
 			}
 
-			resolvedEndpoint := resolveCommandEndpoint(cmd, endpoint)
+			resolvedEndpoint := resolveCommandEndpoint(cmd, options.Endpoint)
 
 			if len(args) > 0 {
 				if len(datasets) > 0 ||
@@ -568,18 +525,9 @@ func newEvalsErrorsCommand(client *http.Client, now func() time.Time) *cobra.Com
 					}
 					runIDs[i] = id
 				}
-				return runEvalsErrorsCommand(cmd, client, resolvedEndpoint, runIDs, telemetrySearchOptions{}, resolvedTelemetryWindow{}, nil, nil, limit, false, jsonOutput)
+				return runEvalsErrorsCommand(cmd, client, resolvedEndpoint, runIDs, telemetrySearchOptions{}, resolvedTelemetryWindow{}, nil, nil, options.Limit, false, jsonOutput)
 			}
 
-			options := telemetrySearchOptions{
-				Endpoint: endpoint,
-				Since:    since,
-				Start:    start,
-				End:      end,
-				AllTime:  allTime,
-				Anchor:   anchor,
-				Limit:    limit,
-			}
 			flags := telemetryWindowFlagsFromCommand(cmd, true)
 			if _, err := validateTelemetryWindowOptions(options, flags); err != nil {
 				return err
@@ -593,20 +541,13 @@ func newEvalsErrorsCommand(client *http.Client, now func() time.Time) *cobra.Com
 				return err
 			}
 			hasFilter := len(datasets) > 0 || strings.TrimSpace(queryFlag) != ""
-			return runEvalsErrorsCommand(cmd, client, resolvedEndpoint, nil, options, window, datasets, queryNode, limit, hasFilter, jsonOutput)
+			return runEvalsErrorsCommand(cmd, client, resolvedEndpoint, nil, options, window, datasets, queryNode, options.Limit, hasFilter, jsonOutput)
 		},
 	}
 
-	cmd.Flags().StringVar(&endpoint, "endpoint", defaultViewerEndpoint, "Running viewer HTTP endpoint")
-	cmd.Flags().DurationVar(&since, "since", 0, "Optional relative lookback window (for example 30m, 6h, or 24h)")
-	cmd.Flags().StringVar(&start, "start", "", "Optional inclusive RFC3339 start time")
-	cmd.Flags().StringVar(&end, "end", "", "Optional inclusive RFC3339 end time")
-	cmd.Flags().BoolVar(&allTime, "all-time", false, "Include all stored time without window bounds")
-	cmd.Flags().StringVar(&anchor, "anchor", telemetryDefaultAnchor, "Reference point for --since: now or latest")
-	cmd.Flags().StringVar(&queryFlag, "query", "", "Filter text or JSON SearchQuery predicate")
-	cmd.Flags().StringArrayVar(&datasets, "dataset", nil, "Exact dataset filter (repeatable)")
-	cmd.Flags().Int64Var(&limit, "limit", defaultLimit, "Maximum failing tools and error patterns to return (1 through 100)")
-	cmd.Flags().BoolVar(&jsonOutput, "json", false, "Emit the JSON response instead of formatted sections")
+	addEvalWindowFilterFlags(cmd, &options, &queryFlag, &datasets)
+	cmd.Flags().Int64Var(&options.Limit, "limit", defaultLimit, "Maximum results to return (1-100)")
+	cmd.Flags().BoolVar(&jsonOutput, "json", false, "Emit JSON")
 	return cmd
 }
 
@@ -711,8 +652,7 @@ func newEvalCommand(client *http.Client) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "eval [run-id...]",
 		Short: "🧪 Inspect, compare, or delete evaluation runs, cases, and steps",
-		Long: "🧪 Inspect one evaluation run, compare two or more runs, drill into one case (--case) or step (--step), or delete stored runs (--delete). " +
-			"A standalone ambiguous --step ID returns bounded summaries instead of guessing.",
+		Long:  "🧪 Inspect or compare evaluation runs, drill into a case (--case) or step (--step), or delete runs (--delete).",
 		Example: "  otel-desktop-viewer eval 018f0000-0000-7000-8000-000000000001\n" +
 			"  otel-desktop-viewer eval run-1 run-2\n" +
 			"  otel-desktop-viewer eval run-1 run-2 --case task-42\n" +
@@ -770,13 +710,13 @@ func newEvalCommand(client *http.Client) *cobra.Command {
 		},
 	}
 
-	cmd.Flags().StringVar(&endpoint, "endpoint", defaultViewerEndpoint, "Running viewer HTTP endpoint")
-	cmd.Flags().StringVar(&caseSel, "case", "", "Inspect one case (UUID, sourceCaseID, or name) across the specified run(s)")
-	cmd.Flags().StringVar(&stepSel, "step", "", "Inspect one step by UUID (optionally scoped to one run ID)")
-	cmd.Flags().Int64Var(&limit, "limit", telemetryDefaultLimit, "Maximum summaries to return when --step is ambiguous")
-	cmd.Flags().BoolVar(&delFlag, "delete", false, "Delete the specified evaluation run(s) or combine with --all to clear all evals")
-	cmd.Flags().BoolVar(&allFlag, "all", false, "With --delete, clear all stored evaluation runs")
-	cmd.Flags().BoolVar(&jsonOutput, "json", false, "Emit the JSON response instead of formatted sections")
+	cmd.Flags().StringVar(&endpoint, "endpoint", defaultViewerEndpoint, "Viewer HTTP URL")
+	cmd.Flags().StringVar(&caseSel, "case", "", "Case UUID, sourceCaseID, or name")
+	cmd.Flags().StringVar(&stepSel, "step", "", "Step UUID (optionally scoped to one run ID)")
+	cmd.Flags().Int64Var(&limit, "limit", telemetryDefaultLimit, "Maximum summaries when --step is ambiguous")
+	cmd.Flags().BoolVar(&delFlag, "delete", false, "Delete run(s) or combine with --all")
+	cmd.Flags().BoolVar(&allFlag, "all", false, "With --delete, clear all evals")
+	cmd.Flags().BoolVar(&jsonOutput, "json", false, "Emit JSON")
 	return cmd
 }
 
@@ -1309,9 +1249,9 @@ func newEvalsTagsCommand(client *http.Client) *cobra.Command {
 		},
 	}
 
-	cmd.Flags().StringVar(&endpoint, "endpoint", defaultViewerEndpoint, "Running viewer HTTP endpoint")
-	cmd.Flags().StringVar(&dataset, "dataset", "", "Optional exact dataset filter")
-	cmd.Flags().BoolVar(&jsonOutput, "json", false, "Emit the JSON response instead of a formatted table")
+	cmd.Flags().StringVar(&endpoint, "endpoint", defaultViewerEndpoint, "Viewer HTTP URL")
+	cmd.Flags().StringVar(&dataset, "dataset", "", "Exact dataset filter")
+	cmd.Flags().BoolVar(&jsonOutput, "json", false, "Emit JSON")
 	return cmd
 }
 
@@ -1337,14 +1277,17 @@ func newEvalsTagMutationCommand(client *http.Client, action string) *cobra.Comma
 
 	rpcMethod := "addEvalTag"
 	short := "🧪 Attach a local tag to an evaluation run or case"
+	long := "🧪 Attach a local tag stored in DuckDB to an evaluation run (--run) or cross-run case (--dataset and --case)."
 	if action == "remove" {
 		rpcMethod = "removeEvalTag"
 		short = "🧪 Remove a local tag from an evaluation run or case"
+		long = "🧪 Remove a local tag stored in DuckDB from an evaluation run (--run) or cross-run case (--dataset and --case)."
 	}
 
 	cmd := &cobra.Command{
 		Use:   action + " <tag>",
 		Short: short,
+		Long:  long,
 		Example: fmt.Sprintf("  otel-desktop-viewer evals tag %s flaky --dataset orca-bench --case oom-task\n", action) +
 			fmt.Sprintf("  otel-desktop-viewer evals tag %s baseline --run <run-id>", action),
 		Args: cobra.ExactArgs(1),
@@ -1385,11 +1328,7 @@ func newEvalsTagMutationCommand(client *http.Client, action string) *cobra.Comma
 		},
 	}
 
-	cmd.Flags().StringVar(&endpoint, "endpoint", defaultViewerEndpoint, "Running viewer HTTP endpoint")
-	cmd.Flags().StringVar(&runFlag, "run", "", "Evaluation run UUID to annotate")
-	cmd.Flags().StringVar(&dataset, "dataset", "", "Evaluation dataset name (required with --case)")
-	cmd.Flags().StringVar(&caseFlag, "case", "", "Canonical case key to annotate")
-	cmd.Flags().BoolVar(&jsonOutput, "json", false, "Emit the JSON response instead of a formatted table")
+	addEvalAnnotationFlags(cmd, &endpoint, &runFlag, &dataset, &caseFlag, &jsonOutput)
 	return cmd
 }
 
@@ -1471,11 +1410,7 @@ func newEvalsNoteCommand(client *http.Client) *cobra.Command {
 		},
 	}
 
-	cmd.Flags().StringVar(&endpoint, "endpoint", defaultViewerEndpoint, "Running viewer HTTP endpoint")
-	cmd.Flags().StringVar(&runFlag, "run", "", "Evaluation run UUID to annotate")
-	cmd.Flags().StringVar(&dataset, "dataset", "", "Evaluation dataset name (required with --case)")
-	cmd.Flags().StringVar(&caseFlag, "case", "", "Canonical case key to annotate")
-	cmd.Flags().BoolVar(&clearFlag, "clear", false, "Clear the existing triage note")
-	cmd.Flags().BoolVar(&jsonOutput, "json", false, "Emit the JSON response instead of a formatted table")
+	addEvalAnnotationFlags(cmd, &endpoint, &runFlag, &dataset, &caseFlag, &jsonOutput)
+	cmd.Flags().BoolVar(&clearFlag, "clear", false, "Clear existing triage note")
 	return cmd
 }

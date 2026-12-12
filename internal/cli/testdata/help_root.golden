@@ -10,9 +10,9 @@ COMMANDS
   logs        🪵 Search logs in a running viewer
   log         🪵 Inspect one complete log
   metrics     📈 Search metrics in a running viewer
-  metric      📈 Inspect one Metric or its series datapoints
+  metric      📈 Inspect one Metric, its series datapoints, or computed views
   traces      🧵 Search traces in a running viewer
-  trace       🧵 Inspect one complete trace
+  trace       🧵 Inspect one trace overview
   span        🧵 Inspect one span
   attributes  🏷️ Discover attribute keys and values
   services    🛎️ Discover services and their telemetry counts
@@ -27,8 +27,8 @@ VIEWER FLAGS
       --grpc int                            OTLP gRPC port (default 4317)
       --browser-port int                    Viewer HTTP port (default 8000)
       --open-browser                        Open viewer after startup (default true)
-      --db string                           DuckDB file path; omit for managed sessions
-      --db-max-size string                  Maximum telemetry-store size (defaults to 2GB; 0 disables pruning)
+      --db string                           DuckDB file path (omit for managed sessions)
+      --db-max-size string                  Maximum telemetry-store size (default 2GB, 0 disables pruning)
       --db-max-memory string                Maximum memory for queries and ingestion, minimum 128MB (defaults to 2GB, 25% of host RAM from 1GB to 8GB)
       --self-telemetry-endpoint string      Export the viewer's own traces and metrics to this OTLP/gRPC endpoint
       --redact-key-pattern stringArray      Additional key regex whose value is masked (repeatable)

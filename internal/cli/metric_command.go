@@ -36,10 +36,8 @@ func newMetricCommand(client *http.Client) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "metric <metric-ref>",
 		Short: "📈 Inspect one Metric, its series datapoints, or computed views",
-		Long: "📈 Inspect a Metric descriptor, metadata, resource, scope and series catalogue. " +
-			"Use metricRef from metrics. Select --series to retrieve exact retained datapoints, or --view/--aggregate for computed rates, stats, and histogram quantiles, optionally bounded by --start/--end. " +
-			"Unspecified bounds include all retained times; --view and --aggregate default to 1 whole-window bucket unless --buckets is set. " +
-			"--json preserves the raw RPC response.",
+		Long: "📈 Inspect a Metric descriptor and series catalogue using metricRef from metrics. " +
+			"Pass --series for datapoints, or --view or --aggregate for computed rates and quantiles, optionally bounded by --start and --end.",
 		Example: "  otel-desktop-viewer metric 018f0000-0000-7000-8000-000000000001\n" +
 			"  otel-desktop-viewer metric 018f0000-0000-7000-8000-000000000001 --series 018f0000-0000-7000-8000-000000000002 --start 2026-10-07T08:00:00Z --end 2026-10-07T09:00:00Z --json\n" +
 			"  otel-desktop-viewer metric 018f0000-0000-7000-8000-000000000001 --view --quantiles 0.5,0.95",
@@ -164,15 +162,15 @@ func newMetricCommand(client *http.Client) *cobra.Command {
 			return err
 		},
 	}
-	cmd.Flags().StringVar(&endpoint, "endpoint", defaultViewerEndpoint, "Running viewer HTTP endpoint")
-	cmd.Flags().StringVar(&seriesRef, "series", "", "Series reference from the Metric catalogue; narrow datapoints or views")
+	cmd.Flags().StringVar(&endpoint, "endpoint", defaultViewerEndpoint, "Viewer HTTP URL")
+	cmd.Flags().StringVar(&seriesRef, "series", "", "Series reference from the Metric catalogue")
 	cmd.Flags().BoolVar(&view, "view", false, "Return computed series stats, rates, and buckets")
 	cmd.Flags().BoolVar(&aggregate, "aggregate", false, "Return only the cross-series aggregate view")
-	cmd.Flags().StringVar(&quantilesRaw, "quantiles", "", "Histogram quantiles between 0 and 1 (for example 0.5,0.95)")
+	cmd.Flags().StringVar(&quantilesRaw, "quantiles", "", "Histogram quantiles between 0 and 1 (e.g. 0.5,0.95)")
 	cmd.Flags().Int64Var(&buckets, "buckets", 0, "Target chart bucket count (default 1 in view modes)")
-	cmd.Flags().StringVar(&start, "start", "", "Inclusive RFC3339 start time; requires --series, --view, or --aggregate")
-	cmd.Flags().StringVar(&end, "end", "", "Inclusive RFC3339 end time; requires --series, --view, or --aggregate")
-	cmd.Flags().BoolVar(&jsonOutput, "json", false, "Emit the complete detail response as JSON instead of sections")
+	cmd.Flags().StringVar(&start, "start", "", "Inclusive RFC3339 start time (requires --series, --view, or --aggregate)")
+	cmd.Flags().StringVar(&end, "end", "", "Inclusive RFC3339 end time (requires --series, --view, or --aggregate)")
+	cmd.Flags().BoolVar(&jsonOutput, "json", false, "Emit JSON")
 	return cmd
 }
 

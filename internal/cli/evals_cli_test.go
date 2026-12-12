@@ -822,3 +822,28 @@ func TestEvalsTagsAndNotesCLIValidationErrors(t *testing.T) {
 		assert.False(t, strings.Contains(err.Error(), "unexpected HTTP"), "args=%v err=%v", args, err)
 	}
 }
+
+func TestEvalsHelpFormattingAndImportParity(t *testing.T) {
+	t.Parallel()
+	client := offlineHTTPClient(t)
+
+	evalsHelp, _, err := execCLI(t, cliOptions{client: client, mergeErr: true}, "evals", "--help")
+	require.NoError(t, err)
+	assert.NotContains(t, evalsHelp, "otel-desktop-viewer evals overview")
+	assert.NotContains(t, evalsHelp, "otel-desktop-viewer evals tag add")
+	assert.Contains(t, evalsHelp, "Viewer HTTP URL")
+	assert.Contains(t, evalsHelp, "Lookback window (e.g. 30m, 6h)")
+
+	for _, action := range []string{"add", "remove"} {
+		tagHelp, _, err := execCLI(t, cliOptions{client: client, mergeErr: true}, "evals", "tag", action, "--help")
+		require.NoError(t, err)
+		assert.False(t, strings.HasPrefix(tagHelp, "\n"), "tag %s --help must not start with blank line", action)
+		assert.Contains(t, tagHelp, "local tag")
+	}
+
+	importHelp, _, err := execCLI(t, cliOptions{client: client, mergeErr: true}, "import", "--help")
+	require.NoError(t, err)
+	for _, want := range []string{"import <path> [path...]", "OTLP", "Parquet", "Promptfoo", "Inspect", "Harbor"} {
+		assert.Contains(t, importHelp, want)
+	}
+}

@@ -1,4 +1,4 @@
-⚙️ Inspect or update startup and redaction settings in a running viewer. Without update flags, prints effective values, saved overrides, sources, and whether a viewer restart is pending. Custom redaction patterns layer onto built-in secret rules and apply immediately to newly received telemetry without restarting. Startup fields save to settings.json and apply on the next viewer launch.
+⚙️ Inspect or update startup and redaction settings in a running viewer. Redaction rules apply immediately to new telemetry, while startup changes save to settings.json for the next launch.
 
 USAGE
   otel-desktop-viewer settings [flags]
@@ -16,11 +16,11 @@ FLAGS
       --clear-redact-value-patterns        Clear saved blocked value regexes
       --db-max-memory string               Set saved memory limit for queries and ingestion (minimum 128MB)
       --db-max-size string                 Set saved maximum telemetry-store size
-      --endpoint string                    Running viewer HTTP endpoint (default "http://localhost:8000")
+      --endpoint string                    Viewer HTTP URL (default "http://localhost:8000")
       --grpc int                           Set saved OTLP gRPC port
       --host string                        Set saved viewer/OTLP bind host
       --http int                           Set saved OTLP HTTP port
-      --json                               Emit the settings snapshot as JSON
+      --json                               Emit JSON
       --open-browser                       Set saved open-browser preference
       --redact-key-pattern stringArray     Set saved blocked key regexes (repeatable)
       --redact-value-pattern stringArray   Set saved blocked value regexes (repeatable)

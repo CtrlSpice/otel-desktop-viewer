@@ -66,14 +66,14 @@ func addTelemetrySearchFlags(cmd *cobra.Command, options *telemetrySearchOptions
 }
 
 func addTelemetryWindowFlags(cmd *cobra.Command, options *telemetrySearchOptions, jsonOutput *bool) {
-	cmd.Flags().StringVar(&options.Endpoint, "endpoint", defaultViewerEndpoint, "Running viewer HTTP endpoint")
-	cmd.Flags().DurationVar(&options.Since, "since", telemetryDefaultSince, "Relative lookback window (for example 30m, 6h, or 24h)")
-	cmd.Flags().StringVar(&options.Start, "start", "", "Inclusive RFC3339 start time (nanoseconds supported)")
-	cmd.Flags().StringVar(&options.End, "end", "", "Inclusive RFC3339 end time (nanoseconds supported)")
-	cmd.Flags().BoolVar(&options.AllTime, "all-time", false, "Include all stored time without window bounds")
-	cmd.Flags().StringVar(&options.Anchor, "anchor", telemetryDefaultAnchor, "Reference point for --since: now or latest")
-	cmd.Flags().Int64Var(&options.Limit, "limit", telemetryDefaultLimit, "Maximum summaries to return")
-	cmd.Flags().BoolVar(jsonOutput, "json", false, "Emit the summary response as JSON instead of columns")
+	cmd.Flags().StringVar(&options.Endpoint, "endpoint", defaultViewerEndpoint, "Viewer HTTP URL")
+	cmd.Flags().DurationVar(&options.Since, "since", telemetryDefaultSince, "Lookback window (e.g. 30m, 6h)")
+	cmd.Flags().StringVar(&options.Start, "start", "", "Inclusive RFC3339 start time")
+	cmd.Flags().StringVar(&options.End, "end", "", "Inclusive RFC3339 end time")
+	cmd.Flags().BoolVar(&options.AllTime, "all-time", false, "Search all stored time")
+	cmd.Flags().StringVar(&options.Anchor, "anchor", telemetryDefaultAnchor, "Anchor for --since: now or latest")
+	cmd.Flags().Int64Var(&options.Limit, "limit", telemetryDefaultLimit, "Maximum rows to return")
+	cmd.Flags().BoolVar(jsonOutput, "json", false, "Emit JSON")
 }
 
 func telemetryWindowFlagsFromCommand(cmd *cobra.Command, requireSinceForAnchor bool) telemetryWindowFlags {
