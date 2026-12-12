@@ -10,11 +10,13 @@
     side,
     open,
     controls,
+    element = $bindable(null),
     onclick,
   }: {
     side: 'left' | 'right'
     open: boolean
     controls: string
+    element?: HTMLButtonElement | null
     onclick: (event: MouseEvent) => void
   } = $props()
 
@@ -23,7 +25,13 @@
   )
 </script>
 
-<IconButton {label} aria-expanded={open} aria-controls={controls} {onclick}>
+<IconButton
+  bind:element
+  {label}
+  aria-expanded={open}
+  aria-controls={controls}
+  {onclick}
+>
   <span class="inline-flex" class:panel-toggle__mirror={side === 'right'}>
     <HugeiconsIcon
       icon={PanelLeftOpenIcon}

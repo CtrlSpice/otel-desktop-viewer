@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { describe, expect, it, vi } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import { createRawSnippet } from 'svelte'
 import { screen, waitFor } from '@testing-library/svelte'
 import userEvent from '@testing-library/user-event'
@@ -753,5 +753,263 @@ describe('SignalListDrawer drag to collapse and reopen', () => {
     handle(false).focus()
     await user.keyboard('{ArrowRight}')
     expect(localStorage.getItem(DRAWER_OPEN_KEY)).toBe('true')
+  })
+})
+
+describe('SignalListDrawer narrow-viewport overlay', () => {
+  afterEach(() => {
+    vi.restoreAllMocks()
+  })
+
+  function mockNarrowViewportMedia(initialNarrow: boolean) {
+    let matches = initialNarrow
+    const listeners = new Set<(event: MediaQueryListEvent) => void>()
+
+    vi.spyOn(window, 'matchMedia').mockImplementation((query: string) => {
+      if (query === '(max-width: 767.98px)') {
+        return {
+          get matches() {
+            return matches
+          },
+          media: query,
+          onchange: null,
+          addEventListener: (
+            type: string,
+            listener: EventListenerOrEventListenerObject
+          ) => {
+            if (type === 'change' && typeof listener === 'function') {
+              listeners.add(listener as (event: MediaQueryListEvent) => void)
+            }
+          },
+          removeEventListener: (
+            type: string,
+            listener: EventListenerOrEventListenerObject
+          ) => {
+            if (type === 'change' && typeof listener === 'function') {
+              listeners.delete(listener as (event: MediaQueryListEvent) => void)
+            }
+          },
+          addListener: () => {},
+          removeListener: () => {},
+          dispatchEvent: () => false,
+        } satisfies MediaQueryList
+      }
+      return {
+        matches: false,
+        media: query,
+        onchange: null,
+        addEventListener: () => {},
+        removeEventListener: () => {},
+        addListener: () => {},
+        removeListener: () => {},
+        dispatchEvent: () => false,
+      } satisfies MediaQueryList
+    })
+
+    return {
+      setNarrow(next: boolean) {
+        matches = next
+        const event = {
+          matches: next,
+          media: '(max-width: 767.98px)',
+        } as MediaQueryListEvent
+        for (const listener of listeners) {
+          listener(event)
+        }
+      },
+      listenerCount: () => listeners.size,
+    }
+  }
+
+  it('defaults to closed overlay below 768px even when desktop preference is open', () => {
+    localStorage.setItem(DRAWER_OPEN_KEY, 'true')
+    mockNarrowViewportMedia(true)
+    setTestUrl('/traces')
+    renderDrawer()
+
+    const toggle = screen.getByRole('button', { name: 'Open sidebar' })
+    expect(toggle).toHaveAttribute('aria-expanded', 'false')
+    expect(document.querySelector('.signal-drawer')).toHaveClass(
+      'signal-drawer--overlay'
+    )
+    const contents = screen
+      .getByText('GET /checkout')
+      .closest('.signal-drawer__contents')
+    expect(contents).toHaveProperty('inert', true)
+    expect(contents).toHaveAttribute('aria-hidden', 'true')
+    expect(
+      screen.queryByRole('button', { name: 'Close list drawer' })
+    ).not.toBeInTheDocument()
+    expect(localStorage.getItem(DRAWER_OPEN_KEY)).toBe('true')
+  })
+
+  it('opens as an overlay without mutating localStorage and closes on backdrop click', async () => {
+    localStorage.setItem(DRAWER_OPEN_KEY, 'false')
+    const { drawerWidth } = await import('@/state/drawer-width.svelte')
+    drawerWidth.preview(28)
+    mockNarrowViewportMedia(true)
+    setTestUrl('/traces')
+    renderDrawer()
+
+    await userEvent.click(screen.getByRole('button', { name: 'Open sidebar' }))
+
+    const collapse = screen.getByRole('button', { name: 'Collapse sidebar' })
+    expect(collapse).toHaveAttribute('aria-expanded', 'true')
+    const panel = document.getElementById('traces-drawer-panel')!
+    expect(panel).toHaveClass(
+      'signal-drawer__panel--overlay-open',
+      'border-r',
+      'border-base-300'
+    )
+    expect(panel.style.width).toMatch(
+      /^min\(28rem,\s*(?:360px,\s*85vw|85vw,\s*360px)\)$/
+    )
+    const contents = screen
+      .getByText('GET /checkout')
+      .closest('.signal-drawer__contents')
+    expect(contents).toHaveProperty('inert', false)
+    expect(contents).toHaveAttribute('aria-hidden', 'false')
+    expect(localStorage.getItem(DRAWER_OPEN_KEY)).toBe('false')
+
+    const backdrop = screen.getByRole('button', { name: 'Close list drawer' })
+    await userEvent.click(backdrop)
+
+    expect(
+      screen.getByRole('button', { name: 'Open sidebar' })
+    ).toHaveAttribute('aria-expanded', 'false')
+    expect(contents).toHaveProperty('inert', true)
+    expect(
+      screen.queryByRole('button', { name: 'Close list drawer' })
+    ).not.toBeInTheDocument()
+    expect(localStorage.getItem(DRAWER_OPEN_KEY)).toBe('false')
+  })
+
+  it('closes the overlay on Escape and returns focus to the toggle button', async () => {
+    mockNarrowViewportMedia(true)
+    setTestUrl('/traces')
+    renderDrawer({ itemSnippet: keyboardItemSnippet })
+    const user = userEvent.setup()
+
+    await user.click(screen.getByRole('button', { name: 'Open sidebar' }))
+    const row = screen.getByRole('button', { name: 'GET /checkout' })
+    row.focus()
+    expect(row).toHaveFocus()
+
+    await user.keyboard('{Escape}')
+
+    const openButton = screen.getByRole('button', { name: 'Open sidebar' })
+    expect(openButton).toHaveAttribute('aria-expanded', 'false')
+    await waitFor(() => expect(openButton).toHaveFocus())
+    expect(
+      screen.getByText('GET /checkout').closest('.signal-drawer__contents')
+    ).toHaveProperty('inert', true)
+    expect(localStorage.getItem(DRAWER_OPEN_KEY)).toBeNull()
+  })
+
+  it('keeps the overlay open on Escape while a dialog is open', async () => {
+    mockNarrowViewportMedia(true)
+    setTestUrl('/traces')
+    renderDrawer({ itemSnippet: keyboardItemSnippet })
+    const user = userEvent.setup()
+
+    await user.click(screen.getByRole('button', { name: 'Open sidebar' }))
+    const dialog = document.createElement('dialog')
+    dialog.setAttribute('open', '')
+    document.body.append(dialog)
+    try {
+      await user.keyboard('{Escape}')
+      expect(
+        screen.getByRole('button', { name: 'Collapse sidebar' })
+      ).toHaveAttribute('aria-expanded', 'true')
+    } finally {
+      dialog.remove()
+    }
+  })
+
+  it('closes the overlay when picking a list item', async () => {
+    mockNarrowViewportMedia(true)
+    setTestUrl('/traces')
+    const picked = vi.fn()
+    const clickableItemSnippet = createRawSnippet<[DrawerItem, boolean]>(
+      (item, selected) => ({
+        render: () =>
+          `<button type="button">${item().name}${selected() ? ' (selected)' : ''}</button>`,
+        setup: el => {
+          const handle = () => picked(item().id)
+          el.addEventListener('click', handle)
+          return () => el.removeEventListener('click', handle)
+        },
+      })
+    )
+    renderDrawer({ itemSnippet: clickableItemSnippet })
+
+    await userEvent.click(screen.getByRole('button', { name: 'Open sidebar' }))
+    await userEvent.click(screen.getByRole('button', { name: 'GET /checkout' }))
+
+    expect(picked).toHaveBeenCalledWith('trace-1')
+    expect(
+      screen.getByRole('button', { name: 'Open sidebar' })
+    ).toHaveAttribute('aria-expanded', 'false')
+    expect(
+      screen.getByText('GET /checkout').closest('.signal-drawer__contents')
+    ).toHaveProperty('inert', true)
+    expect(localStorage.getItem(DRAWER_OPEN_KEY)).toBeNull()
+  })
+
+  it('opens the narrow overlay when revealDrawer is true without mutating localStorage', () => {
+    localStorage.setItem(DRAWER_OPEN_KEY, 'false')
+    mockNarrowViewportMedia(true)
+    setTestUrl('/#ingestion-issues')
+    renderDrawer({ emptyDrawer: true, items: [], revealDrawer: true })
+
+    expect(
+      screen.getByRole('button', { name: 'Collapse sidebar' })
+    ).toHaveAttribute('aria-expanded', 'true')
+    expect(
+      screen.getByRole('button', { name: 'Close list drawer' })
+    ).toBeInTheDocument()
+    expect(localStorage.getItem(DRAWER_OPEN_KEY)).toBe('false')
+  })
+
+  it('restores docked desktop state above 768px and cleans up listeners on unmount', async () => {
+    localStorage.setItem(DRAWER_OPEN_KEY, 'true')
+    const media = mockNarrowViewportMedia(true)
+    setTestUrl('/traces')
+    const view = renderDrawer()
+
+    await userEvent.click(screen.getByRole('button', { name: 'Open sidebar' }))
+    expect(
+      screen.getByRole('button', { name: 'Close list drawer' })
+    ).toBeInTheDocument()
+
+    media.setNarrow(false)
+
+    await waitFor(() => {
+      expect(document.querySelector('.signal-drawer')).not.toHaveClass(
+        'signal-drawer--overlay'
+      )
+    })
+    expect(
+      screen.queryByRole('button', { name: 'Close list drawer' })
+    ).not.toBeInTheDocument()
+    expect(
+      screen.getByRole('button', { name: 'Collapse sidebar' })
+    ).toHaveAttribute('aria-expanded', 'true')
+    expect(
+      screen.getByText('GET /checkout').closest('.signal-drawer__contents')
+    ).toHaveProperty('inert', false)
+
+    media.setNarrow(true)
+    await waitFor(() => {
+      expect(document.querySelector('.signal-drawer')).toHaveClass(
+        'signal-drawer--overlay'
+      )
+    })
+    expect(
+      screen.getByRole('button', { name: 'Open sidebar' })
+    ).toHaveAttribute('aria-expanded', 'false')
+
+    view.unmount()
+    expect(media.listenerCount()).toBe(0)
   })
 })

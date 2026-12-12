@@ -1580,9 +1580,9 @@ test('series table sorts attributes while retaining checked choices and colours'
     page.getByRole('checkbox', { name: /across all series/ })
   ).toHaveCount(0)
   await page.setViewportSize({ width: 390, height: 844 })
-  await page
-    .getByRole('button', { name: 'Collapse sidebar', exact: true })
-    .click()
+  await expect(
+    page.getByRole('button', { name: 'Open sidebar', exact: true })
+  ).toBeVisible()
   await expect(
     page.getByRole('region', {
       name: 'Metric series table viewport',

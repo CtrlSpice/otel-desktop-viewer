@@ -84,6 +84,7 @@
 
   // One app-wide drawer retains its open preference when a route omits List.
   const DRAWER_OPEN_KEY = 'signal-drawer:open'
+  const NARROW_VIEWPORT_MEDIA = '(max-width: 767.98px)'
 
   function loadDrawerOpen(): boolean {
     if (typeof localStorage === 'undefined') return true
@@ -91,21 +92,111 @@
     return v === null ? true : v === 'true'
   }
 
-  const initialDrawerOpen = loadDrawerOpen()
-  let drawerOpen = $state(initialDrawerOpen)
-  $effect.pre(() => {
-    if (revealDrawer) {
-      drawerOpen = true
-      persistDrawerOpen(true)
+  function narrowViewportQuery(): MediaQueryList | null {
+    if (typeof window === 'undefined' || !window.matchMedia) return null
+    return window.matchMedia(NARROW_VIEWPORT_MEDIA) ?? null
+  }
+
+  function readNarrowViewport(): boolean {
+    return Boolean(narrowViewportQuery()?.matches)
+  }
+
+  function hasOpenTopLayer(): boolean {
+    if (typeof document === 'undefined') return false
+    if (document.querySelector('dialog[open]')) return true
+    try {
+      return document.querySelector('[popover]:popover-open') !== null
+    } catch {
+      return false
     }
+  }
+
+  const initialDrawerOpen = loadDrawerOpen()
+  const initialNarrowViewport = readNarrowViewport()
+  let drawerOpen = $state(initialDrawerOpen)
+  let isNarrowViewport = $state(initialNarrowViewport)
+  let overlayOpen = $state(false)
+  let toggleButtonEl = $state<HTMLButtonElement | null>(null)
+  const effectiveDrawerOpen = $derived(
+    isNarrowViewport ? overlayOpen : drawerOpen
+  )
+
+  $effect(() => {
+    const query = narrowViewportQuery()
+    if (!query) {
+      isNarrowViewport = false
+      return
+    }
+    isNarrowViewport = query.matches
+    const onChange = (event: MediaQueryListEvent) => {
+      isNarrowViewport = event.matches
+    }
+    query.addEventListener?.('change', onChange)
+    return () => query.removeEventListener?.('change', onChange)
   })
+
   // Resize state. The width tween is suppressed while dragging: a 200ms
   // transition on a value changing every pointermove makes the edge lag the
   // cursor instead of tracking it.
   let isResizing = $state(false)
   let dragWidthRem = $state<number | null>(null)
-  const drawerShown = $derived(drawerOpen || (dragWidthRem ?? 0) > 0)
+  const drawerShown = $derived(
+    isNarrowViewport ? overlayOpen : drawerOpen || (dragWidthRem ?? 0) > 0
+  )
   let drag: DragHandle | null = null
+  let skipWidthTransition = $state(true)
+  let previousNarrowViewport = initialNarrowViewport
+
+  $effect.pre(() => {
+    const narrow = isNarrowViewport
+    if (narrow !== previousNarrowViewport) {
+      previousNarrowViewport = narrow
+      skipWidthTransition = true
+      if (narrow) {
+        drag?.cancel()
+        drag = null
+        isResizing = false
+        dragWidthRem = null
+      } else {
+        overlayOpen = false
+      }
+    }
+    if (hideDrawer) {
+      overlayOpen = false
+      return
+    }
+    if (revealDrawer) {
+      if (narrow) {
+        overlayOpen = true
+      } else {
+        drawerOpen = true
+        persistDrawerOpen(true)
+      }
+    }
+  })
+
+  function closeOverlay(options: { restoreFocus?: boolean } = {}) {
+    if (!overlayOpen) return
+    if (options.restoreFocus) {
+      skipWidthTransition = true
+      toggleButtonEl?.focus()
+    }
+    overlayOpen = false
+  }
+
+  $effect(() => {
+    if (!isNarrowViewport || !overlayOpen || typeof window === 'undefined') {
+      return
+    }
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== 'Escape' || event.defaultPrevented) return
+      if (hasOpenTopLayer()) return
+      event.preventDefault()
+      closeOverlay({ restoreFocus: true })
+    }
+    window.addEventListener('keydown', onKeyDown)
+    return () => window.removeEventListener('keydown', onKeyDown)
+  })
 
   function remPerPx(): number {
     const root = parseFloat(getComputedStyle(document.documentElement).fontSize)
@@ -123,7 +214,7 @@
   }
 
   function handleResizeStart(e: PointerEvent) {
-    if (isResizing) return
+    if (isResizing || isNarrowViewport) return
     const wasOpen = drawerOpen
     const rememberedRem = drawerWidth.rem
     const perPx = remPerPx()
@@ -182,6 +273,7 @@
   // width. The handle stays mounted in both states, so focus survives the
   // toggle.
   function handleResizeKeydown(e: KeyboardEvent) {
+    if (isNarrowViewport) return
     skipWidthTransition = true
     if (!drawerOpen) {
       if (e.key === 'ArrowRight' || e.key === 'Enter' || e.key === 'Home') {
@@ -217,6 +309,7 @@
   }
 
   function handleResizeDblclick() {
+    if (isNarrowViewport) return
     if (!drawerOpen) {
       drawerOpen = true
       persistDrawerOpen(true)
@@ -230,8 +323,6 @@
   onDestroy(() => {
     drag?.cancel()
   })
-
-  let skipWidthTransition = $state(true)
 
   $effect(() => {
     if (!skipWidthTransition) return
@@ -349,7 +440,7 @@
 
   $effect(() => {
     const body = drawerBodyEl
-    if (!drawerOpen || showEmptyState || !body) return
+    if (!effectiveDrawerOpen || showEmptyState || !body) return
 
     // The virtual-list package makes its scroll viewport focusable. Rows own
     // keyboard entry here, so leaving the viewport in the tab order creates a
@@ -439,8 +530,17 @@
     if (nextIndex !== currentIndex) void focusDrawerItem(nextIndex)
   }
 
+  function handleListClick(event: MouseEvent) {
+    if (!isNarrowViewport || !overlayOpen || event.defaultPrevented) return
+    const wrapper = drawerItemFromEvent(event)
+    if (!wrapper) return
+    const control = itemControl(wrapper)
+    if (control?.matches(':disabled, [aria-disabled="true"]')) return
+    closeOverlay()
+  }
+
   $effect(() => {
-    if (!drawerOpen) {
+    if (!effectiveDrawerOpen) {
       lastScrolledSelection = null
       renderedRange = { start: 0, end: 1 }
     }
@@ -500,7 +600,7 @@
 
   $effect(() => {
     const id = selectedID
-    if (!drawerOpen || !vlistRef || !id) return
+    if (!effectiveDrawerOpen || !vlistRef || !id) return
     if (id === lastScrolledSelection) return
     const idx = items.findIndex(item => itemKey(item) === id)
     if (idx < 0) return
@@ -527,25 +627,33 @@
     {#snippet navigationLeading()}
       {#if !hideDrawer}
         <PanelToggle
+          bind:element={toggleButtonEl}
           side="left"
-          open={drawerOpen}
+          open={effectiveDrawerOpen}
           controls={drawerPanelID}
           onclick={event => {
             skipWidthTransition = event.detail === 0
-            drawerOpen = !drawerOpen
-            persistDrawerOpen(drawerOpen)
+            if (isNarrowViewport) {
+              overlayOpen = !overlayOpen
+            } else {
+              drawerOpen = !drawerOpen
+              persistDrawerOpen(drawerOpen)
+            }
           }}
         />
       {/if}
     {/snippet}
   </WorkspaceToolbar>
   {#if banner}<div class="min-w-0 shrink-0">{@render banner()}</div>{/if}
-  <div class="signal-drawer drawer drawer-open">
+  <div
+    class="signal-drawer drawer drawer-open"
+    class:signal-drawer--overlay={isNarrowViewport}
+  >
     <input
       id={drawerID}
       type="checkbox"
       class="drawer-toggle signal-drawer-toggle"
-      checked={drawerOpen}
+      checked={effectiveDrawerOpen}
       disabled
       aria-hidden="true"
       tabindex="-1"
@@ -556,7 +664,16 @@
         id={drawerPanelID}
         class="signal-drawer__panel flex h-full flex-col"
         class:signal-drawer__panel--instant={skipWidthTransition || isResizing}
-        style:width={`${dragWidthRem ?? (drawerOpen ? drawerWidth.rem : 0)}rem`}
+        class:signal-drawer__panel--overlay={isNarrowViewport}
+        class:signal-drawer__panel--overlay-open={isNarrowViewport &&
+          overlayOpen}
+        class:border-r={isNarrowViewport && overlayOpen}
+        class:border-base-300={isNarrowViewport && overlayOpen}
+        style:width={isNarrowViewport
+          ? overlayOpen
+            ? `min(${drawerWidth.rem}rem, 360px, 85vw)`
+            : '0px'
+          : `${dragWidthRem ?? (drawerOpen ? drawerWidth.rem : 0)}rem`}
       >
         <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
         <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
@@ -568,7 +685,7 @@
           onkeydown={handleResizeKeydown}
           role="separator"
           aria-orientation="vertical"
-          aria-label={drawerOpen ? 'Resize the list' : 'Open the list'}
+          aria-label={effectiveDrawerOpen ? 'Resize the list' : 'Open the list'}
           aria-valuenow={Math.round(drawerWidth.rem)}
           aria-valuemin={MIN_DRAWER_WIDTH_REM}
           aria-valuemax={MAX_DRAWER_WIDTH_REM}
@@ -583,7 +700,9 @@
           aria-hidden={!drawerShown}
         >
           <PanelClip
-            minimumSize={emptyDrawer ? 0 : remToPx(MIN_DRAWER_WIDTH_REM)}
+            minimumSize={emptyDrawer || isNarrowViewport
+              ? 0
+              : remToPx(MIN_DRAWER_WIDTH_REM)}
           >
             {#if drawerContent}
               {@render drawerContent()}
@@ -606,10 +725,12 @@
               {/if}
               {#if !emptyDrawer}
                 <!-- svelte-ignore a11y_no_static_element_interactions -->
+                <!-- svelte-ignore a11y_click_events_have_key_events -->
                 <div
                   class="signal-drawer__body"
                   class:signal-drawer__body--after-controls={!!drawerControls}
                   bind:this={drawerBodyEl}
+                  onclick={handleListClick}
                   onfocusin={handleListFocusin}
                   onkeydown={handleListKeydown}
                   onscrollcapture={handleListScroll}
@@ -684,6 +805,14 @@
           </button>
         {/if}
       </div>
+      {#if isNarrowViewport && overlayOpen}
+        <button
+          type="button"
+          class="signal-drawer__backdrop"
+          aria-label="Close list drawer"
+          onclick={event => closeOverlay({ restoreFocus: event.detail === 0 })}
+        ></button>
+      {/if}
     </div>
 
     <div class="drawer-content min-h-0 min-w-0">
@@ -735,6 +864,64 @@
   .signal-drawer__panel--instant,
   .signal-drawer__panel--instant .signal-drawer__contents {
     transition: none !important;
+  }
+
+  /* Overlay drawer layout for narrow viewports below 768px */
+  .signal-drawer.signal-drawer--overlay {
+    @apply relative;
+    z-index: 20;
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .signal-drawer.signal-drawer--overlay :global(.drawer-content) {
+    grid-column-start: 1;
+  }
+
+  .signal-drawer.signal-drawer--overlay :global(.drawer-side) {
+    position: absolute;
+    inset: 0;
+    z-index: 40;
+    display: flex;
+    flex-direction: row;
+    align-items: stretch;
+    width: auto;
+    height: auto;
+    overflow: hidden;
+    overscroll-behavior: contain;
+    pointer-events: none;
+  }
+
+  .signal-drawer__panel.signal-drawer__panel--overlay {
+    @apply relative z-[1] shrink-0;
+    max-width: 85vw;
+    visibility: hidden;
+    pointer-events: none;
+    transition: none !important;
+  }
+
+  .signal-drawer__panel.signal-drawer__panel--overlay-open {
+    @apply pointer-events-auto;
+    padding-top: var(--layout-gap);
+    padding-inline-end: var(--layout-gap);
+    visibility: visible;
+  }
+
+  .signal-drawer__panel.signal-drawer__panel--overlay .signal-drawer__contents {
+    transition: none !important;
+  }
+
+  .signal-drawer.signal-drawer--overlay .signal-drawer__resize {
+    display: none;
+  }
+
+  .signal-drawer__backdrop {
+    @apply relative z-0 flex-1 min-w-0 self-stretch border-0 p-0 m-0 cursor-pointer pointer-events-auto;
+    background-color: rgb(0 0 0 / 32%);
+  }
+
+  .signal-drawer__backdrop:focus-visible {
+    outline: var(--focus-ring-width) solid var(--focus-ring-color);
+    outline-offset: -2px;
   }
 
   /* Sits on the panel's trailing edge. The shared .col-resize-bar supplies the cursor, hit width

@@ -274,3 +274,185 @@ for (const reducedMotion of ['no-preference', 'reduce'] as const) {
     expect(errors).toEqual([])
   })
 }
+
+test('narrow viewports keep main and detail usable and toggle list as a dismissible overlay', async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 430, height: 800 })
+  const errors: string[] = []
+  page.on('pageerror', error => errors.push(error.message))
+  await page.addInitScript(() => {
+    localStorage.setItem('signal-drawer:open', 'true')
+    localStorage.setItem('signal-detail:open', 'true')
+    localStorage.setItem('signal-drawer-width', '28')
+  })
+  await page.route('**/api/import-config', route =>
+    route.fulfill({ json: { otlpHttpPort: 4318 } })
+  )
+  await routeTelemetry(page, async route => {
+    const { id, method } = route.request().postDataJSON()
+    const traceID = 'a'.repeat(32)
+    const spanID = '1'.repeat(16)
+    const result =
+      method === 'getStats'
+        ? {
+            traces: {
+              traceCount: 1,
+              spanCount: 1,
+              serviceCount: 1,
+              errorCount: 0,
+              lastReceived: '1700000000000000000',
+            },
+            logs: { logCount: 0, errorCount: 0, lastReceived: null },
+            metrics: {
+              metricCount: 0,
+              dataPointCount: 0,
+              lastReceived: null,
+            },
+            rejections: [],
+          }
+        : method === 'discoverTelemetry'
+          ? { rows: [], truncated: false }
+          : method === 'searchTraceSummaries'
+            ? [
+                {
+                  traceID,
+                  hasRootSpan: true,
+                  rootSpan: {
+                    name: 'GET /checkout',
+                    serviceName: 'checkout',
+                  },
+                  startTime: '1700000000000000000',
+                  durationNs: '120000000',
+                  spanCount: 1,
+                  errorCount: 0,
+                  serviceBreakdown: [
+                    { key: 'service:checkout', label: 'checkout', count: 1 },
+                  ],
+                },
+              ]
+            : method === 'getTraceView'
+              ? {
+                  traceID,
+                  traceStart: '1700000000000000000',
+                  unplacedSpanCount: 0,
+                  resources: {
+                    0: {
+                      attributes: [
+                        {
+                          key: 'service.name',
+                          value: { kind: 'string', value: 'checkout' },
+                        },
+                      ],
+                      droppedAttributesCount: 0,
+                    },
+                  },
+                  scopes: {
+                    0: {
+                      name: 'checkout',
+                      version: '',
+                      attributes: [],
+                      droppedAttributesCount: 0,
+                    },
+                  },
+                  spans: [
+                    {
+                      depth: 0,
+                      matched: true,
+                      spanData: {
+                        spanID,
+                        parentSpanID: null,
+                        name: 'GET /checkout',
+                        traceState: '',
+                        flags: 1,
+                        kindCode: 2,
+                        kind: 'Server',
+                        start: '0',
+                        dur: '120000000',
+                        r: 0,
+                        s: 0,
+                        attributes: [],
+                        links: [],
+                        events: [],
+                        droppedAttributesCount: 0,
+                        droppedEventsCount: 0,
+                        droppedLinksCount: 0,
+                        statusCodeValue: 1,
+                        statusCode: 'Ok',
+                        statusMessage: '',
+                      },
+                    },
+                  ],
+                }
+              : []
+    await route.fulfill({ json: { jsonrpc: '2.0', id, result } })
+  })
+
+  await page.goto('/traces?time=all')
+
+  const main = page.locator('.page-layout__main-chrome')
+  const details = page.locator('#signal-drawer-detail')
+  const panel = page.locator('#signal-drawer-panel')
+  const drawerSide = page.locator('.signal-drawer--overlay .drawer-side')
+  const openSidebar = page.getByRole('button', {
+    name: 'Open sidebar',
+    exact: true,
+  })
+
+  await expect(openSidebar).toBeVisible()
+  await expect(openSidebar).toHaveAttribute('aria-expanded', 'false')
+  await expect(drawerSide).toHaveCSS('position', 'absolute')
+  await expect(drawerSide).toHaveCSS('z-index', '40')
+  await expect(drawerSide).toHaveCSS('pointer-events', 'none')
+  await expect(panel).toBeHidden()
+  await expect(
+    page.getByRole('button', { name: 'Close list drawer', exact: true })
+  ).toHaveCount(0)
+
+  await expect
+    .poll(async () => (await main.boundingBox())?.width ?? 0)
+    .toBeGreaterThan(300)
+  await expect
+    .poll(async () => (await details.boundingBox())?.width ?? 0)
+    .toBeGreaterThan(300)
+
+  await openSidebar.click()
+
+  const collapseSidebar = page.getByRole('button', {
+    name: 'Collapse sidebar',
+    exact: true,
+  })
+  const backdrop = page.getByRole('button', {
+    name: 'Close list drawer',
+    exact: true,
+  })
+  await expect(collapseSidebar).toHaveAttribute('aria-expanded', 'true')
+  await expect(backdrop).toBeVisible()
+  await expect(panel).toBeVisible()
+  await expect(
+    page.locator('#signal-drawer-panel .signal-drawer__resize')
+  ).toBeHidden()
+
+  const panelBox = (await panel.boundingBox())!
+  expect(panelBox.width).toBeGreaterThan(0)
+  expect(panelBox.width).toBeLessThanOrEqual(430 * 0.85)
+  expect((await main.boundingBox())!.width).toBeGreaterThan(300)
+  expect((await details.boundingBox())!.width).toBeGreaterThan(300)
+
+  await backdrop.click()
+  await expect(openSidebar).toHaveAttribute('aria-expanded', 'false')
+  await expect(backdrop).toHaveCount(0)
+  await expect(panel).toBeHidden()
+
+  await openSidebar.click()
+  await expect(collapseSidebar).toHaveAttribute('aria-expanded', 'true')
+  await page.keyboard.press('Escape')
+  await expect(openSidebar).toHaveAttribute('aria-expanded', 'false')
+  await expect(openSidebar).toBeFocused()
+  await expect(panel).toBeHidden()
+
+  expect(
+    await page.evaluate(() => localStorage.getItem('signal-drawer:open'))
+  ).toBe('true')
+  expect(errors).toEqual([])
+})

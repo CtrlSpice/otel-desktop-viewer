@@ -690,6 +690,7 @@ test('oversized service tooltips remain scrollable and selectable on a narrow vi
   })
   await page.setViewportSize({ width: 390, height: 844 })
   await page.goto('/traces')
+  await page.getByRole('button', { name: 'Open sidebar', exact: true }).click()
   const segment = page.locator('.breakdown-segment').first()
   await segment.hover()
   const tooltip = page.locator('.breakdown-tooltip:popover-open')
@@ -1851,6 +1852,11 @@ test.describe('home page accessibility', () => {
           localStorage.setItem('signal-drawer:open', 'true')
         )
         await page.goto(`/${signal}`)
+        if (width < 768) {
+          await page
+            .getByRole('button', { name: 'Open sidebar', exact: true })
+            .click()
+        }
         const trigger = page.getByRole('button', { name: /^Sort by:/ })
         await trigger.click()
         await page

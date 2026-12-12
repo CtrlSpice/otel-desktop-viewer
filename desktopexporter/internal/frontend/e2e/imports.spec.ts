@@ -489,6 +489,9 @@ for (const theme of ['madoromi-aki-hiru', 'madoromi-aki-yoru']) {
       .analyze()
     expect(scan.violations).toEqual([])
     await page.setViewportSize({ width: 390, height: 844 })
+    await page
+      .getByRole('button', { name: 'Open sidebar', exact: true })
+      .click()
     await expect(files).toBeVisible()
     await expect(requests).toBeVisible()
     expect(
