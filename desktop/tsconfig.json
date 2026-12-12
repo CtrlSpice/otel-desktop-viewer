@@ -11,7 +11,8 @@
     "forceConsistentCasingInFileNames": true,
     "skipLibCheck": true,
     "declaration": false,
-    "sourceMap": false
+    "sourceMap": false,
+    "rewriteRelativeImportExtensions": true
   },
   "include": [
     "src/main.ts",
@@ -19,6 +20,7 @@
     "src/ready-line.ts",
     "src/runtime-policy.ts",
     "src/recovery-settings.ts",
+    "src/re2-pattern.ts",
     "src/preload.cts",
     "src/recovery-preload.cts",
     "src/recovery-renderer.ts"

@@ -20,6 +20,7 @@ import (
 
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/server/rpc"
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store"
+	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/logs"
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/spans"
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/telemetry"
 	"github.com/CtrlSpice/otel-desktop-viewer/skills"
@@ -27,6 +28,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"go.opentelemetry.io/collector/component/componenttest"
 	"go.opentelemetry.io/collector/pdata/pcommon"
+	"go.opentelemetry.io/collector/pdata/plog"
 	"go.opentelemetry.io/collector/pdata/ptrace"
 	"go.opentelemetry.io/otel/codes"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
@@ -246,8 +248,11 @@ func TestRPCHandlerInvalidJSON(t *testing.T) {
 	err = json.Unmarshal(body, &response)
 	assert.Nilf(t, err, "could not unmarshal response: %v", err)
 
-	// Should be a JSON-RPC parse error
+	// Should be a JSON-RPC parse error with explicit id: null
 	assert.Equal(t, "2.0", response["jsonrpc"])
+	idVal, hasID := response["id"]
+	assert.True(t, hasID, "JSON-RPC error response must include id key")
+	assert.Nil(t, idVal)
 	assert.NotNil(t, response["error"])
 	errorObj := response["error"].(map[string]any)
 	assert.Equal(t, float64(-32700), errorObj["code"]) // Parse error code
@@ -272,6 +277,9 @@ func TestRPCHandlerOversizedBody(t *testing.T) {
 	require.NoError(t, err)
 
 	assert.Equal(t, "2.0", response["jsonrpc"])
+	idVal, hasID := response["id"]
+	assert.True(t, hasID, "JSON-RPC error response must include id key")
+	assert.Nil(t, idVal)
 	assert.NotNil(t, response["error"])
 	errorObj := response["error"].(map[string]any)
 	assert.Equal(t, float64(-32600), errorObj["code"]) // Invalid Request code
@@ -660,4 +668,220 @@ func TestServerStartAfterShutdownReturnsErrServerClosed(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, s.Shutdown(context.Background()))
 	require.ErrorIs(t, s.Start(), http.ErrServerClosed)
+}
+
+func TestRPCHandlerRejectsNotificationEnvelopes(t *testing.T) {
+	testServer, str, teardown := setupServerWithStore(t)
+	defer teardown()
+
+	batch := plog.NewLogs()
+	rec := batch.ResourceLogs().AppendEmpty().ScopeLogs().AppendEmpty().LogRecords().AppendEmpty()
+	rec.Body().SetStr("keep-log")
+	require.NoError(t, str.WithConn(func(conn driver.Conn) error {
+		return logs.Ingest(context.Background(), conn, batch)
+	}))
+
+	for _, payload := range []string{
+		`{"jsonrpc":"2.0","method":"clearLogs"}`,
+		`{"jsonrpc":"2.0","method":"clearLogs","id":null}`,
+	} {
+		res, err := http.Post(fmt.Sprintf("%s/rpc", testServer.URL), "application/json", strings.NewReader(payload))
+		require.NoError(t, err)
+		body, readErr := io.ReadAll(res.Body)
+		res.Body.Close()
+		require.NoError(t, readErr)
+		require.Equal(t, http.StatusOK, res.StatusCode)
+
+		var response map[string]any
+		require.NoError(t, json.Unmarshal(body, &response))
+		assert.Equal(t, "2.0", response["jsonrpc"])
+		idVal, hasID := response["id"]
+		assert.True(t, hasID, "JSON-RPC error response must include id key for %s", payload)
+		assert.Nil(t, idVal)
+		assert.Nil(t, response["result"])
+		errObj, ok := response["error"].(map[string]any)
+		require.True(t, ok, "expected JSON-RPC error object for %s", payload)
+		assert.Equal(t, float64(-32600), errObj["code"])
+	}
+
+	var count int
+	require.NoError(t, str.WithDBRead(func(db *sql.DB) error {
+		return db.QueryRowContext(context.Background(), "select count(*) from logs").Scan(&count)
+	}))
+	assert.Equal(t, 1, count, "notification must not invoke clearLogs")
+}
+
+func TestRPCHandlerEnvelopeStrictnessAndErrorID(t *testing.T) {
+	str, err := store.NewStore(context.Background(), "", zap.NewNop())
+	require.NoError(t, err)
+	defer str.Close()
+
+	batch := plog.NewLogs()
+	rec := batch.ResourceLogs().AppendEmpty().ScopeLogs().AppendEmpty().LogRecords().AppendEmpty()
+	rec.Body().SetStr("keep-log")
+	require.NoError(t, str.WithConn(func(conn driver.Conn) error {
+		return logs.Ingest(context.Background(), conn, batch)
+	}))
+
+	s, err := NewServer("127.0.0.1:0", 0, str, zap.NewNop(), telemetry.Disabled())
+	require.NoError(t, err)
+
+	postRPC := func(body string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, "/rpc", strings.NewReader(body))
+		w := httptest.NewRecorder()
+		s.server.Handler.ServeHTTP(w, req)
+		return w
+	}
+
+	oversizedIntID := strings.Repeat("9", 257)
+	for _, tc := range []struct {
+		name     string
+		body     string
+		wantCode int
+		wantID   string
+	}{
+		{
+			name:     "case-folded envelope keys",
+			body:     `{"JSONRPC":"2.0","ID":1,"METHOD":"clearLogs"}`,
+			wantCode: -32600,
+			wantID:   "null",
+		},
+		{
+			name:     "null id with case-folded ID",
+			body:     `{"jsonrpc":"2.0","id":null,"ID":1,"method":"clearLogs"}`,
+			wantCode: -32600,
+			wantID:   "null",
+		},
+		{
+			name:     "duplicate exact id",
+			body:     `{"jsonrpc":"2.0","id":1,"id":2,"method":"clearLogs"}`,
+			wantCode: -32600,
+			wantID:   "null",
+		},
+		{
+			name:     "unknown envelope key echoes large numeric id",
+			body:     `{"jsonrpc":"2.0","id":9007199254740993,"method":"getStats","extra":1}`,
+			wantCode: -32600,
+			wantID:   "9007199254740993",
+		},
+		{
+			name:     "duplicate method echoes large numeric id",
+			body:     `{"jsonrpc":"2.0","id":9007199254740993,"method":"getStats","method":"clearLogs"}`,
+			wantCode: -32600,
+			wantID:   "9007199254740993",
+		},
+		{
+			name:     "bad jsonrpc version echoes large numeric id",
+			body:     `{"jsonrpc":"1.0","id":9007199254740993,"method":"getStats"}`,
+			wantCode: -32600,
+			wantID:   "9007199254740993",
+		},
+		{
+			name:     "missing method echoes string id",
+			body:     `{"jsonrpc":"2.0","id":"req-1"}`,
+			wantCode: -32600,
+			wantID:   `"req-1"`,
+		},
+		{
+			name:     "empty method echoes large numeric id",
+			body:     `{"jsonrpc":"2.0","id":18446744073709551615,"method":""}`,
+			wantCode: -32600,
+			wantID:   "18446744073709551615",
+		},
+		{
+			name:     "oversized integer id emits null id",
+			body:     `{"jsonrpc":"2.0","id":` + oversizedIntID + `,"method":"getStats"}`,
+			wantCode: -32600,
+			wantID:   "null",
+		},
+		{
+			name:     "non-object JSON emits null id",
+			body:     `[]`,
+			wantCode: -32600,
+			wantID:   "null",
+		},
+		{
+			name:     "trailing JSON token emits null id parse error",
+			body:     `{"jsonrpc":"2.0","id":1,"method":"getStats"} 1`,
+			wantCode: -32700,
+			wantID:   "null",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			w := postRPC(tc.body)
+			require.Equal(t, http.StatusOK, w.Code)
+			var env map[string]json.RawMessage
+			require.NoError(t, json.Unmarshal(w.Body.Bytes(), &env))
+			rawID, hasID := env["id"]
+			require.True(t, hasID, "response must contain explicit id field")
+			assert.Equal(t, tc.wantID, strings.TrimSpace(string(rawID)))
+			var errObj struct {
+				Code int `json:"code"`
+			}
+			require.NoError(t, json.Unmarshal(env["error"], &errObj))
+			assert.Equal(t, tc.wantCode, errObj.Code)
+		})
+	}
+
+	var count int
+	require.NoError(t, str.WithDBRead(func(db *sql.DB) error {
+		return db.QueryRowContext(context.Background(), "select count(*) from logs").Scan(&count)
+	}))
+	assert.Equal(t, 1, count, "rejected envelopes must not invoke clearLogs")
+}
+
+func TestRPCPreservesExactLargeIntegerIDsAndRejectsMalformedRegexWith400Or32007(t *testing.T) {
+	str, err := store.NewStore(context.Background(), "", zap.NewNop())
+	require.NoError(t, err)
+	defer str.Close()
+
+	s, err := NewServer("127.0.0.1:0", 0, str, zap.NewNop(), telemetry.Disabled())
+	require.NoError(t, err)
+
+	postRPC := func(body string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, "/rpc", strings.NewReader(body))
+		w := httptest.NewRecorder()
+		s.server.Handler.ServeHTTP(w, req)
+		return w
+	}
+
+	for _, idToken := range []string{"9007199254740993", "18446744073709551615", "0", `"abc-123"`} {
+		w := postRPC(`{"jsonrpc":"2.0","id":` + idToken + `,"method":"getStats","params":[]}`)
+		require.Equal(t, http.StatusOK, w.Code)
+		var env map[string]json.RawMessage
+		require.NoError(t, json.Unmarshal(w.Body.Bytes(), &env))
+		assert.Equal(t, idToken, strings.TrimSpace(string(env["id"])), "exact JSON-RPC id %s must survive round-trip", idToken)
+		assert.Nil(t, env["error"])
+	}
+
+	for _, badID := range []string{"1.5", "true", "[]", "{}"} {
+		w := postRPC(`{"jsonrpc":"2.0","id":` + badID + `,"method":"getStats","params":[]}`)
+		require.Equal(t, http.StatusOK, w.Code)
+		var resp struct {
+			Error struct {
+				Code int `json:"code"`
+			} `json:"error"`
+		}
+		require.NoError(t, json.Unmarshal(w.Body.Bytes(), &resp))
+		assert.Equal(t, -32600, resp.Error.Code, badID)
+	}
+
+	// Verify M3: malformed regex query returns JSON-RPC -32007 on /rpc and HTTP 400 on /api/data/.
+	malformedQuery := `{"id":"q1","type":"condition","query":{"field":{"name":"body","searchScope":"field"},"fieldOperator":"REGEXP","value":"[unclosed"}}`
+	rpcW := postRPC(`{"jsonrpc":"2.0","id":9007199254740993,"method":"searchLogSummaries","params":{"startTime":null,"endTime":null,"query":` + malformedQuery + `}}`)
+	require.Equal(t, http.StatusOK, rpcW.Code)
+	var errEnv struct {
+		ID    json.RawMessage `json:"id"`
+		Error struct {
+			Code int `json:"code"`
+		} `json:"error"`
+	}
+	require.NoError(t, json.Unmarshal(rpcW.Body.Bytes(), &errEnv))
+	assert.Equal(t, "9007199254740993", strings.TrimSpace(string(errEnv.ID)))
+	assert.Equal(t, rpc.ErrCodeInvalidQuery, errEnv.Error.Code)
+
+	arrowReq := httptest.NewRequest(http.MethodPost, "/api/data/searchLogPage", strings.NewReader(`{"startTime":null,"endTime":null,"query":`+malformedQuery+`}`))
+	arrowW := httptest.NewRecorder()
+	s.server.Handler.ServeHTTP(arrowW, arrowReq)
+	require.Equal(t, http.StatusBadRequest, arrowW.Code)
 }

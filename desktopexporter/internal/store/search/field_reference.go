@@ -122,9 +122,12 @@ func Resolver(defaultOwner string, owners map[string]ValueOwner,
 		}
 		if document, ok := owner.Documents[root]; ok && len(ref.Path) > 1 {
 			expression, err := ResolveValue(document, ref.Path[1:], ref.Type, params)
+			if err != nil {
+				return nil, err
+			}
 			expression.Correlation = owner.Correlation
-			expression.MissingIsNull = ref.Owner == "resource" || ref.Owner == "scope"
-			return []ResolvedExpression{expression}, err
+			expression.MissingIsNull = true
+			return []ResolvedExpression{expression}, nil
 		}
 		if len(ref.Path) != 1 {
 			return nil, fmt.Errorf("unknown owner path: %w", ErrInvalidQuery)

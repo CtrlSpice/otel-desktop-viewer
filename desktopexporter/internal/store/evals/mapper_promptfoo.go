@@ -103,7 +103,7 @@ func MapPromptfooDocument(doc Value, fileStem string, sourcePath *string, observ
 }
 
 func matchPromptfooMeta(row Value, promptIdx *uint64, promptMetas []promptfooPromptMeta) *promptfooPromptMeta {
-	if promptIdx != nil && int(*promptIdx) < len(promptMetas) {
+	if promptIdx != nil && *promptIdx < uint64(len(promptMetas)) {
 		return &promptMetas[int(*promptIdx)]
 	}
 	if pID := OptString(row.Field("promptId", "prompt_id")); pID != nil {

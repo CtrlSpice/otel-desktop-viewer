@@ -8,11 +8,14 @@ import (
 	"testing"
 
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/logs"
+	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/metrics"
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/search"
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/spans"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.opentelemetry.io/collector/pdata/plog"
+	"go.opentelemetry.io/collector/pdata/pmetric"
+	"go.opentelemetry.io/collector/pdata/ptrace"
 	"go.uber.org/zap"
 )
 
@@ -107,4 +110,127 @@ func TestMembershipExcludesSQLNull(t *testing.T) {
 			assert.Equal(t, 1, count)
 		})
 	}
+}
+
+func TestIsNullMatchesAbsentScopedAttributesAcrossSignals(t *testing.T) {
+	ctx := t.Context()
+	s, err := NewStore(ctx, "", zap.NewNop())
+	require.NoError(t, err)
+	defer s.Close()
+
+	// Log 1: no attributes, scalar body. Log 2: missing is int64 (wrong type for string). Log 3: missing is string "present".
+	ld := plog.NewLogs()
+	logRecs := ld.ResourceLogs().AppendEmpty().ScopeLogs().AppendEmpty().LogRecords()
+	l1 := logRecs.AppendEmpty()
+	l1.SetTimestamp(10)
+	l1.Body().SetStr("plain")
+	l2 := logRecs.AppendEmpty()
+	l2.SetTimestamp(10)
+	l2.Attributes().PutInt("missing", 42)
+	l3 := logRecs.AppendEmpty()
+	l3.SetTimestamp(10)
+	l3.Attributes().PutStr("missing", "present")
+	require.NoError(t, s.WithConn(func(conn driver.Conn) error { return logs.Ingest(ctx, conn, ld) }))
+
+	// Span 1: no attributes. Span 2: missing is string "present".
+	td := ptrace.NewTraces()
+	spanSlice := td.ResourceSpans().AppendEmpty().ScopeSpans().AppendEmpty().Spans()
+	s1 := spanSlice.AppendEmpty()
+	s1.SetTraceID([16]byte{15: 1})
+	s1.SetSpanID([8]byte{7: 1})
+	s1.SetStartTimestamp(10)
+	s1.SetEndTimestamp(20)
+	s2 := spanSlice.AppendEmpty()
+	s2.SetTraceID([16]byte{15: 2})
+	s2.SetSpanID([8]byte{7: 2})
+	s2.SetStartTimestamp(10)
+	s2.SetEndTimestamp(20)
+	s2.Attributes().PutStr("missing", "present")
+	require.NoError(t, s.WithConn(func(conn driver.Conn) error { return spans.Ingest(ctx, conn, td) }))
+
+	// Metric 1: datapoint with no attributes. Metric 2: datapoint with missing = "present".
+	md := pmetric.NewMetrics()
+	metricSlice := md.ResourceMetrics().AppendEmpty().ScopeMetrics().AppendEmpty().Metrics()
+	m1 := metricSlice.AppendEmpty()
+	m1.SetName("metric.absent")
+	dp1 := m1.SetEmptyGauge().DataPoints().AppendEmpty()
+	dp1.SetTimestamp(10)
+	dp1.SetDoubleValue(1)
+	m2 := metricSlice.AppendEmpty()
+	m2.SetName("metric.present")
+	dp2 := m2.SetEmptyGauge().DataPoints().AppendEmpty()
+	dp2.SetTimestamp(10)
+	dp2.SetDoubleValue(2)
+	dp2.Attributes().PutStr("missing", "present")
+	require.NoError(t, s.WithConn(func(conn driver.Conn) error { return metrics.Ingest(ctx, conn, md) }))
+
+	queryFor := func(owner string, path []any, typ string) map[string]any {
+		return map[string]any{
+			"type": "condition",
+			"query": map[string]any{
+				"field": map[string]any{
+					"owner": owner,
+					"path":  path,
+					"type":  typ,
+				},
+				"fieldOperator": "IS NULL",
+				"value":         "",
+			},
+		}
+	}
+
+	require.NoError(t, s.WithDBRead(func(db *sql.DB) error {
+		check := func(name string, run func() (json.RawMessage, error), wantLen int) {
+			t.Helper()
+			raw, runErr := run()
+			require.NoError(t, runErr, name)
+			var out []map[string]any
+			require.NoError(t, json.Unmarshal(raw, &out), name)
+			assert.Len(t, out, wantLen, name)
+		}
+
+		check("log attributes missing::VARCHAR IS NULL", func() (json.RawMessage, error) {
+			return logs.Search(ctx, db, BoundedTimeRange(0, 100), queryFor("log", []any{"attributes", "missing"}, "string"))
+		}, 2)
+		check("log attributes missing (untyped) IS NULL", func() (json.RawMessage, error) {
+			return logs.Search(ctx, db, BoundedTimeRange(0, 100), queryFor("log", []any{"attributes", "missing"}, ""))
+		}, 1)
+		check("log nested missing on absent/scalar parent", func() (json.RawMessage, error) {
+			return logs.Search(ctx, db, BoundedTimeRange(0, 100), queryFor("log", []any{"attributes", "missing", "child"}, "string"))
+		}, 3)
+		check("log body nested missing on scalar body", func() (json.RawMessage, error) {
+			return logs.Search(ctx, db, BoundedTimeRange(0, 100), queryFor("log", []any{"body", "missing"}, "string"))
+		}, 3)
+		check("span attributes missing::VARCHAR IS NULL", func() (json.RawMessage, error) {
+			return spans.SearchTraceSummaries(ctx, db, BoundedTimeRange(0, 100), queryFor("span", []any{"attributes", "missing"}, "string"))
+		}, 1)
+		check("datapoint attributes missing::VARCHAR IS NULL", func() (json.RawMessage, error) {
+			return metrics.SearchSummaries(ctx, db, BoundedTimeRange(0, 100), queryFor("datapoint", []any{"attributes", "missing"}, "string"))
+		}, 1)
+		check("resource attributes missing::VARCHAR IS NULL", func() (json.RawMessage, error) {
+			return logs.Search(ctx, db, BoundedTimeRange(0, 100), queryFor("resource", []any{"attributes", "missing"}, "string"))
+		}, 3)
+		check("log attributes missing::VARCHAR IS NOT NULL", func() (json.RawMessage, error) {
+			q := queryFor("log", []any{"attributes", "missing"}, "string")
+			q["query"].(map[string]any)["fieldOperator"] = "IS NOT NULL"
+			return logs.Search(ctx, db, BoundedTimeRange(0, 100), q)
+		}, 1)
+		check("indexed text combined with log attributes missing::VARCHAR IS NULL", func() (json.RawMessage, error) {
+			group := map[string]any{
+				"type": "group",
+				"group": map[string]any{
+					"logicalOperator": "AND",
+					"children": []any{
+						map[string]any{
+							"type":  "text",
+							"query": map[string]any{"fieldOperator": "CONTAINS", "value": "plain"},
+						},
+						queryFor("log", []any{"attributes", "missing"}, "string"),
+					},
+				},
+			}
+			return logs.Search(ctx, db, BoundedTimeRange(0, 100), group)
+		}, 1)
+		return nil
+	}))
 }

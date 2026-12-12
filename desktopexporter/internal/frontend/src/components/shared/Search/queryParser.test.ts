@@ -1014,4 +1014,16 @@ describe('review findings', () => {
       /field operator value/
     )
   })
+
+  it('clamps trailing missing-operand diagnostic spans to input bounds', () => {
+    for (const input of ['name=', 'name= ', 'name = 1 LIMIT ']) {
+      const errors = validateQuery(input, fields)
+      expect(errors.length).toBeGreaterThan(0)
+      for (const error of errors) {
+        expect(error.from).toBeGreaterThanOrEqual(0)
+        expect(error.to).toBeGreaterThanOrEqual(error.from)
+        expect(error.to).toBeLessThanOrEqual(input.length)
+      }
+    }
+  })
 })

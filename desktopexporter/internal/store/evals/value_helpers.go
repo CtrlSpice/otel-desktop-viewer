@@ -329,17 +329,19 @@ func ParseTimestampNanos(v Value) *uint64 {
 }
 
 func epochIntToNanos(u uint64) *uint64 {
-	var ns uint64
+	var scale uint64 = 1
 	switch {
 	case u < 100_000_000_000:
-		ns = u * 1_000_000_000
+		scale = 1_000_000_000
 	case u < 100_000_000_000_000:
-		ns = u * 1_000_000
+		scale = 1_000_000
 	case u < 100_000_000_000_000_000:
-		ns = u * 1_000
-	default:
-		ns = u
+		scale = 1_000
 	}
+	if u > math.MaxUint64/scale {
+		return nil
+	}
+	ns := u * scale
 	return &ns
 }
 
@@ -401,4 +403,45 @@ func ComputeDuration(start, end *uint64) *uint64 {
 	}
 	d := *end - *start
 	return &d
+}
+
+// optNonEmpty returns a pointer to the trimmed string, or nil when s is blank.
+func optNonEmpty(s string) *string {
+	t := strings.TrimSpace(s)
+	if t == "" {
+		return nil
+	}
+	return &t
+}
+
+// firstPresent returns the first recorded Value in vals, preserving an explicit
+// KindNull rather than falling through to later candidates.
+func firstPresent(vals ...Value) Value {
+	for _, v := range vals {
+		if v.IsRecorded() {
+			return v
+		}
+	}
+	return Unrecorded()
+}
+
+// firstRecorded returns the first recorded non-null Value in vals, skipping
+// KindNull entries so later fallbacks still apply.
+func firstRecorded(vals ...Value) Value {
+	for _, v := range vals {
+		if v.IsRecorded() && v.Kind() != KindNull {
+			return v
+		}
+	}
+	return Unrecorded()
+}
+
+// firstString returns the first non-empty trimmed string extracted from vals.
+func firstString(vals ...Value) *string {
+	for _, v := range vals {
+		if s := OptString(v); s != nil {
+			return s
+		}
+	}
+	return nil
 }

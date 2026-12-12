@@ -132,17 +132,23 @@ export function buildChildrenBySpanID(
 function hasRelevantDescendant(
   sid: string,
   children: ReadonlyMap<string, readonly string[]>,
-  relevant: ReadonlySet<string>,
-  // Keep termination local when reported parent relationships contain cycles.
-  seen: Set<string> = new Set()
+  relevant: ReadonlySet<string>
 ): boolean {
-  if (seen.has(sid)) return false
-  seen.add(sid)
-  const kids = children.get(sid)
-  if (!kids) return false
-  for (const kid of kids) {
-    if (relevant.has(kid)) return true
-    if (hasRelevantDescendant(kid, children, relevant, seen)) return true
+  // Iterative DFS keeps deep acyclic traces off the call stack while the seen
+  // set preserves termination when reported parentSpanID links form cycles.
+  const seen = new Set<string>([sid])
+  const stack: string[] = [sid]
+  while (stack.length > 0) {
+    const current = stack.pop()!
+    const kids = children.get(current)
+    if (!kids) continue
+    for (const kid of kids) {
+      if (relevant.has(kid)) return true
+      if (!seen.has(kid)) {
+        seen.add(kid)
+        stack.push(kid)
+      }
+    }
   }
   return false
 }

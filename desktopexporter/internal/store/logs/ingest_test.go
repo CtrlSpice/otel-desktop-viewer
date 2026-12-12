@@ -11,9 +11,12 @@ import (
 	"testing"
 
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store"
+	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/ingest"
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/logs"
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/search"
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/storetest"
+	"github.com/duckdb/duckdb-go/v2"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.opentelemetry.io/collector/pdata/pcommon"
 	"go.opentelemetry.io/collector/pdata/plog"
@@ -129,4 +132,70 @@ func TestArrowPreservesReceivedFloatBitsAcrossSharedContexts(t *testing.T) {
 	s, err = store.NewStore(ctx, path, nil)
 	require.NoError(t, err)
 	verify()
+}
+
+func TestIngestReport_BeginFaultDoesNotBlameValidRows(t *testing.T) {
+	t.Parallel()
+	s, ctx := storetest.New(t)
+
+	batch := plog.NewLogs()
+	recs := batch.ResourceLogs().AppendEmpty().ScopeLogs().AppendEmpty().LogRecords()
+	recs.AppendEmpty().Body().SetStr("log-one")
+	recs.AppendEmpty().Body().SetStr("log-two")
+
+	require.NoError(t, s.WithConn(func(conn driver.Conn) error {
+		exec := conn.(driver.ExecerContext)
+		_, beginErr := exec.ExecContext(ctx, "begin transaction", nil)
+		require.NoError(t, beginErr)
+		defer func() {
+			_, _ = exec.ExecContext(ctx, "rollback", nil)
+		}()
+
+		rep, ingestErr := logs.IngestReport(ctx, conn, batch)
+		require.Error(t, ingestErr)
+		require.ErrorIs(t, ingestErr, ingest.ErrNotRowFault)
+		assert.Zero(t, rep.Count(), "transaction begin fault must not blame valid rows")
+		return nil
+	}))
+
+	assert.Zero(t, storetest.CountRows(t, s, ctx, "select count(*) from logs"))
+}
+
+type failingCommitLogConn struct {
+	*duckdb.Conn
+	commitErr error
+}
+
+func (c failingCommitLogConn) ExecContext(ctx context.Context, query string, args []driver.NamedValue) (driver.Result, error) {
+	if query == "commit" {
+		return nil, c.commitErr
+	}
+	return c.Conn.ExecContext(ctx, query, args)
+}
+
+func TestIngestReport_CommitFaultDoesNotBlameValidRows(t *testing.T) {
+	t.Parallel()
+	s, ctx := storetest.New(t)
+
+	batch := plog.NewLogs()
+	recs := batch.ResourceLogs().AppendEmpty().ScopeLogs().AppendEmpty().LogRecords()
+	recs.AppendEmpty().Body().SetStr("log-one")
+	recs.AppendEmpty().Body().SetStr("log-two")
+
+	require.NoError(t, s.WithConn(func(conn driver.Conn) error {
+		dconn, ok := conn.(*duckdb.Conn)
+		require.True(t, ok)
+		wrapped := failingCommitLogConn{
+			Conn:      dconn,
+			commitErr: driver.ErrBadConn,
+		}
+		rep, ingestErr := logs.IngestReport(ctx, wrapped, batch)
+		require.Error(t, ingestErr)
+		require.ErrorIs(t, ingestErr, ingest.ErrNotRowFault)
+		require.ErrorIs(t, ingestErr, driver.ErrBadConn)
+		assert.Zero(t, rep.Count(), "transaction commit fault must not blame valid rows")
+		return nil
+	}))
+
+	assert.Zero(t, storetest.CountRows(t, s, ctx, "select count(*) from logs"))
 }

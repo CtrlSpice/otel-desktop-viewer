@@ -105,9 +105,7 @@ func (h *Handler) getFieldValueCompletions(ctx context.Context, req *jsonrpc2.Re
 		return nil, err
 	}
 
-	// A map rather than a switch: the named-params coverage test reads
-	// Handle's dispatch cases out of this file by pattern, and a case-shaped
-	// signal dispatch would show up in it as three phantom methods.
+	// Dispatch by signal using a table so each branch shares one handler path.
 	bySignal := map[string]func(context.Context, *sql.DB, string, string, int64) (json.RawMessage, error){
 		"traces":  spans.GetFieldValueCompletions,
 		"logs":    logs.GetFieldValueCompletions,

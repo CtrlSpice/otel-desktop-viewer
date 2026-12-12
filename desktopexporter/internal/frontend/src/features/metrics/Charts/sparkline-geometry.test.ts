@@ -36,4 +36,18 @@ describe('sparkline geometry', () => {
     expect(sparklineGeometry([point], 96, 18, 1.5).path).toBe('M 0 9 L 96 9')
     expect(sparklineGeometry([point, point], 96, 18, 1.5).path).toBe('M0,9L0,9')
   })
+
+  it('normalizes overflowing ranges between extreme finite values instead of flattening', () => {
+    const extreme = [-1e308, 0, 1e308].map((value, i) => ({
+      date: new Date(i),
+      value,
+    }))
+    expect(sparklineGeometry(extreme, 96, 18, 2).path).toBe('M0,17L48,9L96,1')
+
+    const maxExtent = [-Number.MAX_VALUE, Number.MAX_VALUE].map((value, i) => ({
+      date: new Date(i),
+      value,
+    }))
+    expect(sparklineGeometry(maxExtent, 96, 18, 2).path).toBe('M0,17L96,1')
+  })
 })

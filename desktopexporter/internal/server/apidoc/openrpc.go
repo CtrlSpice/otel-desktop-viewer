@@ -147,6 +147,10 @@ func OpenRPCDocument() map[string]any {
 			}, "source", "kind", "key", "present", "valueType", "preview")),
 		}, "logRef", "timestamp", "severityText", "severityNumber", "serviceName", "bodyPreview")),
 		"LogPage": rpcObject(map[string]any{"logs": rpcSchemaRef("LogSummaries"), "total": integer}, "logs", "total"),
+		"TraceColumn": rpcObject(map[string]any{
+			"source": map[string]any{"enum": []string{"span", "resource", "scope"}},
+			"key":    text,
+		}, "source", "key"),
 		"LogColumn": rpcObject(map[string]any{
 			"source": map[string]any{"enum": []string{"log", "resource", "scope"}},
 			"kind":   map[string]any{"enum": []string{"field", "attribute"}}, "key": text,
@@ -262,7 +266,7 @@ func OpenRPCDocument() map[string]any {
 		{"getTraceAttributeDefinitionsByTraceID", "AttributeDefinitions", "List filter attributes for one trace.", "Use getTraceAttributeDefinitions for attributes across all retained traces.", 1},
 		{"getFieldValueCompletions", "StringList", "Suggest text completions for a search field.", "Returns distinct display strings. An unknown signal returns -32602. An unsupported field returns -32007.", 4},
 		{"searchAttributeMatches", "AttributeMatches", "Find attribute keys or sample typed values at a selected path, without time bounds.", "Search by key name first. Supply owner and path to search values and receive typed samples. Without a path, sampleValues is empty.", 1},
-		{"getStats", "Stats", "Check retained record counts, storage use, and ingestion rejections.", "Counts measure retained records. maxSizeBytes=0 disables the retention cap.\n\nlastReceived uses source timestamps in decimal Unix nanoseconds, or null. It does not measure arrival time:\n- Traces: latest span start.\n- Logs: latest nonzero timestamp. Uses the latest observed timestamp only if all timestamps are zero.\n- Metrics: latest datapoint timestamp.", 0},
+		{"getStats", "Stats", "Check retained record counts, storage use, and ingestion rejections.", "Counts measure retained records. maxSizeBytes=0 disables the retention cap.\n\nlastReceived uses source timestamps in decimal Unix nanoseconds, or null. It does not measure arrival time:\n- Traces: latest span start.\n- Logs: latest per-record timestamp, falling back to observedTimestamp when timestamp is zero.\n- Metrics: latest datapoint timestamp.", 0},
 		{"getTraceSpanCount", "Integer", "Count stored spans in one trace.", "Returns 0 if the trace has no stored spans.", 1},
 		{"getServiceCount", "Integer", "Count distinct services across the database.", "Counts typed service identities across retained spans, logs and Metric datapoints. A missing namespace counts as an empty namespace. A missing service name stays distinct.", 0},
 		{"getServiceLabels", "ServiceLabels", "Resolve a service reference to its full name and namespace.", "Pass the serviceIdentity from a service summary as serviceRef to get unabridged labels.", 1},
@@ -320,8 +324,16 @@ func OpenRPCDocument() map[string]any {
 				schema = rpcSchemaRef("IntInput")
 				description = "Number of matches to skip. Minimum: 0. Omit or pass null for 0. At or beyond total, logs is empty and total stays the same."
 			case "columns":
-				schema = rpcArray(rpcSchemaRef("LogColumn"))
-				description = "Select each source/kind/key once. columnValues follows request order. Omit columns or pass [] for summaries alone. Attribute keys may be empty.\n\nAllowed fields by source:\n- log: timeUnixNano, observedTimeUnixNano, severityText, severityNumber, traceId, spanId, eventName, body, flags, droppedAttributesCount.\n- resource: schemaUrl, droppedAttributesCount.\n- scope: name, version, schemaUrl, droppedAttributesCount."
+				if spec.name == "getTraceView" || spec.name == "getTraceColumnPreviews" {
+					schema = rpcArray(rpcSchemaRef("TraceColumn"))
+					description = "Select attributes for waterfall columns. Attribute keys may be empty."
+					if spec.name == "getTraceView" {
+						description = "Select attributes for waterfall columns. Omit columns or pass [] for none. Attribute keys may be empty."
+					}
+				} else {
+					schema = rpcArray(rpcSchemaRef("LogColumn"))
+					description = "Select each source/kind/key once. columnValues follows request order. Omit columns or pass [] for summaries alone. Attribute keys may be empty.\n\nAllowed fields by source:\n- log: timeUnixNano, observedTimeUnixNano, severityText, severityNumber, traceId, spanId, eventName, body, flags, droppedAttributesCount.\n- resource: schemaUrl, droppedAttributesCount.\n- scope: name, version, schemaUrl, droppedAttributesCount."
+				}
 			case "limit":
 				schema = rpcSchemaRef("IntInput")
 				description = "Positive int64. Omit or pass null for no limit."

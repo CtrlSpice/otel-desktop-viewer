@@ -1238,3 +1238,204 @@ func TestMetricSeriesOrderExactValuesAndNumbersFirst(t *testing.T) {
 		require.Less(t, slices.Index(ids, ties[0]), slices.Index(ids, ties[1]), "identity ties stay ascending")
 	}
 }
+
+func TestSearchMetricsHardeningLikeRegexpBooleanAndNegativeZeroLastValue(t *testing.T) {
+	t.Parallel()
+	s, ctx := storetest.New(t)
+	data := pmetric.NewMetrics()
+	sm := data.ResourceMetrics().AppendEmpty().ScopeMetrics().AppendEmpty()
+
+	lit := sm.Metrics().AppendEmpty()
+	lit.SetName(`100%_a\b`)
+	gLit := lit.SetEmptyGauge()
+	dp1 := gLit.DataPoints().AppendEmpty()
+	dp1.SetTimestamp(100)
+	dp1.SetDoubleValue(1.5)
+	dp1.Attributes().PutBool("flag", true)
+	dp2 := gLit.DataPoints().AppendEmpty()
+	dp2.SetTimestamp(200)
+	dp2.SetDoubleValue(math.Copysign(0, -1))
+	dp2.Attributes().PutBool("flag", true)
+
+	wild := sm.Metrics().AppendEmpty()
+	wild.SetName(`100X1a\b`)
+	dpWild := wild.SetEmptyGauge().DataPoints().AppendEmpty()
+	dpWild.SetTimestamp(100)
+	dpWild.SetDoubleValue(2.0)
+	dpWild.Attributes().PutBool("flag", false)
+
+	require.NoError(t, s.WithConn(func(conn driver.Conn) error { return metrics.Ingest(ctx, conn, data) }))
+
+	run := func(query *search.QueryNode) ([]map[string]any, error) {
+		var rows []map[string]any
+		err := s.WithDBRead(func(db *sql.DB) error {
+			raw, err := metrics.SearchSummariesWithOptions(ctx, db, store.TimeRange{}, query, search.ResultOptions{})
+			if err != nil {
+				return err
+			}
+			return json.Unmarshal(raw, &rows)
+		})
+		return rows, err
+	}
+
+	for _, tc := range []struct {
+		op   string
+		want string
+	}{
+		{"CONTAINS", `100%_a\b`},
+		{"NOT CONTAINS", `100X1a\b`},
+		{"^", `100%_a\b`},
+		{"$", `100%_a\b`},
+	} {
+		rows, err := run(&search.QueryNode{Type: "condition", Query: &search.Query{
+			Field:         &search.FieldDefinition{Name: "name", SearchScope: "field"},
+			FieldOperator: tc.op,
+			Value:         `100%_a\b`,
+		}})
+		require.NoError(t, err, tc.op)
+		require.Len(t, rows, 1, tc.op)
+		assert.Equal(t, tc.want, rows[0]["name"], tc.op)
+	}
+
+	_, err := run(&search.QueryNode{Type: "condition", Query: &search.Query{
+		Field:         &search.FieldDefinition{Name: "name", SearchScope: "field"},
+		FieldOperator: "REGEXP",
+		Value:         "[unclosed",
+	}})
+	require.ErrorIs(t, err, search.ErrInvalidQuery)
+
+	rows, err := run(&search.QueryNode{Type: "condition", Query: &search.Query{
+		Field:         &search.FieldDefinition{Owner: "datapoint", Path: []any{"attributes", "flag"}, Type: "boolean"},
+		FieldOperator: "=",
+		Value:         "TRUE",
+	}})
+	require.NoError(t, err)
+	require.Len(t, rows, 1)
+	assert.Equal(t, `100%_a\b`, rows[0]["name"])
+	// Verify L4: Gauge lastValue retains IEEE-754 negative zero sign bit.
+	assert.Equal(t, "0x8000000000000000", rows[0]["lastValue"])
+}
+
+func TestSearchMetricSummariesLastValueTieBreakAndNullTimestamp(t *testing.T) {
+	t.Parallel()
+	s, ctx := storetest.New(t)
+
+	md := pmetric.NewMetrics()
+	sm := md.ResourceMetrics().AppendEmpty().ScopeMetrics().AppendEmpty()
+
+	tie := sm.Metrics().AppendEmpty()
+	tie.SetName("tie.gauge")
+	tieGauge := tie.SetEmptyGauge()
+	dpHighID := tieGauge.DataPoints().AppendEmpty()
+	dpHighID.SetTimestamp(100)
+	dpHighID.SetDoubleValue(111.0)
+	dpHighID.Attributes().PutStr("series", "first")
+	dpLowID := tieGauge.DataPoints().AppendEmpty()
+	dpLowID.SetTimestamp(100)
+	dpLowID.SetDoubleValue(222.0)
+	dpLowID.Attributes().PutStr("series", "second")
+
+	partial := sm.Metrics().AppendEmpty()
+	partial.SetName("null.ts.partial")
+	partialSum := partial.SetEmptySum()
+	dpReal := partialSum.DataPoints().AppendEmpty()
+	dpReal.SetTimestamp(100)
+	dpReal.SetIntValue(42)
+	dpReal.Attributes().PutStr("kind", "real")
+	dpNull := partialSum.DataPoints().AppendEmpty()
+	dpNull.SetTimestamp(200)
+	dpNull.SetIntValue(999)
+	dpNull.Attributes().PutStr("kind", "null")
+
+	onlyNull := sm.Metrics().AppendEmpty()
+	onlyNull.SetName("null.ts.only")
+	dpOnlyNull := onlyNull.SetEmptyGauge().DataPoints().AppendEmpty()
+	dpOnlyNull.SetTimestamp(300)
+	dpOnlyNull.SetDoubleValue(77.0)
+
+	require.NoError(t, s.WithConn(func(conn driver.Conn) error {
+		return metrics.Ingest(ctx, conn, md)
+	}))
+
+	// Assign explicit UUIDs so insertion order and d.id tie-break order differ,
+	// and null out the synthetic null-timestamp points in metric_points.
+	require.NoError(t, s.WithDBWrite(func(db *sql.DB) error {
+		if _, err := db.ExecContext(ctx, `update metric_points set id = 'ffffffff-ffff-ffff-ffff-ffffffffffff'::uuid where double_value = 111.0`); err != nil {
+			return err
+		}
+		if _, err := db.ExecContext(ctx, `update metric_points set id = '00000000-0000-0000-0000-000000000001'::uuid where double_value = 222.0`); err != nil {
+			return err
+		}
+		if _, err := db.ExecContext(ctx, `update metric_points set timestamp = null where int_value = 999 or double_value = 77.0`); err != nil {
+			return err
+		}
+		return nil
+	}))
+
+	raw, err := storetest.Read(s, func(db *sql.DB) (json.RawMessage, error) {
+		return metrics.SearchSummaries(ctx, db, store.TimeRange{}, nil)
+	})
+	require.NoError(t, err)
+	var summaries []map[string]any
+	require.NoError(t, json.Unmarshal(raw, &summaries))
+	tieSummary := findSummary(t, summaries, "tie.gauge")
+	assert.Equal(t, "100", tieSummary["lastSeen"])
+	assert.InDelta(t, 111.0, tieSummary["lastValue"], 1e-9)
+
+	partialSummary := findSummary(t, summaries, "null.ts.partial")
+	assert.Equal(t, "100", partialSummary["lastSeen"])
+	assert.EqualValues(t, 42, partialSummary["lastValue"])
+
+	onlyNullSummary := findSummary(t, summaries, "null.ts.only")
+	assert.Nil(t, onlyNullSummary["lastSeen"])
+	assert.Nil(t, onlyNullSummary["lastValue"])
+
+	arrowRes, err := storetest.Read(s, func(db *sql.DB) (*arrowread.Result, error) {
+		return metrics.SearchArrow(ctx, db, store.TimeRange{}, nil, search.ResultOptions{})
+	})
+	require.NoError(t, err)
+	defer arrowRes.Close()
+
+	var buf bytes.Buffer
+	require.NoError(t, arrowRes.Write(ctx, &buf))
+	reader, err := ipc.NewReader(&buf)
+	require.NoError(t, err)
+	defer reader.Release()
+
+	gotArrow := map[string]struct {
+		hasLastValue bool
+		lastValue    float64
+		hasLastSeen  bool
+		lastSeen     uint64
+	}{}
+	for reader.Next() {
+		batch := reader.RecordBatch()
+		names := batch.Column(batch.Schema().FieldIndices("name")[0]).(*array.String)
+		lastVals := batch.Column(batch.Schema().FieldIndices("lastValue")[0]).(*array.Float64)
+		lastSeens := batch.Column(batch.Schema().FieldIndices("lastSeen")[0]).(*array.Uint64)
+		for i := range int(batch.NumRows()) {
+			gotArrow[names.Value(i)] = struct {
+				hasLastValue bool
+				lastValue    float64
+				hasLastSeen  bool
+				lastSeen     uint64
+			}{
+				hasLastValue: !lastVals.IsNull(i),
+				lastValue:    lastVals.Value(i),
+				hasLastSeen:  !lastSeens.IsNull(i),
+				lastSeen:     lastSeens.Value(i),
+			}
+		}
+	}
+	require.NoError(t, reader.Err())
+	require.True(t, gotArrow["tie.gauge"].hasLastValue)
+	assert.InDelta(t, 111.0, gotArrow["tie.gauge"].lastValue, 1e-9)
+	assert.Equal(t, uint64(100), gotArrow["tie.gauge"].lastSeen)
+
+	require.True(t, gotArrow["null.ts.partial"].hasLastValue)
+	assert.InDelta(t, 42.0, gotArrow["null.ts.partial"].lastValue, 1e-9)
+	assert.Equal(t, uint64(100), gotArrow["null.ts.partial"].lastSeen)
+
+	assert.False(t, gotArrow["null.ts.only"].hasLastValue)
+	assert.False(t, gotArrow["null.ts.only"].hasLastSeen)
+}

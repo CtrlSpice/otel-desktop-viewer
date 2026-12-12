@@ -303,6 +303,22 @@ describe('settings-form', () => {
         selfTelemetryEndpoint: 'http://localhost:4327/v1/traces',
       }).selfTelemetryEndpoint
     ).toBeDefined()
+    for (const rawPathUrl of [
+      'http://x/.',
+      'http://x/..',
+      'http://x/./',
+      'http://x/a/..',
+      'http://x//',
+    ]) {
+      expect(
+        validateSettingsDraft({
+          ...base,
+          selfTelemetryEnabled: true,
+          selfTelemetryEndpoint: rawPathUrl,
+        }).selfTelemetryEndpoint,
+        rawPathUrl
+      ).toBe('Endpoint URL cannot include a path.')
+    }
     expect(
       validateSettingsDraft({
         ...base,
@@ -447,13 +463,17 @@ describe('settings-form', () => {
     const edited = {
       ...base,
       blockedKeyPatterns:
-        '  (?i)^customer_id$  \n\n(?i)^customer_id$\n(?P<id>secret_[0-9]+)',
+        '  (?i)^customer_id$  \n\n(?i)^customer_id$\n(?P<id>secret_[0-9]+)\n\\10',
       blockedValues:
-        '/Users/moya\nBearer\\s+\\S+\n(?U:BEGIN.+END)\n\\x{41}+\n\\QC:\\Users\\moya\\E\n\\bacme_live_[A-Za-z0-9]{16,}',
+        '/Users/moya\nBearer\\s+\\S+\n(?U:BEGIN.+END)\n\\x{41}+\n\\QC:\\Users\\moya\\E\n\\bacme_live_[A-Za-z0-9]{16,}\n\\p{Han}',
     }
     expect(validateSettingsDraft(edited)).toEqual({})
     expect(buildSavedPayload(edited, DEFAULTS)).toEqual({
-      blockedKeyPatterns: ['(?i)^customer_id$', '(?P<id>secret_[0-9]+)'],
+      blockedKeyPatterns: [
+        '(?i)^customer_id$',
+        '(?P<id>secret_[0-9]+)',
+        '\\10',
+      ],
       blockedValues: [
         '/Users/moya',
         'Bearer\\s+\\S+',
@@ -461,6 +481,7 @@ describe('settings-form', () => {
         '\\x{41}+',
         '\\QC:\\Users\\moya\\E',
         '\\bacme_live_[A-Za-z0-9]{16,}',
+        '\\p{Han}',
       ],
     })
 

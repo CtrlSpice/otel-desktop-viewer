@@ -63,25 +63,25 @@ func IngestReport(ctx context.Context, conn driver.Conn, traces ptrace.Traces) (
 		}
 	}
 
-	// Skip ids the store already holds before writing rather than after
-	// failing: bisection would find them, but one transaction at a time.
-	skip, err := skipAlreadyStored(ctx, conn, spanKeys)
+	// Probe stored identities once, then promote duplicate contenders per key
+	// across rounds if an earlier contender fails with a row fault.
+	plan, err := newSpanDedupePlan(ctx, conn, spanKeys)
 	if err != nil {
 		return ingest.Rejected{}, err
 	}
-	for ordinal, key := range spanKeys {
-		if key.span == 0 {
-			skip[ordinal] = ErrInvalidSpanID
+
+	for {
+		skip, activeOrdinals := plan.nextRoundSkip()
+		roundRejected, writeErr := appendSpansBisecting(ctx, conn, traces, skip)
+		plan.applyRound(roundRejected, activeOrdinals, writeErr)
+		if writeErr != nil {
+			return plan.result(), writeErr
+		}
+		if len(plan.contenderKeys) == 0 {
+			break
 		}
 	}
-
-	// Pass 2: append, retrying in halves so a bad row costs only itself. The
-	// skipped ordinals go in as pre-rejected rather than being tallied on
-	// afterwards, so every rejection is built in one place and in walk order.
-	rejected, err := appendSpansBisecting(ctx, conn, traces, skip)
-	if err != nil {
-		return rejected, err
-	}
+	rejected := plan.result()
 
 	// Recorded after the appends commit, never inside them: a rejection
 	// describes a batch that succeeded, and rolling it back with a failed

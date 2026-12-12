@@ -286,14 +286,14 @@ func detectJSONStreamFormat(ctx context.Context, r io.Reader, ext string) (Sourc
 	return detectJSONStreamFormatBounded(ctx, r, ext, scanLimit)
 }
 
-func detectJSONStreamFormatBounded(ctx context.Context, r io.Reader, ext string, maxScanBytes int64) (SourceFormat, error) {
+func newJSONStreamDecoder(r io.Reader, maxScanBytes int64) (*json.Decoder, error) {
 	if maxScanBytes > 0 {
 		r = &boundedScanReader{r: r, remaining: maxScanBytes}
 	}
 	var bom [3]byte
 	n, readErr := io.ReadFull(r, bom[:])
 	if readErr != nil && !errors.Is(readErr, io.EOF) && !errors.Is(readErr, io.ErrUnexpectedEOF) {
-		return "", fmt.Errorf("%w: %w", ErrInvalidContainer, readErr)
+		return nil, fmt.Errorf("%w: %w", ErrInvalidContainer, readErr)
 	}
 	prefix := bom[:n]
 	if n == 3 && bytes.Equal(prefix, []byte{0xef, 0xbb, 0xbf}) {
@@ -302,6 +302,30 @@ func detectJSONStreamFormatBounded(ctx context.Context, r io.Reader, ext string,
 	combined := io.MultiReader(bytes.NewReader(prefix), r)
 	dec := json.NewDecoder(combined)
 	dec.UseNumber()
+	return dec, nil
+}
+
+func peekJSONRootIsArray(r io.Reader, maxScanBytes int64) (bool, error) {
+	dec, err := newJSONStreamDecoder(r, maxScanBytes)
+	if err != nil {
+		return false, err
+	}
+	tok, err := dec.Token()
+	if err != nil {
+		return false, fmt.Errorf("%w: invalid JSON: %w", ErrInvalidContainer, err)
+	}
+	delim, isDelim := tok.(json.Delim)
+	if !isDelim {
+		return false, fmt.Errorf("%w: JSON root must be an object or array", ErrInvalidContainer)
+	}
+	return delim == '[', nil
+}
+
+func detectJSONStreamFormatBounded(ctx context.Context, r io.Reader, ext string, maxScanBytes int64) (SourceFormat, error) {
+	dec, err := newJSONStreamDecoder(r, maxScanBytes)
+	if err != nil {
+		return "", err
+	}
 
 	tok, err := dec.Token()
 	if err != nil {

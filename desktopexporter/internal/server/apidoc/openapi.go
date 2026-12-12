@@ -63,6 +63,7 @@ func OpenAPIDocument() map[string]any {
 		}}},
 		"responses": map[string]any{
 			"200": apiResponse("JSON-RPC result or method error. Preserve numeric precision when parsing.", "application/json", object),
+			"403": apiResponse("Cross-origin request blocked.", "text/plain", text),
 			"500": apiResponse("Response encoding failed.", "text/plain", text),
 		},
 	}}

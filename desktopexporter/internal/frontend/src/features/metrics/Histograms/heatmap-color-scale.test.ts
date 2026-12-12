@@ -111,4 +111,17 @@ describe('computeHeatmapColorScale', () => {
     expect(scale.thresholds).toEqual([1, 2])
     expect(scale.legendEntries.map(entry => entry.label)).toEqual(['1', '2'])
   })
+
+  it('keeps legend bands distinct at and above 16,777,217 counts', () => {
+    for (const maxCount of [16_777_217, 16_777_229, 1_000_000_000]) {
+      const scale = computeHeatmapColorScale({
+        maxCount,
+        distinctNonZeroCount: 12,
+      })
+      const labels = scale.legendEntries.map(entry => entry.label)
+      expect(new Set(labels).size).toBe(labels.length)
+      expect(labels.at(-1)).toBe(maxCount.toLocaleString('en-US'))
+      expect(labels.at(-2)).not.toContain(maxCount.toLocaleString('en-US'))
+    }
+  })
 })

@@ -8,7 +8,13 @@ export type Re2ValidationResult =
   { ok: true } | ({ ok: false } & Re2ValidationFailure)
 
 type ParseStep =
-  | { ok: true; zeroLength: boolean; quantifiable: boolean }
+  | {
+      ok: true
+      zeroLength: boolean
+      quantifiable: boolean
+      canZeroOnOptional: boolean
+      maxRepeat: number
+    }
   | ({ ok: false } & Exclude<Re2ValidationFailure, { kind: 'empty-match' }>)
 
 type CharEscapeStep =
@@ -42,7 +48,263 @@ const SINGLE_LETTER_UNICODE_CATEGORIES = new Set([
   'Z',
 ])
 
-const GO_ONLY_UNICODE_PROPERTIES = new Set(['Any', 'ASCII', 'Assigned'])
+// Canonical Go 1.26 RE2 unicode.Categories, unicode.CategoryAliases, unicode.Scripts,
+// and special tables (Any, ASCII, Assigned), matching regexp/syntax.canonicalName.
+const GO_RE2_UNICODE_CLASSES = new Set([
+  'Adlam',
+  'Ahom',
+  'Anatolianhieroglyphs',
+  'Any',
+  'Arabic',
+  'Armenian',
+  'Ascii',
+  'Assigned',
+  'Avestan',
+  'Balinese',
+  'Bamum',
+  'Bassavah',
+  'Batak',
+  'Bengali',
+  'Bhaiksuki',
+  'Bopomofo',
+  'Brahmi',
+  'Braille',
+  'Buginese',
+  'Buhid',
+  'C',
+  'Canadianaboriginal',
+  'Carian',
+  'Casedletter',
+  'Caucasianalbanian',
+  'Cc',
+  'Cf',
+  'Chakma',
+  'Cham',
+  'Cherokee',
+  'Chorasmian',
+  'Closepunctuation',
+  'Cn',
+  'Cntrl',
+  'Co',
+  'Combiningmark',
+  'Common',
+  'Connectorpunctuation',
+  'Control',
+  'Coptic',
+  'Cs',
+  'Cuneiform',
+  'Currencysymbol',
+  'Cypriot',
+  'Cyprominoan',
+  'Cyrillic',
+  'Dashpunctuation',
+  'Decimalnumber',
+  'Deseret',
+  'Devanagari',
+  'Digit',
+  'Divesakuru',
+  'Dogra',
+  'Duployan',
+  'Egyptianhieroglyphs',
+  'Elbasan',
+  'Elymaic',
+  'Enclosingmark',
+  'Ethiopic',
+  'Finalpunctuation',
+  'Format',
+  'Georgian',
+  'Glagolitic',
+  'Gothic',
+  'Grantha',
+  'Greek',
+  'Gujarati',
+  'Gunjalagondi',
+  'Gurmukhi',
+  'Han',
+  'Hangul',
+  'Hanifirohingya',
+  'Hanunoo',
+  'Hatran',
+  'Hebrew',
+  'Hiragana',
+  'Imperialaramaic',
+  'Inherited',
+  'Initialpunctuation',
+  'Inscriptionalpahlavi',
+  'Inscriptionalparthian',
+  'Javanese',
+  'Kaithi',
+  'Kannada',
+  'Katakana',
+  'Kawi',
+  'Kayahli',
+  'Kharoshthi',
+  'Khitansmallscript',
+  'Khmer',
+  'Khojki',
+  'Khudawadi',
+  'L',
+  'Lao',
+  'Latin',
+  'Lc',
+  'Lepcha',
+  'Letter',
+  'Letternumber',
+  'Limbu',
+  'Lineara',
+  'Linearb',
+  'Lineseparator',
+  'Lisu',
+  'Ll',
+  'Lm',
+  'Lo',
+  'Lowercaseletter',
+  'Lt',
+  'Lu',
+  'Lycian',
+  'Lydian',
+  'M',
+  'Mahajani',
+  'Makasar',
+  'Malayalam',
+  'Mandaic',
+  'Manichaean',
+  'Marchen',
+  'Mark',
+  'Masaramgondi',
+  'Mathsymbol',
+  'Mc',
+  'Me',
+  'Medefaidrin',
+  'Meeteimayek',
+  'Mendekikakui',
+  'Meroiticcursive',
+  'Meroitichieroglyphs',
+  'Miao',
+  'Mn',
+  'Modi',
+  'Modifierletter',
+  'Modifiersymbol',
+  'Mongolian',
+  'Mro',
+  'Multani',
+  'Myanmar',
+  'N',
+  'Nabataean',
+  'Nagmundari',
+  'Nandinagari',
+  'Nd',
+  'Newa',
+  'Newtailue',
+  'Nko',
+  'Nl',
+  'No',
+  'Nonspacingmark',
+  'Number',
+  'Nushu',
+  'Nyiakengpuachuehmong',
+  'Ogham',
+  'Olchiki',
+  'Oldhungarian',
+  'Olditalic',
+  'Oldnortharabian',
+  'Oldpermic',
+  'Oldpersian',
+  'Oldsogdian',
+  'Oldsoutharabian',
+  'Oldturkic',
+  'Olduyghur',
+  'Openpunctuation',
+  'Oriya',
+  'Osage',
+  'Osmanya',
+  'Other',
+  'Otherletter',
+  'Othernumber',
+  'Otherpunctuation',
+  'Othersymbol',
+  'P',
+  'Pahawhhmong',
+  'Palmyrene',
+  'Paragraphseparator',
+  'Paucinhau',
+  'Pc',
+  'Pd',
+  'Pe',
+  'Pf',
+  'Phagspa',
+  'Phoenician',
+  'Pi',
+  'Po',
+  'Privateuse',
+  'Ps',
+  'Psalterpahlavi',
+  'Punct',
+  'Punctuation',
+  'Rejang',
+  'Runic',
+  'S',
+  'Samaritan',
+  'Saurashtra',
+  'Sc',
+  'Separator',
+  'Sharada',
+  'Shavian',
+  'Siddham',
+  'Signwriting',
+  'Sinhala',
+  'Sk',
+  'Sm',
+  'So',
+  'Sogdian',
+  'Sorasompeng',
+  'Soyombo',
+  'Spaceseparator',
+  'Spacingmark',
+  'Sundanese',
+  'Surrogate',
+  'Sylotinagri',
+  'Symbol',
+  'Syriac',
+  'Tagalog',
+  'Tagbanwa',
+  'Taile',
+  'Taitham',
+  'Taiviet',
+  'Takri',
+  'Tamil',
+  'Tangsa',
+  'Tangut',
+  'Telugu',
+  'Thaana',
+  'Thai',
+  'Tibetan',
+  'Tifinagh',
+  'Tirhuta',
+  'Titlecaseletter',
+  'Toto',
+  'Ugaritic',
+  'Unassigned',
+  'Uppercaseletter',
+  'Vai',
+  'Vithkuqi',
+  'Wancho',
+  'Warangciti',
+  'Yezidi',
+  'Yi',
+  'Z',
+  'Zanabazarsquare',
+  'Zl',
+  'Zp',
+  'Zs',
+])
+
+function canonicalizeGoUnicodeName(name: string): string | null {
+  if (!/^[A-Za-z_ -]+$/.test(name)) return null
+  const stripped = name.replace(/[_ -]+/g, '')
+  if (!stripped) return null
+  return stripped[0]!.toUpperCase() + stripped.slice(1).toLowerCase()
+}
 
 function isHexDigit(ch: string): boolean {
   return (
@@ -65,14 +327,14 @@ function isAsciiAlnum(ch: string): boolean {
 }
 
 function isValidGoUnicodeProperty(name: string): boolean {
-  if (!/^[A-Za-z_]+$/.test(name)) return false
-  if (GO_ONLY_UNICODE_PROPERTIES.has(name)) return true
-  try {
-    new RegExp(`\\p{${name}}`, 'u')
-    return true
-  } catch {
-    return false
-  }
+  const canonical = canonicalizeGoUnicodeName(name)
+  return canonical !== null && GO_RE2_UNICODE_CLASSES.has(canonical)
+}
+
+function hasMoreThanOneCodePoint(text: string): boolean {
+  if (text.length === 0) return false
+  const firstCodePoint = text.codePointAt(0)!
+  return (firstCodePoint > 0xffff ? 2 : 1) < text.length
 }
 
 function matchRepeatToken(
@@ -81,7 +343,7 @@ function matchRepeatToken(
 ): { length: number; min: number; max: number | null } | 'invalid' | null {
   if (expr[pos] !== '{') return null
   const slice = expr.slice(pos)
-  const match = /^\{(\d+)(?:,(\d*))?\}/.exec(slice)
+  const match = /^\{(0|[1-9]\d*)(?:,((?:0|[1-9]\d*)?))?\}/.exec(slice)
   if (!match) return null
   const minStr = match[1]!
   const maxStr = match[2]
@@ -200,7 +462,8 @@ export function validateGoRe2Pattern(expr: string): Re2ValidationResult {
         return { ok: true, isClass: true, codePoint: -1 }
       }
       const cat = expr[pos]!
-      if (!SINGLE_LETTER_UNICODE_CATEGORIES.has(cat)) {
+      const folded = cat >= 'a' && cat <= 'z' ? cat.toUpperCase() : cat
+      if (!SINGLE_LETTER_UNICODE_CATEGORIES.has(folded)) {
         return { ok: false, kind: 'escape', escapeChar: esc }
       }
       pos += 1
@@ -215,7 +478,7 @@ export function validateGoRe2Pattern(expr: string): Re2ValidationResult {
         count += 1
       }
       const digits = expr.slice(start, pos)
-      if (esc !== '0' && digits.length < 3) {
+      if (esc !== '0' && digits.length < 2) {
         return { ok: false, kind: 'escape', escapeChar: digits }
       }
       const codePoint = Number.parseInt(digits, 8)
@@ -225,13 +488,17 @@ export function validateGoRe2Pattern(expr: string): Re2ValidationResult {
       return { ok: true, isClass: false, codePoint }
     }
 
-    if (!isAsciiAlnum(esc)) {
-      const cp = expr.codePointAt(pos)!
-      pos += cp > 0xffff ? 2 : 1
+    const cp = expr.codePointAt(pos)!
+    if (cp < 0x80 && !isAsciiAlnum(esc)) {
+      pos += 1
       return { ok: true, isClass: false, codePoint: cp }
     }
 
-    return { ok: false, kind: 'escape', escapeChar: esc }
+    return {
+      ok: false,
+      kind: 'escape',
+      escapeChar: String.fromCodePoint(cp),
+    }
   }
 
   function parseCharClass(): ParseStep {
@@ -243,7 +510,13 @@ export function validateGoRe2Pattern(expr: string): Re2ValidationResult {
     while (pos < expr.length) {
       if (!first && expr[pos] === ']') {
         pos += 1
-        return { ok: true, zeroLength: false, quantifiable: true }
+        return {
+          ok: true,
+          zeroLength: false,
+          quantifiable: true,
+          canZeroOnOptional: true,
+          maxRepeat: 1,
+        }
       }
       first = false
 
@@ -260,13 +533,14 @@ export function validateGoRe2Pattern(expr: string): Re2ValidationResult {
         }
       }
 
-      let loIsClass = false
       let loCodePoint = 0
       if (expr[pos] === '\\') {
         pos += 1
         const escStep = parseCharOrClassEscape()
         if (!escStep.ok) return escStep
-        loIsClass = escStep.isClass
+        if (escStep.isClass) {
+          continue
+        }
         loCodePoint = escStep.codePoint
       } else {
         loCodePoint = expr.codePointAt(pos)!
@@ -274,7 +548,7 @@ export function validateGoRe2Pattern(expr: string): Re2ValidationResult {
       }
 
       if (pos + 1 < expr.length && expr[pos] === '-' && expr[pos + 1] !== ']') {
-        if (loIsClass || expr.startsWith('[:', pos + 1)) {
+        if (expr.startsWith('[:', pos + 1)) {
           return { ok: false, kind: 'syntax' }
         }
         pos += 1 // '-'
@@ -333,7 +607,13 @@ export function validateGoRe2Pattern(expr: string): Re2ValidationResult {
           return { ok: false, kind: 'syntax' }
         }
         pos += 1
-        return { ok: true, zeroLength: inner.zeroLength, quantifiable: true }
+        return {
+          ok: true,
+          zeroLength: inner.zeroLength,
+          quantifiable: true,
+          canZeroOnOptional: true,
+          maxRepeat: inner.maxRepeat,
+        }
       }
 
       let seenMinus = false
@@ -371,7 +651,13 @@ export function validateGoRe2Pattern(expr: string): Re2ValidationResult {
           return { ok: false, kind: 'syntax' }
         }
         pos += 1
-        return { ok: true, zeroLength: true, quantifiable: false }
+        return {
+          ok: true,
+          zeroLength: true,
+          quantifiable: false,
+          canZeroOnOptional: false,
+          maxRepeat: 1,
+        }
       }
       // expr[pos] === ':'
       pos += 1
@@ -381,7 +667,13 @@ export function validateGoRe2Pattern(expr: string): Re2ValidationResult {
         return { ok: false, kind: 'syntax' }
       }
       pos += 1
-      return { ok: true, zeroLength: scoped.zeroLength, quantifiable: true }
+      return {
+        ok: true,
+        zeroLength: scoped.zeroLength,
+        quantifiable: true,
+        canZeroOnOptional: true,
+        maxRepeat: scoped.maxRepeat,
+      }
     }
 
     const inner = parseAlternation(true)
@@ -390,18 +682,36 @@ export function validateGoRe2Pattern(expr: string): Re2ValidationResult {
       return { ok: false, kind: 'syntax' }
     }
     pos += 1
-    return { ok: true, zeroLength: inner.zeroLength, quantifiable: true }
+    return {
+      ok: true,
+      zeroLength: inner.zeroLength,
+      quantifiable: true,
+      canZeroOnOptional: true,
+      maxRepeat: inner.maxRepeat,
+    }
   }
 
   function parseAtom(): ParseStep {
     const ch = expr[pos]!
     if (ch === '^' || ch === '$') {
       pos += 1
-      return { ok: true, zeroLength: true, quantifiable: true }
+      return {
+        ok: true,
+        zeroLength: true,
+        quantifiable: true,
+        canZeroOnOptional: true,
+        maxRepeat: 1,
+      }
     }
     if (ch === '.') {
       pos += 1
-      return { ok: true, zeroLength: false, quantifiable: true }
+      return {
+        ok: true,
+        zeroLength: false,
+        quantifiable: true,
+        canZeroOnOptional: true,
+        maxRepeat: 1,
+      }
     }
     if (ch === '(') {
       return parseGroup()
@@ -418,27 +728,56 @@ export function validateGoRe2Pattern(expr: string): Re2ValidationResult {
       if (esc === 'Q') {
         pos += 1
         const endQuote = expr.indexOf('\\E', pos)
-        if (endQuote === -1) {
-          const hasText = pos < expr.length
-          pos = expr.length
-          return { ok: true, zeroLength: !hasText, quantifiable: true }
+        const quoteText =
+          endQuote === -1 ? expr.slice(pos) : expr.slice(pos, endQuote)
+        pos = endQuote === -1 ? expr.length : endQuote + 2
+        if (quoteText.length === 0) {
+          return {
+            ok: true,
+            zeroLength: true,
+            quantifiable: false,
+            canZeroOnOptional: false,
+            maxRepeat: 1,
+          }
         }
-        const hasText = endQuote > pos
-        pos = endQuote + 2
-        return { ok: true, zeroLength: !hasText, quantifiable: true }
+        return {
+          ok: true,
+          zeroLength: false,
+          quantifiable: true,
+          canZeroOnOptional: !hasMoreThanOneCodePoint(quoteText),
+          maxRepeat: 1,
+        }
       }
       if (esc === 'A' || esc === 'z' || esc === 'b' || esc === 'B') {
         pos += 1
-        return { ok: true, zeroLength: true, quantifiable: true }
+        return {
+          ok: true,
+          zeroLength: true,
+          quantifiable: true,
+          canZeroOnOptional: true,
+          maxRepeat: 1,
+        }
       }
       const step = parseCharOrClassEscape()
       if (!step.ok) return step
-      return { ok: true, zeroLength: false, quantifiable: true }
+      return {
+        ok: true,
+        zeroLength: false,
+        quantifiable: true,
+        canZeroOnOptional: true,
+        maxRepeat: 1,
+      }
     }
 
     const cp = expr.codePointAt(pos)!
     pos += cp > 0xffff ? 2 : 1
-    return { ok: true, zeroLength: false, quantifiable: true }
+    return {
+      ok: true,
+      zeroLength: false,
+      quantifiable: true,
+      canZeroOnOptional: true,
+      maxRepeat: 1,
+    }
   }
 
   function hasTrailingQuantifierToken(): boolean {
@@ -450,6 +789,7 @@ export function validateGoRe2Pattern(expr: string): Re2ValidationResult {
 
   function parseConcat(stopAtCloseParen: boolean): ParseStep {
     let zeroLength = true
+    let maxRepeat = 1
     while (pos < expr.length) {
       const ch = expr[pos]!
       if (ch === '|' || (stopAtCloseParen && ch === ')')) {
@@ -465,6 +805,7 @@ export function validateGoRe2Pattern(expr: string): Re2ValidationResult {
       const atom = parseAtom()
       if (!atom.ok) return atom
       let atomZero = atom.zeroLength
+      let atomRepeat = atom.maxRepeat
 
       if (pos < expr.length) {
         const q = expr[pos]!
@@ -473,7 +814,7 @@ export function validateGoRe2Pattern(expr: string): Re2ValidationResult {
             return { ok: false, kind: 'syntax' }
           }
           pos += 1
-          if (q === '*' || q === '?') {
+          if ((q === '*' || q === '?') && atom.canZeroOnOptional) {
             atomZero = true
           }
           if (pos < expr.length && expr[pos] === '?') {
@@ -491,8 +832,17 @@ export function validateGoRe2Pattern(expr: string): Re2ValidationResult {
             if (!atom.quantifiable) {
               return { ok: false, kind: 'syntax' }
             }
+            const limitFactor = repeat.max === null ? repeat.min : repeat.max
+            if (limitFactor === 0) {
+              atomRepeat = 1
+            } else {
+              if (limitFactor * atom.maxRepeat > 1000) {
+                return { ok: false, kind: 'syntax' }
+              }
+              atomRepeat = limitFactor * atom.maxRepeat
+            }
             pos += repeat.length
-            if (repeat.min === 0) {
+            if (repeat.min === 0 && atom.canZeroOnOptional) {
               atomZero = true
             }
             if (pos < expr.length && expr[pos] === '?') {
@@ -508,14 +858,24 @@ export function validateGoRe2Pattern(expr: string): Re2ValidationResult {
       if (!atomZero) {
         zeroLength = false
       }
+      if (atomRepeat > maxRepeat) {
+        maxRepeat = atomRepeat
+      }
     }
-    return { ok: true, zeroLength, quantifiable: true }
+    return {
+      ok: true,
+      zeroLength,
+      quantifiable: true,
+      canZeroOnOptional: true,
+      maxRepeat,
+    }
   }
 
   function parseAlternation(stopAtCloseParen: boolean): ParseStep {
     const first = parseConcat(stopAtCloseParen)
     if (!first.ok) return first
     let zeroLength = first.zeroLength
+    let maxRepeat = first.maxRepeat
 
     while (pos < expr.length && expr[pos] === '|') {
       pos += 1
@@ -524,8 +884,17 @@ export function validateGoRe2Pattern(expr: string): Re2ValidationResult {
       if (branch.zeroLength) {
         zeroLength = true
       }
+      if (branch.maxRepeat > maxRepeat) {
+        maxRepeat = branch.maxRepeat
+      }
     }
-    return { ok: true, zeroLength, quantifiable: true }
+    return {
+      ok: true,
+      zeroLength,
+      quantifiable: true,
+      canZeroOnOptional: true,
+      maxRepeat,
+    }
   }
 
   const parsed = parseAlternation(false)

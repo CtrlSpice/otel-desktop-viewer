@@ -1,0 +1,1 @@
+import{An as e,D as t,Mt as n,Nn as r,Pn as i,er as a,gn as o,hn as s,k as c,qn as l,tr as u}from"./index-ihe358Fi.js";var d=new Set([`$$slots`,`$$events`,`$$legacy`]);function f(f,p){u(p,!0);let m=n(),h=s(p,d);var g=i(),_=l(g),v=e=>{c(e,o(()=>h))},y=e=>{t(e,o(()=>h))};e(_,e=>{m===`svg`?e(v):m===`canvas`&&e(y,1)}),r(f,g),a()}export{f as default};

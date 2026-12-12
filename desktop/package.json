@@ -16,7 +16,7 @@
     "generate:icons": "node scripts/generate-icons.ts",
     "package:dir": "node scripts/build.ts --test-fuses && electron-builder --dir --publish never -c electron-builder.json",
     "package": "npm run build && electron-builder --publish never -c electron-builder.json",
-    "test": "node --test test/cli-args.test.ts test/ready-line.test.ts test/runtime-policy.test.ts test/recovery-settings.test.ts test/build.test.ts test/homebrew-cask.test.ts",
+    "test": "node --test test/cli-args.test.ts test/ready-line.test.ts test/runtime-policy.test.ts test/recovery-settings.test.ts test/re2-pattern.test.ts test/build.test.ts test/homebrew-cask.test.ts",
     "test:packaged": "node --test test/packaged.test.ts"
   },
   "devDependencies": {

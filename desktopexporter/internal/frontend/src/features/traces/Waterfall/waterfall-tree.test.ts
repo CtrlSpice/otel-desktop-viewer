@@ -111,6 +111,34 @@ describe('computeSearchCollapsedParents with parent cycles', () => {
   })
 })
 
+describe('computeSearchCollapsedParents on deep acyclic traces', () => {
+  it('handles 6,000 nested spans without overflowing the call stack', () => {
+    const depthCount = 6_000
+    const spans: SpanNode[] = Array.from({ length: depthCount }, (_, index) =>
+      spanNode(`span-${index}`, index === 0 ? null : `span-${index - 1}`, index)
+    )
+    const children = buildChildrenBySpanID(spans)
+
+    const collapsedNoDescendant = computeSearchCollapsedParents(
+      spans,
+      new Set(['span-0']),
+      new Set(),
+      children
+    )
+    expect(collapsedNoDescendant.has('span-0')).toBe(true)
+    expect(collapsedNoDescendant.size).toBe(depthCount - 1)
+
+    const collapsedDeepMatch = computeSearchCollapsedParents(
+      spans,
+      new Set(['span-0', `span-${depthCount - 1}`]),
+      new Set(),
+      children
+    )
+    expect(collapsedDeepMatch.has('span-0')).toBe(false)
+    expect(collapsedDeepMatch.has(`span-${depthCount - 2}`)).toBe(true)
+  })
+})
+
 describe('buildStructuralMaps', () => {
   it('matches parentSpanID maps on a healthy tree', () => {
     const spans = [
