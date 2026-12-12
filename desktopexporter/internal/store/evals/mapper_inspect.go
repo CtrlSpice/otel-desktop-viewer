@@ -289,6 +289,13 @@ func mergeInspectReductionsMetadata(header *ExperimentBatch, reductions Value) {
 	header.Metadata = MapValue(meta)
 }
 
+func addUint64Saturating(a, b uint64) uint64 {
+	if a > math.MaxUint64-b {
+		return math.MaxUint64
+	}
+	return a + b
+}
+
 func sumInspectModelUsage(usageVal Value) (*uint64, *uint64, *uint64, *float64, *string) {
 	m, ok := usageVal.AsMap()
 	if !ok || len(m) == 0 {
@@ -307,15 +314,15 @@ func sumInspectModelUsage(usageVal Value) (*uint64, *uint64, *uint64, *float64, 
 			continue
 		}
 		if u := OptUint64(entry.Field("input_tokens")); u != nil {
-			sumIn += *u
+			sumIn = addUint64Saturating(sumIn, *u)
 			hasIn = true
 		}
 		if u := OptUint64(entry.Field("output_tokens")); u != nil {
-			sumOut += *u
+			sumOut = addUint64Saturating(sumOut, *u)
 			hasOut = true
 		}
 		if u := OptUint64(entry.Field("total_tokens")); u != nil {
-			sumTot += *u
+			sumTot = addUint64Saturating(sumTot, *u)
 			hasTot = true
 		}
 		if c := OptFloat64(entry.Field("cost", "total_cost")); c != nil {
@@ -642,22 +649,87 @@ func interpretInspectScoreScalar(v Value) (*float64, *bool) {
 	return nil, nil
 }
 
+func extractInspectSpanEndTimes(events []Value, dest map[string]*uint64) {
+	for _, ev := range events {
+		if ev.Kind() != KindMap {
+			continue
+		}
+		evType := strings.ToLower(derefTrim(OptString(ev.Field("event"))))
+		if evType == "span_end" {
+			if id := CleanOptionalID(firstString(ev.Field("id"), ev.Field("span_id"))); id != nil {
+				if endTS := ParseTimestampNanos(firstRecorded(ev.NonNullField("completed"), ev.NonNullField("timestamp"))); endTS != nil {
+					dest[*id] = endTS
+				}
+			}
+		}
+		if nested, ok := ev.Field("events").AsArray(); ok && len(nested) > 0 {
+			extractInspectSpanEndTimes(nested, dest)
+		}
+	}
+}
+
+func collectInspectModelToolCallIDs(ev Value) []string {
+	var ids []string
+	seen := map[string]bool{}
+	addCalls := func(v Value) {
+		arr, ok := v.AsArray()
+		if !ok {
+			return
+		}
+		for _, tc := range arr {
+			if id := CleanOptionalID(firstString(tc.Field("id"), tc.Field("tool_call_id"))); id != nil && !seen[*id] {
+				seen[*id] = true
+				ids = append(ids, *id)
+			}
+		}
+	}
+
+	outObj := ev.Field("output")
+	if choices, ok := outObj.Field("choices").AsArray(); ok {
+		for _, ch := range choices {
+			addCalls(ch.Field("message").Field("tool_calls"))
+			addCalls(ch.Field("tool_calls"))
+		}
+	}
+	addCalls(outObj.Field("message").Field("tool_calls"))
+	addCalls(ev.Field("tool_calls"))
+	return ids
+}
+
+func extractInspectEventParent(
+	explicitParent *string,
+	spanRef *string,
+	defaultParentLocalKey string,
+	spanLocalByID map[string]string,
+) (*string, string) {
+	if explicitParent != nil {
+		if pKey, ok := spanLocalByID[*explicitParent]; ok {
+			return nil, pKey
+		}
+		return explicitParent, ""
+	}
+	if spanRef != nil {
+		if pKey, ok := spanLocalByID[*spanRef]; ok {
+			return nil, pKey
+		}
+		return spanRef, ""
+	}
+	return nil, defaultParentLocalKey
+}
+
 func extractInspectSteps(events []Value, messagesVal Value) ([]StepInput, *uint64, *uint64) {
 	if len(events) > 0 {
 		var steps []StepInput
 		var firstTS, lastTS *uint64
 		var ord uint64
-		for _, ev := range events {
-			if ev.Kind() != KindMap {
-				continue
-			}
-			ts := ParseTimestampNanos(ev.Field("timestamp"))
-			endTS := ParseTimestampNanos(ev.Field("completed"))
-			dur := ParseSecondsToNanos(ev.Field("working_time"))
-			if endTS == nil && ts != nil && dur != nil {
-				e := *ts + *dur
-				endTS = &e
-			}
+
+		spanEndByID := map[string]*uint64{}
+		extractInspectSpanEndTimes(events, spanEndByID)
+
+		spanLocalByID := map[string]string{}
+		modelLocalByCallID := map[string]string{}
+
+		noteTS := func(ts, endTS *uint64) {
 			if ts != nil && (firstTS == nil || *ts < *firstTS) {
 				v := *ts
 				firstTS = &v
@@ -670,73 +742,247 @@ func extractInspectSteps(events []Value, messagesVal Value) ([]StepInput, *uint6
 				v := *candEnd
 				lastTS = &v
 			}
+		}
 
-			evType := strings.ToLower(derefTrim(OptString(ev.Field("event"))))
-			switch evType {
-			case "model":
-				stepOrd := ord
-				ord++
-				kind := "model"
-				name := OptString(ev.Field("model"))
-				outObj := ev.Field("output")
-				usage := outObj.Field("usage")
-				var errMsg *string
-				var status *string
-				if s := OptString(outObj.Field("error")); s != nil {
-					errMsg = s
-					st := "error"
-					status = &st
+		var walkEvents func(evs []Value, defaultParentLocalKey string, depth int)
+		walkEvents = func(evs []Value, defaultParentLocalKey string, depth int) {
+			if depth > 16 {
+				return
+			}
+			for _, ev := range evs {
+				if ev.Kind() != KindMap {
+					continue
 				}
-				steps = append(steps, StepInput{
-					SourceStepID:      CleanOptionalID(OptString(ev.Field("uuid"))),
-					Ordinal:           &stepOrd,
-					Kind:              &kind,
-					Name:              name,
-					Status:            status,
-					ErrorMessage:      errMsg,
-					Input:             ev.NonNullField("input"),
-					Output:            firstRecorded(outObj.NonNullField("completion"), outObj),
-					ObservedTimestamp: ts,
-					StartTime:         ts,
-					EndTime:           endTS,
-					Duration:          dur,
-					InputTokens:       OptUint64(usage.Field("input_tokens")),
-					OutputTokens:      OptUint64(usage.Field("output_tokens")),
-					TotalTokens:       OptUint64(usage.Field("total_tokens")),
-					Cost:              OptFloat64(usage.Field("cost", "total_cost")),
-					CostCurrency:      OptString(usage.Field("cost_currency", "currency")),
-				})
-			case "tool":
-				stepOrd := ord
-				ord++
-				kind := "tool"
-				name := firstString(ev.Field("function"), ev.Field("name"))
-				var errMsg *string
-				var status *string
-				if errObj := ev.NonNullField("error"); errObj.IsRecorded() {
-					st := "error"
-					status = &st
-					errMsg = firstString(errObj.Field("message"), errObj)
-				} else {
-					st := "ok"
-					status = &st
+				ts := ParseTimestampNanos(ev.Field("timestamp"))
+				endTS := ParseTimestampNanos(ev.Field("completed"))
+				dur := ParseSecondsToNanos(ev.Field("working_time"))
+				if endTS == nil && ts != nil && dur != nil {
+					e := addUint64Saturating(*ts, *dur)
+					endTS = &e
 				}
-				steps = append(steps, StepInput{
-					SourceStepID:      CleanOptionalID(firstString(ev.Field("id"), ev.Field("uuid"))),
-					Ordinal:           &stepOrd,
-					Kind:              &kind,
-					Name:              name,
-					Status:            status,
-					ErrorMessage:      errMsg,
-					Input:             ev.NonNullField("arguments"),
-					Output:            ev.NonNullField("result"),
-					ObservedTimestamp: ts,
-					StartTime:         ts,
-					EndTime:           endTS,
-					Duration:          dur,
-				})
+				noteTS(ts, endTS)
+
+				evType := strings.ToLower(derefTrim(OptString(ev.Field("event"))))
+				switch evType {
+				case "span_begin":
+					stepOrd := ord
+					ord++
+					kind := "span"
+					spanID := CleanOptionalID(firstString(ev.Field("id"), ev.Field("uuid")))
+					if spanID == nil {
+						spanID = CleanOptionalID(OptString(ev.Field("span_id")))
+					}
+					if spanID != nil && endTS == nil {
+						if resolvedEnd, ok := spanEndByID[*spanID]; ok {
+							endTS = resolvedEnd
+						}
+					}
+					if dur == nil {
+						dur = ComputeDuration(ts, endTS)
+					}
+					noteTS(ts, endTS)
+
+					explicitParent := CleanOptionalID(firstString(ev.Field("parent_step_id", "parentStepID", "parent_id")))
+					var spanRef *string
+					if ev.Field("id").IsRecorded() {
+						if cand := CleanOptionalID(OptString(ev.Field("span_id"))); cand != nil && (spanID == nil || *cand != *spanID) {
+							spanRef = cand
+						}
+					}
+					parentStepID, parentLocalKey := extractInspectEventParent(explicitParent, spanRef, defaultParentLocalKey, spanLocalByID)
+					localKey := fmt.Sprintf("inspect:span:%d", stepOrd)
+					if spanID != nil {
+						spanLocalByID[*spanID] = localKey
+					}
+
+					extrasMap := map[string]Value{}
+					for _, k := range []string{"type", "metadata"} {
+						if v := ev.NonNullField(k); v.IsRecorded() {
+							extrasMap[k] = v
+						}
+					}
+					var extras Value
+					if len(extrasMap) > 0 {
+						extras = MapValue(extrasMap)
+					}
+
+					steps = append(steps, StepInput{
+						SourceStepID:      spanID,
+						ParentStepID:      parentStepID,
+						Ordinal:           &stepOrd,
+						Kind:              &kind,
+						Name:              firstString(ev.Field("name"), ev.Field("type")),
+						ObservedTimestamp: ts,
+						StartTime:         ts,
+						EndTime:           endTS,
+						Duration:          dur,
+						Extras:            extras,
+						localKey:          localKey,
+						parentLocalKey:    parentLocalKey,
+					})
+					if nested, ok := ev.Field("events").AsArray(); ok && len(nested) > 0 {
+						walkEvents(nested, localKey, depth+1)
+					}
+
+				case "subtask":
+					stepOrd := ord
+					ord++
+					kind := "subtask"
+					subID := CleanOptionalID(firstString(ev.Field("id"), ev.Field("uuid")))
+					if subID != nil && endTS == nil {
+						if resolvedEnd, ok := spanEndByID[*subID]; ok {
+							endTS = resolvedEnd
+						}
+					}
+					if dur == nil {
+						dur = ComputeDuration(ts, endTS)
+					}
+					noteTS(ts, endTS)
+
+					explicitParent := CleanOptionalID(firstString(ev.Field("parent_step_id", "parentStepID", "parent_id")))
+					var spanRef *string
+					if cand := CleanOptionalID(OptString(ev.Field("span_id"))); cand != nil && (subID == nil || *cand != *subID) {
+						spanRef = cand
+					}
+					parentStepID, parentLocalKey := extractInspectEventParent(explicitParent, spanRef, defaultParentLocalKey, spanLocalByID)
+					localKey := fmt.Sprintf("inspect:subtask:%d", stepOrd)
+					if subID != nil {
+						spanLocalByID[*subID] = localKey
+					}
+
+					extrasMap := map[string]Value{}
+					for _, k := range []string{"type", "metadata"} {
+						if v := ev.NonNullField(k); v.IsRecorded() {
+							extrasMap[k] = v
+						}
+					}
+					var extras Value
+					if len(extrasMap) > 0 {
+						extras = MapValue(extrasMap)
+					}
+
+					steps = append(steps, StepInput{
+						SourceStepID:      subID,
+						ParentStepID:      parentStepID,
+						Ordinal:           &stepOrd,
+						Kind:              &kind,
+						Name:              firstString(ev.Field("name"), ev.Field("type")),
+						Input:             ev.NonNullField("input"),
+						Output:            ev.NonNullField("result", "output"),
+						ObservedTimestamp: ts,
+						StartTime:         ts,
+						EndTime:           endTS,
+						Duration:          dur,
+						Extras:            extras,
+						localKey:          localKey,
+						parentLocalKey:    parentLocalKey,
+					})
+					if nested, ok := ev.Field("events").AsArray(); ok && len(nested) > 0 {
+						walkEvents(nested, localKey, depth+1)
+					}
+
+				case "model":
+					stepOrd := ord
+					ord++
+					kind := "model"
+					name := OptString(ev.Field("model"))
+					outObj := ev.Field("output")
+					usage := outObj.Field("usage")
+					var errMsg *string
+					var status *string
+					if s := OptString(outObj.Field("error")); s != nil {
+						errMsg = s
+						st := "error"
+						status = &st
+					}
+					explicitParent := CleanOptionalID(firstString(ev.Field("parent_step_id", "parentStepID", "parent_id")))
+					spanRef := CleanOptionalID(OptString(ev.Field("span_id")))
+					parentStepID, parentLocalKey := extractInspectEventParent(explicitParent, spanRef, defaultParentLocalKey, spanLocalByID)
+					modelLocalKey := fmt.Sprintf("inspect:model:%d", stepOrd)
+					for _, callID := range collectInspectModelToolCallIDs(ev) {
+						modelLocalByCallID[callID] = modelLocalKey
+					}
+
+					steps = append(steps, StepInput{
+						SourceStepID:      CleanOptionalID(OptString(ev.Field("uuid"))),
+						ParentStepID:      parentStepID,
+						Ordinal:           &stepOrd,
+						Kind:              &kind,
+						Name:              name,
+						Status:            status,
+						ErrorMessage:      errMsg,
+						Input:             ev.NonNullField("input"),
+						Output:            firstRecorded(outObj.NonNullField("completion"), outObj),
+						ObservedTimestamp: ts,
+						StartTime:         ts,
+						EndTime:           endTS,
+						Duration:          dur,
+						InputTokens:       OptUint64(usage.Field("input_tokens")),
+						OutputTokens:      OptUint64(usage.Field("output_tokens")),
+						TotalTokens:       OptUint64(usage.Field("total_tokens")),
+						Cost:              OptFloat64(usage.Field("cost", "total_cost")),
+						CostCurrency:      OptString(usage.Field("cost_currency", "currency")),
+						localKey:          modelLocalKey,
+						parentLocalKey:    parentLocalKey,
+					})
+
+				case "tool":
+					stepOrd := ord
+					ord++
+					kind := "tool"
+					name := firstString(ev.Field("function"), ev.Field("name"))
+					var errMsg *string
+					var status *string
+					if errObj := ev.NonNullField("error"); errObj.IsRecorded() {
+						st := "error"
+						status = &st
+						errMsg = firstString(errObj.Field("message"), errObj)
+					} else {
+						st := "ok"
+						status = &st
+					}
+
+					toolStepID := CleanOptionalID(firstString(ev.Field("id"), ev.Field("uuid")))
+					callRef := CleanOptionalID(firstString(ev.Field("id"), ev.Field("tool_call_id"), ev.Field("call_id")))
+					explicitParent := CleanOptionalID(firstString(ev.Field("parent_step_id", "parentStepID", "parent_id")))
+					spanRef := CleanOptionalID(OptString(ev.Field("span_id")))
+
+					var parentStepID *string
+					var parentLocalKey string
+					if explicitParent != nil {
+						parentStepID, parentLocalKey = extractInspectEventParent(explicitParent, nil, defaultParentLocalKey, spanLocalByID)
+					} else if callRef != nil && modelLocalByCallID[*callRef] != "" {
+						parentLocalKey = modelLocalByCallID[*callRef]
+					} else {
+						parentStepID, parentLocalKey = extractInspectEventParent(nil, spanRef, defaultParentLocalKey, spanLocalByID)
+					}
+
+					toolLocalKey := fmt.Sprintf("inspect:tool:%d", stepOrd)
+					steps = append(steps, StepInput{
+						SourceStepID:      toolStepID,
+						ParentStepID:      parentStepID,
+						Ordinal:           &stepOrd,
+						Kind:              &kind,
+						Name:              name,
+						Status:            status,
+						ErrorMessage:      errMsg,
+						Input:             ev.NonNullField("arguments"),
+						Output:            ev.NonNullField("result"),
+						ObservedTimestamp: ts,
+						StartTime:         ts,
+						EndTime:           endTS,
+						Duration:          dur,
+						localKey:          toolLocalKey,
+						parentLocalKey:    parentLocalKey,
+					})
+					if nested, ok := ev.Field("events").AsArray(); ok && len(nested) > 0 {
+						walkEvents(nested, toolLocalKey, depth+1)
+					}
+				}
 			}
 		}
+
+		walkEvents(events, "", 0)
 		return steps, firstTS, lastTS
 	}
 
@@ -762,20 +1008,26 @@ func extractInspectSteps(events []Value, messagesVal Value) ([]StepInput, *uint6
 		if strings.ToLower(derefTrim(OptString(msg.Field("role")))) != "assistant" {
 			continue
 		}
-		if content := msg.NonNullField("content"); content.IsRecorded() {
+		content := msg.NonNullField("content")
+		tcs, hasTC := msg.Field("tool_calls").AsArray()
+		var msgLocalKey string
+		if content.IsRecorded() || (hasTC && len(tcs) > 0) {
 			stepOrd := ord
 			ord++
 			kind := "model"
 			name := OptString(msg.Field("model"))
+			msgLocalKey = fmt.Sprintf("inspect:msg:%d", stepOrd)
 			steps = append(steps, StepInput{
 				SourceStepID: CleanOptionalID(OptString(msg.Field("id"))),
+				ParentStepID: CleanOptionalID(OptString(msg.Field("parent_step_id", "parentStepID", "parent_id"))),
 				Ordinal:      &stepOrd,
 				Kind:         &kind,
 				Name:         name,
 				Output:       content,
+				localKey:     msgLocalKey,
 			})
 		}
-		if tcs, hasTC := msg.Field("tool_calls").AsArray(); hasTC {
+		if hasTC {
 			for _, tc := range tcs {
 				stepOrd := ord
 				ord++
@@ -796,15 +1048,22 @@ func extractInspectSteps(events []Value, messagesVal Value) ([]StepInput, *uint6
 					st := "ok"
 					status = &st
 				}
+				tcExplicitParent := CleanOptionalID(OptString(tc.Field("parent_step_id", "parentStepID", "parent_id")))
+				tcParentLocalKey := ""
+				if tcExplicitParent == nil {
+					tcParentLocalKey = msgLocalKey
+				}
 				steps = append(steps, StepInput{
-					SourceStepID: callID,
-					Ordinal:      &stepOrd,
-					Kind:         &kind,
-					Name:         name,
-					Status:       status,
-					ErrorMessage: errMsg,
-					Input:        args,
-					Output:       out,
+					SourceStepID:   callID,
+					ParentStepID:   tcExplicitParent,
+					Ordinal:        &stepOrd,
+					Kind:           &kind,
+					Name:           name,
+					Status:         status,
+					ErrorMessage:   errMsg,
+					Input:          args,
+					Output:         out,
+					parentLocalKey: tcParentLocalKey,
 				})
 			}
 		}

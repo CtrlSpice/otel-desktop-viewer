@@ -1,8 +1,8 @@
-with
+with search_attr_paths_0 as materialized (select id, owner, kind from search_paths where owner = $3 and is_attribute and path = $4::json and kind = $5), search_attr_vals_0 as materialized (select v.id from search_values v where v.kind = $7 and (v.value = $6)), search_raw_0 as materialized (select sp.owner_id as id from search_postings sp where sp.path_id in(select id from search_attr_paths_0) and sp.value_id in(select id from search_attr_vals_0)), search_hits_0 as (select id as candidate_id from search_raw_0), search_matched_ids as materialized (select candidate_id as id from search_hits_0), search_candidates as materialized (select distinct try_cast(split_part(root_key,':',1) as uuid) as root_trace_id, try_cast('0x'||split_part(root_key,':',2) as ubigint) as root_span_id from search_owners o where o.signal='span' and o.id in(select id from search_matched_ids)),
 		eligible_spans as materialized (
 			select distinct s.trace_id
 			from spans s
-			where ((variant_exists(s.attributes, $3) and otel_value_kind(s.attributes[$3]) = $4 and try_cast(s.attributes[$3] as varchar) = $5)) and s.start_time >= $1::ubigint and s.start_time <= $2::ubigint
+			where ((s.trace_id, s.span_id) in(select root_trace_id, root_span_id from search_candidates)) and s.start_time >= $1::ubigint and s.start_time <= $2::ubigint
 		),
 		selected_trace_ids as materialized (
 			select trace_id from eligible_spans
@@ -32,7 +32,7 @@ with
 			select distinct s.trace_id, s.span_id, s.start_time
 			from spans s
 			join selected_summaries selected on selected.trace_id = s.trace_id
-			where ((variant_exists(s.attributes, $3) and otel_value_kind(s.attributes[$3]) = $4 and try_cast(s.attributes[$3] as varchar) = $5))
+			where (s.trace_id, s.span_id) in(select root_trace_id, root_span_id from search_candidates)
 		),
 		matched_span_lists as (
 			select trace_id as matched_trace_id, list(json_object(

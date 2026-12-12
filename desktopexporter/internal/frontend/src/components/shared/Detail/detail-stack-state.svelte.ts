@@ -53,8 +53,9 @@ function loadWeights(key: string): Map<string, number> {
   }
 }
 
-/** Fixed-order accordion: the primary stays open and only open neighbours
- * exchange space. Resizing clamps at minimum sizes without changing disclosure. */
+/** Fixed-order accordion: at least one available section stays open and only
+ * open neighbours exchange space. Resizing clamps at minimum sizes without
+ * changing disclosure. */
 export function createDetailStackState(
   storageKey: string,
   defaultWeights: Readonly<Record<string, number>> = {}
@@ -70,6 +71,7 @@ export function createDetailStackState(
   let previewSizes = $state<Map<string, number> | null>(null)
   let drag: DragHandle | undefined
   let order: string[] = []
+  let primaryAvailable: boolean | undefined
 
   const opened = () =>
     sections.filter(section => section.available() && section.expanded())
@@ -94,6 +96,14 @@ export function createDetailStackState(
       .findLast(section => section.available() && section.expanded())
   }
 
+  function next(id: string) {
+    const index = sections.findIndex(section => section.id === id)
+    if (index < 0) return undefined
+    return sections
+      .slice(index + 1)
+      .find(section => section.available() && section.expanded())
+  }
+
   function sides(id: string) {
     const open = opened()
     const boundary = open.findIndex(section => section.id === id)
@@ -104,7 +114,9 @@ export function createDetailStackState(
   }
 
   function canClose(id: string) {
-    return id !== primary()?.id && Boolean(previous(id))
+    const section = sections.find(candidate => candidate.id === id)
+    if (!section || section.headerless) return false
+    return Boolean(previous(id) ?? next(id))
   }
 
   function setOpen(id: string, open: boolean) {
@@ -174,7 +186,11 @@ export function createDetailStackState(
       save()
       return
     }
-    const receiver = previous(id)!
+    const receiver = previous(id) ?? next(id)
+    if (!receiver) {
+      section.setExpanded(true)
+      return
+    }
     const total = opened().reduce((sum, item) => sum + weight(item), 0)
     const updated = new Map(weights)
     for (const item of opened())
@@ -332,6 +348,7 @@ export function createDetailStackState(
       sections = [...sections, section].sort(
         (a, b) => order.indexOf(a.id) - order.indexOf(b.id)
       )
+      primaryAvailable = Boolean(primary()?.available())
       return () => {
         drag?.cancel()
         sections = sections.filter(candidate => candidate.id !== section.id)
@@ -342,9 +359,24 @@ export function createDetailStackState(
     setOpen,
     ensureOpen() {
       const first = primary()
-      if (first?.available() && !first.expanded()) first.setExpanded(true)
+      const firstAvailable = Boolean(first?.available())
+      if (
+        first &&
+        firstAvailable &&
+        primaryAvailable === false &&
+        !first.expanded()
+      ) {
+        first.setExpanded(true)
+      }
+      primaryAvailable = firstAvailable
+      for (const section of sections) {
+        if (section.headerless && section.available() && !section.expanded()) {
+          section.setExpanded(true)
+        }
+      }
       if (!opened().length) {
-        sections.find(section => section.available())?.setExpanded(true)
+        if (first?.available()) first.setExpanded(true)
+        else sections.find(section => section.available())?.setExpanded(true)
       }
     },
     enabled: (id: string) => Boolean(sides(id)),

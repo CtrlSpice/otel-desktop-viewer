@@ -208,4 +208,19 @@ describe('PrimaryNavigation', () => {
     expect(preventedByComponent).toBe(false)
     expect(window.location.pathname).toBe('/traces')
   })
+
+  it('omits count badges and aria-describedby when a count is null', () => {
+    setTestUrl('/')
+    renderWithContexts(PrimaryNavigation, {
+      counts: {
+        home: null,
+        traces: 2,
+      },
+    })
+    const home = screen.getByRole('link', { name: 'Home' })
+    expect(home).toHaveAccessibleName('Home')
+    expect(home).not.toHaveAttribute('aria-describedby')
+    expect(home.textContent).not.toContain('null')
+    expect(screen.getByRole('link', { name: 'Traces [2]' })).toBeInTheDocument()
+  })
 })

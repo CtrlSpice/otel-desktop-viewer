@@ -202,7 +202,7 @@ func (s *Server) initHandler() error {
 	mux := http.NewServeMux()
 
 	mux.HandleFunc("POST /rpc", s.rpcHandler)
-	mux.HandleFunc("POST /api/data/{method}", s.jsonrpcHandler.ServeArrow)
+	mux.HandleFunc("POST /api/data/{method}", s.arrowHandler)
 	mux.HandleFunc("GET /api/features", s.featureConfig)
 	mux.HandleFunc("GET /api/changes", s.changesHandler)
 	mux.HandleFunc("GET /api/import-config", s.importConfigHandler)
@@ -273,7 +273,16 @@ func isLoopbackOrigin(origin string) bool {
 	}
 }
 
-// isAllowedRPCOrigin blocks cross-origin browser requests to /rpc from
+func (s *Server) arrowHandler(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	if !isAllowedRPCOrigin(r) {
+		http.Error(w, "Forbidden: cross-origin Arrow request", http.StatusForbidden)
+		return
+	}
+	s.jsonrpcHandler.ServeArrow(w, r)
+}
+
+// isAllowedRPCOrigin blocks cross-origin browser requests to /rpc and /api routes from
 // non-loopback origins (including simple text/plain POSTs that bypass CORS
 // preflight). Non-browser clients that omit Origin and Sec-Fetch-Site are
 // allowed, as are same-origin browser requests.

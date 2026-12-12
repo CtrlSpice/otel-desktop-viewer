@@ -77,3 +77,31 @@ it('supports row keyboard selection and navigation without intercepting native c
   firstAction?.destroy?.()
   lastAction?.destroy?.()
 })
+
+it('navigates treegrid rows with arrow keys', () => {
+  const table = document.createElement('table')
+  table.setAttribute('role', 'treegrid')
+  const body = table.createTBody()
+  const rows = Array.from({ length: 2 }, () => {
+    const row = body.insertRow()
+    row.dataset.selectableRow = ''
+    row.insertCell().textContent = 'tree item'
+    return row
+  })
+  document.body.append(table)
+  const [first, second] = rows
+  const onSelect = vi.fn()
+  const a1 = selectableTableRow(first!, { selected: true, onSelect })
+  const a2 = selectableTableRow(second!, { selected: false, onSelect })
+  first!.focus()
+  first!.dispatchEvent(
+    new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true })
+  )
+  expect(second).toHaveFocus()
+  second!.dispatchEvent(
+    new KeyboardEvent('keydown', { key: 'ArrowUp', bubbles: true })
+  )
+  expect(first).toHaveFocus()
+  a1?.destroy?.()
+  a2?.destroy?.()
+})

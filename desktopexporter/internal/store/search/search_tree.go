@@ -96,20 +96,24 @@ const (
 	AttributeSignedIntegerOperand
 	AttributeDoubleOperand
 	BooleanOperand
+	NativeBooleanOperand
 )
 
 // ResolvedExpression is the mapper-owned SQL expression and operand contract.
 type ResolvedExpression struct {
 	// ConditionSQL is a complete server-compiled predicate, including its bound
 	// operands. Catalogue mappers use it to reference precomputed owner hits.
-	ConditionSQL  string
-	SQL           string
-	OperandMode   OperandMode
-	AttributeKind string
-	ValueSQL      string
-	PresentSQL    string
-	Correlation   string
-	MissingIsNull bool
+	ConditionSQL      string
+	SQL               string
+	PredicateTemplate string
+	NullSQL           string
+	NotNullSQL        string
+	OperandMode       OperandMode
+	AttributeKind     string
+	ValueSQL          string
+	PresentSQL        string
+	Correlation       string
+	MissingIsNull     bool
 }
 
 func Text(expr string) ResolvedExpression {
@@ -126,6 +130,9 @@ func Duration(expr string) ResolvedExpression {
 }
 func WireID(expr string) ResolvedExpression {
 	return ResolvedExpression{SQL: expr, OperandMode: WireIDOperand}
+}
+func Boolean(expr string) ResolvedExpression {
+	return ResolvedExpression{SQL: expr, OperandMode: NativeBooleanOperand}
 }
 func TextExpressions(expressions []string) []ResolvedExpression {
 	resolved := make([]ResolvedExpression, len(expressions))
@@ -183,6 +190,40 @@ func AttributeExpression(sql, kind string, mode OperandMode) ResolvedExpression 
 // (e.g. for parameterized attribute scope/key lookups).
 type FieldMapper func(field *FieldDefinition, query *Query, params *[]NamedParam) ([]ResolvedExpression, error)
 
+const (
+	// MaxQueryTreeDepth caps nesting depth of QueryNode trees accepted from clients.
+	MaxQueryTreeDepth = 32
+	// MaxQueryTreeNodes caps total QueryNode count accepted in one query tree.
+	MaxQueryTreeNodes = 128
+)
+
+// ValidateQueryTree rejects query trees that exceed depth or node-count bounds.
+func ValidateQueryTree(node *QueryNode) error {
+	nodes := 0
+	var walk func(n *QueryNode, depth int) error
+	walk = func(n *QueryNode, depth int) error {
+		if n == nil {
+			return nil
+		}
+		if depth > MaxQueryTreeDepth {
+			return fmt.Errorf("search query exceeds maximum depth of %d: %w", MaxQueryTreeDepth, ErrInvalidQuery)
+		}
+		nodes++
+		if nodes > MaxQueryTreeNodes {
+			return fmt.Errorf("search query exceeds maximum of %d nodes: %w", MaxQueryTreeNodes, ErrInvalidQuery)
+		}
+		if n.Type == "group" && n.Group != nil {
+			for i := range n.Group.Children {
+				if err := walk(&n.Group.Children[i], depth+1); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+	}
+	return walk(node, 1)
+}
+
 // ParseQueryTree converts JSON from frontend to QueryNode struct.
 func ParseQueryTree(jsonData any) (*QueryNode, error) {
 	jsonBytes, err := json.Marshal(jsonData)
@@ -194,6 +235,9 @@ func ParseQueryTree(jsonData any) (*QueryNode, error) {
 	if err := json.Unmarshal(jsonBytes, &queryNode); err != nil {
 		return nil, fmt.Errorf("ParseQueryTree: %w: %w", ErrInvalidQuery, err)
 	}
+	if err := ValidateQueryTree(&queryNode); err != nil {
+		return nil, err
+	}
 
 	return &queryNode, nil
 }
@@ -202,6 +246,9 @@ func ParseQueryTree(jsonData any) (*QueryNode, error) {
 // appending parameter values to params. The caller provides a FieldMapper
 // so the tree walker doesn't need to know about signal-specific schema.
 func BuildConditions(node *QueryNode, conditions *[]string, params *[]NamedParam, mapper FieldMapper) error {
+	if err := ValidateQueryTree(node); err != nil {
+		return err
+	}
 	return buildConditions(node, conditions, params, mapper, nil)
 }
 
@@ -320,6 +367,17 @@ func applyConditionTemplate(expression, operatorString string) string {
 	return expression + " " + operatorString
 }
 
+func applyPredicateTemplate(template, predicate string) string {
+	if template == "" {
+		return predicate
+	}
+	const predToken = "{PRED}"
+	if strings.Contains(template, predToken) {
+		return strings.ReplaceAll(template, predToken, predicate)
+	}
+	return template
+}
+
 func normalizeScalarOperand(mode OperandMode, operator, value string) (any, error) {
 	switch mode {
 	case WireIDOperand:
@@ -352,6 +410,11 @@ func normalizeScalarOperand(mode OperandMode, operator, value string) (any, erro
 			return nil, fmt.Errorf("unsupported operator %s for boolean attribute: %w", operator, ErrInvalidQuery)
 		}
 		return normalizeBoolean(value)
+	case NativeBooleanOperand:
+		if operator != "=" && operator != "!=" {
+			return nil, fmt.Errorf("unsupported operator %s for boolean operand: %w", operator, ErrInvalidQuery)
+		}
+		return normalizeNativeBoolean(value)
 	default:
 		return value, nil
 	}
@@ -423,6 +486,12 @@ func buildMembershipCondition(resolved ResolvedExpression, operator, rawValue, p
 		if err != nil {
 			return "", err
 		}
+	case NativeBooleanOperand:
+		bound, err = normalizeNativeBooleanList(values)
+		if err != nil {
+			return "", err
+		}
+		castType = "boolean[]"
 	}
 
 	parameter := Parameter(len(*params), bound)
@@ -461,7 +530,13 @@ func BuildOperatorCondition(resolved ResolvedExpression, query *Query, params *[
 	// Null checks are explicit operators. The literal string "NULL" remains a
 	// searchable value.
 	if operator == "IS NULL" || operator == "IS NOT NULL" {
-		return applyConditionTemplate(expression, strings.ToLower(operator)), nil
+		if operator == "IS NULL" && resolved.NullSQL != "" {
+			return resolved.NullSQL, nil
+		}
+		if operator == "IS NOT NULL" && resolved.NotNullSQL != "" {
+			return resolved.NotNullSQL, nil
+		}
+		return applyPredicateTemplate(resolved.PredicateTemplate, applyConditionTemplate(expression, strings.ToLower(operator))), nil
 	}
 
 	paramName := fmt.Sprintf("value_%d", len(*params))
@@ -470,7 +545,7 @@ func BuildOperatorCondition(resolved ResolvedExpression, query *Query, params *[
 		if err != nil {
 			return "", err
 		}
-		return applyConditionTemplate(expression, operatorString), nil
+		return applyPredicateTemplate(resolved.PredicateTemplate, applyConditionTemplate(expression, operatorString)), nil
 	}
 
 	bindValue, err := normalizeScalarOperand(resolved.OperandMode, operator, value)
@@ -502,7 +577,7 @@ func BuildOperatorCondition(resolved ResolvedExpression, query *Query, params *[
 		if operator == "NOT REGEXP" {
 			prefix = "not "
 		}
-		return prefix + "regexp_full_match(" + target + ", " + parameter + ")", nil
+		return applyPredicateTemplate(resolved.PredicateTemplate, prefix+"regexp_full_match("+target+", "+parameter+")"), nil
 	case "LIKE", "NOT LIKE":
 		*params = append(*params, NamedParam{paramName, bindValue})
 		operatorString = strings.ToLower(operator) + " " + parameter
@@ -522,7 +597,7 @@ func BuildOperatorCondition(resolved ResolvedExpression, query *Query, params *[
 		return "", fmt.Errorf("unsupported operator %s: %w", operator, ErrInvalidQuery)
 	}
 
-	return applyConditionTemplate(expression, operatorString), nil
+	return applyPredicateTemplate(resolved.PredicateTemplate, applyConditionTemplate(expression, operatorString)), nil
 }
 
 func normalizeList[T any](values []any, label string, parse func(string) (T, error)) ([]T, error) {
@@ -564,20 +639,38 @@ func normalizeAttributeDoubleList(values []any) ([]any, error) {
 	})
 }
 
-func normalizeBoolean(value string) (string, error) {
+func parseBoolValue(value string) (bool, error) {
 	switch strings.ToLower(value) {
 	case "true":
-		return "true", nil
+		return true, nil
 	case "false":
-		return "false", nil
+		return false, nil
 	default:
-		return "", fmt.Errorf("boolean %q is invalid: %w", value, ErrInvalidQuery)
+		return false, fmt.Errorf("boolean %q is invalid: %w", value, ErrInvalidQuery)
 	}
+}
+
+func normalizeBoolean(value string) (string, error) {
+	parsed, err := parseBoolValue(value)
+	if err != nil {
+		return "", err
+	}
+	return strconv.FormatBool(parsed), nil
 }
 
 func normalizeBooleanList(values []any) ([]any, error) {
 	return normalizeList(values, "boolean", func(text string) (any, error) {
 		return normalizeBoolean(text)
+	})
+}
+
+func normalizeNativeBoolean(value string) (bool, error) {
+	return parseBoolValue(value)
+}
+
+func normalizeNativeBooleanList(values []any) ([]any, error) {
+	return normalizeList(values, "boolean", func(text string) (any, error) {
+		return normalizeNativeBoolean(text)
 	})
 }
 

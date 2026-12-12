@@ -57,8 +57,16 @@ func TestOpenAPIDiscoveryAndAgentWorkflow(t *testing.T) {
 	}
 	if features.EvalsBuilt {
 		require.Contains(t, doc.Paths, "/api/evals/import")
+		require.NotContains(t, doc.Paths, "/api/evals/runs")
+		require.NotContains(t, doc.Paths, "/api/evals/runs/{id}")
+		for _, path := range []string{"/api/evals/runs", "/api/evals/runs/example"} {
+			missing := request("GET", path, nil, nil)
+			require.Equal(t, http.StatusNotFound, missing.Code, path)
+		}
 	} else {
 		require.NotContains(t, doc.Paths, "/api/evals/import")
+		require.NotContains(t, doc.Paths, "/api/evals/runs")
+		require.NotContains(t, doc.Paths, "/api/evals/runs/{id}")
 	}
 	var rawDoc map[string]any
 	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &rawDoc))

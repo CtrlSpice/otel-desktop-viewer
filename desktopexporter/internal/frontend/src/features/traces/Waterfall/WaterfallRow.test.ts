@@ -121,23 +121,21 @@ describe('WaterfallRow timeline layout', () => {
 })
 
 describe('WaterfallRow child counts', () => {
-  it('groups the node dot with its following bracketed child count', () => {
+  it('renders the child count inside the hub node dot without square brackets', () => {
     const row = makeRow()
     row.tree.childrenCount = 4
     const { container, getByRole } = renderRow(row)
     const toggle = getByRole('button', {
       name: 'Collapse span-1, 4 child spans',
     })
-    const count = toggle.querySelector('.tree-child-count')!
-    expect(count.textContent).toBe('[4]')
+    const dot = toggle.querySelector('.gutter__dot')!
+    const count = dot.querySelector('.tree-child-count')!
+    expect(dot).toHaveClass('gutter__dot--hub')
+    expect(count.textContent?.trim()).toBe('4')
     expect(count).toHaveClass('text-sm')
     expect(count).not.toHaveClass('badge')
     expect(count).not.toHaveClass('font-mono')
-    expect(
-      count.compareDocumentPosition(toggle.querySelector('.gutter__dot')!) &
-        Node.DOCUMENT_POSITION_PRECEDING
-    ).toBeTruthy()
-    expect(container.querySelector('.gutter__dot')).toBeEmptyDOMElement()
+    expect(container.querySelector('.gutter__count')).toBeNull()
   })
 
   it('omits the count for leaves', () => {
@@ -145,14 +143,16 @@ describe('WaterfallRow child counts', () => {
     expect(container.querySelector('.tree-child-count')).toBeNull()
   })
 
-  it('keeps the count when collapsed and uses singular text for one child', async () => {
+  it('keeps the count inside the hub when collapsed and uses singular text for one child', async () => {
     const row = makeRow()
     row.tree.childrenCount = 1
     const view = renderRow(row)
     await view.rerender({ subtreeCollapsed: true })
-    expect(view.container.querySelector('.tree-child-count')?.textContent).toBe(
-      '[1]'
-    )
+    expect(
+      view.container
+        .querySelector('.gutter__dot .tree-child-count')
+        ?.textContent?.trim()
+    ).toBe('1')
     expect(
       view.getByRole('button', { name: 'Expand span-1, 1 child span' })
     ).toHaveAttribute('aria-expanded', 'false')

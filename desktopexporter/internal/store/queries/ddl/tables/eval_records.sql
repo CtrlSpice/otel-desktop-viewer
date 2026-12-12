@@ -84,36 +84,47 @@ create table if not exists eval_records (
         span_id ubigint,
         observed_timestamp ubigint,
         extras variant
-    )[] not null default [],
-    steps struct(
-        id uuid,
-        result_id uuid,
-        case_id uuid,
-        source_step_id varchar,
-        ordinal ubigint,
-        kind varchar,
-        name varchar,
-        status varchar,
-        error_message varchar,
-        input variant,
-        output variant,
-        observed_timestamp ubigint,
-        start_time ubigint,
-        end_time ubigint,
-        duration ubigint,
-        input_tokens ubigint,
-        output_tokens ubigint,
-        total_tokens ubigint,
-        cost double,
-        cost_currency varchar,
-        trace_id uuid,
-        span_id ubigint,
-        extras variant
     )[] not null default []
 );
 
+create table if not exists eval_step_rows (
+    id uuid not null,
+    experiment_id uuid not null,
+    result_id uuid not null,
+    case_id uuid not null,
+    source_step_id varchar,
+    parent_step_id varchar,
+    ordinal ubigint,
+    step_order uinteger not null,
+    kind varchar,
+    name varchar,
+    status varchar,
+    error_message varchar,
+    observed_timestamp ubigint,
+    start_time ubigint,
+    end_time ubigint,
+    duration ubigint,
+    input_tokens ubigint,
+    output_tokens ubigint,
+    cache_tokens ubigint,
+    reasoning_tokens ubigint,
+    total_tokens ubigint,
+    cost double,
+    cost_currency varchar,
+    trace_id uuid,
+    span_id ubigint
+);
+
+create table if not exists eval_step_payloads (
+    experiment_id uuid not null,
+    step_id uuid not null,
+    input variant,
+    output variant,
+    extras variant
+);
+
 create or replace view eval_experiments as
-select * exclude(record_id, received_order, cases, results, grades, steps)
+select * exclude(record_id, received_order, cases, results, grades)
 from eval_records
 qualify row_number() over(partition by id order by received_order desc) = 1;
 
@@ -184,35 +195,34 @@ join latest_result_records win
   on win.record_id = g_rows.record_id and win.result_id = g_rows.g.result_id;
 
 create or replace view eval_steps as
-with latest_result_records as (
-    select record_id, r.id as result_id
-    from (select record_id, received_order, unnest(results) as r from eval_records) raw_results
-    qualify row_number() over(partition by r.id order by received_order desc) = 1
-)
-select s_rows.experiment_id,
-       s_rows.s.result_id,
-       s_rows.s.case_id,
-       s_rows.s.id,
-       s_rows.s.source_step_id,
-       s_rows.s.ordinal,
-       s_rows.s.kind,
-       s_rows.s.name,
-       s_rows.s.status,
-       s_rows.s.error_message,
-       s_rows.s.input,
-       s_rows.s.output,
-       s_rows.s.observed_timestamp,
-       s_rows.s.start_time,
-       s_rows.s.end_time,
-       s_rows.s.duration,
-       s_rows.s.input_tokens,
-       s_rows.s.output_tokens,
-       s_rows.s.total_tokens,
-       s_rows.s.cost,
-       s_rows.s.cost_currency,
-       s_rows.s.trace_id,
-       s_rows.s.span_id,
-       s_rows.s.extras
-from (select id as experiment_id, record_id, unnest(steps) as s from eval_records) s_rows
-join latest_result_records win
-  on win.record_id = s_rows.record_id and win.result_id = s_rows.s.result_id;
+select s.experiment_id,
+       s.result_id,
+       s.case_id,
+       s.id,
+       s.source_step_id,
+       s.parent_step_id,
+       s.ordinal,
+       s.step_order,
+       s.kind,
+       s.name,
+       s.status,
+       s.error_message,
+       p.input,
+       p.output,
+       s.observed_timestamp,
+       s.start_time,
+       s.end_time,
+       s.duration,
+       s.input_tokens,
+       s.output_tokens,
+       s.cache_tokens,
+       s.reasoning_tokens,
+       s.total_tokens,
+       s.cost,
+       s.cost_currency,
+       s.trace_id,
+       s.span_id,
+       p.extras
+from eval_step_rows s
+left join eval_step_payloads p
+  on p.experiment_id = s.experiment_id and p.step_id = s.id;

@@ -43,6 +43,10 @@ type preparedGrade struct {
 type preparedStep struct {
 	id                duckdb.UUID
 	sourceStepID      *string
+	parentStepID      *string
+	sourceKey         string
+	localKey          string
+	parentLocalKey    string
 	ordinal           *uint64
 	kind              *string
 	name              *string
@@ -56,6 +60,8 @@ type preparedStep struct {
 	duration          *uint64
 	inputTokens       *uint64
 	outputTokens      *uint64
+	cacheTokens       *uint64
+	reasoningTokens   *uint64
 	totalTokens       *uint64
 	cost              *float64
 	costCurrency      *string
@@ -177,8 +183,7 @@ update eval_records as er
 set summary_grades = list_filter(er.summary_grades, lambda _: false),
     cases = list_filter(er.cases, lambda c: list_contains(sr.keep_case_ids, c.id)),
     results = list_filter(er.results, lambda r: list_contains(sr.keep_result_ids, r.id)),
-    grades = list_filter(er.grades, lambda g: list_contains(sr.keep_result_ids, g.result_id)),
-    steps = list_filter(er.steps, lambda s: list_contains(sr.keep_result_ids, s.result_id))
+    grades = list_filter(er.grades, lambda g: list_contains(sr.keep_result_ids, g.result_id))
 from stale_rows sr
 where er.record_id = sr.record_id`
 
@@ -252,6 +257,7 @@ func IngestExperiment(ctx context.Context, st *store.Store, batch ExperimentBatc
 		if err != nil {
 			return err
 		}
+		hadPriorState := existing.hadPrior
 		if _, hasExp := existing.fingerprints[exp.searchObj.Ref]; hasExp {
 			storedState, err := loadStoredExperimentState(ctx, conn, exp.id)
 			if err != nil {
@@ -305,6 +311,8 @@ func IngestExperiment(ctx context.Context, st *store.Store, batch ExperimentBatc
 				}
 
 				var intervalRecords int
+				var writtenMap map[string]string
+				var removedRefs []string
 				intervalCases := make([]duckdb.UUID, 0, len(slice)+len(changedPlanned))
 				txErr := ingest.InTransaction(ctx, conn, func() error {
 					var allCases []preparedCase
@@ -346,18 +354,61 @@ func IngestExperiment(ctx context.Context, st *store.Store, batch ExperimentBatc
 
 					exec := searchindex.ConnExecutor(conn)
 					expUUID := ingest.FormatUUID(exp.id)
+					if hadPriorState && len(slice) > 0 {
+						sliceResultIDs := make([]string, len(slice))
+						for i, r := range slice {
+							sliceResultIDs[i] = ingest.FormatUUID(r.id)
+						}
+						if _, err := exec.ExecContext(ctx, `delete from eval_step_payloads
+							where experiment_id = $1::uuid
+							  and step_id in (
+							      select id from eval_step_rows
+							      where experiment_id = $1::uuid
+							        and result_id in (select id from uuid_list($2))
+							  )`, expUUID, sliceResultIDs); err != nil {
+							return fmt.Errorf("%w: %w", ingest.ErrNotRowFault, err)
+						}
+						if _, err := exec.ExecContext(ctx, `delete from eval_step_rows
+							where experiment_id = $1::uuid
+							  and result_id in (select id from uuid_list($2))`, expUUID, sliceResultIDs); err != nil {
+							return fmt.Errorf("%w: %w", ingest.ErrNotRowFault, err)
+						}
+					}
+					if err := insertEvalSteps(ctx, conn, exp.id, slice); err != nil {
+						return err
+					}
 					if _, err := exec.ExecContext(ctx, stripSupersededElementsSQL, expUUID); err != nil {
 						return fmt.Errorf("%w: %w", ingest.ErrNotRowFault, err)
 					}
 					if _, err := exec.ExecContext(ctx, pruneSupersededRecordsSQL, expUUID); err != nil {
 						return fmt.Errorf("%w: %w", ingest.ErrNotRowFault, err)
 					}
-					objs := collectCatalogueObjects(exp, allCases, slice)
-					if err := searchindex.Write(ctx, exec, objs); err != nil {
-						return fmt.Errorf("%w: %w", ingest.ErrNotRowFault, err)
+					objs, txWritten := collectCatalogueObjects(exp, allCases, slice, existing)
+					writtenMap = txWritten
+					if len(objs) > 0 {
+						if err := searchindex.Write(ctx, exec, objs); err != nil {
+							return fmt.Errorf("%w: %w", ingest.ErrNotRowFault, err)
+						}
 					}
-					if err := searchindex.CollectGarbage(ctx, exec); err != nil {
-						return fmt.Errorf("%w: %w", ingest.ErrNotRowFault, err)
+					var staleIDs []int64
+					if hadPriorState && len(existing.ownerIDs) > 0 {
+						var staleRefs []string
+						var staleErr error
+						staleIDs, staleRefs, staleErr = findStaleExperimentOwnerIDs(ctx, conn, exp.id, existing.ownerIDs)
+						if staleErr != nil {
+							return fmt.Errorf("%w: %w", ingest.ErrNotRowFault, staleErr)
+						}
+						removedRefs = staleRefs
+						if len(staleIDs) > 0 {
+							if err := searchindex.DeleteOwnersByIDs(ctx, exec, staleIDs); err != nil {
+								return fmt.Errorf("%w: %w", ingest.ErrNotRowFault, err)
+							}
+						}
+					}
+					if hadPriorState && (hasUpdatedCatalogueObject(objs) || len(staleIDs) > 0) {
+						if err := rebuildExperimentRootTokens(ctx, conn, exp.id); err != nil {
+							return fmt.Errorf("%w: %w", ingest.ErrNotRowFault, err)
+						}
 					}
 					return nil
 				})
@@ -366,6 +417,13 @@ func IngestExperiment(ctx context.Context, st *store.Store, batch ExperimentBatc
 					outcome.WrittenResults += len(slice)
 					for _, cid := range intervalCases {
 						committedCases[cid] = true
+					}
+					for _, ref := range removedRefs {
+						delete(existing.ownerIDs, ref)
+						delete(existing.fingerprints, ref)
+					}
+					for ref, fp := range writtenMap {
+						existing.fingerprints[ref] = fp
 					}
 				}
 				return txErr
@@ -383,8 +441,11 @@ func IngestExperiment(ctx context.Context, st *store.Store, batch ExperimentBatc
 				remainingCases = append(remainingCases, c)
 			}
 		}
-		if len(remainingCases) > 0 || (outcome.WrittenRecords == 0 && headerChanged) {
+		skipEmptyFailedExperiment := !hadPriorState && len(batch.Results) > 0 && outcome.WrittenResults == 0 && len(remainingCases) == 0 && len(exp.summaryGrades) == 0
+		if !skipEmptyFailedExperiment && (len(remainingCases) > 0 || (outcome.WrittenRecords == 0 && headerChanged)) {
 			var extraRecords int
+			var writtenMap map[string]string
+			var removedRefs []string
 			if err := ingest.InTransaction(ctx, conn, func() error {
 				if len(remainingCases) == 0 {
 					recordID := duckdb.UUID(uuid.New())
@@ -413,13 +474,43 @@ func IngestExperiment(ctx context.Context, st *store.Store, batch ExperimentBatc
 				if _, err := exec.ExecContext(ctx, pruneSupersededRecordsSQL, expUUID); err != nil {
 					return err
 				}
-				objs := collectCatalogueObjects(exp, remainingCases, nil)
-				if err := searchindex.Write(ctx, exec, objs); err != nil {
-					return err
+				objs, txWritten := collectCatalogueObjects(exp, remainingCases, nil, existing)
+				writtenMap = txWritten
+				if len(objs) > 0 {
+					if err := searchindex.Write(ctx, exec, objs); err != nil {
+						return err
+					}
 				}
-				return searchindex.CollectGarbage(ctx, exec)
+				var staleIDs []int64
+				if hadPriorState && len(existing.ownerIDs) > 0 {
+					var staleRefs []string
+					var staleErr error
+					staleIDs, staleRefs, staleErr = findStaleExperimentOwnerIDs(ctx, conn, exp.id, existing.ownerIDs)
+					if staleErr != nil {
+						return staleErr
+					}
+					removedRefs = staleRefs
+					if len(staleIDs) > 0 {
+						if err := searchindex.DeleteOwnersByIDs(ctx, exec, staleIDs); err != nil {
+							return err
+						}
+					}
+				}
+				if hadPriorState && (hasUpdatedCatalogueObject(objs) || len(staleIDs) > 0) {
+					if err := rebuildExperimentRootTokens(ctx, conn, exp.id); err != nil {
+						return err
+					}
+				}
+				return nil
 			}); err != nil {
 				return err
+			}
+			for _, ref := range removedRefs {
+				delete(existing.ownerIDs, ref)
+				delete(existing.fingerprints, ref)
+			}
+			for ref, fp := range writtenMap {
+				existing.fingerprints[ref] = fp
 			}
 			outcome.WrittenRecords += extraRecords
 		}
@@ -843,6 +934,7 @@ func prepareResult(r *redaction.Redactor, expID duckdb.UUID, defaultObserved uin
 		rawSteps = append(rawSteps, ps)
 	}
 	steps := dedupByID(rawSteps, func(s preparedStep) duckdb.UUID { return s.id })
+	resolveStepParents(steps)
 
 	pr := preparedResult{
 		id:                resID,
@@ -915,6 +1007,172 @@ func buildResultSearchObj(rootKey, caseRef string, r preparedResult) (searchinde
 		}
 	}
 	return obj, nil
+}
+
+func hasUpdatedCatalogueObject(objs []searchindex.Object) bool {
+	for _, o := range objs {
+		if !o.NewOwner {
+			return true
+		}
+	}
+	return false
+}
+
+func nonEmptyVariantPartsExpr(col string) string {
+	emptyCheck := col + " is null or (variant_type(" + col + ") = 'OBJECT' and len(variant_keys(" + col + ")) = 0)"
+	parts := "variant_to_parquet_variant(variant_normalize(" + col + "))::struct(metadata blob, value blob)"
+	return "case when " + emptyCheck + " then null::blob else (" + parts + ").metadata end, " +
+		"case when " + emptyCheck + " then null::blob else (" + parts + ").value end"
+}
+
+func rebuildExperimentRootTokens(ctx context.Context, conn driver.Conn, expID duckdb.UUID) error {
+	dconn, ok := conn.(*duckdb.Conn)
+	if !ok {
+		return fmt.Errorf("connection is not a *duckdb.Conn")
+	}
+	expUUID := ingest.FormatUUID(expID)
+	w := searchindex.NewRootTokenWriter()
+	addStrVal := func(v driver.Value) {
+		if s, ok := v.(string); ok && s != "" {
+			w.AddText(searchindex.SignalCodeExperiment, expUUID, s)
+		}
+	}
+	addFloatVal := func(v driver.Value) {
+		if f, ok := v.(float64); ok {
+			w.AddText(searchindex.SignalCodeExperiment, expUUID, strconv.FormatFloat(f, 'g', -1, 64))
+		}
+	}
+	addDocVal := func(metaV, valV driver.Value) error {
+		meta := scanOptBytes(metaV)
+		val := scanOptBytes(valV)
+		if len(meta) == 0 && len(val) == 0 {
+			return nil
+		}
+		return w.AddVariant(searchindex.SignalCodeExperiment, expUUID, meta, val, true)
+	}
+	runQuery := func(q string, ncols int, fn func([]driver.Value) error) error {
+		rows, err := dconn.QueryContext(ctx, q, []driver.NamedValue{{Ordinal: 1, Value: expUUID}})
+		if err != nil {
+			return err
+		}
+		dest := make([]driver.Value, ncols)
+		for {
+			if err := rows.Next(dest); err != nil {
+				if errors.Is(err, io.EOF) {
+					break
+				}
+				_ = rows.Close()
+				return err
+			}
+			if err := fn(dest); err != nil {
+				_ = rows.Close()
+				return err
+			}
+		}
+		return rows.Close()
+	}
+
+	if err := runQuery(`select
+		evaluation, name, source, source_eval_id, source_path, model, agent, prompt_variant,
+		observed_timestamp::varchar, start_time::varchar, end_time::varchar, duration::varchar,
+		input_tokens::varchar, output_tokens::varchar, total_tokens::varchar, cost, cost_currency,
+		trace_id::varchar, span_id::varchar,
+		`+nonEmptyVariantPartsExpr("config")+`,
+		`+nonEmptyVariantPartsExpr("metadata")+`
+		from eval_experiments where id = ?::uuid`, 23, func(d []driver.Value) error {
+		for _, idx := range []int{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 16, 17, 18} {
+			addStrVal(d[idx])
+		}
+		addFloatVal(d[15])
+		if err := addDocVal(d[19], d[20]); err != nil {
+			return err
+		}
+		return addDocVal(d[21], d[22])
+	}); err != nil {
+		return err
+	}
+
+	if err := runQuery(`select
+		source_case_id, ordinal::varchar, name,
+		`+nonEmptyVariantPartsExpr("input")+`,
+		`+nonEmptyVariantPartsExpr("target")+`,
+		`+nonEmptyVariantPartsExpr("metadata")+`
+		from eval_cases where experiment_id = ?::uuid`, 9, func(d []driver.Value) error {
+		for _, idx := range []int{0, 1, 2} {
+			addStrVal(d[idx])
+		}
+		if err := addDocVal(d[3], d[4]); err != nil {
+			return err
+		}
+		if err := addDocVal(d[5], d[6]); err != nil {
+			return err
+		}
+		return addDocVal(d[7], d[8])
+	}); err != nil {
+		return err
+	}
+
+	if err := runQuery(`select
+		case_id::varchar, source_result_id, repeat_index::varchar, ordinal::varchar, status, error_message,
+		observed_timestamp::varchar, start_time::varchar, end_time::varchar, duration::varchar,
+		input_tokens::varchar, output_tokens::varchar, total_tokens::varchar, cost, cost_currency,
+		trace_id::varchar, span_id::varchar,
+		`+nonEmptyVariantPartsExpr("output")+`,
+		`+nonEmptyVariantPartsExpr("extras")+`
+		from eval_results where experiment_id = ?::uuid`, 21, func(d []driver.Value) error {
+		for _, idx := range []int{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 14, 15, 16} {
+			addStrVal(d[idx])
+		}
+		addFloatVal(d[13])
+		if err := addDocVal(d[17], d[18]); err != nil {
+			return err
+		}
+		return addDocVal(d[19], d[20])
+	}); err != nil {
+		return err
+	}
+
+	if err := runQuery(`select
+		source_grade_id, name, grader, passed::varchar, score, explanation,
+		trace_id::varchar, span_id::varchar, observed_timestamp::varchar,
+		`+nonEmptyVariantPartsExpr("extras")+`
+		from eval_grades where experiment_id = ?::uuid`, 11, func(d []driver.Value) error {
+		for _, idx := range []int{0, 1, 2, 3, 5, 6, 7, 8} {
+			addStrVal(d[idx])
+		}
+		addFloatVal(d[4])
+		return addDocVal(d[9], d[10])
+	}); err != nil {
+		return err
+	}
+
+	if err := runQuery(`select
+		s.source_step_id, s.ordinal::varchar, s.kind, s.name, s.status, s.error_message,
+		s.observed_timestamp::varchar, s.start_time::varchar, s.end_time::varchar, s.duration::varchar,
+		s.input_tokens::varchar, s.output_tokens::varchar, s.total_tokens::varchar, s.cost, s.cost_currency,
+		s.trace_id::varchar, s.span_id::varchar,
+		`+nonEmptyVariantPartsExpr("p.input")+`,
+		`+nonEmptyVariantPartsExpr("p.output")+`,
+		`+nonEmptyVariantPartsExpr("p.extras")+`
+		from eval_step_rows s
+		left join eval_step_payloads p on p.experiment_id = s.experiment_id and p.step_id = s.id
+		where s.experiment_id = ?::uuid`, 23, func(d []driver.Value) error {
+		for _, idx := range []int{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 14, 15, 16} {
+			addStrVal(d[idx])
+		}
+		addFloatVal(d[13])
+		if err := addDocVal(d[17], d[18]); err != nil {
+			return err
+		}
+		if err := addDocVal(d[19], d[20]); err != nil {
+			return err
+		}
+		return addDocVal(d[21], d[22])
+	}); err != nil {
+		return err
+	}
+
+	return w.ReplaceRoots(ctx, searchindex.ConnExecutor(conn), searchindex.SignalCodeExperiment, []string{expUUID})
 }
 
 func dedupByID[T any](items []T, idOf func(T) duckdb.UUID) []T {
@@ -1013,6 +1271,107 @@ func buildGradeSearchObj(rootKey, parentRef string, g preparedGrade) (searchinde
 	return obj, nil
 }
 
+func extractOptU64FromMap(entries map[string]Value, keys ...string) *uint64 {
+	for _, key := range keys {
+		val, ok := entries[key]
+		if !ok {
+			continue
+		}
+		switch val.kind {
+		case KindInt64:
+			if val.i64 >= 0 {
+				u := uint64(val.i64)
+				return &u
+			}
+		case KindUint64:
+			u := val.u64
+			return &u
+		}
+	}
+	return nil
+}
+
+func extractStepScalarExtras(extras Value) (*string, *uint64, *uint64) {
+	if extras.kind != KindMap || len(extras.obj) == 0 {
+		return nil, nil, nil
+	}
+	var parentStepID *string
+	for _, key := range []string{"parent_step_id", "parentStepID", "parent_id", "parentId"} {
+		if v, ok := extras.obj[key]; ok && v.kind == KindString {
+			if cleaned := CleanOptionalID(&v.str); cleaned != nil {
+				parentStepID = cleaned
+				break
+			}
+		}
+	}
+	cacheTokens := extractOptU64FromMap(extras.obj, "cached_tokens", "cache_tokens", "cache_read_tokens")
+	reasoningTokens := extractOptU64FromMap(extras.obj, "reasoning_tokens")
+	return parentStepID, cacheTokens, reasoningTokens
+}
+
+func resolveStepParents(steps []preparedStep) {
+	if len(steps) == 0 {
+		return
+	}
+	byUUID := make(map[string]string, len(steps))
+	bySource := make(map[string]string, len(steps))
+	byLocal := make(map[string]string, len(steps))
+	for _, st := range steps {
+		canon := ingest.FormatUUID(st.id)
+		byUUID[canon] = canon
+		if st.sourceKey != "" {
+			if _, exists := bySource[st.sourceKey]; !exists {
+				bySource[st.sourceKey] = canon
+			}
+		}
+		if st.localKey != "" {
+			if _, exists := byLocal[st.localKey]; !exists {
+				byLocal[st.localKey] = canon
+			}
+		}
+	}
+	for i := range steps {
+		selfID := ingest.FormatUUID(steps[i].id)
+		var resolved *string
+		if steps[i].parentStepID != nil {
+			raw := strings.TrimSpace(*steps[i].parentStepID)
+			if raw != "" {
+				if parsed, err := uuid.Parse(raw); err == nil {
+					cand := ingest.FormatUUID(duckdb.UUID(parsed))
+					if target, ok := byUUID[cand]; ok {
+						t := target
+						resolved = &t
+					} else {
+						kept := cand
+						resolved = &kept
+					}
+				} else if target, ok := bySource[raw]; ok {
+					t := target
+					resolved = &t
+				} else if target, ok := byLocal[raw]; ok {
+					t := target
+					resolved = &t
+				} else {
+					kept := raw
+					resolved = &kept
+				}
+			}
+		} else if steps[i].parentLocalKey != "" {
+			if target, ok := byLocal[steps[i].parentLocalKey]; ok {
+				t := target
+				resolved = &t
+			}
+		}
+		if resolved != nil && *resolved == selfID {
+			resolved = nil
+		}
+		if resolved != nil && steps[i].sourceKey != "" && *resolved == steps[i].sourceKey {
+			resolved = nil
+		}
+		steps[i].parentStepID = resolved
+	}
+}
+
 func prepareStep(
 	r *redaction.Redactor,
 	rootKey, parentRef string,
@@ -1047,9 +1406,19 @@ func prepareStep(
 	if err != nil {
 		return preparedStep{}, fmt.Errorf("step output: %w", err)
 	}
-	extrasBytes, err := s.Extras.Redact(r).EncodeVariant()
+	extrasVal := s.Extras.Redact(r)
+	extrasBytes, err := extrasVal.EncodeVariant()
 	if err != nil {
 		return preparedStep{}, fmt.Errorf("step extras: %w", err)
+	}
+	extraParentStepID, cacheTokens, reasoningTokens := extractStepScalarExtras(extrasVal)
+	parentStepID := CleanOptionalID(redactOptStr(r, s.ParentStepID))
+	if parentStepID == nil {
+		parentStepID = extraParentStepID
+	}
+	var sourceKey string
+	if cleanedSrc := CleanOptionalID(src); cleanedSrc != nil {
+		sourceKey = *cleanedSrc
 	}
 
 	recKey := ingest.FormatUUID(id)
@@ -1097,6 +1466,10 @@ func prepareStep(
 	return preparedStep{
 		id:                id,
 		sourceStepID:      src,
+		parentStepID:      parentStepID,
+		sourceKey:         sourceKey,
+		localKey:          s.localKey,
+		parentLocalKey:    s.parentLocalKey,
 		ordinal:           cloneOpt(s.Ordinal),
 		kind:              kind,
 		name:              name,
@@ -1110,6 +1483,8 @@ func prepareStep(
 		duration:          cloneOpt(s.Duration),
 		inputTokens:       cloneOpt(s.InputTokens),
 		outputTokens:      cloneOpt(s.OutputTokens),
+		cacheTokens:       cacheTokens,
+		reasoningTokens:   reasoningTokens,
 		totalTokens:       cloneOpt(s.TotalTokens),
 		cost:              cloneOpt(s.Cost),
 		costCurrency:      costCurrency,
@@ -1509,25 +1884,61 @@ func parseRequiredUUID(v driver.Value) (duckdb.UUID, error) {
 type existingCatalogue struct {
 	fingerprints map[string]string
 	childCounts  map[string]int
+	ownerIDs     map[string]int64
+	hadPrior     bool
+}
+
+func connHasAnyRow(ctx context.Context, dconn *duckdb.Conn, query string, value any) (bool, error) {
+	rows, err := dconn.QueryContext(ctx, query, []driver.NamedValue{{Ordinal: 1, Value: value}})
+	if err != nil {
+		return false, err
+	}
+	defer rows.Close()
+	dest := make([]driver.Value, 1)
+	if err := rows.Next(dest); err != nil {
+		if errors.Is(err, io.EOF) {
+			return false, nil
+		}
+		return false, err
+	}
+	return true, nil
 }
 
 func loadExistingCatalogue(ctx context.Context, conn driver.Conn, expID duckdb.UUID) (existingCatalogue, error) {
 	out := existingCatalogue{
 		fingerprints: map[string]string{},
 		childCounts:  map[string]int{},
+		ownerIDs:     map[string]int64{},
 	}
 	dconn, ok := conn.(*duckdb.Conn)
 	if !ok {
 		return out, fmt.Errorf("connection is not a *duckdb.Conn")
 	}
-	rows, err := dconn.QueryContext(ctx, `select ref, owner, coalesce(parent_ref, ''), fingerprint
-		from search_owners where signal = 'experiment' and root_key = ?`,
-		[]driver.NamedValue{{Ordinal: 1, Value: ingest.FormatUUID(expID)}})
+	expUUID := ingest.FormatUUID(expID)
+	hasRecord, err := connHasAnyRow(ctx, dconn, `select 1 from eval_records where id = ?::uuid limit 1`, expUUID)
+	if err != nil {
+		return out, err
+	}
+	if !hasRecord {
+		hasRootOwner, ownerErr := connHasAnyRow(ctx, dconn, `select 1 from search_owners where ref = ? limit 1`, "experiment:experiment:"+expUUID)
+		if ownerErr != nil || !hasRootOwner {
+			return out, ownerErr
+		}
+	}
+	out.hadPrior = true
+
+	q := `with ` + evalRefsFromRecordsSQL(
+		`target_exp as materialized (select $1::uuid as id), refs as (`,
+		` where id = (select id from target_exp)`,
+	) + `) select o.id, o.ref, o.owner, coalesce(o.parent_ref, ''), o.fingerprint
+		from refs r
+		join search_owners o using(ref)`
+	rows, err := dconn.QueryContext(ctx, q, []driver.NamedValue{{Ordinal: 1, Value: expUUID}})
 	if err != nil {
 		return out, err
 	}
 	defer rows.Close()
-	dest := make([]driver.Value, 4)
+	dest := make([]driver.Value, 5)
 	for {
 		if err := rows.Next(dest); err != nil {
 			if errors.Is(err, io.EOF) {
@@ -1535,28 +1946,79 @@ func loadExistingCatalogue(ctx context.Context, conn driver.Conn, expID duckdb.U
 			}
 			return out, err
 		}
-		ref, ok := dest[0].(string)
+		ownerID, ok := dest[0].(int64)
 		if !ok {
-			return out, fmt.Errorf("unexpected search_owners.ref type %T", dest[0])
+			return out, fmt.Errorf("unexpected search_owners.id type %T", dest[0])
 		}
-		owner, ok := dest[1].(string)
+		ref, ok := dest[1].(string)
 		if !ok {
-			return out, fmt.Errorf("unexpected search_owners.owner type %T", dest[1])
+			return out, fmt.Errorf("unexpected search_owners.ref type %T", dest[1])
 		}
-		parent, ok := dest[2].(string)
+		owner, ok := dest[2].(string)
 		if !ok {
-			return out, fmt.Errorf("unexpected search_owners.parent_ref type %T", dest[2])
+			return out, fmt.Errorf("unexpected search_owners.owner type %T", dest[2])
 		}
-		fp, ok := dest[3].(string)
+		parent, ok := dest[3].(string)
 		if !ok {
-			return out, fmt.Errorf("unexpected search_owners.fingerprint type %T", dest[3])
+			return out, fmt.Errorf("unexpected search_owners.parent_ref type %T", dest[3])
 		}
+		fp, ok := dest[4].(string)
+		if !ok {
+			return out, fmt.Errorf("unexpected search_owners.fingerprint type %T", dest[4])
+		}
+		out.ownerIDs[ref] = ownerID
 		out.fingerprints[ref] = fp
 		if (owner == "grade" || owner == "step") && parent != "" {
 			out.childCounts[parent]++
 		}
 	}
 	return out, nil
+}
+
+func findStaleExperimentOwnerIDs(
+	ctx context.Context,
+	conn driver.Conn,
+	expID duckdb.UUID,
+	priorOwnerIDs map[string]int64,
+) ([]int64, []string, error) {
+	if len(priorOwnerIDs) == 0 {
+		return nil, nil, nil
+	}
+	dconn, ok := conn.(*duckdb.Conn)
+	if !ok {
+		return nil, nil, fmt.Errorf("connection is not a *duckdb.Conn")
+	}
+	q := `with ` + evalRefsFromRecordsSQL(
+		`target_exp as materialized (select $1::uuid as id), refs as (`,
+		` where id = (select id from target_exp)`,
+	) + `) select ref from refs`
+	rows, err := dconn.QueryContext(ctx, q, []driver.NamedValue{{Ordinal: 1, Value: ingest.FormatUUID(expID)}})
+	if err != nil {
+		return nil, nil, err
+	}
+	defer rows.Close()
+	surviving := make(map[string]bool, len(priorOwnerIDs))
+	dest := make([]driver.Value, 1)
+	for {
+		if err := rows.Next(dest); err != nil {
+			if errors.Is(err, io.EOF) {
+				break
+			}
+			return nil, nil, err
+		}
+		if ref, ok := dest[0].(string); ok {
+			surviving[ref] = true
+		}
+	}
+	var staleIDs []int64
+	var staleRefs []string
+	for ref, ownerID := range priorOwnerIDs {
+		if !surviving[ref] {
+			staleIDs = append(staleIDs, ownerID)
+			staleRefs = append(staleRefs, ref)
+		}
+	}
+	return staleIDs, staleRefs, nil
 }
 
 func isExperimentHeaderChanged(exp *preparedExperiment, existing existingCatalogue) bool {
@@ -1598,25 +2060,51 @@ func isResultChanged(r preparedResult, existing existingCatalogue) bool {
 	return false
 }
 
-func collectCatalogueObjects(exp *preparedExperiment, cases []preparedCase, results []preparedResult) []searchindex.Object {
-	objs := make([]searchindex.Object, 0, 1+len(exp.summaryGrades)+len(cases)+len(results)*3)
-	objs = append(objs, exp.searchObj)
+func collectCatalogueObjects(
+	exp *preparedExperiment,
+	cases []preparedCase,
+	results []preparedResult,
+	existing existingCatalogue,
+) ([]searchindex.Object, map[string]string) {
+	dedup := make(map[string]searchindex.Object, 1+len(exp.summaryGrades)+len(cases)+len(results)*3)
+	order := make([]string, 0, 1+len(exp.summaryGrades)+len(cases)+len(results)*3)
+	add := func(o searchindex.Object) {
+		if _, exists := dedup[o.Ref]; !exists {
+			order = append(order, o.Ref)
+		}
+		dedup[o.Ref] = o
+	}
+	add(exp.searchObj)
 	for _, g := range exp.summaryGrades {
-		objs = append(objs, g.searchObj)
+		add(g.searchObj)
 	}
 	for _, c := range cases {
-		objs = append(objs, c.searchObj)
+		add(c.searchObj)
 	}
 	for _, r := range results {
-		objs = append(objs, r.caseItem.searchObj, r.searchObj)
+		add(r.caseItem.searchObj)
+		add(r.searchObj)
 		for _, g := range r.grades {
-			objs = append(objs, g.searchObj)
+			add(g.searchObj)
 		}
 		for _, s := range r.steps {
-			objs = append(objs, s.searchObj)
+			add(s.searchObj)
 		}
 	}
-	return objs
+	objs := make([]searchindex.Object, 0, len(order))
+	written := make(map[string]string, len(order))
+	for _, ref := range order {
+		o := dedup[ref]
+		fp := o.Fingerprint()
+		prevFP, exists := existing.fingerprints[ref]
+		if exists && prevFP == fp {
+			continue
+		}
+		o.NewOwner = !exists
+		objs = append(objs, o)
+		written[ref] = fp
+	}
+	return objs, written
 }
 
 func redactOptStr(r *redaction.Redactor, s *string) *string {

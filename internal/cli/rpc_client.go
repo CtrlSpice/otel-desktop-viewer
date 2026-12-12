@@ -16,7 +16,18 @@ import (
 	"go.opentelemetry.io/otel/trace"
 )
 
+type rpcRequestEnvelope struct {
+	JSONRPC string `json:"jsonrpc"`
+	ID      int    `json:"id"`
+	Method  string `json:"method"`
+	Params  any    `json:"params"`
+}
+
 func requestViewerRPC(ctx context.Context, client *http.Client, endpoint, method string, params map[string]any) (json.RawMessage, error) {
+	return requestViewerRPCWithParams(ctx, client, endpoint, method, params)
+}
+
+func requestViewerRPCWithParams(ctx context.Context, client *http.Client, endpoint, method string, params any) (json.RawMessage, error) {
 	// A tool runner can pass its active context to this short-lived CLI process.
 	// An explicit Go context takes precedence over inherited environment values.
 	propagator := propagation.TraceContext{}
@@ -32,7 +43,7 @@ func requestViewerRPC(ctx context.Context, client *http.Client, endpoint, method
 	}
 	base.Path = strings.TrimRight(base.Path, "/") + "/rpc"
 
-	rpcRequest := queryRPCRequest{JSONRPC: "2.0", ID: 1, Method: method, Params: params}
+	rpcRequest := rpcRequestEnvelope{JSONRPC: "2.0", ID: 1, Method: method, Params: params}
 	body, err := json.Marshal(rpcRequest)
 	if err != nil {
 		return nil, fmt.Errorf("encode %s request: %w", method, err)

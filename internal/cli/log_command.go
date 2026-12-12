@@ -16,9 +16,7 @@ func newLogCommand(client *http.Client) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "log <log-ref>",
 		Short: "🪵 Inspect one complete log",
-		Long: "🪵 Inspect one retained log, including its complete typed body, attributes, resource and scope. " +
-			"Use logRef from logs --json: it is a viewer-generated reference valid within that database. " +
-			"traceID and spanID are received OTel correlation IDs. --json preserves the detail response, including exact values and nulls.",
+		Long:  "🪵 Inspect one retained log with its full typed body, attributes, resource, and scope using logRef from logs.",
 		Example: "  otel-desktop-viewer log 018f0000-0000-7000-8000-000000000001\n" +
 			"  otel-desktop-viewer log 018f0000-0000-7000-8000-000000000001 --json",
 		Args: cobra.ExactArgs(1),
@@ -44,8 +42,8 @@ func newLogCommand(client *http.Client) *cobra.Command {
 			return err
 		},
 	}
-	cmd.Flags().StringVar(&endpoint, "endpoint", defaultViewerEndpoint, "Running viewer HTTP endpoint")
-	cmd.Flags().BoolVar(&jsonOutput, "json", false, "Emit the complete log response as JSON instead of sections")
+	cmd.Flags().StringVar(&endpoint, "endpoint", defaultViewerEndpoint, "Viewer HTTP URL")
+	cmd.Flags().BoolVar(&jsonOutput, "json", false, "Emit JSON")
 	return cmd
 }
 

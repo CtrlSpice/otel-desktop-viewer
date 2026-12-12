@@ -36,6 +36,7 @@ type GradeInput struct {
 // StepInput describes one recorded tool call, model turn, or retry on a Result.
 type StepInput struct {
 	SourceStepID      *string
+	ParentStepID      *string
 	Ordinal           *uint64
 	Kind              *string
 	Name              *string
@@ -56,6 +57,8 @@ type StepInput struct {
 	SpanIDHex         *string
 	SpanID            *uint64
 	Extras            Value
+	localKey          string
+	parentLocalKey    string
 }
 
 // CaseInput describes one reusable task Case in an Evaluation.

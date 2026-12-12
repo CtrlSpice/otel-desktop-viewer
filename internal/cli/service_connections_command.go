@@ -65,18 +65,24 @@ func newServiceConnectionsCommand(client *http.Client, now func() time.Time) *co
 			if err != nil {
 				return err
 			}
-			at := now()
-			q, err := resolveTelemetrySearch(options, cmd.Flags().Changed("since"), at)
-			if err != nil {
+			flags := telemetryWindowFlagsFromCommand(cmd, false)
+			if _, err := validateTelemetryWindowOptions(options, flags); err != nil {
 				return err
 			}
-			if q.Limit > 500 {
+			if options.Limit > 500 {
 				return fmt.Errorf("--limit must be at most 500 for service map connections")
 			}
 			if offset > 1_000_000_000 {
 				return fmt.Errorf("--offset must be at most 1000000000")
 			}
-			raw, err := requestViewerRPC(cmd.Context(), client, resolveCommandEndpoint(cmd, options.Endpoint), "discoverTelemetry", map[string]any{"options": map[string]any{"kind": "connections", "serviceIdentity": ref, "startTime": q.StartTime, "endTime": q.EndTime, "limit": q.Limit, "offset": offset}})
+			endpoint := resolveCommandEndpoint(cmd, options.Endpoint)
+			at := now()
+			window, err := resolveTelemetryWindowForCommand(cmd.Context(), client, endpoint, options, flags, at, latestScopeTraces)
+			if err != nil {
+				return err
+			}
+			q := window.Query
+			raw, err := requestViewerRPC(cmd.Context(), client, endpoint, "discoverTelemetry", map[string]any{"options": map[string]any{"kind": "connections", "serviceIdentity": ref, "startTime": q.StartTime, "endTime": q.EndTime, "limit": q.Limit, "offset": offset}})
 			if err != nil {
 				return err
 			}
@@ -85,29 +91,42 @@ func newServiceConnectionsCommand(client *http.Client, now func() time.Time) *co
 				return fmt.Errorf("decode service connections: %w", err)
 			}
 			if jsonOutput {
-				return json.NewEncoder(cmd.OutOrStdout()).Encode(map[string]any{"startTime": q.StartTime, "endTime": q.EndTime, "connections": entries, "truncated": truncated})
+				if err := json.NewEncoder(cmd.OutOrStdout()).Encode(map[string]any{"startTime": q.StartTime, "endTime": q.EndTime, "connections": entries, "truncated": truncated}); err != nil {
+					return err
+				}
+				maybeWriteEmptyWindowHint(cmd, client, endpoint, options, window, len(rows), latestScopeTraces, true)
+				return nil
 			}
 			_, err = fmt.Fprint(cmd.OutOrStdout(), formatQueryColumns(queryResult{Columns: []queryColumn{{Name: "sourceNamespace"}, {Name: "sourceName"}, {Name: "sourceIdentity"}, {Name: "targetNamespace"}, {Name: "targetName"}, {Name: "targetIdentity"}, {Name: "spanCount"}, {Name: "traceCount"}, {Name: "errorSpanCount"}}, Rows: rows}))
 			if err == nil && truncated {
 				next := offset + uint64(len(rows))
 				if next <= 1_000_000_000 {
-					start, end := options.Start, options.End
-					if start == "" && end == "" {
-						start, end = at.Add(-options.Since).UTC().Format(time.RFC3339Nano), at.UTC().Format(time.RFC3339Nano)
+					if options.AllTime {
+						_, err = fmt.Fprintf(cmd.OutOrStdout(), "[next page: use --offset %d --all-time]\n", next)
+					} else {
+						start, end := options.Start, options.End
+						if !flags.StartChanged && start == "" && !flags.EndChanged && end == "" {
+							start = formatUnixNanoUTC(window.StartNs)
+							end = formatUnixNanoUTC(window.EndNs)
+						}
+						pageFlags := fmt.Sprintf("--offset %d", next)
+						if start != "" {
+							pageFlags += " --start " + start
+						}
+						if end != "" {
+							pageFlags += " --end " + end
+						}
+						_, err = fmt.Fprintf(cmd.OutOrStdout(), "[next page: use %s instead of relative time]\n", pageFlags)
 					}
-					flags := fmt.Sprintf("--offset %d", next)
-					if start != "" {
-						flags += " --start " + start
-					}
-					if end != "" {
-						flags += " --end " + end
-					}
-					_, err = fmt.Fprintf(cmd.OutOrStdout(), "[next page: use %s instead of relative time]\n", flags)
 				} else {
 					_, err = fmt.Fprintln(cmd.OutOrStdout(), "[more connections available; narrow the time window to stay within the offset limit]")
 				}
 			}
-			return err
+			if err != nil {
+				return err
+			}
+			maybeWriteEmptyWindowHint(cmd, client, endpoint, options, window, len(rows), latestScopeTraces, true)
+			return nil
 		},
 	}
 	addTelemetryWindowFlags(cmd, &options, &jsonOutput)

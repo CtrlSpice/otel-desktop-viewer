@@ -81,7 +81,7 @@ func ImportPath(
 	emitChunked := func(batch ExperimentBatch) error {
 		return ingestBatchInBoundedChunks(ctx, st, batch, redactor, func(outcome IngestOutcome) {
 			ingestedAny = true
-			if !seenExp[outcome.ExperimentID] {
+			if (outcome.WrittenRecords > 0 || outcome.SkippedUnchanged > 0) && !seenExp[outcome.ExperimentID] {
 				seenExp[outcome.ExperimentID] = true
 				summary.ExperimentIDs = append(summary.ExperimentIDs, outcome.ExperimentID)
 			}
@@ -172,27 +172,7 @@ func dispatchFormatImport(
 ) error {
 	switch format {
 	case FormatHarborDir:
-		bundles, err := readHarborBundles(ctx, rawPath)
-		if err != nil {
-			return err
-		}
-		if len(bundles) == 1 && explicitDisplay != "" {
-			bundles[0].RootName = stem
-		} else if len(bundles) == 1 && strings.TrimSpace(bundles[0].RootName) == "" {
-			bundles[0].RootName = stem
-		}
-		for _, bundle := range bundles {
-			batches, mapErr := MapHarborBundle(bundle, sourcePath)
-			if mapErr != nil {
-				return mapErr
-			}
-			for _, b := range batches {
-				if err := emit(b); err != nil {
-					return err
-				}
-			}
-		}
-		return nil
+		return streamHarborDir(ctx, rawPath, stem, explicitDisplay, sourcePath, emit)
 
 	case FormatHarborFile:
 		raw, info, err := readRegularFileBounded(rawPath, maxSingleJSONFileBytes)

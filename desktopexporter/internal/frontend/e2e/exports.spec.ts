@@ -82,38 +82,42 @@ test.beforeEach(async ({ page }) => {
   })
   await page.goto(`/logs/${logRef}`)
   await expect(page.getByRole('button', { name: 'Download log' })).toBeVisible()
-  await expect(
-    page.getByRole('region', { name: 'Log record', exact: true })
-  ).toHaveCSS('border-radius', '12px')
-  const downloadLayout = await page
-    .getByRole('region', { name: 'Log record', exact: true })
-    .evaluate(header => {
-      const bounds = header.getBoundingClientRect()
-      const download = header
-        .querySelector('[aria-label="Download log"]')!
-        .getBoundingClientRect()
-      const copy = header
-        .querySelector('[aria-label="Copy log"]')!
-        .getBoundingClientRect()
-      return {
-        inset: bounds.right - download.right,
-        padding: parseFloat(getComputedStyle(header).paddingRight),
-        afterCopy: download.left >= copy.right,
-        centred:
-          Math.abs(
-            bounds.top + bounds.height / 2 - download.top - download.height / 2
-          ) < 1,
-      }
-    })
+  const section = page.locator('[data-detail-section="log"]')
+  const sectionHeading = section.locator('.detail-bubble__heading')
+  await expect(sectionHeading).toHaveCSS('border-radius', '12px')
+  const downloadLayout = await section.evaluate(bubble => {
+    const header = bubble.querySelector('.detail-bubble__heading')!
+    const action = bubble.querySelector('.detail-bubble__action')!
+    const bounds = header.getBoundingClientRect()
+    const download = bubble
+      .querySelector('[aria-label="Download log"]')!
+      .getBoundingClientRect()
+    const copy = bubble
+      .querySelector('[aria-label="Copy log"]')!
+      .getBoundingClientRect()
+    const style = getComputedStyle(header)
+    return {
+      inset: bounds.right - download.right,
+      paddingLeft: parseFloat(style.paddingLeft),
+      paddingRight: parseFloat(style.paddingRight),
+      actionWidth: action.getBoundingClientRect().width,
+      afterCopy: download.left >= copy.right,
+      centred:
+        Math.abs(
+          bounds.top + bounds.height / 2 - download.top - download.height / 2
+        ) < 1,
+    }
+  })
   // The shared single-row header places actions beside the title sub-row.
-  expect(downloadLayout.padding).toBe(16)
-  expect(downloadLayout.inset).toBeCloseTo(downloadLayout.padding, 0)
+  expect(downloadLayout.paddingLeft).toBe(16)
+  expect(downloadLayout.paddingRight).toBeGreaterThanOrEqual(
+    downloadLayout.actionWidth + 16
+  )
+  expect(Math.round(downloadLayout.inset)).toBe(16)
   expect(downloadLayout.afterCopy).toBe(true)
   expect(downloadLayout.centred).toBe(true)
   await expect(
-    page
-      .getByRole('region', { name: 'Log record', exact: true })
-      .getByRole('tab', { name: 'Properties', exact: true })
+    section.getByRole('tab', { name: 'Properties', exact: true })
   ).toHaveAttribute('aria-selected', 'true')
   const darkest = await page.evaluate(() => {
     const probe = document.createElement('span')
@@ -240,7 +244,7 @@ test('uses the shared tooltip style on hover and keyboard focus without clipping
   })
   const buttonBox = (await trigger.boundingBox())!
   const titleBox = (await page
-    .getByRole('region', { name: 'Log record', exact: true })
+    .locator('[data-detail-section="log"] .detail-bubble__heading')
     .getByText('Log', { exact: true })
     .boundingBox())!
   expect(buttonBox.x).toBeGreaterThan(titleBox.x + titleBox.width)
@@ -253,11 +257,23 @@ test('uses the shared tooltip style on hover and keyboard focus without clipping
       trigger.evaluate(button => getComputedStyle(button, '::before').opacity)
     )
     .toBe('1')
-  expect(
-    await trigger.evaluate(
-      button => getComputedStyle(button.closest('.pane-header')!).overflowY
-    )
-  ).toBe('visible')
+  await expect(trigger).toHaveClass(/tooltip-left/)
+  const tooltipBounds = await trigger.evaluate(button => {
+    const bubble = button.closest('.detail-bubble')!.getBoundingClientRect()
+    const tip = getComputedStyle(button, '::before')
+    const width = Number.parseFloat(tip.width)
+    const buttonRect = button.getBoundingClientRect()
+    return {
+      overflowActionY: getComputedStyle(
+        button.closest('.detail-bubble__action')!
+      ).overflowY,
+      fitsLeftOfButtonInsideBubble: buttonRect.left - width >= bubble.left,
+      staysInsideRightBubbleEdge: buttonRect.left <= bubble.right,
+    }
+  })
+  expect(tooltipBounds.overflowActionY).toBe('visible')
+  expect(tooltipBounds.fitsLeftOfButtonInsideBubble).toBe(true)
+  expect(tooltipBounds.staysInsideRightBubbleEdge).toBe(true)
   await page.mouse.move(0, 0)
   await trigger.focus()
   await page.keyboard.press('Tab')

@@ -41,13 +41,18 @@
     /** Leave the drawer blank for pages with no list yet (Home).
      * Empty result lists still show the drawer's empty state. */
     emptyDrawer?: boolean
+    emptyHint?: string
     drawerChromeToolbar?: Snippet
+    hideTimeFilter?: boolean
     drawerSearch?: Snippet
+    drawerTitleAction?: Snippet
     drawerControls?: Snippet
     drawerContent?: Snippet
     hideDrawer?: boolean
     revealDrawer?: boolean
+    navigationLeadingAfter?: Snippet
     navigationTrailing?: Snippet
+    overview?: Snippet
     banner?: Snippet
     footer?: Snippet
     children: Snippet
@@ -70,13 +75,18 @@
     refreshAsideTip = '',
     loading = false,
     emptyDrawer = false,
+    emptyHint,
     drawerChromeToolbar,
+    hideTimeFilter = false,
     drawerSearch,
+    drawerTitleAction,
     drawerControls,
     drawerContent,
     hideDrawer = false,
     revealDrawer = false,
+    navigationLeadingAfter,
     navigationTrailing,
+    overview,
     banner,
     footer,
     children,
@@ -519,6 +529,7 @@
   <WorkspaceToolbar
     search={drawerSearch}
     controls={drawerChromeToolbar}
+    {hideTimeFilter}
     {navigationTrailing}
     {onRefresh}
     {refreshPulse}
@@ -537,8 +548,14 @@
           }}
         />
       {/if}
+      {@render navigationLeadingAfter?.()}
     {/snippet}
   </WorkspaceToolbar>
+  {#if overview}<div
+      class="workspace-shell__overview min-w-0 shrink-0 bg-base-100"
+    >
+      {@render overview()}
+    </div>{/if}
   {#if banner}<div class="min-w-0 shrink-0">{@render banner()}</div>{/if}
   <div class="signal-drawer drawer drawer-open">
     <input
@@ -588,7 +605,7 @@
             {#if drawerContent}
               {@render drawerContent()}
             {:else}
-              {#if !emptyDrawer && drawerControls}
+              {#if !emptyDrawer && (drawerControls || drawerTitleAction)}
                 <div
                   class="signal-drawer__controls"
                   role="group"
@@ -599,16 +616,18 @@
                     title={label}
                     ariaLabel={`${label} list header`}
                     pill
-                  >
-                    {#snippet metaRight()}{@render drawerControls()}{/snippet}
-                  </PaneHeader>
+                    titleAction={drawerTitleAction}
+                    metaRight={drawerControls}
+                  />
                 </div>
               {/if}
               {#if !emptyDrawer}
                 <!-- svelte-ignore a11y_no_static_element_interactions -->
                 <div
                   class="signal-drawer__body"
-                  class:signal-drawer__body--after-controls={!!drawerControls}
+                  class:signal-drawer__body--after-controls={Boolean(
+                    drawerControls || drawerTitleAction
+                  )}
                   bind:this={drawerBodyEl}
                   onfocusin={handleListFocusin}
                   onkeydown={handleListKeydown}
@@ -620,7 +639,8 @@
                         No {label.toLowerCase()} found
                       </p>
                       <p class="signal-drawer__empty-hint">
-                        Try widening the time range or clearing the search.
+                        {emptyHint ??
+                          'Try widening the time range or clearing the search.'}
                       </p>
                     </div>
                   {:else}
@@ -699,6 +719,11 @@
     @apply flex min-h-0 min-w-0 flex-1 flex-col;
   }
 
+  .workspace-shell__overview:empty,
+  .workspace-shell__overview:not(:has(> *)) {
+    display: none;
+  }
+
   .signal-drawer {
     @apply min-h-0 flex-1 overflow-hidden;
     padding-top: var(--layout-gap);
@@ -749,6 +774,10 @@
   .signal-drawer__controls {
     @apply min-w-0 shrink-0;
     margin-inline-start: var(--layout-gap);
+  }
+
+  .signal-drawer__controls :global(.pane-header__top) {
+    min-width: 0;
   }
 
   .signal-drawer__body {

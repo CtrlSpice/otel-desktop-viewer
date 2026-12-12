@@ -192,7 +192,7 @@ test('single-service waterfall dots and bars use span names while the singleton 
       [repeated, operationColour],
     ] as const) {
       await expect(row.locator('.gutter__dot')).toHaveCSS(
-        'background-color',
+        row === root ? 'border-top-color' : 'background-color',
         colour
       )
       await expect(row.locator('.span-bar')).toHaveCSS(
@@ -216,7 +216,7 @@ test('single-service waterfall dots and bars use span names while the singleton 
   await root.locator('.waterfall-row__tree-toggle').click()
   await expect(operation).toBeHidden()
   await expect(root.locator('.gutter__dot')).toHaveCSS(
-    'background-color',
+    'border-top-color',
     rootColour
   )
   await root.locator('.waterfall-row__tree-toggle').click()
@@ -263,7 +263,7 @@ test('multi-service waterfall colours stay service-based even when the other ser
       serviceColour
     )
     await expect(row.locator('.gutter__dot')).toHaveCSS(
-      'background-color',
+      spanID === spanIDs[0] ? 'border-top-color' : 'background-color',
       serviceColour
     )
   }

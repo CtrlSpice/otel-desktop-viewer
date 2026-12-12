@@ -1,11 +1,17 @@
 // @vitest-environment jsdom
-import { describe, expect, it, vi } from 'vitest'
+import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { tick } from 'svelte'
-import { screen, within } from '@testing-library/svelte'
+import { screen, waitFor, within } from '@testing-library/svelte'
 import userEvent from '@testing-library/user-event'
 import LogDetailView from './LogDetailView.svelte'
+import { clearTelemetryCache } from '@/components/shared/Detail/telemetry-links'
 import type { LogData } from '@/types/api-types'
 import { renderWithContexts, setTestUrl } from '@/test/render-helpers'
+
+const { getTraceSummary, getSpanTimings } = vi.hoisted(() => ({
+  getTraceSummary: vi.fn(),
+  getSpanTimings: vi.fn(),
+}))
 
 vi.mock('@/services/telemetry-service', async importOriginal => {
   const actual =
@@ -14,9 +20,34 @@ vi.mock('@/services/telemetry-service', async importOriginal => {
     ...actual,
     telemetryAPI: {
       ...actual.telemetryAPI,
-      getTraceSummary: vi.fn().mockResolvedValue(null),
+      getTraceSummary,
+      getSpanTimings,
     },
   }
+})
+
+beforeEach(() => {
+  clearTelemetryCache()
+  getTraceSummary.mockReset().mockResolvedValue({
+    traceID: 'trace-abc',
+    hasRootSpan: true,
+    rootSpan: { name: 'POST /checkout', serviceName: 'checkout' },
+    startTime: 1_700_000_000_000_000_000n,
+    durationNs: 100_000_000n,
+    spanCount: 2,
+    errorCount: 0,
+  })
+  getSpanTimings.mockReset().mockResolvedValue([
+    {
+      traceID: 'trace-abc',
+      spanID: 'span-xyz',
+      name: 'POST /checkout',
+      serviceName: 'checkout',
+      startTime: 1_700_000_000_000_000_000n,
+      endTime: 1_700_000_000_100_000_000n,
+      statusCodeValue: 1,
+    },
+  ])
 })
 
 function makeLog(overrides: Partial<LogData> = {}): LogData {
@@ -137,21 +168,24 @@ describe('LogDetailView trace correlation', () => {
   })
 
   it('places the whole-record export in the main log header', () => {
-    renderLog(makeLog())
-    const header = screen.getByRole('region', { name: 'Log record' })
-    const button = within(header).getByRole('button', { name: 'Download log' })
+    const { container } = renderLog(makeLog())
+    const header = container.querySelector<HTMLElement>(
+      '[data-detail-section="log"] .detail-bubble__heading'
+    )!
+    const actions = container.querySelector<HTMLElement>(
+      '[data-detail-section="log"] .detail-bubble__action'
+    )!
+    const button = within(actions).getByRole('button', { name: 'Download log' })
     expect(
-      within(button.closest<HTMLElement>('.pane-header__meta-controls')!)
+      within(button.closest<HTMLElement>('.header-icon-controls')!)
         .getAllByRole('button')
         .at(-1)
     ).toBe(button)
     expect(button).toBeEnabled()
     expect(button).toHaveClass('header-icon-button')
     expect(button).toHaveTextContent('')
-    const tabs = within(header).getByRole('tablist', { name: 'Detail view' })
+    const tabs = within(actions).getByRole('tablist', { name: 'Detail view' })
     expect(within(header).queryByLabelText('Log timestamp')).toBeNull()
-    expect(tabs.closest('.pane-header__meta-row')).not.toBeNull()
-    expect(tabs.closest('.pane-header__top')).toBeNull()
     expect(header.querySelector('.badge')).toBeNull()
     expect(
       within(tabs).getByRole('tab', { name: 'Properties' })
@@ -166,35 +200,38 @@ describe('LogDetailView trace correlation', () => {
     ).toHaveLength(1)
   })
 
-  it('pins the shared associated trace above the scrolling details instead of a trace ID field', () => {
+  it('places a quiet inline trace link in the Log header instead of a Trace context card', async () => {
     const { container } = renderLog(makeLog())
+    expect(screen.queryByRole('region', { name: 'Trace context' })).toBeNull()
     const headings = container.querySelectorAll(
       'summary.detail-bubble__heading'
     )
-    expect(headings).toHaveLength(0)
+    expect(headings).toHaveLength(1)
+    expect(headings[0]).toHaveTextContent('Log')
+    const actions = container.querySelector<HTMLElement>(
+      '[data-detail-section="log"] .detail-bubble__action'
+    )!
+    const traceLink = await within(actions).findByRole('link', {
+      name: 'Open span span-xyz in trace trace-abc',
+    })
+    expect(traceLink.closest('summary')).toBeNull()
+    expect(traceLink).toHaveClass('step-trace-link', 'step-trace-link--icon')
+    expect(traceLink.textContent?.trim()).toBe('')
     const fields = screen.getByRole('table', { name: 'Log fields' })
-    const trace = screen.getByRole('region', { name: 'Trace context' })
-    expect(trace.closest('.log-detail-panel__scroll')).toBeNull()
     expect(fields.querySelector('[data-field="traceId"]')).toBeNull()
-    expect(
-      trace.compareDocumentPosition(fields) & Node.DOCUMENT_POSITION_FOLLOWING
-    ).not.toBe(0)
-    expect(trace.closest('details')).toBeNull()
-    expect(
-      screen.getByRole('table', { name: 'Log fields' }).closest('details')
-    ).toBeNull()
     expect(container.querySelector('.waterfall-view')).toBeNull()
   })
 
-  it('omits the associated trace when the log has no trace ID', () => {
+  it('omits the inline trace icon when the log has no trace ID', () => {
     renderLog(makeLog({ traceID: null, spanID: null }))
-    expect(screen.queryByRole('region', { name: 'Trace' })).toBeNull()
     expect(screen.queryByRole('region', { name: 'Trace context' })).toBeNull()
+    expect(screen.queryByRole('link', { name: /^Open span/ })).toBeNull()
+    expect(screen.queryByRole('link', { name: /^Open trace/ })).toBeNull()
   })
 
-  it('keeps the span field linked to the exact correlated span', () => {
+  it('keeps the inline header icon linked to the exact correlated span', async () => {
     renderLog(makeLog())
-    const spanLink = screen.getByRole('link', {
+    const spanLink = await screen.findByRole('link', {
       name: 'Open span span-xyz in trace trace-abc',
     })
     expect(spanLink).toHaveAttribute(
@@ -208,7 +245,7 @@ describe('LogDetailView trace correlation', () => {
     const historyLength = window.history.length
 
     await userEvent.click(
-      screen.getByRole('link', {
+      await screen.findByRole('link', {
         name: 'Open span span-xyz in trace trace-abc',
       })
     )
@@ -216,6 +253,18 @@ describe('LogDetailView trace correlation', () => {
     expect(window.location.pathname).toBe('/traces/trace-abc')
     expect(window.location.search).toBe('?start=0&end=1&span=span-xyz')
     expect(window.history.length).toBe(historyLength + 1)
+  })
+
+  it('hides the inline trace icon cleanly when the trace is unavailable in storage', async () => {
+    getSpanTimings.mockResolvedValue([])
+    getTraceSummary.mockResolvedValue(null)
+    renderLog(makeLog())
+    await waitFor(() => {
+      expect(
+        screen.getByRole('img', { name: 'Trace unavailable' })
+      ).toBeVisible()
+    })
+    expect(screen.queryByRole('link', { name: /^Open span/ })).toBeNull()
   })
 
   it('renders span id as plain text when trace id is missing', () => {

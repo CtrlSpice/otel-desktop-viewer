@@ -11,6 +11,8 @@ import (
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -196,4 +198,96 @@ func TestEvalsImportEndpointOriginsSingleFilesAndHarborFolders(t *testing.T) {
 	}))
 	assert.Equal(t, 2, expCount)
 	assert.Equal(t, int64(2), rejCount.Int64)
+
+	// 6. Client path collisions (file vs subdir / nested subdir / dir vs file) return 400, not 500.
+	conflictFileFirstBody, conflictFileFirstCT := buildCustomMultipart(func(mw *multipart.Writer) {
+		require.NoError(t, mw.WriteField("mode", "directory"))
+		require.NoError(t, mw.WriteField("path", "job/a"))
+		fw1, cErr := mw.CreateFormFile("file", "a")
+		require.NoError(t, cErr)
+		_, _ = fw1.Write([]byte(`{}`))
+		require.NoError(t, mw.WriteField("path", "job/a/nested/result.json"))
+		fw2, cErr := mw.CreateFormFile("file", "result.json")
+		require.NoError(t, cErr)
+		_, _ = fw2.Write([]byte(`{}`))
+	})
+	conflictResp1 := doPost("/api/evals/import", conflictFileFirstBody, map[string]string{"Content-Type": conflictFileFirstCT})
+	require.Equal(t, http.StatusBadRequest, conflictResp1.Code, conflictResp1.Body.String())
+	assert.Contains(t, conflictResp1.Body.String(), "conflicting relative file path in upload")
+
+	conflictDirFirstBody, conflictDirFirstCT := buildCustomMultipart(func(mw *multipart.Writer) {
+		require.NoError(t, mw.WriteField("mode", "directory"))
+		require.NoError(t, mw.WriteField("path", "job/sub/result.json"))
+		fw1, cErr := mw.CreateFormFile("file", "result.json")
+		require.NoError(t, cErr)
+		_, _ = fw1.Write([]byte(`{}`))
+		require.NoError(t, mw.WriteField("path", "job/sub"))
+		fw2, cErr := mw.CreateFormFile("file", "sub")
+		require.NoError(t, cErr)
+		_, _ = fw2.Write([]byte(`{}`))
+	})
+	conflictResp2 := doPost("/api/evals/import", conflictDirFirstBody, map[string]string{"Content-Type": conflictDirFirstCT})
+	require.Equal(t, http.StatusBadRequest, conflictResp2.Code, conflictResp2.Body.String())
+	assert.Contains(t, conflictResp2.Body.String(), "duplicate or invalid relative file path in upload")
+
+	// 7. Local spool I/O failure is marked errEvalImportSpoolIO rather than exposed as 400.
+	roDir := t.TempDir()
+	_, _, ioErr := spoolSingleEvalBody(httptest.NewRequest(http.MethodPost, "/api/evals/import?name=a.json", strings.NewReader(`{}`)), roDir+"/missing-parent")
+	require.ErrorIs(t, ioErr, errEvalImportSpoolIO)
+}
+
+func TestEvalsImportHandlerSpoolFailureReturnsGeneric500(t *testing.T) {
+	st, _ := storetest.New(t)
+	srv, err := NewServer("localhost:0", 0, st, zap.NewNop(), nil)
+	require.NoError(t, err)
+
+	notADir := filepath.Join(t.TempDir(), "not-a-directory")
+	require.NoError(t, os.WriteFile(notADir, []byte("x"), 0o600))
+	t.Setenv("TMPDIR", notADir)
+
+	req := httptest.NewRequest(http.MethodPost, "/api/evals/import?name=eval.json", strings.NewReader(`{}`))
+	req.Host = "localhost:8000"
+	req.Header.Set("Content-Type", "application/json")
+	w := httptest.NewRecorder()
+	srv.server.Handler.ServeHTTP(w, req)
+
+	require.Equal(t, http.StatusInternalServerError, w.Code)
+	assert.Contains(t, w.Body.String(), "Could not prepare import workspace")
+	assert.NotContains(t, w.Body.String(), notADir)
+}
+
+func TestEvalsImportMultipartModeFileWithSubdirectoryPath(t *testing.T) {
+	t.Parallel()
+	st, ctx := storetest.New(t)
+	srv, err := NewServer("localhost:0", 0, st, zap.NewNop(), nil)
+	require.NoError(t, err)
+
+	var body bytes.Buffer
+	mw := multipart.NewWriter(&body)
+	require.NoError(t, mw.WriteField("mode", "file"))
+	require.NoError(t, mw.WriteField("path", "sub/sample.json"))
+	fw, err := mw.CreateFormFile("file", "sample.json")
+	require.NoError(t, err)
+	_, err = fw.Write([]byte(`{"input":"2+2","output":"4","score":1.0,"passed":true}`))
+	require.NoError(t, err)
+	require.NoError(t, mw.Close())
+
+	req := httptest.NewRequest(http.MethodPost, "/api/evals/import", bytes.NewReader(body.Bytes()))
+	req.Host = "localhost:8000"
+	req.Header.Set("Content-Type", mw.FormDataContentType())
+	w := httptest.NewRecorder()
+	srv.server.Handler.ServeHTTP(w, req)
+
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	var reply evalImportResponse
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &reply))
+	assert.Equal(t, "generic_json", reply.Format)
+	assert.Equal(t, 1, reply.Experiments)
+	assert.Equal(t, 1, reply.WrittenResults)
+
+	var expCount int
+	require.NoError(t, st.WithDBRead(func(db *sql.DB) error {
+		return db.QueryRowContext(ctx, `select count(*) from eval_experiments`).Scan(&expCount)
+	}))
+	assert.Equal(t, 1, expCount)
 }

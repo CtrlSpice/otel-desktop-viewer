@@ -2,16 +2,19 @@
 
 Schema 27 (release 0.7.0) is the baseline. Schema 28 (`028_evals_store_reset.sql`) is the first migration step.
 
-For each persisted schema change, increment `schema.Version`, update the current
-DDL, and add `NNN_description.sql` here, starting with `028_`. Each file upgrades
-the preceding version. Keep the sequence contiguous and never edit a published
-migration; add a corrective migration instead.
+Migrations are release-synced rather than bumped per pull request. Migrations
+that shipped in a release tag are immutable (`028` and `029` shipped in
+`v0.9.1`). Unreleased schema changes targeting the next release fold into the
+single open release migration (`030`) until tagged. When starting schema work for
+a new release after a tagged release, increment `schema.Version`, update the
+current DDL, and add the next `NNN_description.sql` here. Keep the sequence
+contiguous.
 
 Migrations run before current DDL, in one transaction covering all pending steps,
 DDL, and the version stamp. Use SQL supported inside a DuckDB transaction. Do not
-include transaction commands or change `schema_meta`; the runner owns both.
+include transaction commands or change `schema_meta`. The runner owns both.
 Preserve existing telemetry and rebuild any affected derived data. SQL must be
-self-contained: do not rely on the current macro definitions to transform older
+self-contained and must not rely on current macro definitions to transform older
 data. Both build modes use this same chain.
 
 Add populated predecessor fixtures and tests for data preservation, equivalence

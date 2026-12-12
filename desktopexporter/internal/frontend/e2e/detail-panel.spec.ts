@@ -179,7 +179,6 @@ for (const kind of ['event', 'log'] as const) {
     const span = stack.locator('[data-detail-section="span"] > details')
     const events = stack.locator('[data-detail-section="events"] > details')
     const links = stack.locator('[data-detail-section="links"] > details')
-    await span.locator(':scope > summary').press('Enter')
     await expect(span).toHaveAttribute('open')
     for (let attempt = 0; attempt < 2; attempt++) {
       await page.emulateMedia({
@@ -484,11 +483,11 @@ test('detail headers keep fixed order and resize without collapsing while retain
     beforeDragScroll
   )
 
-  // The top section cannot close through its heading or the boundary below it.
-  await expect(heading(span)).toHaveAttribute('aria-disabled', 'true')
+  // The top section collapses while sibling sections stay open, and never closes from boundary resizing.
+  await expect(heading(span)).not.toHaveAttribute('aria-disabled', 'true')
   await heading(span).press('Enter')
-  await heading(span).press('Space')
-  await heading(span).getByText('Span', { exact: true }).click({ force: true })
+  await expect(open(span)).not.toHaveAttribute('open')
+  await heading(span).press('Enter')
   await expect(open(span)).toHaveAttribute('open')
   await drag(top, -(await height(span)) - 200)
   await expect(open(span)).toHaveAttribute('open')
@@ -737,7 +736,7 @@ test('associated logs reuse summary cards and open the full log without losing t
   await expect(card).toContainText('WARN (13)')
   await expect(card.locator('.signal-row__badge')).toHaveText('WARN (13)')
   await expect(card.locator('.signal-row__title')).toHaveText(
-    'order.delayed · Log event'
+    /^\s*order\.delayed\s*Log event\s*$/
   )
   await expect(associated.locator(':scope > div')).toHaveCount(0)
   const titleRows = await card
@@ -806,7 +805,7 @@ test('associated logs reuse summary cards and open the full log without losing t
   await expect(eventsHeading.getByLabel('2 events')).toHaveText('[2]')
   await expect(eventsHeading.locator('svg')).toHaveCount(1)
   await expect(eventCard.locator('.signal-row__title-cluster')).toHaveText(
-    /^\s*target event\s*·\s*Span event\s*$/
+    /^\s*target event\s*Span event\s*$/
   )
   await expect(eventCard).toHaveAttribute('aria-expanded', 'false')
   await eventCard.click()
@@ -977,12 +976,8 @@ test('detail targets reopen the panel with independent native disclosures', asyn
     await expect(fields).toHaveAttribute('open')
     await expect(activity).toHaveAttribute('open')
     await expect(activity.locator('details')).toHaveCount(0)
-    await expect(links).toHaveText('Links [0]')
-    await expect(links.getByLabel('0 links')).toHaveText('[0]')
-    await expect(
-      links.locator('details, summary, .collapse-content')
-    ).toHaveCount(0)
-    for (const section of [fields, activity, links]) {
+    await expect(links).toHaveCount(0)
+    for (const section of [fields, activity]) {
       await expect(
         section.locator(':scope > .detail-bubble__heading')
       ).toBeInViewport({
@@ -998,16 +993,8 @@ test('detail targets reopen the panel with independent native disclosures', asyn
     })
     await fields.locator(':scope > summary').focus()
     await page.keyboard.press('Enter')
-    await expect(fields).toHaveAttribute('open')
+    await expect(fields).not.toHaveAttribute('open')
     await expect(activity).toHaveAttribute('open')
-    const extraHeight = await links.evaluate(element => {
-      const heading = element.querySelector('.detail-bubble__heading')!
-      return (
-        element.getBoundingClientRect().height -
-        heading.getBoundingClientRect().height
-      )
-    })
-    expect(Math.abs(extraHeight)).toBeLessThan(1)
     await page.keyboard.press('Enter')
     await expect(fields).toHaveAttribute('open')
     await page.getByRole('button', { name: 'Collapse details' }).click()
@@ -1125,13 +1112,16 @@ test('detail targets reopen the panel with independent native disclosures', asyn
     .locator(':scope > summary')
     .getByText('Span', { exact: true })
     .click()
-  await expect(resize).toHaveAttribute('data-resize-before')
-  await expect.poll(sectionHeight).toBeCloseTo(savedHeight, 0)
+  await expect(fields).not.toHaveAttribute('open')
+  await expect(resize).not.toHaveAttribute('data-resize-before')
+  await expect(resize).toHaveAttribute('aria-disabled', 'true')
   await fields
     .locator(':scope > summary')
     .getByText('Span', { exact: true })
     .click()
+  await expect(fields).toHaveAttribute('open')
   await expect(resize).toHaveAttribute('data-resize-before')
+  await expect.poll(sectionHeight).toBeCloseTo(savedHeight, 0)
   await fields.evaluate(async element => {
     await new Promise(requestAnimationFrame)
     await Promise.all(

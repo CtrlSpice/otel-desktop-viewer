@@ -63,7 +63,9 @@ Each record keeps its received Resource (telemetry source) and Scope
 | `metric_records` | Received Metric descriptors, metadata, Resource and Scope. |
 | `metric_points` | Flat Metric datapoints linked to their received record and logical Metric. |
 | `exemplars` | Flat Metric exemplars linked to their datapoint and logical Metric. |
-| `eval_records` | Received Evaluation Experiment batches with nested Cases, Results, Grades and Steps. |
+| `eval_records` | Received Evaluation Experiment batches with summary grades, Cases, Results and Grades. |
+| `eval_step_rows` | Flat Evaluation Step scalar rows linked to their Experiment, Case and Result. |
+| `eval_step_payloads` | On-demand `VARIANT` payloads (`input`, `output`, `extras`) for Evaluation Steps. |
 
 Views expose children, series and latest revisions as `events`, `links`, `metrics`, `metric_series`, `metric_datapoints`, `eval_experiments`, `eval_cases`, `eval_results`, `eval_grades` and `eval_steps`.
 Definitions are in [`queries/ddl`](../desktopexporter/internal/store/queries/ddl/).
@@ -141,9 +143,7 @@ DuckDB filters and reduces data before sending it to the frontend.
   trees into SQL. Conditions keep the attribute owner, exact key and type.
   Two event conditions joined by AND must match one event; conditions on its
   span's Resource can match alongside them.
-- [`store/searchindex`](../desktopexporter/internal/store/searchindex/) records
-  values by owner, nested path and type for search and autocomplete. It updates
-  in ingestion, deletion and retention transactions.
+- [`store/searchindex`](../desktopexporter/internal/store/searchindex/) records structured attribute discovery metadata in `search_paths`, `search_values` and `search_postings`, and untargeted word-and-trigram tokens in `search_tokens` and `search_token_postings`. It updates in ingestion, deletion and retention transactions.
 - DuckDB computes metric reductions, histogram merges, rates and quantiles.
   [Metric charts](metric-charts.md) defines the calculations and precision.
 

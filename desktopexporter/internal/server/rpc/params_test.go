@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"testing"
 
+	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/features"
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/search"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -147,6 +148,8 @@ func TestEveryMethodHasParamNames(t *testing.T) {
 		"getMetricAttributeDefinitions": true,
 		"deleteSpansByTraceID":          true,
 		"deleteLogsByRefs":              true,
+		"getEvalAttributeDefinitions":   true,
+		"clearEvals":                    true,
 	}
 	for m := range rpcDispatch {
 		if unnamed[m] {
@@ -166,6 +169,10 @@ func TestEveryMethodHasParamNames(t *testing.T) {
 		_, ok := MethodParamNames[paramMethod]
 		require.True(t, ok, "Arrow method %q (params %q) has no entry in MethodParamNames", m, paramMethod)
 	}
+	_, hasEvalsRPC := rpcDispatch["searchEvalRunSummaries"]
+	_, hasEvalsArrow := arrowDispatch["searchEvalRunSummaries"]
+	assert.Equal(t, features.EvalsBuilt, hasEvalsRPC)
+	assert.Equal(t, features.EvalsBuilt, hasEvalsArrow)
 }
 
 // TestVariadicMethodsRefuseNamedParams pins the exception, because it is the

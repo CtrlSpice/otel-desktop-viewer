@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"context"
 	"database/sql"
 	"encoding/json"
 	"fmt"
@@ -9,10 +10,13 @@ import (
 	"os"
 	"strings"
 	"testing"
+	"time"
 
 	_ "github.com/duckdb/duckdb-go/v2"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.opentelemetry.io/collector/pdata/pcommon"
+	"go.opentelemetry.io/collector/pdata/ptrace"
 )
 
 // Execute the CLI's actual SQL with the pinned DuckDB engine. The HTTP fixture
@@ -36,20 +40,29 @@ create macro attribute_native_field(parts, key_) as json_extract(
     '/' || replace(replace(key_, '~', '~0'), '/', '~1'))::variant`)
 	require.NoError(t, err)
 	viewer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		var request struct {
-			Method string `json:"method"`
-			Params struct {
-				SQL   string `json:"sql"`
-				Limit int    `json:"limit"`
-			} `json:"params"`
+		var envelope struct {
+			Method string          `json:"method"`
+			Params json.RawMessage `json:"params"`
 		}
-		if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
+		if err := json.NewDecoder(r.Body).Decode(&envelope); err != nil {
 			t.Error(err)
 			http.Error(w, "bad request", 400)
 			return
 		}
-		assert.Equal(t, "query", request.Method)
-		rows, err := db.QueryContext(r.Context(), "select entry::varchar from ("+request.Params.SQL+fmt.Sprintf(") limit %d", request.Params.Limit+1))
+		if envelope.Method != "query" {
+			http.Error(w, "method not found", http.StatusNotFound)
+			return
+		}
+		var params struct {
+			SQL   string `json:"sql"`
+			Limit int    `json:"limit"`
+		}
+		if err := json.Unmarshal(envelope.Params, &params); err != nil {
+			t.Error(err)
+			http.Error(w, "bad request", 400)
+			return
+		}
+		rows, err := db.QueryContext(r.Context(), "select entry::varchar from ("+params.SQL+fmt.Sprintf(") limit %d", params.Limit+1))
 		if err != nil {
 			t.Error(err)
 			http.Error(w, err.Error(), 500)
@@ -66,9 +79,9 @@ create macro attribute_native_field(parts, key_) as json_extract(
 			entries = append(entries, []json.RawMessage{json.RawMessage(entry)})
 		}
 		require.NoError(t, rows.Err())
-		truncated := len(entries) > request.Params.Limit
+		truncated := len(entries) > params.Limit
 		if truncated {
-			entries = entries[:request.Params.Limit]
+			entries = entries[:params.Limit]
 		}
 		err = json.NewEncoder(w).Encode(map[string]any{
 			"jsonrpc": "2.0", "id": 1,
@@ -247,4 +260,94 @@ insert into spans (trace_id, span_id, start_time, service_name, attributes) valu
 	}
 	require.NoError(t, rows.Err())
 	assert.Equal(t, []string{"00000000000000000000000000000002", "00000000000000000000000000000001"}, traces)
+}
+
+func TestAttributesAllTimeAnchorLatestAndEmptyHint(t *testing.T) {
+	t.Parallel()
+	endpoint, te, _, _ := startAttributeIntegration(t)
+
+	const histNs = uint64(1_577_836_800_000_000_000) // 2020-01-01T00:00:00Z
+	traces := ptrace.NewTraces()
+	rs := traces.ResourceSpans().AppendEmpty()
+	rs.Resource().Attributes().PutStr("service.name", "checkout")
+	for i, method := range []string{"GET", "POST"} {
+		sp := rs.ScopeSpans().AppendEmpty().Spans().AppendEmpty()
+		sp.SetTraceID(pcommon.TraceID{15: byte(i + 1)})
+		sp.SetSpanID(pcommon.SpanID{7: byte(i + 1)})
+		sp.SetStartTimestamp(pcommon.Timestamp(histNs))
+		sp.SetEndTimestamp(pcommon.Timestamp(histNs + 1000))
+		sp.Attributes().PutStr("http.method", method)
+		sp.Attributes().PutStr("extra.key", "val")
+	}
+	require.NoError(t, te.ConsumeTraces(context.Background(), traces))
+
+	laterNow := time.Date(2026, 10, 2, 12, 0, 0, 0, time.UTC)
+
+	// 1. Default now-anchored keys and values return empty and emit stderr hint without tainting --json stdout.
+	out, errOut, err := execCLI(t, cliOptions{now: fixedClock(laterNow)}, "attributes", "keys", "--endpoint", endpoint, "--json")
+	require.NoError(t, err)
+	assert.JSONEq(t, `{"keys":[],"truncated":false}`, out)
+	assert.Equal(t, "Note: no records in the last 1h0m0s from now. Latest stored telemetry is 2020-01-01T00:00:00Z. Try --anchor latest or --all-time.\n", errOut)
+
+	_, errOut, err = execCLI(t, cliOptions{now: fixedClock(laterNow)}, "attributes", "keys", "--signal", "traces", "--endpoint", endpoint, "--json")
+	require.NoError(t, err)
+	assert.Equal(t, "Note: no matching records in the last 1h0m0s from now. Latest stored trace telemetry is 2020-01-01T00:00:00Z. Try --anchor latest or --all-time.\n", errOut)
+
+	// When --signal logs is specified and logs is empty while traces has old data, no false trace hint is emitted.
+	_, errOut, err = execCLI(t, cliOptions{now: fixedClock(laterNow)}, "attributes", "keys", "--signal", "logs", "--endpoint", endpoint, "--json")
+	require.NoError(t, err)
+	assert.Empty(t, errOut)
+
+	out, errOut, err = execCLI(t, cliOptions{now: fixedClock(laterNow)}, "attributes", "values", "http.method", "--endpoint", endpoint, "--json")
+	require.NoError(t, err)
+	assert.JSONEq(t, `{"key":"http.method","values":[],"truncated":false}`, out)
+	assert.Equal(t, "Note: no matching records in the last 1h0m0s from now. Latest stored telemetry is 2020-01-01T00:00:00Z. Try --anchor latest or --all-time.\n", errOut)
+
+	_, errOut, err = execCLI(t, cliOptions{now: fixedClock(laterNow)}, "attributes", "values", "http.method", "--signal", "traces", "--endpoint", endpoint, "--json")
+	require.NoError(t, err)
+	assert.Equal(t, "Note: no matching records in the last 1h0m0s from now. Latest stored trace telemetry is 2020-01-01T00:00:00Z. Try --anchor latest or --all-time.\n", errOut)
+
+	// 2. --anchor latest returns historical keys and values.
+	out, errOut, err = execCLI(t, cliOptions{now: fixedClock(laterNow)}, "attributes", "keys", "--endpoint", endpoint, "--anchor", "latest", "--json")
+	require.NoError(t, err)
+	assert.Empty(t, errOut)
+	var keysRes attributeKeysResult
+	require.NoError(t, json.Unmarshal([]byte(out), &keysRes))
+	assert.GreaterOrEqual(t, len(keysRes.Keys), 2)
+
+	out, errOut, err = execCLI(t, cliOptions{now: fixedClock(laterNow)}, "attributes", "values", "http.method", "--endpoint", endpoint, "--anchor", "latest", "--json")
+	require.NoError(t, err)
+	assert.Empty(t, errOut)
+	var valsRes attributeValuesResult
+	require.NoError(t, json.Unmarshal([]byte(out), &valsRes))
+	assert.Len(t, valsRes.Values, 2)
+
+	// 3. --all-time enforces --limit.
+	out, errOut, err = execCLI(t, cliOptions{now: fixedClock(laterNow)}, "attributes", "keys", "--endpoint", endpoint, "--all-time", "--limit", "1", "--json")
+	require.NoError(t, err)
+	assert.Empty(t, errOut)
+	require.NoError(t, json.Unmarshal([]byte(out), &keysRes))
+	assert.True(t, keysRes.Truncated)
+	assert.Len(t, keysRes.Keys, 1)
+
+	out, errOut, err = execCLI(t, cliOptions{now: fixedClock(laterNow)}, "attributes", "values", "http.method", "--endpoint", endpoint, "--all-time", "--limit", "1", "--json")
+	require.NoError(t, err)
+	assert.Empty(t, errOut)
+	require.NoError(t, json.Unmarshal([]byte(out), &valsRes))
+	assert.True(t, valsRes.Truncated)
+	assert.Len(t, valsRes.Values, 1)
+
+	// 4. Offline validation catches bad flags and invalid signal/owner-type before contacting viewer.
+	client := offlineHTTPClient(t)
+	for _, args := range [][]string{
+		{"attributes", "keys", "--anchor", "bad"},
+		{"attributes", "keys", "--all-time", "--since", "1h"},
+		{"attributes", "keys", "--all-time", "--anchor", "latest"},
+		{"attributes", "keys", "--anchor", "latest", "--start", "2026-10-02T08:00:00Z"},
+		{"attributes", "keys", "--signal", "bad", "--anchor", "latest"},
+		{"attributes", "values", "http.method", "--owner-type", "bad", "--anchor", "latest"},
+	} {
+		_, _, err := execCLI(t, cliOptions{client: client}, args...)
+		require.Error(t, err, "%v", args)
+	}
 }

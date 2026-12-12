@@ -49,11 +49,8 @@ func newTraceCommand(client *http.Client) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "trace <trace-id>",
 		Short: "🧵 Inspect one trace overview",
-		Long: "🧵 Inspect compact rows for every stored span and trace-linked log. " +
-			"--json mirrors the same compact fields. " +
-			"Trace start is the minimum stored span start; trace duration is maximum span end minus minimum span start; " +
-			"span start offset is stored span start minus trace start; span duration is stored end minus stored start. These values are exact nanoseconds. " +
-			"Log timestamps use the stored timestamp when non-zero, otherwise the stored observed timestamp.",
+		Long: "🧵 Inspect compact rows for every stored span and trace-linked log in nanosecond precision. " +
+			"Use --json for raw RPC output.",
 		Example: "  otel-desktop-viewer trace 0123456789abcdef0123456789abcdef\n" +
 			"  otel-desktop-viewer trace 01234567-89ab-cdef-0123-456789abcdef --json",
 		Args: cobra.ExactArgs(1),
@@ -83,8 +80,8 @@ func newTraceCommand(client *http.Client) *cobra.Command {
 			return err
 		},
 	}
-	cmd.Flags().StringVar(&endpoint, "endpoint", defaultViewerEndpoint, "Running viewer HTTP endpoint")
-	cmd.Flags().BoolVar(&jsonOutput, "json", false, "Emit the compact trace overview as JSON instead of sections")
+	cmd.Flags().StringVar(&endpoint, "endpoint", defaultViewerEndpoint, "Viewer HTTP URL")
+	cmd.Flags().BoolVar(&jsonOutput, "json", false, "Emit JSON")
 	return cmd
 }
 

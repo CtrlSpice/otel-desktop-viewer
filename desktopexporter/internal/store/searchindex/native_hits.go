@@ -8,14 +8,15 @@ import (
 )
 
 type rawHit struct {
-	rawName   string
-	hitName   string
-	ctxName   string
-	owner     string
-	word      string
-	parameter string
-	shared    bool
-	sql       string
+	rawName    string
+	hitName    string
+	ctxName    string
+	owner      string
+	words      []string
+	parameters []string
+	extraCTEs  []string
+	shared     bool
+	sql        string
 }
 
 // Compile selected child comparisons once over their native rows. Joining the
@@ -42,9 +43,17 @@ func nativeOwnerHits(signal string, expressions []search.ResolvedExpression, q *
 		case strings.HasPrefix(e.Correlation, "eval_grades g where "):
 			owner, source, refExpr = "grade", "eval_grades g", "'experiment:grade:'||g.id::varchar"
 		case strings.HasPrefix(e.Correlation, "eval_steps st where "):
-			owner, source, refExpr = "step", "eval_steps st", "'experiment:step:'||st.id::varchar"
+			source = "eval_steps st"
+			if !evalStepFieldUsesPayload(q) {
+				source = "eval_step_rows st"
+			}
+			owner, refExpr = "step", "'experiment:step:'||st.id::varchar"
 		case strings.HasPrefix(e.Correlation, "eval_steps s where "):
-			owner, source, refExpr = "step", "eval_steps s", "'experiment:step:'||s.id::varchar"
+			source = "eval_steps s"
+			if !evalStepFieldUsesPayload(q) {
+				source = "eval_step_rows s"
+			}
+			owner, refExpr = "step", "'experiment:step:'||s.id::varchar"
 		default:
 			continue
 		}

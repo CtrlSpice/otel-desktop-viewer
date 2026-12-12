@@ -13,6 +13,7 @@ import (
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/attributes"
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/logs"
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/metrics"
+	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/nested"
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/search"
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/searchindex"
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/spans"
@@ -121,6 +122,21 @@ func assertFTSIntegrity(t *testing.T, s *store.Store) {
 		require.Zero(t, orphans)
 		require.NoError(t, db.QueryRow(`select count(*) from search_postings l where not exists(select 1 from search_owners o where o.id=l.owner_id) or not exists(select 1 from search_paths p where p.id=l.path_id) or not exists(select 1 from search_values v where v.id=l.value_id)`).Scan(&orphans))
 		require.Zero(t, orphans)
+		require.NoError(t, db.QueryRow(`select count(*) from search_token_postings l where
+		not exists(select 1 from search_tokens t where t.id=l.token_id)
+		or not (
+			(l.signal = 0::utinyint and l.root_id in (select try_cast(o.record_key as uuid) from search_owners o where o.signal='' and o.owner='resource'))
+			or (l.signal = 1::utinyint and l.root_id in (select try_cast(o.record_key as uuid) from search_owners o where o.signal='' and o.owner='scope'))
+			or (l.signal = 2::utinyint and l.root_id in (select distinct trace_id from spans))
+			or (l.signal = 3::utinyint and l.root_id in (select id from logs))
+			or (l.signal = 4::utinyint and l.root_id in (select distinct id from metric_records))
+			or (l.signal = 5::utinyint and l.root_id in (select distinct id from eval_records))
+		)`).Scan(&orphans))
+		require.Zero(t, orphans)
+		require.NoError(t, db.QueryRow(`select count(*) from search_tokens t where not exists(select 1 from search_token_postings l where l.token_id=t.id)`).Scan(&orphans))
+		require.Zero(t, orphans)
+		require.NoError(t, db.QueryRow(`select count(*) from search_paths where not is_attribute`).Scan(&orphans))
+		require.Zero(t, orphans)
 		return nil
 	}))
 }
@@ -154,7 +170,8 @@ func TestCatalogueProductionBoundariesRollbackRetryAndReopen(t *testing.T) {
 	require.Equal(t, 1, ftsSummaryCount(t, s, "span", notAlpha), "NOT CONTAINS excludes a span when any child event matches")
 	require.Zero(t, ftsSummaryCount(t, s, "span", ftsAnd("alpha", "beta")), "two different events cannot satisfy free-text AND")
 	require.Equal(t, 1, ftsSummaryCount(t, s, "span", ftsAnd("rootword", "alpha")))
-	require.Zero(t, ftsSummaryCount(t, s, "span", ftsAnd("alph")), "untargeted text is token search, not substring search")
+	require.Equal(t, 1, ftsSummaryCount(t, s, "span", ftsAnd("alph")), "3+ byte untargeted text matches token trigrams")
+	require.Zero(t, ftsSummaryCount(t, s, "span", ftsAnd("al")), "1-2 byte untargeted text requires exact token match")
 	selected := &search.QueryNode{Type: "condition", Query: &search.Query{Field: &search.FieldDefinition{Owner: "event", Path: []any{"name"}}, FieldOperator: "CONTAINS", Value: "alph"}}
 	require.Equal(t, 1, ftsSummaryCount(t, s, "span", selected), "selected native CONTAINS keeps substring semantics")
 	mixed := ftsAnd("alpha")
@@ -163,7 +180,7 @@ func TestCatalogueProductionBoundariesRollbackRetryAndReopen(t *testing.T) {
 	// A derived-index failure must roll back native rows and be retriable, not
 	// misclassified as a bad received row that bisection silently skips.
 	require.NoError(t, s.WithDBWrite(func(db *sql.DB) error {
-		_, err := db.Exec(`alter table search_paths rename to unavailable_search_paths`)
+		_, err := db.Exec(`alter table search_tokens rename to unavailable_search_tokens`)
 		return err
 	}))
 	more := ptrace.NewTraces()
@@ -173,7 +190,7 @@ func TestCatalogueProductionBoundariesRollbackRetryAndReopen(t *testing.T) {
 	p.SetName("retryword")
 	require.Error(t, s.WithConn(func(c driver.Conn) error { return spans.Ingest(t.Context(), c, more) }))
 	require.NoError(t, s.WithDBWrite(func(db *sql.DB) error {
-		_, err := db.Exec(`alter table unavailable_search_paths rename to search_paths`)
+		_, err := db.Exec(`alter table unavailable_search_tokens rename to search_tokens`)
 		return err
 	}))
 	require.Zero(t, ftsSummaryCount(t, s, "span", ftsAnd("retryword")))
@@ -320,14 +337,14 @@ func TestCatalogueNewOwnerCTERuntimeFailureRollsBackEveryWrite(t *testing.T) {
 	data := plog.NewLogs()
 	data.ResourceLogs().AppendEmpty().ScopeLogs().AppendEmpty().LogRecords().AppendEmpty().Body().SetStr("runtime rollback word")
 	require.NoError(t, s.WithDBWrite(func(db *sql.DB) error {
-		_, err := db.Exec(`alter table search_postings rename to held_search_postings;
-		create table search_postings(owner_id bigint check(owner_id<0),path_id bigint,value_id bigint)`)
+		_, err := db.Exec(`alter table search_token_postings rename to held_search_token_postings;
+		create table search_token_postings(signal utinyint,root_id uuid,token_id bigint check(token_id<0))`)
 		return err
 	}))
 	err = s.WithConn(func(c driver.Conn) error { return logs.Ingest(t.Context(), c, data) })
 	require.ErrorContains(t, err, "CHECK constraint failed")
 	require.NoError(t, s.WithDBRead(func(db *sql.DB) error {
-		for _, table := range []string{"logs", "search_owners", "search_paths", "search_values", "search_postings"} {
+		for _, table := range []string{"logs", "search_owners", "search_paths", "search_values", "search_postings", "search_tokens", "search_token_postings"} {
 			var count int
 			require.NoError(t, db.QueryRow(`select count(*) from `+table).Scan(&count))
 			require.Zero(t, count, table)
@@ -335,7 +352,7 @@ func TestCatalogueNewOwnerCTERuntimeFailureRollsBackEveryWrite(t *testing.T) {
 		return nil
 	}))
 	require.NoError(t, s.WithDBWrite(func(db *sql.DB) error {
-		_, err := db.Exec(`drop table search_postings;alter table held_search_postings rename to search_postings`)
+		_, err := db.Exec(`drop table search_token_postings;alter table held_search_token_postings rename to search_token_postings`)
 		return err
 	}))
 	for i := 0; i < 2; i++ {
@@ -346,6 +363,8 @@ func TestCatalogueNewOwnerCTERuntimeFailureRollsBackEveryWrite(t *testing.T) {
 		var count int
 		require.NoError(t, db.QueryRow(`select count(*) from (select owner_id,path_id,value_id from search_postings group by all having count(*)>1)`).Scan(&count))
 		require.Zero(t, count, "existing shared contexts must not receive duplicate links")
+		require.NoError(t, db.QueryRow(`select count(*) from (select signal,root_id,token_id from search_token_postings group by all having count(*)>1)`).Scan(&count))
+		require.Zero(t, count, "existing shared contexts must not receive duplicate token postings")
 		require.NoError(t, db.QueryRow(`select count(*) from search_owners where signal=''`).Scan(&count))
 		require.Equal(t, 2, count, "one shared Resource and Scope across accepted transactions")
 		return nil
@@ -588,6 +607,10 @@ func TestMetricMultiRecordAndNegatedSearchBoundaries(t *testing.T) {
 	require.Equal(t, 2, ftsSummaryCount(t, s, "metric", notCrossRecord), "cross-record pair never matches so NOT CONTAINS excludes neither metric")
 	notSameRecord := &search.QueryNode{Type: "text", Query: &search.Query{FieldOperator: "NOT CONTAINS", Value: "first_desc route_one"}}
 	require.Equal(t, 1, ftsSummaryCount(t, s, "metric", notSameRecord))
+	quotedCrossOwner := &search.QueryNode{Type: "text", Query: &search.Query{FieldOperator: "CONTAINS", Value: `"first_desc route_one"`}}
+	require.Zero(t, ftsSummaryCount(t, s, "metric", quotedCrossOwner), "quoted multi-word text requires same owner_id")
+	unquotedCrossOwner := &search.QueryNode{Type: "text", Query: &search.Query{FieldOperator: "CONTAINS", Value: "first_desc route_one"}}
+	require.Equal(t, 1, ftsSummaryCount(t, s, "metric", unquotedCrossOwner), "unquoted multi-word text preserves candidate scope")
 	blankText := &search.QueryNode{Type: "text", Query: &search.Query{FieldOperator: "CONTAINS", Value: "   "}}
 	require.Zero(t, ftsSummaryCount(t, s, "metric", blankText))
 }
@@ -785,4 +808,227 @@ func TestScopedSearchStaysWithinMemoryCapOnHighCardinalityDatapoints(t *testing.
 		require.Contains(t, entryText, `"denominator":150000`)
 		return nil
 	}))
+}
+
+func TestCatalogueRootGrainReachabilityAndPartialRetention(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "root-grain.duckdb")
+	s, err := store.NewStore(t.Context(), path, nil)
+	require.NoError(t, err)
+	defer s.Close()
+
+	// Build two traces sharing resource and scope contexts, plus child events,
+	// links, and multiple spans in one trace for partial NOT CONTAINS and pruning checks.
+	tr := ptrace.NewTraces()
+	rs1 := tr.ResourceSpans().AppendEmpty()
+	rs1.Resource().Attributes().PutStr("service.name", "edge-gw")
+	rs1.Resource().Attributes().PutStr("res.marker", "sharedres")
+	ss1 := rs1.ScopeSpans().AppendEmpty()
+	ss1.Scope().SetName("edge.scope")
+	ss1.Scope().Attributes().PutStr("scope.marker", "sharedscope")
+
+	// Trace 1 Span 1: older span carrying event + link + needleword.
+	s1a := ss1.Spans().AppendEmpty()
+	s1a.SetTraceID(pcommon.TraceID{15: 1})
+	s1a.SetSpanID(pcommon.SpanID{7: 1})
+	s1a.SetName("ingress-old")
+	s1a.SetStartTimestamp(10)
+	s1a.SetEndTimestamp(12)
+	s1a.Attributes().PutStr("span.key", "needleword")
+	ev := s1a.Events().AppendEmpty()
+	ev.SetName("evt-alpha")
+	ev.Attributes().PutStr("ev.tag", "evneedle")
+	lk := s1a.Links().AppendEmpty()
+	lk.SetTraceID(pcommon.TraceID{15: 9})
+	lk.SetSpanID(pcommon.SpanID{7: 9})
+	lk.TraceState().FromRaw("congo=t61rcWkgMzE")
+	lk.Attributes().PutStr("lk.tag", "linkneedle")
+
+	// Trace 1 Span 2: newer sibling span in Trace 1 sharing resource/scope without needleword.
+	s1b := ss1.Spans().AppendEmpty()
+	s1b.SetTraceID(pcommon.TraceID{15: 1})
+	s1b.SetSpanID(pcommon.SpanID{7: 2})
+	s1b.SetName("egress-new")
+	s1b.SetStartTimestamp(50)
+	s1b.SetEndTimestamp(60)
+	s1b.Attributes().PutStr("span.key", "cleanword")
+
+	// Trace 2: reuses exact same shared resource/scope and has its own span + event.
+	s2 := ss1.Spans().AppendEmpty()
+	s2.SetTraceID(pcommon.TraceID{15: 2})
+	s2.SetSpanID(pcommon.SpanID{7: 3})
+	s2.SetName("worker-op")
+	s2.SetStartTimestamp(100)
+	s2.SetEndTimestamp(110)
+
+	require.NoError(t, s.WithConn(func(c driver.Conn) error {
+		return spans.Ingest(t.Context(), c, tr)
+	}))
+
+	// Verify shared resource, scope, event, link, and span tokens all reach root-grain postings.
+	for _, term := range []string{"sharedres", "sharedscope", "evneedle", "linkneedle", "t61rcwkgmze", "cleanword"} {
+		expectedCount := 1
+		if term == "sharedres" || term == "sharedscope" {
+			expectedCount = 2
+		}
+		if term == "t61rcwkgmze" {
+			// Verify original link traceState text is matched case-insensitively.
+			term = "t61rcWkgMzE"
+		}
+		require.Equal(t, expectedCount, ftsSummaryCount(t, s, "span", ftsAnd(term)), "term=%s", term)
+	}
+
+	// Partial-trace NOT CONTAINS must keep Trace 1 because sibling span s1b lacks needleword,
+	// and GetTraceView + SearchTraceSummaries matchedSpans must agree on only non-matching spans.
+	notNeedle := &search.QueryNode{Type: "text", Query: &search.Query{FieldOperator: "NOT CONTAINS", Value: "needleword"}}
+	limit := int64(10)
+	require.NoError(t, s.WithDBRead(func(db *sql.DB) error {
+		raw, err := spans.SearchTraceSummariesWithOptions(t.Context(), db, store.TimeRange{}, notNeedle, search.ResultOptions{
+			Limit: &limit,
+		})
+		require.NoError(t, err)
+		var summaries []struct {
+			TraceID      string `json:"traceID"`
+			MatchedSpans []struct {
+				SpanID string `json:"spanID"`
+			} `json:"matchedSpans"`
+		}
+		require.NoError(t, json.Unmarshal(raw, &summaries))
+		require.Len(t, summaries, 2)
+		var t1Matches []string
+		for _, sm := range summaries {
+			if sm.TraceID == "00000000000000000000000000000001" {
+				for _, ms := range sm.MatchedSpans {
+					t1Matches = append(t1Matches, ms.SpanID)
+				}
+			}
+		}
+		require.Equal(t, []string{"0000000000000002"}, t1Matches)
+
+		extractMatchedViewSpans := func(raw json.RawMessage) []string {
+			var doc struct {
+				Spans []struct {
+					SpanData struct {
+						SpanID string `json:"spanID"`
+					} `json:"spanData"`
+					Matched bool `json:"matched"`
+				} `json:"spans"`
+			}
+			require.NoError(t, json.Unmarshal(raw, &doc))
+			var matched []string
+			for _, sp := range doc.Spans {
+				if sp.Matched {
+					matched = append(matched, sp.SpanData.SpanID)
+				}
+			}
+			return matched
+		}
+
+		viewRaw, err := spans.GetTraceView(t.Context(), db, "00000000000000000000000000000001", notNeedle)
+		require.NoError(t, err)
+		require.Equal(t, []string{"0000000000000002"}, extractMatchedViewSpans(viewRaw))
+
+		// Quoted phrase inside GetTraceView highlights only the matching span + event/link owner.
+		phraseQ := &search.QueryNode{Type: "text", Query: &search.Query{FieldOperator: "CONTAINS", Value: `"ingress-old sharedres"`}}
+		phraseView, err := spans.GetTraceView(t.Context(), db, "00000000000000000000000000000001", phraseQ)
+		require.NoError(t, err)
+		require.Empty(t, extractMatchedViewSpans(phraseView), "quoted multi-word must not cross span and resource owners in GetTraceView")
+
+		sameOwnerQ := &search.QueryNode{Type: "text", Query: &search.Query{FieldOperator: "CONTAINS", Value: `"evt-alpha evneedle"`}}
+		sameView, err := spans.GetTraceView(t.Context(), db, "00000000000000000000000000000001", sameOwnerQ)
+		require.NoError(t, err)
+		require.Equal(t, []string{"0000000000000001"}, extractMatchedViewSpans(sameView))
+		return nil
+	}))
+
+	// Verify metric negated quoted phrase and mixed metadata + datapoint attribute + text
+	// do not false-exclude or drop bound SQL parameters.
+	metricBatch := func(desc, rev, label string, ts uint64) pmetric.Metrics {
+		m := pmetric.NewMetrics()
+		rm := m.ResourceMetrics().AppendEmpty()
+		rm.Resource().Attributes().PutStr("service.name", "edge-gw")
+		rm.Resource().Attributes().PutStr("res.marker", "sharedres")
+		sm := rm.ScopeMetrics().AppendEmpty()
+		sm.Scope().SetName("edge.scope")
+		mt := sm.Metrics().AppendEmpty()
+		mt.SetName("req.latency")
+		mt.SetDescription(desc)
+		mt.Metadata().PutStr("revision", rev)
+		pt := mt.SetEmptyGauge().DataPoints().AppendEmpty()
+		pt.SetTimestamp(pcommon.Timestamp(ts))
+		pt.SetIntValue(int64(ts))
+		pt.Attributes().PutStr("route", label)
+		ex := pt.Exemplars().AppendEmpty()
+		ex.SetTimestamp(pcommon.Timestamp(ts))
+		ex.SetIntValue(1)
+		ex.FilteredAttributes().PutStr("exid", "ex-"+label)
+		return m
+	}
+	require.NoError(t, s.WithConn(func(c driver.Conn) error {
+		if err := metrics.Ingest(t.Context(), c, metricBatch("desc_alpha", "rev_one", "route_one", 10)); err != nil {
+			return err
+		}
+		return metrics.Ingest(t.Context(), c, metricBatch("desc_beta", "rev_two", "route_two", 50))
+	}))
+
+	notCrossQuoted := &search.QueryNode{Type: "text", Query: &search.Query{FieldOperator: "NOT CONTAINS", Value: `"desc_alpha route_two"`}}
+	require.Equal(t, 1, ftsSummaryCount(t, s, "metric", notCrossQuoted))
+
+	mixedMetaDatapointText := &search.QueryNode{
+		Type: "group",
+		Group: &search.QueryGroup{
+			LogicalOperator: "AND",
+			Children: []search.QueryNode{
+				{Type: "condition", Query: &search.Query{
+					Field:         &search.FieldDefinition{Name: "revision", SearchScope: "attribute", AttributeScope: "metadata", Type: "string"},
+					FieldOperator: "=",
+					Value:         "rev_one",
+				}},
+				{Type: "condition", Query: &search.Query{
+					Field:         &search.FieldDefinition{Name: "route", SearchScope: "attribute", AttributeScope: "datapoint", Type: "string"},
+					FieldOperator: "=",
+					Value:         "route_one",
+				}},
+				ftsText("ex-route_one"),
+			},
+		},
+	}
+	require.Equal(t, 1, ftsSummaryCount(t, s, "metric", mixedMetaDatapointText))
+
+	// Mixed metadata from record 1 must not combine with datapoint+text from record 2.
+	crossRecordMixed := &search.QueryNode{
+		Type: "group",
+		Group: &search.QueryGroup{
+			LogicalOperator: "AND",
+			Children: []search.QueryNode{
+				{Type: "condition", Query: &search.Query{
+					Field:         &search.FieldDefinition{Name: "revision", SearchScope: "attribute", AttributeScope: "metadata", Type: "string"},
+					FieldOperator: "=",
+					Value:         "rev_one",
+				}},
+				{Type: "condition", Query: &search.Query{
+					Field:         &search.FieldDefinition{Name: "route", SearchScope: "attribute", AttributeScope: "datapoint", Type: "string"},
+					FieldOperator: "=",
+					Value:         "route_two",
+				}},
+				ftsText("ex-route_two"),
+			},
+		},
+	}
+	require.Zero(t, ftsSummaryCount(t, s, "metric", crossRecordMixed))
+
+	// Prune the older span of Trace 1 and the older datapoint of the metric:
+	// removed child tokens vanish while surviving sibling tokens stay searchable.
+	require.NoError(t, s.WithDBWrite(func(db *sql.DB) error {
+		if err := nested.Mutate(t.Context(), db, `delete from spans where start_time <= 20`); err != nil {
+			return err
+		}
+		return nested.PrunePoints(t.Context(), db, 20)
+	}))
+	assertFTSIntegrity(t, s)
+	require.Zero(t, ftsSummaryCount(t, s, "span", ftsAnd("evneedle")))
+	require.Zero(t, ftsSummaryCount(t, s, "span", ftsAnd("linkneedle")))
+	require.Equal(t, 1, ftsSummaryCount(t, s, "span", ftsAnd("cleanword")))
+	require.Equal(t, 2, ftsSummaryCount(t, s, "span", ftsAnd("sharedres")))
+	require.Zero(t, ftsSummaryCount(t, s, "metric", ftsAnd("route_one")))
+	require.Equal(t, 1, ftsSummaryCount(t, s, "metric", ftsAnd("route_two")))
 }

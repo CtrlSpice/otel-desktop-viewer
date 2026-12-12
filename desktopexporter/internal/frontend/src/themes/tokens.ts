@@ -50,9 +50,9 @@ export function themeTokens(theme: Theme) {
       ? 'var(--color-base-100)'
       : 'var(--color-base-content)',
     // Waterfall tree geometry.
-    '--waterfall-gutter-col': '18px',
-    '--tree-count-width': '22px',
-    '--waterfall-gutter-hub': '8px',
+    '--waterfall-gutter-col': '22px',
+    '--tree-count-width': '0px',
+    '--waterfall-gutter-hub': '18px',
     '--waterfall-gutter-leaf': '8px',
     '--metric-series-line-opacity': light ? '0.6' : '1',
   }

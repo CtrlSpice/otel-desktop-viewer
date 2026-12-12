@@ -82,6 +82,9 @@ func parseTraceViewParams(raw json.RawMessage) (*traceViewParams, error) {
 		if err := json.Unmarshal(encoded, &columns); err != nil {
 			return nil, jsonrpc2.ErrInvalidParams
 		}
+		if len(columns) > maxRequestColumns {
+			return nil, fmt.Errorf("columns supports at most %d entries: %w", maxRequestColumns, jsonrpc2.ErrInvalidParams)
+		}
 		if err := spans.ValidateWaterfallColumns(columns); err != nil {
 			return nil, jsonrpc2.ErrInvalidParams
 		}

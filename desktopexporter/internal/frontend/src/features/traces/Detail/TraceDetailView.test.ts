@@ -401,6 +401,8 @@ describe('TraceDetailView detail bubbles', () => {
     expect(activity.open).toBe(true)
     expect(links.open).toBe(true)
     await userEvent.click(fields.querySelector('summary')!)
+    expect(fields.open).toBe(false)
+    await userEvent.click(fields.querySelector('summary')!)
     expect(fields.open).toBe(true)
     await userEvent.click(activity.querySelector('summary')!)
     expect(activity.open).toBe(false)
@@ -409,44 +411,55 @@ describe('TraceDetailView detail bubbles', () => {
     expect(links.open).toBe(true)
   })
 
-  it('keeps zero-count Events and Links headers visible without expandable bodies', async () => {
-    renderWithContexts(TraceDetailView, { span: makeSpan() })
+  it('hides empty Events and Links sections until items arrive', async () => {
+    const view = renderWithContexts(TraceDetailView, { span: makeSpan() })
     for (const label of ['Events', 'Links']) {
-      const section = screen.getByRole('region', { name: label })
-      expect(section).toHaveTextContent(`${label} [0]`)
-      expect(
-        within(section).getByLabelText(`0 ${label.toLowerCase()}`)
-      ).toHaveTextContent('[0]')
-      await userEvent.click(within(section).getByText(label, { exact: true }))
-      expect(
-        section.querySelector('details, summary, .collapse-content')
-      ).toBeNull()
+      expect(screen.queryByRole('region', { name: label })).toBeNull()
     }
+    expect(
+      screen.getByText('Span', { exact: true }).closest('summary')
+    ).toHaveAttribute('aria-disabled', 'true')
+
+    await view.rerender({
+      component: TraceDetailView,
+      componentProps: {
+        span: makeSpan({
+          events: [
+            {
+              name: 'ready',
+              timestamp: 4n,
+              attributes: [],
+              droppedAttributesCount: 0,
+            },
+          ],
+        }),
+      },
+    })
+    expect(
+      screen.getByText('Events', { exact: true }).closest('summary')
+    ).toHaveTextContent('Events [1]')
   })
 
-  it.each(['open', 'closed', 'inactive'] as const)(
+  it.each(['open', 'closed'] as const)(
     'preserves %s section chrome through a pending span and a failed request',
     async state => {
       const span = makeSpan({
         name: 'previous span',
-        events:
-          state === 'inactive'
-            ? []
-            : [
-                {
-                  name: 'previous event',
-                  timestamp: 1n,
-                  attributes: [],
-                  droppedAttributesCount: 0,
-                },
-              ],
+        events: [
+          {
+            name: 'previous event',
+            timestamp: 1n,
+            attributes: [],
+            droppedAttributesCount: 0,
+          },
+        ],
       })
       const view = renderWithContexts(TraceDetailView, { span })
       const section = (id: string) =>
         document.querySelector<HTMLElement>(`[data-detail-section="${id}"]`)!
       if (state === 'closed')
         await userEvent.click(section('events').querySelector('summary')!)
-      const chrome = ['span', 'events', 'links'].map(id => ({
+      const chrome = ['span', 'events'].map(id => ({
         id,
         node: section(id),
         header: section(id).querySelector('.detail-bubble__heading'),
@@ -471,7 +484,6 @@ describe('TraceDetailView detail bubbles', () => {
         expect(screen.queryByText('previous span')).not.toBeInTheDocument()
         expect(screen.queryByText('previous event')).not.toBeInTheDocument()
         expect(section('events').querySelector('.badge-count')).toBeNull()
-        expect(section('links').querySelector('.badge-count')).toBeNull()
       }
       await view.rerender({
         component: TraceDetailView,
@@ -489,7 +501,7 @@ describe('TraceDetailView detail bubbles', () => {
         component: TraceDetailView,
         componentProps: { span: makeSpan() },
       })
-      expect(section('events').dataset.detailGroup).toBe('inactive')
+      expect(section('events')).toBeNull()
     }
   )
 
@@ -532,7 +544,12 @@ describe('TraceDetailView detail bubbles', () => {
       screen
         .getByRole('region', { name: 'Log summary' })
         .querySelector('.signal-row__title')
-    ).toHaveTextContent(/^checkout · Log$/)
+    ).toHaveTextContent(/^checkout\s*Log$/)
+    expect(
+      screen
+        .getByRole('region', { name: 'Log summary' })
+        .querySelector('.signal-row__title svg')
+    ).not.toBeNull()
     expect(
       screen
         .getByText('Events', { exact: true })

@@ -1,13 +1,16 @@
 with
-filtered as (
-    select l.* from logs l
+filtered as materialized (
+    select l.id, l.timestamp, l.observed_timestamp, l.severity_number, l.service_name, l.event_name from logs l
     where greatest(l.timestamp, l.observed_timestamp) >= $1::ubigint and ((l.timestamp > 0 and l.timestamp >= $1::ubigint and l.timestamp <= $2::ubigint) or ((l.timestamp is null or l.timestamp = 0) and l.observed_timestamp >= $1::ubigint and l.observed_timestamp <= $2::ubigint))
-    order by coalesce(nullif(l.timestamp, 0), l.observed_timestamp) desc, l.id asc
 ),
-page as (
-    select l.* from filtered l
+page_ids as (
+    select l.id from filtered l
     order by coalesce(nullif(l.timestamp, 0), l.observed_timestamp) desc, l.id asc
     limit ? offset ?
+),
+page as (
+    select l.* from page_ids p
+    join logs l on l.id = p.id
 )
 select cast(json_object(
     'total', (select count(*) from filtered),

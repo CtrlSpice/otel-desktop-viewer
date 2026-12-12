@@ -252,3 +252,21 @@ it('rejects late progressive publication and keeps a replacement started during 
   await read.completion
   expect(read.data).toBe('third')
 })
+
+it('seeds a synchronous value while canceling any in-flight attempt and clearing error', async () => {
+  const read = new Read<string>()
+  const pending = deferred<string>()
+  let signal!: AbortSignal
+  const inFlight = read.load(s => {
+    signal = s
+    return pending.promise
+  })
+  read.seed('seeded')
+  expect(signal.aborted).toBe(true)
+  expect(read.pending).toBe(false)
+  expect(read.error).toBeNull()
+  expect(read.data).toBe('seeded')
+  pending.resolve('late')
+  await inFlight
+  expect(read.data).toBe('seeded')
+})

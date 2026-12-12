@@ -288,7 +288,7 @@ describe('LogsPage direct selection outside the list range', () => {
     }
     expect(table).not.toHaveTextContent('resource.service.name')
     expect(log.resource.attributes[0]!.key).toBe('service.name')
-    expect(table.closest('details')).toBeNull()
+    expect(table.closest('details')?.open).toBe(true)
     expect(screen.queryByText('Resource', { selector: 'summary' })).toBeNull()
     expect(screen.queryByText('Scope', { selector: 'summary' })).toBeNull()
   })

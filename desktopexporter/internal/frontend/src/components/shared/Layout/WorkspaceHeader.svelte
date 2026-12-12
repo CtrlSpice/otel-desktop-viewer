@@ -21,7 +21,14 @@
       metaCenter: props.metaCenter ? metaCenter : undefined,
       metaRight: props.metaRight ? metaRight : undefined,
     }
-    return base.mode === 'title' && base.subrow ? { ...base, subrow } : base
+    return base.mode === 'title'
+      ? {
+          ...base,
+          subrow: base.subrow ? subrow : undefined,
+          titleTrailing: base.titleTrailing ? titleTrailing : undefined,
+          titleAction: base.titleAction ? titleAction : undefined,
+        }
+      : base
   }
   // Read route props in their owner's update phase. The persistent host must
   // not pull through an outgoing conditional branch while it is being removed.
@@ -34,6 +41,12 @@
 
 {#snippet leading()}<WorkspaceContent {contexts}>
     {@render props.leading?.()}
+  </WorkspaceContent>{/snippet}
+{#snippet titleTrailing()}<WorkspaceContent {contexts}>
+    {#if props.mode === 'title'}{@render props.titleTrailing?.()}{/if}
+  </WorkspaceContent>{/snippet}
+{#snippet titleAction()}<WorkspaceContent {contexts}>
+    {#if props.mode === 'title'}{@render props.titleAction?.()}{/if}
   </WorkspaceContent>{/snippet}
 {#snippet subrow()}<WorkspaceContent {contexts}>
     {#if props.mode === 'title'}{@render props.subrow?.()}{/if}

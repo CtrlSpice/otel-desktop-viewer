@@ -229,6 +229,9 @@ func metricFieldMapper() search.FieldMapper {
 	}, func(f *search.FieldDefinition) (search.ResolvedExpression, error) {
 		e, err := mapMetricFieldExpression(f)
 		e.SQL = strings.ReplaceAll(e.SQL, "s.", "mr.")
+		e.PredicateTemplate = strings.ReplaceAll(e.PredicateTemplate, "s.", "mr.")
+		e.NullSQL = strings.ReplaceAll(e.NullSQL, "s.", "mr.")
+		e.NotNullSQL = strings.ReplaceAll(e.NotNullSQL, "s.", "mr.")
 		return e, err
 	}, search.RejectUnindexedText)
 }
@@ -239,7 +242,14 @@ const metricSearchFrom = `from metrics s`
 
 func mapMetricFieldExpression(field *search.FieldDefinition) (search.ResolvedExpression, error) {
 	if field.Name == "serviceIdentity" || field.Name == "resource.serviceIdentity" {
-		return search.Text(discovery.ServiceIdentity("s.resource")), nil
+		tmpl, target, nullExpr, notNullExpr := discovery.ServiceIdentityExpr("s.resource_id")
+		return search.ResolvedExpression{
+			SQL:               target,
+			PredicateTemplate: tmpl,
+			NullSQL:           nullExpr,
+			NotNullSQL:        notNullExpr,
+			OperandMode:       search.TextOperand,
+		}, nil
 	}
 	name := field.Name
 	if name == "" {

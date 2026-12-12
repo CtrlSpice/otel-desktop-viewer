@@ -41,9 +41,7 @@ func newSettingsCommand(client *http.Client) *cobra.Command {
 		Use:   "settings",
 		Short: "⚙️ Inspect or update viewer settings",
 		Long: "⚙️ Inspect or update startup and redaction settings in a running viewer. " +
-			"Without update flags, prints effective values, saved overrides, sources, and whether a viewer restart is pending. " +
-			"Custom redaction patterns layer onto built-in secret rules and apply immediately to newly received telemetry without restarting. " +
-			"Startup fields save to settings.json and apply on the next viewer launch.",
+			"Redaction rules apply immediately to new telemetry, while startup changes save to settings.json for the next launch.",
 		Example: "  otel-desktop-viewer settings\n" +
 			"  otel-desktop-viewer settings --json\n" +
 			"  otel-desktop-viewer settings --redact-key-pattern '(?i)^customer_id$' --redact-value-pattern '/Users/alice'\n" +
@@ -196,8 +194,8 @@ func newSettingsCommand(client *http.Client) *cobra.Command {
 	}
 
 	cmd.Flags().SortFlags = false
-	cmd.Flags().StringVar(&opts.endpoint, "endpoint", defaultViewerEndpoint, "Running viewer HTTP endpoint")
-	cmd.Flags().BoolVar(&opts.jsonOutput, "json", false, "Emit the settings snapshot as JSON")
+	cmd.Flags().StringVar(&opts.endpoint, "endpoint", defaultViewerEndpoint, "Viewer HTTP URL")
+	cmd.Flags().BoolVar(&opts.jsonOutput, "json", false, "Emit JSON")
 	cmd.Flags().StringArrayVar(&opts.redactKeyPatterns, "redact-key-pattern", nil, "Set saved blocked key regexes (repeatable)")
 	cmd.Flags().BoolVar(&opts.clearRedactKeyPatterns, "clear-redact-key-patterns", false, "Clear saved blocked key regexes")
 	cmd.Flags().StringArrayVar(&opts.redactValuePatterns, "redact-value-pattern", nil, "Set saved blocked value regexes (repeatable)")

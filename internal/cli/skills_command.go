@@ -12,7 +12,7 @@ import (
 func newSkillsCommand() *cobra.Command {
 	return &cobra.Command{
 		Use:   "skills",
-		Short: "🧠 Print the agent usage guide.",
+		Short: "🧠 Print the agent usage guide",
 		Long:  "🧠 Print the bundled OTel Desktop Viewer agent usage guide.",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {

@@ -675,6 +675,480 @@ func TestSearchTraceSummariesWithLimitAndEventTimePruning(t *testing.T) {
 	}))
 }
 
+func TestCombinedTraceSearchSemanticsWithFactoredPredicates(t *testing.T) {
+	t.Parallel()
+	s, ctx := storetest.New(t)
+	tr := ptrace.NewTraces()
+
+	add := func(traceByte byte, spanByte byte, svc, ns, opName, spanAttr, evName, evAttr string) {
+		rs := tr.ResourceSpans().AppendEmpty()
+		rs.Resource().Attributes().PutStr("service.name", svc)
+		if ns != "" {
+			rs.Resource().Attributes().PutStr("service.namespace", ns)
+		}
+		sp := rs.ScopeSpans().AppendEmpty().Spans().AppendEmpty()
+		sp.SetTraceID(pcommon.TraceID{15: traceByte})
+		sp.SetSpanID(pcommon.SpanID{7: spanByte})
+		sp.SetName(opName)
+		sp.SetStartTimestamp(pcommon.Timestamp(1000 + uint64(traceByte)))
+		sp.SetEndTimestamp(pcommon.Timestamp(1100 + uint64(traceByte)))
+		if spanAttr != "" {
+			sp.Attributes().PutStr("tag", spanAttr)
+		}
+		if evName != "" || evAttr != "" {
+			ev := sp.Events().AppendEmpty()
+			ev.SetName(evName)
+			if evAttr != "" {
+				ev.Attributes().PutStr("tag", evAttr)
+			}
+		}
+	}
+
+	// Trace 1: frontend ns=prod, span has internal name.
+	add(1, 1, "frontend", "prod", "internal-op", "hit", "", "")
+	// Trace 2: frontend ns=staging, span has internal name.
+	add(2, 1, "frontend", "staging", "internal-op", "hit", "", "")
+	// Trace 3: frontend ns=prod, unrelated span name and child event lacking tag, another event with tag (tests sibling isolation).
+	rs3 := tr.ResourceSpans().AppendEmpty()
+	rs3.Resource().Attributes().PutStr("service.name", "frontend")
+	rs3.Resource().Attributes().PutStr("service.namespace", "prod")
+	sp3 := rs3.ScopeSpans().AppendEmpty().Spans().AppendEmpty()
+	sp3.SetTraceID(pcommon.TraceID{15: 3})
+	sp3.SetSpanID(pcommon.SpanID{7: 1})
+	sp3.SetName("other-op")
+	sp3.SetStartTimestamp(1003)
+	sp3.SetEndTimestamp(1103)
+	ev3a := sp3.Events().AppendEmpty()
+	ev3a.SetName("needle-event")
+	ev3b := sp3.Events().AppendEmpty()
+	ev3b.SetName("tagged-event")
+	ev3b.Attributes().PutStr("tag", "isolated")
+	// Trace 4: frontend ns=prod, span has same event carrying both tag=isolated and needle-event.
+	add(4, 1, "frontend", "prod", "other-op", "", "needle-event", "isolated")
+
+	require.NoError(t, s.WithConn(func(c driver.Conn) error { return spans.Ingest(ctx, c, tr) }))
+
+	var prodRef string
+	require.NoError(t, s.WithDBRead(func(db *sql.DB) error {
+		return db.QueryRowContext(ctx, `select ref from search_services where name = 'frontend' and namespace = 'prod'`).Scan(&prodRef)
+	}))
+
+	searchTraceIDs := func(node *search.QueryNode) []string {
+		t.Helper()
+		var raw json.RawMessage
+		require.NoError(t, s.WithDBRead(func(db *sql.DB) error {
+			var err error
+			raw, err = spans.SearchTraceSummaries(ctx, db, store.BoundedTimeRange(0, 5000), node)
+			return err
+		}))
+		var out []struct {
+			TraceID string `json:"traceID"`
+		}
+		require.NoError(t, json.Unmarshal(raw, &out))
+		ids := make([]string, len(out))
+		for i, row := range out {
+			ids[i] = row.TraceID
+		}
+		return ids
+	}
+
+	svcProd := search.QueryNode{Type: "condition", Query: &search.Query{
+		Field:         &search.FieldDefinition{Name: "serviceIdentity", SearchScope: "field"},
+		FieldOperator: "=",
+		Value:         prodRef,
+	}}
+	textInternal := search.QueryNode{Type: "text", Query: &search.Query{FieldOperator: "CONTAINS", Value: "internal"}}
+	spanAttrHit := search.QueryNode{Type: "condition", Query: &search.Query{
+		Field:         &search.FieldDefinition{Name: "tag", SearchScope: "attribute", AttributeScope: "span", Type: "string"},
+		FieldOperator: "=",
+		Value:         "hit",
+	}}
+	unscopedIsolated := search.QueryNode{Type: "condition", Query: &search.Query{
+		Field:         &search.FieldDefinition{Path: []any{"attributes", "tag"}, Type: "string"},
+		FieldOperator: "=",
+		Value:         "isolated",
+	}}
+	textNeedle := search.QueryNode{Type: "text", Query: &search.Query{FieldOperator: "CONTAINS", Value: "needle"}}
+
+	// Trace 1 matches prodRef AND "internal", while trace 2 has staging ref and is excluded.
+	require.Equal(t, []string{"00000000000000000000000000000001"},
+		searchTraceIDs(&search.QueryNode{Type: "group", Group: &search.QueryGroup{LogicalOperator: "AND", Children: []search.QueryNode{svcProd, textInternal}}}))
+
+	// Span attribute AND text matches trace 1 and trace 2.
+	require.Equal(t, []string{"00000000000000000000000000000002", "00000000000000000000000000000001"},
+		searchTraceIDs(&search.QueryNode{Type: "group", Group: &search.QueryGroup{LogicalOperator: "AND", Children: []search.QueryNode{spanAttrHit, textInternal}}}))
+
+	// Unscoped attribute AND text must not pool separate sibling events (trace 3 excluded, trace 4 matched).
+	require.Equal(t, []string{"00000000000000000000000000000004"},
+		searchTraceIDs(&search.QueryNode{Type: "group", Group: &search.QueryGroup{LogicalOperator: "AND", Children: []search.QueryNode{unscopedIsolated, textNeedle}}}))
+}
+
+func TestCatalogueAttributeAndServiceIdentityEquivalenceWithNative(t *testing.T) {
+	t.Parallel()
+	s, ctx := storetest.New(t)
+	const richTraceID = "000000000000000000000000000000a1"
+	const otherTraceID = "000000000000000000000000000000a2"
+
+	tr := ptrace.NewTraces()
+	addSpan := func(traceHex, spanHex, svcName, svcNs string, setup func(rs ptrace.ResourceSpans, ss ptrace.ScopeSpans, sp ptrace.Span)) {
+		rs := tr.ResourceSpans().AppendEmpty()
+		if svcName != "" {
+			rs.Resource().Attributes().PutStr("service.name", svcName)
+		}
+		if svcNs != "" {
+			rs.Resource().Attributes().PutStr("service.namespace", svcNs)
+		}
+		ss := rs.ScopeSpans().AppendEmpty()
+		sp := ss.Spans().AppendEmpty()
+		sp.SetTraceID(storetest.MustDecodeTraceID(traceHex))
+		sp.SetSpanID(storetest.MustDecodeSpanID(spanHex))
+		sp.SetName("op-" + spanHex)
+		sp.SetStartTimestamp(1000)
+		sp.SetEndTimestamp(2000)
+		setup(rs, ss, sp)
+	}
+
+	// Span 1 in richTrace: strings, ints, doubles (-0, NaN, finite), bools, empty, arrays, maps, nested array/map, resource/scope/event attrs.
+	addSpan(richTraceID, "0000000000000001", "frontend", "prod", func(rs ptrace.ResourceSpans, ss ptrace.ScopeSpans, sp ptrace.Span) {
+		rs.Resource().Attributes().PutStr("env", "production")
+		ss.Scope().Attributes().PutInt("scope.ver", 2)
+		sp.Attributes().PutStr("http.method", "GET")
+		sp.Attributes().PutInt("retry.count", 3)
+		sp.Attributes().PutDouble("ratio", -0.0)
+		sp.Attributes().PutBool("ok", true)
+		sp.Attributes().PutEmpty("empty.val")
+		arr := sp.Attributes().PutEmptySlice("tags")
+		arr.AppendEmpty().SetStr("edge")
+		arr.AppendEmpty().SetStr("canary")
+		nested := sp.Attributes().PutEmptySlice("nested")
+		item := nested.AppendEmpty().SetEmptyMap()
+		item.PutStr("k", "needle")
+		ev := sp.Events().AppendEmpty()
+		ev.SetName("evt")
+		ev.Attributes().PutStr("ev.kind", "timeout")
+	})
+
+	// Span 2 in richTrace: different values, missing env on resource, NaN/Inf.
+	addSpan(richTraceID, "0000000000000002", "frontend", "staging", func(rs ptrace.ResourceSpans, ss ptrace.ScopeSpans, sp ptrace.Span) {
+		sp.Attributes().PutStr("http.method", "POST")
+		sp.Attributes().PutInt("retry.count", 10)
+		sp.Attributes().PutDouble("ratio", 1.5)
+		sp.Attributes().PutBool("ok", false)
+		sp.Attributes().PutEmptyMap("meta").PutStr("zone", "us-east")
+	})
+
+	var zero float64
+	posInf := 1.0 / zero
+	nanVal := zero / zero
+	tr.ResourceSpans().At(0).ScopeSpans().At(0).Spans().At(0).Attributes().PutDouble("weird", posInf)
+	tr.ResourceSpans().At(1).ScopeSpans().At(0).Spans().At(0).Attributes().PutDouble("weird", nanVal)
+
+	// Span 3 in richTrace: lacks all tested optional attributes.
+	addSpan(richTraceID, "0000000000000003", "backend", "prod", func(rs ptrace.ResourceSpans, ss ptrace.ScopeSpans, sp ptrace.Span) {
+		rs.Resource().Attributes().PutStr("env", "staging")
+	})
+
+	// Trace 2: distinct service namespace/resource missing env for multi-trace checks.
+	addSpan(otherTraceID, "0000000000000004", "backend", "prod", func(rs ptrace.ResourceSpans, ss ptrace.ScopeSpans, sp ptrace.Span) {
+		sp.Attributes().PutStr("http.method", "DELETE")
+	})
+
+	require.NoError(t, s.WithConn(func(c driver.Conn) error { return spans.Ingest(ctx, c, tr) }))
+
+	var frontendProdRef, frontendStagingRef string
+	require.NoError(t, s.WithDBRead(func(db *sql.DB) error {
+		if err := db.QueryRowContext(ctx, `select ref from search_services where name='frontend' and namespace='prod'`).Scan(&frontendProdRef); err != nil {
+			return err
+		}
+		return db.QueryRowContext(ctx, `select ref from search_services where name='frontend' and namespace='staging'`).Scan(&frontendStagingRef)
+	}))
+
+	// Compare catalogue-routed SearchTraceSummaries against native GetTraceView span-by-span.
+	queries := []struct {
+		name  string
+		query search.QueryNode
+	}{
+		{"string =", search.QueryNode{Type: "condition", Query: &search.Query{Field: &search.FieldDefinition{Name: "http.method", SearchScope: "attribute", AttributeScope: "span", Type: "string"}, FieldOperator: "=", Value: "GET"}}},
+		{"string !=", search.QueryNode{Type: "condition", Query: &search.Query{Field: &search.FieldDefinition{Name: "http.method", SearchScope: "attribute", AttributeScope: "span", Type: "string"}, FieldOperator: "!=", Value: "GET"}}},
+		{"string CONTAINS", search.QueryNode{Type: "condition", Query: &search.Query{Field: &search.FieldDefinition{Name: "http.method", SearchScope: "attribute", AttributeScope: "span", Type: "string"}, FieldOperator: "CONTAINS", Value: "OS"}}},
+		{"string NOT CONTAINS", search.QueryNode{Type: "condition", Query: &search.Query{Field: &search.FieldDefinition{Name: "http.method", SearchScope: "attribute", AttributeScope: "span", Type: "string"}, FieldOperator: "NOT CONTAINS", Value: "GET"}}},
+		{"string IN", search.QueryNode{Type: "condition", Query: &search.Query{Field: &search.FieldDefinition{Name: "http.method", SearchScope: "attribute", AttributeScope: "span", Type: "string"}, FieldOperator: "IN", Value: `["GET","DELETE"]`}}},
+		{"string NOT IN", search.QueryNode{Type: "condition", Query: &search.Query{Field: &search.FieldDefinition{Name: "http.method", SearchScope: "attribute", AttributeScope: "span", Type: "string"}, FieldOperator: "NOT IN", Value: `["GET","DELETE"]`}}},
+		{"missing key", search.QueryNode{Type: "condition", Query: &search.Query{Field: &search.FieldDefinition{Name: "does.not.exist", SearchScope: "attribute", AttributeScope: "span", Type: "string"}, FieldOperator: "=", Value: "x"}}},
+		{"span IS NULL", search.QueryNode{Type: "condition", Query: &search.Query{Field: &search.FieldDefinition{Name: "http.method", SearchScope: "attribute", AttributeScope: "span", Type: "string"}, FieldOperator: "IS NULL", Value: ""}}},
+		{"span IS NOT NULL", search.QueryNode{Type: "condition", Query: &search.Query{Field: &search.FieldDefinition{Name: "http.method", SearchScope: "attribute", AttributeScope: "span", Type: "string"}, FieldOperator: "IS NOT NULL", Value: ""}}},
+		{"resource IS NULL", search.QueryNode{Type: "condition", Query: &search.Query{Field: &search.FieldDefinition{Name: "env", SearchScope: "attribute", AttributeScope: "resource", Type: "string"}, FieldOperator: "IS NULL", Value: ""}}},
+		{"resource IS NOT NULL", search.QueryNode{Type: "condition", Query: &search.Query{Field: &search.FieldDefinition{Name: "env", SearchScope: "attribute", AttributeScope: "resource", Type: "string"}, FieldOperator: "IS NOT NULL", Value: ""}}},
+		{"resource !=", search.QueryNode{Type: "condition", Query: &search.Query{Field: &search.FieldDefinition{Name: "env", SearchScope: "attribute", AttributeScope: "resource", Type: "string"}, FieldOperator: "!=", Value: "staging"}}},
+		{"int64 >", search.QueryNode{Type: "condition", Query: &search.Query{Field: &search.FieldDefinition{Name: "retry.count", SearchScope: "attribute", AttributeScope: "span", Type: "int64"}, FieldOperator: ">", Value: "5"}}},
+		{"double -0 equals 0", search.QueryNode{Type: "condition", Query: &search.Query{Field: &search.FieldDefinition{Name: "ratio", SearchScope: "attribute", AttributeScope: "span", Type: "float64"}, FieldOperator: "=", Value: "0"}}},
+		{"double NaN hex bits", search.QueryNode{Type: "condition", Query: &search.Query{Field: &search.FieldDefinition{Name: "weird", SearchScope: "attribute", AttributeScope: "span", Type: "float64"}, FieldOperator: "=", Value: "0x7ff8000000000000"}}},
+		{"double Inf hex bits", search.QueryNode{Type: "condition", Query: &search.Query{Field: &search.FieldDefinition{Name: "weird", SearchScope: "attribute", AttributeScope: "span", Type: "float64"}, FieldOperator: "=", Value: "0x7ff0000000000000"}}},
+		{"double <", search.QueryNode{Type: "condition", Query: &search.Query{Field: &search.FieldDefinition{Name: "ratio", SearchScope: "attribute", AttributeScope: "span", Type: "float64"}, FieldOperator: "<", Value: "1.0"}}},
+		{"double IN", search.QueryNode{Type: "condition", Query: &search.Query{Field: &search.FieldDefinition{Name: "ratio", SearchScope: "attribute", AttributeScope: "span", Type: "float64"}, FieldOperator: "IN", Value: `["0","1.5"]`}}},
+		{"untyped NOT CONTAINS on double", search.QueryNode{Type: "condition", Query: &search.Query{Field: &search.FieldDefinition{Owner: "span", Path: []any{"attributes", "ratio"}, Type: ""}, FieldOperator: "NOT CONTAINS", Value: "1.5"}}},
+		{"bool =", search.QueryNode{Type: "condition", Query: &search.Query{Field: &search.FieldDefinition{Name: "ok", SearchScope: "attribute", AttributeScope: "span", Type: "boolean"}, FieldOperator: "=", Value: "true"}}},
+		{"empty IS NOT NULL", search.QueryNode{Type: "condition", Query: &search.Query{Field: &search.FieldDefinition{Name: "empty.val", SearchScope: "attribute", AttributeScope: "span", Type: "empty"}, FieldOperator: "IS NOT NULL", Value: ""}}},
+		{"array CONTAINS", search.QueryNode{Type: "condition", Query: &search.Query{Field: &search.FieldDefinition{Owner: "span", Path: []any{"attributes", "tags"}, Type: "string[]"}, FieldOperator: "CONTAINS", Value: "canary"}}},
+		{"array NOT CONTAINS", search.QueryNode{Type: "condition", Query: &search.Query{Field: &search.FieldDefinition{Owner: "span", Path: []any{"attributes", "tags"}, Type: "string[]"}, FieldOperator: "NOT CONTAINS", Value: "canary"}}},
+		{"nested array index+map path", search.QueryNode{Type: "condition", Query: &search.Query{Field: &search.FieldDefinition{Owner: "span", Path: []any{"attributes", "nested", 0, "k"}, Type: "string"}, FieldOperator: "=", Value: "needle"}}},
+		{"untyped bool/str/map/double", search.QueryNode{Type: "condition", Query: &search.Query{Field: &search.FieldDefinition{Owner: "span", Path: []any{"attributes", "ok"}, Type: ""}, FieldOperator: "=", Value: "true"}}},
+		{"untyped CONTAINS on double", search.QueryNode{Type: "condition", Query: &search.Query{Field: &search.FieldDefinition{Owner: "span", Path: []any{"attributes", "ratio"}, Type: ""}, FieldOperator: "CONTAINS", Value: "1.5"}}},
+		{"untyped map !=", search.QueryNode{Type: "condition", Query: &search.Query{Field: &search.FieldDefinition{Owner: "span", Path: []any{"attributes", "meta"}, Type: ""}, FieldOperator: "!=", Value: "other"}}},
+		{"unscoped IS NULL false", search.QueryNode{Type: "condition", Query: &search.Query{Field: &search.FieldDefinition{Path: []any{"attributes", "env"}, Type: "string"}, FieldOperator: "IS NULL", Value: ""}}},
+		{"unscoped mixed =", search.QueryNode{Type: "condition", Query: &search.Query{Field: &search.FieldDefinition{Path: []any{"attributes", "ev.kind"}, Type: "string"}, FieldOperator: "=", Value: "timeout"}}},
+		{"scope int =", search.QueryNode{Type: "condition", Query: &search.Query{Field: &search.FieldDefinition{Owner: "scope", Path: []any{"attributes", "scope.ver"}, Type: "int64"}, FieldOperator: "=", Value: "2"}}},
+		{"serviceIdentity =", search.QueryNode{Type: "condition", Query: &search.Query{Field: &search.FieldDefinition{Name: "serviceIdentity", SearchScope: "field"}, FieldOperator: "=", Value: frontendProdRef}}},
+		{"serviceIdentity !=", search.QueryNode{Type: "condition", Query: &search.Query{Field: &search.FieldDefinition{Name: "serviceIdentity", SearchScope: "field"}, FieldOperator: "!=", Value: frontendStagingRef}}},
+		{"serviceIdentity REGEXP", search.QueryNode{Type: "condition", Query: &search.Query{Field: &search.FieldDefinition{Name: "serviceIdentity", SearchScope: "field"}, FieldOperator: "REGEXP", Value: frontendProdRef[:16] + ".*"}}},
+		{"serviceIdentity NOT REGEXP", search.QueryNode{Type: "condition", Query: &search.Query{Field: &search.FieldDefinition{Name: "serviceIdentity", SearchScope: "field"}, FieldOperator: "NOT REGEXP", Value: frontendStagingRef[:16] + ".*"}}},
+		{"serviceIdentity REGEXP partial", search.QueryNode{Type: "condition", Query: &search.Query{Field: &search.FieldDefinition{Name: "serviceIdentity", SearchScope: "field"}, FieldOperator: "REGEXP", Value: frontendProdRef[:16]}}},
+		{"serviceIdentity NOT REGEXP partial", search.QueryNode{Type: "condition", Query: &search.Query{Field: &search.FieldDefinition{Name: "serviceIdentity", SearchScope: "field"}, FieldOperator: "NOT REGEXP", Value: frontendProdRef[:16]}}},
+		{"resource.serviceIdentity REGEXP", search.QueryNode{Type: "condition", Query: &search.Query{Field: &search.FieldDefinition{Name: "resource.serviceIdentity", SearchScope: "field"}, FieldOperator: "REGEXP", Value: frontendProdRef[:16] + ".*"}}},
+		{"resource.serviceIdentity NOT REGEXP", search.QueryNode{Type: "condition", Query: &search.Query{Field: &search.FieldDefinition{Name: "resource.serviceIdentity", SearchScope: "field"}, FieldOperator: "NOT REGEXP", Value: frontendStagingRef[:16] + ".*"}}},
+		{"serviceIdentity IS NULL", search.QueryNode{Type: "condition", Query: &search.Query{Field: &search.FieldDefinition{Name: "serviceIdentity", SearchScope: "field"}, FieldOperator: "IS NULL", Value: ""}}},
+		{"serviceIdentity IS NOT NULL", search.QueryNode{Type: "condition", Query: &search.Query{Field: &search.FieldDefinition{Name: "serviceIdentity", SearchScope: "field"}, FieldOperator: "IS NOT NULL", Value: ""}}},
+	}
+
+	// Verify exact trace and span matches for serviceIdentity REGEXP / NOT REGEXP.
+	require.NoError(t, s.WithDBRead(func(db *sql.DB) error {
+		check := func(name string, op, pattern string, wantSpans []string) {
+			q := search.QueryNode{Type: "condition", Query: &search.Query{Field: &search.FieldDefinition{Name: name, SearchScope: "field"}, FieldOperator: op, Value: pattern}}
+			raw, err := spans.SearchTraceSummaries(ctx, db, store.BoundedTimeRange(0, 5000), &q)
+			require.NoError(t, err)
+			var summaries []struct {
+				MatchedSpans []struct {
+					SpanID string `json:"spanID"`
+				} `json:"matchedSpans"`
+			}
+			require.NoError(t, json.Unmarshal(raw, &summaries))
+			var got []string
+			for _, tr := range summaries {
+				for _, sp := range tr.MatchedSpans {
+					got = append(got, sp.SpanID)
+				}
+			}
+			require.ElementsMatch(t, wantSpans, got, "%s %s", name, op)
+		}
+		for _, fieldName := range []string{"serviceIdentity", "resource.serviceIdentity"} {
+			check(fieldName, "REGEXP", frontendProdRef[:16]+".*", []string{"0000000000000001"})
+			check(fieldName, "NOT REGEXP", frontendStagingRef[:16]+".*", []string{"0000000000000001", "0000000000000003", "0000000000000004"})
+			check(fieldName, "REGEXP", frontendProdRef[:16], nil)
+			check(fieldName, "NOT REGEXP", frontendProdRef[:16], []string{"0000000000000001", "0000000000000002", "0000000000000003", "0000000000000004"})
+		}
+		return nil
+	}))
+
+	for _, tc := range queries {
+		t.Run(tc.name, func(t *testing.T) {
+			require.NoError(t, s.WithDBRead(func(db *sql.DB) error {
+				sumRaw, err := spans.SearchTraceSummaries(ctx, db, store.BoundedTimeRange(0, 5000), &tc.query)
+				require.NoError(t, err)
+				var summaries []struct {
+					TraceID      string `json:"traceID"`
+					MatchedSpans []struct {
+						SpanID string `json:"spanID"`
+					} `json:"matchedSpans"`
+				}
+				require.NoError(t, json.Unmarshal(sumRaw, &summaries))
+				summarySpans := map[string][]string{}
+				for _, trSummary := range summaries {
+					for _, sp := range trSummary.MatchedSpans {
+						summarySpans[trSummary.TraceID] = append(summarySpans[trSummary.TraceID], sp.SpanID)
+					}
+				}
+
+				for _, traceID := range []string{richTraceID, otherTraceID} {
+					viewRaw, err := spans.GetTraceView(ctx, db, traceID, &tc.query)
+					require.NoError(t, err)
+					var view struct {
+						Spans []struct {
+							Matched  bool `json:"matched"`
+							SpanData struct {
+								SpanID string `json:"spanID"`
+							} `json:"spanData"`
+						} `json:"spans"`
+					}
+					require.NoError(t, json.Unmarshal(viewRaw, &view))
+					var nativeIDs []string
+					for _, sp := range view.Spans {
+						if sp.Matched {
+							nativeIDs = append(nativeIDs, sp.SpanData.SpanID)
+						}
+					}
+					require.ElementsMatch(t, nativeIDs, summarySpans[traceID], "trace %s mismatch", traceID)
+				}
+				return nil
+			}))
+		})
+	}
+}
+
+func TestSpanAttributesCombinedWithEventAndUnicodeSearch(t *testing.T) {
+	t.Parallel()
+	s, ctx := storetest.New(t)
+	tr := ptrace.NewTraces()
+	rs := tr.ResourceSpans().AppendEmpty()
+	rs.Resource().Attributes().PutStr("service.name", "api")
+	ss := rs.ScopeSpans().AppendEmpty()
+
+	spMatch := ss.Spans().AppendEmpty()
+	spMatch.SetTraceID(pcommon.TraceID([16]byte{0x11, 1}))
+	spMatch.SetSpanID(pcommon.SpanID([8]byte{0, 0, 0, 0, 0, 0, 0, 1}))
+	spMatch.SetName("span-match")
+	spMatch.SetStartTimestamp(1000)
+	spMatch.SetEndTimestamp(2000)
+	spMatch.Attributes().PutStr("http.method", "GET")
+	spMatch.Attributes().PutStr("locale.note", "CAFÉ spécial")
+	spMatch.Events().AppendEmpty().SetName("exception")
+
+	spMissMethod := ss.Spans().AppendEmpty()
+	spMissMethod.SetTraceID(pcommon.TraceID([16]byte{0x22, 2}))
+	spMissMethod.SetSpanID(pcommon.SpanID([8]byte{0, 0, 0, 0, 0, 0, 0, 2}))
+	spMissMethod.SetName("span-post-exception")
+	spMissMethod.SetStartTimestamp(1000)
+	spMissMethod.SetEndTimestamp(2000)
+	spMissMethod.Attributes().PutStr("http.method", "POST")
+	spMissMethod.Events().AppendEmpty().SetName("exception")
+
+	spMissEvent := ss.Spans().AppendEmpty()
+	spMissEvent.SetTraceID(pcommon.TraceID([16]byte{0x33, 3}))
+	spMissEvent.SetSpanID(pcommon.SpanID([8]byte{0, 0, 0, 0, 0, 0, 0, 3}))
+	spMissEvent.SetName("span-get-ok")
+	spMissEvent.SetStartTimestamp(1000)
+	spMissEvent.SetEndTimestamp(2000)
+	spMissEvent.Attributes().PutStr("http.method", "GET")
+	spMissEvent.Events().AppendEmpty().SetName("ok")
+
+	require.NoError(t, s.WithConn(func(c driver.Conn) error { return spans.Ingest(ctx, c, tr) }))
+
+	combined := search.QueryNode{
+		Type: "group",
+		Group: &search.QueryGroup{
+			LogicalOperator: "AND",
+			Children: []search.QueryNode{
+				{Type: "condition", Query: &search.Query{
+					Field:         &search.FieldDefinition{Name: "http.method", SearchScope: "attribute", AttributeScope: "span", Type: "string"},
+					FieldOperator: "=",
+					Value:         "GET",
+				}},
+				{Type: "condition", Query: &search.Query{
+					Field:         &search.FieldDefinition{Name: "event.name", SearchScope: "field", Type: "string"},
+					FieldOperator: "=",
+					Value:         "exception",
+				}},
+			},
+		},
+	}
+
+	require.NoError(t, s.WithDBRead(func(db *sql.DB) error {
+		raw, err := spans.SearchTraceSummaries(ctx, db, store.BoundedTimeRange(0, 5000), &combined)
+		require.NoError(t, err)
+		var out []struct {
+			TraceID string `json:"traceID"`
+		}
+		require.NoError(t, json.Unmarshal(raw, &out))
+		require.Len(t, out, 1)
+		require.Equal(t, "11010000000000000000000000000000", out[0].TraceID)
+
+		cafeQuery := search.QueryNode{Type: "text", Query: &search.Query{FieldOperator: "CONTAINS", Value: "CAFÉ"}}
+		cafeRaw, err := spans.SearchTraceSummaries(ctx, db, store.BoundedTimeRange(0, 5000), &cafeQuery)
+		require.NoError(t, err)
+		out = nil
+		require.NoError(t, json.Unmarshal(cafeRaw, &out))
+		require.Len(t, out, 1)
+		require.Equal(t, "11010000000000000000000000000000", out[0].TraceID)
+
+		// Empty field name must fail cleanly with ErrInvalidTraceQuery instead of generating invalid SQL.
+		emptyField := search.QueryNode{Type: "condition", Query: &search.Query{
+			Field:         &search.FieldDefinition{Name: "", SearchScope: "field", Type: "string"},
+			FieldOperator: "=",
+			Value:         "x",
+		}}
+		_, err = spans.SearchTraceSummaries(ctx, db, store.BoundedTimeRange(0, 5000), &emptyField)
+		require.ErrorIs(t, err, spans.ErrInvalidTraceQuery)
+
+		// Invalid regular expression must fail cleanly with search.ErrInvalidQuery.
+		badRegex := search.QueryNode{Type: "condition", Query: &search.Query{
+			Field:         &search.FieldDefinition{Name: "name", SearchScope: "field", Type: "string"},
+			FieldOperator: "REGEXP",
+			Value:         "[unclosed",
+		}}
+		_, err = spans.SearchTraceSummaries(ctx, db, store.BoundedTimeRange(0, 5000), &badRegex)
+		require.ErrorIs(t, err, search.ErrInvalidQuery)
+
+		// LIKE metacharacters in CONTAINS must match literally rather than acting as wildcards.
+		pctMiss := search.QueryNode{Type: "condition", Query: &search.Query{
+			Field:         &search.FieldDefinition{Name: "name", SearchScope: "field", Type: "string"},
+			FieldOperator: "CONTAINS",
+			Value:         "span%match",
+		}}
+		pctRaw, err := spans.SearchTraceSummaries(ctx, db, store.BoundedTimeRange(0, 5000), &pctMiss)
+		require.NoError(t, err)
+		require.JSONEq(t, "[]", string(pctRaw))
+		return nil
+	}))
+}
+
+func TestSpanAndMultiWordNotContainsExecution(t *testing.T) {
+	t.Parallel()
+	s, ctx := storetest.New(t)
+	tr := ptrace.NewTraces()
+	rs := tr.ResourceSpans().AppendEmpty()
+	rs.Resource().Attributes().PutStr("service.name", "api")
+	ss := rs.ScopeSpans().AppendEmpty()
+
+	spBoth := ss.Spans().AppendEmpty()
+	spBoth.SetTraceID(pcommon.TraceID([16]byte{0x44, 1}))
+	spBoth.SetSpanID(pcommon.SpanID([8]byte{0, 0, 0, 0, 0, 0, 0, 1}))
+	spBoth.SetName("span-has-both")
+	spBoth.Status().SetCode(ptrace.StatusCodeOk)
+	spBoth.SetStartTimestamp(1000)
+	spBoth.SetEndTimestamp(2000)
+	spBoth.Attributes().PutStr("note", "alpha and beta together")
+
+	spAlphaOnly := ss.Spans().AppendEmpty()
+	spAlphaOnly.SetTraceID(pcommon.TraceID([16]byte{0x55, 2}))
+	spAlphaOnly.SetSpanID(pcommon.SpanID([8]byte{0, 0, 0, 0, 0, 0, 0, 2}))
+	spAlphaOnly.SetName("span-alpha-only")
+	spAlphaOnly.Status().SetCode(ptrace.StatusCodeOk)
+	spAlphaOnly.SetStartTimestamp(1000)
+	spAlphaOnly.SetEndTimestamp(2000)
+	spAlphaOnly.Attributes().PutStr("note", "only alpha present")
+
+	require.NoError(t, s.WithConn(func(c driver.Conn) error { return spans.Ingest(ctx, c, tr) }))
+
+	q := search.QueryNode{
+		Type: "group",
+		Group: &search.QueryGroup{
+			LogicalOperator: "AND",
+			Children: []search.QueryNode{
+				{
+					Type: "condition",
+					Query: &search.Query{
+						Field:         &search.FieldDefinition{Name: "statusCode", SearchScope: "field", Type: "string"},
+						FieldOperator: "=",
+						Value:         "Ok",
+					},
+				},
+				{Type: "text", Query: &search.Query{FieldOperator: "NOT CONTAINS", Value: "alpha beta"}},
+			},
+		},
+	}
+
+	require.NoError(t, s.WithDBRead(func(db *sql.DB) error {
+		raw, err := spans.SearchTraceSummaries(ctx, db, store.BoundedTimeRange(0, 5000), &q)
+		require.NoError(t, err)
+		var out []struct {
+			TraceID string `json:"traceID"`
+		}
+		require.NoError(t, json.Unmarshal(raw, &out))
+		require.Len(t, out, 1)
+		require.Equal(t, "55020000000000000000000000000000", out[0].TraceID)
+		return nil
+	}))
+}
+
 func TestSearchTracesHardeningLikeRegexpBooleanAndTimestampNegativeZero(t *testing.T) {
 	t.Parallel()
 	s, ctx := storetest.New(t)

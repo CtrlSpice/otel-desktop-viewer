@@ -1073,7 +1073,7 @@ describe('WaterfallView column separators', () => {
   it('nudges through the shared cascade and persists each keyboard change', async () => {
     localStorage.setItem(
       'waterfall-column-widths',
-      JSON.stringify({ span: 200, [SERVICE_COLUMN_ID]: 100, timeline: 500 })
+      JSON.stringify({ span: 300, [SERVICE_COLUMN_ID]: 100, timeline: 400 })
     )
     renderTree()
     await tick()
@@ -1102,8 +1102,8 @@ describe('WaterfallView column separators', () => {
   })
 
   it.each([
-    { span: 200, service: 200, timeline: 400 },
-    { span: 200, service: 300, [SERVICE_COLUMN_ID]: 200, timeline: 400 },
+    { span: 240, service: 200, timeline: 360 },
+    { span: 240, service: 300, [SERVICE_COLUMN_ID]: 200, timeline: 360 },
   ])(
     'preserves upgraded service widths without overriding newer widths: %j',
     async stored => {
@@ -1112,14 +1112,14 @@ describe('WaterfallView column separators', () => {
       renderTree()
       await tick()
 
-      expect(Number.parseFloat(separators()[0]!.style.left)).toBe(200)
-      expect(Number.parseFloat(separators()[1]!.style.left)).toBe(400)
+      expect(Number.parseFloat(separators()[0]!.style.left)).toBe(240)
+      expect(Number.parseFloat(separators()[1]!.style.left)).toBe(440)
       press(separators()[0]!, 'ArrowRight')
       await tick()
       expect(readPersistedColumnWidths()).toEqual({
-        span: 216,
+        span: 256,
         [SERVICE_COLUMN_ID]: 184,
-        timeline: 400,
+        timeline: 360,
       })
     }
   )
@@ -1173,8 +1173,8 @@ describe('WaterfallView column separators', () => {
     expect(() => renderTree()).not.toThrow()
     await tick()
 
-    expect(Number.parseFloat(separators()[0]!.style.left)).toBe(140)
-    expect(Number.parseFloat(separators()[1]!.style.left)).toBe(240)
+    expect(Number.parseFloat(separators()[0]!.style.left)).toBe(228)
+    expect(Number.parseFloat(separators()[1]!.style.left)).toBe(328)
   })
 
   it('rejects extreme finite widths before layout arithmetic overflows', async () => {

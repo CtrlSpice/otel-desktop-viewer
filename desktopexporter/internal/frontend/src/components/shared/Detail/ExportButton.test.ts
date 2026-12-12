@@ -18,6 +18,16 @@ describe('ExportButton', () => {
     expect(button.textContent?.trim()).toBe('')
     expect(button.querySelector('svg')).not.toBeNull()
   })
+  it('supports configurable tooltip placement for right-edge detail actions', () => {
+    render(ExportButton, {
+      signal: 'log',
+      id: 'log-id',
+      tooltipPlacement: 'left',
+    })
+    const button = screen.getByRole('button', { name: 'Download log' })
+    expect(button).toHaveClass('tooltip-left')
+  })
+
   it('does not export without a selected identifier', async () => {
     render(ExportButton, { signal: 'trace', id: '' })
     const trigger = screen.getByRole('button', { name: 'Download trace' })

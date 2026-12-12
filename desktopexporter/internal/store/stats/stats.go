@@ -59,7 +59,7 @@ func GetStats(ctx context.Context, db *sql.DB, sizeBytes int64, maxSizeBytes int
 				-- (source recency), not collector wall-clock arrival.
 				-- Mirrors traces/logs which also use source timestamps.
 				'lastReceived',   cast(max(timestamp) as varchar)
-			) from metric_points),
+			) from metric_points),` + evalsStatsSQLFragment() + `
 			-- Telemetry the store would not write. Empty in the ordinary case,
 			-- so the home page shows the section only when there is something
 			-- to say. Ordered by recency.

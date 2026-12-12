@@ -704,6 +704,13 @@ func TestDetailCommandRequestsValidationAndMissingRecords(t *testing.T) {
 		{ref, "--series", ref, "--start", "1969-12-31T23:59:59Z"},
 		{ref, "--series", ref, "--end", "2554-07-21T23:34:33.709551616Z"},
 		{ref, "--series", ref, "--start", "2026-10-07T09:00:00Z", "--end", "2026-10-07T08:00:00Z"},
+		{ref, "--view", "--aggregate"},
+		{ref, "--quantiles", "0.5"},
+		{ref, "--buckets", "5"},
+		{ref, "--view", "--buckets", "-1"},
+		{ref, "--view", "--quantiles", "1.5"},
+		{ref, "--view", "--quantiles", "nan"},
+		{ref, "--view", "--quantiles", "0.5,"},
 	} {
 		_, _, err := execCLI(t, cliOptions{client: client}, append([]string{"metric"}, args...)...)
 		require.Error(t, err, "%v", args)
@@ -765,4 +772,100 @@ func addDetailAlias(t *testing.T, raw json.RawMessage, path []string, key string
 	encoded, err := json.Marshal(object)
 	require.NoError(t, err)
 	return encoded
+}
+
+func TestMetricViewFlagsThroughProductionServer(t *testing.T) {
+	t.Parallel()
+	endpoint, _, _, metricsExporter := startAttributeIntegration(t)
+	ctx := context.Background()
+
+	seenMetrics := rowIDSet(queryAllRows(t, endpoint, "select id::varchar from metrics"), 0)
+	data := pmetric.NewMetrics()
+	rm := data.ResourceMetrics().AppendEmpty()
+	rm.Resource().Attributes().PutStr("service.name", "cli-view-svc")
+	sm := rm.ScopeMetrics().AppendEmpty()
+
+	// Cumulative counter over two 10s intervals (10 -> 30 -> 60).
+	sumMetric := sm.Metrics().AppendEmpty()
+	sumMetric.SetName("cli.requests.total")
+	sumMetric.SetUnit("1")
+	sum := sumMetric.SetEmptySum()
+	sum.SetIsMonotonic(true)
+	sum.SetAggregationTemporality(pmetric.AggregationTemporalityCumulative)
+	const baseNs = uint64(1790000000_000000000)
+	for i, val := range []int64{10, 30, 60} {
+		dp := sum.DataPoints().AppendEmpty()
+		dp.SetStartTimestamp(pcommon.Timestamp(baseNs))
+		dp.SetTimestamp(pcommon.Timestamp(baseNs + uint64(i)*10_000_000_000))
+		dp.SetIntValue(val)
+		dp.Attributes().PutStr("route", "/orders")
+	}
+
+	// Delta explicit histogram across [0.1, 0.5, 1.0].
+	histMetric := sm.Metrics().AppendEmpty()
+	histMetric.SetName("cli.request.duration")
+	histMetric.SetUnit("s")
+	hist := histMetric.SetEmptyHistogram()
+	hist.SetAggregationTemporality(pmetric.AggregationTemporalityDelta)
+	dp := hist.DataPoints().AppendEmpty()
+	dp.SetStartTimestamp(pcommon.Timestamp(baseNs))
+	dp.SetTimestamp(pcommon.Timestamp(baseNs + 10_000_000_000))
+	dp.SetCount(10)
+	dp.SetSum(3.5)
+	dp.SetMin(0.05)
+	dp.SetMax(0.95)
+	dp.ExplicitBounds().FromRaw([]float64{0.1, 0.5, 1.0})
+	dp.BucketCounts().FromRaw([]uint64{2, 6, 2, 0})
+
+	require.NoError(t, metricsExporter.ConsumeMetrics(ctx, data))
+	refs := filterNewRows(queryAllRows(t, endpoint, "select id::varchar, name from metrics order by name"), 0, seenMetrics)
+	require.Len(t, refs, 2)
+	refByName := map[string]string{
+		refs[0][1].(string): refs[0][0].(string),
+		refs[1][1].(string): refs[1][0].(string),
+	}
+
+	sumRef := refByName["cli.requests.total"]
+	histRef := refByName["cli.request.duration"]
+
+	// --view on scalar counter returns stats, rateStats, views, and scalarAggregate.
+	viewJSON, err := runCLI(t, "metric", sumRef, "--view", "--buckets", "2", "--start", "2026-09-21T14:13:20Z", "--end", "2026-09-21T14:13:45Z", "--endpoint", endpoint, "--json")
+	require.NoError(t, err)
+	var sumView map[string]any
+	require.NoError(t, json.Unmarshal([]byte(viewJSON), &sumView))
+	assert.Equal(t, "cli.requests.total", sumView["name"])
+	tsList := sumView["timeseries"].([]any)
+	require.Len(t, tsList, 1)
+	seriesObj := tsList[0].(map[string]any)
+	assert.NotNil(t, seriesObj["stats"])
+	assert.NotNil(t, seriesObj["rateStats"])
+
+	viewTable, err := runCLI(t, "metric", sumRef, "--view", "--endpoint", endpoint)
+	require.NoError(t, err)
+	assert.Contains(t, viewTable, "SERIES (1)")
+	assert.Contains(t, viewTable, "rateAvg")
+	assert.Contains(t, viewTable, "SCALAR AGGREGATE")
+
+	// --aggregate --quantiles on histogram computes interpolated quantiles without raw series metadata.
+	aggJSON, err := runCLI(t, "metric", histRef, "--aggregate", "--quantiles", "0.5,0.9", "--endpoint", endpoint, "--json")
+	require.NoError(t, err)
+	var aggDoc map[string]any
+	require.NoError(t, json.Unmarshal([]byte(aggJSON), &aggDoc))
+	assert.NotContains(t, aggDoc, "timeseries")
+	aggBuckets := aggDoc["aggregate"].([]any)
+	require.Len(t, aggBuckets, 1)
+	quantiles := aggBuckets[0].(map[string]any)["quantiles"].(map[string]any)
+	assert.InDelta(t, 0.3, quantiles["0.5"].(float64), 0.05)
+	assert.InDelta(t, 0.75, quantiles["0.9"].(float64), 0.05)
+
+	aggTable, err := runCLI(t, "metric", histRef, "--aggregate", "--quantiles", "0.5,0.9", "--endpoint", endpoint)
+	require.NoError(t, err)
+	assert.Contains(t, aggTable, "HISTOGRAM AGGREGATE")
+	assert.Contains(t, aggTable, "0.5")
+	assert.Contains(t, aggTable, "0.9")
+
+	viewHistTable, err := runCLI(t, "metric", histRef, "--view", "--quantiles", "0.5,0.9", "--endpoint", endpoint)
+	require.NoError(t, err)
+	assert.Contains(t, viewHistTable, "SERIES BUCKETS")
+	assert.Contains(t, viewHistTable, "HISTOGRAM AGGREGATE")
 }

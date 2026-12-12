@@ -1,0 +1,3247 @@
+// @vitest-environment jsdom
+import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { fireEvent, screen, waitFor, within } from '@testing-library/svelte'
+import EvalDetails from './EvalDetails.svelte'
+import EvalStepsBubble from './EvalStepsBubble.svelte'
+import StepsBarcode from '../StepsBarcode.svelte'
+import StepTraceLink from '../StepTraceLink.svelte'
+import { clearEvalTelemetryCache } from '../eval-telemetry-links'
+import {
+  areAttributeValuesEqual,
+  atomicTraceRef,
+  buildEvalDetailGraders,
+  buildEvalStoredMetadataAttributes,
+  resolveEvalSelection,
+  resolveEvalSelectionTraceRef,
+  serializeEvalSelectionJSON,
+} from './eval-details'
+import { renderWithContexts, setTestUrl } from '@/test/render-helpers'
+import type { LogSummary, SpanTiming, TraceSummary } from '@/types/api-types'
+import type { EvalRunDetail } from '@/types/eval-types'
+
+const {
+  copyText,
+  getTraceSummary,
+  getSpanTimings,
+  getTraceLogSummaries,
+  getSpanLogs,
+} = vi.hoisted(() => ({
+  copyText: vi.fn(),
+  getTraceSummary: vi.fn(),
+  getSpanTimings: vi.fn(),
+  getTraceLogSummaries: vi.fn(),
+  getSpanLogs: vi.fn(),
+}))
+
+vi.mock('@/utils/clipboard', () => ({
+  copyText,
+}))
+
+vi.mock('@/services/telemetry-service', async importOriginal => {
+  const actual =
+    await importOriginal<typeof import('@/services/telemetry-service')>()
+  return {
+    ...actual,
+    telemetryAPI: {
+      ...actual.telemetryAPI,
+      getTraceSummary,
+      getSpanTimings,
+      getTraceLogSummaries,
+      getSpanLogs,
+    },
+  }
+})
+
+const defaultTraceSummary: TraceSummary = {
+  traceID: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+  hasRootSpan: true,
+  rootSpan: { name: 'POST /checkout', serviceName: 'checkout-api' },
+  startTime: 1_700_000_000_000_000_000n,
+  durationNs: 250_000_000n,
+  spanCount: 4,
+  errorCount: 0,
+}
+
+const defaultSpanTiming: SpanTiming = {
+  traceID: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+  spanID: '1111111111111111',
+  name: 'tool.kubectl_logs',
+  serviceName: 'checkout-api',
+  startTime: 1_700_000_000_000_000_000n,
+  endTime: 1_700_000_000_120_000_000n,
+  statusCodeValue: 1,
+}
+
+function makeDetailRun(): EvalRunDetail {
+  return {
+    id: 'run-1',
+    dataset: 'orca-bench-rca',
+    name: 'gpt-5 + desktop-viewer',
+    source: 'harbor',
+    sourceEvalID: 'hb-1',
+    model: 'gpt-5',
+    agent: 'codex-cli',
+    promptVariant: null,
+    observedTimestamp: 1_700_000_200_000_000_000n,
+    startTime: 1_700_000_100_000_000_000n,
+    endTime: 1_700_000_298_000_000_000n,
+    duration: 198_000_000_000n,
+    inputTokens: 80_000n,
+    outputTokens: 27_900n,
+    totalTokens: 107_900n,
+    cost: 0.58,
+    costCurrency: 'USD',
+    summaryGrades: [],
+    caseCount: 2,
+    resultCount: 2,
+    repeatCount: null,
+    passedCount: 1,
+    failedCount: 0,
+    hasPassRule: true,
+    hasError: false,
+    toolCallCount: 3,
+    hasToolError: true,
+    primaryMetric: { name: 'reward', meanScore: 0.75 },
+    traceID: null,
+    spanID: null,
+    config: null,
+    metadata: null,
+    graders: ['reward', 'evidence'],
+    comparableRunIDs: [],
+    cases: [
+      {
+        id: 'case-1',
+        sourceCaseID: 'checkout-500',
+        ordinal: 0,
+        name: 'checkout-500-spike',
+        input: { kind: 'string', value: 'Investigate checkout 500s' },
+        target: {
+          kind: 'string',
+          value: 'checkout-api connection pool exhaustion',
+        },
+        metadata: null,
+        hasError: false,
+        toolCallCount: 2,
+        hasToolError: false,
+        results: [
+          {
+            id: 'res-1',
+            caseID: 'case-1',
+            sourceResultID: null,
+            repeatIndex: null,
+            ordinal: 0,
+            status: 'completed',
+            errorMessage: null,
+            hasError: false,
+            output: {
+              kind: 'string',
+              value: '{"cause":"pool_exhaustion","service":"checkout-api"}',
+            },
+            observedTimestamp: 1_700_000_110_000_000_000n,
+            startTime: null,
+            endTime: null,
+            duration: 48_000_000_000n,
+            inputTokens: 16_000n,
+            outputTokens: 5_400n,
+            totalTokens: 21_400n,
+            cost: 0.12,
+            costCurrency: 'USD',
+            traceID: null,
+            spanID: null,
+            extras: null,
+            toolCallCount: 2,
+            hasToolError: false,
+            grades: [
+              {
+                id: 'g-1',
+                sourceGradeID: null,
+                name: 'reward',
+                rawName: null,
+                grader: null,
+                passed: true,
+                score: 1,
+                explanation: 'Correctly diagnosed connection pool exhaustion.',
+                traceID: null,
+                spanID: null,
+                observedTimestamp: null,
+                extras: null,
+              },
+              {
+                id: 'g-2',
+                sourceGradeID: null,
+                name: 'evidence',
+                rawName: null,
+                grader: null,
+                passed: null,
+                score: 0.5,
+                explanation: 'Cited partial trace spans.',
+                traceID: null,
+                spanID: null,
+                observedTimestamp: null,
+                extras: null,
+              },
+            ],
+            steps: [
+              {
+                id: 'st-model',
+                sourceStepID: null,
+                ordinal: 0,
+                kind: 'model',
+                name: 'gpt-5',
+                status: 'ok',
+                errorMessage: null,
+                hasError: false,
+                input: { kind: 'string', value: 'Inspect checkout traces' },
+                output: { kind: 'string', value: 'Calling search_traces' },
+                observedTimestamp: null,
+                startTime: null,
+                endTime: null,
+                duration: 14_000_000_000n,
+                inputTokens: 5_000n,
+                outputTokens: 1_800n,
+                totalTokens: 6_800n,
+                cost: 0.04,
+                costCurrency: 'USD',
+                traceID: null,
+                spanID: null,
+                extras: null,
+              },
+              {
+                id: 'st-tool',
+                sourceStepID: null,
+                ordinal: 1,
+                kind: 'tool',
+                name: 'kubectl_logs',
+                status: 'error',
+                errorMessage: 'pod log stream timed out',
+                hasError: true,
+                input: {
+                  kind: 'map',
+                  value: [
+                    {
+                      key: 'pod',
+                      value: { kind: 'string', value: 'checkout-7d9b' },
+                    },
+                  ],
+                },
+                output: { kind: 'string', value: 'exit code 1' },
+                observedTimestamp: null,
+                startTime: null,
+                endTime: null,
+                duration: 3_000_000_000n,
+                inputTokens: null,
+                outputTokens: null,
+                totalTokens: null,
+                cost: null,
+                costCurrency: null,
+                traceID: null,
+                spanID: null,
+                extras: null,
+              },
+            ],
+          },
+        ],
+      },
+      {
+        id: 'case-2',
+        sourceCaseID: 'dns-timeout',
+        ordinal: 1,
+        name: 'coredns-upstream-drop',
+        input: { kind: 'string', value: 'Investigate CoreDNS' },
+        target: null,
+        metadata: null,
+        hasError: false,
+        toolCallCount: 1,
+        hasToolError: false,
+        results: [
+          {
+            id: 'res-2',
+            caseID: 'case-2',
+            sourceResultID: null,
+            repeatIndex: null,
+            ordinal: 0,
+            status: 'completed',
+            errorMessage: null,
+            hasError: false,
+            output: { kind: 'string', value: 'Upstream DNS packet loss' },
+            observedTimestamp: null,
+            startTime: null,
+            endTime: null,
+            duration: 10_000_000_000n,
+            inputTokens: 4_000n,
+            outputTokens: 1_000n,
+            totalTokens: 5_000n,
+            cost: 0.03,
+            costCurrency: 'USD',
+            traceID: null,
+            spanID: null,
+            extras: null,
+            toolCallCount: 1,
+            hasToolError: false,
+            grades: [
+              {
+                id: 'g-3',
+                sourceGradeID: null,
+                name: 'reward',
+                rawName: null,
+                grader: null,
+                passed: null,
+                score: 0.5,
+                explanation: null,
+                traceID: null,
+                spanID: null,
+                observedTimestamp: null,
+                extras: null,
+              },
+            ],
+            steps: [],
+          },
+        ],
+      },
+    ],
+  }
+}
+
+beforeEach(() => {
+  clearEvalTelemetryCache()
+  copyText.mockReset()
+  copyText.mockResolvedValue(undefined)
+  getTraceSummary.mockReset().mockResolvedValue(defaultTraceSummary)
+  getSpanTimings.mockReset().mockResolvedValue([defaultSpanTiming])
+  getTraceLogSummaries.mockReset().mockResolvedValue([])
+  getSpanLogs.mockReset().mockResolvedValue([])
+})
+
+describe('eval-details pure helpers', () => {
+  it('resolves case, repeat, and step selections and marks warning dot when passed is null on a pass/fail grader', () => {
+    const run = makeDetailRun()
+
+    const case2Sel = resolveEvalSelection(run, 'case:case-2')
+    expect(case2Sel?.kind).toBe('case')
+    if (case2Sel?.kind !== 'case') throw new Error('expected case selection')
+    const graders = buildEvalDetailGraders(case2Sel)
+    expect(graders).toHaveLength(1)
+    expect(graders[0]).toMatchObject({
+      name: 'reward',
+      dot: 'warn',
+      scoreText: '0.50',
+      verdictText: '',
+    })
+
+    const stepSel = resolveEvalSelection(run, 'case:case-1:step:st-model')
+    expect(stepSel?.kind).toBe('step')
+    if (!stepSel) throw new Error('expected step selection')
+    // Stored metadata/extras only: returns [] when case.metadata and step.extras are null.
+    expect(buildEvalStoredMetadataAttributes(stepSel)).toEqual([])
+
+    const case1Sel = resolveEvalSelection(run, 'case:case-1')
+    expect(case1Sel?.kind).toBe('case')
+    if (!case1Sel) throw new Error('expected case selection')
+    expect(buildEvalStoredMetadataAttributes(case1Sel)).toEqual([])
+
+    const withMetaRun: EvalRunDetail = {
+      ...run,
+      cases: [
+        {
+          ...run.cases[0]!,
+          metadata: {
+            kind: 'map',
+            value: [
+              {
+                key: 'service',
+                value: { kind: 'string', value: 'checkout-api' },
+              },
+              { key: 'region', value: { kind: 'string', value: 'west' } },
+              { key: 'ignored_empty', value: { kind: 'empty', value: null } },
+            ],
+          },
+          results: [
+            {
+              ...run.cases[0]!.results[0]!,
+              extras: {
+                kind: 'map',
+                value: [
+                  { key: 'region', value: { kind: 'string', value: 'east' } },
+                  {
+                    key: 'sandbox',
+                    value: { kind: 'string', value: 'harbor-k8s' },
+                  },
+                ],
+              },
+              steps: run.cases[0]!.results[0]!.steps.map((st, idx) =>
+                idx === 0
+                  ? {
+                      ...st,
+                      extras: {
+                        kind: 'map',
+                        value: [
+                          {
+                            key: 'region',
+                            value: { kind: 'string', value: 'step-zone' },
+                          },
+                          {
+                            key: 'provider',
+                            value: { kind: 'string', value: 'openai' },
+                          },
+                        ],
+                      },
+                    }
+                  : st
+              ),
+            },
+          ],
+        },
+        run.cases[1]!,
+      ],
+    }
+
+    const metaCaseSel = resolveEvalSelection(withMetaRun, 'case:case-1')!
+    expect(buildEvalStoredMetadataAttributes(metaCaseSel)).toEqual([
+      {
+        id: 'case:meta:0:service',
+        key: 'service',
+        value: { kind: 'string', value: 'checkout-api' },
+      },
+      {
+        id: 'case:meta:1:region',
+        key: 'region',
+        value: { kind: 'string', value: 'west' },
+      },
+      {
+        id: 'result:res-1:extras:0:region',
+        key: 'region',
+        value: { kind: 'string', value: 'east' },
+        origin: 'extras',
+      },
+      {
+        id: 'result:res-1:extras:1:sandbox',
+        key: 'sandbox',
+        value: { kind: 'string', value: 'harbor-k8s' },
+        origin: undefined,
+      },
+    ])
+
+    const metaStepSel = resolveEvalSelection(
+      withMetaRun,
+      'case:case-1:step:st-model'
+    )!
+    expect(buildEvalStoredMetadataAttributes(metaStepSel)).toEqual([
+      {
+        id: 'case:meta:0:service',
+        key: 'service',
+        value: { kind: 'string', value: 'checkout-api' },
+      },
+      {
+        id: 'case:meta:1:region',
+        key: 'region',
+        value: { kind: 'string', value: 'west' },
+      },
+      {
+        id: 'step:extras:0:region',
+        key: 'region',
+        value: { kind: 'string', value: 'step-zone' },
+        origin: 'step',
+      },
+      {
+        id: 'step:extras:1:provider',
+        key: 'provider',
+        value: { kind: 'string', value: 'openai' },
+        origin: undefined,
+      },
+    ])
+
+    expect(
+      areAttributeValuesEqual(
+        { kind: 'int64', value: 42n },
+        { kind: 'int64', value: 42n }
+      )
+    ).toBe(true)
+    expect(
+      areAttributeValuesEqual(
+        { kind: 'double', value: 1.5 },
+        { kind: 'int64', value: 1n }
+      )
+    ).toBe(false)
+  })
+
+  it('collapses identical multi-repeat extras, keeps differing repeat qualifiers, and skips (Fail) on score-only errored cases', () => {
+    const base = makeDetailRun()
+    const harborRun: EvalRunDetail = {
+      ...base,
+      name: '2026-05-05__04-10-26',
+      model: 'anthropic-claude-4.6-sonnet',
+      hasPassRule: false,
+      graders: ['rca_accuracy'],
+      primaryMetric: { name: 'rca_accuracy', meanScore: 1 },
+      cases: [
+        {
+          ...base.cases[0],
+          metadata: { kind: 'string', value: 'case-primitive-meta' },
+          hasError: true,
+          results: [
+            {
+              ...base.cases[0].results[0],
+              id: 'rep-1',
+              repeatIndex: 0,
+              status: 'error',
+              errorMessage: 'AgentTimeoutError',
+              hasError: true,
+              extras: {
+                kind: 'map',
+                value: [
+                  {
+                    key: 'cluster',
+                    value: { kind: 'string', value: 'prod-1' },
+                  },
+                  {
+                    key: 'worker',
+                    value: { kind: 'string', value: 'node-a' },
+                  },
+                ],
+              },
+              grades: [
+                {
+                  ...base.cases[0].results[0].grades[0],
+                  name: 'rca_accuracy',
+                  score: 1,
+                  passed: null,
+                  explanation: 'Identified root cause prior to timeout.',
+                },
+              ],
+            },
+            {
+              ...base.cases[0].results[0],
+              id: 'rep-2',
+              repeatIndex: 1,
+              status: 'completed',
+              errorMessage: null,
+              hasError: false,
+              extras: {
+                kind: 'map',
+                value: [
+                  {
+                    key: 'cluster',
+                    value: { kind: 'string', value: 'prod-1' },
+                  },
+                  {
+                    key: 'worker',
+                    value: { kind: 'string', value: 'node-b' },
+                  },
+                ],
+              },
+            },
+          ],
+        },
+      ],
+    }
+
+    const sel = resolveEvalSelection(harborRun, 'case:case-1')
+    expect(sel?.kind).toBe('case')
+    if (sel?.kind !== 'case') throw new Error('expected case selection')
+
+    expect(buildEvalStoredMetadataAttributes(sel)).toEqual([
+      {
+        id: 'case:metadata',
+        key: 'metadata',
+        value: { kind: 'string', value: 'case-primitive-meta' },
+      },
+      {
+        id: 'case:extras:cluster',
+        key: 'cluster',
+        value: { kind: 'string', value: 'prod-1' },
+        origin: undefined,
+      },
+      {
+        id: 'repeat:rep-1:extras:1:worker',
+        key: 'worker',
+        qualifier: '#1',
+        value: { kind: 'string', value: 'node-a' },
+        origin: undefined,
+      },
+      {
+        id: 'repeat:rep-2:extras:1:worker',
+        key: 'worker',
+        qualifier: '#2',
+        value: { kind: 'string', value: 'node-b' },
+        origin: undefined,
+      },
+    ])
+
+    const graders = buildEvalDetailGraders(sel)
+    expect(graders).toHaveLength(1)
+    expect(graders[0]).toMatchObject({
+      name: 'rca_accuracy',
+      dot: 'none',
+      scoreText: '1.00',
+      verdictText: '',
+    })
+  })
+
+  it('extracts atomic (traceID, spanID) pairs without orphan spans or cross-owner mixing across case, repeat, loop, and step selections', () => {
+    expect(atomicTraceRef(null)).toBeNull()
+    expect(atomicTraceRef({ traceID: null, spanID: 'orphan-span' })).toBeNull()
+    expect(atomicTraceRef({ traceID: '   ', spanID: 'orphan-span' })).toBeNull()
+    expect(
+      atomicTraceRef({ traceID: 'trace-a', spanID: '  span-a  ' })
+    ).toEqual({
+      traceID: 'trace-a',
+      spanID: 'span-a',
+    })
+
+    const base = makeDetailRun()
+    const traceRun: EvalRunDetail = {
+      ...base,
+      traceID: 'run-trace',
+      spanID: 'run-span',
+      cases: [
+        {
+          ...base.cases[0]!,
+          results: [
+            {
+              ...base.cases[0]!.results[0]!,
+              traceID: 'res-trace',
+              spanID: null,
+              steps: [
+                {
+                  ...base.cases[0]!.results[0]!.steps[0]!,
+                  id: 'step-orphan-span',
+                  traceID: null,
+                  spanID: 'orphan-step-span',
+                },
+                {
+                  ...base.cases[0]!.results[0]!.steps[1]!,
+                  id: 'step-own-pair',
+                  traceID: 'step-trace',
+                  spanID: 'step-span',
+                },
+              ],
+            },
+          ],
+        },
+        {
+          ...base.cases[1]!,
+          results: [
+            {
+              ...base.cases[1]!.results[0]!,
+              id: 'rep-1',
+              repeatIndex: 0,
+              traceID: 'rep-1-trace',
+              spanID: 'rep-1-span',
+            },
+            {
+              ...base.cases[1]!.results[0]!,
+              id: 'rep-2',
+              repeatIndex: 1,
+              traceID: null,
+              spanID: null,
+            },
+          ],
+        },
+      ],
+    }
+
+    // Step with orphan spanID falls back atomically to result (res-trace, null), never mixing res-trace with orphan-step-span.
+    const orphanStepSel = resolveEvalSelection(
+      traceRun,
+      'case:case-1:step:step-orphan-span'
+    )!
+    expect(resolveEvalSelectionTraceRef(orphanStepSel)).toEqual({
+      traceID: 'res-trace',
+      spanID: null,
+    })
+
+    // Step with its own traceID pairs with its own spanID.
+    const ownStepSel = resolveEvalSelection(
+      traceRun,
+      'case:case-1:step:step-own-pair'
+    )!
+    expect(resolveEvalSelectionTraceRef(ownStepSel)).toEqual({
+      traceID: 'step-trace',
+      spanID: 'step-span',
+    })
+
+    // Multi-repeat case with result trace omits misleading top-level trace; multi-repeat without result trace uses run pair.
+    const multiRepeatWithResultTrace = resolveEvalSelection(
+      traceRun,
+      'case:case-2'
+    )!
+    expect(resolveEvalSelectionTraceRef(multiRepeatWithResultTrace)).toBeNull()
+
+    const multiRepeatWithoutResultTrace: EvalRunDetail = {
+      ...traceRun,
+      cases: [
+        traceRun.cases[0]!,
+        {
+          ...traceRun.cases[1]!,
+          results: traceRun.cases[1]!.results.map(r => ({
+            ...r,
+            traceID: null,
+            spanID: 'orphan-res-span',
+          })),
+        },
+      ],
+    }
+    expect(
+      resolveEvalSelectionTraceRef(
+        resolveEvalSelection(multiRepeatWithoutResultTrace, 'case:case-2')!
+      )
+    ).toEqual({ traceID: 'run-trace', spanID: 'run-span' })
+  })
+})
+
+describe('EvalDetails component', () => {
+  it('renders empty state when nothing is selected', () => {
+    const view = renderWithContexts(EvalDetails, {
+      selection: null,
+      loading: false,
+    })
+    expect(
+      screen.getByText('Select a test case or step to view details')
+    ).toBeVisible()
+    view.unmount()
+  })
+
+  it('renders Test case graders, output, target, collapsed Input, omits empty Metadata, and renders stored attributes when present', async () => {
+    const emptyMetaRun = makeDetailRun()
+    const emptySelection = resolveEvalSelection(emptyMetaRun, 'case:case-1')
+    const view = renderWithContexts(EvalDetails, {
+      selection: emptySelection,
+      loading: false,
+    })
+
+    // Top collapsible section is labeled "Result".
+    const topSummary = screen
+      .getByText('Result', { selector: 'summary span' })
+      .closest('summary')!
+    const topDetails = topSummary.closest('details')!
+    expect(topDetails.open).toBe(true)
+
+    const topScroll = topDetails.closest('.detail-stack') as HTMLElement
+    const topWrap = topDetails.closest('[data-detail-section="result"]')!
+    const stepsWrapEl = screen
+      .getByText('Steps')
+      .closest('[data-detail-section="steps"]')!
+    expect([...topScroll.children].slice(0, 2)).toEqual([topWrap, stepsWrapEl])
+
+    await fireEvent.click(topSummary)
+    await waitFor(() => {
+      expect(topDetails.open).toBe(false)
+    })
+    await fireEvent.click(topSummary)
+    await waitFor(() => {
+      expect(topDetails.open).toBe(true)
+    })
+
+    expect(
+      screen.getByText('Result', { selector: 'summary span' })
+    ).toBeVisible()
+    expect(screen.getByText('0.50')).toBeVisible()
+    expect(document.body.textContent).not.toContain('Partial')
+
+    // Empty Metadata is omitted completely when metadata and extras are null.
+    expect(
+      screen.queryByText('Metadata', { selector: 'summary span' })
+    ).toBeNull()
+    expect(
+      screen.queryByRole('table', { name: 'Test case metadata' })
+    ).toBeNull()
+
+    // Output and target are rendered vertically via DetailProperty.
+    const caseFields = screen.getByRole('table', { name: 'Test case fields' })
+    expect(
+      within(caseFields).getByRole('group', { name: 'output' })
+    ).toBeVisible()
+    expect(
+      within(caseFields).getByRole('group', { name: 'target' })
+    ).toBeVisible()
+    expect(
+      screen.getByText('checkout-api connection pool exhaustion')
+    ).toBeVisible()
+
+    // Input DetailBubble starts collapsed, expands on click, and renders no redundant inner input row.
+    const inputSummary = screen
+      .getByText('Input', { selector: 'summary span' })
+      .closest('summary')!
+    const inputDetails = inputSummary.closest('details')!
+    expect(inputDetails.open).toBe(false)
+    await fireEvent.click(inputSummary)
+    await waitFor(() => {
+      expect(inputDetails.open).toBe(true)
+      expect(screen.getByText('Investigate checkout 500s')).toBeVisible()
+    })
+    expect(within(inputDetails).queryByRole('table')).not.toBeInTheDocument()
+
+    // Re-render with stored case.metadata + result.extras attributes.
+    const populatedRun: EvalRunDetail = {
+      ...emptyMetaRun,
+      cases: [
+        {
+          ...emptyMetaRun.cases[0]!,
+          metadata: {
+            kind: 'map',
+            value: [
+              {
+                key: 'service',
+                value: { kind: 'string', value: 'checkout-svc' },
+              },
+              {
+                key: 'region',
+                value: { kind: 'string', value: 'ca-central-1' },
+              },
+            ],
+          },
+          results: [
+            {
+              ...emptyMetaRun.cases[0]!.results[0]!,
+              extras: {
+                kind: 'map',
+                value: [
+                  {
+                    key: 'sandbox',
+                    value: { kind: 'string', value: 'harbor-k8s' },
+                  },
+                ],
+              },
+            },
+          ],
+        },
+        emptyMetaRun.cases[1]!,
+      ],
+    }
+    await view.rerender({
+      component: EvalDetails,
+      componentProps: {
+        selection: resolveEvalSelection(populatedRun, 'case:case-1'),
+        loading: false,
+      },
+    })
+
+    // Metadata renders only stored metadata/extras attributes (collapsed by default) without duplicated totals or run info.
+    const metaSummary = screen
+      .getByText('Metadata', { selector: 'summary span' })
+      .closest('summary')!
+    const metaDetails = metaSummary.closest('details')!
+    expect(metaDetails.open).toBe(false)
+    await fireEvent.click(metaSummary)
+    await waitFor(() => {
+      expect(metaDetails.open).toBe(true)
+    })
+    const metadataTable = screen.getByRole('table', {
+      name: 'Test case metadata',
+    })
+    expect(within(metadataTable).getByText('checkout-svc')).toBeVisible()
+    expect(within(metadataTable).getByText('ca-central-1')).toBeVisible()
+    expect(within(metadataTable).getByText('harbor-k8s')).toBeVisible()
+    expect(
+      within(metadataTable).queryByText('21,400 (16,000 in / 5,400 out)')
+    ).toBeNull()
+    expect(within(metadataTable).queryByText('$0.1200')).toBeNull()
+    expect(within(metadataTable).queryByText('checkout-500')).toBeNull()
+    expect(within(metadataTable).queryByText('orca-bench-rca')).toBeNull()
+    expect(within(metadataTable).queryByText('gpt-5')).toBeNull()
+    expect(within(metadataTable).queryByText('codex-cli')).toBeNull()
+
+    // Section order: Graders -> Output/Target -> Input -> Metadata.
+    const textOrder = document.body.textContent ?? ''
+    expect(
+      textOrder.indexOf('Graders') >= 0 || textOrder.indexOf('reward') >= 0
+    ).toBe(true)
+    expect(
+      textOrder.indexOf('Correctly diagnosed connection pool exhaustion.')
+    ).toBeLessThan(textOrder.indexOf('target'))
+    expect(textOrder.indexOf('target')).toBeLessThan(textOrder.indexOf('Input'))
+    expect(textOrder.indexOf('Input')).toBeLessThan(
+      textOrder.indexOf('Metadata')
+    )
+
+    view.unmount()
+  })
+
+  it('renders focused step error_message first, then output, input, metadata inside Case overview, and binds Copy/Download to displayed record during refresh', async () => {
+    const run = makeDetailRun()
+    const caseSel = resolveEvalSelection(run, 'case:case-1')!
+    const view = renderWithContexts(EvalDetails, {
+      selection: caseSel,
+      loading: false,
+      focusedStep: {
+        nonce: 1,
+        runID: 'run-1',
+        caseID: 'case-1',
+        resultID: 'res-1',
+        stepID: 'st-tool',
+      },
+    })
+
+    const stepsSection = screen
+      .getByText('Steps')
+      .closest('[data-detail-section="steps"]') as HTMLElement
+    expect(stepsSection.querySelector('.active-step-banner')).toBeNull()
+    expect(stepsSection.querySelector('.eval-step-chart__top-cue')).toBeNull()
+    const stepsPager = within(stepsSection).getByRole('group', {
+      name: 'step navigation',
+    })
+    expect(stepsPager).toHaveTextContent('2 / 2 steps')
+    const stepFields = within(stepsSection).getByRole('table', {
+      name: 'Selected step fields',
+    })
+    expect(
+      Boolean(
+        stepFields.compareDocumentPosition(stepsPager) &
+        Node.DOCUMENT_POSITION_FOLLOWING
+      )
+    ).toBe(true)
+    expect(stepsPager.closest('.eval-steps-bubble__pager')).not.toBeNull()
+    const stepRow = within(stepFields).getByRole('group', { name: 'step' })
+    expect(stepRow).toHaveTextContent('kubectl_logs')
+    expect(stepRow).toHaveTextContent('tool')
+    expect(stepFields).toHaveTextContent('pod log stream timed out')
+    expect(stepFields).toHaveTextContent('exit code 1')
+    expect(stepFields).toHaveTextContent('checkout-7d9b')
+
+    // Natural chronological order: step -> error_message -> input -> output.
+    const stepFieldsText = stepFields.textContent ?? ''
+    expect(stepFieldsText.indexOf('kubectl_logs')).toBeLessThan(
+      stepFieldsText.indexOf('pod log stream timed out')
+    )
+    expect(stepFieldsText.indexOf('pod log stream timed out')).toBeLessThan(
+      stepFieldsText.indexOf('checkout-7d9b')
+    )
+    expect(stepFieldsText.indexOf('checkout-7d9b')).toBeLessThan(
+      stepFieldsText.indexOf('exit code 1')
+    )
+
+    // Simulate an in-flight refresh where selection becomes null while loading=true:
+    // the displayed record stays intact and Copy/Download bind to it.
+    await view.rerender({
+      component: EvalDetails,
+      componentProps: { selection: null, loading: true },
+    })
+    // Top Result DetailBubble stays open during refresh and Copy does not toggle its disclosure.
+    const topSummary = screen
+      .getByText('Result', { selector: 'summary span' })
+      .closest('summary')!
+    const topDetails = topSummary.closest('details')!
+    expect(topDetails.open).toBe(true)
+
+    expect(within(stepsSection).getByText('kubectl_logs')).toBeVisible()
+
+    const copyBtn = screen.getByRole('button', { name: 'Copy test case' })
+    await fireEvent.click(copyBtn)
+    await waitFor(() => {
+      expect(copyText).toHaveBeenCalledWith(serializeEvalSelectionJSON(caseSel))
+    })
+    expect(
+      screen
+        .getByText('Result', { selector: 'summary span' })
+        .closest('details')!.open
+    ).toBe(true)
+
+    const originalCreateObjectURL = URL.createObjectURL
+    const originalRevokeObjectURL = URL.revokeObjectURL
+    const createObjectURL = vi.fn(() => 'blob:eval-case')
+    const revokeObjectURL = vi.fn()
+    Object.defineProperty(URL, 'createObjectURL', {
+      value: createObjectURL,
+      configurable: true,
+    })
+    Object.defineProperty(URL, 'revokeObjectURL', {
+      value: revokeObjectURL,
+      configurable: true,
+    })
+    const clickSpy = vi
+      .spyOn(HTMLAnchorElement.prototype, 'click')
+      .mockImplementation(() => {})
+
+    try {
+      const downloadBtn = screen.getByRole('button', {
+        name: 'Download test case',
+      })
+      await fireEvent.click(downloadBtn)
+      await waitFor(() => {
+        expect(createObjectURL).toHaveBeenCalledTimes(1)
+        expect(clickSpy).toHaveBeenCalledTimes(1)
+      })
+    } finally {
+      clickSpy.mockRestore()
+      Object.defineProperty(URL, 'createObjectURL', {
+        value: originalCreateObjectURL,
+        configurable: true,
+      })
+      Object.defineProperty(URL, 'revokeObjectURL', {
+        value: originalRevokeObjectURL,
+        configurable: true,
+      })
+    }
+
+    view.unmount()
+  })
+
+  it('renders error_message as plain DetailProperty on multi-repeat cases and omits empty Metadata', () => {
+    const baseRun = makeDetailRun()
+    const multiRepeatRun: EvalRunDetail = {
+      ...baseRun,
+      cases: [
+        {
+          ...baseRun.cases[0],
+          hasError: true,
+          results: [
+            {
+              ...baseRun.cases[0].results[0],
+              id: 'rep-a',
+              repeatIndex: 0,
+              hasError: true,
+              errorMessage: 'sandbox timed out on attempt 1',
+              traceID: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+            },
+            {
+              ...baseRun.cases[0].results[0],
+              id: 'rep-b',
+              repeatIndex: 1,
+              hasError: false,
+              errorMessage: null,
+              traceID: null,
+            },
+          ],
+        },
+      ],
+    }
+
+    const sel = resolveEvalSelection(multiRepeatRun, 'case:case-1')
+    const view = renderWithContexts(EvalDetails, {
+      selection: sel,
+      loading: false,
+    })
+
+    expect(document.querySelector('.eval-details__error-section')).toBeNull()
+    expect(screen.getByText('sandbox timed out on attempt 1')).toBeVisible()
+    expect(
+      screen.queryByRole('table', { name: 'Test case metadata' })
+    ).toBeNull()
+
+    view.unmount()
+  })
+
+  it('renders unified Steps DetailBubble with hoisted ErrorNavigationBadge, centered pager, and nested step selection details', async () => {
+    const run = makeDetailRun()
+    const baseCase = run.cases[0]!
+    const baseRes = baseCase.results[0]!
+    const nestedRun: EvalRunDetail = {
+      ...run,
+      cases: [
+        {
+          ...baseCase,
+          results: [
+            {
+              ...baseRes,
+              steps: [
+                { ...baseRes.steps[0]!, depth: 0, childCount: 1 },
+                {
+                  ...baseRes.steps[1]!,
+                  parentStepID: baseRes.steps[0]!.id,
+                  depth: 1,
+                  childCount: 2,
+                },
+                {
+                  ...baseRes.steps[0]!,
+                  id: 'm-2',
+                  ordinal: 2,
+                  parentStepID: baseRes.steps[1]!.id,
+                  depth: 2,
+                  childCount: 0,
+                  kind: 'model',
+                  name: 'gpt-5',
+                },
+                {
+                  ...baseRes.steps[1]!,
+                  id: 't-2',
+                  ordinal: 3,
+                  parentStepID: baseRes.steps[1]!.id,
+                  depth: 2,
+                  childCount: 0,
+                  kind: 'tool',
+                  name: 'kubectl_logs',
+                  hasError: true,
+                  errorMessage: 'pod log stream timed out',
+                },
+                {
+                  ...baseRes.steps[1]!,
+                  id: 't-3',
+                  ordinal: 4,
+                  parentStepID: null,
+                  depth: 0,
+                  childCount: 0,
+                  kind: 'tool',
+                  name: 'kubectl_logs',
+                  hasError: true,
+                  errorMessage: 'second timeout',
+                },
+              ],
+            },
+          ],
+        },
+      ],
+    }
+
+    const caseSel = resolveEvalSelection(nestedRun, 'case:case-1')
+    const view = renderWithContexts(EvalDetails, {
+      selection: caseSel,
+      loading: false,
+    })
+
+    // Only one Steps DetailBubble (no separate Tokens/Cost per step bubble or duplicate StepsBarcode inside it).
+    expect(screen.queryByText('Tokens per step')).toBeNull()
+    expect(screen.queryByText('Cost per step')).toBeNull()
+
+    const stepsBubble = screen
+      .getByText('Steps')
+      .closest('.detail-bubble') as HTMLElement
+    expect(within(stepsBubble).getByText('[5]')).toBeVisible()
+    expect(
+      within(stepsBubble).queryByRole('group', { name: /Steps for/ })
+    ).toBeNull()
+
+    // Defaults to first failed step (index 1 -> 2 / 5) and shows hoisted [1/3 err] navigation.
+    const errorNav = within(stepsBubble).getByRole('group', {
+      name: 'Error navigation',
+    })
+    expect(errorNav).toHaveTextContent('[1/3 err]')
+    const pager = within(stepsBubble).getByRole('group', {
+      name: 'step navigation',
+    })
+    expect(pager).toHaveTextContent('2 / 5 steps')
+    const stepFields = within(stepsBubble).getByRole('table', {
+      name: 'Selected step fields',
+    })
+    expect(stepFields).toHaveTextContent('kubectl_logs')
+    expect(stepFields).toHaveTextContent('pod log stream timed out')
+
+    // Stepping Next error jumps directly across failed steps (2 / 5 -> 4 / 5 -> 5 / 5).
+    await fireEvent.click(
+      within(errorNav).getByRole('button', { name: 'Next error' })
+    )
+    expect(errorNav).toHaveTextContent('[2/3 err]')
+    expect(pager).toHaveTextContent('4 / 5 steps')
+
+    await fireEvent.click(
+      within(errorNav).getByRole('button', { name: 'Next error' })
+    )
+    expect(errorNav).toHaveTextContent('[3/3 err]')
+    expect(pager).toHaveTextContent('5 / 5 steps')
+    expect(stepFields).toHaveTextContent('second timeout')
+
+    // Centered Previous/Next buttons move step by step cleanly.
+    await fireEvent.click(
+      within(pager).getByRole('button', { name: 'Previous step' })
+    )
+    expect(pager).toHaveTextContent('4 / 5 steps')
+
+    const nestedStepSel = resolveEvalSelection(
+      nestedRun,
+      'case:case-1:step:t-2'
+    )
+    expect(nestedStepSel?.kind).toBe('step')
+    if (!nestedStepSel || nestedStepSel.kind !== 'step')
+      throw new Error('expected nested step selection')
+
+    // Focusing a nested step via focusedStep opens Steps if collapsed and positions pager without hiding Case overview.
+    const onUserSelectStep = vi.fn()
+    await fireEvent.click(
+      within(stepsBubble).getByText('Steps').closest('summary')!
+    )
+    expect(stepsBubble.querySelector('details')?.open).toBe(false)
+
+    await view.rerender({
+      component: EvalDetails,
+      componentProps: {
+        selection: caseSel,
+        loading: false,
+        onUserSelectStep,
+        focusedStep: {
+          nonce: 10,
+          runID: 'run-1',
+          caseID: 'case-1',
+          resultID: 'res-1',
+          stepID: 't-2',
+        },
+      },
+    })
+    await waitFor(() => {
+      expect(screen.getByText('Steps').closest('details')?.open).toBe(true)
+      expect(
+        screen.getByRole('group', { name: 'step navigation' })
+      ).toHaveTextContent('4 / 5 steps')
+    })
+    // Top Result DetailBubble starts open.
+    const topDetails = screen
+      .getByText('Result', { selector: 'summary span' })
+      .closest('details')!
+    expect(topDetails.open).toBe(true)
+
+    expect(
+      screen.getByText('Result', { selector: 'summary span' })
+    ).toBeVisible()
+    expect(onUserSelectStep).not.toHaveBeenCalled()
+
+    view.unmount()
+  })
+
+  it('renders unified-border two-layer Step histogram with conditional Tokens | Cost toggle, small error dots only on failed steps, and no Input/Output legend', async () => {
+    const widthSpy = vi
+      .spyOn(HTMLElement.prototype, 'clientWidth', 'get')
+      .mockReturnValue(360)
+    const heightSpy = vi
+      .spyOn(HTMLElement.prototype, 'clientHeight', 'get')
+      .mockReturnValue(176)
+
+    try {
+      const baseRun = makeDetailRun()
+      const baseCase = baseRun.cases[0]!
+      const baseRes = baseCase.results[0]!
+
+      // 1) Cost-null run: hides Tokens | Cost toggle, renders unified-border Input+Output bar with zero legend swatches,
+      // keeps run colour intact, and places a small error dot on failed steps.
+      const noCostRun: EvalRunDetail = {
+        ...baseRun,
+        cost: null,
+        costCurrency: null,
+        cases: [
+          {
+            ...baseCase,
+            results: [
+              {
+                ...baseRes,
+                cost: null,
+                costCurrency: null,
+                steps: baseRes.steps.map(st => ({
+                  ...st,
+                  cost: null,
+                  costCurrency: null,
+                })),
+              },
+            ],
+          },
+        ],
+      }
+      const noCostView = renderWithContexts(EvalDetails, {
+        selection: resolveEvalSelection(noCostRun, 'case:case-1'),
+        loading: false,
+      })
+      const bubble = screen
+        .getByText('Steps')
+        .closest('.detail-bubble') as HTMLElement
+      expect(bubble).toBeVisible()
+      expect(
+        within(bubble).queryByRole('group', { name: 'Step chart metric' })
+      ).toBeNull()
+      expect(
+        within(bubble).queryByRole('button', { name: /Tokens/ })
+      ).toBeNull()
+      expect(within(bubble).getByText('Tokens')).toBeVisible()
+      expect(within(bubble).getByText('Step')).toBeVisible()
+      expect(bubble.querySelector('.histogram-chart-scroll')).toBeNull()
+      expect(within(bubble).queryByText('Input')).toBeNull()
+      expect(within(bubble).queryByText('Output')).toBeNull()
+      expect(bubble.querySelectorAll('.lc-area')).toHaveLength(0)
+      expect(bubble.querySelectorAll('rect.histogram-bar__fill')).toHaveLength(
+        0
+      )
+
+      const modelDot = bubble.querySelector(
+        '[data-step-bar="run-1:st-model"]'
+      ) as SVGCircleElement
+      expect(modelDot).not.toBeNull()
+      expect(modelDot.tagName.toLowerCase()).toBe('circle')
+      expect(modelDot).toHaveClass('eval-step-dot')
+      expect(modelDot.getAttribute('data-step-bar-error')).toBeNull()
+
+      const pinRule = bubble.querySelector(
+        '.eval-step-rule--pin'
+      ) as Element | null
+      expect(pinRule).not.toBeNull()
+      expect(
+        Boolean(
+          pinRule!.compareDocumentPosition(modelDot) &
+          Node.DOCUMENT_POSITION_FOLLOWING
+        )
+      ).toBe(true)
+
+      const toolDot = bubble.querySelector(
+        '[data-step-bar="run-1:st-tool"]'
+      ) as SVGCircleElement
+      expect(toolDot).not.toBeNull()
+      expect(toolDot.tagName.toLowerCase()).toBe('circle')
+      expect(toolDot).toHaveClass('eval-step-error-dot')
+      expect(toolDot.getAttribute('data-step-bar-error')).toBe('true')
+      expect(toolDot.getAttribute('style')).toContain(
+        '--step-dot-color: var(--color-error)'
+      )
+      expect(Number(toolDot.getAttribute('cy'))).toBeGreaterThan(0)
+      expect(Number(toolDot.getAttribute('cy'))).toBeLessThan(102)
+      expect(bubble.querySelectorAll('.lc-rule-y-line')).toHaveLength(0)
+      const yAxisTickTexts = [
+        ...bubble.querySelectorAll('.lc-axis-tick-label'),
+      ].map(el => el.textContent?.trim())
+      expect(yAxisTickTexts).not.toContain('0')
+      const gridYLines = [
+        ...bubble.querySelectorAll('.eval-step-plot .lc-grid-y-rule'),
+      ]
+      expect(gridYLines.length).toBeGreaterThan(0)
+      for (const line of gridYLines) {
+        expect(Number(line.getAttribute('y1'))).toBeLessThan(100)
+      }
+      noCostView.unmount()
+
+      // 1b) Total-tokens-only run also omits toggle and renders single flat fill.
+      const totalOnlyRun: EvalRunDetail = {
+        ...noCostRun,
+        cases: [
+          {
+            ...baseCase,
+            results: [
+              {
+                ...baseRes,
+                cost: null,
+                costCurrency: null,
+                steps: baseRes.steps.map(st => ({
+                  ...st,
+                  inputTokens: null,
+                  outputTokens: null,
+                  cost: null,
+                  costCurrency: null,
+                })),
+              },
+            ],
+          },
+        ],
+      }
+      const totalOnlyView = renderWithContexts(EvalDetails, {
+        selection: resolveEvalSelection(totalOnlyRun, 'case:case-1'),
+        loading: false,
+      })
+      const totalOnlySection = screen
+        .getByText('Steps')
+        .closest('.detail-bubble') as HTMLElement
+      expect(
+        within(totalOnlySection).queryByRole('group', {
+          name: 'Step chart metric',
+        })
+      ).toBeNull()
+      expect(
+        within(totalOnlySection).queryByRole('button', { name: /Tokens/ })
+      ).toBeNull()
+      const solidOnlyDot = totalOnlySection.querySelector(
+        '[data-step-bar="run-1:st-model"]'
+      ) as SVGCircleElement
+      expect(solidOnlyDot).not.toBeNull()
+      expect(solidOnlyDot.tagName.toLowerCase()).toBe('circle')
+      expect(
+        totalOnlySection.querySelectorAll('rect.histogram-bar__fill')
+      ).toHaveLength(0)
+      totalOnlyView.unmount()
+
+      // 2) Run with stored cost: renders quiet in-axis FilterPopover (Tokens / Cost (USD)), switches smoothly, and supports keyboard/click selection.
+      const withCostView = renderWithContexts(EvalDetails, {
+        selection: resolveEvalSelection(baseRun, 'case:case-1'),
+        loading: false,
+      })
+      const withCostBubble = screen
+        .getByText('Steps')
+        .closest('.detail-bubble') as HTMLElement
+      const metricTrigger = within(withCostBubble).getByRole('button', {
+        name: 'Tokens filter',
+      })
+      expect(metricTrigger).toHaveTextContent('Tokens')
+
+      // In Tokens mode, keyboard readout includes total, input, and output.
+      const tokensSurface = screen.getByRole('application', {
+        name: 'Step tokens chart',
+      })
+      await fireEvent.focus(tokensSurface)
+      await fireEvent.keyDown(tokensSurface, { key: 'Home' })
+      expect(
+        tokensSurface.querySelector('.chart-keyboard-readout')?.textContent
+      ).toContain('6,800 tokens (5,000 input, 1,800 output)')
+
+      await fireEvent.click(metricTrigger)
+      const costOption = within(withCostBubble).getByRole('button', {
+        name: 'Cost (USD)',
+      })
+      await fireEvent.click(costOption)
+      expect(
+        within(withCostBubble).getByRole('button', {
+          name: 'Cost (USD) filter',
+        })
+      ).toHaveTextContent('Cost (USD)')
+      expect(
+        withCostBubble.querySelectorAll('rect.histogram-bar__fill')
+      ).toHaveLength(0)
+
+      // Defaults to failed Step 2 (st-tool); clicking Step 1 bar selects Step 1 (gpt-5).
+      const pager = within(withCostBubble).getByRole('group', {
+        name: 'step navigation',
+      })
+      expect(pager).toHaveTextContent('2 / 2 steps')
+
+      const plotRoot = withCostBubble.querySelector('.lc-root-container')!
+      expect(plotRoot).not.toBeNull()
+      await fireEvent.click(plotRoot, { clientX: 70, clientY: 64 })
+
+      await waitFor(() => {
+        expect(pager).toHaveTextContent('1 / 2 steps')
+        const stepFields = within(withCostBubble).getByRole('table', {
+          name: 'Selected step fields',
+        })
+        expect(stepFields).toHaveTextContent('Calling search_traces')
+        expect(stepFields).toHaveTextContent('6,800 (5,000 in / 1,800 out)')
+        expect(stepFields).toHaveTextContent('$0.0400')
+        expect(
+          within(stepFields).queryByRole('group', { name: 'input_tokens' })
+        ).toBeNull()
+      })
+
+      const keyboardSurface = screen.getByRole('application', {
+        name: 'Step cost chart',
+      })
+      await fireEvent.focus(keyboardSurface)
+      expect(
+        keyboardSurface.querySelector('.chart-keyboard-readout')?.textContent
+      ).toContain('Step 1 of 2 · gpt-5')
+      await fireEvent.keyDown(keyboardSurface, { key: 'ArrowRight' })
+      expect(
+        keyboardSurface.querySelector('.chart-keyboard-readout')?.textContent
+      ).toContain('Step 2 of 2 · kubectl_logs')
+      await fireEvent.keyDown(keyboardSurface, { key: 'Enter' })
+      await waitFor(() => {
+        expect(pager).toHaveTextContent('2 / 2 steps')
+      })
+
+      withCostView.unmount()
+
+      // 3) Passing unmetered step omits the empty bar chart while preserving the centered pager & field inspector.
+      const noMetricsRun: EvalRunDetail = {
+        ...noCostRun,
+        cases: [
+          {
+            ...baseCase,
+            results: [
+              {
+                ...baseRes,
+                steps: [
+                  {
+                    ...baseRes.steps[1]!,
+                    id: 'only-tool',
+                    hasError: false,
+                    errorMessage: null,
+                    status: 'ok',
+                  },
+                ],
+              },
+            ],
+          },
+        ],
+      }
+      const noMetricsView = renderWithContexts(EvalDetails, {
+        selection: resolveEvalSelection(noMetricsRun, 'case:case-1'),
+        loading: false,
+      })
+      expect(document.querySelector('.eval-step-chart')).toBeNull()
+      expect(
+        screen.getByRole('group', { name: 'step navigation' })
+      ).toHaveTextContent('1 / 1 step')
+      expect(
+        screen.getByRole('table', { name: 'Selected step fields' })
+      ).toHaveTextContent('exit code 1')
+      noMetricsView.unmount()
+    } finally {
+      widthSpy.mockRestore()
+      heightSpy.mockRestore()
+    }
+  })
+
+  it('consumes stepJumpRequest once without replaying, hydrates step payloads lazily in EvalStepsBubble, and preserves unique chart surface IDs', async () => {
+    const baseRun = makeDetailRun()
+    const baseCase = baseRun.cases[0]!
+    const baseRes = baseCase.results[0]!
+    const twoPointRun: EvalRunDetail = {
+      ...baseRun,
+      cases: [
+        {
+          ...baseCase,
+          results: [
+            {
+              ...baseRes,
+              steps: [
+                baseRes.steps[0]!,
+                {
+                  ...baseRes.steps[0]!,
+                  id: 'st-model-2',
+                  ordinal: 1,
+                  totalTokens: 9_000n,
+                  inputTokens: 7_000n,
+                  outputTokens: 2_000n,
+                  cost: 0.04,
+                },
+              ],
+            },
+          ],
+        },
+      ],
+    }
+
+    const onConsumeStepJump = vi.fn()
+    const jumpReq = {
+      nonce: 42,
+      runID: 'run-1',
+      caseID: 'case-1',
+      resultID: 'res-1',
+      startIndex: 0,
+      endIndex: 1,
+    }
+    const view = renderWithContexts(EvalDetails, {
+      selection: resolveEvalSelection(twoPointRun, 'case:case-1'),
+      loading: false,
+      stepJumpRequest: jumpReq,
+      onConsumeStepJump,
+    })
+
+    await waitFor(() => {
+      expect(onConsumeStepJump).toHaveBeenCalledWith(42)
+    })
+
+    const stepsSection = screen
+      .getByText('Steps')
+      .closest<HTMLElement>('[data-detail-section="steps"]')!
+    expect(stepsSection.querySelectorAll('.chart-svg circle')).toHaveLength(0)
+
+    // Mismatched case jump must not fire on wrong case.
+    onConsumeStepJump.mockClear()
+    await view.rerender({
+      component: EvalDetails,
+      componentProps: {
+        selection: resolveEvalSelection(twoPointRun, 'case:case-1'),
+        loading: false,
+        stepJumpRequest: {
+          nonce: 99,
+          runID: 'run-1',
+          caseID: 'other-case',
+          resultID: 'res-other',
+          startIndex: 0,
+          endIndex: 1,
+        },
+        onConsumeStepJump,
+      },
+    })
+    expect(onConsumeStepJump).not.toHaveBeenCalled()
+    view.unmount()
+
+    // Two EvalStepsBubble instances produce distinct ChartKeyboardSurface IDs.
+    const groupOne = [
+      {
+        runID: 'run-1',
+        caseID: 'case-1',
+        resultID: 'res-1',
+        groupKey: 'run-1:res-1',
+        name: 'gpt-5',
+        modelLabel: 'gpt-5',
+        isBase: false,
+        color: '#68a5d5',
+        allowColorPick: false,
+        currency: 'USD',
+        stepCount: 2,
+        errorCount: 0,
+        steps: twoPointRun.cases[0]!.results[0]!.steps,
+      },
+    ]
+    const dual = renderWithContexts(EvalStepsBubble, {
+      groups: groupOne,
+    })
+    const secondSurface = renderWithContexts(EvalStepsBubble, {
+      groups: groupOne,
+    })
+    const surfaces = screen.getAllByRole('application', {
+      name: 'Step tokens chart',
+    })
+    expect(surfaces).toHaveLength(2)
+    expect(surfaces[0]!.id).not.toBe(surfaces[1]!.id)
+    dual.unmount()
+    secondSurface.unmount()
+
+    // Late hydration selects default failed step, invokes onRequestStepDetail lazily, and displays hydrated payload fields.
+    const onRequestStepDetail = vi.fn()
+    const hydratedMap = new Map()
+    const emptyStepsBubble = renderWithContexts(EvalStepsBubble, {
+      groups: [
+        {
+          runID: 'run-1',
+          caseID: 'case-1',
+          resultID: 'res-1',
+          groupKey: 'run-1:res-1',
+          name: 'gpt-5',
+          modelLabel: 'gpt-5',
+          isBase: false,
+          color: '#68a5d5',
+          allowColorPick: false,
+          stepCount: 1,
+          errorCount: 1,
+          steps: [],
+        },
+      ],
+      resetKey: 'case-1',
+      hydratedStepPayloads: hydratedMap,
+      onRequestStepDetail,
+    })
+    expect(screen.queryByText('search_logs')).toBeNull()
+    expect(onRequestStepDetail).not.toHaveBeenCalled()
+
+    const lightFailedStep = {
+      ...baseRes.steps[1]!,
+      id: 'hydrated-err',
+      name: 'search_logs',
+      hasError: true,
+      errorMessage: 'boom',
+      input: null,
+      output: null,
+      payloadsLoaded: false,
+    }
+    await emptyStepsBubble.rerender({
+      component: EvalStepsBubble,
+      componentProps: {
+        groups: [
+          {
+            runID: 'run-1',
+            caseID: 'case-1',
+            resultID: 'res-1',
+            groupKey: 'run-1:res-1',
+            name: 'gpt-5',
+            modelLabel: 'gpt-5',
+            isBase: false,
+            color: '#68a5d5',
+            allowColorPick: false,
+            stepCount: 1,
+            errorCount: 1,
+            steps: [lightFailedStep],
+          },
+        ],
+        resetKey: 'case-1',
+        hydratedStepPayloads: hydratedMap,
+        onRequestStepDetail,
+      },
+    })
+    await waitFor(() => {
+      expect(onRequestStepDetail).toHaveBeenCalledTimes(1)
+      expect(onRequestStepDetail).toHaveBeenCalledWith('run-1', 'hydrated-err')
+    })
+    expect(screen.getByText('search_logs')).toBeVisible()
+    expect(
+      screen.getByRole('group', { name: 'step navigation' })
+    ).toHaveTextContent('1 / 1 step')
+    expect(
+      screen.getByRole('table', { name: 'Selected step fields' })
+    ).toHaveTextContent('boom')
+
+    await emptyStepsBubble.rerender({
+      component: EvalStepsBubble,
+      componentProps: {
+        groups: [
+          {
+            runID: 'run-1',
+            caseID: 'case-1',
+            resultID: 'res-1',
+            groupKey: 'run-1:res-1',
+            name: 'gpt-5',
+            modelLabel: 'gpt-5',
+            isBase: false,
+            color: '#68a5d5',
+            allowColorPick: false,
+            stepCount: 1,
+            errorCount: 1,
+            steps: [lightFailedStep],
+          },
+        ],
+        resetKey: 'case-1',
+        hydratedStepPayloads: new Map([
+          [
+            'run-1:hydrated-err',
+            {
+              runID: 'run-1',
+              caseID: 'case-1',
+              resultID: 'res-1',
+              step: {
+                ...lightFailedStep,
+                input: { kind: 'string', value: 'hydrated query' },
+                output: { kind: 'string', value: 'hydrated failure trace' },
+                payloadsLoaded: true,
+              },
+            },
+          ],
+        ]),
+        onRequestStepDetail,
+      },
+    })
+    expect(screen.getByText('hydrated query')).toBeVisible()
+    expect(screen.getByText('hydrated failure trace')).toBeVisible()
+    emptyStepsBubble.unmount()
+
+    // StepsBarcode implements roving tabindex, Arrow navigation, and aria-pressed on right variant.
+    const onSelectSlot = vi.fn()
+    const barcodeView = renderWithContexts(StepsBarcode, {
+      variant: 'right',
+      stepCount: 3,
+      maxSteps: 3,
+      steps: [
+        { ...baseRes.steps[0]!, id: 's-1', name: 's1' },
+        { ...baseRes.steps[0]!, id: 's-2', name: 's2' },
+        { ...baseRes.steps[0]!, id: 's-3', name: 's3' },
+      ],
+      runColor: '#68a5d5',
+      selectedIndex: 1,
+      groupLabel: 'Steps for case-1',
+      onSelectSlot,
+    })
+    const barcodeGroup = screen.getByRole('group', { name: 'Steps for case-1' })
+    const pills = within(barcodeGroup).getAllByRole('button')
+    expect(pills).toHaveLength(3)
+    expect(pills[0]).toHaveAttribute('tabindex', '-1')
+    expect(pills[1]).toHaveAttribute('tabindex', '0')
+    expect(pills[1]).toHaveAttribute('aria-pressed', 'true')
+    expect(pills[2]).toHaveAttribute('tabindex', '-1')
+    pills[1]!.focus()
+    await fireEvent.keyDown(pills[1]!, { key: 'ArrowRight' })
+    expect(pills[2]).toHaveFocus()
+    await fireEvent.keyDown(pills[2]!, { key: 'Home' })
+    expect(pills[0]).toHaveFocus()
+    barcodeView.unmount()
+  })
+
+  it('auto-opens Steps bubble after mounting on a 0-step case and surfaces retained refresh errors with Retry', async () => {
+    const run = makeDetailRun()
+    const zeroCase = {
+      ...run.cases[0]!,
+      id: 'c-zero',
+      name: 'zero-step-case',
+      results: [
+        {
+          ...run.cases[0]!.results[0]!,
+          id: 'res-zero',
+          stepCount: 0,
+          steps: [],
+        },
+      ],
+    }
+    const populatedCase = run.cases[0]!
+    const onRetry = vi.fn()
+
+    const detailsView = renderWithContexts(EvalDetails, {
+      selection: {
+        kind: 'case',
+        run: { ...run, cases: [zeroCase, populatedCase] },
+        evalCase: zeroCase,
+        caseIndex: 0,
+      },
+      onRetry,
+    })
+
+    expect(screen.queryByText('Steps', { selector: 'summary span' })).toBeNull()
+
+    await detailsView.rerender({
+      component: EvalDetails,
+      componentProps: {
+        selection: {
+          kind: 'case',
+          run: { ...run, cases: [zeroCase, populatedCase] },
+          evalCase: populatedCase,
+          caseIndex: 1,
+        },
+        error: 'Could not refresh test case details.',
+        onRetry,
+      },
+    })
+
+    const reopenedDetailsEl = screen
+      .getByText('Steps')
+      .closest('details') as HTMLDetailsElement
+    expect(reopenedDetailsEl.open).toBe(true)
+
+    const alert = screen.getByRole('alert')
+    expect(alert.textContent).toContain('Could not refresh test case details.')
+    await fireEvent.click(within(alert).getByRole('button', { name: 'Retry' }))
+    expect(onRetry).toHaveBeenCalledOnce()
+
+    // Case and Repeat views omit Back button and keep repeat qualifier truncation intact.
+    expect(screen.queryByRole('button', { name: 'Back to case' })).toBeNull()
+    await detailsView.rerender({
+      component: EvalDetails,
+      componentProps: {
+        selection: {
+          kind: 'repeat',
+          run: { ...run, cases: [zeroCase, populatedCase] },
+          evalCase: populatedCase,
+          caseIndex: 1,
+          result: populatedCase.results[0]!,
+          repeatIndex: 0,
+        },
+        focusedStep: {
+          nonce: 1,
+          runID: run.id,
+          caseID: populatedCase.id,
+          resultID: populatedCase.results[0]!.id,
+          stepID: populatedCase.results[0]!.steps[0]!.id,
+        },
+      },
+    })
+    expect(screen.queryByRole('button', { name: /Back to/ })).toBeNull()
+    const qualifierEl = screen.getByTitle('#1')
+    expect(qualifierEl).toHaveClass('eval-details__qualifier')
+    expect(
+      screen.getByRole('group', { name: 'step navigation' })
+    ).toHaveTextContent('1 / 2 steps')
+    detailsView.unmount()
+  })
+
+  it('omits Trace context, renders quiet inline grader trace and correlated log icons, and ignores orphan grade spanID', async () => {
+    const baseRun = makeDetailRun()
+    const baseCase = baseRun.cases[0]!
+    const baseRes = baseCase.results[0]!
+    const correlatedLog: LogSummary = {
+      logRef: 'log-1',
+      timestamp: 1_700_000_000_050_000_000n,
+      severityText: 'ERROR',
+      severityNumber: 17,
+      bodyPreview: 'connection pool exhausted',
+      serviceName: 'checkout-api',
+      eventName: '',
+    }
+    getSpanLogs.mockImplementation(async (traceID: string, spanID: string) =>
+      traceID === 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb' &&
+      spanID === '2222222222222222'
+        ? [correlatedLog]
+        : []
+    )
+    getSpanTimings.mockImplementation(
+      async (refs: Array<{ traceID: string; spanID: string }>) =>
+        refs.map(ref => ({
+          ...defaultSpanTiming,
+          traceID: ref.traceID,
+          spanID: ref.spanID,
+          name: 'grade.reward',
+        }))
+    )
+
+    const correlatedRun: EvalRunDetail = {
+      ...baseRun,
+      traceID: 'dddddddddddddddddddddddddddddddd',
+      spanID: 'eeeeeeeeeeeeeeee',
+      cases: [
+        {
+          ...baseCase,
+          results: [
+            {
+              ...baseRes,
+              traceID: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+              spanID: '1111111111111111',
+              grades: [
+                {
+                  ...baseRes.grades[0]!,
+                  traceID: 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb',
+                  spanID: '2222222222222222',
+                },
+                {
+                  ...baseRes.grades[1]!,
+                  traceID: null,
+                  spanID: 'orphan-grade-span',
+                },
+              ],
+            },
+          ],
+        },
+        {
+          ...baseRun.cases[1]!,
+          results: [
+            {
+              ...baseRun.cases[1]!.results[0]!,
+              traceID: null,
+              spanID: 'orphan-res-span',
+            },
+          ],
+        },
+      ],
+    }
+
+    const caseSel = resolveEvalSelection(correlatedRun, 'case:case-1')!
+    const view = renderWithContexts(EvalDetails, {
+      selection: caseSel,
+      loading: false,
+    })
+
+    expect(screen.queryByRole('region', { name: 'Trace context' })).toBeNull()
+    expect(
+      screen.getByText('Result', { selector: 'summary span' })
+    ).toBeVisible()
+
+    const graderTraceLink = await screen.findByRole('link', {
+      name: 'Open span 2222222222222222 in trace bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb',
+    })
+    expect(graderTraceLink).toHaveClass(
+      'step-trace-link',
+      'step-trace-link--icon'
+    )
+    expect(graderTraceLink).toHaveAttribute(
+      'href',
+      '/traces/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb?span=2222222222222222'
+    )
+    expect(graderTraceLink.closest('.eval-grader-row__name')).not.toBeNull()
+    expect(graderTraceLink.textContent?.trim()).toBe('')
+
+    const graderLogsLink = await screen.findByRole('link', {
+      name: 'Open 1 span log for trace bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb',
+    })
+    expect(graderLogsLink).toHaveClass(
+      'step-trace-link',
+      'step-trace-link--icon'
+    )
+    const graderLogsUrl = new URL(
+      graderLogsLink.getAttribute('href')!,
+      'http://localhost'
+    )
+    expect(graderLogsUrl.pathname).toBe('/logs/log-1')
+    expect(graderLogsUrl.searchParams.get('q')).toBe(
+      'traceID = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" AND spanID = "2222222222222222"'
+    )
+    expect(screen.queryByTitle('orphan-grade-span')).toBeNull()
+
+    // Switching to case-2 with no trace links leaves Trace context absent and clears grader links.
+    const fallbackSel = resolveEvalSelection(correlatedRun, 'case:case-2')!
+    await view.rerender({
+      component: EvalDetails,
+      componentProps: { selection: fallbackSel, loading: false },
+    })
+    expect(screen.queryByRole('region', { name: 'Trace context' })).toBeNull()
+    expect(screen.queryByTitle('orphan-res-span')).toBeNull()
+
+    view.unmount()
+  })
+
+  it('deduplicates StepTraceLink telemetry lookups in cache and omits correlated log icon when no logs exist', async () => {
+    setTestUrl('/evals')
+    const traceA = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'
+    const spanA = '1111111111111111'
+    getSpanTimings.mockResolvedValue([
+      {
+        ...defaultSpanTiming,
+        traceID: traceA,
+        spanID: spanA,
+        name: 'tool.lookup',
+      },
+    ])
+    getSpanLogs.mockResolvedValue([
+      {
+        logRef: 'log-cache-1',
+        timestamp: 1_700_000_000_050_000_000n,
+        severityText: 'INFO',
+        severityNumber: 9,
+        bodyPreview: 'lookup ok',
+        serviceName: 'checkout-api',
+        eventName: '',
+      },
+    ])
+
+    const view = renderWithContexts(StepTraceLink, {
+      traceID: traceA,
+      spanID: spanA,
+      variant: 'icon',
+    })
+    await screen.findByRole('link', {
+      name: `Open span ${spanA} in trace ${traceA}`,
+    })
+    await screen.findByRole('link', {
+      name: `Open 1 span log for trace ${traceA}`,
+    })
+    expect(getSpanTimings).toHaveBeenCalledTimes(1)
+    expect(getSpanLogs).toHaveBeenCalledTimes(1)
+
+    // Rendering the same trace/span pair again reuses the cached resolution.
+    view.unmount()
+    const cachedView = renderWithContexts(StepTraceLink, {
+      traceID: traceA,
+      spanID: spanA,
+      variant: 'icon',
+    })
+    await screen.findByRole('link', {
+      name: `Open 1 span log for trace ${traceA}`,
+    })
+    expect(getSpanTimings).toHaveBeenCalledTimes(1)
+    expect(getSpanLogs).toHaveBeenCalledTimes(1)
+    cachedView.unmount()
+
+    // Trace-only ref queries getTraceLogSummaries and omits log icon when empty.
+    const traceOnly = 'ffffffffffffffffffffffffffffffff'
+    getTraceSummary.mockResolvedValue({
+      ...defaultTraceSummary,
+      traceID: traceOnly,
+    })
+    getTraceLogSummaries.mockResolvedValue([])
+    const noLogsView = renderWithContexts(StepTraceLink, {
+      traceID: traceOnly,
+      spanID: null,
+      variant: 'icon',
+    })
+    await screen.findByRole('link', {
+      name: `Open trace ${traceOnly}`,
+    })
+    expect(getTraceLogSummaries).toHaveBeenCalledTimes(1)
+    expect(
+      screen.queryByRole('link', { name: /^Open \d+ (span|trace) logs?/ })
+    ).toBeNull()
+    noLogsView.unmount()
+  })
+
+  it('resolves StepTraceLink span and trace names across icon and named variants without raw hex in visible text', async () => {
+    setTestUrl('/evals')
+    const traceA = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'
+    const spanA = '1111111111111111'
+    const traceB = 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb'
+    const spanB = '2222222222222222'
+
+    getSpanTimings.mockResolvedValue([
+      {
+        ...defaultSpanTiming,
+        traceID: traceB,
+        spanID: spanB,
+        name: 'stripe/create-charge',
+      },
+    ])
+    getTraceSummary.mockResolvedValue({
+      ...defaultTraceSummary,
+      traceID: traceB,
+      rootSpan: { name: 'POST /api/v2/orders', serviceName: 'api' },
+    })
+
+    const view = renderWithContexts(StepTraceLink, {
+      traceID: traceB,
+      spanID: spanB,
+      variant: 'named',
+    })
+
+    await waitFor(() => {
+      const link = screen.getByRole('link', {
+        name: `stripe/create-charge: Open span ${spanB} in trace ${traceB}`,
+      })
+      expect(link).toHaveClass('step-trace-link', 'step-trace-link--named')
+      expect(link).toHaveAttribute('href', `/traces/${traceB}?span=${spanB}`)
+      expect(link).toHaveTextContent('stripe/create-charge')
+      expect(link.textContent).not.toContain(traceB.slice(0, 8))
+      expect(link.textContent).not.toContain(spanB.slice(0, 8))
+    })
+
+    // Trace-only reference resolves root span name.
+    await view.rerender({
+      component: StepTraceLink,
+      componentProps: {
+        traceID: traceB,
+        spanID: null,
+        variant: 'named',
+      },
+    })
+    await waitFor(() => {
+      const link = screen.getByRole('link', {
+        name: `POST /api/v2/orders: Open trace ${traceB}`,
+      })
+      expect(link).toHaveAttribute('href', `/traces/${traceB}`)
+      expect(link).toHaveTextContent('POST /api/v2/orders')
+    })
+
+    // Stored trace with missing span downgrades cleanly to trace link + (span unavailable).
+    getSpanTimings.mockResolvedValue([])
+    await view.rerender({
+      component: StepTraceLink,
+      componentProps: {
+        traceID: traceB,
+        spanID: '3333333333333333',
+        variant: 'named',
+      },
+    })
+    await waitFor(() => {
+      expect(screen.getByText('(span unavailable)')).toBeVisible()
+    })
+    const recoveredTraceLink = screen.getByRole('link', {
+      name: `POST /api/v2/orders: Open trace ${traceB}`,
+    })
+    expect(recoveredTraceLink).toHaveAttribute('href', `/traces/${traceB}`)
+    expect(recoveredTraceLink).toHaveTextContent('POST /api/v2/orders')
+
+    // Missing trace renders Trace unavailable with zero links, and resetting on swap prevents stale unavailable state.
+    getTraceSummary.mockResolvedValue(null)
+    await view.rerender({
+      component: StepTraceLink,
+      componentProps: {
+        traceID: traceA,
+        spanID: spanA,
+        variant: 'named',
+      },
+    })
+    await waitFor(() => {
+      expect(screen.getByText('Trace unavailable')).toBeVisible()
+    })
+    expect(screen.queryAllByRole('link')).toHaveLength(0)
+
+    clearEvalTelemetryCache()
+    let resolveSwap!: (rows: SpanTiming[]) => void
+    getSpanTimings.mockImplementation(
+      () =>
+        new Promise<SpanTiming[]>(resolve => {
+          resolveSwap = resolve
+        })
+    )
+    await view.rerender({
+      component: StepTraceLink,
+      componentProps: {
+        traceID: traceB,
+        spanID: spanB,
+        variant: 'icon',
+      },
+    })
+    expect(screen.queryByRole('img', { name: 'Trace unavailable' })).toBeNull()
+    resolveSwap([
+      {
+        ...defaultSpanTiming,
+        traceID: traceB,
+        spanID: spanB,
+        name: 'stripe/create-charge',
+      },
+    ])
+    await waitFor(() => {
+      const iconLink = screen.getByRole('link', {
+        name: `Open span ${spanB} in trace ${traceB}`,
+      })
+      expect(iconLink).toHaveClass('step-trace-link', 'step-trace-link--icon')
+      expect(iconLink).toHaveAttribute(
+        'href',
+        `/traces/${traceB}?span=${spanB}`
+      )
+      expect(iconLink.textContent?.trim()).toBe('')
+    })
+
+    // Icon span-missing and trace-missing states plus transient error fallback.
+    getSpanTimings.mockResolvedValue([])
+    getTraceSummary.mockResolvedValue({
+      ...defaultTraceSummary,
+      traceID: traceB,
+      rootSpan: { name: 'POST /api/v2/orders', serviceName: 'api' },
+    })
+    await view.rerender({
+      component: StepTraceLink,
+      componentProps: {
+        traceID: traceB,
+        spanID: '4444444444444444',
+        variant: 'icon',
+      },
+    })
+    await waitFor(() => {
+      expect(
+        screen.getByRole('link', {
+          name: `Open trace ${traceB} (span unavailable)`,
+        })
+      ).toHaveAttribute('href', `/traces/${traceB}`)
+    })
+
+    getTraceSummary.mockRejectedValueOnce(new Error('offline'))
+    await view.rerender({
+      component: StepTraceLink,
+      componentProps: {
+        traceID: 'dddddddddddddddddddddddddddddddd',
+        spanID: '5555555555555555',
+        variant: 'named',
+      },
+    })
+    await waitFor(() => {
+      expect(
+        screen.getByRole('link', {
+          name: 'Open span 5555555555555555 in trace dddddddddddddddddddddddddddddddd',
+        })
+      ).toHaveTextContent('Open span')
+    })
+    expect(screen.queryByText('Trace unavailable')).toBeNull()
+
+    getTraceSummary.mockResolvedValueOnce(null)
+    await view.rerender({
+      component: StepTraceLink,
+      componentProps: {
+        traceID: 'eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee',
+        spanID: null,
+        variant: 'icon',
+      },
+    })
+    await waitFor(() => {
+      expect(
+        screen.getByRole('img', { name: 'Trace unavailable' })
+      ).toBeVisible()
+    })
+    expect(screen.queryAllByRole('link')).toHaveLength(0)
+
+    view.unmount()
+  })
+
+  it('resolves step trace links in Steps fields without Trace context while omitting empty Metadata', async () => {
+    const baseRun = makeDetailRun()
+    const baseCase = baseRun.cases[0]!
+    const baseRes = baseCase.results[0]!
+    const sharedStepTrace = 'cccccccccccccccccccccccccccccccc'
+    const runFallbackTrace = 'dddddddddddddddddddddddddddddddd'
+    const runWithStepTrace: EvalRunDetail = {
+      ...baseRun,
+      traceID: runFallbackTrace,
+      spanID: 'eeeeeeeeeeeeeeee',
+      cases: [
+        {
+          ...baseCase,
+          results: [
+            {
+              ...baseRes,
+              traceID: null,
+              spanID: null,
+              steps: [
+                {
+                  ...baseRes.steps[0]!,
+                  id: 'ls-m1',
+                  ordinal: 0,
+                  kind: 'model',
+                  name: 'gpt-5',
+                  traceID: sharedStepTrace,
+                  spanID: 'span-ls-m1',
+                },
+              ],
+            },
+          ],
+        },
+      ],
+    }
+
+    const stepSel = resolveEvalSelection(
+      runWithStepTrace,
+      'case:case-1:step:ls-m1'
+    )!
+    expect(stepSel.kind).toBe('step')
+
+    const headerTrace = resolveEvalSelectionTraceRef(stepSel)
+    expect(headerTrace).toEqual({
+      traceID: sharedStepTrace,
+      spanID: 'span-ls-m1',
+    })
+    expect(buildEvalStoredMetadataAttributes(stepSel)).toEqual([])
+
+    getTraceSummary.mockResolvedValue({
+      ...defaultTraceSummary,
+      traceID: runFallbackTrace,
+    })
+    const caseViewSel = resolveEvalSelection(runWithStepTrace, 'case:case-1')!
+    const view = renderWithContexts(EvalDetails, {
+      selection: caseViewSel,
+      loading: false,
+      focusedStep: {
+        nonce: 1,
+        runID: 'run-1',
+        caseID: 'case-1',
+        resultID: 'res-1',
+        stepID: 'ls-m1',
+      },
+    })
+    const stepsSection = screen
+      .getByText('Steps')
+      .closest('[data-detail-section="steps"]') as HTMLElement
+    expect(screen.queryByRole('region', { name: 'Trace context' })).toBeNull()
+    const stepFieldsTable = within(stepsSection).getByRole('table', {
+      name: 'Selected step fields',
+    })
+    const stepRowGroup = within(stepFieldsTable).getByRole('group', {
+      name: 'step',
+    })
+    const stepTraceLink = await within(stepRowGroup).findByRole('link', {
+      name: new RegExp(`Open span span-ls-m1 in trace ${sharedStepTrace}$`),
+    })
+    expect(stepTraceLink).toHaveAttribute(
+      'href',
+      `/traces/${sharedStepTrace}?span=span-ls-m1`
+    )
+    expect(stepTraceLink).toHaveClass(
+      'step-trace-link',
+      'step-trace-link--named'
+    )
+    await waitFor(() => {
+      expect(stepTraceLink).toHaveTextContent('tool.kubectl_logs')
+      expect(stepTraceLink).toHaveAccessibleName(
+        `tool.kubectl_logs: Open span span-ls-m1 in trace ${sharedStepTrace}`
+      )
+    })
+    expect(stepTraceLink.textContent).not.toContain(sharedStepTrace.slice(0, 8))
+    expect(
+      within(stepFieldsTable).queryByRole('group', { name: 'trace_id' })
+    ).toBeNull()
+    expect(
+      screen.queryByRole('table', { name: 'Test case metadata' })
+    ).toBeNull()
+    view.unmount()
+  })
+
+  it('clamps tall structured step payloads with Show more and stabilizes native DetailNav pager + min-height when flipping steps', async () => {
+    const scrollHeightSpy = vi
+      .spyOn(HTMLElement.prototype, 'scrollHeight', 'get')
+      .mockReturnValue(240)
+    const rectSpy = vi
+      .spyOn(HTMLElement.prototype, 'getBoundingClientRect')
+      .mockReturnValue({
+        x: 0,
+        y: 0,
+        width: 320,
+        height: 210,
+        top: 0,
+        right: 320,
+        bottom: 210,
+        left: 0,
+        toJSON: () => ({}),
+      })
+
+    let view: ReturnType<typeof renderWithContexts> | undefined
+    try {
+      const base = makeDetailRun()
+      const baseCase = base.cases[0]!
+      const multiStepRun: EvalRunDetail = {
+        ...base,
+        cases: [
+          {
+            ...baseCase,
+            results: [
+              {
+                ...baseCase.results[0]!,
+                output: { kind: 'string', value: 'plain output' },
+                steps: [
+                  {
+                    ...baseCase.results[0]!.steps[0]!,
+                    id: 'st-long-1',
+                    ordinal: 0,
+                    name: 'short_step',
+                    cacheTokens: 120n,
+                    reasoningTokens: 45n,
+                    input: {
+                      kind: 'map',
+                      value: [
+                        {
+                          key: 'cmd',
+                          value: { kind: 'string', value: 'kubectl get pods' },
+                        },
+                      ],
+                    },
+                    output: {
+                      kind: 'map',
+                      value: [
+                        {
+                          key: 'stdout',
+                          value: { kind: 'string', value: 'pod-a Running' },
+                        },
+                      ],
+                    },
+                    payloadsLoaded: true,
+                  },
+                  {
+                    ...baseCase.results[0]!.steps[0]!,
+                    id: 'st-long-2',
+                    ordinal: 1,
+                    name: 'very_long_tool_step_name',
+                    input: {
+                      kind: 'map',
+                      value: [
+                        {
+                          key: 'cmd',
+                          value: { kind: 'string', value: 'cat /var/log/app' },
+                        },
+                      ],
+                    },
+                    output: {
+                      kind: 'map',
+                      value: [
+                        {
+                          key: 'stdout',
+                          value: { kind: 'string', value: 'log line 2' },
+                        },
+                      ],
+                    },
+                    payloadsLoaded: true,
+                  },
+                ],
+              },
+            ],
+          },
+        ],
+      }
+
+      const sel = resolveEvalSelection(multiStepRun, 'case:case-1')!
+      view = renderWithContexts(EvalDetails, { selection: sel, loading: false })
+
+      const pager = await screen.findByRole('group', {
+        name: 'step navigation',
+      })
+      expect(pager).toHaveClass('detail-nav')
+      expect(pager).toHaveTextContent('1 / 2 steps')
+      expect(
+        within(pager).getByRole('button', { name: 'First step' })
+      ).toBeDisabled()
+      expect(
+        within(pager).getByRole('button', { name: 'Previous step' })
+      ).toBeDisabled()
+      expect(
+        within(pager).getByRole('button', { name: 'Next step' })
+      ).toBeEnabled()
+      expect(
+        within(pager).getByRole('button', { name: 'Last step' })
+      ).toBeEnabled()
+
+      const stepsBubble = pager.closest(
+        '[data-detail-section="steps"]'
+      ) as HTMLElement
+      const stepFields = within(stepsBubble).getByRole('table', {
+        name: 'Selected step fields',
+      })
+      expect(stepFields).toHaveTextContent(
+        '6,800 (5,000 in / 1,800 out / 120 cached / 45 reasoning)'
+      )
+      const fieldsWrap = stepsBubble.querySelector(
+        '.step-fields-wrap'
+      ) as HTMLElement
+      await waitFor(() => {
+        expect(fieldsWrap.style.minHeight).toBe('210px')
+      })
+
+      const moreButtons = await within(stepsBubble).findAllByRole('button', {
+        name: 'Show more',
+      })
+      expect(moreButtons.length).toBeGreaterThanOrEqual(2)
+      await fireEvent.click(moreButtons[0]!)
+      expect(
+        within(stepsBubble).getByRole('button', { name: 'Show less' })
+      ).toHaveAttribute('aria-expanded', 'true')
+
+      // Flipping to Step 2 resets expanded structured disclosure back to collapsed.
+      await fireEvent.click(
+        within(pager).getByRole('button', { name: 'Next step' })
+      )
+      await waitFor(() => {
+        expect(pager).toHaveTextContent('2 / 2 steps')
+        expect(
+          within(stepsBubble).queryByRole('button', { name: 'Show less' })
+        ).toBeNull()
+      })
+    } finally {
+      view?.unmount()
+      scrollHeightSpy.mockRestore()
+      rectSpy.mockRestore()
+    }
+  })
+
+  it('preserves step bar SVG and rect DOM nodes when selecting steps or hydrating step payloads', async () => {
+    const widthSpy = vi
+      .spyOn(HTMLElement.prototype, 'clientWidth', 'get')
+      .mockReturnValue(360)
+    const heightSpy = vi
+      .spyOn(HTMLElement.prototype, 'clientHeight', 'get')
+      .mockReturnValue(176)
+
+    const onRequestStepDetail = vi.fn()
+    let view: ReturnType<typeof renderWithContexts> | undefined
+    try {
+      const baseRun = makeDetailRun()
+      const baseCase = baseRun.cases[0]!
+      const multiStepRun: EvalRunDetail = {
+        ...baseRun,
+        cases: [
+          {
+            ...baseCase,
+            results: [
+              {
+                ...baseCase.results[0]!,
+                steps: [
+                  {
+                    ...baseCase.results[0]!.steps[0]!,
+                    id: 'st-keep-1',
+                    ordinal: 0,
+                    name: 'step_one',
+                    inputTokens: 100n,
+                    outputTokens: 50n,
+                    input: null,
+                    output: null,
+                  },
+                  {
+                    ...baseCase.results[0]!.steps[0]!,
+                    id: 'st-keep-2',
+                    ordinal: 1,
+                    name: 'step_two',
+                    inputTokens: 200n,
+                    outputTokens: 80n,
+                    input: null,
+                    output: null,
+                  },
+                ],
+              },
+            ],
+          },
+        ],
+      }
+
+      const hydratedPayloads = new Map()
+      const viewSel = resolveEvalSelection(multiStepRun, 'case:case-1')!
+      view = renderWithContexts(EvalDetails, {
+        selection: viewSel,
+        loading: false,
+        hydratedStepPayloads: hydratedPayloads,
+        onRequestStepDetail,
+      })
+
+      const stepsSection = screen
+        .getByText('Steps')
+        .closest('[data-detail-section="steps"]') as HTMLElement
+      const svgBefore = stepsSection.querySelector('svg')!
+      const lineBefore = stepsSection.querySelector(
+        '[data-step-series="run-1:res-1"]'
+      )!
+
+      expect(svgBefore).not.toBeNull()
+      expect(lineBefore).not.toBeNull()
+      expect(
+        stepsSection.querySelector('[data-step-bar="run-1:st-keep-1"]')
+      ).toHaveClass('eval-step-dot--pinned')
+
+      await fireEvent.click(
+        within(stepsSection).getByRole('button', { name: 'Next step' })
+      )
+      await waitFor(() => {
+        expect(
+          within(stepsSection).getByRole('group', { name: 'step navigation' })
+        ).toHaveTextContent('2 / 2 steps')
+      })
+
+      expect(stepsSection.querySelector('svg')).toBe(svgBefore)
+      expect(
+        stepsSection.querySelector('[data-step-series="run-1:res-1"]')
+      ).toBe(lineBefore)
+      expect(
+        stepsSection.querySelector('[data-step-bar="run-1:st-keep-2"]')
+      ).toHaveClass('eval-step-dot--pinned')
+
+      const nextHydrated = new Map([
+        [
+          'run-1:st-keep-2',
+          {
+            runID: 'run-1',
+            caseID: 'case-1',
+            resultID: 'res-1',
+            step: {
+              ...multiStepRun.cases[0]!.results[0]!.steps[1]!,
+              payloadsLoaded: true,
+              input: {
+                kind: 'string' as const,
+                value: 'hydrated step 2 input',
+              },
+              output: {
+                kind: 'string' as const,
+                value: 'hydrated step 2 output',
+              },
+            },
+          },
+        ],
+      ])
+      await view.rerender({
+        component: EvalDetails,
+        componentProps: {
+          selection: resolveEvalSelection(
+            multiStepRun,
+            'case:case-1:step:st-keep-2'
+          ),
+          loading: false,
+          hydratedStepPayloads: nextHydrated,
+          onRequestStepDetail,
+        },
+      })
+
+      await waitFor(() => {
+        expect(
+          within(stepsSection).getByText('hydrated step 2 output')
+        ).toBeVisible()
+      })
+      expect(stepsSection.querySelector('svg')).toBe(svgBefore)
+      expect(
+        stepsSection.querySelector('[data-step-series="run-1:res-1"]')
+      ).toBe(lineBefore)
+    } finally {
+      view?.unmount()
+      widthSpy.mockRestore()
+      heightSpy.mockRestore()
+    }
+  })
+
+  it('scopes ErrorNavigationBadge, dims non-matching failed steps to 0.45, preserves errorPatternKey on hydration, and loads only focusedStep', async () => {
+    const widthSpy = vi
+      .spyOn(HTMLElement.prototype, 'clientWidth', 'get')
+      .mockReturnValue(360)
+    const heightSpy = vi
+      .spyOn(HTMLElement.prototype, 'clientHeight', 'get')
+      .mockReturnValue(176)
+
+    const onRequestStepDetail = vi.fn()
+    let view: ReturnType<typeof renderWithContexts> | undefined
+    try {
+      const baseRun = makeDetailRun()
+      const baseCase = baseRun.cases[0]!
+      const templateStep = baseCase.results[0]!.steps[0]!
+      const steps = [
+        {
+          ...templateStep,
+          id: 'st-other-fail',
+          ordinal: 0,
+          kind: 'tool',
+          name: 'loki_query',
+          hasError: true,
+          errorMessage: 'rate limit 429',
+          errorPatternKey: 'pat-429',
+          inputTokens: 100n,
+          outputTokens: 50n,
+          input: null,
+          output: null,
+          extras: null,
+          payloadsLoaded: false,
+        },
+        {
+          ...templateStep,
+          id: 'st-match-1',
+          ordinal: 1,
+          kind: 'tool',
+          name: 'grafana_query_prometheus',
+          hasError: true,
+          errorMessage: 'timeout after 5000ms',
+          errorPatternKey: 'pat-timeout',
+          inputTokens: 200n,
+          outputTokens: 80n,
+          input: null,
+          output: null,
+          extras: null,
+          payloadsLoaded: false,
+        },
+        {
+          ...templateStep,
+          id: 'st-match-2',
+          ordinal: 2,
+          kind: 'tool',
+          name: 'grafana_query_prometheus',
+          hasError: true,
+          errorMessage: 'timeout after 8000ms',
+          errorPatternKey: 'pat-timeout',
+          inputTokens: 150n,
+          outputTokens: 70n,
+          input: null,
+          output: null,
+          extras: null,
+          payloadsLoaded: false,
+        },
+      ]
+      const filteredRun: EvalRunDetail = {
+        ...baseRun,
+        cases: [
+          {
+            ...baseCase,
+            results: [
+              {
+                ...baseCase.results[0]!,
+                steps,
+              },
+            ],
+          },
+        ],
+      }
+
+      const hydratedPayloads = new Map([
+        [
+          'run-1:st-match-1',
+          {
+            runID: 'run-1',
+            caseID: 'case-1',
+            resultID: 'res-1',
+            step: {
+              ...steps[1]!,
+              // Simulate getEvalStep response omitting errorPatternKey
+              errorPatternKey: null,
+              payloadsLoaded: true,
+              input: { kind: 'string' as const, value: 'promql query' },
+              output: { kind: 'string' as const, value: 'timeout error' },
+            },
+          },
+        ],
+      ])
+
+      const matchedStepIDs = new Set(['st-match-1', 'st-match-2'])
+      view = renderWithContexts(EvalDetails, {
+        selection: resolveEvalSelection(filteredRun, 'case:case-1'),
+        focusedStep: {
+          nonce: 1,
+          runID: 'run-1',
+          caseID: 'case-1',
+          resultID: 'res-1',
+          stepID: 'st-match-1',
+        },
+        matchedStepIDs,
+        hydratedStepPayloads: new Map(),
+        onRequestStepDetail,
+      })
+
+      await waitFor(() => {
+        expect(onRequestStepDetail).toHaveBeenCalledTimes(1)
+        expect(onRequestStepDetail).toHaveBeenCalledWith('run-1', 'st-match-1')
+      })
+
+      await view.rerender({
+        component: EvalDetails,
+        componentProps: {
+          selection: resolveEvalSelection(filteredRun, 'case:case-1'),
+          focusedStep: {
+            nonce: 1,
+            runID: 'run-1',
+            caseID: 'case-1',
+            resultID: 'res-1',
+            stepID: 'st-match-1',
+          },
+          matchedStepIDs,
+          hydratedStepPayloads: hydratedPayloads,
+          onRequestStepDetail,
+        },
+      })
+
+      await waitFor(() => {
+        expect(screen.getByText('grafana_query_prometheus')).toBeVisible()
+      })
+
+      // Focused on matching step st-match-1 so step nav is 2 / 3 while error nav is scoped to [1/2 err]
+      expect(
+        screen.getByRole('group', { name: 'step navigation' })
+      ).toHaveTextContent('2 / 3 steps')
+      const errBadge = screen.getByRole('group', { name: 'Error navigation' })
+      expect(errBadge).toHaveTextContent('[1/2 err]')
+      expect(onRequestStepDetail).toHaveBeenCalledTimes(1)
+
+      // Advance scoped error nav to st-match-2 and verify chart dimming on st-other-fail
+      const nextErrBtn = within(errBadge).getByRole('button', {
+        name: 'Next error',
+      })
+      await fireEvent.click(nextErrBtn)
+      await waitFor(() => {
+        expect(errBadge).toHaveTextContent('[2/2 err]')
+        expect(
+          screen.getByRole('group', { name: 'step navigation' })
+        ).toHaveTextContent('3 / 3 steps')
+      })
+
+      const mutedDot = document.querySelector(
+        '[data-step-bar="run-1:st-other-fail"]'
+      )
+      const activeErrDot = document.querySelector(
+        '[data-step-bar="run-1:st-match-1"]'
+      )
+      expect(mutedDot).toHaveClass('eval-step-dot--muted-error')
+      expect(mutedDot).toHaveAttribute('data-step-bar-muted', 'true')
+      expect(activeErrDot).not.toHaveClass('eval-step-dot--muted-error')
+      expect(activeErrDot).not.toHaveAttribute('data-step-bar-muted')
+
+      // StepsBarcode dims non-matching failed slots as well
+      const barcodeView = renderWithContexts(StepsBarcode, {
+        variant: 'right',
+        stepCount: 3,
+        maxSteps: 3,
+        steps,
+        matchedStepIDs,
+        runColor: '#68a5d5',
+      })
+      const pills = barcodeView.container.querySelectorAll('button.seg-pill')
+      expect(pills[0]).toHaveClass('seg-pill--err-muted')
+      expect(pills[1]).toHaveClass('seg-pill--err')
+      expect(pills[1]).not.toHaveClass('seg-pill--err-muted')
+      barcodeView.unmount()
+    } finally {
+      view?.unmount()
+      widthSpy.mockRestore()
+      heightSpy.mockRestore()
+    }
+  })
+
+  it('shades multi-repeat single-run trials from runColor with visible #1/#2 labels, preserves vertical scroll on step chart, and suppresses empty-step tooltips', async () => {
+    const widthSpy = vi
+      .spyOn(HTMLElement.prototype, 'clientWidth', 'get')
+      .mockReturnValue(360)
+    const heightSpy = vi
+      .spyOn(HTMLElement.prototype, 'clientHeight', 'get')
+      .mockReturnValue(168)
+    const offsetWidthSpy = vi
+      .spyOn(HTMLElement.prototype, 'offsetWidth', 'get')
+      .mockReturnValue(360)
+    const offsetHeightSpy = vi
+      .spyOn(HTMLElement.prototype, 'offsetHeight', 'get')
+      .mockReturnValue(168)
+
+    try {
+      const baseRun = makeDetailRun()
+      const baseCase = baseRun.cases[0]!
+      const baseStep = baseCase.results[0]!.steps[0]!
+      const repeatRun: EvalRunDetail = {
+        ...baseRun,
+        cases: [
+          {
+            ...baseCase,
+            results: [
+              {
+                ...baseCase.results[0]!,
+                id: 'rep-1',
+                repeatIndex: 0,
+                steps: [
+                  {
+                    ...baseStep,
+                    id: 'r1-s1',
+                    ordinal: 0,
+                    name: 'alpha_tool',
+                    totalTokens: 3_000n,
+                    inputTokens: 2_000n,
+                    outputTokens: 1_000n,
+                  },
+                ],
+              },
+              {
+                ...baseCase.results[0]!,
+                id: 'rep-2',
+                repeatIndex: 1,
+                steps: [
+                  {
+                    ...baseStep,
+                    id: 'r2-s1',
+                    ordinal: 0,
+                    name: 'beta_tool',
+                    totalTokens: 1_800n,
+                    inputTokens: 1_200n,
+                    outputTokens: 600n,
+                  },
+                ],
+              },
+            ],
+          },
+        ],
+      }
+
+      const repeatView = renderWithContexts(EvalDetails, {
+        selection: resolveEvalSelection(repeatRun, 'case:case-1'),
+        runColor: '#68a5d5',
+        loading: false,
+      })
+      const stepsSection = screen
+        .getByText('Steps')
+        .closest<HTMLElement>('[data-detail-section="steps"]')!
+      const bar1Style =
+        stepsSection
+          .querySelector('[data-step-bar="run-1:r1-s1"]')
+          ?.getAttribute('style') ?? ''
+      const bar2Style =
+        stepsSection
+          .querySelector('[data-step-bar="run-1:r2-s1"]')
+          ?.getAttribute('style') ?? ''
+      expect(bar1Style).toContain('#68a5d5')
+      expect(bar2Style).toContain('color-mix(in oklch, #68a5d5')
+      expect(bar2Style).not.toContain('#bcd943')
+
+      const stepCard = within(stepsSection).getByRole('group', { name: 'step' })
+      expect(within(stepCard).getByText('#1')).toBeVisible()
+      expect(within(stepCard).getByText('#2')).toBeVisible()
+      repeatView.unmount()
+
+      // Long step sequence: zero horizontal scroll container, active ChartClipPath, pinned Step X label, and vertical scroll pass-through.
+      const manySteps = Array.from({ length: 30 }, (_, idx) => ({
+        ...baseStep,
+        id: `long-${idx + 1}`,
+        ordinal: idx,
+        name: `step_${idx + 1}`,
+        totalTokens: idx === 1 ? null : 1_000n + BigInt(idx * 100),
+        inputTokens: idx === 1 ? null : 700n + BigInt(idx * 50),
+        outputTokens: idx === 1 ? null : 300n + BigInt(idx * 50),
+        cost: null,
+        costCurrency: null,
+        hasError: false,
+        errorMessage: null,
+      }))
+      const longRun: EvalRunDetail = {
+        ...baseRun,
+        cases: [
+          {
+            ...baseCase,
+            hasError: false,
+            results: [
+              {
+                ...baseCase.results[0]!,
+                hasError: false,
+                errorMessage: null,
+                status: 'passed',
+                steps: manySteps,
+              },
+            ],
+          },
+        ],
+      }
+      const longView = renderWithContexts(EvalDetails, {
+        selection: resolveEvalSelection(longRun, 'case:case-1'),
+        loading: false,
+      })
+      const longStepsSection = screen
+        .getByText('Steps')
+        .closest<HTMLElement>('[data-detail-section="steps"]')!
+      expect(
+        longStepsSection.querySelector('.histogram-chart-scroll')
+      ).toBeNull()
+      expect(within(longStepsSection).getByText('Step')).toBeVisible()
+      expect(longStepsSection.querySelector('clipPath')).not.toBeNull()
+
+      // Full 30-step trajectory renders in one continuous line (connecting 29 positive steps across null step 2) with subtle single-series area tint.
+      const trajectoryLine = longStepsSection.querySelector(
+        'path.eval-step-line[data-step-series="run-1:res-1"]'
+      )
+      expect(trajectoryLine).not.toBeNull()
+      expect(trajectoryLine?.getAttribute('fill')).toBe('none')
+      const segments = trajectoryLine?.getAttribute('d')?.match(/[ML][^ML]+/g)
+      expect(segments).toHaveLength(29)
+      const areaTint = longStepsSection.querySelector('path.eval-step-area')
+      expect(areaTint).not.toBeNull()
+      expect(areaTint?.getAttribute('fill-opacity')).toBe('0.08')
+      const longXTicks = [
+        ...longStepsSection.querySelectorAll('.lc-axis-tick-label'),
+      ].map(el => el.textContent?.trim())
+      expect(longXTicks).toContain('1')
+      expect(longXTicks).toContain('30')
+
+      const plotEl = longStepsSection.querySelector('.eval-step-chart__plot')!
+      const verticalWheel = new WheelEvent('wheel', {
+        deltaY: 120,
+        deltaX: 0,
+        bubbles: true,
+        cancelable: true,
+      })
+      plotEl.dispatchEvent(verticalWheel)
+      expect(verticalWheel.defaultPrevented).toBe(false)
+      longView.unmount()
+
+      // Empty step hover never shows an empty .chart-hover-card while non-empty step does.
+      const twoStepWithEmptyRun: EvalRunDetail = {
+        ...baseRun,
+        cases: [
+          {
+            ...baseCase,
+            hasError: false,
+            results: [
+              {
+                ...baseCase.results[0]!,
+                hasError: false,
+                errorMessage: null,
+                steps: [
+                  {
+                    ...baseStep,
+                    id: 'populated-1',
+                    ordinal: 0,
+                    totalTokens: 5_000n,
+                    inputTokens: 4_000n,
+                    outputTokens: 1_000n,
+                    hasError: false,
+                  },
+                  {
+                    ...baseStep,
+                    id: 'empty-2',
+                    ordinal: 1,
+                    kind: 'tool',
+                    name: 'noop_tool',
+                    totalTokens: null,
+                    inputTokens: null,
+                    outputTokens: null,
+                    cost: null,
+                    hasError: false,
+                    errorMessage: null,
+                  },
+                ],
+              },
+            ],
+          },
+        ],
+      }
+      const tooltipView = renderWithContexts(EvalDetails, {
+        selection: resolveEvalSelection(twoStepWithEmptyRun, 'case:case-1'),
+        loading: false,
+      })
+      const tooltipContext = document.querySelector(
+        '.eval-step-chart .lc-tooltip-context'
+      ) as HTMLElement
+      await fireEvent.pointerMove(tooltipContext, { clientX: 80, clientY: 60 })
+      await waitFor(() => {
+        expect(document.querySelector('.chart-hover-card')).not.toBeNull()
+      })
+      await fireEvent.pointerMove(tooltipContext, { clientX: 290, clientY: 60 })
+      await waitFor(() => {
+        expect(document.querySelector('.chart-hover-card')).toBeNull()
+      })
+      tooltipView.unmount()
+    } finally {
+      widthSpy.mockRestore()
+      heightSpy.mockRestore()
+      offsetWidthSpy.mockRestore()
+      offsetHeightSpy.mockRestore()
+    }
+  })
+
+  it('supports keyboard tagging, noteDraftDirty protection across SSE updates, canonical export exclusion, and experiment-scope run summaries', async () => {
+    const run = makeDetailRun()
+    const annotatedRun: EvalRunDetail = {
+      ...run,
+      cases: [
+        {
+          ...run.cases[0]!,
+          localTags: ['flaky'],
+          localNote: 'Initial server note',
+        },
+        run.cases[1]!,
+      ],
+    }
+    let currentTags = ['flaky']
+    let currentNote: string | null = 'Initial server note'
+    let tagErr: string | null = null
+    let noteErr: string | null = null
+    let savedFlag = false
+
+    const onAddTag = vi.fn(async (_target, tag: string) => {
+      currentTags = [...currentTags, tag]
+      return true
+    })
+    const onRemoveTag = vi.fn(async (_target, tag: string) => {
+      currentTags = currentTags.filter(t => t !== tag)
+      return true
+    })
+    const onSaveNote = vi.fn(async (_target, note: string) => {
+      currentNote = note || null
+      savedFlag = true
+      return true
+    })
+
+    const selection = resolveEvalSelection(annotatedRun, 'case:case-1')!
+    const annotations = {
+      getState: () => ({
+        tags: currentTags,
+        note: currentNote,
+        tagPending: false,
+        notePending: false,
+        tagError: tagErr,
+        noteError: noteErr,
+        noteSaved: savedFlag,
+      }),
+      suggestions: [
+        { tag: 'bad grader', count: 5 },
+        { tag: 'follow up', count: 3 },
+      ],
+      onAddTag,
+      onRemoveTag,
+      onSaveNote,
+    }
+
+    const view = renderWithContexts(EvalDetails, {
+      selection,
+      run: annotatedRun,
+      loading: false,
+      annotations,
+    })
+
+    const annotationsTable = screen.getByRole('table', {
+      name: 'Local annotations',
+    })
+    expect(within(annotationsTable).getByText('flaky')).toBeVisible()
+    const noteInput = within(annotationsTable).getByRole('textbox', {
+      name: 'Local triage note',
+    }) as HTMLTextAreaElement
+    expect(noteInput.value).toBe('Initial server note')
+
+    // Canonical Copy payload excludes mutable local tags and notes.
+    expect(serializeEvalSelectionJSON(selection)).not.toContain('flaky')
+    expect(serializeEvalSelectionJSON(selection)).not.toContain(
+      'Initial server note'
+    )
+
+    // Keyboard tagging: open composer, add tag with Enter, pick suggestion, remove with Backspace, close with Escape.
+    await fireEvent.click(
+      within(annotationsTable).getByRole('button', { name: 'add tag' })
+    )
+    const tagInput = within(annotationsTable).getByRole('textbox', {
+      name: 'Add local tag',
+    }) as HTMLInputElement
+    await fireEvent.input(tagInput, { target: { value: ' Retry  Spike ' } })
+    await fireEvent.keyDown(tagInput, { key: 'Enter' })
+    expect(onAddTag).toHaveBeenCalledWith(
+      {
+        scopeKind: 'case',
+        evaluation: 'orca-bench-rca',
+        scopeKey: 'checkout-500',
+      },
+      'retry spike'
+    )
+
+    await view.rerender({
+      component: EvalDetails,
+      componentProps: {
+        selection,
+        run: annotatedRun,
+        loading: false,
+        annotations: { ...annotations },
+      },
+    })
+
+    await fireEvent.keyDown(tagInput, { key: 'ArrowDown' })
+    await fireEvent.keyDown(tagInput, { key: 'Enter' })
+    expect(onAddTag).toHaveBeenLastCalledWith(
+      {
+        scopeKind: 'case',
+        evaluation: 'orca-bench-rca',
+        scopeKey: 'checkout-500',
+      },
+      'bad grader'
+    )
+
+    await view.rerender({
+      component: EvalDetails,
+      componentProps: {
+        selection,
+        run: annotatedRun,
+        loading: false,
+        annotations: { ...annotations },
+      },
+    })
+
+    // Empty input + Backspace removes last tag.
+    expect(tagInput.value).toBe('')
+    await fireEvent.keyDown(tagInput, { key: 'Backspace' })
+    expect(onRemoveTag).toHaveBeenCalledWith(
+      {
+        scopeKind: 'case',
+        evaluation: 'orca-bench-rca',
+        scopeKey: 'checkout-500',
+      },
+      'bad grader'
+    )
+
+    await fireEvent.keyDown(tagInput, { key: 'Escape' })
+    expect(
+      within(annotationsTable).queryByRole('textbox', { name: 'Add local tag' })
+    ).toBeNull()
+
+    // noteDraftDirty preserves in-progress note typing when SSE/rerender pushes new server props.
+    await fireEvent.input(noteInput, {
+      target: { value: 'Drafting investigation note...' },
+    })
+    currentNote = 'Server background update'
+    await view.rerender({
+      component: EvalDetails,
+      componentProps: {
+        selection: {
+          ...selection,
+          evalCase: {
+            ...selection.evalCase,
+            localNote: 'Server background update',
+          },
+        },
+        run: annotatedRun,
+        loading: false,
+        annotations: { ...annotations },
+      },
+    })
+    expect(noteInput.value).toBe('Drafting investigation note...')
+
+    // Enter commits note and clears empty notes to delete.
+    await fireEvent.keyDown(noteInput, { key: 'Enter' })
+    expect(onSaveNote).toHaveBeenCalledWith(
+      {
+        scopeKind: 'case',
+        evaluation: 'orca-bench-rca',
+        scopeKey: 'checkout-500',
+      },
+      'Drafting investigation note...'
+    )
+    await view.rerender({
+      component: EvalDetails,
+      componentProps: {
+        selection,
+        run: annotatedRun,
+        loading: false,
+        annotations: { ...annotations },
+      },
+    })
+    await waitFor(() => {
+      expect(within(annotationsTable).getByText('saved')).toBeVisible()
+    })
+
+    await fireEvent.input(noteInput, { target: { value: '   ' } })
+    await fireEvent.blur(noteInput)
+    expect(onSaveNote).toHaveBeenLastCalledWith(
+      {
+        scopeKind: 'case',
+        evaluation: 'orca-bench-rca',
+        scopeKey: 'checkout-500',
+      },
+      ''
+    )
+
+    // FieldErrorMessage surfaces server validation error.
+    noteErr = 'Notes must be 2000 characters or fewer.'
+    await view.rerender({
+      component: EvalDetails,
+      componentProps: {
+        selection,
+        run: annotatedRun,
+        loading: false,
+        annotations: { ...annotations },
+      },
+    })
+    expect(within(annotationsTable).getByRole('alert')).toHaveTextContent(
+      'Notes must be 2000 characters or fewer.'
+    )
+
+    // Summary-only run (selection === null, run !== null) binds experiment scope.
+    const expOnlyRun: EvalRunDetail = {
+      ...annotatedRun,
+      id: 'run-summary-only',
+      name: 'summary-only',
+      cases: [],
+      localTags: ['baseline'],
+      localNote: 'Run summary note',
+    }
+    const expAddTag = vi.fn(async () => true)
+    await view.rerender({
+      component: EvalDetails,
+      componentProps: {
+        selection: null,
+        run: expOnlyRun,
+        loading: false,
+        annotations: {
+          getState: () => ({
+            tags: ['baseline'],
+            note: 'Run summary note',
+            tagPending: false,
+            notePending: false,
+            tagError: null,
+            noteError: null,
+            noteSaved: false,
+          }),
+          onAddTag: expAddTag,
+        },
+      },
+    })
+    await fireEvent.click(screen.getByRole('button', { name: 'add tag' }))
+    const expTagInput = screen.getByRole('textbox', { name: 'Add local tag' })
+    await fireEvent.input(expTagInput, { target: { value: 'candidate' } })
+    await fireEvent.keyDown(expTagInput, { key: 'Enter' })
+    expect(expAddTag).toHaveBeenCalledWith(
+      { scopeKind: 'experiment', evaluation: '', scopeKey: 'run-summary-only' },
+      'candidate'
+    )
+
+    view.unmount()
+  })
+})
