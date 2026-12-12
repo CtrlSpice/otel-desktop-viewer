@@ -5,8 +5,10 @@ import {
   DenseUnion,
   Field,
   Float64,
+  Int32,
   Int64,
   Map_,
+  RecordBatchStreamWriter,
   Struct,
   Table,
   Utf8,
@@ -119,5 +121,42 @@ describe('Arrow-backed access', () => {
     expect(frame.cell('name', 0).isNull).toBe(true)
     expect(frame.accessor('name')(1).text()).toBe('雪')
     expect(() => frame.column('missing')).toThrow('missing column')
+  })
+
+  it('rejects a truncated stream whose final data word happens to match EOS bytes', () => {
+    // Int32 [-1, 0] encodes as little-endian ff ff ff ff 00 00 00 00 at the end of the batch body.
+    const table = new Table({
+      values: vectorFromArray([-1, 0], new Int32()),
+    })
+    const full = tableToIPC(table, 'stream')
+    const truncatedBeforeEos = full.subarray(0, full.length - 8)
+    expect(Array.from(truncatedBeforeEos.subarray(-8))).toEqual([
+      255, 255, 255, 255, 0, 0, 0, 0,
+    ])
+    expect(() => decodeArrow(truncatedBeforeEos, 2n)).toThrow('Incomplete')
+    expect(decodeArrow(full, 2n).cell('values', 0).integer()).toBe(-1n)
+  })
+
+  it('rejects a bare 8-byte EOS marker with no schema message', () => {
+    const bareEos = new Uint8Array([255, 255, 255, 255, 0, 0, 0, 0])
+    expect(() => decodeArrow(bareEos, 0n)).toThrow('missing schema')
+  })
+
+  it('accepts a valid 0-row stream with a schema and rejects trailing bytes after EOS', () => {
+    const empty = tableToIPC(
+      new Table({ values: vectorFromArray([], new Int32()) }),
+      'stream'
+    )
+    expect(decodeArrow(empty, 0n).length).toBe(0)
+
+    const multi = RecordBatchStreamWriter.writeAll([
+      ...new Table({ values: vectorFromArray([-1, 0], new Int32()) }).batches,
+      ...new Table({ values: vectorFromArray([1, 2], new Int32()) }).batches,
+    ]).toUint8Array(true)
+    expect(decodeArrow(multi, 4n).length).toBe(4)
+
+    const withTrailing = new Uint8Array(empty.length + 4)
+    withTrailing.set(empty)
+    expect(() => decodeArrow(withTrailing, 0n)).toThrow('Incomplete')
   })
 })

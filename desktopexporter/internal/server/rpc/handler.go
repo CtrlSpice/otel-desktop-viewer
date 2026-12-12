@@ -95,6 +95,9 @@ func handlerSnapshotRead[T any](ctx context.Context, h *Handler, fn func(tx *sql
 }
 
 func (h *Handler) Handle(ctx context.Context, req *jsonrpc2.Request) (any, error) {
+	if _, ok := knownRPCMethods[req.Method]; !ok {
+		return nil, jsonrpc2.ErrMethodNotFound
+	}
 	// Object params are rewritten into the positional array every handler
 	// below already reads, so named and positional calls share one code path
 	// and cannot drift apart. Array params pass through untouched.
@@ -188,6 +191,43 @@ func (h *Handler) Handle(ctx context.Context, req *jsonrpc2.Request) (any, error
 	default:
 		return nil, jsonrpc2.ErrMethodNotFound
 	}
+}
+
+var knownRPCMethods = map[string]struct{}{
+	"getServiceCount":                       {},
+	"getServiceLabels":                      {},
+	"rpc.discover":                          {},
+	"searchTraceSummaries":                  {},
+	"getTraceView":                          {},
+	"getTraceOverview":                      {},
+	"getSpan":                               {},
+	"searchLogSummaries":                    {},
+	"searchLogPage":                         {},
+	"getLogErrorNavigation":                 {},
+	"getTraceLogSummaries":                  {},
+	"getLog":                                {},
+	"searchMetricSummaries":                 {},
+	"getMetric":                             {},
+	"getMetricSeries":                       {},
+	"getMetricSeriesOrder":                  {},
+	"getMetricView":                         {},
+	"getMetricAggregateView":                {},
+	"clearTraces":                           {},
+	"clearLogs":                             {},
+	"clearMetrics":                          {},
+	"deleteMetric":                          {},
+	"deleteSpansByTraceID":                  {},
+	"deleteLogsByRefs":                      {},
+	"getTraceAttributeDefinitions":          {},
+	"getLogAttributeDefinitions":            {},
+	"getMetricAttributeDefinitions":         {},
+	"getFieldValueCompletions":              {},
+	"searchAttributeMatches":                {},
+	"getTraceAttributeDefinitionsByTraceID": {},
+	"getStats":                              {},
+	"discoverTelemetry":                     {},
+	"getTraceSpanCount":                     {},
+	"query":                                 {},
 }
 
 func (h *Handler) clearSignal(

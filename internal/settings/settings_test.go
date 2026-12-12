@@ -527,6 +527,13 @@ func TestFormatByteLimit(t *testing.T) {
 	assert.Equal(t, "1GB", FormatByteLimit(1<<30))
 	assert.Equal(t, "1536MB", FormatByteLimit(1536<<20))
 	assert.Equal(t, "8GB", FormatByteLimit(8<<30))
+
+	maxFormatted := FormatByteLimit(math.MaxInt64)
+	assert.Equal(t, "8796093022207MB", maxFormatted)
+	parsedMax, err := ParseByteSize(maxFormatted)
+	require.NoError(t, err)
+	assert.Greater(t, parsedMax, int64(0))
+	assert.LessOrEqual(t, parsedMax, int64(math.MaxInt64))
 }
 
 func TestSaveFileEnforcesMaxSettingsFileBytesBeforeWrite(t *testing.T) {

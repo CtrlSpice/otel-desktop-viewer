@@ -83,10 +83,12 @@ export function computeHeatmapLayout(opts: {
   return layoutForCellSize({ plotInsetX, columnCount, cellSize })
 }
 
+const SCROLL_TOLERANCE_PX = 1e-6
+
 /** True when the chart is wider than its container and should scroll. */
 export function heatmapNeedsHorizontalScroll(
   layout: HeatmapLayout,
   containerWidth: number
 ): boolean {
-  return layout.chartWidth > Math.max(containerWidth, 1)
+  return layout.chartWidth > Math.max(containerWidth, 1) + SCROLL_TOLERANCE_PX
 }

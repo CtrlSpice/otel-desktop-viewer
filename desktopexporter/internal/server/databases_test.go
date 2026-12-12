@@ -161,4 +161,16 @@ func TestDatabaseEndpointErrors(t *testing.T) {
 	w = httptest.NewRecorder()
 	s.server.Handler.ServeHTTP(w, canceledGet)
 	require.Equal(t, http.StatusRequestTimeout, w.Code)
+
+	// Case-folded keys must be rejected with 400 Bad Request on both POST and PUT.
+	for _, tc := range []struct {
+		method, path, body string
+	}{
+		{http.MethodPost, "/api/databases", `{"NAME":"alias.duckdb"}`},
+		{http.MethodPost, "/api/databases", `{"name":"a.duckdb","NAME":"b.duckdb"}`},
+		{http.MethodPut, "/api/databases/active", `{"Name":"alias.duckdb"}`},
+	} {
+		resp := doReq(managedSrv, tc.method, tc.path, tc.body)
+		require.Equal(t, http.StatusBadRequest, resp.Code, "%s %s %s", tc.method, tc.path, tc.body)
+	}
 }

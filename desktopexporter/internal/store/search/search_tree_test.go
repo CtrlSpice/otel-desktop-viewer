@@ -138,7 +138,7 @@ func TestBuildOperatorCondition(t *testing.T) {
 			expression:     "Name",
 			operator:       "CONTAINS",
 			value:          "test",
-			expectedSQL:    "Name like $3",
+			expectedSQL:    `Name like $3 escape '\'`,
 			expectedParams: []NamedParam{{"value_2", "%test%"}},
 		},
 		{
@@ -146,7 +146,7 @@ func TestBuildOperatorCondition(t *testing.T) {
 			expression:     "Name",
 			operator:       "^",
 			value:          "test",
-			expectedSQL:    "Name like $3",
+			expectedSQL:    `Name like $3 escape '\'`,
 			expectedParams: []NamedParam{{"value_2", "test%"}},
 		},
 		{
@@ -154,7 +154,7 @@ func TestBuildOperatorCondition(t *testing.T) {
 			expression:     "Name",
 			operator:       "$",
 			value:          "span",
-			expectedSQL:    "Name like $3",
+			expectedSQL:    `Name like $3 escape '\'`,
 			expectedParams: []NamedParam{{"value_2", "%span"}},
 		},
 		{
@@ -162,7 +162,7 @@ func TestBuildOperatorCondition(t *testing.T) {
 			expression:     "Name",
 			operator:       "NOT CONTAINS",
 			value:          "test",
-			expectedSQL:    "Name not like $3",
+			expectedSQL:    `Name not like $3 escape '\'`,
 			expectedParams: []NamedParam{{"value_2", "%test%"}},
 		},
 		{
@@ -275,7 +275,7 @@ func TestBuildOperatorCondition(t *testing.T) {
 			expression:     "s.SearchText {COND}",
 			operator:       "CONTAINS",
 			value:          "test",
-			expectedSQL:    "s.SearchText like $3",
+			expectedSQL:    `s.SearchText like $3 escape '\'`,
 			expectedParams: []NamedParam{{"value_2", "%test%"}},
 		},
 		{
@@ -820,7 +820,7 @@ func TestBuildSearchSQL_GlobalORs(t *testing.T) {
 	timeCondition, timeParams := TimePredicate("StartTime", &start, &end)
 	_, where, args, err := BuildSearchSQL(query, mapper, timeCondition, timeParams)
 	require.NoError(t, err)
-	assert.Contains(t, where, "SearchText like $3 or Name like $4")
+	assert.Contains(t, where, `SearchText like $3 escape '\' or Name like $4 escape '\'`)
 	assert.Contains(t, args, "%test%")
 }
 
@@ -907,6 +907,142 @@ func TestTimePredicateShapes(t *testing.T) {
 			gotSQL, gotArgs := TimePredicate("ts", tc.start, tc.end)
 			assert.Equal(t, tc.wantSQL, gotSQL)
 			assert.Equal(t, tc.wantArgs, gotArgs)
+		})
+	}
+}
+
+func TestBuildOperatorCondition_EscapesLikeMetacharacters(t *testing.T) {
+	for _, tc := range []struct {
+		operator string
+		wantSQL  string
+		wantBind string
+	}{
+		{"CONTAINS", `Name like $1 escape '\'`, `%a\_b\%c\\d%`},
+		{"NOT CONTAINS", `Name not like $1 escape '\'`, `%a\_b\%c\\d%`},
+		{"^", `Name like $1 escape '\'`, `a\_b\%c\\d%`},
+		{"$", `Name like $1 escape '\'`, `%a\_b\%c\\d`},
+		{"LIKE", "Name like $1", `a_b%c\d`},
+		{"NOT LIKE", "Name not like $1", `a_b%c\d`},
+	} {
+		t.Run(tc.operator, func(t *testing.T) {
+			params := []NamedParam{}
+			gotSQL, err := BuildOperatorCondition(Text("Name"), &Query{
+				FieldOperator: tc.operator,
+				Value:         `a_b%c\d`,
+			}, &params)
+			require.NoError(t, err)
+			assert.Equal(t, tc.wantSQL, gotSQL)
+			assert.Equal(t, []NamedParam{{"value_0", tc.wantBind}}, params)
+		})
+	}
+
+	db, err := sql.Open("duckdb", "")
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, db.Close()) })
+
+	for _, operator := range []string{"CONTAINS", "NOT CONTAINS", "^", "$"} {
+		params := []NamedParam{}
+		cond, err := BuildOperatorCondition(Text("v"), &Query{
+			FieldOperator: operator,
+			Value:         `100%_a\b`,
+		}, &params)
+		require.NoError(t, err)
+		var matched int
+		query := "select count(*) from (values ('x100%_a\\by'), ('100%_a\\b'), ('x100%_a\\b'), ('x100Xa\\by'), ('x100X1a\\by')) t(v) where " + cond
+		require.NoError(t, db.QueryRow(query, params[0].Value).Scan(&matched))
+		switch operator {
+		case "CONTAINS":
+			assert.Equal(t, 3, matched)
+		case "NOT CONTAINS":
+			assert.Equal(t, 2, matched)
+		case "^":
+			assert.Equal(t, 1, matched)
+		case "$":
+			assert.Equal(t, 2, matched)
+		}
+	}
+}
+
+func TestBuildOperatorCondition_ValidatesRegexp(t *testing.T) {
+	for _, operator := range []string{"REGEXP", "NOT REGEXP"} {
+		_, err := BuildOperatorCondition(Text("Name"), &Query{
+			FieldOperator: operator,
+			Value:         "[unclosed",
+		}, new([]NamedParam))
+		assert.ErrorIs(t, err, ErrInvalidQuery)
+	}
+}
+
+func TestBuildOperatorCondition_BooleanCasingNormalization(t *testing.T) {
+	kind, mode, err := AttributeKind("boolean")
+	require.NoError(t, err)
+	assert.Equal(t, "bool", kind)
+	assert.Equal(t, BooleanOperand, mode)
+
+	kindShort, modeShort, err := AttributeKind("bool")
+	require.NoError(t, err)
+	assert.Equal(t, "bool", kindShort)
+	assert.Equal(t, BooleanOperand, modeShort)
+
+	params := []NamedParam{}
+	cond, err := BuildOperatorCondition(
+		AttributeExpression("try_cast(a as varchar)", "bool", BooleanOperand),
+		&Query{FieldOperator: "=", Value: "TRUE"},
+		&params,
+	)
+	require.NoError(t, err)
+	assert.Equal(t, "try_cast(a as varchar) = $1", cond)
+	assert.Equal(t, []NamedParam{{"value_0", "true"}}, params)
+
+	params = nil
+	cond, err = BuildOperatorCondition(
+		AttributeExpression("try_cast(a as varchar)", "bool", BooleanOperand),
+		&Query{FieldOperator: "IN", Value: `["False","TRUE"]`},
+		&params,
+	)
+	require.NoError(t, err)
+	assert.Equal(t, "try_cast(a as varchar) in $1", cond)
+	assert.Equal(t, []NamedParam{{"value_0", []any{"false", "true"}}}, params)
+
+	for _, invalid := range []struct {
+		op  string
+		val string
+	}{
+		{"=", "maybe"},
+		{"!=", "1"},
+		{"CONTAINS", "TRUE"},
+		{"IN", `["true","nope"]`},
+	} {
+		_, err := BuildOperatorCondition(
+			AttributeExpression("try_cast(a as varchar)", "bool", BooleanOperand),
+			&Query{FieldOperator: invalid.op, Value: invalid.val},
+			new([]NamedParam),
+		)
+		assert.ErrorIs(t, err, ErrInvalidQuery)
+	}
+}
+
+func TestBuildOperatorCondition_NegativeZeroTimestampEqualityAndIN(t *testing.T) {
+	for _, value := range []string{"-0", "-0.0", "-0e0"} {
+		t.Run("scalar/"+value, func(t *testing.T) {
+			params := []NamedParam{}
+			cond, err := BuildOperatorCondition(Timestamp("s.start_time"), &Query{
+				FieldOperator: "=",
+				Value:         value,
+			}, &params)
+			require.NoError(t, err)
+			assert.Equal(t, "s.start_time = $1::ubigint", cond)
+			assert.Equal(t, []NamedParam{{"value_0", unsignedScalar(0)}}, params)
+		})
+		t.Run("list/"+value, func(t *testing.T) {
+			params := []NamedParam{}
+			cond, err := BuildOperatorCondition(Timestamp("s.start_time"), &Query{
+				FieldOperator: "IN",
+				Value:         `["` + value + `"]`,
+			}, &params)
+			require.NoError(t, err)
+			assert.Equal(t, "s.start_time in cast($1 as ubigint[])", cond)
+			assert.Equal(t, []NamedParam{{"value_0", []uint64{0}}}, params)
 		})
 	}
 }

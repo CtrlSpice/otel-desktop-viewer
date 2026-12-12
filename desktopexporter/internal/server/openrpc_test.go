@@ -644,3 +644,32 @@ func TestOpenRPCExactTimeInputs(t *testing.T) {
 	require.NoError(t, err)
 	assert.True(t, bytes.Contains(encoded, []byte(`"maximum":18446744073709551615`)))
 }
+
+func TestOpenRPCSplitsTraceColumnFromLogColumn(t *testing.T) {
+	doc := apidoc.OpenRPCDocument()
+	schemas := doc["components"].(map[string]any)["schemas"].(map[string]any)
+	traceCol, hasTraceCol := schemas["TraceColumn"].(map[string]any)
+	require.True(t, hasTraceCol)
+	traceProps := traceCol["properties"].(map[string]any)
+	assert.Equal(t, []string{"span", "resource", "scope"}, traceProps["source"].(map[string]any)["enum"])
+	assert.NotContains(t, traceProps, "kind")
+	assert.Equal(t, []string{"source", "key"}, traceCol["required"])
+
+	byMethod := map[string]apidoc.RPCMethodDescription{}
+	for _, m := range doc["methods"].([]apidoc.RPCMethodDescription) {
+		byMethod[m.Name] = m
+	}
+
+	columnRef := func(methodName string) string {
+		for _, p := range byMethod[methodName].Params {
+			if p.Name == "columns" {
+				arr := p.Schema["anyOf"].([]any)[0].(map[string]any)
+				return arr["items"].(map[string]any)["$ref"].(string)
+			}
+		}
+		t.Fatalf("method %s missing columns param", methodName)
+		return ""
+	}
+	assert.Equal(t, "#/components/schemas/TraceColumn", columnRef("getTraceView"))
+	assert.Equal(t, "#/components/schemas/LogColumn", columnRef("searchLogPage"))
+}

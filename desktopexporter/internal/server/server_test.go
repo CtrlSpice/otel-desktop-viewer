@@ -701,3 +701,59 @@ func TestRPCHandlerRejectsNotificationEnvelopes(t *testing.T) {
 	}))
 	assert.Equal(t, 1, count, "notification must not invoke clearLogs")
 }
+
+func TestRPCPreservesExactLargeIntegerIDsAndRejectsMalformedRegexWith400Or32007(t *testing.T) {
+	str, err := store.NewStore(context.Background(), "", zap.NewNop())
+	require.NoError(t, err)
+	defer str.Close()
+
+	s, err := NewServer("127.0.0.1:0", 0, str, zap.NewNop(), telemetry.Disabled())
+	require.NoError(t, err)
+
+	postRPC := func(body string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, "/rpc", strings.NewReader(body))
+		w := httptest.NewRecorder()
+		s.server.Handler.ServeHTTP(w, req)
+		return w
+	}
+
+	for _, idToken := range []string{"9007199254740993", "18446744073709551615", "0", `"abc-123"`} {
+		w := postRPC(`{"jsonrpc":"2.0","id":` + idToken + `,"method":"getStats","params":[]}`)
+		require.Equal(t, http.StatusOK, w.Code)
+		var env map[string]json.RawMessage
+		require.NoError(t, json.Unmarshal(w.Body.Bytes(), &env))
+		assert.Equal(t, idToken, strings.TrimSpace(string(env["id"])), "exact JSON-RPC id %s must survive round-trip", idToken)
+		assert.Nil(t, env["error"])
+	}
+
+	for _, badID := range []string{"1.5", "true", "[]", "{}"} {
+		w := postRPC(`{"jsonrpc":"2.0","id":` + badID + `,"method":"getStats","params":[]}`)
+		require.Equal(t, http.StatusOK, w.Code)
+		var resp struct {
+			Error struct {
+				Code int `json:"code"`
+			} `json:"error"`
+		}
+		require.NoError(t, json.Unmarshal(w.Body.Bytes(), &resp))
+		assert.Equal(t, -32600, resp.Error.Code, badID)
+	}
+
+	// Verify M3: malformed regex query returns JSON-RPC -32007 on /rpc and HTTP 400 on /api/data/.
+	malformedQuery := `{"id":"q1","type":"condition","query":{"field":{"name":"body","searchScope":"field"},"fieldOperator":"REGEXP","value":"[unclosed"}}`
+	rpcW := postRPC(`{"jsonrpc":"2.0","id":9007199254740993,"method":"searchLogSummaries","params":{"startTime":null,"endTime":null,"query":` + malformedQuery + `}}`)
+	require.Equal(t, http.StatusOK, rpcW.Code)
+	var errEnv struct {
+		ID    json.RawMessage `json:"id"`
+		Error struct {
+			Code int `json:"code"`
+		} `json:"error"`
+	}
+	require.NoError(t, json.Unmarshal(rpcW.Body.Bytes(), &errEnv))
+	assert.Equal(t, "9007199254740993", strings.TrimSpace(string(errEnv.ID)))
+	assert.Equal(t, rpc.ErrCodeInvalidQuery, errEnv.Error.Code)
+
+	arrowReq := httptest.NewRequest(http.MethodPost, "/api/data/searchLogPage", strings.NewReader(`{"startTime":null,"endTime":null,"query":`+malformedQuery+`}`))
+	arrowW := httptest.NewRecorder()
+	s.server.Handler.ServeHTTP(arrowW, arrowReq)
+	require.Equal(t, http.StatusBadRequest, arrowW.Code)
+}

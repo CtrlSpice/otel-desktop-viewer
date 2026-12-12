@@ -244,14 +244,26 @@ func (s *Store) restorePrevious(oldPath string, oldCommits *commitbridge.Observe
 }
 
 func sameFilePath(a, b string) bool {
-	if a == b {
+	cleanA := filepath.Clean(a)
+	cleanB := filepath.Clean(b)
+	if cleanA == cleanB {
 		return true
 	}
-	ai, err := os.Stat(a)
+	// Distinct filenames (such as a hard link alias) must switch paths so the
+	// live Store.DBPath and session metadata never diverge.
+	if filepath.Base(cleanA) != filepath.Base(cleanB) {
+		return false
+	}
+	dirA, errA := filepath.EvalSymlinks(filepath.Dir(cleanA))
+	dirB, errB := filepath.EvalSymlinks(filepath.Dir(cleanB))
+	if errA != nil || errB != nil || dirA != dirB {
+		return false
+	}
+	ai, err := os.Stat(cleanA)
 	if err != nil {
 		return false
 	}
-	bi, err := os.Stat(b)
+	bi, err := os.Stat(cleanB)
 	return err == nil && os.SameFile(ai, bi)
 }
 

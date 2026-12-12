@@ -147,6 +147,10 @@ func OpenRPCDocument() map[string]any {
 			}, "source", "kind", "key", "present", "valueType", "preview")),
 		}, "logRef", "timestamp", "severityText", "severityNumber", "serviceName", "bodyPreview")),
 		"LogPage": rpcObject(map[string]any{"logs": rpcSchemaRef("LogSummaries"), "total": integer}, "logs", "total"),
+		"TraceColumn": rpcObject(map[string]any{
+			"source": map[string]any{"enum": []string{"span", "resource", "scope"}},
+			"key":    text,
+		}, "source", "key"),
 		"LogColumn": rpcObject(map[string]any{
 			"source": map[string]any{"enum": []string{"log", "resource", "scope"}},
 			"kind":   map[string]any{"enum": []string{"field", "attribute"}}, "key": text,
@@ -320,8 +324,16 @@ func OpenRPCDocument() map[string]any {
 				schema = rpcSchemaRef("IntInput")
 				description = "Number of matches to skip. Minimum: 0. Omit or pass null for 0. At or beyond total, logs is empty and total stays the same."
 			case "columns":
-				schema = rpcArray(rpcSchemaRef("LogColumn"))
-				description = "Select each source/kind/key once. columnValues follows request order. Omit columns or pass [] for summaries alone. Attribute keys may be empty.\n\nAllowed fields by source:\n- log: timeUnixNano, observedTimeUnixNano, severityText, severityNumber, traceId, spanId, eventName, body, flags, droppedAttributesCount.\n- resource: schemaUrl, droppedAttributesCount.\n- scope: name, version, schemaUrl, droppedAttributesCount."
+				if spec.name == "getTraceView" || spec.name == "getTraceColumnPreviews" {
+					schema = rpcArray(rpcSchemaRef("TraceColumn"))
+					description = "Select attributes for waterfall columns. Attribute keys may be empty."
+					if spec.name == "getTraceView" {
+						description = "Select attributes for waterfall columns. Omit columns or pass [] for none. Attribute keys may be empty."
+					}
+				} else {
+					schema = rpcArray(rpcSchemaRef("LogColumn"))
+					description = "Select each source/kind/key once. columnValues follows request order. Omit columns or pass [] for summaries alone. Attribute keys may be empty.\n\nAllowed fields by source:\n- log: timeUnixNano, observedTimeUnixNano, severityText, severityNumber, traceId, spanId, eventName, body, flags, droppedAttributesCount.\n- resource: schemaUrl, droppedAttributesCount.\n- scope: name, version, schemaUrl, droppedAttributesCount."
+				}
 			case "limit":
 				schema = rpcSchemaRef("IntInput")
 				description = "Positive int64. Omit or pass null for no limit."

@@ -26,6 +26,7 @@ import (
 	"go.opentelemetry.io/collector/pdata/pmetric"
 	"go.opentelemetry.io/collector/pdata/ptrace"
 	"go.uber.org/zap/zaptest"
+	"golang.org/x/exp/jsonrpc2"
 )
 
 func TestDiscoveryQueryResultColumns(t *testing.T) {
@@ -38,7 +39,14 @@ func TestDiscoveryQueryResultColumns(t *testing.T) {
 			}))
 		}
 		for _, kind := range []string{"services", "keys", "values"} {
-			options := map[string]any{"kind": kind, "signal": "traces", "ownerType": "span", "key": "http.method"}
+			options := map[string]any{"kind": kind}
+			if kind == "keys" || kind == "values" {
+				options["signal"] = "traces"
+				options["ownerType"] = "span"
+			}
+			if kind == "values" {
+				options["key"] = "http.method"
+			}
 			for _, filtered := range []bool{false, true} {
 				if filtered {
 					options["queries"] = map[string]any{}
@@ -68,8 +76,13 @@ func TestDiscoveryNULStrings(t *testing.T) {
 		return spans.Ingest(ctx, conn, data)
 	}))
 	for _, kind := range []string{"services", "keys", "values"} {
-		options := map[string]any{"kind": kind, "signal": "traces", "ownerType": "span", "key": "a\x00'b", "serviceName": "svc\x00'雪", "namespace": "ns\x00", "term": "\x00"}
+		options := map[string]any{"kind": kind, "serviceName": "svc\x00'雪", "namespace": "ns\x00", "term": "\x00"}
+		if kind == "keys" || kind == "values" {
+			options["signal"] = "traces"
+			options["ownerType"] = "span"
+		}
 		if kind == "values" {
+			options["key"] = "a\x00'b"
 			// Value filtering searches the received JSON representation.
 			options["term"] = `\u0000`
 		}
@@ -674,6 +687,7 @@ func TestDiscoveryKindCountsDistinctRecordsWithinOwnerAndSignal(t *testing.T) {
 				for key, value := range params["options"].(map[string]any) {
 					homeOptions[key] = value
 				}
+				delete(homeOptions, "signal")
 				queries := map[string]any{"traces": false, "metrics": false, "logs": false}
 				queries[tc.signal] = nil
 				if tc.signal == "traces" {
@@ -996,7 +1010,16 @@ func TestDiscoverySQLInputBoundaries(t *testing.T) {
 	span.Attributes().PutStr(hostile, hostile)
 	require.NoError(t, h.store.WithConn(func(conn driver.Conn) error { return spans.Ingest(t.Context(), conn, data) }))
 	for _, kind := range []string{"services", "keys", "values", "home-values"} {
-		options := map[string]any{"kind": kind, "signal": "traces", "ownerType": "span", "key": hostile, "serviceName": hostile, "namespace": hostile, "queries": map[string]any{}}
+		options := map[string]any{"kind": kind, "serviceName": hostile, "namespace": hostile, "queries": map[string]any{}}
+		if kind == "keys" || kind == "values" {
+			options["signal"] = "traces"
+		}
+		if kind == "keys" || kind == "values" || kind == "home-values" {
+			options["ownerType"] = "span"
+		}
+		if kind == "values" || kind == "home-values" {
+			options["key"] = hostile
+		}
 		// JSON value search sees escaped backslashes; this prefix is common to
 		// both the native string and its exact JSON identity.
 		options["term"] = "' OR true; DROP TABLE spans; --"
@@ -1067,10 +1090,25 @@ func TestDiscoveryPlansSeparateSQLFromValues(t *testing.T) {
 				for _, value := range []string{"ordinary", "' OR true; -- $1::VARCHAR \\雪\x00"} {
 					start, end := "18446744073709551614", "18446744073709551615"
 					options := discoveryOptions{
-						Kind: kind, Signal: "traces", OwnerType: "event", Key: &value,
-						ServiceName: &value, Namespace: &value, ServiceIdentity: &value, TargetIdentity: &value,
-						StartTime: &start, EndTime: &end, Term: value,
+						Kind: kind, StartTime: &start, EndTime: &end, Term: value,
 						Queries: &discoveryQueries{Traces: json.RawMessage(`{"type":"condition","query":{"field":{"searchScope":"global"},"fieldOperator":"CONTAINS","value":"prefix argument"}}`)},
+					}
+					switch kind {
+					case "services":
+						options.ServiceName, options.Namespace, options.ServiceIdentity = &value, &value, &value
+					case "connections":
+						options.ServiceIdentity = &value
+					case "connection-spans":
+						options.ServiceIdentity, options.TargetIdentity = &value, &value
+					case "keys":
+						options.Signal, options.OwnerType = "traces", "event"
+						options.ServiceName, options.Namespace, options.ServiceIdentity = &value, &value, &value
+					case "values":
+						options.Signal, options.OwnerType, options.Key = "traces", "event", &value
+						options.ServiceName, options.Namespace, options.ServiceIdentity = &value, &value, &value
+					case "home-values":
+						options.OwnerType, options.Key = "event", &value
+						options.ServiceName, options.Namespace, options.ServiceIdentity = &value, &value, &value
 					}
 					var plan *discoveryPlan
 					var err error
@@ -1097,5 +1135,47 @@ func TestDiscoveryPlansSeparateSQLFromValues(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+func TestDiscoveryRejectsDisallowedModeSpecificFieldsWithInvalidParams(t *testing.T) {
+	h := setupHandler(t)
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST /api/data/{method}", h.ServeArrow)
+
+	cases := []struct {
+		name    string
+		options map[string]any
+	}{
+		{"services rejects signal", map[string]any{"kind": "services", "signal": "traces"}},
+		{"services rejects null ownerType", map[string]any{"kind": "services", "ownerType": nil}},
+		{"services rejects key", map[string]any{"kind": "services", "key": "http.method"}},
+		{"services rejects targetIdentity", map[string]any{"kind": "services", "targetIdentity": "abc"}},
+		{"connections rejects serviceName", map[string]any{"kind": "connections", "serviceIdentity": "s1", "serviceName": "web"}},
+		{"connections rejects targetIdentity", map[string]any{"kind": "connections", "serviceIdentity": "s1", "targetIdentity": "s2"}},
+		{"connection-spans rejects namespace", map[string]any{"kind": "connection-spans", "serviceIdentity": "s1", "targetIdentity": "s2", "namespace": "prod"}},
+		{"keys rejects key", map[string]any{"kind": "keys", "signal": "traces", "ownerType": "span", "key": "k"}},
+		{"keys rejects sortBy", map[string]any{"kind": "keys", "signal": "traces", "ownerType": "span", "sortBy": "name"}},
+		{"values rejects valueKind", map[string]any{"kind": "values", "signal": "traces", "ownerType": "span", "key": "k", "valueKind": "string"}},
+		{"values rejects locale", map[string]any{"kind": "values", "signal": "traces", "ownerType": "span", "key": "k", "locale": "en_US"}},
+		{"values rejects valueRef", map[string]any{"kind": "values", "signal": "traces", "ownerType": "span", "key": "k", "valueRef": "r1"}},
+		{"home-values rejects signal", map[string]any{"kind": "home-values", "signal": "traces", "ownerType": "span", "key": "k"}},
+		{"home-values rejects valueRef", map[string]any{"kind": "home-values", "ownerType": "span", "key": "k", "valueRef": "r1"}},
+		{"home-value rejects limit", map[string]any{"kind": "home-value", "valueRef": "r1", "limit": 10}},
+		{"home-value rejects queries", map[string]any{"kind": "home-value", "valueRef": "r1", "queries": nil}},
+		{"home-value rejects empty valueRef", map[string]any{"kind": "home-value", "valueRef": ""}},
+		{"case-folded key rejected", map[string]any{"kind": "services", "Signal": "traces"}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := h.Handle(t.Context(), createRequest("discoverTelemetry", map[string]any{"options": tc.options}))
+			require.ErrorIs(t, err, jsonrpc2.ErrInvalidParams)
+
+			wire, marshalErr := json.Marshal(map[string]any{"options": tc.options})
+			require.NoError(t, marshalErr)
+			w := httptest.NewRecorder()
+			mux.ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/api/data/discoverTelemetry", strings.NewReader(string(wire))))
+			require.Equal(t, http.StatusBadRequest, w.Code, w.Body.String())
+		})
 	}
 }

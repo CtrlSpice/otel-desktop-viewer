@@ -16,6 +16,7 @@ var (
 	numericInteger  = regexp.MustCompile(`^([+-]?)(?:([0-9]+)(?:\.([0-9]*))?|\.([0-9]+))(?:[eE]([+-]?[0-9]+))?$`)
 	rawDuration     = regexp.MustCompile(`^\d+$`)
 	durationValue   = regexp.MustCompile(`^(\d+(?:\.\d+)?)\s*([a-zµ]+)$`)
+	likeEscaper     = strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`)
 )
 
 // QueryNode represents a parsed query tree from the frontend
@@ -94,6 +95,7 @@ const (
 	OTelArrayOperand
 	AttributeSignedIntegerOperand
 	AttributeDoubleOperand
+	BooleanOperand
 )
 
 // ResolvedExpression is the mapper-owned SQL expression and operand contract.
@@ -139,8 +141,8 @@ func AttributeKind(requested string) (string, OperandMode, error) {
 	switch requested {
 	case "":
 		return "", TextOperand, nil
-	case "boolean":
-		return "bool", TextOperand, nil
+	case "boolean", "bool":
+		return "bool", BooleanOperand, nil
 	case "float64":
 		return "double", AttributeDoubleOperand, nil
 	case "array", "string[]", "int64[]", "float64[]", "boolean[]":
@@ -149,7 +151,7 @@ func AttributeKind(requested string) (string, OperandMode, error) {
 		return requested, AttributeSignedIntegerOperand, nil
 	case "double":
 		return requested, AttributeDoubleOperand, nil
-	case "string", "bool", "bytes", "map", "empty":
+	case "string", "bytes", "map", "empty":
 		return requested, TextOperand, nil
 	default:
 		return "", TextOperand, fmt.Errorf("unsupported attribute kind %q: %w", requested, ErrInvalidQuery)
@@ -306,6 +308,10 @@ func normalizeWireIDValue(value string) string {
 	return strings.ToLower(strings.ReplaceAll(value, "-", ""))
 }
 
+func escapeLikePattern(value string) string {
+	return likeEscaper.Replace(value)
+}
+
 // BuildOperatorCondition builds SQL condition for a specific operator.
 func BuildOperatorCondition(resolved ResolvedExpression, query *Query, params *[]NamedParam) (string, error) {
 	if query == nil {
@@ -378,6 +384,15 @@ func BuildOperatorCondition(resolved ResolvedExpression, query *Query, params *[
 			return "", err
 		}
 		bindValue, _ = strconv.ParseInt(normalized, 10, 64)
+	} else if resolved.OperandMode == BooleanOperand && operator != "IN" && operator != "NOT IN" {
+		if operator != "=" && operator != "!=" {
+			return "", fmt.Errorf("unsupported operator %s for boolean attribute: %w", operator, ErrInvalidQuery)
+		}
+		normalized, err := normalizeBoolean(value)
+		if err != nil {
+			return "", err
+		}
+		bindValue = normalized
 	}
 
 	parameter := Parameter(len(*params), bindValue)
@@ -387,35 +402,35 @@ func BuildOperatorCondition(resolved ResolvedExpression, query *Query, params *[
 		operatorString = operator + " " + parameter
 	// DuckDB's regexp_full_match requires a full-string match (~ is partial).
 	// On NULL it yields NULL, so negated matches exclude NULL just like NOT LIKE.
-	case "REGEXP":
+	case "REGEXP", "NOT REGEXP":
+		if _, err := regexp.Compile(value); err != nil {
+			return "", fmt.Errorf("invalid regular expression %q: %w: %w", value, err, ErrInvalidQuery)
+		}
 		*params = append(*params, NamedParam{paramName, bindValue})
 		target := expression
 		if hasPlaceholder {
 			target = strings.TrimSpace(strings.ReplaceAll(expression, condToken, ""))
 		}
-		return "regexp_full_match(" + target + ", " + parameter + ")", nil
-	case "NOT REGEXP":
-		*params = append(*params, NamedParam{paramName, bindValue})
-		target := expression
-		if hasPlaceholder {
-			target = strings.TrimSpace(strings.ReplaceAll(expression, condToken, ""))
+		prefix := ""
+		if operator == "NOT REGEXP" {
+			prefix = "not "
 		}
-		return "not regexp_full_match(" + target + ", " + parameter + ")", nil
+		return prefix + "regexp_full_match(" + target + ", " + parameter + ")", nil
 	case "LIKE", "NOT LIKE":
 		*params = append(*params, NamedParam{paramName, bindValue})
 		operatorString = strings.ToLower(operator) + " " + parameter
 	case "CONTAINS":
-		*params = append(*params, NamedParam{paramName, "%" + value + "%"})
-		operatorString = "like " + parameter
+		*params = append(*params, NamedParam{paramName, "%" + escapeLikePattern(value) + "%"})
+		operatorString = "like " + parameter + ` escape '\'`
 	case "NOT CONTAINS":
-		*params = append(*params, NamedParam{paramName, "%" + value + "%"})
-		operatorString = "not like " + parameter
+		*params = append(*params, NamedParam{paramName, "%" + escapeLikePattern(value) + "%"})
+		operatorString = "not like " + parameter + ` escape '\'`
 	case "^":
-		*params = append(*params, NamedParam{paramName, value + "%"})
-		operatorString = "like " + parameter
+		*params = append(*params, NamedParam{paramName, escapeLikePattern(value) + "%"})
+		operatorString = "like " + parameter + ` escape '\'`
 	case "$":
-		*params = append(*params, NamedParam{paramName, "%" + value})
-		operatorString = "like " + parameter
+		*params = append(*params, NamedParam{paramName, "%" + escapeLikePattern(value)})
+		operatorString = "like " + parameter + ` escape '\'`
 	case "IN", "NOT IN":
 		values, err := ParseArrayValue(value)
 		if err != nil {
@@ -451,6 +466,11 @@ func BuildOperatorCondition(resolved ResolvedExpression, query *Query, params *[
 		} else if resolved.OperandMode == WireIDOperand {
 			for i, value := range values {
 				values[i] = normalizeWireIDValue(value.(string))
+			}
+		} else if resolved.OperandMode == BooleanOperand {
+			values, err = normalizeBooleanList(values)
+			if err != nil {
+				return "", err
 			}
 		}
 		if resolved.OperandMode == NativeSignedIntegerOperand || resolved.OperandMode == AttributeSignedIntegerOperand || resolved.OperandMode == DurationOperand {
@@ -509,6 +529,33 @@ func normalizeAttributeDoubleList(values []any) ([]any, error) {
 		parsed, err := normalizeAttributeDouble(text)
 		if err != nil {
 			return nil, fmt.Errorf("double list element %d: %w", i+1, err)
+		}
+		normalized[i] = parsed
+	}
+	return normalized, nil
+}
+
+func normalizeBoolean(value string) (string, error) {
+	switch strings.ToLower(value) {
+	case "true":
+		return "true", nil
+	case "false":
+		return "false", nil
+	default:
+		return "", fmt.Errorf("boolean %q is invalid: %w", value, ErrInvalidQuery)
+	}
+}
+
+func normalizeBooleanList(values []any) ([]any, error) {
+	normalized := make([]any, len(values))
+	for i, value := range values {
+		text, ok := value.(string)
+		if !ok {
+			return nil, fmt.Errorf("boolean list element %d is invalid: %w", i+1, ErrInvalidQuery)
+		}
+		parsed, err := normalizeBoolean(text)
+		if err != nil {
+			return nil, fmt.Errorf("boolean list element %d: %w", i+1, err)
 		}
 		normalized[i] = parsed
 	}
@@ -654,12 +701,15 @@ func normalizeNativeUnsignedInteger(value string) (string, error) {
 		return "", fmt.Errorf("timestamp %q is invalid: %w", value, ErrInvalidQuery)
 	}
 	matches := numericInteger.FindStringSubmatch(value)
-	if matches == nil || matches[1] == "-" {
+	if matches == nil {
 		return "", fmt.Errorf("timestamp %q is not an unsigned decimal number: %w", value, ErrInvalidQuery)
 	}
 	digits := strings.TrimLeft(matches[2]+matches[3]+matches[4], "0")
 	if digits == "" {
 		return "0", nil
+	}
+	if matches[1] == "-" {
+		return "", fmt.Errorf("timestamp %q is not an unsigned decimal number: %w", value, ErrInvalidQuery)
 	}
 	exponentText := matches[5]
 	if exponentText == "" {

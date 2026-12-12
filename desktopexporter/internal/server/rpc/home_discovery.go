@@ -52,21 +52,12 @@ type homeValuePage struct {
 }
 
 func homeDiscoveryOptions(raw json.RawMessage) (discoveryOptions, bool, error) {
-	var params []json.RawMessage
-	var options discoveryOptions
-	if json.Unmarshal(raw, &params) != nil || len(params) != 1 {
-		return options, false, nil
-	}
-	if json.Unmarshal(params[0], &options) != nil {
-		return options, false, nil
+	options, err := decodeDiscoveryOptions(raw)
+	if err != nil {
+		return discoveryOptions{}, false, err
 	}
 	if options.Kind != "home-values" && options.Kind != "home-value" {
 		return options, false, nil
-	}
-	decoder := json.NewDecoder(bytes.NewReader(params[0]))
-	decoder.DisallowUnknownFields()
-	if err := decoder.Decode(&options); err != nil {
-		return options, true, jsonrpc2.ErrInvalidParams
 	}
 	return options, true, nil
 }
@@ -225,6 +216,12 @@ func homeColorHash(owner, key, identity string) uint32 {
 }
 
 func homeValuesPlan(options discoveryOptions) (*discoveryPlan, error) {
+	if options.Kind != "home-values" {
+		return nil, jsonrpc2.ErrInvalidParams
+	}
+	if err := validateDiscoveryStructFields(options); err != nil {
+		return nil, err
+	}
 	limit := uint64(25)
 	if options.Limit != nil {
 		limit = *options.Limit

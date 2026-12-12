@@ -181,7 +181,10 @@ describe('WaterfallView bigint domain geometry', () => {
 
     const rows = buildWaterfallRows(spans, bounds, 'dark')
     expect(rows[0]).toMatchObject({ offsetPercent: 0, widthPercent: 50 })
-    expect(rows[1]).toMatchObject({ offsetPercent: 100, widthPercent: 0.3 })
+    expect(rows[1]).toMatchObject({ offsetPercent: 99.7, widthPercent: 0.3 })
+    expect(rows[1]!.offsetPercent + rows[1]!.widthPercent).toBeLessThanOrEqual(
+      100
+    )
 
     const singleInverted = [spanNode('only', null, 0)]
     singleInverted[0]!.spanData.startTime = 5n
@@ -208,5 +211,34 @@ describe('WaterfallView bigint domain geometry', () => {
       end: 5n,
       duration: 4n,
     })
+  })
+
+  it('clamps right-edge instant and sub-threshold spans so offset + width never exceeds 100%', () => {
+    const spans = [spanNode('span', null, 0), spanNode('edge-instant', null, 0)]
+    spans[0]!.spanData.startTime = 0n
+    spans[0]!.spanData.endTime = 1n
+    spans[1]!.spanData.startTime = 1n
+    spans[1]!.spanData.endTime = 1n
+
+    const rows = buildWaterfallRows(spans, getTraceBounds(spans), 'dark')
+    expect(rows[1]).toMatchObject({ offsetPercent: 99.7, widthPercent: 0.3 })
+    expect(rows[1]!.offsetPercent + rows[1]!.widthPercent).toBe(100)
+
+    const tinyEdge = [spanNode('full', null, 0), spanNode('tiny-tail', null, 0)]
+    tinyEdge[0]!.spanData.startTime = 0n
+    tinyEdge[0]!.spanData.endTime = 1000n
+    tinyEdge[1]!.spanData.startTime = 999n
+    tinyEdge[1]!.spanData.endTime = 1000n
+
+    const tinyRows = buildWaterfallRows(
+      tinyEdge,
+      getTraceBounds(tinyEdge),
+      'dark'
+    )
+    expect(tinyRows[1]).toMatchObject({
+      offsetPercent: 99.7,
+      widthPercent: 0.3,
+    })
+    expect(tinyRows[1]!.offsetPercent + tinyRows[1]!.widthPercent).toBe(100)
   })
 })

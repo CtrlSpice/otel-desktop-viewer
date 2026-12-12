@@ -653,3 +653,34 @@ func TestExtensionReadyLogsBoundViewerURL(t *testing.T) {
 	assert.EqualValues(t, 14318, fields["otlp_http_port"])
 	assert.EqualValues(t, 14317, fields["otlp_grpc_port"])
 }
+
+func TestManagedSessionsHardLinkedAliasSyncsPersistedAndLiveActiveName(t *testing.T) {
+	ctx := context.Background()
+	managedDir := filepath.Join(t.TempDir(), "app-data")
+
+	ext1 := startManagedExtension(t, managedDir)
+	ingestTestLog(t, ext1.Store(), "before-alias-link")
+
+	primary := filepath.Join(managedDir, "current.duckdb")
+	alias := filepath.Join(managedDir, "alias.duckdb")
+	require.NoError(t, os.Link(primary, alias))
+
+	list, err := ext1.Databases().OpenDatabase(ctx, "alias.duckdb")
+	require.NoError(t, err)
+	assert.Equal(t, "alias.duckdb", list.Active)
+	assert.Equal(t, alias, ext1.Store().DBPath())
+
+	selected, readErr := os.ReadFile(filepath.Join(managedDir, settingsFolder, activeFile))
+	require.NoError(t, readErr)
+	assert.Equal(t, "alias.duckdb", strings.TrimSpace(string(selected)))
+
+	ingestTestLog(t, ext1.Store(), "after-alias-link")
+	require.NoError(t, ext1.Shutdown(ctx))
+
+	ext2 := startManagedExtension(t, managedDir)
+	defer func() { require.NoError(t, ext2.Shutdown(ctx)) }()
+	list2, err := ext2.Databases().ListDatabases(ctx)
+	require.NoError(t, err)
+	assert.Equal(t, "alias.duckdb", list2.Active)
+	assert.Equal(t, []string{"after-alias-link", "before-alias-link"}, readTestLogBodies(t, ext2.Store()))
+}

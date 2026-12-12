@@ -54,10 +54,11 @@ function heatmapLegendLabel(
   thresholds: number[]
 ): string {
   const lo = Math.ceil(thresholds[bandIndex]!)
+  const epsilon = Math.max(1e-9, Math.min(1, maxCount * Number.EPSILON))
   const hi =
     bandIndex === swatchSteps - 1
       ? maxCount
-      : Math.floor(thresholds[bandIndex + 1]! - 1e-9)
+      : Math.floor(thresholds[bandIndex + 1]! - epsilon)
   return lo === hi
     ? formatMetricCount(lo)
     : `${formatMetricCount(lo)}\u2009–\u2009${formatMetricCount(hi)}`

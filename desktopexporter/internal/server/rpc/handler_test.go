@@ -600,3 +600,10 @@ func TestZeroArgMethodsRejectUnexpectedParamsWithoutMutatingStore(t *testing.T) 
 	assert.Equal(t, 0, countRows("logs"))
 	assert.Equal(t, 0, countRows("metric_records"))
 }
+
+func TestUnknownRPCMethodWithNamedParamsReturnsMethodNotFound(t *testing.T) {
+	h := setupHandler(t)
+	result, err := h.Handle(context.Background(), createRequest("nonexistentMethod", map[string]any{"foo": "bar"}))
+	assert.Nil(t, result)
+	assert.ErrorIs(t, err, jsonrpc2.ErrMethodNotFound)
+}

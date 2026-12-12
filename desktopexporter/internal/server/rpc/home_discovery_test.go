@@ -561,3 +561,12 @@ func TestMetricSeriesPreAggregationPreservesCountsNaNsAndMultiOwnerDeduplication
 		return nil
 	}))
 }
+
+func TestHomeDiscoveryRejectsDisallowedStructFieldsDirect(t *testing.T) {
+	key := "k"
+	_, err := homeValuesPlan(discoveryOptions{Kind: "home-values", Signal: "traces", OwnerType: "span", Key: &key})
+	require.Error(t, err)
+
+	_, err = homeValuesPlan(discoveryOptions{Kind: "home-values", ValueRef: "ref-1", OwnerType: "span", Key: &key})
+	require.Error(t, err)
+}

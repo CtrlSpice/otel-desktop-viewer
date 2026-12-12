@@ -254,7 +254,11 @@ func TestArrowDatasetReads(t *testing.T) {
 	require.True(t, ok)
 	serviceIdentity := serviceRows.Field(identityIndex).(*array.String).Value(0)
 	for _, kind := range []string{"connections", "connection-spans"} {
-		params, err := json.Marshal(map[string]any{"options": map[string]any{"kind": kind, "serviceIdentity": serviceIdentity, "targetIdentity": serviceIdentity}})
+		opts := map[string]any{"kind": kind, "serviceIdentity": serviceIdentity}
+		if kind == "connection-spans" {
+			opts["targetIdentity"] = serviceIdentity
+		}
+		params, err := json.Marshal(map[string]any{"options": opts})
 		require.NoError(t, err)
 		read("discoverTelemetry", string(params))
 	}
@@ -332,6 +336,7 @@ func TestArrowDatasetReads(t *testing.T) {
 		{"getLog", `{"logRef":"00000000-0000-0000-0000-000000000001"}`, http.StatusNotFound},
 		{"getLog", `{"logRef":"bad"}`, http.StatusBadRequest},
 		{"clearLogs", `{}`, http.StatusNotFound},
+		{"nonexistentMethod", `{"foo":"bar"}`, http.StatusNotFound},
 		{"searchLogSummaries", `{`, http.StatusBadRequest},
 		{"getFieldValueCompletions", `{"signal":"traces","field":"statusMessage","term":"","limit":10}`, http.StatusBadRequest},
 	} {

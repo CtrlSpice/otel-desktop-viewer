@@ -347,3 +347,38 @@ func TestStoreMemoryCapAndSwitchPreservation(t *testing.T) {
 	assert.Equal(t, "256.0 MiB", readMemoryLimitSetting(t, reopenedHashStore))
 	assert.Equal(t, []string{"hash-path-log"}, logBodies(t, reopenedHashStore))
 }
+
+func TestOpenDatabaseHardLinkedAliasUpdatesPathAndPersistedSelection(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	primary := filepath.Join(dir, "primary.duckdb")
+	alias := filepath.Join(dir, "alias.duckdb")
+
+	s, err := NewStore(ctx, primary, zap.NewNop())
+	require.NoError(t, err)
+	defer s.Close()
+
+	insertNamedLog(t, s, "shared-log")
+	require.NoError(t, s.WithDBWrite(func(db *sql.DB) error {
+		_, execErr := db.ExecContext(ctx, "checkpoint")
+		return execErr
+	}))
+	require.NoError(t, os.Link(primary, alias))
+
+	activated := ""
+	require.NoError(t, s.OpenDatabase(ctx, alias, func() error {
+		activated = filepath.Base(alias)
+		return nil
+	}))
+	assert.Equal(t, "alias.duckdb", activated)
+	assert.Equal(t, alias, s.DBPath())
+	assert.Equal(t, []string{"shared-log"}, logBodies(t, s))
+
+	require.NoError(t, s.OpenDatabase(ctx, primary, func() error {
+		activated = filepath.Base(primary)
+		return nil
+	}))
+	assert.Equal(t, "primary.duckdb", activated)
+	assert.Equal(t, primary, s.DBPath())
+	assert.Equal(t, []string{"shared-log"}, logBodies(t, s))
+}

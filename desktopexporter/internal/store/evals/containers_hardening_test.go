@@ -429,3 +429,21 @@ func TestJSONLDetectionBoundAndFirstLineGuard(t *testing.T) {
 		}
 	})
 }
+
+func TestEpochIntToNanosOverflowGuards(t *testing.T) {
+	t.Parallel()
+	for _, overflow := range []uint64{
+		18_446_744_074,         // 1e9 scale overflow (< 1e11)
+		99_999_999_999,         // 1e9 scale upper bound
+		18_446_744_073_710,     // 1e6 scale overflow (< 1e14)
+		99_999_999_999_999,     // 1e6 scale upper bound
+		18_446_744_073_709_552, // 1e3 scale overflow (< 1e17)
+		99_999_999_999_999_999, // 1e3 scale upper bound
+	} {
+		assert.Nil(t, epochIntToNanos(overflow), "u=%d", overflow)
+	}
+	assert.Equal(t, uint64(18_446_744_073_000_000_000), *epochIntToNanos(18_446_744_073))
+	assert.Equal(t, uint64(18_446_744_073_709_000_000), *epochIntToNanos(18_446_744_073_709))
+	assert.Equal(t, uint64(18_446_744_073_709_551_000), *epochIntToNanos(18_446_744_073_709_551))
+	assert.Equal(t, uint64(math.MaxUint64), *epochIntToNanos(math.MaxUint64))
+}

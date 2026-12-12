@@ -22,6 +22,9 @@ describe('nested selected addresses', () => {
     ['items', 0, '0'],
     ['items', '0', 0],
     ['a.b', '[0]', 'quote"key', 'back\\slash', '雪'],
+    ['line\u2028sep'],
+    ['para\u2029sep'],
+    ['a\u2028b', 'c\u2029d'],
   ])(
     'retains exact path %j through completion, parsing, wire and history',
     (...path) => {
@@ -104,5 +107,21 @@ describe('nested selected addresses', () => {
     expect(convertQueryTreeForBackend(node)).toMatchObject({
       query: { field: { owner: 'log', path: ['body', 0, '0'], type: 'int64' } },
     })
+  })
+
+  it('parses literal Unicode line and paragraph separators in quoted field keys', () => {
+    for (const separator of ['\u2028', '\u2029']) {
+      const key = `before${separator}after`
+      const doubleQuoted = parseAttributeFieldReference(
+        `span.attributes["${key}"]::VARCHAR`,
+        'traces'
+      )
+      const singleQuoted = parseAttributeFieldReference(
+        `span.attributes['${key}']::VARCHAR`,
+        'traces'
+      )
+      expect(doubleQuoted?.path).toEqual(['attributes', key])
+      expect(singleQuoted?.path).toEqual(['attributes', key])
+    }
   })
 })

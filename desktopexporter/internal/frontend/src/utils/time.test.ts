@@ -85,6 +85,12 @@ describe('parseDuration', () => {
     expect(parseDuration('5µs')).toBe(5000n)
   })
 
+  it('parses microseconds with the Greek mu μs suffix emitted by formatDuration', () => {
+    expect(parseDuration('5\u03BCs')).toBe(5000n)
+    expect(parseDuration('5\u039Cs')).toBe(5000n)
+    expect(parseDuration(formatDuration(1000n))).toBe(1000n)
+  })
+
   it('parses milliseconds', () => {
     expect(parseDuration('3ms')).toBe(3_000_000n)
   })
@@ -362,6 +368,21 @@ describe('formatTimestamp', () => {
       BigInt(new Date('2024-01-15T08:30:00.500Z').getTime()) * 1_000_000n
     expect(formatTimestamp(ns, 'UTC', 'nanoseconds')).toContain('.500000000')
   })
+
+  it('uses floor division for negative nanosecond timestamps', () => {
+    expect(formatTimestamp(-1n, 'UTC', 'nanoseconds')).toBe(
+      '1969-12-31, 23:59:59.999999999 UTC'
+    )
+    expect(formatTimestamp(-1n, 'UTC', 'milliseconds')).toBe(
+      '1969-12-31, 23:59:59.999 UTC'
+    )
+    expect(formatTimestamp(-1_500_000n, 'UTC', 'nanoseconds')).toBe(
+      '1969-12-31, 23:59:59.998500000 UTC'
+    )
+    expect(formatTimestamp(-1_000_000_000n, 'UTC', 'nanoseconds')).toBe(
+      '1969-12-31, 23:59:59.000000000 UTC'
+    )
+  })
 })
 
 describe('formatTimestampParts', () => {
@@ -638,6 +659,29 @@ describe('named timezone support', () => {
     expect(parseDateTimeInTimezone(editable, newYork)).toEqual({
       success: true,
       timestamp,
+    })
+  })
+
+  it('preserves ISO year 0000 when formatting and parsing editable UTC timestamps', () => {
+    const yearZeroMs = -62167219200000
+    expect(formatEditableDateTime(yearZeroMs, 'UTC')).toBe(
+      '0000-01-01T00:00:00.000Z'
+    )
+    expect(parseDateTimeInTimezone('0000-01-01T00:00:00.000Z', 'UTC')).toEqual({
+      success: true,
+      timestamp: yearZeroMs,
+    })
+    expect(parseDateTimeInTimezone('0000-01-01 00:00:00.000', 'UTC')).toEqual({
+      success: true,
+      timestamp: yearZeroMs,
+    })
+
+    const nyYearZeroMs = Date.parse('0000-01-01T05:00:00.000Z')
+    const nyEditable = formatEditableDateTime(nyYearZeroMs, newYork)
+    expect(nyEditable.startsWith('0000-01-01T')).toBe(true)
+    expect(parseDateTimeInTimezone(nyEditable, newYork)).toEqual({
+      success: true,
+      timestamp: nyYearZeroMs,
     })
   })
 })

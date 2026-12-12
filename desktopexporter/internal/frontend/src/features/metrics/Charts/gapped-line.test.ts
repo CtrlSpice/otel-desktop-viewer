@@ -5,6 +5,7 @@ import {
   gappedLinePath,
   insideLineGap,
   insideLineGapAtX,
+  normalizedLinearScale,
   pointWithinHitRadius,
 } from './gapped-line'
 
@@ -101,5 +102,45 @@ describe('gap-preserving lines', () => {
     }))
     expect(pointWithinHitRadius(coincident, 12, 19, x, y)).toBe(coincident[2])
     expect(pointWithinHitRadius(coincident, 12, 11, x, y)).toBe(coincident[1])
+  })
+
+  it('scales extreme opposite-sign gauge domains without NaN coordinates or ticks', () => {
+    for (const [min, max] of [
+      [-1e308, 1e308],
+      [-9e307, 9e307],
+      [-Number.MAX_VALUE, Number.MAX_VALUE],
+    ] as const) {
+      const exactScale = normalizedLinearScale()
+        .domain([min, max])
+        .range([200, 0])
+      expect(exactScale(min)).toBe(200)
+      expect(exactScale(0)).toBe(100)
+      expect(exactScale(max)).toBe(0)
+
+      const scale = exactScale.copy().nice()
+      const [niceMin, niceMax] = scale.domain()
+      expect(scale(niceMin!)).toBe(200)
+      expect(scale(0)).toBe(100)
+      expect(scale(niceMax!)).toBe(0)
+      expect(Number.isFinite(scale(min))).toBe(true)
+      expect(Number.isFinite(scale(max))).toBe(true)
+
+      const ticks = scale.ticks(5)
+      expect(ticks.length).toBeGreaterThanOrEqual(3)
+      expect(ticks.every(Number.isFinite)).toBe(true)
+      expect(Number.isFinite(scale.invert(100))).toBe(true)
+
+      const path = gappedLinePath(
+        [
+          { date: new Date(0), value: min },
+          { date: new Date(10), value: 0 },
+          { date: new Date(20), value: max },
+        ],
+        x,
+        exactScale
+      )
+      expect(path).toBe('M0,200L10,100L20,0')
+      expect(path).not.toContain('NaN')
+    }
   })
 })

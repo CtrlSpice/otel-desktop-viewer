@@ -446,3 +446,24 @@ func TestSearchLogPageParams(t *testing.T) {
 		require.ErrorIs(t, err, jsonrpc2.ErrInvalidParams)
 	}
 }
+
+func TestKnownMethodSetsMatchDispatchSwitches(t *testing.T) {
+	dispatched := dispatchedMethods()
+	require.Len(t, knownRPCMethods, len(dispatched))
+	for _, m := range dispatched {
+		_, ok := knownRPCMethods[m]
+		require.True(t, ok, "missing %q in knownRPCMethods", m)
+	}
+
+	arrowSrc, err := os.ReadFile("arrow.go")
+	require.NoError(t, err)
+	arrowDispatched := map[string]struct{}{}
+	caseLine := regexp.MustCompile(`case ("[^"]+"(?:,\s*"[^"]+")*):`)
+	methodLit := regexp.MustCompile(`"([a-zA-Z]+)"`)
+	for _, match := range caseLine.FindAllStringSubmatch(string(arrowSrc), -1) {
+		for _, lit := range methodLit.FindAllStringSubmatch(match[1], -1) {
+			arrowDispatched[lit[1]] = struct{}{}
+		}
+	}
+	require.Equal(t, arrowDispatched, knownArrowMethods)
+}

@@ -147,9 +147,20 @@ interface WalkContext {
   errors: ValidationError[] | null
 }
 
+function validationError(
+  from: number,
+  to: number,
+  length: number,
+  message: string
+): ValidationError {
+  const clampedFrom = Math.max(0, Math.min(from, length))
+  const clampedTo = Math.max(clampedFrom, Math.min(to, length))
+  return { from: clampedFrom, to: clampedTo, message }
+}
+
 function fail(ctx: WalkContext, from: number, to: number, message: string) {
   if (ctx.errors) {
-    ctx.errors.push({ from, to, message })
+    ctx.errors.push(validationError(from, to, ctx.input.length, message))
     return
   }
   throw new Error(message)
@@ -719,11 +730,14 @@ export function validateQuery(
 
   const errors: ValidationError[] = []
   if (structured && firstError) {
-    errors.push({
-      from: firstError.from,
-      to: Math.max(firstError.to, firstError.from + 1),
-      message: syntaxErrorMessage(input, firstError),
-    })
+    errors.push(
+      validationError(
+        firstError.from,
+        Math.max(firstError.to, firstError.from + 1),
+        input.length,
+        syntaxErrorMessage(input, firstError)
+      )
+    )
   }
 
   const ctx: WalkContext = { input, availableFields, signal, errors }
@@ -744,11 +758,14 @@ export function validateQuery(
     walkLimit(ctx, limitClause)
     const trailingError = firstErrorFrom(tree, limitClause.to)
     if (trailingError) {
-      errors.push({
-        from: trailingError.from,
-        to: Math.max(trailingError.to, trailingError.from + 1),
-        message: 'LIMIT must be the final search modifier',
-      })
+      errors.push(
+        validationError(
+          trailingError.from,
+          Math.max(trailingError.to, trailingError.from + 1),
+          input.length,
+          'LIMIT must be the final search modifier'
+        )
+      )
     }
   }
   return errors

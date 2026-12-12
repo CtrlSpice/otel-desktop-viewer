@@ -67,9 +67,13 @@ func FormatByteLimit(bytes int64) string {
 	if bytes%gib == 0 {
 		return fmt.Sprintf("%dGB", bytes/gib)
 	}
-	mb := (bytes + mib/2) / mib
+	mb := (uint64(bytes) + mib/2) / mib
 	if mb < 1 {
 		mb = 1
+	}
+	const maxMB = uint64(math.MaxInt64) / mib
+	if mb > maxMB {
+		mb = maxMB
 	}
 	return fmt.Sprintf("%dMB", mb)
 }

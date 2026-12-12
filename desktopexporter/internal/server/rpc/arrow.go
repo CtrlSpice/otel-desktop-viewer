@@ -77,6 +77,9 @@ func writeArrowError(w http.ResponseWriter, err error) {
 }
 
 func (h *Handler) readArrow(ctx context.Context, method string, raw json.RawMessage) (*arrowread.Result, error) {
+	if _, ok := knownArrowMethods[method]; !ok {
+		return nil, jsonrpc2.ErrMethodNotFound
+	}
 	paramMethod := method
 	if method == "getSpanLogs" {
 		paramMethod = "getSpan"
@@ -285,6 +288,31 @@ func (h *Handler) readArrow(ctx context.Context, method string, raw json.RawMess
 	default:
 		return nil, jsonrpc2.ErrMethodNotFound
 	}
+}
+
+var knownArrowMethods = map[string]struct{}{
+	"searchAttributeMatches":                {},
+	"getTraceAttributeDefinitions":          {},
+	"getLogAttributeDefinitions":            {},
+	"getMetricAttributeDefinitions":         {},
+	"getTraceAttributeDefinitionsByTraceID": {},
+	"getFieldValueCompletions":              {},
+	"discoverTelemetry":                     {},
+	"getMetricView":                         {},
+	"getMetricAggregateView":                {},
+	"getMetric":                             {},
+	"getMetricSeriesOrder":                  {},
+	"getMetricSeries":                       {},
+	"getTraceView":                          {},
+	"getSpan":                               {},
+	"getTraceColumnPreviews":                {},
+	"searchLogPage":                         {},
+	"getLog":                                {},
+	"getTraceLogSummaries":                  {},
+	"getSpanLogs":                           {},
+	"searchTraceSummaries":                  {},
+	"searchMetricSummaries":                 {},
+	"searchLogSummaries":                    {},
 }
 
 func (h *Handler) arrowRead(ctx context.Context, read func(*sql.DB) (*arrowread.Result, error)) (*arrowread.Result, error) {

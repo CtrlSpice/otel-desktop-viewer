@@ -1242,6 +1242,15 @@ func optNonEmpty(s string) *string {
 	return &t
 }
 
+func firstPresent(vals ...Value) Value {
+	for _, v := range vals {
+		if v.IsRecorded() {
+			return v
+		}
+	}
+	return Unrecorded()
+}
+
 func firstRecorded(vals ...Value) Value {
 	for _, v := range vals {
 		if v.IsRecorded() && v.Kind() != KindNull {

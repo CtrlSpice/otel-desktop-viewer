@@ -329,17 +329,19 @@ func ParseTimestampNanos(v Value) *uint64 {
 }
 
 func epochIntToNanos(u uint64) *uint64 {
-	var ns uint64
+	var scale uint64 = 1
 	switch {
 	case u < 100_000_000_000:
-		ns = u * 1_000_000_000
+		scale = 1_000_000_000
 	case u < 100_000_000_000_000:
-		ns = u * 1_000_000
+		scale = 1_000_000
 	case u < 100_000_000_000_000_000:
-		ns = u * 1_000
-	default:
-		ns = u
+		scale = 1_000
 	}
+	if u > math.MaxUint64/scale {
+		return nil
+	}
+	ns := u * scale
 	return &ns
 }
 

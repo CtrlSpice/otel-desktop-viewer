@@ -7,6 +7,8 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"reflect"
+	"strings"
 	"unicode/utf8"
 
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/server/rpc"
@@ -93,6 +95,45 @@ func decodeStrictJSONObject(w http.ResponseWriter, r *http.Request, target any) 
 	if err := decoder.Decode(&trailing); err != io.EOF {
 		http.Error(w, "Unexpected trailing JSON value", http.StatusBadRequest)
 		return false
+	}
+	var rawFields map[string]json.RawMessage
+	if err := json.Unmarshal(trimmed, &rawFields); err != nil || !hasExactStructJSONKeys(rawFields, target) {
+		http.Error(w, "Invalid JSON payload", http.StatusBadRequest)
+		return false
+	}
+	return true
+}
+
+func hasExactStructJSONKeys(rawFields map[string]json.RawMessage, target any) bool {
+	val := reflect.ValueOf(target)
+	if val.Kind() != reflect.Pointer || val.IsNil() {
+		return false
+	}
+	elem := val.Elem()
+	if elem.Kind() != reflect.Struct {
+		return false
+	}
+	typ := elem.Type()
+	allowed := make(map[string]struct{}, typ.NumField())
+	for i := range typ.NumField() {
+		field := typ.Field(i)
+		if !field.IsExported() {
+			continue
+		}
+		tag := field.Tag.Get("json")
+		if tag == "-" {
+			continue
+		}
+		name, _, _ := strings.Cut(tag, ",")
+		if name == "" {
+			name = field.Name
+		}
+		allowed[name] = struct{}{}
+	}
+	for key := range rawFields {
+		if _, ok := allowed[key]; !ok {
+			return false
+		}
 	}
 	return true
 }

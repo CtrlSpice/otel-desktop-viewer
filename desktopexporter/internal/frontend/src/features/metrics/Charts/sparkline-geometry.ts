@@ -17,11 +17,20 @@ export function sparklineGeometry(
     Number.isFinite(point.value) ? point.value : undefined
   )
   const valueRange = max - min
-  const flat = !Number.isFinite(valueRange) || valueRange === 0
+  const flat = min === max
   const inset = strokeWidth / 2
   const innerHeight = Math.max(0, height - 2 * inset)
+  const scale = Number.isFinite(valueRange)
+    ? 1
+    : Math.max(Math.abs(min), Math.abs(max))
+  const scaledMin = min / scale
+  const scaledRange = Number.isFinite(valueRange)
+    ? valueRange
+    : max / scale - scaledMin
   const y = (value: number) =>
-    flat ? height / 2 : inset + (1 - (value - min) / valueRange) * innerHeight
+    flat
+      ? height / 2
+      : inset + (1 - (value / scale - scaledMin) / scaledRange) * innerHeight
 
   return {
     path:

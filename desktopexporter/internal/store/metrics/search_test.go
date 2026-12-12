@@ -1238,3 +1238,80 @@ func TestMetricSeriesOrderExactValuesAndNumbersFirst(t *testing.T) {
 		require.Less(t, slices.Index(ids, ties[0]), slices.Index(ids, ties[1]), "identity ties stay ascending")
 	}
 }
+
+func TestSearchMetricsHardeningLikeRegexpBooleanAndNegativeZeroLastValue(t *testing.T) {
+	t.Parallel()
+	s, ctx := storetest.New(t)
+	data := pmetric.NewMetrics()
+	sm := data.ResourceMetrics().AppendEmpty().ScopeMetrics().AppendEmpty()
+
+	lit := sm.Metrics().AppendEmpty()
+	lit.SetName(`100%_a\b`)
+	gLit := lit.SetEmptyGauge()
+	dp1 := gLit.DataPoints().AppendEmpty()
+	dp1.SetTimestamp(100)
+	dp1.SetDoubleValue(1.5)
+	dp1.Attributes().PutBool("flag", true)
+	dp2 := gLit.DataPoints().AppendEmpty()
+	dp2.SetTimestamp(200)
+	dp2.SetDoubleValue(math.Copysign(0, -1))
+	dp2.Attributes().PutBool("flag", true)
+
+	wild := sm.Metrics().AppendEmpty()
+	wild.SetName(`100X1a\b`)
+	dpWild := wild.SetEmptyGauge().DataPoints().AppendEmpty()
+	dpWild.SetTimestamp(100)
+	dpWild.SetDoubleValue(2.0)
+	dpWild.Attributes().PutBool("flag", false)
+
+	require.NoError(t, s.WithConn(func(conn driver.Conn) error { return metrics.Ingest(ctx, conn, data) }))
+
+	run := func(query *search.QueryNode) ([]map[string]any, error) {
+		var rows []map[string]any
+		err := s.WithDBRead(func(db *sql.DB) error {
+			raw, err := metrics.SearchSummariesWithOptions(ctx, db, store.TimeRange{}, query, search.ResultOptions{})
+			if err != nil {
+				return err
+			}
+			return json.Unmarshal(raw, &rows)
+		})
+		return rows, err
+	}
+
+	for _, tc := range []struct {
+		op   string
+		want string
+	}{
+		{"CONTAINS", `100%_a\b`},
+		{"NOT CONTAINS", `100X1a\b`},
+		{"^", `100%_a\b`},
+		{"$", `100%_a\b`},
+	} {
+		rows, err := run(&search.QueryNode{Type: "condition", Query: &search.Query{
+			Field:         &search.FieldDefinition{Name: "name", SearchScope: "field"},
+			FieldOperator: tc.op,
+			Value:         `100%_a\b`,
+		}})
+		require.NoError(t, err, tc.op)
+		require.Len(t, rows, 1, tc.op)
+		assert.Equal(t, tc.want, rows[0]["name"], tc.op)
+	}
+
+	_, err := run(&search.QueryNode{Type: "condition", Query: &search.Query{
+		Field:         &search.FieldDefinition{Name: "name", SearchScope: "field"},
+		FieldOperator: "REGEXP",
+		Value:         "[unclosed",
+	}})
+	require.ErrorIs(t, err, search.ErrInvalidQuery)
+
+	rows, err := run(&search.QueryNode{Type: "condition", Query: &search.Query{
+		Field:         &search.FieldDefinition{Owner: "datapoint", Path: []any{"attributes", "flag"}, Type: "boolean"},
+		FieldOperator: "=",
+		Value:         "TRUE",
+	}})
+	require.NoError(t, err)
+	require.Len(t, rows, 1)
+	assert.Equal(t, `100%_a\b`, rows[0]["name"])
+	// Verify L4: Gauge lastValue retains IEEE-754 negative zero sign bit.
+	assert.Equal(t, "0x8000000000000000", rows[0]["lastValue"])
+}

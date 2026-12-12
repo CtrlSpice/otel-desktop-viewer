@@ -674,3 +674,110 @@ func TestSearchTraceSummariesWithLimitAndEventTimePruning(t *testing.T) {
 		return nil
 	}))
 }
+
+func TestSearchTracesHardeningLikeRegexpBooleanAndTimestampNegativeZero(t *testing.T) {
+	t.Parallel()
+	s, ctx := storetest.New(t)
+	data := ptrace.NewTraces()
+	ss := data.ResourceSpans().AppendEmpty().ScopeSpans().AppendEmpty().Spans()
+
+	literal := ss.AppendEmpty()
+	literal.SetTraceID(pcommon.TraceID{15: 1})
+	literal.SetSpanID(pcommon.SpanID{7: 1})
+	literal.SetName(`100%_a\b`)
+	literal.SetStartTimestamp(0)
+	literal.SetEndTimestamp(10)
+	literal.Attributes().PutBool("flag", true)
+	literal.Attributes().PutEmptySlice("flags").AppendEmpty().SetBool(true)
+
+	wildcard := ss.AppendEmpty()
+	wildcard.SetTraceID(pcommon.TraceID{15: 2})
+	wildcard.SetSpanID(pcommon.SpanID{7: 2})
+	wildcard.SetName(`100X1a\b`)
+	wildcard.SetStartTimestamp(100)
+	wildcard.SetEndTimestamp(110)
+	wildcard.Attributes().PutBool("flag", false)
+	wildcard.Attributes().PutEmptySlice("flags").AppendEmpty().SetBool(false)
+
+	require.NoError(t, s.WithConn(func(conn driver.Conn) error { return spans.Ingest(ctx, conn, data) }))
+
+	run := func(query *search.QueryNode) ([]string, error) {
+		var ids []string
+		err := s.WithDBRead(func(db *sql.DB) error {
+			raw, err := spans.SearchTraceSummariesWithLimit(ctx, db, store.TimeRange{}, query, 10)
+			if err != nil {
+				return err
+			}
+			var got []struct {
+				TraceID string `json:"traceID"`
+			}
+			if err := json.Unmarshal(raw, &got); err != nil {
+				return err
+			}
+			for _, item := range got {
+				ids = append(ids, item.TraceID)
+			}
+			return nil
+		})
+		return ids, err
+	}
+
+	for _, tc := range []struct {
+		op   string
+		want []string
+	}{
+		{"CONTAINS", []string{"00000000000000000000000000000001"}},
+		{"NOT CONTAINS", []string{"00000000000000000000000000000002"}},
+		{"^", []string{"00000000000000000000000000000001"}},
+		{"$", []string{"00000000000000000000000000000001"}},
+	} {
+		got, err := run(&search.QueryNode{Type: "condition", Query: &search.Query{
+			Field:         &search.FieldDefinition{Name: "name", SearchScope: "field"},
+			FieldOperator: tc.op,
+			Value:         `100%_a\b`,
+		}})
+		require.NoError(t, err, tc.op)
+		assert.Equal(t, tc.want, got, tc.op)
+	}
+
+	_, err := run(&search.QueryNode{Type: "condition", Query: &search.Query{
+		Field:         &search.FieldDefinition{Name: "name", SearchScope: "field"},
+		FieldOperator: "REGEXP",
+		Value:         "[unclosed",
+	}})
+	require.ErrorIs(t, err, search.ErrInvalidQuery)
+
+	for _, val := range []string{"TRUE", "True"} {
+		got, err := run(&search.QueryNode{Type: "condition", Query: &search.Query{
+			Field:         &search.FieldDefinition{Owner: "span", Path: []any{"attributes", "flag"}, Type: "boolean"},
+			FieldOperator: "=",
+			Value:         val,
+		}})
+		require.NoError(t, err, val)
+		assert.Equal(t, []string{"00000000000000000000000000000001"}, got)
+
+		gotArr, err := run(&search.QueryNode{Type: "condition", Query: &search.Query{
+			Field:         &search.FieldDefinition{Owner: "span", Path: []any{"attributes", "flags"}, Type: "boolean[]"},
+			FieldOperator: "CONTAINS",
+			Value:         val,
+		}})
+		require.NoError(t, err, val)
+		assert.Equal(t, []string{"00000000000000000000000000000001"}, gotArr)
+	}
+
+	for _, tc := range []struct {
+		op  string
+		val string
+	}{
+		{"=", "-0"},
+		{"IN", `["-0"]`},
+	} {
+		got, err := run(&search.QueryNode{Type: "condition", Query: &search.Query{
+			Field:         &search.FieldDefinition{Name: "startTime", SearchScope: "field"},
+			FieldOperator: tc.op,
+			Value:         tc.val,
+		}})
+		require.NoError(t, err, tc.op)
+		assert.Equal(t, []string{"00000000000000000000000000000001"}, got, tc.op)
+	}
+}

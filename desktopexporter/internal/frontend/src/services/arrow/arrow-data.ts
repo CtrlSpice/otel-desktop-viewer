@@ -1,4 +1,12 @@
-import { DataType, Table, Vector, makeVector, tableFromIPC } from 'apache-arrow'
+import {
+  DataType,
+  Message,
+  MessageHeader,
+  Table,
+  Vector,
+  makeVector,
+  tableFromIPC,
+} from 'apache-arrow'
 import type { Field } from 'apache-arrow'
 
 export const arrowStreamContentType = 'application/vnd.apache.arrow.stream'
@@ -193,17 +201,67 @@ export class ArrowCell {
   }
 }
 
-/** Reject a truncated stream, including one ending exactly between batches. */
+function validateArrowIPCStream(bytes: Uint8Array): void {
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength)
+  let offset = 0
+  let seenSchema = false
+  let sawEos = false
+
+  while (offset < bytes.byteLength) {
+    if (offset + 4 > bytes.byteLength) {
+      throw new Error('Incomplete Arrow response')
+    }
+    const prefix = view.getInt32(offset, true)
+    offset += 4
+    let metaLen = prefix
+    if (prefix === -1) {
+      if (offset + 4 > bytes.byteLength) {
+        throw new Error('Incomplete Arrow response')
+      }
+      metaLen = view.getInt32(offset, true)
+      offset += 4
+      if (metaLen === 0) {
+        sawEos = true
+        break
+      }
+    } else if (metaLen === 0) {
+      throw new Error('Incomplete Arrow response')
+    }
+    if (metaLen < 0 || offset + metaLen > bytes.byteLength) {
+      throw new Error('Incomplete Arrow response')
+    }
+    const message = Message.decode(bytes.subarray(offset, offset + metaLen))
+    offset += metaLen
+    if (message.headerType === MessageHeader.Schema) {
+      seenSchema = true
+    } else if (!seenSchema) {
+      throw new Error('Arrow response is missing schema')
+    }
+    const bodyLength = message.bodyLength
+    if (
+      !Number.isSafeInteger(bodyLength) ||
+      bodyLength < 0 ||
+      offset + bodyLength > bytes.byteLength
+    ) {
+      throw new Error('Incomplete Arrow response')
+    }
+    offset += bodyLength
+  }
+
+  if (!seenSchema) {
+    throw new Error('Arrow response is missing schema')
+  }
+  if (!sawEos || offset !== bytes.byteLength) {
+    throw new Error('Incomplete Arrow response')
+  }
+}
+
+/** Reject a truncated stream, including one ending in EOS-like data bytes or lacking a schema. */
 export function decodeArrow(
   bytes: Uint8Array,
   expectedRows: bigint
 ): ArrowFrame {
-  const end = [255, 255, 255, 255, 0, 0, 0, 0]
-  if (
-    bytes.length < end.length ||
-    end.some((byte, i) => bytes[bytes.length - end.length + i] !== byte)
-  )
-    throw new Error('Incomplete Arrow response')
+  validateArrowIPCStream(bytes)
   const table = tableFromIPC(bytes)
   if (BigInt(table.numRows) !== expectedRows)
     throw new Error('Arrow response row count does not match its header')

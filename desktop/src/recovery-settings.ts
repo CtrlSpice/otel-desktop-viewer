@@ -182,6 +182,7 @@ function isValidSavedSelfTelemetryEndpoint(value: unknown): value is string {
     }
     const afterScheme = trimmed.slice(trimmed.indexOf('://') + 3)
     const authority = afterScheme.split(/[/?#]/, 1)[0] ?? ''
+    const rawPath = afterScheme.slice(authority.length)
     if (
       authority.includes('@') ||
       parsed.username ||
@@ -189,6 +190,7 @@ function isValidSavedSelfTelemetryEndpoint(value: unknown): value is string {
       parsed.search ||
       parsed.hash ||
       afterScheme.includes('?') ||
+      (rawPath !== '' && rawPath !== '/') ||
       (parsed.pathname !== '' && parsed.pathname !== '/') ||
       authority.endsWith(':')
     ) {

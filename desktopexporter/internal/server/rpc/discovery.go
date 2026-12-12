@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"io"
 	"strconv"
 	"strings"
 
@@ -21,24 +22,24 @@ import (
 
 type discoveryOptions struct {
 	Kind            string            `json:"kind"`
-	Signal          string            `json:"signal"`
-	OwnerType       string            `json:"ownerType"`
-	ServiceName     *string           `json:"serviceName"`
-	Namespace       *string           `json:"namespace"`
-	ServiceIdentity *string           `json:"serviceIdentity"`
-	TargetIdentity  *string           `json:"targetIdentity"`
-	Key             *string           `json:"key"`
-	StartTime       *string           `json:"startTime"`
-	EndTime         *string           `json:"endTime"`
-	Limit           *uint64           `json:"limit"`
-	Offset          uint64            `json:"offset"`
-	Term            string            `json:"term"`
-	SortBy          string            `json:"sortBy"`
-	SortDirection   string            `json:"sortDirection"`
-	Queries         *discoveryQueries `json:"queries"`
-	ValueKind       string            `json:"valueKind"`
-	ValueRef        string            `json:"valueRef"`
-	Locale          string            `json:"locale"`
+	Signal          string            `json:"signal,omitempty"`
+	OwnerType       string            `json:"ownerType,omitempty"`
+	ServiceName     *string           `json:"serviceName,omitempty"`
+	Namespace       *string           `json:"namespace,omitempty"`
+	ServiceIdentity *string           `json:"serviceIdentity,omitempty"`
+	TargetIdentity  *string           `json:"targetIdentity,omitempty"`
+	Key             *string           `json:"key,omitempty"`
+	StartTime       *string           `json:"startTime,omitempty"`
+	EndTime         *string           `json:"endTime,omitempty"`
+	Limit           *uint64           `json:"limit,omitempty"`
+	Offset          uint64            `json:"offset,omitempty"`
+	Term            string            `json:"term,omitempty"`
+	SortBy          string            `json:"sortBy,omitempty"`
+	SortDirection   string            `json:"sortDirection,omitempty"`
+	Queries         *discoveryQueries `json:"queries,omitempty"`
+	ValueKind       string            `json:"valueKind,omitempty"`
+	ValueRef        string            `json:"valueRef,omitempty"`
+	Locale          string            `json:"locale,omitempty"`
 }
 
 // A false predicate excludes a signal whose fields cannot satisfy the Home query.
@@ -97,15 +98,119 @@ func (h *Handler) getServiceCount(ctx context.Context, req *jsonrpc2.Request) (a
 	})
 }
 
-func discoveryPlanFor(raw json.RawMessage, native bool) (*discoveryPlan, error) {
+func discoveryKeySet(keys ...string) map[string]struct{} {
+	out := make(map[string]struct{}, len(keys))
+	for _, k := range keys {
+		out[k] = struct{}{}
+	}
+	return out
+}
+
+var allowedDiscoveryFields = map[string]map[string]struct{}{
+	"services":         discoveryKeySet("kind", "startTime", "endTime", "limit", "offset", "term", "serviceName", "namespace", "serviceIdentity", "queries"),
+	"connections":      discoveryKeySet("kind", "serviceIdentity", "startTime", "endTime", "limit", "offset", "term", "queries"),
+	"connection-spans": discoveryKeySet("kind", "serviceIdentity", "targetIdentity", "startTime", "endTime", "limit", "offset", "term", "queries"),
+	"keys":             discoveryKeySet("kind", "signal", "ownerType", "startTime", "endTime", "limit", "offset", "term", "serviceName", "namespace", "serviceIdentity", "queries"),
+	"values":           discoveryKeySet("kind", "signal", "ownerType", "key", "startTime", "endTime", "limit", "offset", "term", "serviceName", "namespace", "serviceIdentity", "queries", "sortBy", "sortDirection"),
+	"home-values":      discoveryKeySet("kind", "ownerType", "key", "startTime", "endTime", "limit", "offset", "term", "serviceName", "namespace", "serviceIdentity", "queries", "sortBy", "sortDirection", "valueKind", "locale"),
+	"home-value":       discoveryKeySet("kind", "valueRef"),
+}
+
+func decodeDiscoveryOptions(raw json.RawMessage) (discoveryOptions, error) {
 	var params []json.RawMessage
-	if err := json.Unmarshal(raw, &params); err != nil || len(params) != 1 || bytes.Equal(bytes.TrimSpace(params[0]), []byte("null")) {
-		return nil, jsonrpc2.ErrInvalidParams
+	if err := json.Unmarshal(raw, &params); err != nil || len(params) != 1 {
+		return discoveryOptions{}, jsonrpc2.ErrInvalidParams
+	}
+	trimmed := bytes.TrimSpace(params[0])
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		return discoveryOptions{}, jsonrpc2.ErrInvalidParams
 	}
 	var options discoveryOptions
-	decoder := json.NewDecoder(bytes.NewReader(params[0]))
+	decoder := json.NewDecoder(bytes.NewReader(trimmed))
 	decoder.DisallowUnknownFields()
 	if err := decoder.Decode(&options); err != nil {
+		return discoveryOptions{}, jsonrpc2.ErrInvalidParams
+	}
+	var trailing any
+	if err := decoder.Decode(&trailing); err != io.EOF {
+		return discoveryOptions{}, jsonrpc2.ErrInvalidParams
+	}
+	var rawFields map[string]json.RawMessage
+	if err := json.Unmarshal(trimmed, &rawFields); err != nil {
+		return discoveryOptions{}, jsonrpc2.ErrInvalidParams
+	}
+	allowed, knownKind := allowedDiscoveryFields[options.Kind]
+	if !knownKind {
+		return discoveryOptions{}, jsonrpc2.ErrInvalidParams
+	}
+	for field := range rawFields {
+		if _, ok := allowed[field]; !ok {
+			return discoveryOptions{}, fmt.Errorf("option %q is not valid for kind %q: %w", field, options.Kind, jsonrpc2.ErrInvalidParams)
+		}
+	}
+	if err := validateDiscoveryStructFields(options); err != nil {
+		return discoveryOptions{}, err
+	}
+	return options, nil
+}
+
+func validateDiscoveryStructFields(options discoveryOptions) error {
+	switch options.Kind {
+	case "services":
+		if options.Signal != "" || options.OwnerType != "" || options.Key != nil ||
+			options.TargetIdentity != nil || options.SortBy != "" || options.SortDirection != "" ||
+			options.ValueKind != "" || options.Locale != "" || options.ValueRef != "" {
+			return jsonrpc2.ErrInvalidParams
+		}
+	case "connections":
+		if options.Signal != "" || options.OwnerType != "" || options.Key != nil ||
+			options.ServiceName != nil || options.Namespace != nil || options.TargetIdentity != nil ||
+			options.SortBy != "" || options.SortDirection != "" ||
+			options.ValueKind != "" || options.Locale != "" || options.ValueRef != "" {
+			return jsonrpc2.ErrInvalidParams
+		}
+	case "connection-spans":
+		if options.Signal != "" || options.OwnerType != "" || options.Key != nil ||
+			options.ServiceName != nil || options.Namespace != nil ||
+			options.SortBy != "" || options.SortDirection != "" ||
+			options.ValueKind != "" || options.Locale != "" || options.ValueRef != "" {
+			return jsonrpc2.ErrInvalidParams
+		}
+	case "keys":
+		if options.Key != nil || options.TargetIdentity != nil ||
+			options.SortBy != "" || options.SortDirection != "" ||
+			options.ValueKind != "" || options.Locale != "" || options.ValueRef != "" {
+			return jsonrpc2.ErrInvalidParams
+		}
+	case "values":
+		if options.TargetIdentity != nil || options.ValueKind != "" || options.Locale != "" || options.ValueRef != "" {
+			return jsonrpc2.ErrInvalidParams
+		}
+	case "home-values":
+		if options.Signal != "" || options.TargetIdentity != nil || options.ValueRef != "" {
+			return jsonrpc2.ErrInvalidParams
+		}
+	case "home-value":
+		if options.ValueRef == "" || options.Signal != "" || options.OwnerType != "" || options.Key != nil ||
+			options.ServiceName != nil || options.Namespace != nil || options.ServiceIdentity != nil ||
+			options.TargetIdentity != nil || options.StartTime != nil || options.EndTime != nil ||
+			options.Limit != nil || options.Offset != 0 || options.Term != "" ||
+			options.SortBy != "" || options.SortDirection != "" || options.Queries != nil ||
+			options.ValueKind != "" || options.Locale != "" {
+			return jsonrpc2.ErrInvalidParams
+		}
+	default:
+		return jsonrpc2.ErrInvalidParams
+	}
+	return nil
+}
+
+func discoveryPlanFor(raw json.RawMessage, native bool) (*discoveryPlan, error) {
+	options, err := decodeDiscoveryOptions(raw)
+	if err != nil {
+		return nil, err
+	}
+	if options.Kind == "home-values" || options.Kind == "home-value" {
 		return nil, jsonrpc2.ErrInvalidParams
 	}
 	if (options.SortBy != "" && options.SortBy != "name" && options.SortBy != "frequency") ||

@@ -628,6 +628,32 @@ describe('selectionToQueryRangeNs', () => {
       endTime: 1_000_000_000_000n,
     })
   })
+
+  it('clamps millisecond ceiling and Date bounds to 2^64 - 1 ns for uint64 RPC serialization', () => {
+    const uint64Max = (1n << 64n) - 1n
+    const latestCeilingMs = Number((uint64Max + 999_999n) / 1_000_000n)
+    expect(
+      selectionToQueryRangeNs(
+        { type: 'preset', durationMs: 300_000 },
+        9_000_000,
+        { presetAnchor: 'latest', latestDataMs: latestCeilingMs }
+      )
+    ).toEqual({
+      startTime: BigInt(latestCeilingMs - 300_000) * 1_000_000n,
+      endTime: uint64Max,
+    })
+
+    const maxDateMs = 8_640_000_000_000_000
+    expect(
+      selectionToQueryRangeNs(
+        { type: 'custom', start: maxDateMs - 1, end: maxDateMs },
+        9_000_000
+      )
+    ).toEqual({
+      startTime: uint64Max,
+      endTime: uint64Max,
+    })
+  })
 })
 
 describe('time context presetAnchor and latestDataMs', () => {
@@ -846,5 +872,49 @@ describe('time context presetAnchor and latestDataMs', () => {
     context.setLatestDataNs(historicalNs)
     await tick()
     expect(context.presetAnchor).toBe('latest')
+  })
+
+  it('auto-anchors historical rows in the final sub-millisecond before the live lower bound', async () => {
+    vi.useFakeTimers()
+    const now = new Date('2026-12-03T12:00:00Z').getTime()
+    vi.setSystemTime(now)
+    setTestUrl('/traces')
+    const context = renderProbe()
+
+    const lowerBoundNs = BigInt(now - 3_600_000) * 1_000_000n
+    context.setLatestDataNs(lowerBoundNs - 1n)
+    await tick()
+
+    expect(context.presetAnchor).toBe('latest')
+    expect(context.latestDataMs).toBe(now - 3_600_000)
+
+    context.resetSessionLatestData()
+    context.setLatestDataNs(lowerBoundNs)
+    await tick()
+    expect(context.presetAnchor).toBe('now')
+  })
+
+  it('keeps uint64 max latestDataNs anchor valid and clamps RPC range end to 2^64 - 1 ns', async () => {
+    vi.useFakeTimers()
+    const now = new Date('2026-12-03T12:00:00Z').getTime()
+    vi.setSystemTime(now)
+    setTestUrl('/traces')
+    const context = renderProbe()
+
+    const uint64Max = (1n << 64n) - 1n
+    context.setPresetAnchor('latest')
+    context.setLatestDataNs(uint64Max)
+    await tick()
+
+    expect(context.latestDataMs).toBe(18_446_744_073_710)
+    expect(
+      selectionToQueryRangeNs(context.selection, now, {
+        presetAnchor: context.presetAnchor,
+        latestDataMs: context.latestDataMs,
+      })
+    ).toEqual({
+      startTime: (18_446_744_073_710n - 3_600_000n) * 1_000_000n,
+      endTime: uint64Max,
+    })
   })
 })

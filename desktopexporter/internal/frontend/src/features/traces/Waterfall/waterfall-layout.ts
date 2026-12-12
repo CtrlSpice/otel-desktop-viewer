@@ -94,16 +94,21 @@ export function buildWaterfallRows(
       node.spanData.endTime > node.spanData.startTime
         ? node.spanData.endTime - node.spanData.startTime
         : 0n
+    const widthPercent = getWidthPercent(bounds.duration, spanDuration)
+    const rawOffset = getOffsetPercent(
+      bounds.start,
+      bounds.duration,
+      node.spanData.startTime
+    )
     return {
       spanNode: node,
       color,
       isError,
-      offsetPercent: getOffsetPercent(
-        bounds.start,
-        bounds.duration,
-        node.spanData.startTime
+      offsetPercent: Math.max(
+        0,
+        Math.min(rawOffset, Math.max(0, 100 - widthPercent))
       ),
-      widthPercent: getWidthPercent(bounds.duration, spanDuration),
+      widthPercent,
       tree: treeMeta[i]!,
       records: recordsForSpan(
         node,
