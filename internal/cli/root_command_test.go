@@ -30,6 +30,7 @@ func TestCommandHelpSnapshotsGolden(t *testing.T) {
 		{name: "traces", args: []string{"traces", "--help"}},
 		{name: "logs", args: []string{"logs", "--help"}},
 		{name: "metrics", args: []string{"metrics", "--help"}},
+		{name: "metric", args: []string{"metric", "--help"}},
 		{name: "skills", args: []string{"skills", "--help"}},
 		{name: "services", args: []string{"services", "--help"}},
 		{name: "attributes", args: []string{"attributes", "--help"}},

@@ -5,59 +5,63 @@ description: Inspect stored OpenTelemetry traces, logs, and Metrics with the OTe
 
 # Inspect telemetry using OTel Desktop Viewer
 
-Run `otel-desktop-viewer --help` first. Reuse the user's viewer and leave it running. Start one only if asked, then stop it and wait for exit.
+Run `otel-desktop-viewer --help` for commands and `otel-desktop-viewer <command> --help` for flags and examples. Use exact names and refs returned by command output.
 
-## Find telemetry
+## Start here
 
-Run `stats` first for counts, latest timestamps, and rejections:
+1. Run `otel-desktop-viewer stats` for stored counts, latest timestamps, and rejections.
+2. Run `otel-desktop-viewer services` for exact service names and `serviceIdentity` values.
 
-```sh
-otel-desktop-viewer stats
-```
+| Looking for | List | Inspect |
+| --- | --- | --- |
+| Rates, totals, averages, quantiles | `metrics` | `metric <name> --view` (or `--where`, `--by`, `--aggregate`) |
+| Slow or failing requests, trace IDs | `traces` | `trace <traceID>`, `span <spanID>` |
+| Log messages or severities | `logs` | `log <logRef>` |
+| Custom joins or cross-signal math | `query` | `query 'describe <table>'` |
 
-`services` lists counts and `serviceIdentity` for `services connections <service-identity>`.
+## Core rules
 
-Search with `traces`, `logs`, or `metrics`. Pass `--anchor latest` for historical data, `--all-time` for unbounded search, or `--start` and `--end` for fixed bounds:
-
-```sh
-otel-desktop-viewer traces --anchor latest --since 1h
-otel-desktop-viewer logs --all-time
-```
-
-Check `--endpoint` and filters before reporting no matches, and raise `--limit` when truncated. Use `attributes keys` for keys and types, and `attributes values <key>` (with `--signal` or `--owner-type`) to count values across `foundOn` locations.
-
-## Inspect a record
-
-- `trace <trace-id>` lists spans and log previews. `span <trace-id> <span-id>` shows one full span and correlated logs.
-- `log <log-ref>` shows the full typed body and context using `logRef` from `logs`.
-- `metric <metric-ref>` lists series for `metricRef` from `metrics`. Add `--series <series-ref>` for datapoints, or `--view` or `--aggregate` (`--quantiles`, `--buckets`) for computed views, bounded by `--start` or `--end`.
+- **Time windows:** Searches default to the last hour from now. For older data, pass `--anchor latest`, `--all-time`, or `--start` and `--end`.
+- **Truncation:** When output hits a `--limit` cutoff, narrow with filters or raise `--limit` to see the rest.
+- **Attributes:** Use `attributes keys` and `attributes values <key>` to discover exact keys, received kinds, and value counts.
 
 ## Read-only SQL
 
-Run DuckDB SQL with `query` (`show tables`, `describe spans`). Read `attributes`, `resource.attributes`, and `scope.attributes`, using `otel_value_json(value)` for nested OTel types.
+`query` runs one read-only DuckDB statement per call and formats `trace_id` columns as 32-char hex automatically (use `span_id_wire(span_id)` for hex span IDs).
+
+| Table | Timestamp | Joins and gotchas |
+| --- | --- | --- |
+| `spans` | `start_time`, `end_time` | Duration is `end_time - start_time` (ns). `status_code` is `0` Unset, `1` Ok, `2` Error. |
+| `logs` | `timestamp` | Correlate via `trace_id` and `span_id`. `body` is `VARIANT`. |
+| `metrics` | none | Descriptor view (`id`, `name`, `metric_type`, `service_name`). |
+| `metric_series` | none | Join `metric_id = metrics.id`. No `service_name` column. |
+| `metric_datapoints` | `timestamp` | Join `series_id = metric_series.id` and `metric_id = metrics.id`. Scalar value is `coalesce(double_value, int_value::double)`, histograms use `count` and `sum`. |
+
+| Helper | Use when |
+| --- | --- |
+| `epoch_ns(timestamptz '2026-10-02T08:00:00Z')::ubigint` | Writing any timestamp bound in SQL |
+| `to_timestamp(ts / 1e9)` | Formatting a nanosecond `ubigint` timestamp as readable UTC |
+| `otel_value_text(attributes['key'])` | Read text from `attributes`, `resource.attributes`, `scope.attributes`, or `logs.body` |
+| `otel_value_json(col)` | Inspecting exact nested OTel types (`array`, `map`, `bytes`) |
+| `otel_value_kind(col)` | Checking the received OTel kind (`string`, `int64`, `double`, `bool`) |
 
 ### Record lookup by attribute value
 
 ```sh
-otel-desktop-viewer attributes values http.request.method --owner-type span --service checkout --start 2026-10-02T08:00:00Z --end 2026-10-02T09:00:00Z
 otel-desktop-viewer query "
 select trace_id_wire(s.trace_id) as trace_id,
        span_id_wire(s.span_id) as span_id, s.service_name, s.name
 from spans s
 where s.service_name = 'checkout'
-  and s.start_time >= 1790928000000000000::ubigint
-  and s.start_time <= 1790931600000000000::ubigint
+  and s.start_time >= epoch_ns(timestamptz '2026-10-02T08:00:00Z')::ubigint
+  and s.start_time <= epoch_ns(timestamptz '2026-10-02T09:00:00Z')::ubigint
   and otel_value_kind(s.attributes['http.request.method']) = 'string'
-  and s.attributes['http.request.method']::varchar = 'POST'
+  and otel_value_text(s.attributes['http.request.method']) = 'POST'
 order by s.start_time desc, s.trace_id, s.span_id"
 ```
 
-## Transfer OTLP JSON
+## Viewer lifecycle, transfer, and settings
 
-Redirect `export trace <trace-id>`, `export log <log-ref>`, or `export metric <metric-ref>` to save OTLP JSON. Import with `import <file>` (acceptance does not confirm storage, and retrying can duplicate records).
-
-## Settings and redaction
-
-Inspect or update viewer settings and redaction rules with `settings` (`otel-desktop-viewer settings --help`).
-
-HTTP API specs: `POST /rpc` via `/openrpc/index.json`, `/openrpc/{method}.json`, or `/openrpc.json`, and HTTP routes via `/openapi.json` or `/openapi/{operationId}.json`.
+- Reuse the user's running viewer and leave it up. Start one only if asked, then stop it and wait for exit.
+- Export OTLP JSON with `export <trace|log|metric> <id>` or import with `import <file>` (`import` is async, and retries can duplicate records).
+- Manage settings and redaction with `settings`, or read schemas at `/openrpc/index.json`, `/openrpc.json`, and `/openapi.json`.

@@ -8,7 +8,9 @@ import (
 	"io"
 	"math"
 	"net/http"
+	"slices"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/spf13/cobra"
@@ -43,15 +45,18 @@ type resolvedTelemetryWindow struct {
 	Query        telemetrySearchQuery
 	Anchor       string
 	UsedNowSince bool
+	HasStart     bool
+	HasEnd       bool
 	StartNs      uint64
 	EndNs        uint64
 }
 
 type telemetrySearchQuery struct {
-	Service   string
-	StartTime *string
-	EndTime   *string
-	Limit     int64
+	Service         string
+	ExtraConditions []map[string]any
+	StartTime       *string
+	EndTime         *string
+	Limit           int64
 }
 
 type telemetrySearchResult struct {
@@ -89,39 +94,39 @@ func telemetryWindowFlagsFromCommand(cmd *cobra.Command, requireSinceForAnchor b
 
 func validateTelemetryWindowOptions(options telemetrySearchOptions, flags telemetryWindowFlags) (string, error) {
 	if options.Limit < 1 {
-		return "", fmt.Errorf("--limit must be greater than zero")
+		return "", fmt.Errorf("--limit must be greater than zero. Try: --limit 25")
 	}
 	if options.Limit == math.MaxInt64 {
-		return "", fmt.Errorf("--limit is too large")
+		return "", fmt.Errorf("--limit is too large. Try: --limit 100")
 	}
 	anchor := options.Anchor
 	if !flags.AnchorChanged && anchor == "" {
 		anchor = telemetryDefaultAnchor
 	}
 	if anchor != "now" && anchor != "latest" {
-		return "", fmt.Errorf("invalid --anchor %q: use now or latest", options.Anchor)
+		return "", fmt.Errorf("invalid --anchor %q: use now or latest. Try: --anchor latest --since 1h", options.Anchor)
 	}
 
 	hasStart := flags.StartChanged || options.Start != ""
 	hasEnd := flags.EndChanged || options.End != ""
 	if options.AllTime && (flags.SinceChanged || flags.AnchorChanged || hasStart || hasEnd) {
-		return "", fmt.Errorf("--all-time cannot be combined with --since, --anchor, --start, or --end")
+		return "", fmt.Errorf("--all-time cannot be combined with --since, --anchor, --start, or --end. Try: --all-time")
 	}
 	if flags.SinceChanged && (hasStart || hasEnd) {
-		return "", fmt.Errorf("--since cannot be combined with --start or --end")
+		return "", fmt.Errorf("--since cannot be combined with --start or --end. Try: --start 2026-10-02T08:00:00Z --end 2026-10-02T09:00:00Z")
 	}
 	if flags.AnchorChanged && (hasStart || hasEnd) {
-		return "", fmt.Errorf("--anchor cannot be combined with --start or --end")
+		return "", fmt.Errorf("--anchor cannot be combined with --start or --end. Try: --anchor latest --since 1h")
 	}
 	if flags.RequireSinceForAnchor && flags.AnchorChanged && !flags.SinceChanged {
-		return "", fmt.Errorf("--anchor requires --since")
+		return "", fmt.Errorf("--anchor requires --since. Try: --anchor latest --since 1h")
 	}
 	if !options.AllTime && !hasStart && !hasEnd {
 		if (!flags.RequireSinceForAnchor || flags.SinceChanged) && options.Since <= 0 {
-			return "", fmt.Errorf("--since must be greater than zero")
+			return "", fmt.Errorf("--since must be greater than zero. Try: --since 1h")
 		}
 	} else if flags.SinceChanged && options.Since <= 0 {
-		return "", fmt.Errorf("--since must be greater than zero")
+		return "", fmt.Errorf("--since must be greater than zero. Try: --since 1h")
 	}
 	return anchor, nil
 }
@@ -182,9 +187,23 @@ func resolveTelemetryWindow(
 			query.EndTime = telemetryDecimalString(*end)
 		}
 		if start != nil && end != nil && *start > *end {
-			return resolvedTelemetryWindow{}, fmt.Errorf("--start must not be after --end")
+			return resolvedTelemetryWindow{}, fmt.Errorf("--start must not be after --end. Try: --start 2026-10-02T08:00:00Z --end 2026-10-02T09:00:00Z")
 		}
-		return resolvedTelemetryWindow{Query: query, Anchor: anchor}, nil
+		var startNs, endNs uint64
+		if start != nil {
+			startNs = *start
+		}
+		if end != nil {
+			endNs = *end
+		}
+		return resolvedTelemetryWindow{
+			Query:    query,
+			Anchor:   anchor,
+			HasStart: hasStart,
+			HasEnd:   hasEnd,
+			StartNs:  startNs,
+			EndNs:    endNs,
+		}, nil
 	}
 
 	if flags.RequireSinceForAnchor && !flags.SinceChanged {
@@ -261,6 +280,13 @@ func emptyWindowHintMessage(since time.Duration, scope telemetryLatestScope, lat
 	)
 }
 
+func maybeWriteTruncationNote(cmd *cobra.Command, shown int, truncated bool) {
+	if !truncated {
+		return
+	}
+	_, _ = fmt.Fprintf(cmd.ErrOrStderr(), "Note: truncated at --limit %d. Narrow with filters or raise --limit to see more.\n", shown)
+}
+
 func maybeWriteEmptyWindowHint(
 	cmd *cobra.Command,
 	client *http.Client,
@@ -271,18 +297,151 @@ func maybeWriteEmptyWindowHint(
 	scope telemetryLatestScope,
 	hasFilter bool,
 ) {
-	if rowCount > 0 || !window.UsedNowSince {
+	if rowCount > 0 {
 		return
 	}
-	payload, err := fetchStatsPayload(cmd.Context(), client, endpoint)
+	if window.UsedNowSince {
+		payload, err := fetchStatsPayload(cmd.Context(), client, endpoint)
+		if err == nil {
+			latestStoredNs, err := latestStoredTimestampNs(payload, scope)
+			if err == nil && latestStoredNs != nil && *latestStoredNs < window.StartNs {
+				_, _ = io.WriteString(cmd.ErrOrStderr(), emptyWindowHintMessage(options.Since, scope, *latestStoredNs, hasFilter))
+				return
+			}
+		}
+	}
+	if options.Service != "" && maybeWriteMissingServiceHint(cmd, client, endpoint, options.Service, scope) {
+		return
+	}
+	if !window.UsedNowSince && !options.AllTime && (window.HasStart || window.HasEnd) {
+		maybeWriteOutOfRangeWindowHint(cmd, client, endpoint, window, scope)
+	}
+}
+
+func availableServicesSQL(scope telemetryLatestScope) string {
+	switch scope {
+	case latestScopeTraces:
+		return "select to_json(service_name) as entry from (select distinct service_name from spans where service_name != '' order by service_name)"
+	case latestScopeLogs:
+		return "select to_json(service_name) as entry from (select distinct service_name from logs where service_name != '' order by service_name)"
+	case latestScopeMetrics:
+		return "select to_json(service_name) as entry from (select distinct service_name from metrics where service_name != '' order by service_name)"
+	case latestScopeAllTelemetry:
+		return "select to_json(service_name) as entry from (" +
+			"select service_name from spans where service_name != '' " +
+			"union " +
+			"select service_name from logs where service_name != '' " +
+			"union " +
+			"select service_name from metrics where service_name != ''" +
+			") order by service_name"
+	default:
+		return ""
+	}
+}
+
+func maybeWriteMissingServiceHint(
+	cmd *cobra.Command,
+	client *http.Client,
+	endpoint string,
+	service string,
+	scope telemetryLatestScope,
+) bool {
+	sqlText := availableServicesSQL(scope)
+	if sqlText == "" {
+		return false
+	}
+	_, res, err := requestQuery(cmd.Context(), client, endpoint, sqlText, 100)
+	if err != nil || res.Truncated || len(res.Rows) == 0 {
+		return false
+	}
+	services := make([]string, 0, len(res.Rows))
+	for _, row := range res.Rows {
+		if len(row) != 1 {
+			continue
+		}
+		name, ok := row[0].(string)
+		if !ok || name == "" {
+			continue
+		}
+		services = append(services, name)
+	}
+	if len(services) == 0 || slices.Contains(services, service) {
+		return false
+	}
+	const maxListedServices = 8
+	shown := services
+	suffix := ""
+	if len(services) > maxListedServices {
+		shown = services[:maxListedServices]
+		suffix = ", ..."
+	}
+	_, _ = fmt.Fprintf(
+		cmd.ErrOrStderr(),
+		"Hint: service %q not found. Available services: %s.\n",
+		service,
+		strings.Join(shown, ", ")+suffix,
+	)
+	return true
+}
+
+func storedBoundsSQL(scope telemetryLatestScope) string {
+	switch scope {
+	case latestScopeTraces:
+		return "select min(start_time)::varchar, max(end_time)::varchar from spans"
+	case latestScopeLogs:
+		return "select min(coalesce(nullif(timestamp, 0), observed_timestamp))::varchar, max(coalesce(nullif(timestamp, 0), observed_timestamp))::varchar from logs"
+	case latestScopeMetrics:
+		return "select min(timestamp)::varchar, max(timestamp)::varchar from metric_datapoints"
+	case latestScopeAllTelemetry:
+		return "select min(min_ns)::varchar, max(max_ns)::varchar from (" +
+			"select start_time as min_ns, end_time as max_ns from spans " +
+			"union all " +
+			"select coalesce(nullif(timestamp, 0), observed_timestamp) as min_ns, coalesce(nullif(timestamp, 0), observed_timestamp) as max_ns from logs " +
+			"union all " +
+			"select timestamp as min_ns, timestamp as max_ns from metric_datapoints" +
+			")"
+	default:
+		return ""
+	}
+}
+
+func maybeWriteOutOfRangeWindowHint(
+	cmd *cobra.Command,
+	client *http.Client,
+	endpoint string,
+	window resolvedTelemetryWindow,
+	scope telemetryLatestScope,
+) {
+	sqlText := storedBoundsSQL(scope)
+	if sqlText == "" {
+		return
+	}
+	_, res, err := requestQuery(cmd.Context(), client, endpoint, sqlText, 1)
+	if err != nil || len(res.Rows) != 1 || len(res.Rows[0]) != 2 {
+		return
+	}
+	minStr, minOK := res.Rows[0][0].(string)
+	maxStr, maxOK := res.Rows[0][1].(string)
+	if !minOK || !maxOK {
+		return
+	}
+	minNs, err := strconv.ParseUint(minStr, 10, 64)
 	if err != nil {
 		return
 	}
-	latestStoredNs, err := latestStoredTimestampNs(payload, scope)
-	if err != nil || latestStoredNs == nil || *latestStoredNs >= window.StartNs {
+	maxNs, err := strconv.ParseUint(maxStr, 10, 64)
+	if err != nil {
 		return
 	}
-	_, _ = io.WriteString(cmd.ErrOrStderr(), emptyWindowHintMessage(options.Since, scope, *latestStoredNs, hasFilter))
+	if (window.HasEnd && window.EndNs < minNs) || (window.HasStart && window.StartNs > maxNs) {
+		_, _ = fmt.Fprintf(
+			cmd.ErrOrStderr(),
+			"Hint: no matching records in requested window. Stored %s spans %s to %s. Try --all-time or adjust --start or --end.\n",
+			hintSignalLabel(scope),
+			formatUnixNanoUTC(minNs),
+			formatUnixNanoUTC(maxNs),
+		)
+	}
 }
 
 func resolveTelemetrySearch(options telemetrySearchOptions, sinceChanged bool, now time.Time) (telemetrySearchQuery, error) {
@@ -346,6 +505,49 @@ func telemetryServiceQuery(method, service string) any {
 	}
 }
 
+func telemetryFieldCondition(id, fieldName, operator string, value any) map[string]any {
+	return map[string]any{
+		"id":   id,
+		"type": "condition",
+		"query": map[string]any{
+			"field": map[string]any{
+				"name":        fieldName,
+				"searchScope": "field",
+				"type":        "string",
+			},
+			"fieldOperator": operator,
+			"value":         value,
+		},
+	}
+}
+
+func telemetrySearchCriteria(method string, query telemetrySearchQuery) any {
+	var children []any
+	if serviceCond := telemetryServiceQuery(method, query.Service); serviceCond != nil {
+		children = append(children, serviceCond)
+	}
+	for _, cond := range query.ExtraConditions {
+		if cond != nil {
+			children = append(children, cond)
+		}
+	}
+	switch len(children) {
+	case 0:
+		return nil
+	case 1:
+		return children[0]
+	default:
+		return map[string]any{
+			"id":   "cli-filter-group",
+			"type": "group",
+			"group": map[string]any{
+				"logicalOperator": "AND",
+				"children":        children,
+			},
+		}
+	}
+}
+
 func requestTelemetrySearch(
 	ctx context.Context,
 	client *http.Client,
@@ -357,7 +559,7 @@ func requestTelemetrySearch(
 	raw, err := requestViewerRPC(ctx, client, endpoint, method, map[string]any{
 		"startTime": query.StartTime,
 		"endTime":   query.EndTime,
-		"query":     telemetryServiceQuery(method, query.Service),
+		"query":     telemetrySearchCriteria(method, query),
 		"limit":     query.Limit + 1,
 	})
 	if err != nil {

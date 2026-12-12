@@ -10,6 +10,9 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.opentelemetry.io/collector/pdata/pcommon"
+	"go.opentelemetry.io/collector/pdata/plog"
+	"go.opentelemetry.io/collector/pdata/ptrace"
 )
 
 func TestQueryCommandPrintsColumnsAndSendsSQL(t *testing.T) {
@@ -23,10 +26,11 @@ func TestQueryCommandPrintsColumnsAndSendsSQL(t *testing.T) {
 	}))
 	defer viewer.Close()
 
-	out, _, err := execCLI(t, cliOptions{client: viewer.Client(), mergeErr: true},
+	out, errOut, err := execCLI(t, cliOptions{client: viewer.Client()},
 		"query", "select service_name, count(*) from spans group by service_name", "--endpoint", viewer.URL, "--limit", "2")
 	require.NoError(t, err)
 	assert.Equal(t, "service   count           \n--------  ----------------\ncheckout  9007199254740993\nNULL      0               \n[2 rows shown; more rows available; use --limit to return more]\n", out)
+	assert.Equal(t, "Note: truncated at --limit 2. Narrow with filters or raise --limit to see more.\n", errOut)
 	assert.Equal(t, "query", request.Method)
 	assert.Equal(t, "select service_name, count(*) from spans group by service_name", request.Params["sql"])
 	assert.Equal(t, float64(2), request.Params["limit"])
@@ -36,10 +40,19 @@ func TestQueryCommandJSONPreservesIntegerTokensNullAndEmptyText(t *testing.T) {
 	const result = `{"columns":[{"name":"n","type":"BIGINT"},{"name":"text","type":"VARCHAR"}],"rows":[[9007199254740993,""],[0,null]],"truncated":false}`
 	viewer := staticRPCServer(t, `{"jsonrpc":"2.0","id":1,"result":`+result+`}`)
 
-	out, _, err := execCLI(t, cliOptions{client: viewer.Client(), mergeErr: true},
+	out, errOut, err := execCLI(t, cliOptions{client: viewer.Client()},
 		"query", "select n, text from values", "--endpoint", viewer.URL, "--json")
 	require.NoError(t, err)
 	assert.Equal(t, result+"\n", out)
+	assert.Empty(t, errOut)
+
+	const truncatedResult = `{"columns":[{"name":"n","type":"BIGINT"}],"rows":[[1]],"truncated":true}`
+	truncatedViewer := staticRPCServer(t, `{"jsonrpc":"2.0","id":1,"result":`+truncatedResult+`}`)
+	out, errOut, err = execCLI(t, cliOptions{client: truncatedViewer.Client()},
+		"query", "select n from values", "--endpoint", truncatedViewer.URL, "--limit", "1", "--json")
+	require.NoError(t, err)
+	assert.Equal(t, truncatedResult+"\n", out)
+	assert.Equal(t, "Note: truncated at --limit 1. Narrow with filters or raise --limit to see more.\n", errOut)
 }
 
 func TestQueryCommandDefaultLimitAndOfflineHelp(t *testing.T) {
@@ -160,4 +173,211 @@ func TestFormatQueryColumnsAlignsUnicodeTerminalCellsGolden(t *testing.T) {
 	}
 
 	assertGolden(t, "query_table_unicode", formatQueryColumns(result))
+}
+
+func TestQueryErrorHintPriority(t *testing.T) {
+	const (
+		hintMulti     = "Hint: query runs one SELECT, SHOW, or DESCRIBE per call. Run each statement separately."
+		hintCatalog   = "Hint: core tables are spans, logs, metrics, metric_series, metric_datapoints, exemplars, events, links."
+		hintVariant   = "Hint: read VARIANT attributes or log bodies with otel_value_text(attributes['key']) or otel_value_text(body) before casting or comparing."
+		hintTimestamp = "Hint: timestamps are ubigint nanoseconds. Use epoch_ns(timestamptz '2026-10-02T08:00:00Z')::ubigint."
+		hintBinder    = `Hint: run 'otel-desktop-viewer query "describe <table>"' for exact columns (spans use end_time - start_time).`
+	)
+
+	assert.Equal(t, "", queryErrorHint("select 1", nil))
+	assert.Equal(t, "", queryErrorHint("delete from spans", assert.AnError))
+
+	errMsg := func(msg string) error { return &testStringError{msg: msg} }
+
+	for _, tc := range []struct {
+		name      string
+		statement string
+		msg       string
+		want      string
+	}{
+		{
+			name:      "multi-statement before binder",
+			statement: "select 1; select 2",
+			msg:       "Parser Error: Expected a single SELECT statement (Binder Error: ignored)",
+			want:      hintMulti,
+		},
+		{
+			name:      "multiple statements phrasing without semicolon check",
+			statement: "select 1",
+			msg:       "Cannot execute multiple statements in one call",
+			want:      hintMulti,
+		},
+		{
+			name:      "single non-select without second statement does not claim multi-statement",
+			statement: "delete from spans where name = ';'",
+			msg:       "Parser Error: Expected a single SELECT statement",
+			want:      "",
+		},
+		{
+			name:      "catalog table error",
+			statement: "select * from missing_tbl",
+			msg:       "Catalog Error: Table with name missing_tbl does not exist!",
+			want:      hintCatalog,
+		},
+		{
+			name:      "catalog scalar function error does not suggest tables",
+			statement: "select bad_fn(1)",
+			msg:       "Catalog Error: Scalar Function with name bad_fn does not exist!",
+			want:      "",
+		},
+		{
+			name:      "VARIANT binder error beats generic binder error",
+			statement: "select body + 1 from logs",
+			msg:       "Binder Error: Cannot mix values of type VARIANT and INTEGER",
+			want:      hintVariant,
+		},
+		{
+			name:      "VARIANT conversion error",
+			statement: "select attributes['http.method']::int from spans",
+			msg:       "Conversion Error: Can't convert VARIANT(VARCHAR) value 'GET' to 'INTEGER'",
+			want:      hintVariant,
+		},
+		{
+			name:      "timestamp binder error beats generic binder error",
+			statement: "select * from spans where start_time >= timestamp '2026-10-02T08:00:00Z'",
+			msg:       "Binder Error: Cannot compare values of type UBIGINT and type TIMESTAMP - an explicit cast is required",
+			want:      hintTimestamp,
+		},
+		{
+			name:      "timestamp conversion error on UINT64",
+			statement: "select * from spans where start_time >= '2026-10-02T08:00:00Z'",
+			msg:       "Conversion Error: Could not convert string '2026-10-02T08:00:00Z' to UINT64",
+			want:      hintTimestamp,
+		},
+		{
+			name:      "non-timestamp UINT64 conversion error does not emit timestamp hint",
+			statement: "select * from spans where span_id = 'not-a-number'",
+			msg:       "Conversion Error: Could not convert string 'not-a-number' to UINT64",
+			want:      "",
+		},
+		{
+			name:      "echoed SQL literal VARIANT after LINE 1 does not hijack missing column binder error",
+			statement: "select duration from spans where service_name = 'VARIANT'",
+			msg:       "Binder Error: Referenced column \"duration\" not found in FROM clause!\n\nLINE 1: select column_name, column_type from (describe select * from query('select duration from spans where service_name = ''VARIANT'''))",
+			want:      hintBinder,
+		},
+		{
+			name:      "generic binder error",
+			statement: "select duration from spans",
+			msg:       `Binder Error: Referenced column "duration" not found in FROM clause!`,
+			want:      hintBinder,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			assert.Equal(t, tc.want, queryErrorHint(tc.statement, errMsg(tc.msg)))
+		})
+	}
+
+	assert.True(t, hasMultipleSQLStatements("select 1; select 2"))
+	assert.True(t, hasMultipleSQLStatements("select 1 /* ; */ ; select 2"))
+	assert.False(t, hasMultipleSQLStatements("select 1;"))
+	assert.False(t, hasMultipleSQLStatements("select 1; -- trailing comment"))
+	assert.False(t, hasMultipleSQLStatements("select ';'"))
+}
+
+type testStringError struct{ msg string }
+
+func (e *testStringError) Error() string { return e.msg }
+
+func TestQueryErrorHintsAndTruncationThroughProductionServer(t *testing.T) {
+	t.Parallel()
+	endpoint, te, le, _ := startAttributeIntegration(t)
+	ctx := context.Background()
+
+	traces := ptrace.NewTraces()
+	rs := traces.ResourceSpans().AppendEmpty()
+	rs.Resource().Attributes().PutStr("service.name", "checkout")
+	for i := range 2 {
+		sp := rs.ScopeSpans().AppendEmpty().Spans().AppendEmpty()
+		sp.SetTraceID(pcommon.TraceID{15: byte(i + 1)})
+		sp.SetSpanID(pcommon.SpanID{7: byte(i + 1)})
+		sp.SetName("op")
+		sp.SetStartTimestamp(1_700_000_000_000_000_000)
+		sp.SetEndTimestamp(1_700_000_000_100_000_000)
+		sp.Attributes().PutStr("http.method", "GET")
+	}
+	require.NoError(t, te.ConsumeTraces(ctx, traces))
+
+	logs := plog.NewLogs()
+	rl := logs.ResourceLogs().AppendEmpty()
+	rl.Resource().Attributes().PutStr("service.name", "checkout")
+	lr := rl.ScopeLogs().AppendEmpty().LogRecords().AppendEmpty()
+	lr.SetTimestamp(1_700_000_000_000_000_000)
+	lr.Body().SetEmptyMap().PutStr("msg", "hello")
+	require.NoError(t, le.ConsumeLogs(ctx, logs))
+
+	for _, tc := range []struct {
+		name     string
+		sql      string
+		wantHint string
+	}{
+		{
+			name:     "multi-statement SQL",
+			sql:      "select 1; select 2",
+			wantHint: "Hint: query runs one SELECT, SHOW, or DESCRIBE per call. Run each statement separately.",
+		},
+		{
+			name:     "unknown table",
+			sql:      "select * from no_such_table",
+			wantHint: "Hint: core tables are spans, logs, metrics, metric_series, metric_datapoints, exemplars, events, links.",
+		},
+		{
+			name:     "VARIANT cast error",
+			sql:      "select attributes['http.method']::int from spans",
+			wantHint: "Hint: read VARIANT attributes or log bodies with otel_value_text(attributes['key']) or otel_value_text(body) before casting or comparing.",
+		},
+		{
+			name:     "VARIANT math error",
+			sql:      "select body + 1 from logs",
+			wantHint: "Hint: read VARIANT attributes or log bodies with otel_value_text(attributes['key']) or otel_value_text(body) before casting or comparing.",
+		},
+		{
+			name:     "timestamp string conversion mismatch",
+			sql:      "select * from spans where start_time >= '2026-10-02T08:00:00Z'",
+			wantHint: "Hint: timestamps are ubigint nanoseconds. Use epoch_ns(timestamptz '2026-10-02T08:00:00Z')::ubigint.",
+		},
+		{
+			name:     "timestamp binder mismatch",
+			sql:      "select * from spans where start_time >= timestamp '2026-10-02T08:00:00Z'",
+			wantHint: "Hint: timestamps are ubigint nanoseconds. Use epoch_ns(timestamptz '2026-10-02T08:00:00Z')::ubigint.",
+		},
+		{
+			name:     "timestamp now() binder mismatch",
+			sql:      "select * from spans where end_time >= now()",
+			wantHint: "Hint: timestamps are ubigint nanoseconds. Use epoch_ns(timestamptz '2026-10-02T08:00:00Z')::ubigint.",
+		},
+		{
+			name:     "missing column binder error",
+			sql:      "select duration from spans",
+			wantHint: `Hint: run 'otel-desktop-viewer query "describe <table>"' for exact columns (spans use end_time - start_time).`,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			out, errOut, err := execCLI(t, cliOptions{}, "query", tc.sql, "--endpoint", endpoint)
+			require.Error(t, err)
+			assert.Empty(t, out)
+			assert.Empty(t, errOut)
+			assert.Contains(t, err.Error(), tc.wantHint)
+			assert.NotContains(t, err.Error(), "Usage:")
+		})
+	}
+
+	// Verify truncation note on stderr for both table and --json while keeping --json stdout strictly valid JSON.
+	out, errOut, err := execCLI(t, cliOptions{}, "query", "select name from spans", "--endpoint", endpoint, "--limit", "1", "--json")
+	require.NoError(t, err)
+	assert.Equal(t, "Note: truncated at --limit 1. Narrow with filters or raise --limit to see more.\n", errOut)
+	var decoded queryResult
+	require.NoError(t, json.Unmarshal([]byte(out), &decoded))
+	assert.True(t, decoded.Truncated)
+	assert.Len(t, decoded.Rows, 1)
+
+	tableOut, tableErrOut, err := execCLI(t, cliOptions{}, "query", "select name from spans", "--endpoint", endpoint, "--limit", "1")
+	require.NoError(t, err)
+	assert.Contains(t, tableOut, "[1 rows shown; more rows available; use --limit to return more]")
+	assert.Equal(t, "Note: truncated at --limit 1. Narrow with filters or raise --limit to see more.\n", tableErrOut)
 }

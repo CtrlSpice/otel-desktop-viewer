@@ -1,23 +1,25 @@
-🧵 Search existing trace summaries in the running viewer. The default window is the last hour; output uses aligned columns unless --json is set. With --service, table output adds matchedSpans without repeating the row traceID, while --json keeps both traceID and spanID on each match. Use query when you need status, text, or attribute filtering.
+🧵 Search existing trace summaries in the running viewer. The default window is the last hour, and output uses aligned columns unless --json is set. Filter by --service, --status-code, or --min-duration (which adds matchedSpans to table output), or use query for attribute filtering.
 
 USAGE
   otel-desktop-viewer traces [flags]
 
 EXAMPLES
   otel-desktop-viewer traces
-  otel-desktop-viewer traces --service checkout --since 30m
+  otel-desktop-viewer traces --service checkout --status-code Error --min-duration 500ms --anchor latest
   otel-desktop-viewer traces --start 2026-10-02T08:00:00Z --end 2026-10-02T09:00:00Z --json
 
 FLAGS
-      --all-time          Search all stored time
-      --anchor string     Anchor for --since: now or latest (default "now")
-      --end string        Inclusive RFC3339 end time
-      --endpoint string   Viewer HTTP URL (default "http://localhost:8000")
-      --json              Emit JSON
-      --limit int         Maximum rows to return (default 25)
-      --service string    Only summaries for this service
-      --since duration    Lookback window (e.g. 30m, 6h) (default 1h0m0s)
-      --start string      Inclusive RFC3339 start time
+      --all-time                Search all stored time
+      --anchor string           Anchor for --since: now or latest (default "now")
+      --end string              Inclusive RFC3339 end time
+      --endpoint string         Viewer HTTP URL (default "http://localhost:8000")
+      --json                    Emit JSON
+      --limit int               Maximum rows to return (default 25)
+      --min-duration duration   Only traces with spans at least this duration (e.g. 500ms, 2s)
+      --service string          Only summaries for this service
+      --since duration          Lookback window (e.g. 30m, 6h) (default 1h0m0s)
+      --start string            Inclusive RFC3339 start time
+      --status-code string      Only traces with spans matching statusCode: Unset, Ok, or Error
 
 GLOBAL FLAGS
   -h, --help   Help for this command

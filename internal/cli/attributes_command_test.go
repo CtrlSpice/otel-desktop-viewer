@@ -34,6 +34,7 @@ create macro otel_value_json(v) as case when variant_exists(v, 'kind') then v::j
     json_object('kind', 'map', 'value', coalesce((select list(json_object('key', key, 'value', value) order by key)
         from json_each(v::json)), []::json[])) end;
 create macro otel_value_kind(v) as case when variant_typeof(v) = 'VARCHAR' then 'string' else v.kind::varchar end;
+create macro otel_value_text(v) as v::varchar;
 -- Mirror the native field accessor's contract for this tagged-value fixture.
 create macro attribute_native_field(parts, key_) as json_extract(
     variant_bytes_to_variant(parts.metadata || parts.value)::json,
@@ -322,28 +323,54 @@ func TestAttributesAllTimeAnchorLatestAndEmptyHint(t *testing.T) {
 	require.NoError(t, json.Unmarshal([]byte(out), &valsRes))
 	assert.Len(t, valsRes.Values, 2)
 
-	// 3. --all-time enforces --limit.
+	// 3. --all-time enforces --limit and emits stderr truncation note.
 	out, errOut, err = execCLI(t, cliOptions{now: fixedClock(laterNow)}, "attributes", "keys", "--endpoint", endpoint, "--all-time", "--limit", "1", "--json")
 	require.NoError(t, err)
-	assert.Empty(t, errOut)
+	assert.Equal(t, "Note: truncated at --limit 1. Narrow with filters or raise --limit to see more.\n", errOut)
 	require.NoError(t, json.Unmarshal([]byte(out), &keysRes))
 	assert.True(t, keysRes.Truncated)
 	assert.Len(t, keysRes.Keys, 1)
 
 	out, errOut, err = execCLI(t, cliOptions{now: fixedClock(laterNow)}, "attributes", "values", "http.method", "--endpoint", endpoint, "--all-time", "--limit", "1", "--json")
 	require.NoError(t, err)
-	assert.Empty(t, errOut)
+	assert.Equal(t, "Note: truncated at --limit 1. Narrow with filters or raise --limit to see more.\n", errOut)
 	require.NoError(t, json.Unmarshal([]byte(out), &valsRes))
 	assert.True(t, valsRes.Truncated)
 	assert.Len(t, valsRes.Values, 1)
 
-	// 4. Offline validation catches bad flags and invalid signal/owner-type before contacting viewer.
+	// 3b. Missing --service and out-of-range --start/--end emit hints on stderr while keeping --json pure.
+	out, errOut, err = execCLI(t, cliOptions{now: fixedClock(laterNow)}, "attributes", "keys", "--endpoint", endpoint, "--anchor", "latest", "--service", "missing", "--json")
+	require.NoError(t, err)
+	assert.JSONEq(t, `{"keys":[],"truncated":false}`, out)
+	assert.Equal(t, "Hint: service \"missing\" not found. Available services: checkout.\n", errOut)
+
+	out, errOut, err = execCLI(t, cliOptions{now: fixedClock(laterNow)}, "attributes", "keys", "--endpoint", endpoint, "--start", "2026-01-01T00:00:00Z", "--end", "2026-01-01T01:00:00Z", "--json")
+	require.NoError(t, err)
+	assert.JSONEq(t, `{"keys":[],"truncated":false}`, out)
+	assert.Equal(t, "Hint: no matching records in requested window. Stored telemetry spans 2020-01-01T00:00:00Z to 2020-01-01T00:00:00.000001Z. Try --all-time or adjust --start or --end.\n", errOut)
+
+	// 4. Singular --signal aliases behave identically to plural forms.
+	for _, tc := range []struct{ singular, plural string }{
+		{singular: "trace", plural: "traces"},
+		{singular: "span", plural: "traces"},
+		{singular: "log", plural: "logs"},
+		{singular: "metric", plural: "metrics"},
+	} {
+		outSingular, _, err := execCLI(t, cliOptions{now: fixedClock(laterNow)}, "attributes", "keys", "--signal", tc.singular, "--anchor", "latest", "--endpoint", endpoint, "--json")
+		require.NoError(t, err, tc.singular)
+		outPlural, _, err := execCLI(t, cliOptions{now: fixedClock(laterNow)}, "attributes", "keys", "--signal", tc.plural, "--anchor", "latest", "--endpoint", endpoint, "--json")
+		require.NoError(t, err, tc.plural)
+		assert.JSONEq(t, outPlural, outSingular, tc.singular)
+	}
+
+	// 5. Offline validation catches bad flags and invalid signal/owner-type before contacting viewer.
 	client := offlineHTTPClient(t)
 	for _, args := range [][]string{
 		{"attributes", "keys", "--anchor", "bad"},
 		{"attributes", "keys", "--all-time", "--since", "1h"},
 		{"attributes", "keys", "--all-time", "--anchor", "latest"},
 		{"attributes", "keys", "--anchor", "latest", "--start", "2026-10-02T08:00:00Z"},
+		{"attributes", "keys", "--signal", "", "--anchor", "latest"},
 		{"attributes", "keys", "--signal", "bad", "--anchor", "latest"},
 		{"attributes", "values", "http.method", "--owner-type", "bad", "--anchor", "latest"},
 	} {

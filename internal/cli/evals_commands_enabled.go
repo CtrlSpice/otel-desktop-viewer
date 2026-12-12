@@ -263,6 +263,7 @@ func newEvalsCommand(client *http.Client, now func() time.Time) *cobra.Command {
 			}, evalRunSummaryFields, jsonOutput); err != nil {
 				return err
 			}
+			maybeWriteTruncationNote(cmd, len(summaries), truncated)
 			maybeWriteEmptyWindowHint(cmd, client, resolvedEndpoint, options, window, len(summaries), latestScopeEvals, len(datasets) > 0 || strings.TrimSpace(queryFlag) != "")
 			return nil
 		},
@@ -819,8 +820,18 @@ func runEvalStepCommand(cmd *cobra.Command, client *http.Client, endpoint, stepR
 		return err
 	}
 	if jsonOutput {
-		_, err = fmt.Fprintf(cmd.OutOrStdout(), "%s\n", raw)
-		return err
+		if _, err = fmt.Fprintf(cmd.OutOrStdout(), "%s\n", raw); err != nil {
+			return err
+		}
+		var probe struct {
+			Status    string            `json:"status"`
+			Summaries []json.RawMessage `json:"summaries"`
+			Truncated bool              `json:"truncated"`
+		}
+		if json.Unmarshal(raw, &probe) == nil && probe.Status == "ambiguous" && probe.Truncated {
+			maybeWriteTruncationNote(cmd, len(probe.Summaries), true)
+		}
+		return nil
 	}
 	var res struct {
 		Status     string          `json:"status"`
@@ -853,8 +864,11 @@ func runEvalStepCommand(cmd *cobra.Command, client *http.Client, endpoint, stepR
 			return fmt.Errorf("decode step summaries: %w", rErr)
 		}
 		table := formatQueryColumns(queryResult{Columns: traceColumns(summaryFields...), Rows: rows, Truncated: res.Truncated})
-		_, err = fmt.Fprintf(cmd.OutOrStdout(), "STEP SUMMARIES (%d matches)\n%s", res.MatchCount, table)
-		return err
+		if _, err = fmt.Fprintf(cmd.OutOrStdout(), "STEP SUMMARIES (%d matches)\n%s", res.MatchCount, table); err != nil {
+			return err
+		}
+		maybeWriteTruncationNote(cmd, len(rows), res.Truncated)
+		return nil
 	case "found":
 		var step map[string]any
 		if uErr := decodeExactJSON(res.Step, &step); uErr != nil {

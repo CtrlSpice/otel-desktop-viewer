@@ -144,11 +144,12 @@ func newQueryCommand(client *http.Client) *cobra.Command {
 		Use:   "query <sql>",
 		Short: "🦆 Run SQL against a running viewer",
 		Long: "🦆 Run one read-only DuckDB query against the existing viewer process. " +
-			"Results use aligned columns by default; --json emits the JSON result.",
+			"Timestamps are ubigint nanoseconds (use epoch_ns(timestamptz '...')::ubigint), and VARIANT columns like attributes or log bodies decode with otel_value_text(col). " +
+			"Results use aligned columns by default, or pass --json for JSON.",
 		Example: "  otel-desktop-viewer query 'show tables'\n" +
 			"  otel-desktop-viewer query 'describe spans'\n" +
-			"  otel-desktop-viewer query 'select service_name, count(*) from spans group by service_name' --limit 50\n" +
-			"  otel-desktop-viewer query 'select count(*) from logs' --json",
+			"  otel-desktop-viewer query \"select service_name, count(*) from spans where start_time >= epoch_ns(timestamptz '2026-10-02T08:00:00Z')::ubigint group by service_name\" --limit 50\n" +
+			"  otel-desktop-viewer query \"select otel_value_text(body) from logs where otel_value_text(attributes['http.method']) = 'GET'\" --json",
 		Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			cmd.SilenceUsage = true
@@ -156,17 +157,26 @@ func newQueryCommand(client *http.Client) *cobra.Command {
 
 			raw, result, err := requestQuery(cmd.Context(), client, resolveCommandEndpoint(cmd, endpoint), args[0], limit)
 			if err != nil {
+				if hint := queryErrorHint(args[0], err); hint != "" {
+					return fmt.Errorf("%w\n%s", err, hint)
+				}
 				return err
 			}
 			if jsonOutput {
 				if _, err := cmd.OutOrStdout().Write(raw); err != nil {
 					return err
 				}
-				_, err = io.WriteString(cmd.OutOrStdout(), "\n")
+				if _, err = io.WriteString(cmd.OutOrStdout(), "\n"); err != nil {
+					return err
+				}
+				maybeWriteTruncationNote(cmd, len(result.Rows), result.Truncated)
+				return nil
+			}
+			if _, err = io.WriteString(cmd.OutOrStdout(), formatQueryColumns(result)); err != nil {
 				return err
 			}
-			_, err = io.WriteString(cmd.OutOrStdout(), formatQueryColumns(result))
-			return err
+			maybeWriteTruncationNote(cmd, len(result.Rows), result.Truncated)
+			return nil
 		},
 	}
 	cmd.Flags().StringVar(&endpoint, "endpoint", defaultViewerEndpoint, "Running viewer HTTP endpoint")
@@ -287,4 +297,128 @@ func escapeQueryDisplay(value string) string {
 
 func queryDisplayWidth(value string) int {
 	return uniseg.StringWidth(value)
+}
+
+func queryErrorHint(statement string, err error) string {
+	if err == nil {
+		return ""
+	}
+	msg := duckDBDiagnosticHeader(err.Error())
+
+	if strings.Contains(msg, "multiple statements") ||
+		(strings.Contains(msg, "Expected a single SELECT statement") && hasMultipleSQLStatements(statement)) {
+		return "Hint: query runs one SELECT, SHOW, or DESCRIBE per call. Run each statement separately."
+	}
+	if strings.Contains(msg, "Catalog Error:") && strings.Contains(msg, "Table") {
+		return "Hint: core tables are spans, logs, metrics, metric_series, metric_datapoints, exemplars, events, links."
+	}
+	if strings.Contains(msg, "VARIANT") {
+		return "Hint: read VARIANT attributes or log bodies with otel_value_text(attributes['key']) or otel_value_text(body) before casting or comparing."
+	}
+	if isTimestampMismatchError(statement, msg) {
+		return "Hint: timestamps are ubigint nanoseconds. Use epoch_ns(timestamptz '2026-10-02T08:00:00Z')::ubigint."
+	}
+	if strings.Contains(msg, "Binder Error:") {
+		return `Hint: run 'otel-desktop-viewer query "describe <table>"' for exact columns (spans use end_time - start_time).`
+	}
+	return ""
+}
+
+func duckDBDiagnosticHeader(errMsg string) string {
+	header, _, _ := strings.Cut(errMsg, "\nLINE ")
+	return header
+}
+
+func hasMultipleSQLStatements(statement string) bool {
+	sawSemicolon := false
+	blockCommentDepth := 0
+	for i := 0; i < len(statement); i++ {
+		ch := statement[i]
+		if blockCommentDepth > 0 {
+			if ch == '/' && i+1 < len(statement) && statement[i+1] == '*' {
+				blockCommentDepth++
+				i++
+			} else if ch == '*' && i+1 < len(statement) && statement[i+1] == '/' {
+				blockCommentDepth--
+				i++
+			}
+			continue
+		}
+		if ch == '-' && i+1 < len(statement) && statement[i+1] == '-' {
+			for i+1 < len(statement) && statement[i+1] != '\n' {
+				i++
+			}
+			continue
+		}
+		if ch == '/' && i+1 < len(statement) && statement[i+1] == '*' {
+			blockCommentDepth++
+			i++
+			continue
+		}
+		if ch == '\'' || ch == '"' {
+			quote := ch
+			for i++; i < len(statement); i++ {
+				if statement[i] == quote {
+					if i+1 < len(statement) && statement[i+1] == quote {
+						i++
+						continue
+					}
+					break
+				}
+			}
+			if sawSemicolon {
+				return true
+			}
+			continue
+		}
+		if ch == ';' {
+			sawSemicolon = true
+			continue
+		}
+		if sawSemicolon && !unicode.IsSpace(rune(ch)) {
+			return true
+		}
+	}
+	return false
+}
+
+func isTimestampMismatchError(statement, msg string) bool {
+	if strings.Contains(msg, "Epoch seconds out of range for TIMESTAMP") {
+		return true
+	}
+	if strings.Contains(msg, "UBIGINT") &&
+		(strings.Contains(msg, "TIMESTAMP") || strings.Contains(msg, "DATE") || strings.Contains(msg, "INTERVAL")) {
+		return true
+	}
+	if strings.Contains(msg, "Conversion Error:") && strings.Contains(msg, "to UINT64") {
+		return mentionsTimestampColumn(statement) || containsTimestampLiteral(msg)
+	}
+	return false
+}
+
+func mentionsTimestampColumn(statement string) bool {
+	lower := strings.ToLower(statement)
+	for _, col := range []string{"start_time", "end_time", "timestamp", "observed_timestamp"} {
+		if strings.Contains(lower, col) {
+			return true
+		}
+	}
+	return false
+}
+
+func containsTimestampLiteral(msg string) bool {
+	const prefix = "Could not convert string '"
+	_, rest, ok := strings.Cut(msg, prefix)
+	if !ok {
+		return false
+	}
+	literal, _, ok := strings.Cut(rest, "'")
+	if !ok || len(literal) < 10 {
+		return false
+	}
+	return literal[4] == '-' && literal[7] == '-' &&
+		literal[0] >= '0' && literal[0] <= '9' &&
+		literal[1] >= '0' && literal[1] <= '9' &&
+		literal[2] >= '0' && literal[2] <= '9' &&
+		literal[3] >= '0' && literal[3] <= '9'
 }
