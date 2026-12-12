@@ -752,7 +752,7 @@ func TestDetailCommandRequestsValidationAndMissingRecords(t *testing.T) {
 		assert.NotContains(t, err.Error(), ";", "%v", tc.args)
 	}
 
-	// Auto-view flags (--start, --all-time, --quantiles, --buckets) and combined --view --aggregate route to getMetricView.
+	// Auto-view flags (--start, --all-time, --quantiles, --buckets) route to getMetricView, and combined --view --aggregate routes to getMetricAggregateView.
 	var seenMethods []string
 	var seenStartNull []bool
 	viewServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -764,6 +764,10 @@ func TestDetailCommandRequestsValidationAndMissingRecords(t *testing.T) {
 		seenMethods = append(seenMethods, req.Method)
 		_, hasStart := req.Params["startTime"]
 		seenStartNull = append(seenStartNull, hasStart && req.Params["startTime"] == nil)
+		if req.Method == "getMetricAggregateView" {
+			_, _ = fmt.Fprint(w, `{"jsonrpc":"2.0","id":1,"result":{"aggregate":null,"scalarAggregate":{"all":[{"bucketStart":"100","sampleCount":1,"sum":50,"avg":25,"increase":50,"rate":5,"slope":5,"hasReset":false}],"selected":[{"bucketStart":"100","sampleCount":1,"sum":50,"avg":25,"increase":50,"rate":5,"slope":5,"hasReset":false}]}}}`)
+			return
+		}
 		_, _ = fmt.Fprint(w, `{"jsonrpc":"2.0","id":1,"result":{"metricRef":"`+ref+`","name":"req","unit":"1","metricType":"Sum","datapointCount":"1","lastSeenNs":"1","timeseries":[]}}`)
 	}))
 	defer viewServer.Close()
@@ -778,8 +782,13 @@ func TestDetailCommandRequestsValidationAndMissingRecords(t *testing.T) {
 		_, err := runCLI(t, append([]string{"metric", "--endpoint", viewServer.URL, "--json"}, args...)...)
 		require.NoError(t, err, "%v", args)
 	}
-	assert.Equal(t, []string{"getMetricView", "getMetricView", "getMetricView", "getMetricView", "getMetricView"}, seenMethods)
+	assert.Equal(t, []string{"getMetricView", "getMetricView", "getMetricView", "getMetricView", "getMetricAggregateView"}, seenMethods)
 	assert.Equal(t, []bool{false, true, true, true, true}, seenStartNull)
+
+	aggTableOut, err := runCLI(t, "metric", ref, "--view", "--aggregate", "--endpoint", viewServer.URL)
+	require.NoError(t, err)
+	assert.Contains(t, aggTableOut, "SCALAR AGGREGATE")
+	assert.NotContains(t, aggTableOut, "SERIES (")
 }
 
 func TestDetailCommandJSONPreservesWireTokensAndErrors(t *testing.T) {
@@ -935,6 +944,11 @@ func TestMetricViewFlagsThroughProductionServer(t *testing.T) {
 	assert.Contains(t, sumAggTable, "increase")
 	assert.Contains(t, sumAggTable, "50")
 
+	bothAggTable, err := runCLI(t, "metric", sumRef, "--view", "--aggregate", "--endpoint", endpoint)
+	require.NoError(t, err)
+	assert.Contains(t, bothAggTable, "SCALAR AGGREGATE")
+	assert.NotContains(t, bothAggTable, "SERIES (")
+
 	// --aggregate --quantiles on histogram computes interpolated quantiles without raw series metadata.
 	aggJSON, err := runCLI(t, "metric", histRef, "--aggregate", "--quantiles", "0.5,0.9", "--endpoint", endpoint, "--json")
 	require.NoError(t, err)
@@ -979,7 +993,7 @@ func TestMetricViewFlagsThroughProductionServer(t *testing.T) {
 	require.NoError(t, metricsExporter.ConsumeMetrics(ctx, dupData))
 
 	_, err = runCLI(t, "metric", "cli.requests.total", "--endpoint", endpoint)
-	require.ErrorContains(t, err, "matches multiple series groups")
+	require.ErrorContains(t, err, "matches multiple services")
 	require.ErrorContains(t, err, "cli-view-svc")
 	require.ErrorContains(t, err, "cli-view-other")
 
@@ -1077,10 +1091,11 @@ func TestMetricWhereAndByThroughProductionServer(t *testing.T) {
 	require.Len(t, selectedBuckets, 1)
 	assert.InDelta(t, 20.0, selectedBuckets[0].(map[string]any)["increase"].(float64), 1e-9)
 
-	// Unmatched --where returns semantic error listing available attribute keys.
+	// Unmatched --where returns semantic error listing available attribute keys and matching key values.
 	_, err = runCLI(t, "metric", sumRef, "--where", "route=/missing", "--endpoint", endpoint)
 	require.ErrorContains(t, err, `no series match route=/missing on metric "cli.multi.requests.total"`)
 	require.ErrorContains(t, err, "Available series attribute keys:")
+	require.ErrorContains(t, err, "Available values for route: /cart, /orders")
 	for _, key := range []string{"method", "retry", "route", "status", "weight"} {
 		require.ErrorContains(t, err, key)
 	}
@@ -1245,4 +1260,101 @@ func TestMetricGroupByCapAndFallbackExtraction(t *testing.T) {
 	require.NoError(t, err)
 	assert.Contains(t, out, "GROUPED AGGREGATE (by tenant, meta)")
 	assert.Contains(t, out, `tenant=t-00, meta={"kind":"array","value":[{"kind":"int64","value":"1"}]}`)
+}
+
+func TestFormatMetricViewResultCapsPerSeriesBucketTables(t *testing.T) {
+	const metricRef = "018f0000-0000-7000-8000-000000000001"
+	buildViewPayload := func(metricType string, count int) json.RawMessage {
+		timeseries := make([]any, 0, count)
+		for i := 0; i < count; i++ {
+			ref := fmt.Sprintf("018f0000-0000-7000-8000-%012x", i+1)
+			entry := map[string]any{
+				"seriesRef":      ref,
+				"datapointCount": 1,
+				"stats":          map[string]any{"count": 1, "min": 1, "avg": 1, "max": 1, "sum": 1},
+				"rateStats":      map[string]any{"min": 0, "avg": 0, "max": 0},
+				"labelPreviews":  []any{},
+			}
+			if metricType == "Histogram" {
+				entry["datapoints"] = []any{map[string]any{
+					"timestamp": "100", "count": 1, "sum": 1, "min": 1, "max": 1, "quantiles": map[string]any{},
+				}}
+			} else {
+				entry["views"] = []any{map[string]any{
+					"bucketStart": "100", "sampleCount": 1, "sum": 1, "avg": 1, "increase": 1, "rate": 0, "slope": nil, "hasReset": false,
+				}}
+			}
+			timeseries = append(timeseries, entry)
+		}
+		raw, err := json.Marshal(map[string]any{
+			"metricRef":      metricRef,
+			"name":           "req.count",
+			"unit":           "1",
+			"metricType":     metricType,
+			"datapointCount": strconv.Itoa(count),
+			"lastSeenNs":     "100",
+			"timeseries":     timeseries,
+		})
+		require.NoError(t, err)
+		return raw
+	}
+
+	out10, err := formatMetricViewResult(buildViewPayload("Sum", 10), false)
+	require.NoError(t, err)
+	assert.Contains(t, out10, "SERIES (10)")
+	assert.Equal(t, 10, strings.Count(out10, "SERIES VIEWS ("))
+	assert.NotContains(t, out10, "omitted")
+
+	out12, err := formatMetricViewResult(buildViewPayload("Sum", 12), false)
+	require.NoError(t, err)
+	assert.Contains(t, out12, "SERIES (12)")
+	assert.Contains(t, out12, "018f0000-0000-7000-8000-00000000000c")
+	assert.Equal(t, 10, strings.Count(out12, "SERIES VIEWS ("))
+	assert.Contains(t, out12, "SERIES VIEWS (018f0000-0000-7000-8000-00000000000a)")
+	assert.NotContains(t, out12, "SERIES VIEWS (018f0000-0000-7000-8000-00000000000b)")
+	assert.Contains(t, out12, "\n[2 more per-series bucket tables omitted. Filter with --where, group with --by, or pass --series <ref>]\n")
+
+	hist11, err := formatMetricViewResult(buildViewPayload("Histogram", 11), false)
+	require.NoError(t, err)
+	assert.Contains(t, hist11, "SERIES (11)")
+	assert.Equal(t, 10, strings.Count(hist11, "SERIES BUCKETS ("))
+	assert.Contains(t, hist11, "\n[1 more per-series bucket tables omitted. Filter with --where, group with --by, or pass --series <ref>]\n")
+}
+
+func TestNoMatchingSeriesErrorAvailableValues(t *testing.T) {
+	catalog := metricCatalog{
+		Name:          "http.server.duration",
+		AvailableKeys: []string{"method", "route"},
+		Series: []metricSeriesEntry{
+			{SeriesRef: "s1", Attrs: map[string]string{"method": "GET", "route": "/z"}},
+			{SeriesRef: "s2", Attrs: map[string]string{"method": "POST", "route": "/a"}},
+			{SeriesRef: "s3", Attrs: map[string]string{"method": "GET", "route": ""}},
+			{SeriesRef: "s4", Attrs: map[string]string{"method": "GET"}},
+		},
+	}
+
+	err := noMatchingSeriesError([]metricWhereCondition{{Key: "unknown", Value: "1"}, {Key: "route", Value: "/missing"}}, catalog, "http.server.duration")
+	require.ErrorContains(t, err, "Available values for route: /a, /z.")
+
+	errMatchedFirst := noMatchingSeriesError([]metricWhereCondition{{Key: "method", Value: "GET"}, {Key: "route", Value: "/missing"}}, catalog, "http.server.duration")
+	require.ErrorContains(t, errMatchedFirst, "Available values for route: /a, /z.")
+
+	errUnknownOnly := noMatchingSeriesError([]metricWhereCondition{{Key: "unknown", Value: "1"}}, catalog, "http.server.duration")
+	assert.NotContains(t, errUnknownOnly.Error(), "Available values for")
+
+	manySeries := make([]metricSeriesEntry, 0, 10)
+	for i := 10; i >= 1; i-- {
+		manySeries = append(manySeries, metricSeriesEntry{
+			SeriesRef: fmt.Sprintf("s%02d", i),
+			Attrs:     map[string]string{"tenant": fmt.Sprintf("t-%02d", i)},
+		})
+	}
+	manyCatalog := metricCatalog{
+		Name:          "tenant.requests",
+		AvailableKeys: []string{"tenant"},
+		Series:        manySeries,
+	}
+	errCapped := noMatchingSeriesError([]metricWhereCondition{{Key: "tenant", Value: "missing"}}, manyCatalog, "tenant.requests")
+	require.ErrorContains(t, errCapped, "Available values for tenant: t-01, t-02, t-03, t-04, t-05, t-06, t-07, t-08, ...")
+	assert.NotContains(t, errCapped.Error(), "t-09")
 }

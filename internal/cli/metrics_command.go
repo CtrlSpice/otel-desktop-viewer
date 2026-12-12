@@ -37,10 +37,10 @@ func newMetricsCommand(client *http.Client, now func() time.Time) *cobra.Command
 		Use:   "metrics",
 		Short: "📈 Search metrics in a running viewer",
 		Long: "📈 Search existing metric summaries in the running viewer. " +
-			"The default window is the last hour; output uses aligned columns unless --json is set. " +
-			"Use metricRef to inspect or export a Metric. " +
-			"Use query when you need status, text, or attribute filtering.",
+			"The default window is the last hour, and output uses aligned columns unless --json is set. " +
+			"Filter by --name or --service, then pass the metric name or metricRef to metric.",
 		Example: "  otel-desktop-viewer metrics\n" +
+			"  otel-desktop-viewer metrics --name http.server.duration --all-time\n" +
 			"  otel-desktop-viewer metrics --service checkout --since 30m\n" +
 			"  otel-desktop-viewer metrics --start 2026-10-02T08:00:00Z --end 2026-10-02T09:00:00Z --json",
 		Args: cobra.NoArgs,

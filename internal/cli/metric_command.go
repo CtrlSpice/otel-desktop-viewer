@@ -15,7 +15,10 @@ import (
 	"github.com/spf13/cobra"
 )
 
-const maxMetricGroupByGroups = 50
+const (
+	maxMetricGroupByGroups          = 50
+	maxMetricViewSeriesBucketTables = 10
+)
 
 type metricWhereCondition struct {
 	Key   string
@@ -135,11 +138,10 @@ func newMetricCommand(client *http.Client) *cobra.Command {
 		Short: "📈 Inspect one Metric, its series datapoints, or computed views",
 		Long: "📈 Inspect a Metric descriptor and series catalogue by metricRef or metric name. " +
 			"Pass --series for datapoints, or --view, --aggregate, --where, or --by for computed rates, increases, and quantiles, bounded by --start, --end, or --all-time.",
-		Example: "  otel-desktop-viewer metric http.server.duration --service checkout --view\n" +
+		Example: "  otel-desktop-viewer metric http.server.duration --service checkout --view --quantiles 0.5,0.95,0.99\n" +
 			"  otel-desktop-viewer metric http.server.duration --where method=GET --by route --all-time\n" +
-			"  otel-desktop-viewer metric 018f0000-0000-7000-8000-000000000001\n" +
-			"  otel-desktop-viewer metric 018f0000-0000-7000-8000-000000000001 --series 018f0000-0000-7000-8000-000000000002 --start 2026-10-07T08:00:00Z --end 2026-10-07T09:00:00Z --json\n" +
-			"  otel-desktop-viewer metric 018f0000-0000-7000-8000-000000000001 --view --quantiles 0.5,0.95",
+			"  otel-desktop-viewer metric http.server.duration --aggregate --start 2026-10-02T08:00:00Z --end 2026-10-02T09:00:00Z\n" +
+			"  otel-desktop-viewer metric http.server.duration --series <series-ref> --json",
 		Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			cmd.SilenceUsage, cmd.SilenceErrors = true, true
@@ -253,11 +255,11 @@ func newMetricCommand(client *http.Client) *cobra.Command {
 			params := map[string]any{"metricRef": ref}
 			if viewMode {
 				params = buildMetricViewParams(ref, bounds, allTime, buckets, quantiles)
-				if view {
+				if aggregate {
+					method = "getMetricAggregateView"
+				} else {
 					method = "getMetricView"
 					params["sparklineBuckets"] = "0"
-				} else {
-					method = "getMetricAggregateView"
 				}
 				if normalizedSeries != "" {
 					params["seriesRefs"] = []string{normalizedSeries}
@@ -455,7 +457,57 @@ func noMatchingSeriesError(conditions []metricWhereCondition, catalog metricCata
 	if len(catalog.AvailableKeys) > 0 {
 		availText = strings.Join(catalog.AvailableKeys, ", ")
 	}
-	return fmt.Errorf("no series match %s on metric %q. Available series attribute keys: %s", strings.Join(parts, ", "), metricLabel, availText)
+	valuesHint := metricWhereValuesHint(conditions, catalog)
+	return fmt.Errorf("no series match %s on metric %q. Available series attribute keys: %s%s", strings.Join(parts, ", "), metricLabel, availText, valuesHint)
+}
+
+func metricWhereValuesHint(conditions []metricWhereCondition, catalog metricCatalog) string {
+	var fallbackKey string
+	var fallbackVals []string
+	for _, cond := range conditions {
+		if !slices.Contains(catalog.AvailableKeys, cond.Key) {
+			continue
+		}
+		valSet := make(map[string]bool)
+		matchedCond := false
+		for _, entry := range catalog.Series {
+			val, ok := entry.Attrs[cond.Key]
+			if !ok {
+				continue
+			}
+			if val == cond.Value {
+				matchedCond = true
+			}
+			if val != "" {
+				valSet[val] = true
+			}
+		}
+		if len(valSet) == 0 {
+			continue
+		}
+		vals := slices.Sorted(maps.Keys(valSet))
+		if !matchedCond {
+			return formatAvailableWhereValues(cond.Key, vals)
+		}
+		if fallbackKey == "" {
+			fallbackKey = cond.Key
+			fallbackVals = vals
+		}
+	}
+	if fallbackKey != "" {
+		return formatAvailableWhereValues(fallbackKey, fallbackVals)
+	}
+	return ""
+}
+
+func formatAvailableWhereValues(key string, values []string) string {
+	const maxMetricWhereValues = 8
+	suffix := ""
+	if len(values) > maxMetricWhereValues {
+		values = values[:maxMetricWhereValues]
+		suffix = ", ..."
+	}
+	return fmt.Sprintf(". Available values for %s: %s.", key, strings.Join(values, ", ")+suffix)
 }
 
 func groupMetricSeries(series []metricSeriesEntry, keys []string) ([]metricSeriesGroup, error) {
@@ -708,7 +760,7 @@ func resolveMetricRef(ctxCmd *cobra.Command, client *http.Client, endpoint, rawT
 		if result.Truncated {
 			suffix = ", ..."
 		}
-		return "", fmt.Errorf("metric %q matches multiple series groups (%s%s). Pass --service <name> or a specific metricRef", rawTarget, strings.Join(choices, ", "), suffix)
+		return "", fmt.Errorf("metric %q matches multiple services (%s%s). Pass --service <name> or a specific metricRef", rawTarget, strings.Join(choices, ", "), suffix)
 	}
 }
 
@@ -828,16 +880,33 @@ func formatMetricViewResult(raw json.RawMessage, selectedOnly bool) (string, err
 	out += fmt.Sprintf("\nSERIES (%d)\n", len(seriesRows)) +
 		detailTable([]string{"seriesRef", "datapoints", "count", "min", "avg", "max", "sum", "rateMin", "rateAvg", "rateMax", "labels"}, seriesRows)
 
+	kind, _ := doc["metricType"].(string)
+	renderedBucketTables := 0
+	omittedBucketTables := 0
 	for _, entry := range timeseries {
 		ts := entry.(map[string]any)
 		ref, _ := ts["seriesRef"].(string)
-		if views, ok := ts["views"].([]any); ok && len(views) > 0 {
-			out += formatScalarBucketsSection(fmt.Sprintf("\nSERIES VIEWS (%s)\n", ref), views)
-		} else if dps, ok := ts["datapoints"].([]any); ok && len(dps) > 0 {
-			if kind, _ := doc["metricType"].(string); kind == "Histogram" || kind == "ExponentialHistogram" {
+		views, hasViews := ts["views"].([]any)
+		dps, hasDPs := ts["datapoints"].([]any)
+		switch {
+		case hasViews && len(views) > 0:
+			if renderedBucketTables < maxMetricViewSeriesBucketTables {
+				out += formatScalarBucketsSection(fmt.Sprintf("\nSERIES VIEWS (%s)\n", ref), views)
+				renderedBucketTables++
+			} else {
+				omittedBucketTables++
+			}
+		case hasDPs && len(dps) > 0 && (kind == "Histogram" || kind == "ExponentialHistogram"):
+			if renderedBucketTables < maxMetricViewSeriesBucketTables {
 				out += formatHistogramBucketsSection(fmt.Sprintf("\nSERIES BUCKETS (%s)\n", ref), dps)
+				renderedBucketTables++
+			} else {
+				omittedBucketTables++
 			}
 		}
+	}
+	if omittedBucketTables > 0 {
+		out += fmt.Sprintf("\n[%d more per-series bucket tables omitted. Filter with --where, group with --by, or pass --series <ref>]\n", omittedBucketTables)
 	}
 
 	return out, nil

@@ -313,7 +313,7 @@ func queryErrorHint(statement string, err error) string {
 		return "Hint: core tables are spans, logs, metrics, metric_series, metric_datapoints, exemplars, events, links."
 	}
 	if strings.Contains(msg, "VARIANT") {
-		return "Hint: wrap VARIANT attributes or log bodies with otel_value_text(col) before casting or comparing."
+		return "Hint: read VARIANT attributes or log bodies with otel_value_text(attributes['key']) or otel_value_text(body) before casting or comparing."
 	}
 	if isTimestampMismatchError(statement, msg) {
 		return "Hint: timestamps are ubigint nanoseconds. Use epoch_ns(timestamptz '2026-10-02T08:00:00Z')::ubigint."

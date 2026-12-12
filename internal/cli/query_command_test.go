@@ -179,7 +179,7 @@ func TestQueryErrorHintPriority(t *testing.T) {
 	const (
 		hintMulti     = "Hint: query runs one SELECT, SHOW, or DESCRIBE per call. Run each statement separately."
 		hintCatalog   = "Hint: core tables are spans, logs, metrics, metric_series, metric_datapoints, exemplars, events, links."
-		hintVariant   = "Hint: wrap VARIANT attributes or log bodies with otel_value_text(col) before casting or comparing."
+		hintVariant   = "Hint: read VARIANT attributes or log bodies with otel_value_text(attributes['key']) or otel_value_text(body) before casting or comparing."
 		hintTimestamp = "Hint: timestamps are ubigint nanoseconds. Use epoch_ns(timestamptz '2026-10-02T08:00:00Z')::ubigint."
 		hintBinder    = `Hint: run 'otel-desktop-viewer query "describe <table>"' for exact columns (spans use end_time - start_time).`
 	)
@@ -329,12 +329,12 @@ func TestQueryErrorHintsAndTruncationThroughProductionServer(t *testing.T) {
 		{
 			name:     "VARIANT cast error",
 			sql:      "select attributes['http.method']::int from spans",
-			wantHint: "Hint: wrap VARIANT attributes or log bodies with otel_value_text(col) before casting or comparing.",
+			wantHint: "Hint: read VARIANT attributes or log bodies with otel_value_text(attributes['key']) or otel_value_text(body) before casting or comparing.",
 		},
 		{
 			name:     "VARIANT math error",
 			sql:      "select body + 1 from logs",
-			wantHint: "Hint: wrap VARIANT attributes or log bodies with otel_value_text(col) before casting or comparing.",
+			wantHint: "Hint: read VARIANT attributes or log bodies with otel_value_text(attributes['key']) or otel_value_text(body) before casting or comparing.",
 		},
 		{
 			name:     "timestamp string conversion mismatch",

@@ -37,10 +37,10 @@ func newLogsCommand(client *http.Client, now func() time.Time) *cobra.Command {
 		Use:   "logs",
 		Short: "🪵 Search logs in a running viewer",
 		Long: "🪵 Search existing log summaries in the running viewer. " +
-			"The default window is the last hour; output uses aligned columns unless --json is set. " +
-			"Use query when you need status, text, or attribute filtering.",
+			"The default window is the last hour, and output uses aligned columns unless --json is set. " +
+			"Filter by --service, --severity, or --body, or use query for attribute filtering.",
 		Example: "  otel-desktop-viewer logs\n" +
-			"  otel-desktop-viewer logs --service checkout --since 30m\n" +
+			"  otel-desktop-viewer logs --service checkout --severity ERROR --body timeout --anchor latest\n" +
 			"  otel-desktop-viewer logs --start 2026-10-02T08:00:00Z --end 2026-10-02T09:00:00Z --json",
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {

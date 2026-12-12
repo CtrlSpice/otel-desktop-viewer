@@ -52,11 +52,10 @@ func newTracesCommand(client *http.Client, now func() time.Time) *cobra.Command 
 		Use:   "traces",
 		Short: "🧵 Search traces in a running viewer",
 		Long: "🧵 Search existing trace summaries in the running viewer. " +
-			"The default window is the last hour; output uses aligned columns unless --json is set. " +
-			"With --service, table output adds matchedSpans without repeating the row traceID, while --json keeps both traceID and spanID on each match. " +
-			"Use query when you need status, text, or attribute filtering.",
+			"The default window is the last hour, and output uses aligned columns unless --json is set. " +
+			"Filter by --service, --status-code, or --min-duration (which adds matchedSpans to table output), or use query for attribute filtering.",
 		Example: "  otel-desktop-viewer traces\n" +
-			"  otel-desktop-viewer traces --service checkout --since 30m\n" +
+			"  otel-desktop-viewer traces --service checkout --status-code Error --min-duration 500ms --anchor latest\n" +
 			"  otel-desktop-viewer traces --start 2026-10-02T08:00:00Z --end 2026-10-02T09:00:00Z --json",
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {

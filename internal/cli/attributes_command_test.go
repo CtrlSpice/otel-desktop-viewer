@@ -34,6 +34,7 @@ create macro otel_value_json(v) as case when variant_exists(v, 'kind') then v::j
     json_object('kind', 'map', 'value', coalesce((select list(json_object('key', key, 'value', value) order by key)
         from json_each(v::json)), []::json[])) end;
 create macro otel_value_kind(v) as case when variant_typeof(v) = 'VARCHAR' then 'string' else v.kind::varchar end;
+create macro otel_value_text(v) as v::varchar;
 -- Mirror the native field accessor's contract for this tagged-value fixture.
 create macro attribute_native_field(parts, key_) as json_extract(
     variant_bytes_to_variant(parts.metadata || parts.value)::json,

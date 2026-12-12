@@ -1,0 +1,28 @@
+📈 Inspect a Metric descriptor and series catalogue by metricRef or metric name. Pass --series for datapoints, or --view, --aggregate, --where, or --by for computed rates, increases, and quantiles, bounded by --start, --end, or --all-time.
+
+USAGE
+  otel-desktop-viewer metric <metric-ref-or-name> [flags]
+
+EXAMPLES
+  otel-desktop-viewer metric http.server.duration --service checkout --view --quantiles 0.5,0.95,0.99
+  otel-desktop-viewer metric http.server.duration --where method=GET --by route --all-time
+  otel-desktop-viewer metric http.server.duration --aggregate --start 2026-10-02T08:00:00Z --end 2026-10-02T09:00:00Z
+  otel-desktop-viewer metric http.server.duration --series <series-ref> --json
+
+FLAGS
+      --aggregate           Return only the cross-series aggregate view
+      --all-time            Inspect all stored time
+      --buckets int         Target chart bucket count (default 1 in view modes)
+      --by string           Group aggregate view by comma-separated attribute keys
+      --end string          Inclusive RFC3339 end time
+      --endpoint string     Viewer HTTP URL (default "http://localhost:8000")
+      --json                Emit JSON
+      --quantiles string    Histogram quantiles between 0 and 1 (e.g. 0.5,0.95)
+      --series string       Series reference from the Metric catalogue
+      --service string      Only match this service when resolving a metric name
+      --start string        Inclusive RFC3339 start time
+      --view                Return computed series stats, rates, and buckets
+      --where stringArray   Filter series by attribute key=value (repeatable)
+
+GLOBAL FLAGS
+  -h, --help   Help for this command

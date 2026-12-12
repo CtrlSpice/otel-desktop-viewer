@@ -1,11 +1,11 @@
-🪵 Search existing log summaries in the running viewer. The default window is the last hour; output uses aligned columns unless --json is set. Use query when you need status, text, or attribute filtering.
+🪵 Search existing log summaries in the running viewer. The default window is the last hour, and output uses aligned columns unless --json is set. Filter by --service, --severity, or --body, or use query for attribute filtering.
 
 USAGE
   otel-desktop-viewer logs [flags]
 
 EXAMPLES
   otel-desktop-viewer logs
-  otel-desktop-viewer logs --service checkout --since 30m
+  otel-desktop-viewer logs --service checkout --severity ERROR --body timeout --anchor latest
   otel-desktop-viewer logs --start 2026-10-02T08:00:00Z --end 2026-10-02T09:00:00Z --json
 
 FLAGS
