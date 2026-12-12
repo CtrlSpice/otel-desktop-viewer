@@ -64,4 +64,4 @@ order by s.start_time desc, s.trace_id, s.span_id"
 
 - Reuse the user's running viewer and leave it up. Start one only if asked, then stop it and wait for exit.
 - Export OTLP JSON with `export <trace|log|metric> <id>` or import with `import <file>` (`import` is async, and retries can duplicate records).
-- Manage settings and redaction with `settings`, or read schemas at `/openrpc/index.json` and `/openapi.json`.
+- Manage settings and redaction with `settings`, or read schemas at `/openrpc/index.json`, `/openrpc.json`, and `/openapi.json`.

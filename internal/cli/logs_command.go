@@ -24,7 +24,7 @@ func normalizeLogSeverity(value string) string {
 	case "trace", "debug", "info", "warn", "error", "fatal":
 		return strings.ToUpper(trimmed)
 	default:
-		return value
+		return trimmed
 	}
 }
 

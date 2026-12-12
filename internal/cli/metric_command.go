@@ -20,6 +20,8 @@ const (
 	maxMetricViewSeriesBucketTables = 10
 )
 
+var defaultMetricQuantiles = []float64{0.5, 0.95, 0.99}
+
 type metricWhereCondition struct {
 	Key   string
 	Value string
@@ -193,6 +195,8 @@ func newMetricCommand(client *http.Client) *cobra.Command {
 				if err != nil {
 					return err
 				}
+			} else if viewMode {
+				quantiles = defaultMetricQuantiles
 			}
 
 			var normalizedSeries string
@@ -312,7 +316,7 @@ func newMetricCommand(client *http.Client) *cobra.Command {
 	cmd.Flags().BoolVar(&allTime, "all-time", false, "Inspect all stored time")
 	cmd.Flags().BoolVar(&view, "view", false, "Return computed series stats, rates, and buckets")
 	cmd.Flags().BoolVar(&aggregate, "aggregate", false, "Return only the cross-series aggregate view")
-	cmd.Flags().StringVar(&quantilesRaw, "quantiles", "", "Histogram quantiles between 0 and 1 (e.g. 0.5,0.95)")
+	cmd.Flags().StringVar(&quantilesRaw, "quantiles", "", "Histogram quantiles between 0 and 1 (default 0.5,0.95,0.99 in view modes)")
 	cmd.Flags().Int64Var(&buckets, "buckets", 0, "Target chart bucket count (default 1 in view modes)")
 	cmd.Flags().StringVar(&start, "start", "", "Inclusive RFC3339 start time")
 	cmd.Flags().StringVar(&end, "end", "", "Inclusive RFC3339 end time")
@@ -760,7 +764,7 @@ func resolveMetricRef(ctxCmd *cobra.Command, client *http.Client, endpoint, rawT
 		if result.Truncated {
 			suffix = ", ..."
 		}
-		return "", fmt.Errorf("metric %q matches multiple services (%s%s). Pass --service <name> or a specific metricRef", rawTarget, strings.Join(choices, ", "), suffix)
+		return "", fmt.Errorf("metric %q matches multiple metrics (%s%s). Pass --service <name> or a specific metricRef", rawTarget, strings.Join(choices, ", "), suffix)
 	}
 }
 

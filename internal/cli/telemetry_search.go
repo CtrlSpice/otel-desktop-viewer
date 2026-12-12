@@ -389,14 +389,14 @@ func storedBoundsSQL(scope telemetryLatestScope) string {
 	case latestScopeTraces:
 		return "select min(start_time)::varchar, max(end_time)::varchar from spans"
 	case latestScopeLogs:
-		return "select min(timestamp)::varchar, max(timestamp)::varchar from logs"
+		return "select min(coalesce(nullif(timestamp, 0), observed_timestamp))::varchar, max(coalesce(nullif(timestamp, 0), observed_timestamp))::varchar from logs"
 	case latestScopeMetrics:
 		return "select min(timestamp)::varchar, max(timestamp)::varchar from metric_datapoints"
 	case latestScopeAllTelemetry:
 		return "select min(min_ns)::varchar, max(max_ns)::varchar from (" +
 			"select start_time as min_ns, end_time as max_ns from spans " +
 			"union all " +
-			"select timestamp as min_ns, timestamp as max_ns from logs " +
+			"select coalesce(nullif(timestamp, 0), observed_timestamp) as min_ns, coalesce(nullif(timestamp, 0), observed_timestamp) as max_ns from logs " +
 			"union all " +
 			"select timestamp as min_ns, timestamp as max_ns from metric_datapoints" +
 			")"

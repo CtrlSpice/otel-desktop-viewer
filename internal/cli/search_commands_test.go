@@ -765,7 +765,11 @@ func TestTracesAndLogsFilterValidationOffline(t *testing.T) {
 		{input: "error", want: "ERROR"},
 		{input: "fatal", want: "FATAL"},
 		{input: "WARN", want: "WARN"},
+		{input: "ERROR", want: "ERROR"},
+		{input: " error ", want: "ERROR"},
+		{input: " ERROR ", want: "ERROR"},
 		{input: "Warning", want: "Warning"},
+		{input: " Warning ", want: "Warning"},
 		{input: "Error", want: "Error"},
 	} {
 		assert.Equal(t, tc.want, normalizeLogSeverity(tc.input))
@@ -1196,4 +1200,45 @@ func TestEmptyWindowExtendedHintsThroughProductionServer(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, "[]\n", out)
 	assert.True(t, strings.HasPrefix(errOut, `Hint: service "typo-svc" not found. Available services: checkout, payments.`))
+}
+
+func TestEmptyWindowLogObservedTimestampBoundsThroughProductionServer(t *testing.T) {
+	t.Parallel()
+	endpoint, _, le, _ := startAttributeIntegration(t)
+	ctx := context.Background()
+
+	const observedTS = uint64(1_577_836_800_000_000_000) // 2020-01-01T00:00:00Z
+	logs := plog.NewLogs()
+	rl := logs.ResourceLogs().AppendEmpty()
+	rl.Resource().Attributes().PutStr("service.name", "checkout")
+	lr := rl.ScopeLogs().AppendEmpty().LogRecords().AppendEmpty()
+	lr.SetTimestamp(0)
+	lr.SetObservedTimestamp(pcommon.Timestamp(observedTS))
+	lr.Body().SetStr("observed-only")
+	require.NoError(t, le.ConsumeLogs(ctx, logs))
+
+	for _, tc := range []struct {
+		cmdName  string
+		wantSpan string
+		wantOut  string
+	}{
+		{
+			cmdName:  "logs",
+			wantSpan: "log telemetry spans 2020-01-01T00:00:00Z to 2020-01-01T00:00:00Z",
+			wantOut:  "[]\n",
+		},
+		{
+			cmdName:  "services",
+			wantSpan: "telemetry spans 2020-01-01T00:00:00Z to 2020-01-01T00:00:00Z",
+		},
+	} {
+		out, errOut, err := execCLI(t, cliOptions{}, tc.cmdName, "--endpoint", endpoint, "--service", "checkout", "--start", "2026-01-01T00:00:00Z", "--end", "2026-01-01T01:00:00Z", "--json")
+		require.NoError(t, err)
+		if tc.wantOut != "" {
+			assert.Equal(t, tc.wantOut, out)
+		} else {
+			assert.True(t, json.Valid([]byte(out)))
+		}
+		assert.Equal(t, "Hint: no matching records in requested window. Stored "+tc.wantSpan+". Try --all-time or adjust --start or --end.\n", errOut)
+	}
 }

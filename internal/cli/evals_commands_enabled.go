@@ -459,18 +459,8 @@ func runEvalsOverviewCaseCommand(
 		return err
 	}
 	if jsonOutput {
-		if _, err = fmt.Fprintf(cmd.OutOrStdout(), "%s\n", raw); err != nil {
-			return err
-		}
-		var probe struct {
-			Status    string            `json:"status"`
-			Summaries []json.RawMessage `json:"summaries"`
-			Truncated bool              `json:"truncated"`
-		}
-		if json.Unmarshal(raw, &probe) == nil && probe.Status == "ambiguous" && probe.Truncated {
-			maybeWriteTruncationNote(cmd, len(probe.Summaries), true)
-		}
-		return nil
+		_, err = fmt.Fprintf(cmd.OutOrStdout(), "%s\n", raw)
+		return err
 	}
 
 	var payload map[string]any
@@ -907,18 +897,8 @@ func runEvalCaseCommand(cmd *cobra.Command, client *http.Client, endpoint string
 		return err
 	}
 	if jsonOutput {
-		if _, err = fmt.Fprintf(cmd.OutOrStdout(), "%s\n", raw); err != nil {
-			return err
-		}
-		var probe struct {
-			Status    string            `json:"status"`
-			Summaries []json.RawMessage `json:"summaries"`
-			Truncated bool              `json:"truncated"`
-		}
-		if json.Unmarshal(raw, &probe) == nil && probe.Status == "ambiguous" && probe.Truncated {
-			maybeWriteTruncationNote(cmd, len(probe.Summaries), true)
-		}
-		return nil
+		_, err = fmt.Fprintf(cmd.OutOrStdout(), "%s\n", raw)
+		return err
 	}
 	var payload map[string]any
 	if err := decodeExactJSON(raw, &payload); err != nil {

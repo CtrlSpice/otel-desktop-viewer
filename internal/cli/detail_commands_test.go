@@ -958,8 +958,43 @@ func TestMetricViewFlagsThroughProductionServer(t *testing.T) {
 	aggBuckets := aggDoc["aggregate"].([]any)
 	require.Len(t, aggBuckets, 1)
 	quantiles := aggBuckets[0].(map[string]any)["quantiles"].(map[string]any)
+	assert.Len(t, quantiles, 2)
 	assert.InDelta(t, 0.3, quantiles["0.5"].(float64), 0.05)
 	assert.InDelta(t, 0.75, quantiles["0.9"].(float64), 0.05)
+	assert.NotContains(t, quantiles, "0.95")
+	assert.NotContains(t, quantiles, "0.99")
+
+	// --aggregate and --view without --quantiles default to 0.5, 0.95, and 0.99.
+	defaultAggJSON, err := runCLI(t, "metric", histRef, "--aggregate", "--endpoint", endpoint, "--json")
+	require.NoError(t, err)
+	var defaultAggDoc map[string]any
+	require.NoError(t, json.Unmarshal([]byte(defaultAggJSON), &defaultAggDoc))
+	defaultAggBuckets := defaultAggDoc["aggregate"].([]any)
+	require.Len(t, defaultAggBuckets, 1)
+	defaultAggQuantiles := defaultAggBuckets[0].(map[string]any)["quantiles"].(map[string]any)
+	assert.Len(t, defaultAggQuantiles, 3)
+	for _, q := range []string{"0.5", "0.95", "0.99"} {
+		assert.Contains(t, defaultAggQuantiles, q)
+	}
+
+	defaultViewJSON, err := runCLI(t, "metric", histRef, "--view", "--endpoint", endpoint, "--json")
+	require.NoError(t, err)
+	var defaultViewDoc map[string]any
+	require.NoError(t, json.Unmarshal([]byte(defaultViewJSON), &defaultViewDoc))
+	viewAggBuckets := defaultViewDoc["aggregate"].([]any)
+	require.Len(t, viewAggBuckets, 1)
+	viewAggQuantiles := viewAggBuckets[0].(map[string]any)["quantiles"].(map[string]any)
+	assert.Len(t, viewAggQuantiles, 3)
+	viewSeries := defaultViewDoc["timeseries"].([]any)
+	require.Len(t, viewSeries, 1)
+	viewDPs := viewSeries[0].(map[string]any)["datapoints"].([]any)
+	require.Len(t, viewDPs, 1)
+	viewDPQuantiles := viewDPs[0].(map[string]any)["quantiles"].(map[string]any)
+	assert.Len(t, viewDPQuantiles, 3)
+	for _, q := range []string{"0.5", "0.95", "0.99"} {
+		assert.Contains(t, viewAggQuantiles, q)
+		assert.Contains(t, viewDPQuantiles, q)
+	}
 
 	aggTable, err := runCLI(t, "metric", histRef, "--aggregate", "--quantiles", "0.5,0.9", "--endpoint", endpoint)
 	require.NoError(t, err)
@@ -967,10 +1002,13 @@ func TestMetricViewFlagsThroughProductionServer(t *testing.T) {
 	assert.Contains(t, aggTable, "0.5")
 	assert.Contains(t, aggTable, "0.9")
 
-	viewHistTable, err := runCLI(t, "metric", histRef, "--view", "--quantiles", "0.5,0.9", "--endpoint", endpoint)
+	viewHistTable, err := runCLI(t, "metric", histRef, "--view", "--endpoint", endpoint)
 	require.NoError(t, err)
 	assert.Contains(t, viewHistTable, "SERIES BUCKETS")
 	assert.Contains(t, viewHistTable, "HISTOGRAM AGGREGATE")
+	assert.Contains(t, viewHistTable, "0.5")
+	assert.Contains(t, viewHistTable, "0.95")
+	assert.Contains(t, viewHistTable, "0.99")
 
 	// Metric name resolution works with --all-time and --quantiles without copying UUIDs.
 	byNameOut, err := runCLI(t, "metric", "cli.requests.total", "--all-time", "--endpoint", endpoint)
@@ -993,13 +1031,28 @@ func TestMetricViewFlagsThroughProductionServer(t *testing.T) {
 	require.NoError(t, metricsExporter.ConsumeMetrics(ctx, dupData))
 
 	_, err = runCLI(t, "metric", "cli.requests.total", "--endpoint", endpoint)
-	require.ErrorContains(t, err, "matches multiple services")
+	require.ErrorContains(t, err, "matches multiple metrics")
 	require.ErrorContains(t, err, "cli-view-svc")
 	require.ErrorContains(t, err, "cli-view-other")
 
 	disambigOut, err := runCLI(t, "metric", "cli.requests.total", "--service", "cli-view-other", "--endpoint", endpoint)
 	require.NoError(t, err)
 	assert.Contains(t, disambigOut, "cli.requests.total")
+
+	// Same-service descriptor collisions (for example differing unit) also report multiple metrics.
+	sameSvcData := pmetric.NewMetrics()
+	sameSvcRM := sameSvcData.ResourceMetrics().AppendEmpty()
+	sameSvcRM.Resource().Attributes().PutStr("service.name", "cli-view-other")
+	sameSvcM := sameSvcRM.ScopeMetrics().AppendEmpty().Metrics().AppendEmpty()
+	sameSvcM.SetName("cli.requests.total")
+	sameSvcM.SetUnit("ms")
+	sameSvcDP := sameSvcM.SetEmptyGauge().DataPoints().AppendEmpty()
+	sameSvcDP.SetTimestamp(pcommon.Timestamp(baseNs))
+	sameSvcDP.SetIntValue(2)
+	require.NoError(t, metricsExporter.ConsumeMetrics(ctx, sameSvcData))
+
+	_, err = runCLI(t, "metric", "cli.requests.total", "--service", "cli-view-other", "--endpoint", endpoint)
+	require.ErrorContains(t, err, "matches multiple metrics")
 }
 
 func TestMetricWhereAndByThroughProductionServer(t *testing.T) {
@@ -1188,14 +1241,133 @@ func TestMetricWhereAndByThroughProductionServer(t *testing.T) {
 	require.Len(t, groupedHist.Groups[0].Aggregate, 1)
 	assert.Equal(t, int64(4), groupedHist.Groups[0].Aggregate[0].Count)
 	assert.InDelta(t, 2.5, groupedHist.Groups[0].Aggregate[0].Sum, 1e-9)
+	assert.Len(t, groupedHist.Groups[0].Aggregate[0].Quantiles, 2)
 	assert.InDelta(t, 0.633, groupedHist.Groups[0].Aggregate[0].Quantiles["0.5"], 0.05)
 	assert.InDelta(t, 0.933, groupedHist.Groups[0].Aggregate[0].Quantiles["0.9"], 0.05)
+	assert.NotContains(t, groupedHist.Groups[0].Aggregate[0].Quantiles, "0.95")
+	assert.NotContains(t, groupedHist.Groups[0].Aggregate[0].Quantiles, "0.99")
 	assert.Equal(t, "route=/orders", groupedHist.Groups[1].Group)
 	require.Len(t, groupedHist.Groups[1].Aggregate, 1)
 	assert.Equal(t, int64(20), groupedHist.Groups[1].Aggregate[0].Count)
 	assert.InDelta(t, 7.5, groupedHist.Groups[1].Aggregate[0].Sum, 1e-9)
+	assert.Len(t, groupedHist.Groups[1].Aggregate[0].Quantiles, 2)
 	assert.InDelta(t, 0.3, groupedHist.Groups[1].Aggregate[0].Quantiles["0.5"], 0.05)
 	assert.InDelta(t, 0.75, groupedHist.Groups[1].Aggregate[0].Quantiles["0.9"], 0.05)
+	assert.NotContains(t, groupedHist.Groups[1].Aggregate[0].Quantiles, "0.95")
+	assert.NotContains(t, groupedHist.Groups[1].Aggregate[0].Quantiles, "0.99")
+
+	// --by on histogram without --quantiles defaults to 0.5, 0.95, and 0.99.
+	byHistDefaultTable, err := runCLI(t, "metric", histRef, "--by", "route", "--endpoint", endpoint)
+	require.NoError(t, err)
+	for _, col := range []string{"q0.5", "q0.95", "q0.99"} {
+		assert.Contains(t, byHistDefaultTable, col)
+	}
+	byHistDefaultJSON, err := runCLI(t, "metric", histRef, "--by", "route", "--endpoint", endpoint, "--json")
+	require.NoError(t, err)
+	var groupedHistDefault struct {
+		Groups []struct {
+			Group     string `json:"group"`
+			Aggregate []struct {
+				Quantiles map[string]float64 `json:"quantiles"`
+			} `json:"aggregate"`
+		} `json:"groups"`
+	}
+	require.NoError(t, json.Unmarshal([]byte(byHistDefaultJSON), &groupedHistDefault))
+	require.Len(t, groupedHistDefault.Groups, 2)
+	for _, g := range groupedHistDefault.Groups {
+		require.Len(t, g.Aggregate, 1)
+		assert.Len(t, g.Aggregate[0].Quantiles, 3)
+		for _, q := range []string{"0.5", "0.95", "0.99"} {
+			assert.Contains(t, g.Aggregate[0].Quantiles, q)
+		}
+	}
+}
+
+func TestMetricIncreaseTemporalityThroughProductionServer(t *testing.T) {
+	t.Parallel()
+	endpoint, _, _, metricsExporter := startAttributeIntegration(t)
+	ctx := context.Background()
+
+	seenMetrics := rowIDSet(queryAllRows(t, endpoint, "select id::varchar from metrics"), 0)
+	data := pmetric.NewMetrics()
+	rm := data.ResourceMetrics().AppendEmpty()
+	rm.Resource().Attributes().PutStr("service.name", "cli-temporality-svc")
+	sm := rm.ScopeMetrics().AppendEmpty()
+
+	const baseNs = uint64(1790002000_000000000)
+
+	deltaMetric := sm.Metrics().AppendEmpty()
+	deltaMetric.SetName("cli.delta.requests")
+	deltaMetric.SetUnit("1")
+	deltaSum := deltaMetric.SetEmptySum()
+	deltaSum.SetIsMonotonic(true)
+	deltaSum.SetAggregationTemporality(pmetric.AggregationTemporalityDelta)
+	for i, val := range []int64{10, 25, 15} {
+		dp := deltaSum.DataPoints().AppendEmpty()
+		dp.SetStartTimestamp(pcommon.Timestamp(baseNs + uint64(i)*10_000_000_000))
+		dp.SetTimestamp(pcommon.Timestamp(baseNs + uint64(i+1)*10_000_000_000))
+		dp.SetIntValue(val)
+	}
+
+	gaugeMetric := sm.Metrics().AppendEmpty()
+	gaugeMetric.SetName("cli.gauge.active")
+	gaugeMetric.SetUnit("1")
+	gauge := gaugeMetric.SetEmptyGauge()
+	for i, val := range []int64{10, 30} {
+		dp := gauge.DataPoints().AppendEmpty()
+		dp.SetTimestamp(pcommon.Timestamp(baseNs + uint64(i)*10_000_000_000))
+		dp.SetIntValue(val)
+	}
+
+	require.NoError(t, metricsExporter.ConsumeMetrics(ctx, data))
+	refs := filterNewRows(queryAllRows(t, endpoint, "select id::varchar, name from metrics order by name"), 0, seenMetrics)
+	require.Len(t, refs, 2)
+	refByName := map[string]string{
+		refs[0][1].(string): refs[0][0].(string),
+		refs[1][1].(string): refs[1][0].(string),
+	}
+
+	deltaAggRaw, err := runCLI(t, "metric", refByName["cli.delta.requests"], "--aggregate", "--endpoint", endpoint, "--json")
+	require.NoError(t, err)
+	var deltaAggDoc map[string]any
+	require.NoError(t, json.Unmarshal([]byte(deltaAggRaw), &deltaAggDoc))
+	deltaBuckets := deltaAggDoc["scalarAggregate"].(map[string]any)["all"].([]any)
+	require.Len(t, deltaBuckets, 1)
+	assert.InDelta(t, 50.0, deltaBuckets[0].(map[string]any)["increase"].(float64), 1e-9)
+
+	deltaViewRaw, err := runCLI(t, "metric", refByName["cli.delta.requests"], "--view", "--endpoint", endpoint, "--json")
+	require.NoError(t, err)
+	var deltaViewDoc map[string]any
+	require.NoError(t, json.Unmarshal([]byte(deltaViewRaw), &deltaViewDoc))
+	deltaSeries := deltaViewDoc["timeseries"].([]any)
+	require.Len(t, deltaSeries, 1)
+	deltaSeriesViews := deltaSeries[0].(map[string]any)["views"].([]any)
+	require.Len(t, deltaSeriesViews, 1)
+	assert.InDelta(t, 50.0, deltaSeriesViews[0].(map[string]any)["increase"].(float64), 1e-9)
+
+	gaugeAggRaw, err := runCLI(t, "metric", refByName["cli.gauge.active"], "--aggregate", "--endpoint", endpoint, "--json")
+	require.NoError(t, err)
+	var gaugeAggDoc map[string]any
+	require.NoError(t, json.Unmarshal([]byte(gaugeAggRaw), &gaugeAggDoc))
+	gaugeBuckets := gaugeAggDoc["scalarAggregate"].(map[string]any)["all"].([]any)
+	require.Len(t, gaugeBuckets, 1)
+	gaugeAggBucket := gaugeBuckets[0].(map[string]any)
+	aggIncrease, hasAggIncrease := gaugeAggBucket["increase"]
+	assert.True(t, hasAggIncrease)
+	assert.Nil(t, aggIncrease)
+
+	gaugeViewRaw, err := runCLI(t, "metric", refByName["cli.gauge.active"], "--view", "--endpoint", endpoint, "--json")
+	require.NoError(t, err)
+	var gaugeViewDoc map[string]any
+	require.NoError(t, json.Unmarshal([]byte(gaugeViewRaw), &gaugeViewDoc))
+	gaugeSeries := gaugeViewDoc["timeseries"].([]any)
+	require.Len(t, gaugeSeries, 1)
+	gaugeSeriesViews := gaugeSeries[0].(map[string]any)["views"].([]any)
+	require.Len(t, gaugeSeriesViews, 1)
+	gaugeViewBucket := gaugeSeriesViews[0].(map[string]any)
+	viewIncrease, hasViewIncrease := gaugeViewBucket["increase"]
+	assert.True(t, hasViewIncrease)
+	assert.Nil(t, viewIncrease)
 }
 
 func TestMetricGroupByCapAndFallbackExtraction(t *testing.T) {
