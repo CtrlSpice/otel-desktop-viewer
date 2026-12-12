@@ -54,7 +54,12 @@ func MapHarborBundle(bundle HarborJobBundle, sourcePath *string) ([]ExperimentBa
 	jobDefaultAgent, jobDefaultModel := extractHarborAgentModel(bundle.JobResult, bundle.JobConfig, Unrecorded())
 
 	var groupOrder []harborGroupKey
-	grouped := map[harborGroupKey][]HarborTrialFiles{}
+	type harborGroupedTrial struct {
+		trial  HarborTrialFiles
+		mapped *harborMappedTrial
+	}
+	grouped := map[harborGroupKey][]harborGroupedTrial{}
+	validMapped := make([]*harborMappedTrial, 0, len(bundle.Trials))
 	for _, trial := range bundle.Trials {
 		if trial.RowDecodeError != nil {
 			key := harborGroupKey{agent: jobDefaultAgent, model: jobDefaultModel}
@@ -64,7 +69,7 @@ func MapHarborBundle(bundle HarborJobBundle, sourcePath *string) ([]ExperimentBa
 			if _, exists := grouped[key]; !exists {
 				groupOrder = append(groupOrder, key)
 			}
-			grouped[key] = append(grouped[key], trial)
+			grouped[key] = append(grouped[key], harborGroupedTrial{trial: trial})
 			continue
 		}
 		agent, model := extractHarborAgentModel(trial.Result, trial.Config, trial.Trajectory)
@@ -78,8 +83,13 @@ func MapHarborBundle(bundle HarborJobBundle, sourcePath *string) ([]ExperimentBa
 		if _, exists := grouped[key]; !exists {
 			groupOrder = append(groupOrder, key)
 		}
-		grouped[key] = append(grouped[key], trial)
+		m := mapHarborTrialWithDetails(trial, uint64(len(grouped[key])))
+		mappedPtr := &m
+		validMapped = append(validMapped, mappedPtr)
+		grouped[key] = append(grouped[key], harborGroupedTrial{trial: trial, mapped: mappedPtr})
 	}
+
+	reconcileHarborBundleCases(validMapped)
 
 	multiGroup := len(groupOrder) > 1
 	batches := make([]ExperimentBatch, 0, len(groupOrder))
@@ -96,28 +106,28 @@ func MapHarborBundle(bundle HarborJobBundle, sourcePath *string) ([]ExperimentBa
 		expEvalID := jobEvalID
 		expConfig := jobConfig
 		if len(bundle.Trials) == 1 && !expConfig.IsRecorded() {
-			expConfig = trials[0].Config
+			expConfig = trials[0].trial.Config
 		}
 		if expEvalID == nil && len(bundle.Trials) == 1 {
-			expEvalID = extractSingleHarborTrialEvalID(trials[0])
+			expEvalID = extractSingleHarborTrialEvalID(trials[0].trial)
 		}
 
 		obs := bundle.ObservedNanos
 		results := make([]ResultInput, 0, len(trials))
 		var minStart, maxEnd *uint64
-		for idx, trial := range trials {
-			if trial.ObservedNanos > obs {
-				obs = trial.ObservedNanos
+		for idx, item := range trials {
+			if item.trial.ObservedNanos > obs {
+				obs = item.trial.ObservedNanos
 			}
-			if trial.RowDecodeError != nil {
+			if item.trial.RowDecodeError != nil {
 				ord := uint64(idx)
 				results = append(results, ResultInput{
 					Ordinal:  &ord,
-					RowError: trial.RowDecodeError,
+					RowError: item.trial.RowDecodeError,
 				})
 				continue
 			}
-			res := mapHarborTrial(trial, uint64(idx))
+			res := item.mapped.result
 			if res.StartTime != nil && (minStart == nil || *res.StartTime < *minStart) {
 				v := *res.StartTime
 				minStart = &v
@@ -501,11 +511,35 @@ func extractHarborCost(v Value) (*float64, *string) {
 	return nil, nil
 }
 
-func mapHarborTrial(trial HarborTrialFiles, ordinal uint64) ResultInput {
-	res := trial.Result
-	cfg := trial.Config
-	traj := trial.Trajectory
+type harborMappedTrial struct {
+	result           ResultInput
+	taskChecksum     string
+	hasExplicitInput bool
+	sortKey          string
+}
 
+type harborCaseRecord struct {
+	caseInput        CaseInput
+	taskChecksum     string
+	hasExplicitInput bool
+	sortKey          string
+	origIdx          int
+	reconciled       bool
+}
+
+type harborCaseGroupKey struct {
+	sourceCaseID string
+	checksum     string
+}
+
+func harborTrialSortKey(relPath, dirName string) string {
+	if trimmed := strings.TrimSpace(relPath); trimmed != "" && trimmed != "." {
+		return trimmed
+	}
+	return strings.TrimSpace(dirName)
+}
+
+func extractHarborTaskName(res, cfg, traj Value, dirName string) *string {
 	taskName := OptString(res.Field("task_name", "task_id", "problem_id"))
 	if taskName == nil {
 		taskName = OptString(cfg.Field("task_name", "task_id", "problem_id"))
@@ -513,31 +547,194 @@ func mapHarborTrial(trial HarborTrialFiles, ordinal uint64) ResultInput {
 	if taskName == nil {
 		taskName = OptString(traj.Field("extra", "metadata").Field("task_name", "task_id", "problem_id"))
 	}
-	if taskName == nil && strings.TrimSpace(trial.DirName) != "" {
-		stripped := stripHarborTrialSuffix(trial.DirName)
+	if taskName == nil && strings.TrimSpace(dirName) != "" {
+		stripped := stripHarborTrialSuffix(dirName)
 		if stripped != "" {
 			taskName = &stripped
 		}
 	}
+	return taskName
+}
 
-	inputVal := firstRecorded(
+func extractHarborCaseInput(res, cfg, traj Value, dirName string) (CaseInput, bool) {
+	taskName := extractHarborTaskName(res, cfg, traj, dirName)
+	explicitInput := firstRecorded(
 		res.NonNullField("instruction", "prompt", "input", "task_instruction"),
 		cfg.NonNullField("instruction", "prompt", "input", "task_instruction"),
-		extractFirstATIFUserPrompt(traj),
 	)
+	hasExplicitInput := explicitInput.IsRecorded()
+	inputVal := explicitInput
+	if !hasExplicitInput {
+		inputVal = extractFirstATIFUserPrompt(traj)
+	}
 	targetVal := firstRecorded(
 		res.NonNullField("target", "expected", "ground_truth"),
 		cfg.NonNullField("target", "expected", "ground_truth"),
 	)
 	caseMeta := extractHarborCaseMetadata(res, cfg, traj)
-
-	caseInput := CaseInput{
+	return CaseInput{
 		SourceCaseID: CleanOptionalID(taskName),
 		Name:         taskName,
 		Input:        inputVal,
 		Target:       targetVal,
 		Metadata:     caseMeta,
+	}, hasExplicitInput
+}
+
+// reconcileHarborBundleCases aligns sibling trials of the same Harbor task across the bundle
+// so errored repeats or differing trajectory timestamps share one CaseID.
+func reconcileHarborBundleCases(mapped []*harborMappedTrial) {
+	if len(mapped) <= 1 {
+		return
 	}
+	records := make([]*harborCaseRecord, len(mapped))
+	for i, m := range mapped {
+		records[i] = &harborCaseRecord{
+			caseInput:        m.result.Case,
+			taskChecksum:     m.taskChecksum,
+			hasExplicitInput: m.hasExplicitInput,
+			sortKey:          m.sortKey,
+			origIdx:          i,
+		}
+	}
+	reconcileHarborCaseRecords(records)
+	for i, rec := range records {
+		mapped[i].result.Case = rec.caseInput
+	}
+}
+
+// reconcileHarborCaseRecords computes canonical Input, Target, Name, and unioned Metadata
+// for each Harbor task group (splitting only when >= 2 distinct non-empty task_checksum values exist).
+func reconcileHarborCaseRecords(records []*harborCaseRecord) {
+	if len(records) <= 1 {
+		return
+	}
+
+	checksumsByCase := make(map[string]map[string]bool)
+	for _, rec := range records {
+		cleanID := CleanOptionalID(rec.caseInput.SourceCaseID)
+		if cleanID == nil || rec.taskChecksum == "" {
+			continue
+		}
+		set := checksumsByCase[*cleanID]
+		if set == nil {
+			set = map[string]bool{}
+			checksumsByCase[*cleanID] = set
+		}
+		set[rec.taskChecksum] = true
+	}
+
+	var groupOrder []harborCaseGroupKey
+	groups := make(map[harborCaseGroupKey][]*harborCaseRecord)
+	for _, rec := range records {
+		cleanID := CleanOptionalID(rec.caseInput.SourceCaseID)
+		if cleanID == nil {
+			continue
+		}
+		key := harborCaseGroupKey{sourceCaseID: *cleanID}
+		if len(checksumsByCase[*cleanID]) >= 2 {
+			key.checksum = rec.taskChecksum
+		}
+		if _, exists := groups[key]; !exists {
+			groupOrder = append(groupOrder, key)
+		}
+		groups[key] = append(groups[key], rec)
+	}
+
+	for _, key := range groupOrder {
+		members := groups[key]
+		if len(members) <= 1 {
+			continue
+		}
+		sort.Slice(members, func(i, j int) bool {
+			if members[i].sortKey != members[j].sortKey {
+				return members[i].sortKey < members[j].sortKey
+			}
+			return members[i].origIdx < members[j].origIdx
+		})
+
+		var explicitInput, trajInput, canonicalTarget Value
+		var canonicalName *string
+		var firstNonMapMeta Value
+		mergedMeta := map[string]Value{}
+		sawMapMeta := false
+
+		for _, m := range members {
+			c := m.caseInput
+			if m.hasExplicitInput {
+				if !explicitInput.IsRecorded() && c.Input.IsRecorded() {
+					explicitInput = c.Input
+				}
+			} else if !trajInput.IsRecorded() && c.Input.IsRecorded() {
+				trajInput = c.Input
+			}
+			if !canonicalTarget.IsRecorded() && c.Target.IsRecorded() {
+				canonicalTarget = c.Target
+			}
+			if canonicalName == nil && CleanOptionalID(c.Name) != nil {
+				canonicalName = c.Name
+			}
+			if c.Metadata.Kind() == KindMap {
+				sawMapMeta = true
+				if metaMap, ok := c.Metadata.AsMap(); ok {
+					for _, mk := range sortedMapKeys(metaMap) {
+						val := metaMap[mk]
+						if !val.IsRecorded() {
+							continue
+						}
+						if _, exists := mergedMeta[mk]; !exists {
+							mergedMeta[mk] = val
+						}
+					}
+				}
+			} else if c.Metadata.IsRecorded() && !firstNonMapMeta.IsRecorded() {
+				firstNonMapMeta = c.Metadata
+			}
+		}
+
+		canonicalInput := explicitInput
+		if !canonicalInput.IsRecorded() {
+			canonicalInput = trajInput
+		}
+
+		canonicalMeta := Unrecorded()
+		if sawMapMeta {
+			canonicalMeta = MapValue(mergedMeta)
+		} else if firstNonMapMeta.IsRecorded() {
+			canonicalMeta = firstNonMapMeta
+		}
+
+		for _, m := range members {
+			m.caseInput.Input = canonicalInput
+			m.caseInput.Target = canonicalTarget
+			m.caseInput.Name = canonicalName
+			m.caseInput.Metadata = canonicalMeta
+			m.reconciled = true
+		}
+	}
+}
+
+func mapHarborTrial(trial HarborTrialFiles, ordinal uint64) ResultInput {
+	return mapHarborTrialWithDetails(trial, ordinal).result
+}
+
+func mapHarborTrialWithDetails(trial HarborTrialFiles, ordinal uint64) harborMappedTrial {
+	res := trial.Result
+	cfg := trial.Config
+	traj := trial.Trajectory
+
+	caseInput, hasExplicitInput := extractHarborCaseInput(res, cfg, traj, trial.DirName)
+	return harborMappedTrial{
+		result:           mapHarborTrialWithCase(trial, caseInput, ordinal),
+		taskChecksum:     derefTrim(OptString(res.Field("task_checksum"))),
+		hasExplicitInput: hasExplicitInput,
+		sortKey:          harborTrialSortKey(trial.RelPath, trial.DirName),
+	}
+}
+
+func mapHarborTrialWithCase(trial HarborTrialFiles, caseInput CaseInput, ordinal uint64) ResultInput {
+	res := trial.Result
+	traj := trial.Trajectory
 
 	sourceResultID := CleanOptionalID(OptString(res.Field("trial_name", "trial_id", "id")))
 	if sourceResultID == nil {

@@ -781,11 +781,13 @@ func streamHarborJob(
 		end          *uint64
 		origIdx      int
 		probeErr     error
+		caseRec      *harborCaseRecord
 	}
 
 	var groupOrder []harborGroupKey
 	grouped := map[harborGroupKey][]trialProbe{}
 	var failedProbes []trialProbe
+	var caseRecords []*harborCaseRecord
 
 	// Probe trial metadata without retaining decoded Value trees across trials.
 	for idx, relDir := range job.trialRelDirs {
@@ -840,7 +842,13 @@ func streamHarborJob(
 		}
 
 		agent, model := extractHarborAgentModel(resVal, cfgVal, Unrecorded())
-		if agent == "" || model == "" || evaluation == "" {
+		hasExplicitTaskName := OptString(resVal.Field("task_name", "task_id", "problem_id")) != nil ||
+			OptString(cfgVal.Field("task_name", "task_id", "problem_id")) != nil
+		hasExplicitInput := firstRecorded(
+			resVal.NonNullField("instruction", "prompt", "input", "task_instruction"),
+			cfgVal.NonNullField("instruction", "prompt", "input", "task_instruction"),
+		).IsRecorded()
+		if agent == "" || model == "" || evaluation == "" || !hasExplicitInput || !hasExplicitTaskName {
 			for _, trajCandidate := range []string{"trajectory.json", "agent/trajectory.json", "trajectories/trajectory.json"} {
 				if tEntries[trajCandidate] {
 					val, info, _, _, rErr := tracker.readJSON(filepath.Join(fullDir, filepath.FromSlash(trajCandidate)))
@@ -889,6 +897,17 @@ func streamHarborJob(
 		if model == "" {
 			model = jobDefaultModel
 		}
+		dirName := path.Base(relDir)
+		caseInput, hasExp := extractHarborCaseInput(resVal, cfgVal, trajVal, dirName)
+		caseRec := &harborCaseRecord{
+			caseInput:        caseInput,
+			taskChecksum:     derefTrim(OptString(resVal.Field("task_checksum"))),
+			hasExplicitInput: hasExp,
+			sortKey:          harborTrialSortKey(relWithinJob, dirName),
+			origIdx:          idx,
+		}
+		caseRecords = append(caseRecords, caseRec)
+
 		start, end, _ := extractHarborTiming(resVal)
 		key := harborGroupKey{agent: agent, model: model}
 		if _, exists := grouped[key]; !exists {
@@ -902,8 +921,12 @@ func streamHarborJob(
 			start:        start,
 			end:          end,
 			origIdx:      idx,
+			caseRec:      caseRec,
 		})
 	}
+
+	reconcileHarborCaseRecords(caseRecords)
+	caseRecords = nil
 
 	if len(failedProbes) > 0 {
 		if len(groupOrder) == 0 {
@@ -1041,7 +1064,15 @@ func streamHarborJob(
 				chunkResults = append(chunkResults, ResultInput{Ordinal: &ord, RowError: trial.RowDecodeError})
 				continue
 			}
-			chunkResults = append(chunkResults, mapHarborTrial(trial, uint64(idx)))
+			res := mapHarborTrial(trial, uint64(idx))
+			if tp.caseRec != nil && tp.caseRec.reconciled {
+				res.Case.SourceCaseID = tp.caseRec.caseInput.SourceCaseID
+				res.Case.Name = tp.caseRec.caseInput.Name
+				res.Case.Input = tp.caseRec.caseInput.Input
+				res.Case.Target = tp.caseRec.caseInput.Target
+				res.Case.Metadata = tp.caseRec.caseInput.Metadata
+			}
+			chunkResults = append(chunkResults, res)
 		}
 		if err := flushChunk(); err != nil {
 			return err
