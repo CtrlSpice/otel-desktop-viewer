@@ -366,6 +366,7 @@
 				-- Order additions, not just output rows. IDs resolve timestamp ties.
 				sum(b.value order by b.timestamp, b.id) as value_sum,
 				avg(b.value order by b.timestamp, b.id) as value_avg,
+				sum(b.delta order by b.timestamp, b.id) as delta_sum,
 				sum(b.delta order by b.timestamp, b.id) / ((select width_ns from scalar_view_grid) / 1e9) as rate,
 				-- Mark any cumulative-counter reset within the bucket.
 				coalesce(bool_or(b.is_reset), false) as has_reset
@@ -406,6 +407,7 @@
 					'sampleCount', a.sample_count,
 					'sum', double_wire_json(a.value_sum),
 					'avg', double_wire_json(a.value_avg),
+					'increase', double_wire_json(a.delta_sum),
 					'rate', double_wire_json(a.rate),
 					'slope', double_wire_json(sl.slope),
 					'hasReset', a.has_reset
@@ -434,6 +436,7 @@
 				sum(sample_count) as sample_count,
 				sum(value_sum order by series_id) as value_sum,
 				sum(value_sum order by series_id) / hugeint_to_double(nullif(sum(sample_count), 0)) as value_avg,
+				sum(delta_sum order by series_id) as delta_sum,
 				sum(rate order by series_id) as rate,
 				coalesce(bool_or(has_reset), false) as has_reset
 			from scalar_pool_rows
@@ -461,6 +464,7 @@
 					'sampleCount', a.sample_count,
 					'sum', double_wire_json(a.value_sum),
 					'avg', double_wire_json(a.value_avg),
+					'increase', double_wire_json(a.delta_sum),
 					'rate', double_wire_json(a.rate),
 					'slope', double_wire_json(sl.slope),
 					'hasReset', a.has_reset
@@ -470,6 +474,7 @@
 					'sampleCount', a.sample_count,
 					'sum', double_wire_json(a.value_sum),
 					'avg', double_wire_json(a.value_avg),
+					'increase', double_wire_json(a.delta_sum),
 					'rate', double_wire_json(a.rate),
 					'slope', double_wire_json(sl.slope),
 					'hasReset', a.has_reset
