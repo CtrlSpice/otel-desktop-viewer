@@ -83,7 +83,7 @@ func parseMetricGroupBy(raw string) ([]string, error) {
 	for _, part := range parts {
 		key := strings.TrimSpace(part)
 		if key == "" {
-			return nil, fmt.Errorf("invalid --by %q: attribute keys cannot be empty", raw)
+			return nil, fmt.Errorf("invalid --by %q: attribute keys cannot be empty. Try: --by route,status", raw)
 		}
 		if !seen[key] {
 			seen[key] = true
@@ -114,11 +114,11 @@ func parseMetricQuantiles(raw string) ([]float64, error) {
 	for _, part := range parts {
 		trimmed := strings.TrimSpace(part)
 		if trimmed == "" {
-			return nil, fmt.Errorf("--quantiles values must be comma-separated numbers between 0 and 1")
+			return nil, fmt.Errorf("--quantiles values must be comma-separated numbers between 0 and 1. Try: --quantiles 0.5,0.95")
 		}
 		q, err := strconv.ParseFloat(trimmed, 64)
 		if err != nil || math.IsNaN(q) || math.IsInf(q, 0) || q < 0 || q > 1 {
-			return nil, fmt.Errorf("invalid quantile %q: must be between 0 and 1", trimmed)
+			return nil, fmt.Errorf("invalid quantile %q: must be between 0 and 1. Try: --quantiles 0.5,0.95", trimmed)
 		}
 		quantiles = append(quantiles, q)
 	}
@@ -148,16 +148,16 @@ func newMetricCommand(client *http.Client) *cobra.Command {
 				return fmt.Errorf("metric reference or name cannot be empty")
 			}
 			if cmd.Flags().Changed("service") && strings.TrimSpace(service) == "" {
-				return fmt.Errorf("--service cannot be empty")
+				return fmt.Errorf("--service cannot be empty. Try: otel-desktop-viewer metric http.server.duration --service checkout --view")
 			}
 			if allTime && (cmd.Flags().Changed("start") || cmd.Flags().Changed("end")) {
-				return fmt.Errorf("--all-time cannot be combined with --start or --end")
+				return fmt.Errorf("--all-time cannot be combined with --start or --end. Try: otel-desktop-viewer metric http.server.duration --all-time")
 			}
 			if buckets < 0 {
-				return fmt.Errorf("--buckets must be non-negative")
+				return fmt.Errorf("--buckets must be non-negative. Try: otel-desktop-viewer metric http.server.duration --view --buckets 10")
 			}
 			if cmd.Flags().Changed("series") && seriesRef == "" {
-				return fmt.Errorf("--series requires a nonempty series reference")
+				return fmt.Errorf("--series requires a nonempty series reference. Try: otel-desktop-viewer metric %s", rawTarget)
 			}
 
 			whereConditions, err := parseMetricWhere(whereRaw)
@@ -172,10 +172,10 @@ func newMetricCommand(client *http.Client) *cobra.Command {
 				}
 			}
 			if seriesRef != "" && len(whereConditions) > 0 {
-				return fmt.Errorf("--where cannot be combined with --series")
+				return fmt.Errorf("--where cannot be combined with --series. Try: otel-desktop-viewer metric %s --where key=value --view", rawTarget)
 			}
 			if seriesRef != "" && len(groupByKeys) > 0 {
-				return fmt.Errorf("--by cannot be combined with --series")
+				return fmt.Errorf("--by cannot be combined with --series. Try: otel-desktop-viewer metric %s --by key --view", rawTarget)
 			}
 
 			hasTimeBound := cmd.Flags().Changed("start") || cmd.Flags().Changed("end") || allTime
@@ -212,7 +212,7 @@ func newMetricCommand(client *http.Client) *cobra.Command {
 				}
 			}
 			if bounds["start"] != nil && bounds["end"] != nil && *bounds["start"] > *bounds["end"] {
-				return fmt.Errorf("--start must not be after --end")
+				return fmt.Errorf("--start must not be after --end. Try: otel-desktop-viewer metric %s --start 2026-10-02T08:00:00Z --end 2026-10-02T09:00:00Z", rawTarget)
 			}
 
 			resolvedEndpoint := resolveCommandEndpoint(cmd, endpoint)

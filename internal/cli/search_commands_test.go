@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -288,18 +289,20 @@ func TestSearchCommandsSummaryContract(t *testing.T) {
 				assert.True(t, result.Truncated)
 				assert.Len(t, result.Summaries, 1)
 
-				out, _, err := execCLI(t, cliOptions{client: two.Client()}, tc.command, "--endpoint", two.URL, "--limit", "1")
+				out, errOut, err := execCLI(t, cliOptions{client: two.Client()}, tc.command, "--endpoint", two.URL, "--limit", "1")
 				require.NoError(t, err)
 				assert.Contains(t, out, "[1 rows shown; more rows available; use --limit to return more]")
+				assert.Equal(t, "Note: truncated at --limit 1. Narrow with filters or raise --limit to see more.\n", errOut)
 				if tc.command == "traces" {
 					assert.NotContains(t, out, "  2 ")
 				}
 
 				if tc.twoRowsFiltered != "" {
 					filtered := staticRPCServer(t, `{"jsonrpc":"2.0","id":1,"result":`+tc.twoRowsFiltered+`}`)
-					out, _, err = execCLI(t, cliOptions{client: filtered.Client()}, tc.command, "--endpoint", filtered.URL, "--service", "checkout", "--limit", "1", "--json")
+					out, errOut, err = execCLI(t, cliOptions{client: filtered.Client()}, tc.command, "--endpoint", filtered.URL, "--service", "checkout", "--limit", "1", "--json")
 					require.NoError(t, err)
 					assert.Equal(t, tc.wantTrimmedJSON+"\n", out)
+					assert.Equal(t, "Note: truncated at --limit 1. Narrow with filters or raise --limit to see more.\n", errOut)
 				}
 
 				empty := staticRPCServer(t, `{"jsonrpc":"2.0","id":1,"result":[]}`)
@@ -458,7 +461,7 @@ func TestTelemetryCommandsAllTimeAnchorLatestAndEmptyHint(t *testing.T) {
 				out, errOut, err := execCLI(t, cliOptions{client: viewer.Client(), now: fixedClock(now)},
 					tc.command, "--endpoint", viewer.URL, "--all-time", "--limit", "1", "--json")
 				require.NoError(t, err)
-				assert.Empty(t, errOut)
+				assert.Equal(t, "Note: truncated at --limit 1. Narrow with filters or raise --limit to see more.\n", errOut)
 				assert.Equal(t, tc.method, seen.Method)
 				assert.Nil(t, seen.Params["startTime"])
 				assert.Nil(t, seen.Params["endTime"])
@@ -725,7 +728,7 @@ func TestTracesLogsMetricsAllTimeAndAnchorLatestThroughProductionServer(t *testi
 		// --all-time --limit 1 enforces the limit while returning stored records.
 		tableOut, errOut, err := execCLI(t, cliOptions{now: fixedClock(laterNow)}, tc.cmdName, "--endpoint", endpoint, "--all-time", "--limit", "1")
 		require.NoError(t, err)
-		assert.Empty(t, errOut)
+		assert.Equal(t, "Note: truncated at --limit 1. Narrow with filters or raise --limit to see more.\n", errOut)
 		assert.Contains(t, tableOut, "[1 rows shown; more rows available; use --limit to return more]")
 	}
 }
@@ -957,4 +960,240 @@ func TestTracesAndLogsFiltersThroughProductionServer(t *testing.T) {
 	assert.Equal(t, "checkout", combinedLogs[0].ServiceName)
 	assert.Equal(t, "ERROR", combinedLogs[0].SeverityText)
 	assert.Equal(t, "card declined for order 42", combinedLogs[0].BodyPreview)
+}
+
+func TestResolveTelemetryWindowTracksStartAndEndBounds(t *testing.T) {
+	now := time.Date(2026, 10, 2, 12, 0, 0, 0, time.UTC)
+
+	startOnly, err := resolveTelemetryWindow(telemetrySearchOptions{Start: "2026-10-02T08:00:00Z", Limit: 25}, telemetryWindowFlags{StartChanged: true}, now, nil)
+	require.NoError(t, err)
+	assert.True(t, startOnly.HasStart)
+	assert.False(t, startOnly.HasEnd)
+	assert.Equal(t, uint64(1790928000000000000), startOnly.StartNs)
+	assert.Zero(t, startOnly.EndNs)
+
+	endOnly, err := resolveTelemetryWindow(telemetrySearchOptions{End: "2026-10-02T09:00:00Z", Limit: 25}, telemetryWindowFlags{EndChanged: true}, now, nil)
+	require.NoError(t, err)
+	assert.False(t, endOnly.HasStart)
+	assert.True(t, endOnly.HasEnd)
+	assert.Zero(t, endOnly.StartNs)
+	assert.Equal(t, uint64(1790931600000000000), endOnly.EndNs)
+
+	both, err := resolveTelemetryWindow(telemetrySearchOptions{Start: "2026-10-02T08:00:00Z", End: "2026-10-02T09:00:00Z", Limit: 25}, telemetryWindowFlags{StartChanged: true, EndChanged: true}, now, nil)
+	require.NoError(t, err)
+	assert.True(t, both.HasStart)
+	assert.True(t, both.HasEnd)
+	assert.Equal(t, uint64(1790928000000000000), both.StartNs)
+	assert.Equal(t, uint64(1790931600000000000), both.EndNs)
+}
+
+func TestFlagRejectionErrorsIncludeTryExamples(t *testing.T) {
+	client := offlineHTTPClient(t)
+	for _, tc := range []struct {
+		args []string
+		want []string
+	}{
+		{[]string{"traces", "--anchor", "future"}, []string{`invalid --anchor "future": use now or latest`, "Try:"}},
+		{[]string{"traces", "--all-time", "--since", "1h"}, []string{"--all-time cannot be combined", "Try:"}},
+		{[]string{"traces", "--since", "1h", "--start", "2026-10-02T08:00:00Z"}, []string{"--since cannot be combined", "Try:"}},
+		{[]string{"traces", "--anchor", "latest", "--start", "2026-10-02T08:00:00Z"}, []string{"--anchor cannot be combined", "Try:"}},
+		{[]string{"traces", "--start", "2026-10-02T09:00:00Z", "--end", "2026-10-02T08:00:00Z"}, []string{"--start must not be after --end", "Try:"}},
+		{[]string{"traces", "--status-code", "500"}, []string{`invalid --status-code "500": use Unset, Ok, or Error`, "Try:"}},
+		{[]string{"traces", "--min-duration", "0"}, []string{"--min-duration must be greater than zero", "Try:"}},
+		{[]string{"logs", "--severity", ""}, []string{"--severity cannot be empty", "Try:"}},
+		{[]string{"logs", "--body", ""}, []string{"--body cannot be empty", "Try:"}},
+		{[]string{"metrics", "--name", "  "}, []string{"--name cannot be empty", "Try:"}},
+		{[]string{"attributes", "keys", "--signal", "bad"}, []string{"no attribute locations match --signal", "Try:"}},
+		{[]string{"attributes", "keys", "--signal", ""}, []string{"--signal cannot be empty", "Try:"}},
+		{[]string{"attributes", "values", "http.method", "--signal", "logs", "--owner-type", "span"}, []string{"no attribute locations match --signal", "Try:"}},
+	} {
+		_, _, err := execCLI(t, cliOptions{client: client}, tc.args...)
+		require.Error(t, err, "%v", tc.args)
+		for _, sub := range tc.want {
+			assert.Contains(t, err.Error(), sub, "%v", tc.args)
+		}
+		assert.NotContains(t, err.Error(), "\u2014", "%v", tc.args)
+		assert.NotContains(t, err.Error(), ";", "%v", tc.args)
+	}
+}
+
+func TestEmptyWindowExtendedHintsUnit(t *testing.T) {
+	now := time.Date(2026, 10, 2, 12, 0, 0, 0, time.UTC)
+
+	t.Run("lists up to 8 services and skips hint when truncated", func(t *testing.T) {
+		var queryTruncated bool
+		var serviceRows [][]any
+		for i := 1; i <= 9; i++ {
+			serviceRows = append(serviceRows, []any{"svc-" + strconv.Itoa(i)})
+		}
+		viewer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var req rpcRequestEnvelope
+			require.NoError(t, json.NewDecoder(r.Body).Decode(&req))
+			if req.Method == "getStats" {
+				_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":1,"result":{"storage":{"sizeBytes":0,"maxSizeBytes":0},"traces":{"traceCount":1,"spanCount":1,"serviceCount":9,"errorCount":0,"lastReceived":"1577836800000000000"},"logs":{"logCount":0,"errorCount":0,"lastReceived":null},"metrics":{"metricCount":0,"dataPointCount":0,"lastReceived":null},"rejections":[]}}`))
+				return
+			}
+			if req.Method == "query" {
+				payload, err := json.Marshal(map[string]any{
+					"jsonrpc": "2.0",
+					"id":      1,
+					"result": map[string]any{
+						"columns":   []queryColumn{{Name: "entry", Type: "JSON"}},
+						"rows":      serviceRows,
+						"truncated": queryTruncated,
+					},
+				})
+				require.NoError(t, err)
+				_, _ = w.Write(payload)
+				return
+			}
+			_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":1,"result":[]}`))
+		}))
+		defer viewer.Close()
+
+		out, errOut, err := execCLI(t, cliOptions{client: viewer.Client(), now: fixedClock(now)},
+			"traces", "--endpoint", viewer.URL, "--anchor", "latest", "--service", "missing", "--json")
+		require.NoError(t, err)
+		assert.Equal(t, "[]\n", out)
+		assert.Equal(t, `Hint: service "missing" not found. Available services: svc-1, svc-2, svc-3, svc-4, svc-5, svc-6, svc-7, svc-8, ...`+".\n", errOut)
+
+		queryTruncated = true
+		_, errOut, err = execCLI(t, cliOptions{client: viewer.Client(), now: fixedClock(now)},
+			"traces", "--endpoint", viewer.URL, "--anchor", "latest", "--service", "missing", "--json")
+		require.NoError(t, err)
+		assert.Empty(t, errOut)
+	})
+
+	t.Run("reports out-of-range bounds for non-overlapping start/end and skips overlapping windows", func(t *testing.T) {
+		viewer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var req rpcRequestEnvelope
+			require.NoError(t, json.NewDecoder(r.Body).Decode(&req))
+			if req.Method == "getStats" {
+				_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":1,"result":{"storage":{"sizeBytes":0,"maxSizeBytes":0},"traces":{"traceCount":1,"spanCount":1,"serviceCount":9,"errorCount":0,"lastReceived":"1577836800000000000"},"logs":{"logCount":0,"errorCount":0,"lastReceived":null},"metrics":{"metricCount":0,"dataPointCount":0,"lastReceived":null},"rejections":[]}}`))
+				return
+			}
+			if req.Method == "query" {
+				// Stored span: 2020-01-01T00:00:00Z .. 2020-01-01T00:01:00Z
+				_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":1,"result":{"columns":[{"name":"min_ns","type":"VARCHAR"},{"name":"max_ns","type":"VARCHAR"}],"rows":[["1577836800000000000","1577836860000000000"]],"truncated":false}}`))
+				return
+			}
+			_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":1,"result":[]}`))
+		}))
+		defer viewer.Close()
+
+		// --end before stored min
+		out, errOut, err := execCLI(t, cliOptions{client: viewer.Client(), now: fixedClock(now)},
+			"traces", "--endpoint", viewer.URL, "--end", "2019-12-31T23:59:59Z", "--json")
+		require.NoError(t, err)
+		assert.Equal(t, "[]\n", out)
+		assert.Equal(t, "Hint: no matching records in requested window. Stored trace telemetry spans 2020-01-01T00:00:00Z to 2020-01-01T00:01:00Z. Try --all-time or adjust --start or --end.\n", errOut)
+
+		// --start after stored max
+		_, errOut, err = execCLI(t, cliOptions{client: viewer.Client(), now: fixedClock(now)},
+			"traces", "--endpoint", viewer.URL, "--start", "2020-01-01T00:02:00Z", "--json")
+		require.NoError(t, err)
+		assert.Equal(t, "Hint: no matching records in requested window. Stored trace telemetry spans 2020-01-01T00:00:00Z to 2020-01-01T00:01:00Z. Try --all-time or adjust --start or --end.\n", errOut)
+
+		// Overlapping window produces no false out-of-range hint
+		_, errOut, err = execCLI(t, cliOptions{client: viewer.Client(), now: fixedClock(now)},
+			"traces", "--endpoint", viewer.URL, "--start", "2020-01-01T00:00:30Z", "--end", "2020-01-01T00:02:00Z", "--json")
+		require.NoError(t, err)
+		assert.Empty(t, errOut)
+	})
+}
+
+func TestEmptyWindowExtendedHintsThroughProductionServer(t *testing.T) {
+	t.Parallel()
+	endpoint, te, le, me := startAttributeIntegration(t)
+	ctx := context.Background()
+
+	const ts1 = uint64(1_577_836_800_000_000_000) // 2020-01-01T00:00:00Z
+	const ts2 = uint64(1_577_836_860_000_000_000) // 2020-01-01T00:01:00Z
+
+	traces := ptrace.NewTraces()
+	for i, svc := range []string{"checkout", "payments"} {
+		rs := traces.ResourceSpans().AppendEmpty()
+		rs.Resource().Attributes().PutStr("service.name", svc)
+		sp := rs.ScopeSpans().AppendEmpty().Spans().AppendEmpty()
+		sp.SetTraceID(pcommon.TraceID{15: byte(i + 1)})
+		sp.SetSpanID(pcommon.SpanID{7: byte(i + 1)})
+		sp.SetName("op")
+		sp.SetStartTimestamp(pcommon.Timestamp(ts1))
+		sp.SetEndTimestamp(pcommon.Timestamp(ts2))
+	}
+	require.NoError(t, te.ConsumeTraces(ctx, traces))
+
+	logs := plog.NewLogs()
+	for _, svc := range []string{"checkout", "payments"} {
+		rl := logs.ResourceLogs().AppendEmpty()
+		rl.Resource().Attributes().PutStr("service.name", svc)
+		lr := rl.ScopeLogs().AppendEmpty().LogRecords().AppendEmpty()
+		lr.SetTimestamp(pcommon.Timestamp(ts1))
+		lr.Body().SetStr("entry")
+	}
+	require.NoError(t, le.ConsumeLogs(ctx, logs))
+
+	metrics := pmetric.NewMetrics()
+	for _, svc := range []string{"checkout", "payments"} {
+		rm := metrics.ResourceMetrics().AppendEmpty()
+		rm.Resource().Attributes().PutStr("service.name", svc)
+		m := rm.ScopeMetrics().AppendEmpty().Metrics().AppendEmpty()
+		m.SetName("req." + svc)
+		dp := m.SetEmptyGauge().DataPoints().AppendEmpty()
+		dp.SetTimestamp(pcommon.Timestamp(ts2))
+		dp.SetIntValue(1)
+	}
+	require.NoError(t, me.ConsumeMetrics(ctx, metrics))
+
+	for _, tc := range []struct {
+		cmdName   string
+		wantSpan  string
+		emptyJSON string
+	}{
+		{cmdName: "traces", wantSpan: "trace telemetry spans 2020-01-01T00:00:00Z to 2020-01-01T00:01:00Z", emptyJSON: "[]\n"},
+		{cmdName: "logs", wantSpan: "log telemetry spans 2020-01-01T00:00:00Z to 2020-01-01T00:00:00Z", emptyJSON: "[]\n"},
+		{cmdName: "metrics", wantSpan: "metric telemetry spans 2020-01-01T00:01:00Z to 2020-01-01T00:01:00Z", emptyJSON: "[]\n"},
+		{cmdName: "services", wantSpan: "telemetry spans 2020-01-01T00:00:00Z to 2020-01-01T00:01:00Z"},
+	} {
+		t.Run(tc.cmdName, func(t *testing.T) {
+			// Unknown --service with --all-time prints available services on stderr while keeping --json valid.
+			out, errOut, err := execCLI(t, cliOptions{}, tc.cmdName, "--endpoint", endpoint, "--all-time", "--service", "unknown-svc", "--json")
+			require.NoError(t, err)
+			if tc.emptyJSON != "" {
+				assert.Equal(t, tc.emptyJSON, out)
+			} else {
+				assert.True(t, json.Valid([]byte(out)))
+			}
+			assert.Equal(t, "Hint: service \"unknown-svc\" not found. Available services: checkout, payments.\n", errOut)
+
+			// Out-of-range --start/--end (even with a valid --service) prints stored bounds on stderr.
+			out, errOut, err = execCLI(t, cliOptions{}, tc.cmdName, "--endpoint", endpoint, "--service", "checkout", "--start", "2026-01-01T00:00:00Z", "--end", "2026-01-01T01:00:00Z", "--json")
+			require.NoError(t, err)
+			if tc.emptyJSON != "" {
+				assert.Equal(t, tc.emptyJSON, out)
+			} else {
+				assert.True(t, json.Valid([]byte(out)))
+			}
+			assert.Equal(t, "Hint: no matching records in requested window. Stored "+tc.wantSpan+". Try --all-time or adjust --start or --end.\n", errOut)
+		})
+	}
+
+	// Verify services within recent now-anchored window also triggers missing-service hint when UsedNowSince does not fire.
+	recentTS := uint64(time.Date(2026, 10, 2, 11, 50, 0, 0, time.UTC).UnixNano())
+	recentTraces := ptrace.NewTraces()
+	rs := recentTraces.ResourceSpans().AppendEmpty()
+	rs.Resource().Attributes().PutStr("service.name", "checkout")
+	sp := rs.ScopeSpans().AppendEmpty().Spans().AppendEmpty()
+	sp.SetTraceID(pcommon.TraceID{14: 2, 15: 1})
+	sp.SetSpanID(pcommon.SpanID{7: 2})
+	sp.SetName("recent")
+	sp.SetStartTimestamp(pcommon.Timestamp(recentTS))
+	sp.SetEndTimestamp(pcommon.Timestamp(recentTS + 1000))
+	require.NoError(t, te.ConsumeTraces(ctx, recentTraces))
+
+	now := time.Date(2026, 10, 2, 12, 0, 0, 0, time.UTC)
+	out, errOut, err := execCLI(t, cliOptions{now: fixedClock(now)}, "traces", "--endpoint", endpoint, "--service", "typo-svc", "--json")
+	require.NoError(t, err)
+	assert.Equal(t, "[]\n", out)
+	assert.True(t, strings.HasPrefix(errOut, `Hint: service "typo-svc" not found. Available services: checkout, payments.`))
 }

@@ -47,10 +47,10 @@ func newLogsCommand(client *http.Client, now func() time.Time) *cobra.Command {
 			cmd.SilenceUsage = true
 			cmd.SilenceErrors = true
 			if cmd.Flags().Changed("severity") && strings.TrimSpace(severity) == "" {
-				return fmt.Errorf("--severity cannot be empty")
+				return fmt.Errorf("--severity cannot be empty. Try: otel-desktop-viewer logs --severity ERROR --all-time")
 			}
 			if cmd.Flags().Changed("body") && body == "" {
-				return fmt.Errorf("--body cannot be empty")
+				return fmt.Errorf("--body cannot be empty. Try: otel-desktop-viewer logs --body timeout --all-time")
 			}
 			normalizedSeverity := normalizeLogSeverity(severity)
 			endpoint := resolveCommandEndpoint(cmd, options.Endpoint)
@@ -71,6 +71,7 @@ func newLogsCommand(client *http.Client, now func() time.Time) *cobra.Command {
 			if err := writeTelemetrySearchResult(cmd.OutOrStdout(), result, logSummaryFields, jsonOutput); err != nil {
 				return err
 			}
+			maybeWriteTruncationNote(cmd, len(result.Rows), result.Truncated)
 			maybeWriteEmptyWindowHint(cmd, client, endpoint, options, window, len(result.Rows), latestScopeLogs, options.Service != "" || normalizedSeverity != "" || body != "")
 			return nil
 		},

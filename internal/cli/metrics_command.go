@@ -48,7 +48,7 @@ func newMetricsCommand(client *http.Client, now func() time.Time) *cobra.Command
 			cmd.SilenceUsage = true
 			cmd.SilenceErrors = true
 			if cmd.Flags().Changed("name") && strings.TrimSpace(name) == "" {
-				return fmt.Errorf("--name cannot be empty")
+				return fmt.Errorf("--name cannot be empty. Try: otel-desktop-viewer metrics --name http.server.duration --all-time")
 			}
 			endpoint := resolveCommandEndpoint(cmd, options.Endpoint)
 			window, err := resolveTelemetryWindowForCommand(cmd.Context(), client, endpoint, options, telemetryWindowFlagsFromCommand(cmd, false), now(), latestScopeMetrics)
@@ -65,6 +65,7 @@ func newMetricsCommand(client *http.Client, now func() time.Time) *cobra.Command
 			if err := writeProjectedSearchResult(cmd.OutOrStdout(), result, metricSummaryFields, jsonOutput); err != nil {
 				return err
 			}
+			maybeWriteTruncationNote(cmd, len(result.Rows), result.Truncated)
 			maybeWriteEmptyWindowHint(cmd, client, endpoint, options, window, len(result.Rows), latestScopeMetrics, options.Service != "" || name != "")
 			return nil
 		},

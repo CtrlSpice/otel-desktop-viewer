@@ -94,6 +94,7 @@ func newServiceConnectionsCommand(client *http.Client, now func() time.Time) *co
 				if err := json.NewEncoder(cmd.OutOrStdout()).Encode(map[string]any{"startTime": q.StartTime, "endTime": q.EndTime, "connections": entries, "truncated": truncated}); err != nil {
 					return err
 				}
+				maybeWriteTruncationNote(cmd, len(rows), truncated)
 				maybeWriteEmptyWindowHint(cmd, client, endpoint, options, window, len(rows), latestScopeTraces, true)
 				return nil
 			}
@@ -125,6 +126,7 @@ func newServiceConnectionsCommand(client *http.Client, now func() time.Time) *co
 			if err != nil {
 				return err
 			}
+			maybeWriteTruncationNote(cmd, len(rows), truncated)
 			maybeWriteEmptyWindowHint(cmd, client, endpoint, options, window, len(rows), latestScopeTraces, true)
 			return nil
 		},

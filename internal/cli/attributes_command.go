@@ -93,11 +93,13 @@ func newAttributeKeysCommand(client *http.Client, now func() time.Time) *cobra.C
 				}
 				keys = append(keys, key)
 			}
+			scope := latestScopeForAttributeFilter(normalizeAttributeSignal(signal), ownerType)
 			if jsonOutput {
 				if err := json.NewEncoder(cmd.OutOrStdout()).Encode(attributeKeysResult{Keys: keys, Truncated: result.Truncated}); err != nil {
 					return err
 				}
-				maybeWriteEmptyWindowHint(cmd, client, endpoint, options, window, len(keys), latestScopeForAttributeSignal(normalizeAttributeSignal(signal)), options.Service != "" || signal != "" || ownerType != "")
+				maybeWriteTruncationNote(cmd, len(keys), result.Truncated)
+				maybeWriteEmptyWindowHint(cmd, client, endpoint, options, window, len(keys), scope, options.Service != "" || signal != "" || ownerType != "")
 				return nil
 			}
 			rows := make([][]any, 0, len(keys))
@@ -110,7 +112,8 @@ func newAttributeKeysCommand(client *http.Client, now func() time.Time) *cobra.C
 			})); err != nil {
 				return err
 			}
-			maybeWriteEmptyWindowHint(cmd, client, endpoint, options, window, len(keys), latestScopeForAttributeSignal(normalizeAttributeSignal(signal)), options.Service != "" || signal != "" || ownerType != "")
+			maybeWriteTruncationNote(cmd, len(keys), result.Truncated)
+			maybeWriteEmptyWindowHint(cmd, client, endpoint, options, window, len(keys), scope, options.Service != "" || signal != "" || ownerType != "")
 			return nil
 		},
 	}
@@ -150,11 +153,13 @@ func newAttributeValuesCommand(client *http.Client, now func() time.Time) *cobra
 				}
 				values = append(values, value)
 			}
+			scope := latestScopeForAttributeFilter(normalizeAttributeSignal(signal), ownerType)
 			if jsonOutput {
 				if err := json.NewEncoder(cmd.OutOrStdout()).Encode(attributeValuesResult{Key: args[0], Values: values, Truncated: result.Truncated}); err != nil {
 					return err
 				}
-				maybeWriteEmptyWindowHint(cmd, client, endpoint, options, window, len(values), latestScopeForAttributeSignal(normalizeAttributeSignal(signal)), true)
+				maybeWriteTruncationNote(cmd, len(values), result.Truncated)
+				maybeWriteEmptyWindowHint(cmd, client, endpoint, options, window, len(values), scope, true)
 				return nil
 			}
 			rows := make([][]any, 0, len(values))
@@ -174,7 +179,8 @@ func newAttributeValuesCommand(client *http.Client, now func() time.Time) *cobra
 			})); err != nil {
 				return err
 			}
-			maybeWriteEmptyWindowHint(cmd, client, endpoint, options, window, len(values), latestScopeForAttributeSignal(normalizeAttributeSignal(signal)), true)
+			maybeWriteTruncationNote(cmd, len(values), result.Truncated)
+			maybeWriteEmptyWindowHint(cmd, client, endpoint, options, window, len(values), scope, true)
 			return nil
 		},
 	}
@@ -203,13 +209,29 @@ func normalizeAttributeSignal(raw string) string {
 	}
 }
 
+func latestScopeForAttributeFilter(signal, ownerType string) telemetryLatestScope {
+	if scope := latestScopeForAttributeSignal(signal); scope != latestScopeAllTelemetry {
+		return scope
+	}
+	switch strings.ToLower(strings.TrimSpace(ownerType)) {
+	case "span", "event", "link":
+		return latestScopeTraces
+	case "log":
+		return latestScopeLogs
+	case "datapoint", "exemplar", "metadata":
+		return latestScopeMetrics
+	default:
+		return latestScopeAllTelemetry
+	}
+}
+
 func resolveAttributeSearch(cmd *cobra.Command, client *http.Client, endpoint string, options telemetrySearchOptions, signal, ownerType string, keysOnly bool, now time.Time) (attributeSearchQuery, resolvedTelemetryWindow, error) {
 	if signal == "" && cmd.Flags().Changed("signal") {
-		return attributeSearchQuery{}, resolvedTelemetryWindow{}, fmt.Errorf("--signal cannot be empty")
+		return attributeSearchQuery{}, resolvedTelemetryWindow{}, fmt.Errorf("--signal cannot be empty. Try: otel-desktop-viewer attributes keys --signal traces --all-time")
 	}
 	signal = normalizeAttributeSignal(signal)
 	if ownerType == "" && cmd.Flags().Changed("owner-type") {
-		return attributeSearchQuery{}, resolvedTelemetryWindow{}, fmt.Errorf("--owner-type cannot be empty")
+		return attributeSearchQuery{}, resolvedTelemetryWindow{}, fmt.Errorf("--owner-type cannot be empty. Try: otel-desktop-viewer attributes keys --owner-type span --all-time")
 	}
 	flags := telemetryWindowFlagsFromCommand(cmd, false)
 	if _, err := validateTelemetryWindowOptions(options, flags); err != nil {
@@ -219,14 +241,14 @@ func resolveAttributeSearch(cmd *cobra.Command, client *http.Client, endpoint st
 	// Validate --signal and --owner-type offline before fetching stats for --anchor latest.
 	if keysOnly {
 		if _, err := b.AttributeKeyRecords(discovery.Query{}, signal, ownerType); err != nil {
-			return attributeSearchQuery{}, resolvedTelemetryWindow{}, err
+			return attributeSearchQuery{}, resolvedTelemetryWindow{}, fmt.Errorf("%w. Try: otel-desktop-viewer attributes keys --signal traces --owner-type span --all-time", err)
 		}
 	} else {
 		if _, err := b.AttributeRecords(discovery.Query{}, signal, ownerType); err != nil {
-			return attributeSearchQuery{}, resolvedTelemetryWindow{}, err
+			return attributeSearchQuery{}, resolvedTelemetryWindow{}, fmt.Errorf("%w. Try: otel-desktop-viewer attributes values http.method --signal traces --owner-type span --all-time", err)
 		}
 	}
-	window, err := resolveTelemetryWindowForCommand(cmd.Context(), client, endpoint, options, flags, now, latestScopeForAttributeSignal(signal))
+	window, err := resolveTelemetryWindowForCommand(cmd.Context(), client, endpoint, options, flags, now, latestScopeForAttributeFilter(signal, ownerType))
 	if err != nil {
 		return attributeSearchQuery{}, resolvedTelemetryWindow{}, err
 	}

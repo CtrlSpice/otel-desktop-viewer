@@ -372,11 +372,11 @@ func TestEvalsAllTimeAnchorLatestAndEmptyHint(t *testing.T) {
 	}))
 	defer viewer.Close()
 
-	// 1. --all-time sends null bounds and enforces limit.
+	// 1. --all-time sends null bounds, enforces limit, and emits stderr truncation note.
 	searchResultJSON = `[{"id":"r1","evaluation":"ev","name":"n1","model":"m","source":"harbor","caseCount":1,"resultCount":1,"passedCount":1,"failedCount":0,"errorCount":0,"passRate":1.0,"passAt1":1.0,"passPowK":1.0,"passAtK":1.0,"repeatScope":"single","primaryMetricName":null,"primaryMetricMean":null,"totalCost":null,"costCurrency":null,"duration":null},{"id":"r2","evaluation":"ev","name":"n2","model":"m","source":"harbor","caseCount":1,"resultCount":1,"passedCount":0,"failedCount":1,"errorCount":0,"passRate":0.0,"passAt1":0.0,"passPowK":0.0,"passAtK":0.0,"repeatScope":"single","primaryMetricName":null,"primaryMetricMean":null,"totalCost":null,"costCurrency":null,"duration":null}]`
 	out, errOut, err := execCLI(t, cliOptions{client: viewer.Client(), now: fixedClock(now)}, "evals", "--endpoint", viewer.URL, "--all-time", "--limit", "1", "--json")
 	require.NoError(t, err)
-	assert.Empty(t, errOut)
+	assert.Equal(t, "Note: truncated at --limit 1. Narrow with filters or raise --limit to see more.\n", errOut)
 	require.Len(t, seen, 1)
 	params := seen[0].Params.(map[string]any)
 	assert.Nil(t, params["startTime"])

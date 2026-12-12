@@ -344,6 +344,10 @@ COMMANDS
 `, cmd.CommandPath(), cmd.CommandPath(), cmd.CommandPath())
 	writeRootCommandsHelpTo(cmd, writer)
 	_, _ = fmt.Fprintf(writer, `
+WORKFLOW
+  Start with stats and services to inspect stored counts, service names, and timestamps.
+  Prefer metrics and metric --view for rates or quantiles (and traces or logs for records) before raw query SQL.
+
 VIEWER FLAGS
       --host string                         Address used by viewer/OTLP receivers (default "localhost")
       --http int                            OTLP HTTP port (default 4318)

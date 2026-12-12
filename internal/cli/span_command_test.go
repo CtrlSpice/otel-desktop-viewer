@@ -67,6 +67,11 @@ func TestSpanCommandValidationAndOutcomes(t *testing.T) {
 			require.Contains(t, out, want)
 		}
 	}
+	server = rpcResultServer(t, "getSpan", map[string]any{"spanID": "000000000000002a", "limit": float64(1)}, json.RawMessage(`{"status":"ambiguous","spanID":"000000000000002a","matchCount":2,"summaries":[{"traceID":"00000000000000000000000000000002","spanID":"000000000000002a","parentSpanID":null,"service":"worker","name":"second","startTime":"20","durationNs":"5"}],"truncated":true}`))
+	out, errOut, err := execCLI(t, cliOptions{client: server.Client()}, "span", "000000000000002a", "--limit", "1", "--endpoint", server.URL, "--json")
+	require.NoError(t, err)
+	require.Contains(t, out, `"truncated":true`)
+	require.Equal(t, "Note: truncated at --limit 1. Narrow with filters or raise --limit to see more.\n", errOut)
 }
 
 func TestSpanCommandRejectsMalformedResult(t *testing.T) {

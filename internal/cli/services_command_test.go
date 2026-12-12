@@ -21,7 +21,7 @@ import (
 
 func servicesRunAt(t *testing.T, endpoint string, at time.Time, args ...string) (string, error) {
 	t.Helper()
-	out, _, err := execCLI(t, cliOptions{now: fixedClock(at), mergeErr: true},
+	out, _, err := execCLI(t, cliOptions{now: fixedClock(at)},
 		append([]string{"services", "--endpoint", endpoint}, args...)...)
 	return out, err
 }
@@ -537,16 +537,29 @@ func TestServicesAndConnectionsAllTimeAnchorLatestAndEmptyHint(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, "Note: no matching records in the last 1h0m0s from now. Latest stored telemetry is 2020-01-01T00:00:00Z. Try --anchor latest or --all-time.\n", errOut)
 
-	// 2. services --all-time --limit 2 enforces limit and sets null bounds.
+	// 2. services --all-time --limit 2 enforces limit, sets null bounds, and writes truncation note to stderr.
 	out, errOut, err = execCLI(t, cliOptions{now: fixedClock(laterNow)}, "services", "--endpoint", endpoint, "--all-time", "--limit", "2", "--json")
 	require.NoError(t, err)
-	assert.Empty(t, errOut)
+	assert.Equal(t, "Note: truncated at --limit 2. Narrow with filters or raise --limit to see more.\n", errOut)
 	var allTimeSvc servicesResult
 	require.NoError(t, json.Unmarshal([]byte(out), &allTimeSvc))
 	assert.Nil(t, allTimeSvc.StartTime)
 	assert.Nil(t, allTimeSvc.EndTime)
 	assert.True(t, allTimeSvc.Truncated)
 	require.Len(t, allTimeSvc.Services, 2)
+
+	// 2b. services missing --service and out-of-range --start/--end hints write to stderr without modifying --json.
+	out, errOut, err = execCLI(t, cliOptions{now: fixedClock(laterNow)}, "services", "--endpoint", endpoint, "--all-time", "--service", "missing", "--json")
+	require.NoError(t, err)
+	require.NoError(t, json.Unmarshal([]byte(out), &emptySvc))
+	assert.Empty(t, emptySvc.Services)
+	assert.Equal(t, "Hint: service \"missing\" not found. Available services: checkout, payments, shipping.\n", errOut)
+
+	out, errOut, err = execCLI(t, cliOptions{now: fixedClock(laterNow)}, "services", "--endpoint", endpoint, "--start", "2026-01-01T00:00:00Z", "--end", "2026-01-01T01:00:00Z", "--json")
+	require.NoError(t, err)
+	require.NoError(t, json.Unmarshal([]byte(out), &emptySvc))
+	assert.Empty(t, emptySvc.Services)
+	assert.Equal(t, "Hint: no matching records in requested window. Stored telemetry spans 2020-01-01T00:00:00Z to 2020-01-01T00:00:00.000001Z. Try --all-time or adjust --start or --end.\n", errOut)
 
 	// 3. services --anchor latest finds all 3 historical services.
 	out, errOut, err = execCLI(t, cliOptions{now: fixedClock(laterNow)}, "services", "--endpoint", endpoint, "--anchor", "latest", "--json")
@@ -563,10 +576,10 @@ func TestServicesAndConnectionsAllTimeAnchorLatestAndEmptyHint(t *testing.T) {
 	assert.Contains(t, out, `"connections":[]`)
 	assert.Equal(t, "Note: no matching records in the last 1h0m0s from now. Latest stored trace telemetry is 2020-01-01T00:00:00Z. Try --anchor latest or --all-time.\n", errOut)
 
-	// 5. connections --all-time --limit 1 emits --offset 1 --all-time (not fabricated start/end).
+	// 5. connections --all-time --limit 1 emits --offset 1 --all-time (not fabricated start/end) and stderr truncation note.
 	page1, errOut, err := execCLI(t, cliOptions{now: fixedClock(laterNow)}, "services", "connections", checkoutIdentity, "--endpoint", endpoint, "--all-time", "--limit", "1")
 	require.NoError(t, err)
-	assert.Empty(t, errOut)
+	assert.Equal(t, "Note: truncated at --limit 1. Narrow with filters or raise --limit to see more.\n", errOut)
 	assert.Contains(t, page1, "[next page: use --offset 1 --all-time]")
 	assert.NotContains(t, page1, "--start")
 
@@ -581,7 +594,7 @@ func TestServicesAndConnectionsAllTimeAnchorLatestAndEmptyHint(t *testing.T) {
 	// 6. connections --anchor latest --since 30m --limit 1 pins page 2 to resolved UTC start/end bounds.
 	latestPage1, errOut, err := execCLI(t, cliOptions{now: fixedClock(laterNow)}, "services", "connections", checkoutIdentity, "--endpoint", endpoint, "--anchor", "latest", "--since", "30m", "--limit", "1")
 	require.NoError(t, err)
-	assert.Empty(t, errOut)
+	assert.Equal(t, "Note: truncated at --limit 1. Narrow with filters or raise --limit to see more.\n", errOut)
 	assert.Contains(t, latestPage1, "[next page: use --offset 1 --start 2019-12-31T23:30:00Z --end 2020-01-01T00:00:00Z instead of relative time]")
 
 	// 7. Offline validation errors for services and services connections.

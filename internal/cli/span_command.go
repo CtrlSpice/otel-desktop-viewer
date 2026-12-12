@@ -155,8 +155,16 @@ func newSpanCommand(client *http.Client) *cobra.Command {
 				if _, err := cmd.OutOrStdout().Write(raw); err != nil {
 					return err
 				}
-				_, err = io.WriteString(cmd.OutOrStdout(), "\n")
-				return err
+				if _, err = io.WriteString(cmd.OutOrStdout(), "\n"); err != nil {
+					return err
+				}
+				if result, decErr := decodeSpanCommandResult(raw); decErr == nil && result.Status == "ambiguous" && result.Truncated {
+					var summaries []json.RawMessage
+					if json.Unmarshal(result.Summaries, &summaries) == nil {
+						maybeWriteTruncationNote(cmd, len(summaries), true)
+					}
+				}
+				return nil
 			}
 			result, err := decodeSpanCommandResult(raw)
 			if err != nil {
@@ -166,8 +174,16 @@ func newSpanCommand(client *http.Client) *cobra.Command {
 			if err != nil {
 				return fmt.Errorf("format viewer getSpan result: %w", err)
 			}
-			_, err = io.WriteString(cmd.OutOrStdout(), formatted)
-			return err
+			if _, err = io.WriteString(cmd.OutOrStdout(), formatted); err != nil {
+				return err
+			}
+			if result.Status == "ambiguous" && result.Truncated {
+				var summaries []json.RawMessage
+				if json.Unmarshal(result.Summaries, &summaries) == nil {
+					maybeWriteTruncationNote(cmd, len(summaries), true)
+				}
+			}
+			return nil
 		},
 	}
 	cmd.Flags().StringVar(&endpoint, "endpoint", defaultViewerEndpoint, "Running viewer HTTP endpoint")

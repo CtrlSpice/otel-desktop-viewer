@@ -39,7 +39,7 @@ func normalizeTraceStatusCode(value string, changed bool) (string, error) {
 	case "error":
 		return "Error", nil
 	default:
-		return "", fmt.Errorf("invalid --status-code %q: use Unset, Ok, or Error", value)
+		return "", fmt.Errorf("invalid --status-code %q: use Unset, Ok, or Error. Try: otel-desktop-viewer traces --status-code Error --all-time", value)
 	}
 }
 
@@ -68,7 +68,7 @@ func newTracesCommand(client *http.Client, now func() time.Time) *cobra.Command 
 			}
 			minDurationChanged := cmd.Flags().Changed("min-duration")
 			if minDurationChanged && minDuration <= 0 {
-				return fmt.Errorf("--min-duration must be greater than zero")
+				return fmt.Errorf("--min-duration must be greater than zero. Try: otel-desktop-viewer traces --min-duration 500ms --all-time")
 			}
 			endpoint := resolveCommandEndpoint(cmd, options.Endpoint)
 			window, err := resolveTelemetryWindowForCommand(cmd.Context(), client, endpoint, options, telemetryWindowFlagsFromCommand(cmd, false), now(), latestScopeTraces)
@@ -102,6 +102,7 @@ func newTracesCommand(client *http.Client, now func() time.Time) *cobra.Command 
 			if err := writeProjectedSearchResult(cmd.OutOrStdout(), result, fields, jsonOutput); err != nil {
 				return err
 			}
+			maybeWriteTruncationNote(cmd, len(result.Rows), result.Truncated)
 			maybeWriteEmptyWindowHint(cmd, client, endpoint, options, window, len(result.Rows), latestScopeTraces, hasFilter)
 			return nil
 		},

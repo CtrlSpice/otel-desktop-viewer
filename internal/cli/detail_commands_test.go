@@ -732,6 +732,26 @@ func TestDetailCommandRequestsValidationAndMissingRecords(t *testing.T) {
 		require.Error(t, err, "%v", args)
 	}
 
+	for _, tc := range []struct {
+		args []string
+		want string
+	}{
+		{[]string{ref, "--service", ""}, "Try:"},
+		{[]string{ref, "--all-time", "--start", "2026-10-07T08:00:00Z"}, "Try:"},
+		{[]string{ref, "--series", ""}, "Try:"},
+		{[]string{ref, "--series", ref, "--start", "2026-10-07T09:00:00Z", "--end", "2026-10-07T08:00:00Z"}, "Try:"},
+		{[]string{ref, "--view", "--buckets", "-1"}, "Try:"},
+		{[]string{ref, "--view", "--quantiles", "1.5"}, "Try:"},
+		{[]string{ref, "--by", "a,,b"}, "Try:"},
+		{[]string{ref, "--where", "route=/orders", "--series", ref}, "Try:"},
+		{[]string{ref, "--by", "route", "--series", ref}, "Try:"},
+	} {
+		_, _, err := execCLI(t, cliOptions{client: client}, append([]string{"metric"}, tc.args...)...)
+		require.ErrorContains(t, err, tc.want, "%v", tc.args)
+		assert.NotContains(t, err.Error(), "\u2014", "%v", tc.args)
+		assert.NotContains(t, err.Error(), ";", "%v", tc.args)
+	}
+
 	// Auto-view flags (--start, --all-time, --quantiles, --buckets) and combined --view --aggregate route to getMetricView.
 	var seenMethods []string
 	var seenStartNull []bool

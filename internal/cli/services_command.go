@@ -90,6 +90,7 @@ func newServicesCommand(client *http.Client, now func() time.Time) *cobra.Comman
 			}, jsonOutput); err != nil {
 				return err
 			}
+			maybeWriteTruncationNote(cmd, len(services), result.Truncated)
 			maybeWriteEmptyWindowHint(cmd, client, endpoint, options, window, len(services), latestScopeAllTelemetry, options.Service != "")
 			return nil
 		},
