@@ -71,69 +71,54 @@ function buildSearchQuery(
   return undefined
 }
 
-function isAnnotationScope(
-  value: EvalAnnotationScope | string
-): value is EvalAnnotationScope {
+function isAnnotationScope(value: unknown): value is EvalAnnotationScope {
   return value === 'experiment' || value === 'case'
 }
 
-function isWireString(value: string): boolean {
-  // oxlint-disable-next-line anti-slop/no-runtime-typeof -- Validates JSON-RPC string fields at the evaluation annotation boundary.
+function isWireString(value: unknown): value is string {
   return typeof value === 'string'
 }
 
-function isWireFiniteNumber(value: number): boolean {
-  // oxlint-disable-next-line anti-slop/no-runtime-typeof -- Validates JSON-RPC numeric fields at the evaluation annotation boundary.
+function isWireFiniteNumber(value: unknown): value is number {
   return typeof value === 'number' && Number.isFinite(value)
 }
 
-function parseTagMutationResult(
-  result: EvalTagMutationResult,
-  errorLabel: string
-): EvalTagMutationResult {
-  if (
-    !isReply(result) ||
-    !('scopeKind' in result) ||
-    !isAnnotationScope(result.scopeKind) ||
-    !('evaluation' in result) ||
-    !isWireString(result.evaluation) ||
-    !('scopeKey' in result) ||
-    !isWireString(result.scopeKey) ||
-    !('tags' in result) ||
-    !Array.isArray(result.tags) ||
-    !result.tags.every(isWireString) ||
-    !('updatedAt' in result) ||
-    !isWireFiniteNumber(result.updatedAt)
-  ) {
-    throw new Error(errorLabel)
-  }
-  return result
+function isTagMutationResult(result: unknown): result is EvalTagMutationResult {
+  return (
+    isReply(result) &&
+    'scopeKind' in result &&
+    isAnnotationScope(result.scopeKind) &&
+    'evaluation' in result &&
+    isWireString(result.evaluation) &&
+    'scopeKey' in result &&
+    isWireString(result.scopeKey) &&
+    'tags' in result &&
+    Array.isArray(result.tags) &&
+    result.tags.every(isWireString) &&
+    'updatedAt' in result &&
+    isWireFiniteNumber(result.updatedAt)
+  )
 }
 
-function parseNoteMutationResult(
-  result: EvalNoteMutationResult
-): EvalNoteMutationResult {
-  if (
-    !isReply(result) ||
-    !('scopeKind' in result) ||
-    !isAnnotationScope(result.scopeKind) ||
-    !('evaluation' in result) ||
-    !isWireString(result.evaluation) ||
-    !('scopeKey' in result) ||
-    !isWireString(result.scopeKey) ||
-    !('note' in result) ||
-    !isWireString(result.note) ||
-    !('updatedAt' in result) ||
-    !isWireFiniteNumber(result.updatedAt)
-  ) {
-    throw new Error(
-      'The viewer returned an invalid evaluation note mutation payload'
-    )
-  }
-  return result
+function isNoteMutationResult(
+  result: unknown
+): result is EvalNoteMutationResult {
+  return (
+    isReply(result) &&
+    'scopeKind' in result &&
+    isAnnotationScope(result.scopeKind) &&
+    'evaluation' in result &&
+    isWireString(result.evaluation) &&
+    'scopeKey' in result &&
+    isWireString(result.scopeKey) &&
+    'note' in result &&
+    isWireString(result.note) &&
+    'updatedAt' in result &&
+    isWireFiniteNumber(result.updatedAt)
+  )
 }
 
-function isTagSummary(entry: EvalTagSummary): boolean {
+function isTagSummary(entry: unknown): entry is EvalTagSummary {
   return (
     isReply(entry) &&
     'tag' in entry &&
@@ -147,18 +132,13 @@ function isTagSummary(entry: EvalTagSummary): boolean {
   )
 }
 
-function parseTagListResult(result: EvalTagListResult): EvalTagListResult {
-  if (
-    !isReply(result) ||
-    !('tags' in result) ||
-    !Array.isArray(result.tags) ||
-    !result.tags.every(isTagSummary)
-  ) {
-    throw new Error(
-      'The viewer returned an invalid evaluation tag list payload'
-    )
-  }
-  return result
+function isTagListResult(result: unknown): result is EvalTagListResult {
+  return (
+    isReply(result) &&
+    'tags' in result &&
+    Array.isArray(result.tags) &&
+    result.tags.every(isTagSummary)
+  )
 }
 
 export const evalAPI = {
@@ -316,7 +296,7 @@ export const evalAPI = {
     params: EvalTagMutationParams,
     signal?: AbortSignal
   ): Promise<EvalTagMutationResult> => {
-    const result = await callRPC<EvalTagMutationResult>(
+    const result = await callRPC<unknown>(
       'addEvalTag',
       named({
         scopeKind: params.scopeKind,
@@ -326,17 +306,19 @@ export const evalAPI = {
       }),
       signal
     )
-    return parseTagMutationResult(
-      result,
-      'The viewer returned an invalid evaluation tag add payload'
-    )
+    if (!isTagMutationResult(result)) {
+      throw new Error(
+        'The viewer returned an invalid evaluation tag add payload'
+      )
+    }
+    return result
   },
 
   removeEvalTag: async (
     params: EvalTagMutationParams,
     signal?: AbortSignal
   ): Promise<EvalTagMutationResult> => {
-    const result = await callRPC<EvalTagMutationResult>(
+    const result = await callRPC<unknown>(
       'removeEvalTag',
       named({
         scopeKind: params.scopeKind,
@@ -346,17 +328,19 @@ export const evalAPI = {
       }),
       signal
     )
-    return parseTagMutationResult(
-      result,
-      'The viewer returned an invalid evaluation tag remove payload'
-    )
+    if (!isTagMutationResult(result)) {
+      throw new Error(
+        'The viewer returned an invalid evaluation tag remove payload'
+      )
+    }
+    return result
   },
 
   setEvalNote: async (
     params: EvalNoteMutationParams,
     signal?: AbortSignal
   ): Promise<EvalNoteMutationResult> => {
-    const result = await callRPC<EvalNoteMutationResult>(
+    const result = await callRPC<unknown>(
       'setEvalNote',
       named({
         scopeKind: params.scopeKind,
@@ -366,26 +350,36 @@ export const evalAPI = {
       }),
       signal
     )
-    return parseNoteMutationResult(result)
+    if (!isNoteMutationResult(result)) {
+      throw new Error(
+        'The viewer returned an invalid evaluation note mutation payload'
+      )
+    }
+    return result
   },
 
   listEvalTags: async (
     evaluation?: string,
     signal?: AbortSignal
   ): Promise<EvalTagListResult> => {
-    const result = await callRPC<EvalTagListResult>(
+    const result = await callRPC<unknown>(
       'listEvalTags',
       named({ evaluation }),
       signal
     )
-    return parseTagListResult(result)
+    if (!isTagListResult(result)) {
+      throw new Error(
+        'The viewer returned an invalid evaluation tag list payload'
+      )
+    }
+    return result
   },
 
   deleteEvalRun: async (
     runID: string,
     signal?: AbortSignal
   ): Promise<boolean> => {
-    const result = await callRPC<{ deleted: boolean }>(
+    const result = await callRPC<unknown>(
       'deleteEvalRun',
       named({ runID }),
       signal

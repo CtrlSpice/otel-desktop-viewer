@@ -235,7 +235,12 @@
     const prefix = '/evals/'
     if (!path.startsWith(prefix)) return null
     const segment = path.slice(prefix.length).split('/')[0]
-    return segment ? decodeURIComponent(segment) : null
+    if (!segment) return null
+    try {
+      return decodeURIComponent(segment)
+    } catch {
+      return null
+    }
   }
 
   function setsEqual(
@@ -355,6 +360,7 @@
     resolveBrushedCompareSelection,
     resolveOverviewCurrencyMode,
     resolveOverviewDatasetScope,
+    summarizeFilteredOverviewRuns,
     type EvalOverviewXMetric,
     type EvalOverviewXScaleMode,
     type EvalOverviewYMetric,
@@ -612,9 +618,11 @@
   let hydratedStepsByRun = $state.raw<HydratedStepsMap>(new Map())
   const disabledDefaultColumnIDs = new SvelteSet<string>()
   const enabledOptionalColumnIDs = new SvelteSet<string>()
+  const MAX_HYDRATED_STEP_PAYLOADS = 200
   let hydratedStepPayloads = $state.raw<ReadonlyMap<string, EvalStepDetail>>(
     new Map()
   )
+  const stepPayloadAccess = new Set<string>()
   type BatchQueueState = { token: number; active: number }
   let batchQueueState: BatchQueueState = { token: 0, active: 0 }
   const hydrationSignatures = new Map<string, string>()
@@ -785,7 +793,38 @@
     )
   )
 
+  function parseCompareQueryParam(
+    raw: string | undefined,
+    baseID: string | null
+  ): string[] {
+    if (!raw) return []
+    const out: string[] = []
+    for (const part of raw.split(',')) {
+      let decoded: string
+      try {
+        decoded = decodeURIComponent(part).trim()
+      } catch {
+        continue
+      }
+      if (!decoded || decoded === baseID || out.includes(decoded)) continue
+      out.push(decoded)
+      if (out.length >= MAX_COMPARE_RUNS - 1) break
+    }
+    return out
+  }
+
+  function serializeCompareQueryParam(
+    targetIDs: readonly string[]
+  ): string | null {
+    return targetIDs.length > 0
+      ? targetIDs.map(encodeURIComponent).join(',')
+      : null
+  }
+
   let selectedRunID = $derived(evalRunIdFromPath(routeContext.route.path))
+  let routeCompareTargetIDs = $derived(
+    parseCompareQueryParam(routeContext.route.query.compare, selectedRunID)
+  )
 
   let activeDatasetForOverview = $derived.by(() => {
     if (displayedRun?.dataset.trim()) {
@@ -941,19 +980,32 @@
     })
   )
 
+  let activeOverviewSummary = $derived.by(() => {
+    if (!displayedOverview?.summary) {
+      return hasRunSummaryFilters &&
+        overviewRuns.length > 0 &&
+        !overviewRead.error
+        ? summarizeFilteredOverviewRuns(overviewRuns)
+        : null
+    }
+    return hasRunSummaryFilters
+      ? summarizeFilteredOverviewRuns(overviewRuns)
+      : displayedOverview.summary
+  })
+
   let overviewCurrencyMode = $derived(
     resolveOverviewCurrencyMode(
       overviewRuns,
-      displayedOverview?.summary.costCurrency ?? null
+      activeOverviewSummary?.costCurrency ?? null
     )
   )
 
   let overviewHasRepeats = $derived(hasOverviewRepeats(overviewRuns))
 
   let overviewSummaryRows = $derived(
-    displayedOverview?.summary
+    activeOverviewSummary
       ? buildEvalOverviewSummaryRows(
-          displayedOverview.summary,
+          activeOverviewSummary,
           overviewCurrencyMode,
           overviewHasRepeats
         )
@@ -1168,10 +1220,23 @@
     }
   )
 
-  function navigateToRun(id: string | null, mode: HistoryMode = 'push') {
+  function navigateToRun(
+    id: string | null,
+    mode: HistoryMode = 'push',
+    compareTargets: readonly string[] | null = compareMode
+      ? compareTargetIDs
+      : null
+  ) {
     const route = readRoute()
     const path = id ? `/evals/${encodeURIComponent(id)}` : '/evals'
-    const query = withQueryPatch(route.query, { view: null })
+    const compareParam =
+      id && compareTargets && compareTargets.length > 0
+        ? serializeCompareQueryParam(compareTargets)
+        : null
+    const query = withQueryPatch(route.query, {
+      view: null,
+      compare: compareParam,
+    })
     navigate(path + buildSearch(query), mode)
   }
 
@@ -1730,6 +1795,7 @@
     for (const [key, detail] of nextPayloads.entries()) {
       if (detail.runID === freshRun.id && !validStepIDs.has(detail.step.id)) {
         nextPayloads.delete(key)
+        stepPayloadAccess.delete(key)
         payloadsMutated = true
       }
     }
@@ -1766,6 +1832,7 @@
       }
     }
     for (const key of keysToDelete) {
+      hydrationSignatures.delete(key)
       stepHydrationReads.delete(key)
     }
     let payloadsMutated = false
@@ -1773,6 +1840,7 @@
     for (const [key, detail] of nextPayloads.entries()) {
       if (detail.runID === runID || pairKeyMatchesFirst(key, runID)) {
         nextPayloads.delete(key)
+        stepPayloadAccess.delete(key)
         payloadsMutated = true
       }
     }
@@ -1790,6 +1858,68 @@
     }
   }
 
+  function pruneInactiveHydratedRuns(
+    activeBaseRunID: string | null,
+    activeTargetIDs: readonly string[]
+  ) {
+    const activeRuns = new Set<string>()
+    if (activeBaseRunID) activeRuns.add(activeBaseRunID)
+    for (const targetID of activeTargetIDs) {
+      activeRuns.add(targetID)
+    }
+
+    let stepsMutated = false
+    const nextSteps = new Map(hydratedStepsByRun)
+    for (const runID of nextSteps.keys()) {
+      if (!activeRuns.has(runID)) {
+        nextSteps.delete(runID)
+        stepsMutated = true
+      }
+    }
+    if (stepsMutated) {
+      hydratedStepsByRun = nextSteps
+    }
+
+    const inactiveHydrationKeys: string[] = []
+    for (const key of stepHydrationReads.keys()) {
+      const parsed = parsePairKey(key)
+      if (parsed && !activeRuns.has(parsed.first)) {
+        inactiveHydrationKeys.push(key)
+      }
+    }
+    for (const key of inactiveHydrationKeys) {
+      hydrationSignatures.delete(key)
+      stepHydrationReads.delete(key)
+    }
+
+    let payloadsMutated = false
+    const nextPayloads = new Map(hydratedStepPayloads)
+    for (const [key, detail] of nextPayloads.entries()) {
+      if (!activeRuns.has(detail.runID)) {
+        nextPayloads.delete(key)
+        stepPayloadAccess.delete(key)
+        payloadsMutated = true
+      }
+    }
+    if (payloadsMutated) {
+      hydratedStepPayloads = nextPayloads
+    }
+  }
+
+  function recordHydratedStepPayload(key: string, detail: EvalStepDetail) {
+    const next = new Map(hydratedStepPayloads)
+    next.set(key, detail)
+    stepPayloadAccess.delete(key)
+    stepPayloadAccess.add(key)
+    while (next.size > MAX_HYDRATED_STEP_PAYLOADS) {
+      const oldestKey = stepPayloadAccess.values().next().value
+      if (oldestKey === undefined) break
+      stepPayloadAccess.delete(oldestKey)
+      next.delete(oldestKey)
+    }
+    hydratedStepPayloads = next
+  }
+
   function forceRefreshStepDetail(
     runID: string,
     stepID: string
@@ -1798,16 +1928,18 @@
     return stepPayloadReads.for(key).load(
       signal => telemetryAPI.getEvalStep(runID, stepID, signal),
       detail => {
-        const next = new Map(hydratedStepPayloads)
-        next.set(key, detail)
-        hydratedStepPayloads = next
+        recordHydratedStepPayload(key, detail)
       }
     )
   }
 
   function requestStepDetail(runID: string, stepID: string): Promise<void> {
     const key = encodedPairKey(runID, stepID)
-    if (hydratedStepPayloads.has(key)) return Promise.resolve()
+    if (hydratedStepPayloads.has(key)) {
+      stepPayloadAccess.delete(key)
+      stepPayloadAccess.add(key)
+      return Promise.resolve()
+    }
     return forceRefreshStepDetail(runID, stepID)
   }
 
@@ -1963,12 +2095,14 @@
     for (const prevID of compareTargetIDs) {
       if (!survivingSet.has(prevID)) {
         compareRunReads.delete(prevID)
+        purgeHydratedRun(prevID)
       }
     }
     if (hadTargets && surviving.length === 0) {
-      exitCompareMode()
+      exitCompareWithHistory('replace')
     } else if (surviving.length !== compareTargetIDs.length) {
       compareTargetIDs = surviving
+      navigateToRun(detail.id, 'replace', surviving)
     }
   }
 
@@ -2046,11 +2180,15 @@
   function removeCompareRun(runID: string) {
     const nextTargets = compareTargetIDs.filter(id => id !== runID)
     compareRunReads.delete(runID)
+    purgeHydratedRun(runID)
     if (nextTargets.length === 0) {
-      exitCompareMode()
+      exitCompareWithHistory('push')
       return
     }
     compareTargetIDs = nextTargets
+    if (selectedRunID !== null) {
+      navigateToRun(selectedRunID, 'push', nextTargets)
+    }
   }
 
   function loadCaseDetail(target: CaseDetailTarget): Promise<void> {
@@ -2190,10 +2328,21 @@
   let lastHandledRunID: string | null = null
   let skipNextRunLoadID: string | null = null
 
+  function detailMatchesCurrentPredicate(detail: EvalRunDetail): boolean {
+    const activePredicate = submittedRequest?.predicate ?? null
+    if (!loadedPredicateByRun.has(detail)) {
+      return activePredicate === null
+    }
+    return loadedPredicateByRun.get(detail) === activePredicate
+  }
+
   $effect.pre(() => {
     const runID = selectedRunID
+    const urlTargets = routeCompareTargetIDs
     untrack(() => {
-      if (runID !== lastHandledRunID) {
+      const prevDisplayed = displayedRun
+      const runChanged = runID !== lastHandledRunID
+      if (runChanged) {
         lastHandledRunID = runID
         cancelStepHydrations()
         stepPayloadReads.clear()
@@ -2209,10 +2358,91 @@
         displayedBubbleStep = null
         activePayloadReadKey = null
       }
+
+      if (runID !== null && urlTargets.length > 0) {
+        const hadCompareActive = compareMode
+        if (
+          runChanged &&
+          prevDisplayed &&
+          urlTargets.includes(prevDisplayed.id) &&
+          !compareRunReads.get(prevDisplayed.id)?.data
+        ) {
+          compareRunReads.for(prevDisplayed.id).seed(prevDisplayed)
+        }
+
+        let promotedFromCompare: EvalRunDetail | null = null
+        if (runChanged && skipNextRunLoadID !== runID) {
+          const candidate = compareRunReads.get(runID)?.data
+          if (candidate && detailMatchesCurrentPredicate(candidate)) {
+            promotedFromCompare = candidate
+          }
+        }
+
+        if (!hadCompareActive) {
+          selectedCompareRowID = null
+        }
+        compareMode = true
+        const targetSet = new Set(urlTargets)
+        for (const existingID of compareTargetIDs) {
+          if (!targetSet.has(existingID)) {
+            compareRunReads.delete(existingID)
+          }
+        }
+        compareRunReads.delete(runID)
+        if (!sameStringList(compareTargetIDs, urlTargets)) {
+          compareTargetIDs = [...urlTargets]
+          selectedCompareRowID = null
+        }
+
+        if (promotedFromCompare) {
+          displayedRun = promotedFromCompare
+          runDetailRead.seed(promotedFromCompare)
+          skipNextRunLoadID = runID
+        } else if (
+          runChanged &&
+          skipNextRunLoadID !== runID &&
+          displayedRun &&
+          displayedRun.id !== runID
+        ) {
+          displayedRun = null
+          runDetailRead.clear()
+        }
+
+        for (const targetID of urlTargets) {
+          const existing = compareRunReads.get(targetID)
+          if (!existing?.data && !existing?.pending) {
+            void loadCompareTargetRun(targetID)
+          }
+        }
+      } else {
+        if (compareMode) {
+          exitCompareWithHistory(false)
+        }
+        if (
+          runChanged &&
+          skipNextRunLoadID !== runID &&
+          displayedRun &&
+          displayedRun.id !== runID
+        ) {
+          displayedRun = null
+          runDetailRead.clear()
+        }
+      }
+
+      pruneInactiveHydratedRuns(
+        runID,
+        runID !== null && urlTargets.length > 0 ? urlTargets : []
+      )
+
       if (runID !== null) {
         if (skipNextRunLoadID === runID) {
           skipNextRunLoadID = null
-        } else {
+        } else if (
+          runChanged ||
+          (displayedRun?.id !== runID &&
+            !runDetailRead.pending &&
+            !runDetailRead.error)
+        ) {
           void loadSelectedRun(runID)
         }
       } else {
@@ -2221,9 +2451,6 @@
         runDetailRead.clearError()
         displayedRun = null
         selectedTreeRowID = null
-        if (compareMode) {
-          exitCompareMode()
-        }
       }
     })
   })
@@ -2752,7 +2979,7 @@
     if (next !== null) draftDrawerQuery = next
   }
 
-  function exitCompareMode() {
+  function exitCompareWithHistory(syncUrl: false | 'push' | 'replace') {
     cancelStepHydrations()
     stepPayloadReads.clear()
     activeStepJump = null
@@ -2767,6 +2994,14 @@
     compareTargetIDs = []
     selectedCompareRowID = null
     compareRunReads.clear()
+    pruneInactiveHydratedRuns(selectedRunID, [])
+    if (syncUrl !== false && selectedRunID !== null) {
+      navigateToRun(selectedRunID, syncUrl, null)
+    }
+  }
+
+  function exitCompareMode() {
+    exitCompareWithHistory('push')
   }
 
   function toggleOverviewSection() {
@@ -2815,7 +3050,7 @@
     compareRunReads.clear()
     compareTargetIDs = [...cappedTargets]
     compareMode = true
-    navigateToRun(baseRunID, 'push')
+    navigateToRun(baseRunID, 'push', cappedTargets)
     if (displayedRun?.id === baseRunID) {
       pruneCompareTargetsForBase(displayedRun)
     }
@@ -2838,7 +3073,11 @@
     if (result.kind === 'none') return
     if (result.kind === 'add-targets') {
       actionError = null
-      compareTargetIDs = [...compareTargetIDs, ...result.addedRunIDs]
+      const nextTargets = [...compareTargetIDs, ...result.addedRunIDs]
+      compareTargetIDs = nextTargets
+      if (selectedRunID !== null) {
+        navigateToRun(selectedRunID, 'push', nextTargets)
+      }
       for (const targetID of result.addedRunIDs) {
         void loadCompareTargetRun(targetID)
       }
@@ -2866,8 +3105,11 @@
       displayedRun = promotedDetail
       runDetailRead.seed(promotedDetail)
       skipNextRunLoadID = nextBaseID
+    } else {
+      displayedRun = null
+      runDetailRead.clear()
     }
-    navigateToRun(nextBaseID, 'push')
+    navigateToRun(nextBaseID, 'push', swapped.targetRunIDs)
   }
 
   function toggleCompareRun(runID: string) {
@@ -2889,15 +3131,21 @@
         const promotedDetail = isCurrentlyBase
           ? (compareRunReads.get(nextBaseID)?.data ?? null)
           : null
-        exitCompareMode()
         if (isCurrentlyBase) {
+          exitCompareWithHistory(false)
           selectedTreeRowID = null
           if (promotedDetail) {
             displayedRun = promotedDetail
             runDetailRead.seed(promotedDetail)
             skipNextRunLoadID = nextBaseID
+          } else {
+            displayedRun = null
+            runDetailRead.clear()
           }
-          navigateToRun(nextBaseID, 'push')
+          purgeHydratedRun(prevBaseID)
+          navigateToRun(nextBaseID, 'push', null)
+        } else {
+          exitCompareWithHistory('push')
         }
         return
       }
@@ -2911,18 +3159,26 @@
           displayedRun = promotedDetail
           runDetailRead.seed(promotedDetail)
           skipNextRunLoadID = unchecked.baseRunID
+        } else {
+          displayedRun = null
+          runDetailRead.clear()
         }
-        navigateToRun(unchecked.baseRunID, 'push')
+        purgeHydratedRun(prevBaseID)
+        navigateToRun(unchecked.baseRunID, 'push', unchecked.targetRunIDs)
         return
       }
       compareTargetIDs = unchecked.targetRunIDs
       compareRunReads.delete(runID)
+      purgeHydratedRun(runID)
+      navigateToRun(prevBaseID, 'push', unchecked.targetRunIDs)
       return
     }
 
     if (!comparableSet.has(runID)) return
     if (1 + compareTargetIDs.length >= MAX_COMPARE_RUNS) return
-    compareTargetIDs = [...compareTargetIDs, runID]
+    const nextTargets = [...compareTargetIDs, runID]
+    compareTargetIDs = nextTargets
+    navigateToRun(prevBaseID, 'push', nextTargets)
     void loadCompareTargetRun(runID)
   }
 
@@ -2966,10 +3222,10 @@
       cancelStepHydrations()
       purgeHydratedRun(runID)
       if (compareMode) {
-        exitCompareMode()
+        exitCompareWithHistory(false)
       }
       runDetailRead.clear()
-      navigateToRun(fallbackRun ? fallbackRun.id : null, 'replace')
+      navigateToRun(fallbackRun ? fallbackRun.id : null, 'replace', null)
       await loadRuns()
     } catch (err) {
       actionError =
@@ -3089,31 +3345,50 @@
 {/snippet}
 
 {#snippet evalOverviewSummary()}
-  <dl class="eval-overview-summary" aria-label="Dataset summary">
-    {#each overviewSummaryRows as row (row.key)}
-      <div class="eval-overview-summary__row">
-        <dt class="eval-overview-summary__key">
-          <span>{row.label}</span>
-          {#if row.helpText}
-            <button
-              type="button"
-              class="eval-overview-summary__help"
-              aria-label={`Explain ${row.label}`}
-              use:floatingTooltip={row.helpText}
-            >
-              <HugeiconsIcon
-                icon={HelpCircleIcon}
-                size={12}
-                strokeWidth={1.6}
-                aria-hidden="true"
-              />
-            </button>
-          {/if}
-        </dt>
-        <dd class="eval-overview-summary__value">{row.value}</dd>
+  <div class="eval-overview-summary__wrap">
+    {#if overviewRead.error}
+      <div
+        class="eval-overview-summary__error flex items-center justify-between gap-2 text-xs text-error"
+        role="alert"
+      >
+        <span class="min-w-0">{overviewRead.error}</span>
+        <button
+          type="button"
+          class="btn btn-ghost btn-xs shrink-0 font-normal"
+          onclick={() => void loadOverviewData()}
+        >
+          Retry
+        </button>
       </div>
-    {/each}
-  </dl>
+    {/if}
+    {#if overviewSummaryRows.length > 0}
+      <dl class="eval-overview-summary" aria-label="Dataset summary">
+        {#each overviewSummaryRows as row (row.key)}
+          <div class="eval-overview-summary__row">
+            <dt class="eval-overview-summary__key">
+              <span>{row.label}</span>
+              {#if row.helpText}
+                <button
+                  type="button"
+                  class="eval-overview-summary__help"
+                  aria-label={`Explain ${row.label}`}
+                  use:floatingTooltip={row.helpText}
+                >
+                  <HugeiconsIcon
+                    icon={HelpCircleIcon}
+                    size={12}
+                    strokeWidth={1.6}
+                    aria-hidden="true"
+                  />
+                </button>
+              {/if}
+            </dt>
+            <dd class="eval-overview-summary__value">{row.value}</dd>
+          </div>
+        {/each}
+      </dl>
+    {/if}
+  </div>
 {/snippet}
 
 {#snippet evalDrawerTitleAction()}
@@ -3144,7 +3419,9 @@
       activeRunID={selectedRunID}
       comparedRunIDs={paretoComparedRunIDs}
       {hoveredRunID}
-      legend={overviewSummaryRows.length > 0 ? evalOverviewSummary : undefined}
+      legend={overviewSummaryRows.length > 0 || Boolean(overviewRead.error)
+        ? evalOverviewSummary
+        : undefined}
       onChangeYMetric={next => (paretoYMetric = next)}
       onChangeXMetric={next => (paretoXMetricOverride = next)}
       onChangeXScaleMode={next => {
@@ -3676,6 +3953,7 @@
       {compareMode}
       isBase={compareMode && displayedRun?.id === run.id}
       canUncheckBase={compareTargetIDs.length > 0}
+      canSetBase={Boolean(compareRunReads.get(run.id)?.data)}
       comparable={!compareMode ||
         displayedRun === null ||
         comparableSet.has(run.id)}
@@ -3914,6 +4192,10 @@
 
   .eval-overview-summary {
     @apply m-0 flex flex-col gap-1.5;
+  }
+
+  .eval-overview-summary__wrap {
+    @apply flex flex-col gap-1.5;
   }
 
   .eval-overview-summary__row {

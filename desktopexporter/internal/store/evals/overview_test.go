@@ -569,3 +569,187 @@ func TestDatasetCaseOutcomes75RunsCrossRunGrouping(t *testing.T) {
 		return nil
 	}))
 }
+
+func TestDatasetOverviewMixedCurrenciesAndUnrunMeanToolCalls(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	st, err := store.NewStore(ctx, "", zap.NewNop())
+	require.NoError(t, err)
+	defer st.Close()
+
+	// Run 1 (USD): shared-task (2 tool calls) + usd-only-task (1 tool call).
+	_, err = evals.IngestExperiment(ctx, st, evals.ExperimentBatch{
+		Evaluation:        "currency-bench",
+		Name:              "usd-run",
+		Source:            "harbor",
+		SourceEvalID:      ptr("usd-run"),
+		Model:             ptr("model-usd"),
+		ObservedTimestamp: 1_700_000_100_000_000_000,
+		Cost:              ptr(1.20),
+		CostCurrency:      ptr("USD"),
+		Results: []evals.ResultInput{
+			{
+				Case:         evals.CaseInput{SourceCaseID: ptr("shared-task"), Ordinal: ptr(uint64(0)), Name: ptr("Shared Task")},
+				Status:       ptr("failed"),
+				Cost:         ptr(0.40),
+				CostCurrency: ptr("USD"),
+				Grades:       []evals.GradeInput{{Name: ptr("reward"), Passed: ptr(false), Score: ptr(0.0)}},
+				Steps: []evals.StepInput{
+					{Kind: ptr("tool"), Name: ptr("tool_a"), Ordinal: ptr(uint64(0))},
+					{Kind: ptr("tool"), Name: ptr("tool_b"), Ordinal: ptr(uint64(1))},
+				},
+			},
+			{
+				Case:         evals.CaseInput{SourceCaseID: ptr("usd-only-task"), Ordinal: ptr(uint64(1)), Name: ptr("USD Only Task")},
+				Status:       ptr("passed"),
+				Cost:         ptr(0.80),
+				CostCurrency: ptr("USD"),
+				Grades:       []evals.GradeInput{{Name: ptr("reward"), Passed: ptr(true), Score: ptr(1.0)}},
+				Steps: []evals.StepInput{
+					{Kind: ptr("tool"), Name: ptr("tool_c"), Ordinal: ptr(uint64(0))},
+				},
+			},
+		},
+	}, nil)
+	require.NoError(t, err)
+
+	// Run 2 (EUR): shared-task (0 tool calls) + unrun planned usd-only-task + unrun-only-task.
+	_, err = evals.IngestExperiment(ctx, st, evals.ExperimentBatch{
+		Evaluation:        "currency-bench",
+		Name:              "eur-run",
+		Source:            "harbor",
+		SourceEvalID:      ptr("eur-run"),
+		Model:             ptr("model-eur"),
+		ObservedTimestamp: 1_700_000_200_000_000_000,
+		Cost:              ptr(0.90),
+		CostCurrency:      ptr("EUR"),
+		Cases: []evals.CaseInput{
+			{SourceCaseID: ptr("usd-only-task"), Ordinal: ptr(uint64(1)), Name: ptr("USD Only Task")},
+			{SourceCaseID: ptr("unrun-only-task"), Ordinal: ptr(uint64(2)), Name: ptr("Unrun Only Task")},
+		},
+		Results: []evals.ResultInput{
+			{
+				Case:         evals.CaseInput{SourceCaseID: ptr("shared-task"), Ordinal: ptr(uint64(0)), Name: ptr("Shared Task")},
+				Status:       ptr("passed"),
+				Cost:         ptr(0.90),
+				CostCurrency: ptr("EUR"),
+				Grades:       []evals.GradeInput{{Name: ptr("reward"), Passed: ptr(true), Score: ptr(1.0)}},
+			},
+		},
+	}, nil)
+	require.NoError(t, err)
+
+	require.NoError(t, st.WithDBRead(func(db *sql.DB) error {
+		raw, gErr := evals.GetDatasetOverviewJSON(ctx, db, evals.DatasetOverviewOptions{
+			Datasets: []string{"currency-bench"},
+		})
+		require.NoError(t, gErr)
+		var doc struct {
+			Summary struct {
+				RunCount      int64    `json:"runCount"`
+				MedianRunCost *float64 `json:"medianRunCost"`
+				CostCurrency  *string  `json:"costCurrency"`
+			} `json:"summary"`
+			Cases []struct {
+				CanonicalCaseKey string   `json:"canonicalCaseKey"`
+				RunCount         int64    `json:"runCount"`
+				MeanCost         *float64 `json:"meanCost"`
+				CostCurrency     *string  `json:"costCurrency"`
+				MeanToolCalls    *float64 `json:"meanToolCalls"`
+			} `json:"cases"`
+		}
+		require.NoError(t, json.Unmarshal(raw, &doc))
+		assert.Equal(t, int64(2), doc.Summary.RunCount)
+		assert.Nil(t, doc.Summary.MedianRunCost)
+		assert.Nil(t, doc.Summary.CostCurrency)
+
+		byKey := make(map[string]int, len(doc.Cases))
+		for i, c := range doc.Cases {
+			byKey[c.CanonicalCaseKey] = i
+		}
+		require.Contains(t, byKey, "shared-task")
+		require.Contains(t, byKey, "usd-only-task")
+		require.Contains(t, byKey, "unrun-only-task")
+
+		// shared-task mixes USD and EUR -> meanCost and costCurrency are both suppressed.
+		shared := doc.Cases[byKey["shared-task"]]
+		assert.Equal(t, int64(2), shared.RunCount)
+		assert.Nil(t, shared.MeanCost)
+		assert.Nil(t, shared.CostCurrency)
+		require.NotNil(t, shared.MeanToolCalls)
+		assert.InDelta(t, 1.0, *shared.MeanToolCalls, 1e-6)
+
+		// usd-only-task has one run with USD cost + 1 tool call and one unrun planned run -> unrun run is excluded from meanToolCalls.
+		usdOnly := doc.Cases[byKey["usd-only-task"]]
+		assert.Equal(t, int64(2), usdOnly.RunCount)
+		require.NotNil(t, usdOnly.MeanCost)
+		assert.InDelta(t, 0.80, *usdOnly.MeanCost, 1e-6)
+		require.NotNil(t, usdOnly.CostCurrency)
+		assert.Equal(t, "USD", *usdOnly.CostCurrency)
+		require.NotNil(t, usdOnly.MeanToolCalls)
+		assert.InDelta(t, 1.0, *usdOnly.MeanToolCalls, 1e-6)
+
+		// unrun-only-task has trial_count == 0 -> meanToolCalls is null.
+		unrunOnly := doc.Cases[byKey["unrun-only-task"]]
+		assert.Equal(t, int64(1), unrunOnly.RunCount)
+		assert.Nil(t, unrunOnly.MeanToolCalls)
+
+		// Arrow parity: summary medianRunCost & costCurrency and shared-task meanCost & costCurrency are null.
+		arrowRes, aErr := evals.GetDatasetOverviewArrow(ctx, db, evals.DatasetOverviewOptions{
+			Datasets: []string{"currency-bench"},
+		})
+		require.NoError(t, aErr)
+		defer arrowRes.Close()
+		rec := readArrowSingleBatch(t, arrowRes)
+		summaryCol := rec.Column(rec.Schema().FieldIndices("summary")[0]).(*array.Struct)
+		summaryType := summaryCol.DataType().(*arrow.StructType)
+		assert.True(t, summaryCol.Field(summaryType.FieldIndices("medianRunCost")[0]).IsNull(0))
+		assert.True(t, summaryCol.Field(summaryType.FieldIndices("costCurrency")[0]).IsNull(0))
+
+		casesStruct := rec.Column(rec.Schema().FieldIndices("cases")[0]).(*array.List).ListValues().(*array.Struct)
+		casesType := casesStruct.DataType().(*arrow.StructType)
+		keyCol := casesStruct.Field(casesType.FieldIndices("canonicalCaseKey")[0]).(*array.String)
+		meanCostCol := casesStruct.Field(casesType.FieldIndices("meanCost")[0]).(*array.Float64)
+		caseCurrCol := casesStruct.Field(casesType.FieldIndices("costCurrency")[0]).(*array.String)
+		meanToolsCol := casesStruct.Field(casesType.FieldIndices("meanToolCalls")[0]).(*array.Float64)
+		for i := 0; i < casesStruct.Len(); i++ {
+			switch keyCol.Value(i) {
+			case "shared-task":
+				assert.True(t, meanCostCol.IsNull(i))
+				assert.True(t, caseCurrCol.IsNull(i))
+			case "usd-only-task":
+				assert.False(t, meanCostCol.IsNull(i))
+				assert.InDelta(t, 0.80, meanCostCol.Value(i), 1e-6)
+				assert.Equal(t, "USD", caseCurrCol.Value(i))
+				assert.False(t, meanToolsCol.IsNull(i))
+				assert.InDelta(t, 1.0, meanToolsCol.Value(i), 1e-6)
+			case "unrun-only-task":
+				assert.True(t, meanToolsCol.IsNull(i))
+			}
+		}
+
+		// Filtering to the USD run restores summary medianRunCost and costCurrency.
+		usdRaw, uErr := evals.GetDatasetOverviewJSON(ctx, db, evals.DatasetOverviewOptions{
+			Datasets: []string{"currency-bench"},
+			Criteria: map[string]any{
+				"type":  "text",
+				"query": map[string]any{"fieldOperator": "CONTAINS", "value": "model-usd"},
+			},
+		})
+		require.NoError(t, uErr)
+		var usdDoc struct {
+			Summary struct {
+				RunCount      int64    `json:"runCount"`
+				MedianRunCost *float64 `json:"medianRunCost"`
+				CostCurrency  *string  `json:"costCurrency"`
+			} `json:"summary"`
+		}
+		require.NoError(t, json.Unmarshal(usdRaw, &usdDoc))
+		assert.Equal(t, int64(1), usdDoc.Summary.RunCount)
+		require.NotNil(t, usdDoc.Summary.MedianRunCost)
+		assert.InDelta(t, 1.20, *usdDoc.Summary.MedianRunCost, 1e-6)
+		require.NotNil(t, usdDoc.Summary.CostCurrency)
+		assert.Equal(t, "USD", *usdDoc.Summary.CostCurrency)
+		return nil
+	}))
+}

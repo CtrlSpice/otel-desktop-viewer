@@ -831,3 +831,62 @@ func TestScalarStepQueriesUseEvalStepRowsWithoutPayloadJoin(t *testing.T) {
 	require.NoError(t, err)
 	require.Contains(t, cte, "eval_steps st")
 }
+
+func TestDistributeExperimentGradeANDRespectsComboBoundAndIsolatesBranches(t *testing.T) {
+	t.Parallel()
+	gradeCond := func(val string) search.QueryNode {
+		return search.QueryNode{Type: "condition", Query: &search.Query{
+			Field:         &search.FieldDefinition{Name: "grade.name", SearchScope: "field", Type: "string"},
+			FieldOperator: "=",
+			Value:         val,
+		}}
+	}
+	runCond := func(val string) search.QueryNode {
+		return search.QueryNode{Type: "condition", Query: &search.Query{
+			Field:         &search.FieldDefinition{Name: "name", SearchScope: "field", Type: "string"},
+			FieldOperator: "=",
+			Value:         val,
+		}}
+	}
+
+	// Within maxCombos=8: 2x2=4 branches, each independently cloned with fixed children.
+	within := &search.QueryNode{
+		Type: "group",
+		Group: &search.QueryGroup{
+			LogicalOperator: "AND",
+			Children: []search.QueryNode{
+				runCond("fixed-run"),
+				{Type: "group", Group: &search.QueryGroup{LogicalOperator: "OR", Children: []search.QueryNode{gradeCond("a"), runCond("b")}}},
+				{Type: "group", Group: &search.QueryGroup{LogicalOperator: "OR", Children: []search.QueryNode{gradeCond("c"), runCond("d")}}},
+			},
+		},
+	}
+	expanded := distributeExperimentGradeAND(within)
+	require.NotSame(t, within, expanded)
+	require.Equal(t, "OR", expanded.Group.LogicalOperator)
+	require.Len(t, expanded.Group.Children, 4)
+	seen := make(map[string]bool, 4)
+	for _, br := range expanded.Group.Children {
+		require.Equal(t, "AND", br.Group.LogicalOperator)
+		require.Len(t, br.Group.Children, 3)
+		key := br.Group.Children[0].Query.Value + "|" + br.Group.Children[1].Query.Value + "|" + br.Group.Children[2].Query.Value
+		seen[key] = true
+	}
+	require.True(t, seen["fixed-run|a|c"])
+	require.True(t, seen["fixed-run|a|d"])
+	require.True(t, seen["fixed-run|b|c"])
+	require.True(t, seen["fixed-run|b|d"])
+
+	// Exceeding maxCombos=8: 3x3=9 leaves the input node unexpanded.
+	over := &search.QueryNode{
+		Type: "group",
+		Group: &search.QueryGroup{
+			LogicalOperator: "AND",
+			Children: []search.QueryNode{
+				{Type: "group", Group: &search.QueryGroup{LogicalOperator: "OR", Children: []search.QueryNode{gradeCond("a"), runCond("b"), runCond("c")}}},
+				{Type: "group", Group: &search.QueryGroup{LogicalOperator: "OR", Children: []search.QueryNode{gradeCond("d"), runCond("e"), runCond("f")}}},
+			},
+		},
+	}
+	require.Same(t, over, distributeExperimentGradeAND(over))
+}

@@ -961,16 +961,16 @@
     {#snippet titleAction()}
       {#if onExitCompare}
         {@const totalRunCount = 1 + targetRuns.length}
+        {@const runCountLabel =
+          totalRunCount === 1 ? '1 run' : `${totalRunCount} runs`}
         <button
           type="button"
           class="eval-compare-tree__exit-pill"
-          aria-label="Exit compare mode"
+          aria-label={`Exit compare mode, ${runCountLabel}`}
           use:floatingTooltip={'Clear comparison'}
           onclick={onExitCompare}
         >
-          <span class="tabular-nums">
-            {totalRunCount === 1 ? '1 run' : `${totalRunCount} runs`}
-          </span>
+          <span class="tabular-nums">{runCountLabel}</span>
           <HugeiconsIcon
             icon={Cancel01Icon}
             size={12}
@@ -1775,10 +1775,8 @@
       var(--color-base-content) 8%,
       transparent
     );
-    color: var(--color-subtle);
+    color: var(--color-base-content);
   }
-
-  .eval-compare-tree__exit-pill:hover,
   .eval-compare-tree__exit-pill:focus-visible {
     background-color: var(--color-highlight-med);
     color: var(--color-base-content);

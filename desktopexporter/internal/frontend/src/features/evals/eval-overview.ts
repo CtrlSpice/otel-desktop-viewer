@@ -853,6 +853,120 @@ export function formatOverviewSummaryCost(
   return rounded
 }
 
+/** Computes overview summary totals directly from client-filtered run summaries. */
+export function summarizeFilteredOverviewRuns(
+  runs: readonly EvalRunSummary[]
+): EvalOverviewSummary {
+  let runCount = 0
+  const models = new Set<string>()
+  let distinctCaseCount = 0
+  let totalResultCount = 0
+  let partialRepeatRunCount = 0
+  let ungradedResultCount = 0
+  let errorResultCount = 0
+  let storedCostRunCount = 0
+  let computedCostRunCount = 0
+  let storedDurationRunCount = 0
+  let computedDurationRunCount = 0
+  let passAt1Sum = 0
+  let passAt1Count = 0
+  let passPowKSum = 0
+  let passPowKCount = 0
+  let passAtKSum = 0
+  let passAtKCount = 0
+  const costs: number[] = []
+  const costCurrencies = new Set<string>()
+  const durations: bigint[] = []
+
+  for (const run of runs) {
+    runCount += 1
+    const trimmedModel = run.model?.trim()
+    if (trimmedModel) models.add(trimmedModel)
+    if (run.caseCount > distinctCaseCount) distinctCaseCount = run.caseCount
+    totalResultCount += run.resultCount
+    if (run.repeatScope === 'partial') partialRepeatRunCount += 1
+    ungradedResultCount += run.ungradedResultCount ?? 0
+    errorResultCount += run.errorResultCount ?? 0
+    if (run.costSource === 'stored') storedCostRunCount += 1
+    else if (run.costSource === 'computed') computedCostRunCount += 1
+    if (run.durationSource === 'stored') storedDurationRunCount += 1
+    else if (run.durationSource === 'computed') computedDurationRunCount += 1
+
+    if (run.hasPassRule) {
+      const passAt1 = runYMetricValue(run, 'passAt1')
+      if (passAt1 !== null) {
+        passAt1Sum += passAt1
+        passAt1Count += 1
+      }
+      const passPowK = runYMetricValue(run, 'passPowK')
+      if (passPowK !== null) {
+        passPowKSum += passPowK
+        passPowKCount += 1
+      }
+      const passAtK = runYMetricValue(run, 'passAtK')
+      if (passAtK !== null) {
+        passAtKSum += passAtK
+        passAtKCount += 1
+      }
+    }
+
+    if (run.cost !== null && Number.isFinite(run.cost)) {
+      costs.push(run.cost)
+      const trimmedCurrency = run.costCurrency?.trim()
+      if (trimmedCurrency) costCurrencies.add(trimmedCurrency)
+    }
+    if (run.duration !== null) {
+      durations.push(run.duration)
+    }
+  }
+
+  let medianRunCost: number | null = null
+  let costCurrency: string | null = null
+  if (costs.length > 0 && costCurrencies.size <= 1) {
+    costs.sort((a, b) => a - b)
+    const mid = Math.floor(costs.length / 2)
+    medianRunCost =
+      costs.length % 2 === 1 ? costs[mid]! : (costs[mid - 1]! + costs[mid]!) / 2
+    if (costCurrencies.size === 1) {
+      const [onlyCurrency] = costCurrencies
+      costCurrency = onlyCurrency ?? null
+    }
+  }
+
+  let medianRunDuration: bigint | null = null
+  if (durations.length > 0) {
+    durations.sort((a, b) => (a < b ? -1 : a > b ? 1 : 0))
+    const mid = Math.floor(durations.length / 2)
+    if (durations.length % 2 === 1) {
+      medianRunDuration = durations[mid]!
+    } else {
+      const sum = durations[mid - 1]! + durations[mid]!
+      medianRunDuration =
+        sum % 2n === 0n ? sum / 2n : (sum + (sum >= 0n ? 1n : -1n)) / 2n
+    }
+  }
+
+  return {
+    runCount,
+    modelCount: models.size,
+    distinctCaseCount,
+    totalResultCount,
+    partialRepeatRunCount,
+    ungradedResultCount,
+    errorResultCount,
+    storedCostRunCount,
+    computedCostRunCount,
+    storedDurationRunCount,
+    computedDurationRunCount,
+    meanPassAt1: passAt1Count > 0 ? passAt1Sum / passAt1Count : null,
+    meanPassPowK: passPowKCount > 0 ? passPowKSum / passPowKCount : null,
+    meanPassAtK: passAtKCount > 0 ? passAtKSum / passAtKCount : null,
+    medianRunCost,
+    costCurrency,
+    medianRunDuration,
+  }
+}
+
 /** Formats compact hero-first summary stat tiles strictly from stored overview totals. */
 export function buildEvalOverviewSummaryRows(
   summary: EvalOverviewSummary,

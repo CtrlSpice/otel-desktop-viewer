@@ -241,12 +241,17 @@ func TestEvalsAndEvalCLIValidationErrors(t *testing.T) {
 		{"evals", "overview", "--sort", "passPowK:sideways"},
 		{"evals", "overview", "--case", "oom-task", "--min-runs", "2"},
 		{"evals", "overview", "--case", "oom-task", "--sort", "passPowK:asc"},
+		{"evals", "overview", "--case", ""},
+		{"evals", "overview", "--case", "   "},
 		{"evals", "overview", "--all-time", "--since", "1h"},
 		{"eval"},
 		{"eval", "--all"},
 		{"eval", "--delete"},
+		{"eval", "--delete", "018f0000-0000-7000-8000-000000000001", "not-a-uuid"},
 		{"eval", "--delete", "--all", "018f0000-0000-7000-8000-000000000001"},
 		{"eval", "--delete", "--case", "c1", "018f0000-0000-7000-8000-000000000001"},
+		{"eval", "018f0000-0000-7000-8000-000000000001", "--case", ""},
+		{"eval", "018f0000-0000-7000-8000-000000000001", "--case", "   "},
 		{"eval", "--case", "c1", "--step", "018f0000-0000-7000-8000-000000000001", "018f0000-0000-7000-8000-000000000002"},
 		{"eval", "--step", "018f0000-0000-7000-8000-000000000001", "018f0000-0000-7000-8000-000000000002", "018f0000-0000-7000-8000-000000000003"},
 		{"eval", "not-a-uuid"},
@@ -257,6 +262,26 @@ func TestEvalsAndEvalCLIValidationErrors(t *testing.T) {
 		require.Error(t, err, "args=%v", args)
 		assert.False(t, strings.Contains(err.Error(), "unexpected HTTP"), "args=%v err=%v", args, err)
 	}
+}
+
+func TestEvalDeleteValidatesAllRunIDsBeforeSendingRPC(t *testing.T) {
+	t.Parallel()
+	rpcCalls := 0
+	client := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		rpcCalls++
+		t.Fatalf("unexpected HTTP request to %s", r.URL)
+		return nil, nil
+	})}
+
+	_, _, err := execCLI(
+		t,
+		cliOptions{client: client},
+		"eval", "--delete",
+		"018f0000-0000-7000-8000-000000000001",
+		"not-a-uuid",
+	)
+	require.Error(t, err)
+	assert.Zero(t, rpcCalls, "invalid second run ID must abort before sending any deleteEvalRun RPC")
 }
 
 func TestEvalCLIComparesHarborRunsWithDistinctCaseUUIDsAndTimestampNames(t *testing.T) {

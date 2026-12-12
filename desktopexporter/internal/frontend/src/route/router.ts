@@ -225,7 +225,10 @@ export function mergeItemQuery(
   query: RouteQuery,
   itemQuery?: ItemQueryPatch
 ): RouteQuery {
-  let next = withoutParams(query, SIGNAL_ITEM_QUERY_PARAMS)
+  let next = withoutParams(query, [
+    ...SIGNAL_ITEM_QUERY_PARAMS,
+    ...EVAL_ITEM_QUERY_PARAMS,
+  ])
   if (itemQuery) next = withQueryPatch(next, itemQuery)
   return next
 }

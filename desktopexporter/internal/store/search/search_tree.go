@@ -103,16 +103,17 @@ const (
 type ResolvedExpression struct {
 	// ConditionSQL is a complete server-compiled predicate, including its bound
 	// operands. Catalogue mappers use it to reference precomputed owner hits.
-	ConditionSQL  string
-	SQL           string
-	NullSQL       string
-	NotNullSQL    string
-	OperandMode   OperandMode
-	AttributeKind string
-	ValueSQL      string
-	PresentSQL    string
-	Correlation   string
-	MissingIsNull bool
+	ConditionSQL      string
+	SQL               string
+	PredicateTemplate string
+	NullSQL           string
+	NotNullSQL        string
+	OperandMode       OperandMode
+	AttributeKind     string
+	ValueSQL          string
+	PresentSQL        string
+	Correlation       string
+	MissingIsNull     bool
 }
 
 func Text(expr string) ResolvedExpression {
@@ -366,6 +367,17 @@ func applyConditionTemplate(expression, operatorString string) string {
 	return expression + " " + operatorString
 }
 
+func applyPredicateTemplate(template, predicate string) string {
+	if template == "" {
+		return predicate
+	}
+	const predToken = "{PRED}"
+	if strings.Contains(template, predToken) {
+		return strings.ReplaceAll(template, predToken, predicate)
+	}
+	return template
+}
+
 func normalizeScalarOperand(mode OperandMode, operator, value string) (any, error) {
 	switch mode {
 	case WireIDOperand:
@@ -524,7 +536,7 @@ func BuildOperatorCondition(resolved ResolvedExpression, query *Query, params *[
 		if operator == "IS NOT NULL" && resolved.NotNullSQL != "" {
 			return resolved.NotNullSQL, nil
 		}
-		return applyConditionTemplate(expression, strings.ToLower(operator)), nil
+		return applyPredicateTemplate(resolved.PredicateTemplate, applyConditionTemplate(expression, strings.ToLower(operator))), nil
 	}
 
 	paramName := fmt.Sprintf("value_%d", len(*params))
@@ -533,7 +545,7 @@ func BuildOperatorCondition(resolved ResolvedExpression, query *Query, params *[
 		if err != nil {
 			return "", err
 		}
-		return applyConditionTemplate(expression, operatorString), nil
+		return applyPredicateTemplate(resolved.PredicateTemplate, applyConditionTemplate(expression, operatorString)), nil
 	}
 
 	bindValue, err := normalizeScalarOperand(resolved.OperandMode, operator, value)
@@ -565,7 +577,7 @@ func BuildOperatorCondition(resolved ResolvedExpression, query *Query, params *[
 		if operator == "NOT REGEXP" {
 			prefix = "not "
 		}
-		return prefix + "regexp_full_match(" + target + ", " + parameter + ")", nil
+		return applyPredicateTemplate(resolved.PredicateTemplate, prefix+"regexp_full_match("+target+", "+parameter+")"), nil
 	case "LIKE", "NOT LIKE":
 		*params = append(*params, NamedParam{paramName, bindValue})
 		operatorString = strings.ToLower(operator) + " " + parameter
@@ -585,7 +597,7 @@ func BuildOperatorCondition(resolved ResolvedExpression, query *Query, params *[
 		return "", fmt.Errorf("unsupported operator %s: %w", operator, ErrInvalidQuery)
 	}
 
-	return applyConditionTemplate(expression, operatorString), nil
+	return applyPredicateTemplate(resolved.PredicateTemplate, applyConditionTemplate(expression, operatorString)), nil
 }
 
 func normalizeList[T any](values []any, label string, parse func(string) (T, error)) ([]T, error) {

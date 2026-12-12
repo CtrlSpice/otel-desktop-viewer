@@ -299,7 +299,11 @@
     }
   })
 
+  let activePointerDragCleanup: (() => void) | null = null
+
   onDestroy(() => {
+    activePointerDragCleanup?.()
+    activePointerDragCleanup = null
     if (localHoveredRunID !== null) {
       onHoverRunChange?.(null)
     }
@@ -535,7 +539,12 @@
       targetWindow.removeEventListener('pointermove', onWindowPointerMove)
       targetWindow.removeEventListener('pointerup', onWindowPointerUp)
       targetWindow.removeEventListener('pointercancel', onWindowPointerCancel)
+      if (activePointerDragCleanup === cleanup) {
+        activePointerDragCleanup = null
+      }
     }
+    activePointerDragCleanup?.()
+    activePointerDragCleanup = cleanup
 
     const onWindowPointerMove = (moveEvent: PointerEvent) => {
       if (moveEvent.pointerId !== pointerId || brushGestureStarted) {

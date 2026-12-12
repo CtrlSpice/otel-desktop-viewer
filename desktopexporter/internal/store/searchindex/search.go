@@ -2,6 +2,7 @@ package searchindex
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/search"
@@ -1280,6 +1281,7 @@ func distributeExperimentGradeAND(node *search.QueryNode) *search.QueryNode {
 	if node == nil || node.Type != "group" || node.Group == nil || !strings.EqualFold(node.Group.LogicalOperator, "AND") {
 		return node
 	}
+	const maxCombos = 8
 	var fixed []search.QueryNode
 	var mixedORs [][]search.QueryNode
 	hasOtherGrade := false
@@ -1288,7 +1290,7 @@ func distributeExperimentGradeAND(node *search.QueryNode) *search.QueryNode {
 		ch := &node.Group.Children[i]
 		if ch.Type == "group" && ch.Group != nil && strings.EqualFold(ch.Group.LogicalOperator, "OR") &&
 			len(ch.Group.Children) > 0 && hasGradeCondition("experiment", ch) && !isPureGradeNode("experiment", ch) {
-			if combos*len(ch.Group.Children) > 8 {
+			if len(ch.Group.Children) > maxCombos/combos {
 				return node
 			}
 			combos *= len(ch.Group.Children)
@@ -1305,12 +1307,10 @@ func distributeExperimentGradeAND(node *search.QueryNode) *search.QueryNode {
 	}
 	branches := [][]search.QueryNode{fixed}
 	for _, opts := range mixedORs {
-		next := make([][]search.QueryNode, 0, len(branches)*len(opts))
+		var next [][]search.QueryNode
 		for _, br := range branches {
 			for _, opt := range opts {
-				dup := make([]search.QueryNode, 0, len(br)+1)
-				dup = append(dup, br...)
-				dup = append(dup, opt)
+				dup := append(slices.Clone(br), opt)
 				next = append(next, dup)
 			}
 		}

@@ -96,6 +96,18 @@ func evalCompareCaseKey(caseMap map[string]any) string {
 	return cid
 }
 
+func normalizeEvalRunIDs(args []string) ([]string, error) {
+	runIDs := make([]string, len(args))
+	for i, raw := range args {
+		id, err := normalizeEvalUUID(raw, "run ID")
+		if err != nil {
+			return nil, err
+		}
+		runIDs[i] = id
+	}
+	return runIDs, nil
+}
+
 func normalizeEvalUUID(raw, label string) (string, error) {
 	trimmed := strings.TrimSpace(raw)
 	if len(trimmed) != 32 && len(trimmed) != 36 {
@@ -300,6 +312,9 @@ func newEvalsOverviewCommand(client *http.Client, now func() time.Time) *cobra.C
 				return errors.New("--min-runs must be greater than zero")
 			}
 			caseKey := strings.TrimSpace(caseSel)
+			if cmd.Flags().Changed("case") && caseKey == "" {
+				return errors.New("--case cannot be empty")
+			}
 			if caseKey != "" && (cmd.Flags().Changed("min-runs") || strings.TrimSpace(sortFlag) != "") {
 				return errors.New("--case cannot be combined with --min-runs or --sort")
 			}
@@ -517,13 +532,9 @@ func newEvalsErrorsCommand(client *http.Client, now func() time.Time) *cobra.Com
 					cmd.Flags().Changed("anchor") {
 					return errors.New("cannot combine positional run IDs with --dataset, --query, or window flags")
 				}
-				runIDs := make([]string, len(args))
-				for i, raw := range args {
-					id, err := normalizeEvalUUID(raw, "run ID")
-					if err != nil {
-						return err
-					}
-					runIDs[i] = id
+				runIDs, err := normalizeEvalRunIDs(args)
+				if err != nil {
+					return err
 				}
 				return runEvalsErrorsCommand(cmd, client, resolvedEndpoint, runIDs, telemetrySearchOptions{}, resolvedTelemetryWindow{}, nil, nil, options.Limit, false, jsonOutput)
 			}
@@ -672,6 +683,9 @@ func newEvalCommand(client *http.Client) *cobra.Command {
 			if allFlag && !delFlag {
 				return errors.New("--all requires --delete")
 			}
+			if cmd.Flags().Changed("case") && strings.TrimSpace(caseSel) == "" {
+				return errors.New("--case cannot be empty")
+			}
 			if delFlag && (caseSel != "" || stepSel != "") {
 				return errors.New("--delete cannot be combined with --case or --step")
 			}
@@ -694,13 +708,9 @@ func newEvalCommand(client *http.Client) *cobra.Command {
 				return errors.New("accepts at least 1 run ID (or pass --step or --delete --all)")
 			}
 
-			runIDs := make([]string, len(args))
-			for i, raw := range args {
-				id, err := normalizeEvalUUID(raw, "run ID")
-				if err != nil {
-					return err
-				}
-				runIDs[i] = id
+			runIDs, err := normalizeEvalRunIDs(args)
+			if err != nil {
+				return err
 			}
 
 			if caseSel != "" {
@@ -745,16 +755,16 @@ func runEvalDeleteCommand(cmd *cobra.Command, client *http.Client, endpoint stri
 	if len(args) == 0 {
 		return errors.New("--delete requires at least one run ID or --all")
 	}
+	runIDs, err := normalizeEvalRunIDs(args)
+	if err != nil {
+		return err
+	}
 	type deleteOutcome struct {
 		RunID   string `json:"runID"`
 		Deleted bool   `json:"deleted"`
 	}
-	outcomes := make([]deleteOutcome, 0, len(args))
-	for _, arg := range args {
-		runID, err := normalizeEvalUUID(arg, "run ID")
-		if err != nil {
-			return err
-		}
+	outcomes := make([]deleteOutcome, 0, len(runIDs))
+	for _, runID := range runIDs {
 		raw, err := requestViewerRPC(cmd.Context(), client, endpoint, "deleteEvalRun", map[string]any{"runID": runID})
 		if err != nil {
 			return err

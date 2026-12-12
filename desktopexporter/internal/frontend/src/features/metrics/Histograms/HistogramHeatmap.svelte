@@ -1206,6 +1206,7 @@
 
   .heatmap-cell {
     shape-rendering: crispEdges;
+    stroke: none;
   }
 
   .heatmap-cell-hover-frame {

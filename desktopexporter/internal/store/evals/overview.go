@@ -504,7 +504,7 @@ func buildDatasetOverviewPlan(ctx context.Context, db *sql.DB, opts DatasetOverv
 		                then min(crr.single_currency) filter (where crr.total_cost is not null)
 		            else null::varchar end as cost_currency,
 		       round(avg(crr.total_duration::double))::hugeint as mean_duration,
-		       avg(coalesce(sct.tool_call_count, 0)::double) as mean_tool_calls
+		       avg(case when crr.trial_count > 0 then coalesce(sct.tool_call_count, 0)::double else null::double end) as mean_tool_calls
 		from case_run_rollups crr
 		left join step_case_tools sct
 		  on sct.experiment_id = crr.experiment_id and sct.canonical_case_key = crr.canonical_case_key

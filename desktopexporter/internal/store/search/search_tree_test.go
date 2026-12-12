@@ -1153,3 +1153,61 @@ func TestBuildOperatorCondition_NegativeZeroTimestampEqualityAndIN(t *testing.T)
 		assert.ErrorIs(t, err, ErrInvalidQuery, invalid)
 	}
 }
+
+func TestBuildOperatorCondition_PredicateTemplateWithRegexp(t *testing.T) {
+	resolved := ResolvedExpression{
+		SQL:               "sr.service_ref",
+		PredicateTemplate: "s.resource.id in (select sr.resource_id from search_service_resources sr where {PRED})",
+		NullSQL:           "(s.resource.id is null or s.resource.id not in (select sr.resource_id from search_service_resources sr where sr.resource_id is not null))",
+		NotNullSQL:        "s.resource.id in (select sr.resource_id from search_service_resources sr where sr.service_ref is not null)",
+		OperandMode:       TextOperand,
+	}
+
+	for _, tc := range []struct {
+		name     string
+		op       string
+		value    string
+		wantSQL  string
+		wantArgs []NamedParam
+	}{
+		{
+			name:     "equals",
+			op:       "=",
+			value:    "abc",
+			wantSQL:  "s.resource.id in (select sr.resource_id from search_service_resources sr where sr.service_ref = $1)",
+			wantArgs: []NamedParam{{"value_0", "abc"}},
+		},
+		{
+			name:     "REGEXP",
+			op:       "REGEXP",
+			value:    "abc.*",
+			wantSQL:  "s.resource.id in (select sr.resource_id from search_service_resources sr where regexp_full_match(sr.service_ref, $1))",
+			wantArgs: []NamedParam{{"value_0", "abc.*"}},
+		},
+		{
+			name:     "NOT REGEXP",
+			op:       "NOT REGEXP",
+			value:    "abc.*",
+			wantSQL:  "s.resource.id in (select sr.resource_id from search_service_resources sr where not regexp_full_match(sr.service_ref, $1))",
+			wantArgs: []NamedParam{{"value_0", "abc.*"}},
+		},
+		{
+			name:    "IS NULL",
+			op:      "IS NULL",
+			wantSQL: resolved.NullSQL,
+		},
+		{
+			name:    "IS NOT NULL",
+			op:      "IS NOT NULL",
+			wantSQL: resolved.NotNullSQL,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var params []NamedParam
+			gotSQL, err := BuildOperatorCondition(resolved, &Query{FieldOperator: tc.op, Value: tc.value}, &params)
+			require.NoError(t, err)
+			assert.Equal(t, tc.wantSQL, gotSQL)
+			assert.Equal(t, tc.wantArgs, params)
+		})
+	}
+}

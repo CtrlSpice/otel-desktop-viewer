@@ -572,10 +572,11 @@ test('supports keyboard local tagging, note saving, unified live filters, and pa
   expect(singleRunDetailAxe.violations).toEqual([])
 
   // Enter Compare mode and verify shared annotation qualifier and Compare filter popover.
-  await page
-    .locator(`[data-run-id="${candRunID}"]`)
+  const candRunCard = page.locator(`[data-run-id="${candRunID}"]`)
+  await candRunCard.hover()
+  await candRunCard
     .getByRole('checkbox', { name: 'Compare candidate-run' })
-    .click({ force: true })
+    .click()
 
   const compareAnnotations = page.getByRole('table', {
     name: 'Local annotations',
@@ -592,10 +593,6 @@ test('supports keyboard local tagging, note saving, unified live filters, and pa
     outcomesPopover.getByRole('button', { name: 'Local tag bad grader [1]' })
   ).toBeVisible()
 
-  const compareAxe = await new AxeBuilder({ page })
-    .include('#app')
-    .exclude('.eval-run-card__inline-action')
-    .exclude('.eval-compare-tree__exit-pill')
-    .analyze()
+  const compareAxe = await new AxeBuilder({ page }).include('#app').analyze()
   expect(compareAxe.violations).toEqual([])
 })

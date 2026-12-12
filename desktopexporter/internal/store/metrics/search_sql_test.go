@@ -104,4 +104,27 @@ func TestSearchSummariesSQLSingleServiceIdentitySkipsSearchOwners(t *testing.T) 
 	require.NotContains(t, query, "search_scope")
 	require.Contains(t, query, "exists(select 1 from metric_records mr where mr.id=s.id")
 	require.Equal(t, []any{"100", "200", "checkout"}, args)
+
+	for _, op := range []string{"REGEXP", "NOT REGEXP"} {
+		for _, fieldName := range []string{"serviceIdentity", "resource.serviceIdentity"} {
+			criteria["group"].(map[string]any)["children"] = []any{
+				map[string]any{
+					"type": "condition",
+					"query": map[string]any{
+						"field":         map[string]any{"name": fieldName, "searchScope": "field"},
+						"fieldOperator": op,
+						"value":         "abc.*",
+					},
+				},
+			}
+			sqlText, sqlArgs, sErr := searchSummariesSQL(timerange.TimeRange{Start: &start, End: &end}, criteria, search.ResultOptions{})
+			require.NoError(t, sErr)
+			wantMatch := "regexp_full_match(sr.service_ref, $3)"
+			if op == "NOT REGEXP" {
+				wantMatch = "not " + wantMatch
+			}
+			require.Contains(t, sqlText, "mr.resource_id in (select sr.resource_id from search_service_resources sr where "+wantMatch+")")
+			require.Equal(t, []any{"100", "200", "abc.*"}, sqlArgs)
+		}
+	}
 }

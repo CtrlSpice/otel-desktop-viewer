@@ -85,6 +85,9 @@
   let noteDraftDirty = $state(false)
   let localNoteError = $state<string | null>(null)
   let noteInputEl = $state<HTMLTextAreaElement>()
+  let noteCommitInFlight = false
+  let skipNextNoteBlur = false
+  let tagMutationInFlight = false
 
   $effect.pre(() => {
     const incomingNote = note ?? ''
@@ -92,6 +95,7 @@
       syncedTargetKey = targetKey
       noteDraft = incomingNote
       noteDraftDirty = false
+      skipNextNoteBlur = false
       localNoteError = null
       addingTag = false
       tagDraft = ''
@@ -151,6 +155,7 @@
   }
 
   async function submitTagValue(rawValue: string) {
+    if (tagPending || tagMutationInFlight) return
     const parsed = normalizeEvalTagDraft(rawValue)
     if (!parsed.ok) {
       localTagError = parsed.message
@@ -163,12 +168,30 @@
       highlightedSuggestion = -1
       return
     }
+    const startedTargetKey = targetKey
     const priorDraft = tagDraft
     tagDraft = ''
     highlightedSuggestion = -1
-    const ok = await onAddTag?.(target, parsed.tag)
-    if (ok === false) {
-      tagDraft = priorDraft
+    tagMutationInFlight = true
+    try {
+      const ok = await onAddTag?.(target, parsed.tag)
+      if (ok === false && targetKey === startedTargetKey) {
+        tagDraft = priorDraft
+      }
+    } finally {
+      tagMutationInFlight = false
+    }
+  }
+
+  async function removeTagValue(tag: string) {
+    if (tagPending || tagMutationInFlight) return
+    localTagError = null
+    onClearErrors?.(target)
+    tagMutationInFlight = true
+    try {
+      await onRemoveTag?.(target, tag)
+    } finally {
+      tagMutationInFlight = false
     }
   }
 
@@ -207,9 +230,7 @@
     }
     if (event.key === 'Backspace' && tagDraft === '' && tags.length > 0) {
       event.preventDefault()
-      localTagError = null
-      onClearErrors?.(target)
-      void onRemoveTag?.(target, tags[tags.length - 1]!)
+      void removeTagValue(tags[tags.length - 1]!)
     }
   }
 
@@ -228,6 +249,7 @@
   }
 
   async function commitNote() {
+    if (notePending || noteCommitInFlight) return
     const parsed = normalizeEvalNoteDraft(noteDraft)
     if (!parsed.ok) {
       localNoteError = parsed.message
@@ -243,12 +265,20 @@
       return
     }
 
-    const ok = await onSaveNote?.(target, parsed.note)
-    if (ok !== false) {
-      noteDraft = parsed.note
-      noteDraftDirty = false
-    } else {
-      noteDraftDirty = true
+    const startedTargetKey = targetKey
+    noteCommitInFlight = true
+    try {
+      const ok = await onSaveNote?.(target, parsed.note)
+      if (targetKey === startedTargetKey) {
+        if (ok !== false) {
+          noteDraft = parsed.note
+          noteDraftDirty = false
+        } else {
+          noteDraftDirty = true
+        }
+      }
+    } finally {
+      noteCommitInFlight = false
     }
   }
 
@@ -256,6 +286,7 @@
     if (event.key === 'Escape') {
       event.preventDefault()
       event.stopPropagation()
+      skipNextNoteBlur = false
       noteDraft = note ?? ''
       noteDraftDirty = false
       localNoteError = null
@@ -265,8 +296,12 @@
     }
     if (event.key === 'Enter' && !event.shiftKey) {
       event.preventDefault()
+      skipNextNoteBlur = true
       void commitNote()
       noteInputEl?.blur()
+      queueMicrotask(() => {
+        skipNextNoteBlur = false
+      })
     }
   }
 </script>
@@ -294,9 +329,7 @@
                 aria-label={`Remove tag ${tag}`}
                 disabled={tagPending}
                 onclick={() => {
-                  localTagError = null
-                  onClearErrors?.(target)
-                  void onRemoveTag(target, tag)
+                  void removeTagValue(tag)
                 }}
               >
                 <HugeiconsIcon
@@ -418,7 +451,11 @@
           maxlength={MAX_EVAL_NOTE_RUNES}
           value={noteDraft}
           disabled={notePending}
+          onfocus={() => {
+            skipNextNoteBlur = false
+          }}
           oninput={e => {
+            skipNextNoteBlur = false
             noteDraft = e.currentTarget.value
             noteDraftDirty = true
             localNoteError = null
@@ -426,7 +463,13 @@
           }}
           onkeydown={handleNoteKeydown}
           onblur={() => {
-            if (noteDraftDirty) void commitNote()
+            if (skipNextNoteBlur) {
+              skipNextNoteBlur = false
+              return
+            }
+            if (noteDraftDirty && !notePending && !noteCommitInFlight) {
+              void commitNote()
+            }
           }}></textarea>
         {#if noteSaved && !noteDraftDirty && !notePending && !activeNoteError}
           <span class="eval-note-saved" role="status">saved</span>

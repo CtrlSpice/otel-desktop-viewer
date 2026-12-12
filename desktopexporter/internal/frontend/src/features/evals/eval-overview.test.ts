@@ -31,6 +31,7 @@ import {
   resolveOverviewDatasetScope,
   resolveSymlogConstant,
   sortHardestCases,
+  summarizeFilteredOverviewRuns,
   validateCompareLaunchFromOverview,
 } from './eval-overview'
 
@@ -897,5 +898,51 @@ describe('eval-overview', () => {
       { key: 'runs', label: 'Runs', value: '73' },
       { key: 'cases', label: 'Test cases', value: '64' },
     ])
+  })
+
+  it('summarizes filtered overview runs with SQL-aligned pass rates, zero costs, and duration medians', () => {
+    const zeroCost = makeRun({
+      id: 'filtered-1',
+      model: 'gpt-5',
+      passAt1: 0.75,
+      passPowK: 0.5,
+      passAtK: 1,
+      cost: 0,
+      costCurrency: 'USD',
+      duration: 10_000_000_000n,
+      caseCount: 12,
+      resultCount: 36,
+    })
+    const paidRun = makeRun({
+      id: 'filtered-2',
+      model: 'claude-sonnet',
+      passAt1: 0.5,
+      passPowK: 0.25,
+      passAtK: 0.75,
+      cost: 0.5,
+      costCurrency: 'USD',
+      duration: 21_000_000_000n,
+      caseCount: 10,
+      resultCount: 30,
+    })
+
+    const summary = summarizeFilteredOverviewRuns([zeroCost, paidRun])
+    expect(summary.runCount).toBe(2)
+    expect(summary.modelCount).toBe(2)
+    expect(summary.distinctCaseCount).toBe(12)
+    expect(summary.totalResultCount).toBe(66)
+    expect(summary.meanPassAt1).toBeCloseTo(0.625)
+    expect(summary.meanPassPowK).toBeCloseTo(0.375)
+    expect(summary.meanPassAtK).toBeCloseTo(0.875)
+    expect(summary.medianRunCost).toBeCloseTo(0.25)
+    expect(summary.costCurrency).toBe('USD')
+    expect(summary.medianRunDuration).toBe(15_500_000_000n)
+
+    const mixedCurrency = summarizeFilteredOverviewRuns([
+      zeroCost,
+      { ...paidRun, costCurrency: 'EUR' },
+    ])
+    expect(mixedCurrency.medianRunCost).toBeNull()
+    expect(mixedCurrency.costCurrency).toBeNull()
   })
 })

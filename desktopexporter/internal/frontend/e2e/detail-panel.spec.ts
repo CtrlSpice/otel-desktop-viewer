@@ -179,7 +179,6 @@ for (const kind of ['event', 'log'] as const) {
     const span = stack.locator('[data-detail-section="span"] > details')
     const events = stack.locator('[data-detail-section="events"] > details')
     const links = stack.locator('[data-detail-section="links"] > details')
-    await span.locator(':scope > summary').press('Enter')
     await expect(span).toHaveAttribute('open')
     for (let attempt = 0; attempt < 2; attempt++) {
       await page.emulateMedia({
@@ -484,11 +483,11 @@ test('detail headers keep fixed order and resize without collapsing while retain
     beforeDragScroll
   )
 
-  // The top section cannot close through its heading or the boundary below it.
-  await expect(heading(span)).toHaveAttribute('aria-disabled', 'true')
+  // The top section collapses while sibling sections stay open, and never closes from boundary resizing.
+  await expect(heading(span)).not.toHaveAttribute('aria-disabled', 'true')
   await heading(span).press('Enter')
-  await heading(span).press('Space')
-  await heading(span).getByText('Span', { exact: true }).click({ force: true })
+  await expect(open(span)).not.toHaveAttribute('open')
+  await heading(span).press('Enter')
   await expect(open(span)).toHaveAttribute('open')
   await drag(top, -(await height(span)) - 200)
   await expect(open(span)).toHaveAttribute('open')
@@ -1113,13 +1112,16 @@ test('detail targets reopen the panel with independent native disclosures', asyn
     .locator(':scope > summary')
     .getByText('Span', { exact: true })
     .click()
-  await expect(resize).toHaveAttribute('data-resize-before')
-  await expect.poll(sectionHeight).toBeCloseTo(savedHeight, 0)
+  await expect(fields).not.toHaveAttribute('open')
+  await expect(resize).not.toHaveAttribute('data-resize-before')
+  await expect(resize).toHaveAttribute('aria-disabled', 'true')
   await fields
     .locator(':scope > summary')
     .getByText('Span', { exact: true })
     .click()
+  await expect(fields).toHaveAttribute('open')
   await expect(resize).toHaveAttribute('data-resize-before')
+  await expect.poll(sectionHeight).toBeCloseTo(savedHeight, 0)
   await fields.evaluate(async element => {
     await new Promise(requestAnimationFrame)
     await Promise.all(

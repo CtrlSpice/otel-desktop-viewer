@@ -900,9 +900,44 @@ func TestCatalogueAttributeAndServiceIdentityEquivalenceWithNative(t *testing.T)
 		{"scope int =", search.QueryNode{Type: "condition", Query: &search.Query{Field: &search.FieldDefinition{Owner: "scope", Path: []any{"attributes", "scope.ver"}, Type: "int64"}, FieldOperator: "=", Value: "2"}}},
 		{"serviceIdentity =", search.QueryNode{Type: "condition", Query: &search.Query{Field: &search.FieldDefinition{Name: "serviceIdentity", SearchScope: "field"}, FieldOperator: "=", Value: frontendProdRef}}},
 		{"serviceIdentity !=", search.QueryNode{Type: "condition", Query: &search.Query{Field: &search.FieldDefinition{Name: "serviceIdentity", SearchScope: "field"}, FieldOperator: "!=", Value: frontendStagingRef}}},
+		{"serviceIdentity REGEXP", search.QueryNode{Type: "condition", Query: &search.Query{Field: &search.FieldDefinition{Name: "serviceIdentity", SearchScope: "field"}, FieldOperator: "REGEXP", Value: frontendProdRef[:16] + ".*"}}},
+		{"serviceIdentity NOT REGEXP", search.QueryNode{Type: "condition", Query: &search.Query{Field: &search.FieldDefinition{Name: "serviceIdentity", SearchScope: "field"}, FieldOperator: "NOT REGEXP", Value: frontendStagingRef[:16] + ".*"}}},
+		{"serviceIdentity REGEXP partial", search.QueryNode{Type: "condition", Query: &search.Query{Field: &search.FieldDefinition{Name: "serviceIdentity", SearchScope: "field"}, FieldOperator: "REGEXP", Value: frontendProdRef[:16]}}},
+		{"serviceIdentity NOT REGEXP partial", search.QueryNode{Type: "condition", Query: &search.Query{Field: &search.FieldDefinition{Name: "serviceIdentity", SearchScope: "field"}, FieldOperator: "NOT REGEXP", Value: frontendProdRef[:16]}}},
+		{"resource.serviceIdentity REGEXP", search.QueryNode{Type: "condition", Query: &search.Query{Field: &search.FieldDefinition{Name: "resource.serviceIdentity", SearchScope: "field"}, FieldOperator: "REGEXP", Value: frontendProdRef[:16] + ".*"}}},
+		{"resource.serviceIdentity NOT REGEXP", search.QueryNode{Type: "condition", Query: &search.Query{Field: &search.FieldDefinition{Name: "resource.serviceIdentity", SearchScope: "field"}, FieldOperator: "NOT REGEXP", Value: frontendStagingRef[:16] + ".*"}}},
 		{"serviceIdentity IS NULL", search.QueryNode{Type: "condition", Query: &search.Query{Field: &search.FieldDefinition{Name: "serviceIdentity", SearchScope: "field"}, FieldOperator: "IS NULL", Value: ""}}},
 		{"serviceIdentity IS NOT NULL", search.QueryNode{Type: "condition", Query: &search.Query{Field: &search.FieldDefinition{Name: "serviceIdentity", SearchScope: "field"}, FieldOperator: "IS NOT NULL", Value: ""}}},
 	}
+
+	// Verify exact trace and span matches for serviceIdentity REGEXP / NOT REGEXP.
+	require.NoError(t, s.WithDBRead(func(db *sql.DB) error {
+		check := func(name string, op, pattern string, wantSpans []string) {
+			q := search.QueryNode{Type: "condition", Query: &search.Query{Field: &search.FieldDefinition{Name: name, SearchScope: "field"}, FieldOperator: op, Value: pattern}}
+			raw, err := spans.SearchTraceSummaries(ctx, db, store.BoundedTimeRange(0, 5000), &q)
+			require.NoError(t, err)
+			var summaries []struct {
+				MatchedSpans []struct {
+					SpanID string `json:"spanID"`
+				} `json:"matchedSpans"`
+			}
+			require.NoError(t, json.Unmarshal(raw, &summaries))
+			var got []string
+			for _, tr := range summaries {
+				for _, sp := range tr.MatchedSpans {
+					got = append(got, sp.SpanID)
+				}
+			}
+			require.ElementsMatch(t, wantSpans, got, "%s %s", name, op)
+		}
+		for _, fieldName := range []string{"serviceIdentity", "resource.serviceIdentity"} {
+			check(fieldName, "REGEXP", frontendProdRef[:16]+".*", []string{"0000000000000001"})
+			check(fieldName, "NOT REGEXP", frontendStagingRef[:16]+".*", []string{"0000000000000001", "0000000000000003", "0000000000000004"})
+			check(fieldName, "REGEXP", frontendProdRef[:16], nil)
+			check(fieldName, "NOT REGEXP", frontendProdRef[:16], []string{"0000000000000001", "0000000000000002", "0000000000000003", "0000000000000004"})
+		}
+		return nil
+	}))
 
 	for _, tc := range queries {
 		t.Run(tc.name, func(t *testing.T) {

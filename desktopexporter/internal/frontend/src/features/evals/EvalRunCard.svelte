@@ -31,6 +31,7 @@
     compareMode?: boolean
     isBase?: boolean
     canUncheckBase?: boolean
+    canSetBase?: boolean
     comparable?: boolean
     checked?: boolean
     compareLimitReached?: boolean
@@ -52,6 +53,7 @@
     compareMode = false,
     isBase = false,
     canUncheckBase = false,
+    canSetBase = true,
     comparable = true,
     checked = false,
     compareLimitReached = false,
@@ -270,8 +272,11 @@
     type="button"
     class="eval-run-card__inline-action eval-run-card__set-base"
     aria-label="Set as base"
+    disabled={!canSetBase}
+    title={!canSetBase ? 'Loading run details…' : undefined}
     onclick={event => {
       event.stopPropagation()
+      if (!canSetBase) return
       onSetBase?.(run.id)
     }}
   >
@@ -492,14 +497,18 @@
   .eval-run-card__inline-action {
     @apply inline-flex h-6 shrink-0 cursor-pointer items-center gap-1 rounded-md border-0 px-1 text-sm leading-none font-normal whitespace-nowrap;
     background: transparent;
-    color: var(--color-subtle);
+    color: var(--color-base-content);
     transition:
       opacity 120ms ease,
       color 120ms ease,
       background-color 120ms ease;
   }
 
-  .eval-run-card__inline-action:hover,
+  .eval-run-card__inline-action:disabled {
+    cursor: default;
+  }
+
+  .eval-run-card__inline-action:not(:disabled):hover,
   .eval-run-card__inline-action:focus-visible {
     color: var(--color-base-content);
     background: color-mix(in oklab, var(--color-base-content) 8%, transparent);
@@ -516,6 +525,11 @@
     .eval-run-card__inline-action:focus-visible {
       opacity: 1;
       pointer-events: auto;
+    }
+
+    .eval-run-card:hover .eval-run-card__inline-action:disabled,
+    .eval-run-card:focus-within .eval-run-card__inline-action:disabled {
+      opacity: 0.45;
     }
   }
 </style>

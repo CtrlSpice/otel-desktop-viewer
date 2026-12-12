@@ -2799,7 +2799,7 @@ describe('EvalCompareTree', () => {
       name: 'Evaluation comparison',
     })
     const exitBtn = within(header).getByRole('button', {
-      name: 'Exit compare mode',
+      name: /^Exit compare mode/,
     })
     expect(exitBtn).toBeVisible()
     expect(exitBtn).toHaveTextContent('2 runs')
@@ -2816,7 +2816,7 @@ describe('EvalCompareTree', () => {
       ]),
     })
     expect(
-      screen.queryByRole('button', { name: 'Exit compare mode' })
+      screen.queryByRole('button', { name: /^Exit compare mode/ })
     ).toBeNull()
     withoutExit.unmount()
   })

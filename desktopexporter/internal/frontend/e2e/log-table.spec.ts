@@ -114,7 +114,9 @@ test('Live and reconnect refresh a selected log without replacing its inspector 
   const detail = page.getByRole('table', { name: 'Log fields' })
   await expect(detail).toContainText('Full body 0: exact retained text')
   const nodes = await page.evaluateHandle(() => [
-    document.querySelector('.log-detail-panel > .pane-header'),
+    document.querySelector(
+      '.log-detail-panel [data-detail-section="log"] .detail-bubble__heading'
+    ),
     document.querySelector('.log-detail-panel__scroll'),
     document.querySelector('[aria-label="Log fields"]'),
   ])
@@ -183,7 +185,9 @@ test('log selection retains the inspector, delays loading feedback and rejects s
   const detail = page.getByRole('table', { name: 'Log fields' })
   await expect(detail).toContainText('Full body 0: exact retained text')
   const nodes = await page.evaluateHandle(() => [
-    document.querySelector('.log-detail-panel > .pane-header'),
+    document.querySelector(
+      '.log-detail-panel [data-detail-section="log"] .detail-bubble__heading'
+    ),
     document.querySelector('.log-detail-panel__scroll'),
     document.querySelector('[aria-label="Log fields"]'),
   ])
@@ -207,9 +211,11 @@ test('log selection retains the inspector, delays loading feedback and rejects s
   // A pointer selection starts its request without advancing the debounce clock.
   await expect.poll(() => pending.length).toBe(1)
   await expect(detail).toContainText('Full body 0: exact retained text')
-  await expect(page.locator('.log-detail-panel > .pane-header')).toContainText(
-    'Log'
-  )
+  await expect(
+    page.locator(
+      '.log-detail-panel [data-detail-section="log"] .detail-bubble__heading'
+    )
+  ).toContainText('Log')
   await expect(page.getByText('Loading selected log…')).toHaveCount(0)
   await page.clock.runFor(199)
   await expect(page.getByText('Loading selected log…')).toHaveCount(0)
@@ -500,16 +506,18 @@ test('Details pins enriched trace context above scrolling fields', async ({
   await expect(
     panel.getByRole('region', { name: 'Trace context' })
   ).toHaveCount(0)
-  const traceLink = headings.first().getByRole('link', {
-    name: `Open span ${spanID} in trace ${traceID}`,
-    exact: true,
-  })
+  const traceLink = panel
+    .locator('[data-detail-section="log"] .detail-bubble__action')
+    .getByRole('link', {
+      name: `Open span ${spanID} in trace ${traceID}`,
+      exact: true,
+    })
   await expect(traceLink).toHaveAttribute(
     'href',
     `/traces/${traceID}?time=all&span=${spanID}`
   )
   expect(waterfallFetches).toBe(0)
-  expect(associatedFetches).toBe(0)
+  expect(associatedFetches).toBe(1)
   const pinnedY = (await headings.first().boundingBox())!.y
   const scroll = panel.locator('.log-detail-panel__scroll')
   await scroll.evaluate(element => (element.scrollTop = element.scrollHeight))
@@ -672,7 +680,9 @@ test('header Copy log preserves exact export text with pointer and Enter', async
     await expect
       .poll(() => page.evaluate(() => navigator.clipboard.readText()))
       .toBe(source)
-    await expect(header.getByRole('status')).toHaveText('Copied log.')
+    await expect(
+      header.locator('.detail-bubble__action').getByRole('status')
+    ).toHaveText('Copied log.')
     await expect(copy).toHaveAttribute('aria-busy', 'false')
     await expect(copy).toBeFocused()
     await expect(page).toHaveURL(`/logs/${firstID}?time=all`)
@@ -776,7 +786,9 @@ test('a delayed old-log Copy response cannot overwrite the newly selected log cl
     expect(await page.evaluate(() => navigator.clipboard.readText())).toBe(
       logCopyFixture(secondID)
     )
-    await expect(header.getByRole('status')).toHaveText('Copied log.')
+    await expect(
+      header.locator('.detail-bubble__action').getByRole('status')
+    ).toHaveText('Copied log.')
     await expect(page).toHaveURL(`/logs/${secondID}?time=all`)
     expect(requests).toEqual([
       `/export/logs/${firstID}`,

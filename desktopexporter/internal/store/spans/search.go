@@ -546,8 +546,14 @@ func traceFieldMapper() search.FieldMapper {
 
 func mapTraceFieldExpression(field *search.FieldDefinition) (search.ResolvedExpression, error) {
 	if field.Name == "serviceIdentity" || field.Name == "resource.serviceIdentity" {
-		expr, nullExpr, notNullExpr := discovery.ServiceIdentityExpr("s.resource.id")
-		return search.ResolvedExpression{SQL: expr, NullSQL: nullExpr, NotNullSQL: notNullExpr, OperandMode: search.TextOperand}, nil
+		tmpl, target, nullExpr, notNullExpr := discovery.ServiceIdentityExpr("s.resource.id")
+		return search.ResolvedExpression{
+			SQL:               target,
+			PredicateTemplate: tmpl,
+			NullSQL:           nullExpr,
+			NotNullSQL:        notNullExpr,
+			OperandMode:       search.TextOperand,
+		}, nil
 	}
 	if resourceField, found := strings.CutPrefix(field.Name, "resource."); found {
 		col := util.CamelToSnake(resourceField)

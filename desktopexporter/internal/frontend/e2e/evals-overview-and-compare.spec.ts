@@ -952,7 +952,7 @@ test('renders collapsible Pareto overview with log X-axis, 2D brush-to-compare, 
   expect(
     paretoGridGeom.ticks[paretoGridGeom.ticks.length - 1]!.right
   ).toBeLessThan(paretoGridGeom.xCtrlLeft - 2)
-  expect(overviewSection.locator('.eval-pareto-label')).toHaveCount(0)
+  await expect(overviewSection.locator('.eval-pareto-label')).toHaveCount(0)
   const frontierHalos = overviewSection.locator('.eval-pareto-dot__halo')
   expect(await frontierHalos.count()).toBeGreaterThanOrEqual(1)
 
@@ -1884,7 +1884,9 @@ test('preserves Pareto SVG DOM identity across clicks without unfold blink or ex
   })
   await run2Grid.getByText('verify-chart-stability').first().click()
   await run2Grid.getByText('inspect_step').first().click()
-  await page.waitForTimeout(220)
+  await expect(run2Grid.locator('tr[aria-selected="true"]')).toContainText(
+    'inspect_step'
+  )
 
   const highRunCard = page.locator(`[data-run-id="${run3ID}"]`)
   await highRunCard.hover()
@@ -1898,7 +1900,14 @@ test('preserves Pareto SVG DOM identity across clicks without unfold blink or ex
   await expect(
     page.getByRole('treegrid', { name: 'Evaluation run comparison' })
   ).toHaveCount(0)
-  await page.waitForTimeout(220)
+  await expect(run2Grid).toBeVisible()
+  await expect(overview.locator('.eval-pareto-dot__hit')).toHaveCount(3)
+  await page.evaluate(
+    () =>
+      new Promise<void>(resolve =>
+        requestAnimationFrame(() => requestAnimationFrame(() => resolve()))
+      )
+  )
 
   const stability = await page.evaluate(() => {
     const svg = document.querySelector('.eval-pareto-chart__plot-host svg')
@@ -1918,25 +1927,28 @@ test('preserves Pareto SVG DOM identity across clicks without unfold blink or ex
 
   // Narrow viewport (< 48rem) wraps legend and X control cleanly underneath the plot with zero horizontal overflow.
   await page.setViewportSize({ width: 700, height: 900 })
-  await page.waitForTimeout(100)
-  const narrowGeom = await overview.evaluate(root => {
-    const main = root
-      .querySelector('.eval-pareto-chart__main')!
-      .getBoundingClientRect()
-    const aside = root
-      .querySelector('.eval-pareto-chart__aside')!
-      .getBoundingClientRect()
-    return {
-      mainBottom: main.bottom,
-      asideTop: aside.top,
-      docScrollWidth: document.documentElement.scrollWidth,
-      windowWidth: window.innerWidth,
-    }
-  })
-  expect(narrowGeom.asideTop).toBeGreaterThanOrEqual(narrowGeom.mainBottom - 1)
-  expect(narrowGeom.docScrollWidth).toBeLessThanOrEqual(
-    narrowGeom.windowWidth + 1
-  )
+  await expect
+    .poll(() =>
+      overview.evaluate(root => {
+        const main = root
+          .querySelector('.eval-pareto-chart__main')!
+          .getBoundingClientRect()
+        const aside = root
+          .querySelector('.eval-pareto-chart__aside')!
+          .getBoundingClientRect()
+        return {
+          stacked: aside.top >= main.bottom - 1,
+          noHorizontalOverflow:
+            document.documentElement.scrollWidth <= window.innerWidth + 1,
+          windowWidth: window.innerWidth,
+        }
+      })
+    )
+    .toEqual({
+      stacked: true,
+      noHorizontalOverflow: true,
+      windowWidth: 700,
+    })
 })
 
 test('enforces 6-run Compare cap, Expand all memory guards in Single-Run and Compare, and Model/Agent/Source/Local tags drawer filters', async ({
@@ -2568,7 +2580,7 @@ test('keeps 3-pane Compare middle header at 48px without overflow or clipped but
   await expect(compareHeader).not.toHaveClass(/pane-header--overflow/)
   await expect(
     compareHeader.locator(
-      '.pane-header__title-row [aria-label="Exit compare mode"]'
+      '.pane-header__title-row [aria-label^="Exit compare mode"]'
     )
   ).toHaveCount(0)
 
@@ -2576,7 +2588,7 @@ test('keeps 3-pane Compare middle header at 48px without overflow or clipped but
   expect(headerBox.height).toBe(48)
 
   const buttonNames = [
-    'Exit compare mode',
+    'Exit compare mode, 2 runs',
     'Previous regression',
     'Next regression',
     'Outcomes',

@@ -58,8 +58,9 @@ func ServiceIdentity(resource string) string {
 
 // ServiceIdentityExpr builds non-correlated semi-join predicates against
 // search_service_resources so filters avoid correlated delim joins over wide resources.
-func ServiceIdentityExpr(resourceIDExpr string) (exprSQL, nullSQL, notNullSQL string) {
-	return resourceIDExpr + " in (select sr.resource_id from search_service_resources sr where sr.service_ref {COND})",
+func ServiceIdentityExpr(resourceIDExpr string) (templateSQL, targetSQL, nullSQL, notNullSQL string) {
+	return resourceIDExpr + " in (select sr.resource_id from search_service_resources sr where {PRED})",
+		"sr.service_ref",
 		"(" + resourceIDExpr + " is null or " + resourceIDExpr + " not in (select sr.resource_id from search_service_resources sr where sr.resource_id is not null))",
 		resourceIDExpr + " in (select sr.resource_id from search_service_resources sr where sr.service_ref is not null)"
 }

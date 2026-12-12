@@ -649,10 +649,7 @@ func evalRPCParamDescriptor(spec rpcMethodSpec, name string) (map[string]any, st
 		return rpcSchemaRef("EntityID"), "Stored evaluation run UUID (32 hex or dashed UUID).", true
 	case "runIDs":
 		if spec.name == "getEvalStepErrorFacets" {
-			return map[string]any{"anyOf": []any{
-				map[string]any{"type": "array", "minItems": 0, "maxItems": 64, "items": rpcSchemaRef("EntityID")},
-				map[string]any{"type": "null"},
-			}}, "Optional evaluation run UUIDs (0 to 64) in display order. Omit or pass empty to scope by datasets, time range, and query.", true
+			return map[string]any{"type": "array", "minItems": 0, "maxItems": 64, "items": rpcSchemaRef("EntityID")}, "Optional evaluation run UUIDs (0 to 64) in display order. Omit or pass empty to scope by datasets, time range, and query.", true
 		}
 		return map[string]any{"type": "array", "minItems": 1, "items": rpcSchemaRef("EntityID")}, "One or more evaluation run UUIDs in display order.", true
 	case "caseID":
@@ -660,7 +657,7 @@ func evalRPCParamDescriptor(spec rpcMethodSpec, name string) (map[string]any, st
 	case "stepID":
 		return rpcSchemaRef("EntityID"), "Stored step UUID (32 hex or dashed UUID).", true
 	case "datasets":
-		if spec.name == "getEvalDatasetCaseOutcomes" || spec.name == "getEvalStepErrorFacets" {
+		if spec.name == "getEvalDatasetCaseOutcomes" {
 			return map[string]any{"anyOf": []any{rpcArray(map[string]any{"type": "string"}), map[string]any{"type": "null"}}}, "Optional exact dataset filter. Matches any listed dataset.", true
 		}
 		return rpcArray(map[string]any{"type": "string"}), "Optional exact dataset filter. Matches any listed dataset.", true
@@ -680,7 +677,6 @@ func evalRPCParamDescriptor(spec rpcMethodSpec, name string) (map[string]any, st
 			return map[string]any{"anyOf": []any{
 				map[string]any{"type": "integer", "minimum": 1, "maximum": 100},
 				map[string]any{"type": "string", "pattern": "^(100|[1-9][0-9]?)$"},
-				map[string]any{"type": "null"},
 			}}, "Maximum failing tools and error patterns to return (1 through 100). Omit or pass null for 25.", true
 		}
 		return rpcSchemaRef("IntInput"), "Positive int64. Omit or pass null for no limit.", true
@@ -700,7 +696,7 @@ func evalRPCParamDescriptor(spec rpcMethodSpec, name string) (map[string]any, st
 	case "tag":
 		return map[string]any{"type": "string", "minLength": 1, "maxLength": 48}, "Local tag label (normalized to lowercase, 1 to 48 runes, no control characters).", true
 	case "note":
-		return map[string]any{"type": "string", "maxLength": 2000}, "Short local triage note (up to 2000 runes after trimming; empty string clears the note).", true
+		return map[string]any{"type": "string", "maxLength": 2000}, "Short local triage note (up to 2000 runes after trimming). An empty string clears the note.", true
 	}
 	return nil, "", false
 }

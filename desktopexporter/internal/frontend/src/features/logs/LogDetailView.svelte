@@ -123,7 +123,11 @@
         loadText={loadLogJSON}
         sourceKey={actionLog}
       />
-      <ExportButton signal="log" id={actionLog.logRef} />
+      <ExportButton
+        signal="log"
+        id={actionLog.logRef}
+        tooltipPlacement="left"
+      />
     </div>
   {/if}
 {/snippet}

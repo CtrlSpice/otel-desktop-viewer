@@ -448,6 +448,29 @@ func TestEvalsOpenRPCAndArrowEndToEnd(t *testing.T) {
 	_, err = handler.Handle(context.Background(), createRPCRequest("getEvalStepErrorFacets", map[string]any{"runIDs": []string{"00000000-0000-0000-0000-000000000099"}}))
 	require.ErrorIs(t, err, rpc.ErrEvalRunNotFound)
 
+	// Verify getEvalStepErrorFacets optional params wrap nullable anyOf once (not double-wrapped).
+	for _, m := range document["methods"].([]apidoc.RPCMethodDescription) {
+		if m.Name != "getEvalStepErrorFacets" {
+			continue
+		}
+		for _, p := range m.Params {
+			if p.Name != "runIDs" && p.Name != "datasets" && p.Name != "limit" {
+				continue
+			}
+			branches, ok := p.Schema["anyOf"].([]any)
+			require.True(t, ok, "param %s should have top-level anyOf", p.Name)
+			require.Len(t, branches, 2, "param %s should have exactly 2 anyOf branches", p.Name)
+			require.Equal(t, map[string]any{"type": "null"}, branches[1], "param %s second branch should be null", p.Name)
+			inner, ok := branches[0].(map[string]any)
+			require.True(t, ok)
+			if innerAnyOf, hasInner := inner["anyOf"].([]any); hasInner {
+				for _, b := range innerAnyOf {
+					require.NotEqual(t, map[string]any{"type": "null"}, b, "param %s must not double-wrap null", p.Name)
+				}
+			}
+		}
+	}
+
 	// Verify missing required positional slot errors cleanly before hitting store.
 	_, err = handler.Handle(context.Background(), createRPCRequest("getEvalCase", []any{[]string{run1}}))
 	require.ErrorIs(t, err, jsonrpc2.ErrInvalidParams)

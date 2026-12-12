@@ -519,10 +519,10 @@
   ])
 
   let expandableKeys = $derived(
-    expandableTreeKeys({ ...run, cases: matchedCases })
+    expandableTreeKeys({ ...run, cases: visibleCases })
   )
-  let matchedStepCount = $derived(countCasesSteps(matchedCases))
-  let expandAllBlocked = $derived(matchedStepCount > MAX_EXPAND_ALL_STEPS)
+  let visibleStepCount = $derived(countCasesSteps(visibleCases))
+  let expandAllBlocked = $derived(visibleStepCount > MAX_EXPAND_ALL_STEPS)
   let hasExtraCaseFilters = $derived(
     selectedLocalTags.size > 0 ||
       filterHasNote ||
@@ -664,9 +664,9 @@
       onCollapseAllSteps?.()
       return
     }
-    const missingCaseIDs = matchedCases
-      .filter(tc => caseNeedsStepHydration(tc.id))
-      .map(tc => tc.id)
+    const missingCaseIDs = visibleCases.flatMap(tc =>
+      caseNeedsStepHydration(tc.id) ? [tc.id] : []
+    )
     if (missingCaseIDs.length > 0) {
       onExpandAllSteps?.(run.id, missingCaseIDs)
     }
