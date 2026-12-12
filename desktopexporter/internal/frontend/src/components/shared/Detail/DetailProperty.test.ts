@@ -573,39 +573,30 @@ describe('DetailProperty copy controls', () => {
     )
   })
 
-  it('clamps tall structured fields behind Show more / Show less only when clampStructured is enabled and resets on sourceKey change', async () => {
+  it('clamps long plain values by default with ExpandableValue and skips clamping when clampValue is false', async () => {
     const user = userEvent.setup()
+    const style = document.createElement('div').style
+    style.lineHeight = '21px'
+    const getComputedStyleSpy = vi
+      .spyOn(window, 'getComputedStyle')
+      .mockReturnValue(style)
     const scrollHeightSpy = vi
       .spyOn(HTMLElement.prototype, 'scrollHeight', 'get')
       .mockReturnValue(220)
 
     try {
-      const longMap = {
-        kind: 'map' as const,
-        value: [
-          {
-            key: 'stdout',
-            value: { kind: 'string' as const, value: 'line 1\nline 2\nline 3' },
-          },
-          {
-            key: 'stderr',
-            value: { kind: 'string' as const, value: 'line 4\nline 5\nline 6' },
-          },
-        ],
-      }
-
+      const longText = 'line 1\nline 2\nline 3\nline 4\nline 5\nline 6'
       const view = render(DetailProperty, {
-        fieldName: 'output',
-        fieldType: 'map',
-        typedValue: longMap,
-        clampStructured: true,
+        fieldName: 'error_message',
+        fieldType: 'string',
+        fieldValue: longText,
         sourceKey: 'step-1',
       })
 
       const toggle = await screen.findByRole('button', { name: 'Show more' })
       expect(toggle).toHaveAttribute('aria-expanded', 'false')
       expect(
-        view.container.querySelector('.detail-property__structured--clamped')
+        view.container.querySelector('.detail-pair__value--clamped')
       ).not.toBeNull()
 
       await user.click(toggle)
@@ -614,36 +605,26 @@ describe('DetailProperty copy controls', () => {
         'true'
       )
       expect(
-        view.container.querySelector('.detail-property__structured--clamped')
+        view.container.querySelector('.detail-pair__value--clamped')
       ).toBeNull()
 
       await view.rerender({
-        fieldName: 'output',
-        fieldType: 'map',
-        typedValue: longMap,
-        clampStructured: true,
+        fieldName: 'error_message',
+        fieldType: 'string',
+        fieldValue: longText,
+        clampValue: false,
         sourceKey: 'step-2',
       })
-      expect(
-        await screen.findByRole('button', { name: 'Show more' })
-      ).toHaveAttribute('aria-expanded', 'false')
-      expect(
-        view.container.querySelector('.detail-property__structured--clamped')
-      ).not.toBeNull()
-
-      scrollHeightSpy.mockReturnValue(40)
-      await view.rerender({
-        fieldName: 'output',
-        fieldType: 'map',
-        typedValue: {
-          kind: 'map' as const,
-          value: [{ key: 'ok', value: { kind: 'bool' as const, value: true } }],
-        },
-        clampStructured: true,
-        sourceKey: 'step-3',
-      })
       expect(screen.queryByRole('button', { name: 'Show more' })).toBeNull()
+      expect(screen.queryByRole('button', { name: 'Show less' })).toBeNull()
+      expect(
+        view.container.querySelector('.detail-pair__value--clamped')
+      ).toBeNull()
+      expect(
+        view.container.querySelector('.attribute-value--text')
+      ).toHaveTextContent('line 1 line 2 line 3 line 4 line 5 line 6')
     } finally {
+      getComputedStyleSpy.mockRestore()
       scrollHeightSpy.mockRestore()
     }
   })

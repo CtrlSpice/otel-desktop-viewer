@@ -1,8 +1,6 @@
 <script lang="ts">
-  import { untrack } from 'svelte'
   import type { AttributeValue } from '@/types/api-types'
   import AttributeValueView from '@/components/shared/Detail/AttributeValue.svelte'
-  import ExpandableValue from '@/components/shared/Detail/ExpandableValue.svelte'
   import JsonEditor from '@/components/shared/Code/JsonEditor.svelte'
   import {
     attributeValueCopy,
@@ -38,8 +36,6 @@
     tone,
   }: Props = $props()
 
-  const contentID = $props.id()
-
   let structuredText = $derived(
     tone === 'error' ? undefined : structuredValueText(value)
   )
@@ -53,44 +49,6 @@
     return async () => attributeValueCopy(current)
   })
   let resetKey = $derived(sourceKey ?? value)
-  let expandIdentity = $derived(sourceKey ?? value)
-
-  let expanded = $state(false)
-  let clipped = $state(false)
-  let wrapEl = $state<HTMLElement | null>(null)
-
-  $effect(() => {
-    void resetKey
-    expanded = false
-  })
-
-  $effect(() => {
-    void resetKey
-    const active = tone !== 'error' && structuredText !== undefined
-    if (!active) {
-      clipped = false
-      return
-    }
-    const node = wrapEl
-    if (!node) return
-    const measure = () => {
-      if (untrack(() => expanded)) return
-      clipped = node.scrollHeight > 84
-    }
-    measure()
-    const ro = new ResizeObserver(measure)
-    ro.observe(node)
-    const mutations = new MutationObserver(measure)
-    mutations.observe(node, {
-      childList: true,
-      subtree: true,
-      characterData: true,
-    })
-    return () => {
-      ro.disconnect()
-      mutations.disconnect()
-    }
-  })
 </script>
 
 <div
@@ -113,49 +71,18 @@
       {runName}{isBase ? ' (base)' : ''}:{' '}
     </span>
     {#if tone === 'error'}
-      <div class="min-w-0 text-sm text-base-content">
-        <ExpandableValue
-          value={attributeValueCopy(value)}
-          identity={expandIdentity}
-          valueClass="text-sm text-base-content whitespace-pre-wrap"
-        />
+      <div class="compare-step-tinted-card__error">
+        {attributeValueCopy(value)}
       </div>
     {:else if structuredText !== undefined}
-      <div class="detail-pair">
-        <div
-          id={contentID}
-          bind:this={wrapEl}
-          class:compare-step-tinted-card__structured--clamped={!expanded &&
-            clipped}
-        >
-          <JsonEditor
-            bind:this={editor}
-            text={structuredText}
-            label={`JSON value of ${fieldName}`}
-            defaultOpenDepth={1}
-          />
-        </div>
-        {#if clipped}
-          <div class="detail-pair__disclosure">
-            <button
-              type="button"
-              class="detail-pair__toggle"
-              onclick={() => (expanded = !expanded)}
-              aria-controls={contentID}
-              aria-expanded={expanded}
-            >
-              {expanded ? 'Show less' : 'Show more'}
-            </button>
-          </div>
-        {/if}
-      </div>
+      <JsonEditor
+        bind:this={editor}
+        text={structuredText}
+        label={`JSON value of ${fieldName}`}
+        defaultOpenDepth={1}
+      />
     {:else}
-      <ExpandableValue
-        value={attributeValueCopy(value)}
-        identity={expandIdentity}
-      >
-        <AttributeValueView {value} {path} />
-      </ExpandableValue>
+      <AttributeValueView {value} {path} />
     {/if}
   </div>
   <div class="compare-step-tinted-card__aside">
@@ -187,10 +114,7 @@
           class="header-icon-button tooltip tooltip-left"
           aria-label={`Expand all ${runName} ${fieldName} JSON`}
           data-tip="Expand all"
-          onclick={() => {
-            if (clipped) expanded = true
-            editor?.expandAll()
-          }}
+          onclick={() => editor?.expandAll()}
         >
           <HugeiconsIcon
             icon={UnfoldMoreIcon}
@@ -308,28 +232,9 @@
     pointer-events: auto;
   }
 
-  .compare-step-tinted-card__structured--clamped {
-    max-height: 4.25rem;
-    overflow: hidden;
-  }
-
-  .detail-pair {
-    @apply flex min-w-0 flex-col items-stretch gap-0.5;
-  }
-
-  .detail-pair__disclosure {
-    @apply flex items-baseline gap-1;
-    white-space: normal;
-    color: var(--color-subtle);
-  }
-
-  .detail-pair__toggle {
-    @apply shrink-0 cursor-pointer text-xs underline decoration-dotted underline-offset-2;
-    color: var(--color-subtle);
-  }
-
-  .detail-pair__toggle:hover {
-    @apply text-base-content;
+  .compare-step-tinted-card__error {
+    @apply min-w-0 text-sm text-base-content whitespace-pre-wrap;
+    overflow-wrap: anywhere;
   }
 
   .eval-dot {

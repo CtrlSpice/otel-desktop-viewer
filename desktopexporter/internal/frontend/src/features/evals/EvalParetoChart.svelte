@@ -66,7 +66,7 @@
 
   const PLOT_HEIGHT = 190
   const DEFAULT_PLOT_WIDTH = 640
-  const PLOT_PADDING = { top: 30, bottom: 24, left: 48, right: 12 }
+  const PLOT_PADDING = { top: 12, bottom: 24, left: 48, right: 12 }
   const PLOT_LEFT_INSET_PX = 10
   const HOVER_SNAP_RADIUS_PX = 26
   const MIN_BRUSH_DRAG_PX = 4
@@ -768,24 +768,18 @@
 
 <section class="eval-pareto-chart" aria-label="Pareto scatter overview">
   <div class="eval-pareto-chart__layout">
-    <div class="eval-pareto-chart__main" bind:clientWidth={parentWidth}>
-      <div
-        class="eval-pareto-chart__y-control"
-        style:top="{PLOT_PADDING.top - 24 - 6}px"
-        style:left="{scatter.hasRepeats
-          ? Math.max(0, PLOT_PADDING.left - 8)
-          : PLOT_PADDING.left}px"
-      >
-        <ChartAxisControl
-          label={scatter.yAxisLabel}
-          value={yMetric}
-          options={yAxisOptions}
-          anchor="inward"
-          menuMinWidth="12rem"
-          onChange={onChangeYMetric}
-        />
-      </div>
+    <div class="eval-pareto-chart__y-control">
+      <ChartAxisControl
+        label={scatter.yAxisLabel}
+        value={yMetric}
+        options={yAxisOptions}
+        anchor="inward"
+        menuMinWidth="12rem"
+        onChange={onChangeYMetric}
+      />
+    </div>
 
+    <div class="eval-pareto-chart__main" bind:clientWidth={parentWidth}>
       {#if omittedSummaryText}
         <div class="eval-pareto-chart__status text-xs text-subtle">
           <span>{omittedSummaryText}</span>
@@ -1154,7 +1148,7 @@
   }
 
   .eval-pareto-chart__y-control {
-    @apply absolute z-[2];
+    @apply relative z-[2] shrink-0 self-start;
   }
 
   .eval-pareto-chart__status {
@@ -1183,6 +1177,11 @@
   @media (max-width: 48rem) {
     .eval-pareto-chart__layout {
       @apply flex-col gap-3;
+    }
+
+    .eval-pareto-chart__main {
+      width: 100%;
+      flex: none;
     }
 
     .eval-pareto-chart__aside {

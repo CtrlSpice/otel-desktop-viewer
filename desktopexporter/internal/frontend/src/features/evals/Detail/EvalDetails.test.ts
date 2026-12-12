@@ -2282,23 +2282,10 @@ describe('EvalDetails component', () => {
     view.unmount()
   })
 
-  it('clamps tall structured step payloads with Show more and stabilizes native DetailNav pager + min-height when flipping steps', async () => {
+  it('uses contained Steps scroll with chart and fields together, pinned DetailNav footer, scroll reset, and zero Show more buttons', async () => {
     const scrollHeightSpy = vi
       .spyOn(HTMLElement.prototype, 'scrollHeight', 'get')
       .mockReturnValue(240)
-    const rectSpy = vi
-      .spyOn(HTMLElement.prototype, 'getBoundingClientRect')
-      .mockReturnValue({
-        x: 0,
-        y: 0,
-        width: 320,
-        height: 210,
-        top: 0,
-        right: 320,
-        bottom: 210,
-        left: 0,
-        toJSON: () => ({}),
-      })
 
     let view: ReturnType<typeof renderWithContexts> | undefined
     try {
@@ -2319,6 +2306,8 @@ describe('EvalDetails component', () => {
                     id: 'st-long-1',
                     ordinal: 0,
                     name: 'short_step',
+                    hasError: true,
+                    errorMessage: 'line 1\nline 2\nline 3\nline 4\nline 5',
                     cacheTokens: 120n,
                     reasoningTokens: 45n,
                     input: {
@@ -2346,14 +2335,12 @@ describe('EvalDetails component', () => {
                     id: 'st-long-2',
                     ordinal: 1,
                     name: 'very_long_tool_step_name',
+                    hasError: false,
+                    errorMessage: null,
                     input: {
-                      kind: 'map',
-                      value: [
-                        {
-                          key: 'cmd',
-                          value: { kind: 'string', value: 'cat /var/log/app' },
-                        },
-                      ],
+                      kind: 'string',
+                      value:
+                        'plain long input line 1\nline 2\nline 3\nline 4\nline 5',
                     },
                     output: {
                       kind: 'map',
@@ -2397,42 +2384,64 @@ describe('EvalDetails component', () => {
       const stepsBubble = pager.closest(
         '[data-detail-section="steps"]'
       ) as HTMLElement
+      expect(stepsBubble).toHaveClass('detail-bubble--contained')
+
+      const scrollBox = stepsBubble.querySelector(
+        '.eval-steps-bubble__scroll'
+      ) as HTMLElement
+      expect(scrollBox).not.toBeNull()
+      const stepChart = scrollBox.querySelector('.eval-step-chart')
+      expect(stepChart).not.toBeNull()
+
       const stepFields = within(stepsBubble).getByRole('table', {
         name: 'Selected step fields',
       })
+      expect(scrollBox).toContainElement(stepFields)
       expect(stepFields).toHaveTextContent(
         '6,800 (5,000 in / 1,800 out / 120 cached / 45 reasoning)'
       )
+
+      const pagerWrap = stepsBubble.querySelector(
+        '.eval-steps-bubble__pager'
+      ) as HTMLElement
+      expect(pagerWrap).not.toBeNull()
+      expect(scrollBox.contains(pagerWrap)).toBe(false)
+      expect(scrollBox.nextElementSibling).toBe(pagerWrap)
+      expect(pagerWrap).toContainElement(pager)
+
       const fieldsWrap = stepsBubble.querySelector(
         '.step-fields-wrap'
       ) as HTMLElement
-      await waitFor(() => {
-        expect(fieldsWrap.style.minHeight).toBe('210px')
-      })
+      expect(fieldsWrap.style.minHeight).toBe('')
 
-      const moreButtons = await within(stepsBubble).findAllByRole('button', {
-        name: 'Show more',
-      })
-      expect(moreButtons.length).toBeGreaterThanOrEqual(2)
-      await fireEvent.click(moreButtons[0]!)
       expect(
-        within(stepsBubble).getByRole('button', { name: 'Show less' })
-      ).toHaveAttribute('aria-expanded', 'true')
+        within(stepsBubble).queryByRole('button', { name: 'Show more' })
+      ).toBeNull()
+      expect(
+        within(stepsBubble).queryByRole('button', { name: 'Show less' })
+      ).toBeNull()
+      expect(
+        stepsBubble.querySelector('.detail-pair__value--clamped')
+      ).toBeNull()
 
-      // Flipping to Step 2 resets expanded structured disclosure back to collapsed.
+      // Switching steps via DetailNav resets scrollEl.scrollTop cleanly and keeps zero Show more buttons.
+      scrollBox.scrollTop = 180
       await fireEvent.click(
         within(pager).getByRole('button', { name: 'Next step' })
       )
       await waitFor(() => {
         expect(pager).toHaveTextContent('2 / 2 steps')
-        expect(
-          within(stepsBubble).queryByRole('button', { name: 'Show less' })
-        ).toBeNull()
+        expect(scrollBox.scrollTop).toBe(0)
       })
+      expect(
+        within(stepsBubble).queryByRole('button', { name: 'Show more' })
+      ).toBeNull()
+      expect(
+        within(stepsBubble).queryByRole('button', { name: 'Show less' })
+      ).toBeNull()
     } finally {
       view?.unmount()
       scrollHeightSpy.mockRestore()
-      rectSpy.mockRestore()
     }
   })
 

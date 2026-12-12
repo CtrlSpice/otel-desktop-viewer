@@ -1518,7 +1518,7 @@ describe('EvalCompareDetails', () => {
     view.unmount()
   })
 
-  it('hydrates all runs at active slot, deduplicates identical step fields, renders tinted payload cards with Show more + backdrop toggle, and shows per-run metric deltas', async () => {
+  it('hydrates all runs at active slot, deduplicates identical step fields, renders calm single-state tinted payload cards + backdrop toggle, and shows per-run metric deltas', async () => {
     const scrollHeightSpy = vi
       .spyOn(HTMLElement.prototype, 'scrollHeight', 'get')
       .mockReturnValue(240)
@@ -1669,7 +1669,11 @@ describe('EvalCompareDetails', () => {
         within(stepsSection).getByText('upstream metric store timeout')
       ).toBeVisible()
 
-      // Step 1 shows deduplicated shared `step` and shared `input`, differing tinted `output` with Show more, and per-run deltas.
+      expect(
+        within(stepsSection).queryByRole('button', { name: 'Show more' })
+      ).toBeNull()
+
+      // Step 1 shows deduplicated shared `step` and shared `input`, differing tinted `output` without Show more, and per-run deltas.
       await fireEvent.click(
         within(stepsSection).getByRole('button', { name: 'Previous step' })
       )
@@ -1734,10 +1738,15 @@ describe('EvalCompareDetails', () => {
       expect(tintedCards[1]!.getAttribute('style')).toContain(
         '--run-color: #f0a65b'
       )
-      const showMoreBtns = within(outputGroup).getAllByRole('button', {
-        name: 'Show more',
-      })
-      expect(showMoreBtns).toHaveLength(2)
+      expect(
+        within(outputGroup).queryByRole('button', { name: 'Show more' })
+      ).toBeNull()
+      expect(
+        within(outputGroup).queryByRole('button', { name: 'Show less' })
+      ).toBeNull()
+      expect(
+        within(stepsSection).queryByRole('button', { name: 'Show more' })
+      ).toBeNull()
       // Flat 1-level maps in tinted cards omit JSON fold buttons.
       expect(
         within(outputGroup).queryByRole('group', { name: /JSON folding/ })

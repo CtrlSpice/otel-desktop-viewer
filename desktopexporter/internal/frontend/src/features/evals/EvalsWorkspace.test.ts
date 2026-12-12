@@ -3994,6 +3994,9 @@ describe('EvalsWorkspace and EvalRunTree', () => {
     const paretoLayout = overviewRegion.querySelector(
       '.eval-pareto-chart__layout'
     )
+    const paretoYControl = overviewRegion.querySelector(
+      '.eval-pareto-chart__y-control'
+    )
     const paretoMain = overviewRegion.querySelector('.eval-pareto-chart__main')
     const paretoAside = overviewRegion.querySelector(
       '.eval-pareto-chart__aside'
@@ -4005,10 +4008,18 @@ describe('EvalsWorkspace and EvalRunTree', () => {
       '.eval-pareto-chart__x-control'
     )
     expect(paretoLayout).not.toBeNull()
+    expect(paretoYControl).not.toBeNull()
     expect(paretoMain).not.toBeNull()
     expect(paretoAside).not.toBeNull()
     expect(paretoLegend).not.toBeNull()
     expect(paretoXControl).not.toBeNull()
+    expect(paretoMain!.contains(paretoYControl!)).toBe(false)
+    expect(
+      Boolean(
+        paretoYControl!.compareDocumentPosition(paretoMain!) &
+        Node.DOCUMENT_POSITION_FOLLOWING
+      )
+    ).toBe(true)
     expect(
       Boolean(
         paretoMain!.compareDocumentPosition(paretoAside!) &

@@ -589,22 +589,40 @@ test('renders collapsible Pareto overview with log X-axis, 2D brush-to-compare, 
     costAlignment.xCtrlLeft - costAlignment.axesRight
   ).toBeGreaterThanOrEqual(5)
 
-  // Step pager sits sticky at the bottom of the Steps bubble below the selected step fields.
+  // Step pager sits pinned at the bottom edge of the Steps bubble directly following .eval-steps-bubble__scroll, with zero Show more buttons.
   const stepsSection = page.locator('[data-detail-section="steps"]')
-  const stickyPager = stepsSection.locator('.eval-steps-bubble__pager')
-  await expect(stickyPager).toBeVisible()
-  await expect(stickyPager).toHaveCSS('position', 'sticky')
-  const pagerFollowsFields = await stepsSection.evaluate(section => {
+  const stepPager = stepsSection.locator('.eval-steps-bubble__pager')
+  await expect(stepPager).toBeVisible()
+  await expect(
+    stepsSection.getByRole('button', { name: 'Show more' })
+  ).toHaveCount(0)
+  const pagerGeometry = await stepsSection.evaluate(section => {
+    const scroll = section.querySelector('.eval-steps-bubble__scroll')
+    const chart = section.querySelector('.eval-step-chart')
     const fields = section.querySelector(
       'table[aria-label="Selected step fields"]'
     )
     const pager = section.querySelector('.eval-steps-bubble__pager')
-    if (!fields || !pager) return false
-    return Boolean(
-      fields.compareDocumentPosition(pager) & Node.DOCUMENT_POSITION_FOLLOWING
-    )
+    if (!scroll || !chart || !fields || !pager) return null
+    const sectionRect = section.getBoundingClientRect()
+    const scrollRect = scroll.getBoundingClientRect()
+    const pagerRect = pager.getBoundingClientRect()
+    return {
+      chartInScroll: scroll.contains(chart),
+      fieldsInScroll: scroll.contains(fields),
+      pagerOutsideScroll: !scroll.contains(pager),
+      pagerDirectlyFollowsScroll: scroll.nextElementSibling === pager,
+      pagerBelowScrollDelta: Math.abs(pagerRect.top - scrollRect.bottom),
+      pagerBottomDelta: Math.abs(sectionRect.bottom - pagerRect.bottom),
+    }
   })
-  expect(pagerFollowsFields).toBe(true)
+  expect(pagerGeometry).not.toBeNull()
+  expect(pagerGeometry!.chartInScroll).toBe(true)
+  expect(pagerGeometry!.fieldsInScroll).toBe(true)
+  expect(pagerGeometry!.pagerOutsideScroll).toBe(true)
+  expect(pagerGeometry!.pagerDirectlyFollowsScroll).toBe(true)
+  expect(pagerGeometry!.pagerBelowScrollDelta).toBeLessThanOrEqual(2)
+  expect(pagerGeometry!.pagerBottomDelta).toBeLessThanOrEqual(2)
 
   // Drawer keeps Evals clean on the left with Sort and Filters only (no Compare button). Middle header has neither Overview nor Compare. Circular Overview toggle sits beside Primary nav tabs.
   const drawerHeader = page.getByRole('region', { name: 'Evals list header' })
@@ -882,20 +900,22 @@ test('renders collapsible Pareto overview with log X-axis, 2D brush-to-compare, 
     const yCtrl = root
       .querySelector('.eval-pareto-chart__y-control')!
       .getBoundingClientRect()
-    const yTrigger = root.querySelector(
-      '.eval-pareto-chart__y-control .chart-axis-control__trigger'
-    )!
-    const yCtrlPaddingLeft =
-      Number.parseFloat(getComputedStyle(yTrigger).paddingLeft) || 0
+    const legendRect = root
+      .querySelector('.eval-pareto-chart__legend')!
+      .getBoundingClientRect()
     const xCtrlRect = root
       .querySelector('.eval-pareto-chart__x-control')!
       .getBoundingClientRect()
     const ticks: Array<{ text: string; left: number; right: number }> = []
+    const yTicks: Array<{ text: string; left: number; right: number }> = []
     for (const el of root.querySelectorAll('.lc-axis-tick-label')) {
       const text = el.textContent?.trim() ?? ''
       if (text.startsWith('$')) {
         const rect = el.getBoundingClientRect()
         ticks.push({ text, left: rect.left, right: rect.right })
+      } else if (text.endsWith('%')) {
+        const rect = el.getBoundingClientRect()
+        yTicks.push({ text, left: rect.left, right: rect.right })
       }
     }
     ticks.sort((a, b) => a.left - b.left)
@@ -910,21 +930,31 @@ test('renders collapsible Pareto overview with log X-axis, 2D brush-to-compare, 
       axesRight: axesRect.right,
       axesBottom: axesRect.bottom,
       axesHeight: axesRect.height,
-      yCtrlTextLeft: yCtrl.left + yCtrlPaddingLeft,
+      yCtrlTop: yCtrl.top,
       yCtrlBottom: yCtrl.bottom,
+      yCtrlRight: yCtrl.right,
+      legendTop: legendRect.top,
+      yTicks,
       ticks,
       xCtrlLeft: xCtrlRect.left,
       xCtrlCenterY: (xCtrlRect.top + xCtrlRect.bottom) / 2,
     }
   })
   expect(paretoGridGeom.gridCount).toBe(2)
-  expect(paretoGridGeom.axesHeight).toBeGreaterThanOrEqual(134)
-  expect(paretoGridGeom.axesHeight).toBeLessThanOrEqual(144)
+  expect(paretoGridGeom.axesHeight).toBeGreaterThanOrEqual(150)
+  expect(paretoGridGeom.axesHeight).toBeLessThanOrEqual(160)
+  expect(paretoGridGeom.yCtrlRight).toBeLessThan(paretoGridGeom.axesLeft - 4)
+  expect(paretoGridGeom.yTicks.length).toBe(3)
+  for (const yTick of paretoGridGeom.yTicks) {
+    expect(yTick.left).toBeGreaterThan(paretoGridGeom.yCtrlRight + 2)
+    expect(yTick.right).toBeLessThan(paretoGridGeom.axesLeft)
+  }
   expect(
-    Math.abs(paretoGridGeom.yCtrlTextLeft - paretoGridGeom.axesLeft)
-  ).toBeLessThanOrEqual(3)
-  expect(paretoGridGeom.yCtrlBottom).toBeLessThanOrEqual(
-    paretoGridGeom.axesTop - 5
+    Math.abs(paretoGridGeom.legendTop - paretoGridGeom.yCtrlTop)
+  ).toBeLessThanOrEqual(2)
+  expect(paretoGridGeom.yCtrlTop).toBeLessThanOrEqual(paretoGridGeom.axesTop)
+  expect(paretoGridGeom.yCtrlBottom).toBeGreaterThanOrEqual(
+    paretoGridGeom.axesTop
   )
   expect(
     Math.abs(paretoGridGeom.xCtrlCenterY - paretoGridGeom.axesBottom)
@@ -1925,11 +1955,14 @@ test('preserves Pareto SVG DOM identity across clicks without unfold blink or ex
   expect(stability.unfoldReplayCount).toBe(0)
   expect(overviewRpcCalls).toBe(1)
 
-  // Narrow viewport (< 48rem) wraps legend and X control cleanly underneath the plot with zero horizontal overflow.
+  // Narrow viewport (< 48rem) stacks Y control, plot, and aside vertically with zero horizontal overflow.
   await page.setViewportSize({ width: 700, height: 900 })
   await expect
     .poll(() =>
       overview.evaluate(root => {
+        const yCtrl = root
+          .querySelector('.eval-pareto-chart__y-control')!
+          .getBoundingClientRect()
         const main = root
           .querySelector('.eval-pareto-chart__main')!
           .getBoundingClientRect()
@@ -1937,6 +1970,7 @@ test('preserves Pareto SVG DOM identity across clicks without unfold blink or ex
           .querySelector('.eval-pareto-chart__aside')!
           .getBoundingClientRect()
         return {
+          yControlStacked: main.top >= yCtrl.bottom - 1,
           stacked: aside.top >= main.bottom - 1,
           noHorizontalOverflow:
             document.documentElement.scrollWidth <= window.innerWidth + 1,
@@ -1945,6 +1979,7 @@ test('preserves Pareto SVG DOM identity across clicks without unfold blink or ex
       })
     )
     .toEqual({
+      yControlStacked: true,
       stacked: true,
       noHorizontalOverflow: true,
       windowWidth: 700,
