@@ -76,7 +76,7 @@ func Execute(ctx context.Context, conn *sql.Conn, statement string, limit uint64
 		return nil, fmt.Errorf("encode query columns: %w", err)
 	}
 
-	querySQL, args := responseQuery(sourceNames, databaseTypes, statement, columnsJSON, limit)
+	querySQL, args := responseQuery(sourceNames, originalNames, databaseTypes, statement, columnsJSON, limit)
 	var raw string
 	if err := conn.QueryRowContext(ctx, querySQL, args...).Scan(&raw); err != nil {
 		return nil, fmt.Errorf("execute read-only query: %w", err)
@@ -156,13 +156,25 @@ func quoteNonFiniteJSON(raw string) string {
 	return out.String()
 }
 
-func responseQuery(names, databaseTypes []string, statement string, columnsJSON []byte, limit uint64) (string, []any) {
-	values := make([]string, len(names))
-	for i, name := range names {
+func isTraceIDColumn(name string) bool {
+	switch strings.ToLower(strings.TrimSpace(name)) {
+	case "trace_id", "linked_trace_id", "traceid", "linkedtraceid":
+		return true
+	default:
+		return false
+	}
+}
+
+func responseQuery(sourceNames, originalNames, databaseTypes []string, statement string, columnsJSON []byte, limit uint64) (string, []any) {
+	values := make([]string, len(sourceNames))
+	for i, name := range sourceNames {
 		quoted := `"` + strings.ReplaceAll(name, `"`, `""`) + `"`
 		values[i] = "to_json(" + quoted + ")"
 		if databaseTypes[i] == "FLOAT" || databaseTypes[i] == "DOUBLE" {
 			values[i] = "otlp_double_json(" + quoted + ")"
+		} else if databaseTypes[i] == "UUID" && (isTraceIDColumn(originalNames[i]) || isTraceIDColumn(name)) {
+			// Render OTel trace ID UUID columns as 32-char wire hex instead of hyphenated UUIDs.
+			values[i] = "to_json(trace_id_wire(" + quoted + "))"
 		}
 	}
 	rowJSON := "json_array(" + strings.Join(values, ", ") + ")"

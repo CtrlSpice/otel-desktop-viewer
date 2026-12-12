@@ -439,3 +439,84 @@ func TestExecuteCountsCommonTypedSpanAttributeValuesByOwningSpan(t *testing.T) {
 		return nil
 	}))
 }
+
+func TestExecuteFormatsTraceIDColumnsWithoutHyphens(t *testing.T) {
+	viewerStore, err := store.NewStore(context.Background(), "", zap.NewNop())
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, viewerStore.Close()) })
+
+	traceID := pcommon.TraceID{0x21, 0xd9, 0x39, 0xb8, 0xd0, 0xe7, 0xdc, 0x71, 0xb4, 0x6a, 0x4f, 0xa5, 0x0c, 0x49, 0x2b, 0x7f}
+	linkedTraceID := pcommon.TraceID{0xaa, 0xbb, 0xcc, 0xdd, 0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb}
+	wantTraceHex := "21d939b8d0e7dc71b46a4fa50c492b7f"
+	wantLinkedHex := "aabbccdd00112233445566778899aabb"
+
+	traces := ptrace.NewTraces()
+	span := traces.ResourceSpans().AppendEmpty().ScopeSpans().AppendEmpty().Spans().AppendEmpty()
+	span.SetTraceID(traceID)
+	span.SetSpanID(pcommon.SpanID{0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08})
+	span.SetName("POST /checkout")
+	link := span.Links().AppendEmpty()
+	link.SetTraceID(linkedTraceID)
+	link.SetSpanID(pcommon.SpanID{0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88})
+
+	logsData := plog.NewLogs()
+	logRec := logsData.ResourceLogs().AppendEmpty().ScopeLogs().AppendEmpty().LogRecords().AppendEmpty()
+	logRec.SetTraceID(traceID)
+	logRec.Body().SetStr("payment started")
+
+	require.NoError(t, viewerStore.WithConn(func(conn driver.Conn) error {
+		if err := spans.Ingest(context.Background(), conn, traces); err != nil {
+			return err
+		}
+		return logs.Ingest(context.Background(), conn, logsData)
+	}))
+
+	require.NoError(t, viewerStore.WithDBRead(func(db *sql.DB) error {
+		conn, err := db.Conn(context.Background())
+		require.NoError(t, err)
+		defer func() { require.NoError(t, conn.Close()) }()
+
+		// 1. logs: trace_id uses 32-hex while non-trace UUID id remains hyphenated.
+		raw, err := query.Execute(context.Background(), conn, `select trace_id, id from logs`, 10)
+		require.NoError(t, err)
+		res := decodeResponse(t, raw)
+		require.Len(t, res.Rows, 1)
+		assert.JSONEq(t, `"`+wantTraceHex+`"`, string(res.Rows[0][0]))
+		var logID string
+		require.NoError(t, json.Unmarshal(res.Rows[0][1], &logID))
+		assert.Contains(t, logID, "-")
+
+		// 2. links: both trace_id and linked_trace_id omit hyphens.
+		raw, err = query.Execute(context.Background(), conn, `select trace_id, linked_trace_id from links`, 10)
+		require.NoError(t, err)
+		res = decodeResponse(t, raw)
+		require.Len(t, res.Rows, 1)
+		assert.JSONEq(t, `"`+wantTraceHex+`"`, string(res.Rows[0][0]))
+		assert.JSONEq(t, `"`+wantLinkedHex+`"`, string(res.Rows[0][1]))
+
+		// 3. Duplicate joined trace_id columns format both columns without hyphens.
+		raw, err = query.Execute(context.Background(), conn, `select s.trace_id, l.trace_id from spans s join logs l on l.trace_id = s.trace_id`, 10)
+		require.NoError(t, err)
+		res = decodeResponse(t, raw)
+		require.Len(t, res.Rows, 1)
+		assert.JSONEq(t, `"`+wantTraceHex+`"`, string(res.Rows[0][0]))
+		assert.JSONEq(t, `"`+wantTraceHex+`"`, string(res.Rows[0][1]))
+
+		// 4. Null UUID trace_id stays JSON null.
+		raw, err = query.Execute(context.Background(), conn, `select null::uuid as trace_id, null::uuid as linked_trace_id`, 10)
+		require.NoError(t, err)
+		res = decodeResponse(t, raw)
+		require.Len(t, res.Rows, 1)
+		assert.JSONEq(t, `null`, string(res.Rows[0][0]))
+		assert.JSONEq(t, `null`, string(res.Rows[0][1]))
+
+		// 5. Round-trip filter with returned 32-hex string works cleanly.
+		raw, err = query.Execute(context.Background(), conn, `select name from spans where trace_id = '`+wantTraceHex+`'`, 10)
+		require.NoError(t, err)
+		res = decodeResponse(t, raw)
+		require.Len(t, res.Rows, 1)
+		assert.JSONEq(t, `"POST /checkout"`, string(res.Rows[0][0]))
+
+		return nil
+	}))
+}
