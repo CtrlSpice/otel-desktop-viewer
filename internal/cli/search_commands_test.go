@@ -388,6 +388,23 @@ func TestMetricsCommandThroughProductionServer(t *testing.T) {
 		descriptions = append(descriptions, description)
 	}
 	assert.ElementsMatch(t, []string{"received request duration", ""}, descriptions)
+
+	// --name filters exact metric name alone and combined with --service.
+	filteredJSON, err := runCLI(t, "metrics", "--endpoint", endpoint, "--all-time", "--name", "duration1", "--json")
+	require.NoError(t, err)
+	var filtered []map[string]json.RawMessage
+	require.NoError(t, json.Unmarshal([]byte(filteredJSON), &filtered))
+	require.Len(t, filtered, 1)
+	assert.JSONEq(t, `"duration1"`, string(filtered[0]["name"]))
+
+	svcFilteredJSON, err := runCLI(t, "metrics", "--endpoint", endpoint, "--all-time", "--service", "checkout", "--name", "duration0", "--json")
+	require.NoError(t, err)
+	require.NoError(t, json.Unmarshal([]byte(svcFilteredJSON), &filtered))
+	require.Len(t, filtered, 1)
+	assert.JSONEq(t, `"duration0"`, string(filtered[0]["name"]))
+
+	_, _, err = execCLI(t, cliOptions{client: offlineHTTPClient(t)}, "metrics", "--name", "   ")
+	require.ErrorContains(t, err, "--name cannot be empty")
 }
 
 func TestTelemetryCommandsAllTimeAnchorLatestAndEmptyHint(t *testing.T) {

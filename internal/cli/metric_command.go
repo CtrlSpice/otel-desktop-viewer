@@ -6,6 +6,7 @@ import (
 	"io"
 	"math"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -30,42 +31,47 @@ func parseMetricQuantiles(raw string) ([]float64, error) {
 }
 
 func newMetricCommand(client *http.Client) *cobra.Command {
-	var endpoint, seriesRef, start, end, quantilesRaw string
-	var view, aggregate, jsonOutput bool
+	var endpoint, seriesRef, service, start, end, quantilesRaw string
+	var view, aggregate, allTime, jsonOutput bool
 	var buckets int64
 	cmd := &cobra.Command{
-		Use:   "metric <metric-ref>",
+		Use:   "metric <metric-ref-or-name>",
 		Short: "📈 Inspect one Metric, its series datapoints, or computed views",
-		Long: "📈 Inspect a Metric descriptor and series catalogue using metricRef from metrics. " +
-			"Pass --series for datapoints, or --view or --aggregate for computed rates and quantiles, optionally bounded by --start and --end.",
-		Example: "  otel-desktop-viewer metric 018f0000-0000-7000-8000-000000000001\n" +
+		Long: "📈 Inspect a Metric descriptor and series catalogue by metricRef or metric name. " +
+			"Pass --series for datapoints, or --view or --aggregate for computed rates and quantiles, bounded by --start, --end, or --all-time.",
+		Example: "  otel-desktop-viewer metric http.server.duration --service checkout --view\n" +
+			"  otel-desktop-viewer metric 018f0000-0000-7000-8000-000000000001\n" +
 			"  otel-desktop-viewer metric 018f0000-0000-7000-8000-000000000001 --series 018f0000-0000-7000-8000-000000000002 --start 2026-10-07T08:00:00Z --end 2026-10-07T09:00:00Z --json\n" +
 			"  otel-desktop-viewer metric 018f0000-0000-7000-8000-000000000001 --view --quantiles 0.5,0.95",
 		Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			cmd.SilenceUsage, cmd.SilenceErrors = true, true
-			ref, err := normalizeDetailRef(args[0], "metric")
-			if err != nil {
-				return err
+			rawTarget := strings.TrimSpace(args[0])
+			if rawTarget == "" {
+				return fmt.Errorf("metric reference or name cannot be empty")
 			}
-			if view && aggregate {
-				return fmt.Errorf("cannot combine --view and --aggregate")
+			if cmd.Flags().Changed("service") && strings.TrimSpace(service) == "" {
+				return fmt.Errorf("--service cannot be empty")
 			}
-			viewMode := view || aggregate
+			if allTime && (cmd.Flags().Changed("start") || cmd.Flags().Changed("end")) {
+				return fmt.Errorf("--all-time cannot be combined with --start or --end")
+			}
 			if buckets < 0 {
 				return fmt.Errorf("--buckets must be non-negative")
-			}
-			if !viewMode && (cmd.Flags().Changed("quantiles") || cmd.Flags().Changed("buckets")) {
-				return fmt.Errorf("--quantiles and --buckets require --view or --aggregate")
 			}
 			if cmd.Flags().Changed("series") && seriesRef == "" {
 				return fmt.Errorf("--series requires a nonempty series reference")
 			}
-			if seriesRef == "" && !viewMode && (cmd.Flags().Changed("start") || cmd.Flags().Changed("end")) {
-				return fmt.Errorf("--start and --end require --series, --view, or --aggregate")
+
+			hasTimeBound := cmd.Flags().Changed("start") || cmd.Flags().Changed("end") || allTime
+			hasViewOpt := cmd.Flags().Changed("quantiles") || cmd.Flags().Changed("buckets")
+			if !view && !aggregate && (hasViewOpt || (hasTimeBound && seriesRef == "")) {
+				view = true
 			}
+			viewMode := view || aggregate
 
 			var quantiles []float64
+			var err error
 			if cmd.Flags().Changed("quantiles") {
 				quantiles, err = parseMetricQuantiles(quantilesRaw)
 				if err != nil {
@@ -82,33 +88,37 @@ func newMetricCommand(client *http.Client) *cobra.Command {
 			}
 
 			bounds := map[string]*uint64{"start": nil, "end": nil}
-			if seriesRef != "" || viewMode {
-				for _, bound := range []struct{ flag, value string }{{"start", start}, {"end", end}} {
-					if cmd.Flags().Changed(bound.flag) {
-						value, err := parseTelemetryTime(bound.value, "--"+bound.flag)
-						if err != nil {
-							return err
-						}
-						bounds[bound.flag] = value
+			for _, bound := range []struct{ flag, value string }{{"start", start}, {"end", end}} {
+				if cmd.Flags().Changed(bound.flag) {
+					value, err := parseTelemetryTime(bound.value, "--"+bound.flag)
+					if err != nil {
+						return err
 					}
+					bounds[bound.flag] = value
 				}
-				if bounds["start"] != nil && bounds["end"] != nil && *bounds["start"] > *bounds["end"] {
-					return fmt.Errorf("--start must not be after --end")
-				}
+			}
+			if bounds["start"] != nil && bounds["end"] != nil && *bounds["start"] > *bounds["end"] {
+				return fmt.Errorf("--start must not be after --end")
+			}
+
+			resolvedEndpoint := resolveCommandEndpoint(cmd, endpoint)
+			ref, err := resolveMetricRef(cmd, client, resolvedEndpoint, rawTarget, strings.TrimSpace(service))
+			if err != nil {
+				return err
 			}
 
 			method := "getMetric"
 			params := map[string]any{"metricRef": ref}
 			if viewMode {
-				if aggregate {
-					method = "getMetricAggregateView"
-				} else {
+				if view {
 					method = "getMetricView"
 					params["sparklineBuckets"] = "0"
+				} else {
+					method = "getMetricAggregateView"
 				}
 				for _, flag := range []string{"start", "end"} {
 					params[flag+"Time"] = nil
-					if bounds[flag] != nil {
+					if !allTime && bounds[flag] != nil {
 						params[flag+"Time"] = telemetryDecimalString(*bounds[flag])
 					}
 				}
@@ -132,13 +142,13 @@ func newMetricCommand(client *http.Client) *cobra.Command {
 				params["seriesRef"] = normalizedSeries
 				for _, flag := range []string{"start", "end"} {
 					params[flag+"Time"] = nil
-					if bounds[flag] != nil {
+					if !allTime && bounds[flag] != nil {
 						params[flag+"Time"] = telemetryDecimalString(*bounds[flag])
 					}
 				}
 			}
 
-			raw, err := requestViewerRPC(cmd.Context(), client, resolveCommandEndpoint(cmd, endpoint), method, params)
+			raw, err := requestViewerRPC(cmd.Context(), client, resolvedEndpoint, method, params)
 			if err != nil {
 				return err
 			}
@@ -164,14 +174,58 @@ func newMetricCommand(client *http.Client) *cobra.Command {
 	}
 	cmd.Flags().StringVar(&endpoint, "endpoint", defaultViewerEndpoint, "Viewer HTTP URL")
 	cmd.Flags().StringVar(&seriesRef, "series", "", "Series reference from the Metric catalogue")
+	cmd.Flags().StringVar(&service, "service", "", "Only match this service when resolving a metric name")
+	cmd.Flags().BoolVar(&allTime, "all-time", false, "Inspect all stored time")
 	cmd.Flags().BoolVar(&view, "view", false, "Return computed series stats, rates, and buckets")
 	cmd.Flags().BoolVar(&aggregate, "aggregate", false, "Return only the cross-series aggregate view")
 	cmd.Flags().StringVar(&quantilesRaw, "quantiles", "", "Histogram quantiles between 0 and 1 (e.g. 0.5,0.95)")
 	cmd.Flags().Int64Var(&buckets, "buckets", 0, "Target chart bucket count (default 1 in view modes)")
-	cmd.Flags().StringVar(&start, "start", "", "Inclusive RFC3339 start time (requires --series, --view, or --aggregate)")
-	cmd.Flags().StringVar(&end, "end", "", "Inclusive RFC3339 end time (requires --series, --view, or --aggregate)")
+	cmd.Flags().StringVar(&start, "start", "", "Inclusive RFC3339 start time")
+	cmd.Flags().StringVar(&end, "end", "", "Inclusive RFC3339 end time")
 	cmd.Flags().BoolVar(&jsonOutput, "json", false, "Emit JSON")
 	return cmd
+}
+
+func resolveMetricRef(ctxCmd *cobra.Command, client *http.Client, endpoint, rawTarget, service string) (string, error) {
+	if ref, err := normalizeDetailRef(rawTarget, "metric"); err == nil {
+		return ref, nil
+	}
+	result, err := requestTelemetrySearch(ctxCmd.Context(), client, endpoint, "searchMetricSummaries", telemetrySearchQuery{
+		Service:         service,
+		ExtraConditions: []map[string]any{metricNameCondition(rawTarget)},
+		Limit:           25,
+	}, metricSummaryFields)
+	if err != nil {
+		return "", err
+	}
+	refIdx := slices.Index(metricSummaryFields, "metricRef")
+	serviceIdx := slices.Index(metricSummaryFields, "serviceName")
+	switch len(result.Rows) {
+	case 0:
+		if service != "" {
+			return "", fmt.Errorf("metric %q not found for service %q. Run 'otel-desktop-viewer metrics --all-time' to list available metrics", rawTarget, service)
+		}
+		return "", fmt.Errorf("metric %q not found. Run 'otel-desktop-viewer metrics --all-time' to list available metrics", rawTarget)
+	case 1:
+		ref, _ := result.Rows[0][refIdx].(string)
+		return normalizeDetailRef(ref, "metric")
+	default:
+		choices := make([]string, 0, len(result.Rows))
+		for _, row := range result.Rows {
+			ref, _ := row[refIdx].(string)
+			svc, _ := row[serviceIdx].(string)
+			if svc == "" {
+				choices = append(choices, ref)
+			} else {
+				choices = append(choices, fmt.Sprintf("%s=%s", svc, ref))
+			}
+		}
+		suffix := ""
+		if result.Truncated {
+			suffix = ", ..."
+		}
+		return "", fmt.Errorf("metric %q matches multiple series groups (%s%s). Pass --service <name> or a specific metricRef", rawTarget, strings.Join(choices, ", "), suffix)
+	}
 }
 
 func formatMetricDetail(raw json.RawMessage, seriesSelected bool) (string, error) {

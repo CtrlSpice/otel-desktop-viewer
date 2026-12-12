@@ -337,13 +337,28 @@ func TestAttributesAllTimeAnchorLatestAndEmptyHint(t *testing.T) {
 	assert.True(t, valsRes.Truncated)
 	assert.Len(t, valsRes.Values, 1)
 
-	// 4. Offline validation catches bad flags and invalid signal/owner-type before contacting viewer.
+	// 4. Singular --signal aliases behave identically to plural forms.
+	for _, tc := range []struct{ singular, plural string }{
+		{singular: "trace", plural: "traces"},
+		{singular: "span", plural: "traces"},
+		{singular: "log", plural: "logs"},
+		{singular: "metric", plural: "metrics"},
+	} {
+		outSingular, _, err := execCLI(t, cliOptions{now: fixedClock(laterNow)}, "attributes", "keys", "--signal", tc.singular, "--anchor", "latest", "--endpoint", endpoint, "--json")
+		require.NoError(t, err, tc.singular)
+		outPlural, _, err := execCLI(t, cliOptions{now: fixedClock(laterNow)}, "attributes", "keys", "--signal", tc.plural, "--anchor", "latest", "--endpoint", endpoint, "--json")
+		require.NoError(t, err, tc.plural)
+		assert.JSONEq(t, outPlural, outSingular, tc.singular)
+	}
+
+	// 5. Offline validation catches bad flags and invalid signal/owner-type before contacting viewer.
 	client := offlineHTTPClient(t)
 	for _, args := range [][]string{
 		{"attributes", "keys", "--anchor", "bad"},
 		{"attributes", "keys", "--all-time", "--since", "1h"},
 		{"attributes", "keys", "--all-time", "--anchor", "latest"},
 		{"attributes", "keys", "--anchor", "latest", "--start", "2026-10-02T08:00:00Z"},
+		{"attributes", "keys", "--signal", "", "--anchor", "latest"},
 		{"attributes", "keys", "--signal", "bad", "--anchor", "latest"},
 		{"attributes", "values", "http.method", "--owner-type", "bad", "--anchor", "latest"},
 	} {

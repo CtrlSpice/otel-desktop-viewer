@@ -15,6 +15,7 @@ FLAGS
       --endpoint string   Viewer HTTP URL (default "http://localhost:8000")
       --json              Emit JSON
       --limit int         Maximum rows to return (default 25)
+      --name string       Only summaries matching this metric name
       --service string    Only summaries for this service
       --since duration    Lookback window (e.g. 30m, 6h) (default 1h0m0s)
       --start string      Inclusive RFC3339 start time

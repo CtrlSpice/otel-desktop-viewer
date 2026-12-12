@@ -48,10 +48,11 @@ type resolvedTelemetryWindow struct {
 }
 
 type telemetrySearchQuery struct {
-	Service   string
-	StartTime *string
-	EndTime   *string
-	Limit     int64
+	Service         string
+	ExtraConditions []map[string]any
+	StartTime       *string
+	EndTime         *string
+	Limit           int64
 }
 
 type telemetrySearchResult struct {
@@ -346,6 +347,49 @@ func telemetryServiceQuery(method, service string) any {
 	}
 }
 
+func telemetryFieldCondition(id, fieldName, operator string, value any) map[string]any {
+	return map[string]any{
+		"id":   id,
+		"type": "condition",
+		"query": map[string]any{
+			"field": map[string]any{
+				"name":        fieldName,
+				"searchScope": "field",
+				"type":        "string",
+			},
+			"fieldOperator": operator,
+			"value":         value,
+		},
+	}
+}
+
+func telemetrySearchCriteria(method string, query telemetrySearchQuery) any {
+	var children []any
+	if serviceCond := telemetryServiceQuery(method, query.Service); serviceCond != nil {
+		children = append(children, serviceCond)
+	}
+	for _, cond := range query.ExtraConditions {
+		if cond != nil {
+			children = append(children, cond)
+		}
+	}
+	switch len(children) {
+	case 0:
+		return nil
+	case 1:
+		return children[0]
+	default:
+		return map[string]any{
+			"id":   "cli-filter-group",
+			"type": "group",
+			"group": map[string]any{
+				"logicalOperator": "AND",
+				"children":        children,
+			},
+		}
+	}
+}
+
 func requestTelemetrySearch(
 	ctx context.Context,
 	client *http.Client,
@@ -357,7 +401,7 @@ func requestTelemetrySearch(
 	raw, err := requestViewerRPC(ctx, client, endpoint, method, map[string]any{
 		"startTime": query.StartTime,
 		"endTime":   query.EndTime,
-		"query":     telemetryServiceQuery(method, query.Service),
+		"query":     telemetrySearchCriteria(method, query),
 		"limit":     query.Limit + 1,
 	})
 	if err != nil {

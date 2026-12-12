@@ -681,7 +681,11 @@ func TestDetailCommandRequestsValidationAndMissingRecords(t *testing.T) {
 				fmt.Fprint(w, `{"jsonrpc":"2.0","id":1,"error":{"code":-32003,"message":"Record not found"}}`)
 			}))
 			defer server.Close()
-			for _, args := range [][]string{{}, {"bad"}, {ref, "extra"}, {ref, "--limit", "1"}} {
+			invalidArgs := [][]string{{}, {ref, "extra"}, {ref, "--limit", "1"}}
+			if command == "log" {
+				invalidArgs = append(invalidArgs, []string{"bad"})
+			}
+			for _, args := range invalidArgs {
 				_, err := runCLI(t, append([]string{command, "--endpoint", server.URL}, args...)...)
 				require.Error(t, err)
 			}
@@ -698,15 +702,18 @@ func TestDetailCommandRequestsValidationAndMissingRecords(t *testing.T) {
 	}
 	client := offlineHTTPClient(t)
 	for _, args := range [][]string{
-		{ref, "--start", "2026-10-07T08:00:00Z"}, {ref, "--end", ""}, {ref, "--series", ""},
-		{ref, "--series", "bad"}, {ref, "--series", ref, "--start", "bad"},
+		{"  "},
+		{ref, "--service", ""},
+		{ref, "--all-time", "--start", "2026-10-07T08:00:00Z"},
+		{ref, "--all-time", "--end", "2026-10-07T09:00:00Z"},
+		{ref, "--end", ""},
+		{ref, "--series", ""},
+		{ref, "--series", "bad"},
+		{ref, "--series", ref, "--start", "bad"},
 		{ref, "--series", ref, "--start", ""},
 		{ref, "--series", ref, "--start", "1969-12-31T23:59:59Z"},
 		{ref, "--series", ref, "--end", "2554-07-21T23:34:33.709551616Z"},
 		{ref, "--series", ref, "--start", "2026-10-07T09:00:00Z", "--end", "2026-10-07T08:00:00Z"},
-		{ref, "--view", "--aggregate"},
-		{ref, "--quantiles", "0.5"},
-		{ref, "--buckets", "5"},
 		{ref, "--view", "--buckets", "-1"},
 		{ref, "--view", "--quantiles", "1.5"},
 		{ref, "--view", "--quantiles", "nan"},
@@ -715,6 +722,35 @@ func TestDetailCommandRequestsValidationAndMissingRecords(t *testing.T) {
 		_, _, err := execCLI(t, cliOptions{client: client}, append([]string{"metric"}, args...)...)
 		require.Error(t, err, "%v", args)
 	}
+
+	// Auto-view flags (--start, --all-time, --quantiles, --buckets) and combined --view --aggregate route to getMetricView.
+	var seenMethods []string
+	var seenStartNull []bool
+	viewServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Method string         `json:"method"`
+			Params map[string]any `json:"params"`
+		}
+		require.NoError(t, json.NewDecoder(r.Body).Decode(&req))
+		seenMethods = append(seenMethods, req.Method)
+		_, hasStart := req.Params["startTime"]
+		seenStartNull = append(seenStartNull, hasStart && req.Params["startTime"] == nil)
+		_, _ = fmt.Fprint(w, `{"jsonrpc":"2.0","id":1,"result":{"metricRef":"`+ref+`","name":"req","unit":"1","metricType":"Sum","datapointCount":"1","lastSeenNs":"1","timeseries":[]}}`)
+	}))
+	defer viewServer.Close()
+
+	for _, args := range [][]string{
+		{ref, "--start", "2026-10-07T08:00:00Z"},
+		{ref, "--all-time"},
+		{ref, "--quantiles", "0.5"},
+		{ref, "--buckets", "5"},
+		{ref, "--view", "--aggregate"},
+	} {
+		_, err := runCLI(t, append([]string{"metric", "--endpoint", viewServer.URL, "--json"}, args...)...)
+		require.NoError(t, err, "%v", args)
+	}
+	assert.Equal(t, []string{"getMetricView", "getMetricView", "getMetricView", "getMetricView", "getMetricView"}, seenMethods)
+	assert.Equal(t, []bool{false, true, true, true, true}, seenStartNull)
 }
 
 func TestDetailCommandJSONPreservesWireTokensAndErrors(t *testing.T) {
@@ -868,4 +904,33 @@ func TestMetricViewFlagsThroughProductionServer(t *testing.T) {
 	require.NoError(t, err)
 	assert.Contains(t, viewHistTable, "SERIES BUCKETS")
 	assert.Contains(t, viewHistTable, "HISTOGRAM AGGREGATE")
+
+	// Metric name resolution works with --all-time and --quantiles without copying UUIDs.
+	byNameOut, err := runCLI(t, "metric", "cli.requests.total", "--all-time", "--endpoint", endpoint)
+	require.NoError(t, err)
+	assert.Contains(t, byNameOut, "cli.requests.total")
+	assert.Contains(t, byNameOut, "SCALAR AGGREGATE")
+
+	_, err = runCLI(t, "metric", "no.such.metric", "--endpoint", endpoint)
+	require.ErrorContains(t, err, `metric "no.such.metric" not found`)
+
+	// Ambiguous metric names across multiple services require --service or metricRef.
+	dupData := pmetric.NewMetrics()
+	dupRM := dupData.ResourceMetrics().AppendEmpty()
+	dupRM.Resource().Attributes().PutStr("service.name", "cli-view-other")
+	dupM := dupRM.ScopeMetrics().AppendEmpty().Metrics().AppendEmpty()
+	dupM.SetName("cli.requests.total")
+	dupDP := dupM.SetEmptyGauge().DataPoints().AppendEmpty()
+	dupDP.SetTimestamp(pcommon.Timestamp(baseNs))
+	dupDP.SetIntValue(1)
+	require.NoError(t, metricsExporter.ConsumeMetrics(ctx, dupData))
+
+	_, err = runCLI(t, "metric", "cli.requests.total", "--endpoint", endpoint)
+	require.ErrorContains(t, err, "matches multiple series groups")
+	require.ErrorContains(t, err, "cli-view-svc")
+	require.ErrorContains(t, err, "cli-view-other")
+
+	disambigOut, err := runCLI(t, "metric", "cli.requests.total", "--service", "cli-view-other", "--endpoint", endpoint)
+	require.NoError(t, err)
+	assert.Contains(t, disambigOut, "cli.requests.total")
 }
