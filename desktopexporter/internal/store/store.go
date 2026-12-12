@@ -161,7 +161,7 @@ func NewStore(ctx context.Context, dbPath string, logger *zap.Logger, opts ...St
 	if dbPath != "" {
 		dbPath = filepath.Clean(dbPath)
 	}
-	handles, _, err := openDatabaseHandles(ctx, dbPath, cfg.memoryCapBytes, logger)
+	handles, err := openDatabaseHandles(ctx, dbPath, cfg.memoryCapBytes, logger)
 	if err != nil {
 		return nil, err
 	}
@@ -173,7 +173,7 @@ func NewStore(ctx context.Context, dbPath string, logger *zap.Logger, opts ...St
 	}, nil
 }
 
-func openDatabaseHandles(ctx context.Context, dbPath string, memoryCapBytes int64, logger *zap.Logger) (databaseHandles, bool, error) {
+func openDatabaseHandles(ctx context.Context, dbPath string, memoryCapBytes int64, logger *zap.Logger) (databaseHandles, error) {
 	commits := commitbridge.New()
 	initialized := false
 	defer func() {
@@ -195,13 +195,13 @@ func openDatabaseHandles(ctx context.Context, dbPath string, memoryCapBytes int6
 	}
 	connector, err := duckdb.NewConnector(dsn, initConn)
 	if err != nil {
-		return databaseHandles{}, false, fmt.Errorf("%w: %w", ErrStoreInitFailed, err)
+		return databaseHandles{}, fmt.Errorf("%w: %w", ErrStoreInitFailed, err)
 	}
 
 	conn, err := connector.Connect(ctx)
 	if err != nil {
 		_ = connector.Close()
-		return databaseHandles{}, true, fmt.Errorf("%w: %w", ErrStoreInitFailed, err)
+		return databaseHandles{}, fmt.Errorf("%w: %w", ErrStoreInitFailed, err)
 	}
 
 	db := sql.OpenDB(connector)
@@ -217,23 +217,23 @@ func openDatabaseHandles(ctx context.Context, dbPath string, memoryCapBytes int6
 		}
 	}()
 	if err := arrowbridge.Load(ctx, conn); err != nil {
-		return databaseHandles{}, true, fmt.Errorf("%w while loading Arrow ingestion: %w", ErrStoreInitFailed, err)
+		return databaseHandles{}, fmt.Errorf("%w while loading Arrow ingestion: %w", ErrStoreInitFailed, err)
 	}
 	schemaInitializationMu.Lock()
 	defer schemaInitializationMu.Unlock()
 
 	migrations, err := schema.Migrations()
 	if err != nil {
-		return databaseHandles{}, true, fmt.Errorf("%w while loading migrations: %w", ErrStoreInitFailed, err)
+		return databaseHandles{}, fmt.Errorf("%w while loading migrations: %w", ErrStoreInitFailed, err)
 	}
 	// Viewer captures are often smaller than DuckDB's default 30,000-row
 	// shredding threshold. Make every row group eligible at checkpoint.
 	if _, err := db.ExecContext(ctx, "set variant_minimum_shredding_size = 0"); err != nil {
-		return databaseHandles{}, true, fmt.Errorf("%w while enabling small-row-group VARIANT shredding: %w", ErrStoreInitFailed, err)
+		return databaseHandles{}, fmt.Errorf("%w while enabling small-row-group VARIANT shredding: %w", ErrStoreInitFailed, err)
 	}
 	schemaCompat, err := initializeSchema(ctx, db, dbPath, logger, schema.Version, migrations)
 	if err != nil {
-		return databaseHandles{}, true, err
+		return databaseHandles{}, err
 	}
 
 	initialized = true
@@ -243,7 +243,7 @@ func openDatabaseHandles(ctx context.Context, dbPath string, memoryCapBytes int6
 		commits:      commits,
 		dbPath:       dbPath,
 		schemaCompat: schemaCompat,
-	}, true, nil
+	}, nil
 }
 
 // Close closes the store and the underlying database connection.

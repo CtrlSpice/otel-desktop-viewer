@@ -461,3 +461,29 @@ func TestGetStats_EvalsRejectionsRespectBuildFlag(t *testing.T) {
 		assert.Equal(t, []string{"traces"}, signals)
 	}
 }
+
+func TestGetStats_LogLastReceivedUsesNewerObservedOnlyLogs(t *testing.T) {
+	t.Parallel()
+	s, ctx := storetest.New(t)
+
+	lg := plog.NewLogs()
+	recs := lg.ResourceLogs().AppendEmpty().ScopeLogs().AppendEmpty().LogRecords()
+
+	explicit := recs.AppendEmpty()
+	explicit.SetTimestamp(pcommon.Timestamp(3))
+	explicit.SetObservedTimestamp(pcommon.Timestamp(4))
+	explicit.Body().SetStr("explicit-ts")
+
+	observedOnly := recs.AppendEmpty()
+	observedOnly.SetTimestamp(0)
+	observedOnly.SetObservedTimestamp(pcommon.Timestamp(6))
+	observedOnly.Body().SetStr("observed-only-ts")
+
+	require.NoError(t, s.WithConn(func(conn driver.Conn) error {
+		return logs.Ingest(ctx, conn, lg)
+	}))
+
+	result := getStats(t, s, ctx)
+	require.NotNil(t, result.Logs.LastReceived)
+	assert.Equal(t, "6", *result.Logs.LastReceived)
+}

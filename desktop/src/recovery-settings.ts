@@ -261,7 +261,263 @@ const POSIX_CLASS_NAMES = new Set([
 
 const SINGLE_LETTER_UNICODE_CATS = new Set(['C', 'L', 'M', 'N', 'P', 'S', 'Z'])
 
-const GO_ONLY_UNICODE_PROPS = new Set(['Any', 'ASCII', 'Assigned'])
+// Canonical Go 1.26 RE2 unicode.Categories, unicode.CategoryAliases, unicode.Scripts,
+// and special tables (Any, ASCII, Assigned), matching regexp/syntax.canonicalName.
+const GO_RE2_UNICODE_CLASSES = new Set([
+  'Adlam',
+  'Ahom',
+  'Anatolianhieroglyphs',
+  'Any',
+  'Arabic',
+  'Armenian',
+  'Ascii',
+  'Assigned',
+  'Avestan',
+  'Balinese',
+  'Bamum',
+  'Bassavah',
+  'Batak',
+  'Bengali',
+  'Bhaiksuki',
+  'Bopomofo',
+  'Brahmi',
+  'Braille',
+  'Buginese',
+  'Buhid',
+  'C',
+  'Canadianaboriginal',
+  'Carian',
+  'Casedletter',
+  'Caucasianalbanian',
+  'Cc',
+  'Cf',
+  'Chakma',
+  'Cham',
+  'Cherokee',
+  'Chorasmian',
+  'Closepunctuation',
+  'Cn',
+  'Cntrl',
+  'Co',
+  'Combiningmark',
+  'Common',
+  'Connectorpunctuation',
+  'Control',
+  'Coptic',
+  'Cs',
+  'Cuneiform',
+  'Currencysymbol',
+  'Cypriot',
+  'Cyprominoan',
+  'Cyrillic',
+  'Dashpunctuation',
+  'Decimalnumber',
+  'Deseret',
+  'Devanagari',
+  'Digit',
+  'Divesakuru',
+  'Dogra',
+  'Duployan',
+  'Egyptianhieroglyphs',
+  'Elbasan',
+  'Elymaic',
+  'Enclosingmark',
+  'Ethiopic',
+  'Finalpunctuation',
+  'Format',
+  'Georgian',
+  'Glagolitic',
+  'Gothic',
+  'Grantha',
+  'Greek',
+  'Gujarati',
+  'Gunjalagondi',
+  'Gurmukhi',
+  'Han',
+  'Hangul',
+  'Hanifirohingya',
+  'Hanunoo',
+  'Hatran',
+  'Hebrew',
+  'Hiragana',
+  'Imperialaramaic',
+  'Inherited',
+  'Initialpunctuation',
+  'Inscriptionalpahlavi',
+  'Inscriptionalparthian',
+  'Javanese',
+  'Kaithi',
+  'Kannada',
+  'Katakana',
+  'Kawi',
+  'Kayahli',
+  'Kharoshthi',
+  'Khitansmallscript',
+  'Khmer',
+  'Khojki',
+  'Khudawadi',
+  'L',
+  'Lao',
+  'Latin',
+  'Lc',
+  'Lepcha',
+  'Letter',
+  'Letternumber',
+  'Limbu',
+  'Lineara',
+  'Linearb',
+  'Lineseparator',
+  'Lisu',
+  'Ll',
+  'Lm',
+  'Lo',
+  'Lowercaseletter',
+  'Lt',
+  'Lu',
+  'Lycian',
+  'Lydian',
+  'M',
+  'Mahajani',
+  'Makasar',
+  'Malayalam',
+  'Mandaic',
+  'Manichaean',
+  'Marchen',
+  'Mark',
+  'Masaramgondi',
+  'Mathsymbol',
+  'Mc',
+  'Me',
+  'Medefaidrin',
+  'Meeteimayek',
+  'Mendekikakui',
+  'Meroiticcursive',
+  'Meroitichieroglyphs',
+  'Miao',
+  'Mn',
+  'Modi',
+  'Modifierletter',
+  'Modifiersymbol',
+  'Mongolian',
+  'Mro',
+  'Multani',
+  'Myanmar',
+  'N',
+  'Nabataean',
+  'Nagmundari',
+  'Nandinagari',
+  'Nd',
+  'Newa',
+  'Newtailue',
+  'Nko',
+  'Nl',
+  'No',
+  'Nonspacingmark',
+  'Number',
+  'Nushu',
+  'Nyiakengpuachuehmong',
+  'Ogham',
+  'Olchiki',
+  'Oldhungarian',
+  'Olditalic',
+  'Oldnortharabian',
+  'Oldpermic',
+  'Oldpersian',
+  'Oldsogdian',
+  'Oldsoutharabian',
+  'Oldturkic',
+  'Olduyghur',
+  'Openpunctuation',
+  'Oriya',
+  'Osage',
+  'Osmanya',
+  'Other',
+  'Otherletter',
+  'Othernumber',
+  'Otherpunctuation',
+  'Othersymbol',
+  'P',
+  'Pahawhhmong',
+  'Palmyrene',
+  'Paragraphseparator',
+  'Paucinhau',
+  'Pc',
+  'Pd',
+  'Pe',
+  'Pf',
+  'Phagspa',
+  'Phoenician',
+  'Pi',
+  'Po',
+  'Privateuse',
+  'Ps',
+  'Psalterpahlavi',
+  'Punct',
+  'Punctuation',
+  'Rejang',
+  'Runic',
+  'S',
+  'Samaritan',
+  'Saurashtra',
+  'Sc',
+  'Separator',
+  'Sharada',
+  'Shavian',
+  'Siddham',
+  'Signwriting',
+  'Sinhala',
+  'Sk',
+  'Sm',
+  'So',
+  'Sogdian',
+  'Sorasompeng',
+  'Soyombo',
+  'Spaceseparator',
+  'Spacingmark',
+  'Sundanese',
+  'Surrogate',
+  'Sylotinagri',
+  'Symbol',
+  'Syriac',
+  'Tagalog',
+  'Tagbanwa',
+  'Taile',
+  'Taitham',
+  'Taiviet',
+  'Takri',
+  'Tamil',
+  'Tangsa',
+  'Tangut',
+  'Telugu',
+  'Thaana',
+  'Thai',
+  'Tibetan',
+  'Tifinagh',
+  'Tirhuta',
+  'Titlecaseletter',
+  'Toto',
+  'Ugaritic',
+  'Unassigned',
+  'Uppercaseletter',
+  'Vai',
+  'Vithkuqi',
+  'Wancho',
+  'Warangciti',
+  'Yezidi',
+  'Yi',
+  'Z',
+  'Zanabazarsquare',
+  'Zl',
+  'Zp',
+  'Zs',
+])
+
+function canonicalizeGoUnicodeName(name: string): string | null {
+  if (!/^[A-Za-z_ -]+$/.test(name)) return null
+  const stripped = name.replace(/[_ -]+/g, '')
+  if (!stripped) return null
+  return stripped[0]!.toUpperCase() + stripped.slice(1).toLowerCase()
+}
 
 function isHexDigit(ch: string): boolean {
   return (
@@ -284,14 +540,8 @@ function isAsciiAlnum(ch: string): boolean {
 }
 
 function isValidGoUnicodeProperty(name: string): boolean {
-  if (!/^[A-Za-z_]+$/.test(name)) return false
-  if (GO_ONLY_UNICODE_PROPS.has(name)) return true
-  try {
-    new RegExp(`\\p{${name}}`, 'u')
-    return true
-  } catch {
-    return false
-  }
+  const canonical = canonicalizeGoUnicodeName(name)
+  return canonical !== null && GO_RE2_UNICODE_CLASSES.has(canonical)
 }
 
 type RepeatQuantifierMatch = {
@@ -417,7 +667,7 @@ function isValidGoRe2Pattern(expr: string): boolean {
         pos += 1
         return { ok: true, isClass: true, codePoint: -1 }
       }
-      if (!SINGLE_LETTER_UNICODE_CATS.has(expr[pos]!)) {
+      if (!SINGLE_LETTER_UNICODE_CATS.has(expr[pos]!.toUpperCase())) {
         return { ok: false, isClass: false, codePoint: 0 }
       }
       pos += 1
@@ -431,7 +681,7 @@ function isValidGoRe2Pattern(expr: string): boolean {
         count += 1
       }
       const digits = expr.slice(start, pos)
-      if (esc !== '0' && digits.length < 3) {
+      if (esc !== '0' && digits.length < 2) {
         return { ok: false, isClass: false, codePoint: 0 }
       }
       const cp = Number.parseInt(digits, 8)
@@ -899,6 +1149,36 @@ export function mergeStartupPortsIntoSettingsJson(
     grpcPort: ports.grpcPort,
   }
   return `${JSON.stringify(merged, null, 2)}\n`
+}
+
+export type RecoverySettingsAccess = {
+  read: () => Promise<Uint8Array>
+  write: (bytes: Uint8Array) => Promise<void>
+  isAborted?: () => boolean
+}
+
+export async function saveStartupPortsSnapshot(
+  access: RecoverySettingsAccess,
+  ports: StartupPorts
+): Promise<boolean> {
+  let existingBytes: Uint8Array | null
+  try {
+    existingBytes = await access.read()
+  } catch (err) {
+    if (err instanceof Error && 'code' in err && err.code === 'ENOENT') {
+      existingBytes = null
+    } else {
+      throw err
+    }
+  }
+  if (access.isAborted?.()) {
+    return false
+  }
+  const existingText =
+    existingBytes === null ? null : new TextDecoder().decode(existingBytes)
+  const mergedJson = mergeStartupPortsIntoSettingsJson(existingText, ports)
+  await access.write(utf8PatternEncoder.encode(mergedJson))
+  return !access.isAborted?.()
 }
 
 export function hasPortCliFlag(args: ReadonlyArray<string>): boolean {

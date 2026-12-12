@@ -115,16 +115,19 @@ func SaveFile(path string, values FileValues) error {
 		return err
 	}
 
-	dir := filepath.Dir(path)
-	if err := EnsurePrivateDir(dir); err != nil {
-		return fmt.Errorf("%w: %v", ErrSettingsFile, err)
-	}
-
 	encoded, err := json.MarshalIndent(resolved.Saved, "", "  ")
 	if err != nil {
 		return fmt.Errorf("%w: encode settings: %v", ErrSettingsFile, err)
 	}
 	encoded = append(encoded, '\n')
+	if len(encoded) > MaxSettingsFileBytes {
+		return fmt.Errorf("%w: %w: settings file exceeds %d bytes", ErrSettingsFile, ErrInvalidSettings, MaxSettingsFileBytes)
+	}
+
+	dir := filepath.Dir(path)
+	if err := EnsurePrivateDir(dir); err != nil {
+		return fmt.Errorf("%w: %v", ErrSettingsFile, err)
+	}
 
 	tmp, err := os.CreateTemp(dir, ".settings-*.tmp")
 	if err != nil {

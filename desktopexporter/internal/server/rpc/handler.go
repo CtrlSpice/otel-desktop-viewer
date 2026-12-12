@@ -154,11 +154,11 @@ func (h *Handler) Handle(ctx context.Context, req *jsonrpc2.Request) (any, error
 	case "getMetricAggregateView":
 		return h.getMetricAggregateView(ctx, req)
 	case "clearTraces":
-		return h.clearTraces(ctx)
+		return h.clearTraces(ctx, req)
 	case "clearLogs":
-		return h.clearLogs(ctx)
+		return h.clearLogs(ctx, req)
 	case "clearMetrics":
-		return h.clearMetrics(ctx)
+		return h.clearMetrics(ctx, req)
 	case "deleteMetric":
 		return h.deleteMetric(ctx, req)
 	case "deleteSpansByTraceID":
@@ -178,7 +178,7 @@ func (h *Handler) Handle(ctx context.Context, req *jsonrpc2.Request) (any, error
 	case "getTraceAttributeDefinitionsByTraceID":
 		return h.getTraceAttributeDefinitionsByTraceID(ctx, req)
 	case "getStats":
-		return h.getStats(ctx)
+		return h.getStats(ctx, req)
 	case "discoverTelemetry":
 		return h.discoverTelemetry(ctx, req)
 	case "getTraceSpanCount":
@@ -192,9 +192,13 @@ func (h *Handler) Handle(ctx context.Context, req *jsonrpc2.Request) (any, error
 
 func (h *Handler) clearSignal(
 	ctx context.Context,
+	req *jsonrpc2.Request,
 	clear func(context.Context, *sql.DB) error,
 	successMessage string,
 ) (any, error) {
+	if err := validateNoParams(req.Params); err != nil {
+		return nil, err
+	}
 	// Clear removes owning rows and their search catalogue atomically.
 	err := h.store.WithDBWrite(func(db *sql.DB) error {
 		return clear(ctx, db)
@@ -205,7 +209,10 @@ func (h *Handler) clearSignal(
 	return successMessage, nil
 }
 
-func (h *Handler) getStats(ctx context.Context) (any, error) {
+func (h *Handler) getStats(ctx context.Context, req *jsonrpc2.Request) (any, error) {
+	if err := validateNoParams(req.Params); err != nil {
+		return nil, err
+	}
 	retentionCap := h.store.RetentionCap()
 
 	return handlerRead(ctx, h, func(db *sql.DB) (json.RawMessage, error) {

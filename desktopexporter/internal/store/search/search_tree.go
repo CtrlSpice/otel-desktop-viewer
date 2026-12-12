@@ -385,14 +385,22 @@ func BuildOperatorCondition(resolved ResolvedExpression, query *Query, params *[
 	case "=", "!=", ">", ">=", "<", "<=":
 		*params = append(*params, NamedParam{paramName, bindValue})
 		operatorString = operator + " " + parameter
-	// DuckDB uses ~ and !~ as full-match regex operators. !~ on NULL yields
-	// NULL and excludes the row, matching NOT LIKE behavior.
+	// DuckDB's regexp_full_match requires a full-string match (~ is partial).
+	// On NULL it yields NULL, so negated matches exclude NULL just like NOT LIKE.
 	case "REGEXP":
 		*params = append(*params, NamedParam{paramName, bindValue})
-		operatorString = "~ " + parameter
+		target := expression
+		if hasPlaceholder {
+			target = strings.TrimSpace(strings.ReplaceAll(expression, condToken, ""))
+		}
+		return "regexp_full_match(" + target + ", " + parameter + ")", nil
 	case "NOT REGEXP":
 		*params = append(*params, NamedParam{paramName, bindValue})
-		operatorString = "!~ " + parameter
+		target := expression
+		if hasPlaceholder {
+			target = strings.TrimSpace(strings.ReplaceAll(expression, condToken, ""))
+		}
+		return "not regexp_full_match(" + target + ", " + parameter + ")", nil
 	case "LIKE", "NOT LIKE":
 		*params = append(*params, NamedParam{paramName, bindValue})
 		operatorString = strings.ToLower(operator) + " " + parameter

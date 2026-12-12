@@ -76,9 +76,18 @@ export function selectionToQueryRangeMs(
       options?.presetAnchor === 'latest' && options.latestDataMs != null
         ? options.latestDataMs
         : nowMs
-    return { startTime: endMs - selection.durationMs, endTime: endMs }
+    return {
+      startTime: Math.max(0, endMs - selection.durationMs),
+      endTime: Math.max(0, endMs),
+    }
   }
   return { startTime: selection.start, endTime: selection.end }
+}
+
+function toNonNegativeNs(ms: number | null): bigint | null {
+  if (ms === null) return null
+  const ns = BigInt(ms) * 1_000_000n
+  return ns < 0n ? 0n : ns
 }
 
 /** Convert a picker selection to the absolute Unix nanoseconds query APIs use. */
@@ -93,8 +102,8 @@ export function selectionToQueryRangeNs(
     options
   )
   return {
-    startTime: startTime === null ? null : BigInt(startTime) * 1_000_000n,
-    endTime: endTime === null ? null : BigInt(endTime) * 1_000_000n,
+    startTime: toNonNegativeNs(startTime),
+    endTime: toNonNegativeNs(endTime),
   }
 }
 
@@ -253,6 +262,7 @@ function createTimeContext(): TimeContext {
         : 3_600_000
   )
   let autoAnchorEligible = restoredAnchor === null
+  let explicitLiveAnchor = false
 
   // The absolute window currently frozen in the URL. Presets stay live in
   // memory while the URL holds this fixed start/end snapshot, so the two
@@ -303,6 +313,7 @@ function createTimeContext(): TimeContext {
   function setPresetAnchor(anchor: PresetAnchor) {
     presetAnchor = anchor
     autoAnchorEligible = false
+    explicitLiveAnchor = false
     localStorage.setItem('time-preset-anchor', anchor)
     if (selection.type === 'preset') {
       syncUrl()
@@ -313,6 +324,7 @@ function createTimeContext(): TimeContext {
     const prevPresetAnchor = presetAnchor
     presetAnchor = 'now'
     autoAnchorEligible = false
+    explicitLiveAnchor = true
     if (localStorage.getItem('time-preset-anchor')) {
       localStorage.setItem('time-preset-anchor', 'now')
     }
@@ -338,12 +350,16 @@ function createTimeContext(): TimeContext {
       latestDataMs = nextMs
     }
     if (nextMs === null) {
-      if (!parsePresetAnchor(localStorage.getItem('time-preset-anchor'))) {
+      if (
+        !explicitLiveAnchor &&
+        !parsePresetAnchor(localStorage.getItem('time-preset-anchor'))
+      ) {
         presetAnchor = 'now'
         autoAnchorEligible = true
       }
     } else if (
       autoAnchorEligible &&
+      !explicitLiveAnchor &&
       !parsePresetAnchor(localStorage.getItem('time-preset-anchor')) &&
       selection.type === 'preset' &&
       Date.now() - nextMs > selection.durationMs
@@ -365,6 +381,7 @@ function createTimeContext(): TimeContext {
     const prevLatestDataMs = latestDataMs
     const prevPresetAnchor = presetAnchor
     latestDataMs = null
+    explicitLiveAnchor = false
     if (!parsePresetAnchor(localStorage.getItem('time-preset-anchor'))) {
       presetAnchor = 'now'
       autoAnchorEligible = true

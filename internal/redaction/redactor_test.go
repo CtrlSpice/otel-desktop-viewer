@@ -381,3 +381,52 @@ func TestWithCustomRulesValidationAndHotSwap(t *testing.T) {
 	live.Store(custom)
 	assert.Equal(t, "opened ****/secret", sendLog("opened /Users/moya/secret"))
 }
+
+func TestOverlappingAndChainedValuePatternsResolveAgainstOriginalInput(t *testing.T) {
+	cases := []struct {
+		name     string
+		patterns []string
+		input    string
+		want     string
+	}{
+		{
+			name:     "prefix pattern followed by longer overlapping pattern",
+			patterns: []string{`job-[0-9]+`, `job-[0-9]+/[a-z]+`},
+			input:    "job-7/private",
+			want:     "****",
+		},
+		{
+			name:     "longer pattern followed by prefix pattern",
+			patterns: []string{`job-[0-9]+/[a-z]+`, `job-[0-9]+`},
+			input:    "job-7/private",
+			want:     "****",
+		},
+		{
+			name:     "staggered partial overlap merges into one mask",
+			patterns: []string{`alpha_[0-9]+`, `[0-9]+_omega`},
+			input:    "prefix alpha_123_omega suffix",
+			want:     "prefix **** suffix",
+		},
+		{
+			name:     "does not chain onto synthetic mask output",
+			patterns: []string{`secret`, `\*\*\*\*/suffix`},
+			input:    "secret/suffix",
+			want:     "****/suffix",
+		},
+		{
+			name:     "non-overlapping adjacent matches mask independently",
+			patterns: []string{`foo`, `bar`},
+			input:    "foobar",
+			want:     "********",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			r, err := WithCustomRules(nil, tc.patterns)
+			require.NoError(t, err)
+			assert.Equal(t, tc.want, r.String(tc.input))
+			assert.Equal(t, []byte(tc.want), r.Bytes([]byte(tc.input)))
+		})
+	}
+}

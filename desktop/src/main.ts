@@ -25,9 +25,9 @@ import {
 import {
   hasPortCliFlag,
   isAuthorizedRecoverySender,
-  mergeStartupPortsIntoSettingsJson,
   parseSavedStartupPorts,
   parseStartupPortsPayload,
+  saveStartupPortsSnapshot,
   type RecoveryState,
   type StartupPorts,
   type StartupPortsInput,
@@ -977,24 +977,16 @@ async function retryStartupFromRecovery(ports?: StartupPorts): Promise<void> {
   const run = (async (): Promise<void> => {
     try {
       if (ports) {
-        const existingBytes = await readSettingsSnapshot(
-          resolvedSettingsFilePath
-        ).catch(() => null)
-        if (isQuitting() || controller.signal.aborted) {
-          return
-        }
-        const existingText = existingBytes
-          ? Buffer.from(existingBytes).toString('utf8')
-          : null
-        const mergedJson = mergeStartupPortsIntoSettingsJson(
-          existingText,
+        const saved = await saveStartupPortsSnapshot(
+          {
+            read: () => readFile(resolvedSettingsFilePath),
+            write: bytes =>
+              writeSettingsSnapshot(resolvedSettingsFilePath, bytes),
+            isAborted: () => isQuitting() || controller.signal.aborted,
+          },
           ports
         )
-        await writeSettingsSnapshot(
-          resolvedSettingsFilePath,
-          Buffer.from(mergedJson, 'utf8')
-        )
-        if (isQuitting() || controller.signal.aborted) {
+        if (!saved) {
           return
         }
       }

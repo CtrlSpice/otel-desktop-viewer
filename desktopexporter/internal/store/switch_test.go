@@ -189,6 +189,56 @@ func TestStoreSwitchRollsBackOnErrors(t *testing.T) {
 		require.NoError(t, readErr, "file not created by openDatabaseHandles must not be unlinked")
 		assert.Equal(t, "not-our-duckdb-file", string(data))
 	})
+
+	t.Run("create does not adopt or delete valid competing duckdb capture raced before publish", func(t *testing.T) {
+		createValidCompetingCapture := func(path, body string) {
+			t.Helper()
+			competing, err := NewStore(ctx, path, zap.NewNop())
+			require.NoError(t, err)
+			insertNamedLog(t, competing, body)
+			require.NoError(t, competing.Close())
+		}
+
+		// S1: onActivated succeeds -> must still reject with ErrDatabaseAlreadyExists and leave competing rows intact.
+		targetAdopt := filepath.Join(dir, "raced-valid-adopt.duckdb")
+		beforeCreateConnectorHook = func() {
+			createValidCompetingCapture(targetAdopt, "competing-capture-s1")
+		}
+		t.Cleanup(func() { beforeCreateConnectorHook = nil })
+
+		err := s.CreateDatabase(ctx, targetAdopt, func() error {
+			t.Fatal("onActivated must not run when competing capture already exists")
+			return nil
+		})
+		require.ErrorIs(t, err, ErrDatabaseAlreadyExists)
+		assert.Equal(t, firstPath, s.DBPath())
+
+		reopened, openErr := NewStore(ctx, targetAdopt, zap.NewNop())
+		require.NoError(t, openErr)
+		assert.Equal(t, []string{"competing-capture-s1"}, logBodies(t, reopened))
+		require.NoError(t, reopened.Close())
+
+		// S2: onActivated returns an error -> must still reject with ErrDatabaseAlreadyExists and leave competing file intact.
+		targetDelete := filepath.Join(dir, "raced-valid-delete.duckdb")
+		beforeCreateConnectorHook = func() {
+			createValidCompetingCapture(targetDelete, "competing-capture-s2")
+		}
+
+		err = s.CreateDatabase(ctx, targetDelete, func() error {
+			return errors.New("persist selection failed")
+		})
+		require.ErrorIs(t, err, ErrDatabaseAlreadyExists)
+		assert.Equal(t, firstPath, s.DBPath())
+
+		reopened2, openErr2 := NewStore(ctx, targetDelete, zap.NewNop())
+		require.NoError(t, openErr2)
+		assert.Equal(t, []string{"competing-capture-s2"}, logBodies(t, reopened2))
+		require.NoError(t, reopened2.Close())
+
+		matches, globErr := filepath.Glob(filepath.Join(dir, ".create-*"))
+		require.NoError(t, globErr)
+		assert.Empty(t, matches, "staging directories should be cleaned up")
+	})
 }
 
 func TestStoreSchemaCompatibilityConcurrentWithSwitches(t *testing.T) {

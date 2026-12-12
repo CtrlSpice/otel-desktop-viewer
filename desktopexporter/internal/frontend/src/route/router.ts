@@ -134,7 +134,13 @@ export function signalIdFromPath(
   if (!path.startsWith(prefix)) return null
   const segment = path.slice(prefix.length).split('/')[0]
   if (!segment) return null
-  const id = decodeURIComponent(segment)
+  let id: string
+  try {
+    id = decodeURIComponent(segment)
+  } catch (err) {
+    if (err instanceof URIError) return null
+    throw err
+  }
   // Trace responses use lowercase, undashed OTLP IDs. Normalize accepted URL
   // spellings before selection and exact Details identity checks.
   if (

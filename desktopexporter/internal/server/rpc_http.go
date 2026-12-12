@@ -56,7 +56,7 @@ func (s *Server) rpcHandler(writer http.ResponseWriter, request *http.Request) {
 	}
 
 	rpcRequest, ok := message.(*jsonrpc2.Request)
-	if !ok {
+	if !ok || !rpcRequest.ID.IsValid() {
 		rpcError = jsonrpc2.ErrInvalidRequest
 		responseBytes = s.sendJSONRPCResponse(ctx, writer, jsonrpc2.ID{}, nil, rpcError)
 		return

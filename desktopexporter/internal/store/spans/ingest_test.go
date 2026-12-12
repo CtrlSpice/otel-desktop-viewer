@@ -665,3 +665,67 @@ func TestSpanNumericEnumsRoundTripAndRemainSearchable(t *testing.T) {
 	require.Len(t, summaries, 1)
 	assert.Equal(t, float64(1), summaries[0]["errorCount"], "only status code 2 is an error")
 }
+
+func TestIngest_FailedSpanDoesNotSuppressValidDuplicateContender(t *testing.T) {
+	t.Parallel()
+	s, ctx := storetest.New(t)
+
+	traceID := storetest.MustDecodeTraceID("000000000000000000000000000000dd")
+	spanID := storetest.MustDecodeSpanID("0000000000000001")
+	invalidUTF8 := string([]byte{0xff, 0xfe})
+
+	t.Run("second valid contender succeeds when first fails", func(t *testing.T) {
+		tr := ptrace.NewTraces()
+		ss := tr.ResourceSpans().AppendEmpty().ScopeSpans().AppendEmpty()
+
+		bad := ss.Spans().AppendEmpty()
+		bad.SetTraceID(traceID)
+		bad.SetSpanID(spanID)
+		bad.SetName(invalidUTF8)
+
+		good := ss.Spans().AppendEmpty()
+		good.SetTraceID(traceID)
+		good.SetSpanID(spanID)
+		good.SetName("valid-retry")
+
+		rep, err := ingestReport(t, s, tr)
+		require.NoError(t, err)
+		require.Equal(t, 1, rep.Count(), "only the failing contender should be rejected")
+		assert.Equal(t, 0, rep.Items[0].Ordinal)
+		assert.NotErrorIs(t, rep.Items[0].Reason, spans.ErrSpanAlreadyStored)
+
+		assert.Equal(t, 1, storetest.CountRows(t, s, ctx, "select count(*) from spans"))
+		assert.Equal(t, 1, storetest.CountRows(t, s, ctx, "select count(*) from spans where name = 'valid-retry'"))
+
+		rejections := readRejections(t, s)
+		require.Len(t, rejections, 1)
+		assert.Equal(t, "span_refused", rejections[0].kind)
+		assert.EqualValues(t, 1, rejections[0].occurrences)
+	})
+
+	t.Run("all failing contenders leave zero rows and no dangling already-stored sample", func(t *testing.T) {
+		s2, ctx2 := storetest.New(t)
+		tr := ptrace.NewTraces()
+		ss := tr.ResourceSpans().AppendEmpty().ScopeSpans().AppendEmpty()
+
+		for range 2 {
+			bad := ss.Spans().AppendEmpty()
+			bad.SetTraceID(traceID)
+			bad.SetSpanID(spanID)
+			bad.SetName(invalidUTF8)
+		}
+
+		rep, err := ingestReport(t, s2, tr)
+		require.NoError(t, err)
+		require.Equal(t, 2, rep.Count())
+		for _, item := range rep.Items {
+			assert.NotErrorIs(t, item.Reason, spans.ErrSpanAlreadyStored)
+		}
+
+		assert.Zero(t, storetest.CountRows(t, s2, ctx2, "select count(*) from spans"))
+		rejections := readRejections(t, s2)
+		require.Len(t, rejections, 1)
+		assert.Equal(t, "span_refused", rejections[0].kind)
+		assert.EqualValues(t, 2, rejections[0].occurrences)
+	})
+}

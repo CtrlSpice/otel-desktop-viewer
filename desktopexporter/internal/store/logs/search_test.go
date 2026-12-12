@@ -525,9 +525,11 @@ func TestRegexpSearchExecutes(t *testing.T) {
 		return out
 	}
 
-	// ~ is a full match, so the pattern spans the whole body.
+	// regexp_full_match requires the pattern to span the entire value.
 	assert.Len(t, run("REGEXP", "checkout.*"), 1)
 	assert.Len(t, run("NOT REGEXP", "checkout.*"), 1)
+	assert.Len(t, run("REGEXP", "checkout"), 0)
+	assert.Len(t, run("NOT REGEXP", "checkout"), 2)
 	assert.Len(t, run("REGEXP", ".*"), 2)
 	assert.Len(t, run("LIKE", "checkout%"), 1)
 	assert.Len(t, run("NOT LIKE", "checkout%"), 1)
@@ -714,4 +716,43 @@ func TestLogTimePredicateNullHandling(t *testing.T) {
 		bodies[i] = row.BodyPreview
 	}
 	assert.ElementsMatch(t, []string{"null-ts-in-window", "zero-ts-in-window", "in-window-null-obs"}, bodies)
+}
+
+func TestSearchLogsRegexpUsesFullStringMatchOnAttributes(t *testing.T) {
+	t.Parallel()
+	s, ctx := storetest.New(t)
+	ld := plog.NewLogs()
+	lr := ld.ResourceLogs().AppendEmpty().ScopeLogs().AppendEmpty().LogRecords().AppendEmpty()
+	lr.SetTimestamp(pcommon.Timestamp(100))
+	lr.Attributes().PutStr("s", "ab")
+	require.NoError(t, s.WithConn(func(conn driver.Conn) error {
+		return logs.Ingest(ctx, conn, ld)
+	}))
+
+	runAttr := func(operator, pattern string) []any {
+		tree := &search.QueryNode{
+			Type: "condition",
+			Query: &search.Query{
+				Field: &search.FieldDefinition{
+					Owner: "log",
+					Path:  []any{"attributes", "s"},
+					Type:  "string",
+				},
+				FieldOperator: operator,
+				Value:         pattern,
+			},
+		}
+		raw, err := storetest.Read(s, func(db *sql.DB) (json.RawMessage, error) {
+			return logs.Search(ctx, db, store.BoundedTimeRange(0, 200), tree)
+		})
+		require.NoError(t, err)
+		var out []any
+		require.NoError(t, json.Unmarshal(raw, &out))
+		return out
+	}
+
+	assert.Empty(t, runAttr("REGEXP", "a"))
+	assert.Len(t, runAttr("NOT REGEXP", "a"), 1)
+	assert.Len(t, runAttr("REGEXP", "ab"), 1)
+	assert.Empty(t, runAttr("NOT REGEXP", "ab"))
 }

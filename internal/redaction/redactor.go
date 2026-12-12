@@ -2,9 +2,11 @@ package redaction
 
 import (
 	"bytes"
+	"cmp"
 	"fmt"
 	"regexp"
 	"regexp/syntax"
+	"slices"
 	"sort"
 	"strings"
 	"unicode/utf8"
@@ -163,32 +165,92 @@ func (r *Redactor) IsBlockedKey(key string) bool {
 	return false
 }
 
-// String masks any substrings in s matching configured blocked value patterns.
-func (r *Redactor) String(s string) string {
-	if r == nil || s == "" {
-		return s
-	}
-	out := s
-	for _, re := range r.valuePatterns {
-		out = re.ReplaceAllString(out, Mask)
-	}
-	return out
+type redactInterval struct {
+	start int
+	end   int
 }
 
-// Bytes masks any byte slices matching configured blocked value patterns while
-// preserving arbitrary binary bytes when no secret pattern matches.
+func mergeRedactIntervals(intervals []redactInterval) []redactInterval {
+	if len(intervals) <= 1 {
+		return intervals
+	}
+	slices.SortFunc(intervals, func(a, b redactInterval) int {
+		if a.start != b.start {
+			return cmp.Compare(a.start, b.start)
+		}
+		return cmp.Compare(b.end, a.end)
+	})
+	merged := intervals[:1]
+	for _, next := range intervals[1:] {
+		cur := &merged[len(merged)-1]
+		if next.start < cur.end || (next.start == cur.end && next.start == next.end) {
+			if next.end > cur.end {
+				cur.end = next.end
+			}
+			continue
+		}
+		merged = append(merged, next)
+	}
+	return merged
+}
+
+func (r *Redactor) matchedIntervals(findAll func(*regexp.Regexp) [][]int) []redactInterval {
+	var intervals []redactInterval
+	for _, re := range r.valuePatterns {
+		for _, loc := range findAll(re) {
+			intervals = append(intervals, redactInterval{start: loc[0], end: loc[1]})
+		}
+	}
+	return mergeRedactIntervals(intervals)
+}
+
+// String masks any substrings in s matching configured blocked value patterns
+// in a single pass against the original string.
+func (r *Redactor) String(s string) string {
+	if r == nil || s == "" || len(r.valuePatterns) == 0 {
+		return s
+	}
+	intervals := r.matchedIntervals(func(re *regexp.Regexp) [][]int {
+		return re.FindAllStringIndex(s, -1)
+	})
+	if len(intervals) == 0 {
+		return s
+	}
+	var out strings.Builder
+	out.Grow(len(s))
+	pos := 0
+	for _, iv := range intervals {
+		out.WriteString(s[pos:iv.start])
+		out.WriteString(Mask)
+		pos = iv.end
+	}
+	out.WriteString(s[pos:])
+	return out.String()
+}
+
+// Bytes masks any byte slices matching configured blocked value patterns in a
+// single pass while preserving arbitrary binary bytes when no pattern matches.
 func (r *Redactor) Bytes(b []byte) []byte {
 	if len(b) == 0 {
 		return bytes.Clone(b)
 	}
-	out := bytes.Clone(b)
-	if r == nil {
-		return out
+	if r == nil || len(r.valuePatterns) == 0 {
+		return bytes.Clone(b)
 	}
-	maskBytes := []byte(Mask)
-	for _, re := range r.valuePatterns {
-		out = re.ReplaceAll(out, maskBytes)
+	intervals := r.matchedIntervals(func(re *regexp.Regexp) [][]int {
+		return re.FindAllIndex(b, -1)
+	})
+	if len(intervals) == 0 {
+		return bytes.Clone(b)
 	}
+	out := make([]byte, 0, len(b))
+	pos := 0
+	for _, iv := range intervals {
+		out = append(out, b[pos:iv.start]...)
+		out = append(out, Mask...)
+		pos = iv.end
+	}
+	out = append(out, b[pos:]...)
 	return out
 }
 

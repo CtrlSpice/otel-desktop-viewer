@@ -216,20 +216,20 @@ func TestBuildOperatorCondition(t *testing.T) {
 			expectedParams: []NamedParam{{"value_2", "NULL"}},
 		},
 		{
-			// DuckDB uses ~ and !~ rather than infix REGEXP.
-			name:           "REGEXP maps to the ~ operator",
+			// DuckDB's regexp_full_match requires a full-string match (~ is partial).
+			name:           "REGEXP maps to regexp_full_match",
 			expression:     "Name",
 			operator:       "REGEXP",
 			value:          "foo.*",
-			expectedSQL:    "Name ~ $3",
+			expectedSQL:    "regexp_full_match(Name, $3)",
 			expectedParams: []NamedParam{{"value_2", "foo.*"}},
 		},
 		{
-			name:           "NOT REGEXP maps to the !~ operator",
+			name:           "NOT REGEXP maps to negated regexp_full_match",
 			expression:     "Name",
 			operator:       "NOT REGEXP",
 			value:          "foo.*",
-			expectedSQL:    "Name !~ $3",
+			expectedSQL:    "not regexp_full_match(Name, $3)",
 			expectedParams: []NamedParam{{"value_2", "foo.*"}},
 		},
 		{
@@ -285,6 +285,22 @@ func TestBuildOperatorCondition(t *testing.T) {
 			value:          "",
 			expectedSQL:    "s.SearchText is null",
 			expectedParams: nil,
+		},
+		{
+			name:           "placeholder expression REGEXP",
+			expression:     "s.SearchText {COND}",
+			operator:       "REGEXP",
+			value:          "foo.*",
+			expectedSQL:    "regexp_full_match(s.SearchText, $3)",
+			expectedParams: []NamedParam{{"value_2", "foo.*"}},
+		},
+		{
+			name:           "placeholder expression NOT REGEXP",
+			expression:     "s.SearchText {COND}",
+			operator:       "NOT REGEXP",
+			value:          "foo.*",
+			expectedSQL:    "not regexp_full_match(s.SearchText, $3)",
+			expectedParams: []NamedParam{{"value_2", "foo.*"}},
 		},
 		{
 			name:        "wire ID field strips dashes and lowercases",

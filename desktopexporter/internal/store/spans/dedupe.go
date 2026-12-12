@@ -6,6 +6,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
+	"slices"
 	"strings"
 
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/ingest"
@@ -19,6 +21,10 @@ import (
 // same identity.
 var ErrSpanAlreadyStored = errors.New("span already stored")
 
+// errAlreadyCommitted marks an ordinal skipped in a retry pass because a prior
+// pass already committed it. Kept private and never surfaced in Rejected.
+var errAlreadyCommitted = errors.New("span already committed in earlier pass")
+
 // spanKey identifies one span. A span id is only required to be unique within
 // its trace, so the trace is part of the identity rather than context.
 type spanKey struct {
@@ -26,32 +32,109 @@ type spanKey struct {
 	span  uint64
 }
 
-// skipAlreadyStored returns the ordinals the store already holds, or which
-// repeat an earlier ordinal in this batch. The first occurrence is kept.
-//
-// Probing first avoids using transaction bisection to discover duplicates one
-// row at a time.
-func skipAlreadyStored(ctx context.Context, conn driver.Conn, keys []spanKey) (map[int]error, error) {
-	if len(keys) == 0 {
-		return nil, nil
+// spanDedupePlan tracks per-(traceID, spanID) contenders across bisection passes
+// so a failing first contender lets a subsequent valid duplicate retry.
+type spanDedupePlan struct {
+	rejected      map[int]error
+	committed     map[int]struct{}
+	contenders    map[spanKey][]int
+	contenderKeys []spanKey
+}
+
+func newSpanDedupePlan(ctx context.Context, conn driver.Conn, keys []spanKey) (*spanDedupePlan, error) {
+	rejected := map[int]error{}
+	contenders := make(map[spanKey][]int, len(keys))
+	var contenderKeys []spanKey
+
+	if len(keys) > 0 {
+		stored, err := storedSpans(ctx, conn, keys)
+		if err != nil {
+			return nil, err
+		}
+		for ordinal, key := range keys {
+			if key.span == 0 {
+				rejected[ordinal] = ErrInvalidSpanID
+				continue
+			}
+			if _, ok := stored[key]; ok {
+				rejected[ordinal] = ErrSpanAlreadyStored
+				continue
+			}
+			if _, exists := contenders[key]; !exists {
+				contenderKeys = append(contenderKeys, key)
+			}
+			contenders[key] = append(contenders[key], ordinal)
+		}
 	}
 
-	stored, err := storedSpans(ctx, conn, keys)
-	if err != nil {
-		return nil, err
+	return &spanDedupePlan{
+		rejected:      rejected,
+		committed:     map[int]struct{}{},
+		contenders:    contenders,
+		contenderKeys: contenderKeys,
+	}, nil
+}
+
+func (p *spanDedupePlan) nextRoundSkip() (map[int]error, map[int]struct{}) {
+	skip := make(map[int]error, len(p.rejected)+len(p.committed))
+	maps.Copy(skip, p.rejected)
+	for ord := range p.committed {
+		skip[ord] = errAlreadyCommitted
+	}
+	activeOrdinals := make(map[int]struct{}, len(p.contenderKeys))
+	for _, key := range p.contenderKeys {
+		queue := p.contenders[key]
+		activeOrdinals[queue[0]] = struct{}{}
+		for _, deferred := range queue[1:] {
+			skip[deferred] = ErrSpanAlreadyStored
+		}
+	}
+	return skip, activeOrdinals
+}
+
+func (p *spanDedupePlan) applyRound(roundRejected ingest.Rejected, activeOrdinals map[int]struct{}, writeErr error) {
+	failedActive := map[int]error{}
+	for _, item := range roundRejected.Items {
+		if _, isActive := activeOrdinals[item.Ordinal]; isActive {
+			failedActive[item.Ordinal] = item.Reason
+		}
+	}
+	if writeErr != nil {
+		maps.Copy(p.rejected, failedActive)
+		return
 	}
 
-	skip := map[int]error{}
-	seen := make(map[spanKey]struct{}, len(keys))
-	for ordinal, key := range keys {
-		_, repeated := seen[key]
-		if _, ok := stored[key]; ok || repeated {
-			skip[ordinal] = ErrSpanAlreadyStored
+	nextKeys := p.contenderKeys[:0]
+	for _, key := range p.contenderKeys {
+		queue := p.contenders[key]
+		head := queue[0]
+		if reason, failed := failedActive[head]; failed {
+			p.rejected[head] = reason
+			rest := queue[1:]
+			if len(rest) > 0 {
+				p.contenders[key] = rest
+				nextKeys = append(nextKeys, key)
+			} else {
+				delete(p.contenders, key)
+			}
 			continue
 		}
-		seen[key] = struct{}{}
+		p.committed[head] = struct{}{}
+		for _, dup := range queue[1:] {
+			p.rejected[dup] = ErrSpanAlreadyStored
+		}
+		delete(p.contenders, key)
 	}
-	return skip, nil
+	p.contenderKeys = nextKeys
+}
+
+func (p *spanDedupePlan) result() ingest.Rejected {
+	ordinals := slices.Sorted(maps.Keys(p.rejected))
+	items := make([]ingest.Rejection, 0, len(ordinals))
+	for _, ord := range ordinals {
+		items = append(items, ingest.Rejection{Ordinal: ord, Reason: p.rejected[ord]})
+	}
+	return ingest.Rejected{Items: items}
 }
 
 // storedSpans returns which of keys the spans table already holds. Two bound

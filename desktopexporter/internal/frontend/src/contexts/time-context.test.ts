@@ -545,6 +545,16 @@ describe('selectionToQueryRangeMs', () => {
     })
   })
 
+  it('clamps preset lower bound near epoch to 0', () => {
+    expect(
+      selectionToQueryRangeMs(
+        { type: 'preset', durationMs: 3_600_000 },
+        9_000_000,
+        { presetAnchor: 'latest', latestDataMs: 1 }
+      )
+    ).toEqual({ startTime: 0, endTime: 1 })
+  })
+
   it('keeps an epoch-start custom range bounded', () => {
     expect(
       selectionToQueryRangeMs({ type: 'custom', start: 0, end: 1000 }, 9999)
@@ -584,10 +594,20 @@ describe('selectionToQueryRangeNs', () => {
     })
   })
 
-  it('preserves epoch zero and negative integer milliseconds exactly', () => {
+  it('clamps negative bounds to epoch zero for the uint64 query domain', () => {
     expect(
       selectionToQueryRangeNs({ type: 'custom', start: -1, end: 0 }, 9999)
-    ).toEqual({ startTime: -1_000_000n, endTime: 0n })
+    ).toEqual({ startTime: 0n, endTime: 0n })
+    expect(
+      selectionToQueryRangeNs({ type: 'custom', start: -1, end: 5 }, 9999)
+    ).toEqual({ startTime: 0n, endTime: 5_000_000n })
+    expect(
+      selectionToQueryRangeNs(
+        { type: 'preset', durationMs: 3_600_000 },
+        9_000_000,
+        { presetAnchor: 'latest', latestDataMs: 1 }
+      )
+    ).toEqual({ startTime: 0n, endTime: 1_000_000n })
   })
 
   it('rejects fractional milliseconds instead of rounding an exact bound', () => {
@@ -772,5 +792,59 @@ describe('time context presetAnchor and latestDataMs', () => {
 
     expect(context.snapToLiveWindow()).toBe(true)
     expect(context.selection).toEqual({ type: 'preset', durationMs: 300_000 })
+  })
+
+  it('clamps synced URL bounds to 0 when latest preset anchors near epoch', async () => {
+    vi.useFakeTimers()
+    const now = new Date('2026-12-03T12:00:00Z').getTime()
+    vi.setSystemTime(now)
+    setTestUrl('/traces')
+    const context = renderProbe()
+
+    context.setSelection({ type: 'preset', durationMs: 3_600_000 })
+    context.setLatestDataNs(1n)
+    await tick()
+
+    expect(context.latestDataMs).toBe(1)
+    expect(context.presetAnchor).toBe('latest')
+    expect(
+      selectionToQueryRangeNs(context.selection, now, {
+        presetAnchor: context.presetAnchor,
+        latestDataMs: context.latestDataMs,
+      })
+    ).toEqual({ startTime: 0n, endTime: 1_000_000n })
+    const params = new URLSearchParams(window.location.search)
+    expect(params.get('start')).toBe('0')
+    expect(params.get('end')).toBe('1')
+    expect(context.selection).toEqual({ type: 'preset', durationMs: 3_600_000 })
+  })
+
+  it('preserves explicit snapToLiveWindow intent across empty stats polls', async () => {
+    vi.useFakeTimers()
+    const now = new Date('2026-12-03T12:00:00Z').getTime()
+    vi.setSystemTime(now)
+    setTestUrl('/traces')
+    const context = renderProbe()
+
+    expect(localStorage.getItem('time-preset-anchor')).toBeNull()
+    context.snapToLiveWindow()
+    await tick()
+
+    // Empty stats poll must not rearm auto-anchoring after explicit Live resume.
+    context.setLatestDataNs(null)
+    await tick()
+    expect(localStorage.getItem('time-preset-anchor')).toBeNull()
+
+    const historicalNs = BigInt(now - 6 * 86_400_000) * 1_000_000n
+    context.setLatestDataNs(historicalNs)
+    await tick()
+
+    expect(context.presetAnchor).toBe('now')
+
+    // Switching sessions clears session-only Live intent so a new historical DB can auto-anchor.
+    context.resetSessionLatestData()
+    context.setLatestDataNs(historicalNs)
+    await tick()
+    expect(context.presetAnchor).toBe('latest')
   })
 })

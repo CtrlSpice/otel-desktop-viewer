@@ -53,8 +53,8 @@ func (h *Handler) getMetricView(ctx context.Context, req *jsonrpc2.Request) (any
 	})
 }
 
-func (h *Handler) clearMetrics(ctx context.Context) (any, error) {
-	return h.clearSignal(ctx, metrics.Clear, "Metrics cleared successfully")
+func (h *Handler) clearMetrics(ctx context.Context, req *jsonrpc2.Request) (any, error) {
+	return h.clearSignal(ctx, req, metrics.Clear, "Metrics cleared successfully")
 }
 
 // deleteMetric deletes one Metric and its dependent rows.

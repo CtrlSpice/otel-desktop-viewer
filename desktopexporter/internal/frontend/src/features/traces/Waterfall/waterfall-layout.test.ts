@@ -168,4 +168,45 @@ describe('WaterfallView bigint domain geometry', () => {
     }
     expect(colours.size).toBe(1)
   })
+
+  it('includes startTime in trace bounds and clamps inverted spans to zero-width instants', () => {
+    const spans = [spanNode('normal', null, 0), spanNode('inverted', null, 0)]
+    spans[0]!.spanData.startTime = 0n
+    spans[0]!.spanData.endTime = 1n
+    spans[1]!.spanData.startTime = 2n
+    spans[1]!.spanData.endTime = 1n
+
+    const bounds = getTraceBounds(spans)
+    expect(bounds).toEqual({ start: 0n, end: 2n, duration: 2n })
+
+    const rows = buildWaterfallRows(spans, bounds, 'dark')
+    expect(rows[0]).toMatchObject({ offsetPercent: 0, widthPercent: 50 })
+    expect(rows[1]).toMatchObject({ offsetPercent: 100, widthPercent: 0.3 })
+
+    const singleInverted = [spanNode('only', null, 0)]
+    singleInverted[0]!.spanData.startTime = 5n
+    singleInverted[0]!.spanData.endTime = 2n
+    const singleBounds = getTraceBounds(singleInverted)
+    expect(singleBounds).toEqual({ start: 5n, end: 5n, duration: 0n })
+    expect(
+      buildWaterfallRows(singleInverted, singleBounds, 'dark')[0]
+    ).toMatchObject({
+      offsetPercent: 0,
+      widthPercent: 0,
+    })
+
+    const invertedFirst = [
+      spanNode('inverted-first', null, 0),
+      spanNode('wider', null, 0),
+    ]
+    invertedFirst[0]!.spanData.startTime = 5n
+    invertedFirst[0]!.spanData.endTime = 2n
+    invertedFirst[1]!.spanData.startTime = 1n
+    invertedFirst[1]!.spanData.endTime = 3n
+    expect(getTraceBounds(invertedFirst)).toEqual({
+      start: 1n,
+      end: 5n,
+      duration: 4n,
+    })
+  })
 })

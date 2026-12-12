@@ -36,16 +36,19 @@ export function getTraceBounds(spans: SpanNode[]): TraceBounds {
   if (spans.length === 0) {
     return { start: 0n, end: 0n, duration: 0n }
   }
+  const firstStart = spans[0].spanData.startTime
+  const firstEnd = spans[0].spanData.endTime
   const seed = {
-    start: spans[0].spanData.startTime,
-    end: spans[0].spanData.endTime,
+    start: firstStart,
+    end: firstEnd > firstStart ? firstEnd : firstStart,
   }
   const { start, end } = spans.reduce((acc, node) => {
     const st = node.spanData.startTime
     const en = node.spanData.endTime
+    const spanEnd = en > st ? en : st
     return {
       start: st < acc.start ? st : acc.start,
-      end: en > acc.end ? en : acc.end,
+      end: spanEnd > acc.end ? spanEnd : acc.end,
     }
   }, seed)
   return { start, end, duration: end - start }
@@ -62,7 +65,8 @@ function getOffsetPercent(
 
 function getWidthPercent(traceDuration: bigint, spanDuration: bigint): number {
   if (traceDuration <= 0n) return 0
-  return Math.max(0.3, Number((spanDuration * 10000n) / traceDuration) / 100)
+  const clamped = spanDuration > 0n ? spanDuration : 0n
+  return Math.max(0.3, Number((clamped * 10000n) / traceDuration) / 100)
 }
 
 /** Use span names for a single service, otherwise Home service colours. */
@@ -86,6 +90,10 @@ export function buildWaterfallRows(
       : singleService
         ? spanNameColor(node.spanData.name, theme)
         : traceServiceColor(services[i]!, theme)
+    const spanDuration =
+      node.spanData.endTime > node.spanData.startTime
+        ? node.spanData.endTime - node.spanData.startTime
+        : 0n
     return {
       spanNode: node,
       color,
@@ -95,10 +103,7 @@ export function buildWaterfallRows(
         bounds.duration,
         node.spanData.startTime
       ),
-      widthPercent: getWidthPercent(
-        bounds.duration,
-        node.spanData.endTime - node.spanData.startTime
-      ),
+      widthPercent: getWidthPercent(bounds.duration, spanDuration),
       tree: treeMeta[i]!,
       records: recordsForSpan(
         node,

@@ -20,6 +20,7 @@ import (
 
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/server/rpc"
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store"
+	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/logs"
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/spans"
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/telemetry"
 	"github.com/CtrlSpice/otel-desktop-viewer/skills"
@@ -27,6 +28,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"go.opentelemetry.io/collector/component/componenttest"
 	"go.opentelemetry.io/collector/pdata/pcommon"
+	"go.opentelemetry.io/collector/pdata/plog"
 	"go.opentelemetry.io/collector/pdata/ptrace"
 	"go.opentelemetry.io/otel/codes"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
@@ -660,4 +662,42 @@ func TestServerStartAfterShutdownReturnsErrServerClosed(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, s.Shutdown(context.Background()))
 	require.ErrorIs(t, s.Start(), http.ErrServerClosed)
+}
+
+func TestRPCHandlerRejectsNotificationEnvelopes(t *testing.T) {
+	testServer, str, teardown := setupServerWithStore(t)
+	defer teardown()
+
+	batch := plog.NewLogs()
+	rec := batch.ResourceLogs().AppendEmpty().ScopeLogs().AppendEmpty().LogRecords().AppendEmpty()
+	rec.Body().SetStr("keep-log")
+	require.NoError(t, str.WithConn(func(conn driver.Conn) error {
+		return logs.Ingest(context.Background(), conn, batch)
+	}))
+
+	for _, payload := range []string{
+		`{"jsonrpc":"2.0","method":"clearLogs"}`,
+		`{"jsonrpc":"2.0","method":"clearLogs","id":null}`,
+	} {
+		res, err := http.Post(fmt.Sprintf("%s/rpc", testServer.URL), "application/json", strings.NewReader(payload))
+		require.NoError(t, err)
+		body, readErr := io.ReadAll(res.Body)
+		res.Body.Close()
+		require.NoError(t, readErr)
+		require.Equal(t, http.StatusOK, res.StatusCode)
+
+		var response map[string]any
+		require.NoError(t, json.Unmarshal(body, &response))
+		assert.Equal(t, "2.0", response["jsonrpc"])
+		assert.Nil(t, response["result"])
+		errObj, ok := response["error"].(map[string]any)
+		require.True(t, ok, "expected JSON-RPC error object for %s", payload)
+		assert.Equal(t, float64(-32600), errObj["code"])
+	}
+
+	var count int
+	require.NoError(t, str.WithDBRead(func(db *sql.DB) error {
+		return db.QueryRowContext(context.Background(), "select count(*) from logs").Scan(&count)
+	}))
+	assert.Equal(t, 1, count, "notification must not invoke clearLogs")
 }
