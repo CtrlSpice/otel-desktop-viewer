@@ -2807,3 +2807,101 @@ func TestGaugeGapsAcrossSkippedDateAtMillisecondResolution(t *testing.T) {
 	require.Contains(t, string(raw), `"timestamp"`)
 	require.NotContains(t, string(raw), `"breakBefore":true`)
 }
+
+// TestGetMetricView_ScalarSingleWholeWindowBucket verifies that viewBuckets=1
+// merges an entire unaligned UTC/local window into a single whole-window bucket
+// rather than splitting across UTC ladder boundaries.
+func TestGetMetricView_ScalarSingleWholeWindowBucket(t *testing.T) {
+	t.Parallel()
+	s, ctx := storetest.New(t)
+
+	start := time.Date(2026, 10, 20, 22, 1, 0, 0, time.UTC)
+	end := start.Add(time.Hour)
+	var dps []sumTestDP
+	for i := 0; i <= 60; i++ {
+		dps = append(dps, sumTestDP{
+			timestamp: start.Add(time.Duration(i) * time.Minute),
+			value:     float64(i * 10),
+			attrs:     map[string]string{"service": "order"},
+		})
+	}
+	fixture := makeSumFixtureT("requests.total", pmetric.AggregationTemporalityCumulative, dps)
+	require.NoError(t, s.WithConn(func(conn driver.Conn) error {
+		return metrics.Ingest(ctx, conn, fixture)
+	}))
+
+	id := findMetricRef(t, s, ctx, "requests.total")
+	window := store.BoundedTimeRange(start.UnixNano(), end.UnixNano())
+
+	raw, err := storetest.Read(s, func(db *sql.DB) (json.RawMessage, error) {
+		return metrics.GetMetricView(ctx, db, id, window, 0, nil, nil, -7*int64(time.Hour), 1, 0, nil, "America/Denver", nil, 0)
+	})
+	require.NoError(t, err)
+
+	var view struct {
+		Timeseries []struct {
+			SeriesRef string `json:"seriesRef"`
+			RateStats *struct {
+				Min float64 `json:"min"`
+				Max float64 `json:"max"`
+				Avg float64 `json:"avg"`
+			} `json:"rateStats"`
+			Views []struct {
+				BucketStart string  `json:"bucketStart"`
+				SampleCount int64   `json:"sampleCount"`
+				Rate        float64 `json:"rate"`
+			} `json:"views"`
+		} `json:"timeseries"`
+		ScalarAggregate struct {
+			All []struct {
+				BucketStart string  `json:"bucketStart"`
+				SampleCount int64   `json:"sampleCount"`
+				Rate        float64 `json:"rate"`
+			} `json:"all"`
+		} `json:"scalarAggregate"`
+	}
+	require.NoError(t, json.Unmarshal(raw, &view))
+	require.Len(t, view.Timeseries, 1)
+	ts := view.Timeseries[0]
+	require.Len(t, ts.Views, 1, "viewBuckets=1 must merge the entire unaligned window into one bucket")
+	assert.Equal(t, strconv.FormatInt(start.UnixNano(), 10), ts.Views[0].BucketStart)
+	assert.Equal(t, int64(61), ts.Views[0].SampleCount)
+	wantRate := 600.0 / 3600.0
+	assert.InDelta(t, wantRate, ts.Views[0].Rate, 1e-9)
+	require.NotNil(t, ts.RateStats)
+	assert.InDelta(t, wantRate, ts.RateStats.Avg, 1e-9)
+	require.Len(t, view.ScalarAggregate.All, 1)
+	assert.Equal(t, strconv.FormatInt(start.UnixNano(), 10), view.ScalarAggregate.All[0].BucketStart)
+	assert.InDelta(t, wantRate, view.ScalarAggregate.All[0].Rate, 1e-9)
+
+	// Selected pool agrees via GetMetricAggregateView as well.
+	aggRaw, err := storetest.Read(s, func(db *sql.DB) (json.RawMessage, error) {
+		return metrics.GetMetricAggregateView(ctx, db, id, window, 0, nil, nil, -7*int64(time.Hour), 1, []string{ts.SeriesRef}, "America/Denver")
+	})
+	require.NoError(t, err)
+	var agg struct {
+		ScalarAggregate struct {
+			Selected []struct {
+				BucketStart string  `json:"bucketStart"`
+				Rate        float64 `json:"rate"`
+			} `json:"selected"`
+			All []struct {
+				BucketStart string  `json:"bucketStart"`
+				Rate        float64 `json:"rate"`
+			} `json:"all"`
+		} `json:"scalarAggregate"`
+	}
+	require.NoError(t, json.Unmarshal(aggRaw, &agg))
+	require.Len(t, agg.ScalarAggregate.Selected, 1)
+	require.Len(t, agg.ScalarAggregate.All, 1)
+	assert.InDelta(t, wantRate, agg.ScalarAggregate.Selected[0].Rate, 1e-9)
+	assert.InDelta(t, wantRate, agg.ScalarAggregate.All[0].Rate, 1e-9)
+
+	// Single-datapoint window with viewBuckets=1 does not fail or divide by zero.
+	singleWindow := store.BoundedTimeRange(start.UnixNano(), start.UnixNano())
+	singleRaw, err := storetest.Read(s, func(db *sql.DB) (json.RawMessage, error) {
+		return metrics.GetMetricView(ctx, db, id, singleWindow, 0, nil, nil, 0, 1, 0, nil, "", nil, 0)
+	})
+	require.NoError(t, err)
+	require.Contains(t, string(singleRaw), `"sampleCount":1`)
+}
