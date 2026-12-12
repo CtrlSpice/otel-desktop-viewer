@@ -185,7 +185,7 @@ func TestSearchCommandsSummaryContract(t *testing.T) {
 			wantTrimmedJSON: `[{"traceID":"1","hasRootSpan":false,"rootSpan":null,"startTime":"1","durationNs":null,"spanCount":1,"errorCount":0,"matchedSpans":[{"traceID":"1","spanID":"0000000000000001"}]}]`,
 			badArgs:         []string{"--limit", "0"},
 			badErr:          "--limit must be greater than zero",
-			helpSubstrs:     []string{"🧵", "--service", "--since", "default 1h0m0s", "--start", "--end", "--limit", "default 25", "--endpoint", "--json", "checkout"},
+			helpSubstrs:     []string{"🧵", "--service", "--status-code", "--min-duration", "--since", "default 1h0m0s", "--start", "--end", "--limit", "default 25", "--endpoint", "--json", "checkout"},
 		},
 		{
 			command:          "logs",
@@ -201,7 +201,7 @@ func TestSearchCommandsSummaryContract(t *testing.T) {
 				`{"logRef":"2","timestamp":"2","severityText":"INFO","severityNumber":9,"serviceName":"svc","bodyPreview":"two"}]`,
 			badArgs:     []string{"--since", "0s"},
 			badErr:      "--since must be greater than zero",
-			helpSubstrs: []string{"🪵", "--service", "--since", "default 1h0m0s", "--start", "--end", "--limit", "default 25", "--endpoint", "--json", "checkout"},
+			helpSubstrs: []string{"🪵", "--service", "--severity", "--body", "--since", "default 1h0m0s", "--start", "--end", "--limit", "default 25", "--endpoint", "--json", "checkout"},
 		},
 		{
 			command:          "metrics",
@@ -728,4 +728,233 @@ func TestTracesLogsMetricsAllTimeAndAnchorLatestThroughProductionServer(t *testi
 		assert.Empty(t, errOut)
 		assert.Contains(t, tableOut, "[1 rows shown; more rows available; use --limit to return more]")
 	}
+}
+
+func TestTracesAndLogsFilterValidationOffline(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		args []string
+		want string
+	}{
+		{name: "empty status-code", args: []string{"traces", "--status-code", ""}, want: `invalid --status-code "": use Unset, Ok, or Error`},
+		{name: "blank status-code", args: []string{"traces", "--status-code", "   "}, want: `invalid --status-code "   ": use Unset, Ok, or Error`},
+		{name: "invalid status-code", args: []string{"traces", "--status-code", "500"}, want: `invalid --status-code "500": use Unset, Ok, or Error`},
+		{name: "zero min-duration", args: []string{"traces", "--min-duration", "0"}, want: "--min-duration must be greater than zero"},
+		{name: "negative min-duration", args: []string{"traces", "--min-duration", "-1s"}, want: "--min-duration must be greater than zero"},
+		{name: "empty severity", args: []string{"logs", "--severity", ""}, want: "--severity cannot be empty"},
+		{name: "blank severity", args: []string{"logs", "--severity", "   "}, want: "--severity cannot be empty"},
+		{name: "empty body", args: []string{"logs", "--body", ""}, want: "--body cannot be empty"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, _, err := execCLI(t, cliOptions{client: offlineHTTPClient(t)}, tc.args...)
+			require.ErrorContains(t, err, tc.want)
+		})
+	}
+
+	for _, tc := range []struct {
+		input string
+		want  string
+	}{
+		{input: "trace", want: "TRACE"},
+		{input: "debug", want: "DEBUG"},
+		{input: "info", want: "INFO"},
+		{input: "warn", want: "WARN"},
+		{input: "error", want: "ERROR"},
+		{input: "fatal", want: "FATAL"},
+		{input: "WARN", want: "WARN"},
+		{input: "Warning", want: "Warning"},
+		{input: "Error", want: "Error"},
+	} {
+		assert.Equal(t, tc.want, normalizeLogSeverity(tc.input))
+	}
+
+	now := time.Date(2026, 10, 2, 12, 0, 0, 0, time.UTC)
+	const oldTS = "1577836800000000000"
+	const statsJSON = `{"storage":{"sizeBytes":10,"maxSizeBytes":0},"traces":{"traceCount":1,"spanCount":1,"serviceCount":1,"errorCount":0,"lastReceived":"` + oldTS + `"},"logs":{"logCount":1,"errorCount":0,"lastReceived":"` + oldTS + `"},"metrics":{"metricCount":0,"dataPointCount":0,"lastReceived":null},"rejections":[]}`
+	viewer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req rpcRequestEnvelope
+		require.NoError(t, json.NewDecoder(r.Body).Decode(&req))
+		if req.Method == "getStats" {
+			_, err := w.Write([]byte(`{"jsonrpc":"2.0","id":1,"result":` + statsJSON + `}`))
+			require.NoError(t, err)
+			return
+		}
+		_, err := w.Write([]byte(`{"jsonrpc":"2.0","id":1,"result":[]}`))
+		require.NoError(t, err)
+	}))
+	defer viewer.Close()
+
+	for _, args := range [][]string{
+		{"traces", "--status-code", "error"},
+		{"traces", "--min-duration", "500ms"},
+		{"logs", "--severity", "error"},
+		{"logs", "--body", "timeout"},
+	} {
+		out, errOut, err := execCLI(t, cliOptions{client: viewer.Client(), now: fixedClock(now)},
+			append(append([]string(nil), args...), "--endpoint", viewer.URL, "--json")...)
+		require.NoError(t, err)
+		assert.Equal(t, "[]\n", out)
+		assert.Contains(t, errOut, "Note: no matching records in the last 1h0m0s from now.")
+	}
+}
+
+func TestTracesAndLogsFiltersThroughProductionServer(t *testing.T) {
+	t.Parallel()
+	endpoint, te, le, _ := startAttributeIntegration(t)
+	ctx := context.Background()
+
+	const baseTS = uint64(1_700_000_000_000_000_000)
+	traceCheckoutMixed := "00000000000000000000000000000001"
+	traceCheckoutUnset := "00000000000000000000000000000002"
+	tracePaymentsError := "00000000000000000000000000000003"
+	traceCheckoutFast := "00000000000000000000000000000004"
+
+	traces := ptrace.NewTraces()
+	addSpan := func(service string, traceByte byte, spanByte byte, status ptrace.StatusCode, dur time.Duration) {
+		rs := traces.ResourceSpans().AppendEmpty()
+		rs.Resource().Attributes().PutStr("service.name", service)
+		sp := rs.ScopeSpans().AppendEmpty().Spans().AppendEmpty()
+		sp.SetTraceID(pcommon.TraceID{15: traceByte})
+		sp.SetSpanID(pcommon.SpanID{7: spanByte})
+		sp.SetName("op-" + strconv.Itoa(int(spanByte)))
+		sp.SetStartTimestamp(pcommon.Timestamp(baseTS))
+		sp.SetEndTimestamp(pcommon.Timestamp(baseTS + uint64(dur)))
+		sp.Status().SetCode(status)
+	}
+	addSpan("checkout", 1, 0x11, ptrace.StatusCodeOk, 200*time.Millisecond)
+	addSpan("checkout", 1, 0x12, ptrace.StatusCodeError, 600*time.Millisecond)
+	addSpan("checkout", 2, 0x21, ptrace.StatusCodeUnset, time.Second)
+	addSpan("payments", 3, 0x31, ptrace.StatusCodeError, 750*time.Millisecond)
+	addSpan("checkout", 4, 0x41, ptrace.StatusCodeOk, 100*time.Millisecond)
+	require.NoError(t, te.ConsumeTraces(ctx, traces))
+
+	type traceRow struct {
+		TraceID      string `json:"traceID"`
+		MatchedSpans []struct {
+			TraceID string `json:"traceID"`
+			SpanID  string `json:"spanID"`
+		} `json:"matchedSpans"`
+	}
+	decodeTraces := func(raw string) []traceRow {
+		var rows []traceRow
+		require.NoError(t, json.Unmarshal([]byte(raw), &rows))
+		return rows
+	}
+
+	out, err := runCLI(t, "traces", "--endpoint", endpoint, "--all-time", "--status-code", "error", "--json")
+	require.NoError(t, err)
+	errorRows := decodeTraces(out)
+	require.Len(t, errorRows, 2)
+	assert.ElementsMatch(t, []string{traceCheckoutMixed, tracePaymentsError}, []string{errorRows[0].TraceID, errorRows[1].TraceID})
+	for _, row := range errorRows {
+		require.Len(t, row.MatchedSpans, 1)
+		assert.Equal(t, row.TraceID, row.MatchedSpans[0].TraceID)
+		if row.TraceID == traceCheckoutMixed {
+			assert.Equal(t, "0000000000000012", row.MatchedSpans[0].SpanID)
+		} else {
+			assert.Equal(t, "0000000000000031", row.MatchedSpans[0].SpanID)
+		}
+	}
+
+	tableOut, err := runCLI(t, "traces", "--endpoint", endpoint, "--all-time", "--status-code", "error")
+	require.NoError(t, err)
+	assert.Contains(t, tableOut, "matchedSpans (row traceID omitted)")
+	assert.Contains(t, tableOut, `[{"spanID":"0000000000000012"}]`)
+
+	out, err = runCLI(t, "traces", "--endpoint", endpoint, "--all-time", "--status-code", "Ok", "--json")
+	require.NoError(t, err)
+	okRows := decodeTraces(out)
+	require.Len(t, okRows, 2)
+	assert.ElementsMatch(t, []string{traceCheckoutMixed, traceCheckoutFast}, []string{okRows[0].TraceID, okRows[1].TraceID})
+
+	out, err = runCLI(t, "traces", "--endpoint", endpoint, "--all-time", "--status-code", "Unset", "--json")
+	require.NoError(t, err)
+	unsetRows := decodeTraces(out)
+	require.Len(t, unsetRows, 1)
+	assert.Equal(t, traceCheckoutUnset, unsetRows[0].TraceID)
+
+	out, err = runCLI(t, "traces", "--endpoint", endpoint, "--all-time", "--min-duration", "500ms", "--json")
+	require.NoError(t, err)
+	slowRows := decodeTraces(out)
+	require.Len(t, slowRows, 3)
+	assert.ElementsMatch(t, []string{traceCheckoutMixed, traceCheckoutUnset, tracePaymentsError}, []string{slowRows[0].TraceID, slowRows[1].TraceID, slowRows[2].TraceID})
+	for _, row := range slowRows {
+		if row.TraceID == traceCheckoutMixed {
+			require.Len(t, row.MatchedSpans, 1)
+			assert.Equal(t, "0000000000000012", row.MatchedSpans[0].SpanID)
+		}
+	}
+
+	out, err = runCLI(t, "traces", "--endpoint", endpoint, "--all-time", "--service", "checkout", "--status-code", "error", "--min-duration", "500ms", "--json")
+	require.NoError(t, err)
+	combinedTraceRows := decodeTraces(out)
+	require.Len(t, combinedTraceRows, 1)
+	assert.Equal(t, traceCheckoutMixed, combinedTraceRows[0].TraceID)
+	require.Len(t, combinedTraceRows[0].MatchedSpans, 1)
+	assert.Equal(t, traceCheckoutMixed, combinedTraceRows[0].MatchedSpans[0].TraceID)
+	assert.Equal(t, "0000000000000012", combinedTraceRows[0].MatchedSpans[0].SpanID)
+
+	logs := plog.NewLogs()
+	addLog := func(i uint64, service, severityText, bodyText string) {
+		rl := logs.ResourceLogs().AppendEmpty()
+		rl.Resource().Attributes().PutStr("service.name", service)
+		lr := rl.ScopeLogs().AppendEmpty().LogRecords().AppendEmpty()
+		lr.SetTimestamp(pcommon.Timestamp(baseTS + i))
+		lr.SetSeverityText(severityText)
+		lr.Body().SetStr(bodyText)
+	}
+	addLog(1, "checkout", "ERROR", "card declined for order 42")
+	addLog(2, "checkout", "WARN", "retrying card charge")
+	addLog(3, "checkout", "Warning", "custom warning casing")
+	addLog(4, "payments", "ERROR", "card declined downstream")
+	addLog(5, "checkout", "INFO", "health check ok")
+	require.NoError(t, le.ConsumeLogs(ctx, logs))
+
+	type logRow struct {
+		SeverityText string `json:"severityText"`
+		ServiceName  string `json:"serviceName"`
+		BodyPreview  string `json:"bodyPreview"`
+	}
+	decodeLogs := func(raw string) []logRow {
+		var rows []logRow
+		require.NoError(t, json.Unmarshal([]byte(raw), &rows))
+		return rows
+	}
+
+	out, err = runCLI(t, "logs", "--endpoint", endpoint, "--all-time", "--severity", "error", "--json")
+	require.NoError(t, err)
+	errorLogs := decodeLogs(out)
+	require.Len(t, errorLogs, 2)
+	assert.ElementsMatch(t, []string{"checkout", "payments"}, []string{errorLogs[0].ServiceName, errorLogs[1].ServiceName})
+	for _, row := range errorLogs {
+		assert.Equal(t, "ERROR", row.SeverityText)
+	}
+
+	out, err = runCLI(t, "logs", "--endpoint", endpoint, "--all-time", "--severity", "WARN", "--json")
+	require.NoError(t, err)
+	warnLogs := decodeLogs(out)
+	require.Len(t, warnLogs, 1)
+	assert.Equal(t, "WARN", warnLogs[0].SeverityText)
+	assert.Equal(t, "retrying card charge", warnLogs[0].BodyPreview)
+
+	out, err = runCLI(t, "logs", "--endpoint", endpoint, "--all-time", "--severity", "Warning", "--json")
+	require.NoError(t, err)
+	customWarnLogs := decodeLogs(out)
+	require.Len(t, customWarnLogs, 1)
+	assert.Equal(t, "Warning", customWarnLogs[0].SeverityText)
+	assert.Equal(t, "custom warning casing", customWarnLogs[0].BodyPreview)
+
+	out, err = runCLI(t, "logs", "--endpoint", endpoint, "--all-time", "--body", "card declined", "--json")
+	require.NoError(t, err)
+	bodyLogs := decodeLogs(out)
+	require.Len(t, bodyLogs, 2)
+	assert.ElementsMatch(t, []string{"card declined for order 42", "card declined downstream"}, []string{bodyLogs[0].BodyPreview, bodyLogs[1].BodyPreview})
+
+	out, err = runCLI(t, "logs", "--endpoint", endpoint, "--all-time", "--service", "checkout", "--severity", "error", "--body", "card declined", "--json")
+	require.NoError(t, err)
+	combinedLogs := decodeLogs(out)
+	require.Len(t, combinedLogs, 1)
+	assert.Equal(t, "checkout", combinedLogs[0].ServiceName)
+	assert.Equal(t, "ERROR", combinedLogs[0].SeverityText)
+	assert.Equal(t, "card declined for order 42", combinedLogs[0].BodyPreview)
 }

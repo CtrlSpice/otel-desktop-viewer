@@ -9,15 +9,17 @@ EXAMPLES
   otel-desktop-viewer traces --start 2026-10-02T08:00:00Z --end 2026-10-02T09:00:00Z --json
 
 FLAGS
-      --all-time          Search all stored time
-      --anchor string     Anchor for --since: now or latest (default "now")
-      --end string        Inclusive RFC3339 end time
-      --endpoint string   Viewer HTTP URL (default "http://localhost:8000")
-      --json              Emit JSON
-      --limit int         Maximum rows to return (default 25)
-      --service string    Only summaries for this service
-      --since duration    Lookback window (e.g. 30m, 6h) (default 1h0m0s)
-      --start string      Inclusive RFC3339 start time
+      --all-time                Search all stored time
+      --anchor string           Anchor for --since: now or latest (default "now")
+      --end string              Inclusive RFC3339 end time
+      --endpoint string         Viewer HTTP URL (default "http://localhost:8000")
+      --json                    Emit JSON
+      --limit int               Maximum rows to return (default 25)
+      --min-duration duration   Only traces with spans at least this duration (e.g. 500ms, 2s)
+      --service string          Only summaries for this service
+      --since duration          Lookback window (e.g. 30m, 6h) (default 1h0m0s)
+      --start string            Inclusive RFC3339 start time
+      --status-code string      Only traces with spans matching statusCode: Unset, Ok, or Error
 
 GLOBAL FLAGS
   -h, --help   Help for this command

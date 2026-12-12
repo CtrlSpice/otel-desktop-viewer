@@ -1,9 +1,12 @@
 package cli
 
 import (
+	"fmt"
 	"maps"
 	"net/http"
 	"slices"
+	"strconv"
+	"strings"
 	"time"
 
 	"github.com/spf13/cobra"
@@ -24,8 +27,26 @@ var filteredTraceSummaryFields = append(
 	"matchedSpans",
 )
 
+func normalizeTraceStatusCode(value string, changed bool) (string, error) {
+	if !changed && value == "" {
+		return "", nil
+	}
+	switch strings.ToLower(strings.TrimSpace(value)) {
+	case "unset":
+		return "Unset", nil
+	case "ok":
+		return "Ok", nil
+	case "error":
+		return "Error", nil
+	default:
+		return "", fmt.Errorf("invalid --status-code %q: use Unset, Ok, or Error", value)
+	}
+}
+
 func newTracesCommand(client *http.Client, now func() time.Time) *cobra.Command {
 	options := telemetrySearchOptions{}
+	var statusCode string
+	var minDuration time.Duration
 	var jsonOutput bool
 	cmd := &cobra.Command{
 		Use:   "traces",
@@ -41,20 +62,35 @@ func newTracesCommand(client *http.Client, now func() time.Time) *cobra.Command 
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			cmd.SilenceUsage = true
 			cmd.SilenceErrors = true
+			normalizedStatus, err := normalizeTraceStatusCode(statusCode, cmd.Flags().Changed("status-code"))
+			if err != nil {
+				return err
+			}
+			minDurationChanged := cmd.Flags().Changed("min-duration")
+			if minDurationChanged && minDuration <= 0 {
+				return fmt.Errorf("--min-duration must be greater than zero")
+			}
 			endpoint := resolveCommandEndpoint(cmd, options.Endpoint)
 			window, err := resolveTelemetryWindowForCommand(cmd.Context(), client, endpoint, options, telemetryWindowFlagsFromCommand(cmd, false), now(), latestScopeTraces)
 			if err != nil {
 				return err
 			}
+			if normalizedStatus != "" {
+				window.Query.ExtraConditions = append(window.Query.ExtraConditions, telemetryFieldCondition("cli-status-code", "statusCode", "=", normalizedStatus))
+			}
+			if minDuration > 0 {
+				window.Query.ExtraConditions = append(window.Query.ExtraConditions, telemetryFieldCondition("cli-min-duration", "duration", ">=", strconv.FormatInt(minDuration.Nanoseconds(), 10)))
+			}
+			hasFilter := options.Service != "" || normalizedStatus != "" || minDurationChanged
 			fields := traceSummaryFields
-			if options.Service != "" {
+			if hasFilter {
 				fields = filteredTraceSummaryFields
 			}
 			result, err := requestTelemetrySearch(cmd.Context(), client, endpoint, "searchTraceSummaries", window.Query, fields)
 			if err != nil {
 				return err
 			}
-			if options.Service != "" && !jsonOutput {
+			if hasFilter && !jsonOutput {
 				matchColumn := slices.Index(fields, "matchedSpans")
 				traceColumn := slices.Index(fields, "traceID")
 				for _, row := range result.Rows {
@@ -66,11 +102,13 @@ func newTracesCommand(client *http.Client, now func() time.Time) *cobra.Command 
 			if err := writeProjectedSearchResult(cmd.OutOrStdout(), result, fields, jsonOutput); err != nil {
 				return err
 			}
-			maybeWriteEmptyWindowHint(cmd, client, endpoint, options, window, len(result.Rows), latestScopeTraces, options.Service != "")
+			maybeWriteEmptyWindowHint(cmd, client, endpoint, options, window, len(result.Rows), latestScopeTraces, hasFilter)
 			return nil
 		},
 	}
 	addTelemetrySearchFlags(cmd, &options, &jsonOutput)
+	cmd.Flags().StringVar(&statusCode, "status-code", "", "Only traces with spans matching statusCode: Unset, Ok, or Error")
+	cmd.Flags().DurationVar(&minDuration, "min-duration", 0, "Only traces with spans at least this duration (e.g. 500ms, 2s)")
 	return cmd
 }
 
