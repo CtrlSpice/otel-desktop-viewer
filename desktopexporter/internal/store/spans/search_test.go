@@ -68,7 +68,7 @@ func TestSpanMembershipExecutionAndExistentialSemantics(t *testing.T) {
 	})
 
 	t.Run("nullable NOT IN excludes SQL null", func(t *testing.T) {
-		raw := getTraceView("parentSpanID", "NOT IN", `["not-a-span"]`)
+		raw := getTraceView("parentSpanId", "NOT IN", `["not-a-span"]`)
 		assert.Len(t, matchedNames(raw), 8, "the root has a SQL-null parent and must not match")
 	})
 
@@ -78,7 +78,7 @@ func TestSpanMembershipExecutionAndExistentialSemantics(t *testing.T) {
 	})
 
 	t.Run("wire ID list malformed value matches nothing", func(t *testing.T) {
-		raw := getTraceView("spanID", "IN", `["not-a-span"]`)
+		raw := getTraceView("spanId", "IN", `["not-a-span"]`)
 		assert.Empty(t, matchedNames(raw))
 	})
 
@@ -99,7 +99,7 @@ func TestSpanMembershipExecutionAndExistentialSemantics(t *testing.T) {
 			{"name", `["absent"]`},
 			{"flags", `["99"]`},
 			{"duration", `["99ns"]`},
-			{"spanID", `["ffffffffffffffff"]`},
+			{"spanId", `["ffffffffffffffff"]`},
 		} {
 			assert.NotEmpty(t, getTraceView(tc.name, "NOT IN", tc.value), tc.name)
 		}
@@ -185,7 +185,7 @@ func TestSearchSummaryAndViewAgree(t *testing.T) {
 		return search.QueryNode{Type: "condition", Query: &search.Query{Field: &search.FieldDefinition{Owner: "link", Path: []any{"attributes", key}, Type: "string"}, FieldOperator: "=", Value: value}}
 	}
 	linkTrace := func(traceID pcommon.TraceID) search.QueryNode {
-		return search.QueryNode{Type: "condition", Query: &search.Query{Field: &search.FieldDefinition{Name: "link.traceID", SearchScope: "field"}, FieldOperator: "=", Value: traceID.String()}}
+		return search.QueryNode{Type: "condition", Query: &search.Query{Field: &search.FieldDefinition{Name: "link.traceId", SearchScope: "field"}, FieldOperator: "=", Value: traceID.String()}}
 	}
 	spanName := search.QueryNode{Type: "condition", Query: &search.Query{Field: &search.FieldDefinition{Name: "name", SearchScope: "field"}, FieldOperator: "=", Value: "needle"}}
 	for _, tc := range []struct {
@@ -279,7 +279,7 @@ func TestSelectedTraceView(t *testing.T) {
 					Depth int `json:"depth"`
 					Span  struct {
 						Name     string `json:"name"`
-						Parent   string `json:"parentSpanID"`
+						Parent   string `json:"parentSpanId"`
 						Duration string `json:"dur"`
 					} `json:"spanData"`
 				} `json:"spans"`
@@ -473,8 +473,8 @@ type linkSummarySpan struct {
 }
 
 type projectedLink struct {
-	TraceID string `json:"traceID"`
-	SpanID  string `json:"spanID"`
+	TraceID string `json:"traceId"`
+	SpanID  string `json:"spanId"`
 	Flags   uint32 `json:"flags"`
 	Summary struct {
 		Target *linkSummarySpan `json:"target"`
@@ -555,7 +555,7 @@ func TestSpanLinkSummaries(t *testing.T) {
 					var trace struct {
 						Spans []struct {
 							SpanData struct {
-								SpanID string          `json:"spanID"`
+								SpanID string          `json:"spanId"`
 								Links  []projectedLink `json:"links"`
 							} `json:"spanData"`
 						} `json:"spans"`
@@ -654,9 +654,9 @@ func TestSearchTraceSummariesWithLimitAndEventTimePruning(t *testing.T) {
 		raw, err := spans.SearchTraceSummariesWithLimit(ctx, db, store.BoundedTimeRange(1000, 5000), query, 2)
 		require.NoError(t, err)
 		var got []struct {
-			TraceID      string `json:"traceID"`
+			TraceID      string `json:"traceId"`
 			MatchedSpans []struct {
-				SpanID string `json:"spanID"`
+				SpanID string `json:"spanId"`
 			} `json:"matchedSpans"`
 		}
 		require.NoError(t, json.Unmarshal(raw, &got))
@@ -742,7 +742,7 @@ func TestCombinedTraceSearchSemanticsWithFactoredPredicates(t *testing.T) {
 			return err
 		}))
 		var out []struct {
-			TraceID string `json:"traceID"`
+			TraceID string `json:"traceId"`
 		}
 		require.NoError(t, json.Unmarshal(raw, &out))
 		ids := make([]string, len(out))
@@ -918,7 +918,7 @@ func TestCatalogueAttributeAndServiceIdentityEquivalenceWithNative(t *testing.T)
 			require.NoError(t, err)
 			var summaries []struct {
 				MatchedSpans []struct {
-					SpanID string `json:"spanID"`
+					SpanID string `json:"spanId"`
 				} `json:"matchedSpans"`
 			}
 			require.NoError(t, json.Unmarshal(raw, &summaries))
@@ -945,9 +945,9 @@ func TestCatalogueAttributeAndServiceIdentityEquivalenceWithNative(t *testing.T)
 				sumRaw, err := spans.SearchTraceSummaries(ctx, db, store.BoundedTimeRange(0, 5000), &tc.query)
 				require.NoError(t, err)
 				var summaries []struct {
-					TraceID      string `json:"traceID"`
+					TraceID      string `json:"traceId"`
 					MatchedSpans []struct {
-						SpanID string `json:"spanID"`
+						SpanID string `json:"spanId"`
 					} `json:"matchedSpans"`
 				}
 				require.NoError(t, json.Unmarshal(sumRaw, &summaries))
@@ -965,7 +965,7 @@ func TestCatalogueAttributeAndServiceIdentityEquivalenceWithNative(t *testing.T)
 						Spans []struct {
 							Matched  bool `json:"matched"`
 							SpanData struct {
-								SpanID string `json:"spanID"`
+								SpanID string `json:"spanId"`
 							} `json:"spanData"`
 						} `json:"spans"`
 					}
@@ -1045,7 +1045,7 @@ func TestSpanAttributesCombinedWithEventAndUnicodeSearch(t *testing.T) {
 		raw, err := spans.SearchTraceSummaries(ctx, db, store.BoundedTimeRange(0, 5000), &combined)
 		require.NoError(t, err)
 		var out []struct {
-			TraceID string `json:"traceID"`
+			TraceID string `json:"traceId"`
 		}
 		require.NoError(t, json.Unmarshal(raw, &out))
 		require.Len(t, out, 1)
@@ -1059,14 +1059,16 @@ func TestSpanAttributesCombinedWithEventAndUnicodeSearch(t *testing.T) {
 		require.Len(t, out, 1)
 		require.Equal(t, "11010000000000000000000000000000", out[0].TraceID)
 
-		// Empty field name must fail cleanly with ErrInvalidTraceQuery instead of generating invalid SQL.
-		emptyField := search.QueryNode{Type: "condition", Query: &search.Query{
-			Field:         &search.FieldDefinition{Name: "", SearchScope: "field", Type: "string"},
-			FieldOperator: "=",
-			Value:         "x",
-		}}
-		_, err = spans.SearchTraceSummaries(ctx, db, store.BoundedTimeRange(0, 5000), &emptyField)
-		require.ErrorIs(t, err, spans.ErrInvalidTraceQuery)
+		// Empty and legacy uppercase ID field names must fail cleanly with ErrInvalidTraceQuery.
+		for _, badName := range []string{"", "traceID", "spanID", "parentSpanID", "link.traceID", "link.spanID"} {
+			badField := search.QueryNode{Type: "condition", Query: &search.Query{
+				Field:         &search.FieldDefinition{Name: badName, SearchScope: "field", Type: "string"},
+				FieldOperator: "=",
+				Value:         "x",
+			}}
+			_, err = spans.SearchTraceSummaries(ctx, db, store.BoundedTimeRange(0, 5000), &badField)
+			require.ErrorIs(t, err, spans.ErrInvalidTraceQuery, "field %q", badName)
+		}
 
 		// Invalid regular expression must fail cleanly with search.ErrInvalidQuery.
 		badRegex := search.QueryNode{Type: "condition", Query: &search.Query{
@@ -1140,7 +1142,7 @@ func TestSpanAndMultiWordNotContainsExecution(t *testing.T) {
 		raw, err := spans.SearchTraceSummaries(ctx, db, store.BoundedTimeRange(0, 5000), &q)
 		require.NoError(t, err)
 		var out []struct {
-			TraceID string `json:"traceID"`
+			TraceID string `json:"traceId"`
 		}
 		require.NoError(t, json.Unmarshal(raw, &out))
 		require.Len(t, out, 1)
@@ -1183,7 +1185,7 @@ func TestSearchTracesHardeningLikeRegexpBooleanAndTimestampNegativeZero(t *testi
 				return err
 			}
 			var got []struct {
-				TraceID string `json:"traceID"`
+				TraceID string `json:"traceId"`
 			}
 			if err := json.Unmarshal(raw, &got); err != nil {
 				return err

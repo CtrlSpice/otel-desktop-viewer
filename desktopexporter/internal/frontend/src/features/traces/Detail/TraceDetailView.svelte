@@ -42,8 +42,8 @@
   export function detailFlagsVisible(selected: FieldDefinition[]): boolean {
     if (selected.length === 0) return true
     return (
-      detailSearchFieldVisible(selected, 'spanID') ||
-      detailSearchFieldVisible(selected, 'parentSpanID')
+      detailSearchFieldVisible(selected, 'spanId') ||
+      detailSearchFieldVisible(selected, 'parentSpanId')
     )
   }
 </script>
@@ -85,7 +85,7 @@
     span: SpanData | undefined
     loading?: boolean
     error?: string
-    rootSpanID?: string
+    rootSpanId?: string
     fieldTarget?: DetailFieldTarget
     /** Node-level flags from the salvage walk; absent on healthy traces. */
     salvaged?: boolean
@@ -106,7 +106,7 @@
     span,
     loading = false,
     error = '',
-    rootSpanID,
+    rootSpanId,
     fieldTarget,
     salvaged = false,
     cyclePoint = false,
@@ -159,7 +159,7 @@
   let rawPresentation = $state.raw<typeof presentation>()
   let rawActivity = $state.raw<typeof presentation>()
   function sameSpan(a: SpanData | undefined, b: SpanData | undefined) {
-    return !!a && !!b && a.traceID === b.traceID && a.spanID === b.spanID
+    return !!a && !!b && a.traceId === b.traceId && a.spanId === b.spanId
   }
   $effect.pre(() => {
     if (!span) {
@@ -197,7 +197,7 @@
     )
   }
 
-  let isRoot = $derived(!actionSpan?.parentSpanID)
+  let isRoot = $derived(!actionSpan?.parentSpanId)
   const loadSpanJSON = $derived.by(() => {
     const selected = actionSpan
     return selected
@@ -310,7 +310,7 @@
         record={presentation}
         refreshKey={span}
         bind:displayedRecord={rawPresentation}
-        wholeURL={`/export/traces/${span.traceID}`}
+        wholeURL={`/export/traces/${span.traceId}`}
         scopes={[
           {
             id: 'span',
@@ -424,42 +424,42 @@
                 fieldType="string"
               />
             {/if}
-            {#if detailSearchFieldVisible(columnFilter, 'traceID')}
+            {#if detailSearchFieldVisible(columnFilter, 'traceId')}
               <SpanField
                 fieldName="traceId"
                 identifier
-                fieldValue={span.traceID}
+                fieldValue={span.traceId}
                 fieldType="bytes"
               >
                 {#snippet value()}
-                  {#if rootSpanID}
+                  {#if rootSpanId}
                     <a
                       class="detail-cell__value link link-primary"
-                      href={itemHref('traces', span.traceID, {
-                        [SPAN_PARAM]: rootSpanID,
+                      href={itemHref('traces', span.traceId, {
+                        [SPAN_PARAM]: rootSpanId,
                       })}
-                      aria-label={`Open root span in trace ${span.traceID}`}
+                      aria-label={`Open root span in trace ${span.traceId}`}
                       onclick={event => {
                         if (!isPlainLeftClick(event)) return
                         event.preventDefault()
                         navigate(
-                          itemHref('traces', span.traceID, {
-                            [SPAN_PARAM]: rootSpanID,
+                          itemHref('traces', span.traceId, {
+                            [SPAN_PARAM]: rootSpanId,
                           })
                         )
                       }}
                     >
-                      <Identifier value={span.traceID} />
+                      <Identifier value={span.traceId} />
                     </a>
-                  {:else}<Identifier value={span.traceID} />{/if}
+                  {:else}<Identifier value={span.traceId} />{/if}
                 {/snippet}
               </SpanField>
             {/if}
-            {#if !isRoot && detailSearchFieldVisible(columnFilter, 'parentSpanID')}
+            {#if !isRoot && detailSearchFieldVisible(columnFilter, 'parentSpanId')}
               <SpanField
                 fieldName="parentSpanId"
                 fieldType="bytes"
-                fieldValue={span.parentSpanID ?? ''}
+                fieldValue={span.parentSpanId ?? ''}
               >
                 {#snippet value()}
                   <button
@@ -467,21 +467,21 @@
                     class="detail-cell__value link link-primary"
                     onclick={() =>
                       navigate(
-                        itemHref('traces', span.traceID, {
-                          [SPAN_PARAM]: span.parentSpanID!,
+                        itemHref('traces', span.traceId, {
+                          [SPAN_PARAM]: span.parentSpanId!,
                         })
                       )}
                   >
-                    <Identifier value={span.parentSpanID ?? ''} />
+                    <Identifier value={span.parentSpanId ?? ''} />
                   </button>
                 {/snippet}
               </SpanField>
             {/if}
-            {#if detailSearchFieldVisible(columnFilter, 'spanID')}
+            {#if detailSearchFieldVisible(columnFilter, 'spanId')}
               <SpanField
                 fieldName="spanId"
                 identifier
-                fieldValue={span.spanID}
+                fieldValue={span.spanId}
                 fieldType="bytes"
               />
             {/if}
@@ -602,7 +602,7 @@
       <p class="detail-view__section-empty">No events recorded for this span</p>
     {:else if actionSpan}
       <ActivityPanel
-        spanKey={`${actionSpan.traceID}/${actionSpan.spanID}`}
+        spanKey={`${actionSpan.traceId}/${actionSpan.spanId}`}
         events={actionSpan.events}
         logs={activity.logs}
         spanStartTime={actionSpan.startTime}
@@ -624,7 +624,7 @@
     {:else if actionSpan}
       <LinksPanel
         links={actionSpan.links}
-        spanKey={`${actionSpan.traceID}/${actionSpan.spanID}`}
+        spanKey={`${actionSpan.traceId}/${actionSpan.spanId}`}
       />
     {/if}
   </DetailBubble>

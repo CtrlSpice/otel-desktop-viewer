@@ -45,8 +45,8 @@ type GradeDetail struct {
 	Passed            *bool           `json:"passed"`
 	Score             *float64        `json:"score"`
 	Explanation       *string         `json:"explanation,omitempty"`
-	TraceID           *string         `json:"traceID,omitempty"`
-	SpanID            *string         `json:"spanID,omitempty"`
+	TraceID           *string         `json:"traceId,omitempty"`
+	SpanID            *string         `json:"spanId,omitempty"`
 	ObservedTimestamp *string         `json:"observedTimestamp,omitempty"`
 	Extras            json.RawMessage `json:"extras,omitempty"`
 }
@@ -75,8 +75,8 @@ type StepDetail struct {
 	TotalTokens       *string         `json:"totalTokens"`
 	Cost              *float64        `json:"cost"`
 	CostCurrency      *string         `json:"costCurrency"`
-	TraceID           *string         `json:"traceID,omitempty"`
-	SpanID            *string         `json:"spanID,omitempty"`
+	TraceID           *string         `json:"traceId,omitempty"`
+	SpanID            *string         `json:"spanId,omitempty"`
 	Extras            json.RawMessage `json:"extras,omitempty"`
 }
 
@@ -100,8 +100,8 @@ type ResultDetail struct {
 	TotalTokens       *string         `json:"totalTokens"`
 	Cost              *float64        `json:"cost"`
 	CostCurrency      *string         `json:"costCurrency"`
-	TraceID           *string         `json:"traceID,omitempty"`
-	SpanID            *string         `json:"spanID,omitempty"`
+	TraceID           *string         `json:"traceId,omitempty"`
+	SpanID            *string         `json:"spanId,omitempty"`
 	Extras            json.RawMessage `json:"extras,omitempty"`
 	ToolCallCount     int             `json:"toolCallCount"`
 	HasToolError      bool            `json:"hasToolError"`
@@ -180,8 +180,8 @@ type RunSummary struct {
 // executions, grades, and chronological model/tool/observation steps.
 type RunDetail struct {
 	RunSummary
-	TraceID          *string         `json:"traceID,omitempty"`
-	SpanID           *string         `json:"spanID,omitempty"`
+	TraceID          *string         `json:"traceId,omitempty"`
+	SpanID           *string         `json:"spanId,omitempty"`
 	Config           json.RawMessage `json:"config,omitempty"`
 	Metadata         json.RawMessage `json:"metadata,omitempty"`
 	Graders          []string        `json:"graders"`

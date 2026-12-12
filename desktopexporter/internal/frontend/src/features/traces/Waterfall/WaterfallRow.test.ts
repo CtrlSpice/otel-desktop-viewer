@@ -14,10 +14,10 @@ import { waterfallTimeAxis } from './WaterfallTimeAxisHeader.svelte'
 
 function makeSpanData(overrides: Partial<SpanData> = {}): SpanData {
   return {
-    traceID: 'trace-1',
+    traceId: 'trace-1',
     traceState: '',
-    spanID: 'span-1',
-    parentSpanID: null,
+    spanId: 'span-1',
+    parentSpanId: null,
     flags: 0,
     name: 'span-1',
     kindCode: 1,

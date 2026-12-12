@@ -17,12 +17,12 @@
   import { formatDurationParts, traceSummaryDurationNs } from '@/utils/time'
 
   let {
-    traceID: requestedTraceID,
-    spanID: requestedSpanID,
-  }: { traceID: string; spanID: string | null } = $props()
-  let displayed = $state<{ traceID: string; spanID: string | null }>()
-  const traceID = $derived(displayed?.traceID ?? requestedTraceID)
-  const spanID = $derived(displayed ? displayed.spanID : requestedSpanID)
+    traceId: requestedTraceId,
+    spanId: requestedSpanId,
+  }: { traceId: string; spanId: string | null } = $props()
+  let displayed = $state<{ traceId: string; spanId: string | null }>()
+  const traceId = $derived(displayed?.traceId ?? requestedTraceId)
+  const spanId = $derived(displayed ? displayed.spanId : requestedSpanId)
   let trace = $state<TraceSummary | null>(null)
   let span = $state<SpanTiming | null>(null)
   const reference = createRead<{
@@ -36,8 +36,8 @@
   let retry = $state(0)
   let spanMissing = $state(false)
   let traceMissing = $state(false)
-  let patch = $derived(spanID ? { [SPAN_PARAM]: spanID } : undefined)
-  const activeSpanID = $derived(spanID ?? span?.spanID ?? null)
+  let patch = $derived(spanId ? { [SPAN_PARAM]: spanId } : undefined)
+  const activeSpanId = $derived(spanId ?? span?.spanId ?? null)
   const start = $derived(span?.startTime ?? trace?.startTime)
   const spanTitle = $derived(span ? span.name.trim() || 'Unnamed span' : '')
   const traceTitle = $derived(
@@ -59,31 +59,31 @@
     duration === undefined ? null : formatDurationParts(duration)
   )
   const linkSelectsSpan = $derived(
-    Boolean(span ? activeSpanID : !trace && spanID)
+    Boolean(span ? activeSpanId : !trace && spanId)
   )
   const linkHref = $derived(
-    itemHref('traces', traceID, linkSelectsSpan ? patch : undefined)
+    itemHref('traces', traceId, linkSelectsSpan ? patch : undefined)
   )
   const linkLabel = $derived(
-    linkSelectsSpan && activeSpanID
-      ? `Open span ${activeSpanID} in trace ${traceID}`
-      : `Open trace ${traceID}`
+    linkSelectsSpan && activeSpanId
+      ? `Open span ${activeSpanId} in trace ${traceId}`
+      : `Open trace ${traceId}`
   )
 
   $effect(() => {
     void retry
-    const id = requestedTraceID
-    const linkedSpanID = requestedSpanID
+    const id = requestedTraceId
+    const linkedSpanId = requestedSpanId
     void reference.load(
       async signal => {
         let nextSpan: SpanTiming | null = null
         let nextTrace: TraceSummary | null = null
         let nextSpanMissing = false
         let nextTraceMissing = false
-        if (linkedSpanID) {
+        if (linkedSpanId) {
           try {
             const spans = await telemetryAPI.getSpanTimings(
-              [{ traceID: id, spanID: linkedSpanID }],
+              [{ traceId: id, spanId: linkedSpanId }],
               signal
             )
             signal.throwIfAborted()
@@ -114,17 +114,17 @@
         trace = result.trace
         spanMissing = result.spanMissing
         traceMissing = result.traceMissing
-        displayed = { traceID: id, spanID: linkedSpanID }
+        displayed = { traceId: id, spanId: linkedSpanId }
       }
     )
     return () => reference.cancel()
   })
 
-  function openTrace(event: MouseEvent, selectSpan = Boolean(spanID)) {
+  function openTrace(event: MouseEvent, selectSpan = Boolean(spanId)) {
     if (!isPlainLeftClick(event)) return
     event.preventDefault()
     detailPanel.reveal()
-    navigateToItem('traces', traceID, 'push', selectSpan ? patch : undefined)
+    navigateToItem('traces', traceId, 'push', selectSpan ? patch : undefined)
   }
 </script>
 
@@ -190,7 +190,7 @@
           <LoadingStatus
             pending={loading}
             label="Loading trace context…"
-            requestKey={`${requestedTraceID}:${requestedSpanID ?? ''}:${retry}`}
+            requestKey={`${requestedTraceId}:${requestedSpanId ?? ''}:${retry}`}
           />
         {/if}
         {#if error}
@@ -232,10 +232,10 @@
         </div>
         <div class="signal-row__body">
           <div class="signal-row__id-line">
-            {@render idPair('Trace:', 'traceId', traceID, 'subtle')}
-            {#if spanID}
+            {@render idPair('Trace:', 'traceId', traceId, 'subtle')}
+            {#if spanId}
               <span class="text-muted" aria-hidden="true">·</span>
-              {@render idPair('Span:', 'spanId', spanID, 'subtle')}
+              {@render idPair('Span:', 'spanId', spanId, 'subtle')}
             {/if}
           </div>
         </div>
@@ -277,10 +277,10 @@
           </div>
           <div class="signal-row__body">
             <div class="signal-row__id-line">
-              {@render idPair('Trace:', 'traceId', traceID)}
-              {#if activeSpanID}
+              {@render idPair('Trace:', 'traceId', traceId)}
+              {#if activeSpanId}
                 <span class="text-subtle" aria-hidden="true">·</span>
-                {@render idPair('Span:', 'spanId', activeSpanID)}
+                {@render idPair('Span:', 'spanId', activeSpanId)}
               {/if}
             </div>
           </div>
@@ -325,13 +325,13 @@
           </div>
           <div class="signal-row__body">
             <div class="signal-row__id-line">
-              {@render idPair('Trace:', 'traceId', traceID)}
-              {#if spanID && spanMissing}
+              {@render idPair('Trace:', 'traceId', traceId)}
+              {#if spanId && spanMissing}
                 <span class="text-subtle" aria-hidden="true">·</span>
                 {@render idPair(
                   'Span:',
                   'spanId',
-                  spanID,
+                  spanId,
                   'muted',
                   '[unavailable]'
                 )}
@@ -341,10 +341,10 @@
         {:else}
           <div class="signal-row__body">
             <div class="signal-row__id-line">
-              {@render idPair('Trace:', 'traceId', traceID)}
-              {#if spanID}
+              {@render idPair('Trace:', 'traceId', traceId)}
+              {#if spanId}
                 <span class="text-subtle" aria-hidden="true">·</span>
-                {@render idPair('Span:', 'spanId', spanID)}
+                {@render idPair('Span:', 'spanId', spanId)}
               {/if}
             </div>
           </div>

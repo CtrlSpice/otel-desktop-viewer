@@ -52,8 +52,8 @@ func detailExemplarDocuments(exemplars []any) []any {
 		exemplar := value.(map[string]any)
 		documents[i] = map[string]any{
 			"timestamp":          exemplar["timestamp"],
-			"traceID":            exemplar["traceID"],
-			"spanID":             exemplar["spanID"],
+			"traceId":            exemplar["traceId"],
+			"spanId":             exemplar["spanId"],
 			"valueType":          exemplar["valueType"],
 			"intValue":           exemplar["intValue"],
 			"doubleValue":        exemplar["doubleValue"],

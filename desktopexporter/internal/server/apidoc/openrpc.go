@@ -71,7 +71,7 @@ func rpcDiscoveryRows(service, location, text, count, timestamp map[string]any) 
 	rows := map[string]any{"anyOf": []any{
 		services,
 		page("connections", rpcRecord(map[string]any{"source": service, "target": service, "spanCount": count, "traceCount": count, "errorSpanCount": count})),
-		page("connection-spans", rpcRecord(map[string]any{"traceID": rpcSchemaRef("EntityID"), "spanID": map[string]any{"type": "string", "pattern": "^[0-9a-f]{16}$"},
+		page("connection-spans", rpcRecord(map[string]any{"traceId": rpcSchemaRef("EntityID"), "spanId": map[string]any{"type": "string", "pattern": "^[0-9a-f]{16}$"},
 			"name": text, "startTime": timestamp, "endTime": timestamp, "statusCode": map[string]any{"type": "integer"}})),
 		page("keys", rpcRecord(map[string]any{"key": text, "kind": text, "foundOn": rpcArray(location)})),
 		page("values", rpcRecord(map[string]any{"value": rpcSchemaRef("Value"), "count": count, "kindCount": count, "denominator": count, "relativeFrequency": number, "foundOn": rpcArray(location)})),
@@ -140,11 +140,11 @@ func OpenRPCDocument() map[string]any {
 			"sampleValues": map[string]any{"type": "array", "items": rpcSchemaRef("Value"), "maxItems": 3},
 		}, "name", "type", "attributeScope", "owner", "path", "matchCount", "sampleValues")),
 		"ServiceLabels": rpcObject(map[string]any{"serviceName": text, "serviceNamespace": text}, "serviceName", "serviceNamespace"),
-		"TraceSummaries": rpcArray(rpcObject(map[string]any{"traceID": text, "hasRootSpan": boolean, "rootSpan": rootSpan,
+		"TraceSummaries": rpcArray(rpcObject(map[string]any{"traceId": text, "hasRootSpan": boolean, "rootSpan": rootSpan,
 			"startTime": decimal, "durationNs": nullableText, "spanCount": integer, "errorCount": integer, "matchedSpans": rpcArray(object),
-		}, "traceID", "hasRootSpan", "rootSpan", "startTime", "durationNs", "spanCount", "errorCount")),
+		}, "traceId", "hasRootSpan", "rootSpan", "startTime", "durationNs", "spanCount", "errorCount")),
 		"LogSummaries": rpcArray(rpcObject(map[string]any{"logRef": text, "timestamp": map[string]any{"type": "string", "pattern": decimal["pattern"], "description": "Received timestamp in exact unsigned decimal Unix nanoseconds. If zero, uses observedTimestamp."}, "severityText": text, "severityNumber": integer,
-			"serviceName": text, "bodyPreview": map[string]any{"type": "string", "description": "Display text. Use getLog for the full typed body."}, "bodyType": text, "spanID": nullableText, "eventName": text,
+			"serviceName": text, "bodyPreview": map[string]any{"type": "string", "description": "Display text. Use getLog for the full typed body."}, "bodyType": text, "spanId": nullableText, "eventName": text,
 			"columnValues": rpcArray(rpcObject(map[string]any{
 				"source": text, "kind": text, "key": text, "valueType": text,
 				"present": map[string]any{"type": "boolean", "description": "False for a missing value; true for a received empty value."},
@@ -179,18 +179,18 @@ func OpenRPCDocument() map[string]any {
 			"rows":    rpcArray(rpcArray(map[string]any{})), "truncated": boolean,
 		}, "columns", "rows", "truncated"),
 		"Log": rpcObject(map[string]any{"logRef": text, "timestamp": decimal, "observedTimestamp": decimal,
-			"traceID": map[string]any{"type": []string{"string", "null"}}, "spanID": map[string]any{"type": []string{"string", "null"}},
+			"traceId": map[string]any{"type": []string{"string", "null"}}, "spanId": map[string]any{"type": []string{"string", "null"}},
 			"severityText": text, "severityNumber": integer, "body": rpcSchemaRef("Value"), "attributes": attributes,
-			"resource": rpcSchemaRef("Resource"), "scope": rpcSchemaRef("Scope"), "resourceSchemaURL": text, "scopeSchemaURL": text,
+			"resource": rpcSchemaRef("Resource"), "scope": rpcSchemaRef("Scope"), "resourceSchemaUrl": text, "scopeSchemaUrl": text,
 			"droppedAttributesCount": integer, "flags": integer, "eventName": text,
-		}, "logRef", "timestamp", "observedTimestamp", "traceID", "spanID", "body", "attributes", "resource", "scope"),
-		"TraceView": rpcObject(map[string]any{"traceID": text, "traceStart": map[string]any{"type": []string{"string", "null"}},
+		}, "logRef", "timestamp", "observedTimestamp", "traceId", "spanId", "body", "attributes", "resource", "scope"),
+		"TraceView": rpcObject(map[string]any{"traceId": text, "traceStart": map[string]any{"type": []string{"string", "null"}},
 			"resources": object, "scopes": object, "unplacedSpanCount": integer,
 			"spans": rpcArray(rpcObject(map[string]any{"spanData": object, "depth": integer, "matched": boolean}, "spanData", "depth", "matched")),
-		}, "traceID", "traceStart", "resources", "scopes", "unplacedSpanCount", "spans"),
-		"TraceOverview": rpcObject(map[string]any{"trace": rpcObject(map[string]any{"traceID": text, "spanCount": integer, "logCount": integer, "startTime": decimal, "durationNs": decimal}, "traceID", "spanCount", "logCount", "startTime", "durationNs"), "spans": rpcArray(object), "logs": rpcArray(object)}, "trace", "spans", "logs"),
+		}, "traceId", "traceStart", "resources", "scopes", "unplacedSpanCount", "spans"),
+		"TraceOverview": rpcObject(map[string]any{"trace": rpcObject(map[string]any{"traceId": text, "spanCount": integer, "logCount": integer, "startTime": decimal, "durationNs": decimal}, "traceId", "spanCount", "logCount", "startTime", "durationNs"), "spans": rpcArray(object), "logs": rpcArray(object)}, "trace", "spans", "logs"),
 		"SpanResult": rpcObject(map[string]any{"status": map[string]any{"enum": []string{"found", "notFound", "ambiguous"}},
-			"traceID": map[string]any{"type": []string{"string", "null"}}, "spanID": text,
+			"traceId": map[string]any{"type": []string{"string", "null"}}, "spanId": text,
 			"span": object, "logs": rpcArray(rpcSchemaRef("Log")), "matchCount": integer, "summaries": rpcArray(object), "truncated": boolean,
 		}, "status"),
 		"Metric":       rpcObject(map[string]any{"metricRef": text, "name": text, "description": text, "unit": text, "metricType": text, "metadata": rpcSchemaRef("Attributes"), "resource": object, "scope": object, "series": rpcArray(seriesEntry)}, "metricRef", "name", "description", "unit", "metricType", "metadata", "resource", "scope", "series"),
@@ -205,10 +205,14 @@ func OpenRPCDocument() map[string]any {
 			"scalarAggregate": rpcObject(map[string]any{"selected": rpcArray(object), "all": rpcArray(object)}, "selected", "all"),
 		}, "aggregate", "scalarAggregate"),
 		"Stats": rpcObject(map[string]any{"storage": rpcObject(map[string]any{"sizeBytes": integer, "maxSizeBytes": integer}, "sizeBytes", "maxSizeBytes"),
-			"traces":     rpcObject(map[string]any{"traceCount": integer, "spanCount": integer, "serviceCount": integer, "errorCount": integer, "lastReceived": nullableText}, "traceCount", "spanCount", "serviceCount", "errorCount", "lastReceived"),
-			"logs":       rpcObject(map[string]any{"logCount": integer, "errorCount": integer, "lastReceived": nullableText}, "logCount", "errorCount", "lastReceived"),
-			"metrics":    rpcObject(map[string]any{"metricCount": integer, "dataPointCount": integer, "lastReceived": nullableText}, "metricCount", "dataPointCount", "lastReceived"),
-			"rejections": rpcArray(object),
+			"traces":  rpcObject(map[string]any{"traceCount": integer, "spanCount": integer, "serviceCount": integer, "errorCount": integer, "lastReceived": nullableText}, "traceCount", "spanCount", "serviceCount", "errorCount", "lastReceived"),
+			"logs":    rpcObject(map[string]any{"logCount": integer, "errorCount": integer, "lastReceived": nullableText}, "logCount", "errorCount", "lastReceived"),
+			"metrics": rpcObject(map[string]any{"metricCount": integer, "dataPointCount": integer, "lastReceived": nullableText}, "metricCount", "dataPointCount", "lastReceived"),
+			"rejections": rpcArray(rpcObject(map[string]any{
+				"signal": text, "kind": text, "occurrences": integer,
+				"samples":   rpcArray(rpcObject(map[string]any{"traceId": text, "spanId": text}, "traceId", "spanId")),
+				"firstSeen": text, "lastSeen": text,
+			}, "signal", "kind", "occurrences", "samples", "firstSeen", "lastSeen")),
 		}, "storage", "traces", "logs", "metrics", "rejections"),
 		"HomeCounts": rpcObject(map[string]any{"traces": integer, "logs": integer, "metrics": integer}, "traces", "logs", "metrics"),
 		"HomeValue": rpcObject(map[string]any{
@@ -245,11 +249,11 @@ func OpenRPCDocument() map[string]any {
 		{"searchTraceSummaries", "TraceSummaries", "Find matching traces and their IDs.", "Time and query filters select spans. matchedSpans identifies the matches. Counts and time bounds cover the whole retained trace. durationNs is the latest end minus the earliest start, in exact decimal nanoseconds. There is no truncation flag. Request one extra row to detect more matches.", 2},
 		{"getTraceView", "TraceView", "UI view: Read the waterfall hierarchy and search highlights.", "Use spanData.r and spanData.s as keys into resources and scopes. traceStart is the earliest span start. spanData.start is relative to traceStart. dur is end minus start. Both use exact decimal nanoseconds. Replace the whole response when refreshing: offsets share one baseline.\n\nThe viewer computes depth, matched and the kind and status labels. kindCode and statusCodeValue preserve the received signed codes. query highlights matches.", 1},
 		{"getTraceOverview", "TraceOverview", "List a trace’s spans and log previews.", "trace.startTime is the earliest span start. Trace durationNs is the latest end minus that start. Each span’s startOffsetNs is relative to trace.startTime. Its durationNs is end minus start. All times use exact decimal nanoseconds. Counts cover retained records.\n\nlogs.body is a preview. Severity uses received text or a label derived from the severity number. Use getSpan or getLog for the full record.", 1},
-		{"getSpan", "SpanResult", "Read a span, its events, links, and matching logs by trace ID and span ID.", "Supply traceID when known. A spanID alone can match more than one trace. Check status:\n\n- found: traceID, span and logs. Span times are exact decimal Unix nanoseconds. Logs include typed bodies.\n- notFound: spanID and nullable traceID.\n- ambiguous: spanID, matchCount, summaries and truncated.", 1},
+		{"getSpan", "SpanResult", "Read a span, its events, links, and matching logs by trace ID and span ID.", "Supply traceId when known. A spanId alone can match more than one trace. Check status:\n\n- found: traceId, span and logs. Span times are exact decimal Unix nanoseconds. Logs include typed bodies.\n- notFound: spanId and nullable traceId.\n- ambiguous: spanId, matchCount, summaries and truncated.", 1},
 		{"searchLogSummaries", "LogSummaries", "Find matching logs and their logRef values.", "There is no truncation flag. Use getLog for the full typed body.", 2},
 		{"searchLogPage", "LogPage", "Read a page of matching logs and the total match count.", "The page and total come from the same read. Later requests can see newly received or deleted logs.", 2},
 		{"getLogErrorNavigation", "LogErrorNavigation", "Find the previous or next error in a log search.", "Filters, sort and limit apply before navigation. Errors have severityNumber >= 17. Targets use zero-based result offsets. index is the selected error’s one-based position, or null for a missing or non-error selection. Navigation does not wrap. For a missing selection, previous is null and next points to the first error, if any. Counts and targets come from the same read.", 2},
-		{"getTraceLogSummaries", "LogSummaries", "Find logs carrying a given trace ID.", "Includes logs with no spanID.", 1},
+		{"getTraceLogSummaries", "LogSummaries", "Find logs carrying a given trace ID.", "Includes logs with no spanId.", 1},
 		{"getLog", "Log", "Read the full typed body and context for one logRef.", "timestamp and observedTimestamp are separate received times in unsigned decimal Unix nanoseconds. Missing trace and span IDs are null. The log includes its resource, scope, schema URLs, typed body and typed attributes.", 1},
 		{"searchMetricSummaries", "MetricSummaries", "Find matching Metrics and their metricRef values.", "Counts: seriesCount and dataPointCount cover the search window. seriesCardinality covers all retained datapoints. There is no truncation flag.\n\nValues: lastSeen is the latest datapoint timestamp in the window, in decimal Unix nanoseconds. lastValue is the latest scalar for display and can round int64 to double. aggregationTemporalityCode is received. Its label is computed.\n\nUse getMetric for metadata and series references. Use getMetricSeries for exact datapoints.", 2},
 		{"getMetric", "Metric", "Read a Metric descriptor and find its series references.", "The catalogue uses database-local series references. Metadata and attributes retain their types. datapointCount is an exact decimal string. firstDatapointTimestamp and lastDatapointTimestamp are the earliest and latest received timestamps, or null for an empty series.\n\nTemporality and isMonotonic appear only for applicable Metric kinds. Unknown signed temporality codes retain their received values.", 1},
@@ -279,7 +283,7 @@ func OpenRPCDocument() map[string]any {
 	for _, spec := range specs {
 		method := RPCMethodDescription{Name: spec.name, Summary: spec.summary, Description: spec.description, ParamStructure: "either", Params: []RPCDescriptor{}, Result: RPCDescriptor{Name: "result", Required: true, Schema: rpcSchemaRef(spec.result)}}
 		if spec.name == "getSpan" || spec.name == "getTraceView" {
-			method.Result.Description = "link.summary.target contains the stored target’s name and serviceName, or null if the traceID and spanID pair is missing. OTLP export excludes this computed summary."
+			method.Result.Description = "link.summary.target contains the stored target’s name and serviceName, or null if the traceId and spanId pair is missing. OTLP export excludes this computed summary."
 		}
 		if spec.name == "rpc.discover" {
 			method.Result.Schema = map[string]any{"$ref": openRPCMetaSchema}
@@ -292,7 +296,7 @@ func OpenRPCDocument() map[string]any {
 		names := rpc.MethodParamNames[spec.name]
 		if spec.name == "deleteSpansByTraceID" || spec.name == "deleteLogsByRefs" {
 			method.ParamStructure = "by-position"
-			names = []string{"traceID"}
+			names = []string{"traceId"}
 			if spec.name == "deleteLogsByRefs" {
 				names = []string{"logRef"}
 			}
@@ -303,13 +307,13 @@ func OpenRPCDocument() map[string]any {
 			switch name {
 			case "options":
 				schema = rpcDiscoveryOptions()
-			case "traceID", "logRef", "metricRef", "seriesRef", "selectedLogRef":
+			case "traceId", "logRef", "metricRef", "seriesRef", "selectedLogRef":
 				schema = rpcSchemaRef("EntityID")
 				description = "Received trace ID (32 hex or dashed UUID)."
-				if name != "traceID" {
+				if name != "traceId" {
 					description = "Generated database-local reference from this viewer, not a received OTel identifier."
 				}
-			case "spanID":
+			case "spanId":
 				schema = map[string]any{"type": "string", "pattern": "^[0-9a-fA-F]{16}$"}
 			case "startTime", "endTime":
 				schema = rpcSchemaRef("TimeBound")
@@ -394,9 +398,9 @@ func OpenRPCDocument() map[string]any {
 				if spec.name == "getFieldValueCompletions" {
 					description = "Case-insensitive literal substring. An empty string matches all values."
 				}
-			case "spanIDs":
+			case "spanIds":
 				schema = map[string]any{"type": "array", "minItems": 1, "maxItems": 256, "items": map[string]any{"type": "string", "pattern": "^[0-9a-fA-F]{16}$"}}
-				description = "Return only the selected stored spans and their attributes, events, links, resources and scopes. Depth uses available ancestors. parentSpanID keeps its received value. Omit or pass null for the whole trace. An empty list is invalid."
+				description = "Return only the selected stored spans and their attributes, events, links, resources and scopes. Depth uses available ancestors. parentSpanId keeps its received value. Omit or pass null for the whole trace. An empty list is invalid."
 			case "signal":
 				schema = map[string]any{"enum": []string{"traces", "logs", "metrics"}}
 			case "owner":
@@ -419,7 +423,7 @@ func OpenRPCDocument() map[string]any {
 				schema = map[string]any{"anyOf": []any{schema, map[string]any{"type": "null"}}}
 			}
 			method.Params = append(method.Params, RPCDescriptor{Name: name, Description: description, Required: i < spec.required, Schema: schema})
-			if name == "traceID" {
+			if name == "traceId" {
 				method.Errors = append(method.Errors, map[string]any{"code": rpc.ErrCodeInvalidTraceID, "message": "Invalid trace ID"})
 			} else if name == "logRef" {
 				method.Errors = append(method.Errors, map[string]any{"code": rpc.ErrCodeInvalidLogRef, "message": "Invalid log reference"})
@@ -534,8 +538,8 @@ func rpcExamples(method string) []map[string]any {
 		params = []map[string]any{{"name": "startTime", "value": "18446744073709551615"}, {"name": "endTime", "value": "0"}}
 		result = []any{}
 	case "getSpan":
-		params = []map[string]any{{"name": "spanID", "value": "0000000000000001"}, {"name": "traceID", "value": "00000000000000000000000000000001"}}
-		result = map[string]any{"status": "notFound", "spanID": "0000000000000001", "traceID": "00000000000000000000000000000001"}
+		params = []map[string]any{{"name": "spanId", "value": "0000000000000001"}, {"name": "traceId", "value": "00000000000000000000000000000001"}}
+		result = map[string]any{"status": "notFound", "spanId": "0000000000000001", "traceId": "00000000000000000000000000000001"}
 	default:
 		return evalRPCExamples(method)
 	}

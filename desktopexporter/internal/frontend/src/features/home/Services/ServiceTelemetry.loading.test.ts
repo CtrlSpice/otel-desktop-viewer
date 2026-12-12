@@ -47,7 +47,7 @@ function service(name: string): ServiceSummary {
 
 function traces(prefix: string): TraceSummary[] {
   return Array.from({ length: 26 }, (_, index) => ({
-    traceID: `${prefix}-${index}`,
+    traceId: `${prefix}-${index}`,
     hasRootSpan: true,
     rootSpan: { name: `${prefix} trace ${index}`, serviceName: prefix },
     startTime: 1n,

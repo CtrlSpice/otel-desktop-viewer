@@ -35,7 +35,7 @@ export type TraceFixture = Fixture<
     spans: (Omit<SpanNode, 'spanData'> & {
       spanData: Omit<
         SpanData,
-        'traceID' | 'startTime' | 'endTime' | 'resource' | 'scope'
+        'traceId' | 'startTime' | 'endTime' | 'resource' | 'scope'
       > & { start: bigint; dur: bigint; r: number; s: number }
     })[]
   }

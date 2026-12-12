@@ -37,8 +37,8 @@ const result = (id = 'A') => ({ logs: [summary(id)], total: 300 })
 const detail = (id: string) => ({
   ...summary(id),
   observedTimestamp: 1700000000000000000n,
-  traceID: null,
-  spanID: null,
+  traceId: null,
+  spanId: null,
   body: { kind: 'string', value: 'detail-' + id },
   resource: { attributes: [], droppedAttributesCount: 0 },
   scope: { name: '', version: '', attributes: [], droppedAttributesCount: 0 },

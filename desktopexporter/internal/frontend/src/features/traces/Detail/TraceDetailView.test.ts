@@ -9,10 +9,10 @@ import { renderWithContexts, setTestUrl } from '@/test/render-helpers'
 
 function makeSpan(overrides: Partial<SpanData> = {}): SpanData {
   return {
-    spanID: 'child-span',
-    parentSpanID: 'parent-span',
+    spanId: 'child-span',
+    parentSpanId: 'parent-span',
     flags: 0,
-    traceID: 'trace-1',
+    traceId: 'trace-1',
     name: 'child',
     kindCode: 1,
     startTime: 0n,
@@ -50,7 +50,7 @@ describe('TraceDetailView table field inspection', () => {
       setTestUrl('/traces/replacement?span=other')
       renderWithContexts(TraceDetailView, {
         span: makeSpan(),
-        rootSpanID: 'root-span',
+        rootSpanId: 'root-span',
       })
       const user = userEvent.setup()
       await user.click(
@@ -280,7 +280,7 @@ describe('TraceDetailView parent span link', () => {
 
   it('does not show a parent span link for the root span', () => {
     renderWithContexts(TraceDetailView, {
-      span: makeSpan({ parentSpanID: null }),
+      span: makeSpan({ parentSpanId: null }),
     })
     expect(screen.queryByRole('button', { name: 'parent-span' })).toBeNull()
 
@@ -370,8 +370,8 @@ describe('TraceDetailView detail bubbles', () => {
         ],
         links: [
           {
-            traceID: 'linked-trace',
-            spanID: 'linked-span',
+            traceId: 'linked-trace',
+            spanId: 'linked-span',
             traceState: '',
             attributes: [],
             droppedAttributesCount: 0,
@@ -510,7 +510,7 @@ describe('TraceDetailView detail bubbles', () => {
       {
         logRef: 'log-1',
         timestamp: 5n,
-        spanID: 'child-span',
+        spanId: 'child-span',
         severityText: 'INFO',
         severityNumber: 9,
         serviceName: 'checkout',

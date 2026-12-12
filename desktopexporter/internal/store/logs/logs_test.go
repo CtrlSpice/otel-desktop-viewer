@@ -252,8 +252,8 @@ type logEntryJSON struct {
 	LogRef                 string          `json:"logRef"`
 	Timestamp              string          `json:"timestamp"`         // varchar-encoded uint64 ns
 	ObservedTimestamp      string          `json:"observedTimestamp"` // varchar-encoded uint64 ns
-	TraceID                string          `json:"traceID"`
-	SpanID                 string          `json:"spanID"`
+	TraceID                string          `json:"traceId"`
+	SpanID                 string          `json:"spanId"`
 	SeverityText           string          `json:"severityText"`
 	SeverityNumber         int32           `json:"severityNumber"`
 	Body                   taggedValue     `json:"body"`
@@ -950,16 +950,16 @@ func TestSearchLogSummaries(t *testing.T) {
 		assert.Empty(t, entries)
 	})
 
-	// The search bar's ID-paste completion suggests `traceID = <32-hex>` and
-	// `spanID = <16-hex>` field queries in wire form (no dashes). Both
+	// The search bar's ID-paste completion suggests `traceId = <32-hex>` and
+	// `spanId = <16-hex>` field queries in wire form (no dashes). Both
 	// columns compare as wire-form strings (mapLogFieldExpression), with
 	// values dash-stripped and lowercased by the search package.
-	t.Run("Field_TraceID_WireForm", func(t *testing.T) {
+	t.Run("Field_TraceId_WireForm", func(t *testing.T) {
 		query := &search.QueryNode{
 			ID:   "q3c",
 			Type: "condition",
 			Query: &search.Query{
-				Field:         &search.FieldDefinition{Name: "traceID", SearchScope: "field"},
+				Field:         &search.FieldDefinition{Name: "traceId", SearchScope: "field"},
 				FieldOperator: "=",
 				Value:         "00000000000000000000000000000099",
 			},
@@ -972,12 +972,12 @@ func TestSearchLogSummaries(t *testing.T) {
 		assert.Len(t, entries, 3, "wire-form trace ID should match all logs in the trace")
 	})
 
-	t.Run("Field_SpanID_WireForm", func(t *testing.T) {
+	t.Run("Field_SpanId_WireForm", func(t *testing.T) {
 		query := &search.QueryNode{
 			ID:   "q3d",
 			Type: "condition",
 			Query: &search.Query{
-				Field:         &search.FieldDefinition{Name: "spanID", SearchScope: "field"},
+				Field:         &search.FieldDefinition{Name: "spanId", SearchScope: "field"},
 				FieldOperator: "=",
 				Value:         "0000000000000002",
 			},
@@ -993,12 +993,12 @@ func TestSearchLogSummaries(t *testing.T) {
 
 	// Malformed IDs are a search that finds nothing, not a uuid cast error
 	// bubbling up as -32603 (issue #276).
-	t.Run("Field_TraceID_Garbage", func(t *testing.T) {
+	t.Run("Field_TraceId_Garbage", func(t *testing.T) {
 		query := &search.QueryNode{
 			ID:   "q3e",
 			Type: "condition",
 			Query: &search.Query{
-				Field:         &search.FieldDefinition{Name: "traceID", SearchScope: "field"},
+				Field:         &search.FieldDefinition{Name: "traceId", SearchScope: "field"},
 				FieldOperator: "=",
 				Value:         "not-a-trace",
 			},
@@ -1010,12 +1010,12 @@ func TestSearchLogSummaries(t *testing.T) {
 		assert.Empty(t, parseSummaries(raw))
 	})
 
-	t.Run("Field_SpanID_Garbage", func(t *testing.T) {
+	t.Run("Field_SpanId_Garbage", func(t *testing.T) {
 		query := &search.QueryNode{
 			ID:   "q3f",
 			Type: "condition",
 			Query: &search.Query{
-				Field:         &search.FieldDefinition{Name: "spanID", SearchScope: "field"},
+				Field:         &search.FieldDefinition{Name: "spanId", SearchScope: "field"},
 				FieldOperator: "=",
 				Value:         "zz-definitely-not-hex",
 			},
@@ -1046,13 +1046,13 @@ func TestSearchLogSummaries(t *testing.T) {
 		assert.Equal(t, "ERROR", entries[0].SeverityText)
 	})
 
-	// spanID compares in the 16-character wire form served by the API.
-	t.Run("Field_SpanID", func(t *testing.T) {
+	// spanId compares in the 16-character wire form served by the API.
+	t.Run("Field_SpanId", func(t *testing.T) {
 		query := &search.QueryNode{
 			ID:   "q5",
 			Type: "condition",
 			Query: &search.Query{
-				Field:         &search.FieldDefinition{Name: "spanID", SearchScope: "field"},
+				Field:         &search.FieldDefinition{Name: "spanId", SearchScope: "field"},
 				FieldOperator: "=",
 				Value:         "0000000000000001",
 			},
@@ -1068,12 +1068,12 @@ func TestSearchLogSummaries(t *testing.T) {
 
 	// Dashed uuid input keeps working: the search package strips dashes
 	// before binding, so it compares equal to the wire-form column.
-	t.Run("Field_TraceID", func(t *testing.T) {
+	t.Run("Field_TraceId", func(t *testing.T) {
 		query := &search.QueryNode{
 			ID:   "q5b",
 			Type: "condition",
 			Query: &search.Query{
-				Field:         &search.FieldDefinition{Name: "traceID", SearchScope: "field"},
+				Field:         &search.FieldDefinition{Name: "traceId", SearchScope: "field"},
 				FieldOperator: "=",
 				Value:         "00000000-0000-0000-0000-000000000099",
 			},

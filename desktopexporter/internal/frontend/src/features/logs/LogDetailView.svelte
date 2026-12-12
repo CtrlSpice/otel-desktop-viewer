@@ -109,12 +109,12 @@
   <DetailViewTabs id={detailViewID} bind:view={detailView} />
   {#if actionLog}
     <div class="header-icon-controls" role="group" aria-label="Log actions">
-      {#if actionLog.traceID}
+      {#if actionLog.traceId}
         <TelemetryIconLink
           variant="icon"
           showLogs={false}
-          traceID={actionLog.traceID}
-          spanID={actionLog.spanID}
+          traceId={actionLog.traceId}
+          spanId={actionLog.spanId}
         />
       {/if}
       <ValueCopyButton
@@ -205,12 +205,12 @@
                       {log.severityNumber} ({severityLabel})
                     </LogSeverity>{/snippet}
                 </LogField>
-                {#if log.spanID && !log.traceID}
+                {#if log.spanId && !log.traceId}
                   <LogField
                     identifier
                     fieldName="spanId"
                     fieldType="bytes"
-                    fieldValue={log.spanID}
+                    fieldValue={log.spanId}
                   />
                 {/if}
                 {#if log.body}
@@ -248,12 +248,12 @@
                   fieldType="uint32"
                   fieldValue={String(log.resource.droppedAttributesCount)}
                 />
-                {#if log.resourceSchemaURL !== undefined}
+                {#if log.resourceSchemaUrl !== undefined}
                   <LogField
                     fieldName="schemaUrl"
                     origin="resource"
                     fieldType="string"
-                    fieldValue={log.resourceSchemaURL}
+                    fieldValue={log.resourceSchemaUrl}
                   />
                 {/if}
                 <LogField
@@ -268,12 +268,12 @@
                   fieldType="string"
                   fieldValue={log.scope.version}
                 />
-                {#if log.scopeSchemaURL !== undefined}
+                {#if log.scopeSchemaUrl !== undefined}
                   <LogField
                     fieldName="schemaUrl"
                     origin="scope"
                     fieldType="string"
-                    fieldValue={log.scopeSchemaURL}
+                    fieldValue={log.scopeSchemaUrl}
                   />
                 {/if}
                 <AttributeRows

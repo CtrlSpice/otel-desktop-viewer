@@ -211,17 +211,17 @@ describe('TracesPage activity ownership and readiness', () => {
   function prepareRetainedSpan() {
     const root = makeSpanNode('root')
     const other = makeSpanNode('other')
-    other.spanData.parentSpanID = 'root'
+    other.spanData.parentSpanId = 'root'
     const replacement = deferred<SpanData>()
     searchTraceSummaries.mockResolvedValue([makeTraceSummary()])
     getStats.mockResolvedValue(makeStats())
     getTraceView.mockResolvedValue({
-      traceID: 'trace-1',
+      traceId: 'trace-1',
       unplacedSpanCount: 0,
       spans: [root, other],
     })
-    getSpan.mockImplementation((_traceID: string, spanID: string) =>
-      spanID === 'root' ? Promise.resolve(root.spanData) : replacement.promise
+    getSpan.mockImplementation((_traceId: string, spanId: string) =>
+      spanId === 'root' ? Promise.resolve(root.spanData) : replacement.promise
     )
     setTestUrl('/traces/trace-1?span=root')
     return { root, other, replacement }
@@ -265,7 +265,7 @@ describe('TracesPage activity ownership and readiness', () => {
     searchTraceSummaries.mockResolvedValue([makeTraceSummary()])
     getStats.mockResolvedValue(makeStats())
     getTraceView.mockResolvedValue({
-      traceID: 'trace-1',
+      traceId: 'trace-1',
       unplacedSpanCount: 0,
       spans: [root],
     })
@@ -304,7 +304,7 @@ describe('TracesPage activity ownership and readiness', () => {
         )
       } else {
         logs.resolve(
-          result === 'absent' ? [] : [makeTraceLog({ spanID: 'other' })]
+          result === 'absent' ? [] : [makeTraceLog({ spanId: 'other' })]
         )
         await waitFor(() =>
           expect(new URLSearchParams(window.location.search).has('log')).toBe(
@@ -324,15 +324,15 @@ describe('TracesPage activity ownership and readiness', () => {
       const latest = deferred<TraceLogSummary[]>()
       searchTraceSummaries.mockResolvedValue([
         makeTraceSummary(),
-        makeTraceSummary({ traceID: 'trace-2' }),
+        makeTraceSummary({ traceId: 'trace-2' }),
       ])
       getStats.mockResolvedValue(makeStats())
-      getTraceView.mockImplementation(async (traceID: string) =>
-        makeTraceData(0, traceID)
+      getTraceView.mockImplementation(async (traceId: string) =>
+        makeTraceData(0, traceId)
       )
       getSpan.mockImplementation(
-        async (traceID: string, spanID: string) =>
-          makeSpanNode(spanID, traceID).spanData
+        async (traceId: string, spanId: string) =>
+          makeSpanNode(spanId, traceId).spanData
       )
       getTraceLogSummaries
         .mockReturnValueOnce(old.promise)
@@ -383,7 +383,7 @@ describe('TracesPage activity ownership and readiness', () => {
       makeTraceLog({ bodyPreview: 'received A activity' }),
       makeTraceLog({
         logRef: 'B-log',
-        spanID: 'other',
+        spanId: 'other',
         bodyPreview: 'received B activity',
       }),
     ])
@@ -453,7 +453,7 @@ describe('TracesPage activity ownership and readiness', () => {
       makeTraceLog({ bodyPreview: 'retried A activity' }),
       makeTraceLog({
         logRef: 'B-log',
-        spanID: 'other',
+        spanId: 'other',
         bodyPreview: 'B activity',
       }),
     ])
@@ -481,13 +481,13 @@ describe('TracesPage activity ownership and readiness', () => {
     const { root, other } = prepareRetainedSpan()
     const refresh = deferred<TraceLogSummary[]>()
     const nextExact = deferred<SpanData>()
-    getTraceView.mockImplementation(async (traceID: string) =>
-      traceID === 'trace-1'
-        ? { traceID, unplacedSpanCount: 0, spans: [root, other] }
-        : makeTraceData(0, traceID)
+    getTraceView.mockImplementation(async (traceId: string) =>
+      traceId === 'trace-1'
+        ? { traceId, unplacedSpanCount: 0, spans: [root, other] }
+        : makeTraceData(0, traceId)
     )
-    getSpan.mockImplementation((traceID: string) =>
-      traceID === 'trace-1' ? Promise.resolve(root.spanData) : nextExact.promise
+    getSpan.mockImplementation((traceId: string) =>
+      traceId === 'trace-1' ? Promise.resolve(root.spanData) : nextExact.promise
     )
     getTraceLogSummaries
       .mockResolvedValueOnce([
@@ -532,7 +532,7 @@ describe('TracesPage activity ownership and readiness', () => {
 
 function makeTraceSummary(overrides: Partial<TraceSummary> = {}): TraceSummary {
   return {
-    traceID: 'trace-1',
+    traceId: 'trace-1',
     hasRootSpan: true,
     rootSpan: { name: 'GET /orders', serviceName: 'orders-service' },
     startTime: 1_700_000_000_000_000_000n,
@@ -558,15 +558,15 @@ function makeStats(): Stats {
   }
 }
 
-function makeSpanNode(id: string, traceID = 'trace-1'): SpanNode {
+function makeSpanNode(id: string, traceId = 'trace-1'): SpanNode {
   return {
     depth: 0,
     matched: true,
     spanData: {
-      spanID: id,
+      spanId: id,
       flags: 0,
-      parentSpanID: null,
-      traceID,
+      parentSpanId: null,
+      traceId,
       name: id,
       kindCode: 2,
       startTime: 0n,
@@ -595,13 +595,13 @@ function makeSpanNode(id: string, traceID = 'trace-1'): SpanNode {
 
 function makeTraceData(
   unplacedSpanCount: number,
-  traceID = 'trace-1',
-  spanID = 'root'
+  traceId = 'trace-1',
+  spanId = 'root'
 ): TraceData {
   return {
-    traceID,
+    traceId,
     unplacedSpanCount,
-    spans: [makeSpanNode(spanID, traceID)],
+    spans: [makeSpanNode(spanId, traceId)],
   }
 }
 
@@ -611,7 +611,7 @@ function makeTraceLog(
   return {
     logRef: 'log-1',
     timestamp: 2n,
-    spanID: 'root',
+    spanId: 'root',
     severityText: 'INFO',
     severityNumber: 9,
     serviceName: 'orders',
@@ -649,14 +649,14 @@ beforeEach(() => {
   getStats.mockReset()
   getTraceView.mockReset()
   getSpan.mockReset()
-  getSpan.mockImplementation(async (traceID: string, spanID: string) => {
+  getSpan.mockImplementation(async (traceId: string, spanId: string) => {
     const trace = await Promise.resolve(
       getTraceView.mock.results.at(-1)?.value
     ).catch(() => null)
     return (
-      (trace?.traceID === traceID ? trace.spans : []).find(
-        (node: SpanNode) => node.spanData.spanID === spanID
-      )?.spanData ?? makeSpanNode(spanID, traceID).spanData
+      (trace?.traceId === traceId ? trace.spans : []).find(
+        (node: SpanNode) => node.spanData.spanId === spanId
+      )?.spanData ?? makeSpanNode(spanId, traceId).spanData
     )
   })
   getTraceColumnPreviews.mockReset()
@@ -682,14 +682,14 @@ describe('shareable subtree focus', () => {
     const root = makeSpanNode('root')
     const branch = makeSpanNode('branch')
     branch.depth = 1
-    branch.spanData.parentSpanID = 'root'
+    branch.spanData.parentSpanId = 'root'
     const child = makeSpanNode('child')
     child.depth = 2
-    child.spanData.parentSpanID = 'branch'
+    child.spanData.parentSpanId = 'branch'
     searchTraceSummaries.mockResolvedValue([
       makeTraceSummary(),
       makeTraceSummary({
-        traceID: 'trace-2',
+        traceId: 'trace-2',
         rootSpan: { name: 'GET /cart', serviceName: 'cart-service' },
       }),
     ])
@@ -740,10 +740,10 @@ describe('shareable subtree focus', () => {
     const root = makeSpanNode('root')
     const branch = makeSpanNode('branch')
     branch.depth = 1
-    branch.spanData.parentSpanID = 'root'
+    branch.spanData.parentSpanId = 'root'
     const child = makeSpanNode('child')
     child.depth = 2
-    child.spanData.parentSpanID = 'branch'
+    child.spanData.parentSpanId = 'branch'
     searchTraceSummaries.mockResolvedValue([makeTraceSummary()])
     getStats.mockResolvedValue(makeStats())
     getTraceView.mockResolvedValue({
@@ -788,7 +788,7 @@ describe('TracesPage unplaced spans banner', () => {
     const selected = makeSpanNode('selected')
     selected.matched = false
     getTraceView.mockResolvedValue({
-      traceID: 'trace-1',
+      traceId: 'trace-1',
       unplacedSpanCount: 0,
       spans: [other, selected],
     })
@@ -810,7 +810,7 @@ describe('TracesPage unplaced spans banner', () => {
     searchTraceSummaries.mockResolvedValue([makeTraceSummary()])
     getStats.mockResolvedValue(makeStats())
     getTraceView.mockResolvedValue({
-      traceID: 'trace-1',
+      traceId: 'trace-1',
       spans: [],
       unplacedSpanCount: 2,
     })
@@ -921,8 +921,8 @@ describe('TracesPage independent list loading', () => {
       .mockReturnValueOnce(first.promise)
       .mockReturnValueOnce(second.promise)
     getSpan.mockImplementation(
-      async (traceID: string, spanID: string) =>
-        makeSpanNode(spanID, traceID).spanData
+      async (traceId: string, spanId: string) =>
+        makeSpanNode(spanId, traceId).spanData
     )
     vi.useFakeTimers()
     const advance = (ms: number) => act(() => vi.advanceTimersByTimeAsync(ms))
@@ -1007,8 +1007,8 @@ describe('TracesPage independent list loading', () => {
       getTraceView.mockResolvedValueOnce(makeTraceData(0))
       getTraceLogSummaries.mockResolvedValueOnce([])
       getSpan.mockImplementation(
-        async (traceID: string, spanID: string) =>
-          makeSpanNode(spanID, traceID).spanData
+        async (traceId: string, spanId: string) =>
+          makeSpanNode(spanId, traceId).spanData
       )
       setTestUrl('/traces/trace-1?span=root')
       renderWithContexts(TracesPage)
@@ -1058,7 +1058,7 @@ describe('TracesPage independent list loading', () => {
       nextLogs.resolve([
         makeTraceLog({
           logRef: 'next-log',
-          spanID: 'next',
+          spanId: 'next',
           bodyPreview: 'current activity',
         }),
       ])
@@ -1087,8 +1087,8 @@ describe('TracesPage independent list loading', () => {
         .mockReturnValueOnce(middle.promise)
         .mockReturnValueOnce(latest.promise)
       getSpan.mockImplementation(
-        async (traceID: string, spanID: string) =>
-          makeSpanNode(spanID, traceID).spanData
+        async (traceId: string, spanId: string) =>
+          makeSpanNode(spanId, traceId).spanData
       )
       setTestUrl('/traces/trace-1?span=root')
       renderWithContexts(TracesPage)
@@ -1232,7 +1232,7 @@ describe('TracesPage trace detail lifecycle', () => {
     const preview = deferred<TraceColumnPreview[]>()
     const root = makeSpanNode('root')
     const old = {
-      traceID: 'trace-1',
+      traceId: 'trace-1',
       unplacedSpanCount: 0,
       availableColumns: [{ source: 'span', key: 'new-key', count: 1 }],
       spans: [{ ...root, spanData: { ...root.spanData, columnValues: [] } }],
@@ -1263,7 +1263,7 @@ describe('TracesPage trace detail lifecycle', () => {
       expect(within(row).queryByText('—')).toBeNull()
       preview.resolve([
         {
-          spanID: 'root',
+          spanId: 'root',
           source: 'span',
           key: 'new-key',
           values: [{ valueType: 'int64', preview: '9223372036854775807' }],
@@ -1384,8 +1384,8 @@ describe('TracesPage trace detail lifecycle', () => {
     ]
     root.spanData.links = [
       {
-        traceID: 'linked-trace',
-        spanID: 'linked-span',
+        traceId: 'linked-trace',
+        spanId: 'linked-span',
         traceState: '',
         flags: 0,
         attributes: [],
@@ -1406,25 +1406,25 @@ describe('TracesPage trace detail lifecycle', () => {
     ]
     searchTraceSummaries.mockResolvedValue([makeTraceSummary()])
     getStats.mockResolvedValue(makeStats())
-    getTraceView.mockImplementation((traceID: string) =>
-      traceID === 'trace-1'
+    getTraceView.mockImplementation((traceId: string) =>
+      traceId === 'trace-1'
         ? Promise.resolve(old)
-        : traceID === 'trace-3'
+        : traceId === 'trace-3'
           ? Promise.resolve(latest)
           : nextTree.promise
     )
-    getSpan.mockImplementation((traceID: string) =>
-      traceID === 'trace-1'
+    getSpan.mockImplementation((traceId: string) =>
+      traceId === 'trace-1'
         ? Promise.resolve(root.spanData)
-        : traceID === 'trace-3'
+        : traceId === 'trace-3'
           ? Promise.resolve(latest.spans[0]!.spanData)
           : nextSpan.promise
     )
-    getTraceLogSummaries.mockImplementation(async (traceID: string) => [
+    getTraceLogSummaries.mockImplementation(async (traceId: string) => [
       makeTraceLog({
         bodyPreview:
-          traceID === 'trace-1' ? 'old activity' : 'replacement activity',
-        spanID: traceID === 'trace-3' ? 'latest-root' : 'root',
+          traceId === 'trace-1' ? 'old activity' : 'replacement activity',
+        spanId: traceId === 'trace-3' ? 'latest-root' : 'root',
       }),
     ])
     const user = userEvent.setup()
@@ -1534,7 +1534,7 @@ describe('TracesPage trace detail lifecycle', () => {
         const old = makeTraceData(0)
         const child = makeSpanNode('child')
         child.depth = 1
-        child.spanData.parentSpanID = 'root'
+        child.spanData.parentSpanId = 'root'
         child.spanData.events = [
           {
             name: 'retained event',
@@ -1550,19 +1550,19 @@ describe('TracesPage trace detail lifecycle', () => {
         saveColumns([{ source: 'span', key: 'status.message', field: true }])
         searchTraceSummaries.mockResolvedValue([makeTraceSummary()])
         getStats.mockResolvedValue(makeStats())
-        getTraceView.mockImplementation((traceID: string) =>
-          traceID === 'trace-1' ? Promise.resolve(old) : next.promise
+        getTraceView.mockImplementation((traceId: string) =>
+          traceId === 'trace-1' ? Promise.resolve(old) : next.promise
         )
-        getSpan.mockImplementation(async (traceID: string, spanID: string) =>
-          traceID === 'trace-1'
-            ? old.spans.find(node => node.spanData.spanID === spanID)!.spanData
-            : makeSpanNode(spanID, traceID).spanData
+        getSpan.mockImplementation(async (traceId: string, spanId: string) =>
+          traceId === 'trace-1'
+            ? old.spans.find(node => node.spanData.spanId === spanId)!.spanData
+            : makeSpanNode(spanId, traceId).spanData
         )
-        getTraceLogSummaries.mockImplementation(async (traceID: string) =>
-          traceID === 'trace-1'
+        getTraceLogSummaries.mockImplementation(async (traceId: string) =>
+          traceId === 'trace-1'
             ? [
                 makeTraceLog({
-                  spanID: 'child',
+                  spanId: 'child',
                   timestamp: 800_000n,
                   bodyPreview: 'retained log',
                 }),
@@ -1665,21 +1665,21 @@ describe('TracesPage trace detail lifecycle', () => {
     'ABCDEF0123456789ABCDEF0123456789',
     'abcdef01-2345-6789-abcd-ef0123456789',
   ])('opens canonical Details for trace route %s', async routeID => {
-    const traceID = 'abcdef0123456789abcdef0123456789'
-    const spanID = 'abcdef0123456789'
-    const trace = makeTraceData(0, traceID, spanID)
-    searchTraceSummaries.mockResolvedValue([makeTraceSummary({ traceID })])
+    const traceId = 'abcdef0123456789abcdef0123456789'
+    const spanId = 'abcdef0123456789'
+    const trace = makeTraceData(0, traceId, spanId)
+    searchTraceSummaries.mockResolvedValue([makeTraceSummary({ traceId })])
     getStats.mockResolvedValue(makeStats())
     getTraceView.mockResolvedValue(trace)
     getSpan.mockResolvedValue(trace.spans[0]!.spanData)
-    setTestUrl(`/traces/${routeID}?span=${spanID}`)
+    setTestUrl(`/traces/${routeID}?span=${spanId}`)
     renderWithContexts(TracesPage)
     await waitFor(() =>
       expect(document.querySelector('[data-field="spanId"]')).not.toBeNull()
     )
     expect(getSpan).toHaveBeenCalledWith(
-      traceID,
-      spanID,
+      traceId,
+      spanId,
       expect.any(AbortSignal)
     )
     expect(screen.queryByRole('alert')).not.toBeInTheDocument()
@@ -1690,19 +1690,19 @@ describe('TracesPage trace detail lifecycle', () => {
     async transition => {
       searchTraceSummaries.mockImplementation(async () => [
         makeTraceSummary(),
-        makeTraceSummary({ traceID: 'trace-2' }),
+        makeTraceSummary({ traceId: 'trace-2' }),
       ])
       getStats.mockResolvedValue(makeStats())
-      getTraceView.mockImplementation(async traceID =>
-        makeTraceData(0, traceID)
+      getTraceView.mockImplementation(async traceId =>
+        makeTraceData(0, traceId)
       )
       let available = false
-      getSpan.mockImplementation(async (traceID, spanID) => ({
-        ...makeSpanNode(spanID, traceID).spanData,
+      getSpan.mockImplementation(async (traceId, spanId) => ({
+        ...makeSpanNode(spanId, traceId).spanData,
         links: [
           {
-            traceID: 'linked-trace',
-            spanID: 'linked-span',
+            traceId: 'linked-trace',
+            spanId: 'linked-span',
             traceState: '',
             attributes: [],
             droppedAttributesCount: 0,
@@ -1756,17 +1756,17 @@ describe('TracesPage trace detail lifecycle', () => {
     ]
     searchTraceSummaries.mockResolvedValue([
       makeTraceSummary(),
-      makeTraceSummary({ traceID: 'trace-2' }),
+      makeTraceSummary({ traceId: 'trace-2' }),
     ])
     getStats.mockResolvedValue(makeStats())
-    getTraceView.mockImplementation(traceID =>
-      traceID === 'trace-1' ? Promise.resolve(old) : nextTree.promise
+    getTraceView.mockImplementation(traceId =>
+      traceId === 'trace-1' ? Promise.resolve(old) : nextTree.promise
     )
-    getTraceLogSummaries.mockImplementation(async traceID =>
-      traceID === 'trace-1' ? [makeTraceLog()] : []
+    getTraceLogSummaries.mockImplementation(async traceId =>
+      traceId === 'trace-1' ? [makeTraceLog()] : []
     )
     getSpan.mockImplementation(
-      async traceID => (traceID === 'trace-1' ? old : next).spans[0]!.spanData
+      async traceId => (traceId === 'trace-1' ? old : next).spans[0]!.spanData
     )
     setTestUrl('/traces/trace-1?span=root')
     renderWithContexts(TracesPage)
@@ -1823,8 +1823,8 @@ describe('TracesPage trace detail lifecycle', () => {
     searchTraceSummaries.mockResolvedValue([makeTraceSummary()])
     getStats.mockResolvedValue(makeStats())
     getTraceView.mockResolvedValue(trace)
-    getSpan.mockImplementation((_traceID, spanID) =>
-      spanID === 'root' ? root.promise : child.promise
+    getSpan.mockImplementation((_traceId, spanId) =>
+      spanId === 'root' ? root.promise : child.promise
     )
     setTestUrl('/traces/trace-1?span=root')
     renderWithContexts(TracesPage)
@@ -1867,7 +1867,7 @@ describe('TracesPage trace detail lifecycle', () => {
     getStats.mockResolvedValue(makeStats())
     getTraceView.mockResolvedValue(trace)
     getSpan.mockImplementation(
-      async (_traceID, spanID) => makeSpanNode(spanID).spanData
+      async (_traceId, spanId) => makeSpanNode(spanId).spanData
     )
     setTestUrl('/traces/trace-1?span=root')
     renderWithContexts(TracesPage)
@@ -1916,7 +1916,7 @@ describe('TracesPage trace detail lifecycle', () => {
       {
         logRef: 'log-1',
         timestamp: 2n,
-        spanID: 'root',
+        spanId: 'root',
         severityText: 'INFO',
         severityNumber: 9,
         serviceName: 'orders',
@@ -1984,7 +1984,7 @@ describe('TracesPage trace detail lifecycle', () => {
     getStats.mockResolvedValue(makeStats())
     getTraceView.mockResolvedValue(makeTraceData(0))
     getTraceLogSummaries.mockResolvedValue([
-      makeTraceLog({ spanID: 'other-span' }),
+      makeTraceLog({ spanId: 'other-span' }),
     ])
     setTestUrl('/traces/trace-1?span=root&event=99&log=log-1')
 
@@ -2001,7 +2001,7 @@ describe('TracesPage trace detail lifecycle', () => {
       {
         logRef: 'dangling-log',
         timestamp: 2n,
-        spanID: 'missing-span',
+        spanId: 'missing-span',
         severityText: '',
         severityNumber: 0,
         serviceName: '',
@@ -2026,7 +2026,7 @@ describe('TracesPage trace detail lifecycle', () => {
         {
           logRef: 'log-1',
           timestamp: 2n,
-          spanID: 'root',
+          spanId: 'root',
           severityText: '',
           severityNumber: 0,
           serviceName: '',
@@ -2049,13 +2049,13 @@ describe('TracesPage trace detail lifecycle', () => {
     searchTraceSummaries.mockResolvedValue([
       makeTraceSummary(),
       makeTraceSummary({
-        traceID: 'trace-2',
+        traceId: 'trace-2',
         rootSpan: { name: 'Trace two', serviceName: 'orders-service' },
       }),
     ])
     getStats.mockResolvedValue(makeStats())
-    getTraceView.mockImplementation((traceID: string) =>
-      traceID === 'trace-1'
+    getTraceView.mockImplementation((traceId: string) =>
+      traceId === 'trace-1'
         ? Promise.resolve(makeTraceData(0))
         : nextDetail.promise
     )
@@ -2091,13 +2091,13 @@ describe('TracesPage trace detail lifecycle', () => {
     searchTraceSummaries.mockResolvedValue([
       makeTraceSummary(),
       makeTraceSummary({
-        traceID: 'trace-2',
+        traceId: 'trace-2',
         rootSpan: { name: 'Trace two', serviceName: 'orders-service' },
       }),
     ])
     getStats.mockResolvedValue(makeStats())
-    getTraceView.mockImplementation((traceID: string) =>
-      traceID === 'trace-1' ? firstDetail.promise : nextDetail.promise
+    getTraceView.mockImplementation((traceId: string) =>
+      traceId === 'trace-1' ? firstDetail.promise : nextDetail.promise
     )
     setTestUrl('/traces/trace-1?span=old-span')
     renderWithContexts(TracesPage)
@@ -2132,7 +2132,7 @@ describe('TracesPage trace detail lifecycle', () => {
       getStats.mockResolvedValue(makeStats())
       getTraceView.mockImplementation(
         (
-          _traceID: string,
+          _traceId: string,
           _queryTree: QueryNode | undefined,
           signal: AbortSignal
         ) => {
@@ -2177,7 +2177,7 @@ describe('TracesPage trace detail lifecycle', () => {
     const consoleError = vi.spyOn(console, 'error').mockImplementation(() => {})
     getTraceView.mockImplementation(
       (
-        _traceID: string,
+        _traceId: string,
         _queryTree: QueryNode | undefined,
         signal: AbortSignal
       ) =>
@@ -2211,25 +2211,25 @@ describe('TracesPage trace detail lifecycle', () => {
     searchTraceSummaries.mockResolvedValue([
       makeTraceSummary(),
       makeTraceSummary({
-        traceID: 'trace-2',
+        traceId: 'trace-2',
         rootSpan: { name: 'Trace two', serviceName: 'orders-service' },
       }),
     ])
     getStats.mockResolvedValue(makeStats())
     getTraceView.mockImplementation(
       (
-        traceID: string,
+        traceId: string,
         _queryTree: QueryNode | undefined,
         signal: AbortSignal
       ) => {
-        if (traceID === 'trace-2') return nextDetail.promise
+        if (traceId === 'trace-2') return nextDetail.promise
         spansSignal = signal
         return Promise.reject(error)
       }
     )
     getTraceLogSummaries.mockImplementation(
-      (traceID: string, signal: AbortSignal) => {
-        if (traceID === 'trace-2') return Promise.resolve([])
+      (traceId: string, signal: AbortSignal) => {
+        if (traceId === 'trace-2') return Promise.resolve([])
         logsSignal = signal
         return pendingLogs.promise
       }
@@ -2412,15 +2412,15 @@ describe('TracesPage trace detail lifecycle', () => {
     const latest = deferred<TraceLogSummary[]>()
     searchTraceSummaries.mockResolvedValue([
       makeTraceSummary(),
-      makeTraceSummary({ traceID: 'trace-2' }),
+      makeTraceSummary({ traceId: 'trace-2' }),
     ])
     getStats.mockResolvedValue(makeStats())
-    getTraceView.mockImplementation(async (traceID: string) =>
-      makeTraceData(0, traceID)
+    getTraceView.mockImplementation(async (traceId: string) =>
+      makeTraceData(0, traceId)
     )
     getSpan.mockImplementation(
-      async (traceID: string, spanID: string) =>
-        makeSpanNode(spanID, traceID).spanData
+      async (traceId: string, spanId: string) =>
+        makeSpanNode(spanId, traceId).spanData
     )
     getTraceLogSummaries
       .mockReturnValueOnce(old.promise)
@@ -2486,7 +2486,7 @@ describe('TracesPage trace detail lifecycle', () => {
     try {
       const summaries = Array.from({ length: 30 }, (_, index) => ({
         ...makeTraceSummary(),
-        traceID: `trace-${index + 1}`,
+        traceId: `trace-${index + 1}`,
         startTime: BigInt(1_700_000_000 + index) * 1_000_000_000n,
         rootSpan: {
           name: `op-${String(30 - index).padStart(2, '0')}`,
@@ -2495,9 +2495,9 @@ describe('TracesPage trace detail lifecycle', () => {
       }))
       searchTraceSummaries.mockResolvedValue(summaries)
       getStats.mockResolvedValue(makeStats())
-      getTraceView.mockImplementation(async (traceID: string) => ({
+      getTraceView.mockImplementation(async (traceId: string) => ({
         ...makeTraceData(0),
-        traceID,
+        traceId,
       }))
       getTraceLogSummaries.mockResolvedValue([])
 

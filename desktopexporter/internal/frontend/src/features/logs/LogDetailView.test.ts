@@ -29,7 +29,7 @@ vi.mock('@/services/telemetry-service', async importOriginal => {
 beforeEach(() => {
   clearTelemetryCache()
   getTraceSummary.mockReset().mockResolvedValue({
-    traceID: 'trace-abc',
+    traceId: 'trace-abc',
     hasRootSpan: true,
     rootSpan: { name: 'POST /checkout', serviceName: 'checkout' },
     startTime: 1_700_000_000_000_000_000n,
@@ -39,8 +39,8 @@ beforeEach(() => {
   })
   getSpanTimings.mockReset().mockResolvedValue([
     {
-      traceID: 'trace-abc',
-      spanID: 'span-xyz',
+      traceId: 'trace-abc',
+      spanId: 'span-xyz',
       name: 'POST /checkout',
       serviceName: 'checkout',
       startTime: 1_700_000_000_000_000_000n,
@@ -55,8 +55,8 @@ function makeLog(overrides: Partial<LogData> = {}): LogData {
     logRef: 'log-1',
     timestamp: 1_700_000_000_000_000_000n,
     observedTimestamp: 1_700_000_000_000_000_000n,
-    traceID: 'trace-abc',
-    spanID: 'span-xyz',
+    traceId: 'trace-abc',
+    spanId: 'span-xyz',
     severityText: 'INFO',
     severityNumber: 9,
     body: { kind: 'string', value: 'hello' },
@@ -98,8 +98,8 @@ describe('LogDetailView trace correlation', () => {
     (severityNumber, colour) => {
       const { container } = renderLog(
         makeLog({
-          traceID: null,
-          spanID: null,
+          traceId: null,
+          spanId: null,
           severityNumber,
           severityText: 'received custom label',
         })
@@ -223,7 +223,7 @@ describe('LogDetailView trace correlation', () => {
   })
 
   it('omits the inline trace icon when the log has no trace ID', () => {
-    renderLog(makeLog({ traceID: null, spanID: null }))
+    renderLog(makeLog({ traceId: null, spanId: null }))
     expect(screen.queryByRole('region', { name: 'Trace context' })).toBeNull()
     expect(screen.queryByRole('link', { name: /^Open span/ })).toBeNull()
     expect(screen.queryByRole('link', { name: /^Open trace/ })).toBeNull()
@@ -268,7 +268,7 @@ describe('LogDetailView trace correlation', () => {
   })
 
   it('renders span id as plain text when trace id is missing', () => {
-    renderLog(makeLog({ traceID: null }))
+    renderLog(makeLog({ traceId: null }))
     expect(screen.queryByRole('link', { name: 'span-xyz' })).toBeNull()
     expect(screen.getByText('span-xyz')).toBeInTheDocument()
   })

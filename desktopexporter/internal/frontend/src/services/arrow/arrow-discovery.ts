@@ -61,8 +61,8 @@ export function serviceConnectionSpan(
   row: number
 ): ServiceConnectionSpan {
   return columnView<ServiceConnectionSpan>(frame, row, {
-    traceID: text,
-    spanID: text,
+    traceId: text,
+    spanId: text,
     name: text,
     startTime: timestamp,
     endTime: timestamp,

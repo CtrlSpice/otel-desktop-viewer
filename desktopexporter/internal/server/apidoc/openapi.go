@@ -246,7 +246,7 @@ func OpenAPIDocument() map[string]any {
 		"parameters":  []any{parameter("signal", "path", "Signal to look up.", map[string]any{"type": "string", "enum": []string{"traces", "logs", "metrics"}})},
 		"requestBody": map[string]any{"required": true, "content": map[string]any{"application/json": map[string]any{"schema": object}}},
 		"responses": map[string]any{
-			"200": apiResponse("Stored record ID, or null if no match exists.", "application/json", map[string]any{"type": []string{"object", "null"}, "required": []string{"id"}, "properties": map[string]any{"id": text, "spanID": text}}),
+			"200": apiResponse("Stored record ID, or null if no match exists.", "application/json", map[string]any{"type": []string{"object", "null"}, "required": []string{"id"}, "properties": map[string]any{"id": text, "spanId": text}}),
 			"400": apiResponse("Invalid target or unsupported signal.", "text/plain", text),
 			"413": apiResponse("Target exceeds 20 MiB.", "text/plain", text),
 			"500": apiResponse("Lookup failed.", "text/plain", text),
@@ -335,7 +335,7 @@ func OpenAPIDocument() map[string]any {
 	arrowSuccess["headers"] = map[string]any{"X-Arrow-Rows": map[string]any{"description": "Expected total row count; validate the complete stream.", "schema": map[string]any{"type": "integer", "minimum": 0}}}
 	paths["/api/data/{method}"] = map[string]any{"post": map[string]any{
 		"operationId": "browserDataset", "summary": "Fetch an Arrow dataset for a table or chart", "tags": []string{"Viewer UI"},
-		"description":  "Send parameters directly (1 MiB maximum). Shared methods use OpenRPC parameter names and validation. getSpan and getSpanLogs require both IDs in getSpan order. getEvalStep accepts stepID and optional runID without limit and returns one EvalStep row or 404 or 400 when missing or ambiguous. getTraceColumnPreviews takes traceID and columns. getTraceView returns waterfall data by default; pass a bounded spanIDs list for full details of selected spans. Use /rpc for SQL.",
+		"description":  "Send parameters directly (1 MiB maximum). Shared methods use OpenRPC parameter names and validation. getSpan and getSpanLogs require both IDs in getSpan order. getEvalStep accepts stepID and optional runID without limit and returns one EvalStep row or 404 or 400 when missing or ambiguous. getTraceColumnPreviews takes traceId and columns. getTraceView returns waterfall data by default; pass a bounded spanIds list for full details of selected spans. Use /rpc for SQL.",
 		"externalDocs": map[string]any{"url": "/llms.txt", "description": "Use JSON-RPC or the CLI for agent inspection"},
 		"parameters":   []any{parameter("method", "path", "Supported native dataset read.", map[string]any{"type": "string", "enum": arrowMethods})},
 		"requestBody":  map[string]any{"required": true, "content": map[string]any{"application/json": map[string]any{"schema": map[string]any{"type": []string{"object", "array", "null"}}}}},

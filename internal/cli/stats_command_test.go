@@ -58,7 +58,7 @@ func TestStatsCommandFormatsTableAndJSON(t *testing.T) {
 	})
 
 	t.Run("evals block, rejections, null timestamps, and disabled retention", func(t *testing.T) {
-		const statsWithEvalsAndRejections = `{"storage":{"sizeBytes":512,"maxSizeBytes":0},"traces":{"traceCount":0,"spanCount":0,"serviceCount":0,"errorCount":0,"lastReceived":null},"logs":{"logCount":1,"errorCount":0,"lastReceived":"18446744073709551615"},"metrics":{"metricCount":0,"dataPointCount":0,"lastReceived":null},"evals":{"runCount":2,"caseCount":6,"resultCount":12,"errorCount":1,"lastReceived":"1790928005000000000"},"rejections":[{"signal":"traces","kind":"span_already_stored","occurrences":3,"samples":[{"traceID":"0123456789abcdef0123456789abcdef","spanID":"0000000000000001"}],"firstSeen":"1790928000000000000","lastSeen":"1790928001000000000"}]}`
+		const statsWithEvalsAndRejections = `{"storage":{"sizeBytes":512,"maxSizeBytes":0},"traces":{"traceCount":0,"spanCount":0,"serviceCount":0,"errorCount":0,"lastReceived":null},"logs":{"logCount":1,"errorCount":0,"lastReceived":"18446744073709551615"},"metrics":{"metricCount":0,"dataPointCount":0,"lastReceived":null},"evals":{"runCount":2,"caseCount":6,"resultCount":12,"errorCount":1,"lastReceived":"1790928005000000000"},"rejections":[{"signal":"traces","kind":"span_already_stored","occurrences":3,"samples":[{"traceId":"0123456789abcdef0123456789abcdef","spanId":"0000000000000001"}],"firstSeen":"1790928000000000000","lastSeen":"1790928001000000000"}]}`
 		viewer := staticRPCServer(t, `{"jsonrpc":"2.0","id":1,"result":`+statsWithEvalsAndRejections+`}`)
 
 		out, errOut, err := execCLI(t, cliOptions{client: viewer.Client()}, "stats", "--endpoint", viewer.URL)

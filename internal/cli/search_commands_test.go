@@ -135,11 +135,11 @@ func TestResolveTelemetrySearchWindowsAndErrors(t *testing.T) {
 }
 
 func TestSearchCommandsSummaryContract(t *testing.T) {
-	const traceSummary = `{"traceID":"0123456789abcdef0123456789abcdef","hasRootSpan":true,"rootSpan":{"serviceName":"checkout","name":"POST /checkout"},"startTime":"1790928000123456789","durationNs":"9007199254740993","spanCount":4,"errorCount":1}`
-	const matchedSpans = `[{"traceID":"0123456789abcdef0123456789abcdef","spanID":"00000000000000a1"},{"traceID":"0123456789abcdef0123456789abcdef","spanID":"00000000000000a2"}]`
-	const traceTableOutput = "traceID                           hasRootSpan  rootSpan                                            startTime            durationNs        spanCount  errorCount  matchedSpans (row traceID omitted)                           \n" +
+	const traceSummary = `{"traceId":"0123456789abcdef0123456789abcdef","hasRootSpan":true,"rootSpan":{"serviceName":"checkout","name":"POST /checkout"},"startTime":"1790928000123456789","durationNs":"9007199254740993","spanCount":4,"errorCount":1}`
+	const matchedSpans = `[{"traceId":"0123456789abcdef0123456789abcdef","spanId":"00000000000000a1"},{"traceId":"0123456789abcdef0123456789abcdef","spanId":"00000000000000a2"}]`
+	const traceTableOutput = "traceId                           hasRootSpan  rootSpan                                            startTime            durationNs        spanCount  errorCount  matchedSpans (row traceId omitted)                           \n" +
 		"--------------------------------  -----------  --------------------------------------------------  -------------------  ----------------  ---------  ----------  -------------------------------------------------------------\n" +
-		"0123456789abcdef0123456789abcdef  true         {\"name\":\"POST /checkout\",\"serviceName\":\"checkout\"}  1790928000123456789  9007199254740993  4          1           [{\"spanID\":\"00000000000000a1\"},{\"spanID\":\"00000000000000a2\"}]\n"
+		"0123456789abcdef0123456789abcdef  true         {\"name\":\"POST /checkout\",\"serviceName\":\"checkout\"}  1790928000123456789  9007199254740993  4          1           [{\"spanId\":\"00000000000000a1\"},{\"spanId\":\"00000000000000a2\"}]\n"
 	const logSummary = `{"logRef":"018f0000-0000-7000-8000-000000000001","timestamp":"1790928000123456789","severityText":"ERROR","severityNumber":17,"serviceName":"checkout","bodyPreview":"card declined"}`
 	const metricSummary = `{"metricRef":"018f0000-0000-7000-8000-000000000002","name":"http.server.duration","unit":"ms","metricType":"Sum","aggregationTemporalityCode":null,"aggregationTemporality":null,"isMonotonic":true,"serviceName":"checkout","seriesCount":3,"seriesCardinality":7,"dataPointCount":9007199254740993,"lastValue":12.500,"lastSeen":"1790928000123456789"}`
 
@@ -179,11 +179,11 @@ func TestSearchCommandsSummaryContract(t *testing.T) {
 			wantJSONFiltered: `[` + traceSummary[:len(traceSummary)-1] + `,"matchedSpans":` + matchedSpans + `}]`,
 			wantJSONAll:      `[` + traceSummary + `]`,
 			wantExactTable:   traceTableOutput,
-			twoRows: `[{"traceID":"1","hasRootSpan":false,"rootSpan":null,"startTime":"1","durationNs":null,"spanCount":1,"errorCount":0},` +
-				`{"traceID":"2","hasRootSpan":false,"rootSpan":null,"startTime":"2","durationNs":null,"spanCount":1,"errorCount":0}]`,
-			twoRowsFiltered: `[{"traceID":"1","hasRootSpan":false,"rootSpan":null,"startTime":"1","durationNs":null,"spanCount":1,"errorCount":0,"matchedSpans":[{"traceID":"1","spanID":"0000000000000001"}]},` +
-				`{"traceID":"2","hasRootSpan":false,"rootSpan":null,"startTime":"2","durationNs":null,"spanCount":1,"errorCount":0,"matchedSpans":[{"traceID":"2","spanID":"0000000000000002"}]}]`,
-			wantTrimmedJSON: `[{"traceID":"1","hasRootSpan":false,"rootSpan":null,"startTime":"1","durationNs":null,"spanCount":1,"errorCount":0,"matchedSpans":[{"traceID":"1","spanID":"0000000000000001"}]}]`,
+			twoRows: `[{"traceId":"1","hasRootSpan":false,"rootSpan":null,"startTime":"1","durationNs":null,"spanCount":1,"errorCount":0},` +
+				`{"traceId":"2","hasRootSpan":false,"rootSpan":null,"startTime":"2","durationNs":null,"spanCount":1,"errorCount":0}]`,
+			twoRowsFiltered: `[{"traceId":"1","hasRootSpan":false,"rootSpan":null,"startTime":"1","durationNs":null,"spanCount":1,"errorCount":0,"matchedSpans":[{"traceId":"1","spanId":"0000000000000001"}]},` +
+				`{"traceId":"2","hasRootSpan":false,"rootSpan":null,"startTime":"2","durationNs":null,"spanCount":1,"errorCount":0,"matchedSpans":[{"traceId":"2","spanId":"0000000000000002"}]}]`,
+			wantTrimmedJSON: `[{"traceId":"1","hasRootSpan":false,"rootSpan":null,"startTime":"1","durationNs":null,"spanCount":1,"errorCount":0,"matchedSpans":[{"traceId":"1","spanId":"0000000000000001"}]}]`,
 			badArgs:         []string{"--limit", "0"},
 			badErr:          "--limit must be greater than zero",
 			helpSubstrs:     []string{"🧵", "--service", "--status-code", "--min-duration", "--since", "default 1h0m0s", "--start", "--end", "--limit", "default 25", "--endpoint", "--json", "checkout"},
@@ -332,13 +332,13 @@ func TestSearchCommandsSummaryContract(t *testing.T) {
 }
 
 func TestMatchedSpansForTableKeepsForeignIDsAndRepeatedMatches(t *testing.T) {
-	own := map[string]any{"traceID": "parent", "spanID": "a", "count": json.Number("9007199254740993")}
-	foreign := map[string]any{"traceID": "other", "spanID": "a"}
-	unknown := map[string]any{"traceID": nil, "spanID": "b"}
+	own := map[string]any{"traceId": "parent", "spanId": "a", "count": json.Number("9007199254740993")}
+	foreign := map[string]any{"traceId": "other", "spanId": "a"}
+	unknown := map[string]any{"traceId": nil, "spanId": "b"}
 	matches := []any{own, foreign, unknown, own}
-	display := map[string]any{"spanID": "a", "count": json.Number("9007199254740993")}
+	display := map[string]any{"spanId": "a", "count": json.Number("9007199254740993")}
 	assert.Equal(t, []any{display, foreign, unknown, display}, matchedSpansForTable("parent", matches))
-	assert.Equal(t, "parent", own["traceID"])
+	assert.Equal(t, "parent", own["traceId"])
 	assert.Equal(t, []any{}, matchedSpansForTable("parent", []any{}))
 	assert.Nil(t, matchedSpansForTable("parent", nil))
 }
@@ -428,8 +428,8 @@ func TestTelemetryCommandsAllTimeAnchorLatestAndEmptyHint(t *testing.T) {
 			method:         "searchTraceSummaries",
 			signalLabel:    "trace telemetry",
 			signalLatestNs: latestTraceNs,
-			twoRows: `[{"traceID":"1","hasRootSpan":false,"rootSpan":null,"startTime":"1","durationNs":null,"spanCount":1,"errorCount":0},` +
-				`{"traceID":"2","hasRootSpan":false,"rootSpan":null,"startTime":"2","durationNs":null,"spanCount":1,"errorCount":0}]`,
+			twoRows: `[{"traceId":"1","hasRootSpan":false,"rootSpan":null,"startTime":"1","durationNs":null,"spanCount":1,"errorCount":0},` +
+				`{"traceId":"2","hasRootSpan":false,"rootSpan":null,"startTime":"2","durationNs":null,"spanCount":1,"errorCount":0}]`,
 		},
 		{
 			command:        "logs",
@@ -836,10 +836,10 @@ func TestTracesAndLogsFiltersThroughProductionServer(t *testing.T) {
 	require.NoError(t, te.ConsumeTraces(ctx, traces))
 
 	type traceRow struct {
-		TraceID      string `json:"traceID"`
+		TraceID      string `json:"traceId"`
 		MatchedSpans []struct {
-			TraceID string `json:"traceID"`
-			SpanID  string `json:"spanID"`
+			TraceID string `json:"traceId"`
+			SpanID  string `json:"spanId"`
 		} `json:"matchedSpans"`
 	}
 	decodeTraces := func(raw string) []traceRow {
@@ -865,8 +865,8 @@ func TestTracesAndLogsFiltersThroughProductionServer(t *testing.T) {
 
 	tableOut, err := runCLI(t, "traces", "--endpoint", endpoint, "--all-time", "--status-code", "error")
 	require.NoError(t, err)
-	assert.Contains(t, tableOut, "matchedSpans (row traceID omitted)")
-	assert.Contains(t, tableOut, `[{"spanID":"0000000000000012"}]`)
+	assert.Contains(t, tableOut, "matchedSpans (row traceId omitted)")
+	assert.Contains(t, tableOut, `[{"spanId":"0000000000000012"}]`)
 
 	out, err = runCLI(t, "traces", "--endpoint", endpoint, "--all-time", "--status-code", "Ok", "--json")
 	require.NoError(t, err)

@@ -41,7 +41,7 @@
       ? dir === 'asc'
         ? cmp
         : -cmp
-      : a.traceID.localeCompare(b.traceID)
+      : a.traceId.localeCompare(b.traceId)
   }
 </script>
 
@@ -142,7 +142,7 @@
   const page = createSignalListPage<TraceSummary, TraceSummarySortColumn>({
     signal: 'traces',
     preserveMissingSelection: true,
-    getItemID: trace => trace.traceID,
+    getItemID: trace => trace.traceId,
     itemQueryFor: id => routeContext.traceSelections.get(id),
     initialSort: { column: 'startTime', direction: 'desc' },
     compare: compareTraceSummaries,
@@ -228,8 +228,8 @@
     ),
   ])
 
-  // `/traces/<traceID>?span=<spanID>&event=<index>` — span/event in query string.
-  let selectedSpanID = $derived(routeContext.route.query[SPAN_PARAM] ?? null)
+  // `/traces/<traceId>?span=<spanId>&event=<index>` keeps span/event in query string.
+  let selectedSpanId = $derived(routeContext.route.query[SPAN_PARAM] ?? null)
   let selectedEventRaw = $derived(routeContext.route.query[EVENT_PARAM])
   let selectedEventIndex = $derived(parseEventIndex(selectedEventRaw))
   let selectedLogRef = $derived(routeContext.route.query[LOG_PARAM] ?? null)
@@ -243,7 +243,7 @@
     page.selectedID ? logReadings.get(page.selectedID) : undefined
   )
   const traceLogs = $derived(requestedLogs?.data ?? [])
-  const traceLogsTraceID = $derived(
+  const traceLogsTraceId = $derived(
     requestedLogs?.data ? page.selectedID : null
   )
   const traceLogsPending = $derived(requestedLogs?.pending ?? false)
@@ -258,27 +258,27 @@
   let currentTraceData = $derived(page.selectedID ? traceData : null)
   const waterfallLogs = $derived(
     currentTraceData
-      ? logReadings.get(currentTraceData.traceID)?.data
+      ? logReadings.get(currentTraceData.traceId)?.data
       : undefined
   )
   // Requested and displayed identities stay separate during a handoff.
-  let retainedTreeSpanID = $state<string | null>(null)
+  let retainedTreeSpanId = $state<string | null>(null)
   let displayingRequestedTrace = $derived(
-    currentTraceData?.traceID === page.selectedID
+    currentTraceData?.traceId === page.selectedID
   )
   $effect.pre(() => {
     if (displayingRequestedTrace) {
-      retainedTreeSpanID = selectedSpanID
+      retainedTreeSpanId = selectedSpanId
     }
   })
-  let focusedSpanID = $derived(
+  let focusedSpanId = $derived(
     displayingRequestedTrace ? routeContext.route.query[FOCUS_PARAM] : undefined
   )
-  let displayedSpanID = $derived(
-    displayingRequestedTrace ? selectedSpanID : retainedTreeSpanID
+  let displayedSpanId = $derived(
+    displayingRequestedTrace ? selectedSpanId : retainedTreeSpanId
   )
   let selectedNode = $derived(
-    currentTraceData?.spans.find(n => n.spanData.spanID === displayedSpanID) ??
+    currentTraceData?.spans.find(n => n.spanData.spanId === displayedSpanId) ??
       currentTraceData?.spans[0] ??
       undefined
   )
@@ -286,32 +286,32 @@
   const spanCache = new Map<string, SpanData>()
   let detailEpoch = $state(0)
   const spanDetails = createDebouncedDetailFetcher<
-    { traceID: string; spanID: string; epoch: number },
+    { traceId: string; spanId: string; epoch: number },
     { span: SpanData; epoch: number }
   >({
     keysEqual: (a, b) =>
-      a.traceID === b.traceID && a.spanID === b.spanID && a.epoch === b.epoch,
-    sameIdentity: (a, b) => a.traceID === b.traceID && a.spanID === b.spanID,
+      a.traceId === b.traceId && a.spanId === b.spanId && a.epoch === b.epoch,
+    sameIdentity: (a, b) => a.traceId === b.traceId && a.spanId === b.spanId,
     onError: key => {
       if (
         displayedDetail &&
-        (displayedDetail.span.traceID !== key.traceID ||
-          displayedDetail.span.spanID !== key.spanID)
+        (displayedDetail.span.traceId !== key.traceId ||
+          displayedDetail.span.spanId !== key.spanId)
       ) {
         displayedDetail = undefined
       }
     },
     fetch: async (key, signal) => {
-      const id = `${key.traceID}/${key.spanID}`
+      const id = `${key.traceId}/${key.spanId}`
       const cached = spanCache.get(id)
       if (cached) {
         spanCache.delete(id)
         spanCache.set(id, cached)
         return { span: cached, epoch: key.epoch }
       }
-      const result = await telemetryAPI.getSpan(key.traceID, key.spanID, signal)
+      const result = await telemetryAPI.getSpan(key.traceId, key.spanId, signal)
       if (!result) throw new Error('The selected span was not found.')
-      if (result.traceID !== key.traceID || result.spanID !== key.spanID)
+      if (result.traceId !== key.traceId || result.spanId !== key.spanId)
         throw new Error(
           'The span Details response did not match the requested identity.'
         )
@@ -325,18 +325,18 @@
   })
   let detailIdentity = $derived(
     page.selectedID &&
-      (selectedSpanID ||
-        (displayingRequestedTrace ? selectedSpan?.spanID : null))
+      (selectedSpanId ||
+        (displayingRequestedTrace ? selectedSpan?.spanId : null))
       ? {
-          traceID: page.selectedID!,
-          spanID: (selectedSpanID || selectedSpan?.spanID)!,
+          traceId: page.selectedID!,
+          spanId: (selectedSpanId || selectedSpan?.spanId)!,
           epoch: detailEpoch,
         }
       : null
   )
   let fullSpan = $derived(
-    spanDetails.data?.span.traceID === detailIdentity?.traceID &&
-      spanDetails.data?.span.spanID === detailIdentity?.spanID &&
+    spanDetails.data?.span.traceId === detailIdentity?.traceId &&
+      spanDetails.data?.span.spanId === detailIdentity?.spanId &&
       spanDetails.data?.epoch === detailIdentity?.epoch
       ? spanDetails.data?.span
       : undefined
@@ -345,7 +345,7 @@
   let selectedColumns = $state<WaterfallColumn[]>(loadColumns())
   let previewValues = $state<TraceColumnPreview[]>([])
   const previewError = $derived(previews.error ?? '')
-  let previewTraceID = $state('')
+  let previewTraceId = $state('')
   let loadedPreviewKey = $state('')
   const previewColumns = $derived(
     selectedColumns
@@ -356,13 +356,13 @@
     const trace = currentTraceData
     const columns = previewColumns
     if (!trace) return
-    const key = JSON.stringify([trace.traceID, columns])
+    const key = JSON.stringify([trace.traceId, columns])
     if (key === loadedPreviewKey) return
     void previews.load(
       signal =>
-        telemetryAPI.getTraceColumnPreviews(trace.traceID, columns, signal),
+        telemetryAPI.getTraceColumnPreviews(trace.traceId, columns, signal),
       values => {
-        previewTraceID = trace.traceID
+        previewTraceId = trace.traceId
         previewValues = values
         loadedPreviewKey = key
       }
@@ -371,11 +371,11 @@
   })
   let waterfallSpans = $derived.by(() => {
     const bySpan = new Map<string, TraceColumnPreview[]>()
-    if (previewTraceID === currentTraceData?.traceID)
+    if (previewTraceId === currentTraceData?.traceId)
       for (const cell of previewValues) {
-        const cells = bySpan.get(cell.spanID) ?? []
+        const cells = bySpan.get(cell.spanId) ?? []
         cells.push(cell)
-        bySpan.set(cell.spanID, cells)
+        bySpan.set(cell.spanId, cells)
       }
     return (
       currentTraceData?.spans.map(node =>
@@ -384,7 +384,7 @@
               ...node,
               spanData: {
                 ...node.spanData,
-                columnValues: bySpan.get(node.spanData.spanID) ?? [],
+                columnValues: bySpan.get(node.spanData.spanId) ?? [],
               },
             }
           : node
@@ -394,8 +394,8 @@
   const eventSpan = $derived(
     fullSpan ??
       (displayingRequestedTrace &&
-      selectedSpan?.traceID === detailIdentity?.traceID &&
-      selectedSpan?.spanID === detailIdentity?.spanID
+      selectedSpan?.traceId === detailIdentity?.traceId &&
+      selectedSpan?.spanId === detailIdentity?.spanId
         ? selectedSpan
         : undefined)
   )
@@ -409,10 +409,10 @@
   let resolvedLogRef = $derived.by((): string | null => {
     const logRef = selectedLogRef
     const identity = detailIdentity
-    if (!logRef || !identity || traceLogsTraceID !== identity.traceID)
+    if (!logRef || !identity || traceLogsTraceId !== identity.traceId)
       return null
     return traceLogs.some(
-      log => log.logRef === logRef && log.spanID === identity.spanID
+      log => log.logRef === logRef && log.spanId === identity.spanId
     )
       ? logRef
       : null
@@ -435,8 +435,8 @@
       selectedLogRef !== null &&
       (traceLogsPending ||
         traceLogsError ||
-        page.selectedID !== detailIdentity?.traceID ||
-        traceLogsTraceID !== page.selectedID)
+        page.selectedID !== detailIdentity?.traceId ||
+        traceLogsTraceId !== page.selectedID)
     )
       return
 
@@ -449,57 +449,57 @@
     else if (selectedLogRef !== null) setLogInQuery(null)
   })
 
-  function selectTrace(traceID: string) {
-    page.selectItem(traceID)
+  function selectTrace(traceId: string) {
+    page.selectItem(traceId)
   }
 
   function handleSelectSpan(
-    spanID: string,
-    focus: string | null | undefined = focusedSpanID
+    spanId: string,
+    focus: string | null | undefined = focusedSpanId
   ) {
-    const traceID = currentTraceData?.traceID
-    if (!traceID) return
+    const traceId = currentTraceData?.traceId
+    if (!traceId) return
     fieldRequest = undefined
     detailPanel.reveal()
-    navigateToItem('traces', traceID, 'push', {
-      [SPAN_PARAM]: spanID,
+    navigateToItem('traces', traceId, 'push', {
+      [SPAN_PARAM]: spanId,
       [FOCUS_PARAM]: focus ?? undefined,
     })
   }
 
-  function handleSelectTimelineRecord(spanID: string, record: TimelineRecord) {
-    const traceID = currentTraceData?.traceID
-    if (!traceID) return
+  function handleSelectTimelineRecord(spanId: string, record: TimelineRecord) {
+    const traceId = currentTraceData?.traceId
+    if (!traceId) return
     fieldRequest = undefined
     detailPanel.reveal()
     if (record.kind === 'event') {
-      navigateToItem('traces', traceID, 'push', {
-        [SPAN_PARAM]: spanID,
-        [FOCUS_PARAM]: focusedSpanID,
+      navigateToItem('traces', traceId, 'push', {
+        [SPAN_PARAM]: spanId,
+        [FOCUS_PARAM]: focusedSpanId,
         [EVENT_PARAM]: String(record.eventIndex),
       })
     } else if (record.kind === 'log') {
-      navigateToItem('traces', traceID, 'push', {
-        [SPAN_PARAM]: spanID,
-        [FOCUS_PARAM]: focusedSpanID,
+      navigateToItem('traces', traceId, 'push', {
+        [SPAN_PARAM]: spanId,
+        [FOCUS_PARAM]: focusedSpanId,
         [LOG_PARAM]: record.log.logRef,
       })
     }
   }
 
   let fieldRequest = $state<{
-    traceID: string | null
-    spanID: string
+    traceId: string | null
+    spanId: string
     target: DetailFieldTarget
   }>()
 
-  function handleInspectColumn(spanID: string, column: WaterfallColumn) {
-    const traceID = currentTraceData?.traceID
-    if (!traceID) return
-    handleSelectSpan(spanID)
+  function handleInspectColumn(spanId: string, column: WaterfallColumn) {
+    const traceId = currentTraceData?.traceId
+    if (!traceId) return
+    handleSelectSpan(spanId)
     fieldRequest = {
-      traceID,
-      spanID,
+      traceId,
+      spanId,
       target: {
         source: column.source,
         key: column.key,
@@ -511,8 +511,8 @@
   $effect(() => {
     if (
       fieldRequest &&
-      (fieldRequest.spanID !== selectedSpanID ||
-        fieldRequest.traceID !== page.selectedID)
+      (fieldRequest.spanId !== selectedSpanId ||
+        fieldRequest.traceId !== page.selectedID)
     )
       fieldRequest = undefined
   })
@@ -527,7 +527,7 @@
     logsPending: boolean
     logsError: string
     logsRequestKey?: number
-    rootSpanID?: string
+    rootSpanId?: string
     fieldTarget?: DetailFieldTarget
     salvaged: boolean
     cyclePoint: boolean
@@ -543,15 +543,15 @@
     const span = fullSpan ?? previous?.span
     if (!span) return
     const retained =
-      previous?.span.traceID === span.traceID &&
-      previous.span.spanID === span.spanID
+      previous?.span.traceId === span.traceId &&
+      previous.span.spanId === span.spanId
         ? previous
         : undefined
-    const logsReading = logReadings.get(span.traceID)
+    const logsReading = logReadings.get(span.traceId)
     const logs = logsReading?.data
     const activity = {
       logs:
-        logs?.filter(log => log.spanID === span.spanID) ?? retained?.logs ?? [],
+        logs?.filter(log => log.spanId === span.spanId) ?? retained?.logs ?? [],
       logsKnown: logs !== undefined || (retained?.logsKnown ?? false),
       logsPending: logsReading?.pending ?? false,
       logsError: logsReading
@@ -569,13 +569,13 @@
     displayedDetail = {
       span: fullSpan,
       ...activity,
-      rootSpanID: displayingRequestedTrace
-        ? currentTraceData?.spans.find(node => !node.spanData.parentSpanID)
-            ?.spanData.spanID
+      rootSpanId: displayingRequestedTrace
+        ? currentTraceData?.spans.find(node => !node.spanData.parentSpanId)
+            ?.spanData.spanId
         : undefined,
       fieldTarget:
-        fieldRequest?.traceID === fullSpan.traceID &&
-        fieldRequest.spanID === fullSpan.spanID
+        fieldRequest?.traceId === fullSpan.traceId &&
+        fieldRequest.spanId === fullSpan.spanId
           ? fieldRequest.target
           : undefined,
       salvaged: displayingRequestedTrace && (selectedNode?.salvaged ?? false),
@@ -586,112 +586,112 @@
     }
   })
   const retryLogs = $derived.by(() => {
-    const traceID = displayedDetail?.span.traceID
-    if (!traceID) return undefined
+    const traceId = displayedDetail?.span.traceId
+    if (!traceId) return undefined
     return () => {
-      if (displayedDetail?.span.traceID === traceID)
-        void fetchTraceLogs(traceID)
+      if (displayedDetail?.span.traceId === traceId)
+        void fetchTraceLogs(traceId)
     }
   })
 
   $effect.pre(() => {
     const owners = new Set([
       page.selectedID,
-      currentTraceData?.traceID,
-      displayedDetail?.span.traceID,
+      currentTraceData?.traceId,
+      displayedDetail?.span.traceId,
     ])
     untrack(() => {
-      for (const traceID of logReadings.keys()) {
-        if (owners.has(traceID)) continue
-        logReadings.delete(traceID)
+      for (const traceId of logReadings.keys()) {
+        if (owners.has(traceId)) continue
+        logReadings.delete(traceId)
       }
     })
   })
 
   // Abort superseded detail queries so they release the store read lock.
-  let requestedTraceID: string | null = null
+  let requestedTraceId: string | null = null
 
   function clearTraceDetail() {
     traceRead.clear()
     logReadings.clear()
-    requestedTraceID = null
+    requestedTraceId = null
     spanCache.clear()
     spanDetails.select(null)
     displayedDetail = undefined
     traceData = null
     previewValues = []
-    previewTraceID = ''
+    previewTraceId = ''
     loadedPreviewKey = ''
     previews.clear()
   }
 
-  async function fetchTraceLogs(traceID: string) {
+  async function fetchTraceLogs(traceId: string) {
     await logReadings
-      .for(traceID)
-      .load(signal => telemetryAPI.getTraceLogSummaries(traceID, signal))
+      .for(traceId)
+      .load(signal => telemetryAPI.getTraceLogSummaries(traceId, signal))
   }
 
-  async function fetchTraceDetail(traceID: string, queryTree?: QueryNode) {
-    const retainedSpanID = untrack(() => getSpanFromQuery())
+  async function fetchTraceDetail(traceId: string, queryTree?: QueryNode) {
+    const retainedSpanId = untrack(() => getSpanFromQuery())
     const requestedColumns = untrack(() => previewColumns)
-    if (requestedTraceID !== null) {
+    if (requestedTraceId !== null) {
       spanCache.clear()
       detailEpoch = untrack(() => detailEpoch) + 1
     }
-    requestedTraceID = traceID
-    void fetchTraceLogs(traceID)
+    requestedTraceId = traceId
+    void fetchTraceLogs(traceId)
 
     previews.clearError()
     await traceRead.load(
       signal =>
-        telemetryAPI.getTraceView(traceID, queryTree, signal, requestedColumns),
+        telemetryAPI.getTraceView(traceId, queryTree, signal, requestedColumns),
       result => {
         traceData = result
         activeQueryTree = queryTree
-        previewTraceID = traceID
+        previewTraceId = traceId
         previewValues = result.spans.flatMap(node =>
           'columnValues' in node.spanData ? node.spanData.columnValues : []
         )
-        loadedPreviewKey = JSON.stringify([traceID, requestedColumns])
-        const spanIDs = result.spans.map(n => n.spanData.spanID)
+        loadedPreviewKey = JSON.stringify([traceId, requestedColumns])
+        const spanIds = result.spans.map(n => n.spanData.spanId)
         const urlSpan = getSpanFromQuery()
         const focus = readRoute().query[FOCUS_PARAM]
         let desired: string | null
         if (
-          retainedSpanID &&
-          retainedSpanID === urlSpan &&
-          spanIDs.includes(retainedSpanID)
+          retainedSpanId &&
+          retainedSpanId === urlSpan &&
+          spanIds.includes(retainedSpanId)
         ) {
-          desired = retainedSpanID
+          desired = retainedSpanId
         } else if (
           focus &&
-          spanIDs.includes(focus) &&
-          !spanIDs.includes(urlSpan ?? '')
+          spanIds.includes(focus) &&
+          !spanIds.includes(urlSpan ?? '')
         ) {
           desired = focus
         } else if (queryTree) {
           const firstMatch = result.spans.find(n => n.matched)
-          desired = firstMatch?.spanData.spanID ?? spanIDs[0] ?? null
-        } else if (urlSpan && spanIDs.includes(urlSpan)) {
+          desired = firstMatch?.spanData.spanId ?? spanIds[0] ?? null
+        } else if (urlSpan && spanIds.includes(urlSpan)) {
           desired = urlSpan
         } else {
-          desired = spanIDs[0] ?? null
+          desired = spanIds[0] ?? null
         }
         if (desired !== urlSpan) setSpanInQuery(desired)
       },
       {
         onError: () => {
-          if (traceData && traceData.traceID !== traceID) {
+          if (traceData && traceData.traceId !== traceId) {
             traceData = null
             previewValues = []
-            previewTraceID = ''
+            previewTraceId = ''
             loadedPreviewKey = ''
             previews.clear()
           }
           if (
             displayedDetail &&
-            displayedDetail.span.traceID !== traceID &&
-            detailIdentity?.traceID !== traceID
+            displayedDetail.span.traceId !== traceId &&
+            detailIdentity?.traceId !== traceId
           ) {
             displayedDetail = undefined
           }
@@ -716,12 +716,12 @@
     }
   }
 
-  async function handleDeleteTrace(traceID: string) {
+  async function handleDeleteTrace(traceId: string) {
     actionError = null
     try {
-      await telemetryAPI.deleteTraces([traceID])
-      routeContext.traceSelections.delete(traceID)
-      if (page.selectedID === traceID) {
+      await telemetryAPI.deleteTraces([traceId])
+      routeContext.traceSelections.delete(traceId)
+      if (page.selectedID === traceId) {
         clearTraceDetail()
         navigateToItem('traces', null, 'replace')
       }
@@ -734,15 +734,15 @@
   }
 
   function deleteSelectedTrace() {
-    if (currentTraceData) handleDeleteTrace(currentTraceData.traceID)
+    if (currentTraceData) handleDeleteTrace(currentTraceData.traceId)
   }
 
   $effect.pre(() => {
-    const traceID = page.selectedID
+    const traceId = page.selectedID
     const queryTree = requestedQueryTree
     void traceRefreshKey
     untrack(() => {
-      if (traceID) void fetchTraceDetail(traceID, queryTree)
+      if (traceId) void fetchTraceDetail(traceId, queryTree)
       else clearTraceDetail()
     })
   })
@@ -773,7 +773,7 @@
       : page.loading
         ? 'Loading traces…'
         : undefined}
-  itemKey={t => t.traceID}
+  itemKey={t => t.traceId}
   sortKey={`${page.sortColumn}:${page.sortDirection}`}
 >
   {#snippet drawerSearch()}
@@ -872,7 +872,7 @@
         </div>
       {/if}
       <WaterfallView
-        traceID={currentTraceData?.traceID ?? ''}
+        traceId={currentTraceData?.traceId ?? ''}
         spans={waterfallSpans}
         columnCatalogue={currentTraceData?.availableColumns}
         onColumnsChange={columns => {
@@ -883,8 +883,8 @@
             selectedColumns = columns
         }}
         logs={waterfallLogs ?? []}
-        selectedSpanID={displayedSpanID}
-        {focusedSpanID}
+        selectedSpanId={displayedSpanId}
+        {focusedSpanId}
         searchActive={activeQueryTree !== undefined}
         onSelectSpan={handleSelectSpan}
         onInspectColumn={handleInspectColumn}
@@ -906,7 +906,7 @@
         spanDetails.loading ||
         (!!detailIdentity && !fullSpan && !spanDetails.error)}
       error={spanDetails.error ?? ''}
-      rootSpanID={displayedDetail?.rootSpanID}
+      rootSpanId={displayedDetail?.rootSpanId}
       fieldTarget={displayedDetail?.fieldTarget}
       salvaged={displayedDetail?.salvaged}
       cyclePoint={displayedDetail?.cyclePoint}

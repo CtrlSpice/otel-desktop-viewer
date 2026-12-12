@@ -17,8 +17,8 @@ import (
 
 type spanCommandResult struct {
 	Status     string          `json:"status"`
-	SpanID     string          `json:"spanID"`
-	TraceID    *string         `json:"traceID"`
+	SpanID     string          `json:"spanId"`
+	TraceID    *string         `json:"traceId"`
 	MatchCount int64           `json:"matchCount"`
 	Summaries  json.RawMessage `json:"summaries"`
 	Truncated  bool            `json:"truncated"`
@@ -26,13 +26,13 @@ type spanCommandResult struct {
 	Logs       json.RawMessage `json:"logs"`
 }
 
-var spanSummaryFields = []string{"traceID", "spanID", "parentSpanID", "service", "name", "startTime", "durationNs"}
+var spanSummaryFields = []string{"traceId", "spanId", "parentSpanId", "service", "name", "startTime", "durationNs"}
 
 type spanDetail struct {
-	TraceID                string         `json:"traceID"`
+	TraceID                string         `json:"traceId"`
 	TraceState             string         `json:"traceState"`
-	SpanID                 string         `json:"spanID"`
-	ParentSpanID           *string        `json:"parentSpanID"`
+	SpanID                 string         `json:"spanId"`
+	ParentSpanID           *string        `json:"parentSpanId"`
 	Flags                  json.Number    `json:"flags"`
 	Name                   string         `json:"name"`
 	KindCode               json.Number    `json:"kindCode"`
@@ -44,8 +44,8 @@ type spanDetail struct {
 	Links                  []spanLink     `json:"links"`
 	Resource               detailResource `json:"resource"`
 	Scope                  detailScope    `json:"scope"`
-	ResourceSchemaURL      string         `json:"resourceSchemaURL"`
-	ScopeSchemaURL         string         `json:"scopeSchemaURL"`
+	ResourceSchemaURL      string         `json:"resourceSchemaUrl"`
+	ScopeSchemaURL         string         `json:"scopeSchemaUrl"`
 	DroppedAttributesCount json.Number    `json:"droppedAttributesCount"`
 	DroppedEventsCount     json.Number    `json:"droppedEventsCount"`
 	DroppedLinksCount      json.Number    `json:"droppedLinksCount"`
@@ -79,8 +79,8 @@ type spanEvent struct {
 }
 
 type spanLink struct {
-	TraceID                *string      `json:"traceID"`
-	SpanID                 *string      `json:"spanID"`
+	TraceID                *string      `json:"traceId"`
+	SpanID                 *string      `json:"spanId"`
 	TraceState             string       `json:"traceState"`
 	DroppedAttributesCount json.Number  `json:"droppedAttributesCount"`
 	Flags                  json.Number  `json:"flags"`
@@ -91,15 +91,15 @@ type spanLog struct {
 	LogRef                 string          `json:"logRef"`
 	Timestamp              string          `json:"timestamp"`
 	ObservedTimestamp      string          `json:"observedTimestamp"`
-	TraceID                string          `json:"traceID"`
-	SpanID                 *string         `json:"spanID"`
+	TraceID                string          `json:"traceId"`
+	SpanID                 *string         `json:"spanId"`
 	SeverityText           string          `json:"severityText"`
 	SeverityNumber         json.Number     `json:"severityNumber"`
 	Body                   json.RawMessage `json:"body"`
 	Resource               detailResource  `json:"resource"`
 	Scope                  detailScope     `json:"scope"`
-	ResourceSchemaURL      string          `json:"resourceSchemaURL"`
-	ScopeSchemaURL         string          `json:"scopeSchemaURL"`
+	ResourceSchemaURL      string          `json:"resourceSchemaUrl"`
+	ScopeSchemaURL         string          `json:"scopeSchemaUrl"`
 	DroppedAttributesCount json.Number     `json:"droppedAttributesCount"`
 	Flags                  json.Number     `json:"flags"`
 	EventName              string          `json:"eventName"`
@@ -141,9 +141,9 @@ func newSpanCommand(client *http.Client) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			params := map[string]any{"spanID": spanID}
+			params := map[string]any{"spanId": spanID}
 			if traceID != "" {
-				params["traceID"] = traceID
+				params["traceId"] = traceID
 			} else {
 				params["limit"] = limit
 			}
@@ -212,7 +212,7 @@ func decodeSpanCommandResult(raw json.RawMessage) (spanCommandResult, error) {
 	switch result.Status {
 	case "notFound":
 		if result.SpanID == "" {
-			return spanCommandResult{}, errors.New("notFound result is missing spanID")
+			return spanCommandResult{}, errors.New("notFound result is missing spanId")
 		}
 	case "ambiguous":
 		var summaries []json.RawMessage
@@ -266,7 +266,7 @@ func formatFoundSpan(result spanCommandResult) (string, error) {
 	}
 
 	spanTable := detailTable(
-		[]string{"traceID", "spanID", "parentSpanID", "service", "name", "traceState", "flags", "resourceSchemaURL", "scopeSchemaURL", "scopeName", "scopeVersion", "resourceDropped", "scopeDropped"},
+		[]string{"traceId", "spanId", "parentSpanId", "service", "name", "traceState", "flags", "resourceSchemaUrl", "scopeSchemaUrl", "scopeName", "scopeVersion", "resourceDropped", "scopeDropped"},
 		[][]any{{span.TraceID, span.SpanID, nullableString(span.ParentSpanID), attributeValue(span.Resource.Attributes, "service.name"), span.Name, span.TraceState, span.Flags,
 			span.ResourceSchemaURL, span.ScopeSchemaURL, span.Scope.Name, span.Scope.Version, span.Resource.DroppedAttributesCount, span.Scope.DroppedAttributesCount}},
 	)
@@ -298,8 +298,8 @@ func formatFoundSpan(result spanCommandResult) (string, error) {
 		"\nSCOPE ATTRIBUTES\n" + formatAttributes(span.Scope.Attributes) +
 		"\nSPAN ATTRIBUTES\n" + formatAttributes(span.Attributes) +
 		fmt.Sprintf("\nEVENTS (%d)\n", len(span.Events)) + detailTable([]string{"timestamp", "name", "droppedAttributes", "attributes"}, eventRows) +
-		fmt.Sprintf("\nLINKS (%d)\n", len(span.Links)) + detailTable([]string{"traceID", "spanID", "traceState", "flags", "droppedAttributes", "attributes"}, linkRows) +
-		fmt.Sprintf("\nCORRELATED LOGS (%d)\n", len(logs)) + detailTable([]string{"logRef", "timestamp", "observedTimestamp", "traceID", "spanID", "severityText", "severityNumber", "service", "eventName", "bodyKind", "body", "flags", "droppedAttributes", "resourceSchemaURL", "scopeSchemaURL", "scopeName", "scopeVersion", "resourceDropped", "scopeDropped", "attributes", "resourceAttributes", "scopeAttributes"}, logRows), nil
+		fmt.Sprintf("\nLINKS (%d)\n", len(span.Links)) + detailTable([]string{"traceId", "spanId", "traceState", "flags", "droppedAttributes", "attributes"}, linkRows) +
+		fmt.Sprintf("\nCORRELATED LOGS (%d)\n", len(logs)) + detailTable([]string{"logRef", "timestamp", "observedTimestamp", "traceId", "spanId", "severityText", "severityNumber", "service", "eventName", "bodyKind", "body", "flags", "droppedAttributes", "resourceSchemaUrl", "scopeSchemaUrl", "scopeName", "scopeVersion", "resourceDropped", "scopeDropped", "attributes", "resourceAttributes", "scopeAttributes"}, logRows), nil
 }
 
 func decodeExactJSON(raw json.RawMessage, target any) error {

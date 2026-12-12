@@ -19,7 +19,7 @@ function traceFrame(eventCount: number) {
     },
   ]
   const trace: TraceFixture = {
-    traceID: '1'.repeat(32),
+    traceId: '1'.repeat(32),
     traceStart: '18446744073709551600',
     unplacedSpanCount: 0,
     resources: { 0: { attributes, droppedAttributesCount: 0 } },
@@ -31,8 +31,8 @@ function traceFrame(eventCount: number) {
         depth: 0,
         matched: true,
         spanData: {
-          spanID: '2'.repeat(16),
-          parentSpanID: null,
+          spanId: '2'.repeat(16),
+          parentSpanId: null,
           name: 'span',
           r: 0,
           s: 0,
@@ -57,8 +57,8 @@ function traceFrame(eventCount: number) {
           })),
           links: [
             {
-              traceID: '3'.repeat(32),
-              spanID: '4'.repeat(16),
+              traceId: '3'.repeat(32),
+              spanId: '4'.repeat(16),
               traceState: '',
               flags: 0,
               attributes,
@@ -126,11 +126,11 @@ describe('response-owned Arrow collections', () => {
     const frame = new ArrowFrame(
       traceSummaryTable([
         {
-          traceID: 'trace',
+          traceId: 'trace',
           startTime: 1n,
           endTime: 2n,
           rootSpan: { name: 'root', serviceName: 'service' },
-          matchedSpans: [{ traceID: 'trace', spanID: 'span' }],
+          matchedSpans: [{ traceId: 'trace', spanId: 'span' }],
         },
       ])
     )

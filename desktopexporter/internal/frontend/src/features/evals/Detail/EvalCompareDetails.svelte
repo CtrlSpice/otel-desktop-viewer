@@ -763,8 +763,8 @@
                             {#if graderTraceRef}
                               <StepTraceLink
                                 variant="icon"
-                                traceID={graderTraceRef.traceID}
-                                spanID={graderTraceRef.spanID}
+                                traceId={graderTraceRef.traceId}
+                                spanId={graderTraceRef.spanId}
                               />
                             {/if}
                             <span class="compare-verdict">

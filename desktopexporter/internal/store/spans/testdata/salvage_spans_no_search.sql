@@ -180,7 +180,7 @@
 			when not exists (select 1 from spans where trace_id = try_cast($1 as uuid))
 				then null
 			else cast(json_object(
-				'traceID', trace_id_wire(try_cast($1 as uuid)),
+				'traceId', trace_id_wire(try_cast($1 as uuid)),
 				-- Absolute nanoseconds as decimal text; span starts are offsets from it.
 				'traceStart', (select t from trace_start)::varchar,
 				-- Distinct resources and scopes keyed by sequence reference.

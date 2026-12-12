@@ -67,7 +67,7 @@ func GetStats(ctx context.Context, db *sql.DB, sizeBytes int64, maxSizeBytes int
 				'signal',      signal,
 				'kind',        kind,
 				'occurrences', occurrences,
-				'samples',     samples,
+				'samples',     list_transform(samples, lambda s: struct_pack("traceId" := s."traceID", "spanId" := s."spanID")),
 				'firstSeen',   cast(first_seen as varchar),
 				'lastSeen',    cast(last_seen as varchar)
 			) order by last_seen desc)) from ingest_rejections where (? or signal <> 'evals')), json('[]'))

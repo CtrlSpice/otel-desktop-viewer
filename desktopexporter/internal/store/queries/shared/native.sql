@@ -5,7 +5,7 @@
     schemaUrl := {{.}}.schema_url){{end}}
 {{define "logColumns"}}l.id::varchar as logRef,
     l.timestamp as timestamp, l.observed_timestamp as observedTimestamp,
-    trace_id_wire(l.trace_id) as traceID, span_id_wire(l.span_id) as spanID,
+    trace_id_wire(l.trace_id) as traceId, span_id_wire(l.span_id) as spanId,
     l.severity_number as severityNumber, l.severity_text as severityText,
     l.event_name as eventName, l.service_name as serviceName,
     l.flags, l.body, l.attributes, l.dropped_attributes_count as droppedAttributesCount,
@@ -24,7 +24,7 @@ event_data as (
     group by trace_id, span_id
 ), link_data as (
     select u.trace_id, u.span_id, list(struct_pack(
-        traceID := trace_id_wire(u.l.linked_trace_id), spanID := span_id_wire(u.l.linked_span_id),
+        traceId := trace_id_wire(u.l.linked_trace_id), spanId := span_id_wire(u.l.linked_span_id),
         traceState := u.l.trace_state, flags := u.l.flags, attributes := u.l.attributes,
         droppedAttributesCount := u.l.dropped_attributes_count,
         summary := struct_pack(target := case when target.span_id is not null then struct_pack(
@@ -44,7 +44,7 @@ event_data as (
     from (select distinct scope from tree)
 ), ordered_spans as (
     select struct_pack(spanData := struct_pack(
-        traceState := {{if .Lightweight}}left(ts.trace_state, 299) || case when length(ts.trace_state) > 300 then '…' else substring(ts.trace_state, 300, 1) end{{else}}ts.trace_state{{end}}, spanID := span_id_wire(ts.span_id), parentSpanID := span_id_wire(ts.parent_span_id),
+        traceState := {{if .Lightweight}}left(ts.trace_state, 299) || case when length(ts.trace_state) > 300 then '…' else substring(ts.trace_state, 300, 1) end{{else}}ts.trace_state{{end}}, spanId := span_id_wire(ts.span_id), parentSpanId := span_id_wire(ts.parent_span_id),
         flags := ts.flags, name := ts.name, kindCode := ts.kind,
         startTime := ts.start_time, endTime := ts.end_time,
         {{if .Lightweight}}columnValues := [{{.ColumnPreviews}}],{{else}}attributes := ts.attributes, links := coalesce(ld.links, []),{{end}} events := coalesce(ed.events, []),
@@ -62,7 +62,7 @@ event_data as (
     left join event_data ed on ed.trace_id = ts.trace_id and ed.span_id = ts.span_id
     {{if not .Lightweight}}left join link_data ld on ld.trace_id = ts.trace_id and ld.span_id = ts.span_id{{end}}
 )
-select trace_id_wire(try_cast($1 as uuid)) as traceID,
+select trace_id_wire(try_cast($1 as uuid)) as traceId,
     {{if .Lightweight}}(select coalesce(list(struct_pack(source := source, kind := 'attribute', key := key, count := n) order by source, key), []) from (
         select source, key, count(distinct span_id) as n from (
             select span_id, 'span' as source, unnest(list_distinct(variant_keys(attributes))) as key from tree
@@ -86,7 +86,7 @@ where exists (select 1 from trace_spans)
 {{define "exemplar"}}struct_pack(timestamp := e.timestamp,
     valueType := case when e.double_value is not null then 'Double' when e.int_value is not null then 'Int' else 'Empty' end,
     doubleValue := e.double_value, intValue := e.int_value,
-    traceID := trace_id_wire(e.trace_id), spanID := span_id_wire(e.span_id), filteredAttributes := e.attributes){{end}}
+    traceId := trace_id_wire(e.trace_id), spanId := span_id_wire(e.span_id), filteredAttributes := e.attributes){{end}}
 {{define "receivedPoint"}}struct_pack(datapointRef := d.id::varchar,
     timestamp := d.timestamp, startTime := d.start_time, flags := d.flags,
     exemplars := coalesce(e.documents, []), attributes := d.attributes,

@@ -18,7 +18,7 @@ type traceResult struct {
 }
 
 type traceSummary struct {
-	TraceID    string `json:"traceID"`
+	TraceID    string `json:"traceId"`
 	SpanCount  int64  `json:"spanCount"`
 	LogCount   int64  `json:"logCount"`
 	StartTime  string `json:"startTime"`
@@ -26,8 +26,8 @@ type traceSummary struct {
 }
 
 type traceSpan struct {
-	SpanID        string  `json:"spanID"`
-	ParentSpanID  *string `json:"parentSpanID"`
+	SpanID        string  `json:"spanId"`
+	ParentSpanID  *string `json:"parentSpanId"`
 	Service       string  `json:"service"`
 	Name          string  `json:"name"`
 	StartOffsetNs string  `json:"startOffsetNs"`
@@ -36,7 +36,7 @@ type traceSpan struct {
 
 type traceLog struct {
 	Timestamp string  `json:"timestamp"`
-	SpanID    *string `json:"spanID"`
+	SpanID    *string `json:"spanId"`
 	Severity  string  `json:"severity"`
 	Service   string  `json:"service"`
 	EventName string  `json:"eventName"`
@@ -61,7 +61,7 @@ func newTraceCommand(client *http.Client) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			raw, err := requestViewerRPC(cmd.Context(), client, resolveCommandEndpoint(cmd, endpoint), "getTraceOverview", map[string]any{"traceID": traceID})
+			raw, err := requestViewerRPC(cmd.Context(), client, resolveCommandEndpoint(cmd, endpoint), "getTraceOverview", map[string]any{"traceId": traceID})
 			if err != nil {
 				return err
 			}
@@ -122,11 +122,11 @@ func formatTrace(result traceResult) string {
 			log.Service, log.EventName, log.Body}
 	}
 
-	traceTable := formatQueryColumns(queryResult{Columns: traceColumns("traceID", "spanCount", "logCount", "startTime", "durationNs"), Rows: [][]any{{
+	traceTable := formatQueryColumns(queryResult{Columns: traceColumns("traceId", "spanCount", "logCount", "startTime", "durationNs"), Rows: [][]any{{
 		result.Trace.TraceID, result.Trace.SpanCount, result.Trace.LogCount, result.Trace.StartTime, result.Trace.DurationNs,
 	}}})
-	spanTable := formatQueryColumns(queryResult{Columns: traceColumns("spanID", "parentSpanID", "service", "name", "startOffsetNs", "durationNs"), Rows: spanRows})
-	logTable := formatQueryColumns(queryResult{Columns: traceColumns("timestamp", "spanID", "severity", "service", "eventName", "body"), Rows: logRows})
+	spanTable := formatQueryColumns(queryResult{Columns: traceColumns("spanId", "parentSpanId", "service", "name", "startOffsetNs", "durationNs"), Rows: spanRows})
+	logTable := formatQueryColumns(queryResult{Columns: traceColumns("timestamp", "spanId", "severity", "service", "eventName", "body"), Rows: logRows})
 	return "TRACE\n" + traceTable + "\nSPANS\n" + spanTable + "\nTRACE LOGS\n" + logTable
 }
 

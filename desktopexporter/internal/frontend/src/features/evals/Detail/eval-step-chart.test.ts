@@ -42,8 +42,8 @@ function makeStep(overrides: Partial<EvalStep> & { id: string }): EvalStep {
     totalTokens: null,
     cost: null,
     costCurrency: null,
-    traceID: null,
-    spanID: null,
+    traceId: null,
+    spanId: null,
     extras: null,
     ...overrides,
   }

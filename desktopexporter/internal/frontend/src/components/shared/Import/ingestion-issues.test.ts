@@ -6,7 +6,7 @@ describe('ingestion issue summaries', () => {
   it('keeps separate reasons and combines their counts, signals and latest time', () => {
     const earlier = 1792692000000000001n
     const later = earlier + 1n
-    const sample = { traceID: 'a'.repeat(32), spanID: 'b'.repeat(16) }
+    const sample = { traceId: 'a'.repeat(32), spanId: 'b'.repeat(16) }
     const rejections: Rejection[] = [
       {
         signal: 'logs',

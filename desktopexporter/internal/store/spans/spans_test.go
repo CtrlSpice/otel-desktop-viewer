@@ -187,7 +187,7 @@ func TestSearchTraceSummariesDurationExact(t *testing.T) {
 }
 
 type traceSummaryJSON struct {
-	TraceID      string             `json:"traceID"`
+	TraceID      string             `json:"traceId"`
 	HasRootSpan  bool               `json:"hasRootSpan"`
 	RootSpan     *rootSpanJSON      `json:"rootSpan"`
 	StartTime    string             `json:"startTime"`  // varchar-encoded int64 ns
@@ -198,8 +198,8 @@ type traceSummaryJSON struct {
 }
 
 type matchedSpanJSON struct {
-	TraceID string `json:"traceID"`
-	SpanID  string `json:"spanID"`
+	TraceID string `json:"traceId"`
+	SpanID  string `json:"spanId"`
 }
 
 type rootSpanJSON struct {
@@ -417,11 +417,11 @@ func TestClearTraces(t *testing.T) {
 	assert.Zero(t, storetest.CountRows(t, s, ctx, "select count(*) from duckdb_tables() where table_name in ('attributes', 'resources', 'scopes')"))
 }
 
-// getTraceTraceID returns the trace ID from GetTraceView JSON (traceID in response is hex string).
+// getTraceTraceID returns the trace ID from GetTraceView JSON (traceId in response is hex string).
 func getTraceTraceID(t *testing.T, raw json.RawMessage) string {
 	t.Helper()
 	var out struct {
-		TraceID string `json:"traceID"`
+		TraceID string `json:"traceId"`
 	}
 	assert.NoError(t, json.Unmarshal(raw, &out))
 	return out.TraceID
@@ -437,14 +437,14 @@ func getTraceSpansCount(t *testing.T, raw json.RawMessage) int {
 	return len(out.Spans)
 }
 
-// spanDataFromGetTraceView returns spanData.name and spanID for the i-th span (depth-first order).
+// spanDataFromGetTraceView returns spanData.name and spanId for the i-th span (depth-first order).
 func spanDataFromGetTraceView(t *testing.T, raw json.RawMessage, i int) (name, spanID string) {
 	t.Helper()
 	var out struct {
 		Spans []struct {
 			SpanData struct {
 				Name   string `json:"name"`
-				SpanID string `json:"spanID"`
+				SpanID string `json:"spanId"`
 			} `json:"spanData"`
 		} `json:"spans"`
 	}
@@ -1014,12 +1014,12 @@ func TestSearchTraceSummaries(t *testing.T) {
 		assert.Equal(t, "root-operation", summaries[0].RootSpan.Name)
 	})
 
-	t.Run("Field_TraceID", func(t *testing.T) {
+	t.Run("Field_TraceId", func(t *testing.T) {
 		query := map[string]any{
 			"id":   "f2",
 			"type": "condition",
 			"query": map[string]any{
-				"field":         map[string]any{"name": "traceID", "searchScope": "field"},
+				"field":         map[string]any{"name": "traceId", "searchScope": "field"},
 				"fieldOperator": "=",
 				"value":         testTraceID,
 			},
@@ -1090,13 +1090,13 @@ func TestSearchTraceSummaries(t *testing.T) {
 		assert.Equal(t, testTraceID, summaries[0].TraceID)
 	})
 
-	t.Run("Field_link.traceID", func(t *testing.T) {
+	t.Run("Field_link.traceId", func(t *testing.T) {
 		// Link from root span: linkedTraceID = 0000000000000000000000000000000a -> UUID 00000000-0000-0000-0000-00000000000a
 		query := map[string]any{
 			"id":   "f6",
 			"type": "condition",
 			"query": map[string]any{
-				"field":         map[string]any{"name": "link.traceID", "searchScope": "field"},
+				"field":         map[string]any{"name": "link.traceId", "searchScope": "field"},
 				"fieldOperator": "=",
 				"value":         "00000000-0000-0000-0000-00000000000a",
 			},
@@ -1110,13 +1110,13 @@ func TestSearchTraceSummaries(t *testing.T) {
 		assert.Equal(t, testTraceID, summaries[0].TraceID)
 	})
 
-	t.Run("Field_link.traceID_WireForm", func(t *testing.T) {
+	t.Run("Field_link.traceId_WireForm", func(t *testing.T) {
 		// Same link, queried with the dash-less 32-hex form the API serves.
 		query := map[string]any{
 			"id":   "f7",
 			"type": "condition",
 			"query": map[string]any{
-				"field":         map[string]any{"name": "link.traceID", "searchScope": "field"},
+				"field":         map[string]any{"name": "link.traceId", "searchScope": "field"},
 				"fieldOperator": "=",
 				"value":         "0000000000000000000000000000000a",
 			},
@@ -1130,13 +1130,13 @@ func TestSearchTraceSummaries(t *testing.T) {
 		assert.Equal(t, testTraceID, summaries[0].TraceID)
 	})
 
-	t.Run("Field_link.spanID_WireForm", func(t *testing.T) {
-		// link.spanID names the linked target in 16-character wire form.
+	t.Run("Field_link.spanId_WireForm", func(t *testing.T) {
+		// link.spanId names the linked target in 16-character wire form.
 		query := map[string]any{
 			"id":   "f8",
 			"type": "condition",
 			"query": map[string]any{
-				"field":         map[string]any{"name": "link.spanID", "searchScope": "field"},
+				"field":         map[string]any{"name": "link.spanId", "searchScope": "field"},
 				"fieldOperator": "=",
 				"value":         "000000000000000a",
 			},
@@ -1152,12 +1152,12 @@ func TestSearchTraceSummaries(t *testing.T) {
 
 	// Malformed IDs are a search that finds nothing, not a uuid cast error
 	// bubbling up as -32603 (issue #276).
-	t.Run("Field_traceID_Garbage", func(t *testing.T) {
+	t.Run("Field_traceId_Garbage", func(t *testing.T) {
 		query := map[string]any{
 			"id":   "f9",
 			"type": "condition",
 			"query": map[string]any{
-				"field":         map[string]any{"name": "traceID", "searchScope": "field"},
+				"field":         map[string]any{"name": "traceId", "searchScope": "field"},
 				"fieldOperator": "=",
 				"value":         "not-a-trace",
 			},
@@ -1169,12 +1169,12 @@ func TestSearchTraceSummaries(t *testing.T) {
 		assert.Empty(t, parseSummaries(raw))
 	})
 
-	t.Run("Field_spanID_Garbage", func(t *testing.T) {
+	t.Run("Field_spanId_Garbage", func(t *testing.T) {
 		query := map[string]any{
 			"id":   "f10",
 			"type": "condition",
 			"query": map[string]any{
-				"field":         map[string]any{"name": "spanID", "searchScope": "field"},
+				"field":         map[string]any{"name": "spanId", "searchScope": "field"},
 				"fieldOperator": "=",
 				"value":         "zz-definitely-not-hex",
 			},
@@ -1186,12 +1186,12 @@ func TestSearchTraceSummaries(t *testing.T) {
 		assert.Empty(t, parseSummaries(raw))
 	})
 
-	t.Run("Field_link.traceID_Garbage", func(t *testing.T) {
+	t.Run("Field_link.traceId_Garbage", func(t *testing.T) {
 		query := map[string]any{
 			"id":   "f11",
 			"type": "condition",
 			"query": map[string]any{
-				"field":         map[string]any{"name": "link.traceID", "searchScope": "field"},
+				"field":         map[string]any{"name": "link.traceId", "searchScope": "field"},
 				"fieldOperator": "=",
 				"value":         "not-a-trace",
 			},
@@ -1788,8 +1788,8 @@ func TestGetTraceViewReportsUnplacedSpans(t *testing.T) {
 				Depth      int  `json:"depth"`
 				Matched    bool `json:"matched"`
 				SpanData   struct {
-					SpanID       string `json:"spanID"`
-					ParentSpanID string `json:"parentSpanID"`
+					SpanID       string `json:"spanId"`
+					ParentSpanID string `json:"parentSpanId"`
 				} `json:"spanData"`
 			} `json:"spans"`
 		}
@@ -2098,14 +2098,14 @@ func TestSpanIDsRoundTripAtUint64Boundaries(t *testing.T) {
 			Depth    int `json:"depth"`
 			SpanData struct {
 				Name         string  `json:"name"`
-				SpanID       string  `json:"spanID"`
-				ParentSpanID *string `json:"parentSpanID"`
+				SpanID       string  `json:"spanId"`
+				ParentSpanID *string `json:"parentSpanId"`
 				Events       []struct {
 					Name string `json:"name"`
 				} `json:"events"`
 				Links []struct {
-					TraceID *string `json:"traceID"`
-					SpanID  *string `json:"spanID"`
+					TraceID *string `json:"traceId"`
+					SpanID  *string `json:"spanId"`
 				} `json:"links"`
 			} `json:"spanData"`
 		} `json:"spans"`

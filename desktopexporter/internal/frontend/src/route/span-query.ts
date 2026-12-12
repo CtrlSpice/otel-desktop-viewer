@@ -35,17 +35,17 @@ export function parseEventIndex(raw: string | undefined): number | null {
 /**
  * Sets or clears the trace span param on the current route.
  *
- * @param spanID - span id, or `null` to clear
+ * @param spanId - span id, or `null` to clear
  * @param mode - {@link HistoryMode}; defaults to `'replace'` (param adjustment)
  *
  * @remarks Clears `event` when the span changes.
  */
 export function setSpanInQuery(
-  spanID: string | null,
+  spanId: string | null,
   mode: HistoryMode = 'replace'
 ): void {
   const query = withQueryPatch(readRoute().query, {
-    [SPAN_PARAM]: spanID,
+    [SPAN_PARAM]: spanId,
     [EVENT_PARAM]: null,
     [LOG_PARAM]: null,
   })
@@ -72,17 +72,17 @@ export function setEventInQuery(
 /**
  * Selects a span and event on the current trace route.
  *
- * @param spanID - span to select in the waterfall/detail pane
+ * @param spanId - span to select in the waterfall/detail pane
  * @param eventIndex - zero-based index into `span.events`
  * @param mode - {@link HistoryMode}; defaults to `'push'`
  */
 export function selectSpanEvent(
-  spanID: string,
+  spanId: string,
   eventIndex: number,
   mode: HistoryMode = 'push'
 ): void {
   const query = withQueryPatch(readRoute().query, {
-    [SPAN_PARAM]: spanID,
+    [SPAN_PARAM]: spanId,
     [EVENT_PARAM]: String(eventIndex),
     [LOG_PARAM]: null,
   })
@@ -91,12 +91,12 @@ export function selectSpanEvent(
 
 /** Selects a span-owned log on the current trace route. */
 export function selectSpanLog(
-  spanID: string,
+  spanId: string,
   logRef: string,
   mode: HistoryMode = 'push'
 ): void {
   const query = withQueryPatch(readRoute().query, {
-    [SPAN_PARAM]: spanID,
+    [SPAN_PARAM]: spanId,
     [EVENT_PARAM]: null,
     [LOG_PARAM]: logRef,
   })

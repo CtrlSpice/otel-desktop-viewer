@@ -17,9 +17,9 @@ describe('builtinFieldReference', () => {
       owner: 'event',
       path: ['name'],
     })
-    expect(builtinFieldReference('link.traceID', 'span')).toEqual({
+    expect(builtinFieldReference('link.traceId', 'span')).toEqual({
       owner: 'link',
-      path: ['traceID'],
+      path: ['traceId'],
     })
   })
 

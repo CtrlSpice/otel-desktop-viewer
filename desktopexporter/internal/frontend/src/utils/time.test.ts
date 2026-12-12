@@ -41,7 +41,7 @@ const oneHourNs = 3_600_000_000_000n
 
 function makeSummary(durationNs: bigint | null): TraceSummary {
   return {
-    traceID: 't1',
+    traceId: 't1',
     hasRootSpan: true,
     startTime: 0n,
     durationNs,

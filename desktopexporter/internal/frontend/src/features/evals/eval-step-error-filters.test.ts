@@ -42,8 +42,8 @@ function testStep(overrides: Partial<EvalStep> = {}): EvalStep {
     totalTokens: null,
     cost: null,
     costCurrency: null,
-    traceID: null,
-    spanID: null,
+    traceId: null,
+    spanId: null,
     extras: null,
     payloadsLoaded: false,
     ...overrides,
@@ -64,8 +64,8 @@ function testMatch(
     hitCount: 1,
     firstStepID: 'step-2',
     firstStepOrder: 2,
-    firstTraceID: 'trace-1',
-    firstSpanID: 'span-1',
+    firstTraceId: 'trace-1',
+    firstSpanId: 'span-1',
     ...overrides,
   }
 }
@@ -312,8 +312,8 @@ describe('eval-step-error-filters', () => {
       caseCount: 1,
       runCount: 1,
       tracedStepCount: 1,
-      sampleTraceID: 't1',
-      sampleSpanID: 's1',
+      sampleTraceId: 't1',
+      sampleSpanId: 's1',
     })
     expect(toolTitle).toBe(
       'grafana_query_prometheus · 4 hits across 2 trials in 1 case'
@@ -329,8 +329,8 @@ describe('eval-step-error-filters', () => {
       caseCount: 1,
       runCount: 1,
       tracedStepCount: 0,
-      sampleTraceID: null,
-      sampleSpanID: null,
+      sampleTraceId: null,
+      sampleSpanId: null,
     })
     expect(namelessTitle).toBe(
       'model (step kind) · 2 hits across 1 trial in 1 case'
@@ -347,8 +347,8 @@ describe('eval-step-error-filters', () => {
       caseCount: 1,
       runCount: 1,
       tracedStepCount: 0,
-      sampleTraceID: null,
-      sampleSpanID: null,
+      sampleTraceId: null,
+      sampleSpanId: null,
     })
     expect(patternTitle).toBe(
       `${canonical} · Sample: ${'p'.repeat(87)} extra-context-after-87 raw-ms · 1 hit across 1 trial in 1 case`

@@ -5,10 +5,10 @@ import type {
   TraceFixture,
 } from '../src/test/fixtures/telemetry-fixture-types'
 
-const traceID = '12345678901234567890123456789012'
-const spanID = '1234567890123456'
+const traceId = '12345678901234567890123456789012'
+const spanId = '1234567890123456'
 const trace: TraceFixture = {
-  traceID,
+  traceId,
   traceStart: '1700000000000000000',
   resources: {
     0: {
@@ -35,8 +35,8 @@ const trace: TraceFixture = {
       depth: 0,
       matched: true,
       spanData: {
-        spanID,
-        parentSpanID: null,
+        spanId,
+        parentSpanId: null,
         traceState: '',
         flags: 0,
         name: 'detail target',
@@ -84,8 +84,8 @@ for (const kind of ['event', 'log'] as const) {
       })
     )
     linked.spans[0]!.spanData.links.push({
-      traceID,
-      spanID,
+      traceId,
+      spanId,
       traceState: '',
       flags: 0,
       attributes: [],
@@ -100,7 +100,7 @@ for (const kind of ['event', 'log'] as const) {
           : method === 'searchTraceSummaries'
             ? [
                 {
-                  traceID,
+                  traceId,
                   hasRootSpan: true,
                   rootSpan: {
                     serviceName: 'checkout-api',
@@ -116,7 +116,7 @@ for (const kind of ['event', 'log'] as const) {
               ? [
                   {
                     logRef,
-                    spanID,
+                    spanId,
                     timestamp: '1700000000800000000',
                     severityText: 'WARN',
                     severityNumber: 13,
@@ -148,7 +148,7 @@ for (const kind of ['event', 'log'] as const) {
                   : []
       await route.fulfill({ json: { jsonrpc: '2.0', id, result } })
     })
-    await page.goto(`/traces/${traceID}?span=${spanID}`)
+    await page.goto(`/traces/${traceId}?span=${spanId}`)
     const bar = page.locator('.waterfall-row__bar').first()
     const glyph = page.locator('.timeline-marker__circle').first()
     await expect(glyph).toBeVisible()
@@ -249,8 +249,8 @@ test('detail headers keep fixed order and resize without collapsing while retain
     },
   })
   linked.spans[0]!.spanData.links.push({
-    traceID,
-    spanID,
+    traceId,
+    spanId,
     traceState: '',
     flags: 0,
     attributes: [],
@@ -268,7 +268,7 @@ test('detail headers keep fixed order and resize without collapsing while retain
             : method === 'searchTraceSummaries'
               ? [
                   {
-                    traceID,
+                    traceId,
                     hasRootSpan: true,
                     rootSpan: {
                       serviceName: 'checkout-api',
@@ -304,7 +304,7 @@ test('detail headers keep fixed order and resize without collapsing while retain
       },
     })
   })
-  await page.goto(`/traces/${traceID}?span=${spanID}`)
+  await page.goto(`/traces/${traceId}?span=${spanId}`)
   const stack = page.getByRole('region', { name: 'Span details', exact: true })
   const sections = stack.locator('.detail-bubble--resizable')
   const span = stack.locator('[data-detail-section="span"]')
@@ -567,8 +567,8 @@ test('associated logs reuse summary cards and open the full log without losing t
     logRef,
     timestamp: '1700000002500000000',
     observedTimestamp: '1700000002500000000',
-    traceID,
-    spanID,
+    traceId,
+    spanId,
     severityText: 'WARN',
     severityNumber: 13,
     body: { kind: 'string', value: 'Associated warning' },
@@ -588,7 +588,7 @@ test('associated logs reuse summary cards and open the full log without losing t
   const summary = {
     logRef,
     timestamp: log.timestamp,
-    spanID,
+    spanId,
     severityText: log.severityText,
     severityNumber: log.severityNumber,
     serviceName: 'checkout-api',
@@ -609,8 +609,8 @@ test('associated logs reuse summary cards and open the full log without losing t
             ...span.spanData,
             links: [
               {
-                traceID: 'linked-trace',
-                spanID: 'linked-span',
+                traceId: 'linked-trace',
+                spanId: 'linked-span',
                 traceState: '',
                 attributes: [],
                 droppedAttributesCount: 0,
@@ -632,7 +632,7 @@ test('associated logs reuse summary cards and open the full log without losing t
     if (method === 'searchTraceSummaries')
       return [
         {
-          traceID,
+          traceId,
           hasRootSpan: true,
           rootSpan: { serviceName: 'checkout-api', name: 'detail target' },
           startTime: trace.traceStart,
@@ -671,7 +671,7 @@ test('associated logs reuse summary cards and open the full log without losing t
       },
     })
   })
-  const tracePath = `/traces/${traceID}?span=${spanID}&log=${logRef}&start=0&end=2000000000000`
+  const tracePath = `/traces/${traceId}?span=${spanId}&log=${logRef}&start=0&end=2000000000000`
   await page.goto(tracePath)
   const associated = page.getByRole('region', { name: 'Log summary' })
   const card = associated.getByRole('button')
@@ -877,7 +877,7 @@ test('detail targets reopen the panel with independent native disclosures', asyn
             : request.method === 'searchTraceSummaries'
               ? [
                   {
-                    traceID,
+                    traceId,
                     hasRootSpan: true,
                     rootSpan: { serviceName: null, name: 'detail target' },
                     startTime: trace.traceStart,
@@ -910,7 +910,7 @@ test('detail targets reopen the panel with independent native disclosures', asyn
       },
     })
   })
-  await page.goto(`/traces/${traceID}?span=${spanID}`)
+  await page.goto(`/traces/${traceId}?span=${spanId}`)
   const detail = page.locator('#signal-drawer-detail')
   const span = page
     .locator('.waterfall-row')

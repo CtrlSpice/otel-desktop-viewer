@@ -16,7 +16,7 @@ vi.mock('@/services/telemetry-service', () => ({
 }))
 
 const summary: TraceSummary = {
-  traceID: '00000000000000000000000000000011',
+  traceId: '00000000000000000000000000000011',
   hasRootSpan: true,
   rootSpan: { name: 'POST /checkout', serviceName: 'api' },
   startTime: 1700000000000000000n,
@@ -40,8 +40,8 @@ describe('AssociatedTrace', () => {
   it('keeps the displayed summary and link through pending and failed replacements', async () => {
     getTraceSummary.mockResolvedValueOnce(summary)
     const view = renderWithContexts(AssociatedTrace, {
-      traceID: summary.traceID,
-      spanID: null,
+      traceId: summary.traceId,
+      spanId: null,
     })
     const title = await screen.findByText('POST /checkout')
     const link = screen.getByRole('link')
@@ -53,12 +53,12 @@ describe('AssociatedTrace', () => {
         })
     )
     await view.rerender({
-      componentProps: { traceID: 'replacement', spanID: null },
+      componentProps: { traceId: 'replacement', spanId: null },
     })
     expect(screen.getByText('POST /checkout')).toBe(title)
     expect(link).toHaveAttribute(
       'href',
-      `/traces/${summary.traceID}?start=1&end=2`
+      `/traces/${summary.traceId}?start=1&end=2`
     )
     expect(screen.queryByText('Loading trace context…')).toBeNull()
     await screen.findByText('Loading trace context…')
@@ -67,7 +67,7 @@ describe('AssociatedTrace', () => {
     expect(screen.getByText('POST /checkout')).toBe(title)
     getTraceSummary.mockResolvedValueOnce({
       ...summary,
-      traceID: 'replacement',
+      traceId: 'replacement',
       rootSpan: { name: 'Replacement', serviceName: 'worker' },
     })
     await fireEvent.click(screen.getByRole('button', { name: 'Retry' }))
@@ -83,8 +83,8 @@ describe('AssociatedTrace', () => {
 
     getSpanTimings.mockResolvedValue([
       {
-        traceID: summary.traceID,
-        spanID: '0000000000000001',
+        traceId: summary.traceId,
+        spanId: '0000000000000001',
         name: 'INSERT order',
         serviceName: 'database',
         startTime: spanStart,
@@ -93,8 +93,8 @@ describe('AssociatedTrace', () => {
       } satisfies SpanTiming,
     ])
     renderWithContexts(AssociatedTrace, {
-      traceID: summary.traceID,
-      spanID: '0000000000000001',
+      traceId: summary.traceId,
+      spanId: '0000000000000001',
     })
     const link = screen.getByRole('link')
     await screen.findByText('INSERT order')
@@ -115,7 +115,7 @@ describe('AssociatedTrace', () => {
     expect(context.textContent).not.toMatch(/\d{4}-\d{2}-\d{2}/)
 
     expect(link.querySelector('[data-field="traceId"]')).toHaveTextContent(
-      summary.traceID
+      summary.traceId
     )
     expect(link.querySelector('[data-field="spanId"]')).toHaveTextContent(
       '0000000000000001'
@@ -128,7 +128,7 @@ describe('AssociatedTrace', () => {
     expect(context.querySelector('button')).toBeNull()
     expect(getTraceSummary).not.toHaveBeenCalled()
     expect(getSpanTimings).toHaveBeenCalledWith(
-      [{ traceID: summary.traceID, spanID: '0000000000000001' }],
+      [{ traceId: summary.traceId, spanId: '0000000000000001' }],
       expect.any(AbortSignal)
     )
 
@@ -144,7 +144,7 @@ describe('AssociatedTrace', () => {
 
     vi.useRealTimers()
     await userEvent.click(screen.getByRole('link', { name: /^Open span/ }))
-    expect(window.location.pathname).toBe(`/traces/${summary.traceID}`)
+    expect(window.location.pathname).toBe(`/traces/${summary.traceId}`)
     expect(new URLSearchParams(window.location.search).get('span')).toBe(
       '0000000000000001'
     )
@@ -153,8 +153,8 @@ describe('AssociatedTrace', () => {
   it('uses Unnamed span fallback and omits [error] badge for non-error linked spans', async () => {
     getSpanTimings.mockResolvedValue([
       {
-        traceID: summary.traceID,
-        spanID: '0000000000000002',
+        traceId: summary.traceId,
+        spanId: '0000000000000002',
         name: '   ',
         serviceName: 'worker',
         startTime: summary.startTime,
@@ -163,32 +163,32 @@ describe('AssociatedTrace', () => {
       } satisfies SpanTiming,
     ])
     renderWithContexts(AssociatedTrace, {
-      traceID: summary.traceID,
-      spanID: '0000000000000002',
+      traceId: summary.traceId,
+      spanId: '0000000000000002',
     })
     expect(await screen.findByText('Unnamed span')).toBeVisible()
     expect(screen.queryByText('[error]')).toBeNull()
     expect(screen.getByRole('link')).toHaveTextContent('Duration: 5.000 ms')
   })
 
-  it('links the trace summary with SignalBadges and relative Start when spanID is null', async () => {
+  it('links the trace summary with SignalBadges and relative Start when spanId is null', async () => {
     vi.useFakeTimers()
     vi.setSystemTime(Number(summary.startTime / 1_000_000n) + 3 * 60_000)
 
     getTraceSummary.mockResolvedValue(summary)
     renderWithContexts(AssociatedTrace, {
-      traceID: summary.traceID,
-      spanID: null,
+      traceId: summary.traceId,
+      spanId: null,
     })
 
     const title = await screen.findByText('POST /checkout')
     expect(title).toBeVisible()
     const link = screen.getByRole('link', {
-      name: `Open trace ${summary.traceID}`,
+      name: `Open trace ${summary.traceId}`,
     })
     expect(link).toHaveAttribute(
       'href',
-      `/traces/${summary.traceID}?start=1&end=2`
+      `/traces/${summary.traceId}?start=1&end=2`
     )
     expect(within(link).getByText('[2 err | 5 spans]')).toBeVisible()
     expect(within(link).getByText('api')).toHaveClass('text-subtle')
@@ -201,39 +201,39 @@ describe('AssociatedTrace', () => {
   it('links only the trace ID without span param when the linked span is missing from a stored trace', async () => {
     getTraceSummary.mockResolvedValue(summary)
     renderWithContexts(AssociatedTrace, {
-      traceID: summary.traceID,
-      spanID: '0000000000000001',
+      traceId: summary.traceId,
+      spanId: '0000000000000001',
     })
     expect(await screen.findByText('[unavailable]')).toBeVisible()
     expect(screen.getByText('POST /checkout')).toBeVisible()
     expect(screen.getByText('[2 err | 5 spans]')).toBeVisible()
     expect(screen.getByText('trace')).toHaveClass('text-secondary')
-    expect(screen.getAllByTitle(summary.traceID)).toHaveLength(1)
+    expect(screen.getAllByTitle(summary.traceId)).toHaveLength(1)
     expect(screen.getAllByTitle('0000000000000001')).toHaveLength(1)
     expect(screen.queryByRole('link', { name: /^Open span/ })).toBeNull()
     const traceLink = screen.getByRole('link', {
-      name: `Open trace ${summary.traceID}`,
+      name: `Open trace ${summary.traceId}`,
     })
     expect(traceLink).toHaveTextContent('Duration: 1.000 s')
     expect(screen.getAllByRole('link')).toHaveLength(1)
     expect(traceLink.querySelector('a')).toBeNull()
     expect(screen.getByTitle('0000000000000001').closest('a')).toBe(traceLink)
     expect(document.querySelector('[data-field="traceId"]')).toHaveTextContent(
-      summary.traceID
+      summary.traceId
     )
     expect(document.querySelector('[data-field="spanId"]')).toHaveTextContent(
       '0000000000000001'
     )
     expect(traceLink).toHaveAttribute(
       'href',
-      `/traces/${summary.traceID}?start=1&end=2`
+      `/traces/${summary.traceId}?start=1&end=2`
     )
     expect(getTraceSummary).toHaveBeenCalledWith(
-      summary.traceID,
+      summary.traceId,
       expect.any(AbortSignal)
     )
     await userEvent.click(traceLink)
-    expect(window.location.pathname).toBe(`/traces/${summary.traceID}`)
+    expect(window.location.pathname).toBe(`/traces/${summary.traceId}`)
     const query = new URLSearchParams(window.location.search)
     expect(query.has('span')).toBe(false)
     expect(query.get('start')).toBe('1')
@@ -246,8 +246,8 @@ describe('AssociatedTrace', () => {
       .mockRejectedValueOnce(new Error('offline'))
       .mockResolvedValueOnce(null)
     renderWithContexts(AssociatedTrace, {
-      traceID: summary.traceID,
-      spanID: null,
+      traceId: summary.traceId,
+      spanId: null,
     })
     expect(await screen.findByRole('alert')).toHaveTextContent(
       'Unable to load the associated trace.'
@@ -259,21 +259,21 @@ describe('AssociatedTrace', () => {
     expect(screen.queryByText('Start:')).toBeNull()
     expect(screen.queryByRole('alert')).toBeNull()
     expect(screen.queryAllByRole('link')).toHaveLength(0)
-    expect(screen.getByTitle(summary.traceID)).toBeVisible()
+    expect(screen.getByTitle(summary.traceId)).toBeVisible()
     expect(screen.queryByRole('button', { name: /POST/ })).toBeNull()
   })
 
   it('renders zero links when both trace and linked span are missing from storage', async () => {
     getTraceSummary.mockResolvedValue(null)
     renderWithContexts(AssociatedTrace, {
-      traceID: summary.traceID,
-      spanID: '0000000000000001',
+      traceId: summary.traceId,
+      spanId: '0000000000000001',
     })
     expect(await screen.findByText('[unavailable]')).toBeVisible()
     expect(screen.getByText('Trace unavailable')).toBeVisible()
     expect(screen.queryByText('Start:')).toBeNull()
     expect(screen.queryAllByRole('link')).toHaveLength(0)
-    expect(screen.getByTitle(summary.traceID)).toBeVisible()
+    expect(screen.getByTitle(summary.traceId)).toBeVisible()
     expect(screen.getByTitle('0000000000000001')).toBeVisible()
   })
 
@@ -288,19 +288,19 @@ describe('AssociatedTrace', () => {
       )
       .mockResolvedValueOnce({
         ...summary,
-        traceID: '00000000000000000000000000000022',
+        traceId: '00000000000000000000000000000022',
         rootSpan: { name: 'New trace', serviceName: 'worker' },
       })
     const view = renderWithContexts(AssociatedTrace, {
-      traceID: summary.traceID,
-      spanID: null,
+      traceId: summary.traceId,
+      spanId: null,
     })
     await waitFor(() => expect(getTraceSummary).toHaveBeenCalledTimes(1))
     const oldSignal = getTraceSummary.mock.calls[0]![1] as AbortSignal
     await view.rerender({
       componentProps: {
-        traceID: '00000000000000000000000000000022',
-        spanID: null,
+        traceId: '00000000000000000000000000000022',
+        spanId: null,
       },
     })
     expect(await screen.findByText('New trace')).toBeInTheDocument()
@@ -321,23 +321,23 @@ describe('AssociatedTrace', () => {
       .mockResolvedValueOnce([])
     getTraceSummary.mockResolvedValue(summary)
     const view = renderWithContexts(AssociatedTrace, {
-      traceID: summary.traceID,
-      spanID: '0000000000000001',
+      traceId: summary.traceId,
+      spanId: '0000000000000001',
     })
     await waitFor(() => expect(getSpanTimings).toHaveBeenCalledTimes(1))
     const oldSignal = getSpanTimings.mock.calls[0]![1] as AbortSignal
     await view.rerender({
       componentProps: {
-        traceID: summary.traceID,
-        spanID: '0000000000000002',
+        traceId: summary.traceId,
+        spanId: '0000000000000002',
       },
     })
     await screen.findByText('[unavailable]')
     expect(oldSignal.aborted).toBe(true)
     resolveOld([
       {
-        traceID: summary.traceID,
-        spanID: '0000000000000001',
+        traceId: summary.traceId,
+        spanId: '0000000000000001',
         name: 'Stale span',
         serviceName: 'old',
         startTime: summary.startTime,
@@ -354,8 +354,8 @@ describe('AssociatedTrace', () => {
       .mockRejectedValueOnce(new Error('offline'))
       .mockResolvedValueOnce([
         {
-          traceID: summary.traceID,
-          spanID: '0000000000000001',
+          traceId: summary.traceId,
+          spanId: '0000000000000001',
           name: 'Arrived span',
           serviceName: 'worker',
           startTime: summary.startTime,
@@ -365,8 +365,8 @@ describe('AssociatedTrace', () => {
       ])
     getTraceSummary.mockResolvedValue(summary)
     renderWithContexts(AssociatedTrace, {
-      traceID: summary.traceID,
-      spanID: '0000000000000001',
+      traceId: summary.traceId,
+      spanId: '0000000000000001',
     })
     const region = screen.getByRole('region', { name: 'Trace context' })
     expect(screen.queryByText('[unavailable]')).toBeNull()
@@ -385,15 +385,15 @@ describe('AssociatedTrace', () => {
   it('updates a compact missing reference in place when correlation props change', async () => {
     getTraceSummary.mockResolvedValue(null)
     const view = renderWithContexts(AssociatedTrace, {
-      traceID: summary.traceID,
-      spanID: null,
+      traceId: summary.traceId,
+      spanId: null,
     })
     const region = screen.getByRole('region', { name: 'Trace context' })
     await screen.findByText('[unavailable]')
     expect(screen.queryAllByRole('link')).toHaveLength(0)
-    getTraceSummary.mockResolvedValue({ ...summary, traceID: 'arrived-trace' })
+    getTraceSummary.mockResolvedValue({ ...summary, traceId: 'arrived-trace' })
     await view.rerender({
-      componentProps: { traceID: 'arrived-trace', spanID: null },
+      componentProps: { traceId: 'arrived-trace', spanId: null },
     })
     await screen.findByText('POST /checkout')
     expect(screen.getByRole('region', { name: 'Trace context' })).toBe(region)
@@ -403,35 +403,35 @@ describe('AssociatedTrace', () => {
     expect(link).toHaveAttribute('href', '/traces/arrived-trace?start=1&end=2')
     expect(link.querySelector('[data-field="spanId"]')).toBeNull()
     expect(screen.queryByText('[unavailable]')).toBeNull()
-    expect(screen.queryByTitle(summary.traceID)).toBeNull()
+    expect(screen.queryByTitle(summary.traceId)).toBeNull()
   })
 
   it('retains exact received IDs and native modified-click behavior across pending and stored-trace missing-span states', async () => {
     getTraceSummary.mockResolvedValue(summary)
-    const traceID = 'A'.repeat(32)
-    const spanID = 'B'.repeat(16)
-    renderWithContexts(AssociatedTrace, { traceID, spanID })
+    const traceId = 'A'.repeat(32)
+    const spanId = 'B'.repeat(16)
+    renderWithContexts(AssociatedTrace, { traceId, spanId })
     const link = screen.getByRole('link')
-    expect(link).toHaveAccessibleName(`Open span ${spanID} in trace ${traceID}`)
+    expect(link).toHaveAccessibleName(`Open span ${spanId} in trace ${traceId}`)
     expect(link).toHaveAttribute(
       'href',
-      `/traces/${traceID}?start=1&end=2&span=${spanID}`
+      `/traces/${traceId}?start=1&end=2&span=${spanId}`
     )
     const originalURL = window.location.href
     expect(await fireEvent.click(link, { ctrlKey: true })).toBe(true)
     expect(window.location.href).toBe(originalURL)
     await screen.findByText('[unavailable]')
     const traceOnlyLink = screen.getByRole('link', {
-      name: `Open trace ${traceID}`,
+      name: `Open trace ${traceId}`,
     })
     expect(screen.getAllByRole('link')).toHaveLength(1)
     expect(traceOnlyLink.querySelector('a')).toBeNull()
     expect(traceOnlyLink).toHaveAttribute(
       'href',
-      `/traces/${traceID}?start=1&end=2`
+      `/traces/${traceId}?start=1&end=2`
     )
-    expect(screen.getByTitle(traceID).closest('a')).toBe(traceOnlyLink)
-    expect(screen.getByTitle(spanID).closest('a')).toBe(traceOnlyLink)
+    expect(screen.getByTitle(traceId).closest('a')).toBe(traceOnlyLink)
+    expect(screen.getByTitle(spanId).closest('a')).toBe(traceOnlyLink)
     expect(await fireEvent.click(traceOnlyLink, { metaKey: true })).toBe(true)
     expect(window.location.href).toBe(originalURL)
   })
@@ -443,8 +443,8 @@ describe('AssociatedTrace', () => {
       rootSpan: undefined,
     })
     renderWithContexts(AssociatedTrace, {
-      traceID: summary.traceID,
-      spanID: 'missing-span',
+      traceId: summary.traceId,
+      spanId: 'missing-span',
     })
     await screen.findByText('[unavailable]')
     expect(screen.getByText('No root span')).toBeVisible()
@@ -452,11 +452,11 @@ describe('AssociatedTrace', () => {
     expect(screen.queryByText('POST /checkout')).toBeNull()
     expect(screen.getAllByRole('link')).toHaveLength(1)
     const traceLink = screen.getByRole('link', {
-      name: `Open trace ${summary.traceID}`,
+      name: `Open trace ${summary.traceId}`,
     })
     expect(traceLink).toHaveAttribute(
       'href',
-      `/traces/${summary.traceID}?start=1&end=2`
+      `/traces/${summary.traceId}?start=1&end=2`
     )
     expect(traceLink.querySelector('a')).toBeNull()
     expect(screen.queryByRole('link', { name: /^Open span/ })).toBeNull()

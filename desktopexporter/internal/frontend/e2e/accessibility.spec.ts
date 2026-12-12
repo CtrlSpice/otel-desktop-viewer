@@ -128,8 +128,8 @@ async function interceptTraces(page: Page): Promise<void> {
         json: {
           jsonrpc: '2.0',
           id,
-          result: TRACE_IDS.map((traceID, index) => ({
-            traceID,
+          result: TRACE_IDS.map((traceId, index) => ({
+            traceId,
             hasRootSpan: true,
             rootSpan: { name: TRACE_NAMES[index], serviceName: 'checkout' },
             startTime: '1700000000000000000',
@@ -146,9 +146,9 @@ async function interceptTraces(page: Page): Promise<void> {
       })
     }
     if (method !== 'getTraceView') return route.fallback()
-    const traceID: string = params.traceID
+    const traceId: string = params.traceId
     const trace: TraceFixture = {
-      traceID,
+      traceId,
       traceStart: '1700000000000000000',
       unplacedSpanCount: 0,
       resources: Object.fromEntries(
@@ -173,15 +173,15 @@ async function interceptTraces(page: Page): Promise<void> {
           droppedAttributesCount: 0,
         },
       },
-      spans: SPAN_IDS.map((spanID, index) => ({
+      spans: SPAN_IDS.map((spanId, index) => ({
         depth: index === 0 ? 0 : 1,
         matched: true,
         spanData: {
-          spanID,
-          parentSpanID: index === 0 ? null : SPAN_IDS[0],
+          spanId,
+          parentSpanId: index === 0 ? null : SPAN_IDS[0],
           name:
             index === 0
-              ? TRACE_NAMES[TRACE_IDS.indexOf(traceID)]
+              ? TRACE_NAMES[TRACE_IDS.indexOf(traceId)]
               : TRACE_SERVICES[index],
           traceState: '',
           flags: 1,
@@ -656,7 +656,7 @@ test('oversized service tooltips remain scrollable and selectable on a narrow vi
           jsonrpc: '2.0',
           id,
           result: {
-            traceID: 'a'.repeat(32),
+            traceId: 'a'.repeat(32),
             traceStart: '1700000000000000000',
             unplacedSpanCount: 0,
             resources: {},
@@ -672,7 +672,7 @@ test('oversized service tooltips remain scrollable and selectable on a narrow vi
         id,
         result: [
           {
-            traceID: 'a'.repeat(32),
+            traceId: 'a'.repeat(32),
             hasRootSpan: true,
             rootSpan: { name: 'Long service trace', serviceName: label },
             startTime: '1700000000000000000',

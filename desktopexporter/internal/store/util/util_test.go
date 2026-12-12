@@ -13,6 +13,8 @@ func TestCamelToSnake(t *testing.T) {
 		want string
 	}{
 		{"empty", "", ""},
+		{"camelCase traceId", "traceId", "trace_id"},
+		{"camelCase parentSpanId", "parentSpanId", "parent_span_id"},
 		{"single capital after lowercase", "traceID", "trace_id"},
 		{"consecutive capitals", "traceIDField", "trace_idfield"},
 		{"scope name", "scopeName", "scope_name"},

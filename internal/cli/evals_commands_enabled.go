@@ -624,7 +624,7 @@ func runEvalsErrorsCommand(
 	summaryFields := []string{"totalFailingSteps", "totalAffectedCases"}
 	toolFields := []string{
 		"kind", "name", "stepCount", "resultCount", "caseCount",
-		"runCount", "tracedStepCount", "sampleTraceID", "sampleSpanID",
+		"runCount", "tracedStepCount", "sampleTraceId", "sampleSpanId",
 	}
 	patternFields := []string{
 		"patternKey", "displayPattern", "stepCount", "resultCount", "caseCount",
@@ -632,7 +632,7 @@ func runEvalsErrorsCommand(
 	}
 	matchFields := []string{
 		"runID", "caseID", "compareKey", "resultID", "stepKind", "stepName",
-		"patternKey", "hitCount", "firstStepID", "firstStepOrder", "firstTraceID", "firstSpanID",
+		"patternKey", "hitCount", "firstStepID", "firstStepOrder", "firstTraceId", "firstSpanId",
 	}
 
 	out := "STEP ERROR SUMMARY\n" + detailTable(summaryFields, [][]any{detailFieldValues(payload, summaryFields)}) +
@@ -874,7 +874,7 @@ func runEvalStepCommand(cmd *cobra.Command, client *http.Client, endpoint, stepR
 		if uErr := decodeExactJSON(res.Step, &step); uErr != nil {
 			return fmt.Errorf("decode eval step detail: %w", uErr)
 		}
-		identFields := []string{"id", "runID", "caseID", "resultID", "sourceStepID", "ordinal", "parentStepID", "kind", "name", "status", "hasError", "errorMessage", "traceID", "spanID"}
+		identFields := []string{"id", "runID", "caseID", "resultID", "sourceStepID", "ordinal", "parentStepID", "kind", "name", "status", "hasError", "errorMessage", "traceId", "spanId"}
 		metricFields := []string{"observedTimestamp", "startTime", "endTime", "duration", "inputTokens", "outputTokens", "cacheTokens", "reasoningTokens", "totalTokens", "cost", "costCurrency"}
 		out := "STEP\n" + detailTable(identFields, [][]any{detailFieldValues(step, identFields)}) +
 			"\nTIMING AND TOKENS\n" + detailTable(metricFields, [][]any{detailFieldValues(step, metricFields)}) +
@@ -912,7 +912,7 @@ func runEvalCaseCommand(cmd *cobra.Command, client *http.Client, endpoint string
 
 	caseFields := []string{"id", "sourceCaseID", "compareKey", "ordinal", "name", "localTags", "localNote"}
 	runFields := []string{"runID", "evaluation", "name", "model", "caseFound", "hasError", "toolCallCount", "hasToolError", "duration"}
-	resultFields := []string{"runID", "id", "repeatIndex", "status", "hasError", "errorMessage", "duration", "inputTokens", "outputTokens", "totalTokens", "cost", "costCurrency", "traceID", "spanID"}
+	resultFields := []string{"runID", "id", "repeatIndex", "status", "hasError", "errorMessage", "duration", "inputTokens", "outputTokens", "totalTokens", "cost", "costCurrency", "traceId", "spanId"}
 	gradeFields := []string{"runID", "resultID", "name", "grader", "passed", "score", "explanation"}
 	stepFields := []string{"runID", "resultID", "id", "ordinal", "parentStepID", "kind", "name", "status", "hasError", "duration", "totalTokens", "cost"}
 

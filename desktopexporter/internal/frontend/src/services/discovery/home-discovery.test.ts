@@ -98,7 +98,7 @@ it('resolves canonical membership on demand without using the preview or referen
     kind: 'int64',
     valueIdentity: 'home:canonical-row',
   })
-  expect(result).toEqual([{ itemRef: 'trace', spanIDs: ['span'], count: 1 }])
+  expect(result).toEqual([{ itemRef: 'trace', spanIds: ['span'], count: 1 }])
   expect(requests).toHaveLength(2)
   expect(requests[0]).toMatchObject({
     method: 'discoverTelemetry',

@@ -63,7 +63,7 @@
     lookup: lookupImportTarget,
     navigate(record, destination) {
       const query = new URLSearchParams({ time: 'all' })
-      if (destination.spanID) query.set('span', destination.spanID)
+      if (destination.spanId) query.set('span', destination.spanId)
       navigate(
         `/${record.signal}/${encodeURIComponent(destination.id)}?${query}`
       )

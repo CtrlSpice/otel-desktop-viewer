@@ -476,8 +476,8 @@
     }
     return {
       ...run,
-      traceID: run.traceID ?? runInfo?.traceID ?? null,
-      spanID: run.spanID ?? runInfo?.spanID ?? null,
+      traceId: run.traceId ?? runInfo?.traceId ?? null,
+      spanId: run.spanId ?? runInfo?.spanId ?? null,
       config: run.config ?? runInfo?.config ?? null,
       metadata: run.metadata ?? runInfo?.metadata ?? null,
       cases: nextCases,

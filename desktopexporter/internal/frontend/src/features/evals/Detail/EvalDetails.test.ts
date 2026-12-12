@@ -53,7 +53,7 @@ vi.mock('@/services/telemetry-service', async importOriginal => {
 })
 
 const defaultTraceSummary: TraceSummary = {
-  traceID: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+  traceId: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
   hasRootSpan: true,
   rootSpan: { name: 'POST /checkout', serviceName: 'checkout-api' },
   startTime: 1_700_000_000_000_000_000n,
@@ -63,8 +63,8 @@ const defaultTraceSummary: TraceSummary = {
 }
 
 const defaultSpanTiming: SpanTiming = {
-  traceID: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
-  spanID: '1111111111111111',
+  traceId: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+  spanId: '1111111111111111',
   name: 'tool.kubectl_logs',
   serviceName: 'checkout-api',
   startTime: 1_700_000_000_000_000_000n,
@@ -102,8 +102,8 @@ function makeDetailRun(): EvalRunDetail {
     toolCallCount: 3,
     hasToolError: true,
     primaryMetric: { name: 'reward', meanScore: 0.75 },
-    traceID: null,
-    spanID: null,
+    traceId: null,
+    spanId: null,
     config: null,
     metadata: null,
     graders: ['reward', 'evidence'],
@@ -146,8 +146,8 @@ function makeDetailRun(): EvalRunDetail {
             totalTokens: 21_400n,
             cost: 0.12,
             costCurrency: 'USD',
-            traceID: null,
-            spanID: null,
+            traceId: null,
+            spanId: null,
             extras: null,
             toolCallCount: 2,
             hasToolError: false,
@@ -161,8 +161,8 @@ function makeDetailRun(): EvalRunDetail {
                 passed: true,
                 score: 1,
                 explanation: 'Correctly diagnosed connection pool exhaustion.',
-                traceID: null,
-                spanID: null,
+                traceId: null,
+                spanId: null,
                 observedTimestamp: null,
                 extras: null,
               },
@@ -175,8 +175,8 @@ function makeDetailRun(): EvalRunDetail {
                 passed: null,
                 score: 0.5,
                 explanation: 'Cited partial trace spans.',
-                traceID: null,
-                spanID: null,
+                traceId: null,
+                spanId: null,
                 observedTimestamp: null,
                 extras: null,
               },
@@ -202,8 +202,8 @@ function makeDetailRun(): EvalRunDetail {
                 totalTokens: 6_800n,
                 cost: 0.04,
                 costCurrency: 'USD',
-                traceID: null,
-                spanID: null,
+                traceId: null,
+                spanId: null,
                 extras: null,
               },
               {
@@ -234,8 +234,8 @@ function makeDetailRun(): EvalRunDetail {
                 totalTokens: null,
                 cost: null,
                 costCurrency: null,
-                traceID: null,
-                spanID: null,
+                traceId: null,
+                spanId: null,
                 extras: null,
               },
             ],
@@ -273,8 +273,8 @@ function makeDetailRun(): EvalRunDetail {
             totalTokens: 5_000n,
             cost: 0.03,
             costCurrency: 'USD',
-            traceID: null,
-            spanID: null,
+            traceId: null,
+            spanId: null,
             extras: null,
             toolCallCount: 1,
             hasToolError: false,
@@ -288,8 +288,8 @@ function makeDetailRun(): EvalRunDetail {
                 passed: null,
                 score: 0.5,
                 explanation: null,
-                traceID: null,
-                spanID: null,
+                traceId: null,
+                spanId: null,
                 observedTimestamp: null,
                 extras: null,
               },
@@ -577,42 +577,42 @@ describe('eval-details pure helpers', () => {
     })
   })
 
-  it('extracts atomic (traceID, spanID) pairs without orphan spans or cross-owner mixing across case, repeat, loop, and step selections', () => {
+  it('extracts atomic (traceId, spanId) pairs without orphan spans or cross-owner mixing across case, repeat, loop, and step selections', () => {
     expect(atomicTraceRef(null)).toBeNull()
-    expect(atomicTraceRef({ traceID: null, spanID: 'orphan-span' })).toBeNull()
-    expect(atomicTraceRef({ traceID: '   ', spanID: 'orphan-span' })).toBeNull()
+    expect(atomicTraceRef({ traceId: null, spanId: 'orphan-span' })).toBeNull()
+    expect(atomicTraceRef({ traceId: '   ', spanId: 'orphan-span' })).toBeNull()
     expect(
-      atomicTraceRef({ traceID: 'trace-a', spanID: '  span-a  ' })
+      atomicTraceRef({ traceId: 'trace-a', spanId: '  span-a  ' })
     ).toEqual({
-      traceID: 'trace-a',
-      spanID: 'span-a',
+      traceId: 'trace-a',
+      spanId: 'span-a',
     })
 
     const base = makeDetailRun()
     const traceRun: EvalRunDetail = {
       ...base,
-      traceID: 'run-trace',
-      spanID: 'run-span',
+      traceId: 'run-trace',
+      spanId: 'run-span',
       cases: [
         {
           ...base.cases[0]!,
           results: [
             {
               ...base.cases[0]!.results[0]!,
-              traceID: 'res-trace',
-              spanID: null,
+              traceId: 'res-trace',
+              spanId: null,
               steps: [
                 {
                   ...base.cases[0]!.results[0]!.steps[0]!,
                   id: 'step-orphan-span',
-                  traceID: null,
-                  spanID: 'orphan-step-span',
+                  traceId: null,
+                  spanId: 'orphan-step-span',
                 },
                 {
                   ...base.cases[0]!.results[0]!.steps[1]!,
                   id: 'step-own-pair',
-                  traceID: 'step-trace',
-                  spanID: 'step-span',
+                  traceId: 'step-trace',
+                  spanId: 'step-span',
                 },
               ],
             },
@@ -625,39 +625,39 @@ describe('eval-details pure helpers', () => {
               ...base.cases[1]!.results[0]!,
               id: 'rep-1',
               repeatIndex: 0,
-              traceID: 'rep-1-trace',
-              spanID: 'rep-1-span',
+              traceId: 'rep-1-trace',
+              spanId: 'rep-1-span',
             },
             {
               ...base.cases[1]!.results[0]!,
               id: 'rep-2',
               repeatIndex: 1,
-              traceID: null,
-              spanID: null,
+              traceId: null,
+              spanId: null,
             },
           ],
         },
       ],
     }
 
-    // Step with orphan spanID falls back atomically to result (res-trace, null), never mixing res-trace with orphan-step-span.
+    // Step with orphan spanId falls back atomically to result (res-trace, null), never mixing res-trace with orphan-step-span.
     const orphanStepSel = resolveEvalSelection(
       traceRun,
       'case:case-1:step:step-orphan-span'
     )!
     expect(resolveEvalSelectionTraceRef(orphanStepSel)).toEqual({
-      traceID: 'res-trace',
-      spanID: null,
+      traceId: 'res-trace',
+      spanId: null,
     })
 
-    // Step with its own traceID pairs with its own spanID.
+    // Step with its own traceId pairs with its own spanId.
     const ownStepSel = resolveEvalSelection(
       traceRun,
       'case:case-1:step:step-own-pair'
     )!
     expect(resolveEvalSelectionTraceRef(ownStepSel)).toEqual({
-      traceID: 'step-trace',
-      spanID: 'step-span',
+      traceId: 'step-trace',
+      spanId: 'step-span',
     })
 
     // Multi-repeat case with result trace omits misleading top-level trace; multi-repeat without result trace uses run pair.
@@ -675,8 +675,8 @@ describe('eval-details pure helpers', () => {
           ...traceRun.cases[1]!,
           results: traceRun.cases[1]!.results.map(r => ({
             ...r,
-            traceID: null,
-            spanID: 'orphan-res-span',
+            traceId: null,
+            spanId: 'orphan-res-span',
           })),
         },
       ],
@@ -685,7 +685,7 @@ describe('eval-details pure helpers', () => {
       resolveEvalSelectionTraceRef(
         resolveEvalSelection(multiRepeatWithoutResultTrace, 'case:case-2')!
       )
-    ).toEqual({ traceID: 'run-trace', spanID: 'run-span' })
+    ).toEqual({ traceId: 'run-trace', spanId: 'run-span' })
   })
 })
 
@@ -991,7 +991,7 @@ describe('EvalDetails component', () => {
               repeatIndex: 0,
               hasError: true,
               errorMessage: 'sandbox timed out on attempt 1',
-              traceID: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+              traceId: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
             },
             {
               ...baseRun.cases[0].results[0],
@@ -999,7 +999,7 @@ describe('EvalDetails component', () => {
               repeatIndex: 1,
               hasError: false,
               errorMessage: null,
-              traceID: null,
+              traceId: null,
             },
           ],
         },
@@ -1798,7 +1798,7 @@ describe('EvalDetails component', () => {
     detailsView.unmount()
   })
 
-  it('omits Trace context, renders quiet inline grader trace and correlated log icons, and ignores orphan grade spanID', async () => {
+  it('omits Trace context, renders quiet inline grader trace and correlated log icons, and ignores orphan grade spanId', async () => {
     const baseRun = makeDetailRun()
     const baseCase = baseRun.cases[0]!
     const baseRes = baseCase.results[0]!
@@ -1811,44 +1811,44 @@ describe('EvalDetails component', () => {
       serviceName: 'checkout-api',
       eventName: '',
     }
-    getSpanLogs.mockImplementation(async (traceID: string, spanID: string) =>
-      traceID === 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb' &&
-      spanID === '2222222222222222'
+    getSpanLogs.mockImplementation(async (traceId: string, spanId: string) =>
+      traceId === 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb' &&
+      spanId === '2222222222222222'
         ? [correlatedLog]
         : []
     )
     getSpanTimings.mockImplementation(
-      async (refs: Array<{ traceID: string; spanID: string }>) =>
+      async (refs: Array<{ traceId: string; spanId: string }>) =>
         refs.map(ref => ({
           ...defaultSpanTiming,
-          traceID: ref.traceID,
-          spanID: ref.spanID,
+          traceId: ref.traceId,
+          spanId: ref.spanId,
           name: 'grade.reward',
         }))
     )
 
     const correlatedRun: EvalRunDetail = {
       ...baseRun,
-      traceID: 'dddddddddddddddddddddddddddddddd',
-      spanID: 'eeeeeeeeeeeeeeee',
+      traceId: 'dddddddddddddddddddddddddddddddd',
+      spanId: 'eeeeeeeeeeeeeeee',
       cases: [
         {
           ...baseCase,
           results: [
             {
               ...baseRes,
-              traceID: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
-              spanID: '1111111111111111',
+              traceId: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+              spanId: '1111111111111111',
               grades: [
                 {
                   ...baseRes.grades[0]!,
-                  traceID: 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb',
-                  spanID: '2222222222222222',
+                  traceId: 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb',
+                  spanId: '2222222222222222',
                 },
                 {
                   ...baseRes.grades[1]!,
-                  traceID: null,
-                  spanID: 'orphan-grade-span',
+                  traceId: null,
+                  spanId: 'orphan-grade-span',
                 },
               ],
             },
@@ -1859,8 +1859,8 @@ describe('EvalDetails component', () => {
           results: [
             {
               ...baseRun.cases[1]!.results[0]!,
-              traceID: null,
-              spanID: 'orphan-res-span',
+              traceId: null,
+              spanId: 'orphan-res-span',
             },
           ],
         },
@@ -1905,7 +1905,7 @@ describe('EvalDetails component', () => {
     )
     expect(graderLogsUrl.pathname).toBe('/logs/log-1')
     expect(graderLogsUrl.searchParams.get('q')).toBe(
-      'traceID = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" AND spanID = "2222222222222222"'
+      'traceId = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" AND spanId = "2222222222222222"'
     )
     expect(screen.queryByTitle('orphan-grade-span')).toBeNull()
 
@@ -1928,8 +1928,8 @@ describe('EvalDetails component', () => {
     getSpanTimings.mockResolvedValue([
       {
         ...defaultSpanTiming,
-        traceID: traceA,
-        spanID: spanA,
+        traceId: traceA,
+        spanId: spanA,
         name: 'tool.lookup',
       },
     ])
@@ -1946,8 +1946,8 @@ describe('EvalDetails component', () => {
     ])
 
     const view = renderWithContexts(StepTraceLink, {
-      traceID: traceA,
-      spanID: spanA,
+      traceId: traceA,
+      spanId: spanA,
       variant: 'icon',
     })
     await screen.findByRole('link', {
@@ -1962,8 +1962,8 @@ describe('EvalDetails component', () => {
     // Rendering the same trace/span pair again reuses the cached resolution.
     view.unmount()
     const cachedView = renderWithContexts(StepTraceLink, {
-      traceID: traceA,
-      spanID: spanA,
+      traceId: traceA,
+      spanId: spanA,
       variant: 'icon',
     })
     await screen.findByRole('link', {
@@ -1977,12 +1977,12 @@ describe('EvalDetails component', () => {
     const traceOnly = 'ffffffffffffffffffffffffffffffff'
     getTraceSummary.mockResolvedValue({
       ...defaultTraceSummary,
-      traceID: traceOnly,
+      traceId: traceOnly,
     })
     getTraceLogSummaries.mockResolvedValue([])
     const noLogsView = renderWithContexts(StepTraceLink, {
-      traceID: traceOnly,
-      spanID: null,
+      traceId: traceOnly,
+      spanId: null,
       variant: 'icon',
     })
     await screen.findByRole('link', {
@@ -2005,20 +2005,20 @@ describe('EvalDetails component', () => {
     getSpanTimings.mockResolvedValue([
       {
         ...defaultSpanTiming,
-        traceID: traceB,
-        spanID: spanB,
+        traceId: traceB,
+        spanId: spanB,
         name: 'stripe/create-charge',
       },
     ])
     getTraceSummary.mockResolvedValue({
       ...defaultTraceSummary,
-      traceID: traceB,
+      traceId: traceB,
       rootSpan: { name: 'POST /api/v2/orders', serviceName: 'api' },
     })
 
     const view = renderWithContexts(StepTraceLink, {
-      traceID: traceB,
-      spanID: spanB,
+      traceId: traceB,
+      spanId: spanB,
       variant: 'named',
     })
 
@@ -2037,8 +2037,8 @@ describe('EvalDetails component', () => {
     await view.rerender({
       component: StepTraceLink,
       componentProps: {
-        traceID: traceB,
-        spanID: null,
+        traceId: traceB,
+        spanId: null,
         variant: 'named',
       },
     })
@@ -2055,8 +2055,8 @@ describe('EvalDetails component', () => {
     await view.rerender({
       component: StepTraceLink,
       componentProps: {
-        traceID: traceB,
-        spanID: '3333333333333333',
+        traceId: traceB,
+        spanId: '3333333333333333',
         variant: 'named',
       },
     })
@@ -2074,8 +2074,8 @@ describe('EvalDetails component', () => {
     await view.rerender({
       component: StepTraceLink,
       componentProps: {
-        traceID: traceA,
-        spanID: spanA,
+        traceId: traceA,
+        spanId: spanA,
         variant: 'named',
       },
     })
@@ -2095,8 +2095,8 @@ describe('EvalDetails component', () => {
     await view.rerender({
       component: StepTraceLink,
       componentProps: {
-        traceID: traceB,
-        spanID: spanB,
+        traceId: traceB,
+        spanId: spanB,
         variant: 'icon',
       },
     })
@@ -2104,8 +2104,8 @@ describe('EvalDetails component', () => {
     resolveSwap([
       {
         ...defaultSpanTiming,
-        traceID: traceB,
-        spanID: spanB,
+        traceId: traceB,
+        spanId: spanB,
         name: 'stripe/create-charge',
       },
     ])
@@ -2125,14 +2125,14 @@ describe('EvalDetails component', () => {
     getSpanTimings.mockResolvedValue([])
     getTraceSummary.mockResolvedValue({
       ...defaultTraceSummary,
-      traceID: traceB,
+      traceId: traceB,
       rootSpan: { name: 'POST /api/v2/orders', serviceName: 'api' },
     })
     await view.rerender({
       component: StepTraceLink,
       componentProps: {
-        traceID: traceB,
-        spanID: '4444444444444444',
+        traceId: traceB,
+        spanId: '4444444444444444',
         variant: 'icon',
       },
     })
@@ -2148,8 +2148,8 @@ describe('EvalDetails component', () => {
     await view.rerender({
       component: StepTraceLink,
       componentProps: {
-        traceID: 'dddddddddddddddddddddddddddddddd',
-        spanID: '5555555555555555',
+        traceId: 'dddddddddddddddddddddddddddddddd',
+        spanId: '5555555555555555',
         variant: 'named',
       },
     })
@@ -2166,8 +2166,8 @@ describe('EvalDetails component', () => {
     await view.rerender({
       component: StepTraceLink,
       componentProps: {
-        traceID: 'eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee',
-        spanID: null,
+        traceId: 'eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee',
+        spanId: null,
         variant: 'icon',
       },
     })
@@ -2189,16 +2189,16 @@ describe('EvalDetails component', () => {
     const runFallbackTrace = 'dddddddddddddddddddddddddddddddd'
     const runWithStepTrace: EvalRunDetail = {
       ...baseRun,
-      traceID: runFallbackTrace,
-      spanID: 'eeeeeeeeeeeeeeee',
+      traceId: runFallbackTrace,
+      spanId: 'eeeeeeeeeeeeeeee',
       cases: [
         {
           ...baseCase,
           results: [
             {
               ...baseRes,
-              traceID: null,
-              spanID: null,
+              traceId: null,
+              spanId: null,
               steps: [
                 {
                   ...baseRes.steps[0]!,
@@ -2206,8 +2206,8 @@ describe('EvalDetails component', () => {
                   ordinal: 0,
                   kind: 'model',
                   name: 'gpt-5',
-                  traceID: sharedStepTrace,
-                  spanID: 'span-ls-m1',
+                  traceId: sharedStepTrace,
+                  spanId: 'span-ls-m1',
                 },
               ],
             },
@@ -2224,14 +2224,14 @@ describe('EvalDetails component', () => {
 
     const headerTrace = resolveEvalSelectionTraceRef(stepSel)
     expect(headerTrace).toEqual({
-      traceID: sharedStepTrace,
-      spanID: 'span-ls-m1',
+      traceId: sharedStepTrace,
+      spanId: 'span-ls-m1',
     })
     expect(buildEvalStoredMetadataAttributes(stepSel)).toEqual([])
 
     getTraceSummary.mockResolvedValue({
       ...defaultTraceSummary,
-      traceID: runFallbackTrace,
+      traceId: runFallbackTrace,
     })
     const caseViewSel = resolveEvalSelection(runWithStepTrace, 'case:case-1')!
     const view = renderWithContexts(EvalDetails, {

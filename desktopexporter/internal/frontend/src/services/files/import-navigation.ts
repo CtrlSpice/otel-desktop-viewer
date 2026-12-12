@@ -3,7 +3,7 @@ import { createRefreshCoordinator } from '../refresh-coordinator'
 import { Read } from '../reads/read.svelte'
 import type { ImportFailure } from '@/types/import-types'
 
-export type ImportDestination = { id: string; spanID?: string }
+export type ImportDestination = { id: string; spanId?: string }
 class InvalidImportTarget extends Error {}
 
 export async function lookupImportTarget(

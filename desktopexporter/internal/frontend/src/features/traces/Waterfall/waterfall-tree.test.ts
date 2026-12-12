@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import type { SpanNode } from '@/types/api-types'
 import {
-  buildChildrenBySpanID,
+  buildChildrenBySpanId,
   buildStructuralMaps,
   computeSearchCollapsedParents,
   isErrorSpan,
@@ -18,10 +18,10 @@ function spanNode(
     depth,
     matched: true,
     spanData: {
-      spanID: id,
+      spanId: id,
       flags: 0,
-      parentSpanID: parentID,
-      traceID: 'trace-1',
+      parentSpanId: parentID,
+      traceId: 'trace-1',
       name: id,
       kindCode: 1,
       startTime: 0n,
@@ -70,8 +70,8 @@ describe('isErrorSpan', () => {
 
 describe('computeSearchCollapsedParents with parent cycles', () => {
   // A salvaged trace can make two spans each other's child in
-  // childrenBySpanID. The relevance walk must terminate rather than
-  // overflow the stack -- parentSpanID is reported data, not verified
+  // childrenBySpanId. The relevance walk must terminate rather than
+  // overflow the stack -- parentSpanId is reported data, not verified
   // structure.
   it('survives a two-span cycle while search is active', () => {
     const spans = [
@@ -79,7 +79,7 @@ describe('computeSearchCollapsedParents with parent cycles', () => {
       spanNode('old-biff', 'young-biff', 0),
       spanNode('young-biff', 'old-biff', 1),
     ]
-    const children = buildChildrenBySpanID(spans)
+    const children = buildChildrenBySpanId(spans)
     // Only the root matches; both cycle members are irrelevant, have kids
     // (each other), and must be collapsed rather than looped over.
     const collapsed = computeSearchCollapsedParents(
@@ -97,7 +97,7 @@ describe('computeSearchCollapsedParents with parent cycles', () => {
       spanNode('loop-b', 'loop-a', 1),
       spanNode('treasure', 'loop-b', 2),
     ]
-    const children = buildChildrenBySpanID(spans)
+    const children = buildChildrenBySpanId(spans)
     // loop-a matches and treasure (its transitive descendant through the
     // cycle) is relevant, so loop-a must NOT be collapsed: the walk has to
     // reach through the cycle exactly once, not refuse to enter it.
@@ -117,7 +117,7 @@ describe('computeSearchCollapsedParents on deep acyclic traces', () => {
     const spans: SpanNode[] = Array.from({ length: depthCount }, (_, index) =>
       spanNode(`span-${index}`, index === 0 ? null : `span-${index - 1}`, index)
     )
-    const children = buildChildrenBySpanID(spans)
+    const children = buildChildrenBySpanId(spans)
 
     const collapsedNoDescendant = computeSearchCollapsedParents(
       spans,
@@ -140,19 +140,19 @@ describe('computeSearchCollapsedParents on deep acyclic traces', () => {
 })
 
 describe('buildStructuralMaps', () => {
-  it('matches parentSpanID maps on a healthy tree', () => {
+  it('matches parentSpanId maps on a healthy tree', () => {
     const spans = [
       spanNode('root', null, 0),
       spanNode('child', 'root', 1),
       spanNode('grandchild', 'child', 2),
       spanNode('child2', 'root', 1),
     ]
-    const { parentBySpanID, childrenBySpanID } = buildStructuralMaps(spans)
-    expect(parentBySpanID.get('root')).toBeNull()
-    expect(parentBySpanID.get('child')).toBe('root')
-    expect(parentBySpanID.get('grandchild')).toBe('child')
-    expect(parentBySpanID.get('child2')).toBe('root')
-    expect(childrenBySpanID.get('root')).toEqual(['child', 'child2'])
+    const { parentBySpanId, childrenBySpanId } = buildStructuralMaps(spans)
+    expect(parentBySpanId.get('root')).toBeNull()
+    expect(parentBySpanId.get('child')).toBe('root')
+    expect(parentBySpanId.get('grandchild')).toBe('child')
+    expect(parentBySpanId.get('child2')).toBe('root')
+    expect(childrenBySpanId.get('root')).toEqual(['child', 'child2'])
   })
 
   it('treats a promoted orphan at depth 0 as a root, not a child of a ghost', () => {
@@ -161,14 +161,14 @@ describe('buildStructuralMaps', () => {
       spanNode('orphan', 'not-in-response', 0),
       spanNode('orphan-kid', 'orphan', 1),
     ]
-    const { parentBySpanID, childrenBySpanID } = buildStructuralMaps(spans)
-    expect(parentBySpanID.get('orphan')).toBeNull()
-    expect(parentBySpanID.get('orphan-kid')).toBe('orphan')
-    expect(childrenBySpanID.has('not-in-response')).toBe(false)
+    const { parentBySpanId, childrenBySpanId } = buildStructuralMaps(spans)
+    expect(parentBySpanId.get('orphan')).toBeNull()
+    expect(parentBySpanId.get('orphan-kid')).toBe('orphan')
+    expect(childrenBySpanId.has('not-in-response')).toBe(false)
   })
 
   it('a salvaged cycle entry is a root and never its own descendant', () => {
-    // parentSpanID says old-biff and young-biff are each other's parent.
+    // parentSpanId says old-biff and young-biff are each other's parent.
     // The rendered tree says old-biff is the entry at depth 0. Structure wins:
     // collapse-all must leave old-biff visible, and young-biff must have no
     // collapsible children at all.
@@ -176,11 +176,11 @@ describe('buildStructuralMaps', () => {
       spanNode('old-biff', 'young-biff', 0),
       spanNode('young-biff', 'old-biff', 1),
     ]
-    const { parentBySpanID, childrenBySpanID } = buildStructuralMaps(spans)
-    expect(parentBySpanID.get('old-biff')).toBeNull()
-    expect(parentBySpanID.get('young-biff')).toBe('old-biff')
-    expect(childrenBySpanID.get('old-biff')).toEqual(['young-biff'])
-    expect(childrenBySpanID.has('young-biff')).toBe(false)
+    const { parentBySpanId, childrenBySpanId } = buildStructuralMaps(spans)
+    expect(parentBySpanId.get('old-biff')).toBeNull()
+    expect(parentBySpanId.get('young-biff')).toBe('old-biff')
+    expect(childrenBySpanId.get('old-biff')).toEqual(['young-biff'])
+    expect(childrenBySpanId.has('young-biff')).toBe(false)
   })
 
   it('a second tree after a deep one does not inherit stale stack entries', () => {
@@ -190,9 +190,9 @@ describe('buildStructuralMaps', () => {
       spanNode('root-b', null, 0),
       spanNode('b-kid', 'root-b', 1),
     ]
-    const { parentBySpanID } = buildStructuralMaps(spans)
-    expect(parentBySpanID.get('root-b')).toBeNull()
-    expect(parentBySpanID.get('b-kid')).toBe('root-b')
+    const { parentBySpanId } = buildStructuralMaps(spans)
+    expect(parentBySpanId.get('root-b')).toBeNull()
+    expect(parentBySpanId.get('b-kid')).toBe('root-b')
   })
 })
 
@@ -221,13 +221,13 @@ describe('spanSubtree', () => {
     ]
     const subtree = spanSubtree(spans, 'branch')
     expect(subtree).not.toBeNull()
-    expect(subtree?.root.spanData.spanID).toBe('branch')
-    expect(subtree?.ancestors.map(node => node.spanData.spanID)).toEqual([
+    expect(subtree?.root.spanData.spanId).toBe('branch')
+    expect(subtree?.ancestors.map(node => node.spanData.spanId)).toEqual([
       'root',
     ])
     expect(
       subtree?.spans.map(node => ({
-        id: node.spanData.spanID,
+        id: node.spanData.spanId,
         depth: node.depth,
       }))
     ).toEqual([

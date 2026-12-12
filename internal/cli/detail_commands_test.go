@@ -110,17 +110,17 @@ func TestDetailThroughProductionServer(t *testing.T) {
 			assert.Equal(t, string(want)+"\n", out)
 			var result map[string]any
 			require.NoError(t, json.Unmarshal([]byte(out), &result))
-			if result["traceID"] == nil {
+			if result["traceId"] == nil {
 				sawUncorrelated = true
-				assert.Nil(t, result["spanID"])
+				assert.Nil(t, result["spanId"])
 			} else {
 				sawCorrelated = true
-				assert.Equal(t, "0000000000000000000000000000002a", result["traceID"])
-				assert.Equal(t, "000000000000002b", result["spanID"])
+				assert.Equal(t, "0000000000000000000000000000002a", result["traceId"])
+				assert.Equal(t, "000000000000002b", result["spanId"])
 			}
 			out, err = runCLI(t, "log", ref, "--endpoint", endpoint)
 			require.NoError(t, err)
-			for _, text := range []string{"LOG\n", "BODY\n", "LOG ATTRIBUTES", "RESOURCE ATTRIBUTES", "SCOPE ATTRIBUTES", "resource-schema", "scope-schema", "logger", "v1", "18446744073709551615", "9223372036854775807", "-9223372036854775808", "8000000000000000", strings.Repeat("body", 200)} {
+			for _, text := range []string{"LOG\n", "BODY\n", "LOG ATTRIBUTES", "RESOURCE ATTRIBUTES", "SCOPE ATTRIBUTES", "traceId", "spanId", "schemaUrl", "resource-schema", "scope-schema", "logger", "v1", "18446744073709551615", "9223372036854775807", "-9223372036854775808", "8000000000000000", strings.Repeat("body", 200)} {
 				assert.Contains(t, out, text)
 			}
 			assert.NotContains(t, out, "\x1b")
@@ -224,7 +224,7 @@ func TestDetailThroughProductionServer(t *testing.T) {
 				require.NotEmpty(t, catalogue.Series)
 				table, err := runCLI(t, "metric", ref, "--endpoint", endpoint)
 				require.NoError(t, err)
-				for _, text := range []string{"METRIC\n", "METADATA\n", "metric-resource-schema", "metric-scope-schema", "SCOPE ATTRIBUTES", "9223372036854775807", "SERIES (", "seriesRef", "computed"} {
+				for _, text := range []string{"METRIC\n", "METADATA\n", "schemaUrl", "metric-resource-schema", "metric-scope-schema", "SCOPE ATTRIBUTES", "9223372036854775807", "SERIES (", "seriesRef", "computed"} {
 					assert.Contains(t, table, text)
 				}
 				for _, series := range catalogue.Series {
@@ -542,7 +542,12 @@ func TestDetailThroughProductionServer(t *testing.T) {
 					body["VALUE"] = body["value"]
 					delete(body, "value")
 				},
-				"missing traceID":           func(d map[string]any) { delete(d, "traceID") },
+				"missing traceId": func(d map[string]any) { delete(d, "traceId") },
+				"legacy traceID":  func(d map[string]any) { d["traceID"] = d["traceId"]; delete(d, "traceId") },
+				"legacy resourceSchemaURL": func(d map[string]any) {
+					d["resourceSchemaURL"] = d["resourceSchemaUrl"]
+					delete(d, "resourceSchemaUrl")
+				},
 				"null body":                 func(d map[string]any) { d["body"] = nil },
 				"empty body object":         func(d map[string]any) { d["body"] = map[string]any{} },
 				"wrong nested typed value":  func(d map[string]any) { d["body"] = map[string]any{"kind": "array", "value": []any{nil}} },

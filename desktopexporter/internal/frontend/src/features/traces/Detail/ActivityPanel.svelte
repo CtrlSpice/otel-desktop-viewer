@@ -42,17 +42,17 @@
       )
     )
       return
-    const [traceID, spanID] = spanKey.split('/')
-    if (!traceID || !spanID) return
+    const [traceId, spanId] = spanKey.split('/')
+    if (!traceId || !spanId) return
     void provenanceRead.load(
-      signal => telemetryAPI.getSpanLogs(traceID, spanID, signal),
+      signal => telemetryAPI.getSpanLogs(traceId, spanId, signal),
       records => {
         const entries = new Map<
           string,
           NonNullable<ReturnType<typeof toolLogProvenance>>
         >()
         for (const record of records) {
-          if (record.traceID !== traceID || record.spanID !== spanID) continue
+          if (record.traceId !== traceId || record.spanId !== spanId) continue
           const provenance = toolLogProvenance(record)
           if (provenance)
             entries.set(record.logRef, {

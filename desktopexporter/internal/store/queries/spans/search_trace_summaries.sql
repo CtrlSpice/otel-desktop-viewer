@@ -55,7 +55,7 @@
 			) order by other, span_count desc, key)){{end}} as parts
 			from service_parts group by trace_id
 		)
-		{{if arrow}}select trace_id_wire(sub.trace_id) as traceID,
+		{{if arrow}}select trace_id_wire(sub.trace_id) as traceId,
 			sub.has_root_span as hasRootSpan,
 			case when sub.has_root_span then struct_pack(
 				serviceName := coalesce(sub.service_name, ''), name := sub.root_name
@@ -67,7 +67,7 @@
 		from selected_summaries sub{{.MatchJoin}}
 		order by {{.Order}}{{else -}}
 		select cast(coalesce(to_json(list(json_object(
-			'traceID',      replace(sub.trace_id::varchar, '-', ''),
+			'traceId',      replace(sub.trace_id::varchar, '-', ''),
 			'hasRootSpan',  sub.has_root_span,
 			'rootSpan',     case when sub.has_root_span then json_object(
 				'serviceName', sub.service_name,

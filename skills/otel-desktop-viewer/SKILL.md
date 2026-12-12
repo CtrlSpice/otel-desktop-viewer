@@ -15,7 +15,7 @@ Run `otel-desktop-viewer --help` for commands and `otel-desktop-viewer <command>
 | Looking for | List | Inspect |
 | --- | --- | --- |
 | Rates, totals, averages, quantiles | `metrics` | `metric <name> --view` (or `--where`, `--by`, `--aggregate`) |
-| Slow or failing requests, trace IDs | `traces` | `trace <traceID>`, `span <spanID>` |
+| Slow or failing requests, trace IDs | `traces` | `trace <traceId>`, `span <spanId>` |
 | Log messages or severities | `logs` | `log <logRef>` |
 | Custom joins or cross-signal math | `query` | `query 'describe <table>'` |
 

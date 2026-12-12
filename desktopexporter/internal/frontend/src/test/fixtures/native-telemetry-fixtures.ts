@@ -238,7 +238,7 @@ function logSummary(r: RecordFixture) {
     bodyPreview: r.bodyPreview ?? '',
     bodyType: r.bodyType ?? r.body?.kind ?? 'string',
   }
-  if (r.spanID !== undefined) Object.assign(result, { spanID: r.spanID })
+  if (r.spanId !== undefined) Object.assign(result, { spanId: r.spanId })
   if (r.columnValues)
     Object.assign(result, {
       columnValues: r.columnValues.map((c: RecordFixture) => ({
@@ -256,14 +256,20 @@ function log(r: RecordFixture) {
   return {
     ...logSummary(r),
     observedTimestamp: BigInt(r.observedTimestamp ?? 0),
-    traceID: r.traceID ?? null,
-    spanID: r.spanID ?? null,
+    traceId: r.traceId ?? null,
+    spanId: r.spanId ?? null,
     body: value(r.body),
     flags: r.flags ?? 0,
     droppedAttributesCount: r.droppedAttributesCount ?? 0,
     attributes: attrs(r.attributes),
-    resource: resource({ ...r.resource, schemaUrl: r.resourceSchemaURL }),
-    scope: scope({ ...r.scope, schemaUrl: r.scopeSchemaURL }),
+    resource: resource({
+      ...r.resource,
+      schemaUrl: r.resource?.schemaUrl ?? r.resourceSchemaUrl,
+    }),
+    scope: scope({
+      ...r.scope,
+      schemaUrl: r.scope?.schemaUrl ?? r.scopeSchemaUrl,
+    }),
   }
 }
 
@@ -424,7 +430,7 @@ export function telemetryDataset(method: string, result: any): Table {
     case 'searchTraceSummaries':
       rows = result.map((r: RecordFixture) => {
         const row = {
-          traceID: r.traceID,
+          traceId: r.traceId,
           hasRootSpan: r.hasRootSpan ?? Boolean(r.rootSpan),
           rootSpan: r.rootSpan ?? null,
           startTime: BigInt(r.startTime ?? 0),
@@ -600,7 +606,7 @@ function trace(data: TraceFixture) {
   const resourceEntries = Object.entries(data.resources)
   const scopeEntries = Object.entries(data.scopes)
   return {
-    traceID: data.traceID,
+    traceId: data.traceId,
     traceStart: BigInt(data.traceStart),
     unplacedSpanCount: BigInt(data.unplacedSpanCount),
     availableColumns: traceColumnCatalogue(data),

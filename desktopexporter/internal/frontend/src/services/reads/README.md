@@ -99,9 +99,9 @@ replacement B is pending or has failed. Cancel A's pagination in B's `accept`
 callback, or when A is removed.
 
 Use a `ReadMap` for multiple reads whose lifetimes follow different records.
-For example, `logs.for(traceID)` returns the existing read for that trace's
+For example, `logs.for(traceId)` returns the existing read for that trace's
 logs or creates one. When the trace is no longer displayed or requested, call
-`logs.delete(traceID)` to dispose its read. `map.clear()` disposes all entries;
+`logs.delete(traceId)` to dispose its read. `map.clear()` disposes all entries, and
 `map.dispose()` also prevents later loads through the map. `map.requestKey`
 combines its entries' attempt IDs for a loading notice shared by those reads.
 

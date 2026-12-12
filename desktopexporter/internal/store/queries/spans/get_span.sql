@@ -18,10 +18,10 @@
 	where exists (select 1 from target t where t.trace_id = l.trace_id and t.span_id = l.span_id)
 )
 select cast(json_object(
-	'traceID', trace_id_wire(t.trace_id),
+	'traceId', trace_id_wire(t.trace_id),
 	'traceState', t.trace_state,
-	'spanID', span_id_wire(t.span_id),
-	'parentSpanID', span_id_wire(t.parent_span_id),
+	'spanId', span_id_wire(t.span_id),
+	'parentSpanId', span_id_wire(t.parent_span_id),
 	'flags', t.flags,
 	'name', t.name,
 	'kindCode', t.kind,
@@ -35,8 +35,8 @@ select cast(json_object(
 		'droppedAttributesCount', t.resource.dropped_attributes_count),
 	'scope', json_object('name', t.scope.name, 'version', t.scope.version,
 		'attributes', attribute_document(t.scope.attributes), 'droppedAttributesCount', t.scope.dropped_attributes_count),
-	'resourceSchemaURL', t.resource.schema_url,
-	'scopeSchemaURL', t.scope.schema_url,
+	'resourceSchemaUrl', t.resource.schema_url,
+	'scopeSchemaUrl', t.scope.schema_url,
 	'droppedAttributesCount', t.dropped_attributes_count,
 	'droppedEventsCount', t.dropped_events_count,
 	'droppedLinksCount', t.dropped_links_count,

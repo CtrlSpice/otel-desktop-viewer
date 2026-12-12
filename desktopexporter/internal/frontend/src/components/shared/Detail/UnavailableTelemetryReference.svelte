@@ -2,15 +2,15 @@
   import Identifier from '../Identifier.svelte'
 
   let {
-    traceID,
-    spanID,
+    traceId,
+    spanId,
     traceHref,
     spanHref,
     onopen,
     revealFields = false,
   }: {
-    traceID: string
-    spanID?: string | null
+    traceId: string
+    spanId?: string | null
     traceHref?: string
     spanHref?: string
     onopen?: (event: MouseEvent, selectSpan: boolean) => void
@@ -32,16 +32,16 @@
       <a
         class="inline-flex max-w-full hover:underline focus-visible:underline"
         href={traceHref}
-        aria-label={`Open trace ${traceID}`}
+        aria-label={`Open trace ${traceId}`}
         onclick={event => onopen?.(event, false)}
       >
-        <Identifier value={traceID} />
+        <Identifier value={traceId} />
       </a>
     {:else}<span class="sr-only">Trace ID</span>{' '}<Identifier
-        value={traceID}
+        value={traceId}
       />{/if}
   </span>
-  {#if spanID}
+  {#if spanId}
     <span
       class="min-w-0"
       data-field={revealFields ? 'spanId' : undefined}
@@ -51,13 +51,13 @@
         <a
           class="inline-flex max-w-full hover:underline focus-visible:underline"
           href={spanHref}
-          aria-label={`Open span ${spanID} in trace ${traceID}`}
+          aria-label={`Open span ${spanId} in trace ${traceId}`}
           onclick={event => onopen?.(event, true)}
         >
-          <Identifier value={spanID} />
+          <Identifier value={spanId} />
         </a>
       {:else}<span class="sr-only">Span ID</span>{' '}<Identifier
-          value={spanID}
+          value={spanId}
         />{/if}
     </span>
   {/if}

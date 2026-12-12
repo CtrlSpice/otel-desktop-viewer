@@ -13,7 +13,7 @@ import (
 )
 
 var traceSummaryFields = []string{
-	"traceID",
+	"traceId",
 	"hasRootSpan",
 	"rootSpan",
 	"startTime",
@@ -91,12 +91,12 @@ func newTracesCommand(client *http.Client, now func() time.Time) *cobra.Command 
 			}
 			if hasFilter && !jsonOutput {
 				matchColumn := slices.Index(fields, "matchedSpans")
-				traceColumn := slices.Index(fields, "traceID")
+				traceColumn := slices.Index(fields, "traceId")
 				for _, row := range result.Rows {
 					row[matchColumn] = matchedSpansForTable(row[traceColumn], row[matchColumn])
 				}
 				fields = slices.Clone(fields)
-				fields[matchColumn] = "matchedSpans (row traceID omitted)"
+				fields[matchColumn] = "matchedSpans (row traceId omitted)"
 			}
 			if err := writeProjectedSearchResult(cmd.OutOrStdout(), result, fields, jsonOutput); err != nil {
 				return err
@@ -123,11 +123,11 @@ func matchedSpansForTable(owner, value any) any {
 	display := slices.Clone(matches)
 	for i, item := range matches {
 		match, ok := item.(map[string]any)
-		if !ok || match["traceID"] != traceID {
+		if !ok || match["traceId"] != traceID {
 			continue
 		}
 		entry := maps.Clone(match)
-		delete(entry, "traceID")
+		delete(entry, "traceId")
 		display[i] = entry
 	}
 	return display

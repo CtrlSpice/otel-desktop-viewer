@@ -15,8 +15,8 @@ export type EvalGrade = {
   readonly passed: boolean | null
   readonly score: number | null
   readonly explanation: string | null
-  readonly traceID: string | null
-  readonly spanID: string | null
+  readonly traceId: string | null
+  readonly spanId: string | null
   readonly observedTimestamp: bigint | null
   readonly extras: AttributeValue | null
 }
@@ -47,8 +47,8 @@ export type EvalStep = {
   readonly totalTokens: bigint | null
   readonly cost: number | null
   readonly costCurrency: string | null
-  readonly traceID: string | null
-  readonly spanID: string | null
+  readonly traceId: string | null
+  readonly spanId: string | null
   readonly extras: AttributeValue | null
   readonly payloadsLoaded?: boolean
 }
@@ -74,8 +74,8 @@ export type EvalResult = {
   readonly totalTokens: bigint | null
   readonly cost: number | null
   readonly costCurrency: string | null
-  readonly traceID: string | null
-  readonly spanID: string | null
+  readonly traceId: string | null
+  readonly spanId: string | null
   readonly extras: AttributeValue | null
   readonly toolCallCount: number
   readonly hasToolError: boolean
@@ -248,8 +248,8 @@ export type EvalDatasetCaseOutcomes = {
 }
 
 export type EvalRunDetail = EvalRunSummary & {
-  readonly traceID: string | null
-  readonly spanID: string | null
+  readonly traceId: string | null
+  readonly spanId: string | null
   readonly config: AttributeValue | null
   readonly metadata: AttributeValue | null
   readonly graders: readonly string[]
@@ -274,8 +274,8 @@ export type EvalCaseRunInfo = {
   readonly endTime: bigint | null
   readonly duration: bigint | null
   readonly costCurrency: string | null
-  readonly traceID: string | null
-  readonly spanID: string | null
+  readonly traceId: string | null
+  readonly spanId: string | null
   readonly config: AttributeValue | null
   readonly metadata: AttributeValue | null
   readonly caseFound: boolean
@@ -354,8 +354,8 @@ export type EvalToolErrorFacet = {
   readonly caseCount: number
   readonly runCount: number
   readonly tracedStepCount: number
-  readonly sampleTraceID: string | null
-  readonly sampleSpanID: string | null
+  readonly sampleTraceId: string | null
+  readonly sampleSpanId: string | null
 }
 
 export type EvalErrorPatternFacet = {
@@ -368,8 +368,8 @@ export type EvalErrorPatternFacet = {
   readonly caseCount: number
   readonly runCount: number
   readonly tracedStepCount: number
-  readonly sampleTraceID: string | null
-  readonly sampleSpanID: string | null
+  readonly sampleTraceId: string | null
+  readonly sampleSpanId: string | null
 }
 
 export type EvalStepErrorMatch = {
@@ -383,8 +383,8 @@ export type EvalStepErrorMatch = {
   readonly hitCount: number
   readonly firstStepID: string
   readonly firstStepOrder: number
-  readonly firstTraceID: string | null
-  readonly firstSpanID: string | null
+  readonly firstTraceId: string | null
+  readonly firstSpanId: string | null
 }
 
 export type EvalStepErrorFacets = {

@@ -155,7 +155,7 @@ func TestCatalogueProductionBoundariesRollbackRetryAndReopen(t *testing.T) {
 			return err
 		}
 		var ordered []struct {
-			TraceID string `json:"traceID"`
+			TraceID string `json:"traceId"`
 		}
 		if err := json.Unmarshal(raw, &ordered); err != nil {
 			return err
@@ -887,9 +887,9 @@ func TestCatalogueRootGrainReachabilityAndPartialRetention(t *testing.T) {
 		})
 		require.NoError(t, err)
 		var summaries []struct {
-			TraceID      string `json:"traceID"`
+			TraceID      string `json:"traceId"`
 			MatchedSpans []struct {
-				SpanID string `json:"spanID"`
+				SpanID string `json:"spanId"`
 			} `json:"matchedSpans"`
 		}
 		require.NoError(t, json.Unmarshal(raw, &summaries))
@@ -908,7 +908,7 @@ func TestCatalogueRootGrainReachabilityAndPartialRetention(t *testing.T) {
 			var doc struct {
 				Spans []struct {
 					SpanData struct {
-						SpanID string `json:"spanID"`
+						SpanID string `json:"spanId"`
 					} `json:"spanData"`
 					Matched bool `json:"matched"`
 				} `json:"spans"`

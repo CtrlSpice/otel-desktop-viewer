@@ -11,7 +11,7 @@ export type AttributeMatchOptions = {
 }
 export type AttributeRecordMatch = {
   itemRef: string
-  spanIDs: string[]
+  spanIds: string[]
   count: number
 }
 

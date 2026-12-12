@@ -203,7 +203,7 @@ func TestSearchLogPageSortsSeverityNumerically(t *testing.T) {
 type traceLogSummaryJSON struct {
 	LogRef         string  `json:"logRef"`
 	Timestamp      string  `json:"timestamp"`
-	SpanID         *string `json:"spanID"`
+	SpanID         *string `json:"spanId"`
 	SeverityText   string  `json:"severityText"`
 	SeverityNumber int32   `json:"severityNumber"`
 	ServiceName    string  `json:"serviceName"`
@@ -315,12 +315,12 @@ func TestGetTraceLogSummariesPreservesTraceScopedRowsAndOrder(t *testing.T) {
 	require.NoError(t, json.Unmarshal(raw, &shape))
 	for _, entry := range shape {
 		require.Len(t, entry, 8)
-		for _, key := range []string{"logRef", "timestamp", "spanID", "severityText", "severityNumber", "serviceName", "eventName", "bodyPreview"} {
+		for _, key := range []string{"logRef", "timestamp", "spanId", "severityText", "severityNumber", "serviceName", "eventName", "bodyPreview"} {
 			require.Contains(t, entry, key)
 		}
 		require.NotContains(t, entry, "body")
 		require.NotContains(t, entry, "attributes")
-		require.NotContains(t, entry, "traceID")
+		require.NotContains(t, entry, "traceId")
 	}
 
 	empty, err := storetest.Read(s, func(db *sql.DB) (json.RawMessage, error) {
@@ -422,8 +422,8 @@ func TestLogScalarMembershipExecution(t *testing.T) {
 	}{
 		{"text IN", &search.FieldDefinition{Name: "severityText", SearchScope: "field"}, "IN", `["ERROR"]`, 1},
 		{"native integer NOT IN", &search.FieldDefinition{Name: "severityNumber", SearchScope: "field"}, "NOT IN", `["17"]`, 2},
-		{"wire ID IN", &search.FieldDefinition{Name: "traceID", SearchScope: "field"}, "IN", `["00000000-0000-0000-0000-000000000099"]`, 3},
-		{"malformed wire ID", &search.FieldDefinition{Name: "traceID", SearchScope: "field"}, "IN", `["not-a-trace"]`, 0},
+		{"wire ID IN", &search.FieldDefinition{Name: "traceId", SearchScope: "field"}, "IN", `["00000000-0000-0000-0000-000000000099"]`, 3},
+		{"malformed wire ID", &search.FieldDefinition{Name: "traceId", SearchScope: "field"}, "IN", `["not-a-trace"]`, 0},
 		{"hostile text remains data", &search.FieldDefinition{Name: "severityText", SearchScope: "field"}, "IN", `["ERROR') OR TRUE --"]`, 0},
 		{"string kind", &search.FieldDefinition{Name: "same.key", SearchScope: "attribute", AttributeScope: "log", Type: "string"}, "IN", `["42"]`, 1},
 		{"integer kind remains text-bound", &search.FieldDefinition{Name: "same.key", SearchScope: "attribute", AttributeScope: "log", Type: "int64"}, "IN", `["42"]`, 1},
@@ -439,6 +439,13 @@ func TestLogScalarMembershipExecution(t *testing.T) {
 		Name: "received.array", SearchScope: "attribute", AttributeScope: "log", Type: "array",
 	}, "IN", `["value"]`)
 	assert.ErrorIs(t, err, search.ErrInvalidQuery)
+
+	for _, legacyName := range []string{"traceID", "spanID", "trace_id", "span_id"} {
+		_, err := searchCount(&search.FieldDefinition{
+			Name: legacyName, SearchScope: "field",
+		}, "=", "0000000000000001")
+		assert.ErrorIs(t, err, logs.ErrInvalidLogQuery, "legacy field %q", legacyName)
+	}
 }
 
 func TestNativeArrayAndBodyPredicates(t *testing.T) {

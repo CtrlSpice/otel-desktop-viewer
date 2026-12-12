@@ -209,13 +209,13 @@ describe('operator positions', () => {
   it('keeps offering fields while the name may still be extended', () => {
     // Cursor still touching the word: the user may be typing something
     // longer, so field names remain the useful suggestion.
-    expect(labels('name')).toContain('traceID')
+    expect(labels('name')).toContain('traceId')
   })
 
   it('does not mistake a non-field word for a field name', () => {
     // Both of these end in a space after a word, which is the shape the
     // operator branch keys on -- neither is a field.
-    expect(labels('notafield ')).toContain('traceID')
+    expect(labels('notafield ')).toContain('traceId')
     expect(labels('name = x AND ')).toContain('statusCode')
   })
 
@@ -323,16 +323,16 @@ describe('id shapes', () => {
     const r = complete('69b92b2b89e59215')
     expect(r).not.toBeNull()
     expect(r!.options.map(o => o.label)).toEqual([
-      'spanID = 69b92b2b89e59215',
-      'link.spanID = 69b92b2b89e59215',
+      'spanId = 69b92b2b89e59215',
+      'link.spanId = 69b92b2b89e59215',
     ])
   })
 
   it('offers trace fields for 32-char hex', () => {
     const r = complete('474ba3f3d156b778e927b2811aede70a')
     expect(r!.options.map(o => o.label)).toEqual([
-      'traceID = 474ba3f3d156b778e927b2811aede70a',
-      'link.traceID = 474ba3f3d156b778e927b2811aede70a',
+      'traceId = 474ba3f3d156b778e927b2811aede70a',
+      'link.traceId = 474ba3f3d156b778e927b2811aede70a',
     ])
   })
 })

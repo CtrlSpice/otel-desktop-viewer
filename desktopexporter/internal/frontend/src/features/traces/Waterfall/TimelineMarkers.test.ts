@@ -29,7 +29,7 @@ function mixedMarker(): TimelineMarker {
         timestamp: 51n,
         log: {
           logRef: 'log-1',
-          spanID: 'span-1',
+          spanId: 'span-1',
           timestamp: 51n,
           severityText: 'ERROR',
           severityNumber: 17,

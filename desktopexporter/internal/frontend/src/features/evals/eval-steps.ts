@@ -66,23 +66,23 @@ export type EvalStepBodyText = {
 }
 
 export type EvalTraceRef = {
-  readonly traceID: string
-  readonly spanID: string | null
+  readonly traceId: string
+  readonly spanId: string | null
 }
 
 export type EvalTraceRecord = {
-  readonly traceID: string | null
-  readonly spanID?: string | null
+  readonly traceId: string | null
+  readonly spanId?: string | null
 }
 
 export function atomicTraceRef(
   record: EvalTraceRecord | null | undefined
 ): EvalTraceRef | null {
-  const traceID = record?.traceID?.trim()
-  if (!traceID) return null
+  const traceId = record?.traceId?.trim()
+  if (!traceId) return null
   return {
-    traceID,
-    spanID: record?.spanID?.trim() || null,
+    traceId,
+    spanId: record?.spanId?.trim() || null,
   }
 }
 

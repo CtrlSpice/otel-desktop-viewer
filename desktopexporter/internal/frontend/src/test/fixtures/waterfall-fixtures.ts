@@ -9,10 +9,10 @@ export function spanNode(
     depth,
     matched: true,
     spanData: {
-      spanID: id,
+      spanId: id,
       flags: 0,
-      parentSpanID: parentID,
-      traceID: 'trace-1',
+      parentSpanId: parentID,
+      traceId: 'trace-1',
       name: id,
       kindCode: 1,
       startTime: BigInt(depth) * 1_000_000n,

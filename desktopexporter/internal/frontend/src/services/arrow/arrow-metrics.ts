@@ -139,8 +139,8 @@ function exemplar(frame: ArrowFrame, row: number): Exemplar {
   return extendView(
     columnView(frame, row, {
       timestamp: integer,
-      traceID: nullableText,
-      spanID: nullableText,
+      traceId: nullableText,
+      spanId: nullableText,
       filteredAttributes: attributes,
     }),
     numberValue(frame, row)

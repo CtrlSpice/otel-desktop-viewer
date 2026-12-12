@@ -12,7 +12,7 @@
     onSelect,
   }: {
     ancestors: SpanNode[]
-    onSelect: (spanID: string | null) => void
+    onSelect: (spanId: string | null) => void
   } = $props()
 
   const popoverID = createPopoverID('subtree-ancestors')
@@ -53,7 +53,7 @@
 
   function selectAncestor(node: SpanNode) {
     popoverEl?.hidePopover()
-    onSelect(node.depth === 0 ? null : node.spanData.spanID)
+    onSelect(node.depth === 0 ? null : node.spanData.spanId)
   }
 </script>
 
@@ -133,7 +133,7 @@
         role="group"
         aria-label="Hidden ancestors"
       >
-        {#each hidden as node (node.spanData.spanID)}
+        {#each hidden as node (node.spanData.spanId)}
           <button
             type="button"
             class="item-state item-state--menu subtree-breadcrumb__menu-item"
@@ -145,7 +145,7 @@
         {/each}
       </div>
     {/if}
-    {#each trailing as node (node.spanData.spanID)}
+    {#each trailing as node (node.spanData.spanId)}
       {@render caret()}
       <button
         type="button"

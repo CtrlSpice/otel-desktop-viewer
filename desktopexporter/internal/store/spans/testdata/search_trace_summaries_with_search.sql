@@ -36,8 +36,8 @@ with search_attr_paths_0 as materialized (select id, owner, kind from search_pat
 		),
 		matched_span_lists as (
 			select trace_id as matched_trace_id, list(json_object(
-				'traceID', replace(trace_id::varchar, '-', ''),
-				'spanID', span_id_wire(span_id)
+				'traceId', replace(trace_id::varchar, '-', ''),
+				'spanId', span_id_wire(span_id)
 			) order by start_time, span_id) as matched_spans
 			from query_matches
 			group by trace_id
@@ -68,7 +68,7 @@ with search_attr_paths_0 as materialized (select id, owner, kind from search_pat
 			from service_parts group by trace_id
 		)
 		select cast(coalesce(to_json(list(json_object(
-			'traceID',      replace(sub.trace_id::varchar, '-', ''),
+			'traceId',      replace(sub.trace_id::varchar, '-', ''),
 			'hasRootSpan',  sub.has_root_span,
 			'rootSpan',     case when sub.has_root_span then json_object(
 				'serviceName', sub.service_name,
