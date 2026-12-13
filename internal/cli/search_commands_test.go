@@ -1242,3 +1242,50 @@ func TestEmptyWindowLogObservedTimestampBoundsThroughProductionServer(t *testing
 		assert.Equal(t, "Hint: no matching records in requested window. Stored "+tc.wantSpan+". Try --all-time or adjust --start or --end.\n", errOut)
 	}
 }
+
+func TestLogsAggregateFlagsAndOutput(t *testing.T) {
+	t.Run("ValidationOffline", func(t *testing.T) {
+		_, _, err := execCLI(t, cliOptions{}, "logs", "--step", "0s", "--all-time")
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "--step must be a positive duration")
+
+		_, _, err = execCLI(t, cliOptions{}, "logs", "--by", "a,b,c,d,e,f", "--all-time")
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "at most 5")
+	})
+
+	t.Run("GroupedAndStepped", func(t *testing.T) {
+		var gotMethod string
+		var gotParams map[string]any
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var req struct {
+				Method string         `json:"method"`
+				Params map[string]any `json:"params"`
+			}
+			require.NoError(t, json.NewDecoder(r.Body).Decode(&req))
+			gotMethod = req.Method
+			gotParams = req.Params
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":1,"result":{"total":42,"groupBy":["service","severity"],"stepNs":"300000000000","truncated":false,"groups":[{"bucketStart":"900000000000","values":{"service":"checkout","severity":"ERROR"},"count":30},{"bucketStart":"1200000000000","values":{"service":"checkout","severity":"WARN"},"count":12}]}}`))
+		}))
+		defer server.Close()
+
+		out, errOut, err := execCLI(t, cliOptions{}, "logs", "--endpoint", server.URL, "--all-time", "--service", "checkout", "--by", "service,severity", "--step", "5m")
+		require.NoError(t, err)
+		assert.Empty(t, errOut)
+		assert.Equal(t, "aggregateLogs", gotMethod)
+		assert.Equal(t, "300000000000", gotParams["stepNs"])
+		assert.Contains(t, out, "bucketStart")
+		assert.Contains(t, out, "service")
+		assert.Contains(t, out, "severity")
+		assert.Contains(t, out, "count")
+		assert.Contains(t, out, "checkout")
+		assert.Contains(t, out, "30")
+		assert.Contains(t, out, "Total: 42")
+
+		jsonOut, _, err := execCLI(t, cliOptions{}, "logs", "--endpoint", server.URL, "--all-time", "--count", "--json")
+		require.NoError(t, err)
+		assert.True(t, json.Valid([]byte(jsonOut)))
+		assert.Contains(t, jsonOut, `"total":42`)
+	})
+}

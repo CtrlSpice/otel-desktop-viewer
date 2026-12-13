@@ -188,7 +188,7 @@ func newRootCommandWithDefaults(
 		newLogsCommand(client, now),
 		newLogCommand(client),
 		newMetricsCommand(client, now),
-		newMetricCommand(client),
+		newMetricCommand(client, now),
 		newSettingsCommand(client),
 		newSkillsCommand(),
 		newStatsCommand(client),

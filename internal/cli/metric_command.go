@@ -11,6 +11,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/spf13/cobra"
 )
@@ -130,17 +131,20 @@ func parseMetricQuantiles(raw string) ([]float64, error) {
 	return quantiles, nil
 }
 
-func newMetricCommand(client *http.Client) *cobra.Command {
-	var endpoint, seriesRef, service, start, end, quantilesRaw, byRaw string
+func newMetricCommand(client *http.Client, now func() time.Time) *cobra.Command {
+	var endpoint, seriesRef, service, start, end, anchor, quantilesRaw, byRaw string
 	var whereRaw []string
 	var view, aggregate, allTime, jsonOutput bool
 	var buckets int64
+	var since, step time.Duration
 	cmd := &cobra.Command{
 		Use:   "metric <metric-ref-or-name>",
 		Short: "📈 Inspect one Metric, its series datapoints, or computed views",
 		Long: "📈 Inspect a Metric descriptor and series catalogue by metricRef or metric name. " +
-			"Pass --series for datapoints, or --view, --aggregate, --where, or --by for computed rates, increases, and quantiles, bounded by --start, --end, or --all-time.",
+			"Pass --series for datapoints, or --view, --aggregate, --where, --by, or --step for computed rates, increases, quantiles, and peaks, bounded by --since/--anchor, --start/--end, or --all-time. " +
+			"In view modes, naming a metric emitted by multiple services automatically aggregates across services.",
 		Example: "  otel-desktop-viewer metric http.server.duration --service checkout --view --quantiles 0.5,0.95,0.99\n" +
+			"  otel-desktop-viewer metric process.memory.usage --anchor latest --since 30m --step 5m\n" +
 			"  otel-desktop-viewer metric http.server.duration --where method=GET --by route --all-time\n" +
 			"  otel-desktop-viewer metric http.server.duration --aggregate --start 2026-10-02T08:00:00Z --end 2026-10-02T09:00:00Z\n" +
 			"  otel-desktop-viewer metric http.server.duration --series <series-ref> --json",
@@ -154,8 +158,26 @@ func newMetricCommand(client *http.Client) *cobra.Command {
 			if cmd.Flags().Changed("service") && strings.TrimSpace(service) == "" {
 				return fmt.Errorf("--service cannot be empty. Try: otel-desktop-viewer metric http.server.duration --service checkout --view")
 			}
-			if allTime && (cmd.Flags().Changed("start") || cmd.Flags().Changed("end")) {
-				return fmt.Errorf("--all-time cannot be combined with --start or --end. Try: otel-desktop-viewer metric http.server.duration --all-time")
+			anchorChanged := cmd.Flags().Changed("anchor")
+			sinceChanged := cmd.Flags().Changed("since")
+			stepChanged := cmd.Flags().Changed("step")
+			if allTime && (cmd.Flags().Changed("start") || cmd.Flags().Changed("end") || sinceChanged || anchorChanged) {
+				return fmt.Errorf("--all-time cannot be combined with --start, --end, --since, or --anchor. Try: otel-desktop-viewer metric %s --all-time", rawTarget)
+			}
+			if (sinceChanged || anchorChanged) && (cmd.Flags().Changed("start") || cmd.Flags().Changed("end")) {
+				return fmt.Errorf("--since and --anchor cannot be combined with --start or --end")
+			}
+			if anchorChanged && anchor != "now" && anchor != "latest" {
+				return fmt.Errorf("--anchor must be now or latest (got %q)", anchor)
+			}
+			if sinceChanged && since <= 0 {
+				return fmt.Errorf("--since must be a positive duration (e.g. --since 15m)")
+			}
+			if stepChanged && step <= 0 {
+				return fmt.Errorf("--step must be a positive duration (e.g. --step 1m)")
+			}
+			if stepChanged && cmd.Flags().Changed("buckets") {
+				return fmt.Errorf("--step cannot be combined with --buckets")
 			}
 			if buckets < 0 {
 				return fmt.Errorf("--buckets must be non-negative. Try: otel-desktop-viewer metric http.server.duration --view --buckets 10")
@@ -182,8 +204,8 @@ func newMetricCommand(client *http.Client) *cobra.Command {
 				return fmt.Errorf("--by cannot be combined with --series. Try: otel-desktop-viewer metric %s --by key --view", rawTarget)
 			}
 
-			hasTimeBound := cmd.Flags().Changed("start") || cmd.Flags().Changed("end") || allTime
-			hasViewOpt := cmd.Flags().Changed("quantiles") || cmd.Flags().Changed("buckets") || len(whereConditions) > 0 || len(groupByKeys) > 0
+			hasTimeBound := cmd.Flags().Changed("start") || cmd.Flags().Changed("end") || allTime || sinceChanged || anchorChanged
+			hasViewOpt := cmd.Flags().Changed("quantiles") || cmd.Flags().Changed("buckets") || stepChanged || len(whereConditions) > 0 || len(groupByKeys) > 0
 			if !view && !aggregate && (hasViewOpt || (hasTimeBound && seriesRef == "")) {
 				view = true
 			}
@@ -222,9 +244,94 @@ func newMetricCommand(client *http.Client) *cobra.Command {
 			}
 
 			resolvedEndpoint := resolveCommandEndpoint(cmd, endpoint)
-			ref, err := resolveMetricRef(cmd, client, resolvedEndpoint, rawTarget, strings.TrimSpace(service))
-			if err != nil {
-				return err
+			if sinceChanged || anchorChanged {
+				effSince := since
+				if !sinceChanged {
+					effSince = time.Hour
+				}
+				effAnchor := anchor
+				if effAnchor == "" {
+					effAnchor = "now"
+				}
+				window, err := resolveTelemetryWindowForCommand(cmd.Context(), client, resolvedEndpoint, telemetrySearchOptions{
+					Endpoint: resolvedEndpoint,
+					Since:    effSince,
+					Anchor:   effAnchor,
+					Limit:    25,
+				}, telemetryWindowFlags{
+					SinceChanged:  true,
+					AnchorChanged: anchorChanged,
+				}, now(), latestScopeMetrics)
+				if err != nil {
+					return err
+				}
+				if window.Query.StartTime != nil {
+					v, err := strconv.ParseUint(*window.Query.StartTime, 10, 64)
+					if err != nil {
+						return err
+					}
+					bounds["start"] = &v
+				}
+				if window.Query.EndTime != nil {
+					v, err := strconv.ParseUint(*window.Query.EndTime, 10, 64)
+					if err != nil {
+						return err
+					}
+					bounds["end"] = &v
+				}
+			}
+			if stepChanged {
+				if bounds["start"] == nil || bounds["end"] == nil {
+					return fmt.Errorf("--step requires a bounded window (--since/--anchor or --start and --end)")
+				}
+				spanNs := *bounds["end"] - *bounds["start"]
+				stepNs := uint64(step.Nanoseconds())
+				computed := int64(1)
+				if spanNs > 0 {
+					computed = int64((spanNs + stepNs - 1) / stepNs)
+				}
+				if computed < 1 {
+					computed = 1
+				}
+				if computed > 1000 {
+					computed = 1000
+				}
+				buckets = computed
+			}
+
+			var ref string
+			trimmedService := strings.TrimSpace(service)
+			if viewMode && trimmedService == "" && seriesRef == "" {
+				if parsedRef, refErr := normalizeDetailRef(rawTarget, "metric"); refErr == nil {
+					ref = parsedRef
+				} else {
+					rows, truncated, err := fetchMetricSummaryMatches(cmd, client, resolvedEndpoint, rawTarget, "")
+					if err != nil {
+						return err
+					}
+					if len(rows) == 0 {
+						return fmt.Errorf("metric %q not found. Run 'otel-desktop-viewer metrics --all-time' to list available metrics", rawTarget)
+					}
+					distinctServices := countDistinctMetricServices(rows)
+					if distinctServices > 1 || hasServiceGroupByKey(groupByKeys) {
+						return runCrossServiceMetricAggregate(cmd, client, resolvedEndpoint, rawTarget, whereConditions, groupByKeys, bounds, allTime, buckets, quantiles, jsonOutput)
+					}
+					if len(rows) == 1 {
+						refIdx := slices.Index(metricSummaryFields, "metricRef")
+						rawRef, _ := rows[0][refIdx].(string)
+						ref, err = normalizeDetailRef(rawRef, "metric")
+						if err != nil {
+							return err
+						}
+					} else {
+						return formatAmbiguousMetricsError(rawTarget, rows, truncated)
+					}
+				}
+			} else {
+				ref, err = resolveMetricRef(cmd, client, resolvedEndpoint, rawTarget, trimmedService)
+				if err != nil {
+					return err
+				}
 			}
 
 			var matchedSeriesRefs []string
@@ -318,6 +425,9 @@ func newMetricCommand(client *http.Client) *cobra.Command {
 	cmd.Flags().BoolVar(&aggregate, "aggregate", false, "Return only the cross-series aggregate view")
 	cmd.Flags().StringVar(&quantilesRaw, "quantiles", "", "Histogram quantiles between 0 and 1 (default 0.5,0.95,0.99 in view modes)")
 	cmd.Flags().Int64Var(&buckets, "buckets", 0, "Target chart bucket count (default 1 in view modes)")
+	cmd.Flags().DurationVar(&step, "step", 0, "Bucket width for time-series views (e.g. 1m, 5m); mutually exclusive with --buckets")
+	cmd.Flags().DurationVar(&since, "since", 0, "Relative lookback window (e.g. 15m, 1h)")
+	cmd.Flags().StringVar(&anchor, "anchor", "", "Time anchor for --since: now or latest")
 	cmd.Flags().StringVar(&start, "start", "", "Inclusive RFC3339 start time")
 	cmd.Flags().StringVar(&end, "end", "", "Inclusive RFC3339 end time")
 	cmd.Flags().BoolVar(&jsonOutput, "json", false, "Emit JSON")
@@ -726,45 +836,77 @@ func lookupQuantileValue(qMap map[string]any, q float64) any {
 	return nil
 }
 
-func resolveMetricRef(ctxCmd *cobra.Command, client *http.Client, endpoint, rawTarget, service string) (string, error) {
-	if ref, err := normalizeDetailRef(rawTarget, "metric"); err == nil {
-		return ref, nil
-	}
+func fetchMetricSummaryMatches(ctxCmd *cobra.Command, client *http.Client, endpoint, rawTarget, service string) ([][]any, bool, error) {
 	result, err := requestTelemetrySearch(ctxCmd.Context(), client, endpoint, "searchMetricSummaries", telemetrySearchQuery{
 		Service:         service,
 		ExtraConditions: []map[string]any{metricNameCondition(rawTarget)},
 		Limit:           25,
 	}, metricSummaryFields)
 	if err != nil {
+		return nil, false, err
+	}
+	return result.Rows, result.Truncated, nil
+}
+
+func countDistinctMetricServices(rows [][]any) int {
+	serviceIdx := slices.Index(metricSummaryFields, "serviceName")
+	seen := make(map[string]bool, len(rows))
+	for _, row := range rows {
+		svc, _ := row[serviceIdx].(string)
+		seen[svc] = true
+	}
+	return len(seen)
+}
+
+func hasServiceGroupByKey(keys []string) bool {
+	for _, k := range keys {
+		if k == "service" || k == "service.name" {
+			return true
+		}
+	}
+	return false
+}
+
+func formatAmbiguousMetricsError(rawTarget string, rows [][]any, truncated bool) error {
+	refIdx := slices.Index(metricSummaryFields, "metricRef")
+	serviceIdx := slices.Index(metricSummaryFields, "serviceName")
+	choices := make([]string, 0, len(rows))
+	for _, row := range rows {
+		ref, _ := row[refIdx].(string)
+		svc, _ := row[serviceIdx].(string)
+		if svc == "" {
+			choices = append(choices, ref)
+		} else {
+			choices = append(choices, fmt.Sprintf("%s=%s", svc, ref))
+		}
+	}
+	suffix := ""
+	if truncated {
+		suffix = ", ..."
+	}
+	return fmt.Errorf("metric %q matches multiple metrics (%s%s). Pass --service <name> or a specific metricRef", rawTarget, strings.Join(choices, ", "), suffix)
+}
+
+func resolveMetricRef(ctxCmd *cobra.Command, client *http.Client, endpoint, rawTarget, service string) (string, error) {
+	if ref, err := normalizeDetailRef(rawTarget, "metric"); err == nil {
+		return ref, nil
+	}
+	rows, truncated, err := fetchMetricSummaryMatches(ctxCmd, client, endpoint, rawTarget, service)
+	if err != nil {
 		return "", err
 	}
 	refIdx := slices.Index(metricSummaryFields, "metricRef")
-	serviceIdx := slices.Index(metricSummaryFields, "serviceName")
-	switch len(result.Rows) {
+	switch len(rows) {
 	case 0:
 		if service != "" {
 			return "", fmt.Errorf("metric %q not found for service %q. Run 'otel-desktop-viewer metrics --all-time' to list available metrics", rawTarget, service)
 		}
 		return "", fmt.Errorf("metric %q not found. Run 'otel-desktop-viewer metrics --all-time' to list available metrics", rawTarget)
 	case 1:
-		ref, _ := result.Rows[0][refIdx].(string)
+		ref, _ := rows[0][refIdx].(string)
 		return normalizeDetailRef(ref, "metric")
 	default:
-		choices := make([]string, 0, len(result.Rows))
-		for _, row := range result.Rows {
-			ref, _ := row[refIdx].(string)
-			svc, _ := row[serviceIdx].(string)
-			if svc == "" {
-				choices = append(choices, ref)
-			} else {
-				choices = append(choices, fmt.Sprintf("%s=%s", svc, ref))
-			}
-		}
-		suffix := ""
-		if result.Truncated {
-			suffix = ", ..."
-		}
-		return "", fmt.Errorf("metric %q matches multiple metrics (%s%s). Pass --service <name> or a specific metricRef", rawTarget, strings.Join(choices, ", "), suffix)
+		return "", formatAmbiguousMetricsError(rawTarget, rows, truncated)
 	}
 }
 
@@ -958,7 +1100,13 @@ func formatScalarBucketsSection(heading string, buckets []any) string {
 			rows = append(rows, detailFieldValues(entry, cols))
 		}
 	}
-	return heading + detailTable(cols, rows)
+	out := heading + detailTable(cols, rows)
+	if len(buckets) > 1 {
+		if peaks := formatScalarBucketPeaks(buckets); peaks != "" {
+			out += peaks
+		}
+	}
+	return out
 }
 
 func formatHistogramBucketsSection(heading string, buckets []any) string {
@@ -969,5 +1117,280 @@ func formatHistogramBucketsSection(heading string, buckets []any) string {
 			rows = append(rows, detailFieldValues(entry, cols))
 		}
 	}
-	return heading + detailTable(cols, rows)
+	out := heading + detailTable(cols, rows)
+	if len(buckets) > 1 {
+		if peaks := formatHistogramBucketPeaks(buckets); peaks != "" {
+			out += peaks
+		}
+	}
+	return out
+}
+
+func parseAnyFloat(v any) (float64, bool) {
+	switch n := v.(type) {
+	case float64:
+		if math.IsNaN(n) || math.IsInf(n, 0) {
+			return 0, false
+		}
+		return n, true
+	case json.Number:
+		f, err := n.Float64()
+		if err != nil || math.IsNaN(f) || math.IsInf(f, 0) {
+			return 0, false
+		}
+		return f, true
+	default:
+		return 0, false
+	}
+}
+
+func formatScalarBucketPeaks(buckets []any) string {
+	type peak struct {
+		set    bool
+		val    float64
+		bucket string
+	}
+	var maxAvg, minAvg, maxRate, maxInc peak
+	for _, item := range buckets {
+		entry, ok := item.(map[string]any)
+		if !ok {
+			continue
+		}
+		b, _ := entry["bucketStart"].(string)
+		if v, ok := parseAnyFloat(entry["avg"]); ok {
+			if !maxAvg.set || v > maxAvg.val {
+				maxAvg = peak{true, v, b}
+			}
+			if !minAvg.set || v < minAvg.val {
+				minAvg = peak{true, v, b}
+			}
+		}
+		if v, ok := parseAnyFloat(entry["rate"]); ok {
+			if !maxRate.set || v > maxRate.val {
+				maxRate = peak{true, v, b}
+			}
+		}
+		if v, ok := parseAnyFloat(entry["increase"]); ok {
+			if !maxInc.set || v > maxInc.val {
+				maxInc = peak{true, v, b}
+			}
+		}
+	}
+	rows := make([][]any, 0, 4)
+	if maxAvg.set {
+		rows = append(rows, []any{"maxAvg", maxAvg.val, maxAvg.bucket})
+	}
+	if minAvg.set {
+		rows = append(rows, []any{"minAvg", minAvg.val, minAvg.bucket})
+	}
+	if maxRate.set {
+		rows = append(rows, []any{"maxRate", maxRate.val, maxRate.bucket})
+	}
+	if maxInc.set {
+		rows = append(rows, []any{"maxIncrease", maxInc.val, maxInc.bucket})
+	}
+	if len(rows) == 0 {
+		return ""
+	}
+	return "\nPEAKS\n" + detailTable([]string{"metric", "value", "bucketStart"}, rows)
+}
+
+func formatHistogramBucketPeaks(buckets []any) string {
+	var set bool
+	var maxCount float64
+	var maxBucket string
+	for _, item := range buckets {
+		entry, ok := item.(map[string]any)
+		if !ok {
+			continue
+		}
+		b, _ := entry["timestamp"].(string)
+		if v, ok := parseAnyFloat(entry["count"]); ok {
+			if !set || v > maxCount {
+				set, maxCount, maxBucket = true, v, b
+			}
+		}
+	}
+	if !set {
+		return ""
+	}
+	return "\nPEAKS\n" + detailTable([]string{"metric", "value", "bucketStart"}, [][]any{{"maxCount", maxCount, maxBucket}})
+}
+
+func runCrossServiceMetricAggregate(
+	cmd *cobra.Command,
+	client *http.Client,
+	endpoint string,
+	name string,
+	whereConditions []metricWhereCondition,
+	groupByKeys []string,
+	bounds map[string]*uint64,
+	allTime bool,
+	buckets int64,
+	quantiles []float64,
+	jsonOutput bool,
+) error {
+	params := map[string]any{
+		"name":          name,
+		"startTime":     nil,
+		"endTime":       nil,
+		"targetBuckets": strconv.FormatInt(effectiveMetricBuckets(buckets), 10),
+		"tzOffsetNs":    "0",
+	}
+	if !allTime {
+		if bounds["start"] != nil {
+			params["startTime"] = telemetryDecimalString(*bounds["start"])
+		}
+		if bounds["end"] != nil {
+			params["endTime"] = telemetryDecimalString(*bounds["end"])
+		}
+	}
+	if len(whereConditions) > 0 {
+		whereMap := make(map[string]string, len(whereConditions))
+		for _, c := range whereConditions {
+			whereMap[c.Key] = c.Value
+		}
+		params["where"] = whereMap
+	}
+	if len(groupByKeys) > 0 {
+		params["groupBy"] = groupByKeys
+	}
+	if len(quantiles) > 0 {
+		params["quantiles"] = quantiles
+	}
+
+	raw, err := requestViewerRPC(cmd.Context(), client, endpoint, "getCrossServiceMetricAggregate", params)
+	if err != nil {
+		return err
+	}
+	if jsonOutput {
+		_, err = fmt.Fprintln(cmd.OutOrStdout(), string(raw))
+		return err
+	}
+	formatted, err := formatCrossServiceMetricAggregate(raw)
+	if err != nil {
+		return fmt.Errorf("decode viewer getCrossServiceMetricAggregate result: %w", err)
+	}
+	_, err = io.WriteString(cmd.OutOrStdout(), formatted)
+	return err
+}
+
+func formatCrossServiceMetricAggregate(raw json.RawMessage) (string, error) {
+	var doc map[string]any
+	if err := decodeExactJSON(raw, &doc); err != nil {
+		return "", err
+	}
+	var out strings.Builder
+	name, _ := doc["name"].(string)
+	metricType, _ := doc["metricType"].(string)
+	unit, _ := doc["unit"].(string)
+	servicesList, _ := doc["services"].([]any)
+	services := make([]string, 0, len(servicesList))
+	for _, s := range servicesList {
+		if str, ok := s.(string); ok {
+			services = append(services, str)
+		}
+	}
+	out.WriteString("METRIC\n")
+	out.WriteString(detailTable([]string{"name", "metricType", "unit", "services"}, [][]any{{name, metricType, unit, strings.Join(services, ", ")}}))
+
+	groupByList, _ := doc["groupBy"].([]any)
+	groupBy := make([]string, 0, len(groupByList))
+	for _, k := range groupByList {
+		if str, ok := k.(string); ok {
+			groupBy = append(groupBy, str)
+		}
+	}
+
+	totalsList, _ := doc["totals"].([]any)
+	multiBucket := len(totalsList) > 1
+	isHist := metricType == "Histogram" || metricType == "ExponentialHistogram"
+
+	if groupsList, ok := doc["groups"].([]any); ok && len(groupsList) > 0 {
+		cols := append([]string{}, groupBy...)
+		if multiBucket {
+			cols = append(cols, "bucketStart")
+		}
+		var metricCols []string
+		if isHist {
+			metricCols = []string{"count", "sum", "min", "max"}
+		} else if metricType == "Gauge" {
+			metricCols = []string{"sampleCount", "avg", "min", "max"}
+		} else {
+			metricCols = []string{"sampleCount", "sum", "increase", "rate", "hasReset"}
+		}
+		cols = append(cols, metricCols...)
+		rows := make([][]any, 0)
+		for _, gItem := range groupsList {
+			gMap, ok := gItem.(map[string]any)
+			if !ok {
+				continue
+			}
+			vals, _ := gMap["values"].(map[string]any)
+			var bucketSlice []any
+			if isHist {
+				bucketSlice, _ = gMap["histogramBuckets"].([]any)
+			} else {
+				bucketSlice, _ = gMap["scalarBuckets"].([]any)
+			}
+			for _, bItem := range bucketSlice {
+				bMap, ok := bItem.(map[string]any)
+				if !ok {
+					continue
+				}
+				row := make([]any, 0, len(cols))
+				for _, gk := range groupBy {
+					row = append(row, vals[gk])
+				}
+				if multiBucket {
+					row = append(row, bMap["bucketStart"])
+				}
+				for _, mc := range metricCols {
+					row = append(row, bMap[mc])
+				}
+				rows = append(rows, row)
+			}
+		}
+		out.WriteString("\nGROUPS\n")
+		out.WriteString(detailTable(cols, rows))
+	}
+
+	if len(totalsList) > 0 {
+		var tCols []string
+		if isHist {
+			tCols = []string{"bucketStart", "groupCount", "count", "sum", "min", "max"}
+		} else if metricType == "Gauge" {
+			tCols = []string{"bucketStart", "groupCount", "sampleCount", "sumOfAvgs", "avgOfAvgs", "min", "max"}
+		} else {
+			tCols = []string{"bucketStart", "groupCount", "sampleCount", "sum", "increase", "rate", "hasReset"}
+		}
+		rows := make([][]any, 0, len(totalsList))
+		for _, tItem := range totalsList {
+			if tMap, ok := tItem.(map[string]any); ok {
+				rows = append(rows, detailFieldValues(tMap, tCols))
+			}
+		}
+		out.WriteString("\nFLEET TOTAL\n")
+		out.WriteString(detailTable(tCols, rows))
+	}
+
+	if multiBucket {
+		if peaksMap, ok := doc["peaks"].(map[string]any); ok && len(peaksMap) > 0 {
+			rows := make([][]any, 0)
+			for _, key := range []string{"maxSumOfAvgs", "minSumOfAvgs", "maxAvg", "minAvg", "maxRate", "maxIncrease", "maxCount"} {
+				if p, ok := peaksMap[key].(map[string]any); ok {
+					rows = append(rows, []any{key, p["value"], p["bucketStart"]})
+				}
+			}
+			if len(rows) > 0 {
+				out.WriteString("\nPEAKS\n")
+				out.WriteString(detailTable([]string{"metric", "value", "bucketStart"}, rows))
+			}
+		}
+	}
+
+	if truncated, _ := doc["truncated"].(bool); truncated {
+		out.WriteString("\nNote: groups truncated to 50. Use --service or --where to narrow results.\n")
+	}
+	return out.String(), nil
 }

@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -107,12 +108,13 @@ type compactTraceSummary struct {
 }
 
 type compactTraceSpan struct {
-	SpanID        string  `json:"spanId"`
-	ParentSpanID  *string `json:"parentSpanId"`
-	Service       string  `json:"service"`
-	Name          string  `json:"name"`
-	StartOffsetNs string  `json:"startOffsetNs"`
-	DurationNs    string  `json:"durationNs"`
+	SpanID         string  `json:"spanId"`
+	ParentSpanID   *string `json:"parentSpanId"`
+	Service        string  `json:"service"`
+	Name           string  `json:"name"`
+	StartOffsetNs  string  `json:"startOffsetNs"`
+	DurationNs     string  `json:"durationNs"`
+	SelfDurationNs *string `json:"selfDurationNs"`
 }
 
 type traceLogSummary struct {
@@ -148,6 +150,7 @@ func (h *Handler) getTraceOverview(ctx context.Context, req *jsonrpc2.Request) (
 		if err := json.Unmarshal(traceRaw, &result); err != nil {
 			return compactTraceResult{}, err
 		}
+		computeSpanSelfDurations(result.Spans)
 		logsRaw, err := logs.GetTraceLogSummaries(ctx, db, traceID)
 		if err != nil {
 			return compactTraceResult{}, err
@@ -181,6 +184,91 @@ func compactTraceLogs(raw json.RawMessage) ([]compactTraceLog, error) {
 		}
 	}
 	return result, nil
+}
+
+type nsInterval struct {
+	start int64
+	end   int64
+}
+
+// computeSpanSelfDurations fills SelfDurationNs for each span as its duration
+// minus the union of overlapping direct-child intervals clamped to the span.
+func computeSpanSelfDurations(spans []compactTraceSpan) {
+	parsed := make([]nsInterval, len(spans))
+	valid := make([]bool, len(spans))
+	childrenByParent := make(map[string][]nsInterval, len(spans))
+
+	for i, span := range spans {
+		start, errStart := strconv.ParseInt(span.StartOffsetNs, 10, 64)
+		dur, errDur := strconv.ParseInt(span.DurationNs, 10, 64)
+		if errStart != nil || errDur != nil || dur < 0 || start > math.MaxInt64-dur {
+			spans[i].SelfDurationNs = nil
+			continue
+		}
+		iv := nsInterval{start: start, end: start + dur}
+		parsed[i] = iv
+		valid[i] = true
+		if span.ParentSpanID != nil && *span.ParentSpanID != "" && *span.ParentSpanID != span.SpanID && dur > 0 {
+			childrenByParent[*span.ParentSpanID] = append(childrenByParent[*span.ParentSpanID], iv)
+		}
+	}
+
+	for i, span := range spans {
+		if !valid[i] {
+			continue
+		}
+		parent := parsed[i]
+		dur := parent.end - parent.start
+		children := childrenByParent[span.SpanID]
+		if len(children) == 0 || dur == 0 {
+			text := strconv.FormatInt(dur, 10)
+			spans[i].SelfDurationNs = &text
+			continue
+		}
+		clamped := make([]nsInterval, 0, len(children))
+		for _, child := range children {
+			lo := max(child.start, parent.start)
+			hi := min(child.end, parent.end)
+			if lo < hi {
+				clamped = append(clamped, nsInterval{start: lo, end: hi})
+			}
+		}
+		if len(clamped) == 0 {
+			text := strconv.FormatInt(dur, 10)
+			spans[i].SelfDurationNs = &text
+			continue
+		}
+		slices.SortFunc(clamped, func(a, b nsInterval) int {
+			if a.start != b.start {
+				if a.start < b.start {
+					return -1
+				}
+				return 1
+			}
+			if a.end < b.end {
+				return -1
+			}
+			if a.end > b.end {
+				return 1
+			}
+			return 0
+		})
+		var covered int64
+		curStart, curEnd := clamped[0].start, clamped[0].end
+		for _, iv := range clamped[1:] {
+			if iv.start <= curEnd {
+				if iv.end > curEnd {
+					curEnd = iv.end
+				}
+			} else {
+				covered += curEnd - curStart
+				curStart, curEnd = iv.start, iv.end
+			}
+		}
+		covered += curEnd - curStart
+		text := strconv.FormatInt(dur-covered, 10)
+		spans[i].SelfDurationNs = &text
+	}
 }
 
 func logSeverityLabel(text string, number json.Number) (string, error) {

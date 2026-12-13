@@ -315,9 +315,9 @@ func OpenAPIDocument() map[string]any {
 	}
 	arrowMethods := []string{
 		"searchAttributeMatches", "getTraceAttributeDefinitions", "getLogAttributeDefinitions", "getMetricAttributeDefinitions", "getTraceAttributeDefinitionsByTraceID",
-		"getFieldValueCompletions", "discoverTelemetry", "getMetricView", "getMetricAggregateView", "getMetric", "getMetricSeriesOrder", "getMetricSeries",
+		"getFieldValueCompletions", "discoverTelemetry", "getMetricView", "getMetricAggregateView", "getCrossServiceMetricAggregate", "getMetric", "getMetricSeriesOrder", "getMetricSeries",
 		"getTraceView", "getSpan", "getTraceColumnPreviews", "searchLogPage", "getLog", "getTraceLogSummaries", "getSpanLogs",
-		"searchTraceSummaries", "searchMetricSummaries", "searchLogSummaries",
+		"searchTraceSummaries", "searchMetricSummaries", "searchLogSummaries", "aggregateLogs",
 	}
 	if features.EvalsBuilt {
 		arrowMethods = append(arrowMethods,

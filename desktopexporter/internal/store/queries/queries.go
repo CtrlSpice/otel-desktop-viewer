@@ -101,6 +101,8 @@ const (
 	// SearchLogPage returns one bounded page and its matching result count.
 	SearchLogPage         Name = "logs/search_log_page.sql"
 	GetLogErrorNavigation Name = "logs/get_error_navigation.sql"
+	// AggregateLogs groups matching logs by fields or attributes with optional time buckets.
+	AggregateLogs Name = "logs/aggregate_logs.sql"
 )
 
 // queryNames is every read-path query. Kept beside the constants so adding one
@@ -109,7 +111,7 @@ var queryNames = []Name{
 	GetTraceView, SalvageSpans, SearchTraceSummaries, GetTraceOverview, GetSpanSummaries, GetSpan, GetTraceOTLP,
 	GetMetric, GetMetricSeries, GetMetricSeriesOrder, GetMetricView, GetMetricOTLP,
 	GetLog, GetLogOTLP, GetTraceLogSummaries, GetSpanLogs,
-	SearchMetricSummaries, SearchLogSummaries, SearchLogPage, GetLogErrorNavigation,
+	SearchMetricSummaries, SearchLogSummaries, SearchLogPage, GetLogErrorNavigation, AggregateLogs,
 }
 
 // Names returns every registered read-path query, so callers that need to

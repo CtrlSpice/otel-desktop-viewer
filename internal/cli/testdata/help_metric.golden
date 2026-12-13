@@ -1,10 +1,11 @@
-📈 Inspect a Metric descriptor and series catalogue by metricRef or metric name. Pass --series for datapoints, or --view, --aggregate, --where, or --by for computed rates, increases, and quantiles, bounded by --start, --end, or --all-time.
+📈 Inspect a Metric descriptor and series catalogue by metricRef or metric name. Pass --series for datapoints, or --view, --aggregate, --where, --by, or --step for computed rates, increases, quantiles, and peaks, bounded by --since/--anchor, --start/--end, or --all-time. In view modes, naming a metric emitted by multiple services automatically aggregates across services.
 
 USAGE
   otel-desktop-viewer metric <metric-ref-or-name> [flags]
 
 EXAMPLES
   otel-desktop-viewer metric http.server.duration --service checkout --view --quantiles 0.5,0.95,0.99
+  otel-desktop-viewer metric process.memory.usage --anchor latest --since 30m --step 5m
   otel-desktop-viewer metric http.server.duration --where method=GET --by route --all-time
   otel-desktop-viewer metric http.server.duration --aggregate --start 2026-10-02T08:00:00Z --end 2026-10-02T09:00:00Z
   otel-desktop-viewer metric http.server.duration --series <series-ref> --json
@@ -12,6 +13,7 @@ EXAMPLES
 FLAGS
       --aggregate           Return only the cross-series aggregate view
       --all-time            Inspect all stored time
+      --anchor string       Time anchor for --since: now or latest
       --buckets int         Target chart bucket count (default 1 in view modes)
       --by string           Group aggregate view by comma-separated attribute keys
       --end string          Inclusive RFC3339 end time
@@ -20,7 +22,9 @@ FLAGS
       --quantiles string    Histogram quantiles between 0 and 1 (default 0.5,0.95,0.99 in view modes)
       --series string       Series reference from the Metric catalogue
       --service string      Only match this service when resolving a metric name
+      --since duration      Relative lookback window (e.g. 15m, 1h)
       --start string        Inclusive RFC3339 start time
+      --step duration       Bucket width for time-series views (e.g. 1m, 5m); mutually exclusive with --buckets
       --view                Return computed series stats, rates, and buckets
       --where stringArray   Filter series by attribute key=value (repeatable)
 
