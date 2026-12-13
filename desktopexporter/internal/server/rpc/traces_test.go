@@ -181,7 +181,7 @@ func TestGetTraceReturnsOnlyCompactOverviewFields(t *testing.T) {
 	require.NoError(t, json.Unmarshal(encoded, &shape))
 	require.ElementsMatch(t, []string{"trace", "spans", "logs"}, serverMapKeys(shape))
 	require.ElementsMatch(t, []string{"traceId", "spanCount", "logCount", "startTime", "durationNs"}, serverMapKeys(shape["trace"].(map[string]any)))
-	require.ElementsMatch(t, []string{"spanId", "parentSpanId", "service", "name", "startOffsetNs", "durationNs"}, serverMapKeys(shape["spans"].([]any)[0].(map[string]any)))
+	require.ElementsMatch(t, []string{"spanId", "parentSpanId", "service", "name", "startOffsetNs", "durationNs", "selfDurationNs"}, serverMapKeys(shape["spans"].([]any)[0].(map[string]any)))
 	require.ElementsMatch(t, []string{"timestamp", "spanId", "severity", "service", "eventName", "body"}, serverMapKeys(shape["logs"].([]any)[0].(map[string]any)))
 	require.NotContains(t, string(encoded), "attributes")
 	require.NotContains(t, string(encoded), "severityNumber")
@@ -740,4 +740,39 @@ func TestTraceWaterfallAndExactDetails(t *testing.T) {
 	require.NoError(t, err)
 	defer missing.Close()
 	require.Zero(t, missing.NumRows(), "a matching span ID in another trace is not this record")
+}
+
+func TestComputeSpanSelfDurations(t *testing.T) {
+	strPtr := func(s string) *string { return &s }
+
+	spans := []compactTraceSpan{
+		// Root [0, 1000]: overlapping children [100, 400] and [300, 600] merge to [100, 600] (500),
+		// plus [700, 1200] clamped to [700, 1000] (300) gives covered 800 and self 200.
+		{SpanID: "root", ParentSpanID: nil, StartOffsetNs: "0", DurationNs: "1000"},
+		{SpanID: "c1", ParentSpanID: strPtr("root"), StartOffsetNs: "100", DurationNs: "300"},
+		{SpanID: "c2", ParentSpanID: strPtr("root"), StartOffsetNs: "300", DurationNs: "300"},
+		{SpanID: "c3", ParentSpanID: strPtr("root"), StartOffsetNs: "700", DurationNs: "500"},
+		// Grandchild inside c1 [150, 250] gives c1 self 200 and leaf gc1 self 100.
+		{SpanID: "gc1", ParentSpanID: strPtr("c1"), StartOffsetNs: "150", DurationNs: "100"},
+		// Self-parent cycle must not subtract itself.
+		{SpanID: "self", ParentSpanID: strPtr("self"), StartOffsetNs: "0", DurationNs: "50"},
+		// Negative duration yields nil selfDurationNs.
+		{SpanID: "neg", ParentSpanID: nil, StartOffsetNs: "10", DurationNs: "-5"},
+	}
+
+	computeSpanSelfDurations(spans)
+
+	require.NotNil(t, spans[0].SelfDurationNs)
+	require.Equal(t, "200", *spans[0].SelfDurationNs)
+	require.NotNil(t, spans[1].SelfDurationNs)
+	require.Equal(t, "200", *spans[1].SelfDurationNs)
+	require.NotNil(t, spans[2].SelfDurationNs)
+	require.Equal(t, "300", *spans[2].SelfDurationNs)
+	require.NotNil(t, spans[3].SelfDurationNs)
+	require.Equal(t, "500", *spans[3].SelfDurationNs)
+	require.NotNil(t, spans[4].SelfDurationNs)
+	require.Equal(t, "100", *spans[4].SelfDurationNs)
+	require.NotNil(t, spans[5].SelfDurationNs)
+	require.Equal(t, "50", *spans[5].SelfDurationNs)
+	require.Nil(t, spans[6].SelfDurationNs)
 }

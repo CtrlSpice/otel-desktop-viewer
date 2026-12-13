@@ -228,3 +228,47 @@ func TestGetLogAttributeDefinitions(t *testing.T) {
 		assert.Equal(t, jsonrpc2.ErrInvalidParams, err)
 	})
 }
+
+func TestAggregateLogsRPC(t *testing.T) {
+	t.Run("NamedParamsAndGrouping", func(t *testing.T) {
+		handler := setupHandlerWithData(t)
+
+		result, err := handler.Handle(context.Background(), createRequest("aggregateLogs", map[string]any{
+			"startTime": nil,
+			"endTime":   nil,
+			"groupBy":   []string{"service", "severity"},
+			"limit":     10,
+		}))
+		require.NoError(t, err)
+		raw, ok := result.(json.RawMessage)
+		require.True(t, ok)
+		var resp struct {
+			Total     int64    `json:"total"`
+			GroupBy   []string `json:"groupBy"`
+			Truncated bool     `json:"truncated"`
+			Groups    []struct {
+				Values map[string]string `json:"values"`
+				Count  int64             `json:"count"`
+			} `json:"groups"`
+		}
+		require.NoError(t, json.Unmarshal(raw, &resp))
+		require.Equal(t, int64(1), resp.Total)
+		require.Equal(t, []string{"service", "severity"}, resp.GroupBy)
+		require.False(t, resp.Truncated)
+		require.Len(t, resp.Groups, 1)
+		require.Equal(t, int64(1), resp.Groups[0].Count)
+	})
+
+	t.Run("InvalidParams", func(t *testing.T) {
+		handler := setupHandler(t)
+
+		_, err := handler.Handle(context.Background(), createRequest("aggregateLogs", []any{nil, nil, nil, []string{"a", "b", "c", "d", "e", "f"}}))
+		require.ErrorIs(t, err, jsonrpc2.ErrInvalidParams)
+
+		_, err = handler.Handle(context.Background(), createRequest("aggregateLogs", []any{nil, nil, nil, nil, 0}))
+		require.ErrorIs(t, err, jsonrpc2.ErrInvalidParams)
+
+		_, err = handler.Handle(context.Background(), createRequest("aggregateLogs", []any{nil, nil, nil, nil, nil, 1001}))
+		require.ErrorIs(t, err, jsonrpc2.ErrInvalidParams)
+	})
+}

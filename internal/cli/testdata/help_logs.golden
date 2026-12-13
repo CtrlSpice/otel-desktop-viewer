@@ -1,4 +1,4 @@
-🪵 Search existing log summaries in the running viewer. The default window is the last hour, and output uses aligned columns unless --json is set. Filter by --service, --severity, or --body, or use query for attribute filtering.
+🪵 Search existing log summaries or count grouped logs in the running viewer. The default window is the last hour, and output uses aligned columns unless --json is set. Filter by --service, --severity, or --body, and aggregate with --count, --by, or --step.
 
 USAGE
   otel-desktop-viewer logs [flags]
@@ -6,12 +6,16 @@ USAGE
 EXAMPLES
   otel-desktop-viewer logs
   otel-desktop-viewer logs --service checkout --severity ERROR --body timeout --anchor latest
+  otel-desktop-viewer logs --by service,severity --all-time
+  otel-desktop-viewer logs --severity ERROR --by service --step 5m --anchor latest --since 30m
   otel-desktop-viewer logs --start 2026-10-02T08:00:00Z --end 2026-10-02T09:00:00Z --json
 
 FLAGS
       --all-time          Search all stored time
       --anchor string     Anchor for --since: now or latest (default "now")
       --body string       Only logs whose body contains this text
+      --by string         Comma-separated fields or attribute keys to group counts by (e.g. service,severity)
+      --count             Return exact total count of matching logs instead of log rows
       --end string        Inclusive RFC3339 end time
       --endpoint string   Viewer HTTP URL (default "http://localhost:8000")
       --json              Emit JSON
@@ -20,6 +24,7 @@ FLAGS
       --severity string   Only logs matching severityText (e.g. ERROR, WARN, INFO)
       --since duration    Lookback window (e.g. 30m, 6h) (default 1h0m0s)
       --start string      Inclusive RFC3339 start time
+      --step duration     Bucket counts by fixed time step (e.g. 1m, 5m)
 
 GLOBAL FLAGS
   -h, --help   Help for this command

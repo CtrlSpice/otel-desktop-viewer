@@ -2,14 +2,18 @@ package rpc
 
 import (
 	"context"
+	"database/sql/driver"
 	"encoding/json"
 	"fmt"
 	"math"
 	"strconv"
 	"testing"
 
+	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/metrics"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.opentelemetry.io/collector/pdata/pcommon"
+	"go.opentelemetry.io/collector/pdata/pmetric"
 	"golang.org/x/exp/jsonrpc2"
 )
 
@@ -545,4 +549,97 @@ func TestParseOptionalQuantilesPreservesValuesOrderAndPresence(t *testing.T) {
 		_, err := parseOptionalQuantiles(params, 0)
 		assert.ErrorIs(t, err, jsonrpc2.ErrInvalidParams)
 	}
+}
+
+func TestGetCrossServiceMetricAggregate(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("Empty", func(t *testing.T) {
+		handler := setupHandler(t)
+		res, err := handler.Handle(ctx, createRequest("getCrossServiceMetricAggregate", map[string]any{
+			"name":      "missing.metric",
+			"startTime": nil,
+			"endTime":   nil,
+		}))
+		require.NoError(t, err)
+		var parsed crossServiceMetricAggregateResponse
+		require.NoError(t, json.Unmarshal(res.(json.RawMessage), &parsed))
+		assert.Equal(t, "missing.metric", parsed.Name)
+		assert.Empty(t, parsed.Services)
+		assert.Empty(t, parsed.Groups)
+		assert.Empty(t, parsed.Totals)
+		assert.Nil(t, parsed.Peaks)
+	})
+
+	t.Run("MultiServiceGaugeAndWhereFilter", func(t *testing.T) {
+		handler := setupHandler(t)
+		md := pmetric.NewMetrics()
+		addGauge := func(svc, region string, ts pcommon.Timestamp, val float64) {
+			rm := md.ResourceMetrics().AppendEmpty()
+			rm.Resource().Attributes().PutStr("service.name", svc)
+			m := rm.ScopeMetrics().AppendEmpty().Metrics().AppendEmpty()
+			m.SetName("process.memory.usage")
+			m.SetUnit("By")
+			dp := m.SetEmptyGauge().DataPoints().AppendEmpty()
+			dp.SetTimestamp(ts)
+			dp.SetDoubleValue(val)
+			dp.Attributes().PutStr("region", region)
+		}
+		const t1 = pcommon.Timestamp(1_000_000_000_000)
+		const t2 = pcommon.Timestamp(1_060_000_000_000)
+		addGauge("svc-a", "us", t1, 100)
+		addGauge("svc-a", "us", t2, 200)
+		addGauge("svc-b", "us", t1, 300)
+		addGauge("svc-b", "eu", t2, 500)
+
+		require.NoError(t, handler.store.WithConn(func(conn driver.Conn) error {
+			return metrics.Ingest(ctx, conn, md)
+		}))
+
+		res, err := handler.Handle(ctx, createRequest("getCrossServiceMetricAggregate", map[string]any{
+			"name":          "process.memory.usage",
+			"startTime":     "900000000000",
+			"endTime":       "1200000000000",
+			"where":         map[string]any{"region": "us"},
+			"groupBy":       []string{"service"},
+			"targetBuckets": 2,
+		}))
+		require.NoError(t, err)
+		var parsed crossServiceMetricAggregateResponse
+		require.NoError(t, json.Unmarshal(res.(json.RawMessage), &parsed))
+		assert.Equal(t, "Gauge", parsed.MetricType)
+		assert.Equal(t, []string{"svc-a", "svc-b"}, parsed.Services)
+		require.Len(t, parsed.Groups, 2)
+		require.NotEmpty(t, parsed.Totals)
+		require.NotNil(t, parsed.Peaks)
+		require.NotNil(t, parsed.Peaks.MaxSumOfAvgs)
+		assert.InDelta(t, 450, parsed.Peaks.MaxSumOfAvgs.Value, 1e-6)
+	})
+
+	t.Run("MixedMetricTypeRejected", func(t *testing.T) {
+		handler := setupHandler(t)
+		md := pmetric.NewMetrics()
+		rm1 := md.ResourceMetrics().AppendEmpty()
+		rm1.Resource().Attributes().PutStr("service.name", "svc-a")
+		m1 := rm1.ScopeMetrics().AppendEmpty().Metrics().AppendEmpty()
+		m1.SetName("mixed.metric")
+		dp1 := m1.SetEmptyGauge().DataPoints().AppendEmpty()
+		dp1.SetTimestamp(1_000_000_000_000)
+		dp1.SetDoubleValue(1)
+
+		rm2 := md.ResourceMetrics().AppendEmpty()
+		rm2.Resource().Attributes().PutStr("service.name", "svc-b")
+		m2 := rm2.ScopeMetrics().AppendEmpty().Metrics().AppendEmpty()
+		m2.SetName("mixed.metric")
+		dp2 := m2.SetEmptySum().DataPoints().AppendEmpty()
+		dp2.SetTimestamp(1_000_000_000_000)
+		dp2.SetDoubleValue(2)
+
+		require.NoError(t, handler.store.WithConn(func(conn driver.Conn) error {
+			return metrics.Ingest(ctx, conn, md)
+		}))
+
+		_, err := handler.Handle(ctx, createRequest("getCrossServiceMetricAggregate", []any{"mixed.metric", nil, nil}))
+		require.ErrorIs(t, err, jsonrpc2.ErrInvalidParams)
+	})
 }

@@ -105,6 +105,7 @@ func OpenRPCDocument() map[string]any {
 	id := map[string]any{"type": "string", "pattern": "^(?:[0-9a-fA-F]{32}|[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})$"}
 	attributes := rpcArray(rpcObject(map[string]any{"id": text, "key": text, "value": rpcSchemaRef("Value")}, "id", "key", "value"))
 	nullableText := map[string]any{"type": []string{"string", "null"}}
+	nullableDecimal := map[string]any{"anyOf": []any{decimal, map[string]any{"type": "null"}}}
 	nullableInteger := map[string]any{"type": []string{"integer", "null"}}
 	nullableObject := map[string]any{"type": []string{"object", "null"}}
 	attributePath := rpcArray(map[string]any{"oneOf": []any{text, map[string]any{"type": "integer", "minimum": 0, "maximum": 4294967294}}})
@@ -152,6 +153,17 @@ func OpenRPCDocument() map[string]any {
 			}, "source", "kind", "key", "present", "valueType", "preview")),
 		}, "logRef", "timestamp", "severityText", "severityNumber", "serviceName", "bodyPreview")),
 		"LogPage": rpcObject(map[string]any{"logs": rpcSchemaRef("LogSummaries"), "total": integer}, "logs", "total"),
+		"LogAggregate": rpcObject(map[string]any{
+			"total":     integer,
+			"groupBy":   rpcArray(text),
+			"stepNs":    nullableDecimal,
+			"truncated": boolean,
+			"groups": rpcArray(rpcObject(map[string]any{
+				"bucketStart": nullableDecimal,
+				"values":      map[string]any{"type": "object", "additionalProperties": text},
+				"count":       integer,
+			}, "bucketStart", "values", "count")),
+		}, "total", "groupBy", "stepNs", "truncated", "groups"),
 		"TraceColumn": rpcObject(map[string]any{
 			"source": map[string]any{"enum": []string{"span", "resource", "scope"}},
 			"key":    text,
@@ -204,6 +216,19 @@ func OpenRPCDocument() map[string]any {
 		"MetricAggregateView": rpcObject(map[string]any{"aggregate": map[string]any{"type": []string{"array", "null"}, "items": object},
 			"scalarAggregate": rpcObject(map[string]any{"selected": rpcArray(object), "all": rpcArray(object)}, "selected", "all"),
 		}, "aggregate", "scalarAggregate"),
+		"CrossServiceMetricAggregate": rpcObject(map[string]any{
+			"name":                   text,
+			"unit":                   text,
+			"metricType":             text,
+			"aggregationTemporality": nullableText,
+			"isMonotonic":            map[string]any{"type": []string{"boolean", "null"}},
+			"services":               rpcArray(text),
+			"groupBy":                rpcArray(text),
+			"groups":                 rpcArray(object),
+			"totals":                 rpcArray(object),
+			"peaks":                  nullableObject,
+			"truncated":              boolean,
+		}, "name", "unit", "metricType", "services", "groupBy", "groups", "totals", "peaks", "truncated"),
 		"Stats": rpcObject(map[string]any{"storage": rpcObject(map[string]any{"sizeBytes": integer, "maxSizeBytes": integer}, "sizeBytes", "maxSizeBytes"),
 			"traces":  rpcObject(map[string]any{"traceCount": integer, "spanCount": integer, "serviceCount": integer, "errorCount": integer, "lastReceived": nullableText}, "traceCount", "spanCount", "serviceCount", "errorCount", "lastReceived"),
 			"logs":    rpcObject(map[string]any{"logCount": integer, "errorCount": integer, "lastReceived": nullableText}, "logCount", "errorCount", "lastReceived"),
@@ -248,10 +273,11 @@ func OpenRPCDocument() map[string]any {
 		{"discoverTelemetry", "DiscoveryResult", "Find services, connections, spans and attribute values.", "services → connections: reuse serviceIdentity. connections → connection-spans: pass source.serviceIdentity and target.serviceIdentity.", 1},
 		{"searchTraceSummaries", "TraceSummaries", "Find matching traces and their IDs.", "Time and query filters select spans. matchedSpans identifies the matches. Counts and time bounds cover the whole retained trace. durationNs is the latest end minus the earliest start, in exact decimal nanoseconds. There is no truncation flag. Request one extra row to detect more matches.", 2},
 		{"getTraceView", "TraceView", "UI view: Read the waterfall hierarchy and search highlights.", "Use spanData.r and spanData.s as keys into resources and scopes. traceStart is the earliest span start. spanData.start is relative to traceStart. dur is end minus start. Both use exact decimal nanoseconds. Replace the whole response when refreshing: offsets share one baseline.\n\nThe viewer computes depth, matched and the kind and status labels. kindCode and statusCodeValue preserve the received signed codes. query highlights matches.", 1},
-		{"getTraceOverview", "TraceOverview", "List a trace’s spans and log previews.", "trace.startTime is the earliest span start. Trace durationNs is the latest end minus that start. Each span’s startOffsetNs is relative to trace.startTime. Its durationNs is end minus start. All times use exact decimal nanoseconds. Counts cover retained records.\n\nlogs.body is a preview. Severity uses received text or a label derived from the severity number. Use getSpan or getLog for the full record.", 1},
+		{"getTraceOverview", "TraceOverview", "List a trace’s spans and log previews.", "trace.startTime is the earliest span start. Trace durationNs is the latest end minus that start. Each span’s startOffsetNs is relative to trace.startTime. Its durationNs is end minus start, and selfDurationNs is own time excluding overlapping direct children (or null when durationNs is negative). All times use exact decimal nanoseconds. Counts cover retained records.\n\nlogs.body is a preview. Severity uses received text or a label derived from the severity number. Use getSpan or getLog for the full record.", 1},
 		{"getSpan", "SpanResult", "Read a span, its events, links, and matching logs by trace ID and span ID.", "Supply traceId when known. A spanId alone can match more than one trace. Check status:\n\n- found: traceId, span and logs. Span times are exact decimal Unix nanoseconds. Logs include typed bodies.\n- notFound: spanId and nullable traceId.\n- ambiguous: spanId, matchCount, summaries and truncated.", 1},
 		{"searchLogSummaries", "LogSummaries", "Find matching logs and their logRef values.", "There is no truncation flag. Use getLog for the full typed body.", 2},
 		{"searchLogPage", "LogPage", "Read a page of matching logs and the total match count.", "The page and total come from the same read. Later requests can see newly received or deleted logs.", 2},
+		{"aggregateLogs", "LogAggregate", "Count matching logs grouped by fields or attributes, optionally bucketed over time.", "groupBy accepts up to 5 keys (service, severity, event, or any log/resource attribute key). stepNs buckets counts by fixed nanosecond width. total covers all matching logs even when groups is truncated by limit.", 2},
 		{"getLogErrorNavigation", "LogErrorNavigation", "Find the previous or next error in a log search.", "Filters, sort and limit apply before navigation. Errors have severityNumber >= 17. Targets use zero-based result offsets. index is the selected error’s one-based position, or null for a missing or non-error selection. Navigation does not wrap. For a missing selection, previous is null and next points to the first error, if any. Counts and targets come from the same read.", 2},
 		{"getTraceLogSummaries", "LogSummaries", "Find logs carrying a given trace ID.", "Includes logs with no spanId.", 1},
 		{"getLog", "Log", "Read the full typed body and context for one logRef.", "timestamp and observedTimestamp are separate received times in unsigned decimal Unix nanoseconds. Missing trace and span IDs are null. The log includes its resource, scope, schema URLs, typed body and typed attributes.", 1},
@@ -260,6 +286,7 @@ func OpenRPCDocument() map[string]any {
 		{"getMetricSeries", "MetricSeries", "Read exact datapoints and exemplars for one Metric series.", "Each datapoint includes its own exemplars and typed attributes. An empty window returns datapoints: [].\n\n- Decimal strings: timestamps, startTime, signed intValue and unsigned count, bucketCounts and zeroCount.\n- Doubles: JSON numbers except for negative zero and non-finite values, which use IEEE-754 bit strings.\n- Missing values: the inactive intValue or doubleValue is null. Absent histogram sum, min and max are omitted.", 4},
 		{"getMetricView", "MetricView", "UI view: Read Metric charts, statistics, and sparklines.", "Chart calculations can use floating point. Received numeric fields keep their exact encoding. See docs/metric-charts.md for bucket and aggregation formulas, units and precision.\n\nSeries have empty attributes and attributesComplete=false. labelPreviews contains short display labels. Use getMetricSeriesOrder to sort series by attribute. Use getMetricSeries for full attributes and exact datapoints.", 3},
 		{"getMetricAggregateView", "MetricAggregateView", "UI view: Read the combined chart across Metric series.", "Returns only the computed aggregate chart. Use getMetricView for per-series data. See docs/metric-charts.md for formulas, units and precision.", 3},
+		{"getCrossServiceMetricAggregate", "CrossServiceMetricAggregate", "Aggregate a named Metric across services with optional attribute filters, grouping, fleet totals, and peaks.", "Resolves all stored Metrics matching name (and optional service), filters series by where, groups by groupBy (default [\"service\"], up to 50 groups), computes per-group bucketed aggregates, fleet totals, and peaks.", 3},
 		{"getMetricSeriesOrder", "StringList", "Get series references sorted by an attribute.", "Returns each requested series once if it belongs to the Metric and has datapoints in the window. Treat an incomplete list as stale.\n\nSort order:\n- Numbers precede other values in both directions. Integer and double comparisons are exact. In ascending order, NaN follows +Infinity.\n- Other values use English natural text order and typed signatures. A missing attribute differs from an empty value.\n- Ties use ascending series ID in both directions.", 6},
 		{"clearTraces", "String", "Delete all retained traces and their spans.", "Also removes unused shared dictionary entries.", 0},
 		{"clearLogs", "String", "Delete all retained logs.", "Also removes unused shared dictionary entries.", 0},
@@ -412,6 +439,19 @@ func OpenRPCDocument() map[string]any {
 			case "field":
 				schema = map[string]any{"enum": []string{"name", "eventName", "unit"}}
 				description = "Allowed pairs: traces/name, logs/eventName, metrics/name or metrics/unit."
+			case "name":
+				description = "Exact metric name to aggregate across services."
+			case "service":
+				description = "Optional exact service.name filter."
+			case "where":
+				schema = map[string]any{"type": "object", "additionalProperties": text}
+				description = "Optional exact key=value attribute filters applied to series."
+			case "groupBy":
+				schema = rpcArray(text)
+				description = "Fields or attribute keys to group by."
+			case "stepNs":
+				schema = rpcSchemaRef("IntInput")
+				description = "Positive bucket width in nanoseconds. Omit or pass null for unbucketed counts."
 			case "sql":
 				description = "One read-only select or supported inspection statement. Use show tables to list tables and describe <table> to list columns."
 			default:
@@ -439,7 +479,7 @@ func OpenRPCDocument() map[string]any {
 		case "getMetric", "getMetricSeries", "getMetricView", "getMetricAggregateView":
 			method.Errors = append(method.Errors, map[string]any{"code": rpc.ErrCodeMetricNotFound, "message": "Metric not found"})
 		}
-		if spec.name == "query" || spec.name == "getTraceView" || spec.name == "searchTraceSummaries" || spec.name == "searchLogSummaries" || spec.name == "searchLogPage" || spec.name == "getLogErrorNavigation" || spec.name == "searchMetricSummaries" || spec.name == "getFieldValueCompletions" {
+		if spec.name == "query" || spec.name == "getTraceView" || spec.name == "searchTraceSummaries" || spec.name == "searchLogSummaries" || spec.name == "searchLogPage" || spec.name == "aggregateLogs" || spec.name == "getLogErrorNavigation" || spec.name == "searchMetricSummaries" || spec.name == "getFieldValueCompletions" {
 			method.Errors = append(method.Errors, map[string]any{"code": rpc.ErrCodeInvalidQuery, "message": "Invalid query"})
 		}
 		method.Errors = appendEvalRPCErrors(spec, names, method.Errors)

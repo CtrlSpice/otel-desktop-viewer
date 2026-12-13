@@ -42,6 +42,7 @@ var MethodParamNames = map[string][]string{
 	"getSpan":                {"spanId", "traceId", "limit"},
 	"searchLogSummaries":     {"startTime", "endTime", "query", "limit", "sort"},
 	"searchLogPage":          {"startTime", "endTime", "query", "limit", "sort", "pageSize", "offset", "columns"},
+	"aggregateLogs":          {"startTime", "endTime", "query", "groupBy", "stepNs", "limit"},
 	"getLogErrorNavigation":  {"startTime", "endTime", "query", "limit", "sort", "selectedLogRef"},
 	"getTraceLogSummaries":   {"traceId"},
 	"getLog":                 {"logRef"},
@@ -59,6 +60,10 @@ var MethodParamNames = map[string][]string{
 		"metricRef", "startTime", "endTime", "targetBuckets", "seriesRefs",
 		"quantiles", "tzOffsetNs", "viewBuckets",
 		"selectedSeriesRefs", "tzName", "datapointRef",
+	},
+	"getCrossServiceMetricAggregate": {
+		"name", "startTime", "endTime", "service", "where",
+		"groupBy", "targetBuckets", "quantiles", "tzOffsetNs", "tzName",
 	},
 	"searchAttributeMatches":                {"term", "signal", "owner", "path", "type"},
 	"getFieldValueCompletions":              {"signal", "field", "term", "limit"},

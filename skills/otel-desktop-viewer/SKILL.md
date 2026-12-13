@@ -14,14 +14,15 @@ Run `otel-desktop-viewer --help` for commands and `otel-desktop-viewer <command>
 
 | Looking for | List | Inspect |
 | --- | --- | --- |
-| Rates, totals, averages, quantiles | `metrics` | `metric <name> --view` (or `--where`, `--by`, `--aggregate`) |
-| Slow or failing requests, trace IDs | `traces` | `trace <traceId>`, `span <spanId>` |
-| Log messages or severities | `logs` | `log <logRef>` |
+| Rates, totals, averages, quantiles | `metrics` | `metric <name> --view` (aggregates across services automatically, supports `--where`, `--by`, `--step`, `--anchor`, `--since`) |
+| Slow or failing requests, trace IDs | `traces` | `trace <traceId>` (includes `selfDurationNs`), `span <spanId>` |
+| Log messages, severities, counts | `logs` (add `--count`, `--by`, `--step` to group) | `log <logRef>` |
 | Custom joins or cross-signal math | `query` | `query 'describe <table>'` |
 
 ## Core rules
 
-- **Time windows:** Searches default to the last hour from now. For older data, pass `--anchor latest`, `--all-time`, or `--start` and `--end`.
+- **Time windows:** `traces`, `logs`, `metrics`, and `metric` accept `--anchor latest`, `--since`, `--all-time`, or `--start` and `--end` (defaulting to the last hour from now on search commands). `query` does not accept time flags, so apply timestamp bounds in SQL.
+- **Multi-bucket views:** Pass `--step <duration>` (for example `--step 5m`) with a bounded window on `metric` or `logs` to bucket over time. Multi-bucket `metric` views include a `PEAKS` summary automatically.
 - **Truncation:** When output hits a `--limit` cutoff, narrow with filters or raise `--limit` to see the rest.
 - **Attributes:** Use `attributes keys` and `attributes values <key>` to discover exact keys, received kinds, and value counts.
 
@@ -44,6 +45,9 @@ Run `otel-desktop-viewer --help` for commands and `otel-desktop-viewer <command>
 | `otel_value_text(attributes['key'])` | Read text from `attributes`, `resource.attributes`, `scope.attributes`, or `logs.body` |
 | `otel_value_json(col)` | Inspecting exact nested OTel types (`array`, `map`, `bytes`) |
 | `otel_value_kind(col)` | Checking the received OTel kind (`string`, `int64`, `double`, `bool`) |
+| `try_cast(otel_value_text(col) as double)` | Converting attributes to numbers safely without failing on non-numeric values |
+
+For cumulative counters (`aggregation_temporality = 2`), compute increases per series with `lag()` (treating drops where the value decreases as counter resets) rather than summing raw datapoint values.
 
 ### Record lookup by attribute value
 
