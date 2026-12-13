@@ -1535,3 +1535,61 @@ func TestNoMatchingSeriesErrorAvailableValues(t *testing.T) {
 	require.ErrorContains(t, errCapped, "Available values for tenant: t-01, t-02, t-03, t-04, t-05, t-06, t-07, t-08, ...")
 	assert.NotContains(t, errCapped.Error(), "t-09")
 }
+
+func TestMetricCrossServiceAnchorStepAndPeaks(t *testing.T) {
+	t.Run("FlagValidationOffline", func(t *testing.T) {
+		_, _, err := execCLI(t, cliOptions{}, "metric", "cpu", "--all-time", "--since", "10m")
+		require.ErrorContains(t, err, "--all-time cannot be combined")
+
+		_, _, err = execCLI(t, cliOptions{}, "metric", "cpu", "--since", "10m", "--start", "2026-01-01T00:00:00Z")
+		require.ErrorContains(t, err, "--since and --anchor cannot be combined")
+
+		_, _, err = execCLI(t, cliOptions{}, "metric", "cpu", "--anchor", "bogus")
+		require.ErrorContains(t, err, "--anchor must be now or latest")
+
+		_, _, err = execCLI(t, cliOptions{}, "metric", "cpu", "--step", "1m", "--buckets", "5", "--since", "10m")
+		require.ErrorContains(t, err, "--step cannot be combined with --buckets")
+
+		_, _, err = execCLI(t, cliOptions{}, "metric", "cpu", "--step", "1m", "--all-time")
+		require.ErrorContains(t, err, "--step requires a bounded window")
+	})
+
+	t.Run("CrossServiceWithAnchorSinceStepThroughProductionServer", func(t *testing.T) {
+		endpoint, _, _, metricsExporter := startAttributeIntegration(t)
+		ctx := context.Background()
+
+		md := pmetric.NewMetrics()
+		const t1 = pcommon.Timestamp(1_700_000_000_000_000_000)
+		const t2 = pcommon.Timestamp(1_700_000_300_000_000_000)
+		addGauge := func(svc string, ts pcommon.Timestamp, val float64) {
+			rm := md.ResourceMetrics().AppendEmpty()
+			rm.Resource().Attributes().PutStr("service.name", svc)
+			m := rm.ScopeMetrics().AppendEmpty().Metrics().AppendEmpty()
+			m.SetName("cli.cross.mem")
+			m.SetUnit("By")
+			dp := m.SetEmptyGauge().DataPoints().AppendEmpty()
+			dp.SetTimestamp(ts)
+			dp.SetDoubleValue(val)
+		}
+		addGauge("svc-alpha", t1, 100)
+		addGauge("svc-alpha", t2, 200)
+		addGauge("svc-beta", t1, 300)
+		addGauge("svc-beta", t2, 500)
+		require.NoError(t, metricsExporter.ConsumeMetrics(ctx, md))
+
+		out, err := runCLI(t, "metric", "cli.cross.mem", "--endpoint", endpoint, "--anchor", "latest", "--since", "10m", "--step", "5m")
+		require.NoError(t, err)
+		assert.Contains(t, out, "METRIC")
+		assert.Contains(t, out, "svc-alpha")
+		assert.Contains(t, out, "svc-beta")
+		assert.Contains(t, out, "GROUPS")
+		assert.Contains(t, out, "FLEET TOTAL")
+		assert.Contains(t, out, "PEAKS")
+		assert.Contains(t, out, "maxSumOfAvgs")
+
+		jsonOut, err := runCLI(t, "metric", "cli.cross.mem", "--endpoint", endpoint, "--anchor", "latest", "--since", "10m", "--step", "5m", "--json")
+		require.NoError(t, err)
+		assert.True(t, json.Valid([]byte(jsonOut)))
+		assert.Contains(t, jsonOut, `"totals"`)
+	})
+}

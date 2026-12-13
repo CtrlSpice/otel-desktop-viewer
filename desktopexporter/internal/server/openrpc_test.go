@@ -478,11 +478,13 @@ func TestOpenRPCSchemasMatchPopulatedWireResults(t *testing.T) {
 		{"query", []any{"select 9007199254740993::bigint as exact"}},
 		{"searchTraceSummaries", []any{nil, nil}},
 		{"searchLogSummaries", []any{nil, nil}},
+		{"aggregateLogs", []any{nil, nil}},
 		{"searchLogPage", []any{nil, nil, nil, nil, nil, 1, 0, []any{
 			map[string]string{"source": "log", "kind": "field", "key": "timeUnixNano"},
 			map[string]string{"source": "log", "kind": "attribute", "key": "missing.attribute"},
 		}}},
 		{"searchMetricSummaries", []any{nil, nil}},
+		{"getCrossServiceMetricAggregate", []any{"nonexistent.metric", nil, nil}},
 		{"getTraceLogSummaries", []any{testOpenRPCTraceID}},
 		{"getLog", []any{logRef}},
 		{"getMetric", []any{metricRef}},

@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 
+	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store"
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/logs"
 	"golang.org/x/exp/jsonrpc2"
 )
@@ -27,6 +28,74 @@ func (h *Handler) searchLogPage(ctx context.Context, req *jsonrpc2.Request) (any
 	return handlerRead(ctx, h, func(db *sql.DB) (json.RawMessage, error) {
 		return logs.SearchPage(ctx, db, params.timeRange, params.query, params.options, params.page)
 	})
+}
+
+func (h *Handler) aggregateLogs(ctx context.Context, req *jsonrpc2.Request) (any, error) {
+	params, err := parseAggregateLogsParams(req.Params)
+	if err != nil {
+		return nil, err
+	}
+	return handlerRead(ctx, h, func(db *sql.DB) (json.RawMessage, error) {
+		return logs.Aggregate(ctx, db, params.timeRange, params.query, params.options)
+	})
+}
+
+type aggregateLogsParams struct {
+	timeRange store.TimeRange
+	query     any
+	options   logs.AggregateOptions
+}
+
+func parseAggregateLogsParams(raw json.RawMessage) (*aggregateLogsParams, error) {
+	values, err := decodePositionalParams(raw, 2, 6)
+	if err != nil {
+		return nil, err
+	}
+	timeRange, err := parseTimeRange(values[0], values[1])
+	if err != nil {
+		return nil, err
+	}
+	var query any
+	if len(values) > 2 {
+		query = values[2]
+	}
+	groupBy, err := parseOptionalStringList(values, 3)
+	if err != nil {
+		return nil, err
+	}
+	if len(groupBy) > 5 {
+		return nil, jsonrpc2.ErrInvalidParams
+	}
+	var stepNs *int64
+	if len(values) > 4 && values[4] != nil {
+		step, err := parseTimestampParam(values[4], "stepNs")
+		if err != nil {
+			return nil, err
+		}
+		if step <= 0 {
+			return nil, jsonrpc2.ErrInvalidParams
+		}
+		stepNs = &step
+	}
+	var limit int64
+	if len(values) > 5 && values[5] != nil {
+		limit, err = parseTimestampParam(values[5], "limit")
+		if err != nil {
+			return nil, err
+		}
+		if limit < 1 || limit > 1000 {
+			return nil, jsonrpc2.ErrInvalidParams
+		}
+	}
+	return &aggregateLogsParams{
+		timeRange: timeRange,
+		query:     query,
+		options: logs.AggregateOptions{
+			GroupBy: groupBy,
+			StepNs:  stepNs,
+			Limit:   limit,
+		},
+	}, nil
 }
 
 type logPageParams struct {
