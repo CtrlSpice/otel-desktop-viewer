@@ -367,7 +367,10 @@
     rule: false as const,
     tickLength: 0,
     ticks: [0, 50, 100],
-    tickLabelProps: { dx: -8, textAnchor: 'end' as const },
+    tickLabelProps: {
+      dx: -(PLOT_LEFT_INSET_PX + 8),
+      textAnchor: 'end' as const,
+    },
     format: (value: number) => `${value}%`,
   }
 
