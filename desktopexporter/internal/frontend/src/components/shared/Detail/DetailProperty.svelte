@@ -53,6 +53,8 @@
     identifier = false,
     fieldKind = 'field',
     fieldSource,
+    markdown = false,
+    preformatted = false,
   }: {
     fieldName: string
     fieldType: string
@@ -83,6 +85,8 @@
     identifier?: boolean
     fieldKind?: 'field' | 'attribute'
     fieldSource?: string
+    markdown?: boolean
+    preformatted?: boolean
   } = $props()
 
   const copyLoader = $derived.by(() => {
@@ -141,6 +145,16 @@
     (nativeContainer !== undefined || structuredText !== undefined) &&
       !showShell &&
       hasFoldableJsonChildren(nativeContainer ?? typedValue, structuredText)
+  )
+
+  const useBlockClamp = $derived(
+    (markdown || preformatted) &&
+      !value &&
+      !valueLabel &&
+      timestampLabel === undefined &&
+      !identifier &&
+      ((typedValue?.kind === 'string' && typedValue.value.length > 0) ||
+        (!typedValue && fieldType === 'string' && fieldValue.length > 0))
   )
 </script>
 
@@ -247,6 +261,8 @@
     <AttributeValueView
       value={{ kind: 'string', value: fieldValue }}
       path={fieldName}
+      {markdown}
+      {preformatted}
     />
   {:else if value || typedValue || multiline || valueLabel}
     <div class="detail-property__value">
@@ -254,6 +270,8 @@
       {:else if typedValue}<AttributeValueView
           value={typedValue}
           path={fieldName}
+          {markdown}
+          {preformatted}
         />
       {:else}{fieldValue}{#if valueLabel}<span
             class="detail-property__annotation"
@@ -296,6 +314,7 @@
             <ExpandableValue
               value={fieldValue}
               identity={typedValue ?? copyValue ?? fieldValue}
+              blockClamp={useBlockClamp}
             >
               {@render valueBody()}
             </ExpandableValue>

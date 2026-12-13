@@ -225,4 +225,76 @@ describe('ExpandableValue', () => {
       container.querySelector('.detail-pair__value--clamped')
     ).not.toBeNull()
   })
+
+  it('uses max-height block clamping for multi-block markdown when blockClamp is true', async () => {
+    setClipped(true)
+    const markdown = [
+      '# Findings',
+      '',
+      'First paragraph summarizing issue.',
+      '',
+      '- Span timeout in checkout',
+      '- Connection pool saturated',
+    ].join('\n')
+    const { container, rerender } = render(ExpandableValueHarness, {
+      value: markdown,
+      blockClamp: true,
+      renderMarkdown: true,
+    })
+    await tick()
+
+    expect(container.querySelector('.detail-pair__value--clamped')).toBeNull()
+    expect(
+      container.querySelector('.detail-pair__value--clamped-block')
+    ).not.toBeNull()
+    expect(container.querySelector('.markdown-text ul')).not.toBeNull()
+
+    const showMore = screen.getByRole('button', { name: 'Show more' })
+    expect(showMore).toHaveAttribute('aria-expanded', 'false')
+    showMore.click()
+    await tick()
+
+    expect(
+      container.querySelector('.detail-pair__value--clamped-block')
+    ).toBeNull()
+    expect(screen.getByRole('button', { name: 'Show less' })).toHaveAttribute(
+      'aria-expanded',
+      'true'
+    )
+
+    await rerender({
+      value: `${markdown}\n\n- Extra point`,
+      blockClamp: true,
+      renderMarkdown: true,
+    })
+    await tick()
+    expect(
+      container.querySelector('.detail-pair__value--clamped-block')
+    ).not.toBeNull()
+  })
+
+  it('falls back to font-size scaling when computed lineHeight is normal', async () => {
+    const style = document.createElement('div').style
+    style.lineHeight = 'normal'
+    style.fontSize = '14px'
+    const getComputedStyleSpy = vi
+      .spyOn(window, 'getComputedStyle')
+      .mockReturnValue(style)
+    const scrollHeightSpy = vi
+      .spyOn(HTMLElement.prototype, 'scrollHeight', 'get')
+      .mockReturnValue(60)
+    try {
+      // 14 * 1.5 = 21px -> threshold is 21 * 3 + 1 = 64px, so 60px stays unclipped.
+      render(ExpandableValueHarness, {
+        value: 'Short multi-block paragraph',
+        blockClamp: true,
+        renderMarkdown: true,
+      })
+      await tick()
+      expect(screen.queryByRole('button')).not.toBeInTheDocument()
+    } finally {
+      getComputedStyleSpy.mockRestore()
+      scrollHeightSpy.mockRestore()
+    }
+  })
 })

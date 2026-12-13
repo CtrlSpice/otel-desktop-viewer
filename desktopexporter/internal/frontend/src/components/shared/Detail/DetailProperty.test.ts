@@ -3,8 +3,13 @@ import { describe, expect, it, vi } from 'vitest'
 import { render, screen } from '@testing-library/svelte'
 import userEvent from '@testing-library/user-event'
 import DetailProperty from './DetailProperty.svelte'
+import AttributeValue from './AttributeValue.svelte'
 import { foldAll, foldedRanges } from '@codemirror/language'
 import { jsonEditorView } from '@/test/json-editor-helpers'
+import {
+  valuePresentation,
+  valuePresentationKey,
+} from '@/state/value-presentation.svelte'
 import * as detailValue from './detail-value'
 
 describe('DetailProperty copy controls', () => {
@@ -698,5 +703,193 @@ describe('DetailProperty copy controls', () => {
       screen.getByRole('button', { name: 'Expand all nested_json JSON' })
     ).toBeVisible()
     nestedResult.unmount()
+  })
+
+  it('renders non-JSON markdown prose via MarkdownText with blockClamp Show more and preserves exact raw Copy', async () => {
+    const user = userEvent.setup()
+    const copy = vi.spyOn(navigator.clipboard, 'writeText').mockResolvedValue()
+    const style = document.createElement('div').style
+    style.lineHeight = '21px'
+    const getComputedStyleSpy = vi
+      .spyOn(window, 'getComputedStyle')
+      .mockReturnValue(style)
+    const scrollHeightSpy = vi
+      .spyOn(HTMLElement.prototype, 'scrollHeight', 'get')
+      .mockReturnValue(220)
+
+    const mdText = [
+      '# Diagnosis',
+      '',
+      'Root cause identified:',
+      '',
+      '- **Pool exhaustion** in `checkout-api`',
+      '- Downstream `503` retries',
+    ].join('\n')
+
+    try {
+      const view = render(DetailProperty, {
+        fieldName: 'output',
+        fieldType: 'string',
+        typedValue: { kind: 'string', value: mdText },
+        markdown: true,
+        sourceKey: 'case-1',
+      })
+
+      expect(view.container.querySelector('.markdown-text')).not.toBeNull()
+      expect(
+        view.container.querySelector('.markdown-text [role="heading"]')
+      ).toHaveTextContent('Diagnosis')
+      expect(
+        view.container.querySelector('.markdown-text ul')
+      ).toHaveTextContent('Pool exhaustion in checkout-api')
+      expect(
+        view.container.querySelector('.detail-pair__value--clamped')
+      ).toBeNull()
+      expect(
+        view.container.querySelector('.detail-pair__value--clamped-block')
+      ).not.toBeNull()
+
+      const showMore = await screen.findByRole('button', { name: 'Show more' })
+      expect(showMore).toHaveAttribute('aria-expanded', 'false')
+      await user.click(showMore)
+      expect(screen.getByRole('button', { name: 'Show less' })).toHaveAttribute(
+        'aria-expanded',
+        'true'
+      )
+      expect(
+        view.container.querySelector('.detail-pair__value--clamped-block')
+      ).toBeNull()
+
+      await user.click(screen.getByRole('button', { name: 'Copy output' }))
+      expect(copy).toHaveBeenLastCalledWith(mdText)
+      view.unmount()
+    } finally {
+      getComputedStyleSpy.mockRestore()
+      scrollHeightSpy.mockRestore()
+    }
+  })
+
+  it('keeps valid JSON using JsonEditor with folding even when markdown and preformatted are true', async () => {
+    const user = userEvent.setup()
+    const nestedJson = '{"summary":{"nested":{"status":"ok"}}}'
+    const view = render(DetailProperty, {
+      fieldName: 'output',
+      fieldType: 'string',
+      typedValue: { kind: 'string', value: nestedJson },
+      markdown: true,
+      preformatted: true,
+    })
+
+    expect(view.container.querySelector('.markdown-text')).toBeNull()
+    expect(view.container.querySelector('.attribute-value__pre')).toBeNull()
+    const editor = jsonEditorView(view.container)
+    expect(foldedRanges(editor.state).size).toBe(1)
+
+    await user.click(
+      screen.getByRole('button', { name: 'Expand all output JSON' })
+    )
+    expect(foldedRanges(editor.state).size).toBe(0)
+    await user.click(
+      screen.getByRole('button', { name: 'Collapse all output JSON' })
+    )
+    expect(foldedRanges(editor.state).size).toBeGreaterThan(0)
+    view.unmount()
+  })
+
+  it('renders preformatted monospace pre blocks and enforces AttributeValue priority order', () => {
+    const cliTable = [
+      'NAME         READY   STATUS    RESTARTS',
+      'checkout-0   1/1     Running   0',
+      'checkout-1   0/1     Error     3',
+    ].join('\n')
+
+    const preResult = render(DetailProperty, {
+      fieldName: 'output',
+      fieldType: 'string',
+      typedValue: { kind: 'string', value: cliTable },
+      preformatted: true,
+      clampValue: false,
+    })
+    const preEl = preResult.container.querySelector('pre.attribute-value__pre')
+    expect(preEl).not.toBeNull()
+    expect(preEl?.querySelector('code')?.textContent).toBe(cliTable)
+    expect(preResult.container.querySelector('.markdown-text')).toBeNull()
+    preResult.unmount()
+
+    // AttributeValue priority: shell > valid JSON > preformatted > markdown > plain
+    const shellAttr = render(AttributeValue, {
+      value: { kind: 'string', value: '{"k":1}' },
+      path: 'cmd',
+      shell: true,
+      markdown: true,
+      preformatted: true,
+    })
+    expect(shellAttr.container.querySelector('.shell-value')).not.toBeNull()
+    expect(
+      shellAttr.container.querySelector('[aria-label="JSON value of cmd"]')
+    ).toBeNull()
+    expect(
+      shellAttr.container.querySelector('[aria-label="Shell value of cmd"]')
+    ).not.toBeNull()
+    shellAttr.unmount()
+
+    const jsonAttr = render(AttributeValue, {
+      value: { kind: 'string', value: '{"k":1}' },
+      path: 'out',
+      markdown: true,
+      preformatted: true,
+    })
+    expect(jsonAttr.container.querySelector('.cm-editor')).not.toBeNull()
+    expect(
+      jsonAttr.container.querySelector('pre.attribute-value__pre')
+    ).toBeNull()
+    expect(jsonAttr.container.querySelector('.markdown-text')).toBeNull()
+    jsonAttr.unmount()
+
+    const preOverMd = render(AttributeValue, {
+      value: { kind: 'string', value: '# heading\ncol1   col2' },
+      path: 'tool_out',
+      preformatted: true,
+      markdown: true,
+    })
+    expect(
+      preOverMd.container.querySelector('pre.attribute-value__pre')
+    ).not.toBeNull()
+    expect(preOverMd.container.querySelector('.markdown-text')).toBeNull()
+    preOverMd.unmount()
+
+    const defaultPlain = render(AttributeValue, {
+      value: { kind: 'string', value: '# literal heading' },
+      path: 'plain',
+    })
+    expect(defaultPlain.container.querySelector('.markdown-text')).toBeNull()
+    expect(
+      defaultPlain.container.querySelector('pre.attribute-value__pre')
+    ).toBeNull()
+    expect(
+      defaultPlain.container.querySelector('.attribute-value--text')
+    ).toHaveTextContent('# literal heading')
+    defaultPlain.unmount()
+
+    // Verify DetailProperty shell presentation override takes precedence over markdown/preformatted
+    const presKey = valuePresentationKey('eval', 'field', 'command')
+    valuePresentation.setShell(presKey, true)
+    try {
+      const shellProp = render(DetailProperty, {
+        fieldName: 'command',
+        fieldSource: 'eval',
+        fieldType: 'string',
+        typedValue: { kind: 'string', value: 'kubectl get pods' },
+        markdown: true,
+        preformatted: true,
+      })
+      expect(shellProp.container.querySelector('.shell-value')).not.toBeNull()
+      expect(
+        shellProp.container.querySelector('pre.attribute-value__pre')
+      ).toBeNull()
+      shellProp.unmount()
+    } finally {
+      valuePresentation.setShell(presKey, false)
+    }
   })
 })

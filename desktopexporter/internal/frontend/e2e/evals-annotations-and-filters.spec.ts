@@ -551,6 +551,23 @@ test('supports keyboard local tagging, note saving, unified live filters, and pa
     grid.locator(`tr[data-eval-row-id="case:${baseCase2ID}"]`)
   ).toHaveCount(1)
 
+  // Single-run uses the two-section layout (Result + optional Steps) with inline input inside Result.
+  const detailsRegion = page.getByRole('region', {
+    name: 'Evaluation details',
+  })
+  await expect(
+    detailsRegion.locator('[data-detail-section="result"]')
+  ).toHaveCount(1)
+  await expect(
+    detailsRegion.locator('[data-detail-section="input"]')
+  ).toHaveCount(0)
+  await expect(
+    detailsRegion.locator('[data-detail-section="metadata"]')
+  ).toHaveCount(0)
+  await expect(
+    detailsRegion.getByRole('table', { name: 'Test case fields' })
+  ).toContainText('Debug DNS retry timeout')
+
   // Keyboard-only tagging and note saving inside Detail pane.
   const detailsTable = page.getByRole('table', { name: 'Local annotations' })
   await detailsTable.getByRole('button', { name: 'add tag' }).click()
@@ -584,6 +601,22 @@ test('supports keyboard local tagging, note saving, unified live filters, and pa
   await expect(compareAnnotations).toContainText('local · across 2 runs')
   await expect(compareAnnotations).toContainText('bad grader')
 
+  const compareRegion = page.getByRole('region', {
+    name: 'Evaluation comparison details',
+  })
+  await expect(
+    compareRegion.locator('[data-detail-section="results"]')
+  ).toHaveCount(1)
+  await expect(
+    compareRegion.locator('[data-detail-section="input"]')
+  ).toHaveCount(0)
+  await expect(
+    compareRegion.locator('[data-detail-section="metadata"]')
+  ).toHaveCount(0)
+  await expect(
+    compareRegion.getByRole('table', { name: 'Test case input' })
+  ).toContainText('Debug DNS retry timeout')
+
   await page.getByRole('button', { name: 'Outcomes', exact: true }).click()
   const outcomesPopover = page.getByRole('group', { name: 'Outcomes options' })
   await expect(
@@ -592,6 +625,10 @@ test('supports keyboard local tagging, note saving, unified live filters, and pa
   await expect(
     outcomesPopover.getByRole('button', { name: 'Local tag bad grader [1]' })
   ).toBeVisible()
+  await expect(candRunCard.locator('.eval-run-card__inline-action')).toHaveCSS(
+    'opacity',
+    '0'
+  )
 
   const compareAxe = await new AxeBuilder({ page }).include('#app').analyze()
   expect(compareAxe.violations).toEqual([])

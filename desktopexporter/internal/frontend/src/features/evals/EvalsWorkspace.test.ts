@@ -1182,7 +1182,7 @@ describe('EvalsWorkspace and EvalRunTree', () => {
       ).toContain('#4b7535')
     })
 
-    // Select checkout-500-spike case row -> Details pane displays grader, output, target, collapsed Input, and Metadata.
+    // Select checkout-500-spike case row -> Details pane displays grader, output, target, input, and metadata inside Result.
     await fireEvent.click(caseRow!)
     await waitFor(() => {
       const details = screen.getByRole('region', { name: 'Evaluation details' })
@@ -1196,10 +1196,10 @@ describe('EvalsWorkspace and EvalRunTree', () => {
     expect(caseRow).toHaveAttribute('aria-selected', 'true')
     expect(caseRow).toHaveClass('table-row--selected')
     expect(screen.getByText('checkout-api pool exhaustion')).toBeVisible()
-    const inputDetails = screen
-      .getByText('Input', { selector: 'summary span' })
-      .closest('details')
-    expect(inputDetails?.hasAttribute('open')).toBe(false)
+    expect(screen.queryByText('Input', { selector: 'summary span' })).toBeNull()
+    expect(
+      screen.getByRole('table', { name: 'Test case fields' })
+    ).toHaveTextContent('Investigate checkout 500s')
 
     // Select model step row -> highlight moves onto the model step row while keeping the Case overview open.
     await fireEvent.click(modelStepRow!)
@@ -2181,11 +2181,10 @@ describe('EvalsWorkspace and EvalRunTree', () => {
     })
     expect(totalsRow.textContent).not.toContain('pass]')
 
-    // EvalDetails Metadata starts collapsed and shows stored case.metadata without duplicating model or run_name.
-    const metaSummary = screen
-      .getByText('Metadata', { selector: 'summary span' })
-      .closest('summary')!
-    await fireEvent.click(metaSummary)
+    // EvalDetails shows stored case.metadata inline inside Result without duplicating model or run_name.
+    expect(
+      screen.queryByText('Metadata', { selector: 'summary span' })
+    ).toBeNull()
     const metaTable = screen.getByRole('table', { name: 'Test case metadata' })
     expect(within(metaTable).getByText('service')).toBeVisible()
     expect(within(metaTable).getByText('checkout-api')).toBeVisible()
@@ -2245,8 +2244,7 @@ describe('EvalsWorkspace and EvalRunTree', () => {
       expect(within(details).getByText('rca_accuracy')).toBeVisible()
     })
 
-    const inputSummary = screen.getByText('Input').closest('summary')!
-    await fireEvent.click(inputSummary)
+    expect(screen.queryByText('Input', { selector: 'summary span' })).toBeNull()
     await waitFor(() => {
       expect(screen.getByText('agent@bbb444555666:/app$ trace')).toBeVisible()
     })

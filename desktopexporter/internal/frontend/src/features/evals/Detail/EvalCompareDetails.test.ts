@@ -1,8 +1,10 @@
 // @vitest-environment jsdom
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { fireEvent, screen, waitFor, within } from '@testing-library/svelte'
+import { foldedRanges } from '@codemirror/language'
 import EvalCompareDetails from './EvalCompareDetails.svelte'
 import CompareStepTintedCard from './CompareStepTintedCard.svelte'
+import { jsonEditorView } from '@/test/json-editor-helpers'
 import {
   buildEvalComparison,
   serializeEvalComparisonJSON,
@@ -222,7 +224,7 @@ function makeRun(
 }
 
 describe('EvalCompareDetails', () => {
-  it('renders stacked graders without model subtitles, outputs, target, Steps without active-step-banner, hoisted Trace context, collapsed Input, and omits empty Metadata', async () => {
+  it('renders two-section layout with inline input and stacked graders, omits empty metadata, and renders Steps without active-step-banner', async () => {
     const baseRun = makeRun('run-base', 'gpt-5', [
       makeCase({
         results: [
@@ -447,29 +449,26 @@ describe('EvalCompareDetails', () => {
       screen.queryByRole('table', { name: 'Test case metadata' })
     ).toBeNull()
 
-    // Section order: Top Results bubble -> Steps -> Input
+    // Section order: exactly two DetailBubble sections (Results -> Steps) with shared input inline inside Results.
     const scrollContainer = document.querySelector(
       '.detail-stack'
     ) as HTMLElement
-    const topWrap = topDetails.closest('[data-detail-section="results"]')!
+    const topWrap = topDetails.closest<HTMLElement>(
+      '[data-detail-section="results"]'
+    )!
     const stepsWrap = stepsBubble.closest('[data-detail-section="steps"]')!
-    const inputSummary = screen.getByText('Input').closest('summary')!
-    const inputDetails = inputSummary.closest('details')!
-    const inputWrap = inputDetails.closest('[data-detail-section="input"]')!
-    expect([...scrollContainer.children]).toEqual([
-      topWrap,
-      stepsWrap,
-      inputWrap,
-    ])
+    expect([...scrollContainer.children]).toEqual([topWrap, stepsWrap])
+    expect(screen.queryByText('Input', { selector: 'summary span' })).toBeNull()
 
-    // Input collapsed by default, opens on click, and has no repeated inner input row
-    expect(inputDetails.open).toBe(false)
-    await fireEvent.click(inputSummary)
-    await waitFor(() => {
-      expect(inputDetails.open).toBe(true)
-      expect(screen.getByText('Investigate checkout 500s')).toBeVisible()
+    const sharedInputTable = within(topWrap).getByRole('table', {
+      name: 'Test case input',
     })
-    expect(within(inputDetails).queryByRole('table')).not.toBeInTheDocument()
+    expect(
+      within(sharedInputTable).getByText('Investigate checkout 500s')
+    ).toBeVisible()
+    expect(
+      within(sharedInputTable).getByRole('button', { name: 'Copy input' })
+    ).toBeVisible()
   })
 
   it('deduplicates shared stored metadata and labels base rows on differing Compare metadata attributes', async () => {
@@ -551,16 +550,13 @@ describe('EvalCompareDetails', () => {
       runColors: colors,
     })
 
-    const metaSummary = screen
-      .getByText('Metadata', { selector: 'summary span' })
-      .closest('summary')!
-    const metaDetails = metaSummary.closest('details')!
-    expect(metaDetails.open).toBe(false)
-    await fireEvent.click(metaSummary)
-    await waitFor(() => {
-      expect(metaDetails.open).toBe(true)
-    })
-    const metadataFields = document.querySelector(
+    expect(
+      screen.queryByText('Metadata', { selector: 'summary span' })
+    ).toBeNull()
+    const resultsWrap = document.querySelector(
+      '[data-detail-section="results"]'
+    ) as HTMLElement
+    const metadataFields = resultsWrap.querySelector(
       '.compare-metadata-fields'
     ) as HTMLElement
     expect(metadataFields).not.toBeNull()
@@ -580,12 +576,17 @@ describe('EvalCompareDetails', () => {
       within(metadataFields).queryByRole('group', { name: 'trace_id' })
     ).toBeNull()
 
-    // Shared identical case.metadata attributes render once in the metadata table.
+    // Shared identical case.metadata attributes render once in the inline metadata table with origin.
     const sharedTable = within(metadataFields).getByRole('table', {
       name: 'Test case metadata',
     })
     expect(within(sharedTable).getAllByText('checkout-api')).toHaveLength(1)
     expect(within(sharedTable).getAllByText('west')).toHaveLength(1)
+    expect(
+      within(sharedTable).getByRole('button', {
+        name: 'Copy service (metadata)',
+      })
+    ).toBeVisible()
 
     // Differing extras render dot-keyed cards with sr-only labels, floatingTooltip, and visible · base tag.
     const sandboxGroup = within(metadataFields).getByRole('group', {
@@ -2050,7 +2051,7 @@ describe('EvalCompareDetails', () => {
     missingView.unmount()
   })
 
-  it('splits drifted target and auto-opens Input with per-run tinted cards, while keeping matching input/target deduplicated', async () => {
+  it('splits drifted target and input with per-run tinted cards inline inside Results, while keeping matching input and target deduplicated', async () => {
     const baseRun = makeRun('run-base', 'gpt-5', [
       makeCase({
         id: 'case-shared',
@@ -2098,19 +2099,26 @@ describe('EvalCompareDetails', () => {
       runColors,
     })
 
-    // Shared case: single Test case target row and Input closed by default.
+    // Shared case: single Test case target and Test case input tables inline inside Results.
+    const resultsWrap = document.querySelector(
+      '[data-detail-section="results"]'
+    ) as HTMLElement
+    expect(screen.queryByText('Input', { selector: 'summary span' })).toBeNull()
     expect(
-      screen.getByRole('table', { name: 'Test case target' })
+      within(resultsWrap).getByRole('table', { name: 'Test case target' })
     ).toHaveTextContent('pool exhaustion')
     expect(
-      screen.queryByRole('group', { name: 'target comparison' })
+      within(resultsWrap).queryByRole('group', { name: 'target comparison' })
     ).toBeNull()
-    const sharedInputDetails = screen
-      .getByText('Input', { selector: 'summary span' })
-      .closest('details') as HTMLDetailsElement
-    expect(sharedInputDetails.open).toBe(false)
+    const sharedInputTable = within(resultsWrap).getByRole('table', {
+      name: 'Test case input',
+    })
+    expect(sharedInputTable).toHaveTextContent('Investigate checkout 500s')
+    expect(
+      within(resultsWrap).queryByRole('group', { name: 'input comparison' })
+    ).toBeNull()
 
-    // Drifted case: target splits into per-run tinted cards and Input opens automatically.
+    // Drifted case: target and input both split into per-run tinted cards inside Results.
     await view.rerender({
       component: EvalCompareDetails,
       componentProps: {
@@ -2120,8 +2128,10 @@ describe('EvalCompareDetails', () => {
       },
     })
 
-    expect(screen.queryByRole('table', { name: 'Test case target' })).toBeNull()
-    const targetCompareGroup = screen.getByRole('group', {
+    expect(
+      within(resultsWrap).queryByRole('table', { name: 'Test case target' })
+    ).toBeNull()
+    const targetCompareGroup = within(resultsWrap).getByRole('group', {
       name: 'target comparison',
     })
     expect(
@@ -2131,29 +2141,25 @@ describe('EvalCompareDetails', () => {
     expect(within(targetCompareGroup).getByText('Expected v2')).toBeVisible()
     expect(within(targetCompareGroup).getByText('base')).toBeVisible()
 
-    const driftedInputDetails = screen
-      .getByText('Input', { selector: 'summary span' })
-      .closest('details') as HTMLDetailsElement
-    expect(driftedInputDetails.open).toBe(false)
-    expect(driftedInputDetails.querySelector('summary')).toHaveTextContent(
-      /differs/
-    )
-    await fireEvent.click(driftedInputDetails.querySelector('summary')!)
-    await waitFor(() => {
-      expect(driftedInputDetails.open).toBe(true)
-    })
     expect(
-      driftedInputDetails.querySelectorAll('.compare-step-tinted-card')
+      within(resultsWrap).queryByRole('table', { name: 'Test case input' })
+    ).toBeNull()
+    const inputCompareGroup = within(resultsWrap).getByRole('group', {
+      name: 'input comparison',
+    })
+    expect(inputCompareGroup).toHaveTextContent(/differs/)
+    expect(
+      inputCompareGroup.querySelectorAll('.compare-step-tinted-card')
     ).toHaveLength(2)
     expect(
-      within(driftedInputDetails).getByText('Prompt v1 for root cause')
+      within(inputCompareGroup).getByText('Prompt v1 for root cause')
     ).toBeVisible()
     expect(
-      within(driftedInputDetails).getByText('Prompt v2 with extra context')
+      within(inputCompareGroup).getByText('Prompt v2 with extra context')
     ).toBeVisible()
 
     await fireEvent.click(
-      screen.getByRole('button', {
+      within(inputCompareGroup).getByRole('button', {
         name: 'Copy compared inputs',
       })
     )
@@ -2880,10 +2886,17 @@ describe('EvalCompareDetails', () => {
     const aside = cardWithTrial!.querySelector<HTMLElement>(
       '.compare-step-tinted-card__aside'
     )!
-    expect(within(aside).getByText('base')).toBeVisible()
+    const baseBadge = within(aside).getByText('base')
+    const copyWrap = aside.querySelector('.compare-step-tinted-card__copy')!
+    expect(baseBadge).toBeVisible()
+    expect(copyWrap).not.toBeNull()
+    // Keep Copy to the left of flush-right base so scrolling content never crowds base.
     expect(
-      aside.querySelector('.compare-step-tinted-card__copy')
-    ).not.toBeNull()
+      Boolean(
+        copyWrap.compareDocumentPosition(baseBadge) &
+        Node.DOCUMENT_POSITION_FOLLOWING
+      )
+    ).toBe(true)
     withTrial.unmount()
 
     const withoutTrial = renderWithContexts(CompareStepTintedCard, {
@@ -2900,5 +2913,213 @@ describe('EvalCompareDetails', () => {
     )
     expect(Array.from(cardWithoutTrial!.children)).toHaveLength(3)
     withoutTrial.unmount()
+  })
+
+  it('renders non-diffed case output and input markdown via MarkdownText while keeping Diff ON inline diff and JSON folding intact', async () => {
+    const mdBaseOutput = '## Root Cause\n\nCheck **pool** configuration.'
+    const mdTargetOutput = '## Root Cause\n\nCheck **timeout** configuration.'
+    const mdInput =
+      '# Investigation Prompt\n\n- Check `checkout-api`\n- Verify retries'
+    const jsonTarget = '{"nested":{"expected":true}}'
+
+    const baseRun = makeRun('run-base', 'gpt-5', [
+      makeCase({
+        input: { kind: 'string', value: mdInput },
+        target: { kind: 'string', value: jsonTarget },
+        results: [
+          makeResult({
+            id: 'r-b-md',
+            output: { kind: 'string', value: mdBaseOutput },
+          }),
+        ],
+      }),
+    ])
+    const targetRun = makeRun('run-target', 'claude-sonnet', [
+      makeCase({
+        input: { kind: 'string', value: mdInput },
+        target: { kind: 'string', value: jsonTarget },
+        results: [
+          makeResult({
+            id: 'r-t-md',
+            output: { kind: 'string', value: mdTargetOutput },
+          }),
+        ],
+      }),
+    ])
+
+    const model = buildEvalComparison(baseRun, [targetRun])
+    const runColors = new Map([
+      ['run-base', '#68a5d5'],
+      ['run-target', '#f0a65b'],
+    ])
+
+    const view = renderWithContexts(EvalCompareDetails, {
+      model,
+      row: model.rows[0]!,
+      runColors,
+    })
+
+    const outputGroup = screen.getByRole('group', { name: 'output comparison' })
+    const cards = outputGroup.querySelectorAll<HTMLElement>(
+      '.stacked-output-card'
+    )
+    // Base output always renders via MarkdownText, while target defaults to inline Diff when overlap exists.
+    expect(cards[0]!.querySelector('.markdown-text strong')).toHaveTextContent(
+      'pool'
+    )
+    const diffBtn = within(outputGroup).getByRole('button', { name: 'Diff' })
+    expect(diffBtn).toHaveAttribute('aria-pressed', 'true')
+    expect(cards[1]!.querySelector('del')).toHaveTextContent('pool')
+    expect(cards[1]!.querySelector('ins')).toHaveTextContent('timeout')
+
+    // Toggling Diff OFF renders non-diffed candidate output with MarkdownText.
+    await fireEvent.click(diffBtn)
+    expect(diffBtn).toHaveAttribute('aria-pressed', 'false')
+    expect(cards[1]!.querySelector('.markdown-text strong')).toHaveTextContent(
+      'timeout'
+    )
+
+    // Inline shared Markdown input renders via MarkdownText, and nested JSON target retains JsonEditor folding.
+    const inputTable = screen.getByRole('table', { name: 'Test case input' })
+    expect(inputTable.querySelector('.markdown-text ul')).toHaveTextContent(
+      'Check checkout-api'
+    )
+    const targetTable = screen.getByRole('table', { name: 'Test case target' })
+    expect(foldedRanges(jsonEditorView(targetTable).state).size).toBe(1)
+
+    view.unmount()
+  })
+
+  it('formats Compare tool step outputs as monospace pre blocks and model step outputs as Markdown across shared and differing cards', async () => {
+    const cliBase = 'POD      STATUS\nweb-0    Running'
+    const cliTarget = 'POD      STATUS\nweb-0    CrashLoop'
+    const sharedModelMd = '### Plan\n\n- Inspect logs first'
+    const nestedJsonStep = '{"tool":{"result":{"rows":2}}}'
+
+    const baseRun = makeRun('run-base', 'gpt-5', [
+      makeCase({
+        results: [
+          makeResult({
+            id: 'res-base-fmt',
+            steps: [
+              makeStep({
+                id: 's-b-1',
+                ordinal: 0,
+                kind: 'model',
+                name: 'reason',
+                output: { kind: 'string', value: sharedModelMd },
+              }),
+              makeStep({
+                id: 's-b-2',
+                ordinal: 1,
+                kind: 'tool',
+                name: 'kubectl_get',
+                output: { kind: 'string', value: cliBase },
+              }),
+              makeStep({
+                id: 's-b-3',
+                ordinal: 2,
+                kind: 'tool',
+                name: 'kubectl_json',
+                output: { kind: 'string', value: nestedJsonStep },
+              }),
+            ],
+          }),
+        ],
+      }),
+    ])
+    const targetRun = makeRun('run-target', 'claude-sonnet', [
+      makeCase({
+        results: [
+          makeResult({
+            id: 'res-target-fmt',
+            steps: [
+              makeStep({
+                id: 's-t-1',
+                ordinal: 0,
+                kind: 'model',
+                name: 'reason',
+                output: { kind: 'string', value: sharedModelMd },
+              }),
+              makeStep({
+                id: 's-t-2',
+                ordinal: 1,
+                kind: 'tool',
+                name: 'kubectl_get',
+                output: { kind: 'string', value: cliTarget },
+              }),
+              makeStep({
+                id: 's-t-3',
+                ordinal: 2,
+                kind: 'tool',
+                name: 'kubectl_json',
+                output: { kind: 'string', value: nestedJsonStep },
+              }),
+            ],
+          }),
+        ],
+      }),
+    ])
+
+    const model = buildEvalComparison(baseRun, [targetRun])
+    const view = renderWithContexts(EvalCompareDetails, {
+      model,
+      row: model.rows[0]!,
+      runColors: new Map([
+        ['run-base', '#68a5d5'],
+        ['run-target', '#f0a65b'],
+      ]),
+    })
+
+    const stepsSection = screen
+      .getByText('Steps')
+      .closest('[data-detail-section="steps"]') as HTMLElement
+    const pager = within(stepsSection).getByRole('group', {
+      name: 'step navigation',
+    })
+    const stepFields = within(stepsSection).getByRole('table', {
+      name: 'Selected step fields',
+    })
+
+    // Step 1: shared model step renders Markdown via DetailProperty.
+    expect(pager).toHaveTextContent('1 / 3 steps')
+    const sharedModelOut = within(stepFields).getByRole('group', {
+      name: 'output',
+    })
+    expect(
+      sharedModelOut.querySelector('.markdown-text [role="heading"]')
+    ).toHaveTextContent('Plan')
+
+    // Step 2: differing tool outputs render aligned monospace pre in CompareStepTintedCard.
+    await fireEvent.click(
+      within(pager).getByRole('button', { name: 'Next step' })
+    )
+    await waitFor(() => {
+      expect(pager).toHaveTextContent('2 / 3 steps')
+    })
+    const toolCompareOut = within(stepFields).getByRole('group', {
+      name: 'output',
+    })
+    const preBlocks = toolCompareOut.querySelectorAll(
+      'pre.attribute-value__pre'
+    )
+    expect(preBlocks).toHaveLength(2)
+    expect(preBlocks[0]?.textContent).toBe(cliBase)
+    expect(preBlocks[1]?.textContent).toBe(cliTarget)
+
+    // Step 3: shared valid JSON tool output keeps JsonEditor folding intact.
+    await fireEvent.click(
+      within(pager).getByRole('button', { name: 'Next step' })
+    )
+    await waitFor(() => {
+      expect(pager).toHaveTextContent('3 / 3 steps')
+    })
+    const jsonCompareOut = within(stepFields).getByRole('group', {
+      name: 'output',
+    })
+    expect(jsonCompareOut.querySelector('pre.attribute-value__pre')).toBeNull()
+    expect(foldedRanges(jsonEditorView(jsonCompareOut).state).size).toBe(1)
+
+    view.unmount()
   })
 })

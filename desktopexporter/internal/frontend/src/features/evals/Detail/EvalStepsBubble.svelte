@@ -42,6 +42,7 @@
   import {
     atomicTraceRef,
     isEvalStepFailed,
+    isToolStepKind,
     stepDisplayName,
     type EvalFocusedStep,
     type EvalStepJumpRequest,
@@ -1212,11 +1213,21 @@
 
 {#snippet compareAttributeCard(field: CompareStepAttributeField)}
   {#if field.sharedValue}
+    {@const isOutput = field.key === 'output'}
+    {@const sharedAllTool =
+      isOutput &&
+      field.items.length > 0 &&
+      field.items.every(item => isToolStepKind(item.entry.step.kind))}
+    {@const sharedAnyTool =
+      isOutput &&
+      field.items.some(item => isToolStepKind(item.entry.step.kind))}
     <DetailProperty
       fieldName={field.key}
       fieldType={field.sharedValue.kind}
       typedValue={field.sharedValue}
       jsonText={structuredValueText(field.sharedValue)}
+      preformatted={sharedAllTool}
+      markdown={isOutput && !sharedAnyTool}
       clampValue={false}
       sourceKey={field.sharedSourceKey}
     />
@@ -1232,6 +1243,8 @@
           <div class="detail-property__body">
             <div class="compare-step-tinted-list">
               {#each field.items as item (item.id)}
+                {@const isOutput = field.key === 'output'}
+                {@const isTool = isToolStepKind(item.entry.step.kind)}
                 <CompareStepTintedCard
                   runName={item.entry.group.name}
                   trialLabel={item.entry.group.trialLabel}
@@ -1239,6 +1252,8 @@
                   color={item.entry.group.color}
                   fieldName={field.key}
                   value={item.value}
+                  preformatted={isOutput && isTool}
+                  markdown={isOutput && !isTool}
                   sourceKey={item.sourceKey}
                   path={`step-${field.key}-${item.entry.group.runID}-${item.entry.step.id}`}
                 />
@@ -1613,11 +1628,14 @@
                 />
               {/if}
               {#if stepOutput}
+                {@const isTool = isToolStepKind(activeStep.kind)}
                 <DetailProperty
                   fieldName="output"
                   fieldType={stepOutput.kind}
                   typedValue={stepOutput}
                   jsonText={structuredValueText(stepOutput)}
+                  preformatted={isTool}
+                  markdown={!isTool}
                   clampValue={false}
                   sourceKey={stepSourceKey}
                 />

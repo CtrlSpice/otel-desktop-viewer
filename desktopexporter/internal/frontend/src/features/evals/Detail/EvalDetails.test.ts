@@ -1,8 +1,10 @@
 // @vitest-environment jsdom
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { fireEvent, screen, waitFor, within } from '@testing-library/svelte'
+import { foldedRanges } from '@codemirror/language'
 import EvalDetails from './EvalDetails.svelte'
 import EvalStepsBubble from './EvalStepsBubble.svelte'
+import { jsonEditorView } from '@/test/json-editor-helpers'
 import StepsBarcode from '../StepsBarcode.svelte'
 import StepTraceLink from '../StepTraceLink.svelte'
 import { clearEvalTelemetryCache } from '../eval-telemetry-links'
@@ -701,7 +703,7 @@ describe('EvalDetails component', () => {
     view.unmount()
   })
 
-  it('renders Test case graders, output, target, collapsed Input, omits empty Metadata, and renders stored attributes when present', async () => {
+  it('renders Test case graders, output, target, and input inside Result, omits empty metadata, and renders stored attributes inline with origin labels', async () => {
     const emptyMetaRun = makeDetailRun()
     const emptySelection = resolveEvalSelection(emptyMetaRun, 'case:case-1')
     const view = renderWithContexts(EvalDetails, {
@@ -709,7 +711,7 @@ describe('EvalDetails component', () => {
       loading: false,
     })
 
-    // Top collapsible section is labeled "Result".
+    // Only two top-level DetailBubble sections exist: Result and Steps.
     const topSummary = screen
       .getByText('Result', { selector: 'summary span' })
       .closest('summary')!
@@ -717,11 +719,17 @@ describe('EvalDetails component', () => {
     expect(topDetails.open).toBe(true)
 
     const topScroll = topDetails.closest('.detail-stack') as HTMLElement
-    const topWrap = topDetails.closest('[data-detail-section="result"]')!
+    const topWrap = topDetails.closest<HTMLElement>(
+      '[data-detail-section="result"]'
+    )!
     const stepsWrapEl = screen
       .getByText('Steps')
       .closest('[data-detail-section="steps"]')!
-    expect([...topScroll.children].slice(0, 2)).toEqual([topWrap, stepsWrapEl])
+    expect([...topScroll.children]).toEqual([topWrap, stepsWrapEl])
+    expect(screen.queryByText('Input', { selector: 'summary span' })).toBeNull()
+    expect(
+      screen.queryByText('Metadata', { selector: 'summary span' })
+    ).toBeNull()
 
     await fireEvent.click(topSummary)
     await waitFor(() => {
@@ -740,13 +748,10 @@ describe('EvalDetails component', () => {
 
     // Empty Metadata is omitted completely when metadata and extras are null.
     expect(
-      screen.queryByText('Metadata', { selector: 'summary span' })
-    ).toBeNull()
-    expect(
       screen.queryByRole('table', { name: 'Test case metadata' })
     ).toBeNull()
 
-    // Output and target are rendered vertically via DetailProperty.
+    // Output, target, and input render vertically inside Test case fields.
     const caseFields = screen.getByRole('table', { name: 'Test case fields' })
     expect(
       within(caseFields).getByRole('group', { name: 'output' })
@@ -754,22 +759,17 @@ describe('EvalDetails component', () => {
     expect(
       within(caseFields).getByRole('group', { name: 'target' })
     ).toBeVisible()
+    const inputGroup = within(caseFields).getByRole('group', { name: 'input' })
+    expect(inputGroup).toBeVisible()
+    expect(
+      within(inputGroup).getByText('Investigate checkout 500s')
+    ).toBeVisible()
+    expect(
+      within(inputGroup).getByRole('button', { name: 'Copy input' })
+    ).toBeVisible()
     expect(
       screen.getByText('checkout-api connection pool exhaustion')
     ).toBeVisible()
-
-    // Input DetailBubble starts collapsed, expands on click, and renders no redundant inner input row.
-    const inputSummary = screen
-      .getByText('Input', { selector: 'summary span' })
-      .closest('summary')!
-    const inputDetails = inputSummary.closest('details')!
-    expect(inputDetails.open).toBe(false)
-    await fireEvent.click(inputSummary)
-    await waitFor(() => {
-      expect(inputDetails.open).toBe(true)
-      expect(screen.getByText('Investigate checkout 500s')).toBeVisible()
-    })
-    expect(within(inputDetails).queryByRole('table')).not.toBeInTheDocument()
 
     // Re-render with stored case.metadata + result.extras attributes.
     const populatedRun: EvalRunDetail = {
@@ -816,22 +816,27 @@ describe('EvalDetails component', () => {
       },
     })
 
-    // Metadata renders only stored metadata/extras attributes (collapsed by default) without duplicated totals or run info.
-    const metaSummary = screen
-      .getByText('Metadata', { selector: 'summary span' })
-      .closest('summary')!
-    const metaDetails = metaSummary.closest('details')!
-    expect(metaDetails.open).toBe(false)
-    await fireEvent.click(metaSummary)
-    await waitFor(() => {
-      expect(metaDetails.open).toBe(true)
-    })
-    const metadataTable = screen.getByRole('table', {
+    // Still two sections total: stored metadata renders inline inside Result with origin labels.
+    expect([...topScroll.children]).toEqual([topWrap, stepsWrapEl])
+    expect(
+      screen.queryByText('Metadata', { selector: 'summary span' })
+    ).toBeNull()
+    const metadataTable = within(topWrap).getByRole('table', {
       name: 'Test case metadata',
     })
     expect(within(metadataTable).getByText('checkout-svc')).toBeVisible()
     expect(within(metadataTable).getByText('ca-central-1')).toBeVisible()
     expect(within(metadataTable).getByText('harbor-k8s')).toBeVisible()
+    expect(
+      within(metadataTable).getByRole('button', {
+        name: 'Copy service (metadata)',
+      })
+    ).toBeVisible()
+    expect(
+      within(metadataTable).getByRole('button', {
+        name: 'Copy sandbox (extras)',
+      })
+    ).toBeVisible()
     expect(
       within(metadataTable).queryByText('21,400 (16,000 in / 5,400 out)')
     ).toBeNull()
@@ -841,17 +846,20 @@ describe('EvalDetails component', () => {
     expect(within(metadataTable).queryByText('gpt-5')).toBeNull()
     expect(within(metadataTable).queryByText('codex-cli')).toBeNull()
 
-    // Section order: Graders -> Output/Target -> Input -> Metadata.
-    const textOrder = document.body.textContent ?? ''
+    // Section order inside Result: Graders -> Output/Target/Input -> Test case metadata.
+    const resultTextOrder = topWrap.textContent ?? ''
     expect(
-      textOrder.indexOf('Graders') >= 0 || textOrder.indexOf('reward') >= 0
+      resultTextOrder.indexOf('reward') >= 0 ||
+        resultTextOrder.indexOf('Graders') >= 0
     ).toBe(true)
     expect(
-      textOrder.indexOf('Correctly diagnosed connection pool exhaustion.')
-    ).toBeLessThan(textOrder.indexOf('target'))
-    expect(textOrder.indexOf('target')).toBeLessThan(textOrder.indexOf('Input'))
-    expect(textOrder.indexOf('Input')).toBeLessThan(
-      textOrder.indexOf('Metadata')
+      resultTextOrder.indexOf('Correctly diagnosed connection pool exhaustion.')
+    ).toBeLessThan(resultTextOrder.indexOf('target'))
+    expect(resultTextOrder.indexOf('target')).toBeLessThan(
+      resultTextOrder.indexOf('Investigate checkout 500s')
+    )
+    expect(resultTextOrder.indexOf('Investigate checkout 500s')).toBeLessThan(
+      resultTextOrder.indexOf('checkout-svc')
     )
 
     view.unmount()
@@ -3250,6 +3258,236 @@ describe('EvalDetails component', () => {
       { scopeKind: 'experiment', evaluation: '', scopeKey: 'run-summary-only' },
       'candidate'
     )
+
+    view.unmount()
+  })
+
+  it('renders case output, target, and input markdown with block clamping while keeping valid JSON foldable', async () => {
+    const style = document.createElement('div').style
+    style.lineHeight = '21px'
+    const getComputedStyleSpy = vi
+      .spyOn(window, 'getComputedStyle')
+      .mockReturnValue(style)
+    const scrollHeightSpy = vi
+      .spyOn(HTMLElement.prototype, 'scrollHeight', 'get')
+      .mockReturnValue(200)
+
+    try {
+      const baseRun = makeDetailRun()
+      const mdOutput = [
+        '# Root Cause',
+        '',
+        'Observed `503` spikes in `checkout-api`:',
+        '',
+        '- **Max pool**: 32 connections',
+        '- **Mitigation**: increase idle timeout',
+      ].join('\n')
+      const mdTarget = '**Expected**: pool exhaustion mitigation'
+      const nestedJsonInput = '{"request":{"filters":{"service":"checkout"}}}'
+
+      const runWithFormattedCase: EvalRunDetail = {
+        ...baseRun,
+        cases: [
+          {
+            ...baseRun.cases[0]!,
+            input: { kind: 'string', value: nestedJsonInput },
+            target: { kind: 'string', value: mdTarget },
+            results: [
+              {
+                ...baseRun.cases[0]!.results[0]!,
+                output: { kind: 'string', value: mdOutput },
+              },
+            ],
+          },
+        ],
+      }
+
+      const view = renderWithContexts(EvalDetails, {
+        selection: resolveEvalSelection(runWithFormattedCase, 'case:case-1'),
+        loading: false,
+      })
+
+      const caseFields = screen.getByRole('table', { name: 'Test case fields' })
+      const outputGroup = within(caseFields).getByRole('group', {
+        name: 'output',
+      })
+      const targetGroup = within(caseFields).getByRole('group', {
+        name: 'target',
+      })
+      const inputGroup = within(caseFields).getByRole('group', {
+        name: 'input',
+      })
+
+      expect(
+        outputGroup.querySelector('.markdown-text [role="heading"]')
+      ).toHaveTextContent('Root Cause')
+      expect(
+        outputGroup.querySelector('.detail-pair__value--clamped-block')
+      ).not.toBeNull()
+      const outputToggle = within(outputGroup).getByRole('button', {
+        name: 'Show more',
+      })
+      await fireEvent.click(outputToggle)
+      expect(
+        outputGroup.querySelector('.detail-pair__value--clamped-block')
+      ).toBeNull()
+      expect(
+        within(outputGroup).getByRole('button', { name: 'Show less' })
+      ).toHaveAttribute('aria-expanded', 'true')
+
+      expect(
+        targetGroup.querySelector('.markdown-text strong')
+      ).toHaveTextContent('Expected')
+
+      // Valid nested JSON in input keeps JsonEditor and Collapse/Expand controls intact.
+      expect(inputGroup.querySelector('.markdown-text')).toBeNull()
+      const inputEditor = jsonEditorView(inputGroup)
+      expect(foldedRanges(inputEditor.state).size).toBe(1)
+      await fireEvent.click(
+        within(inputGroup).getByRole('button', {
+          name: 'Expand all input JSON',
+        })
+      )
+      expect(foldedRanges(inputEditor.state).size).toBe(0)
+
+      view.unmount()
+    } finally {
+      getComputedStyleSpy.mockRestore()
+      scrollHeightSpy.mockRestore()
+    }
+  })
+
+  it('formats tool step outputs as monospace preformatted blocks and model step outputs as Markdown while preserving JSON folding', async () => {
+    const cliTable = [
+      'POD              READY   STATUS    RESTARTS',
+      'checkout-7d9b    1/1     Running   0',
+      'checkout-8a1c    0/1     OOMKill   4',
+    ].join('\n')
+    const modelProse = [
+      '## Next Investigation Step',
+      '',
+      'Found OOMKill on `checkout-8a1c`:',
+      '',
+      '- Check memory limits',
+    ].join('\n')
+    const nestedToolJson =
+      '{"pods":[{"name":"checkout-8a1c","status":{"oom":true}}]}'
+
+    const baseRun = makeDetailRun()
+    const runWithFormattedSteps: EvalRunDetail = {
+      ...baseRun,
+      cases: [
+        {
+          ...baseRun.cases[0]!,
+          results: [
+            {
+              ...baseRun.cases[0]!.results[0]!,
+              steps: [
+                {
+                  ...baseRun.cases[0]!.results[0]!.steps[0]!,
+                  id: 'st-model-md',
+                  ordinal: 0,
+                  kind: 'model',
+                  name: 'gpt-5',
+                  output: { kind: 'string', value: modelProse },
+                  extras: {
+                    kind: 'map',
+                    value: [
+                      {
+                        key: 'reasoning_content',
+                        value: {
+                          kind: 'string',
+                          value: 'Inspect pod status before scaling.',
+                        },
+                      },
+                    ],
+                  },
+                },
+                {
+                  ...baseRun.cases[0]!.results[0]!.steps[1]!,
+                  id: 'st-tool-pre',
+                  ordinal: 1,
+                  kind: 'tool',
+                  name: 'kubectl_get_pods',
+                  output: { kind: 'string', value: cliTable },
+                },
+                {
+                  ...baseRun.cases[0]!.results[0]!.steps[1]!,
+                  id: 'st-tool-json',
+                  ordinal: 2,
+                  kind: 'tool',
+                  name: 'kubectl_json',
+                  output: { kind: 'string', value: nestedToolJson },
+                },
+              ],
+            },
+          ],
+        },
+      ],
+    }
+
+    const view = renderWithContexts(EvalDetails, {
+      selection: resolveEvalSelection(runWithFormattedSteps, 'case:case-1'),
+      loading: false,
+    })
+
+    const stepsSection = screen
+      .getByText('Steps')
+      .closest('[data-detail-section="steps"]') as HTMLElement
+    const pager = within(stepsSection).getByRole('group', {
+      name: 'step navigation',
+    })
+    const stepFields = within(stepsSection).getByRole('table', {
+      name: 'Selected step fields',
+    })
+
+    // First step is tool error st-tool-pre by default failure focus? Both st-tool-* have hasError: true from template step[1].
+    // Jump cleanly via First / Next to verify every step deterministically.
+    await fireEvent.click(
+      within(pager).getByRole('button', { name: 'First step' })
+    )
+    await waitFor(() => {
+      expect(pager).toHaveTextContent('1 / 3 steps')
+    })
+
+    const modelOutGroup = within(stepFields).getByRole('group', {
+      name: 'output',
+    })
+    expect(modelOutGroup.querySelector('.markdown-text')).not.toBeNull()
+    expect(
+      modelOutGroup.querySelector('.markdown-text [role="heading"]')
+    ).toHaveTextContent('Next Investigation Step')
+    expect(
+      within(stepFields)
+        .getByRole('group', { name: 'extras' })
+        .querySelector('.cm-editor')
+    ).not.toBeNull()
+
+    await fireEvent.click(
+      within(pager).getByRole('button', { name: 'Next step' })
+    )
+    await waitFor(() => {
+      expect(pager).toHaveTextContent('2 / 3 steps')
+    })
+    const toolOutGroup = within(stepFields).getByRole('group', {
+      name: 'output',
+    })
+    const preBlock = toolOutGroup.querySelector('pre.attribute-value__pre')
+    expect(preBlock).not.toBeNull()
+    expect(preBlock?.querySelector('code')?.textContent).toBe(cliTable)
+    expect(toolOutGroup.querySelector('.markdown-text')).toBeNull()
+
+    await fireEvent.click(
+      within(pager).getByRole('button', { name: 'Next step' })
+    )
+    await waitFor(() => {
+      expect(pager).toHaveTextContent('3 / 3 steps')
+    })
+    const jsonToolGroup = within(stepFields).getByRole('group', {
+      name: 'output',
+    })
+    expect(jsonToolGroup.querySelector('pre.attribute-value__pre')).toBeNull()
+    expect(foldedRanges(jsonEditorView(jsonToolGroup).state).size).toBe(1)
 
     view.unmount()
   })

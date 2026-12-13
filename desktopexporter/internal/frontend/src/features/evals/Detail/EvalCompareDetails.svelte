@@ -544,6 +544,8 @@
           erroredRuns.length > 0 ||
           outputEntries.length > 0 ||
           targetEntries.length > 0 ||
+          inputEntries.length > 0 ||
+          compareMetadataGroups.length > 0 ||
           compareAnnotationTarget !== null
       : false
   )
@@ -551,21 +553,6 @@
     hasCompareResultsBody || Boolean(error) || Boolean(downloadRead.error)
   )
 </script>
-
-{#snippet inputDiffersSuffix()}
-  {#if active && !active.row.input && inputEntries.length > 1}
-    <span class="shrink-0 text-xs text-subtle">· differs</span>
-  {/if}
-{/snippet}
-
-{#snippet metadataCountSuffix()}
-  <span
-    class="badge-count shrink-0"
-    aria-label={`${compareMetadataGroups.length.toLocaleString()} attributes`}
-  >
-    [{compareMetadataGroups.length.toLocaleString()}]
-  </span>
-{/snippet}
 
 {#snippet renderCompareCardTitle(
   name: string,
@@ -977,6 +964,7 @@
                             <AttributeValueView
                               value={outItem.value}
                               path={`output-${item.runID}-${outItem.id}`}
+                              markdown={true}
                             />
                           {/if}
                         {/each}
@@ -999,6 +987,7 @@
                       fieldType={active.row.target.kind}
                       typedValue={active.row.target}
                       jsonText={structuredValueText(active.row.target)}
+                      markdown={true}
                       sourceKey={active}
                     />
                   </tbody>
@@ -1023,8 +1012,69 @@
                       color={colorForRun(item.runID)}
                       fieldName="target"
                       value={item.value}
+                      markdown={true}
                       sourceKey={`${encodeURIComponent(item.runID)}:${encodeURIComponent(active.row.caseID)}:target`}
                       path={`target-${item.runID}`}
+                    />
+                  {/each}
+                </div>
+              </div>
+            {/if}
+
+            {#if active.row.input}
+              <div class="eval-compare-details__section">
+                <table
+                  class="detail-fields w-full"
+                  aria-label="Test case input"
+                >
+                  <tbody>
+                    <DetailProperty
+                      fieldName="input"
+                      fieldType={active.row.input.kind}
+                      typedValue={active.row.input}
+                      jsonText={structuredValueText(active.row.input)}
+                      markdown={true}
+                      sourceKey={active}
+                    />
+                  </tbody>
+                </table>
+              </div>
+            {:else if inputEntries.length > 0}
+              <div
+                class="detail-property__group"
+                role="group"
+                aria-label="input comparison"
+              >
+                <div class="detail-property__header">
+                  <div class="detail-property__heading">
+                    <span class="detail-property__key">
+                      input{#if !active.row.input && inputEntries.length > 1}<span
+                          class="text-subtle"
+                        >
+                          {' · '}
+                        </span><span class="detail-property__origin">
+                          differs
+                        </span>{/if}
+                    </span>
+                  </div>
+                  <ValueCopyButton
+                    label="compared inputs"
+                    tooltip="Copy compared inputs"
+                    loadText={loadAllInputsText}
+                    sourceKey={active}
+                  />
+                </div>
+                <div class="compare-step-tinted-list">
+                  {#each inputEntries as item (item.runID)}
+                    <CompareStepTintedCard
+                      runName={item.name}
+                      isBase={item.isBase}
+                      color={colorForRun(item.runID)}
+                      fieldName="input"
+                      value={item.value}
+                      markdown={true}
+                      sourceKey={`${encodeURIComponent(item.runID)}:${encodeURIComponent(active.row.caseID)}:input`}
+                      path={`input-${item.runID}`}
                     />
                   {/each}
                 </div>
@@ -1064,6 +1114,103 @@
                 </table>
               </div>
             {/if}
+
+            {#if compareMetadataGroups.length > 0}
+              <div class="compare-metadata-fields">
+                {#each compareMetadataBlocks as block (block.id)}
+                  {#if block.kind === 'shared'}
+                    <table
+                      class="detail-fields w-full"
+                      aria-label="Test case metadata"
+                    >
+                      <tbody>
+                        {#each block.items as group (group.id)}
+                          {#if group.sharedValue}
+                            <DetailProperty
+                              fieldName={group.key}
+                              origin={group.origin ??
+                                (group.id.startsWith('meta:')
+                                  ? 'metadata'
+                                  : 'extras')}
+                              fieldType={group.sharedValue.kind}
+                              typedValue={group.sharedValue}
+                              fieldKind="attribute"
+                              fieldSource="eval"
+                              sourceKey={active}
+                            />
+                          {/if}
+                        {/each}
+                      </tbody>
+                    </table>
+                  {:else}
+                    {@const group = block.group}
+                    {@const metaOrigin =
+                      group.origin ??
+                      (group.id.startsWith('meta:') ? 'metadata' : 'extras')}
+                    <div
+                      class="detail-property__card item-state"
+                      role="group"
+                      aria-label={group.key}
+                    >
+                      <div class="detail-property__header">
+                        <div class="detail-property__heading">
+                          <span class="detail-property__key">
+                            {group.key}<span class="text-subtle">
+                              {' · '}
+                            </span><span class="detail-property__origin">
+                              {metaOrigin}
+                            </span>
+                          </span>
+                        </div>
+                      </div>
+                      <div class="detail-property__body">
+                        <div class="dot-metric-list">
+                          {#each group.rows as mRow (mRow.id)}
+                            <div
+                              class="dot-metric-row"
+                              use:floatingTooltip={mRow.isBase
+                                ? `${mRow.label} · base`
+                                : mRow.label}
+                            >
+                              <div class="dot-metric-row__left">
+                                <span
+                                  class="eval-dot dot-metric-row__dot shrink-0"
+                                  style:background-color={colorForRun(
+                                    mRow.runID
+                                  )}
+                                  aria-hidden="true"
+                                ></span>
+                                <span class="sr-only">
+                                  {mRow.label}{mRow.isBase
+                                    ? ' (base)'
+                                    : ''}:{' '}
+                                </span>
+                                {#if mRow.qualifier}
+                                  <span class="shrink-0 text-xs text-subtle">
+                                    {mRow.qualifier}
+                                  </span>
+                                {/if}
+                                <div class="dot-metric-row__val min-w-0">
+                                  <AttributeValueView
+                                    value={mRow.value}
+                                    path={`${group.key}-${mRow.id}`}
+                                  />
+                                </div>
+                                {#if mRow.isBase}
+                                  <span class="shrink-0 text-xs text-secondary">
+                                    · base
+                                  </span>
+                                {/if}
+                              </div>
+                            </div>
+                          {/each}
+                        </div>
+                      </div>
+                    </div>
+                  {/if}
+                {/each}
+              </div>
+            {/if}
           </div>
         {/if}
       </DetailBubble>
@@ -1084,154 +1231,10 @@
       />
     {/snippet}
 
-    {#snippet inputSection()}
-      <DetailBubble
-        label="Input"
-        labelSuffix={inputDiffersSuffix}
-        initialOpen={false}
-      >
-        {#snippet action()}
-          {#if active.row.input}
-            <ValueCopyButton
-              label="input"
-              tooltip="Copy input"
-              text={attributeValueCopy(active.row.input)}
-              sourceKey={active}
-            />
-          {:else if inputEntries.length > 0}
-            <ValueCopyButton
-              label="compared inputs"
-              tooltip="Copy compared inputs"
-              loadText={loadAllInputsText}
-              sourceKey={active}
-            />
-          {/if}
-        {/snippet}
-        {#if active.row.input}
-          <div class="compare-input-body">
-            <AttributeValueView value={active.row.input} path="input" />
-          </div>
-        {:else if inputEntries.length > 0}
-          <div class="compare-input-body compare-step-tinted-list">
-            {#each inputEntries as item (item.runID)}
-              <CompareStepTintedCard
-                runName={item.name}
-                isBase={item.isBase}
-                color={colorForRun(item.runID)}
-                fieldName="input"
-                value={item.value}
-                sourceKey={`${encodeURIComponent(item.runID)}:${encodeURIComponent(active.row.caseID)}:input`}
-                path={`input-${item.runID}`}
-              />
-            {/each}
-          </div>
-        {/if}
-      </DetailBubble>
-    {/snippet}
-
-    {#snippet metadataSection()}
-      <DetailBubble
-        label="Metadata"
-        labelSuffix={metadataCountSuffix}
-        initialOpen={false}
-      >
-        <div class="compare-metadata-fields">
-          {#each compareMetadataBlocks as block (block.id)}
-            {#if block.kind === 'shared'}
-              <table
-                class="detail-fields w-full"
-                aria-label="Test case metadata"
-              >
-                <tbody>
-                  {#each block.items as group (group.id)}
-                    {#if group.sharedValue}
-                      <DetailProperty
-                        fieldName={group.key}
-                        origin={group.origin}
-                        fieldType={group.sharedValue.kind}
-                        typedValue={group.sharedValue}
-                        fieldKind="attribute"
-                        fieldSource="eval"
-                        sourceKey={active}
-                      />
-                    {/if}
-                  {/each}
-                </tbody>
-              </table>
-            {:else}
-              {@const group = block.group}
-              <div
-                class="detail-property__card item-state"
-                role="group"
-                aria-label={group.key}
-              >
-                <div class="detail-property__header">
-                  <div class="detail-property__heading">
-                    <span class="detail-property__key">
-                      {group.key}{#if group.origin}<span class="text-subtle">
-                          {' · '}
-                        </span><span class="detail-property__origin">
-                          {group.origin}
-                        </span>{/if}
-                    </span>
-                  </div>
-                </div>
-                <div class="detail-property__body">
-                  <div class="dot-metric-list">
-                    {#each group.rows as mRow (mRow.id)}
-                      <div
-                        class="dot-metric-row"
-                        use:floatingTooltip={mRow.isBase
-                          ? `${mRow.label} · base`
-                          : mRow.label}
-                      >
-                        <div class="dot-metric-row__left">
-                          <span
-                            class="eval-dot dot-metric-row__dot shrink-0"
-                            style:background-color={colorForRun(mRow.runID)}
-                            aria-hidden="true"
-                          ></span>
-                          <span class="sr-only">
-                            {mRow.label}{mRow.isBase ? ' (base)' : ''}:{' '}
-                          </span>
-                          {#if mRow.qualifier}
-                            <span class="shrink-0 text-xs text-subtle">
-                              {mRow.qualifier}
-                            </span>
-                          {/if}
-                          <div class="dot-metric-row__val min-w-0">
-                            <AttributeValueView
-                              value={mRow.value}
-                              path={`${group.key}-${mRow.id}`}
-                            />
-                          </div>
-                          {#if mRow.isBase}
-                            <span class="shrink-0 text-xs text-secondary">
-                              · base
-                            </span>
-                          {/if}
-                        </div>
-                      </div>
-                    {/each}
-                  </div>
-                </div>
-              </div>
-            {/if}
-          {/each}
-        </div>
-      </DetailBubble>
-    {/snippet}
-
     {@const visibleSections = [
       { id: 'results', content: resultsSection },
       ...(stepsBubbleGroups.length > 0
         ? [{ id: 'steps', content: stepsSection }]
-        : []),
-      ...(inputEntries.length > 0
-        ? [{ id: 'input', content: inputSection }]
-        : []),
-      ...(compareMetadataGroups.length > 0
-        ? [{ id: 'metadata', content: metadataSection }]
         : []),
     ]}
     <DetailStack
@@ -1494,17 +1497,8 @@
     line-height: 1.5;
   }
 
-  .compare-input-body {
-    @apply min-w-0 py-2;
-    padding-inline: var(--pane-inline-inset);
-  }
-
   .compare-step-tinted-list {
     @apply mt-1 flex flex-col gap-1.5;
-  }
-
-  .compare-input-body.compare-step-tinted-list {
-    @apply mt-0 py-2;
   }
 
   .stacked-output-card__head {
@@ -1541,6 +1535,7 @@
   }
 
   .detail-property__card {
+    --json-editor-background: transparent;
     @apply relative min-w-0 rounded-xl py-2;
     padding-inline: var(--pane-inline-inset);
   }

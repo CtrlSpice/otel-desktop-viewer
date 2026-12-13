@@ -93,6 +93,7 @@
   .markdown-text {
     @apply min-w-0 text-sm font-normal text-base-content;
     line-height: 1.5;
+    white-space: normal;
     overflow-wrap: anywhere;
   }
   .markdown-text > :first-child {

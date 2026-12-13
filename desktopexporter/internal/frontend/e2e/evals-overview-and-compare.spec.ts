@@ -590,6 +590,17 @@ test('renders collapsible Pareto overview with log X-axis, 2D brush-to-compare, 
   ).toBeGreaterThanOrEqual(5)
 
   // Step pager sits pinned at the bottom edge of the Steps bubble directly following .eval-steps-bubble__scroll, with zero Show more buttons.
+  const detailsPane = page.getByRole('region', { name: 'Evaluation details' })
+  await expect(detailsPane.locator('[data-detail-section]')).toHaveCount(2)
+  await expect(
+    detailsPane.locator('[data-detail-section="result"]')
+  ).toHaveCount(1)
+  await expect(
+    detailsPane.locator('[data-detail-section="input"]')
+  ).toHaveCount(0)
+  await expect(
+    detailsPane.locator('[data-detail-section="metadata"]')
+  ).toHaveCount(0)
   const stepsSection = page.locator('[data-detail-section="steps"]')
   const stepPager = stepsSection.locator('.eval-steps-bubble__pager')
   await expect(stepPager).toBeVisible()

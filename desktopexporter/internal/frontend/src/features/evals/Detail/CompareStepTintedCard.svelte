@@ -22,6 +22,8 @@
     sourceKey?: string
     path: string
     tone?: 'error'
+    markdown?: boolean
+    preformatted?: boolean
   }
 
   let {
@@ -34,6 +36,8 @@
     sourceKey,
     path,
     tone,
+    markdown = false,
+    preformatted = false,
   }: Props = $props()
 
   let structuredText = $derived(
@@ -82,13 +86,10 @@
         defaultOpenDepth={1}
       />
     {:else}
-      <AttributeValueView {value} {path} />
+      <AttributeValueView {value} {path} {markdown} {preformatted} />
     {/if}
   </div>
   <div class="compare-step-tinted-card__aside">
-    {#if isBase}
-      <span class="shrink-0 text-xs text-secondary">base</span>
-    {/if}
     {#if canFoldStructured}
       <div
         class="compare-step-tinted-card__folding"
@@ -134,6 +135,9 @@
         contextual
       />
     </div>
+    {#if isBase}
+      <span class="shrink-0 text-xs text-secondary">base</span>
+    {/if}
   </div>
 </div>
 
@@ -152,7 +156,7 @@
     padding: 0.4375rem 0.625rem;
     display: grid;
     grid-template-columns: auto minmax(0, 1fr) auto;
-    column-gap: 0.5rem;
+    column-gap: 0.75rem;
     align-items: start;
     transition: background-color var(--motion-feedback-duration)
       var(--motion-settle-easing);
@@ -192,11 +196,12 @@
 
   .compare-step-tinted-card__body {
     @apply min-w-0 text-sm text-base-content;
+    overflow-x: clip;
     line-height: 1.5;
   }
 
   .compare-step-tinted-card__aside {
-    @apply flex shrink-0 items-center gap-1;
+    @apply flex shrink-0 items-center justify-end gap-1;
   }
 
   .compare-step-tinted-card__folding {

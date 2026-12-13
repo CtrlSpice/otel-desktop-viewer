@@ -61,9 +61,18 @@
     children?: Snippet
     /** Extra classes for the value (tabular-nums, font-mono, ...). */
     valueClass?: string
+    /** Clamp multi-block content via max-height instead of -webkit-line-clamp. */
+    blockClamp?: boolean
   }
 
-  let { keyLabel, value, identity, children, valueClass = '' }: Props = $props()
+  let {
+    keyLabel,
+    value,
+    identity,
+    children,
+    valueClass = '',
+    blockClamp = false,
+  }: Props = $props()
   const contentID = $props.id()
 
   let expanded = $state(false)
@@ -93,7 +102,14 @@
     if (!node) return
     const measure = () => {
       if (expanded) return
-      const lineHeight = Number.parseFloat(getComputedStyle(node).lineHeight)
+      const computed = getComputedStyle(node)
+      const parsedLineHeight = Number.parseFloat(computed.lineHeight)
+      const parsedFontSize = Number.parseFloat(computed.fontSize)
+      const lineHeight = Number.isFinite(parsedLineHeight)
+        ? parsedLineHeight
+        : Number.isFinite(parsedFontSize)
+          ? parsedFontSize * 1.5
+          : 21
       clipped = node.scrollHeight > lineHeight * 3 + 1
     }
     measure()
@@ -119,7 +135,8 @@
     id={contentID}
     bind:this={el}
     class="detail-pair__value {valueClass}"
-    class:detail-pair__value--clamped={!expanded}
+    class:detail-pair__value--clamped={!expanded && !blockClamp}
+    class:detail-pair__value--clamped-block={!expanded && blockClamp && clipped}
     style:--preview-lines={clipped ? 2 : 3}
     onfocusin={() => {
       if (clipped) expanded = true
@@ -161,6 +178,16 @@
     -webkit-box-orient: vertical;
     -webkit-line-clamp: var(--preview-lines);
     overflow: hidden;
+  }
+
+  .detail-pair__value--clamped-block {
+    max-height: calc(var(--preview-lines) * 1.5em + 0.75rem);
+    overflow: hidden;
+    mask-image: linear-gradient(
+      to bottom,
+      black calc(100% - 1.25rem),
+      transparent
+    );
   }
 
   .detail-pair__content {

@@ -8,11 +8,7 @@
   import DetailStack from '@/components/shared/Detail/DetailStack.svelte'
   import DetailBubble from '@/components/shared/Detail/DetailBubble.svelte'
   import DetailProperty from '@/components/shared/Detail/DetailProperty.svelte'
-  import AttributeValueView from '@/components/shared/Detail/AttributeValue.svelte'
-  import {
-    attributeValueCopy,
-    structuredValueText,
-  } from '@/components/shared/Detail/detail-value'
+  import { structuredValueText } from '@/components/shared/Detail/detail-value'
   import { createRead } from '@/services/reads'
   import type { AttributeValue } from '@/types/api-types'
   import type { EvalRunDetail, EvalStepDetail } from '@/types/eval-types'
@@ -467,40 +463,14 @@
       caseErrors.length > 0 ||
       caseOutputs.length > 0 ||
       Boolean(caseTarget) ||
+      Boolean(caseInput) ||
+      storedMetadataAttributes.length > 0 ||
       caseAnnotationTarget !== null
   )
   const hasTopBody = $derived(
     hasResultsBody || Boolean(error) || Boolean(downloadRead.error)
   )
 </script>
-
-{#snippet metadataCountSuffix()}
-  <span
-    class="badge-count shrink-0"
-    aria-label={`${storedMetadataAttributes.length.toLocaleString()} attributes`}
-  >
-    [{storedMetadataAttributes.length.toLocaleString()}]
-  </span>
-{/snippet}
-
-{#snippet metadataTable(ariaLabel: string)}
-  <table class="detail-fields w-full" aria-label={ariaLabel}>
-    <tbody>
-      {#each storedMetadataAttributes as attr (attr.id)}
-        <DetailProperty
-          fieldName={attr.key}
-          qualifier={attr.qualifier}
-          origin={attr.origin}
-          fieldType={attr.value.kind}
-          typedValue={attr.value}
-          fieldKind="attribute"
-          fieldSource="eval"
-          sourceKey={displayedSelection}
-        />
-      {/each}
-    </tbody>
-  </table>
-{/snippet}
 
 <div
   class="eval-detail-panel"
@@ -701,7 +671,7 @@
               </section>
             {/if}
 
-            {#if caseErrors.length > 0 || caseOutputs.length > 0 || caseTarget}
+            {#if caseErrors.length > 0 || caseOutputs.length > 0 || caseTarget || caseInput}
               <div class="eval-details__section">
                 <table
                   class="detail-fields w-full"
@@ -726,6 +696,7 @@
                         fieldType={entry.value.kind}
                         typedValue={entry.value}
                         jsonText={structuredValueText(entry.value)}
+                        markdown={true}
                         sourceKey={displayedSelection}
                       />
                     {/each}
@@ -735,6 +706,17 @@
                         fieldType={caseTarget.kind}
                         typedValue={caseTarget}
                         jsonText={structuredValueText(caseTarget)}
+                        markdown={true}
+                        sourceKey={displayedSelection}
+                      />
+                    {/if}
+                    {#if caseInput}
+                      <DetailProperty
+                        fieldName="input"
+                        fieldType={caseInput.kind}
+                        typedValue={caseInput}
+                        jsonText={structuredValueText(caseInput)}
+                        markdown={true}
                         sourceKey={displayedSelection}
                       />
                     {/if}
@@ -774,6 +756,33 @@
                 </table>
               </div>
             {/if}
+
+            {#if storedMetadataAttributes.length > 0}
+              <div class="eval-details__section">
+                <table
+                  class="detail-fields w-full"
+                  aria-label="Test case metadata"
+                >
+                  <tbody>
+                    {#each storedMetadataAttributes as attr (attr.id)}
+                      <DetailProperty
+                        fieldName={attr.key}
+                        qualifier={attr.qualifier}
+                        origin={attr.origin ??
+                          (attr.id.startsWith('case:meta')
+                            ? 'metadata'
+                            : 'extras')}
+                        fieldType={attr.value.kind}
+                        typedValue={attr.value}
+                        fieldKind="attribute"
+                        fieldSource="eval"
+                        sourceKey={displayedSelection}
+                      />
+                    {/each}
+                  </tbody>
+                </table>
+              </div>
+            {/if}
           </div>
         {/if}
       </DetailBubble>
@@ -794,44 +803,10 @@
       />
     {/snippet}
 
-    {#snippet inputSection()}
-      <DetailBubble label="Input" initialOpen={false}>
-        {#snippet action()}
-          {#if caseInput}
-            <ValueCopyButton
-              label="input"
-              tooltip="Copy input"
-              text={attributeValueCopy(caseInput)}
-              sourceKey={displayedSelection}
-            />
-          {/if}
-        {/snippet}
-        {#if caseInput}
-          <div class="eval-details__input-body">
-            <AttributeValueView value={caseInput} path="input" />
-          </div>
-        {/if}
-      </DetailBubble>
-    {/snippet}
-
-    {#snippet metadataSection()}
-      <DetailBubble
-        label="Metadata"
-        labelSuffix={metadataCountSuffix}
-        initialOpen={false}
-      >
-        {@render metadataTable('Test case metadata')}
-      </DetailBubble>
-    {/snippet}
-
     {@const visibleSections = [
       { id: 'result', content: resultSection },
       ...(stepsGroups.length > 0
         ? [{ id: 'steps', content: stepsSection }]
-        : []),
-      ...(caseInput ? [{ id: 'input', content: inputSection }] : []),
-      ...(storedMetadataAttributes.length > 0
-        ? [{ id: 'metadata', content: metadataSection }]
         : []),
     ]}
     <DetailStack
@@ -914,11 +889,6 @@
 
   .eval-details__results {
     @apply flex min-w-0 flex-col gap-1 pt-1;
-  }
-
-  .eval-details__input-body {
-    @apply min-w-0 py-2;
-    padding-inline: var(--pane-inline-inset);
   }
 
   .eval-dot {
