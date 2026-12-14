@@ -385,7 +385,13 @@
   {@const stacked = props.mode === 'title' && Boolean(props.subrow)}
   {#snippet titlePrimary()}
     <div class="pane-header__top">
-      <div class="pane-header__title-row">
+      <div
+        class="pane-header__title-row"
+        class:pane-header__title-row--icon-only={!props.title.trim() &&
+          !props.subtitle?.trim() &&
+          !props.badge &&
+          !props.badges?.length}
+      >
         {#if props.leading}
           <div class="pane-header__leading">{@render props.leading()}</div>
         {/if}
@@ -399,9 +405,11 @@
             <ServiceDot {service} />
           </span>
         {/if}
-        <span class="pane-header__title" title={props.title}>
-          {props.title}
-        </span>
+        {#if props.title.trim()}
+          <span class="pane-header__title" title={props.title}>
+            {props.title}
+          </span>
+        {/if}
         {#if props.mode === 'title' && props.titleTrailing}
           {@render props.titleTrailing()}
         {/if}
@@ -579,12 +587,24 @@
     @apply flex min-w-0 flex-initial flex-nowrap items-center gap-2 overflow-hidden;
   }
 
+  .pane-header__title-row--icon-only {
+    @apply shrink-0 overflow-visible;
+  }
+
   .pane-header__title-action {
-    @apply flex shrink-0 items-center;
+    @apply flex min-w-0 shrink-0 items-center;
+  }
+
+  .pane-header__title-row--icon-only + .pane-header__title-action {
+    flex: 0 1 auto;
   }
 
   .pane-header__title {
     @apply truncate text-lg font-normal text-base-content;
+  }
+
+  .pane-header__title:empty {
+    display: none;
   }
 
   .pane-header__leading {
@@ -649,12 +669,25 @@
       gap: 0.375rem;
     }
 
+    .pane-header__top:has(> .pane-header__title-row--icon-only) {
+      min-width: 10.5rem;
+    }
+
     .pane-header__title-row {
       gap: 0.375rem;
     }
 
     .pane-header__meta-row {
       gap: 0.25rem;
+    }
+
+    .pane-header__meta-center :global(.error-nav) {
+      font-size: 0.75rem;
+    }
+
+    .pane-header__meta-center :global(.error-nav__button) {
+      width: 1.5rem;
+      height: 1.75rem;
     }
 
     .pane-header__meta-controls {

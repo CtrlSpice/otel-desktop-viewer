@@ -1,4 +1,6 @@
 // @vitest-environment jsdom
+import { existsSync, readFileSync } from 'node:fs'
+import { resolve } from 'node:path'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { render, screen, waitFor } from '@testing-library/svelte'
 import userEvent from '@testing-library/user-event'
@@ -97,5 +99,77 @@ describe('ValueCopyButton', () => {
     finish('stale metric')
     await Promise.resolve()
     expect(copyText).not.toHaveBeenCalled()
+  })
+
+  it('scopes detail-property contextual reveal strictly to the direct header without revealing nested sub-cards', () => {
+    const outerCard = document.createElement('div')
+    outerCard.className = 'detail-property__card'
+
+    const outerHeader = document.createElement('div')
+    outerHeader.className = 'detail-property__header'
+    outerCard.append(outerHeader)
+
+    const outerBody = document.createElement('div')
+    outerBody.className = 'detail-property__body'
+    outerCard.append(outerBody)
+
+    const nestedSubCard = document.createElement('div')
+    nestedSubCard.className = 'compare-step-tinted-card'
+    const nestedHeader = document.createElement('div')
+    nestedHeader.className = 'compare-step-tinted-card__header'
+    const nestedInput = document.createElement('button')
+    nestedInput.type = 'button'
+    nestedHeader.append(nestedInput)
+    nestedSubCard.append(nestedHeader)
+    outerBody.append(nestedSubCard)
+
+    document.body.append(outerCard)
+
+    const outerView = render(ValueCopyButton, {
+      target: outerHeader,
+      props: { text: 'outer', label: 'outer', contextual: true },
+    })
+    const innerView = render(ValueCopyButton, {
+      target: nestedHeader,
+      props: { text: 'inner', label: 'inner', contextual: true },
+    })
+
+    const outerCopy = screen.getByRole('button', { name: 'Copy outer' })
+    const innerCopy = screen.getByRole('button', { name: 'Copy inner' })
+
+    const localPath = resolve(
+      process.cwd(),
+      'src/components/shared/ValueCopyButton.svelte'
+    )
+    const fallbackPath = resolve(
+      process.cwd(),
+      'desktopexporter/internal/frontend/src/components/shared/ValueCopyButton.svelte'
+    )
+    const source = readFileSync(
+      existsSync(localPath) ? localPath : fallbackPath,
+      'utf8'
+    )
+    const styleBlock =
+      source.match(/<style[^>]*>([\s\S]*?)<\/style>/)?.[1] ?? ''
+    expect(styleBlock).toMatch(
+      /:global\(\.detail-property__card:hover\s*>\s*\.detail-property__header\)\s*>\s*\.value-copy--contextual/
+    )
+    expect(styleBlock).toMatch(
+      /:global\(\.detail-property__card:focus-within\s*>\s*\.detail-property__header\)\s*>\s*\.value-copy--contextual/
+    )
+    expect(styleBlock).not.toMatch(
+      /:global\(\.detail-property__card:(?:hover|focus-within)\)\s+\.value-copy--contextual/
+    )
+
+    const revealSelector =
+      '.detail-property__card:focus-within > .detail-property__header > .value-copy--contextual'
+
+    nestedInput.focus()
+    expect(outerCopy.matches(revealSelector)).toBe(true)
+    expect(innerCopy.matches(revealSelector)).toBe(false)
+
+    outerView.unmount()
+    innerView.unmount()
+    outerCard.remove()
   })
 })

@@ -551,19 +551,15 @@ test('supports keyboard local tagging, note saving, unified live filters, and pa
     grid.locator(`tr[data-eval-row-id="case:${baseCase2ID}"]`)
   ).toHaveCount(1)
 
-  // Single-run uses the two-section layout (Result + optional Steps) with inline input inside Result.
+  // Single-run uses the two-tab layout (Result | optional Steps) with inline input inside Result and zero stacked summaries.
   const detailsRegion = page.getByRole('region', {
     name: 'Evaluation details',
   })
   await expect(
-    detailsRegion.locator('[data-detail-section="result"]')
-  ).toHaveCount(1)
-  await expect(
-    detailsRegion.locator('[data-detail-section="input"]')
-  ).toHaveCount(0)
-  await expect(
-    detailsRegion.locator('[data-detail-section="metadata"]')
-  ).toHaveCount(0)
+    detailsRegion.getByRole('tab', { name: 'Result' })
+  ).toHaveAttribute('aria-selected', 'true')
+  await expect(detailsRegion.locator('[data-detail-section]')).toHaveCount(0)
+  await expect(detailsRegion.locator('summary')).toHaveCount(0)
   await expect(
     detailsRegion.getByRole('table', { name: 'Test case fields' })
   ).toContainText('Debug DNS retry timeout')
@@ -605,14 +601,10 @@ test('supports keyboard local tagging, note saving, unified live filters, and pa
     name: 'Evaluation comparison details',
   })
   await expect(
-    compareRegion.locator('[data-detail-section="results"]')
-  ).toHaveCount(1)
-  await expect(
-    compareRegion.locator('[data-detail-section="input"]')
-  ).toHaveCount(0)
-  await expect(
-    compareRegion.locator('[data-detail-section="metadata"]')
-  ).toHaveCount(0)
+    compareRegion.getByRole('tab', { name: 'Results' })
+  ).toHaveAttribute('aria-selected', 'true')
+  await expect(compareRegion.locator('[data-detail-section]')).toHaveCount(0)
+  await expect(compareRegion.locator('summary')).toHaveCount(0)
   await expect(
     compareRegion.getByRole('table', { name: 'Test case input' })
   ).toContainText('Debug DNS retry timeout')

@@ -1,3 +1,4 @@
+import AxeBuilder from '@axe-core/playwright'
 import { routeTelemetry } from './telemetry-fixtures'
 import { expect, test } from './test-fixtures'
 import { themeRgb } from './theme-colours'
@@ -422,19 +423,34 @@ test('renders collapsible Pareto overview with log X-axis, 2D brush-to-compare, 
   })
   await expect(singleGrid).toBeVisible()
 
-  // Single-Run omits Pass^k and Pass@1 columns.
+  // k>1 Single-Run shows Pass^k and omits Pass@1; left drawer cards omit red/green .eval-card-dot and only tint 0% fail badges.
   await expect(
     singleGrid.getByRole('columnheader', { name: /Pass\^k/ })
-  ).toHaveCount(0)
+  ).toBeVisible()
   await expect(
     singleGrid.getByRole('columnheader', { name: /Pass@1/ })
   ).toHaveCount(0)
+  await expect(page.locator('.eval-card-dot')).toHaveCount(0)
+  await expect(
+    page.locator(`[data-run-id="${runCID}"] .badge-count`)
+  ).toHaveClass(/text-error/)
+  await expect(
+    page.locator(`[data-run-id="${runBID}"] .badge-count`)
+  ).not.toHaveClass(/text-error/)
 
-  // Verify 239-child root pill expands beyond 22px and never clips inside its cell.
-  const firstGutterRow = singleGrid
+  // K>1 cases open one level to repeat trials (#1 shows wide 239 hub) while leaving 239 tool steps collapsed.
+  const firstCaseRow = singleGrid
     .locator(`tr[data-eval-row-id="case:${runAID}-c1"]`)
     .first()
-  await firstGutterRow.getByRole('button', { name: /Expand/ }).click()
+  await expect(
+    firstCaseRow.getByRole('button', { name: /Collapse/ })
+  ).toBeVisible()
+  const firstRepeatRow = singleGrid
+    .locator(`tr[data-eval-row-id="case:${runAID}-c1:rep:${runAID}-r1a"]`)
+    .first()
+  await expect(
+    firstRepeatRow.getByRole('button', { name: /Expand/ })
+  ).toBeVisible()
   const repeatGutter = singleGrid
     .locator('.gutter__dot--hub--wide')
     .filter({ hasText: '239' })
@@ -470,80 +486,49 @@ test('renders collapsible Pareto overview with log X-axis, 2D brush-to-compare, 
   const middleHeader = page.getByRole('region', { name: 'Evaluation results' })
   await expect(middleHeader).toContainText('2 repeats')
 
-  // Selecting the 239-step row renders the pane-fitted EvalStepChart line graph with clip path,
-  // flush-left interactive Y axis control, inline non-overlapping X label, and crisp 1px guide lines.
+  // Step chart renders a compact scatter plot (`Tokens` / `Cost (USD)` switcher + 239 plotted steps + `step · 1 / 239` in step heading).
+  const detailsPane = page.getByRole('region', { name: 'Evaluation details' })
   await singleGrid.getByText('root-239-steps-case').first().click()
+  await expect(
+    detailsPane.getByRole('tab', { name: 'Result' })
+  ).toHaveAttribute('aria-selected', 'true')
+  await expect(detailsPane.locator('[data-detail-section]')).toHaveCount(0)
+  await expect(detailsPane.locator('summary')).toHaveCount(0)
+  await detailsPane.getByRole('tab', { name: /^Steps \[239\]/ }).click()
+  await expect(
+    detailsPane.getByRole('tab', { name: /^Steps \[239\]/ })
+  ).toHaveAttribute('aria-selected', 'true')
   const stepChart = page.locator('.eval-step-chart')
   await expect(stepChart).toBeVisible()
-  await expect(stepChart.locator('.histogram-chart-scroll')).toHaveCount(0)
-  await expect(
-    stepChart.locator('.lc-clip-path-g .eval-step-lines .eval-step-line')
-  ).toHaveCount(1)
-  const stepLabel = stepChart.locator('.eval-step-chart__x-control')
-  await expect(stepLabel).toHaveText('Step')
+  await expect(stepChart.locator('circle.eval-step-scatter-dot')).toHaveCount(
+    239
+  )
 
   const stepAlignment = await stepChart.evaluate(root => {
+    const chartRect = root.getBoundingClientRect()
     const yCtrl = root
       .querySelector('.eval-step-chart__y-control')!
       .getBoundingClientRect()
-    const yLabelText =
-      root.querySelector(
-        '.eval-step-chart__y-control .chart-axis-control__trigger'
-      ) ?? root.querySelector('.eval-step-chart__y-control')!
-    const yCtrlPaddingLeft =
-      Number.parseFloat(getComputedStyle(yLabelText).paddingLeft) || 0
-    const yCtrlTextLeft = yCtrl.left + yCtrlPaddingLeft
-    const xCtrl = root
-      .querySelector('.eval-step-chart__x-control')!
-      .getBoundingClientRect()
-    const xTickRects = [
-      ...root.querySelectorAll('.lc-axis-tick-label'),
-    ].flatMap(el =>
-      /^\d+$/.test(el.textContent?.trim() ?? '')
-        ? [el.getBoundingClientRect()]
-        : []
-    )
-    const rightmostXTick = xTickRects.sort((a, b) => b.right - a.right)[0]!
-    const gridLines = [
-      ...root.querySelectorAll('.eval-step-plot .lc-grid-y-rule'),
-    ]
     const axesRect = root.querySelector('.metric-axes')!.getBoundingClientRect()
+    const dots = [...root.querySelectorAll('circle.eval-step-scatter-dot')]
     return {
+      chartLeft: chartRect.left,
       axesLeft: axesRect.left,
       axesTop: axesRect.top,
-      axesRight: axesRect.right,
       axesBottom: axesRect.bottom,
-      yCtrlTextLeft,
+      yCtrlLeft: yCtrl.left,
       yCtrlBottom: yCtrl.bottom,
-      rightmostTickRight: rightmostXTick.right,
-      xCtrlLeft: xCtrl.left,
-      xCtrlCenterY: (xCtrl.top + xCtrl.bottom) / 2,
-      gridStrokeWidths: gridLines.map(el => getComputedStyle(el).strokeWidth),
-      lowestGridY: Math.max(
-        ...gridLines.map(el => el.getBoundingClientRect().bottom)
-      ),
+      dotCount: dots.length,
     }
   })
-  expect(
-    Math.abs(stepAlignment.yCtrlTextLeft - stepAlignment.axesLeft)
-  ).toBeLessThanOrEqual(3)
+  expect(stepAlignment.dotCount).toBe(239)
+  expect(stepAlignment.yCtrlLeft).toBeGreaterThanOrEqual(
+    stepAlignment.chartLeft
+  )
+  expect(stepAlignment.yCtrlLeft).toBeLessThanOrEqual(stepAlignment.axesLeft)
   expect(stepAlignment.yCtrlBottom).toBeLessThanOrEqual(
-    stepAlignment.axesTop - 5
+    stepAlignment.axesTop - 4
   )
-  expect(
-    Math.abs(stepAlignment.xCtrlCenterY - stepAlignment.axesBottom)
-  ).toBeLessThanOrEqual(3)
-  expect(
-    stepAlignment.xCtrlLeft - stepAlignment.axesRight
-  ).toBeGreaterThanOrEqual(5)
-  expect(stepAlignment.xCtrlLeft).toBeGreaterThan(
-    stepAlignment.rightmostTickRight + 2
-  )
-  expect(stepAlignment.gridStrokeWidths.length).toBeGreaterThan(0)
-  for (const sw of stepAlignment.gridStrokeWidths) {
-    expect(sw).toBe('1px')
-  }
-  expect(stepAlignment.lowestGridY).toBeLessThan(stepAlignment.axesBottom - 4)
 
   await stepChart.getByRole('button', { name: 'Tokens filter' }).click()
   await stepChart.getByRole('button', { name: 'Cost (USD)' }).click()
@@ -551,89 +536,50 @@ test('renders collapsible Pareto overview with log X-axis, 2D brush-to-compare, 
     stepChart.getByRole('button', { name: 'Cost (USD) filter' })
   ).toBeVisible()
 
-  // Re-verify Y-spine & X-baseline anchor alignment holds after switching to wider Cost (USD) tick labels.
+  // Re-verify Y control and scatter axes alignment holds after switching to Cost (USD).
   const costAlignment = await stepChart.evaluate(root => {
+    const chartRect = root.getBoundingClientRect()
     const yCtrl = root
       .querySelector('.eval-step-chart__y-control')!
       .getBoundingClientRect()
-    const yTrigger = root.querySelector(
-      '.eval-step-chart__y-control .chart-axis-control__trigger'
-    )!
-    const yCtrlPaddingLeft =
-      Number.parseFloat(getComputedStyle(yTrigger).paddingLeft) || 0
-    const xCtrl = root
-      .querySelector('.eval-step-chart__x-control')!
-      .getBoundingClientRect()
     const axesRect = root.querySelector('.metric-axes')!.getBoundingClientRect()
     return {
+      chartLeft: chartRect.left,
       axesLeft: axesRect.left,
       axesTop: axesRect.top,
-      axesRight: axesRect.right,
-      axesBottom: axesRect.bottom,
-      yCtrlTextLeft: yCtrl.left + yCtrlPaddingLeft,
+      yCtrlLeft: yCtrl.left,
       yCtrlBottom: yCtrl.bottom,
-      xCtrlLeft: xCtrl.left,
-      xCtrlCenterY: (xCtrl.top + xCtrl.bottom) / 2,
     }
   })
-  expect(
-    Math.abs(costAlignment.yCtrlTextLeft - costAlignment.axesLeft)
-  ).toBeLessThanOrEqual(3)
-  expect(costAlignment.yCtrlBottom).toBeLessThanOrEqual(
-    costAlignment.axesTop - 5
+  expect(costAlignment.yCtrlLeft).toBeGreaterThanOrEqual(
+    costAlignment.chartLeft
   )
-  expect(
-    Math.abs(costAlignment.xCtrlCenterY - costAlignment.axesBottom)
-  ).toBeLessThanOrEqual(3)
-  expect(
-    costAlignment.xCtrlLeft - costAlignment.axesRight
-  ).toBeGreaterThanOrEqual(5)
+  expect(costAlignment.yCtrlLeft).toBeLessThanOrEqual(costAlignment.axesLeft)
+  expect(costAlignment.yCtrlBottom).toBeLessThanOrEqual(
+    costAlignment.axesTop - 4
+  )
 
-  // Step pager sits pinned at the bottom edge of the Steps bubble directly following .eval-steps-bubble__scroll, with zero Show more buttons.
-  const detailsPane = page.getByRole('region', { name: 'Evaluation details' })
-  await expect(detailsPane.locator('[data-detail-section]')).toHaveCount(2)
-  await expect(
-    detailsPane.locator('[data-detail-section="result"]')
-  ).toHaveCount(1)
-  await expect(
-    detailsPane.locator('[data-detail-section="input"]')
-  ).toHaveCount(0)
-  await expect(
-    detailsPane.locator('[data-detail-section="metadata"]')
-  ).toHaveCount(0)
-  const stepsSection = page.locator('[data-detail-section="steps"]')
-  const stepPager = stepsSection.locator('.eval-steps-bubble__pager')
-  await expect(stepPager).toBeVisible()
+  // Step position renders inline inside the `step` field heading with zero inner DetailNav pager and zero Show more buttons.
+  const stepsSection = detailsPane.locator('.eval-detail-tabbody--steps')
+  await expect(stepsSection).toBeVisible()
+  await expect(detailsPane.locator('.eval-detail-tabbody--result')).toBeHidden()
+  await expect(stepsSection.locator('.eval-steps-bubble__pager')).toHaveCount(0)
+  await expect(stepsSection.getByRole('group', { name: 'step' })).toContainText(
+    '1 / 239'
+  )
   await expect(
     stepsSection.getByRole('button', { name: 'Show more' })
   ).toHaveCount(0)
-  const pagerGeometry = await stepsSection.evaluate(section => {
+  const fieldsInScroll = await stepsSection.evaluate(section => {
     const scroll = section.querySelector('.eval-steps-bubble__scroll')
     const chart = section.querySelector('.eval-step-chart')
     const fields = section.querySelector(
       'table[aria-label="Selected step fields"]'
     )
-    const pager = section.querySelector('.eval-steps-bubble__pager')
-    if (!scroll || !chart || !fields || !pager) return null
-    const sectionRect = section.getBoundingClientRect()
-    const scrollRect = scroll.getBoundingClientRect()
-    const pagerRect = pager.getBoundingClientRect()
-    return {
-      chartInScroll: scroll.contains(chart),
-      fieldsInScroll: scroll.contains(fields),
-      pagerOutsideScroll: !scroll.contains(pager),
-      pagerDirectlyFollowsScroll: scroll.nextElementSibling === pager,
-      pagerBelowScrollDelta: Math.abs(pagerRect.top - scrollRect.bottom),
-      pagerBottomDelta: Math.abs(sectionRect.bottom - pagerRect.bottom),
-    }
+    if (!scroll || !chart || !fields) return false
+    return scroll.contains(chart) && scroll.contains(fields)
   })
-  expect(pagerGeometry).not.toBeNull()
-  expect(pagerGeometry!.chartInScroll).toBe(true)
-  expect(pagerGeometry!.fieldsInScroll).toBe(true)
-  expect(pagerGeometry!.pagerOutsideScroll).toBe(true)
-  expect(pagerGeometry!.pagerDirectlyFollowsScroll).toBe(true)
-  expect(pagerGeometry!.pagerBelowScrollDelta).toBeLessThanOrEqual(2)
-  expect(pagerGeometry!.pagerBottomDelta).toBeLessThanOrEqual(2)
+  expect(fieldsInScroll).toBe(true)
 
   // Drawer keeps Evals clean on the left with Sort and Filters only (no Compare button). Middle header has neither Overview nor Compare. Circular Overview toggle sits beside Primary nav tabs.
   const drawerHeader = page.getByRole('region', { name: 'Evals list header' })
@@ -660,7 +606,11 @@ test('renders collapsible Pareto overview with log X-axis, 2D brush-to-compare, 
   ).toHaveCount(0)
   const navOverviewBtn = topNavHeader.getByRole('button', { name: 'Overview' })
   await expect(navOverviewBtn).toBeVisible()
-  await expect(navOverviewBtn).toHaveAttribute('aria-pressed', 'false')
+  await expect(navOverviewBtn).toHaveAttribute('aria-pressed', 'true')
+  const overviewSection = page.getByRole('region', {
+    name: 'Dataset overview',
+  })
+  await expect(overviewSection).toBeVisible()
   const navOrder = await topNavHeader.evaluate(toolbar => {
     const leading = toolbar.querySelector('.workspace-toolbar__leading')
     const primary = toolbar.querySelector('nav[aria-label="Primary"]')
@@ -676,148 +626,136 @@ test('renders collapsible Pareto overview with log X-axis, 2D brush-to-compare, 
   })
   expect(navOrder).toBe(true)
 
-  // Toggle seamless full-width header Overview shelf above Drawer, Main and Details.
+  // Toggling Overview closed persists across reload, and reopening stays sticky too.
   await navOverviewBtn.click()
-  await expect(navOverviewBtn).toHaveAttribute('aria-pressed', 'true')
-  const overviewSection = page.getByRole('region', {
-    name: 'Dataset overview',
-  })
+  await expect(navOverviewBtn).toHaveAttribute('aria-pressed', 'false')
+  await expect(overviewSection).toBeHidden()
+  await page.reload()
+  await expect(
+    topNavHeader.getByRole('button', { name: 'Overview' })
+  ).toHaveAttribute('aria-pressed', 'false')
+  await expect(overviewSection).toBeHidden()
+  await topNavHeader.getByRole('button', { name: 'Overview' }).click()
+  await expect(
+    topNavHeader.getByRole('button', { name: 'Overview' })
+  ).toHaveAttribute('aria-pressed', 'true')
   await expect(overviewSection).toBeVisible()
   await expect(overviewSection.locator('text=/runs? staged/i')).toHaveCount(0)
   await expect(
     overviewSection.locator('dl[aria-label="Dataset summary"]')
+  ).toHaveCount(0)
+  await expect(overviewSection).not.toContainText('Model families')
+  await expect(
+    overviewSection.getByRole('group', { name: 'Model families' })
   ).toBeVisible()
-  await expect(overviewSection).toContainText('Average Pass^k')
-  await expect(overviewSection).toContainText('50.0%')
-  await expect(overviewSection).toContainText('Average Pass@1')
-  await expect(overviewSection).toContainText('66.7%')
-  await expect(overviewSection).toContainText('Median run cost')
-  await expect(overviewSection).toContainText('$1.20')
-  await expect(overviewSection).toContainText('Runs · 2 cases')
-  await expect(overviewSection).toContainText('3')
-  await expect(overviewSection).not.toContainText('Models')
+  const claudeFamilyBtn = overviewSection.getByRole('button', {
+    name: /^Claude \[3\]$/,
+  })
+  await expect(claudeFamilyBtn).toBeVisible()
+  await expect(claudeFamilyBtn).not.toContainText('100.0%')
+  await expect(
+    overviewSection.locator('.eval-overview-legend__footer')
+  ).toHaveCount(0)
+  await expect(
+    overviewSection.getByRole('group', { name: 'Reasoning' })
+  ).toHaveCount(0)
+  await expect(
+    overviewSection.getByRole('group', { name: 'Prompt' })
+  ).toHaveCount(0)
+  await expect(
+    overviewSection.getByRole('button', { name: 'Reset' })
+  ).toHaveCount(0)
   await expect(
     overviewSection.locator('.overview-section__summary')
+  ).toHaveCount(0)
+  await expect(
+    overviewSection.locator('.eval-pareto-chart__aside')
   ).toHaveCount(0)
   const overviewStripGeom = await overviewSection.evaluate(section => {
     const layoutEl = section.querySelector('.eval-pareto-chart__layout')!
     const mainEl = section.querySelector('.eval-pareto-chart__main')!
-    const asideEl = section.querySelector('.eval-pareto-chart__aside')!
     const legendEl = section.querySelector('.eval-pareto-chart__legend')!
     const yCtrlEl = section.querySelector('.eval-pareto-chart__y-control')!
     const xCtrlEl = section.querySelector('.eval-pareto-chart__x-control')!
-    const dl = legendEl.querySelector('.eval-overview-summary')!
-    const rows = [...dl.querySelectorAll('.eval-overview-summary__row')]
-    const firstRow = rows[0]!
-    const firstDtEl = firstRow.querySelector('dt')!
-    const firstDdEl = firstRow.querySelector('dd')!
-    const firstDt = firstDtEl.getBoundingClientRect()
-    const firstDd = firstDdEl.getBoundingClientRect()
-    const firstDtStyle = getComputedStyle(firstDtEl)
-    const firstDdStyle = getComputedStyle(firstDdEl)
-    const secondRowBefore = rows[1]!.getBoundingClientRect()
+    const legendWrap = legendEl.querySelector('.eval-overview-legend')!
+    const familyBtn = legendEl.querySelector('.eval-overview-legend__family')!
+    const nameEl = familyBtn.querySelector('.eval-overview-legend__name')!
+    const familyStyle = getComputedStyle(familyBtn)
+    const nameStyle = getComputedStyle(nameEl)
     const mainRect = mainEl.getBoundingClientRect()
-    const asideRect = asideEl.getBoundingClientRect()
     const legendRect = legendEl.getBoundingClientRect()
     const yCtrlRect = yCtrlEl.getBoundingClientRect()
     const xCtrlRect = xCtrlEl.getBoundingClientRect()
-    const ddRights = rows.map(
-      row => row.querySelector('dd')!.getBoundingClientRect().right
-    )
-    return {
-      theme: document.documentElement.getAttribute('data-theme') ?? '',
+    const legendTopGeom = {
       layoutDisplay: getComputedStyle(layoutEl).display,
-      dlDisplay: getComputedStyle(dl).display,
-      dlDirection: getComputedStyle(dl).flexDirection,
-      mainRight: mainRect.right,
-      asideLeft: asideRect.left,
-      asideWidth: asideRect.width,
-      legendTop: legendRect.top,
+      layoutDirection: getComputedStyle(layoutEl).flexDirection,
+      legendDisplay: getComputedStyle(legendWrap).display,
+      legendDirection: getComputedStyle(legendWrap).flexDirection,
       legendBottom: legendRect.bottom,
+      legendLeft: legendRect.left,
+      legendRight: legendRect.right,
+      legendCenterX: (legendRect.left + legendRect.right) / 2,
+      familyLeft: familyBtn.getBoundingClientRect().left,
+      familyRight: familyBtn.getBoundingClientRect().right,
+      familyCenterX:
+        (familyBtn.getBoundingClientRect().left +
+          familyBtn.getBoundingClientRect().right) /
+        2,
+      mainTop: mainRect.top,
+      mainRight: mainRect.right,
+      mainHeight: mainRect.height,
+      yCtrlLeft: yCtrlRect.left,
       yCtrlTop: yCtrlRect.top,
-      xCtrlTop: xCtrlRect.top,
-      rowCount: rows.length,
-      rowTops: rows.map(row => row.getBoundingClientRect().top),
-      dtRight: firstDt.right,
-      ddLeft: firstDd.left,
-      dtBottom: firstDt.bottom,
-      ddTop: firstDd.top,
-      dtTop: firstDt.top,
-      ddBottom: firstDd.bottom,
-      ddRights,
-      dtColor: firstDtStyle.color,
-      dtFontWeight: firstDtStyle.fontWeight,
-      ddColor: firstDdStyle.color,
-      secondRowLeftBefore: secondRowBefore.left,
-      firstDdRightBefore: firstDd.right,
+      xCtrlLeft: xCtrlRect.left,
+      xCtrlRight: xCtrlRect.right,
+      xCtrlBottom: xCtrlRect.bottom,
+      familyBg: familyStyle.backgroundColor,
+      familyBorderWidth: familyStyle.borderTopWidth,
+      nameColor: nameStyle.color,
+      nameFontWeight: nameStyle.fontWeight,
+      theme: document.documentElement.getAttribute('data-theme') ?? '',
     }
+    return legendTopGeom
   })
   expect(overviewStripGeom.layoutDisplay).toBe('flex')
-  expect(overviewStripGeom.dlDisplay).toBe('flex')
-  expect(overviewStripGeom.dlDirection).toBe('column')
-  expect(overviewStripGeom.asideLeft).toBeGreaterThanOrEqual(
+  expect(overviewStripGeom.layoutDirection).toBe('column')
+  expect(overviewStripGeom.legendDisplay).toBe('flex')
+  expect(overviewStripGeom.legendDirection).toBe('row')
+  expect(
+    Math.abs(overviewStripGeom.familyCenterX - overviewStripGeom.legendCenterX)
+  ).toBeLessThanOrEqual(4)
+  expect(overviewStripGeom.legendBottom).toBeLessThanOrEqual(
+    overviewStripGeom.mainTop + 1
+  )
+  expect(overviewStripGeom.legendBottom).toBeLessThanOrEqual(
+    overviewStripGeom.yCtrlTop + 1
+  )
+  expect(
+    Math.abs(overviewStripGeom.legendRight - overviewStripGeom.xCtrlRight)
+  ).toBeLessThanOrEqual(2)
+  expect(overviewStripGeom.mainHeight).toBeGreaterThanOrEqual(108)
+  expect(overviewStripGeom.mainHeight).toBeLessThanOrEqual(114)
+  expect(overviewStripGeom.xCtrlLeft).toBeGreaterThanOrEqual(
     overviewStripGeom.mainRight - 1
   )
-  expect(overviewStripGeom.asideWidth).toBeGreaterThanOrEqual(200)
-  expect(overviewStripGeom.asideWidth).toBeLessThanOrEqual(245)
-  expect(
-    Math.abs(overviewStripGeom.legendTop - overviewStripGeom.yCtrlTop)
-  ).toBeLessThanOrEqual(2)
-  expect(overviewStripGeom.legendBottom).toBeLessThan(
-    overviewStripGeom.xCtrlTop
-  )
-  expect(overviewStripGeom.rowCount).toBe(4)
-  for (let i = 1; i < overviewStripGeom.rowTops.length; i++) {
-    expect(overviewStripGeom.rowTops[i]!).toBeGreaterThan(
-      overviewStripGeom.rowTops[i - 1]!
-    )
-  }
-  for (const right of overviewStripGeom.ddRights) {
-    expect(
-      Math.abs(right - overviewStripGeom.ddRights[0]!)
-    ).toBeLessThanOrEqual(1)
-  }
-  expect(overviewStripGeom.ddLeft).toBeGreaterThan(overviewStripGeom.dtRight)
-  expect(overviewStripGeom.dtBottom).toBeGreaterThan(overviewStripGeom.ddTop)
-  expect(overviewStripGeom.ddBottom).toBeGreaterThan(overviewStripGeom.dtTop)
-  expect(overviewStripGeom.dtFontWeight).toBe('400')
-  expect(overviewStripGeom.dtColor).toBe(
-    themeRgb(overviewStripGeom.theme, 'subtle')
-  )
-  expect(overviewStripGeom.dtColor).not.toBe(
-    themeRgb(overviewStripGeom.theme, 'primary')
-  )
-  expect(overviewStripGeom.ddColor).toBe(
+  expect(overviewStripGeom.familyBorderWidth).toBe('0px')
+  expect(overviewStripGeom.familyBg).toBe('rgba(0, 0, 0, 0)')
+  expect(overviewStripGeom.nameFontWeight).toBe('400')
+  expect(overviewStripGeom.nameColor).toBe(
     themeRgb(overviewStripGeom.theme, 'text')
   )
 
-  // Hovering Average Pass^k reveals the inline ? explainer without shifting adjacent metrics or right-aligned values.
-  const firstSummaryRow = overviewSection
-    .locator('.eval-overview-summary__row')
+  // Hovering a legend family chip reveals best score in tooltip without flashing/dimming scatter dots.
+  const firstFamilyRow = overviewSection
+    .locator('.eval-overview-legend__family')
     .first()
-  const explainPassPowK = overviewSection.getByRole('button', {
-    name: 'Explain Average Pass^k',
-  })
-  await expect(explainPassPowK).toHaveCSS('opacity', '0')
-  await firstSummaryRow.hover()
-  await expect(explainPassPowK).toHaveCSS('opacity', '1')
-  const legendAfterHover = await overviewSection.evaluate(section => {
-    const rows = section.querySelectorAll('.eval-overview-summary__row')
-    return {
-      secondRowLeft: rows[1]!.getBoundingClientRect().left,
-      firstDdRight: rows[0]!.querySelector('dd')!.getBoundingClientRect().right,
-    }
-  })
-  expect(
-    Math.abs(
-      legendAfterHover.secondRowLeft - overviewStripGeom.secondRowLeftBefore
-    )
-  ).toBeLessThanOrEqual(0.5)
-  expect(
-    Math.abs(
-      legendAfterHover.firstDdRight - overviewStripGeom.firstDdRightBefore
-    )
-  ).toBeLessThanOrEqual(0.5)
+  await firstFamilyRow.hover()
+  await expect(page.locator('#madoromi-floating-tooltip')).toContainText(
+    'best 100.0%'
+  )
+  await expect(
+    overviewSection.locator('.eval-pareto-dot[data-dimmed="true"]')
+  ).toHaveCount(0)
 
   const layoutGeom = await page.evaluate(() => {
     const overviewEl = document.querySelector(
@@ -851,8 +789,8 @@ test('renders collapsible Pareto overview with log X-axis, 2D brush-to-compare, 
   })
   expect(layoutGeom.borderRadius).toBe('0px')
   expect(layoutGeom.borderBottomWidth).toBe('0px')
-  expect(layoutGeom.overviewHeight).toBeGreaterThanOrEqual(180)
-  expect(layoutGeom.overviewHeight).toBeLessThanOrEqual(200)
+  expect(layoutGeom.overviewHeight).toBeGreaterThanOrEqual(110)
+  expect(layoutGeom.overviewHeight).toBeLessThanOrEqual(165)
   expect(layoutGeom.overviewTop).toBeGreaterThanOrEqual(
     layoutGeom.headerBottom - 1
   )
@@ -941,27 +879,39 @@ test('renders collapsible Pareto overview with log X-axis, 2D brush-to-compare, 
       axesRight: axesRect.right,
       axesBottom: axesRect.bottom,
       axesHeight: axesRect.height,
+      layoutTop: root
+        .querySelector('.eval-pareto-chart__layout')!
+        .getBoundingClientRect().top,
+      yCtrlLeft: yCtrl.left,
       yCtrlTop: yCtrl.top,
       yCtrlBottom: yCtrl.bottom,
       yCtrlRight: yCtrl.right,
-      legendTop: legendRect.top,
+      legendBottom: legendRect.bottom,
+      legendRight: legendRect.right,
       yTicks,
       ticks,
       xCtrlLeft: xCtrlRect.left,
+      xCtrlRight: xCtrlRect.right,
       xCtrlCenterY: (xCtrlRect.top + xCtrlRect.bottom) / 2,
     }
   })
   expect(paretoGridGeom.gridCount).toBe(2)
-  expect(paretoGridGeom.axesHeight).toBeGreaterThanOrEqual(150)
-  expect(paretoGridGeom.axesHeight).toBeLessThanOrEqual(160)
+  expect(paretoGridGeom.axesHeight).toBeGreaterThanOrEqual(78)
+  expect(paretoGridGeom.axesHeight).toBeLessThanOrEqual(86)
   expect(paretoGridGeom.yCtrlRight).toBeLessThan(paretoGridGeom.axesLeft - 4)
   expect(paretoGridGeom.yTicks.length).toBe(3)
   for (const yTick of paretoGridGeom.yTicks) {
     expect(yTick.left).toBeGreaterThan(paretoGridGeom.yCtrlRight + 2)
     expect(yTick.right).toBeLessThan(paretoGridGeom.axesLeft)
   }
+  expect(paretoGridGeom.legendBottom).toBeLessThanOrEqual(
+    paretoGridGeom.yCtrlTop + 1
+  )
+  expect(paretoGridGeom.legendBottom).toBeLessThanOrEqual(
+    paretoGridGeom.axesTop
+  )
   expect(
-    Math.abs(paretoGridGeom.legendTop - paretoGridGeom.yCtrlTop)
+    Math.abs(paretoGridGeom.legendRight - paretoGridGeom.xCtrlRight)
   ).toBeLessThanOrEqual(2)
   expect(paretoGridGeom.yCtrlTop).toBeLessThanOrEqual(paretoGridGeom.axesTop)
   expect(paretoGridGeom.yCtrlBottom).toBeGreaterThanOrEqual(
@@ -994,10 +944,10 @@ test('renders collapsible Pareto overview with log X-axis, 2D brush-to-compare, 
     paretoGridGeom.ticks[paretoGridGeom.ticks.length - 1]!.right
   ).toBeLessThan(paretoGridGeom.xCtrlLeft - 2)
   await expect(overviewSection.locator('.eval-pareto-label')).toHaveCount(0)
-  const frontierHalos = overviewSection.locator('.eval-pareto-dot__halo')
-  expect(await frontierHalos.count()).toBeGreaterThanOrEqual(1)
+  await expect(overviewSection.locator('.eval-pareto-dot__halo')).toHaveCount(0)
+  await expect(overviewSection.locator('.eval-pareto-dot__ring')).toHaveCount(0)
 
-  // Hovering within 26px near a scatter dot snaps hover, draws X/Y crosshairs, dims non-hovered dots to 0.35, shows LayerChart tooltip, and highlights the left run card.
+  // Hovering within 26px near a scatter dot snaps hover, draws X/Y crosshairs, dims non-hovered dots to 0.32, shows LayerChart tooltip, and highlights the left run card.
   const dotBInitialBox = (await overviewSection
     .locator(`.eval-pareto-dot__hit[data-scatter-run-id="${runBID}"]`)
     .boundingBox())!
@@ -1019,7 +969,7 @@ test('renders collapsible Pareto overview with log X-axis, 2D brush-to-compare, 
   ).toHaveCount(2)
   await expect(
     overviewSection.locator('.eval-pareto-dot[data-dimmed="true"]').first()
-  ).toHaveCSS('opacity', '0.35')
+  ).toHaveCSS('opacity', '0.32')
   const scatterHoverCard = page.locator('.chart-hover-card')
   await expect(scatterHoverCard).toBeVisible()
   await expect(scatterHoverCard).toContainText('mid-run')
@@ -1137,25 +1087,96 @@ test('renders collapsible Pareto overview with log X-axis, 2D brush-to-compare, 
   ).toHaveCount(0)
   await expect(compareRunCard.getByRole('checkbox')).toBeVisible()
 
-  // Pass^k and Pass@1 appear in Compare without truncated header text.
-  const passAt1Heading = compareGrid
-    .getByRole('columnheader', { name: /Pass@1/ })
+  // Pass^k appears in Compare by default without truncated header text while optional Pass@1 stays off until enabled.
+  const passPowKHeading = compareGrid
+    .getByRole('columnheader', { name: /Pass\^k/ })
     .locator('.table-column-heading, span')
     .first()
-  await expect(passAt1Heading).toBeVisible()
-  const overflow = await passAt1Heading.evaluate(
+  await expect(passPowKHeading).toBeVisible()
+  const overflow = await passPowKHeading.evaluate(
     el => el.scrollWidth - el.clientWidth
   )
   expect(overflow).toBeLessThanOrEqual(1)
+  await expect(
+    compareGrid.getByRole('columnheader', { name: /Pass@1/ })
+  ).toHaveCount(0)
 
-  // Compare header omits Base dropdown and exposes a quiet 2 runs exit pill.
+  // Compare tree header exposes Base picker beside the 2 runs exit pill (replacing truncated dataset title),
+  // while Overview and Compare Detail's PaneHeader stay uncluttered,
+  // Overview dims uncompared dots, and Base tooltip marks "· base".
   const compareHeader = page.getByRole('region', {
     name: 'Evaluation comparison',
     exact: true,
   })
+  const compareBaseBtn = compareHeader.getByRole('button', {
+    name: 'Base mid-run',
+  })
+  await expect(compareBaseBtn).toBeVisible()
   await expect(
-    compareHeader.getByRole('button', { name: /^Base:/ })
+    overviewSection.getByRole('button', { name: /^Base / })
   ).toHaveCount(0)
+  const detailRegionForBase = page.getByRole('region', {
+    name: 'Evaluation comparison details',
+  })
+  await expect(
+    detailRegionForBase.getByRole('button', { name: /^Base / })
+  ).toHaveCount(0)
+  const baseTreeHeaderGeom = await compareHeader.evaluate(region => {
+    const headerRect = region.getBoundingClientRect()
+    const leading = region
+      .querySelector('.pane-header__leading')!
+      .getBoundingClientRect()
+    const baseTrigger = region
+      .querySelector('.eval-overview-base-picker__trigger')!
+      .getBoundingClientRect()
+    const exitPill = region
+      .querySelector('.eval-compare-tree__exit-pill')!
+      .getBoundingClientRect()
+    const titleEl = region.querySelector('.pane-header__title')
+    return {
+      hasTitle: titleEl !== null,
+      leadingRight: leading.right,
+      baseLeft: baseTrigger.left,
+      baseRight: baseTrigger.right,
+      exitLeft: exitPill.left,
+      exitRight: exitPill.right,
+      headerTop: headerRect.top,
+      headerBottom: headerRect.bottom,
+      baseTop: baseTrigger.top,
+      baseBottom: baseTrigger.bottom,
+    }
+  })
+  expect(baseTreeHeaderGeom.hasTitle).toBe(false)
+  expect(baseTreeHeaderGeom.baseLeft).toBeGreaterThanOrEqual(
+    baseTreeHeaderGeom.leadingRight
+  )
+  expect(baseTreeHeaderGeom.baseRight).toBeLessThanOrEqual(
+    baseTreeHeaderGeom.exitLeft
+  )
+  expect(baseTreeHeaderGeom.baseTop).toBeGreaterThanOrEqual(
+    baseTreeHeaderGeom.headerTop - 1
+  )
+  expect(baseTreeHeaderGeom.baseBottom).toBeLessThanOrEqual(
+    baseTreeHeaderGeom.headerBottom + 1
+  )
+  await expect(page.locator('.page-layout__footer')).toHaveCount(0)
+  await expect(
+    detailRegionForBase.getByRole('group', { name: 'compared run navigation' })
+  ).toHaveCount(0)
+  await expect(
+    overviewSection.locator(
+      `.eval-pareto-dot__hit[data-scatter-run-id="${runAID}"]`
+    )
+  ).toHaveAttribute('data-dimmed', 'true')
+  const dotBBoxForHover = (await overviewSection
+    .locator(`.eval-pareto-dot__hit[data-scatter-run-id="${runBID}"]`)
+    .boundingBox())!
+  await page.mouse.move(
+    dotBBoxForHover.x + dotBBoxForHover.width / 2,
+    dotBBoxForHover.y + dotBBoxForHover.height / 2
+  )
+  await expect(scatterHoverCard).toContainText('mid-run · base')
+  await page.mouse.move(10, 10)
   const compareExitPill = compareHeader.getByRole('button', {
     name: 'Exit compare mode',
   })
@@ -1399,7 +1420,9 @@ test('2D brush enters Compare on trimmed linear cost from overhanging 100% dots 
     }
   }
 
-  const views = new Map(summaries.map(s => [s.id, buildView(s)]))
+  const views = new Map<string, ReturnType<typeof buildView>>(
+    summaries.map(s => [s.id, buildView(s)])
+  )
 
   await routeTelemetry(page, route => {
     const req = route.request().postDataJSON()
@@ -1512,7 +1535,7 @@ test('2D brush enters Compare on trimmed linear cost from overhanging 100% dots 
   await page.setViewportSize({ width: 1680, height: 900 })
   await page.goto(`/evals/${run1ID}?time=all`)
 
-  // Single-Run table fits viewport without horizontal overflow, Steps column has 136px room,
+  // Single-Run table fits viewport without horizontal overflow, Steps column has 144px room,
   // and adding optional columns keeps Test case pinned cleanly inside viewport.
   const singleGrid = page.getByRole('treegrid', {
     name: 'fast-pass test cases',
@@ -1529,7 +1552,7 @@ test('2D brush enters Compare on trimmed linear cost from overhanging 100% dots 
       stepsWidth: cols[1] ?? 0,
     }
   })
-  expect(singleLayoutBefore.stepsWidth).toBe(136)
+  expect(singleLayoutBefore.stepsWidth).toBe(144)
   expect(singleLayoutBefore.scrollWidth).toBeLessThanOrEqual(
     singleLayoutBefore.clientWidth + 1
   )
@@ -1555,10 +1578,13 @@ test('2D brush enters Compare on trimmed linear cost from overhanging 100% dots 
     singleLayoutAfter.clientWidth + 1
   )
 
-  // Open Overview on trimmed linear Cost (USD): drag directly from the top rim of the 100% dot (run1)
+  // Overview defaults to open on trimmed linear Cost (USD): drag directly from the top rim of the 100% dot (run1)
   // down-right across the 75% dot (run2) and enter Compare mode seamlessly.
-  await page.getByRole('button', { name: 'Overview' }).click()
   const overview = page.getByRole('region', { name: 'Dataset overview' })
+  await expect(page.getByRole('button', { name: 'Overview' })).toHaveAttribute(
+    'aria-pressed',
+    'true'
+  )
   await expect(overview).toBeVisible()
   await expect(
     overview.getByRole('button', { name: 'Cost (USD) filter' })
@@ -1745,7 +1771,9 @@ test('preserves Pareto SVG DOM identity across clicks without unfold blink or ex
     }
   }
 
-  const views = new Map(summaries.map(s => [s.id, buildView(s)]))
+  const views = new Map<string, ReturnType<typeof buildView>>(
+    summaries.map(s => [s.id, buildView(s)])
+  )
 
   await routeTelemetry(page, route => {
     const req = route.request().postDataJSON()
@@ -1863,8 +1891,11 @@ test('preserves Pareto SVG DOM identity across clicks without unfold blink or ex
     page.getByRole('treegrid', { name: 'zero-cost-run test cases' })
   ).toBeVisible()
 
-  await page.getByRole('button', { name: 'Overview' }).click()
   const overview = page.getByRole('region', { name: 'Dataset overview' })
+  await expect(page.getByRole('button', { name: 'Overview' })).toHaveAttribute(
+    'aria-pressed',
+    'true'
+  )
   await expect(overview).toBeVisible()
   await expect(overview.locator('.lc-brush-context')).toBeVisible()
   await expect(overview.locator('.eval-pareto-dot__hit')).toHaveCount(3)
@@ -1923,7 +1954,9 @@ test('preserves Pareto SVG DOM identity across clicks without unfold blink or ex
   const run2Grid = page.getByRole('treegrid', {
     name: 'mid-cost-run test cases',
   })
-  await run2Grid.getByText('verify-chart-stability').first().click()
+  await run2Grid
+    .getByRole('button', { name: /^Expand verify-chart-stability/ })
+    .click()
   await run2Grid.getByText('inspect_step').first().click()
   await expect(run2Grid.locator('tr[aria-selected="true"]')).toContainText(
     'inspect_step'
@@ -1966,23 +1999,59 @@ test('preserves Pareto SVG DOM identity across clicks without unfold blink or ex
   expect(stability.unfoldReplayCount).toBe(0)
   expect(overviewRpcCalls).toBe(1)
 
-  // Narrow viewport (< 48rem) stacks Y control, plot, and aside vertically with zero horizontal overflow.
+  // Narrow viewport (< 48rem) stacks top legend, Y control, plot, and X control vertically with zero horizontal overflow,
+  // while the top WorkspaceToolbar remains on a single row at 920px with inactive icon tabs and full active tab.
+  await page.setViewportSize({ width: 920, height: 900 })
+  await expect
+    .poll(() =>
+      page.evaluate(() => {
+        const header = document
+          .querySelector('.workspace-toolbar-header')!
+          .getBoundingClientRect()
+        const inactiveLabel = document
+          .querySelector(
+            '.primary-navigation .tab:not([aria-current="page"]) .primary-navigation__label'
+          )!
+          .getBoundingClientRect()
+        const activeLabel = document
+          .querySelector(
+            '.primary-navigation .tab[aria-current="page"] .primary-navigation__label'
+          )!
+          .getBoundingClientRect()
+        return {
+          singleRow: header.height <= 56,
+          inactiveIconOnly:
+            inactiveLabel.width <= 2 && inactiveLabel.height <= 2,
+          activeLabelVisible: activeLabel.width >= 20,
+        }
+      })
+    )
+    .toEqual({
+      singleRow: true,
+      inactiveIconOnly: true,
+      activeLabelVisible: true,
+    })
+
   await page.setViewportSize({ width: 700, height: 900 })
   await expect
     .poll(() =>
       overview.evaluate(root => {
+        const legend = root
+          .querySelector('.eval-pareto-chart__legend')!
+          .getBoundingClientRect()
         const yCtrl = root
           .querySelector('.eval-pareto-chart__y-control')!
           .getBoundingClientRect()
         const main = root
           .querySelector('.eval-pareto-chart__main')!
           .getBoundingClientRect()
-        const aside = root
-          .querySelector('.eval-pareto-chart__aside')!
+        const xCtrl = root
+          .querySelector('.eval-pareto-chart__x-control')!
           .getBoundingClientRect()
         return {
+          legendAboveYControl: yCtrl.top >= legend.bottom - 1,
           yControlStacked: main.top >= yCtrl.bottom - 1,
-          stacked: aside.top >= main.bottom - 1,
+          xControlStacked: xCtrl.top >= main.bottom - 1,
           noHorizontalOverflow:
             document.documentElement.scrollWidth <= window.innerWidth + 1,
           windowWidth: window.innerWidth,
@@ -1990,14 +2059,15 @@ test('preserves Pareto SVG DOM identity across clicks without unfold blink or ex
       })
     )
     .toEqual({
+      legendAboveYControl: true,
       yControlStacked: true,
-      stacked: true,
+      xControlStacked: true,
       noHorizontalOverflow: true,
       windowWidth: 700,
     })
 })
 
-test('enforces 6-run Compare cap, Expand all memory guards in Single-Run and Compare, and Model/Agent/Source/Local tags drawer filters', async ({
+test('enforces 22-run Compare cap, row-level disclosure without Tree disclosure header buttons, tree-driven 2-run scoping, and Model/Agent/Source/Local tags drawer filters', async ({
   page,
 }) => {
   test.skip(process.env.EVALS !== '1', 'Requires EVALS=1 build')
@@ -2006,8 +2076,9 @@ test('enforces 6-run Compare cap, Expand all memory guards in Single-Run and Com
   )
 
   const runIDs = Array.from(
-    { length: 7 },
-    (_, idx) => `0195a400-0000-7000-8000-00000000000${idx + 1}`
+    { length: 23 },
+    (_, idx) =>
+      `0195a400-0000-7000-8000-0000000000${String(idx + 1).padStart(2, '0')}`
   )
   const summaries = runIDs.map((id, idx) => ({
     id,
@@ -2265,21 +2336,21 @@ test('enforces 6-run Compare cap, Expand all memory guards in Single-Run and Com
         json: {
           result: {
             summary: {
-              runCount: 7,
-              modelCount: 5,
+              runCount: 23,
+              modelCount: 21,
               distinctCaseCount: 2,
-              totalResultCount: 14,
+              totalResultCount: 46,
               partialRepeatRunCount: 0,
               ungradedResultCount: 0,
-              errorResultCount: 7,
-              storedCostRunCount: 7,
+              errorResultCount: 23,
+              storedCostRunCount: 23,
               computedCostRunCount: 0,
-              storedDurationRunCount: 7,
+              storedDurationRunCount: 23,
               computedDurationRunCount: 0,
               meanPassAt1: 0.5,
               meanPassPowK: 0.5,
               meanPassAtK: 0.5,
-              medianRunCost: 0.4,
+              medianRunCost: 1.2,
               costCurrency: 'USD',
               medianRunDuration: 50_000_000_000n,
             },
@@ -2296,19 +2367,16 @@ test('enforces 6-run Compare cap, Expand all memory guards in Single-Run and Com
   const singleHeader = page.getByRole('region', { name: 'Evaluation results' })
   await expect(singleHeader).toBeVisible()
 
-  // Single-Run > 500 steps disables Expand all with guard tooltip while Collapse all and single-case expansion stay enabled.
-  const singleExpandAll = singleHeader.getByRole('button', {
-    name: 'Expand all',
-  })
-  const singleCollapseAll = singleHeader.getByRole('button', {
-    name: 'Collapse all',
-  })
-  await expect(singleExpandAll).toBeDisabled()
-  await expect(singleExpandAll).toHaveAttribute(
-    'data-tip',
-    'Filter to 500 or fewer steps to expand all'
-  )
-  await expect(singleCollapseAll).toBeEnabled()
+  // Single-Run omits header Tree disclosure buttons while individual single-case expansion stays enabled.
+  await expect(
+    singleHeader.getByRole('group', { name: 'Tree disclosure' })
+  ).toHaveCount(0)
+  await expect(
+    singleHeader.getByRole('button', { name: 'Expand all' })
+  ).toHaveCount(0)
+  await expect(
+    singleHeader.getByRole('button', { name: 'Collapse all' })
+  ).toHaveCount(0)
 
   const singleGrid = page.getByRole('treegrid', { name: 'run-1 test cases' })
   await singleGrid
@@ -2322,21 +2390,23 @@ test('enforces 6-run Compare cap, Expand all memory guards in Single-Run and Com
   ).toBeVisible()
 
   // Drawer run-summary filters: Dataset [count], Model, Agent, Source, Local tags -> filters both drawer & Overview Pareto scatter.
-  await page.getByRole('button', { name: 'Overview' }).click()
   const overview = page.getByRole('region', { name: 'Dataset overview' })
-  await expect(overview.locator('.eval-pareto-dot__hit')).toHaveCount(7)
+  await expect(overview).toBeVisible()
+  await expect(overview.locator('.eval-pareto-dot__hit')).toHaveCount(23)
 
   const drawerHeader = page.getByRole('region', { name: 'Evals list header' })
   await drawerHeader.getByRole('button', { name: 'Filters' }).click()
   const filterPopover = page.getByRole('group', { name: 'Filters options' })
   await expect(
-    filterPopover.getByRole('button', { name: 'Dataset guardrails-suite [7]' })
+    filterPopover.getByRole('button', { name: 'Dataset guardrails-suite [23]' })
   ).toBeVisible()
   await filterPopover.getByRole('button', { name: 'Model gpt-5 [2]' }).click()
   await filterPopover
     .getByRole('button', { name: 'Agent codex-cli [1]' })
     .click()
-  await filterPopover.getByRole('button', { name: 'Source harbor [4]' }).click()
+  await filterPopover
+    .getByRole('button', { name: 'Source harbor [12]' })
+    .click()
   await filterPopover.getByRole('button', { name: 'Has note [1]' }).click()
   await filterPopover.getByRole('button', { name: 'Apply' }).click()
 
@@ -2348,14 +2418,18 @@ test('enforces 6-run Compare cap, Expand all memory guards in Single-Run and Com
 
   await drawerHeader.getByRole('button', { name: 'Filters [4]' }).click()
   await filterPopover.getByRole('button', { name: 'Clear filters' }).click()
-  await expect(page.locator('.eval-run-card')).toHaveCount(7)
-  await expect(overview.locator('.eval-pareto-dot__hit')).toHaveCount(7)
+  await expect(overview.locator('.eval-pareto-dot__hit')).toHaveCount(23)
 
-  // Enter Compare and select 5 targets (6 runs total) -> 7th checkbox disables with "Compare limit reached (6 runs)".
-  for (let idx = 1; idx < 6; idx++) {
+  // Enter Compare via drawer cards 2..5 and Shift+click Pareto scatter dots 6..22 (22 runs total) -> 23rd caps at 22 runs.
+  for (let idx = 1; idx < 5; idx++) {
     const card = page.locator(`[data-run-id="${runIDs[idx]!}"]`)
     await card.hover()
     await card.getByRole('checkbox', { name: `Compare run-${idx + 1}` }).click()
+  }
+  for (let idx = 5; idx < 22; idx++) {
+    await overview
+      .locator(`.eval-pareto-dot__hit[data-scatter-run-id="${runIDs[idx]!}"]`)
+      .click({ modifiers: ['Shift'] })
   }
 
   const compareHeader = page.getByRole('region', {
@@ -2364,50 +2438,118 @@ test('enforces 6-run Compare cap, Expand all memory guards in Single-Run and Com
   })
   await expect(
     compareHeader.getByRole('button', { name: 'Exit compare mode' })
-  ).toHaveText(/6 runs/)
+  ).toHaveText(/22 runs/)
 
-  const seventhCard = page.locator(`[data-run-id="${runIDs[6]!}"]`)
-  const seventhCheckbox = seventhCard.getByRole('checkbox', {
-    name: 'Compare run-7',
-  })
-  await expect(seventhCheckbox).toBeDisabled()
-  await expect(seventhCard.locator('.eval-run-card__checkbox')).toHaveAttribute(
-    'title',
-    'Compare limit reached (6 runs)'
-  )
-
-  const sixthCard = page.locator(`[data-run-id="${runIDs[5]!}"]`)
-  const sixthCheckbox = sixthCard.getByRole('checkbox', {
-    name: 'Compare run-6',
-  })
-  await expect(sixthCheckbox).toBeEnabled()
-  await sixthCheckbox.click()
+  // Shift+clicking the 23rd dot keeps Compare at 22 runs, and filtering to model-23 shows its card disabled at 22.
+  await overview
+    .locator(`.eval-pareto-dot__hit[data-scatter-run-id="${runIDs[22]!}"]`)
+    .click({ modifiers: ['Shift'] })
   await expect(
     compareHeader.getByRole('button', { name: 'Exit compare mode' })
-  ).toHaveText(/5 runs/)
-  await expect(seventhCheckbox).toBeEnabled()
+  ).toHaveText(/22 runs/)
 
-  // Compare Collapse all & Expand all cases only opens Level 1 per-run rows without bulk getEvalCase step fetches.
+  await drawerHeader.getByRole('button', { name: 'Filters' }).click()
+  await filterPopover
+    .getByRole('button', { name: 'Model model-23 [1]' })
+    .click()
+  await filterPopover.getByRole('button', { name: 'Apply' }).click()
+
+  const run23Card = page.locator(`[data-run-id="${runIDs[22]!}"]`)
+  const run23Checkbox = run23Card.getByRole('checkbox', {
+    name: 'Compare run-23',
+  })
+  await expect(run23Checkbox).toBeDisabled()
+  await expect(run23Card.locator('.eval-run-card__checkbox')).toHaveAttribute(
+    'title',
+    'Compare limit reached (22 runs)'
+  )
+
+  await drawerHeader.getByRole('button', { name: 'Filters [1]' }).click()
+  await filterPopover.getByRole('button', { name: 'Clear filters' }).click()
+
+  await overview
+    .locator(`.eval-pareto-dot__hit[data-scatter-run-id="${runIDs[21]!}"]`)
+    .click({ modifiers: ['Shift'] })
+  await expect(
+    compareHeader.getByRole('button', { name: 'Exit compare mode' })
+  ).toHaveText(/21 runs/)
+
+  await drawerHeader.getByRole('button', { name: 'Filters' }).click()
+  await filterPopover
+    .getByRole('button', { name: 'Model model-23 [1]' })
+    .click()
+  await filterPopover.getByRole('button', { name: 'Apply' }).click()
+  await expect(run23Checkbox).toBeEnabled()
+  await drawerHeader.getByRole('button', { name: 'Filters [1]' }).click()
+  await filterPopover.getByRole('button', { name: 'Clear filters' }).click()
+
+  // Compare omits header Tree disclosure buttons, and collapsing/re-expanding a case row reveals Level 1 per-run rows without bulk getEvalCase fetches.
+  await expect(
+    compareHeader.getByRole('group', { name: 'Tree disclosure' })
+  ).toHaveCount(0)
+  await expect(
+    compareHeader.getByRole('button', { name: 'Collapse all' })
+  ).toHaveCount(0)
+  await expect(
+    compareHeader.getByRole('button', { name: 'Expand all cases' })
+  ).toHaveCount(0)
+
   singleStepHydrationRequests.length = 0
-  await compareHeader.getByRole('button', { name: 'Collapse all' }).click()
   const compareGrid = page.getByRole('treegrid', {
     name: 'Evaluation run comparison',
   })
+  const firstCaseRow = compareGrid.locator(
+    `tr[data-eval-compare-row-id="case:${runIDs[0]!}-c1"]`
+  )
+  await firstCaseRow
+    .getByRole('button', { name: /Collapse .* 21 runs/ })
+    .click()
   await expect(
-    compareGrid.locator('tr[data-eval-compare-row-id^="run:"]')
+    compareGrid.locator(
+      `tr[data-eval-compare-row-id="run:${runIDs[0]!}-c1:${runIDs[0]!}"]`
+    )
   ).toHaveCount(0)
-
-  const compareExpandAll = compareHeader.getByRole('button', {
-    name: 'Expand all cases',
-  })
-  await expect(compareExpandAll).toHaveAttribute('data-tip', 'Expand all cases')
-  await compareExpandAll.click()
+  await firstCaseRow.getByRole('button', { name: /Expand .* 21 runs/ }).click()
   await expect(
     compareGrid.locator(
       `tr[data-eval-compare-row-id="run:${runIDs[0]!}-c1:${runIDs[0]!}"]`
     )
   ).toBeVisible()
   expect(singleStepHydrationRequests).toHaveLength(0)
+
+  // Clicking a non-base run row (run-4) in Compare Tree scopes Detail + 2-run chart to Base + run-4 only.
+  await compareGrid
+    .locator(
+      `tr[data-eval-compare-row-id="run:${runIDs[0]!}-c1:${runIDs[3]!}"]`
+    )
+    .locator('td')
+    .first()
+    .click()
+  const compareDetails = page.getByRole('region', {
+    name: 'Evaluation comparison details',
+  })
+  const rewardGroup = compareDetails.getByRole('group', {
+    name: 'reward comparison',
+  })
+  await expect(rewardGroup.locator('.compare-grade-item')).toHaveCount(2)
+  await expect(rewardGroup).toContainText('run-1')
+  await expect(rewardGroup).toContainText('run-4')
+  await expect(rewardGroup).not.toContainText('run-2')
+
+  // Stepping via the unified PageLayout SignalFooter switches target run across Results, Compare Tree, and Steps.
+  const comparedNav = page
+    .locator('.page-layout__footer')
+    .getByRole('group', { name: 'compared run navigation' })
+  await expect(comparedNav).toContainText('3 / 20 compared runs')
+  await comparedNav.getByRole('button', { name: 'First compared run' }).click()
+  await expect(comparedNav).toContainText('1 / 20 compared runs')
+  await expect(rewardGroup).toContainText('run-2')
+  await expect(rewardGroup).not.toContainText('run-4')
+  await expect(
+    compareGrid.locator(
+      `tr[data-eval-compare-row-id="run:${runIDs[0]!}-c1:${runIDs[1]!}"]`
+    )
+  ).toHaveAttribute('aria-selected', 'true')
 })
 
 test('keeps 3-pane Compare middle header at 48px without overflow or clipped buttons at 1440x900', async ({
@@ -2638,8 +2780,6 @@ test('keeps 3-pane Compare middle header at 48px without overflow or clipped but
     'Previous regression',
     'Next regression',
     'Outcomes',
-    'Collapse all',
-    'Expand all cases',
     'Columns',
   ]
   for (const name of buttonNames) {
@@ -2649,4 +2789,348 @@ test('keeps 3-pane Compare middle header at 48px without overflow or clipped but
     expect(box.x).toBeGreaterThanOrEqual(headerBox.x)
     expect(box.x + box.width).toBeLessThanOrEqual(headerBox.x + headerBox.width)
   }
+})
+
+test('assigns non-heatmap Madoromi gradient ink family colours and slices Overview scatter live via Model families, Reasoning, and Prompt pills', async ({
+  page,
+}) => {
+  test.skip(process.env.EVALS !== '1', 'Requires EVALS=1 build')
+  await page.emulateMedia({ colorScheme: 'dark' })
+  await page.route('**/api/features', route =>
+    route.fulfill({ json: { evals: { enabled: true } } })
+  )
+
+  const runSpecs = [
+    {
+      id: '0195e000-0000-7000-8000-000000000001',
+      name: 'claude-low-concise',
+      model: 'claude-sonnet-4-6',
+      reasoningEffort: 'low',
+      promptVariant: 'concise',
+      cost: 0.42,
+      score: 0.85,
+    },
+    {
+      id: '0195e000-0000-7000-8000-000000000002',
+      name: 'claude-high-step',
+      model: 'claude-opus-4-6',
+      reasoningEffort: 'high',
+      promptVariant: 'step',
+      cost: 1.65,
+      score: 0.98,
+    },
+    {
+      id: '0195e000-0000-7000-8000-000000000003',
+      name: 'gpt-high-step',
+      model: 'gpt-5.4',
+      reasoningEffort: 'high',
+      promptVariant: 'step',
+      cost: 1.15,
+      score: 0.94,
+    },
+    {
+      id: '0195e000-0000-7000-8000-000000000004',
+      name: 'gemini-low-concise',
+      model: 'gemini-2.5-pro',
+      reasoningEffort: 'low',
+      promptVariant: 'concise',
+      cost: 0.35,
+      score: 0.88,
+    },
+    {
+      id: '0195e000-0000-7000-8000-000000000005',
+      name: 'deepseek-high-concise',
+      model: 'deepseek-r1',
+      reasoningEffort: 'high',
+      promptVariant: 'concise',
+      cost: 0.25,
+      score: 0.78,
+    },
+  ] as const
+
+  const summaries = runSpecs.map((spec, idx) => ({
+    id: spec.id,
+    evaluation: 'orca-bench-rca',
+    name: spec.name,
+    source: 'harbor',
+    model: spec.model,
+    agent: 'codex-cli',
+    promptVariant: spec.promptVariant,
+    reasoningEffort: spec.reasoningEffort,
+    observedTimestamp: 1_700_000_200_000_000_000n - BigInt(idx * 1_000_000),
+    startTime: 1_700_000_100_000_000_000n - BigInt(idx * 1_000_000),
+    endTime: 1_700_000_190_000_000_000n,
+    duration: 90_000_000_000n,
+    totalCost: spec.cost,
+    costCurrency: 'USD',
+    caseCount: 10,
+    resultCount: 10,
+    repeatCount: 1,
+    minRepeats: 1,
+    maxRepeats: 1,
+    repeatScope: 'uniform' as const,
+    passedCount: Math.round(spec.score * 10),
+    failedCount: 10 - Math.round(spec.score * 10),
+    hasPassRule: true,
+    hasError: false,
+    passAt1: spec.score,
+    passPowK: spec.score,
+    passAtK: spec.score,
+    primaryMetricName: 'reward',
+    primaryMetricMean: spec.score,
+    toolCallCount: 4,
+    hasToolError: false,
+  }))
+
+  const buildView = (summary: (typeof summaries)[number]) => ({
+    run: summary,
+    comparableRunIDs: summaries.flatMap(s =>
+      s.id !== summary.id ? [s.id] : []
+    ),
+    graders: ['reward'],
+    cases: [
+      {
+        id: `${summary.id}-c1`,
+        sourceCaseID: 'case-1',
+        ordinal: 0,
+        name: 'checkout-latency',
+        matched: true,
+        hasInput: true,
+        inputPreview: 'Inspect checkout',
+        hasError: false,
+        toolCallCount: 1,
+        hasToolError: false,
+      },
+    ],
+    results: [
+      {
+        id: `${summary.id}-r1`,
+        caseID: `${summary.id}-c1`,
+        repeatIndex: 0,
+        ordinal: 0,
+        status: 'passed',
+        hasError: false,
+        stepCount: 1,
+        toolCallCount: 1,
+        hasToolError: false,
+      },
+    ],
+    grades: [
+      {
+        id: `${summary.id}-g1`,
+        resultID: `${summary.id}-r1`,
+        caseID: `${summary.id}-c1`,
+        name: 'reward',
+        score: 1,
+        passed: true,
+      },
+    ],
+    steps: [],
+  })
+
+  const views = new Map<string, ReturnType<typeof buildView>>(
+    summaries.map(s => [s.id, buildView(s)])
+  )
+
+  await routeTelemetry(page, route => {
+    const req = route.request().postDataJSON()
+    if (req.method === 'getStats') {
+      return route.fulfill({
+        json: {
+          result: {
+            storage: { sizeBytes: 1024, maxSizeBytes: 2_000_000_000 },
+            traces: {
+              traceCount: 0,
+              spanCount: 0,
+              serviceCount: 0,
+              errorCount: 0,
+              lastReceived: null,
+            },
+            logs: { logCount: 0, errorCount: 0, lastReceived: null },
+            metrics: { metricCount: 0, dataPointCount: 0, lastReceived: null },
+            rejections: [],
+          },
+        },
+      })
+    }
+    if (req.method === 'getEvalAttributeDefinitions') {
+      return route.fulfill({ json: { result: [] } })
+    }
+    if (req.method === 'searchEvalRunSummaries') {
+      return route.fulfill({ json: { result: summaries } })
+    }
+    if (req.method === 'getEvalRunView') {
+      const id = String(req.params?.runID ?? summaries[0]!.id)
+      return route.fulfill({
+        json: { result: views.get(id) ?? views.get(summaries[0]!.id) },
+      })
+    }
+    if (req.method === 'getEvalStepErrorFacets') {
+      return route.fulfill({
+        json: {
+          result: {
+            totalFailingSteps: 0,
+            totalAffectedCases: 0,
+            toolFacets: [],
+            errorPatterns: [],
+            matches: [],
+          },
+        },
+      })
+    }
+    if (req.method === 'getEvalCase') {
+      const view = views.get(summaries[0]!.id)!
+      return route.fulfill({
+        json: {
+          result: {
+            case: view.cases[0]!,
+            runs: [
+              {
+                runID: view.run.id,
+                evaluation: view.run.evaluation,
+                name: view.run.name,
+                source: view.run.source,
+                model: view.run.model,
+                agent: view.run.agent,
+                observedTimestamp: view.run.observedTimestamp,
+                caseFound: true,
+                caseID: view.cases[0]!.id,
+                caseOrdinal: 0,
+                caseName: view.cases[0]!.name,
+                hasError: false,
+                toolCallCount: 1,
+                hasToolError: false,
+              },
+            ],
+            results: [{ ...view.results[0]!, runID: view.run.id }],
+            grades: [{ ...view.grades[0]!, runID: view.run.id }],
+            steps: [],
+          },
+        },
+      })
+    }
+    if (req.method === 'getEvalDatasetOverview') {
+      return route.fulfill({
+        json: {
+          result: {
+            summary: {
+              runCount: 5,
+              modelCount: 5,
+              distinctCaseCount: 10,
+              totalResultCount: 50,
+              partialRepeatRunCount: 0,
+              ungradedResultCount: 0,
+              errorResultCount: 0,
+              storedCostRunCount: 5,
+              computedCostRunCount: 0,
+              storedDurationRunCount: 5,
+              computedDurationRunCount: 0,
+              meanPassAt1: 0.886,
+              meanPassPowK: 0.886,
+              meanPassAtK: 0.886,
+              medianRunCost: 0.42,
+              costCurrency: 'USD',
+              medianRunDuration: 90_000_000_000n,
+            },
+            cases: [],
+          },
+        },
+      })
+    }
+    return route.fulfill({ json: { result: [] } })
+  })
+
+  await page.setViewportSize({ width: 1440, height: 900 })
+  await page.goto(`/evals/${summaries[0]!.id}?time=all`)
+
+  const overview = page.getByRole('region', { name: 'Dataset overview' })
+  await expect(overview).toBeVisible()
+  await expect(overview.locator('.eval-pareto-dot__hit')).toHaveCount(5)
+  await expect(overview).not.toContainText('Variant')
+  await expect(overview.locator('.eval-overview-legend__footer')).toHaveCount(0)
+
+  // Verify the two Claude runs share the exact same model-family swatch colour as the Claude legend dot,
+  // distinct from GPT / Gemini / DeepSeek, and free of heatmap anchor colours.
+  const dotColors = await overview.evaluate(() => {
+    const readFill = (id: string) => {
+      const hit = document.querySelector(
+        `.eval-pareto-dot__hit[data-scatter-run-id="${id}"]`
+      )
+      const dot = hit?.previousElementSibling
+      return dot instanceof SVGElement ? getComputedStyle(dot).fill : ''
+    }
+    const readLegend = (label: string) => {
+      const btn = [
+        ...document.querySelectorAll('.eval-overview-legend__family'),
+      ].find(node => node.textContent?.includes(label))
+      const dot = btn?.querySelector('.eval-overview-legend__dot')
+      return dot ? getComputedStyle(dot).backgroundColor : ''
+    }
+    return {
+      claude1: readFill('0195e000-0000-7000-8000-000000000001'),
+      claude2: readFill('0195e000-0000-7000-8000-000000000002'),
+      gpt: readFill('0195e000-0000-7000-8000-000000000003'),
+      gemini: readFill('0195e000-0000-7000-8000-000000000004'),
+      deepseek: readFill('0195e000-0000-7000-8000-000000000005'),
+      legendClaude: readLegend('Claude'),
+      legendGpt: readLegend('GPT'),
+    }
+  })
+  for (const label of ['Claude [2]', 'GPT [1]', 'Gemini [1]', 'DeepSeek [1]']) {
+    await expect(
+      overview.getByRole('button', {
+        name: new RegExp(`^${label.replace('[', '\\[').replace(']', '\\]')}`),
+      })
+    ).toBeVisible()
+  }
+  expect(dotColors.claude1).not.toBe('')
+  expect(dotColors.claude1).toBe(dotColors.claude2)
+  expect(dotColors.claude1).toBe(dotColors.legendClaude)
+  expect(dotColors.gpt).toBe(dotColors.legendGpt)
+  expect(
+    new Set([
+      dotColors.claude1,
+      dotColors.gpt,
+      dotColors.gemini,
+      dotColors.deepseek,
+    ]).size
+  ).toBe(4)
+
+  // Slice by Reasoning = high and toggle Claude OFF so scatter dots update live, then toggle both back cleanly without any Reset link.
+  const reasoningGroup = overview.getByRole('group', { name: 'Reasoning' })
+  await reasoningGroup
+    .getByRole('button', { name: 'high', exact: true })
+    .click()
+  await expect(overview.locator('.eval-pareto-dot__hit')).toHaveCount(3)
+  await expect(overview.getByRole('button', { name: 'Reset' })).toHaveCount(0)
+
+  const claudeChip = overview.getByRole('button', { name: /^Claude \[2\]/ })
+  const gptChip = overview.getByRole('button', { name: /^GPT \[1\]/ })
+  await expect(claudeChip).toHaveAttribute('aria-pressed', 'true')
+  await expect(gptChip).toHaveAttribute('aria-pressed', 'true')
+
+  await claudeChip.click()
+  await expect(claudeChip).toHaveAttribute('aria-pressed', 'false')
+  await expect(gptChip).toHaveAttribute('aria-pressed', 'true')
+  await expect(overview.locator('.eval-pareto-dot__hit')).toHaveCount(2)
+
+  await claudeChip.click()
+  await expect(claudeChip).toHaveAttribute('aria-pressed', 'true')
+  await reasoningGroup
+    .getByRole('button', { name: 'high', exact: true })
+    .click()
+  await expect(overview.locator('.eval-pareto-dot__hit')).toHaveCount(5)
+  await expect(overview.getByRole('button', { name: 'Reset' })).toHaveCount(0)
+
+  // Plain clicking Claude turns only Claude OFF (5 -> 3 runs), and clicking Claude again turns it back ON (3 -> 5).
+  await claudeChip.click()
+  await expect(claudeChip).toHaveAttribute('aria-pressed', 'false')
+  await expect(gptChip).toHaveAttribute('aria-pressed', 'true')
+  await expect(overview.locator('.eval-pareto-dot__hit')).toHaveCount(3)
+  await claudeChip.click()
+  await expect(claudeChip).toHaveAttribute('aria-pressed', 'true')
+  await expect(overview.locator('.eval-pareto-dot__hit')).toHaveCount(5)
+
+  const axeResult = await new AxeBuilder({ page }).include('#app').analyze()
+  expect(axeResult.violations).toEqual([])
 })

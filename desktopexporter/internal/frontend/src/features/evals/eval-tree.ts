@@ -21,6 +21,7 @@ import {
 } from './eval-steps'
 import {
   costColumnHeaderLabel,
+  EVAL_METRIC_HELP,
   formatEvalCompactDuration,
   formatEvalCost,
   formatEvalScore,
@@ -53,7 +54,14 @@ export type EvalTextCell = {
 }
 
 export type EvalTreeColumnKind =
-  'metadata' | 'grader' | 'steps' | 'duration' | 'tools' | 'tokens' | 'cost'
+  | 'metadata'
+  | 'grader'
+  | 'passPowK'
+  | 'steps'
+  | 'duration'
+  | 'tools'
+  | 'tokens'
+  | 'cost'
 
 export type EvalTreeColumnDef = {
   readonly id: string
@@ -62,6 +70,7 @@ export type EvalTreeColumnDef = {
   readonly label: string
   readonly pickerLabel: string
   readonly group: 'graders' | 'run fields' | 'test case metadata'
+  readonly helpText?: string
   readonly numeric: boolean
   readonly minWidth: number
   readonly defaultWidth: number
@@ -98,6 +107,7 @@ export type EvalTreeRow = {
   readonly subtreeCollapsed: boolean
   readonly tree: TreeConnectorMeta
   readonly graderCells: Readonly<Record<string, EvalGraderCell>>
+  readonly passPowKCell: EvalGraderCell
   readonly metaCells: Readonly<Record<string, EvalTextCell>>
   readonly stepsCell: EvalTextCell
   readonly stepsBar: EvalStepsBar | null
@@ -134,6 +144,150 @@ export const EMPTY_GRADER_CELL: EvalGraderCell = {
   qualifier: '',
   sortRank: null,
   sortScore: null,
+}
+
+export const EVAL_TABLE_COLUMNS_STORAGE_KEY = 'eval-table-columns'
+export const EVAL_PRIMARY_GRADER_OVERRIDE_TOKEN = 'grader:primary'
+
+export type EvalTableColumnOverrides = {
+  readonly disabled: readonly string[]
+  readonly enabled: readonly string[]
+}
+
+export function evalColumnOverrideToken(
+  col: { readonly kind: string; readonly id: string; readonly key: string },
+  primaryGraderName: string | null
+): string {
+  if (
+    col.kind === 'grader' &&
+    primaryGraderName !== null &&
+    col.key === primaryGraderName
+  ) {
+    return EVAL_PRIMARY_GRADER_OVERRIDE_TOKEN
+  }
+  return col.id
+}
+
+function isStoredColumnMap(
+  value: unknown
+): value is { disabled?: unknown; enabled?: unknown } {
+  return value !== null && typeof value === 'object' && !Array.isArray(value)
+}
+
+function isStringToken(value: unknown): value is string {
+  return typeof value === 'string'
+}
+
+export function parseStoredEvalTableColumns(
+  raw: string | null
+): EvalTableColumnOverrides {
+  if (!raw) return { disabled: [], enabled: [] }
+  try {
+    const parsed: unknown = JSON.parse(raw)
+    if (!isStoredColumnMap(parsed)) return { disabled: [], enabled: [] }
+    return {
+      disabled: Array.isArray(parsed.disabled)
+        ? parsed.disabled.filter(isStringToken)
+        : [],
+      enabled: Array.isArray(parsed.enabled)
+        ? parsed.enabled.filter(isStringToken)
+        : [],
+    }
+  } catch {
+    return { disabled: [], enabled: [] }
+  }
+}
+
+export function readStoredEvalTableColumns(): EvalTableColumnOverrides {
+  if (typeof localStorage === 'undefined') {
+    return { disabled: [], enabled: [] }
+  }
+  try {
+    return parseStoredEvalTableColumns(
+      localStorage.getItem(EVAL_TABLE_COLUMNS_STORAGE_KEY)
+    )
+  } catch {
+    return { disabled: [], enabled: [] }
+  }
+}
+
+export function writeStoredEvalTableColumns(
+  overrides: EvalTableColumnOverrides
+): void {
+  if (typeof localStorage === 'undefined') return
+  try {
+    localStorage.setItem(
+      EVAL_TABLE_COLUMNS_STORAGE_KEY,
+      JSON.stringify({
+        disabled: overrides.disabled,
+        enabled: overrides.enabled,
+      })
+    )
+  } catch {
+    // A full or blocked store costs persistence, not table interaction.
+  }
+}
+
+export function hasEvalRunRepeats(
+  run: Pick<EvalRunDetail, 'repeatCount' | 'cases'>
+): boolean {
+  return (
+    (run.repeatCount ?? 0) > 1 || run.cases.some(tc => tc.results.length > 1)
+  )
+}
+
+export function computeCasePassPowKCell(
+  tc: EvalCase,
+  primaryGraderName: string | null
+): EvalGraderCell {
+  if (tc.results.length === 0) return EMPTY_GRADER_CELL
+  let passedTrials = 0
+  let failedTrials = 0
+  let errorTrials = 0
+
+  for (const result of tc.results) {
+    const statusLower = (result.status ?? '').trim().toLowerCase()
+    const resultError =
+      result.hasError ||
+      Boolean(result.errorMessage?.trim()) ||
+      statusLower === 'error' ||
+      statusLower === 'errored' ||
+      statusLower === 'crashed' ||
+      statusLower === 'timeout'
+
+    if (resultError) {
+      errorTrials++
+      continue
+    }
+
+    const matchedGrade = primaryGraderName
+      ? findGradeByName(result.grades, primaryGraderName)
+      : result.grades[0]
+
+    if (matchedGrade?.passed === true) {
+      passedTrials++
+    } else if (matchedGrade?.passed === false) {
+      failedTrials++
+    } else if (statusLower === 'pass' || statusLower === 'passed') {
+      passedTrials++
+    } else if (statusLower === 'fail' || statusLower === 'failed') {
+      failedTrials++
+    }
+  }
+
+  if (passedTrials + failedTrials + errorTrials === 0) {
+    return EMPTY_GRADER_CELL
+  }
+
+  const passedAll =
+    !tc.hasError && passedTrials === tc.results.length && errorTrials === 0
+  return {
+    dot: passedAll ? 'none' : 'fail',
+    valueText: passedAll ? '100%' : '0%',
+    qualifier: '',
+    sortRank: passedAll ? 1 : 0,
+    sortScore: passedAll ? 1 : 0,
+  }
 }
 
 export function isFiniteEvalNumber(
@@ -310,6 +464,20 @@ export function computeResultGraderCell(
     graderName,
     hasPassRuleForGrader,
     false
+  )
+}
+
+export function computeResultGraderCellWithDot(
+  result: EvalResult,
+  graderName: string,
+  _isPrimary = false,
+  hasPassRuleForGrader = false
+): EvalGraderCell {
+  return computeSingleResultGraderCell(
+    result,
+    graderName,
+    hasPassRuleForGrader,
+    true
   )
 }
 
@@ -657,6 +825,32 @@ export function buildEvalColumnCatalog(
     }
   })
 
+  const hasRepeats = hasEvalRunRepeats(run)
+  const primaryGrader = run.graders[0] ?? null
+  let passPowKCount = 0
+  if (hasRepeats) {
+    for (const tc of run.cases) {
+      const cell = computeCasePassPowKCell(tc, primaryGrader)
+      if (cell.valueText || cell.qualifier) passPowKCount++
+    }
+  }
+
+  const passPowKDef: EvalTreeColumnDef | null = hasRepeats
+    ? {
+        id: 'passPowK',
+        kind: 'passPowK',
+        key: 'passPowK',
+        label: 'Pass^k',
+        pickerLabel: 'Pass^k',
+        group: 'graders',
+        helpText: EVAL_METRIC_HELP.passPowK,
+        numeric: true,
+        minWidth: 96,
+        defaultWidth: 108,
+        count: passPowKCount,
+      }
+    : null
+
   let stepsCount = 0
   let durationCount = 0
   let toolsCount = 0
@@ -677,9 +871,9 @@ export function buildEvalColumnCatalog(
     label: 'Steps',
     pickerLabel: 'Steps',
     group: 'run fields',
-    numeric: false,
+    numeric: true,
     minWidth: 112,
-    defaultWidth: 136,
+    defaultWidth: 144,
     count: stepsCount,
   }
 
@@ -734,7 +928,13 @@ export function buildEvalColumnCatalog(
     },
   ]
 
-  return [stepsDef, ...graderDefs, ...otherRunFieldDefs, ...metaDefs]
+  return [
+    stepsDef,
+    ...otherRunFieldDefs,
+    ...graderDefs,
+    ...(passPowKDef ? [passPowKDef] : []),
+    ...metaDefs,
+  ]
 }
 
 export function columnOptionsForPicker(
@@ -874,6 +1074,18 @@ export function sortEvalCases(
       return caseOrdinalTieBreak(left, a.idx, right, b.idx)
     }
 
+    if (sort.key === 'passPowK') {
+      const lc = computeCasePassPowKCell(left, primaryGraderName)
+      const rc = computeCasePassPowKCell(right, primaryGraderName)
+      if (lc.sortScore === null && rc.sortScore === null) {
+        return caseOrdinalTieBreak(left, a.idx, right, b.idx)
+      }
+      if (lc.sortScore === null) return 1
+      if (rc.sortScore === null) return -1
+      const cmp = (lc.sortScore - rc.sortScore) * mult
+      return cmp || caseOrdinalTieBreak(left, a.idx, right, b.idx)
+    }
+
     if (sort.key === 'steps') {
       const ls = caseSortStepCount(left)
       const rs = caseSortStepCount(right)
@@ -969,6 +1181,7 @@ function buildStepDraftRow(
     subtreeCollapsed,
     directChildCount: childCount,
     graderCells: {},
+    passPowKCell: EMPTY_GRADER_CELL,
     metaCells: {},
     stepsCell: EMPTY_TEXT_CELL,
     stepsBar: null,
@@ -1205,6 +1418,7 @@ export function buildEvalTreeRows(
   collapsedKeys: ReadonlySet<string>,
   currencyMode: EvalCurrencyMode = resolveRunCurrencyMode(run)
 ): EvalTreeRow[] {
+  const hasRunRepeats = hasEvalRunRepeats(run)
   const primaryGrader = run.graders[0] ?? null
   const passRuleByGrader = new Map<string, boolean>(
     run.graders.map(name => [
@@ -1261,6 +1475,13 @@ export function buildEvalTreeRows(
     const caseCost = sumCaseCost(tc)
     const dot = caseOutcomeDot(tc, primaryGrader, primaryHasPassRule)
     const caseStepCounts = hasRepeats ? tc.results.map(resultStepCount) : []
+    const caseHasStepError =
+      tc.hasError ||
+      tc.hasToolError ||
+      tc.results.some(
+        res =>
+          res.hasError || res.hasToolError || res.steps.some(isEvalStepFailed)
+      )
 
     drafts.push({
       id: caseKey,
@@ -1282,11 +1503,14 @@ export function buildEvalTreeRows(
       subtreeCollapsed: isCollapsed,
       directChildCount,
       graderCells,
+      passPowKCell: hasRunRepeats
+        ? computeCasePassPowKCell(tc, primaryGrader)
+        : EMPTY_GRADER_CELL,
       metaCells,
       stepsCell: hasRepeats
         ? {
             text: formatStepRangeCell(caseStepCounts),
-            hasError: false,
+            hasError: caseHasStepError,
             subtle: true,
           }
         : EMPTY_TEXT_CELL,
@@ -1366,6 +1590,7 @@ export function buildEvalTreeRows(
           subtreeCollapsed: repCollapsed,
           directChildCount: stepCount,
           graderCells: repGraders,
+          passPowKCell: EMPTY_GRADER_CELL,
           metaCells: {},
           stepsCell: EMPTY_TEXT_CELL,
           stepsBar:

@@ -262,7 +262,6 @@
   import {
     ChartScatterIcon,
     FilterIcon,
-    HelpCircleIcon,
     Tag01Icon,
   } from '@hugeicons/core-free-icons'
   import IconButton from '@/components/shared/IconButton.svelte'
@@ -274,6 +273,7 @@
   import DrawerSortControl, {
     type SortOption,
   } from '@/components/shared/Drawer/DrawerSortControl.svelte'
+  import SignalDrawerFooter from '@/components/shared/Drawer/SignalDrawerFooter.svelte'
   import FieldGroup from '@/components/shared/Detail/FieldGroup.svelte'
   import FilterPopover from '@/components/shared/Toolbar/FilterPopover.svelte'
   import FilterOption from '@/components/shared/Toolbar/FilterOption.svelte'
@@ -285,8 +285,11 @@
   import {
     resolveEvalSelection,
     type EvalDetailSelection,
+    type EvalDetailTab,
+    type EvalDetailTabRequest,
   } from '@/features/evals/Detail/eval-details'
   import EvalParetoChart from './EvalParetoChart.svelte'
+  import type { OverviewCompareBaseOption } from './OverviewCompareBasePicker.svelte'
   import EvalDrawerFacetSection from './EvalDrawerFacetSection.svelte'
   import EvalRunCard from './EvalRunCard.svelte'
   import EvalRunTree from './EvalRunTree.svelte'
@@ -296,8 +299,12 @@
     buildEvalComparison,
     caseIDFromCompareRowID,
     compareCaseKey,
+    compareCaseRowID,
+    compareRunRowID,
     defaultEvalRunColor,
+    parseCompareRowID,
     resolveCompareSelection,
+    resolveCompareTargetRunID,
     assignEvalRunColors,
     EVAL_COLOR_SCOPE,
     swapCompareBase,
@@ -327,7 +334,11 @@
     setEvalDrawerStepErrorFilter,
     type EvalStepErrorSelection,
   } from './eval-step-error-filters'
-  import { resultStepCount } from './eval-tree'
+  import {
+    readStoredEvalTableColumns,
+    resultStepCount,
+    writeStoredEvalTableColumns,
+  } from './eval-tree'
   import {
     applyAnnotationOverlayToCaseDetail,
     applyAnnotationOverlayToRunDetail,
@@ -353,21 +364,23 @@
   } from './eval-run-filters'
   import {
     MAX_COMPARE_RUNS,
-    buildEvalOverviewSummaryRows,
+    buildOverviewLegendModel,
     buildParetoScatterData,
     defaultParetoXMetric,
-    hasOverviewRepeats,
+    filterOverviewRunsByLegend,
     resolveBrushedCompareSelection,
-    resolveOverviewCurrencyMode,
+    resolveLegendFamilyClick,
     resolveOverviewDatasetScope,
-    summarizeFilteredOverviewRuns,
     type EvalOverviewXMetric,
     type EvalOverviewXScaleMode,
     type EvalOverviewYMetric,
   } from './eval-overview'
   import { createRead, createReadMap } from '@/services/reads'
   import { graphColorOverrides } from '@/state/graph-color-overrides.svelte'
+  import { overviewPreference } from '@/state/overview-preference.svelte'
   import { themeSignal } from '@/state/theme.svelte'
+  import { confirmDeleteAll } from '@/utils/confirm-delete'
+  import { getNavigationCounts } from '@/contexts/navigation-counts.svelte'
   import { createPageReadGroup } from '@/contexts/page-read-group.svelte'
   import { getRouteContext } from '@/contexts/route-context.svelte'
   import {
@@ -393,6 +406,69 @@
     EvalToolErrorFacet,
   } from '@/types/eval-types'
   import type { ImportFailure } from '@/types/import-types'
+
+  type EvalRunSortPreference = {
+    readonly column: EvalRunSortColumn
+    readonly direction: EvalSortDirection
+  }
+
+  const EVAL_RUN_SORT_STORAGE_KEY = 'odv.evalRunSort'
+  const DEFAULT_EVAL_RUN_SORT: EvalRunSortPreference = {
+    column: 'passRate',
+    direction: 'desc',
+  }
+
+  function parseStoredRunSortColumn(value: string): EvalRunSortColumn | null {
+    switch (value) {
+      case 'started':
+      case 'dataset':
+      case 'duration':
+      case 'passRate':
+        return value
+      default:
+        return null
+    }
+  }
+
+  function parseStoredRunSortDirection(
+    value: string
+  ): EvalSortDirection | null {
+    switch (value) {
+      case 'asc':
+      case 'desc':
+        return value
+      default:
+        return null
+    }
+  }
+
+  function readStoredRunSort(): EvalRunSortPreference {
+    if (typeof localStorage === 'undefined') return DEFAULT_EVAL_RUN_SORT
+    try {
+      const raw = localStorage.getItem(EVAL_RUN_SORT_STORAGE_KEY)
+      if (!raw) return DEFAULT_EVAL_RUN_SORT
+      const sep = raw.indexOf(':')
+      if (sep <= 0) return DEFAULT_EVAL_RUN_SORT
+      const column = parseStoredRunSortColumn(raw.slice(0, sep))
+      const direction = parseStoredRunSortDirection(raw.slice(sep + 1))
+      if (!column || !direction) return DEFAULT_EVAL_RUN_SORT
+      return { column, direction }
+    } catch {
+      return DEFAULT_EVAL_RUN_SORT
+    }
+  }
+
+  function persistRunSort(
+    column: EvalRunSortColumn,
+    direction: EvalSortDirection
+  ) {
+    if (typeof localStorage === 'undefined') return
+    try {
+      localStorage.setItem(EVAL_RUN_SORT_STORAGE_KEY, `${column}:${direction}`)
+    } catch {
+      // A full or blocked store costs persistence, not sorting interaction.
+    }
+  }
 
   const SORT_OPTIONS: SortOption<EvalRunSortColumn>[] = [
     {
@@ -426,6 +502,7 @@
   } = $props()
 
   const routeContext = getRouteContext()
+  const totals = getNavigationCounts()
   const readGroup = createPageReadGroup(() => refreshWorkspace())
 
   const listRead = createRead<EvalRunSummary[]>({
@@ -610,14 +687,27 @@
     }
   }
 
-  let sortColumn = $state<EvalRunSortColumn>('started')
-  let sortDirection = $state<EvalSortDirection>('desc')
+  const initialRunSort = readStoredRunSort()
+  let sortColumn = $state<EvalRunSortColumn>(initialRunSort.column)
+  let sortDirection = $state<EvalSortDirection>(initialRunSort.direction)
   let submittedRequest = $state.raw<ParsedSearchRequest | null>(null)
   let actionError = $state<string | null>(null)
   let displayedRun = $state.raw<EvalRunDetail | null>(null)
   let hydratedStepsByRun = $state.raw<HydratedStepsMap>(new Map())
-  const disabledDefaultColumnIDs = new SvelteSet<string>()
-  const enabledOptionalColumnIDs = new SvelteSet<string>()
+  const initialColumnOverrides = readStoredEvalTableColumns()
+  const disabledDefaultColumnIDs = new SvelteSet<string>(
+    initialColumnOverrides.disabled
+  )
+  const enabledOptionalColumnIDs = new SvelteSet<string>(
+    initialColumnOverrides.enabled
+  )
+
+  function persistColumnOverrides() {
+    writeStoredEvalTableColumns({
+      disabled: [...disabledDefaultColumnIDs],
+      enabled: [...enabledOptionalColumnIDs],
+    })
+  }
   const MAX_HYDRATED_STEP_PAYLOADS = 200
   let hydratedStepPayloads = $state.raw<ReadonlyMap<string, EvalStepDetail>>(
     new Map()
@@ -633,11 +723,14 @@
   const queuedBatchKeys = new Set<string>()
   let workspaceJumpNonce = 0
   let workspaceFocusNonce = 0
+  let workspaceDetailTabNonce = 0
   let activeStepJump = $state.raw<EvalStepJumpRequest | null>(null)
   let singleFocusedStep = $state.raw<EvalFocusedStep | null>(null)
   let compareFocusedStep = $state.raw<EvalFocusedStep | null>(null)
   let filterSingleFocus = $state.raw<EvalFocusedStep | null>(null)
   let filterCompareFocus = $state.raw<EvalFocusedStep | null>(null)
+  let singleTabRequest = $state.raw<EvalDetailTabRequest | null>(null)
+  let compareTabRequest = $state.raw<EvalDetailTabRequest | null>(null)
   let singleStepErrorSelection = $state.raw<EvalStepErrorSelection>(
     EMPTY_STEP_ERROR_SELECTION
   )
@@ -679,7 +772,10 @@
   let hoveredRunID = $state<string | null>(null)
   const EMPTY_COMPARE_RUN_IDS: readonly string[] = []
   let selectedCompareRowID = $state<string | null>(null)
-  let overviewOpen = $state(false)
+  let focusedCompareTargetRunID = $state<string | null>(null)
+  let showCompareBackdrops = $state(true)
+  overviewPreference.syncFromStorage()
+  let overviewOpen = $derived(overviewPreference.open)
   let paretoYMetric = $state<EvalOverviewYMetric>('passPowK')
   let paretoXMetricOverride = $state<EvalOverviewXMetric | null>(null)
   let paretoXScaleOverrides = $state<{
@@ -690,7 +786,6 @@
   let displayedOverview = $state.raw<EvalDatasetOverview | null>(null)
   let displayedOverviewScopeKey = ''
   let lastOverviewRequestKey = ''
-  let showRunBackdrops = $state(true)
   let datasetSearch = $state('')
   let initialFetchTriggered = false
   let lastCaseRequestKey = ''
@@ -921,6 +1016,23 @@
     return next
   })
 
+  let modelsByRunID = $derived.by((): ReadonlyMap<string, string | null> => {
+    const map = new Map<string, string | null>()
+    for (const run of runs) {
+      map.set(run.id, run.model)
+    }
+    if (displayedRun) {
+      map.set(displayedRun.id, displayedRun.model)
+    }
+    for (const targetID of compareTargetIDs) {
+      const data = compareRunReads.get(targetID)?.data
+      if (data) {
+        map.set(data.id, data.model)
+      }
+    }
+    return map
+  })
+
   let prevResolvedRunColors: ReadonlyMap<string, string> | null = null
   let resolvedRunColors = $derived.by(() => {
     const theme = themeSignal.value
@@ -929,7 +1041,12 @@
       const override = graphColorOverrides.get(EVAL_COLOR_SCOPE, id)
       if (override) overrides.set(id, override.color)
     }
-    const next = assignEvalRunColors(colorOrderRunIDs, theme, overrides)
+    const next = assignEvalRunColors(
+      colorOrderRunIDs,
+      theme,
+      overrides,
+      modelsByRunID
+    )
     if (
       prevResolvedRunColors &&
       prevResolvedRunColors.size === next.size &&
@@ -966,50 +1083,118 @@
     }
   })
 
+  const hiddenLegendFamilies = new SvelteSet<string>()
+  const selectedReasoningLevels = new SvelteSet<string>()
+  const selectedPromptVariants = new SvelteSet<string>()
+  let lastLegendDatasetScope = ''
+
+  function clearLegendFilters() {
+    hiddenLegendFamilies.clear()
+    selectedReasoningLevels.clear()
+    selectedPromptVariants.clear()
+  }
+
+  function handleLegendFamilyClick(familyKey: string) {
+    const next = resolveLegendFamilyClick(
+      overviewLegendModel.families.map(row => row.key),
+      hiddenLegendFamilies,
+      familyKey
+    )
+    copyStringSet(next, hiddenLegendFamilies)
+  }
+
+  let overviewCompareBaseOptions = $derived.by(
+    (): readonly OverviewCompareBaseOption[] => {
+      if (!compareMode || paretoComparedRunIDs.length < 2) return []
+      return paretoComparedRunIDs.map(id => {
+        const summary = runs.find(run => run.id === id)
+        const detailName =
+          displayedRun?.id === id
+            ? displayedRun.name
+            : compareRunReads.get(id)?.data?.name
+        const label =
+          runDisplayNames.get(id) ?? summary?.name ?? detailName ?? id
+        const color =
+          resolvedRunColors.get(id) ??
+          defaultEvalRunColor(id, themeSignal.value, modelsByRunID.get(id))
+        return { id, label, color }
+      })
+    }
+  )
+
+  let overviewLegendModel = $derived(
+    buildOverviewLegendModel({
+      runs: overviewRuns,
+      yMetric: paretoYMetric,
+      colorMap: resolvedRunColors,
+      theme: themeSignal.value,
+    })
+  )
+
+  $effect.pre(() => {
+    const scopeTitle = overviewDatasetScope.title
+    const model = overviewLegendModel
+    const loaded = !(listRead.pending && listRead.data === undefined)
+    untrack(() => {
+      if (scopeTitle !== lastLegendDatasetScope) {
+        lastLegendDatasetScope = scopeTitle
+        clearLegendFilters()
+        return
+      }
+      if (!loaded) return
+      const validFamilies = new Set(model.families.map(f => f.key))
+      const staleFamilies: string[] = []
+      for (const key of hiddenLegendFamilies) {
+        if (!validFamilies.has(key)) staleFamilies.push(key)
+      }
+      for (const key of staleFamilies) {
+        hiddenLegendFamilies.delete(key)
+      }
+      const validReasoning = new Set(model.reasoningLevels)
+      const staleReasoning: string[] = []
+      for (const level of selectedReasoningLevels) {
+        if (!validReasoning.has(level)) staleReasoning.push(level)
+      }
+      for (const level of staleReasoning) {
+        selectedReasoningLevels.delete(level)
+      }
+      const validPrompt = new Set(model.promptLevels)
+      const stalePrompts: string[] = []
+      for (const prompt of selectedPromptVariants) {
+        if (!validPrompt.has(prompt)) stalePrompts.push(prompt)
+      }
+      for (const prompt of stalePrompts) {
+        selectedPromptVariants.delete(prompt)
+      }
+    })
+  })
+
+  let isLegendFiltered = $derived(
+    hiddenLegendFamilies.size > 0 ||
+      selectedReasoningLevels.size > 0 ||
+      selectedPromptVariants.size > 0
+  )
+
+  let visibleOverviewRuns = $derived(
+    filterOverviewRunsByLegend(overviewRuns, {
+      hiddenFamilies: hiddenLegendFamilies,
+      reasoningLevels: selectedReasoningLevels,
+      promptVariants: selectedPromptVariants,
+    })
+  )
+
   let effectiveParetoXMetric = $derived(
     paretoXMetricOverride ?? defaultParetoXMetric(overviewRuns)
   )
 
   let paretoScatter = $derived(
     buildParetoScatterData({
-      runs: overviewRuns,
+      runs: visibleOverviewRuns,
       yMetric: paretoYMetric,
       xMetric: effectiveParetoXMetric,
       colorMap: resolvedRunColors,
       theme: themeSignal.value,
     })
-  )
-
-  let activeOverviewSummary = $derived.by(() => {
-    if (!displayedOverview?.summary) {
-      return hasRunSummaryFilters &&
-        overviewRuns.length > 0 &&
-        !overviewRead.error
-        ? summarizeFilteredOverviewRuns(overviewRuns)
-        : null
-    }
-    return hasRunSummaryFilters
-      ? summarizeFilteredOverviewRuns(overviewRuns)
-      : displayedOverview.summary
-  })
-
-  let overviewCurrencyMode = $derived(
-    resolveOverviewCurrencyMode(
-      overviewRuns,
-      activeOverviewSummary?.costCurrency ?? null
-    )
-  )
-
-  let overviewHasRepeats = $derived(hasOverviewRepeats(overviewRuns))
-
-  let overviewSummaryRows = $derived(
-    activeOverviewSummary
-      ? buildEvalOverviewSummaryRows(
-          activeOverviewSummary,
-          overviewCurrencyMode,
-          overviewHasRepeats
-        )
-      : []
   )
 
   let loadedTargetRuns = $derived(
@@ -1033,49 +1218,99 @@
       : null
   )
 
+  let activeCompareNonBaseRunIDs = $derived(
+    compareModel
+      ? compareModel.targetRuns.map(run => run.id)
+      : EMPTY_COMPARE_RUN_IDS
+  )
+
   let rawCompareSelection = $derived(
     compareMode
       ? resolveCompareSelection(compareModel, selectedCompareRowID)
       : null
   )
 
+  let activeCompareTargetRunID = $derived.by(() => {
+    if (!compareMode || !compareModel) return null
+    const parsed = parseCompareRowID(selectedCompareRowID)
+    if (
+      parsed &&
+      (parsed.kind === 'run' ||
+        parsed.kind === 'repeat' ||
+        parsed.kind === 'step') &&
+      parsed.runID !== compareModel.baseRun.id &&
+      compareModel.targetRuns.some(run => run.id === parsed.runID)
+    ) {
+      return parsed.runID
+    }
+    if (
+      focusedCompareTargetRunID &&
+      compareModel.targetRuns.some(run => run.id === focusedCompareTargetRunID)
+    ) {
+      return focusedCompareTargetRunID
+    }
+    return selectedCompareRowID
+      ? resolveCompareTargetRunID(compareModel, selectedCompareRowID)
+      : (compareModel.targetRuns[0]?.id ?? null)
+  })
+
+  let activeCompareTargetIndex = $derived(
+    activeCompareTargetRunID !== null
+      ? activeCompareNonBaseRunIDs.indexOf(activeCompareTargetRunID)
+      : -1
+  )
+
+  let selectedCompareRepeatOrdinal = $derived.by((): number | null => {
+    if (!compareModel || !selectedCompareRowID) return null
+    const parsed = parseCompareRowID(selectedCompareRowID)
+    if (!parsed || (parsed.kind !== 'repeat' && parsed.kind !== 'step')) {
+      return null
+    }
+    const modelRow = compareModel.rows.find(r => r.caseID === parsed.caseID)
+    const entry = modelRow?.entriesByRunID.get(parsed.runID)
+    const results = entry?.evalCase.results ?? []
+    const resultIdx = results.findIndex(r => r.id === parsed.resultID)
+    if (resultIdx < 0) return null
+    if (parsed.kind === 'step' && results.length <= 1) return null
+    return (results[resultIdx]!.repeatIndex ?? resultIdx) + 1
+  })
+
+  let showEvalPageFooter = $derived(
+    !compareMode || activeCompareNonBaseRunIDs.length > 1
+  )
+
+  function selectCompareTargetAt(nextIndex: number) {
+    if (activeCompareNonBaseRunIDs.length === 0) return
+    const clamped = Math.max(
+      0,
+      Math.min(activeCompareNonBaseRunIDs.length - 1, nextIndex)
+    )
+    const nextRunID = activeCompareNonBaseRunIDs[clamped]
+    if (!nextRunID || nextRunID === activeCompareTargetRunID) return
+    handleSelectCompareTargetRun(nextRunID)
+  }
+
   let activeCaseTarget = $derived.by((): CaseDetailTarget | null => {
     if (compareMode) {
-      if (!compareModel || !rawCompareSelection) return null
-      if (rawCompareSelection.kind === 'compare') {
-        const runIDs = compareModel.runs.map(run => run.id)
-        const caseID = rawCompareSelection.row.caseID
-        return {
-          key: `cmp:${runIDs.map(encodeURIComponent).join(',')}:${encodeURIComponent(caseID)}`,
-          runIDs,
-          caseID,
-        }
+      if (!compareModel || !selectedCompareRowID) return null
+      const selectedCaseID = caseIDFromCompareRowID(selectedCompareRowID)
+      const targetCaseID =
+        selectedCaseID ??
+        (rawCompareSelection?.kind === 'compare'
+          ? rawCompareSelection.row.caseID
+          : rawCompareSelection?.selection.evalCase.id) ??
+        null
+      if (!targetCaseID) return null
+      const matchedRow = compareModel.rows.find(r => r.caseID === targetCaseID)
+      const resolvedCaseID = matchedRow?.caseID ?? targetCaseID
+      const runIDs = activeCompareTargetRunID
+        ? [compareModel.baseRun.id, activeCompareTargetRunID]
+        : [compareModel.baseRun.id]
+      return {
+        key: `cmp:${runIDs.map(encodeURIComponent).join(',')}:${encodeURIComponent(resolvedCaseID)}`,
+        runIDs,
+        caseID: resolvedCaseID,
       }
-      if (rawCompareSelection.selection.kind === 'step') {
-        const compareCaseID =
-          caseIDFromCompareRowID(selectedCompareRowID) ??
-          rawCompareSelection.selection.evalCase.id
-        const matchedRow = compareModel.rows.find(
-          r => r.caseID === compareCaseID
-        )
-        const targetCaseID = matchedRow?.caseID ?? compareCaseID
-        const runIDs = compareModel.runs.map(run => run.id)
-        return {
-          key: `cmp:${runIDs.map(encodeURIComponent).join(',')}:${encodeURIComponent(targetCaseID)}`,
-          runIDs,
-          caseID: targetCaseID,
-        }
-      }
-      if (rawCompareSelection.selection.kind === 'case') {
-        const runID = rawCompareSelection.selection.run.id
-        const caseID = rawCompareSelection.selection.evalCase.id
-        return {
-          key: `single:${encodedPairKey(runID, caseID)}`,
-          runIDs: [runID],
-          caseID,
-        }
-      }
-      return null
     }
     if (rawSingleSelection) {
       const runID = rawSingleSelection.run.id
@@ -1163,60 +1398,49 @@
       readonly resolution: EvalCompareSelectionResolution
       readonly model: EvalCompareModel
     } | null => {
-      if (!compareMode || !compareModel || !rawCompareSelection) return null
-      if (
-        rawCompareSelection.kind === 'compare' ||
-        rawCompareSelection.selection.kind === 'step'
-      ) {
-        if (!resolvedCaseDetail) return null
-        const targetCaseID =
-          rawCompareSelection.kind === 'compare'
-            ? rawCompareSelection.row.caseID
-            : (caseIDFromCompareRowID(selectedCompareRowID) ??
-              rawCompareSelection.selection.evalCase.id)
-        const targetCompareKey =
-          rawCompareSelection.kind === 'compare'
-            ? rawCompareSelection.row.compareKey
-            : compareCaseKey(rawCompareSelection.selection.evalCase)
-        const hydratedBase = hydrateRunForCase(
-          compareModel.baseRun,
-          resolvedCaseDetail
-        )
-        const hydratedTargets = compareModel.targetRuns.map(run =>
-          hydrateRunForCase(run, resolvedCaseDetail)
-        )
-        const hydratedModel = buildEvalComparison(hydratedBase, hydratedTargets)
-        const row = hydratedModel.rows.find(
-          candidate =>
-            candidate.caseID === targetCaseID ||
-            candidate.compareKey === targetCompareKey
-        )
-        if (!row) return null
-        return {
-          model: hydratedModel,
-          resolution: { kind: 'compare', row },
-        }
+      if (!compareMode || !compareModel || !resolvedCaseDetail) return null
+      const targetCaseID =
+        caseIDFromCompareRowID(selectedCompareRowID) ??
+        (rawCompareSelection?.kind === 'compare'
+          ? rawCompareSelection.row.caseID
+          : rawCompareSelection?.selection.evalCase.id) ??
+        compareModel.rows[0]?.caseID ??
+        null
+      if (!targetCaseID) return null
+      const matchedSourceRow = compareModel.rows.find(
+        r => r.caseID === targetCaseID
+      )
+      const targetCompareKey =
+        matchedSourceRow?.compareKey ??
+        (rawCompareSelection?.kind === 'compare'
+          ? rawCompareSelection.row.compareKey
+          : rawCompareSelection
+            ? compareCaseKey(rawCompareSelection.selection.evalCase)
+            : targetCaseID)
+      const hydratedBase = hydrateRunForCase(
+        compareModel.baseRun,
+        resolvedCaseDetail
+      )
+      const activeTarget = activeCompareTargetRunID
+        ? compareModel.targetRuns.find(r => r.id === activeCompareTargetRunID)
+        : compareModel.targetRuns[0]
+      const hydratedTarget = activeTarget
+        ? hydrateRunForCase(activeTarget, resolvedCaseDetail)
+        : null
+      const hydratedModel = buildEvalComparison(
+        hydratedBase,
+        hydratedTarget ? [hydratedTarget] : []
+      )
+      const row = hydratedModel.rows.find(
+        candidate =>
+          candidate.caseID === targetCaseID ||
+          candidate.compareKey === targetCompareKey
+      )
+      if (!row) return null
+      return {
+        model: hydratedModel,
+        resolution: { kind: 'compare', row },
       }
-      if (rawCompareSelection.selection.kind === 'case') {
-        if (!resolvedCaseDetail) return null
-        const targetRun = rawCompareSelection.selection.run
-        const hydratedRun = hydrateRunForCase(targetRun, resolvedCaseDetail)
-        const hydratedCase = resolvedCaseDetail.casesByRunID.get(targetRun.id)
-        if (!hydratedCase) return null
-        return {
-          model: compareModel,
-          resolution: {
-            kind: 'detail',
-            selection: {
-              kind: 'case',
-              run: hydratedRun,
-              evalCase: hydratedCase,
-              caseIndex: rawCompareSelection.selection.caseIndex,
-            },
-          },
-        }
-      }
-      return null
     }
   )
 
@@ -1964,10 +2188,17 @@
     }
   }
 
+  function handleActivateDetailTab(tab: EvalDetailTab) {
+    const req: EvalDetailTabRequest = { tab, nonce: ++workspaceDetailTabNonce }
+    if (compareMode) compareTabRequest = req
+    else singleTabRequest = req
+  }
+
   function handleSelectStepRange(jump: EvalStepJumpRequest) {
     filterSingleFocus = null
     filterCompareFocus = null
     activeStepJump = { ...jump, nonce: ++workspaceJumpNonce }
+    handleActivateDetailTab('steps')
   }
 
   function handleFilterFocus(target: EvalFocusedStep | null) {
@@ -1982,6 +2213,7 @@
     }
     if (compareMode) filterCompareFocus = next
     else filterSingleFocus = next
+    handleActivateDetailTab('steps')
   }
 
   function consumeStepJump(nonce: number) {
@@ -2351,6 +2583,8 @@
         compareFocusedStep = null
         filterSingleFocus = null
         filterCompareFocus = null
+        singleTabRequest = null
+        compareTabRequest = null
         singleStepErrorSelection = EMPTY_STEP_ERROR_SELECTION
         compareStepErrorSelection = EMPTY_STEP_ERROR_SELECTION
         suppressedSingleSyncKey = null
@@ -2461,11 +2695,7 @@
     if (compareMode) {
       if (!rawCompareSelection) return
       const currentCaseID = caseIDFromCompareRowID(selectedCompareRowID)
-      if (
-        (rawCompareSelection.kind === 'detail' &&
-          rawCompareSelection.selection.kind === 'case') ||
-        currentCaseID !== jump.caseID
-      ) {
+      if (!currentCaseID || currentCaseID !== jump.caseID) {
         activeStepJump = null
       }
       return
@@ -2680,20 +2910,6 @@
             matches
           )
         }
-        if (
-          compareDetailState?.resolution.kind === 'detail' &&
-          compareDetailState.resolution.selection.kind === 'case'
-        ) {
-          const steps =
-            compareDetailState.resolution.selection.evalCase.results.flatMap(
-              res => res.steps
-            )
-          return collectMatchedStepIDs(
-            steps,
-            compareStepErrorSelection,
-            matches
-          )
-        }
         return null
       }
       if (
@@ -2747,6 +2963,7 @@
   ) {
     sortColumn = column
     sortDirection = direction
+    persistRunSort(column, direction)
   }
 
   function copyStringSet(
@@ -2986,6 +3203,7 @@
     compareFocusedStep = null
     filterSingleFocus = null
     filterCompareFocus = null
+    compareTabRequest = null
     compareStepErrorSelection = EMPTY_STEP_ERROR_SELECTION
     suppressedCompareSyncKey = null
     displayedBubbleStep = null
@@ -2993,6 +3211,7 @@
     compareMode = false
     compareTargetIDs = []
     selectedCompareRowID = null
+    focusedCompareTargetRunID = null
     compareRunReads.clear()
     pruneInactiveHydratedRuns(selectedRunID, [])
     if (syncUrl !== false && selectedRunID !== null) {
@@ -3006,7 +3225,7 @@
 
   function toggleOverviewSection() {
     actionError = null
-    overviewOpen = !overviewOpen
+    overviewPreference.toggle()
   }
 
   function isSingleRunComparable(candidate: EvalRunSummary): boolean {
@@ -3040,6 +3259,8 @@
     compareFocusedStep = null
     filterSingleFocus = null
     filterCompareFocus = null
+    singleTabRequest = null
+    compareTabRequest = null
     singleStepErrorSelection = EMPTY_STEP_ERROR_SELECTION
     compareStepErrorSelection = EMPTY_STEP_ERROR_SELECTION
     suppressedSingleSyncKey = null
@@ -3047,7 +3268,16 @@
     displayedBubbleStep = null
     activePayloadReadKey = null
     selectedCompareRowID = null
-    compareRunReads.clear()
+    focusedCompareTargetRunID = null
+    const nextTargetSet = new Set(cappedTargets)
+    if (displayedRun && nextTargetSet.has(displayedRun.id)) {
+      compareRunReads.for(displayedRun.id).seed(displayedRun)
+    }
+    for (const prevTargetID of compareTargetIDs) {
+      if (!nextTargetSet.has(prevTargetID)) {
+        compareRunReads.delete(prevTargetID)
+      }
+    }
     compareTargetIDs = [...cappedTargets]
     compareMode = true
     navigateToRun(baseRunID, 'push', cappedTargets)
@@ -3055,11 +3285,55 @@
       pruneCompareTargetsForBase(displayedRun)
     }
     for (const targetID of cappedTargets) {
-      void loadCompareTargetRun(targetID)
+      const existing = compareRunReads.get(targetID)
+      if (!existing?.data && !existing?.pending) {
+        void loadCompareTargetRun(targetID)
+      }
     }
   }
 
-  function addBrushedCompareRuns(brushedRunIDs: readonly string[]) {
+  function focusCompareRun(runID: string) {
+    if (!compareMode) return
+    const currentBaseID = displayedRun?.id ?? selectedRunID
+    if (runID === currentBaseID) return
+    focusedCompareTargetRunID = runID
+    const parsed = parseCompareRowID(selectedCompareRowID)
+    if (
+      parsed &&
+      (parsed.kind === 'run' ||
+        parsed.kind === 'repeat' ||
+        parsed.kind === 'step')
+    ) {
+      selectedCompareRowID = compareCaseRowID(parsed.caseID)
+    }
+  }
+
+  function handleSelectCompareTargetRun(targetRunID: string) {
+    if (!compareMode || !compareModel) return
+    if (!compareModel.targetRuns.some(run => run.id === targetRunID)) return
+    focusedCompareTargetRunID = targetRunID
+    const currentCaseID =
+      caseIDFromCompareRowID(selectedCompareRowID) ??
+      (compareDetailState?.resolution.kind === 'compare'
+        ? compareDetailState.resolution.row.caseID
+        : compareModel.rows[0]?.caseID) ??
+      null
+    if (currentCaseID) {
+      selectedCompareRowID = compareRunRowID(currentCaseID, targetRunID)
+    }
+  }
+
+  function openSingleRun(runID: string) {
+    actionError = null
+    if (!compareMode && runID === selectedRunID) return
+    activeStepJump = null
+    navigateToRun(runID, 'push', null)
+  }
+
+  function addBrushedCompareRuns(
+    brushedRunIDs: readonly string[],
+    additive: boolean = false
+  ) {
     const result = resolveBrushedCompareSelection({
       brushedRunIDs,
       runs: overviewRuns,
@@ -3069,8 +3343,14 @@
       comparableRunIDs: displayedRun?.comparableRunIDs ?? [],
       enforceComparableList: displayedRun !== null,
       activeRunID: selectedRunID,
+      additive,
+      yMetric: paretoYMetric,
     })
     if (result.kind === 'none') return
+    if (result.kind === 'select-single') {
+      openSingleRun(result.runID)
+      return
+    }
     if (result.kind === 'add-targets') {
       actionError = null
       const nextTargets = [...compareTargetIDs, ...result.addedRunIDs]
@@ -3101,6 +3381,7 @@
     compareRunReads.delete(nextBaseID)
     compareTargetIDs = swapped.targetRunIDs
     selectedCompareRowID = null
+    focusedCompareTargetRunID = null
     if (promotedDetail) {
       displayedRun = promotedDetail
       runDetailRead.seed(promotedDetail)
@@ -3226,12 +3507,83 @@
       }
       runDetailRead.clear()
       navigateToRun(fallbackRun ? fallbackRun.id : null, 'replace', null)
+      void totals?.refresh()
       await loadRuns()
     } catch (err) {
       actionError =
         err instanceof Error
           ? err.message
           : 'Could not delete the selected run.'
+    }
+  }
+
+  async function clearAllEvalRuns() {
+    if (!confirmDeleteAll('eval')) return
+    actionError = null
+    try {
+      await telemetryAPI.clearEvals()
+      cancelStepHydrations()
+      stepPayloadReads.clear()
+      hydratedStepsByRun = new Map()
+      hydratedStepPayloads = new Map()
+      stepPayloadAccess.clear()
+      displayedRun = null
+      selectedTreeRowID = null
+      displayedCase = null
+      lastCaseRequestKey = ''
+      singleFocusedStep = null
+      compareFocusedStep = null
+      filterSingleFocus = null
+      filterCompareFocus = null
+      singleTabRequest = null
+      compareTabRequest = null
+      singleStepErrorSelection = EMPTY_STEP_ERROR_SELECTION
+      compareStepErrorSelection = EMPTY_STEP_ERROR_SELECTION
+      displayedTreeFacets = null
+      displayedDatasetFacets = null
+      lastTreeFacetReqKey = ''
+      lastTreeFacetRunRef = null
+      suppressedSingleSyncKey = null
+      suppressedCompareSyncKey = null
+      displayedBubbleStep = null
+      activePayloadReadKey = null
+      displayedOverview = null
+      displayedOverviewScopeKey = ''
+      lastOverviewRequestKey = ''
+      clearLegendFilters()
+      knownDatasets.clear()
+      selectedDatasets.clear()
+      draftDatasets.clear()
+      selectedModels.clear()
+      draftModels.clear()
+      selectedAgents.clear()
+      draftAgents.clear()
+      selectedSources.clear()
+      draftSources.clear()
+      selectedRunLocalTags.clear()
+      draftRunLocalTags.clear()
+      filterRunHasNote = false
+      draftRunHasNote = false
+      annotationOverlays.clear()
+      compareRunReads.clear()
+      compareMode = false
+      compareTargetIDs = []
+      selectedCompareRowID = null
+      focusedCompareTargetRunID = null
+      caseDetailRead.clear()
+      runDetailRead.clear()
+      overviewRead.clear()
+      treeErrorFacetsRead.clear()
+      datasetErrorFacetsRead.clear()
+      listRead.clear()
+      navigate('/evals', 'replace')
+      void totals?.refresh()
+      await readGroup.refresh()
+    } catch (err) {
+      actionError =
+        err instanceof Error
+          ? err.message
+          : 'Could not delete all evaluation runs.'
     }
   }
 
@@ -3345,10 +3697,13 @@
 {/snippet}
 
 {#snippet evalOverviewSummary()}
-  <div class="eval-overview-summary__wrap">
+  {@const hasLegendControls =
+    overviewLegendModel.reasoningLevels.length > 0 ||
+    overviewLegendModel.promptLevels.length > 0}
+  <div class="eval-overview-legend" aria-label="Overview legend">
     {#if overviewRead.error}
       <div
-        class="eval-overview-summary__error flex items-center justify-between gap-2 text-xs text-error"
+        class="eval-overview-legend__error flex items-center justify-between gap-2 text-xs text-error"
         role="alert"
       >
         <span class="min-w-0">{overviewRead.error}</span>
@@ -3361,32 +3716,91 @@
         </button>
       </div>
     {/if}
-    {#if overviewSummaryRows.length > 0}
-      <dl class="eval-overview-summary" aria-label="Dataset summary">
-        {#each overviewSummaryRows as row (row.key)}
-          <div class="eval-overview-summary__row">
-            <dt class="eval-overview-summary__key">
-              <span>{row.label}</span>
-              {#if row.helpText}
+
+    {#if overviewLegendModel.families.length > 0}
+      <div
+        class="eval-overview-legend__families"
+        role="group"
+        aria-label="Model families"
+      >
+        {#each overviewLegendModel.families as row (row.key)}
+          {@const isVisible = !hiddenLegendFamilies.has(row.key)}
+          <button
+            type="button"
+            class="eval-overview-legend__family"
+            class:eval-overview-legend__family--hidden={!isVisible}
+            aria-pressed={isVisible}
+            use:floatingTooltip={row.bestScoreText
+              ? `${row.label} · best ${row.bestScoreText}`
+              : row.label}
+            onclick={() => handleLegendFamilyClick(row.key)}
+          >
+            <span
+              class="eval-overview-legend__dot"
+              style:background-color={row.color}
+              aria-hidden="true"
+            ></span>
+            <span class="eval-overview-legend__name">
+              {row.label}
+            </span>
+            <span class="badge-count shrink-0 text-xs tabular-nums">
+              [{row.runCount}]
+            </span>
+          </button>
+        {/each}
+      </div>
+    {/if}
+
+    {#if hasLegendControls}
+      <div class="eval-overview-legend__controls">
+        {#if overviewLegendModel.reasoningLevels.length > 0}
+          <div class="eval-overview-legend__slice">
+            <span class="eval-overview-legend__heading">Reasoning</span>
+            <div
+              class="eval-overview-legend__pills"
+              role="group"
+              aria-label="Reasoning"
+            >
+              {#each overviewLegendModel.reasoningLevels as level (level)}
+                {@const selected = selectedReasoningLevels.has(level)}
                 <button
                   type="button"
-                  class="eval-overview-summary__help"
-                  aria-label={`Explain ${row.label}`}
-                  use:floatingTooltip={row.helpText}
+                  class="eval-overview-legend__pill item-state"
+                  aria-pressed={selected}
+                  onclick={() =>
+                    toggleStringSet(selectedReasoningLevels, level)}
                 >
-                  <HugeiconsIcon
-                    icon={HelpCircleIcon}
-                    size={12}
-                    strokeWidth={1.6}
-                    aria-hidden="true"
-                  />
+                  {level}
                 </button>
-              {/if}
-            </dt>
-            <dd class="eval-overview-summary__value">{row.value}</dd>
+              {/each}
+            </div>
           </div>
-        {/each}
-      </dl>
+        {/if}
+
+        {#if overviewLegendModel.promptLevels.length > 0}
+          <div class="eval-overview-legend__slice">
+            <span class="eval-overview-legend__heading">Prompt</span>
+            <div
+              class="eval-overview-legend__pills"
+              role="group"
+              aria-label="Prompt"
+            >
+              {#each overviewLegendModel.promptLevels as prompt (prompt)}
+                {@const selected = selectedPromptVariants.has(prompt)}
+                <button
+                  type="button"
+                  class="eval-overview-legend__pill item-state"
+                  aria-pressed={selected}
+                  onclick={() =>
+                    toggleStringSet(selectedPromptVariants, prompt)}
+                >
+                  {prompt}
+                </button>
+              {/each}
+            </div>
+          </div>
+        {/if}
+      </div>
     {/if}
   </div>
 {/snippet}
@@ -3419,7 +3833,8 @@
       activeRunID={selectedRunID}
       comparedRunIDs={paretoComparedRunIDs}
       {hoveredRunID}
-      legend={overviewSummaryRows.length > 0 || Boolean(overviewRead.error)
+      filteredByLegend={isLegendFiltered}
+      legend={overviewRuns.length > 0 || Boolean(overviewRead.error)
         ? evalOverviewSummary
         : undefined}
       onChangeYMetric={next => (paretoYMetric = next)}
@@ -3430,7 +3845,8 @@
           [effectiveParetoXMetric]: next,
         }
       }}
-      onSelectRun={runID => selectRun(runID)}
+      onSelectRun={openSingleRun}
+      onFocusCompareRun={focusCompareRun}
       onStartCompareRun={handleStartCompareWithRun}
       onToggleCompareRun={toggleCompareRun}
       onAddCompareRuns={addBrushedCompareRuns}
@@ -3480,19 +3896,39 @@
   </div>
 {/snippet}
 
-{#snippet evalPageFooter()}
-  <SignalFooter
-    index={selectedIndex}
-    total={sortedRuns.length}
-    label="run"
-    onFirst={() => selectByIndex(0)}
-    onPrev={() => selectByIndex(selectedIndex - 1)}
-    onNext={() => selectByIndex(selectedIndex + 1)}
-    onLast={() => selectByIndex(sortedRuns.length - 1)}
-    onDelete={selectedRunID !== null
-      ? () => void deleteSelectedRun()
-      : undefined}
+{#snippet evalDrawerFooter()}
+  <SignalDrawerFooter
+    label="eval"
+    onDeleteAll={() => void clearAllEvalRuns()}
   />
+{/snippet}
+
+{#snippet evalPageFooter()}
+  {#if compareMode}
+    <SignalFooter
+      index={activeCompareTargetIndex}
+      total={activeCompareNonBaseRunIDs.length}
+      label="compared run"
+      onFirst={() => selectCompareTargetAt(0)}
+      onPrev={() => selectCompareTargetAt(activeCompareTargetIndex - 1)}
+      onNext={() => selectCompareTargetAt(activeCompareTargetIndex + 1)}
+      onLast={() =>
+        selectCompareTargetAt(activeCompareNonBaseRunIDs.length - 1)}
+    />
+  {:else}
+    <SignalFooter
+      index={selectedIndex}
+      total={sortedRuns.length}
+      label="run"
+      onFirst={() => selectByIndex(0)}
+      onPrev={() => selectByIndex(selectedIndex - 1)}
+      onNext={() => selectByIndex(selectedIndex + 1)}
+      onLast={() => selectByIndex(sortedRuns.length - 1)}
+      onDelete={selectedRunID !== null
+        ? () => void deleteSelectedRun()
+        : undefined}
+    />
+  {/if}
 {/snippet}
 
 <PageLayout
@@ -3517,7 +3953,8 @@
   navigationLeadingAfter={evalNavLeadingAfter}
   drawerTitleAction={compareMode ? evalDrawerTitleAction : undefined}
   overview={evalOverview}
-  pageFooter={evalPageFooter}
+  drawerFooter={evalDrawerFooter}
+  pageFooter={showEvalPageFooter ? evalPageFooter : undefined}
 >
   {#snippet drawerSearch()}
     <SearchEditor
@@ -4026,10 +4463,15 @@
             <EvalCompareTree
               bind:this={compareTreeRef}
               baseRun={effectiveRun}
-              baseDisplayName={runDisplayNames.get(effectiveRun.id)}
+              baseDisplayName={effectiveRun
+                ? runDisplayNames.get(effectiveRun.id)
+                : undefined}
               {runDisplayNames}
               targetRuns={loadedTargetRuns}
               runColors={resolvedRunColors}
+              baseOptions={overviewCompareBaseOptions}
+              {hoveredRunID}
+              onHoverRunChange={next => (hoveredRunID = next)}
               bind:selectedRowID={selectedCompareRowID}
               pendingTargets={compareRunReads.pending}
               {hasActiveSearch}
@@ -4039,13 +4481,15 @@
               onRetryStepErrorFacets={retryTreeStepErrorFacets}
               {disabledDefaultColumnIDs}
               {enabledOptionalColumnIDs}
+              onColumnOverridesChange={persistColumnOverrides}
+              onChangeBase={handleSetCompareBase}
               onRetryCompareRun={retryCompareRun}
               onRemoveCompareRun={removeCompareRun}
               onRequestCaseSteps={requestCaseSteps}
               onExpandAllSteps={requestBatchCaseSteps}
-              onCollapseAllSteps={cancelStepHydrations}
               onSelectStepRange={handleSelectStepRange}
               onFilterFocus={handleFilterFocus}
+              onActivateDetailTab={handleActivateDetailTab}
               onStepErrorSelectionChange={sel => {
                 compareStepErrorSelection = sel
               }}
@@ -4064,15 +4508,16 @@
               onRetryStepErrorFacets={retryTreeStepErrorFacets}
               {disabledDefaultColumnIDs}
               {enabledOptionalColumnIDs}
+              onColumnOverridesChange={persistColumnOverrides}
               bind:selectedRowID={selectedTreeRowID}
               onRequestCaseSteps={requestCaseSteps}
               onExpandAllSteps={(runID, caseIDs) =>
                 requestBatchCaseSteps(
                   caseIDs.map(caseID => ({ runID, caseID }))
                 )}
-              onCollapseAllSteps={cancelStepHydrations}
               onSelectStepRange={handleSelectStepRange}
               onFilterFocus={handleFilterFocus}
+              onActivateDetailTab={handleActivateDetailTab}
               onStepErrorSelectionChange={sel => {
                 singleStepErrorSelection = sel
               }}
@@ -4095,54 +4540,30 @@
 
   {#snippet detail()}
     {#if compareMode}
-      {#if rawCompareSelection?.kind === 'detail' && rawCompareSelection.selection.kind === 'case'}
-        <EvalDetails
-          selection={compareDetailState?.resolution.kind === 'detail'
-            ? compareDetailState.resolution.selection
-            : null}
-          run={compareDetailState?.resolution.kind === 'detail'
-            ? compareDetailState.resolution.selection.run
-            : null}
-          runColor={resolvedRunColors.get(rawCompareSelection.selection.run.id)}
-          runDisplayName={runDisplayNames.get(
-            rawCompareSelection.selection.run.id
-          )}
-          loading={detailPending}
-          error={detailError}
-          stepJumpRequest={activeStepJump}
-          focusedStep={effectiveCompareFocusedStep}
-          matchedStepIDs={activeDetailMatchedStepIDs}
-          {hydratedStepPayloads}
-          annotations={annotationHandlers}
-          onRequestStepDetail={requestStepDetail}
-          onConsumeStepJump={consumeStepJump}
-          onUserSelectStep={handleUserSelectStep}
-          onDisplayedStepChange={handleDisplayedStepChange}
-          onRetry={retryDetail}
-        />
-      {:else}
-        <EvalCompareDetails
-          model={compareDetailState?.model ?? compareModel}
-          row={compareDetailState?.resolution.kind === 'compare'
-            ? compareDetailState.resolution.row
-            : null}
-          runColors={resolvedRunColors}
-          {runDisplayNames}
-          loading={detailPending}
-          error={detailError}
-          bind:showRunBackdrops
-          stepJumpRequest={activeStepJump}
-          focusedStep={effectiveCompareFocusedStep}
-          matchedStepIDs={activeDetailMatchedStepIDs}
-          {hydratedStepPayloads}
-          annotations={annotationHandlers}
-          onRequestStepDetail={requestStepDetail}
-          onConsumeStepJump={consumeStepJump}
-          onUserSelectStep={handleUserSelectStep}
-          onDisplayedStepChange={handleDisplayedStepChange}
-          onRetry={retryDetail}
-        />
-      {/if}
+      <EvalCompareDetails
+        model={compareDetailState?.model ?? compareModel}
+        row={compareDetailState?.resolution.kind === 'compare'
+          ? compareDetailState.resolution.row
+          : null}
+        activeTargetRunID={activeCompareTargetRunID}
+        selectedRepeatOrdinal={selectedCompareRepeatOrdinal}
+        bind:showRunBackdrops={showCompareBackdrops}
+        runColors={resolvedRunColors}
+        {runDisplayNames}
+        loading={detailPending}
+        error={detailError}
+        stepJumpRequest={activeStepJump}
+        focusedStep={effectiveCompareFocusedStep}
+        tabRequest={compareTabRequest}
+        matchedStepIDs={activeDetailMatchedStepIDs}
+        {hydratedStepPayloads}
+        annotations={annotationHandlers}
+        onRequestStepDetail={requestStepDetail}
+        onConsumeStepJump={consumeStepJump}
+        onUserSelectStep={handleUserSelectStep}
+        onDisplayedStepChange={handleDisplayedStepChange}
+        onRetry={retryDetail}
+      />
     {:else}
       <EvalDetails
         selection={detailSelection}
@@ -4161,6 +4582,7 @@
         error={detailError}
         stepJumpRequest={activeStepJump}
         focusedStep={effectiveSingleFocusedStep}
+        tabRequest={singleTabRequest}
         matchedStepIDs={activeDetailMatchedStepIDs}
         {hydratedStepPayloads}
         annotations={annotationHandlers}
@@ -4190,58 +4612,86 @@
     color: var(--color-subtle);
   }
 
-  .eval-overview-summary {
-    @apply m-0 flex flex-col gap-1.5;
+  .eval-overview-legend {
+    @apply flex w-full min-w-0 flex-wrap items-center justify-center;
+    column-gap: clamp(1rem, 2.4vw, 2.25rem);
+    row-gap: 0.375rem;
   }
 
-  .eval-overview-summary__wrap {
-    @apply flex flex-col gap-1.5;
+  .eval-overview-legend__error {
+    @apply w-full;
   }
 
-  .eval-overview-summary__row {
-    @apply flex min-w-0 items-baseline justify-between gap-3;
+  .eval-overview-legend__controls {
+    @apply flex min-w-0 flex-wrap items-center justify-center gap-x-3 gap-y-1;
   }
 
-  .eval-overview-summary__key {
-    @apply inline-flex min-w-0 items-center gap-1 text-sm leading-snug font-normal whitespace-nowrap;
+  .eval-overview-legend__slice {
+    @apply flex min-w-0 shrink-0 flex-wrap items-center gap-1.5;
+  }
+
+  .eval-overview-legend__heading {
+    @apply shrink-0 text-xs font-normal;
     color: var(--color-subtle);
   }
 
-  .eval-overview-summary__help {
-    @apply inline-flex size-3.5 shrink-0 cursor-help items-center justify-center rounded-full transition-colors;
-    color: var(--color-subtle);
-    opacity: 0.72;
+  .eval-overview-legend__families {
+    @apply flex min-w-0 flex-wrap items-center justify-center;
+    column-gap: clamp(0.75rem, 2.2vw, 2rem);
+    row-gap: 0.375rem;
   }
 
-  .eval-overview-summary__help:hover,
-  .eval-overview-summary__help:focus-visible {
+  .eval-overview-legend__family {
+    @apply inline-flex min-w-0 shrink-0 cursor-pointer items-center gap-1.5 rounded-md border-0 bg-transparent font-sans text-xs font-normal;
     color: var(--color-base-content);
-    opacity: 1;
+    padding: 0.1875rem 0.5rem;
+    transition:
+      background-color var(--motion-feedback-duration)
+        var(--motion-settle-easing),
+      opacity var(--motion-feedback-duration) var(--motion-settle-easing);
   }
 
   @media (hover: hover) {
-    .eval-overview-summary__help {
-      opacity: 0;
-      transition:
-        opacity 120ms ease,
-        color 120ms ease;
-    }
-
-    .eval-overview-summary__row:hover .eval-overview-summary__help,
-    .eval-overview-summary__row:focus-within .eval-overview-summary__help,
-    .eval-overview-summary__help:focus-visible {
-      opacity: 1;
+    .eval-overview-legend__family:hover {
+      background-color: var(--item-hover-bg);
     }
   }
 
-  @media (prefers-reduced-motion: reduce) {
-    .eval-overview-summary__help {
-      transition: none;
-    }
+  .eval-overview-legend__family--hidden {
+    opacity: 0.45;
   }
 
-  .eval-overview-summary__value {
-    @apply m-0 shrink-0 text-right text-sm leading-snug font-normal whitespace-nowrap tabular-nums;
+  .eval-overview-legend__family:focus-visible {
+    outline: var(--focus-ring-width) solid var(--focus-ring-color);
+    outline-offset: -1px;
+  }
+
+  .eval-overview-legend__dot {
+    @apply size-2 shrink-0 rounded-full;
+  }
+
+  .eval-overview-legend__name {
+    @apply min-w-0 truncate;
+  }
+
+  .eval-overview-legend__pills {
+    @apply flex min-w-0 flex-wrap gap-1;
+  }
+
+  .eval-overview-legend__pill {
+    @apply max-w-full cursor-pointer truncate border-0 font-sans text-xs font-normal;
+    --item-idle-bg: color-mix(in oklab, var(--color-base-200) 75%, transparent);
+    border-radius: var(--radius-md);
+    padding: 0.0625rem 0.4375rem;
+    color: var(--color-subtle);
+  }
+
+  .eval-overview-legend__pill[aria-pressed='true'] {
     color: var(--color-base-content);
+  }
+
+  .eval-overview-legend__pill:focus-visible {
+    outline: var(--focus-ring-width) solid var(--focus-ring-color);
+    outline-offset: 1px;
   }
 </style>

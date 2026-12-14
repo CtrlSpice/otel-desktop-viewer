@@ -119,6 +119,7 @@ export type EvalRunSummary = {
   readonly model: string | null
   readonly agent: string | null
   readonly promptVariant: string | null
+  readonly reasoningEffort?: string | null
   readonly observedTimestamp: bigint
   readonly startTime: bigint | null
   readonly endTime: bigint | null
@@ -269,6 +270,7 @@ export type EvalCaseRunInfo = {
   readonly model: string | null
   readonly agent: string | null
   readonly promptVariant: string | null
+  readonly reasoningEffort?: string | null
   readonly observedTimestamp: bigint
   readonly startTime: bigint | null
   readonly endTime: bigint | null

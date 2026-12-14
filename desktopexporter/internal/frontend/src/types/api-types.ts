@@ -707,6 +707,14 @@ export type MetricStats = {
   lastReceived: bigint | null
 }
 
+export type EvalStats = {
+  runCount: number
+  caseCount: number
+  resultCount: number
+  errorCount: number
+  lastReceived: bigint | null
+}
+
 /** Telemetry the store refused, one entry per signal and kind. */
 export type Rejection = {
   signal: 'traces' | 'logs' | 'metrics' | 'evals'
@@ -724,6 +732,7 @@ export type Stats = {
   traces: TraceStats
   logs: LogStats
   metrics: MetricStats
+  evals?: EvalStats
   rejections: Rejection[]
 }
 

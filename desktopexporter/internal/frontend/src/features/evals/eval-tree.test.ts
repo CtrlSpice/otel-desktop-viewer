@@ -17,6 +17,7 @@ import {
 import {
   compareEvalRuns,
   costColumnHeaderLabel,
+  evalCardBadgeIsError,
   evalCardBadgeText,
   evalCardBadgeTitle,
   evalCardDatasetLine,
@@ -47,20 +48,26 @@ import {
   caseOutcomeDot,
   columnOptionsForPicker,
   computeCaseGraderCell,
+  computeCasePassPowKCell,
   computeEvalRunFooterTotals,
   computeResultGraderCell,
   computeTreeAriaPositions,
   countCasesSteps,
   defaultEvalTreeSort,
+  evalColumnOverrideToken,
   evalTreeRowDotColor,
   expandableTreeKeys,
   filterEvalRunCases,
   graderHasPassRule,
+  hasEvalRunRepeats,
   isFailedTestCase,
   parseEvalToggleKey,
+  parseStoredEvalTableColumns,
+  readStoredEvalTableColumns,
   resultOutcomeDot,
   resolveTreeRowKeyAction,
   sortEvalCases,
+  writeStoredEvalTableColumns,
 } from './eval-tree'
 import {
   collectLocalAnnotationFacets,
@@ -219,6 +226,7 @@ describe('eval-format pure presentation helpers', () => {
       hasPassRule: true,
     })
     expect(evalCardDot(allPass)).toBe('pass')
+    expect(evalCardBadgeIsError(allPass)).toBe(false)
     expect(evalCardBadgeText(allPass)).toBe('[100% · 20/20]')
     expect(evalCardBadgeTitle(allPass)).toBeUndefined()
 
@@ -230,6 +238,7 @@ describe('eval-format pure presentation helpers', () => {
       hasPassRule: true,
     })
     expect(evalCardDot(mixedRepeats)).toBe('fail')
+    expect(evalCardBadgeIsError(mixedRepeats)).toBe(false)
     expect(evalCardBadgeText(mixedRepeats)).toBe('[40% · 2/5]')
     expect(evalCardBadgeTitle(mixedRepeats)).toBe('2/5 passed · 3 repeats')
 
@@ -240,7 +249,19 @@ describe('eval-format pure presentation helpers', () => {
       hasPassRule: true,
     })
     expect(evalCardDot(zeroPass)).toBe('fail')
+    expect(evalCardBadgeIsError(zeroPass)).toBe(true)
     expect(evalCardBadgeText(zeroPass)).toBe('[0% · 0/5]')
+
+    const emptyFail = makeSummary({
+      caseCount: 0,
+      passedCount: 0,
+      failedCount: 0,
+      hasPassRule: true,
+      hasError: true,
+      primaryMetric: null,
+    })
+    expect(evalCardBadgeIsError(emptyFail)).toBe(true)
+    expect(evalCardBadgeText(emptyFail)).toBe('[Fail]')
 
     const crashedUnscored = makeSummary({
       caseCount: 5,
@@ -251,7 +272,18 @@ describe('eval-format pure presentation helpers', () => {
       primaryMetric: null,
     })
     expect(evalCardDot(crashedUnscored)).toBe('fail')
+    expect(evalCardBadgeIsError(crashedUnscored)).toBe(false)
     expect(evalCardBadgeText(crashedUnscored)).toBe('[5 cases]')
+
+    const summaryOnlyCrash = makeSummary({
+      caseCount: 0,
+      passedCount: 0,
+      failedCount: 0,
+      hasPassRule: false,
+      hasError: true,
+      primaryMetric: null,
+    })
+    expect(evalCardBadgeIsError(summaryOnlyCrash)).toBe(true)
 
     const numericLeaderboard = makeSummary({
       caseCount: 50,
@@ -262,6 +294,7 @@ describe('eval-format pure presentation helpers', () => {
       primaryMetric: { name: 'acc', meanScore: 0.74 },
     })
     expect(evalCardDot(numericLeaderboard)).toBe('none')
+    expect(evalCardBadgeIsError(numericLeaderboard)).toBe(false)
     expect(evalCardBadgeText(numericLeaderboard)).toBe('[0.74 acc | 50 cases]')
 
     const plannedRepeated = makeSummary({
@@ -274,6 +307,7 @@ describe('eval-format pure presentation helpers', () => {
       primaryMetric: null,
     })
     expect(evalCardDot(plannedRepeated)).toBe('none')
+    expect(evalCardBadgeIsError(plannedRepeated)).toBe(false)
     expect(evalCardBadgeText(plannedRepeated)).toBe('[5 cases]')
     expect(evalCardBadgeTitle(plannedRepeated)).toBe('5 cases · 3 repeats')
   })
@@ -859,19 +893,39 @@ describe('eval-tree unified outline tree calculations', () => {
     const catalog = buildEvalColumnCatalog(runDetail, mode)
     expect(catalog.map(c => c.id)).toEqual([
       'steps',
-      'grader:reward',
       'duration',
       'tools',
       'tokens',
       'cost',
+      'grader:reward',
+      'passPowK',
       'meta:service',
       'meta:severity',
     ])
-    expect(catalog.find(c => c.id === 'steps')).toMatchObject({
-      numeric: false,
-      minWidth: 112,
-      defaultWidth: 136,
+    expect(catalog.find(c => c.id === 'passPowK')).toMatchObject({
+      kind: 'passPowK',
+      label: 'Pass^k',
+      group: 'graders',
+      numeric: true,
+      minWidth: 96,
+      defaultWidth: 108,
     })
+    expect(catalog.find(c => c.id === 'steps')).toMatchObject({
+      numeric: true,
+      minWidth: 112,
+      defaultWidth: 144,
+    })
+
+    // k=1 runs without repeats omit Pass^k cleanly from the catalog.
+    const k1Run: EvalRunDetail = {
+      ...runDetail,
+      repeatCount: 1,
+      cases: runDetail.cases.filter(tc => tc.results.length <= 1),
+    }
+    expect(hasEvalRunRepeats(k1Run)).toBe(false)
+    expect(buildEvalColumnCatalog(k1Run, mode).map(c => c.id)).not.toContain(
+      'passPowK'
+    )
 
     // Expanded step rows keep atomic step traceRef only, never inheriting run/result traceIds.
     const tracedRun: EvalRunDetail = {
@@ -2403,5 +2457,160 @@ describe('eval-tree safety, disambiguation, and colon-encoded keys', () => {
         hasNote: true,
       }).map(r => r.id)
     ).toEqual(['r-c'])
+  })
+
+  it('computes k>1 Pass^k case cells, sorts Pass^k with nulls last, and maps/parses eval-table-columns safely', () => {
+    const allPassRepeat = makeCase({
+      id: 'c-all-pass',
+      results: [
+        makeResult({
+          id: 'ap-1',
+          repeatIndex: 0,
+          grades: [makeGrade({ name: 'reward', passed: true, score: 1 })],
+        }),
+        makeResult({
+          id: 'ap-2',
+          repeatIndex: 1,
+          grades: [makeGrade({ name: 'reward', passed: true, score: 1 })],
+        }),
+      ],
+    })
+    const flakyRepeat = makeCase({
+      id: 'c-flaky',
+      results: [
+        makeResult({
+          id: 'fl-1',
+          repeatIndex: 0,
+          grades: [makeGrade({ name: 'reward', passed: true, score: 1 })],
+        }),
+        makeResult({
+          id: 'fl-2',
+          repeatIndex: 1,
+          grades: [makeGrade({ name: 'reward', passed: false, score: 0 })],
+        }),
+      ],
+    })
+    const scoreOnlyRepeat = makeCase({
+      id: 'c-ungraded',
+      results: [
+        makeResult({
+          id: 'so-1',
+          repeatIndex: 0,
+          status: 'completed',
+          grades: [makeGrade({ name: 'reward', passed: null, score: 0.7 })],
+        }),
+        makeResult({
+          id: 'so-2',
+          repeatIndex: 1,
+          status: 'completed',
+          grades: [makeGrade({ name: 'reward', passed: null, score: 0.8 })],
+        }),
+      ],
+    })
+
+    expect(computeCasePassPowKCell(allPassRepeat, 'reward')).toMatchObject({
+      dot: 'none',
+      valueText: '100%',
+      sortScore: 1,
+    })
+    expect(computeCasePassPowKCell(flakyRepeat, 'reward')).toMatchObject({
+      dot: 'fail',
+      valueText: '0%',
+      sortScore: 0,
+    })
+    expect(computeCasePassPowKCell(scoreOnlyRepeat, 'reward')).toEqual(
+      EMPTY_GRADER_CELL
+    )
+
+    const repeatedRun: EvalRunDetail = {
+      ...makeSummary({ repeatCount: 2 }),
+      traceId: null,
+      spanId: null,
+      config: null,
+      metadata: null,
+      graders: ['reward'],
+      comparableRunIDs: [],
+      cases: [allPassRepeat, scoreOnlyRepeat, flakyRepeat],
+    }
+    const builtRows = buildEvalTreeRows(
+      repeatedRun,
+      repeatedRun.cases,
+      new Set()
+    )
+    expect(
+      builtRows.find(r => r.id === 'case:c-all-pass')?.passPowKCell
+    ).toMatchObject({
+      valueText: '100%',
+    })
+    expect(
+      builtRows.find(r => r.id === 'case:c-all-pass:rep:ap-1')?.passPowKCell
+    ).toEqual(EMPTY_GRADER_CELL)
+
+    expect(
+      sortEvalCases(
+        repeatedRun.cases,
+        { key: 'passPowK', direction: 'asc' },
+        'reward'
+      ).map(c => c.id)
+    ).toEqual(['c-flaky', 'c-all-pass', 'c-ungraded'])
+    expect(
+      sortEvalCases(
+        repeatedRun.cases,
+        { key: 'passPowK', direction: 'desc' },
+        'reward'
+      ).map(c => c.id)
+    ).toEqual(['c-all-pass', 'c-flaky', 'c-ungraded'])
+
+    expect(
+      evalColumnOverrideToken(
+        { kind: 'grader', id: 'grader:reward', key: 'reward' },
+        'reward'
+      )
+    ).toBe('grader:primary')
+    expect(
+      evalColumnOverrideToken(
+        { kind: 'grader', id: 'grader:accuracy', key: 'accuracy' },
+        'reward'
+      )
+    ).toBe('grader:accuracy')
+    expect(
+      evalColumnOverrideToken(
+        { kind: 'passPowK', id: 'passPowK', key: 'passPowK' },
+        'reward'
+      )
+    ).toBe('passPowK')
+
+    expect(parseStoredEvalTableColumns('not-json')).toEqual({
+      disabled: [],
+      enabled: [],
+    })
+    expect(parseStoredEvalTableColumns('[1, 2]')).toEqual({
+      disabled: [],
+      enabled: [],
+    })
+    expect(
+      parseStoredEvalTableColumns(
+        JSON.stringify({
+          disabled: ['grader:primary', 42],
+          enabled: ['duration', null],
+        })
+      )
+    ).toEqual({
+      disabled: ['grader:primary'],
+      enabled: ['duration'],
+    })
+
+    if (typeof localStorage !== 'undefined') {
+      localStorage.clear()
+      writeStoredEvalTableColumns({
+        disabled: ['grader:primary'],
+        enabled: ['duration'],
+      })
+      expect(readStoredEvalTableColumns()).toEqual({
+        disabled: ['grader:primary'],
+        enabled: ['duration'],
+      })
+      localStorage.clear()
+    }
   })
 })

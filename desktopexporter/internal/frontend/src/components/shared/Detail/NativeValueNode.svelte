@@ -124,7 +124,7 @@
             Show next {Math.min(100, count - limit)} of {count}
           </button>{/if}
       </div>
-      <span class="text-subtle" hidden={!open}>
+      <span class="native-value-close text-subtle" hidden={!open}>
         {value.kind === 'map' ? '}' : ']'}
       </span>
     {/if}
@@ -147,9 +147,20 @@
 
 <style lang="postcss">
   @reference '../../../app.css';
-  .native-value-node,
-  .native-value-leaf {
+  .native-value-node {
     min-width: 0;
+  }
+  .native-value-leaf {
+    display: flex;
+    align-items: baseline;
+    flex-wrap: wrap;
+    column-gap: 0.375rem;
+    min-width: 0;
+  }
+  .native-value-leaf :global(.attribute-value.attribute-value) {
+    display: inline;
+    font: inherit;
+    line-height: inherit;
   }
   .native-value-toggle {
     @apply flex max-w-full items-start gap-1 rounded text-left;
@@ -166,6 +177,10 @@
     overflow-wrap: anywhere;
   }
   .native-value-children {
+    padding-left: 2.25rem;
+  }
+  .native-value-close:not([hidden]) {
+    display: block;
     padding-left: 1.25rem;
   }
   .native-value-text {

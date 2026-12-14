@@ -137,8 +137,10 @@
       opacity: 0;
       pointer-events: none;
     }
-    :global(.detail-property__card:hover) .value-copy--contextual,
-    :global(.detail-property__card:focus-within) .value-copy--contextual,
+    :global(.detail-property__card:hover > .detail-property__header)
+      > .value-copy--contextual,
+    :global(.detail-property__card:focus-within > .detail-property__header)
+      > .value-copy--contextual,
     .value-copy--contextual:is(
       :focus-visible,
       .value-copy--copied,

@@ -703,7 +703,7 @@ describe('EvalDetails component', () => {
     view.unmount()
   })
 
-  it('renders Test case graders, output, target, and input inside Result, omits empty metadata, and renders stored attributes inline with origin labels', async () => {
+  it('renders Test case graders, output, target, and input inside Result tab, switches cleanly to Steps tab without showing both simultaneously, and renders stored metadata inline', async () => {
     const emptyMetaRun = makeDetailRun()
     const emptySelection = resolveEvalSelection(emptyMetaRun, 'case:case-1')
     const view = renderWithContexts(EvalDetails, {
@@ -711,38 +711,41 @@ describe('EvalDetails component', () => {
       loading: false,
     })
 
-    // Only two top-level DetailBubble sections exist: Result and Steps.
-    const topSummary = screen
-      .getByText('Result', { selector: 'summary span' })
-      .closest('summary')!
-    const topDetails = topSummary.closest('details')!
-    expect(topDetails.open).toBe(true)
+    const detailPanel = screen.getByRole('region', {
+      name: 'Evaluation details',
+    })
+    expect(detailPanel.querySelector('.detail-stack')).toBeNull()
+    expect(detailPanel.querySelector('.detail-bubble')).toBeNull()
 
-    const topScroll = topDetails.closest('.detail-stack') as HTMLElement
-    const topWrap = topDetails.closest<HTMLElement>(
-      '[data-detail-section="result"]'
+    const resultTab = screen.getByRole('tab', { name: 'Result' })
+    const stepsTab = screen.getByRole('tab', { name: /Steps.*2/ })
+    expect(resultTab).toHaveAttribute('aria-selected', 'true')
+    expect(stepsTab).toHaveAttribute('aria-selected', 'false')
+
+    const resultBody = detailPanel.querySelector<HTMLElement>(
+      '.eval-detail-tabbody--result'
     )!
-    const stepsWrapEl = screen
-      .getByText('Steps')
-      .closest('[data-detail-section="steps"]')!
-    expect([...topScroll.children]).toEqual([topWrap, stepsWrapEl])
+    const stepsBody = detailPanel.querySelector<HTMLElement>(
+      '.eval-detail-tabbody--steps'
+    )!
+    expect(resultBody).toBeVisible()
+    expect(stepsBody).not.toBeVisible()
+
+    // Case Result and Step fields are never shown on screen at the same time.
+    await fireEvent.click(stepsTab)
+    expect(stepsTab).toHaveAttribute('aria-selected', 'true')
+    expect(resultBody).not.toBeVisible()
+    expect(stepsBody).toBeVisible()
+    await fireEvent.click(resultTab)
+    expect(resultTab).toHaveAttribute('aria-selected', 'true')
+    expect(resultBody).toBeVisible()
+    expect(stepsBody).not.toBeVisible()
+
     expect(screen.queryByText('Input', { selector: 'summary span' })).toBeNull()
     expect(
       screen.queryByText('Metadata', { selector: 'summary span' })
     ).toBeNull()
 
-    await fireEvent.click(topSummary)
-    await waitFor(() => {
-      expect(topDetails.open).toBe(false)
-    })
-    await fireEvent.click(topSummary)
-    await waitFor(() => {
-      expect(topDetails.open).toBe(true)
-    })
-
-    expect(
-      screen.getByText('Result', { selector: 'summary span' })
-    ).toBeVisible()
     expect(screen.getByText('0.50')).toBeVisible()
     expect(document.body.textContent).not.toContain('Partial')
 
@@ -751,16 +754,30 @@ describe('EvalDetails component', () => {
       screen.queryByRole('table', { name: 'Test case metadata' })
     ).toBeNull()
 
-    // Output, target, and input render vertically inside Test case fields.
+    // Input precedes output and target vertically inside Test case fields.
     const caseFields = screen.getByRole('table', { name: 'Test case fields' })
-    expect(
-      within(caseFields).getByRole('group', { name: 'output' })
-    ).toBeVisible()
-    expect(
-      within(caseFields).getByRole('group', { name: 'target' })
-    ).toBeVisible()
+    const outputGroup = within(caseFields).getByRole('group', {
+      name: 'output',
+    })
+    const targetGroup = within(caseFields).getByRole('group', {
+      name: 'target',
+    })
     const inputGroup = within(caseFields).getByRole('group', { name: 'input' })
+    expect(outputGroup).toBeVisible()
+    expect(targetGroup).toBeVisible()
     expect(inputGroup).toBeVisible()
+    expect(
+      Boolean(
+        inputGroup.compareDocumentPosition(outputGroup) &
+        Node.DOCUMENT_POSITION_FOLLOWING
+      )
+    ).toBe(true)
+    expect(
+      Boolean(
+        outputGroup.compareDocumentPosition(targetGroup) &
+        Node.DOCUMENT_POSITION_FOLLOWING
+      )
+    ).toBe(true)
     expect(
       within(inputGroup).getByText('Investigate checkout 500s')
     ).toBeVisible()
@@ -816,12 +833,12 @@ describe('EvalDetails component', () => {
       },
     })
 
-    // Still two sections total: stored metadata renders inline inside Result with origin labels.
-    expect([...topScroll.children]).toEqual([topWrap, stepsWrapEl])
+    // Still two tabs only: stored metadata renders inline inside Result with origin labels.
+    expect(screen.getAllByRole('tab')).toHaveLength(2)
     expect(
       screen.queryByText('Metadata', { selector: 'summary span' })
     ).toBeNull()
-    const metadataTable = within(topWrap).getByRole('table', {
+    const metadataTable = within(resultBody).getByRole('table', {
       name: 'Test case metadata',
     })
     expect(within(metadataTable).getByText('checkout-svc')).toBeVisible()
@@ -846,26 +863,29 @@ describe('EvalDetails component', () => {
     expect(within(metadataTable).queryByText('gpt-5')).toBeNull()
     expect(within(metadataTable).queryByText('codex-cli')).toBeNull()
 
-    // Section order inside Result: Graders -> Output/Target/Input -> Test case metadata.
-    const resultTextOrder = topWrap.textContent ?? ''
+    // Section order inside Result: Graders -> Input -> Output -> Target -> Test case metadata.
+    const resultTextOrder = resultBody.textContent ?? ''
     expect(
       resultTextOrder.indexOf('reward') >= 0 ||
         resultTextOrder.indexOf('Graders') >= 0
     ).toBe(true)
     expect(
       resultTextOrder.indexOf('Correctly diagnosed connection pool exhaustion.')
-    ).toBeLessThan(resultTextOrder.indexOf('target'))
-    expect(resultTextOrder.indexOf('target')).toBeLessThan(
-      resultTextOrder.indexOf('Investigate checkout 500s')
-    )
+    ).toBeLessThan(resultTextOrder.indexOf('Investigate checkout 500s'))
     expect(resultTextOrder.indexOf('Investigate checkout 500s')).toBeLessThan(
-      resultTextOrder.indexOf('checkout-svc')
+      resultTextOrder.indexOf('pool_exhaustion')
     )
+    expect(resultTextOrder.indexOf('pool_exhaustion')).toBeLessThan(
+      resultTextOrder.indexOf('checkout-api connection pool exhaustion')
+    )
+    expect(
+      resultTextOrder.indexOf('checkout-api connection pool exhaustion')
+    ).toBeLessThan(resultTextOrder.indexOf('checkout-svc'))
 
     view.unmount()
   })
 
-  it('renders focused step error_message first, then output, input, metadata inside Case overview, and binds Copy/Download to displayed record during refresh', async () => {
+  it('auto-switches to Steps tab on focusedStep, renders error_message first, and binds Copy/Download to displayed record during refresh', async () => {
     const run = makeDetailRun()
     const caseSel = resolveEvalSelection(run, 'case:case-1')!
     const view = renderWithContexts(EvalDetails, {
@@ -880,26 +900,23 @@ describe('EvalDetails component', () => {
       },
     })
 
-    const stepsSection = screen
-      .getByText('Steps')
-      .closest('[data-detail-section="steps"]') as HTMLElement
+    const stepsTab = screen.getByRole('tab', { name: /Steps.*2/ })
+    expect(stepsTab).toHaveAttribute('aria-selected', 'true')
+    const stepsSection = document.querySelector<HTMLElement>(
+      '.eval-detail-tabbody--steps'
+    )!
+    expect(stepsSection).toBeVisible()
     expect(stepsSection.querySelector('.active-step-banner')).toBeNull()
     expect(stepsSection.querySelector('.eval-step-chart__top-cue')).toBeNull()
-    const stepsPager = within(stepsSection).getByRole('group', {
-      name: 'step navigation',
-    })
-    expect(stepsPager).toHaveTextContent('2 / 2 steps')
+    expect(
+      within(stepsSection).queryByRole('group', { name: 'step navigation' })
+    ).toBeNull()
+    expect(stepsSection.querySelector('.eval-steps-bubble__pager')).toBeNull()
     const stepFields = within(stepsSection).getByRole('table', {
       name: 'Selected step fields',
     })
-    expect(
-      Boolean(
-        stepFields.compareDocumentPosition(stepsPager) &
-        Node.DOCUMENT_POSITION_FOLLOWING
-      )
-    ).toBe(true)
-    expect(stepsPager.closest('.eval-steps-bubble__pager')).not.toBeNull()
     const stepRow = within(stepFields).getByRole('group', { name: 'step' })
+    expect(stepRow).toHaveTextContent('2 / 2')
     expect(stepRow).toHaveTextContent('kubectl_logs')
     expect(stepRow).toHaveTextContent('tool')
     expect(stepFields).toHaveTextContent('pod log stream timed out')
@@ -919,17 +936,15 @@ describe('EvalDetails component', () => {
     )
 
     // Simulate an in-flight refresh where selection becomes null while loading=true:
-    // the displayed record stays intact and Copy/Download bind to it.
+    // the displayed record and active Steps tab stay intact and Copy/Download bind to it.
     await view.rerender({
       component: EvalDetails,
       componentProps: { selection: null, loading: true },
     })
-    // Top Result DetailBubble stays open during refresh and Copy does not toggle its disclosure.
-    const topSummary = screen
-      .getByText('Result', { selector: 'summary span' })
-      .closest('summary')!
-    const topDetails = topSummary.closest('details')!
-    expect(topDetails.open).toBe(true)
+    expect(screen.getByRole('tab', { name: /Steps.*2/ })).toHaveAttribute(
+      'aria-selected',
+      'true'
+    )
 
     expect(within(stepsSection).getByText('kubectl_logs')).toBeVisible()
 
@@ -938,11 +953,10 @@ describe('EvalDetails component', () => {
     await waitFor(() => {
       expect(copyText).toHaveBeenCalledWith(serializeEvalSelectionJSON(caseSel))
     })
-    expect(
-      screen
-        .getByText('Result', { selector: 'summary span' })
-        .closest('details')!.open
-    ).toBe(true)
+    expect(screen.getByRole('tab', { name: /Steps.*2/ })).toHaveAttribute(
+      'aria-selected',
+      'true'
+    )
 
     const originalCreateObjectURL = URL.createObjectURL
     const originalRevokeObjectURL = URL.revokeObjectURL
@@ -1029,7 +1043,7 @@ describe('EvalDetails component', () => {
     view.unmount()
   })
 
-  it('renders unified Steps DetailBubble with hoisted ErrorNavigationBadge, centered pager, and nested step selection details', async () => {
+  it('renders Steps tab body without outer DetailBubble, with top ErrorNavigationBadge, centered pager, and focusedStep auto-switch', async () => {
     const run = makeDetailRun()
     const baseCase = run.cases[0]!
     const baseRes = baseCase.results[0]!
@@ -1096,30 +1110,33 @@ describe('EvalDetails component', () => {
       loading: false,
     })
 
-    // Only one Steps DetailBubble (no separate Tokens/Cost per step bubble or duplicate StepsBarcode inside it).
+    // Only two top-level tabs: Result and Steps [5] (no separate Tokens/Cost per step bubble or DetailBubble).
     expect(screen.queryByText('Tokens per step')).toBeNull()
     expect(screen.queryByText('Cost per step')).toBeNull()
+    const stepsTab = screen.getByRole('tab', { name: /Steps.*5/ })
+    await fireEvent.click(stepsTab)
 
-    const stepsBubble = screen
-      .getByText('Steps')
-      .closest('.detail-bubble') as HTMLElement
-    expect(within(stepsBubble).getByText('[5]')).toBeVisible()
+    const stepsBubble = document.querySelector<HTMLElement>(
+      '.eval-detail-tabbody--steps'
+    )!
+    expect(stepsBubble).toBeVisible()
     expect(
       within(stepsBubble).queryByRole('group', { name: /Steps for/ })
     ).toBeNull()
 
-    // Defaults to first failed step (index 1 -> 2 / 5) and shows hoisted [1/3 err] navigation.
+    // Defaults to first failed step (index 1 -> 2 / 5) and shows top [1/3 err] navigation with no inner pager.
     const errorNav = within(stepsBubble).getByRole('group', {
       name: 'Error navigation',
     })
     expect(errorNav).toHaveTextContent('[1/3 err]')
-    const pager = within(stepsBubble).getByRole('group', {
-      name: 'step navigation',
-    })
-    expect(pager).toHaveTextContent('2 / 5 steps')
+    expect(
+      within(stepsBubble).queryByRole('group', { name: 'step navigation' })
+    ).toBeNull()
     const stepFields = within(stepsBubble).getByRole('table', {
       name: 'Selected step fields',
     })
+    const stepGroup = within(stepFields).getByRole('group', { name: 'step' })
+    expect(stepGroup).toHaveTextContent('2 / 5')
     expect(stepFields).toHaveTextContent('kubectl_logs')
     expect(stepFields).toHaveTextContent('pod log stream timed out')
 
@@ -1128,20 +1145,25 @@ describe('EvalDetails component', () => {
       within(errorNav).getByRole('button', { name: 'Next error' })
     )
     expect(errorNav).toHaveTextContent('[2/3 err]')
-    expect(pager).toHaveTextContent('4 / 5 steps')
+    expect(stepGroup).toHaveTextContent('4 / 5')
 
     await fireEvent.click(
       within(errorNav).getByRole('button', { name: 'Next error' })
     )
     expect(errorNav).toHaveTextContent('[3/3 err]')
-    expect(pager).toHaveTextContent('5 / 5 steps')
+    expect(stepGroup).toHaveTextContent('5 / 5')
     expect(stepFields).toHaveTextContent('second timeout')
 
-    // Centered Previous/Next buttons move step by step cleanly.
-    await fireEvent.click(
-      within(pager).getByRole('button', { name: 'Previous step' })
-    )
-    expect(pager).toHaveTextContent('4 / 5 steps')
+    // Chart keyboard navigation moves step by step cleanly.
+    const keyboardSurface = within(stepsBubble).getByRole('application', {
+      name: 'Step tokens scatter chart',
+    })
+    await fireEvent.focus(keyboardSurface)
+    await fireEvent.keyDown(keyboardSurface, { key: 'ArrowLeft' })
+    await fireEvent.keyDown(keyboardSurface, { key: 'Enter' })
+    await waitFor(() => {
+      expect(stepGroup).toHaveTextContent('4 / 5')
+    })
 
     const nestedStepSel = resolveEvalSelection(
       nestedRun,
@@ -1151,12 +1173,13 @@ describe('EvalDetails component', () => {
     if (!nestedStepSel || nestedStepSel.kind !== 'step')
       throw new Error('expected nested step selection')
 
-    // Focusing a nested step via focusedStep opens Steps if collapsed and positions pager without hiding Case overview.
+    // Focusing a nested step via focusedStep auto-switches from Result back to Steps and positions step · 4 / 5.
     const onUserSelectStep = vi.fn()
-    await fireEvent.click(
-      within(stepsBubble).getByText('Steps').closest('summary')!
+    await fireEvent.click(screen.getByRole('tab', { name: 'Result' }))
+    expect(screen.getByRole('tab', { name: 'Result' })).toHaveAttribute(
+      'aria-selected',
+      'true'
     )
-    expect(stepsBubble.querySelector('details')?.open).toBe(false)
 
     await view.rerender({
       component: EvalDetails,
@@ -1174,26 +1197,21 @@ describe('EvalDetails component', () => {
       },
     })
     await waitFor(() => {
-      expect(screen.getByText('Steps').closest('details')?.open).toBe(true)
+      expect(screen.getByRole('tab', { name: /Steps.*5/ })).toHaveAttribute(
+        'aria-selected',
+        'true'
+      )
       expect(
-        screen.getByRole('group', { name: 'step navigation' })
-      ).toHaveTextContent('4 / 5 steps')
+        within(stepFields).getByRole('group', { name: 'step' })
+      ).toHaveTextContent('4 / 5')
     })
-    // Top Result DetailBubble starts open.
-    const topDetails = screen
-      .getByText('Result', { selector: 'summary span' })
-      .closest('details')!
-    expect(topDetails.open).toBe(true)
-
-    expect(
-      screen.getByText('Result', { selector: 'summary span' })
-    ).toBeVisible()
+    expect(screen.getByRole('tab', { name: 'Result' })).toBeVisible()
     expect(onUserSelectStep).not.toHaveBeenCalled()
 
     view.unmount()
   })
 
-  it('renders unified-border two-layer Step histogram with conditional Tokens | Cost toggle, small error dots only on failed steps, and no Input/Output legend', async () => {
+  it('renders Madoromi Step heatmap with conditional Tokens | Cost toggle, red failed cells, and tool-only heatmap scrubber', async () => {
     const widthSpy = vi
       .spyOn(HTMLElement.prototype, 'clientWidth', 'get')
       .mockReturnValue(360)
@@ -1206,8 +1224,7 @@ describe('EvalDetails component', () => {
       const baseCase = baseRun.cases[0]!
       const baseRes = baseCase.results[0]!
 
-      // 1) Cost-null run: hides Tokens | Cost toggle, renders unified-border Input+Output bar with zero legend swatches,
-      // keeps run colour intact, and places a small error dot on failed steps.
+      // 1) Cost-null run: hides Tokens | Cost toggle, renders Madoromi heatmap contours + error cell with zero legend swatches.
       const noCostRun: EvalRunDetail = {
         ...baseRun,
         cost: null,
@@ -1234,9 +1251,10 @@ describe('EvalDetails component', () => {
         selection: resolveEvalSelection(noCostRun, 'case:case-1'),
         loading: false,
       })
-      const bubble = screen
-        .getByText('Steps')
-        .closest('.detail-bubble') as HTMLElement
+      await fireEvent.click(screen.getByRole('tab', { name: /^Steps/ }))
+      const bubble = document.querySelector<HTMLElement>(
+        '.eval-detail-tabbody--steps'
+      )!
       expect(bubble).toBeVisible()
       expect(
         within(bubble).queryByRole('group', { name: 'Step chart metric' })
@@ -1245,61 +1263,35 @@ describe('EvalDetails component', () => {
         within(bubble).queryByRole('button', { name: /Tokens/ })
       ).toBeNull()
       expect(within(bubble).getByText('Tokens')).toBeVisible()
-      expect(within(bubble).getByText('Step')).toBeVisible()
-      expect(bubble.querySelector('.histogram-chart-scroll')).toBeNull()
       expect(within(bubble).queryByText('Input')).toBeNull()
       expect(within(bubble).queryByText('Output')).toBeNull()
-      expect(bubble.querySelectorAll('.lc-area')).toHaveLength(0)
-      expect(bubble.querySelectorAll('rect.histogram-bar__fill')).toHaveLength(
-        0
-      )
+      expect(bubble.querySelectorAll('.eval-step-line')).toHaveLength(0)
+      expect(bubble.querySelectorAll('path.heatmap-contour')).toHaveLength(0)
+      expect(bubble.querySelector('.eval-step-chart__y-gutter')).toBeNull()
 
       const modelDot = bubble.querySelector(
         '[data-step-bar="run-1:st-model"]'
       ) as SVGCircleElement
       expect(modelDot).not.toBeNull()
       expect(modelDot.tagName.toLowerCase()).toBe('circle')
-      expect(modelDot).toHaveClass('eval-step-dot')
+      expect(modelDot).toHaveClass('eval-step-scatter-dot')
       expect(modelDot.getAttribute('data-step-bar-error')).toBeNull()
 
-      const pinRule = bubble.querySelector(
-        '.eval-step-rule--pin'
-      ) as Element | null
-      expect(pinRule).not.toBeNull()
-      expect(
-        Boolean(
-          pinRule!.compareDocumentPosition(modelDot) &
-          Node.DOCUMENT_POSITION_FOLLOWING
-        )
-      ).toBe(true)
+      const activeGuide = bubble.querySelector('[data-active-step-guide="2"]')
+      expect(activeGuide).not.toBeNull()
 
       const toolDot = bubble.querySelector(
         '[data-step-bar="run-1:st-tool"]'
       ) as SVGCircleElement
       expect(toolDot).not.toBeNull()
       expect(toolDot.tagName.toLowerCase()).toBe('circle')
-      expect(toolDot).toHaveClass('eval-step-error-dot')
+      expect(toolDot).toHaveClass('eval-step-scatter-dot--error')
       expect(toolDot.getAttribute('data-step-bar-error')).toBe('true')
-      expect(toolDot.getAttribute('style')).toContain(
-        '--step-dot-color: var(--color-error)'
-      )
-      expect(Number(toolDot.getAttribute('cy'))).toBeGreaterThan(0)
-      expect(Number(toolDot.getAttribute('cy'))).toBeLessThan(102)
-      expect(bubble.querySelectorAll('.lc-rule-y-line')).toHaveLength(0)
-      const yAxisTickTexts = [
-        ...bubble.querySelectorAll('.lc-axis-tick-label'),
-      ].map(el => el.textContent?.trim())
-      expect(yAxisTickTexts).not.toContain('0')
-      const gridYLines = [
-        ...bubble.querySelectorAll('.eval-step-plot .lc-grid-y-rule'),
-      ]
-      expect(gridYLines.length).toBeGreaterThan(0)
-      for (const line of gridYLines) {
-        expect(Number(line.getAttribute('y1'))).toBeLessThan(100)
-      }
+      expect(toolDot.getAttribute('fill')).toBe('var(--color-error)')
+      expect(toolDot.getAttribute('data-selected')).toBe('true')
       noCostView.unmount()
 
-      // 1b) Total-tokens-only run also omits toggle and renders single flat fill.
+      // 1b) Total-tokens-only run also omits toggle and renders scatter dots cleanly.
       const totalOnlyRun: EvalRunDetail = {
         ...noCostRun,
         cases: [
@@ -1326,9 +1318,10 @@ describe('EvalDetails component', () => {
         selection: resolveEvalSelection(totalOnlyRun, 'case:case-1'),
         loading: false,
       })
-      const totalOnlySection = screen
-        .getByText('Steps')
-        .closest('.detail-bubble') as HTMLElement
+      await fireEvent.click(screen.getByRole('tab', { name: /^Steps/ }))
+      const totalOnlySection = document.querySelector<HTMLElement>(
+        '.eval-detail-tabbody--steps'
+      )!
       expect(
         within(totalOnlySection).queryByRole('group', {
           name: 'Step chart metric',
@@ -1342,33 +1335,32 @@ describe('EvalDetails component', () => {
       ) as SVGCircleElement
       expect(solidOnlyDot).not.toBeNull()
       expect(solidOnlyDot.tagName.toLowerCase()).toBe('circle')
-      expect(
-        totalOnlySection.querySelectorAll('rect.histogram-bar__fill')
-      ).toHaveLength(0)
+      expect(solidOnlyDot).toHaveClass('eval-step-scatter-dot')
       totalOnlyView.unmount()
 
-      // 2) Run with stored cost: renders quiet in-axis FilterPopover (Tokens / Cost (USD)), switches smoothly, and supports keyboard/click selection.
+      // 2) Run with stored cost: renders ChartAxisControl (Tokens / Cost (USD)), switches cleanly, and supports keyboard/click selection.
       const withCostView = renderWithContexts(EvalDetails, {
         selection: resolveEvalSelection(baseRun, 'case:case-1'),
         loading: false,
       })
-      const withCostBubble = screen
-        .getByText('Steps')
-        .closest('.detail-bubble') as HTMLElement
+      await fireEvent.click(screen.getByRole('tab', { name: /^Steps/ }))
+      const withCostBubble = document.querySelector<HTMLElement>(
+        '.eval-detail-tabbody--steps'
+      )!
       const metricTrigger = within(withCostBubble).getByRole('button', {
         name: 'Tokens filter',
       })
       expect(metricTrigger).toHaveTextContent('Tokens')
 
-      // In Tokens mode, keyboard readout includes total, input, and output.
+      // In Tokens mode, keyboard readout includes formatted token count.
       const tokensSurface = screen.getByRole('application', {
-        name: 'Step tokens chart',
+        name: 'Step tokens scatter chart',
       })
       await fireEvent.focus(tokensSurface)
       await fireEvent.keyDown(tokensSurface, { key: 'Home' })
       expect(
         tokensSurface.querySelector('.chart-keyboard-readout')?.textContent
-      ).toContain('6,800 tokens (5,000 input, 1,800 output)')
+      ).toContain('6,800 tokens')
 
       await fireEvent.click(metricTrigger)
       const costOption = within(withCostBubble).getByRole('button', {
@@ -1380,22 +1372,24 @@ describe('EvalDetails component', () => {
           name: 'Cost (USD) filter',
         })
       ).toHaveTextContent('Cost (USD)')
+
+      // Defaults to failed Step 2 (st-tool); clicking Step 1 on the scatter plot selects Step 1 (gpt-5).
       expect(
-        withCostBubble.querySelectorAll('rect.histogram-bar__fill')
-      ).toHaveLength(0)
-
-      // Defaults to failed Step 2 (st-tool); clicking Step 1 bar selects Step 1 (gpt-5).
-      const pager = within(withCostBubble).getByRole('group', {
-        name: 'step navigation',
+        within(withCostBubble).queryByRole('group', { name: 'step navigation' })
+      ).toBeNull()
+      const stepGroup = within(withCostBubble).getByRole('group', {
+        name: 'step',
       })
-      expect(pager).toHaveTextContent('2 / 2 steps')
+      expect(stepGroup).toHaveTextContent('2 / 2')
 
-      const plotRoot = withCostBubble.querySelector('.lc-root-container')!
-      expect(plotRoot).not.toBeNull()
-      await fireEvent.click(plotRoot, { clientX: 70, clientY: 64 })
+      const plotHost = withCostBubble.querySelector(
+        '.eval-step-chart__plot-host'
+      ) as HTMLElement
+      expect(plotHost).not.toBeNull()
+      await fireEvent.click(plotHost, { clientX: 124, clientY: 24 })
 
       await waitFor(() => {
-        expect(pager).toHaveTextContent('1 / 2 steps')
+        expect(stepGroup).toHaveTextContent('1 / 2')
         const stepFields = within(withCostBubble).getByRole('table', {
           name: 'Selected step fields',
         })
@@ -1408,7 +1402,7 @@ describe('EvalDetails component', () => {
       })
 
       const keyboardSurface = screen.getByRole('application', {
-        name: 'Step cost chart',
+        name: 'Step cost scatter chart',
       })
       await fireEvent.focus(keyboardSurface)
       expect(
@@ -1420,12 +1414,12 @@ describe('EvalDetails component', () => {
       ).toContain('Step 2 of 2 · kubectl_logs')
       await fireEvent.keyDown(keyboardSurface, { key: 'Enter' })
       await waitFor(() => {
-        expect(pager).toHaveTextContent('2 / 2 steps')
+        expect(stepGroup).toHaveTextContent('2 / 2')
       })
 
       withCostView.unmount()
 
-      // 3) Passing unmetered step omits the empty bar chart while preserving the centered pager & field inspector.
+      // 3) Passing unmetered tool step omits non-errored 0-token dots while still rendering clickable X-axis guide without Y control.
       const noMetricsRun: EvalRunDetail = {
         ...noCostRun,
         cases: [
@@ -1452,10 +1446,24 @@ describe('EvalDetails component', () => {
         selection: resolveEvalSelection(noMetricsRun, 'case:case-1'),
         loading: false,
       })
-      expect(document.querySelector('.eval-step-chart')).toBeNull()
+      await fireEvent.click(screen.getByRole('tab', { name: /^Steps/ }))
+      const noMetricsChart = document.querySelector('.eval-step-chart')!
+      expect(noMetricsChart).not.toBeNull()
       expect(
-        screen.getByRole('group', { name: 'step navigation' })
-      ).toHaveTextContent('1 / 1 step')
+        noMetricsChart.querySelector('.eval-step-chart__y-control')
+      ).toBeNull()
+      expect(
+        noMetricsChart.querySelectorAll('circle[data-step-scatter-dot]')
+      ).toHaveLength(0)
+      expect(
+        noMetricsChart.querySelector('[data-active-step-guide="1"]')
+      ).not.toBeNull()
+      expect(
+        screen.queryByRole('group', { name: 'step navigation' })
+      ).toBeNull()
+      expect(screen.getByRole('group', { name: 'step' })).toHaveTextContent(
+        '1 / 1'
+      )
       expect(
         screen.getByRole('table', { name: 'Selected step fields' })
       ).toHaveTextContent('exit code 1')
@@ -1514,11 +1522,15 @@ describe('EvalDetails component', () => {
 
     await waitFor(() => {
       expect(onConsumeStepJump).toHaveBeenCalledWith(42)
+      expect(screen.getByRole('tab', { name: /^Steps/ })).toHaveAttribute(
+        'aria-selected',
+        'true'
+      )
     })
 
-    const stepsSection = screen
-      .getByText('Steps')
-      .closest<HTMLElement>('[data-detail-section="steps"]')!
+    const stepsSection = document.querySelector<HTMLElement>(
+      '.eval-detail-tabbody--steps'
+    )!
     expect(stepsSection.querySelectorAll('.chart-svg circle')).toHaveLength(0)
 
     // Mismatched case jump must not fire on wrong case.
@@ -1567,7 +1579,7 @@ describe('EvalDetails component', () => {
       groups: groupOne,
     })
     const surfaces = screen.getAllByRole('application', {
-      name: 'Step tokens chart',
+      name: 'Step tokens scatter chart',
     })
     expect(surfaces).toHaveLength(2)
     expect(surfaces[0]!.id).not.toBe(surfaces[1]!.id)
@@ -1640,9 +1652,10 @@ describe('EvalDetails component', () => {
       expect(onRequestStepDetail).toHaveBeenCalledWith('run-1', 'hydrated-err')
     })
     expect(screen.getByText('search_logs')).toBeVisible()
-    expect(
-      screen.getByRole('group', { name: 'step navigation' })
-    ).toHaveTextContent('1 / 1 step')
+    expect(screen.queryByRole('group', { name: 'step navigation' })).toBeNull()
+    expect(screen.getByRole('group', { name: 'step' })).toHaveTextContent(
+      '1 / 1'
+    )
     expect(
       screen.getByRole('table', { name: 'Selected step fields' })
     ).toHaveTextContent('boom')
@@ -1749,7 +1762,7 @@ describe('EvalDetails component', () => {
       onRetry,
     })
 
-    expect(screen.queryByText('Steps', { selector: 'summary span' })).toBeNull()
+    expect(screen.getByRole('tab', { name: /^Steps/ })).toBeDisabled()
 
     await detailsView.rerender({
       component: EvalDetails,
@@ -1765,10 +1778,10 @@ describe('EvalDetails component', () => {
       },
     })
 
-    const reopenedDetailsEl = screen
-      .getByText('Steps')
-      .closest('details') as HTMLDetailsElement
-    expect(reopenedDetailsEl.open).toBe(true)
+    const enabledStepsTab = screen.getByRole('tab', { name: /Steps.*2/ })
+    expect(enabledStepsTab).toBeEnabled()
+    await fireEvent.click(enabledStepsTab)
+    expect(enabledStepsTab).toHaveAttribute('aria-selected', 'true')
 
     const alert = screen.getByRole('alert')
     expect(alert.textContent).toContain('Could not refresh test case details.')
@@ -1800,9 +1813,10 @@ describe('EvalDetails component', () => {
     expect(screen.queryByRole('button', { name: /Back to/ })).toBeNull()
     const qualifierEl = screen.getByTitle('#1')
     expect(qualifierEl).toHaveClass('eval-details__qualifier')
-    expect(
-      screen.getByRole('group', { name: 'step navigation' })
-    ).toHaveTextContent('1 / 2 steps')
+    expect(screen.queryByRole('group', { name: 'step navigation' })).toBeNull()
+    expect(screen.getByRole('group', { name: 'step' })).toHaveTextContent(
+      '1 / 2'
+    )
     detailsView.unmount()
   })
 
@@ -1882,9 +1896,10 @@ describe('EvalDetails component', () => {
     })
 
     expect(screen.queryByRole('region', { name: 'Trace context' })).toBeNull()
-    expect(
-      screen.getByText('Result', { selector: 'summary span' })
-    ).toBeVisible()
+    expect(screen.getByRole('tab', { name: 'Result' })).toHaveAttribute(
+      'aria-selected',
+      'true'
+    )
 
     const graderTraceLink = await screen.findByRole('link', {
       name: 'Open span 2222222222222222 in trace bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb',
@@ -2253,9 +2268,13 @@ describe('EvalDetails component', () => {
         stepID: 'ls-m1',
       },
     })
-    const stepsSection = screen
-      .getByText('Steps')
-      .closest('[data-detail-section="steps"]') as HTMLElement
+    const stepsSection = document.querySelector<HTMLElement>(
+      '.eval-detail-tabbody--steps'
+    )!
+    expect(screen.getByRole('tab', { name: /^Steps/ })).toHaveAttribute(
+      'aria-selected',
+      'true'
+    )
     expect(screen.queryByRole('region', { name: 'Trace context' })).toBeNull()
     const stepFieldsTable = within(stepsSection).getByRole('table', {
       name: 'Selected step fields',
@@ -2290,7 +2309,7 @@ describe('EvalDetails component', () => {
     view.unmount()
   })
 
-  it('uses contained Steps scroll with chart and fields together, pinned DetailNav footer, scroll reset, and zero Show more buttons', async () => {
+  it('uses contained Steps scroll with chart and fields together, zero inner DetailNav footer, scroll reset, and zero Show more buttons', async () => {
     const scrollHeightSpy = vi
       .spyOn(HTMLElement.prototype, 'scrollHeight', 'get')
       .mockReturnValue(240)
@@ -2370,29 +2389,16 @@ describe('EvalDetails component', () => {
 
       const sel = resolveEvalSelection(multiStepRun, 'case:case-1')!
       view = renderWithContexts(EvalDetails, { selection: sel, loading: false })
+      await fireEvent.click(screen.getByRole('tab', { name: /^Steps/ }))
 
-      const pager = await screen.findByRole('group', {
-        name: 'step navigation',
-      })
-      expect(pager).toHaveClass('detail-nav')
-      expect(pager).toHaveTextContent('1 / 2 steps')
+      const stepsBubble = document.querySelector<HTMLElement>(
+        '.eval-detail-tabbody--steps'
+      )!
+      expect(stepsBubble).not.toBeNull()
       expect(
-        within(pager).getByRole('button', { name: 'First step' })
-      ).toBeDisabled()
-      expect(
-        within(pager).getByRole('button', { name: 'Previous step' })
-      ).toBeDisabled()
-      expect(
-        within(pager).getByRole('button', { name: 'Next step' })
-      ).toBeEnabled()
-      expect(
-        within(pager).getByRole('button', { name: 'Last step' })
-      ).toBeEnabled()
-
-      const stepsBubble = pager.closest(
-        '[data-detail-section="steps"]'
-      ) as HTMLElement
-      expect(stepsBubble).toHaveClass('detail-bubble--contained')
+        within(stepsBubble).queryByRole('group', { name: 'step navigation' })
+      ).toBeNull()
+      expect(stepsBubble.querySelector('.eval-steps-bubble__pager')).toBeNull()
 
       const scrollBox = stepsBubble.querySelector(
         '.eval-steps-bubble__scroll'
@@ -2404,18 +2410,12 @@ describe('EvalDetails component', () => {
       const stepFields = within(stepsBubble).getByRole('table', {
         name: 'Selected step fields',
       })
+      const stepGroup = within(stepFields).getByRole('group', { name: 'step' })
+      expect(stepGroup).toHaveTextContent('1 / 2')
       expect(scrollBox).toContainElement(stepFields)
       expect(stepFields).toHaveTextContent(
         '6,800 (5,000 in / 1,800 out / 120 cached / 45 reasoning)'
       )
-
-      const pagerWrap = stepsBubble.querySelector(
-        '.eval-steps-bubble__pager'
-      ) as HTMLElement
-      expect(pagerWrap).not.toBeNull()
-      expect(scrollBox.contains(pagerWrap)).toBe(false)
-      expect(scrollBox.nextElementSibling).toBe(pagerWrap)
-      expect(pagerWrap).toContainElement(pager)
 
       const fieldsWrap = stepsBubble.querySelector(
         '.step-fields-wrap'
@@ -2432,13 +2432,16 @@ describe('EvalDetails component', () => {
         stepsBubble.querySelector('.detail-pair__value--clamped')
       ).toBeNull()
 
-      // Switching steps via DetailNav resets scrollEl.scrollTop cleanly and keeps zero Show more buttons.
+      // Switching steps via ChartKeyboardSurface resets scrollEl.scrollTop cleanly and keeps zero Show more buttons.
       scrollBox.scrollTop = 180
-      await fireEvent.click(
-        within(pager).getByRole('button', { name: 'Next step' })
-      )
+      const keyboardSurface = within(stepsBubble).getByRole('application', {
+        name: 'Step tokens scatter chart',
+      })
+      await fireEvent.focus(keyboardSurface)
+      await fireEvent.keyDown(keyboardSurface, { key: 'ArrowRight' })
+      await fireEvent.keyDown(keyboardSurface, { key: 'Enter' })
       await waitFor(() => {
-        expect(pager).toHaveTextContent('2 / 2 steps')
+        expect(stepGroup).toHaveTextContent('2 / 2')
         expect(scrollBox.scrollTop).toBe(0)
       })
       expect(
@@ -2510,37 +2513,39 @@ describe('EvalDetails component', () => {
         hydratedStepPayloads: hydratedPayloads,
         onRequestStepDetail,
       })
+      await fireEvent.click(screen.getByRole('tab', { name: /^Steps/ }))
 
-      const stepsSection = screen
-        .getByText('Steps')
-        .closest('[data-detail-section="steps"]') as HTMLElement
+      const stepsSection = document.querySelector<HTMLElement>(
+        '.eval-detail-tabbody--steps'
+      )!
       const svgBefore = stepsSection.querySelector('svg')!
-      const lineBefore = stepsSection.querySelector(
-        '[data-step-series="run-1:res-1"]'
+      const cellBefore = stepsSection.querySelector(
+        '[data-step-bar="run-1:st-keep-1"]'
       )!
 
       expect(svgBefore).not.toBeNull()
-      expect(lineBefore).not.toBeNull()
-      expect(
-        stepsSection.querySelector('[data-step-bar="run-1:st-keep-1"]')
-      ).toHaveClass('eval-step-dot--pinned')
+      expect(cellBefore).not.toBeNull()
+      expect(cellBefore).toHaveAttribute('data-selected', 'true')
 
-      await fireEvent.click(
-        within(stepsSection).getByRole('button', { name: 'Next step' })
-      )
+      const keyboardSurface = within(stepsSection).getByRole('application', {
+        name: 'Step tokens scatter chart',
+      })
+      await fireEvent.focus(keyboardSurface)
+      await fireEvent.keyDown(keyboardSurface, { key: 'ArrowRight' })
+      await fireEvent.keyDown(keyboardSurface, { key: 'Enter' })
       await waitFor(() => {
         expect(
-          within(stepsSection).getByRole('group', { name: 'step navigation' })
-        ).toHaveTextContent('2 / 2 steps')
+          within(stepsSection).getByRole('group', { name: 'step' })
+        ).toHaveTextContent('2 / 2')
       })
 
       expect(stepsSection.querySelector('svg')).toBe(svgBefore)
       expect(
-        stepsSection.querySelector('[data-step-series="run-1:res-1"]')
-      ).toBe(lineBefore)
+        stepsSection.querySelector('[data-step-bar="run-1:st-keep-1"]')
+      ).toBe(cellBefore)
       expect(
         stepsSection.querySelector('[data-step-bar="run-1:st-keep-2"]')
-      ).toHaveClass('eval-step-dot--pinned')
+      ).toHaveAttribute('data-selected', 'true')
 
       const nextHydrated = new Map([
         [
@@ -2584,8 +2589,8 @@ describe('EvalDetails component', () => {
       })
       expect(stepsSection.querySelector('svg')).toBe(svgBefore)
       expect(
-        stepsSection.querySelector('[data-step-series="run-1:res-1"]')
-      ).toBe(lineBefore)
+        stepsSection.querySelector('[data-step-bar="run-1:st-keep-1"]')
+      ).toBe(cellBefore)
     } finally {
       view?.unmount()
       widthSpy.mockRestore()
@@ -2732,10 +2737,13 @@ describe('EvalDetails component', () => {
         expect(screen.getByText('grafana_query_prometheus')).toBeVisible()
       })
 
-      // Focused on matching step st-match-1 so step nav is 2 / 3 while error nav is scoped to [1/2 err]
+      // Focused on matching step st-match-1 so step position is 2 / 3 while error nav is scoped to [1/2 err]
       expect(
-        screen.getByRole('group', { name: 'step navigation' })
-      ).toHaveTextContent('2 / 3 steps')
+        screen.queryByRole('group', { name: 'step navigation' })
+      ).toBeNull()
+      expect(screen.getByRole('group', { name: 'step' })).toHaveTextContent(
+        '2 / 3'
+      )
       const errBadge = screen.getByRole('group', { name: 'Error navigation' })
       expect(errBadge).toHaveTextContent('[1/2 err]')
       expect(onRequestStepDetail).toHaveBeenCalledTimes(1)
@@ -2747,9 +2755,9 @@ describe('EvalDetails component', () => {
       await fireEvent.click(nextErrBtn)
       await waitFor(() => {
         expect(errBadge).toHaveTextContent('[2/2 err]')
-        expect(
-          screen.getByRole('group', { name: 'step navigation' })
-        ).toHaveTextContent('3 / 3 steps')
+        expect(screen.getByRole('group', { name: 'step' })).toHaveTextContent(
+          '3 / 3'
+        )
       })
 
       const mutedDot = document.querySelector(
@@ -2758,9 +2766,9 @@ describe('EvalDetails component', () => {
       const activeErrDot = document.querySelector(
         '[data-step-bar="run-1:st-match-1"]'
       )
-      expect(mutedDot).toHaveClass('eval-step-dot--muted-error')
+      expect(mutedDot).toHaveClass('eval-step-scatter-dot--muted')
       expect(mutedDot).toHaveAttribute('data-step-bar-muted', 'true')
-      expect(activeErrDot).not.toHaveClass('eval-step-dot--muted-error')
+      expect(activeErrDot).not.toHaveClass('eval-step-scatter-dot--muted')
       expect(activeErrDot).not.toHaveAttribute('data-step-bar-muted')
 
       // StepsBarcode dims non-matching failed slots as well
@@ -2784,7 +2792,7 @@ describe('EvalDetails component', () => {
     }
   })
 
-  it('shades multi-repeat single-run trials from runColor with visible #1/#2 labels, preserves vertical scroll on step chart, and suppresses empty-step tooltips', async () => {
+  it('plots all multi-repeat single-run Steps with distinct palette series, right-aligned legend, collapsed shared fields, and unboxed hover rows while scoping selected repeats to runColor', async () => {
     const widthSpy = vi
       .spyOn(HTMLElement.prototype, 'clientWidth', 'get')
       .mockReturnValue(360)
@@ -2807,20 +2815,52 @@ describe('EvalDetails component', () => {
         cases: [
           {
             ...baseCase,
+            hasError: true,
             results: [
               {
                 ...baseCase.results[0]!,
                 id: 'rep-1',
                 repeatIndex: 0,
+                hasError: true,
+                status: 'failed',
+                grades: [
+                  {
+                    ...baseCase.results[0]!.grades[0]!,
+                    id: 'rep-1-g',
+                    passed: false,
+                    score: 0,
+                  },
+                ],
                 steps: [
                   {
                     ...baseStep,
                     id: 'r1-s1',
                     ordinal: 0,
                     name: 'alpha_tool',
+                    hasError: true,
+                    errorMessage: 'alpha timeout',
+                    duration: 2_000_000_000n,
+                    input: { kind: 'string', value: 'shared step prompt' },
+                    output: { kind: 'string', value: 'alpha failed output' },
+                    extras: null,
                     totalTokens: 3_000n,
                     inputTokens: 2_000n,
                     outputTokens: 1_000n,
+                  },
+                  {
+                    ...baseStep,
+                    id: 'r1-s2',
+                    ordinal: 1,
+                    name: 'alpha_finish',
+                    hasError: false,
+                    errorMessage: null,
+                    duration: 1_000_000_000n,
+                    input: { kind: 'string', value: 'finish prompt' },
+                    output: { kind: 'string', value: 'alpha done' },
+                    extras: null,
+                    totalTokens: 1_200n,
+                    inputTokens: 800n,
+                    outputTokens: 400n,
                   },
                 ],
               },
@@ -2828,15 +2868,46 @@ describe('EvalDetails component', () => {
                 ...baseCase.results[0]!,
                 id: 'rep-2',
                 repeatIndex: 1,
+                hasError: false,
+                status: 'passed',
+                grades: [
+                  {
+                    ...baseCase.results[0]!.grades[0]!,
+                    id: 'rep-2-g',
+                    passed: true,
+                    score: 1,
+                  },
+                ],
                 steps: [
                   {
                     ...baseStep,
                     id: 'r2-s1',
                     ordinal: 0,
                     name: 'beta_tool',
+                    hasError: false,
+                    errorMessage: null,
+                    duration: 2_000_000_000n,
+                    input: { kind: 'string', value: 'shared step prompt' },
+                    output: { kind: 'string', value: 'beta ok output' },
+                    extras: null,
                     totalTokens: 1_800n,
                     inputTokens: 1_200n,
                     outputTokens: 600n,
+                  },
+                  {
+                    ...baseStep,
+                    id: 'r2-s2',
+                    ordinal: 1,
+                    name: 'beta_finish',
+                    hasError: false,
+                    errorMessage: null,
+                    duration: 1_000_000_000n,
+                    input: { kind: 'string', value: 'finish prompt' },
+                    output: { kind: 'string', value: 'beta done' },
+                    extras: null,
+                    totalTokens: 900n,
+                    inputTokens: 600n,
+                    outputTokens: 300n,
                   },
                 ],
               },
@@ -2850,28 +2921,103 @@ describe('EvalDetails component', () => {
         runColor: '#68a5d5',
         loading: false,
       })
-      const stepsSection = screen
-        .getByText('Steps')
-        .closest<HTMLElement>('[data-detail-section="steps"]')!
-      const bar1Style =
-        stepsSection
-          .querySelector('[data-step-bar="run-1:r1-s1"]')
-          ?.getAttribute('style') ?? ''
-      const bar2Style =
-        stepsSection
-          .querySelector('[data-step-bar="run-1:r2-s1"]')
-          ?.getAttribute('style') ?? ''
-      expect(bar1Style).toContain('#68a5d5')
-      expect(bar2Style).toContain('color-mix(in oklch, #68a5d5')
-      expect(bar2Style).not.toContain('#bcd943')
+      await fireEvent.click(screen.getByRole('tab', { name: /^Steps/ }))
+      const stepsSection = document.querySelector<HTMLElement>(
+        '.eval-detail-tabbody--steps'
+      )!
+
+      expect(
+        within(stepsSection).queryByRole('radiogroup', { name: 'Attempt' })
+      ).toBeNull()
+      expect(stepsSection.querySelector('.eval-step-chart__legend')).toBeNull()
+      expect(
+        stepsSection.querySelector('.eval-step-chart__y-gutter')
+      ).toBeNull()
+
+      expect(
+        stepsSection.querySelector('[data-step-bar="run-1:r1-s1"]')
+      ).toHaveClass('eval-step-scatter-dot--error')
+      expect(
+        stepsSection.querySelector('[data-step-bar="run-1:r2-s1"]')
+      ).toHaveClass('eval-step-scatter-dot')
+
+      expect(stepsSection.querySelector('.compare-step-tinted-card')).toBeNull()
 
       const stepCard = within(stepsSection).getByRole('group', { name: 'step' })
-      expect(within(stepCard).getByText('#1')).toBeVisible()
-      expect(within(stepCard).getByText('#2')).toBeVisible()
+      expect(stepCard).not.toHaveClass('item-state')
+      expect(stepCard.querySelector('.eval-step-metric-table')).toBeNull()
+      const stepRows = [
+        ...stepCard.querySelectorAll<HTMLElement>('.eval-single-metric-row'),
+      ].map(row => row.textContent?.replace(/\s+/g, ' ').trim())
+      expect(stepRows).toEqual([
+        '#1 alpha_tool · model',
+        '#2 beta_tool · model',
+      ])
+
+      // Shared input and duration collapse cleanly to single DetailProperty rows.
+      const sharedInput = within(stepsSection).getByRole('group', {
+        name: 'input',
+      })
+      expect(sharedInput.querySelectorAll('.eval-trial-row')).toHaveLength(0)
+      expect(within(sharedInput).getByText('shared step prompt')).toBeVisible()
+
+      const sharedDuration = within(stepsSection).getByRole('group', {
+        name: 'duration',
+      })
+      expect(sharedDuration.querySelectorAll('.eval-trial-row')).toHaveLength(0)
+      expect(within(sharedDuration).getByText('2.000 s')).toBeVisible()
+
+      // Differing output renders unboxed hover-only rows with per-row Copy controls.
+      const diffOutput = within(stepsSection).getByRole('group', {
+        name: 'output',
+      })
+      expect(diffOutput).not.toHaveClass('item-state')
+      const outputRows = diffOutput.querySelectorAll<HTMLElement>(
+        '.eval-trial-row.item-state'
+      )
+      expect(outputRows).toHaveLength(2)
+      expect(
+        within(outputRows[0]!).getByRole('button', { name: 'Copy #1 output' })
+      ).toHaveClass('value-copy--contextual')
+      expect(
+        within(outputRows[1]!).getByRole('button', { name: 'Copy #2 output' })
+      ).toHaveClass('value-copy--contextual')
+
+      // Selecting repeat #2 directly scopes Steps to that single attempt cleanly without #1 dots or trial rows.
+      await repeatView.rerender({
+        component: EvalDetails,
+        componentProps: {
+          selection: resolveEvalSelection(repeatRun, 'case:case-1:rep:rep-2'),
+          runColor: '#68a5d5',
+          loading: false,
+          focusedStep: {
+            runID: 'run-1',
+            caseID: 'case-1',
+            resultID: 'rep-2',
+            stepID: 'r2-s1',
+            nonce: 1,
+          },
+        },
+      })
+      expect(
+        stepsSection.querySelector('.eval-step-chart__y-gutter')
+      ).toBeNull()
+      expect(
+        stepsSection.querySelector('[data-step-bar="run-1:r2-s1"]')
+      ).toHaveClass('eval-step-scatter-dot')
+      expect(
+        stepsSection.querySelector('[data-step-bar="run-1:r1-s1"]')
+      ).toBeNull()
+      const singleStepCard = within(stepsSection).getByRole('group', {
+        name: 'step',
+      })
+      expect(singleStepCard.querySelectorAll('.eval-trial-row')).toHaveLength(0)
+      expect(within(singleStepCard).getByText('beta_tool')).toBeVisible()
+
       repeatView.unmount()
 
-      // Long step sequence: zero horizontal scroll container, active ChartClipPath, pinned Step X label, and vertical scroll pass-through.
-      const manySteps = Array.from({ length: 30 }, (_, idx) => ({
+      // Long 50-step trajectory plots 49 positive-token scatter dots (omitting unmetered step 2), integer X ticks, and never blocks vertical scroll.
+      const manySteps = Array.from({ length: 50 }, (_, idx) => ({
         ...baseStep,
         id: `long-${idx + 1}`,
         ordinal: idx,
@@ -2906,33 +3052,29 @@ describe('EvalDetails component', () => {
         selection: resolveEvalSelection(longRun, 'case:case-1'),
         loading: false,
       })
-      const longStepsSection = screen
-        .getByText('Steps')
-        .closest<HTMLElement>('[data-detail-section="steps"]')!
+      await fireEvent.click(screen.getByRole('tab', { name: /^Steps/ }))
+      const longStepsSection = document.querySelector<HTMLElement>(
+        '.eval-detail-tabbody--steps'
+      )!
       expect(
-        longStepsSection.querySelector('.histogram-chart-scroll')
+        longStepsSection.querySelector('.heatmap-scroll--active')
       ).toBeNull()
-      expect(within(longStepsSection).getByText('Step')).toBeVisible()
-      expect(longStepsSection.querySelector('clipPath')).not.toBeNull()
+      expect(
+        longStepsSection.querySelectorAll('circle.eval-step-scatter-dot')
+      ).toHaveLength(49)
+      expect(
+        longStepsSection.querySelector('[data-step-bar="run-1:long-2"]')
+      ).toBeNull()
 
-      // Full 30-step trajectory renders in one continuous line (connecting 29 positive steps across null step 2) with subtle single-series area tint.
-      const trajectoryLine = longStepsSection.querySelector(
-        'path.eval-step-line[data-step-series="run-1:res-1"]'
-      )
-      expect(trajectoryLine).not.toBeNull()
-      expect(trajectoryLine?.getAttribute('fill')).toBe('none')
-      const segments = trajectoryLine?.getAttribute('d')?.match(/[ML][^ML]+/g)
-      expect(segments).toHaveLength(29)
-      const areaTint = longStepsSection.querySelector('path.eval-step-area')
-      expect(areaTint).not.toBeNull()
-      expect(areaTint?.getAttribute('fill-opacity')).toBe('0.08')
       const longXTicks = [
         ...longStepsSection.querySelectorAll('.lc-axis-tick-label'),
       ].map(el => el.textContent?.trim())
       expect(longXTicks).toContain('1')
-      expect(longXTicks).toContain('30')
+      expect(longXTicks).toContain('50')
 
-      const plotEl = longStepsSection.querySelector('.eval-step-chart__plot')!
+      const plotEl = longStepsSection.querySelector(
+        '.eval-step-chart__plot-host'
+      )!
       const verticalWheel = new WheelEvent('wheel', {
         deltaY: 120,
         deltaX: 0,
@@ -2943,7 +3085,7 @@ describe('EvalDetails component', () => {
       expect(verticalWheel.defaultPrevented).toBe(false)
       longView.unmount()
 
-      // Empty step hover never shows an empty .chart-hover-card while non-empty step does.
+      // Hovering a step on the scatter plot shows .chart-hover-card with <dl class="eval-step-hover-list">, and leaving hides it.
       const twoStepWithEmptyRun: EvalRunDetail = {
         ...baseRun,
         cases: [
@@ -2988,14 +3130,25 @@ describe('EvalDetails component', () => {
         selection: resolveEvalSelection(twoStepWithEmptyRun, 'case:case-1'),
         loading: false,
       })
-      const tooltipContext = document.querySelector(
-        '.eval-step-chart .lc-tooltip-context'
-      ) as HTMLElement
-      await fireEvent.pointerMove(tooltipContext, { clientX: 80, clientY: 60 })
-      await waitFor(() => {
-        expect(document.querySelector('.chart-hover-card')).not.toBeNull()
+      await fireEvent.click(screen.getByRole('tab', { name: /^Steps/ }))
+      const hoverHost = document.querySelector<HTMLElement>(
+        '.eval-step-chart .eval-step-chart__plot-host'
+      )!
+      expect(hoverHost).not.toBeNull()
+      await fireEvent.pointerEnter(hoverHost, {
+        clientX: 124,
+        clientY: 24,
       })
-      await fireEvent.pointerMove(tooltipContext, { clientX: 290, clientY: 60 })
+      await waitFor(() => {
+        const hoverCard = document.querySelector('.chart-hover-card')
+        expect(hoverCard).not.toBeNull()
+        expect(
+          hoverCard?.querySelector('dl.eval-step-hover-list')
+        ).not.toBeNull()
+        expect(hoverCard).toHaveTextContent('Step 1 · gpt-5')
+        expect(hoverCard).toHaveTextContent('5,000 (4,000 in / 1,000 out)')
+      })
+      await fireEvent.pointerLeave(hoverHost)
       await waitFor(() => {
         expect(document.querySelector('.chart-hover-card')).toBeNull()
       })
@@ -3430,24 +3583,30 @@ describe('EvalDetails component', () => {
       selection: resolveEvalSelection(runWithFormattedSteps, 'case:case-1'),
       loading: false,
     })
+    await fireEvent.click(screen.getByRole('tab', { name: /^Steps/ }))
 
-    const stepsSection = screen
-      .getByText('Steps')
-      .closest('[data-detail-section="steps"]') as HTMLElement
-    const pager = within(stepsSection).getByRole('group', {
-      name: 'step navigation',
-    })
+    const stepsSection = document.querySelector<HTMLElement>(
+      '.eval-detail-tabbody--steps'
+    )!
+    expect(
+      within(stepsSection).queryByRole('group', { name: 'step navigation' })
+    ).toBeNull()
     const stepFields = within(stepsSection).getByRole('table', {
       name: 'Selected step fields',
     })
+    const stepGroup = within(stepFields).getByRole('group', { name: 'step' })
+    const keyboardSurface = within(stepsSection).getByRole('application', {
+      name: 'Step tokens scatter chart',
+    })
 
-    // First step is tool error st-tool-pre by default failure focus? Both st-tool-* have hasError: true from template step[1].
-    // Jump cleanly via First / Next to verify every step deterministically.
-    await fireEvent.click(
-      within(pager).getByRole('button', { name: 'First step' })
-    )
+    // First step fails on tool step 2 by default; jump cleanly via ChartKeyboardSurface to verify every step deterministically.
+    await fireEvent.focus(keyboardSurface)
+    await fireEvent.keyDown(keyboardSurface, { key: 'Home' })
+    await fireEvent.keyDown(keyboardSurface, { key: 'Enter' })
     await waitFor(() => {
-      expect(pager).toHaveTextContent('1 / 3 steps')
+      expect(stepGroup).toHaveTextContent('1 / 3')
+      expect(stepGroup).toHaveTextContent('model')
+      expect(stepGroup.textContent).not.toContain('gpt-5')
     })
 
     const modelOutGroup = within(stepFields).getByRole('group', {
@@ -3463,11 +3622,10 @@ describe('EvalDetails component', () => {
         .querySelector('.cm-editor')
     ).not.toBeNull()
 
-    await fireEvent.click(
-      within(pager).getByRole('button', { name: 'Next step' })
-    )
+    await fireEvent.keyDown(keyboardSurface, { key: 'ArrowRight' })
+    await fireEvent.keyDown(keyboardSurface, { key: 'Enter' })
     await waitFor(() => {
-      expect(pager).toHaveTextContent('2 / 3 steps')
+      expect(stepGroup).toHaveTextContent('2 / 3')
     })
     const toolOutGroup = within(stepFields).getByRole('group', {
       name: 'output',
@@ -3477,17 +3635,426 @@ describe('EvalDetails component', () => {
     expect(preBlock?.querySelector('code')?.textContent).toBe(cliTable)
     expect(toolOutGroup.querySelector('.markdown-text')).toBeNull()
 
-    await fireEvent.click(
-      within(pager).getByRole('button', { name: 'Next step' })
-    )
+    await fireEvent.keyDown(keyboardSurface, { key: 'ArrowRight' })
+    await fireEvent.keyDown(keyboardSurface, { key: 'Enter' })
     await waitFor(() => {
-      expect(pager).toHaveTextContent('3 / 3 steps')
+      expect(stepGroup).toHaveTextContent('3 / 3')
     })
     const jsonToolGroup = within(stepFields).getByRole('group', {
       name: 'output',
     })
     expect(jsonToolGroup.querySelector('pre.attribute-value__pre')).toBeNull()
     expect(foldedRanges(jsonEditorView(jsonToolGroup).state).size).toBe(1)
+
+    view.unmount()
+  })
+
+  it('renders Single-Run k > 1 differing step metrics as transparent Madoromi tables with dynamic cached and reasoning columns', async () => {
+    const baseRun = makeDetailRun()
+    const baseCase = baseRun.cases[0]!
+    const baseStep = baseCase.results[0]!.steps[0]!
+    const multiMetricRun: EvalRunDetail = {
+      ...baseRun,
+      cases: [
+        {
+          ...baseCase,
+          results: [
+            {
+              ...baseCase.results[0]!,
+              id: 'rep-1',
+              repeatIndex: 0,
+              hasError: true,
+              steps: [
+                {
+                  ...baseStep,
+                  id: 'r1-s1',
+                  ordinal: 0,
+                  duration: 1_200_000_000n,
+                  inputTokens: 400n,
+                  outputTokens: 100n,
+                  cacheTokens: 0n,
+                  reasoningTokens: 0n,
+                  totalTokens: 500n,
+                  cost: 0.012,
+                  hasError: true,
+                  errorMessage: 'retry',
+                },
+              ],
+            },
+            {
+              ...baseCase.results[0]!,
+              id: 'rep-2',
+              repeatIndex: 1,
+              hasError: false,
+              steps: [
+                {
+                  ...baseStep,
+                  id: 'r2-s1',
+                  ordinal: 0,
+                  duration: 2_500_000_000n,
+                  inputTokens: 900n,
+                  outputTokens: 300n,
+                  cacheTokens: 150n,
+                  reasoningTokens: 80n,
+                  totalTokens: 1_200n,
+                  cost: 0.031,
+                  hasError: false,
+                  errorMessage: null,
+                },
+              ],
+            },
+          ],
+        },
+      ],
+    }
+
+    const view = renderWithContexts(EvalDetails, {
+      selection: resolveEvalSelection(multiMetricRun, 'case:case-1'),
+      loading: false,
+    })
+    await fireEvent.click(screen.getByRole('tab', { name: /^Steps/ }))
+    const stepsSection = document.querySelector<HTMLElement>(
+      '.eval-detail-tabbody--steps'
+    )!
+
+    const tokensGroup = within(stepsSection).getByRole('group', {
+      name: 'tokens',
+    })
+    expect(tokensGroup).not.toHaveClass('item-state')
+    expect(tokensGroup.querySelector('table')).toBeNull()
+    const tokenRows = [
+      ...tokensGroup.querySelectorAll<HTMLElement>('.eval-single-metric-row'),
+    ].map(row => row.textContent?.replace(/\s+/g, ' ').trim())
+    expect(tokenRows).toEqual([
+      '#1 500 (400 in / 100 out)',
+      '#2 1,200 (900 in / 300 out / 150 cached / 80 reasoning)',
+    ])
+
+    const durationGroup = within(stepsSection).getByRole('group', {
+      name: 'duration',
+    })
+    expect(durationGroup).not.toHaveClass('item-state')
+    expect(durationGroup.querySelector('table')).toBeNull()
+    expect(within(durationGroup).getByText('1.200 s')).toBeVisible()
+    expect(within(durationGroup).getByText('2.500 s')).toBeVisible()
+
+    const costGroup = within(stepsSection).getByRole('group', { name: 'cost' })
+    expect(costGroup).not.toHaveClass('item-state')
+    expect(costGroup.querySelector('table')).toBeNull()
+    expect(within(costGroup).getByText('$0.0120')).toBeVisible()
+    expect(within(costGroup).getByText('$0.0310')).toBeVisible()
+
+    view.unmount()
+  })
+
+  it('hides redundant type labels on top-level input, output, target, and error_message while keeping them on metadata and extras', async () => {
+    const base = makeDetailRun()
+    const runWithStep = {
+      ...base,
+      cases: [
+        {
+          ...base.cases[0]!,
+          metadata: {
+            kind: 'map' as const,
+            value: [
+              { key: 'env', value: { kind: 'string' as const, value: 'prod' } },
+            ],
+          },
+          results: [
+            {
+              ...base.cases[0]!.results[0]!,
+              errorMessage: 'case boom',
+              hasError: true,
+              steps: [
+                {
+                  ...base.cases[0]!.results[0]!.steps[0]!,
+                  errorMessage: 'step boom',
+                  hasError: true,
+                  extras: {
+                    kind: 'string' as const,
+                    value: 'step-extra-val',
+                  },
+                },
+              ],
+            },
+          ],
+        },
+      ],
+    }
+
+    const view = renderWithContexts(EvalDetails, {
+      selection: {
+        kind: 'case',
+        run: runWithStep,
+        evalCase: runWithStep.cases[0]!,
+        caseIndex: 0,
+      },
+    })
+
+    const fieldsTable = screen.getByRole('table', { name: 'Test case fields' })
+    for (const key of ['error_message', 'input', 'output', 'target']) {
+      const row = fieldsTable.querySelector(`tr[data-field="${key}"]`)
+      expect(row).not.toBeNull()
+      expect(row?.querySelector('.detail-property__type')).toBeNull()
+    }
+
+    const metaTable = screen.getByRole('table', { name: 'Test case metadata' })
+    expect(
+      metaTable.querySelector('tr[data-field="env"] .detail-property__type')
+    ).toHaveTextContent('string')
+
+    await fireEvent.click(screen.getByRole('tab', { name: /Steps/ }))
+    const stepFields = await screen.findByRole('table', {
+      name: 'Selected step fields',
+    })
+    for (const key of ['error_message', 'input', 'output']) {
+      const row = stepFields.querySelector(`tr[data-field="${key}"]`)
+      expect(row).not.toBeNull()
+      expect(row?.querySelector('.detail-property__type')).toBeNull()
+    }
+    expect(
+      stepFields.querySelector('tr[data-field="extras"] .detail-property__type')
+    ).toHaveTextContent('string')
+
+    view.unmount()
+  })
+
+  it('drops status and error dots in EvalDetails while tinting failing badges, failing grader scores, and error_message text in error colour', async () => {
+    const base = makeDetailRun()
+    const failingRun: EvalRunDetail = {
+      ...base,
+      cases: [
+        {
+          ...base.cases[0]!,
+          hasError: false,
+          results: [
+            {
+              ...base.cases[0]!.results[0]!,
+              id: 'res-fail',
+              hasError: false,
+              errorMessage: null,
+              grades: [
+                {
+                  ...base.cases[0]!.results[0]!.grades[0]!,
+                  id: 'g-fail',
+                  name: 'reward',
+                  passed: false,
+                  score: 0,
+                },
+                {
+                  ...base.cases[0]!.results[0]!.grades[1]!,
+                  id: 'g-pass',
+                  name: 'evidence',
+                  passed: true,
+                  score: 1,
+                },
+              ],
+              steps: [
+                {
+                  ...base.cases[0]!.results[0]!.steps[0]!,
+                  id: 'st-fail',
+                  ordinal: 0,
+                  hasError: true,
+                  errorMessage: 'single-run step boom',
+                },
+              ],
+            },
+          ],
+        },
+      ],
+    }
+
+    const view = renderWithContexts(EvalDetails, {
+      selection: resolveEvalSelection(failingRun, 'case:case-1'),
+    })
+
+    // Detail header badge: no .eval-dot, failing badge tinted with text-error.
+    const metaEl = document.querySelector('.eval-details__meta')!
+    expect(metaEl.querySelector('.eval-dot')).toBeNull()
+    expect(metaEl.querySelector('.badge-count')).toHaveClass('text-error')
+
+    // Graders section: zero .eval-dot, failing score+verdict gets eval-grader-row__score--fail, passing does not.
+    const gradersSection = screen.getByRole('region', { name: 'Graders' })
+    expect(gradersSection.querySelectorAll('.eval-dot')).toHaveLength(0)
+    const graderScores = [
+      ...gradersSection.querySelectorAll<HTMLElement>(
+        '.eval-grader-row__score'
+      ),
+    ]
+    expect(graderScores).toHaveLength(2)
+    expect(graderScores[0]).toHaveClass('eval-grader-row__score--fail')
+    expect(graderScores[0]!.querySelector('.text-subtle')).toBeNull()
+    expect(graderScores[1]).not.toHaveClass('eval-grader-row__score--fail')
+    expect(graderScores[1]!.querySelector('.text-subtle')).toHaveTextContent(
+      '(Pass)'
+    )
+
+    // Single-run k=1 step error_message: no .detail-property__error-dot and value uses --color-error.
+    await fireEvent.click(screen.getByRole('tab', { name: /Steps/ }))
+    const stepFields = await screen.findByRole('table', {
+      name: 'Selected step fields',
+    })
+    const stepErrRow = stepFields.querySelector<HTMLElement>(
+      'tr[data-field="error_message"]'
+    )!
+    expect(stepErrRow.querySelector('.detail-property__error-dot')).toBeNull()
+    expect(
+      stepErrRow.style.getPropertyValue('--detail-property-value-color')
+    ).toBe('var(--color-error)')
+
+    view.unmount()
+
+    // Case error_message: no .detail-property__error-dot and value uses --color-error.
+    const erroredCaseRun: EvalRunDetail = {
+      ...base,
+      cases: [
+        {
+          ...base.cases[0]!,
+          hasError: true,
+          results: [
+            {
+              ...base.cases[0]!.results[0]!,
+              id: 'res-err',
+              hasError: true,
+              errorMessage: 'case failed loudly',
+            },
+          ],
+        },
+      ],
+    }
+    const erroredView = renderWithContexts(EvalDetails, {
+      selection: resolveEvalSelection(erroredCaseRun, 'case:case-1'),
+    })
+    const fieldsTable = screen.getByRole('table', { name: 'Test case fields' })
+    const errRow = fieldsTable.querySelector<HTMLElement>(
+      'tr[data-field="error_message"]'
+    )!
+    expect(errRow.querySelector('.detail-property__error-dot')).toBeNull()
+    expect(errRow.style.getPropertyValue('--detail-property-value-color')).toBe(
+      'var(--color-error)'
+    )
+    erroredView.unmount()
+
+    // Single-run k>1 step error_message keeps attempt gutter .eval-dot, drops .eval-trial-error-dot, and renders text-error.
+    const multiRepeatRun: EvalRunDetail = {
+      ...base,
+      cases: [
+        {
+          ...base.cases[0]!,
+          hasError: true,
+          results: [
+            {
+              ...base.cases[0]!.results[0]!,
+              id: 'rep-1',
+              repeatIndex: 0,
+              steps: [
+                {
+                  ...base.cases[0]!.results[0]!.steps[0]!,
+                  id: 'rep-1-s0',
+                  ordinal: 0,
+                  hasError: true,
+                  errorMessage: 'repeat #1 step failed',
+                },
+              ],
+            },
+            {
+              ...base.cases[0]!.results[0]!,
+              id: 'rep-2',
+              repeatIndex: 1,
+              steps: [
+                {
+                  ...base.cases[0]!.results[0]!.steps[0]!,
+                  id: 'rep-2-s0',
+                  ordinal: 0,
+                  hasError: false,
+                  errorMessage: null,
+                },
+              ],
+            },
+          ],
+        },
+      ],
+    }
+
+    const repeatView = renderWithContexts(EvalDetails, {
+      selection: resolveEvalSelection(multiRepeatRun, 'case:case-1'),
+    })
+    await fireEvent.click(screen.getByRole('tab', { name: /Steps/ }))
+    const repeatStepFields = await screen.findByRole('table', {
+      name: 'Selected step fields',
+    })
+    const repeatErrGroup = within(repeatStepFields).getByRole('group', {
+      name: 'error_message',
+    })
+    expect(repeatErrGroup.querySelector('.eval-trial-error-dot')).toBeNull()
+    expect(
+      repeatErrGroup.querySelector('.eval-trial-row__gutter .eval-dot')
+    ).not.toBeNull()
+    const repeatErrMsg =
+      repeatErrGroup.querySelector<HTMLElement>('.text-error')
+    expect(repeatErrMsg).not.toBeNull()
+    expect(repeatErrMsg).toHaveTextContent('repeat #1 step failed')
+    repeatView.unmount()
+  })
+
+  it('folds shared leading prompt boilerplate on Result input while copying the complete fullInput verbatim', async () => {
+    const sharedPreamble =
+      '<instructions>\nYou are an oncall site reliability engineer investigating production regressions.\nCheck service metrics, traces, and logs carefully before proposing a root cause.\n</instructions>\n\n'
+    const fullCase1Input = `${sharedPreamble}Investigate elevated 502 responses on checkout-api after deploy v42.`
+    const fullCase2Input = `${sharedPreamble}Investigate Redis connection pool timeouts in billing-worker.`
+
+    const base = makeDetailRun()
+    const runWithSharedPrompt: EvalRunDetail = {
+      ...base,
+      cases: [
+        {
+          ...base.cases[0]!,
+          id: 'case-1',
+          input: { kind: 'string', value: fullCase1Input },
+        },
+        {
+          ...base.cases[0]!,
+          id: 'case-2',
+          name: 'billing-worker-timeouts',
+          input: { kind: 'string', value: fullCase2Input },
+          inputPreview: fullCase2Input.slice(0, 260),
+        },
+      ],
+    }
+
+    const view = renderWithContexts(EvalDetails, {
+      selection: resolveEvalSelection(runWithSharedPrompt, 'case:case-1'),
+      loading: false,
+    })
+    const inputGroup = screen.getByRole('group', { name: 'input' })
+    const toggle = within(inputGroup).getByRole('button', {
+      name: 'Shared prompt context',
+    })
+    expect(toggle).toHaveAttribute('aria-expanded', 'false')
+    expect(
+      within(inputGroup).getByText(
+        'Investigate elevated 502 responses on checkout-api after deploy v42.'
+      )
+    ).toBeVisible()
+    expect(
+      within(inputGroup).queryByText(
+        /You are an oncall site reliability engineer/
+      )
+    ).toBeNull()
+
+    await fireEvent.click(toggle)
+    expect(toggle).toHaveAttribute('aria-expanded', 'true')
+    expect(
+      within(inputGroup).getByText(
+        /You are an oncall site reliability engineer/
+      )
+    ).toBeVisible()
+
+    // Copy button on input always copies the complete unsplit fullCase1Input string.
+    await fireEvent.click(
+      within(inputGroup).getByRole('button', { name: 'Copy input' })
+    )
+    expect(copyText).toHaveBeenCalledWith(fullCase1Input)
 
     view.unmount()
   })

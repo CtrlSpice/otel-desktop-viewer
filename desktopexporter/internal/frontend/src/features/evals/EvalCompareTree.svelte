@@ -1,16 +1,14 @@
 <script lang="ts">
-  import { tick, untrack } from 'svelte'
+  import { onDestroy, tick, untrack } from 'svelte'
   import { SvelteSet } from 'svelte/reactivity'
   import { HugeiconsIcon } from '@hugeicons/svelte'
   import {
     Cancel01Icon,
     FilterIcon,
     GitCompareIcon,
-    HelpCircleIcon,
     Tag01Icon,
-    UnfoldLessIcon,
-    UnfoldMoreIcon,
   } from '@hugeicons/core-free-icons'
+  import { QuestionMarkIcon } from '@/icons'
   import PaneHeader from '@/components/shared/Layout/WorkspaceHeader.svelte'
   import ErrorNavigationBadge from '@/components/shared/Cards/ErrorNavigationBadge.svelte'
   import FieldGroup from '@/components/shared/Detail/FieldGroup.svelte'
@@ -30,6 +28,9 @@
   import { themeSignal } from '@/state/theme.svelte'
   import type { EvalRunDetail, EvalStepErrorFacets } from '@/types/eval-types'
   import { evalRunDisplayName, formatCompareRunTitle } from './eval-format'
+  import OverviewCompareBasePicker, {
+    type OverviewCompareBaseOption,
+  } from './OverviewCompareBasePicker.svelte'
   import StepsBarcode from './StepsBarcode.svelte'
   import EvalStepIcon from './EvalStepIcon.svelte'
   import StepTraceLink from './StepTraceLink.svelte'
@@ -53,7 +54,7 @@
   import './eval-steps.css'
   import {
     computeTreeAriaPositions,
-    evalTreeRowDotColor,
+    evalColumnOverrideToken,
     resolveTreeRowKeyAction,
     resultStepCount,
     type EvalGraderCell,
@@ -68,19 +69,18 @@
     compareCaseRowID,
     compareCaseStatus,
     compareColumnOptionsForPicker,
+    compareRepeatRowID,
     compareRunRowID,
     compareStepRowID,
-    computeCompareFooterTotals,
     countCompareOutcomes,
     defaultEvalCompareTreeSort,
     defaultEvalRunColor,
-    expandableCompareCaseKeys,
-    expandableCompareStepKeys,
     filterEvalCompareRows,
     parseCompareRowID,
     sortEvalCompareTreeCases,
     type EvalCompareCaseEntry,
     type EvalCompareColumnDef,
+    type EvalCompareGraderTone,
     type EvalCompareOutcomeCategory,
     type EvalCompareSort,
     type EvalCompareTreeRow,
@@ -113,6 +113,10 @@
     runDisplayNames?: ReadonlyMap<string, string>
     targetRuns: readonly EvalRunDetail[]
     runColors: ReadonlyMap<string, string>
+    baseOptions?: readonly OverviewCompareBaseOption[]
+    onChangeBase?: (runID: string) => void
+    hoveredRunID?: string | null
+    onHoverRunChange?: (runID: string | null) => void
     selectedRowID?: string | null
     pendingTargets?: boolean
     hasActiveSearch?: boolean
@@ -121,6 +125,7 @@
     stepErrorFacetsError?: string | null
     disabledDefaultColumnIDs?: SvelteSet<string>
     enabledOptionalColumnIDs?: SvelteSet<string>
+    onColumnOverridesChange?: () => void
     onRetryStepErrorFacets?: () => void
     onRetryCompareRun?: (runID: string) => void
     onRemoveCompareRun?: (runID: string) => void
@@ -128,9 +133,9 @@
     onExpandAllSteps?: (
       pairs: readonly { readonly runID: string; readonly caseID: string }[]
     ) => void
-    onCollapseAllSteps?: () => void
     onSelectStepRange?: (jump: EvalStepJumpRequest) => void
     onFilterFocus?: (target: EvalFocusedStep | null) => void
+    onActivateDetailTab?: (tab: 'result' | 'steps') => void
     onStepErrorSelectionChange?: (selection: EvalStepErrorSelection) => void
     onExitCompare?: () => void
   }
@@ -141,6 +146,10 @@
     runDisplayNames,
     targetRuns,
     runColors,
+    baseOptions,
+    onChangeBase,
+    hoveredRunID = null,
+    onHoverRunChange,
     selectedRowID = $bindable<string | null>(null),
     pendingTargets = false,
     hasActiveSearch = false,
@@ -149,14 +158,15 @@
     stepErrorFacetsError = null,
     disabledDefaultColumnIDs: providedDisabledDefaultColumnIDs,
     enabledOptionalColumnIDs: providedEnabledOptionalColumnIDs,
+    onColumnOverridesChange,
     onRetryStepErrorFacets,
     onRetryCompareRun,
     onRemoveCompareRun,
     onRequestCaseSteps,
     onExpandAllSteps,
-    onCollapseAllSteps,
     onSelectStepRange,
     onFilterFocus,
+    onActivateDetailTab,
     onStepErrorSelectionChange,
     onExitCompare,
   }: Props = $props()
@@ -224,22 +234,54 @@
     providedEnabledOptionalColumnIDs ?? localEnabledOptionalColumnIDs
   )
 
+  let resolvedBaseOptions = $derived.by(
+    (): readonly OverviewCompareBaseOption[] => {
+      if (baseOptions && baseOptions.length >= 2) {
+        return baseOptions
+      }
+      const runs = [baseRun, ...targetRuns]
+      if (runs.length < 2) return []
+      return runs.map((run, index) => ({
+        id: run.id,
+        label:
+          (index === 0 ? baseDisplayName : undefined) ??
+          runDisplayNames?.get(run.id) ??
+          evalRunDisplayName(run),
+        color:
+          runColors.get(run.id) ??
+          defaultEvalRunColor(run.id, themeSignal.value, run.model),
+      }))
+    }
+  )
+
+  let showBasePicker = $derived(
+    Boolean(onChangeBase && resolvedBaseOptions.length >= 2)
+  )
+
+  let baseRunColor = $derived(
+    runColors.get(baseRun.id) ??
+      defaultEvalRunColor(baseRun.id, themeSignal.value, baseRun.model)
+  )
+
   let model = $derived(buildEvalComparison(baseRun, targetRuns))
   let catalog = $derived(buildEvalCompareColumnCatalog(model))
   let pickerOptions = $derived(compareColumnOptionsForPicker(catalog))
 
   function isDefaultColumn(col: EvalCompareColumnDef): boolean {
     if (col.kind === 'steps') return true
-    if (col.kind === 'passPowK' || col.kind === 'passAt1') return true
+    if (col.kind === 'passPowK') return true
     if (col.kind === 'grader') return col.key === model.primaryGraderName
     return false
   }
 
   let activeColumnIDs = $derived(
     catalog.flatMap(col => {
+      const token = evalColumnOverrideToken(col, model.primaryGraderName)
       const enabled = isDefaultColumn(col)
-        ? !disabledDefaultColumnIDs.has(col.id)
-        : enabledOptionalColumnIDs.has(col.id)
+        ? !disabledDefaultColumnIDs.has(token) &&
+          !disabledDefaultColumnIDs.has(col.id)
+        : enabledOptionalColumnIDs.has(token) ||
+          enabledOptionalColumnIDs.has(col.id)
       return enabled ? [col.id] : []
     })
   )
@@ -390,14 +432,6 @@
     })),
   ])
 
-  let expandableCaseKeys = $derived(
-    expandableCompareCaseKeys(model, sortedVisibleCases)
-  )
-  let expandableStepKeys = $derived(
-    expandableCompareStepKeys(model, sortedVisibleCases)
-  )
-  let totals = $derived(computeCompareFooterTotals(model, sortedVisibleCases))
-
   let regressedCaseIDs = $derived(
     sortedVisibleCases.flatMap(r =>
       compareCaseStatus(r, model) === 'regressed' ? [r.caseID] : []
@@ -467,7 +501,16 @@
           const snap = entryHydrationSnapshot(entry)
           nextSnapshots.set(snapKey, snap)
           const runKey = compareRunRowID(compareRow.caseID, run.id)
-          if (!expandedStepRunKeys.has(runKey) || snap.hydrated) continue
+          const anyRepeatExpanded = entry.evalCase.results.some(res =>
+            expandedStepRunKeys.has(
+              compareRepeatRowID(compareRow.caseID, run.id, res.id)
+            )
+          )
+          if (
+            (!expandedStepRunKeys.has(runKey) && !anyRepeatExpanded) ||
+            snap.hydrated
+          )
+            continue
           const prev = lastCompareSnapshots.get(snapKey)
           if (!prev || prev.sig !== snap.sig || prev.hydrated) {
             pairs.push({ runID: run.id, caseID: entry.evalCase.id })
@@ -523,7 +566,16 @@
     }
     const fallbackRow =
       (parsed
-        ? ((parsed.kind === 'step' && parsed.runID
+        ? ((parsed.kind === 'step' && parsed.runID && parsed.resultID
+            ? rows.find(
+                r =>
+                  r.kind === 'repeat' &&
+                  r.caseID === parsed.caseID &&
+                  r.runID === parsed.runID &&
+                  r.resultID === parsed.resultID
+              )
+            : undefined) ??
+          ((parsed.kind === 'step' || parsed.kind === 'repeat') && parsed.runID
             ? rows.find(
                 r =>
                   r.kind === 'run' &&
@@ -569,15 +621,21 @@
     const addedID = nextIDs.find(id => !previousActive.has(id))
     const chosen = new Set(nextIDs)
     for (const col of catalog) {
+      const token = evalColumnOverrideToken(col, model.primaryGraderName)
       if (!isDefaultColumn(col)) {
-        if (chosen.has(col.id)) enabledOptionalColumnIDs.add(col.id)
-        else enabledOptionalColumnIDs.delete(col.id)
+        if (chosen.has(col.id)) enabledOptionalColumnIDs.add(token)
+        else {
+          enabledOptionalColumnIDs.delete(token)
+          enabledOptionalColumnIDs.delete(col.id)
+        }
       } else if (chosen.has(col.id)) {
+        disabledDefaultColumnIDs.delete(token)
         disabledDefaultColumnIDs.delete(col.id)
       } else {
-        disabledDefaultColumnIDs.add(col.id)
+        disabledDefaultColumnIDs.add(token)
       }
     }
+    onColumnOverridesChange?.()
     if (addedID) {
       void tick().then(() => {
         const scrollEl = hostEl?.querySelector<HTMLElement>(
@@ -619,7 +677,7 @@
       else collapsedStepKeys.add(key)
       return
     }
-    if (row.kind === 'run') {
+    if (row.kind === 'run' || row.kind === 'repeat') {
       if (expandedStepRunKeys.has(key)) {
         expandedStepRunKeys.delete(key)
       } else {
@@ -636,19 +694,24 @@
     }
   }
 
-  function collapseAll() {
-    collapsedCaseKeys.clear()
-    expandedStepRunKeys.clear()
-    collapsedStepKeys.clear()
-    for (const key of expandableCaseKeys) {
-      collapsedCaseKeys.add(key)
+  let pointerHoveredRunID = $state<string | null>(null)
+
+  function setPointerHoveredRunID(next: string | null) {
+    const prev = pointerHoveredRunID
+    if (prev === next) return
+    pointerHoveredRunID = next
+    if (next !== null) {
+      onHoverRunChange?.(next)
+    } else if (prev !== null) {
+      onHoverRunChange?.(null)
     }
-    onCollapseAllSteps?.()
   }
 
-  function expandAll() {
-    collapsedCaseKeys.clear()
-  }
+  onDestroy(() => {
+    if (pointerHoveredRunID !== null && hoveredRunID === pointerHoveredRunID) {
+      onHoverRunChange?.(null)
+    }
+  })
 
   function syncCompareFilterSelection() {
     const nextSelection: EvalStepErrorSelection = {
@@ -770,7 +833,9 @@
     selectedRowID = targetRow.id
     if (
       stepErrorActive &&
-      (targetRow.kind === 'case' || targetRow.kind === 'run')
+      (targetRow.kind === 'case' ||
+        targetRow.kind === 'run' ||
+        targetRow.kind === 'repeat')
     ) {
       const compareRow = sortedVisibleCases.find(
         r => r.caseID === targetRow.caseID
@@ -779,11 +844,17 @@
         const focus = focusForCompareRow(
           compareRow,
           stepErrorSelection,
-          targetRow.kind === 'run' ? (targetRow.runID ?? null) : null
+          targetRow.kind === 'run' || targetRow.kind === 'repeat'
+            ? (targetRow.runID ?? null)
+            : null
         )
-        if (focus) onFilterFocus?.(focus)
+        if (focus) {
+          onFilterFocus?.(focus)
+          return
+        }
       }
     }
+    onActivateDetailTab?.(targetRow.kind === 'step' ? 'steps' : 'result')
   }
 
   function handleRowKeydown(event: KeyboardEvent, row: EvalCompareTreeRow) {
@@ -814,8 +885,16 @@
       const compareRow = sortedVisibleCases.find(r => r.caseID === caseID)
       if (compareRow) {
         const focus = focusForCompareRow(compareRow, stepErrorSelection)
-        if (focus) onFilterFocus?.(focus)
+        if (focus) {
+          onFilterFocus?.(focus)
+        } else {
+          onActivateDetailTab?.('result')
+        }
+      } else {
+        onActivateDetailTab?.('result')
       }
+    } else {
+      onActivateDetailTab?.('result')
     }
     await tick()
     const tr = hostEl?.querySelector<HTMLElement>(
@@ -852,7 +931,14 @@
         : undefined
     if (!res) return null
     const currentRow = rows.find(r => r.id === selectedRowID)
-    if (currentRow?.kind === 'run') return null
+    if (currentRow?.kind === 'run' || currentRow?.kind === 'repeat') return null
+    if (
+      currentRow?.runID &&
+      currentRow.runID !== model.baseRun.id &&
+      target.runID !== currentRow.runID
+    ) {
+      return null
+    }
     const exactID = compareStepRowID(
       targetCaseID,
       target.runID,
@@ -908,18 +994,62 @@
     }
   }
 
+  function isColumnCellEmpty(
+    row: EvalCompareTreeRow,
+    col: EvalCompareColumnDef
+  ): boolean {
+    if (col.kind === 'grader') {
+      const cell = row.graderCells.get(col.id)
+      return !cell || (!cell.valueText && !cell.qualifier)
+    }
+    if (col.kind === 'passPowK') {
+      return !row.passPowKCell.valueText && !row.passPowKCell.qualifier
+    }
+    if (col.kind === 'passAt1') {
+      return !row.passAt1Cell.valueText && !row.passAt1Cell.qualifier
+    }
+    if (col.kind === 'steps') {
+      return !row.stepsBar && !row.stepsCell.text
+    }
+    const cell = cellForColumn(row, col)
+    return !cell || !cell.text
+  }
+
+  function countLeadingEmptyColumns(
+    row: EvalCompareTreeRow,
+    columns: readonly EvalCompareColumnDef[]
+  ): number {
+    let count = 0
+    for (const col of columns) {
+      if (!isColumnCellEmpty(row, col)) break
+      count++
+    }
+    return count
+  }
+
   function toggleLabelForRow(row: EvalCompareTreeRow): string | undefined {
     if (!row.toggleKey) return undefined
     const action = row.subtreeCollapsed ? 'Expand' : 'Collapse'
     const count = row.tree.childrenCount
+    const entry = row.runID
+      ? model.rows
+          .find(r => r.caseID === row.caseID)
+          ?.entriesByRunID.get(row.runID)
+      : undefined
+    const isMultiAttemptRun =
+      row.kind === 'run' && (entry?.evalCase.results.length ?? 0) > 1
     const childNoun =
       row.kind === 'case'
         ? count === 1
           ? 'run'
           : 'runs'
-        : count === 1
-          ? 'step'
-          : 'steps'
+        : isMultiAttemptRun
+          ? count === 1
+            ? 'attempt'
+            : 'attempts'
+          : count === 1
+            ? 'step'
+            : 'steps'
     return `${action} ${row.label}, ${count} ${childNoun}`
   }
 </script>
@@ -927,13 +1057,16 @@
 {#snippet renderGraderContent(
   cell: EvalGraderCell | undefined,
   isChild: boolean,
-  isFail: boolean = false
+  tone: EvalCompareGraderTone = 'default'
 )}
   {#if cell && (cell.valueText || cell.qualifier)}
+    {@const isFail = tone === 'fail'}
+    {@const isImproved = tone === 'improved'}
     <span
       class="eval-grader-cell"
-      class:eval-grader-cell--child={isChild && !isFail}
+      class:eval-grader-cell--child={isChild && !isFail && !isImproved}
       class:eval-grader-cell--fail={isFail}
+      class:eval-grader-cell--improved={isImproved}
     >
       {cell.valueText}{#if cell.qualifier}<span class="eval-grader-cell__qual">
           {cell.valueText ? ` ${cell.qualifier}` : cell.qualifier}
@@ -943,22 +1076,15 @@
 {/snippet}
 
 <div bind:this={hostEl} class="eval-compare-tree">
-  <PaneHeader
-    pill
-    mode="title"
-    title={baseRun.dataset.trim() || 'Compare'}
-    ariaLabel="Evaluation comparison"
-  >
-    {#snippet leading()}
-      <HugeiconsIcon
-        icon={GitCompareIcon}
-        size={16}
-        strokeWidth={1.5}
-        aria-hidden="true"
-      />
-    {/snippet}
-
-    {#snippet titleAction()}
+  {#snippet compareTitleActions()}
+    <div class="eval-compare-tree__title-actions">
+      {#if showBasePicker && onChangeBase}
+        <OverviewCompareBasePicker
+          baseRunID={baseRun.id}
+          options={resolvedBaseOptions}
+          onSelectBase={onChangeBase}
+        />
+      {/if}
       {#if onExitCompare}
         {@const totalRunCount = 1 + targetRuns.length}
         {@const runCountLabel =
@@ -979,6 +1105,51 @@
           />
         </button>
       {/if}
+      {#if targetRuns.length > 0}
+        <span
+          class="badge-count shrink-0 tabular-nums"
+          aria-label={`${sortedVisibleCases.length} test cases`}
+        >
+          [{sortedVisibleCases.length}]
+        </span>
+      {/if}
+    </div>
+  {/snippet}
+
+  {#snippet compareCaseCountBadge()}
+    {#if targetRuns.length > 0 && !(showBasePicker || onExitCompare)}
+      <span
+        class="badge-count tabular-nums"
+        aria-label={`${sortedVisibleCases.length} test cases`}
+      >
+        [{sortedVisibleCases.length}]
+      </span>
+    {/if}
+  {/snippet}
+
+  <PaneHeader
+    pill
+    mode="title"
+    title={showBasePicker
+      ? ''
+      : onChangeBase
+        ? (baseDisplayName ?? evalRunDisplayName(baseRun))
+        : baseRun.dataset.trim() || 'Compare'}
+    ariaLabel="Evaluation comparison"
+    badge={targetRuns.length > 0 && !(showBasePicker || onExitCompare)
+      ? compareCaseCountBadge
+      : undefined}
+    titleAction={showBasePicker || onExitCompare
+      ? compareTitleActions
+      : undefined}
+  >
+    {#snippet leading()}
+      <HugeiconsIcon
+        icon={GitCompareIcon}
+        size={16}
+        strokeWidth={1.5}
+        aria-hidden="true"
+      />
     {/snippet}
 
     {#snippet metaCenter()}
@@ -1249,45 +1420,6 @@
             {/if}
           {/if}
         </FilterPopover>
-        <div
-          class="header-icon-controls"
-          role="group"
-          aria-label="Tree disclosure"
-        >
-          <button
-            type="button"
-            class="btn btn-xs chart-header-control tooltip tooltip-left"
-            onclick={collapseAll}
-            disabled={expandableCaseKeys.length === 0 &&
-              expandableStepKeys.length === 0}
-            aria-label="Collapse all"
-            data-tip="Collapse all"
-          >
-            <HugeiconsIcon
-              icon={UnfoldLessIcon}
-              size="1em"
-              strokeWidth={1.5}
-              class="h-4 w-4"
-              aria-hidden="true"
-            />
-          </button>
-          <button
-            type="button"
-            class="btn btn-xs chart-header-control tooltip tooltip-left"
-            onclick={expandAll}
-            disabled={expandableCaseKeys.length === 0}
-            aria-label="Expand all cases"
-            data-tip="Expand all cases"
-          >
-            <HugeiconsIcon
-              icon={UnfoldMoreIcon}
-              size="1em"
-              strokeWidth={1.5}
-              class="h-4 w-4"
-              aria-hidden="true"
-            />
-          </button>
-        </div>
         <TableColumnsPicker
           label="Tree columns"
           options={pickerOptions}
@@ -1350,7 +1482,7 @@
   {:else}
     <ResizableTable
       columns={resizableColumns}
-      storageKey="eval-compare-tree:widths:v12"
+      storageKey="eval-compare-tree:widths:v13"
       caption="Evaluation run comparison"
       pinnedCount={1}
       fillColumn="case"
@@ -1416,10 +1548,8 @@
                     aria-label={`Explain ${col.label}`}
                     use:floatingTooltip={col.helpText}
                   >
-                    <HugeiconsIcon
-                      icon={HelpCircleIcon}
-                      size={12}
-                      strokeWidth={1.6}
+                    <QuestionMarkIcon
+                      class="size-3.5 shrink-0"
                       aria-hidden="true"
                     />
                   </button>
@@ -1448,21 +1578,28 @@
       {#snippet children(layout)}
         {#each rows as row, rowIdx (row.id)}
           {@const ariaMeta = rowAriaMeta[rowIdx]}
-          {@const isFailedRow = row.dot === 'fail' || row.hasError}
-          {@const dotColor =
-            row.kind === 'case'
-              ? isFailedRow
-                ? 'var(--color-error)'
-                : row.dot === 'pass'
-                  ? 'var(--eval-pass-color)'
-                  : 'var(--color-muted)'
-              : evalTreeRowDotColor(row)}
           {@const stepRunColor =
             (row.runID ? runColors.get(row.runID) : undefined) ??
             (row.kind === 'run' ? row.customDotColor : undefined) ??
             (row.runID
-              ? defaultEvalRunColor(row.runID, themeSignal.value)
-              : 'var(--color-primary)')}
+              ? defaultEvalRunColor(
+                  row.runID,
+                  themeSignal.value,
+                  row.runID === baseRun.id
+                    ? baseRun.model
+                    : targetRuns.find(t => t.id === row.runID)?.model
+                )
+              : baseRunColor)}
+          {@const rowColor = row.kind === 'case' ? baseRunColor : stepRunColor}
+          {@const rawLeadingEmpty = countLeadingEmptyColumns(
+            row,
+            activeColumns
+          )}
+          {@const spanAllColumns = rawLeadingEmpty === activeColumns.length}
+          {@const leadingEmpty =
+            spanAllColumns || layout.pinned.case === undefined
+              ? rawLeadingEmpty
+              : 0}
           <tr
             class="table-row item-state"
             class:table-row--selected={selectedRowID === row.id}
@@ -1472,6 +1609,12 @@
             aria-selected={selectedRowID === row.id}
             aria-expanded={row.toggleKey ? !row.subtreeCollapsed : undefined}
             data-eval-compare-row-id={row.id}
+            data-hovered={row.kind === 'run' &&
+            row.runID !== null &&
+            hoveredRunID === row.runID &&
+            selectedRowID !== row.id
+              ? 'true'
+              : undefined}
             data-selectable-row
             use:floatingTooltip={row.tooltip}
             use:selectableTableRow={{
@@ -1481,12 +1624,28 @@
                 selectCompareRow(row)
               },
             }}
+            onpointerenter={() => {
+              if (row.runID !== null) {
+                setPointerHoveredRunID(row.runID)
+              } else if (pointerHoveredRunID !== null) {
+                setPointerHoveredRunID(null)
+              }
+            }}
+            onpointerleave={() => {
+              if (row.runID !== null && pointerHoveredRunID === row.runID) {
+                setPointerHoveredRunID(null)
+              }
+            }}
             onkeydown={event => handleRowKeydown(event, row)}
           >
             <td
+              colspan={leadingEmpty > 0 ? 1 + leadingEmpty : undefined}
               class="table-cell eval-compare-tree__tree-cell"
-              class:table-cell--pinned={layout.pinned.case !== undefined}
-              style:left="{layout.pinned.case}px"
+              class:table-cell--pinned={!spanAllColumns &&
+                layout.pinned.case !== undefined}
+              style:left={!spanAllColumns && layout.pinned.case !== undefined
+                ? `${layout.pinned.case}px`
+                : undefined}
             >
               <TreeRowIdentity
                 name={row.kind === 'run'
@@ -1494,7 +1653,7 @@
                   : row.label}
                 depth={row.depth}
                 tree={row.tree}
-                color={row.kind === 'run' ? stepRunColor : dotColor}
+                color={rowColor}
                 subtreeCollapsed={row.subtreeCollapsed}
                 toggleLabel={toggleLabelForRow(row)}
                 onToggle={row.toggleKey ? () => toggleNode(row) : undefined}
@@ -1503,6 +1662,7 @@
                 <span class="flex min-w-0 flex-1 items-center overflow-hidden">
                   <span
                     class="min-w-0 truncate"
+                    class:eval-compare-tree__case-label={row.kind === 'case'}
                     class:eval-compare-tree__run-label={row.kind === 'run'}
                     class:text-base-content={row.depth === 0}
                     class:eval-compare-tree__child-label={row.depth > 0}
@@ -1515,7 +1675,7 @@
                         kind={row.stepKind}
                         hasError={row.hasError}
                         color="var(--color-muted)"
-                        tintOnError={false}
+                        tintOnError={true}
                       />
                     </span>
                   {/if}
@@ -1566,19 +1726,27 @@
               </TreeRowIdentity>
             </td>
 
-            {#each activeColumns as col (col.id)}
+            {#each activeColumns.slice(leadingEmpty) as col (col.id)}
               {#if col.kind === 'grader'}
                 {@const graderCell = row.graderCells.get(col.id)}
                 {@const isImprovedCaseCell =
                   graderCell !== undefined &&
                   'status' in graderCell &&
                   graderCell.status === 'improved'}
+                {@const graderTone =
+                  row.graderTones?.get(col.id) ??
+                  (isImprovedCaseCell
+                    ? 'improved'
+                    : (graderCell?.dot === 'fail' && !isImprovedCaseCell) ||
+                        ((row.kind === 'run' || row.kind === 'repeat') &&
+                          row.hasError)
+                      ? 'fail'
+                      : 'default')}
                 <td class="table-cell truncate text-right tabular-nums">
                   {@render renderGraderContent(
                     graderCell,
                     row.depth > 0,
-                    (graderCell?.dot === 'fail' && !isImprovedCaseCell) ||
-                      (row.kind === 'run' && row.hasError)
+                    graderTone
                   )}
                 </td>
               {:else if col.kind === 'passPowK'}
@@ -1586,7 +1754,7 @@
                   {@render renderGraderContent(
                     row.passPowKCell,
                     row.depth > 0,
-                    false
+                    row.passPowKCell?.dot === 'fail' ? 'fail' : 'default'
                   )}
                 </td>
               {:else if col.kind === 'passAt1'}
@@ -1594,13 +1762,21 @@
                   {@render renderGraderContent(
                     row.passAt1Cell,
                     row.depth > 0,
-                    false
+                    row.passAt1Cell?.dot === 'fail' ? 'fail' : 'default'
                   )}
                 </td>
               {:else if col.kind === 'steps'}
-                <td class="table-cell text-left tabular-nums">
+                <td class="table-cell text-right tabular-nums">
                   {#if row.stepsBar}
                     {@const bar = row.stepsBar}
+                    {@const barcodeRunLabel =
+                      runDisplayNames?.get(bar.runID) ??
+                      (bar.runID === baseRun.id
+                        ? evalRunDisplayName(baseRun)
+                        : (() => {
+                            const t = targetRuns.find(r => r.id === bar.runID)
+                            return t ? evalRunDisplayName(t) : bar.runID
+                          })())}
                     <StepsBarcode
                       variant="left"
                       stepCount={bar.stepCount}
@@ -1615,10 +1791,23 @@
                         : null}
                       runColor={runColors.get(bar.runID) ??
                         row.customDotColor ??
-                        defaultEvalRunColor(bar.runID, themeSignal.value)}
-                      groupLabel={`Steps for ${row.label}`}
+                        defaultEvalRunColor(
+                          bar.runID,
+                          themeSignal.value,
+                          bar.runID === baseRun.id
+                            ? baseRun.model
+                            : targetRuns.find(t => t.id === bar.runID)?.model
+                        )}
+                      groupLabel={row.kind === 'repeat'
+                        ? `Steps for ${barcodeRunLabel} ${row.label}`
+                        : `Steps for ${row.label}`}
                       onSelectSlot={slot => {
-                        selectedRowID = compareCaseRowID(bar.caseID)
+                        selectedRowID =
+                          row.kind === 'repeat'
+                            ? row.id
+                            : row.kind === 'run'
+                              ? compareRunRowID(bar.caseID, bar.runID)
+                              : compareCaseRowID(bar.caseID)
                         if (
                           bar.steps.length < bar.stepCount &&
                           bar.stepCount > 0
@@ -1636,20 +1825,29 @@
                       }}
                     />
                   {:else if row.stepsCell.text}
-                    <span class="eval-cell--subtle">{row.stepsCell.text}</span>
+                    <span
+                      class={row.stepsCell.hasError
+                        ? 'text-error'
+                        : 'eval-cell--subtle'}
+                    >
+                      {row.stepsCell.text}
+                    </span>
                   {/if}
                 </td>
               {:else}
                 {@const cell = cellForColumn(row, col)}
+                {@const isToolErrorCell =
+                  col.kind === 'tools' && Boolean(cell?.hasError)}
                 <td
                   class="table-cell truncate"
                   class:text-right={col.numeric}
                   class:tabular-nums={col.numeric}
-                  class:eval-cell--subtle={(row.depth > 0 && col.numeric) ||
-                    Boolean(cell?.subtle)}
+                  class:text-error={isToolErrorCell}
+                  class:eval-cell--subtle={!isToolErrorCell &&
+                    ((row.depth > 0 && col.numeric) || Boolean(cell?.subtle))}
                 >
                   {#if cell && cell.text}
-                    {#if cell.hasError}
+                    {#if cell.hasError && col.kind !== 'tools'}
                       <span
                         class="inline-flex items-center justify-end gap-1.5"
                       >
@@ -1682,81 +1880,6 @@
           </tr>
         {/each}
       {/snippet}
-
-      {#snippet footer(layout)}
-        <tr
-          class="eval-compare-tree__totals"
-          aria-label="Totals for shown test cases"
-        >
-          <th
-            scope="row"
-            class="table-cell eval-compare-tree__first-head text-left font-normal text-base-content"
-            class:table-cell--pinned={layout.pinned.case !== undefined}
-            style:left="{layout.pinned.case}px"
-          >
-            Total
-            <span class="ml-1 tabular-nums text-subtle">
-              [{totals.caseCount}]
-            </span>
-          </th>
-          {#each activeColumns as col (col.id)}
-            {#if col.kind === 'grader'}
-              <td class="table-cell truncate text-right tabular-nums">
-                {@render renderGraderContent(
-                  totals.graderCells.get(col.id),
-                  false
-                )}
-              </td>
-            {:else if col.kind === 'passPowK'}
-              <td
-                class="table-cell truncate text-right tabular-nums"
-                title={totals.passPowKText || undefined}
-              >
-                {totals.passPowKText}
-              </td>
-            {:else if col.kind === 'passAt1'}
-              <td
-                class="table-cell truncate text-right tabular-nums"
-                title={totals.passAt1Text || undefined}
-              >
-                {totals.passAt1Text}
-              </td>
-            {:else if col.kind === 'steps'}
-              <td class="table-cell"></td>
-            {:else if col.kind === 'duration'}
-              <td
-                class="table-cell truncate text-right tabular-nums"
-                title={totals.durationText || undefined}
-              >
-                {totals.durationText}
-              </td>
-            {:else if col.kind === 'tools'}
-              <td
-                class="table-cell truncate text-right tabular-nums"
-                title={totals.toolsText || undefined}
-              >
-                {totals.toolsText}
-              </td>
-            {:else if col.kind === 'tokens'}
-              <td
-                class="table-cell truncate text-right tabular-nums"
-                title={totals.tokensText || undefined}
-              >
-                {totals.tokensText}
-              </td>
-            {:else if col.kind === 'cost'}
-              <td
-                class="table-cell truncate text-right tabular-nums"
-                title={totals.costText || undefined}
-              >
-                {totals.costText}
-              </td>
-            {:else}
-              <td class="table-cell"></td>
-            {/if}
-          {/each}
-        </tr>
-      {/snippet}
     </ResizableTable>
   {/if}
 </div>
@@ -1766,6 +1889,15 @@
 
   .eval-compare-tree {
     @apply flex h-full min-h-0 min-w-0 flex-1 flex-col overflow-hidden bg-base-100;
+  }
+
+  .eval-compare-tree :global(.pane-header__top > .pane-header__title-action) {
+    min-width: 0;
+    flex: 0 1 auto;
+  }
+
+  .eval-compare-tree__title-actions {
+    @apply flex min-w-0 max-w-full items-center gap-1.5;
   }
 
   .eval-compare-tree__exit-pill {
@@ -1830,34 +1962,24 @@
     );
   }
 
-  .eval-compare-tree :global(.resizable-table__table tfoot) {
-    position: sticky;
-    bottom: 0;
-    z-index: 5;
-    background-color: var(--color-base-100);
-  }
-
-  .eval-compare-tree :global(.resizable-table__table tfoot :is(th, td)) {
-    font-weight: 400;
-  }
-
-  .eval-compare-tree__totals {
-    height: var(--table-row-h);
-  }
-
   .eval-compare-tree__child-label {
     color: var(--color-subtle);
   }
 
+  .eval-compare-tree__case-label {
+    flex: 0 1 auto;
+    min-width: 0;
+  }
+
   .eval-compare-tree__run-label {
     flex: 0 1 auto;
-    min-width: min(6.5rem, 50%);
+    min-width: 0;
   }
 
   .eval-compare-tree__model {
     @apply min-w-0 truncate;
-    flex: 0 2 auto;
-    min-width: min(5rem, 45%);
+    flex: 0 100 auto;
+    min-width: 0;
     color: var(--color-subtle);
   }
 
@@ -1881,6 +2003,11 @@
     color: var(--color-error);
   }
 
+  .eval-grader-cell--improved,
+  .eval-grader-cell--improved .eval-grader-cell__qual {
+    color: var(--color-success);
+  }
+
   .eval-qualifier--error {
     color: var(--color-error);
   }
@@ -1899,7 +2026,9 @@
   }
 
   .eval-tree-local-tags {
-    @apply ml-2 inline-flex min-w-0 max-w-44 shrink items-center gap-1 font-normal;
+    @apply ml-2 inline-flex max-w-44 items-center gap-1 font-normal;
+    flex: 0 100 auto;
+    min-width: 0;
     font-size: var(--text-sm);
     color: var(--color-subtle);
   }

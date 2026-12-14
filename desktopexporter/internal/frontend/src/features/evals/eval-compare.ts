@@ -10,6 +10,7 @@ import type { TableColumnOption } from '@/components/shared/Tables/TableColumnsP
 import { tableValuePreview } from '@/components/shared/Tables/table-value-preview'
 import { getSeriesPalette, getTheme } from '@/themes'
 import { GRAPH_SWATCHES } from '@/themes/graph-inks'
+import graphPalette from '@/themes/graph-palette.json' with { type: 'json' }
 import { AUTOMATIC_COLOR_SLOTS } from '@/themes/service-ink-slots'
 import { colorIdentityHash } from '@/utils/colours/color-slots'
 import { formatDuration } from '@/utils/time'
@@ -53,10 +54,13 @@ import {
   caseOutcomeDot,
   computeCaseGraderCell,
   computeEvalRunFooterTotals,
+  computeResultGraderCell,
+  computeResultGraderCellWithDot,
   decodeEvalKeySegment,
   extractCaseMetadataMap,
   graderHasPassRule,
   isFiniteEvalNumber,
+  resultOutcomeDot,
   resultStepCount,
   sumCaseCost,
   sumCaseDuration,
@@ -83,26 +87,64 @@ export const EVAL_COLOR_SCOPE = 'evals'
 const MIN_CONTRAST_RATIO = 2.95
 const MIN_HUE_SEPARATION = 55
 
-const NON_ERROR_RUN_PALETTE_DARK = [
-  '#68a5d5',
-  '#caace5',
-  '#edb667',
-  '#83a3ff',
-  '#d4be5c',
-] as const
+const HEATMAP_ANCHOR_INKS = new Set<string>(
+  graphPalette.heatmap.anchors.map(anchor => anchor.ink)
+)
 
-const NON_ERROR_RUN_PALETTE_LIGHT = [
-  '#1e5d88',
-  '#694d80',
-  '#9e6500',
-  '#3652b3',
-  '#7d6418',
-] as const
+function collectRegularEvalSlots(
+  theme: string = '',
+  seedHues: readonly number[] = [],
+  seedInks: ReadonlySet<string> = new Set()
+): string[] {
+  const palette = getSeriesPalette(theme)
+  const canvas = getTheme(theme).colors.canvas
+  const chosen: string[] = []
+  const usedHex = new Set<string>()
+  const usedSlots = new Set<number>()
+  const usedInks = new Set(seedInks)
+  const usedHues = [...seedHues]
 
-export function nonErrorRunPalette(theme: string): readonly string[] {
-  return getTheme(theme).scheme === 'light'
-    ? NON_ERROR_RUN_PALETTE_LIGHT
-    : NON_ERROR_RUN_PALETTE_DARK
+  const trySlot = (slot: number, requireHueSep: boolean) => {
+    if (usedSlots.has(slot)) return
+    const swatch = GRAPH_SWATCHES[slot]
+    const color = palette[slot]
+    if (!swatch || !color) return
+    if (HEATMAP_ANCHOR_INKS.has(swatch.ink)) return
+    if (usedInks.has(swatch.ink)) return
+    const hexKey = color.toLowerCase()
+    if (usedHex.has(hexKey)) return
+    if (isReservedOutcomeHue(color)) return
+    if (contrastRatio(color, canvas) < MIN_CONTRAST_RATIO) return
+    const hue = hexHue(color)
+    if (
+      requireHueSep &&
+      hue !== null &&
+      usedHues.some(prev => hueDistance(prev, hue) < MIN_HUE_SEPARATION)
+    ) {
+      return
+    }
+    usedSlots.add(slot)
+    usedHex.add(hexKey)
+    usedInks.add(swatch.ink)
+    if (hue !== null) usedHues.push(hue)
+    chosen.push(color)
+  }
+
+  for (const slot of AUTOMATIC_COLOR_SLOTS) {
+    trySlot(slot, true)
+  }
+  for (const slot of AUTOMATIC_COLOR_SLOTS) {
+    trySlot(slot, false)
+  }
+  for (let slot = 0; slot < GRAPH_SWATCHES.length; slot++) {
+    trySlot(slot, false)
+  }
+
+  return chosen
+}
+
+export function nonErrorRunPalette(theme: string = ''): readonly string[] {
+  return collectRegularEvalSlots(theme)
 }
 
 const RESERVED_OUTCOME_HEX = new Set([
@@ -172,105 +214,240 @@ function contrastingEvalSlots(
   seedHues: readonly number[] = [],
   seedInks: ReadonlySet<string> = new Set()
 ): string[] {
+  const primary = collectRegularEvalSlots(theme, seedHues, seedInks)
+  if (primary.length > 0) return primary
+
   const palette = getSeriesPalette(theme)
-  const canvas = getTheme(theme).colors.canvas
-  const preferred = nonErrorRunPalette(theme)
-  const chosen: string[] = []
-  const usedHex = new Set<string>()
-  const usedSlots = new Set<number>()
-  const usedInks = new Set(seedInks)
-  const usedHues = [...seedHues]
-
-  for (const color of preferred) {
-    const key = color.toLowerCase()
-    if (usedHex.has(key)) continue
-    const hue = hexHue(color)
-    if (
-      hue !== null &&
-      usedHues.some(prev => hueDistance(prev, hue) < MIN_HUE_SEPARATION)
-    ) {
-      continue
-    }
-    usedHex.add(key)
-    if (hue !== null) usedHues.push(hue)
-    chosen.push(color)
-  }
-
-  for (const color of preferred) {
-    const key = color.toLowerCase()
-    if (usedHex.has(key)) continue
-    usedHex.add(key)
-    const hue = hexHue(color)
-    if (hue !== null) usedHues.push(hue)
-    chosen.push(color)
-  }
-
+  const fallback: string[] = []
   for (const slot of AUTOMATIC_COLOR_SLOTS) {
-    if (usedSlots.has(slot)) continue
+    const swatch = GRAPH_SWATCHES[slot]
     const color = palette[slot]
-    const ink = GRAPH_SWATCHES[slot]?.ink
-    if (!color || !ink) continue
-    if (usedHex.has(color.toLowerCase())) continue
+    if (!swatch || !color) continue
+    if (HEATMAP_ANCHOR_INKS.has(swatch.ink)) continue
     if (isReservedOutcomeHue(color)) continue
-    if (usedInks.has(ink)) continue
-    if (contrastRatio(color, canvas) < MIN_CONTRAST_RATIO) continue
-    const hue = hexHue(color)
-    if (
-      hue !== null &&
-      usedHues.some(prev => hueDistance(prev, hue) < MIN_HUE_SEPARATION)
-    ) {
-      continue
-    }
-    usedSlots.add(slot)
-    usedHex.add(color.toLowerCase())
-    usedInks.add(ink)
-    if (hue !== null) usedHues.push(hue)
-    chosen.push(color)
+    fallback.push(color)
   }
-
-  for (const slot of AUTOMATIC_COLOR_SLOTS) {
-    if (usedSlots.has(slot)) continue
-    const color = palette[slot]
-    const ink = GRAPH_SWATCHES[slot]?.ink
-    if (!color || (ink && usedInks.has(ink))) continue
-    if (usedHex.has(color.toLowerCase())) continue
-    if (isReservedOutcomeHue(color)) continue
-    if (contrastRatio(color, canvas) < MIN_CONTRAST_RATIO) continue
-    usedSlots.add(slot)
-    usedHex.add(color.toLowerCase())
-    if (ink) usedInks.add(ink)
-    chosen.push(color)
-  }
-
-  for (const slot of AUTOMATIC_COLOR_SLOTS) {
-    if (usedSlots.has(slot)) continue
-    const color = palette[slot]
-    if (!color || usedHex.has(color.toLowerCase())) continue
-    if (isReservedOutcomeHue(color)) continue
-    usedSlots.add(slot)
-    usedHex.add(color.toLowerCase())
-    chosen.push(color)
-  }
-
-  return chosen
+  return fallback
 }
 
-export function defaultEvalRunColor(runID: string, theme: string = ''): string {
+const KNOWN_MODEL_FAMILIES: readonly {
+  readonly label: string
+  readonly match: RegExp
+}[] = [
+  {
+    label: 'Claude',
+    match: /(?:^|[-_/.:])(?:claude|sonnet|opus|haiku)(?:$|[-_/.:\d])/i,
+  },
+  {
+    label: 'GPT',
+    match: /(?:^|[-_/.:])(?:gpt|chatgpt)(?:$|[-_/.:\d])/i,
+  },
+  {
+    label: 'Gemini',
+    match: /(?:^|[-_/.:])gemini(?:$|[-_/.:\d])/i,
+  },
+  {
+    label: 'Gemma',
+    match: /(?:^|[-_/.:])gemma(?:$|[-_/.:\d])/i,
+  },
+  {
+    label: 'DeepSeek',
+    match: /(?:^|[-_/.:])deepseek(?:$|[-_/.:\d])/i,
+  },
+  {
+    label: 'Qwen',
+    match: /(?:^|[-_/.:])(?:qwen|qwq|qvq)(?:$|[-_/.:\d])/i,
+  },
+  {
+    label: 'MiniMax',
+    match: /(?:^|[-_/.:])minimax(?:$|[-_/.:\d])/i,
+  },
+  {
+    label: 'GLM',
+    match: /(?:^|[-_/.:])(?:chatglm|glm)(?:$|[-_/.:\d])/i,
+  },
+  {
+    label: 'Llama',
+    match: /(?:^|[-_/.:])(?:codellama|llama)(?:$|[-_/.:\d])/i,
+  },
+  {
+    label: 'Mistral',
+    match:
+      /(?:^|[-_/.:])(?:mistral|mixtral|codestral|devstral|magistral|pixtral|ministral)(?:$|[-_/.:\d])/i,
+  },
+  {
+    label: 'Kimi',
+    match: /(?:^|[-_/.:])(?:kimi|moonshot)(?:$|[-_/.:\d])/i,
+  },
+  {
+    label: 'Grok',
+    match: /(?:^|[-_/.:])grok(?:$|[-_/.:\d])/i,
+  },
+  {
+    label: 'Codex',
+    match: /(?:^|[-_/.:])codex(?:$|[-_/.:\d])/i,
+  },
+  {
+    label: 'Nova',
+    match: /(?:^|[-_/.:])nova(?:$|[-_/.:\d])/i,
+  },
+  {
+    label: 'Command',
+    match: /(?:^|[-_/.:])command(?:$|[-_/.:\d])/i,
+  },
+  {
+    label: 'Phi',
+    match: /(?:^|[-_/.:])phi(?:$|[-_/.:\d])/i,
+  },
+]
+
+const HOSTING_PREFIXES = new Set([
+  'openrouter',
+  'bedrock',
+  'vertex',
+  'vertex_ai',
+  'azure',
+  'azure_ai',
+  'together',
+  'together_ai',
+  'fireworks',
+  'fireworks_ai',
+  'groq',
+  'huggingface',
+  'hf',
+  'ollama',
+  'vllm',
+  'litellm',
+  'baseten',
+  'replicate',
+  'aws',
+])
+
+const KNOWN_PROVIDERS = new Set([
+  'anthropic',
+  'openai',
+  'google',
+  'google-genai',
+  'deepseek',
+  'qwen',
+  'alibaba',
+  'minimax',
+  'minimaxai',
+  'zai',
+  'zhipu',
+  'meta',
+  'meta-llama',
+  'mistralai',
+  'mistral',
+  'moonshot',
+  'moonshotai',
+  'xai',
+  'x-ai',
+  'cohere',
+  'amazon',
+  'microsoft',
+  'nvidia',
+])
+
+const TRAILING_MODEL_SUFFIX =
+  /(?:[-_.:](?:\d{8}|\d{4}-\d{2}-\d{2}|v\d+(?:\.\d+)*|\d+(?:\.\d+)?[bm]|fp8|fp16|bf16|int4|int8|gguf|q\d\w*|instruct|chat|it|preview|latest|exp|experimental|base|turbo|mini|nano|micro|lite|pro|max|ultra|flash|thinking|reasoning|alpha|beta|rc\d*))+$/i
+
+function cleanUnknownModelSegment(raw: string): string {
+  const withoutTag = raw.replace(/[:@].*$/, '').trim()
+  const withoutRegion = withoutTag.replace(/^(?:us|eu|ap|global)\./i, '')
+  const stripped = withoutRegion.replace(TRAILING_MODEL_SUFFIX, '').trim()
+  return stripped || withoutRegion || withoutTag
+}
+
+/** Extracts a concise model family label for grouping and palette identity. */
+export function resolveEvalModelFamily(
+  model: string | null | undefined
+): string | null {
+  if (!model) return null
+  const trimmed = model.trim()
+  if (!trimmed) return null
+
+  const normalized = trimmed.replace(/[:@].*$/, '').trim() || trimmed
+  for (const family of KNOWN_MODEL_FAMILIES) {
+    if (family.match.test(normalized)) {
+      return family.label
+    }
+  }
+
+  const segments = normalized
+    .split('/')
+    .map(part => part.trim())
+    .filter(Boolean)
+  while (
+    segments.length > 1 &&
+    HOSTING_PREFIXES.has(segments[0]!.toLowerCase())
+  ) {
+    segments.shift()
+  }
+  while (
+    segments.length > 1 &&
+    KNOWN_PROVIDERS.has(segments[0]!.toLowerCase())
+  ) {
+    segments.shift()
+  }
+
+  const tail = segments[segments.length - 1] ?? normalized
+  const openaiReasoningMatch = /^(?:openai\.)?(o[134])(?:$|[-_.:\d])/i.exec(
+    tail.replace(/^(?:us|eu|ap|global)\./i, '')
+  )
+  if (openaiReasoningMatch) {
+    return openaiReasoningMatch[1]!.toLowerCase()
+  }
+
+  if (segments.length >= 2) {
+    const provider = cleanUnknownModelSegment(segments[0]!)
+    const modelStem = cleanUnknownModelSegment(tail)
+    if (
+      provider &&
+      modelStem &&
+      provider.toLowerCase() !== modelStem.toLowerCase()
+    ) {
+      return `${provider}/${modelStem}`
+    }
+    return modelStem || provider || trimmed
+  }
+
+  const cleaned = cleanUnknownModelSegment(tail)
+  return cleaned || trimmed
+}
+
+/** Computes a stable palette hash key grouping runs by model family when known. */
+export function evalRunColorIdentity(
+  runID: string,
+  model?: string | null
+): string {
+  const family = resolveEvalModelFamily(model)
+  return family !== null ? `family:${family.toLowerCase()}` : runID
+}
+
+export function defaultEvalRunColor(
+  runID: string,
+  theme: string = '',
+  model?: string | null
+): string {
+  const identity = evalRunColorIdentity(runID, model)
   const pool = contrastingEvalSlots(theme, [], new Set())
   const fallback = nonErrorRunPalette(theme)
   const choices = pool.length > 0 ? pool : fallback
-  return choices[colorIdentityHash(runID) % choices.length]!
+  return choices[colorIdentityHash(identity) % choices.length]!
 }
 
 export function assignEvalRunColors(
   runIDs: readonly string[],
   theme: string = '',
-  overrides?: ReadonlyMap<string, string>
+  overrides?: ReadonlyMap<string, string>,
+  modelsByRunID?: ReadonlyMap<string, string | null>
 ): Map<string, string> {
   const colors = new Map<string, string>()
   for (const runID of runIDs) {
     const custom = overrides?.get(runID)
-    colors.set(runID, custom ?? defaultEvalRunColor(runID, theme))
+    const model = modelsByRunID?.get(runID)
+    colors.set(runID, custom ?? defaultEvalRunColor(runID, theme, model))
   }
   return colors
 }
@@ -405,7 +582,7 @@ export type EvalCompareCaseGraderCell = EvalGraderCell & {
   readonly deltaValue: number | null
 }
 
-export type EvalCompareTreeRowKind = 'case' | 'run' | 'step'
+export type EvalCompareTreeRowKind = 'case' | 'run' | 'repeat' | 'step'
 
 export type EvalCompareStepsBar = {
   readonly stepCount: number
@@ -426,6 +603,8 @@ export type EvalCompareOutcomeCounts = {
   readonly all_failed: number
   readonly all_passed: number
 }
+
+export type EvalCompareGraderTone = 'default' | 'fail' | 'improved'
 
 export type EvalCompareTreeRow = {
   readonly id: string
@@ -450,6 +629,7 @@ export type EvalCompareTreeRow = {
   readonly subtreeCollapsed: boolean
   readonly tree: TreeConnectorMeta
   readonly graderCells: ReadonlyMap<string, EvalGraderCell>
+  readonly graderTones?: ReadonlyMap<string, EvalCompareGraderTone>
   readonly metaCells: ReadonlyMap<string, EvalTextCell>
   readonly stepsCell: EvalTextCell
   readonly stepsBar: EvalCompareStepsBar | null
@@ -767,22 +947,80 @@ export function compareRunRowID(caseID: string, runID: string): string {
   return `run:${encodeURIComponent(caseID)}:${encodeURIComponent(runID)}`
 }
 
+export function compareRepeatRowID(
+  caseID: string,
+  runID: string,
+  resultID: string
+): string {
+  return `${compareRunRowID(caseID, runID)}:res:${encodeURIComponent(resultID)}`
+}
+
 export function compareStepRowID(
   caseID: string,
   runID: string,
   resultID: string,
   stepID: string
 ): string {
-  return `${compareRunRowID(caseID, runID)}:res:${encodeURIComponent(resultID)}:step:${encodeURIComponent(stepID)}`
+  return `${compareRepeatRowID(caseID, runID, resultID)}:step:${encodeURIComponent(stepID)}`
 }
 
-function numericCellScore(cell: EvalGraderCell): number | null {
+export function numericCellScore(cell: EvalGraderCell): number | null {
   if (cell.valueText !== '' && isFiniteEvalNumber(cell.sortScore)) {
     return cell.sortScore
   }
   if (cell.dot === 'pass') return 1
   if (cell.dot === 'fail') return 0
   return null
+}
+
+/** Determine whether a run/repeat grader cell improved, failed/regressed, or matched Base. */
+export function compareChildGraderTone(
+  baseCell: EvalGraderCell | undefined,
+  targetCell: EvalGraderCell | undefined,
+  options: {
+    readonly isBase: boolean
+    readonly isPrimary: boolean
+    readonly targetHasError?: boolean
+  }
+): EvalCompareGraderTone {
+  if (options.isBase) {
+    return targetCell?.dot === 'fail' ||
+      (options.isPrimary && options.targetHasError)
+      ? 'fail'
+      : 'default'
+  }
+  if (!targetCell || (!targetCell.valueText && !targetCell.qualifier)) {
+    return options.isPrimary && options.targetHasError ? 'fail' : 'default'
+  }
+  if (
+    targetCell.dot === 'fail' ||
+    (options.isPrimary && options.targetHasError)
+  ) {
+    return 'fail'
+  }
+  if (baseCell) {
+    const baseScore = numericCellScore(baseCell)
+    const targetScore = numericCellScore(targetCell)
+    if (
+      (baseCell.dot === 'pass' && targetCell.dot !== 'pass') ||
+      (baseScore !== null &&
+        targetScore !== null &&
+        targetScore < baseScore - 0.005)
+    ) {
+      return 'fail'
+    }
+    if (
+      (baseScore !== null &&
+        targetScore !== null &&
+        targetScore > baseScore + 0.005) ||
+      (baseCell.dot === 'fail' &&
+        (targetCell.dot === 'pass' || targetCell.dot === 'warn')) ||
+      (baseCell.dot === 'warn' && targetCell.dot === 'pass')
+    ) {
+      return 'improved'
+    }
+  }
+  return 'default'
 }
 
 function isEntryRegressed(
@@ -1469,6 +1707,7 @@ export function computeCompareCaseGraderCell(
   const numericScores: number[] = []
   let passCount = 0
   let failCount = 0
+  let passEvaluatedCount = 0
   let anyPassRule = false
   let hasAnyContent = false
 
@@ -1487,6 +1726,7 @@ export function computeCompareCaseGraderCell(
       item.cell.qualifier.includes('Fail')
     ) {
       anyPassRule = true
+      passEvaluatedCount++
     }
   }
 
@@ -1569,6 +1809,38 @@ export function computeCompareCaseGraderCell(
 
   if (anyPassRule) {
     const dot: EvalSemanticDot = regressedAny || failCount > 0 ? 'fail' : 'none'
+    if (passEvaluatedCount < count) {
+      if (allNumeric && minS !== null && maxS !== null) {
+        return {
+          dot,
+          valueText: `${formatEvalScore(minS)} to ${formatEvalScore(maxS)}`,
+          qualifier: '',
+          sortRank: regressedAny || failCount > 0 ? 0 : 1,
+          sortScore:
+            delta ?? (regressedAny ? -1 : improvedAny ? 1 : (minS + maxS) / 2),
+          status,
+          deltaValue: delta,
+        }
+      }
+      const denom = Math.max(1, passEvaluatedCount)
+      const sortRank = regressedAny
+        ? 0
+        : passCount === denom
+          ? 2
+          : passCount === 0 && failCount > 0
+            ? 0
+            : 1
+      return {
+        dot,
+        valueText: `${passCount}/${denom} pass`,
+        qualifier: '',
+        sortRank,
+        sortScore:
+          delta ?? (regressedAny ? -1 : improvedAny ? 1 : passCount / denom),
+        status,
+        deltaValue: delta,
+      }
+    }
     const sortRank = regressedAny
       ? 0
       : passCount === count
@@ -1867,9 +2139,9 @@ export function buildEvalCompareColumnCatalog(
     label: 'Steps',
     pickerLabel: 'Steps',
     group: 'run fields',
-    numeric: false,
-    minWidth: 96,
-    defaultWidth: 112,
+    numeric: true,
+    minWidth: 112,
+    defaultWidth: 144,
     count: stepsCount,
   }
 
@@ -1927,9 +2199,9 @@ export function buildEvalCompareColumnCatalog(
 
   return [
     stepsDef,
+    ...otherRunFieldDefs,
     ...graderDefs,
     ...crossRunDefs,
-    ...otherRunFieldDefs,
     ...metaDefs,
   ]
 }
@@ -2293,12 +2565,25 @@ const EMPTY_CROSS_RUN_CELL: EvalGraderCell = {
   sortScore: null,
 }
 
+function entryHasStepError(entry: EvalCompareCaseEntry): boolean {
+  return (
+    entry.stepErrorCount > 0 ||
+    entry.hasToolError ||
+    entry.evalCase.hasError ||
+    entry.evalCase.results.some(
+      res =>
+        res.hasError || res.hasToolError || res.steps.some(isEvalStepFailed)
+    )
+  )
+}
+
 function buildCompareStepDraftRow(
   node: VisibleEvalStepNode,
   caseID: string,
   run: EvalRunDetail,
   resultID: string,
   repeatLabel: string | null,
+  baseDepth: number,
   runColor: string,
   currencyMode: EvalCurrencyMode
 ): DraftCompareTreeRow {
@@ -2320,7 +2605,7 @@ function buildCompareStepDraftRow(
     tooltip: null,
     qualifier: repeatLabel ?? '',
     qualifierTone: 'default',
-    depth: 2 + stepDepth,
+    depth: baseDepth + stepDepth,
     label: stepDisplayName(step),
     modelLabel: null,
     isBase: false,
@@ -2345,7 +2630,7 @@ function buildCompareStepDraftRow(
     toolsCell: isToolStepKind(step.kind)
       ? {
           text: '1',
-          hasError: false,
+          hasError: failed,
           subtle: true,
         }
       : EMPTY_TEXT_CELL,
@@ -2386,11 +2671,18 @@ export function buildEvalCompareTreeRows(
     const isCollapsed = directChildCount > 0 && collapsedCaseKeys.has(caseKey)
 
     const graderCells = new Map<string, EvalGraderCell>()
+    const caseGraderTones = new Map<string, EvalCompareGraderTone>()
     for (const graderName of model.graders) {
-      graderCells.set(
-        `grader:${graderName}`,
-        computeCompareCaseGraderCell(row, graderName, model)
-      )
+      const colID = `grader:${graderName}`
+      const cell = computeCompareCaseGraderCell(row, graderName, model)
+      graderCells.set(colID, cell)
+      if (cell.status === 'improved') {
+        caseGraderTones.set(colID, 'improved')
+      } else if (cell.status === 'regressed' || cell.dot === 'fail') {
+        caseGraderTones.set(colID, 'fail')
+      } else {
+        caseGraderTones.set(colID, 'default')
+      }
     }
 
     const metaCells = new Map<string, EvalTextCell>()
@@ -2410,6 +2702,12 @@ export function buildEvalCompareTreeRows(
       run => row.entriesByRunID.get(run.id)!.stepCount
     )
     const maxCaseSteps = Math.max(1, ...stepCounts)
+    const maxAttemptSteps = Math.max(
+      1,
+      ...presentRuns.flatMap(r =>
+        row.entriesByRunID.get(r.id)!.evalCase.results.map(resultStepCount)
+      )
+    )
 
     const durBadge = paired
       ? formatDurationDelta(baseEntry.duration, candEntry.duration)
@@ -2450,6 +2748,12 @@ export function buildEvalCompareTreeRows(
       : null
 
     const caseDot = caseTreeNodeDot(row, model)
+    const caseStepsHasError = presentRuns.some(run =>
+      entryHasStepError(row.entriesByRunID.get(run.id)!)
+    )
+    const caseToolsHasError = presentRuns.some(
+      run => row.entriesByRunID.get(run.id)!.hasToolError
+    )
     drafts.push({
       id: caseKey,
       kind: 'case',
@@ -2478,10 +2782,11 @@ export function buildEvalCompareTreeRows(
       subtreeCollapsed: isCollapsed,
       directChildCount,
       graderCells,
+      graderTones: caseGraderTones,
       metaCells,
       stepsCell: {
         text: formatStepRangeCell(stepCounts),
-        hasError: false,
+        hasError: caseStepsHasError,
         subtle: true,
       },
       stepsBar: null,
@@ -2490,9 +2795,13 @@ export function buildEvalCompareTreeRows(
         ? { text: durBadge.text, hasError: false, subtle: false }
         : EMPTY_TEXT_CELL,
       toolsCell: toolsBadge
-        ? { text: toolsBadge.text, hasError: false, subtle: false }
+        ? { text: toolsBadge.text, hasError: caseToolsHasError, subtle: false }
         : multiRunToolsText
-          ? { text: multiRunToolsText, hasError: false, subtle: true }
+          ? {
+              text: multiRunToolsText,
+              hasError: caseToolsHasError,
+              subtle: true,
+            }
           : EMPTY_TEXT_CELL,
       tokensCell: tokensBadge
         ? { text: tokensBadge.text, hasError: false, subtle: false }
@@ -2503,7 +2812,7 @@ export function buildEvalCompareTreeRows(
       passPowKCell:
         row.passPowK !== null && row.evaluatedRuns > 0
           ? {
-              dot: 'none',
+              dot: row.passPowK === 0 ? 'fail' : 'none',
               valueText: formatEvalPercent(row.passPowK),
               qualifier: `(${row.passedAllRuns}/${row.evaluatedRuns})`,
               sortRank: null,
@@ -2513,7 +2822,7 @@ export function buildEvalCompareTreeRows(
       passAt1Cell:
         row.passAt1 !== null
           ? {
-              dot: 'none',
+              dot: row.passAt1 === 0 ? 'fail' : 'none',
               valueText: formatEvalPercent(row.passAt1),
               qualifier: '',
               sortRank: null,
@@ -2524,35 +2833,92 @@ export function buildEvalCompareTreeRows(
 
     if (directChildCount === 0 || isCollapsed) continue
 
+    const baseResults = baseEntry?.evalCase.results ?? []
+    const baseRunRules = baseRun
+      ? model.passRuleByRunID.get(baseRun.id)
+      : undefined
+    const buildRepeatGraderMap = (
+      res: EvalResult,
+      rules: ReadonlyMap<string, boolean> | undefined
+    ) => {
+      const out = new Map<string, EvalGraderCell>()
+      for (const graderName of model.graders) {
+        const cell = computeResultGraderCellWithDot(
+          res,
+          graderName,
+          graderName === model.primaryGraderName,
+          rules?.get(graderName) ?? false
+        )
+        if (cell.valueText || cell.qualifier) {
+          out.set(graderName, cell)
+        }
+      }
+      return out
+    }
+    const baseRepeatByOrdinal = new Map<number, Map<string, EvalGraderCell>>()
+    let baseSingleRepeatGraders: Map<string, EvalGraderCell> | null = null
+    if (baseResults.length === 1) {
+      baseSingleRepeatGraders = buildRepeatGraderMap(
+        baseResults[0]!,
+        baseRunRules
+      )
+    } else if (baseResults.length > 1) {
+      for (let bIdx = 0; bIdx < baseResults.length; bIdx++) {
+        const bRes = baseResults[bIdx]!
+        baseRepeatByOrdinal.set(
+          (bRes.repeatIndex ?? bIdx) + 1,
+          buildRepeatGraderMap(bRes, baseRunRules)
+        )
+      }
+    }
+
     for (const run of presentRuns) {
       const entry = row.entriesByRunID.get(run.id)!
       const runKey = compareRunRowID(row.caseID, run.id)
+      const results = entry.evalCase.results
+      const hasRepeats = results.length > 1
       const steps = entry.steps
       const stepCount = entry.stepCount
-      const stepsExpanded = stepCount > 0 && expandedStepRunKeys.has(runKey)
+      const runExpandable = hasRepeats || stepCount > 0
+      const runExpanded = runExpandable && expandedStepRunKeys.has(runKey)
       const runColor =
-        runColors.get(run.id) ?? defaultEvalRunColor(run.id, theme)
-
-      const runGraders = new Map<string, EvalGraderCell>()
-      for (const graderName of model.graders) {
-        const cell = entry.graderCells.get(graderName)
-        if (cell) runGraders.set(`grader:${graderName}`, cell)
-      }
+        runColors.get(run.id) ?? defaultEvalRunColor(run.id, theme, run.model)
+      const isBaseRun = run.id === model.baseRun.id
 
       const costText = formatEvalCost(
         entry.cost,
         entry.costCurrency ?? run.costCurrency,
         model.currencyMode
       )
-      const singleResultID =
-        entry.evalCase.results.length === 1
-          ? entry.evalCase.results[0].id
-          : null
+      const singleResultID = results.length === 1 ? results[0].id : null
       const runFailed =
         entry.outcome === 'fail' ||
         entry.primaryCell.dot === 'fail' ||
         entry.evalCase.hasError ||
-        entry.evalCase.results.some(res => res.hasError)
+        results.some(res => res.hasError)
+      const runRules = model.passRuleByRunID.get(run.id)
+      const primaryHasPassRule =
+        model.primaryGraderName !== null &&
+        (runRules?.get(model.primaryGraderName) ?? false)
+
+      const runGraders = new Map<string, EvalGraderCell>()
+      const runGraderTones = new Map<string, EvalCompareGraderTone>()
+      for (const graderName of model.graders) {
+        const colID = `grader:${graderName}`
+        const cell = entry.graderCells.get(graderName)
+        if (cell) runGraders.set(colID, cell)
+        const baseCell = isBaseRun
+          ? undefined
+          : baseEntry?.graderCells.get(graderName)
+        runGraderTones.set(
+          colID,
+          compareChildGraderTone(baseCell, cell, {
+            isBase: isBaseRun,
+            isPrimary: graderName === model.primaryGraderName,
+            targetHasError: runFailed,
+          })
+        )
+      }
 
       drafts.push({
         id: runKey,
@@ -2572,14 +2938,21 @@ export function buildEvalCompareTreeRows(
         dot: runFailed ? 'fail' : 'none',
         customDotColor: runColor,
         hasError: runFailed,
-        toggleKey: stepCount > 0 ? runKey : null,
-        subtreeCollapsed: stepCount > 0 && !stepsExpanded,
-        directChildCount: stepCount,
+        toggleKey: runExpandable ? runKey : null,
+        subtreeCollapsed: runExpandable && !runExpanded,
+        directChildCount: hasRepeats ? results.length : stepCount,
         graderCells: runGraders,
+        graderTones: runGraderTones,
         metaCells: new Map(),
-        stepsCell: EMPTY_TEXT_CELL,
+        stepsCell: hasRepeats
+          ? {
+              text: formatStepRangeCell(results.map(resultStepCount)),
+              hasError: entryHasStepError(entry),
+              subtle: true,
+            }
+          : EMPTY_TEXT_CELL,
         stepsBar:
-          stepCount > 0
+          !hasRepeats && stepCount > 0
             ? {
                 stepCount,
                 maxSteps: maxCaseSteps,
@@ -2609,7 +2982,7 @@ export function buildEvalCompareTreeRows(
           entry.toolCallCount > 0 || entry.hasToolError
             ? {
                 text: String(entry.toolCallCount),
-                hasError: false,
+                hasError: entry.hasToolError,
                 subtle: true,
               }
             : EMPTY_TEXT_CELL,
@@ -2627,13 +3000,161 @@ export function buildEvalCompareTreeRows(
         passAt1Cell: EMPTY_CROSS_RUN_CELL,
       })
 
-      if (steps.length > 0 && stepsExpanded) {
-        const hasRepeats = entry.evalCase.results.length > 1
-        for (let rIdx = 0; rIdx < entry.evalCase.results.length; rIdx++) {
-          const res = entry.evalCase.results[rIdx]
-          const repeatLabel = hasRepeats
-            ? `#${(res.repeatIndex ?? rIdx) + 1}`
-            : null
+      if (runExpanded && hasRepeats) {
+        for (let rIdx = 0; rIdx < results.length; rIdx++) {
+          const res = results[rIdx]!
+          const repKey = compareRepeatRowID(row.caseID, run.id, res.id)
+          const repStepCount = resultStepCount(res)
+          const repExpanded =
+            repStepCount > 0 && expandedStepRunKeys.has(repKey)
+
+          const repDot = resultOutcomeDot(
+            res,
+            model.primaryGraderName,
+            primaryHasPassRule
+          )
+          const repFailed = repDot === 'fail' || res.hasError
+          const repOrdinal = (res.repeatIndex ?? rIdx) + 1
+          const baseRepeatCells = isBaseRun
+            ? undefined
+            : (baseRepeatByOrdinal.get(repOrdinal) ??
+              baseSingleRepeatGraders ??
+              undefined)
+
+          const repGraders = new Map<string, EvalGraderCell>()
+          const repGraderTones = new Map<string, EvalCompareGraderTone>()
+          for (const graderName of model.graders) {
+            const colID = `grader:${graderName}`
+            const hasPassRule = runRules?.get(graderName) ?? false
+            const isPrimary = graderName === model.primaryGraderName
+            const cell = computeResultGraderCell(
+              res,
+              graderName,
+              isPrimary,
+              hasPassRule
+            )
+            const cellWithDot = computeResultGraderCellWithDot(
+              res,
+              graderName,
+              isPrimary,
+              hasPassRule
+            )
+            if (cell.valueText || cell.qualifier) {
+              repGraders.set(colID, cell)
+            }
+            repGraderTones.set(
+              colID,
+              compareChildGraderTone(
+                baseRepeatCells?.get(graderName),
+                cellWithDot,
+                {
+                  isBase: isBaseRun,
+                  isPrimary,
+                  targetHasError: repFailed,
+                }
+              )
+            )
+          }
+
+          const repCostText = formatEvalCost(
+            res.cost,
+            res.costCurrency ?? run.costCurrency,
+            model.currencyMode
+          )
+
+          drafts.push({
+            id: repKey,
+            kind: 'repeat',
+            caseID: row.caseID,
+            runID: run.id,
+            resultID: res.id,
+            stepID: null,
+            tooltip: null,
+            qualifier: '',
+            qualifierTone: 'default',
+            depth: 2,
+            label: `#${repOrdinal}`,
+            modelLabel: null,
+            isBase: false,
+            stepKind: null,
+            dot: repDot,
+            customDotColor: undefined,
+            hasError: repFailed,
+            toggleKey: repStepCount > 0 ? repKey : null,
+            subtreeCollapsed: repStepCount > 0 && !repExpanded,
+            directChildCount: repStepCount,
+            graderCells: repGraders,
+            graderTones: repGraderTones,
+            metaCells: new Map(),
+            stepsCell: EMPTY_TEXT_CELL,
+            stepsBar:
+              repStepCount > 0
+                ? {
+                    stepCount: repStepCount,
+                    maxSteps: maxAttemptSteps,
+                    steps: res.steps,
+                    caseID: row.caseID,
+                    evalCaseID: entry.evalCase.id,
+                    resultID: res.id,
+                    runID: run.id,
+                  }
+                : null,
+            traceRef: atomicTraceRef(res),
+            durationCell: {
+              text:
+                res.duration !== null
+                  ? formatEvalCompactDuration(res.duration)
+                  : '',
+              hasError: false,
+              subtle: true,
+            },
+            toolsCell:
+              res.toolCallCount > 0 || res.hasToolError
+                ? {
+                    text: String(res.toolCallCount),
+                    hasError: res.hasToolError,
+                    subtle: true,
+                  }
+                : EMPTY_TEXT_CELL,
+            tokensCell: {
+              text: formatEvalTokens(res.totalTokens),
+              hasError: false,
+              subtle: true,
+            },
+            costCell: {
+              text: repCostText,
+              hasError: false,
+              subtle: true,
+            },
+            passPowKCell: EMPTY_CROSS_RUN_CELL,
+            passAt1Cell: EMPTY_CROSS_RUN_CELL,
+          })
+
+          if (repExpanded && res.steps.length > 0) {
+            const visibleNodes = collectVisibleEvalStepNodes(res.steps, step =>
+              collapsedStepKeys.has(
+                compareStepRowID(row.caseID, run.id, res.id, step.id)
+              )
+            )
+            for (const node of visibleNodes) {
+              drafts.push(
+                buildCompareStepDraftRow(
+                  node,
+                  row.caseID,
+                  run,
+                  res.id,
+                  null,
+                  3,
+                  runColor,
+                  model.currencyMode
+                )
+              )
+            }
+          }
+        }
+      } else if (runExpanded && steps.length > 0) {
+        for (let rIdx = 0; rIdx < results.length; rIdx++) {
+          const res = results[rIdx]!
           const visibleNodes = collectVisibleEvalStepNodes(res.steps, step =>
             collapsedStepKeys.has(
               compareStepRowID(row.caseID, run.id, res.id, step.id)
@@ -2646,7 +3167,8 @@ export function buildEvalCompareTreeRows(
                 row.caseID,
                 run,
                 res.id,
-                repeatLabel,
+                null,
+                2,
                 runColor,
                 model.currencyMode
               )
@@ -2675,7 +3197,7 @@ export function expandableCompareStepKeys(
   for (const row of visibleCases) {
     for (const run of model.runs) {
       const entry = row.entriesByRunID.get(run.id)
-      if (entry && entry.stepCount > 0) {
+      if (entry && (entry.stepCount > 0 || entry.evalCase.results.length > 1)) {
         keys.push(compareRunRowID(row.caseID, run.id))
       }
     }
@@ -3046,6 +3568,12 @@ type ParsedCompareRowID =
   | { readonly kind: 'case'; readonly caseID: string }
   | { readonly kind: 'run'; readonly caseID: string; readonly runID: string }
   | {
+      readonly kind: 'repeat'
+      readonly caseID: string
+      readonly runID: string
+      readonly resultID: string
+    }
+  | {
       readonly kind: 'step'
       readonly caseID: string
       readonly runID: string
@@ -3068,6 +3596,14 @@ export function parseCompareRowID(
     const runID = decodeEvalKeySegment(parts[2]!)
     return caseID !== null && runID !== null
       ? { kind: 'run', caseID, runID }
+      : null
+  }
+  if (parts.length === 5 && parts[3] === 'res') {
+    const caseID = decodeEvalKeySegment(parts[1]!)
+    const runID = decodeEvalKeySegment(parts[2]!)
+    const resultID = decodeEvalKeySegment(parts[4]!)
+    return caseID !== null && runID !== null && resultID !== null
+      ? { kind: 'repeat', caseID, runID, resultID }
       : null
   }
   if (parts.length === 7 && parts[3] === 'res' && parts[5] === 'step') {
@@ -3130,8 +3666,23 @@ export function resolveCompareSelection(
     }
   }
 
-  const result = evalCase.results.find(r => r.id === parsed.resultID)
+  const resultIdx = evalCase.results.findIndex(r => r.id === parsed.resultID)
+  const result = resultIdx >= 0 ? evalCase.results[resultIdx] : undefined
   if (!result) return null
+
+  if (parsed.kind === 'repeat') {
+    return {
+      kind: 'detail',
+      selection: {
+        kind: 'repeat',
+        run,
+        evalCase,
+        caseIndex,
+        result,
+        repeatIndex: result.repeatIndex ?? resultIdx,
+      },
+    }
+  }
 
   const step = result.steps.find(s => s.id === parsed.stepID)
   if (!step) return null
@@ -3151,6 +3702,62 @@ export function resolveCompareSelection(
 
 export function caseIDFromCompareRowID(rowID: string | null): string | null {
   return parseCompareRowID(rowID)?.caseID ?? null
+}
+
+/**
+ * Pick the single non-base target run for Compare Detail from selectedRowID.
+ * Selecting a non-base run, repeat, or step row picks that run. Selecting a case or Base
+ * row defaults to the first regressed non-base run, or the first non-base run.
+ */
+export function resolveCompareTargetRunID(
+  model: EvalCompareModel | null,
+  selectedRowID: string | null
+): string | null {
+  if (!model || model.targetRuns.length === 0) return null
+  const parsed = parseCompareRowID(selectedRowID)
+  if (
+    parsed &&
+    (parsed.kind === 'run' ||
+      parsed.kind === 'repeat' ||
+      parsed.kind === 'step') &&
+    parsed.runID !== model.baseRun.id &&
+    model.targetRuns.some(run => run.id === parsed.runID)
+  ) {
+    return parsed.runID
+  }
+  const caseID = parsed?.caseID ?? model.rows[0]?.caseID ?? null
+  const row = caseID
+    ? model.rows.find(candidate => candidate.caseID === caseID)
+    : model.rows[0]
+  if (row) {
+    const regressedSet = new Set(row.regressedRunIDs)
+    const firstRegressed = model.targetRuns.find(run =>
+      regressedSet.has(run.id)
+    )
+    if (firstRegressed) return firstRegressed.id
+  }
+  return model.targetRuns[0]?.id ?? null
+}
+
+/** Scope a compare model to Base plus at most one target run for Detail. */
+export function scopeEvalCompareModel(
+  model: EvalCompareModel | null,
+  targetRunID: string | null
+): EvalCompareModel | null {
+  if (!model) return null
+  if (model.targetRuns.length === 0) return model
+  const chosenTarget =
+    (targetRunID
+      ? model.targetRuns.find(run => run.id === targetRunID)
+      : undefined) ?? model.targetRuns[0]
+  if (!chosenTarget) return model
+  if (
+    model.targetRuns.length === 1 &&
+    model.targetRuns[0]?.id === chosenTarget.id
+  ) {
+    return model
+  }
+  return buildEvalComparison(model.baseRun, [chosenTarget])
 }
 
 export function serializeEvalComparisonJSON(

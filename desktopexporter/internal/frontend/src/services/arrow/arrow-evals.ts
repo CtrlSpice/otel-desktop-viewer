@@ -485,6 +485,11 @@ export function evalRunSummary(frame: ArrowFrame, row: number): EvalRunSummary {
     get promptVariant() {
       return nullableText(frame.cell('promptVariant', row))
     },
+    get reasoningEffort() {
+      return frame.has('reasoningEffort')
+        ? nullableText(frame.cell('reasoningEffort', row))
+        : null
+    },
     get observedTimestamp() {
       return frame.cell('observedTimestamp', row).integer()
     },
@@ -772,6 +777,7 @@ export function evalRunView(frame: ArrowFrame): EvalRunDetail {
     model: summary.model,
     agent: summary.agent,
     promptVariant: summary.promptVariant,
+    reasoningEffort: summary.reasoningEffort,
     observedTimestamp: summary.observedTimestamp,
     startTime: summary.startTime,
     endTime: summary.endTime,

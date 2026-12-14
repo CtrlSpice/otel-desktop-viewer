@@ -253,7 +253,10 @@
   onDestroy(() => untrack(() => drag?.cancel()))
 </script>
 
-<div class="resizable-table">
+<div
+  class="resizable-table"
+  class:resizable-table--scrolled-x={pinColumns && scrollLeft > 0}
+>
   {#each bars as bar (bar.id)}
     <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
     <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
@@ -337,6 +340,12 @@
     position: sticky;
     z-index: 2;
     background-color: var(--item-state-bg, var(--color-base-100));
+  }
+  .resizable-table--scrolled-x
+    .resizable-table__table
+    :global(tr > .table-cell--pinned:not(:has(+ .table-cell--pinned))) {
+    box-shadow: inset -1px 0 0
+      color-mix(in oklab, var(--color-muted) 22%, transparent);
   }
 
   .resizable-table__table tfoot {

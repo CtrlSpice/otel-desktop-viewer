@@ -294,48 +294,53 @@ describe('EvalCompareDetails', () => {
       ['run-target', '#f0a65b'],
     ])
 
-    renderWithContexts(EvalCompareDetails, { model, row, runColors: colors })
+    const view = renderWithContexts(EvalCompareDetails, {
+      model,
+      row,
+      runColors: colors,
+    })
 
     const header = screen.getByRole('region', {
       name: 'Evaluation comparison details',
     })
-    expect(
-      within(header).getByText('Results', { selector: 'summary span' })
-    ).toBeVisible()
+    expect(header.querySelector('.detail-stack')).toBeNull()
+    expect(header.querySelector('.detail-bubble')).toBeNull()
     expect(
       within(header).queryByLabelText('Compared runs legend')
     ).not.toBeInTheDocument()
     expect(
-      within(header).getByRole('button', { name: 'Copy comparison' })
-    ).toBeVisible()
+      within(header).queryByRole('button', { name: 'Copy comparison' })
+    ).toBeNull()
     expect(
-      within(header).getByRole('button', { name: 'Download comparison' })
-    ).toBeVisible()
+      within(header).queryByRole('button', { name: 'Download comparison' })
+    ).toBeNull()
 
-    // Top collapsible DetailBubble is labeled "Results".
-    const topSummary = screen
-      .getByText('Results', { selector: 'summary span' })
-      .closest('summary')!
-    const topDetails = topSummary.closest('details')!
-    expect(topDetails.open).toBe(true)
+    // Single top PaneHeader exposes Results | Steps [2] tabs with DiffModeSwitcher and PaintBucket toggle.
+    const resultsTab = within(header).getByRole('tab', { name: 'Results' })
+    const stepsTab = within(header).getByRole('tab', { name: /Steps.*2/ })
+    expect(resultsTab).toHaveAttribute('aria-selected', 'true')
+    expect(stepsTab).toHaveAttribute('aria-selected', 'false')
 
-    const backdropBtn = within(header).getByRole('button', {
+    const backdropToggle = within(header).getByRole('button', {
       name: 'Hide run colour backdrops',
     })
-    await fireEvent.click(backdropBtn)
-    expect(topDetails.open).toBe(true)
-    await fireEvent.click(
-      within(header).getByRole('button', { name: 'Show run colour backdrops' })
-    )
+    expect(backdropToggle).toBeVisible()
+    expect(backdropToggle).toHaveAttribute('aria-pressed', 'true')
+    const headerSwitcher = within(header).getByRole('radiogroup', {
+      name: 'Comparison diff view',
+    })
+    expect(
+      within(headerSwitcher).getByRole('radio', { name: 'Read' })
+    ).toHaveAttribute('aria-checked', 'true')
 
-    await fireEvent.click(topSummary)
-    await waitFor(() => {
-      expect(topDetails.open).toBe(false)
-    })
-    await fireEvent.click(topSummary)
-    await waitFor(() => {
-      expect(topDetails.open).toBe(true)
-    })
+    const resultsBody = header.querySelector<HTMLElement>(
+      '.eval-detail-tabbody--result'
+    )!
+    const stepsBubble = header.querySelector<HTMLElement>(
+      '.eval-detail-tabbody--steps'
+    )!
+    expect(resultsBody).toBeVisible()
+    expect(stepsBubble).not.toBeVisible()
 
     // Graders stacked with clean single-line header (run name + · base on left, score + delta on right, no model subtitle)
     const graderGroup = screen.getByRole('group', {
@@ -399,48 +404,64 @@ describe('EvalCompareDetails', () => {
     ).toBeVisible()
     expect(screen.getByText('checkout-api pool exhaustion')).toBeVisible()
 
-    // Steps DetailBubble starts open with hoisted ErrorNavigationBadge, no active-step-banner, and centered pager
     expect(screen.queryByText('Tokens per step')).toBeNull()
     expect(screen.queryByText('Cost per step')).toBeNull()
-    const stepsSummary = screen.getByText('Steps').closest('summary')!
-    const stepsDetails = stepsSummary.closest('details')!
-    const stepsBubble = stepsDetails.closest('.detail-bubble') as HTMLElement
-    expect(stepsDetails.open).toBe(true)
-    expect(stepsDetails.querySelector('.active-step-banner')).toBeNull()
+    await fireEvent.click(stepsTab)
+    expect(stepsTab).toHaveAttribute('aria-selected', 'true')
+    expect(resultsBody).not.toBeVisible()
+    expect(stepsBubble).toBeVisible()
+    expect(stepsBubble.querySelector('.active-step-banner')).toBeNull()
+    expect(
+      within(stepsBubble).queryByRole('group', { name: 'step navigation' })
+    ).toBeNull()
+    expect(stepsBubble.querySelector('.eval-steps-bubble__pager')).toBeNull()
     expect(
       within(stepsBubble).getByRole('group', { name: 'Error navigation' })
     ).toHaveTextContent('[1/1 err]')
-    const stepsPager = within(stepsBubble).getByRole('group', {
-      name: 'step navigation',
-    })
-    expect(stepsPager).toHaveTextContent('2 / 2 steps')
     const stepFields = within(stepsBubble).getByRole('table', {
       name: 'Selected step fields',
     })
     const stepIdentityRow = within(stepFields).getByRole('group', {
       name: 'step',
     })
+    expect(stepIdentityRow).toHaveTextContent('2 / 2')
     expect(stepIdentityRow).toHaveTextContent('tool')
     expect(stepIdentityRow).toHaveTextContent('claude-sonnet')
     expect(stepIdentityRow).toHaveTextContent('fetch_traces')
     expect(
-      within(stepsDetails).getByText('context deadline exceeded')
+      within(stepsBubble).getByText('context deadline exceeded')
     ).toBeVisible()
 
-    await fireEvent.click(
-      within(stepsPager).getByRole('button', { name: 'Previous step' })
-    )
+    await view.rerender({
+      component: EvalCompareDetails,
+      componentProps: {
+        model,
+        row,
+        runColors: colors,
+        stepJumpRequest: {
+          nonce: 1,
+          runID: 'run-target',
+          caseID: 'case-1',
+          resultID: 'res-target',
+          startIndex: 0,
+          endIndex: 1,
+        },
+      },
+    })
     await waitFor(() => {
-      expect(stepsPager).toHaveTextContent('1 / 2 steps')
+      expect(
+        within(stepFields).getByRole('group', { name: 'step' })
+      ).toHaveTextContent('1 / 2')
       expect(
         within(stepFields).getByRole('group', { name: 'step' })
       ).toHaveTextContent('reason')
     })
 
-    // Trace context section is removed; traces and correlated logs live in-situ on rows and graders.
+    // Return to Results tab; Verify shared input renders inline and empty metadata is omitted.
+    await fireEvent.click(resultsTab)
+    expect(resultsBody).toBeVisible()
+    expect(stepsBubble).not.toBeVisible()
     expect(screen.queryByRole('region', { name: 'Trace context' })).toBeNull()
-
-    // Empty Metadata is omitted completely when case.metadata and result.extras are null.
     expect(document.querySelector('.compare-metadata-fields')).toBeNull()
     expect(
       screen.queryByText('Metadata', { selector: 'summary span' })
@@ -449,18 +470,10 @@ describe('EvalCompareDetails', () => {
       screen.queryByRole('table', { name: 'Test case metadata' })
     ).toBeNull()
 
-    // Section order: exactly two DetailBubble sections (Results -> Steps) with shared input inline inside Results.
-    const scrollContainer = document.querySelector(
-      '.detail-stack'
-    ) as HTMLElement
-    const topWrap = topDetails.closest<HTMLElement>(
-      '[data-detail-section="results"]'
-    )!
-    const stepsWrap = stepsBubble.closest('[data-detail-section="steps"]')!
-    expect([...scrollContainer.children]).toEqual([topWrap, stepsWrap])
+    expect(screen.getAllByRole('tab')).toHaveLength(2)
     expect(screen.queryByText('Input', { selector: 'summary span' })).toBeNull()
 
-    const sharedInputTable = within(topWrap).getByRole('table', {
+    const sharedInputTable = within(resultsBody).getByRole('table', {
       name: 'Test case input',
     })
     expect(
@@ -554,7 +567,7 @@ describe('EvalCompareDetails', () => {
       screen.queryByText('Metadata', { selector: 'summary span' })
     ).toBeNull()
     const resultsWrap = document.querySelector(
-      '[data-detail-section="results"]'
+      '.eval-detail-tabbody--result'
     ) as HTMLElement
     const metadataFields = resultsWrap.querySelector(
       '.compare-metadata-fields'
@@ -674,9 +687,10 @@ describe('EvalCompareDetails', () => {
       ]),
     })
 
-    expect(
-      screen.getByText('Results', { selector: 'summary span' })
-    ).toBeVisible()
+    expect(screen.getByRole('tab', { name: 'Results' })).toHaveAttribute(
+      'aria-selected',
+      'true'
+    )
     expect(screen.queryByRole('region', { name: 'Trace context' })).toBeNull()
 
     // Model-encoded Harbor names suppress redundant model qualifiers across all detail sections
@@ -685,9 +699,27 @@ describe('EvalCompareDetails', () => {
     expect(screen.queryByText('anthropic-claude-opus-4.7')).toBeNull()
   })
 
-  it('retains displayed comparison for Copy during refresh loading', async () => {
-    const baseRun = makeRun('run-base', 'gpt-5', [makeCase()])
-    const targetRun = makeRun('run-target', 'claude-sonnet', [makeCase()])
+  it('omits header Copy and Download while retaining displayed cards and per-card copy during refresh loading', async () => {
+    const baseRun = makeRun('run-base', 'gpt-5', [
+      makeCase({
+        results: [
+          makeResult({
+            id: 'res-base',
+            output: { kind: 'string', value: 'Retained base output' },
+          }),
+        ],
+      }),
+    ])
+    const targetRun = makeRun('run-target', 'claude-sonnet', [
+      makeCase({
+        results: [
+          makeResult({
+            id: 'res-target',
+            output: { kind: 'string', value: 'Retained target output' },
+          }),
+        ],
+      }),
+    ])
     const model = buildEvalComparison(baseRun, [targetRun])
     const row = model.rows[0]
     const colors = new Map([
@@ -712,23 +744,31 @@ describe('EvalCompareDetails', () => {
       },
     })
 
+    expect(screen.getByRole('tab', { name: 'Results' })).toHaveAttribute(
+      'aria-selected',
+      'true'
+    )
+    expect(screen.queryByRole('button', { name: 'Copy comparison' })).toBeNull()
     expect(
-      screen.getByText('Results', { selector: 'summary span' })
-    ).toBeVisible()
+      screen.queryByRole('button', { name: 'Download comparison' })
+    ).toBeNull()
+    expect(screen.getByText('Retained base output')).toBeVisible()
     expect(serializeEvalComparisonJSON(model, row)).toContain(
       'checkout-500-spike'
     )
 
-    const copyBtn = screen.getByRole('button', { name: 'Copy comparison' })
+    const copyBtn = screen.getByRole('button', {
+      name: 'Copy compared outputs',
+    })
     await fireEvent.click(copyBtn)
 
     await waitFor(() => {
       expect(copyText).toHaveBeenCalledTimes(1)
     })
-    expect(copyText.mock.calls[0]?.[0]).toContain('checkout-500-spike')
+    expect(copyText.mock.calls[0]?.[0]).toContain('Retained base output')
   })
 
-  it('toggles run colour backdrops with PaintBucketIcon and preserves state across test case selection', async () => {
+  it('toggles run colour backdrops via PaintBucket button, defaults Results switcher to Read, and keeps one switcher across sections', async () => {
     const baseRun = makeRun('run-base', 'gpt-5', [
       makeCase({ id: 'case-1', name: 'checkout-500-spike', ordinal: 0 }),
       makeCase({
@@ -771,23 +811,38 @@ describe('EvalCompareDetails', () => {
       runColors: colors,
     })
 
-    const rootEl = document.querySelector('.eval-compare-details')
-    expect(rootEl).not.toHaveClass('eval-compare-details--plain')
-
-    const toggleOff = screen.getByRole('button', {
+    const region = screen.getByRole('region', {
+      name: 'Evaluation comparison details',
+    })
+    expect(region).not.toHaveClass('eval-compare-details--plain')
+    const hideBackdropBtn = screen.getByRole('button', {
       name: 'Hide run colour backdrops',
     })
-    expect(toggleOff).toHaveAttribute('aria-pressed', 'true')
-
-    await fireEvent.click(toggleOff)
-
-    expect(rootEl).toHaveClass('eval-compare-details--plain')
-    const toggleOn = screen.getByRole('button', {
+    expect(hideBackdropBtn).toHaveAttribute('aria-pressed', 'true')
+    await fireEvent.click(hideBackdropBtn)
+    const showBackdropBtn = screen.getByRole('button', {
       name: 'Show run colour backdrops',
     })
-    expect(toggleOn).toHaveAttribute('aria-pressed', 'false')
+    expect(showBackdropBtn).toHaveAttribute('aria-pressed', 'false')
+    expect(region).toHaveClass('eval-compare-details--plain')
+    await fireEvent.click(showBackdropBtn)
+    expect(region).not.toHaveClass('eval-compare-details--plain')
+    expect(screen.getAllByRole('radiogroup')).toHaveLength(1)
+    const headerSwitcher = screen.getByRole('radiogroup', {
+      name: 'Comparison diff view',
+    })
+    expect(
+      within(headerSwitcher).getByRole('radio', { name: 'Read' })
+    ).toHaveAttribute('aria-checked', 'true')
 
-    // Switching test case row preserves OFF state
+    await fireEvent.click(
+      within(headerSwitcher).getByRole('radio', { name: 'Unified diff' })
+    )
+    expect(
+      within(headerSwitcher).getByRole('radio', { name: 'Unified diff' })
+    ).toHaveAttribute('aria-checked', 'true')
+
+    // Switching test case resets manual mode back to Read default cleanly.
     await view.rerender({
       component: EvalCompareDetails,
       componentProps: {
@@ -798,21 +853,12 @@ describe('EvalCompareDetails', () => {
     })
 
     expect(screen.getAllByText('cart-timeout output')).toHaveLength(2)
-    expect(rootEl).toHaveClass('eval-compare-details--plain')
     expect(
-      screen.getByRole('button', { name: 'Show run colour backdrops' })
-    ).toHaveAttribute('aria-pressed', 'false')
-
-    await fireEvent.click(
-      screen.getByRole('button', { name: 'Show run colour backdrops' })
-    )
-    expect(rootEl).not.toHaveClass('eval-compare-details--plain')
-    expect(
-      screen.getByRole('button', { name: 'Hide run colour backdrops' })
-    ).toHaveAttribute('aria-pressed', 'true')
+      within(headerSwitcher).getByRole('radio', { name: 'Read' })
+    ).toHaveAttribute('aria-checked', 'true')
   })
 
-  it('hides Steps error badge when zero step errors exist and omits Trace context', () => {
+  it('hides Steps error badge when zero step errors exist and omits Trace context', async () => {
     const baseRun = makeRun(
       'run-base',
       'gpt-5',
@@ -850,23 +896,24 @@ describe('EvalCompareDetails', () => {
       runColors: colors,
     })
 
-    const stepsSummary = screen.getByText('Steps').closest('summary')!
-    const stepsSection = stepsSummary.closest<HTMLElement>(
-      '[data-detail-section="steps"]'
+    const stepsTab = screen.getByRole('tab', { name: /^Steps/ })
+    await fireEvent.click(stepsTab)
+    const stepsSection = document.querySelector<HTMLElement>(
+      '.eval-detail-tabbody--steps'
     )!
     expect(stepsSection.querySelector('.active-step-banner')).toBeNull()
     expect(
       within(stepsSection).queryByRole('group', { name: 'Error navigation' })
     ).toBeNull()
-    expect(within(stepsSummary).queryByText(/err/)).toBeNull()
-    const stepsPager = within(stepsSection).getByRole('group', {
-      name: 'step navigation',
-    })
-    expect(stepsPager).toHaveTextContent('1 / 1 step')
+    expect(within(stepsTab).queryByText(/err/)).toBeNull()
+    expect(
+      within(stepsSection).queryByRole('group', { name: 'step navigation' })
+    ).toBeNull()
     const stepFields = within(stepsSection).getByRole('table', {
       name: 'Selected step fields',
     })
     const stepRow = within(stepFields).getByRole('group', { name: 'step' })
+    expect(stepRow).toHaveTextContent('1 / 1')
     expect(stepRow).toHaveTextContent('query_logs')
     expect(stepRow).not.toHaveTextContent('gpt-5 · base')
     expect(screen.queryByRole('region', { name: 'Trace context' })).toBeNull()
@@ -942,11 +989,16 @@ describe('EvalCompareDetails', () => {
       ['run-same', '#7bc6c4'],
     ])
 
-    renderWithContexts(EvalCompareDetails, { model, row, runColors: colors })
+    renderWithContexts(EvalCompareDetails, {
+      model,
+      row,
+      runColors: colors,
+    })
 
-    const stepsBubble = screen
-      .getByText('Steps')
-      .closest<HTMLElement>('[data-detail-section="steps"]')!
+    await fireEvent.click(screen.getByRole('tab', { name: /^Steps/ }))
+    const stepsBubble = document.querySelector<HTMLElement>(
+      '.eval-detail-tabbody--steps'
+    )!
     expect(
       within(stepsBubble).queryByRole('list', { name: 'Compared runs' })
     ).toBeNull()
@@ -961,6 +1013,7 @@ describe('EvalCompareDetails', () => {
     )
     expect(within(stepGroup).getByText('target_step')).toBeVisible()
 
+    await fireEvent.click(screen.getByRole('tab', { name: 'Results' }))
     const cardSections = [
       screen.getByRole('group', { name: 'reward comparison' }),
       screen.getByRole('group', { name: 'error_message' }),
@@ -1044,11 +1097,11 @@ describe('EvalCompareDetails', () => {
       onRequestStepDetail,
     })
 
-    // Collapse Steps first to prove pill jump re-opens it cleanly
-    const stepsSummary = screen.getByText('Steps').closest('summary')!
-    const stepsDetails = stepsSummary.closest('details')!
-    await fireEvent.click(stepsSummary)
-    expect(stepsDetails.open).toBe(false)
+    // Starts on Results tab; pill jump switches directly to Steps tab and hydrates step payload cleanly
+    const resultsTab = screen.getByRole('tab', { name: 'Results' })
+    const stepsTab = screen.getByRole('tab', { name: /^Steps/ })
+    expect(resultsTab).toHaveAttribute('aria-selected', 'true')
+    expect(stepsTab).toHaveAttribute('aria-selected', 'false')
 
     await view.rerender({
       component: EvalCompareDetails,
@@ -1070,12 +1123,17 @@ describe('EvalCompareDetails', () => {
     })
 
     await waitFor(() => {
-      const updatedDetails = screen.getByText('Steps').closest('details')!
-      expect(updatedDetails.open).toBe(true)
+      expect(screen.getByRole('tab', { name: /^Steps/ })).toHaveAttribute(
+        'aria-selected',
+        'true'
+      )
       expect(screen.getByText('read_metrics')).toBeVisible()
       expect(
-        screen.getByRole('group', { name: 'step navigation' })
-      ).toHaveTextContent('1 / 2 steps')
+        screen.queryByRole('group', { name: 'step navigation' })
+      ).toBeNull()
+      expect(screen.getByRole('group', { name: 'step' })).toHaveTextContent(
+        '1 / 2'
+      )
     })
     expect(onRequestStepDetail).toHaveBeenCalledWith('run-base', 's-ok')
 
@@ -1204,9 +1262,10 @@ describe('EvalCompareDetails', () => {
       })
 
       expect(screen.queryByText('Tokens per step')).toBeNull()
-      const stepsSection = screen
-        .getByText('Steps')
-        .closest<HTMLElement>('[data-detail-section="steps"]')!
+      await fireEvent.click(screen.getByRole('tab', { name: /^Steps/ }))
+      const stepsSection = document.querySelector<HTMLElement>(
+        '.eval-detail-tabbody--steps'
+      )!
       expect(stepsSection).toBeVisible()
 
       // Cost is null everywhere, so the in-axis metric renders as plain text without a dropdown trigger and zero swatch legends exist.
@@ -1217,63 +1276,53 @@ describe('EvalCompareDetails', () => {
       expect(within(stepsSection).queryByText('Input')).toBeNull()
       expect(within(stepsSection).queryByText('Output')).toBeNull()
 
-      // All compared runs render crisp continuous trajectories (or solo dots) in their run colours with zero area fills.
+      // Base (1 step) and Target (2 steps) render crisp scatter dots (without heatmaps or attempt gutters).
       expect(stepsSection.querySelectorAll('.lc-area')).toHaveLength(0)
-      expect(stepsSection.querySelectorAll('.eval-step-area')).toHaveLength(0)
+      expect(stepsSection.querySelectorAll('.eval-step-line')).toHaveLength(0)
       expect(
         stepsSection.querySelectorAll('rect.histogram-bar__fill')
       ).toHaveLength(0)
-      const targetLine = stepsSection.querySelector(
-        'path.eval-step-line[data-step-series="case-1:run-target"]'
-      ) as SVGPathElement
-      expect(targetLine).not.toBeNull()
-      expect(targetLine.getAttribute('stroke')).toBe('#bcd943')
-      expect(targetLine.getAttribute('fill')).toBe('none')
+      expect(
+        stepsSection.querySelectorAll('path.heatmap-contour')
+      ).toHaveLength(0)
+      expect(
+        stepsSection.querySelector('.eval-step-chart__y-gutter')
+      ).toBeNull()
 
-      const baseSoloDot = stepsSection.querySelector(
+      const baseDot1 = stepsSection.querySelector(
         '[data-step-bar="run-base:b-m1"]'
       ) as SVGCircleElement
-      expect(baseSoloDot).not.toBeNull()
-      expect(baseSoloDot.tagName.toLowerCase()).toBe('circle')
-      expect(baseSoloDot.getAttribute('style')).toContain('#68a5d5')
+      expect(baseDot1).not.toBeNull()
+      expect(baseDot1.tagName.toLowerCase()).toBe('circle')
+      expect(baseDot1).toHaveClass('eval-step-scatter-dot')
+      expect(baseDot1.getAttribute('fill')).toBe('#68a5d5')
+
+      const targetDot2 = stepsSection.querySelector(
+        '[data-step-bar="run-target:t-m2"]'
+      ) as SVGCircleElement
+      expect(targetDot2).not.toBeNull()
+      expect(targetDot2.getAttribute('fill')).toBe('#bcd943')
 
       expect(
         within(stepsSection).queryByRole('list', { name: 'Compared runs' })
       ).toBeNull()
-      expect(stepsSection.querySelector('.eval-step-chart__top-cue')).toBeNull()
 
-      // Clicking Step 2 selects Step 2 (2 / 2 steps) while keeping ALL runs' series visible.
-      const plotRoot = stepsSection.querySelector('.lc-root-container')!
-      expect(plotRoot).not.toBeNull()
-      await fireEvent.click(plotRoot, { clientX: 290, clientY: 64 })
+      // Clicking Step 2 on the scatter plot selects diverging Step 2 (2 / 2: search_traces vs deepseek model) in side-by-side tinted cards.
+      const plotHost = stepsSection.querySelector(
+        '.eval-step-chart__plot-host'
+      ) as HTMLElement
+      expect(plotHost).not.toBeNull()
+      await fireEvent.click(plotHost, { clientX: 269, clientY: 24 })
       await waitFor(() => {
         expect(onRequestStepDetail).toHaveBeenCalledWith('run-target', 't-m2')
-        const pager = within(stepsSection).getByRole('group', {
-          name: 'step navigation',
-        })
-        expect(pager).toHaveTextContent('2 / 2 steps')
-        const stepRow = within(stepsSection).getByRole('group', {
-          name: 'step',
-        })
-        expect(stepRow).toHaveTextContent('deepseek')
         expect(
-          stepsSection.querySelector('[data-step-bar="run-target:t-m2"]')
-        ).toHaveClass('eval-step-dot--pinned')
-      })
-      expect(
-        stepsSection.querySelector('[data-step-bar="run-base:b-m1"]')
-      ).not.toBeNull()
-
-      // Clicking Step 1 near the top (y=36) snaps to base run (higher or preferred); clicking Step 1 selects Step 1 across both runs.
-      await fireEvent.click(plotRoot, { clientX: 60, clientY: 64 })
-      await waitFor(() => {
-        const pager = within(stepsSection).getByRole('group', {
-          name: 'step navigation',
-        })
-        expect(pager).toHaveTextContent('1 / 2 steps')
+          within(stepsSection).queryByRole('group', { name: 'step navigation' })
+        ).toBeNull()
         const stepRow = within(stepsSection).getByRole('group', {
           name: 'step',
         })
+        expect(stepRow).not.toHaveClass('item-state')
+        expect(stepRow).toHaveTextContent('2 / 2')
         expect(within(stepRow).getByText('sonnet (base):')).toHaveClass(
           'sr-only'
         )
@@ -1281,11 +1330,27 @@ describe('EvalCompareDetails', () => {
           'text-secondary'
         )
         expect(within(stepRow).getByText('deepseek:')).toHaveClass('sr-only')
+        expect(stepRow).toHaveTextContent('search_traces')
         expect(
-          stepsSection.querySelector(
-            'path.eval-step-line[data-step-series="case-1:run-target"]'
-          )
-        ).not.toBeNull()
+          stepsSection.querySelector('[data-step-bar="run-target:t-m2"]')
+        ).toHaveAttribute('data-selected', 'true')
+      })
+      expect(
+        stepsSection.querySelector('[data-step-bar="run-base:b-m1"]')
+      ).not.toBeNull()
+
+      // Clicking Step 1 on Base dot selects Step 1 across both runs, collapsing matching model turns to concise `model`.
+      await fireEvent.click(plotHost, { clientX: 124, clientY: 24 })
+      await waitFor(() => {
+        const stepRow = within(stepsSection).getByRole('group', {
+          name: 'step',
+        })
+        expect(stepRow).toHaveTextContent('1 / 2')
+        expect(stepRow).toHaveTextContent('model')
+        expect(stepRow.querySelector('.compare-step-metric-card')).toBeNull()
+        expect(
+          stepsSection.querySelector('[data-step-bar="run-base:b-m1"]')
+        ).toHaveAttribute('data-selected', 'true')
       })
     } finally {
       widthSpy.mockRestore()
@@ -1355,26 +1420,26 @@ describe('EvalCompareDetails', () => {
         ]),
       })
 
-      const stepsSection = screen
-        .getByText('Steps')
-        .closest<HTMLElement>('[data-detail-section="steps"]')!
-      // Passing point keeps its run colour; failed step paints a red error dot directly.
+      await fireEvent.click(screen.getByRole('tab', { name: /^Steps/ }))
+      const stepsSection = document.querySelector<HTMLElement>(
+        '.eval-detail-tabbody--steps'
+      )!
+      // Passing step renders run-coloured scatter dot; failed step renders crisp red var(--color-error) scatter dot.
       const baseDot = stepsSection.querySelector(
         '[data-step-bar="run-base:b-m1"]'
       )!
       expect(baseDot.tagName.toLowerCase()).toBe('circle')
       expect(baseDot.getAttribute('data-step-bar-error')).toBeNull()
-      expect(baseDot.getAttribute('style')).toContain('#68a5d5')
+      expect(baseDot).toHaveClass('eval-step-scatter-dot')
+      expect(baseDot.getAttribute('fill')).toBe('#68a5d5')
 
       const failedDot = stepsSection.querySelector(
         '[data-step-bar="run-target:t-m1"]'
       )!
       expect(failedDot.tagName.toLowerCase()).toBe('circle')
-      expect(failedDot).toHaveClass('eval-step-error-dot')
+      expect(failedDot).toHaveClass('eval-step-scatter-dot--error')
       expect(failedDot.getAttribute('data-step-bar-error')).toBe('true')
-      expect(failedDot.getAttribute('style')).toContain(
-        '--step-dot-color: var(--color-error)'
-      )
+      expect(failedDot.getAttribute('fill')).toBe('var(--color-error)')
       expect(
         stepsSection.querySelectorAll('rect.eval-step-bar__error-pill')
       ).toHaveLength(0)
@@ -1489,11 +1554,12 @@ describe('EvalCompareDetails', () => {
     })
     const alert = screen.getByRole('alert')
     expect(alert.textContent).toContain('Could not refresh comparison details.')
-    expect(screen.getAllByText('other-case output')).toHaveLength(2)
     await fireEvent.click(within(alert).getByRole('button', { name: 'Retry' }))
     expect(onRetry).toHaveBeenCalledOnce()
+    await fireEvent.click(screen.getByRole('tab', { name: 'Results' }))
+    expect(screen.getAllByText('other-case output')).toHaveLength(2)
 
-    // Explicit runDisplayNames override disambiguates labels across comparison cards and Steps legend.
+    // Explicit runDisplayNames override disambiguates labels across comparison cards and Steps tab.
     await view.rerender({
       component: EvalCompareDetails,
       componentProps: {
@@ -1509,6 +1575,7 @@ describe('EvalCompareDetails', () => {
     const graderGroup = screen.getByRole('group', { name: 'reward comparison' })
     expect(within(graderGroup).getByText('sonnet (prompt-a)')).toBeVisible()
     expect(within(graderGroup).getByText('gpt-5 (prompt-b)')).toBeVisible()
+    await fireEvent.click(screen.getByRole('tab', { name: /^Steps/ }))
     const disambiguatedStepGroup = screen.getByRole('group', { name: 'step' })
     expect(
       within(disambiguatedStepGroup).getByText('sonnet (prompt-a) (base):')
@@ -1653,14 +1720,19 @@ describe('EvalCompareDetails', () => {
         onRequestStepDetail,
       })
 
-      const stepsSection = screen
-        .getByText('Steps')
-        .closest<HTMLElement>('[data-detail-section="steps"]')!
+      await fireEvent.click(screen.getByRole('tab', { name: /^Steps/ }))
+      const stepsSection = document.querySelector<HTMLElement>(
+        '.eval-detail-tabbody--steps'
+      )!
 
       // Defaults to Step 2 where target failed, and hydrates BOTH runs present at Step 2!
       expect(
-        within(stepsSection).getByRole('group', { name: 'step navigation' })
-      ).toHaveTextContent('2 / 2 steps')
+        within(stepsSection).queryByRole('group', { name: 'step navigation' })
+      ).toBeNull()
+      const stepGroup = within(stepsSection).getByRole('group', {
+        name: 'step',
+      })
+      expect(stepGroup).toHaveTextContent('2 / 2')
       expect(
         within(stepsSection).getByRole('group', { name: 'Error navigation' })
       ).toHaveTextContent('[1/1 err]')
@@ -1674,19 +1746,17 @@ describe('EvalCompareDetails', () => {
         within(stepsSection).queryByRole('button', { name: 'Show more' })
       ).toBeNull()
 
-      // Step 1 shows deduplicated shared `step` and shared `input`, differing tinted `output` without Show more, and per-run deltas.
-      await fireEvent.click(
-        within(stepsSection).getByRole('button', { name: 'Previous step' })
-      )
+      // Step 1 shows deduplicated shared `step` and shared `input`, differing tinted `output`, and side-by-side tinted metric cards.
+      const keyboardSurface = within(stepsSection).getByRole('application', {
+        name: 'Step tokens scatter chart',
+      })
+      await fireEvent.focus(keyboardSurface)
+      await fireEvent.keyDown(keyboardSurface, { key: 'ArrowLeft' })
+      await fireEvent.keyDown(keyboardSurface, { key: 'Enter' })
       await waitFor(() => {
-        expect(
-          within(stepsSection).getByRole('group', { name: 'step navigation' })
-        ).toHaveTextContent('1 / 2 steps')
+        expect(stepGroup).toHaveTextContent('1 / 2')
       })
 
-      const stepGroup = within(stepsSection).getByRole('group', {
-        name: 'step',
-      })
       expect(stepGroup).toHaveTextContent('reason')
       // Differing traceId/spanId pairs prevent collapsing identical tool/model names into one shared step row.
       expect(within(stepGroup).getByText('· base')).toBeVisible()
@@ -1726,6 +1796,18 @@ describe('EvalCompareDetails', () => {
       const outputGroup = within(stepsSection).getByRole('group', {
         name: 'output',
       })
+      expect(
+        within(outputGroup).queryByRole('radiogroup', {
+          name: 'step output diff view',
+        })
+      ).toBeNull()
+      const headerSwitcher = screen.getByRole('radiogroup', {
+        name: 'Comparison diff view',
+      })
+      expect(
+        within(headerSwitcher).getByRole('radio', { name: 'Read' })
+      ).toHaveAttribute('aria-checked', 'true')
+
       const tintedCards = outputGroup.querySelectorAll(
         '.compare-step-tinted-card'
       )
@@ -1734,7 +1816,7 @@ describe('EvalCompareDetails', () => {
         '--run-color: #68a5d5'
       )
       expect(
-        within(tintedCards[0]! as HTMLElement).getByText('base')
+        within(tintedCards[0]! as HTMLElement).getByText('· base')
       ).toBeVisible()
       expect(tintedCards[1]!.getAttribute('style')).toContain(
         '--run-color: #f0a65b'
@@ -1753,40 +1835,82 @@ describe('EvalCompareDetails', () => {
         within(outputGroup).queryByRole('group', { name: /JSON folding/ })
       ).toBeNull()
 
-      // Tinted cards obey EvalCompareDetails plain-backdrop toggle cleanly.
+      // Switching header mode to Unified diff drives step output diff cleanly alongside PaintBucket toggle.
       await fireEvent.click(
-        screen.getByRole('button', { name: 'Hide run colour backdrops' })
+        within(headerSwitcher).getByRole('radio', { name: 'Unified diff' })
       )
-      expect(document.querySelector('.eval-compare-details')).toHaveClass(
-        'eval-compare-details--plain'
+      expect(
+        within(outputGroup).getByRole('region', { name: /Unified diff$/ })
+      ).toBeVisible()
+      const detailRegion = screen.getByRole('region', {
+        name: 'Evaluation comparison details',
+      })
+      const stepsBackdropBtn = within(detailRegion).getByRole('button', {
+        name: 'Hide run colour backdrops',
+      })
+      await fireEvent.click(stepsBackdropBtn)
+      expect(detailRegion).toHaveClass('eval-compare-details--plain')
+      await fireEvent.click(
+        within(detailRegion).getByRole('button', {
+          name: 'Show run colour backdrops',
+        })
       )
+      expect(detailRegion).not.toHaveClass('eval-compare-details--plain')
 
-      // Per-run duration, tokens, cost, and trace_id render dot-keyed rows with deltas and · base label.
+      // Per-run duration, tokens, and cost render side-by-side tinted cards (without outer .item-state hover or <thead> tables) and trace_id is omitted.
       const durationGroup = within(stepsSection).getByRole('group', {
         name: 'duration',
       })
-      expect(within(durationGroup).getByText('1.000 s')).toBeVisible()
-      expect(within(durationGroup).getByText('1.500 s')).toBeVisible()
-      expect(within(durationGroup).getByText('+500.0 ms')).toBeVisible()
-      expect(within(durationGroup).getByText('· base')).toBeVisible()
+      expect(durationGroup).not.toHaveClass('item-state')
+      expect(durationGroup.querySelector('table')).toBeNull()
+      const durationPair = durationGroup.querySelector('.compare-read-pair')!
+      expect(durationPair).not.toBeNull()
+      const durationBaseCard = durationPair.querySelector<HTMLElement>(
+        '.compare-step-metric-card[data-compare-side="base"]'
+      )!
+      const durationTargetCard = durationPair.querySelector<HTMLElement>(
+        '.compare-step-metric-card[data-compare-side="target"]'
+      )!
+      expect(durationBaseCard).toHaveTextContent('gpt-5')
+      expect(durationBaseCard).toHaveTextContent('· base')
+      expect(durationBaseCard).toHaveTextContent('1.000 s')
+      expect(durationTargetCard).toHaveTextContent('claude-sonnet')
+      expect(durationTargetCard).toHaveTextContent('1.500 s')
+      expect(durationTargetCard).toHaveTextContent('+500.0 ms')
 
       const tokensGroup = within(stepsSection).getByRole('group', {
         name: 'tokens',
       })
-      expect(
-        within(tokensGroup).getByText('500 (400 in / 100 out)')
-      ).toBeVisible()
-      expect(
-        within(tokensGroup).getByText('800 (600 in / 200 out)')
-      ).toBeVisible()
-      expect(within(tokensGroup).getByText('+300')).toBeVisible()
+      expect(tokensGroup).not.toHaveClass('item-state')
+      expect(tokensGroup.querySelector('table')).toBeNull()
+      const tokensPair = tokensGroup.querySelector('.compare-read-pair')!
+      const tokensBaseCard = tokensPair.querySelector<HTMLElement>(
+        '.compare-step-metric-card[data-compare-side="base"]'
+      )!
+      const tokensTargetCard = tokensPair.querySelector<HTMLElement>(
+        '.compare-step-metric-card[data-compare-side="target"]'
+      )!
+      expect(tokensBaseCard).toHaveTextContent('500')
+      expect(tokensBaseCard).toHaveTextContent('(400 in / 100 out)')
+      expect(tokensTargetCard).toHaveTextContent('800')
+      expect(tokensTargetCard).toHaveTextContent('(600 in / 200 out)')
+      expect(tokensTargetCard).toHaveTextContent('+300')
 
       const costGroup = within(stepsSection).getByRole('group', {
         name: 'cost',
       })
-      expect(within(costGroup).getByText('$0.0100')).toBeVisible()
-      expect(within(costGroup).getByText('$0.0200')).toBeVisible()
-      expect(within(costGroup).getByText('+$0.0100')).toBeVisible()
+      expect(costGroup).not.toHaveClass('item-state')
+      expect(costGroup.querySelector('table')).toBeNull()
+      const costPair = costGroup.querySelector('.compare-read-pair')!
+      const costBaseCard = costPair.querySelector<HTMLElement>(
+        '.compare-step-metric-card[data-compare-side="base"]'
+      )!
+      const costTargetCard = costPair.querySelector<HTMLElement>(
+        '.compare-step-metric-card[data-compare-side="target"]'
+      )!
+      expect(costBaseCard).toHaveTextContent('$0.0100')
+      expect(costTargetCard).toHaveTextContent('$0.0200')
+      expect(costTargetCard).toHaveTextContent('+$0.0100')
 
       expect(
         within(stepsSection).queryByRole('group', { name: 'trace_id' })
@@ -1860,9 +1984,10 @@ describe('EvalCompareDetails', () => {
       ]),
     })
 
-    const stepsSection = screen
-      .getByText('Steps')
-      .closest<HTMLElement>('[data-detail-section="steps"]')!
+    await fireEvent.click(screen.getByRole('tab', { name: /^Steps/ }))
+    const stepsSection = document.querySelector<HTMLElement>(
+      '.eval-detail-tabbody--steps'
+    )!
     const stepGroup = within(stepsSection).getByRole('group', { name: 'step' })
     expect(within(stepGroup).queryByText('· base')).toBeNull()
     expect(within(stepGroup).getByText('bash_command')).toBeVisible()
@@ -2099,14 +2224,15 @@ describe('EvalCompareDetails', () => {
       runColors,
     })
 
-    // Shared case: single Test case target and Test case input tables inline inside Results.
+    // Shared case: single Test case input precedes output comparison and Test case target inline inside Results.
     const resultsWrap = document.querySelector(
-      '[data-detail-section="results"]'
+      '.eval-detail-tabbody--result'
     ) as HTMLElement
     expect(screen.queryByText('Input', { selector: 'summary span' })).toBeNull()
-    expect(
-      within(resultsWrap).getByRole('table', { name: 'Test case target' })
-    ).toHaveTextContent('pool exhaustion')
+    const sharedTargetTable = within(resultsWrap).getByRole('table', {
+      name: 'Test case target',
+    })
+    expect(sharedTargetTable).toHaveTextContent('pool exhaustion')
     expect(
       within(resultsWrap).queryByRole('group', { name: 'target comparison' })
     ).toBeNull()
@@ -2117,8 +2243,23 @@ describe('EvalCompareDetails', () => {
     expect(
       within(resultsWrap).queryByRole('group', { name: 'input comparison' })
     ).toBeNull()
+    const sharedOutputGroup = within(resultsWrap).getByRole('group', {
+      name: 'output comparison',
+    })
+    expect(
+      Boolean(
+        sharedInputTable.compareDocumentPosition(sharedOutputGroup) &
+        Node.DOCUMENT_POSITION_FOLLOWING
+      )
+    ).toBe(true)
+    expect(
+      Boolean(
+        sharedOutputGroup.compareDocumentPosition(sharedTargetTable) &
+        Node.DOCUMENT_POSITION_FOLLOWING
+      )
+    ).toBe(true)
 
-    // Drifted case: target and input both split into per-run tinted cards inside Results.
+    // Drifted case: drifted input comparison renders before output comparison and target comparison inside Results.
     await view.rerender({
       component: EvalCompareDetails,
       componentProps: {
@@ -2139,7 +2280,7 @@ describe('EvalCompareDetails', () => {
     ).toHaveLength(2)
     expect(within(targetCompareGroup).getByText('Expected v1')).toBeVisible()
     expect(within(targetCompareGroup).getByText('Expected v2')).toBeVisible()
-    expect(within(targetCompareGroup).getByText('base')).toBeVisible()
+    expect(within(targetCompareGroup).getByText('· base')).toBeVisible()
 
     expect(
       within(resultsWrap).queryByRole('table', { name: 'Test case input' })
@@ -2147,6 +2288,21 @@ describe('EvalCompareDetails', () => {
     const inputCompareGroup = within(resultsWrap).getByRole('group', {
       name: 'input comparison',
     })
+    const driftedOutputGroup = within(resultsWrap).getByRole('group', {
+      name: 'output comparison',
+    })
+    expect(
+      Boolean(
+        inputCompareGroup.compareDocumentPosition(driftedOutputGroup) &
+        Node.DOCUMENT_POSITION_FOLLOWING
+      )
+    ).toBe(true)
+    expect(
+      Boolean(
+        driftedOutputGroup.compareDocumentPosition(targetCompareGroup) &
+        Node.DOCUMENT_POSITION_FOLLOWING
+      )
+    ).toBe(true)
     expect(inputCompareGroup).toHaveTextContent(/differs/)
     expect(
       inputCompareGroup.querySelectorAll('.compare-step-tinted-card')
@@ -2260,7 +2416,7 @@ describe('EvalCompareDetails', () => {
     view.unmount()
   })
 
-  it('auto-enables inline output diff on overlapping text, renders base cleanly, preserves canonical copy, and resets manual override on case or base switch', async () => {
+  it('defaults Results header switcher to Read, switches to Unified diff, preserves canonical copy, supports keyboard navigation, and resets override on case or base switch', async () => {
     const baseRun = makeRun('run-base', 'gpt-5', [
       makeCase({
         id: 'case-overlap',
@@ -2347,47 +2503,64 @@ describe('EvalCompareDetails', () => {
     })
 
     const outputGroup = screen.getByRole('group', { name: 'output comparison' })
-    const diffBtn = within(outputGroup).getByRole('button', { name: 'Diff' })
-    expect(diffBtn).toHaveAttribute('aria-pressed', 'true')
+    expect(
+      within(outputGroup).queryByRole('radiogroup', {
+        name: 'output diff view',
+      })
+    ).toBeNull()
+    const switcher = screen.getByRole('radiogroup', {
+      name: 'Comparison diff view',
+    })
+    const readRadio = within(switcher).getByRole('radio', { name: 'Read' })
+    const unifiedRadio = within(switcher).getByRole('radio', {
+      name: 'Unified diff',
+    })
+    const splitRadio = within(switcher).getByRole('radio', {
+      name: 'Split diff',
+    })
+    expect(readRadio).toHaveAttribute('aria-checked', 'true')
+    expect(unifiedRadio).toHaveAttribute('aria-checked', 'false')
+    expect(splitRadio).toHaveAttribute('aria-checked', 'false')
 
-    const cards = outputGroup.querySelectorAll<HTMLElement>(
+    expect(readRadio).toHaveAttribute('data-tip', 'Read')
+    expect(readRadio).toHaveClass('tooltip', 'tooltip-bottom')
+    expect(unifiedRadio).toHaveAttribute('data-tip', 'Unified diff')
+    expect(unifiedRadio).toHaveClass('tooltip', 'tooltip-bottom')
+    expect(splitRadio).toHaveAttribute('data-tip', 'Split diff')
+    expect(splitRadio).toHaveClass('tooltip', 'tooltip-bottom')
+
+    // Read default shows Base and Target side-by-side pair structure.
+    expect(
+      outputGroup.querySelector('.stacked-outputs.compare-read-pair')
+    ).not.toBeNull()
+    const readCards = outputGroup.querySelectorAll<HTMLElement>(
       '.stacked-output-card'
     )
-    expect(cards).toHaveLength(2)
-    const baseCard = cards[0]!
-    const targetCard = cards[1]!
+    expect(readCards).toHaveLength(2)
 
-    // Base card stays reference AttributeValueView without <del>/<ins>
-    expect(baseCard.querySelector('del')).toBeNull()
-    expect(baseCard.querySelector('ins')).toBeNull()
-    expect(
-      within(baseCard).getByText(
-        'Check connection pool metrics and restart checkout-api.'
-      )
-    ).toBeVisible()
+    // Switch to Unified via Right arrow (no noisy .eval-diff__unified-head bar).
+    await fireEvent.keyDown(readRadio, { key: 'ArrowRight' })
+    expect(unifiedRadio).toHaveAttribute('aria-checked', 'true')
 
-    // Target card shows quiet inline <del> and <ins> segments
-    const delText = Array.from(targetCard.querySelectorAll('del')).map(
-      el => el.textContent
-    )
-    const insText = Array.from(targetCard.querySelectorAll('ins')).map(
-      el => el.textContent
-    )
-    expect(delText).toEqual(['restart', 'api'])
-    expect(insText).toEqual(['scale', 'db'])
-
-    // Copy actions stay bound to canonical telemetry outputs even when Diff is ON
-    await fireEvent.click(
-      within(targetCard).getByRole('button', {
-        name: 'Copy claude-sonnet output',
-      })
-    )
-    await waitFor(() => {
-      expect(copyText).toHaveBeenCalledWith(
-        'Check connection pool metrics and scale checkout-db.'
-      )
+    const unifiedSurface = within(outputGroup).getByRole('region', {
+      name: /Unified diff$/,
     })
+    expect(unifiedSurface.querySelector('.eval-diff__unified-head')).toBeNull()
+    expect(
+      within(unifiedSurface).queryByRole('button', { name: /^Copy / })
+    ).toBeNull()
+    expect(
+      Array.from(unifiedSurface.querySelectorAll('del')).map(
+        el => el.textContent
+      )
+    ).toEqual(['restart', 'api'])
+    expect(
+      Array.from(unifiedSurface.querySelectorAll('ins')).map(
+        el => el.textContent
+      )
+    ).toEqual(['scale', 'db'])
 
+    // Group copy action stays bound to canonical telemetry outputs in Unified mode.
     copyText.mockClear()
     await fireEvent.click(
       within(outputGroup).getByRole('button', { name: 'Copy compared outputs' })
@@ -2398,17 +2571,34 @@ describe('EvalCompareDetails', () => {
       )
     })
 
-    // Manual OFF override switches target card back to plain AttributeValueView
-    await fireEvent.click(diffBtn)
-    expect(diffBtn).toHaveAttribute('aria-pressed', 'false')
-    expect(targetCard.querySelector('del')).toBeNull()
+    // Switching back to Read via Left arrow renders formatted Base and Target cards with per-card copy.
+    await fireEvent.keyDown(unifiedRadio, { key: 'ArrowLeft' })
+    expect(readRadio).toHaveAttribute('aria-checked', 'true')
+    const cards = outputGroup.querySelectorAll<HTMLElement>(
+      '.stacked-output-card'
+    )
+    expect(cards).toHaveLength(2)
+    expect(cards[1]!.querySelector('del')).toBeNull()
     expect(
-      within(targetCard).getByText(
+      within(cards[1]!).getByText(
         'Check connection pool metrics and scale checkout-db.'
       )
     ).toBeVisible()
+    copyText.mockClear()
+    await fireEvent.click(
+      within(cards[1]!).getByRole('button', {
+        name: 'Copy claude-sonnet output',
+      })
+    )
+    await waitFor(() => {
+      expect(copyText).toHaveBeenCalledWith(
+        'Check connection pool metrics and scale checkout-db.'
+      )
+    })
 
-    // Switching to an unrelated-prose case resets manual override and auto-disables Diff
+    // Switch to Unified, then switch case -> manual override resets back to Read default.
+    await fireEvent.click(unifiedRadio)
+    expect(unifiedRadio).toHaveAttribute('aria-checked', 'true')
     await view.rerender({
       component: EvalCompareDetails,
       componentProps: {
@@ -2417,24 +2607,28 @@ describe('EvalCompareDetails', () => {
         runColors,
       },
     })
-    const unrelatedDiffBtn = within(
-      screen.getByRole('group', { name: 'output comparison' })
-    ).getByRole('button', { name: 'Diff' })
-    expect(unrelatedDiffBtn).toHaveAttribute('aria-pressed', 'false')
+    const unrelatedSwitcher = screen.getByRole('radiogroup', {
+      name: 'Comparison diff view',
+    })
+    expect(
+      within(unrelatedSwitcher).getByRole('radio', { name: 'Read' })
+    ).toHaveAttribute('aria-checked', 'true')
 
-    // Manual ON on low-overlap case shows muted skip note + plain output
-    await fireEvent.click(unrelatedDiffBtn)
-    expect(unrelatedDiffBtn).toHaveAttribute('aria-pressed', 'true')
+    // Manual Unified selection on low-overlap case renders line-level diff cleanly without word noise.
+    await fireEvent.click(
+      within(unrelatedSwitcher).getByRole('radio', { name: 'Unified diff' })
+    )
+    const lowDiffSurface = within(
+      screen.getByRole('group', { name: 'output comparison' })
+    ).getByRole('region', { name: /Unified diff$/ })
+    expect(lowDiffSurface.querySelector('del')).toBeNull()
     expect(
-      screen.getByText('Diff skipped: outputs differ completely')
-    ).toBeVisible()
-    expect(
-      screen.getByText(
+      within(lowDiffSurface).getByText(
         'HTTP/2 multiplexes binary frames over a single TCP stream.'
       )
     ).toBeVisible()
 
-    // Switching base run resets manual override back to auto behavior
+    // Switching base run resets manual override back to Read default.
     await view.rerender({
       component: EvalCompareDetails,
       componentProps: {
@@ -2443,19 +2637,17 @@ describe('EvalCompareDetails', () => {
         runColors,
       },
     })
+    const resetSwitcher = screen.getByRole('radiogroup', {
+      name: 'Comparison diff view',
+    })
     expect(
-      within(
-        screen.getByRole('group', { name: 'output comparison' })
-      ).getByRole('button', { name: 'Diff' })
-    ).toHaveAttribute('aria-pressed', 'false')
-    expect(
-      screen.queryByText('Diff skipped: outputs differ completely')
-    ).toBeNull()
+      within(resetSwitcher).getByRole('radio', { name: 'Read' })
+    ).toHaveAttribute('aria-checked', 'true')
 
     view.unmount()
   })
 
-  it('diffs key-sorted JSON without fake key-order noise and hides Diff when base or candidate output is absent', async () => {
+  it('diffs key-sorted JSON without fake key-order noise and omits mode switcher when base or candidate output is absent', async () => {
     const baseRun = makeRun('run-base', 'gpt-5', [
       makeCase({
         id: 'case-json-same',
@@ -2552,18 +2744,24 @@ describe('EvalCompareDetails', () => {
       ['run-target', '#f0a65b'],
     ])
 
-    // Identical after key sorting -> Diff starts OFF, shows Identical to base when toggled ON
+    // Identical after key sorting -> defaults to Read, shows Identical to base in Unified.
     const view = renderWithContexts(EvalCompareDetails, {
       model,
       row: model.rows[0]!,
       runColors,
     })
-    const diffBtnSame = screen.getByRole('button', { name: 'Diff' })
-    expect(diffBtnSame).toHaveAttribute('aria-pressed', 'false')
-    await fireEvent.click(diffBtnSame)
+    const sameSwitcher = screen.getByRole('radiogroup', {
+      name: 'Comparison diff view',
+    })
+    expect(
+      within(sameSwitcher).getByRole('radio', { name: 'Read' })
+    ).toHaveAttribute('aria-checked', 'true')
+    await fireEvent.click(
+      within(sameSwitcher).getByRole('radio', { name: 'Unified diff' })
+    )
     expect(screen.getByText('Identical to base')).toBeVisible()
 
-    // Reordered keys + single changed value -> Diff auto-ON, highlights only 500 -> 503
+    // Reordered keys + single changed value -> resets to Read on case switch, Unified highlights only 500 -> 503 with mono enabled.
     await view.rerender({
       component: EvalCompareDetails,
       componentProps: {
@@ -2572,21 +2770,28 @@ describe('EvalCompareDetails', () => {
         runColors,
       },
     })
+    const editSwitcher = screen.getByRole('radiogroup', {
+      name: 'Comparison diff view',
+    })
+    expect(
+      within(editSwitcher).getByRole('radio', { name: 'Read' })
+    ).toHaveAttribute('aria-checked', 'true')
+    await fireEvent.click(
+      within(editSwitcher).getByRole('radio', { name: 'Unified diff' })
+    )
     const outputGroup = screen.getByRole('group', { name: 'output comparison' })
+    const diffRegion = within(outputGroup).getByRole('region', {
+      name: /Unified diff$/,
+    })
+    expect(diffRegion.closest('.eval-diff')).toHaveClass('eval-diff--mono')
     expect(
-      within(outputGroup).getByRole('button', { name: 'Diff' })
-    ).toHaveAttribute('aria-pressed', 'true')
-    const targetCard = outputGroup.querySelectorAll<HTMLElement>(
-      '.stacked-output-card'
-    )[1]!
-    expect(
-      Array.from(targetCard.querySelectorAll('del')).map(el => el.textContent)
+      Array.from(diffRegion.querySelectorAll('del')).map(el => el.textContent)
     ).toEqual(['500'])
     expect(
-      Array.from(targetCard.querySelectorAll('ins')).map(el => el.textContent)
+      Array.from(diffRegion.querySelectorAll('ins')).map(el => el.textContent)
     ).toEqual(['503'])
 
-    // No base output -> Diff button omitted
+    // No base output -> mode switcher omitted.
     await view.rerender({
       component: EvalCompareDetails,
       componentProps: {
@@ -2596,23 +2801,17 @@ describe('EvalCompareDetails', () => {
       },
     })
     expect(
-      within(
-        screen.getByRole('group', { name: 'output comparison' })
-      ).queryByRole('button', { name: 'Diff' })
+      screen.queryByRole('radiogroup', { name: 'Comparison diff view' })
     ).toBeNull()
 
     view.unmount()
   })
 
-  it('pairs k=3 multi-trial outputs by qualifier, handles too-large fallback, and supports expandable long diffs', async () => {
-    const style = document.createElement('div').style
-    style.lineHeight = '21px'
-    const getComputedStyleSpy = vi
-      .spyOn(window, 'getComputedStyle')
-      .mockReturnValue(style)
-    const scrollHeightSpy = vi
-      .spyOn(HTMLElement.prototype, 'scrollHeight', 'get')
-      .mockReturnValue(240)
+  it('pairs k=3 multi-trial outputs, expands collapsed context blocks, supports Split at >=560px with narrow fallback, and handles too-large fallbacks', async () => {
+    let mockedWidth = 680
+    const clientWidthSpy = vi
+      .spyOn(HTMLElement.prototype, 'clientWidth', 'get')
+      .mockImplementation(() => mockedWidth)
 
     try {
       const longBase = Array.from({ length: 1600 }, (_, i) => `tok${i}`).join(
@@ -2621,6 +2820,13 @@ describe('EvalCompareDetails', () => {
       const longEdited = Array.from({ length: 1600 }, (_, i) =>
         i === 1599 ? 'edited_tok' : `tok${i}`
       ).join(' ')
+      const longLinesBase = Array.from(
+        { length: 16 },
+        (_, i) => `step log line ${i + 1}`
+      ).join('\n')
+      const longLinesTarget = Array.from({ length: 16 }, (_, i) =>
+        i === 14 ? 'step log line 15 updated' : `step log line ${i + 1}`
+      ).join('\n')
 
       const baseRun = makeRun('run-base', 'gpt-5', [
         makeCase({
@@ -2652,9 +2858,21 @@ describe('EvalCompareDetails', () => {
           ],
         }),
         makeCase({
+          id: 'case-context',
+          sourceCaseID: 'case-context',
+          ordinal: 1,
+          results: [
+            makeResult({
+              id: 'b-ctx',
+              caseID: 'case-context',
+              output: { kind: 'string', value: longLinesBase },
+            }),
+          ],
+        }),
+        makeCase({
           id: 'case-large',
           sourceCaseID: 'case-large',
-          ordinal: 1,
+          ordinal: 2,
           results: [
             makeResult({
               id: 'b-large',
@@ -2695,9 +2913,21 @@ describe('EvalCompareDetails', () => {
           ],
         }),
         makeCase({
+          id: 'case-context',
+          sourceCaseID: 'case-context',
+          ordinal: 1,
+          results: [
+            makeResult({
+              id: 't-ctx',
+              caseID: 'case-context',
+              output: { kind: 'string', value: longLinesTarget },
+            }),
+          ],
+        }),
+        makeCase({
           id: 'case-large',
           sourceCaseID: 'case-large',
-          ordinal: 1,
+          ordinal: 2,
           results: [
             makeResult({
               id: 't-large',
@@ -2720,43 +2950,92 @@ describe('EvalCompareDetails', () => {
         runColors,
       })
 
+      const k3HeaderSwitcher = screen.getByRole('radiogroup', {
+        name: 'Comparison diff view',
+      })
+      expect(
+        within(k3HeaderSwitcher).getByRole('radio', { name: 'Read' })
+      ).toHaveAttribute('aria-checked', 'true')
+
       const outputGroup = screen.getByRole('group', {
         name: 'output comparison',
       })
+      // Read mode renders each repeat attempt (#1, #2, #3) in its own block with aligned Base | Target pairs and attempt label inside card headers.
+      const attemptBlocks = outputGroup.querySelectorAll<HTMLElement>(
+        '.compare-output-attempt'
+      )
+      expect(attemptBlocks).toHaveLength(3)
+      expect(attemptBlocks[0]).toHaveAttribute('aria-label', 'Attempt #1')
       expect(
-        within(outputGroup).getByRole('button', { name: 'Diff' })
-      ).toHaveAttribute('aria-pressed', 'true')
-
-      const targetCard = outputGroup.querySelectorAll<HTMLElement>(
-        '.stacked-output-card'
-      )[1]!
+        attemptBlocks[0]!.querySelector('.compare-attempt-heading')
+      ).toBeNull()
       expect(
-        Array.from(targetCard.querySelectorAll('del')).map(el => el.textContent)
-      ).toEqual(['B'])
+        attemptBlocks[0]!.querySelectorAll(
+          '.compare-read-pair .stacked-output-card'
+        )
+      ).toHaveLength(2)
       expect(
-        Array.from(targetCard.querySelectorAll('ins')).map(el => el.textContent)
-      ).toEqual(['C'])
-      expect(within(targetCard).getByText('Identical to base')).toBeVisible()
-      expect(
-        within(targetCard).getByText('Diff skipped: outputs differ completely')
+        within(
+          attemptBlocks[0]!.querySelector('.stacked-output-card__head')!
+        ).getByText('#1')
       ).toBeVisible()
       expect(
-        within(targetCard).getByText(
+        within(attemptBlocks[0]!).getByText('Check service A and B')
+      ).toBeVisible()
+      expect(
+        within(attemptBlocks[0]!).getByText('Check service A and C')
+      ).toBeVisible()
+      expect(attemptBlocks[2]).toHaveAttribute('aria-label', 'Attempt #3')
+      expect(
+        within(
+          attemptBlocks[2]!.querySelector('.stacked-output-card__head')!
+        ).getByText('#3')
+      ).toBeVisible()
+      expect(
+        within(attemptBlocks[2]!).getByText(
+          'Kubernetes pod evicted due to memory pressure'
+        )
+      ).toBeVisible()
+      expect(
+        within(attemptBlocks[2]!).getByText(
           'Grid columns align items vertically in CSS'
         )
       ).toBeVisible()
 
-      // Long inline diff uses ExpandableValue Show more / Show less
-      const showMoreBtn = within(targetCard).getByRole('button', {
-        name: 'Show more',
-      })
-      expect(showMoreBtn).toHaveAttribute('aria-expanded', 'false')
-      await fireEvent.click(showMoreBtn)
-      expect(
-        within(targetCard).getByRole('button', { name: 'Show less' })
-      ).toHaveAttribute('aria-expanded', 'true')
+      await fireEvent.click(
+        within(k3HeaderSwitcher).getByRole('radio', { name: 'Unified diff' })
+      )
 
-      // Token-cap case (>1500 tokens): Diff starts OFF and manual ON shows too-large skip note
+      expect(
+        Array.from(outputGroup.querySelectorAll('del')).map(
+          el => el.textContent
+        )
+      ).toEqual(['B'])
+      expect(
+        Array.from(outputGroup.querySelectorAll('ins')).map(
+          el => el.textContent
+        )
+      ).toEqual(['C'])
+      expect(within(outputGroup).getByText('Identical to base')).toBeVisible()
+      expect(
+        within(outputGroup).getByText(
+          'Grid columns align items vertically in CSS'
+        )
+      ).toBeVisible()
+
+      // Split mode keeps run names in column heads without duplicating #1 when the attempt header sits above.
+      await fireEvent.click(
+        within(k3HeaderSwitcher).getByRole('radio', { name: 'Split diff' })
+      )
+      const k3SplitHeads = outputGroup.querySelectorAll(
+        '.eval-diff__split-head'
+      )
+      expect(k3SplitHeads.length).toBeGreaterThan(0)
+      expect(
+        within(k3SplitHeads[0]! as HTMLElement).queryByText('#1')
+      ).toBeNull()
+
+      // Long context block collapses unchanged lines until clicked and supports Split at >= 560px.
       await view.rerender({
         component: EvalCompareDetails,
         componentProps: {
@@ -2765,24 +3044,85 @@ describe('EvalCompareDetails', () => {
           runColors,
         },
       })
-      const largeDiffBtn = within(
-        screen.getByRole('group', { name: 'output comparison' })
-      ).getByRole('button', { name: 'Diff' })
-      expect(largeDiffBtn).toHaveAttribute('aria-pressed', 'false')
+      const ctxSwitcher = screen.getByRole('radiogroup', {
+        name: 'Comparison diff view',
+      })
+      await fireEvent.click(
+        within(ctxSwitcher).getByRole('radio', { name: 'Unified diff' })
+      )
+      const ctxGroup = screen.getByRole('group', { name: 'output comparison' })
+      expect(within(ctxGroup).queryByText('step log line 1')).toBeNull()
+      const expandContextBtn = within(ctxGroup).getByRole('button', {
+        name: /Show \d+ unchanged lines/,
+      })
+      await fireEvent.click(expandContextBtn)
+      expect(within(ctxGroup).getByText('step log line 1')).toBeVisible()
 
-      await fireEvent.click(largeDiffBtn)
-      expect(largeDiffBtn).toHaveAttribute('aria-pressed', 'true')
+      await fireEvent.click(
+        within(ctxSwitcher).getByRole('radio', { name: 'Split diff' })
+      )
+      expect(
+        within(ctxGroup).getByRole('region', { name: /Split diff$/ })
+      ).toBeVisible()
+      expect(
+        ctxGroup.querySelector('.eval-diff[data-diff-mode="split"]')
+      ).not.toBeNull()
+
+      // Below 560px, Split automatically renders Unified layout so columns never crush.
+      mockedWidth = 420
+      await view.rerender({
+        component: EvalCompareDetails,
+        componentProps: {
+          model,
+          row: model.rows[2]!,
+          runColors,
+        },
+      })
+      const largeSwitcher = screen.getByRole('radiogroup', {
+        name: 'Comparison diff view',
+      })
+      expect(
+        within(largeSwitcher).getByRole('radio', { name: 'Read' })
+      ).toHaveAttribute('aria-checked', 'true')
+      await fireEvent.click(
+        within(largeSwitcher).getByRole('radio', { name: 'Split diff' })
+      )
       expect(screen.getByText('Diff skipped: output too large')).toBeVisible()
       expect(screen.getByText(longEdited)).toBeVisible()
 
+      await view.rerender({
+        component: EvalCompareDetails,
+        componentProps: {
+          model,
+          row: model.rows[1]!,
+          runColors,
+        },
+      })
+      const narrowGroup = screen.getByRole('group', {
+        name: 'output comparison',
+      })
+      const narrowSwitcher = screen.getByRole('radiogroup', {
+        name: 'Comparison diff view',
+      })
+      await fireEvent.click(
+        within(narrowSwitcher).getByRole('radio', { name: 'Split diff' })
+      )
+      expect(
+        narrowGroup.querySelector(
+          '.eval-diff[data-requested-diff-mode="split"][data-diff-mode="unified"]'
+        )
+      ).not.toBeNull()
+      expect(
+        within(narrowGroup).getByRole('region', { name: /Unified diff$/ })
+      ).toBeVisible()
+
       view.unmount()
     } finally {
-      getComputedStyleSpy.mockRestore()
-      scrollHeightSpy.mockRestore()
+      clientWidthSpy.mockRestore()
     }
   })
 
-  it('handles 3-run comparisons with mixed identical and diff cards and preserves multiline whitespace without injection', () => {
+  it('scopes a 3-run Compare model to Base plus activeTargetRunID and renders Unified line diff cleanly', async () => {
     const baseText = 'Line 1: check pool\n  Line 2: restart api'
     const editedText = 'Line 1: check metrics\n  Line 2: restart api'
     const baseRun = makeRun('run-base', 'gpt-5', [
@@ -2817,41 +3157,66 @@ describe('EvalCompareDetails', () => {
     ])
 
     const model = buildEvalComparison(baseRun, [identicalRun, editedRun])
-    renderWithContexts(EvalCompareDetails, {
+    const runColors = new Map([
+      ['run-base', '#68a5d5'],
+      ['run-same', '#8bd3b3'],
+      ['run-edit', '#f0a65b'],
+    ])
+    const view = renderWithContexts(EvalCompareDetails, {
       model,
       row: model.rows[0]!,
-      runColors: new Map([
-        ['run-base', '#68a5d5'],
-        ['run-same', '#8bd3b3'],
-        ['run-edit', '#f0a65b'],
-      ]),
+      activeTargetRunID: 'run-edit',
+      runColors,
     })
 
+    // Results graders show strictly Base + run-edit (at most 2 runs).
+    const graderGroup = screen.getByRole('group', { name: 'reward comparison' })
+    expect(graderGroup.querySelectorAll('.compare-grade-item')).toHaveLength(2)
+    expect(within(graderGroup).queryByText('o3-mini')).toBeNull()
+    expect(within(graderGroup).getByText('claude-sonnet')).toBeVisible()
+
     const outputGroup = screen.getByRole('group', { name: 'output comparison' })
-    expect(
-      within(outputGroup).getByRole('button', { name: 'Diff' })
-    ).toHaveAttribute('aria-pressed', 'true')
-
-    const cards = outputGroup.querySelectorAll<HTMLElement>(
-      '.stacked-output-card'
+    const switcher = screen.getByRole('radiogroup', {
+      name: 'Comparison diff view',
+    })
+    await fireEvent.click(
+      within(switcher).getByRole('radio', { name: 'Unified diff' })
     )
-    expect(cards).toHaveLength(3)
-    expect(within(cards[1]!).getByText('Identical to base')).toBeVisible()
-
-    const editedCard = cards[2]!
+    const unified = within(outputGroup).getByRole('region', {
+      name: /Unified diff$/,
+    })
     expect(
-      Array.from(editedCard.querySelectorAll('del')).map(el => el.textContent)
+      Array.from(unified.querySelectorAll('del')).map(el => el.textContent)
     ).toEqual(['pool'])
     expect(
-      Array.from(editedCard.querySelectorAll('ins')).map(el => el.textContent)
+      Array.from(unified.querySelectorAll('ins')).map(el => el.textContent)
     ).toEqual(['metrics'])
-    const diffContent = editedCard.querySelector('.detail-pair__content')
-    expect(diffContent?.textContent).toBe(
-      'Line 1: check poolmetrics\n  Line 2: restart api'
+    const removedLine = unified.querySelector('[data-diff-line-kind="removed"]')
+    const addedLine = unified.querySelector('[data-diff-line-kind="added"]')
+    expect(removedLine?.querySelector('.eval-diff__text')?.textContent).toBe(
+      'Line 1: check pool'
     )
+    expect(addedLine?.querySelector('.eval-diff__text')?.textContent).toBe(
+      'Line 1: check metrics'
+    )
+
+    // Switching activeTargetRunID swaps Detail to Base + o3-mini seamlessly.
+    await view.rerender({
+      component: EvalCompareDetails,
+      componentProps: {
+        model,
+        row: model.rows[0]!,
+        activeTargetRunID: 'run-same',
+        runColors,
+      },
+    })
+    expect(within(graderGroup).getByText('o3-mini')).toBeVisible()
+    expect(within(graderGroup).queryByText('claude-sonnet')).toBeNull()
+
+    view.unmount()
   })
 
-  it('keeps CompareStepTintedCard lead, body, and aside in 3 direct grid children when trialLabel is set', () => {
+  it('renders CompareStepTintedCard with a 2-row header-over-body flex-column layout', () => {
     const withTrial = renderWithContexts(CompareStepTintedCard, {
       runName: 'gpt-5',
       trialLabel: '#1',
@@ -2867,51 +3232,57 @@ describe('EvalCompareDetails', () => {
     )
     expect(cardWithTrial).not.toBeNull()
     const directChildren = Array.from(cardWithTrial!.children)
-    expect(directChildren).toHaveLength(3)
-    expect(directChildren[0]).toHaveClass('compare-step-tinted-card__lead')
+    expect(directChildren).toHaveLength(2)
+    expect(directChildren[0]).toHaveClass('compare-step-tinted-card__header')
     expect(directChildren[1]).toHaveClass('compare-step-tinted-card__body')
-    expect(directChildren[2]).toHaveClass('compare-step-tinted-card__aside')
 
-    const lead = cardWithTrial!.querySelector<HTMLElement>(
+    const header = cardWithTrial!.querySelector<HTMLElement>(
+      '.compare-step-tinted-card__header'
+    )!
+    const lead = header.querySelector<HTMLElement>(
       '.compare-step-tinted-card__lead'
     )!
     expect(lead.querySelector('.compare-step-tinted-card__dot')).not.toBeNull()
+    expect(within(lead).getByText('gpt-5')).toHaveClass(
+      'compare-step-tinted-card__name'
+    )
     expect(within(lead).getByText('#1')).toBeVisible()
+    const baseBadge = within(lead).getByText('· base')
+    expect(baseBadge).toHaveClass('text-secondary')
+
+    const aside = header.querySelector<HTMLElement>(
+      '.compare-step-tinted-card__aside'
+    )!
+    const copyWrap = aside.querySelector('.compare-step-tinted-card__copy')!
+    expect(copyWrap).not.toBeNull()
+    expect(
+      Boolean(
+        lead.compareDocumentPosition(aside) & Node.DOCUMENT_POSITION_FOLLOWING
+      )
+    ).toBe(true)
 
     const body = cardWithTrial!.querySelector<HTMLElement>(
       '.compare-step-tinted-card__body'
     )!
     expect(within(body).getByText('trial response')).toBeVisible()
-
-    const aside = cardWithTrial!.querySelector<HTMLElement>(
-      '.compare-step-tinted-card__aside'
-    )!
-    const baseBadge = within(aside).getByText('base')
-    const copyWrap = aside.querySelector('.compare-step-tinted-card__copy')!
-    expect(baseBadge).toBeVisible()
-    expect(copyWrap).not.toBeNull()
-    // Keep Copy to the left of flush-right base so scrolling content never crowds base.
-    expect(
-      Boolean(
-        copyWrap.compareDocumentPosition(baseBadge) &
-        Node.DOCUMENT_POSITION_FOLLOWING
-      )
-    ).toBe(true)
+    expect(body.querySelector('.sr-only')).toBeNull()
     withTrial.unmount()
 
     const withoutTrial = renderWithContexts(CompareStepTintedCard, {
-      runName: 'gpt-5',
+      runName: 'claude-sonnet',
       trialLabel: null,
       isBase: false,
-      color: '#68a5d5',
+      color: '#f0a65b',
       fieldName: 'output',
       path: 'plain-output',
       value: { kind: 'string', value: 'plain response' },
     })
     const cardWithoutTrial = withoutTrial.container.querySelector<HTMLElement>(
       '.compare-step-tinted-card'
-    )
-    expect(Array.from(cardWithoutTrial!.children)).toHaveLength(3)
+    )!
+    expect(Array.from(cardWithoutTrial.children)).toHaveLength(2)
+    expect(within(cardWithoutTrial).getByText('claude-sonnet')).toBeVisible()
+    expect(within(cardWithoutTrial).queryByText('· base')).toBeNull()
     withoutTrial.unmount()
   })
 
@@ -2960,21 +3331,25 @@ describe('EvalCompareDetails', () => {
     })
 
     const outputGroup = screen.getByRole('group', { name: 'output comparison' })
+    expect(
+      within(outputGroup).queryByRole('radiogroup', {
+        name: 'output diff view',
+      })
+    ).toBeNull()
+    const switcher = screen.getByRole('radiogroup', {
+      name: 'Comparison diff view',
+    })
+    expect(
+      within(switcher).getByRole('radio', { name: 'Read' })
+    ).toHaveAttribute('aria-checked', 'true')
+
+    // Read default renders formatted Base and candidate MarkdownText outputs.
     const cards = outputGroup.querySelectorAll<HTMLElement>(
       '.stacked-output-card'
     )
-    // Base output always renders via MarkdownText, while target defaults to inline Diff when overlap exists.
     expect(cards[0]!.querySelector('.markdown-text strong')).toHaveTextContent(
       'pool'
     )
-    const diffBtn = within(outputGroup).getByRole('button', { name: 'Diff' })
-    expect(diffBtn).toHaveAttribute('aria-pressed', 'true')
-    expect(cards[1]!.querySelector('del')).toHaveTextContent('pool')
-    expect(cards[1]!.querySelector('ins')).toHaveTextContent('timeout')
-
-    // Toggling Diff OFF renders non-diffed candidate output with MarkdownText.
-    await fireEvent.click(diffBtn)
-    expect(diffBtn).toHaveAttribute('aria-pressed', 'false')
     expect(cards[1]!.querySelector('.markdown-text strong')).toHaveTextContent(
       'timeout'
     )
@@ -2986,6 +3361,16 @@ describe('EvalCompareDetails', () => {
     )
     const targetTable = screen.getByRole('table', { name: 'Test case target' })
     expect(foldedRanges(jsonEditorView(targetTable).state).size).toBe(1)
+
+    // Switching header mode to Unified renders Markdown diff cleanly.
+    await fireEvent.click(
+      within(switcher).getByRole('radio', { name: 'Unified diff' })
+    )
+    const unified = within(outputGroup).getByRole('region', {
+      name: /Unified diff$/,
+    })
+    expect(unified.querySelector('del')).toHaveTextContent('pool')
+    expect(unified.querySelector('ins')).toHaveTextContent('timeout')
 
     view.unmount()
   })
@@ -3071,18 +3456,20 @@ describe('EvalCompareDetails', () => {
       ]),
     })
 
-    const stepsSection = screen
-      .getByText('Steps')
-      .closest('[data-detail-section="steps"]') as HTMLElement
-    const pager = within(stepsSection).getByRole('group', {
-      name: 'step navigation',
-    })
+    await fireEvent.click(screen.getByRole('tab', { name: /^Steps/ }))
+    const stepsSection = document.querySelector<HTMLElement>(
+      '.eval-detail-tabbody--steps'
+    )!
+    expect(
+      within(stepsSection).queryByRole('group', { name: 'step navigation' })
+    ).toBeNull()
     const stepFields = within(stepsSection).getByRole('table', {
       name: 'Selected step fields',
     })
+    const stepGroup = within(stepFields).getByRole('group', { name: 'step' })
 
     // Step 1: shared model step renders Markdown via DetailProperty.
-    expect(pager).toHaveTextContent('1 / 3 steps')
+    expect(stepGroup).toHaveTextContent('1 / 3')
     const sharedModelOut = within(stepFields).getByRole('group', {
       name: 'output',
     })
@@ -3090,16 +3477,37 @@ describe('EvalCompareDetails', () => {
       sharedModelOut.querySelector('.markdown-text [role="heading"]')
     ).toHaveTextContent('Plan')
 
-    // Step 2: differing tool outputs render aligned monospace pre in CompareStepTintedCard.
-    await fireEvent.click(
-      within(pager).getByRole('button', { name: 'Next step' })
-    )
+    // Step 2: differing tool outputs default to Read (aligned pre blocks), and Unified/Split from header enable monospace scroll diffs.
+    await view.rerender({
+      component: EvalCompareDetails,
+      componentProps: {
+        model,
+        row: model.rows[0]!,
+        runColors: new Map([
+          ['run-base', '#68a5d5'],
+          ['run-target', '#f0a65b'],
+        ]),
+        stepJumpRequest: {
+          nonce: 1,
+          runID: 'run-base',
+          caseID: 'case-1',
+          resultID: 'res-base-fmt',
+          startIndex: 1,
+          endIndex: 2,
+        },
+      },
+    })
     await waitFor(() => {
-      expect(pager).toHaveTextContent('2 / 3 steps')
+      expect(stepGroup).toHaveTextContent('2 / 3')
     })
     const toolCompareOut = within(stepFields).getByRole('group', {
       name: 'output',
     })
+    expect(
+      within(toolCompareOut).queryByRole('radiogroup', {
+        name: 'step output diff view',
+      })
+    ).toBeNull()
     const preBlocks = toolCompareOut.querySelectorAll(
       'pre.attribute-value__pre'
     )
@@ -3107,18 +3515,2171 @@ describe('EvalCompareDetails', () => {
     expect(preBlocks[0]?.textContent).toBe(cliBase)
     expect(preBlocks[1]?.textContent).toBe(cliTarget)
 
-    // Step 3: shared valid JSON tool output keeps JsonEditor folding intact.
+    const headerSwitcher = screen.getByRole('radiogroup', {
+      name: 'Comparison diff view',
+    })
     await fireEvent.click(
-      within(pager).getByRole('button', { name: 'Next step' })
+      within(headerSwitcher).getByRole('radio', { name: 'Unified diff' })
     )
+    const toolUnified = within(toolCompareOut).getByRole('region', {
+      name: /Unified diff$/,
+    })
+    expect(toolUnified.closest('.eval-diff')).toHaveClass('eval-diff--mono')
+    expect(
+      toolUnified.querySelector('.eval-diff__text.font-mono')
+    ).not.toBeNull()
+    expect(toolUnified.querySelector('del')).toHaveTextContent('Running')
+    expect(toolUnified.querySelector('ins')).toHaveTextContent('CrashLoop')
+    const equalCliText = toolUnified.querySelector(
+      '[data-diff-line-kind="equal"] .eval-diff__text'
+    )
+    expect(equalCliText?.textContent).toBe('POD      STATUS')
+
+    // Step 3: shared valid JSON tool output keeps JsonEditor folding intact.
+    await view.rerender({
+      component: EvalCompareDetails,
+      componentProps: {
+        model,
+        row: model.rows[0]!,
+        runColors: new Map([
+          ['run-base', '#68a5d5'],
+          ['run-target', '#f0a65b'],
+        ]),
+        stepJumpRequest: {
+          nonce: 2,
+          runID: 'run-base',
+          caseID: 'case-1',
+          resultID: 'res-base-fmt',
+          startIndex: 2,
+          endIndex: 3,
+        },
+      },
+    })
     await waitFor(() => {
-      expect(pager).toHaveTextContent('3 / 3 steps')
+      expect(stepGroup).toHaveTextContent('3 / 3')
     })
     const jsonCompareOut = within(stepFields).getByRole('group', {
       name: 'output',
     })
     expect(jsonCompareOut.querySelector('pre.attribute-value__pre')).toBeNull()
     expect(foldedRanges(jsonEditorView(jsonCompareOut).state).size).toBe(1)
+
+    view.unmount()
+  })
+
+  it('supports Unified, Read, and Split modes for differing case input and differing step input', async () => {
+    const clientWidthSpy = vi
+      .spyOn(HTMLElement.prototype, 'clientWidth', 'get')
+      .mockReturnValue(680)
+
+    try {
+      const baseRun = makeRun('run-base', 'gpt-5', [
+        makeCase({
+          id: 'c-in-diff',
+          input: {
+            kind: 'string',
+            value: 'Investigate checkout-api 500 latency\nRegion: us-east-1',
+          },
+          results: [
+            makeResult({
+              id: 'r-in-b',
+              output: { kind: 'string', value: 'done' },
+              steps: [
+                makeStep({
+                  id: 's-in-b',
+                  ordinal: 0,
+                  kind: 'tool',
+                  name: 'check_pods',
+                  input: {
+                    kind: 'string',
+                    value: 'kubectl get pods -n staging',
+                  },
+                  output: null,
+                }),
+              ],
+            }),
+          ],
+        }),
+      ])
+      const targetRun = makeRun('run-target', 'claude-sonnet', [
+        makeCase({
+          id: 'c-in-diff',
+          input: {
+            kind: 'string',
+            value: 'Investigate checkout-api 503 latency\nRegion: us-east-1',
+          },
+          results: [
+            makeResult({
+              id: 'r-in-t',
+              output: { kind: 'string', value: 'done' },
+              steps: [
+                makeStep({
+                  id: 's-in-t',
+                  ordinal: 0,
+                  kind: 'tool',
+                  name: 'check_pods',
+                  input: { kind: 'string', value: 'kubectl get pods -n prod' },
+                  output: null,
+                }),
+              ],
+            }),
+          ],
+        }),
+      ])
+
+      const model = buildEvalComparison(baseRun, [targetRun])
+      const view = renderWithContexts(EvalCompareDetails, {
+        model,
+        row: model.rows[0]!,
+        runColors: new Map([
+          ['run-base', '#68a5d5'],
+          ['run-target', '#f0a65b'],
+        ]),
+      })
+
+      const headerSwitcher = screen.getByRole('radiogroup', {
+        name: 'Comparison diff view',
+      })
+      expect(screen.getAllByRole('radiogroup')).toHaveLength(1)
+      expect(
+        within(headerSwitcher).getByRole('radio', { name: 'Read' })
+      ).toHaveAttribute('aria-checked', 'true')
+
+      const resultsPanel = document.querySelector<HTMLElement>(
+        '.eval-detail-tabbody--result'
+      )!
+      const stepsSection = document.querySelector<HTMLElement>(
+        '.eval-detail-tabbody--steps'
+      )!
+      const inputGroup = within(resultsPanel).getByRole('group', {
+        name: 'input comparison',
+      })
+      expect(
+        inputGroup.querySelectorAll('.compare-step-tinted-card')
+      ).toHaveLength(2)
+      expect(
+        inputGroup.querySelector('.compare-step-tinted-list.compare-read-pair')
+      ).not.toBeNull()
+
+      // Switch to Steps tab: reads step input cards side-by-side cleanly, then Unified/Split modes from top header drive both tabs consistently.
+      await fireEvent.click(screen.getByRole('tab', { name: /^Steps/ }))
+      const stepInputGroup = within(stepsSection).getByRole('group', {
+        name: 'input',
+      })
+      expect(
+        stepInputGroup.querySelectorAll('.compare-step-tinted-card')
+      ).toHaveLength(2)
+      expect(
+        stepInputGroup.querySelector(
+          '.compare-step-tinted-list .compare-read-pair'
+        )
+      ).not.toBeNull()
+
+      await fireEvent.click(
+        within(headerSwitcher).getByRole('radio', { name: 'Unified diff' })
+      )
+      expect(
+        within(stepInputGroup)
+          .getByRole('region', { name: /Unified diff$/ })
+          .querySelector('ins')
+      ).toHaveTextContent('prod')
+
+      await fireEvent.click(
+        within(headerSwitcher).getByRole('radio', { name: 'Split diff' })
+      )
+      expect(
+        within(stepInputGroup).getByRole('region', { name: /Split diff$/ })
+      ).toBeVisible()
+
+      await fireEvent.click(screen.getByRole('tab', { name: 'Results' }))
+      expect(
+        within(inputGroup).getByRole('region', { name: /Split diff$/ })
+      ).toBeVisible()
+
+      // Back to Read restores tinted cards for both tabs.
+      await fireEvent.click(
+        within(headerSwitcher).getByRole('radio', { name: 'Read' })
+      )
+      expect(
+        inputGroup.querySelectorAll('.compare-step-tinted-card')
+      ).toHaveLength(2)
+      await fireEvent.click(screen.getByRole('tab', { name: /^Steps/ }))
+      expect(
+        stepInputGroup.querySelectorAll('.compare-step-tinted-card')
+      ).toHaveLength(2)
+
+      view.unmount()
+    } finally {
+      clientWidthSpy.mockRestore()
+    }
+  })
+
+  it('pairs differing k=3 repeat extras and metadata JSON through EvalInlineDiff under Unified and Split without stacking 6 cards, and suppresses double base labelling in Read mode', async () => {
+    const clientWidthSpy = vi
+      .spyOn(HTMLElement.prototype, 'clientWidth', 'get')
+      .mockReturnValue(680)
+
+    try {
+      const execValue = (stepName: string, attempts: number) => ({
+        kind: 'map' as const,
+        value: [
+          {
+            key: 'last_tool',
+            value: { kind: 'string' as const, value: stepName },
+          },
+          {
+            key: 'attempts',
+            value: { kind: 'int64' as const, value: BigInt(attempts) },
+          },
+        ],
+      })
+
+      const baseRun = makeRun('run-base', 'gpt-5', [
+        makeCase({
+          id: 'case-meta-k3',
+          sourceCaseID: 'case-meta-k3',
+          metadata: {
+            kind: 'map',
+            value: [
+              {
+                key: 'routing',
+                value: {
+                  kind: 'map',
+                  value: [
+                    {
+                      key: 'region',
+                      value: { kind: 'string', value: 'us-west' },
+                    },
+                  ],
+                },
+              },
+            ],
+          },
+          results: [
+            makeResult({
+              id: 'b-r1',
+              caseID: 'case-meta-k3',
+              repeatIndex: 0,
+              output: null,
+              extras: {
+                kind: 'map',
+                value: [
+                  { key: 'agent_execution', value: execValue('read_logs', 1) },
+                ],
+              },
+              steps: [],
+            }),
+            makeResult({
+              id: 'b-r2',
+              caseID: 'case-meta-k3',
+              repeatIndex: 1,
+              output: null,
+              extras: {
+                kind: 'map',
+                value: [
+                  {
+                    key: 'agent_execution',
+                    value: execValue('read_metrics', 2),
+                  },
+                ],
+              },
+              steps: [],
+            }),
+            makeResult({
+              id: 'b-r3',
+              caseID: 'case-meta-k3',
+              repeatIndex: 2,
+              output: null,
+              extras: {
+                kind: 'map',
+                value: [
+                  {
+                    key: 'agent_execution',
+                    value: execValue('read_traces', 3),
+                  },
+                ],
+              },
+              steps: [],
+            }),
+          ],
+        }),
+      ])
+
+      const targetRun = makeRun('run-target', 'claude-sonnet', [
+        makeCase({
+          id: 'case-meta-k3',
+          sourceCaseID: 'case-meta-k3',
+          metadata: {
+            kind: 'map',
+            value: [
+              {
+                key: 'routing',
+                value: {
+                  kind: 'map',
+                  value: [
+                    {
+                      key: 'region',
+                      value: { kind: 'string', value: 'ca-central' },
+                    },
+                  ],
+                },
+              },
+            ],
+          },
+          results: [
+            makeResult({
+              id: 't-r1',
+              caseID: 'case-meta-k3',
+              repeatIndex: 0,
+              output: null,
+              extras: {
+                kind: 'map',
+                value: [
+                  { key: 'agent_execution', value: execValue('query_logs', 1) },
+                ],
+              },
+              steps: [],
+            }),
+            makeResult({
+              id: 't-r2',
+              caseID: 'case-meta-k3',
+              repeatIndex: 1,
+              output: null,
+              extras: {
+                kind: 'map',
+                value: [
+                  {
+                    key: 'agent_execution',
+                    value: execValue('read_metrics', 2),
+                  },
+                ],
+              },
+              steps: [],
+            }),
+            makeResult({
+              id: 't-r3',
+              caseID: 'case-meta-k3',
+              repeatIndex: 2,
+              output: null,
+              extras: {
+                kind: 'map',
+                value: [
+                  {
+                    key: 'agent_execution',
+                    value: execValue('fetch_traces', 4),
+                  },
+                ],
+              },
+              steps: [],
+            }),
+          ],
+        }),
+      ])
+
+      const model = buildEvalComparison(baseRun, [targetRun])
+      const view = renderWithContexts(EvalCompareDetails, {
+        model,
+        row: model.rows[0]!,
+        runColors: new Map([
+          ['run-base', '#68a5d5'],
+          ['run-target', '#f0a65b'],
+        ]),
+      })
+
+      const headerSwitcher = screen.getByRole('radiogroup', {
+        name: 'Comparison diff view',
+      })
+      expect(
+        within(headerSwitcher).getByRole('radio', { name: 'Read' })
+      ).toHaveAttribute('aria-checked', 'true')
+
+      const execGroup = screen.getByRole('group', { name: 'agent_execution' })
+      const routingGroup = screen.getByRole('group', { name: 'routing' })
+      expect(execGroup).not.toHaveClass('item-state')
+      expect(routingGroup).not.toHaveClass('item-state')
+      expect(execGroup.querySelectorAll('.compare-read-pair')).toHaveLength(3)
+      expect(
+        execGroup.querySelectorAll('.compare-step-tinted-card')
+      ).toHaveLength(6)
+      expect(execGroup.textContent).not.toContain('(base)')
+      expect(routingGroup.querySelectorAll('.compare-read-pair')).toHaveLength(
+        1
+      )
+
+      // Unified mode renders 3 paired EvalInlineDiff entries (#1, #2 identical, #3) without noisy header bar.
+      await fireEvent.click(
+        within(headerSwitcher).getByRole('radio', { name: 'Unified diff' })
+      )
+      expect(
+        execGroup.querySelectorAll('.compare-step-tinted-card')
+      ).toHaveLength(0)
+      expect(execGroup.querySelector('.eval-diff__unified-head')).toBeNull()
+      const execDiffs = execGroup.querySelectorAll('.eval-diff')
+      expect(execDiffs).toHaveLength(3)
+      for (const diffEl of execDiffs) {
+        expect(diffEl).toHaveClass('eval-diff--mono')
+      }
+      expect(
+        within(execGroup).getByText('#2 · Identical to base')
+      ).toBeVisible()
+      expect(
+        within(execGroup).getAllByRole('region', { name: /Unified diff$/ })
+      ).toHaveLength(2)
+      expect(
+        within(routingGroup).getByRole('region', { name: /Unified diff$/ })
+      ).toBeVisible()
+
+      // Split mode renders side-by-side .eval-diff__s-pane horizontal scroll panes without repeating #1 in column heads.
+      await fireEvent.click(
+        within(headerSwitcher).getByRole('radio', { name: 'Split diff' })
+      )
+      const splitRegions = within(execGroup).getAllByRole('region', {
+        name: /Split diff$/,
+      })
+      expect(splitRegions).toHaveLength(2)
+      expect(
+        within(
+          splitRegions[0]!.querySelector('.eval-diff__split-head')!
+        ).queryByText('#1')
+      ).toBeNull()
+      expect(
+        splitRegions[0]!.querySelectorAll('.eval-diff__s-pane')
+      ).toHaveLength(2)
+      expect(
+        within(routingGroup).getByRole('region', { name: /Split diff$/ })
+      ).toBeVisible()
+
+      view.unmount()
+    } finally {
+      clientWidthSpy.mockRestore()
+    }
+  })
+
+  it('aligns sparse unmatched k=3 repeat outputs and extras in Read mode by attempt ordinal and side', () => {
+    const baseRun = makeRun('run-base', 'gpt-5', [
+      makeCase({
+        id: 'case-sparse-k3',
+        sourceCaseID: 'case-sparse-k3',
+        results: [
+          makeResult({
+            id: 'b-r1',
+            caseID: 'case-sparse-k3',
+            repeatIndex: 0,
+            output: { kind: 'string', value: 'Base attempt 1' },
+            extras: {
+              kind: 'map',
+              value: [
+                {
+                  key: 'worker_meta',
+                  value: { kind: 'string', value: 'base-w1' },
+                },
+              ],
+            },
+          }),
+          makeResult({
+            id: 'b-r2',
+            caseID: 'case-sparse-k3',
+            repeatIndex: 1,
+            output: null,
+            extras: null,
+          }),
+          makeResult({
+            id: 'b-r3',
+            caseID: 'case-sparse-k3',
+            repeatIndex: 2,
+            output: { kind: 'string', value: 'Base attempt 3' },
+            extras: {
+              kind: 'map',
+              value: [
+                {
+                  key: 'worker_meta',
+                  value: { kind: 'string', value: 'base-w3' },
+                },
+              ],
+            },
+          }),
+        ],
+      }),
+    ])
+    const targetRun = makeRun('run-target', 'claude-sonnet', [
+      makeCase({
+        id: 'case-sparse-k3',
+        sourceCaseID: 'case-sparse-k3',
+        results: [
+          makeResult({
+            id: 't-r1',
+            caseID: 'case-sparse-k3',
+            repeatIndex: 0,
+            output: { kind: 'string', value: 'Target attempt 1' },
+            extras: {
+              kind: 'map',
+              value: [
+                {
+                  key: 'worker_meta',
+                  value: { kind: 'string', value: 'target-w1' },
+                },
+              ],
+            },
+          }),
+          makeResult({
+            id: 't-r2',
+            caseID: 'case-sparse-k3',
+            repeatIndex: 1,
+            output: { kind: 'string', value: 'Target attempt 2' },
+            extras: {
+              kind: 'map',
+              value: [
+                {
+                  key: 'worker_meta',
+                  value: { kind: 'string', value: 'target-w2' },
+                },
+              ],
+            },
+          }),
+          makeResult({
+            id: 't-r3',
+            caseID: 'case-sparse-k3',
+            repeatIndex: 2,
+            output: { kind: 'string', value: 'Target attempt 3' },
+            extras: {
+              kind: 'map',
+              value: [
+                {
+                  key: 'worker_meta',
+                  value: { kind: 'string', value: 'target-w3' },
+                },
+              ],
+            },
+          }),
+        ],
+      }),
+    ])
+
+    const model = buildEvalComparison(baseRun, [targetRun])
+    const view = renderWithContexts(EvalCompareDetails, {
+      model,
+      row: model.rows[0]!,
+      runColors: new Map([
+        ['run-base', '#68a5d5'],
+        ['run-target', '#f0a65b'],
+      ]),
+    })
+
+    const outputGroup = screen.getByRole('group', { name: 'output comparison' })
+    const attemptBlocks = outputGroup.querySelectorAll<HTMLElement>(
+      '.compare-output-attempt'
+    )
+    expect(attemptBlocks).toHaveLength(3)
+    expect(
+      Array.from(attemptBlocks).map(block => block.getAttribute('aria-label'))
+    ).toEqual(['Attempt #1', 'Attempt #2', 'Attempt #3'])
+    expect(
+      Array.from(attemptBlocks).map(
+        block =>
+          block.querySelector('.stacked-output-card__head')?.textContent ?? ''
+      )
+    ).toEqual([
+      expect.stringContaining('#1'),
+      expect.stringContaining('#2'),
+      expect.stringContaining('#3'),
+    ])
+    expect(
+      attemptBlocks[1]!.querySelectorAll('.stacked-output-card')
+    ).toHaveLength(1)
+    expect(
+      attemptBlocks[1]!.querySelector('.stacked-output-card')
+    ).toHaveAttribute('data-compare-side', 'target')
+    expect(
+      within(attemptBlocks[1]!).getByText('Target attempt 2')
+    ).toBeVisible()
+
+    const workerMetaGroup = screen.getByRole('group', { name: 'worker_meta' })
+    const workerPairs =
+      workerMetaGroup.querySelectorAll<HTMLElement>('.compare-read-pair')
+    expect(workerPairs).toHaveLength(3)
+    expect(
+      workerPairs[1]!.querySelectorAll('.compare-step-tinted-card')
+    ).toHaveLength(1)
+    expect(
+      workerPairs[1]!.querySelector('.compare-step-tinted-card')
+    ).toHaveAttribute('data-compare-side', 'target')
+    expect(within(workerPairs[1]!).getByText('target-w2')).toBeVisible()
+
+    view.unmount()
+  })
+
+  it('aligns k=3 multi-repeat steps in Compare Steps Read mode and diffs error_message, input, tool output, and extras in Unified and Split modes', async () => {
+    const clientWidthSpy = vi
+      .spyOn(HTMLElement.prototype, 'clientWidth', 'get')
+      .mockImplementation(() => 680)
+    try {
+      const baseRun = makeRun('run-base', 'gpt-5', [
+        makeCase({
+          id: 'case-steps-k3',
+          sourceCaseID: 'case-steps-k3',
+          results: [
+            makeResult({
+              id: 'b-r1',
+              caseID: 'case-steps-k3',
+              repeatIndex: 0,
+              steps: [
+                makeStep({
+                  id: 'b-s1',
+                  kind: 'tool',
+                  name: 'fetch_user',
+                  hasError: true,
+                  errorMessage: 'timeout on base #1',
+                  input: { kind: 'string', value: 'user-1 base' },
+                  output: { kind: 'string', value: '{"ok":false,"retry":1}' },
+                  extras: {
+                    kind: 'map',
+                    value: [
+                      {
+                        key: 'attempt_note',
+                        value: { kind: 'string', value: 'base note 1' },
+                      },
+                    ],
+                  },
+                }),
+              ],
+            }),
+            makeResult({
+              id: 'b-r2',
+              caseID: 'case-steps-k3',
+              repeatIndex: 1,
+              steps: [
+                makeStep({
+                  id: 'b-s2',
+                  kind: 'tool',
+                  name: 'fetch_user',
+                  hasError: true,
+                  errorMessage: 'timeout on base #2',
+                  input: { kind: 'string', value: 'user-2 base' },
+                  output: { kind: 'string', value: '{"ok":false,"retry":2}' },
+                  extras: {
+                    kind: 'map',
+                    value: [
+                      {
+                        key: 'attempt_note',
+                        value: { kind: 'string', value: 'base note 2' },
+                      },
+                    ],
+                  },
+                }),
+              ],
+            }),
+            makeResult({
+              id: 'b-r3',
+              caseID: 'case-steps-k3',
+              repeatIndex: 2,
+              steps: [
+                makeStep({
+                  id: 'b-s3',
+                  kind: 'tool',
+                  name: 'fetch_user',
+                  hasError: false,
+                  errorMessage: null,
+                  input: { kind: 'string', value: 'user-3 base' },
+                  output: { kind: 'string', value: '{"ok":true,"retry":0}' },
+                  extras: {
+                    kind: 'map',
+                    value: [
+                      {
+                        key: 'attempt_note',
+                        value: { kind: 'string', value: 'base note 3' },
+                      },
+                    ],
+                  },
+                }),
+              ],
+            }),
+          ],
+        }),
+      ])
+      const targetRun = makeRun('run-target', 'claude-sonnet', [
+        makeCase({
+          id: 'case-steps-k3',
+          sourceCaseID: 'case-steps-k3',
+          results: [
+            makeResult({
+              id: 't-r1',
+              caseID: 'case-steps-k3',
+              repeatIndex: 0,
+              steps: [
+                makeStep({
+                  id: 't-s1',
+                  kind: 'tool',
+                  name: 'fetch_user',
+                  hasError: true,
+                  errorMessage: 'rate limit on target #1',
+                  input: { kind: 'string', value: 'user-1 target' },
+                  output: { kind: 'string', value: '{"ok":false,"retry":3}' },
+                  extras: {
+                    kind: 'map',
+                    value: [
+                      {
+                        key: 'attempt_note',
+                        value: { kind: 'string', value: 'target note 1' },
+                      },
+                    ],
+                  },
+                }),
+              ],
+            }),
+            makeResult({
+              id: 't-r2',
+              caseID: 'case-steps-k3',
+              repeatIndex: 1,
+              steps: [
+                makeStep({
+                  id: 't-s2',
+                  kind: 'tool',
+                  name: 'fetch_user',
+                  hasError: false,
+                  errorMessage: 'recovered #2',
+                  input: { kind: 'string', value: 'user-2 target' },
+                  output: { kind: 'string', value: '{"ok":true,"retry":1}' },
+                  extras: {
+                    kind: 'map',
+                    value: [
+                      {
+                        key: 'attempt_note',
+                        value: { kind: 'string', value: 'target note 2' },
+                      },
+                    ],
+                  },
+                }),
+              ],
+            }),
+            makeResult({
+              id: 't-r3',
+              caseID: 'case-steps-k3',
+              repeatIndex: 2,
+              steps: [
+                makeStep({
+                  id: 't-s3',
+                  kind: 'tool',
+                  name: 'fetch_user',
+                  hasError: false,
+                  errorMessage: null,
+                  input: { kind: 'string', value: 'user-3 target' },
+                  output: { kind: 'string', value: '{"ok":true,"retry":1}' },
+                  extras: {
+                    kind: 'map',
+                    value: [
+                      {
+                        key: 'attempt_note',
+                        value: { kind: 'string', value: 'target note 3' },
+                      },
+                    ],
+                  },
+                }),
+              ],
+            }),
+          ],
+        }),
+      ])
+
+      const model = buildEvalComparison(baseRun, [targetRun])
+      const view = renderWithContexts(EvalCompareDetails, {
+        model,
+        row: model.rows[0]!,
+        runColors: new Map([
+          ['run-base', '#68a5d5'],
+          ['run-target', '#f0a65b'],
+        ]),
+      })
+
+      const stepsTab = screen.getByRole('tab', { name: /^Steps/ })
+      expect(stepsTab).toHaveAttribute('aria-selected', 'false')
+      await fireEvent.click(stepsTab)
+      expect(stepsTab).toHaveAttribute('aria-selected', 'true')
+
+      const stepsPanel = document.querySelector<HTMLElement>(
+        '.eval-detail-tabbody--steps'
+      )!
+      expect(stepsPanel).toBeVisible()
+
+      // All #1, #2, #3 pairs render together without an Attempt switcher; Read mode puts #1..#3 in CompareStepTintedCard headers.
+      expect(
+        within(stepsPanel).queryByRole('radiogroup', { name: 'Attempt' })
+      ).toBeNull()
+
+      const outputGroup = within(stepsPanel).getByRole('group', {
+        name: 'output',
+      })
+      const readPairs =
+        outputGroup.querySelectorAll<HTMLElement>('.compare-read-pair')
+      expect(readPairs).toHaveLength(3)
+      expect(outputGroup.querySelector('.compare-attempt-heading')).toBeNull()
+      expect(
+        within(
+          readPairs[0]!.querySelector('[data-compare-side="base"]')!
+        ).getByText('#1')
+      ).toBeVisible()
+      expect(
+        within(
+          readPairs[1]!.querySelector('[data-compare-side="target"]')!
+        ).getByText('#2')
+      ).toBeVisible()
+      expect(
+        within(
+          readPairs[2]!.querySelector('[data-compare-side="base"]')!
+        ).getByText('#3')
+      ).toBeVisible()
+
+      expect(within(stepsPanel).getByText('timeout on base #1')).toBeVisible()
+      expect(
+        within(stepsPanel).getByText('rate limit on target #1')
+      ).toBeVisible()
+      expect(within(stepsPanel).getByText('timeout on base #2')).toBeVisible()
+      expect(within(stepsPanel).getByText('recovered #2')).toBeVisible()
+      expect(within(stepsPanel).getByText('user-3 base')).toBeVisible()
+      expect(within(stepsPanel).getByText('user-3 target')).toBeVisible()
+
+      // Switch to Unified diff: renders all attempt diffs with subtle attempt headings and zero .eval-diff__unified-head.
+      await fireEvent.click(screen.getByRole('radio', { name: 'Unified diff' }))
+      expect(stepsPanel.querySelector('.eval-diff__unified-head')).toBeNull()
+
+      const errorGroup = within(stepsPanel).getByRole('group', {
+        name: 'error_message',
+      })
+      expect(errorGroup.querySelectorAll('.compare-step-attempt')).toHaveLength(
+        2
+      )
+      expect(errorGroup.textContent).toContain('timeout on base #1')
+      expect(errorGroup.textContent).toContain('timeout on base #2')
+      expect(errorGroup.textContent).toContain('recovered #2')
+
+      const outputDiffAttempts = outputGroup.querySelectorAll<HTMLElement>(
+        '.compare-step-attempt'
+      )
+      expect(outputDiffAttempts).toHaveLength(3)
+      expect(
+        outputGroup.querySelectorAll('.compare-attempt-heading')
+      ).toHaveLength(3)
+      // Tool step output preserves monospace formatting inside diffs.
+      expect(
+        outputGroup.querySelectorAll('.eval-diff.eval-diff--mono')
+      ).toHaveLength(3)
+
+      const extrasGroup = within(stepsPanel).getByRole('group', {
+        name: 'extras',
+      })
+      expect(
+        extrasGroup.querySelectorAll('.compare-step-attempt')
+      ).toHaveLength(3)
+
+      // Switch to Split diff: paired diffs put #1..#3 in .eval-diff__split-head without redundant outer headings.
+      await fireEvent.click(screen.getByRole('radio', { name: 'Split diff' }))
+      const splitHeads = outputGroup.querySelectorAll<HTMLElement>(
+        '.eval-diff__split-head'
+      )
+      expect(splitHeads).toHaveLength(3)
+      expect(
+        outputGroup.querySelectorAll('.compare-attempt-heading')
+      ).toHaveLength(0)
+      expect(splitHeads[0]?.textContent).toContain('#1')
+      expect(splitHeads[1]?.textContent).toContain('#2')
+      expect(splitHeads[2]?.textContent).toContain('#3')
+
+      view.unmount()
+    } finally {
+      clientWidthSpy.mockRestore()
+    }
+  })
+
+  it('keeps PaneHeader clean without Base picker and omits compared-run DetailNav sub-footer in Results tab', async () => {
+    const baseRun = makeRun('run-base', 'gpt-5-base', [
+      makeCase({
+        id: 'c-base',
+        sourceCaseID: 'case-1',
+        name: 'case-1',
+        results: [
+          makeResult({
+            id: 'r-base',
+            caseID: 'c-base',
+            output: { kind: 'string', value: 'Base output' },
+            steps: [makeStep({ id: 's-base' })],
+          }),
+        ],
+      }),
+    ])
+    const targetA = makeRun('run-a', 'claude-a', [
+      makeCase({
+        id: 'c-a',
+        sourceCaseID: 'case-1',
+        name: 'case-1',
+        results: [
+          makeResult({
+            id: 'r-a',
+            caseID: 'c-a',
+            output: { kind: 'string', value: 'Target A output' },
+            steps: [makeStep({ id: 's-a' })],
+          }),
+        ],
+      }),
+    ])
+
+    const model = buildEvalComparison(baseRun, [targetA])
+    const row = model.rows[0]!
+
+    renderWithContexts(EvalCompareDetails, {
+      model,
+      row,
+      activeTargetRunID: 'run-a',
+      runColors: new Map([
+        ['run-base', '#68a5d5'],
+        ['run-a', '#caace5'],
+      ]),
+    })
+
+    const detailRegion = screen.getByRole('region', {
+      name: 'Evaluation comparison details',
+    })
+    const paneHeader = detailRegion.querySelector('.pane-header--tabs')!
+    expect(paneHeader).not.toBeNull()
+    expect(
+      within(paneHeader as HTMLElement).queryByRole('button', {
+        name: /^Base /,
+      })
+    ).toBeNull()
+
+    const resultsBody = detailRegion.querySelector<HTMLElement>(
+      '.eval-detail-tabbody--result'
+    )!
+    expect(resultsBody.querySelector('.compare-results__pager')).toBeNull()
+    expect(
+      within(resultsBody).queryByRole('group', {
+        name: 'compared run navigation',
+      })
+    ).toBeNull()
+
+    await fireEvent.click(
+      within(detailRegion).getByRole('tab', { name: /Steps/ })
+    )
+    expect(resultsBody).not.toBeVisible()
+  })
+
+  it('pairs k > 1 repeat step tokens by attempt with conditional cached/reasoning columns and renders 3-row cost/duration attempt matrices', async () => {
+    const baseRun = makeRun('run-base', 'gpt-5-base', [
+      makeCase({
+        id: 'c-base',
+        sourceCaseID: 'case-1',
+        name: 'case-1',
+        results: [
+          makeResult({
+            id: 'b-r1',
+            repeatIndex: 0,
+            steps: [
+              makeStep({
+                id: 'b-r1-s1',
+                ordinal: 0,
+                duration: 1_000_000_000n,
+                inputTokens: 400n,
+                outputTokens: 100n,
+                cacheTokens: 0n,
+                reasoningTokens: 0n,
+                totalTokens: 500n,
+                cost: 0.01,
+                costCurrency: 'USD',
+              }),
+            ],
+          }),
+          makeResult({
+            id: 'b-r2',
+            repeatIndex: 1,
+            steps: [
+              makeStep({
+                id: 'b-r2-s1',
+                ordinal: 0,
+                duration: 1_100_000_000n,
+                inputTokens: 420n,
+                outputTokens: 110n,
+                cacheTokens: 0n,
+                reasoningTokens: 0n,
+                totalTokens: 530n,
+                cost: 0.011,
+                costCurrency: 'USD',
+              }),
+            ],
+          }),
+          makeResult({
+            id: 'b-r3',
+            repeatIndex: 2,
+            steps: [
+              makeStep({
+                id: 'b-r3-s1',
+                ordinal: 0,
+                duration: 1_200_000_000n,
+                inputTokens: 450n,
+                outputTokens: 120n,
+                cacheTokens: 50n,
+                reasoningTokens: 20n,
+                totalTokens: 570n,
+                cost: 0.012,
+                costCurrency: 'USD',
+              }),
+            ],
+          }),
+        ],
+      }),
+    ])
+    const targetRun = makeRun('run-target', 'claude-target', [
+      makeCase({
+        id: 'c-target',
+        sourceCaseID: 'case-1',
+        name: 'case-1',
+        results: [
+          makeResult({
+            id: 't-r1',
+            repeatIndex: 0,
+            steps: [
+              makeStep({
+                id: 't-r1-s1',
+                ordinal: 0,
+                duration: 1_500_000_000n,
+                inputTokens: 600n,
+                outputTokens: 200n,
+                cacheTokens: 0n,
+                reasoningTokens: 30n,
+                totalTokens: 800n,
+                cost: 0.02,
+                costCurrency: 'USD',
+              }),
+            ],
+          }),
+          makeResult({
+            id: 't-r2',
+            repeatIndex: 1,
+            steps: [
+              makeStep({
+                id: 't-r2-s1',
+                ordinal: 0,
+                duration: 1_400_000_000n,
+                inputTokens: 550n,
+                outputTokens: 180n,
+                cacheTokens: 100n,
+                reasoningTokens: 0n,
+                totalTokens: 730n,
+                cost: 0.018,
+                costCurrency: 'USD',
+              }),
+            ],
+          }),
+          makeResult({
+            id: 't-r3',
+            repeatIndex: 2,
+            steps: [
+              makeStep({
+                id: 't-r3-s1',
+                ordinal: 0,
+                duration: 1_600_000_000n,
+                inputTokens: 650n,
+                outputTokens: 220n,
+                cacheTokens: 120n,
+                reasoningTokens: 40n,
+                totalTokens: 870n,
+                cost: 0.022,
+                costCurrency: 'USD',
+              }),
+            ],
+          }),
+        ],
+      }),
+    ])
+
+    const model = buildEvalComparison(baseRun, [targetRun])
+    renderWithContexts(EvalCompareDetails, {
+      model,
+      row: model.rows[0]!,
+      runColors: new Map([
+        ['run-base', '#68a5d5'],
+        ['run-target', '#caace5'],
+      ]),
+    })
+
+    await fireEvent.click(screen.getByRole('tab', { name: /^Steps/ }))
+    const stepsSection = document.querySelector<HTMLElement>(
+      '.eval-detail-tabbody--steps'
+    )!
+
+    const tokensGroup = within(stepsSection).getByRole('group', {
+      name: 'tokens',
+    })
+    expect(tokensGroup).not.toHaveClass('item-state')
+    expect(tokensGroup.querySelector('table')).toBeNull()
+    const tokensBaseCard = tokensGroup.querySelector<HTMLElement>(
+      '.compare-read-pair .compare-step-metric-card[data-compare-side="base"]'
+    )!
+    const tokensTargetCard = tokensGroup.querySelector<HTMLElement>(
+      '.compare-read-pair .compare-step-metric-card[data-compare-side="target"]'
+    )!
+    expect(
+      [
+        ...tokensBaseCard.querySelectorAll<HTMLElement>(
+          '.compare-step-metric-card__row'
+        ),
+      ].map(row => row.textContent?.replace(/\s+/g, ' ').trim())
+    ).toEqual([
+      '#1 gpt-5-base (base): 500 (400 in / 100 out)',
+      '#2 gpt-5-base (base): 530 (420 in / 110 out)',
+      '#3 gpt-5-base (base): 570 (450 in / 120 out / 50 cached / 20 reasoning)',
+    ])
+    expect(
+      [
+        ...tokensTargetCard.querySelectorAll<HTMLElement>(
+          '.compare-step-metric-card__row'
+        ),
+      ].map(row => row.textContent?.replace(/\s+/g, ' ').trim())
+    ).toEqual([
+      '#1 claude-target: 800 (600 in / 200 out / 30 reasoning) +300',
+      '#2 claude-target: 730 (550 in / 180 out / 100 cached) +200',
+      '#3 claude-target: 870 (650 in / 220 out / 120 cached / 40 reasoning) +300',
+    ])
+
+    const costGroup = within(stepsSection).getByRole('group', { name: 'cost' })
+    expect(costGroup).not.toHaveClass('item-state')
+    expect(costGroup.querySelector('table')).toBeNull()
+    const costBaseCard = costGroup.querySelector<HTMLElement>(
+      '.compare-read-pair .compare-step-metric-card[data-compare-side="base"]'
+    )!
+    const costTargetCard = costGroup.querySelector<HTMLElement>(
+      '.compare-read-pair .compare-step-metric-card[data-compare-side="target"]'
+    )!
+    expect(
+      [
+        ...costBaseCard.querySelectorAll<HTMLElement>(
+          '.compare-step-metric-card__row'
+        ),
+      ].map(row => row.textContent?.replace(/\s+/g, ' ').trim())
+    ).toEqual([
+      '#1 gpt-5-base (base): $0.0100',
+      '#2 gpt-5-base (base): $0.0110',
+      '#3 gpt-5-base (base): $0.0120',
+    ])
+    expect(
+      [
+        ...costTargetCard.querySelectorAll<HTMLElement>(
+          '.compare-step-metric-card__row'
+        ),
+      ].map(row => row.textContent?.replace(/\s+/g, ' ').trim())
+    ).toEqual([
+      '#1 claude-target: $0.0200 +$0.0100',
+      '#2 claude-target: $0.0180 +$0.0070',
+      '#3 claude-target: $0.0220 +$0.0100',
+    ])
+
+    const durationGroup = within(stepsSection).getByRole('group', {
+      name: 'duration',
+    })
+    expect(durationGroup).not.toHaveClass('item-state')
+    expect(durationGroup.querySelector('table')).toBeNull()
+    const durationBaseCard = durationGroup.querySelector<HTMLElement>(
+      '.compare-read-pair .compare-step-metric-card[data-compare-side="base"]'
+    )!
+    const durationTargetCard = durationGroup.querySelector<HTMLElement>(
+      '.compare-read-pair .compare-step-metric-card[data-compare-side="target"]'
+    )!
+    expect(
+      [
+        ...durationBaseCard.querySelectorAll<HTMLElement>(
+          '.compare-step-metric-card__row'
+        ),
+      ].map(row => row.textContent?.replace(/\s+/g, ' ').trim())
+    ).toEqual([
+      '#1 gpt-5-base (base): 1.000 s',
+      '#2 gpt-5-base (base): 1.100 s',
+      '#3 gpt-5-base (base): 1.200 s',
+    ])
+    expect(
+      [
+        ...durationTargetCard.querySelectorAll<HTMLElement>(
+          '.compare-step-metric-card__row'
+        ),
+      ].map(row => row.textContent?.replace(/\s+/g, ' ').trim())
+    ).toEqual([
+      '#1 claude-target: 1.500 s +500.0 ms',
+      '#2 claude-target: 1.400 s +300.0 ms',
+      '#3 claude-target: 1.600 s +400.0 ms',
+    ])
+  })
+
+  it('keeps paired left/right .compare-read-pair lanes and renders every unpaired step card as :only-child inside .compare-read-pair to span full width', async () => {
+    const baseRun = makeRun('run-base', 'gpt-5-base', [
+      makeCase({
+        results: [
+          makeResult({
+            id: 'res-b1',
+            repeatIndex: 0,
+            steps: [
+              makeStep({
+                id: 'b1-s1',
+                ordinal: 0,
+                name: 'reason',
+                input: null,
+                output: { kind: 'string', value: 'Base #1 step 1 output' },
+                totalTokens: 500n,
+              }),
+            ],
+          }),
+          makeResult({
+            id: 'res-b2',
+            repeatIndex: 1,
+            steps: [
+              makeStep({
+                id: 'b2-s1',
+                ordinal: 0,
+                name: 'reason',
+                input: null,
+                output: null,
+                totalTokens: 500n,
+              }),
+            ],
+          }),
+          makeResult({
+            id: 'res-b3',
+            repeatIndex: 2,
+            steps: [
+              makeStep({
+                id: 'b3-s1',
+                ordinal: 0,
+                name: 'reason',
+                input: null,
+                output: { kind: 'string', value: 'Base #3 step 1 output' },
+                totalTokens: 500n,
+              }),
+            ],
+          }),
+        ],
+      }),
+    ])
+    const targetRun = makeRun('run-target', 'claude-target', [
+      makeCase({
+        results: [
+          makeResult({
+            id: 'res-t1',
+            repeatIndex: 0,
+            steps: [
+              makeStep({
+                id: 't1-s1',
+                ordinal: 0,
+                name: 'reason',
+                input: { kind: 'string', value: 'Target-only step 1 input' },
+                output: null,
+                totalTokens: 600n,
+              }),
+              makeStep({
+                id: 't1-s2',
+                ordinal: 1,
+                kind: 'tool',
+                name: 'grep_search',
+                output: {
+                  kind: 'string',
+                  value: 'Only target ran step 2 output',
+                },
+                totalTokens: 200n,
+              }),
+            ],
+          }),
+          makeResult({
+            id: 'res-t2',
+            repeatIndex: 1,
+            steps: [
+              makeStep({
+                id: 't2-s1',
+                ordinal: 0,
+                name: 'reason',
+                input: null,
+                output: { kind: 'string', value: 'Target #2 step 1 output' },
+                totalTokens: 600n,
+              }),
+            ],
+          }),
+          makeResult({
+            id: 'res-t3',
+            repeatIndex: 2,
+            steps: [
+              makeStep({
+                id: 't3-s1',
+                ordinal: 0,
+                name: 'reason',
+                input: null,
+                output: { kind: 'string', value: 'Target #3 step 1 output' },
+                totalTokens: 600n,
+              }),
+            ],
+          }),
+        ],
+      }),
+    ])
+
+    const model = buildEvalComparison(baseRun, [targetRun])
+    renderWithContexts(EvalCompareDetails, {
+      model,
+      row: model.rows[0],
+      runColors: new Map([
+        ['run-base', '#68a5d5'],
+        ['run-target', '#caace5'],
+      ]),
+    })
+
+    await fireEvent.click(screen.getByRole('tab', { name: /^Steps/ }))
+    const stepsSection = document.querySelector<HTMLElement>(
+      '.eval-detail-tabbody--steps'
+    )!
+
+    // Index 0 sole item in input renders as :only-child inside .compare-read-pair so CSS spans 1 / -1 full width.
+    const step1InputGroup = within(stepsSection).getByRole('group', {
+      name: 'input',
+    })
+    const step1InputRow =
+      step1InputGroup.querySelector<HTMLElement>('.compare-read-pair')
+    expect(step1InputRow).not.toBeNull()
+    expect(step1InputRow!.children).toHaveLength(1)
+    expect(step1InputRow!.children[0]).toHaveAttribute(
+      'data-compare-side',
+      'target'
+    )
+    expect(step1InputRow!.children[0]).toHaveTextContent(
+      'Target-only step 1 input'
+    )
+
+    // Index 0 outputs: unpaired #1 (base only), unpaired #2 (target only), and paired #3 all sit inside .compare-read-pair rows.
+    const step1OutputGroup = within(stepsSection).getByRole('group', {
+      name: 'output',
+    })
+    const step1OutputRows = [
+      ...step1OutputGroup.querySelectorAll<HTMLElement>('.compare-read-pair'),
+    ]
+    expect(step1OutputRows).toHaveLength(3)
+    expect(step1OutputRows[0]!.children).toHaveLength(1)
+    expect(step1OutputRows[0]!.children[0]).toHaveAttribute(
+      'data-compare-side',
+      'base'
+    )
+    expect(step1OutputRows[1]!.children).toHaveLength(1)
+    expect(step1OutputRows[1]!.children[0]).toHaveAttribute(
+      'data-compare-side',
+      'target'
+    )
+    expect(step1OutputRows[2]!.children).toHaveLength(2)
+    expect(step1OutputRows[2]!.children[0]).toHaveAttribute(
+      'data-compare-side',
+      'base'
+    )
+    expect(step1OutputRows[2]!.children[1]).toHaveAttribute(
+      'data-compare-side',
+      'target'
+    )
+
+    // Index 1: trailing step after Base ended wraps its single card in .compare-read-pair as :only-child.
+    const plotHost = stepsSection.querySelector(
+      '.eval-step-chart__plot-host'
+    ) as HTMLElement
+    await fireEvent.click(plotHost, { clientX: 269, clientY: 24 })
+
+    await waitFor(() => {
+      expect(
+        within(stepsSection).getByRole('group', { name: 'step' })
+      ).toHaveTextContent('2 / 2')
+    })
+
+    const outputGroup = within(stepsSection).getByRole('group', {
+      name: 'output',
+    })
+    const trailingPairRow =
+      outputGroup.querySelector<HTMLElement>('.compare-read-pair')
+    expect(trailingPairRow).not.toBeNull()
+    expect(trailingPairRow!.children).toHaveLength(1)
+    expect(trailingPairRow!.children[0]).toHaveAttribute(
+      'data-compare-side',
+      'target'
+    )
+    expect(trailingPairRow!.children[0]).toHaveTextContent(
+      'Only target ran step 2 output'
+    )
+  })
+
+  it('collapses matching provider-prefixed model turns to 1-line model, preserves sub-models, and renders k>1 diverging steps as 3-row attempt-matrix tables', async () => {
+    const baseRun = makeRun(
+      'run-base',
+      'v2-qwen3.8-flash-high-k3',
+      [
+        makeCase({
+          id: 'c-base',
+          sourceCaseID: 'case-1',
+          name: 'case-1',
+          results: [
+            makeResult({
+              id: 'b-r1',
+              repeatIndex: 0,
+              steps: [
+                makeStep({
+                  id: 'b-r1-s1',
+                  ordinal: 0,
+                  kind: 'model',
+                  name: 'opencode-go/qwen3.8-flash',
+                  output: { kind: 'string', value: 'Base 1 step 1' },
+                }),
+                makeStep({
+                  id: 'b-r1-s2',
+                  ordinal: 1,
+                  kind: 'tool',
+                  name: 'read',
+                }),
+                makeStep({
+                  id: 'b-r1-s3',
+                  ordinal: 2,
+                  kind: 'model',
+                  name: 'reason',
+                }),
+              ],
+            }),
+            makeResult({
+              id: 'b-r2',
+              repeatIndex: 1,
+              steps: [
+                makeStep({
+                  id: 'b-r2-s1',
+                  ordinal: 0,
+                  kind: 'model',
+                  name: 'opencode-go/qwen3.8-flash',
+                  output: { kind: 'string', value: 'Base 2 step 1' },
+                }),
+                makeStep({
+                  id: 'b-r2-s2',
+                  ordinal: 1,
+                  kind: 'tool',
+                  name: 'bash',
+                  hasError: true,
+                  errorMessage: 'exit 1',
+                }),
+              ],
+            }),
+            makeResult({
+              id: 'b-r3',
+              repeatIndex: 2,
+              steps: [
+                makeStep({
+                  id: 'b-r3-s1',
+                  ordinal: 0,
+                  kind: 'model',
+                  name: 'opencode-go/qwen3.8-flash',
+                  output: { kind: 'string', value: 'Base 3 step 1' },
+                }),
+                makeStep({
+                  id: 'b-r3-s2',
+                  ordinal: 1,
+                  kind: 'model',
+                  name: 'opencode-go/qwen3.8-flash',
+                }),
+                makeStep({
+                  id: 'b-r3-s3',
+                  ordinal: 2,
+                  kind: 'model',
+                  name: 'opencode-go/qwen3.8-flash',
+                }),
+              ],
+            }),
+          ],
+        }),
+      ],
+      { model: 'opencode-go/qwen3.8-flash' }
+    )
+    const targetRun = makeRun(
+      'run-target',
+      'v2-claude-haiku-5-5-high-k3',
+      [
+        makeCase({
+          id: 'c-target',
+          sourceCaseID: 'case-1',
+          name: 'case-1',
+          results: [
+            makeResult({
+              id: 't-r1',
+              repeatIndex: 0,
+              steps: [
+                makeStep({
+                  id: 't-r1-s1',
+                  ordinal: 0,
+                  kind: 'model',
+                  name: 'opencode-go/claude-haiku-5-5',
+                  output: { kind: 'string', value: 'Target 1 step 1' },
+                }),
+                makeStep({
+                  id: 't-r1-s2',
+                  ordinal: 1,
+                  kind: 'tool',
+                  name: 'edit',
+                }),
+                makeStep({
+                  id: 't-r1-s3',
+                  ordinal: 2,
+                  kind: 'model',
+                  name: 'reason',
+                }),
+              ],
+            }),
+            makeResult({
+              id: 't-r2',
+              repeatIndex: 1,
+              steps: [
+                makeStep({
+                  id: 't-r2-s1',
+                  ordinal: 0,
+                  kind: 'model',
+                  name: 'opencode-go/claude-haiku-5-5',
+                  output: { kind: 'string', value: 'Target 2 step 1' },
+                }),
+                makeStep({
+                  id: 't-r2-s2',
+                  ordinal: 1,
+                  kind: 'tool',
+                  name: 'grep',
+                }),
+              ],
+            }),
+            makeResult({
+              id: 't-r3',
+              repeatIndex: 2,
+              steps: [
+                makeStep({
+                  id: 't-r3-s1',
+                  ordinal: 0,
+                  kind: 'model',
+                  name: 'opencode-go/claude-haiku-5-5',
+                  output: { kind: 'string', value: 'Target 3 step 1' },
+                }),
+                makeStep({
+                  id: 't-r3-s2',
+                  ordinal: 1,
+                  kind: 'model',
+                  name: 'opencode-go/claude-haiku-5-5',
+                }),
+                makeStep({
+                  id: 't-r3-s3',
+                  ordinal: 2,
+                  kind: 'model',
+                  name: 'opencode-go/claude-haiku-5-5',
+                  status: 'cancelled',
+                }),
+              ],
+            }),
+          ],
+        }),
+      ],
+      { model: 'opencode-go/claude-haiku-5-5' }
+    )
+
+    const model = buildEvalComparison(baseRun, [targetRun])
+    const view = renderWithContexts(EvalCompareDetails, {
+      model,
+      row: model.rows[0]!,
+      runColors: new Map([
+        ['run-base', '#68a5d5'],
+        ['run-target', '#caace5'],
+      ]),
+    })
+
+    await fireEvent.click(screen.getByRole('tab', { name: /^Steps/ }))
+    const stepsSection = document.querySelector<HTMLElement>(
+      '.eval-detail-tabbody--steps'
+    )!
+
+    // Default error jump lands on Step 2 (index 1, where b-r2-s2 failed) -> side-by-side tinted Base/Target run cards without outer .item-state.
+    const stepCard = within(stepsSection).getByRole('group', { name: 'step' })
+    expect(stepCard).not.toHaveClass('item-state')
+    expect(stepCard).toHaveTextContent('2 / 3')
+    expect(stepCard.querySelector('table')).toBeNull()
+    const stepBaseCard = stepCard.querySelector<HTMLElement>(
+      '.compare-read-pair .compare-step-metric-card[data-compare-side="base"]'
+    )!
+    const stepTargetCard = stepCard.querySelector<HTMLElement>(
+      '.compare-read-pair .compare-step-metric-card[data-compare-side="target"]'
+    )!
+    expect(stepBaseCard).toHaveTextContent('v2-qwen3.8-flash-high-k3')
+    expect(stepBaseCard).toHaveTextContent('· base')
+    expect(
+      [
+        ...stepBaseCard.querySelectorAll<HTMLElement>(
+          '.compare-step-metric-card__row'
+        ),
+      ].map(row => row.textContent?.replace(/\s+/g, ' ').trim())
+    ).toEqual([
+      '#1 v2-qwen3.8-flash-high-k3 (base): read · tool',
+      '#2 v2-qwen3.8-flash-high-k3 (base): bash · tool',
+      '#3 v2-qwen3.8-flash-high-k3 (base): model',
+    ])
+    expect(
+      [
+        ...stepTargetCard.querySelectorAll<HTMLElement>(
+          '.compare-step-metric-card__row'
+        ),
+      ].map(row => row.textContent?.replace(/\s+/g, ' ').trim())
+    ).toEqual([
+      '#1 v2-claude-haiku-5-5-high-k3: edit · tool',
+      '#2 v2-claude-haiku-5-5-high-k3: grep · tool',
+      '#3 v2-claude-haiku-5-5-high-k3: model',
+    ])
+    const failedActionSpan = within(stepBaseCard).getByText('bash')
+    expect(failedActionSpan).toHaveClass('text-error')
+
+    // Jump to Step 1 (index 0): all 6 model turns match run models -> collapses cleanly to 1 line `step · 1 / 3 -> model`.
+    await view.rerender({
+      component: EvalCompareDetails,
+      componentProps: {
+        model,
+        row: model.rows[0]!,
+        runColors: new Map([
+          ['run-base', '#68a5d5'],
+          ['run-target', '#caace5'],
+        ]),
+        stepJumpRequest: {
+          nonce: 1,
+          runID: 'run-base',
+          caseID: 'c-base',
+          resultID: 'b-r1',
+          startIndex: 0,
+          endIndex: 1,
+        },
+      },
+    })
+    await waitFor(() => {
+      const collapsedCard = within(stepsSection).getByRole('group', {
+        name: 'step',
+      })
+      expect(collapsedCard).toHaveTextContent('1 / 3')
+      expect(collapsedCard).toHaveTextContent('model')
+      expect(
+        collapsedCard.querySelector('.compare-step-metric-card')
+      ).toBeNull()
+      expect(collapsedCard.textContent).not.toContain('qwen3.8-flash')
+      expect(collapsedCard.textContent).not.toContain('claude-haiku')
+    })
+
+    // Jump to Step 3 (index 2, only #1 and #3 remain): #1 has distinct sub-model `reason`, #3 has `model`, rendered in side-by-side run cards.
+    await view.rerender({
+      component: EvalCompareDetails,
+      componentProps: {
+        model,
+        row: model.rows[0]!,
+        runColors: new Map([
+          ['run-base', '#68a5d5'],
+          ['run-target', '#caace5'],
+        ]),
+        stepJumpRequest: {
+          nonce: 2,
+          runID: 'run-base',
+          caseID: 'c-base',
+          resultID: 'b-r1',
+          startIndex: 2,
+          endIndex: 3,
+        },
+      },
+    })
+    await waitFor(() => {
+      const step3Card = within(stepsSection).getByRole('group', {
+        name: 'step',
+      })
+      expect(step3Card).toHaveTextContent('3 / 3')
+      const s3Base = step3Card.querySelector<HTMLElement>(
+        '.compare-read-pair .compare-step-metric-card[data-compare-side="base"]'
+      )!
+      const s3Target = step3Card.querySelector<HTMLElement>(
+        '.compare-read-pair .compare-step-metric-card[data-compare-side="target"]'
+      )!
+      expect(
+        [
+          ...s3Base.querySelectorAll<HTMLElement>(
+            '.compare-step-metric-card__row'
+          ),
+        ].map(row => row.textContent?.replace(/\s+/g, ' ').trim())
+      ).toEqual([
+        '#1 v2-qwen3.8-flash-high-k3 (base): reason · model',
+        '#3 v2-qwen3.8-flash-high-k3 (base): model',
+      ])
+      expect(
+        [
+          ...s3Target.querySelectorAll<HTMLElement>(
+            '.compare-step-metric-card__row'
+          ),
+        ].map(row => row.textContent?.replace(/\s+/g, ' ').trim())
+      ).toEqual([
+        '#1 v2-claude-haiku-5-5-high-k3: reason · model',
+        '#3 v2-claude-haiku-5-5-high-k3: model',
+      ])
+    })
+    const statusCard = within(stepsSection).getByRole('group', {
+      name: 'status',
+    })
+    expect(statusCard).not.toHaveClass('item-state')
+
+    view.unmount()
+  })
+
+  it('pairs reward and error_message side-by-side in 2-run Compare only, and omits redundant type labels on input/target', async () => {
+    const baseRun = makeRun('run-base', 'gpt-5', [
+      makeCase({
+        id: 'c-pair',
+        sourceCaseID: 'c-pair',
+        input: { kind: 'string', value: 'Shared prompt' },
+        target: { kind: 'string', value: 'Expected value' },
+        metadata: {
+          kind: 'map',
+          value: [{ key: 'env', value: { kind: 'string', value: 'staging' } }],
+        },
+        hasError: true,
+        results: [
+          makeResult({
+            id: 'r-b',
+            hasError: true,
+            errorMessage: 'Base timeout',
+            grades: [makeGrade({ name: 'reward', passed: false, score: 0 })],
+          }),
+        ],
+      }),
+    ])
+    const targetRun = makeRun('run-target', 'claude-sonnet', [
+      makeCase({
+        id: 'c-pair',
+        sourceCaseID: 'c-pair',
+        input: { kind: 'string', value: 'Shared prompt' },
+        target: { kind: 'string', value: 'Expected value' },
+        metadata: {
+          kind: 'map',
+          value: [{ key: 'env', value: { kind: 'string', value: 'staging' } }],
+        },
+        hasError: false,
+        results: [
+          makeResult({
+            id: 'r-t',
+            hasError: false,
+            errorMessage: null,
+            grades: [makeGrade({ name: 'reward', passed: true, score: 1 })],
+          }),
+        ],
+      }),
+    ])
+    const twoRunModel = buildEvalComparison(baseRun, [targetRun])
+    const twoRunView = renderWithContexts(EvalCompareDetails, {
+      model: twoRunModel,
+      row: twoRunModel.rows[0],
+      runColors: new Map([
+        ['run-base', '#6e8efb'],
+        ['run-target', '#f0a65b'],
+      ]),
+    })
+
+    const gradeList2 = document.querySelector('.compare-grade-list')!
+    expect(gradeList2).toHaveClass('compare-read-pair')
+    const gradeItems2 = [...gradeList2.querySelectorAll('.compare-grade-item')]
+    expect(gradeItems2[0]).toHaveAttribute('data-compare-side', 'base')
+    expect(gradeItems2[1]).toHaveAttribute('data-compare-side', 'target')
+
+    const errorList2 = document.querySelector('.compare-error-list')!
+    expect(errorList2).toHaveClass('compare-read-pair')
+    const errorRows2 = [...errorList2.querySelectorAll('.compare-error-row')]
+    expect(errorRows2).toHaveLength(1)
+    expect(errorRows2[0]).toHaveAttribute('data-compare-side', 'base')
+
+    for (const tableLabel of ['Test case input', 'Test case target']) {
+      const table = screen.getByRole('table', { name: tableLabel })
+      expect(table.querySelector('.detail-property__type')).toBeNull()
+    }
+    const metaTable = screen.getByRole('table', { name: 'Test case metadata' })
+    expect(
+      metaTable.querySelector('tr[data-field="env"] .detail-property__type')
+    ).toHaveTextContent('string')
+
+    twoRunView.unmount()
+
+    const oneRunModel = buildEvalComparison(baseRun, [])
+    const oneRunView = renderWithContexts(EvalCompareDetails, {
+      model: oneRunModel,
+      row: oneRunModel.rows[0],
+      runColors: new Map([['run-base', '#6e8efb']]),
+    })
+
+    expect(document.querySelector('.compare-grade-list')).not.toHaveClass(
+      'compare-read-pair'
+    )
+    expect(document.querySelector('.compare-error-list')).not.toHaveClass(
+      'compare-read-pair'
+    )
+    oneRunView.unmount()
+  })
+
+  it('drops status and error dots in Compare detail while tinting failed grader scores and error_message text in error colour and keeping run colour dots', async () => {
+    const baseRun = makeRun('run-base', 'gpt-5-base', [
+      makeCase({
+        input: { kind: 'string', value: 'Base input only' },
+        results: [
+          makeResult({
+            id: 'r-b',
+            hasError: false,
+            errorMessage: null,
+            grades: [makeGrade({ name: 'reward', passed: true, score: 1 })],
+            steps: [
+              makeStep({
+                id: 's-b',
+                ordinal: 0,
+                hasError: false,
+                errorMessage: null,
+              }),
+            ],
+          }),
+        ],
+      }),
+    ])
+    const targetRun = makeRun('run-target', 'claude-target', [
+      makeCase({
+        input: null,
+        results: [
+          makeResult({
+            id: 'r-t',
+            hasError: true,
+            errorMessage: 'target case boom',
+            grades: [makeGrade({ name: 'reward', passed: false, score: 0 })],
+            steps: [
+              makeStep({
+                id: 's-t',
+                ordinal: 0,
+                hasError: true,
+                errorMessage: 'target step boom',
+              }),
+            ],
+          }),
+        ],
+      }),
+    ])
+    const model = buildEvalComparison(baseRun, [targetRun])
+    renderWithContexts(EvalCompareDetails, {
+      model,
+      row: model.rows[0],
+      runColors: new Map([
+        ['run-base', '#6e8efb'],
+        ['run-target', '#f0a65b'],
+      ]),
+    })
+
+    // Results graders: zero status dots; failing target score is tinted via compare-verdict__score--fail; run GraphColorPicker swatches remain.
+    const rewardGroup = screen.getByRole('group', { name: 'reward comparison' })
+    expect(rewardGroup.querySelectorAll('.eval-dot')).toHaveLength(0)
+    const scores = [
+      ...rewardGroup.querySelectorAll<HTMLElement>('.compare-verdict__score'),
+    ]
+    expect(scores).toHaveLength(2)
+    expect(scores[0]).not.toHaveClass('compare-verdict__score--fail')
+    expect(scores[1]).toHaveClass('compare-verdict__score--fail')
+    expect(
+      rewardGroup.querySelectorAll('button[aria-label^="Colour for "]')
+    ).toHaveLength(2)
+
+    // Results error_message: zero .compare-error-row__dot, keeps run colour picker dot, text uses text-error.
+    const errorGroup = screen.getByRole('group', { name: 'error_message' })
+    expect(errorGroup.querySelector('.compare-error-row__dot')).toBeNull()
+    expect(
+      errorGroup.querySelector('button[aria-label^="Colour for "]')
+    ).not.toBeNull()
+    expect(
+      errorGroup.querySelector('.compare-error-row__msg .text-error')
+    ).toHaveTextContent('target case boom')
+
+    // Results sole unpaired input stretches as :only-child inside .compare-read-pair.
+    const inputGroup = screen.getByRole('group', { name: 'input comparison' })
+    const inputPair =
+      inputGroup.querySelector<HTMLElement>('.compare-read-pair')
+    expect(inputPair).not.toBeNull()
+    expect(inputPair!.children).toHaveLength(1)
+    expect(inputPair!.children[0]).toHaveAttribute('data-compare-side', 'base')
+
+    // Steps error_message: CompareStepTintedCard keeps run dot and tints error text via compare-step-tinted-card__error (text-error).
+    await fireEvent.click(screen.getByRole('tab', { name: /^Steps/ }))
+    const stepsSection = document.querySelector<HTMLElement>(
+      '.eval-detail-tabbody--steps'
+    )!
+    const stepErrGroup = within(stepsSection).getByRole('group', {
+      name: 'error_message',
+    })
+    expect(
+      stepErrGroup.querySelector('.compare-step-tinted-card__dot')
+    ).not.toBeNull()
+    const stepErrText = stepErrGroup.querySelector(
+      '.compare-step-tinted-card__error'
+    )
+    expect(stepErrText).toHaveClass('text-error')
+    expect(stepErrText).toHaveTextContent('target step boom')
+  })
+
+  it('folds shared leading prompt context across compared cases while keeping Copy input bound to fullInput', async () => {
+    const sharedPreamble =
+      '<context>\nRepository telemetry rules and database invariants shared across all benchmark tasks.\nFollow every safety check before proposing a migration.\n</context>\n\n'
+    const fullCase1Input = `${sharedPreamble}Diagnose slow Postgres query in ledger-service.`
+    const fullCase2Input = `${sharedPreamble}Diagnose memory spike in ingest-worker.`
+
+    const baseRun = makeRun('run-base', 'gpt-5-base', [
+      makeCase({
+        id: 'c-1',
+        sourceCaseID: 'c-1',
+        name: 'ledger-query',
+        input: { kind: 'string', value: fullCase1Input },
+      }),
+      makeCase({
+        id: 'c-2',
+        sourceCaseID: 'c-2',
+        name: 'ingest-memory',
+        input: { kind: 'string', value: fullCase2Input },
+        inputPreview: fullCase2Input.slice(0, 260),
+      }),
+    ])
+    const targetRun = makeRun('run-target', 'claude-target', [
+      makeCase({
+        id: 't-1',
+        sourceCaseID: 'c-1',
+        name: 'ledger-query',
+        input: { kind: 'string', value: fullCase1Input },
+      }),
+      makeCase({
+        id: 't-2',
+        sourceCaseID: 'c-2',
+        name: 'ingest-memory',
+        input: { kind: 'string', value: fullCase2Input },
+        inputPreview: fullCase2Input.slice(0, 260),
+      }),
+    ])
+
+    const model = buildEvalComparison(baseRun, [targetRun])
+    renderWithContexts(EvalCompareDetails, {
+      model,
+      row: model.rows[0]!,
+      runColors: new Map([
+        ['run-base', '#68a5d5'],
+        ['run-target', '#caace5'],
+      ]),
+    })
+
+    const inputGroup = screen.getByRole('group', { name: 'input' })
+    const toggle = within(inputGroup).getByRole('button', {
+      name: 'Shared prompt context',
+    })
+    expect(toggle).toHaveAttribute('aria-expanded', 'false')
+    expect(
+      within(inputGroup).getByText(
+        'Diagnose slow Postgres query in ledger-service.'
+      )
+    ).toBeVisible()
+    expect(
+      within(inputGroup).queryByText(/Repository telemetry rules/)
+    ).toBeNull()
+
+    await fireEvent.click(toggle)
+    expect(toggle).toHaveAttribute('aria-expanded', 'true')
+    expect(
+      within(inputGroup).getByText(/Repository telemetry rules/)
+    ).toBeVisible()
+
+    await fireEvent.click(
+      within(inputGroup).getByRole('button', { name: 'Copy input' })
+    )
+    expect(copyText).toHaveBeenCalledWith(fullCase1Input)
+  })
+
+  it('scopes Results (graders, errors, outputs) and Steps to selectedRepeatOrdinal and preserves focusedStep across repeat scope switches', async () => {
+    const baseRun = makeRun('run-base', 'gpt-5-base', [
+      makeCase({
+        id: 'c-rep',
+        results: [
+          makeResult({
+            id: 'b-r1',
+            repeatIndex: 0,
+            errorMessage: 'base attempt 1 failed',
+            hasError: true,
+            output: { kind: 'string', value: 'Base output #1' },
+            grades: [
+              makeGrade({
+                name: 'reward',
+                passed: false,
+                score: 0,
+                explanation: 'Base #1 wrong',
+              }),
+            ],
+            steps: [
+              makeStep({
+                id: 'b1-s1',
+                ordinal: 0,
+                kind: 'model',
+                name: 'reason',
+              }),
+            ],
+          }),
+          makeResult({
+            id: 'b-r2',
+            repeatIndex: 1,
+            errorMessage: 'base attempt 2 failed',
+            hasError: true,
+            output: { kind: 'string', value: 'Base output #2' },
+            grades: [
+              makeGrade({
+                name: 'reward',
+                passed: false,
+                score: 0.25,
+                explanation: 'Base #2 partial',
+              }),
+            ],
+            steps: [
+              makeStep({
+                id: 'b2-s1',
+                ordinal: 0,
+                kind: 'model',
+                name: 'reason',
+              }),
+              makeStep({
+                id: 'b2-s2',
+                ordinal: 1,
+                kind: 'tool',
+                name: 'read_logs',
+              }),
+            ],
+          }),
+        ],
+      }),
+    ])
+
+    const targetRun = makeRun('run-target', 'claude-target', [
+      makeCase({
+        id: 'c-rep',
+        results: [
+          makeResult({
+            id: 't-r1',
+            repeatIndex: 0,
+            errorMessage: 'target attempt 1 timed out',
+            hasError: true,
+            output: { kind: 'string', value: 'Target output #1' },
+            grades: [
+              makeGrade({
+                name: 'reward',
+                passed: false,
+                score: 0,
+                explanation: 'Target #1 wrong',
+              }),
+            ],
+            steps: [
+              makeStep({
+                id: 't1-s1',
+                ordinal: 0,
+                kind: 'model',
+                name: 'reason',
+              }),
+            ],
+          }),
+          makeResult({
+            id: 't-r2',
+            repeatIndex: 1,
+            errorMessage: null,
+            hasError: false,
+            output: { kind: 'string', value: 'Target output #2' },
+            grades: [
+              makeGrade({
+                name: 'reward',
+                passed: true,
+                score: 1,
+                explanation: 'Target #2 fixed pool leak',
+              }),
+            ],
+            steps: [
+              makeStep({
+                id: 't2-s1',
+                ordinal: 0,
+                kind: 'model',
+                name: 'reason',
+              }),
+              makeStep({
+                id: 't2-s2',
+                ordinal: 1,
+                kind: 'tool',
+                name: 'query_metrics',
+                output: { kind: 'string', value: 'metrics payload #2' },
+              }),
+            ],
+          }),
+        ],
+      }),
+    ])
+
+    const model = buildEvalComparison(baseRun, [targetRun])
+    const colors = new Map([
+      ['run-base', '#68a5d5'],
+      ['run-target', '#caace5'],
+    ])
+    const view = renderWithContexts(EvalCompareDetails, {
+      model,
+      row: model.rows[0]!,
+      selectedRepeatOrdinal: 2,
+      runColors: colors,
+    })
+
+    // PaneHeader shows repeat qualifier · #2 and Results displays only Attempt #2 graders, errors, and outputs.
+    expect(screen.getByText('· #2')).toBeVisible()
+    const rewardGroup = screen.getByRole('group', { name: 'reward comparison' })
+    expect(
+      within(rewardGroup)
+        .getByText('0.25 (Fail)')
+        .closest('.compare-verdict__score')
+    ).toHaveClass('compare-verdict__score--fail')
+    expect(within(rewardGroup).getByText('1.00 (Pass)')).toBeVisible()
+    expect(within(rewardGroup).getByText('+0.75')).toBeVisible()
+    expect(within(rewardGroup).getByText('Base #2 partial')).toBeVisible()
+    expect(
+      within(rewardGroup).getByText('Target #2 fixed pool leak')
+    ).toBeVisible()
+    expect(within(rewardGroup).queryByText('Base #1 wrong')).toBeNull()
+
+    const errorGroup = screen.getByRole('group', { name: 'error_message' })
+    expect(within(errorGroup).getByText('base attempt 2 failed')).toBeVisible()
+    expect(within(errorGroup).queryByText(/attempt 1/)).toBeNull()
+
+    const outputGroup = screen.getByRole('group', { name: 'output comparison' })
+    expect(within(outputGroup).getByText('Base output #2')).toBeVisible()
+    expect(within(outputGroup).getByText('Target output #2')).toBeVisible()
+    expect(within(outputGroup).queryByText('Base output #1')).toBeNull()
+    expect(within(outputGroup).queryByText('Target output #1')).toBeNull()
+
+    // Selecting a step row under #2 switches to Steps scoped to #2 (2 steps) and focuses that exact step.
+    await view.rerender({
+      component: EvalCompareDetails,
+      componentProps: {
+        model,
+        row: model.rows[0]!,
+        selectedRepeatOrdinal: 2,
+        runColors: colors,
+        tabRequest: { tab: 'steps', nonce: 1 },
+        focusedStep: {
+          nonce: 1,
+          runID: 'run-target',
+          caseID: 'c-rep',
+          compareCaseID: 'c-rep',
+          resultID: 't-r2',
+          stepID: 't2-s2',
+        },
+      },
+    })
+
+    const stepsTab = screen.getByRole('tab', { name: /^Steps/ })
+    expect(stepsTab).toHaveAttribute('aria-selected', 'true')
+    expect(stepsTab.textContent).toContain('[2]')
+
+    const stepsSection = document.querySelector<HTMLElement>(
+      '.eval-detail-tabbody--steps'
+    )!
+    await waitFor(() => {
+      const stepGroup = within(stepsSection).getByRole('group', {
+        name: 'step',
+      })
+      expect(stepGroup).toHaveTextContent('2 / 2')
+      expect(stepGroup).toHaveTextContent('query_metrics')
+      expect(within(stepsSection).getByText('metrics payload #2')).toBeVisible()
+    })
 
     view.unmount()
   })

@@ -112,13 +112,14 @@ export function createLineChartKeyboardCursor(
 export function createGridChartKeyboardCursor(
   columns: () => readonly CursorKey[],
   rows: () => readonly CursorKey[],
-  selectedColumn: () => CursorKey | null
+  selectedColumn: () => CursorKey | null,
+  selectedRow?: () => CursorKey | null
 ): ChartKeyboardCursorState<GridCursor, GridCursorCommand> {
   const initial = () => {
     const column = selectedColumn()
     return column === null
       ? null
-      : gridCursorAt(columns(), rows(), column, null)
+      : gridCursorAt(columns(), rows(), column, selectedRow?.() ?? null)
   }
 
   return createCursorState({
@@ -126,12 +127,22 @@ export function createGridChartKeyboardCursor(
     reconcile: current => reconcileGridCursor(columns(), rows(), current),
     move: (current, command) =>
       moveGridCursor(columns(), rows(), current, command),
-    externalIdentity: () => keyIdentity(selectedColumn()),
+    externalIdentity: () => {
+      const column = selectedColumn()
+      if (column === null) return null
+      const row = selectedRow?.() ?? null
+      return row === null ? [column] : [column, row]
+    },
     syncExternal: current => {
       const column = selectedColumn()
       return column === null
         ? null
-        : gridCursorAt(columns(), rows(), column, current?.rowKey ?? null)
+        : gridCursorAt(
+            columns(),
+            rows(),
+            column,
+            selectedRow?.() ?? current?.rowKey ?? null
+          )
     },
   })
 }

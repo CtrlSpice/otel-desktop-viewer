@@ -1651,4 +1651,51 @@ describe('evals Arrow IPC and JSON-RPC endpoints', () => {
       'The viewer returned an invalid evaluation tag list payload'
     )
   })
+
+  it('decodes optional evals summary counts from getStats and omits evals when absent', async () => {
+    const baseWireStats = {
+      storage: { sizeBytes: 1024, maxSizeBytes: 2_000_000_000 },
+      traces: {
+        traceCount: 4,
+        spanCount: 12,
+        serviceCount: 2,
+        errorCount: 1,
+        lastReceived: '1700000000000000000',
+      },
+      logs: {
+        logCount: 9,
+        errorCount: 0,
+        lastReceived: null,
+      },
+      metrics: {
+        metricCount: 3,
+        dataPointCount: 18,
+        lastReceived: '1700000000000000000',
+      },
+      rejections: [],
+    }
+
+    stubRpcResult({
+      ...baseWireStats,
+      evals: {
+        runCount: 7,
+        caseCount: 42,
+        resultCount: 84,
+        errorCount: 3,
+        lastReceived: '1700000500000000000',
+      },
+    })
+    const withEvals = await telemetryAPI.getStats()
+    expect(withEvals.evals).toEqual({
+      runCount: 7,
+      caseCount: 42,
+      resultCount: 84,
+      errorCount: 3,
+      lastReceived: 1_700_000_500_000_000_000n,
+    })
+
+    stubRpcResult(baseWireStats)
+    const withoutEvals = await telemetryAPI.getStats()
+    expect(withoutEvals.evals).toBeUndefined()
+  })
 })

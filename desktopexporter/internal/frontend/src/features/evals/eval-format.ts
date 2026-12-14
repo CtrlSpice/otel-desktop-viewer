@@ -33,6 +33,15 @@ export function evalCardDot(run: EvalRunSummary): EvalSemanticDot {
   return 'none'
 }
 
+export function evalCardBadgeIsError(run: EvalRunSummary): boolean {
+  return (
+    (run.hasPassRule &&
+      run.passedCount === 0 &&
+      (run.failedCount > 0 || run.hasError || run.caseCount > 0)) ||
+    (!run.hasPassRule && run.caseCount === 0 && run.hasError)
+  )
+}
+
 export function evalCardBadgeTitle(run: EvalRunSummary): string | undefined {
   const repeatText =
     run.repeatScope === 'partial'
@@ -212,7 +221,7 @@ export function evalRunDisplayNames(
   return out
 }
 
-const MODEL_WRAPPER_TOKENS = new Set([
+export const MODEL_WRAPPER_TOKENS = new Set([
   'anthropic',
   'claude',
   'openai',
@@ -224,7 +233,7 @@ const MODEL_WRAPPER_TOKENS = new Set([
   'zhipu',
 ])
 
-function tokenizeModelIdentifier(value: string): string[] {
+export function tokenizeModelIdentifier(value: string): string[] {
   return value
     .toLowerCase()
     .split(/[^a-z0-9]+/)

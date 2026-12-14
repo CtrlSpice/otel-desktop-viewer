@@ -84,6 +84,7 @@
     role="group"
     aria-label={groupLabel}
     style:--run-color={runColor}
+    style:--seg-cols={variant === 'left' ? barcode.gridCols : undefined}
   >
     {#if variant === 'left'}
       {#each barcode.slots as slot, idx (slot.slotIndex)}
@@ -148,12 +149,16 @@
   }
 
   .seg-track--left {
-    width: 120px;
-    flex: 0 0 120px;
-    margin-left: 0;
+    width: 100%;
+    max-width: 120px;
+    min-width: 0;
+    margin-left: auto;
     height: 10px;
     padding: 1px 2px;
+    display: grid;
+    grid-template-columns: repeat(var(--seg-cols, 18), minmax(0, 1fr));
     gap: 1.5px;
+    align-items: center;
     overflow: visible;
   }
 
@@ -193,8 +198,8 @@
   }
 
   .seg-pill--left {
-    width: 5px;
-    flex: 0 0 5px;
+    width: 100%;
+    min-width: 0;
     height: 8px;
     border-radius: 2px;
   }

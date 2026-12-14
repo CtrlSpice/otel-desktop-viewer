@@ -892,4 +892,45 @@ describe('DetailProperty copy controls', () => {
       valuePresentation.setShell(presKey, false)
     }
   })
+
+  it('syntax-highlights Markdown fenced code and honors table column alignments in MarkdownText', () => {
+    const md = [
+      '```sh',
+      'otel-desktop-viewer query "with s as ( select count(*) from spans )"',
+      '```',
+      '',
+      '| Service | Count | Status |',
+      '| :--- | ---: | :---: |',
+      '| checkout-api | 42 | ok |',
+    ].join('\n')
+
+    const view = render(DetailProperty, {
+      fieldName: 'output',
+      fieldType: 'string',
+      typedValue: { kind: 'string', value: md },
+      markdown: true,
+    })
+
+    const pre = view.container.querySelector('pre.markdown-text__pre')
+    expect(pre).not.toBeNull()
+    expect(pre?.textContent).toBe(
+      'otel-desktop-viewer query "with s as ( select count(*) from spans )"'
+    )
+    expect(pre?.querySelectorAll('span[class]').length).toBeGreaterThan(1)
+
+    const headers = Array.from(
+      view.container.querySelectorAll<HTMLElement>('.markdown-text th')
+    )
+    expect(headers[0]?.style.textAlign).toBe('left')
+    expect(headers[1]?.style.textAlign).toBe('right')
+    expect(headers[2]?.style.textAlign).toBe('center')
+
+    const cells = Array.from(
+      view.container.querySelectorAll<HTMLElement>('.markdown-text td')
+    )
+    expect(cells[1]?.style.textAlign).toBe('right')
+    expect(cells[2]?.style.textAlign).toBe('center')
+
+    view.unmount()
+  })
 })

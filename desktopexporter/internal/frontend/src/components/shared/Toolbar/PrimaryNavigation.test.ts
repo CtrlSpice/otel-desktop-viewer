@@ -1,9 +1,34 @@
 // @vitest-environment jsdom
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import { screen } from '@testing-library/svelte'
 import userEvent from '@testing-library/user-event'
+import { tick } from 'svelte'
 import PrimaryNavigation, { isNavItemActive } from './PrimaryNavigation.svelte'
 import { renderWithContexts, setTestUrl } from '@/test/render-helpers'
+
+const mockFeatures = vi.hoisted(() => {
+  let current = false
+  const subscribers = new Set<(value: boolean) => void>()
+  return {
+    evalsEnabled: {
+      subscribe(run: (value: boolean) => void) {
+        run(current)
+        subscribers.add(run)
+        return () => {
+          subscribers.delete(run)
+        }
+      },
+    },
+    setEvalsEnabled(value: boolean) {
+      current = value
+      for (const run of subscribers) run(current)
+    },
+  }
+})
+
+vi.mock('@/state/features', () => ({
+  evalsEnabled: mockFeatures.evalsEnabled,
+}))
 
 function renderTabs() {
   return renderWithContexts(PrimaryNavigation, {})
@@ -222,5 +247,137 @@ describe('PrimaryNavigation', () => {
     expect(home).not.toHaveAttribute('aria-describedby')
     expect(home.textContent).not.toContain('null')
     expect(screen.getByRole('link', { name: 'Traces [2]' })).toBeInTheDocument()
+  })
+
+  it('provides icon-only collapse hooks and bottom tooltips matching Header tabs', () => {
+    setTestUrl('/traces')
+    renderWithContexts(PrimaryNavigation, {
+      counts: { traces: 4 },
+    })
+    const nav = screen.getByRole('navigation', { name: 'Primary' })
+    expect(nav).not.toHaveClass('tabs-border')
+
+    const traces = screen.getByRole('link', { name: 'Traces [4]' })
+    expect(traces).toHaveClass('tooltip', 'tooltip-bottom')
+    expect(traces).toHaveAttribute('data-tip', 'Traces [4]')
+    expect(
+      traces.querySelector('.primary-navigation__label')
+    ).toHaveTextContent('Traces')
+    expect(
+      traces.querySelector('.primary-navigation__count')
+    ).toHaveTextContent('[4]')
+  })
+
+  it('keeps jsdom 0-width host expanded, renders Evals count without experimental badge, and preserves active tab in compact mode', async () => {
+    setTestUrl('/evals')
+    mockFeatures.setEvalsEnabled(true)
+
+    let availableWidth = 0
+    const resizeHandlers: Array<() => void> = []
+    class MockResizeObserver implements ResizeObserver {
+      constructor(cb: ResizeObserverCallback) {
+        resizeHandlers.push(() => {
+          cb([], this)
+        })
+      }
+      observe(_target: Element, _options?: ResizeObserverOptions) {}
+      disconnect() {}
+      unobserve(_target: Element) {}
+    }
+    vi.stubGlobal('ResizeObserver', MockResizeObserver)
+
+    function triggerResize() {
+      for (const fire of resizeHandlers) fire()
+    }
+
+    try {
+      const view = renderWithContexts(PrimaryNavigation, {
+        counts: { home: 1, traces: 2 },
+      })
+      const nav = screen.getByRole('navigation', { name: 'Primary' })
+      const host = nav.parentElement!
+      Object.defineProperty(host, 'clientWidth', {
+        configurable: true,
+        get: () => availableWidth,
+      })
+
+      // In jsdom (clientWidth === 0), stays unmeasured and expanded by default.
+      expect(nav).not.toHaveAttribute('data-measured')
+      expect(nav).not.toHaveClass('primary-navigation--compact')
+
+      if (__EVALS_BUILT__) {
+        const evalsLink = screen.getByRole('link', { name: 'Evals' })
+        expect(nav).not.toHaveTextContent('[experimental]')
+        expect(evalsLink).toHaveAttribute('aria-current', 'page')
+        const placeholderCount = evalsLink.querySelector(
+          '.primary-navigation__count'
+        )
+        expect(placeholderCount).not.toBeNull()
+        expect(placeholderCount).toHaveClass('invisible')
+        await view.rerender({
+          componentProps: { counts: { home: 1, traces: 2, evals: 7 } },
+        })
+        const populatedLink = screen.getByRole('link', { name: 'Evals [7]' })
+        expect(
+          populatedLink.querySelector('.primary-navigation__count')
+        ).toHaveTextContent('Stored evals: [7]')
+      }
+
+      const fullWidth = 740
+      const compactWidth = 420
+      Object.defineProperty(nav, 'scrollWidth', {
+        configurable: true,
+        get: () => {
+          if (nav.dataset.measuring === 'full') return fullWidth
+          if (nav.dataset.measuring === 'compact') return compactWidth
+          return nav.classList.contains('primary-navigation--all-icons')
+            ? 210
+            : nav.classList.contains('primary-navigation--compact')
+              ? compactWidth
+              : fullWidth
+        },
+      })
+
+      // Narrow host -> collapses inactive tabs while keeping active tab in full.
+      availableWidth = 680
+      triggerResize()
+      await tick()
+      expect(nav).toHaveAttribute('data-measured', 'true')
+      expect(nav).toHaveClass('primary-navigation--compact')
+      expect(nav).not.toHaveClass('primary-navigation--all-icons')
+
+      // Within 6px hysteresis band (743 < 740 + 6) -> stays compact without flickering.
+      availableWidth = 743
+      triggerResize()
+      await tick()
+      expect(nav).toHaveClass('primary-navigation--compact')
+
+      // Past hysteresis band (747 >= 740 + 6) -> expands back smoothly.
+      availableWidth = 747
+      triggerResize()
+      await tick()
+      expect(nav).not.toHaveClass('primary-navigation--compact')
+      expect(nav).not.toHaveClass('primary-navigation--all-icons')
+
+      // Dropping just below needed + 1 -> collapses inactive tabs again cleanly.
+      availableWidth = 740
+      triggerResize()
+      await tick()
+      expect(nav).toHaveClass('primary-navigation--compact')
+      expect(nav).not.toHaveClass('primary-navigation--all-icons')
+
+      // Ultra-narrow host (< compactWidth + 1) -> engages all-icons fallback.
+      availableWidth = 380
+      triggerResize()
+      await tick()
+      expect(nav).toHaveClass('primary-navigation--compact')
+      expect(nav).toHaveClass('primary-navigation--all-icons')
+
+      view.unmount()
+    } finally {
+      vi.unstubAllGlobals()
+      mockFeatures.setEvalsEnabled(false)
+      vi.restoreAllMocks()
+    }
   })
 })

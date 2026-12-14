@@ -29,6 +29,13 @@ import {
   resultOutcomeDot,
 } from '../eval-tree'
 
+export type EvalDetailTab = 'result' | 'steps'
+
+export type EvalDetailTabRequest = {
+  readonly tab: EvalDetailTab
+  readonly nonce: number
+}
+
 export type EvalDetailSelection =
   | {
       readonly kind: 'case'
@@ -425,13 +432,18 @@ export function buildEvalDetailGraders(
   return rows
 }
 
-export function formatTokenBreakdown(
+export type TokenBreakdownParts = {
+  readonly primaryText: string
+  readonly detailText: string | null
+}
+
+export function splitTokenBreakdown(
   totalTokens: bigint | null,
   inputTokens: bigint | null,
   outputTokens: bigint | null,
   cacheTokens: bigint | null = null,
   reasoningTokens: bigint | null = null
-): string | null {
+): TokenBreakdownParts | null {
   const effectiveTotal =
     totalTokens ??
     (inputTokens !== null || outputTokens !== null
@@ -448,13 +460,33 @@ export function formatTokenBreakdown(
   if (hasReasoning) parts.push(`${reasoningTokens.toLocaleString()} reasoning`)
 
   if (effectiveTotal === null) {
-    return parts.join(' / ')
+    return { primaryText: parts.join(' / '), detailText: null }
   }
   const totalLabel = effectiveTotal.toLocaleString()
   if (parts.length === 0) {
-    return totalLabel
+    return { primaryText: totalLabel, detailText: null }
   }
-  return `${totalLabel} (${parts.join(' / ')})`
+  return { primaryText: totalLabel, detailText: `(${parts.join(' / ')})` }
+}
+
+export function formatTokenBreakdown(
+  totalTokens: bigint | null,
+  inputTokens: bigint | null,
+  outputTokens: bigint | null,
+  cacheTokens: bigint | null = null,
+  reasoningTokens: bigint | null = null
+): string | null {
+  const parts = splitTokenBreakdown(
+    totalTokens,
+    inputTokens,
+    outputTokens,
+    cacheTokens,
+    reasoningTokens
+  )
+  if (!parts) return null
+  return parts.detailText
+    ? `${parts.primaryText} ${parts.detailText}`
+    : parts.primaryText
 }
 
 export function formatSingleCost(
@@ -1088,4 +1120,203 @@ export function deriveRepeatTrialColor(
   const weight = Math.max(38, 48 - tier * 8)
   const target = index % 2 === 1 ? 'base-100' : 'base-content'
   return `color-mix(in oklch, ${runColor} ${weight}%, var(--color-${target}))`
+}
+
+export type SplitSharedPromptPrefixResult = {
+  readonly prefix: string
+  readonly body: string
+}
+
+const MIN_SHARED_PROMPT_PREFIX_NORM_CHARS = 80
+const PREVIEW_TRUNCATION_MIN_NORM_CHARS = 250
+const MAX_CLOSING_CONTEXT_TAG_OFFSET = 1500
+const SHARED_CONTEXT_CLOSE_RE =
+  /<\/(?:context|system|instructions|prompt|preamble|background|rubric)>\s*(?:\r?\n\r?\n)/i
+
+type NormalizedOffsetMap = {
+  readonly normalized: string
+  readonly endOffsets: readonly number[]
+}
+
+function buildNormalizedOffsetMap(text: string): NormalizedOffsetMap {
+  let normalized = ''
+  const endOffsets: number[] = []
+  let i = 0
+  while (i < text.length && /\s/.test(text[i]!)) {
+    i++
+  }
+  while (i < text.length) {
+    const ch = text[i]!
+    if (/\s/.test(ch)) {
+      let end = i + 1
+      while (end < text.length && /\s/.test(text[end]!)) {
+        end++
+      }
+      normalized += ' '
+      endOffsets.push(end)
+      i = end
+    } else {
+      normalized += ch
+      endOffsets.push(i + 1)
+      i++
+    }
+  }
+  return { normalized, endOffsets }
+}
+
+function normalizedCommonPrefixLen(a: string, b: string): number {
+  const limit = Math.min(a.length, b.length)
+  let i = 0
+  while (i < limit && a.charCodeAt(i) === b.charCodeAt(i)) {
+    i++
+  }
+  return i
+}
+
+function finalizePromptPrefixSplit(
+  fullInput: string,
+  splitStart: number,
+  bodyStart: number
+): SplitSharedPromptPrefixResult | null {
+  const prefix = fullInput.slice(0, splitStart).trimEnd()
+  const body = fullInput.slice(bodyStart).replace(/^(?:\r?\n)+/, '')
+  if (!prefix || !body.trim()) return null
+  if (
+    buildNormalizedOffsetMap(prefix).normalized.length <
+    MIN_SHARED_PROMPT_PREFIX_NORM_CHARS
+  ) {
+    return null
+  }
+  return { prefix, body }
+}
+
+function snapBackToParagraphBreak(
+  fullInput: string,
+  matchedEndOffset: number
+): SplitSharedPromptPrefixResult | null {
+  const window = fullInput.slice(0, matchedEndOffset)
+  const lfIdx = window.lastIndexOf('\n\n')
+  const crlfIdx = window.lastIndexOf('\r\n\r\n')
+  if (crlfIdx >= lfIdx && crlfIdx !== -1) {
+    return finalizePromptPrefixSplit(fullInput, crlfIdx, crlfIdx + 4)
+  }
+  if (lfIdx !== -1) {
+    return finalizePromptPrefixSplit(fullInput, lfIdx, lfIdx + 2)
+  }
+  return null
+}
+
+function findClosingTagPrefixSplit(
+  fullInput: string
+): SplitSharedPromptPrefixResult | null {
+  const head = fullInput.slice(0, MAX_CLOSING_CONTEXT_TAG_OFFSET)
+  const openMatch = /^\s*<([a-zA-Z][\w:-]*)(?:\s[^>]*)?>/.exec(head)
+  if (openMatch) {
+    const closeToken = `</${openMatch[1]}>`
+    const closeIdx = head.indexOf(closeToken, openMatch[0].length)
+    if (closeIdx !== -1) {
+      const afterClose = closeIdx + closeToken.length
+      const sepMatch = /^\s*(?:\r?\n\r?\n)/.exec(head.slice(afterClose))
+      if (sepMatch) {
+        return finalizePromptPrefixSplit(
+          fullInput,
+          afterClose,
+          afterClose + sepMatch[0].length
+        )
+      }
+    }
+  }
+  const tagMatch = SHARED_CONTEXT_CLOSE_RE.exec(head)
+  if (tagMatch) {
+    const closeTagEnd = tagMatch.index + tagMatch[0].indexOf('>') + 1
+    const splitEnd = tagMatch.index + tagMatch[0].length
+    return finalizePromptPrefixSplit(fullInput, closeTagEnd, splitEnd)
+  }
+  return null
+}
+
+type StrippedPreview = {
+  readonly text: string
+  readonly truncated: boolean
+}
+
+function stripTrailingPreviewEllipsis(raw: string): StrippedPreview {
+  const trimmed = raw.trimEnd()
+  if (trimmed.endsWith('…')) {
+    return { text: trimmed.slice(0, -1).trimEnd(), truncated: true }
+  }
+  if (trimmed.endsWith('...')) {
+    return { text: trimmed.slice(0, -3).trimEnd(), truncated: true }
+  }
+  return { text: trimmed, truncated: trimmed.length >= 260 }
+}
+
+export type PromptPrefixContext = {
+  readonly fullInputs: readonly string[]
+  readonly previews: readonly string[]
+}
+
+/**
+ * Splits a shared prompt context header out of a test-case input when at least
+ * two sibling cases share a leading normalized prefix of >= 80 characters and
+ * a non-empty case body remains after splitting.
+ */
+export function splitSharedCasePromptPrefix(
+  fullInput: string,
+  context: PromptPrefixContext
+): SplitSharedPromptPrefixResult | null {
+  if (!fullInput || !fullInput.trim()) return null
+  const fullMap = buildNormalizedOffsetMap(fullInput)
+  if (fullMap.normalized.length < MIN_SHARED_PROMPT_PREFIX_NORM_CHARS) {
+    return null
+  }
+
+  if (context.fullInputs.length >= 2) {
+    const matches: { readonly raw: string; readonly commonLen: number }[] = []
+    for (const candidate of context.fullInputs) {
+      const candNorm = buildNormalizedOffsetMap(candidate).normalized
+      const commonLen = normalizedCommonPrefixLen(fullMap.normalized, candNorm)
+      if (commonLen >= MIN_SHARED_PROMPT_PREFIX_NORM_CHARS) {
+        matches.push({ raw: candidate, commonLen })
+      }
+    }
+    if (matches.length >= 2) {
+      const siblingMatches = matches.filter(item => item.raw !== fullInput)
+      if (siblingMatches.length === 0) return null
+      const minCommonLen = Math.min(...siblingMatches.map(m => m.commonLen))
+      const matchedEnd = fullMap.endOffsets[minCommonLen - 1] ?? 0
+      return snapBackToParagraphBreak(fullInput, matchedEnd)
+    }
+  }
+
+  if (context.previews.length >= 2) {
+    const matchingPreviews: {
+      readonly commonLen: number
+      readonly truncated: boolean
+    }[] = []
+    for (const preview of context.previews) {
+      const { text, truncated } = stripTrailingPreviewEllipsis(preview)
+      const prevNorm = buildNormalizedOffsetMap(text).normalized
+      const commonLen = normalizedCommonPrefixLen(fullMap.normalized, prevNorm)
+      if (commonLen >= MIN_SHARED_PROMPT_PREFIX_NORM_CHARS) {
+        matchingPreviews.push({ commonLen, truncated })
+      }
+    }
+    if (matchingPreviews.length >= 2) {
+      const matchedNormLen = Math.min(
+        ...matchingPreviews.map(item => item.commonLen)
+      )
+      const matchedEnd = fullMap.endOffsets[matchedNormLen - 1] ?? 0
+      const hitTruncation =
+        matchedNormLen >= PREVIEW_TRUNCATION_MIN_NORM_CHARS ||
+        matchingPreviews.some(item => item.truncated)
+      if (hitTruncation) {
+        const tagSplit = findClosingTagPrefixSplit(fullInput)
+        if (tagSplit) return tagSplit
+      }
+      return snapBackToParagraphBreak(fullInput, matchedEnd)
+    }
+  }
+
+  return null
 }

@@ -83,7 +83,7 @@ describe('ChartAxisControl', () => {
     expect(onMetricChange).toHaveBeenCalledWith('duration')
   })
 
-  it('renders inside-option hover help icons with aria-description and second-line hints without nested buttons', async () => {
+  it('renders accessible descriptions and second-line hints in a compact menu without nested buttons or help icons', async () => {
     renderWithContexts(ChartAxisControl, {
       label: 'Pass^k (%)',
       value: 'passPowK',
@@ -108,6 +108,7 @@ describe('ChartAxisControl', () => {
       screen.getByRole('button', { name: 'Pass^k (%) filter' })
     )
     const menu = screen.getByRole('group', { name: 'Pass^k (%) options' })
+    expect(menu).toHaveClass('chart-axis-control__menu')
     const passPowKOption = within(menu).getByRole('button', {
       name: /Pass\^k/,
     })
@@ -125,9 +126,8 @@ describe('ChartAxisControl', () => {
     expect(
       within(passAt1Option).getByText('Single-trial pass rate')
     ).toHaveClass('chart-axis-control__hint')
-    expect(
-      passPowKOption.querySelector('.chart-axis-control__help-icon')
-    ).toHaveAttribute('aria-hidden', 'true')
+    expect(menu.querySelector('.chart-axis-control__help-icon')).toBeNull()
+    expect(menu.querySelectorAll('svg')).toHaveLength(2)
     expect(within(menu).queryByRole('button', { name: /Explain / })).toBeNull()
     expect(passPowKOption.querySelector('button')).toBeNull()
   })

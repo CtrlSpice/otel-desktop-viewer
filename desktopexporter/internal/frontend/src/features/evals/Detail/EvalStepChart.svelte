@@ -1,47 +1,33 @@
 <script lang="ts">
+  import type { Snippet } from 'svelte'
   import { scaleLinear } from 'd3-scale'
-  import {
-    ChartClipPath,
-    LineChart,
-    Tooltip,
-    type ChartState,
-  } from 'layerchart'
+  import { ScatterChart, Tooltip, type ChartState } from 'layerchart'
   import ChartAxisControl, {
-    estimateChartAxisControlWidth,
-    measureAxisControlWidth,
     type ChartAxisOption,
   } from '@/components/shared/Charts/ChartAxisControl.svelte'
   import ChartKeyboardSurface from '@/features/metrics/Charts/ChartKeyboardSurface.svelte'
-  import MetricChartPlot, {
-    axisValue,
-  } from '@/features/metrics/Charts/MetricChartPlot.svelte'
-  import { measureChartAxisGutter } from '@/features/metrics/Charts/chart-axis-gutter'
+  import MetricChartPlot from '@/features/metrics/Charts/MetricChartPlot.svelte'
   import {
     isChartActivationKey,
     orderedCursorCommandForKey,
   } from '@/features/metrics/Charts/chart-keyboard-cursor'
   import { createOrderedChartKeyboardCursor } from '@/features/metrics/Charts/chart-keyboard-state.svelte'
-  import { formatEvalCost } from '../eval-format'
   import {
     EVAL_STEP_CHART_METRICS,
-    buildEvalStepAreaPathData,
-    buildEvalStepLinePathData,
-    buildEvalStepLineSeries,
-    buildStepHoverTooltipSummary,
-    collectVisibleStepHighlightDots,
+    buildStepScatterHoverDetails,
+    buildStepScatterPoints,
     computeNumericStepTicks,
-    computeStepChartFullDomain,
-    computeStepChartYDomainMax,
-    formatStepAxisTokens,
+    computeStepScatterYAxis,
     formatStepChartYAxisControlLabel,
     formatStepChartYAxisOptionLabel,
-    resolveClosestGroupBarAtY,
-    resolveErrorDotY,
-    type EvalStepChartBar,
+    formatStepScatterYAxisTick,
+    positionStepScatterPoints,
+    resolvePreferredGroupKeyForStep,
     type EvalStepChartGroupInput,
     type EvalStepChartMetric,
     type EvalStepChartModel,
-    type EvalStepChartSlot,
+    type EvalStepScatterPoint,
+    type EvalStepScatterPositionedPoint,
   } from './eval-step-chart'
 
   type Props = {
@@ -50,13 +36,34 @@
     activeGroupKey: string | null
     activeStepIndex: number | null
     matchedStepIDs?: ReadonlySet<string> | null
+    topRight?: Snippet
     onChangeMetric?: (next: EvalStepChartMetric) => void
     onSelectStep: (groupKey: string, stepIndex: number) => void
   }
 
-  const CHART_HEIGHT_PX = 172
+  type TooltipAnchor = {
+    readonly x: number
+    readonly y: number
+    readonly stepOrder: number
+  }
+
+  type PointerTargetMatch = {
+    readonly stepOrder: number | null
+    readonly pointID: string | null
+    readonly groupKey: string | null
+  }
+
+  const PLOT_HEIGHT = 104
   const DEFAULT_PLOT_WIDTH_PX = 360
-  const FALLBACK_PADDING = { top: 36, bottom: 36, left: 42 }
+  const PLOT_PADDING = { top: 8, bottom: 20, left: 44, right: 12 }
+  const PLOT_LEFT_INSET_PX = 8
+  const PLOT_RIGHT_INSET_PX = 6
+  const PLOT_TOP_INSET_PX = 5
+  const PLOT_BOTTOM_INSET_PX = 3
+  const SNAP_DOT_RADIUS_PX = 12
+  const X_SCALE = scaleLinear()
+  const Y_SCALE = scaleLinear()
+  const TOOLTIP_CONTEXT_CONFIG = { mode: 'manual' as const }
 
   let {
     model,
@@ -64,105 +71,156 @@
     activeGroupKey,
     activeStepIndex,
     matchedStepIDs = null,
+    topRight,
     onChangeMetric,
     onSelectStep,
   }: Props = $props()
-
-  const linearXScale = scaleLinear()
 
   const componentUID = $props.id()
   const safePrefix = componentUID.replace(/[^a-zA-Z0-9_-]/g, '')
   const keyboardSurfaceID = `eval-step-chart-keyboard-${safePrefix}`
 
   let parentWidth = $state(0)
-  let xControlWidth = $state(0)
-  let plotHostEl = $state<HTMLDivElement | null>(null)
-  let chartContext = $state<ChartState<EvalStepChartSlot> | undefined>(
+  let plotHostEl = $state<HTMLDivElement | undefined>(undefined)
+  let chartContext = $state<ChartState<EvalStepScatterPoint> | undefined>(
     undefined
   )
-  let yAxisInset = $state<number>(FALLBACK_PADDING.left)
-
-  let chartWidth = $derived(
-    parentWidth > 0 ? Math.max(220, parentWidth) : DEFAULT_PLOT_WIDTH_PX
-  )
-  let resolvedXControlWidth = $derived(
-    xControlWidth > 0
-      ? xControlWidth
-      : estimateChartAxisControlWidth('Step', false)
-  )
-  let plotRightPadding = $derived.by(() => {
-    const maxAllowed = Math.max(44, Math.floor(chartWidth * 0.4))
-    return Math.min(maxAllowed, Math.max(44, resolvedXControlWidth + 16))
-  })
-  let chartPadding = $derived({
-    top: FALLBACK_PADDING.top,
-    right: plotRightPadding,
-    bottom: FALLBACK_PADDING.bottom,
-    left: Math.max(40, yAxisInset),
-  })
-  let plotInnerWidth = $derived(
-    Math.max(80, chartWidth - chartPadding.left - chartPadding.right)
-  )
-  let plotInnerHeight = $derived(
-    Math.max(40, CHART_HEIGHT_PX - chartPadding.top - chartPadding.bottom)
-  )
+  let hoveredStepOrder = $state<number | null>(null)
+  let hoveredPointID = $state<string | null>(null)
 
   let isMultiGroup = $derived(groups.length > 1)
-  let chartData = $derived([...model.slots])
-  let lineSeries = $derived(buildEvalStepLineSeries(model, groups))
-  let soloGroupKeys = $derived.by(() => {
-    const keys = new Set<string>()
-    for (const series of lineSeries) {
-      if (series.points.length === 1) {
-        keys.add(series.groupKey)
-      }
-    }
-    return keys
-  })
+  let isCrossRun = $derived(new Set(groups.map(g => g.runID)).size > 1)
 
-  let fullXDomain = $derived(computeStepChartFullDomain(model.maxStepCount))
-
-  let maxDataValue = $derived.by(() => {
-    let best = 0
-    for (const slot of model.slots) {
-      if (slot.maxValue > best) best = slot.maxValue
-    }
-    return best
-  })
-
-  let yDomainMax = $derived(
-    computeStepChartYDomainMax(maxDataValue, model.metric)
+  let plotWidth = $derived(
+    parentWidth > 0 ? Math.max(180, parentWidth) : DEFAULT_PLOT_WIDTH_PX
+  )
+  let innerWidth = $derived(
+    Math.max(80, plotWidth - PLOT_PADDING.left - PLOT_PADDING.right)
+  )
+  let innerHeight = $derived(
+    Math.max(40, PLOT_HEIGHT - PLOT_PADDING.top - PLOT_PADDING.bottom)
   )
 
-  let yTicks = $derived.by(() => {
-    const raw = scaleLinear().domain([0, yDomainMax]).ticks(3)
-    const positive = raw.filter(v => v > 0)
-    return positive.length > 0 ? positive : [yDomainMax]
-  })
-
-  function formatYTick(value: number): string {
-    if (value <= 0) return ''
-    if (model.metric === 'cost') {
-      const currency =
-        model.currencyMode.kind === 'single'
-          ? model.currencyMode.currency
-          : null
-      return formatEvalCost(value, currency, model.currencyMode)
+  function sameNumberArray(
+    left: readonly number[] | null,
+    right: readonly number[]
+  ): boolean {
+    if (!left || left.length !== right.length) return false
+    for (let i = 0; i < right.length; i += 1) {
+      if (left[i] !== right[i]) return false
     }
-    return formatStepAxisTokens(value)
+    return true
   }
 
-  let visibleXTicks = $derived(
-    computeNumericStepTicks(
-      fullXDomain[0],
-      fullXDomain[1],
-      model.maxStepCount,
-      plotInnerWidth
+  let prevXDomain: [number, number] | null = null
+  let xDomain = $derived.by((): [number, number] => {
+    const hi = Math.max(1.5, model.maxStepCount + 0.5)
+    if (prevXDomain && prevXDomain[0] === 0.5 && prevXDomain[1] === hi) {
+      return prevXDomain
+    }
+    prevXDomain = [0.5, hi]
+    return prevXDomain
+  })
+
+  let yAxis = $derived(computeStepScatterYAxis(model))
+
+  let prevYDomain: [number, number] | null = null
+  let yDomain = $derived.by((): [number, number] => {
+    const [lo, hi] = yAxis.yDomain
+    if (prevYDomain && prevYDomain[0] === lo && prevYDomain[1] === hi) {
+      return prevYDomain
+    }
+    prevYDomain = [lo, hi]
+    return prevYDomain
+  })
+
+  let prevXRange: [number, number] | null = null
+  let xRange = $derived.by((): [number, number] => {
+    const start = PLOT_LEFT_INSET_PX
+    const end = Math.max(start + 1, innerWidth - PLOT_RIGHT_INSET_PX)
+    if (prevXRange && prevXRange[0] === start && prevXRange[1] === end) {
+      return prevXRange
+    }
+    prevXRange = [start, end]
+    return prevXRange
+  })
+
+  let prevYRange: [number, number] | null = null
+  let yRange = $derived.by((): [number, number] => {
+    const bottom = Math.max(
+      PLOT_TOP_INSET_PX + 1,
+      innerHeight - PLOT_BOTTOM_INSET_PX
     )
+    const top = Math.min(PLOT_TOP_INSET_PX, Math.max(0, bottom - 1))
+    if (prevYRange && prevYRange[0] === bottom && prevYRange[1] === top) {
+      return prevYRange
+    }
+    prevYRange = [bottom, top]
+    return prevYRange
+  })
+
+  let tickSpanWidth = $derived(
+    Math.max(80, xRange[1] - xRange[0] + PLOT_RIGHT_INSET_PX + 4)
   )
 
-  let yAxisControlLabel = $derived(formatStepChartYAxisControlLabel(model))
+  let prevVisibleXTicks: number[] | null = null
+  let visibleXTicks = $derived.by(() => {
+    const next = computeNumericStepTicks(
+      xDomain[0],
+      xDomain[1],
+      model.maxStepCount,
+      tickSpanWidth
+    )
+    if (sameNumberArray(prevVisibleXTicks, next)) {
+      return prevVisibleXTicks ?? next
+    }
+    prevVisibleXTicks = next
+    return next
+  })
 
+  let prevVisibleYTicks: number[] | null = null
+  let visibleYTicks = $derived.by(() => {
+    const next = model.hasPositiveMetric ? [...yAxis.yTicks] : []
+    if (sameNumberArray(prevVisibleYTicks, next)) {
+      return prevVisibleYTicks ?? next
+    }
+    prevVisibleYTicks = next
+    return prevVisibleYTicks
+  })
+
+  let baseScatterPoints = $derived(buildStepScatterPoints(model))
+
+  let stepColumnWidthPx = $derived(
+    model.maxStepCount > 0
+      ? (xRange[1] - xRange[0]) / Math.max(1, model.maxStepCount)
+      : innerWidth
+  )
+
+  let fallbackYScale = $derived(scaleLinear().domain(yDomain).range(yRange))
+
+  let positionedPoints = $derived.by((): EvalStepScatterPositionedPoint[] => {
+    const scaleFn = chartContext?.yScale
+      ? (value: number) => Number(chartContext!.yScale(value))
+      : (value: number) => fallbackYScale(value)
+    return positionStepScatterPoints(
+      baseScatterPoints,
+      scaleFn,
+      stepColumnWidthPx
+    )
+  })
+
+  let activeStepOrder = $derived(
+    activeStepIndex !== null &&
+      activeStepIndex >= 0 &&
+      activeStepIndex < model.maxStepCount
+      ? activeStepIndex + 1
+      : null
+  )
+
+  let showMetricControl = $derived(
+    model.hasPositiveMetric || model.showMetricToggle
+  )
+  let yAxisControlLabel = $derived(formatStepChartYAxisControlLabel(model))
   let yAxisOptions = $derived<readonly ChartAxisOption<EvalStepChartMetric>[]>(
     model.showMetricToggle && onChangeMetric
       ? EVAL_STEP_CHART_METRICS.map(metric => ({
@@ -171,68 +229,278 @@
         }))
       : []
   )
-  let yAxisInteractive = $derived(
-    yAxisOptions.length > 1 && onChangeMetric !== undefined
-  )
-  let yControlLeft = $derived(
-    yAxisInteractive ? Math.max(0, chartPadding.left - 8) : chartPadding.left
+
+  let chartAxes = $derived({
+    xAxis: {
+      rule: false as const,
+      tickLength: 0,
+      ticks: visibleXTicks,
+      tickLabelProps: { dy: 11, textAnchor: 'middle' as const },
+      format: (value: number) => String(Math.round(value)),
+    },
+    yAxis: {
+      label: '',
+      rule: false as const,
+      tickLength: 0,
+      ticks: visibleYTicks,
+      tickLabelProps: {
+        dx: -(PLOT_LEFT_INSET_PX + 7),
+        textAnchor: 'end' as const,
+      },
+      format: (value: number) => formatStepScatterYAxisTick(value, model),
+    },
+  })
+
+  function isMutedErrorPoint(pt: EvalStepScatterPoint): boolean {
+    if (!pt.hasError || matchedStepIDs === null) return false
+    return !matchedStepIDs.has(pt.bar.stepID)
+  }
+
+  let hoveredSlot = $derived(
+    hoveredStepOrder !== null
+      ? (model.slotByKey.get(String(hoveredStepOrder)) ?? null)
+      : null
   )
 
-  let positiveGridYTicks = $derived(yTicks.filter(value => value > 0))
+  let hoveredTooltipDetails = $derived(
+    hoveredSlot
+      ? buildStepScatterHoverDetails(
+          hoveredSlot,
+          model,
+          isMultiGroup,
+          isCrossRun
+        )
+      : null
+  )
 
-  let slotKeys = $derived(model.slots.map(slot => slot.key))
+  let hoveredTooltipAnchor = $derived.by((): TooltipAnchor | null => {
+    if (!hoveredSlot) return null
+    if (hoveredPointID) {
+      const matchedPt = baseScatterPoints.find(
+        pt => pt.id === hoveredPointID && pt.stepOrder === hoveredSlot.stepOrder
+      )
+      if (matchedPt) {
+        return {
+          x: matchedPt.x,
+          y: matchedPt.y,
+          stepOrder: hoveredSlot.stepOrder,
+        }
+      }
+    }
+    let maxY = 0
+    for (const pt of baseScatterPoints) {
+      if (pt.stepOrder === hoveredSlot.stepOrder && pt.y > maxY) {
+        maxY = pt.y
+      }
+    }
+    return {
+      x: hoveredSlot.stepOrder,
+      y: maxY,
+      stepOrder: hoveredSlot.stepOrder,
+    }
+  })
+
+  function readHitAttributes(
+    target: EventTarget | null
+  ): PointerTargetMatch | null {
+    if (!(target instanceof Element)) return null
+    const hit = target.closest('[data-step-hit-id]')
+    if (!hit) return null
+    const rawOrder = Number(hit.getAttribute('data-step-order'))
+    const stepOrder =
+      Number.isFinite(rawOrder) &&
+      rawOrder >= 1 &&
+      rawOrder <= model.maxStepCount
+        ? Math.trunc(rawOrder)
+        : null
+    return {
+      stepOrder,
+      pointID: hit.getAttribute('data-step-hit-id'),
+      groupKey: hit.getAttribute('data-step-group-key'),
+    }
+  }
+
+  function resolvePointerMatch(
+    clientX: number,
+    clientY: number,
+    target: EventTarget | null
+  ): PointerTargetMatch {
+    const directHit = readHitAttributes(target)
+    if (!plotHostEl || model.maxStepCount <= 0) {
+      return directHit ?? { stepOrder: null, pointID: null, groupKey: null }
+    }
+
+    const rect = plotHostEl.getBoundingClientRect()
+    if (rect.width <= 0 && directHit && directHit.stepOrder !== null) {
+      return directHit
+    }
+
+    const plotX = clientX - rect.left - PLOT_PADDING.left
+    const plotY = clientY - rect.top - PLOT_PADDING.top
+    if (rect.width > 0) {
+      if (
+        plotX < -10 ||
+        plotX > innerWidth + 10 ||
+        plotY < -6 ||
+        plotY > innerHeight + 14
+      ) {
+        return { stepOrder: null, pointID: null, groupKey: null }
+      }
+    } else if (
+      clientX === 0 &&
+      clientY === 0 &&
+      rect.left === 0 &&
+      rect.top === 0
+    ) {
+      return directHit ?? { stepOrder: null, pointID: null, groupKey: null }
+    }
+
+    const xScale = chartContext?.xScale
+    const yScale = chartContext?.yScale
+    if (xScale && yScale) {
+      let bestPoint: EvalStepScatterPositionedPoint | null = null
+      let bestDist = SNAP_DOT_RADIUS_PX
+      for (const pt of positionedPoints) {
+        const px = Number(xScale(pt.x)) + pt.pxOffsetX
+        const py = Number(yScale(pt.y))
+        if (!Number.isFinite(px) || !Number.isFinite(py)) continue
+        const dist = Math.hypot(plotX - px, plotY - py)
+        if (
+          dist < bestDist - 0.5 ||
+          (Math.abs(dist - bestDist) <= 0.5 &&
+            bestPoint !== null &&
+            pt.bar.groupKey === activeGroupKey)
+        ) {
+          bestDist = dist
+          bestPoint = pt
+        }
+      }
+      if (bestPoint) {
+        return {
+          stepOrder: bestPoint.stepOrder,
+          pointID: bestPoint.id,
+          groupKey: bestPoint.bar.groupKey,
+        }
+      }
+    }
+
+    if (directHit && directHit.stepOrder !== null) {
+      return directHit
+    }
+
+    const rawStep =
+      xScale && xScale.invert
+        ? Number(xScale.invert(plotX))
+        : xDomain[0] +
+          ((plotX - xRange[0]) / Math.max(1, xRange[1] - xRange[0])) *
+            (xDomain[1] - xDomain[0])
+    if (!Number.isFinite(rawStep)) {
+      return { stepOrder: null, pointID: null, groupKey: null }
+    }
+    const clampedOrder = Math.max(
+      1,
+      Math.min(model.maxStepCount, Math.round(rawStep))
+    )
+    return {
+      stepOrder: clampedOrder,
+      pointID: null,
+      groupKey: null,
+    }
+  }
+
+  function selectStepAtOrder(
+    stepOrder: number,
+    explicitGroupKey: string | null = null
+  ) {
+    if (model.maxStepCount <= 0) return
+    const clampedOrder = Math.max(1, Math.min(model.maxStepCount, stepOrder))
+    const stepIndex = clampedOrder - 1
+    const slot = model.slotByKey.get(String(clampedOrder))
+    if (explicitGroupKey) {
+      const targetGroup = groups.find(g => g.groupKey === explicitGroupKey)
+      if (targetGroup && targetGroup.steps[stepIndex] !== undefined) {
+        onSelectStep(targetGroup.groupKey, stepIndex)
+        return
+      }
+    }
+    const preferredKey = resolvePreferredGroupKeyForStep(
+      groups,
+      slot,
+      activeGroupKey
+    )
+    if (preferredKey) {
+      onSelectStep(preferredKey, stepIndex)
+    }
+  }
+
+  function handlePlotPointerMove(event: PointerEvent) {
+    const match = resolvePointerMatch(
+      event.clientX,
+      event.clientY,
+      event.target
+    )
+    hoveredStepOrder = match.stepOrder
+    hoveredPointID = match.pointID
+  }
+
+  function handlePlotPointerLeave() {
+    hoveredStepOrder = null
+    hoveredPointID = null
+  }
+
+  function handlePlotClick(event: MouseEvent) {
+    const match = resolvePointerMatch(
+      event.clientX,
+      event.clientY,
+      event.target
+    )
+    if (match.stepOrder === null) return
+    selectStepAtOrder(match.stepOrder, match.groupKey)
+  }
+
+  let keyboardStepOrders = $derived(
+    Array.from({ length: model.maxStepCount }, (_, idx) => idx + 1)
+  )
 
   const keyboardNavigation = createOrderedChartKeyboardCursor(
-    () => slotKeys,
-    () =>
-      activeStepIndex !== null
-        ? (model.slots[activeStepIndex]?.key ?? null)
-        : (model.slots[0]?.key ?? null)
+    () => keyboardStepOrders,
+    () => activeStepOrder
   )
   let activeKeyboardCursor = $derived(keyboardNavigation.current)
   let keyboardFocused = $derived(keyboardNavigation.focused)
 
-  let keyboardSlot = $derived.by((): EvalStepChartSlot | null => {
+  let keyboardReadout = $derived.by((): string => {
     const cursor = activeKeyboardCursor
-    if (!cursor) return null
-    return model.slotByKey.get(String(cursor.key)) ?? null
-  })
-
-  let activeSlot = $derived(
-    activeStepIndex !== null ? (model.slots[activeStepIndex] ?? null) : null
-  )
-
-  function resolveSlotFromTooltipData(
-    slot: EvalStepChartSlot | null | undefined
-  ): EvalStepChartSlot | null {
-    return slot ? (model.slotByKey.get(slot.key) ?? null) : null
-  }
-
-  function formatReadoutForSlot(slot: EvalStepChartSlot | null): string {
-    if (!slot) return ''
-    const targetBar =
-      slot.bars.find(b => b.groupKey === activeGroupKey) ?? slot.bars[0] ?? null
-    if (!targetBar) {
-      return `Step ${slot.stepOrder} of ${model.maxStepCount}.`
+    if (!cursor) return ''
+    const stepOrder = Number(cursor.key)
+    const stepIndex = stepOrder - 1
+    const slot = model.slotByKey.get(String(stepOrder))
+    const activeBar =
+      slot?.bars.find(bar => bar.groupKey === activeGroupKey) ??
+      slot?.bars[0] ??
+      null
+    if (!activeBar) {
+      return `Step ${stepOrder} of ${model.maxStepCount}.`
     }
-    const runPart = isMultiGroup ? ` · ${targetBar.seriesLabel}` : ''
-    const errPart = targetBar.hasError ? ' · failed' : ''
+    const prefix =
+      isMultiGroup && isCrossRun
+        ? `${activeBar.seriesLabel}. `
+        : isMultiGroup && activeBar.trialLabel
+          ? `Attempt ${activeBar.trialLabel}. `
+          : ''
+    const errPart = activeBar.hasError ? ' Failed.' : ''
     let valPart = ''
-    if (model.metric === 'cost') {
-      if (targetBar.formattedCost) {
-        valPart = ` ${targetBar.formattedCost}.`
-      }
-    } else if (targetBar.formattedTotalTokens) {
-      if (targetBar.formattedInputTokens || targetBar.formattedOutputTokens) {
-        valPart = ` ${targetBar.formattedTotalTokens} tokens (${targetBar.formattedInputTokens || '0'} input, ${targetBar.formattedOutputTokens || '0'} output).`
-      } else {
-        valPart = ` ${targetBar.formattedTotalTokens} tokens.`
-      }
+    if (model.metric === 'cost' && activeBar.formattedCost) {
+      valPart = ` ${activeBar.formattedCost}.`
+    } else if (activeBar.formattedTotalTokens) {
+      valPart = ` ${activeBar.formattedTotalTokens} tokens.`
     }
-    return `Step ${slot.stepOrder} of ${model.maxStepCount} · ${targetBar.stepName}${runPart}${errPart}.${valPart}`
-  }
-
-  let keyboardReadout = $derived(formatReadoutForSlot(keyboardSlot))
+    const prefixMatch =
+      stepIndex >= 0
+        ? `${prefix}Step ${stepOrder} of ${model.maxStepCount} · ${activeBar.stepName}.${errPart}${valPart}`
+        : ''
+    return prefixMatch
+  })
 
   const keyboardShortcuts = [
     'ArrowLeft',
@@ -243,36 +511,6 @@
     'Space',
   ]
 
-  function isBarActive(bar: EvalStepChartBar): boolean {
-    if (activeStepIndex === null) return false
-    if (bar.stepIndex !== activeStepIndex) return false
-    return isMultiGroup ? bar.groupKey === activeGroupKey : true
-  }
-
-  function isMutedErrorBar(bar: EvalStepChartBar): boolean {
-    if (!bar.hasError || matchedStepIDs === null) return false
-    return !matchedStepIDs.has(bar.stepID)
-  }
-
-  function activateSlotBar(
-    slot: EvalStepChartSlot,
-    preferredBar: EvalStepChartBar | null
-  ) {
-    const target =
-      preferredBar ??
-      slot.bars.find(b => b.groupKey === activeGroupKey) ??
-      slot.bars[0] ??
-      null
-    if (target) {
-      onSelectStep(target.groupKey, slot.stepIndex)
-      return
-    }
-    const fallbackGroupKey = activeGroupKey ?? groups[0]?.groupKey ?? null
-    if (fallbackGroupKey) {
-      onSelectStep(fallbackGroupKey, slot.stepIndex)
-    }
-  }
-
   function handleChartKeydown(event: KeyboardEvent) {
     const command = orderedCursorCommandForKey(event)
     if (command) {
@@ -281,375 +519,276 @@
       keyboardNavigation.move(command)
       return
     }
-    if (isChartActivationKey(event.key) && keyboardSlot) {
+    if (isChartActivationKey(event.key) && activeKeyboardCursor) {
       event.preventDefault()
       event.stopPropagation()
-      activateSlotBar(keyboardSlot, null)
+      selectStepAtOrder(Number(activeKeyboardCursor.key))
     }
   }
-
-  function handlePlotClick(event: MouseEvent) {
-    if (!chartContext) return
-    const targetEl = event.target instanceof Element ? event.target : null
-    if (
-      targetEl?.closest(
-        '.eval-step-chart__y-control, .eval-step-chart__x-control'
-      )
-    )
-      return
-    const rootEl =
-      plotHostEl?.querySelector<HTMLElement>('.lc-root-container') ?? plotHostEl
-    if (!rootEl) return
-    const rect = rootEl.getBoundingClientRect()
-    const pointerPlotX = event.clientX - rect.left - chartPadding.left
-    if (pointerPlotX < -4 || pointerPlotX > plotInnerWidth + 4) return
-    const clampedPlotX = Math.max(0, Math.min(plotInnerWidth, pointerPlotX))
-    const rawInverted = chartContext.xScale.invert?.(clampedPlotX)
-    if (rawInverted === undefined) return
-    const inverted = Number(rawInverted)
-    if (!Number.isFinite(inverted)) return
-    const stepOrder = Math.max(
-      1,
-      Math.min(model.maxStepCount, Math.round(inverted))
-    )
-    const slot = model.slots[stepOrder - 1]
-    if (!slot) return
-    const rawBaselineY = chartContext.yScale(0)
-    const baselineY =
-      rawBaselineY !== undefined && Number.isFinite(rawBaselineY)
-        ? Number(rawBaselineY)
-        : plotInnerHeight
-    const rawPlotY = event.clientY - rect.top - chartPadding.top
-    const clampedPlotY = Math.max(0, Math.min(plotInnerHeight, rawPlotY))
-    const hitBar = resolveClosestGroupBarAtY(
-      slot,
-      clampedPlotY,
-      chartContext.yScale,
-      baselineY,
-      activeGroupKey
-    )
-    activateSlotBar(slot, hitBar)
-  }
-
-  function handleAxisGutter(nextLeft: number) {
-    const clamped = Math.max(FALLBACK_PADDING.left, nextLeft)
-    if (clamped !== yAxisInset) {
-      yAxisInset = clamped
-    }
-  }
-
-  let chartAxesProps = $derived({
-    xAxis: {
-      rule: false as const,
-      tickLength: 0,
-      ticks: visibleXTicks,
-      tickLabelProps: { dy: 13, textAnchor: 'middle' as const },
-      format: (num: number) =>
-        Number.isInteger(num) && num >= 1 ? String(num) : '',
-    },
-    yAxis: {
-      ...axisValue(''),
-      label: '',
-      rule: false as const,
-      tickLength: 0,
-      ticks: yTicks,
-      format: (value: number) => formatYTick(value),
-    },
-    grid: {
-      yTicks: positiveGridYTicks,
-    },
-  })
 </script>
 
-<div class="eval-step-chart" bind:clientWidth={parentWidth}>
-  <div
-    class="eval-step-chart__y-control"
-    style:top="{chartPadding.top - 24 - 8}px"
-    style:left="{yControlLeft}px"
-  >
-    <ChartAxisControl
-      label={yAxisControlLabel}
-      value={model.metric}
-      options={yAxisOptions}
-      anchor="inward"
-      menuMinWidth="8.5rem"
-      onChange={onChangeMetric}
-    />
-  </div>
+<div class="eval-step-chart metric-chart-view">
+  {#if showMetricControl || topRight}
+    <div class="eval-step-chart__controls">
+      {#if showMetricControl}
+        <div class="eval-step-chart__y-control">
+          <ChartAxisControl
+            label={yAxisControlLabel}
+            value={model.metric}
+            options={yAxisOptions}
+            anchor="inward"
+            menuMinWidth="8.5rem"
+            onChange={onChangeMetric}
+          />
+        </div>
+      {/if}
 
-  <!-- svelte-ignore a11y_click_events_have_key_events -->
-  <!-- svelte-ignore a11y_no_static_element_interactions -->
-  <div
-    bind:this={plotHostEl}
-    class="eval-step-chart__plot chart-keyboard-surface-host"
-    style:height="{CHART_HEIGHT_PX}px"
-    style:width="{chartWidth}px"
-    use:measureChartAxisGutter={handleAxisGutter}
-    onclick={handlePlotClick}
-  >
-    <MetricChartPlot
-      class="eval-step-plot"
-      height={CHART_HEIGHT_PX}
-      width={chartWidth}
-      padding={chartPadding}
-    >
-      <LineChart
-        bind:context={chartContext}
-        width={chartWidth}
-        height={CHART_HEIGHT_PX}
-        data={chartData}
-        x="stepOrder"
-        y="maxValue"
-        xScale={linearXScale}
-        xDomain={fullXDomain}
-        yDomain={[0, yDomainMax]}
-        padding={chartPadding}
-        tooltipContext={{ mode: 'bisect-x' }}
-        highlight={false}
-        grid={{
-          x: false,
-          y: { strokeWidth: 1, class: 'eval-chart-grid-line' },
-        }}
-        rule={false}
-        props={chartAxesProps}
+      {#if topRight}
+        <div class="eval-step-chart__top-right">
+          {@render topRight()}
+        </div>
+      {/if}
+    </div>
+  {/if}
+
+  <div class="eval-step-chart__main" bind:clientWidth={parentWidth}>
+    <div class="eval-step-chart__host chart-keyboard-surface-host">
+      <!-- Pointer click jumps to any step index 1 .. maxStepCount; ChartKeyboardSurface handles Left/Right/Home/End/Enter -->
+      <!-- svelte-ignore a11y_click_events_have_key_events -->
+      <!-- svelte-ignore a11y_no_static_element_interactions -->
+      <div
+        bind:this={plotHostEl}
+        class="eval-step-chart__plot-host"
+        style:height="{PLOT_HEIGHT}px"
+        style:width="{plotWidth}px"
+        onpointerenter={handlePlotPointerMove}
+        onpointermove={handlePlotPointerMove}
+        onpointerleave={handlePlotPointerLeave}
+        onclick={handlePlotClick}
       >
-        {#snippet marks({ context })}
-          {@const hoveredSlot = resolveSlotFromTooltipData(
-            context.tooltip?.data
-          )}
-          {@const hoveredSummary = hoveredSlot
-            ? buildStepHoverTooltipSummary(model, hoveredSlot, isMultiGroup)
-            : null}
-          {@const showHoverTrack =
-            hoveredSlot !== null &&
-            hoveredSummary !== null &&
-            hoveredSummary.items.length > 0}
-          {@const rawBaselineY = context.yScale(0)}
-          {@const baselineY =
-            rawBaselineY !== undefined && Number.isFinite(rawBaselineY)
-              ? Number(rawBaselineY)
-              : Math.max(0, context.height)}
-          {@const activeCenterPx = activeSlot
-            ? context.xScale(activeSlot.stepOrder)
-            : null}
-          {@const hoverCenterPx =
-            showHoverTrack && hoveredSlot
-              ? context.xScale(hoveredSlot.stepOrder)
-              : null}
-          {@const keyboardCenterPx =
-            keyboardFocused && keyboardSlot
-              ? context.xScale(keyboardSlot.stepOrder)
-              : null}
-          {@const highlightDots = collectVisibleStepHighlightDots(
-            [
-              activeSlot,
-              showHoverTrack ? hoveredSlot : null,
-              keyboardFocused ? keyboardSlot : null,
-            ],
-            soloGroupKeys
-          )}
-
-          <ChartClipPath>
-            {#if hoverCenterPx !== null && Number.isFinite(hoverCenterPx) && hoveredSlot?.key !== activeSlot?.key}
-              <line
-                class="eval-step-rule eval-step-rule--hover"
-                x1={hoverCenterPx}
-                y1={0}
-                x2={hoverCenterPx}
-                y2={Math.max(0, context.height)}
-              />
-            {/if}
-
-            {#if activeCenterPx !== null && Number.isFinite(activeCenterPx)}
-              <line
-                class="eval-step-rule eval-step-rule--pin"
-                x1={activeCenterPx}
-                y1={0}
-                x2={activeCenterPx}
-                y2={Math.max(0, context.height)}
-              />
-            {/if}
-
-            {#if groups.length === 1 && lineSeries.length === 1}
-              {@const soleSeries = lineSeries[0]!}
-              {@const areaD = buildEvalStepAreaPathData(
-                soleSeries.points,
-                context.xScale,
-                context.yScale,
-                baselineY
-              )}
-              {#if areaD}
-                <g class="eval-step-areas" aria-hidden="true">
-                  <path
-                    class="eval-step-area"
-                    d={areaD}
-                    fill={soleSeries.color}
-                    fill-opacity="0.08"
-                    stroke="none"
-                  />
-                </g>
-              {/if}
-            {/if}
-
-            <g class="eval-step-lines">
-              {#each lineSeries as series (series.groupKey)}
-                {@const lineD = buildEvalStepLinePathData(
-                  series.points,
-                  context.xScale,
-                  context.yScale
-                )}
-                {#if lineD}
-                  <path
-                    class="eval-step-line"
-                    class:eval-step-line--emphasized={!isMultiGroup ||
-                      activeGroupKey === series.groupKey}
-                    d={lineD}
-                    fill="none"
-                    stroke={series.color}
-                    data-step-series={series.groupKey}
-                    style:--step-series-color={series.color}
-                  />
-                {/if}
-              {/each}
-            </g>
-
-            <g class="eval-step-dots">
-              {#each lineSeries as series (series.groupKey)}
-                {#if series.points.length === 1 && !series.points[0]!.bar.hasError}
-                  {@const pt = series.points[0]!}
-                  {@const px = context.xScale(pt.stepOrder)}
-                  {@const py = context.yScale(pt.value)}
-                  {#if px !== undefined && py !== undefined && Number.isFinite(px) && Number.isFinite(py)}
-                    <circle
-                      class="eval-step-dot eval-step-dot--solo"
-                      class:eval-step-dot--active={hoveredSlot?.key ===
-                        String(pt.stepOrder)}
-                      class:eval-step-dot--pinned={isBarActive(pt.bar)}
-                      cx={px}
-                      cy={py}
-                      r={isBarActive(pt.bar) ? 4.5 : 3.5}
-                      data-step-bar={`${pt.bar.runID}:${pt.bar.stepID}`}
-                      style:--step-dot-color={series.color}
-                    />
-                  {/if}
-                {/if}
-              {/each}
-
-              {#each highlightDots as dot (dot.key)}
-                {@const px = context.xScale(dot.bar.stepOrder)}
-                {@const py =
-                  dot.bar.value !== null
-                    ? context.yScale(dot.bar.value)
-                    : undefined}
-                {#if px !== undefined && py !== undefined && Number.isFinite(px) && Number.isFinite(py)}
-                  <circle
-                    class="eval-step-dot"
-                    class:eval-step-dot--active={hoveredSlot?.key ===
-                      dot.slotKey}
-                    class:eval-step-dot--pinned={isBarActive(dot.bar)}
-                    cx={px}
-                    cy={py}
-                    r={isBarActive(dot.bar) ? 4.5 : 3.5}
-                    data-step-bar={`${dot.bar.runID}:${dot.bar.stepID}`}
-                    style:--step-dot-color={dot.bar.groupColor}
-                  />
-                {/if}
-              {/each}
-
-              {#each model.slots as slot (slot.key)}
-                {@const px = context.xScale(slot.stepOrder)}
-                {#if px !== undefined && Number.isFinite(px)}
-                  {#each slot.bars as bar (`${bar.groupKey}:${bar.stepID}`)}
-                    {#if bar.hasError}
-                      {@const errY = resolveErrorDotY(
-                        bar,
-                        context.yScale,
-                        baselineY
-                      )}
-                      {@const mutedError = isMutedErrorBar(bar)}
-                      {#if errY !== null}
-                        <circle
-                          class="eval-step-error-dot"
-                          class:eval-step-dot--active={hoveredSlot?.key ===
-                            slot.key}
-                          class:eval-step-dot--pinned={isBarActive(bar)}
-                          class:eval-step-dot--muted-error={mutedError}
-                          cx={px}
-                          cy={errY}
-                          r={isBarActive(bar) ? 4.5 : 4}
-                          data-step-bar={`${bar.runID}:${bar.stepID}`}
-                          data-step-bar-error="true"
-                          data-step-bar-muted={mutedError ? 'true' : undefined}
-                          style:--step-dot-color="var(--color-error)"
+        <MetricChartPlot
+          class="eval-step-scatter-plot"
+          height={PLOT_HEIGHT}
+          width={plotWidth}
+          padding={PLOT_PADDING}
+        >
+          <ScatterChart
+            bind:context={chartContext}
+            width={plotWidth}
+            height={PLOT_HEIGHT}
+            data={baseScatterPoints}
+            x="x"
+            y="y"
+            xScale={X_SCALE}
+            yScale={Y_SCALE}
+            {xDomain}
+            {yDomain}
+            {xRange}
+            {yRange}
+            padding={PLOT_PADDING}
+            tooltipContext={TOOLTIP_CONTEXT_CONFIG}
+            highlight={false}
+            brush={false}
+            rule={false}
+            props={chartAxes}
+          >
+            {#snippet grid({ context })}
+              {#if model.hasPositiveMetric && visibleYTicks.length > 0}
+                <g class="lc-grid-group" aria-hidden="true">
+                  {#each visibleYTicks as tick (tick)}
+                    {#if tick > 0}
+                      {@const y = Number(context.yScale(tick))}
+                      {#if Number.isFinite(y)}
+                        <line
+                          x1={0}
+                          x2={context.width}
+                          y1={y}
+                          y2={y}
+                          class="lc-grid-y-rule eval-chart-grid-line"
                         />
                       {/if}
                     {/if}
                   {/each}
+                </g>
+              {/if}
+            {/snippet}
+
+            {#snippet marks({ context })}
+              {#if activeStepOrder !== null}
+                {@const ax = Number(context.xScale(activeStepOrder))}
+                {#if Number.isFinite(ax)}
+                  <line
+                    x1={ax}
+                    x2={ax}
+                    y1={0}
+                    y2={context.height}
+                    class="eval-step-scatter__active-guide"
+                    data-active-step-guide={activeStepOrder}
+                    aria-hidden="true"
+                  />
                 {/if}
-              {/each}
-            </g>
+              {/if}
 
-            {#if keyboardCenterPx !== null && Number.isFinite(keyboardCenterPx)}
-              <g class="chart-keyboard-cursor-band" aria-hidden="true">
-                <line
-                  class="chart-keyboard-cursor-guide"
-                  x1={keyboardCenterPx}
-                  y1={0}
-                  x2={keyboardCenterPx}
-                  y2={Math.max(0, context.height)}
-                />
-              </g>
-            {/if}
-          </ChartClipPath>
-        {/snippet}
+              {#if hoveredStepOrder !== null && hoveredStepOrder !== activeStepOrder}
+                {@const hx = Number(context.xScale(hoveredStepOrder))}
+                {#if Number.isFinite(hx)}
+                  <line
+                    x1={hx}
+                    x2={hx}
+                    y1={0}
+                    y2={context.height}
+                    class="eval-step-scatter__hover-guide"
+                    aria-hidden="true"
+                  />
+                {/if}
+              {/if}
 
-        {#snippet tooltip({ context })}
-          {@const hovered = resolveSlotFromTooltipData(context.tooltip?.data)}
-          {@const summary = hovered
-            ? buildStepHoverTooltipSummary(model, hovered, isMultiGroup)
-            : null}
-          {#if hovered && summary && summary.items.length > 0}
-            <Tooltip.Root {context} class="chart-hover-card">
-              {#snippet children()}
-                <Tooltip.Header value={summary.header} />
-                <Tooltip.List>
-                  {#each summary.items as item (item.key)}
-                    <Tooltip.Item
-                      label={item.label}
-                      value={item.valueText}
-                      color={item.color}
-                      valueAlign="right"
+              {#if keyboardFocused && activeKeyboardCursor}
+                {@const kx = Number(
+                  context.xScale(Number(activeKeyboardCursor.key))
+                )}
+                {#if Number.isFinite(kx)}
+                  <g class="chart-keyboard-cursor-band" aria-hidden="true">
+                    <line
+                      x1={kx}
+                      x2={kx}
+                      y1={2}
+                      y2={context.height}
+                      class="chart-keyboard-cursor-guide"
                     />
-                  {/each}
-                </Tooltip.List>
-              {/snippet}
-            </Tooltip.Root>
-          {/if}
-        {/snippet}
-      </LineChart>
-    </MetricChartPlot>
+                    <polygon
+                      class="chart-keyboard-cursor-caret"
+                      points={`${kx - 3.5},${context.height + 6.5} ${kx + 3.5},${context.height + 6.5} ${kx},${context.height + 2}`}
+                    />
+                  </g>
+                {/if}
+              {/if}
+            {/snippet}
 
-    <div
-      class="eval-step-chart__x-control"
-      use:measureAxisControlWidth={width => {
-        xControlWidth = width
-      }}
-      style:top="{CHART_HEIGHT_PX - chartPadding.bottom}px"
-      style:left="{chartWidth - chartPadding.right + 8}px"
-      aria-hidden="true"
-    >
-      <ChartAxisControl label="Step" />
+            {#snippet points({ context })}
+              <g class="eval-step-scatter-dots">
+                {#each positionedPoints as pt (pt.id)}
+                  {@const xPx = Number(context.xScale(pt.x)) + pt.pxOffsetX}
+                  {@const yPx = Number(context.yScale(pt.y))}
+                  {@const isOnActiveStep =
+                    activeStepIndex !== null &&
+                    pt.stepIndex === activeStepIndex}
+                  {@const isOnHoveredStep =
+                    hoveredStepOrder !== null &&
+                    pt.stepOrder === hoveredStepOrder}
+                  {@const isEmphasized = isOnActiveStep || isOnHoveredStep}
+                  {@const isMuted = isMutedErrorPoint(pt)}
+                  {#if Number.isFinite(xPx) && Number.isFinite(yPx)}
+                    <circle
+                      cx={xPx}
+                      cy={yPx}
+                      r={isEmphasized ? 4.5 : 3.5}
+                      fill={pt.color}
+                      stroke="var(--color-base-100)"
+                      stroke-width="1.25"
+                      class="eval-step-scatter-dot"
+                      class:eval-step-scatter-dot--error={pt.hasError}
+                      class:eval-step-scatter-dot--muted={isMuted}
+                      data-step-scatter-dot="true"
+                      data-step-bar={`${pt.bar.runID}:${pt.bar.stepID}`}
+                      data-step-order={pt.stepOrder}
+                      data-step-group-key={pt.bar.groupKey}
+                      data-step-bar-error={pt.hasError ? 'true' : undefined}
+                      data-step-bar-muted={isMuted ? 'true' : undefined}
+                      data-selected={isOnActiveStep ? 'true' : undefined}
+                      data-hovered={isOnHoveredStep ? 'true' : undefined}
+                    />
+                    <circle
+                      cx={xPx}
+                      cy={yPx}
+                      r={10}
+                      fill="transparent"
+                      stroke="none"
+                      class="eval-step-scatter-dot__hit"
+                      data-step-hit-id={pt.id}
+                      data-step-order={pt.stepOrder}
+                      data-step-group-key={pt.bar.groupKey}
+                    />
+                  {/if}
+                {/each}
+              </g>
+            {/snippet}
+
+            {#snippet tooltip({ context })}
+              {@const details = hoveredTooltipDetails}
+              <Tooltip.Root
+                {context}
+                data={hoveredTooltipAnchor ?? undefined}
+                x="data"
+                y="data"
+                xOffset={12}
+                yOffset={12}
+                contained="window"
+                class="chart-hover-card"
+              >
+                {#snippet children()}
+                  {#if details}
+                    <Tooltip.Header>
+                      {details.header}
+                    </Tooltip.Header>
+                    {#if details.singleItems}
+                      <dl class="eval-step-hover-list">
+                        {#each details.singleItems as item (item.key)}
+                          <dt>{item.label}</dt>
+                          <dd class:eval-step-hover-list__error={item.isError}>
+                            {#if item.isDot && item.color}
+                              <span
+                                class="eval-dot shrink-0"
+                                style:background-color={item.color}
+                                aria-hidden="true"
+                              ></span>
+                            {/if}
+                            <span>{item.valueText}</span>
+                          </dd>
+                        {/each}
+                      </dl>
+                    {:else if details.rows.length > 0}
+                      <dl
+                        class="eval-step-hover-list eval-step-hover-list--multi"
+                      >
+                        {#each details.rows as row (row.key)}
+                          <dt>
+                            <span
+                              class="eval-dot shrink-0"
+                              style:background-color={row.color}
+                              aria-hidden="true"
+                            ></span>
+                            <span class="eval-step-hover-list__name">
+                              {row.label}
+                            </span>
+                          </dt>
+                          <dd
+                            class:eval-step-hover-list__error={row.isError}
+                            class:text-subtle={row.isSubtle}
+                          >
+                            {row.valueText}
+                          </dd>
+                        {/each}
+                      </dl>
+                    {/if}
+                  {/if}
+                {/snippet}
+              </Tooltip.Root>
+            {/snippet}
+          </ScatterChart>
+        </MetricChartPlot>
+      </div>
+      <ChartKeyboardSurface
+        id={keyboardSurfaceID}
+        label={`Step ${model.metric} scatter chart`}
+        roleDescription="interactive scatter plot"
+        instructions="Use Left and Right arrows to move across steps. Press Enter or Space to open the selected step."
+        readout={keyboardReadout}
+        shortcuts={keyboardShortcuts}
+        onKeydown={handleChartKeydown}
+        onFocusChange={keyboardNavigation.setFocused}
+      />
     </div>
-
-    <ChartKeyboardSurface
-      id={keyboardSurfaceID}
-      label={`Step ${model.metric} chart`}
-      instructions="Use Left and Right arrows to step across steps, and press Enter or Space to open the selected step."
-      readout={keyboardReadout}
-      shortcuts={keyboardShortcuts}
-      onKeydown={handleChartKeydown}
-      onFocusChange={keyboardNavigation.setFocused}
-    />
   </div>
 </div>
 
@@ -660,88 +799,106 @@
     @apply relative w-full min-w-0 pt-0.5;
   }
 
+  .eval-step-chart__controls {
+    @apply flex w-full min-w-0 flex-wrap items-center justify-between;
+    gap: 0.25rem 0.5rem;
+    padding-inline: var(--pane-inline-inset);
+    padding-top: 0.25rem;
+  }
+
   .eval-step-chart__y-control {
-    @apply absolute z-[2];
+    @apply shrink-0;
   }
 
-  .eval-step-chart__plot {
+  .eval-step-chart__top-right {
+    @apply ml-auto flex max-w-full flex-wrap items-center justify-end;
+    gap: 0.375rem 0.5rem;
+  }
+
+  .eval-step-chart__main {
     @apply relative w-full min-w-0;
-    cursor: pointer;
   }
 
-  .eval-step-chart__plot :global(.lc-grid-y-rule),
-  .eval-step-chart__plot :global(.eval-chart-grid-line) {
+  .eval-step-chart__host {
+    @apply relative w-full;
+  }
+
+  .eval-step-chart__host :global(.chart-keyboard-readout) {
+    left: calc(44px + (100% - 56px) / 2);
+    max-width: calc(100% - 64px);
+  }
+
+  .eval-step-chart__plot-host {
+    @apply relative w-full cursor-pointer;
+  }
+
+  .eval-step-chart__plot-host :global(.lc-grid-y-rule),
+  .eval-step-chart__plot-host :global(.eval-chart-grid-line) {
     stroke-width: 1;
     stroke: color-mix(in srgb, var(--color-muted) 40%, transparent);
     --stroke-color: color-mix(in srgb, var(--color-muted) 40%, transparent);
   }
 
-  .eval-step-chart__x-control {
-    @apply pointer-events-none absolute z-[2];
-    transform: translateY(-50%);
-  }
-
-  .eval-step-rule {
-    pointer-events: none;
-  }
-
-  .eval-step-rule--pin {
-    stroke: color-mix(in oklab, var(--color-base-content) 22%, transparent);
-    stroke-width: 1;
-  }
-
-  .eval-step-rule--hover {
-    stroke: color-mix(in oklab, var(--color-base-content) 14%, transparent);
+  .eval-step-scatter__active-guide {
+    stroke: color-mix(in srgb, var(--color-base-content) 22%, transparent);
     stroke-width: 1;
     stroke-dasharray: 2 2;
-  }
-
-  .eval-step-area {
     pointer-events: none;
   }
 
-  .eval-step-line {
-    fill: none;
-    stroke-width: 2;
-    stroke-linecap: round;
-    stroke-linejoin: round;
-    stroke-opacity: 0.72;
-    pointer-events: none;
-    transition: stroke-opacity 120ms ease;
-  }
-
-  .eval-step-line--emphasized {
-    stroke-opacity: 1;
-  }
-
-  .eval-step-dot {
-    fill: var(--color-base-100);
-    stroke: var(--step-dot-color);
-    stroke-width: 2;
+  .eval-step-scatter__hover-guide {
+    stroke: var(--color-highlight-med);
+    stroke-width: 1;
+    stroke-dasharray: 2 2;
     pointer-events: none;
   }
 
-  .eval-step-dot--pinned,
-  .eval-step-dot--solo {
-    fill: var(--step-dot-color);
-    stroke: var(--color-base-100);
-    stroke-width: 1.5;
-  }
-
-  .eval-step-error-dot {
-    fill: var(--color-error);
-    stroke: var(--color-base-100);
-    stroke-width: 1.5;
+  .eval-step-scatter-dot {
     pointer-events: none;
-    transition: opacity 120ms ease;
+    transition:
+      r 120ms ease,
+      opacity 120ms ease;
   }
 
-  .eval-step-dot--muted-error {
-    opacity: 0.45;
+  .eval-step-scatter-dot--muted {
+    opacity: 0.35;
   }
 
-  .eval-step-chart__plot:has(> :global(.chart-keyboard-surface:focus))
-    .eval-step-lines {
-    opacity: 0.94;
+  .eval-step-scatter-dot__hit {
+    cursor: pointer;
+    stroke: none;
+    stroke-width: 0;
+  }
+
+  .eval-step-hover-list {
+    @apply m-0 grid items-baseline gap-x-3 gap-y-0.5 whitespace-nowrap;
+    grid-template-columns: auto minmax(0, auto);
+  }
+
+  .eval-step-hover-list dt {
+    @apply inline-flex items-center gap-1.5;
+    color: var(--color-subtle);
+  }
+
+  .eval-step-hover-list--multi dt {
+    color: var(--color-base-content);
+  }
+
+  .eval-step-hover-list__name {
+    max-width: 13rem;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .eval-step-hover-list dd {
+    @apply m-0 inline-flex items-center justify-end gap-1.5 font-normal tabular-nums text-base-content;
+  }
+
+  .eval-step-hover-list__error {
+    color: var(--color-error);
+  }
+
+  .eval-dot {
+    @apply size-2 shrink-0 rounded-full;
   }
 </style>

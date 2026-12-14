@@ -161,7 +161,7 @@
 
   .workspace-toolbar {
     @apply grid w-full min-w-0 items-center;
-    grid-template-columns: minmax(0, 1fr) max-content max-content;
+    grid-template-columns: minmax(0, 1fr) minmax(0, max-content) max-content;
     column-gap: var(--layout-gap);
     row-gap: var(--header-gap);
   }
@@ -193,35 +193,28 @@
   }
 
   .workspace-toolbar__navigation {
-    @apply flex min-w-0 justify-start;
+    @apply flex min-w-0 flex-1 justify-start;
+    container: primary-nav / inline-size;
   }
 
   .workspace-toolbar__search {
     @apply flex min-w-0;
-    width: clamp(16rem, 24vw, 28rem);
+    width: clamp(10.5rem, 22vw, 28rem);
   }
 
-  @media (max-width: 79.999rem) {
+  @media (max-width: 35.999rem) {
     .workspace-toolbar {
-      grid-template-columns: minmax(0, 1fr) max-content;
+      grid-template-columns: minmax(0, 1fr);
     }
     .workspace-toolbar__identity {
       grid-column: 1 / -1;
-    }
-    .workspace-toolbar__search {
-      flex: 1;
-      width: 0;
-    }
-  }
-
-  @media (max-width: 47.999rem) {
-    .workspace-toolbar {
-      grid-template-columns: minmax(0, 1fr);
     }
     .workspace-toolbar__data-controls {
       flex-wrap: wrap;
     }
     .workspace-toolbar__search {
+      flex: 1;
+      width: 0;
       flex-basis: 100%;
     }
     .workspace-toolbar__actions {

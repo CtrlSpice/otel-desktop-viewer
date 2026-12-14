@@ -404,8 +404,7 @@
   bind:this={containerRef}
 >
   <div
-    class="panel-shell min-h-0 min-w-0 overflow-hidden {stacked &&
-    !rightCollapsed
+    class="panel-shell min-h-0 min-w-0 overflow-clip {stacked && !rightCollapsed
       ? 'rounded-t-xl rounded-b-none'
       : 'rounded-xl'}"
     style="flex: {stacked && !rightCollapsed ? renderedLeftWidth : 1} 1 0px"
@@ -438,7 +437,7 @@
   </div>
 
   <div
-    class="panel-shell panel-detail min-h-0 min-w-0 overflow-hidden {stacked
+    class="panel-shell panel-detail min-h-0 min-w-0 overflow-clip {stacked
       ? 'rounded-t-none rounded-b-xl'
       : 'rounded-xl'}"
     id={rightPanelID}

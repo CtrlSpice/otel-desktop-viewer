@@ -363,6 +363,7 @@ export type EvalSummarySeed = {
   model?: string | null
   agent?: string | null
   promptVariant?: string | null
+  reasoningEffort?: string | null
   observedTimestamp: bigint
   startTime?: bigint | null
   endTime?: bigint | null
@@ -569,6 +570,11 @@ export function evalRunSummariesTable(rows: readonly EvalSummarySeed[]): Table {
     col(
       'promptVariant',
       rows.map(r => r.promptVariant ?? null),
+      new Utf8()
+    ),
+    col(
+      'reasoningEffort',
+      rows.map(r => r.reasoningEffort ?? null),
       new Utf8()
     ),
     col(

@@ -13,6 +13,7 @@ function ensureTooltipElement(): HTMLDivElement | null {
   const el = document.createElement('div')
   el.id = TOOLTIP_ID
   el.className = 'madoromi-tooltip'
+  el.setAttribute('popover', 'manual')
   el.setAttribute('role', 'tooltip')
   el.setAttribute('data-open', 'false')
   el.setAttribute('aria-hidden', 'true')
@@ -75,6 +76,11 @@ export function hideFloatingTooltip(): void {
   if (!tooltipEl) return
   tooltipEl.setAttribute('data-open', 'false')
   tooltipEl.setAttribute('aria-hidden', 'true')
+  try {
+    tooltipEl.hidePopover?.()
+  } catch {
+    // Ignore when popover is already closed or unsupported (e.g. JSDOM).
+  }
 }
 
 function showFloatingTooltip(target: HTMLElement, text: string): void {
@@ -99,6 +105,12 @@ function showFloatingTooltip(target: HTMLElement, text: string): void {
   el.textContent = trimmed
   el.setAttribute('data-open', 'true')
   el.setAttribute('aria-hidden', 'false')
+  try {
+    el.hidePopover?.()
+    el.showPopover?.()
+  } catch {
+    // Ignore when Popover API is unsupported (e.g. JSDOM).
+  }
   positionFloatingTooltip(target, el)
 }
 

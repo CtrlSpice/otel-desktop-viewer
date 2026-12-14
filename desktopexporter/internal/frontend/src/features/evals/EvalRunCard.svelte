@@ -8,10 +8,10 @@
   import type { EvalRunSummary } from '@/types/eval-types'
   import { formatDurationParts } from '@/utils/time'
   import {
+    evalCardBadgeIsError,
     evalCardBadgeText,
     evalCardBadgeTitle,
     evalCardDatasetLine,
-    evalCardDot,
     evalRunDisplayName,
   } from './eval-format'
   import { EVAL_COLOR_SCOPE, defaultEvalRunColor } from './eval-compare'
@@ -67,7 +67,7 @@
     onpointerleave,
   }: Props = $props()
 
-  let dot = $derived(evalCardDot(run))
+  let badgeIsError = $derived(evalCardBadgeIsError(run))
   let resolvedName = $derived(displayName ?? evalRunDisplayName(run))
   let badgeText = $derived(evalCardBadgeText(run))
   let badgeTitle = $derived(evalCardBadgeTitle(run))
@@ -98,7 +98,7 @@
     nonComparable || matchingCaseCount !== undefined || hasAnnotations
   )
   let effectiveColor = $derived(
-    runColor ?? defaultEvalRunColor(run.id, themeSignal.value)
+    runColor ?? defaultEvalRunColor(run.id, themeSignal.value, run.model)
   )
   let resolvedSelected = $derived(compareMode ? checked : selected)
 
@@ -311,12 +311,12 @@
     onModifiedClick={handleModifiedCardClick}
   >
     {#snippet badge()}
-      <span class="inline-flex items-center gap-2 pl-2">
-        {#if dot !== 'none'}
-          <span class="eval-card-dot eval-card-dot--{dot}" aria-hidden="true"
-          ></span>
-        {/if}
-        <span class="badge-count" title={badgeTitle}>{badgeText}</span>
+      <span
+        class="badge-count pl-2"
+        class:text-error={badgeIsError}
+        title={badgeTitle}
+      >
+        {badgeText}
       </span>
     {/snippet}
 
@@ -359,10 +359,6 @@
   .eval-run-card--dimmed :global(.text-base-content),
   .eval-run-card--dimmed :global(.text-secondary) {
     color: var(--color-subtle);
-  }
-
-  .eval-run-card--dimmed .eval-card-dot {
-    opacity: 0.55;
   }
 
   .eval-run-card__action {
@@ -478,16 +474,8 @@
     grid-template-columns: minmax(0, 1fr) auto;
   }
 
-  .eval-card-dot {
-    @apply size-2 shrink-0 rounded-full;
-  }
-
-  .eval-card-dot--pass {
-    background-color: var(--eval-pass-color);
-  }
-
-  .eval-card-dot--fail {
-    background-color: var(--color-error);
+  .badge-count.text-error {
+    color: var(--color-error);
   }
 
   .eval-run-card__base-tag {

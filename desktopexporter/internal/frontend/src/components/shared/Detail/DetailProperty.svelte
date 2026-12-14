@@ -14,11 +14,8 @@
     valuePresentationKey,
   } from '@/state/value-presentation.svelte'
   import { HugeiconsIcon } from '@hugeicons/svelte'
-  import {
-    HelpCircleIcon,
-    UnfoldLessIcon,
-    UnfoldMoreIcon,
-  } from '@hugeicons/core-free-icons'
+  import { UnfoldLessIcon, UnfoldMoreIcon } from '@hugeicons/core-free-icons'
+  import { QuestionMarkIcon } from '@/icons'
   import { floatingTooltip } from '../utils/floating-tooltip'
   import {
     attributeValueCopy,
@@ -183,7 +180,7 @@
           aria-label={`Explain ${fieldName}`}
           use:floatingTooltip={labelTooltip}
         >
-          <HugeiconsIcon icon={HelpCircleIcon} size={12} strokeWidth={1.6} />
+          <QuestionMarkIcon class="size-3.5 shrink-0" aria-hidden="true" />
         </button>
       {/if}
     </div>

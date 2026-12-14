@@ -10,6 +10,9 @@ html[data-color-scheme='light'] {
   position: fixed;
   left: 0;
   top: 0;
+  margin: 0;
+  border: 0;
+  inset: auto;
   z-index: 9999;
   pointer-events: none;
   background: var(--color-base-200);

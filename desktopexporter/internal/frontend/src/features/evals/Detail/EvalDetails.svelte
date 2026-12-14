@@ -2,7 +2,10 @@
   import { untrack } from 'svelte'
   import { HugeiconsIcon } from '@hugeicons/svelte'
   import { Download01Icon } from '@hugeicons/core-free-icons'
-  import PaneHeader from '@/components/shared/Layout/PaneHeader.svelte'
+  import PaneHeader, {
+    paneTabID,
+    type PaneTab,
+  } from '@/components/shared/Layout/PaneHeader.svelte'
   import IconButton from '@/components/shared/IconButton.svelte'
   import ValueCopyButton from '@/components/shared/ValueCopyButton.svelte'
   import DetailStack from '@/components/shared/Detail/DetailStack.svelte'
@@ -13,6 +16,7 @@
   import type { AttributeValue } from '@/types/api-types'
   import type { EvalRunDetail, EvalStepDetail } from '@/types/eval-types'
   import { themeSignal } from '@/state/theme.svelte'
+  import { metricSeriesPalette } from '@/utils/colours/chart-palette'
   import '../eval-steps.css'
   import { evalRunDisplayName, evalRunModelQualifier } from '../eval-format'
   import {
@@ -23,6 +27,7 @@
   } from '../eval-steps'
   import { resultStepCount } from '../eval-tree'
   import StepTraceLink from '../StepTraceLink.svelte'
+  import SharedPromptValue from './SharedPromptValue.svelte'
   import EvalStepsBubble, {
     type EvalStepsBubbleGroup,
   } from './EvalStepsBubble.svelte'
@@ -38,11 +43,13 @@
     buildEvalDetailGraders,
     buildEvalDetailHeader,
     buildEvalStoredMetadataAttributes,
-    deriveRepeatTrialColor,
     evalSelectionDownloadFilename,
     isPresentAttributeValue,
     serializeEvalSelectionJSON,
+    splitSharedCasePromptPrefix,
     type EvalDetailSelection,
+    type EvalDetailTab,
+    type EvalDetailTabRequest,
   } from './eval-details'
 
   type CaseOrRepeatSelection = Exclude<
@@ -59,6 +66,7 @@
     runDisplayName?: string
     stepJumpRequest?: EvalStepJumpRequest | null
     focusedStep?: EvalFocusedStep | null
+    tabRequest?: EvalDetailTabRequest | null
     matchedStepIDs?: ReadonlySet<string> | null
     hydratedStepPayloads?: ReadonlyMap<string, EvalStepDetail>
     annotations?: EvalAnnotationHandlers
@@ -114,6 +122,7 @@
     runDisplayName,
     stepJumpRequest = null,
     focusedStep = null,
+    tabRequest = null,
     matchedStepIDs = null,
     hydratedStepPayloads,
     annotations,
@@ -213,33 +222,38 @@
     const current = displayedSelection
     if (!current) return []
     const resolvedName = runDisplayName ?? evalRunDisplayName(current.run)
+    const out: EvalStepsBubbleGroup[] = []
     if (current.kind === 'repeat') {
-      const count = resultStepCount(current.result)
-      if (count === 0) return []
+      const res = current.result
+      const count = resultStepCount(res)
+      if (count === 0) return out
       let errCount = 0
-      for (const st of current.result.steps) {
+      for (const st of res.steps) {
         if (isEvalStepFailed(st)) errCount++
       }
-      return [
-        {
-          runID: current.run.id,
-          caseID: current.evalCase.id,
-          resultID: current.result.id,
-          groupKey: `${encodeURIComponent(current.run.id)}:${encodeURIComponent(current.result.id)}`,
-          name: resolvedName,
-          modelLabel: evalRunModelQualifier(current.run),
-          isBase: false,
-          color: runColor,
-          allowColorPick: false,
-          currency: current.result.costCurrency ?? current.run.costCurrency,
-          stepCount: count,
-          errorCount: errCount,
-          steps: current.result.steps,
-        },
-      ]
+      out.push({
+        runID: current.run.id,
+        caseID: current.evalCase.id,
+        resultID: res.id,
+        groupKey: `${encodeURIComponent(current.run.id)}:${encodeURIComponent(res.id)}`,
+        name: resolvedName,
+        trialLabel: null,
+        modelLabel: evalRunModelQualifier(current.run),
+        runModel: current.run.model,
+        isBase: false,
+        color: runColor,
+        allowColorPick: false,
+        currency: res.costCurrency ?? current.run.costCurrency,
+        stepCount: count,
+        errorCount: errCount,
+        steps: res.steps,
+      })
+      return out
     }
-    const out: EvalStepsBubbleGroup[] = []
     const hasRepeats = current.evalCase.results.length > 1
+    const palette = hasRepeats
+      ? metricSeriesPalette(current.evalCase.results.length, themeSignal.value)
+      : []
     for (let idx = 0; idx < current.evalCase.results.length; idx++) {
       const res = current.evalCase.results[idx]!
       const count = resultStepCount(res)
@@ -249,20 +263,17 @@
         if (isEvalStepFailed(st)) errCount++
       }
       const trialLabel = hasRepeats ? `#${(res.repeatIndex ?? idx) + 1}` : null
-      const repSuffix = trialLabel ? ` · ${trialLabel}` : ''
-      const color = hasRepeats
-        ? deriveRepeatTrialColor(runColor, idx)
-        : runColor
       out.push({
         runID: current.run.id,
         caseID: current.evalCase.id,
         resultID: res.id,
         groupKey: `${encodeURIComponent(current.run.id)}:${encodeURIComponent(res.id)}`,
-        name: `${resolvedName}${repSuffix}`,
+        name: trialLabel ?? resolvedName,
         trialLabel,
         modelLabel: evalRunModelQualifier(current.run),
+        runModel: current.run.model,
         isBase: false,
-        color,
+        color: hasRepeats ? (palette[idx] ?? runColor) : runColor,
         allowColorPick: false,
         currency: res.costCurrency ?? current.run.costCurrency,
         stepCount: count,
@@ -294,11 +305,11 @@
   let effectiveStepJump = $state.raw<EvalStepJumpRequest | null>(null)
 
   let stepsResetKey = $derived(
-    displayedSelection?.kind === 'repeat'
-      ? `${encodeURIComponent(displayedSelection.run.id)}:${encodeURIComponent(displayedSelection.evalCase.id)}:rep:${encodeURIComponent(displayedSelection.result.id)}`
-      : displayedSelection?.kind === 'case'
-        ? `${encodeURIComponent(displayedSelection.run.id)}:${encodeURIComponent(displayedSelection.evalCase.id)}`
-        : null
+    displayedSelection
+      ? displayedSelection.kind === 'repeat'
+        ? `${encodeURIComponent(displayedSelection.run.id)}:${encodeURIComponent(displayedSelection.evalCase.id)}:${encodeURIComponent(displayedSelection.result.id)}`
+        : `${encodeURIComponent(displayedSelection.run.id)}:${encodeURIComponent(displayedSelection.evalCase.id)}`
+      : null
   )
 
   $effect.pre(() => {
@@ -318,6 +329,135 @@
       effectiveStepJump = { ...stepJumpRequest, nonce: nextNonce }
     }
   })
+
+  function selectionIdentityKey(
+    sel: EvalDetailSelection | null
+  ): string | null {
+    if (!sel) return null
+    if (sel.kind === 'step') {
+      return `step:${encodeURIComponent(sel.run.id)}:${encodeURIComponent(sel.evalCase.id)}:${encodeURIComponent(sel.result.id)}:${encodeURIComponent(sel.step.id)}`
+    }
+    if (sel.kind === 'repeat') {
+      return `repeat:${encodeURIComponent(sel.run.id)}:${encodeURIComponent(sel.evalCase.id)}:${encodeURIComponent(sel.result.id)}`
+    }
+    return `case:${encodeURIComponent(sel.run.id)}:${encodeURIComponent(sel.evalCase.id)}`
+  }
+
+  const detailPanelUID = $props.id()
+  const detailTabPanelID = `${detailPanelUID}-panel`
+  let activeTab = $state<EvalDetailTab>('result')
+  let stepsScrollResetNonce = $state(0)
+  let resultBodyEl = $state<HTMLDivElement | null>(null)
+  let lastTabSelectionKey = $state<string | null>(null)
+  let lastSeenTabReqNonce = 0
+  let lastSeenTabJumpNonce = 0
+  let lastSeenTabFocusNonce = 0
+
+  const stepsTabCount = $derived.by(() => {
+    if (displayedSelection?.kind === 'repeat') {
+      return resultStepCount(displayedSelection.result)
+    }
+    let sum = 0
+    for (const group of stepsGroups) {
+      sum += Math.max(group.stepCount, group.steps.length)
+    }
+    return sum
+  })
+  const hasSteps = $derived(stepsGroups.length > 0 && stepsTabCount > 0)
+
+  function focusedStepMatchesSelection(
+    sel: EvalDetailSelection | null,
+    focus: EvalFocusedStep | null
+  ): boolean {
+    if (!sel || !focus) return false
+    if (sel.run.id !== focus.runID || sel.evalCase.id !== focus.caseID) {
+      return false
+    }
+    if (sel.kind === 'repeat' && focus.resultID) {
+      return sel.result.id === focus.resultID
+    }
+    return true
+  }
+
+  $effect.pre(() => {
+    const nextSelKey = selectionIdentityKey(selection)
+    let selectionChanged = false
+    if (selection !== null || !loading) {
+      selectionChanged = nextSelKey !== lastTabSelectionKey
+      lastTabSelectionKey = nextSelKey
+    }
+
+    let incomingJump = false
+    if (
+      stepJumpRequest &&
+      stepJumpRequest.nonce !== lastSeenTabJumpNonce &&
+      stepJumpMatchesSelection(displayedSelection, stepJumpRequest)
+    ) {
+      lastSeenTabJumpNonce = stepJumpRequest.nonce
+      incomingJump = true
+    }
+
+    let incomingFocus = false
+    if (focusedStep && focusedStep.nonce !== lastSeenTabFocusNonce) {
+      lastSeenTabFocusNonce = focusedStep.nonce
+      incomingFocus = true
+    }
+
+    let incomingTabReq: EvalDetailTabRequest | null = null
+    if (tabRequest && tabRequest.nonce !== lastSeenTabReqNonce) {
+      lastSeenTabReqNonce = tabRequest.nonce
+      incomingTabReq = tabRequest
+    }
+
+    if (incomingJump || incomingFocus) {
+      activeTab = 'steps'
+      stepsScrollResetNonce++
+      return
+    }
+    if (incomingTabReq) {
+      activeTab = incomingTabReq.tab
+      if (incomingTabReq.tab === 'steps') {
+        stepsScrollResetNonce++
+      } else if (resultBodyEl) {
+        resultBodyEl.scrollTop = 0
+      }
+      return
+    }
+    if (selectionChanged) {
+      if (
+        selection?.kind === 'step' ||
+        focusedStepMatchesSelection(selection, focusedStep) ||
+        (stepJumpRequest !== null &&
+          stepJumpMatchesSelection(
+            toOverviewSelection(selection),
+            stepJumpRequest
+          ))
+      ) {
+        activeTab = 'steps'
+        stepsScrollResetNonce++
+      } else if (selection !== null) {
+        activeTab = 'result'
+        if (resultBodyEl) resultBodyEl.scrollTop = 0
+      } else {
+        activeTab = 'result'
+      }
+    }
+  })
+
+  const resolvedTab = $derived<EvalDetailTab>(
+    activeTab === 'steps' && hasSteps ? 'steps' : 'result'
+  )
+
+  function selectDetailTab(nextID: string) {
+    const nextTab: EvalDetailTab =
+      nextID === 'steps' && hasSteps ? 'steps' : 'result'
+    activeTab = nextTab
+    if (nextTab === 'steps') {
+      stepsScrollResetNonce++
+    } else if (resultBodyEl) {
+      resultBodyEl.scrollTop = 0
+    }
+  }
 
   function handleJumpApplied(applied: EvalStepJumpRequest) {
     if (effectiveStepJump?.nonce === applied.nonce) {
@@ -444,6 +584,31 @@
       : null
   })
 
+  let splitCaseInput = $derived.by(() => {
+    const current = displayedSelection
+    const input = caseInput
+    if (
+      !current ||
+      !input ||
+      input.kind !== 'string' ||
+      structuredValueText(input) !== undefined
+    ) {
+      return null
+    }
+    const fullInputs: string[] = []
+    const previews: string[] = []
+    for (const sibling of current.run.cases) {
+      if (sibling.input?.kind === 'string' && sibling.input.value.trim()) {
+        fullInputs.push(sibling.input.value)
+      }
+      const preview = sibling.inputPreview?.trim()
+      if (preview) {
+        previews.push(preview)
+      }
+    }
+    return splitSharedCasePromptPrefix(input.value, { fullInputs, previews })
+  })
+
   const caseAnnotationTarget = $derived(
     displayedSelection
       ? resolveCaseAnnotationTarget(
@@ -547,23 +712,40 @@
       </p>
     {/if}
   {:else}
-    {#snippet topTitleSuffix()}
-      {#if header.subtitle}
-        <span class="eval-details__subtitle" title={header.subtitle}>
-          ({header.subtitle})
-        </span>
-      {/if}
-      {#if header.qualifier}
-        <span class="eval-details__qualifier" title={header.qualifier}>
-          {header.qualifier}
-        </span>
-      {/if}
-      {#if header.dot !== 'none'}
-        <span class="eval-dot eval-dot--{header.dot}" aria-hidden="true"></span>
-      {/if}
-      {#if header.badgeText}
-        <span class="badge-count shrink-0 text-sm">{header.badgeText}</span>
-      {/if}
+    {@const detailTabs: PaneTab[] = [
+      { id: 'result', label: 'Result' },
+      {
+        id: 'steps',
+        label: 'Steps',
+        count: hasSteps ? stepsTabCount : 0,
+        countBrackets: true,
+        disabled: !hasSteps,
+      },
+    ]}
+    {@const hasHeaderMeta = Boolean(
+      header.subtitle || header.qualifier || header.badgeText
+    )}
+    {#snippet detailMetaLeft()}
+      <span class="eval-details__meta">
+        {#if header.subtitle}
+          <span class="eval-details__subtitle" title={header.subtitle}>
+            ({header.subtitle})
+          </span>
+        {/if}
+        {#if header.qualifier}
+          <span class="eval-details__qualifier" title={header.qualifier}>
+            {header.qualifier}
+          </span>
+        {/if}
+        {#if header.badgeText}
+          <span
+            class="badge-count shrink-0 text-sm"
+            class:text-error={header.dot === 'fail'}
+          >
+            {header.badgeText}
+          </span>
+        {/if}
+      </span>
     {/snippet}
     {#snippet topDetailActions()}
       <div
@@ -595,38 +777,54 @@
       </div>
     {/snippet}
 
-    {#snippet resultSection()}
-      <DetailBubble
-        label="Result"
-        layoutKey="Result"
-        labelSuffix={topTitleSuffix}
-        action={topDetailActions}
-        initialOpen={true}
+    <PaneHeader
+      pill
+      mode="tabs"
+      tabLayout="left"
+      tabs={detailTabs}
+      activeID={resolvedTab}
+      onSelect={selectDetailTab}
+      tabPanelID={detailTabPanelID}
+      ariaLabel="Evaluation details tabs"
+      metaLeft={hasHeaderMeta ? detailMetaLeft : undefined}
+      right={topDetailActions}
+    />
+
+    {#if error}
+      <div
+        class="flex items-center justify-between gap-2 px-4 pt-2 text-xs text-error"
+        role="alert"
       >
-        {#if error}
-          <div
-            class="flex items-center justify-between gap-2 px-4 pt-2 text-xs text-error"
-            role="alert"
+        <span class="min-w-0 truncate">{error}</span>
+        {#if onRetry}
+          <button
+            type="button"
+            class="btn btn-ghost btn-xs font-normal"
+            onclick={onRetry}
           >
-            <span class="min-w-0 truncate">{error}</span>
-            {#if onRetry}
-              <button
-                type="button"
-                class="btn btn-ghost btn-xs font-normal"
-                onclick={onRetry}
-              >
-                Retry
-              </button>
-            {/if}
-          </div>
+            Retry
+          </button>
         {/if}
+      </div>
+    {/if}
 
-        {#if downloadRead.error}
-          <p class="px-4 pt-2 text-xs text-error" role="alert">
-            {downloadRead.error}
-          </p>
-        {/if}
+    {#if downloadRead.error}
+      <p class="px-4 pt-2 text-xs text-error" role="alert">
+        {downloadRead.error}
+      </p>
+    {/if}
 
+    <div
+      id={detailTabPanelID}
+      role="tabpanel"
+      aria-labelledby={paneTabID(detailTabPanelID, resolvedTab)}
+      class="eval-detail-tabpanel"
+    >
+      <div
+        bind:this={resultBodyEl}
+        class="eval-detail-tabbody eval-detail-tabbody--result"
+        hidden={resolvedTab !== 'result'}
+      >
         {#if hasResultsBody}
           <div class="eval-details__results">
             {#if graders.length > 0}
@@ -635,12 +833,6 @@
                   <div class="eval-grader-row item-state">
                     <div class="eval-grader-row__top">
                       <span class="eval-grader-row__name">
-                        {#if grader.dot !== 'none'}
-                          <span
-                            class="eval-dot eval-dot--{grader.dot}"
-                            aria-hidden="true"
-                          ></span>
-                        {/if}
                         <span class="truncate">{grader.name}</span>
                         {#if grader.traceRef}
                           <StepTraceLink
@@ -650,12 +842,16 @@
                           />
                         {/if}
                       </span>
-                      <span class="eval-grader-row__score">
+                      <span
+                        class="eval-grader-row__score"
+                        class:eval-grader-row__score--fail={grader.dot ===
+                          'fail'}
+                      >
                         {#if grader.scoreText}
                           <span>{grader.scoreText}</span>
                         {/if}
                         {#if grader.verdictText}
-                          <span class="text-subtle">
+                          <span class:text-subtle={grader.dot !== 'fail'}>
                             {grader.verdictText}
                           </span>
                         {/if}
@@ -684,11 +880,44 @@
                         qualifier={entry.qualifier}
                         fieldType="string"
                         fieldValue={entry.message}
-                        valueTone="error"
-                        showType={true}
+                        valueColor="var(--color-error)"
+                        showType={false}
                         sourceKey={displayedSelection}
                       />
                     {/each}
+                    {#if caseInput}
+                      {#if splitCaseInput && caseInput.kind === 'string'}
+                        <DetailProperty
+                          fieldName="input"
+                          fieldType={caseInput.kind}
+                          fieldValue={splitCaseInput.body}
+                          copyValue={caseInput.value}
+                          showType={false}
+                          clampValue={false}
+                          markdown={true}
+                          sourceKey={displayedSelection}
+                        >
+                          {#snippet value()}
+                            <SharedPromptValue
+                              prefix={splitCaseInput.prefix}
+                              body={splitCaseInput.body}
+                              path="input"
+                              resetKey={displayedSelection?.evalCase.id ?? null}
+                            />
+                          {/snippet}
+                        </DetailProperty>
+                      {:else}
+                        <DetailProperty
+                          fieldName="input"
+                          fieldType={caseInput.kind}
+                          typedValue={caseInput}
+                          jsonText={structuredValueText(caseInput)}
+                          showType={false}
+                          markdown={true}
+                          sourceKey={displayedSelection}
+                        />
+                      {/if}
+                    {/if}
                     {#each caseOutputs as entry (entry.id)}
                       <DetailProperty
                         fieldName="output"
@@ -696,6 +925,7 @@
                         fieldType={entry.value.kind}
                         typedValue={entry.value}
                         jsonText={structuredValueText(entry.value)}
+                        showType={false}
                         markdown={true}
                         sourceKey={displayedSelection}
                       />
@@ -706,16 +936,7 @@
                         fieldType={caseTarget.kind}
                         typedValue={caseTarget}
                         jsonText={structuredValueText(caseTarget)}
-                        markdown={true}
-                        sourceKey={displayedSelection}
-                      />
-                    {/if}
-                    {#if caseInput}
-                      <DetailProperty
-                        fieldName="input"
-                        fieldType={caseInput.kind}
-                        typedValue={caseInput}
-                        jsonText={structuredValueText(caseInput)}
+                        showType={false}
                         markdown={true}
                         sourceKey={displayedSelection}
                       />
@@ -774,6 +995,7 @@
                             : 'extras')}
                         fieldType={attr.value.kind}
                         typedValue={attr.value}
+                        jsonText={structuredValueText(attr.value)}
                         fieldKind="attribute"
                         fieldSource="eval"
                         sourceKey={displayedSelection}
@@ -785,36 +1007,29 @@
             {/if}
           </div>
         {/if}
-      </DetailBubble>
-    {/snippet}
+      </div>
 
-    {#snippet stepsSection()}
-      <EvalStepsBubble
-        groups={stepsGroups}
-        resetKey={stepsResetKey}
-        jumpRequest={effectiveStepJump}
-        {focusedStep}
-        {matchedStepIDs}
-        {hydratedStepPayloads}
-        {onRequestStepDetail}
-        onJumpApplied={handleJumpApplied}
-        {onUserSelectStep}
-        {onDisplayedStepChange}
-      />
-    {/snippet}
-
-    {@const visibleSections = [
-      { id: 'result', content: resultSection },
-      ...(stepsGroups.length > 0
-        ? [{ id: 'steps', content: stepsSection }]
-        : []),
-    ]}
-    <DetailStack
-      label="Evaluation result details"
-      storageKey="eval-detail-section-sizes"
-      defaultWeights={{ Result: 0.45, Steps: 0.55 }}
-      sections={visibleSections}
-    />
+      {#if hasSteps}
+        <div
+          class="eval-detail-tabbody eval-detail-tabbody--steps"
+          hidden={resolvedTab !== 'steps'}
+        >
+          <EvalStepsBubble
+            groups={stepsGroups}
+            resetKey={stepsResetKey}
+            scrollResetNonce={stepsScrollResetNonce}
+            jumpRequest={effectiveStepJump}
+            {focusedStep}
+            {matchedStepIDs}
+            {hydratedStepPayloads}
+            {onRequestStepDetail}
+            onJumpApplied={handleJumpApplied}
+            {onUserSelectStep}
+            {onDisplayedStepChange}
+          />
+        </div>
+      {/if}
+    </div>
   {/if}
 </div>
 
@@ -831,21 +1046,37 @@
   }
 
   .eval-detail-panel
-    :global(
-      [data-detail-section='result']
-        > details
-        > .detail-bubble__heading
-        .detail-bubble__title-row
-        > .truncate
-    ) {
-    color: var(--color-base-content);
-    flex: 0 1 auto;
-    min-width: 0;
+    :global(.pane-header .header-tab__count[aria-hidden='true']) {
+    display: none;
   }
 
-  .eval-detail-panel[data-empty-result='true']
-    :global([data-detail-section='result'] .detail-bubble__content) {
+  .eval-details__meta {
+    @apply inline-flex min-w-0 items-center gap-2;
+  }
+
+  .eval-detail-tabpanel {
+    @apply flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden;
+  }
+
+  .eval-detail-tabbody {
+    @apply min-h-0 min-w-0 flex-1;
+  }
+
+  .eval-detail-tabbody[hidden] {
     display: none;
+  }
+
+  .eval-detail-tabbody--result {
+    @apply overflow-y-auto pb-2;
+    scrollbar-width: thin;
+  }
+
+  .eval-detail-tabbody--steps {
+    @apply flex flex-col overflow-hidden;
+  }
+
+  .eval-details__meta .badge-count.text-error {
+    color: var(--color-error);
   }
 
   .eval-details__subtitle,
@@ -876,6 +1107,10 @@
     @apply inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap tabular-nums text-base-content;
   }
 
+  .eval-grader-row__score--fail {
+    color: var(--color-error);
+  }
+
   .eval-grader-row__explanation {
     @apply m-0 text-sm leading-relaxed;
     color: var(--color-subtle);
@@ -889,21 +1124,5 @@
 
   .eval-details__results {
     @apply flex min-w-0 flex-col gap-1 pt-1;
-  }
-
-  .eval-dot {
-    @apply size-2 shrink-0 rounded-full;
-  }
-
-  .eval-dot--pass {
-    background-color: var(--eval-pass-color);
-  }
-
-  .eval-dot--warn {
-    background-color: var(--color-warning);
-  }
-
-  .eval-dot--fail {
-    background-color: var(--color-error);
   }
 </style>
