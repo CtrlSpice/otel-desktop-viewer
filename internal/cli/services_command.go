@@ -95,7 +95,8 @@ func newServicesCommand(client *http.Client, now func() time.Time) *cobra.Comman
 			return nil
 		},
 	}
-	addTelemetrySearchFlags(cmd, &options, &jsonOutput)
+	cmd.PersistentFlags().StringVar(&options.Endpoint, "endpoint", defaultViewerEndpoint, "Viewer HTTP URL")
+	addTelemetrySearchFlagsWithoutEndpoint(cmd, &options, &jsonOutput)
 	cmd.Flags().Lookup("service").Usage = "Exact service name across namespaces"
 	cmd.Flags().Lookup("limit").Usage = "Maximum services to return"
 	cmd.Flags().Lookup("json").Usage = "Emit JSON with window bounds"

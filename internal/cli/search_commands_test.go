@@ -73,6 +73,53 @@ func TestResolveTelemetrySearchWindowsAndErrors(t *testing.T) {
 	assert.Equal(t, strconv.FormatInt(preEpochNow.UnixNano(), 10), *hugeSinceWindow.Query.EndTime)
 	assert.True(t, hugeSinceWindow.UsedNowSince)
 
+	// Shifted anchors: now-<duration> and latest-<duration>.
+	nowShift, err := resolveTelemetryWindow(telemetrySearchOptions{Since: 15 * time.Minute, Anchor: "now-30m", Limit: 25}, telemetryWindowFlags{SinceChanged: true, AnchorChanged: true}, now, nil)
+	require.NoError(t, err)
+	assert.Equal(t, strconv.FormatInt(now.Add(-45*time.Minute).UnixNano(), 10), *nowShift.Query.StartTime)
+	assert.Equal(t, strconv.FormatInt(now.Add(-30*time.Minute).UnixNano(), 10), *nowShift.Query.EndTime)
+	assert.False(t, nowShift.UsedNowSince)
+	assert.True(t, nowShift.HasStart)
+	assert.True(t, nowShift.HasEnd)
+
+	latestShift, err := resolveTelemetryWindow(telemetrySearchOptions{Since: 5 * time.Minute, Anchor: "latest-1h", Limit: 25}, telemetryWindowFlags{SinceChanged: true, AnchorChanged: true}, now, &latestNs)
+	require.NoError(t, err)
+	assert.Equal(t, strconv.FormatUint(latestNs-uint64(65*time.Minute), 10), *latestShift.Query.StartTime)
+	assert.Equal(t, strconv.FormatUint(latestNs-uint64(time.Hour), 10), *latestShift.Query.EndTime)
+	assert.False(t, latestShift.UsedNowSince)
+	assert.True(t, latestShift.HasStart)
+	assert.True(t, latestShift.HasEnd)
+
+	// Empty-store fallback on latest-<duration> shifts relative to now.
+	emptyLatestShift, err := resolveTelemetryWindow(telemetrySearchOptions{Since: 5 * time.Minute, Anchor: "latest-1h", Limit: 25}, telemetryWindowFlags{SinceChanged: true, AnchorChanged: true}, now, nil)
+	require.NoError(t, err)
+	assert.Equal(t, strconv.FormatInt(now.Add(-65*time.Minute).UnixNano(), 10), *emptyLatestShift.Query.StartTime)
+	assert.Equal(t, strconv.FormatInt(now.Add(-time.Hour).UnixNano(), 10), *emptyLatestShift.Query.EndTime)
+	assert.False(t, emptyLatestShift.UsedNowSince)
+
+	// Bare --anchor latest on DefaultUnbounded commands (metric/evals) defaults --since to 1h.
+	defaultUnboundedAnchor, err := resolveTelemetryWindow(telemetrySearchOptions{Anchor: "latest", Limit: 25}, telemetryWindowFlags{AnchorChanged: true, DefaultUnbounded: true}, now, &latestNs)
+	require.NoError(t, err)
+	assert.Equal(t, strconv.FormatUint(latestNs-uint64(time.Hour), 10), *defaultUnboundedAnchor.Query.StartTime)
+	assert.Equal(t, strconv.FormatUint(latestNs, 10), *defaultUnboundedAnchor.Query.EndTime)
+
+	// --since combined with --end or --start (and half-open preserved when --since is omitted).
+	endTarget := time.Date(2026, 10, 2, 9, 0, 0, 0, time.UTC)
+	endWithSince, err := resolveTelemetryWindow(telemetrySearchOptions{Since: 5 * time.Minute, End: endTarget.Format(time.RFC3339), Limit: 25}, telemetryWindowFlags{SinceChanged: true, EndChanged: true}, now, nil)
+	require.NoError(t, err)
+	assert.Equal(t, strconv.FormatInt(endTarget.Add(-5*time.Minute).UnixNano(), 10), *endWithSince.Query.StartTime)
+	assert.Equal(t, strconv.FormatInt(endTarget.UnixNano(), 10), *endWithSince.Query.EndTime)
+	assert.True(t, endWithSince.HasStart)
+	assert.True(t, endWithSince.HasEnd)
+
+	startTarget := time.Date(2026, 10, 2, 8, 0, 0, 0, time.UTC)
+	startWithSince, err := resolveTelemetryWindow(telemetrySearchOptions{Since: 5 * time.Minute, Start: startTarget.Format(time.RFC3339), Limit: 25}, telemetryWindowFlags{SinceChanged: true, StartChanged: true}, now, nil)
+	require.NoError(t, err)
+	assert.Equal(t, strconv.FormatInt(startTarget.UnixNano(), 10), *startWithSince.Query.StartTime)
+	assert.Equal(t, strconv.FormatInt(startTarget.Add(5*time.Minute).UnixNano(), 10), *startWithSince.Query.EndTime)
+	assert.True(t, startWithSince.HasStart)
+	assert.True(t, startWithSince.HasEnd)
+
 	strPtr := func(s string) *string { return &s }
 	scopedPayload := statsPayload{
 		Storage: &statsStorage{},
@@ -112,20 +159,26 @@ func TestResolveTelemetrySearchWindowsAndErrors(t *testing.T) {
 		flags   telemetryWindowFlags
 		message string
 	}{
-		{"since conflict", telemetrySearchOptions{Since: time.Hour, Start: "2026-10-02T08:00:00Z", Limit: 25}, telemetryWindowFlags{SinceChanged: true, StartChanged: true}, "cannot be combined"},
+		{"since conflict", telemetrySearchOptions{Since: time.Hour, Start: "2026-10-02T08:00:00Z", End: "2026-10-02T09:00:00Z", Limit: 25}, telemetryWindowFlags{SinceChanged: true, StartChanged: true, EndChanged: true}, "cannot be combined with both"},
 		{"zero since", telemetrySearchOptions{Limit: 25}, telemetryWindowFlags{}, "greater than zero"},
 		{"zero limit", telemetrySearchOptions{Since: time.Hour}, telemetryWindowFlags{}, "greater than zero"},
 		{"bad start", telemetrySearchOptions{Since: time.Hour, Start: "yesterday", Limit: 25}, telemetryWindowFlags{StartChanged: true}, "use RFC3339"},
+		{"start plus since overflow", telemetrySearchOptions{Since: time.Hour, Start: "2554-07-21T23:34:33Z", Limit: 25}, telemetryWindowFlags{SinceChanged: true, StartChanged: true}, "exceeds the supported nanosecond timestamp range"},
 		{"reverse range", telemetrySearchOptions{Since: time.Hour, Start: "2026-10-02T09:00:00Z", End: "2026-10-02T08:00:00Z", Limit: 25}, telemetryWindowFlags{StartChanged: true, EndChanged: true}, "must not be after"},
-		{"invalid anchor", telemetrySearchOptions{Since: time.Hour, Anchor: "future", Limit: 25}, telemetryWindowFlags{AnchorChanged: true}, `invalid --anchor "future": use now or latest`},
-		{"empty anchor", telemetrySearchOptions{Since: time.Hour, Anchor: "", Limit: 25}, telemetryWindowFlags{AnchorChanged: true}, `invalid --anchor "": use now or latest`},
+		{"invalid anchor", telemetrySearchOptions{Since: time.Hour, Anchor: "future", Limit: 25}, telemetryWindowFlags{AnchorChanged: true}, `invalid --anchor "future": use now, latest, now-<duration>, or latest-<duration>`},
+		{"empty anchor", telemetrySearchOptions{Since: time.Hour, Anchor: "", Limit: 25}, telemetryWindowFlags{AnchorChanged: true}, `invalid --anchor "": use now, latest, now-<duration>, or latest-<duration>`},
+		{"zero anchor offset", telemetrySearchOptions{Since: time.Hour, Anchor: "latest-0s", Limit: 25}, telemetryWindowFlags{AnchorChanged: true}, "offset must be a positive duration"},
+		{"negative anchor offset", telemetrySearchOptions{Since: time.Hour, Anchor: "now--5m", Limit: 25}, telemetryWindowFlags{AnchorChanged: true}, "offset must be a positive duration"},
+		{"signed positive anchor offset", telemetrySearchOptions{Since: time.Hour, Anchor: "latest-+5m", Limit: 25}, telemetryWindowFlags{AnchorChanged: true}, "offset must be a positive duration"},
+		{"space in anchor offset", telemetrySearchOptions{Since: time.Hour, Anchor: "latest- 5m", Limit: 25}, telemetryWindowFlags{AnchorChanged: true}, "offset must be a positive duration"},
+		{"missing anchor offset", telemetrySearchOptions{Since: time.Hour, Anchor: "now-", Limit: 25}, telemetryWindowFlags{AnchorChanged: true}, "offset must be a positive duration"},
+		{"plus anchor", telemetrySearchOptions{Since: time.Hour, Anchor: "now+5m", Limit: 25}, telemetryWindowFlags{AnchorChanged: true}, "use now, latest, now-<duration>, or latest-<duration>"},
 		{"all-time with since", telemetrySearchOptions{AllTime: true, Since: time.Hour, Limit: 25}, telemetryWindowFlags{SinceChanged: true}, "--all-time cannot be combined with --since, --anchor, --start, or --end"},
 		{"all-time with anchor", telemetrySearchOptions{AllTime: true, Anchor: "latest", Limit: 25}, telemetryWindowFlags{AnchorChanged: true}, "--all-time cannot be combined with --since, --anchor, --start, or --end"},
 		{"all-time with start", telemetrySearchOptions{AllTime: true, Start: "2026-10-02T08:00:00Z", Limit: 25}, telemetryWindowFlags{StartChanged: true}, "--all-time cannot be combined with --since, --anchor, --start, or --end"},
 		{"all-time with end", telemetrySearchOptions{AllTime: true, End: "2026-10-02T08:00:00Z", Limit: 25}, telemetryWindowFlags{EndChanged: true}, "--all-time cannot be combined with --since, --anchor, --start, or --end"},
 		{"anchor with start", telemetrySearchOptions{Since: time.Hour, Anchor: "latest", Start: "2026-10-02T08:00:00Z", Limit: 25}, telemetryWindowFlags{AnchorChanged: true, StartChanged: true}, "--anchor cannot be combined with --start or --end"},
 		{"anchor with end", telemetrySearchOptions{Since: time.Hour, Anchor: "now", End: "2026-10-02T08:00:00Z", Limit: 25}, telemetryWindowFlags{AnchorChanged: true, EndChanged: true}, "--anchor cannot be combined with --start or --end"},
-		{"evals anchor without since", telemetrySearchOptions{Anchor: "latest", Limit: 25}, telemetryWindowFlags{AnchorChanged: true, RequireSinceForAnchor: true}, "--anchor requires --since"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			_, err := resolveTelemetryWindow(tc.options, tc.flags, now, nil)
@@ -743,11 +796,23 @@ func TestTracesAndLogsFilterValidationOffline(t *testing.T) {
 		{name: "empty status-code", args: []string{"traces", "--status-code", ""}, want: `invalid --status-code "": use Unset, Ok, or Error`},
 		{name: "blank status-code", args: []string{"traces", "--status-code", "   "}, want: `invalid --status-code "   ": use Unset, Ok, or Error`},
 		{name: "invalid status-code", args: []string{"traces", "--status-code", "500"}, want: `invalid --status-code "500": use Unset, Ok, or Error`},
+		{name: "empty trace name", args: []string{"traces", "--name", "   "}, want: "--name cannot be empty"},
+		{name: "traces where missing =", args: []string{"traces", "--where", "nope"}, want: "use key=value"},
+		{name: "traces where empty key", args: []string{"traces", "--where", "=v"}, want: "use key=value"},
+		{name: "traces where empty after prefix", args: []string{"traces", "--where", "resource.=v"}, want: "attribute key cannot be empty"},
+		{name: "traces where empty after explicit prefix", args: []string{"traces", "--where", "span.attributes.=v"}, want: "attribute key cannot be empty"},
+		{name: "traces where log scope", args: []string{"traces", "--where", "log.foo=v"}, want: `attribute scope "log" is not valid for traces`},
+		{name: "traces where log.attributes scope", args: []string{"traces", "--where", "log.attributes.foo=v"}, want: `attribute scope "log" is not valid for traces`},
 		{name: "zero min-duration", args: []string{"traces", "--min-duration", "0"}, want: "--min-duration must be greater than zero"},
 		{name: "negative min-duration", args: []string{"traces", "--min-duration", "-1s"}, want: "--min-duration must be greater than zero"},
 		{name: "empty severity", args: []string{"logs", "--severity", ""}, want: "--severity cannot be empty"},
 		{name: "blank severity", args: []string{"logs", "--severity", "   "}, want: "--severity cannot be empty"},
 		{name: "empty body", args: []string{"logs", "--body", ""}, want: "--body cannot be empty"},
+		{name: "logs where missing =", args: []string{"logs", "--where", "nope"}, want: "use key=value"},
+		{name: "logs where span scope", args: []string{"logs", "--where", "span.foo=v"}, want: `attribute scope "span" is not valid for logs`},
+		{name: "logs where event scope", args: []string{"logs", "--where", "event.foo=v"}, want: `attribute scope "event" is not valid for logs`},
+		{name: "logs where link scope", args: []string{"logs", "--where", "link.foo=v"}, want: `attribute scope "link" is not valid for logs`},
+		{name: "logs where empty after prefix", args: []string{"logs", "--where", "scope.attributes.=v"}, want: "attribute key cannot be empty"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			_, _, err := execCLI(t, cliOptions{client: offlineHTTPClient(t)}, tc.args...)
@@ -998,9 +1063,10 @@ func TestFlagRejectionErrorsIncludeTryExamples(t *testing.T) {
 		args []string
 		want []string
 	}{
-		{[]string{"traces", "--anchor", "future"}, []string{`invalid --anchor "future": use now or latest`, "Try:"}},
+		{[]string{"traces", "--anchor", "future"}, []string{`invalid --anchor "future": use now, latest, now-<duration>, or latest-<duration>`, "Try:"}},
+		{[]string{"traces", "--anchor", "latest-0s"}, []string{"offset must be a positive duration"}},
 		{[]string{"traces", "--all-time", "--since", "1h"}, []string{"--all-time cannot be combined", "Try:"}},
-		{[]string{"traces", "--since", "1h", "--start", "2026-10-02T08:00:00Z"}, []string{"--since cannot be combined", "Try:"}},
+		{[]string{"traces", "--since", "1h", "--start", "2026-10-02T08:00:00Z", "--end", "2026-10-02T09:00:00Z"}, []string{"--since cannot be combined with both", "Try:"}},
 		{[]string{"traces", "--anchor", "latest", "--start", "2026-10-02T08:00:00Z"}, []string{"--anchor cannot be combined", "Try:"}},
 		{[]string{"traces", "--start", "2026-10-02T09:00:00Z", "--end", "2026-10-02T08:00:00Z"}, []string{"--start must not be after --end", "Try:"}},
 		{[]string{"traces", "--status-code", "500"}, []string{`invalid --status-code "500": use Unset, Ok, or Error`, "Try:"}},
@@ -1333,4 +1399,291 @@ func TestLogsAggregateFlagsAndOutput(t *testing.T) {
 		assert.True(t, agg.Truncated)
 		assert.Len(t, agg.Groups, 10)
 	})
+}
+
+func TestShiftedAnchorsAndSinceCombinationsThroughProductionServer(t *testing.T) {
+	t.Parallel()
+	endpoint, te, le, me := startAttributeIntegration(t)
+	ctx := context.Background()
+
+	// Three points 1 hour apart: 08:00, 09:00, 10:00 UTC on 2026-10-02.
+	t0 := uint64(time.Date(2026, 10, 2, 8, 0, 0, 0, time.UTC).UnixNano())
+	t1 := uint64(time.Date(2026, 10, 2, 9, 0, 0, 0, time.UTC).UnixNano())
+	t2 := uint64(time.Date(2026, 10, 2, 10, 0, 0, 0, time.UTC).UnixNano())
+
+	traces := ptrace.NewTraces()
+	logs := plog.NewLogs()
+	metrics := pmetric.NewMetrics()
+	for i, ts := range []uint64{t0, t1, t2} {
+		rs := traces.ResourceSpans().AppendEmpty()
+		rs.Resource().Attributes().PutStr("service.name", "svc")
+		sp := rs.ScopeSpans().AppendEmpty().Spans().AppendEmpty()
+		sp.SetTraceID(pcommon.TraceID{15: byte(i + 1)})
+		sp.SetSpanID(pcommon.SpanID{7: byte(i + 1)})
+		sp.SetName(fmt.Sprintf("span-t%d", i))
+		sp.SetStartTimestamp(pcommon.Timestamp(ts))
+		sp.SetEndTimestamp(pcommon.Timestamp(ts + 1000))
+
+		rl := logs.ResourceLogs().AppendEmpty()
+		rl.Resource().Attributes().PutStr("service.name", "svc")
+		lr := rl.ScopeLogs().AppendEmpty().LogRecords().AppendEmpty()
+		lr.SetTimestamp(pcommon.Timestamp(ts))
+		lr.Body().SetStr(fmt.Sprintf("log-t%d", i))
+
+		rm := metrics.ResourceMetrics().AppendEmpty()
+		rm.Resource().Attributes().PutStr("service.name", "svc")
+		m := rm.ScopeMetrics().AppendEmpty().Metrics().AppendEmpty()
+		m.SetName(fmt.Sprintf("m.t%d", i))
+		dp := m.SetEmptyGauge().DataPoints().AppendEmpty()
+		dp.SetTimestamp(pcommon.Timestamp(ts))
+		dp.SetIntValue(int64(i + 1))
+	}
+	require.NoError(t, te.ConsumeTraces(ctx, traces))
+	require.NoError(t, le.ConsumeLogs(ctx, logs))
+	require.NoError(t, me.ConsumeMetrics(ctx, metrics))
+
+	nowAt11 := fixedClock(time.Date(2026, 10, 2, 11, 0, 0, 0, time.UTC))
+
+	// --anchor latest-1h --since 5m hits t1 (09:00 UTC) across traces, logs, and metrics.
+	out, _, err := execCLI(t, cliOptions{now: nowAt11}, "traces", "--endpoint", endpoint, "--anchor", "latest-1h", "--since", "5m", "--json")
+	require.NoError(t, err)
+	assert.Contains(t, out, "span-t1")
+	assert.NotContains(t, out, "span-t0")
+	assert.NotContains(t, out, "span-t2")
+
+	// --anchor now-2h --since 5m at 11:00 UTC hits t1 (09:00 UTC).
+	out, _, err = execCLI(t, cliOptions{now: nowAt11}, "logs", "--endpoint", endpoint, "--anchor", "now-2h", "--since", "5m", "--json")
+	require.NoError(t, err)
+	assert.Contains(t, out, "log-t1")
+	assert.NotContains(t, out, "log-t0")
+	assert.NotContains(t, out, "log-t2")
+
+	// --end <t1+1m> --since 5m hits only t1.
+	out, _, err = execCLI(t, cliOptions{now: nowAt11}, "metrics", "--endpoint", endpoint, "--end", "2026-10-02T09:01:00Z", "--since", "5m", "--json")
+	require.NoError(t, err)
+	assert.Contains(t, out, "m.t1")
+	assert.NotContains(t, out, "m.t0")
+	assert.NotContains(t, out, "m.t2")
+
+	// --start <t1-1m> --since 5m hits only t1.
+	out, _, err = execCLI(t, cliOptions{now: nowAt11}, "traces", "--endpoint", endpoint, "--start", "2026-10-02T08:59:00Z", "--since", "5m", "--json")
+	require.NoError(t, err)
+	assert.Contains(t, out, "span-t1")
+	assert.NotContains(t, out, "span-t0")
+	assert.NotContains(t, out, "span-t2")
+
+	// Half-open --start t1 (omitting --since) returns t1 and t2.
+	out, _, err = execCLI(t, cliOptions{now: nowAt11}, "traces", "--endpoint", endpoint, "--start", "2026-10-02T09:00:00Z", "--json")
+	require.NoError(t, err)
+	assert.Contains(t, out, "span-t1")
+	assert.Contains(t, out, "span-t2")
+	assert.NotContains(t, out, "span-t0")
+
+	// Half-open --end t1 (omitting --since) returns t0 and t1.
+	out, _, err = execCLI(t, cliOptions{now: nowAt11}, "traces", "--endpoint", endpoint, "--end", "2026-10-02T09:00:00Z", "--json")
+	require.NoError(t, err)
+	assert.Contains(t, out, "span-t0")
+	assert.Contains(t, out, "span-t1")
+	assert.NotContains(t, out, "span-t2")
+}
+
+func TestTracesWhereAndNameThroughProductionServer(t *testing.T) {
+	t.Parallel()
+	endpoint, te, _, _ := startAttributeIntegration(t)
+	ctx := context.Background()
+
+	const baseTS = uint64(1_700_000_000_000_000_000)
+	trace1 := "00000000000000000000000000000101"
+	trace2 := "00000000000000000000000000000102"
+	trace3 := "00000000000000000000000000000103"
+
+	traces := ptrace.NewTraces()
+
+	// Trace 1: resource env=prod-res, span http.method=POST, status=500, retry=false, latency=12.5, event + link + scope attrs.
+	rs1 := traces.ResourceSpans().AppendEmpty()
+	rs1.Resource().Attributes().PutStr("service.name", "checkout")
+	rs1.Resource().Attributes().PutStr("deployment.environment", "staging")
+	rs1.Resource().Attributes().PutStr("env", "prod-res")
+	ss1 := rs1.ScopeSpans().AppendEmpty()
+	ss1.Scope().Attributes().PutStr("library.tier", "core")
+	sp1 := ss1.Spans().AppendEmpty()
+	sp1.SetTraceID(pcommon.TraceID{14: 1, 15: 1})
+	sp1.SetSpanID(pcommon.SpanID{7: 0x01})
+	sp1.SetName("POST /checkout")
+	sp1.SetStartTimestamp(pcommon.Timestamp(baseTS))
+	sp1.SetEndTimestamp(pcommon.Timestamp(baseTS + uint64(600*time.Millisecond)))
+	sp1.Status().SetCode(ptrace.StatusCodeError)
+	sp1.Attributes().PutStr("http.request.method", "POST")
+	sp1.Attributes().PutInt("http.response.status_code", 500)
+	sp1.Attributes().PutBool("cache.hit", false)
+	sp1.Attributes().PutDouble("latency.ms", 12.5)
+	ev := sp1.Events().AppendEmpty()
+	ev.SetName("exception")
+	ev.SetTimestamp(pcommon.Timestamp(baseTS + 1000))
+	ev.Attributes().PutStr("exception.type", "TimeoutError")
+	lk := sp1.Links().AppendEmpty()
+	lk.SetTraceID(pcommon.TraceID{14: 9, 15: 9})
+	lk.SetSpanID(pcommon.SpanID{7: 0x09})
+	lk.Attributes().PutStr("role", "retry")
+
+	// Trace 2: span env=prod-span, deployment.environment=staging (on span, not resource), GET /health.
+	rs2 := traces.ResourceSpans().AppendEmpty()
+	rs2.Resource().Attributes().PutStr("service.name", "checkout")
+	ss2 := rs2.ScopeSpans().AppendEmpty()
+	ss2.Scope().Attributes().PutStr("library.tier", "edge")
+	sp2 := ss2.Spans().AppendEmpty()
+	sp2.SetTraceID(pcommon.TraceID{14: 1, 15: 2})
+	sp2.SetSpanID(pcommon.SpanID{7: 0x02})
+	sp2.SetName("GET /health")
+	sp2.SetStartTimestamp(pcommon.Timestamp(baseTS))
+	sp2.SetEndTimestamp(pcommon.Timestamp(baseTS + uint64(50*time.Millisecond)))
+	sp2.Attributes().PutStr("deployment.environment", "staging")
+	sp2.Attributes().PutStr("env", "prod-span")
+	sp2.Attributes().PutStr("http.request.method", "GET")
+	sp2.Attributes().PutInt("http.response.status_code", 200)
+
+	// Trace 3: other service.
+	rs3 := traces.ResourceSpans().AppendEmpty()
+	rs3.Resource().Attributes().PutStr("service.name", "payments")
+	sp3 := rs3.ScopeSpans().AppendEmpty().Spans().AppendEmpty()
+	sp3.SetTraceID(pcommon.TraceID{14: 1, 15: 3})
+	sp3.SetSpanID(pcommon.SpanID{7: 0x03})
+	sp3.SetName("POST /checkout")
+	sp3.SetStartTimestamp(pcommon.Timestamp(baseTS))
+	sp3.SetEndTimestamp(pcommon.Timestamp(baseTS + uint64(100*time.Millisecond)))
+	sp3.Attributes().PutStr("http.request.method", "POST")
+
+	require.NoError(t, te.ConsumeTraces(ctx, traces))
+
+	traceIDs := func(args ...string) []string {
+		out, _, err := execCLI(t, cliOptions{}, append([]string{"traces", "--endpoint", endpoint, "--all-time", "--json"}, args...)...)
+		require.NoError(t, err, "args=%v", args)
+		var rows []struct {
+			TraceID string `json:"traceId"`
+		}
+		require.NoError(t, json.Unmarshal([]byte(out), &rows))
+		ids := make([]string, len(rows))
+		for i, r := range rows {
+			ids[i] = r.TraceID
+		}
+		return ids
+	}
+
+	assert.ElementsMatch(t, []string{trace1, trace3}, traceIDs("--name", "POST /checkout"))
+	assert.ElementsMatch(t, []string{trace1}, traceIDs("--name", "POST /checkout", "--service", "checkout"))
+
+	// Unprefixed matches either span or resource attribute via OR.
+	assert.ElementsMatch(t, []string{trace1, trace2}, traceIDs("--where", "deployment.environment=staging"))
+	assert.ElementsMatch(t, []string{trace1}, traceIDs("--where", "env=prod-res"))
+	assert.ElementsMatch(t, []string{trace2}, traceIDs("--where", "env=prod-span"))
+
+	// Explicit and shorthand prefixes disambiguate scopes.
+	assert.ElementsMatch(t, []string{trace1}, traceIDs("--where", "resource.deployment.environment=staging"))
+	assert.ElementsMatch(t, []string{trace1}, traceIDs("--where", "resource.attributes.env=prod-res"))
+	assert.Empty(t, traceIDs("--where", "span.env=prod-res"))
+	assert.ElementsMatch(t, []string{trace2}, traceIDs("--where", "span.env=prod-span"))
+	assert.ElementsMatch(t, []string{trace2}, traceIDs("--where", "span.attributes.deployment.environment=staging"))
+	assert.ElementsMatch(t, []string{trace1}, traceIDs("--where", "scope.library.tier=core"))
+	assert.ElementsMatch(t, []string{trace2}, traceIDs("--where", "scope.attributes.library.tier=edge"))
+	assert.ElementsMatch(t, []string{trace1}, traceIDs("--where", "event.exception.type=TimeoutError"))
+	assert.ElementsMatch(t, []string{trace1}, traceIDs("--where", "event.attributes.exception.type=TimeoutError"))
+	assert.ElementsMatch(t, []string{trace1}, traceIDs("--where", "link.role=retry"))
+	assert.ElementsMatch(t, []string{trace1}, traceIDs("--where", "link.attributes.role=retry"))
+
+	// Untyped comparisons work for int64, bool, and double.
+	assert.ElementsMatch(t, []string{trace1}, traceIDs("--where", "http.response.status_code=500"))
+	assert.ElementsMatch(t, []string{trace1}, traceIDs("--where", "cache.hit=false"))
+	assert.ElementsMatch(t, []string{trace1}, traceIDs("--where", "latency.ms=12.5"))
+
+	// Repeatable --where composes with AND and includes matchedSpans in table output.
+	assert.ElementsMatch(t, []string{trace1}, traceIDs("--where", "http.request.method=POST", "--where", "deployment.environment=staging"))
+	tableOut, _, err := execCLI(t, cliOptions{}, "traces", "--endpoint", endpoint, "--all-time", "--name", "POST /checkout", "--where", "http.response.status_code=500")
+	require.NoError(t, err)
+	assert.Contains(t, tableOut, "matchedSpans (row traceId omitted)")
+	assert.Contains(t, tableOut, trace1)
+}
+
+func TestLogsWhereAndAggregateThroughProductionServer(t *testing.T) {
+	t.Parallel()
+	endpoint, _, le, _ := startAttributeIntegration(t)
+	ctx := context.Background()
+
+	const ts1 = uint64(1_700_000_000_000_000_000)
+	const ts2 = uint64(1_700_000_300_000_000_000)
+
+	logs := plog.NewLogs()
+	// Log 1: resource deployment.environment=prod, log attributes + literal log.file.path + scope attr.
+	rl1 := logs.ResourceLogs().AppendEmpty()
+	rl1.Resource().Attributes().PutStr("service.name", "checkout")
+	rl1.Resource().Attributes().PutStr("deployment.environment", "prod")
+	rl1.Resource().Attributes().PutStr("env", "res-val")
+	sl1 := rl1.ScopeLogs().AppendEmpty()
+	sl1.Scope().Attributes().PutStr("logger.kind", "audit")
+	lr1 := sl1.LogRecords().AppendEmpty()
+	lr1.SetTimestamp(pcommon.Timestamp(ts1))
+	lr1.SetSeverityText("ERROR")
+	lr1.Body().SetStr("order failed")
+	lr1.Attributes().PutStr("http.route", "/orders")
+	lr1.Attributes().PutStr("log.file.path", "/var/log/app.log")
+	lr1.Attributes().PutInt("status", 500)
+	lr1.Attributes().PutBool("sampled", true)
+	lr1.Attributes().PutDouble("score", 0.75)
+
+	// Log 2: log-level env=log-val (not on resource), severity WARN.
+	rl2 := logs.ResourceLogs().AppendEmpty()
+	rl2.Resource().Attributes().PutStr("service.name", "payments")
+	lr2 := rl2.ScopeLogs().AppendEmpty().LogRecords().AppendEmpty()
+	lr2.SetTimestamp(pcommon.Timestamp(ts2))
+	lr2.SetSeverityText("WARN")
+	lr2.Body().SetStr("payment retry")
+	lr2.Attributes().PutStr("env", "log-val")
+	lr2.Attributes().PutStr("http.route", "/pay")
+	lr2.Attributes().PutInt("status", 500)
+
+	require.NoError(t, le.ConsumeLogs(ctx, logs))
+
+	logBodies := func(args ...string) []string {
+		out, _, err := execCLI(t, cliOptions{}, append([]string{"logs", "--endpoint", endpoint, "--all-time", "--json"}, args...)...)
+		require.NoError(t, err, "args=%v", args)
+		var rows []struct {
+			BodyPreview string `json:"bodyPreview"`
+		}
+		require.NoError(t, json.Unmarshal([]byte(out), &rows))
+		bodies := make([]string, len(rows))
+		for i, r := range rows {
+			bodies[i] = r.BodyPreview
+		}
+		return bodies
+	}
+
+	assert.Equal(t, []string{"order failed"}, logBodies("--where", "deployment.environment=prod"))
+	assert.Equal(t, []string{"order failed"}, logBodies("--where", "env=res-val"))
+	assert.Equal(t, []string{"payment retry"}, logBodies("--where", "env=log-val"))
+	assert.Equal(t, []string{"order failed"}, logBodies("--where", "resource.env=res-val"))
+	assert.Equal(t, []string{"order failed"}, logBodies("--where", "resource.attributes.deployment.environment=prod"))
+	assert.Equal(t, []string{"payment retry"}, logBodies("--where", "log.env=log-val"))
+	assert.Equal(t, []string{"order failed"}, logBodies("--where", "log.attributes.log.file.path=/var/log/app.log"))
+	assert.Equal(t, []string{"order failed"}, logBodies("--where", "scope.logger.kind=audit"))
+	assert.Equal(t, []string{"order failed"}, logBodies("--where", "scope.attributes.logger.kind=audit"))
+	assert.ElementsMatch(t, []string{"order failed", "payment retry"}, logBodies("--where", "status=500"))
+	assert.Equal(t, []string{"order failed"}, logBodies("--where", "sampled=true", "--where", "score=0.75"))
+
+	// Combined with --count, --by, and --step.
+	countOut, _, err := execCLI(t, cliOptions{}, "logs", "--endpoint", endpoint, "--all-time", "--where", "deployment.environment=prod", "--count", "--json")
+	require.NoError(t, err)
+	var agg struct {
+		Total  int64 `json:"total"`
+		Groups []struct {
+			Values map[string]string `json:"values"`
+			Count  int64             `json:"count"`
+		} `json:"groups"`
+	}
+	require.NoError(t, json.Unmarshal([]byte(countOut), &agg))
+	assert.Equal(t, int64(1), agg.Total)
+
+	byStepOut, _, err := execCLI(t, cliOptions{}, "logs", "--endpoint", endpoint, "--anchor", "latest", "--since", "10m", "--step", "5m", "--by", "service", "--where", "status=500", "--json")
+	require.NoError(t, err)
+	require.NoError(t, json.Unmarshal([]byte(byStepOut), &agg))
+	assert.Equal(t, int64(2), agg.Total)
+	assert.Len(t, agg.Groups, 2)
 }

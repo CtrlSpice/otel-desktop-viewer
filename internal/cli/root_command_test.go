@@ -729,3 +729,58 @@ func TestUnknownFlagRecoveryHints(t *testing.T) {
 	assert.Contains(t, err.Error(), "unknown flag: --unknown-flag-no-hint")
 	assert.NotContains(t, err.Error(), "Hint:")
 }
+
+func TestPersistentEndpointBeforeAndAfterSubcommands(t *testing.T) {
+	captureClient := func(seen *[]string) *http.Client {
+		return &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			*seen = append(*seen, r.URL.Scheme+"://"+r.URL.Host+r.URL.Path)
+			body := `{"jsonrpc":"2.0","id":1,"result":{"columns":[],"rows":[],"truncated":false}}`
+			if strings.HasPrefix(r.URL.Path, "/export/") {
+				body = `{"resourceSpans":[]}`
+			}
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Status:     "200 OK",
+				Header:     http.Header{"Content-Type": []string{"application/json"}},
+				Body:       io.NopCloser(strings.NewReader(body)),
+			}, nil
+		})}
+	}
+
+	connID := strings.Repeat("0", 64)
+	traceID := "0123456789abcdef0123456789abcdef"
+	const targetEndpoint = "http://127.0.0.1:9998"
+	cases := [][]string{
+		{"services", "--endpoint", targetEndpoint, "connections", connID},
+		{"services", "connections", connID, "--endpoint", targetEndpoint},
+		{"attributes", "--endpoint", targetEndpoint, "keys"},
+		{"attributes", "keys", "--endpoint", targetEndpoint},
+		{"attributes", "--endpoint", targetEndpoint, "values", "http.method"},
+		{"attributes", "values", "http.method", "--endpoint", targetEndpoint},
+		{"export", "--endpoint", targetEndpoint, "trace", traceID},
+		{"export", "trace", traceID, "--endpoint", targetEndpoint},
+	}
+
+	for _, args := range cases {
+		t.Run(strings.Join(args, " "), func(t *testing.T) {
+			var seen []string
+			_, _, err := execCLI(t, cliOptions{client: captureClient(&seen)}, args...)
+			require.NoError(t, err)
+			require.NotEmpty(t, seen)
+			assert.True(t, strings.HasPrefix(seen[0], targetEndpoint+"/"), "got %s", seen[0])
+		})
+	}
+
+	helpPaths := [][]string{
+		{"services"}, {"services", "connections"},
+		{"attributes"}, {"attributes", "keys"}, {"attributes", "values"},
+		{"export"}, {"export", "trace"}, {"export", "log"}, {"export", "metric"},
+	}
+	for _, path := range helpPaths {
+		t.Run("help/"+strings.Join(path, " "), func(t *testing.T) {
+			out, _, err := execCLI(t, cliOptions{client: offlineHTTPClient(t), mergeErr: true}, append(append([]string(nil), path...), "--help")...)
+			require.NoError(t, err)
+			assert.Equal(t, 1, strings.Count(out, "--endpoint"), "expected single --endpoint line in:\n%s", out)
+		})
+	}
+}

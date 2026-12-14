@@ -50,6 +50,7 @@ type attributeValuesResult struct {
 }
 
 func newAttributesCommand(client *http.Client, now func() time.Time) *cobra.Command {
+	var endpoint string
 	cmd := &cobra.Command{
 		Use:   "attributes",
 		Short: "🏷️ Discover attribute keys and values",
@@ -57,6 +58,7 @@ func newAttributesCommand(client *http.Client, now func() time.Time) *cobra.Comm
 		Args:  cobra.NoArgs,
 		RunE:  func(cmd *cobra.Command, _ []string) error { return cmd.Help() },
 	}
+	cmd.PersistentFlags().StringVar(&endpoint, "endpoint", defaultViewerEndpoint, "Viewer HTTP URL")
 	cmd.AddCommand(newAttributeKeysCommand(client, now), newAttributeValuesCommand(client, now))
 	return cmd
 }
@@ -189,7 +191,7 @@ func newAttributeValuesCommand(client *http.Client, now func() time.Time) *cobra
 }
 
 func addAttributeFlags(cmd *cobra.Command, options *telemetrySearchOptions, signal, ownerType *string, jsonOutput *bool) {
-	addTelemetrySearchFlags(cmd, options, jsonOutput)
+	addTelemetrySearchFlagsWithoutEndpoint(cmd, options, jsonOutput)
 	cmd.Flags().Lookup("service").Usage = "Only records for this service"
 	cmd.Flags().Lookup("json").Usage = "Emit JSON with truncation"
 	cmd.Flags().StringVar(signal, "signal", "", "Limit to one signal: traces, logs or metrics")

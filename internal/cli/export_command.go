@@ -13,14 +13,15 @@ import (
 )
 
 func newExportCommand(client *http.Client) *cobra.Command {
+	var endpoint string
 	cmd := &cobra.Command{
 		SilenceUsage:  true,
 		SilenceErrors: true,
 		Use:           "export", Short: "📤 Export stored telemetry as OTLP JSON",
 		Long: "📤 Export one complete retained trace, log, or Metric as OTLP JSON to stdout.",
 	}
+	cmd.PersistentFlags().StringVar(&endpoint, "endpoint", defaultViewerEndpoint, "Viewer HTTP URL")
 	for _, signal := range []string{"trace", "log", "metric"} {
-		var endpoint string
 		child := &cobra.Command{
 			SilenceUsage:  true,
 			SilenceErrors: true,
@@ -71,7 +72,6 @@ func newExportCommand(client *http.Client) *cobra.Command {
 				return err
 			},
 		}
-		child.Flags().StringVar(&endpoint, "endpoint", defaultViewerEndpoint, "Viewer HTTP URL")
 		cmd.AddCommand(child)
 	}
 	return cmd

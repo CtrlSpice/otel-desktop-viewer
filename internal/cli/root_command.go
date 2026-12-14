@@ -356,6 +356,9 @@ func viewerEndpointURL(host string, port int) string {
 // http://localhost:8000 when settings.json is absent or unreadable.
 func resolveCommandEndpoint(cmd *cobra.Command, endpoint string) string {
 	if cmd != nil && cmd.Flags().Changed("endpoint") {
+		if value, err := cmd.Flags().GetString("endpoint"); err == nil {
+			return value
+		}
 		return endpoint
 	}
 	var path string
@@ -411,7 +414,7 @@ COMMANDS
 	_, _ = fmt.Fprintf(writer, `
 WORKFLOW
   Start with stats, then services --all-time (or --anchor latest) to inspect stored counts, service names, and timestamps.
-  Prefer metrics and metric --view for rates or quantiles (and traces or logs for records) before raw query SQL.
+  Prefer metrics and metric --view for rates or quantiles (and traces or logs with --where for records) before raw query SQL.
 
 VIEWER FLAGS
       --host string                         Address used by viewer/OTLP receivers (default "localhost")
@@ -480,7 +483,11 @@ func writeCommandHelpTo(cmd *cobra.Command, writer io.Writer) {
 		_, _ = fmt.Fprintf(writer, "\nEXAMPLES\n%s\n", cmd.Example)
 	}
 	if cmd.HasAvailableLocalFlags() {
-		_, _ = fmt.Fprintf(writer, "\nFLAGS\n%s", cmd.LocalNonPersistentFlags().FlagUsages())
+		localFlags := cmd.LocalNonPersistentFlags()
+		if cmd.HasAvailablePersistentFlags() {
+			localFlags = cmd.LocalFlags()
+		}
+		_, _ = fmt.Fprintf(writer, "\nFLAGS\n%s", localFlags.FlagUsages())
 	}
 	if cmd.HasAvailableInheritedFlags() {
 		_, _ = fmt.Fprintf(writer, "\nGLOBAL FLAGS\n%s", cmd.InheritedFlags().FlagUsages())

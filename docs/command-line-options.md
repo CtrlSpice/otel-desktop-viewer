@@ -12,14 +12,14 @@ otel-desktop-viewer --version
 
 ## Client commands
 
-Client commands connect to a running viewer via `--endpoint` (default `http://localhost:8000`, or the address saved in `settings.json`).
+Client commands connect to a running viewer via `--endpoint` (default `http://localhost:8000`, or the address saved in `settings.json`). Parent commands (`services`, `attributes`, `export`) accept `--endpoint` before or after their subcommands.
 
 | Command | Behaviour |
 | --- | --- |
 | `stats` | Show stored record counts, storage usage, latest timestamps, and rejections. |
 | `services` | List services and telemetry counts (`services connections <service-identity>` shows parent-child edges). |
-| `traces`, `logs`, `metrics` | Search stored summaries (default last hour from `now`, 25 rows). Supports `--anchor latest`, `--all-time`, `--start`, `--end`, `--service`, `--limit`, and `--json`, plus `--status-code` and `--min-duration` on `traces`, `--severity` and `--body` on `logs`, and `--name` on `metrics`. |
-| `trace`, `span`, `log`, `metric` | Inspect one record by ID or ref (`metric` accepts a metric name or `metricRef` and also supports `--series`, `--view`, `--aggregate`, `--where`, `--by`, `--quantiles`, `--buckets`, and `--all-time`). |
+| `traces`, `logs`, `metrics` | Search stored summaries (default last hour from `now`, 25 rows). Supports `--anchor` (`now`, `latest`, `now-<duration>`, `latest-<duration>`), `--since` (combinable with `--anchor`, `--start`, or `--end`), `--all-time`, `--start`, `--end`, `--service`, `--limit`, and `--json`, plus `--name`, `--where`, `--status-code`, and `--min-duration` on `traces`, `--severity`, `--body`, `--where`, `--count`, `--by`, and `--step` on `logs`, and `--name` on `metrics`. |
+| `trace`, `span`, `log`, `metric` | Inspect one record by ID or ref (`metric` accepts a metric name or `metricRef` and supports `--series`, `--view`, `--aggregate`, `--where`, `--by`, `--quantiles`, `--buckets`, `--step`, `--anchor`, `--since`, `--start`, `--end`, and `--all-time`). |
 | `attributes keys`, `attributes values <key>` | List distinct attribute keys and types, or count typed values for one key. |
 | `query <sql>` | Run a read-only DuckDB SQL query against stored telemetry tables. |
 | `export <signal> <id>` | Write one complete stored `trace`, `log`, or `metric` as OTLP JSON to stdout. |

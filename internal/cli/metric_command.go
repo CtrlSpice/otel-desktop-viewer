@@ -132,11 +132,12 @@ func parseMetricQuantiles(raw string) ([]float64, error) {
 }
 
 func newMetricCommand(client *http.Client, now func() time.Time) *cobra.Command {
-	var endpoint, seriesRef, service, start, end, anchor, quantilesRaw, byRaw string
+	options := telemetrySearchOptions{Limit: telemetryDefaultLimit}
+	var seriesRef, quantilesRaw, byRaw string
 	var whereRaw []string
-	var view, aggregate, allTime, jsonOutput bool
+	var view, aggregate, jsonOutput bool
 	var buckets int64
-	var since, step time.Duration
+	var step time.Duration
 	cmd := &cobra.Command{
 		Use:   "metric <metric-ref-or-name>",
 		Short: "📈 Inspect one Metric, its series datapoints, or computed views",
@@ -155,24 +156,14 @@ func newMetricCommand(client *http.Client, now func() time.Time) *cobra.Command 
 			if rawTarget == "" {
 				return fmt.Errorf("metric reference or name cannot be empty")
 			}
-			if cmd.Flags().Changed("service") && strings.TrimSpace(service) == "" {
+			if cmd.Flags().Changed("service") && strings.TrimSpace(options.Service) == "" {
 				return fmt.Errorf("--service cannot be empty. Try: otel-desktop-viewer metric http.server.duration --service checkout --view")
 			}
-			anchorChanged := cmd.Flags().Changed("anchor")
-			sinceChanged := cmd.Flags().Changed("since")
+			windowFlags := telemetryWindowFlagsFromCommand(cmd, true)
+			if _, err := validateTelemetryWindowOptions(options, windowFlags); err != nil {
+				return err
+			}
 			stepChanged := cmd.Flags().Changed("step")
-			if allTime && (cmd.Flags().Changed("start") || cmd.Flags().Changed("end") || sinceChanged || anchorChanged) {
-				return fmt.Errorf("--all-time cannot be combined with --start, --end, --since, or --anchor. Try: otel-desktop-viewer metric %s --all-time", rawTarget)
-			}
-			if (sinceChanged || anchorChanged) && (cmd.Flags().Changed("start") || cmd.Flags().Changed("end")) {
-				return fmt.Errorf("--since and --anchor cannot be combined with --start or --end")
-			}
-			if anchorChanged && anchor != "now" && anchor != "latest" {
-				return fmt.Errorf("--anchor must be now or latest (got %q)", anchor)
-			}
-			if sinceChanged && since <= 0 {
-				return fmt.Errorf("--since must be a positive duration (e.g. --since 15m)")
-			}
 			if stepChanged && step <= 0 {
 				return fmt.Errorf("--step must be a positive duration (e.g. --step 1m)")
 			}
@@ -204,7 +195,7 @@ func newMetricCommand(client *http.Client, now func() time.Time) *cobra.Command 
 				return fmt.Errorf("--by cannot be combined with --series. Try: otel-desktop-viewer metric %s --by key --view", rawTarget)
 			}
 
-			hasTimeBound := cmd.Flags().Changed("start") || cmd.Flags().Changed("end") || allTime || sinceChanged || anchorChanged
+			hasTimeBound := windowFlags.StartChanged || windowFlags.EndChanged || options.AllTime || windowFlags.SinceChanged || windowFlags.AnchorChanged
 			hasViewOpt := cmd.Flags().Changed("quantiles") || cmd.Flags().Changed("buckets") || stepChanged || len(whereConditions) > 0 || len(groupByKeys) > 0
 			if !view && !aggregate && (hasViewOpt || (hasTimeBound && seriesRef == "")) {
 				view = true
@@ -229,81 +220,20 @@ func newMetricCommand(client *http.Client, now func() time.Time) *cobra.Command 
 				}
 			}
 
-			bounds := map[string]*uint64{"start": nil, "end": nil}
-			for _, bound := range []struct{ flag, value string }{{"start", start}, {"end", end}} {
-				if cmd.Flags().Changed(bound.flag) {
-					value, err := parseTelemetryTime(bound.value, "--"+bound.flag)
-					if err != nil {
-						return err
-					}
-					bounds[bound.flag] = value
-				}
-			}
-			if bounds["start"] != nil && bounds["end"] != nil && *bounds["start"] > *bounds["end"] {
-				return fmt.Errorf("--start must not be after --end. Try: otel-desktop-viewer metric %s --start 2026-10-02T08:00:00Z --end 2026-10-02T09:00:00Z", rawTarget)
-			}
-
-			resolvedEndpoint := resolveCommandEndpoint(cmd, endpoint)
-			trimmedService := strings.TrimSpace(service)
-			windowOpts := telemetrySearchOptions{
-				Endpoint: resolvedEndpoint,
-				Service:  trimmedService,
-				Since:    since,
-				Anchor:   anchor,
-				AllTime:  allTime,
-				Limit:    25,
-			}
-			var window resolvedTelemetryWindow
-			if sinceChanged || anchorChanged {
-				effSince := since
-				if !sinceChanged {
-					effSince = time.Hour
-				}
-				effAnchor := anchor
-				if effAnchor == "" {
-					effAnchor = "now"
-				}
-				windowOpts.Since = effSince
-				windowOpts.Anchor = effAnchor
-				var err error
-				window, err = resolveTelemetryWindowForCommand(cmd.Context(), client, resolvedEndpoint, windowOpts, telemetryWindowFlags{
-					SinceChanged:  true,
-					AnchorChanged: anchorChanged,
-				}, now(), latestScopeMetrics)
-				if err != nil {
-					return err
-				}
-				if window.Query.StartTime != nil {
-					v, err := strconv.ParseUint(*window.Query.StartTime, 10, 64)
-					if err != nil {
-						return err
-					}
-					bounds["start"] = &v
-				}
-				if window.Query.EndTime != nil {
-					v, err := strconv.ParseUint(*window.Query.EndTime, 10, 64)
-					if err != nil {
-						return err
-					}
-					bounds["end"] = &v
-				}
-			} else if !allTime && (bounds["start"] != nil || bounds["end"] != nil) {
-				window = resolvedTelemetryWindow{
-					HasStart: bounds["start"] != nil,
-					HasEnd:   bounds["end"] != nil,
-				}
-				if bounds["start"] != nil {
-					window.StartNs = *bounds["start"]
-				}
-				if bounds["end"] != nil {
-					window.EndNs = *bounds["end"]
-				}
+			resolvedEndpoint := resolveCommandEndpoint(cmd, options.Endpoint)
+			trimmedService := strings.TrimSpace(options.Service)
+			windowOpts := options
+			windowOpts.Endpoint = resolvedEndpoint
+			windowOpts.Service = trimmedService
+			window, err := resolveTelemetryWindowForCommand(cmd.Context(), client, resolvedEndpoint, windowOpts, windowFlags, now(), latestScopeMetrics)
+			if err != nil {
+				return err
 			}
 			if stepChanged {
-				if bounds["start"] == nil || bounds["end"] == nil {
-					return fmt.Errorf("--step requires a bounded window (--since/--anchor or --start and --end)")
+				if options.AllTime || window.Query.StartTime == nil || window.Query.EndTime == nil {
+					return fmt.Errorf("--step requires a bounded window (--anchor, --since with --start/--end, or --start and --end)")
 				}
-				spanNs := *bounds["end"] - *bounds["start"]
+				spanNs := window.EndNs - window.StartNs
 				stepNs := uint64(step.Nanoseconds())
 				computed := int64(1)
 				if spanNs > 0 {
@@ -333,7 +263,7 @@ func newMetricCommand(client *http.Client, now func() time.Time) *cobra.Command 
 					}
 					distinctServices := countDistinctMetricServices(rows)
 					if distinctServices > 1 || hasServiceGroupByKey(groupByKeys) {
-						return runCrossServiceMetricAggregate(cmd, client, resolvedEndpoint, rawTarget, whereConditions, groupByKeys, bounds, allTime, buckets, quantiles, jsonOutput, windowOpts, window, hasFilter)
+						return runCrossServiceMetricAggregate(cmd, client, resolvedEndpoint, rawTarget, whereConditions, groupByKeys, buckets, quantiles, jsonOutput, windowOpts, window, hasFilter)
 					}
 					if len(rows) == 1 {
 						refIdx := slices.Index(metricSummaryFields, "metricRef")
@@ -373,7 +303,7 @@ func newMetricCommand(client *http.Client, now func() time.Time) *cobra.Command 
 					if err != nil {
 						return err
 					}
-					return runMetricGroupedAggregate(cmd, client, resolvedEndpoint, catalog, groupByKeys, groups, bounds, allTime, buckets, quantiles, jsonOutput, windowOpts, window, hasFilter)
+					return runMetricGroupedAggregate(cmd, client, resolvedEndpoint, catalog, groupByKeys, groups, buckets, quantiles, jsonOutput, windowOpts, window, hasFilter)
 				}
 				matchedSeriesRefs = make([]string, len(selectedSeries))
 				for i, entry := range selectedSeries {
@@ -384,7 +314,7 @@ func newMetricCommand(client *http.Client, now func() time.Time) *cobra.Command 
 			method := "getMetric"
 			params := map[string]any{"metricRef": ref}
 			if viewMode {
-				params = buildMetricViewParams(ref, bounds, allTime, buckets, quantiles)
+				params = buildMetricViewParams(ref, window, buckets, quantiles)
 				if aggregate {
 					method = "getMetricAggregateView"
 				} else {
@@ -401,12 +331,8 @@ func newMetricCommand(client *http.Client, now func() time.Time) *cobra.Command 
 			} else if normalizedSeries != "" {
 				method = "getMetricSeries"
 				params["seriesRef"] = normalizedSeries
-				for _, flag := range []string{"start", "end"} {
-					params[flag+"Time"] = nil
-					if !allTime && bounds[flag] != nil {
-						params[flag+"Time"] = telemetryDecimalString(*bounds[flag])
-					}
-				}
+				params["startTime"] = window.Query.StartTime
+				params["endTime"] = window.Query.EndTime
 			}
 
 			raw, err := requestViewerRPC(cmd.Context(), client, resolvedEndpoint, method, params)
@@ -448,21 +374,21 @@ func newMetricCommand(client *http.Client, now func() time.Time) *cobra.Command 
 			return nil
 		},
 	}
-	cmd.Flags().StringVar(&endpoint, "endpoint", defaultViewerEndpoint, "Viewer HTTP URL")
+	cmd.Flags().StringVar(&options.Endpoint, "endpoint", defaultViewerEndpoint, "Viewer HTTP URL")
 	cmd.Flags().StringVar(&seriesRef, "series", "", "Series reference from the Metric catalogue")
-	cmd.Flags().StringVar(&service, "service", "", "Only match this service when resolving a metric name")
+	cmd.Flags().StringVar(&options.Service, "service", "", "Only match this service when resolving a metric name")
 	cmd.Flags().StringArrayVar(&whereRaw, "where", nil, "Filter series by attribute key=value (repeatable)")
 	cmd.Flags().StringVar(&byRaw, "by", "", "Group aggregate view by comma-separated attribute keys")
-	cmd.Flags().BoolVar(&allTime, "all-time", false, "Inspect all stored time")
+	cmd.Flags().BoolVar(&options.AllTime, "all-time", false, "Inspect all stored time")
 	cmd.Flags().BoolVar(&view, "view", false, "Return computed series stats, rates, and buckets")
 	cmd.Flags().BoolVar(&aggregate, "aggregate", false, "Return only the cross-series aggregate view")
 	cmd.Flags().StringVar(&quantilesRaw, "quantiles", "", "Histogram quantiles between 0 and 1 (default 0.5,0.95,0.99 in view modes)")
 	cmd.Flags().Int64Var(&buckets, "buckets", 0, "Target chart bucket count (default 1 in view modes)")
-	cmd.Flags().DurationVar(&step, "step", 0, "Bucket width for time-series views (e.g. 1m, 5m); mutually exclusive with --buckets")
-	cmd.Flags().DurationVar(&since, "since", 0, "Relative lookback window (e.g. 15m, 1h)")
-	cmd.Flags().StringVar(&anchor, "anchor", "", "Time anchor for --since: now or latest")
-	cmd.Flags().StringVar(&start, "start", "", "Inclusive RFC3339 start time")
-	cmd.Flags().StringVar(&end, "end", "", "Inclusive RFC3339 end time")
+	cmd.Flags().DurationVar(&step, "step", 0, "Bucket width for time-series views (e.g. 1m, 5m), mutually exclusive with --buckets")
+	cmd.Flags().DurationVar(&options.Since, "since", 0, "Lookback window (e.g. 15m, 1h)")
+	cmd.Flags().StringVar(&options.Anchor, "anchor", telemetryDefaultAnchor, "Anchor for --since: now, latest, now-<duration>, or latest-<duration>")
+	cmd.Flags().StringVar(&options.Start, "start", "", "Inclusive RFC3339 start time")
+	cmd.Flags().StringVar(&options.End, "end", "", "Inclusive RFC3339 end time")
 	cmd.Flags().BoolVar(&jsonOutput, "json", false, "Emit JSON")
 	return cmd
 }
@@ -474,18 +400,16 @@ func effectiveMetricBuckets(buckets int64) int64 {
 	return buckets
 }
 
-func buildMetricViewParams(metricRef string, bounds map[string]*uint64, allTime bool, buckets int64, quantiles []float64) map[string]any {
-	params := map[string]any{"metricRef": metricRef}
-	for _, flag := range []string{"start", "end"} {
-		params[flag+"Time"] = nil
-		if !allTime && bounds[flag] != nil {
-			params[flag+"Time"] = telemetryDecimalString(*bounds[flag])
-		}
-	}
+func buildMetricViewParams(metricRef string, window resolvedTelemetryWindow, buckets int64, quantiles []float64) map[string]any {
 	bucketText := strconv.FormatInt(effectiveMetricBuckets(buckets), 10)
-	params["targetBuckets"] = bucketText
-	params["viewBuckets"] = bucketText
-	params["tzOffsetNs"] = "0"
+	params := map[string]any{
+		"metricRef":     metricRef,
+		"startTime":     window.Query.StartTime,
+		"endTime":       window.Query.EndTime,
+		"targetBuckets": bucketText,
+		"viewBuckets":   bucketText,
+		"tzOffsetNs":    "0",
+	}
 	if len(quantiles) > 0 {
 		params["quantiles"] = quantiles
 	}
@@ -701,8 +625,6 @@ func runMetricGroupedAggregate(
 	catalog metricCatalog,
 	groupByKeys []string,
 	groups []metricSeriesGroup,
-	bounds map[string]*uint64,
-	allTime bool,
 	buckets int64,
 	quantiles []float64,
 	jsonOutput bool,
@@ -712,7 +634,7 @@ func runMetricGroupedAggregate(
 ) error {
 	rawResults := make([]json.RawMessage, len(groups))
 	for i, group := range groups {
-		params := buildMetricViewParams(catalog.MetricRef, bounds, allTime, buckets, quantiles)
+		params := buildMetricViewParams(catalog.MetricRef, window, buckets, quantiles)
 		params["seriesRefs"] = group.SeriesRefs
 		params["selectedSeriesRefs"] = group.SeriesRefs
 		raw, err := requestViewerRPC(cmd.Context(), client, endpoint, "getMetricAggregateView", params)
@@ -1377,8 +1299,6 @@ func runCrossServiceMetricAggregate(
 	name string,
 	whereConditions []metricWhereCondition,
 	groupByKeys []string,
-	bounds map[string]*uint64,
-	allTime bool,
 	buckets int64,
 	quantiles []float64,
 	jsonOutput bool,
@@ -1388,18 +1308,10 @@ func runCrossServiceMetricAggregate(
 ) error {
 	params := map[string]any{
 		"name":          name,
-		"startTime":     nil,
-		"endTime":       nil,
+		"startTime":     window.Query.StartTime,
+		"endTime":       window.Query.EndTime,
 		"targetBuckets": strconv.FormatInt(effectiveMetricBuckets(buckets), 10),
 		"tzOffsetNs":    "0",
-	}
-	if !allTime {
-		if bounds["start"] != nil {
-			params["startTime"] = telemetryDecimalString(*bounds["start"])
-		}
-		if bounds["end"] != nil {
-			params["endTime"] = telemetryDecimalString(*bounds["end"])
-		}
 	}
 	if len(whereConditions) > 0 {
 		whereMap := make(map[string]string, len(whereConditions))

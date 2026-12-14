@@ -120,6 +120,7 @@ func newLogsCommand(client *http.Client, now func() time.Time) *cobra.Command {
 	options := telemetrySearchOptions{}
 	var severity string
 	var body string
+	var whereRaw []string
 	var by string
 	var countOnly bool
 	var step time.Duration
@@ -129,10 +130,10 @@ func newLogsCommand(client *http.Client, now func() time.Time) *cobra.Command {
 		Short: "🪵 Search logs in a running viewer",
 		Long: "🪵 Search existing log summaries or count grouped logs in the running viewer. " +
 			"The default window is the last hour, and output uses aligned columns unless --json is set. " +
-			"Filter by --service, --severity, or --body, and aggregate with --count, --by, or --step.",
+			"Filter by --service, --severity, --body, or --where key=value, and aggregate with --count, --by, or --step.",
 		Example: "  otel-desktop-viewer logs\n" +
 			"  otel-desktop-viewer logs --service checkout --severity ERROR --body timeout --anchor latest\n" +
-			"  otel-desktop-viewer logs --by service,severity --all-time\n" +
+			"  otel-desktop-viewer logs --where http.route=/orders --by service,severity --all-time\n" +
 			"  otel-desktop-viewer logs --severity ERROR --by service --step 5m --anchor latest --since 30m\n" +
 			"  otel-desktop-viewer logs --start 2026-10-02T08:00:00Z --end 2026-10-02T09:00:00Z --json",
 		Args: cobra.NoArgs,
@@ -145,6 +146,10 @@ func newLogsCommand(client *http.Client, now func() time.Time) *cobra.Command {
 			if cmd.Flags().Changed("body") && body == "" {
 				return fmt.Errorf("--body cannot be empty. Try: otel-desktop-viewer logs --body timeout --all-time")
 			}
+			whereSpecs, err := parseTelemetryWhere(whereRaw, "logs", []string{"log", "resource", "scope"})
+			if err != nil {
+				return err
+			}
 			stepChanged := cmd.Flags().Changed("step")
 			if stepChanged && step <= 0 {
 				return fmt.Errorf("--step must be a positive duration (e.g. --step 5m)")
@@ -156,10 +161,14 @@ func newLogsCommand(client *http.Client, now func() time.Time) *cobra.Command {
 			if cmd.Flags().Changed("by") && len(groupBy) == 0 {
 				return fmt.Errorf("--by cannot be empty. Try: otel-desktop-viewer logs --by service,severity --all-time")
 			}
+			flags := telemetryWindowFlagsFromCommand(cmd, false)
+			if _, err := validateTelemetryWindowOptions(options, flags); err != nil {
+				return err
+			}
 
 			normalizedSeverity := normalizeLogSeverity(severity)
 			endpoint := resolveCommandEndpoint(cmd, options.Endpoint)
-			window, err := resolveTelemetryWindowForCommand(cmd.Context(), client, endpoint, options, telemetryWindowFlagsFromCommand(cmd, false), now(), latestScopeLogs)
+			window, err := resolveTelemetryWindowForCommand(cmd.Context(), client, endpoint, options, flags, now(), latestScopeLogs)
 			if err != nil {
 				return err
 			}
@@ -169,6 +178,10 @@ func newLogsCommand(client *http.Client, now func() time.Time) *cobra.Command {
 			if body != "" {
 				window.Query.ExtraConditions = append(window.Query.ExtraConditions, telemetryFieldCondition("cli-body", "body", "CONTAINS", body))
 			}
+			for i, spec := range whereSpecs {
+				window.Query.ExtraConditions = append(window.Query.ExtraConditions, telemetryWhereCondition(fmt.Sprintf("cli-where-%d", i), "log", spec))
+			}
+			hasFilter := options.Service != "" || normalizedSeverity != "" || body != "" || len(whereSpecs) > 0
 
 			if countOnly || len(groupBy) > 0 || stepChanged {
 				params := map[string]any{
@@ -194,7 +207,7 @@ func newLogsCommand(client *http.Client, now func() time.Time) *cobra.Command {
 					return err
 				}
 				maybeWriteTruncationNote(cmd, len(parsed.Groups), parsed.Truncated)
-				maybeWriteEmptyWindowHint(cmd, client, endpoint, options, window, int(parsed.Total), latestScopeLogs, options.Service != "" || normalizedSeverity != "" || body != "")
+				maybeWriteEmptyWindowHint(cmd, client, endpoint, options, window, int(parsed.Total), latestScopeLogs, hasFilter)
 				return nil
 			}
 
@@ -206,13 +219,14 @@ func newLogsCommand(client *http.Client, now func() time.Time) *cobra.Command {
 				return err
 			}
 			maybeWriteTruncationNote(cmd, len(result.Rows), result.Truncated)
-			maybeWriteEmptyWindowHint(cmd, client, endpoint, options, window, len(result.Rows), latestScopeLogs, options.Service != "" || normalizedSeverity != "" || body != "")
+			maybeWriteEmptyWindowHint(cmd, client, endpoint, options, window, len(result.Rows), latestScopeLogs, hasFilter)
 			return nil
 		},
 	}
 	addTelemetrySearchFlags(cmd, &options, &jsonOutput)
 	cmd.Flags().StringVar(&severity, "severity", "", "Only logs matching severityText (e.g. ERROR, WARN, INFO)")
 	cmd.Flags().StringVar(&body, "body", "", "Only logs whose body contains this text")
+	cmd.Flags().StringArrayVar(&whereRaw, "where", nil, "Filter by attribute key=value (repeatable, prefixes: log., resource., scope.)")
 	cmd.Flags().StringVar(&by, "by", "", "Comma-separated fields or attribute keys to group counts by (e.g. service,severity)")
 	cmd.Flags().BoolVar(&countOnly, "count", false, "Return exact total count of matching logs instead of log rows")
 	cmd.Flags().DurationVar(&step, "step", 0, "Bucket counts by fixed time step (e.g. 1m, 5m)")

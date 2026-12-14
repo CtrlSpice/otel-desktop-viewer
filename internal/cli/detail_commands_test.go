@@ -1544,11 +1544,14 @@ func TestMetricCrossServiceAnchorStepAndPeaks(t *testing.T) {
 		_, _, err := execCLI(t, cliOptions{}, "metric", "cpu", "--all-time", "--since", "10m")
 		require.ErrorContains(t, err, "--all-time cannot be combined")
 
-		_, _, err = execCLI(t, cliOptions{}, "metric", "cpu", "--since", "10m", "--start", "2026-01-01T00:00:00Z")
-		require.ErrorContains(t, err, "--since and --anchor cannot be combined")
+		_, _, err = execCLI(t, cliOptions{}, "metric", "cpu", "--since", "10m", "--start", "2026-01-01T00:00:00Z", "--end", "2026-01-01T01:00:00Z")
+		require.ErrorContains(t, err, "--since cannot be combined with both")
+
+		_, _, err = execCLI(t, cliOptions{}, "metric", "cpu", "--anchor", "latest", "--start", "2026-01-01T00:00:00Z")
+		require.ErrorContains(t, err, "--anchor cannot be combined with --start or --end")
 
 		_, _, err = execCLI(t, cliOptions{}, "metric", "cpu", "--anchor", "bogus")
-		require.ErrorContains(t, err, "--anchor must be now or latest")
+		require.ErrorContains(t, err, "use now, latest, now-<duration>, or latest-<duration>")
 
 		_, _, err = execCLI(t, cliOptions{}, "metric", "cpu", "--step", "1m", "--buckets", "5", "--since", "10m")
 		require.ErrorContains(t, err, "--step cannot be combined with --buckets")
@@ -1800,4 +1803,72 @@ func TestMetricEmptyWindowHintThroughProductionServer(t *testing.T) {
 	_, errOut, err = execCLI(t, cliOptions{now: laterNow}, "metric", "solo.counter", "--all-time", "--endpoint", endpoint)
 	require.NoError(t, err)
 	assert.Empty(t, errOut)
+
+	// Bare --anchor now (without --since) defaults --since to 1h and uses 1h0m0s in empty-window hint.
+	_, errOut, err = execCLI(t, cliOptions{now: laterNow}, "metric", "solo.counter", "--anchor", "now", "--endpoint", endpoint)
+	require.NoError(t, err)
+	assert.Contains(t, errOut, "Note: no records in the last 1h0m0s from now.")
+}
+
+func TestMetricUnifiedAnchorsAndSinceCombinationsThroughProductionServer(t *testing.T) {
+	t.Parallel()
+	endpoint, _, _, metricsExporter := startAttributeIntegration(t)
+	ctx := context.Background()
+
+	// Datapoints at 08:00, 09:00, and 10:00 UTC on 2026-10-02 across two services.
+	const d0 = pcommon.Timestamp(1790928000_000000000) // 2026-10-02T08:00:00Z
+	const d1 = pcommon.Timestamp(1790931600_000000000) // 2026-10-02T09:00:00Z
+	const d2 = pcommon.Timestamp(1790935200_000000000) // 2026-10-02T10:00:00Z
+
+	md := pmetric.NewMetrics()
+	for _, svc := range []string{"svc-a", "svc-b"} {
+		rm := md.ResourceMetrics().AppendEmpty()
+		rm.Resource().Attributes().PutStr("service.name", svc)
+		m := rm.ScopeMetrics().AppendEmpty().Metrics().AppendEmpty()
+		m.SetName("cli.unified.gauge")
+		m.SetUnit("1")
+		g := m.SetEmptyGauge()
+		for i, ts := range []pcommon.Timestamp{d0, d1, d2} {
+			dp := g.DataPoints().AppendEmpty()
+			dp.SetTimestamp(ts)
+			dp.SetDoubleValue(float64((i + 1) * 10))
+		}
+	}
+	require.NoError(t, metricsExporter.ConsumeMetrics(ctx, md))
+
+	// Bare --anchor latest (no --since) defaults --since to 1h (captures d1..d2, excludes d0).
+	out, _, err := execCLI(t, cliOptions{}, "metric", "cli.unified.gauge", "--endpoint", endpoint, "--anchor", "latest", "--json")
+	require.NoError(t, err)
+	var doc struct {
+		Totals []struct {
+			SampleCount int64   `json:"sampleCount"`
+			AvgOfAvgs   float64 `json:"avgOfAvgs"`
+		} `json:"totals"`
+	}
+	require.NoError(t, json.Unmarshal([]byte(out), &doc))
+	require.Len(t, doc.Totals, 1)
+	assert.Equal(t, int64(4), doc.Totals[0].SampleCount)
+	assert.InDelta(t, 25.0, doc.Totals[0].AvgOfAvgs, 1e-6)
+
+	// --anchor latest-1h --since 5m isolates d1 (val=20).
+	out, _, err = execCLI(t, cliOptions{}, "metric", "cli.unified.gauge", "--endpoint", endpoint, "--anchor", "latest-1h", "--since", "5m", "--json")
+	require.NoError(t, err)
+	require.NoError(t, json.Unmarshal([]byte(out), &doc))
+	require.Len(t, doc.Totals, 1)
+	assert.Equal(t, int64(2), doc.Totals[0].SampleCount)
+	assert.InDelta(t, 20.0, doc.Totals[0].AvgOfAvgs, 1e-6)
+
+	// --end 2026-10-02T09:01:00Z --since 5m isolates d1 (val=20).
+	out, _, err = execCLI(t, cliOptions{}, "metric", "cli.unified.gauge", "--endpoint", endpoint, "--end", "2026-10-02T09:01:00Z", "--since", "5m", "--json")
+	require.NoError(t, err)
+	require.NoError(t, json.Unmarshal([]byte(out), &doc))
+	require.Len(t, doc.Totals, 1)
+	assert.InDelta(t, 20.0, doc.Totals[0].AvgOfAvgs, 1e-6)
+
+	// --start 2026-10-02T08:59:00Z --since 5m isolates d1 (val=20).
+	out, _, err = execCLI(t, cliOptions{}, "metric", "cli.unified.gauge", "--endpoint", endpoint, "--start", "2026-10-02T08:59:00Z", "--since", "5m", "--json")
+	require.NoError(t, err)
+	require.NoError(t, json.Unmarshal([]byte(out), &doc))
+	require.Len(t, doc.Totals, 1)
+	assert.InDelta(t, 20.0, doc.Totals[0].AvgOfAvgs, 1e-6)
 }

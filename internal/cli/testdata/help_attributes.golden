@@ -7,5 +7,8 @@ COMMANDS
   keys         🔑 List distinct attribute keys and kinds
   values       🏷️ Count exact typed values for one attribute key
 
+FLAGS
+      --endpoint string   Viewer HTTP URL (default "http://localhost:8000")
+
 GLOBAL FLAGS
   -h, --help   Help for this command
