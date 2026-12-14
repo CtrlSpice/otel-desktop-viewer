@@ -51,6 +51,7 @@ func newTraceCommand(client *http.Client) *cobra.Command {
 		Use:   "trace <trace-id>",
 		Short: "🧵 Inspect one trace overview",
 		Long: "🧵 Inspect compact rows for every stored span and trace-linked log in nanosecond precision. " +
+			"durationNs is inclusive span time (end minus start), while selfDurationNs is time spent in the span itself excluding direct child intervals (null when durationNs is negative). " +
 			"Use --json for raw RPC output.",
 		Example: "  otel-desktop-viewer trace 0123456789abcdef0123456789abcdef\n" +
 			"  otel-desktop-viewer trace 01234567-89ab-cdef-0123-456789abcdef --json",

@@ -46,6 +46,8 @@ func normalizeTraceStatusCode(value string, changed bool) (string, error) {
 func newTracesCommand(client *http.Client, now func() time.Time) *cobra.Command {
 	options := telemetrySearchOptions{}
 	var statusCode string
+	var name string
+	var whereRaw []string
 	var minDuration time.Duration
 	var jsonOutput bool
 	cmd := &cobra.Command{
@@ -53,9 +55,10 @@ func newTracesCommand(client *http.Client, now func() time.Time) *cobra.Command 
 		Short: "🧵 Search traces in a running viewer",
 		Long: "🧵 Search existing trace summaries in the running viewer. " +
 			"The default window is the last hour, and output uses aligned columns unless --json is set. " +
-			"Filter by --service, --status-code, or --min-duration (which adds matchedSpans to table output), or use query for attribute filtering.",
+			"Filter by --service, --name, --status-code, --min-duration, or --where key=value (which adds matchedSpans to table output).",
 		Example: "  otel-desktop-viewer traces\n" +
 			"  otel-desktop-viewer traces --service checkout --status-code Error --min-duration 500ms --anchor latest\n" +
+			"  otel-desktop-viewer traces --name \"POST /checkout\" --where http.response.status_code=500 --all-time\n" +
 			"  otel-desktop-viewer traces --start 2026-10-02T08:00:00Z --end 2026-10-02T09:00:00Z --json",
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
@@ -65,14 +68,28 @@ func newTracesCommand(client *http.Client, now func() time.Time) *cobra.Command 
 			if err != nil {
 				return err
 			}
+			if cmd.Flags().Changed("name") && strings.TrimSpace(name) == "" {
+				return fmt.Errorf("--name cannot be empty. Try: otel-desktop-viewer traces --name \"POST /checkout\" --all-time")
+			}
 			minDurationChanged := cmd.Flags().Changed("min-duration")
 			if minDurationChanged && minDuration <= 0 {
 				return fmt.Errorf("--min-duration must be greater than zero. Try: otel-desktop-viewer traces --min-duration 500ms --all-time")
 			}
-			endpoint := resolveCommandEndpoint(cmd, options.Endpoint)
-			window, err := resolveTelemetryWindowForCommand(cmd.Context(), client, endpoint, options, telemetryWindowFlagsFromCommand(cmd, false), now(), latestScopeTraces)
+			whereSpecs, err := parseTelemetryWhere(whereRaw, "traces", []string{"span", "event", "link", "resource", "scope"})
 			if err != nil {
 				return err
+			}
+			flags := telemetryWindowFlagsFromCommand(cmd, false)
+			if _, err := validateTelemetryWindowOptions(options, flags); err != nil {
+				return err
+			}
+			endpoint := resolveCommandEndpoint(cmd, options.Endpoint)
+			window, err := resolveTelemetryWindowForCommand(cmd.Context(), client, endpoint, options, flags, now(), latestScopeTraces)
+			if err != nil {
+				return err
+			}
+			if name != "" {
+				window.Query.ExtraConditions = append(window.Query.ExtraConditions, telemetryFieldCondition("cli-span-name", "name", "=", name))
 			}
 			if normalizedStatus != "" {
 				window.Query.ExtraConditions = append(window.Query.ExtraConditions, telemetryFieldCondition("cli-status-code", "statusCode", "=", normalizedStatus))
@@ -80,7 +97,10 @@ func newTracesCommand(client *http.Client, now func() time.Time) *cobra.Command 
 			if minDuration > 0 {
 				window.Query.ExtraConditions = append(window.Query.ExtraConditions, telemetryFieldCondition("cli-min-duration", "duration", ">=", strconv.FormatInt(minDuration.Nanoseconds(), 10)))
 			}
-			hasFilter := options.Service != "" || normalizedStatus != "" || minDurationChanged
+			for i, spec := range whereSpecs {
+				window.Query.ExtraConditions = append(window.Query.ExtraConditions, telemetryWhereCondition(fmt.Sprintf("cli-where-%d", i), "span", spec))
+			}
+			hasFilter := options.Service != "" || name != "" || normalizedStatus != "" || minDurationChanged || len(whereSpecs) > 0
 			fields := traceSummaryFields
 			if hasFilter {
 				fields = filteredTraceSummaryFields
@@ -107,8 +127,10 @@ func newTracesCommand(client *http.Client, now func() time.Time) *cobra.Command 
 		},
 	}
 	addTelemetrySearchFlags(cmd, &options, &jsonOutput)
+	cmd.Flags().StringVar(&name, "name", "", "Only traces with spans matching this name")
 	cmd.Flags().StringVar(&statusCode, "status-code", "", "Only traces with spans matching statusCode: Unset, Ok, or Error")
 	cmd.Flags().DurationVar(&minDuration, "min-duration", 0, "Only traces with spans at least this duration (e.g. 500ms, 2s)")
+	cmd.Flags().StringArrayVar(&whereRaw, "where", nil, "Filter by attribute key=value (repeatable, prefixes: span., resource., scope., event., link.)")
 	return cmd
 }
 

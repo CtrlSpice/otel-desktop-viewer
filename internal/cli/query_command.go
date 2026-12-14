@@ -312,16 +312,46 @@ func queryErrorHint(statement string, err error) string {
 	if strings.Contains(msg, "Catalog Error:") && strings.Contains(msg, "Table") {
 		return "Hint: core tables are spans, logs, metrics, metric_series, metric_datapoints, exemplars, events, links."
 	}
+	if strings.Contains(msg, "Catalog Error:") && strings.Contains(msg, "Scalar Function") {
+		if strings.Contains(msg, "parent_span_id_wire") {
+			return "Hint: use span_id_wire(parent_span_id) for 16-hex span IDs."
+		}
+		if strings.Contains(msg, "date_bin") {
+			return "Hint: DuckDB uses time_bucket(interval '5 minutes', ts) instead of date_bin."
+		}
+		if strings.Contains(msg, "otel_value_int") {
+			return "Hint: use try_cast(otel_value_text(col) as bigint) instead of otel_value_int."
+		}
+	}
+	if isVariantJSONOrMapError(msg) {
+		return "Hint: attributes and logs.body are DuckDB VARIANT values, not JSON or MAP. Use otel_value_text(col['key']) or 'otel-desktop-viewer attributes keys'."
+	}
 	if strings.Contains(msg, "VARIANT") {
 		return "Hint: read VARIANT attributes or log bodies with otel_value_text(attributes['key']) or otel_value_text(body) before casting or comparing."
 	}
 	if isTimestampMismatchError(statement, msg) {
 		return "Hint: timestamps are ubigint nanoseconds. Use epoch_ns(timestamptz '2026-10-02T08:00:00Z')::ubigint."
 	}
-	if strings.Contains(msg, "Binder Error:") {
+	if strings.Contains(msg, "Conversion Error:") && strings.Contains(msg, "Could not convert string") &&
+		(!strings.Contains(msg, "to UINT64") || strings.Contains(strings.ToLower(statement), "otel_value_text")) {
+		return "Hint: use try_cast(otel_value_text(col) as double) or bigint so empty or non-numeric values return null instead of failing."
+	}
+	if strings.Contains(msg, "Binder Error:") &&
+		(strings.Contains(msg, "not found") || strings.Contains(msg, "does not have a column")) {
 		return `Hint: run 'otel-desktop-viewer query "describe <table>"' for exact columns (spans use end_time - start_time).`
 	}
 	return ""
+}
+
+func isVariantJSONOrMapError(msg string) bool {
+	if strings.Contains(msg, "Malformed JSON") {
+		return true
+	}
+	if (strings.Contains(msg, "Function") || strings.Contains(msg, "Scalar Function") || strings.Contains(msg, "No function matches")) &&
+		(strings.Contains(msg, "json_keys") || strings.Contains(msg, "json_extract") || strings.Contains(msg, "map_keys")) {
+		return true
+	}
+	return strings.Contains(msg, "VARIANT") && (strings.Contains(msg, "UNNEST") || strings.Contains(msg, "unnest"))
 }
 
 func duckDBDiagnosticHeader(errMsg string) string {

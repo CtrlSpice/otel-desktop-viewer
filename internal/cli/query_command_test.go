@@ -180,7 +180,9 @@ func TestQueryErrorHintPriority(t *testing.T) {
 		hintMulti     = "Hint: query runs one SELECT, SHOW, or DESCRIBE per call. Run each statement separately."
 		hintCatalog   = "Hint: core tables are spans, logs, metrics, metric_series, metric_datapoints, exemplars, events, links."
 		hintVariant   = "Hint: read VARIANT attributes or log bodies with otel_value_text(attributes['key']) or otel_value_text(body) before casting or comparing."
+		hintVarJSON   = "Hint: attributes and logs.body are DuckDB VARIANT values, not JSON or MAP. Use otel_value_text(col['key']) or 'otel-desktop-viewer attributes keys'."
 		hintTimestamp = "Hint: timestamps are ubigint nanoseconds. Use epoch_ns(timestamptz '2026-10-02T08:00:00Z')::ubigint."
+		hintTryCast   = "Hint: use try_cast(otel_value_text(col) as double) or bigint so empty or non-numeric values return null instead of failing."
 		hintBinder    = `Hint: run 'otel-desktop-viewer query "describe <table>"' for exact columns (spans use end_time - start_time).`
 	)
 
@@ -226,6 +228,42 @@ func TestQueryErrorHintPriority(t *testing.T) {
 			want:      "",
 		},
 		{
+			name:      "catalog scalar function parent_span_id_wire",
+			statement: "select parent_span_id_wire(parent_span_id) from spans",
+			msg:       "Catalog Error: Scalar Function with name parent_span_id_wire does not exist!",
+			want:      "Hint: use span_id_wire(parent_span_id) for 16-hex span IDs.",
+		},
+		{
+			name:      "catalog scalar function date_bin",
+			statement: "select date_bin(interval '5m', now(), now())",
+			msg:       "Catalog Error: Scalar Function with name date_bin does not exist!",
+			want:      "Hint: DuckDB uses time_bucket(interval '5 minutes', ts) instead of date_bin.",
+		},
+		{
+			name:      "catalog scalar function otel_value_int",
+			statement: "select otel_value_int(attributes['status']) from spans",
+			msg:       "Catalog Error: Scalar Function with name otel_value_int does not exist!",
+			want:      "Hint: use try_cast(otel_value_text(col) as bigint) instead of otel_value_int.",
+		},
+		{
+			name:      "VARIANT malformed JSON from json_keys/json_extract",
+			statement: "select json_keys(attributes) from spans",
+			msg:       "Invalid Input Error: Malformed JSON at byte 1 of input",
+			want:      hintVarJSON,
+		},
+		{
+			name:      "VARIANT map_keys template binder error",
+			statement: "select map_keys(attributes) from spans",
+			msg:       "Binder Error: Function 'map_keys' has a template parameter type 'K' that could not be resolved to a concrete type",
+			want:      hintVarJSON,
+		},
+		{
+			name:      "VARIANT unnest binder error",
+			statement: "select unnest(attributes) from spans",
+			msg:       "Binder Error: UNNEST() can only be applied to lists, structs and NULL, not VARIANT",
+			want:      hintVarJSON,
+		},
+		{
 			name:      "VARIANT binder error beats generic binder error",
 			statement: "select body + 1 from logs",
 			msg:       "Binder Error: Cannot mix values of type VARIANT and INTEGER",
@@ -253,6 +291,30 @@ func TestQueryErrorHintPriority(t *testing.T) {
 			name:      "non-timestamp UINT64 conversion error does not emit timestamp hint",
 			statement: "select * from spans where span_id = 'not-a-number'",
 			msg:       "Conversion Error: Could not convert string 'not-a-number' to UINT64",
+			want:      "",
+		},
+		{
+			name:      "string conversion error to DOUBLE suggests try_cast",
+			statement: "select otel_value_text(attributes['latency'])::double from spans",
+			msg:       "Conversion Error: Could not convert string '' to DOUBLE",
+			want:      hintTryCast,
+		},
+		{
+			name:      "string conversion error to INT64 suggests try_cast",
+			statement: "select otel_value_text(attributes['code'])::bigint from spans",
+			msg:       "Conversion Error: Could not convert string 'ok' to INT64",
+			want:      hintTryCast,
+		},
+		{
+			name:      "GROUP BY binder error does not misdirect to describe",
+			statement: "select service_name, name, count(*) from spans group by service_name",
+			msg:       `Binder Error: column "name" must appear in the GROUP BY clause or must be part of an aggregate function.`,
+			want:      "",
+		},
+		{
+			name:      "window function binder error does not misdirect to describe",
+			statement: "select name from spans where row_number() over () = 1",
+			msg:       "Binder Error: WHERE clause cannot contain window functions!",
 			want:      "",
 		},
 		{
@@ -356,6 +418,41 @@ func TestQueryErrorHintsAndTruncationThroughProductionServer(t *testing.T) {
 			sql:      "select duration from spans",
 			wantHint: `Hint: run 'otel-desktop-viewer query "describe <table>"' for exact columns (spans use end_time - start_time).`,
 		},
+		{
+			name:     "conversion error empty string to double",
+			sql:      "select ''::double",
+			wantHint: "Hint: use try_cast(otel_value_text(col) as double) or bigint so empty or non-numeric values return null instead of failing.",
+		},
+		{
+			name:     "json_keys on VARIANT attributes",
+			sql:      "select json_keys(attributes) from spans",
+			wantHint: "Hint: attributes and logs.body are DuckDB VARIANT values, not JSON or MAP. Use otel_value_text(col['key']) or 'otel-desktop-viewer attributes keys'.",
+		},
+		{
+			name:     "map_keys on VARIANT attributes",
+			sql:      "select map_keys(attributes) from spans",
+			wantHint: "Hint: attributes and logs.body are DuckDB VARIANT values, not JSON or MAP. Use otel_value_text(col['key']) or 'otel-desktop-viewer attributes keys'.",
+		},
+		{
+			name:     "unnest on VARIANT attributes",
+			sql:      "select unnest(attributes) from spans",
+			wantHint: "Hint: attributes and logs.body are DuckDB VARIANT values, not JSON or MAP. Use otel_value_text(col['key']) or 'otel-desktop-viewer attributes keys'.",
+		},
+		{
+			name:     "parent_span_id_wire scalar function",
+			sql:      "select parent_span_id_wire(parent_span_id) from spans",
+			wantHint: "Hint: use span_id_wire(parent_span_id) for 16-hex span IDs.",
+		},
+		{
+			name:     "date_bin scalar function",
+			sql:      "select date_bin(interval '5 minutes', now(), now())",
+			wantHint: "Hint: DuckDB uses time_bucket(interval '5 minutes', ts) instead of date_bin.",
+		},
+		{
+			name:     "otel_value_int scalar function",
+			sql:      "select otel_value_int(attributes['http.method']) from spans",
+			wantHint: "Hint: use try_cast(otel_value_text(col) as bigint) instead of otel_value_int.",
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			out, errOut, err := execCLI(t, cliOptions{}, "query", tc.sql, "--endpoint", endpoint)
@@ -364,6 +461,20 @@ func TestQueryErrorHintsAndTruncationThroughProductionServer(t *testing.T) {
 			assert.Empty(t, errOut)
 			assert.Contains(t, err.Error(), tc.wantHint)
 			assert.NotContains(t, err.Error(), "Usage:")
+		})
+	}
+
+	for _, tc := range []struct {
+		name string
+		sql  string
+	}{
+		{name: "GROUP BY binder error", sql: "select service_name, name, count(*) from spans group by service_name"},
+		{name: "window function binder error", sql: "select name from spans where row_number() over () = 1"},
+	} {
+		t.Run(tc.name+" omits describe hint", func(t *testing.T) {
+			_, _, err := execCLI(t, cliOptions{}, "query", tc.sql, "--endpoint", endpoint)
+			require.Error(t, err)
+			assert.NotContains(t, err.Error(), "describe <table>")
 		})
 	}
 

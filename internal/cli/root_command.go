@@ -208,7 +208,72 @@ func newRootCommandWithDefaults(
 			command.Hidden = true
 		}
 	}
+	setFlagErrorHints(root)
 	return root
+}
+
+func setFlagErrorHints(cmd *cobra.Command) {
+	cmd.SetFlagErrorFunc(func(target *cobra.Command, err error) error {
+		if err == nil {
+			return nil
+		}
+		if hint := unknownFlagHint(target.Name(), err.Error()); hint != "" {
+			return fmt.Errorf("%w\n%s", err, hint)
+		}
+		return err
+	})
+	for _, child := range cmd.Commands() {
+		setFlagErrorHints(child)
+	}
+}
+
+func parseUnknownFlagName(errMsg string) string {
+	const prefix = "unknown flag: --"
+	_, rest, ok := strings.Cut(errMsg, prefix)
+	if !ok {
+		return ""
+	}
+	fields := strings.Fields(rest)
+	if len(fields) == 0 {
+		return ""
+	}
+	return fields[0]
+}
+
+func unknownFlagHint(cmdName, errMsg string) string {
+	flag := parseUnknownFlagName(errMsg)
+	if flag == "" {
+		return ""
+	}
+	switch cmdName {
+	case "logs":
+		switch flag {
+		case "trace", "trace-id":
+			return "Hint: use 'otel-desktop-viewer trace <traceId>' to inspect trace-linked logs, or filter trace_id with 'otel-desktop-viewer query'."
+		case "search":
+			return "Hint: use --body <text> to filter log bodies."
+		}
+	case "span":
+		switch flag {
+		case "trace", "trace-id":
+			return "Hint: pass the trace ID first as 'otel-desktop-viewer span <traceId> <spanId>' or inspect the whole trace with 'otel-desktop-viewer trace <traceId>'."
+		}
+	case "traces":
+		if flag == "status" {
+			return "Hint: use --status-code <Unset|Ok|Error> to filter traces by span status."
+		}
+	case "trace":
+		switch flag {
+		case "anchor", "all-time", "since", "start", "end":
+			return "Hint: 'otel-desktop-viewer trace <traceId>' inspects the entire trace without time flags."
+		}
+	case "query":
+		switch flag {
+		case "anchor", "all-time", "since", "start", "end":
+			return "Hint: 'otel-desktop-viewer query' does not accept time flags. Apply timestamp bounds in SQL using epoch_ns(timestamptz '...')::ubigint."
+		}
+	}
+	return ""
 }
 
 func flagOverrides(cmd *cobra.Command, options collector.ConfigOptions, openBrowser bool) settings.Overrides {
@@ -291,6 +356,9 @@ func viewerEndpointURL(host string, port int) string {
 // http://localhost:8000 when settings.json is absent or unreadable.
 func resolveCommandEndpoint(cmd *cobra.Command, endpoint string) string {
 	if cmd != nil && cmd.Flags().Changed("endpoint") {
+		if value, err := cmd.Flags().GetString("endpoint"); err == nil {
+			return value
+		}
 		return endpoint
 	}
 	var path string
@@ -345,8 +413,8 @@ COMMANDS
 	writeRootCommandsHelpTo(cmd, writer)
 	_, _ = fmt.Fprintf(writer, `
 WORKFLOW
-  Start with stats and services to inspect stored counts, service names, and timestamps.
-  Prefer metrics and metric --view for rates or quantiles (and traces or logs for records) before raw query SQL.
+  Start with stats, then services --all-time (or --anchor latest) to inspect stored counts, service names, and timestamps.
+  Prefer metrics and metric --view for rates or quantiles (and traces or logs with --where for records) before raw query SQL.
 
 VIEWER FLAGS
       --host string                         Address used by viewer/OTLP receivers (default "localhost")
@@ -415,7 +483,11 @@ func writeCommandHelpTo(cmd *cobra.Command, writer io.Writer) {
 		_, _ = fmt.Fprintf(writer, "\nEXAMPLES\n%s\n", cmd.Example)
 	}
 	if cmd.HasAvailableLocalFlags() {
-		_, _ = fmt.Fprintf(writer, "\nFLAGS\n%s", cmd.LocalNonPersistentFlags().FlagUsages())
+		localFlags := cmd.LocalNonPersistentFlags()
+		if cmd.HasAvailablePersistentFlags() {
+			localFlags = cmd.LocalFlags()
+		}
+		_, _ = fmt.Fprintf(writer, "\nFLAGS\n%s", localFlags.FlagUsages())
 	}
 	if cmd.HasAvailableInheritedFlags() {
 		_, _ = fmt.Fprintf(writer, "\nGLOBAL FLAGS\n%s", cmd.InheritedFlags().FlagUsages())

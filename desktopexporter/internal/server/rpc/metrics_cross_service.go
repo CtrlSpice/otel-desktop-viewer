@@ -1,6 +1,7 @@
 package rpc
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"encoding/json"
@@ -58,12 +59,76 @@ type crossServiceMetricDetail struct {
 	} `json:"series"`
 }
 
+type crossServiceRawHistogramBucket struct {
+	Timestamp   string         `json:"timestamp"`
+	BucketStart string         `json:"bucketStart"`
+	Count       int64          `json:"count"`
+	Sum         any            `json:"sum"`
+	Min         any            `json:"min"`
+	Max         any            `json:"max"`
+	Quantiles   map[string]any `json:"quantiles"`
+}
+
 type crossServiceAggregateViewRaw struct {
-	Aggregate       []crossServiceHistogramBucket `json:"aggregate"`
+	Aggregate       []crossServiceRawHistogramBucket `json:"aggregate"`
 	ScalarAggregate struct {
 		Selected []crossServiceScalarBucket `json:"selected"`
 		All      []crossServiceScalarBucket `json:"all"`
 	} `json:"scalarAggregate"`
+}
+
+func decodeCrossServiceAggregateView(raw json.RawMessage) (crossServiceAggregateViewRaw, []crossServiceHistogramBucket, error) {
+	var parsed crossServiceAggregateViewRaw
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	if err := dec.Decode(&parsed); err != nil {
+		return crossServiceAggregateViewRaw{}, nil, err
+	}
+	histBuckets := make([]crossServiceHistogramBucket, 0, len(parsed.Aggregate))
+	for _, b := range parsed.Aggregate {
+		bucketStart := b.BucketStart
+		if bucketStart == "" {
+			bucketStart = b.Timestamp
+		}
+		hb := crossServiceHistogramBucket{
+			BucketStart: bucketStart,
+			Count:       b.Count,
+		}
+		if v, ok := parseCrossServiceFloat(b.Sum); ok {
+			hb.Sum = ptrFloat(v)
+		}
+		if v, ok := parseCrossServiceFloat(b.Min); ok {
+			hb.Min = ptrFloat(v)
+		}
+		if v, ok := parseCrossServiceFloat(b.Max); ok {
+			hb.Max = ptrFloat(v)
+		}
+		if len(b.Quantiles) > 0 {
+			quantiles := make(map[string]float64, len(b.Quantiles))
+			for k, rawQ := range b.Quantiles {
+				if v, ok := parseCrossServiceFloat(rawQ); ok {
+					quantiles[k] = v
+				}
+			}
+			if len(quantiles) > 0 {
+				hb.Quantiles = quantiles
+			}
+		}
+		histBuckets = append(histBuckets, hb)
+	}
+	return parsed, histBuckets, nil
+}
+
+func parseCrossServiceFloat(raw any) (float64, bool) {
+	switch v := raw.(type) {
+	case float64:
+		return v, !math.IsNaN(v) && !math.IsInf(v, 0)
+	case json.Number:
+		f, err := v.Float64()
+		return f, err == nil && !math.IsNaN(f) && !math.IsInf(f, 0)
+	default:
+		return 0, false
+	}
 }
 
 type crossServiceScalarBucket struct {
@@ -473,12 +538,12 @@ func computeCrossServiceMetricAggregate(
 			if err != nil {
 				return nil, err
 			}
-			var agg crossServiceAggregateViewRaw
-			if err := json.Unmarshal(aggRaw, &agg); err != nil {
+			agg, histBuckets, err := decodeCrossServiceAggregateView(aggRaw)
+			if err != nil {
 				return nil, err
 			}
 			if isHist {
-				histSets = append(histSets, agg.Aggregate)
+				histSets = append(histSets, histBuckets)
 			} else {
 				buckets := agg.ScalarAggregate.Selected
 				if len(buckets) == 0 {

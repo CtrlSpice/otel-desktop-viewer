@@ -131,7 +131,7 @@ func newServiceConnectionsCommand(client *http.Client, now func() time.Time) *co
 			return nil
 		},
 	}
-	addTelemetryWindowFlags(cmd, &options, &jsonOutput)
+	addTelemetryWindowFlagsWithoutEndpoint(cmd, &options, &jsonOutput)
 	cmd.Flags().Uint64Var(&offset, "offset", 0, "Number of matching connections to skip")
 	cmd.Flags().Lookup("limit").Usage = "Maximum connections to return (1–500)"
 	return cmd

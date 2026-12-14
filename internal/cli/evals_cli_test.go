@@ -226,13 +226,12 @@ func TestEvalsAndEvalCLIValidationErrors(t *testing.T) {
 	client := offlineHTTPClient(t)
 
 	cases := [][]string{
-		{"evals", "--since", "5m", "--start", "2026-10-02T08:00:00Z"},
+		{"evals", "--since", "5m", "--start", "2026-10-02T08:00:00Z", "--end", "2026-10-02T09:00:00Z"},
 		{"evals", "--limit", "0"},
 		{"evals", "--query", "{invalid"},
 		{"evals", "--sort", "passRate:sideways"},
 		{"evals", "--anchor", "bogus", "--since", "1h"},
-		{"evals", "--anchor", "latest"},
-		{"evals", "--anchor", "now"},
+		{"evals", "--anchor", "latest-0s"},
 		{"evals", "--all-time", "--since", "1h"},
 		{"evals", "--all-time", "--anchor", "latest"},
 		{"evals", "--all-time", "--start", "2026-10-02T08:00:00Z"},
@@ -648,8 +647,8 @@ func TestEvalsErrorsCLIValidationAndEmptyHint(t *testing.T) {
 		{"evals", "errors", validRun, "--end", "2026-10-02T09:00:00Z"},
 		{"evals", "errors", validRun, "--all-time"},
 		{"evals", "errors", validRun, "--anchor", "latest"},
-		{"evals", "errors", "--since", "5m", "--start", "2026-10-02T08:00:00Z"},
-		{"evals", "errors", "--anchor", "latest"},
+		{"evals", "errors", "--since", "5m", "--start", "2026-10-02T08:00:00Z", "--end", "2026-10-02T09:00:00Z"},
+		{"evals", "errors", "--anchor", "latest-0s"},
 	}
 	tooMany := append([]string{"evals", "errors"}, strings.Split(strings.TrimSpace(strings.Repeat(validRun+" ", 65)), " ")...)
 	badCases = append(badCases, tooMany)
@@ -885,5 +884,105 @@ func TestEvalsHelpFormattingAndImportParity(t *testing.T) {
 	require.NoError(t, err)
 	for _, want := range []string{"import <path> [path...]", "OTLP", "Parquet", "Promptfoo", "Inspect", "Harbor"} {
 		assert.Contains(t, importHelp, want)
+	}
+}
+
+func TestEvalsUnifiedWindowsAndPersistentEndpoint(t *testing.T) {
+	t.Parallel()
+	now := time.Date(2026, 10, 2, 12, 0, 0, 0, time.UTC)
+	const evalLastNs = uint64(1_790_942_400_000_000_000) // 2026-10-02T12:00:00Z
+	statsJSON := `{"storage":{"sizeBytes":0,"maxSizeBytes":0},"traces":{"traceCount":0,"spanCount":0,"serviceCount":0,"errorCount":0,"lastReceived":null},"logs":{"logCount":0,"errorCount":0,"lastReceived":null},"metrics":{"metricCount":0,"dataPointCount":0,"lastReceived":null},"evals":{"runCount":1,"lastReceived":"` + strconv.FormatUint(evalLastNs, 10) + `"},"rejections":[]}`
+
+	var seen []rpcRequestEnvelope
+	var seenHost []string
+	viewer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seenHost = append(seenHost, r.Host)
+		var req rpcRequestEnvelope
+		require.NoError(t, json.NewDecoder(r.Body).Decode(&req))
+		seen = append(seen, req)
+		switch req.Method {
+		case "getStats":
+			_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":1,"result":` + statsJSON + `}`))
+		case "getEvalStepErrorFacets":
+			_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":1,"result":{"totalFailingSteps":0,"totalAffectedCases":0,"toolFacets":[],"errorPatterns":[],"matches":[]}}`))
+		case "getEvalDatasetOverview":
+			_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":1,"result":{"summary":{"runCount":0,"modelCount":0,"distinctCaseCount":0,"totalResultCount":0,"partialRepeatRunCount":0,"ungradedResultCount":0,"errorResultCount":0,"storedCostRunCount":0,"computedCostRunCount":0,"storedDurationRunCount":0,"computedDurationRunCount":0,"meanPassAt1":null,"meanPassPowK":null,"meanPassAtK":null,"medianRunCost":null,"costCurrency":null,"medianRunDuration":null},"cases":[]}}`))
+		case "listEvalTags":
+			_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":1,"result":{"tags":[]}}`))
+		case "addEvalTag":
+			_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":1,"result":{"scopeKind":"experiment","evaluation":"","scopeKey":"018f0000-0000-7000-8000-000000000001","tags":["flaky"],"tag":"flaky","updatedAt":"1"}}`))
+		case "setEvalNote":
+			_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":1,"result":{"scopeKind":"experiment","evaluation":"","scopeKey":"018f0000-0000-7000-8000-000000000001","note":"ok","updatedAt":"1"}}`))
+		default:
+			_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":1,"result":[]}`))
+		}
+	}))
+	defer viewer.Close()
+
+	// Bare --anchor latest defaults --since to 1h on evals and evals errors.
+	_, _, err := execCLI(t, cliOptions{client: viewer.Client(), now: fixedClock(now)}, "evals", "--endpoint", viewer.URL, "--anchor", "latest", "--json")
+	require.NoError(t, err)
+	require.Len(t, seen, 2)
+	p := seen[1].Params.(map[string]any)
+	assert.Equal(t, strconv.FormatUint(evalLastNs-uint64(time.Hour), 10), p["startTime"])
+	assert.Equal(t, strconv.FormatUint(evalLastNs, 10), p["endTime"])
+
+	// --anchor latest-1h --since 15m shifts window cleanly.
+	seen = nil
+	_, _, err = execCLI(t, cliOptions{client: viewer.Client(), now: fixedClock(now)}, "evals", "--endpoint", viewer.URL, "--anchor", "latest-1h", "--since", "15m", "--json")
+	require.NoError(t, err)
+	require.Len(t, seen, 2)
+	p = seen[1].Params.(map[string]any)
+	assert.Equal(t, strconv.FormatUint(evalLastNs-uint64(75*time.Minute), 10), p["startTime"])
+	assert.Equal(t, strconv.FormatUint(evalLastNs-uint64(time.Hour), 10), p["endTime"])
+
+	// --end with --since and --start with --since.
+	endTarget := time.Date(2026, 10, 2, 9, 0, 0, 0, time.UTC)
+	seen = nil
+	_, _, err = execCLI(t, cliOptions{client: viewer.Client(), now: fixedClock(now)}, "evals", "--endpoint", viewer.URL, "--end", endTarget.Format(time.RFC3339), "--since", "5m", "--json")
+	require.NoError(t, err)
+	p = seen[0].Params.(map[string]any)
+	assert.Equal(t, strconv.FormatInt(endTarget.Add(-5*time.Minute).UnixNano(), 10), p["startTime"])
+	assert.Equal(t, strconv.FormatInt(endTarget.UnixNano(), 10), p["endTime"])
+
+	startTarget := time.Date(2026, 10, 2, 8, 0, 0, 0, time.UTC)
+	seen = nil
+	_, _, err = execCLI(t, cliOptions{client: viewer.Client(), now: fixedClock(now)}, "evals", "--endpoint", viewer.URL, "--start", startTarget.Format(time.RFC3339), "--since", "5m", "--json")
+	require.NoError(t, err)
+	p = seen[0].Params.(map[string]any)
+	assert.Equal(t, strconv.FormatInt(startTarget.UnixNano(), 10), p["startTime"])
+	assert.Equal(t, strconv.FormatInt(startTarget.Add(5*time.Minute).UnixNano(), 10), p["endTime"])
+
+	// Persistent --endpoint before and after every evals subcommand.
+	runID := "018f0000-0000-7000-8000-000000000001"
+	subCalls := [][]string{
+		{"evals", "--endpoint", viewer.URL, "overview", "--json"},
+		{"evals", "overview", "--endpoint", viewer.URL, "--json"},
+		{"evals", "--endpoint", viewer.URL, "errors", "--json"},
+		{"evals", "errors", "--endpoint", viewer.URL, "--json"},
+		{"evals", "--endpoint", viewer.URL, "tags", "--json"},
+		{"evals", "tags", "--endpoint", viewer.URL, "--json"},
+		{"evals", "--endpoint", viewer.URL, "tag", "add", "flaky", "--run", runID, "--json"},
+		{"evals", "tag", "--endpoint", viewer.URL, "add", "flaky", "--run", runID, "--json"},
+		{"evals", "tag", "add", "flaky", "--run", runID, "--endpoint", viewer.URL, "--json"},
+		{"evals", "--endpoint", viewer.URL, "note", "ok", "--run", runID, "--json"},
+		{"evals", "note", "ok", "--run", runID, "--endpoint", viewer.URL, "--json"},
+	}
+	wantHost := strings.TrimPrefix(viewer.URL, "http://")
+	for _, args := range subCalls {
+		seenHost = nil
+		_, _, err := execCLI(t, cliOptions{client: viewer.Client(), now: fixedClock(now)}, args...)
+		require.NoError(t, err, "args=%v", args)
+		require.NotEmpty(t, seenHost)
+		assert.Equal(t, wantHost, seenHost[0], "args=%v", args)
+	}
+
+	for _, path := range [][]string{
+		{"evals"}, {"evals", "overview"}, {"evals", "errors"},
+		{"evals", "tags"}, {"evals", "tag"}, {"evals", "tag", "add"}, {"evals", "note"},
+	} {
+		helpOut, _, err := execCLI(t, cliOptions{client: offlineHTTPClient(t), mergeErr: true}, append(append([]string(nil), path...), "--help")...)
+		require.NoError(t, err)
+		assert.Equal(t, 1, strings.Count(helpOut, "--endpoint"), "expected single --endpoint line in:\n%s", helpOut)
 	}
 }

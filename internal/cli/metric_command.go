@@ -132,11 +132,12 @@ func parseMetricQuantiles(raw string) ([]float64, error) {
 }
 
 func newMetricCommand(client *http.Client, now func() time.Time) *cobra.Command {
-	var endpoint, seriesRef, service, start, end, anchor, quantilesRaw, byRaw string
+	options := telemetrySearchOptions{Limit: telemetryDefaultLimit}
+	var seriesRef, quantilesRaw, byRaw string
 	var whereRaw []string
-	var view, aggregate, allTime, jsonOutput bool
+	var view, aggregate, jsonOutput bool
 	var buckets int64
-	var since, step time.Duration
+	var step time.Duration
 	cmd := &cobra.Command{
 		Use:   "metric <metric-ref-or-name>",
 		Short: "📈 Inspect one Metric, its series datapoints, or computed views",
@@ -155,24 +156,14 @@ func newMetricCommand(client *http.Client, now func() time.Time) *cobra.Command 
 			if rawTarget == "" {
 				return fmt.Errorf("metric reference or name cannot be empty")
 			}
-			if cmd.Flags().Changed("service") && strings.TrimSpace(service) == "" {
+			if cmd.Flags().Changed("service") && strings.TrimSpace(options.Service) == "" {
 				return fmt.Errorf("--service cannot be empty. Try: otel-desktop-viewer metric http.server.duration --service checkout --view")
 			}
-			anchorChanged := cmd.Flags().Changed("anchor")
-			sinceChanged := cmd.Flags().Changed("since")
+			windowFlags := telemetryWindowFlagsFromCommand(cmd, true)
+			if _, err := validateTelemetryWindowOptions(options, windowFlags); err != nil {
+				return err
+			}
 			stepChanged := cmd.Flags().Changed("step")
-			if allTime && (cmd.Flags().Changed("start") || cmd.Flags().Changed("end") || sinceChanged || anchorChanged) {
-				return fmt.Errorf("--all-time cannot be combined with --start, --end, --since, or --anchor. Try: otel-desktop-viewer metric %s --all-time", rawTarget)
-			}
-			if (sinceChanged || anchorChanged) && (cmd.Flags().Changed("start") || cmd.Flags().Changed("end")) {
-				return fmt.Errorf("--since and --anchor cannot be combined with --start or --end")
-			}
-			if anchorChanged && anchor != "now" && anchor != "latest" {
-				return fmt.Errorf("--anchor must be now or latest (got %q)", anchor)
-			}
-			if sinceChanged && since <= 0 {
-				return fmt.Errorf("--since must be a positive duration (e.g. --since 15m)")
-			}
 			if stepChanged && step <= 0 {
 				return fmt.Errorf("--step must be a positive duration (e.g. --step 1m)")
 			}
@@ -204,7 +195,7 @@ func newMetricCommand(client *http.Client, now func() time.Time) *cobra.Command 
 				return fmt.Errorf("--by cannot be combined with --series. Try: otel-desktop-viewer metric %s --by key --view", rawTarget)
 			}
 
-			hasTimeBound := cmd.Flags().Changed("start") || cmd.Flags().Changed("end") || allTime || sinceChanged || anchorChanged
+			hasTimeBound := windowFlags.StartChanged || windowFlags.EndChanged || options.AllTime || windowFlags.SinceChanged || windowFlags.AnchorChanged
 			hasViewOpt := cmd.Flags().Changed("quantiles") || cmd.Flags().Changed("buckets") || stepChanged || len(whereConditions) > 0 || len(groupByKeys) > 0
 			if !view && !aggregate && (hasViewOpt || (hasTimeBound && seriesRef == "")) {
 				view = true
@@ -229,62 +220,20 @@ func newMetricCommand(client *http.Client, now func() time.Time) *cobra.Command 
 				}
 			}
 
-			bounds := map[string]*uint64{"start": nil, "end": nil}
-			for _, bound := range []struct{ flag, value string }{{"start", start}, {"end", end}} {
-				if cmd.Flags().Changed(bound.flag) {
-					value, err := parseTelemetryTime(bound.value, "--"+bound.flag)
-					if err != nil {
-						return err
-					}
-					bounds[bound.flag] = value
-				}
-			}
-			if bounds["start"] != nil && bounds["end"] != nil && *bounds["start"] > *bounds["end"] {
-				return fmt.Errorf("--start must not be after --end. Try: otel-desktop-viewer metric %s --start 2026-10-02T08:00:00Z --end 2026-10-02T09:00:00Z", rawTarget)
-			}
-
-			resolvedEndpoint := resolveCommandEndpoint(cmd, endpoint)
-			if sinceChanged || anchorChanged {
-				effSince := since
-				if !sinceChanged {
-					effSince = time.Hour
-				}
-				effAnchor := anchor
-				if effAnchor == "" {
-					effAnchor = "now"
-				}
-				window, err := resolveTelemetryWindowForCommand(cmd.Context(), client, resolvedEndpoint, telemetrySearchOptions{
-					Endpoint: resolvedEndpoint,
-					Since:    effSince,
-					Anchor:   effAnchor,
-					Limit:    25,
-				}, telemetryWindowFlags{
-					SinceChanged:  true,
-					AnchorChanged: anchorChanged,
-				}, now(), latestScopeMetrics)
-				if err != nil {
-					return err
-				}
-				if window.Query.StartTime != nil {
-					v, err := strconv.ParseUint(*window.Query.StartTime, 10, 64)
-					if err != nil {
-						return err
-					}
-					bounds["start"] = &v
-				}
-				if window.Query.EndTime != nil {
-					v, err := strconv.ParseUint(*window.Query.EndTime, 10, 64)
-					if err != nil {
-						return err
-					}
-					bounds["end"] = &v
-				}
+			resolvedEndpoint := resolveCommandEndpoint(cmd, options.Endpoint)
+			trimmedService := strings.TrimSpace(options.Service)
+			windowOpts := options
+			windowOpts.Endpoint = resolvedEndpoint
+			windowOpts.Service = trimmedService
+			window, err := resolveTelemetryWindowForCommand(cmd.Context(), client, resolvedEndpoint, windowOpts, windowFlags, now(), latestScopeMetrics)
+			if err != nil {
+				return err
 			}
 			if stepChanged {
-				if bounds["start"] == nil || bounds["end"] == nil {
-					return fmt.Errorf("--step requires a bounded window (--since/--anchor or --start and --end)")
+				if options.AllTime || window.Query.StartTime == nil || window.Query.EndTime == nil {
+					return fmt.Errorf("--step requires a bounded window (--anchor, --since with --start/--end, or --start and --end)")
 				}
-				spanNs := *bounds["end"] - *bounds["start"]
+				spanNs := window.EndNs - window.StartNs
 				stepNs := uint64(step.Nanoseconds())
 				computed := int64(1)
 				if spanNs > 0 {
@@ -300,7 +249,7 @@ func newMetricCommand(client *http.Client, now func() time.Time) *cobra.Command 
 			}
 
 			var ref string
-			trimmedService := strings.TrimSpace(service)
+			hasFilter := trimmedService != "" || len(whereConditions) > 0 || normalizedSeries != ""
 			if viewMode && trimmedService == "" && seriesRef == "" {
 				if parsedRef, refErr := normalizeDetailRef(rawTarget, "metric"); refErr == nil {
 					ref = parsedRef
@@ -314,7 +263,7 @@ func newMetricCommand(client *http.Client, now func() time.Time) *cobra.Command 
 					}
 					distinctServices := countDistinctMetricServices(rows)
 					if distinctServices > 1 || hasServiceGroupByKey(groupByKeys) {
-						return runCrossServiceMetricAggregate(cmd, client, resolvedEndpoint, rawTarget, whereConditions, groupByKeys, bounds, allTime, buckets, quantiles, jsonOutput)
+						return runCrossServiceMetricAggregate(cmd, client, resolvedEndpoint, rawTarget, whereConditions, groupByKeys, buckets, quantiles, jsonOutput, windowOpts, window, hasFilter)
 					}
 					if len(rows) == 1 {
 						refIdx := slices.Index(metricSummaryFields, "metricRef")
@@ -324,11 +273,11 @@ func newMetricCommand(client *http.Client, now func() time.Time) *cobra.Command 
 							return err
 						}
 					} else {
-						return formatAmbiguousMetricsError(rawTarget, rows, truncated)
+						return formatAmbiguousMetricsError(rawTarget, rows, truncated, false)
 					}
 				}
 			} else {
-				ref, err = resolveMetricRef(cmd, client, resolvedEndpoint, rawTarget, trimmedService)
+				ref, err = resolveMetricRef(cmd, client, resolvedEndpoint, rawTarget, trimmedService, !viewMode && trimmedService == "" && seriesRef == "")
 				if err != nil {
 					return err
 				}
@@ -354,7 +303,7 @@ func newMetricCommand(client *http.Client, now func() time.Time) *cobra.Command 
 					if err != nil {
 						return err
 					}
-					return runMetricGroupedAggregate(cmd, client, resolvedEndpoint, catalog, groupByKeys, groups, bounds, allTime, buckets, quantiles, jsonOutput)
+					return runMetricGroupedAggregate(cmd, client, resolvedEndpoint, catalog, groupByKeys, groups, buckets, quantiles, jsonOutput, windowOpts, window, hasFilter)
 				}
 				matchedSeriesRefs = make([]string, len(selectedSeries))
 				for i, entry := range selectedSeries {
@@ -365,7 +314,7 @@ func newMetricCommand(client *http.Client, now func() time.Time) *cobra.Command 
 			method := "getMetric"
 			params := map[string]any{"metricRef": ref}
 			if viewMode {
-				params = buildMetricViewParams(ref, bounds, allTime, buckets, quantiles)
+				params = buildMetricViewParams(ref, window, buckets, quantiles)
 				if aggregate {
 					method = "getMetricAggregateView"
 				} else {
@@ -382,23 +331,26 @@ func newMetricCommand(client *http.Client, now func() time.Time) *cobra.Command 
 			} else if normalizedSeries != "" {
 				method = "getMetricSeries"
 				params["seriesRef"] = normalizedSeries
-				for _, flag := range []string{"start", "end"} {
-					params[flag+"Time"] = nil
-					if !allTime && bounds[flag] != nil {
-						params[flag+"Time"] = telemetryDecimalString(*bounds[flag])
-					}
-				}
+				params["startTime"] = window.Query.StartTime
+				params["endTime"] = window.Query.EndTime
 			}
 
 			raw, err := requestViewerRPC(cmd.Context(), client, resolvedEndpoint, method, params)
 			if err != nil {
 				return err
 			}
-			if jsonOutput {
-				_, err = fmt.Fprintln(cmd.OutOrStdout(), string(raw))
-				return err
-			}
 			selectedOnly := normalizedSeries != "" || len(matchedSeriesRefs) > 0 || matchedSubset
+			if jsonOutput {
+				if _, err = fmt.Fprintln(cmd.OutOrStdout(), string(raw)); err != nil {
+					return err
+				}
+				if viewMode || normalizedSeries != "" {
+					if rowCount, ok := metricResultDatapointCount(method, raw, selectedOnly); ok {
+						maybeWriteEmptyWindowHint(cmd, client, resolvedEndpoint, windowOpts, window, rowCount, latestScopeMetrics, hasFilter)
+					}
+				}
+				return nil
+			}
 			var formatted string
 			switch method {
 			case "getMetricView":
@@ -411,25 +363,32 @@ func newMetricCommand(client *http.Client, now func() time.Time) *cobra.Command 
 			if err != nil {
 				return fmt.Errorf("decode viewer %s result: %w", method, err)
 			}
-			_, err = io.WriteString(cmd.OutOrStdout(), formatted)
-			return err
+			if _, err = io.WriteString(cmd.OutOrStdout(), formatted); err != nil {
+				return err
+			}
+			if viewMode || normalizedSeries != "" {
+				if rowCount, ok := metricResultDatapointCount(method, raw, selectedOnly); ok {
+					maybeWriteEmptyWindowHint(cmd, client, resolvedEndpoint, windowOpts, window, rowCount, latestScopeMetrics, hasFilter)
+				}
+			}
+			return nil
 		},
 	}
-	cmd.Flags().StringVar(&endpoint, "endpoint", defaultViewerEndpoint, "Viewer HTTP URL")
+	cmd.Flags().StringVar(&options.Endpoint, "endpoint", defaultViewerEndpoint, "Viewer HTTP URL")
 	cmd.Flags().StringVar(&seriesRef, "series", "", "Series reference from the Metric catalogue")
-	cmd.Flags().StringVar(&service, "service", "", "Only match this service when resolving a metric name")
+	cmd.Flags().StringVar(&options.Service, "service", "", "Only match this service when resolving a metric name")
 	cmd.Flags().StringArrayVar(&whereRaw, "where", nil, "Filter series by attribute key=value (repeatable)")
 	cmd.Flags().StringVar(&byRaw, "by", "", "Group aggregate view by comma-separated attribute keys")
-	cmd.Flags().BoolVar(&allTime, "all-time", false, "Inspect all stored time")
+	cmd.Flags().BoolVar(&options.AllTime, "all-time", false, "Inspect all stored time")
 	cmd.Flags().BoolVar(&view, "view", false, "Return computed series stats, rates, and buckets")
 	cmd.Flags().BoolVar(&aggregate, "aggregate", false, "Return only the cross-series aggregate view")
 	cmd.Flags().StringVar(&quantilesRaw, "quantiles", "", "Histogram quantiles between 0 and 1 (default 0.5,0.95,0.99 in view modes)")
 	cmd.Flags().Int64Var(&buckets, "buckets", 0, "Target chart bucket count (default 1 in view modes)")
-	cmd.Flags().DurationVar(&step, "step", 0, "Bucket width for time-series views (e.g. 1m, 5m); mutually exclusive with --buckets")
-	cmd.Flags().DurationVar(&since, "since", 0, "Relative lookback window (e.g. 15m, 1h)")
-	cmd.Flags().StringVar(&anchor, "anchor", "", "Time anchor for --since: now or latest")
-	cmd.Flags().StringVar(&start, "start", "", "Inclusive RFC3339 start time")
-	cmd.Flags().StringVar(&end, "end", "", "Inclusive RFC3339 end time")
+	cmd.Flags().DurationVar(&step, "step", 0, "Bucket width for time-series views (e.g. 1m, 5m), mutually exclusive with --buckets")
+	cmd.Flags().DurationVar(&options.Since, "since", 0, "Lookback window (e.g. 15m, 1h)")
+	cmd.Flags().StringVar(&options.Anchor, "anchor", telemetryDefaultAnchor, "Anchor for --since: now, latest, now-<duration>, or latest-<duration>")
+	cmd.Flags().StringVar(&options.Start, "start", "", "Inclusive RFC3339 start time")
+	cmd.Flags().StringVar(&options.End, "end", "", "Inclusive RFC3339 end time")
 	cmd.Flags().BoolVar(&jsonOutput, "json", false, "Emit JSON")
 	return cmd
 }
@@ -441,18 +400,16 @@ func effectiveMetricBuckets(buckets int64) int64 {
 	return buckets
 }
 
-func buildMetricViewParams(metricRef string, bounds map[string]*uint64, allTime bool, buckets int64, quantiles []float64) map[string]any {
-	params := map[string]any{"metricRef": metricRef}
-	for _, flag := range []string{"start", "end"} {
-		params[flag+"Time"] = nil
-		if !allTime && bounds[flag] != nil {
-			params[flag+"Time"] = telemetryDecimalString(*bounds[flag])
-		}
-	}
+func buildMetricViewParams(metricRef string, window resolvedTelemetryWindow, buckets int64, quantiles []float64) map[string]any {
 	bucketText := strconv.FormatInt(effectiveMetricBuckets(buckets), 10)
-	params["targetBuckets"] = bucketText
-	params["viewBuckets"] = bucketText
-	params["tzOffsetNs"] = "0"
+	params := map[string]any{
+		"metricRef":     metricRef,
+		"startTime":     window.Query.StartTime,
+		"endTime":       window.Query.EndTime,
+		"targetBuckets": bucketText,
+		"viewBuckets":   bucketText,
+		"tzOffsetNs":    "0",
+	}
 	if len(quantiles) > 0 {
 		params["quantiles"] = quantiles
 	}
@@ -668,15 +625,16 @@ func runMetricGroupedAggregate(
 	catalog metricCatalog,
 	groupByKeys []string,
 	groups []metricSeriesGroup,
-	bounds map[string]*uint64,
-	allTime bool,
 	buckets int64,
 	quantiles []float64,
 	jsonOutput bool,
+	windowOpts telemetrySearchOptions,
+	window resolvedTelemetryWindow,
+	hasFilter bool,
 ) error {
 	rawResults := make([]json.RawMessage, len(groups))
 	for i, group := range groups {
-		params := buildMetricViewParams(catalog.MetricRef, bounds, allTime, buckets, quantiles)
+		params := buildMetricViewParams(catalog.MetricRef, window, buckets, quantiles)
 		params["seriesRefs"] = group.SeriesRefs
 		params["selectedSeriesRefs"] = group.SeriesRefs
 		raw, err := requestViewerRPC(cmd.Context(), client, endpoint, "getMetricAggregateView", params)
@@ -691,6 +649,7 @@ func runMetricGroupedAggregate(
 			GroupBy:   groupByKeys,
 			Groups:    make([]metricAggregateGroupRaw, 0, len(groups)),
 		}
+		totalBuckets := 0
 		for i, group := range groups {
 			var envelope struct {
 				Aggregate       json.RawMessage `json:"aggregate"`
@@ -701,6 +660,9 @@ func runMetricGroupedAggregate(
 			}
 			if len(envelope.Aggregate) == 0 || len(envelope.ScalarAggregate) == 0 {
 				return fmt.Errorf("decode viewer getMetricAggregateView result: expected aggregate and scalarAggregate fields")
+			}
+			if n, ok := metricResultDatapointCount("getMetricAggregateView", rawResults[i], true); ok {
+				totalBuckets += n
 			}
 			payload.Groups = append(payload.Groups, metricAggregateGroupRaw{
 				Group:           group.Label,
@@ -713,12 +675,16 @@ func runMetricGroupedAggregate(
 		if err != nil {
 			return err
 		}
-		_, err = fmt.Fprintln(cmd.OutOrStdout(), string(encoded))
-		return err
+		if _, err = fmt.Fprintln(cmd.OutOrStdout(), string(encoded)); err != nil {
+			return err
+		}
+		maybeWriteEmptyWindowHint(cmd, client, endpoint, windowOpts, window, totalBuckets, latestScopeMetrics, hasFilter)
+		return nil
 	}
 
 	decoded := make([]metricAggregateGroupResult, 0, len(groups))
 	multiBucket := effectiveMetricBuckets(buckets) > 1
+	totalBuckets := 0
 	for i, group := range groups {
 		var doc map[string]any
 		if err := decodeExactJSON(rawResults[i], &doc); err != nil {
@@ -742,6 +708,7 @@ func runMetricGroupedAggregate(
 		if len(aggBuckets) > 1 || len(scalarBuckets) > 1 {
 			multiBucket = true
 		}
+		totalBuckets += len(aggBuckets) + len(scalarBuckets)
 		decoded = append(decoded, metricAggregateGroupResult{
 			Group:           group,
 			Aggregate:       aggBuckets,
@@ -749,8 +716,11 @@ func runMetricGroupedAggregate(
 		})
 	}
 	formatted := formatGroupedMetricAggregate(catalog.MetricType, groupByKeys, quantiles, multiBucket, decoded)
-	_, err := io.WriteString(cmd.OutOrStdout(), formatted)
-	return err
+	if _, err := io.WriteString(cmd.OutOrStdout(), formatted); err != nil {
+		return err
+	}
+	maybeWriteEmptyWindowHint(cmd, client, endpoint, windowOpts, window, totalBuckets, latestScopeMetrics, hasFilter)
+	return nil
 }
 
 func formatGroupedMetricAggregate(metricType string, groupByKeys []string, quantiles []float64, multiBucket bool, groups []metricAggregateGroupResult) string {
@@ -867,7 +837,7 @@ func hasServiceGroupByKey(keys []string) bool {
 	return false
 }
 
-func formatAmbiguousMetricsError(rawTarget string, rows [][]any, truncated bool) error {
+func formatAmbiguousMetricsError(rawTarget string, rows [][]any, truncated, allowViewHint bool) error {
 	refIdx := slices.Index(metricSummaryFields, "metricRef")
 	serviceIdx := slices.Index(metricSummaryFields, "serviceName")
 	choices := make([]string, 0, len(rows))
@@ -884,10 +854,13 @@ func formatAmbiguousMetricsError(rawTarget string, rows [][]any, truncated bool)
 	if truncated {
 		suffix = ", ..."
 	}
+	if allowViewHint && countDistinctMetricServices(rows) > 1 {
+		return fmt.Errorf("metric %q matches multiple metrics (%s%s). Pass --view to aggregate across services, --service <name>, or a specific metricRef", rawTarget, strings.Join(choices, ", "), suffix)
+	}
 	return fmt.Errorf("metric %q matches multiple metrics (%s%s). Pass --service <name> or a specific metricRef", rawTarget, strings.Join(choices, ", "), suffix)
 }
 
-func resolveMetricRef(ctxCmd *cobra.Command, client *http.Client, endpoint, rawTarget, service string) (string, error) {
+func resolveMetricRef(ctxCmd *cobra.Command, client *http.Client, endpoint, rawTarget, service string, allowViewHint bool) (string, error) {
 	if ref, err := normalizeDetailRef(rawTarget, "metric"); err == nil {
 		return ref, nil
 	}
@@ -906,7 +879,7 @@ func resolveMetricRef(ctxCmd *cobra.Command, client *http.Client, endpoint, rawT
 		ref, _ := rows[0][refIdx].(string)
 		return normalizeDetailRef(ref, "metric")
 	default:
-		return "", formatAmbiguousMetricsError(rawTarget, rows, truncated)
+		return "", formatAmbiguousMetricsError(rawTarget, rows, truncated, allowViewHint)
 	}
 }
 
@@ -1133,12 +1106,86 @@ func parseAnyFloat(v any) (float64, bool) {
 			return 0, false
 		}
 		return n, true
+	case int64:
+		return float64(n), true
+	case int:
+		return float64(n), true
 	case json.Number:
 		f, err := n.Float64()
 		if err != nil || math.IsNaN(f) || math.IsInf(f, 0) {
 			return 0, false
 		}
 		return f, true
+	case string:
+		f, err := strconv.ParseFloat(n, 64)
+		if err != nil || math.IsNaN(f) || math.IsInf(f, 0) {
+			return 0, false
+		}
+		return f, true
+	default:
+		return 0, false
+	}
+}
+
+func sortedQuantileKeys(m map[string]any) []string {
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	slices.SortFunc(keys, func(a, b string) int {
+		fa, errA := strconv.ParseFloat(a, 64)
+		fb, errB := strconv.ParseFloat(b, 64)
+		if errA == nil && errB == nil {
+			if fa < fb {
+				return -1
+			}
+			if fa > fb {
+				return 1
+			}
+		}
+		return strings.Compare(a, b)
+	})
+	return keys
+}
+
+func metricResultDatapointCount(method string, raw json.RawMessage, selectedOnly bool) (int, bool) {
+	var doc map[string]any
+	if err := decodeExactJSON(raw, &doc); err != nil {
+		return 0, false
+	}
+	switch method {
+	case "getMetricView":
+		if v, ok := parseAnyFloat(doc["datapointCount"]); ok {
+			return int(v), true
+		}
+		if ts, ok := doc["timeseries"].([]any); ok {
+			return len(ts), true
+		}
+		return 0, false
+	case "getMetricAggregateView":
+		if agg, ok := doc["aggregate"].([]any); ok && len(agg) > 0 {
+			return len(agg), true
+		}
+		if scalarAgg, ok := doc["scalarAggregate"].(map[string]any); ok {
+			poolKey := "all"
+			if selectedOnly {
+				poolKey = "selected"
+			}
+			if buckets, ok := scalarAgg[poolKey].([]any); ok {
+				return len(buckets), true
+			}
+		}
+		return 0, true
+	case "getMetricSeries":
+		if dps, ok := doc["datapoints"].([]any); ok {
+			return len(dps), true
+		}
+		return 0, false
+	case "getCrossServiceMetricAggregate":
+		if totals, ok := doc["totals"].([]any); ok {
+			return len(totals), true
+		}
+		return 0, false
 	default:
 		return 0, false
 	}
@@ -1196,9 +1243,13 @@ func formatScalarBucketPeaks(buckets []any) string {
 }
 
 func formatHistogramBucketPeaks(buckets []any) string {
-	var set bool
-	var maxCount float64
-	var maxBucket string
+	type peak struct {
+		set    bool
+		val    float64
+		bucket string
+	}
+	var countPeak peak
+	quantilePeaks := make(map[string]peak)
 	for _, item := range buckets {
 		entry, ok := item.(map[string]any)
 		if !ok {
@@ -1206,15 +1257,39 @@ func formatHistogramBucketPeaks(buckets []any) string {
 		}
 		b, _ := entry["timestamp"].(string)
 		if v, ok := parseAnyFloat(entry["count"]); ok {
-			if !set || v > maxCount {
-				set, maxCount, maxBucket = true, v, b
+			if !countPeak.set || v > countPeak.val {
+				countPeak = peak{true, v, b}
+			}
+		}
+		if qMap, ok := entry["quantiles"].(map[string]any); ok {
+			for k, rawVal := range qMap {
+				if v, ok := parseAnyFloat(rawVal); ok {
+					cur := quantilePeaks[k]
+					if !cur.set || v > cur.val {
+						quantilePeaks[k] = peak{true, v, b}
+					}
+				}
 			}
 		}
 	}
-	if !set {
+	rows := make([][]any, 0, 1+len(quantilePeaks))
+	if countPeak.set {
+		rows = append(rows, []any{"maxCount", countPeak.val, countPeak.bucket})
+	}
+	if len(quantilePeaks) > 0 {
+		qAny := make(map[string]any, len(quantilePeaks))
+		for k := range quantilePeaks {
+			qAny[k] = nil
+		}
+		for _, k := range sortedQuantileKeys(qAny) {
+			p := quantilePeaks[k]
+			rows = append(rows, []any{"maxQ" + k, p.val, p.bucket})
+		}
+	}
+	if len(rows) == 0 {
 		return ""
 	}
-	return "\nPEAKS\n" + detailTable([]string{"metric", "value", "bucketStart"}, [][]any{{"maxCount", maxCount, maxBucket}})
+	return "\nPEAKS\n" + detailTable([]string{"metric", "value", "bucketStart"}, rows)
 }
 
 func runCrossServiceMetricAggregate(
@@ -1224,26 +1299,19 @@ func runCrossServiceMetricAggregate(
 	name string,
 	whereConditions []metricWhereCondition,
 	groupByKeys []string,
-	bounds map[string]*uint64,
-	allTime bool,
 	buckets int64,
 	quantiles []float64,
 	jsonOutput bool,
+	windowOpts telemetrySearchOptions,
+	window resolvedTelemetryWindow,
+	hasFilter bool,
 ) error {
 	params := map[string]any{
 		"name":          name,
-		"startTime":     nil,
-		"endTime":       nil,
+		"startTime":     window.Query.StartTime,
+		"endTime":       window.Query.EndTime,
 		"targetBuckets": strconv.FormatInt(effectiveMetricBuckets(buckets), 10),
 		"tzOffsetNs":    "0",
-	}
-	if !allTime {
-		if bounds["start"] != nil {
-			params["startTime"] = telemetryDecimalString(*bounds["start"])
-		}
-		if bounds["end"] != nil {
-			params["endTime"] = telemetryDecimalString(*bounds["end"])
-		}
 	}
 	if len(whereConditions) > 0 {
 		whereMap := make(map[string]string, len(whereConditions))
@@ -1264,15 +1332,25 @@ func runCrossServiceMetricAggregate(
 		return err
 	}
 	if jsonOutput {
-		_, err = fmt.Fprintln(cmd.OutOrStdout(), string(raw))
-		return err
+		if _, err = fmt.Fprintln(cmd.OutOrStdout(), string(raw)); err != nil {
+			return err
+		}
+		if rowCount, ok := metricResultDatapointCount("getCrossServiceMetricAggregate", raw, false); ok {
+			maybeWriteEmptyWindowHint(cmd, client, endpoint, windowOpts, window, rowCount, latestScopeMetrics, hasFilter)
+		}
+		return nil
 	}
 	formatted, err := formatCrossServiceMetricAggregate(raw)
 	if err != nil {
 		return fmt.Errorf("decode viewer getCrossServiceMetricAggregate result: %w", err)
 	}
-	_, err = io.WriteString(cmd.OutOrStdout(), formatted)
-	return err
+	if _, err = io.WriteString(cmd.OutOrStdout(), formatted); err != nil {
+		return err
+	}
+	if rowCount, ok := metricResultDatapointCount("getCrossServiceMetricAggregate", raw, false); ok {
+		maybeWriteEmptyWindowHint(cmd, client, endpoint, windowOpts, window, rowCount, latestScopeMetrics, hasFilter)
+	}
+	return nil
 }
 
 func formatCrossServiceMetricAggregate(raw json.RawMessage) (string, error) {
@@ -1314,6 +1392,9 @@ func formatCrossServiceMetricAggregate(raw json.RawMessage) (string, error) {
 		var metricCols []string
 		if isHist {
 			metricCols = []string{"count", "sum", "min", "max"}
+			if hasHistogramGroupQuantiles(groupsList) {
+				metricCols = append(metricCols, "quantiles")
+			}
 		} else if metricType == "Gauge" {
 			metricCols = []string{"sampleCount", "avg", "min", "max"}
 		} else {
@@ -1382,6 +1463,13 @@ func formatCrossServiceMetricAggregate(raw json.RawMessage) (string, error) {
 					rows = append(rows, []any{key, p["value"], p["bucketStart"]})
 				}
 			}
+			if maxQuantiles, ok := peaksMap["maxQuantiles"].(map[string]any); ok && len(maxQuantiles) > 0 {
+				for _, qKey := range sortedQuantileKeys(maxQuantiles) {
+					if p, ok := maxQuantiles[qKey].(map[string]any); ok {
+						rows = append(rows, []any{"maxQ" + qKey, p["value"], p["bucketStart"]})
+					}
+				}
+			}
 			if len(rows) > 0 {
 				out.WriteString("\nPEAKS\n")
 				out.WriteString(detailTable([]string{"metric", "value", "bucketStart"}, rows))
@@ -1393,4 +1481,24 @@ func formatCrossServiceMetricAggregate(raw json.RawMessage) (string, error) {
 		out.WriteString("\nNote: groups truncated to 50. Use --service or --where to narrow results.\n")
 	}
 	return out.String(), nil
+}
+
+func hasHistogramGroupQuantiles(groupsList []any) bool {
+	for _, gItem := range groupsList {
+		gMap, ok := gItem.(map[string]any)
+		if !ok {
+			continue
+		}
+		bucketSlice, _ := gMap["histogramBuckets"].([]any)
+		for _, bItem := range bucketSlice {
+			bMap, ok := bItem.(map[string]any)
+			if !ok {
+				continue
+			}
+			if qMap, ok := bMap["quantiles"].(map[string]any); ok && len(qMap) > 0 {
+				return true
+			}
+		}
+	}
+	return false
 }

@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -1037,6 +1038,7 @@ func TestMetricViewFlagsThroughProductionServer(t *testing.T) {
 
 	_, err = runCLI(t, "metric", "cli.requests.total", "--endpoint", endpoint)
 	require.ErrorContains(t, err, "matches multiple metrics")
+	require.ErrorContains(t, err, "--view")
 	require.ErrorContains(t, err, "cli-view-svc")
 	require.ErrorContains(t, err, "cli-view-other")
 
@@ -1044,7 +1046,7 @@ func TestMetricViewFlagsThroughProductionServer(t *testing.T) {
 	require.NoError(t, err)
 	assert.Contains(t, disambigOut, "cli.requests.total")
 
-	// Same-service descriptor collisions (for example differing unit) also report multiple metrics.
+	// Same-service descriptor collisions (for example differing unit) also report multiple metrics without falsely suggesting --view.
 	sameSvcData := pmetric.NewMetrics()
 	sameSvcRM := sameSvcData.ResourceMetrics().AppendEmpty()
 	sameSvcRM.Resource().Attributes().PutStr("service.name", "cli-view-other")
@@ -1058,6 +1060,7 @@ func TestMetricViewFlagsThroughProductionServer(t *testing.T) {
 
 	_, err = runCLI(t, "metric", "cli.requests.total", "--service", "cli-view-other", "--endpoint", endpoint)
 	require.ErrorContains(t, err, "matches multiple metrics")
+	assert.NotContains(t, err.Error(), "--view")
 }
 
 func TestMetricWhereAndByThroughProductionServer(t *testing.T) {
@@ -1541,11 +1544,14 @@ func TestMetricCrossServiceAnchorStepAndPeaks(t *testing.T) {
 		_, _, err := execCLI(t, cliOptions{}, "metric", "cpu", "--all-time", "--since", "10m")
 		require.ErrorContains(t, err, "--all-time cannot be combined")
 
-		_, _, err = execCLI(t, cliOptions{}, "metric", "cpu", "--since", "10m", "--start", "2026-01-01T00:00:00Z")
-		require.ErrorContains(t, err, "--since and --anchor cannot be combined")
+		_, _, err = execCLI(t, cliOptions{}, "metric", "cpu", "--since", "10m", "--start", "2026-01-01T00:00:00Z", "--end", "2026-01-01T01:00:00Z")
+		require.ErrorContains(t, err, "--since cannot be combined with both")
+
+		_, _, err = execCLI(t, cliOptions{}, "metric", "cpu", "--anchor", "latest", "--start", "2026-01-01T00:00:00Z")
+		require.ErrorContains(t, err, "--anchor cannot be combined with --start or --end")
 
 		_, _, err = execCLI(t, cliOptions{}, "metric", "cpu", "--anchor", "bogus")
-		require.ErrorContains(t, err, "--anchor must be now or latest")
+		require.ErrorContains(t, err, "use now, latest, now-<duration>, or latest-<duration>")
 
 		_, _, err = execCLI(t, cliOptions{}, "metric", "cpu", "--step", "1m", "--buckets", "5", "--since", "10m")
 		require.ErrorContains(t, err, "--step cannot be combined with --buckets")
@@ -1592,4 +1598,277 @@ func TestMetricCrossServiceAnchorStepAndPeaks(t *testing.T) {
 		assert.True(t, json.Valid([]byte(jsonOut)))
 		assert.Contains(t, jsonOut, `"totals"`)
 	})
+}
+
+func TestMetricHistogramPeakQuantilesAndCrossServiceQuantiles(t *testing.T) {
+	t.Run("SingleServiceHistogramBucketPeaksUnit", func(t *testing.T) {
+		buckets := []any{
+			map[string]any{
+				"timestamp": "1000",
+				"count":     json.Number("20"),
+				"quantiles": map[string]any{"0.5": 10.0, "0.95": 40.0, "0.99": 80.0},
+			},
+			map[string]any{
+				"timestamp": "2000",
+				"count":     json.Number("5"),
+				"quantiles": map[string]any{"0.5": 30.0, "0.95": 120.0, "0.99": 250.0},
+			},
+			map[string]any{
+				"timestamp": "3000",
+				"count":     json.Number("0"),
+				"quantiles": map[string]any{"0.5": nil, "0.95": nil, "0.99": nil},
+			},
+		}
+		peaks := formatHistogramBucketPeaks(buckets)
+		assert.Contains(t, peaks, "PEAKS\n")
+		assert.Contains(t, peaks, "maxCount")
+		assert.Contains(t, peaks, "maxQ0.5")
+		assert.Contains(t, peaks, "maxQ0.95")
+		assert.Contains(t, peaks, "maxQ0.99")
+		assert.Contains(t, peaks, "1000")
+		assert.Contains(t, peaks, "2000")
+		assert.Contains(t, peaks, "250")
+		assert.Less(t, strings.Index(peaks, "maxCount"), strings.Index(peaks, "maxQ0.5"))
+		assert.Less(t, strings.Index(peaks, "maxQ0.5"), strings.Index(peaks, "maxQ0.95"))
+		assert.Less(t, strings.Index(peaks, "maxQ0.95"), strings.Index(peaks, "maxQ0.99"))
+
+		// Without quantiles, only maxCount is shown.
+		noQPeaks := formatHistogramBucketPeaks([]any{
+			map[string]any{"timestamp": "1000", "count": "15", "quantiles": map[string]any{}},
+			map[string]any{"timestamp": "2000", "count": "8"},
+		})
+		assert.Contains(t, noQPeaks, "maxCount")
+		assert.NotContains(t, noQPeaks, "maxQ")
+	})
+
+	t.Run("CrossServiceHistogramGroupsAndPeaksUnit", func(t *testing.T) {
+		payload := json.RawMessage(`{
+			"name":"http.server.duration",
+			"unit":"ms",
+			"metricType":"Histogram",
+			"services":["api","web"],
+			"groupBy":["service"],
+			"groups":[
+				{"values":{"service":"api"},"seriesCount":1,"histogramBuckets":[
+					{"bucketStart":"1000","count":10,"sum":100,"min":2,"max":40,"quantiles":{"0.5":8.5,"0.95":35.0,"0.99":39.0}},
+					{"bucketStart":"2000","count":5,"sum":200,"min":10,"max":90,"quantiles":{"0.5":30.0,"0.95":85.0,"0.99":89.0}}
+				]},
+				{"values":{"service":"web"},"seriesCount":1,"histogramBuckets":[
+					{"bucketStart":"1000","count":20,"sum":200,"min":1,"max":50,"quantiles":{"0.5":9.0,"0.95":42.0,"0.99":48.0}}
+				]}
+			],
+			"totals":[
+				{"bucketStart":"1000","groupCount":2,"count":30,"sum":300,"min":1,"max":50},
+				{"bucketStart":"2000","groupCount":1,"count":5,"sum":200,"min":10,"max":90}
+			],
+			"peaks":{
+				"maxCount":{"bucketStart":"1000","value":30},
+				"maxQuantiles":{
+					"0.5":{"bucketStart":"2000","value":30.0},
+					"0.95":{"bucketStart":"2000","value":85.0},
+					"0.99":{"bucketStart":"2000","value":89.0}
+				}
+			},
+			"truncated":false
+		}`)
+		formatted, err := formatCrossServiceMetricAggregate(payload)
+		require.NoError(t, err)
+		assert.Contains(t, formatted, "GROUPS\n")
+		assert.Contains(t, formatted, "quantiles")
+		assert.Contains(t, formatted, `"0.95":35`)
+		assert.Contains(t, formatted, "PEAKS\n")
+		assert.Contains(t, formatted, "maxCount")
+		assert.Contains(t, formatted, "maxQ0.5")
+		assert.Contains(t, formatted, "maxQ0.95")
+		assert.Contains(t, formatted, "maxQ0.99")
+		assert.Contains(t, formatted, "85")
+		assert.Contains(t, formatted, "89")
+		assert.Less(t, strings.Index(formatted, "maxCount"), strings.Index(formatted, "maxQ0.5"))
+		assert.Less(t, strings.Index(formatted, "maxQ0.5"), strings.Index(formatted, "maxQ0.95"))
+		assert.Less(t, strings.Index(formatted, "maxQ0.95"), strings.Index(formatted, "maxQ0.99"))
+	})
+
+	t.Run("SingleAndCrossServiceHistogramStepPeaksThroughProductionServer", func(t *testing.T) {
+		t.Parallel()
+		endpoint, _, _, metricsExporter := startAttributeIntegration(t)
+		ctx := context.Background()
+
+		md := pmetric.NewMetrics()
+		const t1 = pcommon.Timestamp(1_700_000_000_000_000_000)
+		const t2 = pcommon.Timestamp(1_700_000_300_000_000_000)
+		addHist := func(svc, metricName string, ts pcommon.Timestamp, count uint64, sum float64, counts []uint64) {
+			rm := md.ResourceMetrics().AppendEmpty()
+			rm.Resource().Attributes().PutStr("service.name", svc)
+			m := rm.ScopeMetrics().AppendEmpty().Metrics().AppendEmpty()
+			m.SetName(metricName)
+			m.SetUnit("ms")
+			h := m.SetEmptyHistogram()
+			h.SetAggregationTemporality(pmetric.AggregationTemporalityDelta)
+			dp := h.DataPoints().AppendEmpty()
+			dp.SetStartTimestamp(ts)
+			dp.SetTimestamp(ts + pcommon.Timestamp(10*1e9))
+			dp.SetCount(count)
+			dp.SetSum(sum)
+			dp.ExplicitBounds().FromRaw([]float64{10, 50, 100})
+			dp.BucketCounts().FromRaw(counts)
+		}
+		// Single-service stepped histogram.
+		addHist("solo-svc", "solo.hist", t1, 10, 80, []uint64{8, 2, 0, 0})
+		addHist("solo-svc", "solo.hist", t2, 10, 600, []uint64{1, 1, 8, 0})
+		// Cross-service stepped histogram.
+		addHist("svc-a", "cross.hist", t1, 10, 80, []uint64{8, 2, 0, 0})
+		addHist("svc-a", "cross.hist", t2, 10, 600, []uint64{1, 1, 8, 0})
+		addHist("svc-b", "cross.hist", t1, 20, 400, []uint64{10, 10, 0, 0})
+		addHist("svc-b", "cross.hist", t2, 10, 350, []uint64{2, 6, 2, 0})
+		require.NoError(t, metricsExporter.ConsumeMetrics(ctx, md))
+
+		soloOut, err := runCLI(t, "metric", "solo.hist", "--endpoint", endpoint, "--anchor", "latest", "--since", "10m", "--step", "5m")
+		require.NoError(t, err)
+		assert.Contains(t, soloOut, "HISTOGRAM AGGREGATE")
+		assert.Contains(t, soloOut, "PEAKS")
+		assert.Contains(t, soloOut, "maxCount")
+		assert.Contains(t, soloOut, "maxQ0.5")
+		assert.Contains(t, soloOut, "maxQ0.95")
+		assert.Contains(t, soloOut, "maxQ0.99")
+
+		crossOut, err := runCLI(t, "metric", "cross.hist", "--endpoint", endpoint, "--anchor", "latest", "--since", "10m", "--step", "5m")
+		require.NoError(t, err)
+		assert.Contains(t, crossOut, "GROUPS")
+		assert.Contains(t, crossOut, "quantiles")
+		assert.Contains(t, crossOut, "FLEET TOTAL")
+		assert.Contains(t, crossOut, "PEAKS")
+		assert.Contains(t, crossOut, "maxCount")
+		assert.Contains(t, crossOut, "maxQ0.5")
+		assert.Contains(t, crossOut, "maxQ0.95")
+		assert.Contains(t, crossOut, "maxQ0.99")
+	})
+}
+
+func TestMetricEmptyWindowHintThroughProductionServer(t *testing.T) {
+	t.Parallel()
+	endpoint, _, _, metricsExporter := startAttributeIntegration(t)
+	ctx := context.Background()
+
+	const histTS = pcommon.Timestamp(1_577_836_800_000_000_000) // 2020-01-01T00:00:00Z
+	md := pmetric.NewMetrics()
+	for _, svc := range []string{"svc-one", "svc-two"} {
+		rm := md.ResourceMetrics().AppendEmpty()
+		rm.Resource().Attributes().PutStr("service.name", svc)
+		sm := rm.ScopeMetrics().AppendEmpty()
+
+		mSolo := sm.Metrics().AppendEmpty()
+		if svc == "svc-one" {
+			mSolo.SetName("solo.counter")
+			sum := mSolo.SetEmptySum()
+			sum.SetIsMonotonic(true)
+			sum.SetAggregationTemporality(pmetric.AggregationTemporalityCumulative)
+			dp := sum.DataPoints().AppendEmpty()
+			dp.SetTimestamp(histTS)
+			dp.SetIntValue(5)
+			dp.Attributes().PutStr("route", "/orders")
+		}
+
+		mShared := sm.Metrics().AppendEmpty()
+		mShared.SetName("shared.gauge")
+		dp := mShared.SetEmptyGauge().DataPoints().AppendEmpty()
+		dp.SetTimestamp(histTS)
+		dp.SetDoubleValue(1.5)
+	}
+	require.NoError(t, metricsExporter.ConsumeMetrics(ctx, md))
+
+	laterNow := fixedClock(time.Date(2026, 10, 2, 12, 0, 0, 0, time.UTC))
+
+	// Single-service --view --since (now-anchored) writes empty-window hint to stderr while keeping --json valid.
+	out, errOut, err := execCLI(t, cliOptions{now: laterNow}, "metric", "solo.counter", "--view", "--since", "30m", "--endpoint", endpoint, "--json")
+	require.NoError(t, err)
+	assert.True(t, json.Valid([]byte(out)))
+	assert.Contains(t, errOut, "Note: no records in the last 30m0s from now. Latest stored metric telemetry is 2020-01-01T00:00:00Z. Try --anchor latest or --all-time.")
+
+	// Single-service --start/--end outside stored bounds prints stored range hint.
+	_, errOut, err = execCLI(t, cliOptions{now: laterNow}, "metric", "solo.counter", "--view", "--start", "2026-01-01T00:00:00Z", "--end", "2026-01-01T01:00:00Z", "--endpoint", endpoint)
+	require.NoError(t, err)
+	assert.Contains(t, errOut, "Hint: no matching records in requested window. Stored metric telemetry spans 2020-01-01T00:00:00Z to 2020-01-01T00:00:00Z. Try --all-time or adjust --start or --end.")
+
+	// Cross-service --view --since prints empty-window hint.
+	_, errOut, err = execCLI(t, cliOptions{now: laterNow}, "metric", "shared.gauge", "--view", "--since", "15m", "--endpoint", endpoint)
+	require.NoError(t, err)
+	assert.Contains(t, errOut, "Note: no records in the last 15m0s from now. Latest stored metric telemetry is 2020-01-01T00:00:00Z. Try --anchor latest or --all-time.")
+
+	// Grouped --by --start/--end outside stored bounds prints stored range hint.
+	_, errOut, err = execCLI(t, cliOptions{now: laterNow}, "metric", "solo.counter", "--by", "route", "--start", "2026-01-01T00:00:00Z", "--end", "2026-01-01T01:00:00Z", "--endpoint", endpoint)
+	require.NoError(t, err)
+	assert.Contains(t, errOut, "Hint: no matching records in requested window. Stored metric telemetry spans 2020-01-01T00:00:00Z to 2020-01-01T00:00:00Z.")
+
+	// --all-time returns datapoints with no empty-window hint.
+	_, errOut, err = execCLI(t, cliOptions{now: laterNow}, "metric", "solo.counter", "--all-time", "--endpoint", endpoint)
+	require.NoError(t, err)
+	assert.Empty(t, errOut)
+
+	// Bare --anchor now (without --since) defaults --since to 1h and uses 1h0m0s in empty-window hint.
+	_, errOut, err = execCLI(t, cliOptions{now: laterNow}, "metric", "solo.counter", "--anchor", "now", "--endpoint", endpoint)
+	require.NoError(t, err)
+	assert.Contains(t, errOut, "Note: no records in the last 1h0m0s from now.")
+}
+
+func TestMetricUnifiedAnchorsAndSinceCombinationsThroughProductionServer(t *testing.T) {
+	t.Parallel()
+	endpoint, _, _, metricsExporter := startAttributeIntegration(t)
+	ctx := context.Background()
+
+	// Datapoints at 08:00, 09:00, and 10:00 UTC on 2026-10-02 across two services.
+	const d0 = pcommon.Timestamp(1790928000_000000000) // 2026-10-02T08:00:00Z
+	const d1 = pcommon.Timestamp(1790931600_000000000) // 2026-10-02T09:00:00Z
+	const d2 = pcommon.Timestamp(1790935200_000000000) // 2026-10-02T10:00:00Z
+
+	md := pmetric.NewMetrics()
+	for _, svc := range []string{"svc-a", "svc-b"} {
+		rm := md.ResourceMetrics().AppendEmpty()
+		rm.Resource().Attributes().PutStr("service.name", svc)
+		m := rm.ScopeMetrics().AppendEmpty().Metrics().AppendEmpty()
+		m.SetName("cli.unified.gauge")
+		m.SetUnit("1")
+		g := m.SetEmptyGauge()
+		for i, ts := range []pcommon.Timestamp{d0, d1, d2} {
+			dp := g.DataPoints().AppendEmpty()
+			dp.SetTimestamp(ts)
+			dp.SetDoubleValue(float64((i + 1) * 10))
+		}
+	}
+	require.NoError(t, metricsExporter.ConsumeMetrics(ctx, md))
+
+	// Bare --anchor latest (no --since) defaults --since to 1h (captures d1..d2, excludes d0).
+	out, _, err := execCLI(t, cliOptions{}, "metric", "cli.unified.gauge", "--endpoint", endpoint, "--anchor", "latest", "--json")
+	require.NoError(t, err)
+	var doc struct {
+		Totals []struct {
+			SampleCount int64   `json:"sampleCount"`
+			AvgOfAvgs   float64 `json:"avgOfAvgs"`
+		} `json:"totals"`
+	}
+	require.NoError(t, json.Unmarshal([]byte(out), &doc))
+	require.Len(t, doc.Totals, 1)
+	assert.Equal(t, int64(4), doc.Totals[0].SampleCount)
+	assert.InDelta(t, 25.0, doc.Totals[0].AvgOfAvgs, 1e-6)
+
+	// --anchor latest-1h --since 5m isolates d1 (val=20).
+	out, _, err = execCLI(t, cliOptions{}, "metric", "cli.unified.gauge", "--endpoint", endpoint, "--anchor", "latest-1h", "--since", "5m", "--json")
+	require.NoError(t, err)
+	require.NoError(t, json.Unmarshal([]byte(out), &doc))
+	require.Len(t, doc.Totals, 1)
+	assert.Equal(t, int64(2), doc.Totals[0].SampleCount)
+	assert.InDelta(t, 20.0, doc.Totals[0].AvgOfAvgs, 1e-6)
+
+	// --end 2026-10-02T09:01:00Z --since 5m isolates d1 (val=20).
+	out, _, err = execCLI(t, cliOptions{}, "metric", "cli.unified.gauge", "--endpoint", endpoint, "--end", "2026-10-02T09:01:00Z", "--since", "5m", "--json")
+	require.NoError(t, err)
+	require.NoError(t, json.Unmarshal([]byte(out), &doc))
+	require.Len(t, doc.Totals, 1)
+	assert.InDelta(t, 20.0, doc.Totals[0].AvgOfAvgs, 1e-6)
+
+	// --start 2026-10-02T08:59:00Z --since 5m isolates d1 (val=20).
+	out, _, err = execCLI(t, cliOptions{}, "metric", "cli.unified.gauge", "--endpoint", endpoint, "--start", "2026-10-02T08:59:00Z", "--since", "5m", "--json")
+	require.NoError(t, err)
+	require.NoError(t, json.Unmarshal([]byte(out), &doc))
+	require.Len(t, doc.Totals, 1)
+	assert.InDelta(t, 20.0, doc.Totals[0].AvgOfAvgs, 1e-6)
 }

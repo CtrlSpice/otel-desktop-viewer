@@ -216,7 +216,7 @@ func TestAttributesOfflineHelpAndValidation(t *testing.T) {
 		{"values"}, {"keys", "extra"}, {"keys", "--signal", ""}, {"values", "key", "--owner-type", ""},
 		{"keys", "--signal", "logs", "--owner-type", "span"}, {"values", "key", "--owner-type", "unknown"},
 		{"keys", "--signal", "unknown"}, {"keys", "--limit", "0"},
-		{"keys", "--since", "1h", "--start", "2026-10-02T00:00:00Z"},
+		{"keys", "--since", "1h", "--start", "2026-10-02T00:00:00Z", "--end", "2026-10-02T01:00:00Z"},
 	} {
 		_, _, err := execCLI(t, cliOptions{client: offlineHTTPClient(t)}, append([]string{"attributes"}, args...)...)
 		require.Error(t, err)

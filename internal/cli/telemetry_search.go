@@ -33,17 +33,23 @@ type telemetrySearchOptions struct {
 	Limit    int64
 }
 
+type telemetryAnchor struct {
+	Base   string
+	Offset time.Duration
+}
+
 type telemetryWindowFlags struct {
-	SinceChanged          bool
-	AnchorChanged         bool
-	StartChanged          bool
-	EndChanged            bool
-	RequireSinceForAnchor bool
+	SinceChanged     bool
+	AnchorChanged    bool
+	StartChanged     bool
+	EndChanged       bool
+	DefaultUnbounded bool
 }
 
 type resolvedTelemetryWindow struct {
 	Query        telemetrySearchQuery
 	Anchor       string
+	Since        time.Duration
 	UsedNowSince bool
 	HasStart     bool
 	HasEnd       bool
@@ -70,75 +76,106 @@ func addTelemetrySearchFlags(cmd *cobra.Command, options *telemetrySearchOptions
 	addTelemetryWindowFlags(cmd, options, jsonOutput)
 }
 
+func addTelemetrySearchFlagsWithoutEndpoint(cmd *cobra.Command, options *telemetrySearchOptions, jsonOutput *bool) {
+	cmd.Flags().StringVar(&options.Service, "service", "", "Only summaries for this service")
+	addTelemetryWindowFlagsWithoutEndpoint(cmd, options, jsonOutput)
+}
+
 func addTelemetryWindowFlags(cmd *cobra.Command, options *telemetrySearchOptions, jsonOutput *bool) {
 	cmd.Flags().StringVar(&options.Endpoint, "endpoint", defaultViewerEndpoint, "Viewer HTTP URL")
+	addTelemetryWindowFlagsWithoutEndpoint(cmd, options, jsonOutput)
+}
+
+func addTelemetryWindowFlagsWithoutEndpoint(cmd *cobra.Command, options *telemetrySearchOptions, jsonOutput *bool) {
 	cmd.Flags().DurationVar(&options.Since, "since", telemetryDefaultSince, "Lookback window (e.g. 30m, 6h)")
 	cmd.Flags().StringVar(&options.Start, "start", "", "Inclusive RFC3339 start time")
 	cmd.Flags().StringVar(&options.End, "end", "", "Inclusive RFC3339 end time")
 	cmd.Flags().BoolVar(&options.AllTime, "all-time", false, "Search all stored time")
-	cmd.Flags().StringVar(&options.Anchor, "anchor", telemetryDefaultAnchor, "Anchor for --since: now or latest")
+	cmd.Flags().StringVar(&options.Anchor, "anchor", telemetryDefaultAnchor, "Anchor for --since: now, latest, now-<duration>, or latest-<duration>")
 	cmd.Flags().Int64Var(&options.Limit, "limit", telemetryDefaultLimit, "Maximum rows to return")
 	cmd.Flags().BoolVar(jsonOutput, "json", false, "Emit JSON")
 }
 
-func telemetryWindowFlagsFromCommand(cmd *cobra.Command, requireSinceForAnchor bool) telemetryWindowFlags {
+func telemetryWindowFlagsFromCommand(cmd *cobra.Command, defaultUnbounded bool) telemetryWindowFlags {
 	flags := cmd.Flags()
 	return telemetryWindowFlags{
-		SinceChanged:          flags.Changed("since"),
-		AnchorChanged:         flags.Changed("anchor"),
-		StartChanged:          flags.Changed("start"),
-		EndChanged:            flags.Changed("end"),
-		RequireSinceForAnchor: requireSinceForAnchor,
+		SinceChanged:     flags.Changed("since"),
+		AnchorChanged:    flags.Changed("anchor"),
+		StartChanged:     flags.Changed("start"),
+		EndChanged:       flags.Changed("end"),
+		DefaultUnbounded: defaultUnbounded,
 	}
 }
 
-func validateTelemetryWindowOptions(options telemetrySearchOptions, flags telemetryWindowFlags) (string, error) {
+func parseTelemetryAnchor(raw string) (telemetryAnchor, error) {
+	switch raw {
+	case "now":
+		return telemetryAnchor{Base: "now"}, nil
+	case "latest":
+		return telemetryAnchor{Base: "latest"}, nil
+	}
+	for _, base := range []string{"now", "latest"} {
+		prefix := base + "-"
+		if !strings.HasPrefix(raw, prefix) {
+			continue
+		}
+		offsetText := strings.TrimPrefix(raw, prefix)
+		if offsetText == "" || offsetText[0] == '+' || offsetText[0] == '-' || strings.TrimSpace(offsetText) != offsetText {
+			return telemetryAnchor{}, fmt.Errorf("invalid --anchor %q: offset must be a positive duration, for example %s-1h", raw, base)
+		}
+		offset, err := time.ParseDuration(offsetText)
+		if err != nil || offset <= 0 {
+			return telemetryAnchor{}, fmt.Errorf("invalid --anchor %q: offset must be a positive duration, for example %s-1h", raw, base)
+		}
+		return telemetryAnchor{Base: base, Offset: offset}, nil
+	}
+	return telemetryAnchor{}, fmt.Errorf("invalid --anchor %q: use now, latest, now-<duration>, or latest-<duration>. Try: --anchor latest --since 1h", raw)
+}
+
+func validateTelemetryWindowOptions(options telemetrySearchOptions, flags telemetryWindowFlags) (telemetryAnchor, error) {
 	if options.Limit < 1 {
-		return "", fmt.Errorf("--limit must be greater than zero. Try: --limit 25")
+		return telemetryAnchor{}, fmt.Errorf("--limit must be greater than zero. Try: --limit 25")
 	}
 	if options.Limit == math.MaxInt64 {
-		return "", fmt.Errorf("--limit is too large. Try: --limit 100")
+		return telemetryAnchor{}, fmt.Errorf("--limit is too large. Try: --limit 100")
 	}
-	anchor := options.Anchor
-	if !flags.AnchorChanged && anchor == "" {
-		anchor = telemetryDefaultAnchor
+	rawAnchor := options.Anchor
+	if !flags.AnchorChanged && rawAnchor == "" {
+		rawAnchor = telemetryDefaultAnchor
 	}
-	if anchor != "now" && anchor != "latest" {
-		return "", fmt.Errorf("invalid --anchor %q: use now or latest. Try: --anchor latest --since 1h", options.Anchor)
+	anchor, err := parseTelemetryAnchor(rawAnchor)
+	if err != nil {
+		return telemetryAnchor{}, err
 	}
 
 	hasStart := flags.StartChanged || options.Start != ""
 	hasEnd := flags.EndChanged || options.End != ""
 	if options.AllTime && (flags.SinceChanged || flags.AnchorChanged || hasStart || hasEnd) {
-		return "", fmt.Errorf("--all-time cannot be combined with --since, --anchor, --start, or --end. Try: --all-time")
+		return telemetryAnchor{}, fmt.Errorf("--all-time cannot be combined with --since, --anchor, --start, or --end. Try: --all-time")
 	}
-	if flags.SinceChanged && (hasStart || hasEnd) {
-		return "", fmt.Errorf("--since cannot be combined with --start or --end. Try: --start 2026-10-02T08:00:00Z --end 2026-10-02T09:00:00Z")
+	if flags.SinceChanged && hasStart && hasEnd {
+		return telemetryAnchor{}, fmt.Errorf("--since cannot be combined with both --start and --end. Try: --end 2026-10-02T09:00:00Z --since 1h")
 	}
 	if flags.AnchorChanged && (hasStart || hasEnd) {
-		return "", fmt.Errorf("--anchor cannot be combined with --start or --end. Try: --anchor latest --since 1h")
+		return telemetryAnchor{}, fmt.Errorf("--anchor cannot be combined with --start or --end. Try: --anchor latest --since 1h")
 	}
-	if flags.RequireSinceForAnchor && flags.AnchorChanged && !flags.SinceChanged {
-		return "", fmt.Errorf("--anchor requires --since. Try: --anchor latest --since 1h")
+	if flags.SinceChanged && options.Since <= 0 {
+		return telemetryAnchor{}, fmt.Errorf("--since must be greater than zero. Try: --since 1h")
 	}
-	if !options.AllTime && !hasStart && !hasEnd {
-		if (!flags.RequireSinceForAnchor || flags.SinceChanged) && options.Since <= 0 {
-			return "", fmt.Errorf("--since must be greater than zero. Try: --since 1h")
-		}
-	} else if flags.SinceChanged && options.Since <= 0 {
-		return "", fmt.Errorf("--since must be greater than zero. Try: --since 1h")
+	if !options.AllTime && !hasStart && !hasEnd && !flags.DefaultUnbounded && options.Since <= 0 {
+		return telemetryAnchor{}, fmt.Errorf("--since must be greater than zero. Try: --since 1h")
 	}
 	return anchor, nil
 }
 
-func windowUsesLatestAnchor(options telemetrySearchOptions, flags telemetryWindowFlags, anchor string) bool {
-	if anchor != "latest" || options.AllTime {
+func windowUsesLatestAnchor(options telemetrySearchOptions, flags telemetryWindowFlags, anchor telemetryAnchor) bool {
+	if anchor.Base != "latest" || options.AllTime {
 		return false
 	}
 	if flags.StartChanged || options.Start != "" || flags.EndChanged || options.End != "" {
 		return false
 	}
-	if flags.RequireSinceForAnchor && !flags.SinceChanged {
+	if flags.DefaultUnbounded && !flags.AnchorChanged {
 		return false
 	}
 	return true
@@ -162,12 +199,17 @@ func resolveTelemetryWindow(
 		return resolvedTelemetryWindow{}, err
 	}
 
+	rawAnchor := options.Anchor
+	if !flags.AnchorChanged && rawAnchor == "" {
+		rawAnchor = telemetryDefaultAnchor
+	}
+
 	query := telemetrySearchQuery{Service: options.Service, Limit: options.Limit}
 	hasStart := flags.StartChanged || options.Start != ""
 	hasEnd := flags.EndChanged || options.End != ""
 
 	if options.AllTime {
-		return resolvedTelemetryWindow{Query: query, Anchor: anchor}, nil
+		return resolvedTelemetryWindow{Query: query, Anchor: rawAnchor}, nil
 	}
 
 	if hasStart || hasEnd {
@@ -177,14 +219,25 @@ func resolveTelemetryWindow(
 			if err != nil {
 				return resolvedTelemetryWindow{}, err
 			}
-			query.StartTime = telemetryDecimalString(*start)
 		}
 		if hasEnd {
 			end, err = parseTelemetryTime(options.End, "--end")
 			if err != nil {
 				return resolvedTelemetryWindow{}, err
 			}
-			query.EndTime = telemetryDecimalString(*end)
+		}
+		if flags.SinceChanged {
+			delta := uint64(options.Since)
+			if end != nil {
+				s := saturatingSubUint64(*end, delta)
+				start = &s
+			} else if start != nil {
+				if *start > math.MaxUint64-delta {
+					return resolvedTelemetryWindow{}, fmt.Errorf("--start plus --since exceeds the supported nanosecond timestamp range")
+				}
+				e := *start + delta
+				end = &e
+			}
 		}
 		if start != nil && end != nil && *start > *end {
 			return resolvedTelemetryWindow{}, fmt.Errorf("--start must not be after --end. Try: --start 2026-10-02T08:00:00Z --end 2026-10-02T09:00:00Z")
@@ -192,48 +245,57 @@ func resolveTelemetryWindow(
 		var startNs, endNs uint64
 		if start != nil {
 			startNs = *start
+			query.StartTime = telemetryDecimalString(startNs)
 		}
 		if end != nil {
 			endNs = *end
+			query.EndTime = telemetryDecimalString(endNs)
 		}
 		return resolvedTelemetryWindow{
 			Query:    query,
-			Anchor:   anchor,
-			HasStart: hasStart,
-			HasEnd:   hasEnd,
+			Anchor:   rawAnchor,
+			HasStart: start != nil,
+			HasEnd:   end != nil,
 			StartNs:  startNs,
 			EndNs:    endNs,
 		}, nil
 	}
 
-	if flags.RequireSinceForAnchor && !flags.SinceChanged {
-		return resolvedTelemetryWindow{Query: query, Anchor: anchor}, nil
+	if flags.DefaultUnbounded && !flags.SinceChanged && !flags.AnchorChanged {
+		return resolvedTelemetryWindow{Query: query, Anchor: rawAnchor}, nil
 	}
 
-	if anchor == "latest" && latestStoredNs != nil {
-		end := *latestStoredNs
-		start := saturatingSubUint64(end, uint64(options.Since))
-		query.StartTime = telemetryDecimalString(start)
-		query.EndTime = telemetryDecimalString(end)
-		return resolvedTelemetryWindow{
-			Query:   query,
-			Anchor:  anchor,
-			StartNs: start,
-			EndNs:   end,
-		}, nil
+	effectiveSince := options.Since
+	if effectiveSince <= 0 {
+		effectiveSince = telemetryDefaultSince
 	}
 
-	end, err := exactTelemetryUnixNano(now, "current time")
-	if err != nil {
-		return resolvedTelemetryWindow{}, err
+	var anchorEndNs uint64
+	usedNowSince := false
+	if anchor.Base == "latest" && latestStoredNs != nil {
+		anchorEndNs = *latestStoredNs
+	} else {
+		anchorEndNs, err = exactTelemetryUnixNano(now, "current time")
+		if err != nil {
+			return resolvedTelemetryWindow{}, err
+		}
+		if anchor.Base == "now" && anchor.Offset == 0 {
+			usedNowSince = true
+		}
 	}
-	start := saturatingSubUint64(end, uint64(options.Since))
+
+	end := saturatingSubUint64(anchorEndNs, uint64(anchor.Offset))
+	start := saturatingSubUint64(end, uint64(effectiveSince))
 	query.StartTime = telemetryDecimalString(start)
 	query.EndTime = telemetryDecimalString(end)
+	shifted := anchor.Offset > 0
 	return resolvedTelemetryWindow{
 		Query:        query,
-		Anchor:       anchor,
-		UsedNowSince: anchor == "now",
+		Anchor:       rawAnchor,
+		Since:        effectiveSince,
+		UsedNowSince: usedNowSince,
+		HasStart:     shifted,
+		HasEnd:       shifted,
 		StartNs:      start,
 		EndNs:        end,
 	}, nil
@@ -305,7 +367,11 @@ func maybeWriteEmptyWindowHint(
 		if err == nil {
 			latestStoredNs, err := latestStoredTimestampNs(payload, scope)
 			if err == nil && latestStoredNs != nil && *latestStoredNs < window.StartNs {
-				_, _ = io.WriteString(cmd.ErrOrStderr(), emptyWindowHintMessage(options.Since, scope, *latestStoredNs, hasFilter))
+				hintSince := window.Since
+				if hintSince <= 0 {
+					hintSince = options.Since
+				}
+				_, _ = io.WriteString(cmd.ErrOrStderr(), emptyWindowHintMessage(hintSince, scope, *latestStoredNs, hasFilter))
 				return
 			}
 		}
@@ -517,6 +583,95 @@ func telemetryFieldCondition(id, fieldName, operator string, value any) map[stri
 			},
 			"fieldOperator": operator,
 			"value":         value,
+		},
+	}
+}
+
+type telemetryWhereSpec struct {
+	Scope string
+	Key   string
+	Value string
+}
+
+var knownAttributeScopes = []string{"span", "event", "link", "log", "resource", "scope"}
+
+func parseTelemetryWhere(rawValues []string, signalLabel string, allowedScopes []string) ([]telemetryWhereSpec, error) {
+	specs := make([]telemetryWhereSpec, 0, len(rawValues))
+	for _, raw := range rawValues {
+		rawKey, value, ok := strings.Cut(raw, "=")
+		key := strings.TrimSpace(rawKey)
+		if !ok || key == "" {
+			return nil, fmt.Errorf("invalid --where %q: use key=value, for example --where http.request.method=GET", raw)
+		}
+		spec, err := parseTelemetryWhereKey(raw, key, value, signalLabel, allowedScopes)
+		if err != nil {
+			return nil, err
+		}
+		specs = append(specs, spec)
+	}
+	return specs, nil
+}
+
+func parseTelemetryWhereKey(raw, key, value, signalLabel string, allowedScopes []string) (telemetryWhereSpec, error) {
+	for _, scope := range knownAttributeScopes {
+		explicitPrefix := scope + ".attributes."
+		if strings.HasPrefix(key, explicitPrefix) {
+			if !slices.Contains(allowedScopes, scope) {
+				return telemetryWhereSpec{}, fmt.Errorf("invalid --where %q: attribute scope %q is not valid for %s (valid scopes: %s)", raw, scope, signalLabel, strings.Join(allowedScopes, ", "))
+			}
+			attrKey := strings.TrimPrefix(key, explicitPrefix)
+			if strings.TrimSpace(attrKey) == "" {
+				return telemetryWhereSpec{}, fmt.Errorf("invalid --where %q: attribute key cannot be empty", raw)
+			}
+			return telemetryWhereSpec{Scope: scope, Key: attrKey, Value: value}, nil
+		}
+	}
+	for _, scope := range knownAttributeScopes {
+		shortPrefix := scope + "."
+		if strings.HasPrefix(key, shortPrefix) {
+			if !slices.Contains(allowedScopes, scope) {
+				return telemetryWhereSpec{}, fmt.Errorf("invalid --where %q: attribute scope %q is not valid for %s (valid scopes: %s)", raw, scope, signalLabel, strings.Join(allowedScopes, ", "))
+			}
+			attrKey := strings.TrimPrefix(key, shortPrefix)
+			if strings.TrimSpace(attrKey) == "" {
+				return telemetryWhereSpec{}, fmt.Errorf("invalid --where %q: attribute key cannot be empty", raw)
+			}
+			return telemetryWhereSpec{Scope: scope, Key: attrKey, Value: value}, nil
+		}
+	}
+	return telemetryWhereSpec{Key: key, Value: value}, nil
+}
+
+func telemetryAttributeCondition(id, scope, key, value string) map[string]any {
+	return map[string]any{
+		"id":   id,
+		"type": "condition",
+		"query": map[string]any{
+			"field": map[string]any{
+				"name":           key,
+				"searchScope":    "attribute",
+				"attributeScope": scope,
+				"type":           "",
+			},
+			"fieldOperator": "=",
+			"value":         value,
+		},
+	}
+}
+
+func telemetryWhereCondition(id, primaryScope string, spec telemetryWhereSpec) map[string]any {
+	if spec.Scope != "" {
+		return telemetryAttributeCondition(id, spec.Scope, spec.Key, spec.Value)
+	}
+	return map[string]any{
+		"id":   id,
+		"type": "group",
+		"group": map[string]any{
+			"logicalOperator": "OR",
+			"children": []map[string]any{
+				telemetryAttributeCondition(id+"-primary", primaryScope, spec.Key, spec.Value),
+				telemetryAttributeCondition(id+"-resource", "resource", spec.Key, spec.Value),
+			},
 		},
 	}
 }

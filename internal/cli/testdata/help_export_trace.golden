@@ -6,8 +6,6 @@ USAGE
 EXAMPLES
   otel-desktop-viewer export trace <id> > trace.json
 
-FLAGS
-      --endpoint string   Viewer HTTP URL (default "http://localhost:8000")
-
 GLOBAL FLAGS
-  -h, --help   Help for this command
+      --endpoint string   Viewer HTTP URL (default "http://localhost:8000")
+  -h, --help              Help for this command

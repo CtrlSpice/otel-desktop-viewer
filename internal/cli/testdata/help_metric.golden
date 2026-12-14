@@ -13,7 +13,7 @@ EXAMPLES
 FLAGS
       --aggregate           Return only the cross-series aggregate view
       --all-time            Inspect all stored time
-      --anchor string       Time anchor for --since: now or latest
+      --anchor string       Anchor for --since: now, latest, now-<duration>, or latest-<duration> (default "now")
       --buckets int         Target chart bucket count (default 1 in view modes)
       --by string           Group aggregate view by comma-separated attribute keys
       --end string          Inclusive RFC3339 end time
@@ -22,9 +22,9 @@ FLAGS
       --quantiles string    Histogram quantiles between 0 and 1 (default 0.5,0.95,0.99 in view modes)
       --series string       Series reference from the Metric catalogue
       --service string      Only match this service when resolving a metric name
-      --since duration      Relative lookback window (e.g. 15m, 1h)
+      --since duration      Lookback window (e.g. 15m, 1h)
       --start string        Inclusive RFC3339 start time
-      --step duration       Bucket width for time-series views (e.g. 1m, 5m); mutually exclusive with --buckets
+      --step duration       Bucket width for time-series views (e.g. 1m, 5m), mutually exclusive with --buckets
       --view                Return computed series stats, rates, and buckets
       --where stringArray   Filter series by attribute key=value (repeatable)
 

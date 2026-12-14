@@ -461,7 +461,7 @@ func TestServicesOfflineHelpAndInvalidArguments(t *testing.T) {
 
 	for _, args := range [][]string{
 		{"unexpected"}, {"--limit", "0"}, {"--limit", "-1"}, {"--limit", "9223372036854775807"},
-		{"--since", "0s"}, {"--since", "1h", "--start", "2026-10-02T00:00:00Z"},
+		{"--since", "0s"}, {"--since", "1h", "--start", "2026-10-02T00:00:00Z", "--end", "2026-10-02T01:00:00Z"},
 		{"--start", "bad"}, {"--start", "2026-10-03T00:00:00Z", "--end", "2026-10-02T00:00:00Z"},
 	} {
 		t.Run(strings.Join(args, " "), func(t *testing.T) {
