@@ -5,49 +5,47 @@ description: Inspect stored OpenTelemetry traces, logs, and Metrics with the OTe
 
 # Inspect telemetry using OTel Desktop Viewer
 
-Run `otel-desktop-viewer --help` for commands and `otel-desktop-viewer <command> --help` for flags and examples. Use exact names and refs returned by command output.
+Run `--help` or `<cmd> --help` for flags. Use exact names and refs returned by commands.
 
 ## Start here
 
-1. Run `otel-desktop-viewer stats` for stored counts, latest timestamps, and rejections.
-2. Run `otel-desktop-viewer services` for exact service names and `serviceIdentity` values.
+1. `otel-desktop-viewer stats` for counts, latest timestamps, and rejections.
+2. `otel-desktop-viewer services --all-time` for service names and `serviceIdentity`.
 
 | Looking for | List | Inspect |
 | --- | --- | --- |
-| Rates, totals, averages, quantiles | `metrics` | `metric <name> --view` (aggregates across services automatically, supports `--where`, `--by`, `--step`, `--anchor`, `--since`) |
-| Slow or failing requests, trace IDs | `traces` | `trace <traceId>` (includes `selfDurationNs`), `span <spanId>` |
-| Log messages, severities, counts | `logs` (add `--count`, `--by`, `--step` to group) | `log <logRef>` |
+| Rates, totals, averages, quantiles | `metrics` | `metric <name> --view` (cross-service, `--where`, `--by`, `--step`, `--anchor`, `--since`) |
+| Slow/failing requests, trace IDs | `traces` | `trace <traceId>` (with `selfDurationNs`), `span <spanId>` |
+| Log messages, severities, counts | `logs` (`--count`, `--by`, `--step`) | `log <logRef>` |
 | Custom joins or cross-signal math | `query` | `query 'describe <table>'` |
 
 ## Core rules
 
-- **Time windows:** `traces`, `logs`, `metrics`, and `metric` accept `--anchor latest`, `--since`, `--all-time`, or `--start` and `--end` (defaulting to the last hour from now on search commands). `query` does not accept time flags, so apply timestamp bounds in SQL.
-- **Multi-bucket views:** Pass `--step <duration>` (for example `--step 5m`) with a bounded window on `metric` or `logs` to bucket over time. Multi-bucket `metric` views include a `PEAKS` summary automatically.
-- **Truncation:** When output hits a `--limit` cutoff, narrow with filters or raise `--limit` to see the rest.
-- **Attributes:** Use `attributes keys` and `attributes values <key>` to discover exact keys, received kinds, and value counts.
+- **Metrics vs spans:** Use metric counters and histograms (not span counts) for request rates, HTTP error shares, and bucketed latency quantiles.
+- **Time windows:** `traces`, `logs`, `metrics`, `services`, `attributes` default to 1h from now. Use `--anchor latest`, `--since`, `--all-time`, or `--start`/`--end`. `metric --view` computes counter increases from datapoints within `[start, end]`. `query` takes no time flags (bound timestamps in SQL).
+- **Buckets and limits:** `--step <duration>` (e.g. `--step 5m`) buckets `metric` or `logs` over a bounded window (multi-bucket `metric` includes `PEAKS`). On `--limit` cutoffs, narrow filters or raise `--limit`. Use `attributes keys` and `attributes values <key>` for keys, kinds, and counts.
 
 ## Read-only SQL
 
-`query` runs one read-only DuckDB statement per call and formats `trace_id` columns as 32-char hex automatically (use `span_id_wire(span_id)` for hex span IDs).
+`query` runs one read-only DuckDB statement and emits 32-hex `trace_id` (`span_id_wire(span_id)` for span IDs).
 
 | Table | Timestamp | Joins and gotchas |
 | --- | --- | --- |
-| `spans` | `start_time`, `end_time` | Duration is `end_time - start_time` (ns). `status_code` is `0` Unset, `1` Ok, `2` Error. |
-| `logs` | `timestamp` | Correlate via `trace_id` and `span_id`. `body` is `VARIANT`. |
-| `metrics` | none | Descriptor view (`id`, `name`, `metric_type`, `service_name`). |
-| `metric_series` | none | Join `metric_id = metrics.id`. No `service_name` column. |
-| `metric_datapoints` | `timestamp` | Join `series_id = metric_series.id` and `metric_id = metrics.id`. Scalar value is `coalesce(double_value, int_value::double)`, histograms use `count` and `sum`. |
+| `spans` | `start_time`, `end_time` | Duration `end_time - start_time` (ns). `status_code`: `0` Unset, `1` Ok, `2` Error. |
+| `logs` | `timestamp` | Join `trace_id`, `span_id`. `body` is `VARIANT`. |
+| `metrics` | none | Descriptor (`id`, `name`, `metric_type`, `service_name`). |
+| `metric_series` | none | Join `metric_id = metrics.id` (no `service_name`). |
+| `metric_datapoints` | `timestamp` | Join `series_id = metric_series.id`, `metric_id = metrics.id`. Scalar: `coalesce(double_value, int_value::double)`. Histograms: `count`, `sum`. |
 
 | Helper | Use when |
 | --- | --- |
-| `epoch_ns(timestamptz '2026-10-02T08:00:00Z')::ubigint` | Writing any timestamp bound in SQL |
-| `to_timestamp(ts / 1e9)` | Formatting a nanosecond `ubigint` timestamp as readable UTC |
-| `otel_value_text(attributes['key'])` | Read text from `attributes`, `resource.attributes`, `scope.attributes`, or `logs.body` |
-| `otel_value_json(col)` | Inspecting exact nested OTel types (`array`, `map`, `bytes`) |
-| `otel_value_kind(col)` | Checking the received OTel kind (`string`, `int64`, `double`, `bool`) |
-| `try_cast(otel_value_text(col) as double)` | Converting attributes to numbers safely without failing on non-numeric values |
+| `epoch_ns(timestamptz '2026-10-02T08:00:00Z')::ubigint` | SQL timestamp bounds |
+| `to_timestamp(ts / 1e9)` | Readable UTC from ns `ubigint` |
+| `otel_value_text(attributes['key'])` | Read `attributes`, `resource.attributes`, `scope.attributes`, or `logs.body` |
+| `otel_value_json(col)` / `otel_value_kind(col)` | Nested OTel types (`array`, `map`, `bytes`) or kind |
+| `try_cast(otel_value_text(col) as double)` | Safe numeric cast (null on non-numeric) |
 
-For cumulative counters (`aggregation_temporality = 2`), compute increases per series with `lag()` (treating drops where the value decreases as counter resets) rather than summing raw datapoint values.
+For cumulative counters (`aggregation_temporality = 2`), use `lag()` per series (handling resets) instead of summing raw values. Use `quantile_cont` (not `approx_quantile`) for exact SQL percentiles.
 
 ### Record lookup by attribute value
 
@@ -64,8 +62,7 @@ where s.service_name = 'checkout'
 order by s.start_time desc, s.trace_id, s.span_id"
 ```
 
-## Viewer lifecycle, transfer, and settings
+## Lifecycle, transfer, and settings
 
-- Reuse the user's running viewer and leave it up. Start one only if asked, then stop it and wait for exit.
-- Export OTLP JSON with `export <trace|log|metric> <id>` or import with `import <file>` (`import` is async, and retries can duplicate records).
-- Manage settings and redaction with `settings`, or read schemas at `/openrpc/index.json`, `/openrpc.json`, and `/openapi.json`.
+- Reuse the running viewer and leave it up. Start only if asked, then stop and wait for exit.
+- `export <trace|log|metric> <id>`, `import <file>` (async, retries can duplicate), `settings`, schemas at `/openrpc/index.json`, `/openrpc.json`, `/openapi.json`.

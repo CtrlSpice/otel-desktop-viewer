@@ -1,0 +1,15 @@
+🧵 Inspect compact rows for every stored span and trace-linked log in nanosecond precision. durationNs is inclusive span time (end minus start), while selfDurationNs is time spent in the span itself excluding direct child intervals (null when durationNs is negative). Use --json for raw RPC output.
+
+USAGE
+  otel-desktop-viewer trace <trace-id> [flags]
+
+EXAMPLES
+  otel-desktop-viewer trace 0123456789abcdef0123456789abcdef
+  otel-desktop-viewer trace 01234567-89ab-cdef-0123-456789abcdef --json
+
+FLAGS
+      --endpoint string   Viewer HTTP URL (default "http://localhost:8000")
+      --json              Emit JSON
+
+GLOBAL FLAGS
+  -h, --help   Help for this command

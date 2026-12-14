@@ -175,7 +175,9 @@ func newLogsCommand(client *http.Client, now func() time.Time) *cobra.Command {
 					"startTime": window.Query.StartTime,
 					"endTime":   window.Query.EndTime,
 					"query":     telemetrySearchCriteria("searchLogSummaries", window.Query),
-					"limit":     window.Query.Limit,
+				}
+				if cmd.Flags().Changed("limit") {
+					params["limit"] = window.Query.Limit
 				}
 				if len(groupBy) > 0 {
 					params["groupBy"] = groupBy

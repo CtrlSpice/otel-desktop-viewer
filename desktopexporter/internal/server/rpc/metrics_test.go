@@ -642,4 +642,67 @@ func TestGetCrossServiceMetricAggregate(t *testing.T) {
 		_, err := handler.Handle(ctx, createRequest("getCrossServiceMetricAggregate", []any{"mixed.metric", nil, nil}))
 		require.ErrorIs(t, err, jsonrpc2.ErrInvalidParams)
 	})
+
+	t.Run("MultiBucketHistogramPreservesBucketStartAndQuantiles", func(t *testing.T) {
+		handler := setupHandler(t)
+		md := pmetric.NewMetrics()
+		addHist := func(svc string, ts pcommon.Timestamp, counts []uint64, count uint64, sum float64) {
+			rm := md.ResourceMetrics().AppendEmpty()
+			rm.Resource().Attributes().PutStr("service.name", svc)
+			m := rm.ScopeMetrics().AppendEmpty().Metrics().AppendEmpty()
+			m.SetName("http.server.duration")
+			m.SetUnit("ms")
+			h := m.SetEmptyHistogram()
+			h.SetAggregationTemporality(pmetric.AggregationTemporalityDelta)
+			dp := h.DataPoints().AppendEmpty()
+			dp.SetStartTimestamp(ts)
+			dp.SetTimestamp(ts + pcommon.Timestamp(10*1e9))
+			dp.SetCount(count)
+			dp.SetSum(sum)
+			dp.ExplicitBounds().FromRaw([]float64{10, 50, 100})
+			dp.BucketCounts().FromRaw(counts)
+		}
+		const t1 = pcommon.Timestamp(1_700_000_000_000_000_000)
+		const t2 = pcommon.Timestamp(1_700_000_300_000_000_000)
+		addHist("svc-a", t1, []uint64{8, 2, 0, 0}, 10, 80)
+		addHist("svc-a", t2, []uint64{1, 1, 8, 0}, 10, 600)
+		addHist("svc-b", t1, []uint64{5, 5, 0, 0}, 10, 200)
+		addHist("svc-b", t2, []uint64{2, 6, 2, 0}, 10, 350)
+
+		require.NoError(t, handler.store.WithConn(func(conn driver.Conn) error {
+			return metrics.Ingest(ctx, conn, md)
+		}))
+
+		res, err := handler.Handle(ctx, createRequest("getCrossServiceMetricAggregate", map[string]any{
+			"name":          "http.server.duration",
+			"startTime":     "1699999900000000000",
+			"endTime":       "1700000500000000000",
+			"groupBy":       []string{"service"},
+			"targetBuckets": 2,
+			"quantiles":     []float64{0.5, 0.95, 0.99},
+		}))
+		require.NoError(t, err)
+		var parsed crossServiceMetricAggregateResponse
+		require.NoError(t, json.Unmarshal(res.(json.RawMessage), &parsed))
+		assert.Equal(t, "Histogram", parsed.MetricType)
+		require.Len(t, parsed.Groups, 2)
+		for _, g := range parsed.Groups {
+			require.Len(t, g.HistogramBuckets, 2)
+			for _, b := range g.HistogramBuckets {
+				assert.NotEmpty(t, b.BucketStart)
+				assert.Contains(t, b.Quantiles, "0.5")
+				assert.Contains(t, b.Quantiles, "0.95")
+				assert.Contains(t, b.Quantiles, "0.99")
+			}
+		}
+		require.Len(t, parsed.Totals, 2)
+		assert.NotEqual(t, parsed.Totals[0].BucketStart, parsed.Totals[1].BucketStart)
+		require.NotNil(t, parsed.Peaks)
+		require.NotNil(t, parsed.Peaks.MaxCount)
+		require.NotEmpty(t, parsed.Peaks.MaxQuantiles)
+		assert.Contains(t, parsed.Peaks.MaxQuantiles, "0.5")
+		assert.Contains(t, parsed.Peaks.MaxQuantiles, "0.95")
+		assert.Contains(t, parsed.Peaks.MaxQuantiles, "0.99")
+		assert.NotEmpty(t, parsed.Peaks.MaxQuantiles["0.95"].BucketStart)
+	})
 }

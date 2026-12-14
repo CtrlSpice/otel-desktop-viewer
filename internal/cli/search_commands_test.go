@@ -3,6 +3,7 @@ package cli
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
@@ -1275,6 +1276,8 @@ func TestLogsAggregateFlagsAndOutput(t *testing.T) {
 		assert.Empty(t, errOut)
 		assert.Equal(t, "aggregateLogs", gotMethod)
 		assert.Equal(t, "300000000000", gotParams["stepNs"])
+		_, hasLimit := gotParams["limit"]
+		assert.False(t, hasLimit, "default aggregation must omit search 25-row limit so server applies defaultLogAggLimit (100)")
 		assert.Contains(t, out, "bucketStart")
 		assert.Contains(t, out, "service")
 		assert.Contains(t, out, "severity")
@@ -1283,9 +1286,51 @@ func TestLogsAggregateFlagsAndOutput(t *testing.T) {
 		assert.Contains(t, out, "30")
 		assert.Contains(t, out, "Total: 42")
 
+		_, _, err = execCLI(t, cliOptions{}, "logs", "--endpoint", server.URL, "--all-time", "--by", "service", "--limit", "15")
+		require.NoError(t, err)
+		assert.Equal(t, float64(15), gotParams["limit"], "explicit --limit must be preserved on aggregateLogs")
+
 		jsonOut, _, err := execCLI(t, cliOptions{}, "logs", "--endpoint", server.URL, "--all-time", "--count", "--json")
 		require.NoError(t, err)
 		assert.True(t, json.Valid([]byte(jsonOut)))
 		assert.Contains(t, jsonOut, `"total":42`)
+	})
+
+	t.Run("DefaultAggLimitExceedsPreviewDefaultThroughProductionServer", func(t *testing.T) {
+		t.Parallel()
+		endpoint, _, le, _ := startAttributeIntegration(t)
+		ctx := context.Background()
+
+		logs := plog.NewLogs()
+		for i := range 30 {
+			rl := logs.ResourceLogs().AppendEmpty()
+			rl.Resource().Attributes().PutStr("service.name", fmt.Sprintf("svc-%02d", i))
+			lr := rl.ScopeLogs().AppendEmpty().LogRecords().AppendEmpty()
+			lr.SetTimestamp(pcommon.Timestamp(1_700_000_000_000_000_000 + uint64(i)))
+			lr.SetSeverityText("INFO")
+			lr.Body().SetStr("ok")
+		}
+		require.NoError(t, le.ConsumeLogs(ctx, logs))
+
+		out, errOut, err := execCLI(t, cliOptions{}, "logs", "--endpoint", endpoint, "--all-time", "--by", "service", "--json")
+		require.NoError(t, err)
+		assert.Empty(t, errOut)
+		var agg struct {
+			Total     int64 `json:"total"`
+			Truncated bool  `json:"truncated"`
+			Groups    []any `json:"groups"`
+		}
+		require.NoError(t, json.Unmarshal([]byte(out), &agg))
+		assert.Equal(t, int64(30), agg.Total)
+		assert.False(t, agg.Truncated)
+		assert.Len(t, agg.Groups, 30)
+
+		limitedOut, limitedErr, err := execCLI(t, cliOptions{}, "logs", "--endpoint", endpoint, "--all-time", "--by", "service", "--limit", "10", "--json")
+		require.NoError(t, err)
+		assert.Contains(t, limitedErr, "Note: truncated at --limit 10")
+		require.NoError(t, json.Unmarshal([]byte(limitedOut), &agg))
+		assert.Equal(t, int64(30), agg.Total)
+		assert.True(t, agg.Truncated)
+		assert.Len(t, agg.Groups, 10)
 	})
 }

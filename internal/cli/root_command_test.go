@@ -28,6 +28,7 @@ func TestCommandHelpSnapshotsGolden(t *testing.T) {
 		{name: "root", args: []string{"--help"}},
 		{name: "query", args: []string{"query", "--help"}},
 		{name: "traces", args: []string{"traces", "--help"}},
+		{name: "trace", args: []string{"trace", "--help"}},
 		{name: "logs", args: []string{"logs", "--help"}},
 		{name: "metrics", args: []string{"metrics", "--help"}},
 		{name: "metric", args: []string{"metric", "--help"}},
@@ -663,4 +664,68 @@ func decodeExactJSONFromReader(r io.Reader, target any) error {
 		return err
 	}
 	return decodeExactJSON(raw, target)
+}
+
+func TestUnknownFlagRecoveryHints(t *testing.T) {
+	client := offlineHTTPClient(t)
+	for _, tc := range []struct {
+		args     []string
+		wantHint string
+	}{
+		{
+			args:     []string{"logs", "--trace", "0123456789abcdef0123456789abcdef"},
+			wantHint: "Hint: use 'otel-desktop-viewer trace <traceId>'",
+		},
+		{
+			args:     []string{"logs", "--trace-id", "0123456789abcdef0123456789abcdef"},
+			wantHint: "Hint: use 'otel-desktop-viewer trace <traceId>'",
+		},
+		{
+			args:     []string{"span", "--trace", "0123456789abcdef0123456789abcdef", "0000000000000001"},
+			wantHint: "Hint: pass the trace ID first as 'otel-desktop-viewer span <traceId> <spanId>'",
+		},
+		{
+			args:     []string{"span", "--trace-id=0123456789abcdef0123456789abcdef", "0000000000000001"},
+			wantHint: "Hint: pass the trace ID first as 'otel-desktop-viewer span <traceId> <spanId>'",
+		},
+		{
+			args:     []string{"logs", "--search", "timeout"},
+			wantHint: "Hint: use --body <text> to filter log bodies.",
+		},
+		{
+			args:     []string{"traces", "--status", "error"},
+			wantHint: "Hint: use --status-code <Unset|Ok|Error> to filter traces by span status.",
+		},
+		{
+			args:     []string{"trace", "0123456789abcdef0123456789abcdef", "--anchor", "latest"},
+			wantHint: "Hint: 'otel-desktop-viewer trace <traceId>' inspects the entire trace without time flags.",
+		},
+		{
+			args:     []string{"trace", "0123456789abcdef0123456789abcdef", "--all-time"},
+			wantHint: "Hint: 'otel-desktop-viewer trace <traceId>' inspects the entire trace without time flags.",
+		},
+		{
+			args:     []string{"query", "select 1", "--anchor", "latest"},
+			wantHint: "Hint: 'otel-desktop-viewer query' does not accept time flags. Apply timestamp bounds in SQL",
+		},
+		{
+			args:     []string{"query", "select 1", "--all-time"},
+			wantHint: "Hint: 'otel-desktop-viewer query' does not accept time flags. Apply timestamp bounds in SQL",
+		},
+	} {
+		t.Run(strings.Join(tc.args, " "), func(t *testing.T) {
+			out, _, err := execCLI(t, cliOptions{client: client, mergeErr: true}, tc.args...)
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), "unknown flag:")
+			assert.Contains(t, err.Error(), tc.wantHint)
+			assert.NotContains(t, err.Error(), ";")
+			assert.NotContains(t, err.Error(), "\u2014")
+			assert.Contains(t, out, "USAGE")
+		})
+	}
+
+	_, _, err := execCLI(t, cliOptions{client: client}, "logs", "--unknown-flag-no-hint")
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "unknown flag: --unknown-flag-no-hint")
+	assert.NotContains(t, err.Error(), "Hint:")
 }

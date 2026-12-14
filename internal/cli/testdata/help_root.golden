@@ -22,7 +22,7 @@ COMMANDS
   settings    ⚙️ Inspect or update viewer settings
 
 WORKFLOW
-  Start with stats and services to inspect stored counts, service names, and timestamps.
+  Start with stats, then services --all-time (or --anchor latest) to inspect stored counts, service names, and timestamps.
   Prefer metrics and metric --view for rates or quantiles (and traces or logs for records) before raw query SQL.
 
 VIEWER FLAGS
