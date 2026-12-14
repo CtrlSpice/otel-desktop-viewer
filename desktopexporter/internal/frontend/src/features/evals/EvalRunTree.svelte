@@ -964,15 +964,6 @@
       {/if}
     {/snippet}
 
-    {#snippet badge()}
-      <span
-        class="badge-count tabular-nums"
-        aria-label={`${visibleCases.length} test cases`}
-      >
-        [{visibleCases.length}]
-      </span>
-    {/snippet}
-
     {#snippet metaCenter()}
       {#if visibleFailedCaseIDs.length > 0}
         <ErrorNavigationBadge

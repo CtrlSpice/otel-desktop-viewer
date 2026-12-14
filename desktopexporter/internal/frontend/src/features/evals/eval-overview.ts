@@ -1672,7 +1672,9 @@ export type EvalOverviewFamilyLegendRow = {
 export type EvalOverviewLegendModel = {
   readonly families: readonly EvalOverviewFamilyLegendRow[]
   readonly reasoningLevels: readonly string[]
+  readonly reasoningCounts: ReadonlyMap<string, number>
   readonly promptLevels: readonly string[]
+  readonly promptCounts: ReadonlyMap<string, number>
 }
 
 export type EvalOverviewLegendFilterState = {
@@ -1841,8 +1843,8 @@ export function buildOverviewLegendModel(options: {
       bestScore: number | null
     }
   >()
-  const reasoningSet = new Set<string>()
-  const promptSet = new Set<string>()
+  const reasoningCounts = new Map<string, number>()
+  const promptCounts = new Map<string, number>()
 
   for (const run of runs) {
     const { key, label } = resolveOverviewRunFamily(run)
@@ -1870,10 +1872,14 @@ export function buildOverviewLegendModel(options: {
     }
 
     const effort = extractEvalRunReasoningEffort(run)
-    if (effort) reasoningSet.add(effort)
+    if (effort) {
+      reasoningCounts.set(effort, (reasoningCounts.get(effort) ?? 0) + 1)
+    }
 
     const prompt = run.promptVariant?.trim()
-    if (prompt) promptSet.add(prompt)
+    if (prompt) {
+      promptCounts.set(prompt, (promptCounts.get(prompt) ?? 0) + 1)
+    }
   }
 
   const families: EvalOverviewFamilyLegendRow[] = []
@@ -1911,10 +1917,12 @@ export function buildOverviewLegendModel(options: {
   })
 
   const reasoningLevels =
-    reasoningSet.size > 1 ? [...reasoningSet].sort(compareReasoningLevels) : []
+    reasoningCounts.size > 1
+      ? [...reasoningCounts.keys()].sort(compareReasoningLevels)
+      : []
   const promptLevels =
-    promptSet.size > 1
-      ? [...promptSet].sort((a, b) =>
+    promptCounts.size > 1
+      ? [...promptCounts.keys()].sort((a, b) =>
           a.localeCompare(b, undefined, { numeric: true, sensitivity: 'base' })
         )
       : []
@@ -1922,7 +1930,9 @@ export function buildOverviewLegendModel(options: {
   return {
     families,
     reasoningLevels,
+    reasoningCounts,
     promptLevels,
+    promptCounts,
   }
 }
 

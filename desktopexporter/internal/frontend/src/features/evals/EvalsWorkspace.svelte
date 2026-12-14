@@ -260,6 +260,7 @@
   import { SvelteMap, SvelteSet } from 'svelte/reactivity'
   import { HugeiconsIcon } from '@hugeicons/svelte'
   import {
+    ArrowDown01Icon,
     ChartScatterIcon,
     FilterIcon,
     Tag01Icon,
@@ -3696,6 +3697,34 @@
   </IconButton>
 {/snippet}
 
+{#snippet reasoningFilterFooter(close: () => void)}
+  <button
+    type="button"
+    class="btn btn-ghost btn-sm text-sm font-normal"
+    aria-label="Clear reasoning filter"
+    onclick={() => {
+      selectedReasoningLevels.clear()
+      close()
+    }}
+  >
+    Clear
+  </button>
+{/snippet}
+
+{#snippet promptFilterFooter(close: () => void)}
+  <button
+    type="button"
+    class="btn btn-ghost btn-sm text-sm font-normal"
+    aria-label="Clear prompt filter"
+    onclick={() => {
+      selectedPromptVariants.clear()
+      close()
+    }}
+  >
+    Clear
+  </button>
+{/snippet}
+
 {#snippet evalOverviewSummary()}
   {@const hasLegendControls =
     overviewLegendModel.reasoningLevels.length > 0 ||
@@ -3720,6 +3749,8 @@
     {#if overviewLegendModel.families.length > 0}
       <div
         class="eval-overview-legend__families"
+        class:eval-overview-legend__families--two-col={overviewLegendModel
+          .families.length > 4}
         role="group"
         aria-label="Model families"
       >
@@ -3754,51 +3785,97 @@
     {#if hasLegendControls}
       <div class="eval-overview-legend__controls">
         {#if overviewLegendModel.reasoningLevels.length > 0}
-          <div class="eval-overview-legend__slice">
-            <span class="eval-overview-legend__heading">Reasoning</span>
-            <div
-              class="eval-overview-legend__pills"
-              role="group"
-              aria-label="Reasoning"
-            >
-              {#each overviewLegendModel.reasoningLevels as level (level)}
-                {@const selected = selectedReasoningLevels.has(level)}
-                <button
-                  type="button"
-                  class="eval-overview-legend__pill item-state"
-                  aria-pressed={selected}
-                  onclick={() =>
-                    toggleStringSet(selectedReasoningLevels, level)}
-                >
-                  {level}
-                </button>
-              {/each}
+          <FilterPopover
+            label="Reasoning"
+            anchor="inward"
+            showHeader={false}
+            showCount={true}
+            count={selectedReasoningLevels.size}
+            triggerClass="chart-axis-control__trigger"
+            popoverClass="chart-axis-control__menu"
+            footer={selectedReasoningLevels.size > 0
+              ? reasoningFilterFooter
+              : undefined}
+          >
+            {#snippet indicator(open)}
+              <HugeiconsIcon
+                icon={ArrowDown01Icon}
+                size={13}
+                strokeWidth={1.75}
+                class="popover-indicator shrink-0 {open
+                  ? 'popover-indicator--open'
+                  : ''}"
+                aria-hidden="true"
+              />
+            {/snippet}
+
+            <div class="chart-axis-control__popover">
+              <div class="filter-options chart-axis-control__options">
+                {#each overviewLegendModel.reasoningLevels as level (level)}
+                  {@const count =
+                    overviewLegendModel.reasoningCounts.get(level) ?? 0}
+                  <FilterOption
+                    label={`Reasoning ${level} [${count}]`}
+                    selected={selectedReasoningLevels.has(level)}
+                    onclick={() =>
+                      toggleStringSet(selectedReasoningLevels, level)}
+                  >
+                    <span class="min-w-0 flex-1 truncate">{level}</span>
+                    <span class="shrink-0 tabular-nums text-subtle">
+                      [{count}]
+                    </span>
+                  </FilterOption>
+                {/each}
+              </div>
             </div>
-          </div>
+          </FilterPopover>
         {/if}
 
         {#if overviewLegendModel.promptLevels.length > 0}
-          <div class="eval-overview-legend__slice">
-            <span class="eval-overview-legend__heading">Prompt</span>
-            <div
-              class="eval-overview-legend__pills"
-              role="group"
-              aria-label="Prompt"
-            >
-              {#each overviewLegendModel.promptLevels as prompt (prompt)}
-                {@const selected = selectedPromptVariants.has(prompt)}
-                <button
-                  type="button"
-                  class="eval-overview-legend__pill item-state"
-                  aria-pressed={selected}
-                  onclick={() =>
-                    toggleStringSet(selectedPromptVariants, prompt)}
-                >
-                  {prompt}
-                </button>
-              {/each}
+          <FilterPopover
+            label="Prompt"
+            anchor="inward"
+            showHeader={false}
+            showCount={true}
+            count={selectedPromptVariants.size}
+            triggerClass="chart-axis-control__trigger"
+            popoverClass="chart-axis-control__menu"
+            footer={selectedPromptVariants.size > 0
+              ? promptFilterFooter
+              : undefined}
+          >
+            {#snippet indicator(open)}
+              <HugeiconsIcon
+                icon={ArrowDown01Icon}
+                size={13}
+                strokeWidth={1.75}
+                class="popover-indicator shrink-0 {open
+                  ? 'popover-indicator--open'
+                  : ''}"
+                aria-hidden="true"
+              />
+            {/snippet}
+
+            <div class="chart-axis-control__popover">
+              <div class="filter-options chart-axis-control__options">
+                {#each overviewLegendModel.promptLevels as prompt (prompt)}
+                  {@const count =
+                    overviewLegendModel.promptCounts.get(prompt) ?? 0}
+                  <FilterOption
+                    label={`Prompt ${prompt} [${count}]`}
+                    selected={selectedPromptVariants.has(prompt)}
+                    onclick={() =>
+                      toggleStringSet(selectedPromptVariants, prompt)}
+                  >
+                    <span class="min-w-0 flex-1 truncate">{prompt}</span>
+                    <span class="shrink-0 tabular-nums text-subtle">
+                      [{count}]
+                    </span>
+                  </FilterOption>
+                {/each}
+              </div>
             </div>
-          </div>
+          </FilterPopover>
         {/if}
       </div>
     {/if}
@@ -4613,9 +4690,8 @@
   }
 
   .eval-overview-legend {
-    @apply flex w-full min-w-0 flex-wrap items-center justify-center;
-    column-gap: clamp(1rem, 2.4vw, 2.25rem);
-    row-gap: 0.375rem;
+    @apply flex min-w-0 flex-col items-start;
+    gap: 0.375rem;
   }
 
   .eval-overview-legend__error {
@@ -4623,28 +4699,42 @@
   }
 
   .eval-overview-legend__controls {
-    @apply flex min-w-0 flex-wrap items-center justify-center gap-x-3 gap-y-1;
+    @apply flex min-w-0 flex-wrap items-center;
+    gap: 0.375rem;
   }
 
-  .eval-overview-legend__slice {
-    @apply flex min-w-0 shrink-0 flex-wrap items-center gap-1.5;
+  .eval-overview-legend__controls
+    :global(.chart-axis-control__trigger.text-primary) {
+    color: var(--color-primary);
   }
 
-  .eval-overview-legend__heading {
-    @apply shrink-0 text-xs font-normal;
-    color: var(--color-subtle);
+  .chart-axis-control__popover {
+    @apply grid min-w-0;
+    gap: 0.125rem;
+  }
+
+  .chart-axis-control__options {
+    @apply min-w-0;
+    gap: 0.125rem;
   }
 
   .eval-overview-legend__families {
-    @apply flex min-w-0 flex-wrap items-center justify-center;
-    column-gap: clamp(0.75rem, 2.2vw, 2rem);
-    row-gap: 0.375rem;
+    display: grid;
+    grid-template-columns: max-content;
+    justify-items: start;
+    column-gap: 0.625rem;
+    row-gap: 0.125rem;
+    margin-left: -0.375rem;
+  }
+
+  .eval-overview-legend__families--two-col {
+    grid-template-columns: repeat(2, max-content);
   }
 
   .eval-overview-legend__family {
     @apply inline-flex min-w-0 shrink-0 cursor-pointer items-center gap-1.5 rounded-md border-0 bg-transparent font-sans text-xs font-normal;
     color: var(--color-base-content);
-    padding: 0.1875rem 0.5rem;
+    padding: 0.1875rem 0.375rem;
     transition:
       background-color var(--motion-feedback-duration)
         var(--motion-settle-easing),
@@ -4672,26 +4762,5 @@
 
   .eval-overview-legend__name {
     @apply min-w-0 truncate;
-  }
-
-  .eval-overview-legend__pills {
-    @apply flex min-w-0 flex-wrap gap-1;
-  }
-
-  .eval-overview-legend__pill {
-    @apply max-w-full cursor-pointer truncate border-0 font-sans text-xs font-normal;
-    --item-idle-bg: color-mix(in oklab, var(--color-base-200) 75%, transparent);
-    border-radius: var(--radius-md);
-    padding: 0.0625rem 0.4375rem;
-    color: var(--color-subtle);
-  }
-
-  .eval-overview-legend__pill[aria-pressed='true'] {
-    color: var(--color-base-content);
-  }
-
-  .eval-overview-legend__pill:focus-visible {
-    outline: var(--focus-ring-width) solid var(--focus-ring-color);
-    outline-offset: 1px;
   }
 </style>

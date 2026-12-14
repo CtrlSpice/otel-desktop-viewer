@@ -1136,7 +1136,7 @@ describe('EvalsWorkspace and EvalRunTree', () => {
     expect(toolStepCells2[1]?.textContent?.trim()).toBe('1')
     expect(toolStepCells2[1]).toHaveClass('text-error')
 
-    // Sticky table tfoot is omitted; visible test-case count [3] sits in PaneHeader.
+    // Sticky table tfoot and PaneHeader case-count badge are omitted cleanly.
     expect(
       screen.queryByRole('row', { name: 'Totals for shown test cases' })
     ).toBeNull()
@@ -1144,8 +1144,8 @@ describe('EvalsWorkspace and EvalRunTree', () => {
     expect(
       within(
         screen.getByRole('region', { name: 'Evaluation results' })
-      ).getByLabelText('3 test cases')
-    ).toHaveTextContent('[3]')
+      ).queryByLabelText(/test cases/i)
+    ).toBeNull()
 
     // Forbidden invented labels never appear anywhere.
     expect(document.body.textContent).not.toContain('Partial')
@@ -2305,7 +2305,7 @@ describe('EvalsWorkspace and EvalRunTree', () => {
       )
     ).toBeVisible()
 
-    // Table renders zero tfoot totals and shows visible count in PaneHeader.
+    // Table renders zero tfoot totals and omits header case-count badge.
     const runGrid = screen.getByRole('treegrid')
     expect(
       within(runGrid).queryByRole('row', {
@@ -2313,9 +2313,7 @@ describe('EvalsWorkspace and EvalRunTree', () => {
       })
     ).toBeNull()
     expect(runGrid.querySelector('tfoot')).toBeNull()
-    expect(
-      within(resultsHeader).getByLabelText('1 test cases')
-    ).toHaveTextContent('[1]')
+    expect(within(resultsHeader).queryByLabelText(/test cases/i)).toBeNull()
 
     // EvalDetails shows stored case.metadata inline inside Result without duplicating model or run_name.
     expect(
@@ -3112,9 +3110,7 @@ describe('EvalsWorkspace and EvalRunTree', () => {
     expect(
       within(grid).queryByRole('row', { name: 'Totals for shown test cases' })
     ).toBeNull()
-    expect(
-      within(resultsPaneHeader).getByLabelText('1 test cases')
-    ).toHaveTextContent('[1]')
+    expect(within(resultsPaneHeader).queryByLabelText(/test cases/i)).toBeNull()
 
     // Clear search reloads getEvalRun without a query, hides [1 matching case], and restores all cases.
     await fireEvent.click(screen.getByRole('button', { name: 'Clear search' }))
@@ -3123,9 +3119,6 @@ describe('EvalsWorkspace and EvalRunTree', () => {
         grid.querySelector('tr[data-eval-row-id="case:case-checkout"]')
       ).not.toBeNull()
       expect(within(runCard as HTMLElement).queryByText(/matching/)).toBeNull()
-      expect(
-        within(resultsPaneHeader).getByLabelText('3 test cases')
-      ).toHaveTextContent('[3]')
     })
     expect(screen.getByText('search evals...')).toBeInTheDocument()
 
@@ -3930,8 +3923,8 @@ describe('EvalsWorkspace and EvalRunTree', () => {
     expect(
       within(
         screen.getByRole('region', { name: 'Evaluation results' })
-      ).getByLabelText('4 test cases')
-    ).toHaveTextContent('[4]')
+      ).queryByLabelText(/test cases/i)
+    ).toBeNull()
 
     view.unmount()
   })
@@ -4290,10 +4283,10 @@ describe('EvalsWorkspace and EvalRunTree', () => {
       overviewRegion.querySelector('.eval-overview-legend__footer')
     ).toBeNull()
     expect(
-      within(overviewRegion).queryByRole('group', { name: 'Reasoning' })
+      within(overviewRegion).queryByRole('button', { name: /^Reasoning/ })
     ).toBeNull()
     expect(
-      within(overviewRegion).queryByRole('group', { name: 'Prompt' })
+      within(overviewRegion).queryByRole('button', { name: /^Prompt/ })
     ).toBeNull()
     expect(
       within(overviewRegion).queryByRole('button', { name: 'Reset' })
@@ -5264,7 +5257,7 @@ describe('EvalsWorkspace and EvalRunTree', () => {
     })
 
     await waitFor(() => {
-      // Filtered to repeatCase only so header badge [1] recomputes over visibleCases cleanly without tfoot
+      // Filtered to repeatCase only without tfoot or header case-count badge
       expect(
         grid.querySelector('tr[data-eval-row-id="case:case-second"]')
       ).toBeNull()
@@ -5274,8 +5267,8 @@ describe('EvalsWorkspace and EvalRunTree', () => {
       expect(
         within(
           screen.getByRole('region', { name: 'Evaluation results' })
-        ).getByLabelText('1 test cases')
-      ).toHaveTextContent('[1]')
+        ).queryByLabelText(/test cases/i)
+      ).toBeNull()
       // Automatically selects the failing repeat row (res-fail) while preserving truthful case pass ratio (1/2 pass)
       const caseRow = grid.querySelector(
         'tr[data-eval-row-id="case:case-repeats"]'
@@ -7700,7 +7693,7 @@ describe('EvalsWorkspace and EvalRunTree', () => {
     view2.unmount()
   })
 
-  it('renders conditional Reasoning and Prompt pills in Overview legend, slices scatter points and frontier live, and shares family gradient ink colours', async () => {
+  it('renders conditional Reasoning and Prompt dropdowns in Overview legend, slices scatter points and frontier live, and shares family gradient ink colours', async () => {
     setTestUrl('/evals')
     const [baseGpt5] = makeSummaryRuns()
     const runs: EvalRunSummary[] = [
@@ -7798,26 +7791,29 @@ describe('EvalsWorkspace and EvalRunTree', () => {
       ).toBeNull()
     })
 
-    // Legend omits Variant and uses strictly Model families, Reasoning, and Prompt.
+    // Legend omits Variant and uses Model families on the left plus Reasoning and Prompt dropdowns.
     expect(overviewRegion.textContent).not.toMatch(/\bVariant\b/)
-    const reasoningGroup = within(overviewRegion).getByRole('group', {
-      name: 'Reasoning',
+    const reasoningBtn = within(overviewRegion).getByRole('button', {
+      name: /^Reasoning filter$/,
     })
-    const promptGroup = within(overviewRegion).getByRole('group', {
-      name: 'Prompt',
+    const promptBtn = within(overviewRegion).getByRole('button', {
+      name: /^Prompt filter$/,
+    })
+    expect(reasoningBtn).toBeVisible()
+    expect(promptBtn).toBeVisible()
+
+    // Open Reasoning dropdown and verify level options with counts.
+    await fireEvent.click(reasoningBtn)
+    const reasoningMenu = within(overviewRegion).getByRole('group', {
+      name: 'Reasoning options',
     })
     expect(
-      within(reasoningGroup).getByRole('button', { name: 'low' })
+      within(reasoningMenu).getByRole('button', { name: 'Reasoning low [2]' })
     ).toBeVisible()
-    expect(
-      within(reasoningGroup).getByRole('button', { name: 'high' })
-    ).toBeVisible()
-    expect(
-      within(promptGroup).getByRole('button', { name: 'concise' })
-    ).toBeVisible()
-    expect(
-      within(promptGroup).getByRole('button', { name: 'guided' })
-    ).toBeVisible()
+    const reasoningHighOption = within(reasoningMenu).getByRole('button', {
+      name: 'Reasoning high [2]',
+    })
+    expect(reasoningHighOption).toBeVisible()
 
     // Left run cards share the exact same model-family colour for both Claude runs, distinct from GPT and DeepSeek.
     const claudeCardLow = document.querySelector<HTMLElement>(
@@ -7846,12 +7842,9 @@ describe('EvalsWorkspace and EvalRunTree', () => {
     )
 
     // Filtering by Reasoning = high narrows to 2 matching runs and updates Pareto frontier.
-    await fireEvent.click(
-      within(reasoningGroup).getByRole('button', { name: 'high' })
-    )
-    expect(
-      within(reasoningGroup).getByRole('button', { name: 'high' })
-    ).toHaveAttribute('aria-pressed', 'true')
+    await fireEvent.click(reasoningHighOption)
+    expect(reasoningHighOption).toHaveAttribute('aria-pressed', 'true')
+    expect(reasoningBtn).toHaveTextContent('[1]')
     expect(
       overviewRegion.querySelectorAll('.eval-pareto-dot__hit')
     ).toHaveLength(2)
@@ -7861,11 +7854,21 @@ describe('EvalsWorkspace and EvalRunTree', () => {
     expect(
       overviewRegion.querySelector('[data-scatter-run-id="run-gpt-high"]')
     ).not.toBeNull()
+    await fireEvent.click(reasoningBtn)
 
     // Combining with Prompt = concise narrows to 0 matches and displays active-legend empty message.
-    await fireEvent.click(
-      within(promptGroup).getByRole('button', { name: 'concise' })
-    )
+    await fireEvent.click(promptBtn)
+    const promptMenu = within(overviewRegion).getByRole('group', {
+      name: 'Prompt options',
+    })
+    const promptConciseOption = within(promptMenu).getByRole('button', {
+      name: 'Prompt concise [2]',
+    })
+    expect(
+      within(promptMenu).getByRole('button', { name: 'Prompt guided [2]' })
+    ).toBeVisible()
+    await fireEvent.click(promptConciseOption)
+    expect(promptBtn).toHaveTextContent('[1]')
     expect(
       within(overviewRegion).getByText(
         'No runs match the active legend filters.'
@@ -7876,10 +7879,13 @@ describe('EvalsWorkspace and EvalRunTree', () => {
     ).toBeNull()
 
     await fireEvent.click(
-      within(promptGroup).getByRole('button', { name: 'concise' })
+      within(promptMenu).getByRole('button', { name: 'Clear prompt filter' })
     )
+    await fireEvent.click(reasoningBtn)
     await fireEvent.click(
-      within(reasoningGroup).getByRole('button', { name: 'high' })
+      within(reasoningMenu).getByRole('button', {
+        name: 'Clear reasoning filter',
+      })
     )
     expect(
       overviewRegion.querySelectorAll('.eval-pareto-dot__hit')
@@ -7888,7 +7894,7 @@ describe('EvalsWorkspace and EvalRunTree', () => {
     view.unmount()
   })
 
-  it('renders centered family legend above 110px overview chart and places Base picker in Compare Tree header', async () => {
+  it('renders left family legend beside overview chart and places Base picker in Compare Tree header', async () => {
     const [baseGpt5] = makeSummaryRuns()
     const runs: EvalRunSummary[] = [
       {
@@ -8009,9 +8015,7 @@ describe('EvalsWorkspace and EvalRunTree', () => {
           name: 'Exit compare mode, 2 runs',
         })
       ).toBeVisible()
-      expect(
-        within(compareHeader).getByLabelText('3 test cases')
-      ).toHaveTextContent('[3]')
+      expect(within(compareHeader).queryByLabelText(/test cases/i)).toBeNull()
       const compareDetails = screen.getByRole('region', {
         name: 'Evaluation comparison details',
       })

@@ -61,7 +61,7 @@
   <button
     bind:this={trigger}
     type="button"
-    class="eval-overview-base-picker__trigger chart-axis-control__trigger"
+    class="eval-overview-base-picker__trigger"
     aria-label={`Base ${currentBase.label}`}
     aria-expanded={open}
     aria-controls={popoverID}
@@ -118,9 +118,34 @@
 <style lang="postcss">
   @reference "../../app.css";
 
-  :global(.eval-overview-base-picker__trigger) {
+  .eval-overview-base-picker__trigger {
+    @apply inline-flex min-w-0 cursor-pointer items-center gap-1 border-0 font-normal whitespace-nowrap transition-colors;
     max-width: min(16rem, 42cqi, 100%);
-    min-width: 0;
+    height: 1.5rem;
+    min-height: 1.5rem;
+    padding-inline: 0.5rem;
+    border-radius: var(--radius-lg);
+    font-size: 0.75rem;
+    line-height: 1rem;
+    color: var(--color-base-content);
+    background-color: color-mix(
+      in srgb,
+      var(--color-highlight-low) 65%,
+      transparent
+    );
+  }
+
+  @media (hover: hover) {
+    .eval-overview-base-picker__trigger:hover {
+      background-color: var(--color-highlight-low);
+      color: var(--color-base-content);
+    }
+  }
+
+  .eval-overview-base-picker__trigger[aria-expanded='true'],
+  .eval-overview-base-picker__trigger:focus-visible {
+    background-color: var(--color-highlight-med);
+    color: var(--color-base-content);
   }
 
   .eval-overview-base-picker__dot {

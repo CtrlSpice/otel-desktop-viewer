@@ -579,12 +579,12 @@ describe('EvalCompareTree', () => {
     expect(toolTds[2]?.textContent?.trim()).toBe('')
     expect(toolTds[3]?.textContent?.trim()).toBe('')
 
-    // Sticky table tfoot is omitted; visible test-case count [2] sits in PaneHeader.
+    // Sticky table tfoot and PaneHeader case-count badge are omitted cleanly.
     expect(
       within(grid).queryByRole('row', { name: 'Totals for shown test cases' })
     ).toBeNull()
     expect(grid.querySelector('tfoot')).toBeNull()
-    expect(screen.getByLabelText('2 test cases')).toHaveTextContent('[2]')
+    expect(screen.queryByLabelText(/test cases/i)).toBeNull()
   })
 
   it('renders 3+ runs with [P/N pass], ASCII min to max ranges, and blank Depth 0 metric deltas when optional columns are enabled', async () => {
@@ -709,7 +709,7 @@ describe('EvalCompareTree', () => {
     expect(
       within(grid).queryByRole('row', { name: 'Totals for shown test cases' })
     ).toBeNull()
-    expect(screen.getByLabelText('2 test cases')).toHaveTextContent('[2]')
+    expect(screen.queryByLabelText(/test cases/i)).toBeNull()
   })
 
   it('keeps stored run names verbatim with subtle trailing model qualifiers and aligns sourceCaseID without [0 to 0 pass]', () => {
@@ -900,7 +900,7 @@ describe('EvalCompareTree', () => {
     expect(
       within(grid).queryByRole('row', { name: 'Totals for shown test cases' })
     ).toBeNull()
-    expect(screen.getByLabelText('1 test cases')).toHaveTextContent('[1]')
+    expect(screen.queryByLabelText(/test cases/i)).toBeNull()
   })
 
   it('shows unhydrated stepCount chevrons on Depth-1 runs and requests lazy step hydration with that run case ID', async () => {
@@ -1749,7 +1749,7 @@ describe('EvalCompareTree', () => {
     expect(
       within(grid).queryByRole('row', { name: 'Totals for shown test cases' })
     ).toBeNull()
-    expect(screen.getByLabelText('2 test cases')).toHaveTextContent('[2]')
+    expect(screen.queryByLabelText(/test cases/i)).toBeNull()
   })
 
   it('renders compact TraceReferenceLinks in expanded step rows when step traceId is stored and keeps unlinked steps blank', async () => {
@@ -2170,7 +2170,7 @@ describe('EvalCompareTree', () => {
       expect(
         within(grid).queryByRole('row', { name: 'Totals for shown test cases' })
       ).toBeNull()
-      expect(screen.getByLabelText('1 test cases')).toHaveTextContent('[1]')
+      expect(screen.queryByLabelText(/test cases/i)).toBeNull()
     } finally {
       if (desc) {
         Object.defineProperty(HTMLElement.prototype, 'clientWidth', desc)
@@ -2445,11 +2445,11 @@ describe('EvalCompareTree', () => {
       grid.querySelector('tr[data-eval-compare-row-id="case:b-2"]')
     ).toBeNull()
 
-    // Header count [K] and Regression navigation recompute strictly over visibleCases without a table tfoot.
+    // Regression navigation recomputes strictly over visibleCases without a table tfoot or header case-count badge.
     expect(
       within(grid).queryByRole('row', { name: 'Totals for shown test cases' })
     ).toBeNull()
-    expect(screen.getByLabelText('1 test cases')).toHaveTextContent('[1]')
+    expect(screen.queryByLabelText(/test cases/i)).toBeNull()
     expect(
       screen.getByRole('group', { name: 'Regression navigation' })
     ).toHaveTextContent('[1/1 regressed]')

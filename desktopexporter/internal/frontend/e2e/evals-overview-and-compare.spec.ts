@@ -657,10 +657,10 @@ test('renders collapsible Pareto overview with log X-axis, 2D brush-to-compare, 
     overviewSection.locator('.eval-overview-legend__footer')
   ).toHaveCount(0)
   await expect(
-    overviewSection.getByRole('group', { name: 'Reasoning' })
+    overviewSection.getByRole('button', { name: /^Reasoning/ })
   ).toHaveCount(0)
   await expect(
-    overviewSection.getByRole('group', { name: 'Prompt' })
+    overviewSection.getByRole('button', { name: /^Prompt/ })
   ).toHaveCount(0)
   await expect(
     overviewSection.getByRole('button', { name: 'Reset' })
@@ -674,38 +674,38 @@ test('renders collapsible Pareto overview with log X-axis, 2D brush-to-compare, 
   const overviewStripGeom = await overviewSection.evaluate(section => {
     const layoutEl = section.querySelector('.eval-pareto-chart__layout')!
     const mainEl = section.querySelector('.eval-pareto-chart__main')!
+    const chartColEl = section.querySelector('.eval-pareto-chart__chart-col')!
     const legendEl = section.querySelector('.eval-pareto-chart__legend')!
     const yCtrlEl = section.querySelector('.eval-pareto-chart__y-control')!
     const xCtrlEl = section.querySelector('.eval-pareto-chart__x-control')!
     const legendWrap = legendEl.querySelector('.eval-overview-legend')!
     const familyBtn = legendEl.querySelector('.eval-overview-legend__family')!
+    const familyDot = familyBtn.querySelector('.eval-overview-legend__dot')!
     const nameEl = familyBtn.querySelector('.eval-overview-legend__name')!
     const familyStyle = getComputedStyle(familyBtn)
     const nameStyle = getComputedStyle(nameEl)
+    const chartColRect = chartColEl.getBoundingClientRect()
     const mainRect = mainEl.getBoundingClientRect()
     const legendRect = legendEl.getBoundingClientRect()
     const yCtrlRect = yCtrlEl.getBoundingClientRect()
     const xCtrlRect = xCtrlEl.getBoundingClientRect()
-    const legendTopGeom = {
+    return {
       layoutDisplay: getComputedStyle(layoutEl).display,
       layoutDirection: getComputedStyle(layoutEl).flexDirection,
       legendDisplay: getComputedStyle(legendWrap).display,
       legendDirection: getComputedStyle(legendWrap).flexDirection,
-      legendBottom: legendRect.bottom,
-      legendLeft: legendRect.left,
+      legendTop: legendRect.top,
       legendRight: legendRect.right,
-      legendCenterX: (legendRect.left + legendRect.right) / 2,
-      familyLeft: familyBtn.getBoundingClientRect().left,
-      familyRight: familyBtn.getBoundingClientRect().right,
-      familyCenterX:
-        (familyBtn.getBoundingClientRect().left +
-          familyBtn.getBoundingClientRect().right) /
-        2,
+      legendDotLeft: familyDot.getBoundingClientRect().left,
+      legendLeft: legendRect.left,
+      chartColLeft: chartColRect.left,
       mainTop: mainRect.top,
+      mainLeft: mainRect.left,
       mainRight: mainRect.right,
       mainHeight: mainRect.height,
       yCtrlLeft: yCtrlRect.left,
       yCtrlTop: yCtrlRect.top,
+      yCtrlBottom: yCtrlRect.bottom,
       xCtrlLeft: xCtrlRect.left,
       xCtrlRight: xCtrlRect.right,
       xCtrlBottom: xCtrlRect.bottom,
@@ -715,23 +715,25 @@ test('renders collapsible Pareto overview with log X-axis, 2D brush-to-compare, 
       nameFontWeight: nameStyle.fontWeight,
       theme: document.documentElement.getAttribute('data-theme') ?? '',
     }
-    return legendTopGeom
   })
   expect(overviewStripGeom.layoutDisplay).toBe('flex')
-  expect(overviewStripGeom.layoutDirection).toBe('column')
+  expect(overviewStripGeom.layoutDirection).toBe('row')
   expect(overviewStripGeom.legendDisplay).toBe('flex')
-  expect(overviewStripGeom.legendDirection).toBe('row')
+  expect(overviewStripGeom.legendDirection).toBe('column')
   expect(
-    Math.abs(overviewStripGeom.familyCenterX - overviewStripGeom.legendCenterX)
-  ).toBeLessThanOrEqual(4)
-  expect(overviewStripGeom.legendBottom).toBeLessThanOrEqual(
+    Math.abs(overviewStripGeom.legendDotLeft - overviewStripGeom.legendLeft)
+  ).toBeLessThanOrEqual(2)
+  expect(
+    overviewStripGeom.chartColLeft - overviewStripGeom.legendRight
+  ).toBeGreaterThanOrEqual(16)
+  expect(
+    Math.abs(overviewStripGeom.yCtrlLeft - overviewStripGeom.mainLeft)
+  ).toBeLessThanOrEqual(2)
+  expect(overviewStripGeom.yCtrlBottom).toBeLessThanOrEqual(
     overviewStripGeom.mainTop + 1
   )
-  expect(overviewStripGeom.legendBottom).toBeLessThanOrEqual(
-    overviewStripGeom.yCtrlTop + 1
-  )
   expect(
-    Math.abs(overviewStripGeom.legendRight - overviewStripGeom.xCtrlRight)
+    Math.abs(overviewStripGeom.legendTop - overviewStripGeom.yCtrlTop)
   ).toBeLessThanOrEqual(2)
   expect(overviewStripGeom.mainHeight).toBeGreaterThanOrEqual(108)
   expect(overviewStripGeom.mainHeight).toBeLessThanOrEqual(114)
@@ -868,6 +870,9 @@ test('renders collapsible Pareto overview with log X-axis, 2D brush-to-compare, 
       }
     }
     ticks.sort((a, b) => a.left - b.left)
+    const mainLeft = root
+      .querySelector('.eval-pareto-chart__main')!
+      .getBoundingClientRect().left
     return {
       gridCount: lines.length,
       gridStrokeWidths: lines.map(el => getComputedStyle(el).strokeWidth),
@@ -882,11 +887,11 @@ test('renders collapsible Pareto overview with log X-axis, 2D brush-to-compare, 
       layoutTop: root
         .querySelector('.eval-pareto-chart__layout')!
         .getBoundingClientRect().top,
+      mainLeft,
       yCtrlLeft: yCtrl.left,
       yCtrlTop: yCtrl.top,
       yCtrlBottom: yCtrl.bottom,
       yCtrlRight: yCtrl.right,
-      legendBottom: legendRect.bottom,
       legendRight: legendRect.right,
       yTicks,
       ticks,
@@ -898,25 +903,18 @@ test('renders collapsible Pareto overview with log X-axis, 2D brush-to-compare, 
   expect(paretoGridGeom.gridCount).toBe(2)
   expect(paretoGridGeom.axesHeight).toBeGreaterThanOrEqual(78)
   expect(paretoGridGeom.axesHeight).toBeLessThanOrEqual(86)
-  expect(paretoGridGeom.yCtrlRight).toBeLessThan(paretoGridGeom.axesLeft - 4)
+  expect(
+    Math.abs(paretoGridGeom.yCtrlLeft - paretoGridGeom.mainLeft)
+  ).toBeLessThanOrEqual(2)
+  expect(paretoGridGeom.yCtrlBottom).toBeLessThanOrEqual(paretoGridGeom.axesTop)
+  expect(paretoGridGeom.yCtrlLeft).toBeGreaterThanOrEqual(
+    paretoGridGeom.legendRight + 16
+  )
   expect(paretoGridGeom.yTicks.length).toBe(3)
   for (const yTick of paretoGridGeom.yTicks) {
-    expect(yTick.left).toBeGreaterThan(paretoGridGeom.yCtrlRight + 2)
+    expect(yTick.left).toBeGreaterThanOrEqual(paretoGridGeom.mainLeft - 1)
     expect(yTick.right).toBeLessThan(paretoGridGeom.axesLeft)
   }
-  expect(paretoGridGeom.legendBottom).toBeLessThanOrEqual(
-    paretoGridGeom.yCtrlTop + 1
-  )
-  expect(paretoGridGeom.legendBottom).toBeLessThanOrEqual(
-    paretoGridGeom.axesTop
-  )
-  expect(
-    Math.abs(paretoGridGeom.legendRight - paretoGridGeom.xCtrlRight)
-  ).toBeLessThanOrEqual(2)
-  expect(paretoGridGeom.yCtrlTop).toBeLessThanOrEqual(paretoGridGeom.axesTop)
-  expect(paretoGridGeom.yCtrlBottom).toBeGreaterThanOrEqual(
-    paretoGridGeom.axesTop
-  )
   expect(
     Math.abs(paretoGridGeom.xCtrlCenterY - paretoGridGeom.axesBottom)
   ).toBeLessThanOrEqual(3)
@@ -1126,12 +1124,14 @@ test('renders collapsible Pareto overview with log X-axis, 2D brush-to-compare, 
     const leading = region
       .querySelector('.pane-header__leading')!
       .getBoundingClientRect()
-    const baseTrigger = region
-      .querySelector('.eval-overview-base-picker__trigger')!
-      .getBoundingClientRect()
-    const exitPill = region
-      .querySelector('.eval-compare-tree__exit-pill')!
-      .getBoundingClientRect()
+    const baseTriggerEl = region.querySelector(
+      '.eval-overview-base-picker__trigger'
+    )!
+    const exitPillEl = region.querySelector('.eval-compare-tree__exit-pill')!
+    const baseTrigger = baseTriggerEl.getBoundingClientRect()
+    const exitPill = exitPillEl.getBoundingClientRect()
+    const baseStyle = getComputedStyle(baseTriggerEl)
+    const exitStyle = getComputedStyle(exitPillEl)
     const titleEl = region.querySelector('.pane-header__title')
     return {
       hasTitle: titleEl !== null,
@@ -1144,6 +1144,12 @@ test('renders collapsible Pareto overview with log X-axis, 2D brush-to-compare, 
       headerBottom: headerRect.bottom,
       baseTop: baseTrigger.top,
       baseBottom: baseTrigger.bottom,
+      baseHeight: baseTrigger.height,
+      exitHeight: exitPill.height,
+      baseRadius: baseStyle.borderTopLeftRadius,
+      exitRadius: exitStyle.borderTopLeftRadius,
+      baseBg: baseStyle.backgroundColor,
+      exitBg: exitStyle.backgroundColor,
     }
   })
   expect(baseTreeHeaderGeom.hasTitle).toBe(false)
@@ -1159,6 +1165,13 @@ test('renders collapsible Pareto overview with log X-axis, 2D brush-to-compare, 
   expect(baseTreeHeaderGeom.baseBottom).toBeLessThanOrEqual(
     baseTreeHeaderGeom.headerBottom + 1
   )
+  expect(baseTreeHeaderGeom.baseRadius).toBe(baseTreeHeaderGeom.exitRadius)
+  expect(baseTreeHeaderGeom.baseRadius).toBe('8px')
+  expect(
+    Math.abs(baseTreeHeaderGeom.baseHeight - baseTreeHeaderGeom.exitHeight)
+  ).toBeLessThanOrEqual(1)
+  expect(baseTreeHeaderGeom.baseBg).toBe(baseTreeHeaderGeom.exitBg)
+  await expect(compareHeader.getByLabel(/test cases/i)).toHaveCount(0)
   await expect(page.locator('.page-layout__footer')).toHaveCount(0)
   await expect(
     detailRegionForBase.getByRole('group', { name: 'compared run navigation' })
@@ -2791,7 +2804,7 @@ test('keeps 3-pane Compare middle header at 48px without overflow or clipped but
   }
 })
 
-test('assigns non-heatmap Madoromi gradient ink family colours and slices Overview scatter live via Model families, Reasoning, and Prompt pills', async ({
+test('assigns non-heatmap Madoromi gradient ink family colours and slices Overview scatter live via Model families, Reasoning, and Prompt dropdowns', async ({
   page,
 }) => {
   test.skip(process.env.EVALS !== '1', 'Requires EVALS=1 build')
@@ -3096,13 +3109,24 @@ test('assigns non-heatmap Madoromi gradient ink family colours and slices Overvi
     ]).size
   ).toBe(4)
 
-  // Slice by Reasoning = high and toggle Claude OFF so scatter dots update live, then toggle both back cleanly without any Reset link.
-  const reasoningGroup = overview.getByRole('group', { name: 'Reasoning' })
-  await reasoningGroup
-    .getByRole('button', { name: 'high', exact: true })
+  // Slice by Reasoning = high via dropdown and toggle Claude OFF so scatter dots update live, then clear cleanly without any Reset link.
+  const reasoningTrigger = overview.getByRole('button', {
+    name: 'Reasoning filter',
+    exact: true,
+  })
+  await expect(reasoningTrigger).toBeVisible()
+  await reasoningTrigger.click()
+  const reasoningMenu = page.getByRole('group', { name: 'Reasoning options' })
+  await expect(
+    reasoningMenu.getByRole('button', { name: 'Reasoning low [2]' })
+  ).toBeVisible()
+  await reasoningMenu
+    .getByRole('button', { name: 'Reasoning high [3]' })
     .click()
+  await expect(reasoningTrigger).toContainText('[1]')
   await expect(overview.locator('.eval-pareto-dot__hit')).toHaveCount(3)
   await expect(overview.getByRole('button', { name: 'Reset' })).toHaveCount(0)
+  await reasoningTrigger.click()
 
   const claudeChip = overview.getByRole('button', { name: /^Claude \[2\]/ })
   const gptChip = overview.getByRole('button', { name: /^GPT \[1\]/ })
@@ -3116,8 +3140,9 @@ test('assigns non-heatmap Madoromi gradient ink family colours and slices Overvi
 
   await claudeChip.click()
   await expect(claudeChip).toHaveAttribute('aria-pressed', 'true')
-  await reasoningGroup
-    .getByRole('button', { name: 'high', exact: true })
+  await reasoningTrigger.click()
+  await reasoningMenu
+    .getByRole('button', { name: 'Clear reasoning filter' })
     .click()
   await expect(overview.locator('.eval-pareto-dot__hit')).toHaveCount(5)
   await expect(overview.getByRole('button', { name: 'Reset' })).toHaveCount(0)

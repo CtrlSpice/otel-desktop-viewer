@@ -1105,26 +1105,7 @@
           />
         </button>
       {/if}
-      {#if targetRuns.length > 0}
-        <span
-          class="badge-count shrink-0 tabular-nums"
-          aria-label={`${sortedVisibleCases.length} test cases`}
-        >
-          [{sortedVisibleCases.length}]
-        </span>
-      {/if}
     </div>
-  {/snippet}
-
-  {#snippet compareCaseCountBadge()}
-    {#if targetRuns.length > 0 && !(showBasePicker || onExitCompare)}
-      <span
-        class="badge-count tabular-nums"
-        aria-label={`${sortedVisibleCases.length} test cases`}
-      >
-        [{sortedVisibleCases.length}]
-      </span>
-    {/if}
   {/snippet}
 
   <PaneHeader
@@ -1136,9 +1117,6 @@
         ? (baseDisplayName ?? evalRunDisplayName(baseRun))
         : baseRun.dataset.trim() || 'Compare'}
     ariaLabel="Evaluation comparison"
-    badge={targetRuns.length > 0 && !(showBasePicker || onExitCompare)
-      ? compareCaseCountBadge
-      : undefined}
     titleAction={showBasePicker || onExitCompare
       ? compareTitleActions
       : undefined}
@@ -1901,14 +1879,28 @@
   }
 
   .eval-compare-tree__exit-pill {
-    @apply inline-flex h-6 shrink-0 cursor-pointer items-center gap-1 rounded-md border-0 px-1.5 text-xs font-normal whitespace-nowrap transition-colors;
+    @apply inline-flex shrink-0 cursor-pointer items-center gap-1 border-0 font-normal whitespace-nowrap transition-colors;
+    height: 1.5rem;
+    min-height: 1.5rem;
+    padding-inline: 0.5rem;
+    border-radius: var(--radius-lg);
+    font-size: 0.75rem;
+    line-height: 1rem;
+    color: var(--color-base-content);
     background-color: color-mix(
-      in oklab,
-      var(--color-base-content) 8%,
+      in srgb,
+      var(--color-highlight-low) 65%,
       transparent
     );
-    color: var(--color-base-content);
   }
+
+  @media (hover: hover) {
+    .eval-compare-tree__exit-pill:hover {
+      background-color: var(--color-highlight-low);
+      color: var(--color-base-content);
+    }
+  }
+
   .eval-compare-tree__exit-pill:focus-visible {
     background-color: var(--color-highlight-med);
     color: var(--color-base-content);

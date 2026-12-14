@@ -1262,7 +1262,19 @@ describe('eval-overview', () => {
       },
     ])
     expect(model.reasoningLevels).toEqual(['low', 'high'])
+    expect(model.reasoningCounts).toEqual(
+      new Map([
+        ['low', 1],
+        ['high', 2],
+      ])
+    )
     expect(model.promptLevels).toEqual(['concise', 'detailed'])
+    expect(model.promptCounts).toEqual(
+      new Map([
+        ['concise', 1],
+        ['detailed', 2],
+      ])
+    )
 
     // Single or absent Reasoning / Prompt levels stay hidden.
     const noSlices = buildOverviewLegendModel({
@@ -1281,7 +1293,9 @@ describe('eval-overview', () => {
       yMetric: 'passPowK',
     })
     expect(noSlices.reasoningLevels).toEqual([])
+    expect(noSlices.reasoningCounts).toEqual(new Map([['medium', 2]]))
     expect(noSlices.promptLevels).toEqual([])
+    expect(noSlices.promptCounts).toEqual(new Map([['v1', 2]]))
 
     // Reads reasoning_effort from nested metadata/config attributes (including Harbor agents[0]/agent paths) as fallback.
     expect(

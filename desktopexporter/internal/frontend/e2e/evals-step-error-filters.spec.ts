@@ -614,8 +614,8 @@ test('filters Evals single-run repeat trials by failing tool and focuses step de
   await expect(
     page
       .getByRole('region', { name: 'Evaluation results' })
-      .getByLabel('1 test cases')
-  ).toContainText('[1]')
+      .getByLabel(/test cases/i)
+  ).toHaveCount(0)
   await expect(
     grid.locator(`tr[data-eval-row-id="case:${case1ID}:rep:${res1FailID}"]`)
   ).toHaveAttribute('aria-selected', 'true')
