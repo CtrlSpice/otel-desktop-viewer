@@ -255,6 +255,7 @@ func TestListRunsGetRunAndDeleteRunAcrossAdapters(t *testing.T) {
 		Source:            "inspect_ai",
 		SourceEvalID:      ptr("ins-frac-1"),
 		Model:             ptr("openai/o3-mini"),
+		Metadata:          evals.MapValue(map[string]evals.Value{"reasoning_effort": evals.StringValue("medium")}),
 		ObservedTimestamp: 1_700_000_005_000_000_000,
 		Results: []evals.ResultInput{
 			{
@@ -316,6 +317,8 @@ func TestListRunsGetRunAndDeleteRunAcrossAdapters(t *testing.T) {
 
 	// Check Inspect fractional unscored summary (Passed == nil -> HasPassRule == false, mean 0.74).
 	insSummary := allRuns[1]
+	require.NotNil(t, insSummary.ReasoningEffort)
+	assert.Equal(t, "medium", *insSummary.ReasoningEffort)
 	assert.False(t, insSummary.HasPassRule)
 	assert.Zero(t, insSummary.PassedCount)
 	assert.Zero(t, insSummary.FailedCount)

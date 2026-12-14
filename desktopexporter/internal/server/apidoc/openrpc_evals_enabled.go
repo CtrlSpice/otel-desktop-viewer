@@ -54,6 +54,7 @@ func registerEvalRPCSchemas(schemas map[string]any) {
 		"model":               nullableText,
 		"agent":               nullableText,
 		"promptVariant":       nullableText,
+		"reasoningEffort":     nullableText,
 		"observedTimestamp":   rpcSchemaRef("Decimal"),
 		"startTime":           nullableDecimal,
 		"endTime":             nullableDecimal,

@@ -56,8 +56,11 @@ func TestEvalsOpenRPCAndArrowEndToEnd(t *testing.T) {
 			EndTime:           u64PtrEval(1700000005000000000),
 			Duration:          u64PtrEval(5000000000),
 			CostCurrency:      strPtrEval("USD"),
-			Config:            evals.MapValue(map[string]evals.Value{"temperature": evals.Float64Value(0.2)}),
-			Metadata:          evals.MapValue(map[string]evals.Value{"env": evals.StringValue("prod")}),
+			Config: evals.MapValue(map[string]evals.Value{
+				"temperature":           evals.Float64Value(0.2),
+				"model_generate_config": evals.MapValue(map[string]evals.Value{"reasoning_effort": evals.StringValue("high")}),
+			}),
+			Metadata: evals.MapValue(map[string]evals.Value{"env": evals.StringValue("prod")}),
 			SummaryGrades: []evals.GradeInput{
 				{
 					Name:   strPtrEval("accuracy"),
@@ -180,6 +183,9 @@ func TestEvalsOpenRPCAndArrowEndToEnd(t *testing.T) {
 	sumBatch := readEvalArrowDataset(t, handler, "searchEvalRunSummaries", `{"datasets":["orca-bench"]}`)
 	defer sumBatch.Release()
 	require.Equal(t, int64(2), sumBatch.NumRows())
+	require.Equal(t, "high", summaries[0].(map[string]any)["reasoningEffort"])
+	effortCol := sumBatch.Column(sumBatch.Schema().FieldIndices("reasoningEffort")[0]).(*array.String)
+	require.Equal(t, "high", effortCol.Value(0))
 
 	// 3. Run view (RPC + Arrow, without and with query)
 	view := validateRPC("getEvalRunView", map[string]any{"runID": run1}).(map[string]any)

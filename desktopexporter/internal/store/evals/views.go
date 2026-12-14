@@ -234,6 +234,7 @@ func buildSearchRunSummariesPlan(ctx context.Context, db *sql.DB, opts SearchRun
 		       e.model,
 		       e.agent,
 		       e.prompt_variant,
+		       ` + reasoningEffortExprSQL("e") + ` as reasoning_effort,
 		       e.observed_timestamp,
 		       e.start_time,
 		       e.end_time,
@@ -493,6 +494,7 @@ func buildSearchRunSummariesPlan(ctx context.Context, db *sql.DB, opts SearchRun
 		       te.model as model,
 		       te.agent as agent,
 		       te.prompt_variant as prompt_variant,
+		       te.reasoning_effort as reasoning_effort,
 		       te.observed_timestamp as observed_timestamp,
 		       coalesce(te.start_time, rt.min_start_time) as start_time,
 		       coalesce(te.end_time, rt.max_end_time) as end_time,
@@ -657,6 +659,7 @@ func buildSearchRunSummariesPlan(ctx context.Context, db *sql.DB, opts SearchRun
 		       model,
 		       agent,
 		       prompt_variant as promptVariant,
+		       reasoning_effort as reasoningEffort,
 		       observed_timestamp as observedTimestamp,
 		       start_time as startTime,
 		       end_time as endTime,
@@ -718,6 +721,7 @@ func buildSearchRunSummariesPlan(ctx context.Context, db *sql.DB, opts SearchRun
 		'model', model,
 		'agent', agent,
 		'promptVariant', prompt_variant,
+		'reasoningEffort', reasoning_effort,
 		'observedTimestamp', observed_timestamp::varchar,
 		'startTime', start_time::varchar,
 		'endTime', end_time::varchar,
@@ -909,6 +913,30 @@ const (
 
 func variantObjectFieldSQL(objExpr, key string) string {
 	return `case when ` + objExpr + ` is not null and variant_type(` + objExpr + `) = 'OBJECT' then ` + objExpr + `['` + key + `'] else null::variant end`
+}
+
+func variantArrayFirstSQL(arrExpr string) string {
+	return `case when ` + arrExpr + ` is not null and variant_type(` + arrExpr + `) = 'ARRAY' then (` + arrExpr + `::variant[])[1] else null::variant end`
+}
+
+func reasoningEffortExprSQL(alias string) string {
+	metaObj := `case when ` + alias + `.metadata is not null and variant_type(` + alias + `.metadata) = 'OBJECT' then ` + alias + `.metadata else null::variant end`
+	cfgObj := `case when ` + alias + `.config is not null and variant_type(` + alias + `.config) = 'OBJECT' then ` + alias + `.config else null::variant end`
+	firstAgent := variantArrayFirstSQL(variantObjectFieldSQL(cfgObj, "agents"))
+	agentObj := variantObjectFieldSQL(cfgObj, "agent")
+	candidates := []string{
+		variantScalarTextSQL(variantObjectFieldSQL(metaObj, "reasoning_effort")),
+		variantScalarTextSQL(variantObjectFieldSQL(variantObjectFieldSQL(metaObj, "model_generate_config"), "reasoning_effort")),
+		variantScalarTextSQL(variantObjectFieldSQL(variantObjectFieldSQL(metaObj, "metadata"), "reasoning_effort")),
+		variantScalarTextSQL(variantObjectFieldSQL(variantObjectFieldSQL(cfgObj, "model_generate_config"), "reasoning_effort")),
+		variantScalarTextSQL(variantObjectFieldSQL(cfgObj, "reasoning_effort")),
+		variantScalarTextSQL(variantObjectFieldSQL(variantObjectFieldSQL(cfgObj, "config"), "reasoning_effort")),
+		variantScalarTextSQL(variantObjectFieldSQL(variantObjectFieldSQL(firstAgent, "kwargs"), "reasoning_effort")),
+		variantScalarTextSQL(variantObjectFieldSQL(firstAgent, "reasoning_effort")),
+		variantScalarTextSQL(variantObjectFieldSQL(variantObjectFieldSQL(agentObj, "kwargs"), "reasoning_effort")),
+		variantScalarTextSQL(variantObjectFieldSQL(agentObj, "reasoning_effort")),
+	}
+	return `coalesce(` + strings.Join(candidates, ", ") + `)`
 }
 
 func variantScalarTextSQL(valExpr string) string {
@@ -1504,6 +1532,7 @@ func buildRunViewSQL(arrow bool, matchCTEs []string, matchPredicate, literalMatc
 		       te.model,
 		       te.agent,
 		       te.prompt_variant,
+		       ` + reasoningEffortExprSQL("te") + ` as reasoning_effort,
 		       trace_id_wire(te.trace_id) as trace_id,
 		       case when te.span_id is null then null else span_id_wire(te.span_id) end as span_id,
 		       te.observed_timestamp,
@@ -1582,6 +1611,7 @@ func buildRunViewSQL(arrow bool, matchCTEs []string, matchPredicate, literalMatc
 			model := h.model,
 			agent := h.agent,
 			promptVariant := h.prompt_variant,
+			reasoningEffort := h.reasoning_effort,
 			traceId := h.trace_id,
 			spanId := h.span_id,
 			observedTimestamp := h.observed_timestamp,
@@ -1696,6 +1726,7 @@ func buildRunViewSQL(arrow bool, matchCTEs []string, matchPredicate, literalMatc
 			'model', h.model,
 			'agent', h.agent,
 			'promptVariant', h.prompt_variant,
+			'reasoningEffort', h.reasoning_effort,
 			'traceId', h.trace_id,
 			'spanId', h.span_id,
 			'observedTimestamp', h.observed_timestamp::varchar,

@@ -1549,3 +1549,101 @@ func TestRunSummaryRollupsPassAtKAndStoredVsComputed(t *testing.T) {
 		return nil
 	}))
 }
+
+func TestHarborReasoningEffortExtractionFromConfig(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	st, err := store.NewStore(ctx, "", zap.NewNop())
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, st.Close()) })
+
+	jobOut, err := evals.IngestExperiment(ctx, st, evals.ExperimentBatch{
+		Evaluation:        "harbor-reasoning-bench",
+		Name:              "qwen-medium-job",
+		Source:            "harbor",
+		SourceEvalID:      ptr("job-agents-kwargs"),
+		Model:             ptr("opencode-go/qwen3.8-flash"),
+		Agent:             ptr("opencode"),
+		ObservedTimestamp: 1_700_000_300_000_000_000,
+		Config: evals.MapValue(map[string]evals.Value{
+			"agents": evals.ArrayValue(
+				evals.MapValue(map[string]evals.Value{
+					"name":       evals.StringValue("opencode"),
+					"model_name": evals.StringValue("opencode-go/qwen3.8-flash"),
+					"kwargs": evals.MapValue(map[string]evals.Value{
+						"reasoning_effort": evals.StringValue("medium"),
+					}),
+				}),
+			),
+		}),
+	}, nil)
+	require.NoError(t, err)
+	jobID := ingest.FormatUUID(jobOut.ExperimentID)
+
+	trialOut, err := evals.IngestExperiment(ctx, st, evals.ExperimentBatch{
+		Evaluation:        "harbor-reasoning-bench",
+		Name:              "qwen-high-trial",
+		Source:            "harbor",
+		SourceEvalID:      ptr("trial-agent-kwargs"),
+		Model:             ptr("opencode-go/qwen3.8-flash"),
+		Agent:             ptr("opencode"),
+		ObservedTimestamp: 1_700_000_200_000_000_000,
+		Config: evals.MapValue(map[string]evals.Value{
+			"agent": evals.MapValue(map[string]evals.Value{
+				"kwargs": evals.MapValue(map[string]evals.Value{
+					"reasoning_effort": evals.StringValue("high"),
+				}),
+			}),
+		}),
+	}, nil)
+	require.NoError(t, err)
+	trialID := ingest.FormatUUID(trialOut.ExperimentID)
+
+	emptyAgentsOut, err := evals.IngestExperiment(ctx, st, evals.ExperimentBatch{
+		Evaluation:        "harbor-reasoning-bench",
+		Name:              "empty-agents-array",
+		Source:            "harbor",
+		SourceEvalID:      ptr("job-empty-agents"),
+		ObservedTimestamp: 1_700_000_100_000_000_000,
+		Config: evals.MapValue(map[string]evals.Value{
+			"agents": evals.ArrayValue(),
+		}),
+	}, nil)
+	require.NoError(t, err)
+	emptyID := ingest.FormatUUID(emptyAgentsOut.ExperimentID)
+
+	require.NoError(t, st.WithDBRead(func(db *sql.DB) error {
+		sumJSON, sErr := evals.SearchRunSummariesJSON(ctx, db, evals.SearchRunSummariesOptions{})
+		require.NoError(t, sErr)
+		var docs []struct {
+			ID              string  `json:"id"`
+			ReasoningEffort *string `json:"reasoningEffort"`
+		}
+		require.NoError(t, json.Unmarshal(sumJSON, &docs))
+		require.Len(t, docs, 3)
+
+		byID := make(map[string]*string, len(docs))
+		for _, doc := range docs {
+			byID[doc.ID] = doc.ReasoningEffort
+		}
+		require.NotNil(t, byID[jobID])
+		assert.Equal(t, "medium", *byID[jobID])
+		require.NotNil(t, byID[trialID])
+		assert.Equal(t, "high", *byID[trialID])
+		assert.Nil(t, byID[emptyID])
+
+		for id, want := range map[string]string{jobID: "medium", trialID: "high"} {
+			viewJSON, vErr := evals.GetRunViewJSON(ctx, db, id, nil)
+			require.NoError(t, vErr)
+			var view struct {
+				Run struct {
+					ReasoningEffort *string `json:"reasoningEffort"`
+				} `json:"run"`
+			}
+			require.NoError(t, json.Unmarshal(viewJSON, &view))
+			require.NotNil(t, view.Run.ReasoningEffort)
+			assert.Equal(t, want, *view.Run.ReasoningEffort)
+		}
+		return nil
+	}))
+}
