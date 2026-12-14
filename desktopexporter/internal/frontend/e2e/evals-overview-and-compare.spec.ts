@@ -633,13 +633,15 @@ test('renders collapsible Pareto overview with log X-axis, 2D brush-to-compare, 
     overviewSection.locator('.eval-overview-legend__heading')
   ).toHaveCount(0)
   const overviewStripGeom = await overviewSection.evaluate(section => {
-    const layoutEl = section.querySelector('.eval-pareto-chart__layout')!
+    const cardEl = section.querySelector('.eval-pareto-chart')!
+    const headerEl = section.querySelector('.eval-pareto-chart__header')!
     const mainEl = section.querySelector('.eval-pareto-chart__main')!
-    const chartColEl = section.querySelector('.eval-pareto-chart__chart-col')!
+    const controlsEl = section.querySelector('.eval-pareto-chart__controls')!
+    const axisGroupEl = section.querySelector('.eval-pareto-chart__axis-group')!
+    const axisSepEl = section.querySelector('.eval-pareto-chart__axis-sep')!
     const legendEl = section.querySelector('.eval-pareto-chart__legend')!
     const yCtrlEl = section.querySelector('.eval-pareto-chart__y-control')!
     const xCtrlEl = section.querySelector('.eval-pareto-chart__x-control')!
-    const bottomBarEl = section.querySelector('.eval-pareto-chart__bottom-bar')!
     const legendWrap = legendEl.querySelector('.eval-overview-legend')!
     const familiesEl = legendEl.querySelector(
       '.eval-overview-legend__families'
@@ -647,27 +649,38 @@ test('renders collapsible Pareto overview with log X-axis, 2D brush-to-compare, 
     const familyBtn = legendEl.querySelector('.eval-overview-legend__family')!
     const familyDot = familyBtn.querySelector('.eval-overview-legend__dot')!
     const nameEl = familyBtn.querySelector('.eval-overview-legend__name')!
+    const cardStyle = getComputedStyle(cardEl)
     const familyStyle = getComputedStyle(familyBtn)
     const nameStyle = getComputedStyle(nameEl)
-    const chartColRect = chartColEl.getBoundingClientRect()
+    const headerRect = headerEl.getBoundingClientRect()
+    const controlsRect = controlsEl.getBoundingClientRect()
     const mainRect = mainEl.getBoundingClientRect()
     const legendRect = legendEl.getBoundingClientRect()
     const familiesRect = familiesEl.getBoundingClientRect()
     const yCtrlRect = yCtrlEl.getBoundingClientRect()
     const xCtrlRect = xCtrlEl.getBoundingClientRect()
-    const bottomBarRect = bottomBarEl.getBoundingClientRect()
     return {
-      layoutDisplay: getComputedStyle(layoutEl).display,
-      layoutDirection: getComputedStyle(layoutEl).flexDirection,
+      hasLayout: section.querySelector('.eval-pareto-chart__layout') !== null,
+      hasBottomBar:
+        section.querySelector('.eval-pareto-chart__bottom-bar') !== null,
+      cardBg: cardStyle.backgroundColor,
+      cardRadius: cardStyle.borderTopLeftRadius,
+      headerDisplay: getComputedStyle(headerEl).display,
+      axisSepText: axisSepEl.textContent?.trim() ?? '',
+      axisGroupContainsBoth:
+        axisGroupEl.contains(yCtrlEl) && axisGroupEl.contains(xCtrlEl),
       legendDisplay: getComputedStyle(legendWrap).display,
-      legendDirection: getComputedStyle(legendWrap).flexDirection,
+      familiesDisplay: getComputedStyle(familiesEl).display,
       legendTop: legendRect.top,
+      legendBottom: legendRect.bottom,
       legendRight: legendRect.right,
       legendDotLeft: familyDot.getBoundingClientRect().left,
       legendLeft: legendRect.left,
       familiesTop: familiesRect.top,
       familiesBottom: familiesRect.bottom,
-      chartColLeft: chartColRect.left,
+      headerBottom: headerRect.bottom,
+      controlsLeft: controlsRect.left,
+      controlsRight: controlsRect.right,
       mainTop: mainRect.top,
       mainBottom: mainRect.bottom,
       mainLeft: mainRect.left,
@@ -681,7 +694,6 @@ test('renders collapsible Pareto overview with log X-axis, 2D brush-to-compare, 
       xCtrlRight: xCtrlRect.right,
       xCtrlTop: xCtrlRect.top,
       xCtrlBottom: xCtrlRect.bottom,
-      bottomBarTop: bottomBarRect.top,
       familyBg: familyStyle.backgroundColor,
       familyBorderWidth: familyStyle.borderTopWidth,
       nameColor: nameStyle.color,
@@ -689,42 +701,38 @@ test('renders collapsible Pareto overview with log X-axis, 2D brush-to-compare, 
       theme: document.documentElement.getAttribute('data-theme') ?? '',
     }
   })
-  expect(overviewStripGeom.layoutDisplay).toBe('flex')
-  expect(overviewStripGeom.layoutDirection).toBe('row')
+  expect(overviewStripGeom.hasLayout).toBe(false)
+  expect(overviewStripGeom.hasBottomBar).toBe(false)
+  expect(overviewStripGeom.cardRadius).toBe('12px')
+  expect(overviewStripGeom.cardBg).not.toBe('rgba(0, 0, 0, 0)')
+  expect(overviewStripGeom.headerDisplay).toBe('flex')
+  expect(overviewStripGeom.axisSepText).toBe('vs')
+  expect(overviewStripGeom.axisGroupContainsBoth).toBe(true)
   expect(overviewStripGeom.legendDisplay).toBe('flex')
-  expect(overviewStripGeom.legendDirection).toBe('column')
-  expect(overviewStripGeom.familiesTop).toBeGreaterThanOrEqual(
-    overviewStripGeom.mainTop - 1
-  )
-  expect(overviewStripGeom.familiesBottom).toBeLessThanOrEqual(
-    overviewStripGeom.mainBottom + 1
+  expect(overviewStripGeom.familiesDisplay).toBe('flex')
+  expect(overviewStripGeom.controlsLeft).toBeGreaterThanOrEqual(
+    overviewStripGeom.legendRight - 1
   )
   expect(
     Math.abs(overviewStripGeom.legendDotLeft - overviewStripGeom.legendLeft)
   ).toBeLessThanOrEqual(2)
-  expect(
-    overviewStripGeom.chartColLeft - overviewStripGeom.legendRight
-  ).toBeGreaterThanOrEqual(16)
-  expect(
-    Math.abs(overviewStripGeom.yCtrlLeft - (overviewStripGeom.mainLeft + 44))
-  ).toBeLessThanOrEqual(2)
+  expect(overviewStripGeom.headerBottom).toBeLessThanOrEqual(
+    overviewStripGeom.mainTop + 1
+  )
   expect(overviewStripGeom.yCtrlBottom).toBeLessThanOrEqual(
     overviewStripGeom.mainTop + 1
   )
-  expect(
-    Math.abs(overviewStripGeom.legendTop - overviewStripGeom.yCtrlTop)
-  ).toBeLessThanOrEqual(2)
-  expect(overviewStripGeom.mainHeight).toBeGreaterThanOrEqual(108)
-  expect(overviewStripGeom.mainHeight).toBeLessThanOrEqual(114)
-  expect(overviewStripGeom.bottomBarTop).toBeGreaterThanOrEqual(
-    overviewStripGeom.mainBottom - 1
-  )
-  expect(overviewStripGeom.xCtrlTop).toBeGreaterThanOrEqual(
-    overviewStripGeom.mainBottom - 1
+  expect(overviewStripGeom.xCtrlBottom).toBeLessThanOrEqual(
+    overviewStripGeom.mainTop + 1
   )
   expect(
     Math.abs(overviewStripGeom.xCtrlRight - overviewStripGeom.mainRight)
   ).toBeLessThanOrEqual(2)
+  expect(overviewStripGeom.xCtrlLeft).toBeGreaterThan(
+    overviewStripGeom.yCtrlRight
+  )
+  expect(overviewStripGeom.mainHeight).toBeGreaterThanOrEqual(118)
+  expect(overviewStripGeom.mainHeight).toBeLessThanOrEqual(126)
   expect(overviewStripGeom.familyBorderWidth).toBe('0px')
   expect(overviewStripGeom.familyBg).toBe('rgba(0, 0, 0, 0)')
   expect(overviewStripGeom.nameFontWeight).toBe('400')
@@ -870,9 +878,6 @@ test('renders collapsible Pareto overview with log X-axis, 2D brush-to-compare, 
       axesRight: axesRect.right,
       axesBottom: axesRect.bottom,
       axesHeight: axesRect.height,
-      layoutTop: root
-        .querySelector('.eval-pareto-chart__layout')!
-        .getBoundingClientRect().top,
       mainLeft,
       mainRight: mainRect.right,
       mainBottom: mainRect.bottom,
@@ -890,15 +895,10 @@ test('renders collapsible Pareto overview with log X-axis, 2D brush-to-compare, 
     }
   })
   expect(paretoGridGeom.gridCount).toBe(2)
-  expect(paretoGridGeom.axesHeight).toBeGreaterThanOrEqual(78)
-  expect(paretoGridGeom.axesHeight).toBeLessThanOrEqual(86)
-  expect(
-    Math.abs(paretoGridGeom.yCtrlLeft - (paretoGridGeom.mainLeft + 44))
-  ).toBeLessThanOrEqual(2)
-  expect(
-    Math.abs(paretoGridGeom.yCtrlLeft - paretoGridGeom.axesLeft)
-  ).toBeLessThanOrEqual(2)
+  expect(paretoGridGeom.axesHeight).toBeGreaterThanOrEqual(90)
+  expect(paretoGridGeom.axesHeight).toBeLessThanOrEqual(98)
   expect(paretoGridGeom.yCtrlBottom).toBeLessThanOrEqual(paretoGridGeom.axesTop)
+  expect(paretoGridGeom.xCtrlBottom).toBeLessThanOrEqual(paretoGridGeom.axesTop)
   expect(paretoGridGeom.yCtrlLeft).toBeGreaterThanOrEqual(
     paretoGridGeom.legendRight + 16
   )
@@ -907,12 +907,10 @@ test('renders collapsible Pareto overview with log X-axis, 2D brush-to-compare, 
     expect(yTick.left).toBeGreaterThanOrEqual(paretoGridGeom.mainLeft - 1)
     expect(yTick.right).toBeLessThan(paretoGridGeom.axesLeft)
   }
-  expect(paretoGridGeom.xCtrlTop).toBeGreaterThanOrEqual(
-    paretoGridGeom.mainBottom - 1
-  )
   expect(
     Math.abs(paretoGridGeom.xCtrlRight - paretoGridGeom.mainRight)
   ).toBeLessThanOrEqual(2)
+  expect(paretoGridGeom.xCtrlLeft).toBeGreaterThan(paretoGridGeom.yCtrlRight)
   for (const sw of paretoGridGeom.gridStrokeWidths) {
     expect(sw).toBe('1px')
   }
@@ -2214,9 +2212,9 @@ test('preserves Pareto SVG DOM identity across clicks without unfold blink or ex
           .querySelector('.eval-pareto-chart__x-control')!
           .getBoundingClientRect()
         return {
-          legendAboveYControl: yCtrl.top >= legend.bottom - 1,
-          yControlStacked: main.top >= yCtrl.bottom - 1,
-          xControlStacked: xCtrl.top >= main.bottom - 1,
+          yControlAbovePlot: main.top >= yCtrl.bottom - 1,
+          xControlAbovePlot: main.top >= xCtrl.bottom - 1,
+          legendAbovePlot: main.top >= legend.bottom - 1,
           noHorizontalOverflow:
             document.documentElement.scrollWidth <= window.innerWidth + 1,
           windowWidth: window.innerWidth,
@@ -2224,9 +2222,9 @@ test('preserves Pareto SVG DOM identity across clicks without unfold blink or ex
       })
     )
     .toEqual({
-      legendAboveYControl: true,
-      yControlStacked: true,
-      xControlStacked: true,
+      yControlAbovePlot: true,
+      xControlAbovePlot: true,
+      legendAbovePlot: true,
       noHorizontalOverflow: true,
       windowWidth: 700,
     })
@@ -3277,8 +3275,7 @@ test('assigns non-heatmap Madoromi gradient ink family colours and slices Overvi
     ]).size
   ).toBe(4)
 
-  // Three-row layout aligns families optically with the 100%/50%/0% plot canvas (without redundant heading),
-  // and keeps Reasoning: All at bottom sharing baseline with Cost (USD) · log.
+  // Option 2 header places horizontal model families on the left and Reasoning + axes on the right above the plot.
   await expect(overview.locator('.eval-overview-legend__heading')).toHaveCount(
     0
   )
@@ -3314,47 +3311,63 @@ test('assigns non-heatmap Madoromi gradient ink family colours and slices Overvi
       const countRect = countEl.getBoundingClientRect()
       return {
         left: Math.round(rect.left),
+        right: Math.round(rect.right),
+        top: Math.round(rect.top),
         countRight: Math.round(countRect.right),
         nameTextAlign: getComputedStyle(nameEl).textAlign,
         countTextAlign: getComputedStyle(countEl).textAlign,
       }
     })
     return {
+      reasoningLeft: reasoningBtn.left,
+      reasoningRight: reasoningBtn.right,
       reasoningTop: reasoningBtn.top,
       reasoningBottom: reasoningBtn.bottom,
-      yCtrlTop: yCtrl.top,
+      yCtrlLeft: yCtrl.left,
       yCtrlBottom: yCtrl.bottom,
       xCtrlBottom: xCtrl.bottom,
       mainTop: main.top,
-      mainBottom: main.bottom,
       familiesTop: families.top,
       familiesBottom: families.bottom,
+      familiesRight: families.right,
       chips,
     }
   })
-  expect(legendTopLayout.familiesTop).toBeGreaterThanOrEqual(
-    legendTopLayout.mainTop - 1
-  )
   expect(legendTopLayout.familiesBottom).toBeLessThanOrEqual(
-    legendTopLayout.mainBottom + 1
+    legendTopLayout.mainTop + 1
   )
-  expect(legendTopLayout.reasoningTop).toBeGreaterThanOrEqual(
-    legendTopLayout.familiesBottom - 1
+  expect(legendTopLayout.reasoningBottom).toBeLessThanOrEqual(
+    legendTopLayout.mainTop + 1
+  )
+  expect(legendTopLayout.yCtrlBottom).toBeLessThanOrEqual(
+    legendTopLayout.mainTop + 1
+  )
+  expect(legendTopLayout.xCtrlBottom).toBeLessThanOrEqual(
+    legendTopLayout.mainTop + 1
+  )
+  expect(legendTopLayout.reasoningLeft).toBeGreaterThanOrEqual(
+    legendTopLayout.familiesRight - 1
+  )
+  expect(legendTopLayout.yCtrlLeft).toBeGreaterThan(
+    legendTopLayout.reasoningRight
   )
   expect(
     Math.abs(legendTopLayout.reasoningBottom - legendTopLayout.xCtrlBottom)
   ).toBeLessThanOrEqual(2)
-  // 4 alphabetical families fill 3 rows in column 1 + 1 row in column 2, with words left and [count] right.
+  // 4 alphabetical families flow horizontally on one header row, with words left and [count] right.
   expect(legendTopLayout.chips).toHaveLength(4)
   for (const chip of legendTopLayout.chips) {
     expect(chip.nameTextAlign).toBe('left')
     expect(chip.countTextAlign).toBe('right')
   }
-  const col1Chips = legendTopLayout.chips.slice(0, 3)
-  expect(new Set(col1Chips.map(chip => chip.countRight)).size).toBe(1)
-  expect(legendTopLayout.chips[3]!.left).toBeGreaterThan(
-    col1Chips[0]!.countRight
-  )
+  for (let i = 1; i < legendTopLayout.chips.length; i++) {
+    expect(legendTopLayout.chips[i]!.left).toBeGreaterThan(
+      legendTopLayout.chips[i - 1]!.right - 1
+    )
+    expect(
+      Math.abs(legendTopLayout.chips[i]!.top - legendTopLayout.chips[0]!.top)
+    ).toBeLessThanOrEqual(2)
+  }
 
   await reasoningTrigger.click()
   const reasoningMenu = page.getByRole('group', { name: 'Reasoning options' })

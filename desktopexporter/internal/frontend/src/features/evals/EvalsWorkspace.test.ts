@@ -4281,8 +4281,21 @@ describe('EvalsWorkspace and EvalRunTree', () => {
     expect(
       overviewRegion.querySelector('.overview-section__summary')
     ).toBeNull()
-    const paretoLayout = overviewRegion.querySelector(
-      '.eval-pareto-chart__layout'
+    const paretoChart = overviewRegion.querySelector('.eval-pareto-chart')
+    const paretoHeader = overviewRegion.querySelector(
+      '.eval-pareto-chart__header'
+    )
+    const paretoControls = overviewRegion.querySelector(
+      '.eval-pareto-chart__controls'
+    )
+    const paretoAxisGroup = overviewRegion.querySelector(
+      '.eval-pareto-chart__axis-group'
+    )
+    const paretoAxisSep = overviewRegion.querySelector(
+      '.eval-pareto-chart__axis-sep'
+    )
+    const paretoPlotRow = overviewRegion.querySelector(
+      '.eval-pareto-chart__plot-row'
     )
     const paretoYControl = overviewRegion.querySelector(
       '.eval-pareto-chart__y-control'
@@ -4294,29 +4307,43 @@ describe('EvalsWorkspace and EvalRunTree', () => {
     const paretoXControl = overviewRegion.querySelector(
       '.eval-pareto-chart__x-control'
     )
-    expect(paretoLayout).not.toBeNull()
+    expect(paretoChart).not.toBeNull()
+    expect(paretoHeader).not.toBeNull()
+    expect(paretoControls).not.toBeNull()
+    expect(paretoAxisGroup).not.toBeNull()
+    expect(paretoAxisSep).toHaveTextContent('vs')
+    expect(paretoPlotRow).not.toBeNull()
     expect(paretoYControl).not.toBeNull()
     expect(paretoMain).not.toBeNull()
+    expect(
+      overviewRegion.querySelector('.eval-pareto-chart__layout')
+    ).toBeNull()
+    expect(
+      overviewRegion.querySelector('.eval-pareto-chart__bottom-bar')
+    ).toBeNull()
     expect(overviewRegion.querySelector('.eval-pareto-chart__aside')).toBeNull()
     expect(paretoLegend).not.toBeNull()
     expect(paretoXControl).not.toBeNull()
-    expect(paretoLayout!.contains(paretoLegend!)).toBe(true)
+    expect(paretoHeader!.contains(paretoLegend!)).toBe(true)
+    expect(paretoHeader!.contains(paretoControls!)).toBe(true)
+    expect(paretoControls!.contains(paretoYControl!)).toBe(true)
+    expect(paretoControls!.contains(paretoXControl!)).toBe(true)
     expect(paretoMain!.contains(paretoYControl!)).toBe(false)
     expect(
       Boolean(
-        paretoLegend!.compareDocumentPosition(paretoYControl!) &
+        paretoLegend!.compareDocumentPosition(paretoControls!) &
         Node.DOCUMENT_POSITION_FOLLOWING
       )
     ).toBe(true)
     expect(
       Boolean(
-        paretoYControl!.compareDocumentPosition(paretoMain!) &
+        paretoYControl!.compareDocumentPosition(paretoXControl!) &
         Node.DOCUMENT_POSITION_FOLLOWING
       )
     ).toBe(true)
     expect(
       Boolean(
-        paretoMain!.compareDocumentPosition(paretoXControl!) &
+        paretoHeader!.compareDocumentPosition(paretoPlotRow!) &
         Node.DOCUMENT_POSITION_FOLLOWING
       )
     ).toBe(true)
@@ -7155,7 +7182,57 @@ describe('EvalsWorkspace and EvalRunTree', () => {
     view.unmount()
   })
 
-  it('uses shared input-surface wrappers for EvalAnnotationRows tag composer and triage note', async () => {
+  it('uses shared input-surface wrappers, suppresses empty copy/hover states, and switches rounded-full to rounded-xl on multiline note', async () => {
+    const emptyEditable = renderWithContexts(EvalAnnotationRows, {
+      target: {
+        scopeKind: 'case',
+        evaluation: 'orca-bench-rca',
+        scopeKey: 'checkout-500',
+      },
+      tags: [],
+      note: '',
+      onAddTag: vi.fn(),
+      onSaveNote: vi.fn(),
+    })
+
+    const emptyCards = emptyEditable.container.querySelectorAll(
+      '.detail-property__card'
+    )
+    expect(emptyCards).toHaveLength(2)
+    for (const card of emptyCards) {
+      expect(card).not.toHaveClass('item-state')
+    }
+    expect(screen.queryByRole('button', { name: 'Copy tags' })).toBeNull()
+    expect(screen.queryByRole('button', { name: 'Copy note' })).toBeNull()
+    const emptyNoteInput = screen.getByRole('textbox', {
+      name: 'Local triage note',
+    })
+    expect(emptyNoteInput).toHaveAttribute('placeholder', 'Add a note...')
+    expect(emptyNoteInput.closest('.eval-note-surface')).not.toHaveClass(
+      'eval-note-surface--multiline'
+    )
+    emptyEditable.unmount()
+
+    const readOnlyView = renderWithContexts(EvalAnnotationRows, {
+      target: {
+        scopeKind: 'case',
+        evaluation: 'orca-bench-rca',
+        scopeKey: 'checkout-500',
+      },
+      tags: ['flaky'],
+      note: 'Readonly note',
+    })
+    const readOnlyCards = readOnlyView.container.querySelectorAll(
+      '.detail-property__card'
+    )
+    expect(readOnlyCards).toHaveLength(2)
+    for (const card of readOnlyCards) {
+      expect(card).toHaveClass('item-state')
+    }
+    expect(screen.getByRole('button', { name: 'Copy tags' })).toBeVisible()
+    expect(screen.getByRole('button', { name: 'Copy note' })).toBeVisible()
+    readOnlyView.unmount()
+
     const view = renderWithContexts(EvalAnnotationRows, {
       target: {
         scopeKind: 'case',
@@ -7176,6 +7253,14 @@ describe('EvalsWorkspace and EvalRunTree', () => {
     const noteSurface = noteInput.closest('.input-surface')
     expect(noteSurface).not.toBeNull()
     expect(noteSurface).toHaveClass('eval-note-surface')
+    expect(noteSurface).not.toHaveClass('eval-note-surface--multiline')
+    expect(screen.getByRole('button', { name: 'Copy tags' })).toBeVisible()
+    expect(screen.getByRole('button', { name: 'Copy note' })).toBeVisible()
+
+    await fireEvent.input(noteInput, {
+      target: { value: 'Check idle\ntimeout' },
+    })
+    expect(noteSurface).toHaveClass('eval-note-surface--multiline')
 
     await fireEvent.click(screen.getByRole('button', { name: 'add tag' }))
     const tagInput = screen.getByRole('textbox', { name: 'Add local tag' })
@@ -7882,12 +7967,24 @@ describe('EvalsWorkspace and EvalRunTree', () => {
     expect(promptBtn).toBeVisible()
     expect(reasoningBtn).toHaveTextContent('Reasoning: All')
     expect(promptBtn).toHaveTextContent('Prompt: All')
+    const headerBar = overviewRegion.querySelector(
+      '.eval-pareto-chart__header'
+    )!
     const controlsContainer = overviewRegion.querySelector(
       '.eval-overview-legend__controls'
+    )!
+    const chartControls = overviewRegion.querySelector(
+      '.eval-pareto-chart__controls'
+    )!
+    const axisGroup = overviewRegion.querySelector(
+      '.eval-pareto-chart__axis-group'
     )!
     const familiesGroup = within(overviewRegion).getByRole('group', {
       name: 'Model families',
     })
+    expect(headerBar.contains(familiesGroup)).toBe(true)
+    expect(headerBar.contains(controlsContainer)).toBe(true)
+    expect(chartControls.contains(controlsContainer)).toBe(true)
     expect(
       Boolean(
         familiesGroup.compareDocumentPosition(controlsContainer) &
@@ -7895,8 +7992,11 @@ describe('EvalsWorkspace and EvalRunTree', () => {
       )
     ).toBe(true)
     expect(
-      overviewRegion.querySelector('.eval-overview-legend--no-controls')
-    ).toBeNull()
+      Boolean(
+        controlsContainer.compareDocumentPosition(axisGroup) &
+        Node.DOCUMENT_POSITION_FOLLOWING
+      )
+    ).toBe(true)
     expect(
       [...familiesGroup.querySelectorAll('.eval-overview-legend__name')].map(
         el => el.textContent?.trim()
@@ -8125,10 +8225,9 @@ describe('EvalsWorkspace and EvalRunTree', () => {
     expect(
       familiesGroup.querySelectorAll('.eval-overview-legend__family')
     ).toHaveLength(5)
-    expect(familiesGroup.style.getPropertyValue('--family-rows')).toBe('3')
     expect(
-      overviewRegion.querySelector('.eval-overview-legend--no-controls')
-    ).not.toBeNull()
+      overviewRegion.querySelector('.eval-overview-legend__controls')
+    ).toBeNull()
     expect(overviewRegion).not.toHaveTextContent('Model families')
     const claudeFamilyBtn = within(familiesGroup).getByRole('button', {
       name: /^Claude \[1\]$/,

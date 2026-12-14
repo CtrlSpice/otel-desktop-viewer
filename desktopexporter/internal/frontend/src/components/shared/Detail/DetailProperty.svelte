@@ -44,6 +44,8 @@
     hidden = false,
     nested = false,
     showType = true,
+    showCopy = true,
+    interactive = true,
     clampValue = true,
     defectLabel,
     colspan = 1,
@@ -76,6 +78,8 @@
     hidden?: boolean
     nested?: boolean
     showType?: boolean
+    showCopy?: boolean
+    interactive?: boolean
     clampValue?: boolean
     defectLabel?: string
     colspan?: number
@@ -220,12 +224,14 @@
         </button>
       </div>
     {/if}
-    <ValueCopyButton
-      loadText={copyLoader}
-      sourceKey={sourceKey ?? typedValue ?? copyValue ?? fieldValue}
-      label={origin ? `${fieldName} (${origin})` : fieldName}
-      contextual
-    />
+    {#if showCopy}
+      <ValueCopyButton
+        loadText={copyLoader}
+        sourceKey={sourceKey ?? typedValue ?? copyValue ?? fieldValue}
+        label={origin ? `${fieldName} (${origin})` : fieldName}
+        contextual
+      />
+    {/if}
   </div>
 {/snippet}
 
@@ -294,7 +300,8 @@
   >
     <td class="detail-property__cell" {colspan}>
       <div
-        class="detail-property__card item-state"
+        class="detail-property__card"
+        class:item-state={interactive}
         role="group"
         aria-label={fieldName}
       >

@@ -3153,10 +3153,16 @@ describe('EvalDetails component', () => {
       name: 'Local annotations',
     })
     expect(within(annotationsTable).getByText('flaky')).toBeVisible()
+    for (const card of annotationsTable.querySelectorAll(
+      '.detail-property__card'
+    )) {
+      expect(card).not.toHaveClass('item-state')
+    }
     const noteInput = within(annotationsTable).getByRole('textbox', {
       name: 'Local triage note',
     }) as HTMLTextAreaElement
     expect(noteInput.value).toBe('Initial server note')
+    expect(noteInput).toHaveAttribute('placeholder', 'Add a note...')
 
     // Canonical Copy payload excludes mutable local tags and notes.
     expect(serializeEvalSelectionJSON(selection)).not.toContain('flaky')

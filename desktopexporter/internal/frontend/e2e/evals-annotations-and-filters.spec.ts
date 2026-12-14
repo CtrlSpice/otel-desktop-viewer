@@ -578,9 +578,34 @@ test('supports keyboard local tagging, note saving, unified live filters, and pa
   const noteInput = detailsTable.getByRole('textbox', {
     name: 'Local triage note',
   })
+  await expect(
+    detailsTable.locator('.detail-property__card.item-state')
+  ).toHaveCount(0)
+  await expect(
+    detailsTable.getByRole('button', { name: 'Copy note' })
+  ).toHaveCount(1)
+  await expect(detailsTable.locator('.eval-note-surface')).not.toHaveClass(
+    /eval-note-surface--multiline/
+  )
   await noteInput.fill('Confirmed DNS retry regression')
   await noteInput.press('Enter')
   await expect(detailsTable.getByText('saved')).toBeVisible()
+  await expect(
+    detailsTable.getByRole('button', { name: 'Copy note' })
+  ).toHaveCount(1)
+
+  const okRow = grid.locator(`tr[data-eval-row-id="case:${baseCase2ID}"]`)
+  await okRow.click()
+  await expect(
+    detailsTable.locator('.detail-property__card.item-state')
+  ).toHaveCount(0)
+  await expect(
+    detailsTable.getByRole('button', { name: 'Copy tags' })
+  ).toHaveCount(0)
+  await expect(
+    detailsTable.getByRole('button', { name: 'Copy note' })
+  ).toHaveCount(0)
+  await timeoutRow.click()
 
   const singleRunDetailAxe = await new AxeBuilder({ page })
     .include('#app')

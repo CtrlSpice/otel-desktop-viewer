@@ -2341,6 +2341,9 @@ describe('EvalCompareDetails', () => {
     const table = screen.getByRole('table', { name: 'Local annotations' })
     expect(within(table).getByText('local · across 2 runs')).toBeVisible()
     expect(within(table).getByText('flaky')).toBeVisible()
+    for (const card of table.querySelectorAll('.detail-property__card')) {
+      expect(card).not.toHaveClass('item-state')
+    }
 
     await fireEvent.click(
       within(table).getByRole('button', { name: 'add tag' })

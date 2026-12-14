@@ -311,6 +311,8 @@
   qualifier={tagQualifier}
   fieldType="string[]"
   showType={false}
+  showCopy={tags.length > 0}
+  interactive={!onAddTag && !onRemoveTag}
   fieldValue={tags.join(', ')}
   copyValue={tags.join(', ')}
   sourceKey={targetKey}
@@ -434,6 +436,8 @@
   qualifier={noteQualifier}
   fieldType="string"
   showType={false}
+  showCopy={noteDisplayText.length > 0}
+  interactive={!onSaveNote}
   fieldValue={noteDisplayText}
   copyValue={noteDisplayText}
   sourceKey={targetKey}
@@ -442,14 +446,17 @@
   {#snippet value()}
     <div class="eval-annotation-note">
       {#if onSaveNote}
-        <div class="input-surface eval-note-surface">
+        <div
+          class="input-surface eval-note-surface"
+          class:eval-note-surface--multiline={noteDraft.includes('\n')}
+        >
           <textarea
             bind:this={noteInputEl}
             class="input-surface__input eval-note-input min-w-0 w-full"
             aria-label="Local triage note"
             aria-invalid={activeNoteError ? 'true' : undefined}
             aria-describedby={activeNoteError ? noteErrorID : undefined}
-            placeholder="Add short triage note..."
+            placeholder="Add a note..."
             rows={noteDraft.includes('\n') ? 2 : 1}
             maxlength={MAX_EVAL_NOTE_RUNES}
             value={noteDraft}
@@ -495,6 +502,7 @@
 
   .eval-annotation-tags {
     @apply flex min-w-0 flex-col gap-1;
+    padding-top: 0.25rem;
   }
 
   .eval-annotation-tags__row {
@@ -542,7 +550,7 @@
     @apply inline-flex items-center rounded-full;
     min-height: 1.625rem;
     height: 1.625rem;
-    padding: 0 0.625rem;
+    padding: 0 0.75rem;
   }
 
   .eval-tag-input {
@@ -581,11 +589,16 @@
   }
 
   .eval-add-tag-btn {
-    @apply inline-flex cursor-pointer items-center gap-1 rounded-full bg-transparent px-2 py-0.5 font-normal transition-colors;
+    @apply inline-flex cursor-pointer items-center gap-1 rounded-full bg-transparent py-0.5 font-normal transition-colors;
     height: 1.625rem;
+    padding-inline: 0.375rem;
     font-size: var(--text-sm);
     line-height: 1.25;
     color: var(--color-subtle);
+  }
+
+  .eval-add-tag-btn:first-child {
+    margin-left: -0.375rem;
   }
 
   .eval-add-tag-btn:hover,
@@ -595,19 +608,28 @@
 
   .eval-annotation-note {
     @apply flex min-w-0 flex-col gap-1;
+    padding-top: 0.25rem;
   }
 
   .eval-note-surface {
     display: flex;
+    align-items: center;
     width: 100%;
-    border-radius: 0.75rem;
-    padding: 0.375rem 0.625rem;
+    border-radius: 9999px;
+    padding: 0.375rem 0.875rem;
     min-height: calc(var(--control-target-size) + 2px);
+  }
+
+  .eval-note-surface--multiline {
+    align-items: flex-start;
+    border-radius: 0.75rem;
+    padding: 0.5rem 0.75rem;
   }
 
   .eval-note-input {
     height: auto;
-    min-height: 1.5rem;
+    min-height: 1.3125rem;
+    line-height: var(--text-base--line-height);
     resize: none;
     field-sizing: content;
   }

@@ -933,4 +933,22 @@ describe('DetailProperty copy controls', () => {
 
     view.unmount()
   })
+
+  it('supports hiding Copy button and disabling item-state hover highlight via showCopy and interactive props', () => {
+    const view = render(DetailProperty, {
+      fieldName: 'note',
+      fieldType: 'string',
+      fieldValue: '',
+      showType: false,
+      showCopy: false,
+      interactive: false,
+    })
+
+    const card = view.container.querySelector('.detail-property__card')
+    expect(card).not.toBeNull()
+    expect(card).not.toHaveClass('item-state')
+    expect(screen.queryByRole('button', { name: 'Copy note' })).toBeNull()
+
+    view.unmount()
+  })
 })

@@ -62,6 +62,7 @@
     hoveredRunID?: string | null
     filteredByLegend?: boolean
     legend?: Snippet
+    controls?: Snippet
     onChangeYMetric: (next: EvalOverviewYMetric) => void
     onChangeXMetric: (next: EvalOverviewXMetric) => void
     onChangeXScaleMode?: (next: EvalOverviewXScaleMode) => void
@@ -73,9 +74,9 @@
     onHoverRunChange?: (runID: string | null) => void
   }
 
-  const PLOT_HEIGHT = 110
+  const PLOT_HEIGHT = 122
   const DEFAULT_PLOT_WIDTH = 640
-  const PLOT_PADDING = { top: 8, bottom: 20, left: 44, right: 12 }
+  const PLOT_PADDING = { top: 8, bottom: 20, left: 40, right: 12 }
   const PLOT_LEFT_INSET_PX = 10
   const PLOT_TOP_INSET_PX = 5
   const HOVER_SNAP_RADIUS_PX = 26
@@ -99,6 +100,7 @@
     hoveredRunID: externalHoveredRunID = null,
     filteredByLegend = false,
     legend,
+    controls,
     onChangeYMetric,
     onChangeXMetric,
     onChangeXScaleMode,
@@ -445,7 +447,7 @@
     tickLength: 0,
     ticks: [0, 50, 100],
     tickLabelProps: {
-      dx: -(PLOT_LEFT_INSET_PX + 8),
+      dx: -(PLOT_LEFT_INSET_PX + 4),
       textAnchor: 'end' as const,
     },
     format: (value: number) => `${value}%`,
@@ -806,19 +808,26 @@
 </script>
 
 <section class="eval-pareto-chart" aria-label="Pareto scatter overview">
-  <div class="eval-pareto-chart__layout">
+  <div class="eval-pareto-chart__header">
     {#if legend}
       <div class="eval-pareto-chart__legend">
         {@render legend()}
       </div>
     {/if}
 
-    <div class="eval-pareto-chart__chart-col">
-      <div class="eval-pareto-chart__top-bar">
-        <div
-          class="eval-pareto-chart__y-control"
-          style:margin-left="{PLOT_PADDING.left}px"
-        >
+    <div class="eval-pareto-chart__controls">
+      {#if omittedSummaryText}
+        <div class="eval-pareto-chart__status text-xs text-subtle">
+          <span>{omittedSummaryText}</span>
+        </div>
+      {/if}
+
+      {#if controls}
+        {@render controls()}
+      {/if}
+
+      <div class="eval-pareto-chart__axis-group">
+        <div class="eval-pareto-chart__y-control">
           <ChartAxisControl
             label={scatter.yAxisLabel}
             value={yMetric}
@@ -828,311 +837,12 @@
             onChange={onChangeYMetric}
           />
         </div>
-
-        {#if omittedSummaryText}
-          <div class="eval-pareto-chart__status text-xs text-subtle">
-            <span>{omittedSummaryText}</span>
-          </div>
-        {/if}
-      </div>
-
-      <div class="eval-pareto-chart__plot-row">
-        <div class="eval-pareto-chart__main" bind:clientWidth={parentWidth}>
-          {#if scatter.points.length === 0}
-            <div class="eval-pareto-chart__empty">
-              {#if scatter.hasMixedCurrencies && xMetric === 'cost'}
-                <p class="text-sm text-subtle">
-                  Runs use mixed cost currencies. Switch the X axis to Duration
-                  to compare timing across currencies.
-                </p>
-              {:else if filteredByLegend}
-                <p class="text-sm text-subtle">
-                  No runs match the active legend filters.
-                </p>
-              {:else}
-                <p class="text-sm text-subtle">
-                  No graded runs have {xMetric === 'cost'
-                    ? 'cost'
-                    : xMetric === 'tokens'
-                      ? 'token'
-                      : 'duration'} metrics to plot yet.
-                </p>
-              {/if}
-            </div>
-          {:else}
-            <div class="eval-pareto-chart__host chart-keyboard-surface-host">
-              <!-- Pointer snap complements ChartKeyboardSurface focus/arrow navigation -->
-              <!-- svelte-ignore a11y_click_events_have_key_events -->
-              <!-- svelte-ignore a11y_no_static_element_interactions -->
-              <div
-                bind:this={plotHostEl}
-                class="eval-pareto-chart__plot-host"
-                style:height="{PLOT_HEIGHT}px"
-                style:width="{plotWidth}px"
-                onpointerdowncapture={handlePlotPointerDownCapture}
-                onpointermove={handlePlotPointerMove}
-                onpointerleave={handlePlotPointerLeave}
-                onclick={handlePlotClick}
-              >
-                <MetricChartPlot
-                  class="eval-pareto-plot"
-                  height={PLOT_HEIGHT}
-                  width={plotWidth}
-                  padding={PLOT_PADDING}
-                >
-                  <ScatterChart
-                    bind:context={chartContext}
-                    width={plotWidth}
-                    height={PLOT_HEIGHT}
-                    data={scatter.points}
-                    x="x"
-                    y="y"
-                    xScale={activeXScale}
-                    yScale={Y_SCALE}
-                    {xDomain}
-                    yDomain={Y_DOMAIN}
-                    {xRange}
-                    {yRange}
-                    padding={PLOT_PADDING}
-                    tooltipContext={TOOLTIP_CONTEXT_CONFIG}
-                    highlight={false}
-                    brush={BRUSH_CONFIG}
-                    rule={false}
-                    props={chartAxes}
-                  >
-                    {#snippet grid({ context })}
-                      <g class="lc-grid-group" aria-hidden="true">
-                        {#each GRID_Y_TICKS as tick (tick)}
-                          {@const y = context.yScale(tick)}
-                          <line
-                            x1={0}
-                            x2={context.width}
-                            y1={y}
-                            y2={y}
-                            class="lc-grid-y-rule eval-chart-grid-line"
-                          />
-                        {/each}
-                      </g>
-                    {/snippet}
-
-                    {#snippet marks()}
-                      {#if scatter.frontierLine.length >= 2}
-                        <Spline
-                          data={scatter.frontierLine}
-                          x="x"
-                          y="y"
-                          curve={curveStepAfter}
-                          class="eval-pareto-frontier-halo"
-                        />
-                        <Spline
-                          data={scatter.frontierLine}
-                          x="x"
-                          y="y"
-                          curve={curveStepAfter}
-                          class="eval-pareto-frontier-line"
-                        />
-                      {/if}
-                    {/snippet}
-
-                    {#snippet points({ context })}
-                      {@const hasHoverFocus = activeHoverPoint !== null}
-                      {@const hasBrushPreview = brushedRunIDs.size > 0}
-                      {#if crosshairPoint}
-                        {@const cx = context.xScale(crosshairPoint.x)}
-                        {@const cy = context.yScale(crosshairPoint.y)}
-                        {#if Number.isFinite(cx) && Number.isFinite(cy)}
-                          <g
-                            class="eval-pareto-crosshair"
-                            data-crosshair-run-id={crosshairPoint.runID}
-                            aria-hidden="true"
-                          >
-                            <line
-                              x1={0}
-                              x2={context.width}
-                              y1={cy}
-                              y2={cy}
-                              class="eval-pareto-crosshair__line eval-pareto-crosshair__line--x"
-                            />
-                            <line
-                              x1={cx}
-                              x2={cx}
-                              y1={0}
-                              y2={context.height}
-                              class="eval-pareto-crosshair__line eval-pareto-crosshair__line--y"
-                            />
-                          </g>
-                        {/if}
-                      {/if}
-
-                      <g class="eval-pareto-dots">
-                        {#each scatter.points as pt (pt.runID)}
-                          {@const xPx = context.xScale(pt.x)}
-                          {@const yPx = context.yScale(pt.y)}
-                          {@const isCompared =
-                            compareMode && comparedSet.has(pt.runID)}
-                          {@const isHighlighted = compareMode
-                            ? isCompared
-                            : activeRunID === pt.runID}
-                          {@const isBrushed = brushedRunIDs.has(pt.runID)}
-                          {@const isHovered =
-                            activeHoverPoint?.runID === pt.runID}
-                          {@const isActive =
-                            isHovered ||
-                            (keyboardFocused &&
-                              keyboardPoint?.runID === pt.runID)}
-                          {@const isDimmed = hasBrushPreview
-                            ? !isBrushed
-                            : compareMode
-                              ? !isCompared && !isHovered
-                              : hasHoverFocus && !isHovered}
-                          {@const isEmphasized =
-                            isHighlighted || isActive || isBrushed}
-                          {@const showActiveRing = compareMode
-                            ? resolvedCompareBaseRunID === pt.runID
-                            : activeRunID === pt.runID}
-                          {#if showActiveRing}
-                            <circle
-                              cx={xPx}
-                              cy={yPx}
-                              r={7.5}
-                              fill="none"
-                              stroke={pt.color}
-                              stroke-width="1.25"
-                              pointer-events="none"
-                              class="eval-pareto-dot__active-ring"
-                              data-scatter-active-ring-run-id={pt.runID}
-                            />
-                          {/if}
-                          <circle
-                            cx={xPx}
-                            cy={yPx}
-                            r={isEmphasized ? 5 : 4}
-                            fill={pt.color}
-                            stroke="var(--color-base-100)"
-                            stroke-width="1.5"
-                            class="eval-pareto-dot"
-                            data-hovered={isHovered ? 'true' : undefined}
-                            data-dimmed={isDimmed ? 'true' : undefined}
-                          />
-                          <circle
-                            cx={xPx}
-                            cy={yPx}
-                            r={14}
-                            fill="transparent"
-                            stroke="none"
-                            class="eval-pareto-dot__hit"
-                            data-scatter-run-id={pt.runID}
-                            data-active={isHighlighted ? 'true' : undefined}
-                            data-hovered={isHovered ? 'true' : undefined}
-                            data-dimmed={isDimmed ? 'true' : undefined}
-                            data-brushed={isBrushed ? 'true' : undefined}
-                            data-pareto={pt.isFrontier ? 'true' : undefined}
-                          />
-                        {/each}
-                      </g>
-                    {/snippet}
-
-                    {#snippet tooltip({ context })}
-                      {@const pt = scatterTooltipPoint}
-                      <Tooltip.Root
-                        {context}
-                        data={pt ?? undefined}
-                        x="data"
-                        y="data"
-                        xOffset={12}
-                        yOffset={12}
-                        contained="window"
-                        class="chart-hover-card"
-                      >
-                        {#snippet children()}
-                          {#if pt}
-                            <Tooltip.Header>
-                              {pt.label}{#if compareMode && resolvedCompareBaseRunID === pt.runID}{' '}
-                                <span class="font-normal text-subtle">
-                                  · base
-                                </span>
-                              {/if}
-                            </Tooltip.Header>
-                            <Tooltip.List>
-                              {#if scatter.hasRepeats}
-                                <Tooltip.Item
-                                  label="Pass^k"
-                                  value={pt.passPowK !== null
-                                    ? `${formatOverviewPercent(pt.passPowK)}${pt.repeatBadge ? ` (${pt.repeatBadge})` : ''}`
-                                    : ''}
-                                  color={pt.color}
-                                  valueAlign="right"
-                                />
-                                {#if pt.passAt1 !== null}
-                                  <Tooltip.Item
-                                    label="Pass@1"
-                                    value={formatOverviewPercent(pt.passAt1)}
-                                    valueAlign="right"
-                                  />
-                                {/if}
-                              {:else}
-                                <Tooltip.Item
-                                  label="Pass rate"
-                                  value={formatOverviewPercent(pt.yRatio)}
-                                  color={pt.color}
-                                  valueAlign="right"
-                                />
-                              {/if}
-                              {#if pt.cost !== null}
-                                <Tooltip.Item
-                                  label="Cost"
-                                  value={formatEvalCost(
-                                    pt.cost,
-                                    pt.costCurrency,
-                                    scatter.currencyMode
-                                  )}
-                                  valueAlign="right"
-                                />
-                              {/if}
-                              {#if pt.totalTokens !== null}
-                                <Tooltip.Item
-                                  label="Tokens"
-                                  value={formatEvalTokens(pt.totalTokens)}
-                                  valueAlign="right"
-                                />
-                              {/if}
-                              {#if pt.duration !== null}
-                                <Tooltip.Item
-                                  label="Duration"
-                                  value={formatOverviewDuration(pt.duration)}
-                                  valueAlign="right"
-                                />
-                              {/if}
-                              {#if pt.reasoningEffort}
-                                <Tooltip.Item
-                                  label="Reasoning"
-                                  value={pt.reasoningEffort}
-                                  valueAlign="right"
-                                />
-                              {/if}
-                            </Tooltip.List>
-                          {/if}
-                        {/snippet}
-                      </Tooltip.Root>
-                    {/snippet}
-                  </ScatterChart>
-                </MetricChartPlot>
-              </div>
-              <ChartKeyboardSurface
-                id="eval-pareto-scatter"
-                label={`Pareto scatter plotting ${scatter.yAxisLabel} versus ${scatter.xAxisLabel}`}
-                instructions="Use Left and Right arrows to step across runs. Press Enter or Space to open a run, or Shift plus Enter to compare it with the open run."
-                readout={keyboardReadout}
-                shortcuts={keyboardShortcuts}
-                onKeydown={handleChartKeydown}
-                onFocusChange={keyboardNavigation.setFocused}
-              />
-            </div>
-          {/if}
-        </div>
-      </div>
-
-      <div class="eval-pareto-chart__bottom-bar">
+        <span
+          class="eval-pareto-chart__axis-sep text-xs text-subtle select-none"
+          aria-hidden="true"
+        >
+          vs
+        </span>
         <div class="eval-pareto-chart__x-control">
           <ChartAxisControl
             label={xAxisControlLabel}
@@ -1147,42 +857,334 @@
       </div>
     </div>
   </div>
+
+  <div class="eval-pareto-chart__plot-row">
+    <div class="eval-pareto-chart__main" bind:clientWidth={parentWidth}>
+      {#if scatter.points.length === 0}
+        <div class="eval-pareto-chart__empty">
+          {#if scatter.hasMixedCurrencies && xMetric === 'cost'}
+            <p class="text-sm text-subtle">
+              Runs use mixed cost currencies. Switch the X axis to Duration to
+              compare timing across currencies.
+            </p>
+          {:else if filteredByLegend}
+            <p class="text-sm text-subtle">
+              No runs match the active legend filters.
+            </p>
+          {:else}
+            <p class="text-sm text-subtle">
+              No graded runs have {xMetric === 'cost'
+                ? 'cost'
+                : xMetric === 'tokens'
+                  ? 'token'
+                  : 'duration'} metrics to plot yet.
+            </p>
+          {/if}
+        </div>
+      {:else}
+        <div class="eval-pareto-chart__host chart-keyboard-surface-host">
+          <!-- Pointer snap complements ChartKeyboardSurface focus/arrow navigation -->
+          <!-- svelte-ignore a11y_click_events_have_key_events -->
+          <!-- svelte-ignore a11y_no_static_element_interactions -->
+          <div
+            bind:this={plotHostEl}
+            class="eval-pareto-chart__plot-host"
+            style:height="{PLOT_HEIGHT}px"
+            style:width="{plotWidth}px"
+            onpointerdowncapture={handlePlotPointerDownCapture}
+            onpointermove={handlePlotPointerMove}
+            onpointerleave={handlePlotPointerLeave}
+            onclick={handlePlotClick}
+          >
+            <MetricChartPlot
+              class="eval-pareto-plot"
+              height={PLOT_HEIGHT}
+              width={plotWidth}
+              padding={PLOT_PADDING}
+            >
+              <ScatterChart
+                bind:context={chartContext}
+                width={plotWidth}
+                height={PLOT_HEIGHT}
+                data={scatter.points}
+                x="x"
+                y="y"
+                xScale={activeXScale}
+                yScale={Y_SCALE}
+                {xDomain}
+                yDomain={Y_DOMAIN}
+                {xRange}
+                {yRange}
+                padding={PLOT_PADDING}
+                tooltipContext={TOOLTIP_CONTEXT_CONFIG}
+                highlight={false}
+                brush={BRUSH_CONFIG}
+                rule={false}
+                props={chartAxes}
+              >
+                {#snippet grid({ context })}
+                  <g class="lc-grid-group" aria-hidden="true">
+                    {#each GRID_Y_TICKS as tick (tick)}
+                      {@const y = context.yScale(tick)}
+                      <line
+                        x1={0}
+                        x2={context.width}
+                        y1={y}
+                        y2={y}
+                        class="lc-grid-y-rule eval-chart-grid-line"
+                      />
+                    {/each}
+                  </g>
+                {/snippet}
+
+                {#snippet marks()}
+                  {#if scatter.frontierLine.length >= 2}
+                    <Spline
+                      data={scatter.frontierLine}
+                      x="x"
+                      y="y"
+                      curve={curveStepAfter}
+                      class="eval-pareto-frontier-halo"
+                    />
+                    <Spline
+                      data={scatter.frontierLine}
+                      x="x"
+                      y="y"
+                      curve={curveStepAfter}
+                      class="eval-pareto-frontier-line"
+                    />
+                  {/if}
+                {/snippet}
+
+                {#snippet points({ context })}
+                  {@const hasHoverFocus = activeHoverPoint !== null}
+                  {@const hasBrushPreview = brushedRunIDs.size > 0}
+                  {#if crosshairPoint}
+                    {@const cx = context.xScale(crosshairPoint.x)}
+                    {@const cy = context.yScale(crosshairPoint.y)}
+                    {#if Number.isFinite(cx) && Number.isFinite(cy)}
+                      <g
+                        class="eval-pareto-crosshair"
+                        data-crosshair-run-id={crosshairPoint.runID}
+                        aria-hidden="true"
+                      >
+                        <line
+                          x1={0}
+                          x2={context.width}
+                          y1={cy}
+                          y2={cy}
+                          class="eval-pareto-crosshair__line eval-pareto-crosshair__line--x"
+                        />
+                        <line
+                          x1={cx}
+                          x2={cx}
+                          y1={0}
+                          y2={context.height}
+                          class="eval-pareto-crosshair__line eval-pareto-crosshair__line--y"
+                        />
+                      </g>
+                    {/if}
+                  {/if}
+
+                  <g class="eval-pareto-dots">
+                    {#each scatter.points as pt (pt.runID)}
+                      {@const xPx = context.xScale(pt.x)}
+                      {@const yPx = context.yScale(pt.y)}
+                      {@const isCompared =
+                        compareMode && comparedSet.has(pt.runID)}
+                      {@const isHighlighted = compareMode
+                        ? isCompared
+                        : activeRunID === pt.runID}
+                      {@const isBrushed = brushedRunIDs.has(pt.runID)}
+                      {@const isHovered = activeHoverPoint?.runID === pt.runID}
+                      {@const isActive =
+                        isHovered ||
+                        (keyboardFocused && keyboardPoint?.runID === pt.runID)}
+                      {@const isDimmed = hasBrushPreview
+                        ? !isBrushed
+                        : compareMode
+                          ? !isCompared && !isHovered
+                          : hasHoverFocus && !isHovered}
+                      {@const isEmphasized =
+                        isHighlighted || isActive || isBrushed}
+                      {@const showActiveRing = compareMode
+                        ? resolvedCompareBaseRunID === pt.runID
+                        : activeRunID === pt.runID}
+                      {#if showActiveRing}
+                        <circle
+                          cx={xPx}
+                          cy={yPx}
+                          r={7.5}
+                          fill="none"
+                          stroke={pt.color}
+                          stroke-width="1.25"
+                          pointer-events="none"
+                          class="eval-pareto-dot__active-ring"
+                          data-scatter-active-ring-run-id={pt.runID}
+                        />
+                      {/if}
+                      <circle
+                        cx={xPx}
+                        cy={yPx}
+                        r={isEmphasized ? 5 : 4}
+                        fill={pt.color}
+                        stroke="var(--color-base-200)"
+                        stroke-width="1.5"
+                        class="eval-pareto-dot"
+                        data-hovered={isHovered ? 'true' : undefined}
+                        data-dimmed={isDimmed ? 'true' : undefined}
+                      />
+                      <circle
+                        cx={xPx}
+                        cy={yPx}
+                        r={14}
+                        fill="transparent"
+                        stroke="none"
+                        class="eval-pareto-dot__hit"
+                        data-scatter-run-id={pt.runID}
+                        data-active={isHighlighted ? 'true' : undefined}
+                        data-hovered={isHovered ? 'true' : undefined}
+                        data-dimmed={isDimmed ? 'true' : undefined}
+                        data-brushed={isBrushed ? 'true' : undefined}
+                        data-pareto={pt.isFrontier ? 'true' : undefined}
+                      />
+                    {/each}
+                  </g>
+                {/snippet}
+
+                {#snippet tooltip({ context })}
+                  {@const pt = scatterTooltipPoint}
+                  <Tooltip.Root
+                    {context}
+                    data={pt ?? undefined}
+                    x="data"
+                    y="data"
+                    xOffset={12}
+                    yOffset={12}
+                    contained="window"
+                    class="chart-hover-card"
+                  >
+                    {#snippet children()}
+                      {#if pt}
+                        <Tooltip.Header>
+                          {pt.label}{#if compareMode && resolvedCompareBaseRunID === pt.runID}{' '}
+                            <span class="font-normal text-subtle">
+                              · base
+                            </span>
+                          {/if}
+                        </Tooltip.Header>
+                        <Tooltip.List>
+                          {#if scatter.hasRepeats}
+                            <Tooltip.Item
+                              label="Pass^k"
+                              value={pt.passPowK !== null
+                                ? `${formatOverviewPercent(pt.passPowK)}${pt.repeatBadge ? ` (${pt.repeatBadge})` : ''}`
+                                : ''}
+                              color={pt.color}
+                              valueAlign="right"
+                            />
+                            {#if pt.passAt1 !== null}
+                              <Tooltip.Item
+                                label="Pass@1"
+                                value={formatOverviewPercent(pt.passAt1)}
+                                valueAlign="right"
+                              />
+                            {/if}
+                          {:else}
+                            <Tooltip.Item
+                              label="Pass rate"
+                              value={formatOverviewPercent(pt.yRatio)}
+                              color={pt.color}
+                              valueAlign="right"
+                            />
+                          {/if}
+                          {#if pt.cost !== null}
+                            <Tooltip.Item
+                              label="Cost"
+                              value={formatEvalCost(
+                                pt.cost,
+                                pt.costCurrency,
+                                scatter.currencyMode
+                              )}
+                              valueAlign="right"
+                            />
+                          {/if}
+                          {#if pt.totalTokens !== null}
+                            <Tooltip.Item
+                              label="Tokens"
+                              value={formatEvalTokens(pt.totalTokens)}
+                              valueAlign="right"
+                            />
+                          {/if}
+                          {#if pt.duration !== null}
+                            <Tooltip.Item
+                              label="Duration"
+                              value={formatOverviewDuration(pt.duration)}
+                              valueAlign="right"
+                            />
+                          {/if}
+                          {#if pt.reasoningEffort}
+                            <Tooltip.Item
+                              label="Reasoning"
+                              value={pt.reasoningEffort}
+                              valueAlign="right"
+                            />
+                          {/if}
+                        </Tooltip.List>
+                      {/if}
+                    {/snippet}
+                  </Tooltip.Root>
+                {/snippet}
+              </ScatterChart>
+            </MetricChartPlot>
+          </div>
+          <ChartKeyboardSurface
+            id="eval-pareto-scatter"
+            label={`Pareto scatter plotting ${scatter.yAxisLabel} versus ${scatter.xAxisLabel}`}
+            instructions="Use Left and Right arrows to step across runs. Press Enter or Space to open a run, or Shift plus Enter to compare it with the open run."
+            readout={keyboardReadout}
+            shortcuts={keyboardShortcuts}
+            onKeydown={handleChartKeydown}
+            onFocusChange={keyboardNavigation.setFocused}
+          />
+        </div>
+      {/if}
+    </div>
+  </div>
 </section>
 
 <style lang="postcss">
   @reference "../../app.css";
 
   .eval-pareto-chart {
-    @apply relative flex w-full flex-col gap-1 px-0;
-    padding-top: 0.375rem;
-    padding-bottom: 0.625rem;
+    @apply relative flex w-full flex-col rounded-xl bg-base-200;
+    padding: 0.625rem var(--pane-inline-inset) 0.5rem;
   }
 
-  .eval-pareto-chart__layout {
-    @apply flex w-full items-stretch rounded-xl bg-base-100;
-    gap: clamp(1.25rem, 2.4vw, 2rem);
+  .eval-pareto-chart__header {
+    @apply flex min-w-0 flex-wrap items-center justify-between;
+    min-height: 1.75rem;
+    gap: 0.5rem 1.25rem;
   }
 
   .eval-pareto-chart__legend {
-    @apply flex min-w-0 shrink-0 flex-col;
-    max-width: min(32rem, 42vw);
+    @apply flex min-w-0 items-center;
   }
 
-  .eval-pareto-chart__chart-col {
-    @apply flex min-w-0 flex-1 flex-col;
-    row-gap: 0.125rem;
+  .eval-pareto-chart__controls {
+    @apply ml-auto flex min-w-0 flex-wrap items-center;
+    gap: 0.5rem;
   }
 
-  .eval-pareto-chart__top-bar {
-    @apply flex min-h-6 min-w-0 items-center justify-between gap-2;
+  .eval-pareto-chart__axis-group {
+    @apply inline-flex items-center;
+    gap: 0.375rem;
+    margin-left: 0.375rem;
   }
 
   .eval-pareto-chart__plot-row {
     @apply flex w-full min-w-0 items-stretch;
-  }
-
-  .eval-pareto-chart__bottom-bar {
-    @apply flex min-h-6 items-center justify-end;
+    margin-top: 0.375rem;
   }
 
   .eval-pareto-chart__main {
@@ -1190,11 +1192,11 @@
   }
 
   .eval-pareto-chart__y-control {
-    @apply relative z-[2] flex w-auto shrink-0 justify-start;
+    @apply relative z-[2] shrink-0;
   }
 
   .eval-pareto-chart__status {
-    @apply pointer-events-none ml-auto min-w-0 truncate;
+    @apply pointer-events-none min-w-0 truncate;
   }
 
   .eval-pareto-chart__x-control {
@@ -1211,30 +1213,7 @@
 
   .eval-pareto-chart__empty {
     @apply flex items-center justify-center px-4 py-3 text-center;
-    min-height: 110px;
-  }
-
-  @media (max-width: 56rem) {
-    .eval-pareto-chart__layout {
-      @apply flex-col items-stretch;
-      gap: 0.5rem;
-    }
-
-    .eval-pareto-chart__legend,
-    .eval-pareto-chart__chart-col {
-      width: 100%;
-      max-width: none;
-      flex: none;
-    }
-
-    .eval-pareto-chart__plot-row {
-      @apply w-full flex-none;
-    }
-
-    .eval-pareto-chart__main {
-      width: 100%;
-      flex: none;
-    }
+    min-height: 122px;
   }
 
   .eval-pareto-chart__plot-host :global(.lc-grid-y-rule),
@@ -1255,7 +1234,7 @@
 
   :global(.eval-pareto-frontier-halo) {
     fill: none;
-    stroke: var(--color-base-100);
+    stroke: var(--color-base-200);
     stroke-opacity: 0.72;
     stroke-width: 4;
     stroke-linecap: round;

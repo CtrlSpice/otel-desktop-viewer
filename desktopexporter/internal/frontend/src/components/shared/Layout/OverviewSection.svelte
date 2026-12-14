@@ -41,8 +41,8 @@
   .overview-section {
     @apply shrink-0 rounded-none border-0 bg-base-100;
     padding-inline: var(--layout-gap);
-    padding-top: 0;
-    padding-bottom: 0.125rem;
+    padding-top: var(--layout-gap);
+    padding-bottom: 0;
     animation: overview-unfold 160ms var(--panel-motion-easing);
   }
 
