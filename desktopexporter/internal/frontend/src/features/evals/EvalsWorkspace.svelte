@@ -1097,8 +1097,12 @@
   }
 
   function handleLegendFamilyClick(familyKey: string) {
+    const row = overviewLegendModel.families.find(
+      candidate => candidate.key === familyKey
+    )
+    if (!row || row.disabled) return
     const next = resolveLegendFamilyClick(
-      overviewLegendModel.families.map(row => row.key),
+      overviewLegendModel.families.map(candidate => candidate.key),
       hiddenLegendFamilies,
       familyKey
     )
@@ -1128,6 +1132,10 @@
     buildOverviewLegendModel({
       runs: overviewRuns,
       yMetric: paretoYMetric,
+      sliceFilter: {
+        reasoningLevels: selectedReasoningLevels,
+        promptVariants: selectedPromptVariants,
+      },
       colorMap: resolvedRunColors,
       theme: themeSignal.value,
     })
@@ -2920,19 +2928,37 @@
       if (compareMode) {
         if (!hasActiveStepErrorFilter(compareStepErrorSelection)) return null
         if (compareDetailState?.resolution.kind === 'compare') {
-          const steps: EvalStep[] = []
-          for (const entry of compareDetailState.resolution.row.entriesByRunID.values()) {
-            for (const res of entry.evalCase.results) {
-              for (const step of res.steps) {
-                steps.push(step)
+          const row = compareDetailState.resolution.row
+          const combined = new Set<string>()
+          for (const entry of row.entriesByRunID.values()) {
+            const results = entry.evalCase.results
+            for (let idx = 0; idx < results.length; idx++) {
+              const res = results[idx]!
+              const ordinal = (res.repeatIndex ?? idx) + 1
+              if (
+                selectedCompareRepeatOrdinal !== null &&
+                results.length > 1 &&
+                ordinal !== selectedCompareRepeatOrdinal
+              ) {
+                continue
+              }
+              const scopedIDs = collectMatchedStepIDs(
+                res.steps,
+                compareStepErrorSelection,
+                matches,
+                {
+                  runID: entry.runID,
+                  caseID: entry.evalCase.id,
+                  compareKey: row.compareKey,
+                  resultID: res.id,
+                }
+              )
+              if (scopedIDs) {
+                for (const id of scopedIDs) combined.add(id)
               }
             }
           }
-          return collectMatchedStepIDs(
-            steps,
-            compareStepErrorSelection,
-            matches
-          )
+          return combined
         }
         return null
       }
@@ -2942,11 +2968,35 @@
       ) {
         return null
       }
-      const steps =
-        detailSelection.kind === 'repeat'
-          ? detailSelection.result.steps
-          : detailSelection.evalCase.results.flatMap(res => res.steps)
-      return collectMatchedStepIDs(steps, singleStepErrorSelection, matches)
+      if (detailSelection.kind === 'repeat') {
+        return collectMatchedStepIDs(
+          detailSelection.result.steps,
+          singleStepErrorSelection,
+          matches,
+          {
+            runID: detailSelection.run.id,
+            caseID: detailSelection.evalCase.id,
+            resultID: detailSelection.result.id,
+          }
+        )
+      }
+      const combined = new Set<string>()
+      for (const res of detailSelection.evalCase.results) {
+        const scopedIDs = collectMatchedStepIDs(
+          res.steps,
+          singleStepErrorSelection,
+          matches,
+          {
+            runID: detailSelection.run.id,
+            caseID: detailSelection.evalCase.id,
+            resultID: res.id,
+          }
+        )
+        if (scopedIDs) {
+          for (const id of scopedIDs) combined.add(id)
+        }
+      }
+      return combined
     }
   )
 
@@ -3752,11 +3802,21 @@
   {@const hasLegendControls =
     overviewLegendModel.reasoningLevels.length > 0 ||
     overviewLegendModel.promptLevels.length > 0}
+  {@const legendCountText = isLegendFiltered
+    ? `${visibleOverviewRuns.length}/${overviewRuns.length}`
+    : `${overviewRuns.length}`}
   <div
     class="eval-overview-legend"
     class:eval-overview-legend--no-controls={!hasLegendControls}
     aria-label="Overview legend"
   >
+    <div class="eval-overview-legend__heading">
+      <span class="truncate" title={overviewDatasetScope.title}>
+        {overviewDatasetScope.title}
+      </span>
+      <span class="shrink-0 tabular-nums">[{legendCountText}]</span>
+    </div>
+
     {#if overviewRead.error}
       <div
         class="eval-overview-legend__error flex items-center justify-between gap-2 text-xs text-error"
@@ -3770,6 +3830,45 @@
         >
           Retry
         </button>
+      </div>
+    {/if}
+
+    {#if overviewLegendModel.families.length > 0}
+      <div
+        class="eval-overview-legend__families"
+        style:--family-rows={Math.min(3, overviewLegendModel.families.length)}
+        role="group"
+        aria-label="Model families"
+      >
+        {#each overviewLegendModel.families as row (row.key)}
+          {@const isVisible = !hiddenLegendFamilies.has(row.key)}
+          <button
+            type="button"
+            class="eval-overview-legend__family"
+            class:eval-overview-legend__family--hidden={!row.disabled &&
+              !isVisible}
+            aria-pressed={isVisible}
+            disabled={row.disabled}
+            use:floatingTooltip={row.bestScoreText
+              ? `${row.label} · best ${row.bestScoreText}`
+              : row.label}
+            onclick={() => handleLegendFamilyClick(row.key)}
+          >
+            <span
+              class="eval-overview-legend__dot"
+              style:background-color={row.color}
+              aria-hidden="true"
+            ></span>
+            <span class="eval-overview-legend__name">
+              {row.label}
+            </span>
+            <span
+              class="badge-count eval-overview-legend__count shrink-0 pl-1 text-right text-xs tabular-nums"
+            >
+              [{row.runCount}]
+            </span>
+          </button>
+        {/each}
       </div>
     {/if}
 
@@ -3868,43 +3967,6 @@
             </div>
           </FilterPopover>
         {/if}
-      </div>
-    {/if}
-
-    {#if overviewLegendModel.families.length > 0}
-      <div
-        class="eval-overview-legend__families"
-        style:--family-rows={Math.min(3, overviewLegendModel.families.length)}
-        role="group"
-        aria-label="Model families"
-      >
-        {#each overviewLegendModel.families as row (row.key)}
-          {@const isVisible = !hiddenLegendFamilies.has(row.key)}
-          <button
-            type="button"
-            class="eval-overview-legend__family"
-            class:eval-overview-legend__family--hidden={!isVisible}
-            aria-pressed={isVisible}
-            use:floatingTooltip={row.bestScoreText
-              ? `${row.label} · best ${row.bestScoreText}`
-              : row.label}
-            onclick={() => handleLegendFamilyClick(row.key)}
-          >
-            <span
-              class="eval-overview-legend__dot"
-              style:background-color={row.color}
-              aria-hidden="true"
-            ></span>
-            <span class="eval-overview-legend__name">
-              {row.label}
-            </span>
-            <span
-              class="badge-count shrink-0 pl-1 text-right text-xs tabular-nums"
-            >
-              [{row.runCount}]
-            </span>
-          </button>
-        {/each}
       </div>
     {/if}
   </div>
@@ -4718,18 +4780,23 @@
   }
 
   .eval-overview-legend {
-    @apply flex min-w-0 w-full flex-col items-start;
-    gap: 0.5rem;
+    @apply flex w-full min-w-0 flex-1 flex-col items-start justify-between self-stretch;
+    gap: 0.25rem;
   }
 
   .eval-overview-legend--no-controls {
-    padding-top: 2rem;
+    padding-bottom: 1.625rem;
   }
 
   @media (max-width: 56rem) {
     .eval-overview-legend--no-controls {
-      padding-top: 0;
+      padding-bottom: 0;
     }
+  }
+
+  .eval-overview-legend__heading {
+    @apply flex min-h-6 w-full min-w-0 items-center gap-1.5 text-xs;
+    color: var(--color-subtle);
   }
 
   .eval-overview-legend__error {
@@ -4737,7 +4804,7 @@
   }
 
   .eval-overview-legend__controls {
-    @apply flex min-w-0 flex-wrap items-center;
+    @apply flex min-h-6 min-w-0 flex-wrap items-center;
     gap: 0.375rem;
   }
 
@@ -4765,17 +4832,18 @@
     row-gap: 0.1875rem;
     margin-left: -0.5rem;
     max-width: calc(100% + 0.5rem);
+    margin-block: auto;
     overflow-x: auto;
     padding-block: 2px;
-    margin-block: -2px;
     scrollbar-width: thin;
   }
 
   .eval-overview-legend__family {
-    @apply min-w-0 cursor-pointer rounded-full border-0 bg-transparent font-sans text-xs font-normal;
+    @apply min-w-0 cursor-pointer rounded-full border-0 bg-transparent text-left font-sans text-xs font-normal;
     display: grid;
     grid-template-columns: auto minmax(0, 1fr) auto;
     align-items: center;
+    justify-items: start;
     width: 100%;
     column-gap: 0.375rem;
     color: var(--color-base-content);
@@ -4787,13 +4855,18 @@
   }
 
   @media (hover: hover) {
-    .eval-overview-legend__family:hover {
+    .eval-overview-legend__family:not(:disabled):hover {
       background-color: var(--item-hover-bg);
     }
   }
 
-  .eval-overview-legend__family--hidden {
-    opacity: 0.45;
+  .eval-overview-legend__family--hidden:not(:disabled) {
+    opacity: 0.48;
+  }
+
+  .eval-overview-legend__family:disabled {
+    opacity: 0.28;
+    cursor: default;
   }
 
   .eval-overview-legend__family:focus-visible {
@@ -4806,6 +4879,10 @@
   }
 
   .eval-overview-legend__name {
-    @apply min-w-0 truncate;
+    @apply min-w-0 truncate text-left;
+  }
+
+  .eval-overview-legend__count {
+    @apply shrink-0 justify-self-end pl-1 text-right text-xs tabular-nums;
   }
 </style>

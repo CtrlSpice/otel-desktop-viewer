@@ -41,7 +41,6 @@
   } from '../eval-annotations'
   import {
     buildEvalDetailGraders,
-    buildEvalDetailHeader,
     buildEvalStoredMetadataAttributes,
     evalSelectionDownloadFilename,
     isPresentAttributeValue,
@@ -199,10 +198,6 @@
     void displayedSelection
     downloadRead.clear()
   })
-
-  let header = $derived(
-    displayedSelection ? buildEvalDetailHeader(displayedSelection) : null
-  )
 
   let graders = $derived(
     displayedSelection ? buildEvalDetailGraders(displayedSelection) : []
@@ -640,10 +635,10 @@
 <div
   class="eval-detail-panel"
   data-empty-result={!hasTopBody ? 'true' : undefined}
-  role={displayedSelection && header ? 'region' : undefined}
-  aria-label={displayedSelection && header ? 'Evaluation details' : undefined}
+  role={displayedSelection ? 'region' : undefined}
+  aria-label={displayedSelection ? 'Evaluation details' : undefined}
 >
-  {#if !displayedSelection || !header}
+  {#if !displayedSelection}
     <PaneHeader
       pill
       mode="title"
@@ -722,30 +717,22 @@
         disabled: !hasSteps,
       },
     ]}
-    {@const hasHeaderMeta = Boolean(
-      header.subtitle || header.qualifier || header.badgeText
-    )}
+    {@const repeatLabel =
+      displayedSelection.kind === 'repeat' &&
+      displayedSelection.evalCase.results.length > 1
+        ? `#${displayedSelection.repeatIndex + 1}`
+        : null}
     {#snippet detailMetaLeft()}
-      <span class="eval-details__meta">
-        {#if header.subtitle}
-          <span class="eval-details__subtitle" title={header.subtitle}>
-            ({header.subtitle})
-          </span>
-        {/if}
-        {#if header.qualifier}
-          <span class="eval-details__qualifier" title={header.qualifier}>
-            {header.qualifier}
-          </span>
-        {/if}
-        {#if header.badgeText}
+      {#if repeatLabel !== null}
+        <span class="eval-details__meta">
           <span
-            class="badge-count shrink-0 text-sm"
-            class:text-error={header.dot === 'fail'}
+            class="eval-details__qualifier text-sm text-subtle tabular-nums"
+            title={repeatLabel}
           >
-            {header.badgeText}
+            · {repeatLabel}
           </span>
-        {/if}
-      </span>
+        </span>
+      {/if}
     {/snippet}
     {#snippet topDetailActions()}
       <div
@@ -786,7 +773,7 @@
       onSelect={selectDetailTab}
       tabPanelID={detailTabPanelID}
       ariaLabel="Evaluation details tabs"
-      metaLeft={hasHeaderMeta ? detailMetaLeft : undefined}
+      metaLeft={repeatLabel !== null ? detailMetaLeft : undefined}
       right={topDetailActions}
     />
 
@@ -844,6 +831,10 @@
                       </span>
                       <span
                         class="eval-grader-row__score"
+                        class:eval-grader-row__score--pass={grader.dot ===
+                          'pass'}
+                        class:eval-grader-row__score--warn={grader.dot ===
+                          'warn'}
                         class:eval-grader-row__score--fail={grader.dot ===
                           'fail'}
                       >
@@ -851,7 +842,7 @@
                           <span>{grader.scoreText}</span>
                         {/if}
                         {#if grader.verdictText}
-                          <span class:text-subtle={grader.dot !== 'fail'}>
+                          <span class:text-subtle={grader.dot === 'none'}>
                             {grader.verdictText}
                           </span>
                         {/if}
@@ -1075,13 +1066,8 @@
     @apply flex flex-col overflow-hidden;
   }
 
-  .eval-details__meta .badge-count.text-error {
-    color: var(--color-error);
-  }
-
-  .eval-details__subtitle,
   .eval-details__qualifier {
-    @apply min-w-0 truncate text-sm;
+    @apply min-w-0 truncate text-sm tabular-nums;
     flex: 0 100 auto;
     color: var(--color-subtle);
   }
@@ -1105,6 +1091,14 @@
 
   .eval-grader-row__score {
     @apply inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap tabular-nums text-base-content;
+  }
+
+  .eval-grader-row__score--pass {
+    color: var(--color-success);
+  }
+
+  .eval-grader-row__score--warn {
+    color: var(--color-warning);
   }
 
   .eval-grader-row__score--fail {

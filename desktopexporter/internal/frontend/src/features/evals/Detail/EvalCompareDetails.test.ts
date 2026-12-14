@@ -5363,14 +5363,14 @@ describe('EvalCompareDetails', () => {
       ]),
     })
 
-    // Results graders: zero status dots; failing target score is tinted via compare-verdict__score--fail; run GraphColorPicker swatches remain.
+    // Results graders: zero status dots; passing score uses --pass, failing target score uses --fail, warn scores use --warn; run GraphColorPicker swatches remain.
     const rewardGroup = screen.getByRole('group', { name: 'reward comparison' })
     expect(rewardGroup.querySelectorAll('.eval-dot')).toHaveLength(0)
     const scores = [
       ...rewardGroup.querySelectorAll<HTMLElement>('.compare-verdict__score'),
     ]
     expect(scores).toHaveLength(2)
-    expect(scores[0]).not.toHaveClass('compare-verdict__score--fail')
+    expect(scores[0]).toHaveClass('compare-verdict__score--pass')
     expect(scores[1]).toHaveClass('compare-verdict__score--fail')
     expect(
       rewardGroup.querySelectorAll('button[aria-label^="Colour for "]')
@@ -5410,6 +5410,68 @@ describe('EvalCompareDetails', () => {
     )
     expect(stepErrText).toHaveClass('text-error')
     expect(stepErrText).toHaveTextContent('target step boom')
+
+    // Partial k>1 reward receives --warn on compare-verdict__score.
+    const warnBase = makeRun('run-base', 'gpt-5-base', [
+      makeCase({
+        results: [
+          makeResult({
+            id: 'r-w1',
+            repeatIndex: 0,
+            status: 'passed',
+            grades: [makeGrade({ name: 'reward', passed: true, score: 1 })],
+          }),
+          makeResult({
+            id: 'r-w2',
+            repeatIndex: 1,
+            status: 'failed',
+            grades: [makeGrade({ name: 'reward', passed: false, score: 0 })],
+          }),
+        ],
+      }),
+    ])
+    const warnTarget = makeRun('run-target', 'claude-target', [
+      makeCase({
+        results: [
+          makeResult({
+            id: 'r-wt1',
+            repeatIndex: 0,
+            status: 'passed',
+            grades: [makeGrade({ name: 'reward', passed: true, score: 1 })],
+          }),
+          makeResult({
+            id: 'r-wt2',
+            repeatIndex: 1,
+            status: 'passed',
+            grades: [makeGrade({ name: 'reward', passed: true, score: 1 })],
+          }),
+        ],
+      }),
+    ])
+    const warnModel = buildEvalComparison(warnBase, [warnTarget])
+    renderWithContexts(EvalCompareDetails, {
+      model: warnModel,
+      row: warnModel.rows[0],
+      runColors: new Map([
+        ['run-base', '#6e8efb'],
+        ['run-target', '#f0a65b'],
+      ]),
+    })
+    const warnScores = [
+      ...document.querySelectorAll<HTMLElement>(
+        '[aria-label="reward comparison"] .compare-verdict__score'
+      ),
+    ]
+    expect(
+      warnScores.some(el =>
+        el.classList.contains('compare-verdict__score--warn')
+      )
+    ).toBe(true)
+    expect(
+      warnScores.some(el =>
+        el.classList.contains('compare-verdict__score--pass')
+      )
+    ).toBe(true)
   })
 
   it('folds shared leading prompt context across compared cases while keeping Copy input bound to fullInput', async () => {

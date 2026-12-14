@@ -3183,7 +3183,7 @@ describe('EvalCompareTree', () => {
     expect(candRunRow).toHaveAttribute('aria-selected', 'true')
   })
 
-  it('syncs bidirectional hover state between Compare run/repeat/step rows and hoveredRunID', async () => {
+  it('reports run hover to parent without adding cross-case data-hovered row highlights', async () => {
     const baseRun = makeRun('run-base', 'sonnet', [
       makeCase({
         id: 'c-1',
@@ -3191,6 +3191,15 @@ describe('EvalCompareTree', () => {
           makeResult({
             id: 'r-b',
             steps: [makeStep({ id: 's-b', name: 'read_logs' })],
+          }),
+        ],
+      }),
+      makeCase({
+        id: 'c-2',
+        results: [
+          makeResult({
+            id: 'r-b-2',
+            steps: [makeStep({ id: 's-b-2', name: 'read_logs' })],
           }),
         ],
       }),
@@ -3202,6 +3211,15 @@ describe('EvalCompareTree', () => {
           makeResult({
             id: 'r-c',
             steps: [makeStep({ id: 's-c', name: 'query_metrics' })],
+          }),
+        ],
+      }),
+      makeCase({
+        id: 'c-2',
+        results: [
+          makeResult({
+            id: 'r-c-2',
+            steps: [makeStep({ id: 's-c-2', name: 'query_metrics' })],
           }),
         ],
       }),
@@ -3221,10 +3239,15 @@ describe('EvalCompareTree', () => {
     const grid = screen.getByRole('treegrid', {
       name: 'Evaluation run comparison',
     })
+    // Case rows start expanded so run-cand rows for both c-1 and c-2 are immediately visible.
     const candRunRow = grid.querySelector<HTMLElement>(
       'tr[data-eval-compare-row-id="run:c-1:run-cand"]'
     )!
+    const candRunRow2 = grid.querySelector<HTMLElement>(
+      'tr[data-eval-compare-row-id="run:c-2:run-cand"]'
+    )!
     expect(candRunRow).not.toHaveAttribute('data-hovered')
+    expect(candRunRow2).not.toHaveAttribute('data-hovered')
 
     await fireEvent.pointerEnter(candRunRow)
     expect(onHoverRunChange).toHaveBeenCalledWith('run-cand')
@@ -3244,12 +3267,13 @@ describe('EvalCompareTree', () => {
         onHoverRunChange,
       },
     })
-    expect(candRunRow).toHaveAttribute('data-hovered', 'true')
+    expect(candRunRow).not.toHaveAttribute('data-hovered')
+    expect(candRunRow2).not.toHaveAttribute('data-hovered')
 
-    // Selected run rows keep table-row--selected priority instead of data-hovered.
     await fireEvent.click(candRunRow)
     expect(candRunRow).toHaveAttribute('aria-selected', 'true')
     expect(candRunRow).not.toHaveAttribute('data-hovered')
+    expect(candRunRow2).not.toHaveAttribute('data-hovered')
 
     view.unmount()
   })

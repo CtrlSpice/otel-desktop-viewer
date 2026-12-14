@@ -1230,18 +1230,6 @@ describe('eval-overview', () => {
     })
     expect(model.families).toEqual([
       {
-        key: 'family:gpt',
-        label: 'GPT',
-        color: defaultEvalRunColor(
-          'r-gpt-high',
-          'madoromi-aki-yoru',
-          'openai/gpt-5'
-        ),
-        runCount: 1,
-        bestScore: 0.978,
-        bestScoreText: '97.8%',
-      },
-      {
         key: 'family:claude',
         label: 'Claude',
         color: defaultEvalRunColor(
@@ -1250,14 +1238,82 @@ describe('eval-overview', () => {
           'claude-sonnet-4-6'
         ),
         runCount: 2,
+        totalRunCount: 2,
+        disabled: false,
         bestScore: 0.9,
         bestScoreText: '90.0%',
+      },
+      {
+        key: 'family:gpt',
+        label: 'GPT',
+        color: defaultEvalRunColor(
+          'r-gpt-high',
+          'madoromi-aki-yoru',
+          'openai/gpt-5'
+        ),
+        runCount: 1,
+        totalRunCount: 1,
+        disabled: false,
+        bestScore: 0.978,
+        bestScoreText: '97.8%',
       },
       {
         key: 'family:__other__',
         label: UNKNOWN_MODEL_FAMILY_LABEL,
         color: defaultEvalRunColor('r-untyped', 'madoromi-aki-yoru', null),
         runCount: 1,
+        totalRunCount: 1,
+        disabled: false,
+        bestScore: 0.4,
+        bestScoreText: '40.0%',
+      },
+    ])
+
+    // Active sliceFilter keeps all families in alphabetical order, updates active runCount/bestScore, and disables 0-match families.
+    const lowSliceModel = buildOverviewLegendModel({
+      runs,
+      yMetric: 'passPowK',
+      sliceFilter: {
+        reasoningLevels: new Set(['low']),
+      },
+      theme: 'madoromi-aki-yoru',
+    })
+    expect(lowSliceModel.families).toEqual([
+      {
+        key: 'family:claude',
+        label: 'Claude',
+        color: defaultEvalRunColor(
+          'r-claude-low',
+          'madoromi-aki-yoru',
+          'claude-sonnet-4-6'
+        ),
+        runCount: 1,
+        totalRunCount: 2,
+        disabled: false,
+        bestScore: 0.7,
+        bestScoreText: '70.0%',
+      },
+      {
+        key: 'family:gpt',
+        label: 'GPT',
+        color: defaultEvalRunColor(
+          'r-gpt-high',
+          'madoromi-aki-yoru',
+          'openai/gpt-5'
+        ),
+        runCount: 0,
+        totalRunCount: 1,
+        disabled: true,
+        bestScore: 0.978,
+        bestScoreText: '97.8%',
+      },
+      {
+        key: 'family:__other__',
+        label: UNKNOWN_MODEL_FAMILY_LABEL,
+        color: defaultEvalRunColor('r-untyped', 'madoromi-aki-yoru', null),
+        runCount: 0,
+        totalRunCount: 1,
+        disabled: true,
         bestScore: 0.4,
         bestScoreText: '40.0%',
       },

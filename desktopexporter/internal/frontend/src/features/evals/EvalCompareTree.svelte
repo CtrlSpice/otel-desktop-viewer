@@ -1587,12 +1587,6 @@
             aria-selected={selectedRowID === row.id}
             aria-expanded={row.toggleKey ? !row.subtreeCollapsed : undefined}
             data-eval-compare-row-id={row.id}
-            data-hovered={row.kind === 'run' &&
-            row.runID !== null &&
-            hoveredRunID === row.runID &&
-            selectedRowID !== row.id
-              ? 'true'
-              : undefined}
             data-selectable-row
             use:floatingTooltip={row.tooltip}
             use:selectableTableRow={{
@@ -1764,7 +1758,13 @@
                         ? collectMatchedStepIDs(
                             bar.steps,
                             stepErrorSelection,
-                            stepErrorFacets?.matches ?? []
+                            stepErrorFacets?.matches ?? [],
+                            {
+                              runID: bar.runID,
+                              caseID: bar.evalCaseID,
+                              compareKey: bar.caseID,
+                              resultID: bar.resultID,
+                            }
                           )
                         : null}
                       runColor={runColors.get(bar.runID) ??

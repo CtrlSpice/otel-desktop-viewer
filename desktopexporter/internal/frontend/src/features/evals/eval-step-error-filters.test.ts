@@ -204,6 +204,76 @@ describe('eval-step-error-filters', () => {
     expect(collectMatchedStepIDs(steps, noMatchSelection)).toEqual(new Set())
   })
 
+  it('scopes fallback per-trial step IDs (1, 2, 3) to matching run, case/compareKey, and result without leaking across cases', () => {
+    const selection = {
+      selectedToolKeys: new Set([
+        evalStepToolKey('tool', 'grafana_query_prometheus'),
+      ]),
+      selectedPatternKeys: new Set(['pat-timeout']),
+    }
+    const matches: EvalStepErrorMatch[] = [
+      testMatch({
+        runID: 'run-target',
+        caseID: 'case-a',
+        compareKey: 'cmp-a',
+        resultID: 'res-a1',
+        firstStepID: '2',
+      }),
+    ]
+    const caseASteps = [
+      testStep({ id: '1', hasError: false, errorPatternKey: null }),
+      testStep({ id: '2', errorPatternKey: null }),
+      testStep({ id: '3', hasError: false, errorPatternKey: null }),
+    ]
+    const caseBSteps = [
+      testStep({ id: '1', hasError: false, errorPatternKey: null }),
+      testStep({ id: '2', hasError: false, errorPatternKey: null }),
+      testStep({ id: '3', hasError: false, errorPatternKey: null }),
+    ]
+
+    // Case A matches step "2" (both single-run caseID scope and compareKey scope).
+    expect(
+      collectMatchedStepIDs(caseASteps, selection, matches, {
+        runID: 'run-target',
+        caseID: 'case-a',
+        resultID: 'res-a1',
+      })
+    ).toEqual(new Set(['2']))
+    expect(
+      collectMatchedStepIDs(caseASteps, selection, matches, {
+        runID: 'run-target',
+        caseID: 'case-a',
+        compareKey: 'cmp-a',
+        resultID: 'res-a1',
+      })
+    ).toEqual(new Set(['2']))
+
+    // Case B, other repeats of Case A, and other runs share numeric step ID "2" yet never highlight.
+    expect(
+      collectMatchedStepIDs(caseBSteps, selection, matches, {
+        runID: 'run-target',
+        caseID: 'case-b',
+        compareKey: 'cmp-b',
+        resultID: 'res-b1',
+      })
+    ).toEqual(new Set())
+    expect(
+      collectMatchedStepIDs(caseASteps, selection, matches, {
+        runID: 'run-target',
+        caseID: 'case-a',
+        resultID: 'res-a2',
+      })
+    ).toEqual(new Set())
+    expect(
+      collectMatchedStepIDs(caseASteps, selection, matches, {
+        runID: 'run-base',
+        caseID: 'case-a',
+        compareKey: 'cmp-a',
+        resultID: 'res-base-a1',
+      })
+    ).toEqual(new Set())
+  })
+
   it('resolves earliest single-run repeat and step focus cleanly', () => {
     const matches: EvalStepErrorMatch[] = [
       testMatch({

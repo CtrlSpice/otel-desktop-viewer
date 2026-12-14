@@ -1275,6 +1275,10 @@
                                 {:else}
                                   <span
                                     class="compare-verdict__score"
+                                    class:compare-verdict__score--pass={cell.dot ===
+                                      'pass'}
+                                    class:compare-verdict__score--warn={cell.dot ===
+                                      'warn'}
                                     class:compare-verdict__score--fail={cell.dot ===
                                       'fail'}
                                   >
@@ -2251,6 +2255,14 @@
 
   .compare-verdict__score {
     @apply inline-flex items-center gap-1.5 whitespace-nowrap;
+  }
+
+  .compare-verdict__score--pass {
+    color: var(--color-success);
+  }
+
+  .compare-verdict__score--warn {
+    color: var(--color-warning);
   }
 
   .compare-verdict__score--fail {

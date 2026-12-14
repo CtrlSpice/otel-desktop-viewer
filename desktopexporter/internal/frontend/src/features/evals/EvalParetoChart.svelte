@@ -74,7 +74,7 @@
 
   const PLOT_HEIGHT = 110
   const DEFAULT_PLOT_WIDTH = 640
-  const PLOT_PADDING = { top: 8, bottom: 20, left: 44, right: 12 }
+  const PLOT_PADDING = { top: 8, bottom: 20, left: 104, right: 12 }
   const PLOT_LEFT_INSET_PX = 10
   const PLOT_TOP_INSET_PX = 5
   const HOVER_SNAP_RADIUS_PX = 26
@@ -813,7 +813,10 @@
 
     <div class="eval-pareto-chart__chart-col">
       <div class="eval-pareto-chart__top-bar">
-        <div class="eval-pareto-chart__y-control">
+        <div
+          class="eval-pareto-chart__y-control"
+          style:width="{PLOT_PADDING.left - 8}px"
+        >
           <ChartAxisControl
             label={scatter.yAxisLabel}
             value={yMetric}
@@ -1109,7 +1112,9 @@
             </div>
           {/if}
         </div>
+      </div>
 
+      <div class="eval-pareto-chart__bottom-bar">
         <div class="eval-pareto-chart__x-control">
           <ChartAxisControl
             label={xAxisControlLabel}
@@ -1136,12 +1141,12 @@
   }
 
   .eval-pareto-chart__layout {
-    @apply flex w-full items-start rounded-xl bg-base-100;
-    gap: clamp(1.75rem, 3.2vw, 2.75rem);
+    @apply flex w-full items-stretch rounded-xl bg-base-100;
+    gap: clamp(1.25rem, 2.4vw, 2rem);
   }
 
   .eval-pareto-chart__legend {
-    @apply min-w-0 shrink-0;
+    @apply flex min-w-0 shrink-0 flex-col;
     max-width: min(32rem, 42vw);
   }
 
@@ -1155,7 +1160,11 @@
   }
 
   .eval-pareto-chart__plot-row {
-    @apply flex w-full min-w-0 items-stretch gap-3;
+    @apply flex w-full min-w-0 items-stretch;
+  }
+
+  .eval-pareto-chart__bottom-bar {
+    @apply flex min-h-6 items-center justify-end;
   }
 
   .eval-pareto-chart__main {
@@ -1163,7 +1172,7 @@
   }
 
   .eval-pareto-chart__y-control {
-    @apply relative z-[2] shrink-0;
+    @apply relative z-[2] flex shrink-0 justify-end;
   }
 
   .eval-pareto-chart__status {
@@ -1171,8 +1180,7 @@
   }
 
   .eval-pareto-chart__x-control {
-    @apply relative z-[2] shrink-0 self-end;
-    margin-bottom: 0.5rem;
+    @apply relative z-[2] shrink-0;
   }
 
   .eval-pareto-chart__host {
@@ -1202,16 +1210,12 @@
     }
 
     .eval-pareto-chart__plot-row {
-      @apply w-full flex-none flex-col gap-2;
+      @apply w-full flex-none;
     }
 
     .eval-pareto-chart__main {
       width: 100%;
       flex: none;
-    }
-
-    .eval-pareto-chart__x-control {
-      margin-bottom: 0;
     }
   }
 

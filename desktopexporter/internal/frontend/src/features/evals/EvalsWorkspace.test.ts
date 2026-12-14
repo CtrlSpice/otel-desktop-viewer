@@ -7791,8 +7791,12 @@ describe('EvalsWorkspace and EvalRunTree', () => {
       ).toBeNull()
     })
 
-    // Legend omits Variant and uses Model families under Reasoning: All and Prompt: All dropdowns.
+    // Legend places dataset heading above alphabetical families and Reasoning / Prompt dropdowns underneath.
     expect(overviewRegion.textContent).not.toMatch(/\bVariant\b/)
+    const headingEl = overviewRegion.querySelector(
+      '.eval-overview-legend__heading'
+    )!
+    expect(headingEl).toHaveTextContent('4')
     const reasoningBtn = within(overviewRegion).getByRole('button', {
       name: /^Reasoning:/,
     })
@@ -7811,13 +7815,24 @@ describe('EvalsWorkspace and EvalRunTree', () => {
     })
     expect(
       Boolean(
-        controlsContainer.compareDocumentPosition(familiesGroup) &
+        headingEl.compareDocumentPosition(familiesGroup) &
+        Node.DOCUMENT_POSITION_FOLLOWING
+      )
+    ).toBe(true)
+    expect(
+      Boolean(
+        familiesGroup.compareDocumentPosition(controlsContainer) &
         Node.DOCUMENT_POSITION_FOLLOWING
       )
     ).toBe(true)
     expect(
       overviewRegion.querySelector('.eval-overview-legend--no-controls')
     ).toBeNull()
+    expect(
+      [...familiesGroup.querySelectorAll('.eval-overview-legend__name')].map(
+        el => el.textContent?.trim()
+      )
+    ).toEqual(['Claude', 'DeepSeek', 'GPT'])
 
     // Open Reasoning dropdown and verify level options with counts.
     await fireEvent.click(reasoningBtn)
@@ -7870,6 +7885,16 @@ describe('EvalsWorkspace and EvalRunTree', () => {
     expect(
       overviewRegion.querySelectorAll('.eval-pareto-dot__hit')
     ).toHaveLength(2)
+    expect(headingEl).toHaveTextContent('[2/4]')
+    const deepseekChip = within(familiesGroup).getByRole('button', {
+      name: /^DeepSeek \[0\]$/,
+    })
+    expect(deepseekChip).toBeDisabled()
+    expect(
+      within(familiesGroup).getByRole('button', { name: /^Claude \[1\]$/ })
+    ).toBeEnabled()
+    await fireEvent.click(deepseekChip)
+    expect(deepseekChip).toHaveAttribute('aria-pressed', 'true')
     expect(
       overviewRegion.querySelector('[data-scatter-run-id="run-claude-high"]')
     ).not.toBeNull()

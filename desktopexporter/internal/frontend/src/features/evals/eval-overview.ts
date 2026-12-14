@@ -1665,8 +1665,15 @@ export type EvalOverviewFamilyLegendRow = {
   readonly label: string
   readonly color: string
   readonly runCount: number
+  readonly totalRunCount: number
+  readonly disabled: boolean
   readonly bestScore: number | null
   readonly bestScoreText: string
+}
+
+export type EvalOverviewSliceFilter = {
+  readonly reasoningLevels?: ReadonlySet<string>
+  readonly promptVariants?: ReadonlySet<string>
 }
 
 export type EvalOverviewLegendModel = {
@@ -1821,6 +1828,24 @@ function compareReasoningLevels(left: string, right: string): number {
   })
 }
 
+function runMatchesOverviewSlice(
+  run: EvalOverviewRunSliceFields,
+  sliceFilter: EvalOverviewSliceFilter | undefined
+): boolean {
+  if (!sliceFilter) return true
+  const reasoningLevels = sliceFilter.reasoningLevels
+  if (reasoningLevels && reasoningLevels.size > 0) {
+    const effort = extractEvalRunReasoningEffort(run)
+    if (!effort || !reasoningLevels.has(effort)) return false
+  }
+  const promptVariants = sliceFilter.promptVariants
+  if (promptVariants && promptVariants.size > 0) {
+    const prompt = run.promptVariant?.trim() || null
+    if (!prompt || !promptVariants.has(prompt)) return false
+  }
+  return true
+}
+
 /** Builds clickable model-family rows and conditional slice levels for the overview legend. */
 export function buildOverviewLegendModel(options: {
   readonly runs: readonly (EvalRunSummary & {
@@ -1828,10 +1853,15 @@ export function buildOverviewLegendModel(options: {
     readonly config?: AttributeValue | null
   })[]
   readonly yMetric: EvalOverviewYMetric
+  readonly sliceFilter?: EvalOverviewSliceFilter
   readonly colorMap?: ReadonlyMap<string, string>
   readonly theme?: string
 }): EvalOverviewLegendModel {
-  const { runs, yMetric, colorMap, theme = '' } = options
+  const { runs, yMetric, sliceFilter, colorMap, theme = '' } = options
+  const sliceActive = Boolean(
+    (sliceFilter?.reasoningLevels?.size ?? 0) > 0 ||
+    (sliceFilter?.promptVariants?.size ?? 0) > 0
+  )
   const familyBuckets = new Map<
     string,
     {
@@ -1839,8 +1869,10 @@ export function buildOverviewLegendModel(options: {
       readonly label: string
       readonly runIDs: string[]
       readonly firstModel: string | null
-      runCount: number
-      bestScore: number | null
+      totalRunCount: number
+      matchingRunCount: number
+      overallBestScore: number | null
+      matchingBestScore: number | null
     }
   >()
   const reasoningCounts = new Map<string, number>()
@@ -1855,20 +1887,32 @@ export function buildOverviewLegendModel(options: {
         label,
         runIDs: [],
         firstModel: run.model,
-        runCount: 0,
-        bestScore: null,
+        totalRunCount: 0,
+        matchingRunCount: 0,
+        overallBestScore: null,
+        matchingBestScore: null,
       }
       familyBuckets.set(key, bucket)
     }
     bucket.runIDs.push(run.id)
-    bucket.runCount += 1
+    bucket.totalRunCount += 1
 
     const score = run.hasPassRule ? runYMetricValue(run, yMetric) : null
     if (
       score !== null &&
-      (bucket.bestScore === null || score > bucket.bestScore)
+      (bucket.overallBestScore === null || score > bucket.overallBestScore)
     ) {
-      bucket.bestScore = score
+      bucket.overallBestScore = score
+    }
+
+    if (runMatchesOverviewSlice(run, sliceFilter)) {
+      bucket.matchingRunCount += 1
+      if (
+        score !== null &&
+        (bucket.matchingBestScore === null || score > bucket.matchingBestScore)
+      ) {
+        bucket.matchingBestScore = score
+      }
     }
 
     const effort = extractEvalRunReasoningEffort(run)
@@ -1894,27 +1938,33 @@ export function buildOverviewLegendModel(options: {
       resolvedForBucket.size === 1
         ? [...resolvedForBucket][0]!
         : defaultEvalRunColor(firstRunID, theme, bucket.firstModel)
+    const runCount = sliceActive
+      ? bucket.matchingRunCount
+      : bucket.totalRunCount
+    const disabled = sliceActive && bucket.matchingRunCount === 0
+    const bestScore = disabled
+      ? bucket.overallBestScore
+      : sliceActive
+        ? bucket.matchingBestScore
+        : bucket.overallBestScore
     families.push({
       key: bucket.key,
       label: bucket.label,
       color,
-      runCount: bucket.runCount,
-      bestScore: bucket.bestScore,
-      bestScoreText:
-        bucket.bestScore !== null
-          ? formatOverviewPercent(bucket.bestScore)
-          : '',
+      runCount,
+      totalRunCount: bucket.totalRunCount,
+      disabled,
+      bestScore,
+      bestScoreText: bestScore !== null ? formatOverviewPercent(bestScore) : '',
     })
   }
 
-  families.sort((left, right) => {
-    const scoreCmp = compareNullableNumbers(left.bestScore, right.bestScore, -1)
-    if (scoreCmp !== 0) return scoreCmp
-    if (left.runCount !== right.runCount) return right.runCount - left.runCount
-    return left.label.localeCompare(right.label, undefined, {
+  families.sort((left, right) =>
+    left.label.localeCompare(right.label, undefined, {
+      numeric: true,
       sensitivity: 'base',
     })
-  })
+  )
 
   const reasoningLevels =
     reasoningCounts.size > 1

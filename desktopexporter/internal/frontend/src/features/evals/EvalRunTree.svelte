@@ -1479,7 +1479,12 @@
                         ? collectMatchedStepIDs(
                             bar.steps,
                             stepErrorSelection,
-                            stepErrorFacets?.matches ?? []
+                            stepErrorFacets?.matches ?? [],
+                            {
+                              runID: run.id,
+                              caseID: bar.caseID,
+                              resultID: bar.resultID,
+                            }
                           )
                         : null}
                       runColor={effectiveRunColor}

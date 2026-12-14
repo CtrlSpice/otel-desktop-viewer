@@ -199,10 +199,33 @@ export function doesStepMatchErrorFilter(
 export function collectMatchedStepIDs(
   steps: readonly EvalStep[],
   selection: EvalStepErrorSelection,
-  matches: readonly EvalStepErrorMatch[] = []
+  matches: readonly EvalStepErrorMatch[] = [],
+  scope?: {
+    readonly runID?: string
+    readonly caseID?: string
+    readonly compareKey?: string
+    readonly resultID?: string | null
+  }
 ): ReadonlySet<string> | null {
   if (!hasActiveStepErrorFilter(selection)) return null
-  const filteredMatches = filterStepErrorMatches(matches, selection)
+  const activeMatches = filterStepErrorMatches(matches, selection)
+  const filteredMatches = scope
+    ? activeMatches.filter(match => {
+        if (scope.runID && match.runID !== scope.runID) return false
+        if (scope.resultID && match.resultID !== scope.resultID) return false
+        if (scope.caseID || scope.compareKey) {
+          const matchCompareKey = match.compareKey || match.caseID
+          const matchesCase = Boolean(
+            scope.caseID && match.caseID === scope.caseID
+          )
+          const matchesCompare = Boolean(
+            scope.compareKey && matchCompareKey === scope.compareKey
+          )
+          if (!matchesCase && !matchesCompare) return false
+        }
+        return true
+      })
+    : activeMatches
   const matchFirstStepIDs = new Set<string>()
   for (const match of filteredMatches) {
     if (match.firstStepID) matchFirstStepIDs.add(match.firstStepID)

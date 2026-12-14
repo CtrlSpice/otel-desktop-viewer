@@ -1788,8 +1788,7 @@ describe('EvalDetails component', () => {
     await fireEvent.click(within(alert).getByRole('button', { name: 'Retry' }))
     expect(onRetry).toHaveBeenCalledOnce()
 
-    // Case and Repeat views omit Back button and keep repeat qualifier truncation intact.
-    expect(screen.queryByRole('button', { name: 'Back to case' })).toBeNull()
+    // Single-result repeat omits redundant · #1 meta; multi-repeat repeat renders subtle · #1 qualifier without ×N or score summary.
     await detailsView.rerender({
       component: EvalDetails,
       componentProps: {
@@ -1811,12 +1810,35 @@ describe('EvalDetails component', () => {
       },
     })
     expect(screen.queryByRole('button', { name: /Back to/ })).toBeNull()
-    const qualifierEl = screen.getByTitle('#1')
-    expect(qualifierEl).toHaveClass('eval-details__qualifier')
+    expect(document.querySelector('.eval-details__meta')).toBeNull()
     expect(screen.queryByRole('group', { name: 'step navigation' })).toBeNull()
     expect(screen.getByRole('group', { name: 'step' })).toHaveTextContent(
       '1 / 2'
     )
+
+    const multiRepeatCase = {
+      ...populatedCase,
+      results: [
+        { ...populatedCase.results[0]!, repeatIndex: 0 },
+        { ...populatedCase.results[0]!, id: 'res-2', repeatIndex: 1 },
+      ],
+    }
+    await detailsView.rerender({
+      component: EvalDetails,
+      componentProps: {
+        selection: {
+          kind: 'repeat',
+          run: { ...run, cases: [zeroCase, multiRepeatCase] },
+          evalCase: multiRepeatCase,
+          caseIndex: 1,
+          result: multiRepeatCase.results[0]!,
+          repeatIndex: 0,
+        },
+      },
+    })
+    const qualifierEl = screen.getByTitle('#1')
+    expect(qualifierEl).toHaveClass('eval-details__qualifier')
+    expect(qualifierEl).toHaveTextContent('· #1')
     detailsView.unmount()
   })
 
@@ -3868,12 +3890,11 @@ describe('EvalDetails component', () => {
       selection: resolveEvalSelection(failingRun, 'case:case-1'),
     })
 
-    // Detail header badge: no .eval-dot, failing badge tinted with text-error.
-    const metaEl = document.querySelector('.eval-details__meta')!
-    expect(metaEl.querySelector('.eval-dot')).toBeNull()
-    expect(metaEl.querySelector('.badge-count')).toHaveClass('text-error')
+    // Case selection omits header repeat/score clutter (.eval-details__meta) and colours grader scores by semantic outcome.
+    expect(document.querySelector('.eval-details__meta')).toBeNull()
+    expect(document.querySelector('.eval-details__subtitle')).toBeNull()
 
-    // Graders section: zero .eval-dot, failing score+verdict gets eval-grader-row__score--fail, passing does not.
+    // Graders section: zero .eval-dot; failing score uses --fail and passing uses --pass without text-subtle dimming.
     const gradersSection = screen.getByRole('region', { name: 'Graders' })
     expect(gradersSection.querySelectorAll('.eval-dot')).toHaveLength(0)
     const graderScores = [
@@ -3884,10 +3905,9 @@ describe('EvalDetails component', () => {
     expect(graderScores).toHaveLength(2)
     expect(graderScores[0]).toHaveClass('eval-grader-row__score--fail')
     expect(graderScores[0]!.querySelector('.text-subtle')).toBeNull()
-    expect(graderScores[1]).not.toHaveClass('eval-grader-row__score--fail')
-    expect(graderScores[1]!.querySelector('.text-subtle')).toHaveTextContent(
-      '(Pass)'
-    )
+    expect(graderScores[1]).toHaveClass('eval-grader-row__score--pass')
+    expect(graderScores[1]!.querySelector('.text-subtle')).toBeNull()
+    expect(graderScores[1]).toHaveTextContent('1.00 (Pass)')
 
     // Single-run k=1 step error_message: no .detail-property__error-dot and value uses --color-error.
     await fireEvent.click(screen.getByRole('tab', { name: /Steps/ }))
@@ -3995,6 +4015,46 @@ describe('EvalDetails component', () => {
     expect(repeatErrMsg).not.toBeNull()
     expect(repeatErrMsg).toHaveTextContent('repeat #1 step failed')
     repeatView.unmount()
+
+    // Multi-repeat mixed case (k=3, 1/3 pass -> warn) omits ×3 / score from PaneHeader and applies --warn on reward score.
+    const partialRun: EvalRunDetail = {
+      ...base,
+      cases: [
+        {
+          ...base.cases[0]!,
+          hasError: false,
+          results: [0, 1, 2].map(repeatIndex => ({
+            ...base.cases[0]!.results[0]!,
+            id: `partial-r-${repeatIndex}`,
+            repeatIndex,
+            ordinal: repeatIndex,
+            status: repeatIndex === 0 ? 'passed' : 'failed',
+            hasError: false,
+            errorMessage: null,
+            grades: [
+              {
+                ...base.cases[0]!.results[0]!.grades[0]!,
+                id: `partial-g-${repeatIndex}`,
+                name: 'reward',
+                passed: repeatIndex === 0,
+                score: repeatIndex === 0 ? 1 : 0,
+              },
+            ],
+          })),
+        },
+      ],
+    }
+    const partialView = renderWithContexts(EvalDetails, {
+      selection: resolveEvalSelection(partialRun, 'case:case-1'),
+    })
+    expect(document.querySelector('.eval-details__meta')).toBeNull()
+    expect(screen.queryByText(/×3/)).toBeNull()
+    const partialReward = screen
+      .getByRole('region', { name: 'Graders' })
+      .querySelector<HTMLElement>('.eval-grader-row__score')!
+    expect(partialReward).toHaveClass('eval-grader-row__score--warn')
+    expect(partialReward).toHaveTextContent('0.33 (1/3 pass)')
+    partialView.unmount()
   })
 
   it('folds shared leading prompt boilerplate on Result input while copying the complete fullInput verbatim', async () => {
