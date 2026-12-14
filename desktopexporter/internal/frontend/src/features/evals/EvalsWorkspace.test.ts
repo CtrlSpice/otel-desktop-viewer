@@ -1240,16 +1240,14 @@ describe('EvalsWorkspace and EvalRunTree', () => {
       }
     })
 
-    // Select checkout-500-spike case row -> Result tab displays grader, output, target, input, and metadata cleanly.
+    // Select checkout-500-spike case row -> strict 1-to-1 Result Detail displays grader, output, target, input, and metadata cleanly without tabs.
     await fireEvent.click(caseRow!)
     await waitFor(() => {
       const details = screen.getByRole('region', { name: 'Evaluation details' })
+      expect(within(details).queryAllByRole('tab')).toHaveLength(0)
       expect(
-        within(details).getByRole('tab', { name: 'Result' })
-      ).toHaveAttribute('aria-selected', 'true')
-      expect(
-        within(details).getByRole('tab', { name: /^Steps \[3\]/ })
-      ).toHaveAttribute('aria-selected', 'false')
+        details.querySelector('.detail-bubble__heading')
+      ).toHaveTextContent('Result')
       expect(
         within(details).getByText('Matched checkout-api pool exhaustion.')
       ).toBeVisible()
@@ -1259,13 +1257,13 @@ describe('EvalsWorkspace and EvalRunTree', () => {
     expect(screen.getByText('checkout-api pool exhaustion')).toBeVisible()
     expect(
       screen.queryByText('Result', { selector: 'summary span' })
-    ).toBeNull()
+    ).not.toBeNull()
     expect(screen.queryByText('Input', { selector: 'summary span' })).toBeNull()
     expect(
       screen.getByRole('table', { name: 'Test case fields' })
     ).toHaveTextContent('Investigate checkout 500s')
 
-    // Select model step row -> highlight moves onto the model step row and auto-switches Detail to the Steps tab.
+    // Select model step row -> highlight moves onto the model step row and Detail renders Step 1-to-1.
     await fireEvent.click(modelStepRow!)
     await waitFor(() => {
       expect(modelStepRow).toHaveAttribute('aria-selected', 'true')
@@ -1274,72 +1272,60 @@ describe('EvalsWorkspace and EvalRunTree', () => {
       expect(caseRow).not.toHaveClass('table-row--selected')
       const details = screen.getByRole('region', { name: 'Evaluation details' })
       expect(
-        within(details).getByRole('tab', { name: /^Steps \[3\]/ })
-      ).toHaveAttribute('aria-selected', 'true')
+        details.querySelector('.detail-bubble__heading')
+      ).toHaveTextContent('Step')
       expect(
-        within(details).getByRole('tab', { name: 'Result' })
-      ).toHaveAttribute('aria-selected', 'false')
+        details.querySelector('.detail-bubble__heading')
+      ).toHaveTextContent('· #1')
       expect(
-        within(details).queryByRole('group', { name: 'step navigation' })
-      ).toBeNull()
-      expect(
-        within(details).getByRole('group', { name: 'step' })
-      ).toHaveTextContent('1 / 3')
+        within(details).getByRole('table', { name: 'Selected step fields' })
+      ).toHaveTextContent('gpt-5')
     })
     expect(
-      screen.getByText('Matched checkout-api pool exhaustion.')
-    ).not.toBeVisible()
+      screen.queryByText('Matched checkout-api pool exhaustion.')
+    ).toBeNull()
     expect(
       screen.getByRole('table', { name: 'Selected step fields' })
     ).toHaveTextContent('Find root cause for 500s')
 
-    // Select errored tool step row -> highlight moves onto the tool step row and Steps stays active on 3 / 3.
+    // Select errored tool step row -> highlight moves onto the tool step row and Step renders · #3.
     await fireEvent.click(toolStepRow2!)
     await waitFor(() => {
       expect(toolStepRow2).toHaveAttribute('aria-selected', 'true')
       expect(toolStepRow2).toHaveClass('table-row--selected')
+      const details = screen.getByRole('region', { name: 'Evaluation details' })
       expect(
-        within(
-          screen.getByRole('region', { name: 'Evaluation details' })
-        ).getByRole('group', { name: 'step' })
-      ).toHaveTextContent('3 / 3')
+        details.querySelector('.detail-bubble__heading')
+      ).toHaveTextContent('Step')
+      expect(
+        details.querySelector('.detail-bubble__heading')
+      ).toHaveTextContent('· #3')
       expect(screen.getByText('log store timed out')).toBeVisible()
     })
     expect(modelStepRow).toHaveAttribute('aria-selected', 'false')
     expect(caseRow).toHaveAttribute('aria-selected', 'false')
-    expect(
-      within(
-        screen.getByRole('region', { name: 'Evaluation details' })
-      ).getByRole('tab', { name: /^Steps \[3\]/ })
-    ).toHaveAttribute('aria-selected', 'true')
 
-    // Chart keyboard nav inside Steps syncs tree selection onto the expanded step row without stealing focus.
-    const singleChartSurface = within(
-      screen.getByRole('region', { name: 'Evaluation details' })
-    ).getByRole('application', { name: 'Step tokens scatter chart' })
-    singleChartSurface.focus()
-    await fireEvent.keyDown(singleChartSurface, { key: 'ArrowLeft' })
-    await fireEvent.keyDown(singleChartSurface, { key: 'Enter' })
+    // ArrowUp on step row moves selection onto step 2 and updates Step detail cleanly.
+    ;(toolStepRow2 as HTMLElement).focus()
+    await fireEvent.keyDown(toolStepRow2!, { key: 'ArrowUp' })
     await waitFor(() => {
-      expect(
-        within(
-          screen.getByRole('region', { name: 'Evaluation details' })
-        ).getByRole('group', { name: 'step' })
-      ).toHaveTextContent('2 / 3')
       expect(toolStepRow1).toHaveAttribute('aria-selected', 'true')
+      const details = screen.getByRole('region', { name: 'Evaluation details' })
+      expect(
+        details.querySelector('.detail-bubble__heading')
+      ).toHaveTextContent('· #2')
+      expect(within(details).getByText('3 error spans found')).toBeVisible()
     })
     expect(toolStepRow2).toHaveAttribute('aria-selected', 'false')
-    expect(document.activeElement).toBe(singleChartSurface)
 
-    // Clicking the Case row directly restores row selection on the Case row and auto-switches back to Result.
+    // Clicking the Case row directly restores row selection on the Case row and switches back to Result.
     await fireEvent.click(caseRow!)
     await waitFor(() => {
       expect(caseRow).toHaveAttribute('aria-selected', 'true')
+      const details = screen.getByRole('region', { name: 'Evaluation details' })
       expect(
-        within(
-          screen.getByRole('region', { name: 'Evaluation details' })
-        ).getByRole('tab', { name: 'Result' })
-      ).toHaveAttribute('aria-selected', 'true')
+        details.querySelector('.detail-bubble__heading')
+      ).toHaveTextContent('Result')
     })
 
     view.unmount()
@@ -1685,9 +1671,10 @@ describe('EvalsWorkspace and EvalRunTree', () => {
       name: 'Evaluation comparison details',
     })
     await waitFor(() => {
+      expect(within(compareDetails).queryAllByRole('tab')).toHaveLength(0)
       expect(
-        within(compareDetails).getByRole('tab', { name: 'Results' })
-      ).toHaveAttribute('aria-selected', 'true')
+        compareDetails.querySelector('.detail-bubble__heading')
+      ).toHaveTextContent('Results')
       expect(
         within(compareDetails).getByText(
           'Matched checkout-api pool exhaustion.'
@@ -1698,7 +1685,7 @@ describe('EvalsWorkspace and EvalRunTree', () => {
     expect(screen.getByText('claude runner timeout')).toBeVisible()
     expect(screen.getByText('Could not isolate bottleneck')).toBeVisible()
 
-    // Click Depth 1 Run row -> right pane stays on Results tab pairing Base + that picked run!
+    // Click Depth 1 Run row -> right pane switches 1-to-1 to single-run EvalDetails for that picked run!
     const claudeRunRow = compareGrid.querySelector(
       'tr[data-eval-compare-row-id="run:case-checkout:run-claude"]'
     )!
@@ -1708,19 +1695,25 @@ describe('EvalsWorkspace and EvalRunTree', () => {
         name: 'Evaluation comparison details',
       })
       expect(
-        within(compareDetailsAfterClick).getByRole('tab', { name: 'Results' })
-      ).toHaveAttribute('aria-selected', 'true')
+        compareDetailsAfterClick.querySelector('.detail-bubble__heading')
+      ).toHaveTextContent('Result')
+      expect(
+        within(compareDetailsAfterClick).getByText('· claude-sonnet + viewer')
+      ).toBeVisible()
       expect(
         within(compareDetailsAfterClick).getByText(
-          'Matched checkout-api pool exhaustion.'
+          'Incorrect root cause hypothesis.'
         )
       ).toBeVisible()
       expect(
         within(compareDetailsAfterClick).getByText('claude runner timeout')
       ).toBeVisible()
     })
+    expect(
+      screen.queryByText('Matched checkout-api pool exhaustion.')
+    ).toBeNull()
 
-    // Expand Depth 2 steps on the Run row and click a step -> auto-switches to Steps tab positioned on that run's step!
+    // Expand Depth 2 steps on the Run row and click a step -> right pane switches 1-to-1 to Step Detail for that run's step!
     const stepToggle = within(claudeRunRow as HTMLElement).getByRole('button', {
       name: 'Expand claude-sonnet + viewer, 3 steps',
     })
@@ -1733,23 +1726,15 @@ describe('EvalsWorkspace and EvalRunTree', () => {
       const compareAgain = screen.getByRole('region', {
         name: 'Evaluation comparison details',
       })
+      expect(within(compareAgain).queryAllByRole('tab')).toHaveLength(0)
       expect(
-        within(compareAgain).getByRole('tab', { name: /^Steps/ })
-      ).toHaveAttribute('aria-selected', 'true')
+        compareAgain.querySelector('.detail-bubble__heading')
+      ).toHaveTextContent('Step')
       expect(
-        within(compareAgain).getByRole('tab', { name: 'Results' })
-      ).toHaveAttribute('aria-selected', 'false')
-      expect(
-        within(compareAgain).queryByRole('group', { name: 'step navigation' })
-      ).toBeNull()
-      expect(
-        within(compareAgain).getByRole('group', { name: 'step' })
-      ).toHaveTextContent('3 / 3')
-      expect(screen.getAllByText('log store timed out')).toHaveLength(2)
+        within(compareAgain).getByText('· claude-sonnet + viewer · #3')
+      ).toBeVisible()
+      expect(screen.getByText('log store timed out')).toBeVisible()
     })
-    expect(
-      screen.getByText('Matched checkout-api pool exhaustion.')
-    ).not.toBeVisible()
     expect(document.querySelector('.active-step-banner')).toBeNull()
     expect(
       screen.getByRole('table', { name: 'Selected step fields' })
@@ -1758,13 +1743,9 @@ describe('EvalsWorkspace and EvalRunTree', () => {
       screen.getByRole('table', { name: 'Selected step fields' })
     ).toHaveTextContent('span_id=abc123')
 
-    // Chart keyboard nav in Compare Steps syncs the expanded Depth 2 step row in Compare tree without losing focus.
-    const compareChartSurface = within(
-      screen.getByRole('region', { name: 'Evaluation comparison details' })
-    ).getByRole('application', { name: 'Step tokens scatter chart' })
-    compareChartSurface.focus()
-    await fireEvent.keyDown(compareChartSurface, { key: 'ArrowLeft' })
-    await fireEvent.keyDown(compareChartSurface, { key: 'Enter' })
+    // ArrowUp on expanded Compare step row moves selection to step 2 cleanly.
+    ;(toolStepRow as HTMLElement).focus()
+    await fireEvent.keyDown(toolStepRow, { key: 'ArrowUp' })
     const compareModelStepRow = compareGrid.querySelector(
       'tr[data-eval-compare-row-id="run:case-checkout:run-claude:res:res-checkout-claude:step:st-2"]'
     )!
@@ -1772,28 +1753,29 @@ describe('EvalsWorkspace and EvalRunTree', () => {
       expect(
         within(
           screen.getByRole('region', { name: 'Evaluation comparison details' })
-        ).getByRole('group', { name: 'step' })
-      ).toHaveTextContent('2 / 3')
+        ).getByText('· claude-sonnet + viewer · #2')
+      ).toBeVisible()
       expect(compareModelStepRow).toHaveAttribute('aria-selected', 'true')
     })
-    expect(document.activeElement).toBe(compareChartSurface)
 
-    // Return to Depth 0 Test case row -> auto-switches back to Results tab and resets view switcher to Read cleanly.
+    // Return to Depth 0 Test case row -> restores Compare Results and Read default cleanly.
     await fireEvent.click(checkoutCaseRow)
     const restoredCompareDetails = screen.getByRole('region', {
       name: 'Evaluation comparison details',
     })
     await waitFor(() => {
       expect(
-        within(restoredCompareDetails).getByRole('tab', { name: 'Results' })
-      ).toHaveAttribute('aria-selected', 'true')
+        restoredCompareDetails.querySelector('.detail-bubble__heading')
+      ).toHaveTextContent('Results')
     })
     const backdropBtn = within(restoredCompareDetails).getByRole('button', {
       name: 'Hide run colour backdrops',
     })
     expect(backdropBtn).toBeVisible()
     await fireEvent.click(backdropBtn)
-    expect(restoredCompareDetails).toHaveClass('eval-compare-details--plain')
+    expect(restoredCompareDetails.closest('.eval-compare-details')).toHaveClass(
+      'eval-compare-details--plain'
+    )
     const headerSwitcher = within(restoredCompareDetails).getByRole(
       'radiogroup',
       { name: 'Comparison diff view' }
@@ -1813,7 +1795,9 @@ describe('EvalsWorkspace and EvalRunTree', () => {
     await fireEvent.click(dnsCaseRow)
     await waitFor(() => {
       expect(
-        screen.getByRole('region', { name: 'Evaluation comparison details' })
+        screen
+          .getByRole('region', { name: 'Evaluation comparison details' })
+          .closest('.eval-compare-details')
       ).toHaveClass('eval-compare-details--plain')
     })
     await waitFor(() => {
@@ -2070,7 +2054,7 @@ describe('EvalsWorkspace and EvalRunTree', () => {
     })
     expect(within(detailsDuringLoad).getByText('tool timeout')).toBeVisible()
 
-    // Clicking a child step keeps the same activeCaseTarget in flight and positions Steps once resolved.
+    // Clicking a child step keeps the same activeCaseTarget in flight and positions Step detail once resolved.
     const stepRow = grid.querySelector(
       'tr[data-eval-row-id="case:case-checkout:step:st-3"]'
     )!
@@ -2083,8 +2067,8 @@ describe('EvalsWorkspace and EvalRunTree', () => {
     await waitFor(() => {
       const details = screen.getByRole('region', { name: 'Evaluation details' })
       expect(
-        within(details).getByRole('tab', { name: /^Steps \[3\]/ })
-      ).toHaveAttribute('aria-selected', 'true')
+        details.querySelector('.detail-bubble__heading')
+      ).toHaveTextContent('Step')
       expect(getEvalStep).toHaveBeenCalledWith(
         'run-gpt5',
         'st-3',
@@ -2092,15 +2076,13 @@ describe('EvalsWorkspace and EvalRunTree', () => {
       )
       expect(screen.getByText('log store timed out')).toBeVisible()
     })
-    await fireEvent.click(
-      within(
-        screen.getByRole('region', { name: 'Evaluation details' })
-      ).getByRole('tab', { name: 'Result' })
-    )
-    expect(
-      screen.getByText('Matched checkout-api pool exhaustion.')
-    ).toBeVisible()
-    expect(screen.getByText('checkout-api pool exhaustion')).toBeVisible()
+    await fireEvent.click(checkoutRow)
+    await waitFor(() => {
+      expect(
+        screen.getByText('Matched checkout-api pool exhaustion.')
+      ).toBeVisible()
+      expect(screen.getByText('checkout-api pool exhaustion')).toBeVisible()
+    })
 
     // Switching to another case cancels a superseded pending getEvalCase request.
     const dnsRow = grid.querySelector(
@@ -2355,7 +2337,7 @@ describe('EvalsWorkspace and EvalRunTree', () => {
     ).toBeVisible()
     expect(within(sonnetRow).getByText('· base')).toBeVisible()
 
-    // Clicking Depth-1 deepseek run fetches Base + DeepSeek and shows comparison details including DeepSeek's input.
+    // Clicking Depth-1 deepseek run fetches Base + DeepSeek and shows 1-to-1 DeepSeek Result detail including its distinct input.
     const deepseekRow = compareGrid.querySelector(
       'tr[data-eval-compare-row-id="run:case-sonnet-uuid:run-deepseek"]'
     )!
@@ -2377,9 +2359,19 @@ describe('EvalsWorkspace and EvalRunTree', () => {
       const details = screen.getByRole('region', {
         name: 'Evaluation comparison details',
       })
+      expect(
+        details.querySelector('.detail-bubble__heading')
+      ).toHaveTextContent('Result')
+      expect(within(details).getByText('· 2026-05-06__01-02-03')).toBeVisible()
       expect(within(details).getByText('rca_accuracy')).toBeVisible()
     })
+    expect(screen.getByText('agent@bbb444555666:/app$ trace')).toBeVisible()
 
+    // Returning to Depth-0 aligned Case row opens side-by-side Results with Read default and Unified input diff.
+    const alignedCaseRow = compareGrid.querySelector(
+      'tr[data-eval-compare-row-id^="case:"]'
+    )!
+    await fireEvent.click(alignedCaseRow)
     expect(screen.queryByText('Input', { selector: 'summary span' })).toBeNull()
     const detailsRegion = screen.getByRole('region', {
       name: 'Evaluation comparison details',
@@ -2390,7 +2382,6 @@ describe('EvalsWorkspace and EvalRunTree', () => {
     expect(
       within(compareSwitcher).getByRole('radio', { name: 'Read' })
     ).toHaveAttribute('aria-checked', 'true')
-    expect(screen.getByText('agent@bbb444555666:/app$ trace')).toBeVisible()
     await fireEvent.click(
       within(compareSwitcher).getByRole('radio', { name: 'Unified diff' })
     )
@@ -2697,6 +2688,11 @@ describe('EvalsWorkspace and EvalRunTree', () => {
     await fireEvent.click(firstPill)
 
     await waitFor(() => {
+      expect(
+        grid.querySelector(
+          'tr[data-eval-row-id="case:case-checkout:step:st-1"]'
+        )
+      ).toHaveAttribute('aria-selected', 'true')
       expect(getEvalStep).toHaveBeenCalledWith(
         'run-gpt5',
         'st-1',
@@ -3929,7 +3925,7 @@ describe('EvalsWorkspace and EvalRunTree', () => {
     view.unmount()
   })
 
-  it('keeps collapsed tree rows closed on Steps paging and switches to Steps when a tree step is clicked', async () => {
+  it('keeps collapsed tree rows closed on Result and expands+selects a tree step on Steps barcode click', async () => {
     setTestUrl('/evals/run-gpt5')
     const [summary] = makeSummaryRuns()
     const detail = makeGpt5Detail()
@@ -3956,67 +3952,49 @@ describe('EvalsWorkspace and EvalRunTree', () => {
     const detailsRegion = screen.getByRole('region', {
       name: 'Evaluation details',
     })
-    await fireEvent.click(
-      within(detailsRegion).getByRole('tab', { name: /^Steps \[3\]/ })
-    )
-    const singleChartSurface = within(detailsRegion).getByRole('application', {
-      name: 'Step tokens scatter chart',
-    })
     await waitFor(() => {
       expect(
-        within(detailsRegion).queryByRole('group', { name: 'step navigation' })
-      ).toBeNull()
+        detailsRegion.querySelector('.detail-bubble__heading')
+      ).toHaveTextContent('Result')
       expect(
-        within(detailsRegion).getByRole('group', { name: 'step' })
-      ).toHaveTextContent('3 / 3')
-      expect(screen.getByText('log store timed out')).toBeVisible()
+        within(detailsRegion).getByText('Matched checkout-api pool exhaustion.')
+      ).toBeVisible()
     })
 
-    // While checkout-500-spike is collapsed, paging in Steps via chart keyboard nav does NOT auto-expand the tree or change tree selection.
-    expect(
-      grid.querySelector('tr[data-eval-row-id="case:case-checkout:step:st-2"]')
-    ).toBeNull()
-    await fireEvent.focus(singleChartSurface)
-    await fireEvent.keyDown(singleChartSurface, { key: 'ArrowLeft' })
-    await fireEvent.keyDown(singleChartSurface, { key: 'Enter' })
-    await waitFor(() => {
-      expect(
-        within(detailsRegion).getByRole('group', { name: 'step' })
-      ).toHaveTextContent('2 / 3')
-    })
+    // Selecting the case row keeps checkout-500-spike collapsed without showing step child rows.
     expect(checkoutRow).toHaveAttribute('aria-selected', 'true')
     expect(
       grid.querySelector('tr[data-eval-row-id="case:case-checkout:step:st-2"]')
     ).toBeNull()
 
-    // Switch back to Result tab, expand tree steps, and click Step 1 -> auto-switches back to Steps on 1 / 3!
-    await fireEvent.click(
-      within(detailsRegion).getByRole('tab', { name: 'Result' })
-    )
-    expect(
-      within(detailsRegion).getByRole('tab', { name: 'Result' })
-    ).toHaveAttribute('aria-selected', 'true')
-
-    await fireEvent.click(
-      within(checkoutRow).getByRole('button', {
-        name: 'Expand checkout-500-spike, 3 steps',
-      })
-    )
-    const step1Row = await waitFor(() => {
-      const row = grid.querySelector(
+    // Clicking the first StepsBarcode pill on collapsed checkout-500-spike expands it and selects st-1 1-to-1.
+    const firstPill = checkoutRow.querySelector(
+      'button.seg-pill'
+    ) as HTMLElement
+    await fireEvent.click(firstPill)
+    await waitFor(() => {
+      const step1Row = grid.querySelector(
         'tr[data-eval-row-id="case:case-checkout:step:st-1"]'
       )
-      expect(row).not.toBeNull()
-      return row as HTMLElement
+      expect(step1Row).toHaveAttribute('aria-selected', 'true')
+      expect(
+        detailsRegion.querySelector('.detail-bubble__heading')
+      ).toHaveTextContent('Step')
+      expect(
+        detailsRegion.querySelector('.detail-bubble__heading')
+      ).toHaveTextContent('· #1')
     })
-    await fireEvent.click(step1Row)
+
+    // Selecting step 3 updates Detail cleanly to · #3 with its error message.
+    const step3Row = grid.querySelector(
+      'tr[data-eval-row-id="case:case-checkout:step:st-3"]'
+    ) as HTMLElement
+    await fireEvent.click(step3Row)
     await waitFor(() => {
       expect(
-        within(detailsRegion).getByRole('tab', { name: /^Steps \[3\]/ })
-      ).toHaveAttribute('aria-selected', 'true')
-      expect(
-        within(detailsRegion).getByRole('group', { name: 'step' })
-      ).toHaveTextContent('1 / 3')
+        detailsRegion.querySelector('.detail-bubble__heading')
+      ).toHaveTextContent('· #3')
+      expect(screen.getByText('log store timed out')).toBeVisible()
     })
 
     view.unmount()
@@ -5269,7 +5247,7 @@ describe('EvalsWorkspace and EvalRunTree', () => {
           screen.getByRole('region', { name: 'Evaluation results' })
         ).queryByLabelText(/test cases/i)
       ).toBeNull()
-      // Automatically selects the failing repeat row (res-fail) while preserving truthful case pass ratio (1/2 pass)
+      // Automatically expands res-fail and selects s-target-step while preserving truthful case pass ratio (1/2 pass)
       const caseRow = grid.querySelector(
         'tr[data-eval-row-id="case:case-repeats"]'
       ) as HTMLElement
@@ -5277,13 +5255,22 @@ describe('EvalsWorkspace and EvalRunTree', () => {
       const repeatRow = grid.querySelector(
         'tr[data-eval-row-id="case:case-repeats:rep:res-fail"]'
       )
-      expect(repeatRow).toHaveAttribute('aria-selected', 'true')
+      expect(repeatRow).toHaveAttribute('aria-expanded', 'true')
+      const targetStepRow = grid.querySelector(
+        'tr[data-eval-row-id="case:case-repeats:rep:res-fail:step:s-target-step"]'
+      )
+      expect(targetStepRow).toHaveAttribute('aria-selected', 'true')
     })
 
-    // Zero-hydration focus handoff opens Steps, selects s-target-step, hydrates ONLY s-target-step, and scopes error nav
+    // Filter focus expands res-fail, selects s-target-step 1-to-1, hydrates ONLY s-target-step, and displays its Step detail.
     await waitFor(() => {
-      const errBadge = screen.getByRole('group', { name: 'Error navigation' })
-      expect(errBadge).toHaveTextContent('[1/1 err]')
+      const details = screen.getByRole('region', { name: 'Evaluation details' })
+      expect(
+        details.querySelector('.detail-bubble__heading')
+      ).toHaveTextContent('Step')
+      expect(
+        details.querySelector('.detail-bubble__heading')
+      ).toHaveTextContent('· #2 · step 2')
       expect(getEvalStep).toHaveBeenCalledWith(
         'run-gpt5',
         's-target-step',
@@ -5294,6 +5281,10 @@ describe('EvalsWorkspace and EvalRunTree', () => {
         's-other-fail',
         expect.anything()
       )
+      expect(screen.getByText('rate(http_requests_total[5m])')).toBeVisible()
+      expect(
+        screen.getAllByText('timeout after 5000ms').length
+      ).toBeGreaterThan(0)
     })
 
     // Verify search bar autocomplete fields include Slice 2 fields
@@ -5804,11 +5795,33 @@ describe('EvalsWorkspace and EvalRunTree', () => {
     const firstRow = grid.querySelector<HTMLElement>(
       'tr[data-eval-row-id="case:case-one"]'
     )!
+    const firstStepRow = grid.querySelector<HTMLElement>(
+      'tr[data-eval-row-id="case:case-one:step:s-one"]'
+    )!
+    const secondRow = grid.querySelector<HTMLElement>(
+      'tr[data-eval-row-id="case:case-two"]'
+    )!
+    expect(firstStepRow).toHaveAttribute('aria-selected', 'true')
+
+    // Expand case-two so keyboard navigation walks across case and step rows 1-to-1.
+    await fireEvent.click(
+      within(secondRow).getByRole('button', {
+        name: 'Expand second-case, 1 step',
+      })
+    )
+    const secondStepRow = grid.querySelector<HTMLElement>(
+      'tr[data-eval-row-id="case:case-two:step:s-two"]'
+    )!
+    expect(secondStepRow).not.toBeNull()
     getEvalStep.mockClear()
 
-    firstRow.focus()
-    await fireEvent.keyDown(firstRow, { key: 'ArrowDown' })
+    firstStepRow.focus()
+    await fireEvent.keyDown(firstStepRow, { key: 'ArrowDown' })
+    expect(secondRow).toHaveAttribute('aria-selected', 'true')
+
+    await fireEvent.keyDown(secondRow, { key: 'ArrowDown' })
     await waitFor(() => {
+      expect(secondStepRow).toHaveAttribute('aria-selected', 'true')
       expect(getEvalStep).toHaveBeenCalledWith(
         'run-gpt5',
         's-two',
@@ -5817,24 +5830,21 @@ describe('EvalsWorkspace and EvalRunTree', () => {
       expect(screen.getByText(/keyboard-step-two/)).toBeVisible()
     })
 
-    const secondRow = grid.querySelector<HTMLElement>(
-      'tr[data-eval-row-id="case:case-two"]'
-    )!
-    await fireEvent.keyDown(secondRow, { key: 'ArrowUp' })
+    await fireEvent.keyDown(secondStepRow, { key: 'Home' })
     await waitFor(() => {
       expect(firstRow).toHaveAttribute('aria-selected', 'true')
-      expect(screen.getByText(/keyboard-step-one/)).toBeVisible()
     })
 
     await fireEvent.keyDown(firstRow, { key: 'End' })
     await waitFor(() => {
-      expect(secondRow).toHaveAttribute('aria-selected', 'true')
+      expect(secondStepRow).toHaveAttribute('aria-selected', 'true')
       expect(screen.getByText(/keyboard-step-two/)).toBeVisible()
     })
 
-    await fireEvent.keyDown(secondRow, { key: 'Home' })
+    await fireEvent.keyDown(secondStepRow, { key: 'ArrowUp' })
+    await fireEvent.keyDown(secondRow, { key: 'ArrowUp' })
     await waitFor(() => {
-      expect(firstRow).toHaveAttribute('aria-selected', 'true')
+      expect(firstStepRow).toHaveAttribute('aria-selected', 'true')
       expect(screen.getByText(/keyboard-step-one/)).toBeVisible()
     })
 
@@ -7577,7 +7587,7 @@ describe('EvalsWorkspace and EvalRunTree', () => {
       false
     )
 
-    // Clicking non-base o3 row in Compare Tree switches Detail to Base + o3 without expanding any extra picker.
+    // Clicking non-base o3 row in Compare Tree fetches Base + o3 and renders o3 1-to-1 in EvalDetails.
     getEvalCase.mockClear()
     const o3RunRow = compareGrid.querySelector(
       'tr[data-eval-compare-row-id="run:case-checkout:run-o3"]'
@@ -7585,51 +7595,51 @@ describe('EvalsWorkspace and EvalRunTree', () => {
     expect(o3RunRow).not.toBeNull()
     await fireEvent.click(o3RunRow)
 
+    const compareDetails = screen.getByRole('region', {
+      name: 'Evaluation comparison details',
+    })
     await waitFor(() => {
       expect(getEvalCase).toHaveBeenCalledWith(
         ['run-gpt5', 'run-o3'],
         'case-checkout',
         expect.any(AbortSignal)
       )
-      expect(within(rewardGroup).getByText('o3-mini + viewer')).toBeVisible()
       expect(
-        within(rewardGroup).queryByText('claude-sonnet + viewer')
+        within(compareDetails).getByText('· o3-mini + viewer')
+      ).toBeVisible()
+      expect(
+        within(compareDetails).getByText('o3 response for case 0')
+      ).toBeVisible()
+      expect(
+        within(compareDetails).queryByText('claude-sonnet + viewer')
       ).toBeNull()
     })
 
-    // Keyboard ArrowDown onto claude-sonnet switches Detail back to Base + claude-sonnet.
+    // Keyboard ArrowDown onto claude-sonnet switches Detail 1-to-1 to claude-sonnet.
     await fireEvent.keyDown(o3RunRow, { key: 'ArrowDown' })
     await waitFor(() => {
       expect(
-        within(rewardGroup).getByText('claude-sonnet + viewer')
+        within(compareDetails).getByText('· claude-sonnet + viewer')
       ).toBeVisible()
-      expect(within(rewardGroup).queryByText('o3-mini + viewer')).toBeNull()
+      expect(
+        within(compareDetails).getByText('claude regressed 0')
+      ).toBeVisible()
+      expect(
+        within(compareDetails).queryByText('· o3-mini + viewer')
+      ).toBeNull()
     })
 
-    // Keyboard ArrowUp back to o3, then to Base row defaults back to first regressed run (claude-sonnet).
+    // Keyboard ArrowUp back to o3, then to Base row defaults compared run pager back to first regressed run (claude-sonnet).
     const claudeRunRow = compareGrid.querySelector(
       'tr[data-eval-compare-row-id="run:case-checkout:run-claude"]'
     ) as HTMLElement
     await fireEvent.keyDown(claudeRunRow, { key: 'ArrowUp' })
     await waitFor(() => {
-      expect(within(rewardGroup).getByText('o3-mini + viewer')).toBeVisible()
-    })
-    await fireEvent.keyDown(o3RunRow, { key: 'ArrowUp' })
-    await waitFor(() => {
       expect(
-        within(rewardGroup).getByText('claude-sonnet + viewer')
+        within(compareDetails).getByText('· o3-mini + viewer')
       ).toBeVisible()
     })
-
-    // Stepping through unified bottom SignalFooter "compared run" switches Compare Results, Compare Tree selection, and Compare Steps in sync.
-    const compareDetails = screen.getByRole('region', {
-      name: 'Evaluation comparison details',
-    })
-    expect(
-      within(compareDetails).queryByRole('group', {
-        name: 'compared run navigation',
-      })
-    ).toBeNull()
+    await fireEvent.keyDown(o3RunRow, { key: 'ArrowUp' })
     const footerEl = document.querySelector<HTMLElement>(
       '.page-layout__footer'
     )!
@@ -7637,7 +7647,19 @@ describe('EvalsWorkspace and EvalRunTree', () => {
     const comparedRunNav = within(footerEl).getByRole('group', {
       name: 'compared run navigation',
     })
-    expect(comparedRunNav).toHaveTextContent('2 / 2 compared runs')
+    await waitFor(() => {
+      expect(
+        within(compareDetails).getByText('· gpt-5 + desktop-viewer')
+      ).toBeVisible()
+      expect(comparedRunNav).toHaveTextContent('2 / 2 compared runs')
+    })
+
+    // Stepping through unified bottom SignalFooter "compared run" selects that run in Compare Tree and updates EvalDetails 1-to-1.
+    expect(
+      within(compareDetails).queryByRole('group', {
+        name: 'compared run navigation',
+      })
+    ).toBeNull()
     await fireEvent.click(
       within(comparedRunNav).getByRole('button', {
         name: 'Previous compared run',
@@ -7645,30 +7667,42 @@ describe('EvalsWorkspace and EvalRunTree', () => {
     )
     await waitFor(() => {
       expect(comparedRunNav).toHaveTextContent('1 / 2 compared runs')
-      expect(within(rewardGroup).getByText('o3-mini + viewer')).toBeVisible()
       expect(
-        within(rewardGroup).queryByText('claude-sonnet + viewer')
-      ).toBeNull()
+        within(compareDetails).getByText('· o3-mini + viewer')
+      ).toBeVisible()
+      expect(
+        within(compareDetails).getByText('o3 response for case 0')
+      ).toBeVisible()
       expect(o3RunRow).toHaveAttribute('aria-selected', 'true')
     })
 
+    // Expanding o3 run row and clicking its 3rd step displays that step 1-to-1.
     await fireEvent.click(
-      within(compareDetails).getByRole('tab', { name: /^Steps/ })
+      within(o3RunRow).getByRole('button', {
+        name: 'Expand o3-mini + viewer, 3 steps',
+      })
     )
+    const o3Step3Row = compareGrid.querySelector<HTMLElement>(
+      'tr[data-eval-compare-row-id="run:case-checkout:run-o3:res:o3-res-checkout:step:o3-step-0-2"]'
+    )!
+    await fireEvent.click(o3Step3Row)
     await waitFor(() => {
+      expect(
+        compareDetails.querySelector('.detail-bubble__heading')
+      ).toHaveTextContent('Step')
       expect(within(compareDetails).getByText('o3 step output 2')).toBeVisible()
     })
 
-    await fireEvent.click(
-      within(compareDetails).getByRole('tab', { name: 'Results' })
-    )
     await fireEvent.click(
       within(comparedRunNav).getByRole('button', { name: 'Next compared run' })
     )
     await waitFor(() => {
       expect(comparedRunNav).toHaveTextContent('2 / 2 compared runs')
       expect(
-        within(rewardGroup).getByText('claude-sonnet + viewer')
+        within(compareDetails).getByText('· claude-sonnet + viewer')
+      ).toBeVisible()
+      expect(
+        within(compareDetails).getByText('claude regressed 0')
       ).toBeVisible()
       expect(claudeRunRow).toHaveAttribute('aria-selected', 'true')
     })
@@ -8547,16 +8581,23 @@ describe('EvalsWorkspace and EvalRunTree', () => {
       name: 'Evaluation comparison details',
     })
     await waitFor(() => {
-      expect(within(details).getByText('· #2')).toBeVisible()
+      expect(within(details).queryAllByRole('tab')).toHaveLength(0)
+      expect(
+        details.querySelector('.detail-bubble__heading')
+      ).toHaveTextContent('Result')
+      expect(
+        within(details).getByText('· claude-sonnet + viewer · #2')
+      ).toBeVisible()
       expect(within(details).getByText('Claude attempt 2 output')).toBeVisible()
       expect(within(details).queryByText('Claude attempt 1 output')).toBeNull()
-      expect(within(details).getByText('+1.00')).toBeVisible()
+      expect(within(details).getByText('1.00')).toBeVisible()
+      expect(within(details).getByText('(Pass)')).toBeVisible()
     })
     expect(rep2Row.querySelector('.eval-grader-cell')).toHaveClass(
       'eval-grader-cell--improved'
     )
 
-    // Expanding #2 and selecting its 2nd step focuses that step inside #2-scoped Steps tab.
+    // Expanding #2 and selecting its 2nd step opens that step 1-to-1 in EvalDetails.
     await fireEvent.click(
       within(rep2Row).getByRole('button', { name: 'Expand #2, 2 steps' })
     )
@@ -8566,9 +8607,12 @@ describe('EvalsWorkspace and EvalRunTree', () => {
     await fireEvent.click(stepRow)
 
     await waitFor(() => {
-      const stepsTab = within(details).getByRole('tab', { name: /^Steps/ })
-      expect(stepsTab).toHaveAttribute('aria-selected', 'true')
-      expect(stepsTab.textContent).toContain('[2]')
+      expect(
+        details.querySelector('.detail-bubble__heading')
+      ).toHaveTextContent('Step')
+      expect(
+        within(details).getByText('· claude-sonnet + viewer · #2 · step 2')
+      ).toBeVisible()
       expect(within(details).getByText('metric hit on #2')).toBeVisible()
     })
 

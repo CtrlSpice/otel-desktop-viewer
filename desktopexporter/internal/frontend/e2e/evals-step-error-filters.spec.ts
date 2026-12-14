@@ -618,6 +618,11 @@ test('filters Evals single-run repeat trials by failing tool and focuses step de
   ).toHaveCount(0)
   await expect(
     grid.locator(`tr[data-eval-row-id="case:${case1ID}:rep:${res1FailID}"]`)
+  ).toHaveAttribute('aria-expanded', 'true')
+  await expect(
+    grid.locator(
+      `tr[data-eval-row-id="case:${case1ID}:rep:${res1FailID}:step:st-fail"]`
+    )
   ).toHaveAttribute('aria-selected', 'true')
   await expect(page.getByText('rate(http_requests_total[5m])')).toBeVisible()
 
@@ -1033,18 +1038,16 @@ test('renders Evals Markdown output with Show more clamping, monospace tool CLI 
   const detailsRegion = page.getByRole('region', { name: 'Evaluation details' })
   await expect(detailsRegion).toBeVisible()
 
-  // Verify 2-tab single-run layout (Result | Steps [2], zero stacked Result/Steps/Input/Metadata summaries).
-  await expect(detailsRegion.locator('[data-detail-section]')).toHaveCount(0)
-  await expect(detailsRegion.locator('summary')).toHaveCount(0)
+  // Verify 1-to-1 single-run DetailBubble layout ("Result", zero tabs or step chart).
+  await expect(detailsRegion.getByRole('tab')).toHaveCount(0)
+  await expect(detailsRegion.locator('[data-detail-section]')).toHaveCount(1)
   await expect(
-    detailsRegion.getByRole('tab', { name: 'Result' })
-  ).toHaveAttribute('aria-selected', 'true')
+    detailsRegion.locator('summary.detail-bubble__heading')
+  ).toHaveCount(1)
   await expect(
-    detailsRegion.getByRole('tab', { name: /^Steps \[2\]/ })
-  ).toHaveAttribute('aria-selected', 'false')
-  await expect(
-    detailsRegion.locator('.eval-detail-tabbody--steps')
-  ).toBeHidden()
+    detailsRegion.locator('summary.detail-bubble__heading')
+  ).toContainText('Result')
+  await expect(detailsRegion.locator('.eval-step-chart')).toHaveCount(0)
 
   // Verify inline JSON input retains JsonEditor Collapse/Expand folding and inline metadata renders cleanly.
   const caseFields = detailsRegion.getByRole('table', {
@@ -1091,24 +1094,34 @@ test('renders Evals Markdown output with Show more clamping, monospace tool CLI 
     outputGroup.locator('.detail-pair__value--clamped-block')
   ).toBeVisible()
 
-  // Switch to Steps tab: model output renders Markdown and tool output renders aligned monospace pre block while Result is hidden.
-  await detailsRegion.getByRole('tab', { name: /^Steps \[2\]/ }).click()
-  const stepsSection = detailsRegion.locator('.eval-detail-tabbody--steps')
-  await expect(stepsSection).toBeVisible()
+  // Expand the case in Single-Run tree and select Step 1 & Step 2 1-to-1: model renders Markdown, tool renders aligned pre block.
+  const singleTree = page.getByRole('treegrid', {
+    name: 'gpt-5-run test cases',
+  })
+  const singleCaseRow = singleTree.locator(
+    `tr[data-eval-row-id="case:${baseCaseID}"]`
+  )
+  await singleCaseRow.getByRole('button', { name: /Expand/ }).click()
+  await singleTree
+    .locator(`tr[data-eval-row-id="case:${baseCaseID}:step:res-base-s0"]`)
+    .click()
   await expect(
-    detailsRegion.locator('.eval-detail-tabbody--result')
-  ).toBeHidden()
+    detailsRegion.locator('summary.detail-bubble__heading')
+  ).toContainText('Step')
   await expect(
-    stepsSection.locator('.markdown-text [role="heading"]')
+    detailsRegion.locator('summary.detail-bubble__heading')
+  ).toContainText('· #1')
+  await expect(
+    detailsRegion.locator('.markdown-text [role="heading"]')
   ).toHaveText('Model Reasoning Summary')
 
-  const singleStepSurface = stepsSection.getByRole('application', {
-    name: /^Step .* scatter chart$/,
-  })
-  await singleStepSurface.focus()
-  await page.keyboard.press('ArrowRight')
-  await page.keyboard.press('Enter')
-  const toolPre = stepsSection.locator('pre.attribute-value__pre')
+  await singleTree
+    .locator(`tr[data-eval-row-id="case:${baseCaseID}:step:res-base-s1"]`)
+    .click()
+  await expect(
+    detailsRegion.locator('summary.detail-bubble__heading')
+  ).toContainText('· #2')
+  const toolPre = detailsRegion.locator('pre.attribute-value__pre')
   await expect(toolPre).toBeVisible()
   const preMetrics = await toolPre.evaluate(el => {
     const cs = getComputedStyle(el)
@@ -1133,7 +1146,7 @@ test('renders Evals Markdown output with Show more clamping, monospace tool CLI 
     preMetrics.lines * preMetrics.lineHeight + 8
   )
 
-  // Enter Compare mode -> 2 sections (Results + Steps), non-diffed Markdown output, and aligned Compare tool pre blocks.
+  // Enter Compare mode -> DetailBubble "Results", non-diffed Markdown output, and 1-to-1 child Step inspection.
   const candCard = page.locator(`[data-run-id="${candRunID}"]`)
   await candCard.hover()
   await candCard
@@ -1144,17 +1157,14 @@ test('renders Evals Markdown output with Show more clamping, monospace tool CLI 
     name: 'Evaluation comparison details',
   })
   await expect(compareRegion).toBeVisible()
-  await expect(compareRegion.locator('[data-detail-section]')).toHaveCount(0)
-  await expect(compareRegion.locator('summary')).toHaveCount(0)
+  await expect(compareRegion.getByRole('tab')).toHaveCount(0)
+  await expect(compareRegion.locator('[data-detail-section]')).toHaveCount(1)
   await expect(
-    compareRegion.getByRole('tab', { name: 'Results' })
-  ).toHaveAttribute('aria-selected', 'true')
+    compareRegion.locator('summary.detail-bubble__heading')
+  ).toHaveCount(1)
   await expect(
-    compareRegion.getByRole('tab', { name: /^Steps \[2\]/ })
-  ).toHaveAttribute('aria-selected', 'false')
-  await expect(
-    compareRegion.locator('.eval-detail-tabbody--steps')
-  ).toBeHidden()
+    compareRegion.locator('summary.detail-bubble__heading')
+  ).toContainText('Results')
   await expect(
     compareRegion
       .getByRole('table', { name: 'Test case input' })
@@ -1188,9 +1198,7 @@ test('renders Evals Markdown output with Show more clamping, monospace tool CLI 
           radius: Number.parseFloat(getComputedStyle(el).borderTopLeftRadius),
         }
       }),
-      tabRadii: tabs.map(el =>
-        Number.parseFloat(getComputedStyle(el).borderTopLeftRadius)
-      ),
+      tabCount: tabs.length,
     }
   })
   expect(headerControlGeom.radioMetrics).toHaveLength(3)
@@ -1199,7 +1207,7 @@ test('renders Evals Markdown output with Show more clamping, monospace tool CLI 
     expect(metric.height).toBe(32)
     expect(metric.radius).toBeGreaterThan(100)
   }
-  expect(headerControlGeom.tabRadii).toEqual([8, 8])
+  expect(headerControlGeom.tabCount).toBe(0)
   await expect(
     compareRegion.locator(
       '.stacked-output-card .markdown-text [role="heading"]'
@@ -1269,156 +1277,76 @@ test('renders Evals Markdown output with Show more clamping, monospace tool CLI 
     4
   )
 
-  // Switch to Compare Steps tab and advance to tool step: Read stays side-by-side when wide with pre.attribute-value__pre,
-  // and shrinking sidebar back stacks Base and Target vertically (< 560px).
-  await compareRegion.getByRole('tab', { name: /^Steps \[2\]/ }).click()
-  const compareSteps = compareRegion.locator('.eval-detail-tabbody--steps')
-  await expect(compareSteps).toBeVisible()
-  await expect(
-    compareRegion.locator('.eval-detail-tabbody--result')
-  ).toBeHidden()
-  const compareStepSurface = compareSteps.getByRole('application', {
-    name: /^Step .* scatter chart$/,
-  })
-  await compareStepSurface.focus()
-  await page.keyboard.press('ArrowRight')
-  await page.keyboard.press('Enter')
-  await expect(
-    compareSteps.getByRole('radiogroup', { name: 'step output diff view' })
-  ).toHaveCount(0)
-  await expect(compareSteps.locator('pre.attribute-value__pre')).toHaveCount(2)
-  const stepWideRects = await compareSteps
-    .locator('.compare-step-tinted-card')
-    .evaluateAll(els => els.map(el => el.getBoundingClientRect()))
-  expect(stepWideRects).toHaveLength(2)
-  expect(stepWideRects[0]!.right).toBeLessThanOrEqual(
-    stepWideRects[1]!.left + 1
-  )
-
-  // Unified mode on tool step keeps CLI table lines white-space: pre + horizontal scroll without wrapping or noisy header bar.
-  await headerSwitcher.getByRole('radio', { name: 'Unified diff' }).click()
-  const toolDiff = compareSteps
-    .getByRole('group', { name: 'output' })
-    .locator('.eval-diff--mono')
-  await expect(toolDiff).toBeVisible()
-  await expect(toolDiff.locator('.eval-diff__unified-head')).toHaveCount(0)
-  const toolMonoMetrics = await toolDiff.evaluate(el => {
-    const body = el.querySelector('.eval-diff__unified-body')!
-    const text = el.querySelector('.eval-diff__text')!
-    const bs = getComputedStyle(body)
-    const ts = getComputedStyle(text)
-    return {
-      bodyOverflowX: bs.overflowX,
-      textWhiteSpace: ts.whiteSpace,
-      scrollHeight: body.scrollHeight,
-      lineCount: el.querySelectorAll('.eval-diff__u-row').length,
-      lineHeight: parseFloat(ts.lineHeight) || 21,
-    }
-  })
-  expect(toolMonoMetrics.bodyOverflowX).toBe('auto')
-  expect(toolMonoMetrics.textWhiteSpace).toBe('pre')
-  expect(toolMonoMetrics.scrollHeight).toBeLessThanOrEqual(
-    toolMonoMetrics.lineCount * (toolMonoMetrics.lineHeight + 4) + 12
-  )
-
-  // Re-open sidebar (< 560px) and switch back to Read -> Base and Target stack vertically cleanly.
+  // Re-open sidebar and inspect Compare Tree Depth 1 Run & Depth 2 Step rows 1-to-1, then return to Case Results.
   await page.getByRole('button', { name: 'Open sidebar' }).click()
-  await headerSwitcher.getByRole('radio', { name: 'Read' }).click()
-  await expect(compareSteps.locator('pre.attribute-value__pre')).toHaveCount(2)
-  await expect
-    .poll(() =>
-      compareSteps.locator('.compare-step-tinted-card').evaluateAll(els => {
-        if (els.length !== 2) return false
-        const r0 = els[0]!.getBoundingClientRect()
-        const r1 = els[1]!.getBoundingClientRect()
-        return r1.top >= r0.bottom - 1
-      })
-    )
-    .toBe(true)
-
-  const baseStepCard = compareSteps.locator('.compare-step-tinted-card').first()
-  await baseStepCard.hover()
-  const compareGeom = await baseStepCard.evaluate(card => {
-    const cardRect = card.getBoundingClientRect()
-    const header = card
-      .querySelector('.compare-step-tinted-card__header')!
-      .getBoundingClientRect()
-    const lead = card
-      .querySelector('.compare-step-tinted-card__lead')!
-      .getBoundingClientRect()
-    const body = card
-      .querySelector('.compare-step-tinted-card__body')!
-      .getBoundingClientRect()
-    const preEl = card.querySelector('pre.attribute-value__pre')!
-    const pre = preEl.getBoundingClientRect()
-    const aside = card
-      .querySelector('.compare-step-tinted-card__aside')!
-      .getBoundingClientRect()
-    const baseTag = card
-      .querySelector('.compare-step-tinted-card__lead > .text-secondary')!
-      .getBoundingClientRect()
-    const copyBtn = card
-      .querySelector('.compare-step-tinted-card__copy')!
-      .getBoundingClientRect()
-    return {
-      cardLeft: cardRect.left,
-      cardRight: cardRect.right,
-      headerBottom: header.bottom,
-      leadRight: lead.right,
-      bodyTop: body.top,
-      bodyLeft: body.left,
-      bodyRight: body.right,
-      preScrollWidth: preEl.scrollWidth,
-      preClientWidth: preEl.clientWidth,
-      preRight: pre.right,
-      bodyOverflowX: getComputedStyle(
-        card.querySelector('.compare-step-tinted-card__body')!
-      ).overflowX,
-      asideLeft: aside.left,
-      copyLeft: copyBtn.left,
-      baseLeft: baseTag.left,
-    }
-  })
-  expect(compareGeom.bodyOverflowX).toBe('clip')
-  expect(compareGeom.bodyTop).toBeGreaterThanOrEqual(
-    compareGeom.headerBottom - 1
-  )
-  expect(compareGeom.asideLeft).toBeGreaterThanOrEqual(
-    compareGeom.leadRight - 1
-  )
-  expect(compareGeom.baseLeft).toBeLessThan(compareGeom.copyLeft)
-  expect(compareGeom.bodyLeft - compareGeom.cardLeft).toBeLessThanOrEqual(12)
-  expect(compareGeom.cardRight - compareGeom.bodyRight).toBeLessThanOrEqual(12)
-  expect(compareGeom.preScrollWidth).toBeGreaterThan(compareGeom.preClientWidth)
-  expect(compareGeom.preRight).toBeLessThanOrEqual(compareGeom.bodyRight + 1)
-
-  // Clicking the Compare Case row auto-switches back to Results; clicking a Depth 2 Step row auto-switches to Steps.
   const compareTree = page.getByRole('treegrid', {
     name: 'Evaluation run comparison',
   })
-  const compareCaseRow = compareTree
-    .locator('tr[data-eval-compare-row-id^="case:"]')
-    .first()
-  await compareCaseRow.click()
-  await expect(
-    compareRegion.getByRole('tab', { name: 'Results' })
-  ).toHaveAttribute('aria-selected', 'true')
-  await expect(compareSteps).toBeHidden()
-
   const compareRunRow = compareTree
     .locator(
       `tr[data-eval-compare-row-id^="run:"][data-eval-compare-row-id$=":${baseRunID}"]`
     )
     .first()
+  await compareRunRow.click()
+  await expect(
+    compareRegion.locator('summary.detail-bubble__heading')
+  ).toContainText('Result')
+  await expect(
+    compareRegion.locator('summary.detail-bubble__heading')
+  ).toContainText('· gpt-5-run')
+
   await compareRunRow.getByRole('button', { name: /Expand/i }).click()
   const firstStepRow = compareTree
     .locator('tr[data-eval-compare-row-id$=":step:res-base-s0"]')
     .first()
   await firstStepRow.click()
   await expect(
-    compareRegion.getByRole('tab', { name: /^Steps \[2\]/ })
-  ).toHaveAttribute('aria-selected', 'true')
-  await expect(compareSteps).toBeVisible()
+    compareRegion.locator('summary.detail-bubble__heading')
+  ).toContainText('Step')
+  await expect(
+    compareRegion.locator('summary.detail-bubble__heading')
+  ).toContainText('· gpt-5-run · #1')
+  await expect(
+    compareRegion.locator('.markdown-text [role="heading"]')
+  ).toHaveText('Model Reasoning Summary')
+
+  const secondStepRow = compareTree
+    .locator('tr[data-eval-compare-row-id$=":step:res-base-s1"]')
+    .first()
+  await secondStepRow.click()
+  const compareToolPre = compareRegion.locator('pre.attribute-value__pre')
+  await expect(compareToolPre).toBeVisible()
+  const comparePreMetrics = await compareToolPre.evaluate(el => {
+    const cs = getComputedStyle(el)
+    return {
+      overflowX: cs.overflowX,
+      whiteSpace: cs.whiteSpace,
+      scrollWidth: el.scrollWidth,
+      clientWidth: el.clientWidth,
+      lines: (el.textContent ?? '').split('\n').length,
+      scrollHeight: el.scrollHeight,
+      lineHeight: Number.parseFloat(cs.lineHeight) || 21,
+    }
+  })
+  expect(comparePreMetrics.whiteSpace).toBe('pre')
+  expect(comparePreMetrics.overflowX).toBe('auto')
+  expect(comparePreMetrics.scrollWidth).toBeGreaterThan(
+    comparePreMetrics.clientWidth
+  )
+  expect(comparePreMetrics.scrollHeight).toBeLessThanOrEqual(
+    comparePreMetrics.lines * comparePreMetrics.lineHeight + 8
+  )
+
+  const compareCaseRow = compareTree
+    .locator('tr[data-eval-compare-row-id^="case:"]')
+    .first()
+  await compareCaseRow.click()
+  await expect(
+    compareRegion.locator('summary.detail-bubble__heading')
+  ).toContainText('Results')
+  await expect(
+    compareRegion.getByRole('radiogroup', { name: 'Comparison diff view' })
+  ).toBeVisible()
 
   const axeResult = await new AxeBuilder({ page }).include('#app').analyze()
   expect(axeResult.violations).toEqual([])
@@ -1726,9 +1654,7 @@ test('pairs differing k=3 repeat extras metadata by repeat index under the Resul
           radius: Number.parseFloat(getComputedStyle(el).borderTopLeftRadius),
         }
       }),
-      tabRadii: tabs.map(el =>
-        Number.parseFloat(getComputedStyle(el).borderTopLeftRadius)
-      ),
+      tabCount: tabs.length,
     }
   })
   expect(headerControlGeom.radioMetrics).toHaveLength(3)
@@ -1737,7 +1663,7 @@ test('pairs differing k=3 repeat extras metadata by repeat index under the Resul
     expect(metric.height).toBe(32)
     expect(metric.radius).toBeGreaterThan(100)
   }
-  expect(headerControlGeom.tabRadii).toEqual([8, 8])
+  expect(headerControlGeom.tabCount).toBe(0)
 
   // Switching Results header to Unified diff collapses 6 repeat JSON cards into 3 paired monospace diffs (#1, #2, #3) with no noisy header bar.
   await headerSwitcher.getByRole('radio', { name: 'Unified diff' }).click()

@@ -486,100 +486,38 @@ test('renders collapsible Pareto overview with log X-axis, 2D brush-to-compare, 
   const middleHeader = page.getByRole('region', { name: 'Evaluation results' })
   await expect(middleHeader).toContainText('2 repeats')
 
-  // Step chart renders a compact scatter plot (`Tokens` / `Cost (USD)` switcher + 239 plotted steps + `step · 1 / 239` in step heading).
+  // Single-run Detail omits tabs/charts and opens Step 1-to-1 when clicking a Steps barcode tick on repeat #1.
   const detailsPane = page.getByRole('region', { name: 'Evaluation details' })
   await singleGrid.getByText('root-239-steps-case').first().click()
+  await expect(detailsPane.getByRole('tab')).toHaveCount(0)
+  await expect(detailsPane.locator('[data-detail-section]')).toHaveCount(1)
   await expect(
-    detailsPane.getByRole('tab', { name: 'Result' })
-  ).toHaveAttribute('aria-selected', 'true')
-  await expect(detailsPane.locator('[data-detail-section]')).toHaveCount(0)
-  await expect(detailsPane.locator('summary')).toHaveCount(0)
-  await detailsPane.getByRole('tab', { name: /^Steps \[239\]/ }).click()
+    detailsPane.locator('summary.detail-bubble__heading')
+  ).toHaveCount(1)
   await expect(
-    detailsPane.getByRole('tab', { name: /^Steps \[239\]/ })
-  ).toHaveAttribute('aria-selected', 'true')
-  const stepChart = page.locator('.eval-step-chart')
-  await expect(stepChart).toBeVisible()
-  await expect(stepChart.locator('circle.eval-step-scatter-dot')).toHaveCount(
-    239
-  )
+    detailsPane.locator('summary.detail-bubble__heading')
+  ).toContainText('Result')
 
-  const stepAlignment = await stepChart.evaluate(root => {
-    const chartRect = root.getBoundingClientRect()
-    const yCtrl = root
-      .querySelector('.eval-step-chart__y-control')!
-      .getBoundingClientRect()
-    const axesRect = root.querySelector('.metric-axes')!.getBoundingClientRect()
-    const dots = [...root.querySelectorAll('circle.eval-step-scatter-dot')]
-    return {
-      chartLeft: chartRect.left,
-      axesLeft: axesRect.left,
-      axesTop: axesRect.top,
-      axesBottom: axesRect.bottom,
-      yCtrlLeft: yCtrl.left,
-      yCtrlBottom: yCtrl.bottom,
-      dotCount: dots.length,
-    }
-  })
-  expect(stepAlignment.dotCount).toBe(239)
-  expect(stepAlignment.yCtrlLeft).toBeGreaterThanOrEqual(
-    stepAlignment.chartLeft
+  await firstRepeatRow.locator('button.seg-pill').first().click()
+  await expect(firstRepeatRow).toHaveAttribute('aria-expanded', 'true')
+  const firstStepRow = singleGrid.locator(
+    `tr[data-eval-row-id="case:${runAID}-c1:rep:${runAID}-r1a:step:${runAID}-st-0"]`
   )
-  expect(stepAlignment.yCtrlLeft).toBeLessThanOrEqual(stepAlignment.axesLeft)
-  expect(stepAlignment.yCtrlBottom).toBeLessThanOrEqual(
-    stepAlignment.axesTop - 4
-  )
-
-  await stepChart.getByRole('button', { name: 'Tokens filter' }).click()
-  await stepChart.getByRole('button', { name: 'Cost (USD)' }).click()
+  await expect(firstStepRow).toHaveAttribute('aria-selected', 'true')
   await expect(
-    stepChart.getByRole('button', { name: 'Cost (USD) filter' })
-  ).toBeVisible()
-
-  // Re-verify Y control and scatter axes alignment holds after switching to Cost (USD).
-  const costAlignment = await stepChart.evaluate(root => {
-    const chartRect = root.getBoundingClientRect()
-    const yCtrl = root
-      .querySelector('.eval-step-chart__y-control')!
-      .getBoundingClientRect()
-    const axesRect = root.querySelector('.metric-axes')!.getBoundingClientRect()
-    return {
-      chartLeft: chartRect.left,
-      axesLeft: axesRect.left,
-      axesTop: axesRect.top,
-      yCtrlLeft: yCtrl.left,
-      yCtrlBottom: yCtrl.bottom,
-    }
-  })
-  expect(costAlignment.yCtrlLeft).toBeGreaterThanOrEqual(
-    costAlignment.chartLeft
-  )
-  expect(costAlignment.yCtrlLeft).toBeLessThanOrEqual(costAlignment.axesLeft)
-  expect(costAlignment.yCtrlBottom).toBeLessThanOrEqual(
-    costAlignment.axesTop - 4
-  )
-
-  // Step position renders inline inside the `step` field heading with zero inner DetailNav pager and zero Show more buttons.
-  const stepsSection = detailsPane.locator('.eval-detail-tabbody--steps')
-  await expect(stepsSection).toBeVisible()
-  await expect(detailsPane.locator('.eval-detail-tabbody--result')).toBeHidden()
-  await expect(stepsSection.locator('.eval-steps-bubble__pager')).toHaveCount(0)
-  await expect(stepsSection.getByRole('group', { name: 'step' })).toContainText(
-    '1 / 239'
-  )
+    detailsPane.locator('summary.detail-bubble__heading')
+  ).toContainText('Step')
   await expect(
-    stepsSection.getByRole('button', { name: 'Show more' })
+    detailsPane.locator('summary.detail-bubble__heading')
+  ).toContainText('· #1 · step 1')
+  await expect(detailsPane.locator('.eval-step-chart')).toHaveCount(0)
+  await expect(detailsPane.locator('.eval-steps-bubble__pager')).toHaveCount(0)
+  await expect(
+    detailsPane.getByRole('button', { name: 'Show more' })
   ).toHaveCount(0)
-  const fieldsInScroll = await stepsSection.evaluate(section => {
-    const scroll = section.querySelector('.eval-steps-bubble__scroll')
-    const chart = section.querySelector('.eval-step-chart')
-    const fields = section.querySelector(
-      'table[aria-label="Selected step fields"]'
-    )
-    if (!scroll || !chart || !fields) return false
-    return scroll.contains(chart) && scroll.contains(fields)
-  })
-  expect(fieldsInScroll).toBe(true)
+  await expect(
+    detailsPane.getByRole('table', { name: 'Selected step fields' })
+  ).toContainText('step_0')
 
   // Drawer keeps Evals clean on the left with Sort and Filters only (no Compare button). Middle header has neither Overview nor Compare. Circular Overview toggle sits beside Primary nav tabs.
   const drawerHeader = page.getByRole('region', { name: 'Evals list header' })
@@ -1198,7 +1136,7 @@ test('renders collapsible Pareto overview with log X-axis, 2D brush-to-compare, 
   expect(baseTreeHeaderGeom.baseBg).toBe(baseTreeHeaderGeom.exitBg)
   await expect(compareHeader.getByLabel(/test cases/i)).toHaveCount(0)
 
-  // Verify roundness split: chart-header-control & PaintBucket icon button are rounded-full while PaneHeader & PrimaryNavigation tabs stay 8px (rounded-lg).
+  // Verify roundness split: chart-header-control & PaintBucket icon button are rounded-full while PrimaryNavigation tabs stay 8px (rounded-lg) and detail tabs are absent.
   const roundnessGeom = await page.evaluate(() => {
     const readRadius = (el: Element | null) =>
       el ? Number.parseFloat(getComputedStyle(el).borderTopLeftRadius) : -1
@@ -1208,20 +1146,20 @@ test('renders collapsible Pareto overview with log X-axis, 2D brush-to-compare, 
     const paintBucketBtn = document.querySelector(
       '[aria-label="Evaluation comparison details"] [aria-label="Hide run colour backdrops"]'
     )
-    const detailTab = document.querySelector(
+    const detailTabCount = document.querySelectorAll(
       '[aria-label="Evaluation comparison details"] .btn.header-tab'
-    )
+    ).length
     const navTab = document.querySelector('.primary-navigation .tab')
     return {
       chartCtrlRadius: readRadius(chartCtrl),
       paintBucketRadius: readRadius(paintBucketBtn),
-      detailTabRadius: readRadius(detailTab),
+      detailTabCount,
       navTabRadius: readRadius(navTab),
     }
   })
   expect(roundnessGeom.chartCtrlRadius).toBeGreaterThan(100)
   expect(roundnessGeom.paintBucketRadius).toBeGreaterThan(100)
-  expect(roundnessGeom.detailTabRadius).toBe(8)
+  expect(roundnessGeom.detailTabCount).toBe(0)
   expect(roundnessGeom.navTabRadius).toBe(8)
   await expect(page.locator('.page-layout__footer')).toHaveCount(0)
   await expect(
@@ -2581,7 +2519,7 @@ test('enforces 22-run Compare cap, row-level disclosure without Tree disclosure 
   ).toBeVisible()
   expect(singleStepHydrationRequests).toHaveLength(0)
 
-  // Clicking a non-base run row (run-4) in Compare Tree scopes Detail + 2-run chart to Base + run-4 only.
+  // Clicking a non-base run row (run-4) in Compare Tree switches Detail 1-to-1 to run-4 Result.
   await compareGrid
     .locator(
       `tr[data-eval-compare-row-id="run:${runIDs[0]!}-c1:${runIDs[3]!}"]`
@@ -2592,28 +2530,34 @@ test('enforces 22-run Compare cap, row-level disclosure without Tree disclosure 
   const compareDetails = page.getByRole('region', {
     name: 'Evaluation comparison details',
   })
-  const rewardGroup = compareDetails.getByRole('group', {
-    name: 'reward comparison',
-  })
-  await expect(rewardGroup.locator('.compare-grade-item')).toHaveCount(2)
-  await expect(rewardGroup).toContainText('run-1')
-  await expect(rewardGroup).toContainText('run-4')
-  await expect(rewardGroup).not.toContainText('run-2')
+  await expect(
+    compareDetails.locator('summary.detail-bubble__heading')
+  ).toContainText('Result')
+  await expect(compareDetails).toContainText('· run-4')
 
-  // Stepping via the unified PageLayout SignalFooter switches target run across Results, Compare Tree, and Steps.
+  // Stepping via the unified PageLayout SignalFooter switches Compare Tree selection and 1-to-1 Detail cleanly.
   const comparedNav = page
     .locator('.page-layout__footer')
     .getByRole('group', { name: 'compared run navigation' })
   await expect(comparedNav).toContainText('3 / 20 compared runs')
   await comparedNav.getByRole('button', { name: 'First compared run' }).click()
   await expect(comparedNav).toContainText('1 / 20 compared runs')
-  await expect(rewardGroup).toContainText('run-2')
-  await expect(rewardGroup).not.toContainText('run-4')
+  await expect(compareDetails).toContainText('· run-2')
   await expect(
     compareGrid.locator(
       `tr[data-eval-compare-row-id="run:${runIDs[0]!}-c1:${runIDs[1]!}"]`
     )
   ).toHaveAttribute('aria-selected', 'true')
+
+  // Clicking the Case row restores side-by-side Results scoped to Base + run-2 only.
+  await firstCaseRow.locator('td').first().click()
+  const rewardGroup = compareDetails.getByRole('group', {
+    name: 'reward comparison',
+  })
+  await expect(rewardGroup.locator('.compare-grade-item')).toHaveCount(2)
+  await expect(rewardGroup).toContainText('run-1')
+  await expect(rewardGroup).toContainText('run-2')
+  await expect(rewardGroup).not.toContainText('run-4')
 })
 
 test('keeps 3-pane Compare middle header at 48px without overflow or clipped buttons at 1440x900', async ({

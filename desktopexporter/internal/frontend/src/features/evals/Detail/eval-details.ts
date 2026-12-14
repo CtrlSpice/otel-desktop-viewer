@@ -29,13 +29,6 @@ import {
   resultOutcomeDot,
 } from '../eval-tree'
 
-export type EvalDetailTab = 'result' | 'steps'
-
-export type EvalDetailTabRequest = {
-  readonly tab: EvalDetailTab
-  readonly nonce: number
-}
-
 export type EvalDetailSelection =
   | {
       readonly kind: 'case'
@@ -57,7 +50,9 @@ export type EvalDetailSelection =
       readonly evalCase: EvalCase
       readonly caseIndex: number
       readonly result: EvalResult
+      readonly repeatIndex?: number
       readonly step: EvalStep
+      readonly stepIndex?: number
     }
 
 export type EvalDetailHeader = {
@@ -160,9 +155,19 @@ export function resolveEvalSelection(
 
     if (evalCase.results.length === 1) {
       const result = evalCase.results[0]
-      for (const step of result.steps) {
+      for (let stepIndex = 0; stepIndex < result.steps.length; stepIndex++) {
+        const step = result.steps[stepIndex]!
         if (selectedRowID === evalStepRowID(caseKey, step.id)) {
-          return { kind: 'step', run, evalCase, caseIndex, result, step }
+          return {
+            kind: 'step',
+            run,
+            evalCase,
+            caseIndex,
+            result,
+            repeatIndex: result.repeatIndex ?? 0,
+            step,
+            stepIndex,
+          }
         }
       }
     }
@@ -185,9 +190,19 @@ export function resolveEvalSelection(
         }
       }
       if (!selectedRowID.startsWith(`${repKey}:`)) continue
-      for (const step of result.steps) {
+      for (let stepIndex = 0; stepIndex < result.steps.length; stepIndex++) {
+        const step = result.steps[stepIndex]!
         if (selectedRowID === evalStepRowID(repKey, step.id)) {
-          return { kind: 'step', run, evalCase, caseIndex, result, step }
+          return {
+            kind: 'step',
+            run,
+            evalCase,
+            caseIndex,
+            result,
+            repeatIndex: result.repeatIndex ?? repeatIndex,
+            step,
+            stepIndex,
+          }
         }
       }
     }

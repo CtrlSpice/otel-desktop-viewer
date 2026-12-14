@@ -12,7 +12,6 @@ import { tableValuePreview } from '@/components/shared/Tables/table-value-previe
 import {
   atomicTraceRef,
   collectVisibleEvalStepNodes,
-  formatStepRangeCell,
   isEvalStepFailed,
   isToolStepKind,
   stepDisplayName,
@@ -1475,6 +1474,8 @@ export function buildEvalTreeRows(
     const caseCost = sumCaseCost(tc)
     const dot = caseOutcomeDot(tc, primaryGrader, primaryHasPassRule)
     const caseStepCounts = hasRepeats ? tc.results.map(resultStepCount) : []
+    let totalCaseSteps = 0
+    for (const sc of caseStepCounts) totalCaseSteps += sc
     const caseHasStepError =
       tc.hasError ||
       tc.hasToolError ||
@@ -1509,7 +1510,7 @@ export function buildEvalTreeRows(
       metaCells,
       stepsCell: hasRepeats
         ? {
-            text: formatStepRangeCell(caseStepCounts),
+            text: totalCaseSteps > 0 ? totalCaseSteps.toLocaleString() : '',
             hasError: caseHasStepError,
             subtle: true,
           }
@@ -1553,7 +1554,6 @@ export function buildEvalTreeRows(
     if (directChildCount === 0 || isCollapsed) continue
 
     if (hasRepeats) {
-      const repeatMaxSteps = Math.max(1, ...caseStepCounts)
       for (let rIdx = 0; rIdx < tc.results.length; rIdx++) {
         const res = tc.results[rIdx]
         const repKey = evalRepeatRowID(tc.id, res.id)
@@ -1597,7 +1597,7 @@ export function buildEvalTreeRows(
             stepCount > 0
               ? {
                   stepCount,
-                  maxSteps: repeatMaxSteps,
+                  maxSteps: maxVisibleSteps,
                   steps: res.steps,
                   caseID: tc.id,
                   resultID: res.id,

@@ -22,6 +22,8 @@ export type VisibleEvalStepNode = EvalStepTreeNode & {
   readonly subtreeCollapsed: boolean
 }
 
+export type EvalBarcodeSlotKind = 'model' | 'tool' | 'unknown'
+
 export type EvalBarcodeSlot = {
   readonly slotIndex: number
   readonly startIndex: number
@@ -29,6 +31,7 @@ export type EvalBarcodeSlot = {
   readonly errorIndices: readonly number[]
   readonly hasError: boolean
   readonly dimError?: boolean
+  readonly kind: EvalBarcodeSlotKind
   readonly selected: boolean
   readonly tooltip: string
 }
@@ -281,6 +284,30 @@ export type EvalBarcodeLayout = {
   readonly slots: readonly EvalBarcodeSlot[]
 }
 
+const MAX_LEFT_TICKS = 36
+
+function classifyBarcodeSlotKind(
+  steps: readonly EvalStep[],
+  startIndex: number,
+  endIndex: number
+): EvalBarcodeSlotKind {
+  if (steps.length === 0) return 'unknown'
+  let hasToolOrObs = false
+  const limit = Math.min(steps.length, endIndex)
+  for (let i = Math.max(0, startIndex); i < limit; i++) {
+    const step = steps[i]
+    if (!step) continue
+    if (isModelStepKind(step.kind)) return 'model'
+    if (
+      isToolStepKind(step.kind) ||
+      normalizeEvalStepKind(step.kind) === 'observation'
+    ) {
+      hasToolOrObs = true
+    }
+  }
+  return hasToolOrObs ? 'tool' : 'unknown'
+}
+
 export function buildBarcodeSlots(
   stepCount: number,
   maxSteps: number,
@@ -293,7 +320,7 @@ export function buildBarcodeSlots(
   const effectiveMax = Math.max(1, maxSteps, actualSteps)
   const gridCols =
     variant === 'left'
-      ? 18
+      ? Math.min(effectiveMax, MAX_LEFT_TICKS)
       : effectiveMax <= 60
         ? Math.max(40, effectiveMax)
         : 60
@@ -304,7 +331,15 @@ export function buildBarcodeSlots(
 
   const runBlocks =
     variant === 'left'
-      ? Math.max(1, Math.round(18 * (actualSteps / effectiveMax)))
+      ? effectiveMax <= MAX_LEFT_TICKS
+        ? actualSteps
+        : Math.max(
+            1,
+            Math.min(
+              gridCols,
+              Math.round(MAX_LEFT_TICKS * (actualSteps / effectiveMax))
+            )
+          )
       : effectiveMax <= 60
         ? actualSteps
         : Math.max(1, Math.round(gridCols * (actualSteps / effectiveMax)))
@@ -377,6 +412,7 @@ export function buildBarcodeSlots(
       errorIndices: binErrs,
       hasError,
       dimError,
+      kind: classifyBarcodeSlotKind(steps, startIndex, endIndex),
       selected,
       tooltip,
     })

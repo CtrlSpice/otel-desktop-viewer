@@ -32,7 +32,6 @@ import {
 import {
   atomicTraceRef,
   collectVisibleEvalStepNodes,
-  formatStepRangeCell,
   isEvalStepFailed,
   isToolStepKind,
   stepDisplayName,
@@ -2659,6 +2658,22 @@ export function buildEvalCompareTreeRows(
   collapsedStepKeys: ReadonlySet<string> = EMPTY_COLLAPSED_STEP_SET
 ): EvalCompareTreeRow[] {
   const drafts: DraftCompareTreeRow[] = []
+  let tableMaxAttemptSteps = 1
+  for (const r of visibleCases) {
+    for (const run of model.runs) {
+      const entry = r.entriesByRunID.get(run.id)
+      if (!entry) continue
+      const results = entry.evalCase.results
+      if (results.length > 1) {
+        for (const res of results) {
+          const sc = resultStepCount(res)
+          if (sc > tableMaxAttemptSteps) tableMaxAttemptSteps = sc
+        }
+      } else if (entry.stepCount > tableMaxAttemptSteps) {
+        tableMaxAttemptSteps = entry.stepCount
+      }
+    }
+  }
   const displayNames = evalRunDisplayNames(model.runs)
   const twoRuns = model.runs.length === 2
   const baseRun = model.runs[0]
@@ -2701,13 +2716,8 @@ export function buildEvalCompareTreeRows(
     const stepCounts = presentRuns.map(
       run => row.entriesByRunID.get(run.id)!.stepCount
     )
-    const maxCaseSteps = Math.max(1, ...stepCounts)
-    const maxAttemptSteps = Math.max(
-      1,
-      ...presentRuns.flatMap(r =>
-        row.entriesByRunID.get(r.id)!.evalCase.results.map(resultStepCount)
-      )
-    )
+    let totalSteps = 0
+    for (const sc of stepCounts) totalSteps += sc
 
     const durBadge = paired
       ? formatDurationDelta(baseEntry.duration, candEntry.duration)
@@ -2727,11 +2737,11 @@ export function buildEvalCompareTreeRows(
             return entry.toolCallCount > 0 || entry.hasToolError
           })
           if (!anyTools) return ''
-          return formatStepRangeCell(
-            presentRuns.map(
-              run => row.entriesByRunID.get(run.id)!.toolCallCount
-            )
-          )
+          let totalTools = 0
+          for (const run of presentRuns) {
+            totalTools += row.entriesByRunID.get(run.id)!.toolCallCount
+          }
+          return totalTools > 0 ? totalTools.toLocaleString() : ''
         })()
       : ''
     const tokensBadge = paired
@@ -2785,7 +2795,7 @@ export function buildEvalCompareTreeRows(
       graderTones: caseGraderTones,
       metaCells,
       stepsCell: {
-        text: formatStepRangeCell(stepCounts),
+        text: totalSteps > 0 ? totalSteps.toLocaleString() : '',
         hasError: caseStepsHasError,
         subtle: true,
       },
@@ -2946,7 +2956,7 @@ export function buildEvalCompareTreeRows(
         metaCells: new Map(),
         stepsCell: hasRepeats
           ? {
-              text: formatStepRangeCell(results.map(resultStepCount)),
+              text: stepCount > 0 ? stepCount.toLocaleString() : '',
               hasError: entryHasStepError(entry),
               subtle: true,
             }
@@ -2955,7 +2965,7 @@ export function buildEvalCompareTreeRows(
           !hasRepeats && stepCount > 0
             ? {
                 stepCount,
-                maxSteps: maxCaseSteps,
+                maxSteps: tableMaxAttemptSteps,
                 steps: steps.map(stItem => stItem.step),
                 caseID: row.caseID,
                 evalCaseID: entry.evalCase.id,
@@ -3091,7 +3101,7 @@ export function buildEvalCompareTreeRows(
               repStepCount > 0
                 ? {
                     stepCount: repStepCount,
-                    maxSteps: maxAttemptSteps,
+                    maxSteps: tableMaxAttemptSteps,
                     steps: res.steps,
                     caseID: row.caseID,
                     evalCaseID: entry.evalCase.id,
@@ -3684,7 +3694,8 @@ export function resolveCompareSelection(
     }
   }
 
-  const step = result.steps.find(s => s.id === parsed.stepID)
+  const stepIdx = result.steps.findIndex(s => s.id === parsed.stepID)
+  const step = stepIdx >= 0 ? result.steps[stepIdx] : undefined
   if (!step) return null
 
   return {
@@ -3695,7 +3706,9 @@ export function resolveCompareSelection(
       evalCase,
       caseIndex,
       result,
+      repeatIndex: result.repeatIndex ?? resultIdx,
       step,
+      stepIndex: stepIdx,
     },
   }
 }

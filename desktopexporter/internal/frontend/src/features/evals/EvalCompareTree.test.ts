@@ -695,9 +695,9 @@ describe('EvalCompareTree', () => {
 
     // Columns: [Test case (0), Steps (1), Duration (2), Tool calls (3), Tokens (4), Cost (5), rca_accuracy (6), Pass^k (7)]
     const c1Cells = c1Row.querySelectorAll('td')
-    expect(c1Cells[1]?.textContent?.trim()).toBe('1')
+    expect(c1Cells[1]?.textContent?.trim()).toBe('3')
     expect(c1Cells[2]?.textContent?.trim()).toBe('')
-    expect(c1Cells[3]?.textContent?.trim()).toBe('1')
+    expect(c1Cells[3]?.textContent?.trim()).toBe('3')
     expect(c1Cells[4]?.textContent?.trim()).toBe('')
     expect(c1Cells[5]?.textContent?.trim()).toBe('')
     expect(c1Cells[6]?.textContent?.trim()).toBe('0.20 to 0.90')
@@ -1088,7 +1088,6 @@ describe('EvalCompareTree', () => {
       caseFixture('c-all-pass', true, 40, 60),
     ])
 
-    const onSelectStepRange = vi.fn()
     renderWithContexts(EvalCompareTree, {
       baseRun,
       targetRuns: [candA, candB],
@@ -1097,7 +1096,6 @@ describe('EvalCompareTree', () => {
         ['run-2', '#bcd943'],
         ['run-3', '#edb667'],
       ]),
-      onSelectStepRange,
     })
 
     const outcomesBtn = screen.getByRole('button', { name: 'Outcomes' })
@@ -1163,7 +1161,7 @@ describe('EvalCompareTree', () => {
     )
     await fireEvent.click(outcomesBtn)
 
-    // Click Depth-1 Steps pill -> fires onSelectStepRange
+    // Click Depth-1 Steps pill -> expands run-2 and directly selects its target Step row
     const run2Row = grid.querySelector(
       'tr[data-eval-compare-row-id="run:c-regressed:run-2"]'
     ) as HTMLElement
@@ -1173,21 +1171,14 @@ describe('EvalCompareTree', () => {
       document.querySelector('.madoromi-tooltip')?.getAttribute('data-open')
     ).toBe('true')
     await fireEvent.click(firstPill)
-    expect(onSelectStepRange).toHaveBeenCalledWith(
-      expect.objectContaining({
-        runID: 'run-2',
-        caseID: 'c-regressed',
-      })
-    )
-
-    // Expand Depth-2 on run-2 -> shows nested hierarchy starting expanded, with [2] and [1] counts only on branch steps.
-    await fireEvent.click(
-      within(run2Row).getByRole('button', { name: 'Expand gpt-5-run, 4 steps' })
-    )
     expect(
       grid.querySelectorAll('tr[data-eval-compare-row-id*=":step:"]')
     ).toHaveLength(4)
 
+    const failedToolRow = grid.querySelector(
+      'tr[data-eval-compare-row-id$=":step:t-bash"]'
+    ) as HTMLElement
+    expect(failedToolRow).toHaveAttribute('aria-selected', 'true')
     const rootModelRow = grid.querySelector(
       'tr[data-eval-compare-row-id$=":step:m-root"]'
     ) as HTMLElement
@@ -3088,9 +3079,6 @@ describe('EvalCompareTree', () => {
         ],
       }),
     ])
-    const onSelectStepRange = vi.fn()
-    const onActivateDetailTab = vi.fn()
-
     renderWithContexts(EvalCompareTree, {
       baseRun,
       targetRuns: [candRun],
@@ -3102,8 +3090,6 @@ describe('EvalCompareTree', () => {
         ['run-base', 'gpt-5-base'],
         ['run-cand', 'claude-cand'],
       ]),
-      onSelectStepRange,
-      onActivateDetailTab,
     })
 
     const grid = screen.getByRole('treegrid', {
@@ -3114,7 +3100,7 @@ describe('EvalCompareTree', () => {
     )!
     expect(candRunRow).not.toBeNull()
     expect(candRunRow.querySelector('.seg-track--left')).toBeNull()
-    expect(candRunRow).toHaveTextContent('1 - 2')
+    expect(candRunRow).toHaveTextContent('3')
     const stepsHeader = grid.querySelector<HTMLElement>(
       'th[data-col-id="steps"]'
     )!
@@ -3144,33 +3130,23 @@ describe('EvalCompareTree', () => {
       grid.querySelectorAll('tr[data-eval-compare-row-id*=":step:"]')
     ).toHaveLength(0)
 
-    // Clicking repeat row activates Results tab cleanly.
+    // Clicking repeat row selects #2 cleanly.
     await fireEvent.click(rep2Row)
-    expect(onActivateDetailTab).toHaveBeenCalledWith('result')
     expect(rep2Row).toHaveAttribute('aria-selected', 'true')
 
-    // Clicking #2's StepsBarcode pill selects #2 and emits step jump for r-c-2.
+    // Clicking #2's StepsBarcode pill expands #2 and directly selects target step s-c-2b without repeating "#2" qualifiers.
     const rep2Pills = rep2Row.querySelectorAll('button.seg-pill')
     await fireEvent.click(rep2Pills[rep2Pills.length - 1]!)
-    expect(onSelectStepRange).toHaveBeenCalledWith(
-      expect.objectContaining({ runID: 'run-cand', resultID: 'r-c-2' })
-    )
-
-    // Expand #2 -> reveals step rows at level 4 without repeating "#2" qualifiers.
-    await fireEvent.click(
-      within(rep2Row).getByRole('button', { name: 'Expand #2, 2 steps' })
-    )
     const stepRowID = compareStepRowID('c-1', 'run-cand', 'r-c-2', 's-c-2b')
     const stepRow = grid.querySelector<HTMLElement>(
       `tr[data-eval-compare-row-id="${stepRowID}"]`
     )!
     expect(stepRow).toHaveAttribute('aria-level', '4')
+    expect(stepRow).toHaveAttribute('aria-selected', 'true')
     expect(stepRow).toHaveTextContent('query_pgbouncer')
     expect(stepRow.textContent).not.toContain('#2')
 
-    // Select step row -> collapses #2 -> falls back selection to #2 repeat row; collapse run -> falls back to run row.
-    await fireEvent.click(stepRow)
-    expect(stepRow).toHaveAttribute('aria-selected', 'true')
+    // Collapse #2 -> falls back selection to #2 repeat row; collapse run -> falls back to run row.
     await fireEvent.click(
       within(rep2Row).getByRole('button', { name: 'Collapse #2, 2 steps' })
     )

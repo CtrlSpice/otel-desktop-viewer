@@ -1110,22 +1110,22 @@ describe('eval-compare pure comparison helpers', () => {
     expect(allPassParentRow.dot).toBe('pass')
     expect(allPassParentRow.customDotColor).toBe('var(--eval-pass-color)')
     expect(caseRow.stepsCell).toEqual({
-      text: '4 - 95',
+      text: '160',
       hasError: true,
       subtle: true,
     })
     expect(caseRow.toolsCell).toEqual({
-      text: '45 - 116',
+      text: '231',
       hasError: true,
       subtle: true,
     })
     expect(allPassParentRow.stepsCell).toEqual({
-      text: '50 - 60',
+      text: '165',
       hasError: false,
       subtle: true,
     })
     expect(allPassParentRow.toolsCell).toEqual({
-      text: '30 - 40',
+      text: '105',
       hasError: false,
       subtle: true,
     })
@@ -1137,12 +1137,13 @@ describe('eval-compare pure comparison helpers', () => {
       new Set(),
       new Map()
     )[0]!
-    expect(unhydratedRangeRow.stepsCell.text).toBe('120 - 140')
+    expect(unhydratedRangeRow.stepsCell.text).toBe('390')
 
     const run2Child = expandedStepRows.find(
       r => r.id === 'run:c-regressed:run-2'
     )!
     expect(run2Child.stepsBar?.stepCount).toBe(4)
+    expect(run2Child.stepsBar?.maxSteps).toBe(95)
     expect(run2Child.dot).toBe('fail')
     expect(run2Child.customDotColor).toBe('#bcd943')
     expect(run2Child.hasError).toBe(true)
@@ -3204,7 +3205,7 @@ describe('eval-compare pure comparison helpers', () => {
     const targetRunRow = runExpandedOnly.find(r => r.id === runKey)!
     expect(targetRunRow.tree.childrenCount).toBe(2)
     expect(targetRunRow.stepsBar).toBeNull()
-    expect(targetRunRow.stepsCell.text).toBe('1 - 3')
+    expect(targetRunRow.stepsCell.text).toBe('4')
 
     const rep1Row = runExpandedOnly.find(
       r => r.id === compareRepeatRowID('c-k3', 'run-target', 't-r1')

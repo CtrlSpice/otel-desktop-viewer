@@ -22,6 +22,7 @@
   import type {
     EvalCase,
     EvalRunDetail,
+    EvalStep,
     EvalStepErrorFacets,
   } from '@/types/eval-types'
   import {
@@ -35,9 +36,8 @@
   import {
     atomicTraceRef,
     findClosestVisibleStepID,
+    isEvalStepFailed,
     type EvalFocusedStep,
-    type EvalStepJumpRequest,
-    type EvalUserSelectedStep,
   } from './eval-steps'
   import {
     collectMatchedStepIDs,
@@ -99,9 +99,7 @@
     onRetryStepErrorFacets?: () => void
     onRequestCaseSteps?: (runID: string, caseID: string) => void
     onExpandAllSteps?: (runID: string, caseIDs: readonly string[]) => void
-    onSelectStepRange?: (jump: EvalStepJumpRequest) => void
     onFilterFocus?: (target: EvalFocusedStep | null) => void
-    onActivateDetailTab?: (tab: 'result' | 'steps') => void
     onStepErrorSelectionChange?: (selection: EvalStepErrorSelection) => void
   }
 
@@ -119,9 +117,7 @@
     onRetryStepErrorFacets,
     onRequestCaseSteps,
     onExpandAllSteps,
-    onSelectStepRange,
     onFilterFocus,
-    onActivateDetailTab,
     onStepErrorSelectionChange,
   }: Props = $props()
 
@@ -164,8 +160,16 @@
   let toolSearch = $state('')
   let patternSearch = $state('')
   let filterOpenNonce = $state(0)
-  let stepJumpSeq = 0
   let stepFocusSeq = 0
+
+  type PendingBarcodeReveal = {
+    readonly caseID: string
+    readonly resultID: string | null
+    readonly targetIndex: number
+    readonly stepID?: string
+  }
+
+  let pendingBarcodeReveal = $state.raw<PendingBarcodeReveal | null>(null)
 
   const collapsedKeys = new SvelteSet<string>()
   const localDisabledDefaultColumnIDs = new SvelteSet<string>()
@@ -219,6 +223,7 @@
       toolSearch = ''
       patternSearch = ''
       collapsedKeys.clear()
+      pendingBarcodeReveal = null
       for (const tc of run.cases) {
         const caseKey = evalCaseRowID(tc.id)
         if (tc.results.length > 1) {
@@ -259,6 +264,25 @@
       lastCaseHydrationSnapshots = nextSnapshots
       if (rehydrateIDs.length > 0) {
         untrack(() => onExpandAllSteps?.(run.id, rehydrateIDs))
+      }
+      if (pendingBarcodeReveal) {
+        const pending = pendingBarcodeReveal
+        const tc = run.cases.find(item => item.id === pending.caseID)
+        const res = tc
+          ? pending.resultID
+            ? tc.results.find(r => r.id === pending.resultID)
+            : tc.results[0]
+          : undefined
+        if (res && res.steps.length > 0) {
+          pendingBarcodeReveal = null
+          revealAndSelectBarcodeStep(
+            pending.caseID,
+            res.id,
+            res.steps,
+            pending.targetIndex,
+            pending.stepID
+          )
+        }
       }
     }
   })
@@ -606,10 +630,61 @@
     tr?.focus({ preventScroll: true })
   }
 
-  function selectTreeRow(
-    targetRow: EvalTreeRow,
-    redirectCaseToRepeat: boolean
+  function uncollapseStepAncestors(
+    steps: readonly EvalStep[],
+    parentKey: string,
+    targetStepID: string
   ) {
+    const byID = new Map<string, EvalStep>()
+    for (const step of steps) {
+      if (!byID.has(step.id)) byID.set(step.id, step)
+    }
+    const visited = new Set<string>([targetStepID])
+    let current = byID.get(targetStepID)?.parentStepID?.trim() || null
+    while (current && !visited.has(current)) {
+      visited.add(current)
+      collapsedKeys.delete(evalStepRowID(parentKey, current))
+      current = byID.get(current)?.parentStepID?.trim() || null
+    }
+  }
+
+  function revealAndSelectBarcodeStep(
+    caseID: string,
+    resultID: string | null,
+    steps: readonly EvalStep[],
+    targetIndex: number,
+    stepIDOverride?: string
+  ): boolean {
+    if (steps.length === 0) return false
+    const tc = run.cases.find(item => item.id === caseID)
+    const hasRepeats = (tc?.results.length ?? 0) > 1
+    const caseKey = evalCaseRowID(caseID)
+    collapsedKeys.delete(caseKey)
+    if (hasRepeats && resultID) {
+      collapsedKeys.delete(evalRepeatRowID(caseID, resultID))
+    }
+    const parentKey =
+      hasRepeats && resultID ? evalRepeatRowID(caseID, resultID) : caseKey
+    const clampedIdx = Math.min(Math.max(0, targetIndex), steps.length - 1)
+    const targetStep =
+      (stepIDOverride ? steps.find(s => s.id === stepIDOverride) : undefined) ??
+      steps[clampedIdx] ??
+      steps[0]
+    if (!targetStep) return false
+    uncollapseStepAncestors(steps, parentKey, targetStep.id)
+    const targetRowID = evalStepRowID(parentKey, targetStep.id)
+    selectedRowID = targetRowID
+    void tick().then(() => {
+      const tr = hostEl?.querySelector<HTMLElement>(
+        `tr[data-eval-row-id="${escapeForSelector(targetRowID)}"]`
+      )
+      tr?.scrollIntoView?.({ block: 'nearest' })
+    })
+    return true
+  }
+
+  function selectTreeRow(targetRow: EvalTreeRow) {
+    pendingBarcodeReveal = null
     selectedRowID = targetRow.id
     if (
       stepErrorActive &&
@@ -622,14 +697,10 @@
         visibleCases
       )
       if (focus) {
-        if (redirectCaseToRepeat && targetRow.kind === 'case') {
-          selectedRowID = selectTargetRowForFocus(focus.caseID, focus.resultID)
-        }
         onFilterFocus?.(focus)
         return
       }
     }
-    onActivateDetailTab?.(targetRow.kind === 'step' ? 'steps' : 'result')
   }
 
   function handleRowKeydown(event: KeyboardEvent, row: EvalTreeRow) {
@@ -649,11 +720,12 @@
       if (row.toggleKey) toggleCollapse(row.toggleKey)
       return
     }
-    selectTreeRow(resolved.target, false)
+    selectTreeRow(resolved.target)
     void focusRowByID(resolved.target.id)
   }
 
   function syncCaseFilterSelection() {
+    pendingBarcodeReveal = null
     const nextSelection: EvalStepErrorSelection = {
       selectedToolKeys: new Set(selectedToolKeys),
       selectedPatternKeys: new Set(selectedPatternKeys),
@@ -672,7 +744,36 @@
       preferredCaseID: selectedCaseID,
     })
     if (focus) {
+      const tc = run.cases.find(item => item.id === focus.caseID)
+      const res = tc
+        ? focus.resultID
+          ? tc.results.find(item => item.id === focus.resultID)
+          : tc.results[0]
+        : undefined
+      if (
+        res &&
+        res.steps.length > 0 &&
+        revealAndSelectBarcodeStep(
+          focus.caseID,
+          res.id,
+          res.steps,
+          0,
+          focus.stepID
+        )
+      ) {
+        onFilterFocus?.(focus)
+        return
+      }
       selectedRowID = selectTargetRowForFocus(focus.caseID, focus.resultID)
+      if (caseNeedsStepHydration(focus.caseID)) {
+        pendingBarcodeReveal = {
+          caseID: focus.caseID,
+          resultID: focus.resultID,
+          targetIndex: 0,
+          stepID: focus.stepID,
+        }
+        onRequestCaseSteps?.(run.id, focus.caseID)
+      }
       onFilterFocus?.(focus)
     } else {
       onFilterFocus?.(null)
@@ -762,6 +863,7 @@
   }
 
   async function selectCaseAndReveal(caseID: string) {
+    pendingBarcodeReveal = null
     if (!visibleCaseSet.has(caseID)) {
       caseFilter = 'all'
       selectedLocalTags.clear()
@@ -780,11 +882,7 @@
       if (focus) {
         rowID = selectTargetRowForFocus(focus.caseID, focus.resultID)
         onFilterFocus?.(focus)
-      } else {
-        onActivateDetailTab?.('result')
       }
-    } else {
-      onActivateDetailTab?.('result')
     }
     selectedRowID = rowID
     await tick()
@@ -804,51 +902,6 @@
     if (nextFailedCaseID !== null) {
       void selectCaseAndReveal(nextFailedCaseID)
     }
-  }
-
-  export function syncStepSelectionRowID(
-    target: EvalUserSelectedStep
-  ): string | null {
-    if (target.runID !== run.id || selectedCaseID !== target.caseID) {
-      return null
-    }
-    const tc = run.cases.find(item => item.id === target.caseID)
-    if (!tc) return null
-    const res =
-      tc.results.length > 1
-        ? target.resultID
-          ? tc.results.find(item => item.id === target.resultID)
-          : undefined
-        : tc.results[0]
-    if (!res) return null
-    const currentRow = rows.find(r => r.id === selectedRowID)
-    if (tc.results.length > 1 && currentRow?.kind === 'case') {
-      return null
-    }
-    const parentKey =
-      tc.results.length > 1
-        ? evalRepeatRowID(tc.id, res.id)
-        : evalCaseRowID(tc.id)
-    const exactID = evalStepRowID(parentKey, target.stepID)
-    if (rows.some(r => r.id === exactID)) {
-      return exactID
-    }
-    if (currentRow?.kind !== 'step') return null
-    const visibleStepIDs = new Set<string>()
-    for (const row of rows) {
-      if (
-        row.kind === 'step' &&
-        row.caseID === tc.id &&
-        row.id.startsWith(`${parentKey}:`)
-      ) {
-        visibleStepIDs.add(row.id)
-      }
-    }
-    if (visibleStepIDs.size === 0) return null
-    const closestID = findClosestVisibleStepID(res.steps, target.stepID, id =>
-      visibleStepIDs.has(evalStepRowID(parentKey, id))
-    )
-    return closestID !== null ? evalStepRowID(parentKey, closestID) : null
   }
 
   function cellForColumn(
@@ -1366,7 +1419,7 @@
               selected: selectedRowID === row.id,
               arrowMove: false,
               onSelect: () => {
-                selectTreeRow(row, true)
+                selectTreeRow(row)
               },
             }}
             onkeydown={event => handleRowKeydown(event, row)}
@@ -1470,40 +1523,63 @@
                 <td class="table-cell text-right tabular-nums">
                   {#if row.stepsBar}
                     {@const bar = row.stepsBar}
-                    <StepsBarcode
-                      variant="left"
-                      stepCount={bar.stepCount}
-                      maxSteps={bar.maxSteps}
-                      steps={bar.steps}
-                      matchedStepIDs={stepErrorActive
-                        ? collectMatchedStepIDs(
-                            bar.steps,
-                            stepErrorSelection,
-                            stepErrorFacets?.matches ?? [],
-                            {
-                              runID: run.id,
+                    {@const barHasError = bar.steps.some(isEvalStepFailed)}
+                    <div class="eval-steps-cell">
+                      <StepsBarcode
+                        variant="left"
+                        stepCount={bar.stepCount}
+                        maxSteps={bar.maxSteps}
+                        steps={bar.steps}
+                        matchedStepIDs={stepErrorActive
+                          ? collectMatchedStepIDs(
+                              bar.steps,
+                              stepErrorSelection,
+                              stepErrorFacets?.matches ?? [],
+                              {
+                                runID: run.id,
+                                caseID: bar.caseID,
+                                resultID: bar.resultID,
+                              }
+                            )
+                          : null}
+                        runColor={effectiveRunColor}
+                        groupLabel={`Steps for ${row.label}`}
+                        onSelectSlot={slot => {
+                          const targetIndex =
+                            slot.errorIndices[0] ?? slot.startIndex
+                          if (bar.steps.length > 0) {
+                            pendingBarcodeReveal = null
+                            revealAndSelectBarcodeStep(
+                              bar.caseID,
+                              bar.resultID,
+                              bar.steps,
+                              targetIndex
+                            )
+                          } else {
+                            selectedRowID = row.id
+                            collapsedKeys.delete(evalCaseRowID(bar.caseID))
+                            if (row.kind === 'repeat' && bar.resultID) {
+                              collapsedKeys.delete(row.id)
+                            }
+                            pendingBarcodeReveal = {
                               caseID: bar.caseID,
                               resultID: bar.resultID,
+                              targetIndex,
                             }
-                          )
-                        : null}
-                      runColor={effectiveRunColor}
-                      groupLabel={`Steps for ${row.label}`}
-                      onSelectSlot={slot => {
-                        selectedRowID = row.id
-                        if (caseNeedsStepHydration(bar.caseID)) {
-                          onRequestCaseSteps?.(run.id, bar.caseID)
-                        }
-                        onSelectStepRange?.({
-                          nonce: ++stepJumpSeq,
-                          runID: run.id,
-                          caseID: bar.caseID,
-                          resultID: bar.resultID,
-                          startIndex: slot.startIndex,
-                          endIndex: slot.endIndex,
-                        })
-                      }}
-                    />
+                            if (caseNeedsStepHydration(bar.caseID)) {
+                              onRequestCaseSteps?.(run.id, bar.caseID)
+                            }
+                          }
+                        }}
+                      />
+                      <span
+                        class="eval-steps-cell__count tabular-nums text-right"
+                        class:text-error={barHasError}
+                        class:eval-cell--subtle={!barHasError && row.depth > 0}
+                      >
+                        {bar.stepCount.toLocaleString()}
+                      </span>
+                    </div>
                   {:else if row.stepsCell.text}
                     <span
                       class={row.stepsCell.hasError
@@ -1659,6 +1735,19 @@
   .eval-run-tree__case-label {
     flex: 0 1 auto;
     min-width: 0;
+  }
+
+  .eval-steps-cell {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    align-items: center;
+    gap: 0.375rem;
+    width: 100%;
+    min-width: 0;
+  }
+
+  .eval-steps-cell__count {
+    min-width: 2.5ch;
   }
 
   .eval-tree-local-tags {

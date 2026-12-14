@@ -1316,7 +1316,7 @@ describe('eval-tree unified outline tree calculations', () => {
       { id: 'c-1', depth: 1, childCount: 0 },
     ])
 
-    // Repeat case Depth 0 uses hyphenated step range without st suffix, and Depth 1 gets barcode.
+    // Repeat case Depth 0 sums step totals cleanly without ranges, and Depth 1 shares table-wide maxSteps.
     const multiRepeatCase = makeCase({
       id: 'c-mr',
       results: [
@@ -1329,10 +1329,12 @@ describe('eval-tree unified outline tree calculations', () => {
       [multiRepeatCase],
       new Set()
     )
-    expect(mrRows[0]?.stepsCell.text).toBe('61 - 190')
+    expect(mrRows[0]?.stepsCell.text).toBe('251')
     expect(mrRows[0]?.stepsBar).toBeNull()
     expect(mrRows[1]?.stepsBar?.stepCount).toBe(61)
+    expect(mrRows[1]?.stepsBar?.maxSteps).toBe(190)
     expect(mrRows[2]?.stepsBar?.stepCount).toBe(190)
+    expect(mrRows[2]?.stepsBar?.maxSteps).toBe(190)
 
     expect(formatStepRangeCell([61, 190])).toBe('61 - 190')
     expect(formatStepRangeCell([45, 45])).toBe('45')
@@ -1344,8 +1346,23 @@ describe('eval-tree unified outline tree calculations', () => {
       hierarchicalSteps,
       'left'
     )
-    expect(leftBarcode.gridCols).toBe(18)
+    expect(leftBarcode.gridCols).toBe(14)
+    expect(leftBarcode.slots).toHaveLength(hierarchicalSteps.length)
+    expect(leftBarcode.slots.map(s => s.kind)).toEqual([
+      'model',
+      'tool',
+      'tool',
+      'tool',
+      'model',
+    ])
+    const unknownStep = makeStep({ id: 'u-1', kind: 'custom', name: 'audit' })
+    expect(buildBarcodeSlots(1, 5, [unknownStep], 'left').slots[0]?.kind).toBe(
+      'unknown'
+    )
     expect(leftBarcode.slots.some(s => s.hasError)).toBe(true)
+    const denseLeftBarcode = buildBarcodeSlots(20, 40, [], 'left')
+    expect(denseLeftBarcode.gridCols).toBe(36)
+    expect(denseLeftBarcode.slots).toHaveLength(18)
     const rightBarcode = buildBarcodeSlots(
       hierarchicalSteps.length,
       5,

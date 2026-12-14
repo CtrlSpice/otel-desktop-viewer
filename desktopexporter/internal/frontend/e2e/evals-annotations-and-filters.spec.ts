@@ -551,15 +551,18 @@ test('supports keyboard local tagging, note saving, unified live filters, and pa
     grid.locator(`tr[data-eval-row-id="case:${baseCase2ID}"]`)
   ).toHaveCount(1)
 
-  // Single-run uses the two-tab layout (Result | optional Steps) with inline input inside Result and zero stacked summaries.
+  // Single-run uses a single DetailBubble ("Result") with inline input and zero nested tabs/summaries.
   const detailsRegion = page.getByRole('region', {
     name: 'Evaluation details',
   })
+  await expect(detailsRegion.getByRole('tab')).toHaveCount(0)
+  await expect(detailsRegion.locator('[data-detail-section]')).toHaveCount(1)
   await expect(
-    detailsRegion.getByRole('tab', { name: 'Result' })
-  ).toHaveAttribute('aria-selected', 'true')
-  await expect(detailsRegion.locator('[data-detail-section]')).toHaveCount(0)
-  await expect(detailsRegion.locator('summary')).toHaveCount(0)
+    detailsRegion.locator('summary.detail-bubble__heading')
+  ).toHaveCount(1)
+  await expect(
+    detailsRegion.locator('summary.detail-bubble__heading')
+  ).toContainText('Result')
   await expect(
     detailsRegion.getByRole('table', { name: 'Test case fields' })
   ).toContainText('Debug DNS retry timeout')
@@ -600,11 +603,14 @@ test('supports keyboard local tagging, note saving, unified live filters, and pa
   const compareRegion = page.getByRole('region', {
     name: 'Evaluation comparison details',
   })
+  await expect(compareRegion.getByRole('tab')).toHaveCount(0)
+  await expect(compareRegion.locator('[data-detail-section]')).toHaveCount(1)
   await expect(
-    compareRegion.getByRole('tab', { name: 'Results' })
-  ).toHaveAttribute('aria-selected', 'true')
-  await expect(compareRegion.locator('[data-detail-section]')).toHaveCount(0)
-  await expect(compareRegion.locator('summary')).toHaveCount(0)
+    compareRegion.locator('summary.detail-bubble__heading')
+  ).toHaveCount(1)
+  await expect(
+    compareRegion.locator('summary.detail-bubble__heading')
+  ).toContainText('Results')
   await expect(
     compareRegion.getByRole('table', { name: 'Test case input' })
   ).toContainText('Debug DNS retry timeout')

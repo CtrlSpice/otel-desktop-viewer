@@ -91,6 +91,9 @@
         <button
           type="button"
           class="seg-pill seg-pill--left seg-pill--clickable"
+          class:seg-pill--model={!slot.hasError && slot.kind === 'model'}
+          class:seg-pill--tool={!slot.hasError && slot.kind === 'tool'}
+          class:seg-pill--unknown={!slot.hasError && slot.kind === 'unknown'}
           class:seg-pill--err={slot.hasError}
           class:seg-pill--err-muted={Boolean(slot.dimError)}
           tabindex={idx === activeTabSlotIndex ? 0 : -1}
@@ -150,13 +153,15 @@
 
   .seg-track--left {
     width: 100%;
-    max-width: 120px;
+    max-width: none;
     min-width: 0;
-    margin-left: auto;
-    height: 10px;
-    padding: 1px 2px;
+    margin-left: 0;
+    height: 12px;
+    padding: 0;
+    border-radius: 0;
+    background: transparent;
     display: grid;
-    grid-template-columns: repeat(var(--seg-cols, 18), minmax(0, 1fr));
+    grid-template-columns: repeat(var(--seg-cols, 1), minmax(0, 1fr));
     gap: 1.5px;
     align-items: center;
     overflow: visible;
@@ -200,8 +205,35 @@
   .seg-pill--left {
     width: 100%;
     min-width: 0;
-    height: 8px;
+    height: 7px;
     border-radius: 2px;
+  }
+
+  .seg-pill--model {
+    height: 10px;
+    background: color-mix(
+      in oklab,
+      var(--run-color, var(--color-primary)) 88%,
+      var(--color-base-200)
+    );
+  }
+
+  .seg-pill--tool {
+    height: 5px;
+    background: color-mix(
+      in oklab,
+      var(--run-color, var(--color-primary)) 68%,
+      var(--color-base-200)
+    );
+  }
+
+  .seg-pill--unknown {
+    height: 7px;
+    background: color-mix(
+      in oklab,
+      var(--run-color, var(--color-primary)) 78%,
+      var(--color-base-200)
+    );
   }
 
   .seg-pill--right {
@@ -212,6 +244,10 @@
 
   .seg-pill--err {
     background: var(--color-error);
+  }
+
+  .seg-pill--left.seg-pill--err {
+    height: 10px;
   }
 
   .seg-pill--err-muted {

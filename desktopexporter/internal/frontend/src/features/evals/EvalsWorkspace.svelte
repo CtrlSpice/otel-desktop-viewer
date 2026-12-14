@@ -286,8 +286,6 @@
   import {
     resolveEvalSelection,
     type EvalDetailSelection,
-    type EvalDetailTab,
-    type EvalDetailTabRequest,
   } from '@/features/evals/Detail/eval-details'
   import EvalParetoChart from './EvalParetoChart.svelte'
   import type { OverviewCompareBaseOption } from './OverviewCompareBasePicker.svelte'
@@ -319,21 +317,12 @@
     type EvalRunSortColumn,
     type EvalSortDirection,
   } from './eval-format'
-  import type {
-    EvalFocusedStep,
-    EvalStepJumpRequest,
-    EvalUserSelectedStep,
-  } from './eval-steps'
   import {
-    EMPTY_STEP_ERROR_SELECTION,
-    collectMatchedStepIDs,
     evalStepToolKey,
     formatErrorPatternFacetTitle,
     formatToolErrorFacetTitle,
-    hasActiveStepErrorFilter,
     readEvalDrawerStepErrorFilters,
     setEvalDrawerStepErrorFilter,
-    type EvalStepErrorSelection,
   } from './eval-step-error-filters'
   import {
     readStoredEvalTableColumns,
@@ -723,22 +712,6 @@
     readonly caseID: string
   }[] = []
   const queuedBatchKeys = new Set<string>()
-  let workspaceJumpNonce = 0
-  let workspaceFocusNonce = 0
-  let workspaceDetailTabNonce = 0
-  let activeStepJump = $state.raw<EvalStepJumpRequest | null>(null)
-  let singleFocusedStep = $state.raw<EvalFocusedStep | null>(null)
-  let compareFocusedStep = $state.raw<EvalFocusedStep | null>(null)
-  let filterSingleFocus = $state.raw<EvalFocusedStep | null>(null)
-  let filterCompareFocus = $state.raw<EvalFocusedStep | null>(null)
-  let singleTabRequest = $state.raw<EvalDetailTabRequest | null>(null)
-  let compareTabRequest = $state.raw<EvalDetailTabRequest | null>(null)
-  let singleStepErrorSelection = $state.raw<EvalStepErrorSelection>(
-    EMPTY_STEP_ERROR_SELECTION
-  )
-  let compareStepErrorSelection = $state.raw<EvalStepErrorSelection>(
-    EMPTY_STEP_ERROR_SELECTION
-  )
   let displayedTreeFacets = $state.raw<{
     readonly key: string
     readonly facets: EvalStepErrorFacets
@@ -758,12 +731,6 @@
   let drawerFilterOpenNonce = $state(0)
   let lastTreeFacetReqKey = ''
   let lastTreeFacetRunRef: EvalRunDetail | null = null
-  let activePayloadReadKey = $state<string | null>(null)
-  let suppressedSingleSyncKey: string | null = null
-  let suppressedCompareSyncKey: string | null = null
-  let displayedBubbleStep: EvalUserSelectedStep | null = null
-  let runTreeRef: EvalRunTree | undefined = $state()
-  let compareTreeRef: EvalCompareTree | undefined = $state()
   let displayedCase = $state.raw<{
     readonly key: string
     readonly detail: EvalCaseDetail
@@ -1292,21 +1259,6 @@
       : -1
   )
 
-  let selectedCompareRepeatOrdinal = $derived.by((): number | null => {
-    if (!compareModel || !selectedCompareRowID) return null
-    const parsed = parseCompareRowID(selectedCompareRowID)
-    if (!parsed || (parsed.kind !== 'repeat' && parsed.kind !== 'step')) {
-      return null
-    }
-    const modelRow = compareModel.rows.find(r => r.caseID === parsed.caseID)
-    const entry = modelRow?.entriesByRunID.get(parsed.runID)
-    const results = entry?.evalCase.results ?? []
-    const resultIdx = results.findIndex(r => r.id === parsed.resultID)
-    if (resultIdx < 0) return null
-    if (parsed.kind === 'step' && results.length <= 1) return null
-    return (results[resultIdx]!.repeatIndex ?? resultIdx) + 1
-  })
-
   let showEvalPageFooter = $derived(
     !compareMode || activeCompareNonBaseRunIDs.length > 1
   )
@@ -1372,58 +1324,109 @@
     )
   })
 
-  let detailSelection = $derived.by((): EvalDetailSelection | null => {
-    if (compareMode || !rawSingleSelection || !resolvedCaseDetail) return null
-    const hydratedRun = hydrateRunForCase(
-      rawSingleSelection.run,
-      resolvedCaseDetail
-    )
-    const hydratedCase = resolvedCaseDetail.casesByRunID.get(
-      rawSingleSelection.run.id
-    )
+  function hydrateDetailSelection(
+    rawSelection: EvalDetailSelection,
+    caseDetail: EvalCaseDetail
+  ): EvalDetailSelection | null {
+    const hydratedRun = hydrateRunForCase(rawSelection.run, caseDetail)
+    const hydratedCase = caseDetail.casesByRunID.get(rawSelection.run.id)
     if (!hydratedCase) return null
-    if (rawSingleSelection.kind === 'case') {
+    if (rawSelection.kind === 'case') {
       return {
         kind: 'case',
         run: hydratedRun,
         evalCase: hydratedCase,
-        caseIndex: rawSingleSelection.caseIndex,
+        caseIndex: rawSelection.caseIndex,
       }
     }
-    if (
-      rawSingleSelection.kind === 'repeat' ||
-      hydratedCase.results.length > 1
-    ) {
-      const targetResultID = rawSingleSelection.result.id
-      const resultIdx = hydratedCase.results.findIndex(
-        r => r.id === targetResultID
-      )
-      const fallbackIdx =
-        rawSingleSelection.kind === 'repeat'
-          ? rawSingleSelection.repeatIndex
-          : 0
-      const hydratedResult =
-        (resultIdx >= 0 ? hydratedCase.results[resultIdx] : undefined) ??
-        hydratedCase.results[fallbackIdx]
-      if (!hydratedResult) return null
+    const targetResultID = rawSelection.result.id
+    const resultIdx = hydratedCase.results.findIndex(
+      r => r.id === targetResultID
+    )
+    const fallbackIdx = rawSelection.repeatIndex ?? 0
+    const hydratedResult =
+      (resultIdx >= 0 ? hydratedCase.results[resultIdx] : undefined) ??
+      hydratedCase.results[fallbackIdx]
+    if (!hydratedResult) return null
+    const resolvedRepeatIndex =
+      hydratedResult.repeatIndex ?? (resultIdx >= 0 ? resultIdx : fallbackIdx)
+    if (rawSelection.kind === 'repeat') {
       return {
         kind: 'repeat',
         run: hydratedRun,
         evalCase: hydratedCase,
-        caseIndex: rawSingleSelection.caseIndex,
+        caseIndex: rawSelection.caseIndex,
         result: hydratedResult,
-        repeatIndex:
-          hydratedResult.repeatIndex ??
-          (resultIdx >= 0 ? resultIdx : fallbackIdx),
+        repeatIndex: resolvedRepeatIndex,
       }
     }
+    const targetStepID = rawSelection.step.id
+    const stepIdx = hydratedResult.steps.findIndex(s => s.id === targetStepID)
+    const fallbackStepIdx = rawSelection.stepIndex ?? 0
+    const hydratedStep =
+      (stepIdx >= 0 ? hydratedResult.steps[stepIdx] : undefined) ??
+      hydratedResult.steps[fallbackStepIdx] ??
+      rawSelection.step
+    const resolvedStepIndex =
+      stepIdx >= 0 ? stepIdx : (rawSelection.stepIndex ?? fallbackStepIdx)
     return {
-      kind: 'case',
+      kind: 'step',
       run: hydratedRun,
       evalCase: hydratedCase,
-      caseIndex: rawSingleSelection.caseIndex,
+      caseIndex: rawSelection.caseIndex,
+      result: hydratedResult,
+      repeatIndex: resolvedRepeatIndex,
+      step: hydratedStep,
+      stepIndex: resolvedStepIndex,
     }
+  }
+
+  let detailSelection = $derived.by((): EvalDetailSelection | null => {
+    if (compareMode || !rawSingleSelection || !resolvedCaseDetail) return null
+    return hydrateDetailSelection(rawSingleSelection, resolvedCaseDetail)
   })
+
+  let compareChildSelection = $derived.by((): EvalDetailSelection | null => {
+    if (
+      !compareMode ||
+      rawCompareSelection?.kind !== 'detail' ||
+      !resolvedCaseDetail
+    ) {
+      return null
+    }
+    return hydrateDetailSelection(
+      rawCompareSelection.selection,
+      resolvedCaseDetail
+    )
+  })
+
+  let activeStepSelection = $derived(
+    compareMode
+      ? compareChildSelection?.kind === 'step'
+        ? compareChildSelection
+        : null
+      : detailSelection?.kind === 'step'
+        ? detailSelection
+        : null
+  )
+
+  let rawStepSelection = $derived(
+    compareMode
+      ? rawCompareSelection?.kind === 'detail' &&
+        rawCompareSelection.selection.kind === 'step'
+        ? rawCompareSelection.selection
+        : null
+      : rawSingleSelection?.kind === 'step'
+        ? rawSingleSelection
+        : null
+  )
+
+  let currentStepTarget = $derived(activeStepSelection ?? rawStepSelection)
+  let activePayloadReadKey = $derived(
+    currentStepTarget
+      ? encodedPairKey(currentStepTarget.run.id, currentStepTarget.step.id)
+      : null
+  )
 
   let compareDetailState = $derived.by(
     (): {
@@ -2196,62 +2199,11 @@
       stepPayloadAccess.add(key)
       return Promise.resolve()
     }
+    const existing = stepPayloadReads.get(key)
+    if (existing?.pending) {
+      return existing.completion
+    }
     return forceRefreshStepDetail(runID, stepID)
-  }
-
-  function handleDisplayedStepChange(step: EvalUserSelectedStep | null) {
-    displayedBubbleStep = step
-    activePayloadReadKey = step ? encodedPairKey(step.runID, step.stepID) : null
-  }
-
-  function handleUserSelectStep(step: EvalUserSelectedStep) {
-    if (compareMode) {
-      const targetRowID = compareTreeRef?.syncStepSelectionRowID(step) ?? null
-      if (targetRowID && targetRowID !== selectedCompareRowID) {
-        suppressedCompareSyncKey = `${targetRowID}|${step.runID}|${step.caseID}|${step.resultID ?? ''}|${step.stepID}`
-        selectedCompareRowID = targetRowID
-      }
-      return
-    }
-    const targetRowID = runTreeRef?.syncStepSelectionRowID(step) ?? null
-    if (targetRowID && targetRowID !== selectedTreeRowID) {
-      suppressedSingleSyncKey = `${targetRowID}|${step.runID}|${step.caseID}|${step.resultID ?? ''}|${step.stepID}`
-      selectedTreeRowID = targetRowID
-    }
-  }
-
-  function handleActivateDetailTab(tab: EvalDetailTab) {
-    const req: EvalDetailTabRequest = { tab, nonce: ++workspaceDetailTabNonce }
-    if (compareMode) compareTabRequest = req
-    else singleTabRequest = req
-  }
-
-  function handleSelectStepRange(jump: EvalStepJumpRequest) {
-    filterSingleFocus = null
-    filterCompareFocus = null
-    activeStepJump = { ...jump, nonce: ++workspaceJumpNonce }
-    handleActivateDetailTab('steps')
-  }
-
-  function handleFilterFocus(target: EvalFocusedStep | null) {
-    if (!target) {
-      if (compareMode) filterCompareFocus = null
-      else filterSingleFocus = null
-      return
-    }
-    const next: EvalFocusedStep = {
-      ...target,
-      nonce: ++workspaceFocusNonce,
-    }
-    if (compareMode) filterCompareFocus = next
-    else filterSingleFocus = next
-    handleActivateDetailTab('steps')
-  }
-
-  function consumeStepJump(nonce: number) {
-    if (activeStepJump?.nonce === nonce) {
-      activeStepJump = null
-    }
   }
 
   function cancelStepHydrations() {
@@ -2479,11 +2431,11 @@
     if (
       activePayloadReadKey &&
       stepPayloadReads.get(activePayloadReadKey)?.error &&
-      displayedBubbleStep
+      currentStepTarget
     ) {
       void forceRefreshStepDetail(
-        displayedBubbleStep.runID,
-        displayedBubbleStep.stepID
+        currentStepTarget.run.id,
+        currentStepTarget.step.id
       )
     }
   }
@@ -2512,10 +2464,10 @@
     if (caseTarget !== null) {
       detailTasks.push(loadCaseDetail(caseTarget))
     }
-    const activeStep = untrack(() => displayedBubbleStep)
+    const activeStep = untrack(() => currentStepTarget)
     if (activeStep !== null) {
       detailTasks.push(
-        forceRefreshStepDetail(activeStep.runID, activeStep.stepID)
+        forceRefreshStepDetail(activeStep.run.id, activeStep.step.id)
       )
     }
     detailTasks.push(
@@ -2610,19 +2562,6 @@
         lastHandledRunID = runID
         cancelStepHydrations()
         stepPayloadReads.clear()
-        activeStepJump = null
-        singleFocusedStep = null
-        compareFocusedStep = null
-        filterSingleFocus = null
-        filterCompareFocus = null
-        singleTabRequest = null
-        compareTabRequest = null
-        singleStepErrorSelection = EMPTY_STEP_ERROR_SELECTION
-        compareStepErrorSelection = EMPTY_STEP_ERROR_SELECTION
-        suppressedSingleSyncKey = null
-        suppressedCompareSyncKey = null
-        displayedBubbleStep = null
-        activePayloadReadKey = null
       }
 
       if (runID !== null && urlTargets.length > 0) {
@@ -2721,133 +2660,6 @@
     })
   })
 
-  $effect.pre(() => {
-    const jump = activeStepJump
-    if (!jump) return
-    if (compareMode) {
-      if (!rawCompareSelection) return
-      const currentCaseID = caseIDFromCompareRowID(selectedCompareRowID)
-      if (!currentCaseID || currentCaseID !== jump.caseID) {
-        activeStepJump = null
-      }
-      return
-    }
-    if (!rawSingleSelection) return
-    if (
-      rawSingleSelection.run.id !== jump.runID ||
-      rawSingleSelection.evalCase.id !== jump.caseID
-    ) {
-      activeStepJump = null
-    }
-  })
-
-  $effect.pre(() => {
-    if (compareMode) {
-      suppressedSingleSyncKey = null
-      if (singleFocusedStep !== null) singleFocusedStep = null
-      return
-    }
-    const sel = rawSingleSelection
-    if (!sel || sel.kind !== 'step') {
-      suppressedSingleSyncKey = null
-      if (singleFocusedStep !== null) singleFocusedStep = null
-      return
-    }
-    const syncKey = `${selectedTreeRowID ?? ''}|${sel.run.id}|${sel.evalCase.id}|${sel.result.id}|${sel.step.id}`
-    if (syncKey === suppressedSingleSyncKey) {
-      suppressedSingleSyncKey = null
-      singleFocusedStep = null
-      return
-    }
-    suppressedSingleSyncKey = null
-    if (
-      singleFocusedStep &&
-      singleFocusedStep.runID === sel.run.id &&
-      singleFocusedStep.caseID === sel.evalCase.id &&
-      singleFocusedStep.resultID === sel.result.id &&
-      singleFocusedStep.stepID === sel.step.id
-    ) {
-      return
-    }
-    singleFocusedStep = {
-      nonce: ++workspaceFocusNonce,
-      runID: sel.run.id,
-      caseID: sel.evalCase.id,
-      resultID: sel.result.id,
-      stepID: sel.step.id,
-    }
-    filterSingleFocus = null
-  })
-
-  $effect.pre(() => {
-    const focus = filterSingleFocus
-    if (!focus) return
-    if (compareMode) {
-      filterSingleFocus = null
-      return
-    }
-    if (rawSingleSelection && rawSingleSelection.evalCase.id !== focus.caseID) {
-      filterSingleFocus = null
-    }
-  })
-
-  $effect.pre(() => {
-    if (!compareMode) {
-      suppressedCompareSyncKey = null
-      if (compareFocusedStep !== null) compareFocusedStep = null
-      return
-    }
-    const sel = rawCompareSelection
-    if (!sel || sel.kind !== 'detail' || sel.selection.kind !== 'step') {
-      suppressedCompareSyncKey = null
-      if (compareFocusedStep !== null) compareFocusedStep = null
-      return
-    }
-    const stepSel = sel.selection
-    const compareCaseID =
-      caseIDFromCompareRowID(selectedCompareRowID) ?? stepSel.evalCase.id
-    const syncKey = `${selectedCompareRowID ?? ''}|${stepSel.run.id}|${stepSel.evalCase.id}|${stepSel.result.id}|${stepSel.step.id}`
-    if (syncKey === suppressedCompareSyncKey) {
-      suppressedCompareSyncKey = null
-      compareFocusedStep = null
-      return
-    }
-    suppressedCompareSyncKey = null
-    if (
-      compareFocusedStep &&
-      compareFocusedStep.runID === stepSel.run.id &&
-      compareFocusedStep.caseID === stepSel.evalCase.id &&
-      compareFocusedStep.compareCaseID === compareCaseID &&
-      compareFocusedStep.resultID === stepSel.result.id &&
-      compareFocusedStep.stepID === stepSel.step.id
-    ) {
-      return
-    }
-    compareFocusedStep = {
-      nonce: ++workspaceFocusNonce,
-      runID: stepSel.run.id,
-      caseID: stepSel.evalCase.id,
-      compareCaseID,
-      resultID: stepSel.result.id,
-      stepID: stepSel.step.id,
-    }
-    filterCompareFocus = null
-  })
-
-  $effect.pre(() => {
-    const focus = filterCompareFocus
-    if (!focus) return
-    if (!compareMode) {
-      filterCompareFocus = null
-      return
-    }
-    const activeCaseID = caseIDFromCompareRowID(selectedCompareRowID)
-    const targetCaseID = focus.compareCaseID ?? focus.caseID
-    if (activeCaseID && activeCaseID !== targetCaseID) {
-      filterCompareFocus = null
-    }
-  })
-
   let activeTreeFacetRunIDs = $derived.by<readonly string[]>(() => {
     if (!displayedRun) return []
     if (!compareMode) return [displayedRun.id]
@@ -2914,91 +2726,6 @@
       activeTreeFacetPredicate
     )
   }
-
-  let effectiveSingleFocusedStep = $derived(
-    singleFocusedStep ?? filterSingleFocus
-  )
-  let effectiveCompareFocusedStep = $derived(
-    compareFocusedStep ?? filterCompareFocus
-  )
-
-  let activeDetailMatchedStepIDs = $derived.by<ReadonlySet<string> | null>(
-    () => {
-      const matches = activeTreeFacets?.matches ?? []
-      if (compareMode) {
-        if (!hasActiveStepErrorFilter(compareStepErrorSelection)) return null
-        if (compareDetailState?.resolution.kind === 'compare') {
-          const row = compareDetailState.resolution.row
-          const combined = new Set<string>()
-          for (const entry of row.entriesByRunID.values()) {
-            const results = entry.evalCase.results
-            for (let idx = 0; idx < results.length; idx++) {
-              const res = results[idx]!
-              const ordinal = (res.repeatIndex ?? idx) + 1
-              if (
-                selectedCompareRepeatOrdinal !== null &&
-                results.length > 1 &&
-                ordinal !== selectedCompareRepeatOrdinal
-              ) {
-                continue
-              }
-              const scopedIDs = collectMatchedStepIDs(
-                res.steps,
-                compareStepErrorSelection,
-                matches,
-                {
-                  runID: entry.runID,
-                  caseID: entry.evalCase.id,
-                  compareKey: row.compareKey,
-                  resultID: res.id,
-                }
-              )
-              if (scopedIDs) {
-                for (const id of scopedIDs) combined.add(id)
-              }
-            }
-          }
-          return combined
-        }
-        return null
-      }
-      if (
-        !hasActiveStepErrorFilter(singleStepErrorSelection) ||
-        !detailSelection
-      ) {
-        return null
-      }
-      if (detailSelection.kind === 'repeat') {
-        return collectMatchedStepIDs(
-          detailSelection.result.steps,
-          singleStepErrorSelection,
-          matches,
-          {
-            runID: detailSelection.run.id,
-            caseID: detailSelection.evalCase.id,
-            resultID: detailSelection.result.id,
-          }
-        )
-      }
-      const combined = new Set<string>()
-      for (const res of detailSelection.evalCase.results) {
-        const scopedIDs = collectMatchedStepIDs(
-          res.steps,
-          singleStepErrorSelection,
-          matches,
-          {
-            runID: detailSelection.run.id,
-            caseID: detailSelection.evalCase.id,
-            resultID: res.id,
-          }
-        )
-        if (scopedIDs) {
-          for (const id of scopedIDs) combined.add(id)
-        }
-      }
-      return combined
-    }
-  )
 
   $effect.pre(() => {
     const target = activeCaseTarget
@@ -3273,15 +3000,6 @@
   function exitCompareWithHistory(syncUrl: false | 'push' | 'replace') {
     cancelStepHydrations()
     stepPayloadReads.clear()
-    activeStepJump = null
-    compareFocusedStep = null
-    filterSingleFocus = null
-    filterCompareFocus = null
-    compareTabRequest = null
-    compareStepErrorSelection = EMPTY_STEP_ERROR_SELECTION
-    suppressedCompareSyncKey = null
-    displayedBubbleStep = null
-    activePayloadReadKey = null
     compareMode = false
     compareTargetIDs = []
     selectedCompareRowID = null
@@ -3328,19 +3046,6 @@
   ) {
     const cappedTargets = targetRunIDs.slice(0, MAX_COMPARE_RUNS - 1)
     actionError = null
-    activeStepJump = null
-    singleFocusedStep = null
-    compareFocusedStep = null
-    filterSingleFocus = null
-    filterCompareFocus = null
-    singleTabRequest = null
-    compareTabRequest = null
-    singleStepErrorSelection = EMPTY_STEP_ERROR_SELECTION
-    compareStepErrorSelection = EMPTY_STEP_ERROR_SELECTION
-    suppressedSingleSyncKey = null
-    suppressedCompareSyncKey = null
-    displayedBubbleStep = null
-    activePayloadReadKey = null
     selectedCompareRowID = null
     focusedCompareTargetRunID = null
     const nextTargetSet = new Set(cappedTargets)
@@ -3400,7 +3105,6 @@
   function openSingleRun(runID: string) {
     actionError = null
     if (!compareMode && runID === selectedRunID) return
-    activeStepJump = null
     navigateToRun(runID, 'push', null)
   }
 
@@ -3540,7 +3244,6 @@
   function selectRun(runID: string) {
     actionError = null
     if (runID !== selectedRunID) {
-      activeStepJump = null
       navigateToRun(runID, 'push')
     }
   }
@@ -3567,12 +3270,6 @@
       }
       displayedCase = null
       lastCaseRequestKey = ''
-      singleFocusedStep = null
-      compareFocusedStep = null
-      suppressedSingleSyncKey = null
-      suppressedCompareSyncKey = null
-      displayedBubbleStep = null
-      activePayloadReadKey = null
       caseDetailRead.clear()
       cancelStepHydrations()
       purgeHydratedRun(runID)
@@ -3605,22 +3302,10 @@
       selectedTreeRowID = null
       displayedCase = null
       lastCaseRequestKey = ''
-      singleFocusedStep = null
-      compareFocusedStep = null
-      filterSingleFocus = null
-      filterCompareFocus = null
-      singleTabRequest = null
-      compareTabRequest = null
-      singleStepErrorSelection = EMPTY_STEP_ERROR_SELECTION
-      compareStepErrorSelection = EMPTY_STEP_ERROR_SELECTION
       displayedTreeFacets = null
       displayedDatasetFacets = null
       lastTreeFacetReqKey = ''
       lastTreeFacetRunRef = null
-      suppressedSingleSyncKey = null
-      suppressedCompareSyncKey = null
-      displayedBubbleStep = null
-      activePayloadReadKey = null
       displayedOverview = null
       displayedOverviewScopeKey = ''
       lastOverviewRequestKey = ''
@@ -4628,7 +4313,6 @@
             </p>
           {:else if compareMode && effectiveRun}
             <EvalCompareTree
-              bind:this={compareTreeRef}
               baseRun={effectiveRun}
               baseDisplayName={effectiveRun
                 ? runDisplayNames.get(effectiveRun.id)
@@ -4654,18 +4338,11 @@
               onRemoveCompareRun={removeCompareRun}
               onRequestCaseSteps={requestCaseSteps}
               onExpandAllSteps={requestBatchCaseSteps}
-              onSelectStepRange={handleSelectStepRange}
-              onFilterFocus={handleFilterFocus}
-              onActivateDetailTab={handleActivateDetailTab}
-              onStepErrorSelectionChange={sel => {
-                compareStepErrorSelection = sel
-              }}
               onExitCompare={exitCompareMode}
             />
           {:else if effectiveRun}
             {@const activeRun = effectiveRun}
             <EvalRunTree
-              bind:this={runTreeRef}
               run={activeRun}
               displayName={runDisplayNames.get(activeRun.id)}
               runColor={resolvedRunColors.get(activeRun.id)}
@@ -4682,12 +4359,6 @@
                 requestBatchCaseSteps(
                   caseIDs.map(caseID => ({ runID, caseID }))
                 )}
-              onSelectStepRange={handleSelectStepRange}
-              onFilterFocus={handleFilterFocus}
-              onActivateDetailTab={handleActivateDetailTab}
-              onStepErrorSelectionChange={sel => {
-                singleStepErrorSelection = sel
-              }}
             />
           {:else if !listRead.pending && sortedRuns.length === 0}
             <div class="p-6 text-sm text-subtle">
@@ -4707,30 +4378,39 @@
 
   {#snippet detail()}
     {#if compareMode}
-      <EvalCompareDetails
-        model={compareDetailState?.model ?? compareModel}
-        row={compareDetailState?.resolution.kind === 'compare'
-          ? compareDetailState.resolution.row
-          : null}
-        activeTargetRunID={activeCompareTargetRunID}
-        selectedRepeatOrdinal={selectedCompareRepeatOrdinal}
-        bind:showRunBackdrops={showCompareBackdrops}
-        runColors={resolvedRunColors}
-        {runDisplayNames}
-        loading={detailPending}
-        error={detailError}
-        stepJumpRequest={activeStepJump}
-        focusedStep={effectiveCompareFocusedStep}
-        tabRequest={compareTabRequest}
-        matchedStepIDs={activeDetailMatchedStepIDs}
-        {hydratedStepPayloads}
-        annotations={annotationHandlers}
-        onRequestStepDetail={requestStepDetail}
-        onConsumeStepJump={consumeStepJump}
-        onUserSelectStep={handleUserSelectStep}
-        onDisplayedStepChange={handleDisplayedStepChange}
-        onRetry={retryDetail}
-      />
+      {#if rawCompareSelection?.kind === 'detail'}
+        {@const childRun =
+          compareChildSelection?.run ?? rawCompareSelection.selection.run}
+        <EvalDetails
+          selection={compareChildSelection}
+          run={childRun}
+          runColor={resolvedRunColors.get(childRun.id)}
+          runDisplayName={runDisplayNames.get(childRun.id)}
+          showRunQualifier={true}
+          regionLabel="Evaluation comparison details"
+          loading={detailPending}
+          error={detailError}
+          {hydratedStepPayloads}
+          annotations={annotationHandlers}
+          onRequestStepDetail={requestStepDetail}
+          onRetry={retryDetail}
+        />
+      {:else}
+        <EvalCompareDetails
+          model={compareDetailState?.model ?? compareModel}
+          row={compareDetailState?.resolution.kind === 'compare'
+            ? compareDetailState.resolution.row
+            : null}
+          activeTargetRunID={activeCompareTargetRunID}
+          bind:showRunBackdrops={showCompareBackdrops}
+          runColors={resolvedRunColors}
+          {runDisplayNames}
+          loading={detailPending}
+          error={detailError}
+          annotations={annotationHandlers}
+          onRetry={retryDetail}
+        />
+      {/if}
     {:else}
       <EvalDetails
         selection={detailSelection}
@@ -4747,16 +4427,9 @@
             : undefined}
         loading={detailPending}
         error={detailError}
-        stepJumpRequest={activeStepJump}
-        focusedStep={effectiveSingleFocusedStep}
-        tabRequest={singleTabRequest}
-        matchedStepIDs={activeDetailMatchedStepIDs}
         {hydratedStepPayloads}
         annotations={annotationHandlers}
         onRequestStepDetail={requestStepDetail}
-        onConsumeStepJump={consumeStepJump}
-        onUserSelectStep={handleUserSelectStep}
-        onDisplayedStepChange={handleDisplayedStepChange}
         onRetry={retryDetail}
       />
     {/if}
