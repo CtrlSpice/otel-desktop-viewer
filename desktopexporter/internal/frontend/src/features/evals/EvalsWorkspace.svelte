@@ -369,6 +369,7 @@
     buildParetoScatterData,
     defaultParetoXMetric,
     filterOverviewRunsByLegend,
+    formatOverviewSliceValueSummary,
     resolveBrushedCompareSelection,
     resolveLegendFamilyClick,
     resolveOverviewDatasetScope,
@@ -1130,6 +1131,28 @@
       colorMap: resolvedRunColors,
       theme: themeSignal.value,
     })
+  )
+
+  let reasoningValueSummary = $derived(
+    formatOverviewSliceValueSummary(
+      overviewLegendModel.reasoningLevels,
+      selectedReasoningLevels,
+      {
+        totalRunCount: overviewRuns.length,
+        levelCounts: overviewLegendModel.reasoningCounts,
+      }
+    )
+  )
+
+  let promptValueSummary = $derived(
+    formatOverviewSliceValueSummary(
+      overviewLegendModel.promptLevels,
+      selectedPromptVariants,
+      {
+        totalRunCount: overviewRuns.length,
+        levelCounts: overviewLegendModel.promptCounts,
+      }
+    )
   )
 
   $effect.pre(() => {
@@ -3729,7 +3752,11 @@
   {@const hasLegendControls =
     overviewLegendModel.reasoningLevels.length > 0 ||
     overviewLegendModel.promptLevels.length > 0}
-  <div class="eval-overview-legend" aria-label="Overview legend">
+  <div
+    class="eval-overview-legend"
+    class:eval-overview-legend--no-controls={!hasLegendControls}
+    aria-label="Overview legend"
+  >
     {#if overviewRead.error}
       <div
         class="eval-overview-legend__error flex items-center justify-between gap-2 text-xs text-error"
@@ -3746,42 +3773,6 @@
       </div>
     {/if}
 
-    {#if overviewLegendModel.families.length > 0}
-      <div
-        class="eval-overview-legend__families"
-        class:eval-overview-legend__families--two-col={overviewLegendModel
-          .families.length > 4}
-        role="group"
-        aria-label="Model families"
-      >
-        {#each overviewLegendModel.families as row (row.key)}
-          {@const isVisible = !hiddenLegendFamilies.has(row.key)}
-          <button
-            type="button"
-            class="eval-overview-legend__family"
-            class:eval-overview-legend__family--hidden={!isVisible}
-            aria-pressed={isVisible}
-            use:floatingTooltip={row.bestScoreText
-              ? `${row.label} · best ${row.bestScoreText}`
-              : row.label}
-            onclick={() => handleLegendFamilyClick(row.key)}
-          >
-            <span
-              class="eval-overview-legend__dot"
-              style:background-color={row.color}
-              aria-hidden="true"
-            ></span>
-            <span class="eval-overview-legend__name">
-              {row.label}
-            </span>
-            <span class="badge-count shrink-0 text-xs tabular-nums">
-              [{row.runCount}]
-            </span>
-          </button>
-        {/each}
-      </div>
-    {/if}
-
     {#if hasLegendControls}
       <div class="eval-overview-legend__controls">
         {#if overviewLegendModel.reasoningLevels.length > 0}
@@ -3789,8 +3780,8 @@
             label="Reasoning"
             anchor="inward"
             showHeader={false}
-            showCount={true}
             count={selectedReasoningLevels.size}
+            valueSummary={reasoningValueSummary}
             triggerClass="chart-axis-control__trigger"
             popoverClass="chart-axis-control__menu"
             footer={selectedReasoningLevels.size > 0
@@ -3836,8 +3827,8 @@
             label="Prompt"
             anchor="inward"
             showHeader={false}
-            showCount={true}
             count={selectedPromptVariants.size}
+            valueSummary={promptValueSummary}
             triggerClass="chart-axis-control__trigger"
             popoverClass="chart-axis-control__menu"
             footer={selectedPromptVariants.size > 0
@@ -3877,6 +3868,43 @@
             </div>
           </FilterPopover>
         {/if}
+      </div>
+    {/if}
+
+    {#if overviewLegendModel.families.length > 0}
+      <div
+        class="eval-overview-legend__families"
+        style:--family-rows={Math.min(3, overviewLegendModel.families.length)}
+        role="group"
+        aria-label="Model families"
+      >
+        {#each overviewLegendModel.families as row (row.key)}
+          {@const isVisible = !hiddenLegendFamilies.has(row.key)}
+          <button
+            type="button"
+            class="eval-overview-legend__family"
+            class:eval-overview-legend__family--hidden={!isVisible}
+            aria-pressed={isVisible}
+            use:floatingTooltip={row.bestScoreText
+              ? `${row.label} · best ${row.bestScoreText}`
+              : row.label}
+            onclick={() => handleLegendFamilyClick(row.key)}
+          >
+            <span
+              class="eval-overview-legend__dot"
+              style:background-color={row.color}
+              aria-hidden="true"
+            ></span>
+            <span class="eval-overview-legend__name">
+              {row.label}
+            </span>
+            <span
+              class="badge-count shrink-0 pl-1 text-right text-xs tabular-nums"
+            >
+              [{row.runCount}]
+            </span>
+          </button>
+        {/each}
       </div>
     {/if}
   </div>
@@ -4690,8 +4718,18 @@
   }
 
   .eval-overview-legend {
-    @apply flex min-w-0 flex-col items-start;
-    gap: 0.375rem;
+    @apply flex min-w-0 w-full flex-col items-start;
+    gap: 0.5rem;
+  }
+
+  .eval-overview-legend--no-controls {
+    padding-top: 2rem;
+  }
+
+  @media (max-width: 56rem) {
+    .eval-overview-legend--no-controls {
+      padding-top: 0;
+    }
   }
 
   .eval-overview-legend__error {
@@ -4720,21 +4758,28 @@
 
   .eval-overview-legend__families {
     display: grid;
-    grid-template-columns: max-content;
-    justify-items: start;
-    column-gap: 0.625rem;
-    row-gap: 0.125rem;
-    margin-left: -0.375rem;
-  }
-
-  .eval-overview-legend__families--two-col {
-    grid-template-columns: repeat(2, max-content);
+    grid-auto-flow: column;
+    grid-template-rows: repeat(var(--family-rows, 3), auto);
+    grid-auto-columns: max-content;
+    column-gap: 1.25rem;
+    row-gap: 0.1875rem;
+    margin-left: -0.5rem;
+    max-width: calc(100% + 0.5rem);
+    overflow-x: auto;
+    padding-block: 2px;
+    margin-block: -2px;
+    scrollbar-width: thin;
   }
 
   .eval-overview-legend__family {
-    @apply inline-flex min-w-0 shrink-0 cursor-pointer items-center gap-1.5 rounded-md border-0 bg-transparent font-sans text-xs font-normal;
+    @apply min-w-0 cursor-pointer rounded-full border-0 bg-transparent font-sans text-xs font-normal;
+    display: grid;
+    grid-template-columns: auto minmax(0, 1fr) auto;
+    align-items: center;
+    width: 100%;
+    column-gap: 0.375rem;
     color: var(--color-base-content);
-    padding: 0.1875rem 0.375rem;
+    padding: 0.1875rem 0.5rem;
     transition:
       background-color var(--motion-feedback-duration)
         var(--motion-settle-easing),

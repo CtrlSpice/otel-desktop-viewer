@@ -483,7 +483,7 @@
   }
 
   .eval-run-card__inline-action {
-    @apply inline-flex h-6 shrink-0 cursor-pointer items-center gap-1 rounded-md border-0 px-1 text-sm leading-none font-normal whitespace-nowrap;
+    @apply inline-flex h-6 shrink-0 cursor-pointer items-center gap-1 rounded-full border-0 px-2 text-sm leading-none font-normal whitespace-nowrap;
     background: transparent;
     color: var(--color-base-content);
     transition:

@@ -7791,25 +7791,43 @@ describe('EvalsWorkspace and EvalRunTree', () => {
       ).toBeNull()
     })
 
-    // Legend omits Variant and uses Model families on the left plus Reasoning and Prompt dropdowns.
+    // Legend omits Variant and uses Model families under Reasoning: All and Prompt: All dropdowns.
     expect(overviewRegion.textContent).not.toMatch(/\bVariant\b/)
     const reasoningBtn = within(overviewRegion).getByRole('button', {
-      name: /^Reasoning filter$/,
+      name: /^Reasoning:/,
     })
     const promptBtn = within(overviewRegion).getByRole('button', {
-      name: /^Prompt filter$/,
+      name: /^Prompt:/,
     })
     expect(reasoningBtn).toBeVisible()
     expect(promptBtn).toBeVisible()
+    expect(reasoningBtn).toHaveTextContent('Reasoning: All')
+    expect(promptBtn).toHaveTextContent('Prompt: All')
+    const controlsContainer = overviewRegion.querySelector(
+      '.eval-overview-legend__controls'
+    )!
+    const familiesGroup = within(overviewRegion).getByRole('group', {
+      name: 'Model families',
+    })
+    expect(
+      Boolean(
+        controlsContainer.compareDocumentPosition(familiesGroup) &
+        Node.DOCUMENT_POSITION_FOLLOWING
+      )
+    ).toBe(true)
+    expect(
+      overviewRegion.querySelector('.eval-overview-legend--no-controls')
+    ).toBeNull()
 
     // Open Reasoning dropdown and verify level options with counts.
     await fireEvent.click(reasoningBtn)
     const reasoningMenu = within(overviewRegion).getByRole('group', {
       name: 'Reasoning options',
     })
-    expect(
-      within(reasoningMenu).getByRole('button', { name: 'Reasoning low [2]' })
-    ).toBeVisible()
+    const reasoningLowOption = within(reasoningMenu).getByRole('button', {
+      name: 'Reasoning low [2]',
+    })
+    expect(reasoningLowOption).toBeVisible()
     const reasoningHighOption = within(reasoningMenu).getByRole('button', {
       name: 'Reasoning high [2]',
     })
@@ -7841,10 +7859,14 @@ describe('EvalsWorkspace and EvalRunTree', () => {
       gptDot.style.backgroundColor
     )
 
-    // Filtering by Reasoning = high narrows to 2 matching runs and updates Pareto frontier.
+    // Filtering by Reasoning = high updates trigger text to Reasoning: high and recomputes Pareto frontier; adding low shows Reasoning: low, high.
     await fireEvent.click(reasoningHighOption)
     expect(reasoningHighOption).toHaveAttribute('aria-pressed', 'true')
-    expect(reasoningBtn).toHaveTextContent('[1]')
+    expect(reasoningBtn).toHaveTextContent('Reasoning: high')
+    await fireEvent.click(reasoningLowOption)
+    expect(reasoningBtn).toHaveTextContent('Reasoning: All')
+    await fireEvent.click(reasoningLowOption)
+    expect(reasoningBtn).toHaveTextContent('Reasoning: high')
     expect(
       overviewRegion.querySelectorAll('.eval-pareto-dot__hit')
     ).toHaveLength(2)
@@ -7868,7 +7890,7 @@ describe('EvalsWorkspace and EvalRunTree', () => {
       within(promptMenu).getByRole('button', { name: 'Prompt guided [2]' })
     ).toBeVisible()
     await fireEvent.click(promptConciseOption)
-    expect(promptBtn).toHaveTextContent('[1]')
+    expect(promptBtn).toHaveTextContent('Prompt: concise')
     expect(
       within(overviewRegion).getByText(
         'No runs match the active legend filters.'
@@ -7881,12 +7903,14 @@ describe('EvalsWorkspace and EvalRunTree', () => {
     await fireEvent.click(
       within(promptMenu).getByRole('button', { name: 'Clear prompt filter' })
     )
+    expect(promptBtn).toHaveTextContent('Prompt: All')
     await fireEvent.click(reasoningBtn)
     await fireEvent.click(
       within(reasoningMenu).getByRole('button', {
         name: 'Clear reasoning filter',
       })
     )
+    expect(reasoningBtn).toHaveTextContent('Reasoning: All')
     expect(
       overviewRegion.querySelectorAll('.eval-pareto-dot__hit')
     ).toHaveLength(4)
@@ -7994,6 +8018,10 @@ describe('EvalsWorkspace and EvalRunTree', () => {
     expect(
       familiesGroup.querySelectorAll('.eval-overview-legend__family')
     ).toHaveLength(5)
+    expect(familiesGroup.style.getPropertyValue('--family-rows')).toBe('3')
+    expect(
+      overviewRegion.querySelector('.eval-overview-legend--no-controls')
+    ).not.toBeNull()
     expect(overviewRegion).not.toHaveTextContent('Model families')
     const claudeFamilyBtn = within(familiesGroup).getByRole('button', {
       name: /^Claude \[1\]$/,
@@ -8518,6 +8546,99 @@ describe('EvalsWorkspace and EvalRunTree', () => {
       expect(stepsTab.textContent).toContain('[2]')
       expect(within(details).getByText('metric hit on #2')).toBeVisible()
     })
+
+    view.unmount()
+  })
+
+  it('renders Reasoning: low, high on partial multi-level selection when medium also exists', async () => {
+    setTestUrl('/evals/run-low')
+    const [baseGpt5] = makeSummaryRuns()
+    const runs: EvalRunSummary[] = [
+      {
+        ...baseGpt5,
+        id: 'run-low',
+        name: 'claude-low',
+        model: 'claude-sonnet-4-6',
+        reasoningEffort: 'low',
+        cost: 0.1,
+        passPowK: 0.6,
+        passAt1: 0.6,
+      },
+      {
+        ...baseGpt5,
+        id: 'run-med',
+        name: 'gpt-medium',
+        model: 'gpt-5',
+        reasoningEffort: 'medium',
+        cost: 0.4,
+        passPowK: 0.8,
+        passAt1: 0.8,
+      },
+      {
+        ...baseGpt5,
+        id: 'run-high',
+        name: 'gemini-high',
+        model: 'gemini-2.5-pro',
+        reasoningEffort: 'high',
+        cost: 0.7,
+        passPowK: 0.9,
+        passAt1: 0.9,
+      },
+    ]
+    const detail = makeGpt5Detail()
+    listEvalRuns.mockResolvedValue(runs)
+    getEvalRun.mockResolvedValue(stripRunToView({ ...detail, ...runs[0]! }))
+    getEvalCase.mockImplementation(async (runIDs: string[], caseID: string) =>
+      buildCaseDetailFromRuns(
+        runs.map(r => ({ ...detail, ...r })),
+        runIDs,
+        caseID
+      )
+    )
+    getEvalDatasetOverview.mockResolvedValue({
+      summary: {
+        runCount: 3,
+        modelCount: 3,
+        distinctCaseCount: 2,
+        totalResultCount: 6,
+        partialRepeatRunCount: 0,
+        ungradedResultCount: 0,
+        errorResultCount: 0,
+        storedCostRunCount: 3,
+        computedCostRunCount: 0,
+        storedDurationRunCount: 3,
+        computedDurationRunCount: 0,
+        meanPassAt1: 0.767,
+        meanPassPowK: 0.767,
+        meanPassAtK: 0.767,
+        medianRunCost: 0.4,
+        costCurrency: 'USD',
+        medianRunDuration: 30_000_000_000n,
+      },
+      cases: [],
+    })
+
+    const view = renderWithContexts(EvalsWorkspace)
+    const overviewRegion = await screen.findByRole('region', {
+      name: 'Dataset overview',
+    })
+    const reasoningBtn = within(overviewRegion).getByRole('button', {
+      name: /^Reasoning:/,
+    })
+    expect(reasoningBtn).toHaveTextContent('Reasoning: All')
+
+    await fireEvent.click(reasoningBtn)
+    const reasoningMenu = within(overviewRegion).getByRole('group', {
+      name: 'Reasoning options',
+    })
+    await fireEvent.click(
+      within(reasoningMenu).getByRole('button', { name: 'Reasoning low [1]' })
+    )
+    expect(reasoningBtn).toHaveTextContent('Reasoning: low')
+    await fireEvent.click(
+      within(reasoningMenu).getByRole('button', { name: 'Reasoning high [1]' })
+    )
+    expect(reasoningBtn).toHaveTextContent('Reasoning: low, high')
 
     view.unmount()
   })

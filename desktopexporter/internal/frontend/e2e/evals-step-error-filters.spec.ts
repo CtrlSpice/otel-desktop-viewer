@@ -1176,6 +1176,30 @@ test('renders Evals Markdown output with Show more clamping, monospace tool CLI 
   await expect(
     headerSwitcher.getByRole('radio', { name: 'Read' })
   ).toHaveAttribute('aria-checked', 'true')
+  const headerControlGeom = await compareRegion.evaluate(region => {
+    const radios = [...region.querySelectorAll('.diff-mode-switcher__option')]
+    const tabs = [...region.querySelectorAll('.btn.header-tab')]
+    return {
+      radioMetrics: radios.map(el => {
+        const rect = el.getBoundingClientRect()
+        return {
+          width: Math.round(rect.width),
+          height: Math.round(rect.height),
+          radius: Number.parseFloat(getComputedStyle(el).borderTopLeftRadius),
+        }
+      }),
+      tabRadii: tabs.map(el =>
+        Number.parseFloat(getComputedStyle(el).borderTopLeftRadius)
+      ),
+    }
+  })
+  expect(headerControlGeom.radioMetrics).toHaveLength(3)
+  for (const metric of headerControlGeom.radioMetrics) {
+    expect(metric.width).toBe(32)
+    expect(metric.height).toBe(32)
+    expect(metric.radius).toBeGreaterThan(100)
+  }
+  expect(headerControlGeom.tabRadii).toEqual([8, 8])
   await expect(
     compareRegion.locator(
       '.stacked-output-card .markdown-text [role="heading"]'
@@ -1690,6 +1714,30 @@ test('pairs differing k=3 repeat extras metadata by repeat index under the Resul
   await expect(
     headerSwitcher.getByRole('radio', { name: 'Read' })
   ).toHaveAttribute('aria-checked', 'true')
+  const headerControlGeom = await compareRegion.evaluate(region => {
+    const radios = [...region.querySelectorAll('.diff-mode-switcher__option')]
+    const tabs = [...region.querySelectorAll('.btn.header-tab')]
+    return {
+      radioMetrics: radios.map(el => {
+        const rect = el.getBoundingClientRect()
+        return {
+          width: Math.round(rect.width),
+          height: Math.round(rect.height),
+          radius: Number.parseFloat(getComputedStyle(el).borderTopLeftRadius),
+        }
+      }),
+      tabRadii: tabs.map(el =>
+        Number.parseFloat(getComputedStyle(el).borderTopLeftRadius)
+      ),
+    }
+  })
+  expect(headerControlGeom.radioMetrics).toHaveLength(3)
+  for (const metric of headerControlGeom.radioMetrics) {
+    expect(metric.width).toBe(32)
+    expect(metric.height).toBe(32)
+    expect(metric.radius).toBeGreaterThan(100)
+  }
+  expect(headerControlGeom.tabRadii).toEqual([8, 8])
 
   // Switching Results header to Unified diff collapses 6 repeat JSON cards into 3 paired monospace diffs (#1, #2, #3) with no noisy header bar.
   await headerSwitcher.getByRole('radio', { name: 'Unified diff' }).click()

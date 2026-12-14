@@ -1984,6 +1984,36 @@ export function resolveLegendFamilyClick(
   return next
 }
 
+/** Summarizes selected slice levels (Reasoning or Prompt) for compact dropdown triggers. */
+export function formatOverviewSliceValueSummary(
+  availableLevels: readonly string[],
+  selectedLevels: ReadonlySet<string>,
+  options?: {
+    readonly totalRunCount?: number
+    readonly levelCounts?: ReadonlyMap<string, number>
+  }
+): string {
+  const ordered = availableLevels.filter(level => selectedLevels.has(level))
+  const [first, second] = ordered
+  if (first === undefined) return 'All'
+  const totalRunCount = options?.totalRunCount
+  const levelCounts = options?.levelCounts
+  if (
+    ordered.length === availableLevels.length &&
+    totalRunCount !== undefined &&
+    levelCounts !== undefined
+  ) {
+    const covered = availableLevels.reduce(
+      (sum, level) => sum + (levelCounts.get(level) ?? 0),
+      0
+    )
+    if (covered === totalRunCount) return 'All'
+  }
+  if (second === undefined) return first
+  if (ordered.length === 2) return `${first}, ${second}`
+  return `${first}, ${second} +${ordered.length - 2}`
+}
+
 /** Formats the compact run and case count line at the bottom of the legend. */
 export function formatOverviewLegendFooter(
   visibleRunCount: number,

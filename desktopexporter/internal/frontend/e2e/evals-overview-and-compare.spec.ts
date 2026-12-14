@@ -1172,6 +1172,32 @@ test('renders collapsible Pareto overview with log X-axis, 2D brush-to-compare, 
   ).toBeLessThanOrEqual(1)
   expect(baseTreeHeaderGeom.baseBg).toBe(baseTreeHeaderGeom.exitBg)
   await expect(compareHeader.getByLabel(/test cases/i)).toHaveCount(0)
+
+  // Verify roundness split: chart-header-control & PaintBucket icon button are rounded-full while PaneHeader & PrimaryNavigation tabs stay 8px (rounded-lg).
+  const roundnessGeom = await page.evaluate(() => {
+    const readRadius = (el: Element | null) =>
+      el ? Number.parseFloat(getComputedStyle(el).borderTopLeftRadius) : -1
+    const chartCtrl = document.querySelector(
+      '[aria-label="Evaluation comparison"] .btn.chart-header-control'
+    )
+    const paintBucketBtn = document.querySelector(
+      '[aria-label="Evaluation comparison details"] [aria-label="Hide run colour backdrops"]'
+    )
+    const detailTab = document.querySelector(
+      '[aria-label="Evaluation comparison details"] .btn.header-tab'
+    )
+    const navTab = document.querySelector('.primary-navigation .tab')
+    return {
+      chartCtrlRadius: readRadius(chartCtrl),
+      paintBucketRadius: readRadius(paintBucketBtn),
+      detailTabRadius: readRadius(detailTab),
+      navTabRadius: readRadius(navTab),
+    }
+  })
+  expect(roundnessGeom.chartCtrlRadius).toBeGreaterThan(100)
+  expect(roundnessGeom.paintBucketRadius).toBeGreaterThan(100)
+  expect(roundnessGeom.detailTabRadius).toBe(8)
+  expect(roundnessGeom.navTabRadius).toBe(8)
   await expect(page.locator('.page-layout__footer')).toHaveCount(0)
   await expect(
     detailRegionForBase.getByRole('group', { name: 'compared run navigation' })
@@ -3109,23 +3135,74 @@ test('assigns non-heatmap Madoromi gradient ink family colours and slices Overvi
     ]).size
   ).toBe(4)
 
-  // Slice by Reasoning = high via dropdown and toggle Claude OFF so scatter dots update live, then clear cleanly without any Reset link.
+  // Slice by Reasoning via dropdown (`Reasoning: All` -> `Reasoning: high` -> `Reasoning: low, high`) aligned above Model families with Pass^k (%).
   const reasoningTrigger = overview.getByRole('button', {
-    name: 'Reasoning filter',
-    exact: true,
+    name: /^Reasoning:/,
   })
   await expect(reasoningTrigger).toBeVisible()
+  await expect(reasoningTrigger).toHaveText('Reasoning: All')
+  const legendTopLayout = await overview.evaluate(() => {
+    const reasoningBtn = [
+      ...document.querySelectorAll('.eval-overview-legend__controls button'),
+    ]
+      .find(btn => btn.getAttribute('aria-label')?.startsWith('Reasoning:'))!
+      .getBoundingClientRect()
+    const yCtrl = document
+      .querySelector('.eval-pareto-chart__y-control')!
+      .getBoundingClientRect()
+    const families = document
+      .querySelector('.eval-overview-legend__families')!
+      .getBoundingClientRect()
+    const chips = [
+      ...document.querySelectorAll('.eval-overview-legend__family'),
+    ].map(btn => {
+      const rect = btn.getBoundingClientRect()
+      const countRect = btn
+        .querySelector('.badge-count')!
+        .getBoundingClientRect()
+      return {
+        left: Math.round(rect.left),
+        countRight: Math.round(countRect.right),
+      }
+    })
+    return {
+      reasoningTop: reasoningBtn.top,
+      yCtrlTop: yCtrl.top,
+      familiesTop: families.top,
+      reasoningBottom: reasoningBtn.bottom,
+      chips,
+    }
+  })
+  expect(
+    Math.abs(legendTopLayout.reasoningTop - legendTopLayout.yCtrlTop)
+  ).toBeLessThanOrEqual(2)
+  expect(legendTopLayout.familiesTop).toBeGreaterThanOrEqual(
+    legendTopLayout.reasoningBottom - 1
+  )
+  // 4 families fill 3 rows in column 1 + 1 row in column 2, with column 1 [count] badges vertically aligned.
+  expect(legendTopLayout.chips).toHaveLength(4)
+  const col1Chips = legendTopLayout.chips.slice(0, 3)
+  expect(new Set(col1Chips.map(chip => chip.countRight)).size).toBe(1)
+  expect(legendTopLayout.chips[3]!.left).toBeGreaterThan(
+    col1Chips[0]!.countRight
+  )
+
   await reasoningTrigger.click()
   const reasoningMenu = page.getByRole('group', { name: 'Reasoning options' })
-  await expect(
-    reasoningMenu.getByRole('button', { name: 'Reasoning low [2]' })
-  ).toBeVisible()
+  const reasoningLowOption = reasoningMenu.getByRole('button', {
+    name: 'Reasoning low [2]',
+  })
+  await expect(reasoningLowOption).toBeVisible()
   await reasoningMenu
     .getByRole('button', { name: 'Reasoning high [3]' })
     .click()
-  await expect(reasoningTrigger).toContainText('[1]')
+  await expect(reasoningTrigger).toHaveText('Reasoning: high')
   await expect(overview.locator('.eval-pareto-dot__hit')).toHaveCount(3)
   await expect(overview.getByRole('button', { name: 'Reset' })).toHaveCount(0)
+  await reasoningLowOption.click()
+  await expect(reasoningTrigger).toHaveText('Reasoning: All')
+  await reasoningLowOption.click()
+  await expect(reasoningTrigger).toHaveText('Reasoning: high')
   await reasoningTrigger.click()
 
   const claudeChip = overview.getByRole('button', { name: /^Claude \[2\]/ })
@@ -3141,9 +3218,11 @@ test('assigns non-heatmap Madoromi gradient ink family colours and slices Overvi
   await claudeChip.click()
   await expect(claudeChip).toHaveAttribute('aria-pressed', 'true')
   await reasoningTrigger.click()
+  await expect(reasoningTrigger).toHaveText('Reasoning: high')
   await reasoningMenu
     .getByRole('button', { name: 'Clear reasoning filter' })
     .click()
+  await expect(reasoningTrigger).toHaveText('Reasoning: All')
   await expect(overview.locator('.eval-pareto-dot__hit')).toHaveCount(5)
   await expect(overview.getByRole('button', { name: 'Reset' })).toHaveCount(0)
 

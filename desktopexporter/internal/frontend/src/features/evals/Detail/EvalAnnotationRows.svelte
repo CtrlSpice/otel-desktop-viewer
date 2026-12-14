@@ -519,7 +519,7 @@
   }
 
   .eval-tag-token__remove {
-    @apply inline-flex size-4 shrink-0 cursor-pointer items-center justify-center rounded-sm transition-opacity;
+    @apply inline-flex size-4 shrink-0 cursor-pointer items-center justify-center rounded-full transition-opacity;
     color: var(--color-subtle);
     opacity: 0.72;
   }

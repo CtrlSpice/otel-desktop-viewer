@@ -201,7 +201,7 @@
   }
 
   .detail-pair__toggle {
-    @apply shrink-0 cursor-pointer text-xs underline decoration-dotted underline-offset-2;
+    @apply shrink-0 cursor-pointer rounded-full text-xs underline decoration-dotted underline-offset-2;
     color: var(--color-subtle);
   }
 

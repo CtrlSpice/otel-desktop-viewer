@@ -212,6 +212,10 @@ svg {
   transition-timing-function: var(--motion-settle-easing);
 }
 
+.btn:where(:not(.header-tab, .join-item)) {
+  @apply rounded-full;
+}
+
 /* Daisy's active press offset also appears in components that apply btn. */
 .btn,
 .toolbar-filter-trigger,
@@ -242,7 +246,7 @@ svg {
 /* Header controls share neutral highlights and Primary active icons. */
 .btn.chart-header-control,
 .btn.header-tab {
-  @apply rounded-lg border-0 text-sm font-normal;
+  @apply border-0 text-sm font-normal;
   height: var(--header-control-height, var(--control-target-size));
   min-height: var(--header-control-height, var(--control-target-size));
   padding-inline: var(--header-control-padding, 0.5rem);
@@ -251,6 +255,11 @@ svg {
   background: transparent;
   color: var(--color-base-content);
   box-shadow: none;
+}
+
+.btn.chart-header-control {
+  @apply rounded-full;
+  min-width: var(--header-control-height, var(--control-target-size));
 }
 
 .header-controls {
@@ -279,7 +288,7 @@ svg {
 }
 
 .btn.header-tab {
-  @apply relative z-[1] gap-2 whitespace-nowrap;
+  @apply relative z-[1] gap-2 rounded-lg whitespace-nowrap;
   transition: none;
 }
 
@@ -412,6 +421,7 @@ svg {
 
 /* Page-size controls share pagination's quiet, unboxed treatment. */
 .select.page-size-select {
+  @apply rounded-full;
   width: auto;
   height: 2rem;
   min-height: 2rem;

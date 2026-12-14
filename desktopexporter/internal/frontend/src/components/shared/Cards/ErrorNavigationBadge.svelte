@@ -111,8 +111,13 @@
     color: var(--color-subtle);
   }
   .error-nav__button {
-    @apply inline-flex size-8 cursor-pointer items-center justify-center border-0 bg-transparent p-0;
+    @apply inline-flex size-8 cursor-pointer items-center justify-center rounded-full border-0 bg-transparent p-0;
     color: inherit;
+  }
+  @media (hover: hover) {
+    .error-nav__button:hover:not(:disabled) {
+      background-color: var(--item-hover-bg);
+    }
   }
   .error-nav__button:disabled {
     @apply cursor-default;

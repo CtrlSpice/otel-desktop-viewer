@@ -77,9 +77,9 @@
   }
 
   .shared-prompt__toggle {
-    @apply inline-flex items-center gap-1 rounded border-0 bg-transparent text-xs font-normal transition-colors;
-    margin-left: -0.375rem;
-    padding: 0.125rem 0.375rem;
+    @apply inline-flex items-center gap-1 rounded-full border-0 bg-transparent text-xs font-normal transition-colors;
+    margin-left: -0.5rem;
+    padding: 0.125rem 0.5rem;
     color: var(--color-subtle);
     cursor: pointer;
   }

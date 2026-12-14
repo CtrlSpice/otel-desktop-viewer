@@ -54,7 +54,7 @@
       <div class="tooltip tooltip-left" data-tip="Delete this {label}">
         <button
           type="button"
-          class="btn btn-ghost btn-sm btn-square text-error"
+          class="btn btn-ghost btn-sm btn-circle text-error"
           onclick={onDelete}
           aria-label="Delete this {label}"
         >

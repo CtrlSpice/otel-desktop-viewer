@@ -1919,7 +1919,7 @@
   }
 
   .eval-compare-tree__th-help-btn {
-    @apply inline-flex size-5 shrink-0 cursor-help items-center justify-center rounded transition-colors;
+    @apply inline-flex size-5 shrink-0 cursor-help items-center justify-center rounded-full transition-colors;
     color: var(--color-subtle);
   }
 

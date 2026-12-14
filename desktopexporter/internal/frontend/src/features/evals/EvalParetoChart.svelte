@@ -1130,16 +1130,19 @@
   @reference "../../app.css";
 
   .eval-pareto-chart {
-    @apply relative flex w-full flex-col gap-1 px-0 pt-0 pb-0;
+    @apply relative flex w-full flex-col gap-1 px-0;
+    padding-top: 0.375rem;
+    padding-bottom: 0.625rem;
   }
 
   .eval-pareto-chart__layout {
     @apply flex w-full items-start rounded-xl bg-base-100;
-    gap: 1.25rem;
+    gap: clamp(1.75rem, 3.2vw, 2.75rem);
   }
 
   .eval-pareto-chart__legend {
     @apply min-w-0 shrink-0;
+    max-width: min(32rem, 42vw);
   }
 
   .eval-pareto-chart__chart-col {
@@ -1185,7 +1188,7 @@
     min-height: 110px;
   }
 
-  @media (max-width: 48rem) {
+  @media (max-width: 56rem) {
     .eval-pareto-chart__layout {
       @apply flex-col items-stretch;
       gap: 0.5rem;
@@ -1194,6 +1197,7 @@
     .eval-pareto-chart__legend,
     .eval-pareto-chart__chart-col {
       width: 100%;
+      max-width: none;
       flex: none;
     }
 

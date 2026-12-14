@@ -29,6 +29,7 @@ import {
   formatOutcomeVerdict,
   formatOverviewAxisTick,
   formatOverviewLegendFooter,
+  formatOverviewSliceValueSummary,
   overviewCaseDisplayTitle,
   overviewCaseDot,
   resolveBrushedCompareSelection,
@@ -1418,5 +1419,41 @@ describe('eval-overview', () => {
     expect(formatOverviewLegendFooter(10, 10, 51)).toBe('10 runs · 51 cases')
     expect(formatOverviewLegendFooter(4, 10, 51)).toBe('4 / 10 runs · 51 cases')
     expect(formatOverviewLegendFooter(1, 1, 1)).toBe('1 run · 1 case')
+  })
+
+  it('formats compact Reasoning and Prompt slice summaries truthfully', () => {
+    const levels = ['low', 'medium', 'high', 'xhigh']
+    const counts = new Map([
+      ['low', 2],
+      ['medium', 4],
+      ['high', 3],
+      ['xhigh', 1],
+    ])
+    expect(formatOverviewSliceValueSummary(levels, new Set())).toBe('All')
+    expect(formatOverviewSliceValueSummary([], new Set(['high']))).toBe('All')
+    expect(formatOverviewSliceValueSummary(levels, new Set(['high']))).toBe(
+      'high'
+    )
+    expect(
+      formatOverviewSliceValueSummary(levels, new Set(['high', 'low']))
+    ).toBe('low, high')
+    expect(
+      formatOverviewSliceValueSummary(
+        levels,
+        new Set(['high', 'low', 'medium'])
+      )
+    ).toBe('low, medium +1')
+    expect(
+      formatOverviewSliceValueSummary(levels, new Set(levels), {
+        totalRunCount: 10,
+        levelCounts: counts,
+      })
+    ).toBe('All')
+    expect(
+      formatOverviewSliceValueSummary(levels, new Set(levels), {
+        totalRunCount: 12,
+        levelCounts: counts,
+      })
+    ).toBe('low, medium +2')
   })
 })

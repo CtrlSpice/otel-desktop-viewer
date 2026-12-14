@@ -82,14 +82,14 @@
     <button
       type="button"
       role="radio"
-      class="btn btn-xs header-tab diff-mode-switcher__option tooltip tooltip-bottom"
+      class="diff-mode-switcher__option tooltip tooltip-bottom"
       aria-label={opt.label}
       aria-checked={checked}
       tabindex={checked ? 0 : -1}
       data-tip={opt.tooltip}
       onclick={() => onchange(opt.id)}
     >
-      <span class="header-tab__icon shrink-0">
+      <span class="flex shrink-0">
         <HugeiconsIcon
           icon={opt.icon}
           size={15}
@@ -110,9 +110,18 @@
   }
 
   .diff-mode-switcher__option {
-    --header-control-padding: 0;
+    @apply inline-flex cursor-pointer items-center justify-center rounded-full border-0 bg-transparent p-0 transition-colors;
     width: var(--control-target-size);
     min-width: var(--control-target-size);
+    height: var(--control-target-size);
+    min-height: var(--control-target-size);
+    color: var(--color-base-content);
+    box-shadow: none;
+  }
+
+  .diff-mode-switcher__option[aria-checked='true'] {
+    background: var(--item-selected-bg);
+    color: var(--color-primary);
   }
 
   @media (hover: hover) {
