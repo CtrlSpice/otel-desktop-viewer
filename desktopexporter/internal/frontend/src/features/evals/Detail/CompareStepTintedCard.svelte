@@ -11,6 +11,7 @@
   import { HugeiconsIcon } from '@hugeicons/svelte'
   import { UnfoldLessIcon, UnfoldMoreIcon } from '@hugeicons/core-free-icons'
   import { floatingTooltip } from '../floating-tooltip'
+  import { compareCardSelect } from './eval-details'
 
   type Props = {
     runName: string
@@ -25,6 +26,7 @@
     tone?: 'error'
     markdown?: boolean
     preformatted?: boolean
+    onSelect?: () => void
   }
 
   let {
@@ -40,6 +42,7 @@
     tone,
     markdown = false,
     preformatted = false,
+    onSelect,
   }: Props = $props()
 
   let structuredText = $derived(
@@ -59,8 +62,11 @@
 
 <div
   class="compare-step-tinted-card"
+  data-is-base={isBase ? 'true' : 'false'}
   data-compare-side={side}
+  data-clickable={onSelect ? 'true' : undefined}
   style:--run-color={color}
+  use:compareCardSelect={onSelect}
 >
   <div class="compare-step-tinted-card__header">
     <div
@@ -166,6 +172,32 @@
     gap: 0.25rem;
     transition: background-color var(--motion-feedback-duration)
       var(--motion-settle-easing);
+  }
+
+  .compare-step-tinted-card[data-clickable='true'] {
+    cursor: pointer;
+  }
+
+  .compare-step-tinted-card[data-is-base='true'] {
+    --eval-run-tint-pct: 3.5%;
+  }
+
+  .compare-step-tinted-card[data-is-base='false'] {
+    --eval-run-tint-pct: 7.5%;
+  }
+
+  :global(html[data-color-scheme='light'])
+    .compare-step-tinted-card[data-clickable='true'] {
+    cursor: pointer;
+  }
+
+  .compare-step-tinted-card[data-is-base='true'] {
+    --eval-run-tint-pct: 3%;
+  }
+
+  :global(html[data-color-scheme='light'])
+    .compare-step-tinted-card[data-is-base='false'] {
+    --eval-run-tint-pct: 6.25%;
   }
 
   .compare-step-tinted-card:where(:hover, :focus-within) {

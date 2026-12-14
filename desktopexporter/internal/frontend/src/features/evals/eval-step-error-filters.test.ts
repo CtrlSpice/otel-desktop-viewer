@@ -6,6 +6,7 @@ import {
   collectMatchedStepIDs,
   collectMatchingCompareKeys,
   collectMatchingSingleRunCaseIDs,
+  collectUnhydratedStepErrorInfo,
   evalStepToolKey,
   formatErrorPatternFacetTitle,
   formatToolErrorFacetTitle,
@@ -526,5 +527,69 @@ describe('eval-step-error-filters', () => {
     ).toBe(
       "(step.name = 'tool_a') AND (step.kind = 'model') AND step.hasError = true AND step.errorPattern = 'rate limit'"
     )
+  })
+
+  it('collects scoped unhydrated error ordinals and active filter matches per row', () => {
+    const matches: EvalStepErrorMatch[] = [
+      testMatch({
+        runID: 'run-1',
+        caseID: 'case-a',
+        compareKey: 'cmp-a',
+        resultID: 'res-1',
+        stepKind: 'tool',
+        stepName: 'bash',
+        patternKey: 'pat-exit',
+        firstStepOrder: 3,
+      }),
+      testMatch({
+        runID: 'run-1',
+        caseID: 'case-a',
+        compareKey: 'cmp-a',
+        resultID: 'res-1',
+        stepKind: 'model',
+        stepName: 'model',
+        patternKey: 'pat-rate',
+        firstStepOrder: 1,
+      }),
+      testMatch({
+        runID: 'run-2',
+        caseID: 'case-a-r2',
+        compareKey: 'cmp-a',
+        resultID: 'res-2',
+        stepKind: 'tool',
+        stepName: 'bash',
+        patternKey: 'pat-exit',
+        firstStepOrder: 0,
+      }),
+    ]
+
+    const unscopedFilter = collectUnhydratedStepErrorInfo(
+      matches,
+      EMPTY_STEP_ERROR_SELECTION,
+      {
+        runID: 'run-1',
+        caseID: 'case-a',
+        compareKey: 'cmp-a',
+        resultID: 'res-1',
+      }
+    )
+    expect(unscopedFilter.errorOrders).toEqual([1, 3])
+    expect(unscopedFilter.matchedErrorOrders).toBeNull()
+
+    const activeFilter = collectUnhydratedStepErrorInfo(
+      matches,
+      {
+        selectedToolKeys: new Set([evalStepToolKey('tool', 'bash')]),
+        selectedPatternKeys: new Set(),
+      },
+      {
+        runID: 'run-1',
+        caseID: 'case-a',
+        compareKey: 'cmp-a',
+        resultID: 'res-1',
+      }
+    )
+    expect(activeFilter.errorOrders).toEqual([1, 3])
+    expect(activeFilter.matchedErrorOrders).toEqual(new Set([3]))
   })
 })

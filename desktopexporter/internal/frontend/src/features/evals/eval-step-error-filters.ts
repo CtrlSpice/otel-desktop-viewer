@@ -196,35 +196,80 @@ export function doesStepMatchErrorFilter(
   return true
 }
 
+export type EvalStepErrorScope = {
+  readonly runID?: string
+  readonly caseID?: string
+  readonly compareKey?: string
+  readonly resultID?: string | null
+}
+
+export type EvalUnhydratedStepErrorInfo = {
+  readonly errorOrders: readonly number[]
+  readonly matchedErrorOrders: ReadonlySet<number> | null
+}
+
+function matchesFacetScope(
+  match: EvalStepErrorMatch,
+  scope?: EvalStepErrorScope
+): boolean {
+  if (!scope) return true
+  if (scope.runID && match.runID !== scope.runID) return false
+  if (scope.resultID && match.resultID !== scope.resultID) return false
+  if (scope.caseID || scope.compareKey) {
+    const matchCompareKey = match.compareKey || match.caseID
+    const matchesCase = Boolean(scope.caseID && match.caseID === scope.caseID)
+    const matchesCompare = Boolean(
+      scope.compareKey && matchCompareKey === scope.compareKey
+    )
+    if (!matchesCase && !matchesCompare) return false
+  }
+  return true
+}
+
+export function collectUnhydratedStepErrorInfo(
+  matches: readonly EvalStepErrorMatch[],
+  selection: EvalStepErrorSelection,
+  scope?: EvalStepErrorScope
+): EvalUnhydratedStepErrorInfo {
+  const stepErrorActive = hasActiveStepErrorFilter(selection)
+  const errorOrderSet = new Set<number>()
+  const matchedOrderSet = stepErrorActive ? new Set<number>() : null
+  for (const match of matches) {
+    if (!matchesFacetScope(match, scope)) continue
+    if (Number.isFinite(match.firstStepOrder) && match.firstStepOrder >= 0) {
+      const order = Math.trunc(match.firstStepOrder)
+      errorOrderSet.add(order)
+      if (matchedOrderSet) {
+        const matchesTool =
+          selection.selectedToolKeys.size === 0 ||
+          selection.selectedToolKeys.has(
+            evalStepToolKey(match.stepKind, match.stepName)
+          )
+        const matchesPattern =
+          selection.selectedPatternKeys.size === 0 ||
+          selection.selectedPatternKeys.has(match.patternKey)
+        if (matchesTool && matchesPattern) {
+          matchedOrderSet.add(order)
+        }
+      }
+    }
+  }
+  return {
+    errorOrders: [...errorOrderSet].sort((left, right) => left - right),
+    matchedErrorOrders: matchedOrderSet,
+  }
+}
+
 export function collectMatchedStepIDs(
   steps: readonly EvalStep[],
   selection: EvalStepErrorSelection,
   matches: readonly EvalStepErrorMatch[] = [],
-  scope?: {
-    readonly runID?: string
-    readonly caseID?: string
-    readonly compareKey?: string
-    readonly resultID?: string | null
-  }
+  scope?: EvalStepErrorScope
 ): ReadonlySet<string> | null {
   if (!hasActiveStepErrorFilter(selection)) return null
   const activeMatches = filterStepErrorMatches(matches, selection)
   const filteredMatches = scope
-    ? activeMatches.filter(match => {
-        if (scope.runID && match.runID !== scope.runID) return false
-        if (scope.resultID && match.resultID !== scope.resultID) return false
-        if (scope.caseID || scope.compareKey) {
-          const matchCompareKey = match.compareKey || match.caseID
-          const matchesCase = Boolean(
-            scope.caseID && match.caseID === scope.caseID
-          )
-          const matchesCompare = Boolean(
-            scope.compareKey && matchCompareKey === scope.compareKey
-          )
-          if (!matchesCase && !matchesCompare) return false
-        }
-        return true
-      })
+    ? activeMatches.filter(match => matchesFacetScope(match, scope))
     : activeMatches
   const matchFirstStepIDs = new Set<string>()
   for (const match of filteredMatches) {

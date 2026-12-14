@@ -42,6 +42,7 @@
   import {
     collectMatchedStepIDs,
     collectMatchingSingleRunCaseIDs,
+    collectUnhydratedStepErrorInfo,
     evalStepToolKey,
     formatErrorPatternFacetTitle,
     formatToolErrorFacetTitle,
@@ -961,7 +962,7 @@
     const action = row.subtreeCollapsed ? 'Expand' : 'Collapse'
     const count = row.tree.childrenCount
     const childNoun =
-      row.kind === 'case' && row.qualifier.startsWith('×')
+      row.kind === 'case' && row.resultID === null
         ? count === 1
           ? 'repeat'
           : 'repeats'
@@ -1298,7 +1299,7 @@
   {:else}
     <ResizableTable
       columns={resizableColumns}
-      storageKey="eval-run-tree:widths:v11"
+      storageKey="eval-run-tree:widths:v12"
       caption={`${displayName} test cases`}
       pinnedCount={1}
       fillColumn="case"
@@ -1523,7 +1524,23 @@
                 <td class="table-cell text-right tabular-nums">
                   {#if row.stepsBar}
                     {@const bar = row.stepsBar}
-                    {@const barHasError = bar.steps.some(isEvalStepFailed)}
+                    {@const unhydratedErrors =
+                      bar.steps.length === 0
+                        ? collectUnhydratedStepErrorInfo(
+                            stepErrorFacets?.matches ?? [],
+                            stepErrorSelection,
+                            {
+                              runID: run.id,
+                              caseID: bar.caseID,
+                              resultID: bar.resultID,
+                            }
+                          )
+                        : null}
+                    {@const barHasError =
+                      bar.steps.length > 0
+                        ? bar.steps.some(isEvalStepFailed)
+                        : Boolean(bar.hasError) ||
+                          (unhydratedErrors?.errorOrders.length ?? 0) > 0}
                     <div class="eval-steps-cell">
                       <StepsBarcode
                         variant="left"
@@ -1542,6 +1559,10 @@
                               }
                             )
                           : null}
+                        unhydratedErrorOrders={unhydratedErrors?.errorOrders}
+                        matchedUnhydratedErrorOrders={unhydratedErrors?.matchedErrorOrders ??
+                          null}
+                        hasErrorFallback={Boolean(bar.hasError)}
                         runColor={effectiveRunColor}
                         groupLabel={`Steps for ${row.label}`}
                         onSelectSlot={slot => {

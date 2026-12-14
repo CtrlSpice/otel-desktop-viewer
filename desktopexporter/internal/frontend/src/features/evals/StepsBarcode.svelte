@@ -12,6 +12,9 @@
     runColor: string
     selectedIndex?: number | null
     matchedStepIDs?: ReadonlySet<string> | null
+    unhydratedErrorOrders?: readonly number[]
+    matchedUnhydratedErrorOrders?: ReadonlySet<number> | null
+    hasErrorFallback?: boolean
     groupLabel?: string
     onSelectSlot?: (slot: EvalBarcodeSlot) => void
   }
@@ -24,12 +27,20 @@
     runColor,
     selectedIndex = null,
     matchedStepIDs = null,
+    unhydratedErrorOrders = [],
+    matchedUnhydratedErrorOrders = null,
+    hasErrorFallback = false,
     groupLabel = 'Step timeline',
     onSelectSlot,
   }: Props = $props()
 
   let trackEl = $state<HTMLDivElement | null>(null)
+  let trackWidth = $state(0)
   let focusedSlotIndex = $state<number>(0)
+
+  let maxVisualSlots = $derived(
+    Math.max(6, Math.floor(((trackWidth > 0 ? trackWidth : 136) + 2) / 8))
+  )
 
   let barcode = $derived(
     buildBarcodeSlots(
@@ -38,7 +49,13 @@
       steps,
       variant,
       selectedIndex,
-      matchedStepIDs
+      matchedStepIDs,
+      {
+        maxVisualSlots: variant === 'left' ? maxVisualSlots : undefined,
+        unhydratedErrorOrders,
+        matchedErrorOrders: matchedUnhydratedErrorOrders,
+        hasErrorFallback,
+      }
     )
   )
 
@@ -78,6 +95,7 @@
 {#if barcode.slots.length > 0}
   <div
     bind:this={trackEl}
+    bind:clientWidth={trackWidth}
     class="seg-track"
     class:seg-track--left={variant === 'left'}
     class:seg-track--right={variant === 'right'}
@@ -91,9 +109,6 @@
         <button
           type="button"
           class="seg-pill seg-pill--left seg-pill--clickable"
-          class:seg-pill--model={!slot.hasError && slot.kind === 'model'}
-          class:seg-pill--tool={!slot.hasError && slot.kind === 'tool'}
-          class:seg-pill--unknown={!slot.hasError && slot.kind === 'unknown'}
           class:seg-pill--err={slot.hasError}
           class:seg-pill--err-muted={Boolean(slot.dimError)}
           tabindex={idx === activeTabSlotIndex ? 0 : -1}
@@ -162,7 +177,7 @@
     background: transparent;
     display: grid;
     grid-template-columns: repeat(var(--seg-cols, 1), minmax(0, 1fr));
-    gap: 1.5px;
+    gap: 2px;
     align-items: center;
     overflow: visible;
   }
@@ -188,11 +203,7 @@
     display: block;
     border: 0;
     padding: 0;
-    background: color-mix(
-      in oklab,
-      var(--run-color, var(--color-primary)) 82%,
-      var(--color-base-200)
-    );
+    background-color: var(--run-color, var(--color-primary));
   }
 
   .seg-pill--clickable::before {
@@ -206,34 +217,7 @@
     width: 100%;
     min-width: 0;
     height: 7px;
-    border-radius: 2px;
-  }
-
-  .seg-pill--model {
-    height: 10px;
-    background: color-mix(
-      in oklab,
-      var(--run-color, var(--color-primary)) 88%,
-      var(--color-base-200)
-    );
-  }
-
-  .seg-pill--tool {
-    height: 5px;
-    background: color-mix(
-      in oklab,
-      var(--run-color, var(--color-primary)) 68%,
-      var(--color-base-200)
-    );
-  }
-
-  .seg-pill--unknown {
-    height: 7px;
-    background: color-mix(
-      in oklab,
-      var(--run-color, var(--color-primary)) 78%,
-      var(--color-base-200)
-    );
+    border-radius: 9999px;
   }
 
   .seg-pill--right {
@@ -243,11 +227,7 @@
   }
 
   .seg-pill--err {
-    background: var(--color-error);
-  }
-
-  .seg-pill--left.seg-pill--err {
-    height: 10px;
+    background-color: var(--color-error);
   }
 
   .seg-pill--err-muted {

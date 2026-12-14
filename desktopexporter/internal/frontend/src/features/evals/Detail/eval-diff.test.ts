@@ -16,6 +16,7 @@ import {
   pairCompareMetadataRows,
   pairCompareOutputs,
   pairCompareStepItems,
+  parseAttemptOrdinal,
   tokenizeOutputText,
 } from './eval-diff'
 
@@ -430,6 +431,11 @@ describe('eval-diff', () => {
       ['#3', 'b-3', 't-3'],
     ])
 
+    expect(parseAttemptOrdinal('Trial 1')).toBe(1)
+    expect(parseAttemptOrdinal('trial 12')).toBe(12)
+    expect(parseAttemptOrdinal('#2')).toBe(2)
+    expect(parseAttemptOrdinal('Trial 0')).toBeNull()
+
     const singleBaseMultiTarget = pairCompareOutputs(
       [
         {
@@ -441,12 +447,12 @@ describe('eval-diff', () => {
       [
         {
           id: 't-1',
-          qualifier: '#1',
+          qualifier: 'Trial 1',
           value: { kind: 'string', value: 'target 1' },
         },
         {
           id: 't-2',
-          qualifier: '#2',
+          qualifier: 'Trial 2',
           value: { kind: 'string', value: 'target 2' },
         },
       ]
@@ -459,8 +465,8 @@ describe('eval-diff', () => {
         row.targetItem?.id ?? null,
       ])
     ).toEqual([
-      ['#1', 'b-single', 't-1'],
-      ['#2', null, 't-2'],
+      ['Trial 1', 'b-single', 't-1'],
+      ['Trial 2', null, 't-2'],
     ])
 
     const metaPairing = pairCompareMetadataRows({

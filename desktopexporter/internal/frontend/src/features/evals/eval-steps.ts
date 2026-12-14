@@ -284,7 +284,14 @@ export type EvalBarcodeLayout = {
   readonly slots: readonly EvalBarcodeSlot[]
 }
 
-const MAX_LEFT_TICKS = 36
+export type EvalBarcodeSlotOptions = {
+  readonly maxVisualSlots?: number
+  readonly unhydratedErrorOrders?: readonly number[]
+  readonly matchedErrorOrders?: ReadonlySet<number> | null
+  readonly hasErrorFallback?: boolean
+}
+
+export const DEFAULT_LEFT_BARCODE_SLOTS = 17
 
 function classifyBarcodeSlotKind(
   steps: readonly EvalStep[],
@@ -314,13 +321,18 @@ export function buildBarcodeSlots(
   steps: readonly EvalStep[],
   variant: 'left' | 'right',
   selectedIndex: number | null = null,
-  matchedStepIDs: ReadonlySet<string> | null = null
+  matchedStepIDs: ReadonlySet<string> | null = null,
+  options?: EvalBarcodeSlotOptions
 ): EvalBarcodeLayout {
   const actualSteps = Math.max(0, steps.length > 0 ? steps.length : stepCount)
   const effectiveMax = Math.max(1, maxSteps, actualSteps)
+  const maxVisualSlots = Math.max(
+    6,
+    Math.floor(options?.maxVisualSlots ?? DEFAULT_LEFT_BARCODE_SLOTS)
+  )
   const gridCols =
     variant === 'left'
-      ? Math.min(effectiveMax, MAX_LEFT_TICKS)
+      ? Math.min(effectiveMax, maxVisualSlots)
       : effectiveMax <= 60
         ? Math.max(40, effectiveMax)
         : 60
@@ -331,13 +343,13 @@ export function buildBarcodeSlots(
 
   const runBlocks =
     variant === 'left'
-      ? effectiveMax <= MAX_LEFT_TICKS
+      ? effectiveMax <= maxVisualSlots
         ? actualSteps
         : Math.max(
             1,
             Math.min(
               gridCols,
-              Math.round(MAX_LEFT_TICKS * (actualSteps / effectiveMax))
+              Math.round(maxVisualSlots * (actualSteps / effectiveMax))
             )
           )
       : effectiveMax <= 60
@@ -345,11 +357,30 @@ export function buildBarcodeSlots(
         : Math.max(1, Math.round(gridCols * (actualSteps / effectiveMax)))
 
   const errorIndices: number[] = []
-  for (let i = 0; i < steps.length; i++) {
-    if (isEvalStepFailed(steps[i]!)) {
-      errorIndices.push(i)
+  if (steps.length > 0) {
+    for (let i = 0; i < steps.length; i++) {
+      if (isEvalStepFailed(steps[i]!)) {
+        errorIndices.push(i)
+      }
+    }
+  } else {
+    const seenOrders = new Set<number>()
+    for (const rawOrder of options?.unhydratedErrorOrders ?? []) {
+      if (!Number.isFinite(rawOrder)) continue
+      const clamped = Math.max(
+        0,
+        Math.min(actualSteps - 1, Math.trunc(rawOrder))
+      )
+      seenOrders.add(clamped)
+    }
+    if (seenOrders.size === 0 && options?.hasErrorFallback) {
+      seenOrders.add(actualSteps - 1)
+    }
+    for (const order of [...seenOrders].sort((left, right) => left - right)) {
+      errorIndices.push(order)
     }
   }
+  const matchedErrorOrders = options?.matchedErrorOrders ?? null
 
   const slots: EvalBarcodeSlot[] = []
   for (let b = 0; b < runBlocks; b++) {
@@ -370,11 +401,14 @@ export function buildBarcodeSlots(
     const hasError = binErrs.length > 0
     const dimError =
       hasError &&
-      matchedStepIDs !== null &&
-      !binErrs.some(idx => {
-        const step = steps[idx]
-        return step ? matchedStepIDs.has(step.id) : false
-      })
+      (steps.length > 0
+        ? matchedStepIDs !== null &&
+          !binErrs.some(idx => {
+            const step = steps[idx]
+            return step ? matchedStepIDs.has(step.id) : false
+          })
+        : matchedErrorOrders !== null &&
+          !binErrs.some(idx => matchedErrorOrders.has(idx)))
     const sliceLen = endIndex - startIndex
     const targetIdx = hasError ? binErrs[0]! : startIndex
     const targetStep = steps[targetIdx]

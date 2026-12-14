@@ -109,7 +109,9 @@ function usesBrightRanking(scope: string, size: number): boolean {
     (scope === 'services' ||
       scope === 'span-names' ||
       scope === 'metric-series' ||
-      scope.startsWith('metric:'))
+      scope.startsWith('metric:') ||
+      scope === 'eval-families' ||
+      scope === 'eval-runs')
   )
 }
 

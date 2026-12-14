@@ -8,11 +8,10 @@ import type {
 import type { TreeConnectorMeta } from '@/components/shared/Tree/TreeGutter.svelte'
 import type { TableColumnOption } from '@/components/shared/Tables/TableColumnsPicker.svelte'
 import { tableValuePreview } from '@/components/shared/Tables/table-value-preview'
-import { getSeriesPalette, getTheme } from '@/themes'
-import { GRAPH_SWATCHES } from '@/themes/graph-inks'
-import graphPalette from '@/themes/graph-palette.json' with { type: 'json' }
+import { getSeriesPalette } from '@/themes'
 import { AUTOMATIC_COLOR_SLOTS } from '@/themes/service-ink-slots'
-import { colorIdentityHash } from '@/utils/colours/color-slots'
+import { identityColorSlot } from '@/utils/colours/color-slots'
+import { graphColorOverrides } from '@/state/graph-color-overrides.svelte'
 import { formatDuration } from '@/utils/time'
 import {
   EVAL_METRIC_HELP,
@@ -83,150 +82,9 @@ import {
 
 export const EVAL_COLOR_SCOPE = 'evals'
 
-const MIN_CONTRAST_RATIO = 2.95
-const MIN_HUE_SEPARATION = 55
-
-const HEATMAP_ANCHOR_INKS = new Set<string>(
-  graphPalette.heatmap.anchors.map(anchor => anchor.ink)
-)
-
-function collectRegularEvalSlots(
-  theme: string = '',
-  seedHues: readonly number[] = [],
-  seedInks: ReadonlySet<string> = new Set()
-): string[] {
-  const palette = getSeriesPalette(theme)
-  const canvas = getTheme(theme).colors.canvas
-  const chosen: string[] = []
-  const usedHex = new Set<string>()
-  const usedSlots = new Set<number>()
-  const usedInks = new Set(seedInks)
-  const usedHues = [...seedHues]
-
-  const trySlot = (slot: number, requireHueSep: boolean) => {
-    if (usedSlots.has(slot)) return
-    const swatch = GRAPH_SWATCHES[slot]
-    const color = palette[slot]
-    if (!swatch || !color) return
-    if (HEATMAP_ANCHOR_INKS.has(swatch.ink)) return
-    if (usedInks.has(swatch.ink)) return
-    const hexKey = color.toLowerCase()
-    if (usedHex.has(hexKey)) return
-    if (isReservedOutcomeHue(color)) return
-    if (contrastRatio(color, canvas) < MIN_CONTRAST_RATIO) return
-    const hue = hexHue(color)
-    if (
-      requireHueSep &&
-      hue !== null &&
-      usedHues.some(prev => hueDistance(prev, hue) < MIN_HUE_SEPARATION)
-    ) {
-      return
-    }
-    usedSlots.add(slot)
-    usedHex.add(hexKey)
-    usedInks.add(swatch.ink)
-    if (hue !== null) usedHues.push(hue)
-    chosen.push(color)
-  }
-
-  for (const slot of AUTOMATIC_COLOR_SLOTS) {
-    trySlot(slot, true)
-  }
-  for (const slot of AUTOMATIC_COLOR_SLOTS) {
-    trySlot(slot, false)
-  }
-  for (let slot = 0; slot < GRAPH_SWATCHES.length; slot++) {
-    trySlot(slot, false)
-  }
-
-  return chosen
-}
-
 export function nonErrorRunPalette(theme: string = ''): readonly string[] {
-  return collectRegularEvalSlots(theme)
-}
-
-const RESERVED_OUTCOME_HEX = new Set([
-  '#ed7d93',
-  '#9b334e',
-  '#bcd943',
-  '#7bc6c4',
-])
-
-function isReservedOutcomeHue(hex: string): boolean {
-  if (RESERVED_OUTCOME_HEX.has(hex.toLowerCase())) return true
-  const hue = hexHue(hex)
-  return hue !== null && (hue >= 295 || hue <= 25 || (hue >= 70 && hue <= 185))
-}
-
-function hexRgb(hex: string): [number, number, number] | null {
-  if (!hex.startsWith('#') || hex.length !== 7) return null
-  const r = Number.parseInt(hex.slice(1, 3), 16)
-  const g = Number.parseInt(hex.slice(3, 5), 16)
-  const b = Number.parseInt(hex.slice(5, 7), 16)
-  if (Number.isNaN(r) || Number.isNaN(g) || Number.isNaN(b)) return null
-  return [r, g, b]
-}
-
-function relativeLuminance(hex: string): number {
-  const rgb = hexRgb(hex)
-  if (!rgb) return 0
-  const [r, g, b] = rgb.map(channel => {
-    const v = channel / 255
-    return v <= 0.04045 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4
-  })
-  return 0.2126 * r + 0.7152 * g + 0.0722 * b
-}
-
-function contrastRatio(hexA: string, hexB: string): number {
-  const lA = relativeLuminance(hexA)
-  const lB = relativeLuminance(hexB)
-  return (Math.max(lA, lB) + 0.05) / (Math.min(lA, lB) + 0.05)
-}
-
-function hexHue(hex: string): number | null {
-  const rgb = hexRgb(hex)
-  if (!rgb) return null
-  const r = rgb[0] / 255
-  const g = rgb[1] / 255
-  const b = rgb[2] / 255
-  const max = Math.max(r, g, b)
-  const min = Math.min(r, g, b)
-  const delta = max - min
-  if (delta === 0) return null
-  const raw =
-    max === r
-      ? ((g - b) / delta) % 6
-      : max === g
-        ? (b - r) / delta + 2
-        : (r - g) / delta + 4
-  return (raw * 60 + 360) % 360
-}
-
-function hueDistance(a: number, b: number): number {
-  const diff = Math.abs(a - b) % 360
-  return diff > 180 ? 360 - diff : diff
-}
-
-function contrastingEvalSlots(
-  theme: string = '',
-  seedHues: readonly number[] = [],
-  seedInks: ReadonlySet<string> = new Set()
-): string[] {
-  const primary = collectRegularEvalSlots(theme, seedHues, seedInks)
-  if (primary.length > 0) return primary
-
   const palette = getSeriesPalette(theme)
-  const fallback: string[] = []
-  for (const slot of AUTOMATIC_COLOR_SLOTS) {
-    const swatch = GRAPH_SWATCHES[slot]
-    const color = palette[slot]
-    if (!swatch || !color) continue
-    if (HEATMAP_ANCHOR_INKS.has(swatch.ink)) continue
-    if (isReservedOutcomeHue(color)) continue
-    fallback.push(color)
-  }
-  return fallback
+  return AUTOMATIC_COLOR_SLOTS.map(slot => palette[slot]!)
 }
 
 const KNOWN_MODEL_FAMILIES: readonly {
@@ -424,30 +282,75 @@ export function evalRunColorIdentity(
   return family !== null ? `family:${family.toLowerCase()}` : runID
 }
 
+export function evalFamilyColor(family: string, theme: string = ''): string {
+  const slot = identityColorSlot(
+    `family:${family.toLowerCase()}`,
+    'eval-families'
+  )
+  return getSeriesPalette(theme)[slot]!
+}
+
+export function evalRunIdentityColor(
+  runID: string,
+  runName: string | null | undefined,
+  theme: string = ''
+): string {
+  const override = graphColorOverrides.get(EVAL_COLOR_SCOPE, runID)?.color
+  if (override) return override
+  const trimmed = runName?.trim() ?? ''
+  const key = trimmed || runID
+  const slot = identityColorSlot(key, 'eval-runs')
+  return getSeriesPalette(theme)[slot]!
+}
+
 export function defaultEvalRunColor(
   runID: string,
   theme: string = '',
   model?: string | null
 ): string {
-  const identity = evalRunColorIdentity(runID, model)
-  const pool = contrastingEvalSlots(theme, [], new Set())
-  const fallback = nonErrorRunPalette(theme)
-  const choices = pool.length > 0 ? pool : fallback
-  return choices[colorIdentityHash(identity) % choices.length]!
+  const family = resolveEvalModelFamily(model)
+  return family !== null
+    ? evalFamilyColor(family, theme)
+    : evalRunIdentityColor(runID, null, theme)
 }
 
 export function assignEvalRunColors(
   runIDs: readonly string[],
   theme: string = '',
   overrides?: ReadonlyMap<string, string>,
-  modelsByRunID?: ReadonlyMap<string, string | null>
+  modelsByRunID?: ReadonlyMap<string, string | null>,
+  namesByRunID?: ReadonlyMap<string, string | null>
 ): Map<string, string> {
+  const nameCounts = new Map<string, number>()
+
+  if (namesByRunID) {
+    for (const runID of runIDs) {
+      const trimmed = namesByRunID.get(runID)?.trim() ?? ''
+      if (trimmed) {
+        nameCounts.set(trimmed, (nameCounts.get(trimmed) ?? 0) + 1)
+      }
+    }
+  }
+
   const colors = new Map<string, string>()
+
   for (const runID of runIDs) {
     const custom = overrides?.get(runID)
-    const model = modelsByRunID?.get(runID)
-    colors.set(runID, custom ?? defaultEvalRunColor(runID, theme, model))
+    if (custom) {
+      colors.set(runID, custom)
+      continue
+    }
+    const family = resolveEvalModelFamily(modelsByRunID?.get(runID))
+    if (family !== null) {
+      colors.set(runID, evalFamilyColor(family, theme))
+      continue
+    }
+    const trimmed = namesByRunID?.get(runID)?.trim() ?? ''
+    const resolvedName =
+      trimmed && nameCounts.get(trimmed) === 1 ? trimmed : null
+    colors.set(runID, evalRunIdentityColor(runID, resolvedName, theme))
   }
+
   return colors
 }
 
@@ -591,6 +494,7 @@ export type EvalCompareStepsBar = {
   readonly evalCaseID: string
   readonly resultID: string | null
   readonly runID: string
+  readonly hasError?: boolean
 }
 
 export type EvalCompareOutcomeCategory =
@@ -653,7 +557,11 @@ export type EvalCompareFooterTotals = {
 }
 
 export type EvalCompareSelectionResolution =
-  | { readonly kind: 'compare'; readonly row: EvalCompareRow }
+  | {
+      readonly kind: 'compare'
+      readonly row: EvalCompareRow
+      readonly repeatOrdinal?: number | null
+    }
   | { readonly kind: 'detail'; readonly selection: EvalDetailSelection }
 
 const EMPTY_COMPARE_GRADER_CELL: EvalCompareCaseGraderCell = {
@@ -835,7 +743,7 @@ function extractGraderExplanation(
     const text = res.grades
       .find(g => g.name === graderName)
       ?.explanation?.trim()
-    if (text) lines.push(`#${(res.repeatIndex ?? idx) + 1}: ${text}`)
+    if (text) lines.push(`Trial ${(res.repeatIndex ?? idx) + 1}: ${text}`)
   }
   return lines.length > 0 ? lines.join('\n') : null
 }
@@ -868,7 +776,7 @@ function collectCaseOutputs(tc: EvalCase): EvalCompareOutputItem[] {
     if (isPresentAttributeValue(res.output)) {
       out.push({
         id: res.id,
-        qualifier: `#${(res.repeatIndex ?? idx) + 1}`,
+        qualifier: `Trial ${(res.repeatIndex ?? idx) + 1}`,
         value: res.output,
       })
     }
@@ -883,7 +791,7 @@ function collectCaseErrors(tc: EvalCase): string[] {
     const res = tc.results[idx]
     const msg = res.errorMessage?.trim()
     if (msg) {
-      out.push(single ? msg : `#${(res.repeatIndex ?? idx) + 1}: ${msg}`)
+      out.push(single ? msg : `Trial ${(res.repeatIndex ?? idx) + 1}: ${msg}`)
     }
   }
   return out
@@ -895,7 +803,9 @@ function collectCaseSteps(tc: EvalCase) {
   const hasRepeats = tc.results.length > 1
   for (let rIdx = 0; rIdx < tc.results.length; rIdx++) {
     const res = tc.results[rIdx]
-    const repeatLabel = hasRepeats ? `#${(res.repeatIndex ?? rIdx) + 1}` : null
+    const repeatLabel = hasRepeats
+      ? `Trial ${(res.repeatIndex ?? rIdx) + 1}`
+      : null
     for (const st of res.steps) {
       const rawKind = st.kind?.trim() ?? ''
       const rawName = st.name?.trim() ?? ''
@@ -930,7 +840,7 @@ function collectCaseTraceRefs(
     if (!ref) continue
     out.push({
       resultID: res.id,
-      qualifier: hasRepeats ? `#${(res.repeatIndex ?? idx) + 1}` : null,
+      qualifier: hasRepeats ? `Trial ${(res.repeatIndex ?? idx) + 1}` : null,
       traceId: ref.traceId,
       spanId: ref.spanId,
     })
@@ -2139,8 +2049,8 @@ export function buildEvalCompareColumnCatalog(
     pickerLabel: 'Steps',
     group: 'run fields',
     numeric: true,
-    minWidth: 112,
-    defaultWidth: 144,
+    minWidth: 148,
+    defaultWidth: 196,
     count: stepsCount,
   }
 
@@ -2971,6 +2881,12 @@ export function buildEvalCompareTreeRows(
                 evalCaseID: entry.evalCase.id,
                 resultID: singleResultID,
                 runID: run.id,
+                hasError:
+                  results.length === 1
+                    ? results[0]!.hasToolError || results[0]!.hasError
+                    : entry.hasToolError ||
+                      entry.evalCase.hasError ||
+                      results.some(res => res.hasToolError || res.hasError),
               }
             : null,
         traceRef:
@@ -3083,7 +2999,7 @@ export function buildEvalCompareTreeRows(
             qualifier: '',
             qualifierTone: 'default',
             depth: 2,
-            label: `#${repOrdinal}`,
+            label: `Trial ${repOrdinal}`,
             modelLabel: null,
             isBase: false,
             stepKind: null,
@@ -3107,6 +3023,7 @@ export function buildEvalCompareTreeRows(
                     evalCaseID: entry.evalCase.id,
                     resultID: res.id,
                     runID: run.id,
+                    hasError: res.hasToolError || res.hasError,
                   }
                 : null,
             traceRef: atomicTraceRef(res),
@@ -3681,6 +3598,13 @@ export function resolveCompareSelection(
   if (!result) return null
 
   if (parsed.kind === 'repeat') {
+    if (row) {
+      return {
+        kind: 'compare',
+        row,
+        repeatOrdinal: (result.repeatIndex ?? resultIdx) + 1,
+      }
+    }
     return {
       kind: 'detail',
       selection: {

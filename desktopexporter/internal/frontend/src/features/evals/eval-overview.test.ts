@@ -43,7 +43,7 @@ import {
   summarizeFilteredOverviewRuns,
   validateCompareLaunchFromOverview,
 } from './eval-overview'
-import { defaultEvalRunColor } from './eval-compare'
+import { defaultEvalRunColor, evalFamilyColor } from './eval-compare'
 
 function makeRun(overrides: Partial<EvalRunSummary> = {}): EvalRunSummary {
   return {
@@ -1260,7 +1260,7 @@ describe('eval-overview', () => {
       {
         key: 'family:__other__',
         label: UNKNOWN_MODEL_FAMILY_LABEL,
-        color: defaultEvalRunColor('r-untyped', 'madoromi-aki-yoru', null),
+        color: evalFamilyColor(UNKNOWN_MODEL_FAMILY_LABEL, 'madoromi-aki-yoru'),
         runCount: 1,
         totalRunCount: 1,
         disabled: false,
@@ -1310,7 +1310,7 @@ describe('eval-overview', () => {
       {
         key: 'family:__other__',
         label: UNKNOWN_MODEL_FAMILY_LABEL,
-        color: defaultEvalRunColor('r-untyped', 'madoromi-aki-yoru', null),
+        color: evalFamilyColor(UNKNOWN_MODEL_FAMILY_LABEL, 'madoromi-aki-yoru'),
         runCount: 0,
         totalRunCount: 1,
         disabled: true,

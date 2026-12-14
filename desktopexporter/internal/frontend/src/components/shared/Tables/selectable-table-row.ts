@@ -2,6 +2,7 @@ import type { Action } from 'svelte/action'
 
 type Selection = {
   selected: boolean
+  ariaSelected?: boolean
   onSelect: () => void
   arrowMove?: boolean
 }
@@ -15,7 +16,10 @@ export const selectableTableRow: Action<HTMLTableRowElement, Selection> = (
   const originalSelected = row.getAttribute('aria-selected')
   function sync() {
     row.tabIndex = selection.selected ? 0 : -1
-    row.setAttribute('aria-selected', String(selection.selected))
+    row.setAttribute(
+      'aria-selected',
+      String(selection.ariaSelected ?? selection.selected)
+    )
   }
   function click(event: MouseEvent) {
     if (

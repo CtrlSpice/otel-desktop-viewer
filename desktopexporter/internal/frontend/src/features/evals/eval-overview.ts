@@ -18,7 +18,11 @@ import {
   type EvalSemanticDot,
   type EvalSortDirection,
 } from './eval-format'
-import { defaultEvalRunColor, resolveEvalModelFamily } from './eval-compare'
+import {
+  defaultEvalRunColor,
+  evalFamilyColor,
+  resolveEvalModelFamily,
+} from './eval-compare'
 
 export type EvalOverviewYMetric = EvalMetricKey
 export type EvalOverviewXMetric = 'cost' | 'tokens' | 'duration'
@@ -1854,10 +1858,9 @@ export function buildOverviewLegendModel(options: {
   })[]
   readonly yMetric: EvalOverviewYMetric
   readonly sliceFilter?: EvalOverviewSliceFilter
-  readonly colorMap?: ReadonlyMap<string, string>
   readonly theme?: string
 }): EvalOverviewLegendModel {
-  const { runs, yMetric, sliceFilter, colorMap, theme = '' } = options
+  const { runs, yMetric, sliceFilter, theme = '' } = options
   const sliceActive = Boolean(
     (sliceFilter?.reasoningLevels?.size ?? 0) > 0 ||
     (sliceFilter?.promptVariants?.size ?? 0) > 0
@@ -1867,8 +1870,6 @@ export function buildOverviewLegendModel(options: {
     {
       readonly key: string
       readonly label: string
-      readonly runIDs: string[]
-      readonly firstModel: string | null
       totalRunCount: number
       matchingRunCount: number
       overallBestScore: number | null
@@ -1885,8 +1886,6 @@ export function buildOverviewLegendModel(options: {
       bucket = {
         key,
         label,
-        runIDs: [],
-        firstModel: run.model,
         totalRunCount: 0,
         matchingRunCount: 0,
         overallBestScore: null,
@@ -1894,7 +1893,6 @@ export function buildOverviewLegendModel(options: {
       }
       familyBuckets.set(key, bucket)
     }
-    bucket.runIDs.push(run.id)
     bucket.totalRunCount += 1
 
     const score = run.hasPassRule ? runYMetricValue(run, yMetric) : null
@@ -1928,16 +1926,7 @@ export function buildOverviewLegendModel(options: {
 
   const families: EvalOverviewFamilyLegendRow[] = []
   for (const bucket of familyBuckets.values()) {
-    const resolvedForBucket = new Set<string>()
-    for (const id of bucket.runIDs) {
-      const custom = colorMap?.get(id)
-      if (custom) resolvedForBucket.add(custom)
-    }
-    const firstRunID = bucket.runIDs[0]!
-    const color =
-      resolvedForBucket.size === 1
-        ? [...resolvedForBucket][0]!
-        : defaultEvalRunColor(firstRunID, theme, bucket.firstModel)
+    const color = evalFamilyColor(bucket.label, theme)
     const runCount = sliceActive
       ? bucket.matchingRunCount
       : bucket.totalRunCount

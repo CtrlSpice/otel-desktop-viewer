@@ -1110,7 +1110,7 @@ test('renders Evals Markdown output with Show more clamping, monospace tool CLI 
   ).toContainText('Step')
   await expect(
     detailsRegion.locator('summary.detail-bubble__heading')
-  ).toContainText('· #1')
+  ).toContainText('· step 1')
   await expect(
     detailsRegion.locator('.markdown-text [role="heading"]')
   ).toHaveText('Model Reasoning Summary')
@@ -1120,7 +1120,7 @@ test('renders Evals Markdown output with Show more clamping, monospace tool CLI 
     .click()
   await expect(
     detailsRegion.locator('summary.detail-bubble__heading')
-  ).toContainText('· #2')
+  ).toContainText('· step 2')
   const toolPre = detailsRegion.locator('pre.attribute-value__pre')
   await expect(toolPre).toBeVisible()
   const preMetrics = await toolPre.evaluate(el => {
@@ -1287,7 +1287,7 @@ test('renders Evals Markdown output with Show more clamping, monospace tool CLI 
       `tr[data-eval-compare-row-id^="run:"][data-eval-compare-row-id$=":${baseRunID}"]`
     )
     .first()
-  await compareRunRow.click()
+  await compareRunRow.locator('td').first().click()
   await expect(
     compareRegion.locator('summary.detail-bubble__heading')
   ).toContainText('Result')
@@ -1305,7 +1305,7 @@ test('renders Evals Markdown output with Show more clamping, monospace tool CLI 
   ).toContainText('Step')
   await expect(
     compareRegion.locator('summary.detail-bubble__heading')
-  ).toContainText('· gpt-5-run · #1')
+  ).toContainText('· gpt-5-run · step 1')
   await expect(
     compareRegion.locator('.markdown-text [role="heading"]')
   ).toHaveText('Model Reasoning Summary')
@@ -1625,16 +1625,54 @@ test('pairs differing k=3 repeat extras metadata by repeat index under the Resul
     .getByRole('checkbox', { name: 'Compare claude-repeat-run' })
     .click()
 
+  const compareGrid = page.getByRole('treegrid', {
+    name: 'Evaluation run comparison',
+  })
   const compareRegion = page.getByRole('region', {
     name: 'Evaluation comparison details',
   })
+
+  // Case level omits multi-trial result.extras dumps until a Trial N row is selected.
+  await expect(
+    compareRegion.getByRole('group', { name: 'agent_execution' })
+  ).toHaveCount(0)
+
+  // Expand Cand Run and select Trial 2 -> opens side-by-side Results · Trial 2 with 2 agent_execution tinted cards.
+  const candRunRow = compareGrid.locator(
+    `tr[data-eval-compare-row-id="run:${baseCaseID}:${candRunID}"]`
+  )
+  await candRunRow
+    .getByRole('button', { name: 'Expand claude-repeat-run, 3 attempts' })
+    .click()
+  const candTrial2Row = compareGrid.locator(
+    `tr[data-eval-compare-row-id="run:${baseCaseID}:${candRunID}:res:${candRunID}-r1"]`
+  )
+  await candTrial2Row.click()
+  await expect(candTrial2Row).toHaveAttribute('aria-selected', 'true')
+
   const extrasGroup = compareRegion.getByRole('group', {
     name: 'agent_execution',
   })
   await expect(extrasGroup).toBeVisible()
-  await expect(extrasGroup.locator('.compare-step-tinted-card')).toHaveCount(6)
+  await expect(compareRegion.locator('.detail-bubble__heading')).toContainText(
+    '· Trial 2'
+  )
+  await expect(extrasGroup.locator('.compare-step-tinted-card')).toHaveCount(2)
   await expect(extrasGroup.locator('.eval-diff')).toHaveCount(0)
   await expect(extrasGroup).not.toContainText('(base)')
+  await expect(extrasGroup).toContainText('base-worker-2')
+  await expect(extrasGroup).toContainText('cand-worker-2')
+
+  // Clicking the Base tinted card expands Base, selects Base Trial 2, and keeps both Base Trial 2 and Cand Trial 2 highlighted.
+  await extrasGroup
+    .locator('.compare-step-tinted-card[data-is-base="true"]')
+    .click()
+  const baseTrial2Row = compareGrid.locator(
+    `tr[data-eval-compare-row-id="run:${baseCaseID}:${baseRunID}:res:${baseRunID}-r1"]`
+  )
+  await expect(baseTrial2Row).toBeVisible()
+  await expect(baseTrial2Row).toHaveAttribute('aria-selected', 'true')
+  await expect(candTrial2Row).toHaveAttribute('aria-selected', 'true')
 
   const headerSwitcher = compareRegion.getByRole('radiogroup', {
     name: 'Comparison diff view',
@@ -1665,14 +1703,14 @@ test('pairs differing k=3 repeat extras metadata by repeat index under the Resul
   }
   expect(headerControlGeom.tabCount).toBe(0)
 
-  // Switching Results header to Unified diff collapses 6 repeat JSON cards into 3 paired monospace diffs (#1, #2, #3) with no noisy header bar.
+  // Switching Results header to Unified diff shows Trial 2's clean monospace diff with no noisy header bar.
   await headerSwitcher.getByRole('radio', { name: 'Unified diff' }).click()
   await expect(extrasGroup.locator('.compare-step-tinted-card')).toHaveCount(0)
   await expect(extrasGroup.locator('.eval-diff__unified-head')).toHaveCount(0)
-  await expect(extrasGroup.locator('.eval-diff--mono')).toHaveCount(3)
-  await expect(extrasGroup).toContainText('#1')
-  await expect(extrasGroup).toContainText('#2')
-  await expect(extrasGroup).toContainText('#3')
+  await expect(extrasGroup.locator('.eval-diff--mono')).toHaveCount(1)
+  await expect(compareRegion.locator('.detail-bubble__heading')).toContainText(
+    '· Trial 2'
+  )
   await expect(extrasGroup).toContainText('base-worker-2')
   await expect(extrasGroup).toContainText('cand-worker-2')
 

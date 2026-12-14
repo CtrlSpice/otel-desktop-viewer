@@ -11,7 +11,7 @@ import { JsonRpcError } from '@/services/service-error'
 import { graphColorOverrides } from '@/state/graph-color-overrides.svelte'
 import { overviewPreference } from '@/state/overview-preference.svelte'
 import { clearEvalTelemetryCache } from './eval-telemetry-links'
-import { EVAL_COLOR_SCOPE } from './eval-compare'
+import { EVAL_COLOR_SCOPE, evalFamilyColor } from './eval-compare'
 import {
   EVAL_OVERVIEW_METRIC_HELP,
   MAX_COMPARE_RUNS,
@@ -1067,11 +1067,16 @@ describe('EvalsWorkspace and EvalRunTree', () => {
     expect(caseRow?.textContent).toContain('1.00 (Pass)')
     expect(caseRow?.textContent).toContain('100%')
 
-    // Repeated test case shows ×3, #1..#3 child rows, and 0% Pass^k tinted fail while child rows stay empty.
+    // Repeated test case omits ×3 qualifier (gutter badge + Pass^k/reward already convey repeat count) while retaining repeat toggle label and child rows.
     const retryRow = grid.querySelector(
       'tr[data-eval-row-id="case:case-retry"]'
     )
-    expect(retryRow?.textContent).toContain('×3')
+    expect(retryRow?.textContent).not.toContain('×3')
+    expect(
+      within(retryRow as HTMLElement).getByRole('button', {
+        name: 'Collapse payment-retry-storm, 3 repeats',
+      })
+    ).toBeVisible()
     expect(retryRow?.textContent).toContain('0.83 (2/3 pass)')
     expect(
       within(retryRow as HTMLElement)
@@ -1276,7 +1281,7 @@ describe('EvalsWorkspace and EvalRunTree', () => {
       ).toHaveTextContent('Step')
       expect(
         details.querySelector('.detail-bubble__heading')
-      ).toHaveTextContent('· #1')
+      ).toHaveTextContent('· step 1')
       expect(
         within(details).getByRole('table', { name: 'Selected step fields' })
       ).toHaveTextContent('gpt-5')
@@ -1288,7 +1293,7 @@ describe('EvalsWorkspace and EvalRunTree', () => {
       screen.getByRole('table', { name: 'Selected step fields' })
     ).toHaveTextContent('Find root cause for 500s')
 
-    // Select errored tool step row -> highlight moves onto the tool step row and Step renders · #3.
+    // Select errored tool step row -> highlight moves onto the tool step row and Step renders · step 3.
     await fireEvent.click(toolStepRow2!)
     await waitFor(() => {
       expect(toolStepRow2).toHaveAttribute('aria-selected', 'true')
@@ -1299,7 +1304,7 @@ describe('EvalsWorkspace and EvalRunTree', () => {
       ).toHaveTextContent('Step')
       expect(
         details.querySelector('.detail-bubble__heading')
-      ).toHaveTextContent('· #3')
+      ).toHaveTextContent('· step 3')
       expect(screen.getByText('log store timed out')).toBeVisible()
     })
     expect(modelStepRow).toHaveAttribute('aria-selected', 'false')
@@ -1313,7 +1318,7 @@ describe('EvalsWorkspace and EvalRunTree', () => {
       const details = screen.getByRole('region', { name: 'Evaluation details' })
       expect(
         details.querySelector('.detail-bubble__heading')
-      ).toHaveTextContent('· #2')
+      ).toHaveTextContent('· step 2')
       expect(within(details).getByText('3 error spans found')).toBeVisible()
     })
     expect(toolStepRow2).toHaveAttribute('aria-selected', 'false')
@@ -1731,7 +1736,7 @@ describe('EvalsWorkspace and EvalRunTree', () => {
         compareAgain.querySelector('.detail-bubble__heading')
       ).toHaveTextContent('Step')
       expect(
-        within(compareAgain).getByText('· claude-sonnet + viewer · #3')
+        within(compareAgain).getByText('· claude-sonnet + viewer · step 3')
       ).toBeVisible()
       expect(screen.getByText('log store timed out')).toBeVisible()
     })
@@ -1753,7 +1758,7 @@ describe('EvalsWorkspace and EvalRunTree', () => {
       expect(
         within(
           screen.getByRole('region', { name: 'Evaluation comparison details' })
-        ).getByText('· claude-sonnet + viewer · #2')
+        ).getByText('· claude-sonnet + viewer · step 2')
       ).toBeVisible()
       expect(compareModelStepRow).toHaveAttribute('aria-selected', 'true')
     })
@@ -3468,7 +3473,7 @@ describe('EvalsWorkspace and EvalRunTree', () => {
     activeVersion = 'v1'
     holdHydration = true
     await fireEvent.click(
-      within(rep2Row).getByRole('button', { name: 'Expand #2, 2 steps' })
+      within(rep2Row).getByRole('button', { name: 'Expand Trial 2, 2 steps' })
     )
     await waitFor(() => {
       expect(staleHydrationSignal).toBeDefined()
@@ -3982,10 +3987,10 @@ describe('EvalsWorkspace and EvalRunTree', () => {
       ).toHaveTextContent('Step')
       expect(
         detailsRegion.querySelector('.detail-bubble__heading')
-      ).toHaveTextContent('· #1')
+      ).toHaveTextContent('· step 1')
     })
 
-    // Selecting step 3 updates Detail cleanly to · #3 with its error message.
+    // Selecting step 3 updates Detail cleanly to · step 3 with its error message.
     const step3Row = grid.querySelector(
       'tr[data-eval-row-id="case:case-checkout:step:st-3"]'
     ) as HTMLElement
@@ -3993,7 +3998,7 @@ describe('EvalsWorkspace and EvalRunTree', () => {
     await waitFor(() => {
       expect(
         detailsRegion.querySelector('.detail-bubble__heading')
-      ).toHaveTextContent('· #3')
+      ).toHaveTextContent('· step 3')
       expect(screen.getByText('log store timed out')).toBeVisible()
     })
 
@@ -4346,13 +4351,21 @@ describe('EvalsWorkspace and EvalRunTree', () => {
     expect(gptBtn).toHaveAttribute('aria-pressed', 'true')
     expect(claudeBtn).toHaveAttribute('aria-pressed', 'true')
 
-    // Direct ON/OFF legend toggle: all start ON; clicking toggles only that family without any Reset button.
+    // Direct ON/OFF legend toggle: all start ON; hiding GPT leaves 2 Claude runs keeping Claude family colour.
     await fireEvent.click(gptBtn)
     expect(gptBtn).toHaveAttribute('aria-pressed', 'false')
     expect(claudeBtn).toHaveAttribute('aria-pressed', 'true')
     expect(
       overviewRegion.querySelectorAll('.eval-pareto-dot__hit')
     ).toHaveLength(2)
+    const soloClaudeDotFill = overviewRegion
+      .querySelector(`[data-scatter-run-id="${claudeOverviewRun.id}"]`)
+      ?.previousElementSibling?.getAttribute('fill')
+    const soloHaikuDotFill = overviewRegion
+      .querySelector(`[data-scatter-run-id="${cheapRun.id}"]`)
+      ?.previousElementSibling?.getAttribute('fill')
+    expect(soloClaudeDotFill).toBe(evalFamilyColor('Claude'))
+    expect(soloHaikuDotFill).toBe(evalFamilyColor('Claude'))
     expect(
       within(overviewRegion).queryByRole('button', { name: 'Reset' })
     ).toBeNull()
@@ -4374,6 +4387,16 @@ describe('EvalsWorkspace and EvalRunTree', () => {
     expect(
       overviewRegion.querySelectorAll('.eval-pareto-dot__hit')
     ).toHaveLength(3)
+    expect(
+      overviewRegion
+        .querySelector(`[data-scatter-run-id="${claudeOverviewRun.id}"]`)
+        ?.previousElementSibling?.getAttribute('fill')
+    ).toBe(evalFamilyColor('Claude'))
+    expect(
+      overviewRegion
+        .querySelector(`[data-scatter-run-id="${cheapRun.id}"]`)
+        ?.previousElementSibling?.getAttribute('fill')
+    ).toBe(evalFamilyColor('Claude'))
 
     const mainRegion = document.querySelector('.page-layout__region')!
     const drawerSide = document.querySelector<HTMLElement>('.drawer-side')!
@@ -4550,7 +4573,7 @@ describe('EvalsWorkspace and EvalRunTree', () => {
       screen.getByRole('button', { name: 'Duration (m) filter' })
     ).toBeVisible()
 
-    // Plain dot click in Single-Run opens that run in EvalRunTree while keeping Overview open.
+    // Plain dot click in Single-Run opens that run in EvalRunTree and draws the active outer ring on that dot.
     const dotClaude = document.querySelector(
       `[data-scatter-run-id="${claudeOverviewRun.id}"]`
     ) as Element
@@ -4559,6 +4582,14 @@ describe('EvalsWorkspace and EvalRunTree', () => {
     await waitFor(() => {
       expect(window.location.pathname).toBe(`/evals/${claudeOverviewRun.id}`)
       expect(dotClaude).toHaveAttribute('data-active', 'true')
+      expect(
+        overviewRegion.querySelectorAll('.eval-pareto-dot__active-ring')
+      ).toHaveLength(1)
+      expect(
+        overviewRegion.querySelector(
+          `.eval-pareto-dot__active-ring[data-scatter-active-ring-run-id="${claudeOverviewRun.id}"]`
+        )
+      ).not.toBeNull()
     })
     expect(
       screen.getByRole('region', { name: 'Dataset overview' })
@@ -4625,6 +4656,11 @@ describe('EvalsWorkspace and EvalRunTree', () => {
       name: `Base ${claudeOverviewRun.name}`,
     })
     expect(treeBaseBtn).toBeVisible()
+    expect(
+      overviewRegion.querySelector(
+        `.eval-pareto-dot__active-ring[data-scatter-active-ring-run-id="${claudeOverviewRun.id}"]`
+      )
+    ).not.toBeNull()
     await fireEvent.click(treeBaseBtn)
     const treeBaseMenu = screen.getByRole('group', {
       name: 'Base run options',
@@ -4641,6 +4677,11 @@ describe('EvalsWorkspace and EvalRunTree', () => {
           name: `Base ${gpt5OverviewRun.name}`,
         })
       ).toBeVisible()
+      expect(
+        overviewRegion.querySelector(
+          `.eval-pareto-dot__active-ring[data-scatter-active-ring-run-id="${gpt5OverviewRun.id}"]`
+        )
+      ).not.toBeNull()
     })
 
     // Shift+clicking an uncompared dot in Compare mode adds that run to the comparison.
@@ -5270,7 +5311,7 @@ describe('EvalsWorkspace and EvalRunTree', () => {
       ).toHaveTextContent('Step')
       expect(
         details.querySelector('.detail-bubble__heading')
-      ).toHaveTextContent('· #2 · step 2')
+      ).toHaveTextContent('· Trial 2 · step 2')
       expect(getEvalStep).toHaveBeenCalledWith(
         'run-gpt5',
         's-target-step',
@@ -5851,14 +5892,14 @@ describe('EvalsWorkspace and EvalRunTree', () => {
     view.unmount()
   })
 
-  it('constrains EvalRunTree width to viewport, fits 144px Steps column, and keeps Test case pinned when adding optional columns', async () => {
+  it('constrains EvalRunTree width to viewport, fits 196px Steps column, and keeps Test case pinned when adding optional columns', async () => {
     const desc = Object.getOwnPropertyDescriptor(
       HTMLElement.prototype,
       'clientWidth'
     )
     Object.defineProperty(HTMLElement.prototype, 'clientWidth', {
       configurable: true,
-      get: () => 760,
+      get: () => 820,
     })
     localStorage.setItem(
       'eval-run-tree:widths:v9',
@@ -5877,13 +5918,13 @@ describe('EvalsWorkspace and EvalRunTree', () => {
       const initialWidth = Number.parseFloat(
         (grid as HTMLElement).style.width || '0'
       )
-      expect(initialWidth).toBe(760)
+      expect(initialWidth).toBe(820)
       const initialCols = grid.querySelectorAll<HTMLElement>('colgroup col')
       const initialCaseWidth = Number.parseFloat(
         initialCols[0]?.style.width || '0'
       )
       const stepsWidth = Number.parseFloat(initialCols[1]?.style.width || '0')
-      expect(stepsWidth).toBe(144)
+      expect(stepsWidth).toBe(196)
 
       await fireEvent.click(screen.getByRole('button', { name: 'Columns' }))
       const picker = screen.getByRole('group', { name: 'Tree columns' })
@@ -5904,7 +5945,7 @@ describe('EvalsWorkspace and EvalRunTree', () => {
       const updatedCaseWidth = Number.parseFloat(
         grid.querySelector<HTMLElement>('colgroup col')?.style.width || '0'
       )
-      expect(updatedWidth).toBe(760)
+      expect(updatedWidth).toBe(820)
       expect(updatedCaseWidth).toBeLessThan(initialCaseWidth)
       expect(
         grid.querySelector('thead th.eval-run-tree__first-head')
@@ -5919,6 +5960,7 @@ describe('EvalsWorkspace and EvalRunTree', () => {
       localStorage.removeItem('eval-run-tree:widths:v9')
       localStorage.removeItem('eval-run-tree:widths:v10')
       localStorage.removeItem('eval-run-tree:widths:v11')
+      localStorage.removeItem('eval-run-tree:widths:v12')
     }
   })
 
@@ -6363,7 +6405,7 @@ describe('EvalsWorkspace and EvalRunTree', () => {
 
     onRequestCaseSteps.mockClear()
     await fireEvent.click(
-      within(trial1Row).getByRole('button', { name: 'Expand #1, 3 steps' })
+      within(trial1Row).getByRole('button', { name: 'Expand Trial 1, 3 steps' })
     )
     expect(onRequestCaseSteps).toHaveBeenCalledWith(
       repeatRun.id,
@@ -7825,12 +7867,11 @@ describe('EvalsWorkspace and EvalRunTree', () => {
       ).toBeNull()
     })
 
-    // Legend places dataset heading above alphabetical families and Reasoning / Prompt dropdowns underneath.
+    // Legend places alphabetical families above Reasoning / Prompt dropdowns without a redundant heading.
     expect(overviewRegion.textContent).not.toMatch(/\bVariant\b/)
-    const headingEl = overviewRegion.querySelector(
-      '.eval-overview-legend__heading'
-    )!
-    expect(headingEl).toHaveTextContent('4')
+    expect(
+      overviewRegion.querySelector('.eval-overview-legend__heading')
+    ).toBeNull()
     const reasoningBtn = within(overviewRegion).getByRole('button', {
       name: /^Reasoning:/,
     })
@@ -7847,12 +7888,6 @@ describe('EvalsWorkspace and EvalRunTree', () => {
     const familiesGroup = within(overviewRegion).getByRole('group', {
       name: 'Model families',
     })
-    expect(
-      Boolean(
-        headingEl.compareDocumentPosition(familiesGroup) &
-        Node.DOCUMENT_POSITION_FOLLOWING
-      )
-    ).toBe(true)
     expect(
       Boolean(
         familiesGroup.compareDocumentPosition(controlsContainer) &
@@ -7907,6 +7942,20 @@ describe('EvalsWorkspace and EvalRunTree', () => {
     expect(claudeLowDot.style.backgroundColor).not.toBe(
       gptDot.style.backgroundColor
     )
+    const claudeLegendDot = within(familiesGroup)
+      .getByRole('button', { name: /^Claude \[2\]$/ })
+      .querySelector<HTMLElement>('.eval-overview-legend__dot')!
+    const claudeScatterHit = overviewRegion.querySelector<SVGCircleElement>(
+      '.eval-pareto-dot__hit[data-scatter-run-id="run-claude-low"]'
+    )!
+    const claudeScatterDot =
+      claudeScatterHit.previousElementSibling as SVGCircleElement
+    const probe = document.createElement('span')
+    probe.style.backgroundColor = claudeScatterDot.getAttribute('fill') ?? ''
+    expect(claudeLegendDot.style.backgroundColor).toBe(
+      claudeLowDot.style.backgroundColor
+    )
+    expect(probe.style.backgroundColor).toBe(claudeLowDot.style.backgroundColor)
 
     // Filtering by Reasoning = high updates trigger text to Reasoning: high and recomputes Pareto frontier; adding low shows Reasoning: low, high.
     await fireEvent.click(reasoningHighOption)
@@ -7919,7 +7968,6 @@ describe('EvalsWorkspace and EvalRunTree', () => {
     expect(
       overviewRegion.querySelectorAll('.eval-pareto-dot__hit')
     ).toHaveLength(2)
-    expect(headingEl).toHaveTextContent('[2/4]')
     const deepseekChip = within(familiesGroup).getByRole('button', {
       name: /^DeepSeek \[0\]$/,
     })
@@ -8563,9 +8611,49 @@ describe('EvalsWorkspace and EvalRunTree', () => {
     const grid = await screen.findByRole('treegrid', {
       name: 'Evaluation run comparison',
     })
+    const details = screen.getByRole('region', {
+      name: 'Evaluation comparison details',
+    })
+
+    // Level 1 (Case): multi-trial Test case view omits per-trial outputs and concatenated explanations.
+    await waitFor(() => {
+      expect(
+        details.querySelector('.detail-bubble__heading')
+      ).toHaveTextContent('Results')
+      expect(within(details).queryByText('Claude attempt 1 output')).toBeNull()
+      expect(within(details).queryByText('Claude attempt 2 output')).toBeNull()
+      expect(within(details).queryByText('Target #2 passed')).toBeNull()
+    })
+
+    // Clicking a Target card on Case level selects the Target Run row (Level 2) in EvalCompareTree -> EvalDetails.
+    const caseTargetGradeCard = details.querySelector<HTMLElement>(
+      '.compare-grade-item[data-is-base="false"]'
+    )!
+    await fireEvent.click(caseTargetGradeCard)
+
     const targetRunRow = grid.querySelector<HTMLElement>(
       `tr[data-eval-compare-row-id="run:c-rep:${claudeSummary.id}"]`
     )!
+    await waitFor(() => {
+      const currentDetails = screen.getByRole('region', {
+        name: 'Evaluation comparison details',
+      })
+      expect(targetRunRow).toHaveAttribute('aria-selected', 'true')
+      expect(
+        currentDetails.querySelector('.detail-bubble__title-row > .truncate')
+      ).toHaveTextContent(/^Result$/)
+      expect(
+        within(currentDetails).getByText('· claude-sonnet + viewer')
+      ).toBeVisible()
+      expect(
+        within(currentDetails).queryByText('Claude attempt 1 output')
+      ).toBeNull()
+      expect(
+        within(currentDetails).queryByText('Claude attempt 2 output')
+      ).toBeNull()
+    })
+
+    // Level 3 (Trial 2): expanding Run and selecting Trial 2 opens side-by-side Results · Trial 2 in EvalCompareDetails.
     await fireEvent.click(
       within(targetRunRow).getByRole('button', {
         name: `Expand ${claudeSummary.name}, 2 attempts`,
@@ -8577,29 +8665,55 @@ describe('EvalsWorkspace and EvalRunTree', () => {
     )!
     await fireEvent.click(rep2Row)
 
-    const details = screen.getByRole('region', {
-      name: 'Evaluation comparison details',
-    })
+    let compareDetails!: HTMLElement
     await waitFor(() => {
-      expect(within(details).queryAllByRole('tab')).toHaveLength(0)
+      compareDetails = screen.getByRole('region', {
+        name: 'Evaluation comparison details',
+      })
+      expect(within(compareDetails).queryAllByRole('tab')).toHaveLength(0)
       expect(
-        details.querySelector('.detail-bubble__heading')
-      ).toHaveTextContent('Result')
+        compareDetails.querySelector('.detail-bubble__heading')
+      ).toHaveTextContent('Results')
+      expect(within(compareDetails).getByText('· Trial 2')).toBeVisible()
       expect(
-        within(details).getByText('· claude-sonnet + viewer · #2')
+        within(compareDetails).getByText('Base attempt 2 output')
       ).toBeVisible()
-      expect(within(details).getByText('Claude attempt 2 output')).toBeVisible()
-      expect(within(details).queryByText('Claude attempt 1 output')).toBeNull()
-      expect(within(details).getByText('1.00')).toBeVisible()
-      expect(within(details).getByText('(Pass)')).toBeVisible()
+      expect(
+        within(compareDetails).getByText('Claude attempt 2 output')
+      ).toBeVisible()
+      expect(within(compareDetails).getByText('Base #2 failed')).toBeVisible()
+      expect(within(compareDetails).getByText('Target #2 passed')).toBeVisible()
+      expect(
+        within(compareDetails).queryByText('Claude attempt 1 output')
+      ).toBeNull()
     })
     expect(rep2Row.querySelector('.eval-grader-cell')).toHaveClass(
       'eval-grader-cell--improved'
     )
 
-    // Expanding #2 and selecting its 2nd step opens that step 1-to-1 in EvalDetails.
+    // Clicking the Base card while on Results · Trial 2 expands Base, highlights BOTH Base -> Trial 2 and Target -> Trial 2, and reveals Base -> Trial 2.
+    const trialBaseGradeCard = compareDetails.querySelector<HTMLElement>(
+      '.compare-grade-item[data-is-base="true"]'
+    )!
+    await fireEvent.click(trialBaseGradeCard)
+
+    const baseTrial2Row = await waitFor(() => {
+      const el = grid.querySelector<HTMLElement>(
+        `tr[data-eval-compare-row-id="run:c-rep:${baseSummary.id}:res:b-r2"]`
+      )
+      expect(el).not.toBeNull()
+      return el!
+    })
+    expect(baseTrial2Row).toHaveClass('table-row--selected')
+    expect(baseTrial2Row).toHaveAttribute('aria-selected', 'true')
+    expect(baseTrial2Row).toHaveAttribute('tabindex', '0')
+    expect(rep2Row).toHaveClass('table-row--selected')
+    expect(rep2Row).toHaveAttribute('aria-selected', 'true')
+    expect(rep2Row).toHaveAttribute('tabindex', '-1')
+
+    // Level 4 (Step): expanding Trial 2 and selecting its 2nd step opens that step 1-to-1 in EvalDetails.
     await fireEvent.click(
-      within(rep2Row).getByRole('button', { name: 'Expand #2, 2 steps' })
+      within(rep2Row).getByRole('button', { name: 'Expand Trial 2, 2 steps' })
     )
     const stepRow = grid.querySelector<HTMLElement>(
       `tr[data-eval-compare-row-id="run:c-rep:${claudeSummary.id}:res:t-r2:step:t2-s2"]`
@@ -8607,13 +8721,18 @@ describe('EvalsWorkspace and EvalRunTree', () => {
     await fireEvent.click(stepRow)
 
     await waitFor(() => {
+      const stepDetails = screen.getByRole('region', {
+        name: 'Evaluation comparison details',
+      })
       expect(
-        details.querySelector('.detail-bubble__heading')
+        stepDetails.querySelector('.detail-bubble__heading')
       ).toHaveTextContent('Step')
       expect(
-        within(details).getByText('· claude-sonnet + viewer · #2 · step 2')
+        within(stepDetails).getByText(
+          '· claude-sonnet + viewer · Trial 2 · step 2'
+        )
       ).toBeVisible()
-      expect(within(details).getByText('metric hit on #2')).toBeVisible()
+      expect(within(stepDetails).getByText('metric hit on #2')).toBeVisible()
     })
 
     view.unmount()
@@ -8708,6 +8827,235 @@ describe('EvalsWorkspace and EvalRunTree', () => {
       within(reasoningMenu).getByRole('button', { name: 'Reasoning high [1]' })
     )
     expect(reasoningBtn).toHaveTextContent('Reasoning: low, high')
+
+    view.unmount()
+  })
+
+  it('retains model-family colours in single-family Compare across scatter, tree, detail, and Base picker, and marks Base cards data-is-base', async () => {
+    setTestUrl('/evals')
+    const baseGpt5 = makeSummaryRuns()[0]!
+    const geminiNeonSummary: EvalRunSummary = {
+      ...baseGpt5,
+      id: 'run-gem-neon',
+      name: 'Gemini Neon',
+      model: 'google/gemini-2.5-pro',
+      cost: 0.2,
+      passPowK: 0.7,
+      passAt1: 0.7,
+    }
+    const geminiHydrogenSummary: EvalRunSummary = {
+      ...baseGpt5,
+      id: 'run-gem-hydro',
+      name: 'Gemini Hydrogen',
+      model: 'google/gemini-2.5-flash',
+      cost: 0.35,
+      passPowK: 0.85,
+      passAt1: 0.85,
+    }
+    const gptPeerSummary: EvalRunSummary = {
+      ...baseGpt5,
+      id: 'run-gpt-peer',
+      name: 'GPT Peer',
+      model: 'openai/gpt-5',
+      cost: 0.9,
+      passPowK: 0.95,
+      passAt1: 0.95,
+    }
+    const allIDs = [
+      geminiNeonSummary.id,
+      geminiHydrogenSummary.id,
+      gptPeerSummary.id,
+    ]
+    const baseDetail = makeGpt5Detail()
+    const failedHydroCases = baseDetail.cases.map((tc, idx) =>
+      idx === 0
+        ? {
+            ...tc,
+            hasError: true,
+            results: tc.results.map(res => ({
+              ...res,
+              hasError: true,
+              errorMessage: 'regressed in hydro',
+              grades: res.grades.map(g =>
+                g.name === 'reward' ? { ...g, score: 0, passed: false } : g
+              ),
+            })),
+          }
+        : tc
+    )
+    const fullDetails: EvalRunDetail[] = [
+      {
+        ...baseDetail,
+        ...geminiNeonSummary,
+        comparableRunIDs: allIDs.filter(id => id !== geminiNeonSummary.id),
+      },
+      {
+        ...baseDetail,
+        ...geminiHydrogenSummary,
+        cases: failedHydroCases,
+        comparableRunIDs: allIDs.filter(id => id !== geminiHydrogenSummary.id),
+      },
+      {
+        ...baseDetail,
+        ...gptPeerSummary,
+        comparableRunIDs: allIDs.filter(id => id !== gptPeerSummary.id),
+      },
+    ]
+    const detailByID = new Map<string, EvalRunDetail>(
+      fullDetails.map(detail => [detail.id, stripRunToView(detail)])
+    )
+    const allRuns = [geminiNeonSummary, geminiHydrogenSummary, gptPeerSummary]
+    listEvalRuns.mockResolvedValue(allRuns)
+    getEvalRun.mockImplementation(async (runID: string) => {
+      const found = detailByID.get(runID)
+      if (!found) throw new Error(`Missing run ${runID}`)
+      return found
+    })
+    getEvalCase.mockImplementation(async (runIDs: string[], caseID: string) =>
+      buildCaseDetailFromRuns(fullDetails, runIDs, caseID)
+    )
+    getEvalDatasetOverview.mockResolvedValue({
+      summary: {
+        runCount: 3,
+        modelCount: 3,
+        distinctCaseCount: 2,
+        totalResultCount: 6,
+        partialRepeatRunCount: 0,
+        ungradedResultCount: 0,
+        errorResultCount: 0,
+        storedCostRunCount: 3,
+        computedCostRunCount: 0,
+        storedDurationRunCount: 3,
+        computedDurationRunCount: 0,
+        meanPassAt1: 0.83,
+        meanPassPowK: 0.83,
+        meanPassAtK: 0.83,
+        medianRunCost: 0.35,
+        costCurrency: 'USD',
+        medianRunDuration: 30_000_000_000n,
+      },
+      cases: [],
+    })
+
+    const view = renderWithContexts(EvalsWorkspace)
+    const overviewRegion = await screen.findByRole('region', {
+      name: 'Dataset overview',
+    })
+    await waitFor(() => {
+      expect(
+        overviewRegion.querySelectorAll('.eval-pareto-dot__hit')
+      ).toHaveLength(3)
+    })
+
+    // In the multi-family dataset view, both Gemini dots start on Gemini family colour.
+    const geminiFamilyHex = evalFamilyColor('Gemini').toLowerCase()
+    const getNeonHit = () =>
+      overviewRegion.querySelector(
+        `[data-scatter-run-id="${geminiNeonSummary.id}"]`
+      )!
+    const getHydroHit = () =>
+      overviewRegion.querySelector(
+        `[data-scatter-run-id="${geminiHydrogenSummary.id}"]`
+      )!
+    expect(
+      getNeonHit().previousElementSibling?.getAttribute('fill')?.toLowerCase()
+    ).toBe(geminiFamilyHex)
+    expect(
+      getHydroHit().previousElementSibling?.getAttribute('fill')?.toLowerCase()
+    ).toBe(geminiFamilyHex)
+
+    // Enter single-family Compare between Gemini Neon and Gemini Hydrogen.
+    await fireEvent.click(getNeonHit())
+    await waitFor(() => {
+      expect(window.location.pathname).toBe(`/evals/${geminiNeonSummary.id}`)
+      expect(
+        screen.getByRole('treegrid', {
+          name: `${geminiNeonSummary.name} test cases`,
+        })
+      ).toBeVisible()
+    })
+    await fireEvent.click(getHydroHit(), { shiftKey: true })
+    await waitFor(() => {
+      expect(
+        screen.getByRole('treegrid', { name: 'Evaluation run comparison' })
+      ).toBeVisible()
+    })
+
+    await waitFor(() => {
+      expect(
+        getNeonHit().previousElementSibling?.getAttribute('fill')?.toLowerCase()
+      ).toBe(geminiFamilyHex)
+      expect(
+        getHydroHit()
+          .previousElementSibling?.getAttribute('fill')
+          ?.toLowerCase()
+      ).toBe(geminiFamilyHex)
+      expect(
+        overviewRegion.querySelector(
+          `.eval-pareto-dot__active-ring[data-scatter-active-ring-run-id="${geminiNeonSummary.id}"]`
+        )
+      ).not.toBeNull()
+    })
+
+    const compareHeader = screen.getByRole('region', {
+      name: 'Evaluation comparison',
+    })
+    const baseTrigger = within(compareHeader).getByRole('button', {
+      name: `Base ${geminiNeonSummary.name}`,
+    })
+    const baseDot = baseTrigger.querySelector(
+      '.eval-overview-base-picker__dot'
+    ) as HTMLElement
+    expect(baseDot).not.toBeNull()
+    expect(baseDot.style.backgroundColor).toBeTruthy()
+
+    const compareGrid = screen.getByRole('treegrid', {
+      name: 'Evaluation run comparison',
+    })
+    const neonGutter = compareGrid.querySelector(
+      `tr[data-eval-compare-row-id="run:case-checkout:${geminiNeonSummary.id}"] .gutter`
+    )
+    const hydroGutter = compareGrid.querySelector(
+      `tr[data-eval-compare-row-id="run:case-checkout:${geminiHydrogenSummary.id}"] .gutter`
+    )
+    expect(neonGutter?.getAttribute('style')?.toLowerCase()).toContain(
+      geminiFamilyHex
+    )
+    expect(hydroGutter?.getAttribute('style')?.toLowerCase()).toContain(
+      geminiFamilyHex
+    )
+
+    const compareDetails = screen.getByRole('region', {
+      name: 'Evaluation comparison details',
+    })
+    let neonColorPicker!: HTMLElement
+    let hydroColorPicker!: HTMLElement
+    await waitFor(() => {
+      neonColorPicker = within(compareDetails).getAllByRole('button', {
+        name: `Colour for ${geminiNeonSummary.name}`,
+      })[0]!
+      hydroColorPicker = within(compareDetails).getAllByRole('button', {
+        name: `Colour for ${geminiHydrogenSummary.name}`,
+      })[0]!
+    })
+    const neonPickerColor = (
+      neonColorPicker.querySelector('span') as HTMLElement | null
+    )?.style.backgroundColor
+    const hydroPickerColor = (
+      hydroColorPicker.querySelector('span') as HTMLElement | null
+    )?.style.backgroundColor
+    expect(neonPickerColor).toBeTruthy()
+    expect(hydroPickerColor).toBe(neonPickerColor)
+    expect(baseDot.style.backgroundColor).toBe(neonPickerColor)
+
+    const baseGradeCard = compareDetails.querySelector(
+      '.compare-grade-item[data-is-base="true"]'
+    )
+    const targetGradeCard = compareDetails.querySelector(
+      '.compare-grade-item[data-is-base="false"]'
+    )
+    expect(baseGradeCard).toHaveTextContent(geminiNeonSummary.name)
+    expect(targetGradeCard).toHaveTextContent(geminiHydrogenSummary.name)
 
     view.unmount()
   })

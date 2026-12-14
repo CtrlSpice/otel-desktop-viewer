@@ -642,7 +642,7 @@ export function parseAttemptOrdinal(
   qualifier: string | null | undefined
 ): number | null {
   if (!qualifier) return null
-  const match = /^#(\d+)$/.exec(qualifier.trim())
+  const match = /^(?:trial\s+|#)(\d+)$/i.exec(qualifier.trim())
   if (!match) return null
   const num = Number.parseInt(match[1]!, 10)
   return Number.isSafeInteger(num) && num > 0 ? num : null
@@ -661,7 +661,7 @@ export type EvalCompareOutputPairing = {
 }
 
 /**
- * Pair Base and Target outputs by repeat qualifier (`#1`, `#2`, ...) or
+ * Pair Base and Target outputs by repeat qualifier (`Trial 1`, `Trial 2`, ...) or
  * fallback ordinal while preserving unmatched attempts in attempt order.
  */
 export function pairCompareOutputs(
@@ -709,7 +709,7 @@ export function pairCompareOutputs(
     item: EvalCompareOutputItem,
     fallbackIndex: number
   ) => {
-    const label = item.qualifier ?? `#${fallbackIndex + 1}`
+    const label = item.qualifier ?? `Trial ${fallbackIndex + 1}`
     return {
       label,
       ordinal: parseAttemptOrdinal(label),
@@ -1589,12 +1589,12 @@ function resolveStepAttemptInfo(
   if (!hasAttempts) {
     return { label: null, ordinal: null }
   }
-  return { label: `#${fallbackIndex + 1}`, ordinal: fallbackIndex + 1 }
+  return { label: `Trial ${fallbackIndex + 1}`, ordinal: fallbackIndex + 1 }
 }
 
 /**
  * Pair Base and Target step field values (`error_message`, `input`, `output`, `extras`)
- * by repeat trial label (`#1`, `#2`, ...) while preserving unmatched attempts.
+ * by repeat trial label (`Trial 1`, `Trial 2`, ...) while preserving unmatched attempts.
  */
 export function pairCompareStepItems<T extends EvalCompareStepItemCandidate>(
   items: readonly T[],

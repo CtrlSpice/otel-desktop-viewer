@@ -57,6 +57,7 @@
     xScaleMode?: EvalOverviewXScaleMode | null
     compareMode?: boolean
     activeRunID?: string | null
+    compareBaseRunID?: string | null
     comparedRunIDs?: readonly string[]
     hoveredRunID?: string | null
     filteredByLegend?: boolean
@@ -74,7 +75,7 @@
 
   const PLOT_HEIGHT = 110
   const DEFAULT_PLOT_WIDTH = 640
-  const PLOT_PADDING = { top: 8, bottom: 20, left: 104, right: 12 }
+  const PLOT_PADDING = { top: 8, bottom: 20, left: 44, right: 12 }
   const PLOT_LEFT_INSET_PX = 10
   const PLOT_TOP_INSET_PX = 5
   const HOVER_SNAP_RADIUS_PX = 26
@@ -93,6 +94,7 @@
     xScaleMode = null,
     compareMode = false,
     activeRunID = null,
+    compareBaseRunID = null,
     comparedRunIDs = [],
     hoveredRunID: externalHoveredRunID = null,
     filteredByLegend = false,
@@ -125,8 +127,8 @@
   let lastPointerActivated: { readonly at: number } | null = null
 
   let comparedSet = $derived(new Set(comparedRunIDs))
-  let compareBaseRunID = $derived(
-    compareMode ? (comparedRunIDs[0] ?? activeRunID) : null
+  let resolvedCompareBaseRunID = $derived(
+    compareMode ? (compareBaseRunID ?? comparedRunIDs[0] ?? activeRunID) : null
   )
   let plotWidth = $derived(
     parentWidth > 0 ? Math.max(200, parentWidth) : DEFAULT_PLOT_WIDTH
@@ -815,7 +817,7 @@
       <div class="eval-pareto-chart__top-bar">
         <div
           class="eval-pareto-chart__y-control"
-          style:width="{PLOT_PADDING.left - 8}px"
+          style:margin-left="{PLOT_PADDING.left}px"
         >
           <ChartAxisControl
             label={scatter.yAxisLabel}
@@ -985,6 +987,22 @@
                               : hasHoverFocus && !isHovered}
                           {@const isEmphasized =
                             isHighlighted || isActive || isBrushed}
+                          {@const showActiveRing = compareMode
+                            ? resolvedCompareBaseRunID === pt.runID
+                            : activeRunID === pt.runID}
+                          {#if showActiveRing}
+                            <circle
+                              cx={xPx}
+                              cy={yPx}
+                              r={7.5}
+                              fill="none"
+                              stroke={pt.color}
+                              stroke-width="1.25"
+                              pointer-events="none"
+                              class="eval-pareto-dot__active-ring"
+                              data-scatter-active-ring-run-id={pt.runID}
+                            />
+                          {/if}
                           <circle
                             cx={xPx}
                             cy={yPx}
@@ -1029,7 +1047,7 @@
                         {#snippet children()}
                           {#if pt}
                             <Tooltip.Header>
-                              {pt.label}{#if compareMode && compareBaseRunID === pt.runID}{' '}
+                              {pt.label}{#if compareMode && resolvedCompareBaseRunID === pt.runID}{' '}
                                 <span class="font-normal text-subtle">
                                   · base
                                 </span>
@@ -1156,7 +1174,7 @@
   }
 
   .eval-pareto-chart__top-bar {
-    @apply flex min-h-6 items-center justify-between gap-2;
+    @apply flex min-h-6 min-w-0 items-center justify-between gap-2;
   }
 
   .eval-pareto-chart__plot-row {
@@ -1172,11 +1190,11 @@
   }
 
   .eval-pareto-chart__y-control {
-    @apply relative z-[2] flex shrink-0 justify-end;
+    @apply relative z-[2] flex w-auto shrink-0 justify-start;
   }
 
   .eval-pareto-chart__status {
-    @apply pointer-events-none ml-auto truncate;
+    @apply pointer-events-none ml-auto min-w-0 truncate;
   }
 
   .eval-pareto-chart__x-control {

@@ -7,9 +7,12 @@ import type {
   EvalStep,
 } from '@/types/eval-types'
 import { EMPTY_GRADER_CELL, evalTreeRowDotColor } from './eval-tree'
-import { GRAPH_COLORS, GRAPH_INKS, GRAPH_SWATCHES } from '@/themes/graph-inks'
-import graphPalette from '@/themes/graph-palette.json' with { type: 'json' }
+import { getSeriesPalette } from '@/themes'
+import { GRAPH_COLORS } from '@/themes/graph-inks'
+import { AUTOMATIC_COLOR_SLOTS } from '@/themes/service-ink-slots'
+import { graphColorOverrides } from '@/state/graph-color-overrides.svelte'
 import {
+  EVAL_COLOR_SCOPE,
   assignEvalRunColors,
   buildEvalCompareColumnCatalog,
   buildEvalCompareTreeRows,
@@ -27,7 +30,9 @@ import {
   defaultCompareSort,
   defaultEvalRunColor,
   evalComparisonDownloadFilename,
+  evalFamilyColor,
   evalRunColorIdentity,
+  evalRunIdentityColor,
   filterEvalCompareRows,
   formatCostDelta,
   formatCountDelta,
@@ -589,8 +594,8 @@ describe('eval-compare pure comparison helpers', () => {
     ])
     expect(catalog.find(c => c.id === 'steps')).toMatchObject({
       numeric: true,
-      minWidth: 112,
-      defaultWidth: 144,
+      minWidth: 148,
+      defaultWidth: 196,
     })
     expect(catalog.find(c => c.id === 'meta:service')?.count).toBe(1)
 
@@ -1885,13 +1890,13 @@ describe('eval-compare pure comparison helpers', () => {
     expect(atomicBase.traceRefs).toEqual([
       {
         resultID: 'res-first-valid',
-        qualifier: '#2',
+        qualifier: 'Trial 2',
         traceId: '11111111111111111111111111111111',
         spanId: null,
       },
       {
         resultID: 'res-second-valid',
-        qualifier: '#3',
+        qualifier: 'Trial 3',
         traceId: '22222222222222222222222222222222',
         spanId: 'span-from-r2',
       },
@@ -2905,34 +2910,33 @@ describe('eval-compare pure comparison helpers', () => {
     expect(scopedFail.runs.map(r => r.id)).toEqual(['run-base', 'run-fail'])
   })
 
-  it('excludes heatmap anchor inks from eval palette slots and shares regular gradient inks by model family with per-run fallback and overrides', () => {
-    const heatmapInks = new Set(graphPalette.heatmap.anchors.map(a => a.ink))
-    expect(heatmapInks).toEqual(
-      new Set(['murasaki-shikibu', 'momiji', 'fuyu-gaki'])
-    )
+  it('allocates collision-free bright family colours with missing-model fallback and overrides', () => {
+    const allowedColors = new Set(GRAPH_COLORS.map(c => c.toLowerCase()))
 
-    const forbiddenHexes = new Set<string>()
-    for (const entry of GRAPH_INKS) {
-      if (!heatmapInks.has(entry.id)) continue
-      for (const swatch of entry.swatches) {
-        forbiddenHexes.add(swatch.color.toLowerCase())
+    for (const theme of ['madoromi-aki-yoru', 'madoromi-aki-hiru'] as const) {
+      const expectedPalette = AUTOMATIC_COLOR_SLOTS.map(
+        slot => getSeriesPalette(theme)[slot]!
+      )
+      const actualPalette = nonErrorRunPalette(theme)
+      expect(actualPalette).toEqual(expectedPalette)
+      expect(actualPalette.length).toBe(AUTOMATIC_COLOR_SLOTS.length)
+      for (const hex of actualPalette) {
+        expect(allowedColors.has(hex.toLowerCase())).toBe(true)
       }
     }
-    const allowedColors = new Set(GRAPH_COLORS.map(c => c.toLowerCase()))
-    expect(GRAPH_SWATCHES.some(s => heatmapInks.has(s.ink))).toBe(true)
 
-    const darkPalette = nonErrorRunPalette('madoromi-aki-yoru')
-    const lightPalette = nonErrorRunPalette('madoromi-aki-hiru')
-    expect(darkPalette.length).toBeGreaterThanOrEqual(10)
-    expect(lightPalette.length).toBeGreaterThanOrEqual(10)
-    for (const hex of darkPalette) {
-      expect(forbiddenHexes.has(hex.toLowerCase())).toBe(false)
-      expect(allowedColors.has(hex.toLowerCase())).toBe(true)
-    }
-    for (const hex of lightPalette) {
-      expect(forbiddenHexes.has(hex.toLowerCase())).toBe(false)
-      expect(allowedColors.has(hex.toLowerCase())).toBe(true)
-    }
+    // Known model families share collision-free evalFamilyColor slots (so DeepSeek and MiniMax never collide).
+    const familyColors = [
+      'Claude',
+      'GPT',
+      'Gemini',
+      'DeepSeek',
+      'Qwen',
+      'MiniMax',
+      'GLM',
+      'Other',
+    ].map(family => evalFamilyColor(family, 'madoromi-aki-yoru'))
+    expect(new Set(familyColors).size).toBe(8)
 
     expect(resolveEvalModelFamily('anthropic/claude-opus-4-6')).toBe('Claude')
     expect(resolveEvalModelFamily('sonnet')).toBe('Claude')
@@ -2983,32 +2987,127 @@ describe('eval-compare pure comparison helpers', () => {
       ['run-missing-a', null],
       ['run-missing-b', ''],
     ])
+    const names = new Map<string, string | null>([
+      ['run-claude-1', 'Claude Sonnet'],
+      ['run-claude-2', 'Claude Haiku'],
+      ['run-gpt-1', 'GPT 5'],
+      ['run-gemini-1', 'Gemini 2.5 Pro'],
+      ['run-missing-a', 'Custom A'],
+      ['run-missing-b', 'Custom B'],
+    ])
     const colors = assignEvalRunColors(
       runs,
       'madoromi-aki-yoru',
       undefined,
-      models
+      models,
+      names
     )
     expect(colors.get('run-claude-1')).toBe(colors.get('run-claude-2'))
     expect(colors.get('run-claude-1')).not.toBe(colors.get('run-gpt-1'))
     expect(colors.get('run-gpt-1')).not.toBe(colors.get('run-gemini-1'))
+    expect(colors.get('run-missing-a')).not.toBe(colors.get('run-missing-b'))
     expect(
       defaultEvalRunColor('run-claude-1', 'madoromi-aki-yoru', 'opus')
     ).toBe(colors.get('run-claude-1'))
     for (const hex of colors.values()) {
-      expect(forbiddenHexes.has(hex.toLowerCase())).toBe(false)
       expect(allowedColors.has(hex.toLowerCase())).toBe(true)
     }
+
+    // Comparing runs from a single model family retains their model-family colour.
+    const sameFamily = assignEvalRunColors(
+      ['run-gem-1', 'run-gem-2'],
+      'madoromi-aki-yoru',
+      undefined,
+      new Map([
+        ['run-gem-1', 'google/gemini-2.5-pro'],
+        ['run-gem-2', 'google/gemini-2.5-flash'],
+      ]),
+      new Map([
+        ['run-gem-1', 'Gemini Neon'],
+        ['run-gem-2', 'Gemini Hydrogen'],
+      ])
+    )
+    const geminiFamilyHex = evalFamilyColor('Gemini', 'madoromi-aki-yoru')
+    expect(sameFamily.get('run-gem-1')).toBe(geminiFamilyHex)
+    expect(sameFamily.get('run-gem-2')).toBe(geminiFamilyHex)
+
+    const duplicateNamesSameFamily = assignEvalRunColors(
+      ['run-gem-a', 'run-gem-b'],
+      'madoromi-aki-yoru',
+      undefined,
+      new Map([
+        ['run-gem-a', 'gemini-2.5-pro'],
+        ['run-gem-b', 'gemini-2.5-pro'],
+      ]),
+      new Map([
+        ['run-gem-a', 'duplicate-run'],
+        ['run-gem-b', 'duplicate-run'],
+      ])
+    )
+    expect(duplicateNamesSameFamily.get('run-gem-a')).toBe(geminiFamilyHex)
+    expect(duplicateNamesSameFamily.get('run-gem-b')).toBe(geminiFamilyHex)
+
+    // Runs without a recorded model fall back to distinct per-run evalRunIdentityColor values
+    // using unique runName when available, or runID when run names collide or are blank.
+    const missingModelRuns = assignEvalRunColors(
+      ['run-nomodel-1', 'run-nomodel-2', 'run-nomodel-3', 'run-nomodel-4'],
+      'madoromi-aki-yoru',
+      undefined,
+      new Map([
+        ['run-nomodel-1', null],
+        ['run-nomodel-2', ''],
+        ['run-nomodel-3', null],
+        ['run-nomodel-4', '   '],
+      ]),
+      new Map([
+        ['run-nomodel-1', 'Custom Neon'],
+        ['run-nomodel-2', 'Custom Hydrogen'],
+        ['run-nomodel-3', 'duplicate-run'],
+        ['run-nomodel-4', 'duplicate-run'],
+      ])
+    )
+    expect(missingModelRuns.get('run-nomodel-1')).toBe(
+      evalRunIdentityColor('run-nomodel-1', 'Custom Neon', 'madoromi-aki-yoru')
+    )
+    expect(missingModelRuns.get('run-nomodel-2')).toBe(
+      evalRunIdentityColor(
+        'run-nomodel-2',
+        'Custom Hydrogen',
+        'madoromi-aki-yoru'
+      )
+    )
+    expect(missingModelRuns.get('run-nomodel-1')).not.toBe(
+      missingModelRuns.get('run-nomodel-2')
+    )
+    expect(missingModelRuns.get('run-nomodel-3')).toBe(
+      evalRunIdentityColor('run-nomodel-3', null, 'madoromi-aki-yoru')
+    )
+    expect(missingModelRuns.get('run-nomodel-4')).toBe(
+      evalRunIdentityColor('run-nomodel-4', null, 'madoromi-aki-yoru')
+    )
+    expect(missingModelRuns.get('run-nomodel-3')).not.toBe(
+      missingModelRuns.get('run-nomodel-4')
+    )
 
     // Per-run user colour override applies only to that run while leaving sibling family members intact.
     const withOverride = assignEvalRunColors(
       runs,
       'madoromi-aki-yoru',
       new Map([['run-claude-1', '#38acc2']]),
-      models
+      models,
+      names
     )
     expect(withOverride.get('run-claude-1')).toBe('#38acc2')
     expect(withOverride.get('run-claude-2')).toBe(colors.get('run-claude-2'))
+
+    try {
+      graphColorOverrides.set(EVAL_COLOR_SCOPE, 'run-gem-1', '#4b7535')
+      expect(
+        evalRunIdentityColor('run-gem-1', 'Gemini Neon', 'madoromi-aki-yoru')
+      ).toBe('#4b7535')
+    } finally {
+      graphColorOverrides.set(EVAL_COLOR_SCOPE, 'run-gem-1', null)
+    }
   })
 
   it('groups k>1 Compare runs into case -> run -> repeat -> step while preserving k=1 case -> run -> step', () => {
@@ -3185,12 +3284,23 @@ describe('eval-compare pure comparison helpers', () => {
     })
     expect(resolveCompareTargetRunID(model, rep2Key)).toBe('run-target')
     const repSel = resolveCompareSelection(model, rep2Key)
-    expect(repSel?.kind).toBe('detail')
-    if (repSel?.kind === 'detail') {
-      expect(repSel.selection.kind).toBe('repeat')
-      if (repSel.selection.kind === 'repeat') {
-        expect(repSel.selection.result.id).toBe('t-r2')
-        expect(repSel.selection.repeatIndex).toBe(1)
+    expect(repSel).toEqual({
+      kind: 'compare',
+      row: model.rows[0]!,
+      repeatOrdinal: 2,
+    })
+
+    const orphanModel = { ...model, rows: [] }
+    const fallbackRepSel = resolveCompareSelection(
+      orphanModel,
+      compareRepeatRowID('c-k3', 'run-base', 'b-r2')
+    )
+    expect(fallbackRepSel?.kind).toBe('detail')
+    if (fallbackRepSel?.kind === 'detail') {
+      expect(fallbackRepSel.selection.kind).toBe('repeat')
+      if (fallbackRepSel.selection.kind === 'repeat') {
+        expect(fallbackRepSel.selection.result.id).toBe('b-r2')
+        expect(fallbackRepSel.selection.repeatIndex).toBe(1)
       }
     }
 
@@ -3214,7 +3324,7 @@ describe('eval-compare pure comparison helpers', () => {
     expect(rep1Row).toMatchObject({
       kind: 'repeat',
       depth: 2,
-      label: '#1',
+      label: 'Trial 1',
       dot: 'pass',
       subtreeCollapsed: true,
     })
@@ -3226,7 +3336,7 @@ describe('eval-compare pure comparison helpers', () => {
     expect(rep2Row).toMatchObject({
       kind: 'repeat',
       depth: 2,
-      label: '#2',
+      label: 'Trial 2',
       dot: 'fail',
       hasError: true,
       subtreeCollapsed: true,
@@ -3478,5 +3588,61 @@ describe('eval-compare pure comparison helpers', () => {
     expect(targetRep1.graderTones?.get('grader:reward')).toBe('improved')
     expect(targetRep2.graderTones?.get('grader:reward')).toBe('fail')
     expect(targetRep3.graderTones?.get('grader:reward')).toBe('default')
+
+    // Unhydrated k=1 Compare rows propagate res.hasToolError || res.hasError onto stepsBar.hasError.
+    const errBase = makeRun({
+      id: 'run-b-err',
+      name: 'base',
+      cases: [
+        makeCase({
+          id: 'c-err',
+          sourceCaseID: 'c-err',
+          results: [
+            makeResult({
+              id: 'r-err',
+              stepCount: 4,
+              steps: [],
+              hasError: false,
+              hasToolError: true,
+            }),
+          ],
+        }),
+      ],
+    })
+    const okCand = makeRun({
+      id: 'run-c-ok',
+      name: 'cand',
+      cases: [
+        makeCase({
+          id: 'c-err-2',
+          sourceCaseID: 'c-err',
+          results: [
+            makeResult({
+              id: 'r-ok',
+              stepCount: 3,
+              steps: [],
+              hasError: false,
+              hasToolError: false,
+            }),
+          ],
+        }),
+      ],
+    })
+    const errCmpModel = buildEvalComparison(errBase, [okCand])
+    const errCmpRows = buildEvalCompareTreeRows(
+      errCmpModel,
+      errCmpModel.rows,
+      new Set(),
+      new Set(),
+      new Map()
+    )
+    expect(
+      errCmpRows.find(r => r.id === compareRunRowID('c-err', 'run-b-err'))
+        ?.stepsBar?.hasError
+    ).toBe(true)
+    expect(
+      errCmpRows.find(r => r.id === compareRunRowID('c-err', 'run-c-ok'))
+        ?.stepsBar?.hasError
+    ).toBe(false)
   })
 })

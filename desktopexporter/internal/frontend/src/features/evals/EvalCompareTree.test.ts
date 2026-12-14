@@ -2932,6 +2932,7 @@ describe('EvalCompareTree', () => {
       localStorage.removeItem('eval-compare-tree:widths:v11')
       localStorage.removeItem('eval-compare-tree:widths:v12')
       localStorage.removeItem('eval-compare-tree:widths:v13')
+      localStorage.removeItem('eval-compare-tree:widths:v14')
     }
   })
 
@@ -2985,7 +2986,7 @@ describe('EvalCompareTree', () => {
     withoutExit.unmount()
   })
 
-  it('expands k>1 Compare runs into #1, #2 attempt rows before tool steps and falls back step -> repeat -> run on collapse', async () => {
+  it('expands k>1 Compare runs into Trial 1, Trial 2 attempt rows before tool steps and falls back step -> repeat -> run on collapse', async () => {
     const baseRun = makeRun('run-base', 'gpt-5-base', [
       makeCase({
         id: 'c-1',
@@ -3107,7 +3108,7 @@ describe('EvalCompareTree', () => {
     expect(stepsHeader).toHaveClass('text-right')
     expect(candRunRow.querySelectorAll('td')[1]).toHaveClass('text-right')
 
-    // Expand run -> reveals #1 and #2 collapsed by default with per-attempt barcodes and unique group labels.
+    // Expand run -> reveals Trial 1 and Trial 2 collapsed by default with per-attempt barcodes and unique group labels.
     await fireEvent.click(
       within(candRunRow).getByRole('button', {
         name: 'Expand claude-cand, 2 attempts',
@@ -3122,7 +3123,9 @@ describe('EvalCompareTree', () => {
     expect(rep1Row).toHaveAttribute('aria-level', '3')
     expect(rep2Row).toHaveAttribute('aria-level', '3')
     expect(
-      within(rep2Row).getByRole('group', { name: 'Steps for claude-cand #2' })
+      within(rep2Row).getByRole('group', {
+        name: 'Steps for claude-cand Trial 2',
+      })
     ).toBeVisible()
     expect(within(rep2Row).getByText('0.00')).toBeVisible()
     expect(within(rep2Row).getByText('(Fail)')).toBeVisible()
@@ -3130,11 +3133,11 @@ describe('EvalCompareTree', () => {
       grid.querySelectorAll('tr[data-eval-compare-row-id*=":step:"]')
     ).toHaveLength(0)
 
-    // Clicking repeat row selects #2 cleanly.
+    // Clicking repeat row selects Trial 2 cleanly.
     await fireEvent.click(rep2Row)
     expect(rep2Row).toHaveAttribute('aria-selected', 'true')
 
-    // Clicking #2's StepsBarcode pill expands #2 and directly selects target step s-c-2b without repeating "#2" qualifiers.
+    // Clicking Trial 2's StepsBarcode pill expands Trial 2 and directly selects target step s-c-2b without repeating "Trial 2" qualifiers.
     const rep2Pills = rep2Row.querySelectorAll('button.seg-pill')
     await fireEvent.click(rep2Pills[rep2Pills.length - 1]!)
     const stepRowID = compareStepRowID('c-1', 'run-cand', 'r-c-2', 's-c-2b')
@@ -3144,11 +3147,11 @@ describe('EvalCompareTree', () => {
     expect(stepRow).toHaveAttribute('aria-level', '4')
     expect(stepRow).toHaveAttribute('aria-selected', 'true')
     expect(stepRow).toHaveTextContent('query_pgbouncer')
-    expect(stepRow.textContent).not.toContain('#2')
+    expect(stepRow.textContent).not.toContain('Trial 2')
 
-    // Collapse #2 -> falls back selection to #2 repeat row; collapse run -> falls back to run row.
+    // Collapse Trial 2 -> falls back selection to Trial 2 repeat row; collapse run -> falls back to run row.
     await fireEvent.click(
-      within(rep2Row).getByRole('button', { name: 'Collapse #2, 2 steps' })
+      within(rep2Row).getByRole('button', { name: 'Collapse Trial 2, 2 steps' })
     )
     expect(rep2Row).toHaveAttribute('aria-selected', 'true')
     await fireEvent.click(
@@ -3465,6 +3468,214 @@ describe('EvalCompareTree', () => {
         Object.defineProperty(HTMLElement.prototype, 'clientWidth', desc)
       }
       localStorage.removeItem('eval-compare-tree:widths:v13')
+      localStorage.removeItem('eval-compare-tree:widths:v14')
     }
+  })
+
+  it('highlights failed StepsBarcode pills and step counts on collapsed unhydrated rows using stepErrorFacets orders', () => {
+    const baseRun = makeRun('run-base', 'base', [
+      makeCase({
+        id: 'c-base',
+        sourceCaseID: 'case-1',
+        name: 'collapsed-error-case',
+        results: [
+          makeResult({
+            id: 'res-base',
+            stepCount: 4,
+            steps: [],
+            hasError: true,
+            hasToolError: true,
+          }),
+        ],
+      }),
+    ])
+    const candRun = makeRun('run-cand', 'cand', [
+      makeCase({
+        id: 'c-cand',
+        sourceCaseID: 'case-1',
+        name: 'collapsed-error-case',
+        results: [
+          makeResult({
+            id: 'res-cand',
+            stepCount: 4,
+            steps: [],
+            hasError: false,
+            hasToolError: false,
+          }),
+        ],
+      }),
+    ])
+
+    const view = renderWithContexts(EvalCompareTree, {
+      baseRun,
+      targetRuns: [candRun],
+      runColors: new Map([
+        ['run-base', '#6e8efb'],
+        ['run-cand', '#f0a65b'],
+      ]),
+      stepErrorFacets: {
+        totalFailingSteps: 1,
+        totalAffectedCases: 1,
+        toolFacets: [],
+        errorPatterns: [],
+        matches: [
+          {
+            runID: 'run-base',
+            caseID: 'c-base',
+            compareKey: 'case-1',
+            resultID: 'res-base',
+            stepKind: 'tool',
+            stepName: 'bash',
+            patternKey: 'pat-exit',
+            hitCount: 1,
+            firstStepID: 'st-2',
+            firstStepOrder: 1,
+            firstTraceId: null,
+            firstSpanId: null,
+          },
+        ],
+      },
+    })
+
+    const grid = screen.getByRole('treegrid', {
+      name: 'Evaluation run comparison',
+    })
+    const baseRow = grid.querySelector<HTMLElement>(
+      'tr[data-eval-compare-row-id="run:c-base:run-base"]'
+    )!
+    const basePills = [
+      ...baseRow.querySelectorAll<HTMLButtonElement>('button.seg-pill'),
+    ]
+    expect(basePills.map(p => p.classList.contains('seg-pill--err'))).toEqual([
+      false,
+      true,
+      false,
+      false,
+    ])
+    expect(baseRow.querySelector('.eval-steps-cell__count')).toHaveClass(
+      'text-error'
+    )
+
+    const candRow = grid.querySelector<HTMLElement>(
+      'tr[data-eval-compare-row-id="run:c-base:run-cand"]'
+    )!
+    expect(candRow.querySelectorAll('button.seg-pill--err')).toHaveLength(0)
+    expect(candRow.querySelector('.eval-steps-cell__count')).not.toHaveClass(
+      'text-error'
+    )
+
+    view.unmount()
+  })
+
+  it('highlights both Base and partner Trial N rows on repeat selection and expands/selects target rows via revealSelectionRequest', async () => {
+    const baseRun = makeRun('run-base', 'sonnet-base', [
+      makeCase({
+        id: 'c-k2',
+        sourceCaseID: 'c-k2',
+        name: 'multi-trial-pair',
+        results: [
+          makeResult({ id: 'b-r1', repeatIndex: 0 }),
+          makeResult({ id: 'b-r2', repeatIndex: 1 }),
+        ],
+      }),
+    ])
+    const cand1Run = makeRun('run-cand-1', 'qwen-cand-1', [
+      makeCase({
+        id: 'c-k2-t1',
+        sourceCaseID: 'c-k2',
+        name: 'multi-trial-pair',
+        results: [
+          makeResult({ id: 't1-r1', repeatIndex: 0 }),
+          makeResult({ id: 't1-r2', repeatIndex: 1 }),
+        ],
+      }),
+    ])
+    const cand2Run = makeRun('run-cand-2', 'gemini-cand-2', [
+      makeCase({
+        id: 'c-k2-t2',
+        sourceCaseID: 'c-k2',
+        name: 'multi-trial-pair',
+        results: [
+          makeResult({ id: 't2-r1', repeatIndex: 0 }),
+          makeResult({ id: 't2-r2', repeatIndex: 1 }),
+        ],
+      }),
+    ])
+
+    const runColors = new Map([
+      ['run-base', '#68a5d5'],
+      ['run-cand-1', '#caace5'],
+      ['run-cand-2', '#f0a65b'],
+    ])
+
+    const view = renderWithContexts(EvalCompareTree, {
+      baseRun,
+      targetRuns: [cand1Run, cand2Run],
+      activeTargetRunID: 'run-cand-2',
+      runColors,
+      revealSelectionRequest: null,
+    })
+
+    const grid = screen.getByRole('treegrid', {
+      name: 'Evaluation run comparison',
+    })
+
+    // Reveal Trial 2 for Base -> uncollapses case, expands Base and active partner run-cand-2,
+    // selects Base Trial 2, and highlights both Base Trial 2 and Partner Trial 2 rows cleanly.
+    await view.rerender({
+      component: EvalCompareTree,
+      componentProps: {
+        baseRun,
+        targetRuns: [cand1Run, cand2Run],
+        activeTargetRunID: 'run-cand-2',
+        runColors,
+        revealSelectionRequest: {
+          nonce: 1,
+          caseID: 'c-k2',
+          runID: 'run-base',
+          repeatOrdinal: 2,
+        },
+      },
+    })
+
+    const baseTrial2 = grid.querySelector<HTMLElement>(
+      `tr[data-eval-compare-row-id="${compareRepeatRowID('c-k2', 'run-base', 'b-r2')}"]`
+    )!
+    const cand2Trial2 = grid.querySelector<HTMLElement>(
+      `tr[data-eval-compare-row-id="${compareRepeatRowID('c-k2', 'run-cand-2', 't2-r2')}"]`
+    )!
+    expect(baseTrial2).toHaveClass('table-row--selected')
+    expect(baseTrial2).toHaveAttribute('aria-selected', 'true')
+    expect(baseTrial2).toHaveAttribute('tabindex', '0')
+    expect(cand2Trial2).toHaveClass('table-row--selected')
+    expect(cand2Trial2).toHaveAttribute('aria-selected', 'true')
+    expect(cand2Trial2).toHaveAttribute('tabindex', '-1')
+
+    // Reveal Run row directly when repeatOrdinal is null.
+    await view.rerender({
+      component: EvalCompareTree,
+      componentProps: {
+        baseRun,
+        targetRuns: [cand1Run, cand2Run],
+        activeTargetRunID: 'run-cand-2',
+        runColors,
+        revealSelectionRequest: {
+          nonce: 2,
+          caseID: 'c-k2',
+          runID: 'run-cand-1',
+          repeatOrdinal: null,
+        },
+      },
+    })
+
+    const cand1RunRow = grid.querySelector<HTMLElement>(
+      `tr[data-eval-compare-row-id="${compareRunRowID('c-k2', 'run-cand-1')}"]`
+    )!
+    expect(cand1RunRow).toHaveClass('table-row--selected')
+    expect(cand1RunRow).toHaveAttribute('aria-selected', 'true')
+    expect(baseTrial2).not.toHaveClass('table-row--selected')
+    expect(cand2Trial2).not.toHaveClass('table-row--selected')
+
+    view.unmount()
   })
 })

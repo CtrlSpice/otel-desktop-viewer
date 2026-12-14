@@ -545,31 +545,12 @@ describe('eval-details pure helpers', () => {
     expect(sel?.kind).toBe('case')
     if (sel?.kind !== 'case') throw new Error('expected case selection')
 
+    // Multi-trial case selection omits result.extras and concatenated explanations while retaining case.metadata.
     expect(buildEvalStoredMetadataAttributes(sel)).toEqual([
       {
         id: 'case:metadata',
         key: 'metadata',
         value: { kind: 'string', value: 'case-primitive-meta' },
-      },
-      {
-        id: 'case:extras:cluster',
-        key: 'cluster',
-        value: { kind: 'string', value: 'prod-1' },
-        origin: undefined,
-      },
-      {
-        id: 'repeat:rep-1:extras:1:worker',
-        key: 'worker',
-        qualifier: '#1',
-        value: { kind: 'string', value: 'node-a' },
-        origin: undefined,
-      },
-      {
-        id: 'repeat:rep-2:extras:1:worker',
-        key: 'worker',
-        qualifier: '#2',
-        value: { kind: 'string', value: 'node-b' },
-        origin: undefined,
       },
     ])
 
@@ -580,7 +561,32 @@ describe('eval-details pure helpers', () => {
       dot: 'none',
       scoreText: '1.00',
       verdictText: '',
+      explanation: null,
     })
+
+    // Trial selection retains case.metadata alongside that trial's result.extras.
+    const repSel = resolveEvalSelection(harborRun, 'case:case-1:rep:rep-1')
+    expect(repSel?.kind).toBe('repeat')
+    if (repSel?.kind !== 'repeat') throw new Error('expected repeat selection')
+    expect(buildEvalStoredMetadataAttributes(repSel)).toEqual([
+      {
+        id: 'case:metadata',
+        key: 'metadata',
+        value: { kind: 'string', value: 'case-primitive-meta' },
+      },
+      {
+        id: 'repeat:rep-1:extras:0:cluster',
+        key: 'cluster',
+        value: { kind: 'string', value: 'prod-1' },
+        origin: undefined,
+      },
+      {
+        id: 'repeat:rep-1:extras:1:worker',
+        key: 'worker',
+        value: { kind: 'string', value: 'node-a' },
+        origin: undefined,
+      },
+    ])
   })
 
   it('extracts atomic (traceId, spanId) pairs without orphan spans or cross-owner mixing across case, repeat, loop, and step selections', () => {
@@ -924,7 +930,7 @@ describe('EvalDetails component', () => {
       '.detail-bubble__heading'
     )!
     expect(bubbleHeading).toHaveTextContent('Step')
-    expect(bubbleHeading).toHaveTextContent('· #2')
+    expect(bubbleHeading).toHaveTextContent('· step 2')
     expect(document.querySelector('.active-step-banner')).toBeNull()
     expect(document.querySelector('.eval-step-chart')).toBeNull()
     expect(screen.queryByRole('group', { name: 'step navigation' })).toBeNull()
@@ -932,7 +938,7 @@ describe('EvalDetails component', () => {
     const stepFields = screen.getByRole('table', {
       name: 'Selected step fields',
     })
-    const stepRow = within(stepFields).getByRole('group', { name: 'step' })
+    const stepRow = within(stepFields).getByRole('group', { name: 'tool' })
     expect(stepRow).toHaveTextContent('kubectl_logs')
     expect(stepFields).toHaveTextContent('pod log stream timed out')
     expect(stepFields).toHaveTextContent('exit code 1')
@@ -1009,7 +1015,7 @@ describe('EvalDetails component', () => {
     view.unmount()
   })
 
-  it('renders error_message as plain DetailProperty on multi-repeat cases and omits empty Metadata', () => {
+  it('omits multi-repeat error_message/output on Test case selection and renders Trial metrics before inherited context on Trial selection', async () => {
     const baseRun = makeDetailRun()
     const multiRepeatRun: EvalRunDetail = {
       ...baseRun,
@@ -1045,11 +1051,38 @@ describe('EvalDetails component', () => {
       loading: false,
     })
 
+    // Multi-repeat case selection omits per-trial errors/outputs while Trial 1 surfaces them along with Trial metrics before inherited context.
     expect(document.querySelector('.eval-details__error-section')).toBeNull()
-    expect(screen.getByText('sandbox timed out on attempt 1')).toBeVisible()
+    expect(screen.queryByText('sandbox timed out on attempt 1')).toBeNull()
     expect(
       screen.queryByRole('table', { name: 'Test case metadata' })
     ).toBeNull()
+
+    const rep1Sel = resolveEvalSelection(
+      multiRepeatRun,
+      'case:case-1:rep:rep-a'
+    )
+    await view.rerender({
+      component: EvalDetails,
+      componentProps: {
+        selection: rep1Sel,
+        loading: false,
+      },
+    })
+    expect(screen.getByText('sandbox timed out on attempt 1')).toBeVisible()
+    const repFields = screen.getByRole('table', { name: 'Test case fields' })
+    const orderedFields = [
+      ...repFields.querySelectorAll<HTMLElement>('tr[data-field]'),
+    ].map(tr => tr.getAttribute('data-field'))
+    expect(orderedFields).toEqual([
+      'error_message',
+      'output',
+      'duration',
+      'tokens',
+      'cost',
+      'input',
+      'target',
+    ])
 
     view.unmount()
   })
@@ -1139,12 +1172,12 @@ describe('EvalDetails component', () => {
       '.detail-bubble__heading'
     )!
     expect(summary).toHaveTextContent('Step')
-    expect(summary).toHaveTextContent('· gpt-5 + desktop-viewer · #4')
+    expect(summary).toHaveTextContent('· gpt-5 + desktop-viewer · step 4')
 
     const stepFields = screen.getByRole('table', {
       name: 'Selected step fields',
     })
-    const stepGroup = within(stepFields).getByRole('group', { name: 'step' })
+    const stepGroup = within(stepFields).getByRole('group', { name: 'tool' })
     expect(stepGroup).toHaveTextContent('kubectl_logs')
     expect(stepFields).toHaveTextContent('pod log stream timed out')
 
@@ -1715,7 +1748,7 @@ describe('EvalDetails component', () => {
     await fireEvent.click(within(alert).getByRole('button', { name: 'Retry' }))
     expect(onRetry).toHaveBeenCalledOnce()
 
-    // Single-result repeat omits redundant · #1 meta; multi-repeat repeat renders subtle · #1 qualifier without ×N or score summary.
+    // Single-result repeat omits redundant · Trial 1 meta; multi-repeat repeat renders subtle · Trial 1 qualifier without ×N or score summary.
     await detailsView.rerender({
       component: EvalDetails,
       componentProps: {
@@ -1752,9 +1785,9 @@ describe('EvalDetails component', () => {
         },
       },
     })
-    const qualifierEl = screen.getByTitle('· #1')
+    const qualifierEl = screen.getByTitle('· Trial 1')
     expect(qualifierEl).toHaveClass('eval-details__qualifier')
-    expect(qualifierEl).toHaveTextContent('· #1')
+    expect(qualifierEl).toHaveTextContent('· Trial 1')
     detailsView.unmount()
   })
 
@@ -2204,7 +2237,7 @@ describe('EvalDetails component', () => {
       name: 'Selected step fields',
     })
     const stepRowGroup = within(stepFieldsTable).getByRole('group', {
-      name: 'step',
+      name: 'model',
     })
     const stepTraceLink = await within(stepRowGroup).findByRole('link', {
       name: new RegExp(`Open span span-ls-m1 in trace ${sharedStepTrace}$`),
@@ -3486,11 +3519,11 @@ describe('EvalDetails component', () => {
       '.detail-bubble__heading'
     )!
     expect(heading).toHaveTextContent('Step')
-    expect(heading).toHaveTextContent('· #1')
+    expect(heading).toHaveTextContent('· step 1')
     const stepFields = screen.getByRole('table', {
       name: 'Selected step fields',
     })
-    const stepGroup = within(stepFields).getByRole('group', { name: 'step' })
+    const stepGroup = within(stepFields).getByRole('group', { name: 'model' })
     expect(stepGroup).toHaveTextContent('gpt-5')
 
     const modelOutGroup = within(stepFields).getByRole('group', {
@@ -3515,7 +3548,7 @@ describe('EvalDetails component', () => {
         loading: false,
       },
     })
-    expect(heading).toHaveTextContent('· #2')
+    expect(heading).toHaveTextContent('· step 2')
     const toolOutGroup = within(stepFields).getByRole('group', {
       name: 'output',
     })
@@ -3534,7 +3567,7 @@ describe('EvalDetails component', () => {
         loading: false,
       },
     })
-    expect(heading).toHaveTextContent('· #3')
+    expect(heading).toHaveTextContent('· step 3')
     const jsonToolGroup = within(stepFields).getByRole('group', {
       name: 'output',
     })
@@ -3639,7 +3672,7 @@ describe('EvalDetails component', () => {
     view.unmount()
   })
 
-  it('hides redundant type labels on top-level input, output, target, and error_message while keeping them on metadata and extras', async () => {
+  it('hides redundant type labels on top-level fields, test case metadata, and step extras', async () => {
     const base = makeDetailRun()
     const runWithStep = {
       ...base,
@@ -3660,6 +3693,7 @@ describe('EvalDetails component', () => {
               steps: [
                 {
                   ...base.cases[0]!.results[0]!.steps[0]!,
+                  kind: null,
                   errorMessage: 'step boom',
                   hasError: true,
                   extras: {
@@ -3691,9 +3725,9 @@ describe('EvalDetails component', () => {
     }
 
     const metaTable = screen.getByRole('table', { name: 'Test case metadata' })
-    expect(
-      metaTable.querySelector('tr[data-field="env"] .detail-property__type')
-    ).toHaveTextContent('string')
+    const metaEnvRow = metaTable.querySelector('tr[data-field="env"]')
+    expect(metaEnvRow).not.toBeNull()
+    expect(metaEnvRow?.querySelector('.detail-property__type')).toBeNull()
 
     await view.rerender({
       component: EvalDetails,
@@ -3713,14 +3747,17 @@ describe('EvalDetails component', () => {
     const stepFields = await screen.findByRole('table', {
       name: 'Selected step fields',
     })
+    expect(
+      within(stepFields).getByRole('group', { name: 'step' })
+    ).toBeVisible()
     for (const key of ['error_message', 'input', 'output']) {
       const row = stepFields.querySelector(`tr[data-field="${key}"]`)
       expect(row).not.toBeNull()
       expect(row?.querySelector('.detail-property__type')).toBeNull()
     }
-    expect(
-      stepFields.querySelector('tr[data-field="extras"] .detail-property__type')
-    ).toHaveTextContent('string')
+    const extrasRow = stepFields.querySelector('tr[data-field="extras"]')
+    expect(extrasRow).not.toBeNull()
+    expect(extrasRow?.querySelector('.detail-property__type')).toBeNull()
 
     view.unmount()
   })

@@ -55,6 +55,7 @@
   } from '../eval-tree'
   import {
     buildEvalCompareStoredMetadata,
+    compareCardSelect,
     isPresentAttributeValue,
     splitSharedCasePromptPrefix,
     type EvalCompareMetadataGroup,
@@ -78,6 +79,12 @@
     readonly repeatOrdinal: number | null
   }
 
+  type CompareCardSelectionTarget = {
+    readonly caseID: string
+    readonly runID: string
+    readonly repeatOrdinal: number | null
+  }
+
   type Props = {
     model: EvalCompareModel | null
     row: EvalCompareRow | null
@@ -90,6 +97,7 @@
     error?: string | null
     annotations?: EvalAnnotationHandlers
     onRetry?: () => void
+    onSelectComparedRun?: (target: CompareCardSelectionTarget) => void
   }
 
   let {
@@ -104,6 +112,7 @@
     error = null,
     annotations,
     onRetry,
+    onSelectComparedRun,
   }: Props = $props()
 
   function resolveAnnotationStatus(
@@ -198,6 +207,23 @@
     }
   })
 
+  function hasMultiTrialCompareRun(state: CompareDetailState): boolean {
+    return state.model.runs.some(
+      run =>
+        (state.row.entriesByRunID.get(run.id)?.evalCase.results.length ?? 0) > 1
+    )
+  }
+
+  function cardSelectAction(
+    caseID: string,
+    runID: string,
+    repeatOrdinal: number | null
+  ): (() => void) | undefined {
+    const handler = onSelectComparedRun
+    if (!handler) return undefined
+    return () => handler({ caseID, runID, repeatOrdinal })
+  }
+
   function resolveEntryRepeatResult(
     entry: EvalCompareCaseEntry | undefined,
     ordinal: number | null
@@ -238,7 +264,10 @@
     if (state.repeatOrdinal === null) {
       return {
         cell: entry.graderCells.get(graderName),
-        explanation: entry.graderExplanations.get(graderName) ?? null,
+        explanation:
+          entry.evalCase.results.length > 1
+            ? null
+            : (entry.graderExplanations.get(graderName) ?? null),
         delta: entry.graderDeltas.get(graderName) ?? null,
         traceRef: entry.graderTraceRefs.get(graderName) ?? null,
         emptyLabel: 'No grade',
@@ -329,6 +358,9 @@
   let erroredRuns = $derived.by(() => {
     const current = displayedState
     if (!current) return []
+    if (current.repeatOrdinal === null && hasMultiTrialCompareRun(current)) {
+      return []
+    }
     const out: {
       readonly runID: string
       readonly name: string
@@ -401,6 +433,9 @@
   let outputEntries = $derived.by(() => {
     const current = displayedState
     if (!current) return []
+    if (current.repeatOrdinal === null && hasMultiTrialCompareRun(current)) {
+      return []
+    }
     const out: {
       readonly runID: string
       readonly name: string
@@ -419,7 +454,7 @@
         )
         if (!scopedRes) continue
         if (rawEntry.evalCase.results.length > 1) {
-          const expectedQualifier = `#${current.repeatOrdinal}`
+          const expectedQualifier = `Trial ${current.repeatOrdinal}`
           const scopedOutputs = rawEntry.outputs
             .filter(
               item =>
@@ -623,6 +658,8 @@
   let compareMetadataGroups = $derived.by((): EvalCompareMetadataGroup[] => {
     const current = displayedState
     if (!current) return []
+    const multiTrialAtCaseLevel =
+      current.repeatOrdinal === null && hasMultiTrialCompareRun(current)
     const inputs = current.model.runs.map(run => {
       const entry = current.row.entriesByRunID.get(run.id)
       const scopedRes =
@@ -635,7 +672,12 @@
               ...entry.evalCase,
               results: scopedRes ? [scopedRes] : [],
             }
-          : entry.evalCase
+          : multiTrialAtCaseLevel
+            ? {
+                ...entry.evalCase,
+                results: [],
+              }
+            : entry.evalCase
         : null
       return {
         runID: run.id,
@@ -736,10 +778,14 @@
   attemptLabel: string | null
 )}
   {@const cardText = attributeValueCopy(outItem.value)}
+  {@const onSelect = cardSelectAction(caseID, item.runID, activeRepeatOrdinal)}
   <div
     class="stacked-output-card"
+    data-is-base={item.isBase ? 'true' : 'false'}
     data-compare-side={side ?? undefined}
+    data-clickable={onSelect ? 'true' : undefined}
     style:--run-color={colorForRun(item.runID)}
+    use:compareCardSelect={onSelect}
   >
     <div class="stacked-output-card__head">
       <GraphColorPicker
@@ -839,7 +885,7 @@
         <span
           class="eval-compare-details__repeat text-sm text-subtle tabular-nums"
         >
-          · #{activeRepeatOrdinal}
+          · Trial {activeRepeatOrdinal}
         </span>
       {/if}
     {/snippet}
@@ -945,14 +991,22 @@
                         {@const explanation = gradeDisplay.explanation}
                         {@const delta = gradeDisplay.delta}
                         {@const graderTraceRef = gradeDisplay.traceRef}
+                        {@const gradeSelect = cardSelectAction(
+                          active.row.caseID,
+                          run.id,
+                          activeRepeatOrdinal
+                        )}
                         <div
                           class="compare-grade-item"
+                          data-is-base={isBase ? 'true' : 'false'}
                           data-compare-side={active.model.runs.length === 2
                             ? isBase
                               ? 'base'
                               : 'target'
                             : undefined}
+                          data-clickable={gradeSelect ? 'true' : undefined}
                           style:--run-color={colorForRun(run.id)}
+                          use:compareCardSelect={gradeSelect}
                         >
                           <div class="compare-grade-head">
                             <GraphColorPicker
@@ -1033,14 +1087,22 @@
                   class:compare-read-pair={active.model.runs.length === 2}
                 >
                   {#each erroredRuns as errRun (errRun.runID)}
+                    {@const errSelect = cardSelectAction(
+                      active.row.caseID,
+                      errRun.runID,
+                      activeRepeatOrdinal
+                    )}
                     <div
                       class="compare-error-row"
+                      data-is-base={errRun.isBase ? 'true' : 'false'}
                       data-compare-side={active.model.runs.length === 2
                         ? errRun.isBase
                           ? 'base'
                           : 'target'
                         : undefined}
+                      data-clickable={errSelect ? 'true' : undefined}
                       style:--run-color={colorForRun(errRun.runID)}
+                      use:compareCardSelect={errSelect}
                     >
                       <div class="compare-error-row__head">
                         <GraphColorPicker
@@ -1172,6 +1234,11 @@
                         markdown={true}
                         sourceKey={`${encodeURIComponent(item.runID)}:${encodeURIComponent(active.row.caseID)}:input`}
                         path={`input-${item.runID}`}
+                        onSelect={cardSelectAction(
+                          active.row.caseID,
+                          item.runID,
+                          activeRepeatOrdinal
+                        )}
                       />
                     {/each}
                   </div>
@@ -1339,11 +1406,21 @@
                           </EvalInlineDiff>
                         </div>
                       {:else}
+                        {@const fallbackOutSelect = cardSelectAction(
+                          active.row.caseID,
+                          targetOutputEntry.runID,
+                          activeRepeatOrdinal
+                        )}
                         <div
                           class="stacked-output-card"
+                          data-is-base="false"
+                          data-clickable={fallbackOutSelect
+                            ? 'true'
+                            : undefined}
                           style:--run-color={colorForRun(
                             targetOutputEntry.runID
                           )}
+                          use:compareCardSelect={fallbackOutSelect}
                         >
                           <div class="stacked-output-card__head">
                             <GraphColorPicker
@@ -1438,6 +1515,11 @@
                       markdown={true}
                       sourceKey={`${encodeURIComponent(item.runID)}:${encodeURIComponent(active.row.caseID)}:target`}
                       path={`target-${item.runID}`}
+                      onSelect={cardSelectAction(
+                        active.row.caseID,
+                        item.runID,
+                        activeRepeatOrdinal
+                      )}
                     />
                   {/each}
                 </div>
@@ -1498,6 +1580,7 @@
                               fieldType={group.sharedValue.kind}
                               typedValue={group.sharedValue}
                               jsonText={structuredValueText(group.sharedValue)}
+                              showType={false}
                               fieldKind="attribute"
                               fieldSource="eval"
                               sourceKey={active}
@@ -1590,6 +1673,11 @@
                                     value={item.row.value}
                                     sourceKey={`${encodeURIComponent(item.row.runID)}:${encodeURIComponent(active.row.caseID)}:${encodeURIComponent(item.id)}`}
                                     path={`${group.key}-${item.row.id}`}
+                                    onSelect={cardSelectAction(
+                                      active.row.caseID,
+                                      item.row.runID,
+                                      activeRepeatOrdinal
+                                    )}
                                   />
                                 </div>
                               {/if}
@@ -1610,6 +1698,11 @@
                                     value={item.baseRow.value}
                                     sourceKey={`${encodeURIComponent(item.baseRow.runID)}:${encodeURIComponent(active.row.caseID)}:${encodeURIComponent(item.baseRow.id)}`}
                                     path={`${group.key}-${item.baseRow.id}`}
+                                    onSelect={cardSelectAction(
+                                      active.row.caseID,
+                                      item.baseRow.runID,
+                                      activeRepeatOrdinal
+                                    )}
                                   />
                                   <CompareStepTintedCard
                                     runName={item.targetRow.label}
@@ -1621,6 +1714,11 @@
                                     value={item.targetRow.value}
                                     sourceKey={`${encodeURIComponent(item.targetRow.runID)}:${encodeURIComponent(active.row.caseID)}:${encodeURIComponent(item.targetRow.id)}`}
                                     path={`${group.key}-${item.targetRow.id}`}
+                                    onSelect={cardSelectAction(
+                                      active.row.caseID,
+                                      item.targetRow.runID,
+                                      activeRepeatOrdinal
+                                    )}
                                   />
                                 </div>
                               {:else if pairing.canDiff}
@@ -1635,6 +1733,11 @@
                                     value={item.row.value}
                                     sourceKey={`${encodeURIComponent(item.row.runID)}:${encodeURIComponent(active.row.caseID)}:${encodeURIComponent(item.row.id)}`}
                                     path={`${group.key}-${item.row.id}`}
+                                    onSelect={cardSelectAction(
+                                      active.row.caseID,
+                                      item.row.runID,
+                                      activeRepeatOrdinal
+                                    )}
                                   />
                                 </div>
                               {:else}
@@ -1656,6 +1759,11 @@
                                     value={item.row.value}
                                     sourceKey={`${encodeURIComponent(item.row.runID)}:${encodeURIComponent(active.row.caseID)}:${encodeURIComponent(item.row.id)}`}
                                     path={`${group.key}-${item.row.id}`}
+                                    onSelect={cardSelectAction(
+                                      active.row.caseID,
+                                      item.row.runID,
+                                      activeRepeatOrdinal
+                                    )}
                                   />
                                 </div>
                               {/if}
@@ -1828,6 +1936,42 @@
     gap: 0.25rem;
     transition: background-color var(--motion-feedback-duration)
       var(--motion-settle-easing);
+  }
+
+  .compare-grade-item[data-clickable='true'],
+  .stacked-output-card[data-clickable='true'],
+  .compare-error-row[data-clickable='true'] {
+    cursor: pointer;
+  }
+
+  .compare-grade-item[data-is-base='true'],
+  .stacked-output-card[data-is-base='true'],
+  .compare-error-row[data-is-base='true'] {
+    --eval-run-tint-pct: 3.5%;
+  }
+
+  .compare-grade-item[data-is-base='false'],
+  .stacked-output-card[data-is-base='false'],
+  .compare-error-row[data-is-base='false'] {
+    --eval-run-tint-pct: 7.5%;
+  }
+
+  :global(html[data-color-scheme='light'])
+    :is(
+      .compare-grade-item[data-is-base='true'],
+      .stacked-output-card[data-is-base='true'],
+      .compare-error-row[data-is-base='true']
+    ) {
+    --eval-run-tint-pct: 3%;
+  }
+
+  :global(html[data-color-scheme='light'])
+    :is(
+      .compare-grade-item[data-is-base='false'],
+      .stacked-output-card[data-is-base='false'],
+      .compare-error-row[data-is-base='false']
+    ) {
+    --eval-run-tint-pct: 6.25%;
   }
 
   .compare-grade-item:hover,

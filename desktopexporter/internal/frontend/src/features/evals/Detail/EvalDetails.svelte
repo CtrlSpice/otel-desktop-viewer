@@ -342,18 +342,7 @@
         ? [{ id: only.id, value: only.output }]
         : []
     }
-    const entries: OutputEntry[] = []
-    for (let idx = 0; idx < results.length; idx++) {
-      const res = results[idx]
-      if (isPresentAttributeValue(res.output)) {
-        entries.push({
-          id: res.id,
-          qualifier: `#${(res.repeatIndex ?? idx) + 1}`,
-          value: res.output,
-        })
-      }
-    }
-    return entries
+    return []
   })
 
   let caseErrors = $derived.by((): ErrorEntry[] => {
@@ -371,19 +360,7 @@
       const msg = only.errorMessage?.trim()
       return msg ? [{ id: only.id, message: msg }] : []
     }
-    const entries: ErrorEntry[] = []
-    for (let idx = 0; idx < results.length; idx++) {
-      const res = results[idx]
-      const msg = res.errorMessage?.trim()
-      if (msg) {
-        entries.push({
-          id: res.id,
-          qualifier: `#${(res.repeatIndex ?? idx) + 1}`,
-          message: msg,
-        })
-      }
-    }
-    return entries
+    return []
   })
 
   let caseTarget = $derived.by((): AttributeValue | null => {
@@ -445,12 +422,51 @@
       : null
   )
 
+  const repeatDuration = $derived(
+    effectiveSelection?.kind === 'repeat'
+      ? effectiveSelection.result.duration
+      : null
+  )
+  const repeatTokenParts = $derived.by(() => {
+    const current = effectiveSelection
+    if (current?.kind !== 'repeat') return null
+    const res = current.result
+    return splitTokenBreakdown(
+      res.totalTokens,
+      res.inputTokens,
+      res.outputTokens,
+      res.cacheTokens ?? null,
+      res.reasoningTokens ?? null
+    )
+  })
+  const repeatTokensCopy = $derived.by(() => {
+    if (!repeatTokenParts) return null
+    return repeatTokenParts.detailText
+      ? `${repeatTokenParts.primaryText} ${repeatTokenParts.detailText}`
+      : repeatTokenParts.primaryText
+  })
+  const repeatCostText = $derived.by(() => {
+    const current = effectiveSelection
+    if (current?.kind !== 'repeat') return null
+    return formatSingleCost(
+      current.result.cost,
+      current.result.costCurrency ?? current.run.costCurrency
+    )
+  })
+  const repeatHasMetrics = $derived(
+    effectiveSelection?.kind === 'repeat' &&
+      (repeatDuration !== null ||
+        repeatTokenParts !== null ||
+        repeatCostText !== null)
+  )
+
   const hasResultsBody = $derived(
     effectiveSelection?.kind === 'step'
       ? true
       : graders.length > 0 ||
           caseErrors.length > 0 ||
           caseOutputs.length > 0 ||
+          repeatHasMetrics ||
           Boolean(caseTarget) ||
           Boolean(caseInput) ||
           storedMetadataAttributes.length > 0 ||
@@ -544,16 +560,16 @@
       }
       if (activeSelection.kind === 'step') {
         if (activeSelection.evalCase.results.length > 1) {
-          parts.push(`· #${resolvedRepeatIndex + 1}`)
+          parts.push(`· Trial ${resolvedRepeatIndex + 1}`)
           parts.push(`· step ${resolvedStepIndex + 1}`)
         } else {
-          parts.push(`· #${resolvedStepIndex + 1}`)
+          parts.push(`· step ${resolvedStepIndex + 1}`)
         }
       } else if (
         activeSelection.kind === 'repeat' &&
         activeSelection.evalCase.results.length > 1
       ) {
-        parts.push(`· #${activeSelection.repeatIndex + 1}`)
+        parts.push(`· Trial ${activeSelection.repeatIndex + 1}`)
       }
       return parts.length > 0 ? parts.join(' ') : null
     })()}
@@ -633,6 +649,7 @@
         {#if activeSelection.kind === 'step'}
           {@const step = activeSelection.step}
           {@const stepFailed = isEvalStepFailed(step)}
+          {@const stepFieldName = step.kind?.trim().toLowerCase() || 'step'}
           {@const stepLabel = stepDisplayName(step)}
           {@const stepTraceRef = atomicTraceRef(step)}
           {@const stepError = step.errorMessage?.trim() || null}
@@ -676,7 +693,7 @@
               >
                 <tbody>
                   <DetailProperty
-                    fieldName="step"
+                    fieldName={stepFieldName}
                     fieldType=""
                     fieldValue={stepLabel}
                     showType={false}
@@ -837,6 +854,7 @@
                       fieldType={attr.value.kind}
                       typedValue={attr.value}
                       jsonText={structuredValueText(attr.value)}
+                      showType={false}
                       fieldKind="attribute"
                       fieldSource="eval"
                       sourceKey={activeSelection}
@@ -892,79 +910,161 @@
               </section>
             {/if}
 
-            {#if caseErrors.length > 0 || caseOutputs.length > 0 || caseTarget || caseInput}
+            {#if caseErrors.length > 0 || caseOutputs.length > 0 || repeatHasMetrics || caseTarget || caseInput}
+              {#snippet caseErrorRows(
+                sourceSel: Extract<
+                  EvalDetailSelection,
+                  { kind: 'case' | 'repeat' }
+                >
+              )}
+                {#each caseErrors as entry (entry.id)}
+                  <DetailProperty
+                    fieldName="error_message"
+                    qualifier={entry.qualifier}
+                    fieldType="string"
+                    fieldValue={entry.message}
+                    valueColor="var(--color-error)"
+                    showType={false}
+                    sourceKey={sourceSel}
+                  />
+                {/each}
+              {/snippet}
+              {#snippet caseInputRow(
+                sourceSel: Extract<
+                  EvalDetailSelection,
+                  { kind: 'case' | 'repeat' }
+                >
+              )}
+                {#if caseInput}
+                  {#if splitCaseInput && caseInput.kind === 'string'}
+                    <DetailProperty
+                      fieldName="input"
+                      fieldType={caseInput.kind}
+                      fieldValue={splitCaseInput.body}
+                      copyValue={caseInput.value}
+                      showType={false}
+                      clampValue={false}
+                      markdown={true}
+                      sourceKey={sourceSel}
+                    >
+                      {#snippet value()}
+                        <SharedPromptValue
+                          prefix={splitCaseInput.prefix}
+                          body={splitCaseInput.body}
+                          path="input"
+                          resetKey={sourceSel.evalCase.id}
+                        />
+                      {/snippet}
+                    </DetailProperty>
+                  {:else}
+                    <DetailProperty
+                      fieldName="input"
+                      fieldType={caseInput.kind}
+                      typedValue={caseInput}
+                      jsonText={structuredValueText(caseInput)}
+                      showType={false}
+                      markdown={true}
+                      sourceKey={sourceSel}
+                    />
+                  {/if}
+                {/if}
+              {/snippet}
+              {#snippet caseOutputRows(
+                sourceSel: Extract<
+                  EvalDetailSelection,
+                  { kind: 'case' | 'repeat' }
+                >
+              )}
+                {#each caseOutputs as entry (entry.id)}
+                  <DetailProperty
+                    fieldName="output"
+                    qualifier={entry.qualifier}
+                    fieldType={entry.value.kind}
+                    typedValue={entry.value}
+                    jsonText={structuredValueText(entry.value)}
+                    showType={false}
+                    markdown={true}
+                    sourceKey={sourceSel}
+                  />
+                {/each}
+              {/snippet}
+              {#snippet caseTargetRow(
+                sourceSel: Extract<
+                  EvalDetailSelection,
+                  { kind: 'case' | 'repeat' }
+                >
+              )}
+                {#if caseTarget}
+                  <DetailProperty
+                    fieldName="target"
+                    fieldType={caseTarget.kind}
+                    typedValue={caseTarget}
+                    jsonText={structuredValueText(caseTarget)}
+                    showType={false}
+                    markdown={true}
+                    sourceKey={sourceSel}
+                  />
+                {/if}
+              {/snippet}
               <div class="eval-details__section">
                 <table
                   class="detail-fields w-full"
                   aria-label="Test case fields"
                 >
                   <tbody>
-                    {#each caseErrors as entry (entry.id)}
-                      <DetailProperty
-                        fieldName="error_message"
-                        qualifier={entry.qualifier}
-                        fieldType="string"
-                        fieldValue={entry.message}
-                        valueColor="var(--color-error)"
-                        showType={false}
-                        sourceKey={activeSelection}
-                      />
-                    {/each}
-                    {#if caseInput}
-                      {#if splitCaseInput && caseInput.kind === 'string'}
+                    {#if activeSelection.kind === 'repeat'}
+                      {@render caseErrorRows(activeSelection)}
+                      {@render caseOutputRows(activeSelection)}
+                      {#if repeatDuration !== null}
                         <DetailProperty
-                          fieldName="input"
-                          fieldType={caseInput.kind}
-                          fieldValue={splitCaseInput.body}
-                          copyValue={caseInput.value}
+                          fieldName="duration"
+                          fieldType=""
+                          fieldValue={formatDuration(repeatDuration)}
                           showType={false}
                           clampValue={false}
-                          markdown={true}
-                          sourceKey={activeSelection}
-                        >
-                          {#snippet value()}
-                            <SharedPromptValue
-                              prefix={splitCaseInput.prefix}
-                              body={splitCaseInput.body}
-                              path="input"
-                              resetKey={activeSelection.evalCase.id}
-                            />
-                          {/snippet}
-                        </DetailProperty>
-                      {:else}
-                        <DetailProperty
-                          fieldName="input"
-                          fieldType={caseInput.kind}
-                          typedValue={caseInput}
-                          jsonText={structuredValueText(caseInput)}
-                          showType={false}
-                          markdown={true}
                           sourceKey={activeSelection}
                         />
                       {/if}
-                    {/if}
-                    {#each caseOutputs as entry (entry.id)}
-                      <DetailProperty
-                        fieldName="output"
-                        qualifier={entry.qualifier}
-                        fieldType={entry.value.kind}
-                        typedValue={entry.value}
-                        jsonText={structuredValueText(entry.value)}
-                        showType={false}
-                        markdown={true}
-                        sourceKey={activeSelection}
-                      />
-                    {/each}
-                    {#if caseTarget}
-                      <DetailProperty
-                        fieldName="target"
-                        fieldType={caseTarget.kind}
-                        typedValue={caseTarget}
-                        jsonText={structuredValueText(caseTarget)}
-                        showType={false}
-                        markdown={true}
-                        sourceKey={activeSelection}
-                      />
+                      {#if repeatTokenParts && repeatTokensCopy}
+                        <DetailProperty
+                          fieldName="tokens"
+                          fieldType=""
+                          fieldValue={repeatTokensCopy}
+                          copyValue={repeatTokensCopy}
+                          showType={false}
+                          clampValue={false}
+                          sourceKey={activeSelection}
+                        >
+                          {#snippet value()}
+                            <div class="detail-property__value tabular-nums">
+                              <span>
+                                {repeatTokenParts.primaryText}
+                              </span>{#if repeatTokenParts.detailText}<span
+                                  class="text-subtle"
+                                >
+                                  {' '}{repeatTokenParts.detailText}
+                                </span>{/if}
+                            </div>
+                          {/snippet}
+                        </DetailProperty>
+                      {/if}
+                      {#if repeatCostText}
+                        <DetailProperty
+                          fieldName="cost"
+                          fieldType=""
+                          fieldValue={repeatCostText}
+                          showType={false}
+                          clampValue={false}
+                          sourceKey={activeSelection}
+                        />
+                      {/if}
+                      {@render caseInputRow(activeSelection)}
+                      {@render caseTargetRow(activeSelection)}
+                    {:else}
+                      {@render caseErrorRows(activeSelection)}
+                      {@render caseInputRow(activeSelection)}
+                      {@render caseOutputRows(activeSelection)}
+                      {@render caseTargetRow(activeSelection)}
                     {/if}
                   </tbody>
                 </table>
@@ -1021,6 +1121,7 @@
                         fieldType={attr.value.kind}
                         typedValue={attr.value}
                         jsonText={structuredValueText(attr.value)}
+                        showType={false}
                         fieldKind="attribute"
                         fieldSource="eval"
                         sourceKey={activeSelection}

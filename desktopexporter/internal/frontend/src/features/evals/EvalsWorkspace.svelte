@@ -292,7 +292,9 @@
   import EvalDrawerFacetSection from './EvalDrawerFacetSection.svelte'
   import EvalRunCard from './EvalRunCard.svelte'
   import EvalRunTree from './EvalRunTree.svelte'
-  import EvalCompareTree from './EvalCompareTree.svelte'
+  import EvalCompareTree, {
+    type EvalCompareRevealSelectionRequest,
+  } from './EvalCompareTree.svelte'
   import EvalStepIcon from './EvalStepIcon.svelte'
   import {
     buildEvalComparison,
@@ -742,6 +744,9 @@
   const EMPTY_COMPARE_RUN_IDS: readonly string[] = []
   let selectedCompareRowID = $state<string | null>(null)
   let focusedCompareTargetRunID = $state<string | null>(null)
+  let compareRevealNonce = 0
+  let compareRevealRequest =
+    $state.raw<EvalCompareRevealSelectionRequest | null>(null)
   let showCompareBackdrops = $state(true)
   overviewPreference.syncFromStorage()
   let overviewOpen = $derived(overviewPreference.open)
@@ -973,6 +978,9 @@
     for (const run of runs) {
       ids.add(run.id)
     }
+    for (const run of overviewRuns) {
+      ids.add(run.id)
+    }
     if (displayedRun) ids.add(displayedRun.id)
     for (const id of compareTargetIDs) {
       ids.add(id)
@@ -990,6 +998,11 @@
     for (const run of runs) {
       map.set(run.id, run.model)
     }
+    for (const run of overviewRuns) {
+      if (!map.has(run.id) || map.get(run.id) === null) {
+        map.set(run.id, run.model)
+      }
+    }
     if (displayedRun) {
       map.set(displayedRun.id, displayedRun.model)
     }
@@ -1002,19 +1015,49 @@
     return map
   })
 
-  let prevResolvedRunColors: ReadonlyMap<string, string> | null = null
-  let resolvedRunColors = $derived.by(() => {
-    const theme = themeSignal.value
+  let namesByRunID = $derived.by((): ReadonlyMap<string, string | null> => {
+    const map = new Map<string, string | null>()
+    for (const run of runs) {
+      map.set(run.id, run.name)
+    }
+    for (const run of overviewRuns) {
+      if (!map.has(run.id) || map.get(run.id) === null) {
+        map.set(run.id, run.name)
+      }
+    }
+    if (displayedRun) {
+      map.set(displayedRun.id, displayedRun.name)
+    }
+    for (const targetID of compareTargetIDs) {
+      const data = compareRunReads.get(targetID)?.data
+      if (data) {
+        map.set(data.id, data.name)
+      }
+    }
+    return map
+  })
+
+  function collectEvalColorOverrides(
+    runIDs: readonly string[]
+  ): ReadonlyMap<string, string> {
     const overrides = new Map<string, string>()
-    for (const id of colorOrderRunIDs) {
+    for (const id of runIDs) {
       const override = graphColorOverrides.get(EVAL_COLOR_SCOPE, id)
       if (override) overrides.set(id, override.color)
     }
+    return overrides
+  }
+
+  let prevResolvedRunColors: ReadonlyMap<string, string> | null = null
+  let resolvedRunColors = $derived.by(() => {
+    const theme = themeSignal.value
+    const overrides = collectEvalColorOverrides(colorOrderRunIDs)
     const next = assignEvalRunColors(
       colorOrderRunIDs,
       theme,
       overrides,
-      modelsByRunID
+      modelsByRunID,
+      namesByRunID
     )
     if (
       prevResolvedRunColors &&
@@ -1103,7 +1146,6 @@
         reasoningLevels: selectedReasoningLevels,
         promptVariants: selectedPromptVariants,
       },
-      colorMap: resolvedRunColors,
       theme: themeSignal.value,
     })
   )
@@ -1474,7 +1516,14 @@
       if (!row) return null
       return {
         model: hydratedModel,
-        resolution: { kind: 'compare', row },
+        resolution: {
+          kind: 'compare',
+          row,
+          repeatOrdinal:
+            rawCompareSelection?.kind === 'compare'
+              ? (rawCompareSelection.repeatOrdinal ?? null)
+              : null,
+        },
       }
     }
   )
@@ -3144,6 +3193,33 @@
     launchCompareRuns(result.baseRunID, result.targetRunIDs)
   }
 
+  function handleSelectComparedRun(target: {
+    readonly caseID: string
+    readonly runID: string
+    readonly repeatOrdinal: number | null
+  }) {
+    if (!compareMode || !compareModel) return
+    const matchedCase = compareModel.rows.find(
+      r =>
+        r.caseID === target.caseID ||
+        r.entriesByRunID.get(target.runID)?.evalCase.id === target.caseID
+    )
+    const modelCaseID = matchedCase?.caseID ?? target.caseID
+    if (
+      target.repeatOrdinal !== null &&
+      target.runID === compareModel.baseRun.id &&
+      activeCompareTargetRunID
+    ) {
+      focusedCompareTargetRunID = activeCompareTargetRunID
+    }
+    compareRevealRequest = {
+      nonce: ++compareRevealNonce,
+      caseID: modelCaseID,
+      runID: target.runID,
+      repeatOrdinal: target.repeatOrdinal,
+    }
+  }
+
   function handleSetCompareBase(nextBaseID: string) {
     if (!compareMode || !displayedRun) return
     const prevBaseDetail = displayedRun
@@ -3487,21 +3563,11 @@
   {@const hasLegendControls =
     overviewLegendModel.reasoningLevels.length > 0 ||
     overviewLegendModel.promptLevels.length > 0}
-  {@const legendCountText = isLegendFiltered
-    ? `${visibleOverviewRuns.length}/${overviewRuns.length}`
-    : `${overviewRuns.length}`}
   <div
     class="eval-overview-legend"
     class:eval-overview-legend--no-controls={!hasLegendControls}
     aria-label="Overview legend"
   >
-    <div class="eval-overview-legend__heading">
-      <span class="truncate" title={overviewDatasetScope.title}>
-        {overviewDatasetScope.title}
-      </span>
-      <span class="shrink-0 tabular-nums">[{legendCountText}]</span>
-    </div>
-
     {#if overviewRead.error}
       <div
         class="eval-overview-legend__error flex items-center justify-between gap-2 text-xs text-error"
@@ -3683,6 +3749,9 @@
       xScaleMode={paretoXScaleOverrides[effectiveParetoXMetric]}
       {compareMode}
       activeRunID={selectedRunID}
+      compareBaseRunID={compareMode
+        ? (displayedRun?.id ?? selectedRunID)
+        : null}
       comparedRunIDs={paretoComparedRunIDs}
       {hoveredRunID}
       filteredByLegend={isLegendFiltered}
@@ -4320,10 +4389,12 @@
               {runDisplayNames}
               targetRuns={loadedTargetRuns}
               runColors={resolvedRunColors}
+              activeTargetRunID={activeCompareTargetRunID}
               baseOptions={overviewCompareBaseOptions}
               {hoveredRunID}
               onHoverRunChange={next => (hoveredRunID = next)}
               bind:selectedRowID={selectedCompareRowID}
+              revealSelectionRequest={compareRevealRequest}
               pendingTargets={compareRunReads.pending}
               {hasActiveSearch}
               {compareErrors}
@@ -4402,6 +4473,10 @@
             ? compareDetailState.resolution.row
             : null}
           activeTargetRunID={activeCompareTargetRunID}
+          selectedRepeatOrdinal={compareDetailState?.resolution.kind ===
+          'compare'
+            ? (compareDetailState.resolution.repeatOrdinal ?? null)
+            : null}
           bind:showRunBackdrops={showCompareBackdrops}
           runColors={resolvedRunColors}
           {runDisplayNames}
@@ -4409,6 +4484,7 @@
           error={detailError}
           annotations={annotationHandlers}
           onRetry={retryDetail}
+          onSelectComparedRun={handleSelectComparedRun}
         />
       {/if}
     {:else}
@@ -4455,6 +4531,7 @@
   .eval-overview-legend {
     @apply flex w-full min-w-0 flex-1 flex-col items-start justify-between self-stretch;
     gap: 0.25rem;
+    padding-top: 1.625rem;
   }
 
   .eval-overview-legend--no-controls {
@@ -4462,14 +4539,11 @@
   }
 
   @media (max-width: 56rem) {
+    .eval-overview-legend,
     .eval-overview-legend--no-controls {
+      padding-top: 0;
       padding-bottom: 0;
     }
-  }
-
-  .eval-overview-legend__heading {
-    @apply flex min-h-6 w-full min-w-0 items-center gap-1.5 text-xs;
-    color: var(--color-subtle);
   }
 
   .eval-overview-legend__error {

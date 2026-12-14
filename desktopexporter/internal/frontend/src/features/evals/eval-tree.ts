@@ -84,6 +84,7 @@ export type EvalStepsBar = {
   readonly steps: readonly EvalStep[]
   readonly caseID: string
   readonly resultID: string | null
+  readonly hasError?: boolean
 }
 
 export type EvalTreeRow = {
@@ -871,8 +872,8 @@ export function buildEvalColumnCatalog(
     pickerLabel: 'Steps',
     group: 'run fields',
     numeric: true,
-    minWidth: 112,
-    defaultWidth: 144,
+    minWidth: 148,
+    defaultWidth: 196,
     count: stepsCount,
   }
 
@@ -1495,7 +1496,7 @@ export function buildEvalTreeRows(
       qualifierTone: 'default',
       depth: 0,
       label: caseDisplayName(tc, cIdx),
-      qualifier: hasRepeats ? `×${tc.results.length}` : '',
+      qualifier: '',
       dot,
       customDotColor: undefined,
       localTags: tc.localTags ?? [],
@@ -1523,6 +1524,7 @@ export function buildEvalTreeRows(
               steps: singleSteps,
               caseID: tc.id,
               resultID: singleResult.id,
+              hasError: singleResult.hasToolError || singleResult.hasError,
             }
           : null,
       traceRef: singleResult ? atomicTraceRef(singleResult) : null,
@@ -1581,7 +1583,7 @@ export function buildEvalTreeRows(
           tooltip: null,
           qualifierTone: 'default',
           depth: 1,
-          label: `#${(res.repeatIndex ?? rIdx) + 1}`,
+          label: `Trial ${(res.repeatIndex ?? rIdx) + 1}`,
           qualifier: '',
           dot: repDot,
           customDotColor: undefined,
@@ -1601,6 +1603,7 @@ export function buildEvalTreeRows(
                   steps: res.steps,
                   caseID: tc.id,
                   resultID: res.id,
+                  hasError: res.hasToolError || res.hasError,
                 }
               : null,
           traceRef: atomicTraceRef(res),

@@ -854,14 +854,14 @@ describe('eval-tree unified outline tree calculations', () => {
     expect(obsStep.durationCell.text).toBe('')
     expect(obsStep.tree.isLastChild).toBe(true)
 
-    // Repeated case expands #1, #2, #3 at depth 1 and #1's tool step at depth 2.
+    // Repeated case expands Trial 1, Trial 2, Trial 3 at depth 1 and Trial 1's tool step at depth 2.
     const repCaseRow = byId.get('case:c-rep')!
-    expect(repCaseRow.qualifier).toBe('×3')
+    expect(repCaseRow.qualifier).toBe('')
     expect(repCaseRow.tree.childrenCount).toBe(3)
 
     const rep1Row = byId.get('case:c-rep:rep:r-rep-1')!
     expect(rep1Row.depth).toBe(1)
-    expect(rep1Row.label).toBe('#1')
+    expect(rep1Row.label).toBe('Trial 1')
     expect(rep1Row.dot).toBe('pass')
     expect(evalTreeRowDotColor(rep1Row)).toBe('var(--eval-pass-color)')
     expect(evalTreeRowDotColor(rep1Row, '#68a5d5')).toBe(
@@ -870,7 +870,7 @@ describe('eval-tree unified outline tree calculations', () => {
     expect(rep1Row.tree.childrenCount).toBe(1)
 
     const rep2Row = byId.get('case:c-rep:rep:r-rep-2')!
-    expect(rep2Row.label).toBe('#2')
+    expect(rep2Row.label).toBe('Trial 2')
     expect(rep2Row.dot).toBe('warn')
     expect(evalTreeRowDotColor(rep2Row)).toBe('var(--color-warning)')
     expect(evalTreeRowDotColor(rep2Row, '#68a5d5')).toBe('var(--color-warning)')
@@ -912,8 +912,8 @@ describe('eval-tree unified outline tree calculations', () => {
     })
     expect(catalog.find(c => c.id === 'steps')).toMatchObject({
       numeric: true,
-      minWidth: 112,
-      defaultWidth: 144,
+      minWidth: 148,
+      defaultWidth: 196,
     })
 
     // k=1 runs without repeats omit Pass^k cleanly from the catalog.
@@ -1013,7 +1013,7 @@ describe('eval-tree unified outline tree calculations', () => {
     )
     expect(
       sparseRows.filter(r => r.kind === 'repeat').map(r => r.label)
-    ).toEqual(['#2', '#4'])
+    ).toEqual(['Trial 2', 'Trial 4'])
 
     // Summary-only Pass/Fail drops parentheses when score is null.
     const summaryOnlyFail = computeEvalRunFooterTotals(
@@ -1361,8 +1361,43 @@ describe('eval-tree unified outline tree calculations', () => {
     )
     expect(leftBarcode.slots.some(s => s.hasError)).toBe(true)
     const denseLeftBarcode = buildBarcodeSlots(20, 40, [], 'left')
-    expect(denseLeftBarcode.gridCols).toBe(36)
-    expect(denseLeftBarcode.slots).toHaveLength(18)
+    expect(denseLeftBarcode.gridCols).toBe(17)
+    expect(denseLeftBarcode.slots).toHaveLength(9)
+    const wideLeftBarcode = buildBarcodeSlots(20, 40, [], 'left', null, null, {
+      maxVisualSlots: 36,
+    })
+    expect(wideLeftBarcode.gridCols).toBe(36)
+    expect(wideLeftBarcode.slots).toHaveLength(18)
+
+    // Unhydrated collapsed rows surface error bins from stepErrorFacets orders and dim non-matching errors, or fall back to the end slot when only result error is known.
+    const unhydratedBarcode = buildBarcodeSlots(5, 5, [], 'left', null, null, {
+      unhydratedErrorOrders: [1, 3],
+      matchedErrorOrders: new Set([3]),
+    })
+    expect(unhydratedBarcode.slots.map(s => s.hasError)).toEqual([
+      false,
+      true,
+      false,
+      true,
+      false,
+    ])
+    expect(unhydratedBarcode.slots.map(s => s.dimError)).toEqual([
+      false,
+      true,
+      false,
+      false,
+      false,
+    ])
+    const fallbackBarcode = buildBarcodeSlots(4, 4, [], 'left', null, null, {
+      hasErrorFallback: true,
+    })
+    expect(fallbackBarcode.slots.map(s => s.hasError)).toEqual([
+      false,
+      false,
+      false,
+      true,
+    ])
+
     const rightBarcode = buildBarcodeSlots(
       hierarchicalSteps.length,
       5,

@@ -263,7 +263,7 @@ export function buildEvalDetailHeader(
     return {
       title,
       subtitle: '',
-      qualifier: `#${repeatIndex + 1}`,
+      qualifier: `Trial ${repeatIndex + 1}`,
       dot,
       badgeText,
     }
@@ -287,7 +287,7 @@ export function buildEvalDetailHeader(
   return {
     title,
     subtitle: '',
-    qualifier: evalCase.results.length > 1 ? `×${evalCase.results.length}` : '',
+    qualifier: '',
     dot,
     badgeText,
   }
@@ -428,20 +428,13 @@ export function buildEvalDetailGraders(
     const hasRule = graderHasPassRule(run.cases, name, isPrimary)
     const cell = computeCaseGraderCell(evalCase, name, isPrimary, hasRule)
     if (!cell.valueText && !cell.qualifier) continue
-    const repeatReasons: string[] = []
-    for (let idx = 0; idx < evalCase.results.length; idx++) {
-      const res = evalCase.results[idx]
-      const reason = res.grades.find(g => g.name === name)?.explanation?.trim()
-      if (reason)
-        repeatReasons.push(`#${(res.repeatIndex ?? idx) + 1}: ${reason}`)
-    }
     rows.push({
       id: `${evalCase.id}:${name}`,
       name,
       dot: cell.dot,
       scoreText: cell.valueText,
       verdictText: cell.qualifier,
-      explanation: repeatReasons.length > 0 ? repeatReasons.join('\n') : null,
+      explanation: null,
     })
   }
   return rows
@@ -668,70 +661,6 @@ export function buildEvalStoredMetadataAttributes(
     return out
   }
 
-  if (results.length > 1) {
-    const keyOrder: string[] = []
-    const byKey = new Map<
-      string,
-      {
-        readonly repeatIdx: number
-        readonly resultID: string
-        readonly qualifier: string
-        readonly value: AttributeValue
-        readonly occIdx: number
-      }[]
-    >()
-    for (let rIdx = 0; rIdx < results.length; rIdx++) {
-      const res = results[rIdx]!
-      const repQualifier = `#${(res.repeatIndex ?? rIdx) + 1}`
-      const entries = unpackAttributeEntries(res.extras, 'extras')
-      for (let eIdx = 0; eIdx < entries.length; eIdx++) {
-        const item = entries[eIdx]!
-        let bucket = byKey.get(item.key)
-        if (!bucket) {
-          bucket = []
-          byKey.set(item.key, bucket)
-          keyOrder.push(item.key)
-        }
-        bucket.push({
-          repeatIdx: rIdx,
-          resultID: res.id,
-          qualifier: repQualifier,
-          value: item.value,
-          occIdx: eIdx,
-        })
-      }
-    }
-    for (const key of keyOrder) {
-      const occs = byKey.get(key)!
-      const origin = caseKeys.has(key) ? 'extras' : undefined
-      const uniqueRepeats = new Set<number>()
-      for (const occ of occs) uniqueRepeats.add(occ.repeatIdx)
-      const firstVal = occs[0]!.value
-      const allIdentical =
-        occs.length === results.length &&
-        uniqueRepeats.size === results.length &&
-        occs.every(o => areAttributeValuesEqual(firstVal, o.value))
-      if (allIdentical) {
-        out.push({
-          id: `case:extras:${key}`,
-          key,
-          value: firstVal,
-          origin,
-        })
-      } else {
-        for (const occ of occs) {
-          out.push({
-            id: `repeat:${occ.resultID}:extras:${occ.occIdx}:${key}`,
-            key,
-            qualifier: occ.qualifier,
-            value: occ.value,
-            origin,
-          })
-        }
-      }
-    }
-  }
-
   return out
 }
 
@@ -778,7 +707,7 @@ function collectRunExtrasRows(
   >()
   for (let rIdx = 0; rIdx < results.length; rIdx++) {
     const res = results[rIdx]!
-    const repQualifier = `#${(res.repeatIndex ?? rIdx) + 1}`
+    const repQualifier = `Trial ${(res.repeatIndex ?? rIdx) + 1}`
     const entries = unpackAttributeEntries(res.extras, 'extras')
     for (let eIdx = 0; eIdx < entries.length; eIdx++) {
       const item = entries[eIdx]!
@@ -1334,4 +1263,41 @@ export function splitSharedCasePromptPrefix(
   }
 
   return null
+}
+
+const COMPARE_CARD_INTERACTIVE_SELECTOR =
+  'button, a, input, textarea, [role="button"], .cm-foldPlaceholder, .cm-gutterElement, .anchor-popover'
+
+/** Returns true when a card click targets an embedded interactive element or active text selection. */
+export function shouldIgnoreCompareCardClick(event: MouseEvent): boolean {
+  if (event.defaultPrevented) return true
+  const selection = typeof window !== 'undefined' ? window.getSelection() : null
+  if (selection && selection.isCollapsed === false) return true
+  if (
+    event.target instanceof Element &&
+    event.target.closest(COMPARE_CARD_INTERACTIVE_SELECTOR)
+  ) {
+    return true
+  }
+  return false
+}
+
+/** Wires guarded click-to-select behaviour onto compare detail cards without nested interactive roles. */
+export function compareCardSelect(
+  node: HTMLElement,
+  onSelect: (() => void) | undefined
+) {
+  function handleClick(event: MouseEvent) {
+    if (!onSelect || shouldIgnoreCompareCardClick(event)) return
+    onSelect()
+  }
+  node.addEventListener('click', handleClick)
+  return {
+    update(next: (() => void) | undefined) {
+      onSelect = next
+    },
+    destroy() {
+      node.removeEventListener('click', handleClick)
+    },
+  }
 }

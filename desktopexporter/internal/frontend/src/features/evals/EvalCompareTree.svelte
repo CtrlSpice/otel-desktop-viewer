@@ -46,6 +46,7 @@
   import {
     collectMatchedStepIDs,
     collectMatchingCompareKeys,
+    collectUnhydratedStepErrorInfo,
     evalStepToolKey,
     formatErrorPatternFacetTitle,
     formatToolErrorFacetTitle,
@@ -110,17 +111,26 @@
     readonly error: string
   }
 
+  export type EvalCompareRevealSelectionRequest = {
+    readonly nonce: number
+    readonly caseID: string
+    readonly runID: string
+    readonly repeatOrdinal: number | null
+  }
+
   type Props = {
     baseRun: EvalRunDetail
     baseDisplayName?: string
     runDisplayNames?: ReadonlyMap<string, string>
     targetRuns: readonly EvalRunDetail[]
     runColors: ReadonlyMap<string, string>
+    activeTargetRunID?: string | null
     baseOptions?: readonly OverviewCompareBaseOption[]
     onChangeBase?: (runID: string) => void
     hoveredRunID?: string | null
     onHoverRunChange?: (runID: string | null) => void
     selectedRowID?: string | null
+    revealSelectionRequest?: EvalCompareRevealSelectionRequest | null
     pendingTargets?: boolean
     hasActiveSearch?: boolean
     compareErrors?: readonly EvalCompareRunError[]
@@ -147,11 +157,13 @@
     runDisplayNames,
     targetRuns,
     runColors,
+    activeTargetRunID = null,
     baseOptions,
     onChangeBase,
     hoveredRunID = null,
     onHoverRunChange,
     selectedRowID = $bindable<string | null>(null),
+    revealSelectionRequest = null,
     pendingTargets = false,
     hasActiveSearch = false,
     compareErrors = [],
@@ -558,6 +570,74 @@
     }
   })
 
+  let lastRevealNonce = $state(
+    untrack(() => revealSelectionRequest?.nonce ?? 0)
+  )
+
+  function resolveComparePartnerTargetID(): string | null {
+    if (
+      activeTargetRunID &&
+      model.targetRuns.some(run => run.id === activeTargetRunID)
+    ) {
+      return activeTargetRunID
+    }
+    return model.targetRuns[0]?.id ?? null
+  }
+
+  function applyCompareRevealSelection(req: EvalCompareRevealSelectionRequest) {
+    pendingBarcodeReveal = null
+    collapsedCaseKeys.delete(compareCaseRowID(req.caseID))
+    const compareRow = model.rows.find(r => r.caseID === req.caseID)
+    let targetRowID = compareRunRowID(req.caseID, req.runID)
+    if (req.repeatOrdinal !== null) {
+      const partnerTargetRunID =
+        req.runID === model.baseRun.id
+          ? resolveComparePartnerTargetID()
+          : req.runID
+      const runsToExpand = [model.baseRun.id]
+      if (partnerTargetRunID && partnerTargetRunID !== model.baseRun.id) {
+        runsToExpand.push(partnerTargetRunID)
+      }
+      for (const expandRunID of runsToExpand) {
+        const entry = compareRow?.entriesByRunID.get(expandRunID)
+        if (!entry || entry.evalCase.results.length <= 1) continue
+        expandedStepRunKeys.add(compareRunRowID(req.caseID, expandRunID))
+        if (entryNeedsStepHydration(entry)) {
+          onRequestCaseSteps?.(expandRunID, entry.evalCase.id)
+        }
+      }
+      const clickedEntry = compareRow?.entriesByRunID.get(req.runID)
+      if (clickedEntry && clickedEntry.evalCase.results.length > 1) {
+        const clickedResult = clickedEntry.evalCase.results.find(
+          (res, idx) => (res.repeatIndex ?? idx) + 1 === req.repeatOrdinal
+        )
+        if (clickedResult) {
+          targetRowID = compareRepeatRowID(
+            req.caseID,
+            req.runID,
+            clickedResult.id
+          )
+        }
+      }
+    }
+    selectedRowID = targetRowID
+    void tick().then(() => {
+      const tr = hostEl?.querySelector<HTMLElement>(
+        `tr[data-eval-compare-row-id="${escapeForSelector(targetRowID)}"]`
+      )
+      tr?.scrollIntoView?.({ block: 'nearest' })
+    })
+  }
+
+  $effect.pre(() => {
+    const req = revealSelectionRequest
+    if (!req || req.nonce === lastRevealNonce) return
+    lastRevealNonce = req.nonce
+    untrack(() => {
+      applyCompareRevealSelection(req)
+    })
+  })
+
   $effect.pre(() => {
     if (rows.length === 0) {
       if (selectedRowID !== null) selectedRowID = null
@@ -620,6 +700,40 @@
           rows.find(r => r.kind === 'case' && r.caseID === parsed.caseID))
         : undefined) ?? rows[0]!
     selectedRowID = fallbackRow.id
+  })
+
+  let pairedRepeatRowID = $derived.by((): string | null => {
+    const parsed = parseCompareRowID(selectedRowID)
+    if (parsed?.kind !== 'repeat') return null
+    const compareRow = model.rows.find(r => r.caseID === parsed.caseID)
+    if (!compareRow) return null
+    const selectedEntry = compareRow.entriesByRunID.get(parsed.runID)
+    if (!selectedEntry) return null
+    const selectedIdx = selectedEntry.evalCase.results.findIndex(
+      r => r.id === parsed.resultID
+    )
+    if (selectedIdx === -1) return null
+    const ordinal =
+      (selectedEntry.evalCase.results[selectedIdx]!.repeatIndex ??
+        selectedIdx) + 1
+    const resolvedTargetID = resolveComparePartnerTargetID()
+    const partnerRunID =
+      parsed.runID === model.baseRun.id ? resolvedTargetID : model.baseRun.id
+    if (!partnerRunID || partnerRunID === parsed.runID) return null
+    const partnerEntry = compareRow.entriesByRunID.get(partnerRunID)
+    if (!partnerEntry || partnerEntry.evalCase.results.length <= 1) {
+      return null
+    }
+    const partnerResult = partnerEntry.evalCase.results.find(
+      (res, idx) => (res.repeatIndex ?? idx) + 1 === ordinal
+    )
+    if (!partnerResult) return null
+    const candidateID = compareRepeatRowID(
+      parsed.caseID,
+      partnerRunID,
+      partnerResult.id
+    )
+    return rows.some(r => r.id === candidateID) ? candidateID : null
   })
 
   let selectedCaseID = $derived(caseIDFromCompareRowID(selectedRowID))
@@ -1564,7 +1678,7 @@
   {:else}
     <ResizableTable
       columns={resizableColumns}
-      storageKey="eval-compare-tree:widths:v13"
+      storageKey="eval-compare-tree:widths:v14"
       caption="Evaluation run comparison"
       pinnedCount={1}
       fillColumn="case"
@@ -1682,19 +1796,23 @@
             spanAllColumns || layout.pinned.case === undefined
               ? rawLeadingEmpty
               : 0}
+          {@const isPrimarySelected = selectedRowID === row.id}
+          {@const isPairedSelected = pairedRepeatRowID === row.id}
+          {@const isSelectedRow = isPrimarySelected || isPairedSelected}
           <tr
             class="table-row item-state"
-            class:table-row--selected={selectedRowID === row.id}
+            class:table-row--selected={isSelectedRow}
             aria-level={ariaMeta?.level}
             aria-posinset={ariaMeta?.posInSet}
             aria-setsize={ariaMeta?.setSize}
-            aria-selected={selectedRowID === row.id}
+            aria-selected={isSelectedRow}
             aria-expanded={row.toggleKey ? !row.subtreeCollapsed : undefined}
             data-eval-compare-row-id={row.id}
             data-selectable-row
             use:floatingTooltip={row.tooltip}
             use:selectableTableRow={{
-              selected: selectedRowID === row.id,
+              selected: isPrimarySelected,
+              ariaSelected: isSelectedRow,
               arrowMove: false,
               onSelect: () => {
                 selectCompareRow(row)
@@ -1845,7 +1963,24 @@
                 <td class="table-cell text-right tabular-nums">
                   {#if row.stepsBar}
                     {@const bar = row.stepsBar}
-                    {@const barHasError = bar.steps.some(isEvalStepFailed)}
+                    {@const unhydratedErrors =
+                      bar.steps.length === 0
+                        ? collectUnhydratedStepErrorInfo(
+                            stepErrorFacets?.matches ?? [],
+                            stepErrorSelection,
+                            {
+                              runID: bar.runID,
+                              caseID: bar.evalCaseID,
+                              compareKey: bar.caseID,
+                              resultID: bar.resultID,
+                            }
+                          )
+                        : null}
+                    {@const barHasError =
+                      bar.steps.length > 0
+                        ? bar.steps.some(isEvalStepFailed)
+                        : Boolean(bar.hasError) ||
+                          (unhydratedErrors?.errorOrders.length ?? 0) > 0}
                     {@const barcodeRunLabel =
                       runDisplayNames?.get(bar.runID) ??
                       (bar.runID === baseRun.id
@@ -1873,6 +2008,10 @@
                               }
                             )
                           : null}
+                        unhydratedErrorOrders={unhydratedErrors?.errorOrders}
+                        matchedUnhydratedErrorOrders={unhydratedErrors?.matchedErrorOrders ??
+                          null}
+                        hasErrorFallback={Boolean(bar.hasError)}
                         runColor={runColors.get(bar.runID) ??
                           row.customDotColor ??
                           defaultEvalRunColor(
