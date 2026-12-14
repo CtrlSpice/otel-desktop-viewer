@@ -1879,11 +1879,10 @@
   }
 
   .eval-compare-tree__exit-pill {
-    @apply inline-flex shrink-0 cursor-pointer items-center gap-1 border-0 font-normal whitespace-nowrap transition-colors;
+    @apply inline-flex shrink-0 cursor-pointer items-center gap-1 rounded-full border-0 font-normal whitespace-nowrap transition-colors;
     height: 1.5rem;
     min-height: 1.5rem;
     padding-inline: 0.5rem;
-    border-radius: var(--radius-lg);
     font-size: 0.75rem;
     line-height: 1rem;
     color: var(--color-base-content);

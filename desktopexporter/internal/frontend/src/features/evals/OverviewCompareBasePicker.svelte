@@ -119,12 +119,11 @@
   @reference "../../app.css";
 
   .eval-overview-base-picker__trigger {
-    @apply inline-flex min-w-0 cursor-pointer items-center gap-1 border-0 font-normal whitespace-nowrap transition-colors;
+    @apply inline-flex min-w-0 cursor-pointer items-center gap-1 rounded-full border-0 font-normal whitespace-nowrap transition-colors;
     max-width: min(16rem, 42cqi, 100%);
     height: 1.5rem;
     min-height: 1.5rem;
     padding-inline: 0.5rem;
-    border-radius: var(--radius-lg);
     font-size: 0.75rem;
     line-height: 1rem;
     color: var(--color-base-content);

@@ -1166,7 +1166,7 @@ test('renders collapsible Pareto overview with log X-axis, 2D brush-to-compare, 
     baseTreeHeaderGeom.headerBottom + 1
   )
   expect(baseTreeHeaderGeom.baseRadius).toBe(baseTreeHeaderGeom.exitRadius)
-  expect(baseTreeHeaderGeom.baseRadius).toBe('8px')
+  expect(Number.parseFloat(baseTreeHeaderGeom.baseRadius)).toBeGreaterThan(100)
   expect(
     Math.abs(baseTreeHeaderGeom.baseHeight - baseTreeHeaderGeom.exitHeight)
   ).toBeLessThanOrEqual(1)
