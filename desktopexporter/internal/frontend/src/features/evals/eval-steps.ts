@@ -60,6 +60,26 @@ export type EvalPhaseCapsule = {
   readonly tooltip: string
 }
 
+export type StepsRulerTick = {
+  readonly value: number
+  readonly offsetPercent: number
+  readonly label: string
+}
+
+export type StepsRulerAxis = {
+  readonly rulerMax: number
+  readonly interval: number
+  readonly ticks: readonly StepsRulerTick[]
+}
+
+export type StepsAggregateSegment = {
+  readonly id: string
+  readonly stepCount: number
+  readonly color: string
+  readonly hasError: boolean
+  readonly tooltip: string
+}
+
 export type BuildPhaseCapsulesOptions = {
   readonly turnCount?: number
   readonly turnMask?: string
@@ -1312,6 +1332,47 @@ export function buildPhaseCapsules(
     })
   }
   return capsules
+}
+
+export function computeStepsRulerAxis(
+  maxSteps: number,
+  targetTicks = 4
+): StepsRulerAxis {
+  if (!Number.isFinite(maxSteps) || maxSteps <= 0) {
+    return { rulerMax: 0, interval: 1, ticks: [] }
+  }
+  const ceilMax = Math.max(1, Math.ceil(maxSteps))
+  const maxIntervals = Math.max(
+    1,
+    Number.isFinite(targetTicks) ? Math.round(targetTicks) : 4
+  )
+
+  let interval = 1
+  let power = 1
+  let resolved = false
+  while (!resolved) {
+    const multipliers = power === 1 ? [1, 2, 5] : [1, 2, 2.5, 5]
+    for (const mult of multipliers) {
+      const candidate = power * mult
+      if (Math.ceil(ceilMax / candidate) <= maxIntervals) {
+        interval = candidate
+        resolved = true
+        break
+      }
+    }
+    power *= 10
+  }
+
+  const rulerMax = Math.max(1, Math.ceil(ceilMax / interval) * interval)
+  const ticks: StepsRulerTick[] = []
+  for (let value = 0; value <= rulerMax; value += interval) {
+    ticks.push({
+      value,
+      offsetPercent: (value / rulerMax) * 100,
+      label: value.toLocaleString(),
+    })
+  }
+  return { rulerMax, interval, ticks }
 }
 
 export function formatStepRangeCell(counts: readonly number[]): string {

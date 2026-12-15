@@ -989,10 +989,7 @@
                         <span class="detail-property__key">{graderName}</span>
                       </div>
                     </div>
-                    <div
-                      class="compare-grade-list"
-                      class:compare-read-pair={active.model.runs.length === 2}
-                    >
+                    <div class="compare-grade-list">
                       {#each active.model.runs as run (run.id)}
                         {@const isBase = run.id === active.model.baseRun.id}
                         {@const runLabel = labelForRun(run)}
@@ -1018,11 +1015,6 @@
                         <div
                           class="compare-grade-item"
                           data-is-base={isBase ? 'true' : 'false'}
-                          data-compare-side={active.model.runs.length === 2
-                            ? isBase
-                              ? 'base'
-                              : 'target'
-                            : undefined}
                           data-clickable={gradeSelect ? 'true' : undefined}
                           style:--run-color={colorForRun(run.id)}
                           use:compareCardSelect={gradeSelect}

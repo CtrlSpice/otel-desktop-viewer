@@ -4317,6 +4317,9 @@ describe('EvalDetails component', () => {
     expect(
       toolSections[1]!.querySelector('.signal-row__description--single-line')
     ).not.toBeNull()
+    expect(
+      toolSections[1]!.querySelector('.signal-row__description .identifier')
+    ).toBeNull()
     await fireEvent.click(card2Toggle)
     expect(card2Toggle).toHaveAttribute('aria-expanded', 'true')
     expect(within(toolSections[1]!).getByText('span_id=abc123')).toBeVisible()
@@ -4378,7 +4381,7 @@ describe('EvalDetails component', () => {
                   ...baseModel,
                   id: 'm-single',
                   ordinal: 0,
-                  output: { kind: 'string', value: 'Calling kubectl_logs' },
+                  output: { kind: 'string', value: '   \n  ' },
                 },
                 {
                   ...baseTool,
@@ -4406,6 +4409,13 @@ describe('EvalDetails component', () => {
         loading: false,
       },
     })
+
+    const singleStepSection = region.querySelector<HTMLElement>(
+      '[data-detail-section="detail"]'
+    )!
+    expect(
+      singleStepSection.querySelector('tr[data-field="output"]')
+    ).toBeNull()
 
     const singleToolsSection = region.querySelector<HTMLElement>(
       '[data-detail-section="tools"]'

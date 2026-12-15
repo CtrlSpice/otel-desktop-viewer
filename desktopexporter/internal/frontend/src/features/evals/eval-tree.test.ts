@@ -35,6 +35,7 @@ import {
 import {
   buildBarcodeSlots,
   buildPhaseCapsules,
+  computeStepsRulerAxis,
   findClosestVisibleStepID,
   formatEvalTurnRowLabel,
   formatStepRangeCell,
@@ -918,8 +919,8 @@ describe('eval-tree unified outline tree calculations', () => {
     })
     expect(catalog.find(c => c.id === 'steps')).toMatchObject({
       numeric: true,
-      minWidth: 148,
-      defaultWidth: 196,
+      minWidth: 136,
+      defaultWidth: 176,
     })
 
     // k=1 runs without repeats omit Pass^k cleanly from the catalog.
@@ -1322,25 +1323,57 @@ describe('eval-tree unified outline tree calculations', () => {
       { id: 'c-1', depth: 1, childCount: 0 },
     ])
 
-    // Repeat case Depth 0 sums step totals cleanly without ranges, and Depth 1 shares table-wide maxSteps.
+    // Repeat case Depth 0 builds multi-trial aggregate segments against shared rulerMax.
     const multiRepeatCase = makeCase({
       id: 'c-mr',
       results: [
-        makeResult({ id: 'mr-1', stepCount: 61, steps: [] }),
-        makeResult({ id: 'mr-2', stepCount: 190, steps: [] }),
+        makeResult({ id: 'mr-1', repeatIndex: 0, stepCount: 61, steps: [] }),
+        makeResult({
+          id: 'mr-2',
+          repeatIndex: 1,
+          stepCount: 190,
+          hasError: true,
+          steps: [],
+        }),
       ],
     })
     const mrRows = buildEvalTreeRows(
       { ...runDetail, cases: [multiRepeatCase] },
       [multiRepeatCase],
-      new Set()
+      new Set(),
+      undefined,
+      '#68a5d5'
     )
-    expect(mrRows[0]?.stepsCell.text).toBe('251')
-    expect(mrRows[0]?.stepsBar).toBeNull()
+    expect(mrRows[0]?.stepsCell.text).toBe('')
+    expect(mrRows[0]?.stepsBar).toMatchObject({
+      stepCount: 251,
+      totalSteps: 251,
+      maxSteps: 300,
+      rulerMax: 300,
+      hasError: true,
+    })
+    expect(mrRows[0]?.stepsBar?.segments).toEqual([
+      {
+        id: 'mr-1',
+        stepCount: 61,
+        color: '#68a5d5',
+        hasError: false,
+        tooltip: 'Trial 1 · 61 steps',
+      },
+      {
+        id: 'mr-2',
+        stepCount: 190,
+        color: 'var(--color-error)',
+        hasError: true,
+        tooltip: 'Trial 2 · 190 steps (error)',
+      },
+    ])
     expect(mrRows[1]?.stepsBar?.stepCount).toBe(61)
-    expect(mrRows[1]?.stepsBar?.maxSteps).toBe(190)
+    expect(mrRows[1]?.stepsBar?.maxSteps).toBe(300)
+    expect(mrRows[1]?.stepsBar?.rulerMax).toBe(300)
     expect(mrRows[2]?.stepsBar?.stepCount).toBe(190)
-    expect(mrRows[2]?.stepsBar?.maxSteps).toBe(190)
+    expect(mrRows[2]?.stepsBar?.maxSteps).toBe(300)
+    expect(mrRows[2]?.stepsBar?.rulerMax).toBe(300)
 
     expect(formatStepRangeCell([61, 190])).toBe('61 - 190')
     expect(formatStepRangeCell([45, 45])).toBe('45')
@@ -3092,5 +3125,51 @@ describe('eval-tree safety, disambiguation, and colon-encoded keys', () => {
     expect(subTurnRow.label).toBe('bash')
     expect(subTurnRow.qualifier).toBe('[2]')
     expect(subTurnRow.tree.childrenCount).toBe(0)
+
+    expect(computeStepsRulerAxis(0)).toEqual({
+      rulerMax: 0,
+      interval: 1,
+      ticks: [],
+    })
+    expect(computeStepsRulerAxis(1)).toEqual({
+      rulerMax: 1,
+      interval: 1,
+      ticks: [
+        { value: 0, offsetPercent: 0, label: '0' },
+        { value: 1, offsetPercent: 100, label: '1' },
+      ],
+    })
+    expect(computeStepsRulerAxis(15)).toEqual({
+      rulerMax: 15,
+      interval: 5,
+      ticks: [
+        { value: 0, offsetPercent: 0, label: '0' },
+        { value: 5, offsetPercent: (5 / 15) * 100, label: '5' },
+        { value: 10, offsetPercent: (10 / 15) * 100, label: '10' },
+        { value: 15, offsetPercent: 100, label: '15' },
+      ],
+    })
+    expect(computeStepsRulerAxis(92)).toEqual({
+      rulerMax: 100,
+      interval: 25,
+      ticks: [
+        { value: 0, offsetPercent: 0, label: '0' },
+        { value: 25, offsetPercent: 25, label: '25' },
+        { value: 50, offsetPercent: 50, label: '50' },
+        { value: 75, offsetPercent: 75, label: '75' },
+        { value: 100, offsetPercent: 100, label: '100' },
+      ],
+    })
+    expect(computeStepsRulerAxis(900)).toEqual({
+      rulerMax: 1000,
+      interval: 250,
+      ticks: [
+        { value: 0, offsetPercent: 0, label: '0' },
+        { value: 250, offsetPercent: 25, label: '250' },
+        { value: 500, offsetPercent: 50, label: '500' },
+        { value: 750, offsetPercent: 75, label: '750' },
+        { value: 1000, offsetPercent: 100, label: '1,000' },
+      ],
+    })
   })
 })

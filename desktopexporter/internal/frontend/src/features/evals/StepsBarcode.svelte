@@ -208,7 +208,7 @@
     background: transparent;
     display: flex;
     align-items: center;
-    gap: 4px;
+    gap: 3px;
     overflow: visible;
   }
 

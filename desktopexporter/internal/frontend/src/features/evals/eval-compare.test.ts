@@ -599,8 +599,8 @@ describe('eval-compare pure comparison helpers', () => {
     ])
     expect(catalog.find(c => c.id === 'steps')).toMatchObject({
       numeric: true,
-      minWidth: 148,
-      defaultWidth: 196,
+      minWidth: 136,
+      defaultWidth: 176,
     })
     expect(catalog.find(c => c.id === 'meta:service')?.count).toBe(1)
 
@@ -1119,20 +1119,33 @@ describe('eval-compare pure comparison helpers', () => {
     )!
     expect(allPassParentRow.dot).toBe('pass')
     expect(allPassParentRow.customDotColor).toBe('var(--eval-pass-color)')
-    expect(caseRow.stepsCell).toEqual({
-      text: '160',
+    expect(caseRow.stepsCell.text).toBe('')
+    expect(caseRow.stepsBar).toMatchObject({
+      stepCount: 160,
+      totalSteps: 160,
+      maxSteps: 300,
+      rulerMax: 300,
       hasError: true,
-      subtle: true,
     })
+    expect(
+      caseRow.stepsBar?.segments?.map(s => [s.id, s.stepCount, s.hasError])
+    ).toEqual([
+      ['run-1', 61, false],
+      ['run-2', 4, true],
+      ['run-3', 95, false],
+    ])
     expect(caseRow.toolsCell).toEqual({
       text: '231',
       hasError: true,
       subtle: true,
     })
-    expect(allPassParentRow.stepsCell).toEqual({
-      text: '165',
+    expect(allPassParentRow.stepsCell.text).toBe('')
+    expect(allPassParentRow.stepsBar).toMatchObject({
+      stepCount: 165,
+      totalSteps: 165,
+      maxSteps: 300,
+      rulerMax: 300,
       hasError: false,
-      subtle: true,
     })
     expect(allPassParentRow.toolsCell).toEqual({
       text: '105',
@@ -1147,13 +1160,19 @@ describe('eval-compare pure comparison helpers', () => {
       new Set(),
       new Map()
     )[0]!
-    expect(unhydratedRangeRow.stepsCell.text).toBe('390')
+    expect(unhydratedRangeRow.stepsBar).toMatchObject({
+      stepCount: 390,
+      totalSteps: 390,
+      maxSteps: 400,
+      rulerMax: 400,
+    })
 
     const run2Child = expandedStepRows.find(
       r => r.id === 'run:c-regressed:run-2'
     )!
     expect(run2Child.stepsBar?.stepCount).toBe(4)
-    expect(run2Child.stepsBar?.maxSteps).toBe(95)
+    expect(run2Child.stepsBar?.maxSteps).toBe(300)
+    expect(run2Child.stepsBar?.rulerMax).toBe(300)
     expect(run2Child.dot).toBe('fail')
     expect(run2Child.customDotColor).toBe('#bcd943')
     expect(run2Child.hasError).toBe(true)
@@ -3397,8 +3416,30 @@ describe('eval-compare pure comparison helpers', () => {
     )
     const targetRunRow = runExpandedOnly.find(r => r.id === runKey)!
     expect(targetRunRow.tree.childrenCount).toBe(2)
-    expect(targetRunRow.stepsBar).toBeNull()
-    expect(targetRunRow.stepsCell.text).toBe('4')
+    expect(targetRunRow.stepsCell.text).toBe('')
+    expect(targetRunRow.stepsBar).toMatchObject({
+      stepCount: 4,
+      totalSteps: 4,
+      maxSteps: 8,
+      rulerMax: 8,
+      hasError: true,
+      segments: [
+        {
+          id: 't-r1',
+          stepCount: 1,
+          color: '#caace5',
+          hasError: false,
+          tooltip: 'Trial 1 · 1 step',
+        },
+        {
+          id: 't-r2',
+          stepCount: 3,
+          color: 'var(--color-error)',
+          hasError: true,
+          tooltip: 'Trial 2 · 3 steps (error)',
+        },
+      ],
+    })
 
     const rep1Row = runExpandedOnly.find(
       r => r.id === compareRepeatRowID('c-k3', 'run-target', 't-r1')
@@ -3411,7 +3452,11 @@ describe('eval-compare pure comparison helpers', () => {
       dot: 'pass',
       subtreeCollapsed: true,
     })
-    expect(rep1Row.stepsBar).toMatchObject({ stepCount: 1, maxSteps: 3 })
+    expect(rep1Row.stepsBar).toMatchObject({
+      stepCount: 1,
+      maxSteps: 8,
+      rulerMax: 8,
+    })
     expect(rep1Row.graderCells.get('grader:reward')).toMatchObject({
       valueText: '1.00',
       qualifier: '(Pass)',
@@ -3424,7 +3469,11 @@ describe('eval-compare pure comparison helpers', () => {
       hasError: true,
       subtreeCollapsed: true,
     })
-    expect(rep2Row.stepsBar).toMatchObject({ stepCount: 3, maxSteps: 3 })
+    expect(rep2Row.stepsBar).toMatchObject({
+      stepCount: 3,
+      maxSteps: 8,
+      rulerMax: 8,
+    })
     expect(rep2Row.traceRef).toEqual({
       traceId: 'eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee',
       spanId: '5555555555555555',

@@ -4347,8 +4347,12 @@
             {@const activeRun = effectiveRun}
             <EvalRunTree
               run={activeRun}
-              displayName={runDisplayNames.get(activeRun.id)}
-              runColor={resolvedRunColors.get(activeRun.id)}
+              displayName={activeRun
+                ? runDisplayNames.get(activeRun.id)
+                : undefined}
+              runColor={activeRun
+                ? resolvedRunColors.get(activeRun.id)
+                : undefined}
               {hasActiveSearch}
               stepErrorFacets={activeTreeFacets}
               stepErrorFacetsError={treeErrorFacetsRead.error}

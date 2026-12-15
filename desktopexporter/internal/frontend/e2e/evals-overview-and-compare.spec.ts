@@ -1704,7 +1704,7 @@ test('2D brush enters Compare on trimmed linear cost from overhanging 100% dots 
   await page.setViewportSize({ width: 1680, height: 900 })
   await page.goto(`/evals/${run1ID}?time=all`)
 
-  // Single-Run table fits viewport without horizontal overflow, Steps column has 196px room,
+  // Single-Run table fits viewport without horizontal overflow, Steps column has 176px room,
   // and adding optional columns keeps Test case pinned cleanly inside viewport.
   const singleGrid = page.getByRole('treegrid', {
     name: 'fast-pass test cases',
@@ -1721,7 +1721,7 @@ test('2D brush enters Compare on trimmed linear cost from overhanging 100% dots 
       stepsWidth: cols[1] ?? 0,
     }
   })
-  expect(singleLayoutBefore.stepsWidth).toBe(196)
+  expect(singleLayoutBefore.stepsWidth).toBe(176)
   expect(singleLayoutBefore.scrollWidth).toBeLessThanOrEqual(
     singleLayoutBefore.clientWidth + 1
   )

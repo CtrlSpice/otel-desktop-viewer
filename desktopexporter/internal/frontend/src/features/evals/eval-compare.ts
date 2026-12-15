@@ -31,10 +31,12 @@ import {
 import {
   atomicTraceRef,
   collectVisibleEvalStepNodes,
+  computeStepsRulerAxis,
   formatEvalTurnRowLabel,
   isEvalStepFailed,
   summarizeEvalTurnMetrics,
   type EvalTraceRef,
+  type StepsAggregateSegment,
   type VisibleEvalStepNode,
 } from './eval-steps'
 import {
@@ -48,6 +50,7 @@ import {
 import {
   EMPTY_TEXT_CELL,
   buildTreeConnectorMeta,
+  buildTrialStepSegments,
   caseDisplayName,
   caseOutcomeDot,
   computeCaseGraderCell,
@@ -537,7 +540,10 @@ export type EvalCompareTreeRowKind = 'case' | 'run' | 'repeat' | 'step'
 
 export type EvalCompareStepsBar = {
   readonly stepCount: number
+  readonly totalSteps?: number
   readonly maxSteps: number
+  readonly rulerMax?: number
+  readonly segments?: readonly StepsAggregateSegment[]
   readonly steps: readonly EvalStep[]
   readonly turnCount?: number
   readonly turnMask?: string
@@ -2100,8 +2106,8 @@ export function buildEvalCompareColumnCatalog(
     pickerLabel: 'Steps',
     group: 'run fields',
     numeric: true,
-    minWidth: 148,
-    defaultWidth: 196,
+    minWidth: 136,
+    defaultWidth: 176,
     count: stepsCount,
   }
 
@@ -2625,6 +2631,18 @@ function buildCompareStepDraftRow(
   }
 }
 
+export function compareRowTopLevelStepCount(
+  row: EvalCompareRow,
+  runs: readonly EvalRunDetail[]
+): number {
+  let totalSteps = 0
+  for (const run of runs) {
+    const entry = row.entriesByRunID.get(run.id)
+    if (entry) totalSteps += entry.stepCount
+  }
+  return totalSteps
+}
+
 export function buildEvalCompareTreeRows(
   model: EvalCompareModel,
   visibleCases: readonly EvalCompareRow[],
@@ -2635,22 +2653,13 @@ export function buildEvalCompareTreeRows(
   collapsedStepKeys: ReadonlySet<string> = EMPTY_COLLAPSED_STEP_SET
 ): EvalCompareTreeRow[] {
   const drafts: DraftCompareTreeRow[] = []
-  let tableMaxAttemptSteps = 1
+  let maxTopLevelSteps = 0
   for (const r of visibleCases) {
-    for (const run of model.runs) {
-      const entry = r.entriesByRunID.get(run.id)
-      if (!entry) continue
-      const results = entry.evalCase.results
-      if (results.length > 1) {
-        for (const res of results) {
-          const sc = resultTurnCount(res)
-          if (sc > tableMaxAttemptSteps) tableMaxAttemptSteps = sc
-        }
-      } else if (entry.stepCount > tableMaxAttemptSteps) {
-        tableMaxAttemptSteps = entry.stepCount
-      }
-    }
+    const rowSteps = compareRowTopLevelStepCount(r, model.runs)
+    if (rowSteps > maxTopLevelSteps) maxTopLevelSteps = rowSteps
   }
+  const rulerMax =
+    maxTopLevelSteps > 0 ? computeStepsRulerAxis(maxTopLevelSteps).rulerMax : 0
   const displayNames = evalRunDisplayNames(model.runs)
   const twoRuns = model.runs.length === 2
   const baseRun = model.runs[0]
@@ -2741,6 +2750,24 @@ export function buildEvalCompareTreeRows(
     const caseToolsHasError = presentRuns.some(
       run => row.entriesByRunID.get(run.id)!.hasToolError
     )
+    const caseStepSegments: StepsAggregateSegment[] = []
+    if (totalSteps > 0) {
+      for (const run of presentRuns) {
+        const entry = row.entriesByRunID.get(run.id)!
+        if (entry.stepCount <= 0) continue
+        const runLabel = displayNames.get(run.id) ?? evalRunDisplayName(run)
+        const segRunColor =
+          runColors.get(run.id) ?? defaultEvalRunColor(run.id, theme, run.model)
+        const segHasError = entryHasStepError(entry)
+        caseStepSegments.push({
+          id: run.id,
+          stepCount: entry.stepCount,
+          color: segRunColor,
+          hasError: segHasError,
+          tooltip: `${runLabel} · ${entry.stepCount} ${entry.stepCount === 1 ? 'step' : 'steps'}${segHasError ? ' (error)' : ''}`,
+        })
+      }
+    }
     drafts.push({
       id: caseKey,
       kind: 'case',
@@ -2771,12 +2798,23 @@ export function buildEvalCompareTreeRows(
       graderCells,
       graderTones: caseGraderTones,
       metaCells,
-      stepsCell: {
-        text: totalSteps > 0 ? totalSteps.toLocaleString() : '',
-        hasError: caseStepsHasError,
-        subtle: true,
-      },
-      stepsBar: null,
+      stepsCell: EMPTY_TEXT_CELL,
+      stepsBar:
+        totalSteps > 0 && caseStepSegments.length > 0
+          ? {
+              stepCount: totalSteps,
+              totalSteps,
+              maxSteps: rulerMax,
+              rulerMax,
+              segments: caseStepSegments,
+              steps: [],
+              caseID: row.caseID,
+              evalCaseID: row.caseID,
+              resultID: null,
+              runID: '',
+              hasError: caseStepsHasError,
+            }
+          : null,
       traceRef: null,
       durationCell: durBadge
         ? { text: durBadge.text, hasError: false, subtle: false }
@@ -2931,18 +2969,33 @@ export function buildEvalCompareTreeRows(
         graderCells: runGraders,
         graderTones: runGraderTones,
         metaCells: new Map(),
-        stepsCell: hasRepeats
-          ? {
-              text: stepCount > 0 ? stepCount.toLocaleString() : '',
-              hasError: entryHasStepError(entry),
-              subtle: true,
-            }
-          : EMPTY_TEXT_CELL,
-        stepsBar:
-          !hasRepeats && stepCount > 0
+        stepsCell: EMPTY_TEXT_CELL,
+        stepsBar: hasRepeats
+          ? (() => {
+              const runSegments =
+                stepCount > 0 ? buildTrialStepSegments(results, runColor) : []
+              return stepCount > 0 && runSegments.length > 0
+                ? {
+                    stepCount,
+                    totalSteps: stepCount,
+                    maxSteps: rulerMax,
+                    rulerMax,
+                    segments: runSegments,
+                    steps: [],
+                    caseID: row.caseID,
+                    evalCaseID: entry.evalCase.id,
+                    resultID: null,
+                    runID: run.id,
+                    hasError: entryHasStepError(entry),
+                  }
+                : null
+            })()
+          : stepCount > 0
             ? {
                 stepCount,
-                maxSteps: tableMaxAttemptSteps,
+                totalSteps: stepCount,
+                maxSteps: rulerMax,
+                rulerMax,
                 steps: steps.map(stItem => stItem.step),
                 turnCount: stepCount,
                 turnMask:
@@ -3087,7 +3140,9 @@ export function buildEvalCompareTreeRows(
               repStepCount > 0
                 ? {
                     stepCount: repStepCount,
-                    maxSteps: tableMaxAttemptSteps,
+                    totalSteps: repStepCount,
+                    maxSteps: rulerMax,
+                    rulerMax,
                     steps: res.steps,
                     turnCount: repStepCount,
                     turnMask: res.turnMask,

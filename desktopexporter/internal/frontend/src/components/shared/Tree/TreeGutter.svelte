@@ -40,14 +40,18 @@
   let isWideHub = $derived(hasChildren && countDigits >= 2)
   let isRootWide = $derived(depth === 0 && isWideHub)
   let hubWidthPx = $derived(
-    hasChildren ? (countDigits <= 1 ? 18 : Math.ceil(countDigits * 7 + 14)) : 8
+    hasChildren
+      ? countDigits <= 1
+        ? 18
+        : Math.ceil(countDigits * 6.5 + 10)
+      : 8
   )
   let hubTailExtraPx = $derived(
     !hasChildren
       ? 0
       : isRootWide
         ? Math.max(0, hubWidthPx - 20)
-        : Math.max(0, Math.ceil((hubWidthPx - 22) / 2) + 2)
+        : Math.max(0, Math.ceil((hubWidthPx - 22) / 2))
   )
 
   /**
@@ -174,7 +178,7 @@
   }
 
   .gutter__dot--hub--wide {
-    padding-inline: 0.375rem;
+    padding-inline: 0.25rem;
   }
 
   .gutter__dot--leaf {

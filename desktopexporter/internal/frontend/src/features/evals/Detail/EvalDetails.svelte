@@ -706,9 +706,18 @@
           {@const stepInput = isPresentAttributeValue(step.input)
             ? step.input
             : null}
-          {@const stepOutput = isPresentAttributeValue(step.output)
+          {@const rawStepOutput = isPresentAttributeValue(step.output)
             ? step.output
             : null}
+          {@const stepOutput =
+            rawStepOutput &&
+            !(
+              displayedTurnSteps.length > 0 &&
+              rawStepOutput.kind === 'string' &&
+              rawStepOutput.value.trim() === ''
+            )
+              ? rawStepOutput
+              : null}
           {@const stepStatus = step.status?.trim() || null}
           {@const stepTokenParts = splitTokenBreakdown(
             step.totalTokens,
@@ -1429,7 +1438,7 @@
                 title={toolName}
                 description={toolStepPreviewDescription(toolStep)}
                 singleLineDescription={true}
-                descriptionIsID={true}
+                descriptionIsID={false}
                 reveal={toolIdx === 0 || toolFailed}
               >
                 {#snippet titleContent()}

@@ -33,6 +33,18 @@ import type {
   EvalStepErrorFacets,
 } from '@/types/eval-types'
 
+function headerNamesFromGrid(grid: HTMLElement): string[] {
+  return within(grid)
+    .getAllByRole('columnheader')
+    .map(el => {
+      const rulerBtn = el.querySelector<HTMLElement>(
+        'button.steps-ruler-header'
+      )
+      if (rulerBtn) return rulerBtn.getAttribute('aria-label') ?? ''
+      return el.textContent?.replace(/[↑↓]/g, '').trim() ?? ''
+    })
+}
+
 const {
   listEvalRuns,
   getEvalRun,
@@ -1037,10 +1049,15 @@ describe('EvalsWorkspace and EvalRunTree', () => {
     ).toHaveTextContent('[1/1 fail]')
 
     const grid = screen.getByRole('treegrid')
-    const defaultHeaders = within(grid)
-      .getAllByRole('columnheader')
-      .map(el => el.textContent?.replace(/[↑↓]/g, '').trim())
+    const defaultHeaders = headerNamesFromGrid(grid)
     expect(defaultHeaders).toEqual(['Test case', 'Steps', 'reward', 'Pass^k'])
+    const stepsHeader = within(grid).getByRole('columnheader', {
+      name: /steps/i,
+    })
+    expect(stepsHeader).toBeVisible()
+    expect(
+      within(stepsHeader).getByRole('button', { name: /steps/i })
+    ).toBeVisible()
     expect(
       within(grid).getByRole('button', { name: 'Explain Pass^k' })
     ).toBeVisible()
@@ -1060,9 +1077,7 @@ describe('EvalsWorkspace and EvalRunTree', () => {
     }
     await fireEvent.click(colsBtn)
 
-    const columnHeaders = within(grid)
-      .getAllByRole('columnheader')
-      .map(el => el.textContent?.replace(/[↑↓]/g, '').trim())
+    const columnHeaders = headerNamesFromGrid(grid)
     expect(columnHeaders).toEqual([
       'Test case',
       'Steps',
@@ -5940,7 +5955,7 @@ describe('EvalsWorkspace and EvalRunTree', () => {
     view.unmount()
   })
 
-  it('constrains EvalRunTree width to viewport, fits 196px Steps column, and keeps Test case pinned when adding optional columns', async () => {
+  it('constrains EvalRunTree width to viewport, fits 176px Steps column, and keeps Test case pinned when adding optional columns', async () => {
     const desc = Object.getOwnPropertyDescriptor(
       HTMLElement.prototype,
       'clientWidth'
@@ -5972,7 +5987,7 @@ describe('EvalsWorkspace and EvalRunTree', () => {
         initialCols[0]?.style.width || '0'
       )
       const stepsWidth = Number.parseFloat(initialCols[1]?.style.width || '0')
-      expect(stepsWidth).toBe(196)
+      expect(stepsWidth).toBe(176)
 
       await fireEvent.click(screen.getByRole('button', { name: 'Columns' }))
       const picker = screen.getByRole('group', { name: 'Tree columns' })
@@ -6009,6 +6024,7 @@ describe('EvalsWorkspace and EvalRunTree', () => {
       localStorage.removeItem('eval-run-tree:widths:v10')
       localStorage.removeItem('eval-run-tree:widths:v11')
       localStorage.removeItem('eval-run-tree:widths:v12')
+      localStorage.removeItem('eval-run-tree:widths:v13')
     }
   })
 
@@ -8580,11 +8596,12 @@ describe('EvalsWorkspace and EvalRunTree', () => {
     const gridA = screen.getByRole('treegrid', {
       name: 'gpt-5 + desktop-viewer test cases',
     })
-    expect(
-      within(gridA)
-        .getAllByRole('columnheader')
-        .map(el => el.textContent?.replace(/[↑↓]/g, '').trim())
-    ).toEqual(['Test case', 'Steps', 'Duration', 'Pass^k'])
+    expect(headerNamesFromGrid(gridA)).toEqual([
+      'Test case',
+      'Steps',
+      'Duration',
+      'Pass^k',
+    ])
 
     // Switching to another dataset keeps its primary grader ('accuracy') off and Duration on.
     await fireEvent.click(
@@ -8593,11 +8610,11 @@ describe('EvalsWorkspace and EvalRunTree', () => {
     const gridB = await screen.findByRole('treegrid', {
       name: 'o3-mini leaderboard test cases',
     })
-    expect(
-      within(gridB)
-        .getAllByRole('columnheader')
-        .map(el => el.textContent?.replace(/[↑↓]/g, '').trim())
-    ).toEqual(['Test case', 'Steps', 'Duration'])
+    expect(headerNamesFromGrid(gridB)).toEqual([
+      'Test case',
+      'Steps',
+      'Duration',
+    ])
     view.unmount()
 
     // Remounting restores saved overrides from localStorage.
@@ -8606,11 +8623,12 @@ describe('EvalsWorkspace and EvalRunTree', () => {
     const reloadedGrid = await screen.findByRole('treegrid', {
       name: 'gpt-5 + desktop-viewer test cases',
     })
-    expect(
-      within(reloadedGrid)
-        .getAllByRole('columnheader')
-        .map(el => el.textContent?.replace(/[↑↓]/g, '').trim())
-    ).toEqual(['Test case', 'Steps', 'Duration', 'Pass^k'])
+    expect(headerNamesFromGrid(reloadedGrid)).toEqual([
+      'Test case',
+      'Steps',
+      'Duration',
+      'Pass^k',
+    ])
     reloaded.unmount()
   })
 
@@ -9525,5 +9543,141 @@ describe('EvalsWorkspace and EvalRunTree', () => {
     })
 
     view.unmount()
+  })
+
+  it('renders EvalRunTree linear StepsRulerHeader, Level 2 multi-trial segments with click-to-expand Trial selection, and plain Steps fallback on zero steps', async () => {
+    const baseDetail = makeGpt5Detail()
+    const multiTrialDetail: EvalRunDetail = {
+      ...baseDetail,
+      cases: [
+        {
+          ...baseDetail.cases[0]!,
+          id: 'case-multi-bar',
+          name: 'multi-trial-bar-case',
+          results: [
+            {
+              ...baseDetail.cases[0]!.results[0]!,
+              id: 'res-m-1',
+              repeatIndex: 0,
+              turnCount: 3,
+              stepCount: 3,
+              turnMask: 'tta',
+              hasError: false,
+              hasToolError: false,
+              steps: [],
+            },
+            {
+              ...baseDetail.cases[0]!.results[0]!,
+              id: 'res-m-2',
+              repeatIndex: 1,
+              turnCount: 7,
+              stepCount: 7,
+              turnMask: 'tttEtta',
+              hasError: true,
+              hasToolError: true,
+              steps: [],
+            },
+          ],
+        },
+      ],
+    }
+
+    const view = renderWithContexts(EvalRunTree, {
+      run: multiTrialDetail,
+      runColor: '#68a5d5',
+    })
+
+    const grid = screen.getByRole('treegrid', {
+      name: 'gpt-5 + desktop-viewer test cases',
+    })
+    // Max top-level case step count = 10 -> interval 5 -> ticks 0, 5, 10.
+    const stepsHeader = within(grid).getByRole('columnheader', {
+      name: /steps/i,
+    })
+    expect(
+      [...stepsHeader.querySelectorAll('.steps-ruler-header__label')].map(el =>
+        el.textContent?.trim()
+      )
+    ).toEqual(['0', '5', '10'])
+    await fireEvent.click(
+      within(stepsHeader).getByRole('button', { name: /steps/i })
+    )
+    expect(stepsHeader).toHaveAttribute('aria-sort', 'ascending')
+
+    const caseRow = grid.querySelector<HTMLElement>(
+      'tr[data-eval-row-id="case:case-multi-bar"]'
+    )!
+    expect(caseRow.querySelectorAll('td')[1]).not.toHaveClass('text-right')
+    const trialSegs = [
+      ...caseRow.querySelectorAll<HTMLButtonElement>(
+        'button.eval-steps-bar__seg'
+      ),
+    ]
+    expect(trialSegs).toHaveLength(2)
+    expect(trialSegs[0]).toHaveAttribute('aria-label', 'Trial 1 · 3 steps')
+    expect(trialSegs[1]).toHaveAttribute(
+      'aria-label',
+      'Trial 2 · 7 steps (error)'
+    )
+    expect(trialSegs[0]!.style.getPropertyValue('--seg-color')).toBe('#68a5d5')
+    expect(trialSegs[1]!.style.getPropertyValue('--seg-color')).toBe(
+      'var(--color-error)'
+    )
+    expect(caseRow.querySelector('.eval-steps-cell__count')).toHaveTextContent(
+      '10'
+    )
+
+    // Collapse case first, then click Trial 2 segment -> expands case and selects Trial 2 row.
+    await fireEvent.click(
+      within(caseRow).getByRole('button', {
+        name: 'Collapse multi-trial-bar-case, 2 repeats',
+      })
+    )
+    expect(
+      grid.querySelector(
+        'tr[data-eval-row-id="case:case-multi-bar:rep:res-m-2"]'
+      )
+    ).toBeNull()
+    await fireEvent.click(trialSegs[1]!)
+    const trial2Row = grid.querySelector<HTMLElement>(
+      'tr[data-eval-row-id="case:case-multi-bar:rep:res-m-2"]'
+    )!
+    expect(trial2Row).toHaveAttribute('aria-selected', 'true')
+    expect(
+      trial2Row.querySelector('.eval-steps-cell__count')
+    ).toHaveTextContent('7')
+
+    view.unmount()
+
+    const zeroDetail: EvalRunDetail = {
+      ...baseDetail,
+      cases: [
+        {
+          ...baseDetail.cases[0]!,
+          id: 'case-zero',
+          results: [
+            {
+              ...baseDetail.cases[0]!.results[0]!,
+              id: 'res-zero',
+              turnCount: 0,
+              stepCount: 0,
+              steps: [],
+            },
+          ],
+        },
+      ],
+    }
+    const zeroView = renderWithContexts(EvalRunTree, {
+      run: zeroDetail,
+    })
+    const zeroGrid = screen.getByRole('treegrid', {
+      name: 'gpt-5 + desktop-viewer test cases',
+    })
+    const zeroStepsHeader = within(zeroGrid).getByRole('columnheader', {
+      name: /steps/i,
+    })
+    expect(zeroStepsHeader.querySelector('.steps-ruler-header')).toBeNull()
+    expect(zeroStepsHeader).toHaveTextContent('Steps')
+    zeroView.unmount()
   })
 })

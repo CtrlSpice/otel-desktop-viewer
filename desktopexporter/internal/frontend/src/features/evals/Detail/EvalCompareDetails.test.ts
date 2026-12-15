@@ -5203,7 +5203,7 @@ describe('EvalCompareDetails', () => {
     view.unmount()
   })
 
-  it('pairs reward and error_message side-by-side in 2-run Compare only, and omits redundant type labels on input/target', async () => {
+  it('stacks reward comparison vertically even in 2-run Compare while keeping error_message paired, and omits redundant type labels on input/target', async () => {
     const baseRun = makeRun('run-base', 'gpt-5', [
       makeCase({
         id: 'c-pair',
@@ -5257,10 +5257,11 @@ describe('EvalCompareDetails', () => {
     })
 
     const gradeList2 = document.querySelector('.compare-grade-list')!
-    expect(gradeList2).toHaveClass('compare-read-pair')
+    expect(gradeList2).not.toHaveClass('compare-read-pair')
     const gradeItems2 = [...gradeList2.querySelectorAll('.compare-grade-item')]
-    expect(gradeItems2[0]).toHaveAttribute('data-compare-side', 'base')
-    expect(gradeItems2[1]).toHaveAttribute('data-compare-side', 'target')
+    expect(gradeItems2).toHaveLength(2)
+    expect(gradeItems2[0]).not.toHaveAttribute('data-compare-side')
+    expect(gradeItems2[1]).not.toHaveAttribute('data-compare-side')
 
     const errorList2 = document.querySelector('.compare-error-list')!
     expect(errorList2).toHaveClass('compare-read-pair')

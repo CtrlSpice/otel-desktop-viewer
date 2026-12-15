@@ -43,6 +43,18 @@ vi.mock('@/services/telemetry-service', async importOriginal => {
   }
 })
 
+function headerNamesFromGrid(grid: HTMLElement): string[] {
+  return within(grid)
+    .getAllByRole('columnheader')
+    .map(el => {
+      const rulerBtn = el.querySelector<HTMLElement>(
+        'button.steps-ruler-header'
+      )
+      if (rulerBtn) return rulerBtn.getAttribute('aria-label') ?? ''
+      return el.textContent?.replace(/[↑↓]/g, '').trim() ?? ''
+    })
+}
+
 const defaultTraceSummary: TraceSummary = {
   traceId: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
   hasRootSpan: true,
@@ -415,10 +427,15 @@ describe('EvalCompareTree', () => {
     const grid = screen.getByRole('treegrid', {
       name: 'Evaluation run comparison',
     })
-    const defaultHeaders = within(grid)
-      .getAllByRole('columnheader')
-      .map(el => el.textContent?.replace(/[↑↓]/g, '').trim())
+    const defaultHeaders = headerNamesFromGrid(grid)
     expect(defaultHeaders).toEqual(['Test case', 'Steps', 'reward', 'Pass^k'])
+    const stepsHeader = within(grid).getByRole('columnheader', {
+      name: /steps/i,
+    })
+    expect(stepsHeader).toBeVisible()
+    expect(
+      within(stepsHeader).getByRole('button', { name: /steps/i })
+    ).toBeVisible()
 
     // Toggle all optional metric columns on via Tree columns picker.
     await fireEvent.click(colsBtn)
@@ -446,9 +463,7 @@ describe('EvalCompareTree', () => {
     )
     await fireEvent.click(colsBtn)
 
-    const columnHeaders = within(grid)
-      .getAllByRole('columnheader')
-      .map(el => el.textContent?.replace(/[↑↓]/g, '').trim())
+    const columnHeaders = headerNamesFromGrid(grid)
     expect(columnHeaders).toEqual([
       'Test case',
       'Steps',
@@ -2139,9 +2154,7 @@ describe('EvalCompareTree', () => {
       )
       await fireEvent.click(screen.getByRole('button', { name: 'Columns' }))
 
-      const headers = within(grid)
-        .getAllByRole('columnheader')
-        .map(el => el.textContent?.replace(/[↑↓]/g, '').trim())
+      const headers = headerNamesFromGrid(grid)
       expect(headers).toEqual([
         'Test case',
         'Steps',
@@ -2937,6 +2950,7 @@ describe('EvalCompareTree', () => {
       localStorage.removeItem('eval-compare-tree:widths:v12')
       localStorage.removeItem('eval-compare-tree:widths:v13')
       localStorage.removeItem('eval-compare-tree:widths:v14')
+      localStorage.removeItem('eval-compare-tree:widths:v15')
     }
   })
 
@@ -3105,12 +3119,15 @@ describe('EvalCompareTree', () => {
     )!
     expect(candRunRow).not.toBeNull()
     expect(candRunRow.querySelector('.seg-track--left')).toBeNull()
+    expect(
+      candRunRow.querySelectorAll('button.eval-steps-bar__seg')
+    ).toHaveLength(2)
     expect(candRunRow).toHaveTextContent('3')
     const stepsHeader = grid.querySelector<HTMLElement>(
       'th[data-col-id="steps"]'
     )!
-    expect(stepsHeader).toHaveClass('text-right')
-    expect(candRunRow.querySelectorAll('td')[1]).toHaveClass('text-right')
+    expect(stepsHeader).not.toHaveClass('text-right')
+    expect(candRunRow.querySelectorAll('td')[1]).not.toHaveClass('text-right')
 
     // Expand run -> reveals Trial 1 and Trial 2 collapsed by default with per-attempt barcodes and unique group labels.
     await fireEvent.click(
@@ -3473,6 +3490,7 @@ describe('EvalCompareTree', () => {
       }
       localStorage.removeItem('eval-compare-tree:widths:v13')
       localStorage.removeItem('eval-compare-tree:widths:v14')
+      localStorage.removeItem('eval-compare-tree:widths:v15')
     }
   })
 
@@ -3812,5 +3830,189 @@ describe('EvalCompareTree', () => {
     ).toBeNull()
 
     view.unmount()
+  })
+
+  it('renders StepsRulerHeader ticks, sortable Steps header, Level 1 run segments, and Level 2 trial segments with click-to-expand selection, and falls back to plain Steps when zero steps', async () => {
+    const baseRun = makeRun('run-base', 'base-run', [
+      makeCase({
+        id: 'c-1',
+        sourceCaseID: 'case-1',
+        name: 'multi-trial-compare',
+        results: [
+          makeResult({
+            id: 'r-b-1',
+            caseID: 'c-1',
+            repeatIndex: 0,
+            turnCount: 4,
+            stepCount: 4,
+            turnMask: 'ttta',
+            steps: [],
+            hasError: false,
+            hasToolError: false,
+            grades: [makeGrade({ name: 'reward', score: 1, passed: true })],
+          }),
+          makeResult({
+            id: 'r-b-2',
+            caseID: 'c-1',
+            repeatIndex: 1,
+            turnCount: 6,
+            stepCount: 6,
+            turnMask: 'ttEtEa',
+            steps: [],
+            hasError: true,
+            hasToolError: true,
+            grades: [makeGrade({ name: 'reward', score: 0, passed: false })],
+          }),
+        ],
+      }),
+    ])
+    const candRun = makeRun('run-cand', 'cand-run', [
+      makeCase({
+        id: 'c-1',
+        sourceCaseID: 'case-1',
+        name: 'multi-trial-compare',
+        results: [
+          makeResult({
+            id: 'r-c-1',
+            caseID: 'c-1',
+            repeatIndex: 0,
+            turnCount: 5,
+            stepCount: 5,
+            turnMask: 'tttta',
+            steps: [],
+            hasError: false,
+            hasToolError: false,
+            grades: [makeGrade({ name: 'reward', score: 1, passed: true })],
+          }),
+        ],
+      }),
+    ])
+
+    const view = renderWithContexts(EvalCompareTree, {
+      baseRun,
+      targetRuns: [candRun],
+      runColors: new Map([
+        ['run-base', '#68a5d5'],
+        ['run-cand', '#caace5'],
+      ]),
+    })
+
+    const grid = screen.getByRole('treegrid', {
+      name: 'Evaluation run comparison',
+    })
+    // totalSteps across runs = 10 + 5 = 15 -> interval 5 -> ticks 0, 5, 10, 15.
+    const stepsHeader = within(grid).getByRole('columnheader', {
+      name: /steps/i,
+    })
+    expect(stepsHeader).toHaveAttribute('aria-sort', 'none')
+    const stepsSortBtn = within(stepsHeader).getByRole('button', {
+      name: /steps/i,
+    })
+    expect(
+      [...stepsHeader.querySelectorAll('.steps-ruler-header__label')].map(el =>
+        el.textContent?.trim()
+      )
+    ).toEqual(['0', '5', '10', '15'])
+
+    await fireEvent.click(stepsSortBtn)
+    expect(stepsHeader).toHaveAttribute('aria-sort', 'ascending')
+    expect(
+      stepsHeader.querySelector('.steps-ruler-header__sort')
+    ).toHaveTextContent('↑')
+
+    // Case row renders Level 1 run segments (base=10, cand=5) and inline count 15 without text-right.
+    const caseRow = grid.querySelector<HTMLElement>(
+      'tr[data-eval-compare-row-id="case:c-1"]'
+    )!
+    const caseStepsTd = caseRow.querySelectorAll('td')[1]!
+    expect(caseStepsTd).not.toHaveClass('text-right')
+    const caseSegs = [
+      ...caseRow.querySelectorAll<HTMLButtonElement>(
+        'button.eval-steps-bar__seg'
+      ),
+    ]
+    expect(caseSegs).toHaveLength(2)
+    expect(caseSegs[0]).toHaveAttribute(
+      'aria-label',
+      'base-run · 10 steps (error)'
+    )
+    expect(caseSegs[1]).toHaveAttribute('aria-label', 'cand-run · 5 steps')
+    expect(caseRow.querySelector('.eval-steps-cell__count')).toHaveTextContent(
+      '15'
+    )
+    expect(caseRow.querySelector('.eval-steps-cell__count')).toHaveClass(
+      'text-error'
+    )
+
+    // Collapse case, then click Level 1 candidate segment -> expands case and selects candRun row.
+    await fireEvent.click(
+      within(caseRow).getByRole('button', {
+        name: 'Collapse multi-trial-compare, 2 runs',
+      })
+    )
+    expect(
+      grid.querySelector('tr[data-eval-compare-row-id="run:c-1:run-cand"]')
+    ).toBeNull()
+    await fireEvent.click(caseSegs[1]!)
+    const candRunRow = grid.querySelector<HTMLElement>(
+      'tr[data-eval-compare-row-id="run:c-1:run-cand"]'
+    )!
+    expect(candRunRow).toHaveAttribute('aria-selected', 'true')
+
+    // Level 2 multi-trial baseRun row has 2 trial segments (4 ok, 6 error). Clicking Trial 2 expands baseRun and selects Trial 2.
+    const baseRunRow = grid.querySelector<HTMLElement>(
+      'tr[data-eval-compare-row-id="run:c-1:run-base"]'
+    )!
+    const baseSegs = [
+      ...baseRunRow.querySelectorAll<HTMLButtonElement>(
+        'button.eval-steps-bar__seg'
+      ),
+    ]
+    expect(baseSegs).toHaveLength(2)
+    expect(baseSegs[0]).toHaveAttribute('aria-label', 'Trial 1 · 4 steps')
+    expect(baseSegs[1]).toHaveAttribute(
+      'aria-label',
+      'Trial 2 · 6 steps (error)'
+    )
+    await fireEvent.click(baseSegs[1]!)
+    const trial2Row = grid.querySelector<HTMLElement>(
+      `tr[data-eval-compare-row-id="${compareRepeatRowID('c-1', 'run-base', 'r-b-2')}"]`
+    )!
+    expect(trial2Row).toHaveAttribute('aria-selected', 'true')
+    expect(
+      trial2Row.querySelector('.eval-steps-cell__count')
+    ).toHaveTextContent('6')
+
+    view.unmount()
+
+    // Zero-step cases fall back to standard Steps heading.
+    const zeroBase = makeRun('run-zb', 'zero-base', [
+      makeCase({
+        id: 'c-z',
+        sourceCaseID: 'case-z',
+        results: [makeResult({ id: 'rz-b', stepCount: 0, steps: [] })],
+      }),
+    ])
+    const zeroCand = makeRun('run-zc', 'zero-cand', [
+      makeCase({
+        id: 'c-z',
+        sourceCaseID: 'case-z',
+        results: [makeResult({ id: 'rz-c', stepCount: 0, steps: [] })],
+      }),
+    ])
+    const zeroView = renderWithContexts(EvalCompareTree, {
+      baseRun: zeroBase,
+      targetRuns: [zeroCand],
+      runColors: new Map(),
+    })
+    const zeroGrid = screen.getByRole('treegrid', {
+      name: 'Evaluation run comparison',
+    })
+    const zeroStepsHeader = within(zeroGrid).getByRole('columnheader', {
+      name: /steps/i,
+    })
+    expect(zeroStepsHeader.querySelector('.steps-ruler-header')).toBeNull()
+    expect(zeroStepsHeader).toHaveTextContent('Steps')
+    zeroView.unmount()
   })
 })

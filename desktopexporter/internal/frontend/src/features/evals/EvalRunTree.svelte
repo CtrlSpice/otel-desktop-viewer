@@ -27,10 +27,13 @@
   } from '@/types/eval-types'
   import { evalRunDisplayName, resolveRunCurrencyMode } from './eval-format'
   import StepsBarcode from './StepsBarcode.svelte'
+  import StepsAggregateBar from './StepsAggregateBar.svelte'
+  import StepsRulerHeader from './StepsRulerHeader.svelte'
   import EvalStepIcon from './EvalStepIcon.svelte'
   import StepTraceLink from './StepTraceLink.svelte'
   import {
     atomicTraceRef,
+    computeStepsRulerAxis,
     findClosestVisibleStepID,
     isEvalStepFailed,
     resolveAncestorTurnIDs,
@@ -56,6 +59,7 @@
   import {
     buildEvalColumnCatalog,
     buildEvalTreeRows,
+    caseTopLevelStepCount,
     columnOptionsForPicker,
     computeTreeAriaPositions,
     defaultEvalTreeSort,
@@ -125,8 +129,12 @@
   // Retain the last valid run across outgoing branch teardown when the
   // persistent workspace header evaluates before main unmounts this tree.
   let retainedRun = $state.raw<EvalRunDetail>(untrack(() => incomingRun))
+  let retainedRunColor = $state.raw<string | undefined>(untrack(() => runColor))
   $effect.pre(() => {
-    if (incomingRun) retainedRun = incomingRun
+    if (incomingRun) {
+      retainedRun = incomingRun
+      retainedRunColor = runColor
+    }
   })
   let run = $derived(incomingRun ?? retainedRun)
 
@@ -434,6 +442,21 @@
   )
   let visibleFailedCaseSet = $derived(new Set(visibleFailedCaseIDs))
 
+  let effectiveRunColor = $derived(
+    retainedRunColor ??
+      defaultEvalRunColor(run.id, themeSignal.value, run.model)
+  )
+
+  let maxTopLevelSteps = $derived.by(() => {
+    let max = 0
+    for (const tc of visibleCases) {
+      const count = caseTopLevelStepCount(tc)
+      if (count > max) max = count
+    }
+    return max
+  })
+  let stepsAxis = $derived(computeStepsRulerAxis(maxTopLevelSteps))
+
   let rows = $derived(
     buildEvalTreeRows(run, visibleCases, collapsedKeys, currencyMode)
   )
@@ -520,9 +543,6 @@
 
   let runTraceRef = $derived(atomicTraceRef(run))
   let displayName = $derived(providedDisplayName ?? evalRunDisplayName(run))
-  let effectiveRunColor = $derived(
-    runColor ?? defaultEvalRunColor(run.id, themeSignal.value, run.model)
-  )
 
   let selectedCaseID = $derived.by<string | null>(() => {
     if (!selectedRowID) return null
@@ -1288,7 +1308,7 @@
   {:else}
     <ResizableTable
       columns={resizableColumns}
-      storageKey="eval-run-tree:widths:v12"
+      storageKey="eval-run-tree:widths:v13"
       caption={`${displayName} test cases`}
       pinnedCount={1}
       fillColumn="case"
@@ -1321,18 +1341,30 @@
             </TableSortButton>
           </th>
           {#each activeColumns as col (col.id)}
+            {@const isRulerStepsCol =
+              col.kind === 'steps' && maxTopLevelSteps > 0}
             <th
               scope="col"
               data-col-id={col.id}
+              aria-label={isRulerStepsCol ? col.label : undefined}
               class="table-cell"
-              class:text-right={col.numeric}
+              class:eval-run-tree__steps-th={isRulerStepsCol}
+              class:text-right={col.numeric && !isRulerStepsCol}
               aria-sort={effectiveSort.key === col.id
                 ? effectiveSort.direction === 'asc'
                   ? 'ascending'
                   : 'descending'
                 : 'none'}
             >
-              {#if col.helpText}
+              {#if isRulerStepsCol}
+                <StepsRulerHeader
+                  axis={stepsAxis}
+                  direction={effectiveSort.key === col.id
+                    ? effectiveSort.direction
+                    : undefined}
+                  onclick={() => toggleSort(col.id)}
+                />
+              {:else if col.helpText}
                 <div class="eval-run-tree__th-help-group">
                   <TableSortButton
                     label={col.label}
@@ -1510,11 +1542,21 @@
                   )}
                 </td>
               {:else if col.kind === 'steps'}
-                <td class="table-cell text-right tabular-nums">
+                <td
+                  class="table-cell tabular-nums"
+                  class:text-right={!row.stepsBar}
+                >
                   {#if row.stepsBar}
                     {@const bar = row.stepsBar}
+                    {@const rulerDenom = bar.rulerMax ?? bar.maxSteps}
+                    {@const barRatio =
+                      rulerDenom > 0
+                        ? Math.min(1, Math.max(0, bar.stepCount / rulerDenom))
+                        : 0}
+                    {@const hasSegments =
+                      bar.segments !== undefined && bar.segments.length > 0}
                     {@const unhydratedErrors =
-                      bar.steps.length === 0
+                      !hasSegments && bar.steps.length === 0
                         ? collectUnhydratedStepErrorInfo(
                             stepErrorFacets?.matches ?? [],
                             stepErrorSelection,
@@ -1525,70 +1567,112 @@
                             }
                           )
                         : null}
-                    {@const barHasError =
-                      bar.steps.length > 0
+                    {@const barHasError = hasSegments
+                      ? Boolean(bar.hasError) ||
+                        bar.segments!.some(seg => seg.hasError)
+                      : bar.steps.length > 0
                         ? bar.steps.some(isEvalStepFailed)
                         : Boolean(bar.hasError) ||
                           Boolean(bar.turnMask?.includes('E')) ||
                           (unhydratedErrors?.errorOrders.length ?? 0) > 0}
                     <div class="eval-steps-cell">
-                      <StepsBarcode
-                        variant="left"
-                        stepCount={bar.stepCount}
-                        maxSteps={bar.maxSteps}
-                        steps={bar.steps}
-                        turnCount={bar.turnCount ?? bar.stepCount}
-                        turnMask={bar.turnMask}
-                        matchedStepIDs={stepErrorActive
-                          ? collectMatchedStepIDs(
-                              bar.steps,
-                              stepErrorSelection,
-                              stepErrorFacets?.matches ?? [],
-                              {
-                                runID: run.id,
-                                caseID: bar.caseID,
-                                resultID: bar.resultID,
-                              }
-                            )
-                          : null}
-                        unhydratedErrorOrders={unhydratedErrors?.errorOrders}
-                        matchedUnhydratedErrorOrders={unhydratedErrors?.matchedErrorOrders ??
-                          null}
-                        hasErrorFallback={Boolean(bar.hasError)}
-                        runColor={effectiveRunColor}
-                        groupLabel={`Steps for ${row.label}`}
-                        onSelectSlot={slot => {
-                          const targetIndex =
-                            slot.errorIndices[0] ?? slot.startIndex
-                          if (bar.steps.length > 0) {
+                      {#if hasSegments}
+                        <StepsAggregateBar
+                          segments={bar.segments!.map(seg => ({
+                            ...seg,
+                            color: seg.hasError
+                              ? 'var(--color-error)'
+                              : effectiveRunColor,
+                          }))}
+                          {barRatio}
+                          groupLabel={`Trials for ${row.label}`}
+                          onSelectSegment={segID => {
                             pendingBarcodeReveal = null
-                            revealAndSelectBarcodeStep(
-                              bar.caseID,
-                              bar.resultID,
-                              bar.steps,
-                              targetIndex
-                            )
-                          } else {
-                            selectedRowID = row.id
-                            collapsedKeys.delete(evalCaseRowID(bar.caseID))
-                            if (row.kind === 'repeat' && bar.resultID) {
-                              collapsedKeys.delete(row.id)
-                            }
-                            pendingBarcodeReveal = {
-                              caseID: bar.caseID,
-                              resultID: bar.resultID,
-                              targetIndex,
-                            }
-                            if (caseNeedsStepHydration(bar.caseID)) {
+                            const caseKey = evalCaseRowID(bar.caseID)
+                            const wasCollapsed = collapsedKeys.has(caseKey)
+                            collapsedKeys.delete(caseKey)
+                            const targetID = evalRepeatRowID(bar.caseID, segID)
+                            selectedRowID = targetID
+                            if (
+                              wasCollapsed &&
+                              caseNeedsStepHydration(bar.caseID)
+                            ) {
                               onRequestCaseSteps?.(run.id, bar.caseID)
                             }
-                          }
-                        }}
-                      />
+                            void tick().then(() => {
+                              const tr = hostEl?.querySelector<HTMLElement>(
+                                `tr[data-eval-row-id="${escapeForSelector(targetID)}"]`
+                              )
+                              tr?.scrollIntoView?.({ block: 'nearest' })
+                            })
+                          }}
+                        />
+                      {:else}
+                        <div
+                          class="eval-steps-bar-box"
+                          style:--bar-ratio={barRatio}
+                        >
+                          <StepsBarcode
+                            variant="left"
+                            stepCount={bar.stepCount}
+                            maxSteps={bar.maxSteps}
+                            steps={bar.steps}
+                            turnCount={bar.turnCount ?? bar.stepCount}
+                            turnMask={bar.turnMask}
+                            matchedStepIDs={stepErrorActive
+                              ? collectMatchedStepIDs(
+                                  bar.steps,
+                                  stepErrorSelection,
+                                  stepErrorFacets?.matches ?? [],
+                                  {
+                                    runID: run.id,
+                                    caseID: bar.caseID,
+                                    resultID: bar.resultID,
+                                  }
+                                )
+                              : null}
+                            unhydratedErrorOrders={unhydratedErrors?.errorOrders}
+                            matchedUnhydratedErrorOrders={unhydratedErrors?.matchedErrorOrders ??
+                              null}
+                            hasErrorFallback={Boolean(bar.hasError)}
+                            runColor={effectiveRunColor}
+                            groupLabel={`Steps for ${row.label}`}
+                            onSelectSlot={slot => {
+                              const targetIndex =
+                                slot.errorIndices[0] ?? slot.startIndex
+                              if (bar.steps.length > 0) {
+                                pendingBarcodeReveal = null
+                                revealAndSelectBarcodeStep(
+                                  bar.caseID,
+                                  bar.resultID,
+                                  bar.steps,
+                                  targetIndex
+                                )
+                              } else {
+                                selectedRowID = row.id
+                                collapsedKeys.delete(evalCaseRowID(bar.caseID))
+                                if (row.kind === 'repeat' && bar.resultID) {
+                                  collapsedKeys.delete(row.id)
+                                }
+                                pendingBarcodeReveal = {
+                                  caseID: bar.caseID,
+                                  resultID: bar.resultID,
+                                  targetIndex,
+                                }
+                                if (caseNeedsStepHydration(bar.caseID)) {
+                                  onRequestCaseSteps?.(run.id, bar.caseID)
+                                }
+                              }
+                            }}
+                          />
+                        </div>
+                      {/if}
                       <span
-                        class="eval-steps-cell__count tabular-nums text-right"
+                        class="eval-steps-cell__count tabular-nums"
                         class:text-error={barHasError}
                         class:eval-cell--subtle={!barHasError && row.depth > 0}
+                        class:text-base-content={!barHasError &&
+                          row.depth === 0}
                       >
                         {bar.stepCount.toLocaleString()}
                       </span>
@@ -1653,11 +1737,17 @@
   @reference "../../app.css";
 
   .eval-run-tree {
+    --waterfall-gutter-col: 18px;
+    --waterfall-gutter-tail: 2px;
     @apply flex h-full min-h-0 min-w-0 flex-1 flex-col overflow-hidden bg-base-100;
   }
 
   .eval-run-tree :global(.table-cell) {
     padding-inline: 0.5rem;
+  }
+
+  .eval-run-tree__steps-th {
+    padding-block: 0;
   }
 
   .eval-run-tree__th-help-group {
@@ -1732,19 +1822,6 @@
   .eval-run-tree__case-label {
     flex: 0 1 auto;
     min-width: 0;
-  }
-
-  .eval-steps-cell {
-    display: grid;
-    grid-template-columns: minmax(0, 1fr) auto;
-    align-items: center;
-    gap: 0.375rem;
-    width: 100%;
-    min-width: 0;
-  }
-
-  .eval-steps-cell__count {
-    min-width: 2.5ch;
   }
 
   .eval-tree-local-tags {

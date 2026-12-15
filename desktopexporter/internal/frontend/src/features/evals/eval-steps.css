@@ -33,3 +33,27 @@ html[data-color-scheme='light'] {
 .madoromi-tooltip[data-open='true'] {
   opacity: 1;
 }
+
+.eval-steps-cell {
+  display: flex;
+  align-items: center;
+  justify-content: flex-start;
+  gap: 0.375rem;
+  width: 100%;
+  min-width: 0;
+  --steps-count-gutter: 2.375rem;
+}
+
+.eval-steps-bar-box {
+  width: calc((100% - var(--steps-count-gutter)) * var(--bar-ratio, 1));
+  min-width: max-content;
+  max-width: calc(100% - var(--steps-count-gutter));
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+}
+
+.eval-steps-cell__count {
+  flex-shrink: 0;
+  white-space: nowrap;
+}
