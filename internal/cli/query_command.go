@@ -145,11 +145,11 @@ func newQueryCommand(client *http.Client) *cobra.Command {
 		Short: "🦆 Run SQL against a running viewer",
 		Long: "🦆 Run one read-only DuckDB query against the existing viewer process. " +
 			"Timestamps are ubigint nanoseconds (use epoch_ns(timestamptz '...')::ubigint), and VARIANT columns like attributes or log bodies decode with otel_value_text(col). " +
-			"Results use aligned columns by default, or pass --json for JSON.",
+			"Results use aligned columns by default, or pass --json for JSON." + queryEvalsLongSuffix,
 		Example: "  otel-desktop-viewer query 'show tables'\n" +
 			"  otel-desktop-viewer query 'describe spans'\n" +
 			"  otel-desktop-viewer query \"select service_name, count(*) from spans where start_time >= epoch_ns(timestamptz '2026-10-02T08:00:00Z')::ubigint group by service_name\" --limit 50\n" +
-			"  otel-desktop-viewer query \"select otel_value_text(body) from logs where otel_value_text(attributes['http.method']) = 'GET'\" --json",
+			"  otel-desktop-viewer query \"select otel_value_text(body) from logs where otel_value_text(attributes['http.method']) = 'GET'\" --json" + queryEvalsExampleSuffix,
 		Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			cmd.SilenceUsage = true

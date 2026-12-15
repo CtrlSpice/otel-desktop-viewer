@@ -65,6 +65,13 @@ func TestCommandHelpSnapshotsGolden(t *testing.T) {
 				assert.Contains(t, out, "trace       🧵 Inspect one trace overview")
 				assert.Contains(t, out, "metric      📈 Inspect one Metric, its series datapoints, or computed views")
 				assert.Contains(t, out, "import      📥 Import OTLP JSON or Evals inputs into a running viewer")
+			} else if tc.name == "query" && cliEvalsBuilt {
+				assert.Contains(t, out, "eval_experiments")
+				assert.Contains(t, out, "eval_cases")
+				assert.Contains(t, out, "eval_results")
+				assert.Contains(t, out, "eval_grades")
+				assert.Contains(t, out, "eval_steps")
+				assert.Contains(t, out, "describe eval_cases")
 			} else if tc.name == "import" && cliEvalsBuilt {
 				assert.Contains(t, out, "import <path> [path...]")
 				assert.Contains(t, out, "Parquet")
@@ -98,16 +105,27 @@ func TestSkillsCommandPrintsBundledGuide(t *testing.T) {
 	if cliEvalsBuilt {
 		assert.True(t, strings.HasPrefix(out, string(expected)))
 		assert.Contains(t, out, "otel-desktop-viewer evals\n")
+		for _, view := range []string{"eval_experiments", "eval_cases", "eval_results", "eval_grades", "eval_steps"} {
+			assert.Contains(t, out, view)
+		}
 		assert.Equal(t, skills.Guide(), out)
 		return
 	}
 	assert.Equal(t, string(expected), out)
 	assert.NotContains(t, out, "evals")
+	for _, view := range []string{"eval_experiments", "eval_cases", "eval_results", "eval_grades", "eval_steps"} {
+		assert.NotContains(t, out, view)
+	}
 }
 
 func TestHiddenHelpCommandRemainsCallable(t *testing.T) {
 	out, _, err := execCLI(t, cliOptions{client: offlineHTTPClient(t), mergeErr: true}, "help", "query")
 	require.NoError(t, err)
+	if cliEvalsBuilt {
+		assert.Contains(t, out, "eval_experiments")
+		assert.Contains(t, out, "describe eval_cases")
+		return
+	}
 	assertGolden(t, "help_query", out)
 }
 
