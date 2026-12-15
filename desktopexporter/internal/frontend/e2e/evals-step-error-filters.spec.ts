@@ -1097,10 +1097,7 @@ test('renders Evals Markdown output un-clamped without Show more, monospace tool
     .click()
   await expect(
     detailsRegion.locator('summary.detail-bubble__heading')
-  ).toContainText('Step')
-  await expect(
-    detailsRegion.locator('summary.detail-bubble__heading')
-  ).toContainText('· step 1')
+  ).toContainText('Step 1')
   await expect(
     detailsRegion.locator('.markdown-text [role="heading"]')
   ).toHaveText('Model Reasoning Summary')
@@ -1110,7 +1107,7 @@ test('renders Evals Markdown output un-clamped without Show more, monospace tool
     .click()
   await expect(
     detailsRegion.locator('summary.detail-bubble__heading')
-  ).toContainText('· step 2')
+  ).toContainText('Step 2')
   const toolPre = detailsRegion.locator('pre.attribute-value__pre')
   await expect(toolPre).toBeVisible()
   const preMetrics = await toolPre.evaluate(el => {
@@ -1282,8 +1279,8 @@ test('renders Evals Markdown output un-clamped without Show more, monospace tool
     compareRegion.locator('summary.detail-bubble__heading')
   ).toContainText('Result')
   await expect(
-    compareRegion.locator('summary.detail-bubble__heading')
-  ).toContainText('· gpt-5-run')
+    compareRegion.getByRole('button', { name: 'Selected model gpt-5-run' })
+  ).toBeVisible()
 
   await compareRunRow.getByRole('button', { name: /Expand/i }).click()
   const firstStepRow = compareTree
@@ -1292,10 +1289,10 @@ test('renders Evals Markdown output un-clamped without Show more, monospace tool
   await firstStepRow.click()
   await expect(
     compareRegion.locator('summary.detail-bubble__heading')
-  ).toContainText('Step')
+  ).toContainText('Step 1')
   await expect(
-    compareRegion.locator('summary.detail-bubble__heading')
-  ).toContainText('· gpt-5-run · step 1')
+    compareRegion.getByRole('button', { name: 'Selected model gpt-5-run' })
+  ).toBeVisible()
   await expect(
     compareRegion.locator('.markdown-text [role="heading"]')
   ).toHaveText('Model Reasoning Summary')
@@ -1622,47 +1619,33 @@ test('pairs differing k=3 repeat extras metadata by repeat index under the Resul
     name: 'Evaluation comparison details',
   })
 
-  // Case level omits multi-trial result.extras dumps until a Trial N row is selected.
-  await expect(
-    compareRegion.getByRole('group', { name: 'agent_execution' })
-  ).toHaveCount(0)
-
-  // Expand Cand Run and select Trial 2 -> opens side-by-side Results · Trial 2 with 2 agent_execution tinted cards.
-  const candRunRow = compareGrid.locator(
-    `tr[data-eval-compare-row-id="run:${baseCaseID}:${candRunID}"]`
+  const caseRow = compareGrid.locator(
+    `tr[data-eval-compare-row-id="case:${baseCaseID}"]`
   )
-  await candRunRow
-    .getByRole('button', { name: 'Expand claude-repeat-run, 3 attempts' })
-    .click()
-  const candTrial2Row = compareGrid.locator(
-    `tr[data-eval-compare-row-id="run:${baseCaseID}:${candRunID}:res:${candRunID}-r1"]`
-  )
-  await candTrial2Row.click()
-  await expect(candTrial2Row).toHaveAttribute('aria-selected', 'true')
 
+  // Case level defaults immediately to Trial 1 inside the Trial picker and switches cleanly to Trial 2.
+  const trialPicker = compareRegion.getByRole('button', {
+    name: 'Selected trial for comparison',
+  })
+  await expect(trialPicker).toContainText('Trial 1')
   const extrasGroup = compareRegion.getByRole('group', {
     name: 'agent_execution',
   })
   await expect(extrasGroup).toBeVisible()
-  await expect(compareRegion.locator('.detail-bubble__heading')).toContainText(
-    '· Trial 2'
-  )
+  await expect(extrasGroup).toContainText('base-worker-1')
+  await expect(extrasGroup).toContainText('cand-worker-1')
+
+  await trialPicker.click()
+  await page
+    .getByRole('group', { name: 'Comparison trial options' })
+    .getByRole('button', { name: 'Trial 2' })
+    .click()
+  await expect(trialPicker).toContainText('Trial 2')
   await expect(extrasGroup.locator('.compare-step-tinted-card')).toHaveCount(2)
   await expect(extrasGroup.locator('.eval-diff')).toHaveCount(0)
   await expect(extrasGroup).not.toContainText('(base)')
   await expect(extrasGroup).toContainText('base-worker-2')
   await expect(extrasGroup).toContainText('cand-worker-2')
-
-  // Clicking the Base tinted card expands Base, selects Base Trial 2, and keeps both Base Trial 2 and Cand Trial 2 highlighted.
-  await extrasGroup
-    .locator('.compare-step-tinted-card[data-is-base="true"]')
-    .click()
-  const baseTrial2Row = compareGrid.locator(
-    `tr[data-eval-compare-row-id="run:${baseCaseID}:${baseRunID}:res:${baseRunID}-r1"]`
-  )
-  await expect(baseTrial2Row).toBeVisible()
-  await expect(baseTrial2Row).toHaveAttribute('aria-selected', 'true')
-  await expect(candTrial2Row).toHaveAttribute('aria-selected', 'true')
 
   const headerSwitcher = compareRegion.getByRole('radiogroup', {
     name: 'Comparison diff view',
@@ -1698,11 +1681,29 @@ test('pairs differing k=3 repeat extras metadata by repeat index under the Resul
   await expect(extrasGroup.locator('.compare-step-tinted-card')).toHaveCount(0)
   await expect(extrasGroup.locator('.eval-diff__unified-head')).toHaveCount(0)
   await expect(extrasGroup.locator('.eval-diff--mono')).toHaveCount(1)
-  await expect(compareRegion.locator('.detail-bubble__heading')).toContainText(
-    '· Trial 2'
-  )
+  await expect(trialPicker).toContainText('Trial 2')
   await expect(extrasGroup).toContainText('base-worker-2')
   await expect(extrasGroup).toContainText('cand-worker-2')
+
+  // Switching back to Read and clicking Base tinted card jumps solo to Base Trial 2 without pairing Candidate Trial 2.
+  await headerSwitcher.getByRole('radio', { name: 'Read' }).click()
+  await extrasGroup
+    .locator('.compare-step-tinted-card[data-is-base="true"]')
+    .click()
+  const baseTrial2Row = compareGrid.locator(
+    `tr[data-eval-compare-row-id="run:${baseCaseID}:${baseRunID}:res:${baseRunID}-r1"]`
+  )
+  await expect(baseTrial2Row).toBeVisible()
+  await expect(baseTrial2Row).toHaveAttribute('aria-selected', 'true')
+  await expect(compareRegion.locator('.detail-bubble__heading')).toContainText(
+    'Trial 2'
+  )
+
+  // Clicking the Test case row returns to Compare Results.
+  await caseRow.locator('td').first().click()
+  await expect(compareRegion.locator('.detail-bubble__heading')).toContainText(
+    'Results'
+  )
 
   const axeResult = await new AxeBuilder({ page }).include('#app').analyze()
   expect(axeResult.violations).toEqual([])

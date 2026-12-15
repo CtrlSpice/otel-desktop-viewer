@@ -322,6 +322,11 @@
   .resizable-table__scroll {
     @apply min-h-0 min-w-0 flex-1 overflow-auto;
   }
+  .resizable-table__scroll:focus-visible {
+    outline: 2px solid var(--color-primary);
+    outline-offset: -2px;
+    border-radius: 0.75rem;
+  }
   .resizable-table__table {
     --item-idle-bg: var(--color-base-100);
     table-layout: fixed;
@@ -341,11 +346,12 @@
     z-index: 2;
     background-color: var(--item-state-bg, var(--color-base-100));
   }
-  .resizable-table--scrolled-x
+  :where(.resizable-table--scrolled-x)
     .resizable-table__table
     :global(tr > .table-cell--pinned:not(:has(+ .table-cell--pinned))) {
-    box-shadow: inset -1px 0 0
+    --pinned-edge-shadow: inset -1px 0 0
       color-mix(in oklab, var(--color-muted) 22%, transparent);
+    box-shadow: var(--pinned-edge-shadow);
   }
 
   .resizable-table__table tfoot {

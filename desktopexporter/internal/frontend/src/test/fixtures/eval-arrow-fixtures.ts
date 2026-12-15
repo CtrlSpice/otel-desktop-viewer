@@ -1493,6 +1493,7 @@ export function evalCaseDetailTable(seed: {
     errorMessage?: string | null
     hasError: boolean
     errorPatternKey?: string | null
+    inputPreview?: string | null
     observedTimestamp?: bigint | null
     startTime?: bigint | null
     endTime?: bigint | null
@@ -2007,6 +2008,11 @@ export function evalCaseDetailTable(seed: {
     col(
       'errorPatternKey',
       seed.steps.map(s => s.errorPatternKey ?? null),
+      new Utf8()
+    ),
+    col(
+      'inputPreview',
+      seed.steps.map(s => s.inputPreview ?? null),
       new Utf8()
     ),
     col(

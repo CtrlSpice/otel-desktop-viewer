@@ -12,10 +12,10 @@ import { tableValuePreview } from '@/components/shared/Tables/table-value-previe
 import {
   atomicTraceRef,
   collectVisibleEvalStepNodes,
-  computeStepsRulerAxis,
   formatEvalTurnRowLabel,
   isEvalStepFailed,
   resolveEvalStepTree,
+  resolveTurnRowInputPreview,
   summarizeEvalTurnMetrics,
   type EvalTraceRef,
   type StepsAggregateSegment,
@@ -107,6 +107,7 @@ export type EvalTreeRow = {
   readonly depth: number
   readonly label: string
   readonly qualifier: string
+  readonly inputPreview?: string | null
   readonly dot: EvalSemanticDot
   readonly customDotColor?: string
   readonly localTags?: readonly string[]
@@ -154,7 +155,7 @@ export const EMPTY_GRADER_CELL: EvalGraderCell = {
   sortScore: null,
 }
 
-export const EVAL_TABLE_COLUMNS_STORAGE_KEY = 'eval-table-columns'
+export const EVAL_TABLE_COLUMNS_STORAGE_KEY = 'eval-table-columns:v2'
 export const EVAL_PRIMARY_GRADER_OVERRIDE_TOKEN = 'grader:primary'
 
 export type EvalTableColumnOverrides = {
@@ -927,8 +928,8 @@ export function buildEvalColumnCatalog(
     pickerLabel: 'Steps',
     group: 'run fields',
     numeric: true,
-    minWidth: 136,
-    defaultWidth: 176,
+    minWidth: 220,
+    defaultWidth: 260,
     count: stepsCount,
   }
 
@@ -985,9 +986,9 @@ export function buildEvalColumnCatalog(
 
   return [
     stepsDef,
-    ...otherRunFieldDefs,
     ...graderDefs,
     ...(passPowKDef ? [passPowKDef] : []),
+    ...otherRunFieldDefs,
     ...metaDefs,
   ]
 }
@@ -1050,12 +1051,8 @@ function compareBigIntNullable(
 }
 
 function caseSortStepCount(tc: EvalCase): number | null {
-  let maxSteps = 0
-  for (const res of tc.results) {
-    const count = resultTurnCount(res)
-    if (count > maxSteps) maxSteps = count
-  }
-  return maxSteps > 0 ? maxSteps : null
+  const total = caseTopLevelStepCount(tc)
+  return total > 0 ? total : null
 }
 
 export function sortEvalCases(
@@ -1238,6 +1235,7 @@ function buildStepDraftRow(
     depth: baseDepth + stepDepth,
     label: rowLabel.label,
     qualifier: rowLabel.qualifier,
+    inputPreview: resolveTurnRowInputPreview(step, turnSteps),
     dot: failed ? 'fail' : 'none',
     customDotColor: undefined,
     hasError: failed,
@@ -1508,8 +1506,7 @@ export function buildEvalTreeRows(
     const count = caseTopLevelStepCount(tc)
     if (count > maxTopLevelSteps) maxTopLevelSteps = count
   }
-  const rulerMax =
-    maxTopLevelSteps > 0 ? computeStepsRulerAxis(maxTopLevelSteps).rulerMax : 0
+  const rulerMax = maxTopLevelSteps
 
   const drafts: DraftTreeRow[] = []
 
@@ -1575,6 +1572,7 @@ export function buildEvalTreeRows(
       depth: 0,
       label: caseDisplayName(tc, cIdx),
       qualifier: '',
+      inputPreview: null,
       dot,
       customDotColor: undefined,
       localTags: tc.localTags ?? [],
@@ -1674,6 +1672,7 @@ export function buildEvalTreeRows(
           depth: 1,
           label: `Trial ${(res.repeatIndex ?? rIdx) + 1}`,
           qualifier: '',
+          inputPreview: null,
           dot: repDot,
           customDotColor: undefined,
           hasError: repDot === 'fail' || res.hasError,

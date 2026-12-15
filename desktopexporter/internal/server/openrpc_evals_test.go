@@ -246,6 +246,7 @@ func TestEvalsOpenRPCAndArrowEndToEnd(t *testing.T) {
 	stepUUID := caseStep0["id"].(string)
 	require.Equal(t, json.Number("0"), caseStep0["depth"])
 	require.Equal(t, json.Number("0"), caseStep0["childCount"])
+	require.Equal(t, `{pattern: "OOMKilled"}`, caseStep0["inputPreview"])
 
 	caseBatch := readEvalArrowDataset(t, handler, "getEvalCase", `{"runIDs":["`+run1+`","`+run2+`"],"caseID":"`+caseUUID+`"}`)
 	defer caseBatch.Release()
@@ -257,6 +258,9 @@ func TestEvalsOpenRPCAndArrowEndToEnd(t *testing.T) {
 	require.NotEmpty(t, caseStepsType.FieldIndices("parentStepID"))
 	require.NotEmpty(t, caseStepsType.FieldIndices("turnStepID"))
 	require.NotEmpty(t, caseStepsType.FieldIndices("errorPatternKey"))
+	inputPreviewIdx := caseStepsType.FieldIndices("inputPreview")
+	require.NotEmpty(t, inputPreviewIdx)
+	require.Equal(t, `{pattern: "OOMKilled"}`, caseStepsCol.Field(inputPreviewIdx[0]).(*array.String).Value(0))
 
 	// 5. Step inspection (found with runID, notFound with different step, plus Arrow)
 	stepFound := validateRPC("getEvalStep", map[string]any{"stepID": stepUUID, "runID": run1}).(map[string]any)

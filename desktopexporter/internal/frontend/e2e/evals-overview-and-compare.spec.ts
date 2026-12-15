@@ -423,10 +423,13 @@ test('renders collapsible Pareto overview with log X-axis, 2D brush-to-compare, 
   })
   await expect(singleGrid).toBeVisible()
 
-  // k>1 Single-Run shows Pass^k and omits Pass@1; left drawer cards omit red/green .eval-card-dot and only tint 0% fail badges.
+  // k>1 Single-Run leaves optional Pass^k and Pass@1 off by default while showing Steps, reward, and Cost · USD, and left drawer cards omit red/green .eval-card-dot.
+  await expect(
+    singleGrid.getByRole('columnheader', { name: /Cost/ })
+  ).toBeVisible()
   await expect(
     singleGrid.getByRole('columnheader', { name: /Pass\^k/ })
-  ).toBeVisible()
+  ).toHaveCount(0)
   await expect(
     singleGrid.getByRole('columnheader', { name: /Pass@1/ })
   ).toHaveCount(0)
@@ -512,10 +515,10 @@ test('renders collapsible Pareto overview with log X-axis, 2D brush-to-compare, 
         }
       })
     )
-  expect(stepPillMetrics.length).toBeGreaterThanOrEqual(6)
-  expect(new Set(stepPillMetrics.map(p => p.height))).toEqual(new Set([7]))
+  expect(stepPillMetrics).toHaveLength(1)
+  expect(new Set(stepPillMetrics.map(p => p.height))).toEqual(new Set([8]))
   for (const pill of stepPillMetrics) {
-    expect(pill.width).toBeGreaterThanOrEqual(5)
+    expect(pill.width).toBeGreaterThanOrEqual(8)
     expect(pill.borderRadius).toBe('9999px')
   }
 
@@ -527,10 +530,7 @@ test('renders collapsible Pareto overview with log X-axis, 2D brush-to-compare, 
   await expect(firstStepRow).toHaveAttribute('aria-selected', 'true')
   await expect(
     detailsPane.locator('summary.detail-bubble__heading')
-  ).toContainText('Step')
-  await expect(
-    detailsPane.locator('summary.detail-bubble__heading')
-  ).toContainText('· Trial 1 · step 1')
+  ).toContainText('Step 1 (Trial 1)')
   await expect(detailsPane.locator('.eval-step-chart')).toHaveCount(0)
   await expect(detailsPane.locator('.eval-steps-bubble__pager')).toHaveCount(0)
   await expect(
@@ -1086,7 +1086,22 @@ test('renders collapsible Pareto overview with log X-axis, 2D brush-to-compare, 
   ).toHaveCount(0)
   await expect(compareRunCard.getByRole('checkbox')).toBeVisible()
 
-  // Pass^k appears in Compare by default without truncated header text while optional Pass@1 stays off until enabled.
+  // Optional Pass^k and Pass@1 stay off by default in Compare, and enabling Pass^k keeps its header untruncated.
+  await expect(
+    compareGrid.getByRole('columnheader', { name: /Pass\^k/ })
+  ).toHaveCount(0)
+  await expect(
+    compareGrid.getByRole('columnheader', { name: /Pass@1/ })
+  ).toHaveCount(0)
+  const compareColsBtn = page
+    .getByRole('region', { name: 'Evaluation comparison', exact: true })
+    .getByRole('button', { name: 'Columns' })
+  await compareColsBtn.click()
+  await page
+    .getByRole('group', { name: 'Tree columns' })
+    .getByRole('checkbox', { name: 'cross-run: Pass^k' })
+    .click()
+  await compareColsBtn.click()
   const passPowKHeading = compareGrid
     .getByRole('columnheader', { name: /Pass\^k/ })
     .locator('.table-column-heading, span')
@@ -1096,9 +1111,6 @@ test('renders collapsible Pareto overview with log X-axis, 2D brush-to-compare, 
     el => el.scrollWidth - el.clientWidth
   )
   expect(overflow).toBeLessThanOrEqual(1)
-  await expect(
-    compareGrid.getByRole('columnheader', { name: /Pass@1/ })
-  ).toHaveCount(0)
 
   // Compare tree header exposes Base picker beside the 2 runs exit pill (replacing truncated dataset title),
   // while Overview and Compare Detail's PaneHeader stay uncluttered,
@@ -1704,7 +1716,7 @@ test('2D brush enters Compare on trimmed linear cost from overhanging 100% dots 
   await page.setViewportSize({ width: 1680, height: 900 })
   await page.goto(`/evals/${run1ID}?time=all`)
 
-  // Single-Run table fits viewport without horizontal overflow, Steps column has 176px room,
+  // Single-Run table fits viewport without horizontal overflow, Steps column grows cleanly from 260px,
   // and adding optional columns keeps Test case pinned cleanly inside viewport.
   const singleGrid = page.getByRole('treegrid', {
     name: 'fast-pass test cases',
@@ -1721,7 +1733,7 @@ test('2D brush enters Compare on trimmed linear cost from overhanging 100% dots 
       stepsWidth: cols[1] ?? 0,
     }
   })
-  expect(singleLayoutBefore.stepsWidth).toBe(176)
+  expect(singleLayoutBefore.stepsWidth).toBeGreaterThanOrEqual(260)
   expect(singleLayoutBefore.scrollWidth).toBeLessThanOrEqual(
     singleLayoutBefore.clientWidth + 1
   )
@@ -2700,31 +2712,37 @@ test('enforces 22-run Compare cap, row-level disclosure without Tree disclosure 
   await expect(
     compareDetails.locator('summary.detail-bubble__heading')
   ).toContainText('Result')
-  await expect(compareDetails).toContainText('· run-4')
+  await expect(
+    compareDetails.getByRole('button', { name: 'Selected model run-4' })
+  ).toBeVisible()
 
-  // Stepping via the unified PageLayout SignalFooter switches Compare Tree selection and 1-to-1 Detail cleanly.
-  const comparedNav = page
-    .locator('.page-layout__footer')
-    .getByRole('group', { name: 'compared run navigation' })
-  await expect(comparedNav).toContainText('3 / 20 compared runs')
-  await comparedNav.getByRole('button', { name: 'First compared run' }).click()
-  await expect(comparedNav).toContainText('1 / 20 compared runs')
-  await expect(compareDetails).toContainText('· run-2')
+  // Compare omits bottom SignalFooter and switches models via CompareDetailRunPicker inside the Detail header.
+  await expect(page.locator('.page-layout__footer')).toHaveCount(0)
+  await compareDetails
+    .getByRole('button', { name: 'Selected model run-4' })
+    .click()
+  await compareDetails.getByRole('button', { name: 'run-2' }).click()
+  await expect(
+    compareDetails.getByRole('button', { name: 'Selected model run-2' })
+  ).toBeVisible()
   await expect(
     compareGrid.locator(
       `tr[data-eval-compare-row-id="run:${runIDs[0]!}-c1:${runIDs[1]!}"]`
     )
   ).toHaveAttribute('aria-selected', 'true')
 
-  // Clicking the Case row restores side-by-side Results scoped to Base + run-2 only.
+  // Clicking the Test case row returns to EvalCompareDetails with all 21 aggregate grades and Compared model run-2 pill.
   await firstCaseRow.locator('td').first().click()
+  await expect(
+    compareDetails.getByRole('button', { name: 'Compared model run-2' })
+  ).toBeVisible()
   const rewardGroup = compareDetails.getByRole('group', {
     name: 'reward comparison',
   })
-  await expect(rewardGroup.locator('.compare-grade-item')).toHaveCount(2)
+  await expect(rewardGroup.locator('.compare-grade-item')).toHaveCount(21)
   await expect(rewardGroup).toContainText('run-1')
   await expect(rewardGroup).toContainText('run-2')
-  await expect(rewardGroup).not.toContainText('run-4')
+  await expect(rewardGroup).toContainText('run-4')
 })
 
 test('keeps 3-pane Compare middle header at 48px without overflow or clipped buttons at 1440x900', async ({

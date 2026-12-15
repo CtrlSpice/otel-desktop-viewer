@@ -958,9 +958,61 @@ tr:is(.item-state, .table-row) > :is(td, th):last-child {
   outline-offset: -2px;
 }
 
+table:not(.split-table) > tbody > tr:is(.item-state, .table-row):focus-visible {
+  --row-focus-color: var(--color-primary);
+  outline: none;
+}
+
+table:not(.split-table)
+  > tbody
+  > tr:is(.item-state, .table-row):focus-visible
+  > :is(td, th) {
+  box-shadow:
+    inset 0 2px 0 0 var(--row-focus-color),
+    inset 0 -2px 0 0 var(--row-focus-color),
+    var(--pinned-edge-shadow, 0 0 #0000);
+}
+
+table:not(.split-table)
+  > tbody
+  > tr:is(.item-state, .table-row):focus-visible
+  > :is(td, th):first-child {
+  box-shadow:
+    inset 0 2px 0 0 var(--row-focus-color),
+    inset 0 -2px 0 0 var(--row-focus-color),
+    inset 2px 0 0 0 var(--row-focus-color),
+    var(--pinned-edge-shadow, 0 0 #0000);
+}
+
+table:not(.split-table)
+  > tbody
+  > tr:is(.item-state, .table-row):focus-visible
+  > :is(td, th):last-child {
+  box-shadow:
+    inset 0 2px 0 0 var(--row-focus-color),
+    inset 0 -2px 0 0 var(--row-focus-color),
+    inset -2px 0 0 0 var(--row-focus-color),
+    var(--pinned-edge-shadow, 0 0 #0000);
+}
+
+table:not(.split-table)
+  > tbody
+  > tr:is(.item-state, .table-row):focus-visible
+  > :is(td, th):only-child {
+  box-shadow:
+    inset 0 0 0 2px var(--row-focus-color),
+    var(--pinned-edge-shadow, 0 0 #0000);
+}
+
 @media (forced-colors: active) {
   :is(.item-state, .table-row):focus-visible {
     outline-color: Highlight;
+  }
+
+  table:not(.split-table)
+    > tbody
+    > tr:is(.item-state, .table-row):focus-visible {
+    --row-focus-color: Highlight;
   }
 }
 

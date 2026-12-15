@@ -17,6 +17,7 @@
   let previousSection = $derived(stack?.previous(stackID))
   let suppressClick = false
   let pointerFocus = $state(false)
+  let prefixWidth = $state(0)
   let actionWidth = $state(0)
   let headingHeight = $state(0)
   let scrollTop = 0
@@ -98,6 +99,7 @@
     label,
     layoutKey,
     labelSuffix,
+    titleAction,
     icon,
     count,
     countLabel = label.toLowerCase(),
@@ -115,6 +117,7 @@
     /** Preserve stored section sizing when its visible heading changes. */
     layoutKey?: string
     labelSuffix?: Snippet
+    titleAction?: Snippet
     icon?: Snippet
     count?: number
     countLabel?: string
@@ -156,16 +159,26 @@
   }
 </script>
 
+{#snippet titlePrefixContent()}
+  {@render icon?.()}
+  <span
+    class={hideLabel ? 'sr-only' : 'truncate'}
+    title={hideLabel ? undefined : label}
+  >
+    {label}
+  </span>
+  {@render labelSuffix?.()}
+{/snippet}
+
 {#snippet heading()}
   <span class="detail-bubble__title-row">
-    {@render icon?.()}
-    <span
-      class={hideLabel ? 'sr-only' : 'truncate'}
-      title={hideLabel ? undefined : label}
-    >
-      {label}
-    </span>
-    {@render labelSuffix?.()}
+    {#if titleAction}
+      <span class="detail-bubble__title-prefix" bind:clientWidth={prefixWidth}>
+        {@render titlePrefixContent()}
+      </span>
+    {:else}
+      {@render titlePrefixContent()}
+    {/if}
     {#if count !== undefined}
       <span
         class="badge-count ml-auto shrink-0"
@@ -247,7 +260,7 @@
   {/if}
 {/snippet}
 
-{#if action || stack}
+{#if action || titleAction || stack}
   <div
     id={sectionID}
     class="detail-bubble"
@@ -273,6 +286,13 @@
         the step. Home and End shrink either side to its minimum. Resizing keeps
         sections open. Press 0 to reset sizes.
       </span>{/if}
+    {#if titleAction && !unavailable}<div
+        class="detail-bubble__title-action"
+        style:left={`calc(var(--header-padding-inline) + ${prefixWidth}px + 0.5rem)`}
+        style:max-width={`calc(100% - var(--header-padding-inline) * 2 - ${prefixWidth}px - ${actionWidth}px - 1rem)`}
+      >
+        {@render titleAction()}
+      </div>{/if}
     {#if action && !unavailable}<div
         class="detail-bubble__action"
         bind:clientWidth={actionWidth}
@@ -301,6 +321,10 @@
   .detail-bubble__title-row {
     @apply flex min-w-0 items-center gap-2;
     height: var(--pane-header-row-h);
+  }
+
+  .detail-bubble__title-prefix {
+    @apply inline-flex min-w-0 items-center gap-2;
   }
 
   .detail-bubble__heading:focus:not(:focus-visible) {
@@ -353,6 +377,11 @@
       var(--header-padding-inline) + var(--detail-action-width, 2rem) +
         var(--header-gap)
     );
+  }
+  .detail-bubble__title-action {
+    @apply absolute z-20 flex min-w-0 items-center;
+    top: var(--header-padding);
+    height: var(--pane-header-row-h);
   }
   .detail-bubble__action {
     @apply absolute z-20 flex items-center;

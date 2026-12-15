@@ -8,6 +8,7 @@
     description,
     singleLineDescription = false,
     descriptionIsID,
+    lead,
     date,
     timestamp,
     timestampUnit,
@@ -24,6 +25,7 @@
     description?: string
     singleLineDescription?: boolean
     descriptionIsID?: boolean
+    lead?: Snippet
     date?: Snippet
     timestamp?: string
     timestampUnit?: string
@@ -60,6 +62,7 @@
     {description}
     {singleLineDescription}
     {descriptionIsID}
+    {lead}
     {date}
     {timestamp}
     {timestampUnit}

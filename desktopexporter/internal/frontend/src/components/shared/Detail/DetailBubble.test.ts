@@ -70,4 +70,31 @@ describe('stacked detail bubbles', () => {
     expect(first.container.querySelector('input')).toBe(input)
     expect(input.value).toBe('kept')
   })
+
+  it('renders titleAction as a sibling outside summary so interactive controls stay enabled', async () => {
+    const children = createRawSnippet(() => ({
+      render: () => '<p>Body content</p>',
+    }))
+    const titleAction = createRawSnippet(() => ({
+      render: () => '<button type="button">Pick run</button>',
+    }))
+    const { container } = render(DetailBubble, {
+      label: 'Results',
+      titleAction,
+      children,
+    })
+
+    const button = screen.getByRole('button', { name: 'Pick run' })
+    const summary = container.querySelector('summary')
+    expect(summary).not.toBeNull()
+    expect(button.closest('summary')).toBeNull()
+    expect(button.closest('details')).toBeNull()
+    expect(
+      container.querySelector('.detail-bubble__title-action')
+    ).toContainElement(button)
+    expect(
+      container.querySelector('.detail-bubble__title-prefix')
+    ).toHaveTextContent('Results')
+    expect(button).toBeEnabled()
+  })
 })

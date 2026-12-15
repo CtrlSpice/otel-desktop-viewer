@@ -42,8 +42,11 @@
   @reference "../../../app.css";
 
   .table-sort {
-    @apply relative block min-w-0 w-full flex-1 cursor-pointer rounded-sm pr-3 text-left text-sm font-normal focus-visible:outline-2 focus-visible:outline-primary;
+    @apply relative block min-w-0 w-full flex-1 cursor-pointer rounded-md pr-3 text-left text-sm font-normal focus-visible:outline-2 focus-visible:outline-primary;
     min-height: var(--signal-card-row-h);
+  }
+  .table-sort:focus-visible {
+    outline-offset: -2px;
   }
   .table-sort--right {
     @apply pl-3 pr-0 text-right;

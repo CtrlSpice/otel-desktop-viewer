@@ -342,9 +342,15 @@ func TestSearchRunSummariesRunViewCaseAndStepArrowAndJSON(t *testing.T) {
 		errPatternIdx := caseStepsType.FieldIndices("errorPatternKey")
 		require.Len(t, errPatternIdx, 1)
 		errPatternArr := caseStepsCol.Field(errPatternIdx[0]).(*array.String)
+		inputPreviewIdx := caseStepsType.FieldIndices("inputPreview")
+		require.Len(t, inputPreviewIdx, 1)
+		inputPreviewArr := caseStepsCol.Field(inputPreviewIdx[0]).(*array.String)
 		require.Equal(t, 2, caseStepsCol.Len())
 		assert.True(t, errPatternArr.IsNull(0))
 		assert.True(t, errPatternArr.IsNull(1))
+		assert.True(t, inputPreviewArr.IsNull(0))
+		require.False(t, inputPreviewArr.IsNull(1))
+		assert.Equal(t, `{service: "checkout-api"}`, inputPreviewArr.Value(1))
 
 		caseJSON, cjErr := evals.GetCaseJSON(ctx, db, []string{run1ID, run2ID}, caseID)
 		require.NoError(t, cjErr)
@@ -371,6 +377,7 @@ func TestSearchRunSummariesRunViewCaseAndStepArrowAndJSON(t *testing.T) {
 				ID              string  `json:"id"`
 				TurnStepID      *string `json:"turnStepID"`
 				ErrorPatternKey *string `json:"errorPatternKey"`
+				InputPreview    *string `json:"inputPreview"`
 				ToolCallCount   int     `json:"toolCallCount"`
 			} `json:"steps"`
 		}
@@ -390,6 +397,9 @@ func TestSearchRunSummariesRunViewCaseAndStepArrowAndJSON(t *testing.T) {
 		assert.Nil(t, caseDoc.Steps[1].TurnStepID)
 		assert.Nil(t, caseDoc.Steps[0].ErrorPatternKey)
 		assert.Nil(t, caseDoc.Steps[1].ErrorPatternKey)
+		assert.Nil(t, caseDoc.Steps[0].InputPreview)
+		require.NotNil(t, caseDoc.Steps[1].InputPreview)
+		assert.Equal(t, `{service: "checkout-api"}`, *caseDoc.Steps[1].InputPreview)
 		require.NotNil(t, caseDoc.Grades[0].Explanation)
 		assert.Equal(t, "Exact match.", *caseDoc.Grades[0].Explanation)
 
@@ -1815,6 +1825,102 @@ func TestTurnRollupsTurnCountAndTurnMaskParity(t *testing.T) {
 		cResType := cResStruct.DataType().(*arrow.StructType)
 		assert.Equal(t, int64(8), cResStruct.Field(cResType.FieldIndices("turnCount")[0]).(*array.Int64).Value(0))
 		assert.Equal(t, "atmEstEo", cResStruct.Field(cResType.FieldIndices("turnMask")[0]).(*array.String).Value(0))
+		return nil
+	}))
+}
+
+func TestGetCaseProjectsToolInputPreviewOnly(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	st, err := store.NewStore(ctx, "", zap.NewNop())
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, st.Close()) })
+
+	batch := evals.ExperimentBatch{
+		Evaluation:        "orca-preview",
+		Name:              "preview-run",
+		Source:            "harbor",
+		SourceEvalID:      ptr("job-preview"),
+		ObservedTimestamp: 1_700_000_000_000_000_000,
+		Results: []evals.ResultInput{
+			{
+				Case: evals.CaseInput{
+					SourceCaseID: ptr("case-preview"),
+					Ordinal:      ptr(uint64(0)),
+					Name:         ptr("Preview Case"),
+					Input:        evals.StringValue("Investigate"),
+				},
+				SourceResultID: ptr("res-preview"),
+				Status:         ptr("passed"),
+				Steps: []evals.StepInput{
+					{
+						SourceStepID: ptr("m-1"),
+						Ordinal:      ptr(uint64(0)),
+						Kind:         ptr("model"),
+						Name:         ptr("gpt-5"),
+						Input: evals.MapValue(map[string]evals.Value{
+							"prompt": evals.StringValue("full model conversation history that should stay null in case steps"),
+						}),
+					},
+					{
+						SourceStepID: ptr("t-1"),
+						TurnStepID:   ptr("m-1"),
+						Ordinal:      ptr(uint64(1)),
+						Kind:         ptr("TOOL"),
+						Name:         ptr("bash"),
+						Input: evals.MapValue(map[string]evals.Value{
+							"command": evals.StringValue("otel-desktop-viewer stats"),
+						}),
+					},
+					{
+						SourceStepID: ptr("t-empty"),
+						TurnStepID:   ptr("m-1"),
+						Ordinal:      ptr(uint64(2)),
+						Kind:         ptr("tool"),
+						Name:         ptr("pwd"),
+						Input:        evals.NullValue(),
+					},
+				},
+			},
+		},
+	}
+	out, inErr := evals.IngestExperiment(ctx, st, batch, nil)
+	require.NoError(t, inErr)
+	runID := ingest.FormatUUID(out.ExperimentID)
+
+	require.NoError(t, st.WithDBRead(func(db *sql.DB) error {
+		var expectedPreview string
+		err := db.QueryRowContext(ctx, `select native_body_preview(p.input) from eval_step_rows s join eval_step_payloads p on p.experiment_id = s.experiment_id and p.step_id = s.id where s.experiment_id = $1::uuid and s.source_step_id = 't-1'`, runID).Scan(&expectedPreview)
+		require.NoError(t, err)
+		assert.Equal(t, `{command: "otel-desktop-viewer stats"}`, expectedPreview)
+
+		caseJSON, cjErr := evals.GetCaseJSON(ctx, db, []string{runID}, "case-preview")
+		require.NoError(t, cjErr)
+		var doc struct {
+			Steps []struct {
+				SourceStepID *string `json:"sourceStepID"`
+				InputPreview *string `json:"inputPreview"`
+			} `json:"steps"`
+		}
+		require.NoError(t, json.Unmarshal(caseJSON, &doc))
+		require.Len(t, doc.Steps, 3)
+		assert.Nil(t, doc.Steps[0].InputPreview)
+		require.NotNil(t, doc.Steps[1].InputPreview)
+		assert.Equal(t, expectedPreview, *doc.Steps[1].InputPreview)
+		assert.Nil(t, doc.Steps[2].InputPreview)
+
+		caseArrow, caErr := evals.GetCaseArrow(ctx, db, []string{runID}, "case-preview")
+		require.NoError(t, caErr)
+		defer caseArrow.Close()
+		rec := readArrowSingleBatch(t, caseArrow)
+		stepsCol := rec.Column(rec.Schema().FieldIndices("steps")[0]).(*array.List).ListValues().(*array.Struct)
+		stepsType := stepsCol.DataType().(*arrow.StructType)
+		previewCol := stepsCol.Field(stepsType.FieldIndices("inputPreview")[0]).(*array.String)
+		require.Equal(t, 3, stepsCol.Len())
+		assert.True(t, previewCol.IsNull(0))
+		require.False(t, previewCol.IsNull(1))
+		assert.Equal(t, expectedPreview, previewCol.Value(1))
+		assert.True(t, previewCol.IsNull(2))
 		return nil
 	}))
 }

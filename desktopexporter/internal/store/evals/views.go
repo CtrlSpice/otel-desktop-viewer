@@ -2366,10 +2366,19 @@ func buildGetCaseSQL(arrow bool) string {
 		       nullif(trim(st.cost_currency), '') as cost_currency,
 		       trace_id_wire(st.trace_id) as trace_id,
 		       case when st.span_id is null then null else span_id_wire(st.span_id) end as span_id,
+		       case
+		           when p.input is not null and variant_type(p.input) <> 'VARIANT_NULL'
+		               then native_body_preview(p.input)
+		           else null::varchar
+		       end as input_preview,
 		       case when lower(coalesce(st.kind, '')) = 'tool' then 1::bigint else 0::bigint end as tool_call_count
 		from eval_step_rows st
 		join case_results cr
 		  on cr.experiment_id = st.experiment_id and cr.id = st.result_id
+		left join eval_step_payloads p
+		  on lower(coalesce(st.kind, '')) = 'tool'
+		 and p.experiment_id = st.experiment_id
+		 and p.step_id = st.id
 		where st.experiment_id in (select id from requested_runs)
 	),
 	` + stepTreeFlatteningCTEsSQL("case_steps") + `,
@@ -2525,6 +2534,7 @@ func buildGetCaseSQL(arrow bool) string {
 			errorMessage := st.error_message,
 			hasError := st.has_error,
 			errorPatternKey := st.error_pattern_key,
+			inputPreview := st.input_preview,
 			observedTimestamp := st.observed_timestamp,
 			startTime := st.start_time,
 			endTime := st.end_time,
@@ -2668,6 +2678,7 @@ func buildGetCaseSQL(arrow bool) string {
 			'errorMessage', st.error_message,
 			'hasError', st.has_error,
 			'errorPatternKey', st.error_pattern_key,
+			'inputPreview', st.input_preview,
 			'observedTimestamp', st.observed_timestamp::varchar,
 			'startTime', st.start_time::varchar,
 			'endTime', st.end_time::varchar,

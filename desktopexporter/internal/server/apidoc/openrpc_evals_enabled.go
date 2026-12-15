@@ -300,6 +300,7 @@ func registerEvalRPCSchemas(schemas map[string]any) {
 			"errorMessage":      nullableText,
 			"hasError":          boolean,
 			"errorPatternKey":   nullableText,
+			"inputPreview":      nullableText,
 			"observedTimestamp": nullableDecimal,
 			"startTime":         nullableDecimal,
 			"endTime":           nullableDecimal,

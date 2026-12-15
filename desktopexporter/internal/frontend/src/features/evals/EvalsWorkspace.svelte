@@ -283,6 +283,7 @@
   import { INGESTION_ISSUES_ID } from '@/components/shared/Import/IngestionIssues.svelte'
   import EvalDetails from '@/features/evals/Detail/EvalDetails.svelte'
   import EvalCompareDetails from '@/features/evals/Detail/EvalCompareDetails.svelte'
+  import type { CompareDetailRunOption } from '@/features/evals/Detail/CompareDetailRunPicker.svelte'
   import {
     resolveEvalSelection,
     type EvalDetailSelection,
@@ -302,7 +303,6 @@
     caseIDFromCompareRowID,
     compareCaseKey,
     compareCaseRowID,
-    compareRunRowID,
     defaultEvalRunColor,
     parseCompareRowID,
     resolveCompareSelection,
@@ -317,6 +317,7 @@
   } from './eval-compare'
   import {
     compareEvalRuns,
+    evalRunDisplayName,
     evalRunDisplayNames,
     type EvalRunSortColumn,
     type EvalSortDirection,
@@ -1234,16 +1235,47 @@
       : null
   )
 
-  let activeCompareNonBaseRunIDs = $derived(
-    compareModel
-      ? compareModel.targetRuns.map(run => run.id)
-      : EMPTY_COMPARE_RUN_IDS
-  )
-
   let rawCompareSelection = $derived(
     compareMode
       ? resolveCompareSelection(compareModel, selectedCompareRowID)
       : null
+  )
+
+  let activeCompareRow = $derived.by(() => {
+    if (!compareMode || !compareModel) return null
+    const targetID =
+      caseIDFromCompareRowID(selectedCompareRowID) ??
+      (rawCompareSelection?.kind === 'compare'
+        ? rawCompareSelection.row.caseID
+        : rawCompareSelection?.selection.evalCase.id) ??
+      null
+    if (!targetID) return null
+    return (
+      compareModel.rows.find(
+        r =>
+          r.caseID === targetID ||
+          compareModel.runs.some(
+            run => r.entriesByRunID.get(run.id)?.evalCase.id === targetID
+          )
+      ) ?? null
+    )
+  })
+
+  let compareDetailRunOptions = $derived.by(
+    (): readonly CompareDetailRunOption[] => {
+      if (!compareMode || !compareModel) return []
+      return compareModel.runs.map(run => ({
+        id: run.id,
+        label: runDisplayNames.get(run.id) ?? evalRunDisplayName(run),
+        color:
+          resolvedRunColors.get(run.id) ??
+          defaultEvalRunColor(run.id, themeSignal.value, run.model),
+        isBase: run.id === compareModel.baseRun.id,
+        disabled: activeCompareRow
+          ? !activeCompareRow.entriesByRunID.has(run.id)
+          : false,
+      }))
+    }
   )
 
   let activeCompareTargetRunID = $derived.by(() => {
@@ -1270,26 +1302,7 @@
       : (compareModel.targetRuns[0]?.id ?? null)
   })
 
-  let activeCompareTargetIndex = $derived(
-    activeCompareTargetRunID !== null
-      ? activeCompareNonBaseRunIDs.indexOf(activeCompareTargetRunID)
-      : -1
-  )
-
-  let showEvalPageFooter = $derived(
-    !compareMode || activeCompareNonBaseRunIDs.length > 1
-  )
-
-  function selectCompareTargetAt(nextIndex: number) {
-    if (activeCompareNonBaseRunIDs.length === 0) return
-    const clamped = Math.max(
-      0,
-      Math.min(activeCompareNonBaseRunIDs.length - 1, nextIndex)
-    )
-    const nextRunID = activeCompareNonBaseRunIDs[clamped]
-    if (!nextRunID || nextRunID === activeCompareTargetRunID) return
-    handleSelectCompareTargetRun(nextRunID)
-  }
+  let showEvalPageFooter = $derived(!compareMode)
 
   let activeCaseTarget = $derived.by((): CaseDetailTarget | null => {
     if (compareMode) {
@@ -1490,16 +1503,10 @@
         compareModel.baseRun,
         resolvedCaseDetail
       )
-      const activeTarget = activeCompareTargetRunID
-        ? compareModel.targetRuns.find(r => r.id === activeCompareTargetRunID)
-        : compareModel.targetRuns[0]
-      const hydratedTarget = activeTarget
-        ? hydrateRunForCase(activeTarget, resolvedCaseDetail)
-        : null
-      const hydratedModel = buildEvalComparison(
-        hydratedBase,
-        hydratedTarget ? [hydratedTarget] : []
+      const hydratedTargets = compareModel.targetRuns.map(target =>
+        hydrateRunForCase(target, resolvedCaseDetail)
       )
+      const hydratedModel = buildEvalComparison(hydratedBase, hydratedTargets)
       const row = hydratedModel.rows.find(
         candidate =>
           candidate.caseID === targetCaseID ||
@@ -1511,10 +1518,6 @@
         resolution: {
           kind: 'compare',
           row,
-          repeatOrdinal:
-            rawCompareSelection?.kind === 'compare'
-              ? (rawCompareSelection.repeatOrdinal ?? null)
-              : null,
         },
       }
     }
@@ -3144,18 +3147,40 @@
     }
   }
 
-  function handleSelectCompareTargetRun(targetRunID: string) {
+  function handleSelectDetailCompareRun(runID: string) {
     if (!compareMode || !compareModel) return
-    if (!compareModel.targetRuns.some(run => run.id === targetRunID)) return
-    focusedCompareTargetRunID = targetRunID
-    const currentCaseID =
+    const sel =
+      rawCompareSelection?.kind === 'detail'
+        ? rawCompareSelection.selection
+        : compareChildSelection
+    const caseID =
+      activeCompareRow?.caseID ??
       caseIDFromCompareRowID(selectedCompareRowID) ??
-      (compareDetailState?.resolution.kind === 'compare'
-        ? compareDetailState.resolution.row.caseID
-        : compareModel.rows[0]?.caseID) ??
+      sel?.evalCase.id ??
       null
-    if (currentCaseID) {
-      selectedCompareRowID = compareRunRowID(currentCaseID, targetRunID)
+    if (!caseID) return
+    let repeatOrdinal: number | null = null
+    if (sel?.kind === 'repeat') {
+      const ordinal = sel.repeatIndex + 1
+      const targetEntry = activeCompareRow?.entriesByRunID.get(runID)
+      if (
+        targetEntry &&
+        targetEntry.evalCase.results.length > 1 &&
+        targetEntry.evalCase.results.some(
+          (res, idx) => (res.repeatIndex ?? idx) + 1 === ordinal
+        )
+      ) {
+        repeatOrdinal = ordinal
+      }
+    }
+    if (runID !== compareModel.baseRun.id) {
+      focusedCompareTargetRunID = runID
+    }
+    compareRevealRequest = {
+      nonce: ++compareRevealNonce,
+      caseID,
+      runID,
+      repeatOrdinal,
     }
   }
 
@@ -3722,18 +3747,7 @@
 {/snippet}
 
 {#snippet evalPageFooter()}
-  {#if compareMode}
-    <SignalFooter
-      index={activeCompareTargetIndex}
-      total={activeCompareNonBaseRunIDs.length}
-      label="compared run"
-      onFirst={() => selectCompareTargetAt(0)}
-      onPrev={() => selectCompareTargetAt(activeCompareTargetIndex - 1)}
-      onNext={() => selectCompareTargetAt(activeCompareTargetIndex + 1)}
-      onLast={() =>
-        selectCompareTargetAt(activeCompareNonBaseRunIDs.length - 1)}
-    />
-  {:else}
+  {#if !compareMode}
     <SignalFooter
       index={selectedIndex}
       total={sortedRuns.length}
@@ -4394,12 +4408,14 @@
           runColor={resolvedRunColors.get(childRun.id)}
           runDisplayName={runDisplayNames.get(childRun.id)}
           showRunQualifier={true}
+          compareRuns={compareDetailRunOptions}
           regionLabel="Evaluation comparison details"
           loading={detailPending}
           error={detailError}
           {hydratedStepPayloads}
           annotations={annotationHandlers}
           onRequestStepDetail={requestStepDetail}
+          onSelectCompareRun={handleSelectDetailCompareRun}
           onRetry={retryDetail}
         />
       {:else}
@@ -4408,11 +4424,8 @@
           row={compareDetailState?.resolution.kind === 'compare'
             ? compareDetailState.resolution.row
             : null}
+          compareRuns={compareDetailRunOptions}
           activeTargetRunID={activeCompareTargetRunID}
-          selectedRepeatOrdinal={compareDetailState?.resolution.kind ===
-          'compare'
-            ? (compareDetailState.resolution.repeatOrdinal ?? null)
-            : null}
           bind:showRunBackdrops={showCompareBackdrops}
           runColors={resolvedRunColors}
           {runDisplayNames}
@@ -4422,6 +4435,7 @@
           annotations={annotationHandlers}
           onRetry={retryDetail}
           onSelectComparedRun={handleSelectComparedRun}
+          onSelectTargetRun={focusCompareRun}
         />
       {/if}
     {:else}

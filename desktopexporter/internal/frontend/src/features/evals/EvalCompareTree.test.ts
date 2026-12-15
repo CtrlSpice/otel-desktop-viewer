@@ -8,6 +8,7 @@ import {
   compareStepRowID,
   defaultEvalRunColor,
 } from './eval-compare'
+import { resetEvalCollapseStoreForTests } from './eval-collapse-store'
 import { clearEvalTelemetryCache } from './eval-telemetry-links'
 import { renderWithContexts } from '@/test/render-helpers'
 import type { SpanTiming, TraceSummary } from '@/types/api-types'
@@ -48,7 +49,7 @@ function headerNamesFromGrid(grid: HTMLElement): string[] {
     .getAllByRole('columnheader')
     .map(el => {
       const rulerBtn = el.querySelector<HTMLElement>(
-        'button.steps-ruler-header'
+        'button.eval-steps-ruler-btn'
       )
       if (rulerBtn) return rulerBtn.getAttribute('aria-label') ?? ''
       return el.textContent?.replace(/[↑↓]/g, '').trim() ?? ''
@@ -76,6 +77,7 @@ const defaultSpanTiming: SpanTiming = {
 }
 
 beforeEach(() => {
+  resetEvalCollapseStoreForTests()
   clearEvalTelemetryCache()
   getTraceSummary.mockReset().mockResolvedValue(defaultTraceSummary)
   getSpanTimings.mockReset().mockResolvedValue([defaultSpanTiming])
@@ -428,7 +430,12 @@ describe('EvalCompareTree', () => {
       name: 'Evaluation run comparison',
     })
     const defaultHeaders = headerNamesFromGrid(grid)
-    expect(defaultHeaders).toEqual(['Test case', 'Steps', 'reward', 'Pass^k'])
+    expect(defaultHeaders).toEqual([
+      'Test case',
+      'Steps',
+      'reward',
+      'Cost · USD',
+    ])
     const stepsHeader = within(grid).getByRole('columnheader', {
       name: /steps/i,
     })
@@ -437,7 +444,7 @@ describe('EvalCompareTree', () => {
       within(stepsHeader).getByRole('button', { name: /steps/i })
     ).toBeVisible()
 
-    // Toggle all optional metric columns on via Tree columns picker.
+    // Toggle all optional metric columns on via Tree columns picker (Cost is already enabled by default).
     await fireEvent.click(colsBtn)
     const picker = screen.getByRole('group', { name: 'Tree columns' })
     const serviceLabel = within(picker)
@@ -449,6 +456,12 @@ describe('EvalCompareTree', () => {
       .closest('label')!
     expect(accuracyLabel.textContent).toContain('1')
 
+    expect(
+      within(picker).getByRole('checkbox', { name: 'run fields: Cost' })
+    ).toBeChecked()
+    await fireEvent.click(
+      within(picker).getByRole('checkbox', { name: 'cross-run: Pass^k' })
+    )
     await fireEvent.click(
       within(picker).getByRole('checkbox', { name: 'run fields: Duration' })
     )
@@ -458,21 +471,18 @@ describe('EvalCompareTree', () => {
     await fireEvent.click(
       within(picker).getByRole('checkbox', { name: 'run fields: Tokens' })
     )
-    await fireEvent.click(
-      within(picker).getByRole('checkbox', { name: 'run fields: Cost' })
-    )
     await fireEvent.click(colsBtn)
 
     const columnHeaders = headerNamesFromGrid(grid)
     expect(columnHeaders).toEqual([
       'Test case',
       'Steps',
+      'reward',
+      'Pass^k',
       'Duration',
       'Tool calls',
       'Tokens',
       'Cost · USD',
-      'reward',
-      'Pass^k',
     ])
 
     // Depth 0 rows keep base run identity colour in left gutter (never green/red/yellow), while failed cells carry error tints.
@@ -481,8 +491,13 @@ describe('EvalCompareTree', () => {
     )!
     expect(regressedRow).not.toBeNull()
     expect(regressedRow.textContent).toContain('-1.00 (Regressed)')
-    expect(regressedRow.textContent).toContain('+500.0 ms')
-    expect(regressedRow.textContent).toContain('+$0.0100')
+    expect(regressedRow.textContent).toContain('2.50 s')
+    expect(regressedRow.textContent).toContain('2.4k')
+    expect(regressedRow.textContent).toContain('$0.0500')
+    expect(regressedRow.querySelectorAll('td')[5]?.textContent?.trim()).toBe(
+      '4'
+    )
+    expect(regressedRow.querySelectorAll('td')[5]).toHaveClass('text-error')
     expect(
       regressedRow.querySelector('.gutter')?.getAttribute('style')
     ).toContain('#68a5d5')
@@ -580,15 +595,15 @@ describe('EvalCompareTree', () => {
     ).toContain('#caace5')
     expect(modelStepRow.textContent).not.toContain('model')
     expect(toolStepRow.textContent).not.toContain('tool')
-    // Leading empty column (Steps) collapses cleanly via colspan on cell 0, while populated right metrics keep exact columns.
+    // Leading empty columns (Steps, reward, Pass^k) collapse cleanly via colspan on cell 0, while populated right metrics keep exact columns.
     const modelTds = [...modelStepRow.querySelectorAll('td')]
     const toolTds = [...toolStepRow.querySelectorAll('td')]
-    expect(modelTds[0]).toHaveAttribute('colspan', '2')
+    expect(modelTds[0]).toHaveAttribute('colspan', '4')
     expect(modelTds[1]?.textContent?.trim()).toBe('400.0 ms')
     expect(modelTds[2]?.textContent?.trim()).toBe('')
     expect(modelTds[3]?.textContent?.trim()).toBe('900')
     expect(modelTds[4]?.textContent?.trim()).toBe('$0.0200')
-    expect(toolTds[0]).toHaveAttribute('colspan', '3')
+    expect(toolTds[0]).toHaveAttribute('colspan', '5')
     expect(toolTds[1]?.textContent?.trim()).toBe('1')
     expect(toolTds[1]).toHaveClass('text-error')
     expect(toolTds[2]?.textContent?.trim()).toBe('')
@@ -602,7 +617,7 @@ describe('EvalCompareTree', () => {
     expect(screen.queryByLabelText(/test cases/i)).toBeNull()
   })
 
-  it('renders 3+ runs with [P/N pass], ASCII min to max ranges, and blank Depth 0 metric deltas when optional columns are enabled', async () => {
+  it('renders 3+ runs with [P/N pass], ASCII min to max ranges, and summed Depth 0 totals when optional columns are enabled', async () => {
     const baseRun = makeRun('run-a', 'sonnet', [
       makeCase({
         id: 'c-1',
@@ -689,10 +704,10 @@ describe('EvalCompareTree', () => {
     await fireEvent.click(colsBtn)
     const picker = screen.getByRole('group', { name: 'Tree columns' })
     for (const label of [
+      'cross-run: Pass^k',
       'run fields: Duration',
       'run fields: Tool calls',
       'run fields: Tokens',
-      'run fields: Cost',
     ]) {
       await fireEvent.click(
         within(picker).getByRole('checkbox', { name: label })
@@ -708,15 +723,15 @@ describe('EvalCompareTree', () => {
     expect(c2Row.textContent).toContain('3/3 pass')
     expect(c2Row.textContent).not.toContain('[3/3 pass]')
 
-    // Columns: [Test case (0), Steps (1), Duration (2), Tool calls (3), Tokens (4), Cost (5), rca_accuracy (6), Pass^k (7)]
+    // Columns: [Test case (0), Steps (1), rca_accuracy (2), Pass^k (3), Duration (4), Tool calls (5), Tokens (6), Cost (7)]
     const c1Cells = c1Row.querySelectorAll('td')
     expect(c1Cells[1]?.textContent?.trim()).toBe('3')
-    expect(c1Cells[2]?.textContent?.trim()).toBe('')
-    expect(c1Cells[3]?.textContent?.trim()).toBe('3')
-    expect(c1Cells[4]?.textContent?.trim()).toBe('')
-    expect(c1Cells[5]?.textContent?.trim()).toBe('')
-    expect(c1Cells[6]?.textContent?.trim()).toBe('0.20 to 0.90')
-    expect(c1Cells[7]?.textContent?.trim()).toBe('')
+    expect(c1Cells[2]?.textContent?.trim()).toBe('0.20 to 0.90')
+    expect(c1Cells[3]?.textContent?.trim()).toBe('')
+    expect(c1Cells[4]?.textContent?.trim()).toBe('3.60 s')
+    expect(c1Cells[5]?.textContent?.trim()).toBe('3')
+    expect(c1Cells[6]?.textContent?.trim()).toBe('3.0k')
+    expect(c1Cells[7]?.textContent?.trim()).toBe('$0.0600')
 
     expect(c2Row.textContent).toContain('100.0% (3/3)')
     expect(c2Row.textContent).toContain('100.0%')
@@ -2005,24 +2020,27 @@ describe('EvalCompareTree', () => {
     const caseRow = grid.querySelector(
       'tr[data-eval-compare-row-id="case:c-all-fail"]'
     ) as HTMLElement
-    const tds = [...caseRow.querySelectorAll('td')]
-    // 0=Test case, 1=Steps, 2=reward, 3=Pass^k (Pass@1 is optional OFF by default)
-    expect(tds[1]?.querySelector('span')).toHaveClass('text-error')
-    expect(tds[3]?.querySelector('.eval-grader-cell')).toHaveClass(
-      'eval-grader-cell--fail'
+    // 0=Test case, 1=Steps, 2=reward, 3=Cost · USD by default (Pass^k & Pass@1 optional OFF).
+    const initialTds = [...caseRow.querySelectorAll('td')]
+    expect(initialTds).toHaveLength(4)
+    expect(initialTds[1]?.querySelector('.eval-steps-cell__count')).toHaveClass(
+      'text-error'
     )
-    expect(tds).toHaveLength(4)
 
     await fireEvent.click(screen.getByRole('button', { name: 'Columns' }))
+    const failPicker = screen.getByRole('group', { name: 'Tree columns' })
     await fireEvent.click(
-      within(screen.getByRole('group', { name: 'Tree columns' })).getByRole(
-        'checkbox',
-        { name: 'cross-run: Pass@1' }
-      )
+      within(failPicker).getByRole('checkbox', { name: 'cross-run: Pass^k' })
+    )
+    await fireEvent.click(
+      within(failPicker).getByRole('checkbox', { name: 'cross-run: Pass@1' })
     )
     await fireEvent.click(screen.getByRole('button', { name: 'Columns' }))
-    const tdsWithPassAt1 = [...caseRow.querySelectorAll('td')]
-    expect(tdsWithPassAt1[4]?.querySelector('.eval-grader-cell')).toHaveClass(
+    const tdsWithCrossRun = [...caseRow.querySelectorAll('td')]
+    expect(tdsWithCrossRun[3]?.querySelector('.eval-grader-cell')).toHaveClass(
+      'eval-grader-cell--fail'
+    )
+    expect(tdsWithCrossRun[4]?.querySelector('.eval-grader-cell')).toHaveClass(
       'eval-grader-cell--fail'
     )
 
@@ -2033,10 +2051,14 @@ describe('EvalCompareTree', () => {
       'tr[data-eval-compare-row-id="run:c-all-fail:run-target"]'
     ) as HTMLElement
     expect(
-      baseChildRow.querySelectorAll('td')[1]?.querySelector('span')
+      baseChildRow
+        .querySelectorAll('td')[1]
+        ?.querySelector('.eval-steps-cell__count')
     ).toHaveClass('text-error')
     expect(
-      targetChildRow.querySelectorAll('td')[1]?.querySelector('span')
+      targetChildRow
+        .querySelectorAll('td')[1]
+        ?.querySelector('.eval-steps-cell__count')
     ).toHaveClass('eval-cell--subtle')
   })
 
@@ -2139,13 +2161,13 @@ describe('EvalCompareTree', () => {
       await fireEvent.click(screen.getByRole('button', { name: 'Columns' }))
       const picker = screen.getByRole('group', { name: 'Tree columns' })
       await fireEvent.click(
+        within(picker).getByRole('checkbox', { name: 'cross-run: Pass^k' })
+      )
+      await fireEvent.click(
         within(picker).getByRole('checkbox', { name: 'run fields: Duration' })
       )
       await fireEvent.click(
         within(picker).getByRole('checkbox', { name: 'run fields: Tokens' })
-      )
-      await fireEvent.click(
-        within(picker).getByRole('checkbox', { name: 'run fields: Cost' })
       )
       await fireEvent.click(
         within(picker).getByRole('checkbox', {
@@ -2158,11 +2180,11 @@ describe('EvalCompareTree', () => {
       expect(headers).toEqual([
         'Test case',
         'Steps',
+        'rca_accuracy',
+        'Pass^k',
         'Duration',
         'Tokens',
         'Cost · USD',
-        'rca_accuracy',
-        'Pass^k',
         'region',
       ])
 
@@ -2182,6 +2204,8 @@ describe('EvalCompareTree', () => {
     } finally {
       if (desc) {
         Object.defineProperty(HTMLElement.prototype, 'clientWidth', desc)
+      } else {
+        Reflect.deleteProperty(HTMLElement.prototype, 'clientWidth')
       }
     }
   })
@@ -2692,24 +2716,28 @@ describe('EvalCompareTree', () => {
     const grid = screen.getByRole('treegrid', {
       name: 'Evaluation run comparison',
     })
-    expect(within(grid).getByText('33.3%')).toBeVisible()
-    expect(within(grid).getByText('(1/3)')).toBeVisible()
-    expect(within(grid).getByText('(3/3)')).toBeVisible()
-
-    expect(screen.getByRole('button', { name: 'Explain Pass^k' })).toBeVisible()
+    expect(screen.queryByRole('button', { name: 'Explain Pass^k' })).toBeNull()
     expect(screen.queryByRole('button', { name: 'Explain Pass@1' })).toBeNull()
 
-    // Enable optional Pass@1 from Columns picker.
+    // Enable optional Pass^k and Pass@1 from Columns picker.
     await fireEvent.click(screen.getByRole('button', { name: 'Columns' }))
     const picker = screen.getByRole('group', { name: 'Tree columns' })
+    const passPowKToggle = within(picker).getByRole('checkbox', {
+      name: 'cross-run: Pass^k',
+    })
     const passAt1Toggle = within(picker).getByRole('checkbox', {
       name: 'cross-run: Pass@1',
     })
+    expect(passPowKToggle).not.toBeChecked()
     expect(passAt1Toggle).not.toBeChecked()
+    await fireEvent.click(passPowKToggle)
     await fireEvent.click(passAt1Toggle)
     await fireEvent.click(screen.getByRole('button', { name: 'Columns' }))
 
-    expect(within(grid).getByText('50.0%')).toBeVisible()
+    expect(within(grid).getByText('33.3%')).toBeVisible()
+    expect(within(grid).getByText('(1/3)')).toBeVisible()
+    expect(within(grid).getByText('(3/3)')).toBeVisible()
+    expect(screen.getByRole('button', { name: 'Explain Pass^k' })).toBeVisible()
     expect(screen.getByRole('button', { name: 'Explain Pass@1' })).toBeVisible()
 
     // Sort Pass@1 descending puts steady-case (100.0%) before flaky-case (50.0%).
@@ -2911,8 +2939,9 @@ describe('EvalCompareTree', () => {
         (grid as HTMLElement).style.width || '0'
       )
       expect(initialWidth).toBe(960)
-      const initialCaseWidth = Number.parseFloat(
-        grid.querySelector<HTMLElement>('colgroup col')?.style.width || '0'
+      const initialStepsWidth = Number.parseFloat(
+        grid.querySelectorAll<HTMLElement>('colgroup col')[1]?.style.width ||
+          '0'
       )
 
       await fireEvent.click(screen.getByRole('button', { name: 'Columns' }))
@@ -2923,19 +2952,17 @@ describe('EvalCompareTree', () => {
       await fireEvent.click(
         within(picker).getByRole('checkbox', { name: 'run fields: Tokens' })
       )
-      await fireEvent.click(
-        within(picker).getByRole('checkbox', { name: 'run fields: Cost' })
-      )
       await fireEvent.click(screen.getByRole('button', { name: 'Columns' }))
 
       const updatedWidth = Number.parseFloat(
         (grid as HTMLElement).style.width || '0'
       )
-      const updatedCaseWidth = Number.parseFloat(
-        grid.querySelector<HTMLElement>('colgroup col')?.style.width || '0'
+      const updatedStepsWidth = Number.parseFloat(
+        grid.querySelectorAll<HTMLElement>('colgroup col')[1]?.style.width ||
+          '0'
       )
       expect(updatedWidth).toBe(960)
-      expect(updatedCaseWidth).toBeLessThan(initialCaseWidth)
+      expect(updatedStepsWidth).toBeLessThan(initialStepsWidth)
       expect(
         grid.querySelector('thead th.eval-compare-tree__first-head')
       ).toHaveClass('table-cell--pinned')
@@ -2945,12 +2972,17 @@ describe('EvalCompareTree', () => {
     } finally {
       if (desc) {
         Object.defineProperty(HTMLElement.prototype, 'clientWidth', desc)
+      } else {
+        Reflect.deleteProperty(HTMLElement.prototype, 'clientWidth')
       }
       localStorage.removeItem('eval-compare-tree:widths:v11')
       localStorage.removeItem('eval-compare-tree:widths:v12')
       localStorage.removeItem('eval-compare-tree:widths:v13')
       localStorage.removeItem('eval-compare-tree:widths:v14')
       localStorage.removeItem('eval-compare-tree:widths:v15')
+      localStorage.removeItem('eval-compare-tree:widths:v16')
+      localStorage.removeItem('eval-compare-tree:widths:v17')
+      localStorage.removeItem('eval-compare-tree:widths:v18')
     }
   })
 
@@ -3239,15 +3271,14 @@ describe('EvalCompareTree', () => {
     const grid = screen.getByRole('treegrid', {
       name: 'Evaluation run comparison',
     })
-    // Case rows start expanded so run-cand rows for both c-1 and c-2 are immediately visible.
+    // Only first visible case starts unfolded. Expanding c-2 auto-folds c-1.
     const candRunRow = grid.querySelector<HTMLElement>(
       'tr[data-eval-compare-row-id="run:c-1:run-cand"]'
     )!
-    const candRunRow2 = grid.querySelector<HTMLElement>(
-      'tr[data-eval-compare-row-id="run:c-2:run-cand"]'
-    )!
+    expect(
+      grid.querySelector('tr[data-eval-compare-row-id="run:c-2:run-cand"]')
+    ).toBeNull()
     expect(candRunRow).not.toHaveAttribute('data-hovered')
-    expect(candRunRow2).not.toHaveAttribute('data-hovered')
 
     await fireEvent.pointerEnter(candRunRow)
     expect(onHoverRunChange).toHaveBeenCalledWith('run-cand')
@@ -3268,11 +3299,21 @@ describe('EvalCompareTree', () => {
       },
     })
     expect(candRunRow).not.toHaveAttribute('data-hovered')
-    expect(candRunRow2).not.toHaveAttribute('data-hovered')
 
     await fireEvent.click(candRunRow)
     expect(candRunRow).toHaveAttribute('aria-selected', 'true')
     expect(candRunRow).not.toHaveAttribute('data-hovered')
+
+    const c2Row = grid.querySelector<HTMLElement>(
+      'tr[data-eval-compare-row-id="case:c-2"]'
+    )!
+    await fireEvent.click(c2Row)
+    const candRunRow2 = grid.querySelector<HTMLElement>(
+      'tr[data-eval-compare-row-id="run:c-2:run-cand"]'
+    )!
+    expect(
+      grid.querySelector('tr[data-eval-compare-row-id="run:c-1:run-cand"]')
+    ).toBeNull()
     expect(candRunRow2).not.toHaveAttribute('data-hovered')
 
     view.unmount()
@@ -3481,16 +3522,22 @@ describe('EvalCompareTree', () => {
       expect(cells[0]).toHaveClass('table-cell--pinned')
       expect(cells[1]).not.toHaveClass('table-cell--pinned')
       expect(cells[1]?.textContent?.trim()).toBe('')
-      expect(cells[2]?.textContent?.trim()).toBe('1.20 s')
+      expect(cells[2]?.textContent?.trim()).toBe('')
+      expect(cells[3]?.textContent?.trim()).toBe('1.20 s')
 
       view.unmount()
     } finally {
       if (desc) {
         Object.defineProperty(HTMLElement.prototype, 'clientWidth', desc)
+      } else {
+        Reflect.deleteProperty(HTMLElement.prototype, 'clientWidth')
       }
       localStorage.removeItem('eval-compare-tree:widths:v13')
       localStorage.removeItem('eval-compare-tree:widths:v14')
       localStorage.removeItem('eval-compare-tree:widths:v15')
+      localStorage.removeItem('eval-compare-tree:widths:v16')
+      localStorage.removeItem('eval-compare-tree:widths:v17')
+      localStorage.removeItem('eval-compare-tree:widths:v18')
     }
   })
 
@@ -3641,8 +3688,8 @@ describe('EvalCompareTree', () => {
       name: 'Evaluation run comparison',
     })
 
-    // Reveal Trial 2 for Base -> uncollapses case, expands Base and active partner run-cand-2,
-    // selects Base Trial 2, and highlights both Base Trial 2 and Partner Trial 2 rows cleanly.
+    // Reveal Trial 2 for Base -> uncollapses case and ONLY Base (not partner run-cand-2),
+    // and selects Base Trial 2 without pairing or highlighting Partner Trial 2.
     await view.rerender({
       component: EvalCompareTree,
       componentProps: {
@@ -3662,15 +3709,14 @@ describe('EvalCompareTree', () => {
     const baseTrial2 = grid.querySelector<HTMLElement>(
       `tr[data-eval-compare-row-id="${compareRepeatRowID('c-k2', 'run-base', 'b-r2')}"]`
     )!
-    const cand2Trial2 = grid.querySelector<HTMLElement>(
-      `tr[data-eval-compare-row-id="${compareRepeatRowID('c-k2', 'run-cand-2', 't2-r2')}"]`
-    )!
     expect(baseTrial2).toHaveClass('table-row--selected')
     expect(baseTrial2).toHaveAttribute('aria-selected', 'true')
     expect(baseTrial2).toHaveAttribute('tabindex', '0')
-    expect(cand2Trial2).toHaveClass('table-row--selected')
-    expect(cand2Trial2).toHaveAttribute('aria-selected', 'true')
-    expect(cand2Trial2).toHaveAttribute('tabindex', '-1')
+    expect(
+      grid.querySelector(
+        `tr[data-eval-compare-row-id="${compareRepeatRowID('c-k2', 'run-cand-2', 't2-r2')}"]`
+      )
+    ).toBeNull()
 
     // Reveal Run row directly when repeatOrdinal is null.
     await view.rerender({
@@ -3695,7 +3741,6 @@ describe('EvalCompareTree', () => {
     expect(cand1RunRow).toHaveClass('table-row--selected')
     expect(cand1RunRow).toHaveAttribute('aria-selected', 'true')
     expect(baseTrial2).not.toHaveClass('table-row--selected')
-    expect(cand2Trial2).not.toHaveClass('table-row--selected')
 
     view.unmount()
   })
@@ -3799,13 +3844,9 @@ describe('EvalCompareTree', () => {
     ]
     expect(
       baseCapsules.map(el =>
-        el.classList.contains('phase-capsule--error')
-          ? 'error'
-          : el.classList.contains('phase-capsule--answer')
-            ? 'answer'
-            : 'tool'
+        el.classList.contains('phase-capsule--error') ? 'error' : 'tool'
       )
-    ).toEqual(['tool', 'error', 'tool', 'answer'])
+    ).toEqual(['tool', 'error', 'tool'])
 
     // Hydrated Candidate run shows turnCount 2 (Ea) and expands into 2 unified turn rows.
     const candRow = grid.querySelector<HTMLElement>(
@@ -3909,29 +3950,73 @@ describe('EvalCompareTree', () => {
       name: /steps/i,
     })
     expect(
-      [...stepsHeader.querySelectorAll('.steps-ruler-header__label')].map(el =>
-        el.textContent?.trim()
+      [...stepsHeader.querySelectorAll('.waterfall-time-ruler__label')].map(
+        el => el.textContent?.trim()
       )
-    ).toEqual(['0', '5', '10', '15'])
+    ).toEqual(['0', '10'])
+    expect(stepsHeader).toHaveTextContent(/Steps/)
+
+    // Wider plot width (320px) derives targetTickCount = floor(320 / 80) = 4 -> ticks 0, 5, 10, 15.
+    const descPlot = Object.getOwnPropertyDescriptor(
+      HTMLElement.prototype,
+      'clientWidth'
+    )
+    Object.defineProperty(HTMLElement.prototype, 'clientWidth', {
+      configurable: true,
+      get: () => 320,
+    })
+    try {
+      const wideView = renderWithContexts(EvalCompareTree, {
+        baseRun: makeRun('run-base-wide', 'base-wide', [...baseRun.cases]),
+        targetRuns: [makeRun('run-cand-wide', 'cand-wide', [...candRun.cases])],
+        runColors: new Map(),
+      })
+      const wideGrid = screen.getAllByRole('treegrid', {
+        name: 'Evaluation run comparison',
+      })[1]!
+      const wideStepsHeader = within(wideGrid).getByRole('columnheader', {
+        name: /steps/i,
+      })
+      expect(
+        [
+          ...wideStepsHeader.querySelectorAll('.waterfall-time-ruler__label'),
+        ].map(el => el.textContent?.trim())
+      ).toEqual(['0', '5', '10', '15'])
+      wideView.unmount()
+    } finally {
+      if (descPlot) {
+        Object.defineProperty(HTMLElement.prototype, 'clientWidth', descPlot)
+      } else {
+        Reflect.deleteProperty(HTMLElement.prototype, 'clientWidth')
+      }
+    }
 
     await fireEvent.click(stepsSortBtn)
     expect(stepsHeader).toHaveAttribute('aria-sort', 'ascending')
     expect(
-      stepsHeader.querySelector('.steps-ruler-header__sort')
+      stepsHeader.querySelector('.eval-steps-ruler-sort')
     ).toHaveTextContent('↑')
 
-    // Case row renders Level 1 run segments (base=10, cand=5) and inline count 15 without text-right.
+    // Case row renders Level 1 separated run SpanBar pills (base=10, cand=5) and inline count 15 without text-right.
     const caseRow = grid.querySelector<HTMLElement>(
       'tr[data-eval-compare-row-id="case:c-1"]'
     )!
     const caseStepsTd = caseRow.querySelectorAll('td')[1]!
+    expect(caseStepsTd).toHaveClass('eval-steps-td')
     expect(caseStepsTd).not.toHaveClass('text-right')
+    expect(
+      caseStepsTd.querySelectorAll('.waterfall-time-guides span').length
+    ).toBeGreaterThan(0)
+    expect(caseRow.querySelector('.eval-steps-bar')).not.toHaveClass(
+      'eval-steps-bar--contiguous'
+    )
     const caseSegs = [
       ...caseRow.querySelectorAll<HTMLButtonElement>(
         'button.eval-steps-bar__seg'
       ),
     ]
     expect(caseSegs).toHaveLength(2)
+    expect(caseSegs[0]?.querySelector('.span-bar')).not.toBeNull()
     expect(caseSegs[0]).toHaveAttribute(
       'aria-label',
       'base-run · 10 steps (error)'
@@ -3959,16 +4044,23 @@ describe('EvalCompareTree', () => {
     )!
     expect(candRunRow).toHaveAttribute('aria-selected', 'true')
 
-    // Level 2 multi-trial baseRun row has 2 trial segments (4 ok, 6 error). Clicking Trial 2 expands baseRun and selects Trial 2.
+    // Level 2 multi-trial baseRun row renders a contiguous bar with 2 slices (4 ok, 6 error). Clicking Trial 2 expands baseRun and selects Trial 2.
     const baseRunRow = grid.querySelector<HTMLElement>(
       'tr[data-eval-compare-row-id="run:c-1:run-base"]'
     )!
+    expect(baseRunRow.querySelector('.eval-steps-bar')).toHaveClass(
+      'eval-steps-bar--contiguous'
+    )
     const baseSegs = [
       ...baseRunRow.querySelectorAll<HTMLButtonElement>(
         'button.eval-steps-bar__seg'
       ),
     ]
     expect(baseSegs).toHaveLength(2)
+    expect(baseSegs[0]?.style.getPropertyValue('--bar-color')).toBe('#68a5d5')
+    expect(baseSegs[1]?.style.getPropertyValue('--bar-color')).toBe(
+      'var(--color-error)'
+    )
     expect(baseSegs[0]).toHaveAttribute('aria-label', 'Trial 1 · 4 steps')
     expect(baseSegs[1]).toHaveAttribute(
       'aria-label',
@@ -4011,8 +4103,315 @@ describe('EvalCompareTree', () => {
     const zeroStepsHeader = within(zeroGrid).getByRole('columnheader', {
       name: /steps/i,
     })
-    expect(zeroStepsHeader.querySelector('.steps-ruler-header')).toBeNull()
+    expect(zeroStepsHeader.querySelector('.eval-steps-ruler-btn')).toBeNull()
     expect(zeroStepsHeader).toHaveTextContent('Steps')
     zeroView.unmount()
+  })
+
+  it('adds error break classes only around failed trials on contiguous multi-trial bars and preserves hydrated trial error count colour', async () => {
+    const baseRun = makeRun('run-base', 'base-run', [
+      makeCase({
+        id: 'c-1',
+        sourceCaseID: 'case-1',
+        name: 'trial-breaks',
+        results: [
+          makeResult({
+            id: 'r-1',
+            caseID: 'c-1',
+            repeatIndex: 0,
+            turnCount: 3,
+            stepCount: 3,
+            hasError: false,
+            hasToolError: false,
+            steps: [],
+          }),
+          makeResult({
+            id: 'r-2',
+            caseID: 'c-1',
+            repeatIndex: 1,
+            turnCount: 3,
+            stepCount: 3,
+            hasError: false,
+            hasToolError: false,
+            steps: [],
+          }),
+          makeResult({
+            id: 'r-3',
+            caseID: 'c-1',
+            repeatIndex: 2,
+            turnCount: 2,
+            stepCount: 2,
+            hasError: true,
+            hasToolError: false,
+            steps: [
+              makeStep({
+                id: 's-1',
+                kind: 'model',
+                name: 'claude-sonnet',
+                ordinal: 0,
+                hasError: false,
+              }),
+              makeStep({
+                id: 's-2',
+                kind: 'model',
+                name: 'claude-sonnet',
+                ordinal: 1,
+                hasError: false,
+              }),
+            ],
+          }),
+          makeResult({
+            id: 'r-4',
+            caseID: 'c-1',
+            repeatIndex: 3,
+            turnCount: 3,
+            stepCount: 3,
+            hasError: false,
+            hasToolError: false,
+            steps: [],
+          }),
+        ],
+      }),
+    ])
+    const candRun = makeRun('run-cand', 'cand-run', [
+      makeCase({
+        id: 'c-1',
+        sourceCaseID: 'case-1',
+        name: 'trial-breaks',
+        results: [
+          makeResult({
+            id: 'r-c',
+            caseID: 'c-1',
+            turnCount: 2,
+            stepCount: 2,
+            steps: [],
+          }),
+        ],
+      }),
+    ])
+
+    const view = renderWithContexts(EvalCompareTree, {
+      baseRun,
+      targetRuns: [candRun],
+      runColors: new Map([
+        ['run-base', '#68a5d5'],
+        ['run-cand', '#caace5'],
+      ]),
+    })
+
+    const grid = screen.getByRole('treegrid', {
+      name: 'Evaluation run comparison',
+    })
+    const baseRunRow = grid.querySelector<HTMLElement>(
+      `tr[data-eval-compare-row-id="${compareRunRowID('c-1', 'run-base')}"]`
+    )!
+    const segs = [
+      ...baseRunRow.querySelectorAll<HTMLButtonElement>(
+        'button.eval-steps-bar__seg'
+      ),
+    ]
+    expect(segs).toHaveLength(4)
+
+    // Trial 1 & Trial 2 are both clean -> joined seamlessly (no break-left, square shared edges).
+    expect(segs[0]).toHaveClass('eval-steps-bar__seg--round-left')
+    expect(segs[0]).not.toHaveClass('eval-steps-bar__seg--round-right')
+    expect(segs[0]).not.toHaveClass('eval-steps-bar__seg--break-left')
+    expect(segs[1]).not.toHaveClass('eval-steps-bar__seg--break-left')
+    expect(segs[1]).not.toHaveClass('eval-steps-bar__seg--round-left')
+    // Trial 2 borders failed Trial 3 -> rounds right edge cleanly before the break.
+    expect(segs[1]).toHaveClass('eval-steps-bar__seg--round-right')
+
+    // Trial 3 failed -> break-left, rounded pill on both ends, error class.
+    expect(segs[2]).toHaveClass('eval-steps-bar__seg--error')
+    expect(segs[2]).toHaveClass('eval-steps-bar__seg--break-left')
+    expect(segs[2]).toHaveClass('eval-steps-bar__seg--round-left')
+    expect(segs[2]).toHaveClass('eval-steps-bar__seg--round-right')
+
+    // Trial 4 follows failed Trial 3 -> break-left and rounded left & right edges.
+    expect(segs[3]).toHaveClass('eval-steps-bar__seg--break-left')
+    expect(segs[3]).toHaveClass('eval-steps-bar__seg--round-left')
+    expect(segs[3]).toHaveClass('eval-steps-bar__seg--round-right')
+
+    // Expanding Trial 3 (hydrated healthy steps with trial-level hasError: true) keeps red count + Failed turn bead.
+    await fireEvent.click(
+      within(baseRunRow).getByRole('button', {
+        name: 'Expand base-run, 4 attempts',
+      })
+    )
+    const trial3Row = grid.querySelector<HTMLElement>(
+      `tr[data-eval-compare-row-id="${compareRepeatRowID('c-1', 'run-base', 'r-3')}"]`
+    )!
+    expect(trial3Row.querySelector('.eval-steps-cell__count')).toHaveClass(
+      'text-error'
+    )
+    const capsules = [
+      ...trial3Row.querySelectorAll<HTMLButtonElement>('button.phase-capsule'),
+    ]
+    expect(capsules).toHaveLength(2)
+    expect(capsules[1]).toHaveAttribute('aria-label', 'Turn 2 · Failed turn')
+    expect(capsules[1]).toHaveClass('phase-capsule--error')
+
+    // Expanding Trial 3 renders turn rows with legible label + compact ValueSyntax inputPreview.
+    const trial3WithPreview = {
+      ...baseRun,
+      cases: [
+        {
+          ...baseRun.cases[0]!,
+          results: [
+            ...baseRun.cases[0]!.results.slice(0, 2),
+            {
+              ...baseRun.cases[0]!.results[2]!,
+              steps: [
+                {
+                  ...baseRun.cases[0]!.results[2]!.steps[0]!,
+                  id: 'st-1',
+                  kind: 'model',
+                  name: 'claude-sonnet',
+                },
+                {
+                  ...baseRun.cases[0]!.results[2]!.steps[1]!,
+                  id: 'st-1t',
+                  turnStepID: 'st-1',
+                  kind: 'tool',
+                  name: 'bash',
+                  inputPreview: '{command: "otel-desktop-viewer stats"}',
+                },
+                baseRun.cases[0]!.results[2]!.steps[1]!,
+              ],
+            },
+            baseRun.cases[0]!.results[3]!,
+          ],
+        },
+      ],
+    }
+    await view.rerender({
+      component: EvalCompareTree,
+      componentProps: {
+        baseRun: trial3WithPreview,
+        targetRuns: [candRun],
+        runColors: new Map([
+          ['run-base', '#6e8efb'],
+          ['run-cand', '#f0a65b'],
+        ]),
+      },
+    })
+    await fireEvent.click(
+      within(trial3Row).getByRole('button', { name: 'Expand Trial 3, 2 steps' })
+    )
+    const compareStepRow = grid.querySelector<HTMLElement>(
+      `tr[data-eval-compare-row-id="${compareStepRowID('c-1', 'run-base', 'r-3', 'st-1')}"]`
+    )!
+    expect(compareStepRow).toHaveTextContent('bash')
+    expect(compareStepRow).toHaveTextContent(
+      '{command: "otel-desktop-viewer stats"}'
+    )
+    expect(
+      compareStepRow.querySelector('.value-syntax .detail-code--key')
+    ).toHaveTextContent('command')
+    expect(
+      compareStepRow.querySelector('.shrink-0.max-w-\\[12rem\\]')
+    ).toHaveTextContent('bash')
+
+    view.unmount()
+  })
+
+  it('defaults fourth Compare column via Cost -> Tokens -> Duration fallback when Cost is absent', async () => {
+    const tokensBase = makeRun('run-tok-b', 'tok-base', [
+      makeCase({
+        id: 'c-tok',
+        results: [
+          makeResult({
+            id: 'r-tok-b',
+            cost: null,
+            costCurrency: null,
+            totalTokens: 1_500n,
+            duration: 900_000_000n,
+          }),
+        ],
+      }),
+    ])
+    const tokensTarget = makeRun('run-tok-t', 'tok-target', [
+      makeCase({
+        id: 'c-tok',
+        results: [
+          makeResult({
+            id: 'r-tok-t',
+            cost: null,
+            costCurrency: null,
+            totalTokens: 2_500n,
+            duration: 1_200_000_000n,
+          }),
+        ],
+      }),
+    ])
+    const tokensView = renderWithContexts(EvalCompareTree, {
+      baseRun: tokensBase,
+      targetRuns: [tokensTarget],
+      runColors: new Map([
+        ['run-tok-b', '#68a5d5'],
+        ['run-tok-t', '#caace5'],
+      ]),
+    })
+    const tokensGrid = screen.getByRole('treegrid', {
+      name: 'Evaluation run comparison',
+    })
+    expect(headerNamesFromGrid(tokensGrid)).toEqual([
+      'Test case',
+      'Steps',
+      'reward',
+      'Tokens',
+    ])
+    tokensView.unmount()
+
+    const durBase = makeRun('run-dur-b', 'dur-base', [
+      makeCase({
+        id: 'c-dur',
+        results: [
+          makeResult({
+            id: 'r-dur-b',
+            cost: null,
+            costCurrency: null,
+            inputTokens: null,
+            outputTokens: null,
+            totalTokens: null,
+            duration: 900_000_000n,
+          }),
+        ],
+      }),
+    ])
+    const durTarget = makeRun('run-dur-t', 'dur-target', [
+      makeCase({
+        id: 'c-dur',
+        results: [
+          makeResult({
+            id: 'r-dur-t',
+            cost: null,
+            costCurrency: null,
+            inputTokens: null,
+            outputTokens: null,
+            totalTokens: null,
+            duration: 1_200_000_000n,
+          }),
+        ],
+      }),
+    ])
+    const durView = renderWithContexts(EvalCompareTree, {
+      baseRun: durBase,
+      targetRuns: [durTarget],
+      runColors: new Map([
+        ['run-dur-b', '#68a5d5'],
+        ['run-dur-t', '#caace5'],
+      ]),
+    })
+    const durGrid = screen.getByRole('treegrid', {
+      name: 'Evaluation run comparison',
+    })
+    expect(headerNamesFromGrid(durGrid)).toEqual([
+      'Test case',
+      'Steps',
+      'reward',
+      'Duration',
+    ])
+    durView.unmount()
   })
 })

@@ -134,13 +134,10 @@
           class="seg-pill seg-pill--left seg-pill--clickable phase-capsule"
           class:phase-capsule--tool={capsule.kind === 'tool'}
           class:phase-capsule--error={capsule.kind === 'error'}
-          class:phase-capsule--answer={capsule.kind === 'answer'}
           class:seg-pill--err={capsule.hasError}
           class:seg-pill--err-muted={Boolean(capsule.dimError)}
           class:seg-pill--selected={capsule.selected}
-          style:flex={capsule.kind === 'tool'
-            ? `${Math.max(1, capsule.turnCount)} 1 8px`
-            : undefined}
+          style:flex={`${Math.max(1, capsule.turnCount)} 1 8px`}
           tabindex={idx === activeTabSlotIndex ? 0 : -1}
           aria-label={capsule.tooltip}
           use:floatingTooltip={capsule.tooltip}
@@ -200,28 +197,16 @@
     position: relative;
     width: 100%;
     max-width: none;
-    min-width: 0;
+    min-width: max-content;
     margin-left: 0;
-    height: 16px;
+    height: 8px;
     padding: 0;
-    border-radius: 0;
+    border-radius: 9999px;
     background: transparent;
     display: flex;
     align-items: center;
-    gap: 3px;
+    gap: 2px;
     overflow: visible;
-  }
-
-  .seg-track--left::before {
-    content: '';
-    position: absolute;
-    inset-inline: 0;
-    top: 50%;
-    height: 1px;
-    transform: translateY(-50%);
-    background: color-mix(in srgb, var(--color-muted) 40%, transparent);
-    pointer-events: none;
-    z-index: 0;
   }
 
   .seg-track--right {
@@ -265,33 +250,21 @@
     position: relative;
     z-index: 1;
     box-sizing: border-box;
+    min-width: 8px;
     height: 8px;
     border-radius: 9999px;
   }
 
-  .phase-capsule::before {
-    inset-block: -7px;
-    inset-inline: -2px;
-  }
-
   .phase-capsule--tool {
-    min-width: 8px;
     background-color: var(--run-color, var(--color-primary));
   }
 
   .phase-capsule--error {
-    width: 8px;
-    height: 8px;
-    flex-shrink: 0;
     background-color: var(--color-error);
   }
 
-  .phase-capsule--answer {
-    width: 8px;
-    height: 8px;
-    flex-shrink: 0;
-    border: 1.5px solid var(--run-color, var(--color-primary));
-    background-color: var(--color-base-100);
+  .seg-track--left .phase-capsule:focus-visible {
+    outline-offset: 1px;
   }
 
   .seg-pill--right {
@@ -313,7 +286,8 @@
   }
 
   .seg-pill:focus-visible {
-    outline: 1.5px solid var(--color-base-content);
+    z-index: 2;
+    outline: 2px solid var(--color-primary);
     outline-offset: 1px;
   }
 

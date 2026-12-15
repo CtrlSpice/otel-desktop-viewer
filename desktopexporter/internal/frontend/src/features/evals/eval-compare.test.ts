@@ -20,6 +20,7 @@ import {
   buildEvalComparison,
   compareCaseKey,
   compareCaseOutcomeCategory,
+  compareCaseRowID,
   compareCaseStatus,
   compareChildGraderTone,
   compareRepeatRowID,
@@ -584,23 +585,38 @@ describe('eval-compare pure comparison helpers', () => {
       'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb'
     )
 
-    // Catalog puts Steps first, cross-run Pass^k/Pass@1 after graders, and counts real populated rows.
+    // Catalog puts Steps first, graders and cross-run Pass^k/Pass@1 next, then other run fields and metadata.
     const catalog = buildEvalCompareColumnCatalog(model)
     expect(catalog.map(c => c.id)).toEqual([
       'steps',
+      'grader:reward',
+      'passPowK',
+      'passAt1',
       'duration',
       'tools',
       'tokens',
       'cost',
-      'grader:reward',
-      'passPowK',
-      'passAt1',
       'meta:service',
     ])
     expect(catalog.find(c => c.id === 'steps')).toMatchObject({
       numeric: true,
-      minWidth: 136,
-      defaultWidth: 176,
+      minWidth: 220,
+      defaultWidth: 260,
+    })
+    expect(catalog.find(c => c.id === 'duration')).toMatchObject({
+      numeric: true,
+      minWidth: 88,
+      defaultWidth: 96,
+    })
+    expect(catalog.find(c => c.id === 'tokens')).toMatchObject({
+      numeric: true,
+      minWidth: 74,
+      defaultWidth: 84,
+    })
+    expect(catalog.find(c => c.id === 'cost')).toMatchObject({
+      numeric: true,
+      minWidth: 94,
+      defaultWidth: 104,
     })
     expect(catalog.find(c => c.id === 'meta:service')?.count).toBe(1)
 
@@ -1123,8 +1139,8 @@ describe('eval-compare pure comparison helpers', () => {
     expect(caseRow.stepsBar).toMatchObject({
       stepCount: 160,
       totalSteps: 160,
-      maxSteps: 300,
-      rulerMax: 300,
+      maxSteps: 225,
+      rulerMax: 225,
       hasError: true,
     })
     expect(
@@ -1137,20 +1153,20 @@ describe('eval-compare pure comparison helpers', () => {
     expect(caseRow.toolsCell).toEqual({
       text: '231',
       hasError: true,
-      subtle: true,
+      subtle: false,
     })
     expect(allPassParentRow.stepsCell.text).toBe('')
     expect(allPassParentRow.stepsBar).toMatchObject({
       stepCount: 165,
       totalSteps: 165,
-      maxSteps: 300,
-      rulerMax: 300,
+      maxSteps: 225,
+      rulerMax: 225,
       hasError: false,
     })
     expect(allPassParentRow.toolsCell).toEqual({
       text: '105',
       hasError: false,
-      subtle: true,
+      subtle: false,
     })
 
     const unhydratedRangeRow = buildEvalCompareTreeRows(
@@ -1163,16 +1179,16 @@ describe('eval-compare pure comparison helpers', () => {
     expect(unhydratedRangeRow.stepsBar).toMatchObject({
       stepCount: 390,
       totalSteps: 390,
-      maxSteps: 400,
-      rulerMax: 400,
+      maxSteps: 390,
+      rulerMax: 390,
     })
 
     const run2Child = expandedStepRows.find(
       r => r.id === 'run:c-regressed:run-2'
     )!
     expect(run2Child.stepsBar?.stepCount).toBe(4)
-    expect(run2Child.stepsBar?.maxSteps).toBe(300)
-    expect(run2Child.stepsBar?.rulerMax).toBe(300)
+    expect(run2Child.stepsBar?.maxSteps).toBe(225)
+    expect(run2Child.stepsBar?.rulerMax).toBe(225)
     expect(run2Child.dot).toBe('fail')
     expect(run2Child.customDotColor).toBe('#bcd943')
     expect(run2Child.hasError).toBe(true)
@@ -1776,21 +1792,36 @@ describe('eval-compare pure comparison helpers', () => {
       dot: 'fail',
     })
 
-    // 3+ run duration/tools/tokens/cost sort across ALL present runs even when last run (cand2) omits c-worst.
+    // 3+ run column catalog uses tight total widths without multi-run range bloat.
+    const multiCatalog = buildEvalCompareColumnCatalog(model)
+    expect(multiCatalog.find(c => c.id === 'duration')).toMatchObject({
+      minWidth: 88,
+      defaultWidth: 96,
+    })
+    expect(multiCatalog.find(c => c.id === 'tokens')).toMatchObject({
+      minWidth: 74,
+      defaultWidth: 84,
+    })
+    expect(multiCatalog.find(c => c.id === 'cost')).toMatchObject({
+      minWidth: 94,
+      defaultWidth: 104,
+    })
+
+    // 3+ run duration/tools/tokens/cost sort by summed totals across ALL present runs.
     expect(
       sortEvalCompareTreeCases(
         model.rows,
         { key: 'duration', direction: 'desc' },
         model
       ).map(r => r.caseID)
-    ).toEqual(['c-worst', 'c-mixed-pass', 'c-best'])
+    ).toEqual(['c-mixed-pass', 'c-worst', 'c-best'])
     expect(
       sortEvalCompareTreeCases(
         model.rows,
         { key: 'tools', direction: 'desc' },
         model
       ).map(r => r.caseID)
-    ).toEqual(['c-worst', 'c-mixed-pass', 'c-best'])
+    ).toEqual(['c-mixed-pass', 'c-worst', 'c-best'])
     expect(
       sortEvalCompareTreeCases(
         model.rows,
@@ -3378,6 +3409,10 @@ describe('eval-compare pure comparison helpers', () => {
     const rep2Key = compareRepeatRowID('c-k3', 'run-target', 't-r2')
     const k1RunKey = compareRunRowID('c-k1', 'run-target')
 
+    const caseSel = resolveCompareSelection(model, compareCaseRowID('c-k3'))
+    expect(caseSel?.kind).toBe('compare')
+    expect(caseSel && 'repeatOrdinal' in caseSel).toBe(false)
+
     expect(parseCompareRowID(rep2Key)).toEqual({
       kind: 'repeat',
       caseID: 'c-k3',
@@ -3386,11 +3421,16 @@ describe('eval-compare pure comparison helpers', () => {
     })
     expect(resolveCompareTargetRunID(model, rep2Key)).toBe('run-target')
     const repSel = resolveCompareSelection(model, rep2Key)
-    expect(repSel).toEqual({
-      kind: 'compare',
-      row: model.rows[0]!,
-      repeatOrdinal: 2,
-    })
+    expect(repSel?.kind).toBe('detail')
+    expect(repSel && 'repeatOrdinal' in repSel).toBe(false)
+    if (repSel?.kind === 'detail') {
+      expect(repSel.selection.kind).toBe('repeat')
+      if (repSel.selection.kind === 'repeat') {
+        expect(repSel.selection.run.id).toBe('run-target')
+        expect(repSel.selection.result.id).toBe('t-r2')
+        expect(repSel.selection.repeatIndex).toBe(1)
+      }
+    }
 
     const orphanModel = { ...model, rows: [] }
     const fallbackRepSel = resolveCompareSelection(
@@ -3420,8 +3460,8 @@ describe('eval-compare pure comparison helpers', () => {
     expect(targetRunRow.stepsBar).toMatchObject({
       stepCount: 4,
       totalSteps: 4,
-      maxSteps: 8,
-      rulerMax: 8,
+      maxSteps: 7,
+      rulerMax: 7,
       hasError: true,
       segments: [
         {
@@ -3454,8 +3494,8 @@ describe('eval-compare pure comparison helpers', () => {
     })
     expect(rep1Row.stepsBar).toMatchObject({
       stepCount: 1,
-      maxSteps: 8,
-      rulerMax: 8,
+      maxSteps: 7,
+      rulerMax: 7,
     })
     expect(rep1Row.graderCells.get('grader:reward')).toMatchObject({
       valueText: '1.00',
@@ -3471,8 +3511,8 @@ describe('eval-compare pure comparison helpers', () => {
     })
     expect(rep2Row.stepsBar).toMatchObject({
       stepCount: 3,
-      maxSteps: 8,
-      rulerMax: 8,
+      maxSteps: 7,
+      rulerMax: 7,
     })
     expect(rep2Row.traceRef).toEqual({
       traceId: 'eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee',
@@ -3776,5 +3816,317 @@ describe('eval-compare pure comparison helpers', () => {
       errCmpRows.find(r => r.id === compareRunRowID('c-err', 'run-c-ok'))
         ?.stepsBar?.hasError
     ).toBe(false)
+  })
+
+  it('sorts compare rows by total displayed top-level steps across runs', () => {
+    const base = makeRun({
+      id: 'run-base',
+      name: 'base',
+      cases: [
+        makeCase({
+          id: 'b-high-single',
+          sourceCaseID: 'case-high-single',
+          name: 'High single',
+          results: [
+            makeResult({
+              id: 'rb-hs',
+              turnCount: 6,
+              stepCount: 6,
+              steps: [],
+            }),
+          ],
+        }),
+        makeCase({
+          id: 'b-higher-sum',
+          sourceCaseID: 'case-higher-sum',
+          name: 'Higher sum',
+          results: [
+            makeResult({
+              id: 'rb-sum',
+              turnCount: 4,
+              stepCount: 4,
+              steps: [],
+            }),
+          ],
+        }),
+      ],
+    })
+    const cand = makeRun({
+      id: 'run-cand',
+      name: 'cand',
+      cases: [
+        makeCase({
+          id: 'c-high-single',
+          sourceCaseID: 'case-high-single',
+          name: 'High single',
+          results: [
+            makeResult({
+              id: 'rc-hs',
+              turnCount: 1,
+              stepCount: 1,
+              steps: [],
+            }),
+          ],
+        }),
+        makeCase({
+          id: 'c-higher-sum',
+          sourceCaseID: 'case-higher-sum',
+          name: 'Higher sum',
+          results: [
+            makeResult({
+              id: 'rc-sum',
+              turnCount: 4,
+              stepCount: 4,
+              steps: [],
+            }),
+          ],
+        }),
+      ],
+    })
+    const model = buildEvalComparison(base, [cand])
+    expect(
+      sortEvalCompareTreeCases(
+        model.rows,
+        { key: 'steps', direction: 'asc' },
+        model
+      ).map(r => r.caseID)
+    ).toEqual(['b-high-single', 'b-higher-sum'])
+    expect(
+      sortEvalCompareTreeCases(
+        model.rows,
+        { key: 'steps', direction: 'desc' },
+        model
+      ).map(r => r.caseID)
+    ).toEqual(['b-higher-sum', 'b-high-single'])
+  })
+
+  it('displays and sorts Test case row totals for Duration, Tool calls, Tokens, and Cost across 2 runs and mixed currency cases', () => {
+    const base = makeRun({
+      id: 'run-base',
+      name: 'base',
+      costCurrency: 'USD',
+      cases: [
+        makeCase({
+          id: 'c-alpha',
+          sourceCaseID: 'alpha',
+          name: 'alpha',
+          ordinal: 0,
+          toolCallCount: 2,
+          results: [
+            makeResult({
+              id: 'r-a-b',
+              duration: 800_000_000n,
+              toolCallCount: 2,
+              totalTokens: 900n,
+              cost: 0.015,
+              steps: [],
+            }),
+          ],
+        }),
+        makeCase({
+          id: 'c-beta',
+          sourceCaseID: 'beta',
+          name: 'beta',
+          ordinal: 1,
+          toolCallCount: 0,
+          hasToolError: true,
+          results: [
+            makeResult({
+              id: 'r-b-b',
+              duration: 1_500_000_000n,
+              toolCallCount: 0,
+              hasToolError: true,
+              totalTokens: 2_500n,
+              cost: 0.04,
+              steps: [],
+            }),
+          ],
+        }),
+        makeCase({
+          id: 'c-gamma',
+          sourceCaseID: 'gamma',
+          name: 'gamma',
+          ordinal: 2,
+          toolCallCount: 0,
+          results: [
+            makeResult({
+              id: 'r-g-b',
+              duration: null,
+              toolCallCount: 0,
+              hasToolError: false,
+              totalTokens: null,
+              cost: null,
+              steps: [],
+            }),
+          ],
+        }),
+      ],
+    })
+    const cand = makeRun({
+      id: 'run-cand',
+      name: 'cand',
+      costCurrency: 'USD',
+      cases: [
+        makeCase({
+          id: 'c-alpha-t',
+          sourceCaseID: 'alpha',
+          name: 'alpha',
+          toolCallCount: 5,
+          results: [
+            makeResult({
+              id: 'r-a-t',
+              duration: 1_200_000_000n,
+              toolCallCount: 5,
+              totalTokens: 1_100n,
+              cost: 0.025,
+              steps: [],
+            }),
+          ],
+        }),
+        makeCase({
+          id: 'c-beta-t',
+          sourceCaseID: 'beta',
+          name: 'beta',
+          toolCallCount: 0,
+          results: [
+            makeResult({
+              id: 'r-b-t',
+              duration: 300_000_000n,
+              toolCallCount: 0,
+              totalTokens: 400n,
+              cost: 0.005,
+              steps: [],
+            }),
+          ],
+        }),
+      ],
+    })
+
+    const model = buildEvalComparison(base, [cand])
+    const rows = buildEvalCompareTreeRows(
+      model,
+      model.rows,
+      new Set(),
+      new Set(),
+      new Map()
+    )
+    const alphaRow = rows.find(r => r.id === 'case:c-alpha')!
+    const betaRow = rows.find(r => r.id === 'case:c-beta')!
+    const gammaRow = rows.find(r => r.id === 'case:c-gamma')!
+
+    expect(alphaRow.durationCell).toEqual({
+      text: '2.00 s',
+      hasError: false,
+      subtle: false,
+    })
+    expect(alphaRow.toolsCell).toEqual({
+      text: '7',
+      hasError: false,
+      subtle: false,
+    })
+    expect(alphaRow.tokensCell).toEqual({
+      text: '2.0k',
+      hasError: false,
+      subtle: false,
+    })
+    expect(alphaRow.costCell).toEqual({
+      text: '$0.0400',
+      hasError: false,
+      subtle: false,
+    })
+
+    expect(betaRow.durationCell).toEqual({
+      text: '1.80 s',
+      hasError: false,
+      subtle: false,
+    })
+    expect(betaRow.toolsCell).toEqual({
+      text: '0',
+      hasError: true,
+      subtle: false,
+    })
+    expect(betaRow.tokensCell).toEqual({
+      text: '2.9k',
+      hasError: false,
+      subtle: false,
+    })
+    expect(betaRow.costCell).toEqual({
+      text: '$0.0450',
+      hasError: false,
+      subtle: false,
+    })
+
+    expect(gammaRow.durationCell).toEqual({
+      text: '',
+      hasError: false,
+      subtle: false,
+    })
+    expect(gammaRow.toolsCell).toEqual({
+      text: '',
+      hasError: false,
+      subtle: false,
+    })
+    expect(gammaRow.tokensCell).toEqual({
+      text: '',
+      hasError: false,
+      subtle: false,
+    })
+    expect(gammaRow.costCell).toEqual({
+      text: '',
+      hasError: false,
+      subtle: false,
+    })
+
+    expect(
+      sortEvalCompareTreeCases(
+        model.rows,
+        { key: 'duration', direction: 'desc' },
+        model
+      ).map(r => r.caseID)
+    ).toEqual(['c-alpha', 'c-beta', 'c-gamma'])
+    expect(
+      sortEvalCompareTreeCases(
+        model.rows,
+        { key: 'tools', direction: 'desc' },
+        model
+      ).map(r => r.caseID)
+    ).toEqual(['c-alpha', 'c-beta', 'c-gamma'])
+    expect(
+      sortEvalCompareTreeCases(
+        model.rows,
+        { key: 'tokens', direction: 'desc' },
+        model
+      ).map(r => r.caseID)
+    ).toEqual(['c-beta', 'c-alpha', 'c-gamma'])
+    expect(
+      sortEvalCompareTreeCases(
+        model.rows,
+        { key: 'cost', direction: 'desc' },
+        model
+      ).map(r => r.caseID)
+    ).toEqual(['c-beta', 'c-alpha', 'c-gamma'])
+
+    const eurCand: EvalRunDetail = {
+      ...cand,
+      id: 'run-eur',
+      costCurrency: 'EUR',
+      cases: cand.cases.map(c => ({
+        ...c,
+        results: c.results.map(r => ({ ...r, costCurrency: 'EUR' })),
+      })),
+    }
+    const mixedModel = buildEvalComparison(base, [eurCand])
+    const mixedRows = buildEvalCompareTreeRows(
+      mixedModel,
+      mixedModel.rows,
+      new Set(),
+      new Set(),
+      new Map()
+    )
+    expect(mixedRows.find(r => r.id === 'case:c-alpha')?.costCell).toEqual({
+      text: '',
+      hasError: false,
+      subtle: false,
+    })
   })
 })

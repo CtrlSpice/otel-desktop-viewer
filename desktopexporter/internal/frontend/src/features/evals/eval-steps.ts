@@ -1,3 +1,4 @@
+import type { AttributeValue } from '@/types/api-types'
 import type { EvalStep } from '@/types/eval-types'
 import {
   attributeValueCopy,
@@ -45,7 +46,7 @@ export type EvalTurnMetrics = {
   readonly traceRef: EvalTraceRef | null
 }
 
-export type EvalPhaseCapsuleKind = 'tool' | 'error' | 'answer'
+export type EvalPhaseCapsuleKind = 'tool' | 'error'
 
 export type EvalPhaseCapsule = {
   readonly slotIndex: number
@@ -67,8 +68,9 @@ export type StepsRulerTick = {
 }
 
 export type StepsRulerAxis = {
-  readonly rulerMax: number
-  readonly interval: number
+  readonly layoutDurationNs: bigint
+  readonly unit: string
+  readonly intervalNs: bigint
   readonly ticks: readonly StepsRulerTick[]
 }
 
@@ -225,23 +227,130 @@ export function stepBodyText(step: EvalStep): EvalStepBodyText | null {
   return null
 }
 
-const TOOL_PREVIEW_PRIORITY_KEYS = ['command', 'query', 'name', 'path'] as const
+function codepointLength(text: string): number {
+  let count = 0
+  for (const _ of text) count++
+  return count
+}
+
+function sliceCodepoints(text: string, maxChars: number): string {
+  if (maxChars <= 0) return ''
+  let out = ''
+  let count = 0
+  for (const ch of text) {
+    if (count >= maxChars) break
+    out += ch
+    count++
+  }
+  return out
+}
+
+function previewBodyItem(value: AttributeValue): string {
+  switch (value.kind) {
+    case 'map': {
+      const count = value.childCount ?? value.value.length
+      return `object (${count} fields)`
+    }
+    case 'array': {
+      const count = value.childCount ?? value.value.length
+      return `array (${count} items)`
+    }
+    case 'empty':
+      return 'empty'
+    case 'bytes': {
+      const head = sliceCodepoints(value.value, 48)
+      return `bytes (base64): ${head}${codepointLength(value.value) > 48 ? '…' : ''}`
+    }
+    case 'string': {
+      const collapsed = value.value.replace(/\s+/g, ' ')
+      const limited =
+        codepointLength(collapsed) > 48
+          ? `${sliceCodepoints(collapsed, 48)}…`
+          : collapsed
+      return JSON.stringify(limited)
+    }
+    case 'bool':
+      return String(value.value)
+    case 'int64':
+      return value.value.toString()
+    case 'double':
+      return Object.is(value.value, -0) ? '-0' : String(value.value)
+  }
+}
+
+export function formatAttributeValueBodyPreview(
+  value: AttributeValue | null
+): string | null {
+  if (!value) return null
+  switch (value.kind) {
+    case 'string': {
+      const collapsed = value.value.replace(/\s+/g, ' ')
+      if (codepointLength(collapsed) > 300) {
+        return `${sliceCodepoints(collapsed, 299)}…`
+      }
+      return collapsed
+    }
+    case 'map': {
+      const entries =
+        value.value.length > 0 ? value.value : (value.previewChildren ?? [])
+      const total = value.childCount ?? entries.length
+      const items = entries.slice(0, 3).map(entry => {
+        const key =
+          codepointLength(entry.key) > 32
+            ? `${sliceCodepoints(entry.key, 32)}…`
+            : entry.key
+        return `${key}: ${previewBodyItem(entry.value)}`
+      })
+      const suffix = total > 3 ? `, … (+${total - 3} fields)` : ''
+      return `{${items.join(', ')}${suffix}}`
+    }
+    case 'array': {
+      const children =
+        value.value.length > 0 ? value.value : (value.previewChildren ?? [])
+      const total = value.childCount ?? children.length
+      const items = children.slice(0, 3).map(item => previewBodyItem(item))
+      const suffix = total > 3 ? `, … (+${total - 3} items)` : ''
+      return `[${items.join(', ')}${suffix}]`
+    }
+    default:
+      return previewBodyItem(value)
+  }
+}
+
+export function resolveToolStepInputPreview(
+  step: EvalStep
+): string | undefined {
+  const serverPreview = step.inputPreview?.trim()
+  if (serverPreview && serverPreview !== 'empty') {
+    return serverPreview
+  }
+  const formatted = formatAttributeValueBodyPreview(step.input)?.trim()
+  if (formatted && formatted !== 'empty') {
+    return formatted
+  }
+  return undefined
+}
 
 export function toolStepPreviewDescription(step: EvalStep): string | undefined {
-  if (step.input?.kind === 'map') {
-    for (const key of TOOL_PREVIEW_PRIORITY_KEYS) {
-      for (const entry of step.input.value) {
-        if (entry.key !== key) continue
-        if (entry.value.kind !== 'string') continue
-        const collapsed = cleanSingleLine(entry.value.value)
-        if (collapsed) return collapsed
-      }
-    }
-  }
+  const inputPreview = resolveToolStepInputPreview(step)
+  if (inputPreview) return inputPreview
   const body = stepBodyText(step)?.text
   if (!body) return undefined
   const singleLine = cleanSingleLine(body)
   return singleLine || undefined
+}
+
+export function resolveTurnRowInputPreview(
+  step: EvalStep,
+  turnSteps: readonly EvalStep[]
+): string | null {
+  if (turnSteps.length > 0) {
+    return resolveToolStepInputPreview(turnSteps[0]!) ?? null
+  }
+  if (isToolStepKind(step.kind)) {
+    return resolveToolStepInputPreview(step) ?? null
+  }
+  return null
 }
 
 type IndexedEvalStep = {
@@ -895,6 +1004,20 @@ function buildPhaseTurnDescriptors(
         node,
       })
     }
+    if (
+      options.hasErrorFallback &&
+      turns.length > 0 &&
+      !turns.some(t => t.isError)
+    ) {
+      const lastIdx = turns.length - 1
+      const last = turns[lastIdx]!
+      turns[lastIdx] = {
+        ...last,
+        code: 'E',
+        isError: true,
+        isMatchedError: matchedStepIDs === null,
+      }
+    }
     return turns
   }
 
@@ -1024,9 +1147,7 @@ function buildPhaseTurnDescriptors(
 }
 
 function classifyInitialRunKind(code: TurnMaskCode): EvalPhaseCapsuleKind {
-  if (code === 'E') return 'error'
-  if (code === 'a') return 'answer'
-  return 'tool'
+  return code === 'E' ? 'error' : 'tool'
 }
 
 function buildInitialPhaseRuns(
@@ -1084,44 +1205,7 @@ function coalescePhaseRunsToLimit(
   while (runs.length > maxCount) {
     if (coalesceAdjacentToolRuns(runs) && runs.length <= maxCount) break
 
-    // First bridge non-final answer turns sitting between two tool capsules.
-    let bridged = false
-    for (let i = 0; i <= runs.length - 3; i++) {
-      const a = runs[i]!
-      const mid = runs[i + 1]!
-      const b = runs[i + 2]!
-      if (a.kind === 'tool' && mid.kind === 'answer' && b.kind === 'tool') {
-        const combined = mergePhaseRunSlice(
-          mergePhaseRunSlice(a, mid, 'tool'),
-          b,
-          'tool'
-        )
-        runs.splice(i, 3, combined)
-        bridged = true
-        break
-      }
-    }
-    if (bridged) continue
-
-    // Next absorb any non-final answer turn adjacent to a tool capsule.
-    let absorbedAnswer = false
-    for (let i = 0; i < runs.length - 1; i++) {
-      const left = runs[i]!
-      const right = runs[i + 1]!
-      const rightIsFinalAnswer =
-        i + 1 === runs.length - 1 && right.kind === 'answer'
-      if (
-        (left.kind === 'answer' && right.kind === 'tool') ||
-        (left.kind === 'tool' && right.kind === 'answer' && !rightIsFinalAnswer)
-      ) {
-        runs.splice(i, 2, mergePhaseRunSlice(left, right, 'tool'))
-        absorbedAnswer = true
-        break
-      }
-    }
-    if (absorbedAnswer) continue
-
-    // Next combine adjacent error beads (shortest span first).
+    // Combine adjacent error slices (shortest span first).
     let bestErrIdx = -1
     let bestErrSpan = Infinity
     for (let i = 0; i < runs.length - 1; i++) {
@@ -1142,15 +1226,10 @@ function coalescePhaseRunsToLimit(
       continue
     }
 
-    // Finally merge the shortest adjacent pair, keeping a trailing answer ring when possible.
+    // Finally merge the shortest adjacent pair.
     let bestIdx = 0
     let bestSpan = Infinity
-    const hasProtectedFinalAnswer =
-      runs.length >= 3 && runs[runs.length - 1]!.kind === 'answer'
-    const pairLimit = hasProtectedFinalAnswer
-      ? runs.length - 2
-      : runs.length - 1
-    for (let i = 0; i < pairLimit; i++) {
+    for (let i = 0; i < runs.length - 1; i++) {
       const span = runs[i + 1]!.endIndex - runs[i]!.startIndex
       if (span < bestSpan) {
         bestSpan = span
@@ -1160,12 +1239,11 @@ function coalescePhaseRunsToLimit(
     const left = runs[bestIdx]!
     const right = runs[bestIdx + 1]!
     const hasErr = left.errorIndices.length > 0 || right.errorIndices.length > 0
-    const mergedKind: EvalPhaseCapsuleKind = hasErr
-      ? 'error'
-      : left.kind === 'answer' && right.kind === 'answer'
-        ? 'answer'
-        : 'tool'
-    runs.splice(bestIdx, 2, mergePhaseRunSlice(left, right, mergedKind))
+    runs.splice(
+      bestIdx,
+      2,
+      mergePhaseRunSlice(left, right, hasErr ? 'error' : 'tool')
+    )
   }
 }
 
@@ -1248,6 +1326,9 @@ function buildPhaseCapsuleTooltip(
       const node = turns[run.startIndex]?.node
       if (!node) return `${rangePrefix} · Failed turn`
       const failedStep = findPrimaryFailedStep(node)
+      if (!isEvalStepFailed(failedStep)) {
+        return `${rangePrefix} · Failed turn`
+      }
       const errMsg = failedStep.errorMessage
         ? truncateTooltipSnippet(failedStep.errorMessage)
         : ''
@@ -1272,20 +1353,14 @@ function buildPhaseCapsuleTooltip(
     const firstErrIdx = run.errorIndices[0]
     const firstNode =
       firstErrIdx !== undefined ? turns[firstErrIdx]?.node : null
+    const firstFailedStep = firstNode ? findPrimaryFailedStep(firstNode) : null
     const errMsg =
-      firstNode && findPrimaryFailedStep(firstNode).errorMessage
-        ? truncateTooltipSnippet(findPrimaryFailedStep(firstNode).errorMessage!)
+      firstFailedStep &&
+      isEvalStepFailed(firstFailedStep) &&
+      firstFailedStep.errorMessage
+        ? truncateTooltipSnippet(firstFailedStep.errorMessage)
         : ''
     return `${rangePrefix} · ${failCount} failed ${failCount === 1 ? 'turn' : 'turns'}${errMsg ? ` (${errMsg})` : ''}`
-  }
-
-  if (run.kind === 'answer') {
-    if (sliceLen === 1) {
-      return run.endIndex === turns.length
-        ? `${rangePrefix} · Final response`
-        : `${rangePrefix} · Model response`
-    }
-    return `${rangePrefix} · ${sliceLen} model responses`
   }
 
   const toolSummary = formatCapsuleToolSummary(
@@ -1293,7 +1368,7 @@ function buildPhaseCapsuleTooltip(
     run.startIndex,
     run.endIndex
   )
-  const noun = sliceLen === 1 ? '1 tool turn' : `${sliceLen} tool turns`
+  const noun = sliceLen === 1 ? '1 turn' : `${sliceLen} turns`
   return toolSummary
     ? `${rangePrefix} · ${noun} (${toolSummary})`
     : `${rangePrefix} · ${noun}`
@@ -1334,45 +1409,56 @@ export function buildPhaseCapsules(
   return capsules
 }
 
+const STEPS_NICE_MULTIPLIERS = [1, 2, 5] as const
+const MAX_STEPS_AXIS_TICKS = 100
+
 export function computeStepsRulerAxis(
   maxSteps: number,
-  targetTicks = 4
+  targetTickCount = 2
 ): StepsRulerAxis {
   if (!Number.isFinite(maxSteps) || maxSteps <= 0) {
-    return { rulerMax: 0, interval: 1, ticks: [] }
-  }
-  const ceilMax = Math.max(1, Math.ceil(maxSteps))
-  const maxIntervals = Math.max(
-    1,
-    Number.isFinite(targetTicks) ? Math.round(targetTicks) : 4
-  )
-
-  let interval = 1
-  let power = 1
-  let resolved = false
-  while (!resolved) {
-    const multipliers = power === 1 ? [1, 2, 5] : [1, 2, 2.5, 5]
-    for (const mult of multipliers) {
-      const candidate = power * mult
-      if (Math.ceil(ceilMax / candidate) <= maxIntervals) {
-        interval = candidate
-        resolved = true
-        break
-      }
+    return {
+      layoutDurationNs: 0n,
+      unit: '',
+      intervalNs: 1n,
+      ticks: [],
     }
-    power *= 10
   }
+  const extent = Math.max(1, Math.ceil(maxSteps))
+  const count = Math.max(
+    1,
+    Number.isFinite(targetTickCount) ? Math.floor(targetTickCount) : 2
+  )
+  const rawInterval = Math.max(extent / count, 1)
+  const magnitude = 10 ** Math.floor(Math.log10(rawInterval))
+  const candidates = [
+    magnitude,
+    ...STEPS_NICE_MULTIPLIERS.flatMap(m => [m * magnitude, m * magnitude * 10]),
+  ]
+  const best = candidates.reduce((acc, cand) =>
+    Math.abs(rawInterval - cand) < Math.abs(rawInterval - acc) ? cand : acc
+  )
+  const interval = Math.max(1, Math.round(best))
 
-  const rulerMax = Math.max(1, Math.ceil(ceilMax / interval) * interval)
   const ticks: StepsRulerTick[] = []
-  for (let value = 0; value <= rulerMax; value += interval) {
+  const extentBig = BigInt(extent)
+  for (
+    let value = 0;
+    value <= extent && ticks.length < MAX_STEPS_AXIS_TICKS;
+    value += interval
+  ) {
     ticks.push({
       value,
-      offsetPercent: (value / rulerMax) * 100,
+      offsetPercent: Number((BigInt(value) * 10000n) / extentBig) / 100,
       label: value.toLocaleString(),
     })
   }
-  return { rulerMax, interval, ticks }
+  return {
+    layoutDurationNs: extentBig,
+    unit: '',
+    intervalNs: BigInt(interval),
+    ticks,
+  }
 }
 
 export function formatStepRangeCell(counts: readonly number[]): string {

@@ -1,6 +1,6 @@
 <script lang="ts">
-  import type { WaterfallAxis } from './WaterfallTimeAxisHeader.svelte'
-  let { axis }: { axis: WaterfallAxis } = $props()
+  import type { TimeAxisTick } from './WaterfallTimeAxisHeader.svelte'
+  let { axis }: { axis: { ticks: readonly TimeAxisTick[] } } = $props()
 </script>
 
 <div class="waterfall-time-ruler">

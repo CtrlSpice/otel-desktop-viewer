@@ -35,6 +35,7 @@ export type EvalStep = {
   readonly errorMessage: string | null
   readonly hasError: boolean
   readonly errorPatternKey?: string | null
+  readonly inputPreview?: string | null
   readonly input: AttributeValue | null
   readonly output: AttributeValue | null
   readonly observedTimestamp: bigint | null

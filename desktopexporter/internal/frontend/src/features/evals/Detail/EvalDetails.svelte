@@ -9,7 +9,11 @@
   import DetailBubble from '@/components/shared/Detail/DetailBubble.svelte'
   import DetailProperty from '@/components/shared/Detail/DetailProperty.svelte'
   import DisclosureSignalCard from '@/components/shared/Cards/DisclosureSignalCard.svelte'
-  import { structuredValueText } from '@/components/shared/Detail/detail-value'
+  import ValueSyntax from '@/components/shared/Code/ValueSyntax.svelte'
+  import {
+    compactValueTokens,
+    structuredValueText,
+  } from '@/components/shared/Detail/detail-value'
   import { createRead } from '@/services/reads'
   import type { AttributeValue } from '@/types/api-types'
   import type {
@@ -33,6 +37,9 @@
   import StepTraceLink from '../StepTraceLink.svelte'
   import SharedPromptValue from './SharedPromptValue.svelte'
   import EvalAnnotationRows from './EvalAnnotationRows.svelte'
+  import CompareDetailRunPicker, {
+    type CompareDetailRunOption,
+  } from './CompareDetailRunPicker.svelte'
   import {
     resolveCaseAnnotationTarget,
     resolveExperimentAnnotationTarget,
@@ -61,10 +68,12 @@
     runColor?: string
     runDisplayName?: string
     showRunQualifier?: boolean
+    compareRuns?: readonly CompareDetailRunOption[]
     regionLabel?: string
     hydratedStepPayloads?: ReadonlyMap<string, EvalStepDetail>
     annotations?: EvalAnnotationHandlers
     onRequestStepDetail?: (runID: string, stepID: string) => void
+    onSelectCompareRun?: (runID: string) => void
     onRetry?: () => void
   }
 
@@ -88,10 +97,12 @@
     runColor = 'var(--color-primary)',
     runDisplayName,
     showRunQualifier = false,
+    compareRuns,
     regionLabel = 'Evaluation details',
     hydratedStepPayloads,
     annotations,
     onRequestStepDetail,
+    onSelectCompareRun,
     onRetry,
   }: Props = $props()
 
@@ -212,6 +223,7 @@
     return {
       ...detail.step,
       errorPatternKey: detail.step.errorPatternKey ?? rawStep.errorPatternKey,
+      inputPreview: detail.step.inputPreview ?? rawStep.inputPreview,
     }
   }
 
@@ -600,28 +612,31 @@
     {/if}
   {:else if effectiveSelection}
     {@const activeSelection = effectiveSelection}
-    {@const resolvedRunName = showRunQualifier
-      ? (runDisplayName ?? evalRunDisplayName(activeSelection.run))
-      : null}
+    {@const hasComparePicker = (compareRuns?.length ?? 0) >= 2}
+    {@const resolvedRunName =
+      !hasComparePicker && showRunQualifier
+        ? (runDisplayName ?? evalRunDisplayName(activeSelection.run))
+        : null}
+    {@const primaryHeadingLabel =
+      activeSelection.kind === 'step'
+        ? `Step ${resolvedStepIndex + 1}`
+        : activeSelection.kind === 'repeat' &&
+            activeSelection.evalCase.results.length > 1
+          ? `Trial ${activeSelection.repeatIndex + 1}`
+          : 'Result'}
     {@const headerSuffixText = (() => {
-      const parts: string[] = []
-      if (resolvedRunName) {
-        parts.push(`· ${resolvedRunName}`)
-      }
-      if (activeSelection.kind === 'step') {
-        if (activeSelection.evalCase.results.length > 1) {
-          parts.push(`· Trial ${resolvedRepeatIndex + 1}`)
-          parts.push(`· step ${resolvedStepIndex + 1}`)
-        } else {
-          parts.push(`· step ${resolvedStepIndex + 1}`)
-        }
-      } else if (
-        activeSelection.kind === 'repeat' &&
+      if (
+        activeSelection.kind === 'step' &&
         activeSelection.evalCase.results.length > 1
       ) {
-        parts.push(`· Trial ${activeSelection.repeatIndex + 1}`)
+        return resolvedRunName
+          ? `(Trial ${resolvedRepeatIndex + 1}, ${resolvedRunName})`
+          : `(Trial ${resolvedRepeatIndex + 1})`
       }
-      return parts.length > 0 ? parts.join(' ') : null
+      if (resolvedRunName) {
+        return `(${resolvedRunName})`
+      }
+      return null
     })()}
     {#snippet detailMetaLeft()}
       {#if headerSuffixText !== null}
@@ -633,6 +648,16 @@
             {headerSuffixText}
           </span>
         </span>
+      {/if}
+    {/snippet}
+    {#snippet detailRunPicker()}
+      {#if compareRuns && compareRuns.length >= 2}
+        <CompareDetailRunPicker
+          mode="detail"
+          activeRunID={activeSelection.run.id}
+          options={compareRuns}
+          onSelectRun={runID => onSelectCompareRun?.(runID)}
+        />
       {/if}
     {/snippet}
     {#snippet topDetailActions()}
@@ -667,9 +692,10 @@
     {/snippet}
     {#snippet mainDetailSection()}
       <DetailBubble
-        label={activeSelection.kind === 'step' ? 'Step' : 'Result'}
+        label={primaryHeadingLabel}
         layoutKey={activeSelection.kind === 'step' ? 'Step' : 'Result'}
         labelSuffix={headerSuffixText !== null ? detailMetaLeft : undefined}
+        titleAction={hasComparePicker ? detailRunPicker : undefined}
         action={topDetailActions}
       >
         {#if error}
@@ -1422,6 +1448,20 @@
             {@const toolFailed = isEvalStepFailed(toolStep)}
             {@const toolName = stepDisplayName(toolStep)}
             {@const toolTraceRef = atomicTraceRef(toolStep)}
+            {@const toolPreview = toolStepPreviewDescription(toolStep)}
+            {@const isStructuredPreview = Boolean(
+              toolPreview && /^\s*[[{]/.test(toolPreview)
+            )}
+            {#snippet structuredToolLead()}
+              {#if isStructuredPreview && toolPreview}
+                <p
+                  class="signal-row__description signal-row__description--single-line"
+                  title={toolPreview}
+                >
+                  <ValueSyntax tokens={compactValueTokens(toolPreview, true)} />
+                </p>
+              {/if}
+            {/snippet}
             <section
               class="w-full"
               aria-label={`${toolName} #${toolIdx + 1}`}
@@ -1436,35 +1476,30 @@
                   toolStep.id,
                 ])}
                 title={toolName}
-                description={toolStepPreviewDescription(toolStep)}
-                singleLineDescription={true}
+                description={isStructuredPreview ? undefined : toolPreview}
+                singleLineDescription={!isStructuredPreview}
                 descriptionIsID={false}
+                lead={isStructuredPreview ? structuredToolLead : undefined}
                 reveal={toolIdx === 0 || toolFailed}
               >
                 {#snippet titleContent()}
                   <span
-                    class="inline-flex max-w-full flex-wrap items-center gap-x-2 text-base-content"
+                    class="inline-flex max-w-full flex-wrap items-center gap-x-1.5 text-base-content"
                   >
-                    {#if toolFailed}
-                      <span
-                        class="size-2 shrink-0 rounded-full bg-error"
-                        aria-hidden="true"
-                      ></span>
-                    {/if}
-                    <span class="truncate">{toolName}</span>
                     <EvalStepIcon
                       kind="tool"
                       hasError={toolFailed}
-                      color="var(--color-muted)"
+                      color={runColor}
                       tintOnError={true}
                     />
+                    <span class="truncate" class:text-error={toolFailed}>
+                      {toolName}
+                    </span>
                     <span class="shrink-0 text-sm text-subtle tabular-nums">
-                      {`· #${toolIdx + 1}`}
+                      {`#${toolIdx + 1}`}
                     </span>
                     {#if toolFailed}
-                      <span class="shrink-0 text-sm text-error">
-                        · Tool error
-                      </span>
+                      <span class="shrink-0 text-sm text-error">(error)</span>
                     {/if}
                   </span>
                 {/snippet}

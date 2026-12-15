@@ -23,7 +23,11 @@ import {
 } from './eval-details'
 import { renderWithContexts, setTestUrl } from '@/test/render-helpers'
 import type { LogSummary, SpanTiming, TraceSummary } from '@/types/api-types'
-import type { EvalRunDetail, EvalStepDetail } from '@/types/eval-types'
+import type {
+  EvalRunDetail,
+  EvalStep,
+  EvalStepDetail,
+} from '@/types/eval-types'
 
 const {
   copyText,
@@ -929,8 +933,7 @@ describe('EvalDetails component', () => {
     const bubbleHeading = document.querySelector<HTMLElement>(
       '.detail-bubble__heading'
     )!
-    expect(bubbleHeading).toHaveTextContent('Step')
-    expect(bubbleHeading).toHaveTextContent('· step 2')
+    expect(bubbleHeading).toHaveTextContent('Step 2')
     expect(document.querySelector('.active-step-banner')).toBeNull()
     expect(document.querySelector('.eval-step-chart')).toBeNull()
     expect(screen.queryByRole('group', { name: 'step navigation' })).toBeNull()
@@ -1171,8 +1174,7 @@ describe('EvalDetails component', () => {
     const summary = document.querySelector<HTMLElement>(
       '.detail-bubble__heading'
     )!
-    expect(summary).toHaveTextContent('Step')
-    expect(summary).toHaveTextContent('· gpt-5 + desktop-viewer · step 4')
+    expect(summary).toHaveTextContent('Step 4 (gpt-5 + desktop-viewer)')
 
     const stepFields = screen.getByRole('table', {
       name: 'Selected step fields',
@@ -1783,11 +1785,13 @@ describe('EvalDetails component', () => {
           result: multiRepeatCase.results[0]!,
           repeatIndex: 0,
         },
+        showRunQualifier: true,
       },
     })
-    const qualifierEl = screen.getByTitle('· Trial 1')
+    expect(screen.getByTitle('Trial 1')).toHaveTextContent('Trial 1')
+    const qualifierEl = screen.getByTitle('(gpt-5 + desktop-viewer)')
     expect(qualifierEl).toHaveClass('eval-details__qualifier')
-    expect(qualifierEl).toHaveTextContent('· Trial 1')
+    expect(qualifierEl).toHaveTextContent('(gpt-5 + desktop-viewer)')
     detailsView.unmount()
   })
 
@@ -3506,8 +3510,7 @@ describe('EvalDetails component', () => {
     const heading = document.querySelector<HTMLElement>(
       '.detail-bubble__heading'
     )!
-    expect(heading).toHaveTextContent('Step')
-    expect(heading).toHaveTextContent('· step 1')
+    expect(heading).toHaveTextContent('Step 1')
     const stepFields = screen.getByRole('table', {
       name: 'Selected step fields',
     })
@@ -3536,7 +3539,7 @@ describe('EvalDetails component', () => {
         loading: false,
       },
     })
-    expect(heading).toHaveTextContent('· step 2')
+    expect(heading).toHaveTextContent('Step 2')
     const toolOutGroup = within(stepFields).getByRole('group', {
       name: 'output',
     })
@@ -3555,7 +3558,7 @@ describe('EvalDetails component', () => {
         loading: false,
       },
     })
-    expect(heading).toHaveTextContent('· step 3')
+    expect(heading).toHaveTextContent('Step 3')
     const jsonToolGroup = within(stepFields).getByRole('group', {
       name: 'output',
     })
@@ -4169,10 +4172,10 @@ describe('EvalDetails component', () => {
 
     expect(
       toolStepPreviewDescription(multiToolRun.cases[0]!.results[0]!.steps[2]!)
-    ).toBe('kubectl get pods -n prod | head -n 5')
+    ).toBe('{command: "kubectl get pods -n prod | head -n 5"}')
     expect(
       toolStepPreviewDescription(multiToolRun.cases[0]!.results[0]!.steps[3]!)
-    ).toBe('service:checkout-api status:error')
+    ).toBe('{query: "service:checkout-api status:error"}')
     expect(
       toolStepPreviewDescription({
         ...baseTool,
@@ -4183,7 +4186,13 @@ describe('EvalDetails component', () => {
           ],
         },
       })
-    ).toBe('src/app.ts')
+    ).toBe('{path: "src/app.ts"}')
+    expect(
+      toolStepPreviewDescription({
+        ...baseTool,
+        input: { kind: 'string', value: 'kubectl logs checkout-7d9b' },
+      })
+    ).toBe('kubectl logs checkout-7d9b')
 
     // Selecting either root or an attached tool step resolves the full unified turn.
     const toolTriggeredSel = resolveEvalSelection(
@@ -4271,10 +4280,7 @@ describe('EvalDetails component', () => {
     ).toHaveLength(1)
     expect(
       stepSectionEl.querySelector('.detail-bubble__heading')
-    ).toHaveTextContent('Step')
-    expect(
-      stepSectionEl.querySelector('.detail-bubble__heading')
-    ).toHaveTextContent('· step 1')
+    ).toHaveTextContent('Step 1')
     expect(
       within(stepSectionEl).getByText('Running trace and log checks')
     ).toBeVisible()
@@ -4294,10 +4300,14 @@ describe('EvalDetails component', () => {
     ]
     expect(toolSections).toHaveLength(3)
 
-    // #1 ok: revealed by default.
+    // #1 ok: revealed by default, with tool icon to the left of the name and plain #1 suffix.
     expect(toolSections[0]).toHaveAttribute('data-turn-tool-step', 't-turn-1a')
     expect(toolSections[0]).toHaveTextContent('bash')
-    expect(toolSections[0]).toHaveTextContent('· #1')
+    expect(toolSections[0]).toHaveTextContent('#1')
+    expect(toolSections[0]!.textContent).not.toContain('· #1')
+    expect(
+      toolSections[0]!.querySelector('[aria-label="tool step"] + .truncate')
+    ).toHaveTextContent('bash')
     expect(
       within(toolSections[0]!).getByRole('button', { name: /bash/ })
     ).toHaveAttribute('aria-expanded', 'true')
@@ -4305,18 +4315,23 @@ describe('EvalDetails component', () => {
       within(toolSections[0]!).getByText('checkout-7d9b Running')
     ).toBeVisible()
 
-    // #2 ok: collapsed by default with 1-line query description; clicking opens it.
+    // #2 ok: collapsed by default with compact ValueSyntax lead preview, and clicking opens it.
     expect(toolSections[1]).toHaveAttribute('data-turn-tool-step', 't-turn-1b')
     const card2Toggle = within(toolSections[1]!).getByRole('button', {
       name: /search_traces/,
     })
     expect(card2Toggle).toHaveAttribute('aria-expanded', 'false')
     expect(toolSections[1]).toHaveTextContent(
-      'service:checkout-api status:error'
+      '{query: "service:checkout-api status:error"}'
     )
     expect(
       toolSections[1]!.querySelector('.signal-row__description--single-line')
     ).not.toBeNull()
+    expect(
+      toolSections[1]!.querySelector(
+        '.signal-row__description--single-line .detail-code--key'
+      )
+    ).toHaveTextContent('query')
     expect(
       toolSections[1]!.querySelector('.signal-row__description .identifier')
     ).toBeNull()
@@ -4324,12 +4339,19 @@ describe('EvalDetails component', () => {
     expect(card2Toggle).toHaveAttribute('aria-expanded', 'true')
     expect(within(toolSections[1]!).getByText('span_id=abc123')).toBeVisible()
 
-    // #3 failed: revealed by default with error dot, "· Tool error", and trace link inside table.
+    // #3 failed: revealed by default with red tool icon + name, "#3", "(error)" (no extra dot), and trace link inside table.
     expect(toolSections[2]).toHaveAttribute('data-turn-tool-step', 't-turn-1c')
     expect(toolSections[2]).toHaveTextContent('kubectl_logs')
-    expect(toolSections[2]).toHaveTextContent('· #3')
-    expect(toolSections[2]).toHaveTextContent('· Tool error')
-    expect(toolSections[2]!.querySelector('.bg-error')).not.toBeNull()
+    expect(toolSections[2]).toHaveTextContent('#3')
+    expect(toolSections[2]).toHaveTextContent('(error)')
+    expect(toolSections[2]!.textContent).not.toContain('· #3')
+    expect(toolSections[2]!.textContent).not.toContain('· Tool error')
+    expect(toolSections[2]!.querySelector('.bg-error')).toBeNull()
+    expect(
+      toolSections[2]!.querySelector(
+        '[aria-label="tool step, failed"] + .truncate.text-error'
+      )
+    ).toHaveTextContent('kubectl_logs')
     expect(
       within(toolSections[2]!).getByRole('button', { name: /kubectl_logs/ })
     ).toHaveAttribute('aria-expanded', 'true')
@@ -4425,7 +4447,7 @@ describe('EvalDetails component', () => {
     )!
     expect(singleToolsHeading).toHaveTextContent('Tool call')
     expect(singleToolsSection.querySelector('.badge-count')).toBeNull()
-    expect(singleToolsSection.textContent).not.toContain('· #1')
+    expect(singleToolsSection.textContent).not.toContain('#1')
     expect(singleToolsSection.querySelector('.signal-card')).toBeNull()
     expect(
       within(singleToolsSection).getByRole('link', {
@@ -4458,6 +4480,70 @@ describe('EvalDetails component', () => {
       JSON.parse(serializeEvalSelectionJSON(soloTurnSel))
     ).not.toHaveProperty('toolSteps')
 
+    // Multi-repeat step heading formats cleanly as "Step N (Trial M)" or "Step N (Trial M, Run)".
+    const repeatTurnRun: EvalRunDetail = {
+      ...multiToolRun,
+      cases: [
+        {
+          ...baseCase,
+          results: [
+            {
+              ...baseRes,
+              id: 'res-a',
+              repeatIndex: 0,
+              steps: [
+                {
+                  ...baseModel,
+                  id: 'm-r1',
+                  ordinal: 0,
+                  output: { kind: 'string', value: 'Checking repeat' },
+                  payloadsLoaded: true,
+                },
+              ],
+            },
+            {
+              ...baseRes,
+              id: 'res-b',
+              repeatIndex: 1,
+              steps: [],
+            },
+          ],
+        },
+      ],
+    }
+    await view.rerender({
+      component: EvalDetails,
+      componentProps: {
+        selection: resolveEvalSelection(
+          repeatTurnRun,
+          'case:case-1:rep:res-a:step:m-r1'
+        )!,
+        showRunQualifier: true,
+        loading: false,
+      },
+    })
+    expect(region.querySelector('.detail-bubble__heading')).toHaveTextContent(
+      'Step 1 (Trial 1, gpt-5 + desktop-viewer)'
+    )
+
+    await view.rerender({
+      component: EvalDetails,
+      componentProps: {
+        selection: resolveEvalSelection(
+          repeatTurnRun,
+          'case:case-1:rep:res-a:step:m-r1'
+        )!,
+        showRunQualifier: false,
+        loading: false,
+      },
+    })
+    expect(region.querySelector('.detail-bubble__heading')).toHaveTextContent(
+      'Step 1 (Trial 1)'
+    )
+    expect(
+      region.querySelector('.detail-bubble__heading')?.textContent
+    ).not.toContain('·')
+
     view.unmount()
   })
 
@@ -4480,34 +4566,30 @@ describe('EvalDetails component', () => {
     const buttons = [
       ...track.querySelectorAll<HTMLButtonElement>('button.phase-capsule'),
     ]
-    expect(buttons).toHaveLength(4)
+    expect(buttons).toHaveLength(3)
     expect(buttons[0]).toHaveClass('phase-capsule--tool')
     expect(buttons[0]!.style.flex).toContain('3 1 8px')
-    expect(buttons[0]).toHaveAttribute(
-      'aria-label',
-      'Turns 1 to 3 · 3 tool turns'
-    )
+    expect(buttons[0]).toHaveAttribute('aria-label', 'Turns 1 to 3 · 3 turns')
 
     expect(buttons[1]).toHaveClass(
       'phase-capsule--error',
       'seg-pill--err',
       'seg-pill--err-muted'
     )
+    expect(buttons[1]!.style.flex).toContain('1 1 8px')
     expect(buttons[1]).toHaveAttribute('aria-label', 'Turn 4 · Failed turn')
 
     expect(buttons[2]).toHaveClass('phase-capsule--tool')
-    expect(buttons[2]!.style.flex).toContain('2 1 8px')
-
-    expect(buttons[3]).toHaveClass('phase-capsule--answer')
-    expect(buttons[3]).toHaveAttribute('aria-label', 'Turn 7 · Final response')
+    expect(buttons[2]!.style.flex).toContain('3 1 8px')
+    expect(buttons[2]).toHaveAttribute('aria-label', 'Turns 5 to 7 · 3 turns')
 
     buttons[0]!.focus()
     expect(buttons[0]).toHaveAttribute('tabindex', '0')
     await fireEvent.keyDown(buttons[0]!, { key: 'ArrowRight' })
     expect(document.activeElement).toBe(buttons[1])
     await fireEvent.keyDown(buttons[1]!, { key: 'End' })
-    expect(document.activeElement).toBe(buttons[3])
-    await fireEvent.keyDown(buttons[3]!, { key: 'Home' })
+    expect(document.activeElement).toBe(buttons[2])
+    await fireEvent.keyDown(buttons[2]!, { key: 'Home' })
     expect(document.activeElement).toBe(buttons[0])
 
     await fireEvent.click(buttons[1]!)
@@ -4519,6 +4601,147 @@ describe('EvalDetails component', () => {
         errorIndices: [3],
       })
     )
+
+    view.unmount()
+  })
+
+  it('renders CompareDetailRunPicker in Result with only solo run options and emits onSelectCompareRun without toggling disclosure', async () => {
+    const run = makeDetailRun()
+    const caseSel = resolveEvalSelection(run, 'case:case-1')!
+    const onSelectCompareRun = vi.fn()
+    const compareRuns = [
+      { id: run.id, label: 'gpt-5', color: '#68a5d5', isBase: true },
+      { id: 'run-2', label: 'claude-sonnet', color: '#caace5', isBase: false },
+    ]
+
+    const view = renderWithContexts(EvalDetails, {
+      selection: caseSel,
+      loading: false,
+      showRunQualifier: true,
+      compareRuns,
+      onSelectCompareRun,
+    })
+
+    const trigger = screen.getByRole('button', {
+      name: 'Selected model gpt-5',
+    })
+    expect(trigger).toBeVisible()
+    expect(trigger).toBeEnabled()
+    expect(trigger.closest('summary')).toBeNull()
+    expect(
+      view.container.querySelector('.detail-bubble__title-action')
+    ).toContainElement(trigger)
+    expect(
+      view.container.querySelector('summary.detail-bubble__heading')
+    ).toHaveAttribute('aria-disabled', 'true')
+    await fireEvent.click(trigger)
+    const menu = screen.getByRole('group', { name: 'Model detail options' })
+    expect(
+      within(menu).queryByRole('button', { name: 'Compare runs' })
+    ).toBeNull()
+    expect(
+      within(menu).getByRole('button', { name: 'gpt-5 · base' })
+    ).toHaveAttribute('aria-pressed', 'true')
+    await fireEvent.click(
+      within(menu).getByRole('button', { name: 'claude-sonnet' })
+    )
+    expect(onSelectCompareRun).toHaveBeenCalledWith('run-2')
+    view.unmount()
+  })
+
+  it('preserves rawStep inputPreview on hydration and chooses ValueSyntax vs plain text on Tool calls cards', () => {
+    const base = makeDetailRun()
+    const baseCase = base.cases[0]!
+    const baseRes = baseCase.results[0]!
+    const modelStep: EvalStep = {
+      ...baseRes.steps[0]!,
+      id: 'm-hy',
+      ordinal: 0,
+      output: { kind: 'string', value: 'Checking tools' },
+      payloadsLoaded: true,
+    }
+    const structuredTool: EvalStep = {
+      ...baseRes.steps[1]!,
+      id: 't-hy-struct',
+      turnStepID: 'm-hy',
+      ordinal: 1,
+      name: 'bash',
+      hasError: false,
+      errorMessage: null,
+      inputPreview: '{command: "otel-desktop-viewer stats"}',
+      input: null,
+      output: null,
+      payloadsLoaded: false,
+    }
+    const plainTool: EvalStep = {
+      ...baseRes.steps[1]!,
+      id: 't-hy-plain',
+      turnStepID: 'm-hy',
+      ordinal: 2,
+      name: 'shell',
+      hasError: false,
+      errorMessage: null,
+      input: { kind: 'string', value: 'grep error app.log' },
+      output: null,
+      payloadsLoaded: true,
+    }
+    const runWithMixedPreviews: EvalRunDetail = {
+      ...base,
+      cases: [
+        {
+          ...baseCase,
+          results: [
+            {
+              ...baseRes,
+              turnCount: 1,
+              turnMask: 'm',
+              steps: [modelStep, structuredTool, plainTool],
+            },
+          ],
+        },
+      ],
+    }
+
+    const hydrated = new Map<string, EvalStepDetail>([
+      [
+        `${base.id}:t-hy-struct`,
+        {
+          runID: base.id,
+          caseID: baseCase.id,
+          resultID: baseRes.id,
+          step: {
+            ...structuredTool,
+            inputPreview: undefined,
+            input: null,
+            output: { kind: 'string', value: 'ok' },
+            payloadsLoaded: true,
+          },
+        },
+      ],
+    ])
+
+    const view = renderWithContexts(EvalDetails, {
+      selection: resolveEvalSelection(
+        runWithMixedPreviews,
+        'case:case-1:step:m-hy'
+      )!,
+      hydratedStepPayloads: hydrated,
+      loading: false,
+    })
+
+    const toolsSection = screen
+      .getByRole('region', { name: 'Evaluation details' })
+      .querySelector<HTMLElement>('[data-detail-section="tools"]')!
+    const cards = [
+      ...toolsSection.querySelectorAll<HTMLElement>('[data-turn-tool-step]'),
+    ]
+    expect(cards).toHaveLength(2)
+    expect(
+      cards[0]!.querySelector('.value-syntax .detail-code--key')
+    ).toHaveTextContent('command')
+    expect(cards[0]).toHaveTextContent('{command: "otel-desktop-viewer stats"}')
+    expect(cards[1]!.querySelector('.value-syntax')).toBeNull()
+    expect(cards[1]).toHaveTextContent('grep error app.log')
 
     view.unmount()
   })

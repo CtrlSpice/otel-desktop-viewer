@@ -31,9 +31,9 @@ import {
 import {
   atomicTraceRef,
   collectVisibleEvalStepNodes,
-  computeStepsRulerAxis,
   formatEvalTurnRowLabel,
   isEvalStepFailed,
+  resolveTurnRowInputPreview,
   summarizeEvalTurnMetrics,
   type EvalTraceRef,
   type StepsAggregateSegment,
@@ -581,6 +581,7 @@ export type EvalCompareTreeRow = {
   readonly modelLabel: string | null
   readonly isBase: boolean
   readonly stepKind: string | null
+  readonly inputPreview?: string | null
   readonly dot: EvalSemanticDot
   readonly customDotColor?: string
   readonly localTags?: readonly string[]
@@ -617,7 +618,6 @@ export type EvalCompareSelectionResolution =
   | {
       readonly kind: 'compare'
       readonly row: EvalCompareRow
-      readonly repeatOrdinal?: number | null
     }
   | { readonly kind: 'detail'; readonly selection: EvalDetailSelection }
 
@@ -2106,12 +2106,11 @@ export function buildEvalCompareColumnCatalog(
     pickerLabel: 'Steps',
     group: 'run fields',
     numeric: true,
-    minWidth: 136,
-    defaultWidth: 176,
+    minWidth: 220,
+    defaultWidth: 260,
     count: stepsCount,
   }
 
-  const isMultiRunRange = model.runs.length > 2
   const otherRunFieldDefs: EvalCompareColumnDef[] = [
     {
       id: 'duration',
@@ -2121,8 +2120,8 @@ export function buildEvalCompareColumnCatalog(
       pickerLabel: 'Duration',
       group: 'run fields',
       numeric: true,
-      minWidth: isMultiRunRange ? 118 : 88,
-      defaultWidth: isMultiRunRange ? 126 : 96,
+      minWidth: 88,
+      defaultWidth: 96,
       count: durationCount,
     },
     {
@@ -2145,8 +2144,8 @@ export function buildEvalCompareColumnCatalog(
       pickerLabel: 'Tokens',
       group: 'run fields',
       numeric: true,
-      minWidth: isMultiRunRange ? 104 : 74,
-      defaultWidth: isMultiRunRange ? 112 : 82,
+      minWidth: 74,
+      defaultWidth: 84,
       count: tokensCount,
     },
     {
@@ -2157,17 +2156,17 @@ export function buildEvalCompareColumnCatalog(
       pickerLabel: 'Cost',
       group: 'run fields',
       numeric: true,
-      minWidth: isMultiRunRange ? 134 : 94,
-      defaultWidth: isMultiRunRange ? 142 : 102,
+      minWidth: 94,
+      defaultWidth: 104,
       count: costCount,
     },
   ]
 
   return [
     stepsDef,
-    ...otherRunFieldDefs,
     ...graderDefs,
     ...crossRunDefs,
+    ...otherRunFieldDefs,
     ...metaDefs,
   ]
 }
@@ -2212,31 +2211,6 @@ function compareMetricNullableNumber(
   return (l < r ? -1 : 1) * mult
 }
 
-function comparableEntryCostDiff(
-  baseEntry: EvalCompareCaseEntry | undefined,
-  targetEntry: EvalCompareCaseEntry | undefined,
-  baseRunCurrency: string | null,
-  targetRunCurrency: string | null,
-  currencyMode: EvalCurrencyMode
-): number | null {
-  if (currencyMode.kind === 'mixed') return null
-  if (!baseEntry || !targetEntry) return null
-  if (
-    !isFiniteEvalNumber(baseEntry.cost) ||
-    !isFiniteEvalNumber(targetEntry.cost)
-  ) {
-    return null
-  }
-  const bCurr =
-    (baseEntry.costCurrency ?? baseRunCurrency)?.trim().toUpperCase() || null
-  const tCurr =
-    (targetEntry.costCurrency ?? targetRunCurrency)?.trim().toUpperCase() ||
-    null
-  if (bCurr && tCurr && bCurr !== tCurr) return null
-  const diff = targetEntry.cost - baseEntry.cost
-  return Number.isFinite(diff) ? diff : null
-}
-
 function compareMetricNullableBigInt(
   left: bigint | null,
   right: bigint | null,
@@ -2249,46 +2223,55 @@ function compareMetricNullableBigInt(
   return (left < right ? -1 : 1) * mult
 }
 
-function maxPresentBigInt(
+function sumPresentBigInt(
   row: EvalCompareRow,
   runs: readonly EvalRunDetail[],
   pick: (entry: EvalCompareCaseEntry) => bigint | null
 ): bigint | null {
-  let max: bigint | null = null
+  let total = 0n
+  let any = false
   for (const run of runs) {
     const entry = row.entriesByRunID.get(run.id)
     if (!entry) continue
     const value = pick(entry)
-    if (value !== null && (max === null || value > max)) {
-      max = value
+    if (value !== null) {
+      total += value
+      any = true
     }
   }
-  return max
+  return any ? total : null
 }
 
-function maxPresentToolCount(
+function sumPresentToolCalls(
   row: EvalCompareRow,
   runs: readonly EvalRunDetail[]
-): number | null {
+): { readonly total: number; readonly hasError: boolean } | null {
   let anyTools = false
-  let max = 0
+  let total = 0
+  let hasError = false
   for (const run of runs) {
     const entry = row.entriesByRunID.get(run.id)
     if (!entry) continue
-    if (entry.toolCallCount > 0 || entry.hasToolError) anyTools = true
-    if (entry.toolCallCount > max) max = entry.toolCallCount
+    if (entry.toolCallCount > 0 || entry.hasToolError) {
+      anyTools = true
+    }
+    if (entry.hasToolError) {
+      hasError = true
+    }
+    total += entry.toolCallCount
   }
-  return anyTools ? max : null
+  return anyTools ? { total, hasError } : null
 }
 
-function maxComparableCost(
+function sumComparableCost(
   row: EvalCompareRow,
   runs: readonly EvalRunDetail[],
   currencyMode: EvalCurrencyMode
-): number | null {
+): { readonly total: number; readonly currency: string | null } | null {
   if (currencyMode.kind === 'mixed') return null
   let expectedCurrency: string | null = null
-  let max: number | null = null
+  let total = 0
+  let anyCost = false
   for (const run of runs) {
     const entry = row.entriesByRunID.get(run.id)
     if (!entry || !isFiniteEvalNumber(entry.cost)) continue
@@ -2298,9 +2281,16 @@ function maxComparableCost(
       if (expectedCurrency && expectedCurrency !== curr) return null
       expectedCurrency = curr
     }
-    if (max === null || entry.cost > max) max = entry.cost
+    total += entry.cost
+    anyCost = true
   }
-  return max
+  if (!anyCost || !Number.isFinite(total)) return null
+  return {
+    total,
+    currency:
+      expectedCurrency ??
+      (currencyMode.kind === 'single' ? currencyMode.currency : null),
+  }
 }
 
 export function sortEvalCompareTreeCases(
@@ -2309,9 +2299,6 @@ export function sortEvalCompareTreeCases(
   model: EvalCompareModel
 ): EvalCompareRow[] {
   const mult = sort.direction === 'desc' ? -1 : 1
-  const twoRuns = model.runs.length === 2
-  const baseID = model.baseRun.id
-  const lastID = model.runs[model.runs.length - 1]?.id ?? baseID
   const out = [...rows]
 
   out.sort((left, right) => {
@@ -2381,101 +2368,48 @@ export function sortEvalCompareTreeCases(
     }
 
     if (sort.key === 'steps') {
-      const rowMaxSteps = (r: EvalCompareRow): number | null => {
-        let max = 0
-        for (const run of model.runs) {
-          const entry = r.entriesByRunID.get(run.id)
-          if (entry && entry.stepCount > max) max = entry.stepCount
-        }
-        return max > 0 ? max : null
+      const rowTotalSteps = (r: EvalCompareRow): number | null => {
+        const total = compareRowTopLevelStepCount(r, model.runs)
+        return total > 0 ? total : null
       }
       const cmp = compareMetricNullableNumber(
-        rowMaxSteps(left),
-        rowMaxSteps(right),
+        rowTotalSteps(left),
+        rowTotalSteps(right),
         mult
       )
       return (cmp ?? 0) || left.ordinal - right.ordinal
     }
 
     if (sort.key === 'duration') {
-      const lMetric = twoRuns
-        ? (() => {
-            const lb = left.entriesByRunID.get(baseID)?.duration ?? null
-            const lc = left.entriesByRunID.get(lastID)?.duration ?? null
-            return lb !== null && lc !== null ? lc - lb : null
-          })()
-        : maxPresentBigInt(left, model.runs, e => e.duration)
-      const rMetric = twoRuns
-        ? (() => {
-            const rb = right.entriesByRunID.get(baseID)?.duration ?? null
-            const rc = right.entriesByRunID.get(lastID)?.duration ?? null
-            return rb !== null && rc !== null ? rc - rb : null
-          })()
-        : maxPresentBigInt(right, model.runs, e => e.duration)
-      const cmp = compareMetricNullableBigInt(lMetric, rMetric, mult)
+      const cmp = compareMetricNullableBigInt(
+        sumPresentBigInt(left, model.runs, e => e.duration),
+        sumPresentBigInt(right, model.runs, e => e.duration),
+        mult
+      )
       return (cmp ?? 0) || left.ordinal - right.ordinal
     }
 
     if (sort.key === 'tools') {
-      const lMetric = twoRuns
-        ? (() => {
-            const lb = left.entriesByRunID.get(baseID)
-            const lc = left.entriesByRunID.get(lastID)
-            return lb && lc ? lc.toolCallCount - lb.toolCallCount : null
-          })()
-        : maxPresentToolCount(left, model.runs)
-      const rMetric = twoRuns
-        ? (() => {
-            const rb = right.entriesByRunID.get(baseID)
-            const rc = right.entriesByRunID.get(lastID)
-            return rb && rc ? rc.toolCallCount - rb.toolCallCount : null
-          })()
-        : maxPresentToolCount(right, model.runs)
+      const lMetric = sumPresentToolCalls(left, model.runs)?.total ?? null
+      const rMetric = sumPresentToolCalls(right, model.runs)?.total ?? null
       const cmp = compareMetricNullableNumber(lMetric, rMetric, mult)
       return (cmp ?? 0) || left.ordinal - right.ordinal
     }
 
     if (sort.key === 'tokens') {
-      const lMetric = twoRuns
-        ? (() => {
-            const lb = left.entriesByRunID.get(baseID)?.totalTokens ?? null
-            const lc = left.entriesByRunID.get(lastID)?.totalTokens ?? null
-            return lb !== null && lc !== null ? lc - lb : null
-          })()
-        : maxPresentBigInt(left, model.runs, e => e.totalTokens)
-      const rMetric = twoRuns
-        ? (() => {
-            const rb = right.entriesByRunID.get(baseID)?.totalTokens ?? null
-            const rc = right.entriesByRunID.get(lastID)?.totalTokens ?? null
-            return rb !== null && rc !== null ? rc - rb : null
-          })()
-        : maxPresentBigInt(right, model.runs, e => e.totalTokens)
-      const cmp = compareMetricNullableBigInt(lMetric, rMetric, mult)
+      const cmp = compareMetricNullableBigInt(
+        sumPresentBigInt(left, model.runs, e => e.totalTokens),
+        sumPresentBigInt(right, model.runs, e => e.totalTokens),
+        mult
+      )
       return (cmp ?? 0) || left.ordinal - right.ordinal
     }
 
     if (sort.key === 'cost') {
-      const baseCurrency = model.baseRun.costCurrency
-      const lastCurrency =
-        model.runs[model.runs.length - 1]?.costCurrency ?? null
-      const lMetric = twoRuns
-        ? comparableEntryCostDiff(
-            left.entriesByRunID.get(baseID),
-            left.entriesByRunID.get(lastID),
-            baseCurrency,
-            lastCurrency,
-            model.currencyMode
-          )
-        : maxComparableCost(left, model.runs, model.currencyMode)
-      const rMetric = twoRuns
-        ? comparableEntryCostDiff(
-            right.entriesByRunID.get(baseID),
-            right.entriesByRunID.get(lastID),
-            baseCurrency,
-            lastCurrency,
-            model.currencyMode
-          )
-        : maxComparableCost(right, model.runs, model.currencyMode)
+      const lMetric =
+        sumComparableCost(left, model.runs, model.currencyMode)?.total ?? null
+      const rMetric =
+        sumComparableCost(right, model.runs, model.currencyMode)?.total ?? null
       const cmp = compareMetricNullableNumber(lMetric, rMetric, mult)
       return (cmp ?? 0) || left.ordinal - right.ordinal
     }
@@ -2589,6 +2523,7 @@ function buildCompareStepDraftRow(
     modelLabel: null,
     isBase: false,
     stepKind: rowLabel.iconKind,
+    inputPreview: resolveTurnRowInputPreview(step, turnSteps),
     dot: failed ? 'fail' : 'none',
     customDotColor: failed ? 'var(--color-error)' : runColor,
     hasError: failed,
@@ -2658,12 +2593,9 @@ export function buildEvalCompareTreeRows(
     const rowSteps = compareRowTopLevelStepCount(r, model.runs)
     if (rowSteps > maxTopLevelSteps) maxTopLevelSteps = rowSteps
   }
-  const rulerMax =
-    maxTopLevelSteps > 0 ? computeStepsRulerAxis(maxTopLevelSteps).rulerMax : 0
+  const rulerMax = maxTopLevelSteps
   const displayNames = evalRunDisplayNames(model.runs)
-  const twoRuns = model.runs.length === 2
   const baseRun = model.runs[0]
-  const candRun = twoRuns ? model.runs[1] : null
 
   for (const row of visibleCases) {
     const caseKey = compareCaseRowID(row.caseID)
@@ -2696,8 +2628,6 @@ export function buildEvalCompareTreeRows(
     }
 
     const baseEntry = baseRun ? row.entriesByRunID.get(baseRun.id) : undefined
-    const candEntry = candRun ? row.entriesByRunID.get(candRun.id) : undefined
-    const paired = twoRuns && baseEntry !== undefined && candEntry !== undefined
 
     const stepCounts = presentRuns.map(
       run => row.entriesByRunID.get(run.id)!.stepCount
@@ -2705,50 +2635,32 @@ export function buildEvalCompareTreeRows(
     let totalSteps = 0
     for (const sc of stepCounts) totalSteps += sc
 
-    const durBadge = paired
-      ? formatDurationDelta(baseEntry.duration, candEntry.duration)
-      : null
-    const toolsBadge =
-      paired &&
-      (baseEntry.toolCallCount > 0 ||
-        baseEntry.hasToolError ||
-        candEntry.toolCallCount > 0 ||
-        candEntry.hasToolError)
-        ? formatCountDelta(baseEntry.toolCallCount, candEntry.toolCallCount)
-        : null
-    const multiRunToolsText = !twoRuns
-      ? (() => {
-          const anyTools = presentRuns.some(run => {
-            const entry = row.entriesByRunID.get(run.id)!
-            return entry.toolCallCount > 0 || entry.hasToolError
-          })
-          if (!anyTools) return ''
-          let totalTools = 0
-          for (const run of presentRuns) {
-            totalTools += row.entriesByRunID.get(run.id)!.toolCallCount
-          }
-          return totalTools > 0 ? totalTools.toLocaleString() : ''
-        })()
-      : ''
-    const tokensBadge = paired
-      ? formatTokenDelta(baseEntry.totalTokens, candEntry.totalTokens)
-      : null
-    const costBadge = paired
-      ? formatCostDelta(
-          baseEntry.cost,
-          baseEntry.costCurrency ?? baseRun.costCurrency,
-          candEntry.cost,
-          candEntry.costCurrency ?? candRun?.costCurrency ?? null,
-          model.currencyMode
-        )
-      : null
+    const totalDuration = sumPresentBigInt(
+      row,
+      presentRuns,
+      entry => entry.duration
+    )
+    const totalTools = sumPresentToolCalls(row, presentRuns)
+    const totalTokens = sumPresentBigInt(
+      row,
+      presentRuns,
+      entry => entry.totalTokens
+    )
+    const totalCost = sumComparableCost(row, presentRuns, model.currencyMode)
+    const totalTokensText =
+      totalTokens !== null ? formatEvalTokens(totalTokens) : ''
+    const totalCostText =
+      totalCost !== null
+        ? formatEvalCost(
+            totalCost.total,
+            totalCost.currency,
+            model.currencyMode
+          )
+        : ''
 
     const caseDot = caseTreeNodeDot(row, model)
     const caseStepsHasError = presentRuns.some(run =>
       entryHasStepError(row.entriesByRunID.get(run.id)!)
-    )
-    const caseToolsHasError = presentRuns.some(
-      run => row.entriesByRunID.get(run.id)!.hasToolError
     )
     const caseStepSegments: StepsAggregateSegment[] = []
     if (totalSteps > 0) {
@@ -2783,6 +2695,7 @@ export function buildEvalCompareTreeRows(
       modelLabel: null,
       isBase: false,
       stepKind: null,
+      inputPreview: null,
       dot: caseDot,
       customDotColor:
         caseDot === 'fail'
@@ -2816,23 +2729,27 @@ export function buildEvalCompareTreeRows(
             }
           : null,
       traceRef: null,
-      durationCell: durBadge
-        ? { text: durBadge.text, hasError: false, subtle: false }
-        : EMPTY_TEXT_CELL,
-      toolsCell: toolsBadge
-        ? { text: toolsBadge.text, hasError: caseToolsHasError, subtle: false }
-        : multiRunToolsText
+      durationCell:
+        totalDuration !== null
           ? {
-              text: multiRunToolsText,
-              hasError: caseToolsHasError,
-              subtle: true,
+              text: formatEvalCompactDuration(totalDuration),
+              hasError: false,
+              subtle: false,
             }
           : EMPTY_TEXT_CELL,
-      tokensCell: tokensBadge
-        ? { text: tokensBadge.text, hasError: false, subtle: false }
+      toolsCell:
+        totalTools !== null
+          ? {
+              text: totalTools.total.toLocaleString(),
+              hasError: totalTools.hasError,
+              subtle: false,
+            }
+          : EMPTY_TEXT_CELL,
+      tokensCell: totalTokensText
+        ? { text: totalTokensText, hasError: false, subtle: false }
         : EMPTY_TEXT_CELL,
-      costCell: costBadge
-        ? { text: costBadge.text, hasError: false, subtle: false }
+      costCell: totalCostText
+        ? { text: totalCostText, hasError: false, subtle: false }
         : EMPTY_TEXT_CELL,
       passPowKCell:
         row.passPowK !== null && row.evaluatedRuns > 0
@@ -2960,6 +2877,7 @@ export function buildEvalCompareTreeRows(
         modelLabel: evalRunModelQualifier(run),
         isBase: run.id === model.baseRun.id,
         stepKind: null,
+        inputPreview: null,
         dot: runFailed ? 'fail' : 'none',
         customDotColor: runColor,
         hasError: runFailed,
@@ -3126,6 +3044,7 @@ export function buildEvalCompareTreeRows(
             modelLabel: null,
             isBase: false,
             stepKind: null,
+            inputPreview: null,
             dot: repDot,
             customDotColor: undefined,
             hasError: repFailed,
@@ -3725,13 +3644,6 @@ export function resolveCompareSelection(
   if (!result) return null
 
   if (parsed.kind === 'repeat') {
-    if (row) {
-      return {
-        kind: 'compare',
-        row,
-        repeatOrdinal: (result.repeatIndex ?? resultIdx) + 1,
-      }
-    }
     return {
       kind: 'detail',
       selection: {

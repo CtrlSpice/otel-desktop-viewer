@@ -37,13 +37,17 @@ import {
   buildPhaseCapsules,
   computeStepsRulerAxis,
   findClosestVisibleStepID,
+  formatAttributeValueBodyPreview,
   formatEvalTurnRowLabel,
   formatStepRangeCell,
   resolveAncestorTurnIDs,
   resolveEvalStepTree,
+  resolveToolStepInputPreview,
   resolveTurnGroupForStep,
+  resolveTurnRowInputPreview,
   stepIconLabel,
   summarizeEvalTurnMetrics,
+  toolStepPreviewDescription,
 } from './eval-steps'
 import {
   EMPTY_GRADER_CELL,
@@ -900,12 +904,12 @@ describe('eval-tree unified outline tree calculations', () => {
     const catalog = buildEvalColumnCatalog(runDetail, mode)
     expect(catalog.map(c => c.id)).toEqual([
       'steps',
+      'grader:reward',
+      'passPowK',
       'duration',
       'tools',
       'tokens',
       'cost',
-      'grader:reward',
-      'passPowK',
       'meta:service',
       'meta:severity',
     ])
@@ -919,8 +923,8 @@ describe('eval-tree unified outline tree calculations', () => {
     })
     expect(catalog.find(c => c.id === 'steps')).toMatchObject({
       numeric: true,
-      minWidth: 136,
-      defaultWidth: 176,
+      minWidth: 220,
+      defaultWidth: 260,
     })
 
     // k=1 runs without repeats omit Pass^k cleanly from the catalog.
@@ -1348,8 +1352,8 @@ describe('eval-tree unified outline tree calculations', () => {
     expect(mrRows[0]?.stepsBar).toMatchObject({
       stepCount: 251,
       totalSteps: 251,
-      maxSteps: 300,
-      rulerMax: 300,
+      maxSteps: 251,
+      rulerMax: 251,
       hasError: true,
     })
     expect(mrRows[0]?.stepsBar?.segments).toEqual([
@@ -1369,11 +1373,11 @@ describe('eval-tree unified outline tree calculations', () => {
       },
     ])
     expect(mrRows[1]?.stepsBar?.stepCount).toBe(61)
-    expect(mrRows[1]?.stepsBar?.maxSteps).toBe(300)
-    expect(mrRows[1]?.stepsBar?.rulerMax).toBe(300)
+    expect(mrRows[1]?.stepsBar?.maxSteps).toBe(251)
+    expect(mrRows[1]?.stepsBar?.rulerMax).toBe(251)
     expect(mrRows[2]?.stepsBar?.stepCount).toBe(190)
-    expect(mrRows[2]?.stepsBar?.maxSteps).toBe(300)
-    expect(mrRows[2]?.stepsBar?.rulerMax).toBe(300)
+    expect(mrRows[2]?.stepsBar?.maxSteps).toBe(251)
+    expect(mrRows[2]?.stepsBar?.rulerMax).toBe(251)
 
     expect(formatStepRangeCell([61, 190])).toBe('61 - 190')
     expect(formatStepRangeCell([45, 45])).toBe('45')
@@ -2947,7 +2951,7 @@ describe('eval-tree safety, disambiguation, and colon-encoded keys', () => {
         endIndex: 5,
         turnCount: 5,
         hasError: false,
-        tooltip: 'Turns 1 to 5 · 5 tool turns',
+        tooltip: 'Turns 1 to 5 · 5 turns',
       }),
       expect.objectContaining({
         slotIndex: 1,
@@ -2963,19 +2967,10 @@ describe('eval-tree safety, disambiguation, and colon-encoded keys', () => {
         slotIndex: 2,
         kind: 'tool',
         startIndex: 6,
-        endIndex: 14,
-        turnCount: 8,
-        hasError: false,
-        tooltip: 'Turns 7 to 14 · 8 tool turns',
-      }),
-      expect.objectContaining({
-        slotIndex: 3,
-        kind: 'answer',
-        startIndex: 14,
         endIndex: 15,
-        turnCount: 1,
+        turnCount: 9,
         hasError: false,
-        tooltip: 'Turn 15 · Final response',
+        tooltip: 'Turns 7 to 15 · 9 turns',
       }),
     ])
     for (const c of maskCapsules) {
@@ -3044,9 +3039,9 @@ describe('eval-tree safety, disambiguation, and colon-encoded keys', () => {
     expect(errCapsules[0]?.tooltip).toBe('Turn 4 · Failed bash (invalid)')
     expect(errCapsules[1]?.dimError).toBe(false)
     expect(errCapsules[1]?.tooltip).toBe('Turn 7 · Failed bash (timeout)')
-    expect(denseHydratedCapsules.at(-1)?.kind).toBe('answer')
+    expect(denseHydratedCapsules.at(-1)?.kind).toBe('tool')
     expect(denseHydratedCapsules.at(-1)?.tooltip).toBe(
-      'Turn 9 · Final response'
+      'Turns 8 to 9 · 2 turns (1 grep)'
     )
 
     // Rolled-up single-run tree uses turn counts and emits 1 leaf row per model+tool turn.
@@ -3127,49 +3122,290 @@ describe('eval-tree safety, disambiguation, and colon-encoded keys', () => {
     expect(subTurnRow.tree.childrenCount).toBe(0)
 
     expect(computeStepsRulerAxis(0)).toEqual({
-      rulerMax: 0,
-      interval: 1,
+      layoutDurationNs: 0n,
+      unit: '',
+      intervalNs: 1n,
       ticks: [],
     })
     expect(computeStepsRulerAxis(1)).toEqual({
-      rulerMax: 1,
-      interval: 1,
+      layoutDurationNs: 1n,
+      unit: '',
+      intervalNs: 1n,
       ticks: [
         { value: 0, offsetPercent: 0, label: '0' },
         { value: 1, offsetPercent: 100, label: '1' },
       ],
     })
-    expect(computeStepsRulerAxis(15)).toEqual({
-      rulerMax: 15,
-      interval: 5,
+    expect(computeStepsRulerAxis(10, 2)).toEqual({
+      layoutDurationNs: 10n,
+      unit: '',
+      intervalNs: 5n,
       ticks: [
         { value: 0, offsetPercent: 0, label: '0' },
-        { value: 5, offsetPercent: (5 / 15) * 100, label: '5' },
-        { value: 10, offsetPercent: (10 / 15) * 100, label: '10' },
-        { value: 15, offsetPercent: 100, label: '15' },
+        { value: 5, offsetPercent: 50, label: '5' },
+        { value: 10, offsetPercent: 100, label: '10' },
       ],
     })
-    expect(computeStepsRulerAxis(92)).toEqual({
-      rulerMax: 100,
-      interval: 25,
+    expect(computeStepsRulerAxis(243, 2)).toEqual({
+      layoutDurationNs: 243n,
+      unit: '',
+      intervalNs: 100n,
       ticks: [
         { value: 0, offsetPercent: 0, label: '0' },
-        { value: 25, offsetPercent: 25, label: '25' },
-        { value: 50, offsetPercent: 50, label: '50' },
-        { value: 75, offsetPercent: 75, label: '75' },
-        { value: 100, offsetPercent: 100, label: '100' },
+        { value: 100, offsetPercent: 41.15, label: '100' },
+        { value: 200, offsetPercent: 82.3, label: '200' },
       ],
     })
-    expect(computeStepsRulerAxis(900)).toEqual({
-      rulerMax: 1000,
-      interval: 250,
+    expect(computeStepsRulerAxis(243, 4)).toEqual({
+      layoutDurationNs: 243n,
+      unit: '',
+      intervalNs: 50n,
       ticks: [
         { value: 0, offsetPercent: 0, label: '0' },
-        { value: 250, offsetPercent: 25, label: '250' },
+        { value: 50, offsetPercent: 20.57, label: '50' },
+        { value: 100, offsetPercent: 41.15, label: '100' },
+        { value: 150, offsetPercent: 61.72, label: '150' },
+        { value: 200, offsetPercent: 82.3, label: '200' },
+      ],
+    })
+    expect(computeStepsRulerAxis(1000, 2)).toEqual({
+      layoutDurationNs: 1000n,
+      unit: '',
+      intervalNs: 500n,
+      ticks: [
+        { value: 0, offsetPercent: 0, label: '0' },
         { value: 500, offsetPercent: 50, label: '500' },
-        { value: 750, offsetPercent: 75, label: '750' },
         { value: 1000, offsetPercent: 100, label: '1,000' },
       ],
     })
+  })
+
+  it('sorts cases by total displayed case steps and applies hydrated trial error fallback', () => {
+    const stepCases: EvalCase[] = [
+      makeCase({
+        id: 'c-single-high-max',
+        name: 'Single 6',
+        results: [
+          makeResult({
+            id: 'r-s6',
+            caseID: 'c-single-high-max',
+            turnCount: 6,
+            stepCount: 6,
+          }),
+        ],
+      }),
+      makeCase({
+        id: 'c-multi-higher-total',
+        name: 'Multi 4+4',
+        results: [
+          makeResult({
+            id: 'r-m1',
+            caseID: 'c-multi-higher-total',
+            repeatIndex: 0,
+            turnCount: 4,
+            stepCount: 4,
+          }),
+          makeResult({
+            id: 'r-m2',
+            caseID: 'c-multi-higher-total',
+            repeatIndex: 1,
+            turnCount: 4,
+            stepCount: 4,
+          }),
+        ],
+      }),
+      makeCase({
+        id: 'c-zero',
+        name: 'Zero',
+        results: [makeResult({ id: 'r-z', caseID: 'c-zero', stepCount: 0 })],
+      }),
+    ]
+
+    expect(
+      sortEvalCases(stepCases, { key: 'steps', direction: 'asc' }, null).map(
+        c => c.id
+      )
+    ).toEqual(['c-single-high-max', 'c-multi-higher-total', 'c-zero'])
+    expect(
+      sortEvalCases(stepCases, { key: 'steps', direction: 'desc' }, null).map(
+        c => c.id
+      )
+    ).toEqual(['c-multi-higher-total', 'c-single-high-max', 'c-zero'])
+
+    const healthySteps = [
+      makeStep({ id: 'st-1', kind: 'model', name: 'claude-sonnet' }),
+      makeStep({
+        id: 'st-1t',
+        turnStepID: 'st-1',
+        kind: 'tool',
+        name: 'bash',
+      }),
+      makeStep({ id: 'st-2', kind: 'model', name: 'claude-sonnet' }),
+    ]
+    const hydratedTrialErrCapsules = buildPhaseCapsules({
+      steps: healthySteps,
+      hasErrorFallback: true,
+    })
+    expect(hydratedTrialErrCapsules).toEqual([
+      expect.objectContaining({
+        kind: 'tool',
+        startIndex: 0,
+        endIndex: 1,
+        hasError: false,
+      }),
+      expect.objectContaining({
+        kind: 'error',
+        startIndex: 1,
+        endIndex: 2,
+        errorIndices: [1],
+        hasError: true,
+        dimError: false,
+        tooltip: 'Turn 2 · Failed turn',
+      }),
+    ])
+
+    const dimmedHydratedCapsules = buildPhaseCapsules({
+      steps: healthySteps,
+      hasErrorFallback: true,
+      matchedStepIDs: new Set(['unrelated-step']),
+    })
+    expect(dimmedHydratedCapsules[1]).toMatchObject({
+      kind: 'error',
+      hasError: true,
+      dimError: true,
+    })
+  })
+
+  it('formats bounded tool input previews across body types and propagates them to unified turn rows', () => {
+    expect(formatAttributeValueBodyPreview(null)).toBeNull()
+    expect(
+      formatAttributeValueBodyPreview({
+        kind: 'string',
+        value: `line1\n  ${'x'.repeat(305)}`,
+      })
+    ).toBe(`line1 ${'x'.repeat(293)}…`)
+
+    const longKey = 'k'.repeat(40)
+    const longNested = 'y'.repeat(55)
+    expect(
+      formatAttributeValueBodyPreview({
+        kind: 'map',
+        value: [
+          { key: 'command', value: { kind: 'string', value: 'ls\n-la' } },
+          { key: 'count', value: { kind: 'int64', value: 4n } },
+          { key: longKey, value: { kind: 'string', value: longNested } },
+          { key: 'extra', value: { kind: 'bool', value: true } },
+        ],
+      })
+    ).toBe(
+      `{command: "ls -la", count: 4, ${'k'.repeat(32)}…: "${'y'.repeat(48)}…", … (+1 fields)}`
+    )
+
+    expect(
+      formatAttributeValueBodyPreview({
+        kind: 'array',
+        value: [
+          {
+            kind: 'map',
+            value: [{ key: 'a', value: { kind: 'bool', value: true } }],
+          },
+          { kind: 'array', value: [{ kind: 'empty', value: null }] },
+          { kind: 'bytes', value: 'YWJj' },
+          { kind: 'double', value: -0 },
+        ],
+      })
+    ).toBe(
+      '[object (1 fields), array (1 items), bytes (base64): YWJj, … (+1 items)]'
+    )
+
+    const toolWithServerPreview = makeStep({
+      id: 't-preview',
+      kind: 'tool',
+      name: 'bash',
+      inputPreview: '{command: "otel-desktop-viewer stats"}',
+      input: null,
+    })
+    expect(resolveToolStepInputPreview(toolWithServerPreview)).toBe(
+      '{command: "otel-desktop-viewer stats"}'
+    )
+    expect(toolStepPreviewDescription(toolWithServerPreview)).toBe(
+      '{command: "otel-desktop-viewer stats"}'
+    )
+
+    const toolWithErrorFallback = makeStep({
+      id: 't-fallback',
+      kind: 'tool',
+      name: 'bash',
+      inputPreview: 'empty',
+      input: { kind: 'empty', value: null },
+      errorMessage: 'exit status 2',
+      hasError: true,
+    })
+    expect(resolveToolStepInputPreview(toolWithErrorFallback)).toBeUndefined()
+    expect(toolStepPreviewDescription(toolWithErrorFallback)).toBe(
+      'exit status 2'
+    )
+
+    const turnModel = makeStep({
+      id: 'm-1',
+      kind: 'model',
+      name: 'gpt-5',
+      input: { kind: 'string', value: 'full prompt should not show' },
+    })
+    const turnTool = makeStep({
+      id: 't-1',
+      turnStepID: 'm-1',
+      parentStepID: 'm-1',
+      kind: 'tool',
+      name: 'bash',
+      inputPreview: '{command: "pwd"}',
+      input: null,
+    })
+    const soloModel = makeStep({
+      id: 'm-2',
+      kind: 'model',
+      name: 'gpt-5',
+      input: { kind: 'string', value: 'summarize findings' },
+    })
+
+    expect(resolveTurnRowInputPreview(turnModel, [turnTool])).toBe(
+      '{command: "pwd"}'
+    )
+    expect(resolveTurnRowInputPreview(soloModel, [])).toBeNull()
+    expect(resolveTurnRowInputPreview(toolWithServerPreview, [])).toBe(
+      '{command: "otel-desktop-viewer stats"}'
+    )
+
+    const run: EvalRunDetail = {
+      ...makeSummary({
+        caseCount: 1,
+        resultCount: 1,
+        passedCount: 1,
+        failedCount: 0,
+      }),
+      traceId: null,
+      spanId: null,
+      config: null,
+      metadata: null,
+      graders: ['reward'],
+      comparableRunIDs: [],
+      cases: [
+        makeCase({
+          id: 'c-1',
+          results: [
+            makeResult({
+              id: 'r-1',
+              steps: [turnModel, turnTool, soloModel],
+            }),
+          ],
+        }),
+      ],
+    }
+    const rows = buildEvalTreeRows(run, run.cases, new Set())
+    expect(rows[0]!.inputPreview).toBeNull()
+    expect(rows[1]!.id).toBe('case:c-1:step:m-1')
+    expect(rows[1]!.inputPreview).toBe('{command: "pwd"}')
+    expect(rows[2]!.id).toBe('case:c-1:step:m-2')
+    expect(rows[2]!.inputPreview).toBeNull()
   })
 })

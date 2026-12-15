@@ -937,6 +937,18 @@ describe('arrow-evals decoders', () => {
           steps: [
             {
               runID: 'run-1',
+              id: 'step-1',
+              resultID: 'res-1',
+              caseID: 'case-1',
+              ordinal: 1,
+              kind: 'model',
+              name: 'gpt-5',
+              hasError: false,
+              inputPreview: null,
+              toolCallCount: 0,
+            },
+            {
+              runID: 'run-1',
               id: 'step-2',
               resultID: 'res-1',
               caseID: 'case-1',
@@ -946,6 +958,7 @@ describe('arrow-evals decoders', () => {
               hasError: true,
               errorMessage: 'timeout after 5000ms',
               errorPatternKey: 'timeout after <n>ms',
+              inputPreview: '{query: "rate(http_requests_total[5m])"}',
               toolCallCount: 1,
             },
           ],
@@ -953,9 +966,15 @@ describe('arrow-evals decoders', () => {
       )
     )
     expect(
-      caseDetail.casesByRunID.get('run-1')!.results[0]!.steps[0]!
+      caseDetail.casesByRunID.get('run-1')!.results[0]!.steps[0]!.inputPreview
+    ).toBeNull()
+    expect(
+      caseDetail.casesByRunID.get('run-1')!.results[0]!.steps[1]!
         .errorPatternKey
     ).toBe('timeout after <n>ms')
+    expect(
+      caseDetail.casesByRunID.get('run-1')!.results[0]!.steps[1]!.inputPreview
+    ).toBe('{query: "rate(http_requests_total[5m])"}')
   })
 
   it('decodes local annotations, compareKey, and stored/local facets across summaries, run view, and case detail', () => {

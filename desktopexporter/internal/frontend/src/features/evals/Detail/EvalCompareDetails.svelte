@@ -1,14 +1,19 @@
 <script lang="ts">
   import { untrack } from 'svelte'
   import { HugeiconsIcon } from '@hugeicons/svelte'
-  import { PaintBucketIcon } from '@hugeicons/core-free-icons'
+  import { ArrowDown01Icon, PaintBucketIcon } from '@hugeicons/core-free-icons'
   import PaneHeader from '@/components/shared/Layout/PaneHeader.svelte'
   import DetailStack from '@/components/shared/Detail/DetailStack.svelte'
   import DetailBubble from '@/components/shared/Detail/DetailBubble.svelte'
   import ValueCopyButton from '@/components/shared/ValueCopyButton.svelte'
   import DetailProperty from '@/components/shared/Detail/DetailProperty.svelte'
   import AttributeValueView from '@/components/shared/Detail/AttributeValue.svelte'
+  import FilterOption from '@/components/shared/Toolbar/FilterOption.svelte'
   import GraphColorPicker from '@/components/shared/Visuals/GraphColorPicker.svelte'
+  import {
+    createPopoverID,
+    setupAnchorPopover,
+  } from '@/components/shared/utils/anchor-popover'
   import {
     attributeValueCopy,
     structuredValueText,
@@ -71,8 +76,13 @@
     type StructuredLineDiffResult,
   } from './eval-diff'
   import { floatingTooltip } from '../floating-tooltip'
+  import CompareDetailRunPicker, {
+    type CompareDetailRunOption,
+  } from './CompareDetailRunPicker.svelte'
 
   type CompareDetailState = {
+    readonly fullModel: EvalCompareModel
+    readonly fullRow: EvalCompareRow
     readonly model: EvalCompareModel
     readonly row: EvalCompareRow
     readonly repeatOrdinal: number | null
@@ -87,6 +97,7 @@
   type Props = {
     model: EvalCompareModel | null
     row: EvalCompareRow | null
+    compareRuns?: readonly CompareDetailRunOption[]
     activeTargetRunID?: string | null
     selectedRepeatOrdinal?: number | null
     showRunBackdrops?: boolean
@@ -98,11 +109,13 @@
     annotations?: EvalAnnotationHandlers
     onRetry?: () => void
     onSelectComparedRun?: (target: CompareCardSelectionTarget) => void
+    onSelectTargetRun?: (targetRunID: string) => void
   }
 
   let {
     model,
     row,
+    compareRuns,
     activeTargetRunID = null,
     selectedRepeatOrdinal = null,
     showRunBackdrops = $bindable(true),
@@ -114,6 +127,7 @@
     annotations,
     onRetry,
     onSelectComparedRun,
+    onSelectTargetRun,
   }: Props = $props()
 
   function resolveAnnotationStatus(
@@ -144,7 +158,13 @@
     if (!nextModel || !nextRow) return null
     const repeatOrdinal = nextRepeatOrdinal ?? null
     if (nextModel.runs.length <= 2) {
-      return { model: nextModel, row: nextRow, repeatOrdinal }
+      return {
+        fullModel: nextModel,
+        fullRow: nextRow,
+        model: nextModel,
+        row: nextRow,
+        repeatOrdinal,
+      }
     }
     const targetID =
       nextTargetRunID &&
@@ -158,7 +178,13 @@
           candidate.caseID === nextRow.caseID ||
           candidate.compareKey === nextRow.compareKey
       ) ?? nextRow
-    return { model: scopedModel, row: scopedRow, repeatOrdinal }
+    return {
+      fullModel: nextModel,
+      fullRow: nextRow,
+      model: scopedModel,
+      row: scopedRow,
+      repeatOrdinal,
+    }
   }
 
   // Retain the last valid compared case across refreshes so displayed cards
@@ -208,11 +234,92 @@
     }
   })
 
-  function hasMultiTrialCompareRun(state: CompareDetailState): boolean {
-    return state.model.runs.some(
-      run =>
-        (state.row.entriesByRunID.get(run.id)?.evalCase.results.length ?? 0) > 1
-    )
+  const trialPopoverID = createPopoverID('eval-compare-trial-picker')
+  let trialTrigger = $state<HTMLButtonElement>()
+  let trialPopover = $state<HTMLDivElement>()
+  let trialOpen = $state(false)
+  let manualTrialOrdinal = $state<number | null>(null)
+  let lastTrialScopeKey = $state<string | null>(null)
+
+  const trialScopeKey = $derived(
+    displayedState
+      ? `${displayedState.row.caseID}\0${displayedState.row.compareKey}`
+      : null
+  )
+
+  $effect.pre(() => {
+    if (trialScopeKey !== lastTrialScopeKey) {
+      lastTrialScopeKey = trialScopeKey
+      manualTrialOrdinal = null
+    }
+  })
+
+  const availableTrialOrdinals = $derived.by((): readonly number[] => {
+    const current = displayedState
+    if (!current) return []
+    const ordinals = new Set<number>()
+    for (const run of current.model.runs) {
+      const entry = current.row.entriesByRunID.get(run.id)
+      if (!entry || entry.evalCase.results.length <= 1) continue
+      for (let idx = 0; idx < entry.evalCase.results.length; idx++) {
+        const res = entry.evalCase.results[idx]!
+        ordinals.add((res.repeatIndex ?? idx) + 1)
+      }
+    }
+    return [...ordinals].sort((a, b) => a - b)
+  })
+
+  const isMultiTrialPair = $derived(availableTrialOrdinals.length > 0)
+
+  const activeTrialOrdinal = $derived.by((): number | null => {
+    if (!isMultiTrialPair) return null
+    if (
+      manualTrialOrdinal !== null &&
+      availableTrialOrdinals.includes(manualTrialOrdinal)
+    ) {
+      return manualTrialOrdinal
+    }
+    const propOrdinal = displayedState?.repeatOrdinal ?? null
+    if (propOrdinal !== null && availableTrialOrdinals.includes(propOrdinal)) {
+      return propOrdinal
+    }
+    return availableTrialOrdinals[0] ?? null
+  })
+
+  $effect(() => {
+    if (!isMultiTrialPair || !trialTrigger || !trialPopover) {
+      trialOpen = false
+      return
+    }
+    const currentPopover = trialPopover
+    const cleanupAnchor = setupAnchorPopover({
+      trigger: trialTrigger,
+      popover: currentPopover,
+      anchor: 'inward',
+      onOpenChange: value => {
+        trialOpen = value
+        if (value) {
+          currentPopover
+            .querySelector<HTMLButtonElement>(
+              '[aria-pressed="true"], [aria-checked="true"]'
+            )
+            ?.focus({ preventScroll: true })
+        }
+      },
+    })
+    return () => {
+      cleanupAnchor()
+    }
+  })
+
+  function closeTrialPicker() {
+    trialPopover?.hidePopover()
+    trialTrigger?.focus({ preventScroll: true })
+  }
+
+  function toggleTrialMenu(event: MouseEvent) {
+    event.preventDefault()
+    trialPopover?.togglePopover()
   }
 
   function cardSelectAction(
@@ -248,11 +355,13 @@
   }
 
   function resolveCompareGraderDisplay(
-    state: CompareDetailState,
+    targetModel: EvalCompareModel,
+    targetRow: EvalCompareRow,
+    repeatOrdinal: number | null,
     runID: string,
     graderName: string
   ): CompareGraderDisplay {
-    const entry = state.row.entriesByRunID.get(runID)
+    const entry = targetRow.entriesByRunID.get(runID)
     if (!entry) {
       return {
         cell: undefined,
@@ -262,7 +371,7 @@
         emptyLabel: 'Not in run',
       }
     }
-    if (state.repeatOrdinal === null) {
+    if (repeatOrdinal === null) {
       return {
         cell: entry.graderCells.get(graderName),
         explanation:
@@ -274,7 +383,7 @@
         emptyLabel: 'No grade',
       }
     }
-    const res = resolveEntryRepeatResult(entry, state.repeatOrdinal)
+    const res = resolveEntryRepeatResult(entry, repeatOrdinal)
     if (!res) {
       return {
         cell: undefined,
@@ -284,10 +393,10 @@
         emptyLabel: 'No grade',
       }
     }
-    const isBase = runID === state.model.baseRun.id
-    const isPrimary = graderName === state.model.primaryGraderName
+    const isBase = runID === targetModel.baseRun.id
+    const isPrimary = graderName === targetModel.primaryGraderName
     const hasPassRule =
-      state.model.passRuleByRunID.get(runID)?.get(graderName) ?? false
+      targetModel.passRuleByRunID.get(runID)?.get(graderName) ?? false
     const cell = computeResultGraderCellWithDot(
       res,
       graderName,
@@ -297,12 +406,12 @@
     const grade = res.grades.find(g => g.name === graderName)
     let delta: EvalDeltaBadge | null = null
     if (!isBase) {
-      const baseEntry = state.row.entriesByRunID.get(state.model.baseRun.id)
-      const baseRes = resolveEntryRepeatResult(baseEntry, state.repeatOrdinal)
+      const baseEntry = targetRow.entriesByRunID.get(targetModel.baseRun.id)
+      const baseRes = resolveEntryRepeatResult(baseEntry, repeatOrdinal)
       if (baseRes) {
         const baseHasPassRule =
-          state.model.passRuleByRunID
-            .get(state.model.baseRun.id)
+          targetModel.passRuleByRunID
+            .get(targetModel.baseRun.id)
             ?.get(graderName) ?? false
         const baseCell = computeResultGraderCellWithDot(
           baseRes,
@@ -327,7 +436,7 @@
 
   function colorForRun(runID: string): string {
     const runModel =
-      displayedState?.model.runs.find(r => r.id === runID)?.model ?? null
+      displayedState?.fullModel.runs.find(r => r.id === runID)?.model ?? null
     return (
       runColors.get(runID) ??
       defaultEvalRunColor(runID, themeSignal.value, runModel)
@@ -336,12 +445,12 @@
 
   let runDisplayNames = $derived.by(() => {
     if (!displayedState) return new Map<string, string>()
-    const localNames = evalRunDisplayNames(displayedState.model.runs)
+    const localNames = evalRunDisplayNames(displayedState.fullModel.runs)
     if (!providedRunDisplayNames || providedRunDisplayNames.size === 0) {
       return localNames
     }
     const merged = new Map(localNames)
-    for (const run of displayedState.model.runs) {
+    for (const run of displayedState.fullModel.runs) {
       const provided = providedRunDisplayNames.get(run.id)
       if (provided) merged.set(run.id, provided)
     }
@@ -357,7 +466,7 @@
   }
 
   function colorTargetForRun(runID: string, fallbackDisplayName: string) {
-    const run = displayedState?.model.runs.find(
+    const run = displayedState?.fullModel.runs.find(
       candidate => candidate.id === runID
     )
     return resolveEvalColorTarget({
@@ -370,10 +479,8 @@
 
   let erroredRuns = $derived.by(() => {
     const current = displayedState
+    const trialOrdinal = activeTrialOrdinal
     if (!current) return []
-    if (current.repeatOrdinal === null && hasMultiTrialCompareRun(current)) {
-      return []
-    }
     const out: {
       readonly runID: string
       readonly name: string
@@ -385,8 +492,8 @@
       const entry = current.row.entriesByRunID.get(run.id)
       if (!entry) continue
       let messages: readonly string[]
-      if (current.repeatOrdinal !== null) {
-        const scopedRes = resolveEntryRepeatResult(entry, current.repeatOrdinal)
+      if (trialOrdinal !== null) {
+        const scopedRes = resolveEntryRepeatResult(entry, trialOrdinal)
         const msg = scopedRes?.errorMessage?.trim()
         messages = msg ? [msg] : []
       } else {
@@ -445,10 +552,8 @@
 
   let outputEntries = $derived.by(() => {
     const current = displayedState
+    const trialOrdinal = activeTrialOrdinal
     if (!current) return []
-    if (current.repeatOrdinal === null && hasMultiTrialCompareRun(current)) {
-      return []
-    }
     const out: {
       readonly runID: string
       readonly name: string
@@ -460,14 +565,11 @@
       const rawEntry = current.row.entriesByRunID.get(run.id)
       if (!rawEntry || rawEntry.outputs.length === 0) continue
       let entry = rawEntry
-      if (current.repeatOrdinal !== null) {
-        const scopedRes = resolveEntryRepeatResult(
-          rawEntry,
-          current.repeatOrdinal
-        )
+      if (trialOrdinal !== null) {
+        const scopedRes = resolveEntryRepeatResult(rawEntry, trialOrdinal)
         if (!scopedRes) continue
         if (rawEntry.evalCase.results.length > 1) {
-          const expectedQualifier = `Trial ${current.repeatOrdinal}`
+          const expectedQualifier = `Trial ${trialOrdinal}`
           const scopedOutputs = rawEntry.outputs
             .filter(
               item =>
@@ -636,10 +738,10 @@
 
   let panelEl = $state<HTMLDivElement | null>(null)
 
-  const activeRepeatOrdinal = $derived(displayedState?.repeatOrdinal ?? null)
+  const activeRepeatOrdinal = $derived(activeTrialOrdinal)
   const resultScrollScopeKey = $derived(
     displayedState
-      ? `${diffScopeKey ?? ''}\0${displayedState.repeatOrdinal ?? 'all'}`
+      ? `${diffScopeKey ?? ''}\0${activeTrialOrdinal ?? 'all'}`
       : null
   )
   let lastResultScrollScopeKey = $state<string | null>(
@@ -670,27 +772,21 @@
 
   let compareMetadataGroups = $derived.by((): EvalCompareMetadataGroup[] => {
     const current = displayedState
+    const trialOrdinal = activeTrialOrdinal
     if (!current) return []
-    const multiTrialAtCaseLevel =
-      current.repeatOrdinal === null && hasMultiTrialCompareRun(current)
     const inputs = current.model.runs.map(run => {
       const entry = current.row.entriesByRunID.get(run.id)
       const scopedRes =
-        current.repeatOrdinal !== null
-          ? resolveEntryRepeatResult(entry, current.repeatOrdinal)
+        trialOrdinal !== null
+          ? resolveEntryRepeatResult(entry, trialOrdinal)
           : null
       const evalCase = entry
-        ? current.repeatOrdinal !== null
+        ? trialOrdinal !== null
           ? {
               ...entry.evalCase,
               results: scopedRes ? [scopedRes] : [],
             }
-          : multiTrialAtCaseLevel
-            ? {
-                ...entry.evalCase,
-                results: [],
-              }
-            : entry.evalCase
+          : entry.evalCase
         : null
       return {
         runID: run.id,
@@ -760,18 +856,55 @@
 
   const active = $derived(displayedState)
 
+  const pickerRunOptions = $derived.by(
+    (): readonly CompareDetailRunOption[] => {
+      if (compareRuns && compareRuns.length >= 2) return compareRuns
+      const sourceModel =
+        model && model.runs.length >= 2 ? model : active?.fullModel
+      if (!sourceModel || sourceModel.runs.length < 2) return []
+      const sourceRow = row ?? active?.fullRow ?? null
+      const sourceNames = evalRunDisplayNames(sourceModel.runs)
+      return sourceModel.runs.map(run => {
+        const label =
+          providedRunDisplayNames?.get(run.id) ??
+          sourceNames.get(run.id) ??
+          evalRunDisplayName(run)
+        const color =
+          runColors.get(run.id) ??
+          defaultEvalRunColor(run.id, themeSignal.value, run.model)
+        return {
+          id: run.id,
+          label,
+          color,
+          isBase: run.id === sourceModel.baseRun.id,
+          disabled: sourceRow ? !sourceRow.entriesByRunID.has(run.id) : false,
+        }
+      })
+    }
+  )
+
+  const pickerActiveTargetRunID = $derived(
+    active?.model.targetRuns[0]?.id ??
+      (activeTargetRunID &&
+      pickerRunOptions.some(opt => !opt.isBase && opt.id === activeTargetRunID)
+        ? activeTargetRunID
+        : pickerRunOptions.find(opt => !opt.isBase)?.id) ??
+      null
+  )
+
   const compareAnnotationTarget = $derived(
     active
-      ? resolveCaseAnnotationTarget(active.model.baseRun.dataset, {
-          id: active.row.caseID,
-          sourceCaseID: active.row.sourceCaseID,
-          compareKey: active.row.compareKey,
+      ? resolveCaseAnnotationTarget(active.fullModel.baseRun.dataset, {
+          id: active.fullRow.caseID,
+          sourceCaseID: active.fullRow.sourceCaseID,
+          compareKey: active.fullRow.compareKey,
         })
       : null
   )
   const hasCompareResultsBody = $derived(
     active
-      ? active.model.graders.length > 0 ||
+      ? active.fullModel.graders.length > 0 ||
+          active.model.graders.length > 0 ||
           erroredRuns.length > 0 ||
           outputEntries.length > 0 ||
           targetEntries.length > 0 ||
@@ -895,13 +1028,387 @@
       </p>
     {/if}
   {:else}
-    {#snippet compareHeaderMeta()}
-      {#if activeRepeatOrdinal !== null}
-        <span
-          class="eval-compare-details__repeat text-sm text-subtle tabular-nums"
+    {#snippet compareHeaderPicker()}
+      {#if pickerActiveTargetRunID && pickerRunOptions.length >= 2}
+        <CompareDetailRunPicker
+          mode="compare"
+          activeTargetRunID={pickerActiveTargetRunID}
+          options={pickerRunOptions}
+          onSelectTargetRun={targetRunID => onSelectTargetRun?.(targetRunID)}
+        />
+      {/if}
+    {/snippet}
+
+    {#snippet compareGraderGroup(
+      targetModel: EvalCompareModel,
+      targetRow: EvalCompareRow,
+      graderName: string,
+      repeatOrdinal: number | null,
+      groupLabel: string
+    )}
+      <div class="detail-property__group" role="group" aria-label={groupLabel}>
+        <div class="detail-property__header">
+          <div class="detail-property__heading">
+            <span class="detail-property__key">{graderName}</span>
+          </div>
+        </div>
+        <div class="compare-grade-list">
+          {#each targetModel.runs as run (run.id)}
+            {@const isBase = run.id === targetModel.baseRun.id}
+            {@const runLabel = labelForRun(run)}
+            {@const modelLabel = evalRunModelQualifier(run)}
+            {@const gradeDisplay = resolveCompareGraderDisplay(
+              targetModel,
+              targetRow,
+              repeatOrdinal,
+              run.id,
+              graderName
+            )}
+            {@const cell = gradeDisplay.cell}
+            {@const explanation = gradeDisplay.explanation}
+            {@const delta = gradeDisplay.delta}
+            {@const graderTraceRef = gradeDisplay.traceRef}
+            {@const gradeSelect = cardSelectAction(
+              targetRow.caseID,
+              run.id,
+              repeatOrdinal
+            )}
+            {@const colorTarget = colorTargetForRun(run.id, runLabel)}
+            <div
+              class="compare-grade-item"
+              data-is-base={isBase ? 'true' : 'false'}
+              data-clickable={gradeSelect ? 'true' : undefined}
+              style:--run-color={colorForRun(run.id)}
+              use:compareCardSelect={gradeSelect}
+            >
+              <div class="compare-grade-head">
+                <GraphColorPicker
+                  scope={colorTarget.scope}
+                  identity={colorTarget.identity}
+                  label={colorTarget.label}
+                  color={colorForRun(run.id)}
+                  compact
+                  anchor="inward"
+                />
+                {@render renderCompareCardTitle(
+                  runLabel,
+                  modelLabel,
+                  isBase,
+                  'compare-run-name'
+                )}
+                {#if graderTraceRef}
+                  <StepTraceLink
+                    variant="icon"
+                    traceId={graderTraceRef.traceId}
+                    spanId={graderTraceRef.spanId}
+                  />
+                {/if}
+                <span class="compare-verdict">
+                  {#if !cell || (!cell.valueText && !cell.qualifier)}
+                    <span class="text-xs text-subtle">
+                      {gradeDisplay.emptyLabel}
+                    </span>
+                  {:else}
+                    <span
+                      class="compare-verdict__score"
+                      class:compare-verdict__score--pass={cell.dot === 'pass'}
+                      class:compare-verdict__score--warn={cell.dot === 'warn'}
+                      class:compare-verdict__score--fail={cell.dot === 'fail'}
+                    >
+                      <span>
+                        {cell.valueText}{#if cell.qualifier}{cell.valueText
+                            ? ` ${cell.qualifier}`
+                            : cell.qualifier}{/if}
+                      </span>
+                    </span>
+                  {/if}
+                  {#if !isBase && delta}
+                    <span class="delta-badge delta-badge--{delta.tone}">
+                      {delta.text}
+                    </span>
+                  {/if}
+                </span>
+              </div>
+              {#if explanation}
+                <p class="grade-explanation">{explanation}</p>
+              {/if}
+            </div>
+          {/each}
+        </div>
+      </div>
+    {/snippet}
+
+    {#snippet compareErrorMessagesSection()}
+      {#if erroredRuns.length > 0 && active}
+        <div
+          class="detail-property__group"
+          role="group"
+          aria-label="error_message"
         >
-          · Trial {activeRepeatOrdinal}
-        </span>
+          <div class="detail-property__header">
+            <div class="detail-property__heading">
+              <span class="detail-property__key">error_message</span>
+            </div>
+          </div>
+          <div
+            class="compare-error-list"
+            class:compare-read-pair={active.model.runs.length === 2}
+          >
+            {#each erroredRuns as errRun (errRun.runID)}
+              {@const errSelect = cardSelectAction(
+                active.row.caseID,
+                errRun.runID,
+                activeRepeatOrdinal
+              )}
+              {@const colorTarget = colorTargetForRun(
+                errRun.runID,
+                errRun.name
+              )}
+              <div
+                class="compare-error-row"
+                data-is-base={errRun.isBase ? 'true' : 'false'}
+                data-compare-side={active.model.runs.length === 2
+                  ? errRun.isBase
+                    ? 'base'
+                    : 'target'
+                  : undefined}
+                data-clickable={errSelect ? 'true' : undefined}
+                style:--run-color={colorForRun(errRun.runID)}
+                use:compareCardSelect={errSelect}
+              >
+                <div class="compare-error-row__head">
+                  <GraphColorPicker
+                    scope={colorTarget.scope}
+                    identity={colorTarget.identity}
+                    label={colorTarget.label}
+                    color={colorForRun(errRun.runID)}
+                    compact
+                    anchor="inward"
+                  />
+                  {@render renderCompareCardTitle(
+                    errRun.name,
+                    errRun.modelLabel,
+                    errRun.isBase,
+                    'compare-error-row__name'
+                  )}
+                  <div class="compare-error-row__copy">
+                    <ValueCopyButton
+                      label={`${errRun.name} error_message`}
+                      tooltip="Copy error_message"
+                      text={errRun.messages.join('\n')}
+                      sourceKey={`${encodeURIComponent(errRun.runID)}:${encodeURIComponent(active.row.caseID)}:error:${activeRepeatOrdinal ?? 'all'}`}
+                      contextual
+                    />
+                  </div>
+                </div>
+                {#each errRun.messages as msg, idx (`${errRun.runID}-${idx}`)}
+                  <div class="compare-error-row__body">
+                    <div class="compare-error-row__msg">
+                      <div class="text-sm text-error whitespace-pre-wrap">
+                        {msg}
+                      </div>
+                    </div>
+                  </div>
+                {/each}
+              </div>
+            {/each}
+          </div>
+        </div>
+      {/if}
+    {/snippet}
+
+    {#snippet compareOutputComparisonSection()}
+      {#if outputEntries.length > 0 && active}
+        <div
+          class="detail-property__group"
+          role="group"
+          aria-label="output comparison"
+        >
+          <div class="detail-property__header">
+            <div class="detail-property__heading">
+              <span class="detail-property__key">output</span>
+            </div>
+            <div class="output-header-actions">
+              <ValueCopyButton
+                label="compared outputs"
+                tooltip="Copy compared outputs"
+                loadText={loadAllOutputsText}
+                sourceKey={active}
+                contextual
+              />
+            </div>
+          </div>
+          {#if compareTextMode === 'read' || !baseOutputEntry || !targetOutputEntry}
+            {@const isTwoRunOutput = active.model.runs.length === 2}
+            {#if outputPairing.hasAttempts}
+              <div class="stacked-outputs stacked-outputs--attempts">
+                {#each outputPairing.rows as pairRow (pairRow.id)}
+                  <div
+                    class="compare-output-attempt"
+                    role="group"
+                    aria-label={pairRow.attemptLabel
+                      ? `Attempt ${pairRow.attemptLabel}`
+                      : undefined}
+                  >
+                    <div class:compare-read-pair={isTwoRunOutput}>
+                      {#if pairRow.baseItem && baseOutputEntry}
+                        {@render outputReadCard(
+                          active.row.caseID,
+                          baseOutputEntry,
+                          pairRow.baseItem,
+                          isTwoRunOutput ? 'base' : null,
+                          pairRow.attemptLabel
+                        )}
+                      {/if}
+                      {#if pairRow.targetItem && targetOutputEntry}
+                        {@render outputReadCard(
+                          active.row.caseID,
+                          targetOutputEntry,
+                          pairRow.targetItem,
+                          isTwoRunOutput ? 'target' : null,
+                          pairRow.attemptLabel
+                        )}
+                      {/if}
+                    </div>
+                  </div>
+                {/each}
+              </div>
+            {:else}
+              <div
+                class="stacked-outputs"
+                class:compare-read-pair={isTwoRunOutput}
+              >
+                {#each outputPairing.rows as pairRow (pairRow.id)}
+                  {#if pairRow.baseItem && baseOutputEntry}
+                    {@render outputReadCard(
+                      active.row.caseID,
+                      baseOutputEntry,
+                      pairRow.baseItem,
+                      isTwoRunOutput ? 'base' : null,
+                      null
+                    )}
+                  {/if}
+                  {#if pairRow.targetItem && targetOutputEntry}
+                    {@render outputReadCard(
+                      active.row.caseID,
+                      targetOutputEntry,
+                      pairRow.targetItem,
+                      isTwoRunOutput ? 'target' : null,
+                      null
+                    )}
+                  {/if}
+                {/each}
+              </div>
+            {/if}
+          {:else}
+            <div class="stacked-outputs">
+              {#each targetOutputEntry.entry.outputs as outItem (outItem.id)}
+                {@const basePair = findMatchingBaseOutput(
+                  baseOutputItems,
+                  outItem
+                )}
+                {@const diffResult = outputDiffs.byKey.get(
+                  `${targetOutputEntry.runID}\0${outItem.id}`
+                )}
+                {#if basePair && diffResult}
+                  <div class="eval-output-diff-pair">
+                    {#if outItem.qualifier}
+                      <div
+                        class="compare-attempt-heading text-xs text-subtle tabular-nums"
+                      >
+                        {outItem.qualifier}
+                      </div>
+                    {/if}
+                    <EvalInlineDiff
+                      mode={compareTextMode}
+                      diff={diffResult}
+                      baseRun={{
+                        name: baseOutputEntry.name,
+                        isBase: true,
+                        color: colorForRun(baseOutputEntry.runID),
+                        trialLabel: outItem.qualifier,
+                      }}
+                      targetRun={{
+                        name: targetOutputEntry.name,
+                        isBase: false,
+                        color: colorForRun(targetOutputEntry.runID),
+                        trialLabel: outItem.qualifier,
+                      }}
+                      mono={diffResult.isStructured}
+                      showSplitTrialLabel={false}
+                      baseCopyText={attributeValueCopy(basePair.value)}
+                      targetCopyText={attributeValueCopy(outItem.value)}
+                      copyFieldLabel="output"
+                    >
+                      {#snippet fallbackContent()}
+                        <AttributeValueView
+                          value={outItem.value}
+                          path={`output-${targetOutputEntry.runID}-${outItem.id}`}
+                          markdown={true}
+                        />
+                      {/snippet}
+                    </EvalInlineDiff>
+                  </div>
+                {:else}
+                  {@const fallbackOutSelect = cardSelectAction(
+                    active.row.caseID,
+                    targetOutputEntry.runID,
+                    activeRepeatOrdinal
+                  )}
+                  {@const colorTarget = colorTargetForRun(
+                    targetOutputEntry.runID,
+                    targetOutputEntry.name
+                  )}
+                  <div
+                    class="stacked-output-card"
+                    data-is-base="false"
+                    data-clickable={fallbackOutSelect ? 'true' : undefined}
+                    style:--run-color={colorForRun(targetOutputEntry.runID)}
+                    use:compareCardSelect={fallbackOutSelect}
+                  >
+                    <div class="stacked-output-card__head">
+                      <GraphColorPicker
+                        scope={colorTarget.scope}
+                        identity={colorTarget.identity}
+                        label={colorTarget.label}
+                        color={colorForRun(targetOutputEntry.runID)}
+                        compact
+                        anchor="inward"
+                      />
+                      {@render renderCompareCardTitle(
+                        targetOutputEntry.name,
+                        targetOutputEntry.modelLabel,
+                        false,
+                        'stacked-output-card__name',
+                        outItem.qualifier
+                      )}
+                      <div class="stacked-output-card__copy">
+                        <ValueCopyButton
+                          label={outItem.qualifier
+                            ? `${targetOutputEntry.name} ${outItem.qualifier} output`
+                            : `${targetOutputEntry.name} output`}
+                          tooltip={outItem.qualifier
+                            ? `Copy ${outItem.qualifier} output`
+                            : 'Copy output'}
+                          text={attributeValueCopy(outItem.value)}
+                          sourceKey={`${encodeURIComponent(targetOutputEntry.runID)}:${encodeURIComponent(active.row.caseID)}:${encodeURIComponent(outItem.id)}`}
+                          contextual
+                        />
+                      </div>
+                    </div>
+                    <div class="stacked-output-card__body">
+                      <AttributeValueView
+                        value={outItem.value}
+                        path={`output-${targetOutputEntry.runID}-${outItem.id}`}
+                        markdown={true}
+                      />
+                    </div>
+                  </div>
+                {/if}
+              {/each}
+            </div>
+          {/if}
+        </div>
       {/if}
     {/snippet}
 
@@ -951,8 +1458,8 @@
       <DetailBubble
         label="Results"
         layoutKey="Results"
-        labelSuffix={activeRepeatOrdinal !== null
-          ? compareHeaderMeta
+        titleAction={pickerActiveTargetRunID && pickerRunOptions.length >= 2
+          ? compareHeaderPicker
           : undefined}
         action={compareHeaderActions}
       >
@@ -976,188 +1483,91 @@
 
         {#if hasCompareResultsBody}
           <div class="eval-compare-details__results">
-            {#if active.model.graders.length > 0}
+            {#if active.fullModel.graders.length > 0}
               <div class="eval-compare-details__section">
-                {#each active.model.graders as graderName (graderName)}
-                  <div
-                    class="detail-property__group"
-                    role="group"
-                    aria-label={`${graderName} comparison`}
-                  >
-                    <div class="detail-property__header">
-                      <div class="detail-property__heading">
-                        <span class="detail-property__key">{graderName}</span>
-                      </div>
-                    </div>
-                    <div class="compare-grade-list">
-                      {#each active.model.runs as run (run.id)}
-                        {@const isBase = run.id === active.model.baseRun.id}
-                        {@const runLabel = labelForRun(run)}
-                        {@const modelLabel = evalRunModelQualifier(run)}
-                        {@const gradeDisplay = resolveCompareGraderDisplay(
-                          active,
-                          run.id,
-                          graderName
-                        )}
-                        {@const cell = gradeDisplay.cell}
-                        {@const explanation = gradeDisplay.explanation}
-                        {@const delta = gradeDisplay.delta}
-                        {@const graderTraceRef = gradeDisplay.traceRef}
-                        {@const gradeSelect = cardSelectAction(
-                          active.row.caseID,
-                          run.id,
-                          activeRepeatOrdinal
-                        )}
-                        {@const colorTarget = colorTargetForRun(
-                          run.id,
-                          runLabel
-                        )}
-                        <div
-                          class="compare-grade-item"
-                          data-is-base={isBase ? 'true' : 'false'}
-                          data-clickable={gradeSelect ? 'true' : undefined}
-                          style:--run-color={colorForRun(run.id)}
-                          use:compareCardSelect={gradeSelect}
-                        >
-                          <div class="compare-grade-head">
-                            <GraphColorPicker
-                              scope={colorTarget.scope}
-                              identity={colorTarget.identity}
-                              label={colorTarget.label}
-                              color={colorForRun(run.id)}
-                              compact
-                              anchor="inward"
-                            />
-                            {@render renderCompareCardTitle(
-                              runLabel,
-                              modelLabel,
-                              isBase,
-                              'compare-run-name'
-                            )}
-                            {#if graderTraceRef}
-                              <StepTraceLink
-                                variant="icon"
-                                traceId={graderTraceRef.traceId}
-                                spanId={graderTraceRef.spanId}
-                              />
-                            {/if}
-                            <span class="compare-verdict">
-                              {#if !cell || (!cell.valueText && !cell.qualifier)}
-                                <span class="text-xs text-subtle">
-                                  {gradeDisplay.emptyLabel}
-                                </span>
-                              {:else}
-                                <span
-                                  class="compare-verdict__score"
-                                  class:compare-verdict__score--pass={cell.dot ===
-                                    'pass'}
-                                  class:compare-verdict__score--warn={cell.dot ===
-                                    'warn'}
-                                  class:compare-verdict__score--fail={cell.dot ===
-                                    'fail'}
-                                >
-                                  <span>
-                                    {cell.valueText}{#if cell.qualifier}{cell.valueText
-                                        ? ` ${cell.qualifier}`
-                                        : cell.qualifier}{/if}
-                                  </span>
-                                </span>
-                              {/if}
-                              {#if !isBase && delta}
-                                <span
-                                  class="delta-badge delta-badge--{delta.tone}"
-                                >
-                                  {delta.text}
-                                </span>
-                              {/if}
-                            </span>
-                          </div>
-                          {#if explanation}
-                            <p class="grade-explanation">{explanation}</p>
-                          {/if}
-                        </div>
-                      {/each}
-                    </div>
-                  </div>
+                {#each active.fullModel.graders as graderName (graderName)}
+                  {@render compareGraderGroup(
+                    active.fullModel,
+                    active.fullRow,
+                    graderName,
+                    null,
+                    `${graderName} comparison`
+                  )}
                 {/each}
               </div>
             {/if}
 
-            {#if erroredRuns.length > 0}
-              <div
-                class="detail-property__group"
-                role="group"
-                aria-label="error_message"
-              >
-                <div class="detail-property__header">
-                  <div class="detail-property__heading">
-                    <span class="detail-property__key">error_message</span>
-                  </div>
-                </div>
-                <div
-                  class="compare-error-list"
-                  class:compare-read-pair={active.model.runs.length === 2}
+            {#if isMultiTrialPair && activeTrialOrdinal !== null}
+              <div class="compare-trial-bar">
+                <button
+                  bind:this={trialTrigger}
+                  type="button"
+                  class="eval-detail-run-picker__trigger"
+                  aria-label="Selected trial for comparison"
+                  aria-expanded={trialOpen}
+                  aria-controls={trialPopoverID}
+                  onclick={toggleTrialMenu}
                 >
-                  {#each erroredRuns as errRun (errRun.runID)}
-                    {@const errSelect = cardSelectAction(
-                      active.row.caseID,
-                      errRun.runID,
-                      activeRepeatOrdinal
-                    )}
-                    {@const colorTarget = colorTargetForRun(
-                      errRun.runID,
-                      errRun.name
-                    )}
-                    <div
-                      class="compare-error-row"
-                      data-is-base={errRun.isBase ? 'true' : 'false'}
-                      data-compare-side={active.model.runs.length === 2
-                        ? errRun.isBase
-                          ? 'base'
-                          : 'target'
-                        : undefined}
-                      data-clickable={errSelect ? 'true' : undefined}
-                      style:--run-color={colorForRun(errRun.runID)}
-                      use:compareCardSelect={errSelect}
-                    >
-                      <div class="compare-error-row__head">
-                        <GraphColorPicker
-                          scope={colorTarget.scope}
-                          identity={colorTarget.identity}
-                          label={colorTarget.label}
-                          color={colorForRun(errRun.runID)}
-                          compact
-                          anchor="inward"
-                        />
-                        {@render renderCompareCardTitle(
-                          errRun.name,
-                          errRun.modelLabel,
-                          errRun.isBase,
-                          'compare-error-row__name'
-                        )}
-                        <div class="compare-error-row__copy">
-                          <ValueCopyButton
-                            label={`${errRun.name} error_message`}
-                            tooltip="Copy error_message"
-                            text={errRun.messages.join('\n')}
-                            sourceKey={`${encodeURIComponent(errRun.runID)}:${encodeURIComponent(active.row.caseID)}:error:${activeRepeatOrdinal ?? 'all'}`}
-                            contextual
-                          />
-                        </div>
-                      </div>
-                      {#each errRun.messages as msg, idx (`${errRun.runID}-${idx}`)}
-                        <div class="compare-error-row__body">
-                          <div class="compare-error-row__msg">
-                            <div class="text-sm text-error whitespace-pre-wrap">
-                              {msg}
-                            </div>
-                          </div>
-                        </div>
+                  <span class="eval-detail-run-picker__name tabular-nums">
+                    Trial {activeTrialOrdinal}
+                  </span>
+                  <HugeiconsIcon
+                    icon={ArrowDown01Icon}
+                    size={13}
+                    strokeWidth={1.75}
+                    class="popover-indicator shrink-0 {trialOpen
+                      ? 'popover-indicator--open'
+                      : ''}"
+                    aria-hidden="true"
+                  />
+                </button>
+                <div
+                  bind:this={trialPopover}
+                  id={trialPopoverID}
+                  popover="auto"
+                  role="group"
+                  aria-label="Comparison trial options"
+                  class="anchor-popover anchor-popover--anchored filter-popover eval-detail-run-picker__popover"
+                >
+                  <div class="eval-detail-run-picker__menu">
+                    <div class="filter-options eval-detail-run-picker__options">
+                      {#each availableTrialOrdinals as ordinal (ordinal)}
+                        <FilterOption
+                          label={`Trial ${ordinal}`}
+                          selected={ordinal === activeTrialOrdinal}
+                          onclick={() => {
+                            manualTrialOrdinal = ordinal
+                            closeTrialPicker()
+                          }}
+                        >
+                          <span class="min-w-0 flex-1 truncate tabular-nums">
+                            Trial {ordinal}
+                          </span>
+                        </FilterOption>
                       {/each}
                     </div>
-                  {/each}
+                  </div>
                 </div>
               </div>
+
+              {#if active.model.graders.length > 0}
+                <div class="eval-compare-details__section">
+                  {#each active.model.graders as graderName (graderName)}
+                    {@render compareGraderGroup(
+                      active.model,
+                      active.row,
+                      graderName,
+                      activeTrialOrdinal,
+                      `${graderName} trial ${activeTrialOrdinal} comparison`
+                    )}
+                  {/each}
+                </div>
+              {/if}
+
+              {@render compareErrorMessagesSection()}
+              {@render compareOutputComparisonSection()}
+            {:else}
+              {@render compareErrorMessagesSection()}
             {/if}
 
             {#if active.row.input}
@@ -1290,201 +1700,8 @@
               </div>
             {/if}
 
-            {#if outputEntries.length > 0}
-              <div
-                class="detail-property__group"
-                role="group"
-                aria-label="output comparison"
-              >
-                <div class="detail-property__header">
-                  <div class="detail-property__heading">
-                    <span class="detail-property__key">output</span>
-                  </div>
-                  <div class="output-header-actions">
-                    <ValueCopyButton
-                      label="compared outputs"
-                      tooltip="Copy compared outputs"
-                      loadText={loadAllOutputsText}
-                      sourceKey={active}
-                      contextual
-                    />
-                  </div>
-                </div>
-                {#if compareTextMode === 'read' || !baseOutputEntry || !targetOutputEntry}
-                  {@const isTwoRunOutput = active.model.runs.length === 2}
-                  {#if outputPairing.hasAttempts}
-                    <div class="stacked-outputs stacked-outputs--attempts">
-                      {#each outputPairing.rows as pairRow (pairRow.id)}
-                        <div
-                          class="compare-output-attempt"
-                          role="group"
-                          aria-label={pairRow.attemptLabel
-                            ? `Attempt ${pairRow.attemptLabel}`
-                            : undefined}
-                        >
-                          <div class:compare-read-pair={isTwoRunOutput}>
-                            {#if pairRow.baseItem && baseOutputEntry}
-                              {@render outputReadCard(
-                                active.row.caseID,
-                                baseOutputEntry,
-                                pairRow.baseItem,
-                                isTwoRunOutput ? 'base' : null,
-                                pairRow.attemptLabel
-                              )}
-                            {/if}
-                            {#if pairRow.targetItem && targetOutputEntry}
-                              {@render outputReadCard(
-                                active.row.caseID,
-                                targetOutputEntry,
-                                pairRow.targetItem,
-                                isTwoRunOutput ? 'target' : null,
-                                pairRow.attemptLabel
-                              )}
-                            {/if}
-                          </div>
-                        </div>
-                      {/each}
-                    </div>
-                  {:else}
-                    <div
-                      class="stacked-outputs"
-                      class:compare-read-pair={isTwoRunOutput}
-                    >
-                      {#each outputPairing.rows as pairRow (pairRow.id)}
-                        {#if pairRow.baseItem && baseOutputEntry}
-                          {@render outputReadCard(
-                            active.row.caseID,
-                            baseOutputEntry,
-                            pairRow.baseItem,
-                            isTwoRunOutput ? 'base' : null,
-                            null
-                          )}
-                        {/if}
-                        {#if pairRow.targetItem && targetOutputEntry}
-                          {@render outputReadCard(
-                            active.row.caseID,
-                            targetOutputEntry,
-                            pairRow.targetItem,
-                            isTwoRunOutput ? 'target' : null,
-                            null
-                          )}
-                        {/if}
-                      {/each}
-                    </div>
-                  {/if}
-                {:else}
-                  <div class="stacked-outputs">
-                    {#each targetOutputEntry.entry.outputs as outItem (outItem.id)}
-                      {@const basePair = findMatchingBaseOutput(
-                        baseOutputItems,
-                        outItem
-                      )}
-                      {@const diffResult = outputDiffs.byKey.get(
-                        `${targetOutputEntry.runID}\0${outItem.id}`
-                      )}
-                      {#if basePair && diffResult}
-                        <div class="eval-output-diff-pair">
-                          {#if outItem.qualifier}
-                            <div
-                              class="compare-attempt-heading text-xs text-subtle tabular-nums"
-                            >
-                              {outItem.qualifier}
-                            </div>
-                          {/if}
-                          <EvalInlineDiff
-                            mode={compareTextMode}
-                            diff={diffResult}
-                            baseRun={{
-                              name: baseOutputEntry.name,
-                              isBase: true,
-                              color: colorForRun(baseOutputEntry.runID),
-                              trialLabel: outItem.qualifier,
-                            }}
-                            targetRun={{
-                              name: targetOutputEntry.name,
-                              isBase: false,
-                              color: colorForRun(targetOutputEntry.runID),
-                              trialLabel: outItem.qualifier,
-                            }}
-                            mono={diffResult.isStructured}
-                            showSplitTrialLabel={false}
-                            baseCopyText={attributeValueCopy(basePair.value)}
-                            targetCopyText={attributeValueCopy(outItem.value)}
-                            copyFieldLabel="output"
-                          >
-                            {#snippet fallbackContent()}
-                              <AttributeValueView
-                                value={outItem.value}
-                                path={`output-${targetOutputEntry.runID}-${outItem.id}`}
-                                markdown={true}
-                              />
-                            {/snippet}
-                          </EvalInlineDiff>
-                        </div>
-                      {:else}
-                        {@const fallbackOutSelect = cardSelectAction(
-                          active.row.caseID,
-                          targetOutputEntry.runID,
-                          activeRepeatOrdinal
-                        )}
-                        {@const colorTarget = colorTargetForRun(
-                          targetOutputEntry.runID,
-                          targetOutputEntry.name
-                        )}
-                        <div
-                          class="stacked-output-card"
-                          data-is-base="false"
-                          data-clickable={fallbackOutSelect
-                            ? 'true'
-                            : undefined}
-                          style:--run-color={colorForRun(
-                            targetOutputEntry.runID
-                          )}
-                          use:compareCardSelect={fallbackOutSelect}
-                        >
-                          <div class="stacked-output-card__head">
-                            <GraphColorPicker
-                              scope={colorTarget.scope}
-                              identity={colorTarget.identity}
-                              label={colorTarget.label}
-                              color={colorForRun(targetOutputEntry.runID)}
-                              compact
-                              anchor="inward"
-                            />
-                            {@render renderCompareCardTitle(
-                              targetOutputEntry.name,
-                              targetOutputEntry.modelLabel,
-                              false,
-                              'stacked-output-card__name',
-                              outItem.qualifier
-                            )}
-                            <div class="stacked-output-card__copy">
-                              <ValueCopyButton
-                                label={outItem.qualifier
-                                  ? `${targetOutputEntry.name} ${outItem.qualifier} output`
-                                  : `${targetOutputEntry.name} output`}
-                                tooltip={outItem.qualifier
-                                  ? `Copy ${outItem.qualifier} output`
-                                  : 'Copy output'}
-                                text={attributeValueCopy(outItem.value)}
-                                sourceKey={`${encodeURIComponent(targetOutputEntry.runID)}:${encodeURIComponent(active.row.caseID)}:${encodeURIComponent(outItem.id)}`}
-                                contextual
-                              />
-                            </div>
-                          </div>
-                          <div class="stacked-output-card__body">
-                            <AttributeValueView
-                              value={outItem.value}
-                              path={`output-${targetOutputEntry.runID}-${outItem.id}`}
-                              markdown={true}
-                            />
-                          </div>
-                        </div>
-                      {/if}
-                    {/each}
-                  </div>
-                {/if}
-              </div>
+            {#if !isMultiTrialPair}
+              {@render compareOutputComparisonSection()}
             {/if}
 
             {#if active.row.target}
@@ -1551,10 +1768,10 @@
             {#if compareAnnotationTarget && active}
               {@const annState = resolveAnnotationStatus(
                 compareAnnotationTarget,
-                active.row.localTags,
-                active.row.localNote
+                active.fullRow.localTags,
+                active.fullRow.localNote
               )}
-              {@const runCount = active.model.runs.length}
+              {@const runCount = active.fullModel.runs.length}
               <div class="eval-compare-details__section">
                 <table
                   class="detail-fields w-full"
@@ -1883,6 +2100,12 @@
 
   .eval-compare-details__results {
     @apply flex min-w-0 flex-col gap-1 pt-1;
+  }
+
+  .compare-trial-bar {
+    @apply flex items-center gap-2;
+    padding-inline: var(--pane-inline-inset);
+    padding-block: 0.25rem;
   }
 
   .detail-property__group {

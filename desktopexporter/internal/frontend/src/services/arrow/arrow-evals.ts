@@ -274,6 +274,11 @@ function readStep(
         ? nullableText(frame.cell('errorPatternKey', row))
         : null
     },
+    get inputPreview() {
+      return frame.has('inputPreview')
+        ? nullableText(frame.cell('inputPreview', row))
+        : null
+    },
     get input() {
       return hasPayloads ? optionalVariant(frame.cell('input', row)) : null
     },

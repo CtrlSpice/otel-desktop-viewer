@@ -2917,21 +2917,7 @@ describe('EvalCompareDetails', () => {
         runColors,
       })
 
-      // Multi-trial Test case level omits output comparison dumps until a Trial N row is selected.
-      expect(
-        screen.queryByRole('group', { name: 'output comparison' })
-      ).toBeNull()
-
-      await view.rerender({
-        component: EvalCompareDetails,
-        componentProps: {
-          model,
-          row: model.rows[0]!,
-          selectedRepeatOrdinal: 1,
-          runColors,
-        },
-      })
-
+      // Multi-trial Test case defaults immediately to Trial 1 without needing a repeat row selection.
       const k3HeaderSwitcher = screen.getByRole('radiogroup', {
         name: 'Comparison diff view',
       })
@@ -2939,8 +2925,11 @@ describe('EvalCompareDetails', () => {
         within(k3HeaderSwitcher).getByRole('radio', { name: 'Read' })
       ).toHaveAttribute('aria-checked', 'true')
       expect(
-        document.querySelector('.detail-bubble__heading')
-      ).toHaveTextContent('· Trial 1')
+        screen.getByRole('button', { name: 'Selected trial for comparison' })
+      ).toHaveTextContent('Trial 1')
+      expect(
+        document.querySelector('.detail-bubble__heading')?.textContent
+      ).not.toContain('· Trial 1')
 
       const outputGroup = screen.getByRole('group', {
         name: 'output comparison',
@@ -2976,6 +2965,29 @@ describe('EvalCompareDetails', () => {
           el => el.textContent
         )
       ).toEqual(['C'])
+
+      // Switching trials preserves active Unified diff mode across Trial 1 -> Trial 3.
+      await fireEvent.click(
+        screen.getByRole('button', { name: 'Selected trial for comparison' })
+      )
+      await fireEvent.click(
+        within(
+          screen.getByRole('group', { name: 'Comparison trial options' })
+        ).getByRole('button', { name: 'Trial 3' })
+      )
+      expect(
+        within(k3HeaderSwitcher).getByRole('radio', { name: 'Unified diff' })
+      ).toHaveAttribute('aria-checked', 'true')
+      expect(within(outputGroup).getByText(/CSS/)).toBeVisible()
+
+      await fireEvent.click(
+        screen.getByRole('button', { name: 'Selected trial for comparison' })
+      )
+      await fireEvent.click(
+        within(
+          screen.getByRole('group', { name: 'Comparison trial options' })
+        ).getByRole('button', { name: 'Trial 1' })
+      )
 
       // Split mode keeps run names in column heads without duplicating Trial 1 when scoped.
       await fireEvent.click(
@@ -3124,13 +3136,17 @@ describe('EvalCompareDetails', () => {
       runColors,
     })
 
-    // Results graders show strictly Base + run-edit (at most 2 runs).
+    // Aggregate reward comparison keeps all 3 runs, while output comparison and diffs scope to Base + activeTargetRunID.
     const graderGroup = screen.getByRole('group', { name: 'reward comparison' })
-    expect(graderGroup.querySelectorAll('.compare-grade-item')).toHaveLength(2)
-    expect(within(graderGroup).queryByText('o3-mini')).toBeNull()
+    expect(graderGroup.querySelectorAll('.compare-grade-item')).toHaveLength(3)
+    expect(within(graderGroup).getByText('gpt-5')).toBeVisible()
+    expect(within(graderGroup).getByText('o3-mini')).toBeVisible()
     expect(within(graderGroup).getByText('claude-sonnet')).toBeVisible()
 
     const outputGroup = screen.getByRole('group', { name: 'output comparison' })
+    expect(within(outputGroup).getByText('gpt-5')).toBeVisible()
+    expect(within(outputGroup).getByText('claude-sonnet')).toBeVisible()
+    expect(within(outputGroup).queryByText('o3-mini')).toBeNull()
     const switcher = screen.getByRole('radiogroup', {
       name: 'Comparison diff view',
     })
@@ -3155,7 +3171,7 @@ describe('EvalCompareDetails', () => {
       'Line 1: check metrics'
     )
 
-    // Switching activeTargetRunID swaps Detail to Base + o3-mini seamlessly.
+    // Switching activeTargetRunID swaps pairwise outputs to Base + o3-mini while preserving all 3 aggregate graders.
     await view.rerender({
       component: EvalCompareDetails,
       componentProps: {
@@ -3165,8 +3181,9 @@ describe('EvalCompareDetails', () => {
         runColors,
       },
     })
-    expect(within(graderGroup).getByText('o3-mini')).toBeVisible()
-    expect(within(graderGroup).queryByText('claude-sonnet')).toBeNull()
+    expect(within(graderGroup).getByText('claude-sonnet')).toBeVisible()
+    expect(within(outputGroup).getByText('o3-mini')).toBeVisible()
+    expect(within(outputGroup).queryByText('claude-sonnet')).toBeNull()
 
     view.unmount()
   })
@@ -3866,10 +3883,11 @@ describe('EvalCompareDetails', () => {
         runColors,
       })
 
-      // Test case level retains case.metadata (routing) while omitting per-trial result.extras (agent_execution).
-      expect(
-        screen.queryByRole('group', { name: 'agent_execution' })
-      ).toBeNull()
+      // Test case defaults immediately to Trial 1, rendering Trial 1 differing agent_execution alongside shared case routing.
+      const trial1Exec = screen.getByRole('group', { name: 'agent_execution' })
+      expect(trial1Exec).not.toHaveClass('item-state')
+      expect(within(trial1Exec).getByText('read_logs')).toBeVisible()
+      expect(within(trial1Exec).getByText('query_logs')).toBeVisible()
       const routingAtCaseLevel = screen.getByRole('group', { name: 'routing' })
       expect(routingAtCaseLevel).not.toHaveClass('item-state')
       expect(
@@ -3877,28 +3895,26 @@ describe('EvalCompareDetails', () => {
       ).toHaveLength(1)
 
       // Identical Trial 2 collapses into shared DetailProperty while differing Trial 3 exposes Read/Unified/Split diffs.
-      await view.rerender({
-        component: EvalCompareDetails,
-        componentProps: {
-          model,
-          row: model.rows[0]!,
-          selectedRepeatOrdinal: 2,
-          runColors,
-        },
-      })
+      await fireEvent.click(
+        screen.getByRole('button', { name: 'Selected trial for comparison' })
+      )
+      await fireEvent.click(
+        within(
+          screen.getByRole('group', { name: 'Comparison trial options' })
+        ).getByRole('button', { name: 'Trial 2' })
+      )
       expect(
         screen.getByRole('group', { name: 'agent_execution' })
       ).toHaveClass('item-state')
 
-      await view.rerender({
-        component: EvalCompareDetails,
-        componentProps: {
-          model,
-          row: model.rows[0]!,
-          selectedRepeatOrdinal: 3,
-          runColors,
-        },
-      })
+      await fireEvent.click(
+        screen.getByRole('button', { name: 'Selected trial for comparison' })
+      )
+      await fireEvent.click(
+        within(
+          screen.getByRole('group', { name: 'Comparison trial options' })
+        ).getByRole('button', { name: 'Trial 3' })
+      )
 
       const headerSwitcher = screen.getByRole('radiogroup', {
         name: 'Comparison diff view',
@@ -5673,9 +5689,26 @@ describe('EvalCompareDetails', () => {
       runColors: colors,
     })
 
-    // PaneHeader shows repeat qualifier · Trial 2 and Results displays only Attempt Trial 2 graders, errors, and outputs.
-    expect(screen.getByText('· Trial 2')).toBeVisible()
-    const rewardGroup = screen.getByRole('group', { name: 'reward comparison' })
+    // Aggregate reward comparison shows summary scores, while Trial picker defaults to Trial 1 and switches cleanly to Trial 2.
+    expect(document.querySelector('.detail-bubble__heading')).toHaveTextContent(
+      'Results'
+    )
+    expect(
+      document.querySelector('.detail-bubble__heading')?.textContent
+    ).not.toContain('· Trial 2')
+    const aggRewardGroup = screen.getByRole('group', {
+      name: 'reward comparison',
+    })
+    expect(within(aggRewardGroup).getByText('0.13 (0/2 pass)')).toBeVisible()
+    expect(within(aggRewardGroup).getByText('0.50 (1/2 pass)')).toBeVisible()
+
+    const trialPicker = screen.getByRole('button', {
+      name: 'Selected trial for comparison',
+    })
+    expect(trialPicker).toHaveTextContent('Trial 2')
+    const rewardGroup = screen.getByRole('group', {
+      name: 'reward trial 2 comparison',
+    })
     expect(
       within(rewardGroup)
         .getByText('0.25 (Fail)')
@@ -5700,12 +5733,6 @@ describe('EvalCompareDetails', () => {
     expect(within(outputGroup).queryByText('Target output #1')).toBeNull()
 
     expect(screen.queryAllByRole('tab')).toHaveLength(0)
-    expect(document.querySelector('.detail-bubble__heading')).toHaveTextContent(
-      'Results'
-    )
-    expect(document.querySelector('.detail-bubble__heading')).toHaveTextContent(
-      '· Trial 2'
-    )
     view.unmount()
 
     const scopedStepsView = renderWithContexts(EvalStepsBubble, {
@@ -5878,10 +5905,24 @@ describe('EvalCompareDetails', () => {
         onSelectComparedRun,
       },
     })
-    const k2BaseGrade = document.querySelector<HTMLElement>(
+    const k2AggGroup = screen.getByRole('group', { name: 'reward comparison' })
+    const k2AggBaseGrade = k2AggGroup.querySelector<HTMLElement>(
       '.compare-grade-item[data-is-base="true"]'
     )!
-    await fireEvent.click(k2BaseGrade)
+    await fireEvent.click(k2AggBaseGrade)
+    expect(onSelectComparedRun).toHaveBeenLastCalledWith({
+      caseID: 'c-k2',
+      runID: 'run-base',
+      repeatOrdinal: null,
+    })
+
+    const k2TrialGroup = screen.getByRole('group', {
+      name: 'reward trial 2 comparison',
+    })
+    const k2TrialBaseGrade = k2TrialGroup.querySelector<HTMLElement>(
+      '.compare-grade-item[data-is-base="true"]'
+    )!
+    await fireEvent.click(k2TrialBaseGrade)
     expect(onSelectComparedRun).toHaveBeenLastCalledWith({
       caseID: 'c-k2',
       runID: 'run-base',
@@ -5921,5 +5962,300 @@ describe('EvalCompareDetails', () => {
       })
     ).toBeInTheDocument()
     fallbackView.unmount()
+  })
+
+  it('renders static target label for 2-run Compare and target-only picker for 3-run Compare', async () => {
+    const baseRun = makeRun('run-base', 'gpt-5-base', [makeCase()])
+    const targetOne = makeRun('run-t1', 'claude-sonnet', [makeCase()], {
+      model: 'claude-sonnet-4',
+    })
+    const targetTwo = makeRun('run-t2', 'o3-mini', [makeCase()], {
+      model: 'o3-mini',
+    })
+
+    const twoModel = buildEvalComparison(baseRun, [targetOne])
+    const onSelectTargetRun = vi.fn()
+    const twoView = renderWithContexts(EvalCompareDetails, {
+      model: twoModel,
+      row: twoModel.rows[0]!,
+      compareRuns: [
+        { id: 'run-base', label: 'gpt-5-base', color: '#68a5d5', isBase: true },
+        {
+          id: 'run-t1',
+          label: 'claude-sonnet',
+          color: '#caace5',
+          isBase: false,
+        },
+      ],
+      activeTargetRunID: 'run-t1',
+      runColors: new Map([
+        ['run-base', '#68a5d5'],
+        ['run-t1', '#caace5'],
+      ]),
+      onSelectTargetRun,
+    })
+
+    expect(
+      screen.queryByRole('button', { name: 'Compared model claude-sonnet' })
+    ).toBeNull()
+    const staticLabel = twoView.container.querySelector(
+      '.detail-bubble__title-action .eval-detail-run-picker__static'
+    )
+    expect(staticLabel).not.toBeNull()
+    expect(staticLabel).toHaveTextContent('vs claude-sonnet')
+    twoView.unmount()
+
+    const threeModel = buildEvalComparison(baseRun, [targetOne, targetTwo])
+    const threeView = renderWithContexts(EvalCompareDetails, {
+      model: threeModel,
+      row: threeModel.rows[0]!,
+      compareRuns: [
+        { id: 'run-base', label: 'gpt-5-base', color: '#68a5d5', isBase: true },
+        {
+          id: 'run-t1',
+          label: 'claude-sonnet',
+          color: '#caace5',
+          isBase: false,
+        },
+        { id: 'run-t2', label: 'o3-mini', color: '#8ac979', isBase: false },
+      ],
+      activeTargetRunID: 'run-t1',
+      runColors: new Map([
+        ['run-base', '#68a5d5'],
+        ['run-t1', '#caace5'],
+        ['run-t2', '#8ac979'],
+      ]),
+      onSelectTargetRun,
+    })
+
+    const threeTrigger = screen.getByRole('button', {
+      name: 'Compared model claude-sonnet',
+    })
+    expect(threeTrigger).toBeEnabled()
+    expect(threeTrigger.closest('summary')).toBeNull()
+    await fireEvent.click(threeTrigger)
+    const threeMenu = screen.getByRole('group', {
+      name: 'Comparison model options',
+    })
+    expect(
+      within(threeMenu)
+        .getAllByRole('button')
+        .map(el => el.textContent?.replace(/\s+/g, ' ').trim())
+    ).toEqual(['vs claude-sonnet', 'vs o3-mini'])
+    expect(
+      within(threeMenu).queryByRole('button', { name: /gpt-5-base/ })
+    ).toBeNull()
+    expect(threeMenu.querySelector('.separator')).toBeNull()
+    await fireEvent.click(
+      within(threeMenu).getByRole('button', { name: 'vs o3-mini' })
+    )
+    expect(onSelectTargetRun).toHaveBeenCalledWith('run-t2')
+    threeView.unmount()
+  })
+
+  it('supports 4-run k=3 comparison with all-run aggregate graders, across 4 runs annotations, Trial 1 default, preserved diff mode across trials, and preserved trial across target switches', async () => {
+    const clientWidthSpy = vi
+      .spyOn(HTMLElement.prototype, 'clientWidth', 'get')
+      .mockReturnValue(860)
+    try {
+      const make4Run = (
+        id: string,
+        name: string,
+        outputs: [string, string, string],
+        scores: [number, number, number],
+        errors: [string | null, string | null, string | null] = [
+          null,
+          null,
+          null,
+        ]
+      ) =>
+        makeRun(id, name, [
+          makeCase({
+            id: `c-${id}`,
+            sourceCaseID: 'case-4run',
+            results: [0, 1, 2].map(idx =>
+              makeResult({
+                id: `${id}-r${idx + 1}`,
+                caseID: `c-${id}`,
+                repeatIndex: idx,
+                output: { kind: 'string', value: outputs[idx]! },
+                hasError: errors[idx] !== null,
+                errorMessage: errors[idx],
+                grades: [
+                  makeGrade({
+                    id: `${id}-g${idx + 1}`,
+                    name: 'reward',
+                    passed: scores[idx]! >= 0.5,
+                    score: scores[idx]!,
+                    explanation: `${name} trial ${idx + 1} reason`,
+                  }),
+                ],
+              })
+            ),
+          }),
+        ])
+
+      const baseRun = make4Run(
+        'run-base',
+        'gpt-5',
+        ['Base line one alpha', 'Base line two keep', 'Base line three'],
+        [1, 0, 1],
+        [null, 'base trial 2 error', null]
+      )
+      const target1 = make4Run(
+        'run-t1',
+        'claude-sonnet',
+        ['Base line one beta', 'Base line two fix', 'Target1 line three'],
+        [0, 1, 1],
+        ['t1 trial 1 error', null, null]
+      )
+      const target2 = make4Run(
+        'run-t2',
+        'o3-mini',
+        ['Target2 line one', 'Target2 line two', 'Target2 line three'],
+        [1, 1, 0]
+      )
+      const target3 = make4Run(
+        'run-t3',
+        'gemini-pro',
+        ['Target3 line one', 'Target3 line two', 'Target3 line three'],
+        [0, 0, 0]
+      )
+
+      const fullModel = buildEvalComparison(baseRun, [
+        target1,
+        target2,
+        target3,
+      ])
+      const runColors = new Map([
+        ['run-base', '#68a5d5'],
+        ['run-t1', '#caace5'],
+        ['run-t2', '#8ac979'],
+        ['run-t3', '#f0a65b'],
+      ])
+      const onSelectTargetRun = vi.fn()
+      const view = renderWithContexts(EvalCompareDetails, {
+        model: fullModel,
+        row: fullModel.rows[0]!,
+        activeTargetRunID: 'run-t1',
+        runColors,
+        annotations: {
+          suggestions: [],
+          getState: () => ({
+            tags: ['triaged'],
+            note: 'Investigating retry flake',
+            tagPending: false,
+            notePending: false,
+            tagError: null,
+            noteError: null,
+            noteSaved: false,
+          }),
+        },
+        onSelectTargetRun,
+      })
+
+      const aggReward = screen.getByRole('group', { name: 'reward comparison' })
+      expect(aggReward.querySelectorAll('.compare-grade-item')).toHaveLength(4)
+      expect(within(aggReward).getByText('gpt-5')).toBeVisible()
+      expect(within(aggReward).getByText('claude-sonnet')).toBeVisible()
+      expect(within(aggReward).getByText('o3-mini')).toBeVisible()
+      expect(within(aggReward).getByText('gemini-pro')).toBeVisible()
+      expect(screen.getByText('local · across 4 runs')).toBeVisible()
+
+      const trialPicker = screen.getByRole('button', {
+        name: 'Selected trial for comparison',
+      })
+      expect(trialPicker).toHaveTextContent('Trial 1')
+      const trial1Reward = screen.getByRole('group', {
+        name: 'reward trial 1 comparison',
+      })
+      expect(trial1Reward.querySelectorAll('.compare-grade-item')).toHaveLength(
+        2
+      )
+      expect(
+        within(trial1Reward).getByText('claude-sonnet trial 1 reason')
+      ).toBeVisible()
+      expect(
+        within(screen.getByRole('group', { name: 'error_message' })).getByText(
+          't1 trial 1 error'
+        )
+      ).toBeVisible()
+
+      const switcher = screen.getByRole('radiogroup', {
+        name: 'Comparison diff view',
+      })
+      await fireEvent.click(
+        within(switcher).getByRole('radio', { name: 'Unified diff' })
+      )
+      const outputGroup = screen.getByRole('group', {
+        name: 'output comparison',
+      })
+      expect(
+        within(outputGroup).getByRole('region', { name: /Unified diff$/ })
+      ).toBeVisible()
+      expect(
+        Array.from(outputGroup.querySelectorAll('ins')).map(
+          el => el.textContent
+        )
+      ).toEqual(['beta'])
+
+      // Switch Trial 1 -> Trial 2 and confirm Unified diff stays active.
+      await fireEvent.click(trialPicker)
+      await fireEvent.click(
+        within(
+          screen.getByRole('group', { name: 'Comparison trial options' })
+        ).getByRole('button', { name: 'Trial 2' })
+      )
+      expect(trialPicker).toHaveTextContent('Trial 2')
+      expect(
+        within(switcher).getByRole('radio', { name: 'Unified diff' })
+      ).toHaveAttribute('aria-checked', 'true')
+      expect(
+        within(screen.getByRole('group', { name: 'error_message' })).getByText(
+          'base trial 2 error'
+        )
+      ).toBeVisible()
+      expect(
+        Array.from(outputGroup.querySelectorAll('ins')).map(
+          el => el.textContent
+        )
+      ).toEqual(['fix'])
+
+      // Swap Compared model to o3-mini and verify Trial 2 stays selected.
+      await fireEvent.click(
+        screen.getByRole('button', { name: 'Compared model claude-sonnet' })
+      )
+      await fireEvent.click(
+        within(
+          screen.getByRole('group', { name: 'Comparison model options' })
+        ).getByRole('button', { name: 'vs o3-mini' })
+      )
+      expect(onSelectTargetRun).toHaveBeenCalledWith('run-t2')
+
+      await view.rerender({
+        component: EvalCompareDetails,
+        componentProps: {
+          model: fullModel,
+          row: fullModel.rows[0]!,
+          activeTargetRunID: 'run-t2',
+          runColors,
+          onSelectTargetRun,
+        },
+      })
+      expect(trialPicker).toHaveTextContent('Trial 2')
+      const trial2O3 = screen.getByRole('group', {
+        name: 'reward trial 2 comparison',
+      })
+      expect(within(trial2O3).getByText('o3-mini trial 2 reason')).toBeVisible()
+      expect(
+        within(
+          screen.getByRole('group', { name: 'output comparison' })
+        ).getByText('Target2 line two')
+      ).toBeVisible()
+
+      view.unmount()
+    } finally {
+      clientWidthSpy.mockRestore()
+    }
   })
 })
