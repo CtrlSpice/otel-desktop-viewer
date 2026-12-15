@@ -3,24 +3,25 @@ processors:
   redaction:
     blocked_key_patterns:
       # Anchored key segments avoid matching gen_ai.usage.input_tokens and IDs.
-      - '(?i)(^|[._-])(authorization|proxy[_-]?authorization|api[_-]?key|access[_-]?token|refresh[_-]?token|id[_-]?token|session[_-]?token|auth[_-]?token|client[_-]?secret|secret[_-]?access[_-]?key|password|passwd|secret|private[_-]?key|cookie|set[_-]?cookie|token)$'
-      - '[a-z0-9](?:Authorization|ApiKey|APIKey|AccessToken|RefreshToken|IdToken|IDToken|SessionToken|AuthToken|BearerToken|ClientSecret|SecretAccessKey|Password|Passwd|Secret|PrivateKey|Cookie|SetCookie|Token)$'
+      - '(?i)(^|[._-])(authorization|proxy[_-]?authorization|api[_-]?key|access[_-]?token|refresh[_-]?token|id[_-]?token|session[_-]?token|auth[_-]?token|bearer[_-]?token|client[_-]?secret|secret[_-]?access[_-]?key|secret[_-]?key|signing[_-]?key|encryption[_-]?key|password|passwd|secret|private[_-]?key|cookie|set[_-]?cookie|token)$'
+      - '[a-z0-9](?:Authorization|ApiKey|APIKey|AccessToken|RefreshToken|IdToken|IDToken|SessionToken|AuthToken|BearerToken|ClientSecret|SecretAccessKey|SecretKey|SigningKey|EncryptionKey|Password|Passwd|Secret|PrivateKey|Cookie|SetCookie|Token)$'
       - '(?i)^(access|refresh)$'
     blocked_values:
-      # PEM private keys, including multiline values.
-      - '(?s)-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY-----.*?-----END (?:[A-Z0-9]+ )*PRIVATE KEY-----'
+      # PEM and PGP private keys, including multiline values.
+      - '(?s)-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY(?: BLOCK)?-----.*?-----END (?:[A-Z0-9]+ )*PRIVATE KEY(?: BLOCK)?-----'
       # Authorization credentials and credentialed connection URLs (viewer policy).
       - '(?i)\bBearer\s+[A-Za-z0-9._~+/=-]+'
       - '\bBasic\s+[A-Za-z0-9+/]{8,}={0,2}'
+      - '(?i)\b(?:proxy[_-]?)?authorization\s*[:=]\s*(?:token|api[_-]?key|oauth|digest|bot|hawk|dpop|mac|signature|aws4-hmac-sha256|scram-sha-(?:1|256)|negotiate|hoba|mutual|vapid)\s+[^\s,;&}\]"''\\]+'
       - '(?i)\b(?:postgres(?:ql)?|mysql|mariadb|mongodb(?:\+srv)?|redis|rediss|amqp|amqps|clickhouse|sqlserver|mssql|nats|wss?|https?)://[^\s/?#@''"`,()\[\]<>\\&;|{}]*:[^\s/?#''"`,()\[\]<>\\&;|{}]+@'
       # Token shapes adapted from Gitleaks v8.30.1 (MIT) and viewer rules.
       # See third_party/gitleaks/README.md for the pinned source and rule IDs.
       # jwt
-      - '\bey[a-zA-Z0-9]{17,}\.ey[a-zA-Z0-9/\\_-]{17,}\.(?:[a-zA-Z0-9/\\_-]{10,}={0,2})?'
-      # openai-api-key (T3BlbkFJ keys plus sk-proj-, sk-svcacct-, and sk-admin-)
-      - '\b(?:sk-(?:proj|svcacct|admin)-[A-Za-z0-9_-]{48,}|sk-[a-zA-Z0-9]{20}T3BlbkFJ[a-zA-Z0-9]{20}\b)'
+      - '\bey[A-Za-z0-9_-]{10,}\.ey[A-Za-z0-9/\\_-]{10,}\.(?:[A-Za-z0-9/\\_-]{10,}={0,2})?'
+      # openai-api-key (T3BlbkFJ keys plus sk-proj-, sk-svcacct-, sk-admin-, and sk-None-)
+      - '\b(?:sk-(?:proj|svcacct|admin|None)-[A-Za-z0-9_-]{20,}|sk-[a-zA-Z0-9]{20}T3BlbkFJ[a-zA-Z0-9]{20}\b)'
       # anthropic-api-key, anthropic-admin-api-key
-      - '\bsk-ant-(?:api03|admin01)-[a-zA-Z0-9_\-]{93}AA'
+      - '\bsk-ant-(?:api|admin|oat|ort)[0-9]{2}-[A-Za-z0-9_-]{20,}'
       # gcp-api-key (covers Google Cloud and Gemini API keys)
       - '\bAIza[0-9A-Za-z_-]{35}'
       # aws-access-token
@@ -28,7 +29,7 @@ processors:
       # huggingface-access-token, huggingface-organization-api-token
       - '\b(?:hf|api_org)_[A-Za-z0-9]{34}\b'
       # openrouter-api-key (viewer policy)
-      - '\bsk-or-v1-[a-f0-9]{64}\b'
+      - '\bsk-or-v[0-9]+-[A-Za-z0-9_-]{32,}'
       # groq-api-key (viewer policy)
       - '\bgsk_[A-Za-z0-9]{48,56}\b'
       # github-pat, github-oauth, github-app-token, github-refresh-token
@@ -42,7 +43,7 @@ processors:
       # Secret key assigned an array or object in a raw string: mask the whole
       # string because a regular expression cannot balance nested brackets.
       - >-
-        (?is)^.*(?:(?:^|[^A-Za-z0-9])(?:authorization|proxy[_-]?authorization|api[_-]?key|access[_-]?token|refresh[_-]?token|id[_-]?token|session[_-]?token|auth[_-]?token|client[_-]?secret|secret[_-]?access[_-]?key|password|passwd|secret|private[_-]?key|cookie|set[_-]?cookie|token)|(?:^|[^A-Za-z0-9_.-])(?:access|refresh))["']?\s*[:=]\s*[\[{].*$
+        (?s)^.*(?:(?i:(?:^|[^A-Za-z0-9])(?:authorization|proxy[_-]?authorization|api[_-]?key|access[_-]?token|refresh[_-]?token|id[_-]?token|session[_-]?token|auth[_-]?token|bearer[_-]?token|client[_-]?secret|secret[_-]?access[_-]?key|secret[_-]?key|signing[_-]?key|encryption[_-]?key|password|passwd|secret|private[_-]?key|cookie|set[_-]?cookie|token))|[A-Za-z0-9]*[a-z0-9](?:Authorization|ApiKey|APIKey|AccessToken|RefreshToken|IdToken|IDToken|SessionToken|AuthToken|BearerToken|ClientSecret|SecretAccessKey|SecretKey|SigningKey|EncryptionKey|Password|Passwd|Secret|PrivateKey|Cookie|SetCookie|Token)|(?i:(?:^|[^A-Za-z0-9_.-])(?:access|refresh)))(?:\\?["'])?\s*[:=]\s*[\[{].*$
       # Scalar secret assignment in JSON text, query strings, or shell output.
       - >-
-        (?i)(?:(?:^|[^A-Za-z0-9])(?:authorization|proxy[_-]?authorization|api[_-]?key|access[_-]?token|refresh[_-]?token|id[_-]?token|session[_-]?token|auth[_-]?token|client[_-]?secret|secret[_-]?access[_-]?key|password|passwd|secret|private[_-]?key|cookie|set[_-]?cookie|token)|(?:^|[^A-Za-z0-9_.-])(?:access|refresh))["']?\s*[:=]\s*(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s,;&}\]]+)
+        (?:(?i:(?:^|[^A-Za-z0-9])(?:authorization|proxy[_-]?authorization|api[_-]?key|access[_-]?token|refresh[_-]?token|id[_-]?token|session[_-]?token|auth[_-]?token|bearer[_-]?token|client[_-]?secret|secret[_-]?access[_-]?key|secret[_-]?key|signing[_-]?key|encryption[_-]?key|password|passwd|secret|private[_-]?key|cookie|set[_-]?cookie|token))|[A-Za-z0-9]*[a-z0-9](?:Authorization|ApiKey|APIKey|AccessToken|RefreshToken|IdToken|IDToken|SessionToken|AuthToken|BearerToken|ClientSecret|SecretAccessKey|SecretKey|SigningKey|EncryptionKey|Password|Passwd|Secret|PrivateKey|Cookie|SetCookie|Token)|(?i:(?:^|[^A-Za-z0-9_.-])(?:access|refresh)))(?:\\?["'])?\s*[:=]\s*(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|\\"(?:\\\\\\\\|\\\\\\"|\\\\|\\[^"\\]|[^"\\])*\\"|[^\s,;&}\]]+)

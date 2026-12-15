@@ -8,6 +8,7 @@ import (
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store"
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/ingest"
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/stats"
+	"github.com/CtrlSpice/otel-desktop-viewer/internal/redaction"
 	"go.uber.org/zap"
 	"golang.org/x/exp/jsonrpc2"
 )
@@ -20,6 +21,7 @@ const ArrowStreamContentType = "application/vnd.apache.arrow.stream"
 type Handler struct {
 	store      *store.Store
 	discover   func() map[string]any
+	redactor   func() *redaction.Redactor
 	logger     *zap.Logger
 	homeValues homeValueReferences
 }
@@ -30,6 +32,19 @@ func NewHandler(store *store.Store, logger *zap.Logger) *Handler {
 
 func (h *Handler) SetDiscoverDocument(fn func() map[string]any) {
 	h.discover = fn
+}
+
+func (h *Handler) SetRedactorProvider(fn func() *redaction.Redactor) {
+	h.redactor = fn
+}
+
+func (h *Handler) activeRedactor() (*redaction.Redactor, error) {
+	if h.redactor != nil {
+		if r := h.redactor(); r != nil {
+			return r, nil
+		}
+	}
+	return redaction.Default()
 }
 
 // handleStoreError maps store errors to JSON-RPC codes and logs only unexpected

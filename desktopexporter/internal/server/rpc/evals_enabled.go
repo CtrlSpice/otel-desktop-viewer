@@ -15,6 +15,7 @@ import (
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/evals"
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/search"
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/searchindex"
+	"go.uber.org/zap"
 	"golang.org/x/exp/jsonrpc2"
 )
 
@@ -691,10 +692,15 @@ func (h *Handler) addEvalTag(ctx context.Context, req *jsonrpc2.Request) (any, e
 	if err != nil {
 		return nil, err
 	}
+	redactor, err := h.activeRedactor()
+	if err != nil {
+		h.logger.Error("loading active redactor for eval tag", zap.Error(err))
+		return nil, jsonrpc2.ErrInternal
+	}
 	var out evals.EvalTagMutationResult
 	if err := h.store.WithDBWrite(func(db *sql.DB) error {
 		var innerErr error
-		out, innerErr = evals.AddTag(ctx, db, scopeKind, evaluation, scopeKey, tag)
+		out, innerErr = evals.AddTagWithRedactor(ctx, db, scopeKind, evaluation, scopeKey, tag, redactor)
 		return innerErr
 	}); err != nil {
 		return nil, h.handleStoreError(ctx, err)
@@ -707,10 +713,15 @@ func (h *Handler) removeEvalTag(ctx context.Context, req *jsonrpc2.Request) (any
 	if err != nil {
 		return nil, err
 	}
+	redactor, err := h.activeRedactor()
+	if err != nil {
+		h.logger.Error("loading active redactor for eval tag removal", zap.Error(err))
+		return nil, jsonrpc2.ErrInternal
+	}
 	var out evals.EvalTagMutationResult
 	if err := h.store.WithDBWrite(func(db *sql.DB) error {
 		var innerErr error
-		out, innerErr = evals.RemoveTag(ctx, db, scopeKind, evaluation, scopeKey, tag)
+		out, innerErr = evals.RemoveTagWithRedactor(ctx, db, scopeKind, evaluation, scopeKey, tag, redactor)
 		return innerErr
 	}); err != nil {
 		return nil, h.handleStoreError(ctx, err)
@@ -723,10 +734,15 @@ func (h *Handler) setEvalNote(ctx context.Context, req *jsonrpc2.Request) (any, 
 	if err != nil {
 		return nil, err
 	}
+	redactor, err := h.activeRedactor()
+	if err != nil {
+		h.logger.Error("loading active redactor for eval note", zap.Error(err))
+		return nil, jsonrpc2.ErrInternal
+	}
 	var out evals.EvalNoteMutationResult
 	if err := h.store.WithDBWrite(func(db *sql.DB) error {
 		var innerErr error
-		out, innerErr = evals.SetNote(ctx, db, scopeKind, evaluation, scopeKey, note)
+		out, innerErr = evals.SetNoteWithRedactor(ctx, db, scopeKind, evaluation, scopeKey, note, redactor)
 		return innerErr
 	}); err != nil {
 		return nil, h.handleStoreError(ctx, err)

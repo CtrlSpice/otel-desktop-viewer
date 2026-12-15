@@ -29,11 +29,13 @@ fields keep their types and values.
   containers, with `****`. Matching ignores case on whole keys and trailing `.`,
   `_` or `-` segments (such as `http.request.header.authorization` or
   `clientSecret`), plus bare `access` and `refresh` keys. Covered names include
-  authorization, API keys, tokens, client secrets, passwords, private keys,
-  cookies and `secret`. Identifiers and counters such as `credentialID`,
-  `token_count` and `gen_ai.usage.input_tokens` stay untouched.
+  authorization, API keys, secret keys, signing keys, encryption keys, tokens,
+  client secrets, passwords, private keys, cookies and `secret`. Identifiers and
+  counters such as `credentialID`, `token_count` and `gen_ai.usage.input_tokens`
+  stay untouched.
 - **Blocked values** replace each match in a string with `****`. Covered shapes
-  include Bearer and Basic credentials, PEM private keys, JWTs, credentialed
+  include Bearer, Basic and other HTTP authorization credentials, PEM and PGP
+  private keys, JWTs, credentialed
   URLs (`postgres://user:pass@host` becomes `****host`), secret `key=value` or
   `"key":"value"` assignments in strings, and OpenAI, Anthropic, Google Cloud,
   Gemini, AWS, Hugging Face, OpenRouter, Groq, GitHub and Slack tokens
@@ -42,7 +44,7 @@ fields keep their types and values.
 ## Limits
 
 Unknown token formats, encoded or escaped secrets (such as raw base64 without
-`Basic ` or double-escaped JSON quotes) and unlabelled secret strings are not
+`Basic ` or multiply escaped JSON quotes) and unlabelled secret strings are not
 masked. Benign values under secret-named keys are still masked.
 
 Structural fields are not scanned, including trace and span IDs, `tracestate`,

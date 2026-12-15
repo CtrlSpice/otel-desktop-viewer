@@ -16,6 +16,7 @@ import (
 	"syscall"
 
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/evals"
+	"github.com/CtrlSpice/otel-desktop-viewer/internal/redaction"
 	"go.uber.org/zap"
 )
 
@@ -70,6 +71,13 @@ func (s *Server) evalsImportHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	redactor, err := s.activeRedactor()
+	if err != nil {
+		s.logger.Error("loading active redactor for Evals import", zap.Error(err))
+		writeEvalImportError(w, http.StatusInternalServerError, "Could not initialize redactor")
+		return
+	}
+
 	r.Body = http.MaxBytesReader(w, r.Body, maxEvalImportUploadBytes)
 
 	tmpDir, err := os.MkdirTemp("", "otel-evals-import-*")
@@ -98,14 +106,7 @@ func (s *Server) evalsImportHandler(w http.ResponseWriter, r *http.Request) {
 			writeEvalImportError(w, http.StatusInternalServerError, "Could not stage evaluation import upload")
 			return
 		}
-		writeEvalImportError(w, http.StatusBadRequest, cleanEvalImportError(spoolErr, tmpDir))
-		return
-	}
-
-	redactor, err := s.activeRedactor()
-	if err != nil {
-		s.logger.Error("loading active redactor for Evals import", zap.Error(err))
-		writeEvalImportError(w, http.StatusInternalServerError, "Could not initialize redactor")
+		writeEvalImportError(w, http.StatusBadRequest, cleanEvalImportError(spoolErr, tmpDir, redactor))
 		return
 	}
 
@@ -118,7 +119,7 @@ func (s *Server) evalsImportHandler(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if errors.Is(err, evals.ErrInvalidContainer) || errors.Is(err, evals.ErrSQLiteInvalid) {
-			writeEvalImportError(w, http.StatusBadRequest, cleanEvalImportError(err, tmpDir))
+			writeEvalImportError(w, http.StatusBadRequest, cleanEvalImportError(err, tmpDir, redactor))
 			return
 		}
 		s.logger.Error("importing evaluation container", zap.Error(err))
@@ -430,7 +431,7 @@ func isSubpathOf(root, candidate string) bool {
 	return rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) && rel != "."
 }
 
-func cleanEvalImportError(err error, tmpDir string) string {
+func cleanEvalImportError(err error, tmpDir string, redactor *redaction.Redactor) string {
 	msg := err.Error()
 	stripDirForms := func(dir string) {
 		if dir == "" {
@@ -447,6 +448,9 @@ func cleanEvalImportError(err error, tmpDir string) string {
 			stripDirForms(resolved)
 		}
 		stripDirForms(tmpDir)
+	}
+	if redactor != nil {
+		msg = redactor.String(msg)
 	}
 	if idx := strings.IndexByte(msg, '\n'); idx >= 0 {
 		msg = msg[:idx]

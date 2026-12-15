@@ -10,6 +10,8 @@ import (
 	"time"
 	"unicode"
 	"unicode/utf8"
+
+	"github.com/CtrlSpice/otel-desktop-viewer/internal/redaction"
 )
 
 const (
@@ -72,15 +74,29 @@ type EvalTagListResult struct {
 	Tags []EvalTagSummary `json:"tags"`
 }
 
+func validateRawEvalTag(raw string) error {
+	if !utf8.ValidString(raw) {
+		return ErrInvalidEvalTag
+	}
+	for _, ch := range raw {
+		if unicode.IsControl(ch) {
+			return ErrInvalidEvalTag
+		}
+	}
+	return nil
+}
+
+func resolveAnnotationRedactor(r *redaction.Redactor) (*redaction.Redactor, error) {
+	if r != nil {
+		return r, nil
+	}
+	return redaction.Default()
+}
+
 // NormalizeEvalTag collapses internal whitespace, trims ends, lowercases, and enforces length and control-character checks.
 func NormalizeEvalTag(raw string) (string, error) {
-	if !utf8.ValidString(raw) {
-		return "", ErrInvalidEvalTag
-	}
-	for _, r := range raw {
-		if unicode.IsControl(r) {
-			return "", ErrInvalidEvalTag
-		}
+	if err := validateRawEvalTag(raw); err != nil {
+		return "", err
 	}
 	collapsed := strings.Join(strings.Fields(raw), " ")
 	norm := strings.ToLower(collapsed)
@@ -207,7 +223,19 @@ func readTargetTagsTx(ctx context.Context, tx *sql.Tx, scopeKind, evaluation, sc
 
 // AddTag normalizes and attaches one local tag to an existing experiment or case target.
 func AddTag(ctx context.Context, db *sql.DB, scopeKind, evaluation, scopeKey, tag string) (EvalTagMutationResult, error) {
-	normTag, err := NormalizeEvalTag(tag)
+	return AddTagWithRedactor(ctx, db, scopeKind, evaluation, scopeKey, tag, nil)
+}
+
+// AddTagWithRedactor redacts, normalizes, and attaches one local tag to an existing experiment or case target.
+func AddTagWithRedactor(ctx context.Context, db *sql.DB, scopeKind, evaluation, scopeKey, tag string, redactor *redaction.Redactor) (EvalTagMutationResult, error) {
+	if err := validateRawEvalTag(tag); err != nil {
+		return EvalTagMutationResult{}, err
+	}
+	activeRedactor, err := resolveAnnotationRedactor(redactor)
+	if err != nil {
+		return EvalTagMutationResult{}, err
+	}
+	normTag, err := NormalizeEvalTag(activeRedactor.String(tag))
 	if err != nil {
 		return EvalTagMutationResult{}, err
 	}
@@ -255,9 +283,22 @@ func AddTag(ctx context.Context, db *sql.DB, scopeKind, evaluation, scopeKey, ta
 
 // RemoveTag detaches one local tag from an experiment or case target.
 func RemoveTag(ctx context.Context, db *sql.DB, scopeKind, evaluation, scopeKey, tag string) (EvalTagMutationResult, error) {
-	normTag, err := NormalizeEvalTag(tag)
+	return RemoveTagWithRedactor(ctx, db, scopeKind, evaluation, scopeKey, tag, nil)
+}
+
+// RemoveTagWithRedactor detaches one local tag from an experiment or case target, matching a legacy raw tag before its redacted form.
+func RemoveTagWithRedactor(ctx context.Context, db *sql.DB, scopeKind, evaluation, scopeKey, tag string, redactor *redaction.Redactor) (EvalTagMutationResult, error) {
+	if err := validateRawEvalTag(tag); err != nil {
+		return EvalTagMutationResult{}, err
+	}
+	activeRedactor, err := resolveAnnotationRedactor(redactor)
 	if err != nil {
 		return EvalTagMutationResult{}, err
+	}
+	normRaw, rawErr := NormalizeEvalTag(tag)
+	normRedacted, redErr := NormalizeEvalTag(activeRedactor.String(tag))
+	if rawErr != nil && redErr != nil {
+		return EvalTagMutationResult{}, ErrInvalidEvalTag
 	}
 	if strings.TrimSpace(scopeKey) == "" || (strings.TrimSpace(scopeKind) != AnnotationScopeExperiment && strings.TrimSpace(scopeKind) != AnnotationScopeCase) {
 		return EvalTagMutationResult{}, ErrInvalidEvalAnnotationScope
@@ -275,12 +316,33 @@ func RemoveTag(ctx context.Context, db *sql.DB, scopeKind, evaluation, scopeKey,
 	}
 
 	nowMs := time.Now().UnixMilli()
-	if _, err := tx.ExecContext(ctx, `
-		delete from eval_tags
-		where scope_kind = $1 and evaluation = $2 and scope_key = $3 and tag = $4`,
-		kind, evalName, key, normTag,
-	); err != nil {
-		return EvalTagMutationResult{}, err
+	deleteTag := ""
+	if rawErr == nil {
+		var rawExists bool
+		if err := tx.QueryRowContext(ctx, `
+			select exists(
+				select 1 from eval_tags
+				where scope_kind = $1 and evaluation = $2 and scope_key = $3 and tag = $4
+			)`,
+			kind, evalName, key, normRaw,
+		).Scan(&rawExists); err != nil {
+			return EvalTagMutationResult{}, err
+		}
+		if rawExists {
+			deleteTag = normRaw
+		}
+	}
+	if deleteTag == "" && redErr == nil && (rawErr != nil || normRedacted != normRaw) {
+		deleteTag = normRedacted
+	}
+	if deleteTag != "" {
+		if _, err := tx.ExecContext(ctx, `
+			delete from eval_tags
+			where scope_kind = $1 and evaluation = $2 and scope_key = $3 and tag = $4`,
+			kind, evalName, key, deleteTag,
+		); err != nil {
+			return EvalTagMutationResult{}, err
+		}
 	}
 
 	tags, err := readTargetTagsTx(ctx, tx, kind, evalName, key)
@@ -301,10 +363,22 @@ func RemoveTag(ctx context.Context, db *sql.DB, scopeKind, evaluation, scopeKey,
 
 // SetNote saves a trimmed note or deletes the note row when empty.
 func SetNote(ctx context.Context, db *sql.DB, scopeKind, evaluation, scopeKey, note string) (EvalNoteMutationResult, error) {
+	return SetNoteWithRedactor(ctx, db, scopeKind, evaluation, scopeKey, note, nil)
+}
+
+// SetNoteWithRedactor redacts and saves a trimmed note or deletes the note row when empty.
+func SetNoteWithRedactor(ctx context.Context, db *sql.DB, scopeKind, evaluation, scopeKey, note string, redactor *redaction.Redactor) (EvalNoteMutationResult, error) {
 	if strings.TrimSpace(scopeKey) == "" || (strings.TrimSpace(scopeKind) != AnnotationScopeExperiment && strings.TrimSpace(scopeKind) != AnnotationScopeCase) {
 		return EvalNoteMutationResult{}, ErrInvalidEvalAnnotationScope
 	}
-	normNote, err := NormalizeEvalNote(note)
+	if !utf8.ValidString(note) {
+		return EvalNoteMutationResult{}, ErrEvalNoteTooLong
+	}
+	activeRedactor, err := resolveAnnotationRedactor(redactor)
+	if err != nil {
+		return EvalNoteMutationResult{}, err
+	}
+	normNote, err := NormalizeEvalNote(activeRedactor.String(note))
 	if err != nil {
 		return EvalNoteMutationResult{}, err
 	}
