@@ -3950,7 +3950,7 @@ describe('EvalsWorkspace and EvalRunTree', () => {
     rapidView.unmount()
   })
 
-  it('renders zero .eval-dot elements in EvalRunTree grader cells, keeps qualifiers subtle, and omits (Fail) when grade.passed is null', async () => {
+  it('renders semantic .eval-dot--fail markers on failing EvalRunTree grader cells, keeps qualifiers subtle, and omits (Fail) when grade.passed is null', async () => {
     setTestUrl('/evals/run-grader-dots')
     const baseDetail = makeGpt5Detail()
     const runSummary: EvalRunSummary = {
@@ -4076,15 +4076,18 @@ describe('EvalsWorkspace and EvalRunTree', () => {
       name: 'grader-cleanup-run test cases',
     })
 
-    // Zero .eval-dot elements inside any grader cell (body or totals footer).
-    expect(grid.querySelectorAll('.eval-grader-cell .eval-dot')).toHaveLength(0)
-    expect(grid.querySelectorAll('td .eval-dot')).toHaveLength(0)
+    // Semantic fail dots render only on failing/errored grader cells, never on passing cells.
+    expect(
+      grid.querySelectorAll('.eval-grader-cell .eval-dot--fail')
+    ).toHaveLength(2)
 
     const passRow = grid.querySelector(
       'tr[data-eval-row-id="case:case-pass"]'
     ) as HTMLElement
     const passCell = passRow.querySelector('.eval-grader-cell') as HTMLElement
     expect(passCell.textContent?.trim()).toBe('1.00 (Pass)')
+    expect(passCell).not.toHaveClass('eval-grader-cell--fail')
+    expect(passCell.querySelector('.eval-dot')).toBeNull()
     expect(
       passCell.querySelector('.eval-grader-cell__qual')?.textContent?.trim()
     ).toBe('(Pass)')
@@ -4094,6 +4097,8 @@ describe('EvalsWorkspace and EvalRunTree', () => {
     ) as HTMLElement
     const failCell = failRow.querySelector('.eval-grader-cell') as HTMLElement
     expect(failCell.textContent?.trim()).toBe('0.33 (Fail)')
+    expect(failCell).toHaveClass('eval-grader-cell--fail')
+    expect(failCell.querySelector('.eval-dot--fail')).not.toBeNull()
     expect(
       failCell.querySelector('.eval-grader-cell__qual')?.textContent?.trim()
     ).toBe('(Fail)')
@@ -4112,6 +4117,8 @@ describe('EvalsWorkspace and EvalRunTree', () => {
       '.eval-grader-cell'
     ) as HTMLElement
     expect(scoreOnlyCell.textContent?.trim()).toBe('0.25')
+    expect(scoreOnlyCell).toHaveClass('eval-grader-cell--fail')
+    expect(scoreOnlyCell.querySelector('.eval-dot--fail')).not.toBeNull()
     expect(scoreOnlyCell.querySelector('.eval-grader-cell__qual')).toBeNull()
 
     // Missing grade on status-failed case keeps run colour in tree gutter (no fake grader dot or text).
@@ -10288,6 +10295,234 @@ describe('EvalsWorkspace and EvalRunTree', () => {
       'reward',
       'Duration',
     ])
+
+    view.unmount()
+  })
+
+  it('re-hydrates an unhydrated multi-repeat case when reopened with an expanded repeat in openInnerKeys', async () => {
+    const baseDetail = makeGpt5Detail()
+    const repeatRun: EvalRunDetail = {
+      ...baseDetail,
+      id: 'run-reopen-repeat',
+      name: 'reopen-repeat-run',
+      repeatCount: 2,
+      cases: [
+        {
+          ...baseDetail.cases[1]!,
+          id: 'case-reopen-rep',
+          name: 'reopen-rep-case',
+          results: baseDetail.cases[1]!.results.slice(0, 2).map((res, idx) => ({
+            ...res,
+            id: `reopen-r-${idx + 1}`,
+            caseID: 'case-reopen-rep',
+            repeatIndex: idx,
+            stepCount: 3,
+            steps: [],
+          })),
+        },
+      ],
+    }
+
+    const onRequestCaseSteps = vi.fn()
+    const view = renderWithContexts(EvalRunTree, {
+      run: repeatRun,
+      hasActiveSearch: false,
+      onRequestCaseSteps,
+    })
+
+    const rep1Row = document.querySelector(
+      'tr[data-eval-row-id="case:case-reopen-rep:rep:reopen-r-1"]'
+    ) as HTMLElement
+    await fireEvent.click(
+      within(rep1Row).getByRole('button', { name: 'Expand Trial 1, 3 steps' })
+    )
+    expect(onRequestCaseSteps).toHaveBeenCalledWith(
+      repeatRun.id,
+      'case-reopen-rep'
+    )
+
+    const caseRow = document.querySelector(
+      'tr[data-eval-row-id="case:case-reopen-rep"]'
+    ) as HTMLElement
+    await fireEvent.click(
+      within(caseRow).getByRole('button', {
+        name: 'Collapse reopen-rep-case, 2 repeats',
+      })
+    )
+    onRequestCaseSteps.mockClear()
+
+    await fireEvent.click(
+      within(caseRow).getByRole('button', {
+        name: 'Expand reopen-rep-case, 2 repeats',
+      })
+    )
+    expect(onRequestCaseSteps).toHaveBeenCalledWith(
+      repeatRun.id,
+      'case-reopen-rep'
+    )
+
+    view.unmount()
+  })
+
+  it('resolves 3-run compare target and caseID when absent from baseRun or targetRuns[0] and keeps vs picker + Retry on detail error', async () => {
+    const template = makeGpt5Detail()
+    const [baseSumTemplate] = makeSummaryRuns()
+
+    const makeCaseItem = (
+      id: string,
+      sourceCaseID: string,
+      name: string,
+      ordinal: number,
+      output: string
+    ): EvalRunDetail['cases'][number] => ({
+      ...template.cases[0]!,
+      id,
+      sourceCaseID,
+      name,
+      ordinal,
+      results: [
+        {
+          ...template.cases[0]!.results[0]!,
+          id: `res-${id}`,
+          caseID: id,
+          output: { kind: 'string', value: output },
+          steps: [],
+        },
+      ],
+    })
+
+    const baseDetail: EvalRunDetail = {
+      ...template,
+      id: 'run-base-sparse',
+      name: 'base-sparse',
+      model: 'gpt-5',
+      comparableRunIDs: ['run-t1-sparse', 'run-t2-sparse'],
+      cases: [
+        makeCaseItem('b-a', 'src-a', 'case-a', 0, 'base output a'),
+        makeCaseItem('b-b', 'src-b', 'case-b', 1, 'base output b'),
+      ],
+    }
+    const t1Detail: EvalRunDetail = {
+      ...template,
+      id: 'run-t1-sparse',
+      name: 'target-1-sparse',
+      model: 'claude-sonnet',
+      comparableRunIDs: ['run-base-sparse', 'run-t2-sparse'],
+      cases: [makeCaseItem('t1-a', 'src-a', 'case-a', 0, 't1 output a')],
+    }
+    const t2Detail: EvalRunDetail = {
+      ...template,
+      id: 'run-t2-sparse',
+      name: 'target-2-sparse',
+      model: 'o3-mini',
+      comparableRunIDs: ['run-base-sparse', 'run-t1-sparse'],
+      cases: [
+        makeCaseItem('t2-a', 'src-a', 'case-a', 0, 't2 output a'),
+        makeCaseItem('t2-b', 'src-b', 'case-b', 1, 't2 output b'),
+        makeCaseItem('t2-c', 'src-c', 'case-c', 2, 't2 only output c'),
+      ],
+    }
+    const summaries: EvalRunSummary[] = [baseDetail, t1Detail, t2Detail].map(
+      detail => ({
+        ...baseSumTemplate,
+        id: detail.id,
+        name: detail.name,
+        model: detail.model,
+        caseCount: detail.cases.length,
+        resultCount: detail.cases.length,
+      })
+    )
+
+    let failCaseC = false
+    listEvalRuns.mockResolvedValue(summaries)
+    getEvalRun.mockImplementation(async (id: string) => {
+      if (id === t1Detail.id) return stripRunToView(t1Detail)
+      if (id === t2Detail.id) return stripRunToView(t2Detail)
+      return stripRunToView(baseDetail)
+    })
+    getEvalCase.mockImplementation(
+      async (runIDs: readonly string[], caseID: string) => {
+        if (failCaseC) {
+          throw new JsonRpcError(-32004, 'case not found')
+        }
+        const detail = buildCaseDetailFromRuns(
+          [baseDetail, t1Detail, t2Detail],
+          runIDs,
+          caseID
+        )
+        if (detail.casesByRunID.size === 0) {
+          throw new JsonRpcError(-32004, 'case not found')
+        }
+        return detail
+      }
+    )
+
+    setTestUrl('/evals/run-base-sparse?compare=run-t1-sparse,run-t2-sparse')
+    const view = renderWithContexts(EvalsWorkspace)
+
+    const grid = await screen.findByRole('treegrid', {
+      name: 'Evaluation run comparison',
+    })
+    await waitFor(() => {
+      expect(getEvalCase).toHaveBeenCalledWith(
+        ['run-base-sparse', 'run-t1-sparse'],
+        'b-a',
+        expect.anything()
+      )
+    })
+
+    // Focus target-1 explicitly via vs picker on case-a.
+    const vsTrigger = await screen.findByRole('button', {
+      name: 'Compared model target-1-sparse',
+    })
+    await fireEvent.click(vsTrigger)
+    const vsMenu = screen.getByRole('group', {
+      name: 'Comparison model options',
+    })
+    await fireEvent.click(
+      within(vsMenu).getByRole('button', { name: 'vs target-1-sparse' })
+    )
+
+    // Click case-c (absent from both baseRun and target-1, present only in target-2 with id t2-c).
+    // activeCompareTargetRunID must fall back to target-2 and request its UUID t2-c.
+    getEvalCase.mockClear()
+    const caseCRow = grid.querySelector<HTMLElement>(
+      'tr[data-eval-compare-row-id="case:t2-c"]'
+    )!
+    await fireEvent.click(caseCRow)
+    await waitFor(() => {
+      expect(getEvalCase).toHaveBeenCalledWith(
+        ['run-base-sparse', 'run-t2-sparse'],
+        't2-c',
+        expect.anything()
+      )
+    })
+    expect(await screen.findByText('t2 only output c')).toBeVisible()
+
+    // Click case-b (present in baseRun and target-2, absent from focused target-1):
+    // because baseRun has case-b, focused target-1 stays selected and base UUID b-b resolves cleanly.
+    getEvalCase.mockClear()
+    const caseBRow = grid.querySelector<HTMLElement>(
+      'tr[data-eval-compare-row-id="case:b-b"]'
+    )!
+    await fireEvent.click(caseBRow)
+    await waitFor(() => {
+      expect(getEvalCase).toHaveBeenCalledWith(
+        ['run-base-sparse', 'run-t1-sparse'],
+        'b-b',
+        expect.anything()
+      )
+    })
+
+    // When getEvalCase fails for a selected case and clears displayedCase, EvalCompareDetails keeps its vs picker and Retry banner.
+    failCaseC = true
+    await fireEvent.click(caseCRow)
+    const alert = await screen.findByRole('alert')
+    expect(alert).toHaveTextContent('Could not load test case details.')
+    expect(within(alert).getByRole('button', { name: 'Retry' })).toBeVisible()
+    expect(
+      screen.getByRole('button', { name: 'Compared model target-2-sparse' })
+    ).toBeVisible()
 
     view.unmount()
   })

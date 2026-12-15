@@ -3706,26 +3706,31 @@ export function resolveCompareTargetRunID(
 ): string | null {
   if (!model || model.targetRuns.length === 0) return null
   const parsed = parseCompareRowID(selectedRowID)
+  const caseID = parsed?.caseID ?? model.rows[0]?.caseID ?? null
+  const row = caseID
+    ? model.rows.find(candidate => candidate.caseID === caseID)
+    : model.rows[0]
   if (
     parsed &&
     (parsed.kind === 'run' ||
       parsed.kind === 'repeat' ||
       parsed.kind === 'step') &&
     parsed.runID !== model.baseRun.id &&
-    model.targetRuns.some(run => run.id === parsed.runID)
+    model.targetRuns.some(run => run.id === parsed.runID) &&
+    (!row || row.entriesByRunID.has(parsed.runID))
   ) {
     return parsed.runID
   }
-  const caseID = parsed?.caseID ?? model.rows[0]?.caseID ?? null
-  const row = caseID
-    ? model.rows.find(candidate => candidate.caseID === caseID)
-    : model.rows[0]
   if (row) {
     const regressedSet = new Set(row.regressedRunIDs)
     const firstRegressed = model.targetRuns.find(run =>
       regressedSet.has(run.id)
     )
     if (firstRegressed) return firstRegressed.id
+    const firstPresent = model.targetRuns.find(run =>
+      row.entriesByRunID.has(run.id)
+    )
+    if (firstPresent) return firstPresent.id
   }
   return model.targetRuns[0]?.id ?? null
 }

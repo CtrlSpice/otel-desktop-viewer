@@ -140,6 +140,7 @@
     if (!pending) unavailable = disabled || count === 0
   })
   let expanded = $state(untrack(() => initialOpen))
+  let zeroSized = $derived(stack?.isZeroSized(stackID) ?? false)
   let resizable = $derived(
     !unavailable &&
       expanded &&
@@ -154,8 +155,16 @@
     const dragged =
       suppressClick && event instanceof MouseEvent && event.detail > 0
     suppressClick = false
-    if (dragged || (expanded && !stack.canClose(stackID)))
+    if (dragged) {
       event.preventDefault()
+      return
+    }
+    if (stack.isZeroSized(stackID)) {
+      event.preventDefault()
+      stack.setOpen(stackID, true)
+      return
+    }
+    if (expanded && !stack.canClose(stackID)) event.preventDefault()
   }
 </script>
 
@@ -228,6 +237,11 @@
         // Native disclosure owns clicks, keyboard activation and field reveals.
         // Ignore already-synchronized programmatic disclosure changes.
         if (event.currentTarget.open === expanded) return
+        if (!event.currentTarget.open && stack?.isZeroSized(stackID)) {
+          event.currentTarget.open = true
+          stack.setOpen(stackID, true)
+          return
+        }
         if (stack) stack.setOpen(stackID, event.currentTarget.open)
         else setExpanded(event.currentTarget.open)
       }}
@@ -253,7 +267,10 @@
       >
         {@render heading()}
       </summary>
-      <div class="collapse-content detail-bubble__content">
+      <div
+        class="collapse-content detail-bubble__content"
+        inert={zeroSized || undefined}
+      >
         {@render children()}
       </div>
     </details>

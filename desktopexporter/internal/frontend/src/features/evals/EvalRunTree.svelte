@@ -23,6 +23,7 @@
   import { compactValueTokens } from '@/components/shared/Detail/detail-value'
   import type {
     EvalCase,
+    EvalResult,
     EvalRunDetail,
     EvalStep,
     EvalStepErrorFacets,
@@ -203,15 +204,18 @@
     providedEnabledOptionalColumnIDs ?? localEnabledOptionalColumnIDs
   )
 
+  function resultNeedsStepHydration(res: EvalResult): boolean {
+    return (
+      res.steps.length === 0 &&
+      (resultStepCount(res) > 0 ||
+        (res.stepCount === undefined && resultTurnCount(res) > 0))
+    )
+  }
+
   function caseNeedsStepHydration(caseID: string): boolean {
     const tc = run.cases.find(item => item.id === caseID)
     if (!tc) return false
-    return tc.results.some(
-      res =>
-        res.steps.length === 0 &&
-        (resultStepCount(res) > 0 ||
-          (res.stepCount === undefined && resultTurnCount(res) > 0))
-    )
+    return tc.results.some(resultNeedsStepHydration)
   }
 
   function isCaseExpandedForHydration(
@@ -222,16 +226,19 @@
     if (tc.results.length > 1) {
       return tc.results.some(
         res =>
-          res.steps.length === 0 &&
-          resultStepCount(res) > 0 &&
+          resultNeedsStepHydration(res) &&
           active.openInnerKeys.has(evalRepeatRowID(tc.id, res.id))
       )
     }
-    return (
-      tc.results.length === 1 &&
-      tc.results[0]!.steps.length === 0 &&
-      resultStepCount(tc.results[0]!) > 0
-    )
+    return tc.results.length === 1 && resultNeedsStepHydration(tc.results[0]!)
+  }
+
+  function openCaseAndHydrate(caseID: string) {
+    setOpenCaseID(caseID)
+    const tc = run.cases.find(item => item.id === caseID)
+    if (tc && isCaseExpandedForHydration(tc)) {
+      onRequestCaseSteps?.(run.id, caseID)
+    }
   }
 
   let collapseScope = $derived(singleRunCollapseScope(run.id))
@@ -769,15 +776,7 @@
         setOpenCaseID(null)
         return
       }
-      setOpenCaseID(parsed.caseID)
-      const tc = run.cases.find(item => item.id === parsed.caseID)
-      if (
-        tc &&
-        tc.results.length <= 1 &&
-        caseNeedsStepHydration(parsed.caseID)
-      ) {
-        onRequestCaseSteps?.(run.id, parsed.caseID)
-      }
+      openCaseAndHydrate(parsed.caseID)
       return
     }
     if (parsed.kind === 'repeat') {
@@ -853,7 +852,7 @@
     if (targetCaseID === prevCaseID) return
     const tc = run.cases.find(item => item.id === targetCaseID)
     if (tc && tc.results.length > 1) {
-      setOpenCaseID(targetCaseID)
+      openCaseAndHydrate(targetCaseID)
     } else if (openCaseID !== null && openCaseID !== targetCaseID) {
       setOpenCaseID(null)
     }
@@ -1215,12 +1214,17 @@
   {#if cell && (cell.valueText || cell.qualifier)}
     <span
       class="eval-grader-cell"
-      class:eval-grader-cell--child={isChild && !isFail}
+      class:eval-grader-cell--child={isChild}
       class:eval-grader-cell--fail={isFail}
     >
-      {cell.valueText}{#if cell.qualifier}<span class="eval-grader-cell__qual">
-          {cell.valueText ? ` ${cell.qualifier}` : cell.qualifier}
-        </span>{/if}
+      {#if isFail}<span class="eval-dot eval-dot--fail" aria-hidden="true"
+        ></span>{/if}<span>
+        {cell.valueText}{#if cell.qualifier}<span
+            class="eval-grader-cell__qual"
+          >
+            {cell.valueText ? ` ${cell.qualifier}` : cell.qualifier}
+          </span>{/if}
+      </span>
     </span>
   {/if}
 {/snippet}
@@ -2064,7 +2068,7 @@
   }
 
   .eval-grader-cell {
-    @apply whitespace-nowrap tabular-nums;
+    @apply inline-flex items-center justify-end gap-1.5 whitespace-nowrap tabular-nums;
     color: var(--color-base-content);
   }
 
@@ -2076,11 +2080,6 @@
   .eval-grader-cell--child .eval-grader-cell__qual,
   .eval-cell--subtle {
     color: var(--color-subtle);
-  }
-
-  .eval-grader-cell--fail,
-  .eval-grader-cell--fail .eval-grader-cell__qual {
-    color: var(--color-error);
   }
 
   .eval-qualifier--error {

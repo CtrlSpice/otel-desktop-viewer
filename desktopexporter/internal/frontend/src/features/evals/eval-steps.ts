@@ -410,18 +410,34 @@ function groupEvalTurnSteps(steps: readonly EvalStep[]): GroupedTurnIndex {
   const ownerIndexByStep = Array.from<number>({ length: steps.length })
   for (let i = 0; i < steps.length; i++) {
     let cursor = i
-    const seen = new Set<number>([cursor])
+    const path = [cursor]
+    const seen = new Set<number>(path)
+    let owner = cursor
     while (true) {
       const turnID = steps[cursor]!.turnStepID?.trim() || null
-      if (!turnID) break
-      const nextIdx = idToIndex.get(turnID)
-      if (nextIdx === undefined || nextIdx === cursor || seen.has(nextIdx)) {
+      if (!turnID) {
+        owner = cursor
         break
       }
+      const nextIdx = idToIndex.get(turnID)
+      if (nextIdx === undefined || nextIdx === cursor) {
+        owner = cursor
+        break
+      }
+      if (seen.has(nextIdx)) {
+        const cycle = path.slice(path.indexOf(nextIdx))
+        let canonicalRoot = cycle[0]!
+        for (let j = 1; j < cycle.length; j++) {
+          if (cycle[j]! < canonicalRoot) canonicalRoot = cycle[j]!
+        }
+        owner = canonicalRoot
+        break
+      }
+      path.push(nextIdx)
       seen.add(nextIdx)
       cursor = nextIdx
     }
-    ownerIndexByStep[i] = cursor
+    ownerIndexByStep[i] = owner
   }
 
   const attachedByRootIndex = new Map<number, IndexedEvalStep[]>()

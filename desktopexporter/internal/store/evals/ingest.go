@@ -1406,6 +1406,47 @@ func resolveStepLinks(steps []preparedStep) {
 		}
 		steps[i].parentStepID = lifted
 	}
+
+	// Pass 3: break any 2+ node turnStepID cycles by promoting the earliest-index cycle member to a root.
+	visitState := make([]uint8, len(steps))
+	posInPath := make([]int, len(steps))
+	for i := range steps {
+		if visitState[i] != 0 {
+			continue
+		}
+		var path []int
+		cursor := i
+		for {
+			if visitState[cursor] == 2 {
+				break
+			}
+			if visitState[cursor] == 1 {
+				cycleStart := posInPath[cursor]
+				minIdx := path[cycleStart]
+				for _, idx := range path[cycleStart+1:] {
+					if idx < minIdx {
+						minIdx = idx
+					}
+				}
+				steps[minIdx].turnStepID = nil
+				break
+			}
+			visitState[cursor] = 1
+			posInPath[cursor] = len(path)
+			path = append(path, cursor)
+			if steps[cursor].turnStepID == nil {
+				break
+			}
+			nextIdx, ok := idxByUUID[*steps[cursor].turnStepID]
+			if !ok || nextIdx == cursor {
+				break
+			}
+			cursor = nextIdx
+		}
+		for _, idx := range path {
+			visitState[idx] = 2
+		}
+	}
 }
 
 func prepareStep(

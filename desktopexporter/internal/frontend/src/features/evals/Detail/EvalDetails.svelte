@@ -290,9 +290,23 @@
     return step.input !== null || step.output !== null || step.extras !== null
   }
 
+  const seenHydratedKeys = new Set<string>()
   const requestedStepByKey = new Map<string, EvalStep>()
 
   $effect(() => {
+    const currentPayloads = hydratedStepPayloads
+    for (const seenKey of seenHydratedKeys) {
+      if (!currentPayloads?.has(seenKey)) {
+        seenHydratedKeys.delete(seenKey)
+        requestedStepByKey.delete(seenKey)
+      }
+    }
+    if (currentPayloads) {
+      for (const key of currentPayloads.keys()) {
+        seenHydratedKeys.add(key)
+      }
+    }
+
     const current = displayedSelection
     const group = rawTurnGroup
     if (current?.kind !== 'step' || !group || !onRequestStepDetail) return
@@ -1588,10 +1602,6 @@
 
   .eval-grader-row__score--pass {
     color: var(--color-success);
-  }
-
-  .eval-grader-row__score--warn {
-    color: var(--color-warning);
   }
 
   .eval-grader-row__score--fail {

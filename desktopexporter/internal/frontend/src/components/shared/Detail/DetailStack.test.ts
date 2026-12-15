@@ -290,11 +290,37 @@ it('allows dragging or keyboard-resizing a lower section flush up to the upper h
   })
   expect(sections[0]!.style.flex).toBe('0 1 var(--detail-header-h)')
   expect(sections[1]!.style.flex).toBe('100 1 var(--detail-header-h)')
+  const upperContent = sections[0]!.querySelector<HTMLElement>(
+    '.detail-bubble__content'
+  )!
+  const lowerContent = sections[1]!.querySelector<HTMLElement>(
+    '.detail-bubble__content'
+  )!
+  expect(upperContent.inert).toBe(true)
+  expect(Boolean(lowerContent.inert)).toBe(false)
 
-  // Re-opening after collapsing from 0 body height restores non-zero weight rather than opening empty.
+  // First click on a zero-sized open section immediately restores non-zero weight and clears inert without closing it first.
+  await userEvent.click(sections[0]!.querySelector('summary')!)
+  expect(sections[0]!.querySelector('details')!.open).toBe(true)
+  expect(parseFloat(sections[0]!.style.flex)).toBeCloseTo(50)
+  expect(Boolean(upperContent.inert)).toBe(false)
+
+  // A subsequent click on the now non-zero section collapses it normally, and clicking again reopens it.
   await userEvent.click(sections[0]!.querySelector('summary')!)
   expect(sections[0]!.querySelector('details')!.open).toBe(false)
   await userEvent.click(sections[0]!.querySelector('summary')!)
   expect(sections[0]!.querySelector('details')!.open).toBe(true)
   expect(parseFloat(sections[0]!.style.flex)).toBeCloseTo(50)
+
+  // Shrinking the lower section to 0 via End marks it inert and restores it on the first click.
+  await fireEvent.keyDown(lowerSummary, { key: 'End' })
+  expect(JSON.parse(localStorage.getItem('zero-body-layout')!)).toEqual({
+    Results: 1,
+    Telemetry: 0,
+  })
+  expect(lowerContent.inert).toBe(true)
+  await userEvent.click(lowerSummary)
+  expect(sections[1]!.querySelector('details')!.open).toBe(true)
+  expect(parseFloat(sections[1]!.style.flex)).toBeCloseTo(50)
+  expect(Boolean(lowerContent.inert)).toBe(false)
 })

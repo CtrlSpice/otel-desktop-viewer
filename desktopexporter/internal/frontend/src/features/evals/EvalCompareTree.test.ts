@@ -1635,7 +1635,7 @@ describe('EvalCompareTree', () => {
     ).toBeNull()
   })
 
-  it('renders zero .eval-dot elements in grader cells, keeps qualifiers subtle, and omits (Fail) when grade.passed is null', () => {
+  it('renders semantic .eval-dot markers on fail and improved grader cells, keeps child text calm, and omits (Fail) when grade.passed is null', () => {
     const baseRun = makeRun(
       'run-base',
       'sonnet',
@@ -1721,9 +1721,13 @@ describe('EvalCompareTree', () => {
     const grid = screen.getByRole('treegrid', {
       name: 'Evaluation run comparison',
     })
-    // Grader cells render zero .eval-dot elements across body and footer rows.
-    expect(grid.querySelectorAll('.eval-grader-cell .eval-dot')).toHaveLength(0)
-    expect(grid.querySelectorAll('td .eval-dot')).toHaveLength(0)
+    // Semantic dots render only on fail/improved grader cells. Default passing cells have zero .eval-dot elements.
+    expect(
+      grid.querySelectorAll('.eval-grader-cell .eval-dot--fail')
+    ).toHaveLength(2)
+    expect(
+      grid.querySelectorAll('.eval-grader-cell .eval-dot--improved')
+    ).toHaveLength(0)
 
     const caseErrRow = grid.querySelector(
       'tr[data-eval-compare-row-id="case:c-scored-err"]'
@@ -1766,9 +1770,15 @@ describe('EvalCompareTree', () => {
       '.eval-grader-cell'
     ) as HTMLElement
     expect(targetGraderCell.textContent?.trim()).toBe('0.25')
+    expect(targetGraderCell).toHaveClass('eval-grader-cell--child')
     expect(targetGraderCell).toHaveClass('eval-grader-cell--fail')
+    expect(targetGraderCell.querySelector('.eval-dot--fail')).not.toBeNull()
+    expect(baseGraderCell).toHaveClass('eval-grader-cell--child')
     expect(baseGraderCell).not.toHaveClass('eval-grader-cell--fail')
+    expect(baseGraderCell.querySelector('.eval-dot')).toBeNull()
+    expect(caseGraderCell).not.toHaveClass('eval-grader-cell--child')
     expect(caseGraderCell).toHaveClass('eval-grader-cell--fail')
+    expect(caseGraderCell.querySelector('.eval-dot--fail')).not.toBeNull()
     expect(targetGraderCell.querySelector('.eval-grader-cell__qual')).toBeNull()
 
     expect(
@@ -3419,12 +3429,14 @@ describe('EvalCompareTree', () => {
     const rep2Row = grid.querySelector<HTMLElement>(
       `tr[data-eval-compare-row-id="${compareRepeatRowID('c-1', 'run-cand', 't-r2')}"]`
     )!
-    expect(rep1Row.querySelector('.eval-grader-cell')).toHaveClass(
-      'eval-grader-cell--improved'
-    )
-    expect(rep2Row.querySelector('.eval-grader-cell')).toHaveClass(
-      'eval-grader-cell--fail'
-    )
+    const rep1Cell = rep1Row.querySelector('.eval-grader-cell')!
+    const rep2Cell = rep2Row.querySelector('.eval-grader-cell')!
+    expect(rep1Cell).toHaveClass('eval-grader-cell--child')
+    expect(rep1Cell).toHaveClass('eval-grader-cell--improved')
+    expect(rep1Cell.querySelector('.eval-dot--improved')).not.toBeNull()
+    expect(rep2Cell).toHaveClass('eval-grader-cell--child')
+    expect(rep2Cell).toHaveClass('eval-grader-cell--fail')
+    expect(rep2Cell.querySelector('.eval-dot--fail')).not.toBeNull()
 
     view.unmount()
   })
@@ -4759,6 +4771,173 @@ describe('EvalCompareTree', () => {
       `tr[data-eval-compare-row-id="${compareStepRowID('c-unhy', 'run-base', 'r-u2', 'st-g2')}"]`
     )!
     expect(targetStepRow).toHaveAttribute('aria-selected', 'true')
+    view.unmount()
+  })
+
+  it('re-hydrates unhydrated inner run or repeat rows when reopening a collapsed compare case', async () => {
+    const baseRun = makeRun('run-base', 'gpt-5', [
+      makeCase({
+        id: 'c-single-open',
+        sourceCaseID: 'case-single-open',
+        name: 'case-single-open',
+        results: [
+          makeResult({
+            id: 'r-base-single',
+            caseID: 'c-single-open',
+            stepCount: 2,
+            steps: [],
+          }),
+        ],
+      }),
+      makeCase({
+        id: 'c-repeat-open',
+        sourceCaseID: 'case-repeat-open',
+        name: 'case-repeat-open',
+        results: [
+          makeResult({
+            id: 'r-base-rep-1',
+            caseID: 'c-repeat-open',
+            repeatIndex: 0,
+            stepCount: 2,
+            steps: [],
+          }),
+          makeResult({
+            id: 'r-base-rep-2',
+            caseID: 'c-repeat-open',
+            repeatIndex: 1,
+            stepCount: 2,
+            steps: [],
+          }),
+        ],
+      }),
+    ])
+    const targetRun = makeRun('run-cand', 'claude-sonnet', [
+      makeCase({
+        id: 'c-cand-single',
+        sourceCaseID: 'case-single-open',
+        name: 'case-single-open',
+        results: [
+          makeResult({
+            id: 'r-cand-single',
+            caseID: 'c-cand-single',
+            stepCount: 2,
+            steps: [],
+          }),
+        ],
+      }),
+      makeCase({
+        id: 'c-cand-repeat',
+        sourceCaseID: 'case-repeat-open',
+        name: 'case-repeat-open',
+        results: [
+          makeResult({
+            id: 'r-cand-rep-1',
+            caseID: 'c-cand-repeat',
+            repeatIndex: 0,
+            stepCount: 2,
+            steps: [],
+          }),
+          makeResult({
+            id: 'r-cand-rep-2',
+            caseID: 'c-cand-repeat',
+            repeatIndex: 1,
+            stepCount: 2,
+            steps: [],
+          }),
+        ],
+      }),
+    ])
+
+    const onRequestCaseSteps = vi.fn()
+    const onExpandAllSteps = vi.fn()
+    const view = renderWithContexts(EvalCompareTree, {
+      baseRun,
+      targetRuns: [targetRun],
+      runColors: new Map([
+        ['run-base', '#68a5d5'],
+        ['run-cand', '#caace5'],
+      ]),
+      onRequestCaseSteps,
+      onExpandAllSteps,
+    })
+
+    const grid = screen.getByRole('treegrid', {
+      name: 'Evaluation run comparison',
+    })
+    const baseSingleRow = grid.querySelector<HTMLElement>(
+      `tr[data-eval-compare-row-id="${compareRunRowID('c-single-open', 'run-base')}"]`
+    )!
+    await fireEvent.click(
+      within(baseSingleRow).getByRole('button', {
+        name: 'Expand gpt-5, 2 steps',
+      })
+    )
+    expect(onRequestCaseSteps).toHaveBeenCalledWith('run-base', 'c-single-open')
+
+    // Collapse the single-result case, then reopen it while steps remain unhydrated.
+    const singleCaseRow = grid.querySelector<HTMLElement>(
+      'tr[data-eval-compare-row-id="case:c-single-open"]'
+    )!
+    await fireEvent.click(
+      within(singleCaseRow).getByRole('button', {
+        name: 'Collapse case-single-open, 2 runs',
+      })
+    )
+    onRequestCaseSteps.mockClear()
+    onExpandAllSteps.mockClear()
+
+    await fireEvent.click(
+      within(singleCaseRow).getByRole('button', {
+        name: 'Expand case-single-open, 2 runs',
+      })
+    )
+    expect(onExpandAllSteps).toHaveBeenCalledWith([
+      { runID: 'run-base', caseID: 'c-single-open' },
+    ])
+
+    // Expand the multi-repeat case, expand one repeat row inside targetRun, collapse the case, then reopen it.
+    const repeatCaseRow = grid.querySelector<HTMLElement>(
+      'tr[data-eval-compare-row-id="case:c-repeat-open"]'
+    )!
+    await fireEvent.click(
+      within(repeatCaseRow).getByRole('button', {
+        name: 'Expand case-repeat-open, 2 runs',
+      })
+    )
+    const candRepeatRunRow = grid.querySelector<HTMLElement>(
+      `tr[data-eval-compare-row-id="${compareRunRowID('c-repeat-open', 'run-cand')}"]`
+    )!
+    await fireEvent.click(
+      within(candRepeatRunRow).getByRole('button', {
+        name: 'Expand claude-sonnet, 2 attempts',
+      })
+    )
+    const candTrial1Row = grid.querySelector<HTMLElement>(
+      `tr[data-eval-compare-row-id="${compareRepeatRowID('c-repeat-open', 'run-cand', 'r-cand-rep-1')}"]`
+    )!
+    await fireEvent.click(
+      within(candTrial1Row).getByRole('button', {
+        name: 'Expand Trial 1, 2 steps',
+      })
+    )
+
+    await fireEvent.click(
+      within(repeatCaseRow).getByRole('button', {
+        name: 'Collapse case-repeat-open, 2 runs',
+      })
+    )
+    onExpandAllSteps.mockClear()
+    onRequestCaseSteps.mockClear()
+
+    await fireEvent.click(
+      within(repeatCaseRow).getByRole('button', {
+        name: 'Expand case-repeat-open, 2 runs',
+      })
+    )
+    expect(onExpandAllSteps).toHaveBeenCalledWith([
+      { runID: 'run-cand', caseID: 'c-cand-repeat' },
+    ])
+
     view.unmount()
   })
 })

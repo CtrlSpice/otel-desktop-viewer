@@ -6862,7 +6862,7 @@ describe('EvalCompareDetails', () => {
     view.unmount()
   })
 
-  it('hides bottom Comparison bubble when pair content is empty and keeps input diff switcher in Results', () => {
+  it('hides bottom Comparison bubble when pair content is empty and keeps input diff switcher in Results', async () => {
     const makeEmptyRun = (
       id: string,
       name: string,
@@ -6928,6 +6928,11 @@ describe('EvalCompareDetails', () => {
       detailRegion.querySelector('[data-detail-section="comparison"]')
     ).toBeNull()
     expect(
+      within(detailRegion).getByRole('button', {
+        name: 'Compared model claude-sonnet',
+      })
+    ).toBeVisible()
+    expect(
       within(detailRegion).getByRole('radiogroup', {
         name: 'Comparison diff view',
       })
@@ -6966,7 +6971,7 @@ describe('EvalCompareDetails', () => {
           makeResult({
             id: 't-2',
             repeatIndex: 1,
-            output: null,
+            output: { kind: 'string', value: 'Trial 2 recovered output' },
             errorMessage: null,
             extras: null,
             grades: [makeGrade({ explanation: null })],
@@ -6982,14 +6987,86 @@ describe('EvalCompareDetails', () => {
         ['run-t1', '#caace5'],
       ]),
     })
+    const multiRegion = screen.getByRole('region', {
+      name: 'Evaluation comparison details',
+    })
+    expect(multiRegion.querySelectorAll('.detail-bubble')).toHaveLength(2)
+    const multiCompBubble = multiRegion.querySelector<HTMLElement>(
+      '[data-detail-section="comparison"]'
+    )!
+    expect(multiCompBubble).not.toBeNull()
     expect(
-      screen
-        .getByRole('region', { name: 'Evaluation comparison details' })
-        .querySelectorAll('.detail-bubble')
-    ).toHaveLength(1)
+      within(multiCompBubble).getByText(
+        'No output, errors, or notes for this trial.'
+      )
+    ).toBeVisible()
     expect(
-      document.querySelector('[data-detail-section="comparison"]')
-    ).toBeNull()
+      within(multiCompBubble).getByLabelText('Trial 1 of 2')
+    ).toHaveTextContent('[1/2 trials]')
+    expect(within(multiCompBubble).getByText('claude-sonnet')).toBeVisible()
+
+    // Step from empty Trial 1 to populated Trial 2 and back.
+    await fireEvent.click(
+      within(multiCompBubble).getByRole('button', { name: 'Next trial' })
+    )
+    expect(
+      within(multiCompBubble).getByLabelText('Trial 2 of 2')
+    ).toHaveTextContent('[2/2 trials]')
+    expect(
+      within(multiCompBubble).getByText('Trial 2 recovered output')
+    ).toBeVisible()
     emptyMultiView.unmount()
+
+    // Split compare with non-diffable pair content (only one run has output) keeps top DiffModeSwitcher in Results when input differs.
+    const splitInputDiffModel = buildEvalComparison(
+      makeEmptyRun('run-base', 'gpt-5', 'Input prompt base', [
+        makeResult({
+          id: 'b-single',
+          output: { kind: 'string', value: 'Base only output' },
+          errorMessage: null,
+          extras: null,
+          grades: [makeGrade({ explanation: null })],
+        }),
+      ]),
+      [
+        makeEmptyRun('run-t1', 'claude-sonnet', 'Input prompt target', [
+          makeResult({
+            id: 't1-single',
+            output: null,
+            errorMessage: null,
+            extras: null,
+            grades: [makeGrade({ explanation: null })],
+          }),
+        ]),
+        makeEmptyRun('run-t2', 'o3-mini', 'Input prompt other', [
+          makeResult({
+            id: 't2-single',
+            output: { kind: 'string', value: 'Other output' },
+            errorMessage: null,
+            extras: null,
+            grades: [makeGrade({ explanation: null })],
+          }),
+        ]),
+      ]
+    )
+    const splitInputDiffView = renderWithContexts(EvalCompareDetails, {
+      model: splitInputDiffModel,
+      row: splitInputDiffModel.rows[0]!,
+      activeTargetRunID: 'run-t1',
+      runColors: new Map([
+        ['run-base', '#68a5d5'],
+        ['run-t1', '#caace5'],
+        ['run-t2', '#8ac979'],
+      ]),
+    })
+    const topResultsBubble = screen
+      .getByRole('region', { name: 'Evaluation comparison details' })
+      .querySelector<HTMLElement>('[data-detail-section="results"]')!
+    expect(
+      within(topResultsBubble).getByRole('radiogroup', {
+        name: 'Comparison diff view',
+      })
+    ).toBeVisible()
+    splitInputDiffView.unmount()
   })
 })

@@ -1238,7 +1238,7 @@ func buildRunViewSQL(arrow bool, matchCTEs []string, matchPredicate, literalMatc
 		caseTargetCol = `
 		       c.target,`
 	}
-	sqlText := `with ` + runViewHeaderAndCasesCTEs + `
+	sqlText := `with recursive ` + runViewHeaderAndCasesCTEs + `
 	exp_cases as materialized (
 		select c.id,
 		       c.source_case_id,
@@ -2820,6 +2820,11 @@ func GetStepSummaries(ctx context.Context, db queryRower, stepID string, limit i
 func stepResolutionCTEsSQL(sourceCTE, prefix string) string {
 	idLookup := prefix + "step_id_lookup"
 	srcLookup := prefix + "step_source_lookup"
+	baseResolved := prefix + "base_resolved_steps"
+	turnAcyclicWalk := prefix + "turn_acyclic_walk"
+	turnCycleCandidates := prefix + "turn_cycle_candidates"
+	turnCycleWalk := prefix + "turn_cycle_walk"
+	turnCycleRoots := prefix + "turn_cycle_roots"
 	resolved := prefix + "resolved_steps"
 	return idLookup + ` as materialized (
 		select distinct experiment_id, result_id, id
@@ -2837,8 +2842,12 @@ func stepResolutionCTEsSQL(sourceCTE, prefix string) string {
 			order by step_order asc, ordinal asc nulls last, id asc
 		) = 1
 	),
-	` + resolved + ` as materialized (
+	` + baseResolved + ` as materialized (
 		select s.*,
+		       row_number() over (
+		           partition by s.experiment_id, s.result_id
+		           order by s.step_order asc, s.ordinal asc nulls last, s.id asc
+		       )::bigint as turn_order_rank,
 		       case
 		           when nullif(trim(s.parent_step_id), '') is null then null::uuid
 		           when by_id.id is not null and by_id.id <> s.id then by_id.id
@@ -2858,7 +2867,7 @@ func stepResolutionCTEsSQL(sourceCTE, prefix string) string {
 		           when turn_by_id.id is not null and turn_by_id.id <> s.id then turn_by_id.id
 		           when turn_by_id.id is null and turn_by_src.id is not null and turn_by_src.id <> s.id then turn_by_src.id
 		           else null::uuid
-		       end as effective_turn_id,
+		       end as raw_effective_turn_id,
 		       case
 		           when nullif(trim(s.turn_step_id), '') is null then null::varchar
 		           when turn_by_id.id = s.id then null::varchar
@@ -2866,7 +2875,7 @@ func stepResolutionCTEsSQL(sourceCTE, prefix string) string {
 		           when turn_by_id.id is not null then turn_by_id.id::varchar
 		           when turn_by_src.id is not null then turn_by_src.id::varchar
 		           else trim(s.turn_step_id)
-		       end as resolved_turn_step_id
+		       end as raw_resolved_turn_step_id
 		from ` + sourceCTE + ` s
 		left join ` + idLookup + ` by_id
 		  on by_id.experiment_id = s.experiment_id
@@ -2886,6 +2895,99 @@ func stepResolutionCTEsSQL(sourceCTE, prefix string) string {
 		 and turn_by_src.result_id = s.result_id
 		 and turn_by_src.source_key = trim(s.turn_step_id)
 		 and turn_by_id.id is null
+	),
+	` + turnAcyclicWalk + ` as (
+		select s.experiment_id,
+		       s.result_id,
+		       s.id,
+		       array[s.id] as visited
+		from ` + baseResolved + ` s
+		where s.raw_effective_turn_id is null
+
+		union all
+
+		select s.experiment_id,
+		       s.result_id,
+		       s.id,
+		       list_append(w.visited, s.id) as visited
+		from ` + baseResolved + ` s
+		join ` + turnAcyclicWalk + ` w
+		  on s.experiment_id = w.experiment_id
+		 and s.result_id = w.result_id
+		 and s.raw_effective_turn_id = w.id
+		where not list_contains(w.visited, s.id)
+	),
+	` + turnCycleCandidates + ` as materialized (
+		select s.experiment_id,
+		       s.result_id,
+		       s.id,
+		       s.raw_effective_turn_id,
+		       s.turn_order_rank
+		from ` + baseResolved + ` s
+		where not exists (
+			select 1
+			from ` + turnAcyclicWalk + ` w
+			where w.experiment_id = s.experiment_id
+			  and w.result_id = s.result_id
+			  and w.id = s.id
+		)
+	),
+	` + turnCycleWalk + ` as (
+		select c.experiment_id,
+		       c.result_id,
+		       c.id as start_id,
+		       c.turn_order_rank as start_rank,
+		       c.raw_effective_turn_id as next_id,
+		       c.turn_order_rank as min_rank,
+		       array[c.id] as visited,
+		       false as closed_cycle
+		from ` + turnCycleCandidates + ` c
+
+		union all
+
+		select w.experiment_id,
+		       w.result_id,
+		       w.start_id,
+		       w.start_rank,
+		       case
+		           when nxt.id = w.start_id then null::uuid
+		           else nxt.raw_effective_turn_id
+		       end as next_id,
+		       least(w.min_rank, nxt.turn_order_rank) as min_rank,
+		       list_append(w.visited, nxt.id) as visited,
+		       (nxt.id = w.start_id) as closed_cycle
+		from ` + turnCycleWalk + ` w
+		join ` + turnCycleCandidates + ` nxt
+		  on nxt.experiment_id = w.experiment_id
+		 and nxt.result_id = w.result_id
+		 and nxt.id = w.next_id
+		where not w.closed_cycle
+		  and w.next_id is not null
+		  and (nxt.id = w.start_id or not list_contains(w.visited, nxt.id))
+	),
+	` + turnCycleRoots + ` as materialized (
+		select experiment_id,
+		       result_id,
+		       start_id as id
+		from ` + turnCycleWalk + `
+		where closed_cycle
+		  and start_rank = min_rank
+	),
+	` + resolved + ` as materialized (
+		select s.* exclude(turn_order_rank, raw_effective_turn_id, raw_resolved_turn_step_id),
+		       case
+		           when cr.id is not null then null::uuid
+		           else s.raw_effective_turn_id
+		       end as effective_turn_id,
+		       case
+		           when cr.id is not null then null::varchar
+		           else s.raw_resolved_turn_step_id
+		       end as resolved_turn_step_id
+		from ` + baseResolved + ` s
+		left join ` + turnCycleRoots + ` cr
+		  on cr.experiment_id = s.experiment_id
+		 and cr.result_id = s.result_id
+		 and cr.id = s.id
 	)`
 }
 
@@ -2897,20 +2999,49 @@ func stepRollupsFromResolvedCTEsSQL(resolvedCTE string) string {
 		from ` + resolvedCTE + `
 		where effective_parent_id is not null
 	),
+	turn_step_roots as (
+		select r.experiment_id,
+		       r.result_id,
+		       r.id as root_id,
+		       r.id as step_id,
+		       0::uinteger as hop_depth,
+		       array[r.id] as visited
+		from ` + resolvedCTE + ` r
+		where r.effective_turn_id is null
+
+		union all
+
+		select c.experiment_id,
+		       c.result_id,
+		       w.root_id,
+		       c.id as step_id,
+		       (w.hop_depth + 1)::uinteger as hop_depth,
+		       list_append(w.visited, c.id) as visited
+		from ` + resolvedCTE + ` c
+		join turn_step_roots w
+		  on c.experiment_id = w.experiment_id
+		 and c.result_id = w.result_id
+		 and c.effective_turn_id = w.step_id
+		where not list_contains(w.visited, c.id)
+	),
 	turn_attached_agg as materialized (
 		select r.experiment_id,
 		       r.result_id,
-		       r.effective_turn_id as root_id,
+		       tsr.root_id,
 		       count(*) filter (where lower(coalesce(r.kind, '')) = 'tool')::bigint as attached_tool_count,
 		       coalesce(bool_or(r.has_error), false) as has_attached_error,
 		       coalesce(bool_or(dcp.step_id is not null), false) as has_attached_containment
-		from ` + resolvedCTE + ` r
+		from turn_step_roots tsr
+		join ` + resolvedCTE + ` r
+		  on r.experiment_id = tsr.experiment_id
+		 and r.result_id = tsr.result_id
+		 and r.id = tsr.step_id
 		left join direct_containment_parents dcp
 		  on dcp.experiment_id = r.experiment_id
 		 and dcp.result_id = r.result_id
 		 and dcp.step_id = r.id
-		where r.effective_turn_id is not null
-		group by r.experiment_id, r.result_id, r.effective_turn_id
+		where tsr.hop_depth > 0::uinteger
+		group by r.experiment_id, r.result_id, tsr.root_id
 	),
 	turn_roots_classified as materialized (
 		select r.experiment_id,

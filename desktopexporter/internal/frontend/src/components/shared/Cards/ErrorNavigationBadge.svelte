@@ -33,6 +33,8 @@
     `${noun.slice(0, 1).toUpperCase()}${noun.slice(1)} navigation`
   )
   let controls = $state<HTMLElement>()
+  let prevButton = $state<HTMLButtonElement>()
+  let nextButton = $state<HTMLButtonElement>()
   $effect.pre(() => {
     if (!busy) return
     const button = document.activeElement
@@ -49,10 +51,60 @@
         if (
           !moved &&
           button.isConnected &&
-          !button.disabled &&
-          document.activeElement === document.body
-        )
-          button.focus({ preventScroll: true })
+          (document.activeElement === document.body ||
+            document.activeElement === button)
+        ) {
+          if (!button.disabled) {
+            button.focus({ preventScroll: true })
+          } else {
+            const opposite =
+              button === prevButton
+                ? nextButton
+                : button === nextButton
+                  ? prevButton
+                  : undefined
+            if (opposite && !opposite.disabled) {
+              opposite.focus({ preventScroll: true })
+            }
+          }
+        }
+      })
+    }
+  })
+
+  $effect.pre(() => {
+    if (busy) return
+    if (
+      !previous &&
+      prevButton &&
+      document.activeElement === prevButton &&
+      next
+    ) {
+      void tick().then(() => {
+        if (
+          nextButton?.isConnected &&
+          !nextButton.disabled &&
+          (document.activeElement === document.body ||
+            document.activeElement === prevButton)
+        ) {
+          nextButton.focus({ preventScroll: true })
+        }
+      })
+    } else if (
+      !next &&
+      nextButton &&
+      document.activeElement === nextButton &&
+      previous
+    ) {
+      void tick().then(() => {
+        if (
+          prevButton?.isConnected &&
+          !prevButton.disabled &&
+          (document.activeElement === document.body ||
+            document.activeElement === nextButton)
+        ) {
+          prevButton.focus({ preventScroll: true })
+        }
       })
     }
   })
@@ -66,6 +118,7 @@
     aria-label={groupLabel}
   >
     <button
+      bind:this={prevButton}
       type="button"
       class="error-nav__button"
       disabled={busy || !previous}
@@ -92,6 +145,7 @@
       {unit}]
     </span>
     <button
+      bind:this={nextButton}
       type="button"
       class="error-nav__button"
       disabled={busy || !next}

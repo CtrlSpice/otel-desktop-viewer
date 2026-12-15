@@ -3550,4 +3550,74 @@ describe('eval-tree safety, disambiguation, and colon-encoded keys', () => {
       expect(pure.errorTicks).toBeUndefined()
     }
   })
+
+  it('resolves 2-node and 3-node turnStepID cycles plus tails without dropping steps', () => {
+    const twoNodeCycle = [
+      makeStep({
+        id: 'tail-2',
+        ordinal: 0,
+        kind: 'tool',
+        name: 'tail_tool',
+        turnStepID: 'cyc2-b',
+      }),
+      makeStep({
+        id: 'cyc2-a',
+        ordinal: 1,
+        kind: 'model',
+        name: 'gpt-5',
+        turnStepID: 'cyc2-b',
+      }),
+      makeStep({
+        id: 'cyc2-b',
+        ordinal: 2,
+        kind: 'tool',
+        name: 'bash',
+        turnStepID: 'cyc2-a',
+      }),
+    ]
+    const tree2 = resolveEvalStepTree(twoNodeCycle)
+    expect(tree2).toHaveLength(1)
+    expect(tree2[0]!.step.id).toBe('cyc2-a')
+    expect(tree2[0]!.turnSteps.map(s => s.id)).toEqual(['tail-2', 'cyc2-b'])
+
+    const threeNodeCycle = [
+      makeStep({
+        id: 'tail-3',
+        ordinal: 0,
+        kind: 'tool',
+        name: 'tail_3',
+        turnStepID: 'cyc3-b',
+      }),
+      makeStep({
+        id: 'cyc3-a',
+        ordinal: 1,
+        kind: 'model',
+        name: 'gpt-5',
+        turnStepID: 'cyc3-b',
+      }),
+      makeStep({
+        id: 'cyc3-b',
+        ordinal: 2,
+        kind: 'tool',
+        name: 'read',
+        turnStepID: 'cyc3-c',
+      }),
+      makeStep({
+        id: 'cyc3-c',
+        ordinal: 3,
+        kind: 'observation',
+        name: 'env',
+        hasError: true,
+        turnStepID: 'cyc3-a',
+      }),
+    ]
+    const tree3 = resolveEvalStepTree(threeNodeCycle)
+    expect(tree3).toHaveLength(1)
+    expect(tree3[0]!.step.id).toBe('cyc3-a')
+    expect(tree3[0]!.turnSteps.map(s => s.id)).toEqual([
+      'tail-3',
+      'cyc3-b',
+      'cyc3-c',
+    ])
+  })
 })

@@ -4238,4 +4238,49 @@ describe('eval-compare pure comparison helpers', () => {
       },
     ])
   })
+
+  it('resolveCompareTargetRunID falls back to the first present target run when targetRuns[0] lacks the case', () => {
+    const base = makeRun({
+      id: 'run-base',
+      name: 'base',
+      cases: [
+        makeCase({
+          id: 'b-shared',
+          sourceCaseID: 'shared',
+          results: [makeResult({ id: 'r-b-shared' })],
+        }),
+      ],
+    })
+    const t1 = makeRun({
+      id: 'run-t1',
+      name: 't1',
+      cases: [
+        makeCase({
+          id: 't1-shared',
+          sourceCaseID: 'shared',
+          results: [makeResult({ id: 'r-t1-shared' })],
+        }),
+      ],
+    })
+    const t2 = makeRun({
+      id: 'run-t2',
+      name: 't2',
+      cases: [
+        makeCase({
+          id: 't2-shared',
+          sourceCaseID: 'shared',
+          results: [makeResult({ id: 'r-t2-shared' })],
+        }),
+        makeCase({
+          id: 't2-only',
+          sourceCaseID: 't2-only-src',
+          results: [makeResult({ id: 'r-t2-only' })],
+        }),
+      ],
+    })
+
+    const model = buildEvalComparison(base, [t1, t2])
+    expect(resolveCompareTargetRunID(model, 'case:t2-only')).toBe('run-t2')
+    expect(resolveCompareTargetRunID(model, 'case:b-shared')).toBe('run-t1')
+  })
 })

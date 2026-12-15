@@ -1281,25 +1281,38 @@
   let activeCompareTargetRunID = $derived.by(() => {
     if (!compareMode || !compareModel) return null
     const parsed = parseCompareRowID(selectedCompareRowID)
+    const matchedRow = activeCompareRow
     if (
       parsed &&
       (parsed.kind === 'run' ||
         parsed.kind === 'repeat' ||
         parsed.kind === 'step') &&
       parsed.runID !== compareModel.baseRun.id &&
-      compareModel.targetRuns.some(run => run.id === parsed.runID)
+      compareModel.targetRuns.some(run => run.id === parsed.runID) &&
+      (!matchedRow || matchedRow.entriesByRunID.has(parsed.runID))
     ) {
       return parsed.runID
     }
-    if (
+    const hasFocusedTarget = Boolean(
       focusedCompareTargetRunID &&
       compareModel.targetRuns.some(run => run.id === focusedCompareTargetRunID)
+    )
+    const candidateTargetRunID = hasFocusedTarget
+      ? focusedCompareTargetRunID!
+      : resolveCompareTargetRunID(compareModel, selectedCompareRowID)
+    if (
+      matchedRow &&
+      candidateTargetRunID &&
+      !matchedRow.entriesByRunID.has(candidateTargetRunID) &&
+      (!hasFocusedTarget ||
+        !matchedRow.entriesByRunID.has(compareModel.baseRun.id))
     ) {
-      return focusedCompareTargetRunID
+      const firstPresentTarget = compareModel.targetRuns.find(run =>
+        matchedRow.entriesByRunID.has(run.id)
+      )
+      if (firstPresentTarget) return firstPresentTarget.id
     }
-    return selectedCompareRowID
-      ? resolveCompareTargetRunID(compareModel, selectedCompareRowID)
-      : (compareModel.targetRuns[0]?.id ?? null)
+    return candidateTargetRunID
   })
 
   let showEvalPageFooter = $derived(!compareMode)
@@ -1315,8 +1328,18 @@
           : rawCompareSelection?.selection.evalCase.id) ??
         null
       if (!targetCaseID) return null
-      const matchedRow = compareModel.rows.find(r => r.caseID === targetCaseID)
-      const resolvedCaseID = matchedRow?.caseID ?? targetCaseID
+      const matchedRow =
+        activeCompareRow ??
+        compareModel.rows.find(r => r.caseID === targetCaseID)
+      const resolvedCaseID =
+        matchedRow?.entriesByRunID.get(compareModel.baseRun.id)?.evalCase.id ??
+        (activeCompareTargetRunID
+          ? matchedRow?.entriesByRunID.get(activeCompareTargetRunID)?.evalCase
+              .id
+          : undefined) ??
+        matchedRow?.compareKey ??
+        matchedRow?.caseID ??
+        targetCaseID
       const runIDs = activeCompareTargetRunID
         ? [compareModel.baseRun.id, activeCompareTargetRunID]
         : [compareModel.baseRun.id]
@@ -4423,7 +4446,9 @@
           model={compareDetailState?.model ?? compareModel}
           row={compareDetailState?.resolution.kind === 'compare'
             ? compareDetailState.resolution.row
-            : null}
+            : detailError && rawCompareSelection?.kind === 'compare'
+              ? rawCompareSelection.row
+              : null}
           compareRuns={compareDetailRunOptions}
           activeTargetRunID={activeCompareTargetRunID}
           bind:showRunBackdrops={showCompareBackdrops}

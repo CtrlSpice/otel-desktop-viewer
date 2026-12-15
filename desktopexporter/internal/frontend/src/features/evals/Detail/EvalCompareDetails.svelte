@@ -994,7 +994,11 @@
       trialExplanationGroups.length > 0 ||
       pairMetadata.groups.length > 0
   )
-  const showPairBubble = $derived(isSplitCompare && hasPairComparisonContent)
+  const showPairBubble = $derived(
+    isSplitCompare &&
+      (hasPairComparisonContent ||
+        (isMultiTrialPair && availableTrialOrdinals.length > 1))
+  )
   const hasPairComparableTextFields = $derived(
     outputDiffs.hasComparablePairs || pairMetadata.hasComparableDiffs
   )
@@ -1004,10 +1008,11 @@
       topMetadata.hasComparableDiffs
   )
   const showTopDiffSwitcher = $derived(
-    !showPairBubble && hasTopComparableTextFields
+    (!showPairBubble || !hasPairComparableTextFields) &&
+      hasTopComparableTextFields
   )
   const hasComparableTextFields = $derived(
-    showPairBubble ? hasPairComparableTextFields : hasTopComparableTextFields
+    (showPairBubble && hasPairComparableTextFields) || showTopDiffSwitcher
   )
 
   const compareTextMode = $derived<DiffMode>(
@@ -1952,7 +1957,7 @@
         label="Results"
         layoutKey="Results"
         initialOpen={true}
-        titleAction={!isSplitCompare &&
+        titleAction={!showPairBubble &&
         pickerActiveTargetRunID &&
         pickerRunOptions.length >= 2
           ? compareHeaderPicker
@@ -2331,6 +2336,11 @@
             pairMetadata,
             isMultiTrialPair ? 'Trial metadata' : 'Result metadata'
           )}
+          {#if !hasPairComparisonContent}
+            <p class="eval-compare-details__pair-empty">
+              No output, errors, or notes for this trial.
+            </p>
+          {/if}
         </div>
       </DetailBubble>
     {/snippet}
@@ -2375,6 +2385,12 @@
 
   .eval-compare-details__empty {
     @apply p-4 text-sm;
+    color: var(--color-subtle);
+  }
+
+  .eval-compare-details__pair-empty {
+    @apply py-2 text-xs;
+    padding-inline: var(--pane-inline-inset);
     color: var(--color-subtle);
   }
 
@@ -2567,10 +2583,6 @@
 
   .compare-verdict__score--pass {
     color: var(--color-success);
-  }
-
-  .compare-verdict__score--warn {
-    color: var(--color-warning);
   }
 
   .compare-verdict__score--fail {

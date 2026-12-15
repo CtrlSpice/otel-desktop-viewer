@@ -128,6 +128,25 @@ export function createDetailStackState(
     return Boolean(previous(id) ?? next(id))
   }
 
+  function isZeroSized(id: string): boolean {
+    if (!allowZeroWeight) return false
+    const section = sections.find(candidate => candidate.id === id)
+    if (!section?.available() || !section.expanded()) return false
+    const openSections = opened()
+    if (openSections.length <= 1) return false
+    const preview = previewSizes?.get(id)
+    if (preview !== undefined) {
+      const headerHeight =
+        section.element
+          .querySelector('.detail-bubble__heading')
+          ?.getBoundingClientRect().height ?? 0
+      return preview <= headerHeight
+    }
+    if (previewSizes) return false
+    const total = openSections.reduce((sum, item) => sum + weight(item), 0)
+    return total > 0 && weight(section) <= 0
+  }
+
   function setOpen(id: string, open: boolean) {
     const section = sections.find(candidate => candidate.id === id)
     if (!section?.available()) return
@@ -136,13 +155,14 @@ export function createDetailStackState(
       section.setExpanded(true)
       return
     }
-    if (section.expanded() === open) {
+    const restoringZeroSized = open && section.expanded() && isZeroSized(id)
+    if (section.expanded() === open && !restoringZeroSized) {
       section.setExpanded(open)
       return
     }
     preserveFocus()
     if (open) {
-      const current = opened()
+      const current = opened().filter(item => item.id !== section.id)
       const total = current.reduce((sum, item) => sum + weight(item), 0)
       const safeTotal = total > 0 ? total : current.length
       const contentHeight = current.reduce(
@@ -378,6 +398,7 @@ export function createDetailStackState(
     },
     previous,
     canClose,
+    isZeroSized,
     setOpen,
     ensureOpen() {
       const first = primary()

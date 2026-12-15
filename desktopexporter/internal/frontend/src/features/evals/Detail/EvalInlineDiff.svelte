@@ -560,10 +560,6 @@
     color: var(--color-success);
   }
 
-  .eval-diff__score--warn {
-    color: var(--color-warning);
-  }
-
   .eval-diff__score--fail {
     color: var(--color-error);
   }

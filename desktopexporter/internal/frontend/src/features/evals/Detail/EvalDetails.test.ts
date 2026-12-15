@@ -4787,4 +4787,140 @@ describe('EvalDetails component', () => {
 
     view.unmount()
   })
+
+  it('re-requests step detail after LRU eviction from hydratedStepPayloads without spamming in-flight or failed requests', async () => {
+    const base = makeDetailRun()
+    const baseCase = base.cases[0]!
+    const baseRes = baseCase.results[0]!
+    const unhydratedStep: EvalStep = {
+      ...baseRes.steps[0]!,
+      id: 'm-evict',
+      ordinal: 0,
+      input: null,
+      output: null,
+      extras: null,
+      payloadsLoaded: false,
+    }
+    const otherStep: EvalStep = {
+      ...baseRes.steps[1]!,
+      id: 'm-other',
+      ordinal: 1,
+      input: null,
+      output: { kind: 'string', value: 'other loaded' },
+      extras: null,
+      payloadsLoaded: true,
+    }
+    const runWithEvictableStep: EvalRunDetail = {
+      ...base,
+      cases: [
+        {
+          ...baseCase,
+          results: [
+            {
+              ...baseRes,
+              turnCount: 2,
+              turnMask: 'aa',
+              steps: [unhydratedStep, otherStep],
+            },
+          ],
+        },
+      ],
+    }
+
+    const stepSel = resolveEvalSelection(
+      runWithEvictableStep,
+      'case:case-1:step:m-evict'
+    )!
+    const otherSel = resolveEvalSelection(
+      runWithEvictableStep,
+      'case:case-1:step:m-other'
+    )!
+    const onRequestStepDetail = vi.fn()
+    const view = renderWithContexts(EvalDetails, {
+      selection: stepSel,
+      hydratedStepPayloads: new Map(),
+      onRequestStepDetail,
+      loading: false,
+    })
+
+    // Initial visit triggers one request. Rerendering while still in-flight or failed does not loop.
+    expect(onRequestStepDetail).toHaveBeenCalledTimes(1)
+    expect(onRequestStepDetail).toHaveBeenCalledWith(base.id, 'm-evict')
+    expect(screen.getByText('Loading step details…')).toBeVisible()
+
+    await view.rerender({
+      component: EvalDetails,
+      componentProps: {
+        selection: stepSel,
+        hydratedStepPayloads: new Map(),
+        onRequestStepDetail,
+        loading: false,
+      },
+    })
+    expect(onRequestStepDetail).toHaveBeenCalledTimes(1)
+
+    // Hydrating populates the payload and records the key as seen.
+    const populated = new Map<string, EvalStepDetail>([
+      [
+        `${encodeURIComponent(base.id)}:m-evict`,
+        {
+          runID: base.id,
+          caseID: baseCase.id,
+          resultID: baseRes.id,
+          step: {
+            ...unhydratedStep,
+            output: { kind: 'string', value: 'Hydrated after fetch' },
+            payloadsLoaded: true,
+          },
+        },
+      ],
+    ])
+    await view.rerender({
+      component: EvalDetails,
+      componentProps: {
+        selection: stepSel,
+        hydratedStepPayloads: populated,
+        onRequestStepDetail,
+        loading: false,
+      },
+    })
+    expect(screen.getByText('Hydrated after fetch')).toBeVisible()
+    expect(screen.queryByText('Loading step details…')).toBeNull()
+
+    // Navigate away and simulate LRU eviction by passing an empty hydratedStepPayloads map.
+    await view.rerender({
+      component: EvalDetails,
+      componentProps: {
+        selection: otherSel,
+        hydratedStepPayloads: populated,
+        onRequestStepDetail,
+        loading: false,
+      },
+    })
+    await view.rerender({
+      component: EvalDetails,
+      componentProps: {
+        selection: otherSel,
+        hydratedStepPayloads: new Map(),
+        onRequestStepDetail,
+        loading: false,
+      },
+    })
+
+    // Revisiting m-evict with the same rawStep reference must re-request instead of wedging.
+    onRequestStepDetail.mockClear()
+    await view.rerender({
+      component: EvalDetails,
+      componentProps: {
+        selection: stepSel,
+        hydratedStepPayloads: new Map(),
+        onRequestStepDetail,
+        loading: false,
+      },
+    })
+    expect(onRequestStepDetail).toHaveBeenCalledTimes(1)
+    expect(onRequestStepDetail).toHaveBeenCalledWith(base.id, 'm-evict')
+
+    view.unmount()
+  })
 })

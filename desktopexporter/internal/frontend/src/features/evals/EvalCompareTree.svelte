@@ -606,6 +606,56 @@
     return false
   }
 
+  function isCompareEntryStepsExpanded(
+    caseID: string,
+    runID: string,
+    entry: EvalCompareCaseEntry,
+    innerKeys: ReadonlySet<string>
+  ): boolean {
+    const runKey = compareRunRowID(caseID, runID)
+    if (!innerKeys.has(runKey)) return false
+    if (entry.evalCase.results.length <= 1) return true
+    return entry.evalCase.results.some(res =>
+      innerKeys.has(compareRepeatRowID(caseID, runID, res.id))
+    )
+  }
+
+  function requestComparePairs(
+    pairs: readonly { readonly runID: string; readonly caseID: string }[]
+  ) {
+    if (pairs.length === 0) return
+    if (onExpandAllSteps) {
+      onExpandAllSteps(pairs)
+    } else {
+      for (const pair of pairs) {
+        onRequestCaseSteps?.(pair.runID, pair.caseID)
+      }
+    }
+  }
+
+  function hydrateExpandedEntriesForCase(caseID: string) {
+    const compareRow = model.rows.find(r => r.caseID === caseID)
+    if (!compareRow) return
+    const activeInnerKeys = readActiveCollapseState().openInnerKeys
+    const pairs: { readonly runID: string; readonly caseID: string }[] = []
+    for (const run of model.runs) {
+      const entry = compareRow.entriesByRunID.get(run.id)
+      if (!entry) continue
+      if (
+        isCompareEntryStepsExpanded(
+          compareRow.caseID,
+          run.id,
+          entry,
+          activeInnerKeys
+        ) &&
+        entryNeedsStepHydration(entry)
+      ) {
+        pairs.push({ runID: run.id, caseID: entry.evalCase.id })
+      }
+    }
+    requestComparePairs(pairs)
+  }
+
   function collectExpandedComparePairs(
     activeCollapse: EvalTreeCollapseState,
     prevSnapshots: ReadonlyMap<string, CaseHydrationSnapshot> | null
@@ -620,16 +670,12 @@
         const snap = entryHydrationSnapshot(entry)
         nextSnapshots.set(snapKey, snap)
         if (compareRow.caseID !== activeCollapse.openCaseID) continue
-        const runKey = compareRunRowID(compareRow.caseID, run.id)
-        const hasRepeats = entry.evalCase.results.length > 1
-        const anyRepeatExpanded = entry.evalCase.results.some(res =>
-          activeCollapse.openInnerKeys.has(
-            compareRepeatRowID(compareRow.caseID, run.id, res.id)
-          )
+        const stepsExpanded = isCompareEntryStepsExpanded(
+          compareRow.caseID,
+          run.id,
+          entry,
+          activeCollapse.openInnerKeys
         )
-        const stepsExpanded = hasRepeats
-          ? activeCollapse.openInnerKeys.has(runKey) && anyRepeatExpanded
-          : activeCollapse.openInnerKeys.has(runKey)
         if (!stepsExpanded || snap.hydrated) continue
         if (prevSnapshots) {
           const prev = prevSnapshots.get(snapKey)
@@ -688,15 +734,7 @@
         lastCompareSnapshots = nextSnapshots
         handledScopeHydration = true
         if (pairs.length > 0) {
-          untrack(() => {
-            if (onExpandAllSteps) {
-              onExpandAllSteps(pairs)
-            } else {
-              for (const pair of pairs) {
-                onRequestCaseSteps?.(pair.runID, pair.caseID)
-              }
-            }
-          })
+          untrack(() => requestComparePairs(pairs))
         }
       }
     }
@@ -941,7 +979,12 @@
     const key = row.toggleKey
     if (!key) return
     if (row.kind === 'case') {
-      setOpenCaseID(openCaseID === row.caseID ? null : row.caseID)
+      if (openCaseID === row.caseID) {
+        setOpenCaseID(null)
+        return
+      }
+      setOpenCaseID(row.caseID)
+      hydrateExpandedEntriesForCase(row.caseID)
       return
     }
     if (row.kind === 'step') {
@@ -1230,6 +1273,7 @@
     selectedRowID = targetRow.id
     if (targetRow.caseID !== prevCaseID) {
       setOpenCaseID(targetRow.caseID)
+      hydrateExpandedEntriesForCase(targetRow.caseID)
     }
     if (
       stepErrorActive &&
@@ -1280,6 +1324,7 @@
   async function selectCaseAndReveal(caseID: string) {
     pendingBarcodeReveal = null
     setOpenCaseID(caseID)
+    hydrateExpandedEntriesForCase(caseID)
     const rowID = compareCaseRowID(caseID)
     selectedRowID = rowID
     if (stepErrorActive) {
@@ -1474,13 +1519,21 @@
     {@const isImproved = tone === 'improved'}
     <span
       class="eval-grader-cell"
-      class:eval-grader-cell--child={isChild && !isFail && !isImproved}
+      class:eval-grader-cell--child={isChild}
       class:eval-grader-cell--fail={isFail}
       class:eval-grader-cell--improved={isImproved}
     >
-      {cell.valueText}{#if cell.qualifier}<span class="eval-grader-cell__qual">
-          {cell.valueText ? ` ${cell.qualifier}` : cell.qualifier}
-        </span>{/if}
+      {#if isFail}<span class="eval-dot eval-dot--fail" aria-hidden="true"
+        ></span>{:else if isImproved}<span
+          class="eval-dot eval-dot--improved"
+          aria-hidden="true"
+        ></span>{/if}<span>
+        {cell.valueText}{#if cell.qualifier}<span
+            class="eval-grader-cell__qual"
+          >
+            {cell.valueText ? ` ${cell.qualifier}` : cell.qualifier}
+          </span>{/if}
+      </span>
     </span>
   {/if}
 {/snippet}
@@ -2591,7 +2644,7 @@
   }
 
   .eval-grader-cell {
-    @apply whitespace-nowrap tabular-nums;
+    @apply inline-flex items-center justify-end gap-1.5 whitespace-nowrap tabular-nums;
     color: var(--color-base-content);
   }
 
@@ -2605,16 +2658,6 @@
     color: var(--color-subtle);
   }
 
-  .eval-grader-cell--fail,
-  .eval-grader-cell--fail .eval-grader-cell__qual {
-    color: var(--color-error);
-  }
-
-  .eval-grader-cell--improved,
-  .eval-grader-cell--improved .eval-grader-cell__qual {
-    color: var(--color-success);
-  }
-
   .eval-qualifier--error {
     color: var(--color-error);
   }
@@ -2625,6 +2668,10 @@
 
   .eval-dot--fail {
     background-color: var(--color-error);
+  }
+
+  .eval-dot--improved {
+    background-color: var(--color-success);
   }
 
   .filter-hint {
