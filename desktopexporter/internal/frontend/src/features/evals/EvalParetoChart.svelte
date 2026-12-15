@@ -62,7 +62,6 @@
     hoveredRunID?: string | null
     filteredByLegend?: boolean
     legend?: Snippet
-    controls?: Snippet
     onChangeYMetric: (next: EvalOverviewYMetric) => void
     onChangeXMetric: (next: EvalOverviewXMetric) => void
     onChangeXScaleMode?: (next: EvalOverviewXScaleMode) => void
@@ -100,7 +99,6 @@
     hoveredRunID: externalHoveredRunID = null,
     filteredByLegend = false,
     legend,
-    controls,
     onChangeYMetric,
     onChangeXMetric,
     onChangeXScaleMode,
@@ -822,10 +820,6 @@
         </div>
       {/if}
 
-      {#if controls}
-        {@render controls()}
-      {/if}
-
       <div class="eval-pareto-chart__axis-group">
         <div class="eval-pareto-chart__y-control">
           <ChartAxisControl
@@ -1158,12 +1152,12 @@
 
   .eval-pareto-chart {
     @apply relative flex w-full flex-col rounded-xl bg-base-200;
-    padding: 0.625rem var(--pane-inline-inset) 0.5rem;
+    padding: var(--header-padding) var(--header-padding-inline);
   }
 
   .eval-pareto-chart__header {
     @apply flex min-w-0 flex-wrap items-center justify-between;
-    min-height: 1.75rem;
+    min-height: var(--pane-header-row-h);
     gap: 0.5rem 1.25rem;
   }
 
@@ -1184,7 +1178,7 @@
 
   .eval-pareto-chart__plot-row {
     @apply flex w-full min-w-0 items-stretch;
-    margin-top: 0.375rem;
+    margin-top: var(--header-padding);
   }
 
   .eval-pareto-chart__main {

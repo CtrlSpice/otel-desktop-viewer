@@ -2416,6 +2416,8 @@ describe('eval-tree safety, disambiguation, and colon-encoded keys', () => {
       model: 'gpt-5',
       agent: 'codex-cli',
       source: 'harbor',
+      reasoningEffort: 'high',
+      promptVariant: 'concise',
       localTags: ['baseline', 'verified'],
       localNote: 'Primary run',
     })
@@ -2425,6 +2427,8 @@ describe('eval-tree safety, disambiguation, and colon-encoded keys', () => {
       model: 'claude-sonnet',
       agent: 'codex-cli',
       source: 'harbor',
+      reasoningEffort: 'low',
+      promptVariant: 'guided',
       localTags: ['flaky'],
       localNote: '   ',
     })
@@ -2434,6 +2438,8 @@ describe('eval-tree safety, disambiguation, and colon-encoded keys', () => {
       model: 'claude-sonnet',
       agent: 'claude-code',
       source: 'parquet',
+      reasoningEffort: 'high',
+      promptVariant: 'guided',
       localTags: [],
       localNote: 'Missing tool spans',
     })
@@ -2460,6 +2466,14 @@ describe('eval-tree safety, disambiguation, and colon-encoded keys', () => {
     expect(facets.sources).toEqual([
       { value: 'harbor', count: 2 },
       { value: 'parquet', count: 2 },
+    ])
+    expect(facets.reasoningEfforts).toEqual([
+      { value: 'low', count: 1 },
+      { value: 'high', count: 2 },
+    ])
+    expect(facets.promptVariants).toEqual([
+      { value: 'guided', count: 2 },
+      { value: 'concise', count: 1 },
     ])
     expect(facets.localTags.hasAnyAnnotations).toBe(true)
     expect(facets.localTags.hasNoteCount).toBe(2)
@@ -2507,6 +2521,19 @@ describe('eval-tree safety, disambiguation, and colon-encoded keys', () => {
         sources: new Set(['parquet']),
         localTags: new Set(),
         hasNote: true,
+      }).map(r => r.id)
+    ).toEqual(['r-c'])
+
+    // AND across Reasoning (high) and Prompt (guided) -> runC only
+    expect(
+      filterEvalRunSummaries([runA, runB, runC, runD], {
+        models: new Set(),
+        agents: new Set(),
+        sources: new Set(),
+        reasoningLevels: new Set(['high']),
+        promptVariants: new Set(['guided']),
+        localTags: new Set(),
+        hasNote: false,
       }).map(r => r.id)
     ).toEqual(['r-c'])
   })

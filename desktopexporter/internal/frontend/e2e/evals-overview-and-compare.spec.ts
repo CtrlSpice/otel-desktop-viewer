@@ -476,7 +476,7 @@ test('renders collapsible Pareto overview with log X-axis, 2D brush-to-compare, 
   expect(repeatGeom.countLeft).toBeGreaterThanOrEqual(repeatGeom.dotLeft)
   expect(repeatGeom.countRight).toBeLessThanOrEqual(repeatGeom.dotRight)
 
-  // Run card shows compact percentage + fraction badge and middle header shows repeat count.
+  // Run card shows compact percentage + fraction badge and middle header shows clean run name without submeta clutter.
   await expect(page.locator(`[data-run-id="${runAID}"]`)).toContainText(
     '[100% · 2/2]'
   )
@@ -484,7 +484,8 @@ test('renders collapsible Pareto overview with log X-axis, 2D brush-to-compare, 
     'cheap-run'
   )
   const middleHeader = page.getByRole('region', { name: 'Evaluation results' })
-  await expect(middleHeader).toContainText('2 repeats')
+  await expect(middleHeader).toContainText('cheap-run')
+  await expect(middleHeader.locator('.eval-run-tree__submeta')).toHaveCount(0)
 
   // Single-run Detail omits tabs/charts and opens Step 1-to-1 when clicking a Steps barcode tick on repeat #1.
   const detailsPane = page.getByRole('region', { name: 'Evaluation details' })
@@ -646,8 +647,13 @@ test('renders collapsible Pareto overview with log X-axis, 2D brush-to-compare, 
     const familiesEl = legendEl.querySelector(
       '.eval-overview-legend__families'
     )!
-    const familyBtn = legendEl.querySelector('.eval-overview-legend__family')!
-    const familyDot = familyBtn.querySelector('.eval-overview-legend__dot')!
+    const familyItem = legendEl.querySelector(
+      '.eval-overview-legend__family-item'
+    )!
+    const familyBtn = familyItem.querySelector('.eval-overview-legend__family')!
+    const familyDot = familyItem.querySelector(
+      '.series-colour-edit > span, .eval-overview-legend__dot'
+    )!
     const nameEl = familyBtn.querySelector('.eval-overview-legend__name')!
     const cardStyle = getComputedStyle(cardEl)
     const familyStyle = getComputedStyle(familyBtn)
@@ -1205,7 +1211,7 @@ test('renders collapsible Pareto overview with log X-axis, 2D brush-to-compare, 
     page.evaluate(
       ({ baseID, targetID, thirdID }) => {
         const legendDot = document.querySelector(
-          '.eval-overview-legend__family .eval-overview-legend__dot'
+          '.eval-overview-legend__family-item .series-colour-edit > span, .eval-overview-legend__family-item .eval-overview-legend__dot'
         )
         const readDotFill = (id: string) => {
           const hit = document.querySelector(
@@ -1407,7 +1413,7 @@ test('renders collapsible Pareto overview with log X-axis, 2D brush-to-compare, 
     page.getByRole('treegrid', { name: 'heavy-run test cases' })
   ).toBeVisible()
   await expect(
-    heavyRunCard.getByRole('button', { name: 'Colour for heavy-run' })
+    heavyRunCard.getByRole('button', { name: 'Colour for Claude' })
   ).toBeVisible()
   await expect(heavyRunCard.getByRole('checkbox')).toHaveCount(0)
 
@@ -3232,7 +3238,10 @@ test('assigns non-heatmap Madoromi gradient ink family colours and slices Overvi
       const btn = [
         ...document.querySelectorAll('.eval-overview-legend__family'),
       ].find(node => node.textContent?.includes(label))
-      const dot = btn?.querySelector('.eval-overview-legend__dot')
+      const item = btn?.closest('.eval-overview-legend__family-item')
+      const dot = item?.querySelector(
+        '.series-colour-edit > span, .eval-overview-legend__dot'
+      )
       return dot ? getComputedStyle(dot).backgroundColor : ''
     }
     return {
@@ -3275,21 +3284,23 @@ test('assigns non-heatmap Madoromi gradient ink family colours and slices Overvi
     ]).size
   ).toBe(4)
 
-  // Option 2 header places horizontal model families on the left and Reasoning + axes on the right above the plot.
+  // Pure Overview header places horizontal model families on the left and axes on the right above the plot (zero filter pills or funnel button).
   await expect(overview.locator('.eval-overview-legend__heading')).toHaveCount(
     0
   )
-  const reasoningTrigger = overview.getByRole('button', {
-    name: /^Reasoning:/,
-  })
-  await expect(reasoningTrigger).toBeVisible()
-  await expect(reasoningTrigger).toHaveText('Reasoning: All')
+  await expect(overview.locator('.eval-overview-legend__controls')).toHaveCount(
+    0
+  )
+  await expect(
+    overview.getByRole('button', { name: /^Reasoning:/ })
+  ).toHaveCount(0)
+  await expect(overview.getByRole('button', { name: /^Prompt:/ })).toHaveCount(
+    0
+  )
+  await expect(overview.getByRole('button', { name: /^Filters/ })).toHaveCount(
+    0
+  )
   const legendTopLayout = await overview.evaluate(() => {
-    const reasoningBtn = [
-      ...document.querySelectorAll('.eval-overview-legend__controls button'),
-    ]
-      .find(btn => btn.getAttribute('aria-label')?.startsWith('Reasoning:'))!
-      .getBoundingClientRect()
     const yCtrl = document
       .querySelector('.eval-pareto-chart__y-control')!
       .getBoundingClientRect()
@@ -3319,10 +3330,6 @@ test('assigns non-heatmap Madoromi gradient ink family colours and slices Overvi
       }
     })
     return {
-      reasoningLeft: reasoningBtn.left,
-      reasoningRight: reasoningBtn.right,
-      reasoningTop: reasoningBtn.top,
-      reasoningBottom: reasoningBtn.bottom,
       yCtrlLeft: yCtrl.left,
       yCtrlBottom: yCtrl.bottom,
       xCtrlBottom: xCtrl.bottom,
@@ -3336,24 +3343,15 @@ test('assigns non-heatmap Madoromi gradient ink family colours and slices Overvi
   expect(legendTopLayout.familiesBottom).toBeLessThanOrEqual(
     legendTopLayout.mainTop + 1
   )
-  expect(legendTopLayout.reasoningBottom).toBeLessThanOrEqual(
-    legendTopLayout.mainTop + 1
-  )
   expect(legendTopLayout.yCtrlBottom).toBeLessThanOrEqual(
     legendTopLayout.mainTop + 1
   )
   expect(legendTopLayout.xCtrlBottom).toBeLessThanOrEqual(
     legendTopLayout.mainTop + 1
   )
-  expect(legendTopLayout.reasoningLeft).toBeGreaterThanOrEqual(
+  expect(legendTopLayout.yCtrlLeft).toBeGreaterThanOrEqual(
     legendTopLayout.familiesRight - 1
   )
-  expect(legendTopLayout.yCtrlLeft).toBeGreaterThan(
-    legendTopLayout.reasoningRight
-  )
-  expect(
-    Math.abs(legendTopLayout.reasoningBottom - legendTopLayout.xCtrlBottom)
-  ).toBeLessThanOrEqual(2)
   // 4 alphabetical families flow horizontally on one header row, with words left and [count] right.
   expect(legendTopLayout.chips).toHaveLength(4)
   for (const chip of legendTopLayout.chips) {
@@ -3369,16 +3367,20 @@ test('assigns non-heatmap Madoromi gradient ink family colours and slices Overvi
     ).toBeLessThanOrEqual(2)
   }
 
-  await reasoningTrigger.click()
+  // Reasoning filter lives inside the Evals drawer Filters popover, syncs list and scatter, and disables non-matching families in Overview legend.
+  const drawerFiltersBtn = page.getByRole('button', { name: 'Filters' })
+  await drawerFiltersBtn.click()
   const reasoningMenu = page.getByRole('group', { name: 'Reasoning options' })
-  const reasoningLowOption = reasoningMenu.getByRole('button', {
-    name: 'Reasoning low [2]',
-  })
-  await expect(reasoningLowOption).toBeVisible()
+  await expect(
+    reasoningMenu.getByRole('button', { name: 'Reasoning low [2]' })
+  ).toBeVisible()
   await reasoningMenu
     .getByRole('button', { name: 'Reasoning high [3]' })
     .click()
-  await expect(reasoningTrigger).toHaveText('Reasoning: high')
+  await page.getByRole('button', { name: 'Apply' }).click()
+
+  await expect(page.getByRole('button', { name: 'Filters [1]' })).toBeVisible()
+  await expect(page.locator('[data-run-id]')).toHaveCount(3)
   await expect(overview.locator('.eval-pareto-dot__hit')).toHaveCount(3)
   const deepseekHighChip = overview.getByRole('button', {
     name: /^DeepSeek \[1\]$/,
@@ -3394,11 +3396,6 @@ test('assigns non-heatmap Madoromi gradient ink family colours and slices Overvi
   await expect(geminiDisabled).toBeDisabled()
   await expect(geminiDisabled).toHaveCSS('opacity', '0.28')
   await expect(overview.getByRole('button', { name: 'Reset' })).toHaveCount(0)
-  await reasoningLowOption.click()
-  await expect(reasoningTrigger).toHaveText('Reasoning: All')
-  await reasoningLowOption.click()
-  await expect(reasoningTrigger).toHaveText('Reasoning: high')
-  await reasoningTrigger.click()
 
   const gptChip = overview.getByRole('button', { name: /^GPT \[1\]/ })
   await expect(claudeHighChip).toHaveAttribute('aria-pressed', 'true')
@@ -3412,12 +3409,10 @@ test('assigns non-heatmap Madoromi gradient ink family colours and slices Overvi
 
   await claudeHighChip.click()
   await expect(claudeHighChip).toHaveAttribute('aria-pressed', 'true')
-  await reasoningTrigger.click()
-  await expect(reasoningTrigger).toHaveText('Reasoning: high')
-  await reasoningMenu
-    .getByRole('button', { name: 'Clear reasoning filter' })
-    .click()
-  await expect(reasoningTrigger).toHaveText('Reasoning: All')
+  await page.getByRole('button', { name: 'Filters [1]' }).click()
+  await page.getByRole('button', { name: 'Clear filters' }).click()
+  await expect(page.getByRole('button', { name: 'Filters' })).toBeVisible()
+  await expect(page.locator('[data-run-id]')).toHaveCount(5)
   await expect(overview.locator('.eval-pareto-dot__hit')).toHaveCount(5)
   await expect(overview.getByRole('button', { name: 'Reset' })).toHaveCount(0)
 
@@ -3430,6 +3425,72 @@ test('assigns non-heatmap Madoromi gradient ink family colours and slices Overvi
   await claudeChip.click()
   await expect(claudeChip).toHaveAttribute('aria-pressed', 'true')
   await expect(overview.locator('.eval-pareto-dot__hit')).toHaveCount(5)
+
+  // Editing Colour for Claude from Overview legend updates legend dot, scatter dots, and sibling drawer cards together,
+  // with zero nested <button> controls and full Reset support.
+  const nestedButtons = await overview
+    .locator('.eval-overview-legend button button')
+    .count()
+  expect(nestedButtons).toBe(0)
+  const initialClaudeColor = dotColors.legendClaude
+  const claudeColourPicker = overview.getByRole('button', {
+    name: 'Colour for Claude',
+  })
+  await claudeColourPicker.click()
+  const hexInput = page.getByRole('textbox', { name: 'Colour value' })
+  await expect(hexInput).toBeVisible()
+  await hexInput.fill('#4b7535')
+  await hexInput.dispatchEvent('input')
+  await expect(async () => {
+    const updated = await page.evaluate(() => {
+      const claudeItem = [
+        ...document.querySelectorAll('.eval-overview-legend__family'),
+      ]
+        .find(node => node.textContent?.includes('Claude'))
+        ?.closest('.eval-overview-legend__family-item')
+      const legendDot = claudeItem?.querySelector('.series-colour-edit > span')
+      const dot1 = document.querySelector(
+        '.eval-pareto-dot__hit[data-scatter-run-id="0195e000-0000-7000-8000-000000000001"]'
+      )?.previousElementSibling
+      const dot2 = document.querySelector(
+        '.eval-pareto-dot__hit[data-scatter-run-id="0195e000-0000-7000-8000-000000000002"]'
+      )?.previousElementSibling
+      const card1Dot = document
+        .querySelector('[data-run-id="0195e000-0000-7000-8000-000000000001"]')
+        ?.querySelector('.eval-run-card__hover-dot, .series-colour-edit > span')
+      const card2Dot = document
+        .querySelector('[data-run-id="0195e000-0000-7000-8000-000000000002"]')
+        ?.querySelector('.eval-run-card__hover-dot, .series-colour-edit > span')
+      return {
+        legendBg: legendDot ? getComputedStyle(legendDot).backgroundColor : '',
+        dot1Fill: dot1 instanceof SVGElement ? getComputedStyle(dot1).fill : '',
+        dot2Fill: dot2 instanceof SVGElement ? getComputedStyle(dot2).fill : '',
+        card1Bg: card1Dot ? getComputedStyle(card1Dot).backgroundColor : '',
+        card2Bg: card2Dot ? getComputedStyle(card2Dot).backgroundColor : '',
+      }
+    })
+    expect(updated.legendBg).toBe('rgb(75, 117, 53)')
+    expect(updated.dot1Fill).toBe('rgb(75, 117, 53)')
+    expect(updated.dot2Fill).toBe('rgb(75, 117, 53)')
+    expect(updated.card1Bg).toBe('rgb(75, 117, 53)')
+    expect(updated.card2Bg).toBe('rgb(75, 117, 53)')
+  }).toPass()
+  await page
+    .getByRole('button', { name: 'Reset colour for claude to automatic' })
+    .click()
+  await page.keyboard.press('Escape')
+  await expect(async () => {
+    const restoredLegendBg = await overview.evaluate(() => {
+      const claudeItem = [
+        ...document.querySelectorAll('.eval-overview-legend__family'),
+      ]
+        .find(node => node.textContent?.includes('Claude'))
+        ?.closest('.eval-overview-legend__family-item')
+      const legendDot = claudeItem?.querySelector('.series-colour-edit > span')
+      return legendDot ? getComputedStyle(legendDot).backgroundColor : ''
+    })
+    expect(restoredLegendBg).toBe(initialClaudeColor)
+  }).toPass()
 
   const axeResult = await new AxeBuilder({ page }).include('#app').analyze()
   expect(axeResult.violations).toEqual([])

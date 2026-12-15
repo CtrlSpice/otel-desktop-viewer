@@ -855,6 +855,7 @@
                       typedValue={attr.value}
                       jsonText={structuredValueText(attr.value)}
                       showType={false}
+                      clampValue={false}
                       fieldKind="attribute"
                       fieldSource="eval"
                       sourceKey={activeSelection}
@@ -925,6 +926,7 @@
                     fieldValue={entry.message}
                     valueColor="var(--color-error)"
                     showType={false}
+                    clampValue={false}
                     sourceKey={sourceSel}
                   />
                 {/each}
@@ -963,6 +965,7 @@
                       typedValue={caseInput}
                       jsonText={structuredValueText(caseInput)}
                       showType={false}
+                      clampValue={false}
                       markdown={true}
                       sourceKey={sourceSel}
                     />
@@ -983,6 +986,7 @@
                     typedValue={entry.value}
                     jsonText={structuredValueText(entry.value)}
                     showType={false}
+                    clampValue={false}
                     markdown={true}
                     sourceKey={sourceSel}
                   />
@@ -1001,6 +1005,7 @@
                     typedValue={caseTarget}
                     jsonText={structuredValueText(caseTarget)}
                     showType={false}
+                    clampValue={false}
                     markdown={true}
                     sourceKey={sourceSel}
                   />
@@ -1122,6 +1127,7 @@
                         typedValue={attr.value}
                         jsonText={structuredValueText(attr.value)}
                         showType={false}
+                        clampValue={false}
                         fieldKind="attribute"
                         fieldSource="eval"
                         sourceKey={activeSelection}

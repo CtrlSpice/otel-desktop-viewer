@@ -80,7 +80,8 @@ import {
   type EvalDetailSelection,
 } from './Detail/eval-details'
 
-export const EVAL_COLOR_SCOPE = 'evals'
+export const EVAL_FAMILY_COLOR_SCOPE = 'eval-families'
+export const EVAL_FALLBACK_RUN_COLOR_SCOPE = 'eval-runs'
 
 export function nonErrorRunPalette(theme: string = ''): readonly string[] {
   const palette = getSeriesPalette(theme)
@@ -273,21 +274,27 @@ export function resolveEvalModelFamily(
   return cleaned || trimmed
 }
 
+export function evalFamilyColorIdentity(family: string): string {
+  return `family:${family.toLowerCase()}`
+}
+
 /** Computes a stable palette hash key grouping runs by model family when known. */
 export function evalRunColorIdentity(
   runID: string,
   model?: string | null
 ): string {
   const family = resolveEvalModelFamily(model)
-  return family !== null ? `family:${family.toLowerCase()}` : runID
+  return family !== null ? evalFamilyColorIdentity(family) : runID
 }
 
 export function evalFamilyColor(family: string, theme: string = ''): string {
-  const slot = identityColorSlot(
-    `family:${family.toLowerCase()}`,
-    'eval-families'
+  const identity = evalFamilyColorIdentity(family)
+  const slot = identityColorSlot(identity, EVAL_FAMILY_COLOR_SCOPE)
+  const automatic = getSeriesPalette(theme)[slot]!
+  return (
+    graphColorOverrides.get(EVAL_FAMILY_COLOR_SCOPE, identity)?.color ??
+    automatic
   )
-  return getSeriesPalette(theme)[slot]!
 }
 
 export function evalRunIdentityColor(
@@ -295,12 +302,14 @@ export function evalRunIdentityColor(
   runName: string | null | undefined,
   theme: string = ''
 ): string {
-  const override = graphColorOverrides.get(EVAL_COLOR_SCOPE, runID)?.color
-  if (override) return override
   const trimmed = runName?.trim() ?? ''
   const key = trimmed || runID
-  const slot = identityColorSlot(key, 'eval-runs')
-  return getSeriesPalette(theme)[slot]!
+  const slot = identityColorSlot(key, EVAL_FALLBACK_RUN_COLOR_SCOPE)
+  const automatic = getSeriesPalette(theme)[slot]!
+  return (
+    graphColorOverrides.get(EVAL_FALLBACK_RUN_COLOR_SCOPE, key)?.color ??
+    automatic
+  )
 }
 
 export function defaultEvalRunColor(
@@ -314,13 +323,39 @@ export function defaultEvalRunColor(
     : evalRunIdentityColor(runID, null, theme)
 }
 
-export function assignEvalRunColors(
+export type EvalColorTarget = {
+  readonly scope:
+    typeof EVAL_FAMILY_COLOR_SCOPE | typeof EVAL_FALLBACK_RUN_COLOR_SCOPE
+  readonly identity: string
+  readonly label: string
+}
+
+export function resolveEvalColorTarget(options: {
+  readonly runID: string
+  readonly model?: string | null
+  readonly fallbackIdentityName?: string | null
+  readonly displayName: string
+}): EvalColorTarget {
+  const family = resolveEvalModelFamily(options.model)
+  if (family !== null) {
+    return {
+      scope: EVAL_FAMILY_COLOR_SCOPE,
+      identity: evalFamilyColorIdentity(family),
+      label: `Colour for ${family}`,
+    }
+  }
+  const trimmed = options.fallbackIdentityName?.trim() ?? ''
+  return {
+    scope: EVAL_FALLBACK_RUN_COLOR_SCOPE,
+    identity: trimmed || options.runID,
+    label: `Colour for ${options.displayName}`,
+  }
+}
+
+export function resolveUniqueEvalRunFallbackNames(
   runIDs: readonly string[],
-  theme: string = '',
-  overrides?: ReadonlyMap<string, string>,
-  modelsByRunID?: ReadonlyMap<string, string | null>,
   namesByRunID?: ReadonlyMap<string, string | null>
-): Map<string, string> {
+): Map<string, string | null> {
   const nameCounts = new Map<string, number>()
 
   if (namesByRunID) {
@@ -332,23 +367,37 @@ export function assignEvalRunColors(
     }
   }
 
+  const resolved = new Map<string, string | null>()
+  for (const runID of runIDs) {
+    const trimmed = namesByRunID?.get(runID)?.trim() ?? ''
+    resolved.set(
+      runID,
+      trimmed && nameCounts.get(trimmed) === 1 ? trimmed : null
+    )
+  }
+
+  return resolved
+}
+
+export function assignEvalRunColors(
+  runIDs: readonly string[],
+  theme: string = '',
+  modelsByRunID?: ReadonlyMap<string, string | null>,
+  namesByRunID?: ReadonlyMap<string, string | null>
+): Map<string, string> {
+  const fallbackNames = resolveUniqueEvalRunFallbackNames(runIDs, namesByRunID)
   const colors = new Map<string, string>()
 
   for (const runID of runIDs) {
-    const custom = overrides?.get(runID)
-    if (custom) {
-      colors.set(runID, custom)
-      continue
-    }
     const family = resolveEvalModelFamily(modelsByRunID?.get(runID))
     if (family !== null) {
       colors.set(runID, evalFamilyColor(family, theme))
       continue
     }
-    const trimmed = namesByRunID?.get(runID)?.trim() ?? ''
-    const resolvedName =
-      trimmed && nameCounts.get(trimmed) === 1 ? trimmed : null
-    colors.set(runID, evalRunIdentityColor(runID, resolvedName, theme))
+    colors.set(
+      runID,
+      evalRunIdentityColor(runID, fallbackNames.get(runID) ?? null, theme)
+    )
   }
 
   return colors

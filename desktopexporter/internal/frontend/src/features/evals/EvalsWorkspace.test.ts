@@ -11,7 +11,12 @@ import { JsonRpcError } from '@/services/service-error'
 import { graphColorOverrides } from '@/state/graph-color-overrides.svelte'
 import { overviewPreference } from '@/state/overview-preference.svelte'
 import { clearEvalTelemetryCache } from './eval-telemetry-links'
-import { EVAL_COLOR_SCOPE, evalFamilyColor } from './eval-compare'
+import {
+  EVAL_FALLBACK_RUN_COLOR_SCOPE,
+  EVAL_FAMILY_COLOR_SCOPE,
+  evalFamilyColor,
+  evalFamilyColorIdentity,
+} from './eval-compare'
 import {
   EVAL_OVERVIEW_METRIC_HELP,
   MAX_COMPARE_RUNS,
@@ -731,8 +736,13 @@ beforeEach(() => {
   getSpanTimings.mockReset().mockResolvedValue([workspaceSpanTiming])
   getTraceLogSummaries.mockReset().mockResolvedValue([])
   getSpanLogs.mockReset().mockResolvedValue([])
-  for (const [identity] of graphColorOverrides.entries(EVAL_COLOR_SCOPE)) {
-    graphColorOverrides.set(EVAL_COLOR_SCOPE, identity, null)
+  for (const scope of [
+    EVAL_FAMILY_COLOR_SCOPE,
+    EVAL_FALLBACK_RUN_COLOR_SCOPE,
+  ]) {
+    for (const [identity] of graphColorOverrides.entries(scope)) {
+      graphColorOverrides.set(scope, identity, null)
+    }
   }
   localStorage.clear()
   overviewPreference.syncFromStorage()
@@ -759,10 +769,21 @@ describe('EvalRunCard', () => {
     expect(screen.getByText('Duration:')).toBeVisible()
     expect(screen.queryByRole('checkbox')).toBeNull()
     const picker = screen.getByRole('button', {
-      name: 'Colour for gpt-5 + desktop-viewer',
+      name: 'Colour for GPT',
     })
     expect(picker).toHaveClass('tooltip-right')
     first.unmount()
+
+    const noModelFallbackCard = renderWithContexts(EvalRunCard, {
+      run: { ...scored, model: null },
+      displayName: 'Unnamed fallback',
+      fallbackIdentityName: 'Unnamed fallback',
+      selected: true,
+    })
+    expect(
+      screen.getByRole('button', { name: 'Colour for Unnamed fallback' })
+    ).toBeVisible()
+    noModelFallbackCard.unmount()
 
     const zeroPctCard = renderWithContexts(EvalRunCard, {
       run: { ...scored, passedCount: 0, failedCount: 4, hasError: true },
@@ -802,9 +823,7 @@ describe('EvalRunCard', () => {
     expect(screen.getByText('Recorded:')).toBeVisible()
     expect(screen.queryByText('Duration:')).toBeNull()
     expect(screen.queryByRole('checkbox')).toBeNull()
-    expect(
-      screen.getByRole('button', { name: 'Colour for o3-mini leaderboard' })
-    ).toBeVisible()
+    expect(screen.getByRole('button', { name: 'Colour for o3' })).toBeVisible()
     second.unmount()
 
     const comparableInCompare = renderWithContexts(EvalRunCard, {
@@ -816,7 +835,7 @@ describe('EvalRunCard', () => {
     })
     expect(
       screen.queryByRole('button', {
-        name: 'Colour for gpt-5 + desktop-viewer',
+        name: 'Colour for GPT',
       })
     ).toBeNull()
     const compareCheckbox = screen.getByRole('checkbox', {
@@ -835,9 +854,7 @@ describe('EvalRunCard', () => {
       checked: false,
       runColor: '#4b7535',
     })
-    expect(
-      screen.queryByRole('button', { name: 'Colour for o3-mini leaderboard' })
-    ).toBeNull()
+    expect(screen.queryByRole('button', { name: 'Colour for o3' })).toBeNull()
     const disabledCheckbox = screen.getByRole('checkbox', {
       name: 'o3-mini leaderboard (no shared test cases)',
     })
@@ -877,7 +894,7 @@ describe('EvalRunCard', () => {
     ).toBeNull()
     expect(
       screen.queryByRole('button', {
-        name: 'Colour for gpt-5 + desktop-viewer',
+        name: 'Colour for GPT',
       })
     ).toBeNull()
     const hoverCompareWrap = hoverCompareCard.container.querySelector(
@@ -923,9 +940,7 @@ describe('EvalRunCard', () => {
       screen.queryByRole('button', { name: 'Compare o3-mini leaderboard' })
     ).toBeNull()
     expect(screen.queryByRole('checkbox')).toBeNull()
-    expect(
-      screen.getByRole('button', { name: 'Colour for o3-mini leaderboard' })
-    ).toBeVisible()
+    expect(screen.getByRole('button', { name: 'Colour for o3' })).toBeVisible()
     expect(document.querySelector('.eval-run-card--dimmed')).toBeNull()
     incompatibleSingleCard.unmount()
 
@@ -1014,8 +1029,9 @@ describe('EvalsWorkspace and EvalRunTree', () => {
     expect(within(header).getByText('gpt-5 + desktop-viewer')).toBeVisible()
     expect(within(header).queryByText('[50% · 2/4]')).toBeNull()
     expect(
-      within(header).getByText('orca-bench-rca · gpt-5 · codex-cli')
-    ).toBeVisible()
+      within(header).queryByText('orca-bench-rca · gpt-5 · codex-cli')
+    ).toBeNull()
+    expect(header.querySelector('.eval-run-tree__submeta')).toBeNull()
     expect(
       within(header).getByRole('group', { name: 'Failure navigation' })
     ).toHaveTextContent('[1/1 fail]')
@@ -1232,8 +1248,12 @@ describe('EvalsWorkspace and EvalRunTree', () => {
         .backgroundColor
     ).toBe(initialCardColor)
 
-    // Overriding run colour updates Single-Run card swatch and scatter dot immediately.
-    graphColorOverrides.set(EVAL_COLOR_SCOPE, 'run-gpt5', '#4b7535')
+    // Overriding family colour updates Single-Run card swatch and scatter dot immediately.
+    graphColorOverrides.set(
+      EVAL_FAMILY_COLOR_SCOPE,
+      evalFamilyColorIdentity('GPT'),
+      '#4b7535'
+    )
     await waitFor(() => {
       const swatch = document.querySelector(
         cardSwatchSelector
@@ -1597,7 +1617,7 @@ describe('EvalsWorkspace and EvalRunTree', () => {
     const gpt5SingleCard = document.querySelector('[data-run-id="run-gpt5"]')!
     expect(
       within(gpt5SingleCard as HTMLElement).getByRole('button', {
-        name: 'Colour for gpt-5 + desktop-viewer',
+        name: 'Colour for GPT',
       })
     ).toBeVisible()
     expect(
@@ -1612,7 +1632,7 @@ describe('EvalsWorkspace and EvalRunTree', () => {
     ).toBeNull()
     expect(
       within(parquetSingleCard as HTMLElement).getByRole('button', {
-        name: 'Colour for o3-mini leaderboard',
+        name: 'Colour for o3',
       })
     ).toBeVisible()
 
@@ -1896,7 +1916,7 @@ describe('EvalsWorkspace and EvalRunTree', () => {
     ).not.toBeInTheDocument()
     expect(
       within(claudeCard).getByRole('button', {
-        name: 'Colour for claude-sonnet + viewer',
+        name: 'Colour for Claude',
       })
     ).toBeVisible()
     expect(within(claudeCard).queryByRole('checkbox')).toBeNull()
@@ -2269,7 +2289,7 @@ describe('EvalsWorkspace and EvalRunTree', () => {
       ).toBeVisible()
     })
 
-    // Left card and Run tree header keep stored job name verbatim and include model in subtitle/submeta.
+    // Left card keeps stored job name and subtitle, while Run tree header keeps clean title without submeta clutter.
     const leftCard = document.querySelector('[data-run-id="run-sonnet"]')!
     expect(
       within(leftCard as HTMLElement).getByText('2026-05-05__04-10-26')
@@ -2287,10 +2307,11 @@ describe('EvalsWorkspace and EvalRunTree', () => {
       within(resultsHeader).getByText('2026-05-05__04-10-26')
     ).toBeVisible()
     expect(
-      within(resultsHeader).getByText(
+      within(resultsHeader).queryByText(
         'orca-bench/orca-bench · anthropic-claude-4.6-sonnet · terminus-2'
       )
-    ).toBeVisible()
+    ).toBeNull()
+    expect(resultsHeader.querySelector('.eval-run-tree__submeta')).toBeNull()
 
     // Table renders zero tfoot totals and omits header case-count badge.
     const runGrid = screen.getByRole('treegrid')
@@ -7254,6 +7275,13 @@ describe('EvalsWorkspace and EvalRunTree', () => {
     expect(noteSurface).not.toBeNull()
     expect(noteSurface).toHaveClass('eval-note-surface')
     expect(noteSurface).not.toHaveClass('eval-note-surface--multiline')
+    expect(
+      view.container.querySelector('.detail-pair__value--clamped')
+    ).toBeNull()
+    expect(
+      view.container.querySelector('.detail-pair__value--clamped-block')
+    ).toBeNull()
+    expect(screen.queryByRole('button', { name: 'Show more' })).toBeNull()
     expect(screen.getByRole('button', { name: 'Copy tags' })).toBeVisible()
     expect(screen.getByRole('button', { name: 'Copy note' })).toBeVisible()
 
@@ -7854,7 +7882,7 @@ describe('EvalsWorkspace and EvalRunTree', () => {
     view2.unmount()
   })
 
-  it('renders conditional Reasoning and Prompt dropdowns in Overview legend, slices scatter points and frontier live, and shares family gradient ink colours', async () => {
+  it('places Reasoning and Prompt inside Evals drawer Filters, syncs list and Overview scatter, keeps disabled legend families, and shares family ink colours', async () => {
     setTestUrl('/evals')
     const [baseGpt5] = makeSummaryRuns()
     const runs: EvalRunSummary[] = [
@@ -7952,26 +7980,26 @@ describe('EvalsWorkspace and EvalRunTree', () => {
       ).toBeNull()
     })
 
-    // Legend places alphabetical families above Reasoning / Prompt dropdowns without a redundant heading.
+    // Overview card header holds ONLY alphabetical model families and axis controls (no Reasoning/Prompt pills or funnel button).
     expect(overviewRegion.textContent).not.toMatch(/\bVariant\b/)
     expect(
       overviewRegion.querySelector('.eval-overview-legend__heading')
     ).toBeNull()
-    const reasoningBtn = within(overviewRegion).getByRole('button', {
-      name: /^Reasoning:/,
-    })
-    const promptBtn = within(overviewRegion).getByRole('button', {
-      name: /^Prompt:/,
-    })
-    expect(reasoningBtn).toBeVisible()
-    expect(promptBtn).toBeVisible()
-    expect(reasoningBtn).toHaveTextContent('Reasoning: All')
-    expect(promptBtn).toHaveTextContent('Prompt: All')
+    expect(
+      overviewRegion.querySelector('.eval-overview-legend__controls')
+    ).toBeNull()
+    expect(
+      within(overviewRegion).queryByRole('button', { name: /^Reasoning:/ })
+    ).toBeNull()
+    expect(
+      within(overviewRegion).queryByRole('button', { name: /^Prompt:/ })
+    ).toBeNull()
+    expect(
+      within(overviewRegion).queryByRole('button', { name: /^Filters/ })
+    ).toBeNull()
+
     const headerBar = overviewRegion.querySelector(
       '.eval-pareto-chart__header'
-    )!
-    const controlsContainer = overviewRegion.querySelector(
-      '.eval-overview-legend__controls'
     )!
     const chartControls = overviewRegion.querySelector(
       '.eval-pareto-chart__controls'
@@ -7983,17 +8011,11 @@ describe('EvalsWorkspace and EvalRunTree', () => {
       name: 'Model families',
     })
     expect(headerBar.contains(familiesGroup)).toBe(true)
-    expect(headerBar.contains(controlsContainer)).toBe(true)
-    expect(chartControls.contains(controlsContainer)).toBe(true)
+    expect(headerBar.contains(axisGroup)).toBe(true)
+    expect(chartControls.contains(axisGroup)).toBe(true)
     expect(
       Boolean(
-        familiesGroup.compareDocumentPosition(controlsContainer) &
-        Node.DOCUMENT_POSITION_FOLLOWING
-      )
-    ).toBe(true)
-    expect(
-      Boolean(
-        controlsContainer.compareDocumentPosition(axisGroup) &
+        familiesGroup.compareDocumentPosition(axisGroup) &
         Node.DOCUMENT_POSITION_FOLLOWING
       )
     ).toBe(true)
@@ -8003,9 +8025,10 @@ describe('EvalsWorkspace and EvalRunTree', () => {
       )
     ).toEqual(['Claude', 'DeepSeek', 'GPT'])
 
-    // Open Reasoning dropdown and verify level options with counts.
-    await fireEvent.click(reasoningBtn)
-    const reasoningMenu = within(overviewRegion).getByRole('group', {
+    // Reasoning and Prompt live inside the Evals drawer Filters popover and sync both list and Overview.
+    const drawerFiltersBtn = screen.getByRole('button', { name: 'Filters' })
+    await fireEvent.click(drawerFiltersBtn)
+    const reasoningMenu = screen.getByRole('group', {
       name: 'Reasoning options',
     })
     const reasoningLowOption = within(reasoningMenu).getByRole('button', {
@@ -8016,6 +8039,14 @@ describe('EvalsWorkspace and EvalRunTree', () => {
       name: 'Reasoning high [2]',
     })
     expect(reasoningHighOption).toBeVisible()
+    const promptMenu = screen.getByRole('group', { name: 'Prompt options' })
+    const promptConciseOption = within(promptMenu).getByRole('button', {
+      name: 'Prompt concise [2]',
+    })
+    expect(promptConciseOption).toBeVisible()
+    expect(
+      within(promptMenu).getByRole('button', { name: 'Prompt guided [2]' })
+    ).toBeVisible()
 
     // Left run cards share the exact same model-family colour for both Claude runs, distinct from GPT and DeepSeek.
     const claudeCardLow = document.querySelector<HTMLElement>(
@@ -8042,29 +8073,80 @@ describe('EvalsWorkspace and EvalRunTree', () => {
     expect(claudeLowDot.style.backgroundColor).not.toBe(
       gptDot.style.backgroundColor
     )
-    const claudeLegendDot = within(familiesGroup)
+    expect(familiesGroup.querySelectorAll('button button')).toHaveLength(0)
+    const claudeLegendItem = within(familiesGroup)
       .getByRole('button', { name: /^Claude \[2\]$/ })
-      .querySelector<HTMLElement>('.eval-overview-legend__dot')!
-    const claudeScatterHit = overviewRegion.querySelector<SVGCircleElement>(
-      '.eval-pareto-dot__hit[data-scatter-run-id="run-claude-low"]'
+      .closest('.eval-overview-legend__family-item')!
+    const claudeLegendDot = claudeLegendItem.querySelector<HTMLElement>(
+      '.series-colour-edit > span, .eval-overview-legend__dot'
     )!
-    const claudeScatterDot =
-      claudeScatterHit.previousElementSibling as SVGCircleElement
+    const readScatterFill = (runID: string) =>
+      overviewRegion
+        .querySelector<SVGCircleElement>(
+          `.eval-pareto-dot__hit[data-scatter-run-id="${runID}"]`
+        )
+        ?.previousElementSibling?.getAttribute('fill') ?? null
     const probe = document.createElement('span')
-    probe.style.backgroundColor = claudeScatterDot.getAttribute('fill') ?? ''
+    probe.style.backgroundColor = readScatterFill('run-claude-low') ?? ''
     expect(claudeLegendDot.style.backgroundColor).toBe(
       claudeLowDot.style.backgroundColor
     )
     expect(probe.style.backgroundColor).toBe(claudeLowDot.style.backgroundColor)
 
-    // Filtering by Reasoning = high updates trigger text to Reasoning: high and recomputes Pareto frontier; adding low shows Reasoning: low, high.
+    // Editing Colour for Claude from Overview legend updates legend dot, scatter dots, and all sibling Claude run cards,
+    // and Reset restores automatic family colour everywhere.
+    const claudeLegendPicker = within(
+      claudeLegendItem as HTMLElement
+    ).getByRole('button', { name: 'Colour for Claude' })
+    const initialClaudeBg = claudeLegendDot.style.backgroundColor
+    const initialClaudeFill = readScatterFill('run-claude-low')
+    await fireEvent.click(claudeLegendPicker)
+    const claudePopover = document.getElementById(
+      claudeLegendPicker.getAttribute('popovertarget')!
+    )!
+    const hexInput = within(claudePopover).getByRole('textbox', {
+      name: 'Colour value',
+    })
+    await fireEvent.input(hexInput, { target: { value: '#4b7535' } })
+    await waitFor(() => {
+      expect(claudeLegendDot.style.backgroundColor).toBe('rgb(75, 117, 53)')
+      expect(claudeLowDot.style.backgroundColor).toBe('rgb(75, 117, 53)')
+      expect(claudeHighDot.style.backgroundColor).toBe('rgb(75, 117, 53)')
+      expect(readScatterFill('run-claude-low')).toBe('#4b7535')
+      expect(readScatterFill('run-claude-high')).toBe('#4b7535')
+    })
+    await fireEvent.click(
+      within(claudePopover).getByRole('button', {
+        name: 'Reset colour for claude to automatic',
+      })
+    )
+    await waitFor(() => {
+      expect(claudeLegendDot.style.backgroundColor).toBe(initialClaudeBg)
+      expect(claudeLowDot.style.backgroundColor).toBe(initialClaudeBg)
+      expect(claudeHighDot.style.backgroundColor).toBe(initialClaudeBg)
+      expect(readScatterFill('run-claude-low')).toBe(initialClaudeFill)
+      expect(readScatterFill('run-claude-high')).toBe(initialClaudeFill)
+    })
+
+    // Applying Reasoning = high filters BOTH the Evals drawer run list and Overview scatter,
+    // while keeping non-matching DeepSeek visible as disabled in the Overview legend.
     await fireEvent.click(reasoningHighOption)
     expect(reasoningHighOption).toHaveAttribute('aria-pressed', 'true')
-    expect(reasoningBtn).toHaveTextContent('Reasoning: high')
-    await fireEvent.click(reasoningLowOption)
-    expect(reasoningBtn).toHaveTextContent('Reasoning: All')
-    await fireEvent.click(reasoningLowOption)
-    expect(reasoningBtn).toHaveTextContent('Reasoning: high')
+    await fireEvent.click(screen.getByRole('button', { name: 'Apply' }))
+
+    expect(
+      screen.getByRole('button', { name: 'Filters [1]' })
+    ).toBeInTheDocument()
+    expect(
+      document.querySelector('[data-run-id="run-claude-high"]')
+    ).not.toBeNull()
+    expect(
+      document.querySelector('[data-run-id="run-gpt-high"]')
+    ).not.toBeNull()
+    expect(document.querySelector('[data-run-id="run-claude-low"]')).toBeNull()
+    expect(
+      document.querySelector('[data-run-id="run-deepseek-low"]')
+    ).toBeNull()
     expect(
       overviewRegion.querySelectorAll('.eval-pareto-dot__hit')
     ).toHaveLength(2)
@@ -8083,21 +8165,14 @@ describe('EvalsWorkspace and EvalRunTree', () => {
     expect(
       overviewRegion.querySelector('[data-scatter-run-id="run-gpt-high"]')
     ).not.toBeNull()
-    await fireEvent.click(reasoningBtn)
 
-    // Combining with Prompt = concise narrows to 0 matches and displays active-legend empty message.
-    await fireEvent.click(promptBtn)
-    const promptMenu = within(overviewRegion).getByRole('group', {
-      name: 'Prompt options',
-    })
-    const promptConciseOption = within(promptMenu).getByRole('button', {
-      name: 'Prompt concise [2]',
-    })
-    expect(
-      within(promptMenu).getByRole('button', { name: 'Prompt guided [2]' })
-    ).toBeVisible()
+    // Combining with Prompt = concise narrows to 0 matches in both list and Overview without closing Overview.
+    await fireEvent.click(screen.getByRole('button', { name: 'Filters [1]' }))
     await fireEvent.click(promptConciseOption)
-    expect(promptBtn).toHaveTextContent('Prompt: concise')
+    await fireEvent.click(screen.getByRole('button', { name: 'Apply' }))
+    expect(
+      screen.getByRole('button', { name: 'Filters [2]' })
+    ).toBeInTheDocument()
     expect(
       within(overviewRegion).getByText(
         'No runs match the active legend filters.'
@@ -8107,17 +8182,16 @@ describe('EvalsWorkspace and EvalRunTree', () => {
       within(overviewRegion).queryByRole('button', { name: 'Reset' })
     ).toBeNull()
 
-    await fireEvent.click(
-      within(promptMenu).getByRole('button', { name: 'Clear prompt filter' })
-    )
-    expect(promptBtn).toHaveTextContent('Prompt: All')
-    await fireEvent.click(reasoningBtn)
-    await fireEvent.click(
-      within(reasoningMenu).getByRole('button', {
-        name: 'Clear reasoning filter',
-      })
-    )
-    expect(reasoningBtn).toHaveTextContent('Reasoning: All')
+    // Clearing Filters restores all 4 runs and all 4 scatter dots.
+    await fireEvent.click(screen.getByRole('button', { name: 'Filters [2]' }))
+    await fireEvent.click(screen.getByRole('button', { name: 'Clear filters' }))
+    expect(screen.getByRole('button', { name: 'Filters' })).toBeInTheDocument()
+    expect(
+      document.querySelector('[data-run-id="run-claude-low"]')
+    ).not.toBeNull()
+    expect(
+      document.querySelector('[data-run-id="run-deepseek-low"]')
+    ).not.toBeNull()
     expect(
       overviewRegion.querySelectorAll('.eval-pareto-dot__hit')
     ).toHaveLength(4)
@@ -8837,7 +8911,7 @@ describe('EvalsWorkspace and EvalRunTree', () => {
     view.unmount()
   })
 
-  it('renders Reasoning: low, high on partial multi-level selection when medium also exists', async () => {
+  it('supports multi-level Reasoning filtering (low + high while medium exists) via Evals drawer Filters and marks non-matching legend family disabled', async () => {
     setTestUrl('/evals/run-low')
     const [baseGpt5] = makeSummaryRuns()
     const runs: EvalRunSummary[] = [
@@ -8909,23 +8983,43 @@ describe('EvalsWorkspace and EvalRunTree', () => {
     const overviewRegion = await screen.findByRole('region', {
       name: 'Dataset overview',
     })
-    const reasoningBtn = within(overviewRegion).getByRole('button', {
-      name: /^Reasoning:/,
-    })
-    expect(reasoningBtn).toHaveTextContent('Reasoning: All')
+    expect(
+      within(overviewRegion).queryByRole('button', { name: /^Reasoning:/ })
+    ).toBeNull()
 
-    await fireEvent.click(reasoningBtn)
-    const reasoningMenu = within(overviewRegion).getByRole('group', {
+    await fireEvent.click(screen.getByRole('button', { name: 'Filters' }))
+    const reasoningMenu = screen.getByRole('group', {
       name: 'Reasoning options',
     })
+    const reasoningOptions = [
+      ...reasoningMenu.querySelectorAll<HTMLButtonElement>('.filter-option'),
+    ].map(btn => btn.getAttribute('aria-label'))
+    expect(reasoningOptions).toEqual([
+      'Reasoning low [1]',
+      'Reasoning medium [1]',
+      'Reasoning high [1]',
+    ])
+
     await fireEvent.click(
       within(reasoningMenu).getByRole('button', { name: 'Reasoning low [1]' })
     )
-    expect(reasoningBtn).toHaveTextContent('Reasoning: low')
     await fireEvent.click(
       within(reasoningMenu).getByRole('button', { name: 'Reasoning high [1]' })
     )
-    expect(reasoningBtn).toHaveTextContent('Reasoning: low, high')
+    await fireEvent.click(screen.getByRole('button', { name: 'Apply' }))
+
+    expect(
+      screen.getByRole('button', { name: 'Filters [2]' })
+    ).toBeInTheDocument()
+    expect(document.querySelector('[data-run-id="run-low"]')).not.toBeNull()
+    expect(document.querySelector('[data-run-id="run-high"]')).not.toBeNull()
+    expect(document.querySelector('[data-run-id="run-med"]')).toBeNull()
+    expect(
+      overviewRegion.querySelectorAll('.eval-pareto-dot__hit')
+    ).toHaveLength(2)
+    expect(
+      within(overviewRegion).getByRole('button', { name: /^GPT \[0\]$/ })
+    ).toBeDisabled()
 
     view.unmount()
   })
@@ -9127,21 +9221,28 @@ describe('EvalsWorkspace and EvalRunTree', () => {
     const compareDetails = screen.getByRole('region', {
       name: 'Evaluation comparison details',
     })
-    let neonColorPicker!: HTMLElement
-    let hydroColorPicker!: HTMLElement
+    let geminiColorPickers!: HTMLElement[]
     await waitFor(() => {
-      neonColorPicker = within(compareDetails).getAllByRole('button', {
-        name: `Colour for ${geminiNeonSummary.name}`,
-      })[0]!
-      hydroColorPicker = within(compareDetails).getAllByRole('button', {
-        name: `Colour for ${geminiHydrogenSummary.name}`,
-      })[0]!
+      geminiColorPickers = within(compareDetails).getAllByRole('button', {
+        name: 'Colour for Gemini',
+      })
+      expect(geminiColorPickers.length).toBeGreaterThanOrEqual(2)
     })
+    expect(
+      within(compareDetails).queryByRole('button', {
+        name: `Colour for ${geminiNeonSummary.name}`,
+      })
+    ).toBeNull()
+    expect(
+      within(compareDetails).queryByRole('button', {
+        name: `Colour for ${geminiHydrogenSummary.name}`,
+      })
+    ).toBeNull()
     const neonPickerColor = (
-      neonColorPicker.querySelector('span') as HTMLElement | null
+      geminiColorPickers[0]!.querySelector('span') as HTMLElement | null
     )?.style.backgroundColor
     const hydroPickerColor = (
-      hydroColorPicker.querySelector('span') as HTMLElement | null
+      geminiColorPickers[1]!.querySelector('span') as HTMLElement | null
     )?.style.backgroundColor
     expect(neonPickerColor).toBeTruthy()
     expect(hydroPickerColor).toBe(neonPickerColor)

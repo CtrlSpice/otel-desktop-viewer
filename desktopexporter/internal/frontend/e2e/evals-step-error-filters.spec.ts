@@ -637,7 +637,7 @@ test('filters Evals single-run repeat trials by failing tool and focuses step de
   ).toBeVisible()
 })
 
-test('renders Evals Markdown output with Show more clamping, monospace tool CLI tables, JSON folding, and two-section detail layout', async ({
+test('renders Evals Markdown output un-clamped without Show more, monospace tool CLI tables, JSON folding, and two-section detail layout', async ({
   page,
 }) => {
   test.skip(process.env.EVALS !== '1', 'Requires EVALS=1 build')
@@ -1066,33 +1066,23 @@ test('renders Evals Markdown output with Show more clamping, monospace tool CLI 
     detailsRegion.getByRole('table', { name: 'Test case metadata' })
   ).toContainText('checkout-api')
 
-  // Verify Markdown output renders HTML prose and clamps cleanly with Show more / Show less.
+  // Verify Markdown output renders HTML prose and table directly without Show more clamping.
   const outputGroup = caseFields.getByRole('group', { name: 'output' })
   await expect(
     outputGroup.locator('.markdown-text [role="heading"]')
   ).toHaveText('Checkout 500 Diagnosis')
-  const clampedValue = outputGroup.locator('.detail-pair__value--clamped-block')
-  await expect(clampedValue).toBeVisible()
-  const clampedDims = await clampedValue.evaluate(el => ({
-    scrollHeight: el.scrollHeight,
-    clientHeight: el.clientHeight,
-    maxHeight: getComputedStyle(el).maxHeight,
-  }))
-  expect(clampedDims.scrollHeight).toBeGreaterThan(clampedDims.clientHeight)
-  expect(clampedDims.maxHeight).not.toBe('none')
-
-  const showMoreBtn = outputGroup.getByRole('button', { name: 'Show more' })
-  await showMoreBtn.click()
   await expect(
-    outputGroup.getByRole('button', { name: 'Show less' })
-  ).toBeVisible()
+    outputGroup.locator('.detail-pair__value--clamped-block')
+  ).toHaveCount(0)
+  await expect(outputGroup.locator('.detail-pair__value--clamped')).toHaveCount(
+    0
+  )
+  await expect(
+    outputGroup.getByRole('button', { name: 'Show more' })
+  ).toHaveCount(0)
   await expect(outputGroup.locator('.markdown-text table')).toContainText(
     'checkout-api'
   )
-  await outputGroup.getByRole('button', { name: 'Show less' }).click()
-  await expect(
-    outputGroup.locator('.detail-pair__value--clamped-block')
-  ).toBeVisible()
 
   // Expand the case in Single-Run tree and select Step 1 & Step 2 1-to-1: model renders Markdown, tool renders aligned pre block.
   const singleTree = page.getByRole('treegrid', {

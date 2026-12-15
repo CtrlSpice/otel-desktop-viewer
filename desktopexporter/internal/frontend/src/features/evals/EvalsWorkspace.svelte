@@ -260,7 +260,6 @@
   import { SvelteMap, SvelteSet } from 'svelte/reactivity'
   import { HugeiconsIcon } from '@hugeicons/svelte'
   import {
-    ArrowDown01Icon,
     ChartScatterIcon,
     FilterIcon,
     Tag01Icon,
@@ -279,6 +278,7 @@
   import FilterPopover from '@/components/shared/Toolbar/FilterPopover.svelte'
   import FilterOption from '@/components/shared/Toolbar/FilterOption.svelte'
   import OverviewSection from '@/components/shared/Layout/OverviewSection.svelte'
+  import GraphColorPicker from '@/components/shared/Visuals/GraphColorPicker.svelte'
   import SignalFooter from '@/components/shared/Cards/SignalFooter.svelte'
   import { INGESTION_ISSUES_ID } from '@/components/shared/Import/IngestionIssues.svelte'
   import EvalDetails from '@/features/evals/Detail/EvalDetails.svelte'
@@ -306,8 +306,9 @@
     parseCompareRowID,
     resolveCompareSelection,
     resolveCompareTargetRunID,
+    resolveUniqueEvalRunFallbackNames,
     assignEvalRunColors,
-    EVAL_COLOR_SCOPE,
+    EVAL_FAMILY_COLOR_SCOPE,
     swapCompareBase,
     uncheckCompareRun,
     type EvalCompareModel,
@@ -360,7 +361,6 @@
     buildParetoScatterData,
     defaultParetoXMetric,
     filterOverviewRunsByLegend,
-    formatOverviewSliceValueSummary,
     resolveBrushedCompareSelection,
     resolveLegendFamilyClick,
     resolveOverviewDatasetScope,
@@ -369,7 +369,6 @@
     type EvalOverviewYMetric,
   } from './eval-overview'
   import { createRead, createReadMap } from '@/services/reads'
-  import { graphColorOverrides } from '@/state/graph-color-overrides.svelte'
   import { overviewPreference } from '@/state/overview-preference.svelte'
   import { themeSignal } from '@/state/theme.svelte'
   import { confirmDeleteAll } from '@/utils/confirm-delete'
@@ -773,6 +772,10 @@
   const draftAgents = new SvelteSet<string>()
   const selectedSources = new SvelteSet<string>()
   const draftSources = new SvelteSet<string>()
+  const selectedReasoningLevels = new SvelteSet<string>()
+  const draftReasoningLevels = new SvelteSet<string>()
+  const selectedPromptVariants = new SvelteSet<string>()
+  const draftPromptVariants = new SvelteSet<string>()
   const selectedRunLocalTags = new SvelteSet<string>()
   const draftRunLocalTags = new SvelteSet<string>()
   let filterRunHasNote = $state(false)
@@ -817,7 +820,7 @@
 
   let rawRunFacets = $derived(collectEvalRunSummaryFacets(runs))
 
-  let runSummaryCriteria = $derived<EvalRunSummaryFilterCriteria>({
+  let baseRunSummaryCriteria = $derived<EvalRunSummaryFilterCriteria>({
     models: selectedModels,
     agents: selectedAgents,
     sources: selectedSources,
@@ -825,11 +828,27 @@
     hasNote: filterRunHasNote,
   })
 
+  let runSummaryCriteria = $derived<EvalRunSummaryFilterCriteria>({
+    ...baseRunSummaryCriteria,
+    reasoningLevels: selectedReasoningLevels,
+    promptVariants: selectedPromptVariants,
+  })
+
   let hasRunSummaryFilters = $derived(
     hasActiveRunSummaryFilters(runSummaryCriteria)
   )
 
+  let baseFilteredRuns = $derived(
+    filterEvalRunSummaries(runs, baseRunSummaryCriteria)
+  )
+
   let filteredRuns = $derived(filterEvalRunSummaries(runs, runSummaryCriteria))
+
+  let overviewBaseSortedRuns = $derived(
+    baseFilteredRuns.sort((left, right) =>
+      compareEvalRuns(left, right, sortColumn, sortDirection)
+    )
+  )
 
   let sortedRuns = $derived(
     filteredRuns.sort((left, right) =>
@@ -900,10 +919,14 @@
       return displayedRun.dataset.trim()
     }
     if (selectedRunID) {
-      const selected = sortedRuns.find(r => r.id === selectedRunID)
+      const selected = overviewBaseSortedRuns.find(r => r.id === selectedRunID)
       if (selected?.dataset.trim()) return selected.dataset.trim()
     }
-    return sortedRuns[0]?.dataset.trim() ?? null
+    return (
+      sortedRuns[0]?.dataset.trim() ??
+      overviewBaseSortedRuns[0]?.dataset.trim() ??
+      null
+    )
   })
 
   let prevOverviewDatasetScope: ReturnType<
@@ -911,7 +934,7 @@
   > | null = null
   let overviewDatasetScope = $derived.by(() => {
     const next = resolveOverviewDatasetScope(
-      sortedRuns,
+      overviewBaseSortedRuns,
       [...selectedDatasets],
       activeDatasetForOverview
     )
@@ -938,8 +961,8 @@
     const scope = new Set(overviewDatasetScope.activeDatasets)
     const next =
       scope.size === 0
-        ? sortedRuns
-        : sortedRuns.filter(run => scope.has(run.dataset.trim()))
+        ? overviewBaseSortedRuns
+        : overviewBaseSortedRuns.filter(run => scope.has(run.dataset.trim()))
     if (
       prevOverviewRuns &&
       prevOverviewRuns.length === next.length &&
@@ -1037,25 +1060,16 @@
     return map
   })
 
-  function collectEvalColorOverrides(
-    runIDs: readonly string[]
-  ): ReadonlyMap<string, string> {
-    const overrides = new Map<string, string>()
-    for (const id of runIDs) {
-      const override = graphColorOverrides.get(EVAL_COLOR_SCOPE, id)
-      if (override) overrides.set(id, override.color)
-    }
-    return overrides
-  }
+  let fallbackIdentityNamesByRunID = $derived(
+    resolveUniqueEvalRunFallbackNames(colorOrderRunIDs, namesByRunID)
+  )
 
   let prevResolvedRunColors: ReadonlyMap<string, string> | null = null
   let resolvedRunColors = $derived.by(() => {
     const theme = themeSignal.value
-    const overrides = collectEvalColorOverrides(colorOrderRunIDs)
     const next = assignEvalRunColors(
       colorOrderRunIDs,
       theme,
-      overrides,
       modelsByRunID,
       namesByRunID
     )
@@ -1096,8 +1110,6 @@
   })
 
   const hiddenLegendFamilies = new SvelteSet<string>()
-  const selectedReasoningLevels = new SvelteSet<string>()
-  const selectedPromptVariants = new SvelteSet<string>()
   let lastLegendDatasetScope = ''
 
   function clearLegendFilters() {
@@ -1150,28 +1162,6 @@
     })
   )
 
-  let reasoningValueSummary = $derived(
-    formatOverviewSliceValueSummary(
-      overviewLegendModel.reasoningLevels,
-      selectedReasoningLevels,
-      {
-        totalRunCount: overviewRuns.length,
-        levelCounts: overviewLegendModel.reasoningCounts,
-      }
-    )
-  )
-
-  let promptValueSummary = $derived(
-    formatOverviewSliceValueSummary(
-      overviewLegendModel.promptLevels,
-      selectedPromptVariants,
-      {
-        totalRunCount: overviewRuns.length,
-        levelCounts: overviewLegendModel.promptCounts,
-      }
-    )
-  )
-
   $effect.pre(() => {
     const scopeTitle = overviewDatasetScope.title
     const model = overviewLegendModel
@@ -1179,7 +1169,7 @@
     untrack(() => {
       if (scopeTitle !== lastLegendDatasetScope) {
         lastLegendDatasetScope = scopeTitle
-        clearLegendFilters()
+        hiddenLegendFamilies.clear()
         return
       }
       if (!loaded) return
@@ -1190,22 +1180,6 @@
       }
       for (const key of staleFamilies) {
         hiddenLegendFamilies.delete(key)
-      }
-      const validReasoning = new Set(model.reasoningLevels)
-      const staleReasoning: string[] = []
-      for (const level of selectedReasoningLevels) {
-        if (!validReasoning.has(level)) staleReasoning.push(level)
-      }
-      for (const level of staleReasoning) {
-        selectedReasoningLevels.delete(level)
-      }
-      const validPrompt = new Set(model.promptLevels)
-      const stalePrompts: string[] = []
-      for (const prompt of selectedPromptVariants) {
-        if (!validPrompt.has(prompt)) stalePrompts.push(prompt)
-      }
-      for (const prompt of stalePrompts) {
-        selectedPromptVariants.delete(prompt)
       }
     })
   })
@@ -2836,6 +2810,8 @@
     copyStringSet(selectedModels, draftModels)
     copyStringSet(selectedAgents, draftAgents)
     copyStringSet(selectedSources, draftSources)
+    copyStringSet(selectedReasoningLevels, draftReasoningLevels)
+    copyStringSet(selectedPromptVariants, draftPromptVariants)
     copyStringSet(selectedRunLocalTags, draftRunLocalTags)
     draftRunHasNote = filterRunHasNote
     draftDrawerQuery = searchEditorText
@@ -2849,6 +2825,8 @@
     draftModels.clear()
     draftAgents.clear()
     draftSources.clear()
+    draftReasoningLevels.clear()
+    draftPromptVariants.clear()
     draftRunLocalTags.clear()
     draftRunHasNote = false
     const hasAppliedStepFilters =
@@ -2885,6 +2863,8 @@
     copyStringSet(draftModels, selectedModels)
     copyStringSet(draftAgents, selectedAgents)
     copyStringSet(draftSources, selectedSources)
+    copyStringSet(draftReasoningLevels, selectedReasoningLevels)
+    copyStringSet(draftPromptVariants, selectedPromptVariants)
     copyStringSet(draftRunLocalTags, selectedRunLocalTags)
     filterRunHasNote = draftRunHasNote
     if (queryChanged) {
@@ -2904,6 +2884,18 @@
   )
   let drawerSourceOptions = $derived(
     mergeSelectedRunFacetCounts(rawRunFacets.sources, draftSources)
+  )
+  let drawerReasoningOptions = $derived(
+    mergeSelectedRunFacetCounts(
+      rawRunFacets.reasoningEfforts,
+      draftReasoningLevels
+    )
+  )
+  let drawerPromptOptions = $derived(
+    mergeSelectedRunFacetCounts(
+      rawRunFacets.promptVariants,
+      draftPromptVariants
+    )
   )
   let showDrawerSourceSection = $derived(
     rawRunFacets.sources.length > 1 || draftSources.size > 0
@@ -3395,6 +3387,8 @@
       draftAgents.clear()
       selectedSources.clear()
       draftSources.clear()
+      draftReasoningLevels.clear()
+      draftPromptVariants.clear()
       selectedRunLocalTags.clear()
       draftRunLocalTags.clear()
       filterRunHasNote = false
@@ -3518,7 +3512,7 @@
     label="Overview"
     aria-pressed={overviewOpen}
     tooltip={overviewOpen ? 'Hide overview' : 'Show overview'}
-    disabled={sortedRuns.length === 0 && !overviewOpen}
+    disabled={overviewRuns.length === 0 && !overviewOpen}
     onclick={toggleOverviewSection}
   >
     <HugeiconsIcon
@@ -3529,34 +3523,6 @@
       aria-hidden="true"
     />
   </IconButton>
-{/snippet}
-
-{#snippet reasoningFilterFooter(close: () => void)}
-  <button
-    type="button"
-    class="btn btn-ghost btn-sm text-sm font-normal"
-    aria-label="Clear reasoning filter"
-    onclick={() => {
-      selectedReasoningLevels.clear()
-      close()
-    }}
-  >
-    Clear
-  </button>
-{/snippet}
-
-{#snippet promptFilterFooter(close: () => void)}
-  <button
-    type="button"
-    class="btn btn-ghost btn-sm text-sm font-normal"
-    aria-label="Clear prompt filter"
-    onclick={() => {
-      selectedPromptVariants.clear()
-      close()
-    }}
-  >
-    Clear
-  </button>
 {/snippet}
 
 {#snippet evalOverviewLegend()}
@@ -3585,129 +3551,53 @@
       >
         {#each overviewLegendModel.families as row (row.key)}
           {@const isVisible = !hiddenLegendFamilies.has(row.key)}
-          <button
-            type="button"
-            class="eval-overview-legend__family"
-            class:eval-overview-legend__family--hidden={!row.disabled &&
+          <div
+            class="eval-overview-legend__family-item"
+            class:eval-overview-legend__family-item--hidden={!row.disabled &&
               !isVisible}
-            aria-pressed={isVisible}
-            disabled={row.disabled}
-            use:floatingTooltip={row.bestScoreText
-              ? `${row.label} · best ${row.bestScoreText}`
-              : row.label}
-            onclick={() => handleLegendFamilyClick(row.key)}
+            class:eval-overview-legend__family-item--disabled={row.disabled}
           >
-            <span
-              class="eval-overview-legend__dot"
-              style:background-color={row.color}
-              aria-hidden="true"
-            ></span>
-            <span class="eval-overview-legend__name">
-              {row.label}
-            </span>
-            <span
-              class="badge-count eval-overview-legend__count shrink-0 text-right text-xs tabular-nums"
+            {#if !row.disabled && row.key !== 'family:__other__'}
+              <GraphColorPicker
+                scope={EVAL_FAMILY_COLOR_SCOPE}
+                identity={row.key}
+                label={`Colour for ${row.label}`}
+                color={row.color}
+                compact
+                anchor="inward"
+                tooltipPosition="right"
+              />
+            {:else}
+              <span
+                class="eval-overview-legend__dot"
+                style:background-color={row.color}
+                aria-hidden="true"
+              ></span>
+            {/if}
+            <button
+              type="button"
+              class="eval-overview-legend__family"
+              class:eval-overview-legend__family--hidden={!row.disabled &&
+                !isVisible}
+              aria-pressed={isVisible}
+              disabled={row.disabled}
+              use:floatingTooltip={row.bestScoreText
+                ? `${row.label} · best ${row.bestScoreText}`
+                : row.label}
+              onclick={() => handleLegendFamilyClick(row.key)}
             >
-              [{row.runCount}]
-            </span>
-          </button>
+              <span class="eval-overview-legend__name">
+                {row.label}
+              </span>
+              <span
+                class="badge-count eval-overview-legend__count shrink-0 text-right text-xs tabular-nums"
+              >
+                [{row.runCount}]
+              </span>
+            </button>
+          </div>
         {/each}
       </div>
-    {/if}
-  </div>
-{/snippet}
-
-{#snippet evalOverviewControls()}
-  <div class="eval-overview-legend__controls">
-    {#if overviewLegendModel.reasoningLevels.length > 0}
-      <FilterPopover
-        label="Reasoning"
-        anchor="inward"
-        showHeader={false}
-        count={selectedReasoningLevels.size}
-        valueSummary={reasoningValueSummary}
-        triggerClass="chart-axis-control__trigger"
-        popoverClass="chart-axis-control__menu"
-        footer={selectedReasoningLevels.size > 0
-          ? reasoningFilterFooter
-          : undefined}
-      >
-        {#snippet indicator(open)}
-          <HugeiconsIcon
-            icon={ArrowDown01Icon}
-            size={13}
-            strokeWidth={1.75}
-            class="popover-indicator shrink-0 {open
-              ? 'popover-indicator--open'
-              : ''}"
-            aria-hidden="true"
-          />
-        {/snippet}
-
-        <div class="chart-axis-control__popover">
-          <div class="filter-options chart-axis-control__options">
-            {#each overviewLegendModel.reasoningLevels as level (level)}
-              {@const count =
-                overviewLegendModel.reasoningCounts.get(level) ?? 0}
-              <FilterOption
-                label={`Reasoning ${level} [${count}]`}
-                selected={selectedReasoningLevels.has(level)}
-                onclick={() => toggleStringSet(selectedReasoningLevels, level)}
-              >
-                <span class="min-w-0 flex-1 truncate">{level}</span>
-                <span class="shrink-0 tabular-nums text-subtle">
-                  [{count}]
-                </span>
-              </FilterOption>
-            {/each}
-          </div>
-        </div>
-      </FilterPopover>
-    {/if}
-
-    {#if overviewLegendModel.promptLevels.length > 0}
-      <FilterPopover
-        label="Prompt"
-        anchor="inward"
-        showHeader={false}
-        count={selectedPromptVariants.size}
-        valueSummary={promptValueSummary}
-        triggerClass="chart-axis-control__trigger"
-        popoverClass="chart-axis-control__menu"
-        footer={selectedPromptVariants.size > 0
-          ? promptFilterFooter
-          : undefined}
-      >
-        {#snippet indicator(open)}
-          <HugeiconsIcon
-            icon={ArrowDown01Icon}
-            size={13}
-            strokeWidth={1.75}
-            class="popover-indicator shrink-0 {open
-              ? 'popover-indicator--open'
-              : ''}"
-            aria-hidden="true"
-          />
-        {/snippet}
-
-        <div class="chart-axis-control__popover">
-          <div class="filter-options chart-axis-control__options">
-            {#each overviewLegendModel.promptLevels as prompt (prompt)}
-              {@const count = overviewLegendModel.promptCounts.get(prompt) ?? 0}
-              <FilterOption
-                label={`Prompt ${prompt} [${count}]`}
-                selected={selectedPromptVariants.has(prompt)}
-                onclick={() => toggleStringSet(selectedPromptVariants, prompt)}
-              >
-                <span class="min-w-0 flex-1 truncate">{prompt}</span>
-                <span class="shrink-0 tabular-nums text-subtle">
-                  [{count}]
-                </span>
-              </FilterOption>
-            {/each}
-          </div>
-        </div>
-      </FilterPopover>
     {/if}
   </div>
 {/snippet}
@@ -3725,12 +3615,9 @@
 {/snippet}
 
 {#snippet evalOverview()}
-  {@const hasLegendControls =
-    overviewLegendModel.reasoningLevels.length > 0 ||
-    overviewLegendModel.promptLevels.length > 0}
   <OverviewSection
     open={overviewOpen &&
-      sortedRuns.length > 0 &&
+      overviewRuns.length > 0 &&
       !(listRead.error && runs.length === 0)}
     ariaLabel="Dataset overview"
   >
@@ -3750,7 +3637,6 @@
       legend={overviewRuns.length > 0 || Boolean(overviewRead.error)
         ? evalOverviewLegend
         : undefined}
-      controls={hasLegendControls ? evalOverviewControls : undefined}
       onChangeYMetric={next => (paretoYMetric = next)}
       onChangeXMetric={next => (paretoXMetricOverride = next)}
       onChangeXScaleMode={next => {
@@ -3900,6 +3786,8 @@
           selectedModels.size +
           selectedAgents.size +
           selectedSources.size +
+          selectedReasoningLevels.size +
+          selectedPromptVariants.size +
           selectedRunLocalTags.size +
           (filterRunHasNote ? 1 : 0) +
           drawerFilterState.tool.values.length +
@@ -3915,6 +3803,8 @@
           draftModels.size === 0 &&
           draftAgents.size === 0 &&
           draftSources.size === 0 &&
+          draftReasoningLevels.size === 0 &&
+          draftPromptVariants.size === 0 &&
           draftRunLocalTags.size === 0 &&
           !draftRunHasNote &&
           draftDrawerState.tool.values.length === 0 &&
@@ -3925,6 +3815,8 @@
           setsEqual(draftModels, selectedModels) &&
           setsEqual(draftAgents, selectedAgents) &&
           setsEqual(draftSources, selectedSources) &&
+          setsEqual(draftReasoningLevels, selectedReasoningLevels) &&
+          setsEqual(draftPromptVariants, selectedPromptVariants) &&
           setsEqual(draftRunLocalTags, selectedRunLocalTags) &&
           draftRunHasNote === filterRunHasNote &&
           draftDrawerQuery === searchEditorText}
@@ -4081,6 +3973,34 @@
               selected={draftSources}
               resetNonce={drawerFilterOpenNonce}
               onToggle={value => toggleStringSet(draftSources, value)}
+            />
+          {/if}
+
+          {#if drawerReasoningOptions.length > 0}
+            <span class="separator" aria-hidden="true"></span>
+            <EvalDrawerFacetSection
+              label="Reasoning"
+              searchLabel="Find reasoning levels"
+              searchPlaceholder="Find reasoning…"
+              emptyText="No matching reasoning levels."
+              options={drawerReasoningOptions}
+              selected={draftReasoningLevels}
+              resetNonce={drawerFilterOpenNonce}
+              onToggle={value => toggleStringSet(draftReasoningLevels, value)}
+            />
+          {/if}
+
+          {#if drawerPromptOptions.length > 0}
+            <span class="separator" aria-hidden="true"></span>
+            <EvalDrawerFacetSection
+              label="Prompt"
+              searchLabel="Find prompt variants"
+              searchPlaceholder="Find prompts…"
+              emptyText="No matching prompts."
+              options={drawerPromptOptions}
+              selected={draftPromptVariants}
+              resetNonce={drawerFilterOpenNonce}
+              onToggle={value => toggleStringSet(draftPromptVariants, value)}
             />
           {/if}
 
@@ -4314,6 +4234,7 @@
         1 + compareTargetIDs.length >= MAX_COMPARE_RUNS}
       hovered={hoveredRunID === run.id}
       runColor={resolvedRunColors.get(run.id)}
+      fallbackIdentityName={fallbackIdentityNamesByRunID.get(run.id) ?? null}
       matchingCaseCount={hasActiveSearch
         ? matchingCaseCountByRunID.get(run.id)
         : undefined}
@@ -4473,6 +4394,7 @@
           bind:showRunBackdrops={showCompareBackdrops}
           runColors={resolvedRunColors}
           {runDisplayNames}
+          fallbackIdentityNames={fallbackIdentityNamesByRunID}
           loading={detailPending}
           error={detailError}
           annotations={annotationHandlers}
@@ -4530,40 +4452,34 @@
     @apply w-full;
   }
 
-  .eval-overview-legend__controls {
-    @apply flex min-h-6 min-w-0 flex-wrap items-center;
-    gap: 0.375rem;
-  }
-
-  .eval-overview-legend__controls
-    :global(.chart-axis-control__trigger.text-primary) {
-    color: var(--color-primary);
-  }
-
-  .chart-axis-control__popover {
-    @apply grid min-w-0;
-    gap: 0.125rem;
-  }
-
-  .chart-axis-control__options {
-    @apply min-w-0;
-    gap: 0.125rem;
-  }
-
   .eval-overview-legend__families {
     display: flex;
     flex-wrap: wrap;
     align-items: center;
-    gap: 0.25rem 0.875rem;
+    gap: 0.25rem 0.75rem;
     margin-left: -0.375rem;
     max-width: calc(100% + 0.375rem);
+  }
+
+  .eval-overview-legend__family-item {
+    @apply inline-flex min-w-0 max-w-full items-center;
+  }
+
+  .eval-overview-legend__family-item :global(.series-colour-edit--compact) {
+    width: 1.25rem;
+    height: 1.25rem;
+  }
+
+  .eval-overview-legend__family-item :global(.series-colour-edit) {
+    transition: opacity var(--motion-feedback-duration)
+      var(--motion-settle-easing);
   }
 
   .eval-overview-legend__family {
     @apply inline-flex min-w-0 max-w-full cursor-pointer items-center rounded-full border-0 bg-transparent text-left font-sans text-xs font-normal;
     column-gap: 0.375rem;
     color: var(--color-base-content);
-    padding: 0.1875rem 0.375rem;
+    padding: 0.1875rem 0.375rem 0.1875rem 0.125rem;
     transition:
       background-color var(--motion-feedback-duration)
         var(--motion-settle-easing),
@@ -4576,12 +4492,24 @@
     }
   }
 
+  .eval-overview-legend__family-item--hidden:not(
+      .eval-overview-legend__family-item--disabled
+    )
+    :global(.series-colour-edit),
+  .eval-overview-legend__family-item--hidden:not(
+      .eval-overview-legend__family-item--disabled
+    )
+    .eval-overview-legend__dot,
   .eval-overview-legend__family--hidden:not(:disabled) {
     opacity: 0.48;
   }
 
+  .eval-overview-legend__family-item--disabled .eval-overview-legend__dot,
   .eval-overview-legend__family:disabled {
     opacity: 0.28;
+  }
+
+  .eval-overview-legend__family:disabled {
     cursor: default;
   }
 
@@ -4592,6 +4520,9 @@
 
   .eval-overview-legend__dot {
     @apply size-2 shrink-0 rounded-full;
+    margin-inline: 0.375rem;
+    transition: opacity var(--motion-feedback-duration)
+      var(--motion-settle-easing);
   }
 
   .eval-overview-legend__name {

@@ -3349,99 +3349,81 @@ describe('EvalDetails component', () => {
     view.unmount()
   })
 
-  it('renders case output, target, and input markdown with block clamping while keeping valid JSON foldable', async () => {
-    const style = document.createElement('div').style
-    style.lineHeight = '21px'
-    const getComputedStyleSpy = vi
-      .spyOn(window, 'getComputedStyle')
-      .mockReturnValue(style)
-    const scrollHeightSpy = vi
-      .spyOn(HTMLElement.prototype, 'scrollHeight', 'get')
-      .mockReturnValue(200)
+  it('renders case output, target, and input markdown without Show more clamping while keeping valid JSON foldable', async () => {
+    const baseRun = makeDetailRun()
+    const mdOutput = [
+      '# Root Cause',
+      '',
+      'Observed `503` spikes in `checkout-api`:',
+      '',
+      '- **Max pool**: 32 connections',
+      '- **Mitigation**: increase idle timeout',
+    ].join('\n')
+    const mdTarget = '**Expected**: pool exhaustion mitigation'
+    const nestedJsonInput = '{"request":{"filters":{"service":"checkout"}}}'
 
-    try {
-      const baseRun = makeDetailRun()
-      const mdOutput = [
-        '# Root Cause',
-        '',
-        'Observed `503` spikes in `checkout-api`:',
-        '',
-        '- **Max pool**: 32 connections',
-        '- **Mitigation**: increase idle timeout',
-      ].join('\n')
-      const mdTarget = '**Expected**: pool exhaustion mitigation'
-      const nestedJsonInput = '{"request":{"filters":{"service":"checkout"}}}'
-
-      const runWithFormattedCase: EvalRunDetail = {
-        ...baseRun,
-        cases: [
-          {
-            ...baseRun.cases[0]!,
-            input: { kind: 'string', value: nestedJsonInput },
-            target: { kind: 'string', value: mdTarget },
-            results: [
-              {
-                ...baseRun.cases[0]!.results[0]!,
-                output: { kind: 'string', value: mdOutput },
-              },
-            ],
-          },
-        ],
-      }
-
-      const view = renderWithContexts(EvalDetails, {
-        selection: resolveEvalSelection(runWithFormattedCase, 'case:case-1'),
-        loading: false,
-      })
-
-      const caseFields = screen.getByRole('table', { name: 'Test case fields' })
-      const outputGroup = within(caseFields).getByRole('group', {
-        name: 'output',
-      })
-      const targetGroup = within(caseFields).getByRole('group', {
-        name: 'target',
-      })
-      const inputGroup = within(caseFields).getByRole('group', {
-        name: 'input',
-      })
-
-      expect(
-        outputGroup.querySelector('.markdown-text [role="heading"]')
-      ).toHaveTextContent('Root Cause')
-      expect(
-        outputGroup.querySelector('.detail-pair__value--clamped-block')
-      ).not.toBeNull()
-      const outputToggle = within(outputGroup).getByRole('button', {
-        name: 'Show more',
-      })
-      await fireEvent.click(outputToggle)
-      expect(
-        outputGroup.querySelector('.detail-pair__value--clamped-block')
-      ).toBeNull()
-      expect(
-        within(outputGroup).getByRole('button', { name: 'Show less' })
-      ).toHaveAttribute('aria-expanded', 'true')
-
-      expect(
-        targetGroup.querySelector('.markdown-text strong')
-      ).toHaveTextContent('Expected')
-
-      // Valid nested JSON in input keeps JsonEditor and Collapse/Expand controls intact.
-      expect(inputGroup.querySelector('.markdown-text')).toBeNull()
-      const inputEditor = jsonEditorView(inputGroup)
-      expect(foldedRanges(inputEditor.state).size).toBe(1)
-      await fireEvent.click(
-        within(inputGroup).getByRole('button', {
-          name: 'Expand all input JSON',
-        })
-      )
-      expect(foldedRanges(inputEditor.state).size).toBe(0)
-
-      view.unmount()
-    } finally {
-      getComputedStyleSpy.mockRestore()
-      scrollHeightSpy.mockRestore()
+    const runWithFormattedCase: EvalRunDetail = {
+      ...baseRun,
+      cases: [
+        {
+          ...baseRun.cases[0]!,
+          input: { kind: 'string', value: nestedJsonInput },
+          target: { kind: 'string', value: mdTarget },
+          results: [
+            {
+              ...baseRun.cases[0]!.results[0]!,
+              output: { kind: 'string', value: mdOutput },
+            },
+          ],
+        },
+      ],
     }
+
+    const view = renderWithContexts(EvalDetails, {
+      selection: resolveEvalSelection(runWithFormattedCase, 'case:case-1'),
+      loading: false,
+    })
+
+    const caseFields = screen.getByRole('table', { name: 'Test case fields' })
+    const outputGroup = within(caseFields).getByRole('group', {
+      name: 'output',
+    })
+    const targetGroup = within(caseFields).getByRole('group', {
+      name: 'target',
+    })
+    const inputGroup = within(caseFields).getByRole('group', {
+      name: 'input',
+    })
+
+    expect(
+      outputGroup.querySelector('.markdown-text [role="heading"]')
+    ).toHaveTextContent('Root Cause')
+    expect(
+      outputGroup.querySelector('.detail-pair__value--clamped-block')
+    ).toBeNull()
+    expect(outputGroup.querySelector('.detail-pair__value--clamped')).toBeNull()
+    expect(
+      within(outputGroup).queryByRole('button', { name: 'Show more' })
+    ).toBeNull()
+    expect(outputGroup).toHaveTextContent('Max pool')
+    expect(outputGroup).toHaveTextContent('32 connections')
+
+    expect(
+      targetGroup.querySelector('.markdown-text strong')
+    ).toHaveTextContent('Expected')
+
+    // Valid nested JSON in input keeps JsonEditor and Collapse/Expand controls intact.
+    expect(inputGroup.querySelector('.markdown-text')).toBeNull()
+    const inputEditor = jsonEditorView(inputGroup)
+    expect(foldedRanges(inputEditor.state).size).toBe(1)
+    await fireEvent.click(
+      within(inputGroup).getByRole('button', {
+        name: 'Expand all input JSON',
+      })
+    )
+    expect(foldedRanges(inputEditor.state).size).toBe(0)
+
+    view.unmount()
   })
 
   it('formats tool step outputs as monospace preformatted blocks and model step outputs as Markdown while preserving JSON folding', async () => {

@@ -25,11 +25,7 @@
     EvalStep,
     EvalStepErrorFacets,
   } from '@/types/eval-types'
-  import {
-    evalHeaderSubmeta,
-    evalRunDisplayName,
-    resolveRunCurrencyMode,
-  } from './eval-format'
+  import { evalRunDisplayName, resolveRunCurrencyMode } from './eval-format'
   import StepsBarcode from './StepsBarcode.svelte'
   import EvalStepIcon from './EvalStepIcon.svelte'
   import StepTraceLink from './StepTraceLink.svelte'
@@ -518,7 +514,6 @@
     })),
   ])
 
-  let headerSubmeta = $derived(evalHeaderSubmeta(run))
   let runTraceRef = $derived(atomicTraceRef(run))
   let displayName = $derived(providedDisplayName ?? evalRunDisplayName(run))
   let effectiveRunColor = $derived(
@@ -999,14 +994,6 @@
     ariaLabel="Evaluation results"
   >
     {#snippet titleTrailing()}
-      {#if headerSubmeta}
-        <span class="eval-run-tree__submeta-group">
-          <span class="shrink-0 text-subtle" aria-hidden="true">·</span>
-          <span class="eval-run-tree__submeta" title={headerSubmeta}>
-            {headerSubmeta}
-          </span>
-        </span>
-      {/if}
       {#if runTraceRef}
         <span class="ml-1 shrink-0">
           <StepTraceLink
@@ -1686,22 +1673,6 @@
   .eval-run-tree__th-help-btn:focus-visible {
     background: var(--item-hover-bg);
     color: var(--color-base-content);
-  }
-
-  .eval-run-tree__submeta-group {
-    @apply flex min-w-0 items-center gap-2 overflow-hidden;
-    flex: 0 100 auto;
-  }
-
-  @container header (max-width: 42rem) {
-    .eval-run-tree__submeta-group {
-      display: none;
-    }
-  }
-
-  .eval-run-tree__submeta {
-    @apply min-w-0 truncate text-sm font-normal;
-    color: var(--color-subtle);
   }
 
   .eval-run-tree__tree-cell {

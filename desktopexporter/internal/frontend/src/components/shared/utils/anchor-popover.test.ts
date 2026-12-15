@@ -94,4 +94,36 @@ describe('positionAnchorPopover', () => {
     expect(popover.style.top).toBe('142px')
     expect(getPopoverRect).toHaveBeenCalledTimes(2)
   })
+
+  it('aligns an inward popover flush-left and clamps horizontal and vertical viewport overflow', () => {
+    vi.stubGlobal('innerWidth', 1024)
+    vi.stubGlobal('innerHeight', 500)
+    const trigger = document.createElement('button')
+    const popover = document.createElement('div')
+    vi.spyOn(trigger, 'getBoundingClientRect').mockReturnValue(
+      rect({ left: 24, right: 44, top: 60, bottom: 80 })
+    )
+    vi.spyOn(popover, 'getBoundingClientRect').mockReturnValue(
+      rect({ left: 24, right: 280, width: 256, height: 220, bottom: 308 })
+    )
+
+    positionAnchorPopover(trigger, popover, 'inward')
+
+    expect(popover.style.top).toBe('88px')
+    expect(popover.style.left).toBe('24px')
+    expect(popover.style.right).toBe('auto')
+
+    vi.spyOn(trigger, 'getBoundingClientRect').mockReturnValue(
+      rect({ left: 900, right: 920, top: 410, bottom: 430 })
+    )
+    vi.spyOn(popover, 'getBoundingClientRect').mockReturnValue(
+      rect({ left: 900, right: 1156, width: 256, height: 220, bottom: 658 })
+    )
+
+    positionAnchorPopover(trigger, popover, 'inward')
+
+    expect(popover.style.left).toBe('760px')
+    expect(popover.style.right).toBe('auto')
+    expect(popover.style.top).toBe('182px')
+  })
 })

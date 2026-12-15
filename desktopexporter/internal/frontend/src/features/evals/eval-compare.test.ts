@@ -12,7 +12,8 @@ import { GRAPH_COLORS } from '@/themes/graph-inks'
 import { AUTOMATIC_COLOR_SLOTS } from '@/themes/service-ink-slots'
 import { graphColorOverrides } from '@/state/graph-color-overrides.svelte'
 import {
-  EVAL_COLOR_SCOPE,
+  EVAL_FALLBACK_RUN_COLOR_SCOPE,
+  EVAL_FAMILY_COLOR_SCOPE,
   assignEvalRunColors,
   buildEvalCompareColumnCatalog,
   buildEvalCompareTreeRows,
@@ -31,6 +32,7 @@ import {
   defaultEvalRunColor,
   evalComparisonDownloadFilename,
   evalFamilyColor,
+  evalFamilyColorIdentity,
   evalRunColorIdentity,
   evalRunIdentityColor,
   filterEvalCompareRows,
@@ -43,6 +45,8 @@ import {
   parseCompareRowID,
   resolveCompareSelection,
   resolveCompareTargetRunID,
+  resolveEvalColorTarget,
+  resolveUniqueEvalRunFallbackNames,
   resolveEvalModelFamily,
   scopeEvalCompareModel,
   serializeEvalComparisonJSON,
@@ -281,16 +285,17 @@ describe('eval-compare pure comparison helpers', () => {
     expect(filteredAssigned.get(ids[2]!)).toBe(darkAssigned.get(ids[2]!))
     expect(filteredAssigned.get(ids[5]!)).toBe(darkAssigned.get(ids[5]!))
 
-    // Overriding one run's colour leaves every other run untouched.
-    const withOverride = assignEvalRunColors(
-      ids,
-      'madoromi-aki-yoru',
-      new Map([[ids[1]!, '#e13870']])
-    )
-    expect(withOverride.get(ids[1]!)).toBe('#e13870')
-    for (const id of ids) {
-      if (id === ids[1]) continue
-      expect(withOverride.get(id)).toBe(darkAssigned.get(id))
+    // Overriding one fallback run's colour leaves every other run untouched.
+    try {
+      graphColorOverrides.set(EVAL_FALLBACK_RUN_COLOR_SCOPE, ids[1]!, '#e13870')
+      const withOverride = assignEvalRunColors(ids, 'madoromi-aki-yoru')
+      expect(withOverride.get(ids[1]!)).toBe('#e13870')
+      for (const id of ids) {
+        if (id === ids[1]) continue
+        expect(withOverride.get(id)).toBe(darkAssigned.get(id))
+      }
+    } finally {
+      graphColorOverrides.set(EVAL_FALLBACK_RUN_COLOR_SCOPE, ids[1]!, null)
     }
   })
 
@@ -2966,10 +2971,48 @@ describe('eval-compare pure comparison helpers', () => {
     expect(resolveEvalModelFamily(null)).toBeNull()
     expect(resolveEvalModelFamily(undefined)).toBeNull()
 
+    expect(evalFamilyColorIdentity('Claude')).toBe('family:claude')
     expect(evalRunColorIdentity('r1', 'anthropic/claude-sonnet-4')).toBe(
       'family:claude'
     )
     expect(evalRunColorIdentity('r2', null)).toBe('r2')
+
+    expect(
+      resolveEvalColorTarget({
+        runID: 'run-claude-1',
+        model: 'claude-sonnet-4-6',
+        fallbackIdentityName: 'Claude Sonnet',
+        displayName: 'Claude Sonnet',
+      })
+    ).toEqual({
+      scope: EVAL_FAMILY_COLOR_SCOPE,
+      identity: 'family:claude',
+      label: 'Colour for Claude',
+    })
+    expect(
+      resolveEvalColorTarget({
+        runID: 'run-missing-a',
+        model: null,
+        fallbackIdentityName: 'Custom A',
+        displayName: 'Custom A',
+      })
+    ).toEqual({
+      scope: EVAL_FALLBACK_RUN_COLOR_SCOPE,
+      identity: 'Custom A',
+      label: 'Colour for Custom A',
+    })
+    expect(
+      resolveEvalColorTarget({
+        runID: 'run-missing-b',
+        model: '',
+        fallbackIdentityName: null,
+        displayName: 'duplicate-run',
+      })
+    ).toEqual({
+      scope: EVAL_FALLBACK_RUN_COLOR_SCOPE,
+      identity: 'run-missing-b',
+      label: 'Colour for duplicate-run',
+    })
 
     const runs = [
       'run-claude-1',
@@ -2995,13 +3038,25 @@ describe('eval-compare pure comparison helpers', () => {
       ['run-missing-a', 'Custom A'],
       ['run-missing-b', 'Custom B'],
     ])
-    const colors = assignEvalRunColors(
-      runs,
-      'madoromi-aki-yoru',
-      undefined,
-      models,
-      names
+    expect(
+      resolveUniqueEvalRunFallbackNames(
+        ['a', 'b', 'c', 'd'],
+        new Map([
+          ['a', 'Unique Name'],
+          ['b', 'dup'],
+          ['c', 'dup'],
+          ['d', '   '],
+        ])
+      )
+    ).toEqual(
+      new Map([
+        ['a', 'Unique Name'],
+        ['b', null],
+        ['c', null],
+        ['d', null],
+      ])
     )
+    const colors = assignEvalRunColors(runs, 'madoromi-aki-yoru', models, names)
     expect(colors.get('run-claude-1')).toBe(colors.get('run-claude-2'))
     expect(colors.get('run-claude-1')).not.toBe(colors.get('run-gpt-1'))
     expect(colors.get('run-gpt-1')).not.toBe(colors.get('run-gemini-1'))
@@ -3017,7 +3072,6 @@ describe('eval-compare pure comparison helpers', () => {
     const sameFamily = assignEvalRunColors(
       ['run-gem-1', 'run-gem-2'],
       'madoromi-aki-yoru',
-      undefined,
       new Map([
         ['run-gem-1', 'google/gemini-2.5-pro'],
         ['run-gem-2', 'google/gemini-2.5-flash'],
@@ -3034,7 +3088,6 @@ describe('eval-compare pure comparison helpers', () => {
     const duplicateNamesSameFamily = assignEvalRunColors(
       ['run-gem-a', 'run-gem-b'],
       'madoromi-aki-yoru',
-      undefined,
       new Map([
         ['run-gem-a', 'gemini-2.5-pro'],
         ['run-gem-b', 'gemini-2.5-pro'],
@@ -3052,7 +3105,6 @@ describe('eval-compare pure comparison helpers', () => {
     const missingModelRuns = assignEvalRunColors(
       ['run-nomodel-1', 'run-nomodel-2', 'run-nomodel-3', 'run-nomodel-4'],
       'madoromi-aki-yoru',
-      undefined,
       new Map([
         ['run-nomodel-1', null],
         ['run-nomodel-2', ''],
@@ -3089,25 +3141,56 @@ describe('eval-compare pure comparison helpers', () => {
       missingModelRuns.get('run-nomodel-4')
     )
 
-    // Per-run user colour override applies only to that run while leaving sibling family members intact.
-    const withOverride = assignEvalRunColors(
-      runs,
-      'madoromi-aki-yoru',
-      new Map([['run-claude-1', '#38acc2']]),
-      models,
-      names
-    )
-    expect(withOverride.get('run-claude-1')).toBe('#38acc2')
-    expect(withOverride.get('run-claude-2')).toBe(colors.get('run-claude-2'))
-
+    // Family overrides apply across every sibling run in that family, and resetting restores automatic colour.
     try {
-      graphColorOverrides.set(EVAL_COLOR_SCOPE, 'run-gem-1', '#4b7535')
+      graphColorOverrides.set(
+        EVAL_FAMILY_COLOR_SCOPE,
+        evalFamilyColorIdentity('Claude'),
+        '#38acc2'
+      )
+      const withFamilyOverride = assignEvalRunColors(
+        runs,
+        'madoromi-aki-yoru',
+        models,
+        names
+      )
+      expect(withFamilyOverride.get('run-claude-1')).toBe('#38acc2')
+      expect(withFamilyOverride.get('run-claude-2')).toBe('#38acc2')
+      expect(evalFamilyColor('Claude', 'madoromi-aki-yoru')).toBe('#38acc2')
+      expect(withFamilyOverride.get('run-gpt-1')).toBe(colors.get('run-gpt-1'))
+      expect(withFamilyOverride.get('run-missing-a')).toBe(
+        colors.get('run-missing-a')
+      )
+
+      graphColorOverrides.set(
+        EVAL_FALLBACK_RUN_COLOR_SCOPE,
+        'Custom A',
+        '#4b7535'
+      )
+      const withFallbackOverride = assignEvalRunColors(
+        runs,
+        'madoromi-aki-yoru',
+        models,
+        names
+      )
+      expect(withFallbackOverride.get('run-missing-a')).toBe('#4b7535')
       expect(
-        evalRunIdentityColor('run-gem-1', 'Gemini Neon', 'madoromi-aki-yoru')
+        evalRunIdentityColor('run-missing-a', 'Custom A', 'madoromi-aki-yoru')
       ).toBe('#4b7535')
+      expect(withFallbackOverride.get('run-missing-b')).toBe(
+        colors.get('run-missing-b')
+      )
     } finally {
-      graphColorOverrides.set(EVAL_COLOR_SCOPE, 'run-gem-1', null)
+      graphColorOverrides.set(
+        EVAL_FAMILY_COLOR_SCOPE,
+        evalFamilyColorIdentity('Claude'),
+        null
+      )
+      graphColorOverrides.set(EVAL_FALLBACK_RUN_COLOR_SCOPE, 'Custom A', null)
     }
+    expect(evalFamilyColor('Claude', 'madoromi-aki-yoru')).toBe(
+      colors.get('run-claude-1')
+    )
   })
 
   it('groups k>1 Compare runs into case -> run -> repeat -> step while preserving k=1 case -> run -> step', () => {

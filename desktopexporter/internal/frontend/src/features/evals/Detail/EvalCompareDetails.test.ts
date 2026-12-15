@@ -5829,7 +5829,7 @@ describe('EvalCompareDetails', () => {
     )
     await fireEvent.click(
       within(targetGrade).getByRole('button', {
-        name: 'Colour for claude-target',
+        name: 'Colour for GPT',
       })
     )
     expect(onSelectComparedRun).not.toHaveBeenCalled()
@@ -5888,5 +5888,37 @@ describe('EvalCompareDetails', () => {
     })
 
     view.unmount()
+
+    // Fallback no-model runs target Colour for <displayName> while modeled runs target Colour for <family>.
+    const noModelRun = makeRun(
+      'run-nomodel',
+      'custom-unnamed-run',
+      [...baseRun.cases],
+      { model: null }
+    )
+    const fallbackModel = buildEvalComparison(baseRun, [noModelRun])
+    const fallbackView = renderWithContexts(EvalCompareDetails, {
+      model: fallbackModel,
+      row: fallbackModel.rows[0]!,
+      runColors: new Map([
+        ['run-base', '#68a5d5'],
+        ['run-nomodel', '#caace5'],
+      ]),
+      fallbackIdentityNames: new Map([['run-nomodel', 'custom-unnamed-run']]),
+    })
+    const fallbackRewardGroup = screen.getByRole('group', {
+      name: 'reward comparison',
+    })
+    expect(
+      within(fallbackRewardGroup).getByRole('button', {
+        name: 'Colour for GPT',
+      })
+    ).toBeInTheDocument()
+    expect(
+      within(fallbackRewardGroup).getByRole('button', {
+        name: 'Colour for custom-unnamed-run',
+      })
+    ).toBeInTheDocument()
+    fallbackView.unmount()
   })
 })

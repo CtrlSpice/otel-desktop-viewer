@@ -3,7 +3,6 @@
   import { HugeiconsIcon } from '@hugeicons/svelte'
   import { ArrowRight01Icon } from '@hugeicons/core-free-icons'
   import AttributeValueView from '@/components/shared/Detail/AttributeValue.svelte'
-  import ExpandableValue from '@/components/shared/Detail/ExpandableValue.svelte'
 
   type Props = {
     prefix: string
@@ -60,13 +59,11 @@
       />
     </div>
   {/if}
-  <ExpandableValue value={body} identity={body} blockClamp={true}>
-    <AttributeValueView
-      value={{ kind: 'string', value: body }}
-      {path}
-      markdown={true}
-    />
-  </ExpandableValue>
+  <AttributeValueView
+    value={{ kind: 'string', value: body }}
+    {path}
+    markdown={true}
+  />
 </div>
 
 <style lang="postcss">

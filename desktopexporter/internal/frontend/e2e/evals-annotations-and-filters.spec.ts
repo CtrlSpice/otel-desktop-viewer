@@ -569,7 +569,12 @@ test('supports keyboard local tagging, note saving, unified live filters, and pa
 
   // Keyboard-only tagging and note saving inside Detail pane.
   const detailsTable = page.getByRole('table', { name: 'Local annotations' })
+  await expect(
+    detailsTable.locator('.detail-pair__value--clamped')
+  ).toHaveCount(0)
   await detailsTable.getByRole('button', { name: 'add tag' }).click()
+  const tagSurface = detailsTable.locator('.eval-tag-input-surface')
+  await expect(tagSurface).toHaveCSS('height', '32px')
   const tagInput = detailsTable.getByRole('textbox', { name: 'Add local tag' })
   await tagInput.fill('Bad Grader')
   await tagInput.press('Enter')

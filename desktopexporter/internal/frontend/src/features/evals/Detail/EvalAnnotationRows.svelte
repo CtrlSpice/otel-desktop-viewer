@@ -313,6 +313,7 @@
   showType={false}
   showCopy={tags.length > 0}
   interactive={!onAddTag && !onRemoveTag}
+  clampValue={false}
   fieldValue={tags.join(', ')}
   copyValue={tags.join(', ')}
   sourceKey={targetKey}
@@ -438,6 +439,7 @@
   showType={false}
   showCopy={noteDisplayText.length > 0}
   interactive={!onSaveNote}
+  clampValue={false}
   fieldValue={noteDisplayText}
   copyValue={noteDisplayText}
   sourceKey={targetKey}
@@ -502,11 +504,13 @@
 
   .eval-annotation-tags {
     @apply flex min-w-0 flex-col gap-1;
+    overflow: visible;
     padding-top: 0.25rem;
   }
 
   .eval-annotation-tags__row {
     @apply flex min-w-0 flex-wrap items-center gap-1.5;
+    overflow: visible;
   }
 
   .eval-tag-token {
@@ -544,25 +548,29 @@
 
   .eval-annotation-tags__composer {
     @apply relative inline-flex min-w-0 flex-col;
+    overflow: visible;
   }
 
   .eval-tag-input-surface {
-    @apply inline-flex items-center rounded-full;
-    min-height: 1.625rem;
-    height: 1.625rem;
+    display: inline-flex;
+    align-items: center;
+    border-radius: 9999px;
+    height: 2rem;
+    min-height: 2rem;
     padding: 0 0.75rem;
   }
 
   .eval-tag-input {
     height: 100%;
-    min-width: 7rem;
-    max-width: 14rem;
-    line-height: 1.25;
-    field-sizing: content;
+    width: 10rem;
+    max-width: 100%;
+    line-height: var(--text-base--line-height);
   }
 
-  .eval-tag-input:focus {
+  .eval-tag-input:focus,
+  .eval-tag-input:focus-visible {
     outline: none;
+    box-shadow: none;
   }
 
   .eval-tag-suggestions {
@@ -608,6 +616,7 @@
 
   .eval-annotation-note {
     @apply flex min-w-0 flex-col gap-1;
+    overflow: visible;
     padding-top: 0.25rem;
   }
 
@@ -634,8 +643,10 @@
     field-sizing: content;
   }
 
-  .eval-note-input:focus {
+  .eval-note-input:focus,
+  .eval-note-input:focus-visible {
     outline: none;
+    box-shadow: none;
   }
 
   .eval-note-saved {

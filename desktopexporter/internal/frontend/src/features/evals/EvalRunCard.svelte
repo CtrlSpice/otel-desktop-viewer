@@ -14,7 +14,7 @@
     evalCardDatasetLine,
     evalRunDisplayName,
   } from './eval-format'
-  import { EVAL_COLOR_SCOPE, defaultEvalRunColor } from './eval-compare'
+  import { defaultEvalRunColor, resolveEvalColorTarget } from './eval-compare'
   import {
     hasNonEmptyLocalNote,
     runSummaryHasLocalAnnotations,
@@ -36,6 +36,7 @@
     checked?: boolean
     compareLimitReached?: boolean
     runColor?: string
+    fallbackIdentityName?: string | null
     matchingCaseCount?: number
     onclick?: (id: string) => void
     onStartCompare?: (runID: string) => void
@@ -58,6 +59,7 @@
     checked = false,
     compareLimitReached = false,
     runColor,
+    fallbackIdentityName = null,
     matchingCaseCount,
     onclick,
     onStartCompare,
@@ -99,6 +101,14 @@
   )
   let effectiveColor = $derived(
     runColor ?? defaultEvalRunColor(run.id, themeSignal.value, run.model)
+  )
+  let colorTarget = $derived(
+    resolveEvalColorTarget({
+      runID: run.id,
+      model: run.model,
+      fallbackIdentityName,
+      displayName: resolvedName,
+    })
   )
   let resolvedSelected = $derived(compareMode ? checked : selected)
 
@@ -209,11 +219,12 @@
       </span>
     {:else}
       <GraphColorPicker
-        scope={EVAL_COLOR_SCOPE}
-        identity={run.id}
-        label={`Colour for ${resolvedName}`}
+        scope={colorTarget.scope}
+        identity={colorTarget.identity}
+        label={colorTarget.label}
         color={effectiveColor}
         compact
+        anchor="inward"
         tooltipPosition="right"
       />
     {/if}

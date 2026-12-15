@@ -21,6 +21,7 @@ import {
 import {
   defaultEvalRunColor,
   evalFamilyColor,
+  evalFamilyColorIdentity,
   resolveEvalModelFamily,
 } from './eval-compare'
 
@@ -1813,12 +1814,12 @@ export function resolveOverviewRunFamily(
     }
   }
   return {
-    key: `family:${family.toLowerCase()}`,
+    key: evalFamilyColorIdentity(family),
     label: family,
   }
 }
 
-function compareReasoningLevels(left: string, right: string): number {
+export function compareReasoningLevels(left: string, right: string): number {
   const leftOrder = REASONING_EFFORT_ORDER.get(left.toLowerCase())
   const rightOrder = REASONING_EFFORT_ORDER.get(right.toLowerCase())
   if (leftOrder !== undefined && rightOrder !== undefined) {

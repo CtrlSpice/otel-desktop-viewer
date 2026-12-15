@@ -43,7 +43,13 @@ import {
   summarizeFilteredOverviewRuns,
   validateCompareLaunchFromOverview,
 } from './eval-overview'
-import { defaultEvalRunColor, evalFamilyColor } from './eval-compare'
+import { graphColorOverrides } from '@/state/graph-color-overrides.svelte'
+import {
+  EVAL_FAMILY_COLOR_SCOPE,
+  defaultEvalRunColor,
+  evalFamilyColor,
+  evalFamilyColorIdentity,
+} from './eval-compare'
 
 function makeRun(overrides: Partial<EvalRunSummary> = {}): EvalRunSummary {
   return {
@@ -1332,6 +1338,37 @@ describe('eval-overview', () => {
         ['detailed', 2],
       ])
     )
+
+    // Family override updates buildOverviewLegendModel colours live and Reset restores automatic colour.
+    const originalClaudeColor = evalFamilyColor('Claude', 'madoromi-aki-yoru')
+    try {
+      graphColorOverrides.set(
+        EVAL_FAMILY_COLOR_SCOPE,
+        evalFamilyColorIdentity('Claude'),
+        '#4b7535'
+      )
+      const overriddenModel = buildOverviewLegendModel({
+        runs,
+        yMetric: 'passPowK',
+        theme: 'madoromi-aki-yoru',
+      })
+      expect(
+        overriddenModel.families.find(f => f.label === 'Claude')?.color
+      ).toBe('#4b7535')
+    } finally {
+      graphColorOverrides.set(
+        EVAL_FAMILY_COLOR_SCOPE,
+        evalFamilyColorIdentity('Claude'),
+        null
+      )
+    }
+    expect(
+      buildOverviewLegendModel({
+        runs,
+        yMetric: 'passPowK',
+        theme: 'madoromi-aki-yoru',
+      }).families.find(f => f.label === 'Claude')?.color
+    ).toBe(originalClaudeColor)
 
     // Single or absent Reasoning / Prompt levels stay hidden.
     const noSlices = buildOverviewLegendModel({

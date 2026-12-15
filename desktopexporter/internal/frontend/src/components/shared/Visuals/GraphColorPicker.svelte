@@ -5,6 +5,7 @@
   import { graphColorOverrides } from '@/state/graph-color-overrides.svelte'
   import { graphInkFamily } from '@/utils/colours/graph-ink-family'
   import FilterPopover from '../Toolbar/FilterPopover.svelte'
+  import type { PopoverAnchor } from '../utils/anchor-popover'
 
   let {
     scope,
@@ -12,6 +13,7 @@
     label,
     color,
     compact = false,
+    anchor = 'below-end',
     tooltipPosition = 'left',
   }: {
     scope: string
@@ -19,6 +21,7 @@
     label: string
     color: string
     compact?: boolean
+    anchor?: PopoverAnchor
     tooltipPosition?: 'left' | 'right' | 'top' | 'bottom'
   } = $props()
 
@@ -38,6 +41,7 @@
 
 <FilterPopover
   {label}
+  {anchor}
   compact
   role="dialog"
   showHeader={false}

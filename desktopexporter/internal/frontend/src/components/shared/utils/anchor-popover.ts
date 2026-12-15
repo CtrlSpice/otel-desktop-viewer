@@ -19,6 +19,48 @@ export function createPopoverID(prefix: string): string {
   return `${prefix}-${Math.random().toString(36).slice(2, 8)}`
 }
 
+function clampBelowPopover(
+  rect: DOMRect,
+  popover: HTMLElement,
+  gap: number,
+  align: 'start' | 'end'
+): void {
+  popover.style.top = `${rect.bottom + gap}px`
+  if (align === 'end') {
+    popover.style.left = 'auto'
+    popover.style.right = `${window.innerWidth - rect.right}px`
+  } else {
+    popover.style.left = `${rect.left}px`
+    popover.style.right = 'auto'
+  }
+  popover.style.maxHeight = ''
+
+  let popRect = popover.getBoundingClientRect()
+  const viewportMaxHeight = window.innerHeight - VIEWPORT_MARGIN_PX * 2
+  if (popRect.height > viewportMaxHeight) {
+    popover.style.maxHeight = `${viewportMaxHeight}px`
+    popRect = popover.getBoundingClientRect()
+  }
+
+  if (
+    popRect.width > 0 &&
+    (popRect.left < VIEWPORT_MARGIN_PX ||
+      popRect.right > window.innerWidth - VIEWPORT_MARGIN_PX)
+  ) {
+    const maxLeft = window.innerWidth - VIEWPORT_MARGIN_PX - popRect.width
+    popover.style.right = 'auto'
+    popover.style.left = `${Math.max(VIEWPORT_MARGIN_PX, Math.min(popRect.left, maxLeft))}px`
+  }
+
+  if (
+    popRect.height > 0 &&
+    popRect.bottom > window.innerHeight - VIEWPORT_MARGIN_PX
+  ) {
+    const above = rect.top - gap - popRect.height
+    popover.style.top = `${Math.max(VIEWPORT_MARGIN_PX, above)}px`
+  }
+}
+
 /** Fixed position at the requested trigger anchor. */
 export function positionAnchorPopover(
   trigger: HTMLElement,
@@ -35,41 +77,13 @@ export function positionAnchorPopover(
     popover.style.top = `${rect.top}px`
     popover.style.left = `${rect.right + outwardGapPx()}px`
     popover.style.right = 'auto'
-  } else if (anchor === 'below-end') {
-    const gap = inwardGapPx()
-    popover.style.top = `${rect.bottom + gap}px`
-    popover.style.left = 'auto'
-    popover.style.right = `${window.innerWidth - rect.right}px`
-    popover.style.maxHeight = ''
-
-    let popRect = popover.getBoundingClientRect()
-    const viewportMaxHeight = window.innerHeight - VIEWPORT_MARGIN_PX * 2
-    if (popRect.height > viewportMaxHeight) {
-      popover.style.maxHeight = `${viewportMaxHeight}px`
-      popRect = popover.getBoundingClientRect()
-    }
-
-    if (
-      popRect.width > 0 &&
-      (popRect.left < VIEWPORT_MARGIN_PX ||
-        popRect.right > window.innerWidth - VIEWPORT_MARGIN_PX)
-    ) {
-      const maxLeft = window.innerWidth - VIEWPORT_MARGIN_PX - popRect.width
-      popover.style.right = 'auto'
-      popover.style.left = `${Math.max(VIEWPORT_MARGIN_PX, Math.min(popRect.left, maxLeft))}px`
-    }
-
-    if (
-      popRect.height > 0 &&
-      popRect.bottom > window.innerHeight - VIEWPORT_MARGIN_PX
-    ) {
-      const above = rect.top - gap - popRect.height
-      popover.style.top = `${Math.max(VIEWPORT_MARGIN_PX, above)}px`
-    }
   } else {
-    popover.style.top = `${rect.bottom + inwardGapPx()}px`
-    popover.style.left = `${rect.left}px`
-    popover.style.right = 'auto'
+    clampBelowPopover(
+      rect,
+      popover,
+      inwardGapPx(),
+      anchor === 'below-end' ? 'end' : 'start'
+    )
   }
 }
 

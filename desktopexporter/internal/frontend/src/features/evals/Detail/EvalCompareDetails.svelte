@@ -7,7 +7,6 @@
   import DetailBubble from '@/components/shared/Detail/DetailBubble.svelte'
   import ValueCopyButton from '@/components/shared/ValueCopyButton.svelte'
   import DetailProperty from '@/components/shared/Detail/DetailProperty.svelte'
-  import ExpandableValue from '@/components/shared/Detail/ExpandableValue.svelte'
   import AttributeValueView from '@/components/shared/Detail/AttributeValue.svelte'
   import GraphColorPicker from '@/components/shared/Visuals/GraphColorPicker.svelte'
   import {
@@ -36,12 +35,12 @@
     type EvalAnnotationTargetStatus,
   } from '../eval-annotations'
   import {
-    EVAL_COLOR_SCOPE,
     compareCaseRowID,
     defaultEvalRunColor,
     formatScoreDelta,
     numericCellScore,
     resolveCompareTargetRunID,
+    resolveEvalColorTarget,
     scopeEvalCompareModel,
     type EvalCompareCaseEntry,
     type EvalCompareModel,
@@ -93,6 +92,7 @@
     showRunBackdrops?: boolean
     runColors: ReadonlyMap<string, string>
     runDisplayNames?: ReadonlyMap<string, string>
+    fallbackIdentityNames?: ReadonlyMap<string, string | null>
     loading?: boolean
     error?: string | null
     annotations?: EvalAnnotationHandlers
@@ -108,6 +108,7 @@
     showRunBackdrops = $bindable(true),
     runColors,
     runDisplayNames: providedRunDisplayNames,
+    fallbackIdentityNames,
     loading = false,
     error = null,
     annotations,
@@ -353,6 +354,18 @@
     readonly model: string | null
   }): string {
     return runDisplayNames.get(run.id) ?? evalRunDisplayName(run)
+  }
+
+  function colorTargetForRun(runID: string, fallbackDisplayName: string) {
+    const run = displayedState?.model.runs.find(
+      candidate => candidate.id === runID
+    )
+    return resolveEvalColorTarget({
+      runID,
+      model: run?.model ?? null,
+      fallbackIdentityName: fallbackIdentityNames?.get(runID) ?? null,
+      displayName: run ? labelForRun(run) : fallbackDisplayName,
+    })
   }
 
   let erroredRuns = $derived.by(() => {
@@ -779,6 +792,7 @@
 )}
   {@const cardText = attributeValueCopy(outItem.value)}
   {@const onSelect = cardSelectAction(caseID, item.runID, activeRepeatOrdinal)}
+  {@const colorTarget = colorTargetForRun(item.runID, item.name)}
   <div
     class="stacked-output-card"
     data-is-base={item.isBase ? 'true' : 'false'}
@@ -789,11 +803,12 @@
   >
     <div class="stacked-output-card__head">
       <GraphColorPicker
-        scope={EVAL_COLOR_SCOPE}
-        identity={item.runID}
-        label={`Colour for ${item.name}`}
+        scope={colorTarget.scope}
+        identity={colorTarget.identity}
+        label={colorTarget.label}
         color={colorForRun(item.runID)}
         compact
+        anchor="inward"
       />
       {@render renderCompareCardTitle(
         item.name,
@@ -996,6 +1011,10 @@
                           run.id,
                           activeRepeatOrdinal
                         )}
+                        {@const colorTarget = colorTargetForRun(
+                          run.id,
+                          runLabel
+                        )}
                         <div
                           class="compare-grade-item"
                           data-is-base={isBase ? 'true' : 'false'}
@@ -1010,11 +1029,12 @@
                         >
                           <div class="compare-grade-head">
                             <GraphColorPicker
-                              scope={EVAL_COLOR_SCOPE}
-                              identity={run.id}
-                              label={`Colour for ${runLabel}`}
+                              scope={colorTarget.scope}
+                              identity={colorTarget.identity}
+                              label={colorTarget.label}
                               color={colorForRun(run.id)}
                               compact
+                              anchor="inward"
                             />
                             {@render renderCompareCardTitle(
                               runLabel,
@@ -1092,6 +1112,10 @@
                       errRun.runID,
                       activeRepeatOrdinal
                     )}
+                    {@const colorTarget = colorTargetForRun(
+                      errRun.runID,
+                      errRun.name
+                    )}
                     <div
                       class="compare-error-row"
                       data-is-base={errRun.isBase ? 'true' : 'false'}
@@ -1106,11 +1130,12 @@
                     >
                       <div class="compare-error-row__head">
                         <GraphColorPicker
-                          scope={EVAL_COLOR_SCOPE}
-                          identity={errRun.runID}
-                          label={`Colour for ${errRun.name}`}
+                          scope={colorTarget.scope}
+                          identity={colorTarget.identity}
+                          label={colorTarget.label}
                           color={colorForRun(errRun.runID)}
                           compact
+                          anchor="inward"
                         />
                         {@render renderCompareCardTitle(
                           errRun.name,
@@ -1131,11 +1156,9 @@
                       {#each errRun.messages as msg, idx (`${errRun.runID}-${idx}`)}
                         <div class="compare-error-row__body">
                           <div class="compare-error-row__msg">
-                            <ExpandableValue
-                              value={msg}
-                              identity={`${encodeURIComponent(errRun.runID)}:${encodeURIComponent(active.row.caseID)}:err:${idx}:${msg}`}
-                              valueClass="text-sm text-error whitespace-pre-wrap"
-                            />
+                            <div class="text-sm text-error whitespace-pre-wrap">
+                              {msg}
+                            </div>
                           </div>
                         </div>
                       {/each}
@@ -1179,6 +1202,7 @@
                         typedValue={active.row.input}
                         jsonText={structuredValueText(active.row.input)}
                         showType={false}
+                        clampValue={false}
                         markdown={true}
                         sourceKey={active}
                       />
@@ -1411,6 +1435,10 @@
                           targetOutputEntry.runID,
                           activeRepeatOrdinal
                         )}
+                        {@const colorTarget = colorTargetForRun(
+                          targetOutputEntry.runID,
+                          targetOutputEntry.name
+                        )}
                         <div
                           class="stacked-output-card"
                           data-is-base="false"
@@ -1424,11 +1452,12 @@
                         >
                           <div class="stacked-output-card__head">
                             <GraphColorPicker
-                              scope={EVAL_COLOR_SCOPE}
-                              identity={targetOutputEntry.runID}
-                              label={`Colour for ${targetOutputEntry.name}`}
+                              scope={colorTarget.scope}
+                              identity={colorTarget.identity}
+                              label={colorTarget.label}
                               color={colorForRun(targetOutputEntry.runID)}
                               compact
+                              anchor="inward"
                             />
                             {@render renderCompareCardTitle(
                               targetOutputEntry.name,
@@ -1479,6 +1508,7 @@
                       typedValue={active.row.target}
                       jsonText={structuredValueText(active.row.target)}
                       showType={false}
+                      clampValue={false}
                       markdown={true}
                       sourceKey={active}
                     />
@@ -1581,6 +1611,7 @@
                               typedValue={group.sharedValue}
                               jsonText={structuredValueText(group.sharedValue)}
                               showType={false}
+                              clampValue={false}
                               fieldKind="attribute"
                               fieldSource="eval"
                               sourceKey={active}
