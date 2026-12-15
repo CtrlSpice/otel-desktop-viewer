@@ -74,7 +74,13 @@ func TestQueryCommandDefaultLimitAndOfflineHelp(t *testing.T) {
 	out, _, err := execCLI(t, cliOptions{client: offlineHTTPClient(t), mergeErr: true},
 		"query", "--help", "--endpoint", "http://127.0.0.1:1")
 	require.NoError(t, err)
-	assertGolden(t, "help_query", out)
+	if cliEvalsBuilt {
+		for _, want := range []string{"eval_experiments", "eval_cases", "eval_results", "eval_grades", "eval_steps", "describe eval_cases"} {
+			assert.Contains(t, out, want)
+		}
+	} else {
+		assertGolden(t, "help_query", out)
+	}
 
 	out, _, err = execCLI(t, cliOptions{client: offlineHTTPClient(t), mergeErr: true}, "--help")
 	require.NoError(t, err)

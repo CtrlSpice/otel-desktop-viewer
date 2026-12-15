@@ -986,3 +986,84 @@ func TestEvalsUnifiedWindowsAndPersistentEndpoint(t *testing.T) {
 		assert.Equal(t, 1, strings.Count(helpOut, "--endpoint"), "expected single --endpoint line in:\n%s", helpOut)
 	}
 }
+
+func TestEvalsHelpGuidanceAndQueryExampleSQL(t *testing.T) {
+	t.Parallel()
+
+	offline := cliOptions{client: offlineHTTPClient(t), mergeErr: true}
+
+	evalsHelp, _, err := execCLI(t, offline, "evals", "--help")
+	require.NoError(t, err)
+	assert.Contains(t, evalsHelp, "not in-flight")
+	assert.Contains(t, evalsHelp, "query or eval --json")
+
+	overviewHelp, _, err := execCLI(t, offline, "evals", "overview", "--help")
+	require.NoError(t, err)
+	assert.Contains(t, overviewHelp, "--query narrows runs only")
+	assert.Contains(t, overviewHelp, "--min-runs drops rarer cases")
+
+	evalHelp, _, err := execCLI(t, offline, "eval", "--help")
+	require.NoError(t, err)
+	assert.Contains(t, evalHelp, "imported evaluation runs")
+	assert.Contains(t, evalHelp, "--json or query")
+
+	queryHelp, _, err := execCLI(t, offline, "query", "--help")
+	require.NoError(t, err)
+	for _, want := range []string{
+		"eval_experiments",
+		"eval_cases",
+		"eval_results",
+		"eval_grades",
+		"eval_steps",
+		"describe eval_cases",
+	} {
+		assert.Contains(t, queryHelp, want)
+	}
+
+	skillsOut, _, err := execCLI(t, offline, "skills")
+	require.NoError(t, err)
+	for _, want := range []string{
+		"not in-flight",
+		"--query` narrows runs only",
+		"--min-runs",
+		"eval <run-id> --json",
+		"eval_experiments",
+		"eval_cases",
+		"eval_results",
+		"eval_grades",
+		"eval_steps",
+		"query 'describe <table>'",
+	} {
+		assert.Contains(t, skillsOut, want)
+	}
+
+	// Execute the exact SQL example from query --help against DuckDB.
+	viewer, _ := startCLIImportIntegration(t)
+	tmp := t.TempDir()
+	harborDir := filepath.Join(tmp, "hb-sql")
+	trialDir := filepath.Join(harborDir, "oom-task__t1")
+	require.NoError(t, os.MkdirAll(filepath.Join(trialDir, "verifier"), 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(harborDir, "config.json"), []byte(`{
+		"job_id": "cli-sql-1",
+		"dataset_name": "orca-bench",
+		"agent": {"name": "mini-swe", "model_name": "anthropic/claude-sonnet-4-6"}
+	}`), 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(trialDir, "result.json"), []byte(`{
+		"task_name": "oom-task",
+		"trial_name": "oom-task__t1",
+		"agent_result": {"output": "Found OOM leak"}
+	}`), 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(trialDir, "verifier", "reward.txt"), []byte("1.0\n"), 0o600))
+	_ = runImportIntegrationCLI(t, viewer, harborDir)
+
+	const exampleSQL = "select e.model, avg(case when g.passed then 1.0 else 0.0 end) as pass_rate from eval_experiments e join eval_cases c on c.experiment_id = e.id join eval_results r on r.experiment_id = e.id and r.case_id = c.id join eval_grades g on g.experiment_id = e.id and g.result_id = r.id and g.target_kind = 'result' where e.evaluation = 'orca-bench' and c.name not like 'flaky-%' group by e.model"
+	assert.Contains(t, queryHelp, exampleSQL)
+
+	out, _, err := execCLI(t, cliOptions{}, "query", exampleSQL, "--endpoint", viewer, "--json")
+	require.NoError(t, err)
+	assert.Contains(t, out, "anthropic/claude-sonnet-4-6")
+
+	descOut, _, err := execCLI(t, cliOptions{}, "query", "describe eval_cases", "--endpoint", viewer)
+	require.NoError(t, err)
+	assert.Contains(t, descOut, "experiment_id")
+}

@@ -193,8 +193,9 @@ func newEvalsCommand(client *http.Client, now func() time.Time) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "evals",
 		Short: "🧪 Search evaluation runs in a running viewer",
-		Long: "🧪 Search stored evaluation runs (all stored time by default). " +
-			"Filter with --dataset, --query (text or SearchQuery JSON), or time flags.",
+		Long: "🧪 Search imported evaluation runs (all stored time by default, not in-flight). " +
+			"Filter with --dataset, --query (text or SearchQuery JSON), or time flags. " +
+			"Use query or eval --json for custom subsets or rollups.",
 		Example: "  otel-desktop-viewer evals\n" +
 			"  otel-desktop-viewer evals --dataset orca-bench --query sonnet --limit 10\n" +
 			"  otel-desktop-viewer evals --sort passPowK:desc --json",
@@ -294,8 +295,9 @@ func newEvalsOverviewCommand(client *http.Client, now func() time.Time) *cobra.C
 	cmd := &cobra.Command{
 		Use:   "overview",
 		Short: "🧪 Summarize evaluation runs and hardest cases across matching runs",
-		Long: "🧪 Aggregate Pass@1, Pass^k, and Pass@k rollups and rank hardest cases across matching runs, " +
-			"or inspect one case across runs with --case.",
+		Long: "🧪 Aggregate Pass@1, Pass^k, and Pass@k rollups and rank hardest cases across matching imported runs, " +
+			"or inspect one case with --case. " +
+			"--query narrows runs only, and --min-runs drops rarer cases from hardest-cases.",
 		Example: "  otel-desktop-viewer evals overview\n" +
 			"  otel-desktop-viewer evals overview --dataset orca-bench --min-runs 2 --sort passPowK:asc\n" +
 			"  otel-desktop-viewer evals overview --dataset orca-bench --case oom-task --json",
@@ -343,7 +345,8 @@ func newEvalsOverviewCommand(client *http.Client, now func() time.Time) *cobra.C
 
 	cmd.PersistentFlags().StringVar(&options.Endpoint, "endpoint", defaultViewerEndpoint, "Viewer HTTP URL")
 	addEvalWindowFilterFlags(cmd, &options, &queryFlag, &datasets)
-	cmd.Flags().Int64Var(&minRuns, "min-runs", 1, "Minimum runs covering a case")
+	cmd.Flags().Lookup("query").Usage = "Filter matching runs by text or SearchQuery JSON (runs only)"
+	cmd.Flags().Int64Var(&minRuns, "min-runs", 1, "Minimum matching runs covering a case")
 	cmd.Flags().StringVar(&sortFlag, "sort", "", "Hardest-cases sort (e.g. passPowK:asc)")
 	cmd.Flags().StringVar(&caseSel, "case", "", "Inspect cross-run outcomes for one canonical case key")
 	cmd.Flags().Int64Var(&options.Limit, "limit", telemetryDefaultLimit, "Maximum rows to return")
@@ -665,8 +668,10 @@ func newEvalCommand(client *http.Client) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "eval [run-id...]",
 		Short: "🧪 Inspect, compare, or delete evaluation runs, cases, and steps",
-		Long:  "🧪 Inspect or compare evaluation runs, drill into a case (--case) or step (--step), or delete runs (--delete).",
+		Long: "🧪 Inspect or compare imported evaluation runs, drill into a case (--case) or step (--step), or delete runs (--delete). " +
+			"Use --json or query for custom subsets or rollups.",
 		Example: "  otel-desktop-viewer eval 018f0000-0000-7000-8000-000000000001\n" +
+			"  otel-desktop-viewer eval 018f0000-0000-7000-8000-000000000001 --json\n" +
 			"  otel-desktop-viewer eval run-1 run-2\n" +
 			"  otel-desktop-viewer eval run-1 run-2 --case task-42\n" +
 			"  otel-desktop-viewer eval --step step-uuid\n" +
