@@ -121,6 +121,7 @@ func NewServer(endpoint string, otlpHTTPPort int, store *store.Store, logger *za
 	for _, option := range options {
 		option(&s)
 	}
+	s.jsonrpcHandler.SetRedactorProvider(s.redactor)
 	if err := s.initHandler(); err != nil {
 		return nil, fmt.Errorf("could not initialize desktop exporter server: %w", err)
 	}

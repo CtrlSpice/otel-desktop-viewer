@@ -430,3 +430,181 @@ func TestOverlappingAndChainedValuePatternsResolveAgainstOriginalInput(t *testin
 		})
 	}
 }
+
+func TestHardenedKeyAndValueRedactionRules(t *testing.T) {
+	r, err := Default()
+	require.NoError(t, err)
+
+	blockedKeys := []string{
+		"secret_key",
+		"aws_secret_key",
+		"signing_key",
+		"encryption_key",
+		"bearer_token",
+		"awsSecretKey",
+		"jwtSigningKey",
+		"dataEncryptionKey",
+	}
+	for _, k := range blockedKeys {
+		assert.True(t, r.IsBlockedKey(k), "expected key %q to be blocked", k)
+	}
+
+	benignKeys := []string{
+		"public_key",
+		"cache_key",
+		"primary_key",
+		"session_key",
+		"publicKey",
+		"cacheKey",
+		"inputTokens",
+		"maxTokens",
+		"notapikey",
+	}
+	for _, k := range benignKeys {
+		assert.False(t, r.IsBlockedKey(k), "expected key %q to stay unblocked", k)
+	}
+
+	pgpPrivate := "-----BEGIN PGP PRIVATE KEY BLOCK-----\nVersion: GnuPG\n\nabc123secret\n-----END PGP PRIVATE KEY BLOCK-----"
+	assert.Equal(t, Mask, r.String(pgpPrivate))
+
+	pgpPublic := "-----BEGIN PGP PUBLIC KEY BLOCK-----\nVersion: GnuPG\n\nabc123public\n-----END PGP PUBLIC KEY BLOCK-----"
+	assert.Equal(t, pgpPublic, r.String(pgpPublic))
+
+	cases := []struct {
+		name  string
+		input string
+		want  string
+	}{
+		{
+			name:  "Authorization Token header preserves trailing header",
+			input: "Authorization: Token tok_secret_123, X-Other: ok",
+			want:  "****, X-Other: ok",
+		},
+		{
+			name:  "Authorization ApiKey header preserves next line",
+			input: "Authorization: ApiKey key_secret_123\nHost: example.com",
+			want:  "****\nHost: example.com",
+		},
+		{
+			name:  "Authorization Api-Key header",
+			input: "Authorization: Api-Key key_secret_456, X-Other: ok",
+			want:  "****, X-Other: ok",
+		},
+		{
+			name:  "Authorization Bot header",
+			input: "Authorization: Bot bot_secret_789\nHost: example.com",
+			want:  "****\nHost: example.com",
+		},
+		{
+			name:  "Proxy-Authorization OAuth header",
+			input: "Proxy-Authorization: OAuth oauth_secret_abc, X-Other: ok",
+			want:  "****, X-Other: ok",
+		},
+		{
+			name:  "compact JWT",
+			input: "eyJhbGciOiJub25lIn0.eyJzdWIiOiIxMjM0In0.sig1234567890",
+			want:  Mask,
+		},
+		{
+			name:  "OpenAI sk-None key",
+			input: "sk-None-" + strings.Repeat("aB1_", 6),
+			want:  Mask,
+		},
+		{
+			name:  "OpenAI 20+ char sk-proj key",
+			input: "sk-proj-" + strings.Repeat("xY2_", 6),
+			want:  Mask,
+		},
+		{
+			name:  "Anthropic api04 key",
+			input: "sk-ant-api04-" + strings.Repeat("kM9_", 6),
+			want:  Mask,
+		},
+		{
+			name:  "Anthropic oat01 key",
+			input: "sk-ant-oat01-" + strings.Repeat("kM9_", 6),
+			want:  Mask,
+		},
+		{
+			name:  "Anthropic ort01 key",
+			input: "sk-ant-ort01-" + strings.Repeat("kM9_", 6),
+			want:  Mask,
+		},
+		{
+			name:  "OpenRouter v2 key",
+			input: "sk-or-v2-" + strings.Repeat("Ab12Cd34", 4),
+			want:  Mask,
+		},
+		{
+			name:  "JSON-escaped scalar assignment",
+			input: `{\"api_key\":\"opaque_secret\",\"ok\":1}`,
+			want:  `{\****,\"ok\":1}`,
+		},
+		{
+			name:  "JSON-escaped scalar assignment with space",
+			input: `{\"api_key\": \"opaque_secret\"}`,
+			want:  `{\****}`,
+		},
+		{
+			name:  "JSON-escaped scalar assignment with escaped quote",
+			input: `{\"api_key\":\"a\\\"b\",\"ok\":1}`,
+			want:  `{\****,\"ok\":1}`,
+		},
+		{
+			name:  "JSON-escaped scalar assignment with escaped backslash",
+			input: `{\"api_key\":\"a\\\\\",\"ok\":1}`,
+			want:  `{\****,\"ok\":1}`,
+		},
+		{
+			name:  "JSON-escaped scalar assignment with newline escape",
+			input: `{\"api_key\":\"a\\nb\",\"ok\":1}`,
+			want:  `{\****,\"ok\":1}`,
+		},
+		{
+			name:  "JSON-escaped container assignment",
+			input: `{\"api_key\":{\"nested\":\"secret\"}}`,
+			want:  Mask,
+		},
+		{
+			name:  "JSON-escaped benign fields stay intact",
+			input: `{\"auto_refresh\":false,\"user_access\":[\"read\"]}`,
+			want:  `{\"auto_refresh\":false,\"user_access\":[\"read\"]}`,
+		},
+		{
+			name:  "camelCase JSON scalar assignment",
+			input: `{"openaiApiKey":"opaque_value","inputTokens":512}`,
+			want:  `{"****,"inputTokens":512}`,
+		},
+		{
+			name:  "camelCase query scalar assignment",
+			input: `dbPassword=hunter2&ok=1`,
+			want:  `****&ok=1`,
+		},
+		{
+			name:  "camelCase JSON-escaped scalar assignment",
+			input: `{\"openaiApiKey\":\"opaque_value\",\"ok\":1}`,
+			want:  `{\"****,\"ok\":1}`,
+		},
+		{
+			name:  "camelCase JSON-escaped container assignment",
+			input: `{\"openaiApiKey\":{\"nested\":\"secret\"}}`,
+			want:  Mask,
+		},
+		{
+			name:  "camelCase case-sensitive benign fields stay intact",
+			input: `{"notapikey":"ok","monkey":"ok","maxTokens":10,"tokenizer":"cl100k"}`,
+			want:  `{"notapikey":"ok","monkey":"ok","maxTokens":10,"tokenizer":"cl100k"}`,
+		},
+		{
+			name:  "container assignment with signing_key",
+			input: `{"signing_key":["k1"]}`,
+			want:  Mask,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			assert.Equal(t, tc.want, r.String(tc.input))
+		})
+	}
+}

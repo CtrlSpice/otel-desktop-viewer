@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"io"
 	"mime/multipart"
 	"net/http"
@@ -14,9 +15,13 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 
+	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/evals"
+	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/ingest"
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/storetest"
+	"github.com/CtrlSpice/otel-desktop-viewer/internal/redaction"
 	"github.com/klauspost/compress/zstd"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -291,3 +296,142 @@ func TestEvalsImportMultipartModeFileWithSubdirectoryPath(t *testing.T) {
 	}))
 	assert.Equal(t, 1, expCount)
 }
+
+func TestEvalsImportErrorRedaction(t *testing.T) {
+	t.Parallel()
+	st, _ := storetest.New(t)
+	customRedactor, err := redaction.WithCustomRules(nil, []string{`\bacme_secret_[0-9]+\b`})
+	require.NoError(t, err)
+
+	srv, err := NewServer(
+		"localhost:0",
+		0,
+		st,
+		zap.NewNop(),
+		nil,
+		WithRedactorProvider(func() *redaction.Redactor { return customRedactor }),
+	)
+	require.NoError(t, err)
+
+	postMultipart := func(write func(mw *multipart.Writer)) *httptest.ResponseRecorder {
+		var body bytes.Buffer
+		mw := multipart.NewWriter(&body)
+		write(mw)
+		require.NoError(t, mw.Close())
+
+		req := httptest.NewRequest(http.MethodPost, "/api/evals/import", bytes.NewReader(body.Bytes()))
+		req.Host = "localhost:8000"
+		req.Header.Set("Content-Type", mw.FormDataContentType())
+		w := httptest.NewRecorder()
+		srv.server.Handler.ServeHTTP(w, req)
+		return w
+	}
+
+	// Secret in unsupported mode field is redacted in HTTP 400 body.
+	openAIKey := "sk-proj-" + strings.Repeat("aB1_", 8)
+	modeResp := postMultipart(func(mw *multipart.Writer) {
+		require.NoError(t, mw.WriteField("mode", openAIKey))
+		fw, cErr := mw.CreateFormFile("file", "result.json")
+		require.NoError(t, cErr)
+		_, _ = fw.Write([]byte(`{"input":"q","output":"a"}`))
+	})
+	require.Equal(t, http.StatusBadRequest, modeResp.Code)
+	assert.NotContains(t, modeResp.Body.String(), openAIKey)
+	assert.Contains(t, modeResp.Body.String(), redaction.Mask)
+
+	// Custom redactor masks secret in unsupported multipart formName.
+	fieldResp := postMultipart(func(mw *multipart.Writer) {
+		require.NoError(t, mw.WriteField("acme_secret_42", "val"))
+		fw, cErr := mw.CreateFormFile("file", "result.json")
+		require.NoError(t, cErr)
+		_, _ = fw.Write([]byte(`{"input":"q","output":"a"}`))
+	})
+	require.Equal(t, http.StatusBadRequest, fieldResp.Code)
+	assert.NotContains(t, fieldResp.Body.String(), "acme_secret_42")
+	assert.Contains(t, fieldResp.Body.String(), redaction.Mask)
+
+	// Multiline PEM secret in cleanEvalImportError is masked before newline truncation.
+	pemErr := errors.New("bad input -----BEGIN PRIVATE KEY-----\nsecret-line\n-----END PRIVATE KEY-----\nsecond line")
+	cleaned := cleanEvalImportError(pemErr, "", customRedactor)
+	assert.Equal(t, "bad input ****", cleaned)
+	assert.NotContains(t, cleaned, "BEGIN PRIVATE KEY")
+	assert.NotContains(t, cleaned, "secret-line")
+}
+
+func TestServerRPCEvalAnnotationsRedactorHotSwap(t *testing.T) {
+	t.Parallel()
+	st, ctx := storetest.New(t)
+
+	baseRedactor, err := redaction.Default()
+	require.NoError(t, err)
+	customRedactor, err := redaction.WithCustomRules(nil, []string{`\bhot_secret_[0-9]+\b`})
+	require.NoError(t, err)
+
+	var active atomic.Pointer[redaction.Redactor]
+	active.Store(baseRedactor)
+
+	srv, err := NewServer(
+		"localhost:0",
+		0,
+		st,
+		zap.NewNop(),
+		nil,
+		WithRedactorProvider(func() *redaction.Redactor { return active.Load() }),
+	)
+	require.NoError(t, err)
+
+	out, err := evals.IngestExperiment(ctx, st, evals.ExperimentBatch{
+		Evaluation:        "harbor/rpc-swap",
+		Name:              "run-swap",
+		Source:            "harbor",
+		ObservedTimestamp: 1_700_000_000_000_000_000,
+		Results: []evals.ResultInput{
+			{
+				Case:   evals.CaseInput{Input: evals.StringValue("prompt")},
+				Status: ptr("passed"),
+			},
+		},
+	}, nil)
+	require.NoError(t, err)
+	runID := ingest.FormatUUID(out.ExperimentID)
+
+	callRPC := func(method string, params []any) map[string]any {
+		payload, mErr := json.Marshal(map[string]any{
+			"jsonrpc": "2.0",
+			"id":      1,
+			"method":  method,
+			"params":  params,
+		})
+		require.NoError(t, mErr)
+		req := httptest.NewRequest(http.MethodPost, "/rpc", bytes.NewReader(payload))
+		req.Host = "localhost:8000"
+		req.Header.Set("Content-Type", "application/json")
+		w := httptest.NewRecorder()
+		srv.server.Handler.ServeHTTP(w, req)
+		require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+
+		var resp struct {
+			Result map[string]any `json:"result"`
+			Error  any            `json:"error"`
+		}
+		require.NoError(t, json.Unmarshal(w.Body.Bytes(), &resp))
+		require.Nil(t, resp.Error, "unexpected RPC error: %v", resp.Error)
+		return resp.Result
+	}
+
+	// Before swap, custom pattern is not masked.
+	beforeTag := callRPC("addEvalTag", []any{evals.AnnotationScopeExperiment, "", runID, "hot_secret_1"})
+	assert.Equal(t, "hot_secret_1", beforeTag["tag"])
+	beforeNote := callRPC("setEvalNote", []any{evals.AnnotationScopeExperiment, "", runID, "note hot_secret_1"})
+	assert.Equal(t, "note hot_secret_1", beforeNote["note"])
+
+	// Swap active redactor so subsequent RPC calls immediately mask custom pattern.
+	active.Store(customRedactor)
+
+	afterTag := callRPC("addEvalTag", []any{evals.AnnotationScopeExperiment, "", runID, "hot_secret_2"})
+	assert.Equal(t, redaction.Mask, afterTag["tag"])
+	afterNote := callRPC("setEvalNote", []any{evals.AnnotationScopeExperiment, "", runID, "note hot_secret_2"})
+	assert.Equal(t, "note ****", afterNote["note"])
+}
+
+func ptr[T any](v T) *T { return &v }

@@ -16,6 +16,7 @@ import (
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/evals"
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/ingest"
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/spans"
+	"github.com/CtrlSpice/otel-desktop-viewer/internal/redaction"
 	"github.com/apache/arrow-go/v18/arrow"
 	"github.com/apache/arrow-go/v18/arrow/array"
 	"github.com/stretchr/testify/assert"
@@ -554,6 +555,112 @@ func TestEvalAnnotationsSurviveRetentionPruning(t *testing.T) {
 		require.Equal(t, 2, tagCount)
 		require.NoError(t, db.QueryRow(`select count(*) from eval_notes`).Scan(&noteCount))
 		require.Equal(t, 1, noteCount)
+		return nil
+	}))
+}
+
+func TestEvalAnnotationRedaction(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	st, err := store.NewStore(ctx, "", zap.NewNop())
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, st.Close()) })
+
+	out, err := evals.IngestExperiment(ctx, st, evals.ExperimentBatch{
+		Evaluation:        "harbor/redact-bench",
+		Name:              "run-redact",
+		Source:            "harbor",
+		SourceEvalID:      ptr("eval-redact-1"),
+		ObservedTimestamp: 1_700_000_000_000_000_000,
+		Results: []evals.ResultInput{
+			{
+				Case: evals.CaseInput{
+					SourceCaseID: ptr("case-redact"),
+					Name:         ptr("Case Redact"),
+					Input:        evals.StringValue("prompt"),
+				},
+				Status: ptr("failed"),
+			},
+		},
+	}, nil)
+	require.NoError(t, err)
+	runID := ingest.FormatUUID(out.ExperimentID)
+
+	customRedactor, err := redaction.WithCustomRules(nil, []string{`\bcorp_secret_[0-9]+\b`})
+	require.NoError(t, err)
+
+	require.NoError(t, st.WithDBWrite(func(db *sql.DB) error {
+		// Default redactor masks overlong OpenAI keys into "****" before 48-rune check.
+		longKey := "sk-proj-" + strings.Repeat("aB1_", 20)
+		resLong, err := evals.AddTag(ctx, db, evals.AnnotationScopeCase, "harbor/redact-bench", "case-redact", longKey)
+		require.NoError(t, err)
+		assert.Equal(t, redaction.Mask, resLong.Tag)
+		assert.Equal(t, []string{redaction.Mask}, resLong.Tags)
+
+		// Case-sensitive Basic and Bearer credentials are masked before lowercasing.
+		resBasic, err := evals.AddTag(ctx, db, evals.AnnotationScopeCase, "harbor/redact-bench", "case-redact", "Basic dXNlcjpwYXNz")
+		require.NoError(t, err)
+		assert.Equal(t, redaction.Mask, resBasic.Tag)
+
+		resBearer, err := evals.AddTag(ctx, db, evals.AnnotationScopeCase, "harbor/redact-bench", "case-redact", "Bearer SecretTok123")
+		require.NoError(t, err)
+		assert.Equal(t, redaction.Mask, resBearer.Tag)
+
+		// Custom redactor masks custom secret patterns in tags.
+		resCustom, err := evals.AddTagWithRedactor(ctx, db, evals.AnnotationScopeCase, "harbor/redact-bench", "case-redact", "prefix corp_secret_42", customRedactor)
+		require.NoError(t, err)
+		assert.Equal(t, "prefix ****", resCustom.Tag)
+		assert.Equal(t, []string{redaction.Mask, "prefix ****"}, resCustom.Tags)
+
+		// Control characters and multiline PEM keys are rejected before redaction without storing.
+		pemTag := "-----BEGIN PRIVATE KEY-----\nabc123\n-----END PRIVATE KEY-----"
+		_, pemErr := evals.AddTag(ctx, db, evals.AnnotationScopeExperiment, "", runID, pemTag)
+		require.ErrorIs(t, pemErr, evals.ErrInvalidEvalTag)
+		_, ctrlErr := evals.AddTag(ctx, db, evals.AnnotationScopeExperiment, "", runID, "api_key=abc\tdef")
+		require.ErrorIs(t, ctrlErr, evals.ErrInvalidEvalTag)
+		var expTagCount int
+		require.NoError(t, db.QueryRow(`select count(*) from eval_tags where scope_kind = 'experiment' and scope_key = $1`, runID).Scan(&expTagCount))
+		assert.Equal(t, 0, expTagCount)
+
+		// RemoveTagWithRedactor deletes "****" when passed "****".
+		remMask, err := evals.RemoveTagWithRedactor(ctx, db, evals.AnnotationScopeCase, "harbor/redact-bench", "case-redact", redaction.Mask, nil)
+		require.NoError(t, err)
+		assert.Equal(t, []string{"prefix ****"}, remMask.Tags)
+
+		// Re-add "****" and remove it by passing "api_key=secret".
+		_, err = evals.AddTag(ctx, db, evals.AnnotationScopeCase, "harbor/redact-bench", "case-redact", "api_key=secret")
+		require.NoError(t, err)
+		remByRaw, err := evals.RemoveTagWithRedactor(ctx, db, evals.AnnotationScopeCase, "harbor/redact-bench", "case-redact", "api_key=secret", nil)
+		require.NoError(t, err)
+		assert.Equal(t, []string{"prefix ****"}, remByRaw.Tags)
+
+		// Legacy pre-existing unredacted tag is removed without touching a separate "****" tag on the same target.
+		_, err = evals.AddTag(ctx, db, evals.AnnotationScopeExperiment, "", runID, redaction.Mask)
+		require.NoError(t, err)
+		_, err = db.Exec(`
+			insert into eval_tags (scope_kind, evaluation, scope_key, tag, created_at)
+			values ('experiment', '', $1, 'api_key=legacy', 1)`, runID)
+		require.NoError(t, err)
+
+		remLegacy, err := evals.RemoveTagWithRedactor(ctx, db, evals.AnnotationScopeExperiment, "", runID, "api_key=legacy", nil)
+		require.NoError(t, err)
+		assert.Equal(t, []string{redaction.Mask}, remLegacy.Tags)
+
+		// SetNote and SetNoteWithRedactor mask default and custom secrets, preserve multiline notes, and clear on whitespace.
+		noteDefault, err := evals.SetNote(ctx, db, evals.AnnotationScopeCase, "harbor/redact-bench", "case-redact", "header Authorization: Bearer tok123")
+		require.NoError(t, err)
+		assert.Equal(t, "header****", noteDefault.Note)
+
+		noteCustom, err := evals.SetNoteWithRedactor(ctx, db, evals.AnnotationScopeCase, "harbor/redact-bench", "case-redact", "line 1 corp_secret_99\nline 2 ok", customRedactor)
+		require.NoError(t, err)
+		assert.Equal(t, "line 1 ****\nline 2 ok", noteCustom.Note)
+
+		noteCleared, err := evals.SetNoteWithRedactor(ctx, db, evals.AnnotationScopeCase, "harbor/redact-bench", "case-redact", "   \n  ", customRedactor)
+		require.NoError(t, err)
+		assert.Equal(t, "", noteCleared.Note)
+		var noteCount int
+		require.NoError(t, db.QueryRow(`select count(*) from eval_notes`).Scan(&noteCount))
+		assert.Equal(t, 0, noteCount)
 		return nil
 	}))
 }
