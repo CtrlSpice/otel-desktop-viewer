@@ -247,6 +247,8 @@ func TestEvalsImportHandlerSpoolFailureReturnsGeneric500(t *testing.T) {
 	notADir := filepath.Join(t.TempDir(), "not-a-directory")
 	require.NoError(t, os.WriteFile(notADir, []byte("x"), 0o600))
 	t.Setenv("TMPDIR", notADir)
+	t.Setenv("TMP", notADir)
+	t.Setenv("TEMP", notADir)
 
 	req := httptest.NewRequest(http.MethodPost, "/api/evals/import?name=eval.json", strings.NewReader(`{}`))
 	req.Host = "localhost:8000"

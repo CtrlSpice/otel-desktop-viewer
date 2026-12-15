@@ -12,6 +12,9 @@ desktopexporter/internal/server/static/** linguist-generated=true -text
 # form everywhere.
 *.sql text eol=lf
 
+# Embedded agent skill guide is part of the binary and /llms.txt ETag.
+skills/**/*.md text eol=lf
+
 # Keep replayable OTLP fixtures byte-identical across platform checkouts.
 testdata/otlp/**/*.json text eol=lf
 
