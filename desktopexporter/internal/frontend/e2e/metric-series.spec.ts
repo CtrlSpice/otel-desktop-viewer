@@ -209,9 +209,6 @@ for (const metricType of ['Gauge', 'Sum'] as const) {
     }
     async function mockLinkedMetric(target: Page) {
       const chartRequests: string[][] = []
-      await target.route('**/api/features', route =>
-        route.fulfill({ json: { evals: { enabled: false } } })
-      )
       await routeTelemetry(target, async route => {
         const { id, method, params } = route.request().postDataJSON()
         function resultForRequest() {

@@ -847,7 +847,6 @@ test('selected-span Copy and Download preserve schema URLs and exact numeric tex
       headers: { 'Content-Length': String(Buffer.byteLength(source)) },
     })
   })
-  await page.route('**/api/features', route => route.fulfill({ json: {} }))
   await routeTelemetry(page, route => {
     const { id, method } = route.request().postDataJSON()
     const result =

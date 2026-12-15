@@ -1,11 +1,11 @@
-📥 Import OTLP JSON or JSONL files into a running viewer, validating before sending and splitting requests at 20 MiB. Later files continue after a failure.
+📥 Import OTLP JSON/JSONL files (split at 20 MiB) or Evals inputs into a running viewer. Supported Evals inputs: bare-row or envelope JSON/JSONL, Parquet, Promptfoo SQLite/JSON/JSONL, Inspect .eval/SQLite/JSON, and Harbor directories or trial/trajectory JSON. Later paths continue after a failure.
 
 USAGE
-  otel-desktop-viewer import <file> [file...] [flags]
+  otel-desktop-viewer import <path> [path...] [flags]
 
 EXAMPLES
   otel-desktop-viewer import checkout-017.json --endpoint http://localhost:8000
-  otel-desktop-viewer import traces.json logs.json metrics.jsonl
+  otel-desktop-viewer import ./harbor-job ./inspect-run.eval
 
 FLAGS
       --endpoint string   Viewer HTTP URL (default "http://localhost:8000")

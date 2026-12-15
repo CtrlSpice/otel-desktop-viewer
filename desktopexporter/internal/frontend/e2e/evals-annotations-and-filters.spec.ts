@@ -24,11 +24,7 @@ type StoredTagRecord = {
 test('supports keyboard local tagging, note saving, unified live filters, and passes axe accessibility checks', async ({
   page,
 }) => {
-  test.skip(process.env.EVALS !== '1', 'Requires EVALS=1 build')
   await page.emulateMedia({ colorScheme: 'dark' })
-  await page.route('**/api/features', route =>
-    route.fulfill({ json: { evals: { enabled: true } } })
-  )
 
   const baseRunID = '0195b000-0000-7000-8000-000000000001'
   const candRunID = '0195b000-0000-7000-8000-000000000002'

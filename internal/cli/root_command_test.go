@@ -57,30 +57,7 @@ func TestCommandHelpSnapshotsGolden(t *testing.T) {
 			}
 			out, _, err := execCLI(t, opts, tc.args...)
 			require.NoError(t, err)
-			if tc.name == "root" && cliEvalsBuilt {
-				assert.Contains(t, out, "evals")
-				assert.Contains(t, out, "eval ")
-				assert.Contains(t, out, "stats")
-				assert.Contains(t, out, "COMMANDS")
-				assert.Contains(t, out, "trace       🧵 Inspect one trace overview")
-				assert.Contains(t, out, "metric      📈 Inspect one Metric, its series datapoints, or computed views")
-				assert.Contains(t, out, "import      📥 Import OTLP JSON or Evals inputs into a running viewer")
-			} else if tc.name == "query" && cliEvalsBuilt {
-				assert.Contains(t, out, "eval_experiments")
-				assert.Contains(t, out, "eval_cases")
-				assert.Contains(t, out, "eval_results")
-				assert.Contains(t, out, "eval_grades")
-				assert.Contains(t, out, "eval_steps")
-				assert.Contains(t, out, "describe eval_cases")
-			} else if tc.name == "import" && cliEvalsBuilt {
-				assert.Contains(t, out, "import <path> [path...]")
-				assert.Contains(t, out, "Parquet")
-				assert.Contains(t, out, "Promptfoo")
-				assert.Contains(t, out, "Inspect")
-				assert.Contains(t, out, "Harbor")
-			} else {
-				assertGolden(t, "help_"+tc.name, out)
-			}
+			assertGolden(t, "help_"+tc.name, out)
 			assert.False(t, started)
 		})
 	}
@@ -102,30 +79,17 @@ func TestSkillsCommandPrintsBundledGuide(t *testing.T) {
 
 	out, _, err := execCLI(t, cliOptions{client: offlineHTTPClient(t), mergeErr: true}, "skills")
 	require.NoError(t, err)
-	if cliEvalsBuilt {
-		assert.True(t, strings.HasPrefix(out, string(expected)))
-		assert.Contains(t, out, "otel-desktop-viewer evals\n")
-		for _, view := range []string{"eval_experiments", "eval_cases", "eval_results", "eval_grades", "eval_steps"} {
-			assert.Contains(t, out, view)
-		}
-		assert.Equal(t, skills.Guide(), out)
-		return
-	}
 	assert.Equal(t, string(expected), out)
-	assert.NotContains(t, out, "evals")
+	assert.Equal(t, skills.Guide(), out)
+	assert.Contains(t, out, "otel-desktop-viewer evals\n")
 	for _, view := range []string{"eval_experiments", "eval_cases", "eval_results", "eval_grades", "eval_steps"} {
-		assert.NotContains(t, out, view)
+		assert.Contains(t, out, view)
 	}
 }
 
 func TestHiddenHelpCommandRemainsCallable(t *testing.T) {
 	out, _, err := execCLI(t, cliOptions{client: offlineHTTPClient(t), mergeErr: true}, "help", "query")
 	require.NoError(t, err)
-	if cliEvalsBuilt {
-		assert.Contains(t, out, "eval_experiments")
-		assert.Contains(t, out, "describe eval_cases")
-		return
-	}
 	assertGolden(t, "help_query", out)
 }
 
@@ -424,10 +388,7 @@ func TestRootExposesOnlyViewerCommandsAndFlags(t *testing.T) {
 			names = append(names, child.Name())
 		}
 	}
-	wantNames := []string{"attributes", "export", "import", "log", "logs", "metric", "metrics", "query", "services", "settings", "skills", "span", "stats", "trace", "traces"}
-	if cliEvalsBuilt {
-		wantNames = []string{"attributes", "eval", "evals", "export", "import", "log", "logs", "metric", "metrics", "query", "services", "settings", "skills", "span", "stats", "trace", "traces"}
-	}
+	wantNames := []string{"attributes", "eval", "evals", "export", "import", "log", "logs", "metric", "metrics", "query", "services", "settings", "skills", "span", "stats", "trace", "traces"}
 	assert.Equal(t, wantNames, names)
 	for _, forbidden := range []string{"config", "set", "feature-gates"} {
 		assert.Nil(t, cmd.Flags().Lookup(forbidden))
@@ -584,9 +545,8 @@ func TestSubcommandDefaultEndpointFromSavedSettings(t *testing.T) {
 		{"import", importFile},
 		{"settings"},
 		{"stats"},
-	}
-	if cliEvalsBuilt {
-		subcommands = append(subcommands, []string{"evals"}, []string{"eval", "018f0000-0000-7000-8000-000000000001"})
+		{"evals"},
+		{"eval", "018f0000-0000-7000-8000-000000000001"},
 	}
 
 	t.Run("saved host and browserPort apply when --endpoint is omitted", func(t *testing.T) {

@@ -1,4 +1,4 @@
-//go:build evals && !windows
+//go:build !windows
 
 package evals
 

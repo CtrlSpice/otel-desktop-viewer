@@ -11,7 +11,6 @@ import (
 	"database/sql"
 	"database/sql/driver"
 
-	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/features"
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store"
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/ingest"
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/logs"
@@ -432,7 +431,7 @@ func TestGetStats_CarriesRejections(t *testing.T) {
 	assert.NotEmpty(t, r.LastSeen)
 }
 
-func TestGetStats_EvalsRejectionsRespectBuildFlag(t *testing.T) {
+func TestGetStats_EvalsAndRejectionsIncluded(t *testing.T) {
 	t.Parallel()
 	s, ctx := storetest.New(t)
 
@@ -459,13 +458,8 @@ func TestGetStats_EvalsRejectionsRespectBuildFlag(t *testing.T) {
 	for _, r := range got.Rejections {
 		signals = append(signals, r.Signal)
 	}
-	if features.EvalsBuilt {
-		assert.ElementsMatch(t, []string{"traces", "evals"}, signals)
-		assert.Contains(t, top, "evals")
-	} else {
-		assert.Equal(t, []string{"traces"}, signals)
-		assert.NotContains(t, top, "evals")
-	}
+	assert.ElementsMatch(t, []string{"traces", "evals"}, signals)
+	assert.Contains(t, top, "evals")
 }
 
 func TestGetStats_LogLastReceivedUsesNewerObservedOnlyLogs(t *testing.T) {

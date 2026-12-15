@@ -4,13 +4,11 @@ import {
   copyFileSync,
   existsSync,
   mkdirSync,
-  readFileSync,
   rmSync,
   writeFileSync,
 } from 'node:fs'
 import path from 'node:path'
 import type { Configuration } from 'electron-builder'
-import { isPublicBuildFeaturesJson } from '../src/runtime-policy.ts'
 
 const desktopDir = path.resolve(import.meta.dirname, '..')
 const repoRoot = path.resolve(desktopDir, '..')
@@ -36,12 +34,6 @@ export type BuilderConfigOptions = {
   testFuses: boolean
 }
 
-const FORBIDDEN_DEPENDENCY_RE =
-  /\/internal\/(?:evaldecode|store\/evals|server\/evals)(?:\/|$)|^(?:github\.com\/open-feature\/|modernc\.org\/)/m
-
-const FORBIDDEN_BUILD_INFO_RE =
-  /build\t-tags=.*evals|^\s*dep\t(?:github\.com\/open-feature\/|modernc\.org\/)/m
-
 export function resolveVersion(env: VersionEnv): string {
   const fromEnv =
     env.OTEL_DESKTOP_VERSION?.trim() || env.GITHUB_REF_NAME?.trim() || ''
@@ -50,16 +42,6 @@ export function resolveVersion(env: VersionEnv): string {
     return stripped
   }
   return '0.0.0'
-}
-
-export function findForbiddenGoDependencies(depsOutput: string): string | null {
-  const match = depsOutput.match(FORBIDDEN_DEPENDENCY_RE)
-  return match ? match[0] : null
-}
-
-export function findForbiddenBuildInfo(versionOutput: string): string | null {
-  const match = versionOutput.match(FORBIDDEN_BUILD_INFO_RE)
-  return match ? match[0] : null
 }
 
 export function buildElectronBuilderConfig(
@@ -132,7 +114,7 @@ export function buildElectronBuilderConfig(
       executableName: 'otel-desktop-viewer-app',
       category: 'Development',
       synopsis:
-        'Friendly OpenTelemetry desktop app for traces, metrics, and logs',
+        'Friendly OpenTelemetry desktop app for traces, metrics, logs, and evals',
       icon: 'build/icons',
       artifactName: 'OTel-Desktop-Viewer-${version}-linux-${arch}.${ext}',
       target: [{ target: 'AppImage', arch: [linuxArch] }],
@@ -140,52 +122,7 @@ export function buildElectronBuilderConfig(
   }
 }
 
-function verifyStaticBuildFeatures(): void {
-  const manifestPath = path.join(
-    repoRoot,
-    'desktopexporter',
-    'internal',
-    'server',
-    'static',
-    'build-features.json'
-  )
-  const raw = readFileSync(manifestPath, 'utf8')
-  if (!isPublicBuildFeaturesJson(raw)) {
-    throw new Error(
-      `Public desktop build requires ${manifestPath} to declare {"evals":false}.`
-    )
-  }
-}
-
-function verifyPublicGoDependencies(): void {
-  const depsOutput = execFileSync('go', ['list', '-tags=', '-deps', '.'], {
-    cwd: repoRoot,
-    env: { ...process.env, EVALS: '0' },
-    encoding: 'utf8',
-  })
-  const hit = findForbiddenGoDependencies(depsOutput)
-  if (hit) {
-    throw new Error(
-      `Public desktop build cannot include Evals or OpenFeature Go packages (matched ${hit}).`
-    )
-  }
-}
-
-function verifyStagedBinaryPublic(binaryPath: string): void {
-  const versionOutput = execFileSync('go', ['version', '-m', binaryPath], {
-    cwd: repoRoot,
-    encoding: 'utf8',
-  })
-  const hit = findForbiddenBuildInfo(versionOutput)
-  if (hit) {
-    throw new Error(
-      `Staged collector binary includes Evals or OpenFeature metadata (${hit}).`
-    )
-  }
-}
-
 function stageCollectorBinary(version: string): void {
-  verifyStaticBuildFeatures()
   rmSync(stageDir, { recursive: true, force: true })
   mkdirSync(stageDir, { recursive: true })
 
@@ -199,12 +136,10 @@ function stageCollectorBinary(version: string): void {
     }
     copyFileSync(resolvedPrebuilt, stagedBinary)
   } else {
-    verifyPublicGoDependencies()
     execFileSync(
       'go',
       [
         'build',
-        '-tags=',
         '-trimpath',
         '-ldflags',
         `-s -w -X main.version=${version}`,
@@ -214,13 +149,11 @@ function stageCollectorBinary(version: string): void {
       ],
       {
         cwd: repoRoot,
-        env: { ...process.env, EVALS: '0', CGO_ENABLED: '1' },
+        env: { ...process.env, CGO_ENABLED: '1' },
         stdio: 'inherit',
       }
     )
   }
-
-  verifyStagedBinaryPublic(stagedBinary)
 
   if (process.platform !== 'win32') {
     chmodSync(stagedBinary, 0o755)

@@ -1,47 +1,62 @@
 # Telemetry files
 
-The viewer imports OTLP JSON and JSONL and downloads stored telemetry as OTLP
-JSON. Downloads reconstruct retained records; they do not recover the original
-request bytes. Imported data passes through [Secret redaction](secret-redaction.md).
+The viewer imports OTLP JSON and JSONL alongside evaluation runs, and downloads
+stored telemetry as OTLP JSON. Downloads reconstruct retained records. They do not
+recover the original request bytes. Imported data passes through
+[Secret redaction](secret-redaction.md).
 
 ## Import telemetry
 
-Choose OTLP JSON or JSONL files on Home, or drop them anywhere in the viewer.
-You can add more files while an import runs; the viewer processes them in order.
+Choose files on Home, or drop files or Harbor folders anywhere in the viewer.
+You can add more inputs while an import runs. The viewer processes them in
+order.
+
+Supported formats:
+
+- **OTLP telemetry:** OTLP JSON and JSONL files.
+- **Evaluation runs:** tabular JSON and JSONL, Parquet, Promptfoo SQLite/JSON/JSONL,
+  Inspect `.eval`/SQLite/JSON, and Harbor directories or trial and trajectory JSON
+  (including verified `verifier/reward-details.json` explanations).
+
+OTLP files go to the OTLP HTTP receiver, while evaluation files and Harbor
+folders upload to `POST /api/evals/import` and open **Evals** when complete.
 
 Check **Ingestion issues** on Home for errors. Invalid JSON prevents the whole
 file from being imported. Other errors can leave a file partly imported.
 
-Data can take a moment to appear. Refresh Traces, Metrics or Logs after importing.
+Data can take a moment to appear. Refresh Traces, Metrics, Logs or Evals after
+importing.
 
-Your browser must be able to reach the viewer's OTLP HTTP port (`4318` by default,
-set with `--http`). If you use a reverse proxy, forwarding the web UI alone is
-not enough.
+For OTLP files, your browser must be able to reach the viewer's OTLP HTTP port
+(`4318` by default, set with `--http`). If you use a reverse proxy, forwarding
+the web UI alone is not enough.
 
 ### CLI file import
 
-Use an existing viewer; `--endpoint` selects its HTTP endpoint, not the OTLP port:
+Use an existing viewer. `--endpoint` selects its HTTP endpoint, not the OTLP port:
 
 ```sh
 otel-desktop-viewer import checkout-017.json --endpoint http://localhost:8000
 otel-desktop-viewer import trace.json logs.json metrics.jsonl
+otel-desktop-viewer import ./harbor-job ./inspect-run.eval
 ```
 
 | Command | Behaviour |
 | --- | --- |
-| `import <file> [file...]` | Sends regular JSON or JSONL files sequentially; later files continue after an individual failure |
-| `--endpoint <url>` | Discovers `otlpHttpPort` through `GET /api/import-config`, then uses the viewer hostname and receiver HTTP port |
+| `import <path> [path...]` | Sends OTLP files or evaluation inputs sequentially. Later paths continue after an individual failure |
+| `--endpoint <url>` | Targets the viewer HTTP API and discovers `otlpHttpPort` through `GET /api/import-config` for OTLP files |
 | `import --help` | Shows usage, examples and aligned flag sections without contacting a viewer |
 
-The command follows the browser's wrapper classification, complete-file syntax
-validation and 20 MiB batching rules. Requests read byte ranges from the file
-without re-encoding telemetry values. Metadata is copied when a resource, scope
-or Metric is split. Source files are not modified. The receiver validates OTel
-record fields.
+For OTLP files, the command follows the browser's wrapper classification,
+complete-file syntax validation and 20 MiB batching rules. Evaluation files and
+Harbor directories upload to `POST /api/evals/import`. Requests read byte ranges
+from OTLP files without re-encoding telemetry values. Metadata is copied when a
+resource, scope or Metric is split. Source files are not modified. The receiver
+validates OTel record fields.
 
-The result table reports each file, requests accepted without issues, and any
+The result table reports each path, requests accepted without issues, and any
 file or receiver issues. Profiles are reported as coming soon. Any issue makes
-the command exit nonzero; other supported groups and later files continue. The
+the command exit nonzero. Other supported groups and later paths continue. The
 command does not retry, start a viewer, or confirm completed database ingestion.
 Some telemetry may already be stored after a failure, so replay can duplicate it.
 
@@ -126,9 +141,10 @@ and output-size limits; exceeding them preserves the source whitespace in the pr
 
 ## Import limits
 
-Large files are split into requests of at most 20 MiB. Each record and the JSON
+Large OTLP files are split into requests of at most 20 MiB. Each record and the JSON
 needed to send it must fit in one request. Oversized records are reported rather
-than cut down. Profiles are not supported.
+than cut down. Profiles are not supported. Evaluation uploads to
+`POST /api/evals/import` are capped at 512 MiB per request.
 
 ## Encoding
 

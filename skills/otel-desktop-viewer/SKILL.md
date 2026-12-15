@@ -1,6 +1,6 @@
 ---
 name: otel-desktop-viewer
-description: Inspect stored OpenTelemetry traces, logs, and metrics with the OTel Desktop Viewer CLI, read-only SQL, and OTLP JSON.
+description: Inspect stored OpenTelemetry traces, logs, metrics, and evaluation runs with the OTel Desktop Viewer CLI, read-only SQL, and OTLP JSON.
 ---
 
 # Inspect telemetry using OTel Desktop Viewer
@@ -17,6 +17,7 @@ Run `--help` or `<cmd> --help` for flags. Use exact names and refs returned by c
 | Rates, quantiles | `metrics` | `metric <name> --view` (`--where`, `--by`, `--step`, `--anchor`, `--since`) |
 | Slow/failing traces | `traces` (`--name`, `--where`, `--status-code`, `--min-duration`) | `trace <traceId>` (`selfDurationNs`), `span <spanId>` |
 | Logs, counts | `logs` (`--where`, `--count`, `--by`, `--step`) | `log <logRef>` |
+| Evaluation runs | `evals` (`--dataset`, `--query`, `--sort`) | `eval <run-id>`, `evals overview`, `evals errors` |
 | Cross-signal SQL | `query` | `query 'describe <table>'` |
 
 ## Core rules
@@ -63,7 +64,25 @@ where s.service_name = 'checkout'
 order by s.start_time desc, s.trace_id, s.span_id"
 ```
 
+## Evaluation runs
+
+`evals` returns imported runs across all stored time by default (not in-flight, filter with `--dataset`, `--query`, `--sort`, or time flags). On `evals overview`, `--query` narrows runs only and `--min-runs` drops rarer cases from hardest-cases:
+
+```sh
+otel-desktop-viewer evals
+otel-desktop-viewer evals overview --dataset <dataset> --min-runs 2
+otel-desktop-viewer evals errors <run-id>
+otel-desktop-viewer evals tag add <tag> --dataset <dataset> --case <case-key>
+otel-desktop-viewer evals note "Triage note" --run <run-id>
+otel-desktop-viewer eval <run-id-1> <run-id-2> --case <case-id>
+otel-desktop-viewer eval --step <step-id>
+```
+
+For custom subsets, exclusions, or rollups, use `eval <run-id> --json` or `query` over `eval_experiments`, `eval_cases`, `eval_results`, `eval_grades`, `eval_steps` (`query 'describe <table>'`).
+
+`import <path>` accepts bare-row or envelope JSON/JSONL, Parquet, Promptfoo SQLite/JSON/JSONL, Inspect `.eval`/SQLite/JSON, and Harbor directories or trial/trajectory JSON.
+
 ## Lifecycle, transfer, and settings
 
 - Reuse the running viewer and leave it up. Start only if asked, then stop and wait for exit.
-- `export <trace|log|metric> <id>`, `import <file>` (async, retries can duplicate), `settings`, schemas at `/openrpc/index.json`, `/openrpc.json`, `/openapi.json`.
+- `export <trace|log|metric> <id>`, `import <path>` (async, retries can duplicate), `settings`, schemas at `/openrpc/index.json`, `/openrpc.json`, `/openapi.json`.

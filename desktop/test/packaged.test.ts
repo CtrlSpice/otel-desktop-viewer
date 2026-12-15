@@ -198,13 +198,7 @@ test('packaged desktop app honors settings.json, imports via menu, restarts onto
       await page.locator('main').waitFor({ timeout: 15_000 })
       assert.equal(new URL(page.url()).origin, initialOrigin)
 
-      const featuresRes = await fetch(`${initialOrigin}/api/features`)
-      const featuresJson = (await featuresRes.json()) as {
-        evals: { enabled: boolean }
-      }
-      assert.equal(featuresJson.evals.enabled, false)
-
-      // 1. Native File -> Import OTLP… menu item + bundled CLI parity (discovering endpoint from settings.json)
+      // 1. Native File -> Import… menu item + bundled CLI parity (discovering endpoint from settings.json)
       const fixtureDir = path.join(repoRoot, 'testdata', 'otlp', 'small')
       const manifest = JSON.parse(
         await readFile(path.join(fixtureDir, 'manifest.json'), 'utf8')

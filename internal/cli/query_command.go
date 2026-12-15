@@ -145,11 +145,14 @@ func newQueryCommand(client *http.Client) *cobra.Command {
 		Short: "🦆 Run SQL against a running viewer",
 		Long: "🦆 Run one read-only DuckDB query against the existing viewer process. " +
 			"Timestamps are ubigint nanoseconds (use epoch_ns(timestamptz '...')::ubigint), and VARIANT columns like attributes or log bodies decode with otel_value_text(col). " +
-			"Results use aligned columns by default, or pass --json for JSON." + queryEvalsLongSuffix,
+			"Results use aligned columns by default, or pass --json for JSON. " +
+			"Evals views: eval_experiments, eval_cases, eval_results, eval_grades, eval_steps (inspect with query 'describe eval_cases').",
 		Example: "  otel-desktop-viewer query 'show tables'\n" +
 			"  otel-desktop-viewer query 'describe spans'\n" +
 			"  otel-desktop-viewer query \"select service_name, count(*) from spans where start_time >= epoch_ns(timestamptz '2026-10-02T08:00:00Z')::ubigint group by service_name\" --limit 50\n" +
-			"  otel-desktop-viewer query \"select otel_value_text(body) from logs where otel_value_text(attributes['http.method']) = 'GET'\" --json" + queryEvalsExampleSuffix,
+			"  otel-desktop-viewer query \"select otel_value_text(body) from logs where otel_value_text(attributes['http.method']) = 'GET'\" --json\n" +
+			"  otel-desktop-viewer query 'describe eval_cases'\n" +
+			`  otel-desktop-viewer query "select e.model, avg(case when g.passed then 1.0 else 0.0 end) as pass_rate from eval_experiments e join eval_cases c on c.experiment_id = e.id join eval_results r on r.experiment_id = e.id and r.case_id = c.id join eval_grades g on g.experiment_id = e.id and g.result_id = r.id and g.target_kind = 'result' where e.evaluation = 'orca-bench' and c.name not like 'flaky-%' group by e.model"`,
 		Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			cmd.SilenceUsage = true

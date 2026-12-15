@@ -10,8 +10,6 @@ permissions:
   id-token: write
   packages: write
   actions: write
-env:
-  EVALS: '0'
 jobs:
   build-frontend:
     runs-on: ubuntu-24.04
@@ -28,7 +26,7 @@ jobs:
         run: npm ci
         working-directory: desktopexporter/internal/frontend
       - name: Build embedded frontend
-        run: make build-ts EVALS=0
+        run: make build-ts
       - name: Verify embedded frontend matches committed static assets
         run: |
           status="$(git status --porcelain -- desktopexporter/internal/server/static)"

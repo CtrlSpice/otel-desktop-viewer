@@ -11,6 +11,8 @@ COMMANDS
   log         🪵 Inspect one complete log
   metrics     📈 Search metrics in a running viewer
   metric      📈 Inspect one Metric, its series datapoints, or computed views
+  evals       🧪 Search evaluation runs in a running viewer
+  eval        🧪 Inspect, compare, or delete evaluation runs, cases, and steps
   traces      🧵 Search traces in a running viewer
   trace       🧵 Inspect one trace overview
   span        🧵 Inspect one span
@@ -18,7 +20,7 @@ COMMANDS
   services    🛎️ Discover services and their telemetry counts
   query       🦆 Run SQL against a running viewer
   export      📤 Export stored telemetry as OTLP JSON
-  import      📥 Import OTLP JSON files into a running viewer
+  import      📥 Import OTLP JSON or Evals inputs into a running viewer
   settings    ⚙️ Inspect or update viewer settings
 
 WORKFLOW

@@ -1432,13 +1432,10 @@ describe('TracesPage trace detail lifecycle', () => {
     const bytes =
       '{"resourceSpans":[{"resource":{"attributes":[{"key":"large","value":{"intValue":"9223372036854775807"}}]},"scopeSpans":[{"scope":{"name":"complete-scope"},"spans":[{"traceId":"trace-1","spanId":"root","attributes":[{"key":"precise","value":{"doubleValue":1.234567890123456789}},{"key":"zero","value":{"doubleValue":-0.0}},{"key":"nested","value":{"kvlistValue":{"values":[{"key":"large","value":{"intValue":"-9223372036854775808"}}]}}}],"events":[{"name":"complete event"}],"links":[{"traceId":"linked-trace","spanId":"linked-span"}]}]}]}]}\n'
     const fetch = vi.spyOn(globalThis, 'fetch').mockImplementation(
-      async url =>
-        new Response(
-          url === '/api/features' ? '{"evals":{"enabled":true}}' : bytes,
-          {
-            headers: { 'Content-Type': 'application/json' },
-          }
-        )
+      async () =>
+        new Response(bytes, {
+          headers: { 'Content-Type': 'application/json' },
+        })
     )
     const exports = () =>
       fetch.mock.calls.filter(([url]) => String(url).startsWith('/export/'))

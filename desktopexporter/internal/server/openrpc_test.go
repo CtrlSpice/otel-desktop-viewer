@@ -14,7 +14,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/features"
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/server/apidoc"
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/server/rpc"
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store"
@@ -408,9 +407,6 @@ func TestOpenRPCMethodsParametersAndRequirednessMatchHandlers(t *testing.T) {
 	}
 	encoded, err := json.Marshal(document)
 	require.NoError(t, err)
-	if !features.EvalsBuilt {
-		assert.NotContains(t, string(encoded), `"tags"`)
-	}
 	assert.Equal(t, 1, strings.Count(string(encoded), "Methods ending in View return UI-shaped data intended for rendering in the viewer."))
 }
 

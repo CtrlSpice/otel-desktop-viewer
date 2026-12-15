@@ -1,9 +1,9 @@
 <h1 style="display: flex; align-items: center; gap: 12px;">
-  <img src="assets/lulu/lulu.svg" alt="Lulu, a pink pixel-art axolotl" width="48" style="display: inline-block; flex-shrink: 0; margin: 0; vertical-align: middle;">
+  <img src="assets/lulu/lulu-telescope-loop.gif" alt="Lulu, a pink pixel-art axolotl peering through a telescope" width="56" style="display: inline-block; flex-shrink: 0; margin: 0; vertical-align: middle; image-rendering: pixelated;">
   otel-desktop-viewer
 </h1>
 
-`otel-desktop-viewer` is a friendly OpenTelemetry desktop app for traces, metrics, and logs, built for humans and coding agents. It packages an OpenTelemetry Collector, DuckDB, a desktop interface, and a queryable CLI into one local install.
+`otel-desktop-viewer` is a friendly OpenTelemetry desktop app for traces, metrics, logs, and evaluation runs, built for humans and coding agents. It packages an OpenTelemetry Collector, DuckDB, a desktop interface, and a queryable CLI into one local install.
 
 <p align="center">
   <a href="docs/screenshots/home.png"><img src="docs/screenshots/home-preview.png" width="49%" style="display: inline-block; vertical-align: top; margin: 0;" alt="Home: service map and matching logs. Open the full-size screenshot."></a>
@@ -184,7 +184,7 @@ otel-desktop-viewer --db ./telemetry.duckdb
 
 ### 🧑‍💻 For humans
 
-Open the desktop app (or <http://localhost:8000> when running the CLI) to view telemetry as it arrives from your application, or drag an OTLP JSON file onto the window to inspect saved telemetry.
+Open the desktop app (or <http://localhost:8000> when running the CLI) to view telemetry as it arrives from your application, or drop OTLP JSON files or evaluation runs (Harbor folders, Inspect `.eval` archives, Promptfoo files, Parquet, or JSON and JSONL) onto the window to inspect saved data.
 
 **Traces**
 
@@ -235,7 +235,7 @@ The guide is also available at <http://localhost:8000/llms.txt> while the viewer
 ## 5. Learn more
 
 - [Command-line options](docs/command-line-options.md): viewer flags, defaults, storage and ports.
-- [Telemetry files](docs/telemetry-files.md): OTLP JSON imports and downloads.
+- [Telemetry files](docs/telemetry-files.md): OTLP JSON and evaluation run imports and downloads.
 - [Database upgrades](docs/database-upgrades.md): compatibility and migrations.
 - [Secret redaction](docs/secret-redaction.md): masking rules, coverage and limits.
 - [All documentation](docs/README.md).

@@ -32,7 +32,6 @@ async function openCopyField(
     localStorage.setItem('signal-detail:open', 'true')
     localStorage.setItem('signal-drawer:open', 'false')
   })
-  await page.route('**/api/features', route => route.fulfill({ json: {} }))
   await routeTelemetry(page, route => {
     const { id, method } = route.request().postDataJSON()
     const result =

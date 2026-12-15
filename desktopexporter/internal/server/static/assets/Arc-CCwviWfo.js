@@ -1,0 +1,1 @@
+import{Ti as e,Vi as t,Xi as n,Zi as r,it as i,ni as a,nt as o,ri as s,sn as c,wi as l,xi as u}from"./index-CHZOtyvt.js";var d=new Set([`$$slots`,`$$events`,`$$legacy`]);function f(f,p){r(p,!0);let m=c(),h=a(p,d);var g=e(),_=t(g),v=e=>{i(e,s(()=>h))},y=e=>{o(e,s(()=>h))};u(_,e=>{m===`svg`?e(v):m===`canvas`&&e(y,1)}),l(f,g),n()}export{f as default};

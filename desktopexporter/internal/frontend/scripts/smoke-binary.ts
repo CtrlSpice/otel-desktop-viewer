@@ -46,14 +46,6 @@ interface RpcResponse<T> {
   error?: RpcError
 }
 
-interface FeaturesResponse {
-  evals: { enabled: boolean }
-}
-
-interface BuildFeaturesResponse {
-  evals: boolean
-}
-
 interface StatsResponse {
   traces: { spanCount: number }
   logs: { logCount: number }
@@ -148,9 +140,6 @@ interface ArrowListVector<T> {
 // no Vite server or API mocks. Reserve separate ports from interactive previews.
 const executableArg = process.argv[2]
 assert.ok(executableArg, 'Usage: node scripts/smoke-binary.ts <executable>')
-const mode = process.env.EVALS ?? '0'
-assert.ok(mode === '0' || mode === '1', 'EVALS must be 0 or 1')
-const evals = mode === '1'
 const reservations: Server[] = []
 for (let index = 0; index < 3; index++) {
   const server = createServer()
@@ -272,7 +261,7 @@ try {
         assertRunning()
         try {
           return (
-            await fetch(`${baseURL}/api/features`, {
+            await fetch(`${baseURL}/api/import-config`, {
               signal: AbortSignal.timeout(1000),
             })
           ).status
@@ -283,14 +272,6 @@ try {
       { timeout: 30000 }
     )
     .toBe(200)
-  assert.equal(
-    (await json<FeaturesResponse>(`${baseURL}/api/features`)).evals.enabled,
-    evals
-  )
-  assert.deepEqual(
-    await json<BuildFeaturesResponse>(`${baseURL}/build-features.json`),
-    { evals }
-  )
 
   const traceId = '0123456789abcdef0123456789abcdef'
   const spanId = '0123456789abcdef'
@@ -530,8 +511,7 @@ try {
     page.getByRole('button', { name: /ci-smoke/ }).first()
   ).toBeVisible({ timeout: 15000 })
   const evalsLink = page.getByRole('link', { name: /Evals/ })
-  if (evals) await expect(evalsLink).toBeVisible()
-  else await expect(evalsLink).toHaveCount(0)
+  await expect(evalsLink).toBeVisible()
 
   const logRows = await rpc<QueryResponse>('query', {
     sql: 'SELECT id::varchar FROM logs',
@@ -1084,7 +1064,7 @@ try {
   assert.deepEqual(errors, [])
   assertRunning()
   console.log(
-    `Embedded smoke passed (EVALS=${mode}): UI, feature flag, all-signal ingestion, schema 29, native Variant, 200-level display/Find/Copy, bounded children, exact Arrow values, service identity, trace export, Live off/on selection, redacted browser import and actual CLI imports retaining all three inspected signals`
+    'Embedded smoke passed: UI, all-signal ingestion, schema 30, native Variant, 200-level display/Find/Copy, bounded children, exact Arrow values, service identity, trace export, Live off/on selection, redacted browser import and actual CLI imports retaining all three inspected signals'
   )
 } catch (error) {
   console.error(output)

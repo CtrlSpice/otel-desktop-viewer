@@ -142,7 +142,7 @@
   .guide-lulu {
     width: 100%;
     min-width: 0;
-    aspect-ratio: 32 / 27;
+    aspect-ratio: 58 / 45;
   }
   .guide-welcome {
     @apply grid shrink-0 items-center gap-x-3;

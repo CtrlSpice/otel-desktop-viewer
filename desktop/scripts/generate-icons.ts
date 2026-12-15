@@ -1,33 +1,23 @@
 import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import path from 'node:path'
-import { deflateSync } from 'node:zlib'
+import { deflateSync, inflateSync } from 'node:zlib'
 
 const desktopDir = path.resolve(import.meta.dirname, '..')
 const repoRoot = path.resolve(desktopDir, '..')
 const spritePath = path.join(
   repoRoot,
-  'desktopexporter',
-  'internal',
-  'frontend',
-  'src',
   'assets',
-  'images',
-  'lulu-pixel.txt'
+  'lulu',
+  'lulu-telescope-64.png'
 )
 const buildDir = path.join(desktopDir, 'build')
 const iconsDir = path.join(buildDir, 'icons')
 
-type RgbaColor = readonly [number, number, number, number]
-
-const SPRITE_PALETTE = new Map<string, RgbaColor>([
-  ['o', [0x9b, 0x33, 0x4e, 0xff]],
-  ['e', [0x9b, 0x33, 0x4e, 0xff]],
-  ['s', [0xe8, 0xac, 0xb0, 0xff]],
-  ['b', [0xe6, 0xc0, 0xbd, 0xff]],
-  ['g', [0xed, 0x7d, 0x93, 0xff]],
-  ['G', [0xd9, 0x6b, 0x82, 0xff]],
-  ['w', [0xff, 0xe5, 0xed, 0xff]],
-])
+interface SpriteImage {
+  readonly width: number
+  readonly height: number
+  readonly rgba: Uint8Array
+}
 
 const TILE_FILL: readonly [number, number, number] = [0x21, 0x1f, 0x1d]
 const TILE_BORDER: readonly [number, number, number] = [0x35, 0x32, 0x30]
@@ -97,26 +87,166 @@ function encodePng(width: number, height: number, rgba: Uint8Array): Buffer {
   ])
 }
 
-function loadTrimmedSprite(rawText: string): string[] {
-  const lines = rawText
-    .trimEnd()
-    .split(/\r?\n/)
-    .map(line => line.trimEnd())
-  let firstNonEmpty = -1
-  let lastNonEmpty = -1
-  for (let y = 0; y < lines.length; y++) {
-    const line = lines[y] ?? ''
-    if (/[^.]/.test(line)) {
-      if (firstNonEmpty === -1) {
-        firstNonEmpty = y
+function paethPredictor(a: number, b: number, c: number): number {
+  const p = a + b - c
+  const pa = Math.abs(p - a)
+  const pb = Math.abs(p - b)
+  const pc = Math.abs(p - c)
+  if (pa <= pb && pa <= pc) return a
+  if (pb <= pc) return b
+  return c
+}
+
+function decodePngRgba(pngBuffer: Buffer): SpriteImage {
+  if (
+    pngBuffer.length < PNG_SIGNATURE.length ||
+    !pngBuffer.subarray(0, PNG_SIGNATURE.length).equals(PNG_SIGNATURE)
+  ) {
+    throw new Error('Invalid PNG signature in Lulu sprite.')
+  }
+
+  let offset = PNG_SIGNATURE.length
+  let width = 0
+  let height = 0
+  let sawIhdr = false
+  let sawIend = false
+  const idatChunks: Buffer[] = []
+
+  while (offset + 12 <= pngBuffer.length) {
+    const length = pngBuffer.readUInt32BE(offset)
+    const typeStart = offset + 4
+    const dataStart = offset + 8
+    const dataEnd = dataStart + length
+    const crcEnd = dataEnd + 4
+    if (crcEnd > pngBuffer.length) {
+      throw new Error('Truncated PNG chunk in Lulu sprite.')
+    }
+
+    const type = pngBuffer.toString('ascii', typeStart, dataStart)
+    const data = pngBuffer.subarray(dataStart, dataEnd)
+    const expectedCrc = pngBuffer.readUInt32BE(dataEnd)
+    const actualCrc = crc32(pngBuffer.subarray(typeStart, dataEnd))
+    if (actualCrc !== expectedCrc) {
+      throw new Error(`Invalid CRC in ${type} chunk of Lulu sprite.`)
+    }
+
+    if (type === 'IHDR') {
+      if (length !== 13) {
+        throw new Error('Invalid IHDR length in Lulu sprite.')
       }
-      lastNonEmpty = y
+      width = data.readUInt32BE(0)
+      height = data.readUInt32BE(4)
+      const bitDepth = data[8] ?? 0
+      const colorType = data[9] ?? 0
+      const compression = data[10] ?? 0
+      const filterMethod = data[11] ?? 0
+      const interlace = data[12] ?? 0
+      if (width === 0 || height === 0) {
+        throw new Error('Sprite PNG has empty dimensions.')
+      }
+      if (
+        bitDepth !== 8 ||
+        colorType !== 6 ||
+        compression !== 0 ||
+        filterMethod !== 0 ||
+        interlace !== 0
+      ) {
+        throw new Error(
+          `Unsupported PNG format in Lulu sprite (depth=${bitDepth}, color=${colorType}, interlace=${interlace}).`
+        )
+      }
+      sawIhdr = true
+    } else if (type === 'IDAT') {
+      idatChunks.push(data)
+    } else if (type === 'IEND') {
+      sawIend = true
+      break
+    }
+
+    offset = crcEnd
+  }
+
+  if (!sawIhdr || !sawIend || idatChunks.length === 0) {
+    throw new Error('Incomplete PNG chunks in Lulu sprite.')
+  }
+
+  const raw = inflateSync(Buffer.concat(idatChunks))
+  const bytesPerPixel = 4
+  const stride = width * bytesPerPixel
+  const expectedRawLength = (stride + 1) * height
+  if (raw.length !== expectedRawLength) {
+    throw new Error(
+      `Unexpected PNG scanline length (${raw.length}, expected ${expectedRawLength}).`
+    )
+  }
+
+  const rgba = new Uint8Array(width * height * bytesPerPixel)
+  for (let y = 0; y < height; y++) {
+    const rowIn = y * (stride + 1)
+    const filterType = raw[rowIn] ?? 0
+    const rowOut = y * stride
+
+    for (let i = 0; i < stride; i++) {
+      const x = raw[rowIn + 1 + i] ?? 0
+      const a = i >= bytesPerPixel ? (rgba[rowOut + i - bytesPerPixel] ?? 0) : 0
+      const b = y > 0 ? (rgba[rowOut - stride + i] ?? 0) : 0
+      const c =
+        y > 0 && i >= bytesPerPixel
+          ? (rgba[rowOut - stride + i - bytesPerPixel] ?? 0)
+          : 0
+
+      let value: number
+      if (filterType === 0) {
+        value = x
+      } else if (filterType === 1) {
+        value = (x + a) & 0xff
+      } else if (filterType === 2) {
+        value = (x + b) & 0xff
+      } else if (filterType === 3) {
+        value = (x + ((a + b) >> 1)) & 0xff
+      } else if (filterType === 4) {
+        value = (x + paethPredictor(a, b, c)) & 0xff
+      } else {
+        throw new Error(`Unsupported PNG filter type ${filterType}.`)
+      }
+      rgba[rowOut + i] = value
     }
   }
-  if (firstNonEmpty === -1) {
-    throw new Error('Pixel Lulu sprite file contains no non-empty rows.')
+
+  return { width, height, rgba }
+}
+
+function trimTransparentBounds(image: SpriteImage): SpriteImage {
+  let minX = image.width
+  let minY = image.height
+  let maxX = -1
+  let maxY = -1
+
+  for (let y = 0; y < image.height; y++) {
+    for (let x = 0; x < image.width; x++) {
+      const alpha = image.rgba[(y * image.width + x) * 4 + 3] ?? 0
+      if (alpha > 0) {
+        if (x < minX) minX = x
+        if (x > maxX) maxX = x
+        if (y < minY) minY = y
+        if (y > maxY) maxY = y
+      }
+    }
   }
-  return lines.slice(firstNonEmpty, lastNonEmpty + 1)
+
+  if (maxX < minX || maxY < minY) {
+    throw new Error('Lulu sprite PNG contains no non-transparent pixels.')
+  }
+
+  const width = maxX - minX + 1
+  const height = maxY - minY + 1
+  const rgba = new Uint8Array(width * height * 4)
+  for (let y = 0; y < height; y++) {
+    const srcStart = ((minY + y) * image.width + minX) * 4
+    const dstStart = y * width * 4
+    rgba.set(image.rgba.subarray(srcStart, srcStart + width * 4), dstStart)
+  }
+  return { width, height, rgba }
 }
 
 function signedDistRoundedBox(
@@ -136,13 +266,8 @@ function signedDistRoundedBox(
   return outDist + inDist - radius
 }
 
-function renderPixelIconPng(
-  size: number,
-  spriteRows: readonly string[]
-): Buffer {
+function renderPixelIconPng(size: number, sprite: SpriteImage): Buffer {
   const rgba = new Uint8Array(size * size * 4)
-  const spriteHeight = spriteRows.length
-  const spriteWidth = spriteRows[0]?.length ?? 32
 
   const inset = size >= 64 ? Math.round(size * 0.095) : 0
   const tileSize = size - inset * 2
@@ -204,45 +329,63 @@ function renderPixelIconPng(
     }
   }
 
+  const integerScale = Math.floor((tileSize * 0.85) / sprite.width)
   const targetDrawWidth =
-    size >= 48
-      ? Math.max(1, Math.floor((tileSize * 0.82) / spriteWidth)) * spriteWidth
+    integerScale >= 2
+      ? integerScale * sprite.width
       : Math.round(tileSize * 0.84)
   const targetDrawHeight = Math.round(
-    (targetDrawWidth * spriteHeight) / spriteWidth
+    (targetDrawWidth * sprite.height) / sprite.width
   )
   const startX = Math.floor((size - targetDrawWidth) / 2)
   const startY = Math.floor((size - targetDrawHeight) / 2)
 
   for (let dy = 0; dy < targetDrawHeight; dy++) {
     const sy = Math.min(
-      spriteHeight - 1,
-      Math.floor((dy * spriteHeight) / targetDrawHeight)
+      sprite.height - 1,
+      Math.floor((dy * sprite.height) / targetDrawHeight)
     )
-    const row = spriteRows[sy] ?? ''
     for (let dx = 0; dx < targetDrawWidth; dx++) {
       const sx = Math.min(
-        spriteWidth - 1,
-        Math.floor((dx * spriteWidth) / targetDrawWidth)
+        sprite.width - 1,
+        Math.floor((dx * sprite.width) / targetDrawWidth)
       )
-      const ch = row[sx]
-      if (!ch || ch === '.') {
+      const srcOffset = (sy * sprite.width + sx) * 4
+      const srcAlpha = sprite.rgba[srcOffset + 3] ?? 0
+      if (srcAlpha === 0) {
         continue
       }
-      const color = SPRITE_PALETTE.get(ch)
-      if (!color) {
-        continue
-      }
+
       const x = startX + dx
       const y = startY + dy
       if (x < 0 || x >= size || y < 0 || y >= size) {
         continue
       }
-      const offset = (y * size + x) * 4
-      rgba[offset] = color[0]
-      rgba[offset + 1] = color[1]
-      rgba[offset + 2] = color[2]
-      rgba[offset + 3] = color[3]
+
+      const dstOffset = (y * size + x) * 4
+      const dstAlpha = rgba[dstOffset + 3] ?? 0
+      const sa = srcAlpha / 255
+      const da = dstAlpha / 255
+      const outA = sa + da * (1 - sa)
+      if (outA <= 0) {
+        continue
+      }
+
+      const srcR = sprite.rgba[srcOffset] ?? 0
+      const srcG = sprite.rgba[srcOffset + 1] ?? 0
+      const srcB = sprite.rgba[srcOffset + 2] ?? 0
+      const dstR = rgba[dstOffset] ?? 0
+      const dstG = rgba[dstOffset + 1] ?? 0
+      const dstB = rgba[dstOffset + 2] ?? 0
+
+      rgba[dstOffset] = Math.round((srcR * sa + dstR * da * (1 - sa)) / outA)
+      rgba[dstOffset + 1] = Math.round(
+        (srcG * sa + dstG * da * (1 - sa)) / outA
+      )
+      rgba[dstOffset + 2] = Math.round(
+        (srcB * sa + dstB * da * (1 - sa)) / outA
+      )
+      rgba[dstOffset + 3] = Math.round(outA * 255)
     }
   }
 
@@ -305,7 +448,8 @@ function requirePng(pngBySize: Map<number, Buffer>, size: number): Buffer {
 }
 
 function main(): void {
-  const spriteRows = loadTrimmedSprite(readFileSync(spritePath, 'utf8'))
+  const decoded = decodePngRgba(readFileSync(spritePath))
+  const sprite = trimTransparentBounds(decoded)
 
   rmSync(iconsDir, { recursive: true, force: true })
   rmSync(path.join(buildDir, 'icon.icns'), { force: true })
@@ -315,7 +459,7 @@ function main(): void {
   const sizes = [16, 32, 48, 64, 128, 256, 512, 1024]
   const pngBySize = new Map<number, Buffer>()
   for (const size of sizes) {
-    const png = renderPixelIconPng(size, spriteRows)
+    const png = renderPixelIconPng(size, sprite)
     pngBySize.set(size, png)
     if (size !== 1024) {
       writeFileSync(path.join(iconsDir, `${size}x${size}.png`), png)

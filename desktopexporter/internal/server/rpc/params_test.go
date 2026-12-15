@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"testing"
 
-	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/features"
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/search"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -171,8 +170,8 @@ func TestEveryMethodHasParamNames(t *testing.T) {
 	}
 	_, hasEvalsRPC := rpcDispatch["searchEvalRunSummaries"]
 	_, hasEvalsArrow := arrowDispatch["searchEvalRunSummaries"]
-	assert.Equal(t, features.EvalsBuilt, hasEvalsRPC)
-	assert.Equal(t, features.EvalsBuilt, hasEvalsArrow)
+	assert.True(t, hasEvalsRPC)
+	assert.True(t, hasEvalsArrow)
 }
 
 // TestVariadicMethodsRefuseNamedParams pins the exception, because it is the

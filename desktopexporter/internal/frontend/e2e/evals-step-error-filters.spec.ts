@@ -5,11 +5,6 @@ import { expect, test } from './test-fixtures'
 test('filters Evals single-run repeat trials by failing tool and focuses step details', async ({
   page,
 }) => {
-  test.skip(process.env.EVALS !== '1', 'Requires EVALS=1 build')
-  await page.route('**/api/features', route =>
-    route.fulfill({ json: { evals: { enabled: true } } })
-  )
-
   const runID = '0195a000-0000-7000-8000-000000000001'
   const case1ID = '0195a000-0000-7000-8000-000000000101'
   const case2ID = '0195a000-0000-7000-8000-000000000102'
@@ -640,11 +635,7 @@ test('filters Evals single-run repeat trials by failing tool and focuses step de
 test('renders Evals Markdown output un-clamped without Show more, monospace tool CLI tables, JSON folding, and two-section detail layout', async ({
   page,
 }) => {
-  test.skip(process.env.EVALS !== '1', 'Requires EVALS=1 build')
   await page.emulateMedia({ colorScheme: 'dark' })
-  await page.route('**/api/features', route =>
-    route.fulfill({ json: { evals: { enabled: true } } })
-  )
 
   const baseRunID = '0195c000-0000-7000-8000-000000000001'
   const candRunID = '0195c000-0000-7000-8000-000000000002'
@@ -1342,11 +1333,7 @@ test('renders Evals Markdown output un-clamped without Show more, monospace tool
 test('pairs differing k=3 repeat extras metadata by repeat index under the Results header switcher', async ({
   page,
 }) => {
-  test.skip(process.env.EVALS !== '1', 'Requires EVALS=1 build')
   await page.emulateMedia({ colorScheme: 'dark' })
-  await page.route('**/api/features', route =>
-    route.fulfill({ json: { evals: { enabled: true } } })
-  )
 
   const baseRunID = '0195d000-0000-7000-8000-000000000001'
   const candRunID = '0195d000-0000-7000-8000-000000000002'

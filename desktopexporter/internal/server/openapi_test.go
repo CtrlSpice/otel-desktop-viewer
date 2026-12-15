@@ -7,7 +7,6 @@ import (
 	"net/http/httptest"
 	"testing"
 
-	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/features"
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/server/apidoc"
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/server/rpc"
 	"github.com/CtrlSpice/otel-desktop-viewer/desktopexporter/internal/store/storetest"
@@ -51,22 +50,17 @@ func TestOpenAPIDiscoveryAndAgentWorkflow(t *testing.T) {
 	require.Equal(t, "3.1.0", doc.OpenAPI)
 	for _, path := range []string{
 		"/openapi.json", "/openrpc.json", "/openrpc/index.json", "/llms.txt", "/rpc",
-		"/api/features", "/api/import-config", "/api/databases", "/api/databases/active", "/api/settings", "/api/data/{method}", "/export/{signal}/{id}",
+		"/api/import-config", "/api/databases", "/api/databases/active", "/api/settings", "/api/data/{method}", "/export/{signal}/{id}",
 	} {
 		require.Contains(t, doc.Paths, path)
 	}
-	if features.EvalsBuilt {
-		require.Contains(t, doc.Paths, "/api/evals/import")
-		require.NotContains(t, doc.Paths, "/api/evals/runs")
-		require.NotContains(t, doc.Paths, "/api/evals/runs/{id}")
-		for _, path := range []string{"/api/evals/runs", "/api/evals/runs/example"} {
-			missing := request("GET", path, nil, nil)
-			require.Equal(t, http.StatusNotFound, missing.Code, path)
-		}
-	} else {
-		require.NotContains(t, doc.Paths, "/api/evals/import")
-		require.NotContains(t, doc.Paths, "/api/evals/runs")
-		require.NotContains(t, doc.Paths, "/api/evals/runs/{id}")
+	require.NotContains(t, doc.Paths, "/api/features")
+	require.Contains(t, doc.Paths, "/api/evals/import")
+	require.NotContains(t, doc.Paths, "/api/evals/runs")
+	require.NotContains(t, doc.Paths, "/api/evals/runs/{id}")
+	for _, path := range []string{"/api/evals/runs", "/api/evals/runs/example"} {
+		missing := request("GET", path, nil, nil)
+		require.Equal(t, http.StatusNotFound, missing.Code, path)
 	}
 	var rawDoc map[string]any
 	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &rawDoc))

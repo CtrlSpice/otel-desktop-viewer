@@ -1,46 +1,18 @@
 <script module lang="ts">
-  import sprite from '@/assets/images/lulu-pixel.txt?raw'
-  import graphPalette from '@/themes/graph-palette.json'
-  import madoromi from '@/themes/madoromi.json'
-
-  // Pixel Lulu, CC0-1.0; source and character credits are in README.md.
-  // Keep the source grid intact; combine pixels into one SVG path per colour.
-  // Fixed Rose and Love strengths, independent of the active season/mode.
-  const rose = madoromi['madoromi-aki-yoru'].syntax.nadeshiko
-  const love = madoromi['madoromi-aki-yoru'].colors.error
-  const outline = madoromi['madoromi-aki-hiru'].colors.error
-  const colors = {
-    o: outline,
-    s: `color-mix(in srgb, ${rose} 70%, ${love})`,
-    b: rose,
-    g: love,
-    G: `color-mix(in srgb, ${love} 75%, ${outline})`,
-    e: outline,
-    w: graphPalette.inks['fuyu-gaki'][7],
-  }
-  const rows = sprite.trim().split('\n')
-  const paths = Object.entries(colors).map(([pixel, color]) => ({
-    color,
-    d: rows
-      .flatMap((row, y) =>
-        Array.from(row, (value, x) =>
-          value === pixel ? `M${x} ${y}h1v1h-1z` : ''
-        )
-      )
-      .join(''),
-  }))
+  import frameA from '@/assets/images/lulu-telescope-frame-a-64.png?inline'
+  import frameB from '@/assets/images/lulu-telescope-frame-b-64.png?inline'
 </script>
 
+<!-- Pixel Lulu, CC0-1.0. Source and character credits are in README.md. -->
 <svg
   class="lulu"
-  viewBox="0 4 32 27"
+  viewBox="3 11 58 45"
   role="img"
-  aria-label="Lulu the axolotl"
+  aria-label="Lulu the axolotl peering through a telescope"
   xmlns="http://www.w3.org/2000/svg"
 >
-  {#each paths as path}
-    <path d={path.d} style:fill={path.color} />
-  {/each}
+  <image class="lulu-frame lulu-frame-a" href={frameA} width="64" height="64" />
+  <image class="lulu-frame lulu-frame-b" href={frameB} width="64" height="64" />
 </svg>
 
 <style>
@@ -48,7 +20,51 @@
     display: block;
     width: 100%;
     height: 100%;
-    shape-rendering: crispEdges;
     stroke: none;
+  }
+
+  .lulu-frame {
+    image-rendering: pixelated;
+  }
+
+  .lulu-frame-a {
+    animation: lulu-frame-a 1340ms steps(1, end) infinite;
+  }
+
+  .lulu-frame-b {
+    opacity: 0;
+    animation: lulu-frame-b 1340ms steps(1, end) infinite;
+  }
+
+  @keyframes lulu-frame-a {
+    0%,
+    100% {
+      opacity: 1;
+    }
+    50% {
+      opacity: 0;
+    }
+  }
+
+  @keyframes lulu-frame-b {
+    0%,
+    100% {
+      opacity: 0;
+    }
+    50% {
+      opacity: 1;
+    }
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .lulu-frame-a {
+      animation: none;
+      opacity: 1;
+    }
+
+    .lulu-frame-b {
+      animation: none;
+      opacity: 0;
+    }
   }
 </style>

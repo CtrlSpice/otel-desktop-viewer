@@ -12,10 +12,6 @@ const lazy = vi.hoisted(() => {
   })
   return { release, pending, started: vi.fn() }
 })
-vi.mock('@/state/features', async () => {
-  const { readable } = await import('svelte/store')
-  return { evalsEnabled: readable(true) }
-})
 vi.mock('./EvalsWorkspace.svelte', async () => {
   lazy.started()
   await lazy.pending

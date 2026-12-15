@@ -17,7 +17,6 @@ async function openSavedLayout(
       localStorage.setItem(key, value)
     }
   }, saved)
-  await page.route('**/api/features', route => route.fulfill({ json: {} }))
   await routeTelemetry(page, async route => {
     const { id, method } = route.request().postDataJSON()
     await route.fulfill({

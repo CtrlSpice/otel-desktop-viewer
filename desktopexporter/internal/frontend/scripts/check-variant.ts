@@ -33,20 +33,18 @@ try {
     ],
     root
   )
-  for (const mode of ['0', '1'] as const) {
-    console.log(`Fresh native Variant compatibility: EVALS=${mode}`)
-    run(
-      process.execPath,
-      [
-        join(frontend, 'node_modules/vitest/vitest.mjs'),
-        'run',
-        'src/services/arrow/arrow-variant-compatibility.test.ts',
-        '--maxWorkers=2',
-      ],
-      frontend,
-      { ...process.env, EVALS: mode, VARIANT_ARROW_FIXTURE: fixture }
-    )
-  }
+  console.log('Fresh native Variant compatibility')
+  run(
+    process.execPath,
+    [
+      join(frontend, 'node_modules/vitest/vitest.mjs'),
+      'run',
+      'src/services/arrow/arrow-variant-compatibility.test.ts',
+      '--maxWorkers=2',
+    ],
+    frontend,
+    { ...process.env, VARIANT_ARROW_FIXTURE: fixture }
+  )
 } finally {
   await rm(directory, { recursive: true, force: true })
 }

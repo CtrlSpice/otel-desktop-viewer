@@ -3,8 +3,6 @@ import test from 'node:test'
 import {
   formatCollectorExitError,
   isAuthorizedRestartSender,
-  isPublicBuildFeaturesJson,
-  isPublicFeaturesJson,
   normalizeExternalHttpsUrl,
   resolveBinaryPath,
   resolveRestartTargetUrl,
@@ -158,17 +156,6 @@ test('resolveSettingsFilePath matches OS app-data locations', () => {
     ),
     '/home/mila/.local/share/otel-desktop-viewer/settings/settings.json'
   )
-})
-
-test('isPublicFeaturesJson and isPublicBuildFeaturesJson accept only Evals-off manifests', () => {
-  assert.equal(isPublicFeaturesJson('{"evals":{"enabled":false}}'), true)
-  assert.equal(isPublicFeaturesJson('{"evals":{"enabled":true}}'), false)
-  assert.equal(isPublicFeaturesJson('{}'), false)
-  assert.equal(isPublicFeaturesJson('not-json'), false)
-
-  assert.equal(isPublicBuildFeaturesJson('{"evals":false}'), true)
-  assert.equal(isPublicBuildFeaturesJson('{"evals":true}'), false)
-  assert.equal(isPublicBuildFeaturesJson('null'), false)
 })
 
 test('formatCollectorExitError surfaces busy port, last stderr line, or fallback status', () => {

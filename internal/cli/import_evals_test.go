@@ -1,5 +1,3 @@
-//go:build evals
-
 package cli
 
 import (

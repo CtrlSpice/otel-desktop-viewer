@@ -1,9 +1,10 @@
 # Secret redaction
 
 The viewer masks matching secrets with `****` before storing telemetry received
-over OTLP gRPC, OTLP HTTP or file import. Stored, displayed, queried and
-downloaded records use the masked values, and matching records are kept rather
-than dropped.
+over OTLP gRPC, OTLP HTTP or file import, evaluation run imports, local
+evaluation tags and notes, and evaluation import error responses. Stored,
+displayed, queried and downloaded records use the masked values, and matching
+records are kept rather than dropped.
 
 The built-in rules in [`policy.yaml`](../internal/redaction/policy.yaml) are
 compiled into the binary and always run on ingestion. You can layer additional Go
@@ -19,6 +20,9 @@ restarting the viewer.
 - Span, event and link attributes, plus span status messages.
 - Log attributes and bodies, including nested maps and arrays.
 - Metric metadata, datapoint attributes and exemplar attributes.
+- Evaluation run imports across experiment config and metadata, cases, results,
+  grades, step payloads, error messages and verified reward details.
+- Local evaluation tags and notes, as well as evaluation import error responses.
 
 Inside unblocked maps and arrays, only matching entries are masked. Nonmatching
 fields keep their types and values.

@@ -36,8 +36,6 @@ import {
   type DesktopMenuAction,
   formatCollectorExitError,
   isAuthorizedRestartSender,
-  isPublicBuildFeaturesJson,
-  isPublicFeaturesJson,
   normalizeExternalHttpsUrl,
   resolveBinaryPath,
   resolveRestartTargetUrl,
@@ -51,7 +49,7 @@ const RECOVERY_ORIGIN = `${RECOVERY_SCHEME}://app`
 const RECOVERY_URL = `${RECOVERY_ORIGIN}/recovery.html`
 const STARTUP_TIMEOUT_MS = 30_000
 const SHUTDOWN_TIMEOUT_MS = 15_000
-const FEATURES_TIMEOUT_MS = 5_000
+const VIEWER_VERIFY_TIMEOUT_MS = 5_000
 const HEADLESS_MODE = process.env['OTEL_DESKTOP_HEADLESS'] === '1'
 
 protocol.registerSchemesAsPrivileged([
@@ -189,44 +187,21 @@ function failAndQuit(message: string): void {
   app.quit()
 }
 
-async function verifyPublicFeatures(
+async function verifyViewerOrigin(
   origin: string,
   signal: AbortSignal
 ): Promise<void> {
   const combined = AbortSignal.any([
     signal,
-    AbortSignal.timeout(FEATURES_TIMEOUT_MS),
+    AbortSignal.timeout(VIEWER_VERIFY_TIMEOUT_MS),
   ])
-  const [featuresRes, buildFeaturesRes] = await Promise.all([
-    fetch(`${origin}/api/features`, { signal: combined, redirect: 'error' }),
-    fetch(`${origin}/build-features.json`, {
-      signal: combined,
-      redirect: 'error',
-    }),
-  ])
+  const res = await fetch(`${origin}/api/import-config`, {
+    signal: combined,
+    redirect: 'error',
+  })
 
-  if (!featuresRes.ok) {
-    throw new Error(
-      `Viewer features endpoint returned HTTP ${featuresRes.status}.`
-    )
-  }
-  if (!buildFeaturesRes.ok) {
-    throw new Error(
-      `Viewer build-features manifest returned HTTP ${buildFeaturesRes.status}.`
-    )
-  }
-
-  const [featuresBody, buildFeaturesBody] = await Promise.all([
-    featuresRes.text(),
-    buildFeaturesRes.text(),
-  ])
-  if (
-    !isPublicFeaturesJson(featuresBody) ||
-    !isPublicBuildFeaturesJson(buildFeaturesBody)
-  ) {
-    throw new Error(
-      'The bundled viewer did not report the expected public Evals-off build.'
-    )
+  if (!res.ok) {
+    throw new Error(`Viewer verification endpoint returned HTTP ${res.status}.`)
   }
 }
 
@@ -544,7 +519,7 @@ async function startCollector(
         }
 
         phase = 'verifying'
-        void verifyPublicFeatures(readyInfo.origin, signal)
+        void verifyViewerOrigin(readyInfo.origin, signal)
           .then(() => {
             if (phase !== 'verifying') {
               return
@@ -749,7 +724,7 @@ function buildMenuTemplate(): MenuItemConstructorOptions[] {
 
   const importItem: MenuItemConstructorOptions = {
     id: 'import-otlp',
-    label: 'Import OTLP…',
+    label: 'Import…',
     accelerator: 'CmdOrCtrl+O',
     click: () => {
       void sendMenuAction('import-otlp')

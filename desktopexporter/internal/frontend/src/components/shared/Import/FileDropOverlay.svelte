@@ -52,7 +52,7 @@
     event.preventDefault()
     reset()
     const files = Array.from(event.dataTransfer?.files ?? [])
-    if (__EVALS_BUILT__ && onFolders) {
+    if (onFolders) {
       const snapshot = extractDroppedEntries(event.dataTransfer)
       if (snapshot) {
         const fallbackName =
@@ -107,9 +107,7 @@
           />
         </div>
         <p class="grow-0 text-base font-normal text-base-content">
-          {__EVALS_BUILT__
-            ? 'Drop telemetry or evaluation files or Harbor folders to import'
-            : 'Drop telemetry JSON / JSONL files to import'}
+          Drop telemetry or evaluation files or Harbor folders to import
         </p>
       </div>
     </div>

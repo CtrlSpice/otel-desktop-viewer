@@ -31,41 +31,7 @@ export type RestartSenderOptions = {
   trustedOrigin: string | null
 }
 
-type FeaturesJsonPayload = {
-  evals: {
-    enabled: boolean
-  }
-}
-
-type BuildFeaturesJsonPayload = {
-  evals: boolean
-}
-
 const MAX_EXTERNAL_URL_LENGTH = 2048
-
-function isPlainObject(value: unknown): value is object {
-  return typeof value === 'object' && value !== null && !Array.isArray(value)
-}
-
-function isPublicFeaturesPayload(value: unknown): value is FeaturesJsonPayload {
-  if (!isPlainObject(value) || !('evals' in value)) {
-    return false
-  }
-  const evalsValue = value.evals
-  if (!isPlainObject(evalsValue) || !('enabled' in evalsValue)) {
-    return false
-  }
-  return evalsValue.enabled === false
-}
-
-function isPublicBuildFeaturesPayload(
-  value: unknown
-): value is BuildFeaturesJsonPayload {
-  if (!isPlainObject(value) || !('evals' in value)) {
-    return false
-  }
-  return value.evals === false
-}
 
 export function sameOrigin(
   rawUrl: string,
@@ -182,24 +148,6 @@ export function resolveSettingsFilePath(
     'settings',
     'settings.json'
   )
-}
-
-export function isPublicFeaturesJson(rawJson: string): boolean {
-  try {
-    const parsed: unknown = JSON.parse(rawJson)
-    return isPublicFeaturesPayload(parsed)
-  } catch {
-    return false
-  }
-}
-
-export function isPublicBuildFeaturesJson(rawJson: string): boolean {
-  try {
-    const parsed: unknown = JSON.parse(rawJson)
-    return isPublicBuildFeaturesPayload(parsed)
-  } catch {
-    return false
-  }
 }
 
 export function formatCollectorExitError(

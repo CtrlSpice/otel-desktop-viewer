@@ -97,7 +97,6 @@
   import { onMount, untrack } from 'svelte'
   import { isPlainLeftClick, navigate, parseRoute, signalHref } from '@/route'
   import { getTimeContext } from '@/contexts/time-context.svelte'
-  import { evalsEnabled } from '@/state/features'
   import { getRouteContext } from '@/contexts/route-context.svelte'
   import {
     getNavigationCounts,
@@ -121,11 +120,7 @@
       })
     )
   }
-  const items = $derived(
-    __EVALS_BUILT__ && $evalsEnabled
-      ? [HOME_NAV, ...NAV_ITEMS, EVALS_NAV]
-      : [HOME_NAV, ...NAV_ITEMS]
-  )
+  const items = [HOME_NAV, ...NAV_ITEMS, EVALS_NAV]
 
   const activeItemID = $derived(
     items.find(item => isNavItemActive(item.id, routeContext.route.path))?.id ??

@@ -36,8 +36,9 @@ Start here when following data through the code.
 
 ## Ingestion
 
-All signals use the pipeline shown above. Frontend file imports use OTLP HTTP
-and the same [Secret redaction](secret-redaction.md) policy.
+All OTLP signals use the pipeline shown above. Frontend OTLP file imports use
+OTLP HTTP, and evaluation uploads use `POST /api/evals/import`. Both apply the
+same [Secret redaction](secret-redaction.md) policy.
 
 - The `duckdb` extension starts the shared store and HTTP server before the
   pipelines. Both stay available until exporter queues drain.
@@ -184,9 +185,9 @@ The server delegates protocol and settings work across these packages:
   [`attribute_search.go`](../desktopexporter/internal/server/rpc/attribute_search.go),
   and [`query.go`](../desktopexporter/internal/server/rpc/query.go)).
 - [`server`](../desktopexporter/internal/server/) also handles viewer app
-  controls (`/api/features`, `/api/import-config`, `/api/databases`,
-  `/api/databases/active`, `/api/settings`, `/api/changes`,
-  `/api/import-target/{signal}`).
+  controls (`/api/import-config`, `/api/databases`, `/api/databases/active`,
+  `/api/settings`, `/api/changes`, `/api/import-target/{signal}`,
+  `/api/evals/import`).
 - [`internal/settings`](../internal/settings/) resolves startup settings with
   `default -> file -> flag` precedence from `settings/settings.json` inside the
   private app-data directory. Saved changes take effect after restarting the
@@ -194,10 +195,11 @@ The server delegates protocol and settings work across these packages:
 - [`server/apidoc`](../desktopexporter/internal/server/apidoc/) builds and
   serves `/openrpc.json`, `/openrpc/index.json`, `/openrpc/{method}.json`,
   `/openapi.json`, `/openapi/{operationId}.json`, and `/llms.txt`.
-- [`evals_enabled.go`](../desktopexporter/internal/server/evals_enabled.go) and
-  [`store/evals`](../desktopexporter/internal/store/evals/) own the experimental
-  `/evals` route, `eval_records` ingestion and read-only SQLite access when built
-  with `-tags=evals`.
+- [`evals.go`](../desktopexporter/internal/server/evals.go),
+  [`evals_import.go`](../desktopexporter/internal/server/evals_import.go), and
+  [`store/evals`](../desktopexporter/internal/store/evals/) own the `/evals`
+  route, `POST /api/evals/import`, `eval_records` ingestion and read-only SQLite
+  access.
 
 | Route | Purpose |
 | --- | --- |
@@ -206,7 +208,8 @@ The server delegates protocol and settings work across these packages:
 | `GET /api/import-config` | OTLP receiver port discovery for CLI and UI imports. |
 | `GET / POST /api/databases`, `PUT /api/databases/active` | Managed session database listing, creation, and switching. |
 | `GET / PUT /api/settings` | Running, saved, and default startup settings plus restart state. |
-| `GET /api/features`, `GET /api/changes`, `POST /api/import-target/{signal}` | Build features, live change SSE stream, and import destination lookup. |
+| `GET /api/changes`, `POST /api/import-target/{signal}` | Live change SSE stream and import destination lookup. |
+| `POST /api/evals/import` | Multipart or raw upload endpoint for evaluation runs and Harbor directories. |
 | `GET /export/{signal}/{id}` | OTLP JSON downloads. |
 | `GET /` | Frontend files, with fallback for client-side routes. |
 
@@ -278,15 +281,9 @@ and keeping displayed records bound during refreshes.
 
 ## Development
 
-The [Makefile](../Makefile) builds frontend assets for Go to embed. Feature
-inclusion is a build-time choice.
-
-| Build | Frontend assets |
-| --- | --- |
-| `EVALS=0` (default) | Public app in `desktopexporter/internal/server/static/`; assets are committed. |
-| `EVALS=1` | Public functionality plus experimental Evals, using separate assets. |
-
-Both builds share the [database schema and migration chain](database-upgrades.md).
-Startup checks compatibility before ingestion.
+The [Makefile](../Makefile) builds the unified frontend assets into
+`desktopexporter/internal/server/static/` via `make build-ts` for Go to embed.
+Startup checks the [database schema and migration chain](database-upgrades.md)
+before ingestion.
 
 The [Contributor guide](CONTRIBUTING.md) covers setup, generated assets and checks.
